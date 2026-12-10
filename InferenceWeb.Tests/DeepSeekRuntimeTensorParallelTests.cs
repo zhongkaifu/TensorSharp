@@ -463,18 +463,16 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
                 $"(relL2 {MuseGlimmerGoldens.Distance(first.Outputs[i], again.Outputs[i]).RelL2:E2})");
     }
 
-    /// <summary>The serving seam's descriptors (eng/validation/DeepSeekRuntimeHost) carry the shared runtime's contract: the
-    /// placements the runtime serves (--tp, the layer split, the hybrid, expert offload beside them) reach it through the real CLI
-    /// and server; the legacy descriptor is unchanged. The hybrid passed the real-weight gate (1017, paired teacher-forced NLL
-    /// over 20 chunks against the runtime's --layer-split 4: ratio 1.00037, t 0.27, top-1 agreement 0.9625 where --tp 4's is
-    /// 0.9627).</summary>
+    /// <summary>The registry's V4.1 descriptor builds the runtime family with the shared runtime's contract: the placements the
+    /// runtime serves (--tp, the layer split, the hybrid, expert offload beside them) reach it through the real CLI and server.
+    /// The hybrid passed the real-weight gate (1017, paired teacher-forced NLL over 20 chunks against the runtime's
+    /// --layer-split 4: ratio 1.00037, t 0.27, top-1 agreement 0.9625 where --tp 4's is 0.9627).</summary>
     [Fact]
-    public void TheServingSeamsDescriptorsCarryTheRuntimesContract()
+    public void TheDescriptorCarriesTheRuntimesContract()
     {
-        var runtime = DeepSeek41Architecture.RuntimeDescriptorForTests;
-        var legacy = DeepSeek41Architecture.Descriptor;
+        Assert.True(TensorSharp.Models.Architecture.ModelArchitectureRegistry.TryGet("deepseek41", out var runtime));
+        Assert.Same(DeepSeek41Architecture.Descriptor, runtime);
         runtime.Validate();
-        Assert.Equal(legacy.Id, runtime.Id);
         Assert.Equal(TensorSharp.Models.Architecture.ServingImplementation.SharedRuntime, runtime.Serving.Implementation);
         foreach (BackendType b in new[] { BackendType.GgmlCuda, BackendType.Cuda, BackendType.GgmlVulkan })
         {
@@ -485,7 +483,6 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         Assert.Equal(LoadPlacementMode.Hybrid, ModelBase.ResolveLoadPlan(runtime, BackendType.GgmlCuda, 2, null, 2, null).Placement);
         Assert.Equal(LoadPlacementMode.LayerSplit, ModelBase.ResolveLoadPlan(runtime, BackendType.GgmlCuda, 1, null, 4, null).Placement);
         Assert.Equal(LoadPlacementMode.TensorParallel, ModelBase.ResolveLoadPlan(runtime, BackendType.GgmlCuda, 4, null, 1, null).Placement);
-        Assert.Equal(TensorSharp.Models.Architecture.ServingImplementation.Bespoke, legacy.Serving.Implementation);
     }
 
     /// <summary>A node of a multi-node layer split whose stages are tensor-parallel groups is the hybrid over nodes: the load

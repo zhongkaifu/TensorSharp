@@ -107,7 +107,7 @@ public class MultimodalInjectorFamilyBoundaryTests
     [Fact]
     public void TheInjectorSource_NamesNoTypeDeclaredInAFamilyFolder()
     {
-        string root = DeepSeek4LoadStageDocumentationTests.RepoRoot();
+        string root = LoraHostFixtures.RepoRoot();
         string models = Path.Combine(root, "TensorSharp.Models");
         var declaring = SourceFiles(models)
             .Where(f => Regex.IsMatch(Lex(File.ReadAllText(f)).Code, @"\bclass\s+ModelMultimodalInjector\b"))
@@ -324,7 +324,7 @@ public class MultimodalInjectorFamilyBoundaryTests
     /// </summary>
     private static HashSet<string> FamilyTypeNames()
     {
-        string models = Path.Combine(DeepSeek4LoadStageDocumentationTests.RepoRoot(), "TensorSharp.Models");
+        string models = Path.Combine(LoraHostFixtures.RepoRoot(), "TensorSharp.Models");
         string familyRoot = Path.Combine(models, "Models") + Path.DirectorySeparatorChar;
         var inFamilies = new HashSet<string>(StringComparer.Ordinal);
         var elsewhere = new HashSet<string>(StringComparer.Ordinal);

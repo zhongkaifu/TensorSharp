@@ -14,7 +14,7 @@ if (args.Length is < 1 or > 2)
 }
 
 string engine = Path.GetFullPath(args[0]);
-string unique = "TS_DSV41_ENV_PROBE_" + Environment.ProcessId + "_" + Guid.NewGuid().ToString("N");
+string unique = "TS_ENV_PROBE_" + Environment.ProcessId + "_" + Guid.NewGuid().ToString("N");
 const string threadsName = "TS_CPU_MOE_THREADS";
 string? originalManagedThreads = Environment.GetEnvironmentVariable(threadsName);
 var observations = new List<object>();

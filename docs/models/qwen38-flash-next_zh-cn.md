@@ -1058,7 +1058,7 @@ IQ4 的每个半字节都要从查找表做一次字节加载。该包中的 Q3_
 `get_int_from_table_16` 做法相同——再与每个激活行做点积，按形状每个输出行用 1、2 或 4 个 warp。它覆盖 Q8_0、Q2_0、Q3_K、
 Q4_K、Q5_K、Q6_K、IQ4_XS 和 IQ4_NL，也包括 decode 步（一行），所以一行的和只取决于形状，验证窗口中的一行仍与它自己的
 decode 步逐位一致（`Dsv4DenseRowInvarianceTests` 要求 2-16 行调用的每一行与单行调用一致，并与反量化权重相符）。router GEMV 每个
-专家用一个 256 线程的 block（`TS_DSV4_GEMV_BLOCK`），PLE 和 MTP 的 group norm 改为每个组一个 block（和不变）。
+专家用一个 256 线程的 block（始终开启；其 `TS_DSV4_GEMV_BLOCK` 开关已在 DeepSeek 的 S11 阶段移除），PLE 和 MTP 的 group norm 改为每个组一个 block（和不变）。
 
 4 行，RTX 5090，冷权重（us）：IQ4_XS 2560 -> 10240 33.4 -> 11.1；Q3_K 2560 -> 10240 32.8 -> 15.4；Q3_K 2560 -> 6144
 22.9 -> 10.7；Q4_K 2560 -> 6144 18.9 -> 11.9；Q2_0 2560 -> 12288 18.7 -> 11.9；Q6_K 6144 -> 2560 21.4 -> 11.8；Q8_0
@@ -1374,7 +1374,7 @@ decode 步的 router 是一个 512 x 2560 的 BF16 GEMV，随后在 512 个 soft
 选择每行用一个 warp。原来每次选取都是一次 shuffle argmax，每步要用三次 shuffle 同时传递分数、权重和专家编号；随后胜出的
 lane 按顺序重新扫描自己的 16 个分数。在 graph 捕获的 decode 剖析中，选择每层用 5.8 us，比它之前的 GEMV（4 行 5.1 us）还多。
 
-带键的选择（`ts_dsv4_moe_select_keys_f32`，`TS_DSV4_SELECT_KEYS`，默认开启）把每个排序分数变成一个 64 位键：保序的分数位在上，
+带键的选择（`ts_dsv4_moe_select_keys_f32`，始终开启；其 `TS_DSV4_SELECT_KEYS` 开关已在 DeepSeek 的 S11 阶段移除）把每个排序分数变成一个 64 位键：保序的分数位在上，
 专家编号的补码在下。键越大，分数越高；分数相同时专家编号越小，与 argmax 的顺序一致。
 
 - 每次选取是每步两次 shuffle 的键最大值。
@@ -1393,7 +1393,7 @@ RTX 5090，每个 graph 192 次启动，48 个冷 router 矩阵（每次调用 u
 | 1 | 2.78 | 4.83 | 3.11 |
 | 4 | 4.22 | 4.85 | 3.11 |
 
-引擎基准，ISTA `Q2_0`，MTP，同一构建（`TS_DSV4_SELECT_KEYS=0` 为 argmax）。每组两轮，交替运行。两组的贪心输出全部一致，
+引擎基准，ISTA `Q2_0`，MTP，同一构建（`TS_DSV4_SELECT_KEYS=0` 为 argmax，该开关此后已移除）。每组两轮，交替运行。两组的贪心输出全部一致，
 所有检查均通过：
 
 | 选择 | 长生成 | 4 行验证窗口 | 1 行步 | 4K / 16K 验证窗口 |

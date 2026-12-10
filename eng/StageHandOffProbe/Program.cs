@@ -7,11 +7,13 @@
 // source builds against trees that predate any counter (missing counters print as absent): run it from each tree and compare.
 //
 //   StageHandOffProbe MODEL [--backend cuda] [--stages 2] [--tp T] [--prompt P] [--decode D] [--repeats R] [--warm-prompt W] [--seed S]
-//                     [--deepseek-runtime] [--plain] [--step-marks]
+//                     [--plain] [--step-marks] [--tests-dll PATH]
 //
-// --tp T: T tensor-parallel ranks a stage (with --stages, the hybrid). --deepseek-runtime: a DeepSeek V4 / V4.1 GGUF loads as the
-// unified-runtime family (eng/validation/DeepSeekRuntimeHost's seam, set by reflection before the load) instead of the legacy
-// model. The census includes the tensor-parallel exchanges of GGML's ranked runs (RankExchanges, ... RankHostUpNs).
+// --tp T: T tensor-parallel ranks a stage (with --stages, the hybrid). The census includes the tensor-parallel exchanges of
+// GGML's ranked runs (RankExchanges, ... RankHostUpNs). --backend: cuda, ggml_cuda, ggml_vulkan, ggml_metal, ggml_cpu, mlx, cpu.
+// MODEL "fixture:NAME" (v41, v41-f32, v41-bf16, ...): DeepSeek V4.1's synthetic goldens fixture, written by the test assembly
+// (--tests-dll PATH: InferenceWeb.Tests.dll, its internal DeepSeekGoldens.WriteFixture by reflection) into a temporary
+// directory, for the Mac lanes' speed (Metal, MLX) on the fixtures every gate runs.
 //
 // Each repeat takes a fresh slot and its own pseudo-random prompt (no prefix reuse between repeats); one untimed warm-up
 // request of W prompt tokens and 8 decode steps runs first. Output lines (outputs belong in ignored artifacts/):
@@ -36,10 +38,37 @@ using TensorSharp.Runtime.Scheduling;
 
 if (args.Length < 1 || args[0].StartsWith("--", StringComparison.Ordinal))
 {
-    Console.Error.WriteLine("usage: StageHandOffProbe MODEL [--backend cuda] [--stages 2] [--tp T] [--prompt P] [--decode D] [--repeats R] [--warm-prompt W] [--seed S] [--deepseek-runtime]");
+    Console.Error.WriteLine("usage: StageHandOffProbe MODEL [--backend cuda] [--stages 2] [--tp T] [--prompt P] [--decode D] [--repeats R] [--warm-prompt W] [--seed S] [--plain] [--step-marks] [--tests-dll PATH]");
+    return 2;
+}
+// --deepseek-runtime selected DeepSeek's unified-runtime family while the legacy model was the default; the runtime is the only
+// DeepSeek V4.1 implementation since stage S10, so the flag is refused: exit 2 and one stderr line.
+if (args.Contains("--deepseek-runtime"))
+{
+    Console.Error.WriteLine("--deepseek-runtime was removed: DeepSeek V4.1 always loads as the unified-runtime family; drop the flag.");
     return 2;
 }
 string modelPath = args[0];
+if (modelPath.StartsWith("fixture:", StringComparison.Ordinal))
+{
+    int at = Array.IndexOf(args, "--tests-dll");
+    string tests = at >= 0 && at + 1 < args.Length ? Path.GetFullPath(args[at + 1]) : throw new ArgumentException("fixture: needs --tests-dll PATH (InferenceWeb.Tests.dll)");
+    // Written once (writing it initializes ggml's CPU backend, which a later backend of this process could not replace): the
+    // first run writes it and exits; runs after it read it.
+    string name = modelPath["fixture:".Length..], dir = Path.Combine(Path.GetTempPath(), "stage-handoff-probe", name);
+    string[] written = Directory.Exists(dir) ? Directory.GetFiles(dir, "*.gguf") : Array.Empty<string>();
+    if (written.Length == 0)
+    {
+        Directory.CreateDirectory(dir);
+        var goldens = Assembly.LoadFrom(tests).GetType("InferenceWeb.Tests.DeepSeekGoldens", throwOnError: true)!;
+        string path = (string)goldens.GetMethod("WriteFixture", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, new object[] { name, dir })!;
+        Console.WriteLine($"INFO fixture written: {path}; run again to probe it");
+        return 0;
+    }
+    modelPath = written[0];
+    Console.WriteLine($"INFO fixture {modelPath}");
+}
 string Arg(string name, string fallback)
 {
     int i = Array.IndexOf(args, name);
@@ -48,7 +77,8 @@ string Arg(string name, string fallback)
 var inv = CultureInfo.InvariantCulture;
 BackendType backend = Arg("--backend", "cuda") switch
 {
-    "cuda" => BackendType.Cuda, "ggml_cuda" => BackendType.GgmlCuda, "cpu" => BackendType.Cpu,
+    "cuda" => BackendType.Cuda, "ggml_cuda" => BackendType.GgmlCuda, "cpu" => BackendType.Cpu, "ggml_vulkan" => BackendType.GgmlVulkan,
+    "ggml_metal" => BackendType.GgmlMetal, "mlx" => BackendType.Mlx, "ggml_cpu" => BackendType.GgmlCpu,
     var b => throw new ArgumentException("unknown backend " + b),
 };
 int stages = int.Parse(Arg("--stages", "2"), inv), promptTokens = int.Parse(Arg("--prompt", "64"), inv);
@@ -61,10 +91,6 @@ int tp = int.Parse(Arg("--tp", "1"), inv);
 bool plain = args.Contains("--plain");
 // --step-marks: a MARK line before each decode step too (step<i>), so a profiler's trace splits into the steps.
 bool stepMarks = args.Contains("--step-marks");
-if (args.Contains("--deepseek-runtime"))
-    (typeof(ModelBase).Assembly.GetType("TensorSharp.Models.DeepSeek4Architecture", throwOnError: true)!
-        .GetField("DescriptorBuildsTheRuntimeFamily", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)
-        ?? throw new MissingFieldException("DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily")).SetValue(null, true);
 var placement = new ModelPlacementOptions { LayerSplitDegree = stages, LayerSplitRequested = stages > 1, TpDegree = tp };
 var load = Stopwatch.StartNew();
 using ModelBase model = ModelBase.Create(modelPath, backend, placement);
@@ -82,7 +108,8 @@ int[] Prompt(int length, int which)
 {
     var rng = new Random(seed * 7919 + which);
     // Ordinary ids (the low ids are often control tokens).
-    return Enumerable.Range(0, length).Select(_ => rng.Next(1000, Math.Max(1001, Math.Min(vocab, 30000)))).ToArray();
+    int lo = vocab > 2000 ? 1000 : 0;   // a synthetic fixture's small vocabulary: every id
+    return Enumerable.Range(0, length).Select(_ => rng.Next(lo, Math.Max(lo + 1, Math.Min(vocab, 30000)))).ToArray();
 }
 
 (double TtftMs, List<double> ItlMs, long PromptAlloc, long DecodeAlloc, Dictionary<string, long> PromptCensus, Dictionary<string, long> DecodeCensus,

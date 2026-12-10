@@ -419,7 +419,7 @@ internal static unsafe class DecodeKernelBench
     private static void Report(string label, double us, long bytes)
         => Console.WriteLine($"{label,-44} {us,9:F2} us  {bytes / (us * 1e3),7:F1} GB/s");
 
-    private static IntPtr Ptr(Tensor t) => Dsv4CudaEngine.Ptr(t);
+    private static IntPtr Ptr(Tensor t) => CudaStorage.DevicePtrOf(t);
 
     /// <summary>FromArray fills only the host side of a CUDA tensor; the raw-pointer kernels need
     /// the device copy.</summary>

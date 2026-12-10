@@ -1,9 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- DeepSeek V4.1 vision probe (docs/design/deepseek-unified.md §7.3): the legacy native encoder against the runtime tower
-       on real weights (span rows, encode time ABBA, block traces), and the runtime family's image answers. Built against an
-       already built tree (native libraries are not rebuilt; libGgmlOps is copied from that tree):
-         dotnet build -c Release eng/Dsv41VisionProbe [-p:TsTree=/path/to/tree]
-       The towers / legacy-lanes / trace / relayout modes call the legacy encoder (TSGgml_Dsv41Vision*) and go with it. -->
+  <!-- DeepSeek V4.1 vision probe (docs/design/deepseek-unified.md §7.3): the runtime family's image answers on real weights.
+       Built against an already built tree (native libraries are not rebuilt; libGgmlOps is copied from that tree):
+         dotnet build -c Release eng/Dsv41VisionProbe [-p:TsTree=/path/to/tree] -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net11.0</TargetFramework>

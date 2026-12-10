@@ -64,11 +64,11 @@ public sealed class CudaIqDenseRowsTests(ITestOutputHelper output)
         using var q81 = new Tensor(allocator, DType.UInt8, (long)MaxRows * (inDim / 32) * CudaKernels.Q81BlockBytes);
         using var single = new Tensor(allocator, DType.Float32, MaxRows, outDim);
         using var batched = new Tensor(allocator, DType.Float32, MaxRows, outDim);
-        allocator.Kernels.LaunchQuantizeQ81Rows(Dsv4CudaEngine.Ptr(input), Dsv4CudaEngine.Ptr(q81), inDim, MaxRows, stream, true);
+        allocator.Kernels.LaunchQuantizeQ81Rows(CudaStorage.DevicePtrOf(input), CudaStorage.DevicePtrOf(q81), inDim, MaxRows, stream, true);
         long qRow = inDim / 32 * CudaKernels.Q81BlockBytes;
 
         for (int r = 0; r < MaxRows; r++)
-            dk.DenseQ81Rows(Dsv4CudaEngine.Ptr(w), Dsv4CudaEngine.Ptr(q81) + (nint)(r * qRow), Dsv4CudaEngine.Ptr(single) + (nint)((long)r * outDim * sizeof(float)),
+            dk.DenseQ81Rows(CudaStorage.DevicePtrOf(w), CudaStorage.DevicePtrOf(q81) + (nint)(r * qRow), CudaStorage.DevicePtrOf(single) + (nint)((long)r * outDim * sizeof(float)),
                 ggmlType, outDim, inDim, rowBytes, 1, stream);
         allocator.Stream.Synchronize();
         float[] alone = Down(single, MaxRows * outDim);
@@ -76,8 +76,8 @@ public sealed class CudaIqDenseRowsTests(ITestOutputHelper output)
         float[] got = null;
         for (int rows = 2; rows <= MaxRows; rows++)
         {
-            allocator.Kernels.LaunchFillF32(Dsv4CudaEngine.Ptr(batched), MaxRows * outDim, float.NaN, stream);
-            dk.DenseQ81Rows(Dsv4CudaEngine.Ptr(w), Dsv4CudaEngine.Ptr(q81), Dsv4CudaEngine.Ptr(batched), ggmlType, outDim, inDim, rowBytes, rows, stream);
+            allocator.Kernels.LaunchFillF32(CudaStorage.DevicePtrOf(batched), MaxRows * outDim, float.NaN, stream);
+            dk.DenseQ81Rows(CudaStorage.DevicePtrOf(w), CudaStorage.DevicePtrOf(q81), CudaStorage.DevicePtrOf(batched), ggmlType, outDim, inDim, rowBytes, rows, stream);
             allocator.Stream.Synchronize();
             got = Down(batched, MaxRows * outDim);
             for (int i = 0; i < rows * outDim; i++)
@@ -134,16 +134,16 @@ public sealed class CudaIqDenseRowsTests(ITestOutputHelper output)
         using var batched = new Tensor(allocator, DType.Float32, MaxRows, outDim);
 
         for (int r = 0; r < MaxRows; r++)
-            dk.DenseF32Rows(Dsv4CudaEngine.Ptr(w), Dsv4CudaEngine.Ptr(input) + (nint)((long)r * inDim * sizeof(float)),
-                Dsv4CudaEngine.Ptr(single) + (nint)((long)r * outDim * sizeof(float)), ggmlType, outDim, inDim, rowBytes, 1, stream);
+            dk.DenseF32Rows(CudaStorage.DevicePtrOf(w), CudaStorage.DevicePtrOf(input) + (nint)((long)r * inDim * sizeof(float)),
+                CudaStorage.DevicePtrOf(single) + (nint)((long)r * outDim * sizeof(float)), ggmlType, outDim, inDim, rowBytes, 1, stream);
         allocator.Stream.Synchronize();
         float[] alone = Down(single, MaxRows * outDim);
 
         float[] got = null;
         for (int rows = 2; rows <= MaxRows; rows++)
         {
-            allocator.Kernels.LaunchFillF32(Dsv4CudaEngine.Ptr(batched), MaxRows * outDim, float.NaN, stream);
-            dk.DenseF32Rows(Dsv4CudaEngine.Ptr(w), Dsv4CudaEngine.Ptr(input), Dsv4CudaEngine.Ptr(batched), ggmlType, outDim, inDim, rowBytes,
+            allocator.Kernels.LaunchFillF32(CudaStorage.DevicePtrOf(batched), MaxRows * outDim, float.NaN, stream);
+            dk.DenseF32Rows(CudaStorage.DevicePtrOf(w), CudaStorage.DevicePtrOf(input), CudaStorage.DevicePtrOf(batched), ggmlType, outDim, inDim, rowBytes,
                 rows, stream);
             allocator.Stream.Synchronize();
             got = Down(batched, MaxRows * outDim);

@@ -299,7 +299,7 @@ logits。不加 gate 时，三轮中仍有一轮改变了 8 请求轮次的输�
 | 算法 | 草稿器 |
 |---|---|
 | `draft-head` | 逐 token 草稿头。主干 GGUF 中内嵌的 NextN / MTP（`{arch}.nextn_predict_layers`：Qwen 3.6、Qwen 3.8 27B、GLM 5.2、GLM-5.3）；通过 `--draft-model` 加载的 Gemma 4 独立 EAGLE 风格 `gemma4-assistant` GGUF，其草稿层读取**目标**最后一个 local / global 层的 KV（自身无 K/V）；通过 `--draft-model` 加载的 Qwen 3.8 Flash Next 共享 MTP 头 GGUF，它保留自己的 K/V，因此只对从位置 0 开始 prefill 的请求投机。 |
-| `block` | 通过 `--draft-model` 加载的块级草稿器：用于 Muse-Glimmer 与 Qwen 3.5 家族的 DFlash / DFlash2。DeepSeek V4.1 DSpark 是实验性的：`ggml_cuda` / `ggml_cpu` 上的 `deepseek41-dspark` 草稿器，训练模型已在 `ggml_cuda` 双 GPU 按层切分下通过初步文本/图像 HTTP 检查；尚不构成通用质量或吞吐验证。 |
+| `block` | 通过 `--draft-model` 加载的块级草稿器：用于 Muse-Glimmer 与 Qwen 3.5 家族的 DFlash / DFlash2。DeepSeek V4.1 的 DSpark：`deepseek41-dspark` 草稿器或 1017 的 `dflash` 导出，在每个后端上。 |
 | `ngram` | 无需权重：在序列自身的 token 上做后缀匹配。 |
 
 草稿被拒时，Qwen 3.5 家族或 Qwen 3.8 Flash Next 主干（共享解码运行时）无需第二次前向即可提交已接受行之后的
@@ -309,7 +309,7 @@ GatedDeltaNet 状态（GGML 计算图为每个验证行保留状态；逐算子�
 投机只在模型声明有收益（`SpeculationProfitable`）时启用，这由各模型自己决定：Qwen 3.5/3.6/3.8 与
 GLM 5.2 / GLM-5.3 在所有后端上；Gemma 4 在 ggml 后端（含 `ggml_cpu`）与纯 C# `cuda` 后端上；
 Qwen 3.8 Flash Next 在其可加载的所有后端上；GLM-5.3-Flash 在其 KDA 回滚可用时；Muse Spark 在 GGML 后端上（仅 n-gram），其原生 `--tp` 除外；Muse-Glimmer 在所有后端上；DeepSeek V4.1
-只在加载了自己的草稿器时；Nemotron-H 在所有后端上（n-gram 草稿或 Nemotron 3.5 MTP 头）；GPT OSS 在所有后端上（n-gram 草稿或 gpt-oss-20b DFlash 草稿器）。Mistral 3 与
+在所有后端上（n-gram 草稿或 DSpark 草稿器）；Nemotron-H 在所有后端上（n-gram 草稿或 Nemotron 3.5 MTP 头）；GPT OSS 在所有后端上（n-gram 草稿或 gpt-oss-20b DFlash 草稿器）。Mistral 3 与
 Hunyuan Dense 没有实现投机主干，对任何算法（包括 n-gram）都走标准 decode。在共享解码运行时之外，并发批次从不投机——当有多个
 序列在运行时，每个序列都走普通的批处理 / 回退步骤；运行时的统一步则在一次前向中验证每个投机请求的窗口。无法挂载的 `--draft-model`（草稿器不匹配或不完整，
 或模型拒绝投机）会在服务端启动时立即失败（`SpeculationStartupValidation`）。`--spec` 不会关闭 Radix
@@ -331,7 +331,7 @@ Hunyuan Dense 没有实现投机主干，对任何算法（包括 n-gram）都�
 | Hunyuan Dense | 默认 `ForwardBatch` 路径，使用 F32 分页缓冲。块量化（`q8_0` / `q4_0`）KV cache 会保留 KV 快照换入路径，该路径能精确处理这些 dtype。 | — |
 | Muse-Glimmer | 运行在共享解码运行时上：统一步把并发请求放在各自的请求槽位中批处理（39 个滑动窗口层保留 2560 单元的环），`--tp` 与 `--layer-split` 下同样如此。属于 Radix holder 家族（结束状态、检查点与检查点文件）。DFlash 需 `--draft-model`，n-gram 无需草稿模型。 | 与其他运行时家族相同：`--no-continuous-batching` / `TS_SCHED_DISABLE_BATCHED`。 |
 | Muse Spark | 在 `ggml_cuda` / `ggml_vulkan` 上，原生整模型执行器用自己的**序列 slot** 处理并发（每个 slot 在各层所在 GPU 上持有 F16 K/V，`ggml_cuda` 上 `--tp N` 时则按 KV 组切分到各 GPU；46 个滑动窗口层使用环形缓冲）：所有运行中请求的 decode 步共享一张带按序列掩码的计算图，同时到达的文本提示在一张图中 prefill，图像嵌入在图内替换占位行。完成的 slot 会被保留并移交给延续该会话的请求（可先回退），模板前导与共享系统提示会被写入一个检查点 slot，再克隆进新会话。按层切分在 CUDA GPU 间流水化 prefill 时，单个 prompt 按模型选择的步长 prefill（8,192 token；见下文 `TS_SCHED_SOLO_PREFILL_CHUNK`）。逐算子路径（`TS_MUSE_SPARK_NATIVE=0`，以及 `ggml_vulkan` 上的 `--tp`）属于 Radix 页面家族；它的打包分页 `ForwardBatch` 需要 F32 KV 且只接受纯文本请求。 | `TS_MUSE_SPARK_NATIVE=0` 选择逐算子路径；`TS_MUSE_SPARK_PLAN_SLOTS` 在放置规划中预留 slot；`TS_MUSE_SPARK_PIPELINE=0` 关闭流水化 prefill（见 [Muse Spark 卡片](models/muse-spark_zh-cn.md#选项)）。 |
-| DeepSeek V4.1 | 没有 `ForwardBatch`：压缩注意力缓存没有分页布局。并发由原生执行器的序列 slot 承担（纯 C# `cpu` 与直连 CUDA `cuda` 执行器保持串行）。默认启用的 token 批量融合 decode 每步只读一遍权重，最多 16 个序列，更多时分窗口执行；加载了 DSpark 草稿器时不启用。V4.1 会把已结束会话的 slot 保留给它的下一轮（加载了 DSpark 草稿器时不保留）。 | `TS_BATCHED_FUSED_DECODE=0`；V4.1 保留 slot 的预算由 `TS_DSV41_RETAINED_CACHE_MB`（默认 2048）决定。 |
+| DeepSeek V4.1 | 共享解码运行时（`DeepSeek41RuntimeModel`）。每个请求有自己的 slot：滑动窗口环、压缩注意力缓存、压缩器状态环与 Engram token 历史。运行中请求的各步在每个后端上作为一个计算图运行，`--tp`、`--layer-split` 及其混合放置下也是如此。已结束的会话与检查点通过运行时的 holder 适配器保留；按位置寻址的状态按位置回退。投机使用 n-gram 草稿或 DSpark 草稿器（`--draft-model`）。在四张 A40 上，30 个两轮会话的第二轮全部复用了前缀，已移除的引擎只复用了 14 个（[卡片](models/deepseek41_zh-cn.md#服务与-kv-复用)）。 | 与每个运行时家族一样使用 `--no-continuous-batching` / `TS_SCHED_DISABLE_BATCHED`。 |
 | Qwen 3.8 Flash Next（`qwen4exp`） | 共享解码器运行时（`Qwen4ExpRuntimeModel`），与 Qwen 3.5 相同的 slot、批量步与保留机制，另加该家族的 hyper-connection 流、PLE n-gram 行与 QSA。`--layer-split N` 按整层放置，`--tp N` 在 GGML 与 `cuda` 上运行按 rank 的图。共享 MTP 头或 DFlash2 草稿器（`--draft-model`）负责投机。`--backend cuda` 同样运行这一运行时，其图运行在 CUDA 图执行器上。 | `TS_RETAINED_FUSED_CACHE_MAX=0` 关闭保留；`TS_MOE_HOT_TIER_GB` 设定主机专家在加速器上的 tier 大小。 |
 | DiffusionGemma | 运行在共享解码运行时上的独立文本扩散路径。`Forward(int[] tokens)` 刻意不支持；生成会迭代去噪固定长度 canvas block，每一步都是基于提示缓存的一张计算图。Web UI 请求共享 `DiffusionBatchScheduler`，在 block 之间接纳并发请求。 | `DIFFUSION_STEPS`、`DIFFUSION_MAX_BATCH`。 |
 
@@ -345,21 +345,21 @@ Hunyuan Dense 没有实现投机主干，对任何算法（包括 n-gram）都�
 - **页面**：主机 slab 上的 KV 快照或模型自己的分页块，用于没有续接 holder 的家族（Mistral 3、
   Hunyuan Dense、Muse-Glimmer）。
 - **终态（end state）**：模型自己持有的续接状态。Gemma 4、Qwen 3.5 / 3.6 / 3.8 家族（`qwen35`、
-  `qwen35moe`、`qwen3next`）、Qwen 3.8 Flash Next、Nemotron-H（其状态包含 Mamba-2 conv 与 SSM 状态）与 GPT OSS 可以复制它，因此已结束的会话会被保留给下一轮，
+  `qwen35moe`、`qwen3next`）、Qwen 3.8 Flash Next、Nemotron-H（其状态包含 Mamba-2 conv 与 SSM 状态）、GPT OSS 与 DeepSeek V4.1 可以复制它，因此已结束的会话会被保留给下一轮，
   共享公开前缀末尾的状态会被做成检查点并克隆到每个新会话中。前提是它们运行按请求的状态：
   GGML 后端上使用 fused holder 的 Gemma 4，以及在共享解码运行时 slot 上、递归状态可复制时的 Qwen 3.5 家族、
-  Flash Next 与 Nemotron-H（多节点流水线除外），且 `TS_PER_SEQ_FUSED=0` 时一律没有。GPT OSS 在所有后端上都通过运行时 slot 做到这一点。其他情况下只续接主缓存。
-  GLM 5.x（原生执行器）与 DeepSeek V4.1 无法复制原生 slot：只能把它整体交给延续该会话的那一轮（只在
-  `TS_RETAINED_FUSED_CACHE_MAX` 不为 0 时；V4.1 在加载了 DSpark 草稿器时不交出），也不做共享前缀检查点。
+  Flash Next 与 Nemotron-H（多节点流水线除外），且 `TS_PER_SEQ_FUSED=0` 时一律没有。GPT OSS 与 DeepSeek V4.1 在所有后端上都通过运行时 slot 做到这一点。其他情况下只续接主缓存。
+  GLM 5.x（原生执行器）无法复制原生 slot：只能把它整体交给延续该会话的那一轮（只在
+  `TS_RETAINED_FUSED_CACHE_MAX` 不为 0 时），也不做共享前缀检查点。
 
 预算沿用已有的开关：`TS_PREFIX_CHECKPOINTS_MAX` 约束公共检查点，`TS_RETAINED_FUSED_CACHE_MAX` 约束保留的
 按会话终态（未设置时取调度器的运行中请求上限且至少为 4，使每个并行运行的请求都保有自己会话的状态；
-字节数由显存而不是这个数量约束），家族自己的字节上限（`TS_DSV41_RETAINED_CACHE_MB`）仍然生效。复用要求
+字节数由显存而不是这个数量约束）。复用要求
 渲染出的 token 完全相同（包括工具 schema、聊天模板与思考设置），止于每个模型可续接的边界与显式的缓存断点，
 并且总会留下至少一个 prompt token 去计算。下文的会话作用域规则照常适用，媒体身份也一样（区间以内容为键，
 复用长度不会切断区间）。复用能否越过媒体区间取决于各家族的前缀缓存能力：Gemma 4、Qwen 3.5 / 3.6 / 3.8
-家族、Qwen 3.8 Flash Next 与 GPT OSS 可以越过；其他树家族（Mistral 3、Nemotron-H、Muse-Glimmer、Hunyuan Dense、
-GLM 5.x、DeepSeek V4.1）的复用止于第一张图片、视频帧或音频片段。DiffusionGemma
+家族、Qwen 3.8 Flash Next、GPT OSS 与 DeepSeek V4.1 可以越过；其他树家族（Mistral 3、Nemotron-H、Muse-Glimmer、Hunyuan Dense、
+GLM 5.x）的复用止于第一张图片、视频帧或音频片段。DiffusionGemma
 与图像/视频模型不使用它。
 
 在 Mac 上，字节数由 macOS 能给出的内存约束。那里 GPU 与其他一切共用同一块内存，保留的状态与权重一样被固定（wired），
@@ -382,8 +382,8 @@ GPU 内存耗尽；现在会先淘汰这些保留的 holder。
 模型可能无法从按字节保存的分页快照重建完整续接状态，但仍可拥有自包含的 per-request fused holder。
 模型声明 `SupportsRetainedFusedCache` 后，正常结束的 holder 会成为其会话在 Radix 树中的终态；同一会话的
 后续请求精确扩展已记录的 token 前缀时，再把它重新绑定给新请求。Gemma 4 保留其环形 attention K/V；
-Qwen 3.5/3.6/3.8 与 Qwen 3.8 Flash Next 保留请求的 slot（attention K/V 与递归状态）；DeepSeek V4.1 保留原生
-slot（加载了 DSpark 草稿器时不保留）。`TS_RETAINED_FUSED_CACHE_MAX=0` 关闭保留，也包括 GLM 5.x 交出的原生 slot
+Qwen 3.5/3.6/3.8 与 Qwen 3.8 Flash Next 保留请求的 slot（attention K/V 与递归状态）；DeepSeek V4.1 保留请求的
+slot（其缓存、压缩器状态与 Engram 历史）。`TS_RETAINED_FUSED_CACHE_MAX=0` 关闭保留，也包括 GLM 5.x 交出的原生 slot
 （原生执行器，一个 slot）。带作用域的会话在主（N=1）缓存上结束的请求，在 fused 步骤接管模型时也会以同样方式
 保留，因此不会因为另一个会话插在它两轮之间到达而丢失自己的状态。
 
@@ -414,7 +414,7 @@ slot 需要更多空间时一次扩容一个缓存张量，所以扩容只需要
 **会话作用域。** 每个 `SequenceState` 携带一个 `CacheScope`（不透明的哈希）以及它的公开边界
 `SharedPrefixTokens`（开头的 system/developer 消息加工具声明）。其他作用域产生的状态只能复用到
 这个公开前缀为止：通过被克隆的共享前缀检查点，或者把 live cache 回退到恰好这个前缀（这是没有检查点的
-模型——例如 DeepSeek V4.1——唯一的公开复用；新请求的预填充本来也会覆盖这个缓存，存在检查点时仍优先使用
+模型——例如 GLM 5.x——唯一的公开复用；新请求的预填充本来也会覆盖这个缓存，存在检查点时仍优先使用
 检查点）。绝不会采纳、回退进入或移走另一个会话的保留 holder，绝不会越过公开前缀续接它的 live cache，
 公开前缀之后的页面属于其作用域（Radix 树把作用域记在节点上）。带作用域的
 请求也不会克隆比自己公开前缀更长的检查点。作用域由 chat 层给出：
@@ -438,7 +438,7 @@ chat 层的原始 token 拼接遵循同样的身份。每个生成的回合都�
 生成回合（不只是最新一个），就会延续该会话的作用域，包括其后续回合留下的状态；而确定性（贪心）
 回复可以在本服务器之外复现。这样的请求只会复用它自己发来的 token，但 `cached_tokens` 会反映其提示
 与该会话后续回合匹配到多远：页面家族上是整页，Gemma 4 上是 holder 末尾的少数 token，
-在支持精确原生回退的模型（DeepSeek V4.1）上更远。需要严格隔离的客户端应使用 Web UI / TensorAgent
+在状态按位置回退的模型（DeepSeek V4.1）上更远。需要严格隔离的客户端应使用 Web UI / TensorAgent
 的 `sessionId`；无状态 API 目前还没有按请求的缓存键。
 
 **媒体身份。** 每张图片、视频帧（对）和音频片段都以其字节的 SHA-256 标识。Base64 附件（OpenAI
@@ -451,7 +451,7 @@ chat 层的原始 token 拼接遵循同样的身份。每个生成的回合都�
 图片之前的全部内容。
 
 无法精确越过媒体续接缓存的模型声明 `SupportsReuseAcrossMediaSpan = false`，此时复用止于第一个媒体区间。
-Radix 树从各家族的前缀缓存能力中读取这条规则，只有 Gemma 4、Qwen 3.5/3.6/3.8 家族、Qwen 3.8 Flash Next 与 GPT OSS 能越过媒体区间续接（见
+Radix 树从各家族的前缀缓存能力中读取这条规则，只有 Gemma 4、Qwen 3.5/3.6/3.8 家族、Qwen 3.8 Flash Next、GPT OSS 与 DeepSeek V4.1 能越过媒体区间续接（见
 [Radix 前缀缓存](#radix-前缀缓存)）。Gemma 4 使用绝对位置。Qwen 3.5/3.6 的 M-RoPE 提示位置在图片
 之后被压缩，位置表之外的每个 token（decode、投机 verify、文本续接）都按其 KV 下标加上该序列的
 M-RoPE 偏移（delta）旋转，而每个 holder、检查点和检查点文件（格式版本 2）都保存这个 delta；因此后续
@@ -508,7 +508,7 @@ Qwen 3.5/3.6 声明为 `false`，因为 decode 使用绝对下标。
 | `TS_SCHED_DECODE_QUANTUM` | `256` | 在偏回退路径中，允许切换序列前的 decode token 数。 |
 | `TS_PER_SEQ_FUSED` | `1` | fused 能力模型上的并发（N≥2）序列走 per-request 融合 Forward，每个序列有自己的设备端 K/V holder；设为 `0` 改走逐算子批处理分页路径，其 K/V 位于共享的主机块池（设备内存更少、decode 速率更低、没有保留的 holder）。 |
 | `TS_BATCHED_FUSED_DECODE` | `1` | `0` 在 per-seq fused 路径内关闭真正的 token 批量融合 decode（一张图同时 decode 全部 N 个序列）。 |
-| `TS_RETAINED_FUSED_CACHE_MAX` | 运行中请求上限，至少 `4` | 对声明支持保留 holder 的模型，为下一轮保留多少个已结束会话的终态：Gemma 4 K/V、Qwen 3.5/3.6/3.8 的 attention K/V 与 GDN 递归状态、Qwen 3.8 Flash Next 的按序列 holder、DeepSeek V4.1 的原生 slot，以及 GLM 5.x 交出的原生 slot。每个都会占用模型完整的 per-request 续接状态。未设置时跟随 `TS_SCHED_MAX_RUNNING_SEQS`，使每个并行运行的请求都保有自己的终态；`0` 关闭保留。 |
+| `TS_RETAINED_FUSED_CACHE_MAX` | 运行中请求上限，至少 `4` | 对声明支持保留 holder 的模型，为下一轮保留多少个已结束会话的终态：Gemma 4 K/V、Qwen 3.5/3.6/3.8 的 attention K/V 与 GDN 递归状态、Qwen 3.8 Flash Next 的按序列 holder、DeepSeek V4.1 的运行时 slot，以及 GLM 5.x 交出的原生 slot。每个都会占用模型完整的 per-request 续接状态。未设置时跟随 `TS_SCHED_MAX_RUNNING_SEQS`，使每个并行运行的请求都保有自己的终态；`0` 关闭保留。 |
 | `TS_PREFIX_CHECKPOINTS_MAX` | `4` | Radix 树在共享提示前缀结束处（由 chat 层在请求上标记的边界）保留多少个模型完整状态的检查点；每个新会话从其中一个的副本开始。适用于能复制自身状态的模型（GGML 后端上的 Gemma 4；共享解码运行时上的 Qwen 3.5/3.6/3.8 与 Qwen 3.8 Flash Next，只要其 slot 的递归状态可复制，多节点流水线除外）。一个提示在每个声明的边界（系统指令末尾与整个共享前缀末尾）各发布一个检查点，因此 4 可覆盖同时预热两种思考模式的主机；`0` 关闭检查点。 |
 | `TS_MM_EMBEDDING_CACHE_MB` | 主机内存的 1/64，512-4096 MB | 视觉/音频嵌入缓存的字节预算，缓存以媒体内容（SHA-256）为键；超出后淘汰没有被已准备提示引用的最近最少使用条目。 |
 | `TS_KV_INITIAL_TOKENS` | `0` | 缓存创建时、任何请求声明预算之前分配的 K/V token 数；`0` 沿用引擎策略（显式 `MAX_CONTEXT` 时为整个窗口）。在 `--backend cuda` 上，共享解码运行时让每个请求都在自己的 slot 里运行，因此取 `0` 时它的主缓存无论 `MAX_CONTEXT` 是多少都从一个新 slot 的大小（1,024 个单元）起步，`MAX_CONTEXT` 只限定窗口上限。缓存仍按需增长。 |

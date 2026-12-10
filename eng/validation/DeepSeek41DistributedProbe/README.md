@@ -8,9 +8,8 @@ Teacher forcing keeps inputs identical after a greedy near-tie. Its timings are
 diagnostics, not a throughput benchmark. A worker returning from its loop is
 recorded separately from a completed driver numerical run.
 
-`--family runtime` loads the GGUF as the unified-runtime family (`DeepSeek41RuntimeModel`, through the serving seam
-that `eng/validation/DeepSeekRuntimeHost` sets) instead of the legacy model, which `--family legacy` (the default) keeps
-until the descriptors switch. Give every node the same `--family`.
+A DeepSeek V4.1 GGUF loads as the unified-runtime family (`DeepSeek41RuntimeModel`), the only DeepSeek V4.1
+implementation; `--family`, which chose between it and the legacy model before the switch, is refused.
 
 For whole-layer placement, replace `--tp N` with `--layer-split N` on **both**
 nodes; retain the same `--tp-node-id` and `--tp-peers` arguments. `N` is the GPU
@@ -24,17 +23,9 @@ the probe uses that model's tokenizer and saves the exact IDs and text SHA256.
 Do not reuse a synthetic fixture's small token IDs for another vocabulary: they
 can denote unused special tokens and yield an uninformative zero-vector case.
 
-`--backend cuda` selects the direct-CUDA engine: single-process, or, with
-`--layer-split N --tp-node-id K --tp-peers ...`, one pipeline stage per node
-(DeepSeek V4.1 only; distributed `--tp` stays `ggml_cuda`). The driver (node 0)
-must run the last stage, the default `TENSORSHARP_LAYER_SPLIT_DRIVER_STAGE`.
-Both stages run the same kernels as the single-process engine and exchange
-their boundary state losslessly, so the driver's vectors are expected to be
-**bit-identical** to a single-process `--backend cuda` control with the same
-settings (set `TS_DSV41_ENGRAM_DEVICE=0` on the control: distributed stages
-keep the Engram tables host-mapped unless it is 1). Every node must use the
-same `MAX_CONTEXT`, `TS_DSV4_UBATCH` and CUDA routing variables; a node whose
-settings differ refuses at load.
+`--backend cuda` runs the CUDA graph executor in one process only; distributed `--tp` and `--layer-split` run on
+`ggml_cuda`, where the driver (node 0) runs the last stage (the default `TENSORSHARP_LAYER_SPLIT_DRIVER_STAGE`). Every
+node must use the same checkpoint and `MAX_CONTEXT`.
 
 Retain native per-device ownership diagnostics: seeing two visible devices
 alone does not establish that both execute model layers. When local controls
@@ -52,27 +43,10 @@ dotnet build eng/validation/DeepSeek41DistributedProbe/DeepSeek41DistributedProb
   -c Release -p:TensorSharpSkipGgmlNative=true -p:TensorSharpSkipMlxNative=true
 ```
 
-Generate the existing independent F32 fixture; the second command adds only the
-typed empty BPE merges required by managed tokenizer loading. Its manifest
-asserts every tensor is unchanged. This synthetic model does not produce useful
-language and cannot establish checkpoint quality or production performance.
-
-```bash
-python eng/dsv41-fixture.py artifacts/dsv41-fixture --f32 --cuda-index
-fixture_sha=$(sha256sum artifacts/dsv41-fixture/deepseek41-fixture.gguf | cut -d' ' -f1)
-python eng/validation/prepare-dsv41-managed-fixture.py \
-  --source artifacts/dsv41-fixture/deepseek41-fixture.gguf \
-  --source-sha256 "$fixture_sha" --output-dir artifacts/dsv41-managed-fixture
-```
-
-For quantized cross-node coverage, generate a separate fixture with
-`--k-mix --cuda-index --moe-intermediate-size 2304` and prepare its managed
-copy the same way. Its Q2_K gate/up and Q3_K down tensors have nine hidden
-quantization blocks, so four global ranks receive uneven strips that rotate
-across layers. The embedding width, layer/expert counts and tokenizer remain
-synthetic; this is not the full checkpoint's geometry or quality. The default
-256-wide fixture is unchanged and has only one down quantization block, which
-cannot be split across four global ranks.
+Any DeepSeek V4.1 GGUF works: a real checkpoint, or a synthetic one such as the
+fixtures the test project writes (`InferenceWeb.Tests/Fixtures/DeepSeek/README.md`).
+A synthetic model does not produce useful language and cannot establish checkpoint
+quality or production performance.
 
 Use a fresh output directory on every attempt. Set `LD_LIBRARY_PATH` to the
 native build directory and give both nodes the identical model and token files.
@@ -84,11 +58,10 @@ qualify an RDMA or low-latency fabric.
 
 ```bash
 probe=eng/validation/DeepSeek41DistributedProbe/bin/Release/net11.0/DeepSeek41DistributedProbe.dll
-model=artifacts/dsv41-managed-fixture/deepseek41-fixture.gguf
-tokens=artifacts/dsv41-managed-fixture/tokens.json
+model=PATH/TO/deepseek41.gguf
+tokens=PATH/TO/tokens.json
 weights_id=$(sha256sum "$model" | cut -d' ' -f1)
-export TS_DSV41_YOCO_KEEP=0 TS_DSV41_SPARSE_FA=0 TS_DSV41_COMPACT_RAW_GATHER=0
-export MAX_CONTEXT=256 TS_DSV4_UBATCH=32
+export TS_DSV41_YOCO_KEEP=0 MAX_CONTEXT=256
 
 # First collect local controls, with no distributed configuration in the environment.
 dotnet "$probe" --model "$model" --tokens "$tokens" --weights-id "$weights_id" \
@@ -101,7 +74,7 @@ dotnet "$probe" --model "$model" --tokens "$tokens" --weights-id "$weights_id" \
   --output artifacts/dsv41-probe-node0 --tp 2 --tp-node-id 0 --tp-peers "$PEERS"
 
 # Compare every vector and its operation/input identity. Choose gates before
-# examining results; these tight values are intended for the F32 fixture.
+# examining results; these tight values are intended for an F32 synthetic fixture.
 python eng/validation/compare-deepseek41-distributed.py \
   artifacts/dsv41-probe-local2/probe.json artifacts/dsv41-probe-node0/probe.json \
   --max-absolute-error 0.00002 --max-rmse 0.00002 \
@@ -110,13 +83,7 @@ python eng/validation/compare-deepseek41-distributed.py \
 ```
 
 Also run a one-GPU control and two nodes with `--tp 1` to cover two global
-ranks. For independent architectural validation, run
-`eng/tests/dsv41-inference.py` against the original F32 fixture and native
-library with `--backend CUDA --gpus 2 --tp 2 --atol 2e-5 --rtol 2e-5`; its
-PyTorch oracle covers prefill, decode, chunking, reset and native cache state.
-`ctest -R '^deepseek41-distributed-moe-numerical$'` separately tests global
-weight-strip coverage, both-node outputs and collective failure recovery with
-CPU devices and a simulated transport. Neither replaces real TCP/GPU tests.
+ranks.
 
 For the published 1017 checkpoint, verify **all** shard hashes against its
 immutable repository revision outside timed inference. Repeat fixed-token
@@ -137,15 +104,6 @@ input records `repo`, a full immutable commit `revision`, `quant`, and
 Existing `verified` flags in an input manifest are ignored; bytes are reread.
 The output is written incrementally, and an interrupted `running` report or a
 failed hash never qualifies as verified.
-
-For HTTP fixture controls, make another derived copy with
-`prepare-dsv41-managed-fixture.py --byte-tokenizer`. This replaces only the
-256 vocabulary strings with GPT-2's reversible byte alphabet (ID `b` encodes
-byte `b`) and adds the empty merges table; the manifest verifies all 142 model
-tensor hashes. Keep the original numerical fixture and its token IDs separate.
-The original `t0`–`t255` vocabulary cannot encode arbitrary English prompts;
-nonempty HTTP prompts can therefore tokenize to zero tokens. Byte vocabulary
-enables protocol testing, not language quality.
 
 Use `eng/validation/run-parallel-case.py` around CLI/server launches to retain
 source/binary identity, telemetry and shutdown results. Record both nodes'

@@ -51,10 +51,10 @@ public sealed class Qwen4ExpPrefillKernelTests
             try
             {
                 // The scan takes a device array of the sequences' state pointers.
-                using var ptrs = Up(allocator, stateTensors.SelectMany(t => BitConverter.GetBytes((long)Dsv4CudaEngine.Ptr(t))).ToArray());
+                using var ptrs = Up(allocator, stateTensors.SelectMany(t => BitConverter.GetBytes((long)CudaStorage.DevicePtrOf(t))).ToArray());
                 using var scrT = Up(allocator, scr);
                 using var core = new Tensor(allocator, DType.Float32, (long)nSeq * rowsPerSeq * H * HD);
-                gk.KdaScan(Dsv4CudaEngine.Ptr(scrT), Dsv4CudaEngine.Ptr(ptrs), Dsv4CudaEngine.Ptr(core), rowsPerSeq, nSeq, H,
+                gk.KdaScan(CudaStorage.DevicePtrOf(scrT), CudaStorage.DevicePtrOf(ptrs), CudaStorage.DevicePtrOf(core), rowsPerSeq, nSeq, H,
                     allocator.Stream.Handle);
                 allocator.Stream.Synchronize();
                 return (Down(core, nSeq * rowsPerSeq * H * HD), stateTensors.Select(t => Down(t, H * HD * HD)).ToArray());

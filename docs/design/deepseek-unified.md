@@ -8,10 +8,11 @@
 > remaining synthetic fixture and frozen cases go. Only V4.1 (`deepseek41`, the 1017 included) moves onto the runtime. The
 > sections below keep the V4 design, measurements and stage history as the record; rows and gates that served V4 only are
 > marked "removed (D16)". V4 branches inside the legacy files V4.1 still runs on, inside the runtime base class
-> `DeepSeek4RuntimeModel` and in native code go with the legacy in S11.
+> `DeepSeek4RuntimeModel` and in native code go with the legacy in S11 (done).
 
-Status: design, plus stage S0's Mac part (synthetic fixtures and the legacy's outputs frozen per Mac lane,
-[§5](#5-the-legacy-baseline-stage-s0)). Written 2026-12-02 on `feature/deepseek-unified`, cut from `origin/main` b3eff80e.
+Status: **stages S10 (switch) and S11 (deletion) are done on `wip/dsv4-s10`** ([§7.11](#711-s10-and-s11-status-the-switch-and-the-deletion)):
+V4.1 runs only on `DeepSeek41RuntimeModel`, on every backend, and the legacy engines, their exports, eng tools and
+variables are deleted ([§9](#9-options-and-settings)). The sections below are the design and the stage record. Written 2026-12-02 on `feature/deepseek-unified`, cut from `origin/main` b3eff80e.
 ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with `TENSORSHARP_GGML_NO_UPDATE=1`. Every statement about
 TensorSharp comes from the code at b3eff80e; statements about the CUDA lanes come from earlier campaigns' records
 (`docs/models/deepseek41.md`, `docs/deepseek41_validation.md`) until stage S0's VM part re-measures them on 2x (4x A40).
@@ -360,7 +361,8 @@ Engram; those are TensorSharp code (AGENTS.md).
 ### 5.1 Synthetic fixtures and frozen goldens (Mac, done)
 
 `InferenceWeb.Tests/Fixtures/DeepSeek/LegacyGoldens/<lane>.json`, read by `DeepSeekGoldens.cs`, checked by
-`DeepSeekFrozenGoldensTests`, written by `eng/validation/freeze-deepseek-goldens.sh` (README beside the files):
+`DeepSeekFrozenGoldensTests`, written by `eng/validation/freeze-deepseek-goldens.sh` (deleted with the legacy in S11; the
+files are the record now; README beside the files):
 
 * Fixtures written in process (no Python, no download; a missing fixture cannot skip): `Dsv4SyntheticFixture` (new, the
   first `deepseek4` fixture: ratios `[0,4,128,4,0]`, CSA + indexer, HCA, a hash-routed layer, the HC head mixer),
@@ -1262,6 +1264,28 @@ Before S9's mapping, every node copied the 126 GiB table into anonymous memory, 
 undeclared until this run). A relayed VM1 + VM2 attempt held one VM's GPU lock while waiting for the other's and was stopped
 (coordinator 12-03).
 
+### 7.11 S10 and S11 status: the switch and the deletion
+
+* **Switch (S10).** `DeepSeek41Architecture` builds `DeepSeek41RuntimeModel` with `ServingContract.SharedRuntime`, on
+  `cpu`, `ggml_cpu`, `ggml_metal`, `ggml_vulkan`, `ggml_cuda`, `cuda` and `mlx`. TP, layer split and the hybrid run on the
+  multi-device backends; multi-node layer split and TP run on `ggml_cuda` only (the `--backend cuda` distributed layer
+  split went with the direct-CUDA engine). n-gram speculation needs no drafter; DSpark runs on every backend. A q8_0 /
+  q4_0 KV cache is refused and F32 narrows to F16 with a notice. `--n-cpu-moe` / `--cpu-moe` use the shared host-expert
+  path, and `--cpu-moe-threads` behaves as for every other family (GLM-5.x stays the one exception). Vision works through
+  the companion or `--mmproj`. Real weights were measured on `ggml_cuda` only (§7.5-7.10).
+* **Deletion (S11).** The legacy managed family and executors, the native whole-model graph and its exports, the
+  direct-CUDA engine, the legacy-only tests and the eng tools that drove them are deleted; the frozen goldens
+  (`InferenceWeb.Tests/Fixtures/DeepSeek/`) keep the legacy's outputs as the oracle. The eng tools refuse `--runtime`,
+  `--deepseek-runtime` and `--family` with exit 2. Every variable §9 marks removed is in
+  `RemovedCliFlags.RemovedEnvironmentVariables` with its advice; the three loader variables were renamed.
+* **Still owed on a Linux CUDA box.** The native Linux/CUDA build of the edited `ggml_ops_dsv4_fused.cu` and
+  `ggml_ops_attention_precision.cu`; the `ggml_cuda` / `cuda` / `ggml_vulkan` pins of the DeepSeek suites; the TensorAgent
+  catalog re-measure; and §3.15's removal of the kernels left without a caller, with its PTX regeneration (none of the
+  `native/kernels` sources or committed PTX changed in S11).
+* **Docs.** The V4.1 card (+ zh-cn) was rewritten for the runtime; the env matrices, USAGE, FEATURES, MODEL_DOWNLOADS,
+  PROJECT_STATUS, DEVELOPMENT, PAGED_ATTENTION, the capability reference, benchmarks, qwen38-flash-next (+ zh-cn) and the
+  website were swept; `deepseek41_validation.md` stays as a dated record of the removed engines.
+
 ## 8. Decisions
 
 Decided by the coordinator on 2026-12-02/03 (binding for every stage): D1-D15 as recommended, with D3's fallback (an
@@ -1414,30 +1438,31 @@ No CLI flag is DeepSeek-specific; the generic flags keep their spelling (`--back
 `--tp-node-id`/`--tp-peers`, `--n-cpu-moe`/`--cpu-moe`/`--cpu-moe-threads`, `--draft-model`, `--spec-*`, `--mmproj`,
 `--kv-cache-dtype`, `--think`); `--tp` on V4.1 changes meaning (D3) and V4 gains it (D2). Environment variables (all read
 sites in [§2](#2-inventory-and-gaps)'s engines); "removed" = an entry in `RemovedCliFlags.RemovedEnvironmentVariables` whose
-advice names the replacement, added in S11 once no source file reads the name (`NoSourceFile_StillReadsARemovedEnvironmentVariable`):
+advice names the replacement, added in S11 once no source file reads the name (done) (`NoSourceFile_StillReadsARemovedEnvironmentVariable`):
 
 | Variable | Today | Action | Replacement / advice |
 |---|---|---|---|
-| `TS_DSV41_YOCO_KEEP` | V4.1 YOCO keep (140; 0 off) | **keep** (D5) | read by the runtime family; still refused where YOCO cannot apply, with the legacy's message |
-| `TS_DSV4_UBATCH` | prefill micro-batch | remove | the runtime's prompt step width (family hook, D1); scheduler budgets `TS_SCHED_*` |
-| `TS_DSV4_THREADS` | CPU threads | remove | `TS_CPU_THREADS` (managed), the ggml CPU thread setting of the runtime |
-| `TS_DSV4_PERF`, `TS_DSV4_NODE_DUMP(_LIMIT)`, `TS_DSV41_TRACE_DIR`, `TS_DSV4_CPU_TRACE_DIR/_NT`, `TS_DSV4_CPU_DEBUG`, `TS_DSV4_CUDA_TRACE_DIR/_DEBUG/_SYNCDBG`, `TS_DSV41_VISION_TRACE_DIR` | observers of deleted engines | remove | the runtime's node profile / step census and `ForcedLogitProbe` (nothing would implement a DeepSeek-only trace; Glimmer D8) |
-| `TS_DSV4_VRAM_RESERVE_MB`, `TS_DSV4_GRAPH_CACHE`, `TS_DSV4_GRAPH_CACHE_HEADROOM_MB` | native reserve / graph LRU | remove | runtime device budget (`GpuMemoryBudget`) and graph caches |
-| `TS_DSV4_FUSED`, `TS_DSV4_FA`, `TS_DSV4_GATHER`, `TS_DSV41_SPARSE_FA`, `TS_DSV41_COMPACT_RAW_GATHER`, `TS_DSV41_MQA_DECODE` | kernel/path selectors | remove | "the runtime picks the faster kernel per device (measured)" |
-| `TS_DSV41_ALLOW_NON_CUDA_GPU` | Metal/Vulkan opt-in | remove | "not needed: V4.1 runs on every GGML backend" |
-| `TS_DSV41_KV_MIRRORS`, `TS_DSV41_TP_HOST_TOKENS`, `TS_DSV41_HOST_LANE`, `TS_DSV41_LOOKAHEAD` | layer split / TP / host-lane internals | remove | runtime placement, host experts read-ahead (`--n-cpu-moe`) |
-| `TS_DSV41_REWIND_CHECKPOINT` | native shadow rings | remove | runtime checkpoints |
-| `TS_DSV41_RETAINED_CACHE_MB` | native slot retention budget | remove | `TS_RETAINED_FUSED_CACHE_MAX` and the prefix cache budget |
-| `TS_DSV41_ENGRAM_DEVICE` | Engram placement override | remove | the runtime's placement plan (Engram priced like experts); D8 asks whether a generic "table placement" override is wanted |
-| `TS_DSV41_ENGRAM_WARM`, `_THREADS`, `_RANDOM` | Engram warming | remove | `MappedTableWarm` policy shared with Flash Next's PLE (generic name if a knob is needed) |
-| `TS_DSV41_VISION_BF16_GEMM`, `TS_DSV41_VISION_FA` | vision kernel selectors | remove | graph tower (faster kernel by measurement) |
-| `TS_DSV4_MMAP`, `TS_DSV4_MLOCK`, `TS_DSV4_SPINPOOL`, `TS_DSV4_BUFFER_SHARDS` | managed executor I/O | remove | the runtime's weight loading |
-| `TS_DSV4_LOAD_CONTIGUOUS`, `_LOAD_DROP_CACHE`, `TS_DSV4_WARM_PREAD`, `TS_DSV4_MOE_MMAP` | native loader | remove | shared loader policy (S9) |
-| `TS_DSV4_LOAD_THREADS`, `_LOAD_CHUNK_MB`, `_LOAD_STATS` | native loader **and** `CudaWeightArena` (GLM engine) | rename (S11) | neutral `TS_LOAD_THREADS` / `TS_LOAD_CHUNK_MB` / `TS_LOAD_STATS` (one spelling for every family's uploader) |
-| `TS_DSV4_SELECT_KEYS`, `TS_DSV4_GEMV_BLOCK` | `Dsv4Kernels` A/B switches (graph executor, GLM) | remove if only a slower path remains, else rename | measured in S5 |
-| `MAX_CONTEXT` 65536 cap | DeepSeek default | behaviour change | runtime per-request slot sizing; `MAX_CONTEXT` keeps its generic meaning |
-| `TS_DSV41_TEST_*`, `TS_DSV4_TEST_ENDPOINT_LAYOUT`, `TS_DSV41_ENV_PROBE_*` | native test hooks | die with the code | - |
-| `TS_TEST_DSV41_*`, `TS_DSV41_FIXTURE_*`, `TS_DSV41_QUANT_VECTORS`, `TS_TEACHER_*` | test/tool inputs | die with their tests (teacher tools stay if the VM harness keeps them) | - |
+| `TS_DSV41_YOCO_KEEP` | V4.1 YOCO keep (140; 0 off) | **kept** (D5) | read by the runtime family; still refused where YOCO cannot apply, with the legacy's message |
+| `TS_DSV4_UBATCH` | prefill micro-batch | removed (S11) | the runtime's prompt step width (family hook, D1); scheduler budgets `TS_SCHED_*` |
+| `TS_DSV4_THREADS` | CPU threads | removed (S11) | `TS_CPU_THREADS` (managed), the ggml CPU thread setting of the runtime |
+| `TS_DSV4_PERF`, `TS_DSV4_NODE_DUMP(_LIMIT)`, `TS_DSV41_TRACE_DIR`, `TS_DSV4_CPU_TRACE_DIR/_NT`, `TS_DSV4_CPU_DEBUG`, `TS_DSV4_CUDA_TRACE_DIR/_DEBUG/_SYNCDBG`, `TS_DSV41_VISION_TRACE_DIR` | observers of deleted engines | removed (S11) | the runtime's node profile / step census and `ForcedLogitProbe` (nothing would implement a DeepSeek-only trace; Glimmer D8) |
+| `TS_DSV4_VRAM_RESERVE_MB`, `TS_DSV4_GRAPH_CACHE`, `TS_DSV4_GRAPH_CACHE_HEADROOM_MB` | native reserve / graph LRU | removed (S11) | runtime device budget (`GpuMemoryBudget`) and graph caches |
+| `TS_DSV4_FUSED`, `TS_DSV4_FA`, `TS_DSV4_GATHER`, `TS_DSV41_SPARSE_FA`, `TS_DSV41_COMPACT_RAW_GATHER`, `TS_DSV41_MQA_DECODE` | kernel/path selectors | removed (S11) | "the runtime picks the faster kernel per device (measured)" |
+| `TS_DSV41_ALLOW_NON_CUDA_GPU` | Metal/Vulkan opt-in | removed (S11) | "not needed: V4.1 runs on every GGML backend" |
+| `TS_DSV41_KV_MIRRORS`, `TS_DSV41_TP_HOST_TOKENS`, `TS_DSV41_HOST_LANE`, `TS_DSV41_LOOKAHEAD` | layer split / TP / host-lane internals | removed (S11) | runtime placement, host experts read-ahead (`--n-cpu-moe`) |
+| `TS_DSV41_REWIND_CHECKPOINT` | native shadow rings | removed (S11) | runtime checkpoints |
+| `TS_DSV41_RETAINED_CACHE_MB` | native slot retention budget | removed (S11) | `TS_RETAINED_FUSED_CACHE_MAX` and the prefix cache budget |
+| `TS_DSV41_ENGRAM_DEVICE` | Engram placement override | removed (S11) | the runtime's placement plan (Engram priced like experts); D8 asks whether a generic "table placement" override is wanted |
+| `TS_DSV41_ENGRAM_WARM`, `_THREADS`, `_RANDOM` | Engram warming | removed (S11) | `MappedTableWarm` policy shared with Flash Next's PLE (generic name if a knob is needed) |
+| `TS_DSV41_VISION_BF16_GEMM`, `TS_DSV41_VISION_FA` | vision kernel selectors | removed (S11) | graph tower (faster kernel by measurement) |
+| `TS_DSV4_MMAP`, `TS_DSV4_MLOCK`, `TS_DSV4_SPINPOOL`, `TS_DSV4_BUFFER_SHARDS` | managed executor I/O | removed (S11) | the runtime's weight loading |
+| `TS_DSV4_LOAD_CONTIGUOUS`, `_LOAD_DROP_CACHE`, `TS_DSV4_WARM_PREAD`, `TS_DSV4_MOE_MMAP` | native loader | removed (S11) | shared loader policy (S9) |
+| `TS_DSV4_LOAD_THREADS`, `_LOAD_CHUNK_MB`, `_LOAD_STATS` | native loader **and** `CudaWeightArena` (GLM engine) | renamed (S11) | neutral `TS_LOAD_THREADS` / `TS_LOAD_CHUNK_MB` / `TS_LOAD_STATS` (one spelling for every family's uploader) |
+| `TS_DSV4_SELECT_KEYS`, `TS_DSV4_GEMV_BLOCK` | `Dsv4Kernels` A/B switches (graph executor, GLM) | removed (S11) | always on: no faster path remained to switch to |
+| `MAX_CONTEXT` 65536 cap | DeepSeek default | done | runtime per-request slot sizing; `MAX_CONTEXT` keeps its generic meaning |
+| `TS_DSV41_TEST_*`, `TS_DSV4_TEST_ENDPOINT_LAYOUT`, `TS_DSV41_ENV_PROBE_*` | native test hooks | died with the code (S11) | - |
+| `TS_TEST_DSV41_*`, `TS_DSV41_FIXTURE_*`, `TS_TEACHER_*` | test/tool inputs | died with their tests (S11; teacher tools stay where the VM harness keeps them) | - |
+| `TS_DSV41_QUANT_VECTORS` | test input | **kept**: `eng/tests/dsv41-quant-vectors.py` points it at its vectors, and `Dsv41QuantizationTests` rounds them through the runtime's `QuantRounding` for the driver's PyTorch comparison (unset, the test returns at once) | - |
 
 Already removed and unchanged: `TS_DSV41_RETAINED_CACHE`, `TS_DSV4_BF16_MATVEC`, `TS_DSV4_MMA_EXPERTS`,
 `TS_DSV4_STAGED_EXPERTS`, `TS_DSV4_DSPARK_CAPTURE`, `TS_DSV4_HC_NATIVE`, `TS_DSV41_TP`, `TS_DSV4_NGPU`, `TS_DSV4_DSPARK`
@@ -1445,7 +1470,7 @@ Already removed and unchanged: `TS_DSV41_RETAINED_CACHE`, `TS_DSV4_BF16_MATVEC`,
 `TS_CPU_MOE_THREADS`, `TS_HOST_MOE_PIN*`, `TS_HOST_MOE_IO_CACHE_GB`, `TS_MOE_TIER_STATS`, `TS_BATCHED_FUSED_DECODE`,
 `TS_RETAINED_FUSED_CACHE_MAX`, `TENSORSHARP_LAYER_SPLIT_DRIVER_STAGE`). Docs swept in S11: `env_var_feature_matrix*.md`
 (DeepSeek section), `deepseek4*.md`, `deepseek41*.md`, `deepseek41_validation.md` (kept as a dated record),
-USAGE/FEATURES/MODEL_DOWNLOADS/PROJECT_STATUS/benchmarks/PAGED_ATTENTION/qwen38-flash-next (+ zh-cn).
+USAGE/FEATURES/MODEL_DOWNLOADS/PROJECT_STATUS/benchmarks/PAGED_ATTENTION/qwen38-flash-next (+ zh-cn): done.
 
 V4's removal (D16) retires no name: every `TS_DSV4_*` / `TS_DSV41_*` variable above is read by V4.1's executors, and no CLI
 flag was V4's own. RV4 swept the docs' V4 rows and deleted `deepseek4*.md` already.
@@ -1469,6 +1494,21 @@ flag was V4's own. RV4 swept the docs' V4 rows and deleted `deepseek4*.md` alrea
 | `ServingContractConformanceTests`, `SharedRuntimeConformanceTests`, `PrefixCacheFamilyCoverageTests`, `PrefixCacheContractConformanceTests.Models`, `KvStateFingerprintNonEmptyTests`, `TextLoraPlanTests`, `GgmlBackendPinGateTests`, `EnvVarMatrix` | lists | **edit at S10/S11** (remove from `LegacyBespokeFamilies`/`KnownGaps`, add the dedicated runtime suite) |
 | native `tests/dsv4*`, `tests/dsv41*` (22 files) | legacy native | **die** with the code; the quant vectors survive as `QuantRound` conformance |
 
+S11 as done (where it differs from the plan above):
+
+* **Dropped, not ported.** `Dsv41PrefillSplitTests` and `DeepSeekSlotRetentionTests`, and the `ResolveVisionBackendName`
+  rows of `DeepSeek41VisionTests`, have no runtime counterpart: the runtime has no native slots or backend-name mapping,
+  and its chunking is reported per lane (`DeepSeek41RuntimeGoldensTests.RuntimeChunkingSpread*`), not held to bit
+  equality.
+* **Ported.** `DeepSeek41ThinkingTurnReuseTests` runs its native-fixture test on the runtime (the managed `cpu` backend,
+  the frozen `v41` fixture). `KvStateFingerprintNonEmptyTests` loads the real fixture, and
+  `PrefixCacheContractConformanceTests.Models` runs the conformance script on it.
+* **Kept, re-pointed.** `Dsv41QuantizationTests` checks `QuantRounding` (its vector file stays). `Dsv4DenseRowInvarianceTests`
+  composes its own dense route from the shared kernels: re-pointing it at the executor needs a CUDA box.
+* **Native.** 16 test files die. `dsv41_engram_io_test` now covers the I/O pool alone (CTest `host-io-pool`) and
+  `dsv41_quant_test` covers `QUANT_ROUND` and `POOL_MAX_1D` (CTest `deepseek41-activation-quant`). `dsv41_sparse_fa_test`,
+  `dsv4_exact_read_test` and `dsv4_file_warm_test` (CTest `host-file-warm`) and the warm benchmark stay.
+
 Removed with V4 (D16, stage RV4): `DeepSeek4ToolCallTests` (V4's DSML form), the `v4` / `v4-f32` rows of
 `DeepSeekRuntimeServingTests`, the V4 theories of `DeepSeek4RuntimeGoldensTests` (now a static holder of the section 6.1 gates
 the V4.1 classes and S6's DSpark gates run), the V4 legacy self-checks of `DeepSeekFrozenGoldensTests` (but V4 DSpark's), and
@@ -1491,7 +1531,8 @@ process test hold the refusal. V4 DSpark's tests and the V4 golden data they rea
   teacher-forced and NLL gates carry the weight.
 * **Open questions for the coordinator / VM.** Is V4 `--tp` wanted at all on the user's boxes (D2)? Does the user accept
   YOCO's default staying on (D5)? Should the S0-VM job also freeze the synthetic `ggml_cuda`/`cuda`/`ggml_vulkan` and
-  linux-x64 `cpu`/`ggml_cpu` lanes (`eng/validation/freeze-deepseek-goldens.sh <lanes>`, seconds each) - needed before CI
+  linux-x64 `cpu`/`ggml_cpu` lanes (`eng/validation/freeze-deepseek-goldens.sh <lanes>`, seconds each; moot since S11 deleted
+  the legacy and the script) - needed before CI
   runs `DeepSeekFrozenGoldensTests` on linux, which compares an unfrozen device with the same backend's arm64 lane within
   a provisional 3e-2? Does the legacy V4 DSpark run on the VMs' `cuda`/`ggml_cuda` with the 0731 drafter (no Mac lane
   covers V4 DSpark)?

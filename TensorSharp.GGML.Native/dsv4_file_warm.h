@@ -1,12 +1,14 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 //
-// Reading checkpoint byte ranges into the page cache at load time, and the
-// small pure policies the DeepSeek V4 / V4.1 loader applies around that.
+// Reading checkpoint byte ranges into the page cache at load time: the GLM-5.x,
+// Muse Spark and MiniMax-M3 loaders warm their host-mapped weights with it. The
+// helper and its measurements come from the removed DeepSeek V4 / V4.1 native
+// loader, which kept the tsg_dsv4 names.
 //
-// WHY PREAD. The host-resident experts (--n-cpu-moe) and the V4.1 Engram tables
-// are served straight from the GGUF mapping, and the loader warms them so the
-// first requests do not fault them in from storage. It used to warm them by
+// WHY PREAD. Host-resident experts (--n-cpu-moe) and host-only tables are served
+// straight from the GGUF mapping, and the loader warms them so the first
+// requests do not fault them in from storage. It used to warm them by
 // touching the mapping one byte per 4 KiB page. On a network filesystem every
 // such fault is a SYNCHRONOUS read capped at the mount's read_ahead_kb (128 KiB
 // on the MooseFS/FUSE mount of the A40 VMs), so the walk is thousands of tiny
@@ -49,7 +51,6 @@
 #pragma once
 
 #include "dsv4_exact_read.h"
-#include "tsg_load_page_cache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -78,68 +79,6 @@
 #endif
 
 namespace tsg_dsv4 {
-
-constexpr uint64_t file_warm_gib = uint64_t(1) << 30;
-
-// ---------------------------------------------------------------------------
-// Load policies (pure; unit-tested in tests/dsv4_file_warm_test.cpp)
-// ---------------------------------------------------------------------------
-
-// TS_DSV4_WARM_PREAD: unset or "1" reads warm ranges with pread (the default);
-// "0" restores the page-touch walks exactly. Any other value is reported via
-// `invalid` and resolves to the default, so a typo is visible but not fatal
-// half-way through a load.
-inline bool resolve_warm_pread(const char * value, bool * invalid = nullptr)
-{
-    if (invalid) *invalid = false;
-    if (!value || !*value || std::strcmp(value, "1") == 0) return true;
-    if (std::strcmp(value, "0") == 0) return false;
-    if (invalid) *invalid = true;
-    return true;
-}
-
-// Whether DSV4 / V4.1 page-locks its host-resident (cpu_moe) experts.
-//
-// The DeepSeek graph builder assigns every node of an offloaded layer's routed
-// experts to the CPU backend (build_moe_host pins mul_mat_id, clamp, swiglu, mul
-// and the expert adds). ggml_backend_sched never overrides a user assignment, so
-// the op_offload rule that would stream expert WEIGHTS to the GPU never fires:
-// only [n_embd, n_tokens] activations cross the bus. Page-locking the 48 GiB of
-// experts therefore speeds nothing up here, costs ~0.42 s/GiB at load, and makes
-// those pages unevictable. Off unless TS_HOST_MOE_PIN is set to a value that
-// does not start with '0' (the shared reader in ggml_ops_host_pin.cu treats the
-// same values as "on"). ggml_ops_moe.cpp, which really streams experts for the
-// other MoE architectures, keeps its own default (on).
-inline bool dsv4_host_expert_pin_requested(const char * value)
-{
-    return value && value[0] != '\0' && value[0] != '0';
-}
-
-// TS_DSV4_LOAD_DROP_CACHE policy for the weight upload: the shared rule (tsg_load_page_cache.h), with the legacy's
-// variable as its override value.
-using tsg_files::drop_cache_decision;
-using tsg_files::decide_drop_cache;
-
-inline std::string describe_drop_cache(const drop_cache_decision & d, uint64_t upload_bytes, uint64_t mapped_bytes,
-                                       uint64_t allowance, uint64_t headroom = 8 * file_warm_gib)
-{
-    char buf[512];
-    const double g = double(file_warm_gib);
-    if (!d.automatic)
-        std::snprintf(buf, sizeof(buf), "%s each uploaded chunk's page cache (TS_DSV4_LOAD_DROP_CACHE set; "
-                      "%.1f GiB upload + %.1f GiB host-mapped + %.1f GiB headroom against a %.1f GiB allowance)",
-                      d.drop ? "dropping" : "keeping", upload_bytes / g, mapped_bytes / g, headroom / g, allowance / g);
-    else if (!d.allowance_known)
-        std::snprintf(buf, sizeof(buf), "keeping each uploaded chunk's page cache (automatic: host memory allowance "
-                      "unknown; %.1f GiB upload + %.1f GiB host-mapped; TS_DSV4_LOAD_DROP_CACHE=1 drops)",
-                      upload_bytes / g, mapped_bytes / g);
-    else
-        std::snprintf(buf, sizeof(buf), "%s each uploaded chunk's page cache (automatic: %.1f GiB upload + %.1f GiB "
-                      "host-mapped + %.1f GiB headroom %s the %.1f GiB allowance; TS_DSV4_LOAD_DROP_CACHE=%s overrides)",
-                      d.drop ? "dropping" : "keeping", upload_bytes / g, mapped_bytes / g, headroom / g,
-                      d.drop ? "exceeds" : "fits", allowance / g, d.drop ? "0" : "1");
-    return buf;
-}
 
 // ---------------------------------------------------------------------------
 // Range planning (pure)
@@ -245,7 +184,7 @@ inline std::vector<std::vector<file_warm_piece>> plan_file_warm(const std::vecto
 
 struct file_warm_options
 {
-    int threads = 16;                                   // TS_DSV4_LOAD_THREADS
+    int threads = 16;                                   // reader threads
     uint64_t block_bytes = uint64_t(64) * 1024 * 1024;  // one pread and one residency check
     bool skip_resident = true;                          // mincore skip
     bool populate = false;                              // map each block (one read per page) once cached
@@ -548,45 +487,6 @@ inline file_warm_result warm_file_ranges(const std::vector<std::string> & paths,
 {
     file_warm_detail::system_file_ops io;
     return file_warm_detail::warm_file_ranges_with_io(paths, ranges, options, io);
-}
-
-// ---------------------------------------------------------------------------
-// The page-touch prefault (TS_DSV4_WARM_PREAD=0)
-// ---------------------------------------------------------------------------
-
-// The host-expert prefault as it was before the pread helper: each range is cut
-// into 256 MiB spans, the spans are handed out from one shared cursor, and each
-// thread reads one byte of every 4 KiB page of its span through the mapping.
-// Kept byte for byte as the escape hatch and as the benchmark's control.
-inline void touch_prefault_spans(const std::vector<std::pair<const volatile char *, size_t>> & ranges,
-                                 int load_threads, size_t warm_span = (size_t) 256 * 1024 * 1024)
-{
-    // Split each tensor into spans so the pool is sized by BYTES, not by
-    // tensor count: --n-cpu-moe 2 leaves 6 tensors, which capped the pool
-    // at 6 threads and made this 31 s for 16.4 GiB. Each thread still walks
-    // one contiguous span, which is what readahead wants.
-    std::vector<std::pair<const volatile char *, size_t>> spans;
-    for (const auto & r : ranges)
-        for (size_t off = 0; off < r.second; off += warm_span)
-            spans.emplace_back(r.first + off, std::min(warm_span, r.second - off));
-    std::atomic<size_t> r_cursor(0);
-    auto warm_worker = [&]()
-    {
-        for (;;)
-        {
-            const size_t i = r_cursor.fetch_add(1, std::memory_order_relaxed);
-            if (i >= spans.size()) break;
-            const volatile char * p = spans[i].first;
-            // MADV_WILLNEED here was measured and did NOT help on the MooseFS
-            // mount (29.7 s against 27.7 s for the plain walk, i.e. inside the
-            // run-to-run spread), so this stays a plain fault-in walk.
-            for (size_t off = 0; off < spans[i].second; off += 4096)
-                (void) p[off];
-        }
-    };
-    std::vector<std::thread> warm_pool;
-    for (int i = 0; i < std::min<int>(load_threads, (int) spans.size()); i++) warm_pool.emplace_back(warm_worker);
-    for (auto & th : warm_pool) th.join();
 }
 
 } // namespace tsg_dsv4

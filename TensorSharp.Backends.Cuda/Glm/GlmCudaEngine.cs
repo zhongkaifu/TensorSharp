@@ -537,7 +537,7 @@ namespace TensorSharp.Cuda
         // Helpers
         // -------------------------------------------------------------------
 
-        internal static IntPtr Ptr(Tensor t) => Dsv4CudaEngine.Ptr(t);
+        internal static IntPtr Ptr(Tensor t) => CudaStorage.DevicePtrOf(t);
 
         private static Tensor AllocT(Dev dev, DType type, params long[] sizes)
         {

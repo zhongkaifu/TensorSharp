@@ -116,18 +116,6 @@ public class TensorParallelSupportGateTests
     }
 
     [Fact]
-    public void DeepSeek41NativeExecutor_RequiresExistingNestedTransportBeforeSidecarOrWeights()
-    {
-        var context = new ModelCreateContext(
-            "/model-is-not-opened.gguf", BackendType.GgmlCuda, probe: null,
-            tpDegree: 2, tpGroup: new StubTpGroup());
-
-        var error = Assert.Throws<NotSupportedException>(() => Arch("deepseek41").ApplyNativeTunables(context));
-        Assert.Contains("nested group", error.Message, StringComparison.Ordinal);
-        Assert.Contains("cross-node AllReduce", error.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void NoTpRequested_IsAlwaysAPassthrough()
     {
         // The gate must not fire on ordinary single-GPU runs of the very

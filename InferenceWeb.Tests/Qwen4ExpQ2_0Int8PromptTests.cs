@@ -28,7 +28,7 @@ public sealed class Qwen4ExpQ2_0Int8PromptTests(ITestOutputHelper output)
         using var env = new EnvScope();
         env.Set("MAX_CONTEXT", "32768");
         env.ClearSpeculationVars();
-        string doc = File.ReadAllText(Path.Combine(DeepSeek4LoadStageDocumentationTests.RepoRoot(), "docs", "models", "qwen38-flash-next.md"));
+        string doc = File.ReadAllText(Path.Combine(LoraHostFixtures.RepoRoot(), "docs", "models", "qwen38-flash-next.md"));
         using ModelBase model = ModelBase.Create(path, BackendType.Cuda);
         Assert.IsType<Qwen4ExpRuntimeModel>(model);
         int[] Chat(string user) => model.Tokenizer.Encode(

@@ -743,7 +743,7 @@ namespace TensorSharp.Models
         /// tracks the real context. Row k of <paramref name="hRows"/> is the feature
         /// row of the token PRECEDING tokens[k] -- i.e. of absolute position
         /// <paramref name="startPos"/> + k - 1, which is exactly the position whose
-        /// drafter key it writes (hence the -1, as in DeepSeek4Model.DraftCatchUp).
+        /// drafter key it writes (hence the -1, as the legacy DeepSeek DSpark catch-up had it).
         /// </summary>
         private protected void DFlashCommit(int[] tokens, float[] hRows, int startPos)
         {

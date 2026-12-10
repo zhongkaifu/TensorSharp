@@ -16,8 +16,5 @@ dotnet test InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release --no-build -
     --filter "$filter" --logger 'console;verbosity=detailed' \
     --logger 'trx;LogFileName=gpu-tests.trx' --results-directory "$out" \
     > "$out/gpu-tests.log" 2>&1
-ctest --test-dir TensorSharp.GGML.Native/build --output-on-failure -V \
-    -R 'deepseek41-(tp-worker-lifetime|moe-tensor-parallel$|tp-failure-recovery|moe-tensor-parallel-cuda-2$|quantized-strip-projections-cuda)' \
-    --output-junit "$out/native-tests.xml" > "$out/native-tests.log" 2>&1
 git -C ExternalProjects/ggml status --porcelain --untracked-files=all > "$out/upstream-status.txt"
 test ! -s "$out/upstream-status.txt"

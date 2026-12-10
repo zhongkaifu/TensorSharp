@@ -1,6 +1,6 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
-// The legacy DeepSeek loader's names for the shared exact file reads (tsg_file_reads.h), kept until it is deleted.
+// The tsg_dsv4 names for the shared exact file reads (tsg_file_reads.h) that dsv4_file_warm.h reads with.
 #pragma once
 
 #include "tsg_file_reads.h"

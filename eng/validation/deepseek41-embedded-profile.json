@@ -13,19 +13,14 @@
   "env": {
     "CUDA_VISIBLE_DEVICES": "0,1,2,3,4",
     "MAX_CONTEXT": "65536",
-    "TS_DSV4_UBATCH": "512",
-    "TS_DSV41_ENGRAM_WARM": "1",
-    "TS_DSV41_SPARSE_FA": "1",
-    "TS_DSV41_COMPACT_RAW_GATHER": "1",
     "TS_CPU_MOE_THREADS": "24",
     "TS_SCHED_MAX_RUNNING_SEQS": "4",
     "TS_SCHED_MAX_BATCHED_TOKENS": "4096",
     "TS_SCHED_PREFILL_CHUNK": "512",
     "TS_SCHED_SOLO_PREFILL_CHUNK": "8192",
     "KV_CACHE_DTYPE": "f16",
-    "TS_DSV4_THREADS": "24",
-    "TS_DSV4_LOAD_THREADS": "3",
-    "TS_DSV4_LOAD_CHUNK_MB": "1"
+    "TS_LOAD_THREADS": "3",
+    "TS_LOAD_CHUNK_MB": "1"
   },
   "suites": [
     [
@@ -113,5 +108,5 @@
       "{output}/tool-policies.json"
     ]
   ],
-  "scope": "Published Q2_K GGUF only; no generated Engram/config sidecars. Text, JSON, Unicode, conversation, tools, 8K/32K/64K retrieval, and sustained decode at concurrency 1/4. Vision/DSpark companions are not available in this checkpoint directory. GPU upload uses three readers with 1 MiB chunks for the tested GeeseFS mount; these are profile overrides, not global loader defaults. Engram warming uses the same three-reader count with its default 64 MiB blocks."
+  "scope": "Published Q2_K GGUF only; no generated Engram/config sidecars. Text, JSON, Unicode, conversation, tools, 8K/32K/64K retrieval, and sustained decode at concurrency 1/4. Vision/DSpark companions are not available in this checkpoint directory. GPU upload uses three readers with 1 MiB chunks for the tested GeeseFS mount; these are profile overrides, not global loader defaults."
 }

@@ -60,21 +60,21 @@ public sealed class Q80PairMatvecTests
         using var input = Up(allocator, act);
         long q81Row = (long)(inDim / 32) * CudaKernels.Q81BlockBytes;
         using var xq = new Tensor(allocator, DType.UInt8, MaxRows * q81Row);
-        CudaQuantizedOps.QuantizeRowsQ81(allocator, Dsv4CudaEngine.Ptr(input), Dsv4CudaEngine.Ptr(xq), inDim, MaxRows);
+        CudaQuantizedOps.QuantizeRowsQ81(allocator, CudaStorage.DevicePtrOf(input), CudaStorage.DevicePtrOf(xq), inDim, MaxRows);
         using var single = new Tensor(allocator, DType.Float32, MaxRows, outDim);
         using var batched = new Tensor(allocator, DType.Float32, MaxRows, outDim);
 
         for (int r = 0; r < MaxRows; r++)
-            allocator.Kernels.LaunchQuantMatmulQ80Pair(Dsv4CudaEngine.Ptr(w), Dsv4CudaEngine.Ptr(xq) + (nint)(r * q81Row),
-                Dsv4CudaEngine.Ptr(single) + (nint)((long)r * outDim * 4), inDim, outDim, 1, stream);
+            allocator.Kernels.LaunchQuantMatmulQ80Pair(CudaStorage.DevicePtrOf(w), CudaStorage.DevicePtrOf(xq) + (nint)(r * q81Row),
+                CudaStorage.DevicePtrOf(single) + (nint)((long)r * outDim * 4), inDim, outDim, 1, stream);
         allocator.Stream.Synchronize();
         float[] alone = Down(single, MaxRows * outDim);
 
         float[] got = null;
         for (int rows = 2; rows <= MaxRows; rows++)
         {
-            allocator.Kernels.LaunchFillF32(Dsv4CudaEngine.Ptr(batched), MaxRows * outDim, float.NaN, stream);
-            allocator.Kernels.LaunchQuantMatmulQ80Pair(Dsv4CudaEngine.Ptr(w), Dsv4CudaEngine.Ptr(xq), Dsv4CudaEngine.Ptr(batched),
+            allocator.Kernels.LaunchFillF32(CudaStorage.DevicePtrOf(batched), MaxRows * outDim, float.NaN, stream);
+            allocator.Kernels.LaunchQuantMatmulQ80Pair(CudaStorage.DevicePtrOf(w), CudaStorage.DevicePtrOf(xq), CudaStorage.DevicePtrOf(batched),
                 inDim, outDim, rows, stream);
             allocator.Stream.Synchronize();
             got = Down(batched, MaxRows * outDim);
@@ -138,24 +138,24 @@ public sealed class Q80PairMatvecTests
         using var input = Up(allocator, act);
         long q81Row = (long)(inDim / 32) * CudaKernels.Q81BlockBytes;
         using var xq = new Tensor(allocator, DType.UInt8, Rows * q81Row);
-        CudaQuantizedOps.QuantizeRowsQ81(allocator, Dsv4CudaEngine.Ptr(input), Dsv4CudaEngine.Ptr(xq), inDim, Rows);
+        CudaQuantizedOps.QuantizeRowsQ81(allocator, CudaStorage.DevicePtrOf(input), CudaStorage.DevicePtrOf(xq), inDim, Rows);
         using var want = new Tensor(allocator, DType.Float32, Rows, outDim);
         using var got = new Tensor(allocator, DType.Float32, Rows, outDim);
 
         int checkedCalls = 0;
         for (int rows = 1; rows <= Rows; rows++)
         {
-            allocator.Kernels.LaunchQuantMatmulQ80PairKernel(CudaKernels.Q80PairKernel.Mma, Dsv4CudaEngine.Ptr(w),
-                Dsv4CudaEngine.Ptr(xq), Dsv4CudaEngine.Ptr(want), inDim, outDim, rows, stream);
+            allocator.Kernels.LaunchQuantMatmulQ80PairKernel(CudaKernels.Q80PairKernel.Mma, CudaStorage.DevicePtrOf(w),
+                CudaStorage.DevicePtrOf(xq), CudaStorage.DevicePtrOf(want), inDim, outDim, rows, stream);
             allocator.Stream.Synchronize();
             float[] mma = Down(want, rows * outDim);
             foreach (var kernel in new[] { CudaKernels.Q80PairKernel.Twin, CudaKernels.Q80PairKernel.Lane })
             {
                 if (kernel == CudaKernels.Q80PairKernel.Twin && rows > 4)
                     continue;
-                allocator.Kernels.LaunchFillF32(Dsv4CudaEngine.Ptr(got), Rows * outDim, float.NaN, stream);
-                allocator.Kernels.LaunchQuantMatmulQ80PairKernel(kernel, Dsv4CudaEngine.Ptr(w), Dsv4CudaEngine.Ptr(xq),
-                    Dsv4CudaEngine.Ptr(got), inDim, outDim, rows, stream);
+                allocator.Kernels.LaunchFillF32(CudaStorage.DevicePtrOf(got), Rows * outDim, float.NaN, stream);
+                allocator.Kernels.LaunchQuantMatmulQ80PairKernel(kernel, CudaStorage.DevicePtrOf(w), CudaStorage.DevicePtrOf(xq),
+                    CudaStorage.DevicePtrOf(got), inDim, outDim, rows, stream);
                 allocator.Stream.Synchronize();
                 float[] k = Down(got, Rows * outDim);
                 for (int i = 0; i < rows * outDim; i++)
@@ -209,21 +209,21 @@ public sealed class Q80PairMatvecTests
         IntPtr stream = allocator.Stream.Handle;
         using var w = Up(allocator, weights);
         using var packed = new Tensor(allocator, DType.UInt8, CudaKernels.Q80PairPackedBytes(inDim, outDim));
-        allocator.Kernels.LaunchQ80PairPack(Dsv4CudaEngine.Ptr(w), Dsv4CudaEngine.Ptr(packed), inDim, outDim, stream);
+        allocator.Kernels.LaunchQ80PairPack(CudaStorage.DevicePtrOf(w), CudaStorage.DevicePtrOf(packed), inDim, outDim, stream);
         using var input = Up(allocator, act);
         long q81Row = (long)(inDim / 32) * CudaKernels.Q81BlockBytes;
         using var xq = new Tensor(allocator, DType.UInt8, Rows * q81Row);
-        CudaQuantizedOps.QuantizeRowsQ81(allocator, Dsv4CudaEngine.Ptr(input), Dsv4CudaEngine.Ptr(xq), inDim, Rows);
+        CudaQuantizedOps.QuantizeRowsQ81(allocator, CudaStorage.DevicePtrOf(input), CudaStorage.DevicePtrOf(xq), inDim, Rows);
         using var want = new Tensor(allocator, DType.Float32, Rows, outDim);
         using var got = new Tensor(allocator, DType.Float32, Rows, outDim);
 
         for (int rows = 1; rows <= Rows; rows++)
         {
-            allocator.Kernels.LaunchQuantMatmulQ80PairKernel(CudaKernels.Q80PairKernel.Mma, Dsv4CudaEngine.Ptr(w),
-                Dsv4CudaEngine.Ptr(xq), Dsv4CudaEngine.Ptr(want), inDim, outDim, rows, stream);
-            allocator.Kernels.LaunchFillF32(Dsv4CudaEngine.Ptr(got), Rows * outDim, float.NaN, stream);
-            allocator.Kernels.LaunchQuantMatmulQ80PairSwap(Dsv4CudaEngine.Ptr(packed), Dsv4CudaEngine.Ptr(xq),
-                Dsv4CudaEngine.Ptr(got), inDim, outDim, rows, stream);
+            allocator.Kernels.LaunchQuantMatmulQ80PairKernel(CudaKernels.Q80PairKernel.Mma, CudaStorage.DevicePtrOf(w),
+                CudaStorage.DevicePtrOf(xq), CudaStorage.DevicePtrOf(want), inDim, outDim, rows, stream);
+            allocator.Kernels.LaunchFillF32(CudaStorage.DevicePtrOf(got), Rows * outDim, float.NaN, stream);
+            allocator.Kernels.LaunchQuantMatmulQ80PairSwap(CudaStorage.DevicePtrOf(packed), CudaStorage.DevicePtrOf(xq),
+                CudaStorage.DevicePtrOf(got), inDim, outDim, rows, stream);
             allocator.Stream.Synchronize();
             float[] mma = Down(want, rows * outDim);
             float[] k = Down(got, Rows * outDim);
@@ -329,21 +329,21 @@ public sealed class Q80PairMatvecTests
         using var input = Up(allocator, act);
         long q81Row = (long)(inDim / 32) * CudaKernels.Q81BlockBytes;
         using var xq = new Tensor(allocator, DType.UInt8, MaxRows * q81Row);
-        CudaQuantizedOps.QuantizeRowsQ81(allocator, Dsv4CudaEngine.Ptr(input), Dsv4CudaEngine.Ptr(xq), inDim, MaxRows);
+        CudaQuantizedOps.QuantizeRowsQ81(allocator, CudaStorage.DevicePtrOf(input), CudaStorage.DevicePtrOf(xq), inDim, MaxRows);
         using var want = new Tensor(allocator, DType.Float32, MaxRows, outDim);
         using var got = new Tensor(allocator, DType.Float32, MaxRows, outDim);
 
-        string summary = allocator.Kernels.TuneQ80Pair(new[] { (Dsv4CudaEngine.Ptr(w), inDim, outDim) }, stream);
+        string summary = allocator.Kernels.TuneQ80Pair(new[] { (CudaStorage.DevicePtrOf(w), inDim, outDim) }, stream);
         _output.WriteLine(summary);
         Assert.Contains($"{inDim}x{outDim}", summary);
         for (int rows = 1; rows <= MaxRows; rows++)
         {
             var kernel = allocator.Kernels.Q80PairKernelOnDevice(inDim, outDim, rows);
             Assert.True(rows <= CudaKernels.Q80PairKernelMaxRows(kernel), $"{rows} rows timed onto the {kernel} kernel");
-            allocator.Kernels.LaunchQuantMatmulQ80PairKernel(CudaKernels.Q80PairKernel.Mma, Dsv4CudaEngine.Ptr(w),
-                Dsv4CudaEngine.Ptr(xq), Dsv4CudaEngine.Ptr(want), inDim, outDim, rows, stream);
-            allocator.Kernels.LaunchFillF32(Dsv4CudaEngine.Ptr(got), MaxRows * outDim, float.NaN, stream);
-            allocator.Kernels.LaunchQuantMatmulQ80Pair(Dsv4CudaEngine.Ptr(w), Dsv4CudaEngine.Ptr(xq), Dsv4CudaEngine.Ptr(got),
+            allocator.Kernels.LaunchQuantMatmulQ80PairKernel(CudaKernels.Q80PairKernel.Mma, CudaStorage.DevicePtrOf(w),
+                CudaStorage.DevicePtrOf(xq), CudaStorage.DevicePtrOf(want), inDim, outDim, rows, stream);
+            allocator.Kernels.LaunchFillF32(CudaStorage.DevicePtrOf(got), MaxRows * outDim, float.NaN, stream);
+            allocator.Kernels.LaunchQuantMatmulQ80Pair(CudaStorage.DevicePtrOf(w), CudaStorage.DevicePtrOf(xq), CudaStorage.DevicePtrOf(got),
                 inDim, outDim, rows, stream);
             allocator.Stream.Synchronize();
             float[] mma = Down(want, rows * outDim), timedOut = Down(got, rows * outDim);
@@ -385,9 +385,9 @@ public sealed class Q80PairMatvecTests
         using Tensor gate = Up(allocator, Q80Weights(experts * ff, e, 1));
         using Tensor up = Up(allocator, Q80Weights(experts * ff, e, 2));
         using Tensor down = Up(allocator, Q80Weights(experts * e, ff, 3));
-        var g = new DeviceWeight { Ptr = Dsv4CudaEngine.Ptr(gate), Type = Q8_0, Ne0 = e, Ne1 = ff, RowBytes = e / 32 * 34 };
-        var u = new DeviceWeight { Ptr = Dsv4CudaEngine.Ptr(up), Type = Q8_0, Ne0 = e, Ne1 = ff, RowBytes = e / 32 * 34 };
-        var d = new DeviceWeight { Ptr = Dsv4CudaEngine.Ptr(down), Type = Q8_0, Ne0 = ff, Ne1 = e, RowBytes = ff / 32 * 34 };
+        var g = new DeviceWeight { Ptr = CudaStorage.DevicePtrOf(gate), Type = Q8_0, Ne0 = e, Ne1 = ff, RowBytes = e / 32 * 34 };
+        var u = new DeviceWeight { Ptr = CudaStorage.DevicePtrOf(up), Type = Q8_0, Ne0 = e, Ne1 = ff, RowBytes = e / 32 * 34 };
+        var d = new DeviceWeight { Ptr = CudaStorage.DevicePtrOf(down), Type = Q8_0, Ne0 = ff, Ne1 = e, RowBytes = ff / 32 * 34 };
         using Tensor cur = Up(allocator, Enumerable.Range(0, cap * e).Select(i => MathF.Sin(i * .237f)).ToArray());
         using Tensor sharedDown = Up(allocator, Enumerable.Repeat(.125f, cap * e).ToArray());
         using var output = new Tensor(allocator, DType.Float32, cap, e);
@@ -403,7 +403,7 @@ public sealed class Q80PairMatvecTests
 
             float[] Run(int nt, bool vec)
             {
-                allocator.Kernels.LaunchFillF32(Dsv4CudaEngine.Ptr(output), cap * e, float.NaN, allocator.Stream.Handle);
+                allocator.Kernels.LaunchFillF32(CudaStorage.DevicePtrOf(output), cap * e, float.NaN, allocator.Stream.Handle);
                 CudaMoe.Experts(dk, allocator.Kernels, scratch, g, u, d, cur, sharedDown, output,
                     nt, used, experts, e, ff, 0f, cap, allocator.Stream.Handle, q80VecDecode: vec);
                 allocator.Stream.Synchronize();

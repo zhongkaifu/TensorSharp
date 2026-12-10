@@ -129,8 +129,8 @@ internal static class DeepSeekGoldens
     private static bool Everywhere(BackendType _) => true;
     private static bool GgmlOnly(BackendType b) => b != BackendType.Cpu;
     private static bool GgmlCpuOnly(BackendType b) => b == BackendType.GgmlCpu;
-    /// <summary>The F32 fixtures: legacy's direct-CUDA engine refuses F32 routed experts (Dsv4CudaEngine.ValidateRoutedExpertTypes:
-    /// "cannot run 15 routed-expert tensor(s) ... is F32 (GPU-resident)"), so the cuda lane holds the Q8_0 fixtures only.</summary>
+    /// <summary>The F32 fixtures: the legacy's direct-CUDA engine (deleted in stage S11) refused F32 routed experts ("cannot run 15
+    /// routed-expert tensor(s) ... is F32 (GPU-resident)"), so the cuda lane holds the Q8_0 fixtures only.</summary>
     private static bool NotDirectCuda(BackendType b) => b != BackendType.Cuda;
     private static bool GgmlNotDirectCuda(BackendType b) => GgmlOnly(b) && b != BackendType.Cuda;
     /// <summary>The vision cases: legacy V4.1's companion runs on ggml_cpu, ggml_metal and ggml_cuda only (its managed and
@@ -147,7 +147,7 @@ internal static class DeepSeekGoldens
     /// <item><c>steps-uneven</c>: the same tokens in calls of 37, 300 and the rest (calls end inside micro-batches), then the same
     /// decode steps; against <c>sparse</c> it is the chunking spread.</item>
     /// <item><c>steps-aligned</c> (V4.1): the same tokens in calls of 256, 512 and the rest (every call but the last ends on a
-    /// micro-batch); legacy promises these equal <c>sparse</c> bit for bit on GGML (<see cref="Dsv41PrefillSplitTests"/>).</item>
+    /// micro-batch); the legacy promised these equal <c>sparse</c> bit for bit on GGML.</item>
     /// <item><c>rewind</c> (V4.1, GGML only: the managed executor cannot truncate): 300 tokens and 4 decode steps, a truncation to
     /// 290 (V4.1's alignment is 2), the 10 rows again, then 4 decode steps.</item>
     /// <item><c>greedy</c>: a 48-token prompt, then 40 greedy steps (the tokens are part of the frozen case).</item>
@@ -696,7 +696,7 @@ internal static class DeepSeekGoldens
         string companionSha = null)
     {
         Assert.True(frozen != null, $"no frozen legacy output for {caseName} on this backend (lanes: {string.Join("; ", Lanes)}); " +
-            "freeze this lane with eng/validation/freeze-deepseek-goldens.sh");
+            "the legacy engines that froze the lanes were removed, so a lane without goldens cannot be frozen any more");
         Assert.True(frozen.FixtureSha256 == fixtureSha,
             $"{caseName}: the synthetic fixture is not the one the legacy outputs were frozen from ({fixtureSha} vs {frozen.FixtureSha256}); " +
             "a fixture generator change needs new reference outputs");

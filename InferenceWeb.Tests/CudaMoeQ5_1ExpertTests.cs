@@ -462,44 +462,6 @@ public sealed class CudaMoeQ5_1ExpertTests
         Assert.StartsWith("[glm-cuda] blk.1.ffn_down_exps.weight is Q4_0", ex.Message);
     }
 
-    /// <summary>DeepSeek V4 takes the expert list GLM and Qwen3.8 share, Q5_1 included: its resident layers
-    /// are refused by name before the upload when no kernel decodes them (IQ1_M here) or when the loaded
-    /// module predates the Q5_1 decoder, and offloaded layers are left to the host matmul.</summary>
-    [Fact]
-    public void Dsv4_RefusesResidentExpertsByName_AndLeavesOffloadedOnesToTheHost()
-    {
-        CudaWeightDesc Desc(int type, string name) => new CudaWeightDesc { GgmlType = type, Name = name, Source = new NoBytes() };
-        var m = new Dsv4CudaEngine.ModelDesc
-        {
-            NLayer = 3,
-            Layers = new[] { 0, 1, 2 }.Select(il => new Dsv4CudaEngine.LayerDesc
-            {
-                GateExps = Desc((int)GgmlTensorType.IQ3_S, $"blk.{il}.ffn_gate_exps.weight"),
-                UpExps = Desc((int)GgmlTensorType.IQ3_S, $"blk.{il}.ffn_up_exps.weight"),
-                DownExps = Desc(il == 0 ? (int)GgmlTensorType.IQ1_M : (int)GgmlTensorType.Q5_1, $"blk.{il}.ffn_down_exps.weight"),
-            }).ToArray(),
-        };
-        var ex = Assert.Throws<NotSupportedException>(() =>
-            Dsv4CudaEngine.ValidateRoutedExpertTypes(m, 0, decodesQ5_1: true, decodesLowBitIq: true));
-        Assert.Contains("blk.0.ffn_down_exps.weight is IQ1_M (GPU-resident)", ex.Message);
-        Assert.Contains($"The GPU expert kernels implement {CudaMoe.SupportedExpertTypes};", ex.Message);
-        Assert.True(ModelLoadRefusal.TryDescribe(ex, out _));
-        // Layer 0's experts stay on the host (with no host matmul here, the engine refuses that offload itself).
-        Dsv4CudaEngine.ValidateRoutedExpertTypes(m, 1, decodesQ5_1: true, decodesLowBitIq: true);
-
-        // On a module built before the Q5_1 decoder, the first resident Q5_1 layer is refused by name.
-        ex = Assert.Throws<NotSupportedException>(() =>
-            Dsv4CudaEngine.ValidateRoutedExpertTypes(m, 1, decodesQ5_1: false, decodesLowBitIq: true));
-        Assert.StartsWith("[dsv4-cuda] blk.1.ffn_down_exps.weight is Q5_1, and the loaded tensorsharp_dsv4_kernels module",
-            ex.Message);
-        Assert.True(ModelLoadRefusal.TryDescribe(ex, out _));
-
-        m.Layers[2].UpExps = Desc((int)GgmlTensorType.Q6_K, "blk.2.ffn_up_exps.weight");
-        ex = Assert.Throws<NotSupportedException>(() =>
-            Dsv4CudaEngine.ValidateRoutedExpertTypes(m, 1, decodesQ5_1: true, decodesLowBitIq: true));
-        Assert.Contains("blk.2.ffn_gate_exps.weight (IQ3_S) and blk.2.ffn_up_exps.weight (Q6_K) differ", ex.Message);
-    }
-
     private sealed class NoBytes : ICudaWeightSource
     {
         public void Read(long offset, IntPtr dst, long bytes) => throw new InvalidOperationException("nothing may be read");
@@ -585,5 +547,5 @@ public sealed class CudaMoeQ5_1ExpertTests
             allocator.Kernels.LaunchFillF32(Ptr(t), checked((int)t.ElementCount()), float.NaN, allocator.Stream.Handle);
     }
 
-    private static IntPtr Ptr(Tensor t) => Dsv4CudaEngine.Ptr(t);
+    private static IntPtr Ptr(Tensor t) => CudaStorage.DevicePtrOf(t);
 }

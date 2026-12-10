@@ -47,14 +47,14 @@ constexpr int64_t TSG_PRECISION_DECODE_COLUMNS = 8;
 
 // Smallest attention key extent (raw ring plus the micro-batch's bucket of
 // compressed rows) at which DeepSeek V4.1 prefill hands the owned F32
-// attention a sparse capacity. The bucket must come from the micro-batch's own
-// positions (dsv4_comp_bucket.h): this gate turns any other input into a
-// kernel choice, and the sparse and tiled kernels round differently.
+// attention a sparse capacity. The key extent must not depend on how a prompt
+// is chunked: this gate turns it into a kernel choice, and the sparse and
+// tiled kernels round differently.
 constexpr int64_t TSG_DSV41_SPARSE_MIN_KEYS = 2048;
 
 // Sparse capacity DeepSeek V4.1's owned F32 attention (the default CUDA path,
 // tsg_attention_f32_on_backend) gets for one launch; 0 selects the dense
-// kernels. `sparse_env` is TS_DSV41_SPARSE_FA as read from the environment.
+// kernels. The graph builder's exact-F32 attention on ggml_cuda asks it with the op's KV bound as `n_swa`.
 //
 // A V4.1 query sees at most its sliding window plus the indexer's selected
 // compressed rows, so `n_swa + indexer_top_k` keys bound every row. The mask
@@ -89,14 +89,9 @@ constexpr int64_t TSG_DSV41_SPARSE_MIN_KEYS = 2048;
 // 6-query verify over 33,536 keys therefore keeps its dense launch: 9.2 ms,
 // the same with the variable unset or 0.
 //
-// TS_DSV41_SPARSE_FA=0 (any value atoi reads as 0) restores tiled prefill, the
-// previous default. Unset or any other value selects the sparse kernel; "1"
-// additionally opts the non-owned ggml flash-attention branch into its sparse
-// hint, which keeps its own gate and F16 internals (see ggml_ops_deepseek4.cpp).
-inline int tsg_dsv41_owned_sparse_capacity(int64_t queries, int64_t n_kv, int64_t n_swa, int64_t indexer_top_k,
-                                           const char * sparse_env)
+// The removed DeepSeek V4.1 native engine could restore tiled prefill with a variable; the runtime has no switch.
+inline int tsg_dsv41_owned_sparse_capacity(int64_t queries, int64_t n_kv, int64_t n_swa, int64_t indexer_top_k)
 {
-    if (sparse_env && std::atoi(sparse_env) == 0) return 0;
     if (queries <= TSG_PRECISION_DECODE_COLUMNS || n_kv < TSG_DSV41_SPARSE_MIN_KEYS) return 0;
     if (n_swa < 0 || indexer_top_k < 0 || n_swa + indexer_top_k <= 0) return 0;
     return int(n_swa + indexer_top_k);

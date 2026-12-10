@@ -51,12 +51,12 @@ The switch is read once per process; start a new process for each arm.
 | `TENSORSHARP_CUDA_MOE_FUSION` | Enabled | `0` restores separate activation/quantization launches and separate shared-MoE scratch allocations; `1` enables fusion and scratch reuse. |
 
 Direct CUDA fusion covers the quantized expert SwiGLU paths in the shared
-whole-model MoE code, Dsv4, and generic Qwen decode/batched execution. Scratch
+whole-model MoE code and generic Qwen decode/batched execution. Scratch
 reuse applies only to `CudaMoeScratch`, used by the GLM engine and `CudaGraphExecutor`'s MoE ops:
 gate/up and down activation buffers share capacity because their lifetimes do
-not overlap, and the interleaved/split layouts are mutually exclusive. Dsv4's
-separate scratch and generic Qwen3.5/3.6 scratch are unchanged. The direct CUDA
-MMA prefill path retains its existing float activation operation.
+not overlap, and the interleaved/split layouts are mutually exclusive. Generic
+Qwen3.5/3.6 scratch is unchanged. The direct CUDA MMA prefill path retains its
+existing float activation operation.
 
 The committed PTX includes the fused entry point, regenerated with CUDA 12.8.93
 while preserving PTX 8.7 and the existing `sm_120` target. (The baseline has

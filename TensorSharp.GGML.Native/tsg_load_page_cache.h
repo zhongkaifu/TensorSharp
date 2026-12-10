@@ -5,8 +5,8 @@
 // upload, plus the host-mapped bytes the model reads afterwards (host-only tables, host experts), plus `headroom` do not
 // fit the host's memory allowance (the cgroup limit: page cache is charged to it), so every later read would compete with
 // reclaim; kept otherwise, and whenever the allowance is unknown (0), so that a reload of a model that fits is not cold.
-// The legacy DeepSeek loader's measured rule (dsv4_file_warm.h takes it from here with its TS_DSV4_LOAD_DROP_CACHE as
-// `value`); the shared weight-file upload (ggml_ops_weight_files.cpp) passes no value.
+// The rule was measured on the removed DeepSeek V4.1 native loader, whose variable was `value`; the shared weight-file
+// upload (ggml_ops_weight_files.cpp) passes none, so the rule decides.
 #pragma once
 
 #include <cstdint>

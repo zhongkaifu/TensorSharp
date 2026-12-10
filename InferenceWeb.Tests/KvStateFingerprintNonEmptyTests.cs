@@ -34,7 +34,7 @@ public sealed class KvStateFingerprintNonEmptyTests
     {
         typeof(Qwen35RuntimeModel), typeof(Qwen4ExpRuntimeModel), typeof(Gemma4RuntimeModel),
         typeof(GptOssRuntimeModel), typeof(Mistral3Model), typeof(NemotronRuntimeModel), typeof(MuseGlimmerRuntimeModel),
-        typeof(GlmDsaModel), typeof(DeepSeek4Model), typeof(DeepSeek41Model),
+        typeof(GlmDsaModel), typeof(DeepSeek41RuntimeModel),
     };
 
     /// <summary>A family can be served by the engine when it snapshots K/V or runs the
@@ -75,8 +75,6 @@ public sealed class KvStateFingerprintNonEmptyTests
         // The four M0a families first; the rest pin that the pre-existing overrides keep
         // the same two properties.
         new object[] { typeof(Qwen4ExpRuntimeModel) },
-        new object[] { typeof(DeepSeek4Model) },
-        new object[] { typeof(DeepSeek41Model) },
         new object[] { typeof(HunyuanDenseModel) },
         new object[] { typeof(Qwen35RuntimeModel) },
         new object[] { typeof(Gemma4RuntimeModel) },
@@ -148,6 +146,39 @@ public sealed class KvStateFingerprintNonEmptyTests
             Assert.Contains("arch=glm-dsa", managedDsa);
             Assert.Contains("arch=glm5next", managedNext);
             Assert.Contains("exec=native", nativeDsa);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    /// <summary>DeepSeek V4.1's runtime family reads its fingerprint from construction-time geometry (compress ratios, KV and
+    /// indexer sources, Engram layers, the YOCO replay), so it is checked on real fixtures rather than an unconstructed object:
+    /// non-empty, the same for the same file, and different for another layer count. Its cache dtype cannot vary: the family
+    /// keeps F16 caches and refuses q8_0 / q4_0 (<see cref="DeepSeek4Architecture.BlockQuantizedKvCacheError"/>).</summary>
+    [Fact]
+    public void DeepSeek41Runtime_IsNonEmpty_AndVariesWithLayerCount()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "ts-fp-dsv41-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string Write(string fixture)
+            {
+                string sub = Path.Combine(dir, fixture);
+                Directory.CreateDirectory(sub);
+                return DeepSeekGoldens.WriteFixture(fixture, sub);
+            }
+            static string Load(string path)
+            {
+                using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu);
+                return model.KVStateFingerprint;
+            }
+            string v41 = Write("v41"), span = Write("v41-span");
+            string baseline = Load(v41);
+            Assert.False(string.IsNullOrWhiteSpace(baseline));
+            Assert.Equal(baseline, Load(v41));
+            Assert.NotEqual(baseline, Load(span));
         }
         finally
         {

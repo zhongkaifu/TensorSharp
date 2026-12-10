@@ -65,7 +65,7 @@ public sealed class Q80ExpertLayoutTests
         Assert.True(dk.HasQ80VecDecode && dk.HasQ80LaneDecode);
         using var gateW = Up(allocator, Shifted(gate, weightOffset));
         using var upW = Up(allocator, Shifted(up, weightOffset));
-        IntPtr gatePtr = Dsv4CudaEngine.Ptr(gateW) + weightOffset, upPtr = Dsv4CudaEngine.Ptr(upW) + weightOffset;
+        IntPtr gatePtr = CudaStorage.DevicePtrOf(gateW) + weightOffset, upPtr = CudaStorage.DevicePtrOf(upW) + weightOffset;
         // A table that places expert e where the stacked tensor has another: every layout must follow it.
         using var gateTab = table ? Up(allocator, PointerTable(gatePtr, expertBytes)) : null;
         using var upTab = table ? Up(allocator, PointerTable(upPtr, expertBytes)) : null;
@@ -75,16 +75,16 @@ public sealed class Q80ExpertLayoutTests
         // A slot past the launch's: it must stay as filled.
         using var gateOut = new Tensor(allocator, DType.Float32, slots + 1, ff);
         using var upOut = new Tensor(allocator, DType.Float32, slots + 1, ff);
-        allocator.Kernels.LaunchQuantizeQ81Rows(Dsv4CudaEngine.Ptr(actT), Dsv4CudaEngine.Ptr(actQ), inDim, nt, stream,
+        allocator.Kernels.LaunchQuantizeQ81Rows(CudaStorage.DevicePtrOf(actT), CudaStorage.DevicePtrOf(actQ), inDim, nt, stream,
             warpCooperative: true);
 
         (float[] Gate, float[] Up) Run(Layout layout)
         {
-            allocator.Kernels.LaunchFillF32(Dsv4CudaEngine.Ptr(gateOut), (slots + 1) * ff, float.NaN, stream);
-            allocator.Kernels.LaunchFillF32(Dsv4CudaEngine.Ptr(upOut), (slots + 1) * ff, float.NaN, stream);
-            dk.MoeGateUpDecodeQ80VecAs(layout, gatePtr, upPtr, Dsv4CudaEngine.Ptr(actQ), selT, gateOut, upOut, ff, inDim,
+            allocator.Kernels.LaunchFillF32(CudaStorage.DevicePtrOf(gateOut), (slots + 1) * ff, float.NaN, stream);
+            allocator.Kernels.LaunchFillF32(CudaStorage.DevicePtrOf(upOut), (slots + 1) * ff, float.NaN, stream);
+            dk.MoeGateUpDecodeQ80VecAs(layout, gatePtr, upPtr, CudaStorage.DevicePtrOf(actQ), selT, gateOut, upOut, ff, inDim,
                 rowBytes, nt, used, stream,
-                table ? Dsv4CudaEngine.Ptr(gateTab) : IntPtr.Zero, table ? Dsv4CudaEngine.Ptr(upTab) : IntPtr.Zero);
+                table ? CudaStorage.DevicePtrOf(gateTab) : IntPtr.Zero, table ? CudaStorage.DevicePtrOf(upTab) : IntPtr.Zero);
             allocator.Stream.Synchronize();
             return (Down(gateOut, (slots + 1) * ff), Down(upOut, (slots + 1) * ff));
         }
@@ -134,20 +134,20 @@ public sealed class Q80ExpertLayoutTests
         using var dk = Dsv4Kernels.Create();
         Assert.True(dk.HasQ80VecDecode && dk.HasQ80LaneDecode);
         using var downW = Up(allocator, Shifted(down, weightOffset));
-        IntPtr downPtr = Dsv4CudaEngine.Ptr(downW) + weightOffset;
+        IntPtr downPtr = CudaStorage.DevicePtrOf(downW) + weightOffset;
         using var downTab = table ? Up(allocator, PointerTable(downPtr, expertBytes)) : null;
         using var actT = Up(allocator, act);
         using var actQ = new Tensor(allocator, DType.UInt8, slots * (ff / 32) * 36L);
         using var selT = Up(allocator, sel);
         using var downOut = new Tensor(allocator, DType.Float32, slots + 1, e);
-        allocator.Kernels.LaunchQuantizeQ81Rows(Dsv4CudaEngine.Ptr(actT), Dsv4CudaEngine.Ptr(actQ), ff, slots, stream,
+        allocator.Kernels.LaunchQuantizeQ81Rows(CudaStorage.DevicePtrOf(actT), CudaStorage.DevicePtrOf(actQ), ff, slots, stream,
             warpCooperative: true);
 
         float[] Run(Layout layout)
         {
-            allocator.Kernels.LaunchFillF32(Dsv4CudaEngine.Ptr(downOut), (slots + 1) * e, float.NaN, stream);
+            allocator.Kernels.LaunchFillF32(CudaStorage.DevicePtrOf(downOut), (slots + 1) * e, float.NaN, stream);
             dk.MoeDownDecodeQ80VecAs(layout, downPtr, actQ, selT, downOut, e, ff, rowBytes, slots, stream,
-                table ? Dsv4CudaEngine.Ptr(downTab) : IntPtr.Zero);
+                table ? CudaStorage.DevicePtrOf(downTab) : IntPtr.Zero);
             allocator.Stream.Synchronize();
             return Down(downOut, (slots + 1) * e);
         }

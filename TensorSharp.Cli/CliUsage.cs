@@ -475,9 +475,8 @@ namespace TensorSharp.Cli
                     "proposing what followed, so it is strong on summarizing, editing, translating, repetitive " +
                     "structured output and agentic loops, where the answer quotes the prompt. It still needs a " +
                     "model that can verify a draft window in one pass: the Qwen 3.5 family, Gemma 4, GLM-5.x, " +
-                    "Muse-Glimmer, Nemotron-H and Qwen 3.8 Flash Next take it without a drafter (Gemma 4 on the ggml_* and cuda " +
-                    "backends, Qwen 3.8 Flash Next on ggml_* only); DeepSeek V4.1 only " +
-                    "with its drafter loaded; GPT-OSS, Mistral 3 and " +
+                    "Muse-Glimmer, Nemotron-H, DeepSeek V4.1 and Qwen 3.8 Flash Next take it without a drafter (Gemma 4 on the ggml_* " +
+                    "and cuda backends, Qwen 3.8 Flash Next on ggml_* only); GPT-OSS, Mistral 3 and " +
                     "Hunyuan Dense have no speculative path - those " +
                     "decode without speculation. Env: TS_SPEC_TYPE.",
                     "--spec --spec-type ngram --spec-draft 8"),
@@ -498,10 +497,10 @@ namespace TensorSharp.Cli
                     "A drafter that ships as its own GGUF, whatever its kind: the DFlash / DFlash2 drafters for " +
                     "Muse-Glimmer and Qwen 3.8, Gemma 4's " +
                     "per-token assistant head (gemma4-assistant), or Qwen 3.8 Flash Next's shared MTP head " +
-                    "(ggml_* backends only). DeepSeek V4.1 loads a DSpark drafter on ggml_cuda or ggml_cpu, " +
+                    "(ggml_* backends only). DeepSeek V4.1 loads a DSpark drafter on every backend, " +
                     "either as deepseek41-dspark or as the dflash file published beside unsloth's " +
                     "V4.1-Flash-1017 GGUFs (it must match the target's deepseek41.dspark.* metadata). Only the " +
-                    "dflash Q8_0 drafter has been measured, on ggml_cuda: 80% acceptance and about 1.7x decode on a " +
+                    "dflash Q8_0 drafter has been measured, on ggml_cuda: about 80% acceptance and 1.5x decode on a " +
                     "code prompt; deepseek41-dspark is validated on synthetic fixtures only. " +
                     "The file's own general.architecture decides " +
                     "how it loads (a block drafter is fused before the layer split, a per-token head attaches " +
@@ -561,9 +560,9 @@ namespace TensorSharp.Cli
                     "can actually use (hardware threads clamped by the affinity mask and the cgroup CPU quota) - " +
                     "1 with 2 or fewer, all but one with 3 to 8, and half above that, capped at 64, leaving the " +
                     "rest of the process (accelerator submission, the scheduler) room to run; a one-token decode " +
-                    "matmul gains nothing past a few dozen workers. DeepSeek V4.1 and GLM-5.x on their " +
-                    "native ggml executors instead use every usable CPU once --n-cpu-moe or --cpu-moe is on " +
-                    "(GLM-5.x also on a GPU-less run), because their offloaded layers read several times more " +
+                    "matmul gains nothing past a few dozen workers. GLM-5.x on its " +
+                    "native ggml executor instead uses every usable CPU once --n-cpu-moe or --cpu-moe is on " +
+                    "(and on a GPU-less run), because its offloaded layers read several times more " +
                     "expert bytes per token. Do not set this above the usable " +
                     "CPUs: extra workers only wait at the pool's barriers (TS_CPU_MOE_THREADS env var overrides).",
                     "--cpu-moe-threads 12"),

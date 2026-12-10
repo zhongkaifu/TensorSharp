@@ -8,7 +8,7 @@ launcher's runtime() hashed only managed DLLs for probe runs. These tests run th
 shell functions against a fake tree.
 
 The launcher also hashes the sources under SOURCE_DIRS into source-files.sha256 and source-fingerprint.txt.
-That fingerprint must cover the direct CUDA engine that --backend cuda runs: Dsv4CudaEngine, its .cu
+That fingerprint must cover the CUDA graph executor that --backend cuda runs: CudaGraphExecutor, its .cu
 kernels and the committed PTX live in TensorSharp.Backends.Cuda, which the list used to leave out.
 """
 import fnmatch
@@ -32,18 +32,17 @@ spec.loader.exec_module(case)
 REPO = Path(__file__).resolve().parents[2]
 PROBE_BIN = "eng/validation/DeepSeek41DistributedProbe/bin/Release/net11.0"
 FUNCTIONS = ("ggml_candidates()", "runtime()", "loaded_native()")
-# Files of the direct CUDA engine (--backend cuda) that every node's source fingerprint must cover.
-DIRECT_ENGINE_SOURCES = (
+# Files of the CUDA graph executor (--backend cuda) and the DeepSeek V4.1 runtime family it runs that every node's
+# source fingerprint must cover.
+CUDA_EXECUTOR_SOURCES = (
     "TensorSharp.Backends.Cuda/TensorSharp.Backends.Cuda.csproj",
-    "TensorSharp.Backends.Cuda/Dsv4/Dsv4CudaEngine.cs",
-    "TensorSharp.Backends.Cuda/Dsv4/Dsv4CudaEngine.Distributed.cs",
-    "TensorSharp.Backends.Cuda/Dsv4/Dsv4CudaEngine.LayerSplit.cs",
+    "TensorSharp.Backends.Cuda/CudaGraphExecutor.cs",
+    "TensorSharp.Backends.Cuda/CudaGraphExecutor.DeepSeek.cs",
     "TensorSharp.Backends.Cuda/Dsv4/Dsv4Kernels.cs",
-    "TensorSharp.Backends.Cuda/Dsv4/IDsv41EngramSource.cs",
     "TensorSharp.Backends.Cuda/native/kernels/tensorsharp_dsv4_kernels.cu",
     "TensorSharp.Backends.Cuda/native/kernels/tensorsharp_iq1s_tables.cuh",
     "TensorSharp.Backends.Cuda/native/ptx/tensorsharp_dsv4_kernels.ptx",
-    "TensorSharp.Models/Models/DeepSeek4/DeepSeek4CudaExecutor.cs",
+    "TensorSharp.Models/Models/DeepSeek4/Runtime/DeepSeek41RuntimeModel.cs",
 )
 PRUNED_DIRS = ("bin", "obj", "node_modules", ".git")
 
@@ -198,13 +197,13 @@ class LoadedNativeParsingTests(unittest.TestCase):
 
 
 class SourceFingerprintScopeTests(unittest.TestCase):
-    def test_direct_cuda_engine_sources_are_in_scope(self):
-        """Each direct-engine file in this checkout is under a SOURCE_DIRS entry, matches a SOURCE_PATTERNS
+    def test_cuda_executor_sources_are_in_scope(self):
+        """Each CUDA executor file in this checkout is under a SOURCE_DIRS entry, matches a SOURCE_PATTERNS
         glob, and sits outside the directories the launcher prunes."""
-        for relative in DIRECT_ENGINE_SOURCES:
+        for relative in CUDA_EXECUTOR_SOURCES:
             with self.subTest(relative):
                 self.assertTrue((REPO / relative).is_file(),
-                                "moved? update DIRECT_ENGINE_SOURCES and SOURCE_DIRS together")
+                                "moved? update CUDA_EXECUTOR_SOURCES and SOURCE_DIRS together")
                 top, *middle, name = relative.split("/")
                 self.assertIn(top, case.SOURCE_DIRS)
                 self.assertTrue(any(fnmatch.fnmatchcase(name, pattern) for pattern in case.SOURCE_PATTERNS))
@@ -219,7 +218,7 @@ class SourceFingerprintTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.base = Path(self.temporary.name)
-        for relative in DIRECT_ENGINE_SOURCES:
+        for relative in CUDA_EXECUTOR_SOURCES:
             self.put("ts/" + relative, relative.encode())
         self.put("ts/Directory.Build.props")
         self.put("ts/eng/validation/DeepSeek41DistributedProbe/Program.cs")
@@ -250,32 +249,32 @@ class SourceFingerprintTests(unittest.TestCase):
         files = sha_lines((run / "source-files.sha256").read_text(encoding="utf-8"))
         return files, (run / "source-fingerprint.txt").read_text(encoding="utf-8").strip()
 
-    def test_launcher_hashes_the_direct_engine_and_skips_build_outputs(self):
+    def test_launcher_hashes_the_cuda_executor_and_skips_build_outputs(self):
         text = launcher("/root/ts", case.BINARIES["probe"], fingerprint=True)
         parsed = subprocess.run(["sh", "-n"], input=text, capture_output=True, text=True, timeout=60)
         self.assertEqual(parsed.returncode, 0, parsed.stderr)
         files, fingerprint = self.fingerprint()
-        for relative in DIRECT_ENGINE_SOURCES:
+        for relative in CUDA_EXECUTOR_SOURCES:
             self.assertEqual(files.get(relative), hashlib.sha256(relative.encode()).hexdigest(), relative)
         self.assertIn("Directory.Build.props", files)
         self.assertIn("eng/validation/DeepSeek41DistributedProbe/Program.cs", files)
         self.assertEqual([path for path in files if "/obj/" in path or "/bin/" in path or "/build-" in path], [])
         self.assertRegex(fingerprint, r"^[0-9a-f]{64}$")
         server_files, _ = self.fingerprint(kind="server")
-        self.assertIn("TensorSharp.Backends.Cuda/Dsv4/Dsv4CudaEngine.cs", server_files)
+        self.assertIn("TensorSharp.Backends.Cuda/CudaGraphExecutor.cs", server_files)
         self.assertNotIn("eng/validation/DeepSeek41DistributedProbe/Program.cs", server_files)
 
-    def test_an_engine_or_committed_ptx_edit_changes_the_fingerprint(self):
+    def test_an_executor_or_committed_ptx_edit_changes_the_fingerprint(self):
         _, before = self.fingerprint()
         self.put("ts/TensorSharp.Backends.Cuda/obj/cuda_ptx/ptx/tensorsharp_dsv4_kernels.ptx", b"rebuilt")
         _, after_obj = self.fingerprint()
         self.assertEqual(after_obj, before)
-        self.put("ts/TensorSharp.Backends.Cuda/Dsv4/Dsv4CudaEngine.cs", b"edited")
-        _, after_engine = self.fingerprint()
-        self.assertNotEqual(after_engine, before)
+        self.put("ts/TensorSharp.Backends.Cuda/CudaGraphExecutor.cs", b"edited")
+        _, after_executor = self.fingerprint()
+        self.assertNotEqual(after_executor, before)
         self.put("ts/TensorSharp.Backends.Cuda/native/ptx/tensorsharp_dsv4_kernels.ptx", b"refreshed")
         _, after_ptx = self.fingerprint()
-        self.assertNotEqual(after_ptx, after_engine)
+        self.assertNotEqual(after_ptx, after_executor)
 
 
 if __name__ == "__main__":

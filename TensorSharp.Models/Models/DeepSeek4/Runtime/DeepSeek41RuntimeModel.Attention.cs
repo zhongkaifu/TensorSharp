@@ -12,7 +12,7 @@ using TensorSharp.Graph;
 namespace TensorSharp.Models
 {
     /// <summary>
-    /// DeepSeek V4.1's attention on the runtime (the legacy's ggml_ops_deepseek41.inc and DeepSeek4CpuExecutor.V41.cs):
+    /// DeepSeek V4.1's attention on the runtime (the legacy's ggml_ops_deepseek41.inc and C# V4.1 executor, deleted in stage S11):
     /// <list type="bullet">
     /// <item><b>Compressors</b> (<see cref="EmitAttentionInput"/>, KV-source layers only): ratio 1 keeps every row's normed key
     /// part, ratio 2 the softmax-weighted sum of each pair per dimension (its first row from the last step in the state ring

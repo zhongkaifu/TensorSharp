@@ -32,8 +32,8 @@ namespace TensorSharp.Cuda
             => SupportsQuantizedType(ggmlType) && !(ggmlType == 40 && CudaFp4Kernels.TakesWidth(ne0));
 
         /// <summary>
-        /// Make <paramref name="weights"/> resident on their devices straight from the model files, the legacy DeepSeek loader's
-        /// way (ggml_ops_deepseek4.cpp, and ggml_ops_weight_files.cpp for the GGML backends): each weight's device block is
+        /// Make <paramref name="weights"/> resident on their devices straight from the model files, the removed DeepSeek V4.1
+        /// native loader's way (ggml_ops_weight_files.cpp does the same for the GGML backends): each weight's device block is
         /// reserved first, then up to <paramref name="readers"/> threads each take one contiguous run (by bytes) of the
         /// weights in file order, read up to 64 MiB of adjacent weights at a time into a page-locked buffer and copy each to its
         /// device, stealing from the back of the furthest-behind run when done; the mapping is never touched. With

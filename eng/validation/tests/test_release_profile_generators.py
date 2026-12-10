@@ -1,6 +1,5 @@
-"""Model-free checks for immutable profile identity and archived workload parity."""
+"""Model-free checks for immutable modality release-profile identity."""
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -10,72 +9,7 @@ import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-spec = importlib.util.spec_from_file_location("deepseek_profiles", SCRIPTS / "make-deepseek-release-profiles.py")
-deepseek = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(deepseek)
 INVENTORY = SCRIPTS.parents[1] / "docs/validation/ggml-no-patch-2026-09-15/download-inventory-complete.json"
-
-
-class DeepSeekProfileTests(unittest.TestCase):
-    def test_full_archived_workloads_and_launch_settings_are_preserved(self):
-        profiles, sources = deepseek.build_profiles("a" * 64)
-        original = deepseek.read_archived(deepseek.SPARSE_SOURCE, deepseek.SPARSE_SHA256)
-        reference = deepseek.read_archived(deepseek.REFERENCE_SOURCE, deepseek.REFERENCE_SHA256, report=True)
-        self.assertEqual(len(profiles), 3)
-
-        def placement(args):
-            flag = next(f for f in ("--tp", "--layer-split") if f in args)
-            rest = [a for i, a in enumerate(args) if i not in (args.index(flag), args.index(flag) + 1)]
-            return flag, args[args.index(flag) + 1], rest
-
-        def without_tp(env):
-            return {key: value for key, value in env.items() if key != "TS_DSV41_TP"}
-
-        _, original_degree, original_rest = placement(original["extra_args"])
-        for name, profile in profiles.items():
-            self.assertEqual(profile["expected_native_sha256"], "a" * 64)
-            self.assertEqual(profile["native_policy"], "exact")
-            # Layer profiles pass --layer-split; the expert-TP profile passes --tp.
-            flag, degree, rest = placement(profile["extra_args"])
-            self.assertEqual(flag, "--tp" if name == "accurate-expert-tp7" else "--layer-split")
-            self.assertEqual((degree, rest), (original_degree, original_rest))
-            self.assertEqual(deepseek.normalized_suites(profile), deepseek.normalized_suites(original))
-            self.assertEqual(len(profile["suites"]), 9)
-            self.assertEqual(profile["before_suites"], original["before_suites"])
-            self.assertEqual(profile["before_suites_quiet_seconds"], original["before_suites_quiet_seconds"])
-        self.assertEqual(profiles["accurate-layer7"]["env"], without_tp(original["env"]))
-        self.assertEqual(profiles["decomposed-control-layer7"]["env"], without_tp(reference["env"]))
-        tp = profiles["accurate-expert-tp7"]
-        self.assertEqual(tp["env"], without_tp(original["env"]))
-        self.assertEqual(tp["capacity_review"]["max_running_sequences"], 4)
-        self.assertEqual(tp["capacity_review"]["max_context"], 65536)
-        self.assertEqual(tp["suites"][3][tp["suites"][3].index("--scenarios") + 1], "long_8k,long_32k,long_64k")
-        self.assertEqual(tp["suites"][4][tp["suites"][4].index("--concurrency") + 1], "1,4")
-        # Per-profile provenance changes must not mutate the shared source manifest.
-        self.assertNotIn("rebound_fields", sources["sparse"])
-
-    def test_modified_archive_or_invalid_native_pin_is_rejected(self):
-        with tempfile.TemporaryDirectory() as folder:
-            tampered = Path(folder) / "profile.json"
-            tampered.write_bytes(deepseek.SPARSE_SOURCE.read_bytes() + b"\n")
-            with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
-                deepseek.build_profiles("a" * 64, tampered)
-        for pin in ("", "A" * 64, "a" * 63, "g" * 64):
-            with self.subTest(pin=pin), self.assertRaises(ValueError):
-                deepseek.build_profiles(pin)
-
-    def test_cli_refuses_overwriting_completed_plan(self):
-        with tempfile.TemporaryDirectory() as folder:
-            output = Path(folder) / "plans"
-            command = [sys.executable, str(SCRIPTS / "make-deepseek-release-profiles.py"),
-                       "--native-sha256", "a" * 64, "--output", str(output)]
-            result = subprocess.run(command, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            before = {f.name: f.read_bytes() for f in output.iterdir()}
-            result = subprocess.run(command, capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Refusing to overwrite", result.stderr)
-            self.assertEqual(before, {f.name: f.read_bytes() for f in output.iterdir()})
 
 
 class ModalityProfileTests(unittest.TestCase):

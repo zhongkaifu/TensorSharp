@@ -497,31 +497,26 @@ static void check_sparse_query_invariance(ggml_backend_t allocator, ggml_backend
 }
 
 // The DeepSeek V4.1 prefill gate: dense below the decode-class width or below
-// TSG_DSV41_SPARSE_MIN_KEYS (2,048) keys, the window + top-k capacity
-// otherwise, and TS_DSV41_SPARSE_FA=0 restoring the dense (tiled) kernels.
+// TSG_DSV41_SPARSE_MIN_KEYS (2,048) keys, the window + top-k capacity otherwise.
 static void check_sparse_gate()
 {
     const int capacity = DSV41_N_SWA + DSV41_INDEXER_TOP_K;
-    auto gate = [](int64_t queries, int64_t keys, const char * env) {
-        return tsg_dsv41_owned_sparse_capacity(queries, keys, DSV41_N_SWA, DSV41_INDEXER_TOP_K, env);
+    auto gate = [](int64_t queries, int64_t keys) {
+        return tsg_dsv41_owned_sparse_capacity(queries, keys, DSV41_N_SWA, DSV41_INDEXER_TOP_K);
     };
     const int64_t threshold = TSG_DSV41_SPARSE_MIN_KEYS;
     require(threshold == 2048, "The DeepSeek V4.1 sparse key threshold moved");
     for (int64_t queries = 1; queries <= TSG_PRECISION_DECODE_COLUMNS; ++queries)
         for (int64_t keys : {int64_t(1), int64_t(640), threshold - 1, threshold, int64_t(33536), int64_t(1) << 30})
-            for (const char * env : {static_cast<const char *>(nullptr), "1", "0"})
-                require(gate(queries, keys, env) == 0, "Decode-class launches (1-8 queries) must stay dense");
+            require(gate(queries, keys) == 0, "Decode-class launches (1-8 queries) must stay dense");
     for (int64_t queries : {int64_t(9), int64_t(10), int64_t(512), int64_t(1024), int64_t(4096)})
     {
-        require(gate(queries, threshold, nullptr) == capacity, "Unset TS_DSV41_SPARSE_FA must select sparse prefill");
-        require(gate(queries, 65536, nullptr) == capacity, "Sparse prefill must hold at long contexts");
-        require(gate(queries, threshold, "1") == capacity, "TS_DSV41_SPARSE_FA=1 must keep sparse prefill");
-        require(gate(queries, threshold - 1, nullptr) == 0, "Below the key threshold prefill must stay dense");
-        require(gate(queries, threshold, "0") == 0, "TS_DSV41_SPARSE_FA=0 must restore tiled prefill");
-        require(gate(queries, 65536, "0") == 0, "TS_DSV41_SPARSE_FA=0 must restore tiled prefill at any context");
+        require(gate(queries, threshold) == capacity, "Prefill at the key threshold must be sparse");
+        require(gate(queries, 65536) == capacity, "Sparse prefill must hold at long contexts");
+        require(gate(queries, threshold - 1) == 0, "Below the key threshold prefill must stay dense");
     }
-    require(tsg_dsv41_owned_sparse_capacity(9, threshold, 0, 0, nullptr) == 0, "A model without a sparse bound must stay dense");
-    std::printf("SPARSE_GATE queries<=%lld dense; queries>%lld keys>=%lld capacity=%d; keys=threshold-1 dense; env=0 dense\n",
+    require(tsg_dsv41_owned_sparse_capacity(9, threshold, 0, 0) == 0, "A model without a sparse bound must stay dense");
+    std::printf("SPARSE_GATE queries<=%lld dense; queries>%lld keys>=%lld capacity=%d; keys=threshold-1 dense\n",
         (long long) TSG_PRECISION_DECODE_COLUMNS, (long long) TSG_PRECISION_DECODE_COLUMNS,
         (long long) TSG_DSV41_SPARSE_MIN_KEYS, capacity);
 }
@@ -604,10 +599,8 @@ static void run(ggml_backend_t allocator, ggml_backend_t backend)
 // reference, and never allocate both large graphs on the device at once.
 //
 // dsv41_prefill: time only the kernel DeepSeek V4.1 prefill selects for this
-// shape, through the production gate and the TS_DSV41_SPARSE_FA it reads, so
-// the default and its escape hatch are A/B'd by the environment alone. The
-// mask always exposes the checkpoint's 128 + 512 keys per query, so both arms
-// attend to identical inputs.
+// shape, through the production gate. The mask always exposes the
+// checkpoint's 128 + 512 keys per query.
 static void benchmark(ggml_backend_t allocator, ggml_backend_t backend,
                       int queries, int keys, int heads, int repeats, int sparse_capacity = 0,
                       bool dsv41_prefill = false)
@@ -617,11 +610,10 @@ static void benchmark(ggml_backend_t allocator, ggml_backend_t backend,
     int gate_capacity = 0;
     if (dsv41_prefill)
     {
-        const char * env = std::getenv("TS_DSV41_SPARSE_FA");
-        gate_capacity = tsg_dsv41_owned_sparse_capacity(queries, keys, DSV41_N_SWA, DSV41_INDEXER_TOP_K, env);
+        gate_capacity = tsg_dsv41_owned_sparse_capacity(queries, keys, DSV41_N_SWA, DSV41_INDEXER_TOP_K);
         sparse_capacity = DSV41_N_SWA + DSV41_INDEXER_TOP_K;
-        std::printf("DSV41_PREFILL_GATE queries=%d keys=%d TS_DSV41_SPARSE_FA=%s capacity=%d kernel=%s\n",
-            queries, keys, env ? env : "(unset)", gate_capacity, gate_capacity > 0 ? "owned-sparse-f32" : "owned-f32");
+        std::printf("DSV41_PREFILL_GATE queries=%d keys=%d capacity=%d kernel=%s\n",
+            queries, keys, gate_capacity, gate_capacity > 0 ? "owned-sparse-f32" : "owned-f32");
     }
     std::vector<float> reference;
     double baseline_us = 0;

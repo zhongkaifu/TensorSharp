@@ -17,9 +17,7 @@ using TensorSharp.Runtime;
 if (args.Length < 4)
 {
     Console.Error.WriteLine("usage: TeacherForcedNll MODEL BACKEND OUT_DIR TEXT_FILE [--ctx 4608] [--chunks 20] [--topk 10] [--first-chunk 0] [--no-prefill]");
-    Console.Error.WriteLine("       [--append] [--cases FILE [--block N]] [--runtime]");
-    Console.Error.WriteLine("  --runtime: a DeepSeek V4.1 GGUF loads as the unified-runtime family while the legacy model is still the");
-    Console.Error.WriteLine("  default (the internal seam eng/validation/DeepSeekRuntimeHost sets; refused where the seam is gone).");
+    Console.Error.WriteLine("       [--append] [--cases FILE [--block N]]");
     Console.Error.WriteLine("  BACKEND: ggml_cuda | ggml_vulkan | ggml_cpu | ggml_metal | cuda | cpu | mlx; layer split / TP from");
     Console.Error.WriteLine("  TENSORSHARP_LAYER_SPLIT_DEGREE / TENSORSHARP_TP_DEGREE. Writes summary.json (complete=false until the");
     Console.Error.WriteLine("  end), targets.i32, nll.f64, topk_ids.i32, topk_lp.f32 (row-major, one row per scored position).");
@@ -46,19 +44,12 @@ File.Delete(summaryPath);
 int tp = int.TryParse(Environment.GetEnvironmentVariable("TENSORSHARP_TP_DEGREE"), out int t) && t > 1 ? t : 1;
 KvCacheDtypeConfig.ConfigureFromEnvironment();
 MoeCpuOffloadConfig.ConfigureFromEnvironment();
+// --runtime selected DeepSeek's unified-runtime family while the legacy model was the default; the runtime is the only DeepSeek
+// V4.1 implementation since stage S10 (docs/design/deepseek-unified.md), so the flag is refused: exit 2 and one stderr line.
 if (args.Contains("--runtime"))
 {
-    // Before the DeepSeek descriptors build the runtime family by default (docs/design/deepseek-unified.md, stage S10), the
-    // validation hosts select it through an internal static seam; once the runtime is the default the seam is gone and the
-    // plain load is the runtime arm.
-    var seam = typeof(ModelBase).Assembly.GetType("TensorSharp.Models.DeepSeek4Architecture")?
-        .GetField("DescriptorBuildsTheRuntimeFamily", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
-    if (seam == null)
-    {
-        Console.Error.WriteLine("[tfnll] --runtime: this tree has no runtime-family seam (the runtime is the default): drop the flag.");
-        return 2;
-    }
-    seam.SetValue(null, true);
+    Console.Error.WriteLine("[tfnll] --runtime was removed: DeepSeek V4.1 always loads as the unified-runtime family; drop the flag.");
+    return 2;
 }
 var loadSw = Stopwatch.StartNew();
 using var model = ModelBase.Create(modelPath, backend, tp);

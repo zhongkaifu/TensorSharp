@@ -74,9 +74,9 @@ public class ServerUsageAccuracyTests
 
         Assert.DoesNotContain("Default: one less than", usage, StringComparison.Ordinal);
         Assert.Contains("capped at 64", usage, StringComparison.Ordinal);
-        // Both native executors that size their own pool are named, so the rule above is
+        // The native executors that size their own pool are named, so the rule above is
         // not read as applying to them.
-        Assert.Contains("DeepSeek V4.1 and GLM-5.x executors are the exceptions", usage, StringComparison.Ordinal);
+        Assert.Contains("GLM-5.x executors are the exception", usage, StringComparison.Ordinal);
     }
 
     [Fact]

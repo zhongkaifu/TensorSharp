@@ -104,5 +104,5 @@ internal static class MoeFusionBench
         t.Storage.EnsureDeviceCurrent();
         return t;
     }
-    private static IntPtr Ptr(Tensor t) => Dsv4CudaEngine.Ptr(t);
+    private static IntPtr Ptr(Tensor t) => CudaStorage.DevicePtrOf(t);
 }

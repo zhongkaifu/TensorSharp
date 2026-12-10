@@ -17,7 +17,8 @@
 namespace tsg_dsv41 {
 
 // Sparse mmap page faults may block on network storage. Keep several requests
-// in flight without creating threads for every Engram layer or prefill chunk.
+// in flight without creating threads for every call (ggml_ops_moe.cpp's mapped
+// expert prefetch and hot-tier copies; the pool began as V4.1's Engram reader).
 // run() completes before returning; concurrent submitters are serialized.
 class engram_io_pool {
     std::vector<std::thread> workers_;

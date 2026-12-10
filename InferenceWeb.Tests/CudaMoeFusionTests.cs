@@ -168,7 +168,7 @@ public sealed class CudaMoeFusionTests
         result.Storage.EnsureDeviceCurrent();
         return result;
     }
-    private static IntPtr Ptr(Tensor t) => Dsv4CudaEngine.Ptr(t);
+    private static IntPtr Ptr(Tensor t) => CudaStorage.DevicePtrOf(t);
     private static T[] Read<T>(Tensor t)
     {
         ((CudaStorage)t.Storage).MarkDeviceModified();
