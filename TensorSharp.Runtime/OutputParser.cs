@@ -213,6 +213,16 @@ namespace TensorSharp.Runtime
         public Dictionary<string, object?> Arguments { get; set; } = new();
         public int Index { get; set; }
 
+        /// <summary>
+        /// Set on a call the model finished writing that could not be read (see
+        /// <see cref="ParsedOutput.UnreadableToolCalls"/>): why, in words the model can act on.
+        /// Such a call has no arguments and is never run; the host's tool loop answers it with
+        /// this text so the model can write it again, as Codex answers a function call whose
+        /// arguments do not parse.
+        /// </summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public string? ParseError { get; set; }
+
         public override string ToString()
         {
             string args = Arguments != null ? JsonSerializer.Serialize(Arguments) : "{}";
@@ -228,6 +238,16 @@ namespace TensorSharp.Runtime
         public string Content { get; set; } = "";
         public string Thinking { get; set; } = "";
         public List<ToolCall>? ToolCalls { get; set; }
+
+        /// <summary>
+        /// Calls the model wrote out in full (the call's closing tag arrived) that could not be
+        /// read: a parameter whose value ran past its closing tag, JSON that does not parse.
+        /// Each carries its tool name when it was readable and <see cref="ToolCall.ParseError"/>.
+        /// They used to vanish with the text around them, so a turn that ended on one came back
+        /// empty. Kept apart from <see cref="ToolCalls"/> so that a client running its own tool
+        /// loop never receives a call it cannot run; the host's own loop answers them.
+        /// </summary>
+        public List<ToolCall>? UnreadableToolCalls { get; set; }
 
         /// <summary>
         /// Tool-call body text the model wrote since the last <c>Add</c>, while the call
@@ -463,6 +483,7 @@ namespace TensorSharp.Runtime
             var contentSb = new StringBuilder();
             var toolCallTextSb = new StringBuilder();
             var toolCalls = new List<ToolCall>();
+            List<ToolCall>? unreadableCalls = null;
             // The undecided text a retracting consumer was shown by EARLIER results; what
             // this call adds to it is still in contentSb, not yet on anyone's screen.
             int undecidedShown = _retractable ? _undecided.Length : 0;
@@ -745,6 +766,16 @@ namespace TensorSharp.Runtime
                                 if (_toolOrigin == State.Undecided)
                                     DecideUndecidedAsAnswer(contentSb);
                                 toolCalls.AddRange(parsedCalls);
+                                if (parsedCalls.Count == 0 && !IsEmptyCallList(raw)
+                                    && DescribeUnreadableCall(raw) is { } reason)
+                                {
+                                    (unreadableCalls ??= new List<ToolCall>()).Add(new ToolCall
+                                    {
+                                        Name = ToolCallNameFrom(raw.Trim()) ?? string.Empty,
+                                        Index = _callIndex++,
+                                        ParseError = reason,
+                                    });
+                                }
                                 _state = State.CollectingContent;
                             }
                             keepParsing = after.Length > 0;
@@ -790,6 +821,7 @@ namespace TensorSharp.Runtime
             result.Content = contentSb.ToString();
             result.Thinking = thinkingSb.ToString();
             result.ToolCalls = toolCalls.Count > 0 ? toolCalls : null;
+            result.UnreadableToolCalls = unreadableCalls;
             result.ToolCallText = toolCallTextSb.ToString();
             return result;
         }
@@ -928,6 +960,85 @@ namespace TensorSharp.Runtime
         }
 
         /// <summary>A call body that is an empty list: <c>[]</c>, perhaps with whitespace.</summary>
+        /// <summary>
+        /// Why a finished call body yields no call, in words that name the next action; null when
+        /// it is not a call at all (no name to call, nothing that looks like one), so plain text
+        /// that happened to sit in the tags is not answered as a failed call.
+        /// </summary>
+        internal static string? DescribeUnreadableCall(string raw)
+        {
+            string body = raw.Trim();
+            if (body.Length == 0)
+                return null;
+            const string fnOpen = "<function=";
+            if (body.StartsWith(fnOpen, StringComparison.Ordinal))
+            {
+                const string format = " Write the whole call again: <function=NAME>, then each argument as "
+                    + "<parameter=KEY>VALUE</parameter> with its complete value (all of a JSON array or object) "
+                    + "before </parameter>, then </function>.";
+                int nameEnd = body.IndexOf('>', fnOpen.Length);
+                string name = nameEnd < 0 ? string.Empty : body.Substring(fnOpen.Length, nameEnd - fnOpen.Length).Trim();
+                if (name.Length == 0)
+                    return "The tool call has no function name, so it was not run." + format;
+                string prefix = $"The call to {name} could not be read, so it was not run: ";
+                const string paramOpen = "<parameter=";
+                const string paramClose = "</parameter>";
+                int pos = nameEnd + 1;
+                string? lastKey = null;
+                while (true)
+                {
+                    while (pos < body.Length && char.IsWhiteSpace(body[pos])) pos++;
+                    if (pos >= body.Length)
+                        return prefix + "it has no closing </function>." + format;
+                    if (body.AsSpan(pos).StartsWith("</function>", StringComparison.Ordinal))
+                    {
+                        string rest = body.Substring(pos + "</function>".Length).Trim();
+                        return rest.Length == 0
+                            ? null
+                            : prefix + $"text follows its </function>: {Quote(rest)}." + format;
+                    }
+                    if (!body.AsSpan(pos).StartsWith(paramOpen, StringComparison.Ordinal))
+                    {
+                        string found = Quote(body.Substring(pos));
+                        return prefix + (lastKey == null
+                            ? $"{found} stands where the first <parameter=...> belongs."
+                            : $"after the {lastKey} argument's </parameter> comes {found}, where the next "
+                              + "<parameter=...> or </function> belongs. A value that continues past its "
+                              + "</parameter> is cut off there.") + format;
+                    }
+                    int keyEnd = body.IndexOf('>', pos + paramOpen.Length);
+                    if (keyEnd < 0)
+                        return prefix + "a <parameter=...> tag is never closed." + format;
+                    lastKey = body.Substring(pos + paramOpen.Length, keyEnd - pos - paramOpen.Length).Trim();
+                    int valEnd = body.IndexOf(paramClose, keyEnd + 1, StringComparison.Ordinal);
+                    if (valEnd < 0)
+                        return prefix + $"the {lastKey} argument has no </parameter>." + format;
+                    pos = valEnd + paramClose.Length;
+                }
+            }
+            if (body[0] is '{' or '[')
+            {
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(body);
+                    return "The tool call is JSON but names no function, so it was not run. Write it as "
+                        + "{\"name\": \"TOOL\", \"arguments\": {...}}.";
+                }
+                catch (JsonException error)
+                {
+                    return "The tool call is not valid JSON, so it was not run: " + error.Message
+                        + " Write the whole call again as one JSON object, {\"name\": \"TOOL\", \"arguments\": {...}}.";
+                }
+            }
+            return null;
+
+            static string Quote(string text)
+            {
+                text = text.Replace("\r", "").Replace('\n', ' ').Trim();
+                return "\"" + (text.Length > 60 ? text.Substring(0, 60) + "..." : text) + "\"";
+            }
+        }
+
         private static bool IsEmptyCallList(string body)
         {
             ReadOnlySpan<char> trimmed = body.AsSpan().Trim();

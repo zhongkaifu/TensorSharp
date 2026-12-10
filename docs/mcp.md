@@ -126,6 +126,11 @@ Every result is held to the request's read limit (a quarter of the context windo
 head and its tail and naming how much was cut, as Codex caps each tool output; a long Wikipedia article no longer fills a
 32K window by itself. It is then fitted to the remaining window like any tool result.
 
+A parameter whose schema says more than a type (an array's `items`, an object's `properties`) is declared to the model
+with its whole schema, so the model sees the fields an argument takes. A call the model finished writing but that cannot
+be read (an argument's value running past its closing tag, JSON that does not parse) is not run and not dropped: the host
+answers it with what was wrong, and the model writes it again.
+
 ## Which requests get the tools
 
 Every request that offers host tools gets the MCP tools: the Web UI, and API requests on `/v1/chat/completions`,

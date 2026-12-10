@@ -157,10 +157,14 @@ namespace TensorSharp.AgentHost.Skills
                 if (call == null)
                     continue;
 
+                // A call that could not be read is nobody's to run: answered here with why,
+                // so the model writes it again, and never forwarded with no arguments.
+                if (call.ParseError != null)
+                    unknown.Add(call);
                 // The client's own declaration wins over ours on a shadowed name, which
                 // is how Merge rendered it: the model was shown THEIR tool, so answering
                 // it here would be running something else entirely.
-                if (theirs != null && call.Name != null && theirs.Contains(call.Name))
+                else if (theirs != null && call.Name != null && theirs.Contains(call.Name))
                     client.Add(call);
                 else if (IsBuiltInTool(call.Name) || context?.IsProvidedTool(call.Name) == true
                     || context?.IsMcpTool(call.Name) == true)
