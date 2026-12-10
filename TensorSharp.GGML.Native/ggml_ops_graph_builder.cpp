@@ -6411,12 +6411,19 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
             set_last_error("graph builder: a ranked run's graphs name devices outside the context.");
             return 0;
         }
+        // Host-expert pauses run in a ranked run of whole-layer stages only (below: each stage's graph on a thread of its own),
+        // and in one stage's graph at most: the host experts' staging and prefetch are the process's, one pass at a time.
+        int host_moe_graphs = 0;
+        for (int r = 0; r < nranks; r++)
+            if (handles[r] != nullptr && !static_cast<TsgGraph*>(handles[r])->host_moe.empty()) host_moe_graphs++;
+        const bool host_moe_stage = host_moe_graphs == 1 && nranks > 1 && g_backend_type == BACKEND_TYPE_CUDA && cross_node == nullptr;
         for (int r = 0; r < nranks; r++)
         {
             auto* g = static_cast<TsgGraph*>(handles[r]);
-            if (g == nullptr || g->rank != base + r || !g->host_moe.empty() || g->dit_regions > 0)
+            if (g == nullptr || g->rank != base + r || (!g->host_moe.empty() && !host_moe_stage) || g->dit_regions > 0)
             {
-                set_last_error("graph builder: a ranked run takes the graphs of consecutive devices in rank order, without host experts or DiT offload nodes.");
+                set_last_error("graph builder: a ranked run takes the graphs of consecutive devices in rank order, without DiT offload "
+                               "nodes, and host experts in one whole-layer stage's graph at most (ggml_cuda).");
                 return 0;
             }
 #if defined(TSG_GGML_USE_CUDA)
@@ -6485,11 +6492,18 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
         // device's launch queue holds kept the host waiting in cudaLaunchKernel on that device while the next stage's device
         // had nothing yet (nsys, a 4K V4.1 prompt over four A40s: 2.75 s of 5.3 s in launches, the devices taking turns).
         // (Not across nodes: their exchanges run between segments, which whole-layer stages have none of anyway.)
+        // A stage's graph with host-expert pauses (a layer split whose first layers keep their experts on the host) runs them
+        // on its thread as TSGgml_GraphRun does, while the other stages' devices work on their chunks.
         bool stages = nranks > 1 && g_backend_type == BACKEND_TYPE_CUDA && cross_node == nullptr;
         for (int r = 0; r < nranks && stages; r++)
         {
             auto* g = static_cast<TsgGraph*>(handles[r]);
-            stages = plans[static_cast<std::size_t>(r)].seg_end.size() == 1 && g->tp_partials.empty() && g->host_moe.empty();
+            stages = plans[static_cast<std::size_t>(r)].seg_end.size() == 1 && g->tp_partials.empty();
+        }
+        if (host_moe_graphs > 0 && !stages)
+        {
+            set_last_error("graph builder: host experts run in a ranked run of whole-layer stages only (no tensor-parallel partials).");
+            return 0;
         }
         if (stages)
         {
@@ -6505,8 +6519,32 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
                     {
                         ScopedRank scope(base + r);
                         tsg::TpRankPlan* one = plan_ptrs[static_cast<std::size_t>(r)];
-                        if (tsg::tp_execute_plans(&one, 1)) done[static_cast<std::size_t>(r)] = 1;
-                        else errors[static_cast<std::size_t>(r)] = tsg::g_last_error;
+                        auto* g = static_cast<TsgGraph*>(handles[r]);
+                        if (g->host_moe.empty())
+                        {
+                            if (tsg::tp_execute_plans(&one, 1)) done[static_cast<std::size_t>(r)] = 1;
+                            else errors[static_cast<std::size_t>(r)] = tsg::g_last_error;
+                            return;
+                        }
+                        // Accelerator segments and host-expert pauses in turn, on the backend TSGgml_GraphRun picks (the
+                        // fused-op backend for a graph with TensorSharp's own nodes), then the downloads tp_execute_plans makes.
+                        ggml_backend_t segments_backend = graph_backend(g);
+#if defined(TSG_GGML_USE_CUDA)
+                        if (g->owned_nodes > 0 || g->inkling_nodes > 0)
+                            if (ggml_backend_t fused = inkling_backend()) segments_backend = fused;
+#endif
+                        if (!tsg::host_moe_execute_segments(g->graph, g->host_moe, g->seg_end, "graph builder", segments_backend))
+                        {
+                            errors[static_cast<std::size_t>(r)] = tsg::g_last_error;
+                            sync_backend(segments_backend);
+                            return;
+                        }
+                        sync_backend(segments_backend);
+                        sync_backend(graph_backend(g));
+                        for (const auto& d : one->extra_out)
+                            if (d.tensor != nullptr && d.host != nullptr && d.bytes != 0)
+                                ggml_backend_tensor_get(d.tensor, d.host, 0, d.bytes);
+                        done[static_cast<std::size_t>(r)] = 1;
                     }
                     catch (const std::exception& ex) { errors[static_cast<std::size_t>(r)] = ex.what(); }
                     catch (...) { errors[static_cast<std::size_t>(r)] = "an unknown exception"; }

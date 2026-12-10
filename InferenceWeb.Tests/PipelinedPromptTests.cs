@@ -100,6 +100,30 @@ public sealed class PipelinedPromptTests : IDisposable
         _output.WriteLine($"{family} on two ggml_cuda GPUs: {wavefronts} wavefronts, {sequential.Count} logit rows bit for bit");
     }
 
+    /// <summary>The same on two ggml_cuda GPUs with the first layers' routed experts on the host (<c>--n-cpu-moe</c>): where
+    /// they are all the first stage's, its graph pauses for them on its own thread of the ranked run while the second stage's
+    /// device works (TSGgml_GraphRunRanked), and the bits are the stages' chunk after chunk; where they span both stages the
+    /// prompt runs one chunk after another.</summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
+    [InlineData(1, true)]
+    [InlineData(3, false)]
+    public void PipelinedPromptWithHostExpertsOnTwoGgmlCudaGpusIsTheStagesChunkAfterChunk(int hostLayers, bool pipelines)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture("qwen3vl");
+        var rng = new Random(17);
+        int[] prompt = Enumerable.Range(0, 70).Select(_ => rng.Next(10, 250)).ToArray();
+        using IDisposable offload = MoeCpuOffloadConfig.LayersForCurrentFlowInTests(hostLayers);
+        (List<float[]> sequential, int none) = Run("qwen3vl", path, 2, prompt, pipelined: false, BackendType.GgmlCuda, hostLayers);
+        (List<float[]> pipelined, int wavefronts) = Run("qwen3vl", path, 2, prompt, pipelined: true, BackendType.GgmlCuda, hostLayers);
+        Assert.Equal(0, none);
+        Assert.Equal(pipelines ? 6 : 0, wavefronts);
+        for (int i = 0; i < sequential.Count; i++)
+            Assert.True(sequential[i].AsSpan().SequenceEqual(pipelined[i]),
+                $"--n-cpu-moe {hostLayers} on ggml_cuda: logits {i} differ (max |d| {sequential[i].Zip(pipelined[i], (a, b) => Math.Abs(a - b)).Max():E2})");
+        _output.WriteLine($"qwen3vl, --n-cpu-moe {hostLayers}, two ggml_cuda GPUs: {wavefronts} wavefronts, {sequential.Count} logit rows bit for bit");
+    }
+
     /// <summary>The engine's route: a lone request's whole prompt as one slot step (the solo prefill) runs pipelined, then its
     /// last row as a one-row step, and holds the bits of its slot fed the same 16-row chunks one step after another.</summary>
     [Theory]
@@ -389,13 +413,14 @@ public sealed class PipelinedPromptTests : IDisposable
 
     /// <summary>The refill's logits, then three greedy decode steps' (each step's input the argmax of the last).</summary>
     private static (List<float[]> Logits, int Wavefronts) Run(string family, string path, int stages, int[] prompt, bool pipelined,
-        BackendType backend = BackendType.Cpu)
+        BackendType backend = BackendType.Cpu, int hostExpertLayers = 0)
     {
         // The families directly (on the CPU over simulated host devices: the serving contract admits --layer-split on GPU
         // backends only).
         using ModelBase model = Open(family, path, backend, stages);
         var sdm = Assert.IsAssignableFrom<StandardDecoderModel>(model);
         Assert.Equal(stages, sdm.Mesh.Stages);
+        Assert.Equal(hostExpertLayers, model.MoeOffload.AllLayers ? -1 : model.MoeOffload.CpuMoeLayers);
         sdm.PromptChunkTokensForTests = 16;
         sdm.PipelinedPromptForTests = pipelined && backend == BackendType.Cpu;
         sdm.PipelinedPromptDisabledForTests = !pipelined;

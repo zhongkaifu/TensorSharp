@@ -33,20 +33,36 @@ namespace TensorSharp.Models
         /// Whether the plain prompt rows [0, <paramref name="count"/>) of a refill run pipelined over the whole-layer stages
         /// (<see cref="TryRunPipelinedPrompt"/>): local stages on one executor that runs several devices' plans together (the
         /// GGML executors: their staged chunks otherwise run one device at a time, each run waiting for every device), a plain
-        /// prompt (no media, no position table, no draft or DFlash ring following it, no step adapter), no experts on the host
-        /// (a ranked run takes no host-expert pause), and two chunks at least. Direct CUDA's stages pipeline too (its tensor
-        /// executor's runs return with their device work queued).
+        /// prompt (no media, no position table, no draft or DFlash ring following it, no step adapter), experts on the host in
+        /// one stage at most and on ggml_cuda only (its ranked run of whole-layer stages runs that stage's host-expert pauses on
+        /// the stage's own thread while the other devices work: DeepSeek V4.1 over four A40s with <c>--n-cpu-moe 2</c>, a 4K
+        /// prompt in 6.5 s one stage after another against the legacy engine's 5.7 s), and two chunks at least. Direct CUDA's
+        /// stages pipeline too (its tensor executor's runs return with their device work queued).
         /// </summary>
         private bool PipelinesPrompt(int count)
         {
             if (!PipelinedPromptEnabled || PipelinedPromptDisabledForTests || _mesh == null || _mesh.Stages < 2 || _rankGraphs || _mesh.TensorParallel > 1) return false;
             if (LayerSplitGroup?.NodeCount > 1 || HasPendingMedia || _pendingPositionTable != null || _followPlainPrompt) return false;
-            if (StepAdapter != null || AnyExpertLayerOffloaded()) return false;
+            if (StepAdapter != null) return false;
+            if (AnyExpertLayerOffloaded() && (_backend != BackendType.GgmlCuda || StagesWithOffloadedExperts() > 1)) return false;
             if (count <= PipelinedChunkTokens || PipelinedChunkTokens > _maxSequenceStepRows) return false;
             if (GraphExecutor is not { } executor || GraphUnsupportedReason() != null) return false;
             bool ggml = executor is IRankedGraphExecutor && _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan;
             bool cuda = _backend == BackendType.Cuda && executor is TensorGraphExecutor;
             return ggml || cuda || (PipelinedPromptForTests && executor is TensorGraphExecutor);
+        }
+
+        /// <summary>The whole-layer stages holding a layer whose routed experts run on the host.</summary>
+        private int StagesWithOffloadedExperts()
+        {
+            int stages = 0;
+            for (int s = 0; s < _mesh.Stages; s++)
+            {
+                (int from, int to) = StageLayers(s);
+                for (int l = from; l < to; l++)
+                    if (_moeLayer[l] && IsExpertLayerOffloaded(l)) { stages++; break; }
+            }
+            return stages;
         }
 
         /// <summary>Whether any layer's routed experts run on the host (a stage's graph then pauses for them).</summary>
