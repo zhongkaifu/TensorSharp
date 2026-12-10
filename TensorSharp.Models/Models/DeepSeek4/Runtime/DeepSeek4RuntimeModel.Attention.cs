@@ -75,7 +75,12 @@ namespace TensorSharp.Models
         /// Direct CUDA too: there each change is also a new recording of the stage's step (16-row buckets retraced and
         /// re-recorded a V4.1 stage every 16 or 32 positions), and its sparse attention reads only the rows a mask keeps.
         /// </summary>
-        private protected int CompressedRowAlignment => _backend is BackendType.GgmlCuda or BackendType.Cuda ? 256 : 16;
+        private protected int CompressedRowAlignment => CompressedRowAlignmentForTests.Value
+            ?? (_backend is BackendType.GgmlCuda or BackendType.Cuda ? 256 : 16);
+
+        /// <summary>Tests and diagnosis: the compressed caches' row alignment of the models created while set (null: the
+        /// backend's).</summary>
+        internal static readonly System.Threading.AsyncLocal<int?> CompressedRowAlignmentForTests = new();
 
         /// <summary>The attention reads the raw cache's first cells in multiples of this many (all of a ring past its first lap):
         /// the keys a row attends then depend on its position, not on its slot's capacity (a 512-cell slot's linear cache and a
@@ -758,7 +763,11 @@ namespace TensorSharp.Models
         /// <summary>Whether sequence <paramref name="s"/>'s attention past top-k reads its selection's rows gathered: one decode row
         /// on ggml_cuda (the legacy's KGATHER) and on direct CUDA (the legacy direct-CUDA engine's top-k list); the keys stop
         /// growing with the context. Elsewhere the selection masks every compressed row (the frozen lanes' arithmetic).</summary>
-        private protected bool GathersDecodeKeys(GraphStep step, int s) => _backend is BackendType.GgmlCuda or BackendType.Cuda && step.Counts[s] == 1;
+        private protected bool GathersDecodeKeys(GraphStep step, int s)
+            => !DecodeGatherDisabledForTests && _backend is BackendType.GgmlCuda or BackendType.Cuda && step.Counts[s] == 1;
+
+        /// <summary>Tests and diagnosis: a decode row's selection masks every compressed row, as on the frozen lanes.</summary>
+        internal bool DecodeGatherDisabledForTests { get; set; }
 
         /// <summary>The lightning indexer's scores [padded, count] of sequence <paramref name="s"/>'s rows (in <paramref name="score"/>)
         /// and each row's top-k picks of them [top-k, count] (I32).</summary>

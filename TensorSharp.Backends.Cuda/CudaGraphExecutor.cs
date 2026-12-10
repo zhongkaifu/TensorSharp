@@ -110,7 +110,10 @@ namespace TensorSharp.Cuda
                 : base.TakesKvCacheFormat(kvFormat, keyDim, valueDim);
 
         public IDecodeCapture OpenDecodeCapture()
-            => Allocator is CudaAllocator cuda ? new RuntimeDecodeCapture(cuda) : null;
+            => !DecodeCaptureDisabledForTests && Allocator is CudaAllocator cuda ? new RuntimeDecodeCapture(cuda) : null;
+
+        /// <summary>Tests and diagnosis: decode steps run as their plans, never recorded.</summary>
+        internal bool DecodeCaptureDisabledForTests { get; set; }
 
         /// <summary>A tensor-parallel decode step over <paramref name="ranks"/> (this executor rank 0, each a direct-CUDA executor
         /// on its own device) recorded as one graph over their devices (<see cref="RankedDecodeCapture"/>).</summary>
@@ -5600,7 +5603,7 @@ namespace TensorSharp.Cuda
         {
             var cuda = (CudaAllocator)Allocator;
             long k = weight.Ne0, n = weight.Ne1;
-            if (ExactRowsDisabledForTests || FloatProducts || DirectProducts || cuda.Kernels == null || x.Storage is not CudaStorage
+            if (ExactRowsDisabledForTests || ExactRowsQuantizedDisabledForTests || FloatProducts || DirectProducts || cuda.Kernels == null || x.Storage is not CudaStorage
                 || x.ElementType != DType.Float32 || weight.Ne2 > 1 || (value.Rows != 0 && (value.FirstRow != 0 || value.Rows != n))
                 || k % 32 != 0 || k > int.MaxValue || n > int.MaxValue || x.Sizes[^1] != k || x.ElementCount() % k != 0
                 || weight.CacheKey == IntPtr.Zero)
@@ -5640,6 +5643,10 @@ namespace TensorSharp.Cuda
 
         /// <summary>Tests: ExactRows products take the executor's usual products.</summary>
         internal bool ExactRowsDisabledForTests { get; set; }
+
+        /// <summary>Tests and diagnosis: quantized decode rows take the usual product, not the one-row q8_1 kernels
+        /// (<see cref="ExactRowsQuantized"/>).</summary>
+        internal bool ExactRowsQuantizedDisabledForTests { get; set; }
 
         /// <summary>
         /// A weight in groups of its rows times each group's columns (DeepSeek's grouped output LoRA as one product: 8 groups of
