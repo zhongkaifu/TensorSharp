@@ -443,21 +443,36 @@ namespace TensorSharp.Models
         /// allocation dependencies they need in prompt steps too.</summary>
         protected override bool GgmlCudaBackendFusions => _backend == BackendType.GgmlCuda;
 
-        /// <summary>ggml_cuda and direct CUDA: a pipelined prompt's chunks of 512 rows (a prompt step's most; the runtime's default
-        /// is 256 on GGML, the 2,048-row prompt step on direct CUDA). A chunk's routed-expert products spread its rows over 384
-        /// experts, top 6: at 256 rows a 4K V4.1 prompt ran 2,117 MMQ products (the legacy's 512-row ubatches 1,108) for 0.8 s more
-        /// of them on its two busy stages (nsys, four A40s). On direct CUDA a chunk wider than the rings' 512-row step turned the
-        /// pipeline off (the stages ran one after another: 472 tok/s on a 4K prompt over four A40s); in 512-row chunks 810, in
-        /// 256-row chunks 704 (ForwardRefill, YOCO off).</summary>
+        /// <summary>
+        /// ggml_cuda and direct CUDA: a pipelined prompt's chunk rows (the runtime's default is 256 on GGML, the 2,048-row
+        /// prompt step on direct CUDA, where a chunk wider than the rings' 512-row step turned the pipeline off). ggml_cuda:
+        /// 512, a prompt step's most. A chunk's routed-expert products spread its rows over 384 experts, top 6: at 256 rows a
+        /// 4K V4.1 prompt ran 2,117 MMQ products (the legacy's 512-row ubatches 1,108) for 0.8 s more of them on its two busy
+        /// stages (nsys, four A40s).
+        /// Direct CUDA: 256 rows (the legacy engine's micro-batch), 512 from <see cref="DirectCudaWidePromptRows"/> prompt rows,
+        /// or from <see cref="DirectCudaWideReplayRows"/> with YOCO on. Narrow chunks keep four stages busy on a short prompt;
+        /// wide ones run the experts' products in fewer, fuller launches, and with YOCO the layers past the replay layer skip
+        /// every chunk but the last, so the stages holding them idle through the early chunks either way and fewer of them
+        /// cost less. Four A40s, prefill tok/s in 256 / 512-row chunks (legacy, one micro-batch size):
+        /// exact 1,024 rows 729 / 656, 2,048 857 / 856, 4,096 936 / 1,006 (legacy 683, 700, 704);
+        /// YOCO 1,024 rows 812 / 856, 2,048 927 / 1,035, 4,096 984 / 1,143. A 512-row prompt in 256-row chunks: exact 549,
+        /// YOCO 629 (legacy 604).
+        /// </summary>
         protected override int PipelinedPromptChunkRows(int rows) => _backend switch
         {
             BackendType.GgmlCuda => 512,
-            BackendType.Cuda => rows < DirectCudaWidePromptRows ? 256 : 512,
+            BackendType.Cuda => rows < (RowReplay.Active ? DirectCudaWideReplayRows : DirectCudaWidePromptRows) ? 256 : 512,
             _ => 0,
         };
 
-        /// <summary>Direct CUDA: the pipelined prompt rows from which the chunks are 512 rows (256 below).</summary>
-        internal const int DirectCudaWidePromptRows = 2048;
+        /// <summary>Direct CUDA: the pipelined prompt rows from which the chunks are 512 rows (256 below), YOCO off. Just under
+        /// 2,048, so a 2K prompt gets the same chunks as a plain forward (its rows) and as a request's refill (its rows but the
+        /// last).</summary>
+        internal const int DirectCudaWidePromptRows = 2000;
+
+        /// <summary>Direct CUDA with YOCO on (<see cref="StandardDecoderModel.RowReplay"/>): as
+        /// <see cref="DirectCudaWidePromptRows"/>, for a 1K prompt.</summary>
+        internal const int DirectCudaWideReplayRows = 1000;
 
         /// <summary>
         /// On ggml_cuda the route weights' chain goes into the graph before the experts that read the routes: ggml builds a graph

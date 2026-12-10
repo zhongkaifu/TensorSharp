@@ -398,7 +398,7 @@ public sealed class DeepSeekDirectCudaPathTests(ITestOutputHelper output) : IDis
     {
         using var kv = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
         const int prompt = 600, steps = 32;
-        Assert.True(prompt - 1 < DeepSeek4RuntimeModel.DirectCudaWidePromptRows);
+        Assert.True(prompt < DeepSeek4RuntimeModel.DirectCudaWideReplayRows && prompt < DeepSeek4RuntimeModel.DirectCudaWidePromptRows);
         int wavefronts = 0;
         List<float[]> two = LongDecode(BackendType.Cuda, stages: 2, prompt: prompt, steps: steps, afterPrompt: m => wavefronts = m.PipelinedWavefronts),
             one = LongDecode(BackendType.Cuda, prompt: prompt, steps: steps, promptChunk: 256);
