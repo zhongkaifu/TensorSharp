@@ -63,8 +63,9 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
 
     // ---------------------------------------------------------------- the frozen drafter goldens
 
-    /// <summary>The frozen DSpark cases (the drafting scripts', not the greedy one's) a backend's lane holds, exact and YOCO.</summary>
-    private static TheoryData<string, bool> DsparkCasesOn(BackendType backend)
+    /// <summary>The frozen DSpark cases (the drafting scripts', not the greedy one's) a backend's lane holds, exact and YOCO: only
+    /// a lane frozen on this host, so none on a host whose lane was never frozen (<see cref="FrozenDsparkTheoryAttribute"/>).</summary>
+    internal static TheoryData<string, bool> DsparkCasesOn(BackendType backend)
     {
         var data = new TheoryData<string, bool>();
         string lane = DeepSeekGoldens.LaneKey(backend);
@@ -78,7 +79,7 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
 
     public static TheoryData<string, bool> GgmlCpuDsparkCases() => DsparkCasesOn(BackendType.GgmlCpu);
 
-    [GgmlTheory(BackendType.GgmlCpu)]
+    [FrozenDsparkTheory(BackendType.GgmlCpu)]
     [MemberData(nameof(GgmlCpuDsparkCases))]
     public void DrafterOnGgmlCpuMatchesFrozenLegacy(string caseName, bool yoco) => VerifyDrafter(BackendType.GgmlCpu, caseName, yoco);
 
@@ -882,5 +883,27 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
             Assert.False(((DeepSeek41RuntimeModel)early).RowReplayActiveForTests);
         using (StandardDecoderModel late = Create("v41-dflash", DeepSeekGoldens.DflashDrafter, BackendType.Cpu, _dir, yoco: true))
             Assert.True(((DeepSeek41RuntimeModel)late).RowReplayActiveForTests);
+    }
+}
+
+/// <summary>
+/// [GgmlTheory] over the DSpark goldens frozen on this host's own lane (<see cref="DeepSeekRuntimeDsparkTests.DsparkCasesOn"/>).
+/// It skips visibly on a host whose lane holds none: the PR lane's linux-x64 and linux-arm64 runners, whose lanes were never
+/// frozen (the legacy that froze them left with stage S11). A plain theory fails there, because xunit v2 fails a theory whose
+/// data has no row ("No data found") instead of skipping it.
+/// </summary>
+[Xunit.Sdk.TraitDiscoverer("InferenceWeb.Tests.RequiresTraitDiscoverer", "InferenceWeb.Tests")]
+[AttributeUsage(AttributeTargets.Method)]
+internal sealed class FrozenDsparkTheoryAttribute : TheoryAttribute, Xunit.Sdk.ITraitAttribute
+{
+    public string RequiresValue { get; }
+
+    public FrozenDsparkTheoryAttribute(BackendType backend)
+    {
+        RequiresValue = backend.ToString();
+        Skip = TestGates.GgmlPinSkip(backend);
+        if (Skip == null && !DeepSeekRuntimeDsparkTests.DsparkCasesOn(backend).Any())
+            Skip = $"No DSpark goldens were frozen on {DeepSeekGoldens.LaneKey(backend)}: the drafter is held to its own host's lane only, " +
+                "and the legacy that froze the lanes is gone (stage S11).";
     }
 }
