@@ -483,6 +483,31 @@ namespace TensorSharp.AgentHost.Skills
         }
 
         /// <summary>
+        /// Keep the head and the tail of <paramref name="text"/>, half the budget each, with Codex's
+        /// <c>…N chars truncated…</c> marker between them (utils/string truncate_middle). A text within the
+        /// budget is returned as it is.
+        /// </summary>
+        public static string TruncateMiddle(string text, int maxChars)
+        {
+            if (text == null)
+                return string.Empty;
+            if (maxChars <= 0 || text.Length <= maxChars)
+                return text;
+            int head = maxChars / 2;
+            int tail = maxChars - head;
+            // Do not split a surrogate pair at either cut: the text goes straight into a prompt.
+            if (head > 0 && char.IsHighSurrogate(text[head - 1]))
+                head--;
+            int tailStart = text.Length - tail;
+            if (tailStart < text.Length && char.IsLowSurrogate(text[tailStart]))
+                tailStart++;
+            int removed = tailStart - head;
+            return text.Substring(0, head)
+                + "…" + removed.ToString(CultureInfo.InvariantCulture) + " chars truncated…"
+                + text.Substring(tailStart);
+        }
+
+        /// <summary>
         /// Shorten <paramref name="text"/> to at most <paramref name="maxChars"/>
         /// characters, cutting at a word boundary when one is close by and appending an
         /// ellipsis. Returns the input unchanged when it already fits.

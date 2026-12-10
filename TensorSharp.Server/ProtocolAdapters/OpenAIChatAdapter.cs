@@ -372,7 +372,8 @@ public sealed partial class OpenAIChatAdapter
             _svc.Architecture, _svc.ContextTokens, _options, out var unknownSkills,
             allowTools: responseFormat == null && !toolsDisabled, codeRunner: _codeRunner,
             workspace: workspaceLease?.Workspace, logger: openaiLogger,
-            multiAgent: SkillSelectionParser.ParseMultiAgent(body), knowledge: knowledge.Scope,
+            multiAgent: SkillSelectionParser.ParseMultiAgent(body),
+            mcpServers: SkillSelectionParser.ParseMcpServers(body), knowledge: knowledge.Scope,
             clientRunsToolLoop: clientRunsToolLoop);
         // An append-only stream: the loop's parsers stream as the adapter's own parser does. A whole
         // reply: a round cut short reads as its stream would, as the adapter's own parse does.

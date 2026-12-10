@@ -694,6 +694,8 @@ public static partial class WebUiRoutes
             AppSettings saved = settings.Update(current =>
             {
                 updated.ImageLoras = current.ImageLoras;
+                // The MCP servers are the MCP sheet's (MapMcp), which starts and stops them as it saves.
+                updated.McpServers = current.McpServers;
                 updated.UiLanguage = current.UiLanguage;
                 updated.ModelCacheDirectory = current.ModelCacheDirectory;
                 // The Settings screen's as well (the page has no control for it).

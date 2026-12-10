@@ -46,5 +46,9 @@
   "markup.model.manage": "管理模型",
   "markup.model.manageHint": "下載、切換",
   "markup.loras.title": "LoRA 外掛",
-  "markup.loras.hint": "從下一張圖片開始生效。每次只能使用一個加速外掛；風格和編輯外掛可以與其組合使用。"
+  "markup.loras.hint": "從下一張圖片開始生效。每次只能使用一個加速外掛；風格和編輯外掛可以與其組合使用。",
+  "markup.nav.mcp": "MCP 伺服器",
+  "markup.nav.mcpHint": "網頁、文件、檔案",
+  "markup.mcp.title": "MCP 伺服器",
+  "markup.mcp.hint": "每個開啟的伺服器都會在所有對話中為模型提供工具。遠端伺服器會收到模型傳送給它的內容；本機伺服器在此裝置上執行。"
 }

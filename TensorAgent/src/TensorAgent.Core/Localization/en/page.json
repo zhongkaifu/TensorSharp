@@ -375,5 +375,20 @@
   "page.chips.identityGuides": "Identity references (Ingredients)",
   "page.chips.clipLength": "Clip length",
   "page.chips.previewLength": "0.7 s preview",
-  "page.composer.videoWithIdentityReferences": "Describe the target scene and each reference image by its position; clean subject images without text work best. Multiple references may retain the sheet's panel layout; one image gives more predictable composition."
+  "page.composer.videoWithIdentityReferences": "Describe the target scene and each reference image by its position; clean subject images without text work best. Multiple references may retain the sheet's panel layout; one image gives more predictable composition.",
+  "page.tool.mcp.writing": "Preparing {tool} ({server})",
+  "page.tool.mcp.running": "Using {tool} ({server})",
+  "page.mcp.loadFailed": "Could not load the MCP servers: {error}",
+  "page.mcp.switchFailed": "Could not change the server: {error}",
+  "page.mcp.remote": "Remote service",
+  "page.mcp.local": "Runs on this device",
+  "page.mcp.localWeb": "Runs on this device, uses the web",
+  "page.mcp.starting": "Starting… the first start can take a minute",
+  "page.mcp.stopping": "Stopping…",
+  "page.mcp.on": "On: {count} tools",
+  "page.mcp.workspace": "files in {path}",
+  "page.mcp.failed": "Did not start: {error}",
+  "page.mcp.unavailable": "Cannot start: {reason}",
+  "page.mcp.desktopOnly": "Only on a computer: it runs as a local program",
+  "page.mcp.use": "Use {name}"
 }

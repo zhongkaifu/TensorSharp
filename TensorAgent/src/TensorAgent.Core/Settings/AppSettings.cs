@@ -184,10 +184,26 @@ public sealed class AppSettings
 
     private List<ImageLoraChoice> _imageLoras = new();
 
+    /// <summary>
+    /// The catalog MCP servers that are on (<see cref="TensorSharp.AgentHost.Mcp.McpCatalog"/> ids), in
+    /// the order they were turned on: started at launch, their tools offered in every chat. Saved by the
+    /// MCP sheet's route (<see cref="Hosting.WebUiRoutes.MapMcp"/>), which starts or stops the server too.
+    /// </summary>
+    [JsonPropertyName("mcpServers")]
+    public List<string> McpServers
+    {
+        get => _mcpServers;
+        set => _mcpServers = value?.Where(id => !string.IsNullOrWhiteSpace(id))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? new();
+    }
+
+    private List<string> _mcpServers = new();
+
     public AppSettings Clone()
     {
         var clone = (AppSettings)MemberwiseClone();
         clone.ImageLoras = ImageLoras.ToList();
+        clone.McpServers = McpServers.ToList();
         return clone;
     }
 

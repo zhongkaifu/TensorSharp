@@ -21,4 +21,8 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.6" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- The built-in MCP server catalog (McpCatalog): ids, pinned launch commands, requirements. -->
+    <EmbeddedResource Include="Mcp\mcp-catalog.json" LogicalName="TensorSharp.AgentHost.Mcp.mcp-catalog.json" />
+  </ItemGroup>
 </Project>

@@ -356,7 +356,8 @@ namespace TensorSharp.Server.Skills
             bool? multiAgent = null,
             KnowledgeToolScope? knowledge = null,
             StudioToolScope? studio = null,
-            bool clientRunsToolLoop = false)
+            bool clientRunsToolLoop = false,
+            IReadOnlyList<string>? mcpServers = null)
         {
             if (clientRunsToolLoop)
             {
@@ -401,15 +402,17 @@ namespace TensorSharp.Server.Skills
                 plan = new SkillRequestPlan(plan.Prompt with { Instructions = plan.Prompt.Instructions + StudioTools.WorkflowInstructions }, plan.Selected, plan.ToolContext,
                     StudioTools.Merge(plan.Tools), plan.LoopOptions, toolsOffered: true, plan.ClientTools);
             }
-            // The operator's MCP servers (--mcp-config): their tools ride beside the host's own,
-            // answered by calling the server. Like every host tool they stay out of a request
-            // whose client runs its own tool loop.
+            // The host's MCP servers (--mcp, --mcp-config, the Web UI's list): their tools ride beside
+            // the host's own, answered by calling the server - every server's, or only those the request
+            // names in mcp_servers. Like every host tool they stay out of a request whose client runs its
+            // own tool loop.
             if (unknown.Count == 0 && allowTools && !clientRunsToolLoop
-                && options?.Mcp is { HasTools: true } mcp
+                && options?.Mcp is { } host
+                && (mcpServers == null ? host : host.Only(mcpServers)) is { HasTools: true } mcp
                 && SkillCapabilities.For(architecture).ToolsRendered)
             {
                 plan ??= new SkillRequestPlan(SkillPlan.Empty, Array.Empty<Skill>(),
-                    new SkillToolContext(Array.Empty<Skill>())
+                    new SkillToolContext(Array.Empty<Skill>(), ReadCapFor(contextTokens))
                     {
                         Workspace = workspace,
                         CodeInputFiles = codeInputFiles ?? Array.Empty<CodeInputFile>(),

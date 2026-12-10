@@ -218,16 +218,27 @@ public static class ServerOptionsBuilder
     private static TensorSharp.AgentHost.Mcp.McpConfig? ResolveMcpConfig(string[] args, bool embeddingsEnabled)
     {
         string? configured = null;
+        var catalog = new List<string>();
         for (int i = 0; i < args.Length; i++)
+        {
             if (TryReadOption(args, ref i, TensorSharp.AgentHost.Mcp.McpConfig.Flag, out string? value))
                 configured = value;
-        if (configured != null && embeddingsEnabled)
+            else if (TryReadOption(args, ref i, TensorSharp.AgentHost.Mcp.McpCatalog.Flag, out string? ids))
+                catalog.Add(ids ?? string.Empty);
+        }
+        if ((configured != null || catalog.Count > 0) && embeddingsEnabled)
             throw new ArgumentException(
-                $"{TensorSharp.AgentHost.Mcp.McpConfig.Flag} does not apply to --embeddings: an embedding server runs no tools.");
+                $"{(configured != null ? TensorSharp.AgentHost.Mcp.McpConfig.Flag : TensorSharp.AgentHost.Mcp.McpCatalog.Flag)} " +
+                "does not apply to --embeddings: an embedding server runs no tools.");
         if (embeddingsEnabled)
             return null;
-        return TensorSharp.AgentHost.Mcp.McpConfig.Resolve(
+        TensorSharp.AgentHost.Mcp.McpConfig? file = TensorSharp.AgentHost.Mcp.McpConfig.Resolve(
             configured, Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpConfig.EnvVar));
+        // --mcp names catalog servers; repeated, the lists add up. TS_MCP is read only without the flag.
+        string? chosen = catalog.Count > 0 ? string.Join(",", catalog)
+            : Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpCatalog.EnvVar);
+        return TensorSharp.AgentHost.Mcp.McpCatalog.Combine(file,
+            TensorSharp.AgentHost.Mcp.McpCatalog.ParseSelection(chosen), Environment.CurrentDirectory);
     }
 
     /// <summary>
@@ -1555,7 +1566,8 @@ public static class ServerOptionsBuilder
             // Read and validated by ResolveContextCompaction and ResolveMcpConfig; this only
             // lets them past the unknown-option trap.
             if (TryReadOption(args, ref i, ContextCompactionOptions.Flag, out _)
-                || TryReadOption(args, ref i, TensorSharp.AgentHost.Mcp.McpConfig.Flag, out _))
+                || TryReadOption(args, ref i, TensorSharp.AgentHost.Mcp.McpConfig.Flag, out _)
+                || TryReadOption(args, ref i, TensorSharp.AgentHost.Mcp.McpCatalog.Flag, out _))
                 continue;
 
             if (TryReadOption(args, ref i, "--upload-ttl-hours", out string? uploadTtlOption))
@@ -1790,6 +1802,7 @@ public static class ServerOptionsBuilder
             SkillHostOptions.SelectFlag, SkillHostOptions.ListFlag,
             TextLoraHostOptions.DirectoryFlag, TensorSharp.Runtime.ChatTemplateFile.Flag,
             ContextCompactionOptions.Flag, TensorSharp.AgentHost.Mcp.McpConfig.Flag,
+            TensorSharp.AgentHost.Mcp.McpCatalog.Flag,
             // Without these, a typo like --code-exe fell through to a bare
             // "Unknown option" with no hint, because CodeExecOptions.Parse does not
             // match a misspelling and nothing else knew the names.

@@ -24,6 +24,7 @@ using TensorAgent.Core.Sandbox;
 using TensorAgent.Core.Shell;
 using TensorSharp.AgentHost.Agents;
 using TensorSharp.AgentHost.CodeExec;
+using TensorSharp.AgentHost.Mcp;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Chat;
 using TensorSharp.Knowledge;
@@ -191,6 +192,8 @@ public sealed class AgentAppHost : IDisposable
                 "This platform cannot launch native shell, Node.js/npm or browser processes. Use in-process execution."),
             _ => throw new ArgumentOutOfRangeException(nameof(paths.ExecutionMode)),
         };
+        // A local MCP server is a program like a shell command: only where those can run.
+        CanStartMcpServers = useProcesses;
         if (useProcesses)
         {
             if (python is not null || javaScript is not null || installer is not null)
@@ -301,6 +304,10 @@ public sealed class AgentAppHost : IDisposable
         Uploads = new UploadStoragePolicy(paths.UploadsDirectory);
 
         Options = BuildOptions(paths, settings, backends);
+        // Empty until the MCP sheet turns a server on or launch restores the saved ones
+        // (RestoreMcpServers): every chat then offers the tools of the servers that are on.
+        Mcp = McpToolHost.CreateEmpty(_loggerFactory.CreateLogger("TensorAgent.Mcp"));
+        Options.AttachMcp(Mcp);
         // The startup selection's card values, so the first message of a launch is
         // sampled the same way the tenth is (UseModel repoints these on every switch).
         if (settings.SelectedModelId is { Length: > 0 } startupId && ModelCatalog.Find(startupId) is { IsAvailable: true } startupModel)
@@ -447,6 +454,7 @@ public sealed class AgentAppHost : IDisposable
             hasShareContainer: () => ShareInbox is not null, discardShare: DiscardPendingShare,
             onModelCacheDirectoryChanged: SetModelCacheDirectory, device: Paths.DeviceClass);
         Server.MapLoras(this);
+        Server.MapMcp(this);
         Server.MapKnowledge(Knowledge, PdfOcr == null ? null : () => PdfOcr.Status,
             PdfOcr == null ? null : async ct => { await PdfOcr.PrepareAsync(ct).ConfigureAwait(false); });
         Server.MapKnowledgeChats(Knowledge, Conversations, Options.UploadDirectory, Artifacts);
@@ -523,6 +531,73 @@ public sealed class AgentAppHost : IDisposable
     {
         Server.Start();
         LoadSelectedModelInBackground();
+        RestoreMcpServers();
+    }
+
+    // ---- MCP servers --------------------------------------------------------------
+
+    /// <summary>The MCP servers that are on; their tools ride in every chat (<see cref="ServerHostingOptions.Mcp"/>).</summary>
+    public McpToolHost Mcp { get; }
+
+    /// <summary>Whether a local (stdio) MCP server can start here: a desktop, not a phone.</summary>
+    public bool CanStartMcpServers { get; }
+
+    /// <summary>The directory catalog file servers (filesystem, git) work in.</summary>
+    public string McpWorkspace => Paths.McpWorkspaceDirectory;
+
+    /// <summary>
+    /// Turn catalog server <paramref name="id"/> on (start it and save it, when it answered) or off
+    /// (stop it and forget it), then warm the prefix cache again: the tools are part of every prompt.
+    /// </summary>
+    /// <exception cref="ArgumentException">An unknown id, or a server this device cannot start.</exception>
+    public async Task<McpServerStatus?> SwitchMcpAsync(string id, bool on, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        Directory.CreateDirectory(McpWorkspace);
+        McpServerStatus? status = await McpCatalog.SwitchAsync(Mcp, id, on, McpWorkspace, CanStartMcpServers,
+            cancellationToken: cancellationToken, stateRoot: Paths.McpStateDirectory).ConfigureAwait(false);
+        Settings.Update(settings =>
+        {
+            settings.McpServers.RemoveAll(saved => string.Equals(saved, id, StringComparison.OrdinalIgnoreCase));
+            if (on && status is { Connected: true })
+                settings.McpServers.Add(McpCatalog.Find(id)!.Id);
+            return settings;
+        });
+        HostLog.LogInformation("MCP server {Server} turned {State}: {Detail}", id, on ? "on" : "off",
+            status is null ? "stopped" : status.Connected ? $"{status.Tools} tools" : $"did not start ({status.Error})");
+        WarmThePrefixCache();
+        return status;
+    }
+
+    /// <summary>
+    /// Start the servers saved as on, in the background: a slow first download (npx, uvx) must not hold
+    /// the launch. One that cannot start stays saved, shown with its error in the sheet.
+    /// </summary>
+    private void RestoreMcpServers()
+    {
+        List<string> saved = Settings.Load().McpServers;
+        if (saved.Count == 0)
+            return;
+        _ = Task.Run(async () =>
+        {
+            Directory.CreateDirectory(McpWorkspace);
+            foreach (string id in saved)
+            {
+                try
+                {
+                    McpServerStatus? status = await McpCatalog.SwitchAsync(Mcp, id, on: true, McpWorkspace,
+                        CanStartMcpServers, stateRoot: Paths.McpStateDirectory).ConfigureAwait(false);
+                    HostLog.LogInformation("MCP server {Server} restored: {Detail}", id,
+                        status is { Connected: true } ? $"{status.Tools} tools" : $"did not start ({status?.Error})");
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException)
+                {
+                    HostLog.LogWarning("MCP server {Server} was not restored: {Reason}", id, ex.Message);
+                }
+            }
+            if (Mcp.HasTools)
+                WarmThePrefixCache();
+        });
     }
 
     // ---- coming back to the foreground -----------------------------------------
@@ -3456,6 +3531,9 @@ public sealed class AgentAppHost : IDisposable
         // the weights being unmapped underneath it.
         Turns.StopAll();
         Close(Server);
+        // Its servers are child processes (and sessions on remote ones); they end with the app.
+        try { Mcp.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+        catch (Exception) { /* teardown is best effort */ }
         Studio.DisposeAsync().AsTask().GetAwaiter().GetResult();
         // Before the engine wait, because a download holds a socket and a file handle
         // and has nothing to do with the model: making a five-second transfer teardown
@@ -3547,6 +3625,11 @@ public sealed record AgentPaths(string DataRoot, string CacheRoot)
     public string PrefixCheckpointDirectoryFor(CatalogModel model)
         => Path.Combine(CacheRoot, "prefix-cache", model.Id);
     public string InstalledSkillsDirectory => Path.Combine(DataRoot, "skills");
+    /// <summary>The directory the catalog's file servers (filesystem, git) are given: the user's own
+    /// files, so durable data rather than cache.</summary>
+    public string McpWorkspaceDirectory => Path.Combine(DataRoot, "workspace");
+    /// <summary>Where MCP servers keep their own data (the memory server's graph, downloaded papers).</summary>
+    public string McpStateDirectory => Path.Combine(DataRoot, "mcp");
     public string BundledSkillsDirectory { get; init; } = string.Empty;
 
     /// <summary>

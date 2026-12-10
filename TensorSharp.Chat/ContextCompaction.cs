@@ -186,25 +186,8 @@ namespace TensorSharp.Server
         /// <c>…N chars truncated…</c> marker between them (utils/string truncate_middle). A text within the
         /// budget is returned as it is.
         /// </summary>
-        internal static string TruncateMiddle(string text, int maxChars)
-        {
-            if (text == null)
-                return string.Empty;
-            if (maxChars <= 0 || text.Length <= maxChars)
-                return text;
-            int head = maxChars / 2;
-            int tail = maxChars - head;
-            // Do not split a surrogate pair at either cut: the text goes straight into a prompt.
-            if (head > 0 && char.IsHighSurrogate(text[head - 1]))
-                head--;
-            int tailStart = text.Length - tail;
-            if (tailStart < text.Length && char.IsLowSurrogate(text[tailStart]))
-                tailStart++;
-            int removed = tailStart - head;
-            return text.Substring(0, head)
-                + "…" + removed.ToString(CultureInfo.InvariantCulture) + " chars truncated…"
-                + text.Substring(tailStart);
-        }
+        internal static string TruncateMiddle(string text, int maxChars) =>
+            TensorSharp.AgentHost.Skills.SkillTextBudget.TruncateMiddle(text, maxChars);
     }
 
     /// <summary>

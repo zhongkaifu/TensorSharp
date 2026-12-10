@@ -375,5 +375,20 @@
   "page.chips.identityGuides": "人物・物体の参照（Ingredients）",
   "page.chips.clipLength": "動画の長さ",
   "page.chips.previewLength": "0.7 秒プレビュー",
-  "page.composer.videoWithIdentityReferences": "生成する場面と各参照画像の内容を位置とともに説明してください。被写体が明確で文字のない画像が適しています。複数の参照画像ではシートのパネル配置が映像に残ることがあります。1枚の画像の方が構図を予測しやすくなります。"
+  "page.composer.videoWithIdentityReferences": "生成する場面と各参照画像の内容を位置とともに説明してください。被写体が明確で文字のない画像が適しています。複数の参照画像ではシートのパネル配置が映像に残ることがあります。1枚の画像の方が構図を予測しやすくなります。",
+  "page.tool.mcp.writing": "{tool}（{server}）を準備中",
+  "page.tool.mcp.running": "{tool}（{server}）を使用中",
+  "page.mcp.loadFailed": "MCP サーバーを読み込めませんでした: {error}",
+  "page.mcp.switchFailed": "サーバーを変更できませんでした: {error}",
+  "page.mcp.remote": "リモートサービス",
+  "page.mcp.local": "このデバイスで動作",
+  "page.mcp.localWeb": "このデバイスで動作、ウェブを使用",
+  "page.mcp.starting": "起動中… 初回は 1 分ほどかかることがあります",
+  "page.mcp.stopping": "停止中…",
+  "page.mcp.on": "オン: ツール {count} 個",
+  "page.mcp.workspace": "ファイルの場所: {path}",
+  "page.mcp.failed": "起動できませんでした: {error}",
+  "page.mcp.unavailable": "起動できません: {reason}",
+  "page.mcp.desktopOnly": "コンピューターのみ: ローカルのプログラムとして動作します",
+  "page.mcp.use": "{name} を使う"
 }

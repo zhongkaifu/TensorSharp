@@ -1,0 +1,273 @@
+[
+  {
+    "case": "filesystem/read",
+    "mcp_servers": [
+      "filesystem"
+    ],
+    "prompt": "Read the file notes.txt in ${SANDBOX} and tell me the code written in it.",
+    "expect": [
+      "ORCHID-4471"
+    ],
+    "tools_any": [
+      "read_text_file",
+      "read_file",
+      "read_multiple_files"
+    ]
+  },
+  {
+    "case": "filesystem/write",
+    "mcp_servers": [
+      "filesystem"
+    ],
+    "prompt": "Create a file named todo.txt in ${SANDBOX} whose whole content is: buy oat milk",
+    "tools_any": [
+      "write_file"
+    ],
+    "check_file": {
+      "path": "${SANDBOX}/todo.txt",
+      "contains": "buy oat milk"
+    }
+  },
+  {
+    "case": "git/log",
+    "mcp_servers": [
+      "git"
+    ],
+    "prompt": "What is the message of the most recent commit in the Git repository at ${SANDBOX}?",
+    "expect": [
+      "heron budget"
+    ],
+    "tools_any": [
+      "git_log",
+      "git_show"
+    ]
+  },
+  {
+    "case": "git/status",
+    "mcp_servers": [
+      "git"
+    ],
+    "prompt": "Which files in the Git repository at ${SANDBOX} are not tracked yet?",
+    "expect": [
+      "draft-plan.md"
+    ],
+    "tools_any": [
+      "git_status"
+    ]
+  },
+  {
+    "case": "fetch/page",
+    "mcp_servers": [
+      "fetch"
+    ],
+    "prompt": "Fetch https://example.com and tell me the main heading of the page.",
+    "expect": [
+      "Example Domain"
+    ],
+    "tools": [
+      "fetch"
+    ]
+  },
+  {
+    "case": "playwright/click",
+    "mcp_servers": [
+      "playwright"
+    ],
+    "prompt": "Open http://127.0.0.1:8765/ in the browser, click the Reveal button, and tell me the code that appears.",
+    "expect": [
+      "7391"
+    ],
+    "tools": [
+      "browser_navigate",
+      "browser_click"
+    ]
+  },
+  {
+    "case": "memory/store",
+    "mcp_servers": [
+      "memory"
+    ],
+    "prompt": "Store this in your knowledge graph memory: my cat is called Pixel and she is a Siamese.",
+    "tools_any": [
+      "create_entities",
+      "add_observations"
+    ],
+    "tools_ok_any": [
+      "create_entities",
+      "add_observations"
+    ]
+  },
+  {
+    "case": "memory/recall",
+    "mcp_servers": [
+      "memory"
+    ],
+    "prompt": "Look in your knowledge graph memory: what is my cat called, and what breed is she?",
+    "expect": [
+      "Pixel",
+      "Siamese"
+    ],
+    "tools_any": [
+      "search_nodes",
+      "open_nodes",
+      "read_graph"
+    ]
+  },
+  {
+    "case": "time/now",
+    "mcp_servers": [
+      "time"
+    ],
+    "switch_on": [
+      "time"
+    ],
+    "prompt": "What is the current time in Tokyo (Asia/Tokyo)?",
+    "expect_any": [
+      "JST",
+      "+09",
+      ":"
+    ],
+    "tools": [
+      "get_current_time"
+    ]
+  },
+  {
+    "case": "time/convert",
+    "mcp_servers": [
+      "time"
+    ],
+    "prompt": "Convert 09:00 on today's date in New York (America/New_York) to London (Europe/London) time.",
+    "expect_any": [
+      "14:00",
+      "2:00 PM",
+      "2:00 pm",
+      "2 PM",
+      "13:00",
+      "1:00 PM"
+    ],
+    "tools": [
+      "convert_time"
+    ]
+  },
+  {
+    "case": "wikipedia/fact",
+    "mcp_servers": [
+      "wikipedia"
+    ],
+    "prompt": "Use Wikipedia: in what year was the construction of the Eiffel Tower completed?",
+    "expect": [
+      "1889"
+    ],
+    "tools_any": [
+      "search_wikipedia",
+      "get_article",
+      "get_summary",
+      "summarize_article_for_query",
+      "extract_key_facts",
+      "get_sections"
+    ]
+  },
+  {
+    "case": "arxiv/search",
+    "mcp_servers": [
+      "arxiv"
+    ],
+    "prompt": "Search arXiv for the paper titled 'Attention Is All You Need' and give me its arXiv ID.",
+    "expect": [
+      "1706.03762"
+    ],
+    "tools_any": [
+      "search_papers",
+      "get_abstract"
+    ]
+  },
+  {
+    "case": "exa/search",
+    "mcp_servers": [
+      "exa"
+    ],
+    "prompt": "Search the web for the official website of the Rust programming language and give me its address.",
+    "expect": [
+      "rust-lang.org"
+    ],
+    "tools_any": [
+      "web_search_exa",
+      "web_fetch_exa"
+    ]
+  },
+  {
+    "case": "context7/docs",
+    "mcp_servers": [
+      "context7"
+    ],
+    "prompt": "Use Context7 to look up the React documentation: which hook holds a mutable value that does not trigger a re-render when it changes?",
+    "expect": [
+      "useRef"
+    ],
+    "tools_any": [
+      "resolve-library-id",
+      "query-docs"
+    ]
+  },
+  {
+    "case": "microsoft-learn/docs",
+    "mcp_servers": [
+      "microsoft-learn"
+    ],
+    "prompt": "Search Microsoft Learn: which .NET method converts a string to an int and returns false instead of throwing when the text is not a number?",
+    "expect": [
+      "TryParse"
+    ],
+    "tools_any": [
+      "microsoft_docs_search",
+      "microsoft_docs_fetch",
+      "microsoft_code_sample_search"
+    ]
+  },
+  {
+    "case": "deepwiki/ask",
+    "mcp_servers": [
+      "deepwiki"
+    ],
+    "prompt": "Use DeepWiki to ask about the GitHub repository facebook/react: what is the name of the reconciler architecture React has used since version 16?",
+    "expect": [
+      "Fiber"
+    ],
+    "tools_any": [
+      "ask_question",
+      "ask_wiki_question",
+      "read_wiki_contents",
+      "read_wiki_structure"
+    ]
+  },
+  {
+    "case": "huggingface/repo",
+    "mcp_servers": [
+      "huggingface"
+    ],
+    "prompt": "Use the Hugging Face tools to look up the model repository Qwen/Qwen3-8B and tell me its license.",
+    "expect": [
+      "apache"
+    ],
+    "tools_any": [
+      "hub_repo_details",
+      "model_search",
+      "hf_fs"
+    ]
+  },
+  {
+    "case": "grep-app/search",
+    "mcp_servers": [
+      "grep-app"
+    ],
+    "prompt": "Search public GitHub code with grep.app for the exact text ggml_backend_sched_new and name one repository that contains it.",
+    "expect_any": [
+      "llama.cpp",
+      "ggml",
+      "whisper.cpp"
+    ],
+    "tools_any": [
+      "searchGitHub"
+    ]
+  }
+]

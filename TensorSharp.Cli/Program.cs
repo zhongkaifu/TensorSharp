@@ -492,6 +492,10 @@ namespace TensorSharp.Cli
             var parallelismArgs = new List<string>();
             string systemPrompt = null;
             string contextCompactionFlag = null;
+            // MCP servers: --mcp names catalog servers (repeatable), --mcp-config a file of them.
+            var mcpCatalogFlags = new List<string>();
+            string mcpConfigFlag = null;
+            bool listMcp = false;
             int warmupInferenceRuns = 0;
             // DiffusionGemma sampler knobs (used only for the diffusion-gemma architecture).
             int diffusionSteps = 48;
@@ -751,6 +755,9 @@ namespace TensorSharp.Cli
                         break;
                     case "--system": systemPrompt = args[++i]; break;
                     case TensorSharp.Server.ContextCompactionOptions.Flag: contextCompactionFlag = args[++i]; break;
+                    case TensorSharp.AgentHost.Mcp.McpCatalog.Flag: mcpCatalogFlags.Add(args[++i]); break;
+                    case TensorSharp.AgentHost.Mcp.McpConfig.Flag: mcpConfigFlag = args[++i]; break;
+                    case "--list-mcp": listMcp = true; break;
                     case "--system-file":
                         {
                             string spPath = args[++i];
@@ -863,6 +870,33 @@ namespace TensorSharp.Cli
             if (skillOptions.ListOnly)
             {
                 ListSkills(skillRegistry);
+                return;
+            }
+
+            if (listMcp)
+            {
+                ListMcpCatalog();
+                return;
+            }
+
+            // The MCP servers asked for, read and checked before the model loads, so a typo or a
+            // missing token stops the run at once rather than after a long load.
+            TensorSharp.AgentHost.Mcp.McpConfig mcpConfig;
+            try
+            {
+                mcpConfig = TensorSharp.AgentHost.Mcp.McpCatalog.Combine(
+                    TensorSharp.AgentHost.Mcp.McpConfig.Resolve(mcpConfigFlag,
+                        Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpConfig.EnvVar)),
+                    TensorSharp.AgentHost.Mcp.McpCatalog.ParseSelection(mcpCatalogFlags.Count > 0
+                        ? string.Join(",", mcpCatalogFlags)
+                        : Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpCatalog.EnvVar)),
+                    Environment.CurrentDirectory);
+            }
+            catch (ArgumentException ex)
+            {
+                _log.LogError(LogEventIds.CliFailed, "cli.mcp.invalid {Error}", ex.Message);
+                Console.Error.WriteLine(ex.Message);
+                Environment.ExitCode = HostExitCodes.ConfigurationError;
                 return;
             }
 
@@ -1449,6 +1483,18 @@ namespace TensorSharp.Cli
                 return;
             }
 
+            // The MCP servers' processes start now, after the model loaded and before the first prompt,
+            // whose tool declarations they are part of. A chat gets a host even with none named, so
+            // /mcp on can add one; a family that cannot carry tools gets none.
+            TensorSharp.AgentHost.Mcp.McpToolHost mcpHost =
+                !SkillCapabilities.For(model.Config.Architecture).ToolsRendered
+                    ? WarnMcpUnrenderable(mcpConfig, model.Config.Architecture)
+                    : mcpConfig is { Servers.Count: > 0 }
+                        ? StartMcp(mcpConfig)
+                        : runInteractive ? TensorSharp.AgentHost.Mcp.McpToolHost.CreateEmpty(_log) : null;
+            // Their processes end with this run, on every way out of it.
+            using var mcpLifetime = new McpLifetime(mcpHost);
+
             if (runInteractive)
             {
                 _log.LogInformation(LogEventIds.CliStarted,
@@ -1491,6 +1537,7 @@ namespace TensorSharp.Cli
                 {
                     DiffusionOptions = diffusionOptions,
                     ContextCompaction = contextCompaction,
+                    Mcp = mcpHost,
                 };
                 if (!string.IsNullOrEmpty(systemPrompt))
                     session.SetInitialSystemPrompt(systemPrompt);
@@ -1846,6 +1893,19 @@ namespace TensorSharp.Cli
                     CodeRunner = codeRunner,
                     Workspace = codeWorkspace,
                 };
+            }
+
+            // The MCP servers' tools ride beside the host's own, answered by calling the server.
+            if (mcpHost is { HasTools: true })
+            {
+                tools = MergeMcpTools(tools, mcpHost, _log);
+                skillToolContext ??= new SkillToolContext(new List<Skill>(),
+                    TensorSharp.Server.Skills.SkillRequestPlan.ReadCapFor(model.MaxContextLength))
+                {
+                    CodeRunner = codeRunner,
+                    Workspace = codeWorkspace,
+                };
+                skillToolContext.Mcp = mcpHost;
             }
 
             // The editing rules, after every path that may have declared the code tools —
@@ -4189,6 +4249,65 @@ namespace TensorSharp.Cli
             return CodePrompt.Block(
                 fileTools: Declared(SkillToolNames.ReadFile) && Declared(SkillToolNames.WriteFile),
                 hasPatch: Declared(SkillToolNames.ApplyPatch));
+        }
+
+        /// <summary>
+        /// <paramref name="tools"/> with the MCP servers' declarations after them. A name already declared
+        /// (a --tools definition) keeps that declaration, as on the server.
+        /// </summary>
+        internal static List<ToolFunction> MergeMcpTools(List<ToolFunction> tools, TensorSharp.AgentHost.Mcp.McpToolHost mcp, ILogger log)
+        {
+            var merged = tools != null ? new List<ToolFunction>(tools) : new List<ToolFunction>();
+            var taken = new HashSet<string>(merged.Select(tool => tool.Name), StringComparer.OrdinalIgnoreCase);
+            foreach (ToolFunction declaration in mcp.Declarations)
+            {
+                if (taken.Add(declaration.Name))
+                    merged.Add(declaration);
+                else
+                    log.LogWarning(LogEventIds.HostConfiguration,
+                        "cli.mcp.tool-shadowed name={ToolName} - your --tools definition wins", declaration.Name);
+            }
+            return merged;
+        }
+
+        private sealed class McpLifetime(TensorSharp.AgentHost.Mcp.McpToolHost host) : IDisposable
+        {
+            public void Dispose() => host?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+
+        private static TensorSharp.AgentHost.Mcp.McpToolHost StartMcp(TensorSharp.AgentHost.Mcp.McpConfig config)
+        {
+            Console.Error.WriteLine($"Starting {config.Servers.Count} MCP server(s) (the first start can take a minute while npx or uvx fetches them)...");
+            var host = TensorSharp.AgentHost.Mcp.McpToolHost.StartAsync(config, _log).GetAwaiter().GetResult();
+            foreach (var server in host.Servers.Where(server => !server.Connected))
+                Console.Error.WriteLine($"MCP server '{server.Name}' did not start: {server.Error}");
+            _log.LogInformation(LogEventIds.HostConfiguration, "MCP servers: {Connected} of {Configured} connected, {Tools} tools offered",
+                host.ToolCounts.Count, config.Servers.Count, host.Declarations.Count);
+            return host;
+        }
+
+        private static TensorSharp.AgentHost.Mcp.McpToolHost WarnMcpUnrenderable(TensorSharp.AgentHost.Mcp.McpConfig config, string architecture)
+        {
+            if (config is { Servers.Count: > 0 })
+                _log.LogWarning(LogEventIds.HostConfiguration,
+                    "cli.mcp.unrenderable architecture={Architecture} - this family's chat template carries no tools, so the MCP servers are not started",
+                    architecture);
+            return null;
+        }
+
+        /// <summary>--list-mcp: the catalog, with what each server needs to start here.</summary>
+        private static void ListMcpCatalog()
+        {
+            Console.WriteLine("Catalog MCP servers (turn on with --mcp <id>[,<id>...], or /mcp on <id> in a chat):");
+            foreach (var row in TensorSharp.AgentHost.Mcp.McpCatalog.List(null))
+            {
+                string where = row.Remote ? "remote" : row.UsesNetwork ? "local, web" : "local";
+                Console.WriteLine($"  {row.Id,-20} {row.Category,-9} {where,-10} {row.Description}");
+                if (row.Unavailable != null)
+                    Console.WriteLine($"        cannot start here: {row.Unavailable}");
+                foreach (var need in row.Requires)
+                    Console.WriteLine($"        {(need.Optional ? "optional" : "needs")}: {need.Label} in {need.EnvVar}{(need.Url != null ? " (" + need.Url + ")" : "")}");
+            }
         }
 
         internal static List<ToolFunction> AppendCodeTool(

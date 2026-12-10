@@ -577,6 +577,11 @@ label.skill-toggle { padding: 12px 4px; }
 #skills-sheet .skill-remove { min-height: 44px; color: #fca5a5; }
 #skills-sheet button:disabled { opacity: .5; cursor: default; }
 #skills-sheet .switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 3px; }
+#mcp-sheet .switch { min-height: 44px; min-width: 44px; justify-content: center; }
+#mcp-sheet .switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 3px; }
+#mcp-sheet .mcp-state { margin-top: 2px; }
+#mcp-sheet .mcp-state.bad { color: #fca5a5; }
+#mcp-error { font-size: 13px; color: #fca5a5; margin: 8px 4px; overflow-wrap: anywhere; }
 #skills-error { font-size: 13px; color: #fca5a5; margin: 8px 4px; overflow-wrap: anywhere; }
 #knowledgechips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
 #knowledgechips:empty { display: none; }
@@ -939,6 +944,7 @@ button.mini.quiet { background: transparent; color: var(--muted); }
          the sheet it opens instead of by a route the shell would have to register. -->
     <button class="opt" data-sheet="skills-sheet"><span class="em">🧩</span> <span data-i18n="markup.nav.skills">Skills</span><span class="hint" data-i18n="markup.nav.skillsHint">add, choose</span></button>
     <button class="opt" data-sheet="knowledge-sheet"><span class="em">🗂️</span> <span data-i18n="page.knowledge.title">Knowledge</span></button>
+    <button class="opt" data-sheet="mcp-sheet"><span class="em">🔌</span> <span data-i18n="markup.nav.mcp">MCP servers</span><span class="hint" data-i18n="markup.nav.mcpHint">web, docs, files</span></button>
     <button class="opt" data-route="settings"><span class="em">⚙️</span> <span data-i18n="markup.nav.settings">Settings</span></button>
     <button class="opt" data-route="about"><span class="em">ℹ️</span> <span data-i18n="markup.nav.about">About</span></button>
   </div>
@@ -963,6 +969,16 @@ button.mini.quiet { background: transparent; color: var(--muted); }
   <p class="hint-block" id="lora-hint" data-i18n="markup.loras.hint">They apply from the next picture. One speed plug-in at a time; styles and edits combine with it.</p>
   <p id="lora-error" role="alert" style="display:none"></p>
   <div id="lora-list"></div>
+</div>
+
+<!-- The MCP servers: programs and services that give the model tools in every chat.
+     A switch starts or stops one; the choice is kept across launches. -->
+<div class="sheet" id="mcp-sheet" role="dialog" aria-modal="true" aria-labelledby="mcp-title">
+  <div class="grab"></div>
+  <h2 id="mcp-title" data-i18n="markup.mcp.title">MCP servers</h2>
+  <p class="hint-block" data-i18n="markup.mcp.hint">Each server that is on gives the model tools in every chat. A remote one receives what the model sends it; a local one runs on this device.</p>
+  <p id="mcp-error" role="alert" style="display:none"></p>
+  <div id="mcp-list"></div>
 </div>
 
 <input type="file" id="skill-zip-input" style="display:none" accept=".zip">

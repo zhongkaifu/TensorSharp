@@ -79,5 +79,7 @@
   "host.license.required": "{model} solo se descarga después de que aceptes sus condiciones de licencia ({license}).",
   "host.license.loraRequired": "{lora} es un derivado de {model} con la misma licencia ({license}): se descarga después de que aceptes esa licencia para {model} (en la página Modelos).",
   "host.license.changed": "Las condiciones de licencia de {model} han cambiado. Vuelve a leerlas y acepta la versión actual.",
-  "host.license.notRequired": "{model} no tiene condiciones de licencia que aceptar."
+  "host.license.notRequired": "{model} no tiene condiciones de licencia que aceptar.",
+  "host.mcp.notFound": "no existe el servidor MCP «{id}»",
+  "host.mcp.badBody": "Envía {\"enabled\": true} o {\"enabled\": false}"
 }

@@ -545,6 +545,12 @@ namespace TensorSharp.Server.Hosting
         /// <summary>Attach the started MCP servers. Called once, by the host, before it serves requests.</summary>
         public void AttachMcp(TensorSharp.AgentHost.Mcp.McpToolHost? mcp) => Mcp = mcp;
 
+        /// <summary>
+        /// The directory catalog MCP servers that work on files (filesystem, git) are given: the one the
+        /// host was started in.
+        /// </summary>
+        public string McpWorkspace { get; init; } = System.Environment.CurrentDirectory;
+
         /// <summary>True when the file logger should be wired in.</summary>
         public bool FileLoggingEnabled { get; }
 

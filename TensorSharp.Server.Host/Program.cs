@@ -750,6 +750,8 @@ if (hostingOptions.SkillsEnabled)
 if (codeExecOptions.Enabled)
     app.MapCodeArtifactEndpoints();
 app.MapWebUiEndpoints();
+if (!hostingOptions.EmbeddingsEnabled)
+    app.MapMcpEndpoints();
 app.MapVideoStudio();
 // Instantiate the shared owner before chat requests can bind Studio tools.
 _ = app.Services.GetRequiredService<TensorSharp.Studio.StudioService>();
@@ -817,17 +819,22 @@ if (!hostingOptions.EmbeddingsEnabled
         startupLogger.LogWarning(LogEventIds.HostConfiguration, "{QwenImageSizeDefault}", sizeWarning);
 }
 
-// The operator's MCP servers (--mcp-config): connected before the shared prompt is prepared,
+// The operator's MCP servers (--mcp, --mcp-config): connected before the shared prompt is prepared,
 // because their tool declarations are part of it. A server that does not start is a warning
-// and contributes no tools; the host still serves.
-if (hostingOptions.McpConfig is { Servers.Count: > 0 } mcpConfig)
+// and contributes no tools; the host still serves. With none configured the host still gets an
+// empty set, which a browser on this machine can add catalog servers to from the Web UI.
+if (!hostingOptions.EmbeddingsEnabled)
 {
-    hostingOptions.AttachMcp(TensorSharp.AgentHost.Mcp.McpToolHost
-        .StartAsync(mcpConfig, app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("TensorSharp.Mcp"))
-        .GetAwaiter().GetResult());
-    startupLogger.LogInformation(LogEventIds.HostConfiguration,
-        "MCP servers: {Connected} of {Configured} connected, {Tools} tools offered",
-        hostingOptions.Mcp!.ToolCounts.Count, mcpConfig.Servers.Count, hostingOptions.Mcp.Declarations.Count);
+    ILogger mcpLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("TensorSharp.Mcp");
+    if (hostingOptions.McpConfig is { Servers.Count: > 0 } mcpConfig)
+    {
+        hostingOptions.AttachMcp(TensorSharp.AgentHost.Mcp.McpToolHost.StartAsync(mcpConfig, mcpLogger).GetAwaiter().GetResult());
+        startupLogger.LogInformation(LogEventIds.HostConfiguration,
+            "MCP servers: {Connected} of {Configured} connected, {Tools} tools offered",
+            hostingOptions.Mcp!.ToolCounts.Count, mcpConfig.Servers.Count, hostingOptions.Mcp.Declarations.Count);
+    }
+    else
+        hostingOptions.AttachMcp(TensorSharp.AgentHost.Mcp.McpToolHost.CreateEmpty(mcpLogger));
 }
 
 // Prepare the prompt Web UI conversations share after the container is live, before

@@ -35,6 +35,13 @@ namespace TensorSharp.AgentHost.Mcp
     public sealed record McpTool(string Name, string Server, string Tool, ToolFunction Declaration);
 
     /// <summary>
+    /// One server the host knows: whether it answered, how many tools it offers, and why it did not
+    /// (<paramref name="Error"/>) when it did not.
+    /// </summary>
+    public sealed record McpServerStatus(string Name, bool Connected, int Tools, string? Error, string? ServerInfo,
+        McpTransportKind Transport);
+
+    /// <summary>
     /// The tools of every MCP server the operator configured (<c>--mcp-config</c>), offered to the model
     /// beside the host's own and answered by calling the server. This is how a browser (Playwright MCP),
     /// a desktop (a computer-use server), an issue tracker or any other system an MCP server fronts
@@ -62,11 +69,17 @@ namespace TensorSharp.AgentHost.Mcp
 
         private const int HashLength = 12;
 
-        private readonly Dictionary<string, McpClient> _clients;
+        // Replaced, never changed in place, under _publishGate: a reader sees one whole set.
+        private volatile Dictionary<string, McpClient> _clients;
+        private volatile Dictionary<string, string> _failures = new(StringComparer.Ordinal);
         private readonly ILogger? _logger;
         private volatile IReadOnlyDictionary<string, McpTool> _tools = new Dictionary<string, McpTool>(StringComparer.Ordinal);
         private volatile IReadOnlyList<ToolFunction> _declarations = Array.Empty<ToolFunction>();
         private int _imageCounter;
+
+        // A view (Only) shares its parent's servers and offers the tools of some of them.
+        private readonly McpToolHost? _parent;
+        private readonly IReadOnlySet<string>? _only;
 
         private McpToolHost(IEnumerable<McpClient> clients, ILogger? logger)
         {
@@ -74,19 +87,78 @@ namespace TensorSharp.AgentHost.Mcp
             _logger = logger;
         }
 
+        private McpToolHost(McpToolHost parent, IReadOnlySet<string> only)
+        {
+            _parent = parent;
+            _only = only;
+            _clients = parent._clients;
+            _logger = parent._logger;
+        }
+
+        /// <summary>A host with no servers yet, for one that adds them as they are chosen (<see cref="AddAsync"/>).</summary>
+        public static McpToolHost CreateEmpty(ILogger? logger = null) => new(Array.Empty<McpClient>(), logger);
+
         /// <summary>The servers' tools by model name.</summary>
-        public IReadOnlyDictionary<string, McpTool> Tools => _tools;
+        public IReadOnlyDictionary<string, McpTool> Tools => _parent == null
+            ? _tools
+            : _parent.Tools.Where(pair => _only!.Contains(pair.Value.Server))
+                .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
 
         /// <summary>The declarations to offer the model, in a stable order (so the prompt prefix is stable too).</summary>
-        public IReadOnlyList<ToolFunction> Declarations => _declarations;
+        public IReadOnlyList<ToolFunction> Declarations
+        {
+            get
+            {
+                if (_parent == null)
+                    return _declarations;
+                IReadOnlyDictionary<string, McpTool> tools = _parent.Tools;
+                return _parent.Declarations
+                    .Where(declaration => tools.TryGetValue(declaration.Name, out McpTool? tool) && _only!.Contains(tool.Server))
+                    .ToList();
+            }
+        }
 
         /// <summary>Whether any server contributed a tool.</summary>
-        public bool HasTools => _declarations.Count > 0;
+        public bool HasTools => Declarations.Count > 0;
 
         /// <summary>The names of the servers that answered, and how many tools each offers.</summary>
         public IReadOnlyDictionary<string, int> ToolCounts =>
-            _tools.Values.GroupBy(tool => tool.Server, StringComparer.Ordinal)
+            Tools.Values.GroupBy(tool => tool.Server, StringComparer.Ordinal)
                 .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+
+        /// <summary>Every server this host was given, in name order: connected or not, and why not.</summary>
+        public IReadOnlyList<McpServerStatus> Servers
+        {
+            get
+            {
+                McpToolHost root = _parent ?? this;
+                IReadOnlyDictionary<string, int> counts = root.ToolCounts;
+                Dictionary<string, string> failures = root._failures;
+                return root._clients.Values
+                    .Where(client => _only == null || _only.Contains(client.Config.Name))
+                    .OrderBy(client => client.Config.Name, StringComparer.Ordinal)
+                    .Select(client => new McpServerStatus(client.Config.Name,
+                        !failures.ContainsKey(client.Config.Name),
+                        counts.TryGetValue(client.Config.Name, out int n) ? n : 0,
+                        failures.TryGetValue(client.Config.Name, out string? error) ? error : null,
+                        client.ServerInfo, client.Config.Transport))
+                    .ToList();
+            }
+        }
+
+        /// <summary>Whether a server of this name has been added (connected or not).</summary>
+        public bool Has(string server) => (_parent ?? this)._clients.ContainsKey(server);
+
+        /// <summary>
+        /// A host that offers only the tools of <paramref name="servers"/> (names it does not know are
+        /// ignored) and answers only their calls. It shares this host's connections: disposing it closes
+        /// nothing, and a server added to or removed from this host shows up in it at once.
+        /// </summary>
+        public McpToolHost Only(IEnumerable<string> servers)
+        {
+            ArgumentNullException.ThrowIfNull(servers);
+            return new McpToolHost(_parent ?? this, new HashSet<string>(servers, StringComparer.Ordinal));
+        }
 
         /// <summary>
         /// Connect to every configured server at once and list its tools. A server that fails is
@@ -102,35 +174,112 @@ namespace TensorSharp.AgentHost.Mcp
                     "mcp.config-key-ignored key={Key} - this host does not read it", key);
 
             var host = new McpToolHost(config.Servers.Select(server => new McpClient(server, logger, httpHandler)), logger);
-            var listed = await Task.WhenAll(host._clients.Values.Select(async client =>
-            {
-                try
-                {
-                    await client.ConnectAsync(cancellationToken).ConfigureAwait(false);
-                    using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    startup.CancelAfter(client.Config.StartupTimeout);
-                    IReadOnlyList<McpToolInfo> tools = await client.ListToolsAsync(startup.Token).ConfigureAwait(false);
-                    client.ToolsChanged += () => host.Refresh(client);
-                    logger?.LogInformation(LogEventIds.McpServerConnected,
-                        "mcp.server-connected name={Server} server={ServerInfo} protocol={Protocol} tools={Tools}",
-                        client.Config.Name, client.ServerInfo ?? "?", client.ProtocolVersion ?? "?", tools.Count);
-                    return (client, tools);
-                }
-                // Whatever goes wrong with one server costs only its tools; only the caller's own
-                // cancellation stops the start.
-                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-                {
-                    logger?.LogWarning(LogEventIds.McpServerUnavailable,
-                        "mcp.server-unavailable name={Server} reason={Reason} - its tools are not offered",
-                        client.Config.Name, ex is OperationCanceledException
-                            ? $"listing its tools took longer than {McpConfig.Seconds(client.Config.StartupTimeout)} s"
-                            : ex.Message);
-                    return (client, (IReadOnlyList<McpToolInfo>)Array.Empty<McpToolInfo>());
-                }
-            })).ConfigureAwait(false);
+            var listed = await Task.WhenAll(host._clients.Values.Select(client => host.ConnectAndListAsync(client, cancellationToken)))
+                .ConfigureAwait(false);
 
-            host.Publish(listed.ToDictionary(entry => entry.client.Config.Name, entry => entry.Item2, StringComparer.Ordinal));
+            lock (host._publishGate)
+            {
+                host._failures = listed.Where(entry => entry.Error != null)
+                    .ToDictionary(entry => entry.Client.Config.Name, entry => entry.Error!, StringComparer.Ordinal);
+                host.Publish(listed.ToDictionary(entry => entry.Client.Config.Name, entry => entry.Tools, StringComparer.Ordinal));
+            }
             return host;
+        }
+
+        /// <summary>
+        /// Connect one more server and offer its tools, replacing (and closing) a server of the same name.
+        /// A server that does not start is kept, with the reason, in <see cref="Servers"/> and offers no
+        /// tools; the call fails only for the caller's own cancellation.
+        /// </summary>
+        public async Task<McpServerStatus> AddAsync(McpServerConfig config, CancellationToken cancellationToken = default,
+            HttpMessageHandler? httpHandler = null)
+        {
+            ArgumentNullException.ThrowIfNull(config);
+            if (_parent != null)
+                throw new InvalidOperationException("Add a server to the host, not to a view of it.");
+            var client = new McpClient(config, _logger, httpHandler);
+            var (_, tools, error) = await ConnectAndListAsync(client, cancellationToken).ConfigureAwait(false);
+            McpClient? replaced;
+            lock (_publishGate)
+            {
+                _clients.TryGetValue(config.Name, out replaced);
+                _clients = new Dictionary<string, McpClient>(_clients, StringComparer.Ordinal) { [config.Name] = client };
+                var failures = new Dictionary<string, string>(_failures, StringComparer.Ordinal);
+                failures.Remove(config.Name);
+                if (error != null)
+                    failures[config.Name] = error;
+                _failures = failures;
+                Publish(new Dictionary<string, IReadOnlyList<McpToolInfo>>(_listed, StringComparer.Ordinal) { [config.Name] = tools });
+            }
+            if (replaced != null)
+                await CloseAsync(replaced).ConfigureAwait(false);
+            return Servers.First(status => status.Name == config.Name);
+        }
+
+        /// <summary>Stop offering a server's tools and close it. Returns whether there was one of that name.</summary>
+        public async Task<bool> RemoveAsync(string server)
+        {
+            if (_parent != null)
+                throw new InvalidOperationException("Remove a server from the host, not from a view of it.");
+            McpClient? removed;
+            lock (_publishGate)
+            {
+                if (!_clients.TryGetValue(server, out removed))
+                    return false;
+                var clients = new Dictionary<string, McpClient>(_clients, StringComparer.Ordinal);
+                clients.Remove(server);
+                _clients = clients;
+                var failures = new Dictionary<string, string>(_failures, StringComparer.Ordinal);
+                failures.Remove(server);
+                _failures = failures;
+                var listed = new Dictionary<string, IReadOnlyList<McpToolInfo>>(_listed, StringComparer.Ordinal);
+                listed.Remove(server);
+                Publish(listed);
+            }
+            _logger?.LogInformation(LogEventIds.McpServerConnected, "mcp.server-removed name={Server}", server);
+            await CloseAsync(removed).ConfigureAwait(false);
+            return true;
+        }
+
+        private async Task<(McpClient Client, IReadOnlyList<McpToolInfo> Tools, string? Error)> ConnectAndListAsync(
+            McpClient client, CancellationToken cancellationToken)
+        {
+            try
+            {
+                await client.ConnectAsync(cancellationToken).ConfigureAwait(false);
+                using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                startup.CancelAfter(client.Config.StartupTimeout);
+                IReadOnlyList<McpToolInfo> tools = await client.ListToolsAsync(startup.Token).ConfigureAwait(false);
+                client.ToolsChanged += () => Refresh(client);
+                _logger?.LogInformation(LogEventIds.McpServerConnected,
+                    "mcp.server-connected name={Server} server={ServerInfo} protocol={Protocol} tools={Tools}",
+                    client.Config.Name, client.ServerInfo ?? "?", client.ProtocolVersion ?? "?", tools.Count);
+                return (client, tools, null);
+            }
+            // Whatever goes wrong with one server costs only its tools; only the caller's own
+            // cancellation stops the start.
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                string reason = ex is OperationCanceledException
+                    ? $"listing its tools took longer than {McpConfig.Seconds(client.Config.StartupTimeout)} s"
+                    : ex.Message;
+                _logger?.LogWarning(LogEventIds.McpServerUnavailable,
+                    "mcp.server-unavailable name={Server} reason={Reason} - its tools are not offered",
+                    client.Config.Name, reason);
+                return (client, Array.Empty<McpToolInfo>(), reason);
+            }
+        }
+
+        private async Task CloseAsync(McpClient client)
+        {
+            try
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogDebug(ex, "mcp.dispose-failed name={Server}", client.Config.Name);
+            }
         }
 
         private readonly object _publishGate = new();
@@ -173,6 +322,9 @@ namespace TensorSharp.AgentHost.Mcp
                 IReadOnlyList<McpToolInfo> tools = await client.ListToolsAsync(limit.Token).ConfigureAwait(false);
                 lock (_publishGate)
                 {
+                    // A server removed or replaced since its notice keeps nothing of the old one.
+                    if (!_clients.TryGetValue(client.Config.Name, out McpClient? current) || !ReferenceEquals(current, client))
+                        return;
                     var listed = new Dictionary<string, IReadOnlyList<McpToolInfo>>(_listed, StringComparer.Ordinal)
                     {
                         [client.Config.Name] = tools,
@@ -250,19 +402,23 @@ namespace TensorSharp.AgentHost.Mcp
         }
 
         /// <summary>Whether <paramref name="name"/> is one of the servers' tools.</summary>
-        public bool Owns(string? name) => name != null && _tools.ContainsKey(name);
+        public bool Owns(string? name) => name != null && Tools.ContainsKey(name);
 
         /// <summary>
         /// Call the tool <paramref name="call"/> names on its server and turn the answer into a tool
         /// result: the text it returned, an image saved into <paramref name="workspace"/> (when there is
         /// one) and named, and the server's error as a failed call the model can read.
         /// </summary>
-        public SkillToolResult Execute(ToolCall call, SessionWorkspace? workspace, CancellationToken cancellationToken)
+        public SkillToolResult Execute(ToolCall call, SessionWorkspace? workspace, CancellationToken cancellationToken,
+            int maxChars = 0)
         {
             ArgumentNullException.ThrowIfNull(call);
-            if (!_tools.TryGetValue(call.Name ?? string.Empty, out McpTool? tool))
+            if (!Tools.TryGetValue(call.Name ?? string.Empty, out McpTool? tool))
                 return SkillToolResult.Failure($"'{call.Name}' is not a tool of any MCP server on this host.");
-            McpClient client = _clients[tool.Server];
+            if (_parent != null)
+                return _parent.Execute(call, workspace, cancellationToken, maxChars);
+            if (!_clients.TryGetValue(tool.Server, out McpClient? client))
+                return SkillToolResult.Failure($"the '{tool.Server}' MCP server was turned off.");
             string arguments = JsonSerializer.Serialize(call.Arguments ?? new Dictionary<string, object?>());
             var clock = Stopwatch.StartNew();
             try
@@ -270,9 +426,14 @@ namespace TensorSharp.AgentHost.Mcp
                 JsonElement result = client.CallToolAsync(tool.Tool, arguments, cancellationToken)
                     .GetAwaiter().GetResult();
                 (bool ok, string text) = FormatResult(result, tool, workspace);
+                int returned = text.Length;
+                // One call's share of the window, as Codex bounds every tool output: the head and the
+                // tail of a whole article or page, the middle marked as cut. What is left of the window
+                // after several such calls is the caller's to fit (ToolResultContextBudget).
+                text = SkillTextBudget.TruncateMiddle(text, maxChars);
                 _logger?.LogInformation(LogEventIds.McpToolCalled,
-                    "mcp.tool-called server={Server} tool={Tool} ok={Ok} ms={Elapsed} chars={Chars}",
-                    tool.Server, tool.Tool, ok, clock.ElapsedMilliseconds, text.Length);
+                    "mcp.tool-called server={Server} tool={Tool} ok={Ok} ms={Elapsed} chars={Chars} kept={Kept}",
+                    tool.Server, tool.Tool, ok, clock.ElapsedMilliseconds, returned, text.Length);
                 return ok ? SkillToolResult.Success(text) : new SkillToolResult(false, "Error: " + text, null, null);
             }
             catch (Exception ex) when (ex is McpException or TimeoutException or JsonException or ObjectDisposedException)
@@ -388,19 +549,19 @@ namespace TensorSharp.AgentHost.Mcp
                 ? value.GetString()
                 : null;
 
+        /// <summary>Close every server. A view (<see cref="Only"/>) closes nothing: its servers are its parent's.</summary>
         public async ValueTask DisposeAsync()
         {
-            foreach (McpClient client in _clients.Values)
+            if (_parent != null)
+                return;
+            Dictionary<string, McpClient> clients;
+            lock (_publishGate)
             {
-                try
-                {
-                    await client.DisposeAsync().ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    _logger?.LogDebug(ex, "mcp.dispose-failed name={Server}", client.Config.Name);
-                }
+                clients = _clients;
+                _clients = new Dictionary<string, McpClient>(StringComparer.Ordinal);
             }
+            foreach (McpClient client in clients.Values)
+                await CloseAsync(client).ConfigureAwait(false);
         }
     }
 }

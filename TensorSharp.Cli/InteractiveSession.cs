@@ -442,6 +442,9 @@ namespace TensorSharp.Cli
                 case "/compact":
                     CompactNow();
                     break;
+                case "/mcp":
+                    HandleMcpCommand(arg);
+                    break;
                 case "/model":
                     LoadDifferentModel(arg);
                     break;
@@ -519,6 +522,7 @@ namespace TensorSharp.Cli
             Console.WriteLine("Agent skills:");
             Console.WriteLine("  /skills                List every installed skill and mark the active ones.");
             Console.WriteLine("  /skill <name>          Turn a skill on or off for this conversation.");
+            Console.WriteLine("  /mcp                   List the MCP servers; /mcp on|off <id> starts or stops one.");
             Console.WriteLine("                         RESETS the conversation: the skill block is part of the");
             Console.WriteLine("                         leading system message, so the KV cache no longer matches.");
             Console.WriteLine();
@@ -1406,6 +1410,8 @@ namespace TensorSharp.Cli
                     Workspace = _codeWorkspace,
                 };
             }
+
+            AddMcpTools();
 
             // The editing rules, on BOTH paths — with skills and without. They were
             // injected only by the server's plan, so a CLI chat was declared all five code

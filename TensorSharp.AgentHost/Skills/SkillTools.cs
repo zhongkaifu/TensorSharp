@@ -660,9 +660,9 @@ namespace TensorSharp.AgentHost.Skills
                     _ when context.ProvidedToolNamed(call.Name) is { } provided =>
                         provided.Execute(call, context, onToolOutput),
 
-                    // A tool of an operator-configured MCP server (--mcp-config).
+                    // A tool of an MCP server (--mcp, --mcp-config), its result held to the read cap.
                     _ when context.Mcp is { } mcp && mcp.Owns(call.Name) =>
-                        mcp.Execute(call, context.Workspace, cancellationToken),
+                        mcp.Execute(call, context.Workspace, cancellationToken, context.MaxReadBytes),
 
                     _ => SkillToolResult.Failure($"'{call.Name}' is not a tool this host answers."),
                 };

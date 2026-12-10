@@ -46,5 +46,9 @@
   "markup.model.manage": "モデルを管理",
   "markup.model.manageHint": "ダウンロード、切り替え",
   "markup.loras.title": "LoRA プラグイン",
-  "markup.loras.hint": "次の画像から適用されます。速度用プラグインは同時に 1 つだけ使えます。スタイル用と編集用は組み合わせて使えます。"
+  "markup.loras.hint": "次の画像から適用されます。速度用プラグインは同時に 1 つだけ使えます。スタイル用と編集用は組み合わせて使えます。",
+  "markup.nav.mcp": "MCP サーバー",
+  "markup.nav.mcpHint": "ウェブ、ドキュメント、ファイル",
+  "markup.mcp.title": "MCP サーバー",
+  "markup.mcp.hint": "オンのサーバーは、すべてのチャットでモデルにツールを提供します。リモートのサーバーはモデルが送った内容を受け取り、ローカルのサーバーはこのデバイスで動作します。"
 }

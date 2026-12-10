@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 FILLER_TOPICS = [
@@ -104,7 +105,7 @@ class Server:
         self.log.write("# env: " + json.dumps(env_extra) + "\n")
         self.log.flush()
         self.proc = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, env=env,
-                                     start_new_session=True)
+                                     start_new_session=True, cwd=getattr(args, "server_cwd", None))
         self._stop = threading.Event()
         self._guard = threading.Thread(target=self._watch, daemon=True)
         self._guard.start()
@@ -154,7 +155,7 @@ class Server:
         self.log.close()
 
 
-def chat(server, model, messages, max_tokens, temperature=0.0):
+def chat(server, model, messages, max_tokens, temperature=0.0, extra=None):
     body = {
         "model": model,
         "messages": messages,
@@ -162,6 +163,7 @@ def chat(server, model, messages, max_tokens, temperature=0.0):
         "temperature": temperature,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    body.update(extra or {})
     start = time.time()
     reply = http_json(server.base + "/v1/chat/completions", body)
     elapsed = time.time() - start
@@ -304,6 +306,19 @@ def check_mcp_case(case, content, calls):
     for tool in case.get("tools", []):
         if tool not in called:
             failed.append(f"{tool} was not called (called: {called})")
+    any_of = case.get("tools_any")
+    if any_of and not any(tool in called for tool in any_of):
+        failed.append(f"none of {any_of} was called (called: {called})")
+    # A write the next case reads back has to have worked, not merely been tried.
+    for tool in case.get("tools_ok_any", []) and [case["tools_ok_any"]]:
+        if not any(re.search(rf"\btool={re.escape(t)}\b.*\bok=True", line) for line in calls for t in tool):
+            failed.append(f"none of {tool} succeeded")
+    # A case for one server (mcp_servers) must be answered by that server: the others are not offered.
+    servers = [m.group(1) for line in calls for m in [re.search(r"\bserver=(\S+)", line)] if m]
+    if case.get("mcp_servers") is not None:
+        strays = sorted(set(servers) - set(case["mcp_servers"]))
+        if strays:
+            failed.append(f"tools of servers outside the request were called: {strays}")
     for tool in case.get("tools_failed", []):
         if not any(re.search(rf"\btool={re.escape(tool)}\b.*\bok=False", line) for line in calls):
             failed.append(f"{tool} did not fail as expected")
@@ -319,8 +334,20 @@ def check_mcp_case(case, content, calls):
     return failed
 
 
+def switch_mcp(server, server_id, on):
+    """Turn a catalog server on or off the way the Web UI does (POST /api/mcp/{id})."""
+    request = urllib.request.Request(
+        server.base + "/api/mcp/" + urllib.parse.quote(server_id),
+        data=json.dumps({"enabled": on}).encode(), method="POST",
+        headers={"Content-Type": "application/json", "X-TensorSharp-Mcp": "1"})
+    with urllib.request.urlopen(request, timeout=900) as response:
+        return json.loads(response.read())["server"]
+
+
 def run_mcp(args):
-    if args.mcp_config:
+    if args.mcp is not None:
+        config_path = None
+    elif args.mcp_config:
         config_path = os.path.abspath(args.mcp_config)
     else:
         config = {"mcpServers": {"fixture": {"command": "dotnet", "args": [args.fixture_dll, "mcp-fixture-server"]}}}
@@ -338,15 +365,27 @@ def run_mcp(args):
         # ${SANDBOX} in a case file names the filesystem server's directory (--server-env TS_E2E_MCP_SANDBOX=...).
         sandbox = env.get("TS_E2E_MCP_SANDBOX", "")
         cases = json.loads(text.replace("${SANDBOX}", sandbox.replace("\\", "\\\\")))
-    server = Server(args, ["--mcp-config", config_path, "--no-skills"], env)
+        if args.case_filter:
+            cases = [case for case in cases if re.search(args.case_filter, case["case"])]
+    # --mcp "" starts the host with no server, for cases that turn theirs on (switch_on).
+    if args.mcp is not None:
+        server_args = ["--mcp", args.mcp] if args.mcp else []
+    else:
+        server_args = ["--mcp-config", config_path]
+    server = Server(args, server_args + ["--no-skills"], env)
     result = {"scenario": "mcp", "model": os.path.basename(args.model), "backend": args.backend,
-              "config": config_path, "cases": []}
+              "config": config_path, "catalog": args.mcp, "cases": []}
     try:
         model = server.wait_ready()
         for case in cases:
+            for server_id in case.get("switch_on", []):
+                row = switch_mcp(server, server_id, True)
+                print(f"  switched on {server_id}: connected={row.get('connected')} tools={row.get('tools')} "
+                      f"error={row.get('error')}", flush=True)
             before = len(log_lines(args.log, r"mcp\.tool"))
+            extra = {"mcp_servers": case["mcp_servers"]} if "mcp_servers" in case else None
             content, usage, elapsed, finish = chat(server, model, [{"role": "user", "content": case["prompt"]}],
-                                                   case.get("max_tokens", args.max_tokens))
+                                                   case.get("max_tokens", args.max_tokens), extra=extra)
             time.sleep(0.5)   # the server's log line for the last call can trail the reply
             calls = log_lines(args.log, r"mcp\.tool")[before:]
             failed = check_mcp_case(case, content, calls)
@@ -356,6 +395,8 @@ def run_mcp(args):
                                     "reply": content[:600], "tool_log": [c.strip() for c in calls[:20]]})
             print(f"  {case['case']}: ok={ok} {elapsed:.1f}s calls={len(calls)} failed={failed} "
                   f"reply={content[:120]!r}", flush=True)
+            for server_id in case.get("switch_off", []):
+                switch_mcp(server, server_id, False)
     finally:
         server.close()
         result["peak_wired_gb"] = round(server.peak_wired, 1)
@@ -381,6 +422,10 @@ def main():
     p.add_argument("--perf-chars", type=int, default=6000)
     p.add_argument("--fixture-dll", help="InferenceWeb.Tests.dll (mcp scenario with the test project's fixture)")
     p.add_argument("--mcp-config", help="mcp: a --mcp-config file of real servers instead of the fixture")
+    p.add_argument("--mcp", help="mcp: catalog server ids the host starts with (--mcp); empty starts none, "
+                                 "for cases that turn theirs on")
+    p.add_argument("--case-filter", help="mcp: run only the cases whose name matches this regex")
+    p.add_argument("--server-cwd", help="the server's working directory: the workspace catalog servers are given")
     p.add_argument("--mcp-cases", help="mcp: JSON list of cases {case, prompt, expect, expect_any, tools, "
                                        "tools_failed, check_file, max_tokens}")
     p.add_argument("--server-env", action="append", default=[], metavar="KEY=VALUE",
@@ -393,7 +438,7 @@ def main():
     args = p.parse_args()
     if args.scenario == "compaction" and args.mode not in ("summarize", "drop", "none"):
         p.error("compaction needs --mode summarize|drop|none (none: no flag, for a build without it)")
-    if args.scenario == "mcp" and not (args.fixture_dll or args.mcp_config):
+    if args.scenario == "mcp" and not (args.fixture_dll or args.mcp_config or args.mcp is not None):
         p.error("mcp needs --fixture-dll (the test project's fixture server) or --mcp-config (real servers)")
 
     runner = {"compaction": run_compaction, "perf": run_perf, "mcp": run_mcp}[args.scenario]

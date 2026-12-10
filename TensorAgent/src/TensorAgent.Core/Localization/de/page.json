@@ -375,5 +375,20 @@
   "page.chips.identityGuides": "Identitätsreferenzen (Ingredients)",
   "page.chips.clipLength": "Cliplänge",
   "page.chips.previewLength": "0,7 s Vorschau",
-  "page.composer.videoWithIdentityReferences": "Beschreibe die Zielszene und jedes Referenzbild anhand seiner Position; klare Motive ohne Text eignen sich am besten. Bei mehreren Referenzen kann die Anordnung der Bildtafeln erhalten bleiben; mit einem Bild ist die Komposition vorhersehbarer."
+  "page.composer.videoWithIdentityReferences": "Beschreibe die Zielszene und jedes Referenzbild anhand seiner Position; klare Motive ohne Text eignen sich am besten. Bei mehreren Referenzen kann die Anordnung der Bildtafeln erhalten bleiben; mit einem Bild ist die Komposition vorhersehbarer.",
+  "page.tool.mcp.writing": "{tool} ({server}) wird vorbereitet",
+  "page.tool.mcp.running": "{tool} ({server}) wird verwendet",
+  "page.mcp.loadFailed": "Die MCP-Server konnten nicht geladen werden: {error}",
+  "page.mcp.switchFailed": "Der Server konnte nicht geändert werden: {error}",
+  "page.mcp.remote": "Entfernter Dienst",
+  "page.mcp.local": "Läuft auf diesem Gerät",
+  "page.mcp.localWeb": "Läuft auf diesem Gerät, nutzt das Web",
+  "page.mcp.starting": "Wird gestartet… der erste Start kann eine Minute dauern",
+  "page.mcp.stopping": "Wird beendet…",
+  "page.mcp.on": "An: {count} Werkzeuge",
+  "page.mcp.workspace": "Dateien in {path}",
+  "page.mcp.failed": "Nicht gestartet: {error}",
+  "page.mcp.unavailable": "Kann nicht starten: {reason}",
+  "page.mcp.desktopOnly": "Nur auf einem Computer: läuft als lokales Programm",
+  "page.mcp.use": "{name} verwenden"
 }
