@@ -1,14 +1,12 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
-using TensorSharp;
-using TensorSharp.Cpu;
-using TensorSharp.Models;
+using TensorSharp.Graph;
 
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// The V4.1 trained cache quantization (FP8 E4M3, MXFP4, NVFP4) against the
-/// reference implementation.
+/// The V4.1 trained cache quantization (FP8 E4M3, MXFP4, NVFP4) of the runtime's
+/// <see cref="QuantRounding"/> (GraphOp.QuantRound's reference) against the reference implementation.
 ///
 /// <para>These bins decide which compressed rows the sparse selection keeps, so
 /// a single value on the wrong side of a boundary changes the attention key set
@@ -31,7 +29,7 @@ public class Dsv41QuantizationTests
         {
             var values = new float[count];
             Buffer.BlockCopy(raw, 0, values, 0, count * sizeof(float));
-            DeepSeek4CpuExecutor.QuantizeForTest(values, mode);
+            QuantRounding.Round(values, mode);
             var outBytes = new byte[count * sizeof(float)];
             Buffer.BlockCopy(values, 0, outBytes, 0, outBytes.Length);
             File.WriteAllBytes($"{path}.cs.mode{mode}.f32", outBytes);

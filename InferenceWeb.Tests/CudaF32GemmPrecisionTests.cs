@@ -534,7 +534,7 @@ public sealed class CudaF32GemmPrecisionTests : IDisposable
         Assert.True(exactError <= 1e-6, $"The pedantic attention policy strayed {exactError:E2} from float64.");
     }
 
-    // ---------------------------------------------------------------- the direct engines' MatMulF32
+    // ---------------------------------------------------------------- the direct engine's MatMulF32
 
     /// <summary>GLM-5.3-Flash: the router and the indexer's head weights, then a 288-expert router
     /// over a 6144-wide hidden state.</summary>
@@ -552,27 +552,6 @@ public sealed class CudaF32GemmPrecisionTests : IDisposable
         int embd = NEmbd(ex.Engine);
         CheckEngineMatMulF32("glm", ex.Engine, new[] { "GateInp", "IdxProj" }, _ => embd,
             new[] { (288, 6144, new[] { 17, 512 }) });
-    }
-
-    private const string Dsv41FixtureVar = "TS_TEST_DSV41_CUDA_FIXTURE_DIR";
-    private const string Dsv41Fixture = "deepseek41-fixture";
-
-    /// <summary>DeepSeek V4: the router and both hyper-connection mixers of the V4.1 fixture, then
-    /// the shipped model's 256 x 4096 router and 24 x 16384 mixer. The S8 finding: these, rounded to
-    /// half, picked other experts.</summary>
-    [CudaFact(Dsv41FixtureVar, Dsv41Fixture)]
-    public void Dsv4Engine_F32ProjectionsComputeExactly()
-    {
-        using var ex = new DeepSeek4CudaExecutor(
-            TestGates.FindGguf(Environment.GetEnvironmentVariable(Dsv41FixtureVar), Dsv41Fixture),
-            maxContext: 1024, nUbatch: 32, nGpu: 1);
-        AssertFiniteLogits(ex.VocabSize, ex.Forward);
-        object engine = Get(ex, "_engine");
-        int embd = NEmbd(engine);
-        int hc = (int)Const(engine, "HC");
-        CheckEngineMatMulF32("dsv4", engine, new[] { "GateInp", "HcAttnFn", "HcFfnFn" },
-            name => name == "GateInp" ? embd : hc * embd,
-            new[] { (256, 4096, new[] { 17, 512 }), (24, 16384, new[] { 64 }) });
     }
 
     private const BindingFlags AnyMember = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
@@ -625,7 +604,7 @@ public sealed class CudaF32GemmPrecisionTests : IDisposable
             dev.GetType().GetMethod("MakeCurrent")!.Invoke(dev, null);
             ((CudaStorage)weight.Storage).EnsureDeviceCurrent();
             ((CudaStorage)input.Storage).EnsureDeviceCurrent();
-            object weightArg = byPointer ? Dsv4CudaEngine.Ptr(weight) : weight;
+            object weightArg = byPointer ? GlmCudaEngine.Ptr(weight) : weight;
             matMul.Invoke(matMul.IsStatic ? null : engine, new object[] { dev, weightArg, input, output, inDim, outDim, rows });
             string failure = ExactF32Failure(Measure(output.GetElementsAsFloat(rows * outDim), a, w, 1, rows, inDim, outDim),
                 $"{engineName} MatMulF32 {what}, {rows} rows");

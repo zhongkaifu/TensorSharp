@@ -14,6 +14,7 @@
 //   flock /tmp/ts-mac-model.lock dotnet test ... --filter "FullyQualifiedName~PrefixCacheContractConformanceTests.Gemma4"
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 using InferenceWeb.Tests.PrefixCache.Fakes;
@@ -40,9 +41,6 @@ public sealed partial class PrefixCacheContractConformanceTests
     private const string EnvQwen38Dir = "TS_TEST_QWEN38_DIR";
     // The first shard of a split GGUF (the loader follows the rest), in either quant the validation boxes carry.
     private const string Qwen38FlashNext = "qwen3.8-flash-next-ud-q2_k_xl-00001|qwen3.8-flash-next-ud-iq4_xs-00001";
-    // The small generated DeepSeek V4.1 GGUF (eng/validation/prepare-dsv41-managed-fixture.py), on CPU.
-    private const string EnvDsv41FixtureDir = "TS_TEST_DSV41_FIXTURE_DIR";
-    private const string Dsv41Fixture = "deepseek41-fixture";
     // The full DeepSeek V4.1 Flash checkpoint's first shard. Its directory also holds the other shards and the
     // DSpark drafter, and the bare family name loaded the drafter.
     private const string EnvDsv41ModelDir = "TS_TEST_DSV41_MODEL_DIR";
@@ -131,41 +129,44 @@ public sealed partial class PrefixCacheContractConformanceTests
         Assert.Contains(report.Ran, r => r.StartsWith("batched release", StringComparison.Ordinal));
     }
 
+    /// <summary>The script on DeepSeek V4.1's synthetic fixture (written in process, <see cref="DeepSeekGoldens"/>) on the shared
+    /// decoder runtime, on the managed backend: slots, clones, donations and the primary conversion of a model whose compressed
+    /// caches and compressor states ride beside the KV cache.</summary>
     [Trait("Category", "PrefixCacheModel")]
-    [ModelFact(EnvDsv41FixtureDir, Dsv41Fixture, GgmlBackend = BackendType.GgmlCpu)]
-    public void DeepSeek41_ManagedFixture_PassesTheConformanceScript_OnCpu()
+    [Fact]
+    public void DeepSeek41_SyntheticFixture_PassesTheConformanceScript_OnCpu()
     {
-        using var env = new ScopedEnvironment(new Dictionary<string, string>
+        string dir = Path.Combine(Path.GetTempPath(), "ts-dsv41-prefix-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
         {
-            // The managed fixture's environment (DeepSeekNativeRetentionFixtureTests); retention is always on.
-            ["TS_DSV41_RETAINED_CACHE_MB"] = "2048", ["MAX_CONTEXT"] = "512",
-            ["TS_DSV4_UBATCH"] = "3", ["TS_DSV4_THREADS"] = "2", ["TS_DSV41_ENGRAM_THREADS"] = "2",
-            ["TS_DSV4_FA"] = "0", ["TS_DSV41_YOCO_KEEP"] = "0",
-        });
-        string path = TestGates.FindGguf(Environment.GetEnvironmentVariable(EnvDsv41FixtureDir), Dsv41Fixture);
-        Assert.True(path != null, "the gate admitted the fixture but the loader found none");
-        using var model = new DeepSeek4Model(path, BackendType.GgmlCpu);
-        var sink = new RecordingPayloadSink();
-        model.AttachPrefixCache(sink);
-        ConformanceReport report = PrefixCacheConformanceScript.Run(new ConformanceSubject
-        {
-            Name = "deepseek41-fixture",
-            Model = model,
-            SharedPrefix = new[] { 0, 15, 32, 64, 128, 13, 254, 18, 7, 99, 42, 3, 77, 150, 201, 33 },
-            Suffix = new[] { 9, 21, 85, 60, 11, 140, 2, 58 },
-            DecodeTokens = 8,
-            DonateAfter = 3,
-            RewindTokens = 4,
-            // Native slots: the managed side does not measure their bytes (M5e).
-            PayloadBytesKnown = false,
-            Log = _output.WriteLine,
-        });
+            string path = DeepSeekGoldens.WriteFixture("v41", dir);
+            using var model = Assert.IsType<DeepSeek41RuntimeModel>(DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu));
+            var sink = new RecordingPayloadSink();
+            model.AttachPrefixCache(sink);
+            ConformanceReport report = PrefixCacheConformanceScript.Run(new ConformanceSubject
+            {
+                Name = "deepseek41-synthetic",
+                Model = model,
+                SharedPrefix = new[] { 0, 15, 32, 64, 128, 13, 254, 18, 7, 99, 42, 3, 77, 150, 201, 33 },
+                Suffix = new[] { 9, 21, 85, 60, 11, 140, 2, 58 },
+                DecodeTokens = 8,
+                DonateAfter = 3,
+                RewindTokens = 4,
+                Log = _output.WriteLine,
+            });
 
-        Assert.Contains("donate/return/donate", report.Ran);
-        Assert.Contains(report.Ran, r => r.StartsWith("truncate in range", StringComparison.Ordinal));
-        Assert.Contains("primary conversion", report.Ran);
-        Assert.Contains(report.Ran, r => r.StartsWith("batched release", StringComparison.Ordinal));
-        _output.WriteLine($"reclaims reported through the sink: {sink.Reports.Count}");
+            Assert.Contains("capture", report.Ran);
+            Assert.Contains("clone x2", report.Ran);
+            Assert.Contains("donate/return/donate", report.Ran);
+            Assert.Contains("primary conversion", report.Ran);
+            Assert.Contains(report.Ran, r => r.StartsWith("batched release", StringComparison.Ordinal));
+            _output.WriteLine($"reclaims reported through the sink: {sink.Reports.Count}");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+        }
     }
 
     /// <summary>The same script on the full DeepSeek V4.1 Flash checkpoint, on the shared decoder runtime; gated on its own
@@ -234,27 +235,6 @@ public sealed partial class PrefixCacheContractConformanceTests
             output.Add(best);
         }
         return output;
-    }
-}
-
-/// <summary>Sets environment variables for one test and restores them afterwards.</summary>
-internal sealed class ScopedEnvironment : IDisposable
-{
-    private readonly Dictionary<string, string> _previous = new();
-
-    internal ScopedEnvironment(IReadOnlyDictionary<string, string> values)
-    {
-        foreach (var (key, value) in values)
-        {
-            _previous[key] = Environment.GetEnvironmentVariable(key);
-            Environment.SetEnvironmentVariable(key, value);
-        }
-    }
-
-    public void Dispose()
-    {
-        foreach (var (key, value) in _previous)
-            Environment.SetEnvironmentVariable(key, value);
     }
 }
 
