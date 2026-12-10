@@ -277,31 +277,85 @@ def run_perf(args):
     return result
 
 
+FIXTURE_CASES = [
+    {"case": "add", "prompt": "Use the add tool to add 1234 and 4321, then tell me the result.",
+     "expect": ["5555"], "tools": ["add"]},
+    {"case": "echo", "prompt": "Call the echo tool with the text 'violet-otter-17' and tell me exactly what it returned.",
+     "expect": ["violet-otter-17"], "tools": ["echo"]},
+    {"case": "two-steps", "prompt": "First use the add tool to add 19 and 23. Then call the echo tool with that sum as "
+                                    "its text. Report what echo returned.", "expect": ["42"], "tools": ["add", "echo"]},
+]
+
+
+def check_mcp_case(case, content, calls):
+    """Deterministic checks of one case: what the reply must say, which tools the server log shows called, and
+    the file a case must leave behind. Returns the failed checks (empty when the case passed)."""
+    failed = []
+    low = re.sub(r"(?<=\d),(?=\d{3}\b)", "", content).lower()   # 10,000 says 10000
+    for e in case.get("expect", []):
+        if e.lower() not in low:
+            failed.append(f"reply lacks {e!r}")
+    alternatives = case.get("expect_any")
+    if alternatives and not any(a.lower() in low for a in alternatives):
+        failed.append(f"reply has none of {alternatives!r}")
+    called = [m.group(1) for line in calls for m in [re.search(r"\btool=(\S+)", line)] if m]
+    if not calls:
+        failed.append("no MCP tool was called")
+    for tool in case.get("tools", []):
+        if tool not in called:
+            failed.append(f"{tool} was not called (called: {called})")
+    for tool in case.get("tools_failed", []):
+        if not any(re.search(rf"\btool={re.escape(tool)}\b.*\bok=False", line) for line in calls):
+            failed.append(f"{tool} did not fail as expected")
+    check = case.get("check_file")
+    if check:
+        try:
+            with open(check["path"], encoding="utf-8") as f:
+                text = f.read()
+            if check.get("contains") and check["contains"] not in text:
+                failed.append(f"{check['path']} lacks {check['contains']!r}")
+        except OSError as ex:
+            failed.append(f"{check['path']}: {ex}")
+    return failed
+
+
 def run_mcp(args):
-    config = {"mcpServers": {"fixture": {"command": "dotnet", "args": [args.fixture_dll, "mcp-fixture-server"]}}}
-    config_path = os.path.splitext(os.path.abspath(args.out))[0] + ".mcp.json"
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
+    if args.mcp_config:
+        config_path = os.path.abspath(args.mcp_config)
+    else:
+        config = {"mcpServers": {"fixture": {"command": "dotnet", "args": [args.fixture_dll, "mcp-fixture-server"]}}}
+        config_path = os.path.splitext(os.path.abspath(args.out))[0] + ".mcp.json"
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2)
     env = {"MAX_CONTEXT": str(args.max_context)}
+    for pair in args.server_env:
+        key, _, value = pair.partition("=")
+        env[key] = value
+    cases = FIXTURE_CASES
+    if args.mcp_cases:
+        with open(args.mcp_cases, encoding="utf-8") as f:
+            text = f.read()
+        # ${SANDBOX} in a case file names the filesystem server's directory (--server-env TS_E2E_MCP_SANDBOX=...).
+        sandbox = env.get("TS_E2E_MCP_SANDBOX", "")
+        cases = json.loads(text.replace("${SANDBOX}", sandbox.replace("\\", "\\\\")))
     server = Server(args, ["--mcp-config", config_path, "--no-skills"], env)
-    result = {"scenario": "mcp", "model": os.path.basename(args.model), "backend": args.backend, "cases": []}
-    cases = [
-        ("add", "Use the add tool to add 1234 and 4321, then tell me the result.", ["5555"]),
-        ("echo", "Call the echo tool with the text 'violet-otter-17' and tell me exactly what it returned.",
-         ["violet-otter-17"]),
-        ("two-steps", "First use the add tool to add 19 and 23. Then call the echo tool with that sum as its "
-                      "text. Report what echo returned.", ["42"]),
-    ]
+    result = {"scenario": "mcp", "model": os.path.basename(args.model), "backend": args.backend,
+              "config": config_path, "cases": []}
     try:
         model = server.wait_ready()
-        for name, prompt, expected in cases:
+        for case in cases:
             before = len(log_lines(args.log, r"mcp\.tool"))
-            content, usage, elapsed, finish = chat(server, model, [{"role": "user", "content": prompt}], 400)
+            content, usage, elapsed, finish = chat(server, model, [{"role": "user", "content": case["prompt"]}],
+                                                   case.get("max_tokens", args.max_tokens))
+            time.sleep(0.5)   # the server's log line for the last call can trail the reply
             calls = log_lines(args.log, r"mcp\.tool")[before:]
-            ok = all(e in content for e in expected) and len(calls) > 0
-            result["cases"].append({"case": name, "ok": ok, "seconds": round(elapsed, 2), "finish": finish,
-                                    "reply": content[:400], "tool_log": calls[:10]})
-            print(f"  {name}: ok={ok} {elapsed:.1f}s calls={len(calls)} reply={content[:120]!r}", flush=True)
+            failed = check_mcp_case(case, content, calls)
+            ok = not failed
+            result["cases"].append({"case": case["case"], "ok": ok, "failed": failed, "seconds": round(elapsed, 2),
+                                    "finish": finish, "prompt_tokens": (usage or {}).get("prompt_tokens"),
+                                    "reply": content[:600], "tool_log": [c.strip() for c in calls[:20]]})
+            print(f"  {case['case']}: ok={ok} {elapsed:.1f}s calls={len(calls)} failed={failed} "
+                  f"reply={content[:120]!r}", flush=True)
     finally:
         server.close()
         result["peak_wired_gb"] = round(server.peak_wired, 1)
@@ -325,7 +379,12 @@ def main():
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--perf-text", default="README.md")
     p.add_argument("--perf-chars", type=int, default=6000)
-    p.add_argument("--fixture-dll", help="InferenceWeb.Tests.dll (mcp scenario)")
+    p.add_argument("--fixture-dll", help="InferenceWeb.Tests.dll (mcp scenario with the test project's fixture)")
+    p.add_argument("--mcp-config", help="mcp: a --mcp-config file of real servers instead of the fixture")
+    p.add_argument("--mcp-cases", help="mcp: JSON list of cases {case, prompt, expect, expect_any, tools, "
+                                       "tools_failed, check_file, max_tokens}")
+    p.add_argument("--server-env", action="append", default=[], metavar="KEY=VALUE",
+                   help="mcp: a variable set in the server's environment (repeatable)")
     p.add_argument("--skills", action="store_true",
                    help="compaction: leave the host's skills on (their tools and system prompt), as a default server runs")
     p.add_argument("--guard-wired-gb", type=float, default=40.0)
@@ -334,8 +393,8 @@ def main():
     args = p.parse_args()
     if args.scenario == "compaction" and args.mode not in ("summarize", "drop", "none"):
         p.error("compaction needs --mode summarize|drop|none (none: no flag, for a build without it)")
-    if args.scenario == "mcp" and not args.fixture_dll:
-        p.error("mcp needs --fixture-dll")
+    if args.scenario == "mcp" and not (args.fixture_dll or args.mcp_config):
+        p.error("mcp needs --fixture-dll (the test project's fixture server) or --mcp-config (real servers)")
 
     runner = {"compaction": run_compaction, "perf": run_perf, "mcp": run_mcp}[args.scenario]
     result = runner(args)

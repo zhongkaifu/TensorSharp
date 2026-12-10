@@ -96,11 +96,19 @@ TensorSharp has no browser or desktop tool of its own; an MCP server provides on
 - **Browser.** [Playwright MCP](https://github.com/microsoft/playwright-mcp) (`npx @playwright/mcp@latest`) gives the
   model `browser_navigate`, `browser_snapshot` (the page's accessibility tree as text, which suits a text-only model),
   `browser_click`, `browser_type`, `browser_take_screenshot` and more. Add `--headless` on a server without a display,
-  and `--isolated` to keep each run's profile in memory. The Playwright *skill* ([playwright_agent.md](playwright_agent.md))
+  and `--isolated` to keep each run's profile in memory; `--allowed-origins` limits the sites it may open. The Playwright *skill* ([playwright_agent.md](playwright_agent.md))
   remains the way to drive a browser from scripts the model writes under `--code-exec`.
 - **Desktop.** Any computer-use MCP server can be configured the same way. Its screenshots are saved to the workspace
   and named in the result. A text-only model cannot look at them: use a server that also returns a text or
   accessibility description of the screen.
+
+## Tested servers
+
+[eng/agent-harness/mcp-real/run.sh](../eng/agent-harness/mcp-real/run.sh) drives a real model through three
+published servers at pinned versions: the reference "everything" server over stdio and over Streamable HTTP (tool results
+with images, structured content and progress), the filesystem server (reads, writes, searches, and a read outside its directory that it refuses), and
+Playwright MCP (navigating, clicking and filling a form on a page the script serves on 127.0.0.1). It checks each reply and
+the server log's `mcp.tool-called` lines, and that a variable set for the TensorSharp server does not reach the MCP server.
 
 ## What is not supported
 

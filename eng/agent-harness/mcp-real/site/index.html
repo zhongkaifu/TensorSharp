@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>TensorSharp MCP Test Page</title></head>
+<body>
+<h1>TensorSharp MCP Test Page</h1>
+<p id="secret">The secret word on this page is LANTERN.</p>
+<button id="reveal" onclick="document.getElementById('out').textContent='Revealed number: 7391'">Reveal</button>
+<p id="out"></p>
+<form onsubmit="event.preventDefault(); document.getElementById('greet').textContent='Hello, ' + document.getElementById('name').value + '!';">
+  <label for="name">Your name</label> <input id="name" name="name" type="text">
+  <button type="submit">Submit</button>
+</form>
+<p id="greet"></p>
+</body></html>

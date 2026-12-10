@@ -1,0 +1,23 @@
+{
+ "mcpServers": {
+  "browser": {
+   "command": "${env:TS_E2E_MCP_BIN}/playwright-mcp",
+   "args": [
+    "--headless",
+    "--isolated",
+    "--browser",
+    "chromium",
+    "--allowed-origins",
+    "http://127.0.0.1:8765",
+    "--output-dir",
+    "${env:TS_E2E_MCP_OUT}"
+   ],
+   "disabledTools": [
+    "browser_run_code_unsafe",
+    "browser_file_upload",
+    "browser_drop"
+   ],
+   "startupTimeoutSec": 60
+  }
+ }
+}
