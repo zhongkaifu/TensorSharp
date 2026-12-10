@@ -79,6 +79,10 @@ Read from the descriptors and the `IBatchedPagedModel` getters at `bd062ece`.
 | DeepSeek V4.1 | slots | slots | ggml_cuda (routed MoE, experimental) | ggml_cuda, cuda | — | yes |
 | GLM-5.x / 5.3-Flash | slots (native) | slots | yes | ggml_cuda, ggml_vulkan, cuda | — | yes |
 
+DeepSeek V4 support was removed on 2026-12-04, and DeepSeek V4.1 has since moved to the shared
+runtime on every backend, with TP, layer split and hybrid placement; its native engines were
+deleted in stage S11 ([deepseek-unified.md](deepseek-unified.md)).
+
 Media families (DiffusionGemma, Qwen-Image, Wan, LTX 2.5, MiniMax-H3) do not decode
 autoregressively; continuous batching of chat requests does not apply to them.
 
@@ -1117,7 +1121,7 @@ that removal was not re-measured on a GPU.
 | 1 (this change) | Topology, backend providers, contract + enforcement, managed shared runtime, legacy option clean-up | Hunyuan Dense and Mistral 3 text tower move to the shared runtime; all other families declare their real support and gaps |
 | 2 | Native lowering of recipes to one ggml graph per micro-batch; device-resident paged KV; graph reuse | perf parity gate per family before switching |
 | 3 | Port per-op families: Muse-Glimmer, GPT-OSS, Nemotron-H, Gemma 4, Qwen 3.5 (recurrent state as a runtime-owned slot pool) | delete each family's `*TensorParallel*`, `*BatchedForward*`, `*PerSeqCache*` once its recipe passes parity and perf gates. **Status:** Qwen 3.5's recipe is on the runtime (6.4) and serves layer split, hybrid and host experts on cuda / mlx; one device and `--tp` stay on `Qwen35Model` until the runtime matches its fused graphs (Phase 2), so none of its files is deleted yet |
-| 4 | Native executors (Muse Spark, MiniMax-M3, DeepSeek V4/V4.1, GLM, Qwen 3.8 Flash Next) share one scheduler/placement/slot core extracted from them | per-family split plans become role maps |
+| 4 | Native executors (Muse Spark, MiniMax-M3, DeepSeek V4/V4.1, GLM, Qwen 3.8 Flash Next) share one scheduler/placement/slot core extracted from them | per-family split plans become role maps. **Status:** DeepSeek V4.1 moved to the shared runtime instead and its native engines were deleted (stage S11, [deepseek-unified.md](deepseek-unified.md)); DeepSeek V4 support was removed |
 
 A family moves only when its recipe matches the old path's logits on fixtures and real
 checkpoints and is not slower on the backends it already served; the old path is deleted in the
