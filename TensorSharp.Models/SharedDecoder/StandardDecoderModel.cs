@@ -1245,6 +1245,12 @@ namespace TensorSharp.Models
                 return tokens.Length > _maxSequenceStepRows
                     ? InRingSteps(tokens, true, (piece, _) => ForwardDistributedPipeline(piece))
                     : ForwardDistributedPipeline(tokens);
+            // A long plain forward over local whole-layer stages (a prefill the CLI or a library caller hands in one call) runs
+            // as a refill does: its rows but the last pipelined over the stages, which would otherwise take its steps one stage
+            // after another (DeepSeek V4.1 UD-IQ2_XXS over four ggml_cuda A40 stages: a 4,096-token prompt in 5.1 s one stage
+            // after another, against the legacy engine's 4.0 s).
+            if (!_promptScope && tokens.Length > 2 && PipelinesPrompt(tokens.Length - 1))
+                return ForwardRefillCore(tokens);
             bool call = BeginReplayCall(tokens.Length);
             try
             {
