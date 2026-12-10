@@ -306,9 +306,11 @@ public sealed class DeepSeekDirectCudaPathTests(ITestOutputHelper output) : IDis
     }
 
     /// <summary><see cref="ALongDecodeStaysWithTheOtherExecutors"/>'s script (a 600-token prompt, then 1,199 teacher-fed decode
-    /// steps, exact prefill) on <paramref name="backend"/>, with <paramref name="configure"/> applied to the model first.</summary>
+    /// steps, exact prefill) on <paramref name="backend"/>, with <paramref name="configure"/> applied to the model first. With
+    /// <paramref name="promptChunk"/> the prompt is a refill in chunks of that many rows (pipelined over stages), else one forward;
+    /// <paramref name="afterPrompt"/> sees the model after its prompt.</summary>
     private List<float[]> LongDecode(BackendType backend, Action<StandardDecoderModel> configure = null, int? alignment = null, int stages = 1,
-        int prompt = 600, int steps = 1200)
+        int prompt = 600, int steps = 1200, int? promptChunk = null, Action<StandardDecoderModel> afterPrompt = null)
     {
         int[] t = DeepSeekGoldens.Tokens(prompt + steps, 0x51ED270Bu);
         Directory.CreateDirectory(_dir);
@@ -326,7 +328,9 @@ public sealed class DeepSeekDirectCudaPathTests(ITestOutputHelper output) : IDis
         {
             configure?.Invoke((StandardDecoderModel)model);
             model.ResetKVCache();
-            var rows = new List<float[]> { (float[])model.Forward(t[..prompt]).Clone() };
+            if (promptChunk != null) ((StandardDecoderModel)model).PromptChunkTokensForTests = promptChunk;
+            var rows = new List<float[]> { (float[])(promptChunk != null ? model.ForwardRefill(t[..prompt]) : model.Forward(t[..prompt])).Clone() };
+            afterPrompt?.Invoke((StandardDecoderModel)model);
             for (int p = prompt; p < t.Length - 1; p++) rows.Add((float[])model.Forward(new[] { t[p] }).Clone());
             return rows;
         }
@@ -354,11 +358,21 @@ public sealed class DeepSeekDirectCudaPathTests(ITestOutputHelper output) : IDis
     [InlineData(2303, 1792)]
     public void ALongDecodeOverThreeCudaStagesIsOneDevice(int prompt, int steps) => LongDecodeOverStages(3, prompt, steps);
 
+    /// <summary>The prompt's chunk rows in <see cref="LongDecodeOverStages"/>: a long plain forward over local stages pipelines its
+    /// chunks (as a refill does), and DeepSeek V4.1's chunks read the FP4-rounded rows the chunks before them cached, so a prompt
+    /// answers by its chunks. Every placement takes the prompt in the same chunks; one device in one forward would be another
+    /// prompt (relL2 ~2e-2 against the chunked one, the distance one device keeps from the managed executor).</summary>
+    private const int LongDecodePromptChunk = 512;
+
     private void LongDecodeOverStages(int stages, int prompt, int steps)
     {
         using var kv = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
-        List<float[]> one = LongDecode(BackendType.Cuda, prompt: prompt, steps: steps), two = LongDecode(BackendType.Cuda, stages: stages, prompt: prompt, steps: steps);
-        List<float[]> managed = LongDecode(BackendType.Cpu, prompt: prompt, steps: steps);
+        int wavefronts = 0;
+        List<float[]> one = LongDecode(BackendType.Cuda, prompt: prompt, steps: steps, promptChunk: LongDecodePromptChunk),
+            two = LongDecode(BackendType.Cuda, stages: stages, prompt: prompt, steps: steps, promptChunk: LongDecodePromptChunk,
+                afterPrompt: m => wavefronts = m.PipelinedWavefronts);
+        List<float[]> managed = LongDecode(BackendType.Cpu, prompt: prompt, steps: steps, promptChunk: LongDecodePromptChunk);
+        Assert.True(wavefronts > 0, $"the prompt over {stages} stages did not pipeline");
         int first = Enumerable.Range(0, one.Count).FirstOrDefault(i => !one[i].AsSpan().SequenceEqual(two[i]), -1);
         var line = new List<string>();
         for (int from = 0; from < one.Count; from += 256)

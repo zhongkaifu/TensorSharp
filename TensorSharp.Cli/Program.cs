@@ -3613,7 +3613,8 @@ namespace TensorSharp.Cli
                 }
 
                 // Prefill timing - choose path based on chunked flag.
-                // Forward(): single non-chunked pass, used by --benchmark default.
+                // Forward(): one call, used by --benchmark default (over local whole-layer
+                // stages the shared decoder still pipelines it in chunks, as a refill).
                 // ForwardRefill(): the path the server uses for long prompts; engages
                 // the model's internal chunked prefill (with rolling SWA cache, etc.).
                 var prefillSw = Stopwatch.StartNew();
