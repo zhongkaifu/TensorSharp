@@ -449,7 +449,15 @@ namespace TensorSharp.Models
         /// of them on its two busy stages (nsys, four A40s). On direct CUDA a chunk wider than the rings' 512-row step turned the
         /// pipeline off (the stages ran one after another: 472 tok/s on a 4K prompt over four A40s); in 512-row chunks 810, in
         /// 256-row chunks 704 (ForwardRefill, YOCO off).</summary>
-        protected override int PipelinedPromptChunkRows => _backend is BackendType.GgmlCuda or BackendType.Cuda ? 512 : 0;
+        protected override int PipelinedPromptChunkRows(int rows) => _backend switch
+        {
+            BackendType.GgmlCuda => 512,
+            BackendType.Cuda => rows < DirectCudaWidePromptRows ? 256 : 512,
+            _ => 0,
+        };
+
+        /// <summary>Direct CUDA: the pipelined prompt rows from which the chunks are 512 rows (256 below).</summary>
+        internal const int DirectCudaWidePromptRows = 2048;
 
         /// <summary>
         /// On ggml_cuda the route weights' chain goes into the graph before the experts that read the routes: ggml builds a graph

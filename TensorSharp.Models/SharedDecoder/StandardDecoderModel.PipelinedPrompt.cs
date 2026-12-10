@@ -36,8 +36,8 @@ namespace TensorSharp.Models
         /// prompt (no media, no position table, no draft or DFlash ring following it, no step adapter), experts on the host in
         /// one stage at most and on ggml_cuda only (its ranked run of whole-layer stages runs that stage's host-expert pauses on
         /// the stage's own thread while the other devices work: DeepSeek V4.1 over four A40s with <c>--n-cpu-moe 2</c>, a 4K
-        /// prompt in 6.5 s one stage after another against the legacy engine's 5.7 s), and two chunks at least. Direct CUDA's
-        /// stages pipeline too (its tensor executor's runs return with their device work queued).
+        /// prompt in 6.5 s one stage after another and 5.4 s pipelined, against the legacy engine's 5.7 s), and two chunks at
+        /// least. Direct CUDA's stages pipeline too (its tensor executor's runs return with their device work queued).
         /// </summary>
         private bool PipelinesPrompt(int count)
         {
@@ -45,7 +45,8 @@ namespace TensorSharp.Models
             if (LayerSplitGroup?.NodeCount > 1 || HasPendingMedia || _pendingPositionTable != null || _followPlainPrompt) return false;
             if (StepAdapter != null) return false;
             if (AnyExpertLayerOffloaded() && (_backend != BackendType.GgmlCuda || StagesWithOffloadedExperts() > 1)) return false;
-            if (count <= PipelinedChunkTokens || PipelinedChunkTokens > _maxSequenceStepRows) return false;
+            int chunk = PipelinedChunkRows(count);
+            if (count <= chunk || chunk > _maxSequenceStepRows) return false;
             if (GraphExecutor is not { } executor || GraphUnsupportedReason() != null) return false;
             bool ggml = executor is IRankedGraphExecutor && _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan;
             bool cuda = _backend == BackendType.Cuda && executor is TensorGraphExecutor;
@@ -104,7 +105,7 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// A step's plain prompt chunks over local whole-layer stages as one pipeline (<see cref="RunPipelinedChunks"/>'s
-        /// wavefronts): each chunk of at least <see cref="PipelinedChunkTokens"/> rows but its last row, split as a lone request's
+        /// wavefronts): each chunk of at least <see cref="PipelinedChunkRows"/> rows but its last row, split as a lone request's
         /// is (pieces of that many rows from its start, one sequence a piece), the pieces of every such chunk in the step one after
         /// another; then one step of those chunks' last rows beside the step's other rows (decode rows of requests already
         /// answering, prompt chunks shorter than a piece, a prompt a draft layer or DFlash ring follows) for the logits. A pipelined
@@ -125,7 +126,13 @@ namespace TensorSharp.Models
             int n = requestIds.Count;
             if (n == 0 || chunks.Count != n || starts.Length != n || outLogits.Length != n || rowIO != null) return false;
             if (features != null && Array.Exists(features, f => f != null)) return false;
-            int piece = PipelinedChunkTokens, pipelinedRows = 0, prompts = 0;
+            // The pieces those prompts would take together (each chunk of two rows at least, not followed), so the step's pipelined
+            // prompts take PipelinedChunkRows of their rows (RunPipelinedChunks).
+            int candidateRows = 0;
+            for (int i = 0; i < n; i++)
+                if (chunks[i] is { Length: >= 2 } c && _followPromptRequests?.ContainsKey(requestIds[i]) != true)
+                    candidateRows += c.Length - 1;
+            int piece = PipelinedChunkRows(Math.Max(candidateRows, 1)), pipelinedRows = 0, prompts = 0;
             var pipelined = new bool[n];
             for (int i = 0; i < n; i++)
             {
@@ -189,12 +196,14 @@ namespace TensorSharp.Models
         /// <see cref="TryRunPipelinedPrompt"/>'s wavefronts over each prompt's rows [0, Count) at positions from its BaseStart: of
         /// the active fields (Bound null, the one prompt: their rotary delta settled chunk by chunk, BeginRotaryPositions) or of a
         /// request's slot (its own delta), capacity ensured by the caller, which sets the lengths and the device-written flags once
-        /// every wavefront ran. Each prompt is pieces of <see cref="PipelinedChunkTokens"/> rows from its start, the prompts' pieces
+        /// every wavefront ran. Each prompt is pieces of <see cref="PipelinedChunkRows"/> (of all the prompts' rows) rows from its start, the prompts' pieces
         /// one after another a pipeline (a stage takes them in that order, so each prompt's pieces in theirs).
         /// </summary>
         private void RunPipelinedChunks(IReadOnlyList<PipelinedPrompt> prompts)
         {
-            int chunk = PipelinedChunkTokens, stages = _mesh.Stages;
+            int total = 0;
+            foreach (PipelinedPrompt prompt in prompts) total += prompt.Count;
+            int chunk = PipelinedChunkRows(total), stages = _mesh.Stages;
             var pieceOf = new List<(int Prompt, int From)>();
             for (int p = 0; p < prompts.Count; p++)
                 for (int from = 0; from < prompts[p].Count; from += chunk) pieceOf.Add((p, from));
@@ -202,7 +211,7 @@ namespace TensorSharp.Models
             if (!_pipelinedNoted)
             {
                 _pipelinedNoted = true;
-                Console.WriteLine($"  {Config.Architecture}: long prompts pipeline over the {stages} whole-layer stages in {chunk}-row chunks (TS_PIPELINED_CHUNK; TS_PIPELINED_PROMPT=0 runs them one after another).");
+                Console.WriteLine($"  {Config.Architecture}: long prompts pipeline over the {stages} whole-layer stages in chunks ({chunk} rows for this one; TS_PIPELINED_CHUNK sets them; TS_PIPELINED_PROMPT=0 runs them one after another).");
             }
             PrepareHeadLayout();
             MarkDrafterWeights();

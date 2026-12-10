@@ -387,6 +387,26 @@ public sealed class DeepSeekDirectCudaPathTests(ITestOutputHelper output) : IDis
         Assert.True(first < 0, $"{stages} stages part from one device at output {first} (prompt = 0, then decode steps)");
     }
 
+    /// <summary>
+    /// A short plain prompt over direct-CUDA stages pipelines in 256-row chunks, the legacy engine's micro-batches: in the 512-row
+    /// chunks of longer prompts a 512-token prompt was one chunk, its stages one after another (458 tok/s over four A40s
+    /// against the legacy's 598, which overlapped its 256-row micro-batches across the GPUs). The 600-token prompt's 599 rows
+    /// before its last take three chunks over two stages, and it answers as one device taking the same chunks, bit for bit.
+    /// </summary>
+    [MultiCudaFact(2)]
+    public void AShortPromptOverCudaStagesPipelinesInNarrowChunks()
+    {
+        using var kv = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
+        const int prompt = 600, steps = 32;
+        Assert.True(prompt - 1 < DeepSeek4RuntimeModel.DirectCudaWidePromptRows);
+        int wavefronts = 0;
+        List<float[]> two = LongDecode(BackendType.Cuda, stages: 2, prompt: prompt, steps: steps, afterPrompt: m => wavefronts = m.PipelinedWavefronts),
+            one = LongDecode(BackendType.Cuda, prompt: prompt, steps: steps, promptChunk: 256);
+        Assert.Equal(3 + 2 - 1, wavefronts);
+        int first = Enumerable.Range(0, one.Count).FirstOrDefault(i => !one[i].AsSpan().SequenceEqual(two[i]), -1);
+        Assert.True(first < 0, $"two stages part from one device at output {first} (prompt = 0, then decode steps)");
+    }
+
     public static TheoryData<string> LongDecodeSeams => new()
     {
         // The direct-CUDA decode changes first (the real model's drift starts ~256 decode steps in): the decode gather (95a7343e),

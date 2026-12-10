@@ -62,18 +62,21 @@ namespace TensorSharp.Models
 
         private static readonly bool PipelinedChunkChosen = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TS_PIPELINED_CHUNK"));
 
-        /// <summary>The rows of a pipelined prompt's chunks: on direct CUDA its lone prompt step (the activations the device's room
-        /// holds, at most 2,048 rows: its products of prompt rows cost about the same at any rows, so 256-row chunks were slower
-        /// than no pipeline, Qwen3.8-27B UD-IQ3_XXS 17.4 s against 11.5 s), elsewhere <c>TS_PIPELINED_CHUNK</c> (256).</summary>
-        private int PipelinedChunkTokens => PromptChunkTokensForTests
+        /// <summary>The rows of the chunks a pipelined prompt of <paramref name="rows"/> rows takes (all of a step's pipelined
+        /// prompts together): the family's choice (<see cref="PipelinedPromptChunkRows"/>), else on direct CUDA its lone prompt
+        /// step (the activations the device's room holds, at most 2,048 rows: its products of prompt rows cost about the same at
+        /// any rows, so 256-row chunks were slower than no pipeline, Qwen3.8-27B UD-IQ3_XXS 17.4 s against 11.5 s), elsewhere
+        /// <c>TS_PIPELINED_CHUNK</c> (256), which overrides both.</summary>
+        private int PipelinedChunkRows(int rows) => PromptChunkTokensForTests
             ?? (PipelinedChunkChosen ? PipelinedChunkTokensDefault
-                : PipelinedPromptChunkRows > 0 ? PipelinedPromptChunkRows
+                : PipelinedPromptChunkRows(rows) is > 0 and int family ? family
                 : _backend == BackendType.Cuda ? CudaPipelinedChunkRows : PipelinedChunkTokensDefault);
 
-        /// <summary>A family's rows of a pipelined prompt's chunks on its placement (0: the runtime's choice above), measured on
-        /// the device by the family: a mixture of many routed experts reads every expert's weights once a chunk, so wider
-        /// chunks can win where a dense stack's 256 do. <c>TS_PIPELINED_CHUNK</c> still overrides it.</summary>
-        protected virtual int PipelinedPromptChunkRows => 0;
+        /// <summary>A family's rows of the chunks a pipelined prompt of <paramref name="rows"/> rows takes on its placement (0: the
+        /// runtime's choice, <see cref="PipelinedChunkRows"/>), measured on the device by the family: a mixture of many routed
+        /// experts reads every expert's weights once a chunk, so wider chunks can win where a dense stack's 256 do, and a short
+        /// prompt pipelines only in chunks narrower than itself. <c>TS_PIPELINED_CHUNK</c> still overrides it.</summary>
+        protected virtual int PipelinedPromptChunkRows(int rows) => 0;
 
         private readonly int _requestedTensorParallel;
         private readonly int _requestedStages;
@@ -1248,7 +1251,7 @@ namespace TensorSharp.Models
             // A long plain forward over local whole-layer stages (a prefill the CLI or a library caller hands in one call) runs
             // as a refill does: its rows but the last pipelined over the stages, which would otherwise take its steps one stage
             // after another (DeepSeek V4.1 UD-IQ2_XXS over four ggml_cuda A40 stages: a 4,096-token prompt in 5.1 s one stage
-            // after another, against the legacy engine's 4.0 s).
+            // after another and 3.8 s pipelined, against the legacy engine's 4.0 s).
             if (!_promptScope && tokens.Length > 2 && PipelinesPrompt(tokens.Length - 1))
                 return ForwardRefillCore(tokens);
             bool call = BeginReplayCall(tokens.Length);
