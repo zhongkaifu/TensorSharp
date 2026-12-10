@@ -39,7 +39,7 @@ namespace TensorSharp.Models
 
             int stream = embedded;
             for (int c = 1; c < p.Hc; c++)
-                stream = step.Op(GraphOp.Concat, stackalloc[] { stream, embedded }, stackalloc long[] { 0 });
+                stream = step.Op(GraphOp.Concat, [stream, embedded], [0]);
             return stream;
         }
 
@@ -174,6 +174,9 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- the feed-forward
 
+        /// <summary>Raon runs its own feed-forward.</summary>
+        protected override bool SharedMoeEmission => false;
+
         /// <summary>SwiGLU over the fused <c>ffn_up</c> = [gate | up].</summary>
         protected override int EmitFeedForward(GraphStep step, int layer, int x)
         {
@@ -279,7 +282,7 @@ namespace TensorSharp.Models
                 // A verify window leaves the live state and conv window alone: the commit sets them from its buffers.
                 bool keep = step.RecurrentSnapshots && count > 1;
 
-                int convIn = step.Op(GraphOp.Concat, stackalloc[] { window, step.Transpose(qkv) }, stackalloc long[] { 0 });   // [convRows + count, channels]
+                int convIn = step.Op(GraphOp.Concat, [window, step.Transpose(qkv)], [0]);   // [convRows + count, channels]
                 int conv = step.Op(GraphOp.Silu, step.Op(GraphOp.SsmConv, convIn, convW));                               // [channels, count]
                 long token = channels * F, all = channels * count * F;
                 int q4 = step.Cont(step.View4(conv, d, heads, count, 1, d * F, token, all, 0));
@@ -312,7 +315,7 @@ namespace TensorSharp.Models
                 {
                     step.Effect(step.Op(GraphOp.Cpy, step.View2(convIn, convRows, channels, (convRows + count) * F, count * F), window));
                 }
-                int gdn = step.Op(GraphOp.GatedDeltaNet, stackalloc[] { q4, k4, v4, g4, b4, s4 }, stackalloc long[] { keep ? count : 1 });
+                int gdn = step.Op(GraphOp.GatedDeltaNet, [q4, k4, v4, g4, b4, s4], [keep ? count : 1]);
                 if (keep)
                 {
                     // [rows' outputs | state after the last row | state a row before | ...] into the verify buffer, and the
@@ -326,7 +329,7 @@ namespace TensorSharp.Models
                 else
                 {
                     int newState = step.Op(GraphOp.View, stackalloc[] { gdn },
-                        stackalloc long[] { 4, d, d, heads, 1, d * F, (long)d * d * F, stateFloats * F, inner * count * F });
+                        [4, d, d, heads, 1, d * F, (long)d * d * F, stateFloats * F, inner * count * F]);
                     int copy = step.Op(GraphOp.Cpy, newState, s4);
                     if (viaBacking && count == 1)
                         step.Alias(gdn, backing, (state.BackingRows - 1) * state.RowFloats * F, copy);
@@ -338,7 +341,7 @@ namespace TensorSharp.Models
                 int gated = step.Op(GraphOp.Mul, step.RmsNorm(y, ssmNorm, Config.Eps),
                     step.Op(GraphOp.Sigmoid, step.Reshape(gate, d, heads, count)));
                 int part = step.Reshape(gated, inner, count);
-                output = output < 0 ? part : step.Op(GraphOp.Concat, stackalloc[] { output, part }, stackalloc long[] { 1 });
+                output = output < 0 ? part : step.Op(GraphOp.Concat, [output, part], [1]);
             }
             return step.MatMul(LayerName(layer, "attn_output.weight"), output);
         }
@@ -384,15 +387,15 @@ namespace TensorSharp.Models
                 int cap = state.SnapshotCapacity, convRows = state.ConvRows, channels = state.Channels;
                 int verify = Leaf(g, state.Verify, cap * (state.RowFloats + stateFloats));
                 long from = state.RowFloats * rows + (rows - kept) * stateFloats;
-                int source = g.Op(GraphOp.View, stackalloc[] { verify }, stackalloc long[] { 1, stateFloats, 1, 1, 1, stateBytes, 0, 0, from * F });
+                int source = g.Op(GraphOp.View, [verify], [1, stateFloats, 1, 1, 1, stateBytes, 0, 0, from * F]);
                 int target = InPlaceRecurrentState
                     ? g.Op(GraphOp.View, stackalloc[] { Leaf(g, state.Backing, state.StateOffset + stateFloats) },
-                        stackalloc long[] { 1, stateFloats, 1, 1, 1, stateBytes, 0, 0, state.StateOffset * F })
-                    : g.Op(GraphOp.Reshape, stackalloc[] { Leaf(g, state.Ssm, d, d, state.Ssm.Sizes[0]) }, stackalloc long[] { stateFloats });
+                        [1, stateFloats, 1, 1, 1, stateBytes, 0, 0, state.StateOffset * F])
+                    : g.Op(GraphOp.Reshape, [Leaf(g, state.Ssm, d, d, state.Ssm.Sizes[0])], [stateFloats]);
                 g.Effect(g.Op(GraphOp.Cpy, source, target));
                 int history = Leaf(g, state.ConvHistory, convRows + cap, channels);
                 long pitch = convRows + rows;   // the window wrote its conv inputs at its own pitch
-                int window = g.Op(GraphOp.View, stackalloc[] { history }, stackalloc long[] { 2, convRows, channels, 1, 1, pitch * F, 0, 0, kept * F });
+                int window = g.Op(GraphOp.View, [history], [2, convRows, channels, 1, 1, pitch * F, 0, 0, kept * F]);
                 g.Effect(g.Op(GraphOp.Cpy, window, Leaf(g, state.Conv, convRows, channels)));
             }
             return g.ToProgram(replayable: true, reorder: false);

@@ -4,13 +4,13 @@
        WebView behind an in-process loopback HTTP server, with the TensorSharp engine in
        the same process. One project, three heads:
 
-         net10.0-ios                   iPhone and iPad. Statically links TensorSharp's
+         net11.0-ios                   iPhone and iPad. Statically links TensorSharp's
                                        GgmlOps.xcframework, embeds CPython and runs the
                                        model's code inside the app.
-         net10.0-maccatalyst           The Mac desktop app. Ships the desktop
+         net11.0-maccatalyst           The Mac desktop app. Ships the desktop
                                        libGgmlOps.dylib and runs the model's code as real
                                        processes confined by Seatbelt, as the desktop hosts do.
-         net10.0-windows10.0.19041.0   The Windows desktop app, built on Windows. Ships
+         net11.0-windows10.0.19041.0   The Windows desktop app, built on Windows. Ships
                                        GgmlOps.dll.
 
        Build the Apple heads only with the user-local SDK that carries the maui-ios and
@@ -18,8 +18,8 @@
        ../../README.md). -->
 
   <PropertyGroup>
-    <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('windows'))">net10.0-ios;net10.0-maccatalyst</TargetFrameworks>
-    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">net10.0-windows10.0.19041.0</TargetFrameworks>
+    <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('windows'))">net11.0-ios;net11.0-maccatalyst</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">net11.0-windows10.0.19041.0</TargetFrameworks>
     <!-- The inner build's platform (ios, maccatalyst, windows), for the conditions below.
          The SDK sets TargetPlatformIdentifier only after the project body is evaluated. -->
     <TensorAgentPlatform>$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)'))</TensorAgentPlatform>
@@ -79,25 +79,18 @@
          different sets of global properties. -->
     <TensorSharpSkipGgmlNative>true</TensorSharpSkipGgmlNative>
     <TensorSharpSkipMlxNative>true</TensorSharpSkipMlxNative>
-    <!-- TensorSharp.Models builds its net10.0-ios and net10.0-maccatalyst slices only
+    <!-- TensorSharp.Models builds its net11.0-ios and net11.0-maccatalyst slices only
          when asked, because the desktop hosts must not pay for Apple targets they cannot
          use. Those slices are where the AVFoundation/ImageIO media provider lives, which
          is what lets the app decode a HEIC photo straight off the camera. The Windows
-         head uses the net10.0 slice and its desktop media provider. -->
+         head uses the net11.0 slice and its desktop media provider. -->
     <TensorSharpAppleTargets Condition="'$(TensorAgentPlatform)' != 'windows'">true</TensorSharpAppleTargets>
     <TensorSharpNativeSkipProperties>TensorSharpSkipGgmlNative=true;TensorSharpSkipMlxNative=true</TensorSharpNativeSkipProperties>
     <TensorSharpNativeSkipProperties Condition="!$([MSBuild]::IsOSPlatform('windows'))">$(TensorSharpNativeSkipProperties);TensorSharpAppleTargets=true</TensorSharpNativeSkipProperties>
 
-    <!-- LLVM codegen for device Release builds so the AdvSimd/Vector128 paths in
-         TensorSharp.Core get real vector code; ignored for the simulator. The Mac app
-         gets it too: it runs on Mono like the phone (.NET ships no CoreCLR for Mac
-         Catalyst), and the SDK turns LLVM on by default for iOS and tvOS only.
-         MEASURED with the in-process SpeculationBench, Gemma 4 E2B on Metal, M5 Pro,
-         three rotated runs each: steady-state decode 74.7 tok/s against 72.5 without
-         it (the desktop hosts on CoreCLR: 76.8), the first token of a turn 20-30%
-         sooner, and speculative decoding on quoted text 269-302 tok/s against 237-268.
-         The price is a Release build of about three minutes instead of one. -->
-    <MtouchUseLlvm Condition="'$(Configuration)' == 'Release' And ('$(TensorAgentPlatform)' == 'ios' Or '$(TensorAgentPlatform)' == 'maccatalyst')">true</MtouchUseLlvm>
+    <!-- LLVM applies only to Release builds that explicitly select Mono. The
+         .NET 11 CoreCLR default must not set the Mono-only property. -->
+    <MtouchUseLlvm Condition="'$(UseMonoRuntime)' == 'true' And '$(Configuration)' == 'Release' And ('$(TensorAgentPlatform)' == 'ios' Or '$(TensorAgentPlatform)' == 'maccatalyst')">true</MtouchUseLlvm>
 
     <!-- NOT MtouchNoSymbolStrip. The engine is reached by dlsym through
          NativeLibrary.GetMainProgramHandle(), and Release strips the symbols back out
@@ -134,6 +127,22 @@
     <CodesignEntitlements Condition="'$(RuntimeIdentifier)' == 'ios-arm64' AND '$(TensorAgentShareExtension)' == 'true'">Platforms/iOS/Entitlements.Share.plist</CodesignEntitlements>
     <CodesignEntitlements Condition="'$(RuntimeIdentifier)' == 'ios-arm64' AND '$(TensorAgentShareExtension)' != 'true'">Platforms/iOS/Entitlements.plist</CodesignEntitlements>
   </PropertyGroup>
+
+  <!-- The .NET 11 simulator SDK can copy CoreCLR dylibs carrying stale Mach-O
+       signatures even when it signs the outer app. Re-sign only invalid loose
+       dylibs before the SDK seals the local simulator bundle. Device and
+       Mac Catalyst signing use their normal SDK paths. -->
+  <Target Name="TensorAgentSignSimulatorRuntimeLibraries"
+          BeforeTargets="BeforeCodesign"
+          Condition="'$(TensorAgentPlatform)' == 'ios' And '$(SdkIsSimulator)' == 'true'
+                     And '$(UseMonoRuntime)' == 'false' And '$(EnableCodeSigning)' != 'false'
+                     And ('$(CodesignKey)' == '' Or '$(CodesignKey)' == '-')">
+    <ItemGroup>
+      <_TensorAgentSimulatorRuntimeLib Include="$(AppBundleDir)/*.dylib" />
+    </ItemGroup>
+    <Exec Condition="'@(_TensorAgentSimulatorRuntimeLib)' != ''"
+          Command="/usr/bin/codesign --verify --strict &quot;%(_TensorAgentSimulatorRuntimeLib.FullPath)&quot; 2&gt;/dev/null || /usr/bin/codesign --force --sign - --timestamp=none &quot;%(_TensorAgentSimulatorRuntimeLib.FullPath)&quot;" />
+  </Target>
 
   <ItemGroup Condition="'$(TensorAgentShareExtension)' == 'true' And '$(TensorAgentPlatform)' == 'ios'">
     <CustomEntitlements Include="com.apple.security.application-groups"
@@ -344,14 +353,16 @@
              RemoveProperties="TargetFramework;RuntimeIdentifier;SelfContained;TensorSharpAppleTargets" />
   </Target>
 
-  <ItemGroup Condition="'$(TensorAgentPlatform)' == 'maccatalyst'">
-    <!-- Binary distributions retain the engine's license and third-party notices
-         inside the app, including the ZIP/PKG variants without a readme beside it. -->
+  <ItemGroup Condition="'$(TensorAgentPlatform)' == 'ios' Or '$(TensorAgentPlatform)' == 'maccatalyst'">
+    <!-- Apple apps carry these notices as bundle resources, not loose publish content. -->
     <BundleResource Include="../../../LICENSE" Link="licenses/TensorSharp.txt" />
     <BundleResource Include="../../../ExternalProjects/ggml/LICENSE" Link="licenses/ggml.txt"
                     Condition="Exists('../../../ExternalProjects/ggml/LICENSE')" />
     <BundleResource Include="../../../TensorSharp.Chat/Jev/Apache-2.0.txt;../../../TensorSharp.Chat/Jev/NOTICE.md"
                     Link="licenses/Jev/%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TensorAgentPlatform)' == 'maccatalyst'">
     <!-- A dynamic NativeReference: the SDK copies it into Contents/MonoBundle beside the
          managed assemblies, rewrites its install name for that location and signs it
          with the app. -->

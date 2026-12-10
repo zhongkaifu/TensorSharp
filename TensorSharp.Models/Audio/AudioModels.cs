@@ -32,13 +32,13 @@ namespace TensorSharp.Models.Audio
     public sealed class TranscriptionOptions
     {
         /// <summary>ISO 639-1 code ("en", "zh"), or null to detect it from the first 30 seconds.</summary>
-        public string Language { get; set; }
+        public string? Language { get; set; }
 
         /// <summary>Translate to English instead of transcribing in the spoken language.</summary>
         public bool Translate { get; set; }
 
         /// <summary>Text that precedes the audio (spelling of names, style); conditions the first window.</summary>
-        public string Prompt { get; set; }
+        public string? Prompt { get; set; }
 
         /// <summary>Sampling temperature of the first attempt; 0 decodes greedily.</summary>
         public float Temperature { get; set; }
@@ -150,13 +150,13 @@ namespace TensorSharp.Models.Audio
     public sealed class SpeechSynthesisOptions
     {
         /// <summary>A name from <see cref="ISpeechSynthesisModel.Voices"/>, or null for the model's default.</summary>
-        public string Voice { get; set; }
+        public string? Voice { get; set; }
 
         /// <summary>Speaking rate; 1 is the voice's own.</summary>
         public float Speed { get; set; } = 1f;
 
         /// <summary>Language of the text, or null to take the voice's.</summary>
-        public string Language { get; set; }
+        public string? Language { get; set; }
 
         /// <summary>Phonemes to speak instead of the text (the model's phoneme alphabet), for callers
         /// that run their own grapheme-to-phoneme step.</summary>
@@ -198,10 +198,10 @@ namespace TensorSharp.Models.Audio
         public int Bpm { get; set; }
 
         /// <summary>"C major", "A minor", or null to leave it to the model.</summary>
-        public string KeyScale { get; set; }
+        public string? KeyScale { get; set; }
 
         /// <summary>Beats per bar ("4"), or null to leave it to the model.</summary>
-        public string TimeSignature { get; set; }
+        public string? TimeSignature { get; set; }
 
         /// <summary>Language of the lyrics ("en", "zh").</summary>
         public string Language { get; set; } = "en";

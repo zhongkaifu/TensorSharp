@@ -495,7 +495,7 @@ public sealed class SharedRowCheckpointTests : IDisposable
     [InlineData("qwen35", null)]
     [InlineData("qwen35", SpeculatorRegistry.NGram)]
     [InlineData("qwen35-nextn", SpeculatorRegistry.DraftHead)]
-    public Task TheReproducersTurnsTakeTheirEndStatesSlotsOverAndAnswerAsWithCopiedCheckpoints(string family, string speculator)
+    public Task TheReproducersTurnsTakeTheirEndStatesSlotsOverAndAnswerAsWithCopiedCheckpoints(string family, string? speculator)
         => Reproducer(family, speculator, BackendType.Cpu);
 
     internal async Task Reproducer(string family, string speculator, BackendType backend)
@@ -654,7 +654,7 @@ public sealed class SharedRowCheckpointTests : IDisposable
     [InlineData("qwen35", null)]
     [InlineData("qwen35", SpeculatorRegistry.NGram)]
     [InlineData("qwen35-nextn", SpeculatorRegistry.DraftHead)]
-    public Task OnDirectCuda_TheReproducersTurnsTakeTheirEndStatesSlotsOverAndAnswerAsWithCopiedCheckpoints(string family, string speculator)
+    public Task OnDirectCuda_TheReproducersTurnsTakeTheirEndStatesSlotsOverAndAnswerAsWithCopiedCheckpoints(string family, string? speculator)
         => Reproducer(family, speculator, BackendType.Cuda);
 
     private static async Task<int[]> Serve(InferenceEngine engine, SequenceState sequence)

@@ -90,11 +90,12 @@ public class ResponsesApiTests
     }
 
     [Fact]
-    public void ParseResponsesInput_IgnoresNonMessageItemTypes()
+    public void ParseResponsesInput_IgnoresItemTypesItCannotRead()
     {
         const string body = """
         [
-          {"type": "function_call_output", "call_id": "call_1", "output": "42"},
+          {"type": "item_reference", "id": "msg_1"},
+          {"type": "web_search_call", "id": "ws_1", "status": "completed"},
           {"role": "user", "content": "hi"}
         ]
         """;
@@ -103,6 +104,79 @@ public class ResponsesApiTests
 
         var msg = Assert.Single(messages);
         Assert.Equal("user", msg.Role);
+    }
+
+    /// <summary>
+    /// A stateless client runs a tool loop on /v1/responses by sending the response's
+    /// function_call items back with a function_call_output per call (previous_response_id
+    /// is refused here). Both were dropped, so the model never saw its call or the result,
+    /// and called the tool again.
+    /// </summary>
+    [Fact]
+    public void ParseResponsesInput_FunctionCallItemsAndTheirOutputsReachTheModel()
+    {
+        const string body = """
+        [
+          {"type": "message", "role": "user", "content": "Weather in Paris and Rome?"},
+          {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Look both up."}]},
+          {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]},
+          {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"Paris\"}"},
+          {"type": "function_call", "id": "fc_2", "call_id": "call_2", "name": "get_weather", "arguments": "{\"city\":\"Rome\"}"},
+          {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"},
+          {"type": "function_call_output", "call_id": "call_2", "output": [{"type": "input_text", "text": "Rain"}]},
+          {"type": "function_call", "call_id": "call_3", "name": "get_time", "arguments": ""}
+        ]
+        """;
+        using var doc = JsonDocument.Parse(body);
+        var messages = ChatMessageParser.ParseResponsesInput(doc.RootElement, null, new UploadStoragePolicy(Path.GetTempPath()));
+
+        Assert.Equal(new[] { "user", "assistant", "tool", "tool", "assistant" }, messages.Select(m => m.Role));
+        var turn = messages[1];
+        Assert.Equal("Checking.", turn.Content);
+        Assert.Equal("Look both up.", turn.Thinking);
+        Assert.Equal(new[] { "call_1", "call_2" }, turn.ToolCalls!.Select(c => c.Id));
+        Assert.Equal(new[] { 0, 1 }, turn.ToolCalls!.Select(c => c.Index));
+        Assert.Equal("Paris", turn.ToolCalls![0].Arguments["city"]?.ToString());
+        Assert.Equal(("call_1", "Sunny"), (messages[2].ToolCallId, messages[2].Content));
+        Assert.Equal(("call_2", "Rain"), (messages[3].ToolCallId, messages[3].Content));
+        // A call after a tool result starts the next assistant turn; empty arguments are {}.
+        var call = Assert.Single(messages[4].ToolCalls!);
+        Assert.Equal("get_time", call.Name);
+        Assert.Empty(call.Arguments);
+    }
+
+    [Theory]
+    [InlineData("""[{"type": "function_call", "call_id": "c", "arguments": "{}"}]""", "name")]
+    [InlineData("""[{"type": "function_call", "call_id": "c", "name": "f", "arguments": "[1]"}]""", "JSON object")]
+    [InlineData("""[{"type": "function_call", "call_id": "c", "name": "f", "arguments": "{oops"}]""", "JSON object")]
+    [InlineData("""[{"type": "function_call_output", "output": "x"}]""", "call_id")]
+    public void ParseResponsesInput_MalformedFunctionItemsAreClientErrors(string body, string mentions)
+    {
+        using var doc = JsonDocument.Parse(body);
+        var ex = Assert.Throws<JsonException>(() =>
+            ChatMessageParser.ParseResponsesInput(doc.RootElement, null, new UploadStoragePolicy(Path.GetTempPath())));
+        Assert.Contains(mentions, ex.Message);
+    }
+
+    /// <summary>Image data that is not base64 is the caller's error: a JsonException is a
+    /// 400 on every route, where the FormatException it used to raise answered 500.</summary>
+    [Fact]
+    public void InvalidBase64Images_AreClientErrorsOnEveryParser()
+    {
+        var uploads = new UploadStoragePolicy(Path.GetTempPath());
+        using var chat = JsonDocument.Parse("""
+            [{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,@@@"}}]}]
+            """);
+        using var responses = JsonDocument.Parse("""
+            [{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,@@@"}]}]
+            """);
+        using var ollama = JsonDocument.Parse("""[{"role":"user","content":"hi","images":["@@@"]}]""");
+        using var generate = JsonDocument.Parse("""{"images":["@@@"]}""");
+
+        Assert.Throws<JsonException>(() => ChatMessageParser.ParseOpenAI(chat.RootElement, uploads));
+        Assert.Throws<JsonException>(() => ChatMessageParser.ParseResponsesInput(responses.RootElement, null, uploads));
+        Assert.Throws<JsonException>(() => ChatMessageParser.ParseOllama(ollama.RootElement, uploads));
+        Assert.Throws<JsonException>(() => ChatMessageParser.DecodeBase64Images(generate.RootElement, uploads));
     }
 
     // ---- ToolFunctionParser.ParseOpenAIResponses ----------------------------

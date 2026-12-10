@@ -108,7 +108,7 @@
   <p><strong>GLM-5.3-Flash on direct CUDA.</strong> The <code>cuda</code> engine has its own <code>Glm5NextCudaEngine</code>. Its synthetic four-layer fixture compares a 40-token prefill and six forced decode rows against <code>ggml_cuda</code>, requiring equal argmax and relative L2 error at most 2e-2; separate fixtures cover split placement, slots, capture and rollback. These contracts do not establish full-checkpoint quality or throughput, and this documentation refresh did not run GPU tests. <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/glm.md">Model card →</a></p>
 
   <h2 id="native-build">Building the native libraries</h2>
-  <p>First install and verify the <a href="getting-started.html#install-dotnet">.NET 10 SDK for your platform</a>. The native GGML library is built automatically on the first <code>dotnet build</code>. To build it manually or with CUDA:</p>
+  <p>First install and verify the <a href="getting-started.html#install-dotnet">.NET 11 SDK for your platform</a>. The native GGML library is built automatically on the first <code>dotnet build</code>. To build it manually or with CUDA:</p>
   <pre data-lang="bash"><code>cd TensorSharp.GGML.Native
 
 # macOS (Metal)
@@ -151,7 +151,7 @@ bash build-linux.sh --cuda --cuda-arch='86-real;89-real'</code></pre>
   </table>
   </div>
   <p class="page-foot-note">Each release contains both a CLI and a Server file for every suffix above. The <code>-cuda</code> archives need a Turing or newer NVIDIA GPU (compute capability 7.5+) and a CUDA 13 driver (R580 or newer); releases up to v2026.10.23 bundled a CUDA 12 runtime and are no longer supported. The macOS archives require Apple Silicon. Source builds remain available. <a href="tensoragent.html#downloads">TensorAgent Desktop has separate DMG/PKG/ZIP and MSI/ZIP packages</a>; these CLI/server archives do not install the app.</p>
-  <p class="page-foot-note">The GB10 archives are built by <code>eng/Dockerfile.gb10</code> on a hosted Linux ARM64 runner with no GPU: CUDA 13.0.2, .NET SDK 10.0.401 and an unmodified, pinned ggml revision. The release job checks dependency loading and startup in a clean Ubuntu 24.04 image, not model inference, and publishes <code>SHA256SUMS</code> plus a validation record beside the two archives. The recorded GB10 hardware smoke test predates the upstream ggml reintegration and does not certify the current code. Older releases may not contain these archives; check the assets of the specific release. Building the image locally is covered in the repository's <code>DEVELOPMENT.md</code>.</p>
+  <p class="page-foot-note">The GB10 archives are built by <code>eng/Dockerfile.gb10</code> on a hosted Linux ARM64 runner with no GPU: CUDA 13.4.3, .NET SDK 11.0.101 and an unmodified, pinned ggml revision. The release job checks dependency loading and startup in a clean Ubuntu 24.04 image, not model inference, and publishes <code>SHA256SUMS</code> plus a validation record beside the two archives. The recorded GB10 hardware smoke test predates the upstream ggml reintegration and does not certify the current code. Older releases may not contain these archives; check the assets of the specific release. Building the image locally is covered in the repository's <code>DEVELOPMENT.md</code>.</p>
 
   <div class="content-footer">
     <a href="getting-started.html">← Getting Started</a>

@@ -8,6 +8,8 @@
 // The shared GraphEmitter that the decoder runtime's GraphStep and the diffusion runtime emit programs through: it
 // records exactly what a GraphProgramBuilder records (no hidden nodes, the same signature), keeps its plain inputs'
 // bindings in order, and its programs run on the tensor executor and on the lane's GGML backend.
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using TensorSharp;
 using TensorSharp.Cpu;
 using TensorSharp.GGML;
@@ -161,6 +163,43 @@ public sealed class GraphEmitterTests
 
     [GgmlFact(BackendType.GgmlMetal)]
     public void AnEmittedProgramRunsOnGgmlMetal() => RunOnGgml(GgmlBackendType.Metal);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void PackedIq4NlInputReplaysExactlyOnMetal() => CheckPackedIq4NlInput(GgmlBackendType.Metal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PackedIq4NlInputReplaysExactlyOnCuda() => CheckPackedIq4NlInput(GgmlBackendType.Cuda);
+
+    private static void CheckPackedIq4NlInput(GgmlBackendType backend)
+    {
+        const int width = 2048, rows = 37, blockValues = 32, blockBytes = 18;
+        const int format = (int)GgmlTensorType.IQ4_NL;
+        var allocator = new GgmlAllocator(new GgmlContext([0], backend), 0);
+        IGraphExecutor executor = GraphExecutors.For(allocator);
+        Assert.True(executor.Capabilities.DeviceIq4NlLookup);
+        var packed = new byte[width * rows / blockValues * blockBytes];
+        int[] indices = Enumerable.Range(0, rows).Reverse().Append(rows / 2).ToArray();
+        using var emitter = new GraphEmitter(executor);
+        int input = emitter.InputQuantizedRows(packed, format, width, rows);
+        int selected = emitter.Op(GraphOp.GetRows, input, emitter.InputI32(indices, indices.Length));
+        int output = emitter.Output(selected, width * indices.Length);
+        using IGraphPlan plan = emitter.Compile(replayable: true);
+
+        ushort[] scales = [0x0000, 0x0001, 0x03ff, 0x0abc, 0x3cc0, 0x7bff, 0x8000, 0x8001, 0xb355];
+        var expectedTable = new float[width * rows];
+        var expected = new float[width * indices.Length];
+        for (int run = 0; run < 2; run++)
+        {
+            new Random(301 + run).NextBytes(packed);
+            for (int i = 0; i < packed.Length / blockBytes; i++)
+                BinaryPrimitives.WriteUInt16LittleEndian(packed.AsSpan(i * blockBytes), scales[(i + run) % scales.Length]);
+            GgmlGgufTensorDequant.DequantizeToFloat32(format, packed, 0, expectedTable, 0, expectedTable.Length);
+            for (int i = 0; i < indices.Length; i++)
+                expectedTable.AsSpan(indices[i] * width, width).CopyTo(expected.AsSpan(i * width, width));
+            Assert.True(emitter.Run(plan), plan.LastError);
+            Assert.True(MemoryMarshal.AsBytes(expected.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(plan.Outputs[output].AsSpan())));
+        }
+    }
 
     private static void RunOnGgml(GgmlBackendType backend)
     {

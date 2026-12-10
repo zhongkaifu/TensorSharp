@@ -93,7 +93,7 @@ class AbbaTests(unittest.TestCase):
         dotnet.write_text(f'#!/bin/sh\ncase "$(cat "$(dirname "$1")/{native_name}")" in right) exit 17;; *) exit 42;; esac\n')
         dotnet.chmod(0o755)
         managed = self.directory / "managed"
-        managed_bin = managed / "benchmarks/AgentTurnBench/bin/Release/net10.0"
+        managed_bin = managed / "benchmarks/AgentTurnBench/bin/Release/net11.0"
         managed_bin.mkdir(parents=True)
         (managed_bin / "AgentTurnBench.dll").write_text("fake assembly")
         (managed_bin / native_name).write_text("wrong")

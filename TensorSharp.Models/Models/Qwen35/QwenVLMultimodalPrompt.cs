@@ -87,6 +87,7 @@ namespace TensorSharp.Models
             var processor = new Qwen35ImageProcessor(encoder.PatchSize, encoder.SpatialMergeSize);
             var cachedEmbeddings = new List<IMediaEmbedding>();
             var spans = new List<QwenVLVisionSpan>();
+            encoder.BeginMediaPreparation();
             try
             {
                 foreach (var (message, items) in layouts)
@@ -119,9 +120,7 @@ namespace TensorSharp.Models
             }
             finally
             {
-                // Beside a language model that serves experts from the host, the tower's device copies go once the request's
-                // media are encoded (Qwen35VisionEncoder.WarmUp says why).
-                encoder.ReleaseDeviceCopiesWhenHostServesExperts();
+                encoder.EndMediaPreparation();
             }
 
             var padIds = new HashSet<int> { imagePadId };
@@ -254,6 +253,7 @@ namespace TensorSharp.Models
             return context.GetOrCreateEmbedding(MediaCacheKind.Image, imagePath, fullPath =>
             {
                 var (pixels, resizedHeight, resizedWidth) = processor.ProcessImage(fullPath);
+                encoder.MakeRoomForUncachedMedia();
                 Tensor embeddings = encoder.Encode(pixels, resizedHeight, resizedWidth);
                 int mergedH = resizedHeight / processor.PatchSize / processor.MergeSize;
                 int mergedW = resizedWidth / processor.PatchSize / processor.MergeSize;
@@ -310,6 +310,7 @@ namespace TensorSharp.Models
                     firstFrames.Add(pixels[slots[pairs[miss].FirstPath]]);
                     secondFrames.Add(pixels[slots[pairs[miss].SecondPath]]);
                 }
+                encoder.MakeRoomForUncachedMedia();
                 Tensor[] embeddings = encoder.EncodeVideoPairs(firstFrames, secondFrames, resizedHeight, resizedWidth);
                 int mergedH = resizedHeight / processor.PatchSize / processor.MergeSize;
                 int mergedW = resizedWidth / processor.PatchSize / processor.MergeSize;

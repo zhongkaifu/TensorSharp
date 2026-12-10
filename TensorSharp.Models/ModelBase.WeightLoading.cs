@@ -727,10 +727,13 @@ namespace TensorSharp.Models
                 }
             }
 
+            var repackedStacks = new HashSet<StackedExpertWeights>();
             foreach (var (stacked, members) in expertStacks)
             {
                 MlxQuantizedOps.PreloadQuantizedWeight(mlxAllocator, stacked.CacheKey, stacked.Data, stacked.GgmlType,
                     stacked.PerExpertNe0, stacked.PerExpertNe1 * stacked.NumExperts, stacked.TotalRawBytes);
+                if (MlxQuantizedOps.PreloadDuplicatesHostMemory(stacked.GgmlType, stacked.TotalRawBytes))
+                    repackedStacks.Add(stacked);
                 preloadedBytes += stacked.TotalRawBytes;
                 preloadedCount++;
                 foreach (QuantizedWeight member in members)
@@ -788,24 +791,23 @@ namespace TensorSharp.Models
                 // into device buffers had their pages released above, and locking
                 // the whole file would fault them back in and wire them twice.
                 var retained = new List<(IntPtr, long)>();
-                foreach (QuantizedWeight weight in _quantWeights.Values)
+                foreach (var (name, weight) in _quantWeights)
                 {
-                    if (weight.HasExternalHostView)
+                    if (weight.HasExternalHostView && !IsHostOnlyWeight(name))
                         retained.Add((weight.Data, weight.RawBytes));
                 }
                 foreach (StackedExpertWeights stacked in _stackedExpertWeights.Values)
                 {
-                    if (stacked.IsExternalView)
+                    if (stacked.IsExternalView && !repackedStacks.Contains(stacked))
                         retained.Add((stacked.Data, stacked.TotalRawBytes));
                 }
-                bool locked = _gguf.TryLockRanges(retained);
-                if (locked)
+                if (retained.Count > 0 && _gguf.TryLockRanges(retained))
                 {
                     Console.WriteLine(
                         $"  GGUF mmap pinned via mlock: {_gguf.LockedRangeBytes / 1024 / 1024} MB still read from the file " +
                         "(set TS_MLX_MLOCK_GGUF=0 to disable).");
                 }
-                else
+                else if (retained.Count > 0)
                 {
                     Console.WriteLine(
                         $"  GGUF mlock failed (errno={_gguf.LastLockError}); inference may swap under memory pressure. " +
@@ -1150,7 +1152,10 @@ namespace TensorSharp.Models
         /// them on first use.
         /// </summary>
         protected virtual bool ShouldPreloadMlxQuantWeightToDevice(string weightName, QuantizedWeight weight)
-            => true;
+            => !IsHostOnlyWeight(weightName);
+
+        /// <summary>A weight the host reads on demand without binding it to an accelerator.</summary>
+        protected virtual bool IsHostOnlyWeight(string name) => false;
 
         /// <summary>Whether this model's MLX execution runs routed experts in MLX's own quantized layouts from one device copy
         /// of each stack (the shared runtime's tensor executor: gathered decode products, a prompt's per-expert slices), so the
@@ -1359,9 +1364,9 @@ namespace TensorSharp.Models
             if (_backend != BackendType.Mlx)
                 return false;
 
-            foreach (QuantizedWeight weight in _quantWeights.Values)
+            foreach (var (name, weight) in _quantWeights)
             {
-                if (!MlxQuantizedOps.CanPreloadQuantizedType(weight.GgmlType))
+                if (!IsHostOnlyWeight(name) && !MlxQuantizedOps.CanPreloadQuantizedType(weight.GgmlType))
                     return true;
             }
 
@@ -1374,9 +1379,9 @@ namespace TensorSharp.Models
                 return 0;
 
             long bytes = 0;
-            foreach (QuantizedWeight weight in _quantWeights.Values)
+            foreach (var (name, weight) in _quantWeights)
             {
-                if (!MlxQuantizedOps.CanPreloadQuantizedType(weight.GgmlType))
+                if (!IsHostOnlyWeight(name) && !MlxQuantizedOps.CanPreloadQuantizedType(weight.GgmlType))
                     bytes += weight.RawBytes;
             }
 
@@ -1389,9 +1394,9 @@ namespace TensorSharp.Models
                 return 0;
 
             long bytes = 0;
-            foreach (QuantizedWeight weight in _quantWeights.Values)
+            foreach (var (name, weight) in _quantWeights)
             {
-                if (MlxQuantizedOps.CanPreloadQuantizedType(weight.GgmlType))
+                if (ShouldPreloadMlxQuantWeightToDevice(name, weight) && MlxQuantizedOps.CanPreloadQuantizedType(weight.GgmlType))
                     bytes += weight.RawBytes;
             }
 

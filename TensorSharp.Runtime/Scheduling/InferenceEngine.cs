@@ -107,7 +107,14 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 TelemetryArchitecture = string.IsNullOrEmpty(architecture) ? "unknown" : architecture,
             };
-            AttachSoloPrefillPolicy(model, cfg, _scheduler, _logger);
+            int canonicalPrefill = (model as IBatchedSpeculativeTarget)?.CanonicalGreedyPrefillChunk ?? 0;
+            if (canonicalPrefill > 0)
+            {
+                _scheduler.SetCanonicalPrefillChunk(canonicalPrefill);
+                _logger.LogInformation("Canonical prefill uses isolated chunks of up to {Tokens} tokens beside one-row greedy verification", _scheduler.CanonicalPrefillChunk);
+            }
+            else
+                AttachSoloPrefillPolicy(model, cfg, _scheduler, _logger);
             _executor = new BatchExecutor(model, _pool, _scheduler, logger);
             if (cfg.ExecutionOptions is { } explicitOptions)
                 _executor.OptionsSource = ExecutionOptionsSource.Fixed(explicitOptions);

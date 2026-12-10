@@ -134,7 +134,7 @@ namespace TensorSharp.Models.QwenImage
         /// 1-based and <c>preview</c> is a decoded RGB snapshot of the current (partially denoised)
         /// latent on throttled steps, or <c>null</c> on the steps in between (a progress-only tick).
         /// </summary>
-        public Action<int, int, RgbImage> OnStep { get; set; }
+        public Action<int, int, RgbImage?> OnStep { get; set; }
 
         /// <summary>
         /// How many decoded image previews to emit across the denoise loop (0 = progress ticks only,

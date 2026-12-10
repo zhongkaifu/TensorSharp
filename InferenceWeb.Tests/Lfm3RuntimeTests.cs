@@ -395,6 +395,8 @@ public sealed partial class Lfm3RuntimeTests : IDisposable
         List<float[]> Run(bool prune, out int prunedSteps)
         {
             using var model = Create(path, backend: backend);
+            Assert.True(model.SupportsUnifiedRowIO);
+            Assert.False(model.SupportsUnifiedPrefillWithoutLogits);
             model.LastLayerPruningDisabledForTests = !prune;
             var rows = new List<float[]>();
             foreach (int[] prompt in prompts)

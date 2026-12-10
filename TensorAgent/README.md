@@ -54,7 +54,7 @@ Knowledge, response steering, LTX 2.5 and native skill discovery describe curren
 source after the `v2026.10.10` tag; use a source build or a package that contains
 those changes.
 
-**Model and validation scope.** The 41 catalog entries start at the 12 GB system
+**Model and validation scope.** The catalog starts at the 12 GB system
 RAM tier, with larger models requiring higher tiers. Qwen3.8 Flash Next has an
 experimental UD-IQ1_M entry from 32 GB and a UD-Q2_K_XL entry from 48 GB,
 both with SSD-backed weights and optional vision and draft companions. LTX 2.5
@@ -91,14 +91,11 @@ followed by the release version and platform:
 
 Desktop packages carry their .NET runtime and native engine. Windows WebView2 is
 a separate prerequisite; Python/Node are optional system tools for skills, rather
-than bundled desktop interpreters. Earlier Mac packages used ad hoc signing without
-Apple notarization, which can produce the “Apple could not verify TensorAgent is free
-of malware” launch warning. The updated Mac release pipeline requires Developer ID
-signing and notarization; a corrected download still needs a successful release run
-with the maintainer's Apple credentials. Existing downloads remain unchanged.
-Windows installers are unsigned. See the [installation guide](../docs/tensoragent_desktop.md#2-install-and-open)
-for verification and the per-app macOS opening procedure. Old release pages may
-contain only CLI/server archives; workflow changes do not add Desktop files to past releases.
+than bundled desktop interpreters. The [v2026.12.07 Mac DMG](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/tensoragent-desktop-2026.12.07-osx-arm64.dmg) is Developer ID signed, Apple-notarized and
+stapled; older builds may be ad hoc signed and are covered in the [installation
+guide](../docs/tensoragent_desktop.md#2-install-and-open). Windows installers
+remain unsigned. Stable packages include the .NET 10 runtime; the .NET 11
+source migration is not in this release.
 
 After opening the app, choose **☰ → Models → Download → Use**, wait for loading,
 and type your first message. Model weights are separate downloads, and catalog
@@ -113,8 +110,8 @@ default. Packaging accepts three-part numeric versions such as `2.8.6` or
 `2026.10.03`, with optional prerelease/build labels, validated by
 [the version resolver](../eng/resolve-release-version.py). Calendar tags map to
 Windows Installer's limits (`2026.10.03` becomes MSI version `26.10.3`); the complete
-release version remains in asset names. The workflow pins .NET SDK 10.0.302,
-workload set 10.0.303.1 and Xcode 26.6 for its hosted Mac build, installs both Apple
+release version remains in asset names. The workflow pins .NET SDK 11.0.101,
+workload set 11.0.101.1 and Xcode 27.2 for its hosted Mac build, installs both Apple
 MAUI workloads for restore, and builds the native macOS engine with a 14.0
 deployment floor. Local builds still need Apple workloads made for their installed
 Xcode, or for an earlier minor release of the same major, which builds with a warning
@@ -158,7 +155,7 @@ number with the values for your release:
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export TENSORAGENT_APPLICATION_IDENTITY="Developer ID Application: Your Name (TEAMID)"
 dotnet publish TensorAgent/src/TensorAgent.Maui/TensorAgent.Maui.csproj \
-  -c Release -f net10.0-maccatalyst -r maccatalyst-arm64 --self-contained true \
+  -c Release -f net11.0-maccatalyst -r maccatalyst-arm64 --self-contained true \
   -p:Version=2.8.6 -p:ApplicationDisplayVersion=2.8.6 -p:ApplicationVersion=1 \
   -p:TensorSharpAppleTargets=true -p:CreatePackage=false \
   -p:UseHardenedRuntime=true \
@@ -172,7 +169,7 @@ xcrun notarytool store-credentials TensorAgent \
 export TENSORAGENT_INSTALLER_IDENTITY="Developer ID Installer: Your Name (TEAMID)"
 export TENSORAGENT_NOTARY_PROFILE=TensorAgent
 bash eng/package-tensoragent-macos.sh \
-  TensorAgent/src/TensorAgent.Maui/bin/Release/net10.0-maccatalyst/maccatalyst-arm64/TensorAgent.app \
+  TensorAgent/src/TensorAgent.Maui/bin/Release/net11.0-maccatalyst/maccatalyst-arm64/TensorAgent.app \
   2.8.6 artifacts
 ```
 
@@ -338,6 +335,7 @@ See [The desktop's larger models](#the-desktops-larger-models) for the historica
 | LFM3-Omni 2B (Q4_K_M), experimental | text, image, video, audio in (no spoken replies yet) | download: 1,099,630,080-byte main GGUF + 506,842,528-byte projector (the files of [`lfm3-omni-2b.json`](../config/lfm3-omni-2b.json)) | 12 GB | `LiquidAI/LFM3-Omni-2B-GGUF` |
 | Qwen3.8 27B (UD-IQ3_XXS) | text; image and video with optional projector | download: 10,934,860,704-byte main GGUF; 931,146,432-byte BF16 projector and 1,143,006,816-byte DFlash2 Q4_K_M drafter optional (the files of [`qwen3.8-27b-metal-dflash2.json`](../config/qwen3.8-27b-metal-dflash2.json)) | 32 GB | `unsloth/Qwen3.8-27B-GGUF` + `z-lab/Qwen3.8-27B-DFlash2-GGUF` |
 | Muse-Glimmer 30B (UD-Q4_K_XL) | text; image with optional projector | download: 15,878,222,368-byte main GGUF; 2,051,685,088-byte projector optional | 32 GB | `unsloth/Muse-Glimmer-30B-GGUF` |
+| Qwen4 35B-A3B (UD-Q4_K_XL) | text; image with optional projector | download: two shards of 24,719,106,144 and 11,520,258,240 bytes (36.24 GB; the second is the n-gram table, read from SSD on demand); 899,283,200-byte projector optional (the files of [`qwen4-35b-a3b.json`](../config/qwen4-35b-a3b.json)) | 48 GB | `unsloth/Qwen4-35B-A3B-GGUF` |
 | Qwen3.8 Flash Next (UD-Q2_K_XL) | text; images/video with optional projector | download: three shards of 10,946,624, 49,979,779,296 and 28,878,402,944 bytes (78.9 GB); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 48 GB | `unsloth/Qwen3.8-Flash-Next-GGUF` |
 | Qwen3.8 Flash Next (UD-IQ1_M) | text; images/video with optional projector | download: three shards of 10,946,624, 49,988,981,792 and 24,538,827,360 bytes (74.54 GB total); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 32 GB, experimental | `unsloth/Qwen3.8-Flash-Next-GGUF` |
 | Qwen-Image 2.1 (Q4_K_M) | text or a photo in, a picture out | download: 4,189,343,904-byte DiT + 5,027,784,800-byte Qwen3-VL-8B text encoder + 675,509,688-byte VAE + 1,159,029,824-byte vision projector | 24 GB | `Abiray/Qwen-Image-2.1-GGUF` + `Qwen/Qwen3-VL-8B-Instruct-GGUF` + `Comfy-Org/Qwen-Image-2.1` |
@@ -368,12 +366,23 @@ Embedding encoders are served through TensorSharp’s embedding API/configs, not
 as conversation models in TensorAgent. The catalog chooses representative quantizations
 for the supported model families, rather than listing every publisher’s quantization.
 
-Each chat entry also carries the context window the app loads it with (8,192 tokens for
-Gemma 4 E2B and E4B on a phone; other entries carry their own limits). On a Mac or PC an
-entry below 32,768 tokens gets the largest window up to 32,768 that its memory tier
-affords, from its stated K/V bytes per token (`CatalogModel.DesktopContextLength`):
-32,768 for E2B, 16,384 for E4B, and at least 16,384 for every chat entry, which leaves room
-beside the ~7.2k-token prompt the app shares across conversations. It also carries a K/V cache
+Each chat entry separates the **model context** (combined input and output limit)
+from the **device default** used when TensorAgent loads it. The Models page labels
+both; the catalog API exposes `modelContextLength` and `defaultContextLength` (the
+legacy `contextLength` still means the load default). Decoders with growable caches
+default to the checkpoint's window: **1,048,576** tokens for Qwen4-35B-A3B,
+**262,144** for Qwen3.8 Flash Next, and **131,072** for Gemma 4 E2B/E4B. These
+limits are not eager allocations: a large-window load starts with at most **2,048**
+KV cells and grows on demand. GLM and DeepSeek native executors still size resident
+storage from the requested context; TensorAgent retains device limits for those
+executors instead of attempting to reserve their full window on a smaller system.
+
+On macOS an advanced override is `contextLength` in
+`~/Library/Application Support/TensorAgent/settings.json` (0 = use the default;
+restart the app after editing). It cannot exceed the verified model window.
+**Reply output limit** only sets how many new tokens may be generated. Even with a
+full logical window, very long requests need enough runtime memory and longer
+prefill; the default is not a full-window benchmark. Each entry also carries a K/V cache
 precision that the "KV cache precision" setting overrides, and its model card's
 sampling values (for Bonsai 2 27B, the publisher's thinking-mode recommendation:
 temperature 1.0, top-k 20, top-p 0.95, min-p 0.05; for Qwen3.8 Flash Next, the
@@ -381,8 +390,9 @@ temperature 1.0, top-k 20, top-p 0.95, min-p 0.05; for Qwen3.8 Flash Next, the
 min-p 0). The Bonsai 2 card is marked Experimental: Bonsai2 has not been validated on
 iOS. Both Qwen3.8 Flash Next entries are Experimental and read most of their weights
 from SSD: how fast they answer depends on the available page cache and the SSD. Both
-support thinking, load a 32,768-token context with FP16 K/V, and use `LeanCaches` to
-limit the app's cache budget. Their license is
+support thinking, load a 262,144-token logical context by default, and use
+`LeanCaches` to limit the app's initial allocation. The catalog suggests FP16 K/V
+when the user has not chosen another precision. Their license is
 [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE).
 The `qwen3.8-flash-next-iq1m` entry was validated through TensorAgent's catalog load
 path (`AgentAppHost.UseModel`) and Web UI HTTP/SSE on Windows with an RTX 3080 Laptop
@@ -410,7 +420,7 @@ The list includes every entry, but only one that fits the device's memory tier
 can be loaded: an entry that needs more is shown greyed, marked "Too big" with both
 numbers, rather than hidden. Bonsai 2 27B needs the 16 GB tier, Qwen-Image 2.1 and its
 4-bit Turbo the 24 GB tier, Qwen3.8 27B, Muse-Glimmer 30B, the 8-bit Turbo, MiniMax-H3, the 4-bit
-MiniMax-H3-Image and Qwen3.8 Flash Next UD-IQ1_M the 32 GB tier, and Flash Next UD-Q2_K_XL and the
+MiniMax-H3-Image and Qwen3.8 Flash Next UD-IQ1_M the 32 GB tier, and Qwen4 35B-A3B, Flash Next UD-Q2_K_XL and the
 8-bit MiniMax-H3-Image the 48 GB tier. Larger entries
 use workstation tiers up to 512 GB; the card shows the requirement. Eligibility uses system RAM on both Mac and Windows;
 it does not certify every backend or device at that tier. For an installed model
@@ -1039,6 +1049,8 @@ limits, OCR and embedding setup, API scope, reproducible probes and validation c
 
 ## Build and run
 
+Use the .NET 11 SDK selected by the repository’s `global.json`. For Apple app builds, install the matching MAUI workloads in that SDK root and set `DOTNET_ROOT` explicitly if your user-local and system installations differ. The hosted release uses workload set 11.0.101.1 and Xcode 27.2.
+
 The user-local SDK is the one with the MAUI workloads:
 
 ```
@@ -1095,12 +1107,25 @@ on Apple silicon, the simulator app in a separate `dotnet build`, as `build-mac.
 simulator app is built for the simulator the SDK picks rather than `build-sim.sh`'s
 explicit RuntimeIdentifier; it and its share extension are ad-hoc signed, where
 `build-sim.sh`'s extension takes the Mac's team profile if one is installed. On a Mac,
-the app build and its workload check use `DOTNET_ROOT/dotnet` when available, then
-`~/.dotnet/dotnet`, matching the scripts. Otherwise they use the solution's SDK. This
-lets the app use Xcode-compatible workloads even when the system SDK has older ones.
+the app build and its workload check try `DOTNET_ROOT/dotnet`,
+`~/.dotnet/tensoragent/dotnet`, then `~/.dotnet/dotnet` if the installation has the
+solution SDK version. Otherwise they use the solution SDK.
+
+If your solution SDK lacks the Apple workloads, run this once from the repo root
+and rerun the original solution build:
+
+```sh
+bash TensorAgent/scripts/setup-macos-sdk.sh
+dotnet build TensorSharp.slnx -c Release
+```
+
+The setup script installs the pinned SDK and both Apple MAUI workloads into
+`~/.dotnet/tensoragent` without sudo or replacing the system SDK. It does not install
+Xcode, the simulator engine, or CPython. When calling `build-mac.sh` or `build-sim.sh`
+directly, set `DOTNET_ROOT="$HOME/.dotnet/tensoragent"` to use this SDK.
 `-p:TensorAgentDotnet=/path/to/dotnet` selects another SDK explicitly; its architecture
 must match the SDK running the solution. The selected SDK needs the app workloads
-and must support the installed Xcode (for Xcode 27.0, workload set 10.0.401.1 supplies
+and must support the installed Xcode (for Xcode 27.0, workload set 11.0.101.1 supplies
 the matching Apple SDKs). Xcode updates itself before Microsoft ships the matching SDK, so
 an Xcode a minor release ahead of the SDK (27.1 under the 27.0 SDK) builds with a warning
 instead of the SDK's error ([XcodeVersion.targets](src/TensorAgent.Maui/XcodeVersion.targets));
@@ -1168,7 +1193,7 @@ A device build additionally needs a signing identity and provisioning profile:
 
 ```
 dotnet build TensorAgent/src/TensorAgent.Maui/TensorAgent.Maui.csproj \
-    -f net10.0-ios -r ios-arm64 -c Release -m:1 \
+    -f net11.0-ios -r ios-arm64 -c Release -m:1 \
     -p:TensorSharpAppleTargets=true -p:CodesignKey="Apple Development: ..."
 ```
 
@@ -1179,8 +1204,8 @@ passes it too, and besides `SKIP_SIGNING` reads, among others listed in its head
 `NO_INCREMENTAL=1` and `TENSORAGENT_DOTNET_ARGS` (extra `dotnet build` arguments).
 
 `TensorSharpAppleTargets=true` must be on the command line rather than only in the
-csproj: it decides whether `TensorSharp.Models` builds its `net10.0-ios` and
-`net10.0-maccatalyst` slices at all, and restore resolves a referenced project's
+csproj: it decides whether `TensorSharp.Models` builds its `net11.0-ios` and
+`net11.0-maccatalyst` slices at all, and restore resolves a referenced project's
 target frameworks before a `ProjectReference`'s `AdditionalProperties` are applied.
 That restore goes to `obj/<host>/apple/` (`Directory.Build.props`), apart from the
 desktop build's, so the two do not keep rewriting each other's `project.assets.json`
@@ -1204,8 +1229,8 @@ is recorded.
 ## On the desktop: macOS and Windows
 
 The same project builds the desktop app. On a Mac it is the Mac Catalyst head
-(`net10.0-maccatalyst`): the phone's code, running as a Mac app. On Windows it is the
-WinUI head (`net10.0-windows10.0.19041.0`), which only a Windows machine builds. All
+(`net11.0-maccatalyst`): the phone's code, running as a Mac app. On Windows it is the
+WinUI head (`net11.0-windows10.0.19041.0`), which only a Windows machine builds. All
 three serve the same page from the same loopback host, and share the catalog, the
 settings, the conversations and the skills. What differs is everything the phone does
 because it is a phone:
@@ -1239,7 +1264,7 @@ The Mac head needs the `maui-maccatalyst` workload in the same user-local SDK, a
 `maui-ios` beside it, because the project restores both Apple target frameworks
 (`dotnet workload install maui-maccatalyst maui-ios`), plus CMake and the Xcode
 command-line tools.
-Measured here with workload set 10.0.401.1 (MAUI 10.0.110, Mac Catalyst SDK 27.0.10722)
+Measured here with workload set 11.0.101.1 (MAUI 10.0.110, Mac Catalyst SDK 27.0.10722)
 and Xcode 27.0, and with the same SDK under Xcode 27.1, which builds with the warning
 described in Build and run. Then:
 
@@ -1303,9 +1328,13 @@ skipped, never as passed.
   `/usr/bin:/bin:/usr/sbin:/sbin`, where Homebrew's `node`, `npm` and `python3.13` are not.
   At startup the app asks the login shell for its PATH and puts it first
   (`DesktopEnvironment`).
-- **Mono, not CoreCLR.** .NET ships no CoreCLR for Mac Catalyst, so the app's managed code
-  runs on Mono, as the phone's does. Release builds therefore use LLVM, which Mac Catalyst
-  does not get by default (the csproj's `MtouchUseLlvm` explains the measurement).
+- **Runtime differs by release.** Stable v2026.12.07 and the Apple measurements
+  below were built on .NET 10 / Mono; the historical LLVM and CoreCLR
+  comparisons describe those builds. The .NET 11 source uses
+  [CoreCLR by default on Apple MAUI targets](https://learn.microsoft.com/en-us/dotnet/maui/deployment/runtimes-compilation?view=net-maui-11.0).
+  A Mac Catalyst debug build does not establish performance or validate a signed
+  iPhone Release build and its **Ask TensorAgent** share extension. The iOS
+  extension's earlier device workaround is not evidence of current Release behavior.
 
 ### On Windows
 
@@ -1320,7 +1349,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File TensorAgent\scripts\build-wi
 The script stops if the build fails, verifies that the bundled page and embedded
 image editor match the current source, and then runs the app. Without `-Run`, it
 prints the verified executable path:
-`TensorAgent\src\TensorAgent.Maui\bin\Release\net10.0-windows10.0.19041.0\win-x64\TensorAgent.Maui.exe`.
+`TensorAgent\src\TensorAgent.Maui\bin\Release\net11.0-windows10.0.19041.0\win-x64\TensorAgent.Maui.exe`.
 Close a running instance before rebuilding. Building `TensorSharp.Server.Host`
 updates the server, while TensorAgent needs its own build to update the embedded
 UI in `TensorAgent.Core.dll` beside its executable.
@@ -1615,6 +1644,21 @@ ever read (see the [model card](../docs/models/qwen38-flash-next.md#larger-than-
   30.7 GB would leave too little for that cache, so the Q2 catalog entry retains its
   48 GB minimum system RAM tier.
 
+On 2026-12-04 Qwen4 35B-A3B (UD-Q4_K_XL, the files of [`qwen4-35b-a3b.json`](../config/qwen4-35b-a3b.json)) joined
+the 48 GB tier, measured the same way on the same M5 Pro with the app's default q4_0 cache and `LeanCaches`:
+
+| Qwen4 35B-A3B (UD-Q4_K_XL) | |
+| --- | --- |
+| `chat-e2e.py`: fact, follow-up, new chat, story, thinking, shell, image | 7 of 7 |
+| load | 4.2 s; only the 23.0 GiB trunk is prefaulted, the 11.5 GB n-gram table is read from the SSD on demand |
+| plain decode in the app, ~7k-token prompts (the server's greedy benchmark at 4K) | 44.1-45.1 tok/s (51-52) |
+| speculative decoding in the app | n-gram: prose 0.97x, quoting the prompt 1.07x, quoting its own answer 1.42x |
+| prompt reuse, follow-up / new chat | 99.7% / 99.7% |
+| app footprint at its highest, beside the weights | 5.5 GB beside the 24.7 GB trunk |
+
+24.7 + 5.5 GB and about 5 GB for macOS is about 35 GB, so the entry needs 48 GB rather than 32. The GGUF's built-in MTP
+head is not a catalog draft file, so the app speculates with n-gram, as above.
+
 ## Layout
 
 ```
@@ -1727,6 +1771,29 @@ It writes its loopback URL and authentication cookie to
 `artifacts/tensoragent-browser/connection.json`. The browser-workflow validator
 (`eng/validation/validate-browser-skill.py`) accepts that file via `--connection`.
 Desktop results do not establish browser support on iOS.
+
+**Qwen4 Safetensors on Linux Blackwell.** The desktop host launcher can run
+TensorAgent Core and its loopback Web UI against a local ModelOpt NVFP4 snapshot.
+Use the same [Blackwell preset](../config/local/qwen4-35b-a3b-blackwell-nvfp4.json) as
+the server. The launcher imports its model path, backend, cache dtype, generation
+cap and environment defaults. Launcher flags can override those options and a
+supplied `--settings` file preserves its app settings, including per-request
+sampling. Run from the repository root with a CUDA-enabled build and local weights.
+
+```sh
+TENSORSHARP_QWEN4_SNAPSHOT=/path/to/qwen4-nvfp4 \
+  dotnet run --project eng/validation/TensorAgentHost -c Release -- \
+    --root artifacts/tensoragent-qwen4 --skills TensorAgent/skills \
+    --config config/local/qwen4-35b-a3b-blackwell-nvfp4.json
+````
+
+Open the `entryUrl` printed by the launcher. The snapshot directory resolves to
+its `model.safetensors.index.json`. The first model load may create a local weight
+cache. See the [Qwen4 download and cache instructions](../docs/models/qwen4.md#hugging-face-safetensors).
+For a single stream with prompts up to 256K, append a second `--config` pointing
+to the [long-context settings](../config/local/qwen4-35b-a3b-blackwell-long-context.json).
+The macOS and Windows MAUI apps continue to offer Qwen4 through the catalog's
+pinned GGUF entry.
 
 **The transcript is the host's, and it carries the attachments.** The Web UI keeps
 its history in the page and nowhere else; on a phone the app is suspended and killed

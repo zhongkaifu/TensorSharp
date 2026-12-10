@@ -13,7 +13,7 @@ The client libraries do not run inference. No hosted OpenAI account is needed fo
 
 ## Prerequisites and Qwen GPU recipe
 
-You need the .NET 10 SDK, the repository's native GGML Metal build prerequisites, and an already-installed supported model. See [getting started](../../docs/getting_started.md). This example downloads no weights and provisions no hardware.
+You need the .NET 11 SDK, the repository's native GGML Metal build prerequisites, and an already-installed supported model. See [getting started](../../docs/getting_started.md). This example downloads no weights and provisions no hardware.
 
 The demonstrated model set is `Qwen3.8-Flash-Next-UD-Q2_K_XL`, **three shards totaling 78,869,128,864 bytes**. Keep all three files together and pass the first shard to TensorSharp. The first shard is metadata-only (10,946,624 bytes); the two weight-bearing siblings are required. `UD-Q2_K_XL` is the distribution's mixed-quantization profile, not a statement that every tensor has the same type.
 

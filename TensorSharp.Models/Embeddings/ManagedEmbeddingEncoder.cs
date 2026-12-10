@@ -1,12 +1,13 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
-using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Numerics.Tensors;
+using System.Text.Json.Nodes;
 using System.Threading;
+using System;
 
 namespace TensorSharp.Models.Embeddings;
 
@@ -79,14 +80,14 @@ internal sealed class ManagedEmbeddingEncoder : IDisposable
             }
         }
 
-        internal object ProfileSnapshot() => new
+        internal JsonObject ProfileSnapshot() => new()
         {
-            name = ProfileName, source_format = ProfileSourceFormat, stored_format = Type.ToString(),
-            math = _packedQ16 != null ? (_packedQ16.UsesNative ? "owned-native-q8-q16-vnni" : "managed-q16-avx512") : _packedAvx != null ? "managed-q8-avx"
+            ["name"] = ProfileName, ["source_format"] = ProfileSourceFormat, ["stored_format"] = Type.ToString(),
+            ["math"] = _packedQ16 != null ? (_packedQ16.UsesNative ? "owned-native-q8-q16-vnni" : "managed-q16-avx512") : _packedAvx != null ? "managed-q8-avx"
                 : _packed != null ? "managed-packed-q8" : "managed-" + Type,
-            input = Input, output = Output, successful_calls = _profileCalls, input_rows = _profileRows,
-            f32_sgemm_successful_calls = _profileSgemmCalls, f32_dot_successful_calls = _profileF32DotCalls,
-            elapsed_ms = _profileTicks * 1000.0 / Stopwatch.Frequency,
+            ["input"] = Input, ["output"] = Output, ["successful_calls"] = _profileCalls, ["input_rows"] = _profileRows,
+            ["f32_sgemm_successful_calls"] = _profileSgemmCalls, ["f32_dot_successful_calls"] = _profileF32DotCalls,
+            ["elapsed_ms"] = _profileTicks * 1000.0 / Stopwatch.Frequency,
         };
         internal double ProfileElapsedMs => _profileTicks * 1000.0 / Stopwatch.Frequency;
         internal long ManagedQ16Calls => _packedQ16?.ManagedCalls ?? 0;

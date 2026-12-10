@@ -35,6 +35,7 @@ namespace TensorSharp.MLX
         private static MlxFastMetalKernel iq4XsMatmul4Kernel;
         private static MlxFastMetalKernel iq4XsMatmulRowsKernel;
         private static MlxFastMetalKernel iq4XsGetRowsKernel;
+        private static MlxFastMetalKernel iq4NlGetRowsKernel;
         // IQ4_NL ("4-bit non-linear") matmul. Block layout per ggml-common.h:
         //   struct block_iq4_nl { ggml_half d; uint8_t qs[QK4_NL/2]; }
         //   QK4_NL = 32, sizeof(block) = 2 + 16 = 18 bytes.
@@ -2267,6 +2268,18 @@ if (tid == 0) {
 }
 ";
 
+        private const string Iq4NlGetRowsSource = @"
+const uint col = thread_position_in_grid.x;
+const uint out_row = thread_position_in_grid.y;
+if (col >= InDim) return;
+const long block_index = static_cast<long>(indices[out_row]) * BlocksPerRow + (col >> 5);
+auto block = w + block_index * 18;
+const float scale = static_cast<float>(*reinterpret_cast<const device half*>(block));
+const uchar packed = block[2 + (col & 15)];
+const uchar code = (col & 16) == 0 ? packed & 15 : packed >> 4;
+y[static_cast<long>(out_row) * InDim + col] = scale * kIq4NlValues[code];
+";
+
         private const string Iq4XsGetRowsSource = @"
 auto col = thread_position_in_grid.x;
 auto out_row = thread_position_in_grid.y;
@@ -3758,13 +3771,17 @@ if (simd_id == 0) {
         }
 
         internal static MlxArray ConcatenateAxis(MlxArray first, MlxArray second, int axis)
+            => ConcatenateAxis([first, second], axis);
+
+        internal static MlxArray ConcatenateAxis(MlxArray[] arrays, int axis)
         {
-            if (!first.IsValid || !second.IsValid)
-                throw new ArgumentException("MLX concatenate inputs must be valid arrays.");
+            foreach (MlxArray array in arrays)
+                if (!array.IsValid)
+                    throw new ArgumentException("MLX concatenate inputs must be valid arrays.");
 
             return MlxWorker.Shared.Invoke(() =>
             {
-                MlxVectorArray inputs = CreateVectorArray(first, second);
+                MlxVectorArray inputs = CreateVectorArray(arrays);
                 try
                 {
                     MlxArray result;
@@ -5296,12 +5313,13 @@ for (int r = 0; r < 4; ++r) {{
             int rows,
             int inDim,
             Func<MlxFastMetalKernel> ensureKernel,
-            string label)
+            string label,
+            int blockSize = 256)
         {
             if (!rawWeight.IsValid || !indices.IsValid)
                 throw new ArgumentException($"{label} get_rows requires valid raw weight and index arrays.");
-            if (rows <= 0 || inDim <= 0 || inDim % 256 != 0)
-                throw new ArgumentOutOfRangeException(nameof(inDim), $"{label} get_rows requires positive dimensions and input dim aligned to 256.");
+            if (rows <= 0 || inDim <= 0 || inDim % blockSize != 0)
+                throw new ArgumentOutOfRangeException(nameof(inDim), $"{label} get_rows requires positive dimensions and input dim aligned to {blockSize}.");
 
             return MlxWorker.Shared.Invoke(() =>
             {
@@ -5312,7 +5330,7 @@ for (int r = 0; r < 4; ++r) {{
                 try
                 {
                     AddTemplateInt(config, "InDim", inDim);
-                    AddTemplateInt(config, "BlocksPerRow", inDim / 256);
+                    AddTemplateInt(config, "BlocksPerRow", inDim / blockSize);
                     int[] shape = { rows, inDim };
                     Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)), $"configuring {label} get_rows output");
                     Check(mlx_fast_metal_kernel_config_set_grid(config, inDim, rows, 1), $"configuring {label} get_rows grid");
@@ -6470,6 +6488,22 @@ for (int r = 0; r < 4; ++r) {{
                 }
 
                 return iq4XsMatmulRowsKernel;
+            }
+        }
+
+        internal static MlxArray Iq4NlGetRows(MlxArray rawWeight, MlxArray indices, int rows, int inDim)
+            => IQuantGetRows(rawWeight, indices, rows, inDim, EnsureIq4NlGetRowsKernel, "IQ4_NL", blockSize: 32);
+
+        private static MlxFastMetalKernel EnsureIq4NlGetRowsKernel()
+        {
+            lock (fastKernelSync)
+            {
+                if (!iq4NlGetRowsKernel.IsValid)
+                    iq4NlGetRowsKernel = CreateFastMetalKernel("tensorsharp_iq4nl_get_rows",
+                        new[] { "w", "indices" }, new[] { "y" }, Iq4NlGetRowsSource, Iq4NlLookupHeader);
+                if (!iq4NlGetRowsKernel.IsValid)
+                    throw new NotSupportedException("Unable to initialize the MLX IQ4_NL get_rows kernel.");
+                return iq4NlGetRowsKernel;
             }
         }
 

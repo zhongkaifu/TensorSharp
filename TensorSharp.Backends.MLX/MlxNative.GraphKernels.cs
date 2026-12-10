@@ -131,7 +131,7 @@ for (int i = 0; i < n_per_t; ++i) o_state[n_per_t * dk_idx + i] = state[i];
         }
 
         private static MlxArray[] RunGraphKernel(MlxFastMetalKernel kernel, MlxArray[] inputs, (int[] Shape, string What)[] outputs,
-            (string Name, int Value)[] template, int gridX, int gridY, int group, string what)
+            (string Name, int Value)[] template, int gridX, int gridY, int group, string what, DType dtype = DType.Float32)
         {
             return MlxWorker.Shared.Invoke(() =>
             {
@@ -141,7 +141,7 @@ for (int i = 0; i < n_per_t; ++i) o_state[n_per_t * dk_idx + i] = state[i];
                 {
                     foreach (var (name, value) in template) AddTemplateInt(config, name, value);
                     foreach (var (shape, _) in outputs)
-                        Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)), $"configuring {what} output");
+                        Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(dtype)), $"configuring {what} output");
                     Check(mlx_fast_metal_kernel_config_set_grid(config, gridX, gridY, 1), $"configuring {what} grid");
                     Check(mlx_fast_metal_kernel_config_set_thread_group(config, group, 1, 1), $"configuring {what} threadgroup");
                     ins = CreateVectorArray(inputs);

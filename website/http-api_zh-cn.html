@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>HTTP API (Ollama / OpenAI) — TensorSharp 维基</title>
+  <title>HTTP API (Ollama / OpenAI / Anthropic) — TensorSharp 维基</title>
   <meta name="description" content="通过 HTTP 调用 TensorSharp.Server.Host：兼容 Ollama 与 OpenAI 的端点（含 Responses API）、Jev 类型化决策、Web UI SSE 协议、采样、工具、子智能体、结构化输出与 Python 客户端。">
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/style.css">
@@ -15,15 +15,16 @@
 <a class="skip" href="#content">跳到正文</a>
 <main class="content" id="content">
   <div class="breadcrumb"><a href="index_zh-cn.html">首页</a> › HTTP API</div>
-  <h1>HTTP API (Ollama / OpenAI)</h1>
-  <p class="lede"><code>TensorSharp.Server.Host</code>（服务端）暴露聚焦的 Ollama / OpenAI 兼容子集以及 Web UI 协议，全部位于 <code>http://localhost:5000</code>。OpenAI Chat Completions 客户端可使用 <code>/v1</code> 基址；Ollama 聊天客户端必须改用非标准路径 <code>/api/chat/ollama</code>。</p>
+  <h1>HTTP API (Ollama / OpenAI / Anthropic)</h1>
+  <p class="lede"><code>TensorSharp.Server.Host</code>（服务端）暴露聚焦的 Ollama / OpenAI / Anthropic 兼容子集以及 Web UI 协议，全部位于 <code>http://localhost:5000</code>。OpenAI Chat Completions 客户端可使用 <code>/v1</code> 基址，Anthropic SDK 直接使用 <code>http://localhost:5000</code>；Ollama 聊天客户端必须改用非标准路径 <code>/api/chat/ollama</code>。</p>
 
   <div class="table-scroll">
   <table>
     <thead><tr><th>风格</th><th>端点</th></tr></thead>
     <tbody>
       <tr><td><strong>兼容 Ollama</strong></td><td><code>/api/embed</code>、<code>/api/generate</code>、<code>/api/chat/ollama</code>、<code>/api/tags</code>、<code>/api/show</code></td></tr>
-      <tr><td><strong>兼容 OpenAI</strong></td><td><code>/v1/embeddings</code>、<code>/v1/chat/completions</code>、<code>/v1/responses</code>、<code>/v1/models</code>、<code>/v1/videos/generations</code>、<code>/v1/skills</code></td></tr>
+      <tr><td><strong>兼容 OpenAI</strong></td><td><code>/v1/embeddings</code>、<code>/v1/chat/completions</code>、<code>/v1/responses</code>、<code>/v1/models</code>、<code>/v1/models/{id}</code>、<code>/v1/videos/generations</code>、<code>/v1/skills</code></td></tr>
+      <tr><td><strong>兼容 Anthropic</strong></td><td><code>/v1/messages</code>、<code>/v1/messages/count_tokens</code>、<code>/v1/models</code>（请求带 <code>anthropic-version</code> 时为 Anthropic 形状）——见<a href="#anthropic">下文</a></td></tr>
       <tr><td><strong>兼容 Jev</strong></td><td><code>/v1/systemone</code>（在托管的 DiffusionGemma 模型上做类型化决策——见<a href="#jev">下文</a>）</td></tr>
       <tr><td><strong>Web UI (SSE)</strong></td><td><code>/api/chat</code>、<code>/api/sessions</code>、<code>/api/models</code>、<code>/api/models/load</code>、<code>/api/upload</code>、<code>/api/image-generate</code>、<code>/api/image-generate/stream</code>、<code>/api/image-edit</code>、<code>/api/image-edit/stream</code>、<code>/api/video-generate</code>、<code>/api/video-generate/stream</code>、<code>/api/skills</code>、<code>/api/code/artifacts</code></td></tr>
       <tr><td><strong>工具端点</strong></td><td><code>/health</code>、<code>/api/version</code>、<code>/api/queue/status</code>、<code>/uploads/*</code>（已存储的上传文件与生成文件）</td></tr>
@@ -184,7 +185,7 @@ curl -X POST http://localhost:5000/v1/chat/completions \
     "input": "What is 2+3?",
     "max_output_tokens": 50
   }'</code></pre>
-  <p><code>input</code> 可以是字符串，也可以是消息项数组，其内容片段为 <code>input_text</code>、<code>input_image</code>（<code>image_url</code>：data URI）、<code>input_audio</code>（<code>{data, format}</code>），以及对接受 Chat Completions <code>video_url</code> 的模型族使用的 <code>input_video</code>（<code>{url, fps?, max_frames?}</code>，即 embeddings API 的片段）；只读取消息项，<code>reasoning</code> 项作为其后助手消息的推理内容，其他类型（<code>function_call</code>、<code>function_call_output</code>）会被跳过并记入日志。<code>instructions</code> 成为系统消息，<code>max_output_tokens</code> 省略时回落到 <code>--max-tokens</code>，<code>reasoning</code> 对象开启思考（<code>{"effort": "none"}</code> 除外；<code>reasoning.effort</code> 是 <code>reasoning_effort</code> 在 Responses 中的写法），推理内容作为消息之前的 <code>reasoning</code> 输出项返回（其 <code>summary</code> 以一个 <code>summary_text</code> 片段承载，流式时为 <code>response.reasoning_summary_text.delta</code> 事件），<code>text.format</code> 请求结构化输出。该路由上 <code>text.format</code> 不能与 <code>reasoning</code> 或 <code>tools</code> 同时使用（任何家族都返回 <code>400</code>）；<a href="#structured">§5</a> 中语法延后生效的例外只适用于 Chat Completions 的 <code>response_format</code>。采样字段、<code>tools</code>、<code>skills</code>、<code>skills_discovery</code> 与 <code>multi_agent</code> 的用法与 Chat Completions 相同。<code>"stream": true</code> 时以具名 SSE 事件推送（<code>response.created</code>、<code>response.output_text.delta</code>……<code>response.completed</code>）。服务端按请求无状态：<code>previous_response_id</code> 会以 <code>400</code> 拒绝，因此请把完整对话放进 <code>input</code>。<code>store</code>（默认 <code>true</code>）只是保留已完成的响应，供 <code>GET /v1/responses/{id}</code> 再次取回——存在内存中，设置了 <code>TS_RESPONSES_STORE_REDIS_URL</code>（或 <code>--redis-url</code>）时存在 Redis 中。</p>
+  <p><code>input</code> 可以是字符串，也可以是消息项数组，其内容片段为 <code>input_text</code>、<code>input_image</code>（<code>image_url</code>：data URI）、<code>input_audio</code>（<code>{data, format}</code>），以及对接受 Chat Completions <code>video_url</code> 的模型族使用的 <code>input_video</code>（<code>{url, fps?, max_frames?}</code>，即 embeddings API 的片段）；<code>reasoning</code> 项是其后助手轮次的推理内容，<code>function_call</code> 项是该轮的工具调用，每条 <code>function_call_output</code>（<code>call_id</code>、<code>output</code>）回答其中一个调用；因此客户端把响应的输出项连同调用结果一起发回即可运行工具循环。其他类型（<code>item_reference</code>、内置工具调用）会被跳过并记入日志。<code>instructions</code> 成为系统消息，<code>max_output_tokens</code> 省略时回落到 <code>--max-tokens</code>，<code>reasoning</code> 对象开启思考（<code>{"effort": "none"}</code> 除外；<code>reasoning.effort</code> 是 <code>reasoning_effort</code> 在 Responses 中的写法），推理内容作为消息之前的 <code>reasoning</code> 输出项返回（其 <code>summary</code> 以一个 <code>summary_text</code> 片段承载，流式时为 <code>response.reasoning_summary_text.delta</code> 事件），<code>text.format</code> 请求结构化输出。该路由上 <code>text.format</code> 不能与 <code>reasoning</code> 或 <code>tools</code> 同时使用（任何家族都返回 <code>400</code>）；<a href="#structured">§5</a> 中语法延后生效的例外只适用于 Chat Completions 的 <code>response_format</code>。采样字段、<code>tools</code>、<code>skills</code>、<code>skills_discovery</code> 与 <code>multi_agent</code> 的用法与 Chat Completions 相同。<code>"stream": true</code> 时以具名 SSE 事件推送（<code>response.created</code>、<code>response.output_text.delta</code>……<code>response.completed</code>）。服务端按请求无状态：<code>previous_response_id</code> 会以 <code>400</code> 拒绝，因此请把完整对话放进 <code>input</code>。<code>store</code>（默认 <code>true</code>）只是保留已完成的响应，供 <code>GET /v1/responses/{id}</code> 再次取回——存在内存中，设置了 <code>TS_RESPONSES_STORE_REDIS_URL</code>（或 <code>--redis-url</code>）时存在 Redis 中。</p>
 
   <h3 id="jev">Jev 类型化决策（<code>/v1/systemone</code>）</h3>
   <p>托管模型为 DiffusionGemma 时，<code>POST /v1/systemone</code> 针对一个 <code>state</code>（字符串、对象或数组）回答 Jev 风格的类型化问题，每个样本只做一次带种子的去噪读取，而不是生成文本：<code>noul</code>（为“是”的概率）、<code>choice</code>（2–26 个具名选项）与 <code>score</code>（有序等级，以从 0 起算的期望下标作答）。每个问题形如 <code>{"type", "instructions", "criteria"}</code>：<code>choice</code> 的 <code>criteria</code> 是选项名到描述的映射，<code>score</code> 的 <code>criteria</code> 是按顺序排列的等级数组，<code>noul</code> 的 <code>criteria</code> 可省略，也可以是 <code>{"true": …, "false": …}</code> 对象；问题中的其他字段返回 <code>422</code>。<code>model</code> 可以写已加载的文件名、<code>jev-latest</code> 或 <code>jev-preview</code>——后两者只是已加载模型的别名，不是另外的检查点。</p>
@@ -197,6 +198,21 @@ curl -X POST http://localhost:5000/v1/chat/completions \
     "samples": 1, "seed": 42
   }'</code></pre>
   <p>响应包含 <code>answers.&lt;id&gt;</code>（<code>noul</code>；或带 <code>probabilities</code> 与 <code>confidence</code> 的 <code>choice</code> / <code>score</code>）、<code>usage</code> 与 <code>diagnostics</code>。这些概率只是在所列标签上做的 softmax，并不是经过校准的“答对概率”。一个请求最多 64 个问题、最多 8 张内联 <code>images</code>（base64 或 <code>data:</code> URL，按上传限额存储；需要用 <code>--mmproj</code> 传入视觉塔，否则返回 <code>503</code>）；其余字段为 <code>instructions</code>、<code>samples</code>（1–32，或默认的 <code>"auto"</code>）、<code>auto_max</code>、<code>auto_threshold</code>、<code>seed</code>、<code>chunk_rows</code> 与 <code>chunk_prompt</code>，而 <code>steps</code> 与 <code>think</code> 只接受 <code>1</code> 与 <code>0</code>。错误码：<code>Content-Type</code> 不是 <code>application/json</code>（包括 multipart 上传）时 <code>415</code>，JSON 格式错误 <code>400</code>，超过 8 MiB 请求体上限 <code>413</code>（<code>TS_JEV_MAX_BODY_MB</code>，1–64），内联图像超出上传单文件上限或配额时 <code>413</code> / <code>507</code>，请求无效 <code>422</code>（含音频与视频），模型名未知 <code>404</code>，未加载 DiffusionGemma 模型 <code>503</code>；已接纳（运行中或排队）的请求达到 <code>TS_JEV_MAX_PENDING</code>（默认 32）时返回 <code>529</code> 并带 <code>Retry-After: 1</code>。→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/jev_zh-cn.md" target="_blank" rel="noopener">Jev 指南</a></p>
+
+  <h2 id="anthropic">兼容 Anthropic 的 API（<code>/v1/messages</code>）</h2>
+  <p><code>POST /v1/messages</code> 接受 Anthropic 的 Messages 请求，返回其 <code>message</code> 对象；<code>"stream": true</code> 时返回其事件流（<code>message_start</code>、<code>content_block_start</code> / <code>_delta</code> / <code>_stop</code>、<code>message_delta</code>、<code>message_stop</code>、<code>ping</code>）。<code>POST /v1/messages/count_tokens</code> 返回 <code>{"input_tokens": n}</code>；请求带 <code>anthropic-version</code> 时，<code>GET /v1/models</code> 按 Anthropic 的形状回答。官方 <code>anthropic</code> SDK 传任意 API key 即可使用。</p>
+  <pre data-lang="python"><code>import anthropic
+
+client = anthropic.Anthropic(base_url="http://localhost:5000", api_key="not-needed")
+message = client.messages.create(
+    model="Qwen3VL-8B-Instruct-Q4_K_M", max_tokens=1024,
+    system="You are a helpful assistant.",
+    thinking={"type": "enabled", "budget_tokens": 512},   # 默认关闭
+    tools=[{"name": "get_weather", "description": "Current weather",
+            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}],
+    messages=[{"role": "user", "content": "巴黎天气怎么样？"}])
+print(message.stop_reason, [block.type for block in message.content])   # tool_use ['tool_use']</code></pre>
+  <p><code>model</code> 必须指向托管模型（文件名，带或不带 <code>.gguf</code>；其他名称返回 <code>404</code> <code>not_found_error</code>），因此自带模型名的客户端需要相应配置（Claude Code：<code>ANTHROPIC_BASE_URL</code>，以及 <code>ANTHROPIC_MODEL</code> 与各 <code>ANTHROPIC_DEFAULT_*_MODEL</code> 变量）。消息支持 <code>text</code>、base64 <code>image</code>、<code>document</code>（文本，或 base64 PDF 的文本）、<code>search_result</code>、<code>tool_use</code> / <code>tool_result</code> 与 <code>thinking</code> 块，<code>cache_control</code> 作为提示缓存断点；<code>tools</code> 为自定义工具（Anthropic 定义的服务端工具会被略去），支持 <code>tool_choice</code> 的 <code>auto</code> / <code>any</code> / <code>tool</code> / <code>none</code> 与 <code>disable_parallel_tool_use</code>。<code>thinking</code>（带 <code>budget_tokens</code> 的 <code>enabled</code>，或 <code>adaptive</code>）在文本之前返回 <code>thinking</code> 块；<code>stop_sequences</code> 在 <code>stop_sequence</code> 中报告命中的字符串；<code>usage.cache_read_input_tokens</code> 统计从前缀缓存复用的提示 token。错误使用 Anthropic 的 <code>{"type": "error", "error": {...}}</code> 信封。以最后一条 assistant 消息预填充会返回 <code>400</code>。→ <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#3-兼容-anthropic-的-apiv1messages" target="_blank" rel="noopener">API 参考</a></p>
 
   <h2 id="tools">3 · 通过 HTTP 进行工具调用</h2>
   <p>发送一个 <code>tools</code> 数组；服务器会检测该架构的线格式并返回结构化的 <code>tool_calls</code>。托管 DiffusionGemma 时模型没有工具调用通道，携带 <code>tools</code> 的请求返回 <code>400</code>；Mistral 3 与 Hunyuan Dense 不渲染工具声明。</p>

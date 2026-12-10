@@ -454,6 +454,7 @@ builder.Services.AddVideoStudio(Environment.GetEnvironmentVariable("TS_STUDIO_DI
     ?? Path.Combine(baseDirectory, "studio-projects"));
 builder.Services.AddSingleton<OllamaAdapter>();
 builder.Services.AddSingleton<OpenAIChatAdapter>();
+builder.Services.AddSingleton<AnthropicMessagesAdapter>();
 builder.Services.AddSingleton<AudioAdapter>();
 // Responses API store: use Redis when TS_RESPONSES_STORE_REDIS_URL is set,
 // otherwise fall back to the bounded in-memory cache.
@@ -543,12 +544,13 @@ if (specFlagsApplied)
     string? blockDraft = SpeculativeDraftHeadLoader.ConfiguredDraftHeadPath();
     startupLogger.LogInformation(LogEventIds.HostConfiguration,
         "Speculative decoding configured via CLI: enabled={Enabled} algorithm={Algorithm} maxDraft={MaxDraft} " +
-        "pMin={PMin} draftModel={DraftModel} (engages for solo sequences)",
+        "pMin={PMin} draftModel={DraftModel} maxRunningSequences={MaxRunningSequences}",
         schedCfg.Speculation.Enabled, schedCfg.Speculation.SpeculatorName, schedCfg.Speculation.MaxDraftTokens,
         schedCfg.Speculation.MinDraftProb.HasValue
             ? schedCfg.Speculation.MinDraftProb.Value.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)
             : "auto (per algorithm)",
-        string.IsNullOrEmpty(blockDraft) ? "(none)" : Path.GetFileName(blockDraft));
+        string.IsNullOrEmpty(blockDraft) ? "(none)" : Path.GetFileName(blockDraft),
+        schedCfg.MaxNumRunningSequences);
     // --spec-type / --spec-draft / --spec-pmin only TUNE speculation; they do not turn
     // it on. An operator who wrote `--spec-type ngram` alone asked for something that
     // will never run, and "enabled=False" in the line above is easy to read past. The
@@ -751,6 +753,7 @@ app.MapVideoStudio();
 _ = app.Services.GetRequiredService<TensorSharp.Studio.StudioService>();
 app.MapOllamaEndpoints();
 app.MapOpenAIEndpoints();
+app.MapAnthropicEndpoints();
 app.MapAudioEndpoints();
 app.MapLoraEndpoints();
 

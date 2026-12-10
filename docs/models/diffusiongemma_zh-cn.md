@@ -319,6 +319,26 @@ channel 解析：除非请求否则丢弃 thought 块，未闭合的 thought 块
 [`eng/validation/DiffusionGemmaAB`](../../eng/validation/DiffusionGemmaAB/Program.cs) 在真实检查点上比较两个构建
 （teacher forcing 的 logits、生成、计时、批量 canvas、结构化读取）；其报告应放在已忽略的 `artifacts/` 中。
 
+### 如何对照 CUDA 服务端延迟
+
+加载模型或连续请求可能使 GPU 温度升高并触发降频。预热可以排除图初始化开销，
+但不能排除降频。比较不同构建时，请使用同一权重、参数和空闲 GPU，对齐起始温度；
+任一测量请求期间温度降频计数增加，则整组时延不可用于对照。不要先把差异归咎于运行时。
+
+[带温度校验的服务端 A/B 工具](../../eng/validation/diffusiongemma-cuda-ab.py)
+先正序、再倒序启动各构建，用同一组提示预热并比较回答、结束原因和 token 数。
+通过一致性和降频校验后才汇报中位耗时。各构建应配套使用对应的原生库。例如：
+
+```sh
+python3 eng/validation/diffusiongemma-cuda-ab.py \
+  --model /models/diffusiongemma.gguf --out artifacts/diffusion-cuda-ab \
+  --lane main /opt/dotnet10/dotnet /build/main/TensorSharp.Server.Host.dll \
+  --lane candidate /opt/dotnet11/dotnet /build/candidate/TensorSharp.Server.Host.dll
+```
+
+工具通过 `nvidia-smi` 采样，只测非流式请求的端到端时延，不包含模型加载或预热，
+也不会改动 GPU 设置。若卡无法冷却或测量时仍降频，应改善散热或换一张卡再测。
+
 ## 8. 后续工作
 
 - 当 Ollama/OpenAI 适配器提供面向扩散的兼容接口后，补充专门的 API 示例。

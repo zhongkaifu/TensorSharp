@@ -20,7 +20,7 @@ Both approaches keep application code on `IChatClient`. The native types retain 
 
 ## Prerequisites and run
 
-Use .NET 10, the repository's [native build prerequisites](../../docs/getting_started.md), and an already-present supported checkpoint. For this demonstration the model path is the **first** file, `Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf`; its two sibling shards must be beside it. The installed checkpoint totals **78,869,128,864 bytes**. The first shard is metadata-only; its small size is not the size of the model. `UD-Q2_K_XL` names a mixed-quantization profile. No model is downloaded by this example.
+Use .NET 11, the repository's [native build prerequisites](../../docs/getting_started.md), and an already-present supported checkpoint. For this demonstration the model path is the **first** file, `Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf`; its two sibling shards must be beside it. The installed checkpoint totals **78,869,128,864 bytes**. The first shard is metadata-only; its small size is not the size of the model. `UD-Q2_K_XL` names a mixed-quantization profile. No model is downloaded by this example.
 
 From the repository root:
 
@@ -58,7 +58,7 @@ Model loading is synchronous and not cancellable through this public API. The CL
 Model-free contract checks, after building the sample:
 
 ```bash
-dotnet run --project eng/tests/NativeChatCompletion -c Release -- examples/tensorsharp-native-chat/bin/Release/net10.0/TensorSharp.NativeChat.dll
+dotnet run --project eng/tests/NativeChatCompletion -c Release -- examples/tensorsharp-native-chat/bin/Release/net11.0/TensorSharp.NativeChat.dll
 ```
 
 The **41 adapter checks and 7 completion-boundary checks passed**. They cover streaming/non-streaming aggregation, full-history isolation, shared-model serialization, options/media rejection, parser boundaries, usage/native metrics, cancellation precedence, abandonment/recovery and nonblocking disposal. They load no weights; keep this evidence separate from inference results.
@@ -66,7 +66,7 @@ The **41 adapter checks and 7 completion-boundary checks passed**. They cover st
 The opt-in real-model suite uses one loaded model and one adapter throughout. After the model-free build, run it sequentially with any HTTP server stopped:
 
 ```bash
-dotnet run --project eng/tests/NativeChatCompletion -c Release -- examples/tensorsharp-native-chat/bin/Release/net10.0/TensorSharp.NativeChat.dll --real-model /path/to/Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf
+dotnet run --project eng/tests/NativeChatCompletion -c Release -- examples/tensorsharp-native-chat/bin/Release/net11.0/TensorSharp.NativeChat.dll --real-model /path/to/Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf
 ```
 
 ### Verified Qwen/Metal run

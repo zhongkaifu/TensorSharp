@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <OutputType>Library</OutputType>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
@@ -52,6 +52,9 @@
          minor-version compatibility - but cannot JIT the toolkit's newer PTX. -->
     <CudaEmitFatbin Condition="'$(CudaEmitFatbin)' == ''">true</CudaEmitFatbin>
     <CudaNvccOptimizationFlags Condition="'$(CudaNvccOptimizationFlags)' == ''">-O3 --extra-device-vectorization</CudaNvccOptimizationFlags>
+    <!-- tensorsharp_qsa_topk.cuh includes CUB, which refuses MSVC's default C++14 and its
+         traditional preprocessor. -->
+    <_NvccMsvcHostFlags Condition="'$(OS)' == 'Windows_NT'">-std=c++17 -Xcompiler=/Zc:preprocessor</_NvccMsvcHostFlags>
     <CudaEnableFastMath Condition="'$(CudaEnableFastMath)' == ''">false</CudaEnableFastMath>
     <CudaFastMathFlag Condition="'$(CudaEnableFastMath)' == 'true' Or '$(CudaEnableFastMath)' == 'True'">--use_fast_math</CudaFastMathFlag>
     <!-- Managed-only validation must not probe nvcc, compile kernels, replace
@@ -74,8 +77,9 @@
     <!-- The committed PTX baseline flows to this project's output, to referencing
          projects and to publish layouts as cuda_kernels/*.ptx. On machines with
          nvcc, SelectCudaPtxContent below swaps these for the locally compiled
-         PTX before target paths are assigned. -->
-    <Content Include="$(CudaCommittedPtxDir)/*.ptx" Link="cuda_kernels\%(Filename)%(Extension)" Condition="'$(TensorSharpSkipCudaPtx)' != 'true' And Exists('$(CudaCommittedPtxDir)')">
+         PTX before target paths are assigned. Apple app builds cannot use CUDA;
+         leave its PTX out of their bundle instead of passing it to the Apple packager. -->
+    <Content Include="$(CudaCommittedPtxDir)/*.ptx" Link="cuda_kernels\%(Filename)%(Extension)" Condition="'$(TensorSharpAppleTargets)' != 'true' And '$(TensorSharpSkipCudaPtx)' != 'true' And Exists('$(CudaCommittedPtxDir)')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
@@ -104,7 +108,7 @@
 
   <!-- Shared by generic and optional kernels, including incremental builds. -->
   <Target Name="ResolveCudaHostCompiler" DependsOnTargets="ResolveCudaPtxBuildSettings"
-          Condition="'$(TensorSharpSkipCudaPtx)' != 'true'">
+          Condition="'$(TensorSharpAppleTargets)' != 'true' And '$(TensorSharpSkipCudaPtx)' != 'true'">
     <!-- nvcc runs on this machine, so its host compiler is the machine's own MSVC
          toolset: the ARM64-hosted, ARM64-targeting one on Windows on Arm (whose
          CUDA toolkit is an ARM64 build too), the x64 one everywhere else. -->
@@ -147,7 +151,7 @@
     </PropertyGroup>
   </Target>
 
-  <Target Name="DetectCudaPtxBuildSettings" Condition="'$(TensorSharpSkipCudaPtx)' != 'true'">
+  <Target Name="DetectCudaPtxBuildSettings" Condition="'$(TensorSharpAppleTargets)' != 'true' And '$(TensorSharpSkipCudaPtx)' != 'true'">
     <Exec Command="&quot;$(CudaNvcc)&quot; --version" IgnoreExitCode="true" ConsoleToMSBuild="true" StandardOutputImportance="low" StandardErrorImportance="low">
       <Output TaskParameter="ExitCode" PropertyName="_NvccExitCode" />
       <Output TaskParameter="ConsoleOutput" PropertyName="_NvccVersionText" />
@@ -174,7 +178,7 @@
 
   <!-- Keep architecture resolution independent of the installed toolchain so
        the portable-baseline policy can also be checked without nvcc or a GPU. -->
-  <Target Name="ResolveCudaPtxArchitecture" Condition="'$(TensorSharpSkipCudaPtx)' != 'true'">
+  <Target Name="ResolveCudaPtxArchitecture" Condition="'$(TensorSharpAppleTargets)' != 'true' And '$(TensorSharpSkipCudaPtx)' != 'true'">
     <Error Condition="'$(TensorSharpUpdateCommittedPtx)' == 'true' And '$(CudaArch)' != 'auto' And '$(CudaArch)' != 'native' And '$(CudaArch)' != '$(CudaCommittedPtxArch)' And '$(CudaArch)' != '$(_CudaCommittedPtxSmArch)'"
            Text="The committed CUDA PTX baseline must target $(CudaCommittedPtxArch) (the oldest architecture CUDA 13 compiles). Omit -p:CudaArch, or omit TensorSharpUpdateCommittedPtx for a GPU-specific local build. Requested target: $(CudaArch)." />
     <PropertyGroup>
@@ -211,7 +215,7 @@
     </PropertyGroup>
   </Target>
 
-  <Target Name="ResolveCudaPtxBuildSettings" DependsOnTargets="DetectCudaPtxBuildSettings;ResolveCudaPtxArchitecture" Condition="'$(TensorSharpSkipCudaPtx)' != 'true'">
+  <Target Name="ResolveCudaPtxBuildSettings" DependsOnTargets="DetectCudaPtxBuildSettings;ResolveCudaPtxArchitecture" Condition="'$(TensorSharpAppleTargets)' != 'true' And '$(TensorSharpSkipCudaPtx)' != 'true'">
     <Error Condition="'$(TensorSharpUpdateCommittedPtx)' == 'true' And '$(_NvccExitCode)' != '0'"
            Text="Refreshing the committed CUDA PTX baseline requires nvcc $(CudaCommittedPtxToolkit) (set -p:CudaNvcc=&lt;path&gt;). Omit TensorSharpUpdateCommittedPtx to build with the existing committed kernels." />
     <Error Condition="'$(_NvccExitCode)' == '0' And '$(_NvccMajor)' == ''"
@@ -243,7 +247,7 @@
   <Target Name="SelectCudaPtxContent"
           BeforeTargets="AssignTargetPaths"
           DependsOnTargets="ResolveCudaPtxBuildSettings"
-          Condition="'$(DesignTimeBuild)' != 'true' And '$(TensorSharpSkipCudaPtx)' != 'true'">
+          Condition="'$(DesignTimeBuild)' != 'true' And '$(TensorSharpAppleTargets)' != 'true' And '$(TensorSharpSkipCudaPtx)' != 'true'">
     <ItemGroup Condition="'$(_NvccExitCode)' == '0'">
       <Content Remove="$(CudaCommittedPtxDir)/*.ptx" />
       <Content Include="@(CudaKernel->'$(PtxOutputDir)/%(Filename).ptx')">
@@ -275,7 +279,7 @@
        the upstream ggml checkout (ExternalProjects/ggml) or any ggml fetch step. -->
   <Target Name="CompileCudaPtx"
           BeforeTargets="BeforeBuild"
-          Condition="'$(TensorSharpSkipCudaPtx)' != 'true'"
+          Condition="'$(TensorSharpAppleTargets)' != 'true' And '$(TensorSharpSkipCudaPtx)' != 'true'"
           DependsOnTargets="ResolveCudaPtxBuildSettings;ResolveCudaHostCompiler"
           Inputs="@(CudaKernel);@(CudaKernelHeader);$(MSBuildProjectFullPath);$(CudaArchResolverPs1);$(CudaArchResolverSh)"
           Outputs="@(CudaKernel->'$(PtxOutputDir)/%(Filename).ptx');$(_CudaFatbinOutputs);$(CudaPtxStampDir)/tensorsharp_cuda_$(_CudaBuildSettingsKey).stamp">
@@ -284,14 +288,14 @@
     <MakeDir Condition="'$(_NvccExitCode)' == '0'" Directories="$(PtxOutputDir);$(CudaPtxStampDir)" />
     <Message Condition="'$(_NvccExitCode)' == '0'" Importance="high" Text="Compiling %(CudaKernel.Filename).cu to PTX for $(_ResolvedCudaArch)" />
     <Exec Condition="'$(_NvccExitCode)' == '0'"
-          Command="&quot;$(CudaNvcc)&quot; -ptx -arch=$(_ResolvedCudaArch) $(CudaNvccOptimizationFlags) $(CudaFastMathFlag) %(CudaKernel.FastMathFlag) %(CudaKernel.AdditionalOptions) $(_CompilerBinDir) $(_NvccAllowUnsupportedCompilerFlag) -o &quot;$(PtxOutputDir)/%(CudaKernel.Filename).ptx&quot; &quot;%(CudaKernel.FullPath)&quot;"
+          Command="&quot;$(CudaNvcc)&quot; -ptx -arch=$(_ResolvedCudaArch) $(CudaNvccOptimizationFlags) $(CudaFastMathFlag) %(CudaKernel.FastMathFlag) %(CudaKernel.AdditionalOptions) $(_CompilerBinDir) $(_NvccAllowUnsupportedCompilerFlag) $(_NvccMsvcHostFlags) -o &quot;$(PtxOutputDir)/%(CudaKernel.Filename).ptx&quot; &quot;%(CudaKernel.FullPath)&quot;"
           StandardOutputImportance="low" />
     <!-- The fatbin is compiled from the same source and flags as the PTX just written
          (from source, so architecture-specific targets get their own code paths), and its
          sidecar records that PTX's SHA-256: CudaModule loads a fatbin only beside the PTX
          of its own build, so one left behind by an earlier build is never preferred. -->
     <Exec Condition="'$(_NvccExitCode)' == '0' And '$(_CudaFatbinGencode)' != ''"
-          Command="&quot;$(CudaNvcc)&quot; -fatbin $(_CudaFatbinGencode) $(CudaNvccOptimizationFlags) $(CudaFastMathFlag) %(CudaKernel.FastMathFlag) %(CudaKernel.AdditionalOptions) $(_CompilerBinDir) $(_NvccAllowUnsupportedCompilerFlag) -o &quot;$(PtxOutputDir)/%(CudaKernel.Filename).fatbin&quot; &quot;%(CudaKernel.FullPath)&quot;"
+          Command="&quot;$(CudaNvcc)&quot; -fatbin $(_CudaFatbinGencode) $(CudaNvccOptimizationFlags) $(CudaFastMathFlag) %(CudaKernel.FastMathFlag) %(CudaKernel.AdditionalOptions) $(_CompilerBinDir) $(_NvccAllowUnsupportedCompilerFlag) $(_NvccMsvcHostFlags) -o &quot;$(PtxOutputDir)/%(CudaKernel.Filename).fatbin&quot; &quot;%(CudaKernel.FullPath)&quot;"
           StandardOutputImportance="low" />
     <GetFileHash Condition="'$(_NvccExitCode)' == '0' And '$(_CudaFatbinGencode)' != ''"
                  Files="@(CudaKernel->'$(PtxOutputDir)/%(Filename).ptx')" Algorithm="SHA256" HashEncoding="hex">
@@ -307,7 +311,7 @@
                       Overwrite="true" />
   </Target>
 
-  <Target Name="CopyCudaPtxToOutput" AfterTargets="CompileCudaPtx" Condition="'$(TensorSharpSkipCudaPtx)' != 'true' And '$(_NvccExitCode)' == '0'">
+  <Target Name="CopyCudaPtxToOutput" AfterTargets="CompileCudaPtx" Condition="'$(TensorSharpAppleTargets)' != 'true' And '$(TensorSharpSkipCudaPtx)' != 'true' And '$(_NvccExitCode)' == '0'">
     <ItemGroup>
       <_CompiledPtx Include="$(PtxOutputDir)/*.ptx" />
       <_CompiledPtx Include="$(PtxOutputDir)/*.fatbin;$(PtxOutputDir)/*.fatbin.sha256" Condition="'$(_CudaFatbinGencode)' != ''" />
@@ -333,7 +337,7 @@
        CommittedBaseline=false (FP4, sm_120a/121a only) are compiled but never copied. -->
   <Target Name="UpdateCommittedCudaPtx"
           AfterTargets="CompileCudaPtx"
-          Condition="'$(TensorSharpSkipCudaPtx)' != 'true' And '$(TensorSharpUpdateCommittedPtx)' == 'true' And '$(_NvccExitCode)' == '0'">
+          Condition="'$(TensorSharpAppleTargets)' != 'true' And '$(TensorSharpSkipCudaPtx)' != 'true' And '$(TensorSharpUpdateCommittedPtx)' == 'true' And '$(_NvccExitCode)' == '0'">
     <Error Condition="'$(_ResolvedCudaArch)' != '$(CudaCommittedPtxArch)'"
            Text="Refusing to overwrite the portable committed CUDA PTX baseline with target $(_ResolvedCudaArch). Rebuild with -p:CudaArch=$(CudaCommittedPtxArch)." />
     <ItemGroup>

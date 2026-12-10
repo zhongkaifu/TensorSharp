@@ -8,8 +8,8 @@
 // ---------------------------------------------------------------------------
 // ggml-cuda keeps a CUDA graph for each run of nodes it is handed, keyed by the
 // run's first node. A caller that captures a whole fused-op backend run itself
-// (tsg_inkling_compute) switches ggml-cuda's own capture off for the runs
-// inside it, so ggml-cuda evaluates their nodes into the outer capture instead
+// (tsg_inkling_compute) temporarily switches ggml-cuda's own capture off for
+// the runs inside it, so ggml-cuda evaluates their nodes into the outer capture instead
 // of beginning a capture of its own on the capturing stream.
 //
 // GGML_CUDA_USE_GRAPHS is defined for ggml-cuda's own directory only; the
@@ -78,5 +78,45 @@ void tsg_cuda_disable_graphs(ggml_backend_t cuda_backend, const void * const * k
         context->cuda_graph(keys[i])->disable_due_to_gpu_arch = true;
 #else
     (void)cuda_backend; (void)keys; (void)count;
+#endif
+}
+
+TsgCudaGraphCaptureScope::TsgCudaGraphCaptureScope(ggml_backend_t cuda_backend, const std::vector<const void*>& keys)
+    : backend(cuda_backend)
+{
+#ifdef USE_CUDA_GRAPH
+    auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
+    suspended.reserve(keys.size());
+    try
+    {
+        for (const void* key : keys)
+        {
+            auto* graph = context->cuda_graph(key);
+            if (graph->disable_due_to_gpu_arch) continue;
+            suspended.push_back(key);
+            graph->disable_due_to_gpu_arch = true;
+        }
+    }
+    catch (...)
+    {
+        restore();
+        throw;
+    }
+#else
+    (void)keys;
+#endif
+}
+
+void TsgCudaGraphCaptureScope::restore()
+{
+#ifdef USE_CUDA_GRAPH
+    auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
+    for (const void* key : suspended)
+    {
+        // The graph table may evict inactive entries. Do not resurrect them on scope exit.
+        auto it = context->cuda_graphs.find(key);
+        if (it != context->cuda_graphs.end()) it->second->disable_due_to_gpu_arch = false;
+    }
+    suspended.clear();
 #endif
 }

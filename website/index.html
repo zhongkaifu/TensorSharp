@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TensorSharp — Local AI inference for .NET</title>
-  <meta name="description" content="Run GGUF models locally with TensorSharp: C#/.NET inference, text and multimodal chat, image and video generation, embeddings, agents, CLI, Web UI and compatible APIs.">
+  <meta name="description" content="Run GGUF models and supported Safetensors checkpoints locally with TensorSharp: C#/.NET inference, text and multimodal chat, image and video generation, embeddings, agents, CLI, Web UI and compatible APIs.">
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/style.css">
   <script>try{var t=localStorage.getItem('ts-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.classList.toggle('dark',t==='dark');}catch(e){}</script>
@@ -17,10 +17,10 @@
 
   <section class="hero hero-home home-hero" aria-labelledby="home-title">
     <div>
-      <span class="pill">C# · .NET 10 · GGUF · Local inference</span>
+      <span class="pill">C# · .NET 11 · GGUF · Safetensors · Local inference</span>
       <h1 id="home-title">TensorSharp</h1>
       <p class="home-tagline">Local AI. Native .NET.</p>
-      <p class="lede">Run text and multimodal models, generate images and video, and build agent workflows with one <strong>C# inference engine</strong>. Use the CLI, browser chat, Ollama- and OpenAI-compatible APIs, or your own .NET application.</p>
+      <p class="lede">Run text and multimodal models, generate images and video, and build agent workflows with one <strong>C# inference engine</strong>. Use the CLI, browser chat, Ollama-, OpenAI- and Anthropic-compatible APIs, or your own .NET application.</p>
       <div class="btn-row">
         <a class="btn" href="getting-started.html">Get started with TensorSharp →</a>
         <a class="btn secondary" href="tensoragent.html">Download TensorAgent Desktop →</a>
@@ -62,7 +62,7 @@
       </a>
       <a class="home-feature" href="code-api.html">
         <h3>A .NET engine you can build on</h3>
-        <p>Embed inference in C#, run the CLI, or host browser chat and Ollama- and OpenAI-compatible APIs. TensorAgent brings the engine to a local app.</p>
+        <p>Embed inference in C#, run the CLI, or host browser chat and Ollama-, OpenAI- and Anthropic-compatible APIs. TensorAgent brings the engine to a local app.</p>
         <span class="home-card-link">Integrate with C# →</span>
       </a>
     </div>
@@ -112,7 +112,7 @@
         <a class="shot-media" href="assets/screenshots/tensorsharp-webui.png"><img src="assets/screenshots/tensorsharp-webui.png" alt="The TensorSharp Web UI: Qwen3.8 27B compared two mortgages by writing and running a Python script, answered with a table and a recommendation, and offered the script and the CSV as downloads" width="1760" height="1129" loading="lazy"></a>
         <figcaption>
           <h3>Web UI chat · TensorSharp.Server.Host</h3>
-          <p>A browser chat plus Ollama- and OpenAI-compatible APIs.</p>
+          <p>A browser chat plus Ollama-, OpenAI- and Anthropic-compatible APIs.</p>
           <a href="server.html">Server &amp; Web UI →</a>
         </figcaption>
       </figure>
@@ -142,6 +142,7 @@
       <ul class="model-links">
         <li><a href="models-text.html#gemma4-fast-lane">Gemma 4</a></li>
         <li><a href="models-text.html#qwen35">Qwen 3.5 / 3.6 / 3.8 27B</a></li>
+        <li><a href="models-text.html#qwen4">Qwen4-35B-A3B</a></li>
         <li><a href="models-text.html#qwen4exp">Qwen 3.8 Flash Next</a></li>
         <li><a href="models-text.html#deepseek41">DeepSeek V4.1 Flash</a></li>
         <li><a href="models-text.html#glm">GLM 5.x</a></li>
@@ -195,11 +196,6 @@
         <a class="home-card-link" href="distributed.html">Check scaling support →</a>
       </article>
     </div>
-    <aside class="home-benchmarks" aria-labelledby="benchmarks">
-      <h3 id="benchmarks">Performance you can check</h3>
-      <p>Recent records: DeepSeek V4.1 Flash 1017 on five A40s reaches 3.23× the reference prefill rate with exact TP5 at a ~1.8K prompt; Muse Spark on ten A40s reaches 1.40× solo TP decode against the matching reference mode. Models, quantization and timing methods differ; see the full conditions and the quality cost of default approximate YOCO.</p>
-      <a class="home-card-link" href="benchmarks.html#head-to-head">See measurements and methodology →</a>
-    </aside>
   </section>
 
   <section class="home-section" aria-labelledby="explore">
@@ -219,8 +215,8 @@
   </div>
 
   <section aria-labelledby="books">
-    <h2 id="books">Learn with the books</h2>
-    <p>Two books by Zhongkai Fu turn the TensorSharp source into guided implementation journeys.</p>
+    <h2 id="books">Learn with the book</h2>
+    <p>Follow Qwen inference and agentic runtimes through the TensorSharp and TensorAgent source with Zhongkai Fu’s companion book.</p>
     <div class="books-grid">
       <article class="book-card" aria-labelledby="book-B0HJQ4VQ31-title">
         <a class="book-cover-link" href="https://www.amazon.com/dp/B0HJQ4VQ31" target="_blank" rel="noopener">
@@ -237,29 +233,9 @@
           </div>
         </div>
       </article>
-      <article class="book-card" aria-labelledby="book-B0H9P44QZZ-title">
-        <a class="book-cover-link" href="https://www.amazon.com/dp/B0H9P44QZZ" target="_blank" rel="noopener">
-          <img class="book-cover" src="assets/from-tensors-to-tokens-cover.jpg" alt="Cover of From Tensors to Tokens: Building a Multimodal LLM Inference Engine from Scratch with TensorSharp and Gemma 4 E4B by Zhongkai Fu" width="1000" height="1430" loading="lazy">
-        </a>
-        <div class="book-card-copy">
-          <p class="book-kicker">Gemma 4 · Multimodal inference</p>
-          <h3 id="book-B0H9P44QZZ-title">From Tensors to Tokens</h3>
-          <p class="book-subtitle">Building a Multimodal LLM Inference Engine from Scratch with TensorSharp and Gemma 4 E4B</p>
-          <p>Build a multimodal inference engine in C# and .NET using Gemma 4 E4B. Work through tensor storage, GGUF loading, quantization, and tokenization, then explore image, video, and audio inputs, numerical checks, caching, and batching.</p>
-          <div class="btn-row">
-            <a class="btn" href="https://www.amazon.com/dp/B0H9P44QZZ" target="_blank" rel="noopener">Buy on Amazon ↗</a>
-            <a class="btn secondary" href="book.html#why-read">Explore the book →</a>
-          </div>
-        </div>
-      </article>
     </div>
   </section>
 
-  <section class="home-support" aria-labelledby="support">
-    <h2 id="support">Support the project</h2>
-    <p>TensorSharp and TensorAgent are free. If they help you, a coffee supports continued development.</p>
-    <a href="https://buymeacoffee.com/zhongkaifu" target="_blank" rel="noopener"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" width="180" height="50" loading="lazy"></a>
-  </section>
 
 </main>
 </body>

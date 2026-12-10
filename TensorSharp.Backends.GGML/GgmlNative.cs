@@ -2592,6 +2592,27 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_ZeroCachedCudaCopies(IntPtr* keys, long* lengths, int count);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal readonly record struct ResidentF32Copy(IntPtr Source, IntPtr Target, long SourceOffset, long TargetOffset,
+            long RowBytes, long Rows, long SourceStride, long TargetStride);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CopyResidentF32State(ResidentF32Copy* copies, int count);
+
+        internal static unsafe bool TryCopyResidentF32State(ReadOnlySpan<ResidentF32Copy> copies)
+        {
+            int result;
+            fixed (ResidentF32Copy* p = copies)
+                result = TSGgml_CopyResidentF32State(p, copies.Length);
+            if (result < 0) throw new InvalidOperationException("GGML resident state copy failed: " + GgmlBasicOps.LastNativeError());
+            return result == 1;
+        }
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_CopyDeviceCopyRanges(
             IntPtr srcKey, long srcBytes, IntPtr dstKey, long dstBytes,
             long* srcOffsets, long* dstOffsets, long* lengths, int count, int zeroDst);
@@ -4019,6 +4040,15 @@ internal enum GgmlIndexReductionOp
             fixed (long* o = offsets)
             fixed (long* l = lengths)
                 CheckResult(TSGgml_UploadHostBufferRanges(ptr, o, l, offsets.Length), "upload_host_buffer_ranges");
+        }
+
+        public static unsafe bool TryZeroCachedCudaCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
+        {
+            if (keys.Length != lengths.Length)
+                throw new ArgumentException("keys and lengths must have the same length.");
+            fixed (IntPtr* k = keys)
+            fixed (long* l = lengths)
+                return TSGgml_ZeroCachedCudaCopies(k, l, keys.Length) == 1;
         }
 
         /// <summary>

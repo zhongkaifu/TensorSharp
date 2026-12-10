@@ -254,6 +254,162 @@
           "role": "projector"
         }
       ]
+    },
+    {
+      "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "architecture": "qwen4exp",
+      "metadata_url": "https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/revision/85a51187d937d87d799be9a10fa30732ee31432c?blobs=true",
+      "repository_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c",
+      "metadata_sha256": "70d619c758c187bcaba850c3a6e4d52ac7de16161a33501cbd7f36f2b9cb40c8",
+      "metadata_bytes": 27823,
+      "gated": false,
+      "config": "config/qwen4-35b-a3b.json",
+      "base_model": "Qwen/Qwen4-35B-A3B",
+      "license": "apache-2.0",
+      "publisher_reference": "config/qwen4-35b-a3b.json",
+      "files": [
+        {
+          "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "size_bytes": 24719106144,
+          "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+          "role": "weights"
+        },
+        {
+          "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "size_bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+          "role": "weights"
+        },
+        {
+          "path": "mmproj-F16.gguf",
+          "size_bytes": 899283200,
+          "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6",
+          "role": "projector"
+        }
+      ]
+    },
+    {
+      "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "architecture": "qwen4exp",
+      "metadata_url": "https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/revision/85a51187d937d87d799be9a10fa30732ee31432c?blobs=true",
+      "repository_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c",
+      "metadata_sha256": "70d619c758c187bcaba850c3a6e4d52ac7de16161a33501cbd7f36f2b9cb40c8",
+      "metadata_bytes": 27823,
+      "gated": false,
+      "config": "config/qwen4-35b-a3b-cuda.json",
+      "base_model": "Qwen/Qwen4-35B-A3B",
+      "license": "apache-2.0",
+      "publisher_reference": "config/qwen4-35b-a3b.json",
+      "files": [
+        {
+          "path": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+          "size_bytes": 20516282464,
+          "sha256": "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",
+          "role": "weights"
+        },
+        {
+          "path": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+          "size_bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+          "role": "weights"
+        },
+        {
+          "path": "mmproj-F16.gguf",
+          "size_bytes": 899283200,
+          "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6",
+          "role": "projector"
+        }
+      ]
+    },
+    {
+      "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "architecture": "qwen4exp",
+      "metadata_url": "https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/revision/85a51187d937d87d799be9a10fa30732ee31432c?blobs=true",
+      "repository_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c",
+      "metadata_sha256": "70d619c758c187bcaba850c3a6e4d52ac7de16161a33501cbd7f36f2b9cb40c8",
+      "metadata_bytes": 27823,
+      "gated": false,
+      "config": "config/agent-qwen4-35b-a3b.json",
+      "base_model": "Qwen/Qwen4-35B-A3B",
+      "license": "apache-2.0",
+      "publisher_reference": "config/qwen4-35b-a3b.json",
+      "files": [
+        {
+          "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "size_bytes": 24719106144,
+          "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+          "role": "weights"
+        },
+        {
+          "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "size_bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+          "role": "weights"
+        }
+      ]
+    },
+    {
+      "repository": "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
+      "revision": "968bfc9877f4b31a46abe753342e83eb85fb830d",
+      "architecture": "qwen4exp",
+      "metadata_url": "https://huggingface.co/api/models/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/revision/968bfc9877f4b31a46abe753342e83eb85fb830d?blobs=true",
+      "repository_url": "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d",
+      "metadata_sha256": "28b4d49c1d6a6aadbd0f393e1dad28aaa178e794c5efda8ddbcb23ceb137f5f2",
+      "metadata_bytes": 13714,
+      "gated": false,
+      "config": "config/qwen4-35b-a3b.json",
+      "base_model": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "files": [
+        {
+          "path": "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+          "size_bytes": 431124512,
+          "sha256": "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+          "role": "drafter"
+        }
+      ]
+    },
+    {
+      "repository": "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
+      "revision": "968bfc9877f4b31a46abe753342e83eb85fb830d",
+      "architecture": "qwen4exp",
+      "metadata_url": "https://huggingface.co/api/models/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/revision/968bfc9877f4b31a46abe753342e83eb85fb830d?blobs=true",
+      "repository_url": "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d",
+      "metadata_sha256": "28b4d49c1d6a6aadbd0f393e1dad28aaa178e794c5efda8ddbcb23ceb137f5f2",
+      "metadata_bytes": 13714,
+      "gated": false,
+      "config": "config/local/qwen4-35b-a3b-cuda-dflash2.json",
+      "base_model": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "files": [
+        {
+          "path": "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+          "size_bytes": 431124512,
+          "sha256": "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+          "role": "drafter"
+        }
+      ]
+    },
+    {
+      "repository": "foobarbif/Qwen4-35B-A3B-DFlash2-GGUF",
+      "revision": "968bfc9877f4b31a46abe753342e83eb85fb830d",
+      "architecture": "qwen4exp",
+      "metadata_url": "https://huggingface.co/api/models/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/revision/968bfc9877f4b31a46abe753342e83eb85fb830d?blobs=true",
+      "repository_url": "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/968bfc9877f4b31a46abe753342e83eb85fb830d",
+      "metadata_sha256": "28b4d49c1d6a6aadbd0f393e1dad28aaa178e794c5efda8ddbcb23ceb137f5f2",
+      "metadata_bytes": 13714,
+      "gated": false,
+      "config": "config/agent-qwen4-35b-a3b.json",
+      "base_model": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "files": [
+        {
+          "path": "dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+          "size_bytes": 431124512,
+          "sha256": "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+          "role": "drafter"
+        }
+      ]
     }
   ]
 }

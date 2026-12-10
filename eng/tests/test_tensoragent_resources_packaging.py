@@ -32,7 +32,7 @@ class DesktopResourcePublishingTests(unittest.TestCase):
             project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
             properties = ET.SubElement(project, "PropertyGroup")
             for name, value in {
-                "TargetFramework": "net10.0",
+                "TargetFramework": "net11.0",
                 "TensorAgentPlatform": "windows",
                 "EnableDefaultItems": "false",
                 "UseAppHost": "false",
@@ -104,7 +104,7 @@ class DesktopResourcePublishingTests(unittest.TestCase):
             metadata = json.loads(metadata_path.read_text(encoding="utf-8-sig"))
             self.assertEqual(metadata["Properties"]["Platform"], "x64")
             output_path = metadata["Properties"]["OutputPath"].replace("\\", "/")
-            self.assertEqual(output_path, "bin/x64/Release/net10.0/win-x64/")
+            self.assertEqual(output_path, "bin/x64/Release/net11.0/win-x64/")
             self.assertEqual(
                 {item["RelativePath"].replace("\\", "/")
                  for item in metadata["Items"]["ResolvedFileToPublish"]},

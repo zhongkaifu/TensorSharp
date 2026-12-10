@@ -113,8 +113,8 @@ namespace TensorSharp.Runtime.Speculative
             return SelectDrafts(tokens, conf, n, ctx.MaxTokens, draftOut);
         }
 
-        private int[][] _narrowTokens;
-        private float[][] _narrowConf;
+        private int[][]? _narrowTokens;
+        private float[][]? _narrowConf;
 
         /// <summary>The cumulative-confidence gate over one drafted block: keeps the
         /// longest prefix (at most <paramref name="maxTokens"/>) whose product of

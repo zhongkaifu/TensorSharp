@@ -94,11 +94,11 @@ public sealed class FindSkillsHostTests : IDisposable
             (messages, _, _) =>
             {
                 if (messages.LastOrDefault() is { Role: "tool" } toolResult)
-                    Assert.False(toolResult.Content.StartsWith("Error:", StringComparison.Ordinal), toolResult.Content);
+                    Assert.False(Assert.IsType<string>(toolResult.Content).StartsWith("Error:", StringComparison.Ordinal), toolResult.Content);
                 if (round < workflow.Length)
                     return Task.FromResult(new SkillTurnOutput(new ParsedOutput { ToolCalls = [workflow[round++]] }));
-                Assert.Contains(messages, message => message.Role == "tool" && message.Content.Contains("product.txt", StringComparison.Ordinal));
-                string scriptResult = messages.Last(message => message.Role == "tool").Content;
+                Assert.Contains(messages, message => message.Role == "tool" && message.Content?.Contains("product.txt", StringComparison.Ordinal) == true);
+                string scriptResult = Assert.IsType<string>(messages.Last(message => message.Role == "tool").Content);
                 Assert.True(scriptResult.Contains("answer=42", StringComparison.Ordinal), scriptResult);
                 return Task.FromResult(new SkillTurnOutput(new ParsedOutput { Content = "Saved the verified arithmetic report." }));
             }, plan.LoopOptions);
@@ -207,7 +207,7 @@ public sealed class FindSkillsHostTests : IDisposable
             (messages, _, _) =>
             {
                 if (messages.LastOrDefault() is { Role: "tool" } toolResult)
-                    results.Add(toolResult.Content);
+                    results.Add(Assert.IsType<string>(toolResult.Content));
                 return Task.FromResult(round < workflow.Length
                     ? new SkillTurnOutput(new ParsedOutput { ToolCalls = [workflow[round++]] })
                     : new SkillTurnOutput(new ParsedOutput { Content = "Saved the report: 6 x 7 = 42." }));

@@ -1419,7 +1419,7 @@ public sealed class QwenImage21LoraSetTests : IDisposable
     [InlineData("Qwen2.1_Anime_consistency.safetensors", null, "224 low-rank update(s), rank 32, scale 1")]
     [InlineData("Qwen-Image-2.1-Object-Remover-Bbox-turbo-4000.safetensors", null, "224 low-rank update(s), rank 16, scale 1")]
     [InlineData("Qwen-Image-2.1-Object-Mover-Bbox-Preview-5000.safetensors", null, "224 low-rank update(s), rank 16, scale 1")]
-    public void RealArticleLoras_LoadCompletelyAgainstTheCheckpoint(string file, string config, string expected)
+    public void RealArticleLoras_LoadCompletelyAgainstTheCheckpoint(string file, string? config, string expected)
     {
         string dir = Environment.GetEnvironmentVariable("TENSORSHARP_QWEN21_LORA_DIR")!;
         string dit = Environment.GetEnvironmentVariable("TENSORSHARP_QWEN21_DIT");

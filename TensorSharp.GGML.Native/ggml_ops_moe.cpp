@@ -457,6 +457,7 @@ namespace
         const float* gate_bias = nullptr;
         const float* up_bias = nullptr;
         const float* down_bias = nullptr;
+        std::array<const float*, 3> expert_scales{};
 
         // Optional f32 [seq_len, n_used] multiplier on the single expert projection of
         // the ReLU-squared activation, applied to the matmul output BEFORE the
@@ -506,6 +507,7 @@ namespace
         // over the UNSHARDED expert stack and the ranks differ only in where
         // the single result lands (HostMoeSegment::tp_reduced).
         bool allow_device_stream = true;
+        bool q8_nvfp4_activations = false;
     };
 
     // MoE CPU offload: the batch size at or above which an offloaded layer is
@@ -1069,10 +1071,18 @@ namespace
         ggml_tensor* up_bias_t = nullptr;
         ggml_tensor* down_bias_t = nullptr;
         ggml_tensor* route_up_scale_t = nullptr;
+        std::array<ggml_tensor*, 3> expert_scales{};
         std::int64_t gate_bias_dim = 0;
         std::size_t hidden_bytes = 0;
         float* out_buffer_ptr = nullptr;
     };
+
+    void upload_expert_scales(const std::array<ggml_tensor*, 3>& tensors, const MoEFFNGraphParams& p)
+    {
+        for (std::size_t i = 0; i < tensors.size(); ++i)
+            if (tensors[i] != nullptr)
+                ggml_backend_tensor_set(tensors[i], p.expert_scales[i], 0, ggml_nbytes(tensors[i]));
+    }
 
     int moe_ffn_execute_on_cpu(
         ggml_context* ctx,
@@ -1176,6 +1186,7 @@ namespace
             ggml_backend_tensor_set(b.route_up_scale_t, p.route_up_scales, 0,
                 static_cast<std::size_t>(p.seq_len) *
                 static_cast<std::size_t>(p.n_used) * sizeof(float));
+        upload_expert_scales(b.expert_scales, p);
 
         if (b.post_expert_norm_t != nullptr)
             ggml_backend_tensor_set(b.post_expert_norm_t, p.post_expert_norm, 0,
@@ -1436,6 +1447,14 @@ namespace
         }
         ggml_tensor* route_up_scale_t = p.route_up_scales != nullptr
             ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, seq_len) : nullptr;
+        std::array<ggml_tensor*, 3> expert_scales{};
+        for (std::size_t i = 0; i < expert_scales.size(); ++i)
+        {
+            if (p.expert_scales[i] == nullptr) continue;
+            expert_scales[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, num_experts);
+            ggml_set_input(expert_scales[i]);
+            ggml_set_output(expert_scales[i]);
+        }
 
         // Optional per-expert biases. ggml_add_id consumes a 2D [bias_dim, num_experts]
         // f32 tensor and adds bias[:, ids[u, t]] to result[:, u, t].
@@ -1599,6 +1618,8 @@ namespace
             set_last_error("MoE prefill: failed to build gate/up projections.");
             return 0;
         }
+        gate_proj = tsg::apply_moe_expert_scale(ctx, gate_proj, expert_scales[0], ids_t);
+        up_proj = tsg::apply_moe_expert_scale(ctx, up_proj, expert_scales[1], ids_t);
 
         ggml_tensor* activated = nullptr;
         switch (activation_type)
@@ -1646,6 +1667,7 @@ namespace
             set_last_error("MoE prefill: ggml_mul_mat_id(down) failed.");
             return 0;
         }
+        down_proj = tsg::apply_moe_expert_scale(ctx, down_proj, expert_scales[2], ids_t);
 
         if (down_bias_t != nullptr)
         {
@@ -1743,6 +1765,18 @@ namespace
         }
         ggml_build_forward_expand(graph, output);
 
+        if (p.q8_nvfp4_activations)
+            for (int i = 0; i < ggml_graph_n_nodes(graph); ++i)
+            {
+                ggml_tensor* node = ggml_graph_node(graph, i);
+                if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->type == GGML_TYPE_NVFP4
+                    && !ggml_prec_set_src(node, GGML_PREC_Q8, 1))
+                {
+                    set_last_error("MoE prefill: an NVFP4 product refused the q8 activation precision.");
+                    return 0;
+                }
+            }
+
         // --- MoE CPU offload: host compute, or accelerator with streamed experts ---
         // An offloaded layer never gets a PERMANENT device copy of its experts.
         // How it is evaluated still depends on the batch: at decode the host
@@ -1756,23 +1790,32 @@ namespace
             p.allow_device_stream &&
             stream_threshold > 0 &&
             seq_len >= stream_threshold &&
-            g_backend != nullptr;
+            dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
 
-        if (stream_experts && p.post_expert_norm != nullptr)
+        // The host takes a few hundred rows in about the time the stream would. On a wider step, first try streaming
+        // smaller batches of this layer's expert work when the full batch does not fit.
+        constexpr int kHostFallbackRows = 512;
+        const bool host_fallback = p.run_on_cpu && seq_len <= kHostFallbackRows;
+        if (stream_experts && (p.post_expert_norm != nullptr || host_fallback))
         {
-            // Spark evaluates an offloaded layer once on the pinned device
-            // (rank 0 under TP). Resident TP expert slices never enter this
-            // path. A complete expert stack plus scratch must fit even though
-            // uploads are filtered to the experts routed in this batch.
+            // A complete expert stack plus scratch must fit even though uploads
+            // are filtered to the experts routed in this batch; where it does
+            // not, the layer's rows run on the host. (Spark evaluates an
+            // offloaded layer once on the pinned device, rank 0 under TP.) Every
+            // family's short step is checked: Qwen4-35B-A3B UD-Q4_K_XL with
+            // 17 GB of resident experts on a 24 GB A5000 found no 480 MB for a
+            // 132-row step of four new requests, and the step failed them all.
             MoeStreamMemoryPlan plan;
             stream_experts = plan_moe_stream_memory(graph, plan);
             struct LastDecision { const char* reason = nullptr; std::size_t required = 0, reusable = 0; };
             static thread_local LastDecision last[TSG_MAX_DEVICES];
             auto& previous = last[tsg::g_active_rank];
-            if (previous.reason != plan.reason || previous.required != plan.required || previous.reusable != plan.reusable)
+            // Spark's every decision (its benchmark parses them); another family's only when its rows stay on the host.
+            const bool report = p.post_expert_norm != nullptr || !stream_experts;
+            if (report && (previous.reason != plan.reason || previous.required != plan.required || previous.reusable != plan.reusable))
             {
-                std::fprintf(stderr, "[muse-spark-stream] rank=%d rows=%d decision=%s reason=%s required=%zu free=%zu reusable=%zu\n",
-                    tsg::g_active_rank, seq_len, stream_experts ? "stream" : "cpu", plan.reason,
+                std::fprintf(stderr, "[%s] rank=%d rows=%d decision=%s reason=%s required=%zu free=%zu reusable=%zu\n",
+                    p.post_expert_norm != nullptr ? "muse-spark-stream" : "moe-stream", tsg::g_active_rank, seq_len, stream_experts ? "stream" : "cpu", plan.reason,
                     plan.required, plan.free, plan.reusable);
                 std::fflush(stderr);
                 previous = { plan.reason, plan.required, plan.reusable };
@@ -1795,6 +1838,7 @@ namespace
             b.up_bias_t = up_bias_t;
             b.down_bias_t = down_bias_t;
             b.route_up_scale_t = route_up_scale_t;
+            b.expert_scales = expert_scales;
             b.gate_bias_dim = gate_bias_dim;
             b.hidden_bytes = hidden_bytes;
             b.out_buffer_ptr = residual_mode ? residual_in_out : hidden_out;
@@ -1922,6 +1966,15 @@ namespace
         // shared across ops but prefill is serialized under the GPU compute lock.
         // Falls back to per-call allocation when the backend has no reuse path.
         BufferHandle backend_buffer(nullptr);
+        // A streamed layer's expert stacks, input and routes are leaves this graph's allocator places (the prefetch's
+        // staging buffer aside): kept for the whole graph. Freed after their last read, the allocator put the following
+        // nodes over them, and ggml-cuda's fused gate/up/GLU MMQ kernel (one kernel for the three nodes) then wrote the
+        // GLU output over the gate stack while still reading it: ggml's fusion overlap check skips leaves, which it takes
+        // for weights in their own buffers. Qwen4-35B-A3B UD-IQ4_XS with --n-cpu-moe 20 on an A5000: every prompt of 128
+        // rows or more decoded NaN. Graph outputs are never freed, so nothing is placed over them.
+        if (stream_experts)
+            for (ggml_tensor* leaf : { hidden_t, gate_w, up_w, down_w, ids_t, weights_t })
+                if (leaf != nullptr) ggml_set_output(leaf);
         // A streamed offload graph runs BETWEEN two slices of the outer
         // whole-model graph, whose tensors are placed in the shared reuse
         // allocator; re-planning that allocator here would move them out from
@@ -1934,6 +1987,34 @@ namespace
             backend_buffer.value = ggml_backend_alloc_ctx_tensors(ctx, g_backend);
             if (backend_buffer.value == nullptr)
             {
+                if (stream_experts)
+                {
+                    if (host_fallback)
+                    {
+                        MoEFFNGraphParams on_host = p;
+                        on_host.allow_device_stream = false;
+                        return moe_ffn_prefill_graph_impl(on_host);
+                    }
+                    // The preceding segment has already written KV and recurrent state. Shrink only this layer's
+                    // token-independent expert work, reusing the input and routes the segment already produced.
+                    const int batch = std::max(kHostFallbackRows, seq_len / 4);
+                    for (int row = 0; row < seq_len; row += batch)
+                    {
+                        MoEFFNGraphParams part = p;
+                        const std::size_t values = static_cast<std::size_t>(row) * hidden_dim;
+                        const std::size_t routes = static_cast<std::size_t>(row) * n_used;
+                        part.seq_len = std::min(batch, seq_len - row);
+                        part.hidden_in += values;
+                        if (residual_mode) part.residual_in_out += values;
+                        else part.hidden_out += values;
+                        part.selected_experts += routes;
+                        part.routing_weights += routes;
+                        if (p.route_up_scales != nullptr) part.route_up_scales += routes;
+                        if (!moe_ffn_prefill_graph_impl(part)) return 0;
+                        host_read_barrier();
+                    }
+                    return 1;
+                }
                 set_last_error("MoE prefill: failed to allocate backend buffer for graph tensors.");
                 return 0;
             }
@@ -2022,6 +2103,7 @@ namespace
             ggml_backend_tensor_set(route_up_scale_t, p.route_up_scales, 0,
                 static_cast<std::size_t>(seq_len) *
                 static_cast<std::size_t>(n_used) * sizeof(float));
+        upload_expert_scales(expert_scales, p);
 
         // Per-expert biases: small (n_experts × ffn_dim or hidden_dim × 4 bytes).
         // Upload directly from the caller's host arrays each call.
@@ -2052,7 +2134,7 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
         if (stream_experts && standalone_mode && activation_type == 0 && swiglu_limit <= 0.0f && up_w != nullptr && !fused_gate_up
             && !single_projection_activation && gate_bias_t == nullptr && up_bias_t == nullptr && down_bias_t == nullptr
-            && post_expert_norm_t == nullptr && route_up_scale_t == nullptr
+            && post_expert_norm_t == nullptr && route_up_scale_t == nullptr && !expert_scales[0] && !expert_scales[1] && !expert_scales[2]
             && tsm::moe_mm_supported(g_backend, gate_type, up_type, down_type, hidden_dim, n_ff, num_experts, n_used))
         {
             experts_on_tsm = tsm::moe_mm_encode(g_backend, hidden_t, ids_t, weights_t, gate_w, up_w, down_w, hidden_out_t,
@@ -2178,7 +2260,8 @@ namespace
             && p.activation_type != MOE_ACT_GEGLU_SPLIT)
             return 0;
         if (p.up_data == nullptr || p.gate_bias != nullptr || p.up_bias != nullptr || p.down_bias != nullptr
-            || p.route_up_scales != nullptr || p.post_expert_norm != nullptr)
+            || p.route_up_scales != nullptr || p.post_expert_norm != nullptr
+            || p.expert_scales[0] != nullptr || p.expert_scales[1] != nullptr || p.expert_scales[2] != nullptr || p.q8_nvfp4_activations)
             return 0;
         ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
         if (dev == nullptr || !prefers_device_local_cache(dev) || moe_hot_tier_find(p.gate_data) != nullptr)
@@ -2529,6 +2612,17 @@ namespace
 
 namespace tsg
 {
+    ggml_tensor* apply_moe_expert_scale(ggml_context* ctx, ggml_tensor* product,
+        ggml_tensor* scales, ggml_tensor* ids)
+    {
+        if (scales == nullptr) return product;
+        // Keep the reshape, repeat and gather adjacent to the product for ggml CUDA's scaled NVFP4 fusion.
+        const auto experts = ggml_nelements(scales);
+        ggml_tensor* table = ggml_reshape_3d(ctx, scales, 1, experts, 1);
+        ggml_tensor* rows = ggml_repeat_4d(ctx, table, 1, experts, ids->ne[1], 1);
+        return ggml_mul(ctx, product, ggml_get_rows(ctx, rows, ids));
+    }
+
     int moe_stream_rows_threshold() { return moe_offload_stream_batch_threshold(); }
     bool moe_stage_prefetch_enabled() { return stage_prefetch_enabled_impl(); }
     void moe_stage_prefetch_start(const HostMoeSegment& hm) { stage_prefetch_start_impl(hm); }
@@ -2582,6 +2676,7 @@ namespace tsg
         int activation_type, float oai_alpha, float oai_limit,
         bool allow_device_stream,
         const float* route_up_scales,
+        const std::array<const float*, 3>& expert_scales, bool q8_nvfp4_activations,
         float swiglu_limit)
     {
         MoEFFNGraphParams p;
@@ -2621,6 +2716,8 @@ namespace tsg
         p.run_on_cpu = true;
         p.allow_device_stream = allow_device_stream;
         p.route_up_scales = route_up_scales;
+        p.expert_scales = expert_scales;
+        p.q8_nvfp4_activations = q8_nvfp4_activations;
         p.swiglu_limit = activation_type == 0 ? swiglu_limit : 0.0f;
         // A prompt-width layer whose stacks exceed the staging bound streams them a group of experts at a time.
         if (const int per_group = moe_grouped_experts_per_group(p, 0, false))
@@ -2939,7 +3036,8 @@ namespace tsg
                 cold.up_data,   cold.up_type,   cold.up_ne0,   cold.up_ne1,   cold.up_bytes,
                 cold.down_data, cold.down_type, cold.down_ne0, cold.down_ne1, cold.down_bytes,
                 cold.gate_bias, cold.up_bias, cold.down_bias,
-                cold.activation, cold.oai_alpha, cold.oai_limit, allow_device_stream, nullptr, cold.swiglu_limit);
+                cold.activation, cold.oai_alpha, cold.oai_limit, allow_device_stream, nullptr, cold.expert_scales,
+                cold.q8_nvfp4_activations, cold.swiglu_limit);
             if (ok) host_read_barrier();
             return ok;
         }
@@ -2995,7 +3093,7 @@ namespace tsg
             hm.down_data, hm.down_type, hm.down_ne0, hm.down_ne1, hm.down_bytes,
             hm.gate_bias, hm.up_bias, hm.down_bias,
             hm.activation, hm.oai_alpha, hm.oai_limit,
-            allow_device_stream, up_scales, hm.swiglu_limit);
+            allow_device_stream, up_scales, hm.expert_scales, hm.q8_nvfp4_activations, hm.swiglu_limit);
         // A batch that took the device stream publishes its result through
         // finalize_compute_with_download, which on Metal with async compute only
         // QUEUES a blit into `out`. The seam reads `out` as soon as this returns
@@ -3023,7 +3121,7 @@ namespace tsg
         if (stream_from <= 0 || hm.seq_len < stream_from) return false;
         if (hm.hot_tier != nullptr || hm.verify_gpu != nullptr || hm.tp_reduced != 0 || hm.activation != 0
             || hm.swiglu_limit > 0.0f || hm.up_data == nullptr || hm.gate_bias != nullptr || hm.up_bias != nullptr
-            || hm.down_bias != nullptr)
+            || hm.down_bias != nullptr || hm.has_expert_scales())
             return false;
         const std::int64_t T = hm.seq_len, acts = static_cast<std::int64_t>(hm.hidden) * T;
         const std::int64_t routes = static_cast<std::int64_t>(hm.n_used) * T;
@@ -3690,7 +3788,7 @@ extern "C"
                     gate_data, gate_type, gate_ne0, gate_ne1, gate_total_bytes,
                     up_data, up_type, up_ne0, up_ne1, up_total_bytes,
                     down_data, down_type, down_ne0, down_ne1, down_total_bytes,
-                    nullptr, nullptr, nullptr, MOE_ACT_SWIGLU_SPLIT, 1.702f, 7.0f, true, nullptr, swiglu_limit) ? 1 : 0;
+                    nullptr, nullptr, nullptr, MOE_ACT_SWIGLU_SPLIT, 1.702f, 7.0f, true, nullptr, {}, false, swiglu_limit) ? 1 : 0;
             MoEFFNGraphParams p;
             p.hidden_in = const_cast<float*>(hidden_in);
             p.hidden_out = hidden_out;

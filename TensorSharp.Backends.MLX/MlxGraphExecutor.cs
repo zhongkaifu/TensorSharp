@@ -18,6 +18,7 @@ namespace TensorSharp.MLX
     /// </summary>
     public sealed partial class MlxGraphExecutor : TensorGraphExecutor
     {
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2255", Justification = "Registers the backend when its assembly loads.")]
         [ModuleInitializer]
         internal static void Register()
         {
@@ -35,7 +36,22 @@ namespace TensorSharp.MLX
             DeviceResidency.RegisterSynchronizer(typeof(MlxAllocator), _ => MlxBackend.Synchronize());
         }
 
-        public MlxGraphExecutor(IAllocator allocator) : base(allocator) { }
+        public MlxGraphExecutor(IAllocator allocator) : base(allocator)
+        {
+            bool deviceGreedy = Environment.GetEnvironmentVariable("TS_MLX_DEVICE_GREEDY") != "0";
+            bool sparseQsa = Environment.GetEnvironmentVariable("TS_MLX_SPARSE_QSA") == "1" && DeviceTopKAndMask
+                && Environment.GetEnvironmentVariable("TS_MLX_LIGHTNING_INDEXER") != "0";
+            Capabilities = base.Capabilities with
+            {
+                GreedyIdOutputs = deviceGreedy,
+                GreedyPromptIds = deviceGreedy,
+                StructuralCausalMasks = Environment.GetEnvironmentVariable("TS_MLX_STRUCTURAL_CAUSAL_MASKS") != "0",
+                SparsePrefillSelectedCells = sparseQsa,
+                SparseDecodeSelectedCells = sparseQsa && Environment.GetEnvironmentVariable("TS_MLX_SPARSE_QSA_DECODE") == "1",
+            };
+        }
+
+        public override GraphCapabilities Capabilities { get; }
 
         /// <summary>The residual add and the next RMSNorm as MLX's fused kernel (the per-op layer's
         /// TryAddRmsNorm).</summary>
@@ -75,7 +91,8 @@ namespace TensorSharp.MLX
 
         protected override bool Fuses(GraphFusion kind)
             => kind is GraphFusion.DeltaNetPrep or GraphFusion.GatedRmsNorm or GraphFusion.SwigluFfn or GraphFusion.RoutedExperts
-                or GraphFusion.GegluRoutedExperts or GraphFusion.FullAttention or GraphFusion.HeadRotary;
+                or GraphFusion.GegluRoutedExperts or GraphFusion.FullAttention or GraphFusion.HeadRotary
+                || (kind == GraphFusion.QsaAttention && Capabilities.SparsePrefillSelectedCells);
 
         /// <summary>The delta rule's prep and the gated norm after it as one Metal kernel each
         /// (MlxNative.GraphKernels).</summary>
@@ -86,6 +103,7 @@ namespace TensorSharp.MLX
             if (kind == GraphFusion.GegluRoutedExperts) return TryGegluRoutedExperts(inputs, weights, ip, results);
             if (kind == GraphFusion.FullAttention) return TryFullAttention(inputs, fp, results);
             if (kind == GraphFusion.HeadRotary) return TryHeadRotary(inputs, ip, fp, results);
+            if (kind == GraphFusion.QsaAttention) return TrySparseQsaAttention(inputs, ip, fp, results);
             foreach (Tensor t in inputs)
                 if (t == null || !(t.Storage is MlxStorage) || t.ElementType != DType.Float32) return false;
             float eps = fp != null && fp.Length > 0 ? fp[0] : 1e-6f;
@@ -340,6 +358,7 @@ namespace TensorSharp.MLX
         /// gathered products, one each, which read an expert's matrix once a route. A prompt chunk's many routes take the host's
         /// grouping instead (<see cref="TryRoutedExpertRows"/>: each expert once over its rows).</summary>
         private const int MaxDeviceRouteRows = 16;
+        private const int MaxDeviceRoutePicks = 64;
 
         /// <summary>
         /// The routes' products of one stack on the device: row r of the result [routes, set.Ne1] is expert ids[r]'s product with
@@ -376,18 +395,16 @@ namespace TensorSharp.MLX
         }
 
         /// <summary>
-        /// A router's top K on the device (2..64 picks of at most 4,096 columns, <see cref="MaxDeviceRouteRows"/> rows at most):
-        /// argpartition for the K largest, then those K ordered by value, largest first. The tensor executor's top K reads the
-        /// scores back and picks on the host, a GPU round trip a layer (Inkling 2 Mini on MLX: 48 a token). Exact ties are
-        /// ordered as MLX's sort leaves them, not to the lower column; vocabulary-wide picks (greedy and draft heads) stay on
-        /// the host.
+        /// A narrow router's top K on the device (2..64 picks of at most 4,096 columns, <see cref="MaxDeviceRouteRows"/> rows
+        /// at most): argpartition for the K largest, then those K ordered by value, largest first. Exact ties are ordered
+        /// as MLX's sort leaves them. Large selections and vocabulary-wide top-1 use their own device paths.
         /// </summary>
         protected override Value TopK(Tensor x, int k, RunState run)
         {
             long cols = x.Sizes[^1], rows = x.ElementCount() / Math.Max(1, cols);
             if (DirectProducts || x.Storage is not MlxStorage || x.ElementType != DType.Float32 || !x.IsContiguous()
-                || rows < 1 || rows > MaxDeviceRouteRows || k < 2 || k > 64 || k >= cols || cols > 4096)
-                return base.TopK(x, k, run);
+                || rows < 1 || rows > MaxDeviceRouteRows || k < 2 || k > MaxDeviceRoutePicks || k >= cols || cols > 4096)
+                return WideTopK(x, k, run) ?? base.TopK(x, k, run);
             MlxNative.MlxArray xa = default, x2 = default, neg = default, part = default, cand = default, candI = default, candNeg = default,
                 order = default, orderI = default, ids = default;
             try
@@ -621,6 +638,8 @@ namespace TensorSharp.MLX
                 for (int j = 0; j < k; j++) sum += w[r * k + j] = MathF.Exp(l[b + ids[r * k + j]] - top);
                 for (int j = 0; j < k; j++) w[r * k + j] = (float)(w[r * k + j] / sum);
             }
+
+            if (TrySortedExpertPrefill(x, ids, w, gate, up, down, k, rows, results)) return true;
 
             // Slots (row * k + j) grouped by expert; the pieces come back in that order and are put back in slot order.
             var byExpert = new List<int>[experts];
@@ -1150,6 +1169,23 @@ namespace TensorSharp.MLX
             finally
             {
                 foreach (var a in new[] { xa, sq, sum, norm, floor, denom, r }) MlxNative.FreeArray(a);
+            }
+        }
+
+        protected override Tensor Sqrt(Tensor x)
+        {
+            if (x.Storage is not MlxStorage || x.ElementType != DType.Float32) return base.Sqrt(x);
+            MlxNative.MlxArray source = default, result = default;
+            try
+            {
+                source = View(x);
+                result = MlxNative.Unary(MlxNative.MlxUnaryOp.Sqrt, source);
+                return Wrap(result, x.Sizes);
+            }
+            finally
+            {
+                MlxNative.FreeArray(source);
+                MlxNative.FreeArray(result);
             }
         }
 

@@ -31,21 +31,21 @@
 
 <p>Desktop path: choose the Mac Apple Silicon DMG or Windows x64 MSI on the release page, install and open it, then <strong>☰ → Models → Download → Use</strong> and send a message. PKG/ZIP alternatives exist; Windows may need WebView2. The built-in catalog starts at 12 GB system RAM and downloads weights separately. Older releases may lack desktop assets; <a href="tensoragent.html">Desktop install and first chat</a> covers package verification and limits.</p>
 
-<p>The CLI/server also have <a href="https://github.com/zhongkaifu/TensorSharp/releases">self-contained release archives</a> for Windows/Linux x64 CPU/CUDA and macOS arm64. Packages reflect their own tag, not every current-source feature. The commands below build source; they do not validate downloaded release archives.</p>
+<p><a href="https://github.com/zhongkaifu/TensorSharp/releases/latest">Stable CLI/server archives</a> cover Windows/Linux x64 (CPU/CUDA), macOS arm64, and NVIDIA DGX Spark (Linux arm64 CUDA/GB10). Extract the archive and run <code>TensorSharp.Cli</code> or <code>TensorSharp.Server.Host</code> (append <code>.exe</code> on Windows) with <code>--help</code>. Use that executable in place of <code>dotnet run … --</code> in the examples below and keep the model and backend arguments. Stable v2026.12.07 embeds .NET 10; this branch requires the .NET 11 SDK for source builds.</p>
 
 <span id="install-and-first-run"></span><h2 id="prerequisites">2 · Install and match your platform</h2>
 
-<h3 id="install-dotnet">Source builds need the .NET 10 SDK</h3>
+<h3 id="install-dotnet">Source builds need the .NET 11 SDK</h3>
 
 <div class="table-scroll"><table>
 <thead><tr><th scope="col">Platform</th><th scope="col">Install and check</th></tr></thead>
 <tbody>
-<tr><td>Windows</td><td>PowerShell: <code>winget install Microsoft.DotNet.SDK.10</code>.</td></tr>
-<tr><td>macOS</td><td>Install the .NET 10 SDK from <a href="https://learn.microsoft.com/en-us/dotnet/core/install/macos">Microsoft</a>: Arm64 for Apple Silicon, x64 for Intel.</td></tr>
-<tr><td>Linux</td><td>Follow the <a href="https://learn.microsoft.com/en-us/dotnet/core/install/linux">distribution instructions</a>, configure its package feed and install the .NET 10 SDK (commonly <code>dotnet-sdk-10.0</code>).</td></tr>
+<tr><td>Windows</td><td>PowerShell: <code>winget install Microsoft.DotNet.SDK.11</code>.</td></tr>
+<tr><td>macOS</td><td>Install the .NET 11 SDK from <a href="https://learn.microsoft.com/en-us/dotnet/core/install/macos">Microsoft</a>: Arm64 for Apple Silicon, x64 for Intel.</td></tr>
+<tr><td>Linux</td><td>Follow the <a href="https://learn.microsoft.com/en-us/dotnet/core/install/linux">distribution instructions</a>, configure its package feed and install the .NET 11 SDK (commonly <code>dotnet-sdk-11.0</code>).</td></tr>
 </tbody></table></div>
 
-<p>Install the full SDK; the .NET Runtime alone cannot build this source. Open a new terminal and confirm a <code>10.0.x</code> SDK is listed:</p>
+<p>Install the full SDK; the .NET Runtime alone cannot build this source. Open a new terminal and confirm a <code>11.0.x</code> SDK is listed:</p>
 
 <pre data-lang="bash"><code>dotnet --list-sdks</code></pre>
 
@@ -157,7 +157,7 @@ curl --fail http://127.0.0.1:8080/v1/models</code></pre>
 <div class="table-scroll"><table>
 <thead><tr><th scope="col">Symptom</th><th scope="col">Next check</th></tr></thead>
 <tbody>
-<tr><td>No <code>10.0.x</code> SDK</td><td>Install the SDK and open a new terminal; the runtime alone is insufficient.</td></tr>
+<tr><td>No <code>11.0.x</code> SDK</td><td>Install the SDK and open a new terminal; the runtime alone is insufficient.</td></tr>
 <tr><td>CMake, compiler or GPU library error</td><td>Check the <a href="backends.html#native-build">backend and native-build guide</a>; when native builds are unavailable, try the managed CLI path below.</td></tr>
 <tr><td>Model path or memory error</td><td>Confirm a complete download, matching filename and room beyond weight size; choose a supported quantization.</td></tr>
 <tr><td>Server cannot listen</td><td>Keep <code>--host 127.0.0.1</code>, choose a free <code>--port</code>, and update request URLs together.</td></tr>
@@ -205,7 +205,7 @@ curl --fail http://127.0.0.1:8080/v1/models</code></pre>
 
 <pre data-lang="bash"><code># Older Ubuntu releases needing the .NET backports package source:
 add-apt-repository ppa:dotnet/backports
-apt update &amp;&amp; apt install dotnet-sdk-10.0</code></pre>
+apt update &amp;&amp; apt install dotnet-sdk-11.0</code></pre>
 
 
 </details>

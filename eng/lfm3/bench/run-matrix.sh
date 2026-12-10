@@ -63,7 +63,7 @@ CPU_THREADS=${CPU_THREADS:-12}
 CPU_WIDE_THREADS=${CPU_WIDE_THREADS:-$(( physical > 4 ? physical - 2 : physical ))}
 LLAMA_CPU_BUILD=${LLAMA_CPU_BUILD:-build-cpu}
 LLAMA_CPU_NOBLAS=${LLAMA_CPU_NOBLAS:-build-cpu-noblas}
-export TENSORSHARP_MLX_LIBRARY_DIR=${TENSORSHARP_MLX_LIBRARY_DIR:-$root/InferenceWeb.Tests/bin/Release/net10.0}
+export TENSORSHARP_MLX_LIBRARY_DIR=${TENSORSHARP_MLX_LIBRARY_DIR:-$root/InferenceWeb.Tests/bin/Release/net11.0}
 stamp=$(date +%Y%m%d-%H%M%S)
 out=$root/artifacts/lfm3/bench/$stamp
 mkdir -p "$out"
@@ -141,7 +141,7 @@ for s in $sections; do
         img=$out/omni-512.png
         sips -z 512 512 "$root/InferenceWeb.Tests/Fixtures/MuseSpark/vision-chart-a.png" --out "$img" >/dev/null
       fi
-      probe=$root/eng/lfm3/omni-in/OmniInProbe/bin/Release/net10.0/OmniInProbe.dll
+      probe=$root/eng/lfm3/omni-in/OmniInProbe/bin/Release/net11.0/OmniInProbe.dll
       for lane in ggml_cpu cpu; do
         for tt in default $CPU_THREADS; do
           e=(); [[ $tt != default ]] && e=(TS_GGML_CPU_THREADS=$tt TS_CPU_THREADS=$tt DOTNET_PROCESSOR_COUNT=$tt)
@@ -155,7 +155,7 @@ for s in $sections; do
         done
       done | tee -a "$out/cpu-omni-vision.txt"
       if [[ -n ${LFM3_AUDIO_REF:-} && -n ${AUDIO_CLIPS:-} ]]; then
-        aprobe=$root/eng/lfm3/audio-in/Lfm3AudioProbe/bin/Release/net10.0/Lfm3AudioProbe.dll
+        aprobe=$root/eng/lfm3/audio-in/Lfm3AudioProbe/bin/Release/net11.0/Lfm3AudioProbe.dll
         for tt in $CPU_THREADS $CPU_PROMPT_THREADS; do
           LFM3_REF_THREADS=$tt "$LFM3_AUDIO_REF" dump "$lm" "$mm" "$out/audio-ref-t$tt" 5 $AUDIO_CLIPS > "$out/audio-ref-t$tt.log" 2>&1
         done

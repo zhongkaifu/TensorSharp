@@ -1358,7 +1358,7 @@ button.primary:hover { background: var(--accent-hover); }
   <div id="chat-container">
     <div class="empty-state" id="empty-state">
       <a class="brand-home" href="https://tensorsharp.ai" target="_blank" rel="noopener" title="Visit tensorsharp.ai"><div class="big-wordmark" aria-label="TensorSharp">TensorSharp</div></a>
-      <p>Start TensorSharp.Server with <code>--model &lt;path.gguf&gt; --backend &lt;type&gt; [--mmproj &lt;path&gt;] [--max-tokens 20000]</code>, then refresh this page.</p>
+      <p>Start TensorSharp.Server with <code>--model &lt;checkpoint-path&gt; --backend &lt;type&gt; [--mmproj &lt;path&gt;] [--max-tokens 20000]</code>, then refresh this page. The path can be a GGUF file or a supported Qwen4 Safetensors snapshot.</p>
     </div>
   </div>
 
@@ -1550,7 +1550,7 @@ function renderEmptyState() {
     chatContainer.innerHTML = `
       <div class="empty-state" id="empty-state">
         <a class="brand-home" href="https://tensorsharp.ai" target="_blank" rel="noopener" title="Visit tensorsharp.ai"><div class="big-wordmark" aria-label="TensorSharp">TensorSharp</div></a>
-        <p>Start TensorSharp.Server with <code>--model &lt;path.gguf&gt; --backend &lt;type&gt; [--mmproj &lt;path&gt;] [--max-tokens 20000]</code>, then refresh this page.</p>
+        <p>Start TensorSharp.Server with <code>--model &lt;checkpoint-path&gt; --backend &lt;type&gt; [--mmproj &lt;path&gt;] [--max-tokens 20000]</code>, then refresh this page. The path can be a GGUF file or a supported Qwen4 Safetensors snapshot.</p>
       </div>`;
     return;
   }
@@ -3118,7 +3118,7 @@ async function sendMessage() {
   const text = messageInput.value.trim();
   if (!text && pendingAttachments.length === 0) return;
   if (!currentLoadedModel) {
-    alert('No model is configured. Restart TensorSharp.Server with --model <path.gguf> --backend <type>.');
+    alert('No model is configured. Restart TensorSharp.Server with --model <checkpoint-path> --backend <type>.');
     return;
   }
 

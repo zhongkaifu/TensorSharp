@@ -767,6 +767,27 @@ parallelism, quantized KV caches, host-pointer binding, whether plans replay). T
 are weights, states and per-run inputs, each carrying its object (a `Tensor`, or an `IGraphWeight`
 for quantized blocks, `IGraphExpertWeights` for stacked experts); the ops have ggml's semantics.
 
+The shared decoder offers ragged prefill joins, batched FP32 GDN scans, and prompt greedy IDs through
+executor capabilities. Indexed KV writes and dense decode attention have separate shape checks, so a
+four-query-head decoder can use the former with two KV heads. An executor that implements
+`IHostStateGraphExecutor` may clear the cached device copies for a recycled slot. Each recurrent state
+enumerates its own buffers and alias keys and resets its own metadata. The graph's ordinary operations
+and the state's ordinary reset supply the fallback when the executor declines a request.
+
+Prompt graphs can also describe causal masks by their bounds. A capable executor materializes a mask
+on its compute stream only when the compiled graph reads it. For a sparse selection region with
+canonical cache blocks, the GGML CUDA executor can feed the existing TopK selection directly to
+attention. The family describes its selection and cache layout. The executor checks the tensor
+geometry and chooses the kernel.
+
+The GGML executor also owns admission and launch geometry for decode hyper-connection reads,
+scatter preparation and shared-expert overlap. Families supply their tensor operations,
+eligible weights, and where a later block can reuse a prepared read.
+
+Native Safetensors decoders register a `SafetensorsSnapshotAdapter` alongside their serving contract.
+The shared loader resolves directories, indices and shard paths, validates the load plan, and hands the
+opened layout to the registered factory. The model's adapter defines the translation for its checkpoint.
+
 * **GGML** (`GgmlGraphExecutor`): a program is one ggml graph, leaves bound to cached device copies by
   host address, replayable programs cached by signature. Behaviour is unchanged by the refactor (CUDA
   27B same-session A/B: prefill 962 vs 967 tok/s, decode 29.6 vs 29.6).

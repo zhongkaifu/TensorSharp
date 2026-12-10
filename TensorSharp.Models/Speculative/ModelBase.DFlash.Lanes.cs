@@ -74,7 +74,11 @@ namespace TensorSharp.Models
             if (hRows == null || hRows.LongLength < (long)(rowOffset + n) * feat)
                 throw new ArgumentException($"DFlash encoder needs {(long)(rowOffset + n) * feat} feature floats but got {hRows?.LongLength ?? 0}.", nameof(hRows));
             if (ring.PendingCount > 0 && (ring.PendingStart + ring.PendingCount != startPos || ring.PendingCount + n > capacity))
+            {
                 FlushPendingDFlashRows(ring);
+                if (ring.DraftingDeclined)
+                    return true;
+            }
             // One buffer a ring, kept: a 27B DFlash2 catch-up's rows are 0.9 MB.
             if (ring.PendingRows == null || ring.PendingRows.LongLength < (long)capacity * feat)
                 ring.PendingRows = new float[(long)capacity * feat];
@@ -188,11 +192,18 @@ namespace TensorSharp.Models
                         if (ReferenceEquals(rings[o], rings[j]))
                             return null;
                 }
+                // A queued inject can decline its ring. Finish the flushes before recording any carry writes.
+                foreach (DFlashRing ring in rings)
+                {
+                    SelectDFlashRing(ring);
+                    FlushBoundDFlashRows();
+                    if (ring.DraftingDeclined)
+                        return null;
+                }
                 var lanes = new DFlashLaneRing[m];
                 for (int j = 0; j < m; j++)
                 {
                     SelectDFlashRing(rings[j]);
-                    FlushBoundDFlashRows();
                     bool held = DFlashRingHoldsCarry(positions[j]);
                     if (!held)
                     {

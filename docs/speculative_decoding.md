@@ -78,7 +78,7 @@ Shipped implementations:
 
 | Name | Class | Weights | Notes |
 | --- | --- | --- | --- |
-| `draft-head` | `DraftHeadSpeculator` | required | One token per pass, chaining its own hidden output: NextN/MTP embedded in the trunk (Qwen 3.6, Qwen 3.8 27B, GLM 5.2, GLM-5.3), Gemma 4's separate assistant GGUF, and Qwen 3.8 Flash Next's shared MTP head (a separate GGUF on `--draft-model`). EAGLE-shaped heads fit here unchanged. |
+| `draft-head` | `DraftHeadSpeculator` | required | One token per pass, chaining its own hidden output: NextN/MTP embedded in the trunk (Qwen 3.6, Qwen 3.8 27B, [Qwen4 Unsloth UD-Q4_K_XL](models/qwen4.md), GLM 5.2, GLM-5.3), Gemma 4's separate assistant GGUF, and Qwen 3.8 Flash Next's shared MTP head (a separate GGUF on `--draft-model`). EAGLE-shaped heads fit here unchanged. |
 | `block` | `BlockDraftSpeculator` | required | A whole block per pass with a confidence head: MiniMax-M3.1 DSpark (a `dflash` GGUF with a Markov head that its native executor loads with the target on a layer split; [card](models/minimax-m3.md#dspark-speculative-decoding)), DFlash and DFlash2 (Muse-Glimmer, Qwen 3.8), Nemotron 3.5 Lightning's DFlash and DSpark drafters on Nemotron-H ([card](models/nemotron.md#block-drafters-dflash--dspark)), and the gpt-oss-20b DFlash drafter on GPT-OSS ([card](models/gptoss.md#8-serving-mechanisms)). DeepSeek V4.1 DSpark is experimental: the loader accepts a `deepseek41-dspark` drafter on `ggml_cuda` / `ggml_cpu`; initial text/image HTTP probes with trained weights passed using two-GPU layer split on `ggml_cuda`; broad quality and throughput remain unqualified. |
 | `ngram` | `NGramSpeculator` | **none** | Suffix matching over the sequence's own tokens (prompt-lookup decoding). Needs no weights, but only runs on a model that can speculate at all (see [Adding a new model](#adding-a-new-model)): not on Mistral 3 or Hunyuan Dense, on MiniMax-M3.1 only on a layer split (not under `--tp`), and on DeepSeek V4.1 and Muse-Glimmer only while their drafter is loaded. |
 | `auto` | — | — | Default: use whatever drafter the checkpoint carries. A checkpoint without one declines, and the reason names `--spec-type ngram`. |
@@ -345,6 +345,20 @@ without `--spec` or `--draft-model`, and with `TS_SPEC` unset, they leave it off
 and both hosts log one startup warning that says so (`Speculative decoding stays
 OFF: …`) rather than leaving only the engine's "off (not requested)" plan line.
 
+**Qwen4 embedded MTP.** The Unsloth `Qwen4-35B-A3B` `UD-Q4_K_XL` package at
+revision `85a51187d937d87d799be9a10fa30732ee31432c` includes its NextN block
+(41 blocks, `nextn_predict_layers = 1`). Keep both shards and point `--model`
+at `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`; enable MTP
+with `--spec`, without `--draft-model`. This documentation update checked
+metadata and loader selection, without re-running inference or benchmarks.
+The ggml-org distribution's separate sidecar follows its own format-validation
+path; it does not determine whether the embedded Unsloth package can speculate.
+The repository also provides [Apple Silicon](../config/qwen4-35b-a3b.json)
+(`UD-Q4_K_XL`) and [NVIDIA](../config/qwen4-35b-a3b-cuda.json) (`UD-IQ4_XS`)
+configurations; add `--spec` to enable their embedded heads. See the
+[Qwen4 model card](models/qwen4.md) for pinned downloads, CLI/server commands
+and validation scope.
+
 The historical `--mtp-spec`, `--no-mtp-spec`, `--mtp-draft`, `--mtp-pmin`,
 `--mtp-type` and `--mtp-draft-model` spellings (and the old `--spec-draft-model`,
 `--spec-draft-n-max` and `--spec-draft-conf-min` aliases) have been removed: each fails
@@ -362,6 +376,30 @@ its own default rather than sharing one: `0.15` for a per-token head (top-1
 probability over its top-10 logits), `0.35` for a block drafter (the CUMULATIVE
 prefix probability, so the same number is far stricter), `0` for n-gram (where it
 scales the required match length instead).
+
+### Startup verifier warmup
+
+Set `TS_SPEC_VERIFY_WARMUP=prompt:reservation` to prime the singleton greedy
+verifier for a representative prompt on a replay-capable tensor executor.
+For a 4,119-token prompt with a 4,327-token total K/V reservation, set
+`TS_SPEC_VERIFY_WARMUP=4119:4327`. The reservation includes scheduler slack.
+The warmup follows the configured draft window and runs the normal verification
+and commit for each width on a pooled slot. This supports MTP and block
+drafters such as DFlash2 on the unified runtime.
+
+The option is off by default. It adds a dummy prefill and keeps plans and
+their buffers in memory at startup. A later request can reuse a plan when
+its slot bindings and attention window match. A different shape, or a slot
+reclaimed under memory pressure, builds its own plan. The
+`Speculative verifier reused warmed N-row plan` log confirms actual reuse.
+Measure startup duration separately from request latency.
+
+On GGML CUDA, `TS_GGML_CUDA_FUSED_VERIFY_EXPERT_DOWN=1` allows verification
+graphs to fuse the Q4_K expert down projection with its ordered, route-weighted
+reduction. The runtime uses the existing on-device expert selection. The
+executor checks the GPU, resident weight layout and row count before taking
+this path. Unsupported quantizations, widths and expert placements use the
+ordinary verifier graph.
 
 ### The per-request stats line
 
@@ -761,10 +799,14 @@ Three changes, all in the fused verify kernel and its Qwen 3.5 caller, removed
 that (`ggml_ops_qwen35_verify.cpp`, `Qwen35Model.GatedDeltaNet.cs`):
 
 1. **The verify keeps one recurrent-state snapshot per row.**
-   `ggml_gated_delta_net` already takes a snapshot count and emits the last K
+   The TensorSharp `GatedDeltaNet` graph op takes a snapshot count and emits the last K
    per-token states; the conv state after row *m* is a window of a tensor the
    graph already builds. The state a rollback wants is therefore never
    recomputed - it is slot `N-1-accepted`.
+
+   On GGML, single-snapshot graph nodes use `ggml_gated_delta_net_ext`. That API
+   fixes the count at one, so TensorSharp retains the older GGML entry point
+   for callers that explicitly request more than one snapshot.
 
 2. **A snapshot is committed into the live state on the DEVICE.** Every cached
    verify graph binds its `*_state_in` from one shared device buffer, so writing

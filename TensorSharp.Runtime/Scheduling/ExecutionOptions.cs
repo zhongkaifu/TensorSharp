@@ -149,6 +149,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// either way. Env: <c>TS_UNIFIED_GREEDY_ROWS</c> (default 1).</summary>
         public bool UnifiedGreedyRows { get; init; } = true;
 
+        /// <summary>Allow a supported model to return greedy IDs from final prompt chunks during unified prefill.</summary>
+        public bool UnifiedGreedyPrefill { get; init; }
+
         /// <summary>All defaults — the configuration used when no TS_* override
         /// is set. Handy for tests.</summary>
         public static ExecutionOptions Default { get; } = new();
@@ -168,6 +171,7 @@ namespace TensorSharp.Runtime.Scheduling
             UnifiedSplitsMixedSteps = !ReadFlag("TS_UNIFIED_MIXED_FORWARD", false),
             UnifiedPromptsApart = ReadFlag("TS_UNIFIED_PROMPTS_APART", false),
             UnifiedGreedyRows = ReadFlag("TS_UNIFIED_GREEDY_ROWS", true),
+            UnifiedGreedyPrefill = ReadFlag("TS_UNIFIED_GREEDY_PREFILL", ReadFlag("TS_Q4E_CUDA_GREEDY_PREFILL", false)),
         };
 
         /// <summary>One-line summary of the non-default overrides in effect
@@ -188,6 +192,7 @@ namespace TensorSharp.Runtime.Scheduling
             if (!UnifiedSplitsMixedSteps) parts.Add("TS_UNIFIED_MIXED_FORWARD=1");
             if (UnifiedPromptsApart) parts.Add("TS_UNIFIED_PROMPTS_APART=1");
             if (!UnifiedGreedyRows) parts.Add("TS_UNIFIED_GREEDY_ROWS=0");
+            if (UnifiedGreedyPrefill) parts.Add("TS_UNIFIED_GREEDY_PREFILL=1");
             return string.Join(", ", parts);
         }
 

@@ -30,7 +30,7 @@ case = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(case)
 
 REPO = Path(__file__).resolve().parents[2]
-PROBE_BIN = "eng/validation/DeepSeek41DistributedProbe/bin/Release/net10.0"
+PROBE_BIN = "eng/validation/DeepSeek41DistributedProbe/bin/Release/net11.0"
 FUNCTIONS = ("ggml_candidates()", "runtime()", "loaded_native()")
 # Files of the direct CUDA engine (--backend cuda) that every node's source fingerprint must cover.
 DIRECT_ENGINE_SOURCES = (

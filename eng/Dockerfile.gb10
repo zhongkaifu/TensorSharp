@@ -3,7 +3,11 @@
 FROM scratch AS source
 COPY . /
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0.401-noble@sha256:2fa828c68761b1b8c23d7662dc134421b9d3b59fe1425fdbc80804e390cdb24d AS build
+# .NET 11's default SDK image is based on Ubuntu 26.04. Keep CUDA and the native
+# library build on Ubuntu 24.04 so the artifacts still load on DGX Spark.
+FROM mcr.microsoft.com/dotnet/sdk:11.0.101-resolute@sha256:6a14ece77c00a311b43289dd63ba7ae5aec70242374648fb9c32e629a1434f7d AS sdk
+FROM ubuntu:24.04@sha256:69cecf4bbf72d2d44a9eef1b71fb98c7fb973d78af11399deccef19beb008ad9 AS build
+COPY --from=sdk /usr/share/dotnet/ /usr/share/dotnet/
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
@@ -16,14 +20,21 @@ if [[ "${BUILDPLATFORM}" != "linux/arm64" || "${TARGETPLATFORM}" != "linux/arm64
 fi
 CHECK_GB10_PLATFORM
 
+# Ubuntu's minimal base has no CA bundle. Bootstrap trust using Ubuntu's
+# signed package indexes before enabling the NVIDIA HTTPS repository.
+RUN apt-get update --error-on=any \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 # CUDA 13.4.3 compiler/runtime components, without profilers, NCCL or unused math libraries.
 # cuda-nvml-dev is only nvml.h for ggml-cuda, which loads NVML from the driver at run time.
 ADD --checksum=sha256:6ea7d2737648936820e85677177957a0f6521b840d98eb0bbae0a4f003fa7249 \
     https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb /tmp/cuda-keyring.deb
 RUN dpkg -i /tmp/cuda-keyring.deb \
-    && apt-get update \
+    && apt-get update --error-on=any \
     && apt-get install -y --no-install-recommends \
-        build-essential cmake ninja-build \
+        build-essential cmake ninja-build git curl \
+        libgcc-s1 libgssapi-krb5-2 libicu74 libssl3t64 libstdc++6 zlib1g \
         cuda-nvcc-13-4=13.4.92-1 libnvvm-13-4=13.4.92-1 \
         cuda-crt-13-4=13.4.92-1 libnvptxcompiler-13-4=13.4.92-1 \
         cuda-cudart-13-4=13.4.92-1 cuda-cudart-dev-13-4=13.4.92-1 \
@@ -38,7 +49,7 @@ RUN dpkg -i /tmp/cuda-keyring.deb \
     && rm -rf /var/lib/apt/lists/*
 
 ENV CUDA_HOME=/usr/local/cuda-13.4 \
-    PATH=/usr/local/cuda-13.4/bin:${PATH}
+    PATH=/usr/local/cuda-13.4/bin:/usr/share/dotnet:${PATH}
 RUN <<'CHECK_GB10_CUDA'
 cuda_version="$(nvcc --version)"
 if [[ "${cuda_version}" != *"release 13."* ]]; then
@@ -52,6 +63,7 @@ CHECK_GB10_CUDA
 # ggml v1.1.1 (bb877c0c), the release the other release builds fetch by default;
 # the native sources need its ggml_top_k_mask.
 ENV DOTNET_ROOT=/usr/share/dotnet \
+    DOTNET_RUNNING_IN_CONTAINER=true \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     DOTNET_NOLOGO=1 \
     CMAKE_GENERATOR=Ninja \
@@ -69,6 +81,8 @@ ENV TENSORSHARP_GGML_NATIVE_BUILD_PARALLEL_LEVEL=${GGML_BUILD_JOBS}
 WORKDIR /src
 # Managed and packaging edits must not invalidate the expensive CUDA compilation.
 COPY --from=source /TensorSharp.GGML.Native/ TensorSharp.GGML.Native/
+# GGML's QSA CUDA source includes these headers from the sibling CUDA backend.
+COPY --from=source /TensorSharp.Backends.Cuda/native/kernels/tensorsharp_qsa_topk.cuh /TensorSharp.Backends.Cuda/native/kernels/tensorsharp_graph_qsa_attention.cuh TensorSharp.Backends.Cuda/native/kernels/
 COPY --from=source /eng/fetch-ggml.sh /eng/fetch-cudnn.sh /eng/fetch-vulkan-toolchain.sh eng/
 RUN bash TensorSharp.GGML.Native/build-linux.sh --cuda --no-vulkan -DGGML_NATIVE=OFF \
         -DTENSORSHARP_GGML_NATIVE_ENABLE_NCCL=OFF \

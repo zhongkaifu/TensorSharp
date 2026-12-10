@@ -19,6 +19,7 @@ namespace TensorSharp.Cuda
     /// </summary>
     public sealed partial class CudaGraphExecutor : TensorGraphExecutor, IDisposable, IDecodeCaptureExecutor
     {
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2255", Justification = "Registers the backend when its assembly loads.")]
         [ModuleInitializer]
         internal static void Register()
         {
@@ -43,13 +44,20 @@ namespace TensorSharp.Cuda
         /// whose unwritten keys the attention stops before (<see cref="FlashAttention"/>), and record as one CUDA graph
         /// (<see cref="OpenDecodeCapture"/>). A prompt chunk's causal mask arrives as its pattern
         /// (<see cref="GraphCapabilities.StructuralCausalMasks"/>): the prompt kernels read only its keys and floor.</summary>
-        public override GraphCapabilities Capabilities => StructuralMasksForTests ? s_capabilities : s_hostMaskCapabilities;
+        public override GraphCapabilities Capabilities => Kernels is { TakesByteLookup: true }
+            ? (StructuralMasksForTests ? s_byteLookupCapabilities : s_hostMaskByteLookupCapabilities)
+            : (StructuralMasksForTests ? s_capabilities : s_hostMaskCapabilities);
+
+        private readonly bool _hcPrefillNorm = Environment.GetEnvironmentVariable("TS_CUDA_HC_PREFILL_NORM") != "0";
+
+        public override bool TakesPrefillHyperConnectionNorm(int rows, int hidden, int streams)
+            => _hcPrefillNorm && rows is >= 128 and <= 4096 && hidden == 2048 && streams == 4 && Kernels is { TakesHcScatterNorm: true };
 
         private static readonly GraphCapabilities s_capabilities = new()
         {
             StridedViews = true, DecodeWindowRows = 256, Replays = true, IndexedCacheWrites = true, InPlaceStateAlias = true,
             WindowStateInPlace = true, WindowRegionsReadPackedRows = true, SequencePrepRegions = true, SlotBoundRecordings = true,
-            HostExperts = true, RecordsHostExperts = true, RegionsAtAnyWidth = true, GreedyIdOutputs = true,
+            HostExperts = true, RecordsHostExperts = true, RegionsAtAnyWidth = true, GreedyIdOutputs = true, DeviceDraftTopK = true,
             // A sliding-window layer's decode rows and verify windows list their band's cells on the device
             // (TrySparseDecodeAttention, the window rows' selection): their steps record past the window, where a band
             // classified on the host had kept every later step unrecorded (LFM3-1.7B Q4_K_M on an A40, interleaved: decode
@@ -59,12 +67,16 @@ namespace TensorSharp.Cuda
         };
 
         private static readonly GraphCapabilities s_hostMaskCapabilities = s_capabilities with { StructuralCausalMasks = false };
+        private static readonly GraphCapabilities s_byteLookupCapabilities = s_capabilities with { DeviceByteLookup = true };
+        private static readonly GraphCapabilities s_hostMaskByteLookupCapabilities = s_hostMaskCapabilities with { DeviceByteLookup = true };
 
         /// <summary>Tests: false gives prompt chunks' causal masks as host values, as before they arrived as their pattern.</summary>
         internal bool StructuralMasksForTests { get; set; } = true;
 
         /// <summary>A recorded decode step reads its rotary positions from the device.</summary>
         protected override bool BroadcastsPositionsOnDevice => true;
+
+        protected override bool ReusesExpertRoutePlans { get; } = Environment.GetEnvironmentVariable("TS_CUDA_PREFILL_REUSE_EXPERT_ROUTES") != "0";
 
         /// <summary>A step of several sequences keeps the NVFP4 matvec to <see cref="CudaFp4Kernels.MultiSequenceGemvRows"/> rows
         /// (<see cref="CudaAllocator.Nvfp4MatvecRows"/>); one sequence's step to <see cref="CudaFp4Kernels.GemvMaxRows"/>.</summary>
@@ -1151,6 +1163,20 @@ namespace TensorSharp.Cuda
             return new Value { Tensor = run.Keep(ids) };
         }
 
+        protected override Tensor ByteLookup(Tensor packed, Tensor table, int width, int rows)
+        {
+            if (Kernels is not { TakesByteLookup: true } || packed.Storage is not CudaStorage || table.Storage is not CudaStorage)
+                return base.ByteLookup(packed, table, width, rows);
+            var result = new Tensor(Allocator, DType.Float32, rows, width);
+            try
+            {
+                Launch(new[] { packed, table }, result,
+                    (k, stream) => k.LaunchByteLookup(Ptr(packed), Ptr(table), Ptr(result), width * rows, stream));
+                return result;
+            }
+            catch { result.Dispose(); throw; }
+        }
+
         /// <summary>ggml_get_rows of F32 or F16 rows (a strided view's read in place: a cache's half) by ids on the device (a
         /// top-k's selection, a recorded step's varying rows): gathered there, not read back.</summary>
         protected override Tensor GetRows(Tensor src, Value ids, RunState run)
@@ -1434,6 +1460,7 @@ namespace TensorSharp.Cuda
             if (kernels == null || inputs.Length < 5 || ip == null || ip.Length < 3 || results.Length < 2) return false;
             Tensor x = inputs[0], gamma = inputs[1];
             int n = (int)ip[0], hc = (int)ip[1], lr = (int)ip[2];
+            if (n <= 0 || hc <= 0) return false;
             long width = (long)hc * n;
             // The matrices are quantized weights, or F32 tensors [out, in] (a checkpoint keeping them unquantized).
             bool Fits(int i, long inDim, long outDim) => weights[i] != null
@@ -1468,8 +1495,11 @@ namespace TensorSharp.Cuda
             bool split = xnq != null && n % CudaGraphKernels.HcSlice == 0 && hc <= 8;
             Tensor inject = null;
             using Tensor injPart = !split && injW != null ? new Tensor(Allocator, DType.Float32, (long)rows * hc * hc) : null;
-            // The streams may be a scatter left for this read (the region takes its inputs unread): fused with the first pass.
-            DeferredScatter scatter = split && _deferredScatters.TryGetValue(x.Storage, out DeferredScatter ds) && ds.Rows == rows && ds.N == n
+            // The region takes its inputs unread. Finish other operands first, including any view of a deferred residual.
+            for (int i = 1; i < 5; i++)
+                if (inputs[i] is { } operand) ReadNow(operand);
+            bool fuseScatter = split || (!quantize && TakesPrefillHyperConnectionNorm(rows, n, hc));
+            DeferredScatter scatter = fuseScatter && _deferredScatters.TryGetValue(x.Storage, out DeferredScatter ds) && ds.Rows == rows && ds.N == n
                 && ds.Hc == hc && x.StorageOffset == ds.Output.StorageOffset && x.ElementCount() == ds.Output.ElementCount() ? ds : null;
             if (scatter == null) ReadNow(x);
             if (split)
@@ -1477,13 +1507,12 @@ namespace TensorSharp.Cuda
                 using var partials = new Tensor(Allocator, DType.Float32, (long)rows * (width / CudaGraphKernels.HcSlice) * CudaGraphKernels.HcPartialFloats);
                 if (scatter != null)
                 {
-                    _deferredScatters.Remove(x.Storage);
-                    PendingWrites = _joins.Count > 0 || AnyDeferred;
+                    using var consumed = scatter;
+                    TakeScatter(scatter);
                     Tensor[] reads = injW == null ? new[] { scatter.Streams, scatter.Block, scatter.Inject, gamma }
                         : new[] { scatter.Streams, scatter.Block, scatter.Inject, gamma, injW };
                     Launch(reads, new[] { x, partials }, (k, stream) => k.LaunchHcPostPartials(Ptr(scatter.Streams), Ptr(scatter.Block),
                         Ptr(scatter.Inject), Ptr(x), Ptr(gamma), injW == null ? IntPtr.Zero : Ptr(injW), Ptr(partials), rows, n, hc, stream));
-                    scatter.Dispose();
                     HcPostPartials++;
                 }
                 else
@@ -1493,6 +1522,17 @@ namespace TensorSharp.Cuda
                 Launch(new[] { x, gamma, partials }, inject == null ? new[] { xn, xnq } : new[] { xn, xnq, inject },
                     (k, stream) => k.LaunchHcApply(Ptr(x), Ptr(gamma), Ptr(partials), Ptr(xn), Ptr(xnq), inject == null ? IntPtr.Zero : Ptr(inject),
                         rows, n, hc, eps, stream));
+            }
+            else if (scatter != null)
+            {
+                using var consumed = scatter;
+                TakeScatter(scatter);
+                Tensor[] reads = injW == null ? new[] { scatter.Streams, scatter.Block, scatter.Inject, gamma }
+                    : new[] { scatter.Streams, scatter.Block, scatter.Inject, gamma, injW };
+                Launch(reads, injPart == null ? new[] { x, xn } : new[] { x, xn, injPart },
+                    (k, stream) => k.LaunchHcScatterNorm(Ptr(scatter.Streams), Ptr(scatter.Block), Ptr(scatter.Inject), Ptr(x), Ptr(gamma), Ptr(xn),
+                        injW == null ? IntPtr.Zero : Ptr(injW), injPart == null ? IntPtr.Zero : Ptr(injPart), rows, eps, stream));
+                HcScatterNorms++;
             }
             else
             {
@@ -1571,6 +1611,10 @@ namespace TensorSharp.Cuda
                 Dsv4Kernels.RouterSoftmax, keys: true);
             ((CudaStorage)sel.Storage).MarkDeviceModified();
             ((CudaStorage)weights.Storage).MarkDeviceModified();
+            // The device router always produces in-range IDs for this expert count, even on a non-finite softmax row.
+            // Both decode GEMV and the opt-in prefill planner need that provenance before accepting device IDs.
+            if ((DeviceNvfp4Experts && rows * k <= cuda.Nvfp4MatvecRows) || DeviceNvfp4Prefill)
+                _nvfp4SelectionExperts.Add(sel.Storage, (int)experts);
             results[0] = sel;
             results[1] = weights;
             MoeSelectRegions++;
@@ -1634,15 +1678,39 @@ namespace TensorSharp.Cuda
             using var cells = new Tensor(Allocator, DType.Int32, count, stride);
             using var cellCount = new Tensor(Allocator, DType.Int32, count);
             // The indexer cache's [raw | pooled] rows, 2 idxDim halves apart: the kernel reads each block's pooled half.
-            Launch(new[] { query, indexCache, rows }, scores, (k, stream) => k.LaunchQsaScores(Ptr(query), Ptr(indexCache), 2L * idxDim, Ptr(rows),
-                Ptr(scores), weight, idxDim, idxHeads, count, pools, ratio, stream));
-            Launch(new[] { scores, rows }, new[] { cells, cellCount }, (k, stream) => k.LaunchQsaSelect(Ptr(scores), Ptr(rows), Ptr(cells),
-                Ptr(cellCount), count, pools, ratio, picks, stride, stream));
+            Launch(new[] { query, indexCache, rows }, scores, (k, stream) =>
+            {
+                if (prompt && TiledQsaPrefillScores && k.TryLaunchQsaTiledScores(Ptr(query), Ptr(indexCache), 2L * idxDim, Ptr(rows),
+                    Ptr(scores), weight, idxDim, idxHeads, count, pools, ratio, stream, WideQsaPrefillTiles))
+                    QsaTiledScoreRegions++;
+                else
+                    k.LaunchQsaScores(Ptr(query), Ptr(indexCache), 2L * idxDim, Ptr(rows), Ptr(scores), weight, idxDim, idxHeads,
+                        count, pools, ratio, stream);
+            });
+            Launch(new[] { scores, rows }, new[] { cells, cellCount }, (k, stream) =>
+            {
+                if (prompt && ExactQsaPrefillTopK && k.TryLaunchQsaExactTopK(Ptr(scores), Ptr(rows), Ptr(cells), Ptr(cellCount), count,
+                    pools, window, ratio, picks, stride, stream))
+                    QsaExactTopKRegions++;
+                else
+                    k.LaunchQsaSelect(Ptr(scores), Ptr(rows), Ptr(cells), Ptr(cellCount), count, pools, ratio, picks, stride, stream);
+            });
             var output = new Tensor(Allocator, DType.Float32, count, heads, d);
             if (prompt)
             {
-                Launch(new[] { q, kc, vc, cells, cellCount }, output, (k, stream) => k.LaunchQsaAttention(Ptr(q), Ptr(kc), Ptr(vc), Ptr(cells),
-                    Ptr(cellCount), Ptr(output), cap, count, heads, kvHeads, scale, stride, stream));
+                Launch(new[] { q, kc, vc, cells, cellCount }, output, (k, stream) =>
+                {
+                    if (PairedQsaPrefill && k.TryLaunchQsaPairAttention(Ptr(q), Ptr(kc), Ptr(vc), Ptr(cells), Ptr(cellCount),
+                        Ptr(output), cap, count, heads, kvHeads, scale, stride, ratio, stream))
+                        QsaPairAttentionRegions++;
+                    else
+                    {
+                        bool coalesced = CoalescedQsaPrefill && k.TakesQsaCoalescedAttention && count >= 32 && group == 8;
+                        k.LaunchQsaAttention(Ptr(q), Ptr(kc), Ptr(vc), Ptr(cells), Ptr(cellCount), Ptr(output), cap, count, heads,
+                            kvHeads, scale, stride, stream, coalesced);
+                        if (coalesced) QsaCoalescedAttentionRegions++;
+                    }
+                });
             }
             else
             {
@@ -1672,6 +1740,23 @@ namespace TensorSharp.Cuda
 
         /// <summary>QSA selections and attentions run as <see cref="TryQsaAttention"/> (tests check the region engaged).</summary>
         internal long QsaAttentionRegions { get; private set; }
+
+        internal bool PairedQsaPrefill { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_PAIR") == "1";
+
+        internal bool CoalescedQsaPrefill { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_COALESCED_KV") != "0";
+
+        internal bool ExactQsaPrefillTopK { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_TOP_K") == "1";
+
+        internal bool TiledQsaPrefillScores { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_TILED_SCORES") != "0";
+
+        internal bool WideQsaPrefillTiles { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_QSA_PREFILL_WIDE_TILES") != "0";
+
+        internal long QsaPairAttentionRegions { get; private set; }
+        internal long QsaCoalescedAttentionRegions { get; private set; }
+
+        internal long QsaExactTopKRegions { get; private set; }
+
+        internal long QsaTiledScoreRegions { get; private set; }
 
         /// <summary>
         /// A QSA layer's indexer keys (<see cref="GraphFusion.QsaKeys"/>) in one launch (ts_graph_qsa_store_pool_f32): each row's
@@ -1994,6 +2079,7 @@ namespace TensorSharp.Cuda
             if (kernels == null || inputs.Length < 3 || ip == null || ip.Length < 2 || results.Length < 1) return false;
             Tensor streams = inputs[0], block = inputs[1], inject = inputs[2];
             int n = (int)ip[0], hc = (int)ip[1];
+            if (n <= 0 || hc <= 0) return false;
             long width = (long)hc * n;
             if (!AllF32OnDevice(streams, block, inject) || !streams.IsContiguous() || !block.IsContiguous() || !inject.IsContiguous()
                 || streams.ElementCount() % width != 0)
@@ -2001,7 +2087,8 @@ namespace TensorSharp.Cuda
             int rows = (int)(streams.ElementCount() / width);
             if (block.ElementCount() != (long)rows * n || inject.ElementCount() != (long)rows * hc) return false;
             var output = new Tensor(Allocator, DType.Float32, rows, width);
-            if (rows <= DenseDecodeRows && n % CudaGraphKernels.HcSlice == 0 && hc <= 8)
+            bool preparePrefill = inputs.Length == 4 && TakesPrefillHyperConnectionNorm(rows, n, hc);
+            if (preparePrefill || (rows <= DenseDecodeRows && n % CudaGraphKernels.HcSlice == 0 && hc <= 8))
             {
                 // Left for its reader: the next read runs it with its first pass (TryHcRead), any other read as it is.
                 _deferredScatters[output.Storage] = new DeferredScatter
@@ -2018,9 +2105,8 @@ namespace TensorSharp.Cuda
         }
 
         /// <summary>
-        /// A decode-size hyper-connection scatter not yet run: its output exists, its values do not. The next read of the
-        /// streams computes them in its first pass (the Qwen3.8 engines' hc_post_partials: one launch where there were two, 96
-        /// a step of Qwen3.8 Flash Next); any other read runs the scatter as it ran before. The values are the same either way.
+        /// A hyper-connection scatter awaiting a reader. A grouped read of the same full residual can compute the scatter in
+        /// its first pass or F32 norm. Other readers, including views and graph outputs, materialize the ordinary scatter first.
         /// </summary>
         private sealed class DeferredScatter : IDisposable
         {
@@ -2038,15 +2124,21 @@ namespace TensorSharp.Cuda
 
         private readonly Dictionary<Storage, DeferredScatter> _deferredScatters = new(ReferenceEqualityComparer.Instance);
 
-        private bool AnyDeferred => _deferredNorms.Count > 0 || _deferredScatters.Count > 0;
+        private bool AnyDeferred => _deferredNorms.Count > 0 || _deferredScatters.Count > 0 || _expertRowOrders.Count > 0;
 
-        private void FinishScatter(DeferredScatter d)
+        private void TakeScatter(DeferredScatter d)
         {
             _deferredScatters.Remove(d.Output.Storage);
             PendingWrites = _joins.Count > 0 || AnyDeferred;
-            Launch(new[] { d.Streams, d.Block, d.Inject }, d.Output, (k, stream) => k.LaunchHcScatter(Ptr(d.Streams), Ptr(d.Block), Ptr(d.Inject),
-                Ptr(d.Output), d.Rows, d.N, d.Hc, stream));
-            d.Dispose();
+        }
+
+        private void FinishScatter(DeferredScatter d)
+        {
+            using var scatter = d;
+            TakeScatter(scatter);
+            Launch(new[] { scatter.Streams, scatter.Block, scatter.Inject }, scatter.Output,
+                (k, stream) => k.LaunchHcScatter(Ptr(scatter.Streams), Ptr(scatter.Block), Ptr(scatter.Inject), Ptr(scatter.Output),
+                    scatter.Rows, scatter.N, scatter.Hc, stream));
         }
 
         private static bool DeviceInts(Tensor t) => t != null && t.Storage is CudaStorage && t.ElementType == DType.Int32 && t.IsContiguous();
@@ -2094,7 +2186,8 @@ namespace TensorSharp.Cuda
         /// <summary>The DiT regions that work in place on donated inputs: the gated residual (the residual stream) and the
         /// pair-rotary attention (its q and k).</summary>
         protected override bool TakesDonatedInputs(GraphFusion kind) =>
-            kind is GraphFusion.GatedResidual or GraphFusion.PairRotaryAttention;
+            kind is GraphFusion.GatedResidual or GraphFusion.PairRotaryAttention
+            || kind == GraphFusion.MoeWeightedReduce && ReduceSortedExpertProducts && Kernels is { TakesIndexedMoeWeightedReduce: true };
 
         /// <summary>ggml_sum_rows as one kernel (the CUDA reductions run on the host).</summary>
         protected override Tensor SumRows(Tensor x)
@@ -2188,6 +2281,7 @@ namespace TensorSharp.Cuda
         {
             GraphFusion.DeltaNetPrep or GraphFusion.GatedRmsNorm or GraphFusion.HcRead or GraphFusion.HcScatter
                 or GraphFusion.MoeSelect or GraphFusion.SigmoidGate or GraphFusion.SharedExpertGate => Kernels != null,
+            GraphFusion.MoeWeightedReduce => Kernels is { TakesMoeWeightedReduce: true },
             GraphFusion.RoutedExperts or GraphFusion.SwigluFfn or GraphFusion.GegluRoutedExperts => ((CudaAllocator)Allocator).Kernels != null,
             GraphFusion.OaiRoutedExperts => ((CudaAllocator)Allocator).Kernels is { HasMoeOaiKernels: true },
             GraphFusion.QsaAttention => Kernels is { TakesQsaAttention: true },
@@ -2212,6 +2306,7 @@ namespace TensorSharp.Cuda
         {
             if (kind == GraphFusion.SigmoidGate) return TrySigmoidGate(inputs, results);
             if (kind == GraphFusion.SharedExpertGate) return TrySharedExpertGate(inputs, weights, results);
+            if (kind == GraphFusion.MoeWeightedReduce) return TryMoeWeightedReduce(inputs, results);
             if (kind == GraphFusion.RoutedExperts) return TryRoutedExperts(inputs, weights, ip, results);
             if (kind == GraphFusion.GegluRoutedExperts) return TryGegluRoutedExperts(inputs, weights, ip, results);
             if (kind == GraphFusion.OaiRoutedExperts) return TryOaiRoutedExperts(inputs, weights, ip, fp, results);
@@ -2402,10 +2497,14 @@ namespace TensorSharp.Cuda
 
         protected override bool ProductsFinishDeferredRows => true;
 
-        protected override bool RegionFinishesDeferredInputs(GraphFusion kind) => kind is GraphFusion.SwigluFfn or GraphFusion.HcRead;
+        protected override bool RegionFinishesDeferredInputs(GraphFusion kind) => kind is GraphFusion.SwigluFfn or GraphFusion.HcRead
+            || kind == GraphFusion.MoeWeightedReduce && _expertRowOrders.Count > 0;
 
         /// <summary>Scatters run with the next read's first pass (tests check the fusion engaged).</summary>
         internal long HcPostPartials { get; private set; }
+
+        /// <summary>Prompt scatters run with the next read's grouped F32 norm.</summary>
+        internal long HcScatterNorms { get; private set; }
 
         /// <summary>The deferred norm whose sum or normed rows <paramref name="t"/> lives in, else null.</summary>
         private DeferredNorm DeferredOf(Tensor t) => _deferredBy.TryGetValue(t.Storage, out DeferredNorm d) ? d : null;
@@ -2624,6 +2723,82 @@ namespace TensorSharp.Cuda
 
         /// <summary>Gated shared experts run as <see cref="TrySharedExpertGate"/> (tests check the region engaged).</summary>
         internal long SharedGateRegions { get; private set; }
+
+        internal bool ReduceSortedExpertProducts { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_MOE_SORTED_REDUCE") != "0";
+
+        private readonly Dictionary<Storage, (Tensor Order, long Width)> _expertRowOrders = new(ReferenceEqualityComparer.Instance);
+
+        protected override Tensor RestoreExpertProductRows(Tensor sorted, Tensor order, bool mayReduceSorted)
+        {
+            var cuda = (CudaAllocator)Allocator;
+            if (!mayReduceSorted || !ReduceSortedExpertProducts || Kernels is not { TakesIndexedMoeWeightedReduce: true }
+                || cuda.Stream != cuda.MainStream || !AllF32OnDevice(sorted) || !sorted.IsContiguous()
+                || sorted.DimensionCount != 2 || sorted.StorageOffset != 0
+                || !sorted.IsOwnerExclusive() || sorted.Sizes[0] < 256 || !DeviceInts(order))
+                return base.RestoreExpertProductRows(sorted, order, mayReduceSorted);
+
+            // The projection is private. Keep its sorted data in place and restore the public route order on any ordinary read.
+            _expertRowOrders.Add(sorted.Storage, (order.CopyRef(), sorted.Sizes[1]));
+            PendingWrites = true;
+            return sorted;
+        }
+
+        private void FinishExpertRowOrder(Tensor value, Tensor order, long width)
+        {
+            _expertRowOrders.Remove(value.Storage);
+            PendingWrites = _joins.Count > 0 || AnyDeferred;
+            using (order)
+            using (var flat = new Tensor(new[] { order.ElementCount(), width }, new[] { width, 1L }, value.Storage, 0))
+            using (Tensor restored = Ops.IndexSelect(null, flat, order))
+                Ops.Copy(flat, restored);
+        }
+
+        private void DiscardExpertRowOrders()
+        {
+            foreach (var pending in _expertRowOrders.Values) pending.Order.Dispose();
+            _expertRowOrders.Clear();
+        }
+
+        private bool TryMoeWeightedReduce(Tensor[] inputs, Tensor[] results)
+        {
+            if (inputs.Length is not (2 or 3) || results.Length != 1 || Kernels is not { TakesMoeWeightedReduce: true }
+                || !AllF32OnDevice(inputs))
+                return false;
+            Tensor down = inputs[0], weights = inputs[1], scales = inputs.Length == 3 ? inputs[2] : null;
+            if (down.DimensionCount != 3 || weights.DimensionCount != 3 || !down.IsContiguous() || !weights.IsContiguous()
+                || weights.Sizes[0] != down.Sizes[0] || weights.Sizes[1] != down.Sizes[1] || weights.Sizes[2] != 1
+                || scales != null && (!scales.IsContiguous() || !scales.Sizes.SequenceEqual(weights.Sizes)))
+                return false;
+            long rows = down.Sizes[0], routes = down.Sizes[1], width = down.Sizes[2];
+            if (rows is < 1 or > int.MaxValue || routes is < 1 or > int.MaxValue || width is < 1 or > int.MaxValue)
+                return false;
+            var output = new Tensor(Allocator, DType.Float32, rows, width);
+            ReadNow(weights);
+            if (scales != null) ReadNow(scales);
+            if (RegionInputDonated(0) && down.StorageOffset == 0 && _expertRowOrders.TryGetValue(down.Storage, out var pending)
+                && pending.Width == width && pending.Order.ElementCount() == rows * routes)
+            {
+                Tensor[] reads = scales == null ? new[] { down, pending.Order, weights } : new[] { down, pending.Order, weights, scales };
+                Launch(reads, output, (k, stream) => k.LaunchIndexedMoeWeightedReduce(Ptr(down), Ptr(pending.Order), Ptr(weights),
+                    scales == null ? IntPtr.Zero : Ptr(scales), Ptr(output), (int)width, (int)routes, (int)rows, stream));
+                _expertRowOrders.Remove(down.Storage);
+                pending.Order.Dispose();
+                PendingWrites = _joins.Count > 0 || AnyDeferred;
+                IndexedMoeWeightedReduceRegions++;
+            }
+            else
+            {
+                ReadNow(down);
+                Launch(inputs, output, (k, stream) => k.LaunchMoeWeightedReduce(Ptr(down), Ptr(weights),
+                    scales == null ? IntPtr.Zero : Ptr(scales), Ptr(output), (int)width, (int)routes, (int)rows, stream));
+            }
+            results[0] = output;
+            MoeWeightedReduceRegions++;
+            return true;
+        }
+
+        internal long MoeWeightedReduceRegions { get; private set; }
+        internal long IndexedMoeWeightedReduceRegions { get; private set; }
 
         /// <summary>Gated attention outputs run as <see cref="TrySigmoidGate"/> (tests check the region engaged).</summary>
         internal long SigmoidGateRegions { get; private set; }
@@ -4173,6 +4348,9 @@ namespace TensorSharp.Cuda
         public void Dispose()
         {
             var cuda = (CudaAllocator)Allocator;
+            ReleaseGroupedNvfp4Input();
+            DiscardExpertRowOrders();
+            DisposeNvfp4ExpertGemvTables();
             if (_onLaunching != null) cuda.RecordedStepLaunching -= _onLaunching;
             _onLaunching = null;
             if (_onTradeBoundary != null) cuda.RecordedStepLaunched -= _onTradeBoundary;
@@ -4373,6 +4551,8 @@ namespace TensorSharp.Cuda
                 FinishDeferred(d, t);
             else if (_deferredScatters.Count > 0 && _deferredScatters.TryGetValue(t.Storage, out DeferredScatter ds))
                 FinishScatter(ds);
+            else if (_expertRowOrders.TryGetValue(storage, out var expert))
+                FinishExpertRowOrder(t, expert.Order, expert.Width);
         }
 
         /// <summary>The doorbell sums join; deferred norms stay deferred (an output that reads one finishes it).</summary>
@@ -4384,6 +4564,10 @@ namespace TensorSharp.Cuda
 
         protected override void EndRun()
         {
+            ReleaseDevicePrefillPlan();
+            ReleaseGroupedNvfp4Input();
+            DiscardExpertRowOrders();
+            _nvfp4SelectionExperts.Clear();
             foreach (Tensor t in _quantized.Values) t.Dispose();
             _quantized.Clear();
             foreach ((Tensor q, Tensor d) in _splitQuantized.Values)

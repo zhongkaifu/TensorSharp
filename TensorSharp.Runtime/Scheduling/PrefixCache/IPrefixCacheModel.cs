@@ -224,6 +224,11 @@ public interface IPrefixCacheModel
     /// payloads share memory with everything else (a Mac: the model's weights, the GPU's buffers, other
     /// programs) needs this to evict before it swaps. 0 by default.</summary>
     long QueryHostMemoryDeficitBytes() => 0;
+
+    /// <summary>Before evicting a prefix under memory pressure, give back unused compute scratch if the model
+    /// can reclaim it between steps. True when memory may have changed and the deficit should be measured again.
+    /// Kept and running request state must remain intact.</summary>
+    bool TryReleaseIdleScratchForPrefixCache() => false;
 }
 
 /// <summary>Debug and test visibility into a model's payload ownership (I10, I14, I22).</summary>

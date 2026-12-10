@@ -15,7 +15,7 @@ probe's project reference:
 
 ```powershell
 dotnet build eng/QwenImage21CompanionProbe -c Release -p:TensorSharpSkipGgmlNative=true
-Copy-Item TensorSharp.GGML.Native/build-windows/GgmlOps.dll eng/QwenImage21CompanionProbe/bin/Release/net10.0/GgmlOps.dll -Force
+Copy-Item TensorSharp.GGML.Native/build-windows/GgmlOps.dll eng/QwenImage21CompanionProbe/bin/Release/net11.0/GgmlOps.dll -Force
 ```
 
 Verify the native hash when comparing runs. For other platforms, ensure the
@@ -187,7 +187,7 @@ one:
 
 ```sh
 dotnet build eng/QwenImage21CompanionProbe -c Release
-cp TensorSharp.GGML.Native/build/libGgmlOps.dylib eng/QwenImage21CompanionProbe/bin/Release/net10.0/
-dotnet eng/QwenImage21CompanionProbe/bin/Release/net10.0/QwenImage21CompanionProbe.dll dit-parity \
+cp TensorSharp.GGML.Native/build/libGgmlOps.dylib eng/QwenImage21CompanionProbe/bin/Release/net11.0/
+dotnet eng/QwenImage21CompanionProbe/bin/Release/net11.0/QwenImage21CompanionProbe.dll dit-parity \
   ../models/qwen-image-2.1/qwen_image_2.1_Q4_K_M.gguf artifacts/qwen21/dit-parity.json GgmlMetal 512 512 256 2
 ```

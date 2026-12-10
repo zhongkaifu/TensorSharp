@@ -955,7 +955,7 @@ namespace TensorSharp.Cuda
         }
 
         /// <summary>The FP4 tensor-core product of NVFP4 activation planes already quantized and a planar matrix.</summary>
-        private static void RunNvfp4PlanarGemm(CudaAllocator allocator, CudaFp4Kernels fp4, IntPtr planes, IntPtr codes, IntPtr scales,
+        internal static void RunNvfp4PlanarGemm(CudaAllocator allocator, CudaFp4Kernels fp4, IntPtr planes, IntPtr codes, IntPtr scales,
             IntPtr rowScale, IntPtr resultPtr, int inDim, int outDim, int rows)
         {
             IntPtr stream = allocator.Stream.Handle;

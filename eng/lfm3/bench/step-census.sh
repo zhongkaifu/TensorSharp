@@ -25,7 +25,7 @@ model=${1:?usage: step-census.sh MODEL BACKEND [N ...]}
 backend=${2:?usage: step-census.sh MODEL BACKEND [N ...]}
 shift 2
 sizes=${*:-1 2 4 8 16 32 64}
-probe=${PROBE:-$root/eng/lfm3/Lfm3Probe/bin/Release/net10.0/Lfm3Probe.dll}
+probe=${PROBE:-$root/eng/lfm3/Lfm3Probe/bin/Release/net11.0/Lfm3Probe.dll}
 [[ -f $probe ]] || { echo "build it first: TENSORSHARP_GGML_NO_UPDATE=1 dotnet build $root/eng/lfm3/Lfm3Probe -c Release" >&2; exit 2; }
 PROMPT=${PROMPT:-128}
 WARM=${WARM:-32}

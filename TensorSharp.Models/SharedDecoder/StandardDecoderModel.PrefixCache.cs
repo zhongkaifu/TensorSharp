@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 
+using TensorSharp.GGML;
 using TensorSharp.Runtime.Scheduling.PrefixCache;
 
 namespace TensorSharp.Models
@@ -76,6 +77,38 @@ namespace TensorSharp.Models
 
         public long QuerySpareBytes(ResourceClass cls) => QueryPrefixCacheSpareBytes(cls);
         public void QuerySpareBytes(long[] perClass) => QueryPrefixCacheSpareBytes(perClass);
+
+        public bool TryReleaseIdleScratchForPrefixCache()
+        {
+            if (_backend != BackendType.GgmlMetal || _allocator is not GgmlAllocator ggml)
+                return false;
+
+            // Metal's compute arenas, unowned slots and retained K/V all draw from unified memory,
+            // even without DFlash. Prefer releasing resources that contain no conversation state.
+            // The coordinator measures the real deficit again rather than treating these resources'
+            // nominal sizes as released physical memory.
+            bool released = false;
+            RunWhileOtherGgmlModelsAreIdle(() =>
+            {
+                if (_slotPool is { Count: > 0 })
+                {
+                    foreach (Slot pooled in _slotPool)
+                        DisposeSlot(pooled);
+                    _slotPool.Clear();
+                    released = true;
+                }
+                if (_spareBuild is { } spare)
+                {
+                    _spareBuild = null;
+                    DisposeSlot(spare);
+                    released = true;
+                }
+                released |= DisposeSpareCheckpointStates() > 0;
+                released |= GgmlBasicOps.ReleaseKeptArenas() > 0;
+                released |= ggml.Context.ReleasePooledMemory() > 0;
+            });
+            return released;
+        }
 
         // ---------------------------------------------------------------- end states
 

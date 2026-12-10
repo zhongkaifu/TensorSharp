@@ -8,6 +8,28 @@ namespace TensorAgent.Tests;
 public sealed class CatalogTests
 {
     [Fact]
+    public void KnownModelWindowsAreNotTheDeviceDefaults()
+    {
+        foreach (CatalogModel model in ModelCatalog.BuiltIn.Where(m => m.ContextLength > 0))
+        {
+            Assert.True(model.DeclaredContextLength >= model.DesktopContextLength,
+                $"{model.Id}: verified model context must cover the device window.");
+        }
+
+        Assert.Equal(1_048_576, ModelCatalog.Find("qwen4-35b-a3b-q4kxl")!.DeclaredContextLength);
+        Assert.Equal(262_144, ModelCatalog.Find("qwen3.8-flash-next-q2kxl")!.DeclaredContextLength);
+        Assert.Equal(131_072, ModelCatalog.Find("gemma-4-e4b-iq4xs")!.DeclaredContextLength);
+        Assert.Equal(262_144, ModelCatalog.Find("gemma-4-26b-a4b-qat-q4kxl")!.DeclaredContextLength);
+        Assert.Equal(131_072, ModelCatalog.Find("nemotron-h-8b-q4km")!.DeclaredContextLength);
+        Assert.Equal(131_072, ModelCatalog.Find("nemotron-h-47b-q4km")!.DeclaredContextLength);
+        Assert.Equal(262_144, ModelCatalog.Find("nemotron-3-nano-omni-30b-a3b-q4kxl")!.DeclaredContextLength);
+        Assert.Equal(1_048_576, ModelCatalog.Find("nemotron-3.5-lightning-30b-a3b-mxfp4")!.DeclaredContextLength);
+        Assert.Equal(1_048_576, ModelCatalog.Find("glm-5.3-flash-q2kxl")!.DeclaredContextLength);
+        Assert.Equal(128_000, ModelCatalog.Find("lfm3-omni-2b-q4km")!.DeclaredContextLength);
+        Assert.Null(ModelCatalog.Find("qwen-image-2.1-q4km")!.DeclaredContextLength);
+    }
+
+    [Fact]
     public void BuiltInContainsExactlyTheApprovedModelIds()
     {
         string[] expected =
@@ -20,6 +42,7 @@ public sealed class CatalogTests
             "lfm3-omni-2b-q4km",
             "qwen3.8-27b-iq3xxs",
             "muse-glimmer-30b-q4kxl",
+            "qwen4-35b-a3b-q4kxl",
             "qwen3.8-flash-next-gsq-q2-0",
             "qwen3.8-flash-next-q2kxl",
             "qwen3.8-flash-next-iq1m",
@@ -312,6 +335,7 @@ public sealed class CatalogTests
     {
         "qwen3.8-27b-iq3xxs",
         "muse-glimmer-30b-q4kxl",
+        "qwen4-35b-a3b-q4kxl",
         "qwen3.8-flash-next-gsq-q2-0",
         "qwen3.8-flash-next-q2kxl",
         "qwen3.8-flash-next-iq1m",
@@ -354,6 +378,7 @@ public sealed class CatalogTests
     [InlineData("qwen3.8-flash-next-gsq-q2-0", 48)]
     [InlineData("qwen3.8-flash-next-q2kxl", 48)]
     [InlineData("qwen3.8-flash-next-iq1m", 32)]
+    [InlineData("qwen4-35b-a3b-q4kxl", 48)]
     public void TheDesktopTiersHoldTheModelsNoPhoneCanRunWell(string id, int tier)
     {
         CatalogModel model = Assert.IsType<CatalogModel>(ModelCatalog.Find(id));
@@ -381,6 +406,7 @@ public sealed class CatalogTests
             ["qwen3.8-flash-next-gsq-q2-0"] = 48,
             ["qwen3.8-flash-next-q2kxl"] = 48,
             ["qwen3.8-flash-next-iq1m"] = 32,
+            ["qwen4-35b-a3b-q4kxl"] = 48,
         };
         foreach (CatalogModel m in ModelCatalog.BuiltIn.Where(m => m.WeightsPagedFromDiskBytes != 0))
         {
@@ -461,6 +487,10 @@ public sealed class CatalogTests
         // chat-e2e.py's text scenarios (fact, follow, newchat, long, think, tool) in three runs, less the 24.1-26.0 GB
         // of expert slots the engine copies into Metal memory, which are counted as resident weights with the dense ones.
         ["qwen3.8-flash-next-gsq-q2-0"] = (29.65, 7.0, "chat-e2e.py's text scenarios in the Mac app, phys_footprint_peak less the expert slots"),
+        // Measured 2026-12-04 in the Debug Mac app: the files are the trunk (shard 1), which loading prefaults and Metal
+        // keeps resident; the n-gram table (shard 2) is read row by row from the mapping. phys_footprint_peak over
+        // chat-e2e.py's seven scenarios with the projector, on the app's default q4_0 cache.
+        ["qwen4-35b-a3b-q4kxl"] = (24.72, 5.53, "chat-e2e.py's seven scenarios with the projector in the Mac app, phys_footprint_peak"),
     };
 
     // IQ1_M's 32 GB tier was validated on Windows with 16 GB CUDA VRAM and SSD paging.
@@ -500,6 +530,18 @@ public sealed class CatalogTests
         _ => tier * 1.073741824 * 0.75,
     };
 
+    /// <summary>
+    /// The n-gram table each Mac-measured entry that pages weights reads a few rows of per token, so none of it has to
+    /// stay cached: Qwen3.8 Flash Next's 28.8 GB table and Qwen4's 11.5 GB one (shard 2 of every Qwen4 GGUF, which pages
+    /// nothing else).
+    /// </summary>
+    private static readonly Dictionary<string, long> NgramTableBytes = new()
+    {
+        ["qwen3.8-flash-next-gsq-q2-0"] = 28_800_138_240,
+        ["qwen3.8-flash-next-q2kxl"] = 28_800_138_240,
+        ["qwen4-35b-a3b-q4kxl"] = 11_520_258_240,
+    };
+
     [Fact]
     public void EachDesktopEntryFitsItsTierBesideMacOS()
     {
@@ -518,7 +560,8 @@ public sealed class CatalogTests
                 Assert.Equal(model.ResidentWeightsBytes / 1e9, files, 2);
                 Assert.True(need <= model.MinDeviceMemoryGB,
                     $"{id} needs about {need:F1} GB resident ({how}) but is offered from {model.MinDeviceMemoryGB} GB");
-                double pagedExperts = (model.WeightsPagedFromDiskBytes - 28_800_138_240) / 1e9;
+                Assert.True(NgramTableBytes.TryGetValue(id, out long table), $"{id} names no n-gram table");
+                double pagedExperts = (model.WeightsPagedFromDiskBytes - table) / 1e9;
                 Assert.True(model.MinDeviceMemoryGB - need >= pagedExperts / 3,
                     $"{id} leaves {model.MinDeviceMemoryGB - need:F1} GB of page cache for {pagedExperts:F1} GB of paged experts");
                 Assert.Equal(tiers.Max(), model.MinDeviceMemoryGB);
@@ -626,7 +669,7 @@ public sealed class CatalogTests
     public void EveryDraftTuningHasTheDraftFileItWasMeasuredWithAndValuesTheEngineAccepts()
     {
         CatalogModel[] tuned = ModelCatalog.BuiltIn.Where(m => m.DraftTuning is not null).ToArray();
-        Assert.Equal(new[] { "qwen3.8-27b-iq3xxs" }, tuned.Select(m => m.Id));
+        Assert.Equal(new[] { "qwen3.8-27b-iq3xxs", "qwen4-35b-a3b-q4kxl" }, tuned.Select(m => m.Id));
         foreach (CatalogModel m in tuned)
         {
             Assert.Contains(m.Files, f => f.Role == CatalogFileRole.Draft);
@@ -845,6 +888,8 @@ public sealed class CatalogTests
         "lfm3-omni-2b-q4km",
         "minimax-h3-image-q4km",
         "minimax-h3-image-q8-0",
+        // Added 2026-12-04.
+        "qwen4-35b-a3b-q4kxl",
     };
 
     /// <summary>

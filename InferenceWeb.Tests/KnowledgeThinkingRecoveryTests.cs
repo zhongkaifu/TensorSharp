@@ -140,7 +140,7 @@ public sealed class KnowledgeThinkingRecoveryTests
             Assert.True(scope.Retrieval.HasCompleteDocumentEvidence);
             Assert.Equal(20, scope.Sources.Count);
             Assert.Equal(FullReportQuestion, original[0].Content);
-            var user = Assert.Single(prepared.Where(message => message.Role == "user"));
+            var user = Assert.Single(prepared, message => message.Role == "user");
             Assert.EndsWith(FullReportQuestion, user.Content);
             Assert.Contains(scope.GetBoundedEvidence(), user.Content);
             Assert.Equal(1, CountOccurrences(string.Join('\n', prepared.Select(message => message.Content)), MiddleComment));

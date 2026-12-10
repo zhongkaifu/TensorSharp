@@ -211,7 +211,7 @@ public sealed class WebUiAdapter
                 var imageBytesList = new List<byte[]>();
                 foreach (var file in edit.Images)
                     imageBytesList.Add(await ReadImagePartAsync(file, req.HttpContext.RequestAborted).ConfigureAwait(false));
-                byte[] mask = edit.Mask == null ? null
+                byte[]? mask = edit.Mask == null ? null
                     : await ReadImagePartAsync(edit.Mask, req.HttpContext.RequestAborted).ConfigureAwait(false);
                 return Results.Json(await _service.ImageEditAsync(
                     edit.Parameters, imageBytesList, mask, req.HttpContext.RequestAborted).ConfigureAwait(false));
@@ -230,7 +230,7 @@ public sealed class WebUiAdapter
         catch (BadHttpRequestException ex) { return Results.Json(new { error = "Invalid image edit request." }, statusCode: ex.StatusCode); }
     }
 
-    internal static (JsonElement Parameters, IReadOnlyList<IFormFile> Images, IFormFile Mask) ParseImageEditForm(
+    internal static (JsonElement Parameters, IReadOnlyList<IFormFile> Images, IFormFile? Mask) ParseImageEditForm(
         IFormCollection form, long maxFileBytes)
     {
         if (form.ContainsKey("maskForegroundMattePath") || form.Files.GetFiles("foregroundMatte").Count > 0)
@@ -252,7 +252,7 @@ public sealed class WebUiAdapter
             if (form.TryGetValue(name, out var values))
             {
                 if (values.Count != 1) throw new WebUiRequestRejectedException(400, new { error = $"{name} must have one value." });
-                fields[name] = values[0];
+                fields[name] = values[0]!;
             }
         foreach (string name in new[] { "steps", "cfg", "seed", "targetArea", "width", "height", "keepSourceSize", "referenceFloor", "reuseReferenceKv", "reuseTextEncoderKv", "maskInvert", "maskFeather", "maskCrop", "maskCropPadding", "maskPreserveSourceAlpha" })
             if (form.TryGetValue(name, out var values))
@@ -383,7 +383,7 @@ public sealed class WebUiAdapter
             var images = new List<byte[]>(files.Count);
             foreach (IFormFile file in files)
                 images.Add(await ReadImagePartAsync(file, req.HttpContext.RequestAborted).ConfigureAwait(false));
-            byte[] mask = maskFile == null ? null : await ReadImagePartAsync(maskFile, req.HttpContext.RequestAborted).ConfigureAwait(false);
+            byte[]? mask = maskFile == null ? null : await ReadImagePartAsync(maskFile, req.HttpContext.RequestAborted).ConfigureAwait(false);
             return await RunOpenAIImagesAsync(request, images, mask, req.HttpContext.RequestAborted).ConfigureAwait(false);
         }
         catch (WebUiRequestRejectedException ex) { return OpenAIError(ex.StatusCode, ex.Message); }
@@ -392,10 +392,10 @@ public sealed class WebUiAdapter
     }
 
     /// <summary>The request's <see cref="OpenAIImageRequest.Count"/> pictures, one after another (picture i at seed + i).</summary>
-    private async Task<IResult> RunOpenAIImagesAsync(OpenAIImageRequest request, IReadOnlyList<byte[]> images, byte[] mask, CancellationToken ct)
+    private async Task<IResult> RunOpenAIImagesAsync(OpenAIImageRequest request, IReadOnlyList<byte[]> images, byte[]? mask, CancellationToken ct)
     {
         var data = new List<object>(request.Count);
-        string size = null;
+        string? size = null;
         for (int i = 0; i < request.Count; i++)
         {
             WebUiChatService.ImageRequestResult result =

@@ -61,6 +61,9 @@ namespace TensorSharp.Models.Architecture
         /// </summary>
         public Func<SafetensorsFile, bool> DetectSafetensors { get; init; }
 
+        /// <summary>Optional native decoder snapshot adapter. The factory takes ownership of the opened layout on success.</summary>
+        public SafetensorsSnapshotAdapter SafetensorsSnapshot { get; init; }
+
         /// <summary>
         /// Recognises a GGUF of this family that a converter labelled with a GENERIC
         /// architecture instead of the family's own id - llama.cpp's older

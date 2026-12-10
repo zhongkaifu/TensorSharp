@@ -40,7 +40,7 @@ public partial class MuseSparkModel
                 host_pool_after = _sparkHostPoolContext?.GetHostPoolStatistics() };
             LastPhaseTimingReport = report;
             if (PhaseTimingSink != null) PhaseTimingSink(report);
-            else Console.WriteLine("[MUSE-SPARK-TIMING] " + JsonSerializer.Serialize(report));
+            else Console.WriteLine("[MUSE-SPARK-TIMING] " + JsonSerializer.Serialize(report, ModelJsonContext.Default.MuseSparkPhaseReport));
         }
     }
 }

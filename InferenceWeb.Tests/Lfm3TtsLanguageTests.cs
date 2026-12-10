@@ -35,7 +35,7 @@ public sealed class Lfm3TtsLanguageTests
     [InlineData("2024-10-01 12:30", null)]
     [InlineData("", null)]
     [InlineData(null, null)]
-    public void TheScriptNamesTheLanguage(string text, string language)
+    public void TheScriptNamesTheLanguage(string? text, string? language)
         => Assert.Equal(language, Lfm3SpeechPrompt.LanguageOfText(text));
 
     [Fact]

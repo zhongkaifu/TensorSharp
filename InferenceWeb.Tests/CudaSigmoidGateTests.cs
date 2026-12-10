@@ -41,10 +41,10 @@ public sealed class CudaSigmoidGateTests
             var g = new GraphProgramBuilder(record: true);
             int a = g.Leaf(GraphLeafRole.Input, GraphFormat.F32, new long[] { qDim, rows }, IntPtr.Zero, rows * qDim * f);
             int p = g.Leaf(GraphLeafRole.Input, GraphFormat.F32, new long[] { width, rows }, IntPtr.Zero, rows * width * f);
-            int gate = g.Op(GraphOp.View, stackalloc[] { p }, stackalloc long[] { 3, d, heads, rows, 1, 2 * d * f, width * f, 0, d * f });
+            int gate = g.Op(GraphOp.View, [p], [3, d, heads, rows, 1, 2 * d * f, width * f, 0, d * f]);
             if (fused == 1) g.BeginFused(GraphFusion.SigmoidGate, stackalloc[] { a, gate });
             int cont = g.Op(GraphOp.Cont, gate);
-            int sig = g.Op(GraphOp.Sigmoid, g.Op(GraphOp.Reshape, stackalloc[] { cont }, stackalloc long[] { qDim, rows }));
+            int sig = g.Op(GraphOp.Sigmoid, g.Op(GraphOp.Reshape, [cont], [qDim, rows]));
             int y = g.Op(GraphOp.Mul, a, sig);
             if (fused == 1) g.EndFused(stackalloc[] { y });
             g.Output(y, rows * qDim);

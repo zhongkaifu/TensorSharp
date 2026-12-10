@@ -1693,7 +1693,9 @@ namespace TensorSharp.Server.Skills
             {
                 RawOutputTokens = terminal.RawOutputTokens,
                 RawPromptTrailingWhitespace = terminal.RawPromptTrailingWhitespace,
-                    RawGenerationSuffix = terminal.RawGenerationSuffix,
+                RawGenerationSuffix = terminal.RawGenerationSuffix,
+                // Only the round that ended the turn on the caller's stop string names it.
+                StopSequence = (finishReason ?? terminal.FinishReason) == terminal.FinishReason ? terminal.StopSequence : null,
                 // Every round's reasoning, as the other counts sum every round.
                 ReasoningTokens = plan.ReasoningTokens,
             };

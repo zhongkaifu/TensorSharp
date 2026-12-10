@@ -48,7 +48,7 @@ namespace TensorSharp.Server.Hosting
 
             if (!MatchesHostedFileRequest(requestedModel, hostedModelPath, allowBareModelId: true))
             {
-                error = $"model '{requestedModel}' is not hosted by this server. Restart TensorSharp.Server.Host with --model <path.gguf> to change it.";
+                error = $"model '{requestedModel}' is not hosted by this server. Restart TensorSharp.Server.Host with --model <path> to change it.";
                 return false;
             }
 

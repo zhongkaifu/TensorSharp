@@ -130,6 +130,33 @@ internal static class SpeculativeRuntimeChecks
         }
     }
 
+    public static async Task AssertCanonicalGreedySpeculationMatchesPlain(Func<ModelBase> create, SpeculationOptions speculation)
+    {
+        var prompts = EnginePrompts;
+        const int maxNew = 24;
+        int[][] plain = await ServeAsync(create, prompts, null, maxNew, verifySteps: null);
+        var served = new List<SequenceState>();
+        var records = new List<BatchedVerifyRecord>();
+        int[][] drafted = await ServeAsync(create, prompts, speculation, maxNew, verifySteps: null,
+            served: served, verifyObserver: records.Add);
+
+        Assert.NotEmpty(records);
+        Assert.All(records, record =>
+        {
+            Assert.Single(record.Ids);
+            Assert.Equal(1, record.Window);
+            Assert.Equal(1, Assert.Single(record.Kept));
+        });
+        Assert.All(served, seq => Assert.True(seq.SpecStats?.TokensDrafted > 0));
+        Assert.True(served.Sum(seq => seq.SpecStats.TokensAccepted) > 0);
+        for (int i = 0; i < prompts.Length; i++)
+        {
+            Assert.Equal(plain[i], drafted[i]);
+            int[][] isolated = await ServeAsync(create, new[] { prompts[i] }, null, maxNew, verifySteps: null);
+            Assert.Equal(isolated[0], drafted[i]);
+        }
+    }
+
     /// <summary>
     /// The first decode step after a prompt drafts, through the engine's unified step (one request, its prompt in 16-token
     /// chunks read on the plain path, the trunk keeping the drafter in step): the drafter hands the step the carry it took
@@ -281,10 +308,14 @@ internal static class SpeculativeRuntimeChecks
     /// verify row as the DFlash lossless gates there do.
     /// </summary>
     public static async Task AssertBatchedBlockDraftsDraftAsEachRequest(Func<StandardDecoderModel> create,
-        SpeculationOptions speculation, string label, int maxNew = 20, double nearTie = 0, BatchedRings rings = BatchedRings.Kept)
+        SpeculationOptions speculation, string label, int maxNew = 20, double nearTie = 0, BatchedRings rings = BatchedRings.Kept,
+        int[][] prompts = null, bool requireFullBatch = false)
     {
-        int[][] plain = await ServeAsync(create, EnginePrompts, null, maxNew, verifySteps: null);
+        prompts ??= EnginePrompts;
+        Func<SamplingConfig> sampling = requireFullBatch ? GreedyThroughLengthLimit : null;
+        int[][] plain = await ServeAsync(create, prompts, null, maxNew, verifySteps: null, sampling: sampling);
         int blocks = 0, injects = 0, verified = 0, alone = -1, follows = 0, featureCommits = 0, ringCarries = 0;
+        int widestVerify = 0;
         bool keeps = false;
         string declined = null;
         var together = new List<SequenceState>();
@@ -294,20 +325,30 @@ internal static class SpeculativeRuntimeChecks
             model.VerifyFollowDisabledForTests = rings == BatchedRings.CatchUps;
             model.VerifyFollowWritesFromFeaturesForTests = rings == BatchedRings.FromFeatures;
             return model;
-        }, EnginePrompts, speculation, maxNew, steps => verified = steps, together,
+        }, prompts, speculation, maxNew, steps => verified = steps, together,
             model => (blocks, injects, declined, follows, featureCommits, ringCarries, keeps) = (model.BatchedBlockDrafts, model.DFlashLaneInjects,
                 model.BatchedBlockDraftDeclineReason, model.VerifyFollows, model.VerifyFeatureCommits, model.RingHeldCarries,
-                model.BatchedSpecVerifyKeepsDrafter));
+                model.BatchedSpecVerifyKeepsDrafter), sampling: sampling, verifyObserver: record =>
+            {
+                if (record.Window >= 2)
+                    widestVerify = Math.Max(widestVerify, record.Ids.Length);
+            });
         var single = new List<SequenceState>();
         int[][] perRequest = await ServeAsync(() =>
         {
             StandardDecoderModel model = create();
             model.BatchedBlockDraftDisabledForTests = true;
             return model;
-        }, EnginePrompts, speculation, maxNew, verifySteps: null, single, model => alone = model.BatchedBlockDrafts + model.DFlashLaneInjects);
+        }, prompts, speculation, maxNew, verifySteps: null, single, model => alone = model.BatchedBlockDrafts + model.DFlashLaneInjects,
+            sampling: sampling);
         Assert.Null(declined);
         Assert.True(verified > 0, $"{label}: no batched verify ran");
         Assert.True(blocks > 0, $"{label}: no step drafted its requests' blocks together");
+        if (requireFullBatch)
+        {
+            Assert.True(widestVerify == prompts.Length, $"{label}: the widest verify with drafts had {widestVerify} of {prompts.Length} lanes");
+            Assert.All(together, seq => Assert.True(seq.SpecStats?.TokensDrafted > 0, $"{label}: {seq.RequestId} did not draft"));
+        }
         // Where the batched verify keeps the rings itself, its program (or its commit, from the features it returned to the
         // model) wrote the kept rows and the drafts took their carries from the rings; else the catch-ups went in together.
         if (keeps && rings == BatchedRings.Kept)
@@ -319,16 +360,24 @@ internal static class SpeculativeRuntimeChecks
         if (keeps && rings != BatchedRings.CatchUps)
             Assert.True(ringCarries > 0, $"{label}: no draft took its carry from its ring");
         Assert.Equal(0, alone);
-        for (int r = 0; r < EnginePrompts.Length; r++)
+        for (int r = 0; r < prompts.Length; r++)
         {
-            AssertPartsOnlyAtANearTie(create, EnginePrompts[r], plain[r], batched[r], nearTie, $"{label}: request {r} drafted together");
-            AssertPartsOnlyAtANearTie(create, EnginePrompts[r], plain[r], perRequest[r], nearTie, $"{label}: request {r} drafted alone");
+            AssertPartsOnlyAtANearTie(create, prompts[r], plain[r], batched[r], nearTie, $"{label}: request {r} drafted together");
+            AssertPartsOnlyAtANearTie(create, prompts[r], plain[r], perRequest[r], nearTie, $"{label}: request {r} drafted alone");
             if (nearTie > 0) continue;
             SpeculationStats a = together[r].SpecStats, b = single[r].SpecStats;
             Assert.True(a != null && b != null, $"{label}: request {r} did not speculate");
             Assert.True(a.TokensDrafted == b.TokensDrafted && a.TokensAccepted == b.TokensAccepted,
                 $"{label}: request {r} drafted {a.TokensDrafted} (accepted {a.TokensAccepted}) together, "
                 + $"{b.TokensDrafted} ({b.TokensAccepted}) alone");
+        }
+
+        static SamplingConfig GreedyThroughLengthLimit()
+        {
+            SamplingConfig config = SamplingConfig.Greedy;
+            config.IgnoreEos = true;
+            config.StopRepetition = false;
+            return config;
         }
     }
 
@@ -657,13 +706,14 @@ internal static class SpeculativeRuntimeChecks
 
     private static async Task<int[][]> ServeAsync(Func<ModelBase> create, int[][] prompts, SpeculationOptions speculation,
         int maxNew, Action<int> verifySteps, List<SequenceState> served = null, Action<StandardDecoderModel> inspect = null,
-        Func<SamplingConfig> sampling = null, List<InferenceCompletion> completions = null)
+        Func<SamplingConfig> sampling = null, List<InferenceCompletion> completions = null,
+        Action<BatchedVerifyRecord> verifyObserver = null)
     {
         using ModelBase model = create();
         var cfg = new SchedulerConfig
         {
             MaxNumBatchedTokens = 256,
-            MaxNumRunningSequences = 4,
+            MaxNumRunningSequences = Math.Max(4, prompts.Length),
             MaxPrefillChunkSize = 16,
             NumBlocks = 64,
             BlockSize = 16,
@@ -672,6 +722,7 @@ internal static class SpeculativeRuntimeChecks
             Speculation = speculation is null ? new SpeculationOptions { Enabled = false } : speculation with { GovernorDisabledForTests = true },
         };
         using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
+        engine.SpecVerifyObserverForTests = verifyObserver;
         // Every request is admitted before the first step: submitted one by one, the engine sometimes took the first prompt
         // alone, so the two runs batched their prompts differently (a prompt step rounds by how many rows it holds) and a
         // near-tie flipped between them for reasons that were not the speculation's.

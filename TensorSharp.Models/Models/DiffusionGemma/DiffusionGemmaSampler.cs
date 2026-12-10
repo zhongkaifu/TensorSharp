@@ -8,6 +8,7 @@
 // TensorSharp is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics.Tensors;
@@ -147,6 +148,7 @@ namespace TensorSharp.Models
             int[] order = new int[C];
             float[] u = new float[C];
             int[] renoise = new int[C];
+            var workspace = new HostSamplingWorkspace(vocab);
 
             // Prompt-KV caching: prefill the prompt's per-layer K/V once, then each step decodes only the
             // canvas (reading the cached prompt K/V). Falls back to the unified [prompt|canvas] forward.
@@ -226,7 +228,7 @@ namespace TensorSharp.Models
 
                 // per-position sampling + accept + renoise + adaptive-stop (shared with the batched path)
                 finished = DenoiseStep(logits, tempInv, rng, p, currentCanvas, argmaxCanvas, prevArgmax,
-                    ref held, entropy, denoiser, order, u, renoise);
+                    ref held, entropy, denoiser, order, u, renoise, workspace);
                 prevTempInv = tempInv;
 
                 // hand this step's logits to the next step's self-conditioning (no copy; see scBuffer note)
@@ -236,6 +238,20 @@ namespace TensorSharp.Models
             }
 
             return (int[])argmaxCanvas.Clone();
+        }
+
+        // One pool per canvas block, not per model: C parallel rows never share a pair,
+        // and workspace dies with the block instead of entering a process-wide LOH cache.
+        // The two row buffers are fully overwritten before any read.
+        private sealed class HostSamplingWorkspace(int vocab)
+        {
+            private readonly ConcurrentBag<(float[] scaled, float[] exps)> _rows = new();
+
+            public (float[] scaled, float[] exps) Rent()
+                => _rows.TryTake(out var rows) ? rows :
+                    (GC.AllocateUninitializedArray<float>(vocab), GC.AllocateUninitializedArray<float>(vocab));
+
+            public void Return((float[] scaled, float[] exps) rows) => _rows.Add(rows);
         }
 
         /// <summary>One denoising step's host-side work, shared by the single-request <see cref="DenoiseBlock"/>
@@ -248,7 +264,7 @@ namespace TensorSharp.Models
         /// <paramref name="held"/>. The scratch arrays are caller-owned to keep the hot loop allocation-light.</summary>
         private bool DenoiseStep(float[] logits, float tempInv, DeterministicRng rng, DiffusionEbParams p,
             int[] currentCanvas, int[] argmaxCanvas, int[] prevArgmax, ref int held,
-            float[] entropy, int[] denoiser, int[] order, float[] u, int[] renoise)
+            float[] entropy, int[] denoiser, int[] order, float[] u, int[] renoise, HostSamplingWorkspace workspace)
         {
             int C = _canvasLength;
             int vocab = _vocab;
@@ -268,7 +284,7 @@ namespace TensorSharp.Models
             //   sample = first v with cumulative Σe >= u*Z (the same CDF-inverse draw as the scalar
             //   reference, over the same token ordering).
             Parallel.For(0, C,
-                () => (scaled: new float[vocab], exps: new float[vocab]),
+                workspace.Rent,
                 (pos, _, scratch) =>
                 {
                     var row = logits.AsSpan(pos * vocab, vocab);
@@ -295,7 +311,7 @@ namespace TensorSharp.Models
                     denoiser[pos] = sampled;
                     return scratch;
                 },
-                _ => { });
+                workspace.Return);
 
             // accept lowest-entropy positions within the MI bound (sum of strictly-earlier entropies <= bound)
             for (int i = 0; i < C; i++) order[i] = i;
@@ -479,6 +495,7 @@ namespace TensorSharp.Models
             int[] order = new int[C];
             float[] u = new float[C];
             int[] renoise = new int[C];
+            var workspace = new HostSamplingWorkspace(vocab);
 
             // indices of sequences still denoising this block
             var live = new List<int>(A);
@@ -526,7 +543,7 @@ namespace TensorSharp.Models
                         var run = active[a];
                         if (scBuffer[a] != null) Array.Copy(logits[j], scBuffer[a], (long)C * vocab);
                         bool seqFinished = DenoiseStep(logits[j], subTempInv[j], rng[a], run.Params,
-                            canvas[a], argmaxCanvas[a], prevArgmax[a], ref held[a], entropy, denoiser, order, u, renoise);
+                            canvas[a], argmaxCanvas[a], prevArgmax[a], ref held[a], entropy, denoiser, order, u, renoise, workspace);
                         prevTempInv[a] = subTempInv[j];
                         run.EmitPreview(stepIdx, Math.Max(1, run.Params.MaxDenoisingSteps), argmaxCanvas[a]);
                         if (seqFinished) finished[a] = true;
@@ -596,7 +613,7 @@ namespace TensorSharp.Models
                             scBuffer[a] = new float[(long)C * vocab];
                         if (scBuffer[a] != null) Array.Copy(lg, scBuffer[a], (long)C * vocab);
                         bool seqFinished = DenoiseStep(lg, tempInv, rng[a], run.Params,
-                            canvas[a], argmaxCanvas[a], prevArgmax[a], ref held[a], entropy, denoiser, order, u, renoise);
+                            canvas[a], argmaxCanvas[a], prevArgmax[a], ref held[a], entropy, denoiser, order, u, renoise, workspace);
                         prevTempInv[a] = tempInv;
                         run.EmitPreview(stepIdx, S, argmaxCanvas[a]);
                         if (seqFinished) finished[a] = true;

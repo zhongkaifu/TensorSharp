@@ -22,6 +22,7 @@
   "models.browser.collapseAll": "全部折叠",
   "models.browser.current": "已选择：{model}",
   "models.browser.showSelected": "显示已选模型",
+  "models.row.contexts": "模型上下文 {native} tokens · 设备默认 {configured}",
   "models.row.requiredMemory": "{memory} GB 内存",
   "models.row.inUse": "{model}  ·  使用中",
   "models.row.downloadSize": "下载大小 {size} GB",

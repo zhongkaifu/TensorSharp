@@ -10,6 +10,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace TensorSharp.Models.Audio
 {
@@ -37,7 +38,7 @@ namespace TensorSharp.Models.Audio
 
         public static string Render(TranscriptionResult r, string format, bool words = false) => format switch
         {
-            "json" => JsonSerializer.Serialize(new { text = r.Text.Trim() }, Json),
+            "json" => JsonSerializer.Serialize(new TranscriptText(r.Text.Trim()), Json.TranscriptText),
             "text" => r.Text.Trim() + "\n",
             "srt" => ToSrt(r),
             "vtt" => ToVtt(r),
@@ -71,38 +72,24 @@ namespace TensorSharp.Models.Audio
 
         public static string ToVerboseJson(TranscriptionResult r, bool words)
         {
-            var payload = new
-            {
-                task = r.Task,
-                language = r.Language,
-                duration = Math.Round(r.Duration, 3),
-                text = r.Text.Trim(),
-                segments = r.Segments.Select(s => new
-                {
-                    id = s.Id,
-                    seek = 0,
-                    start = s.Start,
-                    end = s.End,
-                    text = s.Text,
-                    tokens = s.Tokens,
-                    temperature = s.Temperature,
-                    avg_logprob = Math.Round(s.AvgLogprob, 6),
-                    compression_ratio = Math.Round(s.CompressionRatio, 6),
-                    no_speech_prob = Math.Round(s.NoSpeechProb, 6),
-                }).ToArray(),
-                words = words
-                    ? r.Words.Select(w => new { word = w.Word.Trim(), start = w.Start, end = w.End, probability = w.Probability }).ToArray()
-                    : null,
-            };
-            return JsonSerializer.Serialize(payload, Json);
+            var payload = new TranscriptPayload(
+                r.Task, r.Language, Math.Round(r.Duration, 3), r.Text.Trim(),
+                r.Segments.Select(s => new TranscriptSegment(
+                    s.Id, 0, s.Start, s.End, s.Text, s.Tokens, s.Temperature,
+                    Math.Round(s.AvgLogprob, 6), Math.Round(s.CompressionRatio, 6),
+                    Math.Round(s.NoSpeechProb, 6))).ToArray(),
+                words
+                    ? r.Words.Select(w => new TranscriptWord(w.Word.Trim(), w.Start, w.End, w.Probability)).ToArray()
+                    : null);
+            return JsonSerializer.Serialize(payload, Json.TranscriptPayload);
         }
 
-        /// <summary>Text as UTF-8 rather than escapes (transcripts are mostly not ASCII), and no null members.</summary>
-        private static readonly JsonSerializerOptions Json = new()
+        // Keep Unicode text readable and omit null members as before.
+        private static readonly TranscriptJsonContext Json = new(new JsonSerializerOptions
         {
-            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
             Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-        };
+        });
 
         private static string Stamp(double seconds, char fraction)
         {
@@ -112,4 +99,15 @@ namespace TensorSharp.Models.Audio
             return string.Create(CultureInfo.InvariantCulture, $"{h:00}:{m:00}:{s:00}{fraction}{f:000}");
         }
     }
+
+    internal sealed record TranscriptText(string text);
+    internal sealed record TranscriptPayload(string task, string language, double duration, string text,
+        TranscriptSegment[] segments, TranscriptWord[] words);
+    internal sealed record TranscriptSegment(int id, int seek, double start, double end, string text, int[] tokens,
+        double temperature, double avg_logprob, double compression_ratio, double no_speech_prob);
+    internal sealed record TranscriptWord(string word, double start, double end, double probability);
+
+    [JsonSerializable(typeof(TranscriptText))]
+    [JsonSerializable(typeof(TranscriptPayload))]
+    internal partial class TranscriptJsonContext : JsonSerializerContext { }
 }

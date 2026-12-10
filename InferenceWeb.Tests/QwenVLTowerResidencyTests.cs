@@ -62,11 +62,15 @@ public sealed class QwenVLTowerResidencyTests : IDisposable
         Assert.Equal(0, Bound(TowerKeys(tight)));
 
         float[] pixels = Pixels(3);
+        tight.BeginMediaPreparation();
+        tight.BeginMediaPreparation();
         using Tensor first = tight.Encode(pixels, Side, Side);
         keys = TowerKeys(tight);
         long bound = Bound(keys);
         if (bindsSyntheticTower) Assert.True(bound > 0, "the encode bound none of the tower's tensors");
-        tight.ReleaseDeviceCopiesWhenHostServesExperts();
+        tight.EndMediaPreparation();
+        Assert.Equal(bound, Bound(keys));
+        tight.EndMediaPreparation();
         Assert.Equal(0, Bound(keys));
 
         using Tensor second = tight.Encode(pixels, Side, Side);

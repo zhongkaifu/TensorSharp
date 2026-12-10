@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <OutputPath>bin\</OutputPath>
     <IsPackable>true</IsPackable>
@@ -21,7 +21,7 @@
   </ItemGroup>
   <ItemGroup>
     <!-- Deliberately NOT referenced: TensorSharp.Distributed (it references
-         TensorSharp.Backends.Cuda, so a net10.0-ios consumer could never link it;
+         TensorSharp.Backends.Cuda, so a net11.0-ios consumer could never link it;
          multi-node tensor parallelism is handed in through
          ModelService.TensorParallelGroupFactory by the Server and CLI hosts instead),
          and Backends.Cuda / Backends.MLX directly (Models already carries them; the
@@ -38,7 +38,6 @@
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.6" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.6" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Knowledge/OcrAssets/manifest.json;Knowledge/OcrAssets/NOTICE.md;Knowledge/OcrAssets/package-notices.json" />
@@ -46,5 +45,9 @@
     <None Update="Jev/NOTICE.md;Jev/Apache-2.0.txt"
           Pack="true" PackagePath="licenses/jev/"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- TensorAgent bundles these through its Apple BundleResource items. Avoid
+         also passing loose publish files to the iOS bundler. -->
+    <None Update="Jev/NOTICE.md;Jev/Apache-2.0.txt" Condition="'$(TensorSharpAppleTargets)' == 'true'"
+          CopyToOutputDirectory="Never" CopyToPublishDirectory="Never" />
   </ItemGroup>
 </Project>

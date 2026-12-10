@@ -16,7 +16,7 @@
 <main class="content" id="content">
   <div class="breadcrumb"><a href="index.html">Home</a> › Overview &amp; Architecture</div>
   <h1>Overview &amp; Architecture</h1>
-  <p class="lede">TensorSharp loads GGUF models locally and makes inference available to .NET applications. The command line, HTTP server and TensorAgent share engine capabilities, but they reach the engine through different host paths.</p>
+  <p class="lede">TensorSharp loads GGUF models and supported Safetensors checkpoints locally and makes inference available to .NET applications. The command line, HTTP server and TensorAgent share engine capabilities, but they reach the engine through different host paths.</p>
   <nav class="architecture-links" aria-label="Overview sections"><a href="#what">Choose an entry point</a><a href="#architecture">Architecture map</a><a href="#flow">Request flow</a><a href="#structure">Find the source</a><a href="#status">Support boundaries</a></nav>
   <h2 id="what">Start with your entry point</h2>
   <ul>
@@ -66,6 +66,7 @@
     <tr><td>How do caches, batching and multiple GPUs fit?</td><td><a href="advanced.html">Advanced features</a> and <a href="distributed.html">multi-GPU / multi-node</a></td></tr>
   </tbody></table></div>
   <h2 id="status">Check support and validation boundaries</h2>
+  <p>The <a href="models-text.html#qwen4">Qwen4-35B-A3B</a> release uses the existing <code>qwen4exp</code> shared runtime. Unsloth GGUFs retaining NextN enable embedded MTP with <code>--spec</code>, without a separate <code>--draft-model</code>. Metal/CUDA presets, a Qwen4-aware chat template and a TensorAgent 48 GB-tier entry are available; the model card records device runs and validation scope.</p>
   <p>An option being configurable does not validate every model, quantization, backend and device. Generic operations can fall back to CPU; dedicated executors have explicit requirements, and unsupported combinations may be refused at load.</p>
   <p>Start with the <a href="models.html#table">model matrix</a> and <a href="backends.html#table">backend selector</a>, then read the card for your workload. The <a href="architecture-reference.html#status">retained capability and implementation notes</a> preserve tool, safety, modality, cache and multi-GPU limits; <a href="architecture-reference.html#distribution">source and release notes</a> retain the previous distribution details.</p>
   <h2 id="business">Business value</h2>
@@ -73,7 +74,7 @@
   <div class="card-grid">
     <div class="card"><div class="ic">🔒</div><h3>Data privacy &amp; compliance</h3><p>Local inference and knowledge storage run on your hardware. Downloads, network-enabled tools and explicitly configured external companions follow the host configuration.</p></div>
     <div class="card"><div class="ic">💸</div><h3>Predictable cost</h3><p>No per-token API billing. Capacity is bounded by hardware you already budget for.</p></div>
-    <div class="card"><div class="ic">🧩</div><h3>No vendor lock-in</h3><p>Open GGUF models from Hugging Face, and an OpenAI/Ollama-compatible surface that existing tools already speak.</p></div>
+    <div class="card"><div class="ic">🧩</div><h3>No vendor lock-in</h3><p>Use GGUF models or supported Hugging Face Safetensors checkpoints with OpenAI/Ollama-compatible APIs.</p></div>
     <div class="card"><div class="ic">🏗️</div><h3>.NET-native integration</h3><p>Embed inference inside existing C# services instead of bridging to an external runtime.</p></div>
     <div class="card"><div class="ic">📈</div><h3>Scales on one box</h3><p>Continuous batching serves many concurrent users from a single hosted model.</p></div>
     <div class="card"><div class="ic">🔁</div><h3>Migrate easily</h3><p>Point existing OpenAI SDK code at <code>http://localhost:5000/v1</code> and keep your application unchanged.</p></div>

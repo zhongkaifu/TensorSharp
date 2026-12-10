@@ -222,6 +222,7 @@ internal sealed class GitIndex
         BinaryPrimitives.WriteUInt32BigEndian(word, (uint)_entries.Count);
         ms.Write(word);
 
+        Span<byte> half = stackalloc byte[2];
         foreach (GitIndexEntry entry in _entries)
         {
             long start = ms.Position;
@@ -247,7 +248,6 @@ internal sealed class GitIndex
                 flags |= FlagAssumeValid;
             if (entry.ExtendedFlags != 0)
                 flags |= FlagExtended;
-            Span<byte> half = stackalloc byte[2];
             BinaryPrimitives.WriteUInt16BigEndian(half, flags);
             ms.Write(half);
             if (entry.ExtendedFlags != 0)

@@ -425,7 +425,7 @@ public sealed class NetworkScenarioTests : IDisposable
             new ToolCall
             {
                 Name = "shell",
-                Arguments = new Dictionary<string, object>(StringComparer.Ordinal)
+                Arguments = new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
                     ["command"] = "python3 -m pip install six -q",
                 },
@@ -440,7 +440,7 @@ public sealed class NetworkScenarioTests : IDisposable
             new ToolCall
             {
                 Name = "shell",
-                Arguments = new Dictionary<string, object>(StringComparer.Ordinal)
+                Arguments = new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
                     ["command"] = "python3 -c \"import six; print(six.__file__)\"",
                 },
@@ -457,7 +457,7 @@ public sealed class NetworkScenarioTests : IDisposable
             new ToolCall
             {
                 Name = "shell",
-                Arguments = new Dictionary<string, object>(StringComparer.Ordinal)
+                Arguments = new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
                     ["command"] = "pip install img2pdf -q",
                 },

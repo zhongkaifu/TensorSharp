@@ -61,7 +61,7 @@ namespace TensorSharp.Server.Hosting
             if (!BackendSelector.TryResolveSupportedBackend(options, configuredBackendInput, out string startupBackend, out string startupBackendError))
                 throw new ModelLoadRefusedException(startupBackendError);
 
-            if (!File.Exists(options.StartupModelPath))
+            if (!File.Exists(options.StartupModelPath) && !Directory.Exists(options.StartupModelPath))
                 throw new FileNotFoundException($"Configured model file not found: {options.StartupModelPath}", options.StartupModelPath);
 
             if (!string.IsNullOrWhiteSpace(options.StartupMmProjPath) && !File.Exists(options.StartupMmProjPath))

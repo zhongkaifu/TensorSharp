@@ -2,7 +2,7 @@
 
 **Status:** Partially implemented.
 - **Feature 1 (Log probs):** not started.
-- **Feature 2 (Dynamic LoRA):** **implemented** — GGUF (llama.cpp) and safetensors adapters (§2.2.1), per-request adapters under continuous batching ("adapter epochs", §2.2.5), the deny-by-default plan with exact fused composites and a per-forward audit (§2.2.4), `lora` field on completions/responses, `/v1/loras` admin routes, `/v1/models` listing with `applicable`. See `TensorSharp.Models/Lora/` and `TensorSharp.Server/Endpoints/LoraEndpoints.cs`. Limitations: applied only by nemotron_h (its simple dense projections), mistral3 and hunyuan-dense on one device with the cpu, ggml_cpu, ggml_cuda or cuda backend; every other family, backend and multi-device mode, and every adapter module a model cannot apply, is refused with 400 before any output. TP-sharded factors and the families whose projections run in native graphs are follow-ups.
+- **Feature 2 (Dynamic LoRA):** **implemented** — GGUF (llama.cpp) and safetensors adapters (§2.2.1), per-request adapters under continuous batching ("adapter epochs", §2.2.5), the deny-by-default plan with exact fused composites and a per-forward audit (§2.2.4), `lora` field on completions/responses, `/v1/loras` admin routes, `/v1/models` listing with `applicable`. See `TensorSharp.Models/Lora/` and `TensorSharp.Server/Endpoints/LoraEndpoints.cs`. Limitations: applied only by nemotron_h (its simple dense projections), mistral3, hunyuan-dense and qwen35 / qwen35moe (the full-attention layers' projections, dense SwiGLU FFNs and an untied head; not the Gated DeltaNet in-projection or experts) on one device with the cpu, ggml_cpu, ggml_cuda or cuda backend; every other family, backend and multi-device mode, and every adapter module a model cannot apply, is refused with 400 before any output. TP-sharded factors and the families whose projections run in native graphs are follow-ups.
 - **Feature 3 (Dynamic MoE):** foundation in progress (module format + registry); forward-path expert swap (P3–P6) not yet wired.
 - **Feature 4 (MoE selection by index):** not started.
 
@@ -445,7 +445,8 @@ applies, and the request path reads it (`ModelService.TryResolveLoraRequest`) be
 | mistral3 | `attn_q/k/v` (fused into `attn_qkv` or separate), `attn_output`, `ffn_gate/up` (fused), `ffn_down`, `output` |
 | hunyuan-dense | the same, plus `ffn_gate` and `ffn_up` when they stay separate |
 | nemotron_h / nemotron_h_moe | Mamba2 `ssm_in` and `ssm_out`, `attn_q/k/v` (fused into `attn_qkv`), `attn_output`, dense `ffn_up` and `ffn_down`, `ffn_up_shexp` and `ffn_down_shexp`, `ffn_latent_in` and `ffn_latent_out` (GGUF `ffn_latent_down` / `ffn_latent_up`), the router `ffn_gate_inp`, `output`. Routed experts are never adapted |
-| every other family | refused: qwen35 (`LinearForwardCached` and native graphs on every backend), deepseek4/41, glm, minimax-m3 (native executors), gemma4, gpt-oss, muse-glimmer, muse-spark, qwen4exp, diffusion-gemma (fused or native paths) |
+| qwen35 / qwen35moe | the full-attention layers' `attn_q/k/v` (fused into `attn_qkv`) and `attn_output`, dense `ffn_gate/up` (fused into `ffn_gate_up`) and `ffn_down`, an untied `output`. Not the Gated DeltaNet layers' projections (their packed in-projection runs as row blocks) or the experts |
+| every other family | refused: deepseek41, glm, minimax-m3 (native executors), gemma4, gpt-oss, muse-glimmer, muse-spark, qwen4exp, diffusion-gemma (fused or native paths) |
 
 **Fused projections, exactly.** `ModelBase.OnFusedProjectionCreated` (called by the shared QKV
 fusion and by `FuseGateUpWeights`, quantized and F32) records where each source's rows live.
@@ -456,7 +457,9 @@ the rank (`AT [in, sum r]`) and each member's B is placed at its own rows of a b
 no SVD, adapters that touch only some members (q and v, say) work, and the hook stays one
 lookup per weight. The cost is a `B` as wide as the fused weight (at gate/up, twice the size of
 one member's). A sidecar NVFP4 scale is applied to the base output before the delta, which
-adds to the true weight.
+adds to the true weight. The pair is stored transposed, `A [sum r, in]` and `B [out_fused, sum r]`
+(PEFT's own layout): a family that applies the delta in its graphs reads them as they are, with
+no transpose copies in every step, and the eager hook reads them through transposed views.
 
 **Fast paths.** Every fused graph that bypasses the hook checks one predicate,
 `ModelBase.IsLoraActiveForStep`, true only while a step runs with an adapter selected:
@@ -479,7 +482,10 @@ selected, the hook stamps each weight it applies with the forward's serial, and 
 weight was stamped (`output.weight` only when the forward produced logits), throwing
 `TextLoraNotAppliedException` otherwise, so the step's requests fail instead of returning
 partly adapted text. Nemotron's `SpecForward` audits itself the same way. Without a selected
-adapter the cost is one null check per forward and per linear. Speculation is off for adapter
+adapter the cost is one null check per forward and per linear. A family that applies the delta in
+its graphs stamps each weight when the step is traced; a decode step that runs a kept step again
+without a trace (an adapter's steps keep their own, keyed by the binding) stamps the weights that
+step's trace applied. Speculation is off for adapter
 steps (§2.2.5), so the draft and verify paths never run under an adapter.
 
 #### 2.2.5 Concurrency

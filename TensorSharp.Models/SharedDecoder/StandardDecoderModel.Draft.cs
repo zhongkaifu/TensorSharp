@@ -61,10 +61,13 @@ namespace TensorSharp.Models
         /// <summary>The replay shapes of the draft layer's steps start with this.</summary>
         private const string DraftShapePrefix = "draft-";
 
-        private void RunDraftLayer(int[] tokens, float[] hRows, int startPos, float[] logitsOut, float[] hOut, float[] topOut = null)
+        private enum DraftLayerRun { Declined, Completed, Resident }
+
+        private DraftLayerRun RunDraftLayer(int[] tokens, float[] hRows, int startPos, float[] logitsOut, float[] hOut, float[] topOut = null,
+            bool writeChain = false, string chainEmbedding = null)
         {
             int rows = tokens.Length, hiddenSize = DraftFeatureWidth;
-            if (hRows == null || hRows.LongLength < (long)rows * hiddenSize)
+            if (chainEmbedding == null && (hRows == null || hRows.LongLength < (long)rows * hiddenSize))
                 throw new ArgumentException($"{rows} draft rows need {(long)rows * hiddenSize} hidden floats.", nameof(hRows));
             SettlePendingVerify();
             EnsureCacheCapacity(checked(startPos + rows));
@@ -75,29 +78,41 @@ namespace TensorSharp.Models
             // a family whose draft input the per-op path cannot form (Qwen3.8 Flash Next's hyper-connection streams) failed.
             if (GraphUnsupportedReason() != null)
             {
+                if (writeChain) return DraftLayerRun.Declined;
                 RunDraftLayerPerOp(tokens, hRows, startPos, logitsOut, hOut);
-                return;
+                return DraftLayerRun.Completed;
             }
             EnterStage(StageOfLayer(Config.NumLayers));
-            Tensor embedded = DraftEmbedding(tokens);
-            Tensor hidden = CreateFloatTensor(hRows.AsSpan(0, rows * hiddenSize).ToArray(), rows, hiddenSize);
+            Tensor embedded = null, hidden = null;
             Slot active = SnapshotActive();
             bool top = topOut != null, wantLogits = logitsOut != null || top;
             CachedGraph graph = null;
             bool owned = false;
             StepOutputs outputs = default;
-            _forwardSw.Start();
             try
             {
+                if (chainEmbedding == null)
+                {
+                    embedded = DraftEmbedding(tokens);
+                    hidden = CreateFloatTensor(hRows.AsSpan(0, rows * hiddenSize).ToArray(), rows, hiddenSize);
+                }
+                _forwardSw.Start();
                 // A draft step runs as the kept one of its width advanced to its position (and replays its recording),
                 // as decode steps and verify windows do: its rows are the token embeddings and the trunk's rows.
+                string shape = writeChain ? chainEmbedding == null ? "top-chain-start" : "top-chain-next"
+                    : top ? "top" : wantLogits ? "logits" : "rows";
                 graph = RunTraced(rows, new[] { active }, new[] { 0 }, new[] { rows }, new[] { startPos },
                     replayable: rows <= SmallChunkRows, snapshots: false, attentionFloor: active.DraftStart,
-                    step => EmitDraftLayer(step, embedded, hidden, wantLogits, top), out outputs, out owned,
-                    shape: DraftShapePrefix + (top ? "top" : wantLogits ? "logits" : "rows"), advanceInputs: new[] { embedded, hidden });
+                    step => EmitDraftLayer(step, embedded, hidden, wantLogits, top, writeChain, chainEmbedding), out outputs, out owned,
+                    shape: DraftShapePrefix + shape,
+                    advanceInputs: chainEmbedding == null ? new[] { embedded, hidden } : Array.Empty<Tensor>());
                 if (graph == null)
+                {
+                    if (writeChain) return DraftLayerRun.Declined;
                     throw new NotSupportedException(SpeculationRefusal ?? $"{Config.Architecture}: the draft layer cannot run as a graph.");
+                }
                 _cacheDeviceDirty = true;
+                if (chainEmbedding != null) DeviceDraftChainSteps++;
                 if (top)
                 {
                     Array.Copy(graph.Outputs[outputs.Logits], topOut, DraftTopK);
@@ -109,13 +124,17 @@ namespace TensorSharp.Models
                     Array.Copy(graph.Outputs[outputs.Logits], logitsOut, scored);
                     if (scored < logitsOut.Length) Array.Fill(logitsOut, float.NegativeInfinity, scored, logitsOut.Length - scored);
                 }
-                if (wantLogits && hOut != null) Array.Copy(graph.Outputs[outputs.Final], hOut, Math.Min(hOut.Length, hiddenSize));
+                if (writeChain && graph.Plan.IsLeafResident(outputs.Final) && graph.Plan.IsLeafResident(outputs.DraftChainToken))
+                    return DraftLayerRun.Resident;
+                if (!writeChain && wantLogits && hOut != null)
+                    Array.Copy(graph.Outputs[outputs.Final], hOut, Math.Min(hOut.Length, hiddenSize));
+                return DraftLayerRun.Completed;
             }
             finally
             {
                 if (owned) graph?.Dispose();
-                embedded.Dispose();
-                hidden.Dispose();
+                embedded?.Dispose();
+                hidden?.Dispose();
                 EnterStage(0);
                 _forwardSw.Stop();
             }
@@ -169,14 +188,20 @@ namespace TensorSharp.Models
 
         /// <summary>Trace the draft layer: projected input, one decoder layer (the family's block hooks), its head
         /// (last row). The chained row is the head's normed row, or the stream (<see cref="DraftChainsStream"/>).</summary>
-        private StepOutputs EmitDraftLayer(GraphStep step, Tensor embedded, Tensor hidden, bool wantLogits, bool top = false)
+        private StepOutputs EmitDraftLayer(GraphStep step, Tensor embedded, Tensor hidden, bool wantLogits, bool top = false,
+            bool writeChain = false, string chainEmbedding = null)
         {
             int rows = step.Rows, hiddenSize = Config.HiddenSize, n = Config.NumLayers, width = DraftFeatureWidth;
             var outputs = new StepOutputs { Logits = -1, Final = -1, Hidden = -1 };
             var positions = new int[rows];
             for (int i = 0; i < rows; i++) positions[i] = step.Starts[0] + i + step.Slots[0].RopeDelta;
             step.SetPositions(positions);
-            int x = EmitDraftInput(step, n, step.HiddenInput(embedded, hiddenSize, rows), step.HiddenInput(hidden, width, rows));
+            int e = chainEmbedding != null
+                ? step.Op(GraphOp.GetRows, step.Weight(chainEmbedding), DraftChainTokenRow(step,
+                    step.State(_draftChainToken, GraphFormat.I32, DraftChainTokenSlots)))
+                : step.HiddenInput(embedded, hiddenSize, rows);
+            int h = chainEmbedding != null ? step.State(_draftChainResidual, GraphFormat.F32, width, 1) : step.HiddenInput(hidden, width, rows);
+            int x = EmitDraftInput(step, n, e, h);
             int normed = EmitBlockInput(step, n, x, BlockSite.Mixer, out int mixContext);
             x = EmitBlockOutput(step, n, x, BlockSite.Mixer, mixContext, EmitAttention(step, n, normed));
             // A catch-up only needs the layer's K/V rows (written as effects): the graph holds what
@@ -185,10 +210,17 @@ namespace TensorSharp.Models
             int ffnIn = EmitBlockInput(step, n, x, BlockSite.Ffn, out int ffnContext);
             x = EmitBlockOutput(step, n, x, BlockSite.Ffn, ffnContext, EmitFeedForward(step, n, ffnIn, ffnContext));
             int streamWidth = DraftChainsStream ? StreamWidth : hiddenSize;
-            int last = rows == 1 ? x : step.View2(x, streamWidth, 1, streamWidth * 4L, (rows - 1) * streamWidth * 4L);
+            int last = rows == 1 ? x : EmitLastRows(step, x, streamWidth);
             int head = EmitDraftHead(step, n, last, 1);
             string headWeight = DraftHeadWeight;
-            outputs.Final = step.Output(DraftChainsStream ? last : head, width);
+            int residual = DraftChainsStream ? last : head;
+            if (writeChain)
+            {
+                int carry = step.OverwrittenState(_draftChainResidual, GraphFormat.F32, width, 1);
+                step.Effect(step.Op(GraphOp.Cpy, residual, carry));
+                outputs.Final = carry;
+            }
+            else outputs.Final = step.Output(residual, width);
             int vocab = ScoredDraftVocabulary;
             int logits = vocab < Config.VocabSize ? step.MatMulRows(headWeight, 0, vocab, head, alone: true) : step.MatMul(headWeight, head);
             if (!top)
@@ -198,6 +230,12 @@ namespace TensorSharp.Models
             }
             // A chain step's ten largest logits, as ids (a tie to the lower id) and values: what its confidence is made of.
             int ids = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, stackalloc[] { logits }, stackalloc long[] { DraftTopK }));
+            if (writeChain)
+            {
+                int token = step.State(_draftChainToken, GraphFormat.I32, DraftChainTokenSlots);
+                step.Effect(step.Op(GraphOp.Cpy, DraftChainTokenRow(step, ids), DraftChainTokenRow(step, token)));
+                outputs.DraftChainToken = token;
+            }
             outputs.Logits = step.Output(ids, DraftTopK);
             outputs.Hidden = step.Output(step.Op(GraphOp.GetRows, step.Reshape(logits, 1, vocab), ids), DraftTopK);
             return outputs;
@@ -266,22 +304,83 @@ namespace TensorSharp.Models
         /// ten values), and the chain stops after the first step below <paramref name="stopBelow"/> as the per-step loop did.
         /// </summary>
         public bool SupportsDraftChain => HasDraftLayer && !HasDFlash && !_rankGraphs && GraphUnsupportedReason() == null
-            && (GraphExecutor?.Capabilities.GreedyIdOutputs == true || DraftChainForTests);
+            && (GraphExecutor?.Capabilities.DeviceDraftTopK == true || DraftChainForTests);
 
         /// <summary>Tests run draft chains on the managed CPU, whose executor reads a top-k's ids back as their values but does
-        /// not advertise greedy id outputs (its top-k sorts each row on the host).</summary>
+        /// not advertise device draft top-k (its top-k scans each row on the host).</summary>
         internal bool DraftChainForTests { get; set; }
+
+        protected virtual bool DeviceDraftChainEnabled => false;
+
+        private Tensor _draftChainToken, _draftChainResidual;
+        private int DraftChainTokenSlots => (int)_draftChainToken.Sizes[0];
+
+        internal int DeviceDraftChainSteps { get; private set; }
+
+        private static int DraftChainTokenRow(GraphStep step, int source) => step.View2(source, 1, 1, sizeof(int), 0);
+
+        private string DeviceDraftChainEmbedding(int startPos, int rows, int maxTokens)
+        {
+            if (!DeviceDraftChainEnabled || !_mesh.IsSingleDevice || LayerSplitGroup != null || LayerPlacement != null || StepAdapter != null
+                || maxTokens < 2 || rows < 1 || (long)startPos + rows + maxTokens - 1 > _cacheCapacity
+                || AnyExpertLayerOffloaded()) return null;
+
+            string name = DraftOwnEmbedding ? LayerName(Config.NumLayers, "nextn.embed_tokens.weight") : "token_embd.weight";
+            if (!_quantWeights.TryGetValue(name, out QuantizedWeight weight) || !weight.HasHostData || weight.DevicePreloadTooLarge
+                || weight.HasBonsaiEmbeddingInverse || weight.Ne0 != Config.HiddenSize || weight.Ne1 < ScoredDraftVocabulary)
+                return null;
+
+            int stateBytes = GraphExecutor.DraftChainStateMinimumBytes(weight.GgmlType, weight.Ne0);
+            if (stateBytes == 0) return null;
+
+            _draftChainResidual ??= new Tensor(_allocator, DType.Float32, DraftFeatureWidth);
+            _draftChainToken ??= new Tensor(_allocator, DType.Int32, (stateBytes + sizeof(int) - 1) / sizeof(int));
+            return name;
+        }
+
+        private float[] ReadDeviceDraftChainResidual()
+        {
+            SyncStateTensor(_draftChainResidual);
+            return _draftChainResidual.GetElementsAsFloat(DraftFeatureWidth);
+        }
+
+        private void ReleaseDraftChainState()
+        {
+            foreach (Tensor state in new[] { _draftChainResidual, _draftChainToken })
+            {
+                if (state == null) continue;
+                InvalidateTensorDeviceCache(state);
+                state.Dispose();
+            }
+            _draftChainResidual = _draftChainToken = null;
+        }
 
         public int DraftChain(int[] tokens, float[] hRows, int startPos, int maxTokens, int[] draftOut, float[] probOut, float stopBelow = 0f)
         {
             if (!SupportsDraftChain) throw new InvalidOperationException($"{Config.Architecture} cannot run a draft chain.");
             int width = DraftFeatureWidth, steps = 0, pos = startPos;
             var top = new float[2 * DraftTopK];
-            float[] hIn = hRows, hOut = new float[width], spare = new float[width];
-            int[] stepTokens = tokens;
+            float[] hIn = hRows, hOut = null;
+            int[] stepTokens = tokens, nextToken = null;
+            string chainEmbedding = DeviceDraftChainEmbedding(startPos, tokens.Length, maxTokens);
+            bool readChain = false;
             while (steps < maxTokens)
             {
-                RunDraftLayer(stepTokens, hIn, pos, null, hOut, top);
+                if (chainEmbedding == null) hOut ??= new float[width];
+                DraftLayerRun run = RunDraftLayer(stepTokens, hIn, pos, null, hOut, top, writeChain: chainEmbedding != null,
+                    chainEmbedding: readChain ? chainEmbedding : null);
+                if (chainEmbedding != null && run != DraftLayerRun.Resident)
+                {
+                    // A rejected graph performed no writes. A completed graph backed by host state has already saved its row.
+                    if (run == DraftLayerRun.Declined)
+                    {
+                        if (readChain) hIn = ReadDeviceDraftChainResidual();
+                        hOut = new float[width];
+                        RunDraftLayer(stepTokens, hIn, pos, null, hOut, top);
+                    }
+                    else hOut = ReadDeviceDraftChainResidual();
+                    chainEmbedding = null;
+                }
                 int id = (int)top[0];
                 float prob = TensorSharp.Runtime.Speculative.DraftHeadSpeculator.TopConfidence(top.AsSpan(DraftTopK, DraftTopK));
                 draftOut[steps] = id;
@@ -289,8 +388,10 @@ namespace TensorSharp.Models
                 steps++;
                 if (prob < stopBelow) break;
                 pos += stepTokens.Length;
-                stepTokens = new[] { id };
-                float[] next = ReferenceEquals(hIn, hRows) ? spare : hIn;
+                stepTokens = nextToken ??= new int[1];
+                stepTokens[0] = id;
+                readChain = run == DraftLayerRun.Resident;
+                float[] next = ReferenceEquals(hIn, hRows) ? null : hIn;
                 hIn = hOut;
                 hOut = next;
             }

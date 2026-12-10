@@ -60,6 +60,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Whether <see cref="TryForwardUnifiedGreedy"/> picks the tokens on the device (else it is not offered).</summary>
         bool SupportsUnifiedGreedyIds => false;
 
+        /// <summary>Whether the model's greedy head also serves final prompt chunks.</summary>
+        bool SupportsUnifiedGreedyPrefill => false;
+
         /// <summary><see cref="TryForwardUnified"/> for requests that all draw greedily: <paramref name="nextTokens"/>[s] is
         /// request s's last row's largest logit's id (a tie to the lower id), picked where the logits are, so the vocabulary's
         /// logits are not read back. Declines as <see cref="TryForwardUnified"/> does.</summary>
@@ -97,6 +100,11 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Whether <see cref="TryForwardUnifiedRows"/> serves (requests driven by an
         /// <see cref="ISequenceStepDriver"/> need it).</summary>
         bool SupportsUnifiedRowIO => false;
+
+        /// <summary>Whether an intermediate plain-text prompt chunk can omit its head via
+        /// <see cref="TryForwardUnifiedRows"/> with all logits and hidden outputs disabled, while retaining the
+        /// model's prefill execution path. Requires <see cref="SupportsUnifiedRowIO"/>.</summary>
+        bool SupportsUnifiedPrefillWithoutLogits => false;
 
         /// <summary>
         /// <see cref="TryForwardUnified"/> with per-request row input and output: <paramref name="inputRows"/>[s], when set,

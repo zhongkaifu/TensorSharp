@@ -1,0 +1,68 @@
+{
+  // Qwen4-35B-A3B on Apple Silicon (ggml_metal): unsloth's UD-Q4_K_XL plus the vision projector. qwen4exp: 40 layers
+  // (30 Gated DeltaNet, 10 sparse attention), 256 routed experts with 8 active plus a shared one (~3B active), and a
+  // built-in MTP head.
+  //   TensorSharp.Cli         --config config/qwen4-35b-a3b.json --image photo.png
+  //   TensorSharp.Server.Host --config config/qwen4-35b-a3b.json
+  //
+  // Two gguf-split shards, 36.2 GB: the trunk with the experts (24.7 GB), then the 11.5 GB per-layer-input n-gram
+  // table. The engine gathers that table's rows on the host from the file mapping and never binds it on the GPU, so a
+  // 48 GB Mac holds the model. The engine is pointed at the first shard and opens the second beside it by name.
+  //
+  // Plain decode measured on an M5 Pro (48 GB), 2026-12-04, eng/validation/qwen4 (greedy, thinking off, 256-token
+  // answers, two rounds): 54-56 tok/s after a 512-token prompt, 51-52 after 4K and 49 after 16K; TTFT 0.39 s, 2.4-2.5 s and
+  // 10.7-11.0 s. llama.cpp on the same Mac and files: decode 57-58 / 56-57 / 55 tok/s, TTFT 0.59-0.61 / 3.8 / 15.7-16.0 s.
+  // The projector answered 3 of 4 image questions correctly.
+  // NVIDIA: config/qwen4-35b-a3b-cuda.json.
+  "variables": {
+    "modelRoot": "${TENSORSHARP_MODELS:-../models}",
+    "root": "${modelRoot}/qwen4-35b-a3b",
+    // Sizes and SHA-256s read from the tree API at this revision on 2026-12-04 (the repository's history was squashed
+    // that day; these are the bytes the measurements above used).
+    "repo": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c",
+    "draftRepo": "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/resolve/968bfc9877f4b31a46abe753342e83eb85fb830d"
+  },
+
+  "backend": "ggml_metal",
+  "max-tokens": 4096,
+  "continuous-batching": true,
+
+  // The model card's thinking-mode settings (the template thinks unless a request turns it off; also the GGUF's
+  // general.sampling). For thinking off the card gives temperature 0.7, top-p 0.8 and "presence-penalty": 1.5.
+  "temperature": 1.0,
+  "top-k": 20,
+  "top-p": 0.95,
+  "min-p": 0,
+  "repeat-penalty": 1.0,
+
+  // f16, the cache every measurement above used: ten layers keep K/V (two 256-wide heads), about 20 KiB a token.
+  // The runtime also reads a q8_0 or q4_0 cache in every layer, QSA included.
+  "kv-cache-dtype": "f16",
+
+  "model": {
+    "path": "${root}/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "urls": ["${repo}/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"],
+    "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+    "files": [
+      {
+        "path": "${root}/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        "urls": ["${repo}/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"],
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ]
+  },
+  "mmproj": {
+    "path": "${root}/mmproj-F16.gguf",
+    "urls": ["${repo}/mmproj-F16.gguf"],
+    "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+  },
+
+  // This companion enables DFlash2. The runtime defaults to four proposals and a 0.35 cumulative confidence gate.
+  // Pass --no-spec to skip the configured draft. Startup falls back to plain decoding if the draft is unavailable.
+  "draft-model": {
+    "path": "${modelRoot}/qwen4-35b-a3b/dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+    "urls": ["${draftRepo}/dflash2-Qwen4-35B-A3B-Q8_0.gguf"],
+    "sha256": "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+    "optional": true
+  }
+}

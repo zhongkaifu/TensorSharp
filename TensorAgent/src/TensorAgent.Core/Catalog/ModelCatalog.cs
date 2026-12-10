@@ -110,6 +110,7 @@ public static partial class ModelCatalog
             Modalities = CatalogModalities.Image | CatalogModalities.Audio | CatalogModalities.Video,
             MinDeviceMemoryGB = 12,
             ContextLength = 8192,
+            DeclaredContextLength = 131_072,
             // 35 layers, one in five global (head_dim 512, one KV head), and the last 20
             // share the K/V of earlier layers (shared_kv_layers), so three global layers
             // own a cache: 3 x 1 x 512 x 2 x 2 bytes. The sliding layers' 512-row rings
@@ -149,6 +150,7 @@ public static partial class ModelCatalog
             Modalities = CatalogModalities.Image | CatalogModalities.Audio | CatalogModalities.Video,
             MinDeviceMemoryGB = 12,
             ContextLength = 8192,
+            DeclaredContextLength = 131_072,
             // 42 layers, one in six global (two KV heads of 512), the last 18 sharing earlier
             // layers' K/V: four global layers own a cache, 4 x 2 x 512 x 2 x 2 bytes (the
             // 148 MiB the engine reports at 8K is this plus the fixed 20 MiB of 512-row
@@ -190,6 +192,7 @@ public static partial class ModelCatalog
             // buffers is more than the ~8.5 GB a 12 GB iPhone grants the app.
             MinDeviceMemoryGB = 16,
             ContextLength = 32768,
+            DeclaredContextLength = 262_144,
             KvCacheDtype = "q8_0",
             // The publisher's thinking-mode recommendation (the GGUF does not carry min_p).
             Sampling = new CatalogSampling(1.0f, 20, 0.95f, 0.05f),
@@ -228,6 +231,7 @@ public static partial class ModelCatalog
             // peak physical footprint is 1697 MB at q8_0/32768 against the 1118 MB
             // that f16/8192 already cost, and q8_0/16384 (1152 MB) is a wash.
             ContextLength = 32768,
+            DeclaredContextLength = 262_144,
             // q8_0, not f16: the KV cache is the only thing that grows with the
             // conversation, and on Metal it is charged twice. MEASURED on ggml_metal
             // after the fused graphs learned block-quantized K/V: 22.4 KiB/token
@@ -283,6 +287,7 @@ public static partial class ModelCatalog
             // fixed linear-attention state, so a token costs about 35 KB of K/V at q8_0,
             // charged twice on Metal. The qwen35 fused graph reads q8_0 at decode parity.
             ContextLength = 32768,
+            DeclaredContextLength = 262_144,
             KvCacheDtype = "q8_0",
             // MEASURED on the UD-Q4_K_XL file this entry replaced: the engine's desktop
             // defaults grew the app's footprint to 18.8 GB over chat-e2e.py's seven scenarios
@@ -343,6 +348,7 @@ public static partial class ModelCatalog
             // app causes less memory on the runtime.
             MinDeviceMemoryGB = 32,
             ContextLength = 32768,
+            DeclaredContextLength = 131_072,
             // q8_0 MEASURED on ggml_metal: a 1,542-word answer (2,404 tokens) that grew the
             // full-attention layers past 8,192 rows mid-reply came out clean, at 17.0 tok/s
             // against the CLI's 17.2. On the runtime (2026-11-20) the story turn decodes at 17.0
@@ -356,6 +362,8 @@ public static partial class ModelCatalog
             License = ApacheLicense,
             Notes = "catalog.model.museGlimmer30b.notes",
         },
+        // Qwen4-35B-A3B at UD-Q4_K_XL (ModelCatalog.Qwen4.cs), for a 48 GB Mac.
+        Qwen4Moe(),
         new CatalogModel
         {
             // The fastest Flash Next on a 48 GB Mac (config/qwen3.8-flash-next.json): ISTA-DASLab's GSQ-RCO Q2_0 with
@@ -390,6 +398,7 @@ public static partial class ModelCatalog
             // slots are resident weights here, beside the 3.65 GB of dense weights.
             WeightsPagedFromDiskBytes = 28_800_138_432 + 7_973_878_784,
             ContextLength = 32768,
+            DeclaredContextLength = 262_144,
             // f16: the qwen4exp span reads F16/F32 K/V only (sparse attention has no other path).
             KvCacheDtype = "f16",
             LeanCaches = true,
@@ -444,6 +453,7 @@ public static partial class ModelCatalog
             // 12 of the 48 layers hold K/V (two 256-wide heads) plus a 128-wide sparse-attention
             // index key: about 27 KiB a token in f16.
             ContextLength = 32768,
+            DeclaredContextLength = 262_144,
             // f16, not q8_0: the engine's qwen4exp span reads F16/F32 K/V only, and with sparse
             // attention it has no other path (a q8_0 request is turned into f16 at load).
             KvCacheDtype = "f16",
@@ -494,6 +504,7 @@ public static partial class ModelCatalog
             MinDeviceMemoryGB = 32,
             WeightsPagedFromDiskBytes = 28_800_138_240 + 34_668_544_000,
             ContextLength = 32768,
+            DeclaredContextLength = 262_144,
             KvCacheDtype = "f16",
             LeanCaches = true,
             Sampling = new CatalogSampling(1.0f, 20, 0.95f, 0.0f),

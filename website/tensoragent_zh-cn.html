@@ -18,13 +18,11 @@
   <h1>TensorAgent 桌面版</h1>
   <p class="lede">运行在 Mac 或 Windows 电脑上的本地 AI 应用。安装应用，在<strong>模型</strong>页面下载一个模型，即可开始对话。你还可以处理照片与文件、生成图片，或使用技能创建文件和运行代码。可用功能取决于模型能力与电脑内存。</p>
   <div class="btn-row">
-    <a class="btn" href="https://github.com/zhongkaifu/TensorSharp/releases/latest" target="_blank" rel="noopener">下载 macOS 版 ↗</a>
+    <a class="btn" href="https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/tensoragent-desktop-2026.12.07-osx-arm64.dmg" target="_blank" rel="noopener">下载 Mac DMG ↗</a>
     <a class="btn secondary" href="https://github.com/zhongkaifu/TensorSharp/releases/latest" target="_blank" rel="noopener">下载 Windows 版 ↗</a>
     <a class="btn secondary" href="#first-run">设置第一个模型 ↓</a>
   </div>
-  <p>两个下载按钮均打开官方 Release 的 <strong>Assets（发行文件）</strong>列表。按下文选择适合平台的 <code>tensoragent-desktop-</code> 文件。桌面安装包由更新后的 Release Binaries 工作流生成；旧发行版可能只有 CLI/Server 归档。若最新发行版尚无桌面文件，请查看<a href="https://github.com/zhongkaifu/TensorSharp/releases" target="_blank" rel="noopener">全部发行版</a>，或在桌面发行版发布前按 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/TensorAgent/README.md" target="_blank" rel="noopener">源码构建说明</a>运行。</p>
-
-  <p>本页按当前源码说明。个人知识库与回答引导在 <code>v2026.10.10</code> 后合入；下载的包须来自包含这些功能的新构建。模型条目可用性与运行验证见下文。</p>
+  <p>此 Mac DMG 来自<a href="https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07">正式版 v2026.12.07</a>，已使用 Developer ID 签名并通过 Apple 公证。<a href="https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/SHA256SUMS-tensoragent-desktop-2026.12.07-osx-arm64.txt">Mac 校验文件</a>。Windows 按钮打开发行页：在 <strong>Assets</strong> 中选择 CPU 或 CUDA 安装包。正式版自带 .NET 10；本指南也介绍当前源码中的功能，是否可用取决于版本。</p>
   <h2 id="requirements">1 · 检查电脑配置</h2>
   <div class="table-scroll">
   <table>
@@ -60,12 +58,12 @@ shasum -a 256 tensoragent-desktop-V-osx-arm64.dmg</code></pre>
   <pre data-lang="powershell"><code># Windows PowerShell，在下载文件夹中
 Set-Location "$env:USERPROFILE\Downloads"
 Get-FileHash .\tensoragent-desktop-V-win-x64-cpu.msi -Algorithm SHA256</code></pre>
-  <p>若哈希不同，请重新下载后再安装。校验和验证文件内容，不会给未签名的文件添加签名。发行版说明会注明是否签名或公证。默认情况下，Mac 应用仅作 ad hoc 签名、未经公证，Windows 发行包未签名。</p>
+  <p>若哈希不同，请重新下载。v2026.12.07 Mac 包已签名并附上公证票据，Windows 包仍未签名。其他标签请看发行说明与 <code>BUILD.txt</code>；校验和不能代替发布者签名。</p>
 
   <h2 id="install-macos">3a · 在 macOS 安装</h2>
   <ol class="steps">
     <li><h3>安装应用</h3><p><strong>DMG：</strong>打开磁盘映像，将 <strong>TensorAgent.app</strong> 拖入 <strong>Applications（应用程序）</strong>，然后推出磁盘映像。<strong>PKG：</strong>打开安装包并按安装器步骤操作；安装到 <code>/Applications</code> 可能需要管理员密码。<strong>ZIP：</strong>解压后，将应用移至 <code>/Applications</code>，或放入 <code>~/Applications</code>，仅供当前账户使用。</p></li>
-    <li><h3>打开 TensorAgent</h3><p>从应用程序文件夹启动已安装的副本。对于未经公证的发行包，macOS 可能阻止第一次启动或安装。尝试打开后，在<strong>系统设置 → 隐私与安全性 → 仍要打开</strong>中为已经确认来源与校验和的文件作例外，并确认提示。若提示不同，参考 <a href="https://support.apple.com/zh-cn/102445" target="_blank" rel="noopener">Apple 关于打开下载应用的说明</a>。</p></li>
+    <li><h3>打开 TensorAgent</h3><p>从“应用程序”打开已安装的版本。签名包如显示普通下载确认，请按提示打开。若不能验证本正式版，重新下载并核对校验和。对于可信的旧版未公证构建，请参考 <a href="https://support.apple.com/en-us/102445">Apple 的应用打开说明</a>。</p></li>
     <li><h3>允许需要的权限</h3><p>照片、相机、麦克风或语音权限会在使用对应功能时请求。之后可在<strong>系统设置 → 隐私与安全性</strong>中检查。普通文字聊天不需要相机或麦克风权限。</p></li>
   </ol>
 
@@ -87,7 +85,8 @@ Get-FileHash .\tensoragent-desktop-V-win-x64-cpu.msi -Algorithm SHA256</code></p
   <p>推理在本机运行。首次下载模型需要联网；必要文件齐全后，普通聊天可以离线使用。<strong>允许访问网络</strong>控制模型运行的代码与软件包安装，不会阻止应用下载你主动请求的模型。</p>
 
   <h3 id="catalog">浏览模型目录</h3>
-  <p>当前目录有 41 个条目，可按模型名称、家族、量化或输入能力搜索，并使用<strong>全部、兼容、已下载</strong>筛选；家族分组可展开，正在下载的条目保持可见。新增条目包括较大的 Gemma/Qwen、GPT OSS、Nemotron、Mistral、Hunyuan、DiffusionGemma、DeepSeek 与 GLM 检查点，以及 12 GB 档的 LFM3 1.7B 与 LFM3-Omni 2B；许多仍标为实验性。条目有固定版本下载与哈希校验，但目录元数据检查不等于在每台设备上完成推理验证。以条目显示的系统内存档位、输入能力与模型卡为准；较大条目可能需要远超普通电脑的内存。</p>
+  <p>当前目录有 44 个条目，可按模型名称、家族、量化或输入能力搜索，并使用<strong>全部、兼容、已下载</strong>筛选；家族分组可展开，正在下载的条目保持可见。新增条目包括较大的 Gemma/Qwen、GPT OSS、Nemotron、Mistral、Hunyuan、DiffusionGemma、DeepSeek 与 GLM 检查点，以及 12 GB 档的 LFM3 1.7B 与 LFM3-Omni 2B；许多仍标为实验性。条目有固定版本下载与哈希校验，但目录元数据检查不等于在每台设备上完成推理验证。以条目显示的系统内存档位、输入能力与模型卡为准；较大条目可能需要远超普通电脑的内存。</p>
+  <p><strong>Qwen4 35B-A3B</strong>（<code>UD-Q4_K_XL</code>）列在 48 GB 档位：两个权重分片共 36.24 GB，其中 11.5 GB n-gram 表从 SSD 按需读取；可选的 <code>mmproj-F16.gguf</code> 增加图像输入。应用条目的上下文设为 32,768 token。CLI/服务端可用 <code>--spec</code> 开启内嵌 MTP；TensorAgent 此条目使用 n-gram 推测，因为它没有单独的目录草稿文件。已记录 M5 Pro 上七项聊天/思考/shell/图像场景通过，其他设备仍需按<a href="models-text_zh-cn.html#qwen4">模型卡的验证范围</a>判断。</p>
   <h3 id="steering">生成时引导回答</h3>
   <p>回答尚未完成时，可在输入框输入并发送新的指令。当前生成会中断，已经产生的回答保留在聊天中，然后按新指令生成；宿主先等待旧生成清理完成。输入框为空时，发送按钮显示<strong>停止</strong>；有新内容时显示引导操作。引导不能撤销已经执行的工具动作。</p>
   <h2 id="daily-use">5 · 使用照片、文件、图片和视频</h2>

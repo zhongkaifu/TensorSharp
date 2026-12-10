@@ -7,7 +7,7 @@ inference or benchmarks.
 
 ```sh
 dotnet build eng/validation/CudaMappedUploadProbe/CudaMappedUploadProbe.csproj -c Release -m:1
-dotnet eng/validation/CudaMappedUploadProbe/bin/Release/net10.0/CudaMappedUploadProbe.dll \
+dotnet eng/validation/CudaMappedUploadProbe/bin/Release/net11.0/CudaMappedUploadProbe.dll \
   --file /workspace/models/ltx25/LTX-2.5-Distilled-Q4_K_M.gguf \
   --offset 1048576 --bytes 1073741824 --chunk-bytes 8388608 --rounds 3 \
   --output docs/validation/ltx25/references/cuda-mapped-upload.json

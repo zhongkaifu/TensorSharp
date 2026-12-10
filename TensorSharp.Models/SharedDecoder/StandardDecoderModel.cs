@@ -93,10 +93,15 @@ namespace TensorSharp.Models
         /// <param name="layerSplitDegree">P, the number of whole-layer stages.</param>
         protected StandardDecoderModel(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
             int layerSplitDegree)
+            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, null) { }
+
+        private protected StandardDecoderModel(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
+            int layerSplitDegree, GgufFile mappedCheckpoint)
             : base(ggufPath, backend,
                 BaseTensorParallel(tpDegree, tpGroup, layerSplitDegree),
                 tpGroup,
-                tpGroup is ILayerSplitGroup ? 1 : IsHybrid(tpDegree, tpGroup, layerSplitDegree) ? 1 : layerSplitDegree)
+                tpGroup is ILayerSplitGroup ? 1 : IsHybrid(tpDegree, tpGroup, layerSplitDegree) ? 1 : layerSplitDegree,
+                openGguf: true, mappedCheckpoint: mappedCheckpoint)
         {
             _requestedStages = tpGroup is ILayerSplitGroup ? 1 : Math.Max(1, layerSplitDegree);
             _requestedTensorParallel = tpGroup is ILayerSplitGroup layers
@@ -368,8 +373,11 @@ namespace TensorSharp.Models
         /// <summary>Entries of a slot's K array: the layers' caches, then the extra caches.</summary>
         private int CacheEntries => TotalLayers + _extraCaches.Length;
 
+        /// <summary>The layer a cache entry belongs to, including the extra key caches.</summary>
+        private int CacheLayer(int entry) => entry < TotalLayers ? entry : _extraCaches[entry - TotalLayers].Layer;
+
         /// <summary>The stage an entry of a slot's caches lives on.</summary>
-        private int CacheStage(int entry) => StageOfLayer(entry < TotalLayers ? entry : _extraCaches[entry - TotalLayers].Layer);
+        private int CacheStage(int entry) => StageOfLayer(CacheLayer(entry));
 
         /// <summary>The rows extra cache entry <paramref name="entry"/> holds at <paramref name="capacity"/> cells (its rows'
         /// alignment kept).</summary>
@@ -798,6 +806,7 @@ namespace TensorSharp.Models
                     PlanExpertPlacement();
                     UploadDeviceWeights();
                 }
+                RefuseHostServedExpertScales();
                 double expertsSeconds = phases.Elapsed.TotalSeconds;
                 StartHostWarm();
                 PreReplicateNormWeights();
@@ -854,10 +863,15 @@ namespace TensorSharp.Models
 
         private Tensor EmbedStep(int[] tokens)
         {
+            BeginEmbeddingStep(tokens);
+            return Embedding(tokens);
+        }
+
+        private void BeginEmbeddingStep(int[] tokens)
+        {
             StepTokens = tokens;
             _mediaRows = null;   // the media rows a forward opens its masks for are its own (InjectMedia)
             _injectedRows = null;
-            return Embedding(tokens);
         }
 
         // A layer without ffn_gate_up runs ffn_gate and ffn_up as two products on every path (graph
@@ -1235,9 +1249,12 @@ namespace TensorSharp.Models
                 EnterStage(0);
                 long t0 = Stopwatch.GetTimestamp();
                 bool media = _pendingMedia.Count > 0;
-                Tensor hidden = EmbedStep(tokens);
+                bool prompt = ForwardIsPrompt || _promptScope;
+                PackedPromptEmbedding packed = prompt && !media && positions.Table == null
+                    ? PreparePackedPromptEmbedding(tokens) : null;
+                Tensor hidden = packed == null ? EmbedStep(tokens) : null;
                 _embTicks += Stopwatch.GetTimestamp() - t0;
-                InjectMedia(hidden, start);
+                if (hidden != null) InjectMedia(hidden, start);
                 // A speculating request's prompt chunk hands the draft layer, or the DFlash drafter's ring, its rows
                 // (FollowPlainPrompt).
                 Slot active = SnapshotActive();
@@ -1253,9 +1270,9 @@ namespace TensorSharp.Models
                 // A driven request's media prompt also returns its last final hidden row (ForwardUnifiedMediaRows).
                 float[][] lastHidden = wantLogits && _promptHiddenOut != null ? new[] { _promptHiddenOut } : null;
                 if (RunFollowingDFlash(ref dflash, plan => TryRunGraph(hidden, new[] { active }, new[] { 0 }, new[] { seqLen }, new[] { start },
-                        wantLogits, out graphLogits, lastHidden, positions.Table, follow, draftRows, plan, prompt: ForwardIsPrompt || _promptScope)))
+                        wantLogits, out graphLogits, lastHidden, positions.Table, follow, draftRows, plan, prompt: prompt, packedEmbedding: packed)))
                 {
-                    hidden.Dispose();
+                    hidden?.Dispose();
                     _cacheDeviceDirty = true;
                     _cacheSeqLen += seqLen;
                     if (follow != DraftFollow.None)
@@ -1269,6 +1286,7 @@ namespace TensorSharp.Models
                 SyncActiveToHost();
                 ClearGraphCache();
 
+                hidden ??= EmbedStep(tokens);
                 hidden = RunLayers(hidden, positions, batch: null);
                 float[] logits = null;
                 if (wantLogits)
@@ -1307,21 +1325,16 @@ namespace TensorSharp.Models
             {
                 TokenPositions positions = BeginRotaryPositions(start, rows);
                 EnterStage(0);
+                PackedPromptEmbedding packed = positions.Table == null ? PreparePackedPromptEmbedding(tokens) : null;
                 var request = new GraphRequest
                 {
                     PositionTable = positions.Table, AllRowLogits = true, PromptChunks = MarksPromptChunks(true, new[] { rows }),
+                    PackedEmbedding = packed,
                 };
-                Tensor hidden = EmbedStep(tokens);
+                using Tensor hidden = packed == null ? EmbedStep(tokens) : null;
                 GraphResult result;
-                try
-                {
-                    if (!TryRunGraphStep(hidden, new[] { SnapshotActive() }, new[] { 0 }, new[] { rows }, new[] { start }, request, out result))
-                        throw new NotSupportedException($"{Config.Architecture}: this scored prompt chunk did not run as a graph.");
-                }
-                finally
-                {
-                    hidden.Dispose();
-                }
+                if (!TryRunGraphStep(hidden, new[] { SnapshotActive() }, new[] { 0 }, new[] { rows }, new[] { start }, request, out result))
+                    throw new NotSupportedException($"{Config.Architecture}: this scored prompt chunk did not run as a graph.");
                 _cacheDeviceDirty = true;
                 _cacheSeqLen += rows;
                 return result.Logits;
@@ -2115,6 +2128,9 @@ namespace TensorSharp.Models
             base.Dispose();
         }
 
+        /// <summary>Release family resources held by compiled graphs while model files are still mapped.</summary>
+        protected virtual void ReleaseFamilyGraphResources() { }
+
         private void ReleaseDecoderResources()
         {
             UnregisterDeviceRoomReclaimer();
@@ -2131,6 +2147,8 @@ namespace TensorSharp.Models
             _replicas.Clear();
             DisposeSlots();
             ClearGraphCache();
+            ReleaseDraftChainState();
+            ReleaseFamilyGraphResources();
             ReleaseGraphBlockDraft();
             DisposeRecurrentStates();
             DropPendingMedia();

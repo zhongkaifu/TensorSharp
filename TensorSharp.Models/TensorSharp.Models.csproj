@@ -1,21 +1,21 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <!-- Desktop consumers build the single net10.0 target exactly as before. The TensorAgent
-         app opts into its two Apple targets, net10.0-ios (iPhone and iPad) and
-         net10.0-maccatalyst (the Mac app), with -p:TensorSharpAppleTargets=true. Those
+    <!-- Desktop consumers build the single net11.0 target exactly as before. The TensorAgent
+         app opts into its two Apple targets, net11.0-ios (iPhone and iPad) and
+         net11.0-maccatalyst (the Mac app), with -p:TensorSharpAppleTargets=true. Those
          targets drop the packages with no Apple app binaries (Magick.NET, OpenCvSharp) and
          the Media/Desktop sources that use them in favour of the ImageIO/AVFoundation
-         provider in Media/Apple, and land in bin/<tfm>/ so the net10.0 output path stays
+         provider in Media/Apple, and land in bin/<tfm>/ so the net11.0 output path stays
          untouched. -->
-    <TargetFramework Condition="'$(TensorSharpAppleTargets)' != 'true'">net10.0</TargetFramework>
-    <TargetFrameworks Condition="'$(TensorSharpAppleTargets)' == 'true'">net10.0;net10.0-ios;net10.0-maccatalyst</TargetFrameworks>
+    <TargetFramework Condition="'$(TensorSharpAppleTargets)' != 'true'">net11.0</TargetFramework>
+    <TargetFrameworks Condition="'$(TensorSharpAppleTargets)' == 'true'">net11.0;net11.0-ios;net11.0-maccatalyst</TargetFrameworks>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <!-- Appending the TFM for the Apple targets gives each its own bin\<tfm>\ and
          obj\...\<tfm>\ intermediate directory; without it the targets would overwrite
          each other's compile outputs. -->
-    <AppendTargetFrameworkToOutputPath Condition="'$(TargetFramework)' == 'net10.0-ios' Or '$(TargetFramework)' == 'net10.0-maccatalyst'">true</AppendTargetFrameworkToOutputPath>
+    <AppendTargetFrameworkToOutputPath Condition="'$(TargetFramework)' == 'net11.0-ios' Or '$(TargetFramework)' == 'net11.0-maccatalyst'">true</AppendTargetFrameworkToOutputPath>
     <OutputPath>bin\</OutputPath>
-    <SupportedOSPlatformVersion Condition="'$(TargetFramework)' == 'net10.0-ios' Or '$(TargetFramework)' == 'net10.0-maccatalyst'">17.0</SupportedOSPlatformVersion>
+    <SupportedOSPlatformVersion Condition="'$(TargetFramework)' == 'net11.0-ios' Or '$(TargetFramework)' == 'net11.0-maccatalyst'">17.0</SupportedOSPlatformVersion>
     <IsPackable>true</IsPackable>
     <Nullable>annotations</Nullable>
     <Description>Model architecture implementations, multimodal encoders, and model execution helpers for TensorSharp.</Description>

@@ -46,14 +46,14 @@ public sealed class EngineMemoryPolicyTests : IDisposable
         CatalogModel qwen = Entry("qwen3.5-9b-iq4xs");
         int applied = EngineMemoryPolicy.Apply(qwen, new AppSettings());
 
-        Assert.Equal(qwen.ContextLength, applied);
+        Assert.Equal(qwen.DeclaredContextLength, applied);
         Assert.Equal(
-            qwen.ContextLength.ToString(),
+            qwen.DeclaredContextLength.ToString(),
             Environment.GetEnvironmentVariable(EngineMemoryPolicy.MaxContextVariable));
     }
 
     [Fact]
-    public void ADesktopLoadLeavesTheKvKnobsToTheEngineEvenAfterAPhoneLoad()
+    public void AShortExplicitDesktopLoadLeavesTheKvKnobsToTheEngineEvenAfterAPhoneLoad()
     {
         // The phone's four knobs are the budget of a jetsam limit. The desktop app clears
         // them so the engine's own defaults apply -- and clears rather than skips, because a
@@ -62,7 +62,9 @@ public sealed class EngineMemoryPolicyTests : IDisposable
         EngineMemoryPolicy.Apply(qwen, new AppSettings(), DeviceClass.Phone);
         Assert.NotNull(Environment.GetEnvironmentVariable(EngineMemoryPolicy.KvInitialTokensVariable));
 
-        int context = EngineMemoryPolicy.Apply(qwen, AppSettings.DesktopDefaults(), DeviceClass.Desktop);
+        AppSettings desktop = AppSettings.DesktopDefaults();
+        desktop.ContextLength = 32_768;
+        int context = EngineMemoryPolicy.Apply(qwen, desktop, DeviceClass.Desktop);
 
         Assert.Null(Environment.GetEnvironmentVariable(EngineMemoryPolicy.KvInitialTokensVariable));
         Assert.Null(Environment.GetEnvironmentVariable(EngineMemoryPolicy.KvGenerationReserveMaxVariable));
@@ -71,9 +73,7 @@ public sealed class EngineMemoryPolicyTests : IDisposable
         Assert.NotEqual(EngineMemoryPolicy.KvInitialTokens,
             TensorSharp.Runtime.Scheduling.ExecutionOptions.FromEnvironment().KvInitialTokens);
 
-        // What a desktop load still takes from the entry and the settings: the context the
-        // catalog wrote and the K/V precision.
-        Assert.Equal(qwen.ContextLength, context);
+        Assert.Equal(32_768, context);
         Assert.Equal("q8_0", Environment.GetEnvironmentVariable(EngineMemoryPolicy.KvCacheDtypeVariable));
     }
 
@@ -98,8 +98,10 @@ public sealed class EngineMemoryPolicyTests : IDisposable
             Assert.Equal(EngineMemoryPolicy.RetainedFusedCacheMax, options.RetainedFusedCacheBudget);
         }
 
-        // And the next load of an ordinary entry clears them again.
-        EngineMemoryPolicy.Apply(Entry("qwen3.5-9b-iq4xs"), AppSettings.DesktopDefaults(), DeviceClass.Desktop);
+        // A short explicit load of an ordinary entry clears them again.
+        AppSettings shortDesktop = AppSettings.DesktopDefaults();
+        shortDesktop.ContextLength = 32_768;
+        EngineMemoryPolicy.Apply(Entry("qwen3.5-9b-iq4xs"), shortDesktop, DeviceClass.Desktop);
         Assert.Null(Environment.GetEnvironmentVariable(EngineMemoryPolicy.KvInitialTokensVariable));
         Assert.Null(Environment.GetEnvironmentVariable(EngineMemoryPolicy.RetainedFusedCacheMaxVariable));
         foreach (string id in new[] { "muse-glimmer-30b-q4kxl", "qwen3.8-27b-iq3xxs", "qwen3.8-flash-next-iq1m", "qwen3.8-flash-next-q2kxl" })
@@ -108,32 +110,49 @@ public sealed class EngineMemoryPolicyTests : IDisposable
             m => Assert.True(m.LeanCaches));
     }
 
-    /// <summary>
-    /// A phone keeps the window measured against its jetsam budget; a desktop is given the
-    /// one the entry's tier affords (CatalogModel.DesktopContextLength), because 8,192 left
-    /// a desktop chat about a thousand tokens beside the ~7.2k-token shared prompt. The
-    /// user's own context setting still wins on either.
-    /// </summary>
-    [Fact]
-    public void ADesktopGivesAnEightKChatEntryTheWindowItsTierAffords()
+    [Theory]
+    [InlineData("qwen4-35b-a3b-q4kxl", 1_048_576)]
+    [InlineData("qwen3.5-9b-iq4xs", 262_144)]
+    [InlineData("gemma-4-e2b-q8", 131_072)]
+    [InlineData("gemma-4-e4b-iq4xs", 131_072)]
+    [InlineData("diffusiongemma-26b-a4b-q4km", 262_144)]
+    [InlineData("nemotron-h-8b-q4km", 131_072)]
+    public void GrowableModelsLoadTheirNativeWindowWithSmallInitialCaches(string id, int expected)
     {
-        CatalogModel e2b = Entry("gemma-4-e2b-q8");
-        CatalogModel e4b = Entry("gemma-4-e4b-iq4xs");
+        CatalogModel model = Entry(id);
+        foreach (DeviceClass device in new[] { DeviceClass.Phone, DeviceClass.Desktop })
+        {
+            Assert.Equal(expected, EngineMemoryPolicy.Apply(model, new AppSettings(), device));
+            Assert.Equal(expected.ToString(), Environment.GetEnvironmentVariable(EngineMemoryPolicy.MaxContextVariable));
+            var execution = TensorSharp.Runtime.Scheduling.ExecutionOptions.FromEnvironment();
+            Assert.Equal(2_048, execution.KvInitialTokens);
+            Assert.Equal(1_024, execution.KvGenerationReserveMax);
+        }
+    }
 
-        Assert.Equal(8192, EngineMemoryPolicy.Apply(e4b, new AppSettings(), DeviceClass.Phone));
-        Assert.Equal("8192", Environment.GetEnvironmentVariable(EngineMemoryPolicy.MaxContextVariable));
-
-        Assert.Equal(16384, EngineMemoryPolicy.Apply(e4b, AppSettings.DesktopDefaults(), DeviceClass.Desktop));
-        Assert.Equal("16384", Environment.GetEnvironmentVariable(EngineMemoryPolicy.MaxContextVariable));
-        Assert.Equal(32768, EngineMemoryPolicy.Apply(e2b, AppSettings.DesktopDefaults(), DeviceClass.Desktop));
-
-        AppSettings chosen = AppSettings.DesktopDefaults();
-        chosen.ContextLength = 12288;
-        Assert.Equal(12288, EngineMemoryPolicy.Apply(e2b, chosen, DeviceClass.Desktop));
+    [Theory]
+    [InlineData("glm-5.3-flash-q2kxl")]
+    [InlineData("deepseek-v4-flash-0731-q2kxl")]
+    [InlineData("deepseek-v4.1-flash-engramq5-q2k")]
+    public void EagerNativeExecutorsKeepTheDeviceBudget(string id)
+    {
+        CatalogModel model = Entry(id);
+        Assert.Equal(model.ContextLength, EngineMemoryPolicy.Apply(model, new AppSettings(), DeviceClass.Phone));
+        Assert.Equal(model.DesktopContextLength, EngineMemoryPolicy.Apply(model, new AppSettings(), DeviceClass.Desktop));
     }
 
     [Fact]
-    public void TheIq1MFlashEntryAppliesItsBoundedContextAndF16CacheOnTheDesktop()
+    public void OverrideCanReduceTheWindowButCannotClaimMoreThanTheModelSupports()
+    {
+        CatalogModel model = Entry("qwen4-35b-a3b-q4kxl");
+        var settings = new AppSettings { ContextLength = 65_536 };
+        Assert.Equal(65_536, EngineMemoryPolicy.Apply(model, settings, DeviceClass.Desktop));
+        settings.ContextLength = 2_097_152;
+        Assert.Equal(1_048_576, EngineMemoryPolicy.Apply(model, settings, DeviceClass.Desktop));
+    }
+
+    [Fact]
+    public void TheIq1MFlashEntryAppliesItsNativeContextAndF16CacheOnTheDesktop()
     {
         CatalogModel model = Entry("qwen3.8-flash-next-iq1m");
         // No user dtype override: exercise the entry's own precision rather than the
@@ -143,8 +162,8 @@ public sealed class EngineMemoryPolicyTests : IDisposable
 
         int context = EngineMemoryPolicy.Apply(model, settings, DeviceClass.Desktop);
 
-        Assert.Equal(32768, context);
-        Assert.Equal("32768", Environment.GetEnvironmentVariable(EngineMemoryPolicy.MaxContextVariable));
+        Assert.Equal(262_144, context);
+        Assert.Equal("262144", Environment.GetEnvironmentVariable(EngineMemoryPolicy.MaxContextVariable));
         Assert.Equal("f16", Environment.GetEnvironmentVariable(EngineMemoryPolicy.KvCacheDtypeVariable));
         var options = TensorSharp.Runtime.Scheduling.ExecutionOptions.FromEnvironment();
         Assert.Equal(2048, options.KvInitialTokens);
@@ -203,6 +222,7 @@ public sealed class EngineMemoryPolicyTests : IDisposable
         {
             Id = "synthetic-no-context",
             ContextLength = 0,
+            DeclaredContextLength = null,
         };
 
         Assert.Equal(0, EngineMemoryPolicy.Apply(noContext, new AppSettings()));
@@ -221,8 +241,8 @@ public sealed class EngineMemoryPolicyTests : IDisposable
         // Against the catalog, not literals: the point of the test is that switching
         // REPLACES the budget, and hardcoding the numbers only breaks it when a
         // context is legitimately retuned.
-        Assert.Equal(Entry("qwen3.5-9b-iq4xs").ContextLength.ToString(), first);
-        Assert.Equal(Entry("gemma-4-e2b-q8").ContextLength.ToString(), second);
+        Assert.Equal(Entry("qwen3.5-9b-iq4xs").DeclaredContextLength.ToString(), first);
+        Assert.Equal(Entry("gemma-4-e2b-q8").DeclaredContextLength.ToString(), second);
         Assert.NotNull(first);
         Assert.NotEqual(first, second);
     }

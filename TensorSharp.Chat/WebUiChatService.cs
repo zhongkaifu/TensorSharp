@@ -107,7 +107,7 @@ namespace TensorSharp.Chat
         private readonly CodeArtifactStore _codeArtifacts;
         private readonly ILoggerFactory _loggerFactory;
         private readonly string _artifactUriPrefix;
-        private readonly Func<IReadOnlyList<ChatMessage>, IReadOnlyList<string>, SkillRegistry, WebUiSkillRoute> _skillRouter;
+        private readonly Func<IReadOnlyList<ChatMessage>, IReadOnlyList<string>?, SkillRegistry, WebUiSkillRoute?>? _skillRouter;
         // UploadAsync's public response intentionally stays the Web UI's existing
         // anonymous JSON shape. This side table adds transactional ownership without
         // changing that wire contract, so a multi-file share can roll back files it
@@ -143,9 +143,9 @@ namespace TensorSharp.Chat
             ServerHostingOptions options,
             UploadStoragePolicy uploads,
             SkillRegistry skills,
-            ICodeRunner codeRunner,
-            SessionWorkspaceManager workspaces,
-            CodeArtifactStore codeArtifacts,
+            ICodeRunner? codeRunner,
+            SessionWorkspaceManager? workspaces,
+            CodeArtifactStore? codeArtifacts,
             ILoggerFactory loggerFactory,
             string artifactUriPrefix = DefaultArtifactUriPrefix)
             : this(
@@ -161,12 +161,12 @@ namespace TensorSharp.Chat
             ServerHostingOptions options,
             UploadStoragePolicy uploads,
             SkillRegistry skills,
-            ICodeRunner codeRunner,
-            SessionWorkspaceManager workspaces,
-            CodeArtifactStore codeArtifacts,
+            ICodeRunner? codeRunner,
+            SessionWorkspaceManager? workspaces,
+            CodeArtifactStore? codeArtifacts,
             ILoggerFactory loggerFactory,
             string artifactUriPrefix,
-            Func<IReadOnlyList<ChatMessage>, IReadOnlyList<string>, SkillRegistry, WebUiSkillRoute> skillRouter)
+            Func<IReadOnlyList<ChatMessage>, IReadOnlyList<string>?, SkillRegistry, WebUiSkillRoute?>? skillRouter)
         {
             _svc = svc ?? throw new ArgumentNullException(nameof(svc));
             _sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
@@ -1698,7 +1698,7 @@ namespace TensorSharp.Chat
         /// same validation, queue and worker as <c>/api/image-generate</c> and <c>/api/image-edit</c>.
         /// </summary>
         public Task<ImageRequestResult> OpenAIImageAsync(
-            JsonElement parameters, IReadOnlyList<byte[]> images, byte[] mask, CancellationToken cancellationToken)
+            JsonElement parameters, IReadOnlyList<byte[]> images, byte[]? mask, CancellationToken cancellationToken)
         {
             bool generate = images is not { Count: > 0 };
             return TraceImageRequestAsync(generate, async image =>
@@ -1741,11 +1741,11 @@ namespace TensorSharp.Chat
 
         /// <summary>The multipart edit route uses the same validation and worker as JSON.</summary>
         public async Task<object> ImageEditAsync(
-            JsonElement parameters, IReadOnlyList<byte[]> images, byte[] mask, CancellationToken cancellationToken) =>
+            JsonElement parameters, IReadOnlyList<byte[]> images, byte[]? mask, CancellationToken cancellationToken) =>
             (await TraceImageRequestAsync(generate: false, image => ImageEditCoreAsync(parameters, images, mask, image, cancellationToken))).ToJson();
 
         private async Task<ImageRequestResult> ImageEditCoreAsync(
-            JsonElement parameters, IReadOnlyList<byte[]> images, byte[] mask,
+            JsonElement parameters, IReadOnlyList<byte[]> images, byte[]? mask,
             TensorSharp.Models.QwenImage.ImageGenerationTelemetry image, CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(images);

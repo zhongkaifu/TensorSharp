@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using TensorSharp;
+using TensorSharp.Graph;
 using TensorSharp.MLX;
 using Xunit;
 
@@ -59,6 +60,17 @@ public sealed class MlxMoeBatchedKernelTests
         var values = new float[experts * outDim * inDim];
         for (int i = 0; i < values.Length; i++) values[i] = (float)(random.NextDouble() * 2 - 1);
         return Dsv41SyntheticModelBuilder.Encode(ggmlType, values, inDim);
+    }
+
+    private sealed record ExpertStack(int Format, long Ne0, long Ne1, long Ne2, IntPtr Data, long Bytes) : IGraphExpertWeights
+    {
+        public IntPtr CacheKey => Data;
+
+        public IGraphWeight Expert(int index)
+        {
+            long bytes = Bytes / Ne2;
+            return this with { Ne2 = 1, Data = Data + (nint)(index * bytes), Bytes = bytes };
+        }
     }
 
     [MlxTheory]
@@ -172,6 +184,148 @@ public sealed class MlxMoeBatchedKernelTests
                 double rel = Math.Sqrt(diff / Math.Max(norm, 1e-30));
                 Assert.True(rel <= 2e-3, $"type {ggmlType} rowed {rowed}: route {j} (expert {chosen[j]}) relL2 {rel:E3} against its slice product");
             }
+        }
+    }
+
+    [MlxTheory]
+    [InlineData(2, 17)]
+    [InlineData(8, 64)]
+    [InlineData(12, 512)]
+    public void SortedGatheredPromptRoutesMatchGroupedExpertProducts(int ggmlType, int rows)
+    {
+        const int experts = 11, inDim = 512, outDim = 128, k = 8;
+        int routes = rows * k;
+        var random = new Random(ggmlType * 71 + rows);
+        byte[] stack = RandomStack(ggmlType, experts, outDim, inDim, random);
+        int[] ids = Enumerable.Range(0, routes).Select(i => i % 13 == 0 ? 10 : i % 3 == 0 ? 0 : (i * 7) % experts).ToArray();
+        int[] order = Enumerable.Range(0, routes).OrderBy(i => ids[i]).ToArray();
+        float[] samples = Enumerable.Range(0, rows * inDim).Select(_ => (random.NextSingle() - .5f) * 2).ToArray();
+        using var allocator = new MlxAllocator();
+        using var bytes = new Blocks(allocator, stack);
+        nint key = bytes.At(0);
+        MlxQuantizedOps.PreloadQuantizedWeight(allocator, key, bytes.Data, ggmlType, inDim, (long)experts * outDim, bytes.Bytes);
+        using var input = new Tensor(allocator, DType.Float32, rows, inDim);
+        input.SetElementsAsFloat(samples);
+        using var sortedIds = new Tensor(allocator, DType.Int32, routes);
+        sortedIds.SetElementsAsInt(order.Select(i => ids[i]).ToArray());
+        using var sourceRows = new Tensor(allocator, DType.Int32, routes);
+        sourceRows.SetElementsAsInt(order.Select(i => i / k).ToArray());
+        using var routed = Ops.IndexSelect(null, input, sourceRows);
+        using var result = new Tensor(allocator, DType.Float32, routes, outDim);
+        Assert.True(MlxQuantizedOps.TryGatherExpertMatmul(result, routed, null, sortedIds, key, bytes.Data,
+            ggmlType, inDim, outDim, experts, bytes.Bytes, sortedIndices: true));
+        float[] actual = result.GetElementsAsFloat(routes * outDim);
+        int first = 0;
+        foreach (var group in order.GroupBy(i => ids[i]))
+        {
+            int count = group.Count();
+            using var members = new Tensor(allocator, DType.Int32, count);
+            members.SetElementsAsInt(group.Select(i => i / k).ToArray());
+            using var selectedInput = Ops.IndexSelect(null, input, members);
+            using var expectedProduct = new Tensor(allocator, DType.Float32, count, outDim);
+            Assert.True(MlxQuantizedOps.TryAddmmStackedExpert(expectedProduct, selectedInput, key, bytes.Data,
+                ggmlType, inDim, outDim, experts, bytes.Bytes, group.Key));
+            float[] expected = expectedProduct.GetElementsAsFloat(count * outDim);
+            double norm = 0, error = 0;
+            for (int i = 0; i < expected.Length; ++i)
+            {
+                double delta = actual[first * outDim + i] - expected[i];
+                error += delta * delta;
+                norm += (double)expected[i] * expected[i];
+            }
+            Assert.InRange(Math.Sqrt(error / Math.Max(norm, 1e-30)), 0, 2e-3);
+            first += count;
+        }
+        Assert.Equal(routes, first);
+    }
+
+    [MlxFact]
+    public void SortedPromptExpertsMatchTheGroupedRegionWithSkewedRoutesAndTies()
+    {
+        const int rows = 48, hidden = 512, intermediate = 256, experts = 7, k = 3;
+        var random = new Random(8127);
+        using var allocator = new MlxAllocator();
+        using var gate = new Blocks(allocator, RandomStack(12, experts, intermediate, hidden, random));
+        using var up = new Blocks(allocator, RandomStack(8, experts, intermediate, hidden, random));
+        using var down = new Blocks(allocator, RandomStack(2, experts, hidden, intermediate, random));
+        using var input = new Tensor(allocator, DType.Float32, rows, hidden);
+        using var router = new Tensor(allocator, DType.Float32, rows, experts);
+        input.SetElementsAsFloat(Enumerable.Range(0, rows * hidden).Select(_ => random.NextSingle() - 0.5f).ToArray());
+        var logits = new float[rows * experts];
+        Array.Fill(logits, -9f);
+        for (int row = 0; row < rows; row++)
+        {
+            int offset = row * experts;
+            int winner = row % 5 == 0 ? 6 : 1, tied = 2 + row % 3;
+            logits[offset + winner] = 2f + row % 7 * 0.125f;
+            // Three experts tie for two remaining slots. The lower IDs must win the cutoff.
+            logits[offset] = logits[offset + tied] = logits[offset + tied + 1] = 0.75f;
+        }
+        router.SetElementsAsFloat(logits);
+
+        var graph = new GraphProgramBuilder(record: true);
+        int a = graph.Leaf(GraphLeafRole.Input, GraphFormat.F32, [hidden, rows], IntPtr.Zero, rows * hidden * sizeof(float));
+        int scores = graph.Leaf(GraphLeafRole.Input, GraphFormat.F32, [experts, rows], IntPtr.Zero, rows * experts * sizeof(float));
+        int g = Stack(gate, 12, hidden, intermediate), u = Stack(up, 8, hidden, intermediate), d = Stack(down, 2, intermediate, hidden);
+        graph.BeginFused(GraphFusion.RoutedExperts, [a, scores, g, u, d], [k, 1]);
+        int probabilities = graph.Op(GraphOp.SoftMaxExt, scores);
+        int chosen = graph.Op(GraphOp.TopK, [probabilities], [k]);
+        int picked = graph.Op(GraphOp.GetRows, graph.Op(GraphOp.Reshape, [probabilities], [1, experts, rows]), chosen);
+        picked = graph.Op(GraphOp.Reshape, [picked], [k, rows]);
+        int weights = graph.Op(GraphOp.Reshape, [graph.Op(GraphOp.Div, picked, graph.Op(GraphOp.SumRows, picked))], [1, k, rows]);
+        int operands = graph.Op(GraphOp.Reshape, [a], [hidden, 1, rows]);
+        int silu = graph.Op(GraphOp.SwigluSplit, graph.Op(GraphOp.MulMatId, [g, operands, chosen]), graph.Op(GraphOp.MulMatId, [u, operands, chosen]));
+        int weighted = graph.Op(GraphOp.Mul, graph.Op(GraphOp.MulMatId, [d, silu, chosen]), weights);
+        int sum = Slice(0);
+        for (int slot = 1; slot < k; slot++) sum = graph.Op(GraphOp.Add, sum, Slice(slot));
+        int result = graph.Op(GraphOp.Reshape, [graph.Op(GraphOp.Cont, sum)], [hidden, rows]);
+        graph.EndFused([result]);
+        graph.Output(result, rows * hidden);
+        GraphProgram program = graph.ToProgram(replayable: false, reorder: false);
+
+        using var environment = new EnvScope();
+        int previousHalfMinRows = MlxQuantizedOps.HalfMatmulMinRows;
+        try
+        {
+            MlxQuantizedOps.HalfMatmulMinRows = 1;
+            float[] expected = Run("0", usedSorted: 0);
+            float[] actual = Run("1", usedSorted: 1);
+            for (int row = 0; row < rows; row++)
+            {
+                double norm = 0, error = 0;
+                for (int column = 0; column < hidden; column++)
+                {
+                    int i = row * hidden + column;
+                    double delta = actual[i] - expected[i];
+                    error += delta * delta;
+                    norm += (double)expected[i] * expected[i];
+                }
+                Assert.True(norm > 0 && Math.Sqrt(error / norm) <= 5e-3,
+                    $"row {row}: sorted vs grouped MoE relative L2 {Math.Sqrt(error / norm):E3}");
+            }
+        }
+        finally { MlxQuantizedOps.HalfMatmulMinRows = previousHalfMinRows; }
+
+        int Stack(Blocks bytes, int format, int inputWidth, int outputWidth)
+        {
+            nint key = bytes.At(0);
+            MlxQuantizedOps.PreloadQuantizedWeight(allocator, key, bytes.Data, format, inputWidth, (long)experts * outputWidth, bytes.Bytes);
+            return graph.Leaf(GraphLeafRole.Weight, format, [inputWidth, outputWidth, experts], IntPtr.Zero, bytes.Bytes,
+                new ExpertStack(format, inputWidth, outputWidth, experts, key, bytes.Bytes));
+        }
+
+        int Slice(int slot) => graph.Op(GraphOp.View, [weighted],
+            [2, hidden, rows, 1, 1, hidden * k * sizeof(float), 0, 0, slot * hidden * sizeof(float)]);
+
+        float[] Run(string enabled, long usedSorted)
+        {
+            environment.Set("TS_MLX_SORTED_EXPERT_PREFILL", enabled);
+            var executor = new MlxGraphExecutor(allocator);
+            using IGraphPlan plan = executor.Compile(program);
+            Assert.True(plan.Run([a, scores], [IntPtr.Zero, IntPtr.Zero],
+                [rows * hidden * sizeof(float), rows * experts * sizeof(float)], [input, router]), plan.LastError);
+            Assert.Equal(usedSorted, executor.SortedExpertPrefillRegions);
+            return plan.Outputs[0];
         }
     }
 

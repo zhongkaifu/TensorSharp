@@ -88,7 +88,8 @@ namespace TensorSharp.Models
             Slot active = SnapshotActive();
             if (active.K == null || active.Length <= 0) return false;
             if (!RoomForSlotCopy(active, active.Length, mayEvict: true, needed: false, "a shared-prefix checkpoint")) return false;
-            _retainedSlots.Add(key, Retained(CopySlot(active, active.Length)));
+            if (TryCopySlotIfRoom(active, active.Length) is not { } copy) return false;
+            _retainedSlots.Add(key, Retained(copy));
             return true;
         }
 
@@ -109,9 +110,32 @@ namespace TensorSharp.Models
             // prefills its prompt instead of running out of memory part way through the copy.
             int capacity = Math.Max(source.Length, requiredContextTokens);
             if (!RoomForSlotCopy(source, capacity, mayEvict: true, needed: true, "a clone of a cached prefix", out int copyCapacity)) return false;
-            _slots.Add(newRequestId, CopySlot(source, copyCapacity));
+            // A copy that finds no device memory for its program is tried again once the cached graphs, the kept arenas and
+            // the idle slots' device copies are freed (the source's among them: the copy then goes through the host), and
+            // declined where that made no room: the request prefills its prompt. The failure had failed the request: a
+            // conversation's next turn after long prompts had filled a ggml_cuda device.
+            Slot copy;
+            try { copy = CopySlot(source, copyCapacity); }
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            {
+                FreeGraphMemory();
+                try { copy = CopySlot(source, copyCapacity); }
+                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again))
+                {
+                    FreeGraphMemory();
+                    ClonesDeclinedForRoom++;
+                    return false;
+                }
+            }
+            _slots.Add(newRequestId, copy);
             return true;
         }
+
+        /// <summary>Clones of a cached prefix declined because their copy found no device memory (tests).</summary>
+        internal int ClonesDeclinedForRoom { get; private set; }
+
+        /// <summary>Slot copies that fail as a copy program's compute allocation would, before copying (tests).</summary>
+        internal int InjectedSlotCopyAllocationFailures { get; set; }
 
         /// <summary>The retained slot can be copied (<see cref="CopySlot"/> reads its bytes wherever they are current).</summary>
         public bool SettleForCopy(string payloadKey)
@@ -194,10 +218,32 @@ namespace TensorSharp.Models
         /// where they are) before a spare.</param>
         private Slot CopySlot(Slot source, int capacityTokens, bool runSlotFirst = false)
         {
+            if (InjectedSlotCopyAllocationFailures > 0)
+            {
+                InjectedSlotCopyAllocationFailures--;
+                throw new InvalidOperationException($"{Config.Architecture} slot copy failed: graph builder: failed to allocate the graph's compute memory. (injected)");
+            }
             SlotCopies++;
             _slotMutationDepth++;
             try { return CopySlotCore(source, capacityTokens, runSlotFirst); }
             finally { _slotMutationDepth--; }
+        }
+
+        /// <summary>
+        /// A copy of <paramref name="source"/> the caller may do without (a prefix checkpoint, a retained end state), or null
+        /// when the device has no memory for it: the partial copy is freed and the checkpoint declined, where the copy's
+        /// failed allocation used to fail the request that was being checkpointed. A 128K-token prompt of Qwen4-35B-A3B on a
+        /// 24 GB A5000: its prompt-end checkpoint (a second 3.6 GB slot) did not fit after the prompt had run.
+        /// </summary>
+        private Slot TryCopySlotIfRoom(Slot source, int capacityTokens)
+        {
+            try { return CopySlot(source, capacityTokens); }
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            {
+                CheckpointsDeclinedForRoom++;
+                FreeGraphMemory();
+                return null;
+            }
         }
 
         private Slot CopySlotCore(Slot source, int capacityTokens, bool runSlotFirst)
@@ -218,8 +264,17 @@ namespace TensorSharp.Models
             slot.DraftFollowed = -1;   // the copy has no carry
             slot.RopeDelta = source.RopeDelta;
             slot.ReplaySkipped = source.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null;
-            if (TryCopySlotOnDevice(source, slot, targetBound: inPlace))
-                return slot;
+            try
+            {
+                if (TryCopySlotOnDevice(source, slot, targetBound: inPlace))
+                    return slot;
+            }
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            {
+                // The target's device copies did not fit: it is no one's slot, and half written.
+                DisposeSlot(slot);
+                throw;
+            }
             SyncToHost(source);
             // A fresh target where the executor keeps separate device copies: they are zero-filled on the device and the
             // copy writes the rows into them, as into a pooled slot. Dropped, the target's next graph uploaded every

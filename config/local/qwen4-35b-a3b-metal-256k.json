@@ -1,0 +1,25 @@
+{
+  // Apply after config/qwen4-35b-a3b.json for a single 256K-input request on a 48 GB Apple Silicon Mac.
+  // Qwen4 UD-Q4_K_XL was measured on M5 Pro with F16 KV: 262,167 actual input tokens and 128 output tokens.
+  // A 512-token idle primary cache leaves room for the expert stacks; each request still reserves its full prompt/output.
+  // A 1024-token prefill chunk and 1 GB unwired host cache fit this workload. The 4096-token chunk exhausted Metal
+  // memory in the earlier full-primary configuration. Use the ordinary model preset for shorter prompts.
+  "backend": "ggml_metal",
+  "continuous-batching": true,
+  "kv-cache-dtype": "f16",
+  "max-tokens": 128,
+  "no-spec": true,
+  "no-prefix-cache": true,
+  "environment": {
+    "MAX_CONTEXT": "262400",
+    "TS_SCHED_MAX_RUNNING_SEQS": "1",
+    "TS_SCHED_NUM_BLOCKS": "1025",
+    "TS_SCHED_BLOCK_SIZE": "256",
+    "TS_SCHED_MAX_BATCHED_TOKENS": "4096",
+    "TS_KV_INITIAL_TOKENS": "512",
+    "TS_SCHED_SOLO_PREFILL_CHUNK": "1024",
+    "TS_HOST_MOE_IO_CACHE_GB": "1",
+    "TS_HOST_MOE_IO_WIRE": "0",
+    "TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS": "1"
+  }
+}

@@ -7,7 +7,7 @@ and placement; they cannot establish language quality or production throughput.
 
 ```sh
 dotnet build eng/validation/GlmDistributedFixture -c Release
-dotnet eng/validation/GlmDistributedFixture/bin/Release/net10.0/GlmDistributedFixture.dll artifacts/glm-fixture
+dotnet eng/validation/GlmDistributedFixture/bin/Release/net11.0/GlmDistributedFixture.dll artifacts/glm-fixture
 dotnet build eng/validation/DeepSeek41DistributedProbe -c Release -p:TensorSharpSkipGgmlNative=true -p:TensorSharpSkipMlxNative=true
 ```
 

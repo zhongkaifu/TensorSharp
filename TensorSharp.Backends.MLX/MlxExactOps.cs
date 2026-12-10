@@ -33,22 +33,61 @@ public static class MlxExactOps
 internal static partial class MlxNative
 {
     private static MlxFastMetalKernel exactFloatMatmulKernel;
+    private static MlxFastMetalKernel tiledExactFloatMatmulKernel;
+    internal static long TiledExactFloatMatmulCalls { get; private set; }
     internal static MlxArray ExactFloatMatmul(MlxArray input, MlxArray weight, int rows, int inner, int columns)
     {
         if (rows <= 0 || inner <= 0 || columns <= 0) throw new ArgumentOutOfRangeException(nameof(rows));
+        bool tiled = rows >= 8 && inner >= 16 && columns >= 128
+            && Environment.GetEnvironmentVariable("TS_MLX_TILED_EXACT_MATMUL") == "1";
         lock (fastKernelSync)
         {
             if (!exactFloatMatmulKernel.IsValid)
                 exactFloatMatmulKernel = CreateFastMetalKernel("tensorsharp_exact_float_matmul", ["x", "w"], ["y"], """
                     const uint column = thread_position_in_grid.x;
                     const uint row = thread_position_in_grid.y;
-                    if (row < Rows && column < Columns) {
+                    const uint rows = x_shape[0], inner = x_shape[1], columns = w_shape[1];
+                    if (row < rows && column < columns) {
                         float sum = 0.0f;
                         #pragma clang loop unroll(disable)
-                        for (uint k = 0; k < Inner; ++k) {
-                            sum = fma(x[row * Inner + k], w[k * Columns + column], sum);
+                        for (uint k = 0; k < inner; ++k) {
+                            sum = fma(x[row * inner + k], w[k * columns + column], sum);
                         }
-                        y[row * Columns + column] = sum;
+                        y[row * columns + column] = sum;
+                    }
+                    """, string.Empty);
+            if (tiled && !tiledExactFloatMatmulKernel.IsValid)
+                tiledExactFloatMatmulKernel = CreateFastMetalKernel("tensorsharp_tiled_exact_float_matmul", ["x", "w"], ["y"], """
+                    // Reuse each key tile over 16 queries. Each output still performs the same increasing-k FMA chain.
+                    threadgroup float a[16 * 16];
+                    threadgroup float b[16 * 32];
+                    const uint tid = thread_index_in_threadgroup;
+                    const uint rows = x_shape[0], inner = x_shape[1], columns = w_shape[1];
+                    const uint first_row = threadgroup_position_in_grid.y * 16;
+                    const uint first_column = threadgroup_position_in_grid.x * 32;
+                    const uint local_row = tid / 32, local_column = tid % 32;
+                    const uint row = first_row + local_row, column = first_column + local_column;
+                    float sum0 = 0.0f, sum1 = 0.0f;
+                    #pragma clang loop unroll(disable)
+                    for (uint first_k = 0; first_k < inner; first_k += 16) {
+                        const uint a_row = first_row + tid / 16, a_k = first_k + tid % 16;
+                        a[tid] = a_row < rows && a_k < inner ? x[a_row * inner + a_k] : 0.0f;
+                        const uint b_k = first_k + local_row;
+                        b[tid] = b_k < inner && column < columns ? w[b_k * columns + column] : 0.0f;
+                        b[tid + 256] = b_k + 8 < inner && column < columns ? w[(b_k + 8) * columns + column] : 0.0f;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        const uint count = min(16u, inner - first_k);
+                        #pragma clang loop unroll(disable)
+                        for (uint k = 0; k < count; ++k) {
+                            const float key = b[k * 32 + local_column];
+                            sum0 = fma(a[local_row * 16 + k], key, sum0);
+                            sum1 = fma(a[(local_row + 8) * 16 + k], key, sum1);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    if (column < columns) {
+                        if (row < rows) y[row * columns + column] = sum0;
+                        if (row + 8 < rows) y[(row + 8) * columns + column] = sum1;
                     }
                     """, string.Empty);
         }
@@ -56,13 +95,16 @@ internal static partial class MlxNative
         MlxVectorArray inputs = default, outputs = default;
         try
         {
-            AddTemplateInt(config, "Rows", rows); AddTemplateInt(config, "Inner", inner); AddTemplateInt(config, "Columns", columns);
+            // Score matrices grow with context. Use array dimensions to reuse the same Metal library at each width.
             int[] shape = [rows, columns];
             Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)), "configuring exact F32 matmul output");
-            Check(mlx_fast_metal_kernel_config_set_grid(config, columns, rows, 1), "configuring exact F32 matmul grid");
-            Check(mlx_fast_metal_kernel_config_set_thread_group(config, 32, 4, 1), "configuring exact F32 matmul threadgroup");
+            Check(mlx_fast_metal_kernel_config_set_grid(config, tiled ? (columns + 31) / 32 * 256 : columns,
+                tiled ? (rows + 15) / 16 : rows, 1), "configuring exact F32 matmul grid");
+            Check(mlx_fast_metal_kernel_config_set_thread_group(config, tiled ? 256 : 32, tiled ? 1 : 4, 1), "configuring exact F32 matmul threadgroup");
             inputs = CreateVectorArray(input, weight); outputs = mlx_vector_array_new();
-            Check(mlx_fast_metal_kernel_apply(ref outputs, exactFloatMatmulKernel, inputs, config, DefaultStream()), "running exact F32 matmul");
+            Check(mlx_fast_metal_kernel_apply(ref outputs, tiled ? tiledExactFloatMatmulKernel : exactFloatMatmulKernel,
+                inputs, config, DefaultStream()), "running exact F32 matmul");
+            if (tiled) TiledExactFloatMatmulCalls++;
             Check(mlx_vector_array_get(out MlxArray result, outputs, 0), "reading exact F32 matmul output");
             return result;
         }

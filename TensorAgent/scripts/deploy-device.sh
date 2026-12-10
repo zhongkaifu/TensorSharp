@@ -31,7 +31,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CONFIGURATION="${CONFIGURATION:-Debug}"
-APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net10.0-ios/ios-arm64/TensorAgent.Maui.app"
+APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net11.0-ios/ios-arm64/TensorAgent.Maui.app"
 BUNDLE_ID="ai.tensorsharp.tensoragent"
 SHARE_BUNDLE_ID="ai.tensorsharp.tensoragent.share"
 APP_GROUP="group.ai.tensorsharp.tensoragent"

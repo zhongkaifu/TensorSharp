@@ -1075,6 +1075,15 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
         if (deficit <= 0) return;
         long start = CachedDeficitBytes();
         if (start <= 0) return;
+        if (_cacheModel.TryReleaseIdleScratchForPrefixCache())
+        {
+            long remaining = _cacheModel.QueryHostMemoryDeficitBytes();
+            if (remaining < deficit)
+                _logger.LogInformation("Prefix cache: releasing idle compute scratch reduced the memory deficit from {Before} MiB to {After} MiB.",
+                    deficit >> 20, remaining >> 20);
+            deficit = remaining;
+            if (deficit <= 0) return;
+        }
         foreach (ResourceClass cls in s_deficitClasses)
         {
             // A payload or page evicted for one class frees its bytes of the others too.

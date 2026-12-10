@@ -221,7 +221,7 @@ namespace TensorSharp.Server
             return true;
         }
 
-        public void LoadModel(string modelPath, string mmProjPath, string backendStr)
+        public void LoadModel(string modelPath, string? mmProjPath, string backendStr)
         {
             _logger.LogInformation(LogEventIds.ModelLoadStarted,
                 "Loading model {ModelFile} (mmproj={MmProjFile}, backend={Backend}, fullPath={ModelPath}, mmprojPath={MmProjPath})",
@@ -294,18 +294,12 @@ namespace TensorSharp.Server
 
         /// <summary>
         /// Header-only validation of the files a load is about to commit to,
-        /// run BEFORE the current model is disposed: a missing, non-GGUF, or
+        /// run BEFORE the current model is disposed: a missing, unrecognized, or
         /// truncated file is rejected while there is still a working model.
         /// </summary>
         private static void ValidateModelFiles(string modelPath, string mmProjPath)
         {
-            if (TensorSharp.Models.Architecture.ModelArchitectureRegistry.ResolveSafetensors(modelPath) == null)
-            {
-                // (A safetensors model file a family claims, such as MiniMax-H3-Image's denoiser, has no GGUF
-                // header; its own header was just parsed by the family's detector.)
-                using var gguf = new GgufFile(modelPath);
-                gguf.ThrowIfTruncated();
-            }
+            ModelBase.ValidateCheckpointFiles(modelPath);
 
             // A missing projector file is skipped by the load itself, but one
             // that exists must parse.

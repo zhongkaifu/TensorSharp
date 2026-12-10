@@ -461,6 +461,10 @@ namespace TensorSharp.Models
 
         protected ModelBase(string ggufPath, BackendType backend, int tpDegree = 1,
             ITensorParallelGroup tpGroup = null, int layerSplitDegree = 1, bool openGguf = true)
+            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, openGguf, null) { }
+
+        private protected ModelBase(string ggufPath, BackendType backend, int tpDegree,
+            ITensorParallelGroup tpGroup, int layerSplitDegree, bool openGguf, GgufFile mappedCheckpoint)
         {
             if (tpDegree < 1) throw new ArgumentOutOfRangeException(nameof(tpDegree));
             if (layerSplitDegree < 1) throw new ArgumentOutOfRangeException(nameof(layerSplitDegree));
@@ -547,7 +551,12 @@ namespace TensorSharp.Models
             }
 
             if (openGguf)
-                _gguf = new GgufFile(ggufPath);
+            {
+                _gguf = mappedCheckpoint ?? new GgufFile(ggufPath);
+                // llama.cpp's merged projections ([attn_qkv | attn_gate], [ssm_beta | ssm_alpha], [hc_*_down | hc_*_inject])
+                // load as their parts, views of the merged rows: the families read the separate tensors.
+                _gguf.SplitMergedProjections();
+            }
             else
                 _externalModelFilePaths = Array.AsReadOnly(new[] { System.IO.Path.GetFullPath(ggufPath) });
         }
@@ -775,10 +784,7 @@ namespace TensorSharp.Models
 
         protected int ResolveConfiguredContextLength(int fallback = 4096)
         {
-            int? explicitOverride = null;
-            string ctxEnv = Environment.GetEnvironmentVariable("MAX_CONTEXT");
-            if (!string.IsNullOrWhiteSpace(ctxEnv) && int.TryParse(ctxEnv, out int envCtx) && envCtx > 0)
-                explicitOverride = envCtx;
+            int? explicitOverride = ReadConfiguredContextOverride();
 
             string architecture = MetadataArchitecture
                 ?? Config?.Architecture
@@ -791,19 +797,21 @@ namespace TensorSharp.Models
             // serves a smaller window. MaxContextLength is the effective runtime
             // bound; Config.DeclaredContextLength is reporting metadata and must not
             // be used for allocation or prompt budgeting.
+            bool declared = modelSource != "fallback"
+                && !modelSource.EndsWith(".rope.scaling.original_context_length", StringComparison.Ordinal);
             if (Config != null)
-                Config.DeclaredContextLength = modelSource == "fallback" ? 0 : modelContextLength;
+                Config.DeclaredContextLength = declared ? modelContextLength : 0;
 
             int resolved = explicitOverride ?? modelContextLength;
 
             if (explicitOverride.HasValue)
                 Console.WriteLine(
                     $"Context length: using MAX_CONTEXT={resolved}; model declares "
-                    + (modelSource == "fallback"
-                        ? "no context metadata."
-                        : $"{modelSource}={modelContextLength}."));
+                    + (declared ? $"{modelSource}={modelContextLength}." : "no full-context metadata."));
             else if (modelSource == "fallback")
                 Console.WriteLine($"Context length: metadata missing, falling back to {resolved} tokens.");
+            else if (!declared)
+                Console.WriteLine($"Context length: GGUF has no full-context metadata; using RoPE baseline {modelSource}={resolved}.");
             else
                 Console.WriteLine($"Context length: using GGUF metadata {modelSource}={resolved}.");
 
@@ -951,11 +959,7 @@ namespace TensorSharp.Models
                 backend == BackendType.GgmlCuda ||
                 backend == BackendType.GgmlVulkan ||
                 backend == BackendType.GgmlMetal;
-            string maxContextOverride = Environment.GetEnvironmentVariable("MAX_CONTEXT");
-            bool hasValidExplicitContext =
-                !string.IsNullOrWhiteSpace(maxContextOverride) &&
-                int.TryParse(maxContextOverride, out int explicitContext) &&
-                explicitContext > 0;
+            bool hasValidExplicitContext = ReadConfiguredContextOverride().HasValue;
 
             // An explicit initial size beats both policies below. It exists for the
             // device where memory, not latency, is the limit: the phone sets MAX_CONTEXT
@@ -1131,6 +1135,12 @@ namespace TensorSharp.Models
                 InvalidateTensorDeviceCache(tensor);
         }
 
+        // Native loaders use the same predicate as the resolver when deciding
+        // whether the operator explicitly opted out of a device-safe default.
+        internal static int? ReadConfiguredContextOverride() =>
+            int.TryParse(Environment.GetEnvironmentVariable("MAX_CONTEXT"), out int context) && context > 0
+                ? context : null;
+
         internal static int ResolveConfiguredContextLength(
             string architecture,
             IReadOnlyDictionary<string, object> metadata,
@@ -1162,13 +1172,39 @@ namespace TensorSharp.Models
             {
                 if (TryGetPositiveInt(metadata, key, out int contextLength))
                 {
-                    source = key;
-                    return contextLength;
+                    int verified = CorrectKnownCheckpointContextLength(architecture, metadata, contextLength);
+                    source = verified == contextLength ? key : key + " (corrected for this checkpoint)";
+                    return verified;
                 }
             }
 
             source = "fallback";
             return fallback;
+        }
+
+        // Some GGUF exports carry their architecture's 1M default instead of these
+        // specific NVIDIA checkpoints' published limits. Do not cap the architecture:
+        // e.g. Nemotron 3.5 Lightning legitimately declares and supports 1M.
+        private static int CorrectKnownCheckpointContextLength(string architecture,
+            IReadOnlyDictionary<string, object> metadata, int contextLength)
+        {
+            if (contextLength != 1_048_576 || architecture is not ("nemotron_h" or "nemotron_h_moe") ||
+                !metadata.TryGetValue("general.name", out object name) || name is not string modelName ||
+                !metadata.TryGetValue("general.basename", out object basename) || basename is not string modelBaseName ||
+                !TryGetPositiveInt(metadata, $"{architecture}.block_count", out int layers) ||
+                !TryGetPositiveInt(metadata, $"{architecture}.embedding_length", out int embedding))
+                return contextLength;
+
+            // Specs: nvidia/Nemotron-H-{8B,47B}-Reasoning-128K config.json and
+            // nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16 config.json (llm_config).
+            return (architecture, modelName, modelBaseName, layers, embedding) switch
+            {
+                ("nemotron_h", "Nemotron H 8B Reasoning 128K", "Nemotron-H", 52, 4096) => 131_072,
+                ("nemotron_h", "Nemotron H 47B Reasoning 128K", "Nemotron-H", 98, 8192) => 131_072,
+                ("nemotron_h_moe", "Nvidia-Nemotron-3-Nano-Omni-30B-A3B-Reasoning",
+                    "Nvidia-Nemotron-3-Nano-Omni-30B-A3B-Reasoning", 52, 2688) => 262_144,
+                _ => contextLength,
+            };
         }
 
         private static IEnumerable<string> GetContextLengthMetadataKeys(string architecture)
@@ -1182,7 +1218,6 @@ namespace TensorSharp.Models
                 yield return $"{architecture}.sequence_length";
                 yield return $"{architecture}.seq_length";
                 yield return $"{architecture}.n_ctx";
-                yield return $"{architecture}.rope.scaling.original_context_length";
             }
 
             yield return "context_length";
@@ -1191,6 +1226,11 @@ namespace TensorSharp.Models
             yield return "sequence_length";
             yield return "seq_length";
             yield return "n_ctx";
+
+            // The pre-scaling RoPE baseline is only a last-resort runtime fallback:
+            // it must never shadow an exporter's generic full context field.
+            if (!string.IsNullOrWhiteSpace(architecture))
+                yield return $"{architecture}.rope.scaling.original_context_length";
         }
 
         private static bool TryGetPositiveInt(IReadOnlyDictionary<string, object> metadata, string key, out int value)
@@ -1206,7 +1246,7 @@ namespace TensorSharp.Models
                     case int i when i > 0:
                         value = i;
                         return true;
-                    case uint ui when ui > 0:
+                    case uint ui when ui > 0 && ui <= int.MaxValue:
                         value = (int)ui;
                         return true;
                     case long l when l > 0 && l <= int.MaxValue:
@@ -1733,8 +1773,8 @@ namespace TensorSharp.Models
             if (embWeight.IsContiguous())
             {
                 var result = new Tensor(_allocator, DType.Float32, tokens.Length, dim);
-                float* embPtr = GetFloatPtr(embWeight);
-                float* dstPtr = GetFloatPtr(result);
+                float* embPtr = GetFloatPtrForRead(embWeight);
+                float* dstPtr = GetFloatPtrForOverwrite(result);
                 long rowBytes = dim * sizeof(float);
                 for (int i = 0; i < tokens.Length; i++)
                     Buffer.MemoryCopy(embPtr + (long)tokens[i] * dim, dstPtr + (long)i * dim, rowBytes, rowBytes);
@@ -1818,7 +1858,7 @@ namespace TensorSharp.Models
                 return $"text LoRA is not supported on the {backend} backend (supported: cpu, ggml_cpu, ggml_cuda, cuda)";
             if (!supportsFamily)
                 return $"{arch} runs its projections in fused or native graphs that do not apply a LoRA delta " +
-                       "(text LoRA is supported on nemotron_h, mistral3 and hunyuan-dense)";
+                       "(text LoRA is supported on nemotron_h, mistral3, hunyuan-dense, qwen35 and qwen35moe)";
             if (adapterArchitecture != null && !SameArchitecture(adapterArchitecture, arch)
                 && (fileArchitecture == null || !SameArchitecture(adapterArchitecture, fileArchitecture)))
                 return $"it was converted for a '{adapterArchitecture}' model, and the loaded model is '{arch}'"
@@ -1971,6 +2011,7 @@ namespace TensorSharp.Models
                 if (!_loraBindings.Remove(lora, out binding))
                     return;
             }
+            OnStepLoraReleased(LoraKey(binding));
             binding.Dispose();
         }
 
@@ -2069,30 +2110,64 @@ namespace TensorSharp.Models
         protected void CloseLoraForwardAudit() => _loraAuditOpen = false;
 
         /// <summary>
-        /// The step's adapter's factors of <paramref name="weightName"/> (AT [in, rank], BT [rank, out]), stamped for the forward
+        /// The step's adapter's factors of <paramref name="weightName"/> (A [rank, in], B [out, rank]), stamped for the forward
         /// audit as applied, for a family whose graphs add the delta in their products (StandardDecoderModel's
         /// AppliesTextLoraInGraphs); false without a selected adapter or when it leaves the weight alone.
         /// </summary>
-        private protected bool TryTakeLoraFactors(string weightName, out (Tensor AT, Tensor BT) factors)
+        private protected bool TryTakeLoraFactors(string weightName, out (Tensor A, Tensor B) factors)
         {
             factors = default;
             return _stepLora != null && _stepLora.TryApplyFactors(weightName, _loraForwardSerial, out factors);
         }
 
         /// <summary>
-        /// Add the selected adapter's <c>x @ AT @ BT</c> correction to <paramref name="result"/>
+        /// Whether the step's adapter adapts <paramref name="weightName"/>, without stamping it for the audit: a graph region
+        /// whose kernel reads the weight itself (and would leave the delta out) is then not opened.
+        /// </summary>
+        private protected bool StepLoraAdapts(string weightName)
+            => _stepLora != null && _stepLora.TryGetFactors(weightName, out _);
+
+        /// <summary>The step's adapter as a key suffix of the steps a model keeps and runs again without a trace (empty for
+        /// base): a kept step binds its adapter's factors, so another adapter's steps, or base ones, never run it.</summary>
+        private protected string StepLoraKey => _stepLora == null ? string.Empty : LoraKey(_stepLora);
+
+        private static string LoraKey(TextLoraBinding binding)
+            => "|lora" + binding.Serial.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        /// <summary>The weights the current forward's trace applied (null for base), for a step kept from it: each later run
+        /// of that step without a trace stamps them for the forward audit (<see cref="RestampStepLora"/>).</summary>
+        private protected int[] StepLoraStamps() => _stepLora?.StampedIn(_loraForwardSerial);
+
+        /// <summary>Stamp the weights a kept step applies (<see cref="StepLoraStamps"/>) as applied by the current forward,
+        /// which ran that step without a trace.</summary>
+        private protected void RestampStepLora(int[] stamps)
+        {
+            if (_stepLora != null && stamps != null)
+                _stepLora.Restamp(stamps, _loraForwardSerial);
+        }
+
+        /// <summary>A binding is about to be released (engine thread, between steps): drop what was kept for its steps, keyed
+        /// by <paramref name="key"/> (<see cref="StepLoraKey"/>).</summary>
+        private protected virtual void OnStepLoraReleased(string key)
+        {
+        }
+
+        /// <summary>
+        /// Add the selected adapter's <c>x @ A^T @ B^T</c> correction to <paramref name="result"/>
         /// (the base projection <c>x @ W^T</c> plus, when applicable, a sidecar scale).
         /// </summary>
-        private void ApplyLoraDelta(Tensor result, Tensor input, (Tensor AT, Tensor BT) lora)
+        private void ApplyLoraDelta(Tensor result, Tensor input, (Tensor A, Tensor B) lora)
         {
             long seqLen = input.Sizes[0];
-            int rank = (int)lora.AT.Sizes[1];
+            int rank = (int)lora.A.Sizes[0];
 
-            // h = x @ AT  -> [seq, rank]
+            // h = x @ A^T  -> [seq, rank]
             var h = new Tensor(_allocator, DType.Float32, seqLen, rank);
-            Ops.Addmm(h, 0f, h, 1f, input, lora.AT);
-            // result += 1.0 * (h @ BT)  -> [seq, out]
-            Ops.Addmm(result, 1f, result, 1f, h, lora.BT);
+            using (Tensor at = lora.A.Transpose())
+                Ops.Addmm(h, 0f, h, 1f, input, at);
+            // result += 1.0 * (h @ B^T)  -> [seq, out]
+            using (Tensor bt = lora.B.Transpose())
+                Ops.Addmm(result, 1f, result, 1f, h, bt);
             h.Dispose();
             InvalidateTensorDeviceCache(result);
         }
@@ -2278,7 +2353,7 @@ namespace TensorSharp.Models
 
             long rowBytes = NativeDequant.RowSize(weight.GgmlType, weight.Ne0);
             var result = new Tensor(_allocator, DType.Float32, tokens.Length, dim);
-            float* dst = GetFloatPtr(result);
+            float* dst = GetFloatPtrForOverwrite(result);
             byte* basePtr = (byte*)weight.Data.ToPointer();
 
             for (int i = 0; i < tokens.Length; i++)
@@ -4125,6 +4200,9 @@ namespace TensorSharp.Models
         private static ModelBase CreateCore(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
             string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion)
         {
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
+                return CreateSafetensorsSnapshot(snapshot, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion);
+
             // A safetensors model file (a diffusion family's denoiser in its original tensor names, such as
             // MiniMax-H3-Image's release) has no GGUF header: the family whose detector claims it builds it from the header
             // alone. Either file is loaded under the same one decision below.
@@ -4149,10 +4227,56 @@ namespace TensorSharp.Models
             return model;
         }
 
+        private static ModelBase CreateSafetensorsSnapshot(SafetensorsSnapshot snapshot, BackendType backend, int tpDegree,
+            ITensorParallelGroup tpGroup, string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion)
+        {
+            var adapter = snapshot.Adapter;
+            var architecture = snapshot.Architecture;
+            adapter.ValidateBackend?.Invoke(backend);
+            GgufFile checkpoint = adapter.OpenLayout(snapshot.Directory, snapshot.Source);
+            try
+            {
+                ResolvedLoadPlan plan = ResolveLoadPlan(architecture, backend, tpDegree, tpGroup, layerSplitDegree, checkpoint.Tensors.Keys);
+                foreach (string note in plan.Notes) Console.WriteLine(note);
+                if (plan.ExpertOffloadNote != null) Console.Error.WriteLine(plan.ExpertOffloadNote);
+                var context = new ModelCreateContext(snapshot.Source, backend, checkpoint, plan.TpDegree, tpGroup,
+                    draftModelPath, plan.LayerSplitDegree) { Diffusion = diffusion };
+                architecture.ApplyNativeTunables?.Invoke(context);
+                ModelBase model = adapter.CreateModel(context, checkpoint);
+                checkpoint = null; // the runtime keeps the physical tensor mappings for its lifetime
+                try
+                {
+                    model.LoadPlan = plan.Placement == LoadPlacementMode.SingleDevice ? plan : plan.WithEvidence(model.DeviceEvidence(plan));
+                    model.VerifyTensorParallelShardedWeights(architecture.Id);
+                    return model;
+                }
+                catch { model.Dispose(); throw; }
+            }
+            finally { checkpoint?.Dispose(); }
+        }
+
+        /// <summary>Validate the model's physical headers without allocating a backend or materializing weights.</summary>
+        public static void ValidateCheckpointFiles(string path)
+        {
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(path) is { } snapshot)
+            {
+                snapshot.Adapter.ValidateFiles(snapshot.Directory, snapshot.Source);
+                return;
+            }
+            if (ModelArchitectureRegistry.ResolveSafetensors(path) != null) return;
+            using var gguf = new GgufFile(path);
+            gguf.ThrowIfTruncated();
+        }
+
         /// <summary>Read architecture metadata and reject unsupported distributed
         /// execution before callers allocate GPU ranks or connect to peer nodes.</summary>
         public static void ValidateDistributedTensorParallelism(string ggufPath, BackendType backend)
         {
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
+            {
+                ValidateDistributedTensorParallelism(snapshot.Architecture, backend);
+                return;
+            }
             if (ModelArchitectureRegistry.ResolveSafetensors(ggufPath) is { } claimed)
             {
                 ValidateDistributedTensorParallelism(claimed, backend);
@@ -4185,6 +4309,11 @@ namespace TensorSharp.Models
         /// <summary>Reject unavailable stage executors before allocating GPUs or connecting peers.</summary>
         public static void ValidateDistributedLayerSplit(string ggufPath, BackendType backend)
         {
+            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
+            {
+                ValidateDistributedLayerSplit(snapshot.Architecture, backend);
+                return;
+            }
             if (ModelArchitectureRegistry.ResolveSafetensors(ggufPath) is { } claimed)
             {
                 ValidateDistributedLayerSplit(claimed, backend);

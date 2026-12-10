@@ -169,7 +169,7 @@ public class TensorAgentSolutionBuildTests
 
         // GgmlOps.xcframework's simulator slice is arm64 only, which is also the simulator
         // the iOS SDK picks on Apple silicon.
-        Assert.Contains("'$(_TensorAgentAppMachineArch)' == 'arm64'", ConditionOf(Head("net10.0-ios")), StringComparison.Ordinal);
+        Assert.Contains("'$(_TensorAgentAppMachineArch)' == 'arm64'", ConditionOf(Head("net11.0-ios")), StringComparison.Ordinal);
         Assert.Contains("OSArchitecture", PropertyValue("_TensorAgentAppMachineArch"), StringComparison.Ordinal);
     }
 
@@ -188,6 +188,7 @@ public class TensorAgentSolutionBuildTests
         {
             "$(TensorAgentDotnet)",
             "$(DOTNET_ROOT)/dotnet",
+            "$(HOME)/.dotnet/tensoragent/dotnet",
             "$(HOME)/.dotnet/dotnet",
             "$(DOTNET_HOST_PATH)",
             "$([MSBuild]::NormalizePath('$(MSBuildBinPath)/../../dotnet'))",
@@ -197,11 +198,12 @@ public class TensorAgentSolutionBuildTests
         Assert.Null(dotnet[0].Attribute("Condition"));
         Assert.All(dotnet.Skip(1), e =>
             Assert.Contains("'$(_TensorAgentDotnet)' == ''", e.Attribute("Condition")?.Value ?? string.Empty, StringComparison.Ordinal));
-        foreach (XElement localSdk in dotnet.Skip(1).Take(2))
+        foreach (XElement localSdk in dotnet.Skip(1).Take(3))
         {
             string condition = localSdk.Attribute("Condition")!.Value;
             Assert.Contains("IsOSPlatform('OSX')", condition, StringComparison.Ordinal);
             Assert.Contains($"Exists('{localSdk.Value}')", condition, StringComparison.Ordinal);
+            Assert.Contains("/sdk/$(_TensorAgentAppSdkVersion)/MSBuild.dll", condition, StringComparison.Ordinal);
         }
         Assert.Contains("'$(DOTNET_ROOT)' != ''", dotnet[1].Attribute("Condition")!.Value, StringComparison.Ordinal);
         foreach (string script in new[] { "build-mac.sh", "build-sim.sh" })
@@ -267,31 +269,31 @@ public class TensorAgentSolutionBuildTests
         // set, and the SDK signs with whatever team profile the Mac has installed.
         Assert.Contains("<CodesignKey Condition=\"$(RuntimeIdentifier.Contains('simulator'))\">-</CodesignKey>",
             File.ReadAllText(AppProjectPath), StringComparison.Ordinal);
-        Assert.Contains("-p:CodesignKey=-", Head("net10.0-ios").Attribute("Arguments")!.Value, StringComparison.Ordinal);
+        Assert.Contains("-p:CodesignKey=-", Head("net11.0-ios").Attribute("Arguments")!.Value, StringComparison.Ordinal);
         Assert.Contains("-p:RuntimeIdentifier=iossimulator-arm64", ScriptText("build-sim.sh"), StringComparison.Ordinal);
 
         // The app the build leaves is where the scripts look for it.
-        string mac = Normalize(Head("net10.0-maccatalyst").Attribute("App")!.Value);
-        Assert.EndsWith("net10.0-maccatalyst/maccatalyst-$(_TensorAgentAppProcessArch)/TensorAgent.app", mac, StringComparison.Ordinal);
-        Assert.Contains("net10.0-maccatalyst/\"*/TensorAgent.app", ScriptText("build-mac.sh"), StringComparison.Ordinal);
-        string ios = Normalize(Head("net10.0-ios").Attribute("App")!.Value);
-        Assert.EndsWith("net10.0-ios/iossimulator-arm64/TensorAgent.Maui.app", ios, StringComparison.Ordinal);
-        Assert.Contains("net10.0-ios/iossimulator-arm64/TensorAgent.Maui.app", ScriptText("build-sim.sh"), StringComparison.Ordinal);
+        string mac = Normalize(Head("net11.0-maccatalyst").Attribute("App")!.Value);
+        Assert.EndsWith("net11.0-maccatalyst/maccatalyst-$(_TensorAgentAppProcessArch)/TensorAgent.app", mac, StringComparison.Ordinal);
+        Assert.Contains("net11.0-maccatalyst/\"*/TensorAgent.app", ScriptText("build-mac.sh"), StringComparison.Ordinal);
+        string ios = Normalize(Head("net11.0-ios").Attribute("App")!.Value);
+        Assert.EndsWith("net11.0-ios/iossimulator-arm64/TensorAgent.Maui.app", ios, StringComparison.Ordinal);
+        Assert.Contains("net11.0-ios/iossimulator-arm64/TensorAgent.Maui.app", ScriptText("build-sim.sh"), StringComparison.Ordinal);
 
         // The Windows app is win-x64 only, as in build-windows.ps1, so it is built only where
         // the engine library is x64 too: on Windows on Arm that library is ARM64.
-        XElement windows = Head("net10.0-windows10.0.19041.0");
+        XElement windows = Head("net11.0-windows10.0.19041.0");
         Assert.Equal("-r win-x64", windows.Attribute("Arguments")!.Value);
         Assert.Contains("'-r', 'win-x64'", ScriptText("build-windows.ps1"), StringComparison.Ordinal);
-        Assert.EndsWith("net10.0-windows10.0.19041.0/win-x64/TensorAgent.Maui.exe", Normalize(windows.Attribute("App")!.Value), StringComparison.Ordinal);
+        Assert.EndsWith("net11.0-windows10.0.19041.0/win-x64/TensorAgent.Maui.exe", Normalize(windows.Attribute("App")!.Value), StringComparison.Ordinal);
         Assert.Contains("'$(_TensorAgentAppMachineArch)' != 'arm64'", ConditionOf(windows), StringComparison.Ordinal);
         Assert.Contains("'$(_TensorAgentAppMachineArch)' != 'arm64'",
             ConditionOf(Assert.Single(SolutionTargets.Descendants(Ns + "_TensorAgentAppTargetFramework"),
-                e => e.Attribute("Include")?.Value == "net10.0-windows10.0.19041.0")), StringComparison.Ordinal);
+                e => e.Attribute("Include")?.Value == "net11.0-windows10.0.19041.0")), StringComparison.Ordinal);
 
         // Each head names the script that builds it on its own, for its failure message.
-        Assert.Equal("TensorAgent/scripts/build-mac.sh", Head("net10.0-maccatalyst").Attribute("Script")?.Value);
-        Assert.Equal("TensorAgent/scripts/build-sim.sh", Head("net10.0-ios").Attribute("Script")?.Value);
+        Assert.Equal("TensorAgent/scripts/build-mac.sh", Head("net11.0-maccatalyst").Attribute("Script")?.Value);
+        Assert.Equal("TensorAgent/scripts/build-sim.sh", Head("net11.0-ios").Attribute("Script")?.Value);
         Assert.Equal("TensorAgent/scripts/build-windows.ps1", windows.Attribute("Script")?.Value);
     }
 
@@ -412,7 +414,7 @@ public class TensorAgentSolutionBuildTests
             .OrderBy(path => path, StringComparer.Ordinal)
             .ToArray();
         Assert.Equal(2, linked.Length);
-        Assert.Equal(linked, CheckedFor("net10.0-ios").Select(FromTargets).OrderBy(path => path, StringComparer.Ordinal).ToArray());
+        Assert.Equal(linked, CheckedFor("net11.0-ios").Select(FromTargets).OrderBy(path => path, StringComparer.Ordinal).ToArray());
 
         // A prerequisite is checked only where its head is built; otherwise an Intel Mac would
         // be told to stage files that can never make the iOS head build there.
@@ -426,10 +428,10 @@ public class TensorAgentSolutionBuildTests
         // the Mac head would otherwise fail inside the SDK on a missing NativeReference.
         Assert.Contains("<NativeReference Include=\"$(TensorAgentGgmlNativeDir)/libGgmlOps.dylib\" Kind=\"Dynamic\" />",
             File.ReadAllText(AppProjectPath), StringComparison.Ordinal);
-        XElement macEngine = Assert.Single(prerequisites, e => e.Attribute("Head")?.Value == "net10.0-maccatalyst");
+        XElement macEngine = Assert.Single(prerequisites, e => e.Attribute("Head")?.Value == "net11.0-maccatalyst");
         Assert.Equal("TensorSharp.GGML.Native/build/libGgmlOps.dylib", FromTargets(macEngine.Attribute("Include")!.Value));
         Assert.Equal("'$(_TensorAgentAppNativeSkipped)' == 'true'", macEngine.Attribute("Condition")?.Value);
-        XElement windowsEngine = Assert.Single(prerequisites, e => e.Attribute("Head")?.Value == "net10.0-windows10.0.19041.0");
+        XElement windowsEngine = Assert.Single(prerequisites, e => e.Attribute("Head")?.Value == "net11.0-windows10.0.19041.0");
         Assert.Equal("$(_TensorAgentWindowsEngine)", windowsEngine.Attribute("Include")?.Value);
         Assert.Equal("'$(_TensorAgentAppNativeSkipped)' == 'true'", windowsEngine.Attribute("Condition")?.Value);
         string[] windowsEngineCandidates = SolutionTargets.Descendants(Ns + "_TensorAgentWindowsEngine")
@@ -461,6 +463,92 @@ public class TensorAgentSolutionBuildTests
         Assert.Equal("$(BaseIntermediateOutputPath)", paths[0].Value.Trim());
         Assert.Equal("'$(TensorSharpAppleTargets)' == 'true'", paths[1].Attribute("Condition")?.Value);
         Assert.Equal("$(MSBuildProjectExtensionsPath)apple/", paths[1].Value.Trim());
+    }
+
+    [Theory]
+    [InlineData("local")]
+    [InlineData("environment")]
+    [InlineData("tensoragent")]
+    public async Task SolutionBuild_MacOnlyPrefersLocalDotnetWithTheActiveSdk(string candidate)
+    {
+        if (!OperatingSystem.IsMacOS())
+            return;
+
+        // A plain MSBuild project, like the solution metaproject, does not import
+        // Microsoft.NET.Sdk and therefore cannot depend on NETCoreSdkVersion.
+        string sandbox = Path.Combine(RepoRoot, "artifacts", "tests", "TensorAgentSdk", Guid.NewGuid().ToString("N"));
+        string localHome = Path.Combine(sandbox, "home");
+        string localRoot = Path.Combine(sandbox, "alternate");
+        string selectedRoot = candidate switch
+        {
+            "environment" => localRoot,
+            "tensoragent" => Path.Combine(localHome, ".dotnet", "tensoragent"),
+            _ => Path.Combine(localHome, ".dotnet"),
+        };
+        Directory.CreateDirectory(Path.Combine(selectedRoot, "sdk", "10.0.400"));
+        File.WriteAllText(Path.Combine(selectedRoot, "dotnet"), string.Empty);
+        string project = Path.Combine(sandbox, "probe.proj");
+        new XDocument(new XElement("Project",
+            new XElement("PropertyGroup", new XElement("SolutionFileName", "TensorSharp.slnx")),
+            new XElement("Import", new XAttribute("Project", Path.Combine(RepoRoot, "Directory.Solution.targets")))))
+            .Save(project);
+
+        async Task<(string Selected, string Host, string Sdk)> EvaluateAsync(string? explicitDotnet = null)
+        {
+            var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+            {
+                WorkingDirectory = RepoRoot,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            start.Environment["HOME"] = localHome;
+            start.Environment["DOTNET_CLI_HOME"] = localHome;
+            start.Environment.Remove("NETCoreSdkVersion");
+            start.Environment.Remove("TensorAgentDotnet");
+            if (candidate == "environment")
+                start.Environment["DOTNET_ROOT"] = localRoot;
+            else
+                start.Environment.Remove("DOTNET_ROOT");
+            foreach (string arg in new[] { "msbuild", project, "-nologo", "-getProperty:_TensorAgentDotnet,DOTNET_HOST_PATH,_TensorAgentAppSdkVersion" })
+                start.ArgumentList.Add(arg);
+            if (explicitDotnet != null)
+                start.ArgumentList.Add($"-p:TensorAgentDotnet={explicitDotnet}");
+            using var process = Process.Start(start)!;
+            Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+            Task<string> stderr = process.StandardError.ReadToEndAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                process.Kill(entireProcessTree: true);
+                throw;
+            }
+            Assert.True(process.ExitCode == 0, await stderr);
+            using JsonDocument json = JsonDocument.Parse(await stdout);
+            JsonElement props = json.RootElement.GetProperty("Properties");
+            return (props.GetProperty("_TensorAgentDotnet").GetString()!, props.GetProperty("DOTNET_HOST_PATH").GetString()!,
+                props.GetProperty("_TensorAgentAppSdkVersion").GetString()!);
+        }
+
+        try
+        {
+            var stale = await EvaluateAsync();
+            Assert.StartsWith("11.", stale.Sdk, StringComparison.Ordinal);
+            Assert.Equal(stale.Host, stale.Selected);
+            string sdkDir = Path.Combine(selectedRoot, "sdk", stale.Sdk);
+            Directory.CreateDirectory(sdkDir);
+            File.WriteAllText(Path.Combine(sdkDir, "MSBuild.dll"), string.Empty);
+            Assert.Equal(Path.Combine(selectedRoot, "dotnet"), (await EvaluateAsync()).Selected);
+            Assert.Equal(stale.Host, (await EvaluateAsync(stale.Host)).Selected);
+        }
+        finally
+        {
+            Directory.Delete(sandbox, recursive: true);
+        }
     }
 
     [Theory]

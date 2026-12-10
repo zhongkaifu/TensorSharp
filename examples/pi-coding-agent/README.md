@@ -31,7 +31,7 @@ fixes the failing tests of a small sample project.
 | | Version or size |
 |---|---|
 | Mac | Apple Silicon with 32 GB or more of unified memory. The weights take 10.9 GB and the drafter 1.1 GB; the rest is KV cache and Metal buffers. Validated on an M5 Pro with 48 GB, macOS 27.2. |
-| .NET | The .NET 10 SDK, CMake 3.20+ and the Xcode command-line tools, to build TensorSharp ([getting started](../../docs/getting_started.md#install-and-first-run)). |
+| .NET | The .NET 11 SDK, CMake 3.20+ and the Xcode command-line tools, to build TensorSharp ([getting started](../../docs/getting_started.md#install-and-first-run)). |
 | Node.js | 22.19 or newer, which Pi requires. Validated with 26.8.1. |
 | Pi | `@earendil-works/pi-coding-agent` 1.5.1. The older `@mariozechner/pi-coding-agent` package is deprecated. |
 | Disk | 12 GB for the two model files, which download on the first start. |

@@ -664,6 +664,7 @@ internal static partial class ShellBuiltins
         return 0;
     }
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Interoperability", "CA1416", Justification = "The shell reports PlatformNotSupportedException as a chmod error.")]
     private static int Chmod(ShellExec exec, string[] argv, ShellStreams io)
     {
         // Modes are meaningless inside a single-user app container, but a script that

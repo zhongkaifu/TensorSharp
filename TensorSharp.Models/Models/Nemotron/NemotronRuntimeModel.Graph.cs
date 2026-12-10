@@ -63,7 +63,7 @@ namespace TensorSharp.Models
 
                 // The causal conv over [the window (oldest first) | the rows], channels' time innermost.
                 int window = step.State(state.Conv, GraphFormat.F32, convRows, channels);
-                int convIn = step.Op(GraphOp.Concat, stackalloc[] { window, step.Transpose(xbc) }, stackalloc long[] { 0 });   // [convRows + count, channels]
+                int convIn = step.Op(GraphOp.Concat, [window, step.Transpose(xbc)], [0]);   // [convRows + count, channels]
                 int conv = step.Op(GraphOp.SsmConv, convIn, convW);                                 // [channels, count]
                 if (convB >= 0) conv = step.Op(GraphOp.Add, conv, convB);
                 conv = step.Op(GraphOp.Silu, conv);
@@ -86,7 +86,7 @@ namespace TensorSharp.Models
                 long stateFloats = (long)ds * hd * heads;
                 int stLeaf = step.State(state.Ssm, GraphFormat.F32, ds, hd, heads);
                 int st = step.Reshape(stLeaf, ds, hd, heads, 1);
-                int scan = step.Op(GraphOp.SsmScan, stackalloc[] { st, x, dtb, a, b, c, ids }, stackalloc long[] { keep ? count : 1 });
+                int scan = step.Op(GraphOp.SsmScan, [st, x, dtb, a, b, c, ids], [keep ? count : 1]);
                 long yFloats = inner * count;
                 if (keep)
                 {
@@ -116,7 +116,7 @@ namespace TensorSharp.Models
             }
             int output = parts[0];
             for (int s = 1; s < parts.Length; s++)
-                output = step.Op(GraphOp.Concat, stackalloc[] { output, parts[s] }, stackalloc long[] { 1 });
+                output = step.Op(GraphOp.Concat, [output, parts[s]], [1]);
             return step.MatMul(LayerName(layer, "ssm_out.weight"), output);
         }
 
@@ -177,15 +177,15 @@ namespace TensorSharp.Models
                 int verify = GraphLeaf(g, state.Verify, state.SnapshotCapacity * stateFloats);
                 // The leaves as the steps bind them (the same extents), flattened where a copy reads them so.
                 int live = g.Op(GraphOp.Reshape, stackalloc[] { GraphLeaf(g, state.Ssm, state.Ssm.Sizes[2], state.Ssm.Sizes[1], state.Ssm.Sizes[0]) },
-                    stackalloc long[] { stateFloats });
+                    [stateFloats]);
                 int history = GraphLeaf(g, state.ConvHistory, convRows + state.SnapshotCapacity, channels);
                 int conv = GraphLeaf(g, state.Conv, convRows, channels);
                 int source = g.Op(GraphOp.View, stackalloc[] { verify },
-                    stackalloc long[] { 1, stateFloats, 1, 1, 1, stateFloats * F, 0, 0, (rows - kept) * stateFloats * F });
+                    [1, stateFloats, 1, 1, 1, stateFloats * F, 0, 0, (rows - kept) * stateFloats * F]);
                 g.Effect(g.Op(GraphOp.Cpy, source, live));
                 long pitch = convRows + rows;
                 int window = g.Op(GraphOp.View, stackalloc[] { history },
-                    stackalloc long[] { 2, convRows, channels, 1, 1, pitch * F, 0, 0, kept * F });
+                    [2, convRows, channels, 1, 1, pitch * F, 0, 0, kept * F]);
                 g.Effect(g.Op(GraphOp.Cpy, window, conv));
             }
             return g.ToProgram(replayable: true, reorder: false);
@@ -200,6 +200,9 @@ namespace TensorSharp.Models
             => g.Leaf(GraphLeafRole.State, GraphFormat.F32, ne, StateIdentity(t), t.Storage.ByteLength, handle: t);
 
         // ---------------------------------------------------------------- feed-forward
+
+        /// <summary>Nemotron applies its experts' NVFP4 scales in its own recipe (the up's before ReLU^2).</summary>
+        protected override bool SharedMoeEmission => false;
 
         /// <summary>A feed-forward layer's block over its normed rows [hidden, rows]: the routed experts, or the dense ReLU^2 FFN.</summary>
         protected override int EmitFeedForward(GraphStep step, int layer, int x)

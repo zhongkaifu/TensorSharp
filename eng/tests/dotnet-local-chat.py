@@ -249,7 +249,7 @@ def no_chat(server):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", nargs="?", type=Path,
-                        default=Path(__file__).resolve().parents[2] / "examples" / "dotnet-local-chat" / "bin" / "Release" / "net10.0" / "TensorSharp.LocalChat.dll")
+                        default=Path(__file__).resolve().parents[2] / "examples" / "dotnet-local-chat" / "bin" / "Release" / "net11.0" / "TensorSharp.LocalChat.dll")
     args = parser.parse_args()
     dll = args.dll.resolve()
     if not dll.is_file():

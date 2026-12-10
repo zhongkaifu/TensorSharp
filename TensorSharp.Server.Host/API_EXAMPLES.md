@@ -2,10 +2,11 @@
 
 [English](API_EXAMPLES.md) | [中文](API_EXAMPLES_zh-cn.md)
 
-TensorSharp.Server.Host provides three API styles, a Jev-compatible decision endpoint, and a few utility endpoints:
+TensorSharp.Server.Host provides four API styles, a Jev-compatible decision endpoint, and a few utility endpoints:
 
 - **Ollama-compatible** (`/api/generate`, `/api/chat/ollama`, `/api/tags`, `/api/show`, `/api/embed`)
-- **OpenAI-compatible** (`/v1/chat/completions`, `/v1/responses`, `GET /v1/responses/{id}`, `/v1/models`, `/v1/embeddings`, `/v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations`, `/v1/skills`)
+- **OpenAI-compatible** (`/v1/chat/completions`, `/v1/responses`, `GET /v1/responses/{id}`, `/v1/models`, `GET /v1/models/{id}`, `/v1/embeddings`, `/v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations`, `/v1/skills`)
+- **Anthropic-compatible** (`/v1/messages`, `/v1/messages/count_tokens`, and `/v1/models` in Anthropic's shape for requests with an `anthropic-version` header)
 - **Jev-compatible** typed decisions (`/v1/systemone`, DiffusionGemma only)
 - **Web UI** (`/api/chat`, `/api/sessions`, `/api/models`, `/api/models/load`, `/api/upload`, `/api/skills`, `/api/image-edit`, `/api/image-edit/stream`, `/api/image-generate`, `/api/image-generate/stream`, `/api/video-generate`, `/api/video-generate/stream`)
 - **Utilities** (`/api/version`, `/api/queue/status`, `/health`)
@@ -113,9 +114,10 @@ imports, collection rename, filters and safe previews.
 | Video generation | Any video-generation model — MiniMax-H3 (`minimax-h3`), Wan 2.1 / 2.2 (`wan`) — is served through `/api/video-generate`, `/api/video-generate/stream` and `/v1/videos/generations`; MiniMax-H3 returns a 32 kHz stereo `.wav` sidecar alongside the MP4, and `/api/models` advertises what conditioning the loaded checkpoint takes |
 | Agent Skills | Skill directories: the `skills` folder beside the binary (where skills uploaded through `POST /api/skills` are installed; scanned first, so its skills win a name clash), then `--skills-dir` (by default, every existing `.agents/skills` from the working directory up to the Git root, nearest first), listed at `/v1/skills` and `/api/skills` and installable as a `.zip` through `POST /api/skills`. Selected per request with `"skills": [...]` on every chat endpoint. On families with both declaration and output-parser support, including Qwen 3.8 Flash Next (`qwen4exp`), the model's own skill calls are answered inside the server, so clients receive a finished completion. Families without usable tool support receive selected skill instructions inline instead. `skills_run` is off unless the server starts with `--skills-allow-exec`. |
 | Agentic code execution | `--code-exec` adds the in-process `shell`, `read_file`, `write_file`, and `apply_patch` tools on tool-capable model families. Web UI keeps one workspace per chat session; each OpenAI/Ollama HTTP request gets a private workspace across its internal rounds and the server deletes it after the response. Network and package installation are separate, off-by-default permissions. |
-| Sub-agents | On by default on `/v1/chat/completions`, `/v1/responses`, `/api/chat/ollama` and Web UI `/api/chat` for families that render tool declarations and have a tool parser (not Mistral 3, Hunyuan Dense or DiffusionGemma). The model may call `spawn_agent`, `wait_agent`, `send_input`, `close_agent` and `list_agents`; the server runs the children in process on the same loaded model; `explorer` and `reviewer` children are read-only, and a `worker` gets the parent's mutable tools only when the server starts with `--agents-allow-worker-tools`. `--no-multi-agent` disables delegation for the server and `"multi_agent": false` for one request. See [Sub-agents](#sub-agents-multi_agent). |
+| Sub-agents | On by default on `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat/ollama` and Web UI `/api/chat` for families that render tool declarations and have a tool parser (not Mistral 3, Hunyuan Dense or DiffusionGemma). The model may call `spawn_agent`, `wait_agent`, `send_input`, `close_agent` and `list_agents`; the server runs the children in process on the same loaded model; `explorer` and `reviewer` children are read-only, and a `worker` gets the parent's mutable tools only when the server starts with `--agents-allow-worker-tools`. `--no-multi-agent` disables delegation for the server and `"multi_agent": false` for one request. See [Sub-agents](#sub-agents-multi_agent). |
 | Agent clients with their own tools | A request that declares `tools`, or whose messages already hold tool calls and tool results, belongs to a client that runs its own tool loop (pi, Codex, opencode). It gets none of the server's tools (skills catalog, skill tools, code-execution tools, sub-agent tools) unless it asks: `"skills": [...]` or `"skills_discovery": true` for skills (and, with `--code-exec`, the code tools), `"multi_agent": true` for delegation. Knowledge collections the request names still apply. The Web UI is unchanged. See [Agent clients that run their own tools](#agent-clients-that-run-their-own-tools-pi-codex-opencode). |
-| Text-LoRA adapters | Loaded from `--loras-dir` only (every top-level adapter at startup, more through `POST /v1/loras`; 403 without the directory), at most 32 at once, and chosen per request with `"lora"` on `/v1/chat/completions` and `/v1/responses` (`nemotron_h`, `mistral3`, `hunyuan-dense` on one device; anything else is a 400). See [Text-model LoRA adapters](#text-model-lora-adapters-lora-v1loras). |
+| Text-LoRA adapters | Loaded from `--loras-dir` only (every top-level adapter at startup, more through `POST /v1/loras`; 403 without the directory), at most 32 at once, and chosen per request with `"lora"` on `/v1/chat/completions` and `/v1/responses` (`nemotron_h`, `mistral3`, `hunyuan-dense`, `qwen35` / `qwen35moe` on one device; anything else is a 400). See [Text-model LoRA adapters](#text-model-lora-adapters-lora-v1loras). |
+| Anthropic Messages API | `/v1/messages` (with Anthropic's event stream), `/v1/messages/count_tokens`, and Anthropic-shaped `/v1/models` for requests that send `anthropic-version`. Custom tools only; a final assistant message (prefill) is a 400. See [Anthropic-compatible API](#3-anthropic-compatible-api-v1messages). |
 | Structured outputs | OpenAI `response_format` supports `text`, `json_object`, and `json_schema`, which `/v1/chat/completions` enforces with a JSON grammar during decoding; `response_format` (`json_object` / `json_schema`) cannot be combined with `tools`, and combines with `think` only on families that declare where reasoning ends (GPT-OSS, DeepSeek V4.1, Qwen 3.8 Flash Next, GLM-5.3-Flash, Gemma 4, Nemotron-H, Muse-Glimmer, Muse Spark) |
 
 > **Network safety:** the server listens on `0.0.0.0:5000` and has no API-key
@@ -126,7 +128,7 @@ imports, collection rename, filters and safe previews.
 
 ### Quick start in ~30 seconds
 
-The verified fast path hosts Gemma 4 E4B Q8_0 on a native GGML backend. The commands below take about 30 seconds to copy and run; the 7.48 GiB model download and the first restore/build take longer and depend on the network connection and machine. Besides the [.NET 10 SDK](../DEVELOPMENT.md#install-the-net-10-sdk), Git, and `curl`, this path needs the normal native GGML build prerequisites for the chosen backend. On a new machine, use the linked Windows, macOS, or Linux SDK instructions first; the runtime alone cannot build TensorSharp. The model is the recommended public artifact from [ggml-org/gemma-4-E4B-it-GGUF](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF); a lower-memory `gemma-4-E4B-it-Q4_K_M.gguf` is in the same repository. The copy/paste block below is for Linux + NVIDIA; platform-specific backend choices follow it:
+The verified fast path hosts Gemma 4 E4B Q8_0 on a native GGML backend. The commands below take about 30 seconds to copy and run; the 7.48 GiB model download and the first restore/build take longer and depend on the network connection and machine. Besides the [.NET 11 SDK](../DEVELOPMENT.md#install-the-net-10-sdk), Git, and `curl`, this path needs the normal native GGML build prerequisites for the chosen backend. On a new machine, use the linked Windows, macOS, or Linux SDK instructions first; the runtime alone cannot build TensorSharp. The model is the recommended public artifact from [ggml-org/gemma-4-E4B-it-GGUF](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF); a lower-memory `gemma-4-E4B-it-Q4_K_M.gguf` is in the same repository. The copy/paste block below is for Linux + NVIDIA; platform-specific backend choices follow it:
 
 ```bash
 git clone https://github.com/zhongkaifu/TensorSharp.git
@@ -1165,7 +1167,23 @@ is in memory, bounded by `TS_RESPONSES_STORE_TTL_MINUTES` (default 60) and
 `TS_RESPONSES_STORE_MAX_ENTRIES` (default 1000), or in Redis when the server
 starts with `--redis-url` or `TS_RESPONSES_STORE_REDIS_URL`. Every request is
 self-contained: `previous_response_id` is refused with HTTP 400, so send the
-earlier turns in `input`. `text.format` cannot be combined with `reasoning` or
+earlier turns in `input`.
+
+A client running its own tool loop sends the response's output items back the same way: the
+`function_call` items (one assistant turn, with the `message` and `reasoning` items before them),
+then one `function_call_output` per call:
+
+```json
+"input": [
+  {"type": "message", "role": "user", "content": "What's the weather in Paris?"},
+  {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"Paris\"}"},
+  {"type": "function_call_output", "call_id": "call_1", "output": "Sunny, 22 C"}
+]
+```
+
+`arguments` must be a JSON object (as text, the way it was returned); `output` is a string or an array
+of `input_text` parts. Other item types without a message (`item_reference`, built-in tool calls) are
+skipped with a warning in the server log. `text.format` cannot be combined with `reasoning` or
 `tools` (HTTP 400).
 
 Message items take media content parts as well: `{"type": "input_image", "image_url":
@@ -1268,7 +1286,7 @@ runs every one of these paths against a server and reports what each received.
 
 On a family that renders tool declarations and has a tool parser (every chat
 family except Mistral 3, Hunyuan Dense and DiffusionGemma), requests to
-`/v1/chat/completions`, `/v1/responses`, `/api/chat/ollama` and the Web UI's
+`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat/ollama` and the Web UI's
 `/api/chat` are offered five coordination tools — `spawn_agent`, `wait_agent`,
 `send_input`, `close_agent` and `list_agents` — whether or not skills or
 `--code-exec` are enabled. The model decides whether to delegate. Like the skill
@@ -1312,7 +1330,7 @@ server limits are `--agents-max-concurrent` (3), `--agents-max-count` (8),
 `--agents-max-depth` (2), `--agents-max-rounds` (8), `--agents-max-generations`
 (48), `--agents-timeout` (180 s) and `--agents-max-result-chars` (8000). On the
 Web UI stream, `wait_agent` progress carries a snapshot of every agent (see
-[Web UI SSE](#3-web-ui-sse-apichat)). No latency, quality or delegation-rate
+[Web UI SSE](#4-web-ui-sse-apichat)). No latency, quality or delegation-rate
 measurements are published; the design and the validation harness are described
 in [Multiple agents](../docs/multi_agent.md).
 
@@ -1382,11 +1400,15 @@ input, `TS_JEV_MAX_CANVAS` chunking and validation.
 A loaded text-LoRA adapter is chosen per request with `"lora": "<name>"` on
 `/v1/chat/completions` or `/v1/responses`. It applies to that request only;
 omitted, `null` or `"none"` is the base model. Only the `nemotron_h`,
-`mistral3` and `hunyuan-dense` families on a single device apply adapters, with
+`mistral3`, `hunyuan-dense` and `qwen35` / `qwen35moe` (Qwen 3.5, 3.6 and 3.8)
+families on a single device apply adapters, with
 the `cpu`, `ggml_cpu`, `ggml_cuda` or `cuda` backend (Nemotron on every
 projection outside the routed experts: Mamba2 `ssm_in`/`ssm_out`, attention
 q/k/v/output, dense `ffn_up`/`ffn_down`, the shared experts, the latent
-`ffn_latent_down`/`ffn_latent_up`, the router and the LM head). Any other model,
+`ffn_latent_down`/`ffn_latent_up`, the router and the LM head; Qwen on the
+full-attention layers' q/k/v/output, the dense `ffn_gate`/`ffn_up`/`ffn_down`
+and an untied LM head, not on the Gated DeltaNet layers' projections or the
+experts). Any other model,
 backend or multi-GPU mode, an unknown name, or an adapter with a module the
 loaded model cannot apply (such as a routed expert, `*_exps`) gets a 400 before
 any streamed output; an adapter is never applied in part.
@@ -1513,7 +1535,185 @@ curl http://localhost:5000/api/models
 
 ---
 
-## 3. Web UI SSE (`/api/chat`)
+## 3. Anthropic-compatible API (`/v1/messages`)
+
+`POST /v1/messages` takes Anthropic's Messages API request and returns its `message` object, or its
+event stream with `"stream": true`, so the official `anthropic` SDKs and tools built on them can talk to
+the hosted model. `POST /v1/messages/count_tokens` counts a request's input. No API key is checked (pass
+any value; the SDKs require one), and the `anthropic-version` / `anthropic-beta` headers are accepted and
+not needed.
+
+```bash
+curl http://localhost:5000/v1/messages \
+  -H "content-type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "Qwen3VL-8B-Instruct-Q4_K_M",
+    "max_tokens": 256,
+    "system": "You are a helpful assistant.",
+    "messages": [{"role": "user", "content": "What is 17 * 23? Reply with just the number."}]
+  }'
+```
+
+Response:
+
+```json
+{
+  "id": "msg_01...",
+  "type": "message",
+  "role": "assistant",
+  "model": "Qwen3VL-8B-Instruct-Q4_K_M",
+  "content": [{"type": "text", "text": "391"}],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {"input_tokens": 31, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 4}
+}
+```
+
+### The request
+
+| Field | Handling |
+|---|---|
+| `model` | Must name the hosted model, as on the OpenAI routes: its file name, with or without `.gguf`. Any other name is a 404 `not_found_error`. The reply echoes the name sent. |
+| `max_tokens` | The output limit (an integer of at least 1); `--max-tokens` fills it in when it is absent and caps it when the server pins it. |
+| `system` | A string or an array of `text` blocks, rendered as the system message. |
+| `messages` | `user` / `assistant` turns. A string, or content blocks: `text`; `image` with a `base64` source; `document` with a `text` / `content` source or a base64 PDF (its text is extracted, up to 1,000 pages), after its `title` and `context`; `search_result`; `tool_use` (assistant); `tool_result` (user; a string or blocks, images included; `is_error` results read "Error: ..."); `thinking` (assistant, sent back as the turn's reasoning). `redacted_thinking`, Anthropic server-tool blocks, and `url` / `file` sources cannot be read by a local model and are skipped with a warning in the server log. |
+| `cache_control` | On any block: a prompt-cache breakpoint, as on the OpenAI routes. Prefix reuse is automatic either way. |
+| `tools` | Custom tools: `name`, `description`, `input_schema`. Anthropic-defined tools (`web_search_…`, `bash_…`, `text_editor_…`, `computer_…`, `code_execution_…`, ...) cannot run on a local model and are left out (logged). |
+| `tool_choice` | `{"type": "auto" \| "any" \| "tool" \| "none"}`, `name` for `tool`, and `disable_parallel_tool_use`. Validated and enforced as the OpenAI route enforces `tool_choice` and `parallel_tool_calls`: grammar-constrained on the families that compile a tool grammar (DeepSeek V4.1, MiniMax-M3, LFM3); on the others `any` / `tool` are validated but not enforced (the model decides whether to call). `disable_parallel_tool_use` returns at most the first call on every family. |
+| `thinking` | `{"type": "enabled", "budget_tokens": n}` or `{"type": "adaptive"}` turns reasoning on; `{"type": "disabled"}` and no field leave it off. `budget_tokens` caps the reasoning on the families whose reasoning the pipeline can budget. |
+| `stop_sequences` | Strings that end the reply; the one that matched is returned in `stop_sequence`. |
+| `temperature`, `top_p`, `top_k` | Sampling, as on the other routes. TensorSharp's own fields (`min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, ...) are read too. |
+| `stream` | Anthropic's event stream (below). |
+| `skills`, `skills_discovery`, `multi_agent`, `lora` | TensorSharp extensions, as on `/v1/chat/completions`. A request that declares `tools` or carries tool results is a client running its own tool loop and gets none of the server's tools unless it asks (see [Agent clients that run their own tools](#agent-clients-that-run-their-own-tools-pi-codex-opencode)). |
+| `metadata`, `service_tier`, `container`, `mcp_servers`, ... | Ignored. |
+
+Not supported: a final assistant message used as a prefill (the chat templates close every assistant turn
+they render, so the model would start a new reply; the request is a 400 rather than an answer to a
+different question — an empty final assistant message is dropped), structured `output_format`, and the
+Batches, Files, Skills (Anthropic's) and Admin APIs.
+
+### The reply
+
+`content` holds a `thinking` block (with thinking on), then the `text`, then one `tool_use` block per call
+(`id` `toolu_...`, `name`, `input`). A reply with nothing to say still has one empty `text` block.
+`stop_reason` is `end_turn`, `tool_use`, `max_tokens` (the output limit, a spent thinking budget or the
+repetition guard ended it) or `stop_sequence`. In `usage`, `input_tokens` counts the prompt tokens that were
+computed and `cache_read_input_tokens` those reused from the prefix cache (their sum is the prompt);
+`cache_creation_input_tokens` is always 0. A `thinking` block's `signature` is a hash of its text: sent back,
+the block is read as that turn's reasoning and the signature is not checked.
+
+### Streaming
+
+```bash
+curl -N http://localhost:5000/v1/messages \
+  -H "content-type: application/json" -H "anthropic-version: 2023-06-01" \
+  -d '{"model": "Qwen3VL-8B-Instruct-Q4_K_M", "max_tokens": 256, "stream": true,
+       "messages": [{"role": "user", "content": "Say hi."}]}'
+```
+
+```text
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_01...","type":"message","role":"assistant","model":"...","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,...}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3}}
+
+event: message_stop
+data: {"type":"message_stop"}
+```
+
+Reasoning streams as a `thinking` block (`thinking_delta` events, then a `signature_delta` before its
+`content_block_stop`); each tool call is a `tool_use` block whose `input` arrives as one
+`input_json_delta`. `ping` events keep an idle stream open. `message_start` is sent when the first output
+is ready, so a prompt that does not fit the context is still an HTTP 400; a failure after that ends the
+stream with `event: error` (`{"type": "error", "error": {"type": "api_error", ...}}`).
+
+### Tool use
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(base_url="http://localhost:5000", api_key="not-needed")
+tools = [{"name": "get_weather", "description": "Get the current weather for a city.",
+          "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]
+messages = [{"role": "user", "content": "What's the weather in Paris?"}]
+
+reply = client.messages.create(model="Qwen3VL-8B-Instruct-Q4_K_M", max_tokens=512, tools=tools, messages=messages)
+while reply.stop_reason == "tool_use":
+    messages.append({"role": "assistant", "content": reply.content})
+    messages.append({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": block.id, "content": "Sunny, 22 C"}   # run the tool here
+        for block in reply.content if block.type == "tool_use"]})
+    reply = client.messages.create(model="Qwen3VL-8B-Instruct-Q4_K_M", max_tokens=512, tools=tools, messages=messages)
+print(reply.content[0].text)
+```
+
+### Thinking
+
+```python
+reply = client.messages.create(
+    model="Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002", max_tokens=4096,
+    thinking={"type": "enabled", "budget_tokens": 2048},
+    messages=[{"role": "user", "content": "What is 17 * 23?"}])
+print(reply.content[0].thinking)   # the reasoning
+print(reply.content[1].text)       # the answer
+```
+
+### Counting tokens and listing models
+
+```bash
+curl http://localhost:5000/v1/messages/count_tokens \
+  -H "content-type: application/json" -H "anthropic-version: 2023-06-01" \
+  -d '{"model": "Qwen3VL-8B-Instruct-Q4_K_M", "messages": [{"role": "user", "content": "Hello"}]}'
+# {"input_tokens": 9}
+
+curl http://localhost:5000/v1/models -H "anthropic-version: 2023-06-01"
+# {"data": [{"type": "model", "id": "Qwen3VL-8B-Instruct-Q4_K_M", "display_name": "...", "created_at": "..."}],
+#  "has_more": false, "first_id": "...", "last_id": "..."}
+```
+
+`count_tokens` renders the request (system, messages, tools, thinking) through the hosted model's chat
+template and counts it. It counts what the client sent: when a request declares no `tools`, `/v1/messages`
+may add the server's own tool declarations (sub-agents, skills), which the count leaves out. `GET /v1/models` and `GET /v1/models/{id}` answer in Anthropic's shape when the request carries
+an `anthropic-version` header (the Anthropic SDKs always send it) and in OpenAI's otherwise; `created_at`
+is the model file's modification time.
+
+### Errors
+
+Errors use Anthropic's envelope and status codes: 400 `invalid_request_error` (a malformed request, a
+prompt longer than the context, an unsupported prefill), 404 `not_found_error` (another model), 413
+`request_too_large`, 429 `rate_limit_error`, 503 `overloaded_error`, 500 `api_error`.
+
+```json
+{"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens: Input should be greater than or equal to 1."}}
+```
+
+### Clients with their own model names
+
+Agent clients that name Anthropic's models must be pointed at the hosted id. For Claude Code, for
+example: `ANTHROPIC_BASE_URL=http://localhost:5000`, any `ANTHROPIC_API_KEY`, and `ANTHROPIC_MODEL`,
+`ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL` and `ANTHROPIC_DEFAULT_HAIKU_MODEL` all
+set to the hosted id. Such a client's system prompt and tool list run to tens of thousands of tokens, so the
+hosted model needs a matching context window, and the client's own server tools (web search and the like)
+are not available.
+
+`eng/api-compat-e2e.py` drives these routes and the OpenAI ones through the official SDKs against a running
+server, including a request shaped like such a client's (beta headers, `metadata`, cache-marked system and
+tool-result blocks, server tools mixed with custom ones).
+
+---
+
+## 4. Web UI SSE (`/api/chat`)
 
 This is the protocol the bundled chat UI uses; documented here so external Web
 UIs can plug into the same endpoint. Every event is a JSON object delivered as a
@@ -2448,7 +2648,7 @@ process-wide lock.
 
 ---
 
-## 4. Sampling Options
+## 5. Sampling Options
 
 ### Ollama-style options (inside `options` object)
 
@@ -2518,7 +2718,7 @@ configs do.
 
 ---
 
-## 5. Python Client Examples
+## 6. Python Client Examples
 
 ### Using `requests` (Ollama-style)
 
@@ -2647,7 +2847,7 @@ Notes:
 
 ---
 
-## 6. Running Test Requests
+## 7. Running Test Requests
 
 [`TensorSharp.Server/test_requests.jsonl`](../TensorSharp.Server/test_requests.jsonl) contains sample requests for `/api/tags`, `/api/version`, `/api/generate`, `/api/chat/ollama` and `/v1/chat/completions`; every POST request names `Qwen3.5-9B-Q8_0.gguf`, so host that file. Run them from the repository root with:
 

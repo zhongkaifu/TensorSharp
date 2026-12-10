@@ -5,17 +5,17 @@
 
 ## 前置要求
 
-### 安装 .NET 10 SDK
+### 安装 .NET 11 SDK
 
-TensorSharp 的所有项目都面向 `net10.0`。从源码构建必须安装完整的 **.NET 10 SDK**；仅安装 Runtime 不够。安装 SDK 时也会安装 CLI 与服务器运行所需的 .NET 和 ASP.NET Core Runtime。
+TensorSharp 的所有项目都面向 `net11.0`。从源码构建必须安装完整的 **.NET 11 SDK**；仅安装 Runtime 不够。安装 SDK 时也会安装 CLI 与服务器运行所需的 .NET 和 ASP.NET Core Runtime。
 
 | 平台 | 推荐安装方式 |
 |---|---|
-| **Windows** | 打开 PowerShell 并运行 `winget install Microsoft.DotNet.SDK.10`。也可以按 Microsoft 的 [Windows 安装指南](https://learn.microsoft.com/zh-cn/dotnet/core/install/windows)，选择适合当前架构的 .NET 10 **SDK** 安装程序。 |
-| **macOS** | 下载并运行 [.NET 10 SDK 安装程序](https://dotnet.microsoft.com/zh-cn/download/dotnet/10.0)。Apple 芯片选择 **Arm64**，Intel Mac 选择 **x64**；另见 Microsoft 的 [macOS 安装指南](https://learn.microsoft.com/zh-cn/dotnet/core/install/macos)。 |
-| **Linux** | 使用 Microsoft 的 [Linux 安装指南](https://learn.microsoft.com/zh-cn/dotnet/core/install/linux)选择发行版和版本、配置相应软件源，再安装 .NET 10 SDK 包（通常名为 `dotnet-sdk-10.0`）。各发行版的软件源与架构支持不同，请以链接中的发行版专用步骤为准。 |
+| **Windows** | 打开 PowerShell 并运行 `winget install Microsoft.DotNet.SDK.11`。也可以按 Microsoft 的 [Windows 安装指南](https://learn.microsoft.com/zh-cn/dotnet/core/install/windows)，选择适合当前架构的 .NET 11 **SDK** 安装程序。 |
+| **macOS** | 下载并运行 [.NET 11 SDK 安装程序](https://dotnet.microsoft.com/zh-cn/download/dotnet/11.0)。Apple 芯片选择 **Arm64**，Intel Mac 选择 **x64**；另见 Microsoft 的 [macOS 安装指南](https://learn.microsoft.com/zh-cn/dotnet/core/install/macos)。 |
+| **Linux** | 使用 Microsoft 的 [Linux 安装指南](https://learn.microsoft.com/zh-cn/dotnet/core/install/linux)选择发行版和版本、配置相应软件源，再安装 .NET 11 SDK 包（通常名为 `dotnet-sdk-11.0`）。各发行版的软件源与架构支持不同，请以链接中的发行版专用步骤为准。 |
 
-安装后打开新终端，确认列表中包含 `10.0.x` SDK：
+安装后打开新终端，确认列表中包含 `11.0.x` SDK：
 
 ```bash
 dotnet --list-sdks
@@ -25,7 +25,7 @@ dotnet --list-sdks
 
 ### 其他构建前置
 
-- **`git` 与网络访问：** GGML/CUDA 原生构建会在首次构建时从 [github.com/ggml-org/ggml](https://github.com/ggml-org/ggml) 克隆 ggml 源码到 `ExternalProjects/ggml/`（参见 `eng/fetch-ggml.sh` / `eng/fetch-ggml.ps1`）。克隆默认取 ggml 的最新 Release：每次需要获取时用 `git ls-remote` 查到的最高稳定版 `vX.Y.Z` 标签（离线构建保留已有 checkout）。可用 `TENSORSHARP_GGML_GIT_REF` 指定其他引用（标签、默认分支 `master` 或提交），或在克隆完成后设置 `TENSORSHARP_GGML_NO_UPDATE=1` 跳过网络更新（用于离线重建）
+- **`git` 与网络访问：** GGML/CUDA 原生构建通过 `eng/fetch-ggml.sh` 或 `eng/fetch-ggml.ps1` 将上游 ggml v1.1.1（`bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4`）克隆到 `ExternalProjects/ggml/`。ggml v1.2.0 的 NVFP4 矩阵乘法要求显式传入缩放参数。测试其他版本时，可将 `TENSORSHARP_GGML_GIT_REF` 设置为标签、分支、提交或 `latest-release`。已有上游源码时，可设置 `TENSORSHARP_GGML_NO_UPDATE=1` 进行离线重建
 - **macOS（Metal 后端）：** 用于构建原生 GGML 库的 CMake 3.20+ 与 Xcode 命令行工具——GGML 以源码形式内嵌 Metal kernel 并在运行时编译，因此构建期不需要 Metal 编译器。若需使用 MLX 后端，还需通过 `bash TensorSharp.Backends.MLX/build-native-macos.sh` 从 `TensorSharp.Backends.MLX/Native/` 构建 `libmlxc`；该构建**会**编译 Metal shader，因此需要**完整的 Xcode 以及 Metal 工具链**，仅安装命令行工具是不够的。首次构建时 `eng/ensure-metal-toolchain.sh` 会自动完成这一准备工作，详见[构建原生 MLX 库](#构建原生-mlx-库仅-macos)
 - **Windows（GGML CPU / CUDA 后端）：** CMake 3.20+ 与 Visual Studio 2022 或 2026 C++ 构建工具；若使用 `ggml_cuda` 或 `cuda`，还需要 NVIDIA 驱动和带 cuBLAS 的 CUDA 13 工具包。TensorSharp 只支持用 CUDA 13 构建（发行版使用 13.4）：需要 Turing 或更新的 GPU（compute capability 7.5+，CUDA 13 能编译的最低目标）以及 CUDA 13 驱动（R580 或更新版本）；遇到 CUDA 12 的 `nvcc` 时构建会报错停止。纯 C# `cuda` 后端的内核会编译为 PTX 外加一个包含所检测 GPU 的 SASS 的 fatbin（可用 `CudaFatbinArchitectures` 列出更多架构，例如 `75,86,89,90,120`），因此在比工具包更旧、无法 JIT 新版 PTX 的驱动上也能加载。装有多个工具包时，可用 `CUDACXX`（或 `-DCMAKE_CUDA_COMPILER=`）指定用哪个 `nvcc` 构建（`cuda` 后端的 PTX 构建同样遵循 `CUDACXX`，除非用 `-p:CudaNvcc` 指定）；`build-windows.ps1` 会优先采用它而不是 `PATH`/`CUDA_PATH`，把选择打印在 `Configuring ...` 一行中，并丢弃使用其他编译器配置过的构建树（CMake 只在首次配置时缓存 CUDA 编译器，此后便会忽略 `CUDACXX`）。注意 CMake 仅在非 Visual Studio 生成器下读取 `CUDACXX`；使用 `Visual Studio NN` 生成器时请改用 `-T cuda=<版本或路径>`。Visual Studio 2026 的 MSVC 14.5x 工具集比当前 CUDA 工具包官方支持的宿主编译器更新，构建会自动向 `nvcc` 传递 `-allow-unsupported-compiler`；请同时安装“适用于 Windows 的 C++ CMake 工具”组件，以便构建使用 Ninja 生成器（Visual Studio 生成器还额外需要为对应 VS 版本提供 MSBuild 集成的 CUDA 工具包）。**cuDNN 会自动准备**：首次 CUDA 构建时由 `eng/fetch-cudnn.ps1` 下载到 `ExternalProjects/cudnn/`（下载约 1.8 GB，磁盘占用约 1.1 GB，只解出 `include/` 与 `bin/`），使 Wan / Qwen-Image VAE 的卷积可以走 cuDNN 而不是 ggml 的 im2col+GEMM 下降路径。已安装的版本（`TS_CUDNN_DIR`、`CUDNN_DIR`、`CUDA_PATH`）优先于下载，`TENSORSHARP_CUDNN=OFF` 可完全跳过；构建不与它链接——运行时用 `LoadLibrary` 解析，因此有没有它，构建与产物都照常工作
 - **Windows on Arm（ARM64）：** 原生库按本机架构构建，因此在 Windows on Arm 上得到的是 ARM64 的 `GgmlOps.dll`，由 ARM64 的 .NET 运行时加载。在上述前置之外，还需为 Visual Studio 添加“MSVC ARM64/ARM64EC 生成工具”组件（`Microsoft.VisualStudio.Component.VC.Tools.ARM64`）；`build-windows.ps1` 随后导入 `vcvarsarm64` 而不是 `vcvars64`。NVIDIA 只以 redist 归档的形式发布 Windows on Arm 版 CUDA 13 工具包，可由 `eng/install-cuda-redist.py` 组装成工具包根目录（`python eng/install-cuda-redist.py --version 13.4.3 --dest <dir>`，再把 `CUDA_PATH` 指向 `<dir>`）；运行时 TensorSharp 会通过 `CUDA_PATH`（或 `CUDA_HOME`）在 `<dir>\bin\arm64` 中找到 `cublas64_13.dll` 等运行库，与 x64 上查找 `bin\x64` 的方式相同；也可以把该目录加到 `PATH` 上。`eng/fetch-cudnn.ps1` 会下载 ARM64 版 cuDNN。ARM64 库必须在 ARM64 机器上构建（ggml 在 configure 阶段探测 CPU）；在这类机器上设置 `TENSORSHARP_GGML_NATIVE_ARCH=x64` 则改为构建 x64 库，使用 ggml 的通用 x86 内核，供在仿真下运行的 x64 .NET 使用。Windows on Arm 上缺两样东西：视频输入（OpenCvSharp 没有其原生库的 ARM64 版本；图片不受影响），以及只为 `win-x64` 构建的 TensorAgent 桌面应用。生成视频还需要 `PATH` 上或 `TS_FFMPEG` 指向的 FFmpeg，即 ARM64 版本，例如 `winget install BtbN.FFmpeg.GPL.8.1 --architecture arm64`：MP4 导出先尝试 FFmpeg，再退回 OpenCvSharp，所以没有 FFmpeg 时，CLI 和服务器会在生成之前拒绝视频请求（CLI 的 `--output <name>.png` 则改为把各帧写成 PNG 文件）
@@ -35,6 +35,8 @@ dotnet --list-sdks
 - GGUF 模型文件（例如来自 [Hugging Face](https://huggingface.co)）
 
 ## 构建
+
+安装 [global.json](global.json) 指定的 .NET 11 SDK（11.0.101 或同一功能带的更高补丁版）。源码项目和 NuGet 包现在以 `net11.0` 为目标；依赖框架的应用需要 .NET 11，自包含发行包已附带运行时。
 
 ### 构建整个解决方案
 
@@ -48,15 +50,23 @@ dotnet build TensorSharp.slnx
 
 | 主机 | 构建的应用头 | 需要 |
 | --- | --- | --- |
-| macOS | Mac 应用（`net10.0-maccatalyst`），在 Apple 芯片上另有 iOS 模拟器应用（`net10.0-ios`） | 选定的应用 SDK 中同时有 `maui-maccatalyst` 与 `maui-ios`（该应用头会 restore 两者）；模拟器应用另需 `GgmlOps.xcframework` 与已暂存的 CPython（[TensorAgent/README.md](TensorAgent/README.md#build-and-run)） |
-| Windows | Windows 应用（`net10.0-windows10.0.19041.0`，`win-x64`）；Windows on Arm 上不构建，因为那里的引擎库是 ARM64 | `maui-windows` |
+| macOS | Mac 应用（`net11.0-maccatalyst`），在 Apple 芯片上另有 iOS 模拟器应用（`net11.0-ios`） | 选定的应用 SDK 中同时有 `maui-maccatalyst` 与 `maui-ios`（该应用头会 restore 两者）；模拟器应用另需 `GgmlOps.xcframework` 与已暂存的 CPython（[TensorAgent/README.md](TensorAgent/README.md#build-and-run)） |
+| Windows | Windows 应用（`net11.0-windows10.0.19041.0`，`win-x64`）；Windows on Arm 上不构建，因为那里的引擎库是 ARM64 | `maui-windows` |
 | Linux | 无 | |
 
-macOS 上的应用工作负载检查与构建依次选择 `DOTNET_ROOT/dotnet`、`~/.dotnet/dotnet`、解决方案 SDK。`-p:TensorAgentDotnet=/path/to/dotnet` 可覆盖此选择；其架构须与解决方案 SDK 一致，Apple 工作负载须支持当前 Xcode。
+macOS 上的应用工作负载检查与构建依次尝试 `DOTNET_ROOT/dotnet`、`~/.dotnet/tensoragent/dotnet` 和 `~/.dotnet/dotnet`，候选目录须包含同版 SDK；否则沿用解决方案 SDK。执行 `bash TensorAgent/scripts/setup-macos-sdk.sh` 可安装用户级 SDK 和两个 Apple MAUI 工作负载。`-p:TensorAgentDotnet=/path/to/dotnet` 可覆盖此选择；其架构须与解决方案 SDK 一致，Apple 工作负载须支持当前 Xcode。
 
 缺少工作负载时跳过整个应用，缺少模拟器前置文件时只跳过该应用头，并各自给出指明缺少什么的警告；使用 `-p:TensorSharpSkipGgmlNative=true` 且从未构建过引擎库时，桌面应用头同样被跳过。其他导致应用头无法构建的情况（没有 Xcode、已安装工作负载不接受当前 Xcode、编译或链接错误）会使解决方案构建失败，并给出单独构建该应用头的脚本。`-p:TensorSharpSkipTensorAgentApp=true`（或环境变量 `TensorSharpSkipTensorAgentApp=true`）可将应用排除在外。解决方案的重新构建（`--no-incremental`）与 `dotnet clean` 也涵盖该应用，产物位于 `TensorAgent/src/TensorAgent.Maui/bin/<Configuration>/`。
 
 应用的构建只从解决方案构建的命令行继承配置与 `-p:TensorSharpSkipGgmlNative`，并会在自身属性不同时重新构建其引用的引擎项目，因此改变这些项目编译方式的开关（例如 `-p:Version=...`）会在其输出中被覆盖；此类构建请排除应用。只有命令行的解决方案构建会构建该应用：`-graph` 构建与 Visual Studio 自身的解决方案构建都不会。需要签名的真机构建仍使用 `build-device.sh` 与 `deploy-device.sh`。
+
+若要单独检查解决方案的编译器与分析器警告，并构建当前主机支持的原生后端，运行：
+
+```bash
+dotnet build TensorSharp.slnx -c Release --no-incremental -warnaserror -p:TensorSharpSkipTensorAgentApp=true
+```
+
+此命令不验证独立的 MAUI 应用构建。构建应用时仍应保留工作负载、模拟器依赖和 Apple SDK 的诊断信息。
 
 ### 构建单独应用
 
@@ -257,7 +267,7 @@ macOS 27 SDK 默认按 Metal 4.1 编译 Metal shader，其地址空间规则会�
 
 ### GB10 / DGX Spark 构建容器（实验性）
 
-`eng/Dockerfile.gb10` 在**原生 Linux ARM64 Docker 构建机**上构建本 checkout 的主解决方案与原生 GGML/CUDA 代码。它固定了 CUDA 13.4.3 组件、.NET SDK 10.0.401 以及未经修改的 GGML 修订版 `bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4`（ggml v1.1.1，即其他发布构建默认获取的版本）。
+`eng/Dockerfile.gb10` 在**原生 Linux ARM64 Docker 构建机**上构建本 checkout 的主解决方案与原生 GGML/CUDA 代码。它固定了 CUDA 13.4.3 组件、.NET SDK 11.0.101 以及未经修改的 GGML 修订版 `bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4`（ggml v1.1.1，即其他发布构建默认获取的版本）。
 该修订版提供 TensorSharp Q8 激活 kernel 使用的 CUDA MMQ 精度配置 API 以及 `ggml_top_k_mask` 算子；获取的上游工作树必须保持未修改。精度相关 kernel 仍位于 TensorSharp 自有代码中；构建会检查获取到的 ggml 工作树未被修改。SDK 与干净的 Ubuntu 镜像按 digest 固定；NVIDIA 签名软件源提供显式指定版本的编译器、运行时与 cuBLAS 包，从而避免把完整 CUDA devel 镜像的 profiler 与无用数学库拉到小型托管 runner 上。未使用的 cuBLAS 静态库在安装层中删除；动态链接的 CUDA 库及其许可声明保持不变。Ubuntu 构建依赖从 Ubuntu 软件源安装。这是构建/开发镜像，不是部署镜像；下文的 `runtime` 与 `artifacts` target 负责生成并验证部署布局。
 
 在仓库根目录、可用的 ARM64 构建机上运行：
@@ -312,7 +322,7 @@ docker run --rm --gpus all --network none \
 
 #### 已验证的 GB10 配置与限制
 
-以下是**2026-09-17**、上游重新整合之前核验的历史基线：NVIDIA GB10（compute capability 12.1）、Ubuntu 24.04.5 ARM64、NVIDIA 驱动 **580.178.04**、CUDA **13.0.2**、.NET SDK **10.0.401**。干净运行时不含 SDK 或 CUDA Toolkit。两个解压后的 apphost 都通过了原生依赖检查，并在 `ggml_cuda` 上生成了文本，包括服务端的 OpenAI 兼容聊天端点。
+以下是**2026-09-17**、上游重新整合之前核验的历史基线：NVIDIA GB10（compute capability 12.1）、Ubuntu 24.04.5 ARM64、NVIDIA 驱动 **580.178.04**、CUDA **13.0.2**、.NET SDK **11.0.101**。干净运行时不含 SDK 或 CUDA Toolkit。两个解压后的 apphost 都通过了原生依赖检查，并在 `ggml_cuda` 上生成了文本，包括服务端的 OpenAI 兼容聊天端点。
 
 那次正确性验证运行了 **3,908 个 CPU 分组测试**、**129 个托管 CUDA 测试**与 **3 个原生 CUDA 测试**，全部通过且无跳过。原生检查覆盖显式 F32 matmul 精度、稀疏 flash attention 与激活量化。CPU 分组使用单独构建的纯 CPU GGML 库；其中现有的 shell 测试需要带 pip/venv 的 Python 与 Node.js，且有一个 pip 安装回归测试会访问软件包索引，因此该分组不是离线测试套件。
 
@@ -451,7 +461,7 @@ TensorSharp/
 │   │   ├── Python/              # 通过 P/Invoke 嵌入的 CPython 3.13、其 audit-hook 沙箱，以及纯 wheel 安装器
 │   │   ├── JavaScript/          # 基于 C API 的 JavaScriptCore，提供 Node 风格的 console/process/require/fs/timers
 │   │   └── WebUi/               # tensoragent.js：回环服务器追加到应用自有页面上的脚本
-│   ├── src/TensorAgent.Maui/    # .NET MAUI 应用头：net10.0-ios、net10.0-maccatalyst、net10.0-windows10.0.19041.0；共用 WebView/输入框、原生模型/对话/设置页面与平台服务
+│   ├── src/TensorAgent.Maui/    # .NET MAUI 应用头：net11.0-ios、net11.0-maccatalyst、net11.0-windows10.0.19041.0；共用 WebView/输入框、原生模型/对话/设置页面与平台服务
 │   ├── src/TensorAgent.Sharing/ # 应用与 iOS 扩展共用的分享信封契约及八种界面语言
 │   ├── src/TensorAgent.ShareExtension/ # iOS 分享扩展“Ask TensorAgent”
 │   ├── tests/TensorAgent.Tests/ # 应用宿主测试（不在 PR CI 中运行）
@@ -532,7 +542,7 @@ git push origin vX.Y.Z.W
 
 ### 平台二进制发行状态
 
-**状态核验于 2026-09-25**：最新发行版是 [v2026.09.01](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.09.01)（2026-09-17），此前依次为 [v3.4.0.0](https://github.com/zhongkaifu/TensorSharp/releases/tag/v3.4.0.0)（2026-09-12）与 [v3.3.0.0](https://github.com/zhongkaifu/TensorSharp/releases/tag/v3.3.0.0)（2026-08-30）。每个发行版都发布服务端与 **TensorSharp.Cli** 的十个自包含应用归档，内含 .NET 10 运行时与原生库：下方五种平台/后端后缀各有一份 Server 归档和一份 CLI 归档。请到 [Releases 页面](https://github.com/zhongkaifu/TensorSharp/releases)检查更新版本，不要假定这份带日期的状态会永远代表最新发行。
+**状态核验于 2026-09-25**：最新发行版是 [v2026.09.01](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.09.01)（2026-09-17），此前依次为 [v3.4.0.0](https://github.com/zhongkaifu/TensorSharp/releases/tag/v3.4.0.0)（2026-09-12）与 [v3.3.0.0](https://github.com/zhongkaifu/TensorSharp/releases/tag/v3.3.0.0)（2026-08-30）。每个发行版都发布服务端与 **TensorSharp.Cli** 的十个自包含应用归档，内含 .NET 11 运行时与原生库：下方五种平台/后端后缀各有一份 Server 归档和一份 CLI 归档。请到 [Releases 页面](https://github.com/zhongkaifu/TensorSharp/releases)检查更新版本，不要假定这份带日期的状态会永远代表最新发行。
 
 其后又发布了 v2026.10.03、v2026.10.11 与 v2026.10.23，仍使用 CUDA 12.6 运行时构建。
 已发布的归档矩阵（v3.3.0.0 至 v2026.10.23）如下：
@@ -735,7 +745,7 @@ PR CI（`.github/workflows/pr-unit-tests.yml`）在 GitHub 托管的 x64（`ubun
 2. **跨越行数切换时使用实测的噪声上限。** 把结果限制在 fixture 实测的行数噪声内（Gemma 4 系列 fixture 用 `RowCountRounding.GemmaFixtureNoise`，即 1e-2），这个上限要远低于真实错误造成的偏差（丢失或重复写入一个缓存行：3.2e-2 到 6.9e-2），并要求明确的 top token 与参考一致。
 3. **依赖某个上限之前，在每种配置下都实测。** `eng/cpu-lane-isa.sh` 按 AVX-512（`native`）、AVX2（`avx2`）和可移植 128 位（`portable`，即 ARM64 的托管路径）主机的方式运行该分组（或用 `--filter` 运行其中一部分），日志写入 `artifacts/cpu-lane-isa/`。ARM64 专有的 kernel 只能在 ARM64 主机或 ARM64 CI 作业上运行。两个执行器之间的上限也是如此：GPT-OSS 的混合类型 fixture 上，ggml-cpu 与托管后端在 x64 上最多相差 1.3e-2，在 ARM64 runner 和 `portable` 配置下则相差 2.7e-2。
 
-x64 CI 作业每次都固定走 AVX2 路径：托管 kernel 与 JIT 使用 `TS_CPU_DISABLE_AVX512=1` 和 `DOTNET_EnableAVX512=0`，ggml 用 `-DGGML_NATIVE=OFF` 配置为上游的 x86-64-v3 基线，不改动 ggml 源码。因此它的结果不再取决于分到哪台 runner。在任意 x64 Linux 主机上用 `eng/cpu-lane-isa.sh --ggml-baseline avx2` 即可复现；之后原生库会一直保持基线配置，直到运行 `TensorSharp.GGML.Native/build-linux.sh -DGGML_NATIVE=ON`。.NET 10 会忽略 `DOTNET_EnableAVX512F`，起作用的开关是 `DOTNET_EnableAVX512=0`。
+x64 CI 作业每次都固定走 AVX2 路径：托管 kernel 与 JIT 使用 `TS_CPU_DISABLE_AVX512=1` 和 `DOTNET_EnableAVX512=0`，ggml 用 `-DGGML_NATIVE=OFF` 配置为上游的 x86-64-v3 基线，不改动 ggml 源码。因此它的结果不再取决于分到哪台 runner。在任意 x64 Linux 主机上用 `eng/cpu-lane-isa.sh --ggml-baseline avx2` 即可复现；之后原生库会一直保持基线配置，直到运行 `TensorSharp.GGML.Native/build-linux.sh -DGGML_NATIVE=ON`。.NET 11 会忽略 `DOTNET_EnableAVX512F`，起作用的开关是 `DOTNET_EnableAVX512=0`。
 
 基数树前缀缓存的树级性质测试（`InferenceWeb.Tests/PrefixCache/TreeTraceHarnessTests.cs`，trait 为 `Category=PrefixCacheProperty`）默认运行 1,000 个带种子的操作序列，属于可移植测试分组。三个仅供测试使用的环境变量控制它：`PREFIX_CACHE_TREE_SEEDS=20000` 运行完整的 20,000 个种子，`PREFIX_CACHE_TREE_SEED_START=<n>` 设置种子起点，`PREFIX_CACHE_SEED=<n>` 重放单个失败的种子。树操作的时延与分配门槛由 [`benchmarks/RadixTreeBench`](benchmarks/RadixTreeBench/README.md) 检查，它不需要加载模型。
 

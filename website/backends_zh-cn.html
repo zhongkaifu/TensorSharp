@@ -108,7 +108,7 @@
   <p><strong>Direct CUDA 上的 GLM-5.3-Flash。</strong><code>cuda</code> 引擎拥有独立的 <code>Glm5NextCudaEngine</code>。四层合成夹具把 40-token prefill 与六个强制 decode 行对齐 <code>ggml_cuda</code>，要求 argmax 一致、相对 L2 误差不超过 2e-2；另有夹具覆盖按层放置、槽位、capture 与 rollback。这些约束不构成完整检查点质量或吞吐验证，本次文档更新也未运行 GPU 测试。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/glm_zh-cn.md">模型卡 →</a></p>
 
   <h2 id="native-build">构建原生库</h2>
-  <p>请先<a href="getting-started_zh-cn.html#install-dotnet">按平台安装并验证 .NET 10 SDK</a>。原生 GGML 库会在首次 <code>dotnet build</code> 时自动构建。要手动构建或启用 CUDA：</p>
+  <p>请先<a href="getting-started_zh-cn.html#install-dotnet">按平台安装并验证 .NET 11 SDK</a>。原生 GGML 库会在首次 <code>dotnet build</code> 时自动构建。要手动构建或启用 CUDA：</p>
   <pre data-lang="bash"><code>cd TensorSharp.GGML.Native
 
 # macOS（Metal）
@@ -151,7 +151,7 @@ bash build-linux.sh --cuda --cuda-arch='86-real;89-real'</code></pre>
   </table>
   </div>
   <p class="page-foot-note">每个发行版的每个后缀都有 CLI 与 Server 两个文件。<code>-cuda</code> 归档需要 Turing 或更新的 NVIDIA GPU（compute capability 7.5+）及 CUDA 13 驱动（R580 或更新）；v2026.10.23 及更早的发行版随附 CUDA 12 运行时，已不再支持。macOS 归档需要 Apple Silicon。仍可选择从源码构建。<a href="tensoragent_zh-cn.html#downloads">TensorAgent 桌面版另有 DMG/PKG/ZIP 和 MSI/ZIP 发行包</a>；这些 CLI/Server 归档不会安装应用。</p>
-  <p class="page-foot-note">GB10 归档由 <code>eng/Dockerfile.gb10</code> 在不带 GPU 的托管 Linux ARM64 runner 上构建：CUDA 13.0.2、.NET SDK 10.0.401，以及一个固定且未修改的 ggml 版本。发布任务在干净的 Ubuntu 24.04 镜像中检查依赖加载与启动，而不做模型推理，并在两个归档旁发布 <code>SHA256SUMS</code> 与一份验证记录。已记录的 GB10 硬件冒烟测试早于上游 ggml 重新集成，不能为当前代码背书。较早的发行版可能不含这些归档，请查看具体发行版的资源列表。本地构建该镜像的方法见仓库中的 <code>DEVELOPMENT.md</code>。</p>
+  <p class="page-foot-note">GB10 归档由 <code>eng/Dockerfile.gb10</code> 在不带 GPU 的托管 Linux ARM64 runner 上构建：CUDA 13.4.3、.NET SDK 11.0.101，以及一个固定且未修改的 ggml 版本。发布任务在干净的 Ubuntu 24.04 镜像中检查依赖加载与启动，而不做模型推理，并在两个归档旁发布 <code>SHA256SUMS</code> 与一份验证记录。已记录的 GB10 硬件冒烟测试早于上游 ggml 重新集成，不能为当前代码背书。较早的发行版可能不含这些归档，请查看具体发行版的资源列表。本地构建该镜像的方法见仓库中的 <code>DEVELOPMENT.md</code>。</p>
 
   <div class="content-footer">
     <a href="getting-started_zh-cn.html">← 快速开始</a>

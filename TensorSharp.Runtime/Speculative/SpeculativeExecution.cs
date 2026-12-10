@@ -435,7 +435,7 @@ namespace TensorSharp.Runtime.Speculative
                 // Token k pairs with the features of the token before it (see PrefillStep).
                 Array.Copy(_pendingH!, 0, _chunkH!, 0, _hidden);
                 if (n > 1)
-                    Array.Copy(rows, 0, _chunkH!, _hidden, (long)(n - 1) * _hidden);
+                    Array.Copy(rows!, 0, _chunkH!, _hidden, (long)(n - 1) * _hidden);
                 _speculator.Commit(chunk, _chunkH, startPos);
             }
             Array.Copy(_lastRowH!, 0, _pendingH!, 0, _hidden);
@@ -785,7 +785,7 @@ namespace TensorSharp.Runtime.Speculative
         /// </summary>
         public bool BeginSoloBatchStep()
         {
-            _batchStepDrafted = false;
+            ResetBatchStepDrafted();
             bool allows = Governor.AllowsSpeculation();
             if (!allows && Governor.IsParked)
                 Stats.ParkedSteps++;
@@ -800,6 +800,14 @@ namespace TensorSharp.Runtime.Speculative
 
         // Whether this step's drafter ran (ProposeForBatch, AcceptBatchDraft, AcceptBatchChain): a solo step's governor sample.
         private bool _batchStepDrafted;
+        internal bool BatchStepDrafted => _batchStepDrafted;
+        internal void ResetBatchStepDrafted() => _batchStepDrafted = false;
+
+        internal void NoteBatchSuffixProbe(bool proposed, long ticks)
+        {
+            _batchStepDrafted |= proposed;
+            Stats.DraftTicks += ticks;
+        }
 
         /// <summary>True when this execution's drafts can come from a block drafted for
         /// several sequences in one pass (<see cref="IBatchedSpeculativeTarget.TryDraftBatch"/>).</summary>
@@ -819,7 +827,7 @@ namespace TensorSharp.Runtime.Speculative
             maxTokens = Math.Min(Math.Min(kMax, MaxDraftTokens), _model.MaxContextLength - position - 2);
             if (!SupportsBatchDraft || maxTokens <= 0 || !EnsureCarry(position))
                 return false;
-            carry = _pendingH;
+            carry = _pendingH!;
             return true;
         }
 

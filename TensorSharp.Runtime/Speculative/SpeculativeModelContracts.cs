@@ -601,7 +601,8 @@ namespace TensorSharp.Runtime.Speculative
         /// own drafter state: <paramref name="anchors"/>[i] is sequence i's next token
         /// at <paramref name="positions"/>[i], <paramref name="carries"/>[i] its carried
         /// feature row. Fills each <paramref name="tokensOut"/>[i] / <paramref name="confOut"/>[i]
-        /// with the drafter's full proposal block, before any gate. False when the
+        /// with the drafter's proposal block, before any gate. If <see cref="BatchDraftTakesNarrowBlocks"/> is true,
+        /// the caller can use the same shorter buffer length for every sequence. False when the
         /// drafter cannot batch; the caller then drafts per sequence.
         /// </summary>
         bool TryDraftBatch(IReadOnlyList<string> requestIds, int[] anchors, float[][] carries, int[] positions,
@@ -643,6 +644,20 @@ namespace TensorSharp.Runtime.Speculative
         /// one-row decode 40).</summary>
         bool BatchedSpecExactWindow => false;
 
+        /// <summary>Select a reusable graph width for a multi-row verify. The scheduler limits padding to its
+        /// reserved window and still accepts only the real proposals and their anchor.</summary>
+        int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions) => requiredRows;
+
+        /// <summary>Width of a complete suffix proposal that can replace a single greedy request's learned block.</summary>
+        int BatchedSpecSuffixDraftTokens => 0;
+
+        /// <summary>Measure the entire multi-request step against verifying only its anchors. Requires exact windows.</summary>
+        bool BatchedSpecCostGovernor => false;
+
+        /// <summary>Use isolated, fixed-size prompt chunks and the ordinary one-row target arithmetic for greedy
+        /// verification. Draft proposals can still be batched. Zero retains the model's fast serving paths.</summary>
+        int CanonicalGreedyPrefillChunk => 0;
+
         /// <summary>
         /// Forward <paramref name="tokens"/> ([sequences * window], sequence-major:
         /// each sequence's anchor then its drafts, padded) at
@@ -654,6 +669,11 @@ namespace TensorSharp.Runtime.Speculative
         /// </summary>
         bool TryBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int window,
             int[] tokens, int[] drawn, float[] features);
+
+        /// <summary>The same forward with a capacity hint for the first verify buffers. Only <paramref name="window"/> rows execute.</summary>
+        internal bool TryBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int window,
+            int[] tokens, int[] drawn, float[] features, int reservedRows)
+            => TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, features);
 
         /// <summary>Advance sequence i of the last verify by <c>kept[i]</c> tokens
         /// (1 .. window). Throws when the caches may be partially advanced.</summary>
@@ -696,5 +716,10 @@ namespace TensorSharp.Runtime.Speculative
             logits = scratch;
             return TryBatchedSpecVerifyLogits(requestIds, positions, window, tokens, scratch, features);
         }
+
+        /// <summary>The held-logit forward with an initial buffer capacity hint. Zero keeps the target's usual allocation.</summary>
+        internal bool TryBatchedSpecVerifyLogits(IReadOnlyList<string> requestIds, int[] positions, int window,
+            int[] tokens, float[] features, ref float[]? scratch, long scratchLength, out float[] logits, int reservedRows)
+            => TryBatchedSpecVerifyLogits(requestIds, positions, window, tokens, features, ref scratch, scratchLength, out logits);
     }
 }

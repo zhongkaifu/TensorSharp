@@ -75,7 +75,7 @@ public static class ModelBrowser
     {
         CatalogFamily.Gemma4 => ("gemma", "Gemma"),
         CatalogFamily.Qwen35 or CatalogFamily.Qwen36 or CatalogFamily.Qwen38 or CatalogFamily.Qwen38FlashNext
-            => ("qwen", "Qwen"),
+            or CatalogFamily.Qwen4 => ("qwen", "Qwen"),
         CatalogFamily.QwenImage => ("qwen-image", "Qwen Image"),
         CatalogFamily.GptOss => ("gpt-oss", "GPT-OSS"),
         CatalogFamily.Bonsai => ("bonsai", "Bonsai"),

@@ -460,9 +460,10 @@ public sealed class OllamaAdapter
                     skillPlan.Prompt.Catalog.Count, skillPlan.ToolsOffered);
         }
 
-        messages = await knowledge.PrepareAsync(ctx, messages, skillPlan?.ToolsOffered == true, ollama: true,
+        var preparedMessages = await knowledge.PrepareAsync(ctx, messages, skillPlan?.ToolsOffered == true, ollama: true,
             completeDocumentFits: candidate => _svc.KnowledgePromptFits(candidate, maxTokens, ollamaTools2, ollamaThink)).ConfigureAwait(false);
-        if (messages == null) return;
+        if (preparedMessages == null) return;
+        messages = preparedMessages;
 
         if (stream)
         {
@@ -530,7 +531,7 @@ public sealed class OllamaAdapter
                 {
                     sawParsedUpdate = true;
                     if (update.ParsedToolCalls is { Count: > 0 })
-                        collectedToolCalls = [.. update.ParsedToolCalls];
+                        (collectedToolCalls ??= []).AddRange(update.ParsedToolCalls);
 
                     string? parsedThink = string.IsNullOrEmpty(update.ThinkingPiece) ? null : update.ThinkingPiece;
                     string parsedContent = update.Piece ?? "";
@@ -559,8 +560,8 @@ public sealed class OllamaAdapter
                 if (useParser || sawParsedUpdate)
                 {
                     var finalParsed = sawParsedUpdate ? new ParsedOutput() : parser.Add("", true);
-                    if (finalParsed.ToolCalls != null)
-                        collectedToolCalls = finalParsed.ToolCalls;
+                    if (finalParsed.ToolCalls is { Count: > 0 })
+                        (collectedToolCalls ??= []).AddRange(finalParsed.ToolCalls);
 
                     if (!string.IsNullOrEmpty(finalParsed.Thinking) || !string.IsNullOrEmpty(finalParsed.Content))
                     {
@@ -610,8 +611,9 @@ public sealed class OllamaAdapter
         StringBuilder? knowledgeAnswer = null)
     {
         var parsed = parser.Add(piece, false);
-        if (parsed.ToolCalls != null)
-            collectedToolCalls = parsed.ToolCalls;
+        // Each Add returns only the calls it completed: keep the earlier ones.
+        if (parsed.ToolCalls is { Count: > 0 })
+            (collectedToolCalls ??= []).AddRange(parsed.ToolCalls);
 
         string? thinkChunk = !string.IsNullOrEmpty(parsed.Thinking) ? parsed.Thinking : null;
         string contentChunk = parsed.Content ?? "";

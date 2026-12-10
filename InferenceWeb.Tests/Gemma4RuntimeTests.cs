@@ -185,6 +185,8 @@ public sealed class Gemma4RuntimeTests : IDisposable
         List<float[]> Run(bool prune, out int prunedSteps)
         {
             using var model = Create(path, backend);
+            Assert.True(model.SupportsUnifiedRowIO);
+            Assert.False(model.SupportsUnifiedPrefillWithoutLogits);
             model.KvSharedTailPruningDisabledForTests = !prune;
             var rows = new List<float[]>();
             foreach (int[] prompt in prompts)

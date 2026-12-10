@@ -142,6 +142,11 @@ namespace TensorSharp.Server
         /// <c>reasoning_tokens</c>. Terminal update only; a loop of several generations reports the sum.</summary>
         public int ReasoningTokens { get; init; }
 
+        /// <summary>The caller's stop string that ended the turn, when <see cref="FinishReason"/> is
+        /// <c>stop_sequence</c> because one matched (Anthropic's <c>stop_sequence</c>). Terminal update only; null
+        /// otherwise, and when the turn ended at a family's own tool-call turn end.</summary>
+        public string StopSequence { get; init; }
+
         /// <summary>
         /// Exact whitespace at the end of the prompt that preceded
         /// <see cref="RawOutputTokens"/>. The skills loop and tracked session history
@@ -1215,6 +1220,9 @@ namespace TensorSharp.Server
                 // next render instead of re-tokenizing it. See RawOutputTokens.
                 RawOutputTokens = speechDriver != null ? null : generatedTokens,
                 ReasoningTokens = reasoningTokens,
+                // Which of the caller's stop strings ended the turn (a family's own turn end at its
+                // first tool call reports stop_sequence too, and names none).
+                StopSequence = finishReason == "stop_sequence" ? stopSequences?.MatchedSequence : null,
                 RawPromptTrailingWhitespace = generationPromptTrailingWhitespace,
                 RawGenerationSuffix = recordedSuffix,
                 SpeechFrames = speechDriver?.FrameCodes,

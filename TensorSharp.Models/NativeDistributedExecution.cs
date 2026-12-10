@@ -112,24 +112,33 @@ internal sealed class NativeDistributedExecution
         }
         void Text(string value) => Append(Encoding.UTF8.GetBytes(value));
         Text("TensorSharp.GGUF.metadata.v1");
-        Append(JsonSerializer.SerializeToUtf8Bytes(file.Version));
+        Append(JsonSerializer.SerializeToUtf8Bytes(file.Version, ModelJsonContext.Default.UInt32));
         foreach (var pair in file.Metadata.OrderBy(x => x.Key, StringComparer.Ordinal))
         {
             Text("metadata");
             Text(pair.Key);
             Text(pair.Value?.GetType().FullName ?? "null");
-            Append(JsonSerializer.SerializeToUtf8Bytes(pair.Value));
+            Append(SerializeMetadataValue(pair.Value));
         }
         foreach (var pair in file.Tensors.OrderBy(x => x.Key, StringComparer.Ordinal))
         {
             Text("tensor");
             Text(pair.Key);
-            Append(JsonSerializer.SerializeToUtf8Bytes(new
-            {
-                pair.Value.Name, Type = (uint)pair.Value.Type, pair.Value.Shape, pair.Value.Offset
-            }));
+            Append(JsonSerializer.SerializeToUtf8Bytes(
+                new DistributedTensorIdentity(pair.Value.Name, (uint)pair.Value.Type, pair.Value.Shape, pair.Value.Offset),
+                ModelJsonContext.Default.DistributedTensorIdentity));
         }
         return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
+    private static byte[] SerializeMetadataValue(object? value)
+    {
+        if (value is null) return "null"u8.ToArray();
+        // The GGUF reader emits only primitive scalars and arrays. Keep the exact JSON bytes
+        // (including the built-in base64 representation of byte[]) for cross-node agreement.
+        var typeInfo = ModelJsonContext.Default.GetTypeInfo(value.GetType())
+            ?? throw new NotSupportedException($"Unsupported GGUF metadata type: {value.GetType().FullName}");
+        return JsonSerializer.SerializeToUtf8Bytes(value, typeInfo);
     }
 
     internal static string EnvironmentIdentity(IEnumerable<string> names)

@@ -50,8 +50,8 @@ public sealed class GraphOpSchemaTests
     public void CompiledSchemaIsTheSchemaFile()
     {
         GraphOpSchemaModel schema = Schema();
-        Assert.Equal(schema.Hash, GraphOpSchema.Hash);
-        Assert.Equal(schema.Version, GraphOpSchema.Version);
+        Assert.Equal(GraphOpSchema.Hash, schema.Hash);
+        Assert.Equal(GraphOpSchema.Version, schema.Version);
         Assert.Equal(schema.Ops.Select(o => o.Code).OrderBy(c => c), Enum.GetValues<GraphOp>().Select(o => (int)o).OrderBy(c => c));
         foreach (GraphOpDefinition op in schema.Ops)
         {
@@ -97,7 +97,7 @@ public sealed class GraphOpSchemaTests
         foreach (bool record in new[] { true, false })
         {
             var b = new GraphProgramBuilder(record);
-            int x = b.Leaf(GraphLeafRole.Input, GraphFormat.F32, stackalloc long[] { 4 }, IntPtr.Zero, 16);
+            int x = b.Leaf(GraphLeafRole.Input, GraphFormat.F32, [4], IntPtr.Zero, 16);
             int[] s = Enumerable.Repeat(x, srcs).ToArray();
             var ex = Assert.Throws<ArgumentException>(() => b.Op(op, s, new long[ip], new float[fp]));
             Assert.Contains(op.ToString(), ex.Message);

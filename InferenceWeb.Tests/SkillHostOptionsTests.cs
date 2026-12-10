@@ -81,7 +81,7 @@ public class SkillHostOptionsTests : IDisposable
     [InlineData("--skill", "docs")]
     [InlineData("--skills-allow-exec", null)]
     [InlineData("--skills-allow-network", null)]
-    public void Parse_NoSkillsBesideAnOptionThatNeedsSkills_IsRefused(string option, string value)
+    public void Parse_NoSkillsBesideAnOptionThatNeedsSkills_IsRefused(string option, string? value)
     {
         string[] args = value == null ? new[] { "--no-skills", option } : new[] { option, value, "--no-skills" };
         string named = option.Split('=')[0];

@@ -13,7 +13,7 @@ public sealed partial class OpenAIChatAdapter
     /// Reject impossible client tool selections before queue admission on every
     /// model family. Grammar compilation remains architecture-specific.
     /// </summary>
-    private static void ValidateClientToolChoice(JsonElement body, List<ToolFunction>? clientTools)
+    internal static void ValidateClientToolChoice(JsonElement body, List<ToolFunction>? clientTools)
     {
         if (body.TryGetProperty("parallel_tool_calls", out var parallel) &&
             parallel.ValueKind is not (JsonValueKind.True or JsonValueKind.False))

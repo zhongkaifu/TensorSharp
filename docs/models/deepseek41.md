@@ -436,7 +436,7 @@ the output-head GPU and affects placement; vision needs additional space.
 
 ## Run the implemented path
 
-Install the .NET 10 SDK, CMake, a C++ compiler, and the CUDA toolkit with `nvcc`
+Install the .NET 11 SDK, CMake, a C++ compiler, and the CUDA toolkit with `nvcc`
 on `PATH`. Build from the repository root. This example uses A40 CUDA architecture
 8.6; adjust both architecture values for other GPUs. It references the repaired
 download, whose capacity and inference behavior must be checked on your hardware:

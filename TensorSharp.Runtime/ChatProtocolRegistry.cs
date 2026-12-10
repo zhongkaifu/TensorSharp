@@ -218,26 +218,37 @@ namespace TensorSharp.Runtime
                 CapsVideoFrames = true,
             });
 
-            // Qwen3.8 Flash Next uses ChatML reasoning and the Qwen XML-style
-            // function-call body, with Qwen-VL vision placeholders.
+            // Qwen3.8 Flash Next and Qwen4 (both GGUF qwen4exp) use ChatML reasoning and the Qwen XML-style
+            // function-call body, with Qwen-VL vision placeholders. Their templates frame the reasoning block
+            // differently (ChatTemplate.IsQwen4Template): Flash Next's as Qwen 3.5's (`<think>\n`, the closed
+            // `<think>\n\n</think>\n\n`), Qwen4's compactly (`<think>`, `<think></think>`, then the answer with no
+            // separator), with a `Reasoning effort is set to ...` system turn first and tool results as
+            // `<|im_start|>tool` turns.
             Register(new ChatProtocol
             {
                 Id = "qwen4exp",
                 Architectures = new[] { "qwen4exp" },
                 CreateOutputParser = () => new Qwen35OutputParser(),
-                // The published template emits the closed, empty block when
-                // enable_thinking=false. Cache replay must restore that exact suffix.
-                AssistantGenerationSuffix = thinking => thinking
-                    ? "<think>\n" : "<think>\n\n</think>\n\n",
+                // The published templates emit the closed, empty block when enable_thinking=false. Cache replay must
+                // restore that exact suffix.
+                AssistantGenerationSuffixForTemplate = (thinking, template) => ChatTemplate.IsQwen4Template(template)
+                    ? (thinking ? "<think>" : "<think></think>")
+                    : (thinking ? "<think>\n" : "<think>\n\n</think>\n\n"),
                 EmitsEmptyThinkBlockForPastTurns = _ => true,
                 // role=tool renders independently of the assistant tool_calls field.
                 ToolCallRawSplicing = ToolCallRawSplicing.Always,
+                // Both templates render a past turn's reasoning_content by default (preserve_thinking unset is true):
+                // the models were trained to see their earlier reasoning, so a client that sends it back gets it rendered.
+                RendersAssistantReasoning = true,
+                RendersReasoningOfEveryTurn = true,
                 ThinkingGrammarActivationTrigger = "</think>",
                 // As for qwen35: the budget closes the block instead of ending the turn empty.
                 ThinkingBudgetEndToken = "</think>",
                 ThinkingBudgetClosingText = HandOverToAnswer,
-                // The published template renders reasoning_effort as Qwen3.8-27B's does (see qwen35).
+                // Flash Next's template renders reasoning_effort as Qwen3.8-27B's does (see qwen35); Qwen4's as its own
+                // system line.
                 RendersReasoningEffort = true,
+                TemplateReasoningEffort = ChatTemplate.Qwen4ExpTemplateReasoningEffort,
                 AppendMediaPlaceholders = AppendQwenVisionPads,
                 // A `video_url` part is sampled into timed frames (fps / max_frames
                 // in the part, VIDEO_SAMPLE_FPS / VIDEO_MAX_FRAMES defaults), each a
@@ -439,6 +450,8 @@ namespace TensorSharp.Runtime
             Register(new ChatProtocol
             {
                 Id = "inkling2",
+                // xhigh is a level of its own here (its effort_map has xhigh (0.99)).
+                RendersXHighEffort = true,
                 Architectures = new[] { "inkling2", "inkling2_loop" },
                 Render = r => ChatTemplate.RenderInkling2(r.Messages, r.Tools, r.ReasoningEffort),
                 PreferOwnRenderer = _ => true,
@@ -458,6 +471,8 @@ namespace TensorSharp.Runtime
             Register(new ChatProtocol
             {
                 Id = "muse-spark",
+                // xhigh is a level of its own here (reasoning strength 512).
+                RendersXHighEffort = true,
                 Architectures = new[] { "muse-spark", "muse_spark" },
                 Render = _ => throw new InvalidOperationException(
                     "Muse Spark requires a compatible embedded GGUF chat template; refusing a generic chat-format fallback."),

@@ -36,7 +36,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CONFIGURATION="${CONFIGURATION:-Debug}"
 BUNDLE_ID="ai.tensorsharp.tensoragent"
 # MAUI names the bundle after the assembly, not the ApplicationTitle.
-APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net10.0-ios/iossimulator-arm64/TensorAgent.Maui.app"
+APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net11.0-ios/iossimulator-arm64/TensorAgent.Maui.app"
 
 if [[ ! -d "${APP}" ]]; then
     echo "No bundle at ${APP}; run TensorAgent/scripts/build-sim.sh first." >&2

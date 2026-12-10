@@ -1,10 +1,11 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
-using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
 using System.Threading;
+using System;
 using TensorSharp.Cuda;
 using TensorSharp.MLX;
 using TensorSharp.Runtime;
@@ -794,24 +795,24 @@ internal sealed class TensorEmbeddingGemma2Encoder : IDisposable
             try
             {
                 if (_cudaAttentionPlan != null)
-                    Console.Error.WriteLine("EMBEDDING_CUDA_ATTENTION " + System.Text.Json.JsonSerializer.Serialize(new
+                    Console.Error.WriteLine("EMBEDDING_CUDA_ATTENTION " + (new JsonObject
                     {
-                        compute_type = _cudaAttentionPlan.SelectedComputeType,
-                        compute_policy = _cudaAttentionPlan.ComputePolicy.ToString(),
-                        head_tile = _cudaAttentionPlan.HeadTile,
-                        score_budget_bytes = _cudaAttentionPlan.ScoreBudgetBytes,
-                        score_capacity_bytes = _cudaAttentionPlan.ScoreCapacityBytes,
-                        calls = _cudaAttentionPlan.SuccessfulCalls,
-                        segments = _cudaAttentionPlan.SuccessfulSegments,
-                        head_tiles = _cudaAttentionPlan.SuccessfulHeadTiles,
-                        query_rows = _cudaAttentionPlan.SuccessfulQueryRows,
-                        window_calls = _cudaAttentionPlan.SuccessfulWindowCalls,
-                        mask_entries = _cudaAttentionPlan.MaskEntries,
-                        mask_capacity_bytes = _cudaAttentionPlan.MaskCapacityBytes,
-                        mask_cache_hits = _cudaAttentionPlan.MaskCacheHits,
-                        mask_uploads = _cudaAttentionPlan.MaskUploads,
-                        mask_evictions = _cudaAttentionPlan.MaskEvictions,
-                    }));
+                        ["compute_type"] = _cudaAttentionPlan.SelectedComputeType,
+                        ["compute_policy"] = _cudaAttentionPlan.ComputePolicy.ToString(),
+                        ["head_tile"] = _cudaAttentionPlan.HeadTile,
+                        ["score_budget_bytes"] = _cudaAttentionPlan.ScoreBudgetBytes,
+                        ["score_capacity_bytes"] = _cudaAttentionPlan.ScoreCapacityBytes,
+                        ["calls"] = _cudaAttentionPlan.SuccessfulCalls,
+                        ["segments"] = _cudaAttentionPlan.SuccessfulSegments,
+                        ["head_tiles"] = _cudaAttentionPlan.SuccessfulHeadTiles,
+                        ["query_rows"] = _cudaAttentionPlan.SuccessfulQueryRows,
+                        ["window_calls"] = _cudaAttentionPlan.SuccessfulWindowCalls,
+                        ["mask_entries"] = _cudaAttentionPlan.MaskEntries,
+                        ["mask_capacity_bytes"] = _cudaAttentionPlan.MaskCapacityBytes,
+                        ["mask_cache_hits"] = _cudaAttentionPlan.MaskCacheHits,
+                        ["mask_uploads"] = _cudaAttentionPlan.MaskUploads,
+                        ["mask_evictions"] = _cudaAttentionPlan.MaskEvictions,
+                    }).ToJsonString());
             }
             finally
             {
@@ -821,19 +822,19 @@ internal sealed class TensorEmbeddingGemma2Encoder : IDisposable
                     try
                     {
                         if (_cudaProjectionPlan != null)
-                            Console.Error.WriteLine("EMBEDDING_CUDA_NORMALIZED_PROJECTIONS " + System.Text.Json.JsonSerializer.Serialize(new
+                            Console.Error.WriteLine("EMBEDDING_CUDA_NORMALIZED_PROJECTIONS " + (new JsonObject
                             {
-                                compute_type = _cudaProjectionPlan.ComputeType,
-                                prepared_weights = _cudaProjectionPlan.PreparedWeightCount,
-                                weight_capacity_bytes = _cudaProjectionPlan.WeightCapacityBytes,
-                                workspace_capacity_bytes = _cudaProjectionPlan.WorkspaceCapacityBytes,
-                                calls = _cudaProjectionPlan.SuccessfulCalls,
-                                rows = _cudaProjectionPlan.SuccessfulRows,
-                                weight_uses = _cudaProjectionPlan.WeightUses,
-                                workspace_reuses = _cudaProjectionPlan.WorkspaceReuses,
-                                proof_rejections = _cudaProjectionPlan.ProofRejections,
-                                budget_rejections = _cudaProjectionPlan.BudgetRejections,
-                            }));
+                                ["compute_type"] = _cudaProjectionPlan.ComputeType,
+                                ["prepared_weights"] = _cudaProjectionPlan.PreparedWeightCount,
+                                ["weight_capacity_bytes"] = _cudaProjectionPlan.WeightCapacityBytes,
+                                ["workspace_capacity_bytes"] = _cudaProjectionPlan.WorkspaceCapacityBytes,
+                                ["calls"] = _cudaProjectionPlan.SuccessfulCalls,
+                                ["rows"] = _cudaProjectionPlan.SuccessfulRows,
+                                ["weight_uses"] = _cudaProjectionPlan.WeightUses,
+                                ["workspace_reuses"] = _cudaProjectionPlan.WorkspaceReuses,
+                                ["proof_rejections"] = _cudaProjectionPlan.ProofRejections,
+                                ["budget_rejections"] = _cudaProjectionPlan.BudgetRejections,
+                            }).ToJsonString());
                     }
                     finally
                     {

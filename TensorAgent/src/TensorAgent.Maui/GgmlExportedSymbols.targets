@@ -21,7 +21,7 @@
     with SIGABRT inside load_aot_module, before any managed code runs. Measured on
     device.
 
-    Names carry no leading underscore: the linker adds one for -u. Native source export manifest; 388 symbols.
+    Names carry no leading underscore: the linker adds one for -u.
     Test-only exports (inside #if defined(TSG_GGML_TEST_HOOKS) or TSG_GGML_TEST_DIAGNOSTICS
     blocks) are left out: only the native test build compiles them, and a name listed here
     becomes a -u link root, so one the device archive lacks fails the Release link.
@@ -51,6 +51,7 @@
     <ReferenceNativeSymbol Include="TSGgml_Conv2dF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CopyDeviceCopyRanges" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CopyF32" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_CopyResidentF32State" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CpuPoolThreads" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CpuRepacksWeights" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CrossEntropyLossBackwardF32" SymbolType="Function" />
@@ -179,6 +180,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GlmVisionEncoderF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmVocabSize" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphAlias" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphCausalMasks" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphCensus" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphCreate" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphEffect" SymbolType="Function" />
@@ -187,6 +189,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphFusedEnd" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphLeaf" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphLeafIsResident" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphMetalCausalMasksSupported" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphOp" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphSchemaHash" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphSchemaVersion" SymbolType="Function" />
@@ -196,6 +199,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphRun" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphRunRanked" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphShape" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphSupportsOverwrittenState" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphWideTokenProducts" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphWideTokenRoutes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphQ8Nvfp4Activations" SymbolType="Function" />
@@ -314,12 +318,16 @@
     <ReferenceNativeSymbol Include="TSGgml_NormF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_NormGradF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PagedAttentionForward" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_PleUvaCreate" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_PleUvaRelease" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PrefaultHostSpans" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PreloadQuantizedWeight" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PreloadWeightFiles" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoEFFNHostExpertsF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeGroupedStreamCalls" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostPinnedBytes" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_Q6GreedyScreenBytes" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_Q6GreedyScreenPack" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Qwen21VisionEncoderF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Qwen35GdnDropTpGraphs" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Qwen35GdnLayerTP" SymbolType="Function" />
@@ -376,5 +384,6 @@
     <ReferenceNativeSymbol Include="TSGgml_WanVaeDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_WanVaeEncode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ZeroDeviceCopies" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_ZeroCachedCudaCopies" SymbolType="Function" />
   </ItemGroup>
 </Project>

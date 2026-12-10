@@ -429,6 +429,44 @@ public class ContinuousBatchSchedulerTests
     }
 
     [Fact]
+    public void Scheduler_CanonicalPrefillWaitsForACompleteChunkBesideDecode()
+    {
+        var cfg = new SchedulerConfig
+        {
+            MaxNumBatchedTokens = 14,
+            MaxNumRunningSequences = 3,
+            MaxPrefillChunkSize = 2,
+            SoloPrefillChunkSize = 12,
+            NumBlocks = 64,
+            BlockSize = BlockSize,
+            EnablePrefixCaching = false,
+        };
+        var sched = new ContinuousBatchScheduler(cfg, NewPool(cfg.NumBlocks), NullLogger.Instance);
+        sched.SetCanonicalPrefillChunk(8);
+        var decoder = NewSequence("decoder", promptLen: 4, maxNew: 32);
+        sched.Submit(decoder);
+        decoder.AdvanceComputedTokens(Assert.Single(sched.Schedule().ScheduledWork).NumScheduledTokens);
+
+        var first = NewSequence("first", promptLen: 14, maxNew: 4);
+        var second = NewSequence("second", promptLen: 14, maxNew: 4);
+        sched.Submit(first);
+        sched.Submit(second);
+        for (int i = 0; i < 4; i++)
+        {
+            var step = sched.Schedule();
+            var prefill = Assert.Single(step.ScheduledWork, work => work.IsPrefill);
+            Assert.Equal(prefill.Sequence.NumComputedTokens == 0 ? 8 : 6, prefill.NumScheduledTokens);
+            foreach (var work in step.ScheduledWork)
+            {
+                if (!work.IsPrefill) work.Sequence.AppendOutputToken(1);
+                work.Sequence.AdvanceComputedTokens(work.NumScheduledTokens);
+            }
+        }
+        Assert.True(first.NumComputedTokens >= first.PromptTokens.Count);
+        Assert.True(second.NumComputedTokens >= second.PromptTokens.Count);
+    }
+
+    [Fact]
     public void Scheduler_SoloPrefillPolicy_AppliesOnlyToALoneRequest()
     {
         // A model that pipelines its prefill across devices sizes a lone prompt's

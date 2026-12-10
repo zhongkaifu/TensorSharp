@@ -238,7 +238,7 @@ public sealed class SharedRuntimeConcurrencyDiagnosticsTests(ITestOutputHelper o
                 // overwrote a borrowed logits array before the decode sampler read it.
                 detail += "; pre-step logits: " + Compare(referenceLogits[request][firstDifference], observed.Logits);
             output.WriteLine(detail);
-            Assert.True(false, detail + Environment.NewLine + string.Join(Environment.NewLine, schedule));
+            Assert.Fail(detail + Environment.NewLine + string.Join(Environment.NewLine, schedule));
         }
         return ((StandardDecoderModel)model).LentLogitsForwards;
 

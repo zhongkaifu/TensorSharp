@@ -2,8 +2,6 @@
 
 [← 返回模型索引](README_zh-cn.md) | [English](gemma4.md)
 
-> **想沿着一条从零构建的路线学习？** Zhongkai Fu 所著的 [From Tensors to Tokens](../BOOK_zh-cn.md) 以 Gemma 4 E4B 为例，连接张量基础、多模态模型执行与完整的 TensorSharp 推理应用。[在 Amazon 查看平装本](https://www.amazon.com/dp/B0H9P44QZZ)。
-
 | 属性 | 值 |
 |---|---|
 | 提供方 | Google |
@@ -58,7 +56,7 @@ hf download unsloth/gemma-4-12B-it-qat-GGUF mtp-gemma-4-12B-it.gguf --local-dir 
 [`ggml-org/gemma-4-E4B-it-GGUF`](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF)
 文件，完成正常原生构建后选择原生 GGML GPU 后端。这里不声称基准输入对应某个公开文件的
 特定校验和。下面的可复制命令面向 Linux + NVIDIA；其他平台的后端选择见代码块之后。
-全新机器请先按平台安装并验证完整的 [.NET 10 SDK](../../DEVELOPMENT_zh-cn.md#安装-net-10-sdk)；
+全新机器请先按平台安装并验证完整的 [.NET 11 SDK](../../DEVELOPMENT_zh-cn.md#安装-net-10-sdk)；
 仅安装 Runtime 无法执行构建命令。
 
 ```bash

@@ -93,6 +93,8 @@ public sealed partial class OpenAIChatAdapter
             {
                 ["id"] = Path.GetFileNameWithoutExtension(_options.StartupModelPath),
                 ["object"] = "model",
+                // OpenAI's Model object has it, and clients that decode strictly require it.
+                ["created"] = AnthropicMessagesAdapter.ModelCreated(_options.StartupModelPath).ToUnixTimeSeconds(),
                 ["owned_by"] = "local",
                 ["loras"] = _svc.ListLoras()
                     .Select(l =>
@@ -127,6 +129,30 @@ public sealed partial class OpenAIChatAdapter
             };
         }
         return Results.Json(new { @object = "list", data });
+    }
+
+    /// <summary><c>GET /v1/models/{model}</c>: the hosted model (by file name or id), or OpenAI's 404.</summary>
+    public IResult GetModel(string id)
+    {
+        if (string.IsNullOrWhiteSpace(_options.StartupModelPath)
+            || !HostedModelGuard.MatchesHostedFileRequest(id, _options.StartupModelPath, allowBareModelId: true))
+            return Results.Json(new
+            {
+                error = new
+                {
+                    message = $"The model '{id}' does not exist or is not hosted by this server.",
+                    type = "invalid_request_error",
+                    param = "model",
+                    code = "model_not_found",
+                },
+            }, statusCode: 404);
+        return Results.Json(new
+        {
+            id = Path.GetFileNameWithoutExtension(_options.StartupModelPath),
+            @object = "model",
+            created = AnthropicMessagesAdapter.ModelCreated(_options.StartupModelPath).ToUnixTimeSeconds(),
+            owned_by = "local",
+        });
     }
 
     public async Task ChatCompletionsAsync(HttpContext ctx)
@@ -170,7 +196,7 @@ public sealed partial class OpenAIChatAdapter
         }
         var samplingConfig = SamplingConfigParser.ParseOpenAI(body, _options.SamplingDefaults);
         // A spoken reply (modalities with "audio"): settled before anything else is prepared.
-        SpeechReplyRequest speech = SpeechReplyRequest.Parse(body, stream, out string speechError);
+        SpeechReplyRequest? speech = SpeechReplyRequest.Parse(body, stream, out string? speechError);
         speechError ??= speech?.Refusal(_svc.SpeechOutputModel, _svc.Architecture);
         if (speechError != null)
         {
@@ -246,7 +272,7 @@ public sealed partial class OpenAIChatAdapter
         // a structured reply (JSON) is not something to say.
         if (speech != null)
         {
-            string conflict = body.TryGetProperty("response_format", out var rf) && rf.ValueKind != JsonValueKind.Null ? "response_format"
+            string? conflict = body.TryGetProperty("response_format", out var rf) && rf.ValueKind != JsonValueKind.Null ? "response_format"
                 : null;
             if (conflict != null)
             {

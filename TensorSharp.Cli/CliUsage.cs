@@ -57,9 +57,8 @@ namespace TensorSharp.Cli
             ("Model and prompt input", new[]
             {
                 new OptionHelp("--model <path>",
-                    "GGUF model to load. Required for every mode except --list-gpus and --test-templates. " +
-                    "Quantized (e.g. Q8_0, Q4_K_M) and F16/BF16 GGUFs are supported; the architecture is read " +
-                    "from the file. Default: none.",
+                    "GGUF model or a local Qwen4 Hugging Face safetensors snapshot. " +
+                    "Required for every mode except --list-gpus and --test-templates. Default: none.",
                     "--model gemma-4-E4B-it-Q8_0.gguf"),
                 new OptionHelp("--input <file>",
                     "UTF-8 text file with the prompt. Default: a built-in demo prompt (\"What is 1+1?\"); when an " +
@@ -581,7 +580,7 @@ namespace TensorSharp.Cli
             {
                 new OptionHelp(TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName + " <a>",
                     "Activations of an NVFP4 model's prompt-row products: fp4 (the default, as llama.cpp: W4A4 on the FP4 " +
-                    "tensor cores of CC 12.x GPUs) or q8 (W4A8: 8-bit activations, as decode rows use; lower perplexity, " +
+                    "tensor cores of CC 12.x GPUs) or q8 (W4A8: 8-bit activations, the default decode precision, with lower perplexity and " +
                     "slower prompts). Takes effect on CC 12.x GPUs with --backend cuda and ggml_cuda; elsewhere prompt rows " +
                     "use 8-bit activations either way. Default: fp4.",
                     TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName + " q8"),
@@ -1094,7 +1093,7 @@ namespace TensorSharp.Cli
 
         public static void PrintUsage(TextWriter writer)
         {
-            writer.WriteLine("Usage: TensorSharp.Cli --model <path.gguf> [options]");
+            writer.WriteLine("Usage: TensorSharp.Cli --model <path> [options]");
             writer.WriteLine();
             writer.WriteLine("Runs local LLM inference from the terminal: single-shot generation, interactive chat,");
             writer.WriteLine("multimodal input (image/audio/video/PDF), JSONL batches, image generation and editing, and benchmarks.");

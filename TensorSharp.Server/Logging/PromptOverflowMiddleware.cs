@@ -45,9 +45,18 @@ public static class PromptOverflowMiddleware
         context.Response.Clear();
         context.Response.StatusCode = StatusCodes.Status400BadRequest;
 
-        // OpenAI SDKs parse {error:{message,type}}; the Ollama and Web UI
-        // clients expect a flat {error:"..."}. Shape by route prefix.
-        if (context.Request.Path.StartsWithSegments("/v1"))
+        // OpenAI SDKs parse {error:{message,type}}; Anthropic's parse
+        // {type:"error",error:{type,message}}; the Ollama and Web UI clients
+        // expect a flat {error:"..."}. Shape by route prefix.
+        if (context.Request.Path.StartsWithSegments("/v1/messages"))
+        {
+            await context.Response.WriteAsJsonAsync(new
+            {
+                type = "error",
+                error = new { type = "invalid_request_error", message },
+            }).ConfigureAwait(false);
+        }
+        else if (context.Request.Path.StartsWithSegments("/v1"))
         {
             await context.Response.WriteAsJsonAsync(new
             {

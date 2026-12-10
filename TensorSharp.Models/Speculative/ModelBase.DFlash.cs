@@ -223,6 +223,9 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual string DFlashDrafterRefusal => null;
 
+        /// <summary>Whether the target supports the trained mixer inputs of this causal DFlash2 companion.</summary>
+        private protected virtual bool AllowsCausalDFlash2(GgufFile draft) => false;
+
         /// <summary>True when a usable DFlash drafter is attached to this model.</summary>
         public bool HasDFlash => _hasDFlash;
 
@@ -280,7 +283,7 @@ namespace TensorSharp.Models
                 return;
             }
             using var draft = draftFile;
-            var cfg = DFlashConfig.FromGguf(draft);
+            var cfg = DFlashConfig.FromGguf(draft, AllowsCausalDFlash2(draft));
             // A full-attention drafter attends the trunk's context through its ring (at most FullAttentionWindowCap rows).
             cfg.ServeFullAttention(MaxContextLength);
             if (cfg.FullAttention)
@@ -813,15 +816,22 @@ namespace TensorSharp.Models
             if (_dflashFusedInjectFailed && DeclineDraftingAfterFailedInject(GgmlBasicOps.LastNativeError()))
                 return;
 
-            EnsureDFlashRingHostSynchronized();
-            using Tensor g = DFlashEncode(hRows, rowOffset, n);
-            DFlashInjectKv(g, n, startPos);
+            try
+            {
+                EnsureDFlashRingHostSynchronized();
+                using Tensor g = DFlashEncode(hRows, rowOffset, n);
+                DFlashInjectKv(g, n, startPos);
+            }
+            catch (InvalidOperationException e) when (DeclineDraftingAfterPerOpInjectAllocation(e.Message))
+            {
+                // Only the optional drafter's ring is incomplete. The target's prefill has already run.
+            }
         }
 
         /// <summary>
-        /// PASS A+B as the runtime's graph program (StandardDecoderModel.BlockDraft.cs): true when it wrote the
-        /// ring and its bookkeeping, false when the model does not run the drafter as graphs, in which case the
-        /// fused or per-op inject runs. Same arguments as <see cref="DFlashEncodeAndInject"/>.
+        /// PASS A+B as the runtime's graph program (StandardDecoderModel.BlockDraft.cs): true when it wrote the ring or
+        /// stopped drafting for this request. False lets the fused or per-op inject run.
+        /// Same arguments as <see cref="DFlashEncodeAndInject"/>.
         /// </summary>
         private protected virtual bool TryGraphDFlashInject(float[] hRows, int rowOffset, int n, int startPos) => false;
 
@@ -841,6 +851,17 @@ namespace TensorSharp.Models
         /// Elsewhere this returns false and the per-op inject runs.
         /// </summary>
         internal bool DeclineDraftingAfterFailedInject(string nativeError)
+            => DeclineDFlashDrafting("context inject", nativeError);
+
+        internal bool DeclineDraftingAfterPerOpInjectAllocation(string nativeError)
+            => _backend == BackendType.GgmlCuda
+                && nativeError.Contains("cudaMalloc failed: out of memory", StringComparison.Ordinal)
+                && DeclineDraftingAfterFailedInject(nativeError);
+
+        private protected void DeclineDraftingAfterGraphAllocation(string nativeError)
+            => DeclineDFlashDrafting("graph allocation", nativeError);
+
+        private bool DeclineDFlashDrafting(string operation, string nativeError)
         {
             if (_backend != BackendType.GgmlCuda && _backend != BackendType.GgmlVulkan)
                 return false;
@@ -848,7 +869,7 @@ namespace TensorSharp.Models
             if (!_dflashInjectDeclineWarned)
             {
                 _dflashInjectDeclineWarned = true;
-                Console.Error.WriteLine($"[dflash] the drafter's context inject failed on {_backend} ({nativeError}); " +
+                Console.Error.WriteLine($"[dflash] the drafter's {operation} failed on {_backend} ({nativeError}); " +
                     "this request decodes without drafts. Further failures are not reported.");
             }
             return true;
@@ -860,7 +881,7 @@ namespace TensorSharp.Models
         private bool _dflashInjectDeclineWarned;
         private bool _dflashModelDraftingDeclined;
 
-        /// <summary>The bound request stopped drafting after a failed inject (DFlashRing.DraftingDeclined; the
+        /// <summary>The bound request stopped drafting after a drafter failure (DFlashRing.DraftingDeclined; the
         /// model-level flag when no ring object is bound, cleared when a request releases its draft state).</summary>
         internal bool DFlashDraftingDeclined
         {
@@ -890,6 +911,7 @@ namespace TensorSharp.Models
             // the reference's ring[start_pos % win] = kv(main_x).
             long t0 = s_dflashTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             DFlashEncodeAndInject(hPrev, 0, 1, position - 1);
+            if (DFlashDraftingDeclined) return 0;
             long t1 = s_dflashTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
             // A plain DFlash block needs one extra row for the anchor (row 0 is the
@@ -1044,6 +1066,8 @@ namespace TensorSharp.Models
         private unsafe int DFlashDraftBlockCore(int anchorToken, int position, int b, int[] draftOut, float[] confOut)
         {
             FlushBoundDFlashRows();
+            if (DFlashDraftingDeclined)
+                return 0;
             int graph = TryGraphDFlashDraftBlock(anchorToken, position, b, draftOut, confOut);
             if (graph >= 0)
                 return graph;

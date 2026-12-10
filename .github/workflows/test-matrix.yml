@@ -30,7 +30,7 @@ name: Engine Comparison (TensorSharp vs llama.cpp)
 # Self-hosted runner required: [self-hosted, tensorsharp-cuda]
 #   - Linux + NVIDIA GPU with a CUDA 13 toolkit (nvcc) on PATH and an R580+
 #     driver (CUDA 12 is not supported; the build fails on an older nvcc)
-#   - .NET 10 SDK, cmake, git, python3 + pip on PATH
+#   - .NET 11 SDK, cmake, git, python3 + pip on PATH
 #   - ~40 GB free disk for llama.cpp builds + model files
 
 on:

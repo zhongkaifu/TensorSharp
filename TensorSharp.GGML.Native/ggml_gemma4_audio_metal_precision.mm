@@ -8,7 +8,7 @@
 #include "ggml-metal/ggml-metal-device.h"
 #include "ggml-metal/ggml-metal-ops.h"
 #import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+#include "tsg_metal_compile_options.h"
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <cstdlib>
 #include <chrono>
@@ -253,7 +253,7 @@ bool valid_owned_elementwise(const ggml_tensor * node) {
 void ensure_pipeline(state& cache, id<MTLDevice> device) {
     if (cache.pipeline != nil && cache.device == device) return;
     MTLCompileOptions * options = [MTLCompileOptions new];
-    options.fastMathEnabled = NO;
+    tsg_disable_legacy_metal_fast_math(options);
     NSError * error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:source]
         options:options error:&error];

@@ -254,7 +254,7 @@ def main():
     parser.add_argument("--self-test", action="store_true", help="Check the strict answer oracle without a server or model.")
     parser.add_argument("--model", help="Exact /v1/models ID; automatically selected only when there is one.")
     parser.add_argument("--dll", type=Path,
-                        default=Path(__file__).resolve().parents[2] / "examples/dotnet-local-chat/bin/Release/net10.0/TensorSharp.LocalChat.dll")
+                        default=Path(__file__).resolve().parents[2] / "examples/dotnet-local-chat/bin/Release/net11.0/TensorSharp.LocalChat.dll")
     parser.add_argument("--timeout-seconds", type=int, default=180)
     args = parser.parse_args()
     check_answer_oracle()

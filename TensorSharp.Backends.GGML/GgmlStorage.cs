@@ -35,6 +35,16 @@ namespace TensorSharp.GGML
             return zero;
         }
 
+        /// <summary>Clear all host bytes of an owned Linux CUDA mapping by discarding its pages.
+        /// The caller owns the whole storage and must invalidate any device-side copies separately.</summary>
+        public bool TryZeroHostPages()
+        {
+            if (!OperatingSystem.IsLinux() || Context.BackendType != GgmlBackendType.Cuda)
+                return false;
+            EnsureHostReadable();
+            return Context.MemoryPool.TryZeroAnonymousPages(buffer, ByteLength);
+        }
+
         public GgmlContext Context { get; }
 
         public int DeviceId => ((GgmlAllocator)Allocator).DeviceId;

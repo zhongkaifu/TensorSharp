@@ -98,6 +98,26 @@ public sealed class CausalMaskInputTests
         Assert.True(single.AsSpan().SequenceEqual(rows));
     }
 
+    [Fact]
+    public void BlockedVisibilityOpensOnlyCompletedBlocks()
+    {
+        const int width = 8, start = 5, count = 17, blockSize = 4;
+        var pattern = new CausalMaskInput(width, start, count, floor: 0, blockSize);
+        var half = new ushort[pattern.Values];
+        var single = new float[pattern.Values];
+        pattern.FillF16(half);
+        pattern.FillF32(single);
+        for (int row = 0; row < count; row++)
+            for (int block = 0; block < width; block++)
+            {
+                bool visible = block * blockSize + blockSize - 1 <= start + row;
+                int cell = row * width + block;
+                Assert.Equal(visible ? (ushort)0 : (ushort)0xFC00, half[cell]);
+                Assert.Equal(visible ? 0f : float.NegativeInfinity, single[cell]);
+            }
+        Assert.Equal((ushort)0xFC00, half[(count - 1) * width + 5]); // last row stops inside block five
+    }
+
     /// <summary>
     /// The analytic classification equals the interpreter's scan of the values (TensorGraphExecutor.Classify) in every field
     /// - pattern, floor, keys, trimmed pattern and trimmed floor - for every row count a reader may classify (all the
@@ -109,9 +129,10 @@ public sealed class CausalMaskInputTests
     {
         int cases = 0;
         var seen = new HashSet<(CausalMaskPattern, CausalMaskPattern)>();
+        foreach (int blockSize in new[] { 1, 2, 4, 5 })
         foreach ((int width, int start, int count, int floor) in Grid())
         {
-            var pattern = new CausalMaskInput(width, start, count, floor);
+            var pattern = new CausalMaskInput(width, start, count, floor, blockSize);
             var values = new float[pattern.Values];
             pattern.FillF32(values);
             foreach (int rows in new[] { count, count - 1, 1 }.Distinct().Where(r => r >= 1))
@@ -141,5 +162,6 @@ public sealed class CausalMaskInputTests
         Assert.Throws<ArgumentOutOfRangeException>(() => pattern.Classify(0, 256));
         Assert.Throws<ArgumentOutOfRangeException>(() => new CausalMaskInput(256, 10, 20, -1));
         Assert.Throws<ArgumentOutOfRangeException>(() => new CausalMaskInput(0, 0, 1, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CausalMaskInput(256, 10, 20, 0, 0));
     }
 }

@@ -27,9 +27,17 @@ public static class OpenAIEndpoints
         endpoints.MapPost("/v1/chat/completions",
             (HttpContext ctx, OpenAIChatAdapter adapter) => adapter.ChatCompletionsAsync(ctx));
         endpoints.MapPost("/v1/systemone", (HttpContext ctx) => JevAdapter.SystemOneAsync(ctx));
+        // One route for both APIs' model lists: a request from an Anthropic SDK (it sends
+        // anthropic-version) gets Anthropic's shape, every other client OpenAI's.
         endpoints.MapGet("/v1/models",
             (HttpContext ctx) => ctx.RequestServices.GetService<EmbeddingAdapter>()?.ListModels()
-                ?? ctx.RequestServices.GetRequiredService<OpenAIChatAdapter>().ListModels());
+                ?? (AnthropicMessagesAdapter.IsAnthropicRequest(ctx.Request)
+                    ? ctx.RequestServices.GetRequiredService<AnthropicMessagesAdapter>().ListModels()
+                    : ctx.RequestServices.GetRequiredService<OpenAIChatAdapter>().ListModels()));
+        endpoints.MapGet("/v1/models/{id}",
+            (HttpContext ctx, string id) => AnthropicMessagesAdapter.IsAnthropicRequest(ctx.Request)
+                ? ctx.RequestServices.GetRequiredService<AnthropicMessagesAdapter>().GetModel(id)
+                : ctx.RequestServices.GetRequiredService<OpenAIChatAdapter>().GetModel(id));
         endpoints.MapPost("/v1/embeddings",
             (HttpContext ctx) => EmbeddingHosting.InvokeAsync(ctx, static (adapter, context) => adapter.OpenAIAsync(context)));
         endpoints.MapPost("/v1/responses",

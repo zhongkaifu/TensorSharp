@@ -439,7 +439,7 @@ public class ContentContractTests
         var allow = new[] { new AllowEntry("Synthetic/D.cs", "rawText", "-token prompt", "test") };
         var used = new HashSet<AllowEntry>();
         Assert.Equal(4, FindViolations(calls, allow, used).Count);
-        Assert.True(used.Contains(allow[0]));
+        Assert.Contains(allow[0], used);
         Assert.Equal(5, FindViolations(calls, new[] { allow[0] with { File = "Synthetic/Other.cs" } }, used: null).Count);
     }
 

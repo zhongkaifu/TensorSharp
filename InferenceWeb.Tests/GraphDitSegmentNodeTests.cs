@@ -327,7 +327,7 @@ public sealed class GraphDitSegmentNodeTests(ITestOutputHelper output)
             h = GraphDitRegions.AdaLnModulate(g, x1, w2n, mn, table, segments, hidden, 3, 4, eps);
             int y = GraphDitRegions.GatedResidual(g, x1, Scale(h, -1.25f), -1, -1, mn, table, segments, hidden, 5);
             // A small output (one row) so the download does not dominate.
-            int one = g.Op(GraphOp.View, stackalloc[] { y }, stackalloc long[] { 2, hidden, 1, 1, 1, hidden * 4L, 0, 0, 0 });
+            int one = g.Op(GraphOp.View, [y], [2, hidden, 1, 1, 1, hidden * 4L, 0, 0, 0]);
             g.Output(g.Op(GraphOp.Cont, one), hidden);
             using IGraphPlan plan = GgmlGraphExecutor.For(backend).Compile(g.ToProgram(replayable: true, reorder: false));
             var clock = new System.Diagnostics.Stopwatch();

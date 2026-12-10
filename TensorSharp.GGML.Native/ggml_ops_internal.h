@@ -964,6 +964,10 @@ namespace tsg
         const float* gate_bias = nullptr;
         const float* up_bias = nullptr;
         const float* down_bias = nullptr;
+        // The SwiGLU projections' outer scales in original expert order, one vector per stack.
+        std::array<const float*, 3> expert_scales{};
+
+        bool has_expert_scales() const { return expert_scales[0] || expert_scales[1] || expert_scales[2]; }
 
         int activation = 0;          // tsg MoE activation enum (see moe_ffn_host_experts)
         // activation 3 only (relu(up)^2, the up projection in the gate slot): each route's scale of its up product,
@@ -981,6 +985,7 @@ namespace tsg
         int n_used = 0;
         int seq_len = 1;             // 1 for autoregressive decode, C for DiffusionGemma blocks
         bool independent_decode_rows = false; // preserve scalar expert arithmetic in a decode batch
+        bool q8_nvfp4_activations = false;
         int hidden = 0;
         int n_ff = 0;
 
@@ -1012,6 +1017,8 @@ namespace tsg
         struct MoeHotTier* hot_tier = nullptr;
         ggml_tensor* hot_slot = nullptr;
         ggml_tensor* hot_weight = nullptr;
+        ggml_tensor* hot_scales = nullptr; // F32 [1, slots, 3], outer scales in current slot order
+        std::array<ggml_tensor*, 3> hot_scale_views{};
         // Verify-width overlap (host_moe_build_hot_part with overlap_routes > 0):
         // up to hot_b window misses a row are read in the background while the
         // accelerator computes the routes it already holds, and computed after a
@@ -1321,9 +1328,13 @@ namespace tsg
         // activation 3 only: each route's scale of its up product before the
         // square, F32 [seq_len, n_used] as routing_weights; null for none.
         const float* route_up_scales = nullptr,
+        const std::array<const float*, 3>& expert_scales = {}, bool q8_nvfp4_activations = false,
         // activation 0 only: > 0 clamps the gate to (-inf, limit] and the up
         // product to [-limit, limit] first (HostMoeSegment::swiglu_limit).
         float swiglu_limit = 0.0f);
+
+    ggml_tensor* apply_moe_expert_scale(ggml_context* ctx, ggml_tensor* product,
+        ggml_tensor* scales, ggml_tensor* ids);
 
     // ------------------------------------------------------------------
     // Host page-locking for the streamed-expert path (see ggml_ops_host_pin.cu)
@@ -1885,6 +1896,7 @@ namespace tsg
 
     // Free the cached reuse gallocr (called from TSGgml_Shutdown / backend reset).
     void free_reuse_gallocr();
+    long long release_moe_stream_gallocr();
     // Free every thread's cached prefill-attention and paged-attention sessions
     // (defined in ggml_ops_norm_attn.cpp and ggml_ops_paged_attention.cpp; called
     // from TSGgml_ClearHostBufferCache and TSGgml_Shutdown so their CUDA buffers

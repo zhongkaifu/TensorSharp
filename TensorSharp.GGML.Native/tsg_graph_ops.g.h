@@ -11,7 +11,7 @@
 namespace tsg { namespace graph_schema {
 
 constexpr int kVersion = 1;
-constexpr const char* kHash = "e08b0ac8268e5d90";
+constexpr const char* kHash = "cd60ddb3e016d470";
 
 enum TsgGraphOp : int
 {
@@ -68,7 +68,7 @@ enum TsgGraphOp : int
     OP_SWIGLU = 51,
     OP_GEGLU = 52,
     OP_ROPE_MULTI = 53,             // srcs: x, positions, [freq_factors]; ip: n_dims, mode, n_ctx_orig, section_0, section_1, section_2, [section_3]; fp: freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow
-    OP_MOE_HOST = 54,               // srcs: x, ids, route_weights, gate, up, down, [extra_0], [extra_1], [extra_2], [next_router], [next_gate]; ip: [layer], [activation], [fused_gate_up], [route_up_scales], [expert_biases]; fp: [alpha], [limit]
+    OP_MOE_HOST = 54,               // srcs: x, ids, route_weights, gate, up, down, [extra_0], [extra_1], [extra_2], [next_router], [next_gate]; ip: [layer], [activation], [fused_gate_up], [route_up_scales], [expert_biases], [expert_scales]; fp: [alpha], [limit]
     OP_LIGHTNING_INDEXER = 55,      // srcs: q, keys, head_weights, mask
     OP_TOP_K_MASK = 56,             // srcs: mask, picks, [score], [cells], [extra]; ip: [has_score], [has_cells], [has_extra]
     OP_ALLREDUCE = 57,
@@ -80,11 +80,12 @@ enum TsgGraphOp : int
     OP_CUMSUM = 73,
     OP_SSM_SCAN = 74,               // srcs: s, x, dt, a, b, c, ids; ip: [states_kept]
     OP_SWIGLU_OAI = 75,             // srcs: gate, up; fp: [alpha], [limit]
-    OP_HC_COMB = 76,                // srcs: mixes, scale, base; ip: iters; fp: eps
-    OP_HC_PRE = 77,                 // srcs: x, weights
-    OP_HC_POST = 78,                // srcs: x, residual, post, [comb]
-    OP_QUANT_ROUND = 79,            // ip: mode
-    OP_POOL_MAX_1D = 80,            // srcs: x, [pins]; ip: block
+    OP_BYTE_LOOKUP = 76,            // srcs: packed, table; ip: width, rows
+    OP_HC_COMB = 77,                // srcs: mixes, scale, base; ip: iters; fp: eps
+    OP_HC_PRE = 78,                 // srcs: x, weights
+    OP_HC_POST = 79,                // srcs: x, residual, post, [comb]
+    OP_QUANT_ROUND = 80,            // ip: mode
+    OP_POOL_MAX_1D = 81,            // srcs: x, [pins]; ip: block
 };
 
 struct OpSignature
@@ -151,7 +152,7 @@ inline const OpSignature* signature(int op)
     case OP_SWIGLU: { static const OpSignature s{ "Swiglu", 1, 1, 0, 0, 0, 0 }; return &s; }
     case OP_GEGLU: { static const OpSignature s{ "Geglu", 1, 1, 0, 0, 0, 0 }; return &s; }
     case OP_ROPE_MULTI: { static const OpSignature s{ "RopeMulti", 2, 3, 6, 7, 6, 6 }; return &s; }
-    case OP_MOE_HOST: { static const OpSignature s{ "MoeHostExperts", 6, 11, 0, 5, 0, 2 }; return &s; }
+    case OP_MOE_HOST: { static const OpSignature s{ "MoeHostExperts", 6, 11, 0, 6, 0, 2 }; return &s; }
     case OP_LIGHTNING_INDEXER: { static const OpSignature s{ "LightningIndexer", 4, 4, 0, 0, 0, 0 }; return &s; }
     case OP_TOP_K_MASK: { static const OpSignature s{ "TopKMask", 2, 5, 0, 3, 0, 0 }; return &s; }
     case OP_ALLREDUCE: { static const OpSignature s{ "AllReduce", 1, 1, 0, 0, 0, 0 }; return &s; }
@@ -163,6 +164,7 @@ inline const OpSignature* signature(int op)
     case OP_CUMSUM: { static const OpSignature s{ "CumSum", 1, 1, 0, 0, 0, 0 }; return &s; }
     case OP_SSM_SCAN: { static const OpSignature s{ "SsmScan", 7, 7, 0, 1, 0, 0 }; return &s; }
     case OP_SWIGLU_OAI: { static const OpSignature s{ "SwigluOai", 2, 2, 0, 0, 0, 2 }; return &s; }
+    case OP_BYTE_LOOKUP: { static const OpSignature s{ "ByteLookup", 2, 2, 2, 2, 0, 0 }; return &s; }
     case OP_HC_COMB: { static const OpSignature s{ "HcComb", 3, 3, 1, 1, 1, 1 }; return &s; }
     case OP_HC_PRE: { static const OpSignature s{ "HcPre", 2, 2, 0, 0, 0, 0 }; return &s; }
     case OP_HC_POST: { static const OpSignature s{ "HcPost", 3, 4, 0, 0, 0, 0 }; return &s; }
@@ -413,6 +415,7 @@ constexpr int IP_ACTIVATION = 1; constexpr std::int64_t IP_ACTIVATION_DEFAULT = 
 constexpr int IP_FUSED_GATE_UP = 2; constexpr std::int64_t IP_FUSED_GATE_UP_DEFAULT = 0;
 constexpr int IP_ROUTE_UP_SCALES = 3; constexpr std::int64_t IP_ROUTE_UP_SCALES_DEFAULT = 0;
 constexpr int IP_EXPERT_BIASES = 4; constexpr std::int64_t IP_EXPERT_BIASES_DEFAULT = 0;
+constexpr int IP_EXPERT_SCALES = 5; constexpr std::int64_t IP_EXPERT_SCALES_DEFAULT = 0;
 constexpr int FP_ALPHA = 0; constexpr float FP_ALPHA_DEFAULT = 1.702f;
 constexpr int FP_LIMIT = 1; constexpr float FP_LIMIT_DEFAULT = 7.0f;
 }
@@ -471,6 +474,12 @@ constexpr int SRC_GATE = 0;
 constexpr int SRC_UP = 1;
 constexpr int FP_ALPHA = 0; constexpr float FP_ALPHA_DEFAULT = 1.702f;
 constexpr int FP_LIMIT = 1; constexpr float FP_LIMIT_DEFAULT = 7.0f;
+}
+namespace byte_lookup {
+constexpr int SRC_PACKED = 0;
+constexpr int SRC_TABLE = 1;
+constexpr int IP_WIDTH = 0;
+constexpr int IP_ROWS = 1;
 }
 namespace hc_comb {
 constexpr int SRC_MIXES = 0;

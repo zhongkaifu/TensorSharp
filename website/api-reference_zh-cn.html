@@ -38,7 +38,7 @@
   <table class="ref-table">
     <thead><tr><th>参数</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td><code>--model &lt;path&gt;</code></td><td>GGUF 模型文件路径（必需）。</td></tr>
+      <tr><td><code>--model &lt;path&gt;</code></td><td>模型检查点路径（必需）。分片 GGUF 指向第一片。受支持的 Qwen4 Safetensors 可指向本地快照目录、索引或索引内的分片。详见 <a href="models-text_zh-cn.html#qwen4-safetensors">Qwen4 用法</a>。</td></tr>
       <tr><td><code>--input &lt;path&gt;</code></td><td>包含用户提示词的文本文件。</td></tr>
       <tr><td><code>--input-jsonl &lt;path&gt;</code></td><td>含批量请求的 JSONL 文件（每行一个 JSON）。</td></tr>
       <tr><td><code>--multi-turn-jsonl &lt;path&gt;</code></td><td>带 KV 缓存复用的多轮对话模拟 JSONL。</td></tr>
@@ -125,7 +125,7 @@
   <table class="ref-table">
     <thead><tr><th>参数</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td><code>--model &lt;path&gt;</code></td><td>启动时要托管的 GGUF 文件（必需）；无模型进程不能通过 <code>/api/models/load</code> 选择 GGUF。</td></tr>
+      <tr><td><code>--model &lt;path&gt;</code></td><td>待托管的模型检查点（推理必需）。可传入 GGUF 文件，或受支持的 <a href="models-text_zh-cn.html#qwen4-safetensors">Qwen4 Safetensors 快照目录、索引或索引内的分片</a>。 未配置模型的进程不能通过 <code>/api/models/load</code> 选择本地检查点。</td></tr>
       <tr><td><code>--mmproj &lt;path|none&gt;</code></td><td>显式多模态投影器：mmproj GGUF，或者对 Gemma 4 家族（含 DiffusionGemma）而言，Hugging Face <code>.safetensors</code> 视觉塔分片。裸文件名在模型旁解析；<code>none</code> 可禁用。服务端不会自动检测。</td></tr>
       <tr><td><code>--chat-template-file &lt;path&gt;</code></td><td>用 Jinja 聊天模板替换 <code>--model</code> GGUF 的 <code>tokenizer.chat_template</code>（需要 <code>--model</code>；不能与 <code>--embeddings</code> 同用）。启动时解析；只作用于 <code>--model</code> 指定的文件，之后通过 <code>/api/models/load</code> 加载的模型保留自己的模板。见<a href="http-api_zh-cn.html#client-tool-loops">智能体客户端</a>。</td></tr>
       <tr><td><code>--embeddings</code> · <code>--embedding-threads &lt;N&gt;</code> · <code>--embedding-context-size &lt;N&gt;</code></td><td>托管 GGUF 嵌入编码器而不是聊天模型（<code>/v1/embeddings</code>、<code>/api/embed</code>）。需要 <code>--model</code>，不能与 <code>--mmproj</code> 同用，可在 <code>cpu</code>、<code>ggml_cpu</code>、<code>ggml_metal</code> 或 <code>ggml_cuda</code> 上运行；此模式下聊天、Jev、图像与视频路由都返回 400，显式指定本机没有的 <code>--backend</code> 时以退出码 2 结束。见<a href="embeddings_zh-cn.html">嵌入</a>。</td></tr>

@@ -127,7 +127,6 @@ namespace TensorSharp.Models.QwenImage21
             int RmsNorm(int x) => b.Op(GraphOp.RmsNorm, stackalloc[] { x }, default, stackalloc[] { eps });
             int Concat(int a, int c, int axis) => b.Op(GraphOp.Concat, stackalloc[] { a, c }, stackalloc long[] { axis });
             int Permute(int x, int a0, int a1, int a2, int a3) => b.Op(GraphOp.Permute, stackalloc[] { x }, stackalloc long[] { a0, a1, a2, a3 });
-            int Cast(int x, int format) => b.Op(GraphOp.Cast, stackalloc[] { x }, stackalloc long[] { format });
             // A [width, rows] F32 contiguous tensor's rows [start, start + length).
             int Slice(int x, long width, long start, long length) => View2(x, width, length, width * 4, start * width * 4);
 
@@ -493,22 +492,22 @@ namespace TensorSharp.Models.QwenImage21
                 QwenImage21Segment g = segments[i];
                 long nq = g.Length, nk = g.End;
                 int qs = b.Op(GraphOp.View, stackalloc[] { qp },
-                    stackalloc long[] { 3, hd, nq, heads, 1, qNb1, qNb2, heads * qNb2, (g.Start - qBase) * qNb1 });
-                int ks = b.Op(GraphOp.View, stackalloc[] { kp }, stackalloc long[] { 3, hd, nk, heads, 1, kNb1, kNb2, heads * kNb2, 0 });
-                int vs = b.Op(GraphOp.View, stackalloc[] { vp }, stackalloc long[] { 3, hd, nk, heads, 1, kNb1, kNb2, heads * kNb2, 0 });
+                    [3, hd, nq, heads, 1, qNb1, qNb2, heads * qNb2, (g.Start - qBase) * qNb1]);
+                int ks = b.Op(GraphOp.View, [kp], [3, hd, nk, heads, 1, kNb1, kNb2, heads * kNb2, 0]);
+                int vs = b.Op(GraphOp.View, [vp], [3, hd, nk, heads, 1, kNb1, kNb2, heads * kNb2, 0]);
                 int mask = masks[i];
                 long pad = !sharedHalf && mask >= 0 ? MaskKeys(g) - nk : 0;
-                int kPart = sharedHalf ? b.Op(GraphOp.View, stackalloc[] { kFlash }, stackalloc long[] { 3, hd, nk, heads, 1, fNb1, fNb2, heads * fNb2, 0 }) : ks;
-                int vPart = sharedHalf ? b.Op(GraphOp.View, stackalloc[] { vFlash }, stackalloc long[] { 3, hd, nk, heads, 1, fNb1, fNb2, heads * fNb2, 0 }) : vs;
-                int kPad = pad > 0 ? b.Op(GraphOp.Pad, stackalloc[] { kPart }, stackalloc long[] { 0, pad, 0, 0 }) : kPart;
-                int vPad = pad > 0 ? b.Op(GraphOp.Pad, stackalloc[] { vPart }, stackalloc long[] { 0, pad, 0, 0 }) : vPart;
+                int kPart = sharedHalf ? b.Op(GraphOp.View, [kFlash], [3, hd, nk, heads, 1, fNb1, fNb2, heads * fNb2, 0]) : ks;
+                int vPart = sharedHalf ? b.Op(GraphOp.View, [vFlash], [3, hd, nk, heads, 1, fNb1, fNb2, heads * fNb2, 0]) : vs;
+                int kPad = pad > 0 ? b.Op(GraphOp.Pad, [kPart], [0, pad, 0, 0]) : kPart;
+                int vPad = pad > 0 ? b.Op(GraphOp.Pad, [vPart], [0, pad, 0, 0]) : vPart;
                 if (_style == Style.Metal)
                 {
                     // CAST accepts the strided segment and produces contiguous F16.
                     if (kType == GraphFormat.F32)
                     {
-                        kPad = b.Op(GraphOp.Cast, stackalloc[] { kPad }, stackalloc long[] { GraphFormat.F16 });
-                        vPad = b.Op(GraphOp.Cast, stackalloc[] { vPad }, stackalloc long[] { GraphFormat.F16 });
+                        kPad = b.Op(GraphOp.Cast, [kPad], [GraphFormat.F16]);
+                        vPad = b.Op(GraphOp.Cast, [vPad], [GraphFormat.F16]);
                     }
                 }
                 else if (!sharedHalf && pad == 0 && !(qBase != 0 && nk == totalRows))
@@ -524,11 +523,11 @@ namespace TensorSharp.Models.QwenImage21
                 if (FlashSupported(hd, nq, nk + pad, heads, kvFormat, mask >= 0 ? MaskKeys(g) : 0, mask >= 0 ? MaskQueries(g) : 0))
                 {
                     ReadOnlySpan<int> srcs = mask >= 0 ? stackalloc[] { qs, kPad, vPad, mask } : stackalloc[] { qs, kPad, vPad };
-                    int fa = b.Op(GraphOp.FlashAttnExt, srcs, stackalloc long[] { PrecisionF32 }, stackalloc[] { scale, 0f, 0f });
-                    @out = b.Op(GraphOp.Reshape, stackalloc[] { fa }, stackalloc long[] { width, nq });
+                    int fa = b.Op(GraphOp.FlashAttnExt, srcs, [PrecisionF32], [scale, 0f, 0f]);
+                    @out = b.Op(GraphOp.Reshape, [fa], [width, nq]);
                 }
                 else @out = ExplicitAttention(b, qs, ks, vs, g.IsImage ? -1 : mask, MaskKeys(g), nq, nk, scale, width);
-                joined = joined < 0 ? @out : b.Op(GraphOp.Concat, stackalloc[] { joined, @out }, stackalloc long[] { 1 });
+                joined = joined < 0 ? @out : b.Op(GraphOp.Concat, [joined, @out], [1]);
             }
             return joined;
         }

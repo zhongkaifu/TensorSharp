@@ -50,7 +50,7 @@ namespace TensorSharp.Server.Hosting
             string uploadDirectory,
             string logDirectory,
             bool fileLoggingEnabled,
-            SamplingDefaults samplingDefaults,
+            SamplingDefaults? samplingDefaults,
             string listenUrls = DefaultListenUrls,
             long uploadMaxFileBytes = UploadStoragePolicy.DefaultMaxFileBytes,
             long uploadQuotaBytes = 0,
@@ -183,7 +183,7 @@ namespace TensorSharp.Server.Hosting
         /// </summary>
         /// <param name="modelPath">Absolute path of the model to host, or null for none.</param>
         /// <param name="mmProjPath">Absolute path of its projector, or null for none.</param>
-        public void RepointHostedModel(string modelPath, string mmProjPath)
+        public void RepointHostedModel(string? modelPath, string? mmProjPath)
         {
             StartupModelPath = modelPath;
             StartupMmProjPath = mmProjPath;

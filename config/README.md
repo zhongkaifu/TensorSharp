@@ -126,7 +126,7 @@ lets one shared config name each application's own deployed native assets.
 
 ### Where the models go (and why no config here has a drive letter)
 
-Every config in this folder resolves its model root the same way:
+Downloadable model presets generally resolve their model root this way:
 
 ```json
 "modelRoot": "${TENSORSHARP_MODELS:-../models}"
@@ -185,6 +185,49 @@ downloads succeed. The preview/preflight remains free of environment mutations.
 Names cannot be empty, contain `=` or control characters; values cannot contain
 NUL. A map does not download files and never becomes an `--environment` argument.
 Normal command-line option precedence is unchanged.
+
+### Qwen4 GGUF single-stream decode on CUDA
+
+For greedy text decoding on a single SM120 GPU, layer the [ordinary decode settings](local/qwen4-35b-a3b-cuda-plain-decode.json)
+and then the [C1 settings](local/qwen4-35b-a3b-cuda-plain-c1.json) over the
+[Qwen4 GGUF CUDA preset](qwen4-35b-a3b-cuda.json). The last layer enables the
+fused shared-expert gate, stable QSA selection and exact Q6_K output screening.
+Screening uses about 217 MiB of additional GPU weight memory.
+See the [launch command and measured cases](../docs/models/qwen4.md#single-stream-gguf-cuda-decode).
+
+### Qwen4 ModelOpt NVFP4 on Blackwell
+
+Use [qwen4-35b-a3b-blackwell-nvfp4.json](local/qwen4-35b-a3b-blackwell-nvfp4.json)
+with a local RadixArk Qwen4-35B-A3B-NVFP4 snapshot and one NVIDIA Blackwell GPU
+on Linux. The preset uses `ggml_cuda`, F16 KV and the short-concurrency CUDA
+settings. The KV cache starts at 2,048 tokens per sequence and grows on demand.
+The preset reads an existing snapshot. From the repository root:
+
+```bash
+TENSORSHARP_QWEN4_SNAPSHOT=/path/to/qwen4-nvfp4 \
+  TensorSharp.Server.Host --config config/local/qwen4-35b-a3b-blackwell-nvfp4.json
+````
+
+If the variable is unset, the host looks for `models/qwen4-nvfp4` relative
+to its working directory. Use `--model` to select a different local snapshot.
+The environment and command-line precedence above still applies. Q8_0 recurrent
+projections can change generated tokens. Set `TS_Q4E_CUDA_Q8_RECURRENT=0` to
+keep those projections at BF16. For the derived-weight cache and optional GGUF
+projector, see the [Qwen4 model card](../docs/models/qwen4.md#hugging-face-safetensors).
+
+When comparing engines with client-controlled sampling, add `--sampling-precedence request`.
+The serving preset otherwise pins its sampling values even when the request provides them.
+
+For a single stream with prompts up to 256K tokens, load the
+[long-context settings](local/qwen4-35b-a3b-blackwell-long-context.json) after
+the checkpoint preset by passing a second `--config`. This Blackwell preset
+targets GPUs with 32 GB or more and uses a 262,400-token context, 4,096-token
+prefill chunks, fused GDN prompt convolution and Q/K normalization, paired CUDA
+sparse prefill with exact fused TopK selection, and indexed decode. Wide
+projections can share their BF16 activation conversion. The F16 KV cache starts
+at 2,048 tokens and grows with the request.
+When BF16 QSA scoring is requested, this preset also enables asynchronous key
+tile staging on eligible RTX Blackwell devices.
 
 The map can also turn on [OpenTelemetry export](../USAGE.md#telemetry-opentelemetry) for
 either host. An `OTEL_EXPORTER_OTLP_ENDPOINT` already in the process environment still wins;
@@ -309,6 +352,8 @@ TensorSharp.Server.Host --config config/gemma-4-26b-a4b.json
 | [`qwen3.8-flash-next-ud-q2_k_xl.json`](qwen3.8-flash-next-ud-q2_k_xl.json) | Qwen3.8 Flash Next (UD-Q2_K_XL, three shards) + vision + shared MTP head | The previous `ggml_metal` preset, for the UD-Q2_K_XL files |
 | [`qwen3.8-27b-metal-dflash2.json`](qwen3.8-27b-metal-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on Apple Silicon (`ggml_metal`), speculative decoding: 34.5 tok/s long-generation decode (21 plain), 49.7 after a 4K-token prompt, 39-52 on code and lists on an M5 Pro |
 | [`qwen3.8-27b-cuda-dflash2.json`](qwen3.8-27b-cuda-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on NVIDIA (`ggml_cuda`), speculative decoding: 155-178 tok/s long-generation decode (89-96 plain), 168-192 for four requests at once on an RTX 5090 |
+| [`qwen4-35b-a3b.json`](qwen4-35b-a3b.json) | Qwen4-35B-A3B (UD-Q4_K_XL, two shards) + vision + DFlash2 Q8_0 | Multimodal MoE LLM on Apple Silicon (`ggml_metal`) for a 48 GB Mac. Plain decode measured 54-56 tok/s after a 512-token prompt, with 2.4-2.5 s TTFT at 4K on an M5 Pro. The 11.5 GB n-gram table (shard 2) is read from the SSD on demand |
+| [`qwen4-35b-a3b-cuda.json`](qwen4-35b-a3b-cuda.json) | Qwen4-35B-A3B (UD-IQ4_XS, two shards) + vision | Multimodal MoE LLM on NVIDIA (`ggml_cuda`). Plain decode on one RTX A5000 (24 GB) measured 104 tok/s after a 512-token prompt and 465 tok/s for 16 streams. Add [`local/qwen4-35b-a3b-cuda-dflash2.json`](local/qwen4-35b-a3b-cuda-dflash2.json) as a second config for concurrent DFlash2 text generation |
 | [`gemma-4-e4b.json`](gemma-4-e4b.json) | Gemma-4 E4B **uncensored** (TrevorJS's community build, Q8_0) + stock unsloth vision projector + AtomicChat MTP draft | Multimodal LLM |
 | [`gemma-4-12b.json`](gemma-4-12b.json) | Gemma-4 12B (QAT) + vision + MTP draft | Multimodal LLM |
 | [`gemma-4-26b-a4b.json`](gemma-4-26b-a4b.json) | Gemma-4 26B-A4B (MoE) + vision + MTP draft | Multimodal MoE LLM |
@@ -338,7 +383,7 @@ Notes:
   requests prefilling from position zero; retained-prefix and concurrent
   requests decode plainly. See the [model guide](../docs/models/qwen38-flash-next.md)
   for supported execution paths and measured limits.
-- **Speculative decoding** is lossless and works on **both** hosts — a key here
+- **Speculative decoding** verifies drafts with the target on **both** hosts. A key here
   becomes the matching flag, and `TensorSharp.Cli` honours every one of them.
   There is one spelling per option: `"spec"`, `"spec-type"`, `"spec-draft"`,
   `"spec-pmin"` and `"draft-model"` (the old `"mtp-*"` / `"spec-draft-model"`
@@ -352,8 +397,7 @@ Notes:
   diffusion, image, video and embedding configs do not decode token by token at all.
 - **The three `gemma-4-*.json` files speculate by default, on both hosts.**
   Naming their MTP `"draft-model"` turns speculation on, with no `"spec"` key
-  beside it. Pass `--no-spec` (or add `"no-spec": true`) to decode without it;
-  the draft file is still fetched.
+  beside it. Pass `--no-spec` or set `"no-spec": true` in a later config to skip the configured draft.
 - **Qwen-Image-2.1** ([`qwen-image-2.1.json`](qwen-image-2.1.json)): `--prompt "…"
   --output out.png` generates an image, and adding `--image in.png` edits it instead.
   Add `--mask selection.png` to edit the selected region of the first image while
@@ -656,6 +700,7 @@ TensorSharp.Server.Host --config config/agent-qwen3.8-27b.json
 |------|-------|----------------------|
 | [`agent-qwen3.8-27b.json`](agent-qwen3.8-27b.json) | Qwen3.8-27B (UD-Q4_K_XL, 16.4 GB) | Off — the embedded NextN head measured only ~1.04× |
 | [`agent-qwen3.6-35b-a3b.json`](agent-qwen3.6-35b-a3b.json) | Qwen3.6-35B-A3B MoE (UD-IQ2_XXS, 11 GB) | Off — MTP measured **2× slower** on this MoE |
+| [`agent-qwen4-35b-a3b.json`](agent-qwen4-35b-a3b.json) | Qwen4-35B-A3B MoE (UD-Q4_K_XL, 36.2 GB in two shards, for a 48 GB Mac) | Optional DFlash2 Q8_0 download, shared with the service presets. The runtime uses up to four proposals with a 0.35 cumulative confidence gate. Pass `--no-spec` to skip the configured draft |
 | [`agent-gemma-4-12b.json`](agent-gemma-4-12b.json) | Gemma-4 12B (QAT UD-Q4_K_XL, 6.3 GB) | **On** — MTP draft head, auto window 7 |
 | [`agent-gemma-4-26b-a4b.json`](agent-gemma-4-26b-a4b.json) | Gemma-4 26B-A4B MoE (QAT UD-Q4_K_XL, 13.3 GB) | Off — no Metal MoE measurement exists yet |
 

@@ -352,7 +352,7 @@ public sealed class MiniMaxH3ImageLoraDenoiserTests(ITestOutputHelper output) : 
         using var set = MiniMaxH3ImageLoraSet.Load(LoraCliFlags.Resolve(specs), denoiser.Config, backend);
         Steps(family, denoiser, set.AdapterSet, wide: false);
         Assert.Equal(1, denoiser.Compiles);
-        Assert.Equal(set.FactorBytes > 0, true);
+        Assert.True(set.FactorBytes > 0);
         using var managedSet = MiniMaxH3ImageLoraSet.Load(LoraCliFlags.Resolve(specs), denoiser.Config, BackendType.Cpu);
         Assert.Contains("is packed for Cpu", Assert.Throws<ArgumentException>(() => Steps(family, denoiser, managedSet.AdapterSet, wide: false)).Message);
         var foreign = new AdapterSet(new[] { new DiffusionAdapter { Name = "other", Payload = new object() } });

@@ -96,7 +96,7 @@ fi
 
 case "${TARGET}" in
     sim)
-        APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/Debug/net10.0-ios/iossimulator-arm64/TensorAgent.Maui.app"
+        APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/Debug/net11.0-ios/iossimulator-arm64/TensorAgent.Maui.app"
         [[ -d "${APP}" ]] || fail "no Debug simulator bundle at ${APP}; run build-sim.sh"
         SIM_NAME="${SIM_NAME:-iPhone 17 Pro}"
         if [[ -z "${SIM_UDID:-}" ]]; then
@@ -135,7 +135,7 @@ case "${TARGET}" in
         read_trace() { cat "$(trace_file)" 2>/dev/null || true; }
         ;;
     device)
-        APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/Debug/net10.0-ios/ios-arm64/TensorAgent.Maui.app"
+        APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/Debug/net11.0-ios/ios-arm64/TensorAgent.Maui.app"
         [[ -d "${APP}" ]] || fail "no Debug device bundle at ${APP}; run CONFIGURATION=Debug build-device.sh"
         if [[ -z "${DEVICE_ID:-}" ]]; then
             # Apple's supported scripting interface is the JSON output; the table's

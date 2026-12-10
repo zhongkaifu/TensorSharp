@@ -152,6 +152,15 @@ internal sealed class Qwen35MoeSyntheticModelBuilder
     /// the default IQ3_S / IQ4_XS / Q8_0 mix quantizes activations and so amplifies tiny
     /// upstream differences into ~1e-2 output differences).</summary>
     public GgmlType? UniformWeightType { get; init; }
+    public GgmlType? ExpertWeightType { get; init; }
+
+    /// <summary>NVFP4-style per-expert outer scales (ModelOpt's weight_scale_2, llama.cpp's "&lt;stack&gt;.scale" vector of
+    /// one F32 an expert) for the expert stack named by its suffix ("ffn_gate_exps"), or null for none. Written as
+    /// sidecars, or with <see cref="FoldExpertScales"/> multiplied into the stacks' values instead (exact for powers of two).</summary>
+    public Func<string, int, float> ExpertScale { get; init; }
+
+    /// <summary>With <see cref="ExpertScale"/>: the scales are multiplied into the expert stacks and no sidecar is written.</summary>
+    public bool FoldExpertScales { get; init; }
 
     public string Write(string path)
     {
@@ -217,9 +226,9 @@ internal sealed class Qwen35MoeSyntheticModelBuilder
                 t.Add(Q8(p + "attn_output.weight", 0.04f, NumHeads * HeadDim, Hidden));
             }
             t.Add(Gen(p + "ffn_gate_inp.weight", 0.3f, Hidden, Experts));
-            t.Add(Typed(p + "ffn_gate_exps.weight", GgmlType.IQ3_S, 0.06f, Hidden, ExpertFf, Experts));
-            t.Add(Typed(p + "ffn_up_exps.weight", GgmlType.IQ3_S, 0.06f, Hidden, ExpertFf, Experts));
-            t.Add(Typed(p + "ffn_down_exps.weight", GgmlType.IQ4_XS, 0.06f, ExpertFf, Hidden, Experts));
+            t.AddRange(ScaledStack(p, "ffn_gate_exps", Expert(p + "ffn_gate_exps.weight", GgmlType.IQ3_S, Hidden, ExpertFf)));
+            t.AddRange(ScaledStack(p, "ffn_up_exps", Expert(p + "ffn_up_exps.weight", GgmlType.IQ3_S, Hidden, ExpertFf)));
+            t.AddRange(ScaledStack(p, "ffn_down_exps", Expert(p + "ffn_down_exps.weight", GgmlType.IQ4_XS, ExpertFf, Hidden)));
             t.Add(Gen(p + "ffn_gate_inp_shexp.weight", 0.3f, Hidden));
             t.Add(Q8(p + "ffn_gate_shexp.weight", 0.06f, Hidden, SharedFf));
             t.Add(Q8(p + "ffn_up_shexp.weight", 0.06f, Hidden, SharedFf));
@@ -230,6 +239,29 @@ internal sealed class Qwen35MoeSyntheticModelBuilder
     }
 
     private Tensor Q8(string name, float scale, params int[] dims) => Q8(Gen(name, scale, dims));
+
+    private Tensor Expert(string name, GgmlType fallbackType, int input, int output)
+        => ExpertWeightType is GgmlType type ? Blocks(name, type, 0.06f, input, output, Experts)
+            : Typed(name, fallbackType, 0.06f, input, output, Experts);
+
+    /// <summary>An expert stack with its <see cref="ExpertScale"/>: a sidecar vector beside it, or folded into its values
+    /// (needs float values: <see cref="UniformWeightType"/>).</summary>
+    private IEnumerable<Tensor> ScaledStack(string prefix, string stack, Tensor weights)
+    {
+        yield return weights;
+        if (ExpertScale == null) yield break;
+        var scales = new float[Experts];
+        for (int e = 0; e < Experts; e++) scales[e] = ExpertScale(stack, e);
+        if (FoldExpertScales)
+        {
+            if (weights.Data == null) throw new InvalidOperationException("folding expert scales needs float values (UniformWeightType)");
+            long perExpert = weights.Data.LongLength / Experts;
+            for (int e = 0; e < Experts; e++)
+                for (long i = 0; i < perExpert; i++) weights.Data[e * perExpert + i] *= scales[e];
+            yield break;
+        }
+        yield return new Tensor { Name = prefix + stack + ".scale", Dims = new[] { (ulong)Experts }, Data = scales };
+    }
 
     private Tensor Q8(Tensor x)
     {
@@ -406,9 +438,41 @@ internal sealed class Qwen35DenseSyntheticModelBuilder
             t.Add(W(Gen(p + "ffn_down.weight", 0.05f, Ff, Width)));
         }
         if (Prism) ApplyPrism(kv, t);
+        if (Transform != null)
+        {
+            if (Prism) throw new InvalidOperationException("Transform rewrites the checkpoint's weights, which a PRISM file stores rotated.");
+            foreach (Tensor x in t)
+            {
+                if (x.Data == null) continue;
+                float[] stored = x.Type switch
+                {
+                    GgmlType.F32 => x.Data,
+                    GgmlType.F16 => Array.ConvertAll(x.Data, v => (float)(Half)v),
+                    GgmlType.BF16 => Array.ConvertAll(x.Data, v =>
+                    {
+                        uint u = BitConverter.SingleToUInt32Bits(v);
+                        u += 0x7FFF + ((u >> 16) & 1);
+                        return BitConverter.UInt32BitsToSingle(u & 0xFFFF0000u);
+                    }),
+                    _ => null,
+                };
+                if (stored == null) continue;
+                float[] rewritten = Transform(x.Name, stored);
+                if (rewritten == null) continue;
+                x.Data = rewritten;
+                x.Type = GgmlType.F32;
+            }
+        }
         SyntheticGguf.Write(path, kv, t);
         return path;
     }
+
+    /// <summary>
+    /// Rewrite tensors before they are written (a LoRA test's merged-weights twin): called with each tensor's name and its
+    /// values as the file would store them (F16 and BF16 rounded), it returns the values to write, or null to keep them. A
+    /// rewritten tensor is stored as F32, so the twin holds exactly what it was given.
+    /// </summary>
+    public Func<string, float[], float[]> Transform { get; init; }
 
     /// <summary>A type for the Gated DeltaNet's beta/alpha projections that differs from
     /// <see cref="WeightType"/> (mixed-quant checkpoints mix the in-projection's types); null keeps

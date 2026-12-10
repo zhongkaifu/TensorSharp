@@ -199,11 +199,30 @@ namespace TensorSharp.Models.Graph
             return node;
         }
 
+        /// <summary>Bind prepacked rows in their original block format as a per-run input.</summary>
+        internal int InputQuantizedRows(byte[] values, int format, long width, long rows)
+        {
+            ArgumentNullException.ThrowIfNull(values);
+            if (values.LongLength != checked(NativeDequant.RowSize(format, width) * rows))
+                throw new ArgumentException("The packed input must contain exactly the declared rows.", nameof(values));
+            int node = Leaf(GraphLeafRole.Input, format, stackalloc long[] { width, rows }, IntPtr.Zero, 0);
+            RecordInput(node, Pin(values), values.LongLength, null, values);
+            return node;
+        }
+
         /// <summary>An F16 input [ne...] read from <paramref name="values"/> every run (a family's mask).</summary>
         public int InputF16(ushort[] values, params long[] ne)
         {
             int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, ne, IntPtr.Zero, 0);
             RecordInput(node, Pin(values), values.LongLength * sizeof(ushort), null, values);
+            return node;
+        }
+
+        /// <summary>An F16 input mask described by its causal pattern, with no host array.</summary>
+        internal int InputF16(CausalMaskInput mask)
+        {
+            int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { mask.Width, mask.Count }, IntPtr.Zero, 0);
+            RecordInput(node, IntPtr.Zero, mask.Values * sizeof(ushort), mask, null);
             return node;
         }
 
@@ -228,6 +247,35 @@ namespace TensorSharp.Models.Graph
             GCHandle handle = GCHandle.Alloc(values, GCHandleType.Pinned);
             _pins.Add(handle);
             return handle.AddrOfPinnedObject();
+        }
+
+        /// <summary>Emit depthwise causal convolution and SiLU. With <paramref name="normalizedHeads"/> the
+        /// leading 128-wide heads are L2 normalized and returned separately from the activated remainder.
+        /// The caller decides whether to commit the next history.</summary>
+        public (int Output, int NextHistory, int Normalized) PrefillCausalConvSilu(int rows, int history, int weights,
+            long channels, long count, long historyRows, int normalizedHeads = 0, float eps = 0)
+        {
+            const int headWidth = 128;
+            const int f = sizeof(float);
+            bool normalize = normalizedHeads > 0;
+            ReadOnlySpan<long> options = stackalloc long[] { normalizedHeads };
+            ReadOnlySpan<float> parameters = stackalloc float[] { eps };
+            BeginFused(GraphFusion.PrefillCausalConvSilu, stackalloc[] { rows, history, weights },
+                options[..(normalize ? 1 : 0)], parameters[..(normalize ? 1 : 0)]);
+            int input = Op(GraphOp.Concat, stackalloc[] { history, Transpose(rows) }, stackalloc long[] { 0 });
+            int output = Op(GraphOp.Silu, Op(GraphOp.SsmConv, input, weights));
+            int nextHistory = View2(input, historyRows, channels, (historyRows + count) * f, count * f);
+            int normalized = -1;
+            if (normalize)
+            {
+                normalized = L2Norm(View3(output, headWidth, normalizedHeads, count, headWidth * f, channels * f, 0),
+                    headWidth, eps);
+                long prefix = (long)normalizedHeads * headWidth;
+                output = Cont(View2(output, channels - prefix, count, channels * f, prefix * f));
+            }
+            ReadOnlySpan<int> results = stackalloc[] { output, nextHistory, normalized };
+            EndFused(results[..(normalize ? 3 : 2)]);
+            return (output, nextHistory, normalized);
         }
 
         // ---- layout

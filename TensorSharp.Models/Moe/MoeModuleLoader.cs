@@ -84,8 +84,8 @@ namespace TensorSharp.Models.Moe
                 var declared = declaredLayers.ToHashSet();
                 if (!inferred.SetEquals(declared))
                     throw new InvalidDataException(
-                        $"MoE module '{safetensorsPath}' target_layers metadata {JsonSerializer.Serialize(declaredLayers)} " +
-                        $"does not match inferred layers {JsonSerializer.Serialize(inferred.OrderBy(x => x))}.");
+                        $"MoE module '{safetensorsPath}' target_layers metadata {JsonSerializer.Serialize(declaredLayers, ModelJsonContext.Default.IReadOnlyListInt32)} " +
+                        $"does not match inferred layers {JsonSerializer.Serialize(inferred.OrderBy(x => x).ToArray(), ModelJsonContext.Default.Int32Array)}.");
             }
 
             int numExperts = declaredExperts;

@@ -75,7 +75,7 @@ public static class MauiProgram
         Console.WriteLine($"TensorAgent: media providers {MediaCodecs.Describe()}");
 #if DEBUG && (IOS || MACCATALYST)
         // Debug only, and the only place the Apple media provider is ever executed: the repo's
-        // xunit suite is a net10.0 host that cannot load an iOS assembly, so ImageIO and
+        // xunit suite is a net11.0 host that cannot load an iOS assembly, so ImageIO and
         // AVFoundation are exercised here against files this device encodes itself, and
         // scripts/verify-sim.sh fails the simulator run if any check reports false. Costs a
         // fraction of a second at launch and nothing at all in a Release build.

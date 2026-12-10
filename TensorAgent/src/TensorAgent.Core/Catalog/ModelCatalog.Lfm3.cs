@@ -41,6 +41,7 @@ public static partial class ModelCatalog
         // A reasoning model: its traces need room (see qwen3.5-9b-iq4xs), and at 12 KiB a
         // token the window is cheap. Desktop window 32,768.
         ContextLength = 32768,
+        DeclaredContextLength = 262_144,
         KvBytesPerToken = Lfm3KvBytesPerToken,
         KvCacheDtype = "f16",
         // The model card's general-purpose preset (also the GGUF's general.sampling):
@@ -81,6 +82,7 @@ public static partial class ModelCatalog
         // A video costs up to 12,288 tokens (two frames per pair, frames at 2 fps), an
         // image up to 2,048. Desktop window 32,768.
         ContextLength = 32768,
+        DeclaredContextLength = 128_000,
         KvBytesPerToken = Lfm3KvBytesPerToken,
         KvCacheDtype = "f16",
         // The LFM3 card's general preset, as for the text entry (config/lfm3-omni-2b.json says why):

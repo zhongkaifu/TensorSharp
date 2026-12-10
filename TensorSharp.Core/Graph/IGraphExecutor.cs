@@ -48,6 +48,8 @@ namespace TensorSharp.Graph
         public bool ConcurrencyReorder { get; init; }
         /// <summary>The bucket a decode step's padded attention window grows by (a window's programs replay).</summary>
         public int DecodeWindowRows { get; init; } = 256;
+        /// <summary>Consecutive runs of a verify plan needed to warm its native capture, when prewarming is requested.</summary>
+        public int VerifyCaptureWarmupPasses { get; init; } = 1;
         /// <summary>Prompt chunks write K/V by row index (no copy into a strided cache view).</summary>
         public bool IndexedCacheWrites { get; init; }
         /// <summary>A prompt chunk that attends its own fresh K/V rows takes them as the permuted views of its projections: it
@@ -84,24 +86,62 @@ namespace TensorSharp.Graph
         /// the host by syncs; false where the device reads the host bytes themselves (Metal's shared buffers, the
         /// CPU), so a host copy of them moves nothing across.</summary>
         public bool SeparateDeviceCopies { get; init; }
+        /// <summary><see cref="GraphOp.ByteLookup"/> expands packed bytes on the device in an ordinary single-device graph.</summary>
+        public bool DeviceByteLookup { get; init; }
+        /// <summary>Supports an IQ4_NL input leaf consumed by GetRows with FP32 output and a width divisible by 256.</summary>
+        public bool DeviceIq4NlLookup { get; init; }
         /// <summary>A program may end in each row's greedy token (a top-1 over the logits, a tie to the lower id), read
         /// back as its F32 value: a greedy verify then reads an id a row instead of the vocabulary's logits. The head is
         /// <see cref="GraphOp.TopK"/> with Ip { 1, 1 } (k 1, greedy) read through a <see cref="GraphOp.Cont"/> as one float a
         /// row; an executor lowers it to whatever gives exactly those ids (GGML: each row's top candidates on the device,
         /// the lowest id of the largest taken on the host, a row whose candidates all tie read in full).</summary>
         public bool GreedyIdOutputs { get; init; }
+        /// <summary>The draft chain can read its top candidates and their logits without a host scan of the full vocabulary.</summary>
+        public bool DeviceDraftTopK { get; init; }
         /// <summary>A greedy head (<see cref="GreedyIdOutputs"/>) may take a second source, an F32 [vocab] mask of -0 (kept) and
         /// -inf (suppressed) added to every row before the pick: the ids are then the host argmax over the logits with the
         /// suppressed tokens' set to -inf, as TokenSampler sets them.</summary>
         public bool GreedyIdSuppression { get; init; }
         /// <summary>An F16 causal mask input may arrive as its pattern (a <see cref="CausalMaskInput"/> as the input's handle,
         /// no host bytes): the executor classifies it from the pattern and makes its values only for an op that reads them.
+        /// The pattern can describe token keys or keys over completed token blocks.
         /// The shared runtime gives prompt chunks' masks so (more rows than a verify window: never replayed, advanced or
         /// recorded); decode rows and verify windows keep their host values, which their advances move on.</summary>
         public bool StructuralCausalMasks { get; init; }
         /// <summary>Serves <see cref="GraphFusion.InklingAttention"/> regions (a relative-bias attention whose keys are
         /// found from the positions: no mask, no distance index) as one kernel.</summary>
         public bool RelativeBiasAttention { get; init; }
+        /// <summary>Serves <see cref="GraphFusion.DeltaNetDecodeConvs"/> and <see cref="GraphFusion.DeltaNetDecodeScans"/>
+        /// regions (a gated delta-net layer's decode step over several sequences, each on its own window and state) as one
+        /// dispatch each. A family emits them only where this holds: as ops they cost more than its per-sequence form.</summary>
+        public bool BatchedDeltaNetDecode { get; init; }
+        /// <summary>Runs <see cref="GraphFusion.DeltaNetPrefillScans"/> over ragged FP32 GDN states.</summary>
+        public bool BatchedDeltaNetPrefill { get; init; }
+        /// <summary>Prefill scans can return all score rows for a single contiguous gated normalization.</summary>
+        public bool FlatDeltaNetPrefill { get; init; }
+        /// <summary>One-shot prompt graphs can run <see cref="GraphFusion.PrefillCausalConvSilu"/>
+        /// directly on the activation rows and the preceding history.</summary>
+        public bool PrefillCausalConvSilu { get; init; }
+
+        /// <summary>Fuse a leading group of 128-wide L2 norms into one-shot causal convolution.</summary>
+        public bool PrefillCausalConvL2Norm { get; init; }
+
+        /// <summary>Read a recurrent prompt's four Q8_0 projections from one packed product.</summary>
+        public bool PackedDeltaNetPrefillProjection { get; init; }
+        /// <summary>Read every sequence's recurrent projections from one packed product over a prompt batch.</summary>
+        public bool PackedRaggedDeltaNetPrefillProjection { get; init; }
+        /// <summary>One-shot QSA prefill can pass its selected cell list directly to the attention kernel.</summary>
+        public bool SparsePrefillSelectedCells { get; init; }
+        /// <summary>The prefill indexer can read a strided view of complete F16 key pools in cache order.</summary>
+        public bool StridedPrefillIndexKeys { get; init; }
+        /// <summary>A QSA verify can score F16 pooled keys in place with a strided view of the index cache.</summary>
+        public bool StridedVerifyIndexKeys { get; init; }
+        /// <summary>A one-row QSA decode can give its selected cache rows to indexed flash attention.</summary>
+        public bool SparseDecodeSelectedCells { get; init; }
+        /// <summary>Runs <see cref="GraphFusion.PrefillRowJoin"/> as a single dispatch.</summary>
+        public bool PrefillRowJoin { get; init; }
+        /// <summary>One-shot prompt graphs can return exact greedy IDs for their final rows.</summary>
+        public bool GreedyPromptIds { get; init; }
     }
 
     /// <summary>A stable identity for a storage object, for program signatures of executors that bind
@@ -164,6 +204,10 @@ namespace TensorSharp.Graph
         /// loads lazily) is loaded before a request's step runs it. False where the executor does nothing.</summary>
         bool WarmProducts(IGraphWeight weight, IReadOnlyList<int> rows) => false;
 
+        /// <summary>Minimum retained state-leaf size for a draft chain with an exact device embedding lookup.
+        /// Zero when the executor cannot retain the chain between plans or match the host lookup.</summary>
+        int DraftChainStateMinimumBytes(int embeddingFormat, long embeddingWidth) => 0;
+
         /// <summary>Whether decode rows and short chunks over a K/V cache of <paramref name="kvFormat"/> with
         /// <paramref name="headDim"/>-wide heads may attend their slot's whole capacity as their padded window: the executor's
         /// kernels then compute, from the rows' written length (read on the device when the step is recorded), what the window
@@ -175,7 +219,27 @@ namespace TensorSharp.Graph
         /// the host traces and builds the next step while the device runs this one (a prompt's steps of one sequence, as
         /// llama.cpp's scheduler overlaps a prompt's ubatches): the work is waited for before anything reads, releases or
         /// rewrites what it touches, and when the scope ends. Null where every run completes before it returns.</summary>
-        IDisposable OverlapSteps() => null;
+        IDisposable? OverlapSteps() => null;
+
+        /// <summary>Whether to overlap a shared expert's unscaled BF16 SwiGLU with its routed experts during decode.
+        /// A model can qualify for the backend's legacy opt-in.</summary>
+        bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible) => false;
+
+        /// <summary>Whether the executor overlaps an unscaled shared expert of the given weight format.</summary>
+        bool TakesSharedExpertDecodeOverlap(int rows, long hidden, long feedForward, bool legacyEligible, int weightFormat)
+            => weightFormat == GraphFormat.BF16 && TakesSharedExpertDecodeOverlap(rows, hidden, feedForward, legacyEligible);
+
+        /// <summary>Expands selected embedding rows from their stored format to F32 inside a prompt graph.</summary>
+        bool TakesPackedPromptEmbedding(int format, long width) => false;
+
+        /// <summary>Whether the executor takes a hyper-connection read over one decode row per sequence.</summary>
+        bool TakesDecodeHyperConnectionRead(int rows, int hidden, int streams, int lowRank) => false;
+
+        /// <summary>Whether a decode hyper-connection scatter prepares normalization and injection for its next read.</summary>
+        bool TakesDecodeHyperConnectionScatter(int rows, int hidden, int streams) => false;
+
+        /// <summary>Whether a prompt hyper-connection scatter can prepare its next F32 grouped normalization.</summary>
+        bool TakesPrefillHyperConnectionNorm(int rows, int hidden, int streams) => false;
 
         /// <summary>Whether a model's whole-forward graphs may hold their K/V caches in <paramref name="kvFormat"/> (a
         /// <see cref="GraphFormat"/>) with <paramref name="keyDim"/>-wide keys and <paramref name="valueDim"/>-wide values: F32 and
@@ -185,6 +249,13 @@ namespace TensorSharp.Graph
         bool TakesKvCacheFormat(int kvFormat, int keyDim, int valueDim)
             => kvFormat is GraphFormat.F32 or GraphFormat.F16
                || (kvFormat is GraphFormat.Q8_0 or GraphFormat.Q4_0 && Capabilities.QuantizedKvCache);
+
+        /// <summary>Batch a linear cache update for one row per sequence. The keys and values have their own
+        /// state and a write index per sequence.</summary>
+        bool TakesBatchedDecodeKvStores(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat) => false;
+
+        /// <summary>Batch plain masked flash attention for one query row per sequence, without an attention sink.</summary>
+        bool TakesBatchedDenseDecodeAttention(int sequences, int keyDim, int valueDim, int heads, int kvHeads, int kvFormat) => false;
 
         /// <summary>Host work to run while the device runs the next recorded step: after its launch, before anything waits for
         /// its outputs (a recorded step leaves the host idle for its whole run). False where the executor runs no recorded
@@ -196,13 +267,17 @@ namespace TensorSharp.Graph
         /// bits vary. Set around a draft step's runs, its recordings' included.</summary>
         bool Drafting { get => false; set { } }
 
+        /// <summary>A decode-shaped step forwards one token per live request. An executor may choose a whole-forward
+        /// replay if it can retain the program's exact state bindings.</summary>
+        bool BatchedTokenDecode { get => false; set { } }
+
         /// <summary>The sequences of the steps run now (0: not said). Set around a step's runs, its recordings' included: an
         /// executor whose row-invariant products cost more past a few rows keeps them for the rows of one sequence's window
         /// (several sequences' rows past them take its multi-row products, as they did before).</summary>
         int StepSequences { get => 0; set { } }
 
-        /// <summary>The run attributes in effect (<see cref="Drafting"/>, <see cref="StepSequences"/>) as one value.</summary>
-        GraphRunContext RunContext => new(Drafting, StepSequences);
+        /// <summary>The run attributes in effect as one value.</summary>
+        GraphRunContext RunContext => new(Drafting, StepSequences) { BatchedTokenDecode = BatchedTokenDecode };
 
         /// <summary>Runs the steps of the returned scope under <paramref name="context"/> and restores the context before it when
         /// the scope ends (D07: an explicit, immutable run context instead of each caller setting and restoring the
@@ -212,6 +287,7 @@ namespace TensorSharp.Graph
             GraphRunContext previous = RunContext;
             Drafting = context.Drafting;
             StepSequences = context.StepSequences;
+            BatchedTokenDecode = context.BatchedTokenDecode;
             return new GraphRunScope(this, previous);
         }
     }
@@ -219,7 +295,10 @@ namespace TensorSharp.Graph
     /// <summary>The attributes of the steps an executor runs now (D07): whether they are a drafter's
     /// (<see cref="IGraphExecutor.Drafting"/>) and how many sequences they carry (<see cref="IGraphExecutor.StepSequences"/>,
     /// 0: not said). Immutable; entered for a scope with <see cref="IGraphExecutor.EnterRun"/>.</summary>
-    public readonly record struct GraphRunContext(bool Drafting, int StepSequences);
+    public readonly record struct GraphRunContext(bool Drafting, int StepSequences)
+    {
+        public bool BatchedTokenDecode { get; init; }
+    }
 
     /// <summary>The scope of a <see cref="GraphRunContext"/> (<see cref="IGraphExecutor.EnterRun"/>): disposing it restores the
     /// context that was in effect before.</summary>
@@ -239,6 +318,7 @@ namespace TensorSharp.Graph
             if (_executor == null) return;
             _executor.Drafting = _previous.Drafting;
             _executor.StepSequences = _previous.StepSequences;
+            _executor.BatchedTokenDecode = _previous.BatchedTokenDecode;
         }
     }
 
@@ -294,7 +374,7 @@ namespace TensorSharp.Graph
     /// host bytes and byte counts.</summary>
     /// <summary>A plan run's inputs: each input node's host bytes and, for executors that bind tensors by object, its handle
     /// (null where the step bound none).</summary>
-    public readonly record struct GraphRunInputs(int[] Nodes, IntPtr[] Data, long[] Bytes, object[] Handles = null);
+    public readonly record struct GraphRunInputs(int[] Nodes, IntPtr[] Data, long[] Bytes, object[]? Handles = null);
 
     /// <summary>
     /// An executor whose compiled plans of one tensor-parallel step run together: plan r, compiled on rank r, runs

@@ -224,7 +224,7 @@ public sealed class MainPage : ContentPage
         {
             if (ReferenceEquals(_webLinkPage, page)) _webLinkPage = null;
             Console.WriteLine("TensorAgent: open-link failed: " + ex.Message);
-            await DisplayAlert(Loc.T("app.openFile.alert.title"), Loc.T("app.webLink.failed"), Loc.T("common.ok"));
+            await DisplayAlertAsync(Loc.T("app.openFile.alert.title"), Loc.T("app.webLink.failed"), Loc.T("common.ok"));
         }
     }
 
@@ -280,14 +280,14 @@ public sealed class MainPage : ContentPage
 
         if (!_host.App.Artifacts.TryResolve(runId, relative, out string? full, out string? error))
         {
-            await DisplayAlert(Loc.T("app.openFile.alert.title"), error ?? Loc.T("app.openFile.missing"), Loc.T("common.ok"));
+            await DisplayAlertAsync(Loc.T("app.openFile.alert.title"), error ?? Loc.T("app.openFile.missing"), Loc.T("common.ok"));
             return;
         }
 
         string? failure = await Services.FilePresenter.PresentAsync(
             full!, string.IsNullOrWhiteSpace(displayName) ? Path.GetFileName(relative) : displayName);
         if (failure is not null)
-            await DisplayAlert(Loc.T("app.openFile.alert.title"), failure, Loc.T("common.ok"));
+            await DisplayAlertAsync(Loc.T("app.openFile.alert.title"), failure, Loc.T("common.ok"));
     }
 
     /// <summary>Save the full-resolution image already shown in the conversation.</summary>
@@ -306,7 +306,7 @@ public sealed class MainPage : ContentPage
             failure = await Services.FilePresenter.SaveAsync(full!);
 
         if (failure is not null)
-            await DisplayAlert(Loc.T("app.openFile.alert.title"), failure, Loc.T("common.ok"));
+            await DisplayAlertAsync(Loc.T("app.openFile.alert.title"), failure, Loc.T("common.ok"));
     }
 
     /// <summary>Present a validated version of an indexed original using the native file viewer.</summary>
@@ -350,7 +350,7 @@ public sealed class MainPage : ContentPage
         if (failure is not null)
         {
             if (preview is not null) try { File.Delete(preview); } catch (IOException) { }
-            await DisplayAlert(Loc.T("app.openFile.alert.title"), failure, Loc.T("common.ok"));
+            await DisplayAlertAsync(Loc.T("app.openFile.alert.title"), failure, Loc.T("common.ok"));
         }
     }
 
@@ -2503,12 +2503,15 @@ public sealed class MainPage : ContentPage
         FileResult? picked;
         try
         {
+            // The composer attaches one file per native pick. Some platform pickers
+            // do not enforce SelectionLimit, so still consume at most the first result.
+            var single = new MediaPickerOptions { SelectionLimit = 1 };
             picked = source switch
             {
-                MediaSource.Library => await MediaPicker.Default.PickPhotoAsync(),
+                MediaSource.Library => (await MediaPicker.Default.PickPhotosAsync(single))?.FirstOrDefault(),
                 MediaSource.Camera when MediaPicker.Default.IsCaptureSupported => await MediaPicker.Default.CapturePhotoAsync(),
                 MediaSource.Camera => throw new NotSupportedException(Loc.T("app.attach.noCamera")),
-                MediaSource.Video => await MediaPicker.Default.PickVideoAsync(),
+                MediaSource.Video => (await MediaPicker.Default.PickVideosAsync(single))?.FirstOrDefault(),
                 MediaSource.File => await FilePicker.Default.PickAsync(),
                 _ => null,
             };
@@ -2866,7 +2869,7 @@ public sealed class MainPage : ContentPage
                     catch (Exception ex)
                     {
                         Console.WriteLine("TensorAgent: open-knowledge-source failed: " + ex.Message);
-                        await DisplayAlert(Loc.T("app.openFile.alert.title"), ex.Message, Loc.T("common.ok"));
+                        await DisplayAlertAsync(Loc.T("app.openFile.alert.title"), ex.Message, Loc.T("common.ok"));
                     }
                 });
                 return;
@@ -2916,7 +2919,7 @@ public sealed class MainPage : ContentPage
                     catch (Exception ex)
                     {
                         Console.WriteLine("TensorAgent: save-image failed: " + ex.Message);
-                        await DisplayAlert(Loc.T("app.openFile.alert.title"), ex.Message, Loc.T("common.ok"));
+                        await DisplayAlertAsync(Loc.T("app.openFile.alert.title"), ex.Message, Loc.T("common.ok"));
                     }
                 });
                 return;
@@ -2932,7 +2935,7 @@ public sealed class MainPage : ContentPage
                     catch (Exception ex)
                     {
                         Console.WriteLine("TensorAgent: save-audio failed: " + ex.Message);
-                        await DisplayAlert(Loc.T("app.openFile.alert.title"), ex.Message, Loc.T("common.ok"));
+                        await DisplayAlertAsync(Loc.T("app.openFile.alert.title"), ex.Message, Loc.T("common.ok"));
                     }
                 });
                 return;

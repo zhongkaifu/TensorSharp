@@ -27,8 +27,8 @@ namespace InferenceWeb.Tests;
 /// head, and the Mac Catalyst and Windows desktop heads built from the same project.
 ///
 /// <para>
-/// The heads cannot be referenced from a net10.0 test project (they target
-/// net10.0-ios, net10.0-maccatalyst and net10.0-windows and need the MAUI workloads),
+/// The heads cannot be referenced from a net11.0 test project (they target
+/// net11.0-ios, net11.0-maccatalyst and net11.0-windows and need the MAUI workloads),
 /// and the facts that make them work are all declarative: the static NativeReference
 /// to the GgmlOps xcframework with the exported_symbol linker flags, the desktop
 /// engine library shipped beside the Mac and Windows apps, the Web UI bundled from
@@ -98,14 +98,14 @@ public class TensorAgentMauiProjectTests
         string deploy = File.ReadAllText(Path.Combine(ScriptsDir, "deploy-device.sh"));
         string build = File.ReadAllText(Path.Combine(ScriptsDir, "build-device.sh"));
         const string appPath =
-            "APP=\"${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net10.0-ios/ios-arm64/TensorAgent.Maui.app\"";
+            "APP=\"${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net11.0-ios/ios-arm64/TensorAgent.Maui.app\"";
 
         Assert.Contains("CONFIGURATION=\"${CONFIGURATION:-Debug}\"", deploy, StringComparison.Ordinal);
         Assert.Contains("CONFIGURATION=\"${CONFIGURATION:-Debug}\"", build, StringComparison.Ordinal);
         Assert.Contains(appPath, deploy, StringComparison.Ordinal);
         Assert.Contains(appPath, build, StringComparison.Ordinal);
         Assert.DoesNotContain(
-            "TensorAgent.Maui/bin/Release/net10.0-ios/ios-arm64/TensorAgent.Maui.app",
+            "TensorAgent.Maui/bin/Release/net11.0-ios/ios-arm64/TensorAgent.Maui.app",
             deploy,
             StringComparison.Ordinal);
 
@@ -130,7 +130,8 @@ public class TensorAgentMauiProjectTests
             build.IndexOf("dotnet clean \"${ARGS[@]}\"", StringComparison.Ordinal) <
             build.IndexOf("dotnet build \"${ARGS[@]}\"", StringComparison.Ordinal),
             "The targeted device clean must finish before the build starts.");
-        Assert.Contains("Interpreter=all", build, StringComparison.Ordinal);
+        Assert.Contains("XamarinRuntime=CoreCLR", build, StringComparison.Ordinal);
+        Assert.DoesNotContain("Interpreter=all", build, StringComparison.Ordinal);
         Assert.Contains("Registrar=static", build, StringComparison.Ordinal);
         Assert.Contains("xcrun devicectl --timeout \"${DEVICECTL_TIMEOUT}\" device install app", deploy,
             StringComparison.Ordinal);
@@ -154,9 +155,9 @@ public class TensorAgentMauiProjectTests
         Assert.Equal(2, frameworks.Length);
         // Every non-Windows host builds the two Apple heads; a Windows host builds the
         // Windows head alone, so neither needs the other's workloads.
-        XElement apple = Assert.Single(frameworks, e => e.Value.Trim() == "net10.0-ios;net10.0-maccatalyst");
+        XElement apple = Assert.Single(frameworks, e => e.Value.Trim() == "net11.0-ios;net11.0-maccatalyst");
         Assert.Contains("!$([MSBuild]::IsOSPlatform('windows'))", apple.Attribute("Condition")?.Value ?? string.Empty);
-        XElement windows = Assert.Single(frameworks, e => e.Value.Trim() == "net10.0-windows10.0.19041.0");
+        XElement windows = Assert.Single(frameworks, e => e.Value.Trim() == "net11.0-windows10.0.19041.0");
         Assert.StartsWith("$([MSBuild]::IsOSPlatform('windows'))", windows.Attribute("Condition")?.Value ?? string.Empty);
         Assert.Empty(doc.Descendants(Ns + "TargetFramework"));
         Assert.Equal("$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)'))", Property(doc, "TensorAgentPlatform"));
@@ -408,18 +409,34 @@ public class TensorAgentMauiProjectTests
     }
 
     [Fact]
+    public void SimulatorCoreClrSignsLooseLibrariesBeforeTheSdkSealsTheApp()
+    {
+        XElement target = Csproj.Descendants("Target")
+            .Single(e => (string?)e.Attribute("Name") == "TensorAgentSignSimulatorRuntimeLibraries");
+        Assert.Equal("BeforeCodesign", (string?)target.Attribute("BeforeTargets"));
+        string condition = target.Attribute("Condition")!.Value;
+        Assert.Contains("'$(SdkIsSimulator)' == 'true'", condition, StringComparison.Ordinal);
+        Assert.Contains("'$(UseMonoRuntime)' == 'false'", condition, StringComparison.Ordinal);
+        Assert.Contains("'$(EnableCodeSigning)' != 'false'", condition, StringComparison.Ordinal);
+        Assert.Contains("'$(CodesignKey)' == '-'", condition, StringComparison.Ordinal);
+        Assert.Contains("/usr/bin/codesign --verify --strict", target.Descendants("Exec").Single().Attribute("Command")!.Value, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ShareExtension_MatchesTheContainingAppAndKeepsAMinimalDependencyGraph()
     {
         XDocument head = Csproj;
         XDocument extension = ShareExtensionCsproj;
 
-        Assert.Equal("net10.0-ios", Property(extension, "TargetFramework"));
+        Assert.Equal("net11.0-ios", Property(extension, "TargetFramework"));
         Assert.Equal("Library", Property(extension, "OutputType"));
         Assert.Equal("true", Property(extension, "IsAppExtension"));
         Assert.Equal("partial", Property(extension, "TrimMode"));
-        // A full-AOT managed-static registrar callback crashed before ViewDidLoad on
-        // physical iOS 26. Keep the verified extension-only startup path explicit.
-        Assert.Equal("true", Property(extension, "UseInterpreter"));
+        // .NET 11 disallows the old Mono workaround. Keep the extension's
+        // native static registrar without requesting Mono or its interpreter.
+        Assert.Empty(extension.Descendants(Ns + "UseMonoRuntime"));
+        Assert.Empty(extension.Descendants(Ns + "UseInterpreter"));
+        Assert.Contains("'$(UseMonoRuntime)' == 'true'", head.Descendants("MtouchUseLlvm").Single().Attribute("Condition")!.Value);
         Assert.Equal("static", Property(extension, "Registrar"));
         Assert.Equal(Property(head, "ApplicationDisplayVersion"), Property(extension, "ApplicationDisplayVersion"));
         Assert.Equal(Property(head, "ApplicationVersion"), Property(extension, "ApplicationVersion"));
@@ -450,7 +467,7 @@ public class TensorAgentMauiProjectTests
         // The shared wire-format assembly must stay usable by both processes without
         // pulling the inference engine (or any package) into the extension process.
         XDocument sharing = SharingCsproj;
-        Assert.Equal("net10.0", Property(sharing, "TargetFramework"));
+        Assert.Equal("net11.0", Property(sharing, "TargetFramework"));
         Assert.Empty(sharing.Descendants(Ns + "ProjectReference"));
         Assert.Empty(sharing.Descendants(Ns + "PackageReference"));
         Assert.Contains(head.Descendants(Ns + "ProjectReference"),
@@ -488,6 +505,36 @@ public class TensorAgentMauiProjectTests
 
         string controller = File.ReadAllText(Path.Combine(ShareExtensionDir, "ShareViewController.cs"));
         Assert.Contains("[Register(\"ShareViewController\")]", controller, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ShareExtension_BoundsSafariArchivesBeforeAllowListedDecoding()
+    {
+        string reader = File.ReadAllText(Path.Combine(ShareExtensionDir, "ShareItemReader.cs"));
+        string safari = reader[reader.IndexOf("private static Task<ShareItem?> ReadWebPageFileAsync",
+            StringComparison.Ordinal)..reader.IndexOf("private static ShareItem? ReadWebPage(NSObject?",
+            StringComparison.Ordinal)];
+        Assert.Contains("provider.LoadFileRepresentation(PropertyList,", safari, StringComparison.Ordinal);
+        int sizeCheck = safari.IndexOf("Length > MaxSafariPropertyListBytes", StringComparison.Ordinal);
+        int read = safari.IndexOf("NSData.FromFile(path)", StringComparison.Ordinal);
+        Assert.True(sizeCheck >= 0 && read > sizeCheck);
+        Assert.Contains("NSKeyedUnarchiver.GetUnarchivedObject(", safari, StringComparison.Ordinal);
+        Assert.Contains("typeof(NSDictionary), typeof(NSString), typeof(NSNumber)", safari, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ShareExtension_PreservesTheNativeFileUrlWhenTypedLoadingCannotResolveIt()
+    {
+        string reader = File.ReadAllText(Path.Combine(ShareExtensionDir, "ShareItemReader.cs"));
+        string files = reader[reader.IndexOf("private static Task<ShareItem?> CopyFileUrlOrRefuseAsync",
+            StringComparison.Ordinal)..reader.IndexOf("private static string Concrete", StringComparison.Ordinal)];
+        Assert.Contains("provider.LoadObject(new ObjCRuntime.Class(typeof(NSUrl))", files, StringComparison.Ordinal);
+        Assert.Contains("provider.LoadItem(FileUrl, null, (item, _) => CopyResolvedUrl(UrlOf(item)))", files,
+            StringComparison.Ordinal);
+        Assert.Contains("CopyResolvedUrl(url);\n                    else\n                        CopyLegacyProviderUrl();"
+            .ReplaceLineEndings(), files.ReplaceLineEndings(), StringComparison.Ordinal);
+        Assert.Contains("url.StartAccessingSecurityScopedResource()", files, StringComparison.Ordinal);
+        Assert.Contains("coordinator.CoordinateRead(", files, StringComparison.Ordinal);
     }
 
     [Fact]

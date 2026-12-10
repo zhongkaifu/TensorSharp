@@ -48,14 +48,14 @@ echo "==> dotnet $(dotnet --version): building TensorAgent.Maui (${CONFIGURATION
 # independently built extension can otherwise make two MSBuild nodes race while writing
 # the same deps.json. Keep this single-node for the same reason as build-device.sh.
 dotnet build "${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/TensorAgent.Maui.csproj" \
-    -f net10.0-ios \
+    -f net11.0-ios \
     -p:RuntimeIdentifier=iossimulator-arm64 \
     -c "${CONFIGURATION}" \
     -p:TensorSharpAppleTargets=true \
     -m:1 \
     -nologo
 
-APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net10.0-ios/iossimulator-arm64/TensorAgent.Maui.app"
+APP="${REPO_ROOT}/TensorAgent/src/TensorAgent.Maui/bin/${CONFIGURATION}/net11.0-ios/iossimulator-arm64/TensorAgent.Maui.app"
 if [[ ! -d "${APP}" ]]; then
     echo "Build finished but the bundle is not at ${APP}" >&2
     exit 1

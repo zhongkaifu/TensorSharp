@@ -31,7 +31,7 @@ def main():
         ("publish-probe", ["dotnet", "publish", probe, "-c", "Release", "--no-build", *skip, "-o", config["probe_output"]]),
     ]
     deploy = [sys.executable, str(Path(__file__).with_name("ltx25-deploy-cuda-modules.py")),
-              "--source", config["module_source"], "--destination", "InferenceWeb.Tests/bin/Release/net10.0/cuda_kernels",
+              "--source", config["module_source"], "--destination", "InferenceWeb.Tests/bin/Release/net11.0/cuda_kernels",
               "--destination", str(Path(config["probe_output"]) / "cuda_kernels")]
     for module in config["modules"]:
         deploy += ["--module", module]

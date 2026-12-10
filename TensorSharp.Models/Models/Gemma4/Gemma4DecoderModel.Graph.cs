@@ -228,6 +228,9 @@ namespace TensorSharp.Models
         /// <summary>Whether the runtime all-reduces this step's feed-forward output (a tensor-parallel rank's partials).</summary>
         private static bool ReducesFeedForward(GraphStep step) => step.Degree > 1;
 
+        /// <summary>Gemma 4 scales its experts' output itself (ffn_down_exps.scale).</summary>
+        protected override bool SharedMoeEmission => false;
+
         protected override int EmitFeedForward(GraphStep step, int layer, int x) => EmitFeedForward(step, layer, x, -1);
 
         private int EmitGegluFfn(GraphStep step, int layer, int x)

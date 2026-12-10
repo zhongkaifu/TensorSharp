@@ -40,7 +40,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          global-json-file: global.json
+      - name: Test upstream ggml fetch defaults and overrides
+        run: |
+          bash eng/tests/fetch-ggml.sh
+          bash eng/tests/fetch-ggml.sh --powershell
       - name: Test package verification guards
         shell: pwsh
         run: ./eng/tests/verify-packages-tests.ps1
@@ -56,7 +60,7 @@ jobs:
       - name: Verify TensorSharp native IChatClient contracts (managed only, no GPU/model)
         run: |
           dotnet build eng/tests/NativeChatCompletion -c Release -p:TensorSharpSkipGgmlNative=true -p:TensorSharpSkipMlxNative=true
-          dotnet run --project eng/tests/NativeChatCompletion -c Release --no-build -- examples/tensorsharp-native-chat/bin/Release/net10.0/TensorSharp.NativeChat.dll
+          dotnet run --project eng/tests/NativeChatCompletion -c Release --no-build -- examples/tensorsharp-native-chat/bin/Release/net11.0/TensorSharp.NativeChat.dll
 
   moe-probe-contracts:
     name: MoE probe contracts (${{ matrix.os }})
@@ -70,7 +74,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          global-json-file: global.json
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -103,7 +107,7 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          global-json-file: global.json
 
       # A step's row count picks the CPU kernels that round it, and which kernels a host has depends on its ISA
       # (DEVELOPMENT.md, "Rounding by row count"). GitHub hands this job x64 runners with and without AVX-512, so a test
@@ -135,6 +139,9 @@ jobs:
 
       - name: Check build-linux.sh CUDA build-tree reuse (fake toolchain, no download)
         run: python3 -m unittest eng/tests/test_build_linux_cuda_tree.py
+
+      - name: Check Qwen4 benchmark protocols and server cleanup (local fake API, no GPU)
+        run: python3 -m unittest eng/tests/test_qwen4_long_context.py
 
       # The DeepSeek V4.1 GGUF metadata, truncation, per-stage oracle and trace-sink tools on synthetic
       # inputs (no model, no GPU). They need numpy and gguf-py; the one test that needs torch skips.

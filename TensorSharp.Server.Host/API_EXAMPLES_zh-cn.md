@@ -2,10 +2,11 @@
 
 [English](API_EXAMPLES.md) | [中文](API_EXAMPLES_zh-cn.md)
 
-TensorSharp.Server.Host 提供三种 API 风格、一个兼容 Jev 的判定端点以及若干工具型接口：
+TensorSharp.Server.Host 提供四种 API 风格、一个兼容 Jev 的判定端点以及若干工具型接口：
 
 - **兼容 Ollama**（`/api/generate`、`/api/chat/ollama`、`/api/tags`、`/api/show`、`/api/embed`）
-- **兼容 OpenAI**（`/v1/chat/completions`、`/v1/responses`、`GET /v1/responses/{id}`、`/v1/models`、`/v1/embeddings`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/skills`）
+- **兼容 OpenAI**（`/v1/chat/completions`、`/v1/responses`、`GET /v1/responses/{id}`、`/v1/models`、`GET /v1/models/{id}`、`/v1/embeddings`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/v1/skills`）
+- **兼容 Anthropic**（`/v1/messages`、`/v1/messages/count_tokens`，以及带 `anthropic-version` 头的请求得到 Anthropic 形状的 `/v1/models`）
 - **兼容 Jev** 的类型化判定（`/v1/systemone`，仅限 DiffusionGemma）
 - **Web UI**（`/api/chat`、`/api/sessions`、`/api/models`、`/api/models/load`、`/api/upload`、`/api/skills`、`/api/image-edit`、`/api/image-edit/stream`、`/api/image-generate`、`/api/image-generate/stream`、`/api/video-generate`、`/api/video-generate/stream`）
 - **工具型接口**（`/api/version`、`/api/queue/status`、`/health`）
@@ -82,9 +83,10 @@ OpenAI / Ollama 响应附加 `knowledge_sources`、`knowledge_citation_repairs`�
 | 视频生成 | 任何视频生成模型 —— MiniMax-H3（`minimax-h3`）、Wan 2.1 / 2.2（`wan`）—— 都通过 `/api/video-generate`、`/api/video-generate/stream` 与 `/v1/videos/generations` 提供服务；MiniMax-H3 在 MP4 之外还会返回一个 32 kHz 立体声 `.wav` 旁挂文件，`/api/models` 会告知当前加载的检查点接受哪些条件输入 |
 | Agent Skills | 技能目录：首先是二进制文件旁的 `skills` 目录（通过 `POST /api/skills` 上传的技能安装在此处；最先扫描，因此同名时其中的技能优先），然后是 `--skills-dir`（默认为从工作目录向上直到 Git 根目录的每个已存在的 `.agents/skills`，由近及远），在 `/v1/skills` 与 `/api/skills` 列出，也可通过 `POST /api/skills` 以 `.zip` 安装。所有聊天端点都可用 `"skills": [...]` 按请求选中。对同时支持工具声明与输出解析的模型族（包括 Qwen 3.8 Flash Next，`qwen4exp`），模型自己的技能调用在服务端内部应答，因此客户端拿到完整回复；不支持完整工具闭环的模型族则以内联方式获得选中技能说明。`skills_run` 只有在服务启动时传入 `--skills-allow-exec` 才可用。 |
 | Agent 式代码执行 | `--code-exec` 会为支持工具调用的模型族加入进程内执行的 `shell`、`read_file`、`write_file` 与 `apply_patch`。Web UI 每个聊天会话保留一个工作区；每个 OpenAI/Ollama HTTP 请求在内部轮次间使用私有工作区，响应结束后由服务删除。联网与安装软件包是相互独立且默认关闭的权限。 |
-| 子智能体 | 在 `/v1/chat/completions`、`/v1/responses`、`/api/chat/ollama` 与 Web UI `/api/chat` 上，对能渲染工具声明且有工具解析器的模型族（Mistral 3、Hunyuan Dense 与 DiffusionGemma 除外）默认开启。模型可以调用 `spawn_agent`、`wait_agent`、`send_input`、`close_agent` 与 `list_agents`；子智能体由服务端在进程内用同一个已加载模型运行；`explorer` 与 `reviewer` 子智能体只读，`worker` 只有在服务启动时传入 `--agents-allow-worker-tools` 时才获得父级的可写工具。`--no-multi-agent` 为整个服务关闭委派，`"multi_agent": false` 为单个请求关闭。见[子智能体](#子智能体multi_agent)。 |
+| 子智能体 | 在 `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama` 与 Web UI `/api/chat` 上，对能渲染工具声明且有工具解析器的模型族（Mistral 3、Hunyuan Dense 与 DiffusionGemma 除外）默认开启。模型可以调用 `spawn_agent`、`wait_agent`、`send_input`、`close_agent` 与 `list_agents`；子智能体由服务端在进程内用同一个已加载模型运行；`explorer` 与 `reviewer` 子智能体只读，`worker` 只有在服务启动时传入 `--agents-allow-worker-tools` 时才获得父级的可写工具。`--no-multi-agent` 为整个服务关闭委派，`"multi_agent": false` 为单个请求关闭。见[子智能体](#子智能体multi_agent)。 |
 | 自带工具的智能体客户端 | 请求声明了 `tools`，或其消息里已有工具调用与工具结果，即视为客户端自己运行工具循环（pi、Codex、opencode）。这类请求不会得到服务端的任何工具（技能目录、技能工具、代码执行工具、子智能体工具），除非请求明确要求：技能用 `"skills": [...]` 或 `"skills_discovery": true`（在 `--code-exec` 下也随之提供代码工具），委派用 `"multi_agent": true`。请求指定的知识库集合仍然生效。Web UI 不受影响。见[自带工具的智能体客户端](#自带工具的智能体客户端picodexopencode)。 |
-| 文本 LoRA 适配器 | 只从 `--loras-dir` 加载（启动时加载顶层的每个适配器，运行时再通过 `POST /v1/loras` 加载；未配置该目录时返回 403），同时最多 32 个；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（仅单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense`；其他情况返回 400）。见[文本模型 LoRA 适配器](#文本模型-lora-适配器lorav1loras)。 |
+| 文本 LoRA 适配器 | 只从 `--loras-dir` 加载（启动时加载顶层的每个适配器，运行时再通过 `POST /v1/loras` 加载；未配置该目录时返回 403），同时最多 32 个；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（仅单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense`、`qwen35` / `qwen35moe`；其他情况返回 400）。见[文本模型 LoRA 适配器](#文本模型-lora-适配器lorav1loras)。 |
+| Anthropic Messages API | `/v1/messages`（含 Anthropic 事件流）、`/v1/messages/count_tokens`，以及对发送 `anthropic-version` 的请求返回 Anthropic 形状的 `/v1/models`。只支持自定义工具；以最后一条 assistant 消息预填充返回 400。见[兼容 Anthropic 的 API](#3-兼容-anthropic-的-apiv1messages)。 |
 | 结构化输出 | OpenAI `response_format` 支持 `text`、`json_object`、`json_schema`，`/v1/chat/completions` 在解码时用 JSON 语法约束它们；`response_format`（`json_object` / `json_schema`）不能与 `tools` 同时使用；只有声明了推理结束位置的模型家族（GPT-OSS、DeepSeek V4.1、Qwen 3.8 Flash Next、GLM-5.3-Flash、Gemma 4、Nemotron-H、Muse-Glimmer、Muse Spark）允许与 `think` 同时使用 |
 
 > **网络安全：**服务监听 `0.0.0.0:5000`，没有 API Key 身份验证或内置 TLS。
@@ -94,7 +96,7 @@ OpenAI / Ollama 响应附加 `knowledge_sources`、`knowledge_citation_repairs`�
 
 ### 约 30 秒快速开始
 
-已验证的快速路径是在原生 GGML 后端上运行 Gemma 4 E4B Q8_0。下面的命令复制并运行大约只需 30 秒；7.48 GiB 的模型下载与首次 restore/构建耗时更长，取决于网络速度与机器性能。除 [.NET 10 SDK](../DEVELOPMENT_zh-cn.md#安装-net-10-sdk)、Git 与 `curl` 外，这条路径还需要所选后端对应的常规原生 GGML 构建依赖。全新机器请先按链接中的 Windows、macOS 或 Linux 说明安装 SDK；仅安装 Runtime 无法构建 TensorSharp。模型是推荐的公开制品，来自 [ggml-org/gemma-4-E4B-it-GGUF](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF)；同一仓库还提供更省内存的 `gemma-4-E4B-it-Q4_K_M.gguf`。下面的可复制命令面向 Linux + NVIDIA；其他平台的后端选择见代码块之后：
+已验证的快速路径是在原生 GGML 后端上运行 Gemma 4 E4B Q8_0。下面的命令复制并运行大约只需 30 秒；7.48 GiB 的模型下载与首次 restore/构建耗时更长，取决于网络速度与机器性能。除 [.NET 11 SDK](../DEVELOPMENT_zh-cn.md#安装-net-10-sdk)、Git 与 `curl` 外，这条路径还需要所选后端对应的常规原生 GGML 构建依赖。全新机器请先按链接中的 Windows、macOS 或 Linux 说明安装 SDK；仅安装 Runtime 无法构建 TensorSharp。模型是推荐的公开制品，来自 [ggml-org/gemma-4-E4B-it-GGUF](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF)；同一仓库还提供更省内存的 `gemma-4-E4B-it-Q4_K_M.gguf`。下面的可复制命令面向 Linux + NVIDIA；其他平台的后端选择见代码块之后：
 
 ```bash
 git clone https://github.com/zhongkaifu/TensorSharp.git
@@ -1054,7 +1056,20 @@ curl -X POST http://localhost:5000/v1/responses \
 获取（响应已不在存储中时返回 404）。存储默认在内存中，受 `TS_RESPONSES_STORE_TTL_MINUTES`（默认 60）与
 `TS_RESPONSES_STORE_MAX_ENTRIES`（默认 1000）限制；服务启动时传入 `--redis-url` 或设置
 `TS_RESPONSES_STORE_REDIS_URL` 则改存 Redis。每个请求都是自包含的：`previous_response_id`
-会以 HTTP 400 拒绝，请在 `input` 中带上之前的轮次。`text.format` 不能与 `reasoning` 或
+会以 HTTP 400 拒绝，请在 `input` 中带上之前的轮次。自己运行工具循环的客户端以同样方式发回响应的输出项：
+`function_call` 条目（同一个 assistant 轮次，其前的 `message` 与 `reasoning` 条目也属于该轮），再为每个调用附上一条
+`function_call_output`：
+
+```json
+"input": [
+  {"type": "message", "role": "user", "content": "巴黎天气怎么样？"},
+  {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"Paris\"}"},
+  {"type": "function_call_output", "call_id": "call_1", "output": "晴，22 摄氏度"}
+]
+```
+
+`arguments` 必须是 JSON 对象（按返回时的文本形式）；`output` 为字符串或 `input_text` 片段数组。其他非消息条目
+（`item_reference`、内置工具调用）会被跳过，并在服务端日志中记录警告。`text.format` 不能与 `reasoning` 或
 `tools` 同时使用（HTTP 400）。
 
 消息项同样接受媒体内容片段：`{"type": "input_image", "image_url": "data:image/...;base64,..."}`、
@@ -1149,7 +1164,7 @@ AIAgent agent = new ChatClientAgent(chat, agentOptions);
 ### 子智能体（`multi_agent`）
 
 对能渲染工具声明且有工具解析器的模型族（除 Mistral 3、Hunyuan Dense 与 DiffusionGemma 之外的
-所有聊天模型族），`/v1/chat/completions`、`/v1/responses`、`/api/chat/ollama` 与 Web UI 的
+所有聊天模型族），`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama` 与 Web UI 的
 `/api/chat` 请求都会获得五个协调工具 —— `spawn_agent`、`wait_agent`、`send_input`、
 `close_agent` 与 `list_agents` —— 无论是否启用了技能或 `--code-exec`。是否委派由模型决定。
 与技能工具一样，这些调用在服务端内部执行，因此客户端拿到的仍是一条普通回复；用量统计包含
@@ -1185,7 +1200,7 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 `--agents-max-concurrent`（3）、`--agents-max-count`（8）、`--agents-max-depth`（2）、
 `--agents-max-rounds`（8）、`--agents-max-generations`（48）、`--agents-timeout`（180 秒）
 与 `--agents-max-result-chars`（8000）。在 Web UI 流中，`wait_agent` 的进度帧会携带所有
-子智能体的快照（见 [Web UI SSE](#3-web-ui-sseapichat)）。目前没有发布任何延迟、质量或委派率
+子智能体的快照（见 [Web UI SSE](#4-web-ui-sseapichat)）。目前没有发布任何延迟、质量或委派率
 测量数据；设计与验证工具见 [Multiple agents](../docs/multi_agent.md)（英文）。
 
 ### Jev 类型化判定（`/v1/systemone`）
@@ -1247,10 +1262,11 @@ curl http://127.0.0.1:5000/v1/systemone \
 
 已加载的文本 LoRA 适配器在 `/v1/chat/completions` 或 `/v1/responses` 上用
 `"lora": "<名称>"` 按请求选择，只作用于该请求；省略、`null` 或 `"none"` 表示基础模型。
-只有单设备、`cpu`/`ggml_cpu`/`ggml_cuda`/`cuda` 后端上的 `nemotron_h`、`mistral3` 与
-`hunyuan-dense` 模型族会应用适配器（Nemotron 应用于路由专家之外的所有投影：Mamba2 的
+只有单设备、`cpu`/`ggml_cpu`/`ggml_cuda`/`cuda` 后端上的 `nemotron_h`、`mistral3`、
+`hunyuan-dense` 与 `qwen35` / `qwen35moe`（Qwen 3.5、3.6 与 3.8）模型族会应用适配器（Nemotron 应用于路由专家之外的所有投影：Mamba2 的
 `ssm_in`/`ssm_out`、注意力 q/k/v/output、dense 的 `ffn_up`/`ffn_down`、共享专家、latent 的
-`ffn_latent_down`/`ffn_latent_up`、路由器和 LM head）。其他模型、后端或多 GPU 模式、未知名称，
+`ffn_latent_down`/`ffn_latent_up`、路由器和 LM head；Qwen 应用于全注意力层的
+q/k/v/output、dense 的 `ffn_gate`/`ffn_up`/`ffn_down` 与独立（untied）的 LM head，不应用于 Gated DeltaNet 层的投影和专家）。其他模型、后端或多 GPU 模式、未知名称，
 或含有已加载模型无法应用的模块（例如路由专家 `*_exps`）的适配器，都会在任何流式输出之前返回 400；
 适配器绝不会只应用一部分。
 
@@ -1361,7 +1377,157 @@ curl http://localhost:5000/api/models
 
 ---
 
-## 3. Web UI SSE（`/api/chat`）
+## 3. 兼容 Anthropic 的 API（`/v1/messages`）
+
+`POST /v1/messages` 接受 Anthropic Messages API 的请求，返回其 `message` 对象；`"stream": true` 时返回其事件流，
+因此官方 `anthropic` SDK 及基于它的工具可以直接使用托管模型。`POST /v1/messages/count_tokens` 统计请求的输入
+token 数。服务端不校验 API key（SDK 需要一个值，传任意字符串即可）；`anthropic-version` / `anthropic-beta` 头可带可不带。
+
+```bash
+curl http://localhost:5000/v1/messages \
+  -H "content-type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "Qwen3VL-8B-Instruct-Q4_K_M",
+    "max_tokens": 256,
+    "system": "You are a helpful assistant.",
+    "messages": [{"role": "user", "content": "17 * 23 等于多少？只回答数字。"}]
+  }'
+```
+
+响应：
+
+```json
+{
+  "id": "msg_01...",
+  "type": "message",
+  "role": "assistant",
+  "model": "Qwen3VL-8B-Instruct-Q4_K_M",
+  "content": [{"type": "text", "text": "391"}],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {"input_tokens": 31, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 4}
+}
+```
+
+### 请求字段
+
+| 字段 | 处理方式 |
+|---|---|
+| `model` | 必须指向托管模型（与 OpenAI 路由一致）：其文件名，带或不带 `.gguf`。其他名称返回 404 `not_found_error`。回复回显请求中的名称。 |
+| `max_tokens` | 输出上限（不小于 1 的整数）；缺省时由 `--max-tokens` 补上，服务端固定上限时以其为上限。 |
+| `system` | 字符串或 `text` 块数组，渲染为系统消息。 |
+| `messages` | `user` / `assistant` 轮次。字符串或内容块：`text`；`base64` 来源的 `image`；`text` / `content` 来源或 base64 PDF 的 `document`（抽取 PDF 文本，最多 1,000 页），放在其 `title` 与 `context` 之后；`search_result`；`tool_use`（assistant）；`tool_result`（user；字符串或块，可含图片；`is_error` 结果读作 "Error: ..."）；`thinking`（assistant，发回时作为该轮的推理）。`redacted_thinking`、Anthropic 服务端工具块，以及 `url` / `file` 来源本地模型无法读取，会被跳过并在服务端日志中记录警告。 |
+| `cache_control` | 任意块上的提示缓存断点，与 OpenAI 路由相同。无论是否标记，前缀复用都会自动进行。 |
+| `tools` | 自定义工具：`name`、`description`、`input_schema`。Anthropic 定义的工具（`web_search_…`、`bash_…`、`text_editor_…`、`computer_…`、`code_execution_…` 等）无法在本地模型上运行，会被略去（记录日志）。 |
+| `tool_choice` | `{"type": "auto" \| "any" \| "tool" \| "none"}`，`tool` 需带 `name`，另有 `disable_parallel_tool_use`。校验与执行方式同 OpenAI 路由的 `tool_choice` 和 `parallel_tool_calls`：在会编译工具语法的家族（DeepSeek V4.1、MiniMax-M3、LFM3）上由语法约束；其他家族上 `any` / `tool` 只做校验、不强制（是否调用由模型决定）。`disable_parallel_tool_use` 在所有家族上最多返回第一个调用。 |
+| `thinking` | `{"type": "enabled", "budget_tokens": n}` 或 `{"type": "adaptive"}` 开启推理；`{"type": "disabled"}` 或不带该字段则关闭。在流水线能限制推理预算的家族上，`budget_tokens` 为推理上限。 |
+| `stop_sequences` | 结束回复的字符串；命中的那一个在 `stop_sequence` 中返回。 |
+| `temperature`、`top_p`、`top_k` | 采样参数，与其他路由相同。也读取 TensorSharp 自己的字段（`min_p`、`repeat_penalty`、`presence_penalty`、`frequency_penalty`、`seed` 等）。 |
+| `stream` | Anthropic 事件流（见下文）。 |
+| `skills`、`skills_discovery`、`multi_agent`、`lora` | TensorSharp 扩展，与 `/v1/chat/completions` 相同。声明了 `tools` 或带有工具结果的请求属于自己运行工具循环的客户端，除非显式请求，否则不会得到服务端的任何工具（见[自带工具的智能体客户端](#自带工具的智能体客户端picodexopencode)）。 |
+| `metadata`、`service_tier`、`container`、`mcp_servers` 等 | 忽略。 |
+
+不支持：以最后一条 assistant 消息作预填充（聊天模板会闭合其渲染的每个 assistant 轮次，模型会另起一条回复；因此返回
+400，而不是回答另一个问题——空的最后一条 assistant 消息会被丢弃）、结构化 `output_format`，以及 Batches、Files、
+Skills（Anthropic 的）和 Admin API。
+
+### 回复
+
+`content` 依次为 `thinking` 块（开启思考时）、`text`，以及每个调用一个 `tool_use` 块（`id` 为 `toolu_...`、`name`、
+`input`）。没有内容的回复也带一个空的 `text` 块。`stop_reason` 为 `end_turn`、`tool_use`、`max_tokens`（输出上限、
+用尽的思考预算或重复保护结束了回复）或 `stop_sequence`。`usage` 中 `input_tokens` 是实际计算的提示 token 数，
+`cache_read_input_tokens` 是从前缀缓存复用的部分（两者之和为整个提示）；`cache_creation_input_tokens` 恒为 0。
+`thinking` 块的 `signature` 是其文本的哈希：发回时该块作为那一轮的推理读取，不校验签名。
+
+### 流式输出
+
+```bash
+curl -N http://localhost:5000/v1/messages \
+  -H "content-type: application/json" -H "anthropic-version: 2023-06-01" \
+  -d '{"model": "Qwen3VL-8B-Instruct-Q4_K_M", "max_tokens": 256, "stream": true,
+       "messages": [{"role": "user", "content": "Say hi."}]}'
+```
+
+事件依次为 `message_start`、`content_block_start`、若干 `content_block_delta`（`text_delta`）、`content_block_stop`、
+带 `stop_reason` 与 `usage` 的 `message_delta`，最后是 `message_stop`（完整示例见[英文版](API_EXAMPLES.md#streaming)）。
+推理以 `thinking` 块流出（`thinking_delta` 事件，在 `content_block_stop` 之前有一个 `signature_delta`）；每个工具调用是
+一个 `tool_use` 块，其 `input` 以一个 `input_json_delta` 送达。`ping` 事件让空闲的流保持连接。`message_start` 在第一段
+输出就绪时才发送，因此超出上下文的提示仍返回 HTTP 400；此后发生的失败以 `event: error`
+（`{"type": "error", "error": {"type": "api_error", ...}}`）结束流。
+
+### 工具调用
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(base_url="http://localhost:5000", api_key="not-needed")
+tools = [{"name": "get_weather", "description": "Get the current weather for a city.",
+          "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]
+messages = [{"role": "user", "content": "巴黎天气怎么样？"}]
+
+reply = client.messages.create(model="Qwen3VL-8B-Instruct-Q4_K_M", max_tokens=512, tools=tools, messages=messages)
+while reply.stop_reason == "tool_use":
+    messages.append({"role": "assistant", "content": reply.content})
+    messages.append({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": block.id, "content": "晴，22 摄氏度"}   # 在这里执行工具
+        for block in reply.content if block.type == "tool_use"]})
+    reply = client.messages.create(model="Qwen3VL-8B-Instruct-Q4_K_M", max_tokens=512, tools=tools, messages=messages)
+print(reply.content[0].text)
+```
+
+### 思考
+
+```python
+reply = client.messages.create(
+    model="Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002", max_tokens=4096,
+    thinking={"type": "enabled", "budget_tokens": 2048},
+    messages=[{"role": "user", "content": "17 * 23 等于多少？"}])
+print(reply.content[0].thinking)   # 推理
+print(reply.content[1].text)       # 答案
+```
+
+### 统计 token 与列出模型
+
+```bash
+curl http://localhost:5000/v1/messages/count_tokens \
+  -H "content-type: application/json" -H "anthropic-version: 2023-06-01" \
+  -d '{"model": "Qwen3VL-8B-Instruct-Q4_K_M", "messages": [{"role": "user", "content": "Hello"}]}'
+# {"input_tokens": 9}
+
+curl http://localhost:5000/v1/models -H "anthropic-version: 2023-06-01"
+# {"data": [{"type": "model", "id": "Qwen3VL-8B-Instruct-Q4_K_M", "display_name": "...", "created_at": "..."}],
+#  "has_more": false, "first_id": "...", "last_id": "..."}
+```
+
+`count_tokens` 用托管模型的聊天模板渲染请求（system、messages、tools、thinking）并计数。它统计的是客户端发送的内容：
+请求未声明 `tools` 时，`/v1/messages` 可能加入服务端自己的工具声明（子智能体、技能），这部分不计入。请求带
+`anthropic-version` 头时（Anthropic SDK 总会发送），`GET /v1/models` 与 `GET /v1/models/{id}` 按 Anthropic 的形状回答，
+否则按 OpenAI 的形状；`created_at` 是模型文件的修改时间。
+
+### 错误
+
+错误使用 Anthropic 的信封与状态码：400 `invalid_request_error`（请求格式错误、提示超出上下文、不支持的预填充）、
+404 `not_found_error`（其他模型）、413 `request_too_large`、429 `rate_limit_error`、503 `overloaded_error`、
+500 `api_error`。
+
+```json
+{"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens: Input should be greater than or equal to 1."}}
+```
+
+### 自带模型名的客户端
+
+使用 Anthropic 模型名的智能体客户端需要指向托管 id。以 Claude Code 为例：`ANTHROPIC_BASE_URL=http://localhost:5000`、
+任意 `ANTHROPIC_API_KEY`，并把 `ANTHROPIC_MODEL`、`ANTHROPIC_DEFAULT_SONNET_MODEL`、`ANTHROPIC_DEFAULT_OPUS_MODEL` 与
+`ANTHROPIC_DEFAULT_HAIKU_MODEL` 都设为托管 id。这类客户端的系统提示与工具列表长达数万 token，托管模型需要相应的上下文
+窗口；客户端自身的服务端工具（网页搜索等）不可用。
+
+`eng/api-compat-e2e.py` 通过官方 SDK 对运行中的服务验证这些路由以及 OpenAI 路由，其中包括一个仿照此类客户端构造的请求
+（beta 头、`metadata`、带缓存标记的 system 与工具结果块、服务端工具与自定义工具混用）。
+
+---
+
+## 4. Web UI SSE（`/api/chat`）
 
 这是内置聊天界面使用的协议，单独列在这里方便外部 Web UI 接入同一接口。每个事
 件都是一个 JSON 对象，通过单条 `data: ...` SSE 帧下发。
@@ -2132,7 +2298,7 @@ camelCase 和 snake_case 两种拼写（两者同时出现时以 camelCase 为�
 
 ---
 
-## 4. 采样选项
+## 5. 采样选项
 
 ### Ollama 风格选项（位于 `options` 对象中）
 
@@ -2193,7 +2359,7 @@ Hugging Face `generate` 对全部提示词和输出 token 施加惩罚且不设�
 
 ---
 
-## 5. Python 客户端示例
+## 6. Python 客户端示例
 
 ### 使用 `requests`（Ollama 风格）
 
@@ -2322,7 +2488,7 @@ print()
 
 ---
 
-## 6. 运行示例请求
+## 7. 运行示例请求
 
 [`TensorSharp.Server/test_requests.jsonl`](../TensorSharp.Server/test_requests.jsonl) 包含针对 `/api/tags`、`/api/version`、`/api/generate`、`/api/chat/ollama` 与 `/v1/chat/completions` 的示例请求，其中所有 POST 请求都使用 `Qwen3.5-9B-Q8_0.gguf`，因此服务需承载该文件。可在仓库根目录通过下面的脚本批量运行：
 

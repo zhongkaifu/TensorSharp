@@ -148,7 +148,7 @@ public sealed partial class OpenAIResponsesAdapter
         }
         var samplingConfig = SamplingConfigParser.ParseOpenAI(body, _options.SamplingDefaults);
         // A spoken response (modalities with "audio"), as /v1/chat/completions takes it.
-        SpeechReplyRequest speech = SpeechReplyRequest.Parse(body, stream, out string speechError);
+        SpeechReplyRequest? speech = SpeechReplyRequest.Parse(body, stream, out string? speechError);
         speechError ??= speech?.Refusal(_svc.SpeechOutputModel, _svc.Architecture);
         if (speechError != null)
         {
@@ -205,7 +205,7 @@ public sealed partial class OpenAIResponsesAdapter
         var requestedSkills = SkillSelectionParser.Parse(body);
         if (speech != null)
         {
-            string conflict = tools is { Count: > 0 } ? "tools"
+            string? conflict = tools is { Count: > 0 } ? "tools"
                 : body.TryGetProperty("text", out var textFormat) && textFormat.ValueKind == JsonValueKind.Object && textFormat.TryGetProperty("format", out _) ? "text.format"
                 : enableThinking ? "reasoning"
                 : requestedSkills is { Count: > 0 } ? "skills"
@@ -672,7 +672,7 @@ public sealed partial class OpenAIResponsesAdapter
                 {
                     var parsed = parser.Add(update.Piece, false);
                     if (parsed.ToolCalls != null && parsed.ToolCalls.Count > 0)
-                        toolCalls = [.. parsed.ToolCalls];
+                        toolCalls.AddRange(parsed.ToolCalls);
                     await EmitReasoningAsync(parsed.Thinking).ConfigureAwait(false);
                     await EmitDeltaAsync(parsed.Content).ConfigureAwait(false);
                     continue;
@@ -721,7 +721,7 @@ public sealed partial class OpenAIResponsesAdapter
         {
             var finalParsed = parser.Add("", true);
             if (finalParsed.ToolCalls != null && finalParsed.ToolCalls.Count > 0)
-                toolCalls = [.. finalParsed.ToolCalls];
+                toolCalls.AddRange(finalParsed.ToolCalls);
             await EmitReasoningAsync(finalParsed.Thinking).ConfigureAwait(false);
             await EmitDeltaAsync(finalParsed.Content).ConfigureAwait(false);
         }

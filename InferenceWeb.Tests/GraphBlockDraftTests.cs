@@ -4,8 +4,11 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System.Runtime.InteropServices;
+
 using TensorSharp;
 using TensorSharp.Models;
+using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
 
 namespace InferenceWeb.Tests;
@@ -46,6 +49,83 @@ public sealed class GraphBlockDraftTests : IDisposable
 
     private const int Cycles = 24;
     private const double ConfidenceTolerance = 1e-3, RingTolerance = 1e-4;
+
+    [Fact]
+    public void VerifyFollowRetracesItsReassignedRingOnCpu() => VerifyFollowRetracesItsReassignedRing(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void VerifyFollowRetracesItsReassignedRingOnMetal() => VerifyFollowRetracesItsReassignedRing(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void VerifyFollowRetracesItsReassignedRingOnGgmlCuda() => VerifyFollowRetracesItsReassignedRing(BackendType.GgmlCuda);
+
+    [CudaFact]
+    public void VerifyFollowRetracesItsReassignedRingOnDirectCuda() => VerifyFollowRetracesItsReassignedRing(BackendType.Cuda);
+
+    private void VerifyFollowRetracesItsReassignedRing(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        var files = Files("qwen35", "dflash2");
+        string[] ids = ["a", "b"];
+        int[][] prompts = [[40, 41, 42, 43, 44, 45, 46, 47], [49, 48, 47, 46, 45, 44, 43, 42]];
+        const int window = 3;
+        int[] committed = [2, 1];
+
+        List<(int First, float[] Values)> Run(bool trace)
+        {
+            using StandardDecoderModel model = Create(files, backend);
+            model.DecodeAdvanceDisabled = trace;
+            int[] positions = [prompts[0].Length, prompts[1].Length];
+            Assert.True(model.BatchedSpecVerifyKeepsDrafter);
+            var unified = (IUnifiedBatchModel)model;
+            foreach (string id in ids) unified.EnsureSequenceSlot(id, 64);
+            Assert.True(unified.TryForwardUnified(ids, prompts, [0, 0], new float[ids.Length][]));
+            var state = new List<(int First, float[] Values)>();
+            for (int step = 0; step < 4; step++)
+            {
+                // Another request takes A's old ring while the same A and B trunk slots continue.
+                if (step == 2)
+                {
+                    Assert.Equal(2, model.DFlashRingCountForTests);
+                    model.ReleaseDraftState(ids[0]);
+                    model.BindDFlashRing("other");
+                    model.BindDFlashRing(null);
+                    Assert.Null(model.DFlashRingRunForTests(ids[0]));
+                }
+
+                int[] tokens = Enumerable.Range(60 + step * 6, 6).ToArray();
+                int before = model.WindowAdvances;
+                var logits = new float[tokens.Length * model.Config.VocabSize];
+                Assert.True(model.TryBatchedSpecVerifyLogits(ids, positions, window, tokens, logits, features: null));
+                model.CommitBatchedSpecVerify(ids, positions, committed);
+                Assert.Equal(step + 1, model.VerifyFollows);
+                Assert.Equal(step < 2 ? 2 : 3, model.DFlashRingCountForTests);
+                int advances = model.WindowAdvances - before;
+                Assert.True(advances == (trace ? 0 : step % 2), $"{backend} step {step}: advanced {advances} times");
+                state.Add((0, logits));
+                foreach (string id in ids)
+                    for (int layer = 0; layer < model.DFlashSettings.NumLayers; layer++)
+                    {
+                        var (k, v) = model.DFlashRingContextForTests(id, layer, out int first);
+                        Assert.NotEmpty(k);
+                        state.Add((first, k));
+                        state.Add((first, v));
+                    }
+                for (int s = 0; s < ids.Length; s++) positions[s] += committed[s];
+            }
+            return state;
+        }
+
+        var expected = Run(trace: true);
+        var actual = Run(trace: false);
+        Assert.Equal(expected.Count, actual.Count);
+        for (int i = 0; i < actual.Count; i++)
+        {
+            Assert.Equal(expected[i].First, actual[i].First);
+            Assert.True(MemoryMarshal.Cast<float, int>(expected[i].Values.AsSpan())
+                .SequenceEqual(MemoryMarshal.Cast<float, int>(actual[i].Values.AsSpan())), $"{backend} tensor {i} differs");
+        }
+    }
 
     /// <remarks>"dspark" is the Nemotron-3.5 DSpark module's layout (a Markov head chained on the device, per-head attention
     /// sinks, a block-causal mask, a bonus anchor, a target past the trunk's stack); "dflash-yarn" the DFlash module's (no
@@ -552,6 +632,57 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("qwen4exp", "dflash2")]
     public Task FirstDecodeStepAfterThePromptDrafts(string family, string variant) => FirstDecodeStepDrafts(family, variant, BackendType.Cpu);
 
+    [Fact]
+    public void Qwen4DFlash2FollowsALogitlessPromptChunk()
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e.gguf"));
+        string draft = Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, "causal.gguf"),
+            blockSize: 5, layers: 2, slidingWindow: 16, causal: true);
+        using var scored = new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draft);
+        using var logitless = new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draft);
+        Assert.True(logitless.DFlashSettings.CausalBlock);
+        const string request = "prompt";
+        const int chunk = 16;
+        string[] ids = [request];
+        int[] prompt = Enumerable.Range(40, 24).ToArray();
+        foreach (StandardDecoderModel model in new[] { scored, logitless })
+        {
+            Assert.True(model.DraftSelfCatchUp);
+            model.EnsureSequenceSlot(request, 48);
+            model.FollowPlainPrompt(request, prompt.Length);
+        }
+
+        Assert.True(logitless.SupportsUnifiedPrefillWithoutLogits);
+        var scoredLogits = new float[1][];
+        var logitlessLogits = new float[1][];
+        Assert.True(scored.TryForwardUnified(ids, [prompt[..chunk]], [0], scoredLogits));
+        Assert.True(logitless.TryForwardUnifiedRows(ids, [prompt[..chunk]], [0], [null], [false], logitlessLogits, [null]));
+        Assert.NotNull(scoredLogits[0]);
+        Assert.Null(logitlessLogits[0]);
+        Assert.Equal(1, logitless.GraphDFlashFollows);
+        var run = logitless.DFlashRingRunForTests(request);
+        Assert.True(run.HasValue);
+        Assert.Equal(chunk, run.Value.Filled);
+        Assert.Equal(scored.DFlashRingRunForTests(request), run);
+        for (int layer = 0; layer < logitless.DFlashSettings.NumLayers; layer++)
+        {
+            var (expectedK, expectedV) = scored.DFlashRingContextForTests(request, layer, out int expectedFirst);
+            var (actualK, actualV) = logitless.DFlashRingContextForTests(request, layer, out int actualFirst);
+            Assert.Equal(expectedFirst, actualFirst);
+            Assert.Equal(expectedK, actualK);
+            Assert.Equal(expectedV, actualV);
+        }
+
+        foreach (StandardDecoderModel model in new[] { scored, logitless })
+            model.FollowPlainPrompt(request, prompt.Length);
+        Assert.True(scored.TryForwardUnified(ids, [prompt[chunk..]], [chunk], scoredLogits));
+        Assert.True(logitless.TryForwardUnified(ids, [prompt[chunk..]], [chunk], logitlessLogits));
+        Assert.Equal(scoredLogits[0], logitlessLogits[0]);
+        Assert.Equal(2, logitless.GraphDFlashFollows);
+        Assert.Null(logitless.GraphBlockDraftDeclineReason);
+    }
+
     /// <summary>The same on the direct CUDA backend (the CUDA graph executor), where the prompt's steps must stay exactly
     /// the plain ones for the speculating streams to be plain decoding's.</summary>
     [CudaTheory]
@@ -654,7 +785,7 @@ public sealed class GraphBlockDraftTests : IDisposable
         engine.ComputeGate = gate;
         var published = new List<(string Id, bool BeforeVerify, bool VerifiedInItsStep)>();
         int verifiesAtStepStart = 0, pending = -1;
-        var bothDecode = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bothDecode = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
         engine.ScheduledForTests = output =>
         {
             // The previous step's published prompt: did that step verify after it?
@@ -666,8 +797,14 @@ public sealed class GraphBlockDraftTests : IDisposable
             }
             verifiesAtStepStart = model.BatchedSpecVerifySteps;
             // Once the first two requests both decode, the loop parks before its next step for the third to arrive.
-            if (output.ScheduledWork.Count == 2 && output.ScheduledWork.TrueForAll(work => !work.IsPrefill) && bothDecode.TrySetResult())
+            if (!bothDecode.Task.IsCompleted && output.ScheduledWork.Count == 2 &&
+                output.ScheduledWork.TrueForAll(work => !work.IsPrefill))
+            {
+                long priorGateWaits = engine.StepsHeldByGate;
                 gate.Close();
+                // The waiter must not submit and reopen the gate before this close.
+                bothDecode.SetResult(priorGateWaits);
+            }
         };
         var executor = engine.ExecutorForTests;
         Action<TensorSharp.Runtime.Scheduling.SequenceState> publish = executor.PromptFinished;
@@ -685,11 +822,11 @@ public sealed class GraphBlockDraftTests : IDisposable
             engine.SubmitRequest(sequences[1]),
         };
         gate.Open();
-        await bothDecode.Task.WaitAsync(TimeSpan.FromMinutes(1));
-        // Parked before the step after the first decode step: the third request joins the next one.
+        long priorGateWaits = await bothDecode.Task.WaitAsync(TimeSpan.FromMinutes(1));
+        // Wait for this pause, not a gate wait already counted during startup.
         var parked = System.Diagnostics.Stopwatch.StartNew();
-        while (engine.StepsHeldByGate == 0 && parked.Elapsed < TimeSpan.FromMinutes(1)) await Task.Delay(1);
-        Assert.True(engine.StepsHeldByGate > 0, "the engine did not park for the third request");
+        while (engine.StepsHeldByGate <= priorGateWaits && parked.Elapsed < TimeSpan.FromMinutes(1)) await Task.Delay(1);
+        Assert.True(engine.StepsHeldByGate > priorGateWaits, "the engine did not park for the third request");
         handles.Add(engine.SubmitRequest(sequences[2]));
         gate.Open();
         int[][] outputs = await Task.WhenAll(handles.Select(async h =>

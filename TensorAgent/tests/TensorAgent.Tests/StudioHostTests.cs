@@ -136,7 +136,7 @@ public sealed class StudioHostTests : IAsyncLifetime
         using var agentHost = standaloneServer ? null : new LoopbackServer();
         string baseUrl;
         if (webHost is not null) { await webHost.StartAsync(); baseUrl = webHost.Urls.Single(); }
-        else { agentHost!.MapStudio(studio, directory); agentHost.Start(); baseUrl = agentHost.BaseUrl; }
+        else { var loopback = Assert.IsType<LoopbackServer>(agentHost); loopback.MapStudio(studio, directory); loopback.Start(); baseUrl = loopback.BaseUrl; }
         using var client = new HttpClient(new HttpClientHandler { CookieContainer = new CookieContainer() });
         if (agentHost is not null) await client.GetAsync(agentHost.EntryUrl);
         string api = baseUrl + "/api/studio";
@@ -207,7 +207,7 @@ public sealed class StudioHostTests : IAsyncLifetime
         using var agentHost = standaloneServer ? null : new LoopbackServer();
         string baseUrl;
         if (webHost is not null) { await webHost.StartAsync(); baseUrl = webHost.Urls.Single(); }
-        else { agentHost!.MapStudio(studio, directory); agentHost.Start(); baseUrl = agentHost.BaseUrl; }
+        else { var loopback = Assert.IsType<LoopbackServer>(agentHost); loopback.MapStudio(studio, directory); loopback.Start(); baseUrl = loopback.BaseUrl; }
         using var client = new HttpClient(new HttpClientHandler { CookieContainer = new CookieContainer() });
         if (agentHost is not null) await client.GetAsync(agentHost.EntryUrl);
         client.DefaultRequestHeaders.Add("X-TensorSharp-Studio", "1");
@@ -336,7 +336,7 @@ public sealed class StudioHostTests : IAsyncLifetime
         project = await studio.GetProjectAsync(project.Id);
         using var model = new TextModelService();
         var scope = StudioChatScope.Create(studio, model, JsonSerializer.SerializeToElement(new { studio = new { projectId = project.Id, expectedRevision = project.Revision } }), directory);
-        SkillToolResult Call(string name, Dictionary<string, object> arguments) =>
+        SkillToolResult Call(string name, Dictionary<string, object?> arguments) =>
             SkillTools.Execute(new ToolCall { Name = name, Arguments = arguments }, new SkillToolContext(Array.Empty<Skill>()) { Studio = scope });
 
         var listed = Call("studio_assets", new());
@@ -352,7 +352,7 @@ public sealed class StudioHostTests : IAsyncLifetime
         const string request = "{\"prompt\":\"It goes on\",\"mode\":\"i2v\",\"width\":64,\"height\":64}";
         foreach (var (frame, expected) in new (object?, long)[] { ("last", -1), (JsonSerializer.SerializeToElement(12), 12), ("12", 12), (null, -1), (JsonSerializer.SerializeToElement<object?>(null), -1), ("", -1) })
         {
-            var arguments = new Dictionary<string, object> { ["summary"] = "Part 2", ["request"] = request, ["continueFromAssetId"] = video.Id };
+            var arguments = new Dictionary<string, object?> { ["summary"] = "Part 2", ["request"] = request, ["continueFromAssetId"] = video.Id };
             if (frame != null) arguments["continueFromFrame"] = frame;
             var planned = Call("studio_generate", arguments);
             Assert.True(planned.Ok, planned.Content);
@@ -361,9 +361,9 @@ public sealed class StudioHostTests : IAsyncLifetime
         }
         foreach (var arguments in new[]
         {
-            new Dictionary<string, object> { ["summary"] = "x", ["request"] = request, ["continueFromAssetId"] = video.Id, ["continueFromFrame"] = JsonSerializer.SerializeToElement(1.5) },
-            new Dictionary<string, object> { ["summary"] = "x", ["request"] = request, ["continueFromAssetId"] = video.Id, ["continueFromFrame"] = "-1" },
-            new Dictionary<string, object> { ["summary"] = "x", ["request"] = request, ["continueFromFrame"] = "last" },
+            new Dictionary<string, object?> { ["summary"] = "x", ["request"] = request, ["continueFromAssetId"] = video.Id, ["continueFromFrame"] = JsonSerializer.SerializeToElement(1.5) },
+            new Dictionary<string, object?> { ["summary"] = "x", ["request"] = request, ["continueFromAssetId"] = video.Id, ["continueFromFrame"] = "-1" },
+            new Dictionary<string, object?> { ["summary"] = "x", ["request"] = request, ["continueFromFrame"] = "last" },
         })
             Assert.False(Call("studio_generate", arguments).Ok);
         // Without the arguments (or with them null) a plan is an ordinary one.

@@ -7,6 +7,7 @@
 using System;
 using System.Linq;
 using System.Runtime.InteropServices;
+using TensorSharp;
 using TensorSharp.GGML;
 using TensorSharp.Graph;
 using Xunit;
@@ -21,6 +22,51 @@ namespace InferenceWeb.Tests;
 /// </summary>
 public sealed class GgmlIntOutputTests
 {
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(32)]       // Staging can hold the float output, raw ids and greedy candidates.
+    [InlineData(16384)]    // The float output alone exceeds the staging limit.
+    public void ReplaysMixedOutputsWithNewInputs(int vocab)
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        const int rows = 2;
+        var logits = new float[vocab * rows];
+        var graph = new GraphProgramBuilder(record: true);
+        int input = graph.Leaf(GraphLeafRole.Input, GraphFormat.F32, [vocab, rows], IntPtr.Zero, logits.LongLength * 4);
+        int bestTwo = graph.Op(GraphOp.TopK, [input], [2]);
+        int greedy = graph.Op(GraphOp.TopK, [input], [1, 1]);
+        int logitsOut = graph.Output(graph.Op(GraphOp.Scale, [input], default, [2f]), logits.Length);
+        int idsOut = graph.Output(graph.Op(GraphOp.Cont, [bestTwo]), 2 * rows);
+        int greedyOut = graph.Output(graph.Op(GraphOp.Cont, [greedy]), rows);
+        using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Cuda).Compile(graph.ToProgram(replayable: true, reorder: false));
+        GCHandle pin = GCHandle.Alloc(logits, GCHandleType.Pinned);
+        try
+        {
+            for (int run = 0; run < 4; run++)
+            {
+                Array.Fill(logits, -1f);
+                for (int row = 0; row < rows; row++)
+                {
+                    int best = row * vocab + 5 * run + row;
+                    logits[best] = 3f;
+                    logits[best + 1] = 2f;
+                }
+                Assert.True(plan.Run([input], [pin.AddrOfPinnedObject()], [logits.LongLength * 4]), plan.LastError);
+                Assert.Equal(logits.Select(value => value * 2), plan.Outputs[logitsOut]);
+                for (int row = 0; row < rows; row++)
+                {
+                    int best = 5 * run + row;
+                    Assert.Equal((float)best, plan.Outputs[idsOut][2 * row]);
+                    Assert.Equal((float)(best + 1), plan.Outputs[idsOut][2 * row + 1]);
+                    Assert.Equal((float)best, plan.Outputs[greedyOut][row]);
+                }
+            }
+        }
+        finally
+        {
+            pin.Free();
+        }
+    }
+
     [Theory]
     [InlineData(64, 10)]
     [InlineData(151643, 10)]   // Qwen3.8's scored draft vocabulary: ids past 2^16

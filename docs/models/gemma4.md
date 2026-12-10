@@ -2,8 +2,6 @@
 
 [← back to model index](README.md) | [中文](gemma4_zh-cn.md)
 
-> **Looking for the guided, from-scratch journey?** Zhongkai Fu's [From Tensors to Tokens](../BOOK.md) uses Gemma 4 E4B to connect tensor foundations, multimodal model execution, and a complete TensorSharp inference application. [View the paperback on Amazon](https://www.amazon.com/dp/B0H9P44QZZ).
-
 | Property | Value |
 |---|---|
 | Provider | Google |
@@ -62,7 +60,7 @@ artifact, a normal native build, and a native GGML GPU backend. Verification is
 at the E4B Q8_0 family/path level; it does not assert that a particular public
 file checksum was the benchmark input. This copy/paste block is for
 Linux + NVIDIA; platform-specific backend choices follow it. On a new machine,
-install and verify the [.NET 10 SDK](../../DEVELOPMENT.md#install-the-net-10-sdk)
+install and verify the [.NET 11 SDK](../../DEVELOPMENT.md#install-the-net-10-sdk)
 before running the build command; the runtime alone is not sufficient.
 
 ```bash

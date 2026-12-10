@@ -143,7 +143,7 @@ public sealed class CodeArtifactRouteTests : IDisposable
         var call = new ToolCall
         {
             Name = "shell",
-            Arguments = new Dictionary<string, object>(StringComparer.Ordinal)
+            Arguments = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["command"] = "printf '%PDF-1.7\\n' > report.pdf",
             },

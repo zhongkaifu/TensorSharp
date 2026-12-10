@@ -16,7 +16,7 @@
 <main class="content" id="content">
   <div class="breadcrumb"><a href="index_zh-cn.html">首页</a> › 概览与架构</div>
   <h1>概览与架构</h1>
-  <p class="lede">TensorSharp 在本地加载 GGUF 模型，通过 .NET 应用提供推理。命令行、HTTP 服务与 TensorAgent 共用引擎能力，但宿主进入引擎的路径不同。</p>
+  <p class="lede">TensorSharp 在本地加载 GGUF 模型及受支持的 Safetensors 检查点，通过 .NET 应用提供推理。命令行、HTTP 服务与 TensorAgent 共用引擎能力，但宿主进入引擎的路径不同。</p>
   <nav class="architecture-links" aria-label="概览目录"><a href="#what">选择入口</a><a href="#architecture">架构图</a><a href="#flow">请求过程</a><a href="#structure">查源码</a><a href="#status">支持边界</a></nav>
   <h2 id="what">先选择你的入口</h2>
   <ul>
@@ -66,6 +66,7 @@
     <tr><td>缓存、批处理与多 GPU 如何组合？</td><td><a href="advanced_zh-cn.html">高级功能</a>与<a href="distributed_zh-cn.html">多 GPU / 多节点</a></td></tr>
   </tbody></table></div>
   <h2 id="status">先确认支持与验证边界</h2>
+  <p><a href="models-text_zh-cn.html#qwen4">Qwen4-35B-A3B</a> 发布版通过现有 <code>qwen4exp</code> 共享运行时接入；Unsloth 保留 NextN block 的 GGUF 用 <code>--spec</code> 启用内嵌 MTP，无需单独的 <code>--draft-model</code>。提供 Metal / CUDA 配置、Qwen4 专用聊天模板与 TensorAgent 48 GB 档条目；模型卡列出已记录的设备运行及验证范围。</p>
   <p>一种能力能被配置，不等于每个模型、量化、后端和设备都验证过。通用算子可以回退到 CPU；专用执行器有明确的要求，不支持的组合可能在加载时被拒绝。</p>
   <p>先查<a href="models_zh-cn.html#table">模型支持表</a>与<a href="backends_zh-cn.html#table">后端选择表</a>，再按目标工作负载阅读模型卡。<a href="architecture-reference_zh-cn.html#status">保留的能力与实现细节</a>列出了工具、安全、模态、缓存和多 GPU 的限定；<a href="architecture-reference_zh-cn.html#distribution">源码与发行版本说明</a>保留了原有分发信息。</p>
   <h2 id="business">商业价值</h2>
@@ -73,7 +74,7 @@
   <div class="card-grid">
     <div class="card"><div class="ic">🔒</div><h3>数据隐私与合规</h3><p>本地推理与知识库存储在自己的硬件上运行。下载、启用网络的工具与显式配置的外部伴随服务遵循宿主配置。</p></div>
     <div class="card"><div class="ic">💸</div><h3>成本可预测</h3><p>没有按 token 计费的 API。容量受限于你本就已预算的硬件。</p></div>
-    <div class="card"><div class="ic">🧩</div><h3>无供应商锁定</h3><p>来自 Hugging Face 的开放 GGUF 模型，以及现有工具已支持的 OpenAI / Ollama 兼容接口。</p></div>
+    <div class="card"><div class="ic">🧩</div><h3>无供应商锁定</h3><p>通过兼容 OpenAI / Ollama 的接口运行 GGUF 模型或受支持的 Hugging Face Safetensors 检查点。</p></div>
     <div class="card"><div class="ic">🏗️</div><h3>.NET 原生集成</h3><p>将推理嵌入现有 C# 服务，而非桥接到外部运行时。</p></div>
     <div class="card"><div class="ic">📈</div><h3>单机即可扩展</h3><p>连续批处理用单个托管模型服务大量并发用户。</p></div>
     <div class="card"><div class="ic">🔁</div><h3>轻松迁移</h3><p>把现有 OpenAI SDK 代码指向 <code>http://localhost:5000/v1</code>，应用无需改动。</p></div>

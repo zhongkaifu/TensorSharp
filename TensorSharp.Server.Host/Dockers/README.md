@@ -184,13 +184,13 @@ NVIDIA path).
 ## What differs from the CPU Dockerfile
 
 1. **Build stage** is based on `nvidia/cuda:<ver>-devel-ubuntu22.04` (provides
-   `nvcc` + cuBLAS headers) with the .NET 10 SDK installed via the official
+   `nvcc` + cuBLAS headers) with the .NET 11 SDK installed via the official
    script. `TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON` makes `dotnet build` compile
    the native GGML bridge with the **ggml-cuda** backend (it runs
    `build-linux.sh --cuda`), and the direct-CUDA PTX kernels are compiled too.
 2. **Runtime stage** is based on `nvidia/cuda:<ver>-runtime-ubuntu22.04`
    (provides the CUDA runtime + cuBLAS shared libraries the bridge loads at
-   runtime), with the ASP.NET Core 10 runtime installed via the script. It
+   runtime), with the ASP.NET Core 11 runtime installed via the script. It
    creates the UID‑1000 user Spaces run as, downloads the model, and launches
    with `--backend ggml_cuda`.
 

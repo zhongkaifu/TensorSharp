@@ -88,7 +88,7 @@ namespace TensorSharp.Graph
         public static DiffusionProductsPath? FromEnvironment() => FromValue(Environment.GetEnvironmentVariable(EnvironmentVariable));
 
         /// <summary><see cref="FromEnvironment"/> for a given variable value (tests read it without the process environment).</summary>
-        public static DiffusionProductsPath? FromValue(string value)
+        public static DiffusionProductsPath? FromValue(string? value)
         {
             if (string.IsNullOrWhiteSpace(value)) return null;
             if (!TryParse(value, out DiffusionProductsPath path))
@@ -117,7 +117,7 @@ namespace TensorSharp.Graph
             ProcessSettings.Claim(ProcessSetting, Name(path ?? Default), owner);
 
         /// <summary><see cref="Claim"/> that returns the conflict (the first value stays in force) instead of throwing it.</summary>
-        public static bool TryClaim(DiffusionProductsPath? path, string owner, out ProcessSettingConflictException conflict) =>
+        public static bool TryClaim(DiffusionProductsPath? path, string owner, [System.Diagnostics.CodeAnalysis.NotNullWhen(false)] out ProcessSettingConflictException? conflict) =>
             ProcessSettings.TryClaim(ProcessSetting, Name(path ?? Default), owner, out conflict);
 
         /// <summary>Whether a backend has an int8 route for the DiT's products (ggml_cuda, ggml_metal).</summary>
@@ -129,7 +129,7 @@ namespace TensorSharp.Graph
         /// the products then run as stored, as they did with <c>TS_H3_INT8_MATMUL</c>. On ggml_metal, <c>int8-all</c>'s VAE
         /// part is ggml_cuda's only (the DiT's products take int8 there), and a GPU without the Metal 4 tensor API is reported
         /// by the native library when the first product would run.</summary>
-        public static string IgnoredOn(DiffusionProductsPath? chosen, string backend)
+        public static string? IgnoredOn(DiffusionProductsPath? chosen, string backend)
         {
             if (chosen is not ({ } path) || path == DiffusionProductsPath.Bf16) return null;
             if (string.Equals(backend, "ggml_cuda", StringComparison.OrdinalIgnoreCase)) return null;

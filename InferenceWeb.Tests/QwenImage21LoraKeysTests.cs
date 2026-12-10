@@ -84,7 +84,7 @@ public sealed class QwenImage21LoraKeysTests
     [InlineData("base_model.model.transformer_blocks.0.attn.to_k.lora_B.my_style.weight", "my_style")]
     [InlineData("transformer.transformer_blocks.0.attn.to_k.lora_A.weight", null)]
     [InlineData("diffusion_model.transformer_blocks.0.attn.to_k.lora_down.weight", null)]
-    public void Resolve_ReportsThePeftAdapterSlot(string key, string slot)
+    public void Resolve_ReportsThePeftAdapterSlot(string key, string? slot)
     {
         var resolved = QwenImage21LoraKeys.Resolve(key, out _, out string actual);
 

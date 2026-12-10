@@ -165,7 +165,7 @@ public sealed class LoopbackServerTests : IDisposable
         // A generation that keeps talking, so the disconnect is found by a frame that
         // cannot be written rather than by a keep-alive. The frame that already arrived
         // is what says it had started.
-        async IAsyncEnumerable<object> Generation(CancellationToken ct)
+        async IAsyncEnumerable<object> Generation([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
         {
             using CancellationTokenRegistration stop = ct.Register(() => cancelled.TrySetResult());
             for (int i = 0; i < 100_000; i++)
@@ -246,7 +246,7 @@ public sealed class LoopbackServerTests : IDisposable
         Assert.True(log.Entries.Count == 0,
             "a reader that walked away was reported as a failed request: " + string.Join(" | ", log.Entries));
 
-        async IAsyncEnumerable<object> Prefill(CancellationToken ct)
+        async IAsyncEnumerable<object> Prefill([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
         {
             using CancellationTokenRegistration stop = ct.Register(() => cancelled.TrySetResult());
             yield return new { token = "first" };
@@ -263,7 +263,7 @@ public sealed class LoopbackServerTests : IDisposable
     }
 
     /// <summary>One frame, then the silence of a model reading a long prompt.</summary>
-    private static async IAsyncEnumerable<object> OneFrameThenSilence(CancellationToken ct)
+    private static async IAsyncEnumerable<object> OneFrameThenSilence([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         yield return new { token = "first" };
         await Task.Delay(Timeout.InfiniteTimeSpan, ct);
@@ -525,7 +525,7 @@ public sealed class LoopbackServerTests : IDisposable
         Assert.Equal("{\"pong\":true}", await http.GetStringAsync(server.BaseUrl + "/api/ping").WaitAsync(Bound));
         Assert.True(log.Entries.Count == 0, "a healthy listener was warned about: " + string.Join(" | ", log.Entries));
 
-        async IAsyncEnumerable<object> FirstThenWhenReleased(CancellationToken ct)
+        async IAsyncEnumerable<object> FirstThenWhenReleased([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
         {
             yield return new { token = "first" };
             await release.Task.WaitAsync(ct);
@@ -617,7 +617,7 @@ public sealed class LoopbackServerTests : IDisposable
         Assert.True(await reader.EndsAsync(TimeSpan.FromSeconds(5)),
             "the stream of the retired listener is still open to its reader after the restart");
 
-        async IAsyncEnumerable<object> Prefill(CancellationToken ct)
+        async IAsyncEnumerable<object> Prefill([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
         {
             using CancellationTokenRegistration stop = ct.Register(() => cancelled.TrySetResult());
             yield return new { token = "first" };

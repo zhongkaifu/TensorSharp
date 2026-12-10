@@ -22,6 +22,7 @@ using TensorSharp.Models;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Scheduling.PrefixCache;
+using TensorSharp.Runtime.Speculative;
 using TensorSharp.Server;
 
 namespace InferenceWeb.Tests;
@@ -37,10 +38,11 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
     }
 
-    private static SchedulerConfig Configuration(bool prefixCache = true) => new()
+    private static SchedulerConfig Configuration(bool prefixCache = true, bool speculationEnabled = false) => new()
     {
         BlockSize = 8, NumBlocks = 256, MaxNumBatchedTokens = 64, MaxNumRunningSequences = 4,
         MaxPrefillChunkSize = 16, SoloPrefillChunkSize = 64, EnablePrefixCaching = prefixCache, StopRepetition = false,
+        Speculation = new SpeculationOptions { Enabled = speculationEnabled },
     };
 
     private static List<int> Tokens(int count, int start = 1) => Enumerable.Range(start, count).ToList();
@@ -68,6 +70,57 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
             cache.Append(next);
         }
         return output;
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    public async Task UnifiedIntermediateChunksCanOmitLogitsAndMayDecline(
+        bool supportsPrefillWithoutLogits, bool decline, bool speculationEnabled)
+    {
+        var model = new UnifiedOnlyOracle
+        {
+            RowIO = true, PrefillWithoutLogits = supportsPrefillWithoutLogits, DeclineRowIO = decline,
+        };
+        using var engine = new InferenceEngine(model, Configuration(prefixCache: false, speculationEnabled: speculationEnabled), NullLogger.Instance);
+        List<int> prompt = Tokens(192);
+        var request = new SequenceState("prompt", prompt, 4, 8, SamplingConfig.Greedy, sharedPrefixTokens: 128);
+
+        await Run(engine, request);
+
+        Assert.Null(request.Error);
+        Assert.Equal(Expected(prompt, request.MaxNewTokens), request.OutputTokens);
+        Assert.Equal(supportsPrefillWithoutLogits ? new[] { 64 } : Array.Empty<int>(), model.LogitlessEnds);
+        Assert.Equal(!supportsPrefillWithoutLogits || decline, model.ScoredEnds.Contains(64));
+        Assert.Contains(128, model.ScoredEnds);
+        Assert.Contains(192, model.ScoredEnds);
+    }
+
+    [Fact]
+    public async Task UnifiedIntermediateChunkKeepsTheHeadBesideAFinalChunk()
+    {
+        var model = new UnifiedOnlyOracle { RowIO = true, PrefillWithoutLogits = true };
+        var gate = new ComputeGate();
+        gate.Close();
+        using var engine = new InferenceEngine(model, Configuration(prefixCache: false), NullLogger.Instance) { ComputeGate = gate };
+        SequenceState shortRequest = Request("short", Tokens(16), maxNew: 3);
+        SequenceState longRequest = Request("long", Tokens(32), maxNew: 3);
+        InferenceRequestHandle first = engine.SubmitRequest(shortRequest);
+        InferenceRequestHandle second = engine.SubmitRequest(longRequest);
+        gate.Open();
+
+        await Task.WhenAll(first.Completion, second.Completion).WaitAsync(TimeSpan.FromSeconds(20));
+        await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.Null(shortRequest.Error);
+        Assert.Null(longRequest.Error);
+        Assert.Equal(Expected(shortRequest.PromptTokens, shortRequest.MaxNewTokens), shortRequest.OutputTokens);
+        Assert.Equal(Expected(longRequest.PromptTokens, longRequest.MaxNewTokens), longRequest.OutputTokens);
+        Assert.Equal(2, model.MaxRequestsInOneForward);
+        Assert.Empty(model.LogitlessEnds);
     }
 
     [Fact]
@@ -385,6 +438,11 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     internal string? FailFor;
     internal bool LoseNextMaterializedState;
     internal Action<IReadOnlyList<string>>? BeforeForward;
+    internal bool RowIO;
+    internal bool PrefillWithoutLogits;
+    internal bool DeclineRowIO;
+    internal List<int> LogitlessEnds { get; } = new();
+    internal List<int> ScoredEnds { get; } = new();
     /// <summary>Runs on the engine thread after a request's state was released (a finished request's last step).</summary>
     internal Action<string>? AfterRelease;
 
@@ -438,6 +496,23 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
 
     public bool TryForwardUnified(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, float[][] lastRowLogits,
         float[][]? features = null)
+        => Forward(requestIds, tokens, starts, lastRowLogits, features, wantLogits: null);
+
+    public bool SupportsUnifiedRowIO => RowIO;
+
+    public bool SupportsUnifiedPrefillWithoutLogits => RowIO && PrefillWithoutLogits;
+
+    public bool TryForwardUnifiedRows(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts,
+        float[]?[] inputRows, bool[] wantLogits, float[][] lastRowLogits, float[]?[] lastHidden)
+    {
+        if (!RowIO || inputRows.Any(row => row != null) || lastHidden.Any(row => row != null)) return false;
+        for (int s = 0; s < starts.Length; s++)
+            if (!wantLogits[s]) LogitlessEnds.Add(starts[s] + tokens[s].Length);
+        return !DeclineRowIO && Forward(requestIds, tokens, starts, lastRowLogits, features: null, wantLogits);
+    }
+
+    private bool Forward(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> tokens, int[] starts, float[][] lastRowLogits,
+        float[][]? features, bool[]? wantLogits)
     {
         BeforeForward?.Invoke(requestIds);
         for (int s = 0; s < requestIds.Count; s++)
@@ -452,7 +527,11 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
             OracleCache slot = _slots[requestIds[s]];
             foreach (int t in tokens[s]) slot.Append(t);
             slot.Flush();
-            lastRowLogits[s] = OracleHash.Logits(slot.State, Config.VocabSize);
+            if (wantLogits == null || wantLogits[s])
+            {
+                lastRowLogits[s] = OracleHash.Logits(slot.State, Config.VocabSize);
+                if (RowIO) ScoredEnds.Add(slot.Length);
+            }
             if (features != null) features[s] = null!;
         }
         return true;
@@ -463,6 +542,7 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     /// <summary>Offers the device's greedy picks (all-greedy steps and greedy-rows steps), made here as the host's argmax over
     /// the suppressed tokens' -inf, so a step's tokens are those its requests draw from the logits.</summary>
     internal bool GreedyIds;
+    internal bool GreedyPrefill;
 
     /// <summary>Each greedy forward: "all" for an all-greedy step, else the requests that took an id (in step order), then
     /// "|" and the suppressed tokens.</summary>
@@ -475,6 +555,7 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     internal int ChunkBesideDecodeForwards;
 
     public bool SupportsUnifiedGreedyIds => GreedyIds;
+    public bool SupportsUnifiedGreedyPrefill => GreedyIds && GreedyPrefill;
     public bool SupportsUnifiedGreedySuppression => GreedyIds;
     public bool SupportsUnifiedGreedyRows => GreedyIds;
 

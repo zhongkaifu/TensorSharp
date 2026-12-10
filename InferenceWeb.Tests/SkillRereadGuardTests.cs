@@ -185,7 +185,7 @@ public sealed class SkillRereadGuardTests : IDisposable
     [InlineData("{\"skill\": \"alpha\", \"path\": \"alpha/guide.md\"}", "alpha\nguide.md\n0")]
     [InlineData("{\"skill\": \"alpha\", \"path\": \"./guide.md\", \"offset\": 64}", "alpha\nguide.md\n64")]
     [InlineData("{\"skill\": \"nobody\"}", null)]
-    public void TheReadKeyIsWhatTheReadResolves(string arguments, string expected)
+    public void TheReadKeyIsWhatTheReadResolves(string arguments, string? expected)
     {
         SkillRequestPlan plan = Plan();
         var call = new ToolCall

@@ -4,7 +4,7 @@
        libGgmlOps.so on Linux), MLX from TensorSharp.Backends.MLX/Native/dist. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>disable</Nullable>
     <ProbeGgmlBuildDir>$(MSBuildProjectDirectory)/../../../TensorSharp.GGML.Native/build</ProbeGgmlBuildDir>

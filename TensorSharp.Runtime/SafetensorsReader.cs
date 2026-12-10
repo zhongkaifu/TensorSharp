@@ -322,7 +322,7 @@ namespace TensorSharp.Runtime
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_mappedBase != null) return;
-            _mappedFile ??= MemoryMappedFile.CreateFromFile(_mappedStream, null, 0, MemoryMappedFileAccess.Read,
+            _mappedFile ??= MemoryMappedFile.CreateFromFile(_mappedStream!, null, 0, MemoryMappedFileAccess.Read,
                 HandleInheritability.None, leaveOpen: true);
             _mappedView ??= _mappedFile.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
             byte* viewPtr = null;

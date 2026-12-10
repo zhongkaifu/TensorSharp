@@ -193,6 +193,29 @@ namespace TensorSharp.Runtime
         public bool RendersReasoningEffort { get; init; }
 
         /// <summary>
+        /// The <c>reasoning_effort</c> value this family's template reads, given the request's level
+        /// (<see cref="ReasoningEffort"/>, null when it names none), whether it thinks and the GGUF's template; null
+        /// leaves the variable undefined so the template applies its own default. Unset: the level as a low / medium /
+        /// high template reads it (<see cref="ReasoningEffort.Collapse"/>).
+        ///
+        /// <para>
+        /// Qwen4's template accepts exactly <c>xhigh</c>, <c>high</c>, <c>low</c> and <c>off</c>, raises on any other
+        /// value, and raises again when <c>enable_thinking</c> and the level disagree (thinking off with <c>low</c>,
+        /// which is what a GPT-OSS-style "think: false" request carries), so its levels are mapped here instead of
+        /// failing the render.
+        /// </para>
+        /// </summary>
+        public Func<string?, bool, string?, string?>? TemplateReasoningEffort { get; init; }
+
+        /// <summary>
+        /// True when this family's prompt has a level of its own for OpenAI's <c>xhigh</c> (Muse Spark's reasoning
+        /// strength 512, Inkling 2's effort map). Every other family without <see cref="TemplateReasoningEffort"/>
+        /// renders <c>xhigh</c> as <c>high</c> (<see cref="ReasoningEffort.Collapse"/>), as the request parser read it
+        /// before <c>xhigh</c> became a level of its own.
+        /// </summary>
+        public bool RendersXHighEffort { get; init; }
+
+        /// <summary>
         /// True when this family's template opens every conversation with the same
         /// preamble even without system messages or tools (Muse Spark's system header
         /// with its knowledge cutoff, date and reasoning level). That preamble is then
@@ -360,6 +383,16 @@ namespace TensorSharp.Runtime
         /// </para>
         /// </summary>
         public bool RendersAssistantReasoning { get; init; }
+
+        /// <summary>
+        /// With <see cref="RendersAssistantReasoning"/>: the template renders the reasoning of EVERY past assistant turn,
+        /// not only of the tool-calling rounds of the turn in progress, so every assistant message's reasoning is handed
+        /// over. Qwen4's template keeps all past reasoning by default (<c>preserve_thinking</c> unset is true:
+        /// <c>&lt;think&gt;reasoning&lt;/think&gt;answer</c> for each earlier turn), the format the model was trained on; a
+        /// client that sends <c>reasoning_content</c> back gets that prompt, as on vLLM and SGLang. Turns replayed from
+        /// the cache's raw tokens are unaffected (their reasoning is in the tokens).
+        /// </summary>
+        public bool RendersReasoningOfEveryTurn { get; init; }
 
         /// <summary>
         /// Whether this protocol may splice a past assistant tool-call round's exact

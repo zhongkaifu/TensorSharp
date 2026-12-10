@@ -171,13 +171,14 @@ namespace TensorSharp.Graph
         /// layer, the activation (0 SwiGLU, 1 GPT-OSS's clamped SwiGLU at Fp alpha and limit, 2 GeGLU, 3 relu(up)^2, 4
         /// DeepSeek V4.1's clamped SwiGLU: the gate clamped to (-inf, Fp limit], the up product to [-limit, limit],
         /// then silu(gate) * up), a fused gate|up stack, per-route up scales (srcs[6]), the experts' biases (Ip[4] = 1:
-        /// srcs[6..8] the gate, up and down stacks' F32 [n_ff, E], [n_ff, E], [n, E]). Result [n, rows] = sum over k of
-        /// w * down(silu(gate x) * up x) for each row's experts. An executor with <see
+        /// srcs[6..8] the gate, up and down stacks' F32 [n_ff, E], [n_ff, E], [n, E]), or the SwiGLU outer-scale mask
+        /// (Ip[5]: bits 0..2 select the F32 vectors for gate, up and down in srcs[6..8], one scale per expert). Result
+        /// [n, rows] = sum over k of w * down(silu(gate x) * up x) for each row's experts. An executor with <see
         /// cref="GraphCapabilities.HostExperts"/> pauses the program there (an accelerator tier registered for the gate
         /// stack runs the routes it holds); the others do not take it. Schema: operands x, ids, route_weights, gate,
         /// up, down, [extra_0], [extra_1], [extra_2], [next_router], [next_gate]; ip [layer], [activation],
-        /// [fused_gate_up], [route_up_scales], [expert_biases]; fp [alpha], [limit] (bracketed slots may be left
-        /// out).</summary>
+        /// [fused_gate_up], [route_up_scales], [expert_biases], [expert_scales]; fp [alpha], [limit] (bracketed slots
+        /// may be left out).</summary>
         MoeHostExperts = 54,
         /// <summary>A lightning indexer's scores (ggml_lightning_indexer): srcs q [d, heads, rows], keys [d, 1, n], the
         /// heads' weights [heads, rows] and a mask [n, rows] (F16). Result [n, rows] = sum over heads of weight *
@@ -240,6 +241,11 @@ namespace TensorSharp.Graph
         /// g = min(gate, limit) and u = clamp(up, -limit, limit), the result is g * sigmoid(alpha * g) * (u + 1).
         /// Schema: operands gate, up; fp [alpha], [limit] (bracketed slots may be left out).</summary>
         SwigluOai = 75,
+        /// <summary>Lookup a contiguous sequence of unsigned bytes in an F32 table of 256 values. Packed is I32 with
+        /// four bytes per word in least-significant-first order, rounded up for the last word. Result [Width, Rows] is
+        /// F32, with the selected entries copied without arithmetic. Schema: operands packed, table; ip width,
+        /// rows.</summary>
+        ByteLookup = 76,
         /// <summary>A hyper-connection's Sinkhorn-normalized stream mixing (DeepSeek V4's mHC, ggml_dsv4_hc_comb): srcs
         /// mixes [(2 + hc) hc, n] (F32; hc from the width, 4 on the released models), scale [3 or more] and base [(2 +
         /// hc) hc]. Ip: the Sinkhorn iterations (1 or more); fp: eps. With l[dst, src, t] = mixes[2 hc + dst + hc src,
@@ -247,30 +253,30 @@ namespace TensorSharp.Graph
         /// row is divided by eps + its sum over src, and iterations 1 .. Iters - 1 each divide every src column by eps
         /// + its sum over dst, then every dst row again. Result F32 [hc (dst), hc (src), n]. Schema: operands mixes,
         /// scale, base; ip iters; fp eps.</summary>
-        HcComb = 76,
+        HcComb = 77,
         /// <summary>A hyper-connection's stream collapse (ggml_dsv4_hc_pre): x [n_embd, hc, n] and weights [hc, n]
         /// (F32) -> [n_embd, n], result[i, t] = sum over h of x[i, h, t] * weights[h, t]. Schema: operands x,
         /// weights.</summary>
-        HcPre = 77,
+        HcPre = 78,
         /// <summary>A hyper-connection's stream update (ggml_dsv4_hc_post): x [n_embd, n], residual [n_embd, hc, n],
         /// post [hc, n] and comb [hc (dst), hc (src), n] (F32) -> [n_embd, hc, n], result[i, dst, t] = x[i, t] *
         /// post[dst, t] + sum over src of residual[i, src, t] * comb[dst, src, t]; without comb the identity
         /// (residual[i, dst, t]). Schema: operands x, residual, post, [comb] (bracketed slots may be left
         /// out).</summary>
-        HcPost = 78,
+        HcPost = 79,
         /// <summary>DeepSeek V4.1's trained cache rounding (TensorSharp.GGML.Native/dsv41_quant.h): x F32 with ne0 a
         /// whole number of blocks, the blocks along ne0. Each value is rounded to BF16, each block takes a scale from
         /// its largest BF16 magnitude, the value is divided by the scale, coded and decoded, multiplied back and
         /// rounded to BF16 again. Ip[0] the mode: 0 FP8 E4M3 values with an E8M0 (power of two) scale, blocks of 32; 1
         /// MXFP4 (E2M1 values, E8M0 scale), blocks of 32; 2 NVFP4 (E2M1 values, an E4M3 scale), blocks of 16. Result
         /// F32, x's shape; every executor answers bit for bit. Schema: operands x; ip mode.</summary>
-        QuantRound = 79,
+        QuantRound = 80,
         /// <summary>Each row's maximum over blocks of Block columns (DeepSeek V4.1's candidate filter): x F32 [ne0,
         /// ne1, ne2, ne3] -> [ceil(ne0 / Block), ne1, ne2, ne3], the last block of a row holding what remains, a block
         /// of -inf values -inf (not ggml_pool_1d's -FLT_MAX). pins (I32, one a row): a row's block holding column
         /// pins[row] is +inf; a negative pin, or one past the row, pins nothing. Schema: operands x, [pins]; ip block
         /// (bracketed slots may be left out).</summary>
-        PoolMax1d = 80,
+        PoolMax1d = 81,
     }
 
     /// <summary>An op's structure as the schema defines it: how many operands, integer and float parameters every
@@ -287,9 +293,9 @@ namespace TensorSharp.Graph
         /// <summary>The ABI hash of the schema's structure (codes, names, slots, bounds, defaults): the native bridge
         /// reports its own (TSGgml_GraphSchemaHash), and a mismatch is refused when the GGML backend
         /// initializes.</summary>
-        public const string Hash = "e08b0ac8268e5d90";
+        public const string Hash = "cd60ddb3e016d470";
 
-        private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[81];
+        private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[82];
 
         static GraphOpSchema()
         {
@@ -346,7 +352,7 @@ namespace TensorSharp.Graph
             s_signatures[51] = new GraphOpSignature(GraphOp.Swiglu, 1, 1, 0, 0, 0, 0);
             s_signatures[52] = new GraphOpSignature(GraphOp.Geglu, 1, 1, 0, 0, 0, 0);
             s_signatures[53] = new GraphOpSignature(GraphOp.RopeMulti, 2, 3, 6, 7, 6, 6);
-            s_signatures[54] = new GraphOpSignature(GraphOp.MoeHostExperts, 6, 11, 0, 5, 0, 2);
+            s_signatures[54] = new GraphOpSignature(GraphOp.MoeHostExperts, 6, 11, 0, 6, 0, 2);
             s_signatures[55] = new GraphOpSignature(GraphOp.LightningIndexer, 4, 4, 0, 0, 0, 0);
             s_signatures[56] = new GraphOpSignature(GraphOp.TopKMask, 2, 5, 0, 3, 0, 0);
             s_signatures[57] = new GraphOpSignature(GraphOp.AllReduce, 1, 1, 0, 0, 0, 0);
@@ -358,11 +364,12 @@ namespace TensorSharp.Graph
             s_signatures[73] = new GraphOpSignature(GraphOp.CumSum, 1, 1, 0, 0, 0, 0);
             s_signatures[74] = new GraphOpSignature(GraphOp.SsmScan, 7, 7, 0, 1, 0, 0);
             s_signatures[75] = new GraphOpSignature(GraphOp.SwigluOai, 2, 2, 0, 0, 0, 2);
-            s_signatures[76] = new GraphOpSignature(GraphOp.HcComb, 3, 3, 1, 1, 1, 1);
-            s_signatures[77] = new GraphOpSignature(GraphOp.HcPre, 2, 2, 0, 0, 0, 0);
-            s_signatures[78] = new GraphOpSignature(GraphOp.HcPost, 3, 4, 0, 0, 0, 0);
-            s_signatures[79] = new GraphOpSignature(GraphOp.QuantRound, 1, 1, 1, 1, 0, 0);
-            s_signatures[80] = new GraphOpSignature(GraphOp.PoolMax1d, 1, 2, 1, 1, 0, 0);
+            s_signatures[76] = new GraphOpSignature(GraphOp.ByteLookup, 2, 2, 2, 2, 0, 0);
+            s_signatures[77] = new GraphOpSignature(GraphOp.HcComb, 3, 3, 1, 1, 1, 1);
+            s_signatures[78] = new GraphOpSignature(GraphOp.HcPre, 2, 2, 0, 0, 0, 0);
+            s_signatures[79] = new GraphOpSignature(GraphOp.HcPost, 3, 4, 0, 0, 0, 0);
+            s_signatures[80] = new GraphOpSignature(GraphOp.QuantRound, 1, 1, 1, 1, 0, 0);
+            s_signatures[81] = new GraphOpSignature(GraphOp.PoolMax1d, 1, 2, 1, 1, 0, 0);
         }
 
         /// <summary>Every op of the schema, in code order.</summary>
@@ -433,6 +440,7 @@ namespace TensorSharp.Graph
             GraphOp.CumSum,
             GraphOp.SsmScan,
             GraphOp.SwigluOai,
+            GraphOp.ByteLookup,
             GraphOp.HcComb,
             GraphOp.HcPre,
             GraphOp.HcPost,
@@ -551,7 +559,7 @@ namespace TensorSharp.Graph
             (GraphOp.RopeMulti, 'i') => "nDims, mode, nCtxOrig, section0, section1, section2, [section3]",
             (GraphOp.RopeMulti, 'f') => "freqBase, freqScale, extFactor, attnFactor, betaFast, betaSlow",
             (GraphOp.MoeHostExperts, 'o') => "x, ids, routeWeights, gate, up, down, [extra0], [extra1], [extra2], [nextRouter], [nextGate]",
-            (GraphOp.MoeHostExperts, 'i') => "[layer], [activation], [fusedGateUp], [routeUpScales], [expertBiases]",
+            (GraphOp.MoeHostExperts, 'i') => "[layer], [activation], [fusedGateUp], [routeUpScales], [expertBiases], [expertScales]",
             (GraphOp.MoeHostExperts, 'f') => "[alpha], [limit]",
             (GraphOp.LightningIndexer, 'o') => "q, keys, headWeights, mask",
             (GraphOp.TopKMask, 'o') => "mask, picks, [score], [cells], [extra]",
@@ -570,6 +578,8 @@ namespace TensorSharp.Graph
             (GraphOp.SsmScan, 'i') => "[statesKept]",
             (GraphOp.SwigluOai, 'o') => "gate, up",
             (GraphOp.SwigluOai, 'f') => "[alpha], [limit]",
+            (GraphOp.ByteLookup, 'o') => "packed, table",
+            (GraphOp.ByteLookup, 'i') => "width, rows",
             (GraphOp.HcComb, 'o') => "mixes, scale, base",
             (GraphOp.HcComb, 'i') => "iters",
             (GraphOp.HcComb, 'f') => "eps",
@@ -1167,12 +1177,14 @@ namespace TensorSharp.Graph
                 public const int FusedGateUp = 2;
                 public const int RouteUpScales = 3;
                 public const int ExpertBiases = 4;
+                public const int ExpertScales = 5;
                 public const long DefaultLayer = 0;
                 public const long DefaultActivation = 0;
                 public const long DefaultFusedGateUp = 0;
                 public const long DefaultRouteUpScales = 0;
                 public const long DefaultExpertBiases = 0;
-                public const int MinCount = 0, MaxCount = 5;
+                public const long DefaultExpertScales = 0;
+                public const int MinCount = 0, MaxCount = 6;
             }
             public static class Fp
             {
@@ -1326,6 +1338,23 @@ namespace TensorSharp.Graph
                 public const float DefaultAlpha = 1.702f;
                 public const float DefaultLimit = 7f;
                 public const int MinCount = 0, MaxCount = 2;
+            }
+        }
+
+        /// <summary><see cref="GraphOp.ByteLookup"/>'s slots.</summary>
+        public static class ByteLookup
+        {
+            public static class Srcs
+            {
+                public const int Packed = 0;
+                public const int Table = 1;
+                public const int MinCount = 2, MaxCount = 2;
+            }
+            public static class Ip
+            {
+                public const int Width = 0;
+                public const int Rows = 1;
+                public const int MinCount = 2, MaxCount = 2;
             }
         }
 
@@ -2090,7 +2119,7 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>Records <see cref="GraphOp.MoeHostExperts"/>.</summary>
-        public static int EmitMoeHostExperts(this IGraphOpEmitter e, int x, int ids, int routeWeights, int gate, int up, int down, int extra0 = -1, int extra1 = -1, int extra2 = -1, int nextRouter = -1, int nextGate = -1, long? layer = null, long? activation = null, long? fusedGateUp = null, long? routeUpScales = null, long? expertBiases = null, float? alpha = null, float? limit = null)
+        public static int EmitMoeHostExperts(this IGraphOpEmitter e, int x, int ids, int routeWeights, int gate, int up, int down, int extra0 = -1, int extra1 = -1, int extra2 = -1, int nextRouter = -1, int nextGate = -1, long? layer = null, long? activation = null, long? fusedGateUp = null, long? routeUpScales = null, long? expertBiases = null, long? expertScales = null, float? alpha = null, float? limit = null)
         {
             Span<int> srcs = stackalloc int[11];
             srcs[0] = x;
@@ -2111,8 +2140,9 @@ namespace TensorSharp.Graph
             if (nextRouter >= 0) { if (ns != 9) throw new ArgumentException("MoeHostExperts: optional operand nextRouter follows one left out"); ns = 10; }
             if (nextGate >= 0) { if (ns != 10) throw new ArgumentException("MoeHostExperts: optional operand nextGate follows one left out"); ns = 11; }
             srcs = srcs[..ns];
-            Span<long> ip = stackalloc long[5];
+            Span<long> ip = stackalloc long[6];
             int nip = 0;
+            if (expertScales.HasValue && nip < 6) nip = 6;
             if (expertBiases.HasValue && nip < 5) nip = 5;
             if (routeUpScales.HasValue && nip < 4) nip = 4;
             if (fusedGateUp.HasValue && nip < 3) nip = 3;
@@ -2123,6 +2153,7 @@ namespace TensorSharp.Graph
             if (nip > 2) ip[2] = fusedGateUp ?? 0;
             if (nip > 3) ip[3] = routeUpScales ?? 0;
             if (nip > 4) ip[4] = expertBiases ?? 0;
+            if (nip > 5) ip[5] = expertScales ?? 0;
             ip = ip[..nip];
             Span<float> fp = stackalloc float[2];
             int nfp = 0;
@@ -2299,6 +2330,18 @@ namespace TensorSharp.Graph
             if (nfp > 1) fp[1] = limit ?? 7f;
             fp = fp[..nfp];
             return e.Op(GraphOp.SwigluOai, srcs, default, fp);
+        }
+
+        /// <summary>Records <see cref="GraphOp.ByteLookup"/>.</summary>
+        public static int EmitByteLookup(this IGraphOpEmitter e, int packed, int table, long width, long rows)
+        {
+            Span<int> srcs = stackalloc int[2];
+            srcs[0] = packed;
+            srcs[1] = table;
+            Span<long> ip = stackalloc long[2];
+            ip[0] = width;
+            ip[1] = rows;
+            return e.Op(GraphOp.ByteLookup, srcs, ip, default);
         }
 
         /// <summary>Records <see cref="GraphOp.HcComb"/>.</summary>

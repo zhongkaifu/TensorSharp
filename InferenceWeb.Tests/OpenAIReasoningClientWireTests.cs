@@ -332,8 +332,10 @@ public sealed class OpenAIReasoningClientWireTests : IDisposable
         Assert.Null(messages[3].Thinking);
     }
 
+    /// <summary>A reasoning item before a function call is that call's turn's reasoning; one
+    /// that nothing follows attaches to nothing.</summary>
     [Fact]
-    public void ResponsesInput_AReasoningItemWithoutAnAssistantMessageAttachesToNothing()
+    public void ResponsesInput_AReasoningItemBeforeAFunctionCallIsThatTurnsReasoning()
     {
         const string input = """
         [
@@ -347,8 +349,12 @@ public sealed class OpenAIReasoningClientWireTests : IDisposable
         using JsonDocument doc = JsonDocument.Parse(input);
         List<ChatMessage> messages = ChatMessageParser.ParseResponsesInput(doc.RootElement, null, Uploads());
 
-        Assert.Equal(new[] { "user", "assistant" }, messages.Select(m => m.Role));
-        Assert.All(messages, m => Assert.Null(m.Thinking));
+        Assert.Equal(new[] { "user", "assistant", "assistant" }, messages.Select(m => m.Role));
+        Assert.Equal("Call the tool.", messages[1].Thinking);
+        Assert.Equal("read", Assert.Single(messages[1].ToolCalls!).Name);
+        Assert.Equal("Done.", messages[2].Content);
+        Assert.Null(messages[2].Thinking);
+        Assert.Null(messages[0].Thinking);
     }
 
     // ---------------------------------------------------------------- surfaces

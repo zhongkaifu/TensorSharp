@@ -27,7 +27,7 @@ namespace TensorSharp.Server.ProtocolAdapters;
 
 public sealed partial class OpenAIResponsesAdapter
 {
-    private async Task SpeechResponseAsync(HttpContext ctx, string requestId, string modelName, string instructions, int maxOutputTokens,
+    private async Task SpeechResponseAsync(HttpContext ctx, string requestId, string modelName, string? instructions, int maxOutputTokens,
         List<ChatMessage> messages, SamplingConfig samplingConfig, SpeechReplyRequest speech, bool stream, bool store, ILogger logger)
     {
         if (!HostedModelGuard.TryEnsureHostedModelLoaded(_svc, modelName,
@@ -90,7 +90,7 @@ public sealed partial class OpenAIResponsesAdapter
                             delta = Convert.ToBase64String(TensorSharp.Models.Lfm3.Lfm3SpeechAudio.Pcm16(samples)),
                         }, ctx.RequestAborted).ConfigureAwait(false);
                     else
-                        pcm.AddRange(samples);
+                        pcm!.AddRange(samples);
                 }
                 if (!string.IsNullOrEmpty(update.Piece))
                 {
@@ -121,8 +121,8 @@ public sealed partial class OpenAIResponsesAdapter
             {
                 type = "output_audio", id = audioId, expires_at = expiresAt, format = speech.Format,
                 data = Convert.ToBase64String(speech.Format == "wav"
-                    ? TensorSharp.Models.Lfm3.Lfm3SpeechAudio.Wav(pcm.ToArray(), rate)
-                    : TensorSharp.Models.Lfm3.Lfm3SpeechAudio.Pcm16(pcm.ToArray())),
+                    ? TensorSharp.Models.Lfm3.Lfm3SpeechAudio.Wav(pcm!.ToArray(), rate)
+                    : TensorSharp.Models.Lfm3.Lfm3SpeechAudio.Pcm16(pcm!.ToArray())),
                 transcript = transcript.ToString(),
             };
         var item = new

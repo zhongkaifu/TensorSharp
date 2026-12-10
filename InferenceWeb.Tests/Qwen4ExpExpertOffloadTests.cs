@@ -319,8 +319,10 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         _output.WriteLine($"tsm kernels: {gdnLayers} GDN layers, {hcPasses} hyper-connection passes, {qsaLayers} QSA selections, "
             + $"{attnLayers} QSA attention passes ({cache} cache)");
         // The fixture's 8 layers: 6 GDN, 2 QSA, 16 half-layers with a read (fused, tsm::hc_read_encode) and a scatter each.
+        // Without the fused read ("hcmix") the read's mix is ggml's ggml_dsv4_hc_pre_gated node (the grouped norm's
+        // [n, hc] view is no operand the mix kernel binds): the 16 scatters are the hyper-connection passes.
         Assert.Equal(gdn ? 6 : 0, gdnLayers);
-        Assert.Equal(hc ? 32 : 0, hcPasses);
+        Assert.Equal(hc ? (fusedRead ? 32 : 16) : 0, hcPasses);
         Assert.Equal(fusedRead ? 16 : 0, GgmlBasicOps.TsmHcReadCount() - readBefore);
         Assert.Equal(0, qsaLayers);
         Assert.Equal(attn ? 2 : 0, attnLayers);

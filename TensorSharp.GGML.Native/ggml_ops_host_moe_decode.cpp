@@ -100,6 +100,10 @@ namespace tsg
             int activation = 0;          // 0: silu(gate) * up; 1: GPT-OSS's clamped SwiGLU; 2: gelu_tanh(gate) * up; 3: relu(s up)^2
             int matrices = 2;            // matrices an expert's phase 1 reads: 1 for activation 3 (its up rows, in the gate slot)
             float up_scale[kMaxRows * kMaxUsed] = {};   // activation 3: each route's s
+            float gate_scale[kMaxRows * kMaxUsed] = {};
+            float down_scale[kMaxRows * kMaxUsed] = {};
+            bool scaled_swiglu = false;
+            bool scaled_down = false;
             float swiglu_limit = 0.0f;   // HostMoeSegment::swiglu_limit
             float oai_alpha = 1.702f, oai_limit = 7.0f;   // activation 1
             // Activation 1 (GPT-OSS): each route's expert bias rows (null: none).
@@ -213,6 +217,12 @@ namespace tsg
                     const float gi = g[i];
                     h[i] = 0.5f * gi * (1.0f + std::tanh(0.7978845608028654f * (gi + 0.044715f * gi * gi * gi))) * u[i];
                 }
+            else if (j.scaled_swiglu)
+                for (int i = 0; i < j.n_ff; ++i)
+                {
+                    const float gi = g[i] * j.gate_scale[e];
+                    h[i] = gi / (1.0f + std::exp(-gi)) * (u[i] * j.up_scale[e]);
+                }
             else
                 for (int i = 0; i < j.n_ff; ++i)
                     h[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i];
@@ -237,11 +247,13 @@ namespace tsg
                 const std::uint8_t* base = j.down[expert_base + e];
                 const void* hq = j.hq + (std::size_t)(expert_base + e) * j.hq_row;
                 const float w = j.weight[expert_base + e];
+                const float scale = j.down_scale[expert_base + e];
                 const float* db = j.down_b[expert_base + e];
                 for (int r = r0; r < r1; ++r)
                 {
                     float s = 0.0f;
                     j.down_dot(j.n_ff, &s, 0, base + (std::size_t)r * j.down_row, 0, hq, 0, 1);
+                    if (j.scaled_down) s *= scale;
                     if (db != nullptr) s += db[r];
                     acc[r - r0] += w * s;
                 }
@@ -264,6 +276,8 @@ namespace tsg
             for (int r = r0; r < r1; ++r)
                 j.down_dot(j.n_ff, projected + r, 0,
                     base + (std::size_t)r * j.down_row, 0, hq, 0, 1);
+            if (j.scaled_down)
+                for (int r = r0; r < r1; ++r) projected[r] *= j.down_scale[e];
             if (const float* db = j.down_b[e])
                 for (int r = r0; r < r1; ++r) projected[r] += db[r];
         }
@@ -530,6 +544,7 @@ namespace tsg
             || (hm.activation != 0 && hm.activation != 1 && hm.activation != 2 && hm.activation != 3) || (one && hm.up_data != nullptr)
             || (up_scales != nullptr && !one) || (oai && hm.up_data == nullptr)
             || (hm.activation != 0 && hm.swiglu_limit > 0.0f) || (!oai && (hm.gate_bias || hm.up_bias || hm.down_bias))
+            || (hm.has_expert_scales() && (hm.activation != 0 || fused || hm.swiglu_limit > 0.0f))
             || hm.n_used <= 0 || hm.n_used > kMaxUsed || hm.num_experts <= 0
             || hm.gate_data == nullptr || hm.down_data == nullptr
             || x == nullptr || ids == nullptr || weights == nullptr || out == nullptr)
@@ -659,9 +674,14 @@ namespace tsg
             j.up[k] = one ? nullptr : resolved[parts * k + 1];
             j.down[k] = resolved[parts * k + parts - 1];
             j.weight[k] = weights[k];
-            j.up_scale[k] = up_scales != nullptr ? up_scales[k] : 1.0f;
+            j.gate_scale[k] = hm.expert_scales[0] != nullptr ? hm.expert_scales[0][ids[k]] : 1.0f;
+            j.up_scale[k] = up_scales != nullptr ? up_scales[k]
+                : hm.expert_scales[1] != nullptr ? hm.expert_scales[1][ids[k]] : 1.0f;
+            j.down_scale[k] = hm.expert_scales[2] != nullptr ? hm.expert_scales[2][ids[k]] : 1.0f;
             j.skip[k] = skip != nullptr && skip[k] != 0;
         }
+        j.scaled_swiglu = hm.expert_scales[0] != nullptr || hm.expert_scales[1] != nullptr;
+        j.scaled_down = hm.expert_scales[2] != nullptr;
         if (n_rows > 1)
         {
             const int m = j.matrices;

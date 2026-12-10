@@ -278,6 +278,13 @@ namespace TensorSharp.MLX
         /// </summary>
         public static bool TryGatherExpertMatmul(Tensor result, Tensor x, Tensor lhsIndices, Tensor rhsIndices, IntPtr stackKey,
             IntPtr stackData, int ggmlType, long ne0, long ne1, int experts, long totalRawBytes)
+            => TryGatherExpertMatmul(result, x, lhsIndices, rhsIndices, stackKey, stackData, ggmlType,
+                ne0, ne1, experts, totalRawBytes, sortedIndices: false);
+
+        /// <summary>The sorted variant takes pre-gathered input rows in expert order, with no explicit LHS indices.
+        /// The executor validates the sorted routing and applies MLX's minimum route-density threshold.</summary>
+        internal static bool TryGatherExpertMatmul(Tensor result, Tensor x, Tensor lhsIndices, Tensor rhsIndices, IntPtr stackKey,
+            IntPtr stackData, int ggmlType, long ne0, long ne1, int experts, long totalRawBytes, bool sortedIndices)
         {
             if (result?.Storage is not MlxStorage resultStorage || x?.Storage is not MlxStorage xStorage
                 || rhsIndices?.Storage is not MlxStorage rhsStorage || (lhsIndices != null && lhsIndices.Storage is not MlxStorage))
@@ -290,7 +297,7 @@ namespace TensorSharp.MLX
             if (result.ElementCount() != routes * ne1 || x.ElementCount() % ne0 != 0 || (lhsIndices != null && lhsIndices.ElementCount() != routes))
                 return false;
             int xRows = checked((int)(x.ElementCount() / ne0));
-            if (lhsIndices == null && xRows != 1) return false;
+            if (sortedIndices ? lhsIndices != null || xRows != routes : lhsIndices == null && xRows != 1) return false;
             DeviceWeight w = ExpertStack(resultStorage.DeviceId, stackKey, stackData, ggmlType, ne0, ne1, experts, totalRawBytes);
             if (w == null) return false;
 
@@ -310,7 +317,7 @@ namespace TensorSharp.MLX
                 w3 = ReshapeExperts(w.Weight, experts);
                 s3 = ReshapeExperts(w.Scales, experts);
                 if (w.Biases.IsValid) b3 = ReshapeExperts(w.Biases, experts);
-                product = MlxNative.GatherQuantizedMatmul(x3, w3, s3, b3, lhs, rhs, w.GroupSize, w.Bits, w.Mode, sortedIndices: false);
+                product = MlxNative.GatherQuantizedMatmul(x3, w3, s3, b3, lhs, rhs, w.GroupSize, w.Bits, w.Mode, sortedIndices);
                 if (halfActivations) wide = MlxNative.Astype(product, DType.Float32);
                 flat = MlxNative.Reshape(halfActivations ? wide : product, new[] { checked((int)routes), checked((int)ne1) });
                 SetDeviceResult(result, flat);
@@ -1429,7 +1436,13 @@ namespace TensorSharp.MLX
             try
             {
                 indicesView = indicesStorage.CreateArrayView(indices);
-                if (ggmlType == (int)GgmlTensorType.IQ4_XS)
+                if (ggmlType == (int)GgmlTensorType.IQ4_NL)
+                {
+                    dequantized = MlxNative.Iq4NlGetRows(weight.Weight, indicesView, (int)indices.Sizes[0], (int)ne0);
+                    SetDeviceResult(result, dequantized);
+                    dequantized = default;
+                }
+                else if (ggmlType == (int)GgmlTensorType.IQ4_XS)
                 {
                     dequantized = MlxNative.Iq4XsGetRows(weight.Weight, indicesView, (int)indices.Sizes[0], (int)ne0);
                     SetDeviceResult(result, dequantized);

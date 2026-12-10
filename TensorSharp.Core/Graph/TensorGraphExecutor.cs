@@ -31,6 +31,9 @@ namespace TensorSharp.Graph
         /// <inheritdoc cref="IGraphExecutor.StepSequences"/>
         public virtual int StepSequences { get; set; }
 
+        /// <inheritdoc cref="IGraphExecutor.TakesPrefillHyperConnectionNorm"/>
+        public virtual bool TakesPrefillHyperConnectionNorm(int rows, int hidden, int streams) => false;
+
         protected TensorGraphExecutor(IAllocator allocator)
             => Allocator = allocator ?? throw new ArgumentNullException(nameof(allocator));
 
@@ -90,7 +93,7 @@ namespace TensorSharp.Graph
 
         private static readonly HashSet<GraphOp> s_ops = new()
         {
-            GraphOp.GetRows, GraphOp.Add, GraphOp.Sub, GraphOp.Mul, GraphOp.Div, GraphOp.Scale, GraphOp.ScaleBias, GraphOp.RmsNorm,
+            GraphOp.GetRows, GraphOp.ByteLookup, GraphOp.Add, GraphOp.Sub, GraphOp.Mul, GraphOp.Div, GraphOp.Scale, GraphOp.ScaleBias, GraphOp.RmsNorm,
             GraphOp.L2Norm, GraphOp.MulMat, GraphOp.MulMatId, GraphOp.Silu, GraphOp.Sigmoid, GraphOp.Softplus,
             GraphOp.Exp, GraphOp.Neg, GraphOp.Tanh, GraphOp.Relu, GraphOp.SwigluSplit, GraphOp.Swiglu, GraphOp.Reshape,
             GraphOp.View, GraphOp.Permute, GraphOp.Transpose, GraphOp.Cont, GraphOp.Cast, GraphOp.Cpy, GraphOp.SetRows,
@@ -783,6 +786,15 @@ namespace TensorSharp.Graph
             /// <summary>A mask node's pattern, read once per step (every layer attends under it).</summary>
             public readonly Dictionary<(int, long), AttentionMask> Masks = new();
 
+            // Keep one route plan so a layer can share its permutation without retaining prompt buffers across layers.
+            internal ExpertRoutePlan ExpertRoutes;
+
+            internal void ClearExpertRoutes()
+            {
+                ExpertRoutes?.Dispose();
+                ExpertRoutes = null;
+            }
+
             /// <summary>Tensors that live until the step ends (caches several nodes read: uploaded inputs,
             /// rotary positions, masks); <see cref="Owned"/> is the current node's scratch.</summary>
             public readonly List<Tensor> Lasting = new();
@@ -800,6 +812,7 @@ namespace TensorSharp.Graph
             public readonly int Count;
             public readonly int[] Uses;
             private readonly GraphNode[] _nodes;
+            private readonly HashSet<int> _expertProductsBeforeReduce = new();
 
             /// <summary>Each aliased node's state leaf and byte offset (<see cref="GraphNodeKind.Alias"/>): the session hands
             /// them to the node's op, which may write its result there (<see cref="AliasDestination"/>).</summary>
@@ -840,6 +853,9 @@ namespace TensorSharp.Graph
                             // rows) had been released by then.
                             foreach (int src in e.Srcs ?? Array.Empty<int>())
                                 if (src >= 0 && src < Count) Uses[src]++;
+                            if ((GraphFusion)e.Node == GraphFusion.MoeWeightedReduce && e.Srcs is { Length: > 0 }
+                                && e.Srcs[0] >= 0 && e.Srcs[0] < n && _nodes[e.Srcs[0]].Op == GraphOp.MulMatId)
+                                _expertProductsBeforeReduce.Add(e.Srcs[0]);
                             break;
                     }
                 }
@@ -847,6 +863,9 @@ namespace TensorSharp.Graph
 
             /// <summary>The template keeps <paramref name="node"/> to the end (an output, effect or alias reads it).</summary>
             public bool Pins(int node) => node < Count && Uses[node] >= Forever;
+
+            /// <summary>The expert projection is read by its weighted reduction and the region's ordinary multiply.</summary>
+            public bool ExpertProductFeedsReduce(int node) => Uses[node] == 2 && _expertProductsBeforeReduce.Contains(node);
 
             /// <summary>The streamed entry is the template's node (so its counts apply).</summary>
             public bool Matches(int node, in GraphNode e)
@@ -966,6 +985,7 @@ namespace TensorSharp.Graph
                         else _boundaryPending[e.Node] = 0;
                         break;
                     case GraphNodeKind.Fused:
+                        Run.ClearExpertRoutes();
                         _regionInputs.Push(e.Srcs ?? Array.Empty<int>());
                         if (InRegion) _nested++;
                         else if (_x.ServesRegion((GraphFusion)e.Node) || _x.RunsConcurrently((GraphFusion)e.Node) || _x.RunsTogether((GraphFusion)e.Node)) _region = e;
@@ -1019,6 +1039,7 @@ namespace TensorSharp.Graph
                     Force(w.Node);
                     return;
                 }
+                Run.ClearExpertRoutes();
                 if (_x.TryAlias(Get(w.Node), Get(w.Srcs[0]), w.Bytes)) _x.AliasesInPlace++;
                 else
                 {
@@ -1169,6 +1190,7 @@ namespace TensorSharp.Graph
                 foreach (Tensor t in Run.Owned) t.Dispose();
                 foreach (Tensor t in Run.Lasting) t.Dispose();
                 foreach (Tensor t in Run.Products.Values) t.Dispose();
+                Run.ClearExpertRoutes();
                 Array.Clear(_nodes, 0, _count);
                 Array.Clear(_values, 0, _count);
                 Array.Clear(_state, 0, _count);
@@ -1375,13 +1397,15 @@ namespace TensorSharp.Graph
                 bool aliased = _freeing && _x.TakesAliasDestinations && !_x.AliasDestinationsDisabledForTests
                     && _live.Aliases.TryGetValue(node, out target)
                     && target.Leaf < node && _state[target.Leaf] == Done && _values[target.Leaf].Tensor != null;
+                if (aliased || n.Op is GraphOp.Cpy or GraphOp.SetRows) Run.ClearExpertRoutes();
                 if (aliased) _x._aliasTarget = (Get(target.Leaf), target.Offset);
                 // An add's first operand may take the result in place where the step reads it nowhere else (a product's
                 // output and its bias row).
                 bool donates = !aliased && n.Op == GraphOp.Add && n.Srcs.Length == 2 && n.Srcs[0] != n.Srcs[1] && Donatable(n.Srcs[0], 1);
                 _x._donatesFirst = donates;
                 Value v;
-                try { v = _x.Eval(n, _values, Run); }
+                bool mayReduceSorted = !aliased && _freeing && n.Op == GraphOp.MulMatId && _live.ExpertProductFeedsReduce(node);
+                try { v = _x.Eval(n, _values, Run, mayReduceSorted); }
                 finally
                 {
                     if (aliased) _x._aliasTarget = default;
@@ -1803,6 +1827,9 @@ namespace TensorSharp.Graph
         /// without the alias's copy (the executor shares the result's memory); false runs the copy.</summary>
         protected virtual bool TryAlias(Tensor result, Tensor leaf, long offsetBytes) => false;
 
+        /// <summary>Notify the backend before a graph op may write into an existing tensor's storage.</summary>
+        protected virtual void BeforeTensorWrite(Tensor destination) { }
+
         private (Tensor Leaf, long Offset) _aliasTarget;
 
         /// <summary>Aliases whose op wrote its result in place, and those whose copy ran (tests).</summary>
@@ -1855,6 +1882,7 @@ namespace TensorSharp.Graph
             if (leaf == null || leaf.ElementType != DType.Float32 || !leaf.IsContiguous() || offset % sizeof(float) != 0) return null;
             long first = offset / sizeof(float);
             if (first + elements > leaf.ElementCount()) return null;
+            BeforeTensorWrite(leaf);
             return new Tensor(new[] { elements }, new[] { 1L }, leaf.Storage, leaf.StorageOffset + first);
         }
 
@@ -2422,7 +2450,7 @@ namespace TensorSharp.Graph
 
         // ================================================================ ops
 
-        private Value Eval(GraphNode n, Value[] values, RunState run)
+        private Value Eval(GraphNode n, Value[] values, RunState run, bool mayReduceSorted)
         {
             // A weight product's rows go to the executor unread when it finishes writes left for later to them itself.
             int productRows = n.Op == GraphOp.MulMat && ProductsFinishDeferredRows && values[n.Srcs[0]].Weight != null ? n.Srcs[1] : -1;
@@ -2502,7 +2530,7 @@ namespace TensorSharp.Graph
                     Tensor y = MatMul(a, n.Srcs[1], T(1), run, alone: n.Ip != null && n.Ip.Length > 1 && n.Ip[1] != 0);
                     return new Value { Tensor = y, Relaid = !y.IsContiguous() };
                 }
-                case GraphOp.MulMatId: return V(MatMulId(values[n.Srcs[0]], T(1), values[n.Srcs[2]], run));
+                case GraphOp.MulMatId: return V(MatMulId(values[n.Srcs[0]], T(1), values[n.Srcs[2]], run, mayReduceSorted));
                 case GraphOp.MoeHostExperts:
                     // The placement keeps these experts in host memory: counted apart from fallbacks (GraphPathCounts).
                     _paths.HostExpertOps++;
@@ -2560,6 +2588,7 @@ namespace TensorSharp.Graph
                 case GraphOp.Cpy:
                 {
                     Tensor dst = T(1);
+                    BeforeTensorWrite(dst);
                     CopyInto(dst, Same(T(0), dst, run));
                     return new Value { Tensor = dst };
                 }
@@ -2568,6 +2597,16 @@ namespace TensorSharp.Graph
                     return values[n.Srcs[0]].Weight is { } table
                         ? V(QuantizedRows(table, values[n.Srcs[0]].FirstRow, values[n.Srcs[1]], run))
                         : V(GetRows(T(0), values[n.Srcs[1]], run));
+                case GraphOp.ByteLookup:
+                {
+                    Tensor packed = T(0), lookup = T(1);
+                    long width = Ip(0, 0), rows = Ip(1, 0);
+                    if (width <= 0 || rows <= 0 || width > int.MaxValue / rows
+                        || packed.ElementType != DType.Int32 || lookup.ElementType != DType.Float32
+                        || packed.ElementCount() != (width * rows + 3) / 4 || lookup.ElementCount() != 256)
+                        throw new ArgumentException("ByteLookup requires packed I32 bytes and 256 F32 values for its output shape.");
+                    return V(ByteLookup(Contig(packed, run), Contig(lookup, run), (int)width, (int)rows));
+                }
                 case GraphOp.Concat: return V(Concat(T(0), T(1), (int)Ip(0, 0), run));
                 case GraphOp.Conv2d:
                     return V(Conv2d(T(0), T(1), (int)Ip(0, 1), (int)Ip(1, 1), (int)Ip(2, 0), (int)Ip(3, 0), (int)Ip(4, 1), (int)Ip(5, 1), run));
@@ -2663,7 +2702,7 @@ namespace TensorSharp.Graph
                         Ops.Softmax(s, s);
                     return V(s);
                 }
-                case GraphOp.TopK: return TopK(Contig(T(0), run), (int)Ip(0, 1), run);
+                case GraphOp.TopK: return TopK(Contig(T(0), run), (int)Ip(0, 1), Ip(1, 0) != 0, run);
                 case GraphOp.Argsort: return Argsort(Contig(T(0), run), (int)Ip(0, 0), run);
                 case GraphOp.HcComb:
                     return V(HcComb(Contig(T(0), run), Contig(T(1), run), Contig(T(2), run), (int)Ip(0, 0), Fp(0, 0f), run));
@@ -3070,42 +3109,100 @@ namespace TensorSharp.Graph
         protected virtual Tensor QuantizedMatMulRows(IGraphWeight weight, Tensor x, long firstRow, long rows) => null;
 
         /// <summary>ggml_mul_mat_id(as, b, ids): [as.ne1, K, rows], row (j, t) = expert ids[t, j] · b[t, j or 0].</summary>
-        private Tensor MatMulId(Value experts, Tensor b, Value ids, RunState run)
+        private Tensor MatMulId(Value experts, Tensor b, Value ids, RunState run, bool mayReduceSorted)
         {
             if (experts.Weight is not IGraphExpertWeights set) throw new NotSupportedException("mul_mat_id over weights that are not stacked experts");
             long[] nb = Ne(b);
             long[] nid = Ids(ids);
             int k = (int)nid[0], rows = (int)nid[1];
             // An executor that reads the routes on the device runs them there (nothing read back: the ids may be a device top-K).
-            if (ids.Ints == null && TryDeviceMatMulId(set, b, ids.Tensor, k, rows, run) is { } onDevice)
+            if (ids.Ints == null && TryDeviceMatMulId(set, b, ids.Tensor, k, rows, run, mayReduceSorted) is { } onDevice)
                 return onDevice;
-            int[] selected = Ints(ids);
             if (nb[2] != rows || (nb[1] != 1 && nb[1] != k)) throw new NotSupportedException("mul_mat_id input rows");
+            int stacked = (int)set.Ne2;
+            bool reuse = ReusesExpertRoutePlans && rows >= 32;
+            using ExpertRoutePlan temporary = reuse ? null : new ExpertRoutePlan(this, ids.Tensor, Ints(ids), stacked, rows * k);
+            ExpertRoutePlan plan = temporary;
+            if (reuse)
+            {
+                plan = run.ExpertRoutes;
+                if (plan == null || !plan.Matches(ids.Tensor, stacked))
+                {
+                    run.ClearExpertRoutes();
+                    run.ExpertRoutes = plan = new ExpertRoutePlan(this, ids.Tensor, Ints(ids), stacked, rows * k);
+                }
+            }
             Tensor bc = Contig(b, run);
             using Tensor b2 = bc.View(nb[1] * rows, nb[0]);
-
-            // The routes sorted by expert (counting sort, routes in order within an expert), their rows gathered once, every
-            // expert's product over its run of them (ExpertProducts), then back in route order.
-            int stacked = (int)set.Ne2, routes = rows * k;
-            var offsets = new int[stacked + 1];
-            for (int i = 0; i < routes; i++) offsets[selected[i] + 1]++;
-            for (int e = 0; e < stacked; e++) offsets[e + 1] += offsets[e];
-            var next = (int[])offsets.Clone();
-            var sourceRows = new int[routes];
-            var inverse = new int[routes];
-            for (int i = 0; i < routes; i++)
-            {
-                int at = next[selected[i]]++;
-                sourceRows[at] = nb[1] == 1 ? i / k : i;
-                inverse[i] = at;
-            }
-            Tensor idx = IntTensor(sourceRows, new long[] { routes }, run);
-            Tensor xs = run.Keep(Ops.IndexSelect(null, b2, idx));
-            Tensor sorted = run.Keep(ExpertProducts(set, xs, offsets, run));
-            Tensor order = IntTensor(inverse, new long[] { routes }, run);
-            Tensor flat = run.Keep(Ops.IndexSelect(null, sorted, order));
+            Tensor sorted = run.Keep(ExpertProducts(set, plan.Gather(b, b2, nb[1] == 1 ? k : 1), plan.Offsets, run));
+            Tensor flat = RestoreExpertProductRows(sorted, plan.Order, mayReduceSorted);
+            if (!ReferenceEquals(flat, sorted)) run.Keep(flat);
             return flat.View(rows, k, set.Ne1);
         }
+
+        /// <summary>Restore an expert-sorted product to token and route order. A backend may defer the gather for a
+        /// following weighted reduction; every other reader must see the restored product.</summary>
+        protected virtual Tensor RestoreExpertProductRows(Tensor sorted, Tensor order, bool mayReduceSorted)
+            => Ops.IndexSelect(null, sorted, order);
+
+        /// <summary>A stable partition by expert. Gate and up can also share the gathered rows when their input is the same.</summary>
+        internal sealed class ExpertRoutePlan : IDisposable
+        {
+            private readonly TensorGraphExecutor _executor;
+            private readonly Tensor _ids;
+            private readonly int[] _sortedRoutes;
+            private Tensor _source, _gathered;
+
+            internal readonly int[] Offsets;
+            internal readonly Tensor Order;
+
+            internal ExpertRoutePlan(TensorGraphExecutor executor, Tensor ids, int[] selected, int experts, int routes)
+            {
+                _executor = executor;
+                _ids = ids;
+                Offsets = new int[experts + 1];
+                for (int route = 0; route < routes; route++) Offsets[selected[route] + 1]++;
+                for (int e = 0; e < experts; e++) Offsets[e + 1] += Offsets[e];
+                var next = (int[])Offsets.Clone();
+                var inverse = new int[routes];
+                _sortedRoutes = new int[routes];
+                for (int route = 0; route < routes; route++)
+                {
+                    int at = next[selected[route]]++;
+                    _sortedRoutes[at] = route;
+                    inverse[route] = at;
+                }
+                Order = _executor.NewIntTensor(inverse, new long[] { routes });
+            }
+
+            internal bool Matches(Tensor ids, int experts) => ReferenceEquals(_ids, ids) && Offsets.Length == experts + 1;
+
+            internal Tensor Gather(Tensor source, Tensor input, int routesPerInputRow)
+            {
+                if (ReferenceEquals(_source, source)) return _gathered;
+                _gathered?.Dispose();
+                _gathered = null;
+                _source = null;
+                int[] indices = _sortedRoutes;
+                if (routesPerInputRow != 1)
+                {
+                    indices = new int[_sortedRoutes.Length];
+                    for (int i = 0; i < indices.Length; i++) indices[i] = _sortedRoutes[i] / routesPerInputRow;
+                }
+                using Tensor index = _executor.NewIntTensor(indices, new long[] { indices.Length });
+                _gathered = Ops.IndexSelect(null, input, index);
+                _source = source;
+                return _gathered;
+            }
+
+            public void Dispose()
+            {
+                _gathered?.Dispose();
+                Order.Dispose();
+            }
+        }
+
+        protected virtual bool ReusesExpertRoutePlans => false;
 
         private static long[] Ids(Value v) => Ne(v.Tensor);
 
@@ -3115,6 +3212,11 @@ namespace TensorSharp.Graph
         /// for the default, which reads the routes back, sorts them by expert and runs each expert's run of rows.
         /// </summary>
         protected virtual Tensor TryDeviceMatMulId(IGraphExpertWeights set, Tensor b, Tensor ids, int k, int rows, RunState run) => null;
+
+        /// <summary>The device route can retain a private expert-ordered result for an immediately following weighted
+        /// reduction. Existing device implementations retain their public route-ordered result through the older hook.</summary>
+        protected virtual Tensor TryDeviceMatMulId(IGraphExpertWeights set, Tensor b, Tensor ids, int k, int rows, RunState run,
+            bool mayReduceSorted) => TryDeviceMatMulId(set, b, ids, k, rows, run);
 
         /// <summary>
         /// The routed experts' products of a <see cref="GraphOp.MulMatId"/>: <paramref name="rows"/> [routes, Ne0] sorted by
@@ -3403,6 +3505,7 @@ namespace TensorSharp.Graph
         /// higher index.</summary>
         private Tensor SetRows(Tensor dst, Tensor src, Value ids, RunState run)
         {
+            BeforeTensorWrite(dst);
             // Rows only on the device (a recorded step's varying input): written there.
             if (ids.Ints == null && ids.Tensor != null && TrySetRowsOnDevice(dst, src, ids.Tensor)) return dst;
             int[] rows = Ints(ids);
@@ -3441,6 +3544,19 @@ namespace TensorSharp.Graph
         /// <summary>ggml_set_rows with the row ids on the device ([n] I32 or I64, every higher index of dst one block): false
         /// where this executor has no kernel for it (the ids are then read on the host).</summary>
         protected virtual bool TrySetRowsOnDevice(Tensor dst, Tensor src, Tensor ids) => false;
+
+        protected virtual Tensor ByteLookup(Tensor packed, Tensor table, int width, int rows)
+        {
+            int count = width * rows;
+            int[] words = packed.GetElementsAsInt((int)packed.ElementCount());
+            float[] lut = table.GetElementsAsFloat(256);
+            var values = new float[count];
+            for (int i = 0; i < count; ++i)
+                values[i] = lut[(byte)((uint)words[i / 4] >> (8 * (i % 4)))];
+            var output = new Tensor(Allocator, DType.Float32, rows, width);
+            try { output.SetElementsAsFloat(values); return output; }
+            catch { output.Dispose(); throw; }
+        }
 
         /// <summary>ggml_get_rows(a, ids): a [ne0, ne1, ne2, ne3], ids [n, ne2, ne3]: [ne0, n, ne2, ne3]; the ids are read
         /// on the host (executors with a gather kernel override it).</summary>
@@ -3666,6 +3782,9 @@ namespace TensorSharp.Graph
             TopKRows(v, rows, cols, k, picked);
             return new Value { Tensor = IntTensor(picked, Sizes(stackalloc long[] { k, rows }), run), Ints = picked };
         }
+
+        /// <summary>Top-k whose greedy-head marker permits the backend to implement the sampler's argmax.</summary>
+        protected virtual Value TopK(Tensor x, int k, bool greedyHead, RunState run) => TopK(x, k, run);
 
         /// <summary>Picks up to which a row is selected in one pass rather than sorted whole.</summary>
         internal const int TopKSelectionMax = 64;

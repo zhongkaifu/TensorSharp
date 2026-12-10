@@ -1370,7 +1370,7 @@ public sealed class ImageTurnsTests : IDisposable
         public bool SupportsEditMask => true;
         public long MinimumGenerationArea => _floor;
 
-        public RgbImage GenerateImage(string prompt, QwenImageParams p = null) => Make(prompt, p, Array.Empty<RgbImage>());
+        public RgbImage GenerateImage(string prompt, QwenImageParams? p = null) => Make(prompt, p!, Array.Empty<RgbImage>());
         public RgbImage EditImage(string prompt, IReadOnlyList<RgbImage> inputs, QwenImageParams p) => Make(prompt, p, inputs.ToArray());
 
         private RgbImage Make(string prompt, QwenImageParams p, RgbImage[] inputs)

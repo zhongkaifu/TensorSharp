@@ -36,9 +36,9 @@ by this probe:
 ```sh
 dotnet build eng/validation/HostHugePageProbe/HostHugePageProbe.csproj -c Release \
   -p:TensorSharpSkipGgmlNative=true -p:TensorSharpSkipMlxNative=true
-env -u TS_GGML_HOST_HUGEPAGES dotnet eng/validation/HostHugePageProbe/bin/Release/net10.0/HostHugePageProbe.dll \
+env -u TS_GGML_HOST_HUGEPAGES dotnet eng/validation/HostHugePageProbe/bin/Release/net11.0/HostHugePageProbe.dll \
   --out artifacts/host-huge-pages/default.json
-TS_GGML_HOST_HUGEPAGES=1 dotnet eng/validation/HostHugePageProbe/bin/Release/net10.0/HostHugePageProbe.dll \
+TS_GGML_HOST_HUGEPAGES=1 dotnet eng/validation/HostHugePageProbe/bin/Release/net11.0/HostHugePageProbe.dll \
   --require-advice --exercise-failure --out artifacts/host-huge-pages/enabled.json
 ```
 

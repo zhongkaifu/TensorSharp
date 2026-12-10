@@ -104,15 +104,15 @@ public class MediaLayeringTests
         XDocument doc = XDocument.Load(csproj);
 
         // The Apple targets are opt-in, so desktop builds keep the single TFM and its output
-        // path. The TensorAgent app asks for both: net10.0-ios for the phone, and
-        // net10.0-maccatalyst for the Mac app, which uses the same ImageIO/AVFoundation provider.
+        // path. The TensorAgent app asks for both: net11.0-ios for the phone, and
+        // net11.0-maccatalyst for the Mac app, which uses the same ImageIO/AVFoundation provider.
         XElement? frameworks = doc.Descendants("TargetFrameworks").FirstOrDefault();
         Assert.NotNull(frameworks);
-        Assert.Equal("net10.0;net10.0-ios;net10.0-maccatalyst", frameworks!.Value.Trim());
+        Assert.Equal("net11.0;net11.0-ios;net11.0-maccatalyst", frameworks!.Value.Trim());
         Assert.Contains("TensorSharpAppleTargets", (string?)frameworks.Attribute("Condition") ?? string.Empty);
         XElement? framework = doc.Descendants("TargetFramework").FirstOrDefault();
         Assert.NotNull(framework);
-        Assert.Equal("net10.0", framework!.Value);
+        Assert.Equal("net11.0", framework!.Value);
 
         foreach (XElement package in doc.Descendants("PackageReference"))
         {
@@ -142,8 +142,8 @@ public class MediaLayeringTests
         // The process-only guide transform is shared with the Mac app, without
         // pulling any OpenCV/Magick source into either Apple target or enabling
         // process spawning on the phone.
-        XElement sharedTransform = Assert.Single(doc.Descendants("Compile").Where(c =>
-            ((string?)c.Attribute("Include") ?? string.Empty).Replace('\\', '/') == "Media/Desktop/FfmpegImageConditioning.cs"));
+        XElement sharedTransform = Assert.Single(doc.Descendants("Compile"), c =>
+            ((string?)c.Attribute("Include") ?? string.Empty).Replace('\\', '/') == "Media/Desktop/FfmpegImageConditioning.cs");
         Assert.Equal("'$(TargetPlatformIdentifier)' == 'maccatalyst'",
             (string?)sharedTransform.Parent?.Attribute("Condition"));
     }
@@ -152,7 +152,7 @@ public class MediaLayeringTests
     /// Every source under <c>Media/Apple/</c> is gated to Apple platforms. A Mac-only
     /// process adapter uses the narrower <c>#if MACCATALYST</c> guard.
     ///
-    /// <para>Without the guard the file compiles into the net10.0 build, where its
+    /// <para>Without the guard the file compiles into the net11.0 build, where its
     /// <c>using AVFoundation;</c> does not resolve — that much fails loudly. The reason this
     /// test exists is the quieter case: a new Apple-folder file that happens to use no Apple
     /// types would compile on desktop, and a module initializer or a registration in it would
@@ -188,8 +188,8 @@ public class MediaLayeringTests
     /// The iOS provider's on-device probe and the simulator harness that fails on it agree
     /// about which checks exist.
     ///
-    /// <para><c>Media/Apple/</c> compiles only for <c>net10.0-ios</c>, so no test in this
-    /// net10.0 assembly can execute a line of it — <see cref="MediaProviderParityTests"/> pins
+    /// <para><c>Media/Apple/</c> compiles only for <c>net11.0-ios</c>, so no test in this
+    /// net11.0 assembly can execute a line of it — <see cref="MediaProviderParityTests"/> pins
     /// the contract against the two providers that do run here, and
     /// <c>TensorAgent.Maui.Hosting.MediaProbe</c> runs it for real on the device.
     /// <c>scripts/verify-sim.sh</c> is what turns that into a failure rather than a log line,

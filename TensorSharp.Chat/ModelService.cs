@@ -382,7 +382,7 @@ namespace TensorSharp.Server
             set => _engineHost.SchedulerConfigOverride = value;
         }
 
-        public void LoadModel(string modelPath, string mmProjPath, string backendStr)
+        public void LoadModel(string modelPath, string? mmProjPath, string backendStr)
             => LoadModelCore(modelPath, mmProjPath, backendStr, startupLoad: false);
 
         internal void LoadStartupModel(string modelPath, string mmProjPath, string backendStr)
@@ -592,8 +592,8 @@ namespace TensorSharp.Server
         public int ContextTokens => _lifecycle.Model?.MaxContextLength ?? 0;
 
         /// <summary>
-        /// Context window declared by the loaded model artifact, or 0 when nothing is
-        /// loaded. This can be larger than <see cref="ContextTokens"/> when a host
+        /// Verified context window of the loaded checkpoint, or 0 when unknown.
+        /// Usually read from the GGUF, with targeted corrections for known exports. This can be larger than <see cref="ContextTokens"/> when a host
         /// applies a smaller runtime limit for memory safety.
         /// </summary>
         public int ModelContextTokens => _lifecycle.Model?.Config?.DeclaredContextLength ?? 0;
@@ -617,6 +617,23 @@ namespace TensorSharp.Server
             var renderer = new KVCachePromptRenderer(new GgufPromptRenderer());
             return renderer.RenderToTokens(model.Tokenizer, model.Config.ChatTemplate, messages,
                 model.Config.Architecture, addGenerationPrompt: true, tools: tools, enableThinking: enableThinking).Count <= promptLimit;
+        }
+
+        /// <summary>
+        /// The number of tokens <paramref name="messages"/> render to as a prompt for the loaded
+        /// model (its chat template, the tool declarations and the thinking switch, with the
+        /// generation prompt), or null when no chat model is loaded. A media attachment counts as
+        /// the placeholder its template writes, not as the rows its encoder adds, so a prompt
+        /// with images or audio counts low. Anthropic's <c>/v1/messages/count_tokens</c>.
+        /// </summary>
+        internal int? CountPromptTokens(List<ChatMessage> messages, List<ToolFunction>? tools, bool enableThinking)
+        {
+            var model = Model;
+            if (model == null || model.IsRetiring || model.Tokenizer == null)
+                return null;
+            var renderer = new KVCachePromptRenderer(new GgufPromptRenderer());
+            return renderer.RenderToTokens(model.Tokenizer, model.Config.ChatTemplate, messages,
+                model.Config.Architecture, addGenerationPrompt: true, tools: tools, enableThinking: enableThinking).Count;
         }
 
         /// <summary>
@@ -743,11 +760,12 @@ namespace TensorSharp.Server
                 bool enableThinking,
                 SkillRequestPlan? skills,
                 ILogger logger = null,
-                TextLoraAdapter? lora = null)
+                TextLoraAdapter? lora = null,
+                int? thinkingTokenLimit = null)
         {
             return ChatStreamWithSkillsAsync(
                 _intrinsicSession, history, maxTokens, cancellationToken,
-                samplingConfig, tools, enableThinking, skills, logger, lora: lora);
+                samplingConfig, tools, enableThinking, skills, logger, thinkingTokenLimit, lora);
         }
 
         /// <summary>

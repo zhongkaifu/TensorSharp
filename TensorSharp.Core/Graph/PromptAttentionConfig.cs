@@ -85,7 +85,7 @@ namespace TensorSharp.Graph
         public static PromptAttentionPath? FromEnvironment() => FromValue(Environment.GetEnvironmentVariable(EnvironmentVariable));
 
         /// <summary><see cref="FromEnvironment"/> for a given variable value (tests read it without the process environment).</summary>
-        public static PromptAttentionPath? FromValue(string value)
+        public static PromptAttentionPath? FromValue(string? value)
         {
             if (string.IsNullOrWhiteSpace(value)) return null;
             if (!TryParse(value, out PromptAttentionPath path))

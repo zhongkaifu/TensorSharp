@@ -158,7 +158,7 @@ namespace tsg
 #if defined(TSG_GGML_USE_METAL)
         // A decode step or verify window on Metal: the seam computes the held routes itself (tsm_moe), each slot's
         // rows read once for every row of the window that routes to it.
-        if (tsm::moe_supported(g_backend, tier, hm.hidden, hm.n_ff, T, n_used))
+        if (!hm.has_expert_scales() && tsm::moe_supported(g_backend, tier, hm.hidden, hm.n_ff, T, n_used))
         {
             hm.tsm_hot = pinned_input(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hm.hidden, T));
             return hm.tsm_hot;
@@ -166,6 +166,14 @@ namespace tsg
 #endif
         hm.hot_slot = pinned_input(ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, T));
         hm.hot_weight = pinned_input(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, T));
+        auto& scales = hm.hot_scale_views;
+        if (hm.has_expert_scales())
+        {
+            hm.hot_scales = pinned_input(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, tier.count, scales.size()));
+            for (std::size_t i = 0; i < scales.size(); ++i)
+                if (hm.expert_scales[i] != nullptr)
+                    scales[i] = ggml_view_2d(ctx, hm.hot_scales, 1, tier.count, hm.hot_scales->nb[1], i * hm.hot_scales->nb[2]);
+        }
         ggml_tensor* w[3] = {
             ggml_new_tensor_3d(ctx, static_cast<ggml_type>(tier.type[0]), hm.hidden, hm.n_ff, tier.count),
             ggml_new_tensor_3d(ctx, static_cast<ggml_type>(tier.type[1]), hm.hidden, hm.n_ff, tier.count),
@@ -178,8 +186,12 @@ namespace tsg
         auto routes = [&](ggml_tensor* slot, ggml_tensor* weight, int n) {
             ggml_tensor* gate = mul_mat_id(ctx, w[0], x, slot);
             ggml_tensor* up = mul_mat_id(ctx, w[1], x, slot);
-            ggml_tensor* activation = ggml_mul(ctx, ggml_silu(ctx, gate), up);
+            gate = apply_moe_expert_scale(ctx, gate, scales[0], slot);
+            up = apply_moe_expert_scale(ctx, up, scales[1], slot);
+            ggml_tensor* activation = hm.hot_scales != nullptr ? ggml_swiglu_split(ctx, gate, up)
+                : ggml_mul(ctx, ggml_silu(ctx, gate), up);
             ggml_tensor* down = mul_mat_id(ctx, w[2], activation, slot);   // [hidden, n, T]
+            down = apply_moe_expert_scale(ctx, down, scales[2], slot);
             down = ggml_mul(ctx, down, weight);
             ggml_tensor* sum = ggml_view_2d(ctx, down, hm.hidden, T, down->nb[2], 0);
             for (int k = 1; k < n; ++k)
@@ -244,6 +256,18 @@ namespace tsg
             return e == nullptr || e[0] != '0';
         }
 
+        // A slot's bytes from the host mapping, one copy per page-locked registration piece (host_pin_split): a source
+        // that spans two registrations is rejected by cudaMemcpy (invalid argument), and ggml-cuda aborts the process.
+        // A prompt's streamed experts pin parts of the same mapping: a tier swap after a 16K-token prompt of
+        // Qwen4-35B-A3B UD-Q4_K_XL (tiered on a 24 GB A5000) aborted so.
+        void tier_set_from_host(ggml_tensor* view, const std::uint8_t* src, std::size_t offset, std::size_t bytes)
+        {
+            static thread_local std::vector<std::pair<std::size_t, std::size_t>> s_pieces;
+            host_pin_split(src, bytes, s_pieces);
+            for (const auto& piece : s_pieces)
+                ggml_backend_tensor_set(view, src + piece.first, offset + piece.first, piece.second);
+        }
+
         void tier_copy_expert(MoeHotTier& tier, int expert, int slot)
         {
             auto* base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(tier.buffer));
@@ -258,7 +282,7 @@ namespace tsg
                 view.data = base + tier.offset[p];
                 const auto* src = static_cast<const std::uint8_t*>(tier.source[p])
                     + static_cast<std::size_t>(expert) * tier.stride[p];
-                ggml_backend_tensor_set(&view, src, static_cast<std::size_t>(slot) * tier.stride[p], tier.stride[p]);
+                tier_set_from_host(&view, src, static_cast<std::size_t>(slot) * tier.stride[p], tier.stride[p]);
             }
         }
 
@@ -695,6 +719,24 @@ namespace tsg
         {
         ggml_backend_tensor_set(hm.hot_slot, s_slots.data(), 0, routes * sizeof(std::int32_t));
         ggml_backend_tensor_set(hm.hot_weight, s_hot_w.data(), 0, routes * sizeof(float));
+        if (hm.hot_scales != nullptr)
+        {
+            static thread_local std::vector<float> slot_scales;
+            slot_scales.resize(hm.expert_scales.size() * tier.count);
+            for (std::size_t i = 0; i < hm.expert_scales.size(); ++i)
+            {
+                float* values = slot_scales.data() + i * tier.count;
+                if (hm.expert_scales[i] == nullptr)
+                    std::fill_n(values, tier.count, 1.0f);
+                else
+                    for (int slot = 0; slot < tier.count; ++slot)
+                    {
+                        const int expert = tier.expert_of[slot];
+                        values[slot] = expert >= 0 ? hm.expert_scales[i][expert] : 1.0f;
+                    }
+            }
+            ggml_backend_tensor_set(hm.hot_scales, slot_scales.data(), 0, ggml_nbytes(hm.hot_scales));
+        }
         }
         if (hm.hot_b > 0)
         {
@@ -946,7 +988,7 @@ TSG_EXPORT int TSGgml_MoeHotTierRegister(
                 {
                     const auto* src = static_cast<const std::uint8_t*>(source[p])
                         + static_cast<std::size_t>(experts[s]) * tier->stride[p];
-                    ggml_backend_tensor_set(&view, src, static_cast<std::size_t>(s) * tier->stride[p], tier->stride[p]);
+                    tier_set_from_host(&view, src, static_cast<std::size_t>(s) * tier->stride[p], tier->stride[p]);
                     if (release_source) release_source_pages(src, tier->stride[p]);
                 }
             }

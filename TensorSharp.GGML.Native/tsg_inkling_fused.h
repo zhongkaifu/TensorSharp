@@ -64,6 +64,8 @@ enum tsg_inkling_kind : int32_t
     TSG_INKLING_PICK_I32 = 52,
     // w [rel, extent + 1], r [rel, heads, rows] (row strides) -> [extent + 1, heads, rows] (F16): the relative-bias table.
     TSG_INKLING_REL_TABLE = 53,
+    // routed + shared * sigmoid(x · w), with one scalar gate per row.
+    TSG_SHARED_EXPERT_GATE = 54,
 };
 
 // A batched convolution's sequences: rows, first row, window leaf and (verify) history leaf each; the channels' offset in
@@ -91,6 +93,8 @@ bool tsg_inkling_experts_fp4(enum ggml_type type, int64_t k, int64_t m);
 int64_t tsg_inkling_experts_fp4_workspace_bytes(int64_t k, int64_t experts, int64_t used, int64_t rows, int64_t activations);
 
 #ifdef TSG_GGML_USE_CUDA
+bool tsg_shared_expert_gate_exact_c1_supported(ggml_backend_t backend);
+
 // Launch an Inkling node on cuda_backend's stream (the desc's cuda_compute hook).
 void tsg_inkling_cuda_compute(struct ggml_tensor * dst, ggml_backend_t cuda_backend);
 
@@ -102,7 +106,7 @@ bool tsg_inkling_attention_supported(int d, int dv, int heads, int kv_heads);
 
 // A replayable graph's whole run as one CUDA graph (unless TS_INKLING_CAPTURE=0): `warmup` runs go to the fused-op
 // backend as they are, the next is captured on cuda_backend's stream and every later one replays it; ggml-cuda's own
-// capture is off for the runs it is handed (tsg_cuda_disable_graphs). The fused-op backend otherwise submits a decode step as many
+// capture is off for the runs inside the capture scope. The fused-op backend otherwise submits a decode step as many
 // ggml-cuda runs split at the fused nodes, which the host takes longer to issue than the device to run. A capture that
 // fails leaves the graph running as it is. The state is the graph's (made by _new, freed by _free).
 void * tsg_inkling_capture_new();

@@ -108,8 +108,11 @@ internal sealed class Dictation : IDisposable
     /// or failing that the same language. "zh-Hans-CN" has to find "zh-CN", and
     /// identifiers arrive in both ICU ("zh_CN") and BCP-47 ("zh-CN") spellings.
     /// </summary>
-    private static NSLocale? Match(IReadOnlyList<NSLocale> supported, string wanted)
+    private static NSLocale? Match(IReadOnlyList<NSLocale> supported, string? wanted)
     {
+        if (string.IsNullOrWhiteSpace(wanted))
+            return null;
+
         string want = Normalize(wanted);
         foreach (NSLocale locale in supported)
         {
@@ -126,7 +129,7 @@ internal sealed class Dictation : IDisposable
         return null;
     }
 
-    private static string Normalize(string identifier) =>
+    private static string Normalize(string? identifier) =>
         (identifier ?? string.Empty).Replace('_', '-');
 
     /// <summary>Ask for the two permissions this needs, and say which one was refused.</summary>
@@ -223,7 +226,20 @@ internal sealed class Dictation : IDisposable
         _completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         AVAudioFormat format = _engine.InputNode.GetBusOutputFormat(0);
-        _engine.InputNode.InstallTapOnBus(0, 1024, format, (buffer, _) => _request?.Append(buffer));
+        AVAudioNodeTapBlock tap = (buffer, _) => _request?.Append(buffer);
+        if (OperatingSystem.IsIOSVersionAtLeast(27) || OperatingSystem.IsMacCatalystVersionAtLeast(27))
+        {
+            if (!_engine.InputNode.InstallTapOnBus(0, 1024, format, out NSError? tapError, tap))
+            {
+                Teardown();
+                throw new InvalidOperationException(Loc.T("app.dictation.microphoneFailed",
+                    ("reason", tapError?.LocalizedDescription ?? Loc.T("app.dictation.recognizerUnavailable"))));
+            }
+        }
+        else
+        {
+            _engine.InputNode.InstallTapOnBus(0, 1024, format, tap);
+        }
         _engine.Prepare();
         _engine.StartAndReturnError(out NSError? engineError);
         if (engineError is not null)

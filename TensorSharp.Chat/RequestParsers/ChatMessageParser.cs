@@ -271,7 +271,7 @@ namespace TensorSharp.Server.RequestParsers
         /// </summary>
         public static List<ChatMessage> ParseOpenAI(JsonElement messagesEl, UploadStoragePolicy uploads, ILogger logger,
             string architecture, bool audioEncoderLoaded, Func<string, string> assistantAudio,
-            Func<string, SpokenTurnRecord> assistantAudioTurn = null)
+            Func<string, SpokenTurnRecord?> assistantAudioTurn = null)
         {
             // Scan the complete request before writing any uploads: an image
             // preceding unsupported audio or an invalid image must not leave
@@ -565,11 +565,11 @@ namespace TensorSharp.Server.RequestParsers
             string pendingReasoning = null;
             foreach (var itemEl in inputEl.EnumerateArray())
             {
-                // Only message-shaped items are supported; other item types
-                // (function_call, function_call_output, ...) are ignored for this
-                // MVP surface - counted so the drop is reported below rather than
-                // happening in silence. A reasoning item no assistant message follows
-                // is counted the same way.
+                // Message, reasoning, function_call and function_call_output items are
+                // read; other item types (built-in tool calls, item references, ...) are
+                // ignored - counted so the drop is reported below rather than happening
+                // in silence. A reasoning item no assistant turn follows is counted the
+                // same way.
                 string itemType = itemEl.TryGetProperty("type", out var t) ? t.GetString() : "message";
                 if (itemType == "reasoning")
                 {
@@ -578,9 +578,43 @@ namespace TensorSharp.Server.RequestParsers
                     pendingReasoning = ResponsesReasoningText(itemEl);
                     continue;
                 }
+                if (itemType == "function_call")
+                {
+                    // A call the model made, sent back so its function_call_output has a
+                    // call to answer. A response returns its message before its calls, so a
+                    // call right after an assistant message (or after another call) belongs
+                    // to that same assistant turn; parallel calls share one message.
+                    ToolCall call = ResponsesFunctionCall(itemEl);
+                    ChatMessage turn = messages.Count > 0 && messages[^1].Role == "assistant" &&
+                        (pendingReasoning == null || messages[^1].Thinking == null)
+                        ? messages[^1]
+                        : null;
+                    if (turn == null)
+                    {
+                        turn = new ChatMessage { Role = "assistant", Content = string.Empty };
+                        messages.Add(turn);
+                    }
+                    if (pendingReasoning != null)
+                    {
+                        turn.Thinking = pendingReasoning.Length > 0 ? pendingReasoning : null;
+                        pendingReasoning = null;
+                    }
+                    turn.ToolCalls ??= new List<ToolCall>();
+                    call.Index = turn.ToolCalls.Count;
+                    turn.ToolCalls.Add(call);
+                    continue;
+                }
+                if (itemType == "function_call_output")
+                {
+                    if (pendingReasoning != null)
+                        CountSkipped(ref skippedItems, "reasoning");
+                    pendingReasoning = null;
+                    messages.Add(ResponsesFunctionCallOutput(itemEl, ref skippedItems));
+                    continue;
+                }
                 if (itemType != "message")
                 {
-                    // The reasoning of a round this surface does not take (a function call's).
+                    // The reasoning of a round this surface does not take.
                     if (pendingReasoning != null)
                         CountSkipped(ref skippedItems, "reasoning");
                     pendingReasoning = null;
@@ -692,8 +726,8 @@ namespace TensorSharp.Server.RequestParsers
             if (skippedItems != null)
             {
                 logger?.LogWarning(LogEventIds.RequestContentDropped,
-                    "/v1/responses input: skipped {Count} unsupported input item(s) (types: {Types}); only 'message' " +
-                    "items are used, so their content never reaches the model.",
+                    "/v1/responses input: skipped {Count} unsupported input item(s) (types: {Types}); only 'message', " +
+                    "'reasoning', 'function_call' and 'function_call_output' items are used, so their content never reaches the model.",
                     skippedItems.Values.Sum(),
                     string.Join(", ", skippedItems.Select(kv => kv.Key + " x" + kv.Value)));
             }
@@ -713,6 +747,83 @@ namespace TensorSharp.Server.RequestParsers
             string key = itemType ?? "(none)";
             skippedItems.TryGetValue(key, out int seen);
             skippedItems[key] = seen + 1;
+        }
+
+        /// <summary>
+        /// A Responses <c>function_call</c> item: <c>{call_id, name, arguments}</c>, where
+        /// <c>arguments</c> is the JSON object text the model wrote (an object is accepted
+        /// too). <c>call_id</c> is what the matching <c>function_call_output</c> names; an
+        /// item without one falls back to its <c>id</c>.
+        /// </summary>
+        private static ToolCall ResponsesFunctionCall(JsonElement item)
+        {
+            if (!item.TryGetProperty("name", out JsonElement name) || name.ValueKind != JsonValueKind.String ||
+                string.IsNullOrEmpty(name.GetString()))
+                throw new JsonException("Each function_call input item requires a name.");
+
+            Dictionary<string, object> arguments = new();
+            if (item.TryGetProperty("arguments", out JsonElement value) && value.ValueKind != JsonValueKind.Null)
+            {
+                string json = value.ValueKind == JsonValueKind.String ? value.GetString() : value.GetRawText();
+                if (!string.IsNullOrWhiteSpace(json))
+                {
+                    try
+                    {
+                        arguments = JsonSerializer.Deserialize<Dictionary<string, object>>(json)
+                            ?? throw new JsonException();
+                    }
+                    catch (JsonException)
+                    {
+                        throw new JsonException($"function_call '{name.GetString()}' arguments must be a JSON object.");
+                    }
+                }
+            }
+
+            string id = item.TryGetProperty("call_id", out JsonElement callId) && callId.ValueKind == JsonValueKind.String
+                ? callId.GetString()
+                : item.TryGetProperty("id", out JsonElement itemId) && itemId.ValueKind == JsonValueKind.String
+                    ? itemId.GetString()
+                    : null;
+            return new ToolCall { Id = id, Name = name.GetString(), Arguments = arguments };
+        }
+
+        /// <summary>
+        /// A Responses <c>function_call_output</c> item as the tool message that answers
+        /// its call: <c>output</c> is a string, or an array of content parts whose text
+        /// parts are joined (other parts are counted as skipped).
+        /// </summary>
+        private static ChatMessage ResponsesFunctionCallOutput(JsonElement item, ref Dictionary<string, int> skippedItems)
+        {
+            if (!item.TryGetProperty("call_id", out JsonElement callId) || callId.ValueKind != JsonValueKind.String ||
+                string.IsNullOrEmpty(callId.GetString()))
+                throw new JsonException("Each function_call_output input item requires a call_id.");
+
+            string output = "";
+            if (item.TryGetProperty("output", out JsonElement value))
+            {
+                if (value.ValueKind == JsonValueKind.String)
+                    output = value.GetString() ?? "";
+                else if (value.ValueKind == JsonValueKind.Array)
+                {
+                    var parts = new List<string>();
+                    foreach (JsonElement part in value.EnumerateArray())
+                    {
+                        string partType = part.ValueKind == JsonValueKind.Object &&
+                            part.TryGetProperty("type", out JsonElement type) && type.ValueKind == JsonValueKind.String
+                            ? type.GetString()
+                            : null;
+                        if (partType is "input_text" or "output_text" &&
+                            part.TryGetProperty("text", out JsonElement text) && text.ValueKind == JsonValueKind.String)
+                            parts.Add(text.GetString());
+                        else
+                            CountSkipped(ref skippedItems, "function_call_output." + (partType ?? "part"));
+                    }
+                    output = string.Join("\n", parts);
+                }
+                else if (value.ValueKind != JsonValueKind.Null)
+                    output = value.GetRawText();
+            }
+            return new ChatMessage { Role = "tool", ToolCallId = callId.GetString(), Content = output };
         }
 
         /// <summary>
@@ -762,9 +873,24 @@ namespace TensorSharp.Server.RequestParsers
             return paths.Count > 0 ? paths : null;
         }
 
+        /// <summary>
+        /// Decode and store one base64 image. Text that is not base64 is the caller's
+        /// error: it surfaces as a <see cref="JsonException"/> (an HTTP 400 on every
+        /// endpoint) rather than the <see cref="FormatException"/> that answered 500.
+        /// </summary>
         private static string WriteBase64Image(string base64, UploadStoragePolicy uploads)
         {
-            byte[] imgData = Convert.FromBase64String(base64);
+            byte[] imgData;
+            try
+            {
+                imgData = Convert.FromBase64String(base64);
+            }
+            catch (FormatException ex)
+            {
+                throw new JsonException("Image data is not valid base64.", ex);
+            }
+            if (imgData.Length == 0)
+                throw new JsonException("Image data is empty.");
             return WriteContentAddressed(imgData, ".png", uploads);
         }
 

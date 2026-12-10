@@ -70,6 +70,9 @@ namespace tsm
     // Passes that ran to the end in this process (a test proves the path engaged).
     long long seams_pass_count();
 
+    // Fill a graph's F16 input from its causal descriptor on the queue that runs the graph.
+    bool causal_mask_encode(ggml_backend* backend, ggml_tensor* mask, int start, int floor, int block_size);
+
     // ---- A GDN layer's recurrence for a prompt chunk (tsm/kernels/tsm_gdn_prompt.metal, ported from Strata's
     // gdn_prompt.metal): conv + SiLU + q/k L2 norms + gates, the state scan, the gated RMS norm - three dispatches in
     // place of ggml's transpose, concat, ssm_conv, q/k/v copies, head repeat, gated delta net and norm. The span cuts
@@ -144,6 +147,10 @@ namespace tsm
     // qsa_attn_encode's lists: idx I32 [width, T], each token's finite cells ascending, and cnt I32 [T].
     bool qsa_compact_encode(ggml_backend* backend, const ggml_tensor* mask, ggml_tensor* idx, ggml_tensor* cnt,
                             int T, int n_cells, int width);
+    // A compatible TOP_K_MASK can provide the same ordered cells from its inputs, without allocating its result.
+    bool qsa_compact_picks_supported(const ggml_tensor* selection);
+    bool qsa_compact_picks_encode(ggml_backend* backend, const ggml_tensor* selection, ggml_tensor* idx,
+                                  ggml_tensor* cnt, int width);
     // The narrowest window qsa_attn_supported takes, for tests (0: the default and TS_METAL_QSA_ATTN_MIN_CELLS).
     void qsa_attn_set_min_cells(int cells);
 
