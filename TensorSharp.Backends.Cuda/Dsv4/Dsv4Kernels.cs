@@ -42,8 +42,6 @@ namespace TensorSharp.Cuda
         private readonly IntPtr moeSelect;
         // The keyed warp select (same picks and weights; IntPtr.Zero on a module without it).
         private readonly IntPtr moeSelectKeys;
-        // TS_DSV4_SELECT_KEYS=0: routers of up to 512 experts keep the float-argmax warp select.
-        private static readonly bool _selectKeysEnv = Environment.GetEnvironmentVariable("TS_DSV4_SELECT_KEYS") != "0";
         private readonly IntPtr moeCount;
         private readonly IntPtr moeScan;
         private readonly IntPtr moeScatter;
@@ -169,8 +167,6 @@ namespace TensorSharp.Cuda
         // ("8_x4_rs": up to 8 rows over 4 outputs a block, rows reduced by one reduce-scatter); empty on a module without
         // them.
         private readonly Dictionary<string, IntPtr> gemvBf16Outs = new();
-        // TS_DSV4_GEMV_BLOCK=0: wide outputs keep a warp each (the sums' order differs).
-        private static readonly bool _gemvBlockEnv = Environment.GetEnvironmentVariable("TS_DSV4_GEMV_BLOCK") != "0";
 
         /// <summary>Threads of the block-per-output GEMV (the kernel's TS_DSV4_GEMV_BLOCK_T).</summary>
         private const int GemvBlockThreads = 256;
@@ -787,14 +783,14 @@ namespace TensorSharp.Cuda
         /// ranks score + bias, the weights are the unbiased scores (normalized when
         /// <paramref name="norm"/> is set) times <paramref name="wScale"/>. Hash layers take the
         /// selection from <paramref name="tid2eid"/> instead.</summary>
-        /// <param name="keys">Tests only: true takes the keyed warp select where it applies, false the float-argmax one;
-        /// null takes TS_DSV4_SELECT_KEYS.</param>
+        /// <param name="keys">Tests only: false takes the float-argmax warp select; null or true the keyed one where it
+        /// applies.</param>
         public void MoeSelect(Tensor logits, IntPtr bias, IntPtr tid2eid, Tensor tokens, Tensor sel, Tensor wOut,
             int nExpert, int nUsed, int norm, float wScale, int nt, IntPtr stream, int gating = RouterSqrtSoftplus, bool? keys = null)
         {
             if (gating == RouterSoftmax && nExpert > 512)
                 throw new NotSupportedException($"softmax routing over {nExpert} experts (the kernel's warp path takes up to 512)");
-            if ((keys ?? _selectKeysEnv) && moeSelectKeys != IntPtr.Zero && tid2eid == IntPtr.Zero && nExpert <= 512 && nUsed <= 32)
+            if ((keys ?? true) && moeSelectKeys != IntPtr.Zero && tid2eid == IntPtr.Zero && nExpert <= 512 && nUsed <= 32)
             {
                 IntPtr k0 = P(logits), k1 = bias, k2 = P(sel), k3 = P(wOut);
                 int k4 = nExpert, k5 = nUsed, k6 = norm; float k7 = wScale; int k8 = gating;
@@ -1518,7 +1514,7 @@ namespace TensorSharp.Cuda
             IntPtr w0 = x, w1 = w, w2 = y;
             int w3 = inDim, w4 = outDim, w5 = rows;
             void** wargs = stackalloc void*[] { &w0, &w1, &w2, &w3, &w4, &w5 };
-            if (gemvBlockBf16 != null && _gemvBlockEnv)
+            if (gemvBlockBf16 != null)
             {
                 // Five rows or more: several outputs a block, the block-per-output kernel's bits (one activation read serves
                 // them all).
@@ -1564,7 +1560,7 @@ namespace TensorSharp.Cuda
                 int w3 = inDim, w4 = outDim, w5 = rows;
                 void** wargs = stackalloc void*[] { &w0, &w1, &w2, &w3, &w4, &w5 };
                 // A block per output (the sums' order as the BF16 form's, so the two give the same bits).
-                if (gemvBlock != null && _gemvBlockEnv)
+                if (gemvBlock != null)
                     Launch(gemvBlock[RowBoundIndex(rows)], (uint)outDim, 1, 1, GemvBlockThreads, 0, stream, wargs);
                 else
                     Launch(gemvWarp[RowBoundIndex(rows)], (uint)((outDim + 3) / 4), 1, 1, 128, 0, stream, wargs);

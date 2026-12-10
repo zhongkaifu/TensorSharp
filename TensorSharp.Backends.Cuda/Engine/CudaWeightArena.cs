@@ -120,10 +120,10 @@ namespace TensorSharp.Cuda
         // monotonic in thread count -- MooseFS/FUSE peaks around 8-32 concurrent readers and
         // falls off a cliff above that (2.4 GB/s at 16 threads vs 1.0 GB/s at 96), so the pool
         // is explicitly bounded rather than left to the thread pool's discretion.
-        private static readonly int LoaderThreads = Math.Max(1, EnvInt("TS_DSV4_LOAD_THREADS", 16));
-        private static readonly int LoaderChunkBytes = Math.Max(1 << 20, EnvInt("TS_DSV4_LOAD_CHUNK_MB", 16) << 20);
+        private static readonly int LoaderThreads = Math.Max(1, EnvInt("TS_LOAD_THREADS", 16));
+        private static readonly int LoaderChunkBytes = Math.Max(1 << 20, EnvInt("TS_LOAD_CHUNK_MB", 16) << 20);
         private const long UploadSegmentBytes = 128L << 20;
-        private static readonly bool LoaderStats = EnvInt("TS_DSV4_LOAD_STATS", 0) != 0;
+        private static readonly bool LoaderStats = EnvInt("TS_LOAD_STATS", 0) != 0;
         private static long _loaderReadTicks;
         private static long _loaderCopyTicks;
 
