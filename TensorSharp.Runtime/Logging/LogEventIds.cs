@@ -133,6 +133,13 @@ namespace TensorSharp.Runtime.Logging
         // and it quietly costing seconds on every tool call.
         public static readonly EventId CodeExecForkWedged = new(1629, nameof(CodeExecForkWedged));
 
+        // MCP servers (--mcp-config): a server connecting or failing to, and each tool call
+        // the model makes on one. A server that cannot start loses its tools for the run,
+        // so its failure is a warning an operator can find, not a quiet absence.
+        public static readonly EventId McpServerConnected = new(1630, nameof(McpServerConnected));
+        public static readonly EventId McpServerUnavailable = new(1631, nameof(McpServerUnavailable));
+        public static readonly EventId McpToolCalled = new(1632, nameof(McpToolCalled));
+
         // Media generation: their own ids so a query (or an exported log) can tell a clip's
         // start, phase changes, completion and refusal apart.
         public static readonly EventId VideoGenerateStarted = new(1640, nameof(VideoGenerateStarted));

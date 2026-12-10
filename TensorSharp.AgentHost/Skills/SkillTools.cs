@@ -162,7 +162,8 @@ namespace TensorSharp.AgentHost.Skills
                 // it here would be running something else entirely.
                 if (theirs != null && call.Name != null && theirs.Contains(call.Name))
                     client.Add(call);
-                else if (IsBuiltInTool(call.Name) || context?.IsProvidedTool(call.Name) == true)
+                else if (IsBuiltInTool(call.Name) || context?.IsProvidedTool(call.Name) == true
+                    || context?.IsMcpTool(call.Name) == true)
                     builtIn.Add(call);
                 else if (theirs == null)
                     client.Add(call);
@@ -658,6 +659,10 @@ namespace TensorSharp.AgentHost.Skills
 
                     _ when context.ProvidedToolNamed(call.Name) is { } provided =>
                         provided.Execute(call, context, onToolOutput),
+
+                    // A tool of an operator-configured MCP server (--mcp-config).
+                    _ when context.Mcp is { } mcp && mcp.Owns(call.Name) =>
+                        mcp.Execute(call, context.Workspace, cancellationToken),
 
                     _ => SkillToolResult.Failure($"'{call.Name}' is not a tool this host answers."),
                 };
@@ -1433,6 +1438,15 @@ namespace TensorSharp.AgentHost.Skills
 
         /// <summary>Whether <paramref name="name"/> is one of this request's provided tools.</summary>
         public bool IsProvidedTool(string? name) => ProvidedToolNamed(name) != null;
+
+        /// <summary>
+        /// The operator's MCP servers (<c>--mcp-config</c>) when this request offers their tools;
+        /// null when it does not.
+        /// </summary>
+        public Mcp.McpToolHost? Mcp { get; set; }
+
+        /// <summary>Whether <paramref name="name"/> is a tool of an MCP server this request offers.</summary>
+        public bool IsMcpTool(string? name) => Mcp?.Owns(name) == true;
 
         internal ProvidedTool? ProvidedToolNamed(string? name) =>
             name == null ? null : _provided.FirstOrDefault(tool => string.Equals(tool.Name, name, StringComparison.Ordinal));

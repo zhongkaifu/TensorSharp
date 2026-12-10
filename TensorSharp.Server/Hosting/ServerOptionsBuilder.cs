@@ -203,7 +203,31 @@ public static class ServerOptionsBuilder
             multiAgent: ReadMultiAgentOptions(args),
             loraDirectory: loraDirectory,
             chatTemplate: chatTemplate,
-            contextCompaction: ResolveContextCompaction(args));
+            contextCompaction: ResolveContextCompaction(args))
+        {
+            McpConfig = ResolveMcpConfig(args, embeddingsEnabled),
+        };
+    }
+
+    /// <summary>
+    /// The MCP servers to connect to: the file the last <c>--mcp-config</c> names, else
+    /// <c>TS_MCP_CONFIG</c>'s, read and checked now so a mistake in it stops the host before
+    /// the model loads; null when neither is set. An embedding server runs no tools, so the
+    /// flag is refused with <c>--embeddings</c> and the variable is ignored there.
+    /// </summary>
+    private static TensorSharp.AgentHost.Mcp.McpConfig? ResolveMcpConfig(string[] args, bool embeddingsEnabled)
+    {
+        string? configured = null;
+        for (int i = 0; i < args.Length; i++)
+            if (TryReadOption(args, ref i, TensorSharp.AgentHost.Mcp.McpConfig.Flag, out string? value))
+                configured = value;
+        if (configured != null && embeddingsEnabled)
+            throw new ArgumentException(
+                $"{TensorSharp.AgentHost.Mcp.McpConfig.Flag} does not apply to --embeddings: an embedding server runs no tools.");
+        if (embeddingsEnabled)
+            return null;
+        return TensorSharp.AgentHost.Mcp.McpConfig.Resolve(
+            configured, Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpConfig.EnvVar));
     }
 
     /// <summary>
@@ -1528,9 +1552,10 @@ public static class ServerOptionsBuilder
             if (TryReadOption(args, ref i, TextLoraHostOptions.DirectoryFlag, out _))
                 continue;
 
-            // Read and validated by ResolveContextCompaction; this only lets it past the
-            // unknown-option trap.
-            if (TryReadOption(args, ref i, ContextCompactionOptions.Flag, out _))
+            // Read and validated by ResolveContextCompaction and ResolveMcpConfig; this only
+            // lets them past the unknown-option trap.
+            if (TryReadOption(args, ref i, ContextCompactionOptions.Flag, out _)
+                || TryReadOption(args, ref i, TensorSharp.AgentHost.Mcp.McpConfig.Flag, out _))
                 continue;
 
             if (TryReadOption(args, ref i, "--upload-ttl-hours", out string? uploadTtlOption))
@@ -1764,7 +1789,7 @@ public static class ServerOptionsBuilder
             SkillHostOptions.SandboxFlag, SkillHostOptions.AllowNetworkFlag,
             SkillHostOptions.SelectFlag, SkillHostOptions.ListFlag,
             TextLoraHostOptions.DirectoryFlag, TensorSharp.Runtime.ChatTemplateFile.Flag,
-            ContextCompactionOptions.Flag,
+            ContextCompactionOptions.Flag, TensorSharp.AgentHost.Mcp.McpConfig.Flag,
             // Without these, a typo like --code-exe fell through to a bare
             // "Unknown option" with no hint, because CodeExecOptions.Parse does not
             // match a misspelling and nothing else knew the names.

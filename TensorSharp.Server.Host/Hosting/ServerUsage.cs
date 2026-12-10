@@ -790,6 +790,21 @@ namespace TensorSharp.Server.Host.Hosting
                     "wanted. Default: 32768.",
                     "--code-exec-max-output 65536"),
             }),
+            ("MCP servers (tools of a browser, a desktop or any service with an MCP server)", new[]
+            {
+                new OptionHelp(TensorSharp.AgentHost.Mcp.McpConfig.Flag + " <file>",
+                    "Connect to the MCP servers a JSON file lists and offer their tools to the model beside the " +
+                    "host's own, as mcp__<server>__<tool> (as Codex does). The file is the \"mcpServers\" shape " +
+                    "MCP server READMEs use: {\"command\", \"args\", \"env\", \"cwd\"} for a local stdio server, " +
+                    "{\"url\", \"headers\"} for a remote Streamable HTTP one, and per server \"enabledTools\", " +
+                    "\"disabledTools\", \"startupTimeoutSec\" (30), \"toolTimeoutSec\" (300) and \"disabled\"; " +
+                    "${env:NAME} in a value reads that variable. The servers run with the host's permissions, " +
+                    "outside the code sandbox; their tools are offered to every request that offers host tools, " +
+                    "never to a client that runs its own tool loop. A malformed file stops startup; a server that " +
+                    "does not start is a warning and offers no tools. Default: none (" +
+                    TensorSharp.AgentHost.Mcp.McpConfig.EnvVar + " env var overrides).",
+                    TensorSharp.AgentHost.Mcp.McpConfig.Flag + " mcp.json"),
+            }),
             ("Telemetry (OpenTelemetry traces, metrics and logs; off by default)", new[]
             {
                 new OptionHelp("--otel-endpoint <url>",

@@ -817,6 +817,19 @@ if (!hostingOptions.EmbeddingsEnabled
         startupLogger.LogWarning(LogEventIds.HostConfiguration, "{QwenImageSizeDefault}", sizeWarning);
 }
 
+// The operator's MCP servers (--mcp-config): connected before the shared prompt is prepared,
+// because their tool declarations are part of it. A server that does not start is a warning
+// and contributes no tools; the host still serves.
+if (hostingOptions.McpConfig is { Servers.Count: > 0 } mcpConfig)
+{
+    hostingOptions.AttachMcp(TensorSharp.AgentHost.Mcp.McpToolHost
+        .StartAsync(mcpConfig, app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("TensorSharp.Mcp"))
+        .GetAwaiter().GetResult());
+    startupLogger.LogInformation(LogEventIds.HostConfiguration,
+        "MCP servers: {Connected} of {Configured} connected, {Tools} tools offered",
+        hostingOptions.Mcp!.ToolCounts.Count, mcpConfig.Servers.Count, hostingOptions.Mcp.Declarations.Count);
+}
+
 // Prepare the prompt Web UI conversations share after the container is live, before
 // app.Run binds a socket, so warm-up cannot contend with a real request.
 //
@@ -919,5 +932,8 @@ try
 finally
 {
     await app.DisposeAsync();
+    // The MCP servers' processes end with the host, not after it.
+    if (hostingOptions.Mcp is { } mcpHost)
+        await mcpHost.DisposeAsync();
     GgmlShutdown.ShutdownIfLoaded();
 }

@@ -244,9 +244,14 @@ internal static class MultiNodeHarness
 }
 
 /// <summary>The test assembly's entry point: <c>dotnet InferenceWeb.Tests.dll multinode-worker ...</c> runs a worker node of
-/// <see cref="MultiNodeHarness"/>; the test runner never calls it.</summary>
+/// <see cref="MultiNodeHarness"/>, and <c>mcp-fixture-server</c> the MCP server of <see cref="McpFixtureServer"/>; the test
+/// runner never calls it.</summary>
 internal static class TestHostProgram
 {
-    public static int Main(string[] args)
-        => args.Length > 0 && args[0] == MultiNodeHarness.WorkerVerb ? MultiNodeHarness.RunWorker(args[1..]) : 0;
+    public static int Main(string[] args) => args.Length == 0 ? 0 : args[0] switch
+    {
+        MultiNodeHarness.WorkerVerb => MultiNodeHarness.RunWorker(args[1..]),
+        McpFixtureServer.Verb => McpFixtureServer.Run(args[1..]),
+        _ => 0,
+    };
 }

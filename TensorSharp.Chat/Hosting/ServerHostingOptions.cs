@@ -529,6 +529,22 @@ namespace TensorSharp.Server.Hosting
         /// </summary>
         public ContextCompactionOptions ContextCompaction { get; }
 
+        /// <summary>
+        /// The operator's MCP servers (<c>--mcp-config</c> / <c>TS_MCP_CONFIG</c>), connected at startup;
+        /// null when none is configured. Their tools are offered to every request that offers host
+        /// tools (see <c>SkillRequestPlan.Create</c>).
+        /// </summary>
+        public TensorSharp.AgentHost.Mcp.McpToolHost? Mcp { get; private set; }
+
+        /// <summary>
+        /// The MCP configuration read at startup (<c>--mcp-config</c> / <c>TS_MCP_CONFIG</c>), already
+        /// checked; null when none is configured. The host starts <see cref="Mcp"/> from it.
+        /// </summary>
+        public TensorSharp.AgentHost.Mcp.McpConfig? McpConfig { get; init; }
+
+        /// <summary>Attach the started MCP servers. Called once, by the host, before it serves requests.</summary>
+        public void AttachMcp(TensorSharp.AgentHost.Mcp.McpToolHost? mcp) => Mcp = mcp;
+
         /// <summary>True when the file logger should be wired in.</summary>
         public bool FileLoggingEnabled { get; }
 
