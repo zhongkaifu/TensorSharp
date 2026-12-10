@@ -682,6 +682,9 @@ namespace TensorSharp.GGML
         public static bool TensorParallelFusedAvailable(int rankCount)
             => GgmlNative.TensorParallelFusedAvailable(rankCount);
 
+        /// <summary>The tensor-parallel exchange census (<see cref="GgmlNative.TensorParallelExchangeCensus"/>), or null.</summary>
+        public static long[] TensorParallelExchangeCensus() => GgmlNative.TensorParallelExchangeCensus();
+
         /// <summary>Fused availability for a distributed (multi-node) run.</summary>
         public static bool TensorParallelFusedAvailableDistributed(int rankCount)
             => GgmlNative.TensorParallelFusedAvailableDistributed(rankCount);

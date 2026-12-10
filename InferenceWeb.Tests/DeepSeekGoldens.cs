@@ -63,6 +63,9 @@ internal static class DeepSeekGoldens
     {
         "v41" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain),
         "v41-f32" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: false),
+        // The 1017's last KV-source group in miniature (Dsv41PrefillSplitFixture.Geometry.HybridSpan): placement checks only.
+        "v41-hybspan" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, geometry: Dsv41PrefillSplitFixture.Geometry.HybridSpan),
+        "v41-hybspan-f32" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: false, geometry: Dsv41PrefillSplitFixture.Geometry.HybridSpan),
         // The v41 fixture with its record of a dflash-export drafter (deepseek41.dspark.*): metadata only, v41's weights.
         "v41-dflash" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, dsparkTarget: true),
         "v41-f32-dflash" => Dsv41PrefillSplitFixture.Write(dir, V41OutputGain, quantized: false, dsparkTarget: true),

@@ -42,11 +42,14 @@ namespace TensorSharp.Graph
         /// (bracketed slots may be left out).</summary>
         GroupNorm = 11,
         /// <summary>weight · x (ggml_mul_mat). Ip: ggml's accumulation precision (0: the backend's default), 1 where a
-        /// row block of the weight is read alone (GraphStep.MatMulRows), which need not be a shared product, and the
+        /// row block of the weight is read alone (GraphStep.MatMulRows), which need not be a shared product, the
         /// smallest precision x may be converted to inside the product (ggml_prec_set_src on src[1]; 0: the backend's
         /// default; GGML_PREC_F32 keeps it F32, which ggml-metal honors with its F32 matrix kernels and ggml-cuda
-        /// refuses on Ampere and newer). Schema: operands weight, x; ip [acc_precision], [alone], [src_precision]
-        /// (bracketed slots may be left out).</summary>
+        /// refuses on Ampere and newer), and, where the product is a tensor-parallel rank's rows of a weight split by
+        /// output rows, the whole product's output rows (0: the product is whole): an executor whose product path
+        /// depends on the output width takes the whole product's, so the rank's rows round as the whole product's do
+        /// (the managed CPU product's narrow-dot or packed path). Schema: operands weight, x; ip [acc_precision],
+        /// [alone], [src_precision], [row_share_of] (bracketed slots may be left out).</summary>
         MulMat = 12,
         /// <summary>The stacked experts' products of each row's routes (ggml_mul_mat_id). Schema: operands experts, x,
         /// ids.</summary>
@@ -193,8 +196,14 @@ namespace TensorSharp.Graph
         TopKMask = 56,
         /// <summary>This rank's partial [n, rows] summed over its tensor-parallel group (every rank gets the total):
         /// srcs the partial, which no other node reads. The ranks' programs run in lockstep (see <see
-        /// cref="IGraphCollective"/>), so every rank reaches its reduce before any rank reads the total. Schema:
-        /// operands partial.</summary>
+        /// cref="IGraphCollective"/>), so every rank reaches its reduce before any rank reads the total. Optional ip
+        /// say how the partials are laid out, so an executor may move less than every partial (the sum stays the
+        /// meaning, exact either way): ShareWidth > 0, a gather - each row of the partial is ShareGroups groups of
+        /// ShareDegree shares of ShareWidth values, this rank's share (ShareRank, among every rank of the group: a
+        /// multi-node group's global rank) holding its values and every other share zeros; Root >= 0, a broadcast -
+        /// rank Root's partial holds the value and every other rank's is zeros. Schema: operands partial; ip
+        /// [share_width], [share_groups], [share_degree], [share_rank], [root] (bracketed slots may be left
+        /// out).</summary>
         AllReduce = 57,
         /// <summary>A 2-D convolution with zero padding (ggml_conv_2d): srcs the kernel [KW, KH, IC, OC] (F32 or F16)
         /// and x [W, H, IC, N] (F32). Ip: stride0, stride1, padding0, padding1, dilation0, dilation1 (axis 0 is the
@@ -293,7 +302,7 @@ namespace TensorSharp.Graph
         /// <summary>The ABI hash of the schema's structure (codes, names, slots, bounds, defaults): the native bridge
         /// reports its own (TSGgml_GraphSchemaHash), and a mismatch is refused when the GGML backend
         /// initializes.</summary>
-        public const string Hash = "cd60ddb3e016d470";
+        public const string Hash = "f02b68da37f684ee";
 
         private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[82];
 
@@ -310,7 +319,7 @@ namespace TensorSharp.Graph
             s_signatures[9] = new GraphOpSignature(GraphOp.Norm, 1, 1, 0, 0, 0, 1);
             s_signatures[10] = new GraphOpSignature(GraphOp.L2Norm, 1, 1, 0, 0, 0, 1);
             s_signatures[11] = new GraphOpSignature(GraphOp.GroupNorm, 1, 1, 0, 1, 0, 1);
-            s_signatures[12] = new GraphOpSignature(GraphOp.MulMat, 2, 2, 0, 3, 0, 0);
+            s_signatures[12] = new GraphOpSignature(GraphOp.MulMat, 2, 2, 0, 4, 0, 0);
             s_signatures[13] = new GraphOpSignature(GraphOp.MulMatId, 3, 3, 0, 0, 0, 0);
             s_signatures[14] = new GraphOpSignature(GraphOp.Silu, 1, 1, 0, 0, 0, 0);
             s_signatures[15] = new GraphOpSignature(GraphOp.Gelu, 1, 1, 0, 0, 0, 0);
@@ -355,7 +364,7 @@ namespace TensorSharp.Graph
             s_signatures[54] = new GraphOpSignature(GraphOp.MoeHostExperts, 6, 11, 0, 6, 0, 2);
             s_signatures[55] = new GraphOpSignature(GraphOp.LightningIndexer, 4, 4, 0, 0, 0, 0);
             s_signatures[56] = new GraphOpSignature(GraphOp.TopKMask, 2, 5, 0, 3, 0, 0);
-            s_signatures[57] = new GraphOpSignature(GraphOp.AllReduce, 1, 1, 0, 0, 0, 0);
+            s_signatures[57] = new GraphOpSignature(GraphOp.AllReduce, 1, 1, 0, 5, 0, 0);
             s_signatures[58] = new GraphOpSignature(GraphOp.Conv2d, 2, 2, 0, 6, 0, 0);
             s_signatures[59] = new GraphOpSignature(GraphOp.PadReflect1d, 1, 1, 0, 2, 0, 0);
             s_signatures[70] = new GraphOpSignature(GraphOp.DepthwiseConv2d, 2, 2, 0, 6, 0, 0);
@@ -498,7 +507,7 @@ namespace TensorSharp.Graph
             (GraphOp.GroupNorm, 'i') => "[groups]",
             (GraphOp.GroupNorm, 'f') => "[eps]",
             (GraphOp.MulMat, 'o') => "weight, x",
-            (GraphOp.MulMat, 'i') => "[accPrecision], [alone], [srcPrecision]",
+            (GraphOp.MulMat, 'i') => "[accPrecision], [alone], [srcPrecision], [rowShareOf]",
             (GraphOp.MulMatId, 'o') => "experts, x, ids",
             (GraphOp.Silu, 'o') => "x",
             (GraphOp.Gelu, 'o') => "x",
@@ -565,6 +574,7 @@ namespace TensorSharp.Graph
             (GraphOp.TopKMask, 'o') => "mask, picks, [score], [cells], [extra]",
             (GraphOp.TopKMask, 'i') => "[hasScore], [hasCells], [hasExtra]",
             (GraphOp.AllReduce, 'o') => "partial",
+            (GraphOp.AllReduce, 'i') => "[shareWidth], [shareGroups], [shareDegree], [shareRank], [root]",
             (GraphOp.Conv2d, 'o') => "kernel, x",
             (GraphOp.Conv2d, 'i') => "[stride0], [stride1], [pad0], [pad1], [dilation0], [dilation1]",
             (GraphOp.PadReflect1d, 'o') => "x",
@@ -742,10 +752,12 @@ namespace TensorSharp.Graph
                 public const int AccPrecision = 0;
                 public const int Alone = 1;
                 public const int SrcPrecision = 2;
+                public const int RowShareOf = 3;
                 public const long DefaultAccPrecision = 0;
                 public const long DefaultAlone = 0;
                 public const long DefaultSrcPrecision = 0;
-                public const int MinCount = 0, MaxCount = 3;
+                public const long DefaultRowShareOf = 0;
+                public const int MinCount = 0, MaxCount = 4;
             }
         }
 
@@ -1233,6 +1245,25 @@ namespace TensorSharp.Graph
             }
         }
 
+        /// <summary><see cref="GraphOp.AllReduce"/>'s slots.</summary>
+        public static class AllReduce
+        {
+            public static class Ip
+            {
+                public const int ShareWidth = 0;
+                public const int ShareGroups = 1;
+                public const int ShareDegree = 2;
+                public const int ShareRank = 3;
+                public const int Root = 4;
+                public const long DefaultShareWidth = 0;
+                public const long DefaultShareGroups = 1;
+                public const long DefaultShareDegree = 0;
+                public const long DefaultShareRank = 0;
+                public const long DefaultRoot = -1;
+                public const int MinCount = 0, MaxCount = 5;
+            }
+        }
+
         /// <summary><see cref="GraphOp.Conv2d"/>'s slots.</summary>
         public static class Conv2d
         {
@@ -1575,19 +1606,21 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>Records <see cref="GraphOp.MulMat"/>.</summary>
-        public static int EmitMulMat(this IGraphOpEmitter e, int weight, int x, long? accPrecision = null, long? alone = null, long? srcPrecision = null)
+        public static int EmitMulMat(this IGraphOpEmitter e, int weight, int x, long? accPrecision = null, long? alone = null, long? srcPrecision = null, long? rowShareOf = null)
         {
             Span<int> srcs = stackalloc int[2];
             srcs[0] = weight;
             srcs[1] = x;
-            Span<long> ip = stackalloc long[3];
+            Span<long> ip = stackalloc long[4];
             int nip = 0;
+            if (rowShareOf.HasValue && nip < 4) nip = 4;
             if (srcPrecision.HasValue && nip < 3) nip = 3;
             if (alone.HasValue && nip < 2) nip = 2;
             if (accPrecision.HasValue && nip < 1) nip = 1;
             if (nip > 0) ip[0] = accPrecision ?? 0;
             if (nip > 1) ip[1] = alone ?? 0;
             if (nip > 2) ip[2] = srcPrecision ?? 0;
+            if (nip > 3) ip[3] = rowShareOf ?? 0;
             ip = ip[..nip];
             return e.Op(GraphOp.MulMat, srcs, ip, default);
         }
@@ -2203,11 +2236,24 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>Records <see cref="GraphOp.AllReduce"/>.</summary>
-        public static int EmitAllReduce(this IGraphOpEmitter e, int partial)
+        public static int EmitAllReduce(this IGraphOpEmitter e, int partial, long? shareWidth = null, long? shareGroups = null, long? shareDegree = null, long? shareRank = null, long? root = null)
         {
             Span<int> srcs = stackalloc int[1];
             srcs[0] = partial;
-            return e.Op(GraphOp.AllReduce, srcs, default, default);
+            Span<long> ip = stackalloc long[5];
+            int nip = 0;
+            if (root.HasValue && nip < 5) nip = 5;
+            if (shareRank.HasValue && nip < 4) nip = 4;
+            if (shareDegree.HasValue && nip < 3) nip = 3;
+            if (shareGroups.HasValue && nip < 2) nip = 2;
+            if (shareWidth.HasValue && nip < 1) nip = 1;
+            if (nip > 0) ip[0] = shareWidth ?? 0;
+            if (nip > 1) ip[1] = shareGroups ?? 1;
+            if (nip > 2) ip[2] = shareDegree ?? 0;
+            if (nip > 3) ip[3] = shareRank ?? 0;
+            if (nip > 4) ip[4] = root ?? -1;
+            ip = ip[..nip];
+            return e.Op(GraphOp.AllReduce, srcs, ip, default);
         }
 
         /// <summary>Records <see cref="GraphOp.Conv2d"/>.</summary>

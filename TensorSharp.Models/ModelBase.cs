@@ -131,6 +131,10 @@ namespace TensorSharp.Models
         /// <summary>Per-GPU sharded F32 weights, keyed by weight name.</summary>
         protected readonly Dictionary<string, Tensor[]> _tpWeights = new();
 
+        /// <summary>The whole weight's output rows, keyed by the sharded weight's name, for a weight the ranks split by output rows
+        /// (each rank's product is its rows of the whole product's).</summary>
+        protected readonly Dictionary<string, long> _tpWholeOutputRows = new();
+
         /// <summary>Per-tensor weight scale of a SHARDED weight, keyed by the
         /// name the TP linears look it up by. Recorded when the shards are cut,
         /// because the shard itself may be a plain F32 <see cref="Tensor"/> with
@@ -1116,10 +1120,11 @@ namespace TensorSharp.Models
         /// 8K: 35 buffers and ~100 MB, 13 ms of the next 512-token prompt on an A40).</param>
         /// <param name="zeroFill">False where the caller zeroed the rows it wrote itself (the shared decoder runtime's
         /// caches, which keep their written rows' extent).</param>
-        protected void ResetCacheTensor(Tensor tensor, bool keepDeviceCopy = false, bool zeroFill = true)
+        /// <returns>Whether the tensor's device copy stayed: what a cached graph bound to it reads is still there.</returns>
+        protected bool ResetCacheTensor(Tensor tensor, bool keepDeviceCopy = false, bool zeroFill = true)
         {
             if (tensor == null)
-                return;
+                return true;
 
             if (zeroFill && ShouldZeroFillCacheTensors)
                 Ops.Fill(tensor, 0f);
@@ -1130,9 +1135,11 @@ namespace TensorSharp.Models
             // makes those rows semantically empty until overwritten. Besides
             // avoiding a full KV re-upload, stable Metal bindings let a warmed
             // persistent decode graph survive from startup into the first request.
-            if (_backend != BackendType.GgmlVulkan && _backend != BackendType.GgmlMetal
-                && !(keepDeviceCopy && _backend == BackendType.GgmlCuda))
+            bool kept = _backend == BackendType.GgmlVulkan || _backend == BackendType.GgmlMetal
+                        || (keepDeviceCopy && _backend == BackendType.GgmlCuda);
+            if (!kept)
                 InvalidateTensorDeviceCache(tensor);
+            return kept;
         }
 
         // Native loaders use the same predicate as the resolver when deciding
@@ -4372,10 +4379,12 @@ namespace TensorSharp.Models
                 int stageTp = layers.StageTensorParallel;
                 if (tpDegree > 1 && tpDegree != stageTp)
                     throw new ArgumentException($"--tp {tpDegree} does not match the node's stages of {stageTp} GPU(s).");
-                ValidateDistributedLayerSplit(architecture, backend);
+                // Stages of tensor-parallel groups are the hybrid over nodes: the family's hybrid gap refuses it as it refuses the
+                // single-process hybrid, whatever it declares of multi-node layer splits.
                 if (stageTp > 1)
                     RequireMechanism(architecture, ServingMechanism.HybridParallel, backend, stageTp,
                         flag: $"--tp {stageTp} with a multi-node --layer-split", evidence: evidence);
+                ValidateDistributedLayerSplit(architecture, backend);
                 if (requestedLayerSplitDegree > 1 && requestedLayerSplitDegree != layers.LocalStages)
                     throw new ArgumentException("The layer-split degree must match the local device group.");
                 notes.Add(layers.Topology is { HasUniformShape: false } || stageTp > 1

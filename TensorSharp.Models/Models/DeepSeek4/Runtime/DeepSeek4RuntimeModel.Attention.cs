@@ -296,26 +296,35 @@ namespace TensorSharp.Models
             public int Qr = -1, IndexerQueries = -1, IndexerWeights = -1;
         }
 
-        private GraphStep _nodesStep;
-        private readonly Dictionary<int, LayerNodes> _layerNodes = new();
-        private readonly Dictionary<(int Sequence, int Cells, int Attended, int Start, int Count, int Floor), int> _rawMasks = new();
-        private readonly Dictionary<(int Sequence, int Ratio, int Padded, int Start, int Count), int> _compressedMasks = new();
+        /// <summary>
+        /// One step's values the family's emitters share (its nodes): per layer the query and indexer nodes, the masks made once
+        /// a step, the hyper-connection gates a block's output reads (the derived family's own values too). Kept per step, not
+        /// for the last step seen: a tensor-parallel step's ranks are emitted block by block, one rank's step after another's,
+        /// and each rank's nodes are its own step's.
+        /// </summary>
+        private protected class StepFrame
+        {
+            public readonly Dictionary<int, LayerNodes> LayerNodes = new();
+            public readonly Dictionary<(int Sequence, int Cells, int Attended, int Start, int Count, int Floor), int> RawMasks = new();
+            public readonly Dictionary<(int Sequence, int Ratio, int Padded, int Start, int Count), int> CompressedMasks = new();
 
-        /// <summary>A new step's per-step values start empty (<see cref="NodesOf"/>; the derived family's too).</summary>
-        private protected virtual void OnNewStep(GraphStep step) { }
+            /// <summary>A block's post gate and stream mix by its context (<see cref="HcGates"/>).</summary>
+            public readonly Dictionary<int, (int Post, int Comb)> HcContexts = new();
+        }
+
+        private readonly System.Runtime.CompilerServices.ConditionalWeakTable<GraphStep, StepFrame> _frames = new();
+
+        /// <summary>A new step's values (the derived family's frame).</summary>
+        private protected virtual StepFrame NewFrame() => new StepFrame();
+
+        /// <summary>The values of <paramref name="step"/> (empty on its first use).</summary>
+        private protected StepFrame FrameOf(GraphStep step) => _frames.GetValue(step, _ => NewFrame());
 
         private protected LayerNodes NodesOf(GraphStep step, int layer)
         {
-            if (!ReferenceEquals(_nodesStep, step))
-            {
-                _nodesStep = step;
-                _layerNodes.Clear();
-                _rawMasks.Clear();
-                _compressedMasks.Clear();
-                OnNewStep(step);
-            }
-            if (!_layerNodes.TryGetValue(layer, out LayerNodes nodes)) _layerNodes[layer] = nodes = new LayerNodes();
-            return nodes;
+            Dictionary<int, LayerNodes> nodes = FrameOf(step).LayerNodes;
+            if (!nodes.TryGetValue(layer, out LayerNodes made)) nodes[layer] = made = new LayerNodes();
+            return made;
         }
 
         // ---------------------------------------------------------------- compressors
@@ -540,7 +549,9 @@ namespace TensorSharp.Models
         protected override bool EmitAttentionProjections(GraphStep step, int layer, int x, out int q, out int k, out int v)
         {
             LayerNodes nodes = NodesOf(step, layer);
-            int rows = step.Rows, heads = Config.NumHeads;
+            // A tensor-parallel rank projects its own heads (attn_q_b's shard); the low-rank query, the K=V head and the
+            // indexer run whole on every rank (DeepSeek4RuntimeModel.TensorParallel.cs).
+            int rows = step.Rows, heads = StepHeads(step);
             int qr = step.RmsNorm(step.MatMul(LayerName(layer, "attn_q_a.weight"), x), LayerName(layer, "attn_q_a_norm.weight"));
             nodes.Qr = qr;
             q = step.Reshape(step.MatMul(LayerName(layer, "attn_q_b.weight"), qr), _headDim, heads, rows);
@@ -564,7 +575,7 @@ namespace TensorSharp.Models
         {
             RotarySpec rope = RotaryOf(layer);
             int rows = step.Rows;
-            q = RotateTail(step, step.Cont(q), _headDim, Config.NumHeads, rows, rope, step.Positions);
+            q = RotateTail(step, step.Cont(q), _headDim, StepHeads(step), rows, rope, step.Positions);
             if (k < 0) return;
             k = RoundKey(step, RotateTail(step, step.Cont(k), _headDim, 1, rows, rope, step.Positions));
             k = step.Op(GraphOp.Cast, stackalloc[] { step.Op(GraphOp.Cast, stackalloc[] { k }, stackalloc long[] { GraphFormat.F16 }) },
@@ -680,13 +691,13 @@ namespace TensorSharp.Models
         /// it while it lies in (p - window, p].</summary>
         private protected int RawMask(GraphStep step, int s, int cells, int attended, int floor = -1)
         {
-            NodesOf(step, -1);
+            var masks = FrameOf(step).RawMasks;
             int count = step.Counts[s], start = step.Starts[s];
-            if (_rawMasks.TryGetValue((s, cells, attended, start, count, floor), out int node)) return node;
+            if (masks.TryGetValue((s, cells, attended, start, count, floor), out int node)) return node;
             // At another position: the cells its rows attend (another extent, another graph: the refill refuses), the same floor.
             node = FollowF16(step, () => RawMaskValues(step.Starts[s], count, cells, AttendedRawCells(cells, step.Starts[s] + count), floor),
                 attended, count);
-            _rawMasks[(s, cells, attended, start, count, floor)] = node;
+            masks[(s, cells, attended, start, count, floor)] = node;
             return node;
         }
 
@@ -738,10 +749,10 @@ namespace TensorSharp.Models
         /// <summary><see cref="CompressedMask"/> made once a step for every layer that reads it.</summary>
         private protected int SharedCompressedMask(GraphStep step, int s, int ratio, int padded, int cacheRows)
         {
-            NodesOf(step, -1);
+            var masks = FrameOf(step).CompressedMasks;
             var key = (s, ratio, padded, step.Starts[s], step.Counts[s]);
-            if (!_compressedMasks.TryGetValue(key, out int node))
-                _compressedMasks[key] = node = CompressedMask(step, s, ratio, padded, e => PaddedCompressedRows(cacheRows, e, ratio));
+            if (!masks.TryGetValue(key, out int node))
+                masks[key] = node = CompressedMask(step, s, ratio, padded, e => PaddedCompressedRows(cacheRows, e, ratio));
             return node;
         }
 
@@ -801,26 +812,30 @@ namespace TensorSharp.Models
         protected override int EmitAttentionOutput(GraphStep step, int layer, int x, int attn)
         {
             NodesOf(step, layer);
-            int rows = step.Rows, heads = Config.NumHeads;
+            int rows = step.Rows, heads = StepHeads(step);
             int output = InverseRotateTail(step, step.Reshape(step.Cont(attn), _headDim, heads, rows), _headDim, heads, rows, RotaryOf(layer));
-            int groupDim = heads / _oGroups * _headDim;
+            int groupDim = Config.NumHeads / _oGroups * _headDim;
             const long f = sizeof(float);
             string name = LayerName(layer, "attn_output_a.weight");
             if (_groupedOutputWhole.Contains(layer))
             {
-                // ggml_cuda, a quantized LoRA: one batched product over the groups (the legacy's: the weight as [group dim, rank,
-                // groups], the heads as [group dim, rows, groups]), where a product, a copy and a join a group had cost three
-                // launches each (eight groups: 280 of a V4.1 decode step's 723 mat-vecs and 280 of its joins).
+                // ggml_cuda, a quantized LoRA, one device a stage (SplitGroupedOutput: never on tensor-parallel ranks): one batched
+                // product over the groups (the legacy's: the weight as [group dim, rank, groups], the heads as [group dim, rows,
+                // groups]), where a product, a copy and a join a group had cost three launches each (eight groups: 280 of a V4.1
+                // decode step's 723 mat-vecs and 280 of its joins).
                 int w = step.Reshape(step.Weight(name), groupDim, _oLora, _oGroups);
                 int grouped = step.Permute(step.Reshape(output, groupDim, _oGroups, rows), 0, 2, 1, 3);       // [group dim, rows, groups]
                 int low = step.Op(GraphOp.MulMat, w, grouped);                                                // [rank, rows, groups]
                 return step.Reshape(step.Cont(step.Permute(low, 0, 2, 1, 3)), (long)_oLora * _oGroups, rows);
             }
+            // A tensor-parallel rank's heads are whole groups (ShardingProblems): its groups' low-rank rows, which attn_output_b's
+            // input-column shard of the rank reads.
+            (int firstGroup, int groups) = RankGroups(step);
             int joined = -1;
-            for (int g = 0; g < _oGroups; g++)
+            for (int g = 0; g < groups; g++)
             {
                 int part = step.Cont(step.View2(output, groupDim, rows, (long)heads * _headDim * f, (long)g * groupDim * f));
-                int low = step.MatMul(GroupWeight(name, g), part);                                           // [rank, rows]
+                int low = step.MatMul(GroupWeight(name, firstGroup + g), part);                              // [rank, rows]
                 joined = joined < 0 ? low : step.Op(GraphOp.Concat, stackalloc[] { joined, low }, stackalloc long[] { 0 });
             }
             return joined;

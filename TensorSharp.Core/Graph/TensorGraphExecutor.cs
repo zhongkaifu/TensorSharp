@@ -2527,7 +2527,13 @@ namespace TensorSharp.Graph
                     // on the host until read: MiniMax-H3-Image's [hidden, patch] PDD head, bound every step): the product reads it.
                     Value a = values[n.Srcs[0]];
                     if (a.Weight == null && a.Tensor == null) a = new Value { Tensor = T(0) };
-                    Tensor y = MatMul(a, n.Srcs[1], T(1), run, alone: n.Ip != null && n.Ip.Length > 1 && n.Ip[1] != 0);
+                    // A tensor-parallel rank's rows of a product split by output rows (ip RowShareOf): the CPU product takes the
+                    // whole product's narrow-dot or packed path, so the rows round as the whole product's (CpuSgemm.DecisionColumns).
+                    int decision = Cpu.CpuSgemm.DecisionColumns;
+                    Cpu.CpuSgemm.DecisionColumns = (int)Math.Min(int.MaxValue, Ip(GraphOpParams.MulMat.Ip.RowShareOf, 0));
+                    Tensor y;
+                    try { y = MatMul(a, n.Srcs[1], T(1), run, alone: n.Ip != null && n.Ip.Length > 1 && n.Ip[1] != 0); }
+                    finally { Cpu.CpuSgemm.DecisionColumns = decision; }
                     return new Value { Tensor = y, Relaid = !y.IsContiguous() };
                 }
                 case GraphOp.MulMatId: return V(MatMulId(values[n.Srcs[0]], T(1), values[n.Srcs[2]], run, mayReduceSorted));

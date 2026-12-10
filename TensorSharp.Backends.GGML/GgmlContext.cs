@@ -104,6 +104,44 @@ namespace TensorSharp.GGML
                     HasDeviceAllReduce = false;
                 }
             }
+            FinishInitialization(backendType);
+        }
+
+        private GgmlContext(GgmlBackendType backendType, int loopbackRanks)
+        {
+            DeviceIds = new int[loopbackRanks];   // every rank's backend instance on the one device
+            DeviceId = 0;
+            BackendType = backendType;
+            IsLoopback = true;
+            _collectivesEnabled = true;
+            MemoryPool = new GgmlMemoryPool(backendType);
+            MemoryPool.EnsureInitialBlocks();
+            GgmlNative.EnsureAvailable(backendType);
+            GgmlNative.TensorParallelInitLoopback(backendType, loopbackRanks);
+            HasDeviceAllReduce = false;
+            FinishInitialization(backendType);
+        }
+
+        /// <summary>
+        /// A context of <paramref name="ranks"/> tensor-parallel ranks on ggml-cpu's or ggml-metal's one device
+        /// (TSGgml_TensorParallelInitLoopback: a backend instance a rank, every sum through host memory). It exists to check a
+        /// sharded program's numerics on one device, never its speed: a model over a group of it (a
+        /// <see cref="GgmlTensorParallelGroup"/>, or the local group of a multi-node one) runs its per-rank graphs as on a
+        /// multi-device backend. Constructing it is the opt-in; nothing selects it by itself.
+        /// </summary>
+        public static GgmlContext CreateLoopback(GgmlBackendType backendType, int ranks)
+        {
+            if (backendType is not (GgmlBackendType.Cpu or GgmlBackendType.Metal))
+                throw new ArgumentException($"Loopback ranks run on ggml-cpu or ggml-metal, not {backendType}.", nameof(backendType));
+            if (ranks < 2) throw new ArgumentOutOfRangeException(nameof(ranks), "A loopback group needs at least two ranks.");
+            return new GgmlContext(backendType, ranks);
+        }
+
+        /// <summary>Whether the ranks are loopback ranks on one device (<see cref="CreateLoopback"/>).</summary>
+        public bool IsLoopback { get; }
+
+        private void FinishInitialization(GgmlBackendType backendType)
+        {
             OpRegistry.RegisterAssembly(Assembly.GetExecutingAssembly());
 
             // On Metal, default to async (lazy) GPU dispatch. This is the same model

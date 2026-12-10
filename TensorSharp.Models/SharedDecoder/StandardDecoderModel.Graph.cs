@@ -114,9 +114,21 @@ namespace TensorSharp.Models
         protected virtual bool ExactFloatRowProducts(string weight) => false;
 
         /// <summary>A float matrix's product shape for <see cref="ExactFloatRowProducts"/>: a dense 2-D F32 weight or a 2-D F16 /
-        /// BF16 one held as stored (its inputs, outputs).</summary>
-        private bool TryFloatMatrix(string weight, out long inputs, out long outputs)
+        /// BF16 one held as stored (its inputs, outputs); <paramref name="rank"/>'s shard where the ranks split it.</summary>
+        private bool TryFloatMatrix(string weight, out long inputs, out long outputs, int rank = -1)
         {
+            if (rank >= 0 && _tpWeights.TryGetValue(weight, out Tensor[] denseShards))
+            {
+                Tensor shard = denseShards[rank];
+                (inputs, outputs) = shard.DimensionCount == 2 ? (shard.Sizes[1], shard.Sizes[0]) : (0, 0);
+                return shard.DimensionCount == 2;
+            }
+            if (rank >= 0 && _tpQuantWeights.TryGetValue(weight, out QuantizedWeight[] shards))
+            {
+                QuantizedWeight shard = shards[rank];
+                (inputs, outputs) = shard.GgmlType is 1 /* F16 */ or 30 /* BF16 */ ? (shard.Ne0, shard.Ne1) : (0, 0);
+                return shard.GgmlType is 1 or 30;
+            }
             if (_weights.TryGetValue(weight, out Tensor dense) && dense.DimensionCount == 2)
             {
                 (inputs, outputs) = (dense.Sizes[1], dense.Sizes[0]);
@@ -133,7 +145,12 @@ namespace TensorSharp.Models
 
         /// <summary>Whether this backend runs <see cref="ExactFloatRowProducts"/> as mat-vecs: the GGML GPU backends (the
         /// managed and GGML CPU products already keep F32).</summary>
-        private bool ExactFloatProductsHere => _backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan;
+        private bool ExactFloatProductsHere => _backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan
+                                               || (ExactFloatProductsForTests.Value && IsGgmlBackend);
+
+        /// <summary>Tests: a GGML CPU backend's programs take the exact float rows as a GGML GPU backend's do (their graph shapes,
+        /// on ggml-cpu's loopback ranks where ggml-metal's cannot run every family's ranked nodes).</summary>
+        internal static readonly System.Threading.AsyncLocal<bool> ExactFloatProductsForTests = new();
 
         /// <summary>
         /// Whether a step that reads only each sequence's last row (its logits or its final hidden row) runs the last layer's
@@ -609,7 +626,14 @@ namespace TensorSharp.Models
             /// <summary>A whole-layer stage that is not the last: its stream rows [width, rows] and the family's carry
             /// (<see cref="StageCarryWidth"/>) for the next stage.</summary>
             public float[] Hidden, Carry;
+            /// <summary>A tensor-parallel stage that is not the last: the family's stage extra (<see cref="EmitStageExtra"/>) for the
+            /// next stage, or null.</summary>
+            public float[] Extra;
         }
+
+        /// <summary>The stage extra a hybrid placement's previous stage handed on, which every rank of the current ranked span
+        /// takes (<see cref="TryRunStagedGraphStep"/> sets it around the span, as <see cref="_stageReplay"/>).</summary>
+        private float[] _rankedStageExtra;
 
         /// <summary>Rows per sequence up to which a step writes K/V by index and attends to the padded
         /// cache window (as decode does), so the graph replays; longer chunks attend to their fresh rows.</summary>
@@ -1208,6 +1232,10 @@ namespace TensorSharp.Models
             /// commit a verify window's (copies only, no products). Their paths are in <see cref="Paths"/> where their
             /// executors report them (the tensor executors' ranks); GGML's are not observed.</summary>
             public long RankedRuns, SideRuns;
+            /// <summary>Tensor-parallel exchanges of GGML's ranked runs (the native census's deltas around each run): the segment
+            /// boundaries summed over the ranks, their bytes and wall time (ns; a host-staged one includes its wait for the ranks'
+            /// segment), and of the host-staged sums (pieces each) the waits + downloads, host additions and uploads (ns).</summary>
+            public long RankExchanges, RankExchangeBytes, RankExchangeNs, RankHostSums, RankHostDownNs, RankHostSumNs, RankHostUpNs;
 
             /// <summary>A layer split's stage boundaries crossed on the devices (the rows, and a family's carry beside them, as
             /// separate hand-offs): kept on the stage's device and copied to the next one without the host reading them,
@@ -1545,6 +1573,12 @@ namespace TensorSharp.Models
         /// <summary>Steps that replayed a cached graph (tests check decode replays).</summary>
         internal int GraphReplays { get; private set; }
 
+        /// <summary>Tests: the cached whole-forward graphs (one device's, and the ranks' plan sets).</summary>
+        internal int CachedGraphCountForTests => _graphCache.Count + _rankGraphCache.Count;
+
+        /// <summary>Tests: drop every cached graph, so the next steps build afresh.</summary>
+        internal void ClearGraphCacheForTests() => ClearGraphCache();
+
         /// <summary>Times a non-empty graph cache was dropped whole (<see cref="ClearGraphCache"/>); with <see cref="GraphBuilds"/>,
         /// what <see cref="ReportRequestGraphs"/> says for a request that lost its warm graphs.</summary>
         internal int GraphCacheClears { get; private set; }
@@ -1835,10 +1869,9 @@ namespace TensorSharp.Models
             float[] extra = null;
             object extraLayout = null;
             // A row replay over the stages (RowReplay): the stage holding the replay layer cuts the rows, the later ones run the
-            // kept rows only.
-            (int[] Starts, int[] Keep)? replay = _rankGraphs ? null
-                : PlanStagedRowReplay(slots, counts, starts, request, MediaRowsOfStep(rows, slots.Length) != null
-                    || InjectedRowsOfStep(rows, slots.Length) != null || _blockRowsStep);
+            // kept rows only (a hybrid placement's stages too: each stage's ranks cut alike).
+            (int[] Starts, int[] Keep)? replay = PlanStagedRowReplay(slots, counts, starts, request, MediaRowsOfStep(rows, slots.Length) != null
+                || InjectedRowsOfStep(rows, slots.Length) != null || _blockRowsStep);
             try
             {
                 for (int s = 0; s < stages; s++)
@@ -1871,14 +1904,38 @@ namespace TensorSharp.Models
                     if (_rankGraphs)
                     {
                         // The stage's tensor-parallel group runs its layers as per-rank graphs; rank 0's stream (every rank's
-                        // after the stage's last reduce) passes on.
-                        TryRunRankedGraphStep(input, carry, slots, first, counts, starts, request, new RankedSpan(s, from, to, last),
-                            out GraphResult ranked);
+                        // after the stage's last reduce) passes on, with the family's carry and stage extra.
+                        GraphResult ranked;
+                        _rankedStageExtra = extra;
+                        try
+                        {
+                            TryRunRankedGraphStep(input, carry, slots, first, counts, starts, request, new RankedSpan(s, from, to, last),
+                                out ranked);
+                        }
+                        finally
+                        {
+                            _rankedStageExtra = null;
+                        }
                         if (ranked.Captures != null)
                             for (int c = 0; c < ranked.Captures.Length; c++)
                                 if (ranked.Captures[c] != null) captures[c] = (float[])ranked.Captures[c].Clone();
                         if (!last)
                         {
+                            extra = (float[])ranked.Extra?.Clone();
+                            // A row replay cut this stage's rows: the next stage takes the kept rows.
+                            if (_stageReplay is { Keep: { } kept })
+                            {
+                                var keptFirst = new int[counts.Length];
+                                var keptStarts = new int[counts.Length];
+                                int at = 0;
+                                for (int q = 0; q < counts.Length; q++)
+                                {
+                                    keptFirst[q] = at;
+                                    keptStarts[q] = starts[q] + counts[q] - kept[q];
+                                    at += kept[q];
+                                }
+                                (rows, first, counts, starts) = (at, keptFirst, (int[])kept.Clone(), keptStarts);
+                            }
                             if (!ReferenceEquals(input, hidden)) input.Dispose();
                             carry?.Dispose();
                             carry = null;
@@ -2670,10 +2727,23 @@ namespace TensorSharp.Models
                 // normed input (DFlashSettings.MixerInputTaps) takes them there instead.
                 bool afterPrologue = CapturesFollowLayerPrologue && !mixerInputCaptures;
                 if (!afterPrologue && !mixerInputCaptures) EmitBlockCaptures(lead, h[0], layer, request, walk, ref outputs);
-                for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r]);
+                // A prologue whose value the ranks hold in shares (EmitLayerProloguePartial): every share, then every sum.
+                for (int r = 0; r < ranks; r++) block[r] = walk.SumsPartials ? EmitLayerProloguePartial(steps[r], layer, h[r]) : -1;
+                if (block[0] >= 0)
+                {
+                    for (int r = 0; r < ranks; r++)
+                    {
+                        if (block[r] < 0) throw new InvalidOperationException($"{Config.Architecture} layer {layer}: rank {r} has no share of the prologue's sum.");
+                        block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
+                    }
+                    for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r], block[r]);
+                }
+                else
+                    for (int r = 0; r < ranks; r++) h[r] = EmitLayerPrologue(steps[r], layer, h[r]);
                 if (afterPrologue) EmitBlockCaptures(lead, h[0], layer, request, walk, ref outputs);
                 if (_hasMixer[layer])
                 {
+                    bool gatheredAttention = walk.SumsPartials && GathersAttentionOutput(layer);
                     for (int r = 0; r < ranks; r++)
                     {
                         int normed = EmitBlockInput(steps[r], layer, h[r], BlockSite.Mixer, out context[r]);
@@ -2681,15 +2751,32 @@ namespace TensorSharp.Models
                             EmitBlockCaptures(lead, normed, layer, request, walk, ref outputs, mixerInput: true);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.mixer.in", normed, hiddenSize);
                         bool pruned = steps[r].RowsPruned;
+                        steps[r].DefersOutputProjection = gatheredAttention;
                         block[r] = _recurrentLayer[layer] ? EmitRecurrentMixer(steps[r], layer, normed) : EmitAttention(steps[r], layer, normed);
+                        steps[r].DefersOutputProjection = false;
                         // A row replay cut the step inside the mixer (ReplayCut): the stream follows.
                         if (!pruned && steps[r].RowsPruned) h[r] = steps[r].KeptRowsOf(h[r], width);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.mixer.out", block[r], hiddenSize);
                     }
+                    // The gathered layout: the ranks' shares of what the output projection reads, summed, then each rank's
+                    // rows of the projection (the sum below gathers them).
+                    long rowShares = 0;   // the block's partial is each rank's rows of the hidden size (a gather)
+                    if (gatheredAttention)
+                    {
+                        string projection = AttentionOutputWeight(layer);
+                        int degree = lead.Degree;   // every rank's over the nodes of a multi-node group
+                        long share = ShardInputWidth(projection, 0) / degree;
+                        for (int r = 0; r < ranks; r++) block[r] = ExchangeShares(steps[r], block[r], share, 1, degree);
+                        rowShares = Config.HiddenSize / degree;
+                        for (int r = 0; r < ranks; r++)   // the rank's rows
+                            block[r] = steps[r].MatMul(projection, UnlayShares(steps[r], block[r], share, 1, degree));
+                    }
                     if (walk.SumsPartials)
-                        for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
+                        for (int r = 0; r < ranks; r++)
+                            block[r] = rowShares > 0 ? ExchangeShares(steps[r], block[r], rowShares, 1, lead.Degree) : steps[r].Op(GraphOp.AllReduce, block[r]);
                     for (int r = 0; r < ranks; r++)
                     {
+                        if (rowShares > 0) block[r] = UnlayShares(steps[r], block[r], rowShares, 1, lead.Degree);
                         h[r] = EmitBlockOutput(steps[r], layer, h[r], BlockSite.Mixer, context[r], block[r]);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.stream.mixer", h[r], width);
                     }
@@ -2703,17 +2790,33 @@ namespace TensorSharp.Models
                     }
                 if (_hasFfn[layer])
                 {
+                    // The gathered expert layout (GathersExperts): every rank's activation shares, their sum over the ranks, then
+                    // every rank's output rows (the block's sum below gathers them), each phase emitted for every rank before the
+                    // next reads a sum.
+                    bool gathered = walk.SumsPartials && GathersExperts(layer);
+                    Span<GatheredMoe> moe = gathered ? new GatheredMoe[ranks] : default;
                     for (int r = 0; r < ranks; r++)
                     {
                         int ffnIn = EmitBlockInput(steps[r], layer, h[r], BlockSite.Ffn, out context[r]);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.ffn.in", ffnIn, hiddenSize);
-                        block[r] = EmitFeedForward(steps[r], layer, ffnIn, context[r]);
-                        if (taps) TapNodeForTests(steps[r], $"L{layer}.ffn.out", block[r], hiddenSize);
+                        if (gathered) moe[r] = EmitGatheredMoeShares(steps[r], layer, ffnIn);
+                        else block[r] = EmitFeedForward(steps[r], layer, ffnIn, context[r]);
+                        if (taps && !gathered) TapNodeForTests(steps[r], $"L{layer}.ffn.out", block[r], hiddenSize);
+                    }
+                    if (gathered)
+                    {
+                        int[] summed = new int[ranks];
+                        for (int r = 0; r < ranks; r++) summed[r] = ExchangeMoeActivations(steps[r], layer, moe[r]);
+                        for (int r = 0; r < ranks; r++)   // the rank's rows
+                            block[r] = EmitGatheredMoeRows(steps[r], layer, moe[r] with { Activations = UnlayMoeActivations(steps[r], layer, moe[r], summed[r]) });
                     }
                     if (walk.SumsPartials)
-                        for (int r = 0; r < ranks; r++) block[r] = steps[r].Op(GraphOp.AllReduce, block[r]);
+                        for (int r = 0; r < ranks; r++)
+                            block[r] = gathered ? ExchangeShares(steps[r], block[r], Config.HiddenSize / lead.Degree, 1, lead.Degree)
+                                : steps[r].Op(GraphOp.AllReduce, block[r]);
                     for (int r = 0; r < ranks; r++)
                     {
+                        if (gathered) block[r] = UnlayShares(steps[r], block[r], Config.HiddenSize / lead.Degree, 1, lead.Degree);
                         h[r] = EmitBlockOutput(steps[r], layer, h[r], BlockSite.Ffn, context[r], block[r]);
                         if (taps) TapNodeForTests(steps[r], $"L{layer}.stream.ffn", h[r], width);
                     }
@@ -2973,6 +3076,9 @@ namespace TensorSharp.Models
                 if (span.From > 0 && StageCarryWidth > 0)
                     TakeStageCarry(steps[r], steps[r].HiddenInput(carry?[r] ?? throw new InvalidOperationException(
                         $"{Config.Architecture}: stage from layer {span.From} has no carry."), StageCarryWidth, rows));
+                // What the previous stage handed on beside the stream (DeepSeek V4.1's KV-source rows): every rank keeps its
+                // copy of the caches they go to.
+                if (span.From > 0 && _rankedStageExtra != null) TakeStageExtra(steps[r], span.From, _rankedStageExtra);
             }
             // The ranks prune the rows the head does not read as one device does: one decision from rank 0's step, which every
             // rank applies, so their partials and the all-reduces that sum them keep one shape. The vocabulary-split head picks
@@ -2981,13 +3087,19 @@ namespace TensorSharp.Models
             // the last layer's feed-forward over every row.
             bool vocabHead = _vocabHeadRows != null && request.LastRowLogits && !request.AllRowLogits;
             RowPruning pruning = PlanRowPruning(lead, request, span.From, span.To, span.Head, headReadsCutStream: !vocabHead);
-            if (RowReplay.Active && !lead.IsDecode) NoteRowReplayOff("per-rank (tensor-parallel) steps");
+            // A family's row replay (RowReplay) cuts every rank's rows alike inside its replay layer, as one device's: the same
+            // plan on each rank (a whole-layer stage's from the staged runner, _stageReplay).
+            if (!pruning.LastRowsOnly)
+                for (int r = 0; r < ranks; r++) PlanRowReplay(steps[r], request, span.From, span.To, span.Head);
             // Every block's partial is summed over the stage's ranks; rank 0 captures.
             EmitBlocks(steps, h, request, new BlockWalk { From = span.From, To = span.To, SumsPartials = true, Pruning = pruning }, ref outputs);
             if (!span.Head)
             {
-                outputs.Hidden = lead.Output(h[0], (long)width * rows);
-                if (StageCarryWidth > 0) outputs.CarryAt = lead.Output(EmitStageCarry(lead), (long)StageCarryWidth * rows) + 1;
+                // (A row replay may have cut the rows inside the span: the next stage takes the kept rows.)
+                outputs.Hidden = lead.Output(h[0], (long)width * lead.Rows);
+                if (StageCarryWidth > 0) outputs.CarryAt = lead.Output(EmitStageCarry(lead), (long)StageCarryWidth * lead.Rows) + 1;
+                int extraNode = EmitStageExtra(lead, out long extraFloats);
+                if (extraNode >= 0) outputs.ExtraAt = lead.Output(extraNode, extraFloats) + 1;
                 return outputs;
             }
             if (vocabHead)
@@ -3020,7 +3132,8 @@ namespace TensorSharp.Models
                     : step.Op(GraphOp.GetRows, final, step.ConstantInputI32((int[])last.Clone(), n));
                 if (r == 0 && request.LastRowHidden)
                     outputs.LastHiddenAt = 1 + step.Output(n == 1 && rows > 1 ? step.Op(GraphOp.Cont, selected) : selected, (long)hiddenSize * n);
-                outputs.RankLogits[r] = step.Output(EmitLogitTransform(step, step.MatMul(VocabHeadName, selected)), (long)_vocabHeadRows[r] * n);
+                // Over the n selected rows (not the step's rows: an exact float row product reshapes its input by them).
+                outputs.RankLogits[r] = step.Output(EmitLogitTransform(step, step.MatMul(VocabHeadName, selected, n)), (long)_vocabHeadRows[r] * n);
             }
         }
 
@@ -3055,6 +3168,7 @@ namespace TensorSharp.Models
             LastHidden = outputs.LastHiddenAt > 0 ? output(0, outputs.LastHiddenAt - 1) : null,
             Hidden = outputs.Hidden >= 0 ? output(0, outputs.Hidden) : null,
             Carry = outputs.CarryAt > 0 ? output(0, outputs.CarryAt - 1) : null,
+            Extra = outputs.ExtraAt > 0 ? output(0, outputs.ExtraAt - 1) : null,
         };
 
         /// <summary>The replay shape of a span: a whole-layer stage's steps are kinds of their own.</summary>
@@ -3101,8 +3215,20 @@ namespace TensorSharp.Models
             /// where it says (the tensor executors; GGML's compiled runs are not observed).</summary>
             public bool Run(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, out string error)
             {
+                long[] before = _compiled != null && _model.IsGgmlBackend ? GgmlBasicOps.TensorParallelExchangeCensus() : null;
                 bool ran = _compiled != null ? _compiled.RunRanked(plans, inputs, exactSums, out error) : TensorGraphExecutor.RunRanked(plans, inputs, out error);
                 _model.Census.RankedRuns += plans.Length;
+                if (before != null && GgmlBasicOps.TensorParallelExchangeCensus() is { } after)
+                {
+                    StepCensus c = _model.Census;
+                    c.RankExchanges += after[0] - before[0];
+                    c.RankExchangeBytes += after[1] - before[1];
+                    c.RankExchangeNs += after[2] - before[2];
+                    c.RankHostSums += after[3] - before[3];
+                    c.RankHostDownNs += after[4] - before[4];
+                    c.RankHostSumNs += after[5] - before[5];
+                    c.RankHostUpNs += after[6] - before[6];
+                }
                 if (_compiled == null)
                     foreach (IGraphExecutor rank in _ranks) _model.CountPaths(rank);
                 return ran;
@@ -3191,7 +3317,7 @@ namespace TensorSharp.Models
             string kind = $"{span}|{rows}|{slots.Length}|{request.RecurrentSnapshots}|{string.Join(",", counts)}|{request.Shape}|" +
                           $"{request.LastRowLogits}|{request.AllRowLogits}|{request.CaptureFinal}|{string.Join(",", request.CaptureLayers)}|" +
                           $"{request.PositionTable != null}|{EmissionVariant(counts, starts)}" + RingWrapVariant(counts, starts) +
-                          (InjectedRowsOfStep(rows, slots.Length) != null ? "|media" : "") +
+                          RowReplayVariant(slots, counts, starts) + (InjectedRowsOfStep(rows, slots.Length) != null ? "|media" : "") +
                           // What else the steps' row pruning reads (PlanRowPruning): a kind's template frees what its steps emit.
                           $"|{request.LastRowHidden}|{KvSharedTailPruningDisabledForTests}|{LastLayerPruningDisabledForTests}";
             Tensor[] inputs = RankInputs(hidden, span.Stage), carries = carry == null ? null : RankInputs(carry, span.Stage);
@@ -3199,7 +3325,8 @@ namespace TensorSharp.Models
             var streams = new IGraphStream[ranks];
             try
             {
-                if (!_rankTemplates.TryGetValue(kind, out GraphProgram[] templates))
+                GraphProgram[] templates = null;
+                if (_rankedStageExtra != null || !_rankTemplates.TryGetValue(kind, out templates))
                 {
                     var recorded = new GraphStep[ranks];
                     try
@@ -3213,7 +3340,9 @@ namespace TensorSharp.Models
                     {
                         foreach (GraphStep step in recorded) step?.Dispose();
                     }
-                    _rankTemplates[kind] = templates;
+                    // A stage extra shapes what the ranks emit by its contents (DeepSeek V4.1's mirrored rows by source and
+                    // sequence), which the kind does not name: such a step's templates are its own.
+                    if (_rankedStageExtra == null) _rankTemplates[kind] = templates;
                 }
                 for (int r = 0; r < ranks; r++)
                 {
@@ -3716,6 +3845,18 @@ namespace TensorSharp.Models
         /// <summary>What a layer adds to the residual stream before its blocks (Flash Next's PLE); default none.</summary>
         protected virtual int EmitLayerPrologue(GraphStep step, int layer, int stream) => stream;
 
+        /// <summary>
+        /// On a tensor-parallel rank's step: the rank's share of a value the layer's prologue sums over the ranks (DeepSeek V4.1's
+        /// Engram rows, each rank gathering the table rows it holds and zeros for the others), or -1 for none (the default). The
+        /// runtime sums every rank's share (<see cref="GraphOp.AllReduce"/>, the ranks' shares emitted before any sum, as a block's
+        /// partials) and hands the sum to <see cref="EmitLayerPrologue(GraphStep, int, int, int)"/>; every rank returns one or none.
+        /// </summary>
+        protected virtual int EmitLayerProloguePartial(GraphStep step, int layer, int stream) => -1;
+
+        /// <summary>The layer's prologue given the ranks' summed shares <paramref name="summed"/> of
+        /// <see cref="EmitLayerProloguePartial"/>. Default: <see cref="EmitLayerPrologue(GraphStep, int, int)"/>.</summary>
+        protected virtual int EmitLayerPrologue(GraphStep step, int layer, int stream, int summed) => EmitLayerPrologue(step, layer, stream);
+
         /// <summary>The width of the residual stream between layers and stages (several streams of the
         /// hidden size where a family keeps hyper-connections).</summary>
         protected virtual int StreamWidth => Config.HiddenSize;
@@ -3878,7 +4019,7 @@ namespace TensorSharp.Models
 
         /// <summary>The query heads <paramref name="step"/> traces: one rank's share on a rank's step, every head on a step of no
         /// rank (one device, a whole-layer stage, or the unsharded draft layer under tensor parallelism).</summary>
-        private int StepHeads(GraphStep step) => step.Rank < 0 ? Config.NumHeads : _localHeads;
+        private protected int StepHeads(GraphStep step) => step.Rank < 0 ? Config.NumHeads : _localHeads;
 
         /// <summary>The KV heads of <paramref name="layer"/> <paramref name="step"/> attends (see <see cref="StepHeads"/>).</summary>
         private int StepKvHeads(GraphStep step, int layer) => step.Rank < 0 ? KvHeadsOf(layer) : LocalKvHeadsOf(layer);
@@ -4299,7 +4440,8 @@ namespace TensorSharp.Models
                 step.EndFused(stackalloc[] { attn });
             }
             attn = EmitAttentionOutput(step, layer, x, attn);
-            return AttentionOutputProjection(step, layer, attn);
+            // The gathered layout (GathersAttentionOutput): the block's walk projects the ranks' gathered rows itself.
+            return step.DefersOutputProjection ? attn : AttentionOutputProjection(step, layer, attn);
         }
 
         /// <summary>The per-head attention sinks' leaf of <paramref name="layer"/> (<see cref="AttentionSinksWeight"/>; a rank's own
@@ -4315,12 +4457,12 @@ namespace TensorSharp.Models
             return AttentionProjectionsHaveBiases ? step.Op(GraphOp.Add, y, step.Weight(LayerName(layer, projection + ".bias"))) : y;
         }
 
-        /// <summary>The attention's output projection, plus its bias (<see cref="AttentionProjectionsHaveBiases"/>) once: on rank 0
-        /// of per-rank graphs, whose partials the all-reduce sums.</summary>
+        /// <summary>The attention's output projection, plus its bias (<see cref="AttentionProjectionsHaveBiases"/>) once: on global
+        /// rank 0 of per-rank graphs (a multi-node group's first node's), whose partials the all-reduce sums.</summary>
         private int AttentionOutputProjection(GraphStep step, int layer, int attn)
         {
             int y = step.MatMul(AttentionOutputWeight(layer), attn);
-            return AttentionProjectionsHaveBiases && step.Rank <= 0
+            return AttentionProjectionsHaveBiases && step.ShardRank == 0
                 ? step.Op(GraphOp.Add, y, step.Weight(LayerName(layer, "attn_output.bias")))
                 : y;
         }
@@ -4413,7 +4555,8 @@ namespace TensorSharp.Models
             }
             if (parts != null) attn = JoinSequenceRows(step, parts);
             attn = EmitAttentionOutput(step, layer, x, attn);
-            return AttentionOutputProjection(step, layer, attn);
+            // The gathered layout (GathersAttentionOutput): the block's walk projects the ranks' gathered rows itself.
+            return step.DefersOutputProjection ? attn : AttentionOutputProjection(step, layer, attn);
         }
 
         /// <summary>
@@ -4905,9 +5048,10 @@ namespace TensorSharp.Models
         /// (<see cref="ExactFloatRowProducts"/> on an F32 stack, one device's step; a single row too: ggml-cuda runs an F32
         /// MUL_MAT_ID of one row on its TF32 MMA tiles as well).</summary>
         private bool ExactFloatExperts(GraphStep step, string p)
-            => step.Rank < 0 && ExactFloatProductsHere
+            => ExactFloatProductsHere
                && _stackedExpertWeights.TryGetValue(p + "ffn_gate_exps.weight", out StackedExpertWeights w) && w.GgmlType == 0 /* F32 */
-               && ExactFloatRowProducts(p + "ffn_gate_exps.weight");
+               && ExactFloatRowProducts(p + "ffn_gate_exps.weight")
+               && (step.Rank < 0 || _mesh.TensorParallel == 1 || RankExpertSet(p + "ffn_gate_exps.weight", step.Rank) is RankExpertStack);
 
         /// <summary>
         /// The routed experts of an F32 stack with every product exact (<see cref="ExactFloatRowProducts"/>): each row's K
@@ -4917,24 +5061,51 @@ namespace TensorSharp.Models
         /// experts). [hidden, K, rows], before the route weights.
         /// </summary>
         private int EmitExactFloatExperts(GraphStep step, string p, int x, int selected, float limit, int k)
+            => EmitExactFloatExpertDown(step, p, EmitExactFloatExpertActivations(step, p, x, selected, limit, k), selected, k);
+
+        /// <summary>The gate and up halves of <see cref="EmitExactFloatExperts"/>: each row's <paramref name="k"/> experts' (clamped)
+        /// SwiGLU [ff, K, rows] (a tensor-parallel rank's: its width share).</summary>
+        private int EmitExactFloatExpertActivations(GraphStep step, string p, int x, int selected, float limit, int k)
         {
             int rows = step.Rows;
             long hidden = Config.HiddenSize;
-            int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                       // I32 [K rows] (the top-K: a view)
-            int Gathered(string name)
-            {
-                StackedExpertWeights w = _stackedExpertWeights[name];
-                int table = step.Reshape(step.Experts(name), (long)w.PerExpertNe0 * w.PerExpertNe1, w.NumExperts);
-                return step.Reshape(step.Op(GraphOp.GetRows, table, ids), w.PerExpertNe0, w.PerExpertNe1, k, rows);
-            }
             // Each row's input once per expert: [hidden, 1, K, rows].
             int one = step.Reshape(step.Cont(x), hidden, 1, 1, rows), input = one;
             for (int j = 1; j < k; j++) input = step.Op(GraphOp.Concat, new[] { input, one }, new long[] { 2 });
-            long ff = _stackedExpertWeights[p + "ffn_gate_exps.weight"].PerExpertNe1;
-            int gate = step.Reshape(step.Op(GraphOp.MulMat, Gathered(p + "ffn_gate_exps.weight"), input), ff, k, rows);
-            int up = step.Reshape(step.Op(GraphOp.MulMat, Gathered(p + "ffn_up_exps.weight"), input), ff, k, rows);
-            int act = step.Reshape(step.Cont(ClampedSwiglu(step, gate, up, limit)), ff, 1, k, rows);
-            return step.Reshape(step.Op(GraphOp.MulMat, Gathered(p + "ffn_down_exps.weight"), act), hidden, k, rows);
+            long ff = ExactExpertShape(step, p + "ffn_gate_exps.weight").Ne1;
+            int gate = step.Reshape(step.Op(GraphOp.MulMat, GatheredExpertMatrices(step, p + "ffn_gate_exps.weight", selected, k), input), ff, k, rows);
+            int up = step.Reshape(step.Op(GraphOp.MulMat, GatheredExpertMatrices(step, p + "ffn_up_exps.weight", selected, k), input), ff, k, rows);
+            return step.Reshape(step.Cont(ClampedSwiglu(step, gate, up, limit)), ff, k, rows);
+        }
+
+        /// <summary>The down half of <see cref="EmitExactFloatExperts"/> over the activations <paramref name="act"/> [ff, K, rows]:
+        /// [out, K, rows] (the hidden size; a rank's share of it in the gathered layout, its partial over its width otherwise).</summary>
+        private int EmitExactFloatExpertDown(GraphStep step, string p, int act, int selected, int k)
+        {
+            int rows = step.Rows;
+            var (ne0, ne1, _) = ExactExpertShape(step, p + "ffn_down_exps.weight");
+            int input = step.Reshape(step.Cont(act), ne0, 1, k, rows);
+            return step.Reshape(step.Op(GraphOp.MulMat, GatheredExpertMatrices(step, p + "ffn_down_exps.weight", selected, k), input), ne1, k, rows);
+        }
+
+        /// <summary>A stacked expert weight's per-expert shape [ne0, ne1] and count: a tensor-parallel rank's slices of every expert
+        /// ([ne0, ne1 / T] gate and up; [ne0 / T, ne1] down, or [ne0, ne1 / T] in the gathered layout).</summary>
+        private (long Ne0, long Ne1, long Experts) ExactExpertShape(GraphStep step, string name)
+        {
+            if (step.Rank >= 0 && _mesh.TensorParallel > 1 && RankExpertSet(name, step.Rank) is RankExpertStack own)
+                return (own.Ne0, own.Ne1, own.Ne2);
+            StackedExpertWeights w = _stackedExpertWeights[name];
+            return (w.PerExpertNe0, w.PerExpertNe1, w.NumExperts);
+        }
+
+        /// <summary>Each row's <paramref name="k"/> experts' matrices of <paramref name="name"/> gathered: [ne0, ne1, K, rows].</summary>
+        private int GatheredExpertMatrices(GraphStep step, string name, int selected, int k)
+        {
+            int rows = step.Rows;
+            int ids = step.Reshape(step.Op(GraphOp.Cont, selected), (long)k * rows);                       // I32 [K rows] (the top-K: a view)
+            var (ne0, ne1, experts) = ExactExpertShape(step, name);
+            int table = step.Reshape(step.Experts(name), ne0 * ne1, experts);
+            return step.Reshape(step.Op(GraphOp.GetRows, table, ids), ne0, ne1, k, rows);
         }
 
         private bool TryGetUnscaledQuantizedWeight(string name, out QuantizedWeight weight)
@@ -5201,8 +5372,17 @@ namespace TensorSharp.Models
             /// <summary>The rank's index into per-rank arrays (0 without a rank).</summary>
             internal int RankIndex => Rank < 0 ? 0 : Rank;
 
-            /// <summary>Ranks the step's heads and widths are split over (1 without a rank).</summary>
-            public int Degree => Rank < 0 ? 1 : _m._mesh.TensorParallel;
+            /// <summary>The attention returns what its output projection reads (the rank's share, before the projection): the
+            /// block's walk gathers the shares over the ranks and projects the rank's output rows (the gathered layout).</summary>
+            internal bool DefersOutputProjection { get; set; }
+
+            /// <summary>Ranks the step's heads and widths are split over (1 without a rank): the stage's tensor-parallel degree, or
+            /// a multi-node group's global degree (this process holding ranks [<see cref="ShardRank"/> - Rank, + its local ranks)).</summary>
+            public int Degree => Rank < 0 ? 1 : _m._shardDegree;
+
+            /// <summary>The step's rank among every rank its weights are sharded over (its local rank plus a multi-node group's
+            /// offset of this process's first rank); 0 without a rank.</summary>
+            public int ShardRank => Rank < 0 ? 0 : _m._shardRankOffset + Rank;
 
             public int Rows { get; private set; }
             public int Sequences => Slots.Length;
@@ -5448,7 +5628,9 @@ namespace TensorSharp.Models
                 if (Rank >= 0 && _m._mesh.TensorParallel > 1)
                 {
                     IGraphExpertWeights shard = _m.RankExpertSet(name, Rank) ?? throw Reject($"experts '{name}' have no shards for rank {Rank}");
-                    node = Leaf(GraphLeafRole.Weight, shard.Format, stackalloc long[] { shard.Ne0, shard.Ne1, shard.Ne2 }, shard.CacheKey,
+                    // ggml-cpu's ranks (loopback) read the slices' host bytes in place; a device's ranks their preloaded copy by key.
+                    IntPtr bound = _m._backend == BackendType.GgmlCpu ? shard.Data : shard.CacheKey;
+                    node = Leaf(GraphLeafRole.Weight, shard.Format, stackalloc long[] { shard.Ne0, shard.Ne1, shard.Ne2 }, bound,
                         shard.Bytes, shard);
                     _weights[name] = node;
                     return node;
@@ -6127,18 +6309,26 @@ namespace TensorSharp.Models
             public int MatMul(string weight, int x, int columns)
             {
                 int y;
+                // A rank's rows of a weight the ranks split by output rows say the whole product's rows (MulMat's RowShareOf), so
+                // an executor whose product path depends on the output width takes the whole product's for them.
+                long whole = Rank >= 0 && _m._tpWholeOutputRows.TryGetValue(weight, out long wholeRows) ? wholeRows : 0;
+                ReadOnlySpan<long> share = whole > 0 ? stackalloc long[] { 0, 0, 0, whole } : default;
                 // A family's float weight its rows take exactly (ExactFloatRowProducts): on a GGML GPU backend each column as its
                 // own product (one batched mat-vec over F32 activations), where a product of several columns would run at reduced
                 // precision (ggml-cuda's TF32 / BF16 / F16 tiles, ggml-metal's and ggml-vulkan's matrix kernels over F16 tiles).
                 // ggml_cuda runs every column count through TensorSharp's batch-invariant kernel (one column too: a decode row reduces
-                // as it does beside other rows), reading each weight once a tile of columns (GraphProductPrecision.ExactRows).
-                if (Rank < 0 && _m._backend == BackendType.GgmlCuda && _m.ExactFloatRowProducts(weight) && _m.TryFloatMatrix(weight, out _, out _))
-                    y = Op(GraphOp.MulMat, stackalloc[] { Weight(weight), x }, stackalloc long[] { GraphProductPrecision.ExactRows });
-                else if (Rank < 0 && columns > 1 && _m.ExactFloatProductsHere && _m.ExactFloatRowProducts(weight)
-                    && _m.TryFloatMatrix(weight, out long inputs, out long outputs))
-                    y = Reshape(Op(GraphOp.MulMat, Weight(weight), Reshape(Cont(x), inputs, 1, columns)), outputs, columns);
+                // as it does beside other rows), reading each weight once a tile of columns (GraphProductPrecision.ExactRows). A
+                // tensor-parallel rank takes the same kernel on the whole weight or its shard of output rows (each row reduces over the
+                // whole input, as one device's row does), so its products are one device's.
+                if (_m._backend == BackendType.GgmlCuda && _m.ExactFloatRowProducts(weight) && _m.TryFloatMatrix(weight, out _, out _, Rank))
+                    y = Op(GraphOp.MulMat, stackalloc[] { Weight(weight), x }, stackalloc long[] { GraphProductPrecision.ExactRows, 0, 0, whole });
+                // The other GGML GPU backends: each column its own mat-vec; a tensor-parallel rank too, on the whole weight or its
+                // shard (the rank's rows of the output, or its columns of the input): every rank's products in one device's precision.
+                else if (columns > 1 && _m.ExactFloatProductsHere && _m.ExactFloatRowProducts(weight)
+                    && _m.TryFloatMatrix(weight, out long inputs, out long outputs, Rank))
+                    y = Reshape(Op(GraphOp.MulMat, stackalloc[] { Weight(weight), Reshape(Cont(x), inputs, 1, columns) }, share), outputs, columns);
                 else
-                    y = Op(GraphOp.MulMat, Weight(weight), x);
+                    y = Op(GraphOp.MulMat, stackalloc[] { Weight(weight), x }, share);
                 // A per-tensor sidecar scale (NVFP4's scale2); a rank's shard takes the one recorded when it was sharded (a
                 // column-parallel shard is a view without its own), as the per-op tensor-parallel linears do.
                 float scale = Rank >= 0 && _m._tpQuantWeights.ContainsKey(weight)

@@ -419,8 +419,9 @@ namespace TensorSharp.GGML
 
         /// <summary>Whether <paramref name="ranks"/> ranks of a loopback group run here (TSGgml_TensorParallelInitLoopback on
         /// ggml-cpu or ggml-metal: backend instances on the one device, sums through host memory). A caller that opts in
-        /// checks a sharded program's numerics on one device; it says nothing about multi-device speed, and the decoder
-        /// runtime does not opt in (its loopback fixtures keep the per-op tensor-parallel path).</summary>
+        /// checks a sharded program's numerics on one device; it says nothing about multi-device speed. The decoder runtime
+        /// opts in for a group over a loopback context only (<see cref="GgmlContext.CreateLoopback"/>, which tests and tools
+        /// build); a loopback fixture over any other group keeps the per-op tensor-parallel path.</summary>
         public bool RunsLoopbackRanks(int ranks)
             => Backend is GgmlBackendType.Cpu or GgmlBackendType.Metal && ranks > 1 && GgmlBasicOps.TensorParallelFusedAvailable(ranks);
 

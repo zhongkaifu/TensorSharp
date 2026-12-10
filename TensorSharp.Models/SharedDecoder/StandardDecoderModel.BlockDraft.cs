@@ -88,8 +88,9 @@ namespace TensorSharp.Models
             DFlashConfig cfg = DFlashSettings;
             if (cfg == null || _dflashRingK == null || _dflashLayerNames == null) return "no drafter";
             if (GraphUnsupportedReason() is { } reason) return reason;
-            // A family-block drafter runs on the head's stage of a whole-layer split as well (its rings and weights live there).
-            if (_rankGraphs || IsMultiNodePipeline || (!_mesh.IsSingleDevice && !(cfg.FamilyBlocks && _mesh.TensorParallel == 1)))
+            // A family-block drafter runs on the head stage's first device of a whole-layer split or of per-rank graphs as well
+            // (its rings and weights live there; the verify steps' lead rank writes its taps).
+            if (IsMultiNodePipeline || (!_mesh.IsSingleDevice && !(cfg.FamilyBlocks && (_mesh.TensorParallel == 1 || _rankGraphs))))
                 return "the drafter runs as graphs on one device";
             if (cfg.IsDSpine) return "a DSpine drafter";
             if (DFlashRingRows < cfg.SlidingWindow + cfg.BlockSize) return "a ring narrower than the window and a block";

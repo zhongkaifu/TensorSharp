@@ -160,13 +160,14 @@ namespace TensorSharp.Models
             CompleteDFlashAttach();
         }
 
-        /// <summary>Where a family-block drafter cannot run its programs (null: it can): one device or a whole-layer split on
-        /// this process's devices whose head stage holds every target layer (the drafter runs on the head's device, as the
-        /// legacy's did); not per-rank graphs or a multi-node pipeline (stage S8).</summary>
+        /// <summary>Where a family-block drafter cannot run its programs (null: it can): one device, a whole-layer split on
+        /// this process's devices whose head stage holds every target layer, or per-rank graphs (tensor parallelism, the hybrid's
+        /// stages): the drafter runs as one device's programs on the head stage's first rank (the legacy's ran on one device),
+        /// reading the taps that rank's verify steps write, its weights whole there; not a multi-node pipeline.</summary>
         private string FamilyDrafterPlacementRefusal(DFlashConfig cfg)
         {
             if (GraphUnsupportedReason() is { } reason) return $"no whole-forward graphs: {reason}";
-            if (_rankGraphs || _mesh.TensorParallel > 1) return "tensor parallelism (per-rank graphs do not trace the drafter)";
+            if (_mesh.TensorParallel > 1 && !_rankGraphs) return "tensor parallelism off per-rank graphs";
             if (IsMultiNodePipeline) return "a multi-node pipeline";
             if (!_mesh.IsSingleDevice)
                 foreach (int target in cfg.TargetLayerIds)
@@ -175,7 +176,8 @@ namespace TensorSharp.Models
             return null;
         }
 
-        /// <summary>A family-block drafter's rings live on the head's stage (its programs' device) under a whole-layer split.</summary>
+        /// <summary>A family-block drafter's rings live on the head's stage (its programs' device; its first rank under tensor
+        /// parallelism) on several devices.</summary>
         private protected override IAllocator DFlashRingAllocator
             => HasFamilyDrafter && _mesh != null && !_mesh.IsSingleDevice ? _mesh.Allocator(_mesh.Stages - 1, 0) : base.DFlashRingAllocator;
 

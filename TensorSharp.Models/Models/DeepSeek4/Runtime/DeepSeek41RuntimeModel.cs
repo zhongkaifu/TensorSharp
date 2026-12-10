@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
@@ -117,7 +118,8 @@ namespace TensorSharp.Models
             _engramOf = Enumerable.Repeat(-1, layers).ToArray();
             for (int e = 0; e < _engram.Layers.Length; e++) _engramOf[_engram.Layers[e].Id] = e;
 
-            _engramOnHost = DecideEngramPlacement(backend);
+            // A multi-node group's ranks share the tables by its global degree.
+            _engramOnHost = DecideEngramPlacement(backend, Math.Max(tpDegree, tpGroup?.GlobalDegree ?? 1), layerSplitDegree);
             _replay = ParseReplay();
 
             int[] r = _ratios.Take(layers).ToArray();
@@ -270,28 +272,48 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- delayed hyper-connection gates
 
-        /// <summary>This step's delayed gate [hc, rows]: the last block's pre gate, which the next block collapses its streams
-        /// with (-1 before the first block: the streams' mean).</summary>
-        private GraphStep _gateStep;
-        private int _delayedGate = -1;
-        private int _lastContext = -1;
-
-        private int DelayedGate(GraphStep step)
+        /// <summary>V4.1's values of one step beside V4's (<see cref="DeepSeek4RuntimeModel.StepFrame"/>): the delayed gate, the
+        /// selections and candidate masks, the KV-source writes and what the stage carry and extra brought.</summary>
+        private sealed class V41Frame : StepFrame
         {
-            if (!ReferenceEquals(_gateStep, step))
-            {
-                _gateStep = step;
-                _delayedGate = -1;
-                _lastContext = -1;
-            }
-            return _delayedGate;
+            /// <summary>The delayed gate [hc, rows]: the last block's pre gate, which the next block collapses its streams with
+            /// (-1 before the first block: the streams' mean); and the last block's context.</summary>
+            public int DelayedGate = -1, LastContext = -1;
+
+            /// <summary>The selections by (index source, sequence) and candidate masks by sequence.</summary>
+            public readonly Dictionary<(int Layer, int Sequence), int> Selections = new();
+            public readonly Dictionary<int, int> Candidates = new();
+
+            /// <summary>The selections' picks [top-k, count] (I32) by (index source, sequence).</summary>
+            public readonly Dictionary<(int Layer, int Sequence), int> Picks = new();
+
+            /// <summary>The candidate source's pooled block scores [blocks, count] by sequence, for the later stages of a layer split
+            /// whose index layers it masks (handed on with the stage extra, DeepSeek41RuntimeModel.Stages.cs).</summary>
+            public readonly Dictionary<int, (int Pooled, int Blocks)> Pooled = new();
+
+            /// <summary>The KV-source writes: the source, the sequence, its cache rows (at the step's current positions: an
+            /// advanced step asks again), and the rows' compressed keys [head, n] and indexer keys [indexer dim, n].</summary>
+            public readonly List<(int Source, int Sequence, int[] Rows, Func<int[]> RowsNow, int Compressed, int Indexer)> Writes = new();
+
+            /// <summary>What the step's stage received through the host (the stage extra) or on its device (the extra's input node
+            /// and layout); the carry's index part; and the last layer it emitted.</summary>
+            public float[] ReceivedRows;
+            public (int Node, List<ExtraGroup> Layout)? ReceivedDevice;
+            public int CarriedQueries = -1, CarriedWeights = -1, LastLayer = -1;
         }
+
+        private protected override StepFrame NewFrame() => new V41Frame();
+
+        private V41Frame Frame(GraphStep step) => (V41Frame)FrameOf(step);
+
+        private int DelayedGate(GraphStep step) => Frame(step).DelayedGate;
 
         /// <summary>The block's gates from the streams entering it; its collapse with the previous block's pre gate (the first
         /// block: the streams' mean); its own pre gate the next block's.</summary>
         protected override int EmitBlockInput(GraphStep step, int layer, int stream, BlockSite site, out int context)
         {
-            int previous = DelayedGate(step);
+            V41Frame frame = Frame(step);
+            int previous = frame.DelayedGate;
             // The first block of the stack, or of the DSpark drafter's stages (their program starts with the streams' mean too).
             if (previous < 0 && (site != BlockSite.Mixer || (layer != 0 && layer != Config.NumLayers)))
                 throw new InvalidOperationException($"{Family} layer {layer}: no delayed gate from the block before it.");
@@ -299,8 +321,8 @@ namespace TensorSharp.Models
             int rows = step.Rows;
             int weights = previous >= 0 ? previous : MeanGate(step, rows);
             int collapsed = HcPre(step, step.Reshape(step.Cont(stream), Config.HiddenSize, _hc, rows), weights);   // [n, rows]
-            _delayedGate = pre;
-            _lastContext = context;
+            frame.DelayedGate = pre;
+            frame.LastContext = context;
             return step.RmsNorm(collapsed, LayerName(layer, $"{(site == BlockSite.Mixer ? "attn" : "ffn")}_norm.weight"));
         }
 
@@ -325,13 +347,14 @@ namespace TensorSharp.Models
         /// stream mix keep the replayed rows (the stream is cut by the runtime).</summary>
         protected override void CutReplayRows(GraphStep step)
         {
-            if (DelayedGate(step) >= 0) _delayedGate = step.KeptRowsOf(_delayedGate, _hc);
-            if (_lastContext >= 0 && _hcContexts.TryGetValue((step, _lastContext), out var gates))
+            V41Frame frame = Frame(step);
+            if (frame.DelayedGate >= 0) frame.DelayedGate = step.KeptRowsOf(frame.DelayedGate, _hc);
+            if (frame.LastContext >= 0 && frame.HcContexts.TryGetValue(frame.LastContext, out var gates))
             {
                 int post = step.KeptRowsOf(step.Cont(gates.Post), _hc);
                 int comb = step.Reshape(step.KeptRowsOf(step.Reshape(step.Cont(gates.Comb), (long)_hc * _hc, step.UnprunedRows), (long)_hc * _hc),
                     _hc, _hc, step.Rows);
-                _hcContexts[(step, _lastContext)] = (post, comb);
+                frame.HcContexts[frame.LastContext] = (post, comb);
             }
             OnReplayCut(step);
         }

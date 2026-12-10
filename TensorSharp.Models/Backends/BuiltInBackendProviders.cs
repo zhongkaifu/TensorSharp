@@ -34,7 +34,14 @@ namespace TensorSharp.Models.Backends
             bool owns, madeGroup = false;
             IAllocator allocator;
             ITensorParallelGroup? group = request.TensorParallelGroup;
-            if (type is GgmlBackendType.Cpu or GgmlBackendType.Metal)
+            if (type is GgmlBackendType.Cpu or GgmlBackendType.Metal && ModelBase.FindGgmlContext(group) is { IsLoopback: true } loopback)
+            {
+                // Loopback ranks on the one device (GgmlContext.CreateLoopback, which tests and tools build): the group's context.
+                context = loopback;
+                owns = false;
+                allocator = group!.GetAllocator(0);
+            }
+            else if (type is GgmlBackendType.Cpu or GgmlBackendType.Metal)
             {
                 context = new GgmlContext(new[] { 0 }, type);
                 owns = true;

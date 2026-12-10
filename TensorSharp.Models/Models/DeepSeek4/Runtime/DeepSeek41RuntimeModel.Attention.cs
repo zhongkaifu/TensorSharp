@@ -86,38 +86,15 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- per-step values
 
-        /// <summary>This step's selections by (index source, sequence) and candidate masks by sequence.</summary>
-        private readonly Dictionary<(int Layer, int Sequence), int> _selections = new();
-        private readonly Dictionary<int, int> _candidates = new();
-
-        /// <summary>This step's selections' picks [top-k, count] (I32) by (index source, sequence).</summary>
-        private readonly Dictionary<(int Layer, int Sequence), int> _picks = new();
-
-        /// <summary>The candidate source's pooled block scores [blocks, count] by sequence, for the later stages of a layer split
-        /// whose index layers it masks (handed on with the stage extra, DeepSeek41RuntimeModel.Stages.cs).</summary>
-        private readonly Dictionary<int, (int Pooled, int Blocks)> _pooled = new();
-
-        private protected override void OnNewStep(GraphStep step)
-        {
-            _selections.Clear();
-            _candidates.Clear();
-            _pooled.Clear();
-            _picks.Clear();
-            _writes.Clear();
-            _receivedRows = null;
-            _receivedDevice = null;
-            _carriedQueries = _carriedWeights = _lastLayer = -1;
-        }
-
         /// <summary>The replay cut reaches the replay layer before its selection is made (the replay layer and every index
         /// source after it select over the kept rows); nothing made before it is reused after it.</summary>
         private void OnReplayCut(GraphStep step)
         {
-            NodesOf(step, -1);
-            _selections.Clear();
-            _candidates.Clear();
-            _pooled.Clear();
-            _picks.Clear();
+            V41Frame frame = Frame(step);
+            frame.Selections.Clear();
+            frame.Candidates.Clear();
+            frame.Pooled.Clear();
+            frame.Picks.Clear();
         }
 
         // ---------------------------------------------------------------- compressors
@@ -189,7 +166,7 @@ namespace TensorSharp.Models
                 Tensor lid = ExtraCacheOf(slot.K, layer, 1, step.RankIndex), comp = ExtraCacheOf(slot.K, layer, 0, step.RankIndex);
                 int sequence = s;
                 Func<int[]> rowsNow = () => rowsOf(sequence).Rows;
-                if (Staged) NoteSourceWrite(layer, s, rows, rowsNow, step.Reshape(ckRows, head, rows.Length), step.Reshape(ikRows, id, rows.Length));
+                if (Staged) NoteSourceWrite(step, layer, s, rows, rowsNow, step.Reshape(ckRows, head, rows.Length), step.Reshape(ikRows, id, rows.Length));
                 int writeRows = FollowRows(step, rowsNow);
                 step.Effect(step.Op(GraphOp.SetRows, step.State(lid, kvType, id, lid.Sizes[1], 1), ikRows, writeRows));
                 step.Effect(step.Op(GraphOp.SetRows, step.State(comp, kvType, head, comp.Sizes[1], 1), ckRows, writeRows));
@@ -203,7 +180,7 @@ namespace TensorSharp.Models
         protected override bool EmitAttentionProjections(GraphStep step, int layer, int x, out int q, out int k, out int v)
         {
             LayerNodes nodes = NodesOf(step, layer);
-            int rows = step.Rows, heads = Config.NumHeads;
+            int rows = step.Rows, heads = StepHeads(step);   // a tensor-parallel rank's own heads (attn_q_b's shard)
             int qr = step.RmsNorm(step.MatMul(LayerName(layer, "attn_q_a.weight"), x), LayerName(layer, "attn_q_a_norm.weight"));
             nodes.Qr = qr;
             q = step.Reshape(step.MatMul(LayerName(layer, "attn_q_b.weight"), qr), _headDim, heads, rows);
@@ -254,7 +231,7 @@ namespace TensorSharp.Models
                 int rowsView = step.View3(cache, _headDim, padded, 1, rowBytes, rowBytes * padded, 0);
                 int visibleMask = SharedCompressedMask(step, s, ratio, padded, compressedRows);
                 int selected = Selection(step, layer, s, visibleMask, padded, visible);
-                if (GathersDecodeKeys(step, s) && _picks.TryGetValue((_indexSource[layer], s), out int picks))
+                if (GathersDecodeKeys(step, s) && Frame(step).Picks.TryGetValue((_indexSource[layer], s), out int picks))
                 {
                     // A decode row past top-k: the selection's rows gathered after the raw cells (the legacy's KGATHER), each with
                     // its visibility, instead of every compressed row under the selection's mask.
@@ -289,18 +266,20 @@ namespace TensorSharp.Models
         private int Selection(GraphStep step, int layer, int s, int visibleMask, int padded, int visible)
         {
             int ix = _indexSource[layer];
-            if (_selections.TryGetValue((ix, s), out int made)) return made;
+            V41Frame frame = Frame(step);
+            Dictionary<(int Layer, int Sequence), int> selections = frame.Selections;
+            if (selections.TryGetValue((ix, s), out int made)) return made;
             // The index source on an earlier stage (a layer split's boundary inside its group): its queries and head weights came
             // with the carry, and this stage scores its own copy of the keys again (the same selection).
             bool carried = layer != ix && StageOf(ix) != StageOf(layer);
             if (layer != ix && !carried)
                 throw new InvalidOperationException($"{Family} layer {layer}: its index source {ix} made no selection in this step.");
-            if (visible <= _indexerTopK) return _selections[(ix, s)] = visibleMask;
+            if (visible <= _indexerTopK) return selections[(ix, s)] = visibleMask;
 
             int count = step.Counts[s], first = step.First[s];
             const long f = sizeof(float);
             int queries, weights;
-            if (carried) (queries, weights) = (_carriedQueries, _carriedWeights);
+            if (carried) (queries, weights) = (frame.CarriedQueries, frame.CarriedWeights);
             else
             {
                 LayerNodes nodes = NodesOf(step, layer);
@@ -328,18 +307,18 @@ namespace TensorSharp.Models
             int indexerMask = visibleMask;
             if (_candidateSource >= 0 && ix > _candidateSource && visible > (long)_candidateTopK * _candidateBlock)
             {
-                if (!_candidates.TryGetValue(s, out int candidate))
-                    _candidates[s] = candidate = CarriedCandidateMask(step, layer, s, visibleMask, padded);
+                if (!frame.Candidates.TryGetValue(s, out int candidate))
+                    frame.Candidates[s] = candidate = CarriedCandidateMask(step, layer, s, visibleMask, padded);
                 indexerMask = candidate;
             }
             int score = step.Op(GraphOp.LightningIndexer, stackalloc[] { queries, keys, weights, indexerMask });   // [padded, count]
             if (layer == _candidateSource && visible > (long)_candidateTopK * _candidateBlock)
-                _candidates[s] = CandidateMask(step, s, score, visibleMask, padded);
+                frame.Candidates[s] = CandidateMask(step, s, score, visibleMask, padded);
             int picks = RowPicks(step, score, Math.Min(padded, _indexerTopK));
-            _picks[(ix, s)] = picks;
+            frame.Picks[(ix, s)] = picks;
             // The legacy's build_top_k_mask: every pick keeps the visibility mask's value (a candidate-pruned visible row a pick
             // still reaches is attended, as the legacy's).
-            return _selections[(ix, s)] = step.Op(GraphOp.TopKMask, stackalloc[] { visibleMask, picks }, stackalloc long[] { 0, 0, 0 });
+            return selections[(ix, s)] = step.Op(GraphOp.TopKMask, stackalloc[] { visibleMask, picks }, stackalloc long[] { 0, 0, 0 });
         }
 
         /// <summary>
@@ -359,7 +338,7 @@ namespace TensorSharp.Models
                 return at;
             });
             int pooled = step.Op(GraphOp.PoolMax1d, stackalloc[] { score, pins }, stackalloc long[] { block });   // [blocks, count]
-            if (Staged && CandidateReadAfter(StageOf(_candidateSource))) _pooled[s] = (pooled, blocks);
+            if (Staged && CandidateReadAfter(StageOf(_candidateSource))) Frame(step).Pooled[s] = (pooled, blocks);
             return CandidateFromPooled(step, pooled, visibleMask, blocks);
         }
 

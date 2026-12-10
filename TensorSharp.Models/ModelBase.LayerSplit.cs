@@ -69,7 +69,7 @@ public abstract partial class ModelBase
             (name, resident) => LayerBalanceBytes(name, resident) <= 0 ? 0 : resident, LastStageExtraBalanceBytes);
         if (!whole.AsSpan().SequenceEqual(bytes) || wholeHead != head)
         {
-            LayerSplitPlan resident = LayerSplitPlan.CreateWeighted(whole, LayerSplitDegree, 0, 1, wholeEmbedding, wholeHead, driverLast, LayerCutAllowed);
+            LayerSplitPlan resident = LayerSplitPlan.CreateWeighted(whole, LayerSplitDegree, 0, 1, wholeEmbedding, wholeHead, driverLast, StageCutAllowed);
             line += $"; weighed at their resident bytes: {DescribeStages(resident)}";
         }
         Console.WriteLine(line + ".");
@@ -91,6 +91,12 @@ public abstract partial class ModelBase
     /// another's state within a step keeps them together.</summary>
     protected virtual bool LayerCutAllowed(int layer) => true;
 
+    /// <summary>The weights every whole-layer planner balances - the layer split's and the hybrid's (stages of tensor-parallel
+    /// ranks) alike: <see cref="LayerBalanceTable"/> over this checkpoint, each tensor at what <see cref="LayerBalanceBytes"/>
+    /// says (a weight no device holds weighs nothing), the last stage's extra with the head.</summary>
+    protected (long[] Layers, long Embedding, long Head) WholeLayerBalance()
+        => LayerBalanceTable(_gguf, Config.NumLayers, IsQuantizedLinearWeight, LayerBalanceBytes, LastStageExtraBalanceBytes);
+
     protected void ConfigureLayerPlacement(string executionIdentity, bool balanceWeightBytes = false)
     {
         if (LayerSplitGroup == null && LayerSplitDegree <= 1) return;
@@ -100,9 +106,7 @@ public abstract partial class ModelBase
         LayerSplitTopology topology = RunsMixedNodeShapes ? LayerSplitGroup?.Topology : null;
         long[] bytes = null;
         long embedding = 0, head = 0;
-        if (balanceWeightBytes)
-            (bytes, embedding, head) = LayerBalanceTable(_gguf, Config.NumLayers, IsQuantizedLinearWeight, LayerBalanceBytes,
-                LastStageExtraBalanceBytes);
+        if (balanceWeightBytes) (bytes, embedding, head) = WholeLayerBalance();
         // Every planner keeps the model's cut rule (LayerCutAllowed) on every boundary, between nodes as between a node's
         // stages: the topology planner and the even split used to drop it, so a node boundary could separate a KV-shared layer
         // from the layer whose K/V it reads.
