@@ -2048,6 +2048,14 @@ namespace
                 ggml_backend_t backend = graph_backend(g);
                 if (top_k_mask_unordered_picks() && backend != nullptr && ggml_backend_supports_op(backend, top)) picks = top;
             }
+            // A backend that declines the mask over strided picks (ggml-vulkan: OP_TOP_K's argsort view) ran it on the CPU
+            // across the backend boundary, where a prompt chunk's rows after the first kept other cells than the managed lane
+            // (DeepSeek V4.1's own chunking spread 6.4e-2 against 9.0e-3; its RowPicks copies them for that family). Copied
+            // contiguous on the device that sorted them, the picks and the mask stay there.
+            if (!ggml_is_contiguous(picks))
+                if (ggml_backend_t backend = graph_backend(g);
+                    backend != nullptr && !ggml_backend_supports_op(backend, ggml_top_k_mask(ctx, src(0), picks, score, blocks, extra)))
+                    picks = ggml_cont(ctx, picks);
             return ggml_top_k_mask(ctx, src(0), picks, score, blocks, extra);
         }
         case OP_BYTE_LOOKUP:

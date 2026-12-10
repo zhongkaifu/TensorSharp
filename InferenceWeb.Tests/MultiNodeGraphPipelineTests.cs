@@ -224,11 +224,11 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
 
     /// <summary>
     /// The candidate filter's mask across a node boundary: five single-layer nodes put the candidate source (layer 3) and its reader
-    /// (layer 4) on different nodes, and the long prompt passes the fixture's candidate threshold (520 compressed rows). Today
-    /// such a step is refused (S3-6) on one process's stages as on nodes; S5's carry of the mask (4b910c61, "the candidate filter
-    /// crosses stages") is not on the feature branch yet. When it lands, the mask rides the stage extra and this runs.
+    /// (layer 4) on different nodes, and the long prompt passes the fixture's candidate threshold (520 compressed rows). The mask
+    /// rides the stage extra across the node boundary as across one process's stages (4b910c61, "the candidate filter crosses
+    /// stages"); bit-equal to one device.
     /// </summary>
-    [Fact(Skip = "Placeholder until S5's 4b910c61 (the candidate mask crosses stages) reaches feature/deepseek-unified (S3-6).")]
+    [Fact]
     public void TheCandidateMaskCrossesNodes()
     {
         const string caseName = "v41/sparse";

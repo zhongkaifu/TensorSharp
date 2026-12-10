@@ -856,6 +856,67 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(4608, 512, 1, false)]
     public void TopK_Cuda(int cols, int k, int rows, bool ties) => CheckTopK(Cuda(), "cuda", cols, k, rows, ties, exactTies: true);
 
+    // ------------------------------------------------------------------ TopKMask over TopK's own picks
+
+    /// <summary>
+    /// A selection's mask over TopK's picks as they come (on GGML a strided view: the descending argsort's first columns) and
+    /// copied contiguous, against the managed executor's, over several rows (a prompt chunk's): the mask's value at each picked
+    /// block's cells and the rows' extra cells, -inf elsewhere. ggml-vulkan declines the mask over strided picks; it ran on the
+    /// CPU across the backend boundary, where the rows after the first kept other cells (the GGML lowering now copies the
+    /// picks on the device that sorted them). Every executor equals the managed one bit for bit.
+    /// </summary>
+    [Theory]
+    [InlineData("managed", false)]
+    [InlineData("managed", true)]
+    [InlineData("ggml", false)]
+    [InlineData("ggml", true)]
+    public void TopKMask_OverTopKPicks_MatchesManagedOnEveryRow(string executor, bool contiguousPicks)
+    {
+        const int pools = 40, ratio = 4, k = 8, rows = 6, extras = 3, nkv = pools * ratio;
+        var rng = new Random(4073);
+        var score = new float[pools * rows];
+        for (int i = 0; i < score.Length; i++) score[i] = (float)rng.NextDouble() * 4 - 2;
+        score[3] = score[pools + 7] = float.NegativeInfinity;   // blocks a row's score drops
+        var cells = new int[ratio * pools];
+        for (int b = 0; b < pools; b++)
+            for (int c = 0; c < ratio; c++) cells[b * ratio + c] = b % 9 == 4 && c == 3 ? -1 : b * ratio + c;
+        var extra = new int[extras * rows];
+        for (int r = 0; r < rows; r++) { extra[r * extras] = r; extra[r * extras + 1] = nkv - 1 - r; extra[r * extras + 2] = r % 2 == 0 ? nkv : -1; }
+        var mask = new float[nkv * rows];
+        for (int i = 0; i < mask.Length; i++) mask[i] = (rng.Next(33) - 16) / 8f;   // F16-exact values
+
+        float[] RunOn(IGraphExecutor ex, bool cont)
+        {
+            var g = new GraphProgramBuilder(record: true);
+            int m = Input(g, GraphFormat.F32, nkv, rows), s = Input(g, GraphFormat.F32, pools, rows);
+            int c = Input(g, GraphFormat.I32, ratio, pools), e = Input(g, GraphFormat.I32, extras, rows);
+            int picks = g.Op(GraphOp.TopK, stackalloc[] { s }, stackalloc long[] { k });
+            if (cont) picks = g.Op(GraphOp.Cont, stackalloc[] { picks });
+            int m16 = g.Op(GraphOp.Cast, stackalloc[] { m }, stackalloc long[] { GraphFormat.F16 });
+            int selected = g.Op(GraphOp.TopKMask, stackalloc[] { m16, picks, s, c, e }, stackalloc long[] { 1, 1, 1 });
+            g.Output(g.Op(GraphOp.Cast, stackalloc[] { selected }, stackalloc long[] { GraphFormat.F32 }), (long)nkv * rows);
+            return Run(ex, g, (m, mask), (s, score), (c, cells), (e, extra))[0];
+        }
+
+        float[] want = RunOn(Managed(), cont: true);
+        float[] got = RunOn(ByName(executor), contiguousPicks);
+        string name = executor == "ggml" ? GgmlName : executor;
+        Assert.Contains(want, v => float.IsFinite(v));
+        for (int r = 0; r < rows; r++)
+        {
+            int kept = 0;
+            for (int j = 0; j < nkv; j++)
+            {
+                int i = r * nkv + j;
+                kept += float.IsFinite(want[i]) ? 1 : 0;
+                Assert.True(BitConverter.SingleToInt32Bits(want[i]) == BitConverter.SingleToInt32Bits(got[i]),
+                    $"{name} TopKMask ({(contiguousPicks ? "contiguous" : "strided")} picks) row {r} cell {j}: {got[i]} against {want[i]}");
+            }
+            Assert.True(kept > 0, $"row {r} keeps no cell");
+        }
+        output.WriteLine($"{name} TopKMask over {(contiguousPicks ? "contiguous" : "strided")} picks, {rows} rows: equal to managed");
+    }
+
     // ------------------------------------------------------------------ ggml_cuda's wide top-k (TSG_GRAPH_TOP_K) against ggml's argsort
 
     public static IEnumerable<object[]> WideTopKCases()

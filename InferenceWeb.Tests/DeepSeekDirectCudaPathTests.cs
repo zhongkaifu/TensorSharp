@@ -274,27 +274,27 @@ public sealed class DeepSeekDirectCudaPathTests(ITestOutputHelper output) : IDis
     /// window of 100 steps printed per executor; direct CUDA's no window further than three times ggml_cuda's (and 1e-2). The
     /// real model's paired NLL on cuda_ls4 had parted from the legacy's as decode went on (20 windows of 4,608: a 2,303-token
     /// prompt, then 2,304 decode steps; the per-token NLL gap 0 over the first 256 steps, +0.16 past 1,000; ggml_cuda's runtime 0).
+    /// The ggml_cuda arm is the yardstick, so the test runs where the process pins ggml_cuda: under another pin it had no
+    /// yardstick and held direct CUDA to 1e-2 alone (the fixture's long decode reaches 2.7e-2 on every executor).
     /// </summary>
-    [CudaFact]
+    [GgmlFact(BackendType.GgmlCuda)]
     public void ALongDecodeStaysWithTheOtherExecutors()
     {
+        Assert.Null(TestGates.CudaSkip);
         using var kv = KvCacheDtypeConfig.ForCurrentFlowInTests(DeepSeekGoldens.CaseKvDtype);
         const int window = 100;
-        List<float[]> managed = LongDecode(BackendType.Cpu), cuda = LongDecode(BackendType.Cuda);
-        List<float[]> ggml = null;
-        try { ggml = LongDecode(BackendType.GgmlCuda); }
-        catch (Exception ex) when (ex is not Xunit.Sdk.XunitException) { output.WriteLine($"no ggml_cuda arm: {ex.Message}"); }
+        List<float[]> managed = LongDecode(BackendType.Cpu), cuda = LongDecode(BackendType.Cuda), ggml = LongDecode(BackendType.GgmlCuda);
         double worstRatio = 0, worstCuda = 0;
         for (int from = 0; from < managed.Count; from += window)
         {
             int to = Math.Min(managed.Count, from + window);
             double c = Median(Enumerable.Range(from, to - from).Select(i => MuseGlimmerGoldens.Distance(managed[i], cuda[i]).RelL2));
-            double g = ggml == null ? double.NaN : Median(Enumerable.Range(from, to - from).Select(i => MuseGlimmerGoldens.Distance(managed[i], ggml[i]).RelL2));
+            double g = Median(Enumerable.Range(from, to - from).Select(i => MuseGlimmerGoldens.Distance(managed[i], ggml[i]).RelL2));
             output.WriteLine($"steps {from,5}-{to - 1,5}: cuda vs managed {c:E2}, ggml_cuda vs managed {g:E2}");
             worstCuda = Math.Max(worstCuda, c);
-            if (ggml != null) worstRatio = Math.Max(worstRatio, c / Math.Max(g, 1e-6));
+            worstRatio = Math.Max(worstRatio, c / Math.Max(g, 1e-6));
         }
-        Assert.True(worstCuda <= 1e-2 || (ggml != null && worstRatio <= 3),
+        Assert.True(worstCuda <= 1e-2 || worstRatio <= 3,
             $"direct CUDA's long decode parts from the managed executor's: worst window median {worstCuda:E2}, {worstRatio:F1}x ggml_cuda's");
     }
 
