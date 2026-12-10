@@ -54,6 +54,17 @@ namespace TensorSharp.Cuda
             }
         }
 
+        /// <summary>The peer self-test of each boundary of a layer split over <paramref name="stageDevices"/> (stage order; devices
+        /// that are not CUDA ones: no boundary), run now with every one of them idle and kept for the process, so no link toggles
+        /// peer access at its first hand-off with a stage's work in flight (<see cref="CudaStageLink.ProbeStagePairs"/>).</summary>
+        public static void ProbeStageLinks(IReadOnlyList<IAllocator> stageDevices)
+        {
+            if (stageDevices == null || stageDevices.Count < 2) return;
+            var devices = new CudaAllocator[stageDevices.Count];
+            for (int i = 0; i < devices.Length; i++) devices[i] = stageDevices[i] as CudaAllocator;
+            CudaStageLink.ProbeStagePairs(devices);
+        }
+
         /// <summary>The boundaries' events and page-locked buffers (the executor's Dispose).</summary>
         private void DisposeStageLinks()
         {

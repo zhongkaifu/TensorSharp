@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Collections.Generic;
 
 using TensorSharp.Graph;
 
@@ -62,14 +63,37 @@ namespace TensorSharp.Cuda
                 || !AllF32OnDevice(mixes, scale, baseW) || !Contiguous(mixes, scale, baseW) || (dk = DeepSeekKernels) == null)
                 return base.HcComb(mixes, scale, baseW, iters, eps, run);
             var comb = new Tensor(Allocator, DType.Float32, n, 4, 4);
-            using var ones = new Tensor(Allocator, DType.Float32, n);
+            using Tensor ones = Ones(n);
             using var pre = new Tensor(Allocator, DType.Float32, n, 4);
             using var post = new Tensor(Allocator, DType.Float32, n, 4);
-            Ops.Fill(ones, 1f);
             // The engine's gates and comb for every token at once; the gates are scratch (the family takes them from the mixes).
             LaunchDsv4(new[] { mixes, scale, baseW, ones }, new[] { comb, pre, post },
                 (k, stream) => k.HcGatesComb(mixes, ones, Ptr(scale), Ptr(baseW), pre, post, comb, (int)n, iters, eps, stream), dk);
             return comb;
+        }
+
+        private Tensor _ones;
+        private readonly List<Tensor> _retiredOnes = new();
+
+        /// <summary><paramref name="n"/> ones (the comb kernel's unit norms): a view of ones kept from an earlier step, made (and
+        /// filled once) outside a recording; a fill a call where a recording needs more than are kept. A grown copy keeps the
+        /// smaller one alive with the executor (a recorded step reads it). HcComb had filled a fresh one at every site, 80
+        /// launches a V4.1 decode step.</summary>
+        private Tensor Ones(long n)
+        {
+            if (_ones == null || _ones.ElementCount() < n)
+            {
+                if (CudaGraphCapture.IsCapturing((CudaAllocator)Allocator))
+                {
+                    var fresh = new Tensor(Allocator, DType.Float32, n);
+                    Ops.Fill(fresh, 1f);
+                    return fresh;
+                }
+                if (_ones != null) _retiredOnes.Add(_ones);
+                _ones = new Tensor(Allocator, DType.Float32, Math.Max(n, 4096));
+                Ops.Fill(_ones, 1f);
+            }
+            return _ones.Narrow(0, 0, n);
         }
 
         protected override Tensor HcPre(Tensor x, Tensor weights, RunState run)

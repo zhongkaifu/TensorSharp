@@ -463,6 +463,8 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(1, 128, 6)]
     [InlineData(2, 512, 9)]
     [InlineData(2, 32, 1)]
+    [InlineData(2, 16, 3)]    // NVFP4 groups two a warp, the last warp part empty
+    [InlineData(0, 96, 3)]    // a last block of 128 lanes part empty
     public void QuantRound_Cuda(int mode, int width, int rows) => OnCuda(ex => CheckQuantRound(ex, "cuda", mode, width, rows), device: true);
 
     // ------------------------------------------------------------------ exact-rows products
@@ -842,6 +844,16 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(384, 6, 4, true)]
     [InlineData(4100, 2048, 2, true)]
     [InlineData(2049, 512, 3, true)]
+    // A decode row's selection (one row, k = 512) past each width a sort could switch paths at (1,024, 2,048, 4,096) and at
+    // the 1017's ratio-1 widths of a 4,608-token window (2,816: where its NLL drift began; 4,608).
+    [InlineData(1024, 512, 1, true)]
+    [InlineData(2048, 512, 1, true)]
+    [InlineData(2049, 512, 1, true)]
+    [InlineData(2816, 512, 1, true)]
+    [InlineData(2816, 512, 1, false)]
+    [InlineData(4100, 512, 1, true)]
+    [InlineData(4608, 512, 1, true)]
+    [InlineData(4608, 512, 1, false)]
     public void TopK_Cuda(int cols, int k, int rows, bool ties) => CheckTopK(Cuda(), "cuda", cols, k, rows, ties, exactTies: true);
 
     // ------------------------------------------------------------------ ggml_cuda's wide top-k (TSG_GRAPH_TOP_K) against ggml's argsort

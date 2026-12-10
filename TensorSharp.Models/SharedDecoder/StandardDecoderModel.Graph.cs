@@ -6359,12 +6359,19 @@ namespace TensorSharp.Models
                 // A family's float weight its rows take exactly (ExactFloatRowProducts): on a GGML GPU backend each column as its
                 // own product (one batched mat-vec over F32 activations), where a product of several columns would run at reduced
                 // precision (ggml-cuda's TF32 / BF16 / F16 tiles, ggml-metal's and ggml-vulkan's matrix kernels over F16 tiles).
-                // ggml_cuda runs every column count through TensorSharp's batch-invariant kernel (one column too: a decode row reduces
-                // as it does beside other rows), reading each weight once a tile of columns (GraphProductPrecision.ExactRows). A
-                // tensor-parallel rank takes the same kernel on the whole weight or its shard of output rows (each row reduces over the
-                // whole input, as one device's row does), so its products are one device's.
-                if (_m._backend == BackendType.GgmlCuda && _m.ExactFloatRowProducts(weight) && _m.TryFloatMatrix(weight, out _, out _, Rank))
+                // ggml_cuda and direct CUDA run every column count through TensorSharp's batch-invariant kernel (one column too: a
+                // decode row reduces as it does beside other rows), reading each weight once a tile of columns
+                // (GraphProductPrecision.ExactRows). A tensor-parallel rank on ggml_cuda takes the same kernel on the whole weight or
+                // its shard of output rows (each row reduces over the whole input, as one device's row does), so its products are
+                // one device's.
+                if ((_m._backend == BackendType.GgmlCuda || (_m._backend == BackendType.Cuda && Rank < 0)) && _m.ExactFloatRowProducts(weight)
+                    && _m.TryFloatMatrix(weight, out _, out _, Rank))
                     y = Op(GraphOp.MulMat, stackalloc[] { Weight(weight), x }, stackalloc long[] { GraphProductPrecision.ExactRows, 0, 0, whole });
+                // Direct CUDA: the family's Q8_0 and Q6_K matrices too, whose decode rows (up to 16) then take the one-row q8_1
+                // kernels (each row the one-row call's, the legacy engine's own); a prompt's rows keep the usual product.
+                else if (Rank < 0 && _m._backend == BackendType.Cuda && _m.ExactFloatRowProducts(weight)
+                    && _m._quantWeights.TryGetValue(weight, out QuantizedWeight q80) && q80.GgmlType is GraphFormat.Q8_0 or 14)
+                    y = Op(GraphOp.MulMat, stackalloc[] { Weight(weight), x }, stackalloc long[] { GraphProductPrecision.ExactRows });
                 // The other GGML GPU backends: each column its own mat-vec; a tensor-parallel rank too, on the whole weight or its
                 // shard (the rank's rows of the output, or its columns of the input): every rank's products in one device's precision.
                 else if (columns > 1 && _m.ExactFloatProductsHere && _m.ExactFloatRowProducts(weight)

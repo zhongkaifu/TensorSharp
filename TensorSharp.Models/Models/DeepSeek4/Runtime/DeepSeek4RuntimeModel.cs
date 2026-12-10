@@ -284,9 +284,10 @@ namespace TensorSharp.Models
         {
             string name = LayerName(layer, "attn_output_a.weight");
             int groupDim = Config.NumHeads / _oGroups * _headDim;
-            // ggml_cuda, one device a stage: a quantized LoRA stays one weight (preloaded whole) for its one batched product
-            // (EmitAttentionOutput); tensor-parallel ranks and the other backends take the groups as weights of their own.
-            if (_backend == BackendType.GgmlCuda && Mesh.TensorParallel <= 1 && _quantWeights.TryGetValue(name, out QuantizedWeight whole))
+            // ggml_cuda and direct CUDA, one device a stage: a quantized LoRA stays one weight (preloaded whole) for its one
+            // batched product (EmitAttentionOutput); tensor-parallel ranks and the other backends take the groups as weights of
+            // their own.
+            if (_backend is BackendType.GgmlCuda or BackendType.Cuda && Mesh.TensorParallel <= 1 && _quantWeights.TryGetValue(name, out QuantizedWeight whole))
             {
                 // The loader keeps a 3-D tensor's second extent only ([group dim, rank]) over all its bytes: as one matrix it is
                 // [group dim, rank x groups] (the preload sizes the device tensor from these extents).
@@ -330,7 +331,7 @@ namespace TensorSharp.Models
         private readonly List<QuantizedWeight> _groupedOutputOwners = new();
 
         /// <summary>The layers whose quantized grouped output LoRA stays one weight ([group dim, rank x groups]) for its one
-        /// batched product (ggml_cuda, no tensor parallelism).</summary>
+        /// batched product (ggml_cuda and direct CUDA, no tensor parallelism).</summary>
         private readonly HashSet<int> _groupedOutputWhole = new();
 
         /// <summary>The hash layer's [vocab, K] expert ids (<c>ffn_gate_tid2eid</c>, I32).</summary>
@@ -442,10 +443,13 @@ namespace TensorSharp.Models
         /// allocation dependencies they need in prompt steps too.</summary>
         protected override bool GgmlCudaBackendFusions => _backend == BackendType.GgmlCuda;
 
-        /// <summary>ggml_cuda: a pipelined prompt's chunks of 512 rows (a prompt step's most; the runtime's default is 256). A
-        /// chunk's routed-expert products spread its rows over 384 experts, top 6: at 256 rows a 4K V4.1 prompt ran 2,117 MMQ
-        /// products (the legacy's 512-row ubatches 1,108) for 0.8 s more of them on its two busy stages (nsys, four A40s).</summary>
-        protected override int PipelinedPromptChunkRows => _backend == BackendType.GgmlCuda ? 512 : 0;
+        /// <summary>ggml_cuda and direct CUDA: a pipelined prompt's chunks of 512 rows (a prompt step's most; the runtime's default
+        /// is 256 on GGML, the 2,048-row prompt step on direct CUDA). A chunk's routed-expert products spread its rows over 384
+        /// experts, top 6: at 256 rows a 4K V4.1 prompt ran 2,117 MMQ products (the legacy's 512-row ubatches 1,108) for 0.8 s more
+        /// of them on its two busy stages (nsys, four A40s). On direct CUDA a chunk wider than the rings' 512-row step turned the
+        /// pipeline off (the stages ran one after another: 472 tok/s on a 4K prompt over four A40s); in 512-row chunks 810, in
+        /// 256-row chunks 704 (ForwardRefill, YOCO off).</summary>
+        protected override int PipelinedPromptChunkRows => _backend is BackendType.GgmlCuda or BackendType.Cuda ? 512 : 0;
 
         /// <summary>
         /// On ggml_cuda the route weights' chain goes into the graph before the experts that read the routes: ggml builds a graph

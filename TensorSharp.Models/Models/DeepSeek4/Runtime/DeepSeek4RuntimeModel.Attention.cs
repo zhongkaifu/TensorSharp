@@ -72,8 +72,15 @@ namespace TensorSharp.Models
         /// too), as the legacy's buckets: the keys [raw | compressed] are then a whole number of ggml-cuda's flash-attention KV
         /// strides (its kernels for 512-wide heads take only such; the explicit F32 product it fell back to was the slow path), and
         /// a decode step's graph changes every 256 compressed rows, not every 16 (each change is a trace and a graph build).
+        /// Direct CUDA too: there each change is also a new recording of the stage's step (16-row buckets retraced and
+        /// re-recorded a V4.1 stage every 16 or 32 positions), and its sparse attention reads only the rows a mask keeps.
         /// </summary>
-        private protected int CompressedRowAlignment => _backend == BackendType.GgmlCuda ? 256 : 16;
+        private protected int CompressedRowAlignment => CompressedRowAlignmentForTests.Value
+            ?? (_backend is BackendType.GgmlCuda or BackendType.Cuda ? 256 : 16);
+
+        /// <summary>Tests and diagnosis: the compressed caches' row alignment of the models created while set (null: the
+        /// backend's).</summary>
+        internal static readonly System.Threading.AsyncLocal<int?> CompressedRowAlignmentForTests = new();
 
         /// <summary>The attention reads the raw cache's first cells in multiples of this many (all of a ring past its first lap):
         /// the keys a row attends then depend on its position, not on its slot's capacity (a 512-cell slot's linear cache and a
@@ -765,9 +772,13 @@ namespace TensorSharp.Models
         }
 
         /// <summary>Whether sequence <paramref name="s"/>'s attention past top-k reads its selection's rows gathered: one decode row
-        /// on ggml_cuda (the legacy's KGATHER; the keys stop growing with the context). Elsewhere the selection masks every
-        /// compressed row (the frozen lanes' arithmetic).</summary>
-        private protected bool GathersDecodeKeys(GraphStep step, int s) => _backend == BackendType.GgmlCuda && step.Counts[s] == 1;
+        /// on ggml_cuda (the legacy's KGATHER) and on direct CUDA (the legacy direct-CUDA engine's top-k list); the keys stop
+        /// growing with the context. Elsewhere the selection masks every compressed row (the frozen lanes' arithmetic).</summary>
+        private protected bool GathersDecodeKeys(GraphStep step, int s)
+            => !DecodeGatherDisabledForTests && _backend is BackendType.GgmlCuda or BackendType.Cuda && step.Counts[s] == 1;
+
+        /// <summary>Tests and diagnosis: a decode row's selection masks every compressed row, as on the frozen lanes.</summary>
+        internal bool DecodeGatherDisabledForTests { get; set; }
 
         /// <summary>The lightning indexer's scores [padded, count] of sequence <paramref name="s"/>'s rows (in <paramref name="score"/>)
         /// and each row's top-k picks of them [top-k, count] (I32).</summary>
@@ -819,10 +830,10 @@ namespace TensorSharp.Models
             string name = LayerName(layer, "attn_output_a.weight");
             if (_groupedOutputWhole.Contains(layer))
             {
-                // ggml_cuda, a quantized LoRA, one device a stage (SplitGroupedOutput: never on tensor-parallel ranks): one batched
-                // product over the groups (the legacy's: the weight as [group dim, rank, groups], the heads as [group dim, rows,
-                // groups]), where a product, a copy and a join a group had cost three launches each (eight groups: 280 of a V4.1
-                // decode step's 723 mat-vecs and 280 of its joins).
+                // ggml_cuda and direct CUDA, a quantized LoRA, one device a stage (SplitGroupedOutput: never on tensor-parallel ranks):
+                // one batched product over the groups (the legacy's: the weight as [group dim, rank, groups], the heads as [group dim,
+                // rows, groups]), where a product, a copy and a join a group had cost three launches each (eight groups: 280 of a V4.1
+                // decode step's 723 mat-vecs and 280 of its joins; on direct CUDA the joins were ~0.75 ms of device copies a decode step).
                 int w = step.Reshape(step.Weight(name), groupDim, _oLora, _oGroups);
                 int grouped = step.Permute(step.Reshape(output, groupDim, _oGroups, rows), 0, 2, 1, 3);       // [group dim, rows, groups]
                 int low = step.Op(GraphOp.MulMat, w, grouped);                                                // [rank, rows, groups]

@@ -25,7 +25,7 @@ namespace TensorSharp.Cuda
         private readonly IntPtr embed;
         private readonly IntPtr hcRms;
         private readonly IntPtr hcGatesComb;
-        private readonly IntPtr graphQuantRound, graphPoolMax1d;
+        private readonly IntPtr graphQuantRound, graphQuantRoundWarp, graphPoolMax1d;
         private readonly IntPtr hcCollapse;
         private readonly IntPtr hcPost;
         private readonly IntPtr hcHead;
@@ -266,6 +266,15 @@ namespace TensorSharp.Cuda
             catch (CudaException ex) when (ex.ErrorCode == 500)
             {
                 graphQuantRound = graphPoolMax1d = IntPtr.Zero;
+            }
+            // A lane a value (the same bits; absent from an older PTX: the thread a group runs).
+            try
+            {
+                graphQuantRoundWarp = module.GetFunction("ts_graph_quant_round_warp_f32");
+            }
+            catch (CudaException ex) when (ex.ErrorCode == 500)
+            {
+                graphQuantRoundWarp = IntPtr.Zero;
             }
             hcCollapse = module.GetFunction("ts_dsv4_hc_collapse_f32");
             hcPost = module.GetFunction("ts_dsv4_hc_post_f32");
@@ -539,7 +548,10 @@ namespace TensorSharp.Cuda
             IntPtr a0 = P(x), a1 = P(y);
             long a2 = groups; int a3 = mode;
             void** args = stackalloc void*[] { &a0, &a1, &a2, &a3 };
-            Launch(graphQuantRound, CeilDiv(groups, 128), 1, 1, 128, 0, stream, args);
+            if (graphQuantRoundWarp != IntPtr.Zero)
+                Launch(graphQuantRoundWarp, CeilDiv(groups * (mode == 2 ? 16 : 32), 128), 1, 1, 128, 0, stream, args);
+            else
+                Launch(graphQuantRound, CeilDiv(groups, 128), 1, 1, 128, 0, stream, args);
         }
 
         /// <summary>GraphOp.PoolMax1d: x [rows, width] -> y [rows, ceil(width / blockLen)], the block holding column pins[row] +inf

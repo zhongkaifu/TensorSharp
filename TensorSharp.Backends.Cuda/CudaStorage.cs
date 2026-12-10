@@ -156,11 +156,15 @@ namespace TensorSharp.Cuda
                 CudaGraphCapture.OnCapturedHostUpload(AllocatorImpl, ByteLength);
                 long t0 = CudaProfileCounters.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 AllocatorImpl.Context.MakeCurrent();
-                CudaDriverApi.cuMemcpyHtoDAsync(
-                    deviceBuffer,
-                    hostBuffer,
-                    new UIntPtr((ulong)ByteLength),
-                    AllocatorImpl.Stream.Handle).ThrowOnError();
+                // Large uploads through the allocator's page-locked ring: from the pageable mirror the driver first waited for the
+                // stream's earlier work (CudaUploadStaging).
+                if (ByteLength < CudaUploadStaging.MinBytes
+                    || !AllocatorImpl.UploadStaging.TryUpload(deviceBuffer, hostBuffer, ByteLength, AllocatorImpl.Stream.Handle))
+                    CudaDriverApi.cuMemcpyHtoDAsync(
+                        deviceBuffer,
+                        hostBuffer,
+                        new UIntPtr((ulong)ByteLength),
+                        AllocatorImpl.Stream.Handle).ThrowOnError();
                 hostDirty = false;
                 deviceDirty = false;
                 if (CudaProfileCounters.Enabled)
@@ -603,9 +607,13 @@ namespace TensorSharp.Cuda
                 value.AsSpan().CopyTo(new Span<float>(host.ToPointer(), value.Length));
                 CudaGraphCapture.OnCapturedHostUpload(AllocatorImpl, (long)value.Length * sizeof(float));
                 AllocatorImpl.Context.MakeCurrent();
-                // From the mirror, which keeps these bytes until a later write of the same elements (a later copy then).
-                CudaDriverApi.cuMemcpyHtoDAsync(DevicePtrAtElement(index), host, new UIntPtr((ulong)value.Length * sizeof(float)),
-                    AllocatorImpl.Stream.Handle).ThrowOnError();
+                // From the mirror, which keeps these bytes until a later write of the same elements (a later copy then); large
+                // patches through the allocator's page-locked ring (CudaUploadStaging).
+                long bytes = (long)value.Length * sizeof(float);
+                if (bytes < CudaUploadStaging.MinBytes
+                    || !AllocatorImpl.UploadStaging.TryUpload(DevicePtrAtElement(index), host, bytes, AllocatorImpl.Stream.Handle))
+                    CudaDriverApi.cuMemcpyHtoDAsync(DevicePtrAtElement(index), host, new UIntPtr((ulong)bytes),
+                        AllocatorImpl.Stream.Handle).ThrowOnError();
             }
         }
 

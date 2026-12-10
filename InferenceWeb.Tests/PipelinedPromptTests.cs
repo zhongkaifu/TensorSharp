@@ -122,6 +122,90 @@ public sealed class PipelinedPromptTests : IDisposable
         _output.WriteLine($"{family} over {stages} stages: the slot's prompt in {wavefronts} wavefronts, {sequential.Count} logit rows bit for bit");
     }
 
+    /// <summary>
+    /// The server's route with several prompts at once (the scheduler's even share of its step among concurrent prompts): two
+    /// requests' prompt chunks (70 and 45 tokens) in one slot step beside a third request's decode row and a fourth's 10-token
+    /// prompt (shorter than a piece) run pipelined as one pipeline of each long prompt's own 16-row pieces (8 pieces), then one
+    /// step of their last rows, the decode row and the short prompt; the bits of each long prompt's pieces as steps of that
+    /// request alone, one after another, then the same last step, and of three decode steps of all four after.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void PipelinedPromptsOfSeveralRequestsAreEachRequestsChunksAlone(string family, int stages)
+        => AssertSeveralPrompts(family, stages, BackendType.Cpu);
+
+    /// <summary>Several requests' prompts in one step on two ggml_cuda GPUs.</summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
+    [MemberData(nameof(GgmlFamilies))]
+    public void PipelinedPromptsOfSeveralRequestsOnTwoGgmlCudaGpusAreEachRequestsChunksAlone(string family)
+        => AssertSeveralPrompts(family, 2, BackendType.GgmlCuda);
+
+    /// <summary>Several requests' prompts in one step on two direct-CUDA GPUs.</summary>
+    [MultiCudaTheory(2)]
+    [MemberData(nameof(GgmlFamilies))]
+    public void PipelinedPromptsOfSeveralRequestsOnTwoCudaGpusAreEachRequestsChunksAlone(string family)
+        => AssertSeveralPrompts(family, 2, BackendType.Cuda);
+
+    private void AssertSeveralPrompts(string family, int stages, BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture(family);
+        var rng = new Random(31);
+        int[] a = Enumerable.Range(0, 70).Select(_ => rng.Next(10, 250)).ToArray();
+        int[] b = Enumerable.Range(0, 45).Select(_ => rng.Next(10, 250)).ToArray();
+        int[] c = Enumerable.Range(0, 12).Select(_ => rng.Next(10, 250)).ToArray();
+        int cNext = rng.Next(10, 250);
+        int[] d = Enumerable.Range(0, 10).Select(_ => rng.Next(10, 250)).ToArray();
+        (List<float[]> Logits, int Prompts, int MultiSteps, int Wavefronts) Serve(bool pipelined)
+        {
+            using ModelBase model = Open(family, path, backend, stages);
+            var sdm = Assert.IsAssignableFrom<StandardDecoderModel>(model);
+            sdm.PromptChunkTokensForTests = 16;
+            sdm.PipelinedPromptForTests = backend == BackendType.Cpu;
+            string[] ids = { "a", "b", "c", "d" };
+            foreach (string id in ids) sdm.EnsureSequenceSlot(id, 128);
+            // c decodes beside the prompts: its own short prompt first (one step, below a pipeline's rows either way).
+            var one = new float[1][];
+            Assert.True(sdm.TryForwardUnified(new[] { "c" }, new[] { c }, new[] { 0 }, one));
+            var logits = new float[4][];
+            if (pipelined)
+            {
+                Assert.True(sdm.TryForwardUnified(ids, new[] { a, b, new[] { cNext }, d }, new[] { 0, 0, c.Length, 0 }, logits));
+            }
+            else
+            {
+                sdm.PipelinedPromptDisabledForTests = true;
+                foreach ((string id, int[] prompt) in new[] { ("a", a), ("b", b) })
+                    for (int from = 0; from < prompt.Length - 1; from += 16)
+                        Assert.True(sdm.TryForwardUnified(new[] { id }, new[] { prompt[from..Math.Min(prompt.Length - 1, from + 16)] }, new[] { from }, one));
+                Assert.True(sdm.TryForwardUnified(ids, new[] { new[] { a[^1] }, new[] { b[^1] }, new[] { cNext }, d },
+                    new[] { a.Length - 1, b.Length - 1, c.Length, 0 }, logits));
+            }
+            var rows = logits.Select(l => (float[])l.Clone()).ToList();
+            int[] at = { a.Length, b.Length, c.Length + 1, d.Length };
+            for (int step = 0; step < 3; step++)
+            {
+                int[][] next = rows.Skip(rows.Count - 4).Select(r => new[] { Array.IndexOf(r, r.Max()) }).ToArray();
+                Assert.True(sdm.TryForwardUnified(ids, next, (int[])at.Clone(), logits));
+                rows.AddRange(logits.Select(l => (float[])l.Clone()));
+                for (int i = 0; i < 4; i++) at[i]++;
+            }
+            return (rows, sdm.PipelinedSlotPrompts, sdm.PipelinedMultiPromptSteps, sdm.PipelinedWavefronts);
+        }
+        var alone = Serve(pipelined: false);
+        var together = Serve(pipelined: true);
+        Assert.Equal(0, alone.Prompts);
+        Assert.Equal(2, together.Prompts);
+        Assert.Equal(1, together.MultiSteps);
+        // 69 rows in five pieces and 44 in three: one pipeline of eight pieces through every stage.
+        Assert.Equal(8 + stages - 1, together.Wavefronts);
+        Assert.Equal(alone.Logits.Count, together.Logits.Count);
+        for (int i = 0; i < alone.Logits.Count; i++)
+            Assert.True(alone.Logits[i].AsSpan().SequenceEqual(together.Logits[i]),
+                $"{family} on {backend}, {stages} stages: logits {i} (request {"abcd"[i % 4]}) differ (max |d| {alone.Logits[i].Zip(together.Logits[i], (x, y) => Math.Abs(x - y)).Max():E2})");
+        _output.WriteLine($"{family} on {backend} over {stages} stages: two prompts beside a decode row and a short prompt in {together.Wavefronts} wavefronts, {alone.Logits.Count} logit rows bit for bit");
+    }
+
     /// <summary>The slot route on two ggml_cuda GPUs.</summary>
     [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
     [MemberData(nameof(GgmlFamilies))]

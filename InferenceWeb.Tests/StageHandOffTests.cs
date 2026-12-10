@@ -117,8 +117,12 @@ public sealed class StageHandOffTests : IDisposable
         string path = Fixture(family);
         var rng = new Random(31);
         int[] prompt = Enumerable.Range(0, 70).Select(_ => rng.Next(10, 250)).ToArray();
+        int probesAtHandOff = CudaStageLink.ProbesAtHandOff;
         Run host = RunSlot(family, path, stages, prompt, pipelined, backend, onHost: true);
         Run device = RunSlot(family, path, stages, prompt, pipelined, backend, onHost: false);
+        // Direct CUDA's boundaries took their peer self-test at the mesh's setup, every device idle: none at a first hand-off,
+        // where it toggled peer access under the first stage's work in flight (a process's first such run had parted by 1.06).
+        if (backend == BackendType.Cuda) Assert.Equal(probesAtHandOff, CudaStageLink.ProbesAtHandOff);
         Assert.Equal(host.Logits.Count, device.Logits.Count);
         for (int i = 0; i < host.Logits.Count; i++)
             Assert.True(host.Logits[i].AsSpan().SequenceEqual(device.Logits[i]),
