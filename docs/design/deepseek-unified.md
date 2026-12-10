@@ -327,15 +327,16 @@ helper. `TS_DSV4_LOAD_*` read by `CudaWeightArena` (GLM too) are renamed, not dr
 the deletion (the DeepSeek-only ones and the already-dead `ts_moe_doorbell_*`, `ts_dense_bf16_rows*`) are removed with a
 PTX regeneration (CUDA 13.0.88, the committed baseline reproduced byte for byte first).
 
-**Done in source (2026-12-09, `wip/dsv4-kernels`); the PTX regeneration is still owed.** The CUDA graph executor took
+**Done (2026-12-09, `wip/dsv4-kernels`; PTX regenerated 2026-12-10).** The CUDA graph executor took
 none of the engine's DeepSeek-only kernels (its `QuantRound` and `PoolMax1d` run on `ts_graph_quant_round_f32` /
 `ts_graph_pool_max1d_f32`, which stay in this module). With the engine deleted, 31 kernels had no caller
 and are removed from `tensorsharp_dsv4_kernels.cu` together with their `Dsv4Kernels` wrappers and the device helpers only
 they used: V4's `hc_head`, `attn_prep`, `ape_add`, `compress`, `persist`, `idx_prep`, `idx_scores`, `attn_finish` and
 `regroup`; V4 DSpark's `dspark_prep/gather/argmax/conf`; V4.1's `attn_prep`, `compress`, `commit`, `persist`, `idx_prep`,
 `idx_scores`, `candidate`, `engram_gate` and `engram_gather`; and the already-dead `ts_moe_doorbell_*` (six),
-`ts_dense_bf16_rows*` (two) and the int8 experts' row map. Every other kernel's source is unchanged. Until the
-regeneration the committed PTX still carries the removed entries; nothing looks them up.
+`ts_dense_bf16_rows*` (two) and the int8 experts' row map. Every other kernel's source is unchanged. The committed PTX
+was regenerated with nvcc 13.0.88 after the committed baseline was reproduced byte for byte; the kept entries are
+unchanged and the removed ones are gone.
 
 ### 3.16 What stays
 
@@ -1282,17 +1283,37 @@ undeclared until this run). A relayed VM1 + VM2 attempt held one VM's GPU lock w
   split went with the direct-CUDA engine). n-gram speculation needs no drafter; DSpark runs on every backend. A q8_0 /
   q4_0 KV cache is refused and F32 narrows to F16 with a notice. `--n-cpu-moe` / `--cpu-moe` use the shared host-expert
   path, and `--cpu-moe-threads` behaves as for every other family (GLM-5.x stays the one exception). Vision works through
-  the companion or `--mmproj`. Real weights were measured on `ggml_cuda` only (§7.5-7.10).
+  the companion or `--mmproj`. Real weights were measured on `ggml_cuda` (§7.5-7.10) and direct `cuda` (below).
 * **Deletion (S11).** The legacy managed family and executors, the native whole-model graph and its exports, the
   direct-CUDA engine, the legacy-only tests and the eng tools that drove them are deleted; the frozen goldens
   (`InferenceWeb.Tests/Fixtures/DeepSeek/`) keep the legacy's outputs as the oracle. The eng tools refuse `--runtime`,
   `--deepseek-runtime` and `--family` with exit 2. Every variable §9 marks removed is in
   `RemovedCliFlags.RemovedEnvironmentVariables` with its advice; the three loader variables were renamed.
-* **Still owed on a Linux CUDA box.** The native Linux/CUDA build of the edited `ggml_ops_dsv4_fused.cu` and
-  `ggml_ops_attention_precision.cu`; the `ggml_cuda` / `cuda` / `ggml_vulkan` pins of the DeepSeek suites; the TensorAgent
-  catalog re-measure; and the PTX regeneration for §3.15's removal of the kernels left without a caller (none of the
-  `native/kernels` sources or committed PTX changed in S11). The removal itself is done in source: 31 kernels and their
-  `Dsv4Kernels` wrappers, on `wip/dsv4-kernels` (§3.15).
+* **Final validation (2026-12-10, after merging `main` `bf5effec`; ggml `bb877c0c` v1.1.1, unchanged).** Six A40s
+  (lanes on GPUs 0-3; peer access fails its self-test on every pair, so stage hand-offs and NCCL go through the host) and an
+  M5 Pro Mac; DeepSeek V4.1 Flash 1017 UD-IQ2_XXS (+ DSpark Q8_0, mmproj BF16); legacy = `main` `bf5effec`. The Linux
+  CUDA and Vulkan natives build; the regenerated PTX (§3.15) matches nvcc 13.0.88's output. Mac cpu 15,020 passed / 0
+  failed, metal 14,969 / 1 (`Qwen35RuntimeTests.HostExpertScaleSidecars` nvfp4, failing on `main` too); the VM's full
+  cuda pin 16,794 / 2 (MuseSpark FiveRanks packed F32 and Qwen3.5's dense direct-CUDA TP replay, both failing on `main`
+  too). Qwen3.5's `AdvancedRankedDecodeStepsMatchTracedOnes(moe-tp)` crashes the cuda test host on `main` as well; the
+  classes it took down were run on their own and counted.
+  - Quality, paired NLL (20 x 4,608 tokens, wikitext-2): ggml_cuda layer split 4 x1.0025 (t 1.93); direct CUDA exact
+    (`TS_DSV41_YOCO_KEEP=0`) against the legacy direct engine, which had no YOCO, x1.00035 (t 0.26). With the default YOCO
+    direct CUDA is x1.0057, YOCO's designed cost (S3-1, D5).
+  - Speed, runtime / legacy, layer split 4, prefill (decode x0.98-0.99 on direct CUDA, x1.05-1.06 on ggml_cuda):
+    ggml_cuda 512 / 4,096 tokens x1.06 / x1.06; direct CUDA exact x0.91 / x1.07 / x1.22 / x1.43 at 512 / 1,024 / 2,048 /
+    4,096, with YOCO x1.04 / x1.25 / x1.48 / x1.63; direct-CUDA serving (same-time ABBA, C = 1 / 2 / 4 / 8) x1.01 / x1.00 /
+    x1.05 / x1.08, ggml_cuda TP 4 x1.00 / x0.98 / x1.05 / x1.11. The exact 512-token prompt runs the legacy's schedule (two 256-row
+    chunks over four stages) with each chunk 7-9 % slower on the first three GPUs: the batch-invariant exact products
+    (S5-2, +3.4 ms a chunk on GPU 0), 205 layout copies (5.6 ms) and the split norms (+1.7 ms).
+  - The final round's direct-CUDA prompt fixes: a short prompt pipelines in 256-row chunks (it was one chunk, its stages
+    one after another: exact 512 tokens x0.77); the hand-offs run from the last stage down, so a stage's hand-off no longer
+    queues behind the next one's chunk on the host thread (the third GPU waited 62 ms for the first GPU's second chunk);
+    a staged hand-off waits for its buffer only before the next copy down; and the chunks widen to 512 rows from 2,000
+    prompt rows, or 1,000 with YOCO (`DeepSeek4RuntimeModel.PipelinedPromptChunkRows`, with the grid it was chosen from).
+  - Not validated: real weights on ggml_vulkan (the VM's Vulkan ICD exposes no instance entry point; synthetic fixtures
+    only); the TensorAgent catalog entry (no 512 GB device); direct-CUDA TP 4 runs but slowly on this VM (decode 5.2 tok/s,
+    every exchange host-staged; the legacy refused it), a follow-up.
 * **Docs.** The V4.1 card (+ zh-cn) was rewritten for the runtime; the env matrices, USAGE, FEATURES, MODEL_DOWNLOADS,
   PROJECT_STATUS, DEVELOPMENT, PAGED_ATTENTION, the capability reference, benchmarks, qwen38-flash-next (+ zh-cn) and the
   website were swept; `deepseek41_validation.md` stays as a dated record of the removed engines.
@@ -1312,7 +1333,7 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | D2 | V4 `--tp` (legacy refuses) | Removed (D16). Was: **Enable** through per-rank graphs (a SharedRuntime contract cannot declare less); validated in S8 on 4x A40 with the 0731 checkpoint |
 | D3 | V4.1 `--tp` changes from routed-experts-only TP to full per-rank TP | **Full TP**, gated against the legacy's `--tp 4` speed and its LS-vs-TP KLD; if the PCIe/SYS boxes make full TP slower than legacy's expert-only exchange, an expert-only placement is a runtime TP variant for every MoE family, not a DeepSeek switch |
 | D4 | Metal and MLX as new lanes (legacy: Metal behind a switch with arch ops on the CPU; MLX none) | **Yes, both**, with synthetic gates only: neither real checkpoint fits a 48 GB Mac (V4 0731 UD-Q2_K_XL is 97 GB). Optional real-weight proxy: the "1017-lite" layer subset (`eng/validation/dsv41-truncate-gguf.py`). Needs the Metal `QuantRound` kernel (S1) |
-| D5 | YOCO (legacy V4.1 default on, keep 140, approximate: ppl 2.4820 -> 2.4970, t = 4.85; pp8192 x1.67 with TP) | **Port it (S3) with the legacy's default and knob** (`TS_DSV41_YOCO_KEEP`, the one DeepSeek knob that survives: an algorithm parameter of this model, not a per-family copy of a generic concept); gates compare like with like. Flag the quality cost to the user as a separate default question |
+| D5 | YOCO (legacy V4.1 default on, keep 140, approximate: ppl 2.4820 -> 2.4970, t = 4.85; pp8192 x1.67 with TP) | **Port it (S3) with the legacy's default and knob** (`TS_DSV41_YOCO_KEEP`, the one DeepSeek knob that survives: an algorithm parameter of this model, not a per-family copy of a generic concept); gates compare like with like. Flag the quality cost to the user as a separate default question. **Owner, 2026-12-10: the default stays on** (keep 140; about +0.5-0.6 % ppl for about half the long-prompt prefill; `TS_DSV41_YOCO_KEEP=0` for the exact path) |
 | D6 | Engram under TP | **Row-sharded tables** across ranks + the block's all-reduce (each rank holds 1/T of the rows; replication cannot fit) |
 | D7 | KV dtype | **F16 as legacy** (the V4.1 caches already hold FP8/FP4-rounded values); q8_0/q4_0 stay refused with the legacy's message; a follow-up may measure q8_0 for the raw ring |
 | D8 | Retired switches (§9) | **All DeepSeek switches retire through the removed-names registry** except `TS_DSV41_YOCO_KEEP` (D5); loader knobs shared with GLM get neutral names |
@@ -1541,7 +1562,7 @@ process test hold the refusal. V4 DSpark's tests and the V4 golden data they rea
   cache rounding amplifies tiny differences; S0's synthetic greedy tokens part across backends after 6-20 steps), so
   teacher-forced and NLL gates carry the weight.
 * **Open questions for the coordinator / VM.** Is V4 `--tp` wanted at all on the user's boxes (D2)? Does the user accept
-  YOCO's default staying on (D5)? Should the S0-VM job also freeze the synthetic `ggml_cuda`/`cuda`/`ggml_vulkan` and
+  YOCO's default staying on (D5; yes, 2026-12-10)? Should the S0-VM job also freeze the synthetic `ggml_cuda`/`cuda`/`ggml_vulkan` and
   linux-x64 `cpu`/`ggml_cpu` lanes (`eng/validation/freeze-deepseek-goldens.sh <lanes>`, seconds each; moot since S11 deleted
   the legacy and the script) - needed before CI
   runs `DeepSeekFrozenGoldensTests` on linux, which compares an unfrozen device with the same backend's arm64 lane within
