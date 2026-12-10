@@ -6,6 +6,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "ggml-cuda/common.cuh"
+#include "tsg_cuda_device.cuh"
 #include "ggml-cuda/unary.cuh"
 
 #include <cmath>
@@ -248,7 +249,7 @@ namespace
 void tsg_gdn_prefill_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
 {
     auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     ggml_custom_op_params params;
     std::memcpy(&params, dst->op_params, sizeof(params));
     const auto* descriptor = static_cast<const tsg_dsv4_fused_desc*>(params.userdata);
@@ -279,7 +280,7 @@ void tsg_gdn_prefill_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
 void tsg_prefill_causal_conv_silu_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
 {
     auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     const ggml_tensor* input = dst->src[0];
     const ggml_tensor* history = dst->src[1];
     const ggml_tensor* weights = dst->src[2];

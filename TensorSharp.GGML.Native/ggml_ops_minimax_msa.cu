@@ -52,6 +52,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 #include "ggml-cuda/common.cuh"   // ggml_backend_cuda_context (device, stream)
+#include "tsg_cuda_device.cuh"
 #endif
 
 #ifdef TSG_MSA_TEST_HOOKS
@@ -1067,7 +1068,7 @@ bool tsg_msa_cuda_capability(ggml_backend_t backend, int * major, int * minor)
     *major = *minor = 0;
     if (!backend || !backend->context) return false;
     // The context's leading member is its device (see tsg_msa_cuda_compute).
-    const int device = static_cast<ggml_backend_cuda_context *>(backend->context)->device;
+    const int device = tsg_cuda_ordinal(static_cast<ggml_backend_cuda_context *>(backend->context)->device);
     if (cudaDeviceGetAttribute(major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
         cudaDeviceGetAttribute(minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess)
     {
@@ -1086,7 +1087,7 @@ void tsg_msa_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
     // (GGML_CUDA_USE_GRAPHS is defined for that directory only), so the
     // workspace is the tail of the node's own output (tsg_msa_build).
     auto * context = static_cast<ggml_backend_cuda_context *>(backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     const cudaStream_t stream = context->stream(context->device, 0);
     tsg_msa_params p;
     tsg_msa_params_from_node(dst, &p);

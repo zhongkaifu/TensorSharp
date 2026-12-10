@@ -6,6 +6,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda/common.cuh"
+#include "tsg_cuda_device.cuh"
 
 #include <cstdint>
 #include <cstring>
@@ -46,7 +47,7 @@ namespace
 void tsg_kv_store_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
 {
     auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     ggml_custom_op_params params;
     std::memcpy(&params, dst->op_params, sizeof(params));
     const auto* desc = static_cast<const tsg_dsv4_fused_desc*>(params.userdata);

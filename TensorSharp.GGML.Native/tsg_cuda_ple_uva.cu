@@ -7,6 +7,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda/common.cuh"
+#include "tsg_cuda_device.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -54,7 +55,7 @@ namespace
     void require_attribute(int device, cudaDeviceAttr attribute)
     {
         int value = 0;
-        checked(cudaDeviceGetAttribute(&value, attribute, device));
+        checked(cudaDeviceGetAttribute(&value, attribute, tsg_cuda_ordinal(device)));
         if (value == 0) throw std::runtime_error("device does not support read-only mapped host memory");
     }
 
@@ -94,7 +95,7 @@ struct tsg_ple_uva_table
 
     ~tsg_ple_uva_table()
     {
-        (void)cudaSetDevice(device);
+        (void)tsg_cuda_set_device(device);
         if (shards != nullptr) (void)cudaFree(shards);
         if (lut != nullptr) (void)cudaFree(lut);
         for (void* base : registered) (void)cudaHostUnregister(base);
@@ -113,7 +114,7 @@ std::int64_t tsg_ple_uva_create(ggml_backend_t backend, const void* const* shard
     const auto page_size = static_cast<std::uintptr_t>(page);
     const std::size_t budget = tsg::h3_upload_detail::host_memory_limit() / 2;
     const int device = device_of(backend);
-    checked(cudaSetDevice(device));
+    checked(tsg_cuda_set_device(device));
     require_attribute(device, cudaDevAttrHostRegisterSupported);
     require_attribute(device, cudaDevAttrHostRegisterReadOnlySupported);
     require_attribute(device, cudaDevAttrCanMapHostMemory);
@@ -218,7 +219,7 @@ std::shared_ptr<tsg_ple_uva_table> tsg_ple_uva_find(std::int64_t id, ggml_backen
 void tsg_ple_uva_compute(ggml_tensor* dst, ggml_backend_t backend)
 {
     auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     ggml_custom_op_params params;
     std::memcpy(&params, dst->op_params, sizeof(params));
     const auto* desc = static_cast<const tsg_dsv4_fused_desc*>(params.userdata);

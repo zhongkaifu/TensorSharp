@@ -17,6 +17,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 #include "ggml-cuda/common.cuh"
+#include "tsg_cuda_device.cuh"
 
 #include <cstdint>
 
@@ -66,7 +67,7 @@ bool tsg_cuda_fill_graph_causal_mask_f16(ggml_backend_t backend, ggml_tensor* ma
     if (!ggml_backend_is_cuda(backend) || mask->data == nullptr || ggml_backend_buffer_is_host(mask->buffer))
         return false;
     auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
-    if (cudaSetDevice(context->device) != cudaSuccess) return false;
+    if (tsg_cuda_set_device(context->device) != cudaSuccess) return false;
     const int width = static_cast<int>(mask->ne[0]), rows = static_cast<int>(mask->ne[1]);
     tsg_fill_graph_causal_mask_f16_kernel<<<rows, 256, 0, context->stream(context->device, 0)>>>(
         static_cast<std::uint16_t*>(mask->data), width, start, floor, block_size);

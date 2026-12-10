@@ -4,6 +4,7 @@
 #include "tsg_cuda_greedy_head.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda/common.cuh"
+#include "tsg_cuda_device.cuh"
 
 #include <climits>
 
@@ -92,7 +93,7 @@ namespace
 void tsg_cuda_greedy_head_compute(ggml_tensor* dst, ggml_backend_t backend)
 {
     auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     const cudaStream_t stream = context->stream(context->device, 0);
     const ggml_tensor* logits = dst->src[0];
     const ggml_tensor* mask = dst->src[1];
