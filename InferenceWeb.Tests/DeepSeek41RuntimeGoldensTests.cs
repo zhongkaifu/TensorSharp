@@ -61,7 +61,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
     /// <paramref name="engramOnHost"/> says.</summary>
     internal static (string FixtureSha, DeepSeekGoldens.Result Result) RunRuntime(string fixture, BackendType backend, string dir,
         Func<ModelBase, DeepSeekGoldens.Result> script, bool yoco, bool? engramOnHost = null, Action<DeepSeek41RuntimeModel> inspect = null,
-        int layerSplit = 1)
+        int layerSplit = 1, Action<DeepSeek41RuntimeModel> prepare = null)
     {
         Directory.CreateDirectory(dir);
         string path = DeepSeekGoldens.WriteFixture(fixture, dir);
@@ -73,6 +73,7 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
             using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, backend, layerSplitDegree: layerSplit);
             if (layerSplit > 1) Assert.Equal(layerSplit, ((StandardDecoderModel)model).Mesh.Stages);
             var family = Assert.IsType<DeepSeek41RuntimeModel>(model);
+            prepare?.Invoke(family);
             var result = script(model);
             inspect?.Invoke(family);
             return (MuseGlimmerGoldens.FileSha(path), result);
@@ -190,13 +191,17 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
     /// <summary>
     /// Whole-layer stages (--layer-split) on the managed CPU answer as one device, bit for bit: the delayed gates and a
     /// boundary-crossing index group's queries ride the stage carry, the KV sources' new rows reach the later stages' mirrors of
-    /// their caches, and a YOCO replay cuts the rows inside the replay layer's stage and the later stages run the kept rows. Five
-    /// stages put every layer on its own (each boundary crossed); two let the planner choose (layers 0-1 | 2-4: the ratio-2
-    /// group's selection and its source's rows cross, the long prompt selects).
+    /// their caches, the candidate source's pooled block scores reach the later stages' index layers, and a YOCO replay cuts
+    /// the rows inside the replay layer's stage and the later stages run the kept rows. Five stages put every layer on its own
+    /// (each boundary crossed; the sparse case's candidate filter masks index layers on later stages); two let the planner
+    /// choose (layers 0-1 | 2-4: the ratio-2 group's selection and its source's rows cross, the long prompt selects).
     /// </summary>
     [Theory]
     [InlineData("v41-f32/sparse", 2, false)]
     [InlineData("v41/sparse", 2, true)]
+    [InlineData("v41-f32/sparse", 5, false)]
+    [InlineData("v41/sparse", 5, false)]
+    [InlineData("v41/sparse", 5, true)]
     [InlineData("v41/steps-uneven", 2, true)]
     [InlineData("v41-f32/decode", 5, false)]
     [InlineData("v41/decode", 5, true)]
@@ -216,15 +221,126 @@ public sealed class DeepSeek41RuntimeGoldensTests(ITestOutputHelper output) : ID
         output.WriteLine($"{caseName}{(yoco ? "@yoco" : "")}: {stages} stages, {one.Outputs.Count} outputs bit-equal to one device");
     }
 
-    /// <summary>The candidate filter's mask does not cross a stage boundary yet: a step whose later index layer, on another stage
-    /// than the candidate source, needs it is refused (never run without the filter).</summary>
-    [Fact]
-    public void TheCandidateFilterAcrossStagesIsRefused()
+    /// <summary>A long decode: a 200-token prompt, then 600 one-token steps (the KV sources' compressors write a row every step or
+    /// two, and the steps cross compressed-row buckets that trace them again).</summary>
+    private static DeepSeekGoldens.Result LongDecode(ModelBase model)
     {
-        var spec = DeepSeek4RuntimeGoldensTests.Spec("v41/sparse");
-        var e = Assert.ThrowsAny<NotSupportedException>(() => RunRuntime(spec.Fixture, BackendType.Cpu, _dir, spec.Script, yoco: false, layerSplit: 5));
-        Assert.Contains("candidate filter", e.Message);
-        output.WriteLine(e.Message);
+        int[] t = DeepSeekGoldens.Tokens(200 + 600, 0x68E31DA4u);
+        model.ResetKVCache();
+        var outputs = new List<float[]> { (float[])model.Forward(t[..200]).Clone() };
+        for (int p = 200; p < t.Length; p++) outputs.Add((float[])model.Forward(new[] { t[p] }).Clone());
+        return new DeepSeekGoldens.Result(outputs);
+    }
+
+    private void AssertSameOutputs(DeepSeekGoldens.Result want, DeepSeekGoldens.Result got, string label)
+    {
+        int first = -1;
+        for (int i = 0; i < want.Outputs.Count && first < 0; i++)
+            if (MuseGlimmerGoldens.Sha(want.Outputs[i]) != MuseGlimmerGoldens.Sha(got.Outputs[i])) first = i;
+        Assert.True(first < 0, $"{label}: output {first} (decode step {first - 1}) differs by " +
+            $"{(first < 0 ? 0 : MuseGlimmerGoldens.Distance(want.Outputs[first], got.Outputs[first]).RelL2):E3}; the last by " +
+            $"{MuseGlimmerGoldens.Distance(want.Outputs[^1], got.Outputs[^1]).RelL2:E3}");
+    }
+
+    /// <summary>
+    /// A long decode over whole-layer stages answers as one device, bit for bit, on the managed CPU, its stage boundaries crossed
+    /// on the (simulated) devices: every decode step's new compressed rows and indexer keys of a KV source reach the later
+    /// stages' mirrors of its caches at their rows, step after step, advanced and traced again across the buckets.
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(5)]
+    public void ALongDecodeOverStagesMatchesOneDeviceOnTheManagedBackend(int stages)
+    {
+        var one = RunRuntime("v41", BackendType.Cpu, _dir, LongDecode, yoco: false).Result;
+        string census = "";
+        DeepSeekGoldens.Result staged;
+        DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = true;
+        try
+        {
+            staged = RunRuntime("v41", BackendType.Cpu, _dir, LongDecode, yoco: false, layerSplit: stages,
+                inspect: m => census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}").Result;
+        }
+        finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = null; }
+        AssertSameOutputs(one, staged, $"{stages} stages against one device");
+        output.WriteLine($"{stages} stages: {one.Outputs.Count} outputs bit-equal to one device ({census})");
+    }
+
+    /// <summary>
+    /// A KV source's rows passed on through a middle stage (the seven-layer span fixture over four stages: the ratio-1 source,
+    /// layer 2, shares its stage with the ratio-2 layer 1 and is read on the two stages after it): over a long decode the writer's
+    /// stage is traced again at its ratio-2 buckets while the middle stage (ratio 1 only) advances, and the last stage's mirror
+    /// rows must follow the run, not the writer's earlier trace. Bit-equal to one device on the managed CPU, the stage extra on
+    /// its (simulated) devices (V4.1 1017 over four ggml_cuda stages drifted from decode step ~256 on: KV source 20's rows).
+    /// </summary>
+    [Fact]
+    public void KvSourceRowsPassedOnThroughAMiddleStageFollowTheRunOnTheManagedBackend()
+    {
+        var one = RunRuntime("v41-span", BackendType.Cpu, _dir, LongDecode, yoco: false).Result;
+        string layout = "", census = "";
+        DeepSeekGoldens.Result staged;
+        DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = true;
+        // Stages 0 | 1-2 | 3-4 | 5-6: the only cuts this flow allows.
+        ModelBase.StageCutsForTests.Value = l => l is 1 or 3 or 5;
+        try
+        {
+            staged = RunRuntime("v41-span", BackendType.Cpu, _dir, LongDecode, yoco: false, layerSplit: 4, inspect: m =>
+            {
+                layout = string.Join(",", Enumerable.Range(0, m.Config.NumLayers).Select(l => m.Mesh.StageOf(l)));
+                census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}";
+            }).Result;
+        }
+        finally
+        {
+            DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = null;
+            ModelBase.StageCutsForTests.Value = null;
+        }
+        output.WriteLine($"stage of each layer: {layout}; {census}");
+        // The shape the check needs: the source (layer 2) on the stage of a ratio-2 layer (1), its readers 3..6 on two later stages.
+        var stageOf = layout.Split(',').Select(int.Parse).ToArray();
+        Assert.True(stageOf[1] == stageOf[2] && stageOf[3] > stageOf[2] && stageOf[6] > stageOf[3],
+            $"the planner's split ({layout}) does not pass layer 2's rows through a middle stage");
+        AssertSameOutputs(one, staged, "4 stages (layer 2's rows passed on) against one device");
+        output.WriteLine($"4 stages: {one.Outputs.Count} outputs bit-equal to one device");
+    }
+
+    /// <summary>
+    /// The span fixture's pass-on over four ggml_cuda stages: the stage extra handed on the devices (forced on here) is the host's
+    /// hand-off, bit for bit, over the long decode.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 4)]
+    [InlineData(4)]
+    public void KvSourceRowsPassedOnThroughAMiddleStageFollowTheRunOnGgmlCuda(int stages)
+    {
+        Assert.Equal(4, stages);
+        ModelBase.StageCutsForTests.Value = l => l is 1 or 3 or 5;
+        string census = "", layout = "";
+        long deviceHandOffs = 0, advances = 0;
+        try
+        {
+            var host = RunRuntime("v41-span", BackendType.GgmlCuda, _dir, LongDecode, yoco: false, layerSplit: 4,
+                prepare: m => m.StageHandOffOnHostForTests = true).Result;
+            DeepSeekGoldens.Result device;
+            DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = true;
+            try
+            {
+                device = RunRuntime("v41-span", BackendType.GgmlCuda, _dir, LongDecode, yoco: false, layerSplit: 4, inspect: m =>
+                {
+                    layout = string.Join(",", Enumerable.Range(0, m.Config.NumLayers).Select(l => m.Mesh.StageOf(l)));
+                    deviceHandOffs = m.Census.DeviceHandOffs;
+                    advances = m.DecodeAdvances;
+                    census = $"device hand-offs {m.Census.DeviceHandOffs}, host {m.Census.HostHandOffs}, advances {m.DecodeAdvances}";
+                }).Result;
+            }
+            finally { DeepSeek41RuntimeModel.StageExtraOnDeviceForTests.Value = null; }
+            output.WriteLine($"stage of each layer: {layout}; {census}");
+            // The shape and the path the check needs: layer 2's rows passed through stage 2 on the devices, decode steps advanced.
+            Assert.Equal("0,1,1,2,2,3,3", layout);
+            Assert.True(deviceHandOffs > 0 && advances > 0, $"the device run handed nothing on its devices or advanced no step ({census})");
+            AssertSameOutputs(host, device, "4 ggml_cuda stages, the extra on the devices against through the host");
+            output.WriteLine($"4 ggml_cuda stages: {host.Outputs.Count} outputs bit-equal");
+        }
+        finally { ModelBase.StageCutsForTests.Value = null; }
     }
 
     // ---------------------------------------------------------------- rewinds, YOCO, Engram placement

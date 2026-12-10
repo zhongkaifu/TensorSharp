@@ -465,6 +465,108 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(2, 32, 1)]
     public void QuantRound_Cuda(int mode, int width, int rows) => OnCuda(ex => CheckQuantRound(ex, "cuda", mode, width, rows), device: true);
 
+    // ------------------------------------------------------------------ exact-rows products
+
+    /// <summary>The weight's value as its format holds it (F32; F16 and BF16 rounded to nearest even).</summary>
+    private static float AsFormat(float v, int format) => format switch
+    {
+        GraphFormat.F16 => (float)(System.Half)v,
+        GraphFormat.BF16 => BitConverter.Int32BitsToSingle((int)((uint)(BitConverter.SingleToInt32Bits(v) + 0x7FFF + ((BitConverter.SingleToInt32Bits(v) >> 16) & 1)) & 0xFFFF0000u)),
+        _ => v,
+    };
+
+    private static Array FormatBytes(float[] v, int format) => format switch
+    {
+        GraphFormat.F16 => v.Select(f => BitConverter.HalfToUInt16Bits((System.Half)f)).ToArray(),
+        GraphFormat.BF16 => v.Select(f => (ushort)(BitConverter.SingleToUInt32Bits(f) >> 16)).ToArray(),
+        _ => v,
+    };
+
+    /// <summary>TSG_GRAPH_ROWS_PRODUCT's order (ggml_ops_dsv4_fused.h): parts of 2,048 inputs; in a part lane l of 32 sums its
+    /// pairs k = 2l, 2l + 1, 2l + 64, ... with a fused multiply-add, the lanes by halving (16, 8, 4, 2, 1); the parts in order.</summary>
+    private static float RowsProductReference(float[] w, int k, int o, float[] x, int c)
+    {
+        const int part = 2048;
+        float total = 0;
+        var lane = new float[32];
+        for (int p = 0, parts = (k + part - 1) / part; p < parts; p++)
+        {
+            int begin = p * part, end = Math.Min(k, begin + part);
+            for (int l = 0; l < 32; l++)
+            {
+                float acc = 0;
+                for (int i = begin + 2 * l; i < end; i += 64)
+                {
+                    acc = MathF.FusedMultiplyAdd(w[(long)o * k + i], x[(long)c * k + i], acc);
+                    if (i + 1 < end) acc = MathF.FusedMultiplyAdd(w[(long)o * k + i + 1], x[(long)c * k + i + 1], acc);
+                }
+                lane[l] = acc;
+            }
+            for (int shift = 16; shift > 0; shift /= 2)
+                for (int l = 0; l < shift; l++) lane[l] += lane[l + shift];
+            total = p == 0 ? lane[0] : total + lane[0];
+        }
+        return total;
+    }
+
+    public static IEnumerable<object[]> RowsCases()
+    {
+        yield return new object[] { GraphFormat.F32, 5120, 384, 37 };    // V4.1's router (three parts)
+        yield return new object[] { GraphFormat.F32, 20480, 24, 9 };     // V4.1's hyper-connection mixes (ten parts)
+        yield return new object[] { GraphFormat.F32, 16384, 24, 33 };    // V4's
+        yield return new object[] { GraphFormat.BF16, 5120, 512, 17 };   // the 1017's compressors
+        yield return new object[] { GraphFormat.BF16, 1280, 4096, 5 };   // its indexer queries
+        yield return new object[] { GraphFormat.F16, 130, 7, 4 };        // a part shorter than a lane's pair stride, odd sizes
+        yield return new object[] { GraphFormat.F32, 4097, 3, 2 };       // a last part of one input
+    }
+
+    /// <summary>
+    /// <see cref="GraphProductPrecision.ExactRows"/>: a float weight's product over F32 columns where each column's value does not
+    /// depend on the columns beside it. On every GGML backend column j of a product of C columns is the product of column j alone,
+    /// bit for bit; on ggml_cuda (TensorSharp's kernel) every value is the fixed order's (<see cref="RowsProductReference"/>), at
+    /// widths that take each of its launches (1, 2-4, 5-16 and more columns).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(RowsCases))]
+    public void ExactRowsProduct_ColumnsAreThemselvesAtEveryWidth(int format, int k, int n, int columns)
+    {
+        IGraphExecutor ggml = Ggml();
+        var rng = new Random(k + 7 * n + 31 * columns + format);
+        float[] w = Normal(rng, (long)k * n, 0.05).Select(v => AsFormat(v, format)).ToArray();
+        float[] x = Normal(rng, (long)k * columns, 1);
+        float[] Product(int[] which)
+        {
+            var g = new GraphProgramBuilder(record: true);
+            int wi = g.Leaf(GraphLeafRole.Input, format, new long[] { k, n }, IntPtr.Zero, (long)k * n * (format == GraphFormat.F32 ? 4 : 2));
+            int xi = Input(g, GraphFormat.F32, k, which.Length);
+            g.Output(g.Op(GraphOp.MulMat, stackalloc[] { wi, xi }, stackalloc long[] { GraphProductPrecision.ExactRows }), (long)n * which.Length);
+            var cols = new float[(long)k * which.Length];
+            for (int j = 0; j < which.Length; j++) Array.Copy(x, (long)which[j] * k, cols, (long)j * k, k);
+            return Run(ggml, g, (wi, FormatBytes(w, format)), (xi, cols))[0];
+        }
+        int[] all = Enumerable.Range(0, columns).ToArray();
+        float[] together = Product(all);
+        bool cuda = TestGates.PinnedGgmlBackendType == GgmlBackendType.Cuda;
+        int checkedColumns = 0;
+        foreach (int j in all.Where(j => j == 0 || j == columns - 1 || j % 5 == 2))
+        {
+            float[] alone = Product(new[] { j });
+            for (int o = 0; o < n; o++)
+                Assert.True(BitConverter.SingleToInt32Bits(alone[o]) == BitConverter.SingleToInt32Bits(together[(long)j * n + o]),
+                    $"{GgmlName} [{k}, {n}] x {columns} columns ({format}): output {o} of column {j} is {together[(long)j * n + o]:R} beside the other columns, {alone[o]:R} alone");
+            checkedColumns++;
+        }
+        if (cuda)
+            for (int j = 0; j < columns; j++)
+                for (int o = 0; o < n; o += Math.Max(1, n / 64))
+                {
+                    float want = RowsProductReference(w, k, o, x, j);
+                    Assert.True(BitConverter.SingleToInt32Bits(want) == BitConverter.SingleToInt32Bits(together[(long)j * n + o]),
+                        $"{GgmlName} [{k}, {n}] x {columns} ({format}): output {o} of column {j} is {together[(long)j * n + o]:R}, the fixed order's {want:R}");
+                }
+        output.WriteLine($"{GgmlName} exact-rows [{k}, {n}] ({format}) x {columns}: {checkedColumns} columns equal alone{(cuda ? ", every value the fixed order's" : "")}");
+    }
+
     // ------------------------------------------------------------------ BF16 rounding (Cast to BF16 and back)
 
     /// <summary>Values that cross BF16 rounding's edges: ties to even (the lowest kept bit 0 and 1), just past a tie, the
@@ -708,6 +810,7 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
                 yield return new object[] { ex, 384, 6, 4, ties };     // a V4.1 router
                 yield return new object[] { ex, 4100, 2048, 2, ties }; // the indexer's 2,048 picks
                 yield return new object[] { ex, 2049, 512, 3, ties };  // candidate blocks
+                yield return new object[] { ex, 5000, 512, 9, ties };  // a prompt chunk's selection rows (wide, several)
             }
     }
 
@@ -726,7 +829,9 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [Theory]
     [MemberData(nameof(TopKCases))]
     public void TopK_IsTheStableOrdersHead(string executor, int cols, int k, int rows, bool ties)
-        => CheckTopK(ByName(executor), executor == "ggml" ? GgmlName : executor, cols, k, rows, ties, exactTies: executor != "ggml");
+        => CheckTopK(ByName(executor), executor == "ggml" ? GgmlName : executor, cols, k, rows, ties,
+            // ggml_cuda's wide rows, more than one, take TensorSharp's top-k (TSG_GRAPH_TOP_K): the stable order, id for id.
+            exactTies: executor != "ggml" || (TestGates.PinnedGgmlBackendType == GgmlBackendType.Cuda && cols > 1024 && rows > 1));
 
     [MlxTheory]
     [InlineData(384, 6, 4, true)]
@@ -738,6 +843,125 @@ public sealed class GraphDeepSeekOpsConformanceTests(ITestOutputHelper output)
     [InlineData(4100, 2048, 2, true)]
     [InlineData(2049, 512, 3, true)]
     public void TopK_Cuda(int cols, int k, int rows, bool ties) => CheckTopK(Cuda(), "cuda", cols, k, rows, ties, exactTies: true);
+
+    // ------------------------------------------------------------------ ggml_cuda's wide top-k (TSG_GRAPH_TOP_K) against ggml's argsort
+
+    public static IEnumerable<object[]> WideTopKCases()
+    {
+        yield return new object[] { "distinct", 5000, 512, 9 };
+        yield return new object[] { "ties", 5000, 512, 9 };            // a few levels: exact ties at the k-th value
+        yield return new object[] { "nan-inf", 3000, 256, 5 };         // NaN, +inf and -inf entries; a row all -inf
+        yield return new object[] { "k-equals-columns", 1500, 1500, 3 };
+        yield return new object[] { "k-one", 2000, 1, 4 };
+    }
+
+    /// <summary>
+    /// DeepSeek V4.1's routing chain closing a ggml_cuda program that asks for the backend's fusions (GraphProgram.BackendFusions):
+    /// sqrt-softplus scores, the selection bias, the top 6 of 384, the picked scores normalized and scaled, in llama.cpp's node
+    /// order (the order the family's route-weights effect gives) and nothing after it. ggml-cuda's top-k MoE fusion keeps the
+    /// chain's inputs until the node after the chain, here past the graph's end: a V4.1 32K prompt on ggml_cuda failed there
+    /// ("a dependency on a node outside the graph"). The program runs, and its weights are the routing's (double reference), on
+    /// every GGML backend.
+    /// </summary>
+    [Fact]
+    public void RoutingChainClosingABackendFusionsProgramRuns()
+    {
+        const int experts = 384, k = 6, rows = 37;
+        const float scale = 2.5f;
+        IGraphExecutor ggml = Ggml();
+        var rng = new Random(384);
+        float[] logits = Normal(rng, (long)experts * rows, 2), bias = Normal(rng, experts, 0.05);
+        var g = new GraphProgramBuilder(record: true);
+        g.MarkBackendFusions();
+        int li = Input(g, GraphFormat.F32, experts, rows), bi = Input(g, GraphFormat.F32, experts);
+        int probs = g.Op(GraphOp.Sqrt, stackalloc[] { g.Op(GraphOp.Softplus, stackalloc[] { li }) });
+        int selected = g.Op(GraphOp.TopK, stackalloc[] { g.Op(GraphOp.Add, stackalloc[] { probs, bi }) }, stackalloc long[] { k });
+        int weights = g.Op(GraphOp.GetRows, stackalloc[] { g.Op(GraphOp.Reshape, stackalloc[] { probs }, stackalloc long[] { 1, experts, rows }), selected });
+        int picked = g.Op(GraphOp.Reshape, stackalloc[] { weights }, stackalloc long[] { k, rows });
+        int sum = g.Op(GraphOp.Clamp, stackalloc[] { g.Op(GraphOp.SumRows, stackalloc[] { picked }) }, default,
+            stackalloc[] { 6.103515625e-5f, float.PositiveInfinity });
+        weights = g.Op(GraphOp.Scale, stackalloc[] { g.Op(GraphOp.Reshape, stackalloc[] { g.Op(GraphOp.Div, stackalloc[] { picked, sum }) },
+            stackalloc long[] { 1, k, rows }) }, default, stackalloc[] { scale });
+        g.Output(weights, (long)k * rows);
+        float[] got = Run(ggml, g, (li, logits), (bi, bias))[0];
+        double worst = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            var p = new double[experts];
+            for (int e = 0; e < experts; e++)
+            {
+                double x = logits[(long)r * experts + e];
+                p[e] = Math.Sqrt(x > 20 ? x : Math.Log(1 + Math.Exp(x)));
+            }
+            int[] picks = Enumerable.Range(0, experts).OrderByDescending(e => p[e] + bias[e]).Take(k).ToArray();
+            double total = Math.Max(picks.Sum(e => p[e]), 6.103515625e-5);
+            for (int j = 0; j < k; j++)
+                worst = Math.Max(worst, Math.Abs(got[(long)r * k + j] - scale * p[picks[j]] / total) / (scale * p[picks[j]] / total));
+        }
+        output.WriteLine($"{GgmlName} routing chain closing a backend-fusions program: worst relative error {worst:E2}");
+        Assert.True(worst < 1e-5, $"{GgmlName}: the routing chain's weights are off the reference by {worst:E2}");
+    }
+
+    /// <summary>
+    /// ggml_cuda's TopK over wide rows (more than 1,024 columns, more than one row: TensorSharp's TSG_GRAPH_TOP_K) against
+    /// ggml's own argsort of the same rows (CUB's segmented sort there): the same columns, in the same order, wherever the
+    /// values decide it (NaN first and -inf last as ggml's float keys order them, k up to every column, one pick); at exact
+    /// ties the same values, the kernel taking the lower column first (stable), and how often ggml's sort did too is printed.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [MemberData(nameof(WideTopKCases))]
+    public void WideTopKOnGgmlCudaIsGgmlsArgsortHead(string mode, int cols, int k, int rows)
+    {
+        IGraphExecutor ggml = Ggml();
+        var rng = new Random(cols + 13 * k + rows);
+        var x = new float[(long)cols * rows];
+        for (long i = 0; i < x.Length; i++)
+            x[i] = mode == "ties" ? rng.Next(0, 40) * 0.25f : (float)(rng.NextDouble() * 8 - 4);
+        if (mode == "nan-inf")
+        {
+            for (int r = 0; r < rows - 1; r++)
+            {
+                x[(long)r * cols + rng.Next(cols)] = float.NaN;
+                x[(long)r * cols + rng.Next(cols)] = float.PositiveInfinity;
+                for (int j = 0; j < cols / 3; j++) x[(long)r * cols + rng.Next(cols)] = float.NegativeInfinity;
+            }
+            for (int c = 0; c < cols; c++) x[(long)(rows - 1) * cols + c] = float.NegativeInfinity;
+        }
+        float[] Program(bool topK)
+        {
+            var g = new GraphProgramBuilder(record: true);
+            int xi = Input(g, GraphFormat.F32, cols, rows);
+            int node = topK ? g.Op(GraphOp.TopK, stackalloc[] { xi }, stackalloc long[] { k })
+                            : g.Op(GraphOp.Argsort, stackalloc[] { xi }, stackalloc long[] { 1 });
+            g.Output(g.Op(GraphOp.Cont, stackalloc[] { node }), (long)(topK ? k : cols) * rows);
+            return Run(ggml, g, (xi, x))[0];
+        }
+        float[] picks = Program(topK: true), sorted = Program(topK: false);
+        int tieRows = 0, tieRowsAsGgml = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            int[] mine = Enumerable.Range(0, k).Select(i => (int)picks[(long)r * k + i]).ToArray();
+            int[] theirs = Enumerable.Range(0, k).Select(i => (int)sorted[(long)r * cols + i]).ToArray();
+            Assert.Equal(k, mine.Distinct().Count());
+            float[] mv = mine.Select(c => x[(long)r * cols + c]).ToArray(), tv = theirs.Select(c => x[(long)r * cols + c]).ToArray();
+            Assert.True(mv.Zip(tv).All(p => BitConverter.SingleToInt32Bits(p.First) == BitConverter.SingleToInt32Bits(p.Second)),
+                $"{GgmlName} {mode} row {r}: the picked values are not ggml's argsort head's");
+            var row = Enumerable.Range(0, cols).Select(c => x[(long)r * cols + c]).ToArray();
+            bool tied = row.GroupBy(v => BitConverter.SingleToInt32Bits(v)).Any(gr => gr.Count() > 1);
+            if (!tied) Assert.True(mine.SequenceEqual(theirs), $"{GgmlName} {mode} row {r}: other columns than ggml's argsort head");
+            else
+            {
+                tieRows++;
+                if (mine.SequenceEqual(theirs)) tieRowsAsGgml++;
+                // The kernel's ties: the lower column first.
+                for (int i = 1; i < k; i++)
+                    if (BitConverter.SingleToInt32Bits(mv[i]) == BitConverter.SingleToInt32Bits(mv[i - 1]))
+                        Assert.True(mine[i] > mine[i - 1], $"{GgmlName} {mode} row {r}: equal values not in column order at pick {i}");
+            }
+        }
+        output.WriteLine($"{GgmlName} wide TopK {mode} [{cols}, {rows}] k {k}: values = ggml argsort head; {rows - tieRows} rows without ties id " +
+            $"for id; {tieRowsAsGgml} of {tieRows} rows with ties in ggml's own order");
+    }
 
     // ------------------------------------------------------------------ inverse RoPE
 

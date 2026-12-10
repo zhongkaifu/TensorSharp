@@ -138,12 +138,15 @@ namespace TensorSharp.Models
         {
             int rows = step.Rows, columns = (int)_engram.HashColumns, dim = (int)_engram.HeadDim;
             int[] ids = EngramRows(step, layer, e);
+            // An advanced decode step hashes its new tokens (writing them into the history, as a trace would) and gathers again.
             if (!_engramOnHost)
             {
-                int got = step.Op(GraphOp.GetRows, step.Weight(_engramWeights[e].Table), step.InputI32(ids, ids.Length));   // [dim, cols·rows]
+                int idsInput = Follow(step, TracedThenRun(ids, () => EngramRows(step, layer, e)));
+                int got = step.Op(GraphOp.GetRows, step.Weight(_engramWeights[e].Table), idsInput);   // [dim, cols·rows]
                 return step.Reshape(got, (long)columns * dim, rows);
             }
-            return step.InputF32(ReadEngramRows(e, ids), (long)columns * dim, rows);
+            return FollowF32(step, TracedThenRun(ReadEngramRows(e, ids), () => ReadEngramRows(e, EngramRows(step, layer, e))),
+                (long)columns * dim, rows);
         }
 
         /// <summary>The table rows of every row of the step for Engram layer <paramref name="e"/> (row-major, columns fastest),

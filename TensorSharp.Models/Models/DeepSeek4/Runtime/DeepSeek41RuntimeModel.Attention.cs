@@ -90,12 +90,22 @@ namespace TensorSharp.Models
         private readonly Dictionary<(int Layer, int Sequence), int> _selections = new();
         private readonly Dictionary<int, int> _candidates = new();
 
+        /// <summary>This step's selections' picks [top-k, count] (I32) by (index source, sequence).</summary>
+        private readonly Dictionary<(int Layer, int Sequence), int> _picks = new();
+
+        /// <summary>The candidate source's pooled block scores [blocks, count] by sequence, for the later stages of a layer split
+        /// whose index layers it masks (handed on with the stage extra, DeepSeek41RuntimeModel.Stages.cs).</summary>
+        private readonly Dictionary<int, (int Pooled, int Blocks)> _pooled = new();
+
         private protected override void OnNewStep(GraphStep step)
         {
             _selections.Clear();
             _candidates.Clear();
+            _pooled.Clear();
+            _picks.Clear();
             _writes.Clear();
             _receivedRows = null;
+            _receivedDevice = null;
             _carriedQueries = _carriedWeights = _lastLayer = -1;
         }
 
@@ -106,6 +116,8 @@ namespace TensorSharp.Models
             NodesOf(step, -1);
             _selections.Clear();
             _candidates.Clear();
+            _pooled.Clear();
+            _picks.Clear();
         }
 
         // ---------------------------------------------------------------- compressors
@@ -125,7 +137,7 @@ namespace TensorSharp.Models
                 WriteCompressed(step, layer, latent, step.Rows, step.Positions, s =>
                 {
                     var rows = new int[step.Counts[s]];
-                    for (int i = 0; i < rows.Length; i++) rows[i] = step.Starts[s] + i;
+                    for (int i = 0; i < rows.Length; i++) rows[i] = step.Starts[s] + i;   // the step's current positions
                     return (step.First[s], rows);
                 });
                 return;
@@ -138,10 +150,10 @@ namespace TensorSharp.Models
                     out CompressorBlocks blocks);
                 if (pooled >= 0)
                 {
-                    int n = blocks.WriteRows.Length;
+                    int n = blocks.Blocks;
                     int sequence = s;
-                    WriteCompressed(step, layer, step.RmsNorm(pooled, norm), n, step.InputI32(blocks.Positions, n),
-                        _ => (0, blocks.WriteRows), only: sequence);
+                    Func<int[]> rowsNow = blocks.RowsOf;
+                    WriteCompressed(step, layer, step.RmsNorm(pooled, norm), n, blocks.Positions, _ => (0, rowsNow()), only: sequence);
                 }
                 PersistCompressorRing(step, blocks);
             }
@@ -150,8 +162,8 @@ namespace TensorSharp.Models
         /// <summary>
         /// The normed latents [head, n] of a source's blocks (their rotary positions <paramref name="positions"/>, I32 [n]) into
         /// its caches: the indexer key (<c>indexer.attn_k</c>, its norm, the rotary, MXFP4) and the compressed key (the rotary,
-        /// NVFP4). <paramref name="rowsOf"/> gives sequence s's first block and cache rows (<paramref name="only"/>: one sequence's
-        /// blocks, the first at 0).
+        /// NVFP4). <paramref name="rowsOf"/> gives sequence s's first block and cache rows at the step's current positions (an
+        /// advanced step asks again; <paramref name="only"/>: one sequence's blocks, the first at 0).
         /// </summary>
         private void WriteCompressed(GraphStep step, int layer, int latent, int n, int positions, Func<int, (int First, int[] Rows)> rowsOf,
             int only = -1)
@@ -175,8 +187,10 @@ namespace TensorSharp.Models
                 int ikRows = whole ? step.Reshape(ik, id, n, 1) : step.Reshape(step.View2(ik, id, rows.Length, id * f, first * id * f), id, rows.Length, 1);
                 int ckRows = whole ? step.Reshape(ck, head, n, 1) : step.Reshape(step.View2(ck, head, rows.Length, head * f, first * head * f), head, rows.Length, 1);
                 Tensor lid = ExtraCacheOf(slot.K, layer, 1, step.RankIndex), comp = ExtraCacheOf(slot.K, layer, 0, step.RankIndex);
-                if (Staged) NoteSourceWrite(layer, s, rows, step.Reshape(ckRows, head, rows.Length), step.Reshape(ikRows, id, rows.Length));
-                int writeRows = step.InputRows(rows);
+                int sequence = s;
+                Func<int[]> rowsNow = () => rowsOf(sequence).Rows;
+                if (Staged) NoteSourceWrite(layer, s, rows, rowsNow, step.Reshape(ckRows, head, rows.Length), step.Reshape(ikRows, id, rows.Length));
+                int writeRows = FollowRows(step, rowsNow);
                 step.Effect(step.Op(GraphOp.SetRows, step.State(lid, kvType, id, lid.Sizes[1], 1), ikRows, writeRows));
                 step.Effect(step.Op(GraphOp.SetRows, step.State(comp, kvType, head, comp.Sizes[1], 1), ckRows, writeRows));
             }
@@ -234,13 +248,30 @@ namespace TensorSharp.Models
             {
                 Tensor compressed = ExtraCacheOf(slot.K, CacheLayerOf(layer), 0, step.RankIndex);
                 int compressedRows = (int)compressed.Sizes[1];
-                int padded = Math.Min(compressedRows, (visible + CompressedRowAlignment - 1) / CompressedRowAlignment * CompressedRowAlignment);
+                int padded = PaddedCompressedRows(compressedRows, end, ratio);
                 long rowBytes = RowBytes(kvType, _headDim);
                 int cache = step.State(compressed, kvType, _headDim, compressedRows, 1);
                 int rowsView = step.View3(cache, _headDim, padded, 1, rowBytes, rowBytes * padded, 0);
-                int selected = Selection(step, layer, s, SharedCompressedMask(step, s, ratio, padded), padded, visible);
-                keysAll = step.Op(GraphOp.Concat, stackalloc[] { keysAll, rowsView }, stackalloc long[] { 1 });
-                maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll, selected }, stackalloc long[] { 0 });
+                int visibleMask = SharedCompressedMask(step, s, ratio, padded, compressedRows);
+                int selected = Selection(step, layer, s, visibleMask, padded, visible);
+                if (GathersDecodeKeys(step, s) && _picks.TryGetValue((_indexSource[layer], s), out int picks))
+                {
+                    // A decode row past top-k: the selection's rows gathered after the raw cells (the legacy's KGATHER), each with
+                    // its visibility, instead of every compressed row under the selection's mask.
+                    int topK = Math.Min(padded, _indexerTopK);
+                    int ids = step.Reshape(picks, topK);
+                    int rows = step.Op(GraphOp.Cast, stackalloc[] { step.Op(GraphOp.GetRows, step.View2(cache, _headDim, padded, rowBytes, 0), ids) },
+                        stackalloc long[] { kvType });                                                         // [head, top-k]
+                    int seen = step.Op(GraphOp.GetRows, step.Reshape(visibleMask, 1, padded), ids);                // [1, top-k]
+                    keysAll = step.Op(GraphOp.Concat, stackalloc[] { keysAll, step.Reshape(rows, _headDim, topK, 1) }, stackalloc long[] { 1 });
+                    maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll,
+                        step.Op(GraphOp.Cast, stackalloc[] { step.Reshape(seen, topK, 1) }, stackalloc long[] { GraphFormat.F16 }) }, stackalloc long[] { 0 });
+                }
+                else
+                {
+                    keysAll = step.Op(GraphOp.Concat, stackalloc[] { keysAll, rowsView }, stackalloc long[] { 1 });
+                    maskAll = step.Op(GraphOp.Concat, stackalloc[] { maskAll, selected }, stackalloc long[] { 0 });
+                }
             }
             bool promptChunk = step.PromptChunks && count > SmallChunkRows;
             // Exact F32 as the legacy's (its owned attention on CUDA, precise_matmul elsewhere): the rows it writes are quantized.
@@ -286,18 +317,26 @@ namespace TensorSharp.Models
             int kvType = KvCacheGraphType;
             long rowBytes = RowBytes(kvType, _indexerDim);
             int cache = step.State(indexerCache, kvType, _indexerDim, indexerCache.Sizes[1], 1);
-            int keys = step.Op(GraphOp.Cast, stackalloc[] { step.View3(cache, _indexerDim, 1, padded, rowBytes, rowBytes, 0) },
-                stackalloc long[] { GraphFormat.F32 });                                                    // [d, 1, padded]
-            // An index layer after the candidate source scores only the candidate blocks' rows (others -inf).
-            int indexerMask = ix > _candidateSource && _candidates.TryGetValue(s, out int candidate) ? candidate : visibleMask;
-            if (_candidateSource >= 0 && ix > _candidateSource && indexerMask == visibleMask && visible > (long)_candidateTopK * _candidateBlock)
-                throw new NotSupportedException($"{Family} layer {layer}: the candidate filter of layer {_candidateSource} (another stage of the " +
-                    $"layer split) masks this selection past {(long)_candidateTopK * _candidateBlock} compressed rows, and its mask does not cross " +
-                    "stages yet: run this context on fewer stages.");
+            int keyRows = step.View3(cache, _indexerDim, 1, padded, rowBytes, rowBytes, 0);                 // [d, 1, padded]
+            // ggml_cuda: an F16 cache's keys as they are, for ggml-cuda's tensor-core lightning indexer (the legacy's kernel; F32
+            // keys take its vector kernel, 5x the time over a prompt); elsewhere the keys widened to F32 (the frozen lanes').
+            int keys = _backend == BackendType.GgmlCuda && kvType == GraphFormat.F16
+                ? keyRows
+                : step.Op(GraphOp.Cast, stackalloc[] { keyRows }, stackalloc long[] { GraphFormat.F32 });
+            // An index layer after the candidate source scores only the candidate blocks' rows (others -inf): the source's mask, or on
+            // a later stage of a layer split the mask of the pooled block scores the source's stage handed on (the same mask).
+            int indexerMask = visibleMask;
+            if (_candidateSource >= 0 && ix > _candidateSource && visible > (long)_candidateTopK * _candidateBlock)
+            {
+                if (!_candidates.TryGetValue(s, out int candidate))
+                    _candidates[s] = candidate = CarriedCandidateMask(step, layer, s, visibleMask, padded);
+                indexerMask = candidate;
+            }
             int score = step.Op(GraphOp.LightningIndexer, stackalloc[] { queries, keys, weights, indexerMask });   // [padded, count]
             if (layer == _candidateSource && visible > (long)_candidateTopK * _candidateBlock)
                 _candidates[s] = CandidateMask(step, s, score, visibleMask, padded);
             int picks = RowPicks(step, score, Math.Min(padded, _indexerTopK));
+            _picks[(ix, s)] = picks;
             // The legacy's build_top_k_mask: every pick keeps the visibility mask's value (a candidate-pruned visible row a pick
             // still reaches is attended, as the legacy's).
             return _selections[(ix, s)] = step.Op(GraphOp.TopKMask, stackalloc[] { visibleMask, picks }, stackalloc long[] { 0, 0, 0 });
@@ -311,16 +350,30 @@ namespace TensorSharp.Models
         /// </summary>
         private int CandidateMask(GraphStep step, int s, int score, int visibleMask, int padded)
         {
-            int count = step.Counts[s], start = step.Starts[s], block = _candidateBlock;
+            int count = step.Counts[s], block = _candidateBlock;
             int blocks = (padded + block - 1) / block;
-            var pins = new int[count];
-            for (int i = 0; i < count; i++) pins[i] = start + i;
-            int pooled = step.Op(GraphOp.PoolMax1d, stackalloc[] { score, step.InputI32(pins, count) }, stackalloc long[] { block });   // [blocks, count]
+            int pins = Follow(step, () =>
+            {
+                var at = new int[count];
+                for (int i = 0; i < count; i++) at[i] = step.Starts[s] + i;
+                return at;
+            });
+            int pooled = step.Op(GraphOp.PoolMax1d, stackalloc[] { score, pins }, stackalloc long[] { block });   // [blocks, count]
+            if (Staged && CandidateReadAfter(StageOf(_candidateSource))) _pooled[s] = (pooled, blocks);
+            return CandidateFromPooled(step, pooled, visibleMask, blocks);
+        }
+
+        /// <summary>The candidate mask [padded, count] of pooled block scores <paramref name="pooled"/> [blocks, count]: the best
+        /// <c>candidate_top_k</c> blocks' visible rows.</summary>
+        private int CandidateFromPooled(GraphStep step, int pooled, int visibleMask, int blocks)
+        {
+            int block = _candidateBlock;
             int picks = RowPicks(step, pooled, Math.Min(_candidateTopK, blocks));
             var cells = new int[(long)block * blocks];
             for (int i = 0; i < cells.Length; i++) cells[i] = i;
-            return step.Op(GraphOp.TopKMask, stackalloc[] { visibleMask, picks, pooled, step.InputI32(cells, block, blocks) },
-                stackalloc long[] { 1, 1, 0 });
+            int cellsInput = step.InputI32(cells, block, blocks);
+            Stays(step, cellsInput);   // the padded rows' blocks: another bucket is another graph (the mask's refill refuses)
+            return step.Op(GraphOp.TopKMask, stackalloc[] { visibleMask, picks, pooled, cellsInput }, stackalloc long[] { 1, 1, 0 });
         }
     }
 }

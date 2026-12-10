@@ -4,7 +4,7 @@
        The tree's prebuilt libGgmlOps is copied next to the tool; nothing native is built here. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TensorSharpSkipGgmlNative>true</TensorSharpSkipGgmlNative>

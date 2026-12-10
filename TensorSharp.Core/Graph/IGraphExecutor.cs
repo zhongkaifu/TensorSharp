@@ -404,12 +404,11 @@ namespace TensorSharp.Graph
         bool RunRanked(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, out string error);
     }
 
-    /// <summary>A plan whose outputs can stay on the device: set <see cref="KeepTensors"/> before a run and
-    /// take each output as a tensor after it (no host copy, no wait for the device).</summary>
-    public interface IGraphTensorOutputs
+    /// <summary>A plan that can leave a whole-layer stage's rows on its device for the next stage (<see cref="DeviceOutputs"/>,
+    /// then <see cref="TakeOutput"/> of those, which an <see cref="IGraphStageHandoff"/> hands over). The GGML plans are only
+    /// this: every other output of theirs is read back to the host.</summary>
+    public interface IGraphStageOutputs
     {
-        bool KeepTensors { get; set; }
-
         /// <summary>Output <paramref name="index"/> of the last run (the caller owns it).</summary>
         Tensor TakeOutput(int index);
 
@@ -425,6 +424,13 @@ namespace TensorSharp.Graph
             get => null;
             set { if (value != null) throw new NotSupportedException($"{GetType().Name} reads every output back to the host."); }
         }
+    }
+
+    /// <summary>A plan whose outputs can stay on the device: set <see cref="KeepTensors"/> before a run and
+    /// take each output as a tensor after it (no host copy, no wait for the device).</summary>
+    public interface IGraphTensorOutputs : IGraphStageOutputs
+    {
+        bool KeepTensors { get; set; }
     }
 
     /// <summary>How a stage's rows reached the next stage's device (<see cref="IGraphStageHandoff.HandOff"/>).</summary>
