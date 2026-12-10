@@ -324,10 +324,18 @@ namespace TensorSharp.Models
                         PipelinedWavefronts++;
                         for (int i = 0; i < n; i++)
                         {
-                            int s = first + i;
-                            EnterStage(s);
+                            EnterStage(first + i);
                             CountDeviceRoutes(plans[i], outputs[i]);
                             HandOverDeviceRoutes(plans[i], outputs[i], starts[i], counts[i]);
+                        }
+                        // The hand-offs from the last stage down: a device hand-off orders the next stage's stream after the rows
+                        // it takes, so stage s + 1's hand-off, made after stage s's, would order stage s + 2's next chunk after
+                        // stage s's chunk too (direct CUDA over four A40s, a 512-token prompt in 256-row chunks: the third GPU
+                        // waited 62 ms for the first GPU's second chunk, its own input long ready).
+                        for (int i = n - 1; i >= 0; i--)
+                        {
+                            int s = first + i;
+                            EnterStage(s);
                             if (s == stages - 1) continue;
                             bool extraKept = _handed != null && s < _handed.Length && _handed[s].Extra != null;
                             handedExtra[s] = outputs[i].ExtraAt > 0 && !extraKept ? (float[])plans[i].Outputs[outputs[i].ExtraAt - 1].Clone() : null;
