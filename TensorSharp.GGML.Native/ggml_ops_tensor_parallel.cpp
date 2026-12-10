@@ -100,6 +100,12 @@ namespace tsg
         // It describes the communicator it ran on, so tp_comm_free forgets it.
         std::atomic<int> g_tp_device_ar_usable{-1};
 
+        // The device collective refused an exact chunk once: exact partials take one host pass from then on (one per
+        // exchange, where the chunks had each made the round trip: 13,860 of them in a 512-row V4.1 prompt step on the A40s).
+        // Like the verdict above it describes the communicator it ran on, so tp_comm_free forgets it: a four-rank group's
+        // refusal had routed every later group's exact sums (two ranks whose collective reduces them) through the host.
+        std::atomic<bool> g_exact_device_refused{ false };
+
         // Set a process environment variable so that native getenv() sees it —
         // the backend and NCCL both read their configuration that way.
         void tp_setenv(const char* name, const char* value)
@@ -287,6 +293,7 @@ namespace tsg
         g_tp_comm.allreduce_fn = nullptr;
         g_tp_comm.attempted = false;
         g_tp_device_ar_usable.store(-1, std::memory_order_release);
+        g_exact_device_refused.store(false, std::memory_order_relaxed);
     }
 
     // Whether the backend's collective can actually reduce, verified once by
@@ -674,9 +681,6 @@ namespace tsg
         PinnedStage g_exchange_stage[TSG_MAX_DEVICES + 2];   // one a rank, then the two totals
         unsigned g_exchange_parity = 0;
 
-        // The device collective refused an exact chunk once: exact partials take one host pass from then on (one per
-        // exchange, where the chunks had each made the round trip: 13,860 of them in a 512-row V4.1 prompt step on the A40s).
-        std::atomic<bool> g_exact_device_refused{ false };
 
         float* exchange_stage(int slot, std::size_t bytes)
         {
@@ -952,7 +956,10 @@ namespace tsg
                         // The first chunk refused (nothing reduced yet): the whole partial in one host pass, and so from now on.
                         if (start == 0 && device_compatible)
                         {
-                            g_exact_device_refused.store(true, std::memory_order_relaxed);
+                            if (!g_exact_device_refused.exchange(true, std::memory_order_relaxed))
+                                std::fprintf(stderr, "[TP] the device collective refused an exact F32 chunk (%d ranks, %s): this device "
+                                             "group's exact sums go through the host exchange from now on.\n", rank_count,
+                                             g_last_error.empty() ? "no error" : g_last_error.c_str());
                             if (tp_exchange(nodes, rank_count, first_device, nullptr))
                                 return true;
                         }
