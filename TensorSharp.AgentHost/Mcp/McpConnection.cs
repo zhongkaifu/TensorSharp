@@ -21,8 +21,10 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using TensorSharp.AgentHost.CodeExec;
 
 namespace TensorSharp.AgentHost.Mcp
 {
@@ -177,23 +179,23 @@ namespace TensorSharp.AgentHost.Mcp
     {
         private const int StderrLinesKept = 20;
 
-        private readonly Process _process;
+        private readonly SpawnedProcess _process;
         private readonly StreamWriter _stdin;
         private readonly SemaphoreSlim _writeGate = new(1, 1);
         private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
-        private readonly Queue<string> _stderrTail = new();
+        private readonly ChannelReader<string> _stdoutLines;
+        private readonly Queue<string> _stderrTail;
         private readonly Task _stdoutReader;
-        private readonly Task _stderrReader;
         private volatile bool _closed;
 
-        private McpStdioConnection(string serverName, Process process, ILogger? logger)
+        private McpStdioConnection(string serverName, SpawnedProcess process, ChannelReader<string> stdoutLines,
+            Queue<string> stderrTail, ILogger? logger)
             : base(serverName, logger)
         {
             _process = process;
-            _stdin = process.StandardInput;
-            _stdin.AutoFlush = false;
-            // stderr first: the stdout reader waits on it for the tail when the process ends.
-            _stderrReader = Task.Run(ReadStderrAsync);
+            _stdin = new StreamWriter(process.StandardInput!, new UTF8Encoding(false)) { AutoFlush = false };
+            _stdoutLines = stdoutLines;
+            _stderrTail = stderrTail;
             _stdoutReader = Task.Run(ReadStdoutAsync);
         }
 
@@ -250,44 +252,45 @@ namespace TensorSharp.AgentHost.Mcp
             return result;
         }
 
-        /// <summary>Start the server's process.</summary>
+        /// <summary>
+        /// Start the server's process: through <see cref="SpawnedProcess"/>, like every program the agent host
+        /// starts, so on Unix it is spawned rather than forked from this many-threaded process.
+        /// </summary>
         /// <exception cref="McpException">It could not be started.</exception>
         public static McpStdioConnection Start(McpServerConfig config, ILogger? logger)
         {
-            var start = new ProcessStartInfo
+            var host = new List<KeyValuePair<string, string?>>();
+            foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+                host.Add(new KeyValuePair<string, string?>((string)entry.Key, entry.Value as string));
+
+            // The pipe readers run on SpawnedProcess's own threads: stdout lines queue here for the
+            // dispatcher, stderr keeps its last lines for the message a dead server is reported with.
+            var stdoutLines = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
+            var stderrTail = new Queue<string>();
+            string serverName = config.Name;
+            var request = new SpawnRequest
             {
                 FileName = ResolveCommand(config.Command!, config.Env),
-                UseShellExecute = false,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = new UTF8Encoding(false),
-                StandardErrorEncoding = new UTF8Encoding(false),
-                // No byte-order mark: the first line a server reads must be JSON.
-                StandardInputEncoding = new UTF8Encoding(false),
-                CreateNoWindow = true,
+                Arguments = config.Args.ToArray(),
+                WorkingDirectory = config.Cwd,
+                Environment = ServerEnvironment(host, config),
+                KeepStandardInputOpen = true,
+                OnStdoutLine = line => stdoutLines.Writer.TryWrite(line),
+                OnStdoutClosed = () => stdoutLines.Writer.TryComplete(),
+                OnStderrLine = line =>
+                {
+                    lock (stderrTail)
+                    {
+                        stderrTail.Enqueue(Truncate(line));
+                        while (stderrTail.Count > StderrLinesKept)
+                            stderrTail.Dequeue();
+                    }
+                    logger?.LogDebug("mcp.stderr server={Server} {Line}", serverName, line);
+                },
             };
-            foreach (string arg in config.Args)
-                start.ArgumentList.Add(arg);
-            IDictionary<string, string?> environment = start.Environment;
-            Dictionary<string, string> server = ServerEnvironment(environment, config);
-            environment.Clear();
-            foreach ((string key, string value) in server)
-                environment[key] = value;
-            if (config.Cwd != null)
-                start.WorkingDirectory = config.Cwd;
-
-            Process process;
-            try
-            {
-                process = Process.Start(start)
-                    ?? throw new McpException($"'{config.Command}' did not start.");
-            }
-            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
-            {
-                throw new McpException($"'{config.Command}' could not be started: {ex.Message}", inner: ex);
-            }
-            return new McpStdioConnection(config.Name, process, logger);
+            if (!SpawnedProcess.TryStart(request, out SpawnedProcess? process, out string error) || process == null)
+                throw new McpException($"'{config.Command}' could not be started: {error}");
+            return new McpStdioConnection(serverName, process, stdoutLines.Reader, stderrTail, logger);
         }
 
         /// <summary>
@@ -373,7 +376,7 @@ namespace TensorSharp.AgentHost.Mcp
         {
             try
             {
-                while (await _process.StandardOutput.ReadLineAsync().ConfigureAwait(false) is { } line)
+                await foreach (string line in _stdoutLines.ReadAllAsync().ConfigureAwait(false))
                 {
                     if (string.IsNullOrWhiteSpace(line))
                         continue;
@@ -398,14 +401,12 @@ namespace TensorSharp.AgentHost.Mcp
             }
             finally
             {
-                try
+                // stderr's last lines, and the exit code, if they come within a second: best effort.
+                await Task.Run(() =>
                 {
-                    await _stderrReader.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-                }
-                catch (Exception)
-                {
-                    // The tail is best effort.
-                }
+                    _process.WaitForDrain(1000);
+                    _process.WaitForExit(500);
+                }).ConfigureAwait(false);
                 _closed = true;
                 McpException closed = Closed();
                 foreach (TaskCompletionSource<JsonElement> pending in _pending.Values)
@@ -440,27 +441,6 @@ namespace TensorSharp.AgentHost.Mcp
             }
         }
 
-        private async Task ReadStderrAsync()
-        {
-            try
-            {
-                while (await _process.StandardError.ReadLineAsync().ConfigureAwait(false) is { } line)
-                {
-                    lock (_stderrTail)
-                    {
-                        _stderrTail.Enqueue(Truncate(line));
-                        while (_stderrTail.Count > StderrLinesKept)
-                            _stderrTail.Dequeue();
-                    }
-                    Logger?.LogDebug("mcp.stderr server={Server} {Line}", ServerName, line);
-                }
-            }
-            catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
-            {
-                // The process is gone.
-            }
-        }
-
         private static string Truncate(string line) => line.Length <= 500 ? line : line[..500] + "…";
 
         public override async ValueTask DisposeAsync()
@@ -474,22 +454,9 @@ namespace TensorSharp.AgentHost.Mcp
             {
                 // Already closed.
             }
-            try
-            {
-                using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                await _process.WaitForExitAsync(wait.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                try
-                {
-                    _process.Kill(entireProcessTree: true);
-                }
-                catch (Exception)
-                {
-                    // It exited meanwhile.
-                }
-            }
+            // Two seconds to leave on its own once its stdin closes, as the MCP spec asks; then the whole tree is killed.
+            if (!await Task.Run(() => _process.WaitForExit(2000)).ConfigureAwait(false))
+                _process.Kill();
             try
             {
                 await _stdoutReader.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
