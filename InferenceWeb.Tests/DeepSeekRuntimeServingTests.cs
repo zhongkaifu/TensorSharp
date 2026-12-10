@@ -379,12 +379,21 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
 
     /// <summary>What a batched row may round within against the request alone: the lane's frozen legacy uneven-chunking spread
     /// (the design's chunking spreads: F32 max(10 x, 1e-4); Q8_0 the spread, the managed lane's 1e-3 floor, its legacy spread
-    /// being 0 by construction).</summary>
+    /// being 0 by construction).
+    /// <para>Off the host a lane was frozen on, that spread was measured on another host's kernels and bounds nothing here
+    /// (DEVELOPMENT.md, "Rounding by row count"). The managed lane's 0 is the M5 Pro's, where an 8-row decode step keeps a
+    /// 1-row step's bits. The CPU jobs' runners, whose lanes were never frozen, round the v41 fixture's 8-row steps 1.0e-2
+    /// (x64, AVX2) and 2.5e-3 (ARM64) from the request alone, with 2 and 4 rows bit for bit and a row beside other requests
+    /// bit for bit with itself beside copies (<see cref="ABatchedRowIsTheSameBesideOtherRequestsAsBesideCopiesOfItself"/>):
+    /// the step's row count, not another request, moves it. There the managed lane takes the fixture's widest frozen CPU
+    /// spread, ggml_cpu's (2.8e-2 Q8_0, 2.6e-5 F32).</para></summary>
     private static double ChunkingBound(string fixture, BackendType backend)
     {
         if (fixture == "v41-bf16") fixture = "v41";   // the same network with BF16 sparse-path weights: the Q8_0 lane's spread
         string lane = DeepSeekGoldens.LaneKey(backend);
         double spread = DeepSeekGoldens.Find($"{fixture}/sparse", lane) == null ? 0 : DeepSeek4RuntimeGoldensTests.LegacyChunkingSpread(lane, fixture);
+        if (backend == BackendType.Cpu && !DeepSeekGoldens.FrozenOnThisHost(backend))
+            spread = Math.Max(spread, DeepSeek4RuntimeGoldensTests.LegacyChunkingSpread(DeepSeekGoldens.LaneKey(BackendType.GgmlCpu), fixture));
         return fixture.EndsWith("-f32", StringComparison.Ordinal) ? Math.Max(10 * spread, 1e-4) : Math.Max(spread, 1e-3);
     }
 
