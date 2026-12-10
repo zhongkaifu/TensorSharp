@@ -3198,6 +3198,14 @@ public sealed class Qwen35RuntimeTests : IDisposable
     [InlineData(BackendType.GgmlCuda)]
     public void RoutedExpertScaleSidecarsApplyOnCuda(BackendType backend) => AssertRoutedExpertScaleSidecarsApply(backend);
 
+    /// <summary>The routed experts' scale sidecars apply to host experts too: every layer's experts offloaded (or tiered)
+    /// answers as the same model with its experts on the device. The 160-token prompt passes the stream threshold (128 rows,
+    /// ggml_ops_moe.cpp), so its offloaded experts run on the device as well; the decode rows run them on the host.
+    /// <para>The decode rows are held to 2e-2, except NVFP4 experts on ggml_metal: ggml-metal's NVFP4 mat-vec reads the
+    /// row in F32, while the host product (ggml-cpu's ggml_vec_dot_nvfp4_q8_0) reads it as Q8_0. On the M5 Pro the
+    /// offloaded decode rows are 2.19e-2 and 2.66e-2 from the resident ones, as far as ggml_metal's resident rows are from
+    /// ggml_cpu's (2.86e-2, 2.07e-2), and the prompt row 3.4e-6. The model without its sidecars answers 1.22 and 1.28 from
+    /// it, so 5e-2 still fails a sidecar the host leaves unapplied.</para></summary>
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -3237,10 +3245,12 @@ public sealed class Qwen35RuntimeTests : IDisposable
         List<float[]> actual = Run(offloaded);
         if (tiered)
             Assert.True(TensorSharp.GGML.GgmlBasicOps.MoeOffloadCounters()[0] > hotBefore);
+        double bound = nvfp4 && backend == BackendType.GgmlMetal ? 5e-2 : 2e-2;
         for (int i = 0; i < actual.Count; i++)
         {
             double error = RelL2(actual[i], resident[i]);
-            Assert.True(error < 2e-2, $"{backend}, tiered={tiered}, NVFP4={nvfp4}, row {i}: relL2 {error:E2}");
+            _output.WriteLine($"{backend}, tiered={tiered}, NVFP4={nvfp4}, row {i}: relL2 {error:E2} (bound {bound:E0})");
+            Assert.True(error < bound, $"{backend}, tiered={tiered}, NVFP4={nvfp4}, row {i}: relL2 {error:E2} (bound {bound:E0})");
         }
     }
 
