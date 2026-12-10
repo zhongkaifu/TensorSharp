@@ -71,7 +71,7 @@ public sealed class ExplicitModelParallelismTests : IDisposable
         => Assert.Throws<NotSupportedException>(() => Resolve("mistral3", backend, 2, 1, out _));
 
     [Fact]
-    public void NativeDeepSeekExpertTpRetainsExplicitTpDegree()
+    public void DeepSeekTpRetainsExplicitTpDegree()
     {
         Assert.Equal(2, Resolve("deepseek41", BackendType.GgmlCuda, 2, 1, out int split));
         Assert.Equal(1, split);

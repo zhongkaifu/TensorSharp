@@ -10,29 +10,12 @@ using TensorSharp.Models.Architecture;
 namespace TensorSharp.Models
 {
     /// <summary>
-    /// What DeepSeek V4.1 (<see cref="DeepSeek41Architecture"/>) shares with the removed DeepSeek V4 descriptor: the serving seam
-    /// of the unified-runtime family and the KV cache dtype rules. DeepSeek V4 (<c>deepseek4</c>) itself is no longer an
-    /// architecture: its support was removed on 2026-12-04 (docs/design/deepseek-unified.md D16), and a <c>deepseek4</c> GGUF is
-    /// refused at load (<see cref="ModelArchitectureRegistry.RemovedArchitectures"/>).
+    /// The KV cache dtype rules of DeepSeek V4.1 (<see cref="DeepSeek41Architecture"/>). DeepSeek V4 (<c>deepseek4</c>) itself is no
+    /// longer an architecture: its support was removed on 2026-12-04 (docs/design/deepseek-unified.md D16), and a <c>deepseek4</c>
+    /// GGUF is refused at load (<see cref="ModelArchitectureRegistry.RemovedArchitectures"/>).
     /// </summary>
     internal static class DeepSeek4Architecture
     {
-        /// <summary>
-        /// The serving seam of the unified-runtime family before the switch: set by the eng tool that runs the real server and CLI
-        /// on it (eng/validation/DeepSeekRuntimeHost) before anything loads a model, it makes the V4.1 descriptor's factory build
-        /// <see cref="DeepSeek41RuntimeModel"/> instead of the legacy model,
-        /// so the serving gates of stage S4 (multi-turn prefix reuse, concurrency, identical resends) run through the real surfaces.
-        /// No option, switch or environment variable sets it, and tests do not (they build the families through
-        /// <see cref="DeepSeek41Architecture.CreateRuntimeModel"/>). Stage S10 makes the runtime family the factory's and deletes this.
-        /// </summary>
-        internal static volatile bool DescriptorBuildsTheRuntimeFamily;
-
-        /// <summary>The runtime family through the seam, with its DSpark drafter (<c>--draft-model</c>) when one is given: the
-        /// shared block drafter's family-block backbone runs it (StandardDecoderModel.FamilyBlockDraft.cs).</summary>
-        internal static ModelBase CreateRuntimeModelForServing(Func<string, BackendType, int, ITensorParallelGroup, int, string, ModelBase> create,
-            ModelCreateContext c)
-            => create(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.DraftModelPath);
-
         /// <summary>
         /// The K/V storage every DeepSeek V4 / V4.1 executor actually uses. The
         /// native ggml graph allocates the sliding-window raw ring, the compressed

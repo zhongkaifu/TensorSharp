@@ -168,16 +168,15 @@ public sealed partial class PrefixCacheContractConformanceTests
         _output.WriteLine($"reclaims reported through the sink: {sink.Reports.Count}");
     }
 
-    /// <summary>The same script on the full DeepSeek V4.1 Flash checkpoint (CUDA). Pending: V4.1 GPU runs are
-    /// on hold, so M2 ran the fixture above instead; gated on its own variable so no lane loads it by accident.</summary>
+    /// <summary>The same script on the full DeepSeek V4.1 Flash checkpoint, on the shared decoder runtime; gated on its own
+    /// variable so no lane loads it by accident.</summary>
     [Trait("Category", "PrefixCacheModel")]
     [ModelFact(EnvDsv41ModelDir, Dsv41Flash)]
     public void DeepSeek41_Flash_PassesTheConformanceScript()
     {
-        using var model = (DeepSeek4Model)LoadFrom(EnvDsv41ModelDir, Dsv41Flash);
+        using var model = (DeepSeek41RuntimeModel)LoadFrom(EnvDsv41ModelDir, Dsv41Flash);
         model.AttachPrefixCache(new RecordingPayloadSink());
-        ConformanceReport report = PrefixCacheConformanceScript.Run(
-            TextSubject(model, "deepseek41-flash") with { PayloadBytesKnown = false });
+        ConformanceReport report = PrefixCacheConformanceScript.Run(TextSubject(model, "deepseek41-flash"));
         Assert.Contains("donate/return/donate", report.Ran);
         Assert.Contains("primary conversion", report.Ran);
     }

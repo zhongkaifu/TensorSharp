@@ -23,13 +23,14 @@
 //   - any other model through SpeculativeExecution.DecodeStep on the linear trunk (the legacy server's "trunk=linear").
 // --linear forces the second for a model that has both.
 //
-// usage: DsparkTeacherForced MODEL DRAFTER BACKEND CASES OUT [--runtime] [--linear] [--passes 2] [--gate 0.35]
+// usage: DsparkTeacherForced MODEL DRAFTER BACKEND CASES OUT [--linear] [--passes 2] [--gate 0.35]
 //                            [--max-draft 5] [--no-plain] [--concurrent 2]
 //   CASES: [{"name", "prompt" (raw text incl. special tokens), "text" (the continuation to force)}], or "prompt_ids" and
 //   "text_ids" (token ids) in place of the texts
 //   BACKEND: ggml_cuda | ggml_vulkan | ggml_cpu | ggml_metal | cuda | cpu | mlx. Layer split from TENSORSHARP_LAYER_SPLIT_DEGREE,
-//   host experts from TS_N_CPU_MOE (MoeCpuOffloadConfig). --runtime loads DeepSeek's runtime family (CreateRuntimeModel);
-//   otherwise ModelBase.Create. Every pass runs every case; the last pass's times are the ones to read (the first builds
+//   host experts from TS_N_CPU_MOE (MoeCpuOffloadConfig); the model loads through ModelBase.Create (--runtime, which loaded
+//   DeepSeek's runtime family while the legacy model was the default, is refused since stage S10). Every pass runs every
+//   case; the last pass's times are the ones to read (the first builds
 //   and records the graphs), and each pass's acceptance must be the same (a determinism check). --concurrent 2 (the unified-slot
 //   path only) adds a pass of the cases two at a time, each step verifying both requests' windows in one forward as the engine
 //   does (its per-step costs and peak memory: "concurrent" in the output).
@@ -44,7 +45,12 @@ using TensorSharp.Runtime.Speculative;
 
 if (args.Length < 5)
 {
-    Console.Error.WriteLine("usage: DsparkTeacherForced MODEL DRAFTER BACKEND CASES OUT [--runtime] [--linear] [--passes 2] [--gate 0.35] [--max-draft 5] [--no-plain] [--concurrent 2]");
+    Console.Error.WriteLine("usage: DsparkTeacherForced MODEL DRAFTER BACKEND CASES OUT [--linear] [--passes 2] [--gate 0.35] [--max-draft 5] [--no-plain] [--concurrent 2]");
+    return 2;
+}
+if (args.Contains("--runtime"))
+{
+    Console.Error.WriteLine("--runtime was removed: DeepSeek V4.1 always loads as the unified-runtime family; drop the flag.");
     return 2;
 }
 string modelPath = args[0], drafterPath = args[1], backendName = args[2], casesPath = args[3], outPath = Path.GetFullPath(args[4]);
@@ -66,8 +72,7 @@ KvCacheDtypeConfig.ConfigureFromEnvironment();
 MoeCpuOffloadConfig.ConfigureFromEnvironment();
 
 var loadSw = Stopwatch.StartNew();
-using ModelBase model = args.Contains("--runtime") ? CreateRuntime(modelPath, backend, split, drafterPath)
-    : ModelBase.Create(modelPath, backend, 1, null, drafterPath, split);
+using ModelBase model = ModelBase.Create(modelPath, backend, 1, null, drafterPath, split);
 loadSw.Stop();
 var spec = (ISpeculativeModel)model;
 if (spec.DraftHeadKind != DraftHeadKind.Block || spec.SpeculationRefusal != null)
@@ -80,7 +85,7 @@ var cases = JsonSerializer.Deserialize<List<JsonElement>>(File.ReadAllText(cases
 var output = new Dictionary<string, object>
 {
     ["model"] = Path.GetFileName(modelPath), ["drafter"] = Path.GetFileName(drafterPath), ["backend"] = backendName,
-    ["layer_split"] = split, ["n_cpu_moe"] = Environment.GetEnvironmentVariable("TS_N_CPU_MOE") ?? "", ["runtime"] = args.Contains("--runtime"),
+    ["layer_split"] = split, ["n_cpu_moe"] = Environment.GetEnvironmentVariable("TS_N_CPU_MOE") ?? "",
     ["path"] = fused ? "fused" : "linear", ["gate"] = gate, ["max_draft"] = maxDraft, ["load_seconds"] = loadSw.Elapsed.TotalSeconds,
 };
 var passResults = new List<object>();
@@ -164,28 +169,6 @@ if (concurrent == 2 && fused)
 output["complete"] = true;
 File.WriteAllText(outPath, JsonSerializer.Serialize(output, JsonOut.Options));
 return 0;
-
-static ModelBase CreateRuntime(string path, BackendType backend, int split, string drafter)
-{
-    string arch;
-    using (var g = new GgufFile(path)) arch = g.GetString("general.architecture") ?? "deepseek4";
-    string family = arch == "deepseek41" ? "DeepSeek41Architecture" : "DeepSeek4Architecture";
-    var type = typeof(ModelBase).Assembly.GetType("TensorSharp.Models." + family, throwOnError: true)!;
-    var create = type.GetMethod("CreateRuntimeModel", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic
-        | System.Reflection.BindingFlags.Public) ?? throw new MissingMethodException(family + ".CreateRuntimeModel");
-    var parameters = create.GetParameters();
-    var values = new object?[parameters.Length];
-    values[0] = path;
-    values[1] = backend;
-    for (int i = 2; i < values.Length; i++)
-        values[i] = parameters[i].Name switch
-        {
-            "layerSplitDegree" => split,
-            "draftModelPath" => drafter,
-            _ => parameters[i].HasDefaultValue ? parameters[i].DefaultValue : null,
-        };
-    return (ModelBase)create.Invoke(null, values)!;
-}
 
 static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
 

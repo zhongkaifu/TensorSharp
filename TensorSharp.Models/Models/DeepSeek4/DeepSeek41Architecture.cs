@@ -10,34 +10,28 @@ using TensorSharp.Runtime;
 
 namespace TensorSharp.Models
 {
-    /// <summary>V4.1 selects its own native graph; it cannot run the V4 graph.</summary>
+    /// <summary>
+    /// DeepSeek V4.1 Flash (<c>deepseek41</c>): the text decoder on the shared decoder runtime (<see cref="DeepSeek41RuntimeModel"/>,
+    /// docs/design/deepseek-unified.md), with the shared runtime's serving contract on every backend.
+    /// </summary>
     internal static class DeepSeek41Architecture
     {
-        /// <summary>
-        /// The V4.1 text decoder on the shared decoder runtime (<see cref="DeepSeek41RuntimeModel"/>, docs/design/deepseek-unified.md
-        /// stage S3). The descriptor's factory still builds the legacy <see cref="DeepSeek41Model"/> until the switch (stage S10);
-        /// tests and validation tools build the runtime family here.
-        /// </summary>
+        /// <summary>The runtime family, with its DSpark drafter (<c>--draft-model</c>) when one is given: the shared block
+        /// drafter's family-block backbone runs it (StandardDecoderModel.FamilyBlockDraft.cs). The descriptor's factory, and the
+        /// constructor tests and validation tools call.</summary>
         internal static ModelBase CreateRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
             int layerSplitDegree = 1, string draftModelPath = null)
             => new DeepSeek41RuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, draftModelPath);
 
-        /// <summary>The descriptor the registry takes: the legacy model's, or through the serving seam
-        /// (<see cref="DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily"/>) the runtime family's.</summary>
-        public static ModelArchitectureDescriptor Descriptor => DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily ? RuntimeDescriptor : LegacyDescriptor;
-
-        /// <summary>Through the serving seam: the runtime family with the shared runtime's contract (stage S10's), so V4.1's full
-        /// tensor parallelism, the hybrid and expert offload with it reach the runtime through the real CLI and server for their
-        /// validation (stage S8); the legacy's load checks (ValidateLoad) do not apply to it.</summary>
-        /// <summary>Tests: the seam's descriptor (the seam itself is process-wide and never set by tests).</summary>
-        internal static ModelArchitectureDescriptor RuntimeDescriptorForTests => RuntimeDescriptor;
-
-        private static readonly ModelArchitectureDescriptor RuntimeDescriptor = new()
+        /// <summary>The registry's descriptor: the runtime family with the shared runtime's contract, so V4.1's tensor
+        /// parallelism, layer split, the hybrid, continuous batching and expert offload run on every backend the runtime
+        /// has.</summary>
+        public static ModelArchitectureDescriptor Descriptor { get; } = new()
         {
             Id = "deepseek41",
             DisplayName = "DeepSeek V4.1 Flash",
             Aliases = new[] { "deepseek41" },
-            Factory = c => DeepSeek4Architecture.CreateRuntimeModelForServing(CreateRuntimeModel, c),
+            Factory = c => CreateRuntimeModel(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.DraftModelPath),
             Serving = ServingContract.SharedRuntime(hasRoutedExperts: true),
             ProjectorFileHints = new[] { "deepseek41.vision.gguf" },
             // Multi-node placements as graphs (stage S8b, D12) on ggml_cuda, the backend the real-weight smoke ran (the 1017, two
@@ -47,46 +41,6 @@ namespace TensorSharp.Models
             SupportsDistributedLayerSplit = true,
             DistributedLayerSplitBackends = new[] { BackendType.GgmlCuda },
             DistributedTensorParallelBackends = new[] { BackendType.GgmlCuda },
-        };
-
-        private static readonly ModelArchitectureDescriptor LegacyDescriptor = new()
-        {
-            Id = "deepseek41",
-            DisplayName = "DeepSeek V4.1 Flash",
-            Aliases = new[] { "deepseek41" },
-            Serving = new ServingContract
-            {
-                Implementation = ServingImplementation.Bespoke,
-                // ggml_vulkan / ggml_metal run the same native graph behind TS_DSV41_ALLOW_NON_CUDA_GPU=1.
-                Backends = new[] { BackendType.Cpu, BackendType.Cuda, BackendType.GgmlCpu, BackendType.GgmlCuda,
-                    BackendType.GgmlMetal, BackendType.GgmlVulkan },
-                HasRoutedExperts = true,
-                ContinuousBatching = MechanismSupport.On(BackendType.Cuda, BackendType.GgmlCpu, BackendType.GgmlCuda,
-                        BackendType.GgmlMetal, BackendType.GgmlVulkan)
-                    .ElsewhereGap("the pure-C# DeepSeek V4.1 executor (--backend cpu) serves concurrent requests one at a time."),
-                // Routed-MoE tensor parallelism; attention and shared experts keep local placement.
-                TensorParallel = MechanismSupport.On(BackendType.GgmlCuda).KeepsBatching()
-                    .When((localDegree, _) => localDegree <= 8 ? null : "DeepSeek V4.1 tensor parallelism supports 2 through 8 GPUs.")
-                    .ElsewhereGap("DeepSeek V4.1 routed-MoE tensor parallelism requires --backend ggml_cuda. Select ggml_cuda, or use --layer-split N."),
-                LayerSplit = MechanismSupport.On(BackendType.GgmlCuda, BackendType.Cuda).KeepsBatching()
-                    .ElsewhereGap("DeepSeek V4.1 places whole layers on ggml_cuda and on the direct-CUDA engine only."),
-                HybridParallel = MechanismSupport.None("DeepSeek V4.1 runs --tp and --layer-split as separate placement modes."),
-                ExpertOffload = MechanismSupport.On(BackendType.Cpu, BackendType.GgmlCpu, BackendType.GgmlCuda,
-                        BackendType.GgmlMetal, BackendType.GgmlVulkan)
-                    .ElsewhereGap("the direct-CUDA DeepSeek engine keeps every routed expert in VRAM; use --backend ggml_cuda for --n-cpu-moe."),
-            },
-            DistributedTensorParallelBackends = new[] { BackendType.GgmlCuda },
-            SupportsDistributedLayerSplit = true,
-            // ggml_cuda's stage graph, and the direct-CUDA engine's stages
-            // (Dsv4CudaEngine.Distributed.cs). Tensor parallelism stays ggml_cuda only.
-            DistributedLayerSplitBackends = new[] { BackendType.GgmlCuda, BackendType.Cuda },
-            DescribeMultiGpuPlacement = DescribePlacement,
-            ApplyNativeTunables = c => ValidateLoad(c.GgufPath, c.Backend, c.DraftModelPath, c.TpGroup, c.TpDegree, c.Probe),
-            ProjectorFileHints = new[] { "deepseek41.vision.gguf" },
-            // DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily: the eng tool's seam for both families (stage S4).
-            Factory = c => DeepSeek4Architecture.DescriptorBuildsTheRuntimeFamily
-                ? DeepSeek4Architecture.CreateRuntimeModelForServing(CreateRuntimeModel, c)
-                : new DeepSeek41Model(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.DraftModelPath, c.LayerSplitDegree),
         };
 
         /// <param name="header">The checkpoint's already-open header, when the caller has one

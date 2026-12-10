@@ -795,7 +795,10 @@
         "cpu",
         "ggml_cpu",
         "ggml_cuda",
-        "cuda"
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
       ],
       "modalities": [
         "text",
@@ -803,7 +806,7 @@
         "video"
       ],
       "layout": "moe",
-      "notes": "Default non-CUDA GPU gate refuses Metal/Vulkan; cpu and direct cuda text only. Vision requires GGML and prepared companion. Engram and complete ten-shard checkpoint needed.",
+      "notes": "On the shared decoder runtime on every backend; real weights measured on ggml_cuda only. Vision requires the prepared companion. Engram and complete ten-shard checkpoint needed.",
       "source_evidence": [
         "TensorSharp.Models/Models/DeepSeek4/DeepSeek41Architecture.cs",
         "docs/models/deepseek41.md",

@@ -19,8 +19,8 @@ hashes), `targets.i32`, `nll.f64`, `topk_ids.i32`, `topk_lp.f32` (one row per sc
 - `--cases FILE`: teacher-force recorded continuations after their prompts (`[{"name", "prompt", "continuation"}]`, raw text
   with special tokens) instead of a corpus; `--block N` feeds them N tokens a forward (a verify-shaped step). Writes
   `cases.json` with each continuation token's log-probability, rank, top-K and top-2 margin.
-- `--runtime`: a DeepSeek V4.1 GGUF loads as the unified-runtime family while the legacy model is still the default (the
-  internal seam `eng/validation/DeepSeekRuntimeHost` sets). Refused once the runtime is the default.
+- `--runtime` was removed with DeepSeek's legacy model: a DeepSeek V4.1 GGUF always loads as the unified-runtime family, and
+  the flag is refused (exit 2).
 
 Layer split and tensor parallelism come from `TENSORSHARP_LAYER_SPLIT_DEGREE` / `TENSORSHARP_TP_DEGREE`. Building against
 another tree (`-p:TsTree=<tree>`) measures that tree's code unchanged, which is how a legacy arm is run beside a candidate.

@@ -149,9 +149,9 @@ public class HostLoadRefusalProcessTests : IDisposable
     }
 
     /// <summary>
-    /// <c>--backend cuda</c> runs the stages of a distributed <c>--layer-split</c> for DeepSeek V4.1 only (the
-    /// direct-CUDA engine's, Dsv4CudaEngine.Distributed.cs). Both hosts still refuse it for another architecture,
-    /// from the checkpoint's header, before a GPU is initialized or a peer contacted (these peers do not exist).
+    /// <c>--backend cuda</c> runs the stages of a distributed <c>--layer-split</c> only for the families that declare it
+    /// there. Both hosts refuse it for another architecture, from the checkpoint's header, before a GPU is initialized or
+    /// a peer contacted (these peers do not exist).
     /// </summary>
     [Fact]
     public void BothHosts_CudaDistributedLayerSplit_IsRefusedForArchitecturesWithoutDirectCudaStages()

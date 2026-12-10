@@ -661,13 +661,12 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         AssertBitEqual(output, $"qwen4exp qsa={qsa}: 2 nodes vs 2 local stages", local.ToList(), nodes.ToList());
     }
 
-    /// <summary>The serving seam's V4.1 descriptor (eng/validation/DeepSeekRuntimeHost) declares the multi-node layer split (and
-    /// its hybrid) and multi-node tensor parallelism on ggml_cuda, the backend the real-weight smoke ran, and no other. The legacy
-    /// descriptor is unchanged.</summary>
+    /// <summary>The V4.1 descriptor declares the multi-node layer split (and its hybrid) and multi-node tensor parallelism on
+    /// ggml_cuda, the backend the real-weight smoke ran, and no other.</summary>
     [Fact]
     public void TheRuntimeDescriptorDeclaresMultiNodeOnGgmlCuda()
     {
-        var runtime = DeepSeek41Architecture.RuntimeDescriptorForTests;
+        var runtime = DeepSeek41Architecture.Descriptor;
         runtime.Validate();
         Assert.True(runtime.SupportsDistributedLayerSplit);
         Assert.Equal(new[] { BackendType.GgmlCuda }, runtime.DistributedLayerSplitBackends);

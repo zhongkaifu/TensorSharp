@@ -4,7 +4,7 @@
   // Metadata provenance is not a model/backend quality qualification.
   // Choose a backend/context only after the local regression resource plan.
   // Text-only: no converted vision companion is included in this catalog entry.
-  // ggml_cuda is the serving backend; cpu/ggml_cpu/cuda are correctness paths.
+  // ggml_cuda is the measured serving backend; the shared decoder runtime runs V4.1 on every backend.
   // DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00001-of-00010.gguf: 31006920384 bytes.
   // DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00002-of-00010.gguf: 31461213696 bytes.
   // DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00003-of-00010.gguf: 31001150976 bytes.
