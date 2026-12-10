@@ -661,6 +661,26 @@ namespace InferenceWeb.Tests
     }
 
     /// <summary>
+    /// One row of theory data that spreads a <c>backend</c> model over <c>devices</c> devices: skips visibly unless the
+    /// pinned backend addresses that many (<see cref="TestGates.GgmlDevicesSkip"/>), while the theory's rows that need
+    /// fewer run. The row form of <see cref="GgmlTheoryAttribute.Devices"/>, for a theory whose rows place the model
+    /// differently (--tp 2 beside --tp 4, or a layer split beside the hybrid).
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Method, AllowMultiple = true)]
+    public sealed class GgmlDevicesInlineDataAttribute : DataAttribute
+    {
+        private readonly object[] _data;
+
+        public GgmlDevicesInlineDataAttribute(BackendType backend, int devices, params object[] data)
+        {
+            _data = data;
+            Skip = TestGates.GgmlDevicesSkip(backend, devices);
+        }
+
+        public override IEnumerable<object[]> GetData(System.Reflection.MethodInfo testMethod) => new[] { _data };
+    }
+
+    /// <summary>
     /// One row of theory data that launches a kernel module's sm_80+ tensor-core kernels: skips visibly
     /// where the loaded <c>module</c> has no body for them (<see cref="TestGates.TensorCoreKernelsSkip"/>),
     /// while the theory's other rows run. The row form of <see cref="CudaFactAttribute.TensorCoreModule"/>,
@@ -749,6 +769,15 @@ namespace InferenceWeb.Tests
             RequiresValue = backend.ToString();
             Skip = TestGates.GgmlPinSkip(backend);
         }
+
+        /// <summary>Devices the test spreads the model over (a tensor-parallel group or whole-layer stages); also skips
+        /// unless the pinned backend addresses that many (<see cref="TestGates.GgmlDevicesSkip"/>).</summary>
+        public int Devices
+        {
+            get => _devices;
+            set { _devices = value; Skip ??= TestGates.GgmlDevicesSkip(GgmlBackend, value); }
+        }
+        private int _devices;
     }
 
     /// <summary>[Theory] variant of <see cref="GgmlFactAttribute"/>. A skipped theory

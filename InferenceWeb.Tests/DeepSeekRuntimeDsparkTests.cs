@@ -666,7 +666,7 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [GgmlFact(BackendType.GgmlMetal)]
     public void DsparkStepsReplayTheirGraphsOnGgmlMetal() => StepsReplay(BackendType.GgmlMetal, 1);
 
-    [GgmlFact(BackendType.GgmlCuda)]
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
     public void DsparkStepsReplayTheirGraphsOverTwoStagesOnGgmlCuda() => StepsReplay(BackendType.GgmlCuda, 2);
 
     // ---------------------------------------------------------------- over whole-layer stages (the VMs' placement)
