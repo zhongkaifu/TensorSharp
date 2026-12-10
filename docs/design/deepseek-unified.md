@@ -208,7 +208,7 @@ GGML lowering: a TensorSharp-owned custom node (the existing CPU and CUDA kernel
 graph builder's custom-op set; ggml has no such op and stays unpatched); **new Metal and Vulkan kernels** are needed for
 Metal/Vulkan to run V4.1 on the device (today those lanes run it on the CPU backend, a host round trip per node; D4).
 Managed: the C# port in `DeepSeek4CpuExecutor.V41.cs` moves to Core. MLX: a Metal kernel (`mx.fast.metal_kernel`) or an
-ops composite, measured. CUDA executor: `ts_dsv41_quant_row` as a standalone kernel. Bit-exactness across executors is
+ops composite, measured. CUDA executor: a standalone kernel (built as `ts_graph_quant_round_f32`). Bit-exactness across executors is
 required (the rounding is deterministic integer math on BF16 values), and is the test.
 
 ### 3.7 G7: MoE routing, experts, visual bias
@@ -327,6 +327,16 @@ helper. `TS_DSV4_LOAD_*` read by `CudaWeightArena` (GLM too) are renamed, not dr
 the deletion (the DeepSeek-only ones and the already-dead `ts_moe_doorbell_*`, `ts_dense_bf16_rows*`) are removed with a
 PTX regeneration (CUDA 13.0.88, the committed baseline reproduced byte for byte first).
 
+**Done in source (2026-12-09, `wip/dsv4-kernels`); the PTX regeneration is still owed.** The CUDA graph executor took
+none of the engine's DeepSeek-only kernels (its `QuantRound` and `PoolMax1d` run on `ts_graph_quant_round_f32` /
+`ts_graph_pool_max1d_f32`, which stay in this module). With the engine deleted, 31 kernels had no caller
+and are removed from `tensorsharp_dsv4_kernels.cu` together with their `Dsv4Kernels` wrappers and the device helpers only
+they used: V4's `hc_head`, `attn_prep`, `ape_add`, `compress`, `persist`, `idx_prep`, `idx_scores`, `attn_finish` and
+`regroup`; V4 DSpark's `dspark_prep/gather/argmax/conf`; V4.1's `attn_prep`, `compress`, `commit`, `persist`, `idx_prep`,
+`idx_scores`, `candidate`, `engram_gate` and `engram_gather`; and the already-dead `ts_moe_doorbell_*` (six),
+`ts_dense_bf16_rows*` (two) and the int8 experts' row map. Every other kernel's source is unchanged. Until the
+regeneration the committed PTX still carries the removed entries; nothing looks them up.
+
 ### 3.16 What stays
 
 Chat templates, parsers, tool grammar, protocols, request plumbing, `DeepSeek41ImageProcessor`,
@@ -340,7 +350,7 @@ MiniMax, Muse Spark, the graph builder), `ggml_ops_attention_precision`/`matmul_
 | IR (new or changed) | GGML (cpu, metal, cuda, vulkan) | managed (`cpu`) | MLX | CUDA executor |
 |---|---|---|---|---|
 | `HcComb`, `HcPre`, `HcPost` | upstream `ggml_dsv4_hc_*` (check `supports_op` on Metal/Vulkan in S1) | host reference | host/Metal kernel | `ts_dsv4_hc_*` |
-| `QuantRound(mode)` | TensorSharp custom node: CPU, CUDA kernels exist; **Metal, Vulkan kernels new** | C# port | Metal kernel or composite | `ts_dsv41_quant_row` kernel |
+| `QuantRound(mode)` | TensorSharp custom node: CPU, CUDA kernels exist; **Metal, Vulkan kernels new** | C# port | Metal kernel or composite | `ts_graph_quant_round_f32` kernel |
 | `PoolMax1d` | `ggml_pool_1d` MAX + `Fill` (or owned kernel) | host | composite | small kernel |
 | `Argsort` / `TopK` | `ggml_argsort_top_k` | **add kernel** (missing today) | MLX argsort | device `TopK` (2048 picks) |
 | `RopeExt` at negative positions | `ggml_rope_ext` (check negative positions) | check | check | check |
@@ -1280,8 +1290,9 @@ undeclared until this run). A relayed VM1 + VM2 attempt held one VM's GPU lock w
   `RemovedCliFlags.RemovedEnvironmentVariables` with its advice; the three loader variables were renamed.
 * **Still owed on a Linux CUDA box.** The native Linux/CUDA build of the edited `ggml_ops_dsv4_fused.cu` and
   `ggml_ops_attention_precision.cu`; the `ggml_cuda` / `cuda` / `ggml_vulkan` pins of the DeepSeek suites; the TensorAgent
-  catalog re-measure; and §3.15's removal of the kernels left without a caller, with its PTX regeneration (none of the
-  `native/kernels` sources or committed PTX changed in S11).
+  catalog re-measure; and the PTX regeneration for §3.15's removal of the kernels left without a caller (none of the
+  `native/kernels` sources or committed PTX changed in S11). The removal itself is done in source: 31 kernels and their
+  `Dsv4Kernels` wrappers, on `wip/dsv4-kernels` (§3.15).
 * **Docs.** The V4.1 card (+ zh-cn) was rewritten for the runtime; the env matrices, USAGE, FEATURES, MODEL_DOWNLOADS,
   PROJECT_STATUS, DEVELOPMENT, PAGED_ATTENTION, the capability reference, benchmarks, qwen38-flash-next (+ zh-cn) and the
   website were swept; `deepseek41_validation.md` stays as a dated record of the removed engines.

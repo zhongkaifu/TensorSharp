@@ -503,7 +503,7 @@ main 又合入 #432（Qwen 3.5 / 3.6 / 3.8 在 `</think>` 之后启用结构化�
 
 **仍未覆盖（如实记录）。**
 - 分层专家（显存放不下全部专家时）：staging 只取一步中前若干个不同的未命中专家（按槽位顺序），同一专家在一步中由设备 kernel 计算、在另一步中由主机计算，数值不同；自适应 tier（`TS_MOE_TIER_ADAPT`）随历史交换专家。A40 上 Flash Next 没有 tier，这些在本轮没有可测的场景。
-- DeepSeek V4 / Strata 的 doorbell（`ts_moe_doorbell_publish_tail`，及其主机端的同一规则）仍按“每一行都把它路由在 tail 时才跳过”的专家级规则，与本轮无关，未改动。
+- DeepSeek V4 / Strata 的 doorbell（route-tail 门铃内核（后已删除），及其主机端的同一规则）仍按“每一行都把它路由在 tail 时才跳过”的专家级规则，与本轮无关，未改动。
 - 同一提示被切成不同分块时（见上），prefill 的结果不同；行不变只覆盖 decode 与短 verify 窗口（≤ 8 行）。
 - 默认行为不变：行不变模式与分开 prefill 都需要显式开启。
 

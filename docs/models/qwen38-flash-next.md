@@ -1353,7 +1353,7 @@ names are shared with the GGML backends' expert tiers). In a decode step or veri
 that every row of the window routes at 0-based rank 7 or lower, the 8th to 10th of Flash Next's 10, is neither
 computed by the CPU nor waited for. Its routes add nothing and the weights are not renormalized, so answers become
 approximate (Strata measures a KL of 0.003-0.006 and about 98% top-1 agreement on 2-3 bit packs). The doorbell kernel
-(`ts_moe_doorbell_publish_tail`) applies the rule to whether a layer rings the host at all, so a layer whose only misses
+(its route-tail form, since deleted) applies the rule to whether a layer rings the host at all, so a layer whose only misses
 are in the tail costs no round trip; the host server applies it to the slots of a layer that rings. It is off when
 every expert is resident, when 90% or more of the experts have slots, and for prompts, which stage every route.
 `TS_MOE_ROUTE_TAIL_SKIP=0` computes every route; the parity tests pin it there.
@@ -1859,7 +1859,7 @@ now leave their routed experts to the end of the layer (on by default):
 - After the last ubatch, one grouping plan and one gate/up run over the whole group, so each expert's gate and up
   weights are read once per layer and group.
 - Down stays per ubatch, so its per-slot outputs keep their size. Each ubatch's down reads its slots' H through the
-  group's plan (`ts_dsv4_moe_row_map_i32`, and the down kernel's act-row map). The combine and the scatter into the
+  group's plan (a row-map kernel, since deleted, and the down kernel's act-row map). The combine and the scatter into the
   streams follow.
 
 Every slot's products are ubatch order's, so a prompt answers the same bit for bit

@@ -923,7 +923,7 @@ Strata 默认跳过一个窗口只在尾部路由到的缺失专家（`STRATA_RO
 默认 7；`TS_MOE_TAIL_SKIP_MAX_CACHED`，默认 90；开关名与 GGML 后端的专家分层共用）。在 decode 步或验证窗口中，窗口每一行都以
 0 起始排名 7 或更低（Flash Next 10 个中的第 8 到第 10 个）路由到的主机专家（没有显存槽位）既不由 CPU 计算也不等待。它的路由
 不贡献任何值，权重不重新归一化，因此回答成为近似结果（Strata 在 2-3 bit 包上测得 KL 0.003-0.006，top-1 一致率约 98%）。门铃
-内核（`ts_moe_doorbell_publish_tail`）据此决定一层是否需要唤醒主机，所以缺失专家全在尾部的层不产生往返；主机服务器据此处理被
+内核（其 route-tail 形式，现已删除）据此决定一层是否需要唤醒主机，所以缺失专家全在尾部的层不产生往返；主机服务器据此处理被
 唤醒层的槽位。所有专家都驻留、90% 或更多专家有槽位、以及处理 prompt（prompt 会暂存每条路由）时不启用。
 `TS_MOE_ROUTE_TAIL_SKIP=0` 计算每条路由；一致性测试固定使用该值。
 
@@ -1351,7 +1351,7 @@ RTX 5090，ISTA `Q2_0`，MTP，模型位于 `/dev/shm`，同一构建（另一�
 - 它把选择结果、int8 激活、共享专家输出与 scatter logits 留在组的缓冲区中。
 - 最后一个 ubatch 之后，一次分组计划和一次 gate/up 覆盖整个组，因此每个专家的 gate 与 up 权重每层每组只读取一次。
 - down 仍按 ubatch 运行，因此其逐 slot 输出保持原大小。每个 ubatch 的 down 通过组的计划读取其 slot 的 H
-  （`ts_dsv4_moe_row_map_i32` 与 down 内核的 act-row 映射），随后是合并与写入流的 scatter。
+  （一个 row-map 内核（现已删除）与 down 内核的 act-row 映射），随后是合并与写入流的 scatter。
 
 每个 slot 的乘积都与按 ubatch 顺序相同，因此 prompt 的结果逐位相同
 （`APromptGroupsExpertGateUp_RunOncePerLayer_AnswersBitForBit`：每组 192 行的 64 行 ubatch，Q2_0 专家）。
