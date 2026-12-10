@@ -19,9 +19,8 @@ namespace InferenceWeb.Tests;
 /// re-prefills the entire conversation every turn.</para>
 ///
 /// <para>No model is loaded. The renderer and <see cref="KVCache"/> decide the plan, which
-/// is where the bug lived in 2026-09; the native side's ability to carry it out is covered by
-/// TensorSharp.GGML.Native/tests/dsv41_truncate_test.cpp and by the live fixture run in
-/// eng/tests/dsv41-inference.py.</para>
+/// is where the bug lived in 2026-09; the runtime carrying it out is covered by
+/// DeepSeek41ThinkingTurnReuseTests and the prefix cache conformance suite.</para>
 ///
 /// <para>Since 2026-09-17 the CLI no longer plans with <see cref="KVCache"/>: it and the server
 /// go through the inference engine's radix prefix cache, which refused this very rewind until

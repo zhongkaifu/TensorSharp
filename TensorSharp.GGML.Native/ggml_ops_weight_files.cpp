@@ -10,8 +10,8 @@
 // resident memory for the rest of its life (the legacy loader: 90 GiB in 8.9 s, 2.2 GiB resident).
 //
 // Here the same device copies (the host-buffer cache entries a graph's WEIGHT leaf of the same host bytes binds, as
-// TSGgml_GraphPreloadWeights makes them) are written from the files themselves, the legacy DeepSeek loader's way
-// (ggml_ops_deepseek4.cpp, dsv4_upload_parallel): the byte ranges are cut into 64 MiB jobs sorted by file and offset,
+// TSGgml_GraphPreloadWeights makes them) are written from the files themselves, the removed DeepSeek V4.1 native
+// loader's way (its dsv4_upload_parallel): the byte ranges are cut into 64 MiB jobs sorted by file and offset,
 // each reader thread takes ONE CONTIGUOUS RUN of them by bytes (per-descriptor read-ahead stays sequential; strided
 // jobs read 1.2 GiB/s where contiguous ones read 2.2 on a network mount) and steals from the back of the furthest-behind
 // run when done, reads each job with pread into its own staging buffer and writes it to the job's device
@@ -21,7 +21,7 @@
 // Page cache: a job's file pages are dropped once its bytes are on the device exactly when the upload, plus the host-
 // mapped bytes the model reads afterwards (host-only tables, host experts: the caller's `mapped_bytes`), plus 8 GiB do
 // not fit the host's memory allowance (the cgroup limit; page cache is charged to it), and kept otherwise and whenever
-// the allowance is unknown: the legacy loader's rule (tsg_load_page_cache.h), without its variable.
+// the allowance is unknown (tsg_load_page_cache.h).
 #include "ggml_ops_internal.h"
 #include "tsg_file_reads.h"
 #include "tsg_load_page_cache.h"

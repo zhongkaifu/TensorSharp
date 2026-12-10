@@ -2227,11 +2227,11 @@ namespace
             && t->type == type && ggml_is_contiguous(t);
     }
 
-    // An attention every product of which is F32 (GraphAttentionPrecision.ExactF32) on ggml_cuda: TensorSharp's F32 attention,
-    // the legacy DeepSeek V4.1 engine's, on the fused-op backend - split-key online softmax up to TSG_PRECISION_DECODE_COLUMNS
+    // An attention every product of which is F32 (GraphAttentionPrecision.ExactF32) on ggml_cuda: TensorSharp's F32 attention
+    // (first written for the removed DeepSeek V4.1 engine) on the fused-op backend - split-key online softmax up to TSG_PRECISION_DECODE_COLUMNS
     // queries; above it the compacted sparse kernel where the keys reach TSG_DSV41_SPARSE_MIN_KEYS and the op bounds each
-    // row's finite keys (`width`, its KV_MAX: a selection's window + top-k), else tiled F32 SGEMM (the legacy's policy,
-    // tsg_dsv41_owned_sparse_capacity). ggml-cuda's flash attention rounds the queries and the probabilities to F16 and its
+    // row's finite keys (`width`, its KV_MAX: a selection's window + top-k), else tiled F32 SGEMM
+    // (tsg_dsv41_owned_sparse_capacity). ggml-cuda's flash attention rounds the queries and the probabilities to F16 and its
     // explicit fallback multiplies at TF32. Null where there is none (the caller then takes F32 accumulation).
     // An exact F32 attention of single query rows on ggml_cpu as explicit F32 products: K and V widened to F32, every key's
     // score one thread's dot product, the masked softmax (sinks included) each row's own, the values one dot product an
@@ -2289,7 +2289,7 @@ namespace
         ggml_context* ctx = g->ctx;
         if (!ggml_is_contiguous(q)) q = ggml_cont(ctx, q);
         const int capacity = mask != nullptr && width > 0 && width < INT32_MAX
-            ? tsg_dsv41_owned_sparse_capacity(q->ne[1], k->ne[1], width, 0, nullptr) : 0;
+            ? tsg_dsv41_owned_sparse_capacity(q->ne[1], k->ne[1], width, 0) : 0;
         ggml_tensor* out = capacity > 0 ? tsg_attention_f32_sparse(ctx, q, k, v, mask, sinks, scale, capacity)
                                         : tsg_attention_f32(ctx, q, k, v, mask, sinks, scale);   // [Dv, H, T, B]: flash attention's layout
         g->owned_nodes++;   // the graph runs on the fused-op backend, which launches the attention's own kernels

@@ -405,20 +405,15 @@ def main():
                                                "TENSORSHARP_TP_OPERATION_TIMEOUT_SECONDS", "TENSORSHARP_TP_SOCKET_BUFFER_BYTES",
                                                "TS_PREFILL_WARMUP",
                                                "TS_GLM_NATIVE", "TS_GLM_TP_SHARD",
-                                               "TS_DSV41_TP_HOST_TOKENS", "TS_DSV4_UBATCH", "TS_DSV4_THREADS",
-                                               "TS_DSV4_VRAM_RESERVE_MB", "TS_DSV4_LOAD_THREADS", "TS_DSV4_LOAD_CHUNK_MB",
-                                               "TS_DSV41_ENGRAM_DEVICE", "TS_DSV41_ENGRAM_WARM",
-                                               "TS_DSV41_ENGRAM_THREADS", "TS_DSV41_ENGRAM_RANDOM",
+                                               "TS_LOAD_THREADS", "TS_LOAD_CHUNK_MB",
                                                "TS_SCHED_MAX_BATCHED_TOKENS", "TS_SCHED_SOLO_PREFILL_CHUNK", "TS_SCHED_PREFIX_CACHE",
                                                "TS_CPU_MOE_THREADS", "TS_HOST_MOE_PIN", "TS_N_CPU_MOE", "TS_CPU_MOE",
                                                "TS_SPEC", "TS_SPEC_TYPE", "TS_SPEC_DRAFT", "TS_SPEC_PMIN", "TS_SPEC_DRAFT_MODEL",
                                                "TS_GLM_UBATCH", "TS_GLM_THREADS", "TS_GLM_VRAM_RESERVE_MB",
                                                "TS_GLM_LOAD_THREADS", "TS_GLM_LOAD_CHUNK_MB") if k in env}
     for key in ("TS_GGUF_PREFAULT", "TS_GGUF_PREFAULT_THREADS", "TS_GGUF_PREFAULT_RESIDENT",
-                "KV_CACHE_DTYPE", "TS_DSV41_COMPACT_RAW_GATHER", "TS_DSV41_SPARSE_FA",
-                "TS_DSV41_YOCO_KEEP", "TS_DSV4_FUSED", "TS_DSV4_FA", "TS_DSV4_GATHER",
-                "TS_GGML_TP_F32_NCCL", "GGML_CUDA_ALLREDUCE", "GGML_CUDA_AR_BF16_THRESHOLD",
-                "TS_DSV4_WARM_PREAD", "TS_DSV4_LOAD_DROP_CACHE"):
+                "KV_CACHE_DTYPE", "TS_DSV41_YOCO_KEEP",
+                "TS_GGML_TP_F32_NCCL", "GGML_CUDA_ALLREDUCE", "GGML_CUDA_AR_BF16_THRESHOLD"):
         if key in env:
             report["environment"][key] = env[key]
     # Preserve command and binary/model identity even if the parent is killed

@@ -696,7 +696,7 @@ internal static class DeepSeekGoldens
         string companionSha = null)
     {
         Assert.True(frozen != null, $"no frozen legacy output for {caseName} on this backend (lanes: {string.Join("; ", Lanes)}); " +
-            "freeze this lane with eng/validation/freeze-deepseek-goldens.sh");
+            "the legacy engines that froze the lanes were removed, so a lane without goldens cannot be frozen any more");
         Assert.True(frozen.FixtureSha256 == fixtureSha,
             $"{caseName}: the synthetic fixture is not the one the legacy outputs were frozen from ({fixtureSha} vs {frozen.FixtureSha256}); " +
             "a fixture generator change needs new reference outputs");

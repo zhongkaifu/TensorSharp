@@ -485,8 +485,8 @@ public class Dsv41EngramDataTests : IDisposable
     // ---- llama.cpp's combined layout (unsloth's DeepSeek-V4.1-Flash-1017 GGUFs) ----
 
     /// <summary>
-    /// llama.cpp's layout as the native combined-layout test writes it
-    /// (dsv41_engram_gguf_test.cpp): <c>deepseek41.ple.*</c> keys whose head offsets run on
+    /// llama.cpp's layout as the removed native combined-layout test wrote it:
+    /// <c>deepseek41.ple.*</c> keys whose head offsets run on
     /// across the two layers of one combined table, and a raw pad token that the token map
     /// compresses.
     /// </summary>

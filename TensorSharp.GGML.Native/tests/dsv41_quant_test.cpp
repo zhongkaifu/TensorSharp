@@ -118,7 +118,7 @@ static void check_quant(ggml_context * ctx)
     auto * output = (float *) dst->data;
     for (int i = 0; i < 64*17; ++i) input[i] = i < 64 ? 0 : uniform(random);
     tsg_dsv4_fused_desc desc;
-    desc.kind = TSG_DSV41_FUSED_QUANT;
+    desc.kind = TSG_GRAPH_QUANT_ROUND;
     for (int mode = 0; mode < 3; ++mode)
     {
         desc.i0 = mode;
@@ -142,7 +142,9 @@ static void check_quant(ggml_context * ctx)
     }
 }
 
-static void check_candidates(ggml_context * ctx)
+// GraphOp.PoolMax1d (TSG_GRAPH_POOL_MAX_1D): the runtime's candidate-block pooling, each block's maximum with the block of
+// the row's pin (its query position) pinned to +inf and a negative pin pinning nothing.
+static void check_pool_max(ggml_context * ctx)
 {
     auto * scores = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 10, 3);
     auto * positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
@@ -154,25 +156,12 @@ static void check_candidates(ggml_context * ctx)
     for (int i = 0; i < 10; ++i) s[i] = 100-i;
     s[10] = 1; s[11] = 2; s[12] = 3;
     tsg_dsv4_fused_desc desc;
-    desc.kind = TSG_DSV41_CANDIDATE_SCORES; desc.i0 = 4;
+    desc.kind = TSG_GRAPH_POOL_MAX_1D; desc.i0 = 4;
     compute(pooled, &desc);
     auto * result = (float *) pooled->data;
     require(result[0] == 100 && result[1] == 96 && result[2] == INFINITY, "newest partial block must be pinned");
     require(result[3] == INFINITY && result[4] == -INFINITY && result[5] == -INFINITY, "causal block pooling mismatch");
     require(result[6] == -INFINITY && result[7] == -INFINITY && result[8] == -INFINITY, "unreachable query must not pin a block");
-    auto * topk = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 3);
-    auto * selected = (int32_t *) topk->data;
-    selected[0] = 2; selected[1] = 0; selected[2] = 0; selected[3] = 1; selected[4] = 0; selected[5] = 2;
-    auto * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 10, 3);
-    mask->src[0] = pooled; mask->src[1] = topk;
-    desc.kind = TSG_DSV41_CANDIDATE_MASK;
-    compute(mask, &desc);
-    auto * out = (ggml_fp16_t *) mask->data;
-    for (int i = 0; i < 30; ++i)
-    {
-        const bool kept = (i < 10 && (i < 4 || i >= 8)) || (i >= 10 && i < 14);
-        require(ggml_fp16_to_fp32(out[i]) == (kept ? 0 : -INFINITY), "candidate expansion selected an unreachable block");
-    }
 }
 
 int main()
@@ -188,11 +177,11 @@ int main()
     ggml_context * ctx = ggml_init(params);
     require(ctx != nullptr, "ggml_init failed");
     check_quant(ctx);
-    check_candidates(ctx);
+    check_pool_max(ctx);
     ggml_free(ctx);
 #ifdef TSG_GGML_USE_CUDA
     ggml_backend_free(fused_backend);
     ggml_backend_free(cuda_backend);
 #endif
-    std::puts("DeepSeek V4.1 FP8/FP4/BF16 quantization and candidate-mask tests passed");
+    std::puts("DeepSeek V4.1 FP8/FP4/BF16 quantization (GraphOp.QuantRound) and block pooling (GraphOp.PoolMax1d) tests passed");
 }

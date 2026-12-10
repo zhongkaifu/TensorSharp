@@ -1,11 +1,11 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 //
-// deepseek41-host-file-warm: the pread page-cache warm used for the DeepSeek
-// V4 / V4.1 host-mapped experts and Engram tables, on temporary files, plus the
-// pure load policies next to it (TS_DSV4_WARM_PREAD, TS_HOST_MOE_PIN for DSV4,
-// TS_DSV4_LOAD_DROP_CACHE's automatic rule).
+// host-file-warm: the pread page-cache warm the GLM-5.x, Muse Spark and
+// MiniMax-M3 loaders use for their host-mapped weights, on temporary files, plus
+// the shared upload's page-cache rule (tsg_load_page_cache.h).
 #include "../dsv4_file_warm.h"
+#include "../tsg_load_page_cache.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -25,6 +25,8 @@
 #endif
 
 using namespace tsg_dsv4;
+using tsg_files::decide_drop_cache;
+using tsg_files::drop_cache_decision;
 
 static int g_failures = 0;
 static void check(bool ok, const char * fmt, ...)
@@ -46,50 +48,24 @@ static uint64_t gib_tenths(double gib) { return (uint64_t) (gib * double(GiB)); 
 
 static void test_policies()
 {
-    bool invalid = true;
-    check(resolve_warm_pread(nullptr, &invalid) && !invalid, "unset TS_DSV4_WARM_PREAD must read with pread");
-    check(resolve_warm_pread("", &invalid) && !invalid, "empty TS_DSV4_WARM_PREAD must read with pread");
-    check(resolve_warm_pread("1", &invalid) && !invalid, "TS_DSV4_WARM_PREAD=1 must read with pread");
-    check(!resolve_warm_pread("0", &invalid) && !invalid, "TS_DSV4_WARM_PREAD=0 must restore the touch walks");
-    check(resolve_warm_pread("yes", &invalid) && invalid, "an invalid TS_DSV4_WARM_PREAD must be reported and use the default");
-
-    check(!dsv4_host_expert_pin_requested(nullptr), "unset TS_HOST_MOE_PIN must not pin DSV4 experts");
-    check(!dsv4_host_expert_pin_requested(""), "empty TS_HOST_MOE_PIN must not pin DSV4 experts");
-    check(!dsv4_host_expert_pin_requested("0"), "TS_HOST_MOE_PIN=0 must not pin");
-    check(dsv4_host_expert_pin_requested("1"), "TS_HOST_MOE_PIN=1 must pin DSV4 experts");
-
     // The A40 lane: 263 GiB uploaded, 48.2 GiB experts + 103 GiB Engram mapped,
     // a 326.9 GiB cgroup.
     const uint64_t upload = gib_tenths(263.0), mapped = gib_tenths(151.2), allowance = gib_tenths(326.9);
     drop_cache_decision d = decide_drop_cache(nullptr, upload, mapped, allowance);
     check(d.drop && d.automatic && d.allowance_known, "263 + 151.2 + 8 GiB against 326.9 GiB must drop");
-    const std::string text = describe_drop_cache(d, upload, mapped, allowance);
-    check(text.find("263.0 GiB") != std::string::npos && text.find("151.2 GiB") != std::string::npos &&
-          text.find("326.9 GiB") != std::string::npos && text.find("8.0 GiB") != std::string::npos,
-          "the automatic drop-cache line must name every number: %s", text.c_str());
-    check(text.find("dropping") != std::string::npos, "the drop line must say it drops: %s", text.c_str());
-    // docs/models/deepseek41.md quotes this line; keep them identical.
-    check(text == "dropping each uploaded chunk's page cache (automatic: 263.0 GiB upload + 151.2 GiB host-mapped + "
-                  "8.0 GiB headroom exceeds the 326.9 GiB allowance; TS_DSV4_LOAD_DROP_CACHE=0 overrides)",
-          "the documented drop-cache line changed: %s", text.c_str());
 
     d = decide_drop_cache(nullptr, gib_tenths(80.0), 0, allowance);
     check(!d.drop && d.automatic, "80 + 0 + 8 GiB against 326.9 GiB must keep the cache");
-    const std::string keep = describe_drop_cache(d, gib_tenths(80.0), 0, allowance);
-    check(keep.find("keeping") != std::string::npos && keep.find("80.0 GiB") != std::string::npos &&
-          keep.find("326.9 GiB") != std::string::npos, "the keep line must name the numbers: %s", keep.c_str());
 
     d = decide_drop_cache(nullptr, upload, mapped, 0);
     check(!d.drop && d.automatic && !d.allowance_known, "an unknown allowance must keep the cache");
-    check(describe_drop_cache(d, upload, mapped, 0).find("unknown") != std::string::npos,
-          "the unknown-allowance line must say so");
 
     d = decide_drop_cache("0", upload, mapped, allowance);
-    check(!d.drop && !d.automatic, "TS_DSV4_LOAD_DROP_CACHE=0 must keep the cache");
+    check(!d.drop && !d.automatic, "an override of 0 must keep the cache");
     d = decide_drop_cache("1", gib_tenths(80.0), 0, allowance);
-    check(d.drop && !d.automatic, "TS_DSV4_LOAD_DROP_CACHE=1 must drop");
+    check(d.drop && !d.automatic, "an override of 1 must drop");
     d = decide_drop_cache("", gib_tenths(80.0), 0, allowance);
-    check(!d.drop && d.automatic, "an empty TS_DSV4_LOAD_DROP_CACHE is the automatic rule");
+    check(!d.drop && d.automatic, "an empty override is the automatic rule");
     // Exactly at the boundary the load still fits.
     d = decide_drop_cache(nullptr, 100 * GiB, 18 * GiB, 126 * GiB);
     check(!d.drop, "upload + mapped + headroom == allowance fits");
@@ -576,11 +552,6 @@ static void test_file_warm()
         check(!r.ok, "a range naming an unknown file must fail");
     }
 
-    // The TS_DSV4_WARM_PREAD=0 control walk leaves the range resident too.
-    evict(a);
-    touch_prefault_spans({ { (const volatile char *) ma.at(192), (size_t) (a_size - 192) } }, 3, (size_t) (2 * MiB));
-    const double touched = residency(ma.at(192), a_size - 192);
-    if (strict) check(touched == 1.0, "touch_prefault_spans left residency %.3f", touched);
 }
 
 int main()

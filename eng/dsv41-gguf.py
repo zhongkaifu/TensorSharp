@@ -104,7 +104,7 @@ def load_engram(weights):
 
     source = candidate_value("candidate_source_layer", candidate)
     # Unsloth's 1017 GGUFs spell the budget candidate_top_k_blocks; TensorSharp's own files
-    # candidate_top_k. A file with both must not let them disagree (as the native loader).
+    # candidate_top_k. A file with both must not let them disagree (as Dsv41EngramData, the runtime's loader).
     topk = candidate_value("candidate_top_k_blocks", candidate_value("candidate_top_k", 2048)) if source >= 0 else 0
     if source >= 0 and candidate_value("candidate_top_k", topk) != topk:
         raise ValueError("deepseek41.attention.indexer.candidate_top_k_blocks disagrees with candidate_top_k")

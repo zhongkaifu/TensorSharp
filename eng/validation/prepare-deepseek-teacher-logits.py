@@ -118,7 +118,7 @@ def build_plan(native_sha):
                          'media': 'Excluded; needs pinned image embeddings/masks plus vision companion and native vision API'},
             'gates': {'identity_and_positions': 'exact required', 'finite_logits': 'all vocabulary elements required',
                       'existing_fixture_allclose_diagnostic': {'atol': 2e-5, 'rtol': 2e-5,
-                           'source': 'eng/tests/dsv41-inference.py', 'scope': 'Predeclared diagnostic; not an established full-Q4KM release bound'},
+                           'source': 'the legacy fixture check eng/tests/dsv41-inference.py (removed with the legacy engine)', 'scope': 'Predeclared diagnostic; not an established full-Q4KM release bound'},
                       'native_tp_pairwise_1e_5': 'Original failed checkpoint fixture gate remains failed; untouched',
                       'argmax': 'Record every mismatch and both top1 margins; do not resume separate generated paths',
                       'kl_rms_full_model_limits': 'No established limits found; descriptive until independently reviewed',

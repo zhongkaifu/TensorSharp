@@ -63,14 +63,13 @@ def main():
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=a.gpus, TENSORSHARP_GGML_NO_UPDATE='1',
                DOTNET_ROOT=str(a.dotnet.parent), DOTNET_CLI_TELEMETRY_OPTOUT='1',
                PYTHONDONTWRITEBYTECODE='1', OMP_NUM_THREADS='2', OPENBLAS_NUM_THREADS='2',
-               MKL_NUM_THREADS='2', TS_DSV4_THREADS='2', TS_DSV41_ENGRAM_THREADS='2')
+               MKL_NUM_THREADS='2')
     env['PATH'] = str(a.dotnet.parent) + ':/usr/local/cuda/bin:' + env['PATH']
     for name in ('GGML_CUDA_CUBLAS_COMPUTE_TYPE', 'NVIDIA_TF32_OVERRIDE'):
         env.pop(name, None)
     report['environment_overrides'] = {k: v for k, v in env.items()
         if k in ('CUDA_VISIBLE_DEVICES', 'TENSORSHARP_GGML_NO_UPDATE', 'DOTNET_ROOT',
-                 'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
-                 'TS_DSV4_THREADS', 'TS_DSV41_ENGRAM_THREADS', 'PYTHONDONTWRITEBYTECODE')}
+                 'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'PYTHONDONTWRITEBYTECODE')}
 
     def save():
         (out / 'build.json').write_text(json.dumps(report, indent=2) + '\n')
@@ -124,8 +123,6 @@ def main():
             'status': 'failed' if any(managed_codes) else 'passed',
             'managed_assemblies': report['managed_assemblies'],
             'source_manifest_sha256': a.source_manifest_sha256}, indent=2) + '\n')
-        run('c-abi-boundary', ['python3', 'eng/tests/dsv4-execution-boundary.py', '--library', library,
-                              '--report', out / 'c-abi-boundary.json'])
         run('native-ctest', ['ctest', '--test-dir', build, '-V', '--output-on-failure', '-j', '1',
                              '--output-junit', out / 'native-tests.xml'])
         junit = ET.parse(out / 'native-tests.xml')

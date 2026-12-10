@@ -489,7 +489,7 @@ def source_of(owners: list[int], layer: int):
 
 
 # ---------------------------------------------------------------------------
-# Loader ports (dsv41_engram_gguf.h / Dsv41EngramData.cs)
+# Loader ports (Dsv41EngramData.cs, the runtime's loader; the deleted native loader made the same checks)
 # ---------------------------------------------------------------------------
 
 def _array_u64(values: dict, key: str, max_count: int) -> list[int]:
@@ -688,9 +688,9 @@ def ggml_gguf_layout(header: GgufHeader) -> dict:
 
 
 def loader_contract(values: dict, shapes: dict | None) -> list[dict]:
-    """The load-time checks of the native loader (ggml_ops_deepseek4.cpp, dsv41_engram_gguf.h)
-    and the managed one (Dsv41EngramData.Load, DeepSeek4CudaExecutor.LoadEngramMetadata),
-    evaluated against a header. shapes=None means no tensor table is available; checks that
+    """The load-time checks of the DeepSeek V4.1 loader (Dsv41EngramData.Load, which the runtime family
+    DeepSeek41RuntimeModel loads through; the deleted legacy native and direct-CUDA loaders made the same
+    checks), evaluated against a header. shapes=None means no tensor table is available; checks that
     need tensors are then reported as unchecked, never as passed."""
     checks = []
 
@@ -798,9 +798,9 @@ def loader_contract(values: dict, shapes: dict | None) -> list[dict]:
     check("cache-sharing topology and candidate source", topology)
 
     def budget_agreement():
-        # The PR #306-era loaders (dsv41_engram_gguf.h and Dsv41EngramData.cs before the 1017 work,
+        # The PR #306-era loaders (the legacy native loader and Dsv41EngramData.cs before the 1017 work,
         # i.e. the ggml_cuda reference build) read candidate_top_k only, with default 2048. The
-        # current ones read candidate_top_k_blocks first. Both must arrive at the same budget, or
+        # current one reads candidate_top_k_blocks first. Both must arrive at the same budget, or
         # the reference prunes differently from the engine it validates.
         if "candidate" not in topo_box:
             raise _Unchecked("the cache-sharing topology check did not pass")
@@ -841,7 +841,7 @@ def loader_contract(values: dict, shapes: dict | None) -> list[dict]:
             if f"blk.{il}.indexer.attn_q_b.weight" in shapes:
                 names.append("indexer.proj.weight")
             if il in engram_ids:
-                if f"blk.{il}.engram_gate.weight" in shapes:   # the native loader's own test
+                if f"blk.{il}.engram_gate.weight" in shapes:   # llama.cpp's layout: q*k fused into engram_gate
                     names += ["engram_gate.weight", "engram_kv.weight"]
                 else:
                     names += ["engram_q.weight", "engram_k.weight", "engram_wkv.weight"]
@@ -884,18 +884,16 @@ def _change(plan, key, action, old, new, note=""):
 
 
 def _candidate_budget(kvs, plan, new_ratios, override) -> dict:
-    """The candidate-pruning budget both loaders will read, and the first token it prunes at.
+    """The candidate-pruning budget the loaders will read, and the first token it prunes at.
 
-    Native load_engram_gguf (dsv41_engram_gguf.h:246-252) and managed
-    Dsv41EngramData.Load read candidate_top_k_blocks, else candidate_top_k, else
-    2048, and candidate_block_size, else 8. Their PR #306-era versions (the
-    ggml_cuda reference build) read candidate_top_k only, else 2048; make_plan
-    writes candidate_top_k whenever that default would be wrong, so both
-    generations read the budget returned here. ggml_cuda builds the candidate mask
-    only once the candidate source holds more than blocks x block_size compressed
-    rows (ggml_ops_deepseek41.inc:311); the direct engine ranks blocks at every
-    length but keeps all of them until then (ts_dsv41_candidate_f32). Shorter
-    contexts therefore never exercise pruning.
+    Dsv41EngramData.Load (the runtime family's loader) reads candidate_top_k_blocks,
+    else candidate_top_k, else 2048, and candidate_block_size, else 8. The PR
+    #306-era loaders (the ggml_cuda reference build) read candidate_top_k only,
+    else 2048; make_plan writes candidate_top_k whenever that default would be
+    wrong, so both generations read the budget returned here. The runtime builds
+    the candidate mask only once the candidate source holds more than
+    blocks x block_size compressed rows (DeepSeek41RuntimeModel.Attention.cs, as
+    the deleted legacy engines did), so shorter contexts never exercise pruning.
     """
     def read(key):
         return _int(kvs[key], key) if key in kvs else None

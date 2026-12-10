@@ -2,8 +2,8 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 //
 // A tiny DeepSeek V4.1 DSpark block drafter (`deepseek41-dspark`) for Dsv41PrefillSplitFixture's target, written in
-// process so the drafter goldens need no Python (eng/tests/dsv41-dspark-inference.py writes the same layout for the
-// Python fixture's target). Three V4.1-geometry stages (`mtp.{s}.*`: hyper-connections, the 512-wide K=V attention
+// process so the drafter goldens need no Python (the removed eng/tests/dsv41-dspark-inference.py wrote the same layout
+// for the Python fixture's target). Three V4.1-geometry stages (`mtp.{s}.*`: hyper-connections, the 512-wide K=V attention
 // with sinks and the grouped output LoRA, a 3-expert MoE with a shared expert) read the target's attention inputs of
 // layers 1, 3 and 4 through `main_proj`; the last stage carries the Markov head and the confidence head; block size 5.
 // Values are seeded noise that depends only on each tensor's name; every tensor is F32, as the Python writer's are.

@@ -2,8 +2,8 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 // Exact positional reads of model files: a requested byte range read whole, a partial read continued from the first unread
 // byte, transient errors retried a few times with backoff, a seek never mistaken for a read. Shared by every loader that
-// reads checkpoint bytes itself (the weight-file upload, ggml_ops_weight_files.cpp; the legacy DeepSeek loader and the
-// loaders that took its readers: dsv4_exact_read.h aliases these names until the legacy goes).
+// reads checkpoint bytes itself (the weight-file upload, ggml_ops_weight_files.cpp; the page-cache warm, dsv4_file_warm.h,
+// through dsv4_exact_read.h's aliases).
 #pragma once
 
 #include <cerrno>

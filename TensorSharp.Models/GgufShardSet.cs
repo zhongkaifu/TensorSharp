@@ -119,8 +119,7 @@ namespace TensorSharp.Models
         /// copies) sees that row range as a tensor of its own and no byte is copied. The source
         /// entry is removed, so nothing can also stream, stage or buffer the whole tensor beside
         /// its views. This is how llama.cpp's combined DeepSeek V4.1 Engram table becomes the
-        /// per-layer tables the executors read, as the native loader does it
-        /// (ggml_ops_deepseek4.cpp).
+        /// per-layer tables the executors read, as the removed DeepSeek V4.1 native loader did.
         /// </summary>
         /// <remarks>
         /// The table's files must each be ONE shard (<see cref="GgufFile.OpenWithoutSiblingShards"/>):

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run pinned official V4.1 vision.py against a prepared lossless vision GGUF.
 
-Creates an oracle fixture consumable by eng/tests/dsv41-vision.py. Only the
-vision tower/projector is materialized; original text weights are unnecessary.
+Creates an oracle fixture in eng/dsv41-vision-fixture.py's layout (manifest.json and
+patches/features/complete-span F32 files) for comparing a vision tower with the official
+one. Only the vision tower/projector is materialized; original text weights are unnecessary.
 The source directory must contain pinned official vision.py/image_processor.py.
 Use --image for real preprocessing or --grid H W for a small numerical probe.
 """

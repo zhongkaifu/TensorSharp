@@ -8,7 +8,7 @@
 // ---------------------------------------------------------------------------
 // GLM (glm-dsa) whole-model executor for the GGML backends.
 //
-// Like ggml_ops_deepseek4.cpp — and for the same reason — this is a
+// Like the removed DeepSeek V4.1 native engine it was modelled on, this is a
 // self-contained model runtime rather than a per-op fused path: GLM-5.2 is
 // 744B parameters (226 GiB at IQ2_XXS), so its weights have to be placed
 // across every visible GPU and every token has to be one graph submission.

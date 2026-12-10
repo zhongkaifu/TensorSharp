@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write a small, deterministic V4.1 GGUF for native/reference trace comparison.
+"""Write a small, deterministic V4.1 GGUF for comparing an implementation with eng/dsv41-reference.py.
 
 Exercises both compression ratios, shared caches, candidate filtering, delayed
 hyper-connections, Engram, and mixed Q2_K/Q8_0/F32 weight storage. Not a language
@@ -19,7 +19,7 @@ def main():
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--f32", action="store_true", help="Store identical dequantized weights as F32 to isolate architecture from quantized matmul rounding")
     parser.add_argument("--cuda-index", action="store_true", help="Use 128-dimensional, 32-head indexing supported by the CUDA index kernel")
-    parser.add_argument("--cuda-attn", action="store_true", help="Use the 512-wide shared K(=V) head the direct-CUDA engine requires (implies --cuda-index)")
+    parser.add_argument("--cuda-attn", action="store_true", help="Use the published checkpoint's 512-wide shared K(=V) head (implies --cuda-index)")
     parser.add_argument("--q8", action="store_true", help="Store every quantized weight as Q8_0 instead of Q2_K where the row divides: near-lossless, so implementations can be compared at a tight tolerance, and it is a type every backend's expert kernels accept")
     parser.add_argument("--k-mix", action="store_true", help="Store the down projections (routed and shared) as Q3_K beside Q2_K everywhere else, the type mix of the published Q2_K checkpoint")
     parser.add_argument("--index-topk", type=int, default=2, help="Use 512 to exercise the real checkpoint's gather/bucket boundary")
@@ -57,8 +57,8 @@ def main():
     if args.cuda_index or args.cuda_attn:
         c["index_n_heads"], c["index_head_dim"] = 32, 128
     if args.cuda_attn:
-        # The direct-CUDA engine specializes its attention kernel to a 512-wide
-        # shared head, so a fixture meant to exercise it has to use that width.
+        # The published checkpoint's attention width (key_length 512); the deleted
+        # direct-CUDA engine specialized its attention kernel to it.
         c["head_dim"], c["qk_rope_head_dim"] = 512, 64
     tokens = [f"t{i}" for i in range(c["vocab_size"])]
     (args.output_dir / "deepseek41.config.json").write_text(json.dumps(dict(config=config, fixture=True), indent=2) + "\n")

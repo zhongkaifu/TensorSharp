@@ -4,7 +4,7 @@ The synthetic sources are written with gguf-py's GGUFWriter and the outputs are 
 back with gguf-py's GGUFReader, so the tool's own GGUF reader/writer is checked
 against an independent implementation. The Engram oracle below follows
 eng/dsv41-reference.py (XOR-reduced products, absolute head offsets), not the
-tool's port of the native loader.
+tool's port of the loader.
 """
 import builtins
 import contextlib
@@ -440,7 +440,7 @@ class TruncateTests(unittest.TestCase):
         self.assert_same_rows(src, out, sf, of, source_table, table, [(0, 0), (2, 1)])
 
     def assert_same_rows(self, src, out, sf, of, source_table, table, layer_pairs):
-        """Independent oracle and the tool's native-loader port must both map every
+        """Independent oracle and the tool's loader port must both map every
         sequence to rows whose bytes are identical in the full and truncated tables."""
         src_header, out_header = tool.SourceModel(src), tool.GgufHeader(out)
         src_layout = tool.engram_layout(src_header.kvs, {n: t.shape for n, t in src_header.tensors.items()})
@@ -876,8 +876,8 @@ class TruncateTests(unittest.TestCase):
         self.assertEqual((bf[p + "candidate_top_k_blocks"][1], bf[p + "candidate_top_k"][1]), (12, 12))
 
     def test_candidate_budget_is_read_alike_by_pr306_loaders(self):
-        # The PR #306-era loaders (dsv41_engram_gguf.h / Dsv41EngramData.cs; the ggml_cuda reference
-        # build on the pods) read candidate_top_k only, default 2048; the current ones read
+        # The PR #306-era loaders (the legacy native loader / Dsv41EngramData.cs; the ggml_cuda reference
+        # build on the pods) read candidate_top_k only, default 2048; the current one reads
         # candidate_top_k_blocks first. S8 round 4 wrote the override into candidate_top_k_blocks
         # alone: the reference kept every block while the current loaders pruned.
         p = "deepseek41.attention.indexer."

@@ -61,20 +61,13 @@ Lanes are not held to each other. For the record, typical cross-backend medians 
 (`cpu` vs `ggml_cpu`, F32) and 3e-4 to 6e-3 (Metal vs the CPU lanes, F32), with single outputs up to 0.53 where a router or
 indexer near-tie picks differently.
 
-Regenerate (seconds per lane; build the test project first):
+The lanes were frozen with `eng/validation/freeze-deepseek-goldens.sh` (the Mac lanes `cpu`, `ggml_cpu` and
+`ggml_metal`; `ggml_cuda` on a CUDA box). `TS_TEST_FREEZE_DEEPSEEK_CASES=v41v/` (a comma list of case-name prefixes) froze
+only those cases, merged into the lanes' files beside the ones already there (stage S7 added the vision cases this way,
+2026-12-03: `ggml_cpu` and `ggml_metal` from `wip/dsv4-vision`; legacy V4.1's `LoadVisionEncoder` named the Metal backend
+"Metal", which no ggml registry matches ("MTL"), so the writer attached the legacy encoder under the registry's name
+there). Every vision case repeated byte for byte in the writer and in a second process, exact and `@yoco` (a visual call
+ran exact in the legacy, so only `image-calls`' text call differs).
 
-```bash
-TENSORSHARP_GGML_NO_UPDATE=1 dotnet build InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release -nodeReuse:false
-TS_TEST_FREEZE_PROVENANCE="<commit>, ggml <rev>" eng/validation/freeze-deepseek-goldens.sh            # Mac: cpu ggml_cpu ggml_metal
-TS_TEST_FREEZE_PROVENANCE="<commit>, ggml <rev>" eng/validation/freeze-deepseek-goldens.sh ggml_cuda  # a CUDA box
-```
-
-`TS_TEST_FREEZE_DEEPSEEK_CASES=v41v/` (a comma list of case-name prefixes) freezes only those cases, merged into the lanes'
-files beside the ones already there (stage S7 added the vision cases this way, 2026-12-03: `ggml_cpu` and `ggml_metal` from
-`wip/dsv4-vision`; legacy V4.1's `LoadVisionEncoder` names the Metal backend "Metal", which no ggml registry matches ("MTL"),
-so the writer attaches the legacy encoder under the registry's name there, `DeepSeek41LegacyVision`). Every vision case
-repeats byte for byte in the writer and in a second process, exact and `@yoco` (a visual call runs exact in the legacy, so
-only `image-calls`' text call differs).
-
-The writer (`DeepSeekGoldenWriterTests`, a Bench test that runs only with `TS_TEST_FREEZE_DEEPSEEK_GOLDENS`) goes with the
-legacy code; after that these files are the record.
+The writer (`DeepSeekGoldenWriterTests`) and the script went with the legacy code in stage S11; these files are the
+record and cannot be regenerated.
