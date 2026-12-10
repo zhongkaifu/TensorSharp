@@ -16,8 +16,11 @@ namespace InferenceWeb.Tests;
 /// A prompt-width offloaded MoE layer streamed to a discrete device a group of experts at a time (the host-expert seam's
 /// bounded staging) computes what the whole-stack graph computes: each route's product from the same rows and expert
 /// bytes, written to the route's row, and the routes summed in the whole-stack graph's own order (route 0 + route 1, then
-/// + route 2, ...). One group is that graph's tile structure exactly; several groups run the same nodes on fewer routes a
-/// launch.
+/// + route 2, ...). The products round differently, not the sums: ggml-cuda's MMQ sizes its tiles by the columns an
+/// expert gets on average (routes / experts in the launch), and its stream-k split of K follows the tile count, so a
+/// launch over fewer experts, or over one route a column instead of a token's routes, adds the same products in another
+/// order. Each grouping is the same bits run to run, and every grouping is the whole-stack graph's result within F32
+/// rounding (relative L2 ~5e-8 on an A40; the host's own evaluation of the layer is 2e-3 to 2e-2 away).
 /// </summary>
 public sealed class HostExpertGroupedStreamTests
 {
@@ -25,6 +28,25 @@ public sealed class HostExpertGroupedStreamTests
     internal const int IQ2_XXS = 16;    // 66 bytes a block of 256
 
     internal const int Hidden = 512, Ff = 256, Experts = 16, Used = 4, Rows = 192;
+
+    // F32 rounding of the products' order, far below what a misrouted, missing or misweighted route moves (see the guard).
+    private const double RoundingBound = 1e-5;
+
+    private readonly Xunit.Abstractions.ITestOutputHelper _output;
+
+    public HostExpertGroupedStreamTests(Xunit.Abstractions.ITestOutputHelper output) => _output = output;
+
+    private static double RelL2(float[] actual, float[] expected)
+    {
+        double num = 0, den = 0;
+        for (int i = 0; i < expected.Length; i++)
+        {
+            double d = (double)actual[i] - expected[i];
+            num += d * d;
+            den += (double)expected[i] * expected[i];
+        }
+        return Math.Sqrt(num / den);
+    }
 
     internal static byte[] Stack(int type, long ne0, long ne1, int experts, int seed)
     {
@@ -137,14 +159,22 @@ public sealed class HostExpertGroupedStreamTests
         long calls = GgmlBasicOps.MoeGroupedStreamCalls();
 
         float[] whole = Run(type, gate, up, down, x, ids, w, limit, -1);
-        float[] oneGroup = Run(type, gate, up, down, x, ids, w, limit, perExpert * Experts);
-        float[] fourGroups = Run(type, gate, up, down, x, ids, w, limit, perExpert * 4);
-        float[] oddGroups = Run(type, gate, up, down, x, ids, w, limit, perExpert * 3);
-
-        Assert.True(GgmlBasicOps.MoeGroupedStreamCalls() >= calls + 3, "the grouped stream did not run");
         Assert.All(whole, v => Assert.True(float.IsFinite(v)));
-        Assert.Equal(whole, oneGroup);
-        Assert.Equal(whole, fourGroups);
-        Assert.Equal(whole, oddGroups);
+        foreach ((string name, long staging) in new[] { ("one group", perExpert * Experts), ("groups of 4", perExpert * 4), ("groups of 3", perExpert * 3) })
+        {
+            float[] grouped = Run(type, gate, up, down, x, ids, w, limit, staging);
+            Assert.Equal(grouped, Run(type, gate, up, down, x, ids, w, limit, staging));
+            double rel = RelL2(grouped, whole);
+            _output.WriteLine($"type {type}, limit {limit}, {name}: relL2 {rel:E2} against the whole-stack graph");
+            Assert.True(rel <= RoundingBound, $"{name}: relL2 {rel:E2} against the whole-stack graph");
+        }
+        Assert.True(GgmlBasicOps.MoeGroupedStreamCalls() >= calls + 6, "the grouped stream did not run");
+
+        // The bound is no formality: one route of one row with no weight lands far outside it.
+        float[] dropped = (float[])w.Clone();
+        dropped[0] = 0f;
+        double moved = RelL2(Run(type, gate, up, down, x, ids, dropped, limit, perExpert * 4), whole);
+        _output.WriteLine($"type {type}, limit {limit}, route 0 dropped: relL2 {moved:E2}");
+        Assert.True(moved > 100 * RoundingBound, $"dropping a route moved the output by relL2 {moved:E2} only");
     }
 }
