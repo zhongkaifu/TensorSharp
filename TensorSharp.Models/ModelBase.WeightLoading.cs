@@ -78,6 +78,16 @@ namespace TensorSharp.Models
         protected void LoadAdditionalWeights(GgufFile file, Func<string, string> rename)
         {
             ArgumentNullException.ThrowIfNull(file);
+            // The file's pages in parallel first, as LoadWeights warms the model's: the reads below and the first use of the
+            // mapped views (a drafter's first draft uploads its stages' experts) otherwise fault the file in at one stream's speed
+            // (DeepSeek V4.1's 7.6 GB Q8_0 DSpark drafter: a first request's draft took 7.6 s on four A40s, page cache cold).
+            file.PrefaultFileCache(info =>
+            {
+                string name = rename == null ? info.Name : rename(info.Name);
+                if (name == null) return false;
+                var named = new GgufTensorInfo { Name = name, Shape = info.Shape, Type = info.Type, Offset = info.Offset };
+                return ShouldLoadWeight(named) && ShouldPrefaultWeight(named);
+            }, logProgress: false);
             var (f32, quant, quantBytes, _, _) = LoadTensorsFrom(file, rename);
             Console.WriteLine($"  {System.IO.Path.GetFileName(file.FilePaths[0])}: {f32} F32 and {quant} quantized tensors ({quantBytes / 1024 / 1024} MB).");
         }
