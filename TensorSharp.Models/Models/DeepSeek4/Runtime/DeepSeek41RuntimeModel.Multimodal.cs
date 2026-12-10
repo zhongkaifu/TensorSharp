@@ -260,8 +260,8 @@ namespace TensorSharp.Models
         }
     }
 
-    /// <summary>What <see cref="DeepSeek41MultimodalPrompt"/> needs of a V4.1 model with image input: the legacy
-    /// <see cref="DeepSeek41Model"/> and the runtime <see cref="DeepSeek41RuntimeModel"/>.</summary>
+    /// <summary>What <see cref="DeepSeek41MultimodalPrompt"/> needs of a V4.1 model with image input
+    /// (<see cref="DeepSeek41RuntimeModel"/>).</summary>
     internal interface IDeepSeek41Vision
     {
         bool IsVisionEncoderLoaded { get; }

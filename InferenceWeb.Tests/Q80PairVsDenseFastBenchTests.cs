@@ -25,7 +25,7 @@ public sealed class Q80PairVsDenseFastBenchTests
 
     public Q80PairVsDenseFastBenchTests(ITestOutputHelper output) => _output = output;
 
-    private static IntPtr Ptr(Tensor t) => Dsv4CudaEngine.Ptr(t);
+    private static IntPtr Ptr(Tensor t) => CudaStorage.DevicePtrOf(t);
 
     private static double GraphMicros(IntPtr stream, Action<int> launch, int n, int reps)
     {

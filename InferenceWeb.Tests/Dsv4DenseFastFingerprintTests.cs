@@ -24,7 +24,7 @@ public sealed class Dsv4DenseFastFingerprintTests
 
     public Dsv4DenseFastFingerprintTests(ITestOutputHelper output) => _output = output;
 
-    private static IntPtr Ptr(Tensor t) => Dsv4CudaEngine.Ptr(t);
+    private static IntPtr Ptr(Tensor t) => CudaStorage.DevicePtrOf(t);
 
     [CudaTheory]
     [InlineData((int)GgmlTensorType.IQ4_XS, 2560, 10240)]

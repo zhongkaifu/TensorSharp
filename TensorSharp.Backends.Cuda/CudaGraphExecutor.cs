@@ -5006,7 +5006,7 @@ namespace TensorSharp.Cuda
         /// V4.1's sqrt-softplus gating, a selection bias [E], the weights' scale, the clamped SwiGLU) on the direct DeepSeek
         /// engine's kernels: ts_dsv4_moe_select_f32 (the top K of score + bias, the unbiased scores as the weights, renormalized
         /// with the sum floored at 6.1035e-5 and scaled) and CudaMoe.Experts with the clamp, the selection and the experts the
-        /// legacy engine ran (Dsv4CudaEngine.MoeFfn). Decode steps and verify windows (up to <see cref="DecodeExpertRows"/>
+        /// legacy direct-CUDA engine ran (its MoeFfn, deleted in stage S11). Decode steps and verify windows (up to <see cref="DecodeExpertRows"/>
         /// rows) take the per-(token, expert) decode kernels through a scratch kept per geometry, so a recorded step replays
         /// them and a row computes what it computes alone; a prompt chunk groups its slots by expert on the device. Nothing
         /// is read back (the region's ops read the routes back three times a layer). False (the region's ops run) for given

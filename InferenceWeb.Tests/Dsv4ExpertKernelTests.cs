@@ -99,7 +99,7 @@ public sealed class Dsv4ExpertKernelTests
         using var gateOut = new Tensor(allocator, DType.Float32, sel.Length, Rows);
         using var upOut = new Tensor(allocator, DType.Float32, sel.Length, Rows);
 
-        kernels.MoeMma(Dsv4CudaEngine.Ptr(gateW) + weightOffset, Dsv4CudaEngine.Ptr(upW) + weightOffset, actT, countsT,
+        kernels.MoeMma(CudaStorage.DevicePtrOf(gateW) + weightOffset, CudaStorage.DevicePtrOf(upW) + weightOffset, actT, countsT,
             offsetsT, slotTokenT, gateOut, upOut, ggmlType, Rows, inDim, rowBytes, Experts, allocator.Stream.Handle);
         allocator.Stream.Synchronize();
 
@@ -114,7 +114,7 @@ public sealed class Dsv4ExpertKernelTests
                 slotAct[s, k] = 0.5f * MathF.Cos(0.021f * (k + 7) * (s + 1));
         using var slotActT = Up(allocator, slotAct);
         using var downOut = new Tensor(allocator, DType.Float32, sel.Length, Rows);
-        kernels.MoeMma(Dsv4CudaEngine.Ptr(gateW) + weightOffset, IntPtr.Zero, slotActT, countsT, offsetsT, null,
+        kernels.MoeMma(CudaStorage.DevicePtrOf(gateW) + weightOffset, IntPtr.Zero, slotActT, countsT, offsetsT, null,
             downOut, null, ggmlType, Rows, inDim, rowBytes, Experts, allocator.Stream.Handle);
         allocator.Stream.Synchronize();
         AssertMatches("slot-ordered", gate, ggmlType, rowBytes, inDim, counts, offsets, s => Row(slotAct, s),
@@ -175,9 +175,9 @@ public sealed class Dsv4ExpertKernelTests
         using var selT = Up(allocator, sel);
         using var gateOut = new Tensor(allocator, DType.Float32, sel.Length, Rows);
         using var upOut = new Tensor(allocator, DType.Float32, sel.Length, Rows);
-        allocator.Kernels.LaunchQuantizeQ81Rows(Dsv4CudaEngine.Ptr(actT), Dsv4CudaEngine.Ptr(actQ), inDim, nt,
+        allocator.Kernels.LaunchQuantizeQ81Rows(CudaStorage.DevicePtrOf(actT), CudaStorage.DevicePtrOf(actQ), inDim, nt,
             allocator.Stream.Handle, warpCooperative: true);
-        kernels.MoeGateUpDecode(Dsv4CudaEngine.Ptr(gateW) + weightOffset, Dsv4CudaEngine.Ptr(upW) + weightOffset, actQ, selT,
+        kernels.MoeGateUpDecode(CudaStorage.DevicePtrOf(gateW) + weightOffset, CudaStorage.DevicePtrOf(upW) + weightOffset, actQ, selT,
             gateOut, upOut, ggmlType, Rows, inDim, rowBytes, nt, Used, allocator.Stream.Handle);
         allocator.Stream.Synchronize();
 

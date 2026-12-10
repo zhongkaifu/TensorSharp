@@ -320,6 +320,70 @@ public sealed class DeepSeek41ThinkingTurnReuseTests
             enablePrefixCache: false).Tokens, turn2.Tokens);
     }
 
+    /// <summary>
+    /// The same conversation shape on the runtime family itself (<see cref="DeepSeek41RuntimeModel"/>) over the in-process V4.1
+    /// fixture (<see cref="DeepSeekGoldens"/>: sliding window 128, compress ratios 0, 2, 2, 1, 1) on the managed backend. Every
+    /// turn generates past the window, so the rewind to the previous prompt reaches rows the live window no longer holds; the
+    /// answers are compared with a second model that prefills every prompt cold. Ported from the legacy native executor's
+    /// fixture test in stage S11.
+    /// </summary>
+    [Fact]
+    public void RuntimeFixture_ThinkingTurnsReuseThePreviousPrompt_AndAnswerLikeAColdRun()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "ts-dsv41-thinking-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = DeepSeekGoldens.WriteFixture("v41", dir);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+            // Past the 128-row window: the rewind to the previous prompt reaches rows the live window no longer holds.
+            const int Generate = 136;
+            var logger = new RecordingLogger();
+            using var model = DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu);
+            using var session = new CliInferenceSession(model, Config, logger);
+            using var coldModel = DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu);
+            using var cold = new CliInferenceSession(coldModel, Config, NullLogger.Instance);
+
+            // Token ids stand in for a rendered conversation: each next prompt is the previous one without its last token
+            // (the think marker), a token the cache never held (</think>), part of the answer, then a question. The fixture is
+            // not a language model, so the question is chosen until a cold run generates all of the turn: a turn that stopped
+            // early would rewind within the live window.
+            List<int>? previous = null;
+            List<int> history = new();
+            for (int turn = 0; turn < 3; turn++)
+            {
+                List<int>? prompt = null;
+                CliInferenceSession.Result? expected = null;
+                for (int variant = 0; variant < 64 && prompt == null; variant++)
+                {
+                    var candidate = history.Concat(Enumerable.Range(0, turn == 0 ? 41 : 9)
+                        .Select(i => 2 + (turn * 61 + variant * 97 + i * 37 + 11) % 250)).ToList();
+                    var run = cold.Generate(candidate, Generate, SamplingConfig.Greedy, cancellationToken: timeout.Token,
+                        enablePrefixCache: false);
+                    if (run.Tokens.Count == Generate) (prompt, expected) = (candidate, run);
+                }
+                Assert.True(prompt != null, $"no question of turn {turn + 1} ran the whole {Generate} tokens");
+
+                var result = session.Generate(prompt!, Generate, SamplingConfig.Greedy, cancellationToken: timeout.Token);
+                if (previous == null)
+                    Assert.Equal(0, result.Completion.PrefixCacheReusedTokens);
+                else
+                    Assert.True(result.Completion.PrefixCacheReusedTokens > 0,
+                        $"turn {turn + 1} reused nothing of the {previous.Count - 1} tokens it shares with the previous prompt");
+                Assert.Equal(expected!.Tokens, result.Tokens);
+
+                previous = prompt!;
+                history = prompt!.Take(prompt!.Count - 1).Append(253).Concat(result.Tokens.Take(12)).ToList();
+            }
+            Assert.DoesNotContain(logger.Messages, m => m.Contains("declined at execution time", StringComparison.Ordinal)
+                                                        || m.Contains("was revoked before execution", StringComparison.Ordinal));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+        }
+    }
+
     [Fact]
     public void ATruncateTheModelRefusesAtExecution_ReprefillsAndStillAnswersLikeAColdRun()
     {

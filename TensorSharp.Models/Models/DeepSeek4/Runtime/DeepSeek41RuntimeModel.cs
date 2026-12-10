@@ -33,8 +33,8 @@ namespace TensorSharp.Models
     /// <item><b>YOCO bounded replay</b> as the runtime's row replay (<see cref="StandardDecoderModel.RowReplay"/>): from the first
     /// ratio-1 layer on, a prompt call computes its last <c>TS_DSV41_YOCO_KEEP</c> (default 140) positions only.</item>
     /// </list>
-    /// Until the switch (stage S10) the descriptor builds the legacy model; tests build this one through
-    /// <see cref="DeepSeek41Architecture.CreateRuntimeModel"/>.
+    /// The descriptor builds it (stage S10) through <see cref="DeepSeek41Architecture.CreateRuntimeModel"/>; the legacy model went in
+    /// stage S11.
     /// </summary>
     internal sealed partial class DeepSeek41RuntimeModel : DeepSeek4RuntimeModel
     {

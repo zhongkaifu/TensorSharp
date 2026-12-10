@@ -10,7 +10,7 @@ public sealed class NativeGgmlIdentityTests
     {
         // Exercise the production assembly's import resolver without allocating
         // a model or selecting a GPU. The identity helper must find that mapping.
-        Assert.Equal(0, GgmlDeepSeek4Native.NPast(IntPtr.Zero));
+        _ = GgmlBasicOps.HostExpertIoStats();
         string mapped = TestGates.MappedNativeGgmlOpsPath();
         Assert.True(Path.IsPathFullyQualified(mapped), mapped);
         Assert.True(File.Exists(mapped), mapped);
@@ -20,7 +20,7 @@ public sealed class NativeGgmlIdentityTests
         IntPtr module = NativeLibrary.Load(mapped);
         try
         {
-            IntPtr symbol = NativeLibrary.GetExport(module, "TSGgml_Dsv4NPast");
+            IntPtr symbol = NativeLibrary.GetExport(module, "TSGgml_HostExpertIoStats");
             Assert.NotEqual(IntPtr.Zero, symbol);
             if (OperatingSystem.IsMacOS())
             {

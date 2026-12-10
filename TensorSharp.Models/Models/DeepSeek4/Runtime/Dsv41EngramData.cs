@@ -10,9 +10,10 @@ namespace TensorSharp.Models
 {
     /// <summary>
     /// Engram lookup metadata embedded in the checkpoint GGUF and the n-gram
-    /// hashing it drives. This is the managed counterpart of dsv41_engram.h and
-    /// dsv41_engram_gguf.h; multipliers, bucket geometry and token IDs must
-    /// match exactly.
+    /// hashing it drives, as the runtime family reads them. It was the managed
+    /// counterpart of the legacy native loader (dsv41_engram.h, dsv41_engram_gguf.h,
+    /// deleted in stage S11), whose multipliers, bucket geometry and token IDs it
+    /// matched exactly.
     /// </summary>
     internal sealed class Dsv41EngramData
     {
@@ -80,8 +81,8 @@ namespace TensorSharp.Models
         /// True when the file describes Engram with llama.cpp's <c>deepseek41.ple.*</c>
         /// keys: the <c>ple</c> layer list is present and TensorSharp's
         /// <c>deepseek41.engram.layer_ids</c>, which wins when a file carries both, is
-        /// not. The same test as the native loader's has_combined_engram_metadata, so
-        /// every backend reads a given file in the same layout.
+        /// not. The same test as the legacy native loader's has_combined_engram_metadata,
+        /// so every backend reads a given file in the same layout.
         /// </summary>
         public static bool HasCombinedMetadata(GgufFile file) =>
             !file.Metadata.ContainsKey("deepseek41.engram.layer_ids") &&
@@ -149,7 +150,7 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
-        /// combined_engram_slices (dsv41_engram_gguf.h). llama.cpp's layout addresses
+        /// The legacy native loader's combined_engram_slices. llama.cpp's layout addresses
         /// one combined table with offsets that run on from one Engram layer to the
         /// next. Each layer's buckets must still be one contiguous row range, which
         /// is what lets that range stand in for the layer's own table.
@@ -186,7 +187,7 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
-        /// Reads either Engram layout, deciding as the native loader does
+        /// Reads either Engram layout, deciding as the legacy native loader did
         /// (<see cref="HasCombinedMetadata"/>). TensorSharp's: <c>deepseek41.engram.*</c>
         /// keys, one <see cref="TableName"/> per layer and a pad id that is already
         /// compressed. llama.cpp's: <c>deepseek41.ple.*</c> keys plus
@@ -345,8 +346,8 @@ namespace TensorSharp.Models
             if (source >= 0)
             {
                 // The 1017 GGUFs spell it candidate_top_k_blocks; TensorSharp's own files and
-                // fixtures candidate_top_k. A file with both must not let them disagree. The
-                // native loader (dsv41_engram_gguf.h) reads it the same way, so ggml prunes alike.
+                // fixtures candidate_top_k. A file with both must not let them disagree (as the
+                // legacy native loader read it, so every backend prunes alike).
                 const string blocksKey = "deepseek41.attention.indexer.candidate_top_k_blocks";
                 const string topkKey = "deepseek41.attention.indexer.candidate_top_k";
                 data.CandidateTopkBlocks = U32(file, file.Metadata.ContainsKey(blocksKey) ? blocksKey : topkKey, 2048);

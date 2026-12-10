@@ -27,7 +27,7 @@ public sealed class Dsv4DenseFastWidthTests
 
     public Dsv4DenseFastWidthTests(ITestOutputHelper output) => _output = output;
 
-    private static IntPtr Ptr(Tensor t) => Dsv4CudaEngine.Ptr(t);
+    private static IntPtr Ptr(Tensor t) => CudaStorage.DevicePtrOf(t);
 
     private static byte[] Rows(int type, int rows, int inDim, int seed)
     {

@@ -4,7 +4,6 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
-using System;
 using TensorSharp.Models.Architecture;
 
 namespace TensorSharp.Models
@@ -17,47 +16,14 @@ namespace TensorSharp.Models
     internal static class DeepSeek4Architecture
     {
         /// <summary>
-        /// The K/V storage every DeepSeek V4 / V4.1 executor actually uses. The
-        /// native ggml graph allocates the sliding-window raw ring, the compressed
-        /// (CSA/HCA) rows, the indexer rows, the rewind-checkpoint shadows and the
-        /// DSpark draft rings as <c>GGML_TYPE_F16</c>; the pure C# executor commits
-        /// F16-rounded rows; the direct-CUDA engine owns the same layout. None of
-        /// them reads <see cref="KvCacheDtypeConfig"/>, so this is what
-        /// <see cref="ModelBase.KvCacheDtype"/> must report.
+        /// Why a block-quantized (<c>q8_0</c> / <c>q4_0</c>) K/V cache is refused (<see cref="DeepSeek4RuntimeModel"/> refuses it
+        /// at construction, before a weight is read). The family's attention caches are not the per-layer K/V tensors the shared
+        /// families hand to the flash-attention kernels: they are the MLA latent rows (K doubles as V at the latent width) in a
+        /// sliding-window ring plus compressed and indexer rows, kept as F16 rows the family's own attention, gather and
+        /// compressor steps read with no dequantize step (design D7). For V4.1 the checkpoint's own trained cache quantization
+        /// (FP8 E4M3 raw rows, MXFP4 indexer rows, NVFP4 compressed rows) is reproduced before every F16 store besides, so the
+        /// F16 cache already holds fewer distinct values than a q8_0 block would. The wording is the legacy executors', kept.
         /// </summary>
-        internal const KvCacheDtype ExecutorKvCacheDtype = KvCacheDtype.F16;
-
-        /// <summary>
-        /// Refuse a block-quantized (<c>q8_0</c> / <c>q4_0</c>) K/V cache before a
-        /// checkpoint is opened, naming why.
-        ///
-        /// <para>The V4/V4.1 attention caches are not the per-layer K/V tensors the
-        /// shared families hand to ggml's flash-attention kernels (which do read
-        /// q8_0/q4_0 K/V, but only at the 64/128-wide head sizes of their vector
-        /// kernels). They are the MLA latent rows (K doubles as V at the latent
-        /// width, which those kernels accept only as F16), kept
-        /// in a sliding-window ring plus compressed and indexer rows that the
-        /// architecture's own fused kernels write (<c>TSG_DSV4_FUSED_ATTN_PREP</c>,
-        /// <c>TSG_DSV4_FUSED_COMPRESS</c>) and read (<c>TSG_DSV4_FUSED_KGATHER</c>,
-        /// the compact/TP gathers, the checkpoint shadow copies) as F16 rows with
-        /// no dequantize step. Honouring the request would mean re-typing every
-        /// one of those kernels on the CUDA, CPU and direct-CUDA executors; the
-        /// old behaviour was worse than refusing: the request was accepted,
-        /// <see cref="ModelBase.KvCacheDtype"/> reported <c>q8_0</c>, and the
-        /// caches were F16 all along.</para>
-        ///
-        /// <para>For V4.1 the point is moot besides: the checkpoint's own trained
-        /// cache quantization (FP8 E4M3 raw rows, MXFP4 indexer rows, NVFP4
-        /// compressed rows) is reproduced before every F16 store, so the F16
-        /// cache already holds fewer distinct values than a q8_0 block would.</para>
-        /// </summary>
-        internal static void RefuseBlockQuantizedKvCache(string family, bool v41)
-        {
-            KvCacheDtype requested = KvCacheDtypeConfig.Current;
-            if (!requested.IsBlockQuantized()) return;
-            throw new NotSupportedException(BlockQuantizedKvCacheError(family, requested, v41));
-        }
-
         internal static string BlockQuantizedKvCacheError(string family, KvCacheDtype requested, bool v41)
             => $"KV_CACHE_DTYPE={requested.ToShortString()} is not supported by {family}. Its executors keep every " +
                "persistent attention cache (the MLA latent K=V rows in the sliding-window ring, the compressed and " +
@@ -71,9 +37,8 @@ namespace TensorSharp.Models
                ". Unset KV_CACHE_DTYPE or set it to f16; a smaller cache is not available for this family.";
 
         /// <summary>
-        /// The notice printed when <c>f32</c> was asked for explicitly: the caches
-        /// are F16 on every executor, and saying so beats reporting a dtype the
-        /// model does not use.
+        /// The notice printed when <c>f32</c> was asked for explicitly: the caches are F16 on every backend, and saying so beats
+        /// reporting a dtype the model does not use. The wording is the legacy executors', kept.
         /// </summary>
         internal static string DescribeF32KvCacheRequest(string family)
             => $"[dsv4] KV_CACHE_DTYPE=f32 requested, but {family} keeps its attention caches in F16 on every " +

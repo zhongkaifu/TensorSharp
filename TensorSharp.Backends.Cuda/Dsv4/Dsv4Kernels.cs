@@ -18,7 +18,7 @@ namespace TensorSharp.Cuda
     internal sealed unsafe class Dsv4Kernels : IDisposable
     {
         private const int BlockSize = 256;
-        private const int HC = 4; // hyper-connection streams (Dsv4CudaEngine.HC)
+        private const int HC = 4; // hyper-connection streams (DeepSeek V4.1's hc)
 
         private readonly CudaModule module;
 
@@ -511,7 +511,7 @@ namespace TensorSharp.Cuda
 
         /// <summary>Device pointer behind an engine scratch tensor (null =>
         /// nullptr, which several kernels accept as "argument absent").</summary>
-        private static IntPtr P(Tensor t) => Dsv4CudaEngine.Ptr(t);
+        private static IntPtr P(Tensor t) => CudaStorage.DevicePtrOf(t);
 
         public void Embed(IntPtr w, Tensor tokens, Tensor xs, int wtype, long rowBytes, int nt, int e, IntPtr stream)
         {

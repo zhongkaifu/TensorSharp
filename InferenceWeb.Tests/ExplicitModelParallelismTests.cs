@@ -83,8 +83,6 @@ public sealed class ExplicitModelParallelismTests : IDisposable
         Assert.Equal(1, GlmDsaModel.ResolveNativeGpuCount(1, 1));
         Assert.Equal(2, GlmDsaModel.ResolveNativeGpuCount(1, 2));
         Assert.Equal(2, GlmDsaModel.ResolveNativeGpuCount(2, 1));
-        Assert.Equal(1, DeepSeek4Model.ResolveNativeGpuCount(1));
-        Assert.Equal(2, DeepSeek4Model.ResolveNativeGpuCount(2));
     }
 
     [Fact]
@@ -92,7 +90,6 @@ public sealed class ExplicitModelParallelismTests : IDisposable
     {
         Assert.Throws<NotSupportedException>(() => GlmDsaModel.ResolveNativeGpuCount(1, 9));
         Assert.Throws<NotSupportedException>(() => GlmDsaModel.ResolveNativeGpuCount(9, 1));
-        Assert.Throws<NotSupportedException>(() => DeepSeek4Model.ResolveNativeGpuCount(9));
     }
 
     [Theory]

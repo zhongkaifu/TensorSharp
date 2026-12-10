@@ -6,7 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
 // Per-request sequence slots for the server's continuous-batching engine
-// (the GLM analogue of DeepSeek4Model.PerSeqCache).
+// (the GLM analogue of the deleted legacy DeepSeek engine's per-sequence cache).
 //
 // The glm-dsa whole-model native executor owns every cache on the device — the
 // 576-wide MLA rows and the indexer key cache, per layer — so the per-request

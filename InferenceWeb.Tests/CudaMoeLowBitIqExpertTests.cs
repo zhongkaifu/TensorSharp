@@ -775,7 +775,7 @@ public sealed class CudaMoeLowBitIqExpertTests
             allocator.Kernels.LaunchFillF32(Ptr(t), checked((int)t.ElementCount()), float.NaN, allocator.Stream.Handle);
     }
 
-    private static IntPtr Ptr(Tensor t) => Dsv4CudaEngine.Ptr(t);
+    private static IntPtr Ptr(Tensor t) => CudaStorage.DevicePtrOf(t);
 
     private static string RepoFile(params string[] parts)
     {

@@ -28,7 +28,7 @@ public sealed class CudaMoeQ2_0Int8Tests
 
     public CudaMoeQ2_0Int8Tests(ITestOutputHelper output) => _output = output;
 
-    private static IntPtr Ptr(Tensor t) => Dsv4CudaEngine.Ptr(t);
+    private static IntPtr Ptr(Tensor t) => CudaStorage.DevicePtrOf(t);
 
     /// <summary>Q2_0 rows: per 64 values an F16 scale d and 16 code bytes, weight j in byte j / 4 at bit
     /// 2 * (j % 4), value d * (code - 1). Scales of a trained matrix's size, codes uniform.</summary>

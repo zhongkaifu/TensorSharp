@@ -88,77 +88,12 @@ public sealed class DeepSeek41VisionTests
         Assert.DoesNotContain("<video>", rendered);
     }
 
-    /// <summary>
-    /// The companion used to load with a hardcoded "CUDA", which on
-    /// <c>--backend ggml_cpu</c> pulled a GPU into an explicitly CPU-only run.
-    /// These names are the ggml registry names the native loader matches, so
-    /// they are also what the text executor asks for. Only these two backends
-    /// reach a V4.1 load at all (DeepSeek41Architecture.ValidateLoad).
-    /// </summary>
-    [Theory]
-    [InlineData(BackendType.GgmlCuda, "CUDA")]
-    [InlineData(BackendType.GgmlCpu, "CPU")]
-    public void VisionCompanion_LoadsOnTheTextModelsOwnBackend(BackendType backend, string expected)
-        => Assert.Equal(expected, DeepSeek41Model.ResolveVisionBackendName(backend));
-
-    /// <summary>
-    /// V4.1 refuses these two backends before any weight is read, so this is a
-    /// drift guard on the shared registry-name table rather than a claim that
-    /// the companion runs on Vulkan or Metal: the helper must name the backend
-    /// the operator chose, never substitute a different one.
-    /// </summary>
-    [Theory]
-    [InlineData(BackendType.GgmlVulkan, "Vulkan")]
-    [InlineData(BackendType.GgmlMetal, "Metal")]
-    public void VisionBackendNameNeverSubstitutesAnotherBackend(BackendType backend, string expected)
-        => Assert.Equal(expected, DeepSeek41Model.ResolveVisionBackendName(backend));
-
-    [Theory]
-    [InlineData(BackendType.Cpu)]
-    [InlineData(BackendType.Cuda)]
-    [InlineData(BackendType.Mlx)]
-    public void VisionCompanion_RefusesBackendsWithNoGgmlRegistryName(BackendType backend)
-    {
-        var error = Assert.Throws<NotSupportedException>(() => DeepSeek41Model.ResolveVisionBackendName(backend));
-        Assert.Contains(backend.ToString(), error.Message);
-        Assert.Contains("ggml_cuda", error.Message);
-    }
-
     [Fact]
     public void VisionInterface_IsSpecificToV41AndCompanionDiscoveryIsExact()
     {
-        Assert.True(typeof(IVisionCapableModel).IsAssignableFrom(typeof(DeepSeek41Model)));
-        Assert.False(typeof(IVisionCapableModel).IsAssignableFrom(typeof(DeepSeek4Model)));
+        Assert.True(typeof(IVisionCapableModel).IsAssignableFrom(typeof(DeepSeek41RuntimeModel)));
+        Assert.False(typeof(IVisionCapableModel).IsAssignableFrom(typeof(DeepSeek4RuntimeModel)));
         Assert.Equal(new[] { "deepseek41.vision.gguf" }, DeepSeek41Architecture.Descriptor.ProjectorFileHints);
-    }
-
-    [Fact]
-    public void QueuedSpans_AreSortedAndPackedWithoutTextPlaceholders()
-    {
-        var queue = new DeepSeek41VisionQueue();
-        queue.Add(new float[] { 30, 31 }, 1, 5);
-        queue.Add(new float[] { 10, 11, 20, 21 }, 2, 1);
-        var (mask, rows, values) = queue.Materialize(new[] { 4, 99, 99, 5, 6, 99 }, 2, 99);
-        Assert.Equal(3, rows);
-        Assert.Equal(new byte[] { 0, 1, 1, 0, 0, 1 }, mask);
-        Assert.Equal(new float[] { 10, 11, 20, 21, 30, 31 }, values);
-        queue.Clear();
-        Assert.Equal(0, queue.Count);
-    }
-
-    [Theory]
-    [InlineData("overlap")]
-    [InlineData("past_end")]
-    [InlineData("wrong_token")]
-    [InlineData("wrong_size")]
-    public void QueuedSpans_RejectMisalignmentBeforeNativeCall(string failure)
-    {
-        var queue = new DeepSeek41VisionQueue();
-        queue.Add(failure == "wrong_size" ? new float[1] : new float[4], 2,
-            failure == "past_end" ? 3 : 0);
-        if (failure == "overlap") queue.Add(new float[2], 1, 1);
-        int[] tokens = failure == "wrong_token" ? new[] { 99, 1, 99 } : new[] { 99, 99, 99 };
-        Assert.Throws<ArgumentException>(() => queue.Materialize(tokens, 2, 99));
     }
 
     private static string FindFixtureDirectory()

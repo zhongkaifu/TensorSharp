@@ -385,7 +385,7 @@ namespace TensorSharp.Cuda
         internal static void Plan(Dsv4Kernels dk, CudaKernels kernels, Tensor sel, Tensor counts, Tensor offsets, Tensor cursors,
             Tensor rowOfSlot, Tensor slotToken, int slots, int nUsed, int nExpert, IntPtr stream)
         {
-            kernels.LaunchFillF32(Dsv4CudaEngine.Ptr(counts), nExpert, 0f, stream);
+            kernels.LaunchFillF32(CudaStorage.DevicePtrOf(counts), nExpert, 0f, stream);
             dk.MoeCount(sel, counts, slots, stream);
             dk.MoeScan(counts, offsets, cursors, nExpert, stream);
             dk.MoeScatter(sel, cursors, rowOfSlot, slotToken, slots, nUsed, stream);
@@ -409,7 +409,7 @@ namespace TensorSharp.Cuda
                     SwigluQuantize(kernels, s.ExpGate, s.ExpUp, quantized, scales, ff, slots, clamp, stream, fused);
                     return;
                 }
-                kernels.LaunchMoeOaiGluBiasF32(Dsv4CudaEngine.Ptr(s.ExpGate), Dsv4CudaEngine.Ptr(s.ExpUp), Dsv4CudaEngine.Ptr(s.Sel), rowOfSlot,
+                kernels.LaunchMoeOaiGluBiasF32(CudaStorage.DevicePtrOf(s.ExpGate), CudaStorage.DevicePtrOf(s.ExpUp), CudaStorage.DevicePtrOf(s.Sel), rowOfSlot,
                     oai.GateBias, oai.UpBias, ff, slots, oai.Alpha, oai.Limit, stream);
                 if (quantized == null) return;
                 // The rows a grouped route quantizes are every row of the plan; a slot is one row, so slots rows either way.
@@ -419,7 +419,7 @@ namespace TensorSharp.Cuda
             void DownBias()
             {
                 if (oai != null && oai.DownBias != IntPtr.Zero)
-                    kernels.LaunchMoeExpertBiasAddF32(Dsv4CudaEngine.Ptr(s.ExpDown), Dsv4CudaEngine.Ptr(s.Sel), rowOfSlot, oai.DownBias, e, slots, stream);
+                    kernels.LaunchMoeExpertBiasAddF32(CudaStorage.DevicePtrOf(s.ExpDown), CudaStorage.DevicePtrOf(s.Sel), rowOfSlot, oai.DownBias, e, slots, stream);
             }
             ExpertRoute route = SelectRoute(nt, perSlotMaxRows, dk.HasMoeMma, dk.DecodesLowBitIqExperts, guType, downType, e, ff,
                 dk.DecodesLegacyQuants);
@@ -439,7 +439,7 @@ namespace TensorSharp.Cuda
             {
                 // q80VecDecode: Q8_0 experts read a row as the dense Q8_0 matvec does (a caller opting in decodes
                 // differently in the last bits from the shared kernels), through the residency tables as they do.
-                IntPtr act = given ? curQ81 : Dsv4CudaEngine.Ptr(s.ActQ8A);
+                IntPtr act = given ? curQ81 : CudaStorage.DevicePtrOf(s.ActQ8A);
                 bool q80gu = q80VecDecode && dk.HasQ80VecDecode && guType == TQ8_0 && e % 32 == 0;
                 bool q80dn = q80VecDecode && dk.HasQ80VecDecode && downType == TQ8_0 && ff % 32 == 0;
                 if (q80gu)
@@ -463,14 +463,14 @@ namespace TensorSharp.Cuda
 
             // The grouping plan, all on the device.
             Plan(dk, kernels, s.Sel, s.Counts, s.Offsets, s.Cursors, s.RowOfSlot, s.SlotToken, slots, nUsed, nExpert, stream);
-            rowOfSlot = Dsv4CudaEngine.Ptr(s.RowOfSlot);
+            rowOfSlot = CudaStorage.DevicePtrOf(s.RowOfSlot);
 
             if (int8)
             {
                 // The tokens' int8 activations live in the up outputs' memory and H in the gate outputs': this route
                 // writes neither as F32 (UsesQ2I8 checked the first fits; H takes 80 of every 256 bytes).
-                IntPtr xa = Dsv4CudaEngine.Ptr(s.ExpUp), hq = Dsv4CudaEngine.Ptr(s.ExpGate);
-                dk.MoeQ2I8QuantAct(Dsv4CudaEngine.Ptr(cur), xa, nt, e, stream);
+                IntPtr xa = CudaStorage.DevicePtrOf(s.ExpUp), hq = CudaStorage.DevicePtrOf(s.ExpGate);
+                dk.MoeQ2I8QuantAct(CudaStorage.DevicePtrOf(cur), xa, nt, e, stream);
                 dk.MoeQ2I8GateUp(gate.Ptr, up.Ptr, xa, s.Counts, s.Offsets, s.SlotToken, hq, ff, e, gate.RowBytes, clamp,
                     nExpert, stream, gate.Table, up.Table);
                 dk.MoeQ2I8Down(down.Ptr, hq, s.Counts, s.Offsets, s.ExpDown, e, ff, down.RowBytes, nExpert, stream, down.Table);
@@ -519,8 +519,8 @@ namespace TensorSharp.Cuda
 
         internal static void SwigluQuantize(CudaKernels kernels, Tensor gate, Tensor up, Tensor output, Tensor scales,
             int inDim, int rows, float limit, IntPtr stream, bool? fused = null)
-            => kernels.LaunchSiluMulClampQuantizeQ81(Dsv4CudaEngine.Ptr(gate), Dsv4CudaEngine.Ptr(up),
-                Dsv4CudaEngine.Ptr(output), scales == null ? IntPtr.Zero : Dsv4CudaEngine.Ptr(scales),
+            => kernels.LaunchSiluMulClampQuantizeQ81(CudaStorage.DevicePtrOf(gate), CudaStorage.DevicePtrOf(up),
+                CudaStorage.DevicePtrOf(output), scales == null ? IntPtr.Zero : CudaStorage.DevicePtrOf(scales),
                 inDim, rows, limit, stream, fused);
 
         private static Tensor Flat(Tensor t, long n)
@@ -530,14 +530,14 @@ namespace TensorSharp.Cuda
         }
 
         private static void QuantizeQ81(CudaKernels kernels, Tensor input, Tensor scratch, int inDim, int rows, IntPtr stream)
-            => kernels.LaunchQuantizeQ81Rows(Dsv4CudaEngine.Ptr(input), Dsv4CudaEngine.Ptr(scratch), inDim, rows, stream,
+            => kernels.LaunchQuantizeQ81Rows(CudaStorage.DevicePtrOf(input), CudaStorage.DevicePtrOf(scratch), inDim, rows, stream,
                 warpCooperative: true);
 
         /// <summary>Dense split q8_1 (contiguous int8 row + separate per-block scale). Values are
         /// bit-identical to the interleaved layout; the dense form is what makes the staged expert
         /// kernels' activation reads vectorizable.</summary>
         private static void QuantizeQ81Split(CudaKernels kernels, Tensor input, Tensor qs, Tensor d, int inDim, int rows, IntPtr stream)
-            => kernels.LaunchQuantizeQ81SplitRows(Dsv4CudaEngine.Ptr(input), Dsv4CudaEngine.Ptr(qs), Dsv4CudaEngine.Ptr(d),
+            => kernels.LaunchQuantizeQ81SplitRows(CudaStorage.DevicePtrOf(input), CudaStorage.DevicePtrOf(qs), CudaStorage.DevicePtrOf(d),
                 inDim, rows, stream);
     }
 }

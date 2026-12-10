@@ -27,7 +27,7 @@ public sealed class Dsv4DenseFastBandwidthTests
 
     public Dsv4DenseFastBandwidthTests(ITestOutputHelper output) => _output = output;
 
-    private static IntPtr Ptr(Tensor t) => Dsv4CudaEngine.Ptr(t);
+    private static IntPtr Ptr(Tensor t) => CudaStorage.DevicePtrOf(t);
 
     [CudaFact]
     [Trait("Category", "Bench")]

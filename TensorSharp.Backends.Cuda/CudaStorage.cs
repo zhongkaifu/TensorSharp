@@ -142,6 +142,11 @@ namespace TensorSharp.Cuda
             return AddBytes(deviceBuffer, checked(index * ElementType.Size()));
         }
 
+        /// <summary>The device address of <paramref name="t"/>'s first element (its storage offset), or zero for no tensor: the
+        /// raw pointer the direct-CUDA kernels take.</summary>
+        internal static IntPtr DevicePtrOf(Tensor t)
+            => t == null ? IntPtr.Zero : ((CudaStorage)t.Storage).DevicePtrAtElement(t.StorageOffset);
+
         public override void EnsureDeviceCurrent()
         {
             ThrowIfDisposed();

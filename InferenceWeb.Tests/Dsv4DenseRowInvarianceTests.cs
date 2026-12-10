@@ -12,8 +12,8 @@ using static InferenceWeb.Tests.Dsv4ExpertKernelTests;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// The direct-CUDA DeepSeek engine's dense projections (<see cref="Dsv4CudaEngine.DenseMatMul"/>) compute
-/// every row of a decode-size call - 2 to 16 rows: a batched decode step, a verify window - bit for bit as a
+/// The direct-CUDA dense projection route (<see cref="DenseMatMul"/>: the legacy DeepSeek engine's, deleted in stage S11,
+/// over the kernels the CUDA graph executor's decode-size products take too) computes every row of a decode-size call - 2 to 16 rows: a batched decode step, a verify window - bit for bit as a
 /// one-row call computes it, so a batched step answers each sequence exactly as its own forward does. Held
 /// at the dense layouts and shapes of DeepSeek V4.1 1017: Q5_K and Q8_0 shared experts (5120 to 2304 and
 /// 2304 to 5120), Q6_K and Q8_0 attention, BF16 compressor and indexer projections (5120 to 512); and at
@@ -34,7 +34,8 @@ public sealed class Dsv4DenseRowInvarianceTests
     private const int IQ4_NL = (int)GgmlTensorType.IQ4_NL, IQ4_XS = (int)GgmlTensorType.IQ4_XS;
     private const int MXFP4 = (int)GgmlTensorType.MXFP4, BF16 = (int)GgmlTensorType.BF16;
     private const int Q2_0 = (int)GgmlTensorType.Q2_0, Q4_0 = (int)GgmlTensorType.Q4_0, Q5_0 = (int)GgmlTensorType.Q5_0;
-    private const int MaxRows = Dsv4CudaEngine.MaxBatchedDecodeRows;
+    /// <summary>The largest decode-size call: a batched decode step, a verify window.</summary>
+    private const int MaxRows = 16;
 
     private readonly ITestOutputHelper _output;
 
@@ -103,14 +104,14 @@ public sealed class Dsv4DenseRowInvarianceTests
         using var single = new Tensor(allocator, DType.Float32, MaxRows, outDim);
         using var batched = new Tensor(allocator, DType.Float32, MaxRows, outDim);
         using var q81 = new Tensor(allocator, DType.UInt8, (long)MaxRows * (inDim / 32) * CudaKernels.Q81BlockBytes);
-        var dw = new DeviceWeight { Ptr = Dsv4CudaEngine.Ptr(w), Type = ggmlType, Ne0 = inDim, Ne1 = outDim, RowBytes = rowBytes };
+        var dw = new DeviceWeight { Ptr = CudaStorage.DevicePtrOf(w), Type = ggmlType, Ne0 = inDim, Ne1 = outDim, RowBytes = rowBytes };
 
         // Each row alone, as a sequence's own decode step runs it.
         for (int r = 0; r < MaxRows; r++)
         {
             using Tensor x = input.Narrow(0, r, 1);
             using Tensor y = single.Narrow(0, r, 1);
-            Dsv4CudaEngine.DenseMatMul(allocator.Kernels, dk, stream, dw, x, y, 1, q81);
+            DenseMatMul(allocator.Kernels, dk, stream, dw, x, y, 1, q81);
         }
         allocator.Stream.Synchronize();
         float[] alone = Down(single, MaxRows * outDim);
@@ -118,8 +119,8 @@ public sealed class Dsv4DenseRowInvarianceTests
         float[] got = null;
         for (int rows = 2; rows <= MaxRows; rows++)
         {
-            allocator.Kernels.LaunchFillF32(Dsv4CudaEngine.Ptr(batched), MaxRows * outDim, float.NaN, stream);
-            Dsv4CudaEngine.DenseMatMul(allocator.Kernels, dk, stream, dw, input, batched, rows, q81);
+            allocator.Kernels.LaunchFillF32(CudaStorage.DevicePtrOf(batched), MaxRows * outDim, float.NaN, stream);
+            DenseMatMul(allocator.Kernels, dk, stream, dw, input, batched, rows, q81);
             allocator.Stream.Synchronize();
             got = Down(batched, MaxRows * outDim);
             for (int i = 0; i < rows * outDim; i++)
@@ -159,23 +160,40 @@ public sealed class Dsv4DenseRowInvarianceTests
         Assert.True(rel <= 1e-4, $"{Name(ggmlType)} {inDim} -> {outDim}: {rel:E2} from the dequantized weights");
     }
 
-    /// <summary>The layouts that take the q8_1 rows kernel are the ones the shared routing would not keep
-    /// row-invariant, and such a decode-size projection needs the device's q8_1 scratch: a device the engine
-    /// sized none for (or too little) is refused rather than written past.</summary>
-    [Fact]
-    public void AQ81RowsProjectionWithoutItsScratch_IsRefused()
+    /// <summary>Whether a decode-size projection of this layout runs on <see cref="Dsv4Kernels.DenseQ81Rows"/> rather than the
+    /// shared routing: the layouts both decode, except those the shared routing already computes alike for 1..16 rows on its
+    /// q8_1 kernels (Q2_K, Q3_K, Q6_K, Q8_0 and IQ2_XXS).</summary>
+    private static bool TakesDenseQ81Rows(int type, int inDim)
+        => type is not (Q2_K or Q3_K or Q6_K or Q8_0 or IQ2_XXS) && Dsv4Kernels.DenseQ81RowsSupports(type, inDim)
+            && CudaQuantizedOps.SupportsMatmulType(type);
+
+    /// <summary>result[rows, w.Ne1] = input[rows, w.Ne0] x w^T for a resident weight: the layouts of
+    /// <see cref="TakesDenseQ81Rows"/> on <see cref="Dsv4Kernels.DenseQ81Rows"/> over q8_1 rows in <paramref name="q81"/>, BF16
+    /// one row at a time through the one-row call, the rest on the shared routing's row-invariant kernels.</summary>
+    private static void DenseMatMul(CudaKernels kernels, Dsv4Kernels dk, IntPtr stream, in DeviceWeight w,
+        Tensor input, Tensor output, int rows, Tensor q81)
     {
-        // IQ2_XS too, since the shared routing runs it on the device (with no row-invariant kernel of its own).
-        foreach (int type in new[] { Q4_K, Q5_K, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, IQ2_XS })
-            Assert.True(Dsv4CudaEngine.TakesDenseQ81Rows(type, 2304), Name(type));
-        // The shared routing's own row-invariant kernels.
-        foreach (int type in new[] { Q2_K, Q3_K, Q6_K, Q8_0, IQ2_XXS, BF16, (int)GgmlTensorType.F16, (int)GgmlTensorType.F32 })
-            Assert.False(Dsv4CudaEngine.TakesDenseQ81Rows(type, 2304), Name(type));
-        Assert.False(Dsv4CudaEngine.TakesDenseQ81Rows(Q4_K, 2368));
-        var w = new DeviceWeight { Type = Q5_K, Ne0 = 2304, Ne1 = 512 };
-        var error = Assert.Throws<InvalidOperationException>(() =>
-            Dsv4CudaEngine.DenseMatMul(null, null, IntPtr.Zero, w, null, null, 4, null));
-        Assert.Contains("no q8_1 scratch for 4 rows of a 2304-wide Q5_K projection", error.Message);
+        if (rows <= MaxRows && TakesDenseQ81Rows(w.Type, w.Ne0))
+        {
+            kernels.LaunchQuantizeQ81Rows(CudaStorage.DevicePtrOf(input), CudaStorage.DevicePtrOf(q81), w.Ne0, rows, stream, warpCooperative: true);
+            dk.DenseQ81Rows(w.Ptr, CudaStorage.DevicePtrOf(q81), CudaStorage.DevicePtrOf(output), w.Type, w.Ne1, w.Ne0, w.RowBytes, rows, stream);
+            return;
+        }
+        int perCall = rows > 1 && rows <= MaxRows && w.Type == BF16 ? 1 : rows;
+        for (int first = 0; first < rows; first += perCall)
+        {
+            using Tensor a = Block(input, first, perCall, w.Ne0);
+            using Tensor r = Block(output, first, perCall, w.Ne1);
+            CudaQuantizedOps.AddmmResidentToFloat32(r, a, w.Ptr, w.Type, w.Ne0, w.Ne1, rowInvariant: true);
+        }
+    }
+
+    /// <summary>Rows [first, first + rows) of <paramref name="t"/> as a [rows, cols] view.</summary>
+    private static Tensor Block(Tensor t, long first, long rows, long cols)
+    {
+        using Tensor flat = t.View(t.ElementCount());
+        using Tensor slice = flat.Narrow(0, first * cols, rows * cols);
+        return slice.View(rows, cols);
     }
 
     private static string Name(int ggmlType) => ((GgmlTensorType)ggmlType).ToString();

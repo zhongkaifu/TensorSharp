@@ -15,7 +15,7 @@ namespace TensorSharp.Models
 {
     /// <summary>
     /// DeepSeek V4 (GGUF <c>deepseek4</c>) on the shared decoder runtime (docs/design/deepseek-unified.md, stage S2): the text
-    /// decoder of <see cref="DeepSeek4Model"/>'s engines as graph programs every executor plugin runs.
+    /// decoder of the legacy engines (deleted in stage S11) as graph programs every executor plugin runs.
     /// <list type="bullet">
     /// <item><b>Hyper-connections</b> (<c>hc</c> streams of the hidden row): a block reads
     /// <c>mixes = hc_fn · rms(streams)</c>, its pre gate <c>sigmoid(mixes[0..hc) s0 + b) + eps</c>, its post gate
@@ -32,8 +32,8 @@ namespace TensorSharp.Models
     /// <c>ffn_gate_tid2eid[token]</c>), weights the picked scores renormalized and scaled by <c>expert_weights_scale</c>,
     /// SwiGLU clamped at <c>swiglu_clamp_exp</c> / <c>swiglu_clamp_shexp</c>, plus the shared expert.</item>
     /// </list>
-    /// V4 left the project (D16): V4.1 (<see cref="DeepSeek41RuntimeModel"/>) is the one family built on this class; until the switch
-    /// (stage S10) its descriptor builds the legacy model and tests build it through <see cref="DeepSeek41Architecture.CreateRuntimeModel"/>.
+    /// V4 left the project (D16): V4.1 (<see cref="DeepSeek41RuntimeModel"/>) is the one family built on this class, through
+    /// <see cref="DeepSeek41Architecture.CreateRuntimeModel"/> (the descriptor's factory since stage S10).
     /// </summary>
     internal partial class DeepSeek4RuntimeModel : StandardDecoderModel
     {

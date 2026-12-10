@@ -528,8 +528,8 @@ namespace TensorSharp.Models
 
         /// <summary>Rows of the drafter's KV ring: the SWA span plus one whole
         /// block plus the anchor, rounded up to 32 so a wrapped write never aliases
-        /// a row the same pass still reads (same sizing rule as the DSpark ring in
-        /// Dsv4CudaEngine.Dspark.cs).</summary>
+        /// a row the same pass still reads (same sizing rule as the legacy direct-CUDA
+        /// DeepSeek engine's DSpark ring).</summary>
         public int RingRows => Pad(SlidingWindow + BlockSize + 1, 32);
 
         private static int Pad(int value, int alignment)
