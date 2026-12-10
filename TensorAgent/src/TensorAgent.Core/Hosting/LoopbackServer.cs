@@ -692,6 +692,7 @@ public sealed class LoopbackServer : IDisposable
             }
             if (!authorised)
             {
+                await DiscardUnreadBodyAsync(ctx).ConfigureAwait(false);
                 await LoopbackResponse.Json(new { error = "forbidden" }, 403).WriteAsync(ctx, _cts.Token).ConfigureAwait(false);
                 return;
             }
@@ -709,6 +710,7 @@ public sealed class LoopbackServer : IDisposable
                 result = await handler(request, perRequest.Token).ConfigureAwait(false);
                 if (result is not null)
                 {
+                    await DiscardUnreadBodyAsync(ctx).ConfigureAwait(false);
                     await result.WriteAsync(ctx, perRequest.Token).ConfigureAwait(false);
                     return;
                 }
@@ -724,10 +726,12 @@ public sealed class LoopbackServer : IDisposable
             }
             result ??= TryStatic(method, path);
             result ??= LoopbackResponse.Json(new { error = "not found" }, 404);
+            await DiscardUnreadBodyAsync(ctx).ConfigureAwait(false);
             await result.WriteAsync(ctx, _cts.Token).ConfigureAwait(false);
         }
         catch (LoopbackHttpException ex)
         {
+            await DiscardUnreadBodyAsync(ctx).ConfigureAwait(false);
             try { await LoopbackResponse.Json(ex.Payload, ex.StatusCode).WriteAsync(ctx, _cts.Token).ConfigureAwait(false); }
             catch { /* client gone */ }
         }
@@ -1103,6 +1107,57 @@ public sealed class LoopbackServer : IDisposable
         tag.CopyTo(page, at);
         html.AsSpan(at).CopyTo(page.AsSpan(at + tag.Length));
         return page;
+    }
+
+    /// <summary>The most of an unread body <see cref="DiscardUnreadBodyAsync"/> reads; past it the connection closes after the reply.</summary>
+    private const int UnreadBodyLimit = 1 << 20;
+
+    /// <summary>How long <see cref="DiscardUnreadBodyAsync"/> waits for the rest of a body before it closes the connection instead.</summary>
+    private static readonly TimeSpan UnreadBodyWait = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Read and drop what is left of the request's body before the reply goes out.
+    ///
+    /// <para>
+    /// A request answered before its body was read -- refused by the token check or by a handler's own
+    /// 403, or a 404 -- otherwise leaves the body to HttpListener, which drains it after the response and
+    /// then reuses the connection. On the managed (Unix) listener that drain can end early: in 3,000 refused
+    /// JSON POSTs each followed by a GET on the same connection, 14 GETs were parsed starting from bytes the
+    /// POST had left on the socket and answered 400 "Invalid request line (parts)" -- a request the page had
+    /// sent correctly. Read here first, none were. A body the handler already read costs one read that
+    /// returns 0; one too large or too slow to finish here closes the connection after the reply instead.
+    /// </para>
+    /// </summary>
+    private static async Task DiscardUnreadBodyAsync(HttpListenerContext ctx)
+    {
+        HttpListenerRequest request = ctx.Request;
+        if (!request.HasEntityBody)
+            return;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        try
+        {
+            long left = UnreadBodyLimit;
+            using var wait = new CancellationTokenSource(UnreadBodyWait);
+            while (left >= 0)
+            {
+                // Bounded even if the stream ignores the token: a client that stops sending must not hold the request open.
+                int read = await request.InputStream.ReadAsync(buffer.AsMemory(), wait.Token).AsTask()
+                    .WaitAsync(wait.Token).ConfigureAwait(false);
+                if (read <= 0)
+                    return;
+                left -= read;
+            }
+        }
+        catch (Exception)
+        {
+            // The client left, the stream was closed, or the wait ran out: close the connection below.
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+        try { ctx.Response.KeepAlive = false; }
+        catch (Exception) { /* the response is already gone */ }
     }
 
     public static int FreePort()
