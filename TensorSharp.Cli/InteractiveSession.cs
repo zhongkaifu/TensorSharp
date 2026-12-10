@@ -2014,6 +2014,9 @@ namespace TensorSharp.Cli
             // second Ctrl+C while the prompt is idle.
             e.Cancel = true;
 
+            if (CancelCompaction())
+                return;
+
             if (_chatLoop?.InterruptOrExit() == true)
             {
                 return;

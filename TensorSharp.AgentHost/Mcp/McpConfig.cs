@@ -47,8 +47,14 @@ namespace TensorSharp.AgentHost.Mcp
 
         public IReadOnlyList<string> Args { get; init; } = Array.Empty<string>();
 
-        /// <summary>Variables added to (or replacing) the host's own environment for a stdio server.</summary>
+        /// <summary>Variables set for a stdio server, after the ones it inherits.</summary>
         public IReadOnlyDictionary<string, string> Env { get; init; } = new Dictionary<string, string>();
+
+        /// <summary>
+        /// Names of the host's own variables a stdio server inherits beyond <see cref="McpStdioConnection.InheritedVariables"/>
+        /// (Codex's <c>env_vars</c>). A server gets none of the host's other variables, its API keys among them.
+        /// </summary>
+        public IReadOnlyList<string> EnvVars { get; init; } = Array.Empty<string>();
 
         /// <summary>The working directory of a stdio server; the host's own when null.</summary>
         public string? Cwd { get; init; }
@@ -102,7 +108,7 @@ namespace TensorSharp.AgentHost.Mcp
 
         private static readonly HashSet<string> KnownKeys = new(StringComparer.Ordinal)
         {
-            "type", "command", "args", "env", "cwd", "url", "headers",
+            "type", "command", "args", "env", "envVars", "cwd", "url", "headers",
             "enabledTools", "disabledTools", "startupTimeoutSec", "toolTimeoutSec", "disabled",
         };
 
@@ -241,6 +247,7 @@ namespace TensorSharp.AgentHost.Mcp
                 Args = (ReadStringList(entry, "args", where) ?? Array.Empty<string>())
                     .Select(arg => Expand(arg, environment, where)).ToArray(),
                 Env = ReadStringMap(entry, "env", where, environment),
+                EnvVars = ReadStringList(entry, "envVars", where) ?? Array.Empty<string>(),
                 Cwd = ReadString(entry, "cwd", where) is { } cwd ? Path.GetFullPath(Expand(cwd, environment, where)) : null,
                 Url = endpoint,
                 Headers = ReadStringMap(entry, "headers", where, environment),

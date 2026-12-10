@@ -199,7 +199,7 @@ def score_recall(answer, mascot_reply):
 def run_compaction(args):
     env = {"MAX_CONTEXT": str(args.max_context)}
     # "none" passes no flag: a build that predates --context-compaction (it removes old turns).
-    extra = (["--context-compaction", args.mode] if args.mode != "none" else []) + ["--no-skills"]
+    extra = (["--context-compaction", args.mode] if args.mode != "none" else []) + ([] if args.skills else ["--no-skills"])
     server = Server(args, extra, env)
     result = {"scenario": "compaction", "mode": args.mode, "model": os.path.basename(args.model),
               "backend": args.backend, "max_context": args.max_context, "turns": []}
@@ -326,6 +326,8 @@ def main():
     p.add_argument("--perf-text", default="README.md")
     p.add_argument("--perf-chars", type=int, default=6000)
     p.add_argument("--fixture-dll", help="InferenceWeb.Tests.dll (mcp scenario)")
+    p.add_argument("--skills", action="store_true",
+                   help="compaction: leave the host's skills on (their tools and system prompt), as a default server runs")
     p.add_argument("--guard-wired-gb", type=float, default=40.0)
     p.add_argument("--out", required=True, help="result JSON")
     p.add_argument("--log", required=True, help="server output")

@@ -114,6 +114,33 @@ public sealed class McpClientTests : IDisposable
     }
 
     [Fact]
+    public void AStdioServerInheritsOnlyWhatAProgramNeedsAndWhatItsConfigNames()
+    {
+        McpConfig config = McpConfig.Parse(
+            "{ \"mcpServers\": { \"fs\": { \"command\": \"mcp-fs\", \"envVars\": [\"DOTNET_ROOT\"], "
+            + "\"env\": { \"MODE\": \"ro\", \"PATH\": \"/srv/bin\" } } } }", "test.json", _ => null);
+        McpServerConfig fs = Assert.Single(config.Servers);
+        Assert.Equal(new[] { "DOTNET_ROOT" }, fs.EnvVars);
+        var host = new Dictionary<string, string?>
+        {
+            ["PATH"] = "/usr/bin", ["HOME"] = "/home/me", ["LANG"] = "C.UTF-8", ["SSL_CERT_FILE"] = "/etc/ca.pem",
+            ["DOTNET_ROOT"] = "/opt/dotnet", ["HF_TOKEN"] = "hf_secret", ["OPENAI_API_KEY"] = "sk-secret", ["UNSET"] = null,
+        };
+
+        Dictionary<string, string> env = McpStdioConnection.ServerEnvironment(host, fs);
+
+        Assert.Equal("/home/me", env["HOME"]);
+        Assert.Equal("C.UTF-8", env["LANG"]);
+        Assert.Equal("/etc/ca.pem", env["SSL_CERT_FILE"]);
+        Assert.Equal("/opt/dotnet", env["DOTNET_ROOT"]);
+        Assert.Equal("ro", env["MODE"]);
+        Assert.Equal("/srv/bin", env["PATH"]);   // what the config sets wins over what it inherits
+        Assert.False(env.ContainsKey("HF_TOKEN"));
+        Assert.False(env.ContainsKey("OPENAI_API_KEY"));
+        Assert.False(env.ContainsKey("UNSET"));
+    }
+
+    [Fact]
     public void AMissingConfigurationFileStopsTheServerBeforeTheModelLoads()
     {
         string missing = Path.Combine(_root, "absent.json");

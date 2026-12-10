@@ -18,6 +18,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace TensorSharp.Server
@@ -215,17 +216,24 @@ namespace TensorSharp.Server
     {
         /// <summary>
         /// <c>keys[k]</c> names <c>history[start .. start + k)</c>: a chain of SHA-256 over each message's
-        /// canonical form, so every prefix costs one hash and two conversations share a key only when
-        /// they share every message of that prefix.
+        /// canonical form, seeded with the leading instructions <c>history[0 .. start)</c> the summary was
+        /// written under, so every prefix costs one hash and two conversations share a key only when they
+        /// share those instructions and every message of that prefix: a summary is never shown to a
+        /// conversation that does not already hold everything it was written from.
         /// </summary>
         internal static string[] PrefixKeys(IReadOnlyList<ChatMessage> history, int start)
         {
             ArgumentNullException.ThrowIfNull(history);
             start = Math.Clamp(start, 0, history.Count);
             var keys = new string[history.Count - start + 1];
-            byte[] state = new byte[32];
             keys[0] = string.Empty;
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            for (int i = 0; i < start; i++)
+            {
+                hash.AppendData(Encoding.UTF8.GetBytes(Canonical(history[i])));
+                hash.AppendData(new byte[] { 0x1d });
+            }
+            byte[] state = hash.GetHashAndReset();
             for (int i = start; i < history.Count; i++)
             {
                 hash.AppendData(state);
@@ -327,38 +335,48 @@ namespace TensorSharp.Server
         /// <summary>
         /// The summary for <paramref name="key"/>: the one already written or being written, else the one
         /// <paramref name="write"/> starts now. A write that fails is forgotten, so the next request tries
-        /// again rather than inheriting the failure.
+        /// again rather than inheriting the failure. A request waiting on another request's write stops
+        /// waiting when its own <paramref name="cancellationToken"/> fires, leaving that write running, and
+        /// writes the summary itself when that write was cancelled (its client left): one request's
+        /// cancellation is never another's failure.
         /// </summary>
-        internal async Task<string> GetOrWriteAsync(string key, Func<Task<string>> write)
+        internal async Task<string> GetOrWriteAsync(string key, Func<Task<string>> write,
+            CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(key);
             ArgumentNullException.ThrowIfNull(write);
-            Entry entry;
-            lock (_gate)
+            while (true)
             {
-                if (!_entries.TryGetValue(key, out entry!))
-                {
-                    entry = new Entry { Summary = new Lazy<Task<string>>(write), Used = ++_clock };
-                    _entries[key] = entry;
-                    Evict();
-                }
-                else
-                {
-                    entry.Used = ++_clock;
-                }
-            }
-            try
-            {
-                return await entry.Summary.Value.ConfigureAwait(false);
-            }
-            catch
-            {
+                Entry entry;
                 lock (_gate)
                 {
-                    if (_entries.TryGetValue(key, out Entry? current) && ReferenceEquals(current, entry))
-                        _entries.Remove(key);
+                    if (!_entries.TryGetValue(key, out entry!))
+                    {
+                        entry = new Entry { Summary = new Lazy<Task<string>>(write), Used = ++_clock };
+                        _entries[key] = entry;
+                        Evict();
+                    }
+                    else
+                    {
+                        entry.Used = ++_clock;
+                    }
                 }
-                throw;
+                Task<string> task = entry.Summary.Value;
+                try
+                {
+                    return await task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch when (task.IsCompleted && !task.IsCompletedSuccessfully)
+                {
+                    lock (_gate)
+                    {
+                        if (_entries.TryGetValue(key, out Entry? current) && ReferenceEquals(current, entry))
+                            _entries.Remove(key);
+                    }
+                    if (task.IsCanceled && !cancellationToken.IsCancellationRequested)
+                        continue;
+                    throw;
+                }
             }
         }
 

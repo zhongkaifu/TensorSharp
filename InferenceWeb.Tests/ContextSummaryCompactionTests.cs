@@ -248,6 +248,96 @@ public sealed class ContextSummaryCompactionTests
     }
 
     [Fact]
+    public async Task AnotherConversationWithOtherInstructions_DoesNotReuseTheSummary()
+    {
+        var cache = new ContextSummaryCache();
+        var writer = new FakeWriter { Reply = _ => "ALICE_SUMMARY" };
+        var alice = Conversation(turns: 14);
+        alice[0] = new ChatMessage { Role = "system", Content = "The user is Alice, account 123." };
+        alice.Add(new ChatMessage { Role = "user", Content = "LATEST" });
+        await Summarize(alice, cache, writer);
+
+        var bob = Conversation(turns: 14);
+        bob[0] = new ChatMessage { Role = "system", Content = "The user is Bob." };
+        bob.Add(new ChatMessage { Role = "user", Content = "LATEST" });
+        writer.Reply = _ => "BOB_SUMMARY";
+        var outcome = await Summarize(bob, cache, writer);
+
+        Assert.Equal(2, writer.Calls.Count);
+        Assert.DoesNotContain(outcome.History!, m => m.Content!.Contains("ALICE_SUMMARY", StringComparison.Ordinal));
+        Assert.Contains(outcome.History!, m => m.Content!.Contains("BOB_SUMMARY", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AWaiterWhoseWriterWasCancelled_WritesTheSummaryItself()
+    {
+        var cache = new ContextSummaryCache();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var first = new CancellationTokenSource();
+        Task<string> leaving = cache.GetOrWriteAsync("k", async () =>
+        {
+            started.SetResult();
+            await Task.Delay(Timeout.Infinite, first.Token);
+            return "never";
+        }, first.Token);
+        await started.Task;
+        int ownWrites = 0;
+        Task<string> staying = cache.GetOrWriteAsync("k", () =>
+        {
+            ownWrites++;
+            return Task.FromResult("SECOND");
+        }, CancellationToken.None);
+
+        first.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaving);
+        Assert.Equal("SECOND", await staying);
+        Assert.Equal(1, ownWrites);
+    }
+
+    [Fact]
+    public async Task AWaiterThatLeaves_DoesNotCancelTheWriteItWaitedOn()
+    {
+        var cache = new ContextSummaryCache();
+        var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<string> writing = cache.GetOrWriteAsync("k", () => release.Task, CancellationToken.None);
+        using var waiter = new CancellationTokenSource();
+        Task<string> leaving = cache.GetOrWriteAsync("k", () => Task.FromResult("unused"), waiter.Token);
+
+        waiter.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaving);
+        release.SetResult("WRITTEN");
+
+        Assert.Equal("WRITTEN", await writing);
+        Assert.True(cache.TryGetCompleted("k", out string kept));
+        Assert.Equal("WRITTEN", kept);
+    }
+
+    [Fact]
+    public async Task AWindowWithNoRoomToFold_FailsInsteadOfSpinning()
+    {
+        // A small window and a family that reasons first: a carried summary near its whole budget leaves
+        // the transcript no room. The fold must give up (the caller then drops, with a warning) rather
+        // than shorten one message forever.
+        const int window = 2_048;
+        var history = Conversation(turns: 30, answerChars: 2_000);
+        history.Add(new ChatMessage { Role = "user", Content = "LATEST" });
+        var writer = new FakeWriter { Reply = _ => new string('s', 1_300) };
+        int promptLimit = window - ChatGenerationPipeline.HistoryCompactionReserve(256, window);
+
+        Task<ChatGenerationPipeline.ContextSummaryOutcome> run = Task.Run(() =>
+            ChatGenerationPipeline.SummarizeHistoryForContextAsync(
+                history, Cost(history), window, promptLimit, Cost, Cost, null,
+                enableThinking: false, reasonsRegardless: true, new ContextSummaryCache(), writer.WriteAsync,
+                CancellationToken.None));
+
+        Task finished = await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(30)));
+        Assert.Same(run, finished);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => run);
+        Assert.Contains("no room to fold", error.Message);
+    }
+
+    [Fact]
     public void ApplySummary_AlternatesRoles()
     {
         var history = new List<ChatMessage>

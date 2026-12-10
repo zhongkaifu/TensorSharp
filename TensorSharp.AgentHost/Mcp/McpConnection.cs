@@ -199,6 +199,57 @@ namespace TensorSharp.AgentHost.Mcp
 
         public override bool IsAlive => !_closed;
 
+        /// <summary>
+        /// The host's variables every stdio server inherits: Codex's list (<c>DEFAULT_ENV_VARS</c>; on Windows,
+        /// <c>WINDOWS_CORE_ENV_VARS</c>) and the certificate bundles its network proxy passes on
+        /// (<c>CUSTOM_CA_ENV_KEYS</c>). Others come only through the config's <c>envVars</c> or <c>env</c>.
+        /// </summary>
+        public static readonly IReadOnlyList<string> InheritedVariables = (OperatingSystem.IsWindows()
+            ? new[]
+            {
+                "PATH", "PATHEXT", "SHELL", "COMSPEC", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE",
+                "USERNAME", "USERDOMAIN", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+                "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "PROGRAMDATA",
+                "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "TMPDIR", "POWERSHELL", "PWSH",
+            }
+            : new[]
+            {
+                "HOME", "LOGNAME", "PATH", "SHELL", "USER", "__CF_USER_TEXT_ENCODING", "LANG", "LC_ALL",
+                "TERM", "TMPDIR", "TZ",
+            })
+            .Concat(new[]
+            {
+                "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO",
+                "CARGO_HTTP_CAINFO", "PIP_CERT", "BUNDLE_SSL_CA_CERT", "npm_config_cafile", "NPM_CONFIG_CAFILE",
+            })
+            .ToArray();
+
+        /// <summary>
+        /// A stdio server's environment, Codex's rule: the variables of <paramref name="host"/> a program needs
+        /// to run (<see cref="InheritedVariables"/>) and those the config's <c>envVars</c> names, then what its
+        /// <c>env</c> sets. Never the rest of the host's environment (HF_TOKEN, API keys).
+        /// </summary>
+        internal static Dictionary<string, string> ServerEnvironment(IEnumerable<KeyValuePair<string, string?>> host,
+            McpServerConfig config)
+        {
+            StringComparer names = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            var available = new Dictionary<string, string>(names);
+            foreach ((string key, string? value) in host)
+            {
+                if (value != null)
+                    available[key] = value;
+            }
+            var result = new Dictionary<string, string>(names);
+            foreach (string name in InheritedVariables.Concat(config.EnvVars))
+            {
+                if (available.TryGetValue(name, out string? value))
+                    result[name] = value;
+            }
+            foreach ((string key, string value) in config.Env)
+                result[key] = value;
+            return result;
+        }
+
         /// <summary>Start the server's process.</summary>
         /// <exception cref="McpException">It could not be started.</exception>
         public static McpStdioConnection Start(McpServerConfig config, ILogger? logger)
@@ -218,8 +269,11 @@ namespace TensorSharp.AgentHost.Mcp
             };
             foreach (string arg in config.Args)
                 start.ArgumentList.Add(arg);
-            foreach ((string key, string value) in config.Env)
-                start.Environment[key] = value;
+            IDictionary<string, string?> environment = start.Environment;
+            Dictionary<string, string> server = ServerEnvironment(environment, config);
+            environment.Clear();
+            foreach ((string key, string value) in server)
+                environment[key] = value;
             if (config.Cwd != null)
                 start.WorkingDirectory = config.Cwd;
 

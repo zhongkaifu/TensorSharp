@@ -35,7 +35,8 @@ snippet can be pasted in as it is:
 
 | Key | Meaning |
 |---|---|
-| `command`, `args`, `env`, `cwd` | A local server: the program to start, its arguments, variables added to the host's environment, and its working directory. It speaks JSON-RPC over stdin/stdout (MCP's stdio transport); its stderr goes to the host's debug log. |
+| `command`, `args`, `env`, `cwd` | A local server: the program to start, its arguments, variables set for it, and its working directory. It speaks JSON-RPC over stdin/stdout (MCP's stdio transport); its stderr goes to the host's debug log. |
+| `envVars` | Names of the host's variables the server inherits. As in Codex, a local server inherits only what a program needs to run (`PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`, ... on Windows `PATH`, `SYSTEMROOT`, `USERPROFILE`, `TEMP`, ...) and the certificate-bundle variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, ...); the host's other variables, its tokens and API keys among them, reach it only when named here or set in `env`. A .NET server started through its apphost may need `DOTNET_ROOT`. |
 | `url`, `headers` | A remote server over MCP's Streamable HTTP transport, and headers sent with every request (an `Authorization` token, for example). The host keeps the session the server assigns and starts a new one if the server forgets it. |
 | `type` | `stdio` or `http`. Optional: a `command` means stdio and a `url` means http. |
 | `enabledTools` | When given, only these tools of the server are offered. |

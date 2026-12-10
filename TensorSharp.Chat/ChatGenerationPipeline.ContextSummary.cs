@@ -342,7 +342,8 @@ namespace TensorSharp.Server
 
             string summary = await cache.GetOrWriteAsync(layout.KeyFor(boundary), () => WriteSummaryAsync(
                 history, layout, previous, previousSummary, boundary, contextLimit, summaryTokens, retainedChars,
-                countPromptTokens, countPlainTokens, tools, enableThinking, reasonsRegardless, write, cancellationToken)).ConfigureAwait(false);
+                countPromptTokens, countPlainTokens, tools, enableThinking, reasonsRegardless, write, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
             List<ChatMessage> compacted = ApplySummary(history, layout, boundary, summary, retainedChars).History;
             return new ContextSummaryOutcome(compacted, boundary, Written: true, summary.Length);
         }
@@ -367,8 +368,8 @@ namespace TensorSharp.Server
                 instructions.Add(history[i]);
             instructions.Add(new ChatMessage { Role = "user", Content = string.Empty });
             int instructionTokens = countPromptTokens(instructions);
-            int room = promptLimit - instructionTokens - summaryTokens;
-            return Math.Clamp(room * 2, 0, budget);   // half the room, at about four characters a token
+            long room = (long)promptLimit - instructionTokens - summaryTokens;
+            return (int)Math.Clamp(room * 2, 0, budget);   // half the room, at about four characters a token
         }
 
         /// <summary>Text the size of a whole summary, for measuring a prompt before the summary exists.</summary>
@@ -431,7 +432,8 @@ namespace TensorSharp.Server
             }
             string summary = await cache.GetOrWriteAsync(layout.KeyFor(boundary), () => WriteSummaryAsync(
                 history, layout, previous, previousSummary, boundary, contextLimit, summaryTokens, retainedChars,
-                countPromptTokens, countPlainTokens, tools, enableThinking, reasonsRegardless, write, cancellationToken)).ConfigureAwait(false);
+                countPromptTokens, countPlainTokens, tools, enableThinking, reasonsRegardless, write, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
             List<ChatMessage> compacted = ApplySummary(history, layout, boundary, summary, retainedChars).History;
             return new ContextSummaryOutcome(compacted, boundary, Written: true, summary.Length);
         }
@@ -523,6 +525,10 @@ namespace TensorSharp.Server
             while (index < entries.Count)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                // The carried summary and the prompt alone must leave room for some of the transcript.
+                if (countPlainTokens(TranscriptRequest(carried, TranscriptFloor)) > chunkLimit)
+                    throw new InvalidOperationException(
+                        $"The {contextLimit}-token window leaves no room to fold the conversation into a summary.");
                 var chunk = new StringBuilder();
                 int taken = 0;
                 while (index + taken < entries.Count)
@@ -540,13 +546,18 @@ namespace TensorSharp.Server
                     chunk.Length = before;
                     if (taken == 0)
                     {
-                        // One message larger than a whole chunk: its head and tail, shortened until it fits.
+                        // One message larger than a whole chunk: its head and tail, shortened until it fits
+                        // (or until the truncation marker stops it shrinking; then the floor, which fits).
                         string single = entry;
-                        while (single.Length > 64)
+                        while (countPlainTokens(TranscriptRequest(carried, single)) > chunkLimit)
                         {
-                            single = ContextCompactionText.TruncateMiddle(single, single.Length * 3 / 4);
-                            if (countPlainTokens(TranscriptRequest(carried, single)) <= chunkLimit)
+                            string shorter = ContextCompactionText.TruncateMiddle(single, single.Length * 3 / 4);
+                            if (shorter.Length >= single.Length)
+                            {
+                                single = TranscriptFloor;
                                 break;
+                            }
+                            single = shorter;
                         }
                         chunk.Append(single);
                         taken = 1;
@@ -563,6 +574,9 @@ namespace TensorSharp.Server
                 throw new InvalidOperationException("The model produced no summary of the conversation.");
             return carried!;
         }
+
+        /// <summary>What stands for a message too long for any chunk once shortening stops helping.</summary>
+        private const string TranscriptFloor = "[a message too long to include]";
 
         private static List<ChatMessage> TranscriptRequest(string? carried, string transcript) =>
             new() { new ChatMessage { Role = "user", Content = ContextCompactionText.TranscriptRequest(carried, transcript) } };

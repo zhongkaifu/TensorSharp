@@ -96,6 +96,20 @@ namespace TensorSharp.Cli
         /// Codex's command of the same name. Unlike the automatic step this replaces the session's history:
         /// the summary is what the conversation is from here on.
         /// </summary>
+        /// <summary>The running <c>/compact</c>'s cancellation: Ctrl+C stops it rather than the session.</summary>
+        private CancellationTokenSource _compaction;
+
+        /// <summary>Stop a running <c>/compact</c>; false when none is running.</summary>
+        private bool CancelCompaction()
+        {
+            CancellationTokenSource compaction = Volatile.Read(ref _compaction);
+            if (compaction == null)
+                return false;
+            try { compaction.Cancel(); }
+            catch (ObjectDisposedException) { return false; }
+            return true;
+        }
+
         private void CompactNow()
         {
             List<ChatMessage> rendered = BuildRenderHistoryForContinuation();
@@ -105,18 +119,30 @@ namespace TensorSharp.Cli
                 : contextLimit - ChatGenerationPipeline.HistoryCompactionReserve(_maxTokens, contextLimit);
             int before = CountPromptTokens(rendered);
             ChatGenerationPipeline.ContextSummaryOutcome outcome;
+            using var compaction = new CancellationTokenSource();
+            Volatile.Write(ref _compaction, compaction);
             try
             {
                 string arch = _model.Config.Architecture;
                 outcome = ChatGenerationPipeline.SummarizeHistoryNowAsync(
                     rendered, contextLimit, promptLimit, CountPromptTokens, CountPlainTokens, _tools, _enableThinking,
                     ChatGenerationPipeline.ReasonsWhetherAsked(arch, false), _contextSummaries, WriteSummary,
-                    CancellationToken.None).GetAwaiter().GetResult();
+                    compaction.Token).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException) when (compaction.IsCancellationRequested)
+            {
+                Console.WriteLine();
+                Console.WriteLine("Compaction cancelled; the conversation is unchanged.");
+                return;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 Console.WriteLine($"Could not compact the conversation: {ex.Message}");
                 return;
+            }
+            finally
+            {
+                Volatile.Write(ref _compaction, null);
             }
             if (outcome.History == null)
             {
