@@ -54,6 +54,8 @@ namespace TensorSharp.Runtime.Telemetry
         public const string OperationTextCompletion = "text_completion";
         public const string OperationEmbeddings = "embeddings";
         public const string OperationExecuteTool = "execute_tool";
+        /// <summary>A generation that writes a context summary for a conversation that outgrew the window.</summary>
+        public const string OperationContextCompaction = "context_compaction";
 
         /// <summary>Prompt tokens served from the prefix cache, a subset of input tokens (GenAI semconv span attribute).</summary>
         public const string GenAiUsageCacheReadInputTokens = "gen_ai.usage.cache_read.input_tokens";

@@ -410,6 +410,8 @@ builder.Services.AddSingleton(sp => new ModelService(sp.GetRequiredService<ILogg
     ChatTemplateOverride = hostingOptions.ChatTemplate is { } chatTemplate && hostingOptions.StartupModelPath is { } startupModel
         ? (chatTemplate, startupModel)
         : null,
+    // --context-compaction: summarize (default) or drop what no longer fits the window.
+    ContextCompaction = hostingOptions.ContextCompaction,
 });
 builder.Services.AddSingleton<SessionManager>();
 // Explicit opt-in for this unauthenticated standalone host. Remote deployments must

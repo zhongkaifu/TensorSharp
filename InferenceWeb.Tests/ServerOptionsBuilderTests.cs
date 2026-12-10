@@ -11,6 +11,7 @@
 using TensorSharp.AgentHost.CodeExec;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Scheduling.PrefixCache;
+using TensorSharp.Server;
 using TensorSharp.Server.Hosting;
 using TensorSharp.Server.Host.Hosting;
 
@@ -59,6 +60,30 @@ public class ServerOptionsBuilderTests : IDisposable
         // request an hour later.
         Assert.Throws<ArgumentException>(() =>
             ServerOptionsBuilder.Build(new[] { "--video-mode", "animate" }, _baseDir));
+    }
+
+    [Theory]
+    [InlineData("drop", ContextCompactionMode.Drop)]
+    [InlineData("summarize", ContextCompactionMode.Summarize)]
+    [InlineData("DROP", ContextCompactionMode.Drop)]
+    public void Build_ContextCompaction_TakesTheFlagsValue(string value, ContextCompactionMode expected)
+    {
+        // Only the flag is varied here: it wins over TS_CONTEXT_COMPACTION, so the result does
+        // not depend on the process environment (the variable's own resolution is covered by
+        // ContextSummaryCompactionTests over ContextCompactionOptions.Resolve).
+        Assert.Equal(expected, ServerOptionsBuilder.Build(
+            new[] { ContextCompactionOptions.Flag, value }, _baseDir).ContextCompaction.Mode);
+        Assert.Equal(expected, ServerOptionsBuilder.Build(
+            new[] { ContextCompactionOptions.Flag + "=" + value }, _baseDir).ContextCompaction.Mode);
+    }
+
+    [Fact]
+    public void Build_ContextCompaction_RefusesAnUnknownModeByName()
+    {
+        var error = Assert.Throws<ArgumentException>(() =>
+            ServerOptionsBuilder.Build(new[] { ContextCompactionOptions.Flag, "truncate" }, _baseDir));
+        Assert.Contains(ContextCompactionOptions.Flag, error.Message);
+        Assert.Contains("truncate", error.Message);
     }
 
     [Fact]

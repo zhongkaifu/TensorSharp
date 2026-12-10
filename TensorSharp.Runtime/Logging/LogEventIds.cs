@@ -75,6 +75,8 @@ namespace TensorSharp.Runtime.Logging
         public static readonly EventId PromptChunking = new(1511, nameof(PromptChunking));
         public static readonly EventId PromptTruncated = new(1512, nameof(PromptTruncated));
         public static readonly EventId VideoFrameDownsample = new(1513, nameof(VideoFrameDownsample));
+        // A conversation over the window was given a summary in place of its oldest part (or one failed).
+        public static readonly EventId PromptHistorySummarized = new(1514, nameof(PromptHistorySummarized));
         public static readonly EventId GenerationProgress = new(1520, nameof(GenerationProgress));
 
         // Paged KV cache ---------------------------------------------------

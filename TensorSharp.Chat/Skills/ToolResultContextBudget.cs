@@ -148,22 +148,58 @@ namespace TensorSharp.Server.Skills
             return keep;
         }
 
-        /// <summary>The first <paramref name="keep"/> characters of
-        /// <paramref name="content"/>, ended at a line break when one is close, plus a note
-        /// with what was cut.</summary>
+        /// <summary>Below this many characters kept, a cut keeps only the head: a tail of a few dozen
+        /// characters says nothing and costs a second note line.</summary>
+        internal const int MinHeadAndTailKeep = 256;
+
+        /// <summary>
+        /// <paramref name="keep"/> characters of <paramref name="content"/>: its head and its tail, half
+        /// each (Codex's <c>truncate_middle</c>, which every tool output entering its history goes
+        /// through), each cut at a line break when one is close, with a note between them saying what
+        /// was left out. The tail matters as much as the head: a failed build or test run reports its
+        /// error last, and a head-only cut showed the model everything except why the command failed.
+        /// A very small <paramref name="keep"/> keeps the head alone.
+        /// </summary>
         internal static string Cut(string content, int keep, int contextTokens)
         {
-            int end = Math.Clamp(keep, 0, content.Length);
+            int total = content.Length;
+            keep = Math.Clamp(keep, 0, total);
+            int headKeep = keep < MinHeadAndTailKeep ? keep : keep / 2;
+            int end = headKeep;
             // Do not split a surrogate pair: the text goes straight into the prompt.
-            if (end > 0 && end < content.Length && char.IsLowSurrogate(content[end]))
+            if (end > 0 && end < total && char.IsLowSurrogate(content[end]))
                 end--;
             int lineBreak = end > 0 ? content.LastIndexOf('\n', end - 1) : -1;
             if (lineBreak > 0 && end - lineBreak <= Math.Max(64, end / 10))
                 end = lineBreak;
-            return content.Substring(0, end).TrimEnd()
-                + $"\n\n[Truncated by the host to fit the model's {Window(contextTokens)}: showing the first {end} of "
-                + $"{content.Length} characters. Request a smaller part if you need the rest (skills_read takes an "
-                + "offset), or continue with what is shown.]";
+            string head = content.Substring(0, end).TrimEnd();
+
+            int tailKeep = keep - headKeep;
+            int tailStart = total;
+            if (tailKeep > 0)
+            {
+                tailStart = total - tailKeep;
+                if (tailStart < total && char.IsLowSurrogate(content[tailStart]))
+                    tailStart++;
+                int nextBreak = content.IndexOf('\n', tailStart);
+                if (nextBreak >= 0 && nextBreak + 1 < total && nextBreak + 1 - tailStart <= Math.Max(64, tailKeep / 10))
+                    tailStart = nextBreak + 1;
+                if (tailStart <= end)
+                    tailStart = total;
+            }
+            if (tailStart >= total)
+            {
+                return head
+                    + $"\n\n[Truncated by the host to fit the model's {Window(contextTokens)}: showing the first {end} of "
+                    + $"{total} characters. Request a smaller part if you need the rest (skills_read takes an "
+                    + "offset), or continue with what is shown.]";
+            }
+            int tailLength = total - tailStart;
+            return head
+                + $"\n\n[Truncated by the host to fit the model's {Window(contextTokens)}: showing the first {end} and the last "
+                + $"{tailLength} of {total} characters; the {tailStart - end} in between were left out. Request a smaller part "
+                + "if you need them (skills_read takes an offset), or continue with what is shown.]\n\n"
+                + content.Substring(tailStart);
         }
 
         /// <summary>The note that replaces a result none of which fits.</summary>

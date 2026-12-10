@@ -202,7 +202,22 @@ public static class ServerOptionsBuilder
             embeddingContextSize: embeddingContextSize,
             multiAgent: ReadMultiAgentOptions(args),
             loraDirectory: loraDirectory,
-            chatTemplate: chatTemplate);
+            chatTemplate: chatTemplate,
+            contextCompaction: ResolveContextCompaction(args));
+    }
+
+    /// <summary>
+    /// What the host does with a conversation that outgrows the context window: the last
+    /// <c>--context-compaction</c>, else <c>TS_CONTEXT_COMPACTION</c>, else summarize. An
+    /// invalid value from either is a startup error naming its source.
+    /// </summary>
+    private static ContextCompactionOptions ResolveContextCompaction(string[] args)
+    {
+        string? configured = null;
+        for (int i = 0; i < args.Length; i++)
+            if (TryReadOption(args, ref i, ContextCompactionOptions.Flag, out string? value))
+                configured = value;
+        return ContextCompactionOptions.FromEnvironment(configured);
     }
 
     /// <summary>
@@ -1513,6 +1528,11 @@ public static class ServerOptionsBuilder
             if (TryReadOption(args, ref i, TextLoraHostOptions.DirectoryFlag, out _))
                 continue;
 
+            // Read and validated by ResolveContextCompaction; this only lets it past the
+            // unknown-option trap.
+            if (TryReadOption(args, ref i, ContextCompactionOptions.Flag, out _))
+                continue;
+
             if (TryReadOption(args, ref i, "--upload-ttl-hours", out string? uploadTtlOption))
             {
                 if (!double.TryParse(uploadTtlOption, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedTtlHours)
@@ -1744,6 +1764,7 @@ public static class ServerOptionsBuilder
             SkillHostOptions.SandboxFlag, SkillHostOptions.AllowNetworkFlag,
             SkillHostOptions.SelectFlag, SkillHostOptions.ListFlag,
             TextLoraHostOptions.DirectoryFlag, TensorSharp.Runtime.ChatTemplateFile.Flag,
+            ContextCompactionOptions.Flag,
             // Without these, a typo like --code-exe fell through to a bare
             // "Unknown option" with no hint, because CodeExecOptions.Parse does not
             // match a misspelling and nothing else knew the names.

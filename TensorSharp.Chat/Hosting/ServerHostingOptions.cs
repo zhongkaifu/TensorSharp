@@ -72,8 +72,10 @@ namespace TensorSharp.Server.Hosting
             MultiAgentOptions? multiAgent = null,
             TensorSharp.Models.Video.VideoCanvasPolicy videoCanvasPolicy = TensorSharp.Models.Video.VideoCanvasPolicy.ModelRecipe,
             string? loraDirectory = null,
-            TensorSharp.Runtime.ChatTemplateFile? chatTemplate = null)
+            TensorSharp.Runtime.ChatTemplateFile? chatTemplate = null,
+            ContextCompactionOptions? contextCompaction = null)
         {
+            ContextCompaction = contextCompaction ?? ContextCompactionOptions.Default;
             ChatTemplate = chatTemplate;
             LoraDirectory = loraDirectory;
             VideoCanvasPolicy = videoCanvasPolicy;
@@ -519,6 +521,13 @@ namespace TensorSharp.Server.Hosting
         /// to <see cref="StartupModelPath"/> only (see <c>ModelService.ChatTemplateOverride</c>).
         /// </summary>
         public TensorSharp.Runtime.ChatTemplateFile? ChatTemplate { get; }
+
+        /// <summary>
+        /// What the host does with a conversation that outgrows the model's context window
+        /// (<c>--context-compaction</c> / <c>TS_CONTEXT_COMPACTION</c>): summarize the oldest
+        /// part (the default) or drop it.
+        /// </summary>
+        public ContextCompactionOptions ContextCompaction { get; }
 
         /// <summary>True when the file logger should be wired in.</summary>
         public bool FileLoggingEnabled { get; }
