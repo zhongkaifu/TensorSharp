@@ -49,6 +49,8 @@
 #if defined(_WIN32)
 #include <dxgi.h>
 #endif
+// Queued one-shot work in a device's shared compute memory (ggml_ops_dsv4_fused.cu): see alloc_graph_in_gallocr_slot.
+void tsg_cuda_oneshot_wait(ggml_backend_t backend);
 #endif
 
 #if defined(GGML_USE_VULKAN)
@@ -1882,6 +1884,12 @@ namespace tsg
         // (finalize_compute_with_download from a tensor this allocator placed), so
         // drain before handing the allocator a graph.
         host_read_barrier();
+#if defined(TSG_GGML_USE_CUDA)
+        // A one-shot graph builder graph that returned with its work queued in this memory (a kept-output stage), or a
+        // hand-off copy still reading its kept output, lands first: the caller uploads its inputs into the memory next, through
+        // a stream that work is not ordered with (ggml_backend_tensor_set). The per-op and fused paths share the memory too.
+        if (slots == g_reuse_gallocr_slots && g_backend_type == BACKEND_TYPE_CUDA) ::tsg_cuda_oneshot_wait(g_backend);
+#endif
 #if defined(TSG_GGML_TEST_DIAGNOSTICS)
         if (ggml_gallocr_get_buffer_size(slot.gallocr, 0) != 0)
             test_note_cache_release();
@@ -4149,6 +4157,12 @@ TSG_EXPORT int TSGgml_ReleaseHostRanges(const void* const* bases, const std::uin
         set_last_error(ex.what());
         return -1;
     }
+}
+
+// Host bytes the host-expert streams hold page-locked (cudaHostRegister by host_pin_range), process total; 0 off CUDA.
+TSG_EXPORT long long TSGgml_HostPinnedBytes()
+{
+    return static_cast<long long>(tsg::host_pinned_bytes());
 }
 
 TSG_EXPORT int TSGgml_SyncHostBuffer(void* ptr, size_t size)

@@ -682,6 +682,9 @@ namespace TensorSharp.GGML
         public static bool TensorParallelFusedAvailable(int rankCount)
             => GgmlNative.TensorParallelFusedAvailable(rankCount);
 
+        /// <summary>The tensor-parallel exchange census (<see cref="GgmlNative.TensorParallelExchangeCensus"/>), or null.</summary>
+        public static long[] TensorParallelExchangeCensus() => GgmlNative.TensorParallelExchangeCensus();
+
         /// <summary>Fused availability for a distributed (multi-node) run.</summary>
         public static bool TensorParallelFusedAvailableDistributed(int rankCount)
             => GgmlNative.TensorParallelFusedAvailableDistributed(rankCount);
@@ -2344,6 +2347,43 @@ namespace TensorSharp.GGML
             catch (EntryPointNotFoundException) { return 0; }
         }
 
+        /// <summary>Prompt-width offloaded layers streamed to a discrete device a group of experts at a time through a bounded
+        /// staging buffer (process total).</summary>
+        public static long MoeGroupedStreamCalls()
+        {
+            try { return GgmlNative.TSGgml_MoeGroupedStreamCalls(); }
+            catch (EntryPointNotFoundException) { return 0; }
+        }
+
+        /// <summary>Host bytes the host-expert streams hold page-locked on CUDA (process total): what a model gives back on
+        /// dispose, before its memory goes.</summary>
+        public static long HostPinnedBytes()
+        {
+            try { return GgmlNative.TSGgml_HostPinnedBytes(); }
+            catch (EntryPointNotFoundException) { return 0; }
+        }
+
+        /// <summary>
+        /// An offloaded layer's routed experts (SwiGLU split, clamped where <paramref name="swigluLimit"/> &gt; 0) for a batch,
+        /// as the graph runtime's host-expert seam evaluates them: on the active accelerator with the routed experts streamed
+        /// in from host memory at a prompt width, on the host below it. <paramref name="stagingBytes"/> &lt; 0: the whole
+        /// stacks staged at once; 0: the seam's own choice; &gt; 0: groups of experts within that many staged bytes. Row-major
+        /// <paramref name="hiddenIn"/> / <paramref name="hiddenOut"/> [seqLen, hiddenDim]; ids and weights [seqLen, nUsed].
+        /// </summary>
+        public static void MoeHostExperts(IntPtr hiddenIn, IntPtr hiddenOut, int seqLen, int hiddenDim, int nFf, int numExperts, int nUsed,
+            IntPtr selectedExperts, IntPtr routingWeights,
+            IntPtr gateData, int gateType, long gateNe0, long gateNe1, long gateTotalBytes,
+            IntPtr upData, int upType, long upNe0, long upNe1, long upTotalBytes,
+            IntPtr downData, int downType, long downNe0, long downNe1, long downTotalBytes,
+            float swigluLimit, long stagingBytes)
+        {
+            if (GgmlNative.TSGgml_MoEFFNHostExpertsF32(hiddenIn, hiddenOut, seqLen, hiddenDim, nFf, numExperts, nUsed,
+                    selectedExperts, routingWeights, gateData, gateType, gateNe0, gateNe1, gateTotalBytes,
+                    upData, upType, upNe0, upNe1, upTotalBytes, downData, downType, downNe0, downNe1, downTotalBytes,
+                    swigluLimit, stagingBytes) == 0)
+                throw new InvalidOperationException($"moe_host_experts failed: {GgmlNative.LastNativeError()}");
+        }
+
         /// <summary>Prompt-width offloaded layers whose experts ran on Strata's grouped GEMM at the seam, reading and writing
         /// the span graph's own tensors (process total; 0 off Metal).</summary>
         public static long MoeMmSeamLayers()
@@ -2483,6 +2523,15 @@ namespace TensorSharp.GGML
             int activation)
             => GgmlNative.TSGgml_HostExpertRowsAct(gate, up, down, gateType, upType, downType, numExperts, hidden, nFf, nUsed, rows,
                 x, ids, weights, skip, output, activation) != 0;
+
+        /// <summary>DeepSeek V4.1's clamped SwiGLU experts on the host: the gate product clamped to (-inf, <paramref name="limit"/>],
+        /// the up product to [-<paramref name="limit"/>, <paramref name="limit"/>], then silu(gate) * up and down, weighted (an
+        /// offloaded ggml layer's arithmetic at that limit). Separate gate and up stacks; a skipped slot adds nothing.</summary>
+        public static unsafe bool HostExpertRowsClamped(IntPtr gate, IntPtr up, IntPtr down, int gateType, int upType, int downType,
+            int numExperts, int hidden, int nFf, int nUsed, int rows, float* x, int* ids, float* weights, byte* skip, float* output,
+            float limit)
+            => GgmlNative.TSGgml_HostExpertRowsClamped(gate, up, down, gateType, upType, downType, numExperts, hidden, nFf, nUsed, rows,
+                x, ids, weights, skip, output, limit) != 0;
 
         /// <summary>GPT-OSS's biased experts on the host: (gate x + gate bias) and (up x + up bias), ggml_swiglu_oai at
         /// <paramref name="alpha"/> and <paramref name="limit"/>, then down plus its bias, weighted (ggml's CPU evaluation of an

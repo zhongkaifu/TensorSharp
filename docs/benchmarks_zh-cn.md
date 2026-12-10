@@ -6,6 +6,10 @@
 
 ## DeepSeek V4.1 Flash 1017 — 五张 A40
 
+> **以下数据测量的是在 S11 阶段移除的原生引擎。** V4.1 现在运行于共享解码运行时。在四张 A40 上，它的 `--tp 4` 在 512 token
+> 时 prefill 612.8 tok/s、4,096 token 时 696.7 tok/s，decode 37.4 tok/s；同一台机器上已移除引擎为 697.6 / 977.8 / 36.5，
+> 困惑度与它相差不到 0.1%；见模型卡片的[测量](models/deepseek41_zh-cn.md#真实权重测量)。运行时尚未与 llama.cpp 对比。
+
 **测量日期：2026-10-22/23 UTC。** Unsloth UD-IQ2_XXS，六个文本分片，Hugging Face 版本 `60ad3651641b5c97679c807e064ab1d7a3ca1455`；五张 46 GB A40，CUDA 12.8 / 驱动 595.91。主机映射的 Q5_K Engram 表已预热。两个服务均使用 32,768 token 上下文、贪心采样、关闭思考，单请求生成 256 token。使用相同的 wikitext-2 摘要提示集，约 1.8K 和 7.3K token，每次有唯一首行。下表均为一次预热后三次请求的中位数。
 
 TensorSharp 较快的放置方式为路由 MoE `--tp 5`。参照为 Unsloth 的 llama.cpp `be8365722ea432809818fa21a4ecebfac2e7d298`，使用层切分；该检查点在其 row/tensor split 上无法运行。这里是**服务内部 prefill 计时**，不是流式 TTFT 或客户端墙钟耗时。

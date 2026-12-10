@@ -69,11 +69,14 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         ["gptoss"] = typeof(GptOssRuntimeTests),
         // Qwen3.8-Flash-Next's checkpoint is its own (hyper-connections, the PLE n-gram layer, QSA, Gated DeltaNet, shared-expert MoE).
         ["qwen4exp"] = typeof(Qwen4ExpRuntimeConformanceTests),
+        // DeepSeek V4.1's sliding-window and compressor rings, sparse attention, hyper-connections and Engram bound its rewinds;
+        // its suites lap the rings on purpose.
+        ["deepseek41"] = typeof(DeepSeek41RuntimeConformanceTests),
     };
 
     /// <summary>Shared-runtime families that run whole-forward graphs only (StandardDecoderModel.RequiresGraphs): their
     /// dedicated suite has no per-op path to compare the graphs with. A family leaves the list when it gains one.</summary>
-    public static readonly IReadOnlySet<string> GraphOnlyFamilies = new HashSet<string>(StringComparer.Ordinal) { "inkling2", "raon1nano", "gemma4", "diffusion-gemma", "nemotron_h", "gptoss", "qwen4exp" };
+    public static readonly IReadOnlySet<string> GraphOnlyFamilies = new HashSet<string>(StringComparer.Ordinal) { "inkling2", "raon1nano", "gemma4", "diffusion-gemma", "nemotron_h", "gptoss", "qwen4exp", "deepseek41" };
 
     /// <summary>The mechanism test of routed experts on the host, which a dedicated suite of a dense family (no routed experts)
     /// does not declare.</summary>

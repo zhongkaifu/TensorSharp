@@ -68,9 +68,9 @@ public sealed class TextLoraPlanTests : IDisposable
         Assert.All(models.Where(OptsIn), t => Assert.True(OverridesMethod(t, "TextLoraWeightRefusal"), t.Name));
         // The families the review tested, by name: they never call the hook on every path. Qwen4Exp derives from Qwen 3.5's
         // model and refuses again: its hyper-connection, PLE and QSA layers are not validated with an adapter.
-        foreach (string name in new[] { "DeepSeek41Model", "DeepSeek4Model", "Gemma4RuntimeModel", "Qwen4ExpRuntimeModel", "GptOssRuntimeModel" })
+        foreach (string name in new[] { "DeepSeek41RuntimeModel", "Gemma4RuntimeModel", "Qwen4ExpRuntimeModel", "GptOssRuntimeModel" })
             Assert.DoesNotContain(name, optedIn);
-        Assert.Contains(models, t => t.Name == "DeepSeek41Model");
+        Assert.Contains(models, t => t.Name == "DeepSeek41RuntimeModel");
     }
 
     [Theory]

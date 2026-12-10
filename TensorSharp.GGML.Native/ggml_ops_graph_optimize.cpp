@@ -4,6 +4,8 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -17,8 +19,9 @@
 namespace {
     using Dependencies = tsg_alloc_dependencies;
 
+    // `until` null: past the graph's last node (see tsg_collect_graph_optimize_dependencies), kept to the end.
     void add_dependency(void * data, ggml_tensor * tensor, ggml_tensor * until) {
-        if (!tensor || !until) throw std::runtime_error("Backend optimizer requested a null allocation dependency");
+        if (!tensor) throw std::runtime_error("Backend optimizer requested a null allocation dependency");
         auto & keep = (*static_cast<Dependencies *>(data))[until];
         if (std::find(keep.begin(), keep.end(), tensor) == keep.end()) keep.push_back(tensor);
     }
@@ -49,6 +52,10 @@ void tsg_collect_graph_optimize_dependencies(ggml_backend_t backend, ggml_cgraph
     params.add_alloc_dep = add_dependency;
     params.user_data = &dependencies;
     set_scratch(params, 0);
+    // A backend may name the node after a fused chain as the end of its inputs' lifetimes, nodes[n_nodes] for a chain that
+    // closes the graph: that slot is cleared, so the request reads null (to the end) rather than a stale pointer, which could
+    // name another node of this graph.
+    if (graph->n_nodes < graph->size) graph->nodes[graph->n_nodes] = nullptr;
     backend->iface.graph_optimize(backend, graph, &params);
 }
 
@@ -113,24 +120,42 @@ void insert_dependencies(ggml_context * ctx, ggml_cgraph * graph, const Dependen
     if (dependencies.empty()) return;
 
     std::unordered_set<ggml_tensor *> nodes(graph->nodes, graph->nodes + graph->n_nodes);
+    // Gallocr never reuses an OUTPUT tensor's storage: the base is retained as well as its view (pinning a view alone does
+    // not keep the underlying allocation from reuse by another alias).
+    auto keep_to_end = [](const std::vector<ggml_tensor *> & keep) {
+        for (auto * tensor : keep)
+            for (auto * storage = tensor; storage; storage = storage->view_src)
+                ggml_set_output(storage);
+    };
     size_t count = 0;
     for (const auto & entry : dependencies) {
-        if (!nodes.count(entry.first))
-            throw std::runtime_error("Backend optimizer requested a dependency on a node outside the graph");
+        // A dependency until a node past the graph's end: ggml-cuda's top-k MoE fusion (at bb877c0) keeps its chain's inputs
+        // until the node after the chain, nodes[i + chain], which for a chain closing the graph is nodes[n_nodes] (the slot
+        // tsg_collect_graph_optimize_dependencies cleared; a leaf if the node array is full). Kept to the end instead: a
+        // V4.1 prompt chunk whose last layer's experts were dead (its route weights an effect) ended on that chain and failed.
+        if (!nodes.count(entry.first)) continue;
         count += (entry.second.size() + GGML_MAX_SRC - 1) / GGML_MAX_SRC;
+    }
+    for (const auto & entry : dependencies) {
+        if (nodes.count(entry.first)) continue;
+        keep_to_end(entry.second);
+        // Said once (the ops kept, the graph's last node): which chain closed a graph.
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            std::string ops;
+            for (size_t k = 0; k < entry.second.size() && k < 16; ++k)
+                ops += std::string(k ? " " : "") + ggml_op_desc(entry.second[k]);
+            std::fprintf(stderr, "[graph optimize] the backend kept %zu tensors (%s) until a node past the graph's end (its last: %s); "
+                                 "kept to the end instead\n", entry.second.size(), ops.c_str(),
+                         graph->n_nodes > 0 ? ggml_op_desc(graph->nodes[graph->n_nodes - 1]) : "none");
+        }
     }
     const size_t tensor_overhead = ggml_tensor_overhead();
     const bool graph_room = count <= size_t(graph->size - graph->n_nodes);
     const bool context_room = ctx && ggml_used_mem(ctx) <= ggml_get_mem_size(ctx) &&
         count <= (ggml_get_mem_size(ctx) - ggml_used_mem(ctx)) / tensor_overhead;
     if (!graph_room || !context_room) {
-        // Gallocr never reuses an OUTPUT tensor's storage. Retain the base as
-        // well as its view: pinning just a view does not necessarily protect
-        // the underlying allocation from reuse by another alias.
-        for (const auto & entry : dependencies)
-            for (auto * tensor : entry.second)
-                for (auto * storage = tensor; storage; storage = storage->view_src)
-                    ggml_set_output(storage);
+        for (const auto & entry : dependencies) keep_to_end(entry.second);
         return;
     }
 

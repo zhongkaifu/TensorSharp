@@ -131,6 +131,10 @@ namespace TensorSharp.Models
         /// <summary>Per-GPU sharded F32 weights, keyed by weight name.</summary>
         protected readonly Dictionary<string, Tensor[]> _tpWeights = new();
 
+        /// <summary>The whole weight's output rows, keyed by the sharded weight's name, for a weight the ranks split by output rows
+        /// (each rank's product is its rows of the whole product's).</summary>
+        protected readonly Dictionary<string, long> _tpWholeOutputRows = new();
+
         /// <summary>Per-tensor weight scale of a SHARDED weight, keyed by the
         /// name the TP linears look it up by. Recorded when the shards are cut,
         /// because the shard itself may be a plain F32 <see cref="Tensor"/> with
@@ -693,6 +697,11 @@ namespace TensorSharp.Models
             {
                 BackendType.GgmlCuda => GgmlBackendType.Cuda,
                 BackendType.GgmlVulkan => GgmlBackendType.Vulkan,
+                // ggml-cpu is one device: a node of one stage (a multi-node pipeline's numerics on any machine: the tests'
+                // nodes; the hosts take the GPU backends).
+                BackendType.GgmlCpu when localDegree <= 1 => GgmlBackendType.Cpu,
+                BackendType.GgmlCpu => throw new NotSupportedException(
+                    $"ggml_cpu is one device: a node of a multi-node --layer-split runs one stage there, not {localDegree}."),
                 _ => throw new NotSupportedException($"Distributed layer splitting is unavailable on {backend}."),
             };
             return new GgmlLayerSplitDevices(CreateGgmlContext(type, localDegree, enableCollectives: false));
@@ -1116,10 +1125,11 @@ namespace TensorSharp.Models
         /// 8K: 35 buffers and ~100 MB, 13 ms of the next 512-token prompt on an A40).</param>
         /// <param name="zeroFill">False where the caller zeroed the rows it wrote itself (the shared decoder runtime's
         /// caches, which keep their written rows' extent).</param>
-        protected void ResetCacheTensor(Tensor tensor, bool keepDeviceCopy = false, bool zeroFill = true)
+        /// <returns>Whether the tensor's device copy stayed: what a cached graph bound to it reads is still there.</returns>
+        protected bool ResetCacheTensor(Tensor tensor, bool keepDeviceCopy = false, bool zeroFill = true)
         {
             if (tensor == null)
-                return;
+                return true;
 
             if (zeroFill && ShouldZeroFillCacheTensors)
                 Ops.Fill(tensor, 0f);
@@ -1130,9 +1140,11 @@ namespace TensorSharp.Models
             // makes those rows semantically empty until overwritten. Besides
             // avoiding a full KV re-upload, stable Metal bindings let a warmed
             // persistent decode graph survive from startup into the first request.
-            if (_backend != BackendType.GgmlVulkan && _backend != BackendType.GgmlMetal
-                && !(keepDeviceCopy && _backend == BackendType.GgmlCuda))
+            bool kept = _backend == BackendType.GgmlVulkan || _backend == BackendType.GgmlMetal
+                        || (keepDeviceCopy && _backend == BackendType.GgmlCuda);
+            if (!kept)
                 InvalidateTensorDeviceCache(tensor);
+            return kept;
         }
 
         // Native loaders use the same predicate as the resolver when deciding
@@ -2950,6 +2962,9 @@ namespace TensorSharp.Models
         private const int TpControlReset         = 3;
         private const int TpControlShutdown      = 4;
         private const int TpControlTruncate      = 5;
+        /// <summary>A prompt chunk's forward (<see cref="ForwardPrompt(int[])"/>): the workers run it as one too, so a model
+        /// that tells prompt rows from decode rows (<see cref="ForwardIsPrompt"/>) takes the same steps on every node.</summary>
+        private const int TpControlForwardPrompt = 6;
 
         /// <summary>First op number a model may use for its own mirrored operations
         /// (<see cref="BroadcastModelControl"/> / <see cref="HandleModelControl"/>).</summary>
@@ -3029,6 +3044,27 @@ namespace TensorSharp.Models
         private bool _forwardIsPrompt;
         protected bool ForwardIsPrompt => _forwardIsPrompt;
 
+        /// <summary>
+        /// A prompt forward that this node runs without telling the others: a model whose operation the driver already mirrored
+        /// to every node (<see cref="BroadcastModelControl"/>: the slot operation a prompt forward is part of) runs its forward
+        /// on each node itself. Otherwise as <see cref="ForwardPrompt(int[])"/> (a failure stops the nodes).
+        /// </summary>
+        protected float[] ForwardPromptOnThisNode(int[] tokens)
+        {
+            ThrowIfBackendFailed();
+            bool outer = _forwardIsPrompt;
+            _forwardIsPrompt = true;
+            try { return ForwardCore(tokens); }
+            catch (Exception symptom)
+            {
+                Exception failure = BackendHasFailed() ? BackendFailure(symptom) : symptom;
+                AbortDistributedExecution(failure);
+                if (!ReferenceEquals(failure, symptom)) throw failure;
+                throw;
+            }
+            finally { _forwardIsPrompt = outer; }
+        }
+
         /// <summary>A prompt chunk whose logits the caller will not read when <paramref name="morePromptFollows"/>
         /// (<see cref="IModelArchitecture.ForwardPrompt(int[], bool)"/>): a model that can skip them returns null.</summary>
         public float[] ForwardPrompt(int[] tokens, bool morePromptFollows)
@@ -3046,7 +3082,8 @@ namespace TensorSharp.Models
         public float[] Forward(int[] tokens)
         {
             ThrowIfBackendFailed();
-            if (_distributedDriver) DistributedControlGroup.BroadcastControl(TpControlForward, tokens);
+            if (_distributedDriver)
+                DistributedControlGroup.BroadcastControl(_forwardIsPrompt ? TpControlForwardPrompt : TpControlForward, tokens);
             float[] logits;
             bool loraAudit = OpenLoraForwardAudit();
             try
@@ -3218,6 +3255,11 @@ namespace TensorSharp.Models
                     switch (op)
                     {
                         case TpControlForward:       ForwardCore(payload); break;
+                        case TpControlForwardPrompt:
+                            _forwardIsPrompt = true;
+                            try { ForwardCore(payload); }
+                            finally { _forwardIsPrompt = false; }
+                            break;
                         case TpControlForwardRefill: ForwardRefillCore(payload); break;
                         case TpControlReset:         ResetKVCacheCore(); break;
                         case TpControlTruncate:      TruncateKVCacheCore(payload.Length > 0 ? payload[0] : 0); break;
@@ -3841,7 +3883,15 @@ namespace TensorSharp.Models
             foreach (QuantizedWeight qw in _quantWeights.Values)
                 if (qw != null) { keys.Add(qw.Data); keys.Add(qw.CacheKey); }
             foreach (StackedExpertWeights stacked in _stackedExpertWeights.Values)
-                if (stacked != null) { keys.Add(stacked.Data); keys.Add(stacked.CacheKey); keys.Add(stacked.OwnedBuffer); }
+            {
+                if (stacked == null) continue;
+                keys.Add(stacked.Data); keys.Add(stacked.CacheKey); keys.Add(stacked.OwnedBuffer);
+                // A stack in a buffer of its own (the unmapped load, a requantized copy) is freed with the model: as a range,
+                // so what is kept for any of its bytes goes before it does - the page locks a host-expert stream took on it
+                // among them, which would otherwise outlive its memory (Dispose while another model is live).
+                if (stacked.OwnedBuffer != IntPtr.Zero && stacked.Data != IntPtr.Zero && stacked.TotalRawBytes > 0)
+                    ranges.Add((stacked.Data, stacked.TotalRawBytes));
+            }
             foreach (QuantizedWeight[] shards in _tpQuantWeights.Values)
                 foreach (QuantizedWeight qw in shards)
                     if (qw != null) { keys.Add(qw.Data); keys.Add(qw.CacheKey); }
@@ -4364,10 +4414,12 @@ namespace TensorSharp.Models
                 int stageTp = layers.StageTensorParallel;
                 if (tpDegree > 1 && tpDegree != stageTp)
                     throw new ArgumentException($"--tp {tpDegree} does not match the node's stages of {stageTp} GPU(s).");
-                ValidateDistributedLayerSplit(architecture, backend);
+                // Stages of tensor-parallel groups are the hybrid over nodes: the family's hybrid gap refuses it as it refuses the
+                // single-process hybrid, whatever it declares of multi-node layer splits.
                 if (stageTp > 1)
                     RequireMechanism(architecture, ServingMechanism.HybridParallel, backend, stageTp,
                         flag: $"--tp {stageTp} with a multi-node --layer-split", evidence: evidence);
+                ValidateDistributedLayerSplit(architecture, backend);
                 if (requestedLayerSplitDegree > 1 && requestedLayerSplitDegree != layers.LocalStages)
                     throw new ArgumentException("The layer-split degree must match the local device group.");
                 notes.Add(layers.Topology is { HasUniformShape: false } || stageTp > 1

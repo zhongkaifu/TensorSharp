@@ -321,41 +321,33 @@ public sealed class DeepSeek41ThinkingTurnReuseTests
     }
 
     /// <summary>
-    /// The same conversation shape on the real native V4.1 executor: the small generated fixture
-    /// (eng/dsv41-fixture.py, then eng/validation/prepare-dsv41-managed-fixture.py) on the CPU
-    /// backend, with the retention it always runs with. Every turn generates more than the
-    /// raw ring reaches back (ring 256 - window 8 + 1 = 249 positions), so the rewind to the previous
-    /// prompt is served by the checkpoint the slot took at that prompt's end, and the admission check
-    /// is the native TSGgml_Dsv4SlotCanReuse. Answers are compared with a second model that prefills
-    /// every prompt cold.
+    /// The same conversation shape on the runtime family itself (<see cref="DeepSeek41RuntimeModel"/>) over the in-process V4.1
+    /// fixture (<see cref="DeepSeekGoldens"/>: sliding window 128, compress ratios 0, 2, 2, 1, 1) on the managed backend. Every
+    /// turn generates past the window, so the rewind to the previous prompt reaches rows the live window no longer holds; the
+    /// answers are compared with a second model that prefills every prompt cold. Ported from the legacy native executor's
+    /// fixture test in stage S11.
     /// </summary>
-    [ModelFact("TS_TEST_DSV41_FIXTURE_DIR", "deepseek41-fixture", GgmlBackend = BackendType.GgmlCpu)]
-    public void NativeFixture_ThinkingTurnsReuseThePreviousPromptThroughTheCheckpoint()
+    [Fact]
+    public void RuntimeFixture_ThinkingTurnsReuseThePreviousPrompt_AndAnswerLikeAColdRun()
     {
-        string path = TestGates.FindGguf(Environment.GetEnvironmentVariable("TS_TEST_DSV41_FIXTURE_DIR"), "deepseek41-fixture");
-        // Through libc as well as the managed table: the native executor reads the checkpoint, flash
-        // attention, Engram and TP switches with getenv, which never sees a managed-only override.
-        using var environment = new NativeEnvScope();
-        foreach (var (name, value) in new[] { ("MAX_CONTEXT", "2048"),
-            ("TS_DSV4_UBATCH", "32"), ("TS_DSV4_THREADS", "2"), ("TS_DSV41_ENGRAM_THREADS", "2"), ("TS_DSV4_FA", "0"),
-            ("TS_DSV41_YOCO_KEEP", "0"), ("TS_DSV41_REWIND_CHECKPOINT", "1") })
-            environment.Set(name, value);
+        string dir = Path.Combine(Path.GetTempPath(), "ts-dsv41-thinking-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
         {
+            string path = DeepSeekGoldens.WriteFixture("v41", dir);
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
-            const int Generate = 300;
+            // Past the 128-row window: the rewind to the previous prompt reaches rows the live window no longer holds.
+            const int Generate = 136;
             var logger = new RecordingLogger();
-            using var model = new DeepSeek4Model(path, BackendType.GgmlCpu);
-            Assert.True(model.SupportsKVCacheTruncation);
-            Assert.Equal(2, model.KVCacheTruncationGranularity);
+            using var model = DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu);
             using var session = new CliInferenceSession(model, Config, logger);
-            using var coldModel = new DeepSeek4Model(path, BackendType.GgmlCpu);
+            using var coldModel = DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.Cpu);
             using var cold = new CliInferenceSession(coldModel, Config, NullLogger.Instance);
 
-            // Token ids stand in for a rendered conversation: each next prompt is the previous one
-            // without its last token (the think marker), a token the cache never held (</think>), part
-            // of the answer, then a question. The fixture is not a language model and its EOS is id 1,
-            // so the question is chosen until a cold run generates all of the turn: a turn that stopped
-            // early would rewind within the live ring and never reach the checkpoint.
+            // Token ids stand in for a rendered conversation: each next prompt is the previous one without its last token
+            // (the think marker), a token the cache never held (</think>), part of the answer, then a question. The fixture is
+            // not a language model, so the question is chosen until a cold run generates all of the turn: a turn that stopped
+            // early would rewind within the live window.
             List<int>? previous = null;
             List<int> history = new();
             for (int turn = 0; turn < 3; turn++)
@@ -376,7 +368,8 @@ public sealed class DeepSeek41ThinkingTurnReuseTests
                 if (previous == null)
                     Assert.Equal(0, result.Completion.PrefixCacheReusedTokens);
                 else
-                    Assert.Equal((previous.Count - 1) / 2 * 2, result.Completion.PrefixCacheReusedTokens);
+                    Assert.True(result.Completion.PrefixCacheReusedTokens > 0,
+                        $"turn {turn + 1} reused nothing of the {previous.Count - 1} tokens it shares with the previous prompt");
                 Assert.Equal(expected!.Tokens, result.Tokens);
 
                 previous = prompt!;
@@ -385,21 +378,11 @@ public sealed class DeepSeek41ThinkingTurnReuseTests
             Assert.DoesNotContain(logger.Messages, m => m.Contains("declined at execution time", StringComparison.Ordinal)
                                                         || m.Contains("was revoked before execution", StringComparison.Ordinal));
         }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+        }
     }
-
-    /// <summary>Retention is always on: the budget variable takes only a positive size, and anything else
-    /// keeps the default instead of turning retention off.</summary>
-    [Theory]
-    [InlineData(null, 2048UL)]
-    [InlineData("512", 512UL)]
-    [InlineData("0", 2048UL)]
-    [InlineData("-1", 2048UL)]
-    [InlineData("lots", 2048UL)]
-    public void RetentionBudget_IsAPositiveSize_AndNeverTurnsRetentionOff(string? text, ulong expectedMb)
-        => Assert.Equal(expectedMb * 1024 * 1024, DeepSeek4Model.RetentionBudgetFromEnvironment(text));
-
-    /// <summary>Sets a variable in both the managed table and libc's environ (the pattern of
-    /// Gemma4VerifyPleTests / Glm5NextNativeTensorParallelTests), restoring both on dispose.</summary>
 
     [Fact]
     public void ATruncateTheModelRefusesAtExecution_ReprefillsAndStillAnswersLikeAColdRun()

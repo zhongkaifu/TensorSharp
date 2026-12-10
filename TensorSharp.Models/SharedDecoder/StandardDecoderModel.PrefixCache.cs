@@ -31,9 +31,12 @@ namespace TensorSharp.Models
             // A slot, a checkpoint and a checkpoint file keep the sequence's M-RoPE delta (Slot.RopeDelta), so a cache
             // that went through an image continues past it at the positions a re-prefill of the history uses; the
             // other families rotate at absolute positions. Either way the reuse is exact (Qwen35ImageFollowUpExactnessTests).
-            PrefixCacheCapabilities pages = _anyRecurrent
+            // States addressed by position (StatesRewindByPosition) rewind where the model says (CanMaterialize: the rings, the
+            // states' reach and a row replay's skipped spans), uncapped as an attention-only stack's.
+            bool rewinds = !_anyRecurrent || StatesRewindByPosition;
+            PrefixCacheCapabilities pages = !rewinds
                 ? PageFamilyCapabilities(FamilyClass.R, TruncationKind.None, pagesNeedStateAtEnd: true, reuseAcrossMediaSpan: true)
-                : PageFamilyCapabilities(FamilyClass.P, TruncationKind.Any, reuseAcrossMediaSpan: true);
+                : PageFamilyCapabilities(FamilyClass.P, _anyRecurrent ? TruncationKind.ModelDecides : TruncationKind.Any, reuseAcrossMediaSpan: true);
             if (!SupportsRetainedFusedCache) return pages;
             bool copies = SupportsPrefixCheckpoints;
             return pages with
@@ -43,9 +46,19 @@ namespace TensorSharp.Models
                 CanCaptureCopy = copies,
                 AdoptPrimaryOnDisplacement = true,
                 MinRetainTokens = 32,
-                RewindCapTokens = _anyRecurrent ? pages.RewindCapTokens : int.MaxValue,
+                RewindCapTokens = rewinds ? int.MaxValue : pages.RewindCapTokens,
                 Persistable = copies && SupportsRetainedCacheSerialization,
             };
+        }
+
+        /// <summary>The primary cache (the active fields, or the cache a bound request set aside) holding
+        /// <paramref name="cachedTokens"/> rewinds to <paramref name="targetTokens"/> where its rings, its states' reach and its
+        /// row replay's skipped spans keep the target's window (the tree asks past its donation slack).</summary>
+        public bool CanRewindPrimary(int cachedTokens, int targetTokens)
+        {
+            Slot primary = _activeKey == null ? SnapshotActiveFields() : _primary;
+            return primary != null && primary.Length == cachedTokens && targetTokens >= 0 && targetTokens <= cachedTokens
+                && CanTruncateSlot(primary, cachedTokens, targetTokens);
         }
 
         /// <remarks>On one direct-CUDA device the model's reclaimer is registered with its allocator, which asks it for the
@@ -101,6 +114,15 @@ namespace TensorSharp.Models
 
         public bool TryConvertPrimary(string payloadKey, int length, out PayloadFootprint footprint)
         {
+            PayloadFootprint measured = default;
+            bool done = MirrorSlotOp(SlotOpConvertPrimary, w => w.Int(length).Str(payloadKey), true,
+                () => TryConvertPrimaryHere(payloadKey, length, out measured));
+            footprint = measured;
+            return done;
+        }
+
+        private bool TryConvertPrimaryHere(string payloadKey, int length, out PayloadFootprint footprint)
+        {
             footprint = default;
             return SupportsRetainedFusedCache
                 && HolderPrefixCacheAdapter.TryConvertPrimary(this, payloadKey, length, out footprint);
@@ -110,7 +132,7 @@ namespace TensorSharp.Models
         {
             if (!TryGetRetained(payloadKey, out Slot slot)) return false;
             if (slot.Length != payloadTokens || targetTokens < 0 || targetTokens > payloadTokens) return false;
-            return targetTokens == payloadTokens || CanTruncateKVCache(payloadTokens, targetTokens);
+            return targetTokens == payloadTokens || CanTruncateSlot(slot, payloadTokens, targetTokens);
         }
 
 

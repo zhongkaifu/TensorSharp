@@ -354,7 +354,7 @@ Three algorithms share the `SpeculativeExecution` core; the design is in
 | Algorithm | Drafter |
 |---|---|
 | `draft-head` | A per-token head. Embedded NextN / MTP in the trunk GGUF (`{arch}.nextn_predict_layers`: Qwen 3.6, Qwen 3.8 27B, GLM 5.2, GLM-5.3); Gemma 4's separate EAGLE-style `gemma4-assistant` GGUF on `--draft-model`, whose draft layers attend the **target's** last local / global KV (no draft K/V of its own); Qwen 3.8 Flash Next's shared MTP head GGUF on `--draft-model`, which keeps its own K/V and so speculates only for a request that prefilled from position 0. |
-| `block` | A block drafter on `--draft-model`: DeepSeek V4 DSpark, and DFlash / DFlash2 for Muse-Glimmer and the Qwen 3.5 family. DeepSeek V4.1 DSpark is experimental: a `deepseek41-dspark` drafter on `ggml_cuda` / `ggml_cpu`; initial text/image HTTP probes with trained weights passed using two-GPU layer split on `ggml_cuda`; broad quality and throughput remain unqualified. |
+| `block` | A block drafter on `--draft-model`: DFlash / DFlash2 for Muse-Glimmer and the Qwen 3.5 family. DeepSeek V4.1's DSpark: a `deepseek41-dspark` drafter or the 1017 `dflash` export, on every backend. |
 | `ngram` | No weights: suffix matching over the sequence's own tokens. |
 
 On rejection a Qwen 3.5-family or Qwen 3.8 Flash Next trunk (the shared decoder
@@ -371,7 +371,7 @@ Speculation engages only where the model declares it profitable
 GLM-5.3 on every backend; Gemma 4 on the ggml backends (`ggml_cpu` included) and
 the pure-C# `cuda` backend; Qwen 3.8 Flash Next on every backend it loads on;
 GLM-5.3-Flash where its KDA rollback is available; Muse Spark on the GGML
-backends (n-gram only), except under its native `--tp`; Muse-Glimmer on every backend; DeepSeek V4 / V4.1 only with their drafter loaded; Nemotron-H on every backend (n-gram drafts or the Nemotron 3.5 MTP head); GPT OSS on every backend (n-gram drafts or the gpt-oss-20b DFlash drafter). Mistral 3 and Hunyuan Dense implement no speculative trunk and
+backends (n-gram only), except under its native `--tp`; Muse-Glimmer on every backend; DeepSeek V4.1 on every backend (n-gram drafts or a DSpark drafter); Nemotron-H on every backend (n-gram drafts or the Nemotron 3.5 MTP head); GPT OSS on every backend (n-gram drafts or the gpt-oss-20b DFlash drafter). Mistral 3 and Hunyuan Dense implement no speculative trunk and
 serve standard decode for every algorithm, n-gram included. Outside the shared
 decoder runtime, concurrent batches never speculate — when more than one sequence
 is running, every sequence uses the normal batched/fallback step; the runtime's
@@ -398,7 +398,7 @@ the per-sequence path.
 | Hunyuan Dense | Default `ForwardBatch` path on F32 paged buffers. A block-quantized (`q8_0` / `q4_0`) KV cache keeps the KV-snapshot swap path, which serves those dtypes exactly. | — |
 | Muse-Glimmer | On the shared decoder runtime: the unified step batches concurrent requests in per-request slots (the 39 sliding-window layers keep 2560-cell rings), also under `--tp` and `--layer-split`. A Radix holder family (end states, checkpoints, checkpoint files). DFlash with `--draft-model`, n-gram without a drafter. | `--no-continuous-batching` / `TS_SCHED_DISABLE_BATCHED` as for every runtime family. |
 | Muse Spark | On `ggml_cuda` / `ggml_vulkan` the native whole-model executor serves concurrency on its own **sequence slots** (per-slot F16 K/V on each layer's GPU, or split by KV group across the GPUs under `--tp N` on `ggml_cuda`; a ring for the 46 sliding-window layers): decode steps of every running request share one graph with per-sequence masks, text prompts that arrive together are prefilled in one graph, and image embeddings replace their placeholder rows in the graph. A finished slot is retained and donated to the request that continues the conversation (it may be rewound first), and the template preamble and shared system prompt are checkpointed into a slot cloned into new conversations. When its layer split pipelines prefill across CUDA GPUs, a lone prompt prefills in steps the model chooses (8,192 tokens; see `TS_SCHED_SOLO_PREFILL_CHUNK` below). The per-op path (`TS_MUSE_SPARK_NATIVE=0`, and `--tp` on `ggml_vulkan`) is a Radix page family; its packed paged `ForwardBatch` needs F32 KV and text-only requests. | `TS_MUSE_SPARK_NATIVE=0` selects the per-op path; `TS_MUSE_SPARK_PLAN_SLOTS` reserves slots in the placement plan; `TS_MUSE_SPARK_PIPELINE=0` turns pipelined prefill off (see [the Muse Spark card](models/muse-spark.md#options)). |
-| DeepSeek V4 / V4.1 | No `ForwardBatch`: the compressed attention caches have no paged layout. Concurrency runs on the native executor's sequence slots (the pure-C# `cpu` and direct-CUDA `cuda` executors stay serial). A default-on token-batched fused decode reads the weights once per step for up to 16 sequences, in windows beyond that; it is declined while a DSpark drafter is loaded. V4.1 retains a finished conversation's slot for its next turn (not while a DSpark drafter is loaded). | `TS_BATCHED_FUSED_DECODE=0`; `TS_DSV41_RETAINED_CACHE_MB` (default 2048) budgets V4.1's retained slots. |
+| DeepSeek V4.1 | The shared decoder runtime (`DeepSeek41RuntimeModel`). Every request has its own slot: the sliding-window ring, the compressed attention caches, the compressor state rings and the Engram token history. The running requests' steps run as one graph on every backend, also under `--tp`, `--layer-split` and their hybrid. Finished conversations and checkpoints are retained through the runtime's holder adapter; the position-addressed states rewind by position. Speculation uses n-gram drafts or a DSpark drafter (`--draft-model`). On four A40s the runtime reused the prefix of every second turn in 30 two-turn conversations, where the removed engine reused 14 ([card](models/deepseek41.md#serving-and-kv-reuse)). | `--no-continuous-batching` / `TS_SCHED_DISABLE_BATCHED` as for every runtime family. |
 | Qwen 3.8 Flash Next (`qwen4exp`) | The shared decoder runtime (`Qwen4ExpRuntimeModel`), with the same slots, batched steps and retention as Qwen 3.5, plus the family's hyper-connection streams, PLE n-gram rows and QSA. `--layer-split N` places whole layers, and `--tp N` runs per-rank graphs on GGML and on `cuda`. The shared MTP head or a DFlash2 drafter (`--draft-model`) speculates. `--backend cuda` runs this runtime too, its graphs on the CUDA graph executor. | `TS_RETAINED_FUSED_CACHE_MAX=0` turns retention off; `TS_MOE_HOT_TIER_GB` sizes the accelerator tier of host-served experts. |
 | DiffusionGemma | Separate text-diffusion path on the shared decoder runtime. `Forward(int[] tokens)` is intentionally unsupported; generation iteratively denoises fixed-length canvas blocks, each step one graph over the prompt's cache. Web UI requests share `DiffusionBatchScheduler`, which admits concurrent requests between blocks. | `DIFFUSION_STEPS`, `DIFFUSION_MAX_BATCH`. |
 
@@ -415,33 +415,31 @@ request can resume from there:
   Hunyuan Dense, Muse-Glimmer).
 - **End states**: a model-owned continuation state. Gemma 4, the Qwen 3.5 / 3.6 / 3.8
   family (`qwen35`, `qwen35moe`, `qwen3next`), Qwen 3.8 Flash Next, Nemotron-H
-  (whose states include the Mamba-2 conv and SSM states) and GPT OSS can copy theirs, so a finished conversation is retained for its next turn and the state at
+  (whose states include the Mamba-2 conv and SSM states), GPT OSS and DeepSeek V4.1 can copy theirs, so a finished conversation is retained for its next turn and the state at
   the end of the shared public prefix is checkpointed and cloned into each new chat.
   They do so only where they run per-request state: Gemma 4 on the GGML backends
   with its fused holders, and the Qwen 3.5 family, Flash Next and Nemotron-H on the shared
   decoder runtime's slots wherever their recurrent state can be copied (not a
-  multi-node pipeline); none of them with `TS_PER_SEQ_FUSED=0`. GPT OSS does so on the
-  runtime's slots on every backend. Elsewhere only the
+  multi-node pipeline); none of them with `TS_PER_SEQ_FUSED=0`. GPT OSS and DeepSeek V4.1
+  do so on the runtime's slots on every backend. Elsewhere only the
   primary cache is continued.
-  GLM 5.x (native executor) and DeepSeek V4.1 cannot copy a native slot: they can
+  GLM 5.x (native executor) cannot copy a native slot: it can
   only hand one over whole to the turn that continues it (unless
-  `TS_RETAINED_FUSED_CACHE_MAX=0`; V4.1 not while a DSpark drafter is loaded),
-  and take no shared-prefix checkpoint.
+  `TS_RETAINED_FUSED_CACHE_MAX=0`), and takes no shared-prefix checkpoint.
 
 The budgets reuse the existing knobs: `TS_PREFIX_CHECKPOINTS_MAX` bounds the public
 checkpoints and `TS_RETAINED_FUSED_CACHE_MAX` the retained per-conversation end
 states (unset, the scheduler's running-request limit and at least 4, so every
 request that runs in parallel keeps its conversation's state; memory, not this
-count, bounds the bytes), and the family byte cap (`TS_DSV41_RETAINED_CACHE_MB`)
-still applies. Reuse needs identical rendered tokens
+count, bounds the bytes). Reuse needs identical rendered tokens
 (tool schemas, chat template and thinking setting included), stops at each model's
 resumable boundaries and at explicit cache breakpoints, and always leaves at least
 one prompt token to compute. The conversation-scope rules below apply unchanged, and
 so does media identity (spans keyed by content; a reuse length never cuts a span).
 Whether reuse continues past a media span comes from each family's prefix-cache
 capabilities: it does on Gemma 4, the Qwen 3.5 / 3.6 / 3.8 family, Qwen 3.8 Flash
-Next and GPT OSS; on the other tree families (Mistral 3, Nemotron-H, Muse-Glimmer,
-Hunyuan Dense, GLM 5.x, DeepSeek V4 / V4.1) reuse stops at the
+Next, GPT OSS and DeepSeek V4.1; on the other tree families (Mistral 3, Nemotron-H, Muse-Glimmer,
+Hunyuan Dense, GLM 5.x) reuse stops at the
 first image, video frame or audio clip. DiffusionGemma and the image/video models
 do not use it.
 
@@ -480,7 +478,7 @@ becomes an end state of its conversation in the Radix tree, re-bound when a late
 request of that conversation extends the recorded token prefix. Gemma 4 retains its
 circular attention K/V; Qwen 3.5/3.6/3.8 and Qwen 3.8 Flash Next retain the
 request's slot (attention K/V and the recurrent states); DeepSeek V4.1 retains
-a native slot (not while a DSpark drafter is loaded). `TS_RETAINED_FUSED_CACHE_MAX=0`
+the request's slot (its caches, compressor states and Engram history). `TS_RETAINED_FUSED_CACHE_MAX=0`
 turns retention off, including GLM 5.x's donated native slot (native executor, one
 slot). A request of a scoped conversation that finished on the primary (N=1) cache
 is kept the same way when a fused step takes the model over, so a conversation does
@@ -532,7 +530,7 @@ hash) and its public boundary `SharedPrefixTokens` (the leading system/developer
 messages plus tool declarations). State produced by another scope is reused only up
 to that public prefix: through the shared-prefix checkpoint, which is cloned, or by
 rewinding the live cache to exactly that prefix (the only public reuse a model without
-checkpoints has, e.g. DeepSeek V4.1; the new request's prefill would overwrite that cache
+checkpoints has, e.g. GLM 5.x; the new request's prefill would overwrite that cache
 anyway, and a checkpoint is preferred where one exists). Another conversation's retained
 holder is never adopted, rewound into or moved away from its owner, its live cache is
 never continued past the public prefix, and pages past the public prefix belong to
@@ -563,8 +561,8 @@ continues that conversation's scope, including state its later turns left behind
 a deterministic (greedy) reply can be reproduced outside this server. Such a request
 reuses only tokens it sent itself, but `cached_tokens` then reflects how far its
 prompt matches that conversation's later turns: whole pages on a page family, the
-last few tokens of a holder on Gemma 4, further on models with exact native
-rewinds (DeepSeek V4.1). Clients that need strict isolation use a Web UI / TensorAgent
+last few tokens of a holder on Gemma 4, further on models whose states
+rewind by position (DeepSeek V4.1). Clients that need strict isolation use a Web UI / TensorAgent
 `sessionId`; the stateless APIs have no per-request cache key yet.
 
 **Media identity.** Each image, video frame (pair) and audio clip is identified by the
@@ -583,7 +581,7 @@ a picture share everything before it.
 A model whose cache cannot be continued past media exactly declares
 `SupportsReuseAcrossMediaSpan = false`, and reuse then stops at the first media
 span. The Radix tree takes the rule from each family's prefix-cache capabilities,
-which continue past a media span only on Gemma 4, the Qwen 3.5/3.6/3.8 family, Qwen 3.8 Flash Next and GPT OSS
+which continue past a media span only on Gemma 4, the Qwen 3.5/3.6/3.8 family, Qwen 3.8 Flash Next, GPT OSS and DeepSeek V4.1
 (see [Radix prefix cache](#radix-prefix-cache)). Gemma 4 uses absolute positions. Qwen 3.5/3.6's
 M-RoPE prompt positions compress after an image, and every token past the position table
 - decode, speculative verify, a text continuation - rotates at its KV index plus the
@@ -647,7 +645,7 @@ request reused nothing, the first specific reason a source declined.
 | `TS_SCHED_DECODE_QUANTUM` | `256` | Number of decode tokens before a sequence switch is allowed in fallback-heavy execution. |
 | `TS_PER_SEQ_FUSED` | `1` | Concurrent (N≥2) sequences on fused-capable models run per-request fused Forward, each on its own device K/V holder; `0` serves them on the op-by-op batched paged path instead, whose K/V lives in the shared host block pool (less device memory, a lower decode rate, and no retained holders). |
 | `TS_BATCHED_FUSED_DECODE` | `1` | `0` disables true token-batched fused decode inside the per-sequence fused path (one graph decodes all N sequences). |
-| `TS_RETAINED_FUSED_CACHE_MAX` | the running-request limit, at least `4` | How many finished conversations' end states stay retained for their next turn, on models that advertise retained holders: Gemma 4 K/V, Qwen 3.5/3.6/3.8 attention K/V plus GDN recurrent state, Qwen 3.8 Flash Next's per-sequence holder, DeepSeek V4.1's native slot, and GLM 5.x's donated native slot. Each pins the model's complete per-request continuation state. Unset, it follows `TS_SCHED_MAX_RUNNING_SEQS`, so every request that runs in parallel keeps its own; `0` turns retention off. |
+| `TS_RETAINED_FUSED_CACHE_MAX` | the running-request limit, at least `4` | How many finished conversations' end states stay retained for their next turn, on models that advertise retained holders: Gemma 4 K/V, Qwen 3.5/3.6/3.8 attention K/V plus GDN recurrent state, Qwen 3.8 Flash Next's per-sequence holder, DeepSeek V4.1's runtime slot, and GLM 5.x's donated native slot. Each pins the model's complete per-request continuation state. Unset, it follows `TS_SCHED_MAX_RUNNING_SEQS`, so every request that runs in parallel keeps its own; `0` turns retention off. |
 | `TS_PREFIX_CHECKPOINTS_MAX` | `4` | How many checkpoints of the model's complete state at the end of the shared prompt prefix (the boundaries the chat layer marks on the request) the Radix tree keeps; each new chat starts from a clone of one. Applies on models that can copy their state (Gemma 4 on the GGML backends; Qwen 3.5/3.6/3.8 and Qwen 3.8 Flash Next on the shared decoder runtime wherever their slots' recurrent state can be copied, not a multi-node pipeline). A prompt publishes one per declared boundary (the end of the system instructions and the end of the shared prefix), so 4 covers a host that warms both thinking modes; `0` turns checkpoints off. |
 | `TS_MM_EMBEDDING_CACHE_MB` | 1/64 of host memory, 512-4096 MB | Byte budget of the vision/audio embedding cache, which is keyed by media content (SHA-256); least-recently-used entries no prepared prompt references are evicted past it. |
 | `TS_KV_INITIAL_TOKENS` | `0` | Tokens of K/V a cache is given when created, before any request declares a budget; `0` keeps the engine policy (the whole window when `MAX_CONTEXT` is explicit). On `--backend cuda` the shared decoder runtime serves every request in a slot of its own, so with `0` its primary cache starts at a fresh slot (1,024 cells) whatever `MAX_CONTEXT` says, and `MAX_CONTEXT` only bounds the window. The cache still grows on demand. |

@@ -9,10 +9,11 @@ using TensorSharp.Runtime;
 namespace TensorSharp.Models
 {
     /// <summary>DeepSeek V4.1's prompt expansion over the injector's shared machinery
-    /// (<see cref="IMultimodalPromptContext"/>): each image placeholder becomes the vision companion's rows.</summary>
+    /// (<see cref="IMultimodalPromptContext"/>): each image placeholder becomes the vision companion's rows (the runtime family's,
+    /// <see cref="IDeepSeek41Vision"/>).</summary>
     internal static class DeepSeek41MultimodalPrompt
     {
-        internal static List<int> ProcessDeepSeek41History(IMultimodalPromptContext context, DeepSeek41Model model,
+        internal static List<int> ProcessDeepSeek41History(IMultimodalPromptContext context, IDeepSeek41Vision model,
             List<ChatMessage> history, List<int> inputTokens)
         {
             var imagePaths = MediaPrompt.GetImagePathsInPromptOrder(history);

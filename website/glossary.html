@@ -39,7 +39,7 @@
       <tr><td><strong>Tool / function calling</strong></td><td>The model can ask your application to run a function (e.g. "get_weather") and use the result. → <a href="models-text.html#toolcalling">Tool calling</a></td></tr>
       <tr><td><strong>Continuous batching</strong></td><td>Serving many users at once by interleaving their requests on a single hosted model, instead of one at a time. → <a href="advanced.html#continuous-batching">Deep dive</a></td></tr>
       <tr><td><strong>Speculative decoding</strong></td><td>A small "draft" head guesses several tokens; the main model verifies them in one pass — faster output, identical result. → <a href="advanced.html#mtp">MTP</a></td></tr>
-      <tr><td><strong>Block drafter / DSpark</strong></td><td>A speculative drafter that proposes a whole <em>block</em> of tokens at once rather than one at a time, with a confidence head deciding how far to draft. DeepSeek V4 ships one as a separate GGUF. → <a href="advanced.html#dspark">DSpark</a></td></tr>
+      <tr><td><strong>Block drafter / DSpark</strong></td><td>A speculative drafter that proposes a whole <em>block</em> of tokens at once rather than one at a time, with a confidence head deciding how far to draft. DeepSeek V4.1 takes one as a separate GGUF (experimental). → <a href="advanced.html#dspark">DSpark</a></td></tr>
       <tr><td><strong>Tensor parallelism (TP)</strong></td><td>Splitting <em>one</em> model across several GPUs so each holds a slice of every layer's weights — used when a model is too big for one card. Distinct from running several copies of a model. → <a href="distributed.html">Multi-GPU &amp; Multi-Node</a></td></tr>
       <tr><td><strong>AllReduce</strong></td><td>The collective step where every GPU in a parallel group sums its partial result with the others, so all of them end up holding the same value. TensorSharp runs it after each row-parallel projection.</td></tr>
       <tr><td><strong>Node / rank</strong></td><td>In a distributed run, a <em>node</em> is one machine and a <em>rank</em> is one GPU's position in the parallel group. Global degree = local GPUs × nodes.</td></tr>
@@ -72,7 +72,7 @@
   <ul>
     <li>Use a GPU backend (<code>ggml_cuda</code>, <code>ggml_vulkan</code>, or <code>ggml_metal</code>).</li>
     <li>Pick a smaller or more aggressively quantized model.</li>
-    <li>On supported models, enable <a href="advanced.html#mtp">speculative decoding</a> with <code>--spec</code> — or, on DeepSeek V4, load a <a href="advanced.html#dspark">DSpark block drafter</a> with <code>--draft-model</code>.</li>
+    <li>On supported models, enable <a href="advanced.html#mtp">speculative decoding</a> with <code>--spec</code> — or, on DeepSeek V4.1, load a <a href="advanced.html#dspark">DSpark block drafter</a> with <code>--draft-model</code>.</li>
     <li>Reuse sessions so the <a href="advanced.html#continuous-batching">KV-cache prefix</a> carries over between turns.</li>
   </ul>
 

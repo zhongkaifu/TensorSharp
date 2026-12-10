@@ -32,7 +32,8 @@ public partial class DeepSeek41ChatTests(ITestOutputHelper output)
     {
         var protocol = ChatProtocolRegistry.For("deepseek41");
         Assert.Same(protocol, ChatProtocolRegistry.For("deepseek_v41"));
-        Assert.NotSame(protocol, ChatProtocolRegistry.For("deepseek4"));
+        // DeepSeek V4's own protocol went with its support (2026-12-04): nothing claims "deepseek4".
+        Assert.Null(ChatProtocolRegistry.For("deepseek4"));
         Assert.IsType<DeepSeek41OutputParser>(protocol.CreateOutputParser());
         Assert.True(protocol.OutputParserAlwaysRequired);
         Assert.Equal("<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜></think>",

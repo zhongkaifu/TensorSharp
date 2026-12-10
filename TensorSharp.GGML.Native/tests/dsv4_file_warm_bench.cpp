@@ -1,7 +1,7 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 //
-// Host-only storage benchmark for the DeepSeek V4 / V4.1 load-time warm passes,
+// Host-only storage benchmark for the load-time page-cache warm (dsv4_file_warm.h),
 // run against byte ranges of real checkpoint shards. Linux only. The original
 // single-range benchmark EVICTS the named range from the page cache before
 // every arm, so run it only while nothing else is reading that file.
@@ -19,9 +19,9 @@
 // on warm errors, invalid ranges, or any nonresident page in a requested range.
 //
 // Modes (each preceded by eviction with mincore()=0 verified):
-//   pread   tsg_dsv4::warm_file_ranges, the default warm (TS_DSV4_WARM_PREAD=1)
-//   touch   tsg_dsv4::touch_prefault_spans, the TS_DSV4_WARM_PREAD=0 expert prefault
-//   engram  tsg_dsv41::engram_io_pool::warm, the TS_DSV4_WARM_PREAD=0 Engram warm
+//   pread   tsg_dsv4::warm_file_ranges, the loaders' warm
+//   touch   touch_prefault_spans below, the page-touch walk the pread warm replaced
+//   engram  tsg_dsv41::engram_io_pool::warm, the pool's 8 MiB-chunk page walk
 //   madv_willneed / fadv_willneed / readahead
 //           the read-ahead hints instead of reads: resident_after is measured
 //           --hint-wait seconds (default 10) after the call
@@ -34,7 +34,7 @@
 //   rows          N random row reads through a fresh MADV_RANDOM mapping
 //   rewarm        warm_file_ranges again: every block skipped as resident
 // --drop-cost times POSIX_FADV_DONTNEED on resident 64 MiB chunks (the cost the
-// upload pays per chunk when TS_DSV4_LOAD_DROP_CACHE drops).
+// upload pays per chunk when tsg_load_page_cache.h's rule drops).
 #include "../dsv4_file_warm.h"
 #include "../dsv41_engram_io.h"
 
@@ -59,6 +59,34 @@
 
 using clock_type = std::chrono::steady_clock;
 constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
+
+// The page-touch prefault the pread warm replaced, kept as this benchmark's control
+// (and its first_touch arm): each range cut into 256 MiB spans handed out from one
+// shared cursor, each thread reading one byte of every 4 KiB page of its span through
+// the mapping.
+static void touch_prefault_spans(const std::vector<std::pair<const volatile char *, size_t>> & ranges,
+                                 int load_threads, size_t warm_span = (size_t) 256 * 1024 * 1024)
+{
+    std::vector<std::pair<const volatile char *, size_t>> spans;
+    for (const auto & r : ranges)
+        for (size_t off = 0; off < r.second; off += warm_span)
+            spans.emplace_back(r.first + off, std::min(warm_span, r.second - off));
+    std::atomic<size_t> r_cursor(0);
+    auto warm_worker = [&]()
+    {
+        for (;;)
+        {
+            const size_t i = r_cursor.fetch_add(1, std::memory_order_relaxed);
+            if (i >= spans.size()) break;
+            const volatile char * p = spans[i].first;
+            for (size_t off = 0; off < spans[i].second; off += 4096)
+                (void) p[off];
+        }
+    };
+    std::vector<std::thread> warm_pool;
+    for (int i = 0; i < std::min<int>(load_threads, (int) spans.size()); i++) warm_pool.emplace_back(warm_worker);
+    for (auto & th : warm_pool) th.join();
+}
 
 static double seconds_since(clock_type::time_point t0)
 {
@@ -343,7 +371,7 @@ int main(int argc, char ** argv)
             }
             else if (mode == "touch")
             {
-                tsg_dsv4::touch_prefault_spans({ { (const volatile char *) view.at(off), (size_t) bytes } }, threads);
+                touch_prefault_spans({ { (const volatile char *) view.at(off), (size_t) bytes } }, threads);
             }
             else if (mode == "engram")
             {
@@ -389,7 +417,7 @@ int main(int argc, char ** argv)
                 map_view fresh(path);
                 const faults g0 = fault_counts(RUSAGE_SELF);
                 const auto t1 = clock_type::now();
-                tsg_dsv4::touch_prefault_spans({ { (const volatile char *) fresh.at(off), (size_t) bytes } }, threads);
+                touch_prefault_spans({ { (const volatile char *) fresh.at(off), (size_t) bytes } }, threads);
                 const double s = seconds_since(t1);
                 const faults g1 = fault_counts(RUSAGE_SELF);
                 std::printf("{\"mode\":\"first_touch\",\"repeat\":%d,\"threads\":%d,\"seconds\":%.3f,\"s_per_gib\":%.4f,"

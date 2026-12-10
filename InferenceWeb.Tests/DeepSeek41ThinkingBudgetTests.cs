@@ -331,7 +331,6 @@ public class DeepSeek41ThinkingBudgetTests
     [InlineData("deepseek_v41", 2, true)]
     [InlineData("deepseek41", 0, true)]   // no cap: installed without a limit, for the closes
     [InlineData("nemotron_h_moe", 2, true)]
-    [InlineData("deepseek4", 2, false)]
     // Qwen 3.5/3.6/3.8 and GLM 5.x close their block at the budget too (they used to take the
     // hard stop, which ended the turn with an empty answer).
     [InlineData("qwen35", 2, true)]

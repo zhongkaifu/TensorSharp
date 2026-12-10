@@ -22,21 +22,21 @@
   <p>服务器的 <code>InferenceEngine</code> 是一个 vLLM 式连续批处理引擎，默认开启。它不再一次只运行一个请求，而是以单个 decode 步的粒度将多个请求交错运行。</p>
   <ul>
     <li><strong>分页 KV 池</strong> —— KV 缓存被划分为取自共享池的定长块，因此内存按块分配，而非按最坏情况的序列长度分配。</li>
-    <li><strong>Radix 前缀缓存</strong> —— 在服务器、CLI 生成与 TensorAgent 中默认开启：一棵基于 token 前缀的 radix 树索引为每个新请求找到已缓存的最长前缀（系统提示、工具声明、之前的轮次），在并发与顺序请求间复用而非重新计算，同时遵守会话作用域、媒体身份与各模型可恢复的边界。它覆盖 Qwen 3.5/3.6/3.8、Gemma 4、GLM 5.x、Qwen 3.8 Flash Next、DeepSeek V4/V4.1 与原生执行器上的 Muse Spark（模型自有的 holder 与结束状态），以及 Muse-Glimmer（共享运行时上的 holder 与结束状态），以及 GPT OSS、Mistral 3、Hunyuan Dense 与 Nemotron-H（共享的分页块）；DiffusionGemma 以及图像、视频模型不使用它。<code>--no-prefix-cache</code>（<code>TS_SCHED_PREFIX_CACHE=0</code>）会关闭复用。</li>
+    <li><strong>Radix 前缀缓存</strong> —— 在服务器、CLI 生成与 TensorAgent 中默认开启：一棵基于 token 前缀的 radix 树索引为每个新请求找到已缓存的最长前缀（系统提示、工具声明、之前的轮次），在并发与顺序请求间复用而非重新计算，同时遵守会话作用域、媒体身份与各模型可恢复的边界。它覆盖 Qwen 3.5/3.6/3.8、Gemma 4、GLM 5.x、Qwen 3.8 Flash Next 与原生执行器上的 Muse Spark（模型自有的 holder 与结束状态），以及 Muse-Glimmer 与 DeepSeek V4.1（共享运行时上的 holder 与结束状态），以及 GPT OSS、Mistral 3、Hunyuan Dense 与 Nemotron-H（共享的分页块）；DiffusionGemma 以及图像、视频模型不使用它。<code>--no-prefix-cache</code>（<code>TS_SCHED_PREFIX_CACHE=0</code>）会关闭复用。</li>
     <li><strong>迭代级调度器</strong> —— 在批中接纳与抢占序列，并在实现 <code>IBatchedPagedModel</code> 的模型上把它们打包进一次前向。</li>
   </ul>
   <p>尚未实现批量路径的模型仍运行在引擎隔离的逐序列 KV 交换回退之上。用 <a href="server_zh-cn.html#tunables"><code>TS_SCHED_*</code></a> 变量调参，或用 <code>--no-continuous-batching</code> 完全禁用。</p>
 
   <h3 id="paged-kv">原生分页注意力</h3>
   <p>原生内核 <code>TSGgml_PagedAttentionForward</code>（以及面向 GPT OSS 的 <code>WithSinks</code> 变体）在 C++ 中从分页缓冲收集 K/V，为每个序列构建一个小的 GGML 图，并分派 <code>ggml_flash_attn_ext</code> —— 与单序列路径所用相同的融合 Metal/CUDA 闪存注意力内核。在长上下文 Ministral-3-14B 负载（4×约 800 token）上，它比逐序列 GGML 路径快约 21%。</p>
-  <p>MLA / 稀疏注意力架构（DeepSeek V4、GLM 5.x）走的是第三条路。每个 token 只有一行压缩缓存，没有可分页的布局，因此原生执行器给每个请求分配一个<strong>槽位</strong>——一整套逐层的 MLA 与索引器缓存，外加它自己的 <code>n_past</code>——绑定请求只是切换活跃槽位，不搬运任何 KV 字节。GLM 的<strong>批处理融合解码</strong>默认启用：一张图让 N 个序列各出一个 token，权重在它们之间只读一次——4 路并发下总解码吞吐 1.81 倍。设置 <code>TS_BATCHED_FUSED_DECODE=0</code> 可切回串行融合 decode，以便严格比较路径。批处理会改变每一个 GEMM 的形状，而 78 层里有 75 层是 top-8-of-256 路由，可能把最低位的差异放大成 2-bit 权重上不同的专家选择。</p>
+  <p>GLM 5.x 的 MLA / 稀疏注意力走的是第三条路。每个 token 只有一行压缩缓存，没有可分页的布局，因此原生执行器给每个请求分配一个<strong>槽位</strong>——一整套逐层的 MLA 与索引器缓存，外加它自己的 <code>n_past</code>——绑定请求只是切换活跃槽位，不搬运任何 KV 字节。GLM 的<strong>批处理融合解码</strong>默认启用：一张图让 N 个序列各出一个 token，权重在它们之间只读一次——4 路并发下总解码吞吐 1.81 倍。设置 <code>TS_BATCHED_FUSED_DECODE=0</code> 可切回串行融合 decode，以便严格比较路径。批处理会改变每一个 GEMM 的形状，而 78 层里有 75 层是 top-8-of-256 路由，可能把最低位的差异放大成 2-bit 权重上不同的专家选择。</p>
 
   <p>共享解码运行时上的 Qwen 模型族（Qwen 3.5/3.6/3.8 与 Qwen 3.8 Flash Next）把所有运行中请求的行放进一次前向，每个请求使用自己的 slot（K/V 加 GatedDeltaNet 状态）。批量前向（Mistral 3、Gemma 4、GPT OSS、Hunyuan Dense，以及带 Mamba2 循环状态池的 Nemotron-H）把 N 个序列打包进一次 <code>ForwardBatch</code> 调用，每层一次批量线性投影 matmul，并配以分页 K/V 散写。Gemma 4 达到约 1.5–1.6× 单序列吞吐；Nemotron-H Mamba2 批量在 Apple M4 Pro 上 batch=3 时达到约 3.95×。</p>
 
   <h3 id="prefix-checkpoints">共享前缀 checkpoint</h3>
   <p>对普通注意力模型而言，复用已缓存的 KV 页就够了。但对状态存放在递归状态或融合 holder 里的模型，在<em>每一个</em>会话都要以之开头的那段提示词——系统提示词、工具声明、选中的技能——的末尾，仅靠分页并不够，每个新会话原本都要把它从头 prefill 一遍。在 GGML 后端上的 Gemma 4，以及共享解码运行时上的 Qwen 3.5/3.6/3.8 家族与 Qwen 3.8 Flash Next（只要其 slot 的递归状态可复制；多节点流水线除外）上，引擎会在这段共享前缀的末尾对完整模型状态做 checkpoint，并让每个新会话从它的副本开始，于是新会话只需重新 prefill 自己的那条消息。Muse Spark 的原生执行器用一个 checkpoint 槽位做同样的事：共享前缀边界之前的 token 只复制进该槽位一次，再克隆进每个新会话；由于它的模板让每个会话都以相同的系统头部开场，即使没有系统消息，这段头部也是共享前缀。宿主声明的共享前缀至少为 64 个 token。<code>TS_PREFIX_CHECKPOINTS_MAX</code>（默认 4）限制同时保留 checkpoint 的不同前缀数量；设为 <code>0</code> 可关闭。</p>
   <p>宿主可以给引擎挂上 <code>IPrefixCheckpointStore</code>，让 checkpoint 活得比进程更久——执行器会在准入阶段读取已保存的 checkpoint，并在取 checkpoint 时写回，字节格式由模型家族自己拥有并校验（Gemma 4 与 Qwen 3.5 家族支持导出）。TensorAgent 正是这样让每次启动的第一条消息只付出恢复的代价而不是完整 prefill：在 iPhone 17 Pro Max 上以 Qwen3.5 9B 实测，原本 54 秒的冷启动首条消息，变成 1.2 秒预热加约 0.6 秒的首条消息。服务器默认也这样做：它在打开端口之前为启动模型前向一遍共享提示词，并把 checkpoint 存在二进制旁的 <code>prefix-cache/</code> 中，每个模型一个目录（<code>TENSORSHARP_PREFIX_CACHE_DIR</code> 可改位置）——在一份智能体配置上实测首条消息从 21.8 s 降到 0.7 s。<code>--no-prefix-cache</code> 会同时关闭复用、启动预热与持久化。CLI 的缓存只在进程生命周期内保存在内存里。<code>PrefixCheckpointExactnessTests</code> 证明：从恢复的副本开始的会话，与冷 prefill 产出相同的 token。</p>
-  <p>与之配套的还有终态保留（默认开启；<code>TS_RETAINED_FUSED_CACHE_MAX</code> 限制保留的数量，默认取运行中请求上限，使每个并行运行的请求都保有自己的状态，设为 <code>0</code> 关闭），它保留已结束请求的融合 holder，使前缀完全一致的续写不必重新 prefill —— 适用于 Gemma 4、Qwen 3.5 家族与 Qwen 3.8 Flash Next。DeepSeek V4.1 与 GLM 5.x 会为每个已结束会话的下一轮保留它的原生 slot（V4.1 预算 <code>TS_DSV41_RETAINED_CACHE_MB</code>，默认 2048；加载了 DSpark 草稿器时不保留），Muse Spark 的原生执行器也是如此，并且还能回退该 slot 以重新生成回答。此外还有三个 K/V 尺寸旋钮——<code>TS_KV_INITIAL_TOKENS</code>、<code>TS_KV_GENERATION_RESERVE_MAX</code>、<code>TS_KV_HOLDER_POOL_MAX</code>——让内存受限的宿主把缓存从小起步、按需增长，而不是每个请求都预留整个上下文窗口。</p>
+  <p>与之配套的还有终态保留（默认开启；<code>TS_RETAINED_FUSED_CACHE_MAX</code> 限制保留的数量，默认取运行中请求上限，使每个并行运行的请求都保有自己的状态，设为 <code>0</code> 关闭），它保留已结束请求的融合 holder，使前缀完全一致的续写不必重新 prefill —— 适用于 Gemma 4、Qwen 3.5 家族、Qwen 3.8 Flash Next 与 DeepSeek V4.1。GLM 5.x 会为每个已结束会话的下一轮保留它的原生 slot，Muse Spark 的原生执行器也是如此，并且还能回退该 slot 以重新生成回答。此外还有三个 K/V 尺寸旋钮——<code>TS_KV_INITIAL_TOKENS</code>、<code>TS_KV_GENERATION_RESERVE_MAX</code>、<code>TS_KV_HOLDER_POOL_MAX</code>——让内存受限的宿主把缓存从小起步、按需增长，而不是每个请求都预留整个上下文窗口。</p>
 
   <div class="callout note"><div class="ic">📖</div><p>完整深入解析：仓库中的 <code>docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md</code>。</p></div>
 
@@ -72,35 +72,21 @@ dotnet run --project TensorSharp.Server.Host -c Release --no-build -- --model ge
     </tbody>
   </table>
   </div>
-  <p>调参：<code>--spec-type auto|draft-head|block|ngram</code> 选择算法 —— <code>auto</code>（默认）使用检查点自带的草稿器，<code>ngram</code> 是在序列自身 token 上做后缀匹配、无需权重的推测器，不需要草稿文件。但 n-gram 仍需要模型是推测目标，因此并非处处可用：它可运行在 Qwen 3.5/3.6/3.8 家族、Gemma 4（GGML 后端或 <code>cuda</code>）、GLM 5.x（GLM-5.3-Flash 仅在其回滚可用时）、Qwen 3.8 Flash Next（GGML）与 Muse Spark（它唯一的推测方式；其原生 <code>--tp N</code> 下不推测，只做普通 decode）上，而不能运行在 GPT OSS、Mistral 3 或 Hunyuan Dense 上；DeepSeek V4/V4.1 只有挂上各自的块级草稿器才会推测，Nemotron-H 则拒绝一切推测器。<code>--spec-draft</code>（默认 8）限定每步草拟的 token 数；<code>--spec-pmin</code> 是保留某 token 所需的最低草稿置信度，其默认值取决于草稿器类型（逐 token 草稿头为 <code>0.15</code>，块级草稿器为 <code>0.35</code> —— 后者的门限是<em>累积</em>前缀概率，因此同一个数字要严格得多）。在 GGML 后端上对 Qwen 3.5 显式传入的 <code>--spec-draft</code> 请保持 7 或更小：验证批达到九行时会偏离普通贪心解码，这是正确性缺陷而不是速度问题。默认值不受影响，因为该模型自己要求 3 token 的窗口。</p>
+  <p>调参：<code>--spec-type auto|draft-head|block|ngram</code> 选择算法 —— <code>auto</code>（默认）使用检查点自带的草稿器，<code>ngram</code> 是在序列自身 token 上做后缀匹配、无需权重的推测器，不需要草稿文件。但 n-gram 仍需要模型是推测目标，因此并非处处可用：它可运行在 Qwen 3.5/3.6/3.8 家族、Gemma 4（GGML 后端或 <code>cuda</code>）、GLM 5.x（GLM-5.3-Flash 仅在其回滚可用时）、Qwen 3.8 Flash Next（GGML）、DeepSeek V4.1 与 Muse Spark（它唯一的推测方式；其原生 <code>--tp N</code> 下不推测，只做普通 decode）上，而不能运行在 GPT OSS、Mistral 3 或 Hunyuan Dense 上；Nemotron-H 则拒绝一切推测器。<code>--spec-draft</code>（默认 8）限定每步草拟的 token 数；<code>--spec-pmin</code> 是保留某 token 所需的最低草稿置信度，其默认值取决于草稿器类型（逐 token 草稿头为 <code>0.15</code>，块级草稿器为 <code>0.35</code> —— 后者的门限是<em>累积</em>前缀概率，因此同一个数字要严格得多）。在 GGML 后端上对 Qwen 3.5 显式传入的 <code>--spec-draft</code> 请保持 7 或更小：验证批达到九行时会偏离普通贪心解码，这是正确性缺陷而不是速度问题。默认值不受影响，因为该模型自己要求 3 token 的窗口。</p>
 
 
-  <h2 id="dspark">DSpark 块级投机解码（DeepSeek V4）</h2>
-  <p>DeepSeek V4 的 checkpoint 中随模型附带一个 <strong>DSpark</strong> 支持模块（"Confidence-Scheduled Speculative Decoding with Semi-Autoregressive Generation"）：三个 DSV4 块读取主干的 hidden states，每步提议一整<strong>块</strong> token 而不是一个；一个 Markov 头让块内每个位置以其前一个 token 为条件；一个置信度头预测每个位置被接受的概率。主干随后用一次批量前向验证整块，只保留它自己的采样器本来也会产生的前缀。</p>
-  <p>草稿器是一个<strong>独立的 GGUF</strong>，用 <code>--draft-model</code> 加载 —— 主干的所有 GGUF 转换都会丢掉 <code>mtp.*</code> 张量。预构建的草稿器列在仓库的 <code>MODEL_DOWNLOADS_zh-cn.md</code> 中，也可以用 <code>eng/dsv4-dspark-to-gguf.py</code> 从上游 safetensors checkpoint 自行转换（只需下载含 <code>mtp.*</code> 的三个分片）。</p>
+  <h2 id="dspark">DSpark 块级投机解码（DeepSeek V4.1）</h2>
+  <p><strong>DSpark</strong>（"Confidence-Scheduled Speculative Decoding with Semi-Autoregressive Generation"）是 DeepSeek 的块级草稿器：一个读取主干 hidden states 的小网络，每步提议一整<strong>块</strong> token 而不是一个；一个 Markov 头让块内每个位置以前一个 token 为条件，一个置信度头预测每个位置的接受概率。主干随后用一次批量前向验证整块，只保留它自己的采样器本来也会产生的前缀。</p>
+  <p>草稿器是一个<strong>独立的 GGUF</strong>，用 <code>--draft-model</code> 加载：用 <code>eng/dsv4-dspark-to-gguf.py</code> 从官方 checkpoint 的 DSpark 分片转换出的 <code>deepseek41-dspark</code> 文件，或 unsloth 随 1017 GGUF 发布的 <code>dflash</code> 文件（见仓库中 V4.1 卡片 <code>docs/models/deepseek41_zh-cn.md</code> 的 DSpark 一节）。它作为共享块草稿器在每个后端上运行，其 stage 就是目标家族自己的块；跨节点张量并行时会拒绝草稿器。在四张 A40 上用 1017 <code>UD-IQ2_XXS</code> 及其 Q8_0 草稿器（<code>ggml_cuda --layer-split 4 --n-cpu-moe 2</code>，贪心，256 token），代码提示解码 36.8 tok/s（接受率 0.81），普通解码为 23.7–24.1 tok/s；散文与中文的接受率约 0.67，速度与普通解码相当。</p>
   <pre data-lang="bash"><code># CLI —— 所有单序列路径（--input、--multi-turn-jsonl、--interactive）都会用到
-dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model DeepSeek-V4-Flash-...-00001-of-00005.gguf \
-    --backend ggml_cuda --layer-split 4 --draft-model DSpark-drafter-Q2K-Q8-0731.gguf \
+dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf \
+    --backend ggml_cuda --layer-split 2 --draft-model dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf \
     --input prompt.txt --max-tokens 200 --temperature 0
 
 # 服务端 —— 同一个草稿器参数；写出文件即启用投机
-dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model DeepSeek-V4-Flash-...-00001-of-00005.gguf \
-    --backend ggml_cuda --layer-split 4 --draft-model DSpark-drafter-Q2K-Q8-0731.gguf</code></pre>
-  <p>它可运行在<strong>两个 GPU 引擎</strong>上 —— <code>--backend cuda</code>（Direct CUDA）与 <code>--backend ggml_cuda</code>（原生 ggml）；<code>ggml_vulkan</code>、<code>ggml_metal</code>、<code>ggml_cpu</code> 与 <code>cpu</code> 对该架构没有投机路径，配置了草稿器时会打印警告。在 ggml 上草稿器就是计算图里额外的三层，其 key ring 由主干图自己提交，因此投机不产生任何主机往返。CLI 与服务端都通过共享引擎运行它，每一行验证都用该请求自己的采样器，因此可与任意采样设置组合。投机<strong>只服务单序列</strong> —— 一旦有第二个请求在途，DSV4 的 per-sequence slot 会以正常 decode 速度服务这一批。</p>
-  <h4>实测（4×A40，DeepSeek-V4-Flash-0731 UD-Q8_K_XL，贪心）</h4>
-  <div class="table-scroll">
-  <table>
-    <thead><tr><th>指标</th><th><code>cuda</code> 基线</th><th><code>cuda</code> + DSpark</th><th><code>ggml_cuda</code> 基线</th><th><code>ggml_cuda</code> + DSpark</th></tr></thead>
-    <tbody>
-      <tr><td>Decode（生成 200 token）</td><td>26.0 tok/s</td><td><strong>34.0 tok/s（1.31×）</strong></td><td>26.4 tok/s</td><td><strong>37.1 tok/s（1.41×）</strong></td></tr>
-      <tr><td>Prefill（15K 提示词）</td><td>962 tok/s</td><td>955 tok/s</td><td>952 tok/s</td><td>954 tok/s</td></tr>
-      <tr><td>接受率</td><td>—</td><td>69%</td><td>—</td><td>69%</td></tr>
-    </tbody>
-  </table>
-  </div>
-  <p>多轮对话获益最大 —— 延续既有上下文的轮次，正是草稿器最有把握的地方。在同一台机器上的 5 轮交互式会话中，每轮实测 1.50× 到 <strong>2.02×</strong>（接受率 66–87%），prefill 保持持平。在 200 token 与 15K 上下文两次运行中，贪心输出都与非投机基线逐字节一致。</p>
-  <p>为什么是 1.3× 而不是更多：主干是 6 选 256 的稀疏结构，验证批中每多一个 token 就要把它自己那套路由专家拉过显存 —— 无论起草多便宜，一行验证都要花掉约四分之一个完整 decode 步。<code>--spec-pmin</code>（块级草稿器默认 <code>0.35</code>，即保留某个起草位置所需的最小<em>累积</em>接受概率）正是让这笔交易保持正收益的旋钮；<code>--spec-draft</code> 则限制每块的 token 数。</p>
-  <p>以上实测数字都不适用于 DeepSeek <strong>V4.1</strong>，它的 DSpark 支持是<strong>实验性</strong>的。加载器只在 <code>ggml_cuda</code> 与 <code>ggml_cpu</code> 上接受通过 <code>--draft-model</code> 指定的 <code>deepseek41-dspark</code> 草稿器，并拒绝 V4 草稿器或其他任何草稿架构。在其他所有后端上 —— 包括 <code>--backend cpu</code> 这个 100% 纯 C# 的 V4.1 执行器，以及 Direct CUDA 引擎 —— 配置了草稿器都会被硬拒绝（"DeepSeek V4.1 DSpark requires the TensorSharp ggml executor (--backend ggml_cuda or ggml_cpu) and a matching deepseek41-dspark drafter. Other executors do not implement the V4.1 draft graph."），而不是 V4 的「告警后继续」。训练模型已在 <code>ggml_cuda</code> 双 GPU 按层切分下通过初步文本/图像 HTTP 检查；尚不构成通用质量或吞吐验证。</p>
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf \
+    --backend ggml_cuda --layer-split 2 --draft-model dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf</code></pre>
+  <p><code>--spec-pmin</code>（块级草稿器默认 <code>0.35</code>，即保留某个起草位置所需的最小<em>累积</em>接受概率）决定每块起草到多深；<code>--spec-draft</code> 限制每块的 token 数。DeepSeek V4（<code>deepseek4</code>，0731 checkpoint）及其 <code>mtp.*</code> DSpark 草稿器已于 2026-12-04 移除，用它们测得的 1.3–1.4× decode 提速也随之不再适用。</p>
 
   <h2 id="dflash">DFlash / DFlash2 块级投机解码（Muse-Glimmer、Qwen 3.5 家族）</h2>
   <p>Muse-Glimmer 有自己的块级草稿模型 <strong>DFlash</strong>：一个独立的 5 层 GGUF（<code>general.architecture = dflash</code>），一次前向即提出整个投机窗口。它复用主干的 token embedding 与 LM head，维护自己的滑动窗口 KV 环，并按三步驱动——把主干在 <code>dflash.target_layers</code> 处的逐层输入残差<em>编码</em>成一行宽向量，将该行<em>注入</em>为每个草稿层的 K/V，然后把 <code>[anchor, MASK × (block−1)]</code> 送过 5 个块<em>起草</em>，并用主干的 LM head 打分。随后主干用一次批量前向完成验证。</p>
@@ -126,7 +112,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model DeepSeek-
   <ul>
     <li><strong>单图 GPU decode</strong>（Gemma 4 dense，包括 E4B）—— 所有 transformer 层在一次 GGML 图分派中完成，把每 token 的 CPU↔GPU 往返从数百次降到一次（相对逐 op 分派约 2.6×）。</li>
     <li><strong>整模型融合 decode 计算图</strong>（Gemma 4 dense + MoE、Qwen 3.5/3.6、GPT OSS）—— 一个 decode token 的全部计算（含 MoE 路由与专家、最终 norm 与 LM head）作为<em>一次</em> GGML 计算图提交。在 CUDA/Vulkan 上该图只构建一次、张量地址保持稳定后反复重放，这正是 ggml-cuda 能把它捕获成 CUDA 图的前提。GPT OSS decode 在 A40 上从 24 → 154 tok/s，且随上下文长度基本持平（16K 时 133 tok/s，而逐层路径已跌到 2.3）。</li>
-    <li><strong>DeepSeek V4 整模型执行器</strong> —— <code>deepseek4</code> 完全绕开通用的逐算子前向。每套 GPU 执行器自行加载分片 GGUF，通过 <code>--layer-split N</code> 将整层放到 N 张本地 GPU（默认单设备），在设备上持有全部 DSV4 KV 状态（原始 SWA 环、CSA/HCA 压缩 K 缓存、lightning indexer 缓存），并把每个 prefill/decode 微批作为一张计算图执行，配合按形状签名的缓存，使稳态 decode 直接重放已捕获的 CUDA 图。decode 注意力通过融合的 index-gather 取出紧凑的 <code>[ring | top-512]</code> K，而不是扫描整个上下文。</li>
+    <li><strong>运行于共享解码运行时的 DeepSeek V4.1</strong> —— <code>deepseek41</code> 在每个后端（GGML、MLX、CUDA 图执行器与托管执行器）上每步运行一个图程序，使用共享的 slot、统一步、基数前缀缓存、按层切分、张量并行及其混合放置。家族代码声明超连接、压缩器及其状态环、lightning indexer、训练后的缓存舍入、Engram 与 YOCO；TensorSharp 自有的图节点在不修改 ggml 的前提下为 <code>ggml_cuda</code> 提供精确 F32 注意力。它以前运行的原生整模型引擎已移除。</li>
     <li><strong>GLM 5.x 整模型执行器</strong> —— <code>glm-dsa</code> 的做法相同，而且同一套架构描述符同时服务 GLM-5.2、GLM-5.3 与 GLM-5.3-Flash：原生执行器自行加载分片 GGUF（GLM-5.2 UD-IQ2_XXS 为 6 个分片，GLM-5.3 UD-Q2_K_XL 的 236.4 GiB 为 7 个分片），通过 <code>--layer-split N</code> 将整层放到 N 张本地 CUDA 或 Vulkan GPU（默认单设备），在设备上持有 MLA 与 lightning indexer 的缓存，并通过按形状键控的 LRU 缓存把每个 prefill/decode 微批作为一张计算图提交，使稳态 decode 重放同一张已分配（在 CUDA 上还已捕获）的图。提示长度不到索引器 top-k 时会跳过稀疏选择直接走稠密注意力，因此短提示不为 DSA 付出任何代价；显存允许时 <code>TS_GLM_UBATCH=2048</code> 可以调大 prefill 微批（3× RTX PRO 6000 上 pp2048 从 918.9 提到 1145.8 tok/s，该数字出自 GLM-5.2 UD-IQ2_XXS；GLM-5.3 自己的实测数字来自另一台机器 —— <a href="models-text_zh-cn.html#glm">8× A40</a>）。</li>
     <li><strong>Muse Spark 整模型执行器</strong> —— 在 <code>ggml_cuda</code> 与 <code>ggml_vulkan</code> 上，TensorSharp 自有的执行器自己加载分片 GGUF，每个微批提交一张 GGML 图，由 <code>ggml_backend_sched</code> 在所有 GPU 与 CPU 之间切分，底层是未经修改的上游 ggml。计算图按形状缓存，decode 步复用自己的图，prefill 以 2048 token 为一个微批。<code>--layer-split N</code> 把每层的稠密权重留在该层所在的 GPU 上，<code>TS_MUSE_SPARK_CPU_MOE=auto</code> 则逐个放置该层的 gate、up、down 专家堆栈，让留在主机上的字节尽量少——这部分字节决定了 decode 的成本。在多路 CPU 主机上，主机侧专家位于 NUMA 本地内存并由绑核的工作线程执行，2–16 token 的批次走 TensorSharp 自有的静态行内核，结果与 ggml 逐位一致。全部专家都在 CUDA GPU 上时，按层切分会流水线式 prefill：一个常驻调度器把每次提示调用切成按调用决定大小的微批（约为调用的四分之一，介于 512 与 2,048 行之间；<code>TS_MUSE_SPARK_PIPELINE_UBATCH</code> 可固定大小），GPU k 处理一个微批时 GPU k+1 处理前一个；<code>TS_MUSE_SPARK_PIPELINE=0</code> 将其关闭。在 <code>ggml_cuda</code> 上，<code>--tp N</code> 则在上游 ggml 的 meta 后端上构建同一张图，由 TensorSharp 的切分方案把每一层分到 N 张 GPU 上——注意力按 KV 组、路由专家沿隐藏维度切分——每层两次 all-reduce。<code>TS_MUSE_SPARK_NATIVE=0</code> 选择逐算子路径（<a href="benchmarks_zh-cn.html#muse-spark">十张 A40 上的实测</a>）。</li>
     <li><strong>Nemotron-H 设备侧 decode 注意力</strong> —— 在 GGML 后端上，注意力层直接用 flash-attention 内核对常驻 KV 缓存做 decode，decode 速度不再随上下文长度衰减。</li>
@@ -145,7 +131,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model DeepSeek-
     <li><strong>零拷贝文件映射权重</strong> —— GGUF 被内存映射，量化张量直接绑定进原生运算，去掉了大致使常驻内存翻倍的逐张量拷贝。例如 <code>Qwen3.5-35B-A3B-IQ2_XXS</code>（约 10 GB GGUF）在 Metal 下峰值约 7 GB，而非约 17 GB。</li>
     <li><strong>最佳匹配内存池</strong>，带有界保留（块上限 64 MB，池上限 32 块），让长时间运行中工作集保持紧凑。</li>
     <li><strong>分页 KV 块池</strong> —— 块取自同一个共享池；池中空闲块用尽时，radix 缓存按保护层级淘汰其为复用而保留的前缀块，每一层内按最近最少使用的顺序，因此最近用过的共享公共前缀（如系统提示）最后才被淘汰。</li>
-    <li><strong>KV 缓存精度</strong> —— 缓存的元素类型由 <code>--kv-cache-dtype</code>（<code>f32</code>、<code>f16</code>、<code>q8_0</code>、<code>q4_0</code>）设置；DeepSeek V4 与 V4.1 都拒绝块量化类型。Muse Spark 的原生执行器使用 F16 的按序列槽位，它的逐算子路径同样拒绝块量化类型。</li>
+    <li><strong>KV 缓存精度</strong> —— 缓存的元素类型由 <code>--kv-cache-dtype</code>（<code>f32</code>、<code>f16</code>、<code>q8_0</code>、<code>q4_0</code>）设置；DeepSeek V4.1 拒绝块量化类型。Muse Spark 的原生执行器使用 F16 的按序列槽位，它的逐算子路径同样拒绝块量化类型。</li>
     <li><strong>上下文按实际空闲的显存来定</strong> —— 自报的上下文是上限而不是请求。GLM-5.2 的 GGUF 宣称 1,048,576 token，那是约 93 GiB 的 KV，所以权重落盘之后，加载器会去问每张卡还剩多少，按「缓存加一整个 prefill 计算图」能装下的大小定上下文，并打印它的选择：3 卡按层切分 342,272 token，<code>--n-cpu-moe 30</code> 646,400，<code>--tp 3</code> 91,136。设 <code>MAX_CONTEXT</code> 则把某个长度变成硬性要求——放得下就照办，放不下会带着数字直接报错。</li>
   </ul>
 

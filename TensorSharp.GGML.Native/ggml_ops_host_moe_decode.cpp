@@ -817,6 +817,34 @@ TSG_EXPORT int TSGgml_HostExpertRowsAct(const void* gate, const void* up, const 
     return tsg::host_moe_decode_experts_rows(hm, x, ids, weights, out, skip, nullptr) ? 1 : 0;
 }
 
+// DeepSeek V4.1's clamped SwiGLU experts on the host, on the same kernel (the tensor executors' expert host): the gate
+// clamped to (-inf, limit], the up product to [-limit, limit], then silu(gate) * up, over separate gate and up stacks, as
+// an offloaded ggml layer at HostMoeSegment::swiglu_limit computes them. limit > 0. Returns 1 when out[rows, hidden] was
+// written, 0 for a shape or type the kernel does not cover.
+TSG_EXPORT int TSGgml_HostExpertRowsClamped(const void* gate, const void* up, const void* down,
+                                            int gate_type, int up_type, int down_type,
+                                            int num_experts, int hidden, int n_ff, int n_used, int rows,
+                                            const float* x, const std::int32_t* ids, const float* weights,
+                                            const std::uint8_t* skip, float* out, float limit)
+{
+    if (gate == nullptr || up == nullptr || down == nullptr || !(limit > 0.0f) || num_experts <= 0 || hidden <= 0 || n_ff <= 0
+        || n_used <= 0 || rows <= 0 || gate_type < 0 || gate_type >= GGML_TYPE_COUNT || up_type < 0 || up_type >= GGML_TYPE_COUNT
+        || down_type < 0 || down_type >= GGML_TYPE_COUNT)
+        return 0;
+    tsg::HostMoeSegment hm;
+    hm.gate_data = const_cast<void*>(gate); hm.up_data = const_cast<void*>(up); hm.down_data = const_cast<void*>(down);
+    hm.gate_type = gate_type; hm.up_type = up_type; hm.down_type = down_type;
+    hm.gate_ne0 = hidden; hm.gate_ne1 = n_ff; hm.up_ne0 = hidden; hm.up_ne1 = n_ff; hm.down_ne0 = n_ff; hm.down_ne1 = hidden;
+    hm.gate_bytes = (std::int64_t)(ggml_row_size((ggml_type)gate_type, hidden) * (std::size_t)n_ff) * num_experts;
+    hm.up_bytes = (std::int64_t)(ggml_row_size((ggml_type)up_type, hidden) * (std::size_t)n_ff) * num_experts;
+    hm.down_bytes = (std::int64_t)(ggml_row_size((ggml_type)down_type, n_ff) * (std::size_t)hidden) * num_experts;
+    hm.activation = 0;
+    hm.swiglu_limit = limit;
+    hm.num_experts = num_experts; hm.n_used = n_used; hm.seq_len = rows; hm.independent_decode_rows = true;
+    hm.hidden = hidden; hm.n_ff = n_ff;
+    return tsg::host_moe_decode_experts_rows(hm, x, ids, weights, out, skip, nullptr) ? 1 : 0;
+}
+
 // GPT-OSS's biased experts on the host, on the one-token decode kernel (independent rows, no ggml backend needed: the
 // tensor executors' expert host): gate and up products plus each expert's biases, ggml_swiglu_oai at alpha and limit, the
 // down product plus its bias (left out where down_bias is null), weighted. Biases F32 [n_ff, num_experts] (gate, up) and

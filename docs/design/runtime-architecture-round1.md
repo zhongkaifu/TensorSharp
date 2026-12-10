@@ -65,7 +65,7 @@
   统一分支本身不再做 `IBatchedPagedModel` 类型转换。
 - **释放**：`InferenceEngine` 在模型有状态存储时通过 `ReleaseSequenceState` 释放，否则走旧 hook。
 - **共享 decoder**：`SupportsUnifiedBatching` 成为独立能力（`_cacheK != null && LayerSplitGroup == null`），旧的 `SupportsPerSequenceFusedForward` 由它派生；在 slots 上实现状态存储成员。
-- **native slot**：`DeepSeek41Model` 声明 `UsesNativeSequenceSlots`；引擎读取声明（或 `ISequenceStateStore.StateStorage == NativeSlots`），不再比较架构名。物理 KV 存储与调度预留预算的区别写入 `SequenceStateStorage` 的文档。
+- **native slot**：`DeepSeek41Model`（已于 DeepSeek 的 S11 阶段随原生引擎删除；V4.1 现在运行于共享 decoder）声明 `UsesNativeSequenceSlots`；引擎读取声明（或 `ISequenceStateStore.StateStorage == NativeSlots`），不再比较架构名。物理 KV 存储与调度预留预算的区别写入 `SequenceStateStorage` 的文档。
 - **Admission plan 与 step plan**：`ExecutionPlanner.PlanAdmission` 是唯一的准入路由决策（slot 或 primary、可恢复哪类 end state、miss 时是否改走 batched paged 路由）；`PrefixCacheCoordinator` 的路由预测、构造期 end-state 路由、miss 后重规划和持有状态判断都消费它。step plan 仍按每步的 batch 成员和动态条件变化。
 
 **验证。** `UnifiedContractStandaloneTests`：只实现统一契约（可选 `IPrefixCacheModel`）的 oracle 模型通过提交、并发 batched forward（多个请求同一 forward）、精确前缀复用（与冷启动 greedy 输出一致）、取消、forward 失败、首步前状态丢失后的尾部重算和释放；并通过 `InferenceEngineHost` 创建引擎并运行请求（基线下 host 会拒绝该模型）。`AdmissionPlanTests` 检查所有能力 × 开关组合下，step plan 读取状态的路由与 admission 放置的一致。旧模型经适配器运行：全量测试与 A40 实模型（共享 decoder 的 Gemma 4、Qwen 3.5/3.6）见第 8 节。
@@ -503,7 +503,7 @@ main 又合入 #432（Qwen 3.5 / 3.6 / 3.8 在 `</think>` 之后启用结构化�
 
 **仍未覆盖（如实记录）。**
 - 分层专家（显存放不下全部专家时）：staging 只取一步中前若干个不同的未命中专家（按槽位顺序），同一专家在一步中由设备 kernel 计算、在另一步中由主机计算，数值不同；自适应 tier（`TS_MOE_TIER_ADAPT`）随历史交换专家。A40 上 Flash Next 没有 tier，这些在本轮没有可测的场景。
-- DeepSeek V4 / Strata 的 doorbell（`ts_moe_doorbell_publish_tail`，及其主机端的同一规则）仍按“每一行都把它路由在 tail 时才跳过”的专家级规则，与本轮无关，未改动。
+- DeepSeek V4 / Strata 的 doorbell（route-tail 门铃内核（后已删除），及其主机端的同一规则）仍按“每一行都把它路由在 tail 时才跳过”的专家级规则，与本轮无关，未改动。
 - 同一提示被切成不同分块时（见上），prefill 的结果不同；行不变只覆盖 decode 与短 verify 窗口（≤ 8 行）。
 - 默认行为不变：行不变模式与分开 prefill 都需要显式开启。
 

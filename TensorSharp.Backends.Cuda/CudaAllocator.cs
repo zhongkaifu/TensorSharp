@@ -301,6 +301,27 @@ namespace TensorSharp.Cuda
             lock (ownedResources) ownedResources.Add(resource);
         }
 
+        private CudaUploadStaging uploadStaging;
+
+        /// <summary>The page-locked ring host uploads of this allocator go through (<see cref="CudaUploadStaging"/>), made on first use.</summary>
+        internal CudaUploadStaging UploadStaging
+        {
+            get
+            {
+                CudaUploadStaging staging = System.Threading.Volatile.Read(ref uploadStaging);
+                if (staging != null) return staging;
+                lock (ownedResources)
+                {
+                    if (uploadStaging == null)
+                    {
+                        uploadStaging = new CudaUploadStaging(this);
+                        ownedResources.Add(uploadStaging);
+                    }
+                    return uploadStaging;
+                }
+            }
+        }
+
         /// <summary>A module loaded on first use (<see cref="CudaModuleRefusals.LoadOnce"/>); a refusal is warned about once,
         /// naming <paramref name="consequence"/>, unless that is null (the caller reports it where it matters).</summary>
         private T LoadOnce<T>(ref T module, ref int state, ref string refusal, CudaModuleFactory<T> create, string ptxFileName,

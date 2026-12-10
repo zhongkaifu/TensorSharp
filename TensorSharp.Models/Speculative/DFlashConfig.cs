@@ -270,6 +270,238 @@ namespace TensorSharp.Models
         /// <summary>True for a DSpine drafter.</summary>
         public bool IsDSpine => DSpineVersion > 0;
 
+        // ---------------------------------------------------------------- the family-block backbone
+
+        /// <summary>
+        /// True for a drafter whose stages are the TARGET family's own blocks (DeepSeek V4.1 DSpark: hyper-connections, the
+        /// family's attention over the drafter's ring and the block, its MoE), not the dense DFlash layer: the shared block
+        /// drafter emits each stage with the family's block emission (StandardDecoderModel.FamilyBlockDraft.cs). Its context
+        /// path is DFlash's (features -> <c>fc</c> = main_proj -> <c>enc.output_norm</c> = main_norm -> each stage's ring key),
+        /// its head the family's stream collapse, the drafter's norm, the trunk's head, the Markov chain and, where the file has
+        /// one, the confidence projection (<see cref="HasConfidenceHead"/>).
+        /// </summary>
+        public bool FamilyBlocks { get; private set; }
+
+        /// <summary>The family-block drafter's file layout: <c>deepseek41-dspark</c> (its stages spelled <c>mtp.*</c> or
+        /// <c>dspark.*</c>) or <c>dflash</c> (llama.cpp's export of the V4.1 1017 drafter); null otherwise.</summary>
+        public string FamilyLayout { get; private set; }
+
+        /// <summary>A family-block drafter's routed experts per stage and the experts each row takes (its file's, else the
+        /// trunk's).</summary>
+        public int ExpertCount { get; private set; }
+
+        public int ExpertsUsed { get; private set; }
+
+        /// <summary>A confidence projection (<c>conf_proj</c>, [hidden + Markov rank, 1]): each draft's confidence is
+        /// sigmoid(conf_proj · [h ; w1[prev]]) of the head's collapsed row h before the drafter's norm, not the softmax of its
+        /// column.</summary>
+        public bool HasConfidenceHead { get; private set; }
+
+        /// <summary>Every block row sees the same committed window: the <see cref="SlidingWindow"/> positions before the anchor
+        /// (DeepSeek's DSpark mask), not a window ending at the row's own position.</summary>
+        public bool WindowBeforeAnchor { get; private set; }
+
+        /// <summary>A family whose blocks a drafter's stages are tells the parser the trunk geometry the stages share, the drafter
+        /// layouts it serves and how their target layers are named (<see cref="FromFamilyDrafter"/>).</summary>
+        public sealed record FamilyShape
+        {
+            /// <summary>The trunk's architecture (<c>deepseek41</c>); its <c>{arch}.dspark.*</c> keys describe a <c>dflash</c>
+            /// export's noise token and Markov rank.</summary>
+            public required string TargetArchitecture { get; init; }
+            /// <summary>The drafter architectures the family serves.</summary>
+            public required string[] Layouts { get; init; }
+            public required int HiddenSize { get; init; }
+            public required int NumHeads { get; init; }
+            public required int HeadDim { get; init; }
+            public required int SlidingWindow { get; init; }
+            public required float Eps { get; init; }
+            public required int RopeDims { get; init; }
+            public required int HyperConnections { get; init; }
+            public required int NumLayers { get; init; }
+            public required int VocabSize { get; init; }
+            /// <summary>The trunk's experts a row takes.</summary>
+            public required int ExpertsUsed { get; init; }
+        }
+
+        /// <summary>Whether <paramref name="draft"/> is a family-block drafter: a DeepSeek DSpark file in one of its layouts (V4's
+        /// <c>deepseek4-dspark</c> and unnamed exports among them, which a V4.1 target then refuses by name).</summary>
+        public static bool IsFamilyBlockDrafter(GgufFile draft)
+        {
+            ArgumentNullException.ThrowIfNull(draft);
+            string arch = draft.GetString("general.architecture") ?? string.Empty;
+            if (arch is "deepseek4-dspark" or "deepseek41-dspark" or "deepseek_v4_flash_dspark_draft") return true;
+            if (arch == ArchName) return draft.Tensors.ContainsKey("blk.0.hc_attn_fn.weight");
+            return arch.Length == 0 && (draft.Tensors.ContainsKey("mtp.0.hc_attn_fn.weight") || draft.Tensors.ContainsKey("dspark.0.hc_attn_fn.weight"));
+        }
+
+        /// <summary>
+        /// A family-block drafter's configuration (DeepSeek V4.1 DSpark, the legacy dsv4_scan_dspark's rules): the layout from its
+        /// architecture; block size, stage count, Markov rank, noise token, target layers and experts from its <c>dspark.*</c>
+        /// keys (a <c>dflash</c> export's geometry under <c>dflash.*</c> with its noise token and Markov rank from the target's
+        /// <c>{arch}.dspark.*</c>, which must agree with it). The target layers name the stream entering the layer after its
+        /// prologue (V4.1's attention input after Engram), which the runtime captures there. Refuses a layout the family does
+        /// not serve, a geometry other than the trunk's, a drafter that does not record its experts, and a bonus-anchor or
+        /// multi-pass export, naming why.
+        /// </summary>
+        public static DFlashConfig FromFamilyDrafter(GgufFile draft, GgufFile target, FamilyShape shape)
+        {
+            ArgumentNullException.ThrowIfNull(draft);
+            ArgumentNullException.ThrowIfNull(shape);
+            string arch = draft.GetString("general.architecture") ?? string.Empty;
+            if (Array.IndexOf(shape.Layouts, arch) < 0)
+                throw new NotSupportedException(
+                    $"A '{(arch.Length == 0 ? "(no architecture)" : arch)}' drafter is not a {shape.TargetArchitecture} DSpark drafter " +
+                    $"(this target takes {string.Join(" or ", shape.Layouts)}).");
+            bool dflash = arch == ArchName;
+            string tp = shape.TargetArchitecture + ".dspark.";
+            int U(string[] keys, int fallback)
+            {
+                foreach (string k in keys)
+                    if (draft.Metadata.ContainsKey(k)) return (int)draft.GetUint32(k);
+                return fallback;
+            }
+            int[] A(params string[] keys)
+            {
+                foreach (string k in keys)
+                    if (draft.GetInt32Array(k) is { } v) return v;
+                return null;
+            }
+            int TargetU(string key) => target != null && target.Metadata.ContainsKey(tp + key) ? (int)target.GetUint32(tp + key) : -1;
+
+            var cfg = new DFlashConfig { FamilyBlocks = true, FamilyLayout = arch };
+            int[] targets;
+            if (dflash)
+            {
+                cfg.BlockSize = U(new[] { "dflash.block_size" }, 0);
+                cfg.NumLayers = U(new[] { "dflash.block_count" }, 0);
+                targets = A("dflash.target_layers");
+                cfg.ExpertCount = U(new[] { "dflash.expert_count" }, 0);
+                cfg.ExpertsUsed = U(new[] { "dflash.expert_used_count" }, 0);
+                cfg.MaskTokenId = TargetU("noise_token_id");
+                cfg.MarkovRank = TargetU("markov_rank");
+                if (cfg.MaskTokenId < 0 || cfg.MarkovRank <= 0)
+                    throw new NotSupportedException($"A dflash DSpark export takes its noise token and Markov rank from the target's {tp}* " +
+                        "metadata, which this target does not record.");
+                if (draft.Metadata.TryGetValue("dflash.sample_from_anchor", out object anchor) && anchor is false)
+                    throw new NotSupportedException("dflash.sample_from_anchor=false (bonus-anchor drafters) is not implemented for a family-block drafter.");
+                if (draft.Metadata.TryGetValue("dflash.hyper_connection.single_pass", out object single) && single is false)
+                    throw new NotSupportedException($"dflash.hyper_connection.single_pass=false is not a {shape.TargetArchitecture} drafter.");
+                void Same(string key, int want)
+                {
+                    if (draft.Metadata.ContainsKey(key) && (int)draft.GetUint32(key) != want)
+                        throw new NotSupportedException($"The dflash drafter's {key} {draft.GetUint32(key)} does not match the target's {want}.");
+                }
+                Same("dflash.embedding_length", shape.HiddenSize);
+                Same("dflash.attention.head_count", shape.NumHeads);
+                Same("dflash.attention.key_length", shape.HeadDim);
+                Same("dflash.hyper_connection.count", shape.HyperConnections);
+                int[] recorded = target?.GetInt32Array(tp + "target_layers");
+                if ((TargetU("block_size") >= 0 && TargetU("block_size") != cfg.BlockSize)
+                    || (TargetU("expert_count") >= 0 && TargetU("expert_count") != cfg.ExpertCount)
+                    || (TargetU("expert_used_count") >= 0 && TargetU("expert_used_count") != cfg.ExpertsUsed)
+                    || (recorded != null && targets != null && !recorded.AsSpan().SequenceEqual(targets)))
+                    throw new NotSupportedException($"The dflash drafter does not match the target's {tp}* metadata.");
+            }
+            else
+            {
+                cfg.BlockSize = U(new[] { "dspark.block_size" }, 0);
+                cfg.MarkovRank = U(new[] { "dspark.markov_rank" }, 0);
+                cfg.MaskTokenId = U(new[] { "dspark.noise_token_id" }, -1);
+                cfg.NumLayers = U(new[] { "dspark.n_layers", "dspark.stage_count", "dspark.layer_count" }, 0);
+                targets = A("dspark.target_layer_ids", "dspark.target_layers");
+                cfg.ExpertCount = U(new[] { "dspark.expert_count" }, 0);
+                cfg.ExpertsUsed = U(new[] { "dspark.expert_used_count" }, 0);
+            }
+            if (cfg.ExpertsUsed <= 0 || cfg.ExpertCount <= 0)
+                throw new NotSupportedException($"A {cfg.FamilyLayout} drafter must record its expert count and the experts a row takes.");
+            if (targets == null || targets.Length == 0 || cfg.BlockSize <= 0 || cfg.BlockSize > 64 || cfg.NumLayers <= 0 || cfg.NumLayers > 16
+                || cfg.MarkovRank <= 0 || cfg.MaskTokenId < 0 || cfg.MaskTokenId >= shape.VocabSize || cfg.ExpertCount <= 0
+                || cfg.ExpertsUsed > cfg.ExpertCount)
+                throw new NotSupportedException($"The {cfg.FamilyLayout} drafter is missing dspark.* metadata (block {cfg.BlockSize}, stages " +
+                    $"{cfg.NumLayers}, Markov rank {cfg.MarkovRank}, noise token {cfg.MaskTokenId}, experts {cfg.ExpertsUsed} of {cfg.ExpertCount}, " +
+                    $"target layers {(targets == null ? "none" : string.Join(",", targets))}).");
+            for (int i = 0; i < targets.Length; i++)
+                if (targets[i] < 0 || targets[i] >= shape.NumLayers || (i > 0 && targets[i] <= targets[i - 1]))
+                    throw new NotSupportedException($"The {cfg.FamilyLayout} drafter's target layers [{string.Join(",", targets)}] are not ascending layers of " +
+                        $"the target's {shape.NumLayers}.");
+            cfg.TargetLayerIds = (int[])targets.Clone();
+
+            cfg.HiddenSize = shape.HiddenSize;
+            cfg.NumHeads = shape.NumHeads;
+            cfg.NumKVHeads = 1;
+            cfg.HeadDim = shape.HeadDim;
+            cfg.Eps = shape.Eps;
+            cfg.SlidingWindow = shape.SlidingWindow;
+            cfg.SwaPattern = Enumerable.Repeat(true, cfg.NumLayers).ToArray();
+            cfg.IntermediateSize = draft.Tensors.TryGetValue(StageTensor(draft, 0, "ffn_gate_exps.weight"), out GgufTensorInfo gate) ? (int)gate.Shape[1] : 0;
+            cfg.SampleFromAnchor = true;
+            cfg.HasAttentionSinks = true;
+            cfg.WindowBeforeAnchor = true;
+            cfg.HasConfidenceHead = FamilyHeadTensor(draft, cfg.NumLayers, "conf") != null;
+            cfg.ValidateSelfConsistent(allowCausalDFlash2: false);
+            return cfg;
+        }
+
+        /// <summary>The stored name of stage <paramref name="stage"/>'s <paramref name="suffix"/> tensor in a family-block drafter
+        /// file (<c>blk.{s}.</c> in a dflash export, <c>mtp.{s}.</c> or <c>dspark.{s}.</c> in the others), or the
+        /// <c>mtp.</c> spelling when the file has none.</summary>
+        public static string StageTensor(GgufFile draft, int stage, string suffix)
+        {
+            foreach (string p in new[] { "mtp.", "dspark.", "blk." })
+                if (draft.Tensors.ContainsKey($"{p}{stage}.{suffix}")) return $"{p}{stage}.{suffix}";
+            return $"mtp.{stage}.{suffix}";
+        }
+
+        /// <summary>
+        /// The name a family-block drafter's tensor takes in the model (null: not the drafter's): stage s's tensors as layer
+        /// <paramref name="numLayers"/> + s of the stack (<c>blk.{NumLayers + s}.</c>, the trunk's own names, so the family's
+        /// block emission reads them), the heads under <see cref="WeightPrefix"/>: <c>fc</c> (main_proj), <c>enc.output_norm</c>
+        /// (main_norm), <c>output_norm</c> (the drafter's norm), <c>markov_w1</c>/<c>markov_w2</c> and <c>conf_proj</c>. Every
+        /// published spelling maps (the ds4 builder's <c>mtp.*</c>, the <c>dspark.*</c> exports, llama.cpp's dflash).
+        /// </summary>
+        public static string FamilyTensorName(string stored, int stages, int numLayers)
+        {
+            foreach (string p in new[] { "mtp.", "dspark.", "blk." })
+            {
+                if (!stored.StartsWith(p, StringComparison.Ordinal)) continue;
+                string rest = stored[p.Length..];
+                int dot = rest.IndexOf('.');
+                if (dot <= 0 || !int.TryParse(rest.AsSpan(0, dot), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int s)
+                    || s < 0 || s >= stages)
+                    break;
+                string suffix = rest[(dot + 1)..];
+                string head = suffix switch
+                {
+                    "main_proj.weight" => "fc.weight",
+                    "main_norm.weight" => "enc.output_norm.weight",
+                    "norm.weight" => "output_norm.weight",
+                    "markov_head.markov_w1.weight" => "markov_w1.weight",
+                    "markov_head.markov_w2.weight" => "markov_w2.weight",
+                    "confidence_head.proj.weight" => "conf_proj.weight",
+                    _ => null,
+                };
+                return head != null ? WeightPrefix + head : $"blk.{numLayers + s}.{suffix}";
+            }
+            string bare = stored.StartsWith("dspark.", StringComparison.Ordinal) ? stored["dspark.".Length..] : stored;
+            return bare switch
+            {
+                "main_proj.weight" or "fc.weight" => WeightPrefix + "fc.weight",
+                "main_norm.weight" or "enc.output_norm.weight" => WeightPrefix + "enc.output_norm.weight",
+                "norm.weight" or "output_norm.weight" => WeightPrefix + "output_norm.weight",
+                "markov_w1.weight" or "markov_w2.weight" or "conf_proj.weight" => WeightPrefix + bare,
+                "confidence_head.weight" => WeightPrefix + "conf_proj.weight",
+                _ => null,
+            };
+        }
+
+        /// <summary>The stored name of a family-block drafter's head tensor of <paramref name="kind"/> ("conf"), or null.</summary>
+        private static string FamilyHeadTensor(GgufFile draft, int stages, string kind)
+        {
+            foreach (string name in draft.Tensors.Keys)
+                if (FamilyTensorName(name, stages, 0) == WeightPrefix + (kind == "conf" ? "conf_proj.weight" : kind)) return name;
+            return null;
+        }
+
         /// <summary>The DSpine export layout this TensorSharp reads.</summary>
         public const int SupportedDSpineVersion = 1;
 
@@ -296,8 +528,8 @@ namespace TensorSharp.Models
 
         /// <summary>Rows of the drafter's KV ring: the SWA span plus one whole
         /// block plus the anchor, rounded up to 32 so a wrapped write never aliases
-        /// a row the same pass still reads (same sizing rule as the DSpark ring in
-        /// Dsv4CudaEngine.Dspark.cs).</summary>
+        /// a row the same pass still reads (same sizing rule as the legacy direct-CUDA
+        /// DeepSeek engine's DSpark ring).</summary>
         public int RingRows => Pad(SlidingWindow + BlockSize + 1, 32);
 
         private static int Pad(int value, int alignment)
@@ -562,7 +794,12 @@ namespace TensorSharp.Models
         }
 
         public override string ToString()
-            => $"{(IsDSpine ? "dspine" : MarkovRank > 0 ? "dspark" : IsDFlash2 ? "dflash2" : "dflash")}(layers={NumLayers}, hidden={HiddenSize}, " +
+            => FamilyBlocks
+                ? $"dspark/{FamilyLayout}(stages={NumLayers} of the target's blocks, hidden={HiddenSize}, heads={NumHeads}x{HeadDim}, experts " +
+                  $"{ExpertsUsed} of {ExpertCount}, block={BlockSize}, drafts={MaxDraftTokens}, window={SlidingWindow} before the anchor, " +
+                  $"ring={RingRows}, targets=[{string.Join(",", TargetLayerIds)}], feature={FeatureSize}, noise={MaskTokenId}, markov=r{MarkovRank}" +
+                  $"{(HasConfidenceHead ? ", confidence head" : "")})"
+                : $"{(IsDSpine ? "dspine" : MarkovRank > 0 ? "dspark" : IsDFlash2 ? "dflash2" : "dflash")}(layers={NumLayers}, hidden={HiddenSize}, " +
                $"ffn={IntermediateSize}, heads={NumHeads}/{NumKVHeads}x{HeadDim}, " +
                $"block={BlockSize}, drafts={MaxDraftTokens}, {(FullAttention ? "full attention (window " + SlidingWindow + ")" : "swa=" + SlidingWindow)}, ring={RingRows}, " +
                $"targets=[{string.Join(",", TargetLayerIds)}], feature={FeatureSize}, mask={MaskTokenId}" +

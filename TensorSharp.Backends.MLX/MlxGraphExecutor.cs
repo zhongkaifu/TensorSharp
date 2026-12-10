@@ -203,6 +203,9 @@ namespace TensorSharp.MLX
         private bool TryRoutedExperts(Tensor x, Tensor logits, IGraphWeight[] weights, long[] ip, Tensor[] results)
         {
             if (x == null || logits == null || ip == null || ip.Length < 2 || ip[1] != 1) return false;
+            // Another router than the softmax top K (GraphMoeRoutingParams: a gating kind, a selection bias, given routes, a
+            // weight scale, clamped experts) runs as the region's ops.
+            if (ip.Length > 2) return false;
             if (x.Storage is not MlxStorage || logits.Storage is not MlxStorage || x.ElementType != DType.Float32
                 || logits.ElementType != DType.Float32 || !x.IsContiguous() || !logits.IsContiguous())
                 return false;
@@ -750,6 +753,11 @@ namespace TensorSharp.MLX
 
         /// <summary>MLX ops take strided array views.</summary>
         protected override bool KernelsReadStridedViews => true;
+
+        /// <summary>MLX's per-row rotary offsets are added to an unsigned row index in its kernel (rope.metal at the pinned MLX):
+        /// a negative position (DeepSeek's inverse rotary) turns by about 4e9 times its frequency, so those rows rotate at |p|
+        /// between sign flips (TensorGraphExecutor.RopeNegated).</summary>
+        protected override bool RopeTakesNegativePositions => false;
 
         /// <summary>Layers per asynchronous evaluation: the GPU runs them while later layers are built
         /// (the per-op runtime's measured cadence: Qwen3.5-0.8B 191 tok/s at 4 vs 183 at 8).</summary>

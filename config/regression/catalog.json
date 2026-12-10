@@ -787,33 +787,6 @@
       ]
     },
     {
-      "id": "deepseek4",
-      "aliases": [
-        "deepseek4"
-      ],
-      "backends": [
-        "cpu",
-        "ggml_cpu",
-        "ggml_cuda",
-        "ggml_vulkan",
-        "cuda"
-      ],
-      "modalities": [
-        "text"
-      ],
-      "layout": "moe",
-      "notes": "Backends listed are source-documented explicit executor/placement routes. DSpark separate drafter; no vision.",
-      "source_evidence": [
-        "TensorSharp.Models/Models/DeepSeek4/DeepSeek4Architecture.cs",
-        "docs/models/deepseek4.md",
-        "TensorSharp.Models/Models/DeepSeek4/DeepSeek41Architecture.cs"
-      ],
-      "configuration_status": "configured",
-      "presets": [
-        "deepseek-v4-flash-0731"
-      ]
-    },
-    {
       "id": "deepseek41",
       "aliases": [
         "deepseek41"
@@ -822,7 +795,10 @@
         "cpu",
         "ggml_cpu",
         "ggml_cuda",
-        "cuda"
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
       ],
       "modalities": [
         "text",
@@ -830,7 +806,7 @@
         "video"
       ],
       "layout": "moe",
-      "notes": "Default non-CUDA GPU gate refuses Metal/Vulkan; cpu and direct cuda text only. Vision requires GGML and prepared companion. Engram and complete ten-shard checkpoint needed.",
+      "notes": "On the shared decoder runtime on every backend; real weights measured on ggml_cuda only. Vision requires the prepared companion. Engram and complete ten-shard checkpoint needed.",
       "source_evidence": [
         "TensorSharp.Models/Models/DeepSeek4/DeepSeek41Architecture.cs",
         "docs/models/deepseek41.md",
@@ -1395,52 +1371,6 @@
         "docs/models/qwen35.md"
       ],
       "layout": "dense",
-      "status": "configured"
-    },
-    {
-      "id": "deepseek-v4-flash-0731",
-      "config": "config/deepseek-v4-flash-0731.json",
-      "kind": "text",
-      "family": "deepseek4",
-      "modalities": [
-        "text"
-      ],
-      "backends": [
-        "cpu",
-        "ggml_cpu",
-        "ggml_cuda",
-        "ggml_vulkan",
-        "cuda"
-      ],
-      "scenarios": [
-        "cli_text",
-        "cli_prefill",
-        "cli_decode",
-        "cli_multi_turn",
-        "cli_thinking",
-        "cli_tools",
-        "forced_logits",
-        "forced_logits_sequence",
-        "server_chat",
-        "client_http_live",
-        "server_stream",
-        "server_cancel",
-        "server_reset_cache",
-        "server_structured",
-        "server_tools"
-      ],
-      "source_evidence": [
-        "config/deepseek-v4-flash-0731.json",
-        "TensorSharp.Models/Models/DeepSeek4/DeepSeek4Architecture.cs",
-        "docs/models/deepseek4.md",
-        "TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Extended.cs"
-      ],
-      "layout": "moe",
-      "file_sizes": {
-        "DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00001-of-00003.gguf": 5257664,
-        "DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00002-of-00003.gguf": 49437013568,
-        "DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00003-of-00003.gguf": 47390237120
-      },
       "status": "configured"
     },
     {

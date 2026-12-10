@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using TensorSharp.Cuda.Interop;
 using TensorSharp.Graph;
 
@@ -20,19 +21,90 @@ namespace TensorSharp.Cuda
     /// waiting for the stage), cloned, and uploaded from a fresh host mirror on the next device.
     /// </summary>
     /// <remarks>
-    /// The order of one hand-off: the source stream records "produced" after the work that wrote the rows; the destination
-    /// stream waits for it, copies (peer, or the staged buffer up), and records "consumed"; the source stream waits for that
-    /// before its later work. That last wait is what lets the caller release the source rows at once (their memory goes back
-    /// to the source device's pool, whose next user runs on the source stream, after the copy read it) and what keeps the
-    /// next hand-off's copy into the staging buffer from overwriting bytes the destination has not read yet. The waits are
-    /// recorded when the call is made (cuStreamWaitEvent takes the event's latest record), so one pair of events serves every
-    /// hand-off of the link.
+    /// The order of one hand-off: the source stream records "produced" after the work that wrote the rows (staged: after
+    /// copying them down into the buffer); the destination stream waits for it, copies (peer, or the staged buffer up), and
+    /// records "consumed". A peer copy reads the source rows on the destination's stream, so the source stream waits for
+    /// "consumed" before its later work: that lets the caller release the source rows at once (their memory goes back to the
+    /// source device's pool, whose next user runs on the source stream). A staged copy read them on the source stream
+    /// already, so its source stream waits for "consumed" only before the next copy down into the buffer, which must not
+    /// overwrite bytes the destination has not read yet: the source device runs its next chunk meanwhile (it had waited for
+    /// the next stage to finish the chunk before and take this one, the slower stage's pace). The waits are recorded when
+    /// the call is made (cuStreamWaitEvent takes the event's latest record), so one pair of events serves every hand-off of
+    /// the link.
     /// </remarks>
     internal sealed class CudaStageLink : IDisposable
     {
         /// <summary>The peer self-test's answer for each ordered device pair, once a process (the devices' primary contexts
         /// are shared, so is their peer access).</summary>
         private static readonly ConcurrentDictionary<(int From, int To), (bool Peer, string Why)> s_pairs = new();
+
+        /// <summary>One self-test at a time (each enables, and may disable, peer access).</summary>
+        private static readonly object s_probeLock = new();
+
+        /// <summary>Tests: self-tests a link ran at its first hand-off (its pair not probed at the mesh's setup,
+        /// <see cref="ProbeStagePairs"/>).</summary>
+        internal static int ProbesAtHandOff;
+
+        /// <summary>
+        /// The peer self-test of each boundary of a layer split over <paramref name="stages"/> (stage i's device to stage i + 1's;
+        /// a null or repeated device: none), run once at the mesh's setup with every one of those devices idle, its answer kept
+        /// for the process. A link that probed at its first hand-off enabled peer access both ways, ran a round trip and disabled
+        /// it again (the A40 pairs fail the round trip) while the first stage's work was still in flight, and that corrupted the
+        /// first stage's results: StageHandOffTests' mistral3 over two direct-CUDA stages, as a process's first CUDA work, gave
+        /// logits 1.06 apart once in seven runs (none in ten with the probe skipped, TENSORSHARP_TP_DISABLE_P2P=1).
+        /// </summary>
+        public static void ProbeStagePairs(IReadOnlyList<CudaAllocator> stages)
+        {
+            if (stages == null) return;
+            lock (s_probeLock)
+            {
+                bool idle = false;
+                for (int i = 0; i + 1 < stages.Count; i++)
+                {
+                    CudaAllocator from = stages[i], to = stages[i + 1];
+                    if (from == null || to == null || from.DeviceId == to.DeviceId || s_pairs.ContainsKey((from.DeviceId, to.DeviceId))) continue;
+                    if (!idle)
+                    {
+                        foreach (CudaAllocator device in stages)
+                            if (device != null) Idle(device);
+                        idle = true;
+                    }
+                    Keep(from, to, Probe(from, to));
+                }
+            }
+        }
+
+        /// <summary>The pair's answer: kept from the mesh's setup, else probed now with both devices idle first.</summary>
+        private static (bool Peer, string Why) PairOf(CudaAllocator from, CudaAllocator to)
+        {
+            if (s_pairs.TryGetValue((from.DeviceId, to.DeviceId), out var known)) return known;
+            lock (s_probeLock)
+            {
+                if (s_pairs.TryGetValue((from.DeviceId, to.DeviceId), out known)) return known;
+                if (from.DeviceId != to.DeviceId)
+                {
+                    Idle(from);
+                    Idle(to);
+                    ProbesAtHandOff++;
+                }
+                return Keep(from, to, Probe(from, to));
+            }
+        }
+
+        /// <summary>The answer for both directions (the self-test enables and round-trips both).</summary>
+        private static (bool, string) Keep(CudaAllocator from, CudaAllocator to, (bool, string) answer)
+        {
+            s_pairs[(from.DeviceId, to.DeviceId)] = answer;
+            s_pairs.TryAdd((to.DeviceId, from.DeviceId), answer);
+            return answer;
+        }
+
+        /// <summary>Wait for every stream of the device's context: nothing in flight while peer access changes.</summary>
+        private static void Idle(CudaAllocator device)
+        {
+            device.Context.MakeCurrent();
+            CudaDriverApi.cuCtxSynchronize().ThrowOnError();
+        }
 
         private readonly CudaAllocator _from, _to;
         private IntPtr _produced, _consumed, _staging;
@@ -43,7 +115,7 @@ namespace TensorSharp.Cuda
         {
             _from = from ?? throw new ArgumentNullException(nameof(from));
             _to = to ?? throw new ArgumentNullException(nameof(to));
-            (Peer, Why) = s_pairs.GetOrAdd((from.DeviceId, to.DeviceId), _ => Probe(from, to));
+            (Peer, Why) = PairOf(from, to);
             const uint disableTiming = 0x2;   // CU_EVENT_DISABLE_TIMING
             from.Context.MakeCurrent();
             CudaDriverApi.cuEventCreate(out _produced, disableTiming).ThrowOnError();
@@ -127,7 +199,8 @@ namespace TensorSharp.Cuda
             {
                 EnsureStaging(bytes);
                 _from.Context.MakeCurrent();
-                // The source stream already waits for the last copy out of the buffer (the wait at the end of the last hand-off).
+                // The last copy up out of the buffer comes first (see the remarks).
+                if (_consumedRecorded) CudaDriverApi.cuStreamWaitEvent(fromStream, _consumed, 0).ThrowOnError();
                 CudaDriverApi.cuMemcpyDtoHAsync(_staging, source, count, fromStream).ThrowOnError();
                 CudaDriverApi.cuEventRecord(_produced, fromStream).ThrowOnError();
                 _to.Context.MakeCurrent();
@@ -136,8 +209,11 @@ namespace TensorSharp.Cuda
             }
             CudaDriverApi.cuEventRecord(_consumed, toStream).ThrowOnError();
             _consumedRecorded = true;
-            _from.Context.MakeCurrent();
-            CudaDriverApi.cuStreamWaitEvent(fromStream, _consumed, 0).ThrowOnError();
+            if (peer)
+            {
+                _from.Context.MakeCurrent();
+                CudaDriverApi.cuStreamWaitEvent(fromStream, _consumed, 0).ThrowOnError();
+            }
             _to.Context.MakeCurrent();
             dst.MarkDeviceModified();
             return peer ? GraphHandOffPath.Peer : GraphHandOffPath.HostStaged;

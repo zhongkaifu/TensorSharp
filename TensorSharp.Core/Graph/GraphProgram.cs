@@ -83,6 +83,32 @@ namespace TensorSharp.Graph
     /// a verify window). An op that is neither marked nor banded carries at most two ip, so its program keeps the bytes and
     /// signature it had.
     /// </summary>
+    /// <summary>The accumulation precision a <see cref="GraphOp.FlashAttnExt"/> op asks for (its ip[0]).</summary>
+    public static class GraphAttentionPrecision
+    {
+        /// <summary>ggml's GGML_PREC_F32: the products accumulate in F32 (the operands may be rounded on the way, as ggml-cuda's
+        /// flash attention takes F16 queries and probabilities).</summary>
+        public const long F32Accumulation = 10;
+
+        /// <summary>Every product of the attention in F32, operands included (TensorSharp's own value, outside ggml's): where
+        /// the executor has such an attention it runs it (ggml_cuda: TensorSharp's F32 attention, the legacy DeepSeek V4.1
+        /// engine's), elsewhere it is <see cref="F32Accumulation"/>. For a model whose outputs are step functions of the
+        /// attention (DeepSeek V4.1's quantized caches).</summary>
+        public const long ExactF32 = 11;
+    }
+
+    /// <summary>A weight product's <see cref="GraphOp.MulMat"/> accumulation precision (ip[0]) beyond ggml's (0: its default,
+    /// 10: GGML_PREC_F32).</summary>
+    public static class GraphProductPrecision
+    {
+        /// <summary>A float weight's (F32, F16, BF16) product over F32 columns, every column reduced in one fixed order whatever the
+        /// columns beside it, all in F32 (TensorSharp's own value, outside ggml's): a request's row then computes what it computes
+        /// alone, at any step width. ggml_cuda runs TensorSharp's kernel (the weights read once a tile of columns); the other GGML
+        /// backends each column as its own mat-vec. For the families whose float projections must not round by the step's row
+        /// count (StandardDecoderModel.ExactFloatRowProducts).</summary>
+        public const long ExactRows = 11;
+    }
+
     public static class GraphAttentionRows
     {
         /// <summary>Not said (decode rows, a verify window, a drafter's rows): an executor keeps the arithmetic decode rows

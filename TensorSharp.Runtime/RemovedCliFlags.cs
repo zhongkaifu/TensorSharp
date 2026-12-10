@@ -102,9 +102,7 @@ namespace TensorSharp.Runtime
             ("TS_KV_CACHE_REDIS_URL", StandalonePagedKvRemoved),
             ("TS_KV_CACHE_REDIS_TTL_MINUTES", StandalonePagedKvRemoved),
             // Switches whose other setting was removed with its code path.
-            ("TS_DSV41_RETAINED_CACHE",
-                "DeepSeek V4.1 always retains a finished conversation's native slot for its next turn "
-                + "(TS_DSV41_RETAINED_CACHE_MB sets the budget)."),
+            ("TS_DSV41_RETAINED_CACHE", DeepSeekRetentionRemoved),
             ("TS_MTP_FOLD_CATCHUP",
                 "the Qwen 3.5 / 3.6 draft head always folds its catch-up into the first draft step."),
             ("TS_MTP_FUSED_DRAFT",
@@ -760,7 +758,91 @@ namespace TensorSharp.Runtime
             ("TS_Q35_NINFER_RESIDUAL_NORM", NinferRemoved),
             ("TS_Q35_NINFER_VERIFY", NinferRemoved),
             ("TS_Q35_NINFER_VERIFY8_GEMM", NinferRemoved),
+            // DeepSeek V4 / V4.1's legacy engines (the native whole-model graph, the managed CPU and CUDA executors,
+            // the direct-CUDA engine), replaced by the shared decoder runtime (docs/design/deepseek-unified.md §9).
+            ("TS_DSV4_UBATCH",
+                "DeepSeek V4 / V4.1 run on the shared decoder runtime, which sizes its prompt steps itself; "
+                + "TS_SCHED_PREFILL_CHUNK and the other TS_SCHED_* budgets bound them."),
+            ("TS_DSV4_THREADS",
+                "DeepSeek V4 / V4.1 run on the shared decoder runtime; TS_CPU_THREADS sets the CPU threads, as for every family."),
+            ("TS_DSV4_PERF", DeepSeekTraceRemoved),
+            ("TS_DSV4_NODE_DUMP", DeepSeekTraceRemoved),
+            ("TS_DSV4_NODE_DUMP_LIMIT", DeepSeekTraceRemoved),
+            ("TS_DSV41_TRACE_DIR", DeepSeekTraceRemoved),
+            ("TS_DSV4_CPU_TRACE_DIR", DeepSeekTraceRemoved),
+            ("TS_DSV4_CPU_TRACE_NT", DeepSeekTraceRemoved),
+            ("TS_DSV4_CPU_DEBUG", DeepSeekTraceRemoved),
+            ("TS_DSV4_CUDA_TRACE_DIR", DeepSeekTraceRemoved),
+            ("TS_DSV4_CUDA_DEBUG", DeepSeekTraceRemoved),
+            ("TS_DSV4_CUDA_SYNCDBG", DeepSeekTraceRemoved),
+            ("TS_DSV41_VISION_TRACE_DIR", DeepSeekTraceRemoved),
+            ("TS_DSV4_VRAM_RESERVE_MB",
+                "DeepSeek V4 / V4.1 run on the shared decoder runtime, which plans device memory from the device "
+                + "budget and caches its own graphs; the native reserve was removed with the legacy engine."),
+            ("TS_DSV4_GRAPH_CACHE", DeepSeekLegacyRemoved),
+            ("TS_DSV4_GRAPH_CACHE_HEADROOM_MB", DeepSeekLegacyRemoved),
+            ("TS_DSV4_FUSED", DeepSeekKernelSwitchRemoved),
+            ("TS_DSV4_FA", DeepSeekKernelSwitchRemoved),
+            ("TS_DSV4_GATHER", DeepSeekKernelSwitchRemoved),
+            ("TS_DSV41_SPARSE_FA", DeepSeekKernelSwitchRemoved),
+            ("TS_DSV41_COMPACT_RAW_GATHER", DeepSeekKernelSwitchRemoved),
+            ("TS_DSV41_MQA_DECODE", DeepSeekKernelSwitchRemoved),
+            ("TS_DSV41_VISION_BF16_GEMM", DeepSeekKernelSwitchRemoved),
+            ("TS_DSV41_VISION_FA", DeepSeekKernelSwitchRemoved),
+            ("TS_DSV4_SELECT_KEYS", DeepSeekKernelSwitchRemoved),
+            ("TS_DSV4_GEMV_BLOCK", DeepSeekKernelSwitchRemoved),
+            ("TS_DSV41_ALLOW_NON_CUDA_GPU",
+                "not needed: DeepSeek V4.1 runs on every GGML backend (ggml_metal and ggml_vulkan included)."),
+            ("TS_DSV41_KV_MIRRORS", DeepSeekPlacementRemoved),
+            ("TS_DSV41_TP_HOST_TOKENS", DeepSeekPlacementRemoved),
+            ("TS_DSV41_HOST_LANE", DeepSeekPlacementRemoved),
+            ("TS_DSV41_LOOKAHEAD", DeepSeekPlacementRemoved),
+            ("TS_DSV41_ENGRAM_DEVICE",
+                "DeepSeek V4.1 runs on the shared decoder runtime, whose placement plan places the Engram tables "
+                + "(priced like experts)."),
+            ("TS_DSV41_REWIND_CHECKPOINT",
+                "DeepSeek V4.1 runs on the shared decoder runtime, whose prefix checkpoints cover rewinds "
+                + "(TS_PREFIX_CHECKPOINTS_MAX bounds them)."),
+            ("TS_DSV41_RETAINED_CACHE_MB", DeepSeekRetentionRemoved),
+            ("TS_DSV41_ENGRAM_WARM", DeepSeekLoaderRemoved),
+            ("TS_DSV41_ENGRAM_THREADS", DeepSeekLoaderRemoved),
+            ("TS_DSV41_ENGRAM_RANDOM", DeepSeekLoaderRemoved),
+            ("TS_DSV4_MMAP", DeepSeekLoaderRemoved),
+            ("TS_DSV4_MLOCK", DeepSeekLoaderRemoved),
+            ("TS_DSV4_SPINPOOL", DeepSeekLoaderRemoved),
+            ("TS_DSV4_BUFFER_SHARDS", DeepSeekLoaderRemoved),
+            ("TS_DSV4_LOAD_CONTIGUOUS", DeepSeekLoaderRemoved),
+            ("TS_DSV4_LOAD_DROP_CACHE", DeepSeekLoaderRemoved),
+            ("TS_DSV4_WARM_PREAD", DeepSeekLoaderRemoved),
+            ("TS_DSV4_MOE_MMAP", DeepSeekLoaderRemoved),
+            ("TS_DSV4_LOAD_THREADS", "it was renamed TS_LOAD_THREADS (one name for every family's weight uploader)."),
+            ("TS_DSV4_LOAD_CHUNK_MB", "it was renamed TS_LOAD_CHUNK_MB (one name for every family's weight uploader)."),
+            ("TS_DSV4_LOAD_STATS", "it was renamed TS_LOAD_STATS (one name for every family's weight uploader)."),
         };
+
+        private const string DeepSeekLegacyRemoved =
+            "DeepSeek V4 / V4.1 run on the shared decoder runtime on every backend; the legacy DeepSeek engines that read "
+            + "it were removed.";
+
+        private const string DeepSeekTraceRemoved =
+            "the legacy DeepSeek engines that wrote the trace were removed; TS_GGML_NODE_PROFILE profiles the shared "
+            + "decoder runtime's GGML programs and eng/TeacherForcedNll compares logits.";
+
+        private const string DeepSeekKernelSwitchRemoved =
+            "DeepSeek V4 / V4.1 run on the shared decoder runtime, which takes the faster kernel on each device "
+            + "(measured); the switch back to another path was removed with the legacy engines.";
+
+        private const string DeepSeekPlacementRemoved =
+            "DeepSeek V4.1 runs on the shared decoder runtime, whose placement (--layer-split, --tp, --n-cpu-moe) "
+            + "decides it; the legacy engines' internal switch was removed.";
+
+        private const string DeepSeekRetentionRemoved =
+            "DeepSeek V4.1 runs on the shared decoder runtime and keeps a finished conversation like every family: "
+            + "TS_RETAINED_FUSED_CACHE_MAX and the prefix cache budget size what it keeps.";
+
+        private const string DeepSeekLoaderRemoved =
+            "DeepSeek V4 / V4.1 load through the shared weight loader, which decides it (reads, page-cache warming and "
+            + "dropping); the legacy loader's switch was removed.";
 
         private const string CpuPreviousKernelsRemoved =
             "the pure-C# cpu backend always runs its current kernels; the switch back to the previous ones was removed.";

@@ -242,9 +242,10 @@ public sealed class GgmlCudaSparsePrefillTests
         };
     }
 
+    // The IR's TopK order: descending floats, so -0 and +0 tie (the lower column first); NaNs and the infinities by their bits.
     private static uint OrderedFloat(float value)
     {
-        uint bits = BitConverter.SingleToUInt32Bits(value);
+        uint bits = value == 0f ? 0u : BitConverter.SingleToUInt32Bits(value);
         return (bits & 0x80000000u) == 0 ? bits ^ 0x80000000u : ~bits;
     }
 

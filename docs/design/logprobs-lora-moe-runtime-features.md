@@ -446,7 +446,7 @@ applies, and the request path reads it (`ModelService.TryResolveLoraRequest`) be
 | hunyuan-dense | the same, plus `ffn_gate` and `ffn_up` when they stay separate |
 | nemotron_h / nemotron_h_moe | Mamba2 `ssm_in` and `ssm_out`, `attn_q/k/v` (fused into `attn_qkv`), `attn_output`, dense `ffn_up` and `ffn_down`, `ffn_up_shexp` and `ffn_down_shexp`, `ffn_latent_in` and `ffn_latent_out` (GGUF `ffn_latent_down` / `ffn_latent_up`), the router `ffn_gate_inp`, `output`. Routed experts are never adapted |
 | qwen35 / qwen35moe | the full-attention layers' `attn_q/k/v` (fused into `attn_qkv`) and `attn_output`, dense `ffn_gate/up` (fused into `ffn_gate_up`) and `ffn_down`, an untied `output`. Not the Gated DeltaNet layers' projections (their packed in-projection runs as row blocks) or the experts |
-| every other family | refused: deepseek4/41, glm, minimax-m3 (native executors), gemma4, gpt-oss, muse-glimmer, muse-spark, qwen4exp, diffusion-gemma (fused or native paths) |
+| every other family | refused: deepseek41, glm, minimax-m3 (native executors), gemma4, gpt-oss, muse-glimmer, muse-spark, qwen4exp, diffusion-gemma (fused or native paths) |
 
 **Fused projections, exactly.** `ModelBase.OnFusedProjectionCreated` (called by the shared QKV
 fusion and by `FuseGateUpWeights`, quantized and F32) records where each source's rows live.

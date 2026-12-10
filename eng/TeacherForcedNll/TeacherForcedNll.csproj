@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Teacher-forced NLL through ModelBase (README.md). Builds against this checkout's TensorSharp.Models, or another tree's
+       for an A/B arm: dotnet build eng/TeacherForcedNll -c Release -p:TsTree=<tree> -o <dir>. The GGML native library of
+       that tree's build is copied beside it. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <TensorSharpSkipGgmlNative>true</TensorSharpSkipGgmlNative>
+    <TensorSharpSkipMlxNative>true</TensorSharpSkipMlxNative>
+    <TsTree Condition="'$(TsTree)' == ''">$(MSBuildThisFileDirectory)../..</TsTree>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(TsTree)/TensorSharp.Models/TensorSharp.Models.csproj" />
+  </ItemGroup>
+  <Target Name="CopyGgmlNative" AfterTargets="Build">
+    <ItemGroup>
+      <TsGgmlNative Include="$(TsTree)/TensorSharp.GGML.Native/build/libGgmlOps.so;$(TsTree)/TensorSharp.GGML.Native/build/libGgmlOps.dylib" />
+    </ItemGroup>
+    <Copy SourceFiles="@(TsGgmlNative)" DestinationFolder="$(OutDir)" Condition="Exists('%(FullPath)')" />
+  </Target>
+</Project>

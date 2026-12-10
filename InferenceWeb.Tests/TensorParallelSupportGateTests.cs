@@ -40,10 +40,10 @@ public class TensorParallelSupportGateTests
     {
         ITensorParallelGroup group = null;
         var error = Assert.Throws<NotSupportedException>(() =>
-            Resolve("deepseek4", BackendType.GgmlCuda, 2, ref group, out _));
+            Resolve("raon1nano", BackendType.GgmlCuda, 2, ref group, out _));
         Assert.Contains("--layer-split", error.Message);
         int tp = TensorSharp.Models.ModelBase.ResolveTensorParallelSupport(
-            Arch("deepseek4"), BackendType.GgmlCuda, 1, ref group, out int layerSplit, 2);
+            Arch("raon1nano"), BackendType.GgmlCuda, 1, ref group, out int layerSplit, 2);
 
         // No tensor-parallel group: IsTensorParallel gates weight sharding and the
         // AllReduce machinery, none of which a layer split uses.
@@ -69,8 +69,8 @@ public class TensorParallelSupportGateTests
         // different placement mode cannot satisfy the requested collectives.
         ITensorParallelGroup group = new StubTpGroup();
         var ex = Assert.Throws<NotSupportedException>(
-            () => Resolve("deepseek4", BackendType.GgmlCuda, 2, ref group, out _));
-        Assert.Contains("deepseek4", ex.Message, StringComparison.OrdinalIgnoreCase);
+            () => Resolve("raon1nano", BackendType.GgmlCuda, 2, ref group, out _));
+        Assert.Contains("raon", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Theory]
@@ -113,18 +113,6 @@ public class TensorParallelSupportGateTests
         var error = Assert.Throws<NotSupportedException>(() => Arch("glm-dsa").Factory(context));
         Assert.Contains("local/single-process", error.Message, StringComparison.Ordinal);
         Assert.Contains("--tp-node-id/--tp-peers", error.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void DeepSeek41NativeExecutor_RequiresExistingNestedTransportBeforeSidecarOrWeights()
-    {
-        var context = new ModelCreateContext(
-            "/model-is-not-opened.gguf", BackendType.GgmlCuda, probe: null,
-            tpDegree: 2, tpGroup: new StubTpGroup());
-
-        var error = Assert.Throws<NotSupportedException>(() => Arch("deepseek41").ApplyNativeTunables(context));
-        Assert.Contains("nested group", error.Message, StringComparison.Ordinal);
-        Assert.Contains("cross-node AllReduce", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]

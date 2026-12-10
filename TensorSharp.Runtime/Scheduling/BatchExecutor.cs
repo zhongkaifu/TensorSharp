@@ -40,6 +40,18 @@ namespace TensorSharp.Runtime.Scheduling
         private readonly int _blockSize;
         private readonly ILogger _logger;
 
+        /// <summary>Whether a slot refusal's reason (which device is short, by how much) was logged at Information yet: the first
+        /// is, the rest at Debug (a waiting request is refused again every step until a slot frees).</summary>
+        private int _slotRefusalReported;
+
+        private void LogSlotUnavailable(string requestId, SequenceSlotUnavailableException ex)
+        {
+            if (System.Threading.Interlocked.Exchange(ref _slotRefusalReported, 1) == 0)
+                _logger.LogInformation("No sequence slot for {EngineRequestId} yet (later refusals at Debug): {Reason}", requestId, ex.Message);
+            else
+                _logger.LogDebug("No sequence slot for {EngineRequestId} yet: {Reason}", requestId, ex.Message);
+        }
+
         // Currently-owning sequence (whose K/V state is in the model's tensors).
         private SequenceState? _currentOwner;
         // Number of tokens the model currently holds for the current owner.
@@ -1674,7 +1686,7 @@ namespace TensorSharp.Runtime.Scheduling
                     // is held, so it waits for a running request to finish rather than failing: this is
                     // what four concurrent chats on GLM-5.3-Flash, whose context the loader sizes to fill
                     // the devices, used to return as "sequence-slot allocation failed".
-                    _logger.LogDebug("No sequence slot for {EngineRequestId} yet: {Reason}", seq.RequestId, ex.Message);
+                    LogSlotUnavailable(seq.RequestId, ex);
                     results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
                 }
                 catch (Exception ex)
@@ -1811,7 +1823,7 @@ namespace TensorSharp.Runtime.Scheduling
                 catch (SequenceSlotUnavailableException ex) when (seq.NumComputedTokens == prevComputed
                                                                    && !fused.HasFusedSequenceCache(seq.RequestId))
                 {
-                    _logger.LogDebug("No sequence slot for {EngineRequestId} yet: {Reason}", seq.RequestId, ex.Message);
+                    LogSlotUnavailable(seq.RequestId, ex);
                     results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
                 }
                 catch (Exception ex)
@@ -2169,7 +2181,7 @@ namespace TensorSharp.Runtime.Scheduling
                 {
                     // The device holds no slot for a NEW request beside the running ones: nothing of it ran or is held, so
                     // it waits for one of them to finish instead of failing.
-                    _logger.LogDebug("No unified slot for {EngineRequestId} yet: {Reason}", seq.RequestId, ex.Message);
+                    LogSlotUnavailable(seq.RequestId, ex);
                     results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
                 }
                 catch (Exception ex)

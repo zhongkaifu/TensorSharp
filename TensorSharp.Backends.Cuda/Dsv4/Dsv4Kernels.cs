@@ -18,31 +18,21 @@ namespace TensorSharp.Cuda
     internal sealed unsafe class Dsv4Kernels : IDisposable
     {
         private const int BlockSize = 256;
-        private const int HC = 4; // hyper-connection streams (Dsv4CudaEngine.HC)
+        private const int HC = 4; // hyper-connection streams (DeepSeek V4.1's hc)
 
         private readonly CudaModule module;
 
         private readonly IntPtr embed;
         private readonly IntPtr hcRms;
         private readonly IntPtr hcGatesComb;
+        private readonly IntPtr graphQuantRound, graphQuantRoundWarp, graphPoolMax1d;
         private readonly IntPtr hcCollapse;
         private readonly IntPtr hcPost;
-        private readonly IntPtr hcHead;
-        private readonly IntPtr attnPrep;
-        private readonly IntPtr apeAdd;
-        private readonly IntPtr compress;
-        private readonly IntPtr persist;
-        private readonly IntPtr idxPrep;
-        private readonly IntPtr idxScores;
         private readonly IntPtr topk;
         private readonly IntPtr attention;
-        private readonly IntPtr attnFinish;
-        private readonly IntPtr regroup;
         private readonly IntPtr moeSelect;
         // The keyed warp select (same picks and weights; IntPtr.Zero on a module without it).
         private readonly IntPtr moeSelectKeys;
-        // TS_DSV4_SELECT_KEYS=0: routers of up to 512 experts keep the float-argmax warp select.
-        private static readonly bool _selectKeysEnv = Environment.GetEnvironmentVariable("TS_DSV4_SELECT_KEYS") != "0";
         private readonly IntPtr moeCount;
         private readonly IntPtr moeScan;
         private readonly IntPtr moeScatter;
@@ -51,26 +41,22 @@ namespace TensorSharp.Cuda
         private readonly IntPtr moeGateUpStaged;
         private readonly IntPtr moeDownStaged;
         private readonly IntPtr moeMma;
-        private readonly IntPtr q2i8QuantAct, q2i8GateUp, q2i8Down, moeRowMap;
+        private readonly IntPtr q2i8QuantAct, q2i8GateUp, q2i8Down;
         private readonly IntPtr moeGateUpDecode;
         private readonly IntPtr moeDownDecode;
         private readonly IntPtr moeGateUpDecodeQ80V, moeDownDecodeQ80V, moeGateUpDecodeQ80VPair;
         private readonly IntPtr moeGateUpDecodeQ80V8Pair, moeDownDecodeQ80V8;
         private readonly IntPtr denseQ81Rows;
         private readonly IntPtr moeScatterAdd;
-        private readonly IntPtr moeStagePlan, moeStageCopy, moeUnstage, doorbellPublish, doorbellWaitAdd;
+        private readonly IntPtr moeStagePlan, moeStageCopy, moeUnstage;
         // Staging that keeps earlier calls' experts (optional: a module before it re-stages per call).
         private readonly IntPtr moeStageCopyFrom;
-        private readonly IntPtr doorbellPublishSkip, doorbellWaitAddSkip, moeDownDecodeShort;
+        private readonly IntPtr moeDownDecodeShort;
         // Gate/up decode with sixteen lanes a row (optional).
         private readonly IntPtr moeGateUpDecodeHalf;
         // TS_MOE_GATEUP_HALF=0: a warp a gate/up row again (the sums' order differs).
         private static readonly bool _moeGateUpHalf = Environment.GetEnvironmentVariable("TS_MOE_GATEUP_HALF") != "0";
-        // The doorbell with the route-tail skip (optional).
-        private readonly IntPtr doorbellPublishTail;
-        // The doorbell that plans the GPU's share of a decode step's missed experts and leaves it out (optional).
-        private readonly IntPtr doorbellPublishHybrid;
-        private readonly IntPtr denseBf16Rows, denseQ81RowsSplitK, denseBf16RowsSplitK;
+        private readonly IntPtr denseQ81RowsSplitK;
         // The same products for 2..16 rows in one block, the weights read once (optional: a module before it launches a
         // block per row).
         private readonly IntPtr denseQ81RowsMulti;
@@ -143,21 +129,6 @@ namespace TensorSharp.Cuda
             return _ampere == 1;
         }
         private readonly IntPtr hcMean, hcMixPartials, hcPreFinish;
-        private readonly IntPtr dsparkPrep;
-        private readonly IntPtr dsparkGather;
-        private readonly IntPtr dsparkArgmax;
-        private readonly IntPtr dsparkConf;
-
-        // V4.1
-        private readonly IntPtr v41AttnPrep;
-        private readonly IntPtr v41Compress;
-        private readonly IntPtr v41Commit;
-        private readonly IntPtr v41Persist;
-        private readonly IntPtr v41IdxPrep;
-        private readonly IntPtr v41IdxScores;
-        private readonly IntPtr v41Candidate;
-        private readonly IntPtr v41EngramGate;
-        private readonly IntPtr v41EngramGather;
         private readonly IntPtr[] gemv;
         private readonly IntPtr[] gemvWarp;
         // The warp GEMV over BF16 weights (null on a module without it).
@@ -168,8 +139,6 @@ namespace TensorSharp.Cuda
         // ("8_x4_rs": up to 8 rows over 4 outputs a block, rows reduced by one reduce-scatter); empty on a module without
         // them.
         private readonly Dictionary<string, IntPtr> gemvBf16Outs = new();
-        // TS_DSV4_GEMV_BLOCK=0: wide outputs keep a warp each (the sums' order differs).
-        private static readonly bool _gemvBlockEnv = Environment.GetEnvironmentVariable("TS_DSV4_GEMV_BLOCK") != "0";
 
         /// <summary>Threads of the block-per-output GEMV (the kernel's TS_DSV4_GEMV_BLOCK_T).</summary>
         private const int GemvBlockThreads = 256;
@@ -200,15 +169,6 @@ namespace TensorSharp.Cuda
             CudaDriverApi.cuDeviceGetAttribute(out int ccMajor, 75 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR */, device);
             HasMoeMma = CudaKernels.ArchGuardedKernelsUsable(module.CompiledArchOf("ts_dsv4_moe_mma_f32"), ccMajor);
             embed = module.GetFunction("ts_dsv4_embed_f32");
-            v41AttnPrep = module.GetFunction("ts_dsv41_attn_prep_f32");
-            v41Compress = module.GetFunction("ts_dsv41_compress_f32");
-            v41Commit = module.GetFunction("ts_dsv41_commit_f32");
-            v41Persist = module.GetFunction("ts_dsv41_persist_f32");
-            v41IdxPrep = module.GetFunction("ts_dsv41_idx_prep_f32");
-            v41IdxScores = module.GetFunction("ts_dsv41_idx_scores_f32");
-            v41Candidate = module.GetFunction("ts_dsv41_candidate_f32");
-            v41EngramGate = module.GetFunction("ts_dsv41_engram_gate_f32");
-            v41EngramGather = module.GetFunction("ts_dsv41_engram_gather_f32");
             gemv = new[]
             {
                 module.GetFunction("ts_dsv4_gemv_1_f32"), module.GetFunction("ts_dsv4_gemv_4_f32"),
@@ -256,19 +216,29 @@ namespace TensorSharp.Cuda
             gemvCombine = module.GetFunction("ts_dsv4_gemv_combine_f32");
             hcRms = module.GetFunction("ts_dsv4_hc_rms_f32");
             hcGatesComb = module.GetFunction("ts_dsv4_hc_gates_comb_f32");
+            // The graph executor's QuantRound and PoolMax1d (absent from a PTX older than them: those ops then run on the host).
+            try
+            {
+                graphQuantRound = module.GetFunction("ts_graph_quant_round_f32");
+                graphPoolMax1d = module.GetFunction("ts_graph_pool_max1d_f32");
+            }
+            catch (CudaException ex) when (ex.ErrorCode == 500)
+            {
+                graphQuantRound = graphPoolMax1d = IntPtr.Zero;
+            }
+            // A lane a value (the same bits; absent from an older PTX: the thread a group runs).
+            try
+            {
+                graphQuantRoundWarp = module.GetFunction("ts_graph_quant_round_warp_f32");
+            }
+            catch (CudaException ex) when (ex.ErrorCode == 500)
+            {
+                graphQuantRoundWarp = IntPtr.Zero;
+            }
             hcCollapse = module.GetFunction("ts_dsv4_hc_collapse_f32");
             hcPost = module.GetFunction("ts_dsv4_hc_post_f32");
-            hcHead = module.GetFunction("ts_dsv4_hc_head_f32");
-            attnPrep = module.GetFunction("ts_dsv4_attn_prep_f32");
-            apeAdd = module.GetFunction("ts_dsv4_ape_add_f32");
-            compress = module.GetFunction("ts_dsv4_compress_f32");
-            persist = module.GetFunction("ts_dsv4_persist_f32");
-            idxPrep = module.GetFunction("ts_dsv4_idx_prep_f32");
-            idxScores = module.GetFunction("ts_dsv4_idx_scores_f32");
             topk = module.GetFunction("ts_dsv4_topk_f32");
             attention = module.GetFunction("ts_dsv4_attention_f32");
-            attnFinish = module.GetFunction("ts_dsv4_attn_finish_f32");
-            regroup = module.GetFunction("ts_dsv4_regroup_f32");
             moeSelect = module.GetFunction("ts_dsv4_moe_select_f32");
             try { moeSelectKeys = module.GetFunction("ts_dsv4_moe_select_keys_f32"); }
             catch (CudaException ex) when (ex.ErrorCode == 500) { moeSelectKeys = IntPtr.Zero; }
@@ -288,9 +258,6 @@ namespace TensorSharp.Cuda
                 q2i8GateUp = module.GetFunction("ts_dsv4_moe_q2i8_gateup_f32");
                 q2i8Down = module.GetFunction("ts_dsv4_moe_q2i8_down_f32");
                 HasMoeQ2I8 = CudaKernels.ArchGuardedKernelsUsable(module.CompiledArchOf("ts_dsv4_moe_q2i8_gateup_f32"), ccMajor);
-                // The down kernel's act-row map came with this kernel: a module without it ignores the map.
-                try { moeRowMap = module.GetFunction("ts_dsv4_moe_row_map_i32"); }
-                catch (CudaException ex) when (ex.ErrorCode == 500) { moeRowMap = IntPtr.Zero; }
             }
             catch (CudaException ex) when (ex.ErrorCode == 500) { }
             moeGateUpDecode = module.GetFunction("ts_dsv4_moe_gateup_decode_f32");
@@ -318,19 +285,15 @@ namespace TensorSharp.Cuda
             hcMean = module.GetFunction("ts_dsv4_hc_mean_f32");
             hcMixPartials = module.GetFunction("ts_dsv4_hc_mix_partials_f32");
             hcPreFinish = module.GetFunction("ts_dsv4_hc_pre_finish_f32");
-            dsparkPrep = module.GetFunction("ts_dsv4_dspark_prep_f32");
-            dsparkGather = module.GetFunction("ts_dsv4_dspark_gather_f32");
-            dsparkArgmax = module.GetFunction("ts_dsv4_dspark_argmax_f32");
-            dsparkConf = module.GetFunction("ts_dsv4_dspark_conf_f32");
             // A module built from source older than the Q5_1 expert decoder lacks the marker.
             try { module.GetFunction("ts_dsv4_caps_q5_1_experts"); DecodesQ5_1Experts = true; }
             catch (CudaException ex) when (ex.ErrorCode == 500) { } // CUDA_ERROR_NOT_FOUND
             // Likewise for the IQ1_S / IQ2_S decoders and IQ2_XXS's grouped one.
             try { module.GetFunction("ts_dsv4_caps_lowbit_iq_experts"); DecodesLowBitIqExperts = true; }
             catch (CudaException ex) when (ex.ErrorCode == 500) { }
-            // Expert residency's per-expert tables and staging kernels, and the host experts' doorbell: a module
-            // older than them (the committed baseline before its refresh) runs every model that fits as before,
-            // and the engines refuse residency on it rather than run kernels that ignore the tables.
+            // Expert residency's per-expert tables and staging kernels: a module older than them (the committed
+            // baseline before its refresh) runs every model that fits as before, and the engines refuse residency
+            // on it rather than run kernels that ignore the tables.
             try
             {
                 moeStagePlan = module.GetFunction("ts_dsv4_moe_stage_plan");
@@ -343,29 +306,8 @@ namespace TensorSharp.Cuda
             catch (CudaException ex) when (ex.ErrorCode == 500) { }
             try
             {
-                doorbellPublish = module.GetFunction("ts_moe_doorbell_publish");
-                doorbellWaitAdd = module.GetFunction("ts_moe_doorbell_wait_add");
-                HasHostExperts = true;
-                try
-                {
-                    doorbellPublishSkip = module.GetFunction("ts_moe_doorbell_publish_skip");
-                    doorbellWaitAddSkip = module.GetFunction("ts_moe_doorbell_wait_add_skip");
-                    try { doorbellPublishTail = module.GetFunction("ts_moe_doorbell_publish_tail"); }
-                    catch (CudaException ex) when (ex.ErrorCode == 500) { doorbellPublishTail = IntPtr.Zero; }
-                    try { doorbellPublishHybrid = module.GetFunction("ts_moe_doorbell_publish_hybrid"); }
-                    catch (CudaException ex) when (ex.ErrorCode == 500) { doorbellPublishHybrid = IntPtr.Zero; }
-                }
-                catch (CudaException ex) when (ex.ErrorCode == 500)
-                {
-                    doorbellPublishSkip = doorbellWaitAddSkip = IntPtr.Zero;
-                }
-            }
-            catch (CudaException ex) when (ex.ErrorCode == 500) { }
-            try
-            {
                 module.GetFunction("ts_dsv4_caps_legacy_quants");
                 DecodesLegacyQuants = true;
-                denseBf16Rows = module.GetFunction("ts_dense_bf16_rows_f32");
                 denseQ81RowsSplitK = module.GetFunction("ts_dsv4_dense_q81_rows_splitk_f32");
                 try { denseQ81RowsMulti = module.GetFunction("ts_dsv4_dense_q81_rows_multi_f32"); }
                 catch (CudaException ex) when (ex.ErrorCode == 500) { denseQ81RowsMulti = IntPtr.Zero; }
@@ -414,7 +356,6 @@ namespace TensorSharp.Cuda
                     }
                 }
                 catch (CudaException ex) when (ex.ErrorCode == 500) { _hasDenseFast = false; }
-                denseBf16RowsSplitK = module.GetFunction("ts_dense_bf16_rows_splitk_f32");
             }
             catch (CudaException ex) when (ex.ErrorCode == 500) { }
         }
@@ -433,8 +374,8 @@ namespace TensorSharp.Cuda
         /// <see cref="CudaMoe.GroupedSupportsType"/> keeps IQ2_XXS on the warp-per-row kernels.</summary>
         public bool DecodesLowBitIqExperts { get; }
 
-        /// <summary>Whether the loaded module's warp-per-row decoders read Q2_0, Q4_0 and Q5_0 and it has the BF16
-        /// dense kernel (ISTA-DASLab's Qwen3.8-Flash-Next Q2_0 pack); an older module answers NaN for them.</summary>
+        /// <summary>Whether the loaded module's warp-per-row decoders read Q2_0, Q4_0 and Q5_0 (ISTA-DASLab's
+        /// Qwen3.8-Flash-Next Q2_0 pack); an older module answers NaN for them.</summary>
         public bool DecodesLegacyQuants { get; }
 
         /// <summary>Whether the module's expert kernels read per-expert address tables and it has the staging
@@ -443,9 +384,6 @@ namespace TensorSharp.Cuda
 
         /// <summary>Whether staging can keep what earlier calls staged (<see cref="MoeStageCopyNew"/>).</summary>
         public bool HasStageKeep => moeStageCopyFrom != IntPtr.Zero;
-
-        /// <summary>Whether the module has the host experts' doorbell kernels.</summary>
-        public bool HasHostExperts { get; }
 
         public static Dsv4Kernels Create()
         {
@@ -476,14 +414,6 @@ namespace TensorSharp.Cuda
                 : CudaDriverApi.cuLaunchKernel(fn, gx, gy, gz, (uint)block, 1, 1, sharedBytes, stream, (IntPtr)args, IntPtr.Zero)).ThrowOnError();
         }
 
-        /// <summary>Launch with a two-dimensional block, for the kernels that put
-        /// one warp on the contracted dimension and independent rows on y.</summary>
-        private static void Launch2D(IntPtr fn, uint gx, uint gy, int bx, int by, uint sharedBytes, IntPtr stream, void** args)
-        {
-            (s_pdl ? CudaPdl.Launch(fn, gx, gy, 1, (uint)bx, (uint)by, 1, sharedBytes, stream, args)
-                : CudaDriverApi.cuLaunchKernel(fn, gx, gy, 1, (uint)bx, (uint)by, 1, sharedBytes, stream, (IntPtr)args, IntPtr.Zero)).ThrowOnError();
-        }
-
         private static uint CeilDiv(long n, int d) => (uint)Math.Max(1, (n + d - 1) / d);
 
         /// <summary>The instantiation (row bound 1, 4, 8 or 16) a small-batch kernel runs <paramref name="rows"/> rows with.</summary>
@@ -491,7 +421,7 @@ namespace TensorSharp.Cuda
 
         /// <summary>Device pointer behind an engine scratch tensor (null =>
         /// nullptr, which several kernels accept as "argument absent").</summary>
-        private static IntPtr P(Tensor t) => Dsv4CudaEngine.Ptr(t);
+        private static IntPtr P(Tensor t) => CudaStorage.DevicePtrOf(t);
 
         public void Embed(IntPtr w, Tensor tokens, Tensor xs, int wtype, long rowBytes, int nt, int e, IntPtr stream)
         {
@@ -516,6 +446,33 @@ namespace TensorSharp.Cuda
             int a7 = nt, a8 = iters; float a9 = eps;
             void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9 };
             Launch(hcGatesComb, CeilDiv(nt, 128), 1, 1, 128, 0, stream, args);
+        }
+
+        /// <summary>The module has the graph executor's QuantRound and PoolMax1d kernels.</summary>
+        public bool HasGraphDeepSeekOps => graphQuantRound != IntPtr.Zero && graphPoolMax1d != IntPtr.Zero;
+
+        /// <summary>GraphOp.QuantRound: <paramref name="groups"/> contiguous blocks of 32 (16 in mode 2) F32 values, rounded as the
+        /// V4.1 cache is (dsv41_quant.h, bit for bit) into <paramref name="y"/>.</summary>
+        public void QuantRound(Tensor x, Tensor y, long groups, int mode, IntPtr stream)
+        {
+            IntPtr a0 = P(x), a1 = P(y);
+            long a2 = groups; int a3 = mode;
+            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3 };
+            if (graphQuantRoundWarp != IntPtr.Zero)
+                Launch(graphQuantRoundWarp, CeilDiv(groups * (mode == 2 ? 16 : 32), 128), 1, 1, 128, 0, stream, args);
+            else
+                Launch(graphQuantRound, CeilDiv(groups, 128), 1, 1, 128, 0, stream, args);
+        }
+
+        /// <summary>GraphOp.PoolMax1d: x [rows, width] -> y [rows, ceil(width / blockLen)], the block holding column pins[row] +inf
+        /// (<paramref name="pins"/> I32 [rows] or zero).</summary>
+        public void PoolMax1d(Tensor x, IntPtr pins, Tensor y, long rows, int width, int blockLen, IntPtr stream)
+        {
+            int blocks = (width + blockLen - 1) / blockLen;
+            IntPtr a0 = P(x), a1 = pins, a2 = P(y);
+            long a3 = rows; int a4 = width, a5 = blocks, a6 = blockLen;
+            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6 };
+            Launch(graphPoolMax1d, CeilDiv(rows * blocks, BlockSize), 1, 1, BlockSize, 0, stream, args);
         }
 
         public void HcCollapse(Tensor xs, Tensor pre, Tensor cur, int nt, int e, IntPtr stream)
@@ -567,70 +524,6 @@ namespace TensorSharp.Cuda
             Launch(hcPost, CeilDiv(4L * e, BlockSize), (uint)nt, 1, BlockSize, 0, stream, args);
         }
 
-        public void HcHead(Tensor x, IntPtr fn, IntPtr scale, IntPtr baseW, Tensor cur, int e, int scaleCount, int baseCount, float eps, IntPtr stream, int rows = 1)
-        {
-            IntPtr a0 = P(x), a1 = fn, a2 = scale, a3 = baseW, a4 = P(cur);
-            int a5 = e, a6 = scaleCount, a7 = baseCount; float a8 = eps;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8 };
-            Launch(hcHead, (uint)Math.Max(rows, 1), 1, 1, BlockSize, 0, stream, args);
-        }
-
-        public void AttnPrep(Tensor q, Tensor kvRaw, IntPtr kvNormW, IntPtr ropeTab, IntPtr ring,
-            int p0, int ringRows, int nh, int hd, int nRot, float eps, int nt, IntPtr stream)
-        {
-            IntPtr a0 = P(q), a1 = P(kvRaw), a2 = kvNormW, a3 = ropeTab, a4 = ring;
-            int a5 = p0, a6 = ringRows, a7 = nh, a8 = hd, a9 = nRot; float a10 = eps;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10 };
-            Launch(attnPrep, (uint)(nh + 1), (uint)nt, 1, BlockSize, 0, stream, args);
-        }
-
-        public void ApeAdd(Tensor stScore, IntPtr ape, int p0, int ratio, int nt, int cw, IntPtr stream)
-        {
-            IntPtr a0 = P(stScore), a1 = ape;
-            int a2 = p0, a3 = ratio, a4 = nt, a5 = cw;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5 };
-            Launch(apeAdd, CeilDiv(cw, BlockSize), (uint)nt, 1, BlockSize, 0, stream, args);
-        }
-
-        public void Compress(Tensor stKv, Tensor stScore, IntPtr histKv, IntPtr histScore, IntPtr normW, IntPtr ropeTab, IntPtr cache,
-            long firstBoundary, int nBlocks, int p0, int ratio, int coff, int head, int stateSize, int nRot, float eps, IntPtr stream)
-        {
-            IntPtr a0 = P(stKv), a1 = P(stScore), a2 = histKv, a3 = histScore, a4 = normW, a5 = ropeTab, a6 = cache;
-            long a7 = firstBoundary;
-            int a8 = nBlocks, a9 = p0, a10 = ratio, a11 = coff, a12 = head, a13 = stateSize, a14 = nRot;
-            float a15 = eps;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15 };
-            Launch(compress, (uint)nBlocks, 1, 1, BlockSize, 0, stream, args);
-        }
-
-        public void Persist(Tensor stKv, Tensor stScore, IntPtr histKv, IntPtr histScore,
-            int p0, int nt, int stateSize, int cw, IntPtr stream)
-        {
-            IntPtr a0 = P(stKv), a1 = P(stScore), a2 = histKv, a3 = histScore;
-            int a4 = p0, a5 = nt, a6 = stateSize, a7 = cw;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7 };
-            long np = Math.Min(nt, stateSize);
-            Launch(persist, CeilDiv(np * cw, BlockSize), 1, 1, BlockSize, 0, stream, args);
-        }
-
-        public void IdxPrep(Tensor iq, Tensor iw, IntPtr ropeTab, int p0, int ih, int id, int nRot, float iwScale, int nt, IntPtr stream)
-        {
-            IntPtr a0 = P(iq), a1 = P(iw), a2 = ropeTab;
-            int a3 = p0, a4 = ih, a5 = id, a6 = nRot; float a7 = iwScale;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7 };
-            Launch(idxPrep, (uint)ih, (uint)nt, 1, 128, 0, stream, args);
-        }
-
-        public void IdxScores(Tensor iq, Tensor iw, IntPtr lidK, Tensor scores,
-            int p0, int ratio, int ih, int id, int nt, int scoreStride, int rowsMax, IntPtr stream)
-        {
-            IntPtr a0 = P(iq), a1 = P(iw), a2 = lidK, a3 = P(scores);
-            int a4 = p0, a5 = ratio, a6 = ih, a7 = id, a8 = nt, a9 = scoreStride;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9 };
-            uint shared = (uint)((ih * id + ih) * sizeof(float));
-            Launch(idxScores, CeilDiv(rowsMax, 8), (uint)nt, 1, BlockSize, shared, stream, args);
-        }
-
         /// <param name="positions">Device array of each row's position (a captured decode step), or
         /// zero for rows at p0, p0 + 1, ...</param>
         public void TopK(Tensor scores, Tensor topkIdx, Tensor topkCnt, int p0, int ratio, int k, int scoreStride, int nt, IntPtr stream,
@@ -655,27 +548,6 @@ namespace TensorSharp.Cuda
             Launch(attention, (uint)nh, (uint)nt, 1, BlockSize, 0, stream, args);
         }
 
-        /// <param name="positions">Device array of each row's position (a batched
-        /// decode step, one row per sequence), or zero for rows at p0, p0 + 1, ...</param>
-        public void AttnFinish(Tensor attnO, IntPtr ropeTab, Tensor dst, int p0, int nh, int hd, int nRot, int headsPerGroup, int nt,
-            IntPtr stream, IntPtr positions = default)
-        {
-            IntPtr a0 = P(attnO), a1 = ropeTab, a2 = P(dst), a9 = positions;
-            int a3 = p0, a4 = nh, a5 = hd, a6 = nRot, a7 = headsPerGroup, a8 = nt;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9 };
-            Launch(attnFinish, (uint)nh, (uint)nt, 1, BlockSize, 0, stream, args);
-        }
-
-        public void Regroup(Tensor oGtmp, Tensor oG, int g, int nt, int r, IntPtr stream)
-        {
-            IntPtr a0 = P(oGtmp), a1 = P(oG);
-            int a2 = g, a3 = nt, a4 = r;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4 };
-            Launch(regroup, CeilDiv((long)g * nt * r, BlockSize), 1, 1, BlockSize, 0, stream, args);
-        }
-
-        // ---- DSpark drafter ----
-
         /// <summary>Mean over the hyper-connection streams of every row, written
         /// into column block <paramref name="dstOff"/> of a [nt, dstStride] buffer
         /// (the drafter's concatenated target-layer features).</summary>
@@ -687,52 +559,6 @@ namespace TensorSharp.Cuda
             Launch(hcMean, CeilDiv((long)nt * e, BlockSize), 1, 1, BlockSize, 0, stream, args);
         }
 
-        /// <summary>Drafter RMS-norm + RoPE with the rope position
-        /// (<paramref name="pos0"/>) and the destination slot
-        /// (<paramref name="slot0"/> mod <paramref name="slotMod"/>) decoupled.
-        /// <paramref name="kvOnly"/> skips the query heads (catch-up pass).</summary>
-        public void DsparkPrep(Tensor q, Tensor kvRaw, IntPtr kvNormW, IntPtr ropeTab, IntPtr kvOut,
-            int pos0, int slot0, int slotMod, int nh, int hd, int nRot, float eps, int nt, bool kvOnly, IntPtr stream)
-        {
-            IntPtr a0 = P(q), a1 = P(kvRaw), a2 = kvNormW, a3 = ropeTab, a4 = kvOut;
-            int a5 = pos0, a6 = slot0, a7 = slotMod, a8 = nh, a9 = hd, a10 = nRot;
-            float a11 = eps;
-            int a12 = kvOnly ? 1 : 0;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12 };
-            Launch(dsparkPrep, kvOnly ? 1u : (uint)(nh + 1), (uint)nt, 1, BlockSize, 0, stream, args);
-        }
-
-        /// <summary>Copy the Markov embedding row of the previous token
-        /// (<paramref name="tokSlot"/> &lt; 0 selects <paramref name="anchorTok"/>).</summary>
-        public void DsparkGather(IntPtr w1, Tensor toks, int tokSlot, int anchorTok, Tensor dst, int rank, IntPtr stream)
-        {
-            IntPtr a0 = w1, a1 = P(toks);
-            int a2 = tokSlot, a3 = anchorTok;
-            IntPtr a4 = P(dst);
-            int a5 = rank;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5 };
-            Launch(dsparkGather, 1, 1, 1, BlockSize, 0, stream, args);
-        }
-
-        /// <summary>toks[slot] = argmax(logits + bias) over the vocabulary.</summary>
-        public void DsparkArgmax(Tensor logits, Tensor bias, Tensor toks, int slot, int vocab, IntPtr stream)
-        {
-            IntPtr a0 = P(logits), a1 = P(bias), a2 = P(toks);
-            int a3 = slot, a4 = vocab;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4 };
-            Launch(dsparkArgmax, 1, 1, 1, BlockSize, 0, stream, args);
-        }
-
-        /// <summary>Per-block-position acceptance probability from the
-        /// confidence head.</summary>
-        public void DsparkConf(Tensor x, Tensor w1Rows, IntPtr proj, Tensor conf, int e, int rank, int nt, IntPtr stream)
-        {
-            IntPtr a0 = P(x), a1 = P(w1Rows), a2 = proj, a3 = P(conf);
-            int a4 = e, a5 = rank;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5 };
-            Launch(dsparkConf, (uint)nt, 1, 1, BlockSize, 0, stream, args);
-        }
-
         /// <summary>Router score functions of <see cref="MoeSelect"/>.</summary>
         public const int RouterSqrtSoftplus = 0, RouterSigmoid = 1, RouterSoftmax = 2;
 
@@ -740,14 +566,14 @@ namespace TensorSharp.Cuda
         /// ranks score + bias, the weights are the unbiased scores (normalized when
         /// <paramref name="norm"/> is set) times <paramref name="wScale"/>. Hash layers take the
         /// selection from <paramref name="tid2eid"/> instead.</summary>
-        /// <param name="keys">Tests only: true takes the keyed warp select where it applies, false the float-argmax one;
-        /// null takes TS_DSV4_SELECT_KEYS.</param>
+        /// <param name="keys">Tests only: false takes the float-argmax warp select; null or true the keyed one where it
+        /// applies.</param>
         public void MoeSelect(Tensor logits, IntPtr bias, IntPtr tid2eid, Tensor tokens, Tensor sel, Tensor wOut,
             int nExpert, int nUsed, int norm, float wScale, int nt, IntPtr stream, int gating = RouterSqrtSoftplus, bool? keys = null)
         {
             if (gating == RouterSoftmax && nExpert > 512)
                 throw new NotSupportedException($"softmax routing over {nExpert} experts (the kernel's warp path takes up to 512)");
-            if ((keys ?? _selectKeysEnv) && moeSelectKeys != IntPtr.Zero && tid2eid == IntPtr.Zero && nExpert <= 512 && nUsed <= 32)
+            if ((keys ?? true) && moeSelectKeys != IntPtr.Zero && tid2eid == IntPtr.Zero && nExpert <= 512 && nUsed <= 32)
             {
                 IntPtr k0 = P(logits), k1 = bias, k2 = P(sel), k3 = P(wOut);
                 int k4 = nExpert, k5 = nUsed, k6 = norm; float k7 = wScale; int k8 = gating;
@@ -917,34 +743,16 @@ namespace TensorSharp.Cuda
         /// <summary>Q2_0 down projection of every member slot of every expert on int8 tensor cores, from
         /// <see cref="MoeQ2I8GateUp"/>'s <paramref name="hq"/> (slot order) into <paramref name="output"/> [slots][rows].</summary>
         public void MoeQ2I8Down(IntPtr downW, IntPtr hq, Tensor counts, Tensor offsets, Tensor output, int rows, int ff,
-            long rowBytes, int nExpert, IntPtr stream, IntPtr downTab = default, IntPtr actRow = default)
+            long rowBytes, int nExpert, IntPtr stream, IntPtr downTab = default)
         {
             if (!MoeQ2I8Supports(rows, ff))
                 throw new ArgumentException($"expert widths {rows} x {ff} are not multiples of 128");
-            if (actRow != IntPtr.Zero && !HasMoeRowMap)
-                throw new InvalidOperationException("the loaded module's int8 down kernel predates its act-row map");
             IntPtr a0 = downW, a1 = hq, a2 = P(counts), a3 = P(offsets), a4 = P(output);
             int a5 = rows, a6 = ff; long a7 = rowBytes;
-            IntPtr a8 = downTab, a9 = actRow;
+            // The kernel's actRow (H in another grouping's member order) is always null: H is in this grouping's order.
+            IntPtr a8 = downTab, a9 = IntPtr.Zero;
             void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9 };
             Launch(q2i8Down, CeilDiv(rows, 128), (uint)nExpert, 1, BlockSize, 0, stream, args);
-        }
-
-        /// <summary>Whether the module maps a ubatch's slots onto a group's int8 H rows (<see cref="MoeRowMap"/> and
-        /// <see cref="MoeQ2I8Down"/>'s actRow).</summary>
-        public bool HasMoeRowMap => HasMoeQ2I8 && moeRowMap != IntPtr.Zero;
-
-        /// <summary>For one ubatch of a group: actRow[rowOfSlot[s]] = groupRowOfSlot[baseSlot + s] over its
-        /// <paramref name="slots"/> slots, the group grouping's row holding each slot's H at the row the ubatch's own grouping
-        /// gives it.</summary>
-        public void MoeRowMap(Tensor rowOfSlot, Tensor groupRowOfSlot, int baseSlot, Tensor actRow, int slots, IntPtr stream)
-        {
-            if (slots <= 0)
-                return;
-            IntPtr a0 = P(rowOfSlot), a1 = P(groupRowOfSlot), a3 = P(actRow);
-            int a2 = baseSlot, a4 = slots;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4 };
-            Launch(moeRowMap, CeilDiv(slots, BlockSize), 1, 1, BlockSize, 0, stream, args);
         }
 
         /// <summary>Gate/up of every (token, selected expert) slot of <paramref name="nt"/> tokens,
@@ -1160,20 +968,6 @@ namespace TensorSharp.Cuda
         /// <summary>A split-K block: a warp per 32 decode units, at most 8 warps.</summary>
         private static int SplitKThreads(int units) => Math.Clamp((units + 31) / 32 * 32, 32, 256);
 
-        /// <summary>out[rows, outDim] = x[rows, inDim] x bf16(w)^T for up to 16 rows of F32 activations (inDim even);
-        /// capturable. Needs <see cref="DecodesLegacyQuants"/>.</summary>
-        public void DenseBf16Rows(IntPtr w, IntPtr x, IntPtr output, int outDim, int inDim, int rows, IntPtr stream)
-        {
-            IntPtr a0 = w, a1 = x, a2 = output; int a3 = outDim, a4 = inDim, a5 = rows;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5 };
-            if (outDim <= SplitKMaxOutDim && inDim >= SplitKMinInDim)
-            {
-                Launch(denseBf16RowsSplitK, (uint)outDim, 1, 1, SplitKThreads(inDim / 8), 0, stream, args);
-                return;
-            }
-            Launch(denseBf16Rows, CeilDiv((long)outDim * 32, BlockSize), 1, 1, BlockSize, 0, stream, args);
-        }
-
         /// <summary>out[rows, outDim] = act[rows, inDim] x w^T for an input already quantized to q8_1,
         /// one warp per output row. Reads only the buffers passed, so it can be captured.</summary>
         /// <param name="fastWidth">Tests only: the decode-once kernel's rows a pass (1..8) instead of the window's own width
@@ -1289,71 +1083,6 @@ namespace TensorSharp.Cuda
             Launch(moeUnstage, 1, 1, 1, BlockSize, 0, stream, args);
         }
 
-        // ---- host experts (Strata's doorbell): see the kernels' comment in tensorsharp_dsv4_kernels.cu ----
-
-        /// <summary>Publishes a layer's FFN input (when a selected expert has no slot) and its selection into the
-        /// host-mapped mailbox, then rings the doorbell.</summary>
-        /// <summary>Whether the module rings the doorbell only for layers with a host expert (an older one rings it for every
-        /// layer, and the GPU waits for the host's echo each time).</summary>
-        public bool HasDoorbellSkip => doorbellPublishSkip != IntPtr.Zero;
-
-        /// <param name="missDev">With <see cref="HasDoorbellSkip"/>: a device int that records whether the layer rang the
-        /// host; <see cref="MoeDoorbellWaitAdd"/> then reads it. Zero rings for every layer.</param>
-        /// <param name="counts">With <paramref name="missDev"/>: a device [layers, nExpert] table each selection is counted
-        /// into (adaptive residency), or zero.</param>
-        /// <summary>Whether <see cref="MoeDoorbellPublish"/> takes a route-tail rank (with a miss word).</summary>
-        public bool HasDoorbellTail => doorbellPublishTail != IntPtr.Zero;
-
-        /// <summary>Whether the module splits a decode step's missed experts between the GPU and the host.</summary>
-        public bool HasHybridMisses => doorbellPublishHybrid != IntPtr.Zero;
-
-        /// <summary><see cref="MoeDoorbellPublish"/> with the route-tail rule that first plans the GPU's share of the missed
-        /// experts into <paramref name="stage"/> - the first <see cref="CudaExpertStage.Capacity"/> distinct ones in slot
-        /// order, or with <paramref name="odd"/> the odd-numbered ones - and leaves them out of the host's: their table entries
-        /// point at the staging copies, which <see cref="MoeStageCopy"/> fills and <see cref="MoeUnstage"/> restores.</summary>
-        public void MoeDoorbellPublishHybrid(Tensor x, Tensor sel, Tensor selW, in CudaExpertStageLayer layerStage, int n, int slots,
-            int layer, CudaHostExpertMailbox box, IntPtr stream, IntPtr missDev, IntPtr counts, int nExpert, int nUsed, int tailRank,
-            CudaExpertStage stage, bool odd)
-        {
-            IntPtr a0 = P(x), a1 = P(sel), a2 = P(selW), a3 = layerStage.IsHost; int a4 = n, a5 = slots, a6 = layer;
-            IntPtr a7 = box.XDev, a8 = box.IdsDev, a9 = box.WDev, a10 = box.HeaderDev, a11 = box.SeqDev, a12 = missDev, a13 = counts;
-            int a14 = nExpert, a15 = nUsed, a16 = tailRank;
-            IntPtr a17 = stage.StageOf, a18 = stage.StageList, a19 = stage.StageCount;
-            IntPtr a20 = layerStage.TabGate, a21 = layerStage.TabUp, a22 = layerStage.TabDown, a23 = stage.Staging;
-            long a24 = stage.Stride, a25 = layerStage.OffUp, a26 = layerStage.OffDown; int a27 = stage.Capacity, a28 = odd ? 1 : 0;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15,
-                &a16, &a17, &a18, &a19, &a20, &a21, &a22, &a23, &a24, &a25, &a26, &a27, &a28 };
-            Launch(doorbellPublishHybrid, 1, 1, 1, 1024, 0, stream, args);
-        }
-
-        /// <param name="tailRank">With <see cref="HasDoorbellTail"/> and a miss word: host experts every row routes at this
-        /// rank or lower ring no doorbell (the route-tail skip); 0 rings for every host expert.</param>
-        public void MoeDoorbellPublish(Tensor x, Tensor sel, Tensor selW, IntPtr isHost, int n, int slots, int layer,
-            CudaHostExpertMailbox box, IntPtr stream, IntPtr missDev = default, IntPtr counts = default, int nExpert = 0,
-            int nUsed = 0, int tailRank = 0)
-        {
-            IntPtr a0 = P(x), a1 = P(sel), a2 = P(selW), a3 = isHost; int a4 = n, a5 = slots, a6 = layer;
-            IntPtr a7 = box.XDev, a8 = box.IdsDev, a9 = box.WDev, a10 = box.HeaderDev, a11 = box.SeqDev, a12 = missDev, a13 = counts;
-            int a14 = nExpert, a15 = nUsed, a16 = tailRank;
-            if (tailRank > 0 && nUsed > 0 && missDev != IntPtr.Zero && HasDoorbellTail)
-            {
-                void** tail = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15, &a16 };
-                Launch(doorbellPublishTail, 1, 1, 1, 1024, 0, stream, tail);
-                return;
-            }
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14 };
-            Launch(missDev != IntPtr.Zero ? doorbellPublishSkip : doorbellPublish, 1, 1, 1, 1024, 0, stream, args);
-        }
-
-        /// <summary>Waits for the host's answer to the last doorbell and adds its sum into <paramref name="dst"/>.</summary>
-        public void MoeDoorbellWaitAdd(CudaHostExpertMailbox box, Tensor dst, int n, IntPtr stream, IntPtr missDev = default)
-        {
-            IntPtr a0 = box.FlagDev, a1 = box.SeqDev, a2 = box.CountDev, a3 = box.OutDev, a4 = P(dst); int a5 = n; IntPtr a6 = missDev;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6 };
-            Launch(missDev != IntPtr.Zero ? doorbellWaitAddSkip : doorbellWaitAdd, Math.Min(16u, CeilDiv(n, BlockSize)), 1, 1, BlockSize, 0,
-                stream, args);
-        }
-
         public void MoeScatterAdd(Tensor downOut, Tensor rowOfSlot, Tensor wSel, Tensor shexp, Tensor ffnOut,
             int nt, int nUsed, int e, IntPtr stream)
         {
@@ -1361,93 +1090,6 @@ namespace TensorSharp.Cuda
             int a5 = nt, a6 = nUsed, a7 = e;
             void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7 };
             Launch(moeScatterAdd, CeilDiv(e, BlockSize), (uint)nt, 1, BlockSize, 0, stream, args);
-        }
-
-        // -------------------------------------------------------------------
-        // V4.1
-        // -------------------------------------------------------------------
-
-        /// <summary>Query RoPE (no per-head norm) and the shared K row: norm,
-        /// RoPE, trained FP8 quantization, F16 commit into the sliding ring.</summary>
-        public void V41AttnPrep(Tensor q, Tensor kvRaw, IntPtr kvNormW, IntPtr ropeTab, IntPtr ring,
-            int p0, int ringRows, int nh, int hd, int nRot, float eps, int nt, IntPtr stream)
-        {
-            IntPtr a0 = P(q), a1 = P(kvRaw), a2 = kvNormW, a3 = ropeTab, a4 = ring;
-            int a5 = p0, a6 = ringRows, a7 = nh, a8 = hd, a9 = nRot; float a10 = eps;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10 };
-            Launch(v41AttnPrep, (uint)(nh + 1), (uint)nt, 1, BlockSize, (uint)(hd * sizeof(float)), stream, args);
-        }
-
-        /// <summary>One normalized compressed latent per complete block. The state
-        /// ring holds <paramref name="stateSize"/> rows (see <see cref="V41Persist"/>).</summary>
-        public void V41Compress(Tensor stKv, Tensor stScore, IntPtr histKv, IntPtr histScore, IntPtr normW,
-            Tensor latent, long firstBoundary, int nBlocks, int p0, int ratio, int stateSize, int hd, float eps, IntPtr stream)
-        {
-            IntPtr a0 = P(stKv), a1 = P(stScore), a2 = histKv, a3 = histScore, a4 = normW, a5 = P(latent);
-            long a6 = firstBoundary;
-            int a7 = p0, a8 = ratio, a9 = hd, a11 = stateSize; float a10 = eps;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11 };
-            Launch(v41Compress, (uint)nBlocks, 1, 1, BlockSize, (uint)(hd * sizeof(float)), stream, args);
-        }
-
-        /// <summary>RoPE at the block-start position, quantize, commit F16.</summary>
-        public void V41Commit(Tensor rows, IntPtr ropeTab, IntPtr cache,
-            long firstBoundary, int nBlocks, int ratio, int dim, int nRot, int mode, IntPtr stream)
-        {
-            IntPtr a0 = P(rows), a1 = ropeTab, a2 = cache;
-            long a3 = firstBoundary;
-            int a4 = ratio, a5 = dim, a6 = nRot, a7 = mode;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7 };
-            Launch(v41Commit, (uint)nBlocks, 1, 1, BlockSize, (uint)(dim * sizeof(float)), stream, args);
-        }
-
-        /// <summary>Keeps the last <paramref name="stateSize"/> rows at pos % stateSize: the
-        /// compression ratio plus the drafter's block, so a rejected speculative tail never
-        /// overwrites a row an accepted position still needs.</summary>
-        public void V41Persist(Tensor stKv, Tensor stScore, IntPtr histKv, IntPtr histScore,
-            int p0, int nt, int stateSize, int hd, IntPtr stream)
-        {
-            IntPtr a0 = P(stKv), a1 = P(stScore), a2 = histKv, a3 = histScore;
-            int a4 = p0, a5 = nt, a6 = stateSize, a7 = hd;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7 };
-            Launch(v41Persist, CeilDiv(hd, BlockSize), (uint)Math.Min(nt, stateSize), 1, BlockSize, 0, stream, args);
-        }
-
-        public void V41IdxPrep(Tensor iq, Tensor iw, IntPtr ropeTab, int p0, int ih, int id, int nRot,
-            float iwScale, int nt, IntPtr stream)
-        {
-            IntPtr a0 = P(iq), a1 = P(iw), a2 = ropeTab;
-            int a3 = p0, a4 = ih, a5 = id, a6 = nRot; float a7 = iwScale;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7 };
-            Launch(v41IdxPrep, (uint)ih, (uint)nt, 1, BlockSize, (uint)(id * sizeof(float)), stream, args);
-        }
-
-        public void V41IdxScores(Tensor iq, Tensor iw, IntPtr lidK, IntPtr candidates, Tensor scores,
-            int p0, int ratio, int ih, int id, int rows, int maxVis, int nt, IntPtr stream)
-        {
-            IntPtr a0 = P(iq), a1 = P(iw), a2 = lidK, a3 = candidates, a4 = P(scores);
-            int a5 = p0, a6 = ratio, a7 = ih, a8 = id, a9 = rows, a10 = maxVis;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10 };
-            const int RowsPerBlock = 8;   // one warp per row
-            Launch2D(v41IdxScores, CeilDiv(maxVis, RowsPerBlock), (uint)nt, 32, RowsPerBlock, 0, stream, args);
-        }
-
-        public void V41Candidate(Tensor scores, IntPtr mask, int p0, int ratio, int rows,
-            int blockLen, int topk, int nt, IntPtr stream)
-        {
-            IntPtr a0 = P(scores), a1 = mask;
-            int a2 = p0, a3 = ratio, a4 = rows, a5 = blockLen, a6 = topk;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6 };
-            Launch(v41Candidate, (uint)nt, 1, 1, BlockSize, 0, stream, args);
-        }
-
-        public void V41EngramGate(Tensor xs, Tensor kv, IntPtr qw, IntPtr kw, int hc, int e, float eps,
-            int nt, IntPtr stream)
-        {
-            IntPtr a0 = P(xs), a1 = P(kv), a2 = qw, a3 = kw;
-            int a4 = e; float a5 = eps;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5 };
-            Launch(v41EngramGate, (uint)hc, (uint)nt, 1, BlockSize, 0, stream, args);
         }
 
         /// <summary>Rows at or under which <see cref="Gemv"/> beats a cuBLAS GEMM for this engine's small
@@ -1471,7 +1113,7 @@ namespace TensorSharp.Cuda
             IntPtr w0 = x, w1 = w, w2 = y;
             int w3 = inDim, w4 = outDim, w5 = rows;
             void** wargs = stackalloc void*[] { &w0, &w1, &w2, &w3, &w4, &w5 };
-            if (gemvBlockBf16 != null && _gemvBlockEnv)
+            if (gemvBlockBf16 != null)
             {
                 // Five rows or more: several outputs a block, the block-per-output kernel's bits (one activation read serves
                 // them all).
@@ -1517,7 +1159,7 @@ namespace TensorSharp.Cuda
                 int w3 = inDim, w4 = outDim, w5 = rows;
                 void** wargs = stackalloc void*[] { &w0, &w1, &w2, &w3, &w4, &w5 };
                 // A block per output (the sums' order as the BF16 form's, so the two give the same bits).
-                if (gemvBlock != null && _gemvBlockEnv)
+                if (gemvBlock != null)
                     Launch(gemvBlock[RowBoundIndex(rows)], (uint)outDim, 1, 1, GemvBlockThreads, 0, stream, wargs);
                 else
                     Launch(gemvWarp[RowBoundIndex(rows)], (uint)((outDim + 3) / 4), 1, 1, 128, 0, stream, wargs);
@@ -1537,16 +1179,6 @@ namespace TensorSharp.Cuda
                 void** cargs = stackalloc void*[] { &c0, &c1, &c2, &c3 };
                 Launch(gemvCombine, CeilDiv(count, BlockSize), 1, 1, BlockSize, 0, stream, cargs);
             }
-        }
-
-        /// <summary>Dequantize the selected rows of a device-resident Engram table, [nt, columns, headDim].</summary>
-        public void V41EngramGather(IntPtr table, int wtype, long rowBytes, Tensor rows, Tensor output,
-            int columns, int headDim, int nt, IntPtr stream)
-        {
-            IntPtr a0 = table, a3 = P(rows), a4 = P(output);
-            int a1 = wtype, a5 = headDim; long a2 = rowBytes;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5 };
-            Launch(v41EngramGather, (uint)((long)nt * columns), 1, 1, 128, 0, stream, args);
         }
 
         public void Dispose()

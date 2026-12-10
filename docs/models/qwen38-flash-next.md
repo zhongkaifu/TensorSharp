@@ -1353,7 +1353,7 @@ names are shared with the GGML backends' expert tiers). In a decode step or veri
 that every row of the window routes at 0-based rank 7 or lower, the 8th to 10th of Flash Next's 10, is neither
 computed by the CPU nor waited for. Its routes add nothing and the weights are not renormalized, so answers become
 approximate (Strata measures a KL of 0.003-0.006 and about 98% top-1 agreement on 2-3 bit packs). The doorbell kernel
-(`ts_moe_doorbell_publish_tail`) applies the rule to whether a layer rings the host at all, so a layer whose only misses
+(its route-tail form, since deleted) applies the rule to whether a layer rings the host at all, so a layer whose only misses
 are in the tail costs no round trip; the host server applies it to the slots of a layer that rings. It is off when
 every expert is resident, when 90% or more of the experts have slots, and for prompts, which stage every route.
 `TS_MOE_ROUTE_TAIL_SKIP=0` computes every route; the parity tests pin it there.
@@ -1508,7 +1508,7 @@ The new kernels (`TS_DENSE_FAST`, on) decode each unit once - the IQ4 table held
 warps an output row by shape. They cover Q8_0, Q2_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS and IQ4_NL, decode steps (one row)
 included, so a row's sums depend on the shape alone and a verify window's row is still its own decode step's bit for
 bit (`Dsv4DenseRowInvarianceTests` holds rows 2-16 to the one-row call and to the dequantized weights). The router GEMV
-takes a block of 256 threads per expert (`TS_DSV4_GEMV_BLOCK`), and the PLE and MTP group norms a block per group
+takes a block of 256 threads per expert (always on; its `TS_DSV4_GEMV_BLOCK` switch was removed in DeepSeek's stage S11), and the PLE and MTP group norms a block per group
 instead of one per row (same sums).
 
 4 rows, RTX 5090, cold weights (us): IQ4_XS 2560 -> 10240 33.4 -> 11.1; Q3_K 2560 -> 10240 32.8 -> 15.4; Q3_K
@@ -1859,7 +1859,7 @@ now leave their routed experts to the end of the layer (on by default):
 - After the last ubatch, one grouping plan and one gate/up run over the whole group, so each expert's gate and up
   weights are read once per layer and group.
 - Down stays per ubatch, so its per-slot outputs keep their size. Each ubatch's down reads its slots' H through the
-  group's plan (`ts_dsv4_moe_row_map_i32`, and the down kernel's act-row map). The combine and the scatter into the
+  group's plan (a row-map kernel, since deleted, and the down kernel's act-row map). The combine and the scatter into the
   streams follow.
 
 Every slot's products are ubatch order's, so a prompt answers the same bit for bit
@@ -1887,7 +1887,7 @@ A decode step's router is a 512 x 2560 BF16 GEMV, then the top-10 select over th
 and expert through three shuffles a step, and the winning lane then rescanned its 16 scores in order. In the captured
 decode profile the select took 5.8 us a layer, more than the GEMV before it (5.1 us at 4 rows).
 
-The keyed select (`ts_dsv4_moe_select_keys_f32`, `TS_DSV4_SELECT_KEYS`, on) turns each ranking score into one 64-bit
+The keyed select (`ts_dsv4_moe_select_keys_f32`, always on; its `TS_DSV4_SELECT_KEYS` switch was removed in DeepSeek's stage S11) turns each ranking score into one 64-bit
 key: the score's order-preserving bits above the expert's complement. The larger key is the higher score, then the lower
 expert, which is the argmax's order.
 
@@ -1909,7 +1909,7 @@ RTX 5090, a graph of 192 launches, 48 cold router matrices (us a call):
 | 1 | 2.78 | 4.83 | 3.11 |
 | 4 | 4.22 | 4.85 | 3.11 |
 
-Engine bench, ISTA `Q2_0`, MTP, one build (`TS_DSV4_SELECT_KEYS=0` for the argmax). Two passes per arm, alternating.
+Engine bench, ISTA `Q2_0`, MTP, one build (`TS_DSV4_SELECT_KEYS=0` for the argmax, a switch since removed). Two passes per arm, alternating.
 Every greedy output is identical across arms, and every check passes:
 
 | select | long generation | 4-row verify window | 1-row step | 4K / 16K verify window |

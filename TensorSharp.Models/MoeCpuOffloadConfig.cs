@@ -98,22 +98,24 @@ namespace TensorSharp.Models
         // A test's own policy for the models it constructs, invisible to tests running alongside
         // (AllLayersForCurrentFlowInTests).
         private static readonly System.Threading.AsyncLocal<bool> s_flowAllLayers = new();
+        // The same for --n-cpu-moe N (LayersForCurrentFlowInTests): 0 where the flow sets none.
+        private static readonly System.Threading.AsyncLocal<int> s_flowLayers = new();
 
         /// <summary>
         /// Number of leading layers whose routed experts live on the CPU. Only
         /// meaningful when <see cref="AllLayers"/> is false. Zero means the
         /// feature is off.
         /// </summary>
-        public static int CpuMoeLayers => s_flowAllLayers.Value ? 0 : _cpuMoeLayers;
+        public static int CpuMoeLayers => s_flowAllLayers.Value ? 0 : s_flowLayers.Value > 0 ? s_flowLayers.Value : _cpuMoeLayers;
 
         /// <summary>True when every MoE layer is offloaded (<c>--cpu-moe</c>).</summary>
         public static bool AllLayers => s_flowAllLayers.Value || _allLayers;
 
         /// <summary>True when any MoE layer is offloaded to the host.</summary>
-        public static bool IsEnabled => AllLayers || _cpuMoeLayers > 0;
+        public static bool IsEnabled => AllLayers || CpuMoeLayers > 0;
 
         /// <summary>True when a CLI flag or environment variable set the policy.</summary>
-        public static bool IsExplicitlySet => s_flowAllLayers.Value || _explicitlySet;
+        public static bool IsExplicitlySet => s_flowAllLayers.Value || s_flowLayers.Value > 0 || _explicitlySet;
 
         /// <summary>
         /// Worker threads for the host-side MoE matmul. Zero (the default) lets
@@ -150,6 +152,25 @@ namespace TensorSharp.Models
             private readonly bool _previous;
             public FlowScope(bool previous) => _previous = previous;
             public void Dispose() => s_flowAllLayers.Value = _previous;
+        }
+
+        /// <summary>
+        /// <c>--n-cpu-moe <paramref name="layers"/></c> for the models this test flow constructs only, as
+        /// <see cref="AllLayersForCurrentFlowInTests"/>. Dispose to end it.
+        /// </summary>
+        internal static IDisposable LayersForCurrentFlowInTests(int layers)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(layers);
+            int previous = s_flowLayers.Value;
+            s_flowLayers.Value = layers;
+            return new LayersFlowScope(previous);
+        }
+
+        private sealed class LayersFlowScope : IDisposable
+        {
+            private readonly int _previous;
+            public LayersFlowScope(int previous) => _previous = previous;
+            public void Dispose() => s_flowLayers.Value = _previous;
         }
 
         /// <summary>Offload the routed experts of every MoE layer.</summary>
@@ -240,7 +261,7 @@ namespace TensorSharp.Models
         {
             if (AllLayers)
                 return true;
-            return layer >= 0 && layer < _cpuMoeLayers;
+            return layer >= 0 && layer < CpuMoeLayers;
         }
 
         /// <summary>
@@ -266,7 +287,7 @@ namespace TensorSharp.Models
                 return false;
             if (AllLayers)
                 return true;
-            return TryParseLayerIndex(name, out int layer) && layer < _cpuMoeLayers;
+            return TryParseLayerIndex(name, out int layer) && layer < CpuMoeLayers;
         }
 
         /// <summary>
@@ -384,7 +405,7 @@ namespace TensorSharp.Models
         public static string Describe()
         {
             if (AllLayers) return "all layers";
-            if (_cpuMoeLayers > 0) return $"first {_cpuMoeLayers} layer(s)";
+            if (CpuMoeLayers > 0) return $"first {CpuMoeLayers} layer(s)";
             return null;
         }
     }

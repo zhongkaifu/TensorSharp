@@ -103,8 +103,8 @@ class EmbeddedEngramTests(unittest.TestCase):
                 metadata.load_engram(weights)
 
     def test_candidate_budget_is_read_under_either_name(self):
-        # Unsloth's 1017 GGUFs name the budget candidate_top_k_blocks; the native and
-        # managed loaders read either name, and a file with both must agree.
+        # Unsloth's 1017 GGUFs name the budget candidate_top_k_blocks; the runtime's loader
+        # (Dsv41EngramData) reads either name, and a file with both must agree.
         weights = self.weights()
         fields = weights.readers[0].fields
 

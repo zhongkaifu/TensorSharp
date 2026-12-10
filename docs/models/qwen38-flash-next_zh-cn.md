@@ -923,7 +923,7 @@ Strata 默认跳过一个窗口只在尾部路由到的缺失专家（`STRATA_RO
 默认 7；`TS_MOE_TAIL_SKIP_MAX_CACHED`，默认 90；开关名与 GGML 后端的专家分层共用）。在 decode 步或验证窗口中，窗口每一行都以
 0 起始排名 7 或更低（Flash Next 10 个中的第 8 到第 10 个）路由到的主机专家（没有显存槽位）既不由 CPU 计算也不等待。它的路由
 不贡献任何值，权重不重新归一化，因此回答成为近似结果（Strata 在 2-3 bit 包上测得 KL 0.003-0.006，top-1 一致率约 98%）。门铃
-内核（`ts_moe_doorbell_publish_tail`）据此决定一层是否需要唤醒主机，所以缺失专家全在尾部的层不产生往返；主机服务器据此处理被
+内核（其 route-tail 形式，现已删除）据此决定一层是否需要唤醒主机，所以缺失专家全在尾部的层不产生往返；主机服务器据此处理被
 唤醒层的槽位。所有专家都驻留、90% 或更多专家有槽位、以及处理 prompt（prompt 会暂存每条路由）时不启用。
 `TS_MOE_ROUTE_TAIL_SKIP=0` 计算每条路由；一致性测试固定使用该值。
 
@@ -1058,7 +1058,7 @@ IQ4 的每个半字节都要从查找表做一次字节加载。该包中的 Q3_
 `get_int_from_table_16` 做法相同——再与每个激活行做点积，按形状每个输出行用 1、2 或 4 个 warp。它覆盖 Q8_0、Q2_0、Q3_K、
 Q4_K、Q5_K、Q6_K、IQ4_XS 和 IQ4_NL，也包括 decode 步（一行），所以一行的和只取决于形状，验证窗口中的一行仍与它自己的
 decode 步逐位一致（`Dsv4DenseRowInvarianceTests` 要求 2-16 行调用的每一行与单行调用一致，并与反量化权重相符）。router GEMV 每个
-专家用一个 256 线程的 block（`TS_DSV4_GEMV_BLOCK`），PLE 和 MTP 的 group norm 改为每个组一个 block（和不变）。
+专家用一个 256 线程的 block（始终开启；其 `TS_DSV4_GEMV_BLOCK` 开关已在 DeepSeek 的 S11 阶段移除），PLE 和 MTP 的 group norm 改为每个组一个 block（和不变）。
 
 4 行，RTX 5090，冷权重（us）：IQ4_XS 2560 -> 10240 33.4 -> 11.1；Q3_K 2560 -> 10240 32.8 -> 15.4；Q3_K 2560 -> 6144
 22.9 -> 10.7；Q4_K 2560 -> 6144 18.9 -> 11.9；Q2_0 2560 -> 12288 18.7 -> 11.9；Q6_K 6144 -> 2560 21.4 -> 11.8；Q8_0
@@ -1351,7 +1351,7 @@ RTX 5090，ISTA `Q2_0`，MTP，模型位于 `/dev/shm`，同一构建（另一�
 - 它把选择结果、int8 激活、共享专家输出与 scatter logits 留在组的缓冲区中。
 - 最后一个 ubatch 之后，一次分组计划和一次 gate/up 覆盖整个组，因此每个专家的 gate 与 up 权重每层每组只读取一次。
 - down 仍按 ubatch 运行，因此其逐 slot 输出保持原大小。每个 ubatch 的 down 通过组的计划读取其 slot 的 H
-  （`ts_dsv4_moe_row_map_i32` 与 down 内核的 act-row 映射），随后是合并与写入流的 scatter。
+  （一个 row-map 内核（现已删除）与 down 内核的 act-row 映射），随后是合并与写入流的 scatter。
 
 每个 slot 的乘积都与按 ubatch 顺序相同，因此 prompt 的结果逐位相同
 （`APromptGroupsExpertGateUp_RunOncePerLayer_AnswersBitForBit`：每组 192 行的 64 行 ubatch，Q2_0 专家）。
@@ -1374,7 +1374,7 @@ decode 步的 router 是一个 512 x 2560 的 BF16 GEMV，随后在 512 个 soft
 选择每行用一个 warp。原来每次选取都是一次 shuffle argmax，每步要用三次 shuffle 同时传递分数、权重和专家编号；随后胜出的
 lane 按顺序重新扫描自己的 16 个分数。在 graph 捕获的 decode 剖析中，选择每层用 5.8 us，比它之前的 GEMV（4 行 5.1 us）还多。
 
-带键的选择（`ts_dsv4_moe_select_keys_f32`，`TS_DSV4_SELECT_KEYS`，默认开启）把每个排序分数变成一个 64 位键：保序的分数位在上，
+带键的选择（`ts_dsv4_moe_select_keys_f32`，始终开启；其 `TS_DSV4_SELECT_KEYS` 开关已在 DeepSeek 的 S11 阶段移除）把每个排序分数变成一个 64 位键：保序的分数位在上，
 专家编号的补码在下。键越大，分数越高；分数相同时专家编号越小，与 argmax 的顺序一致。
 
 - 每次选取是每步两次 shuffle 的键最大值。
@@ -1393,7 +1393,7 @@ RTX 5090，每个 graph 192 次启动，48 个冷 router 矩阵（每次调用 u
 | 1 | 2.78 | 4.83 | 3.11 |
 | 4 | 4.22 | 4.85 | 3.11 |
 
-引擎基准，ISTA `Q2_0`，MTP，同一构建（`TS_DSV4_SELECT_KEYS=0` 为 argmax）。每组两轮，交替运行。两组的贪心输出全部一致，
+引擎基准，ISTA `Q2_0`，MTP，同一构建（`TS_DSV4_SELECT_KEYS=0` 为 argmax，该开关此后已移除）。每组两轮，交替运行。两组的贪心输出全部一致，
 所有检查均通过：
 
 | 选择 | 长生成 | 4 行验证窗口 | 1 行步 | 4K / 16K 验证窗口 |

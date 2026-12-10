@@ -183,6 +183,20 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException("ggml graph output failed: " + GgmlBasicOps.LastNativeError());
         }
 
+        /// <summary>Leave outputs <paramref name="outputs"/> (by their <see cref="Output"/> order) on the device in the next runs
+        /// (empty: none): a layer split's stage rows for <see cref="HandOff"/>.</summary>
+        public void KeepOutputs(int[] outputs)
+        {
+            outputs ??= Array.Empty<int>();
+            if (GgmlNative.TSGgml_GraphKeepOutputs(Handle, outputs, outputs.Length) == 0)
+                throw new InvalidOperationException("ggml graph keep-outputs failed: " + GgmlBasicOps.LastNativeError());
+        }
+
+        /// <summary>A copy of kept output <paramref name="output"/> of the last run on device <paramref name="targetRank"/>, ordered
+        /// behind that run on the devices (the host waits for nothing); <see cref="IntPtr.Zero"/> where the backend cannot.
+        /// <paramref name="path"/>: 1 within one device, 2 peer to peer, 3 through the link's page-locked buffer.</summary>
+        public IntPtr HandOff(int output, int targetRank, out int path) => GgmlNative.TSGgml_GraphHandOff(Handle, output, targetRank, out path);
+
         /// <summary>Run <paramref name="node"/> for its side effect (a cache or state write).</summary>
         public void Effect(int node)
         {
@@ -252,8 +266,49 @@ namespace TensorSharp.GGML
         /// ranks between segments (the context's device collective; exactly in F32 when <paramref name="exactF32"/>).
         /// False (with the native error) when any rank failed.
         /// </summary>
-        public static unsafe bool RunRanked(GgmlGraph[] graphs, int[][] inputs, IntPtr[][] data, long[][] bytes, bool exactF32)
+        public static bool RunRanked(GgmlGraph[] graphs, int[][] inputs, IntPtr[][] data, long[][] bytes, bool exactF32)
+            => RunRanked(graphs, inputs, data, bytes, exactF32, null, out _);
+
+        /// <summary>The state of one distributed ranked run's cross-node reducer, reached from the native callback.</summary>
+        private sealed class CrossNode
         {
+            public Action<float[], int> Reduce;
+            public float[] Scratch = Array.Empty<float>();
+            public Exception Failure;
+        }
+
+        /// <summary>The native callback of <see cref="CrossNode"/>: the node's partial through the reducer, in place; 0 on failure
+        /// (no exception crosses the ABI).</summary>
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe int ReduceAcrossNodes(IntPtr user, float* values, int count)
+        {
+            var state = (CrossNode)GCHandle.FromIntPtr(user).Target!;
+            try
+            {
+                if (count < 0) return 0;
+                if (state.Scratch.Length < count) state.Scratch = new float[count];
+                new ReadOnlySpan<float>(values, count).CopyTo(state.Scratch);
+                state.Reduce(state.Scratch, count);
+                state.Scratch.AsSpan(0, count).CopyTo(new Span<float>(values, count));
+                return 1;
+            }
+            catch (Exception e)
+            {
+                state.Failure ??= e;
+                return 0;
+            }
+        }
+
+        /// <summary>
+        /// <see cref="RunRanked(GgmlGraph[], int[][], IntPtr[][], long[][], bool)"/> of one node of a multi-node group
+        /// (<paramref name="crossNode"/> non-null): each all-reduce partial, summed over this node's ranks, is summed over the nodes
+        /// by <paramref name="crossNode"/> before the ranks read it (TSGgml_GraphRunRankedDistributed). <paramref name="failure"/>:
+        /// what the reducer threw, where it did.
+        /// </summary>
+        public static unsafe bool RunRanked(GgmlGraph[] graphs, int[][] inputs, IntPtr[][] data, long[][] bytes, bool exactF32,
+            Action<float[], int> crossNode, out Exception failure)
+        {
+            failure = null;
             ArgumentNullException.ThrowIfNull(graphs);
             int n = graphs.Length;
             if (inputs.Length != n || data.Length != n || bytes.Length != n)
@@ -280,12 +335,25 @@ namespace TensorSharp.GGML
                     pb[r] = pins[3 * r + 2].AddrOfPinnedObject();
                 }
                 int ok;
-                fixed (IntPtr* ph = handles)
-                fixed (IntPtr* ppi = pi)
-                fixed (IntPtr* ppd = pd)
-                fixed (IntPtr* ppb = pb)
-                fixed (int* pc = counts)
-                    ok = GgmlNative.TSGgml_GraphRunRanked(ph, n, ppi, ppd, ppb, pc, exactF32 ? 1 : 0);
+                var state = crossNode == null ? null : new CrossNode { Reduce = crossNode };
+                GCHandle stateHandle = state == null ? default : GCHandle.Alloc(state);
+                try
+                {
+                    fixed (IntPtr* ph = handles)
+                    fixed (IntPtr* ppi = pi)
+                    fixed (IntPtr* ppd = pd)
+                    fixed (IntPtr* ppb = pb)
+                    fixed (int* pc = counts)
+                        ok = state == null
+                            ? GgmlNative.TSGgml_GraphRunRanked(ph, n, ppi, ppd, ppb, pc, exactF32 ? 1 : 0)
+                            : GgmlNative.TSGgml_GraphRunRankedDistributed(ph, n, ppi, ppd, ppb, pc, exactF32 ? 1 : 0,
+                                &ReduceAcrossNodes, GCHandle.ToIntPtr(stateHandle));
+                }
+                finally
+                {
+                    if (stateHandle.IsAllocated) stateHandle.Free();
+                }
+                failure = state?.Failure;
                 foreach (GgmlGraph g in graphs) g.IsBuilt = true;
                 return ok != 0;
             }
@@ -305,16 +373,19 @@ namespace TensorSharp.GGML
         private static bool s_noCensus;
 
         /// <summary>What one run of the built graph evaluates and moves (TSGgml_GraphCensus): its ggml nodes, those that run a
-        /// kernel, the leaves every run uploads besides its inputs and their bytes, and the state leaves it downloads and their
-        /// bytes. Null before the graph is built (on its first run) or with a native library that has no census.</summary>
+        /// kernel, the leaves every run uploads besides its inputs and their bytes, the state leaves it downloads and their bytes,
+        /// and the device bytes it keeps for its intermediates between runs (0 from a native library that does not report them).
+        /// Null before the graph is built (on its first run) or with a native library that has no census.</summary>
         public unsafe long[] Census()
         {
             if (_handle == IntPtr.Zero || !IsBuilt || s_noCensus) return null;
-            long* values = stackalloc long[6];
+            long* values = stackalloc long[7];
+            values[6] = 0;
             try
             {
-                return GgmlNative.TSGgml_GraphCensus(_handle, values, 6) == 6
-                    ? new[] { values[0], values[1], values[2], values[3], values[4], values[5] }
+                int written = GgmlNative.TSGgml_GraphCensus(_handle, values, 7);
+                return written >= 6
+                    ? new[] { values[0], values[1], values[2], values[3], values[4], values[5], written >= 7 ? values[6] : 0 }
                     : null;
             }
             catch (EntryPointNotFoundException)
@@ -378,6 +449,30 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphKeepOutputs(IntPtr graph, int[] outputs, int n);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial IntPtr TSGgml_GraphHandOff(IntPtr graph, int output, int targetRank, out int path);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_DeviceRowsRegister(IntPtr rows, IntPtr token);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial void TSGgml_DeviceRowsUnregister(IntPtr token);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_DeviceRowsDownload(IntPtr rows, IntPtr host, long bytes);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial void TSGgml_DeviceRowsFree(IntPtr rows);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphRun(IntPtr graph, int* inputs, void** data, long* bytes, int ninputs);
 
         [LibraryImport(DllName)]
@@ -396,6 +491,11 @@ namespace TensorSharp.GGML
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphRunRanked(IntPtr* graphs, int nranks, IntPtr* inputs, IntPtr* data, IntPtr* bytes,
             int* ninputs, int exactF32);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_GraphRunRankedDistributed(IntPtr* graphs, int nranks, IntPtr* inputs, IntPtr* data,
+            IntPtr* bytes, int* ninputs, int exactF32, delegate* unmanaged[Cdecl]<IntPtr, float*, int, int> crossNode, IntPtr user);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -443,6 +543,28 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphPreloadWeights(GgmlPreloadWeight* items, int count, string tag, int* uploaded);
+
+        [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_PreloadWeightFiles(GgmlFileWeight* items, int count, IntPtr* paths, int pathCount,
+            int threads, long mappedBytes, string tag, int* resident, int* uploaded, long* uploadedBytes, int* droppedCache);
+    }
+
+    /// <summary>One weight of TSGgml_PreloadWeightFiles (ggml_ops_weight_files.cpp's TSGgmlFileWeight): the key of its device
+    /// copy, its host bytes and their count, the ggml type and extents, the device slot that holds it, and the file (an index
+    /// into the call's paths; -1: written from the host bytes) and offset its bytes are at.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct GgmlFileWeight
+    {
+        public IntPtr Key;
+        public IntPtr Host;
+        public long Bytes;
+        public int Type;
+        public int Nd;
+        public fixed long Ne[4];
+        public int Rank;
+        public int Path;
+        public long Offset;
     }
 
     /// <summary>One weight of TSGgml_GraphPreloadWeights (ggml_ops_graph_builder.cpp's TSGgmlPreloadWeight): its host bytes,

@@ -27,7 +27,7 @@ public sealed class OpenAIToolChoiceValidationTests : IDisposable
 
     public static IEnumerable<object[]> InvalidChoices()
     {
-        foreach (string architecture in new[] { "qwen4exp", "deepseek4", "deepseek41", "unknown-test-architecture" })
+        foreach (string architecture in new[] { "qwen4exp", "deepseek41", "unknown-test-architecture" })
         foreach (bool stream in new[] { false, true })
         foreach (string scenario in new[] { "required-absent", "required-empty", "named-undeclared" })
             yield return new object[] { architecture, stream, scenario };
@@ -58,7 +58,7 @@ public sealed class OpenAIToolChoiceValidationTests : IDisposable
 
     public static IEnumerable<object[]> MalformedPolicies()
     {
-        foreach (string architecture in new[] { "qwen4exp", "deepseek4", "deepseek41", "unknown-test-architecture" })
+        foreach (string architecture in new[] { "qwen4exp", "deepseek41", "unknown-test-architecture" })
         foreach (bool stream in new[] { false, true })
         foreach (string policy in new[]
         {

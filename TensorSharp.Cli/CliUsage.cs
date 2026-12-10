@@ -469,15 +469,14 @@ namespace TensorSharp.Cli
                     "checkpoint carries: a per-token NextN/MTP head (embedded in Qwen 3.6, Qwen 3.8 27B, GLM-5.2 " +
                     "and GLM-5.3 non-Flash; " +
                     "Gemma 4's separate assistant GGUF; Qwen 3.8 Flash Next's shared MTP GGUF) or a " +
-                    "block drafter (DeepSeek V4 DSpark, DFlash / DFlash2 on Muse-Glimmer and Qwen 3.8). " +
+                    "block drafter (DeepSeek V4.1 DSpark, DFlash / DFlash2 on Muse-Glimmer and Qwen 3.8). " +
                     "'draft-head' and 'block' pin one of those explicitly. 'ngram' needs NO trained weights at " +
                     "all - it drafts by finding where the last few tokens occurred earlier in the context and " +
                     "proposing what followed, so it is strong on summarizing, editing, translating, repetitive " +
                     "structured output and agentic loops, where the answer quotes the prompt. It still needs a " +
                     "model that can verify a draft window in one pass: the Qwen 3.5 family, Gemma 4, GLM-5.x, " +
-                    "Muse-Glimmer, Nemotron-H and Qwen 3.8 Flash Next take it without a drafter (Gemma 4 on the ggml_* and cuda " +
-                    "backends, Qwen 3.8 Flash Next on ggml_* only); DeepSeek V4 / V4.1 only " +
-                    "with their drafter loaded; GPT-OSS, Mistral 3 and " +
+                    "Muse-Glimmer, Nemotron-H, DeepSeek V4.1 and Qwen 3.8 Flash Next take it without a drafter (Gemma 4 on the ggml_* " +
+                    "and cuda backends, Qwen 3.8 Flash Next on ggml_* only); GPT-OSS, Mistral 3 and " +
                     "Hunyuan Dense have no speculative path - those " +
                     "decode without speculation. Env: TS_SPEC_TYPE.",
                     "--spec --spec-type ngram --spec-draft 8"),
@@ -495,13 +494,13 @@ namespace TensorSharp.Cli
                     "the required match length instead). Range: 0.0-1.0. Env: TS_SPEC_PMIN.",
                     "--spec --spec-draft 4 --spec-pmin 0.55"),
                 new OptionHelp("--draft-model <path>",
-                    "A drafter that ships as its own GGUF, whatever its kind: DeepSeek V4's DSpark support " +
-                    "module, the DFlash / DFlash2 drafters for Muse-Glimmer and Qwen 3.8, Gemma 4's " +
+                    "A drafter that ships as its own GGUF, whatever its kind: the DFlash / DFlash2 drafters for " +
+                    "Muse-Glimmer and Qwen 3.8, Gemma 4's " +
                     "per-token assistant head (gemma4-assistant), or Qwen 3.8 Flash Next's shared MTP head " +
-                    "(ggml_* backends only). DeepSeek V4.1 also loads a DSpark drafter on ggml_cuda or ggml_cpu, " +
+                    "(ggml_* backends only). DeepSeek V4.1 loads a DSpark drafter on every backend, " +
                     "either as deepseek41-dspark or as the dflash file published beside unsloth's " +
                     "V4.1-Flash-1017 GGUFs (it must match the target's deepseek41.dspark.* metadata). Only the " +
-                    "dflash Q8_0 drafter has been measured, on ggml_cuda: 80% acceptance and about 1.7x decode on a " +
+                    "dflash Q8_0 drafter has been measured, on ggml_cuda: about 80% acceptance and 1.5x decode on a " +
                     "code prompt; deepseek41-dspark is validated on synthetic fixtures only. " +
                     "The file's own general.architecture decides " +
                     "how it loads (a block drafter is fused before the layer split, a per-token head attaches " +
@@ -512,7 +511,7 @@ namespace TensorSharp.Cli
                     "emitted token is still drawn from a trunk row - with argmax under a greedy config, with " +
                     "your sampler otherwise - so output is unchanged either way. Default: none; env " +
                     "TS_SPEC_DRAFT_MODEL.",
-                    "--draft-model DSpark-drafter-Q2K-Q8-0731.gguf --temperature 0"),
+                    "--draft-model dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf --temperature 0"),
             }),
             ("Interactive chat", new[]
             {
@@ -549,10 +548,8 @@ namespace TensorSharp.Cli
                     "Keep the routed MoE expert weights of the first N layers in system RAM and multiply them on " +
                     "the CPU; attention, norms, the router and the shared expert stay on the accelerator. This is " +
                     "what makes a 35B-A3B MoE fit beside a long-context KV cache on a 12-16 GB card. Pass 'all' " +
-                    "for every layer. Default: 0 (everything on the accelerator) on every architecture, DeepSeek V4 " +
-                    "included: a DeepSeek V4 load that does not fit the visible VRAM is refused - naming the " +
-                    "fewest layers that would fit, when offloading can make it fit - rather than offloaded on " +
-                    "its own (TS_N_CPU_MOE env var overrides).",
+                    "for every layer. Default: 0 (everything on the accelerator) on every architecture " +
+                    "(TS_N_CPU_MOE env var overrides).",
                     "--n-cpu-moe 32"),
                 new OptionHelp("--cpu-moe | -cmoe",
                     "Shorthand for --n-cpu-moe all: every routed expert stays in system RAM. Default: off " +
@@ -563,9 +560,9 @@ namespace TensorSharp.Cli
                     "can actually use (hardware threads clamped by the affinity mask and the cgroup CPU quota) - " +
                     "1 with 2 or fewer, all but one with 3 to 8, and half above that, capped at 64, leaving the " +
                     "rest of the process (accelerator submission, the scheduler) room to run; a one-token decode " +
-                    "matmul gains nothing past a few dozen workers. DeepSeek V4 / V4.1 and GLM-5.x on their " +
-                    "native ggml executors instead use every usable CPU once --n-cpu-moe or --cpu-moe is on " +
-                    "(GLM-5.x also on a GPU-less run), because their offloaded layers read several times more " +
+                    "matmul gains nothing past a few dozen workers. GLM-5.x on its " +
+                    "native ggml executor instead uses every usable CPU once --n-cpu-moe or --cpu-moe is on " +
+                    "(and on a GPU-less run), because its offloaded layers read several times more " +
                     "expert bytes per token. Do not set this above the usable " +
                     "CPUs: extra workers only wait at the pool's barriers (TS_CPU_MOE_THREADS env var overrides).",
                     "--cpu-moe-threads 12"),
@@ -1131,7 +1128,7 @@ namespace TensorSharp.Cli
             writer.WriteLine("  TensorSharp.Cli --model gemma-4-E4B-it-Q8_0.gguf --mmproj mmproj-gemma-4-E4B-it-Q8_0.gguf --image photo.jpg");
             writer.WriteLine("  TensorSharp.Cli --model diffusiongemma-26B-A4B-it-Q4_K_M.gguf --mmproj diffusiongemma-vision/model-00011-of-00011.safetensors --image photo.jpg    (vision tower straight from the HF shard)");
             writer.WriteLine("  TensorSharp.Cli --model Qwen3.5-35B-A3B-Q4_K_M.gguf --backend ggml_cuda --tp 2 --chat    (tensor parallelism across 2 GPUs)");
-            writer.WriteLine("  TensorSharp.Cli --model DeepSeek-V4-Flash-00001-of-00005.gguf --backend ggml_cuda --draft-model DSpark-drafter.gguf --temperature 0 --chat    (block speculative decoding)");
+            writer.WriteLine("  TensorSharp.Cli --model DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf --backend ggml_cuda --layer-split 2 --draft-model dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf --temperature 0 --chat    (block speculative decoding)");
             writer.WriteLine("  TensorSharp.Cli --config config/qwen-image-2.1.json --prompt \"A small orange cat beside a blue vase\" --width 1024 --height 1024 --output generated.png");
             writer.WriteLine("  TensorSharp.Cli --config config/qwen-image-2.1.json --image generated.png --prompt \"Change the blue vase to a red vase\" --output edited.png");
             writer.WriteLine("  TensorSharp.Cli --config config/minimax-h3-fl2va.json --lora config/lora/minimax-h3-fl2v-turbo-8step.json --prompt \"A red fox trotting through falling snow\" --output fox.mp4    (MiniMax-H3 Turbo: 8 steps)");

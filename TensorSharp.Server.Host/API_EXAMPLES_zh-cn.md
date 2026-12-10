@@ -424,7 +424,7 @@ curl -X POST http://localhost:5000/api/chat/ollama \
 
 ### 聊天 + 思维链 / 推理模式
 
-支持思维链的架构（例如包括 Qwen 3.8 Flash Next 在内的 Qwen 3.5 / 3.6 / 3.8 系列、Gemma 4、GPT OSS、Nemotron-H、Muse-Glimmer、Muse Spark、DeepSeek V4 / V4.1 与 GLM 5.x）可接受 `"think": true`，并将思考过程与可见回答分开返回：
+支持思维链的架构（例如包括 Qwen 3.8 Flash Next 在内的 Qwen 3.5 / 3.6 / 3.8 系列、Gemma 4、GPT OSS、Nemotron-H、Muse-Glimmer、Muse Spark、DeepSeek V4.1 与 GLM 5.x）可接受 `"think": true`，并将思考过程与可见回答分开返回：
 
 ```bash
 curl -X POST http://localhost:5000/api/chat/ollama \
@@ -912,7 +912,7 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 [pi](https://pi.dev) 这类编码智能体会发送自己的工具（`read`、`bash`、`edit`、`write`）并自行执行。请求声明了 `tools`，或其消息里已有工具调用与工具结果时，服务端把它视为这种循环的一部分，只用客户端的工具渲染：
 
 - **除非请求要求，否则不加服务端工具。** 不加入技能目录、技能工具、`--code-exec` 工具与子智能体工具。`"skills": ["pdf"]` 提供所点名的技能（不公布目录中的其他技能），`"skills_discovery": true` 提供目录；在 `--code-exec` 下两者都会带上代码工具。`"multi_agent": true` 在服务端允许时提供委派。没有这条规则时，pi 的每一轮都带着服务端的技能目录和另外七个工具：同一句 "hello" 的提示从 3,798 个 token 涨到 6,843 个；让 4B 模型读一个文件时，它先调用了八次 `skills_list`，最后回答看不到该文件（issue #285）。
-- **`developer` 即 `system`。** 对配置了 `"reasoning": true` 的模型，pi 用 `developer` 消息发送指令。只认识 `system` 的模板（例如 Qwen 3.5 的模板）以前会不报错地丢掉这条消息；现在它按 system 消息渲染，与 llama.cpp 一致。GPT-OSS（Harmony）、DeepSeek V4/V4.1、MiniMax-M3、GLM-5.x 与 Gemma 4 保留各自对该角色的处理。
+- **`developer` 即 `system`。** 对配置了 `"reasoning": true` 的模型，pi 用 `developer` 消息发送指令。只认识 `system` 的模板（例如 Qwen 3.5 的模板）以前会不报错地丢掉这条消息；现在它按 system 消息渲染，与 llama.cpp 一致。GPT-OSS（Harmony）、DeepSeek V4.1、MiniMax-M3、GLM-5.x 与 Gemma 4 保留各自对该角色的处理。
 - **思考。** `"think": true` 与 `"chat_template_kwargs": {"enable_thinking": true}` 是同一个开关；pi 的 `qwen-chat-template` 思考格式发送后者。两者都未发送时，`none` 以外的 `reasoning_effort` 开启思考，因此配置了 `"reasoning": true` 而没有 `thinkingFormat` 的 pi 模型（它会发送 `reasoning_effort`）会思考。`reasoning_effort` 也接受 OpenAI 的 `none`、`minimal` 与 `xhigh`。
 - **用量就是实际提示。** 中间没有服务端的内部轮次，`prompt_tokens` 就是客户端所发提示的大小；pi 把这个数当作上下文占用。
 

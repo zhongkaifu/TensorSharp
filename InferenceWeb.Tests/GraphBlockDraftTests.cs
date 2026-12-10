@@ -439,6 +439,32 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash-yarn")]
     public void DSparkAndYarnSpeculationMatchesPlainGreedyOnDirectCuda(string variant) => GpuSpeculationMatchesPlainGreedy(BackendType.Cuda, variant);
 
+    /// <summary>Over two whole-layer stages, with the drafter the balance now weighs on the head's stage (stage S6: a drafter
+    /// named for the load counts in the plan), the block drafter's greedy is plain greedy over the same stages.</summary>
+    [Theory]
+    [InlineData("dflash")]
+    [InlineData("dflash2")]
+    public void DFlashOverTwoStagesIsPlainGreedyOnTheManagedBackend(string variant) => DFlashOverTwoStages(BackendType.Cpu, variant);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("dflash")]
+    [InlineData("dflash2")]
+    public void DFlashOverTwoStagesIsPlainGreedyOnGgmlCuda(string variant) => DFlashOverTwoStages(BackendType.GgmlCuda, variant);
+
+    private void DFlashOverTwoStages(BackendType backend, string variant)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        var (target, draft) = Fixtures(variant);
+        StandardDecoderModel Make(string drafter)
+        {
+            var model = new Qwen35RuntimeModel(target, backend, 1, null, 2, drafter);
+            Assert.Equal(2, model.Mesh.Stages);
+            return model;
+        }
+        SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(() => Make(draft), $"qwen35 {variant} over 2 stages on {backend}",
+            reference: () => Make(null));
+    }
+
     private void GpuSpeculationMatchesPlainGreedy(BackendType backend, string variant)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);

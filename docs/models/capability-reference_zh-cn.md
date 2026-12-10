@@ -44,8 +44,7 @@ EmbeddingGemma 2 与句向量编码器 BERT/XLM-R（Snowflake Arctic Embed L v2.
 
 | 架构 | 卡片 | 已验证下载（HF） | 模型类 | GGUF keys | 模态 | 思维链 | 工具调用 | 批处理 / 分页前向 | 主要加速路径 |
 |---|---|---|---|---|---|---|---|---|---|
-| DeepSeek V4.1 Flash | [deepseek41_zh-cn.md](deepseek41_zh-cn.md) | [smalinin Q2_K/Q5_K 修复版](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF/tree/d1de55c19f95172c882906cc83c0e55932d26a63/Q2_K-Q5)，十个内嵌 Engram 的分片 / 312.349 GiB；见[验证状态](../deepseek41_validation.md) | `DeepSeek4Model` 走专用的原生 V4.1 计算图，另有纯 C# 执行器 `DeepSeek4CpuExecutor`，它把同一套 V4.1 计算图实现给了 `--backend cpu` | `deepseek41` | 文本；配合单独准备的视觉伴随文件（`--mmproj`；它是原生组件，因此需要 ggml 后端——在 `--backend cpu` 上 `LoadVisionEncoder` 会抛异常）支持图像与视频，音频请求以 HTTP 400 拒绝 | 参考格式渲染器 | 带空格的 DSML；模型层面的验证单独跟踪 | per-sequence slot；融合 CUDA 路径按 token 批量 decode，其他路径逐槽回退 | `ggml_cuda`、按层放置、CPU MoE，以及实验性的 routed-MoE TP；注意力/分布式 TP 尚未实现，V4.1 DSpark 属于实验性功能（`--draft-model` 只能在 `ggml_cuda` / `ggml_cpu` 上加载 `deepseek41-dspark` 草稿器；训练模型已在 `ggml_cuda` 双 GPU 按层切分下通过初步文本/图像 HTTP 检查；尚不构成通用质量或吞吐验证）。`--backend ggml_cpu`（同一套原生图跑标量 ggml 内核）与 `--backend cpu`（纯 C# 执行器，不用 ggml、不依赖原生库、也不用 GPU）都是正确性与可移植性路径，而非服务路径 |
-| DeepSeek V4 Flash | [deepseek4_zh-cn.md](deepseek4_zh-cn.md) | [unsloth/DeepSeek-V4-Flash-0731-GGUF](https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF)（每个量化档一个子目录、均为多分片；`--model` 指向 `-00001-of-` 那一片）。DSpark 草稿器见 [MODEL_DOWNLOADS_zh-cn.md](../../MODEL_DOWNLOADS_zh-cn.md) | `DeepSeek4Model`（+ `DeepSeek4CudaExecutor`、`DeepSeek4CpuExecutor`） | `deepseek4` | 文本 | 是 | 是（DSML 标记） | 使用原生 per-sequence slot（`DeepSeek4Model.PerSeqCache.cs`）而非 `IBatchedPagedModel`——仍可通过同一引擎以连续批处理对外服务 | 三套整模型执行器（Direct CUDA、原生 ggml、纯 C#）、通过 `--layer-split N` 将整层放到 N 张本地 GPU（默认单设备）、设备端压缩 KV 状态（SWA 环 + CSA/HCA + lightning indexer）、按形状签名的计算图缓存以重放已捕获的 CUDA 图、对 `[ring \| top-512]` K 的融合 decode index-gather，以及 DSpark 块级投机解码（decode 提速 1.3–1.4×） |
+| DeepSeek V4.1 Flash | [deepseek41_zh-cn.md](deepseek41_zh-cn.md) | [smalinin Q2_K/Q5_K 修复版](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF/tree/d1de55c19f95172c882906cc83c0e55932d26a63/Q2_K-Q5)，十个内嵌 Engram 的分片 / 312.349 GiB；见[验证状态](../deepseek41_validation.md) | 运行于共享解码运行时的 `DeepSeek41RuntimeModel`，每个后端 | `deepseek41` | 文本；配合单独准备的视觉伴随文件（`--mmproj`）在每个后端上支持图像与视频，音频请求以 HTTP 400 拒绝 | 参考格式渲染器 | 带空格的 DSML；模型层面的验证单独跟踪 | 共享运行时的按请求 slot、统一步与基数前缀缓存 | `ggml_cuda` 用于服务，也是唯一用完整检查点测量过的后端；多设备后端上的按层切分、TP 及其混合放置，多节点仅限 `ggml_cuda`；主机专家（`--n-cpu-moe`）；每个后端上的 n-gram 与 DSpark 投机。`--backend ggml_cpu` 与 `--backend cpu` 是正确性与可移植性路径，而非服务路径 |
 | Qwen4-35B-A3B | [qwen4_zh-cn.md](qwen4_zh-cn.md) | [固定版本 Metal 预设](../../config/qwen4-35b-a3b.json)（UD-Q4_K_XL） / [CUDA 预设](../../config/qwen4-35b-a3b-cuda.json)（UD-IQ4_XS），均来自 Unsloth revision `85a51187`，两分片加 F16 投影器 | `Qwen4ExpRuntimeModel`（共享解码运行时） | `qwen4exp` | 文本、图像、采样视频；有限图像检查，视频未测量 | 支持；Qwen4 专用紧凑格式与思考等级映射 | 支持（Qwen XML / JSON；HF 参考协议 fixture） | 共享运行时 slot；有 Metal/CUDA 并发检查记录 | 40 层、256 专家 PLE/QSA；合并投影与 `qwen4` 预分词器；内嵌 MTP（`--spec`）；M5 Pro / RTX A5000 验证范围见卡片，不代表所有后端或 1M 上下文 |
 | Qwen 3.8 Flash Next | [qwen38-flash-next_zh-cn.md](qwen38-flash-next_zh-cn.md) | [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF)（多分片；`--model` 指向 `-00001-of-` 那一片） | `Qwen4ExpRuntimeModel`（共享解码运行时：GGML 后端、cpu 与 cuda） | `qwen4exp` | 文本 + 图像 + 视频（`video_url`） | 是 | 是 | 共享运行时的 slot（全部后端） | 每步一张图（hyper-connection、PLE、QSA 在 indexer 预算内稠密、超出后按块选择、带主机 seam 与 tier 的 MoE），Metal prompt kernel 作为设备操作；IMRoPE 视觉，QSA 支持媒体位置；前缀缓存可跨媒体 span；MTP 头（`--draft-model mtp-*.gguf`）与 DFlash2 投机解码；`--tp N` 在 cuda / ggml_cuda 上为 per-rank 图，`--layer-split N` 及二者的混合（每个阶段的层以 per-rank 图运行）；验证范围见模型卡 |
 | GLM 5.x | [glm_zh-cn.md](glm_zh-cn.md) | [unsloth/GLM-5.2-GGUF](https://huggingface.co/unsloth/GLM-5.2-GGUF)、[unsloth/GLM-5.3-GGUF](https://huggingface.co/unsloth/GLM-5.3-GGUF)（UD-Q2_K_XL 为七个分片、236.4 GiB）、[unsloth/GLM-5.3-Flash-GGUF](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF)（每个量化档一个子目录、均为多分片；`--model` 指向 `-00001-of-` 那一片） | `GlmDsaModel`（+ 原生整模型执行器 `ggml_ops_glm_dsa.cpp`）；GLM-5.3（非 Flash）与 5.2 是同一套 79 块 `glm-dsa` 形态（256 个专家、仅文本），无需新代码也无需新标志，直接走 GLM-5.2 的加载路径——详见[卡片](glm_zh-cn.md#glm-53glm-dsa) | `glm-dsa`（GLM-5.2 与 GLM-5.3）、`glm5next`（5.3-Flash）——同一个架构描述符服务这三者，Flash 与非 Flash 只差 `general.architecture` 上的一个布尔量 | 文本（5.2 与 5.3——5.3 仓库在任何量化档都没有发布 mmproj，`LoadVisionEncoder` 在 `glm-dsa` 上遇到 `--mmproj` 只会告警并忽略，而不是让这次运行失败）；文本 + 图像（5.3-Flash，经 `mmproj`） | 是 | 是（XML 工具调用） | 使用原生 per-sequence slot（`TSGgml_GlmSlotAlloc`）而非 `IBatchedPagedModel`——仍可通过同一引擎以连续批处理对外服务 | 原生 ggml 整模型执行器加一套纯 C# 逐算子参考实现（GLM 5.2、GLM-5.3 与 GLM-5.3-Flash 都能在 `--backend cpu` 上跑，但它是用来做 A/B 的参考实现而非逐位一致：在 GLM-5.3-Flash 上与 `ggml_cpu` 对比的 prefill logits 余弦为 0.9567，贪心 token 也不同，详见[卡片](glm_zh-cn.md#--backend-cpu-上的-glm-53-flash)）、通过 `--layer-split N` 按整层放置 **或** Megatron 张量并行（`--tp N`：head 按列/行并行，每个路由专家按行切开）、`--cpu-moe` 让主机端专家直接由 GGUF 映射提供、带权重吸收的 MLA（每 token 一行 576 宽缓存）、DSA lightning indexer（选择结果被 78 层中的 57 层复用），以及按形状索引、重放已捕获 CUDA 图的图缓存；GLM-5.3 的 `blk.78` NextN 块在单设备或显式 `--layer-split N` 放置下用 `--spec` 起草（不启用张量并行），因为它自己没有 LM head，只能借用主干的 LM head，而 `--tp` 会把这个 head 按列切开 |
@@ -86,42 +85,42 @@ EmbeddingGemma 2 与句向量编码器 BERT/XLM-R（Snowflake Arctic Embed L v2.
 
 对于自带多 token 预测草稿头的架构——Qwen 3.6 与 Qwen 3.8-27B（内嵌 NextN 块）、GLM 5.2 与 GLM-5.3（内嵌 NextN 块，仅限按层切分模式）、Gemma 4（独立 `gemma4-assistant` 草稿 GGUF）、Qwen 3.8 Flash Next（独立的共享 MTP head GGUF，可在其可加载的所有后端上使用）与 Nemotron 3.5（主干内的 NextN 块，或通过 `--draft-model` 加载的 MTP GGUF）——单序列（无并发）请求还可以通过同一引擎运行无损的 MTP 投机解码（内嵌的 NextN 块用 `--spec` 显式启用；Gemma 4 与 Qwen 3.8 Flash Next 只需用 `--draft-model` 指定草稿 GGUF，本身即可启用投机。两个标志 **CLI 与服务端都接受**，因为 `TensorSharp.Cli` 与 `TensorSharp.Server.Host` 共用同一套标志解析（`SpeculativeCliFlags`）；`TS_SPEC_*` 环境变量同样有效）。共享的起草 / 验证 / 回滚核心是 `SpeculativeExecution`；各架构具体机制见 Qwen 3.5/3.6（§12）与 Gemma 4（§12）卡片。
 
-DeepSeek V4 把一个**块级**草稿器接入了同一套核心：它的 DSpark 支持模块作为独立 GGUF 通过 `--draft-model` 加载（CLI 与服务端都支持），每步提议一整块 token 而不是逐个。由于草稿器的权重必须计入层切分，它在加载阶段就传给 `ModelBase.Create()`，而不是事后附加。详见 [DeepSeek V4 卡片](deepseek4_zh-cn.md#dspark-投机解码)。DeepSeek V4.1 只接受 `deepseek41-dspark` 草稿器，且仅限 `ggml_cuda` 或 `ggml_cpu`；这条路径属于实验性功能，训练模型已在 `ggml_cuda` 双 GPU 按层切分下通过初步文本/图像 HTTP 检查；尚不构成通用质量或吞吐验证。Muse-Glimmer（DFlash / DFlash2）、Qwen 3.8-27B（DFlash2）与 GPT OSS（gpt-oss-20b DFlash 草稿器）同样通过 `--draft-model` 加载块级草稿器。MiniMax-M3.1 也以同样方式加载其 DSpark 草稿器（带 Markov 头的 `dflash` GGUF）；原生执行器在按层切分时把它与目标模型一起加载，`--tp` 下拒绝（见 [MiniMax-M3.1 卡片](minimax-m3_zh-cn.md#dspark-投机解码)）。
+DeepSeek V4.1 把一个**块级**草稿器接入了同一套核心：它的 DSpark 草稿器（`deepseek41-dspark` 文件或 1017 的 `dflash` 导出）作为独立 GGUF 通过 `--draft-model` 加载（CLI 与服务端都支持），每步提议一整块 token 而不是逐个。由于草稿器的权重必须计入层切分，它在加载阶段就传给 `ModelBase.Create()`，而不是事后附加。它作为共享块草稿器在每个后端上运行，其 stage 就是目标家族自己的块（见 [DeepSeek V4.1 卡片](deepseek41_zh-cn.md#推测解码n-gram-与-dspark)）。Muse-Glimmer（DFlash / DFlash2）、Qwen 3.8-27B（DFlash2）与 GPT OSS（gpt-oss-20b DFlash 草稿器）同样通过 `--draft-model` 加载块级草稿器。MiniMax-M3.1 也以同样方式加载其 DSpark 草稿器（带 Markov 头的 `dflash` GGUF）；原生执行器在按层切分时把它与目标模型一起加载，`--tp` 下拒绝（见 [MiniMax-M3.1 卡片](minimax-m3_zh-cn.md#dspark-投机解码)）。
 
-不需要任何草稿权重的 n-gram（prompt-lookup）投机器用 `--spec-type ngram` 选择，适用于 Qwen 3.5 家族、Gemma 4、GLM 5.x、Qwen 3.8 Flash Next、Muse Spark（它唯一的投机器）与 MiniMax-M3.1（仅按层切分）；DeepSeek V4 / V4.1 只有在加载了各自草稿器时才能使用，Muse-Glimmer、Nemotron-H 与 GPT OSS 无需草稿器。Mistral 3 与 Hunyuan Dense 无法使用它。Nemotron-H 通过 `--draft-model` 加载公开的 Nemotron 3.5 Lightning DFlash / DSpark 块级草稿器；见[投机解码](../speculative_decoding.md#nemotron-h-refuses-speculation)。
+不需要任何草稿权重的 n-gram（prompt-lookup）投机器用 `--spec-type ngram` 选择，适用于 Qwen 3.5 家族、Gemma 4、GLM 5.x、Qwen 3.8 Flash Next、Muse Spark（它唯一的投机器）、MiniMax-M3.1（仅按层切分）与 DeepSeek V4.1；Muse-Glimmer、Nemotron-H 与 GPT OSS 也无需草稿器。Mistral 3 与 Hunyuan Dense 无法使用它。Nemotron-H 通过 `--draft-model` 加载公开的 Nemotron 3.5 Lightning DFlash / DSpark 块级草稿器；见[投机解码](../speculative_decoding.md#nemotron-h-refuses-speculation)。
 
 ## 架构对比
 
-| 特性 | DeepSeek V4 | Gemma 4 | DiffusionGemma | Qwen 3.5 / 3.6 family | GPT OSS | Nemotron-H | Mistral 3 | Muse-Glimmer |
-|---|---|---|---|---|---|---|---|---|
-| 层类型 | MoE（256 个路由专家，top-6 + 1 共享） | 密集 / MoE | Gemma-4 派生 MoE encoder/decoder | 混合（注意力 + 递归）± MoE | MoE | 混合（Mamba2 + 注意力 + FFN，密集或 MoE） | 密集 | 稠密（52 层，32 Q 头 / 2 KV 头） |
-| 注意力 | 原始 SWA-128 + 压缩注意力 CSA 4:1 / HCA 128:1（CSA 层用 lightning indexer 选 top-512） | SWA + 全局 | 区分 prompt/canvas 的区域感知注意力 | 全 GQA + Sigmoid Gate | SWA-128（偶数层）+ 全注意力，均带 sinks | 全 GQA（无 RoPE） | 全 GQA | 交错 SWA-2048 + NoPE 全注意力层（39 + 13），带 sigmoid 注意力输出门控 |
-| FFN 激活 | SwiGLU（每层带 clamp） | GeGLU | Dense GeGLU + top-8 MoE | SwiGLU | SiLUAlphaLimit（带 clamp 的 GLU） | ReLU² | SwiGLU | SwiGLU |
-| RoPE 类型 | 交错成对 + YaRN；raw 与 compress 两套 base，注意力后再做逆旋转 | NeoX + 比例 / 部分 | NeoX，local/global base | NeoX / MRoPE | NeoX + YaRN | 无 | GPT-J + YaRN | ggml NORM（相邻成对交错），仅用于 SWA 层；全注意力层为 NoPE |
-| QK-norm | 仅 Q（每头 RMS） | 是 | 是 | 是 | 否 | 否 | 否 | 是（每头；Q norm 权重折入了 qk_scale_factor） |
-| V-norm | 否 | 是（无权重） | 是（无权重） | 否 | 否 | 否 | 否 | 否 |
-| 投影偏置 | 无（仅路由选择偏置） | 无 | 无 | 无 | 全部都有 | 无 | 无 | 无 |
-| 每层缩放 | 否（改为每层 swiglu clamp 与压缩比） | 是 | encoder / decoder 标量 | 否 | 否 | 否 | 否 | 否（改为输出侧 logit 缩放 0.19612 + tanh 软上限 20.0） |
-| Per-Layer Embedding (PLE) | 否 | 是 | 否 | 否 | 否 | 否 | 否 | 否 |
-| KV 共享 | 是（所有 query 共用一个 512 维 K=V 头） | 是（尾部若干层） | 去噪多步间复用 prompt-KV | 否 | 否 | 否 | 否 | 否 |
-| Attention sinks | 是 | 否 | 否 | 否 | 是 | 否 | 否 | 否 |
-| 环形 KV cache | 是（原始 SWA-128 环） | 是（SWA 层） | 无自回归 KV | 否 | 是（共享运行时在滑动窗口层上保留 768 单元的环，所有后端） | 否 | 否 | 是（共享运行时在 39 个滑动窗口层上保留 2560 单元的环，所有后端） |
-| SSM / 递归层 | 否（用 4 路 hyper-connection 取代普通残差） | 否 | 否 | 是（GatedDeltaNet） | 否 | 是（Mamba2） | 否 | 否 |
-| 共享专家 | 是 | 否 | 否 | 是（qwen35moe / qwen3next） | 否 | 是（可选） | 否 | 否（稠密 FFN） |
-| Latent bottleneck FFN | 否（改为 LoRA 分解的 Q / 输出投影） | 否 | 否 | 否 | 否 | 是（可选） | 否 | 否 |
-| 位置相关 Q 缩放 | 否 | 否 | 否 | 否 | 否 | 否 | 是（与 YaRN 配合） | 否 |
-| 视觉 | 否 | 是 | 是（Gemma 4 的 `gemma4v` 视觉塔，来自 mmproj GGUF 或 HF safetensors 分片） | 是 | 否 | 是（Omni） | 是（Pixtral） | 是（稀疏窗口 2D-RoPE ViT，2×2 像素重排） |
-| 音频 | 否 | 是 | 否（拒绝） | 否 | 否 | 仅在加载携带 Parakeet 音频塔的伴随 GGUF 时支持（`--mmproj` 或 `TS_NEMOTRON_AUDIO_MMPROJ`）；公开的 Omni GGUF 都不附带 | 否 | 否 |
-| 视频 | 否 | 是 | 否 | 否 | 否 | 否 | 否 | 否 |
-| 思维链 | 是 | 是 | 否（不提示） | 是 | 是（始终启用） | 是 | 否 | 是（`assistant to=self` 通道） |
-| 工具调用 | 是（DSML 标记） | 是 | 否（拒绝） | 是 | 是 | 是 | 否 | 是（ATEM XML 标记） |
-| MTP / NextN 投机解码 | DSpark 块级草稿器（独立 GGUF，`--draft-model`） | 是（独立 `gemma4-assistant` 草稿 GGUF） | 否 | 是：Qwen 3.6 与 Qwen 3.8-27B 内嵌 NextN（`--spec`）；Qwen 3.8-27B 还可通过 `--draft-model` 加载 DFlash2 块级草稿器 | gpt-oss-20b DFlash 块级草稿器（独立 GGUF，`--draft-model`） | 是：Nemotron 3.5 MTP 头（主干内的 NextN 块，或通过 `--draft-model` 加载的 MTP GGUF）与 Lightning 的 DFlash / DSpark 块级草稿器（`--draft-model`） | 否 | DFlash 块级草稿器（独立 5 层 GGUF，`--draft-model`，无损） |
-| 融合 QKV | n/a（LoRA 分解的 Q，单个共享 K=V 头） | 是 | 是 | 混合（门控 `attn_q`；递归层输入投影在各部分类型一致时打包为一次乘积） | 是 | 是 | 是 | 否 |
-| 融合单调用 decode | 是（整模型执行器，每个 ubatch 一张图，重放 CUDA 图） | 是（Gemma4ModelDecode） | 是（DiffusionModelDecode + lm-head tail） | 是（共享运行时每步一张图；GGML 后端重放上一步的图） | 是（共享运行时每步一张图） | 是（共享运行时每步一张图） | 否 | 是（GGML CUDA / Vulkan / Metal / CPU 上的常驻整模型 decode 图） |
-| 融合单调用 prefill | 是（同一整模型执行器，分块 ubatch） | 是（整模型 NativeGemma4ModelVerify + 逐层 Gemma4LayerPrefill 回退） | prompt-KV prefill cache | 是（共享运行时每个提示块一张图） | 是（共享运行时每个提示块一张图） | 是（共享运行时每个提示块一张图） | 否 | 是（同一融合内核，分块并在设备端生成 causal+SWA 带状掩码） |
-| 批量 GPU MoE | 是（分组专家内核） | 全 MoE 变体已支持（融合整模型 MoE decode/verify）；混合 dense+MoE 待实现 | 融合单 canvas MoE；并发请求由 diffusion scheduler 批处理 | 是（路由专家与门控共享专家在同一步的图中） | 是（路由专家在每步的图中以 `mul_mat_id` + `add_id` 计算） | 是 | n/a | n/a（稠密 FFN） |
-| 融合视觉编码器 | n/a | 标准 | 标准（沿用 Gemma 4） | 是（FusedVisionAttention + FusedVisionMLP） | n/a | 标准（RADIO ViT） | 标准（Pixtral） | 是（CUDA 上融合视觉块 + flash attention） |
-| 输出解析器 | `DeepSeek4OutputParser`（始终启用） | `Gemma4OutputParser`（始终启用） | `Gemma4OutputParser`（始终启用） | `Qwen35OutputParser` | `HarmonyOutputParser`（始终启用） | `ChatMlOutputParser` | `PassthroughOutputParser` | `MuseGlimmerOutputParser`（始终启用） |
+| 特性 | Gemma 4 | DiffusionGemma | Qwen 3.5 / 3.6 family | GPT OSS | Nemotron-H | Mistral 3 | Muse-Glimmer |
+|---|---|---|---|---|---|---|---|
+| 层类型 | 密集 / MoE | Gemma-4 派生 MoE encoder/decoder | 混合（注意力 + 递归）± MoE | MoE | 混合（Mamba2 + 注意力 + FFN，密集或 MoE） | 密集 | 稠密（52 层，32 Q 头 / 2 KV 头） |
+| 注意力 | SWA + 全局 | 区分 prompt/canvas 的区域感知注意力 | 全 GQA + Sigmoid Gate | SWA-128（偶数层）+ 全注意力，均带 sinks | 全 GQA（无 RoPE） | 全 GQA | 交错 SWA-2048 + NoPE 全注意力层（39 + 13），带 sigmoid 注意力输出门控 |
+| FFN 激活 | GeGLU | Dense GeGLU + top-8 MoE | SwiGLU | SiLUAlphaLimit（带 clamp 的 GLU） | ReLU² | SwiGLU | SwiGLU |
+| RoPE 类型 | NeoX + 比例 / 部分 | NeoX，local/global base | NeoX / MRoPE | NeoX + YaRN | 无 | GPT-J + YaRN | ggml NORM（相邻成对交错），仅用于 SWA 层；全注意力层为 NoPE |
+| QK-norm | 是 | 是 | 是 | 否 | 否 | 否 | 是（每头；Q norm 权重折入了 qk_scale_factor） |
+| V-norm | 是（无权重） | 是（无权重） | 否 | 否 | 否 | 否 | 否 |
+| 投影偏置 | 无 | 无 | 无 | 全部都有 | 无 | 无 | 无 |
+| 每层缩放 | 是 | encoder / decoder 标量 | 否 | 否 | 否 | 否 | 否（改为输出侧 logit 缩放 0.19612 + tanh 软上限 20.0） |
+| Per-Layer Embedding (PLE) | 是 | 否 | 否 | 否 | 否 | 否 | 否 |
+| KV 共享 | 是（尾部若干层） | 去噪多步间复用 prompt-KV | 否 | 否 | 否 | 否 | 否 |
+| Attention sinks | 否 | 否 | 否 | 是 | 否 | 否 | 否 |
+| 环形 KV cache | 是（SWA 层） | 无自回归 KV | 否 | 是（共享运行时在滑动窗口层上保留 768 单元的环，所有后端） | 否 | 否 | 是（共享运行时在 39 个滑动窗口层上保留 2560 单元的环，所有后端） |
+| SSM / 递归层 | 否 | 否 | 是（GatedDeltaNet） | 否 | 是（Mamba2） | 否 | 否 |
+| 共享专家 | 否 | 否 | 是（qwen35moe / qwen3next） | 否 | 是（可选） | 否 | 否（稠密 FFN） |
+| Latent bottleneck FFN | 否 | 否 | 否 | 否 | 是（可选） | 否 | 否 |
+| 位置相关 Q 缩放 | 否 | 否 | 否 | 否 | 否 | 是（与 YaRN 配合） | 否 |
+| 视觉 | 是 | 是（Gemma 4 的 `gemma4v` 视觉塔，来自 mmproj GGUF 或 HF safetensors 分片） | 是 | 否 | 是（Omni） | 是（Pixtral） | 是（稀疏窗口 2D-RoPE ViT，2×2 像素重排） |
+| 音频 | 是 | 否（拒绝） | 否 | 否 | 仅在加载携带 Parakeet 音频塔的伴随 GGUF 时支持（`--mmproj` 或 `TS_NEMOTRON_AUDIO_MMPROJ`）；公开的 Omni GGUF 都不附带 | 否 | 否 |
+| 视频 | 是 | 否 | 否 | 否 | 否 | 否 | 否 |
+| 思维链 | 是 | 否（不提示） | 是 | 是（始终启用） | 是 | 否 | 是（`assistant to=self` 通道） |
+| 工具调用 | 是 | 否（拒绝） | 是 | 是 | 是 | 否 | 是（ATEM XML 标记） |
+| MTP / NextN 投机解码 | 是（独立 `gemma4-assistant` 草稿 GGUF） | 否 | 是：Qwen 3.6 与 Qwen 3.8-27B 内嵌 NextN（`--spec`）；Qwen 3.8-27B 还可通过 `--draft-model` 加载 DFlash2 块级草稿器 | gpt-oss-20b DFlash 块级草稿器（独立 GGUF，`--draft-model`） | 是：Nemotron 3.5 MTP 头（主干内的 NextN 块，或通过 `--draft-model` 加载的 MTP GGUF）与 Lightning 的 DFlash / DSpark 块级草稿器（`--draft-model`） | 否 | DFlash 块级草稿器（独立 5 层 GGUF，`--draft-model`，无损） |
+| 融合 QKV | 是 | 是 | 混合（门控 `attn_q`；递归层输入投影在各部分类型一致时打包为一次乘积） | 是 | 是 | 是 | 否 |
+| 融合单调用 decode | 是（Gemma4ModelDecode） | 是（DiffusionModelDecode + lm-head tail） | 是（共享运行时每步一张图；GGML 后端重放上一步的图） | 是（共享运行时每步一张图） | 是（共享运行时每步一张图） | 否 | 是（GGML CUDA / Vulkan / Metal / CPU 上的常驻整模型 decode 图） |
+| 融合单调用 prefill | 是（整模型 NativeGemma4ModelVerify + 逐层 Gemma4LayerPrefill 回退） | prompt-KV prefill cache | 是（共享运行时每个提示块一张图） | 是（共享运行时每个提示块一张图） | 是（共享运行时每个提示块一张图） | 否 | 是（同一融合内核，分块并在设备端生成 causal+SWA 带状掩码） |
+| 批量 GPU MoE | 全 MoE 变体已支持（融合整模型 MoE decode/verify）；混合 dense+MoE 待实现 | 融合单 canvas MoE；并发请求由 diffusion scheduler 批处理 | 是（路由专家与门控共享专家在同一步的图中） | 是（路由专家在每步的图中以 `mul_mat_id` + `add_id` 计算） | 是 | n/a | n/a（稠密 FFN） |
+| 融合视觉编码器 | 标准 | 标准（沿用 Gemma 4） | 是（FusedVisionAttention + FusedVisionMLP） | n/a | 标准（RADIO ViT） | 标准（Pixtral） | 是（CUDA 上融合视觉块 + flash attention） |
+| 输出解析器 | `Gemma4OutputParser`（始终启用） | `Gemma4OutputParser`（始终启用） | `Qwen35OutputParser` | `HarmonyOutputParser`（始终启用） | `ChatMlOutputParser` | `PassthroughOutputParser` | `MuseGlimmerOutputParser`（始终启用） |
 
 ## 新增模型架构
 

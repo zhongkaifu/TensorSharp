@@ -20,7 +20,7 @@ namespace TensorSharp.GGML
     /// program keeps its graph and memory. Tensor parallelism runs each rank's program on its own device
     /// (<see cref="IRankedGraphExecutor"/>), the ranks' graphs together, reducing at their all-reduce nodes.
     /// </summary>
-    public sealed class GgmlGraphExecutor : IRankedGraphExecutor, IHostStateGraphExecutor
+    public sealed class GgmlGraphExecutor : IRankedGraphExecutor, IHostStateGraphExecutor, IGraphStageHandoff
     {
         private static readonly Dictionary<GgmlBackendType, GgmlGraphExecutor> s_executors = new();
 
@@ -419,8 +419,9 @@ namespace TensorSharp.GGML
 
         /// <summary>Whether <paramref name="ranks"/> ranks of a loopback group run here (TSGgml_TensorParallelInitLoopback on
         /// ggml-cpu or ggml-metal: backend instances on the one device, sums through host memory). A caller that opts in
-        /// checks a sharded program's numerics on one device; it says nothing about multi-device speed, and the decoder
-        /// runtime does not opt in (its loopback fixtures keep the per-op tensor-parallel path).</summary>
+        /// checks a sharded program's numerics on one device; it says nothing about multi-device speed. The decoder runtime
+        /// opts in for a group over a loopback context only (<see cref="GgmlContext.CreateLoopback"/>, which tests and tools
+        /// build); a loopback fixture over any other group keeps the per-op tensor-parallel path.</summary>
         public bool RunsLoopbackRanks(int ranks)
             => Backend is GgmlBackendType.Cpu or GgmlBackendType.Metal && ranks > 1 && GgmlBasicOps.TensorParallelFusedAvailable(ranks);
 
@@ -445,6 +446,11 @@ namespace TensorSharp.GGML
         /// (ggml_ops_graph_builder.cpp's TSGgml_GraphRunRanked over tsg::tp_execute_plans). An exact sum of a partial wider
         /// than the transport's F32 limit runs in pieces of 32,764 floats (a 2048-row prompt chunk's: ~256 collectives).</summary>
         public bool RunRanked(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, out string error)
+            => RunRanked(plans, inputs, exactSums, null, out error);
+
+        /// <summary>The ranked run of one node of a multi-node group (TSGgml_GraphRunRankedDistributed): each boundary's partial,
+        /// summed over this node's ranks, then over the nodes by <paramref name="crossNode"/>.</summary>
+        public bool RunRanked(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, Action<float[], int> crossNode, out string error)
         {
             ArgumentNullException.ThrowIfNull(plans);
             ArgumentNullException.ThrowIfNull(inputs);
@@ -453,6 +459,7 @@ namespace TensorSharp.GGML
             for (int r = 0; r < plans.Length; r++)
             {
                 graphs[r] = plans[r] is Plan p ? p.Graph : throw new ArgumentException("every plan must be this executor's", nameof(plans));
+                p.PrepareRun();
                 GraphRunInputs input = inputs[r];
                 if (!graphs[r].SetCausalMasks(input.Nodes, input.Data, input.Bytes, input.Handles))
                 {
@@ -461,10 +468,13 @@ namespace TensorSharp.GGML
                 }
             }
             bool ok = GgmlGraph.RunRanked(graphs, Array.ConvertAll(inputs, i => i.Nodes), Array.ConvertAll(inputs, i => i.Data),
-                Array.ConvertAll(inputs, i => i.Bytes), exactSums);
-            error = ok ? null : GgmlBasicOps.LastNativeError();
+                Array.ConvertAll(inputs, i => i.Bytes), exactSums, crossNode, out Exception crossNodeFailure);
+            error = ok ? null : crossNodeFailure != null ? $"the cross-node sum failed: {crossNodeFailure.Message}" : GgmlBasicOps.LastNativeError();
             return ok;
         }
+
+        /// <summary>Every GGML context's ranks reduce across nodes through the host (tsg::tp_execute_plans' cross-node hook).</summary>
+        public bool RunsRanksAcrossNodes => true;
 
         /// <summary>How many of <paramref name="plan"/>'s fused regions a device kernel computes instead of their ops (served
         /// when compiled; a region nested in a served one is part of it).</summary>
@@ -519,11 +529,37 @@ namespace TensorSharp.GGML
             }
         }
 
+        /// <summary>ggml_cuda hands a whole-layer stage's kept rows to another device's stage without the host (TSGgml_GraphHandOff):
+        /// through one reused page-locked buffer a pair (never peer to peer: the peer self-test that chose it corrupted the
+        /// process's first stage on virtualized pairs), ordered on the two devices' streams; the next stage's graph copies them
+        /// into its input.</summary>
+        public bool HandsOffTo(IAllocator target) => Backend == GgmlBackendType.Cuda && target is GgmlAllocator;
+
+        public Tensor HandOff(Tensor rows, IAllocator target, out GraphHandOffPath path)
+        {
+            path = GraphHandOffPath.None;
+            if (!HandsOffTo(target) || rows?.Storage is not GgmlKeptOutputStorage kept) return null;
+            var allocator = (GgmlAllocator)target;
+            IntPtr handle = kept.Graph.HandOff(kept.Output, allocator.DeviceId, out int how);
+            if (handle == IntPtr.Zero) return null;
+            long count = rows.ElementCount();
+            var storage = new GgmlHandedRowsStorage(allocator, count, handle);
+            try
+            {
+                path = how switch { 1 => GraphHandOffPath.SameDevice, 3 => GraphHandOffPath.HostStaged, _ => GraphHandOffPath.Peer };
+                return new Tensor(rows.Sizes, rows.Strides, storage, 0);
+            }
+            finally
+            {
+                storage.Release();   // the tensor holds its own reference
+            }
+        }
+
         public void SyncToHost(IntPtr data, long bytes) => GgmlBasicOps.SyncHostBuffer(data, bytes);
 
         public void Invalidate(IntPtr data) => GgmlBasicOps.InvalidateHostBuffer(data);
 
-        private sealed class Plan : IGraphPlan, IGraphPlanCensus
+        private sealed class Plan : IGraphPlan, IGraphPlanCensus, IGraphStageOutputs
         {
             private readonly GgmlGraph _graph;
             private readonly GCHandle[] _pins;
@@ -547,14 +583,49 @@ namespace TensorSharp.GGML
 
             public string LastError { get; private set; }
 
+            /// <summary>The native graph's kept outputs for the next run (<see cref="DeviceOutputs"/>).</summary>
+            internal void PrepareRun()
+            {
+                int[] kept = _deviceOutputs ?? Array.Empty<int>();
+                if (!kept.AsSpan().SequenceEqual(_nativeKept))
+                {
+                    _graph.KeepOutputs(kept);
+                    _nativeKept = (int[])kept.Clone();
+                }
+                _lastKept = _deviceOutputs;
+            }
+
             public bool Run(ReadOnlySpan<int> inputs, ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes)
                 => Run(inputs, data, bytes, default);
 
             public bool Run(ReadOnlySpan<int> inputs, ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes, ReadOnlySpan<object> handles)
             {
+                PrepareRun();
                 if (_graph.SetCausalMasks(inputs, data, bytes, handles) && _graph.Run(inputs, data, bytes)) return true;
                 LastError = GgmlBasicOps.LastNativeError();
                 return false;
+            }
+
+            private int[] _deviceOutputs, _lastKept, _nativeKept = Array.Empty<int>();
+
+            /// <summary>The outputs the next runs leave on the device (a stage's rows for the next stage; the others are read
+            /// back as usual).</summary>
+            public int[] DeviceOutputs
+            {
+                get => _deviceOutputs;
+                set => _deviceOutputs = value;
+            }
+
+            /// <summary>Kept output <paramref name="index"/> of the last run: a name for it that <see cref="HandOff"/> copies to the
+            /// next stage's device (it has no host values).</summary>
+            public Tensor TakeOutput(int index)
+            {
+                if (_lastKept == null || Array.IndexOf(_lastKept, index) < 0)
+                    throw new InvalidOperationException($"ggml plan output {index} was read back to the host, not kept on the device.");
+                long count = Outputs[index].LongLength;
+                var storage = new GgmlKeptOutputStorage(null, _graph, index, count);
+                try { return new Tensor(new[] { count }, new[] { 1L }, storage, 0); }
+                finally { storage.Release(); }
             }
 
             public bool IsLeafResident(int node) => _graph.IsResident(node);
@@ -570,7 +641,7 @@ namespace TensorSharp.GGML
                     if (_census != null) return _census;
                     long[] v = _graph.Census();
                     if (v == null) return null;
-                    _census = new GraphPlanCensus(v[0], v[1], v[2], v[3], v[4], v[5]);
+                    _census = new GraphPlanCensus(v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
                     return _census;
                 }
             }

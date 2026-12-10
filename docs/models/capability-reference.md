@@ -66,8 +66,7 @@ For a guided introduction to Qwen inference and agentic runtimes, see
 
 | Architecture | Card | Verified download (HF) | Source class | GGUF keys | Modalities | Reasoning | Tools | Batched / paged forward | Notable acceleration |
 |---|---|---|---|---|---|---|---|---|---|
-| DeepSeek V4.1 Flash | [deepseek41.md](deepseek41.md) | [repaired smalinin Q2_K/Q5_K checkpoint](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF/tree/d1de55c19f95172c882906cc83c0e55932d26a63/Q2_K-Q5), ten shards / 312.349 GiB with embedded Engram; [validation status](../deepseek41_validation.md) | `DeepSeek4Model` with a dedicated native V4.1 graph, plus the pure-C# `DeepSeek4CpuExecutor`, which implements that same V4.1 graph for `--backend cpu` | `deepseek41` | Text; image and video through the separately prepared vision companion (`--mmproj`; it is native, so it needs a ggml backend — `LoadVisionEncoder` throws on `--backend cpu`), audio rejected with HTTP 400 | Reference-format renderer | Spaced DSML; model-level validation tracked separately | Per-sequence slots; token-batched fused CUDA decode with per-slot fallbacks | `ggml_cuda`, layer placement, CPU MoE, and experimental routed-MoE TP; attention/distributed TP remain unimplemented, and V4.1 DSpark is experimental (`--draft-model` loads a `deepseek41-dspark` drafter on `ggml_cuda` / `ggml_cpu` only; initial text/image HTTP probes with trained weights passed using two-GPU layer split on `ggml_cuda`; broad quality and throughput remain unqualified). `--backend ggml_cpu` (the same native graph on scalar ggml kernels) and `--backend cpu` (the pure-C# executor, with no ggml, no native library and no GPU) are correctness and portability paths, not serving paths |
-| DeepSeek V4 Flash | [deepseek4.md](deepseek4.md) | [unsloth/DeepSeek-V4-Flash-0731-GGUF](https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF) (multi-shard per quant directory; point `--model` at the `-00001-of-` shard). DSpark drafters: [MODEL_DOWNLOADS.md](../../MODEL_DOWNLOADS.md#dspark-drafters) | `DeepSeek4Model` (+ `DeepSeek4CudaExecutor`, `DeepSeek4CpuExecutor`) | `deepseek4` | Text | Yes | Yes (DSML markup) | Native per-sequence slots (`DeepSeek4Model.PerSeqCache.cs`) rather than `IBatchedPagedModel` — servable with continuous batching through the same engine | Three whole-model executors (direct CUDA, native ggml, pure C#), whole-layer placement across N local GPUs with `--layer-split N` (default: one device), on-device compressed KV state (SWA ring + CSA/HCA + lightning indexer), shape-signature graph cache replaying a captured CUDA graph, fused decode index-gather over `[ring \| top-512]` K, and DSpark block speculative decoding (1.3–1.4× decode) |
+| DeepSeek V4.1 Flash | [deepseek41.md](deepseek41.md) | [repaired smalinin Q2_K/Q5_K checkpoint](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF/tree/d1de55c19f95172c882906cc83c0e55932d26a63/Q2_K-Q5), ten shards / 312.349 GiB with embedded Engram; [validation status](../deepseek41_validation.md) | `DeepSeek41RuntimeModel` on the shared decoder runtime, on every backend | `deepseek41` | Text; image and video through the separately prepared vision companion (`--mmproj`), on every backend; audio rejected with HTTP 400 | Reference-format renderer | Spaced DSML; model-level validation tracked separately | The shared runtime's per-request slots, unified steps and radix prefix cache | `ggml_cuda` serves and is the only backend measured with a full checkpoint; layer split, TP and their hybrid on multi-device backends, multi-node on `ggml_cuda` only; host experts (`--n-cpu-moe`); n-gram and DSpark speculation on every backend. `--backend ggml_cpu` and `--backend cpu` are correctness and portability paths, not serving paths |
 | Qwen4-35B-A3B | [Metal GGUF preset](../../config/qwen4-35b-a3b.json) (UD-Q4_K_XL), [CUDA GGUF preset](../../config/qwen4-35b-a3b-cuda.json) (UD-IQ4_XS), [Blackwell ModelOpt NVFP4 Safetensors preset](../../config/local/qwen4-35b-a3b-blackwell-nvfp4.json), or a local native BF16 snapshot. See [the model card](qwen4.md) for pinned weights and the projector. | `Qwen4ExpRuntimeModel` (shared decoder runtime) | `qwen4exp` | Text with GGUF or Safetensors. Image and sampled video use the matching GGUF projector. | Yes (Qwen4 compact framing and effort mapping) | Yes (Qwen XML / JSON) | Shared runtime slots with Metal and CUDA concurrency checks | 40 blocks, 256 experts, PLE/QSA, merged projections, `qwen4` pre-tokenizer. Embedded MTP is available with supported GGUF releases. |
 | Qwen 3.8 Flash Next | [qwen38-flash-next.md](qwen38-flash-next.md) | [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) (multi-shard; point `--model` at the `-00001-of-` shard) | `Qwen4ExpRuntimeModel` (shared decoder runtime: GGML backends, cpu and cuda) | `qwen4exp` | Text + image + video (`video_url`) | Yes | Yes | Slots on the shared runtime (every backend) | One graph per step (hyper-connections, PLE, QSA dense to the indexer budget then block-selecting, MoE with host seams and tiers), Metal prompt kernels as device operations; IMRoPE vision with QSA over media positions; prefix cache across media spans; MTP head (`--draft-model mtp-*.gguf`) and DFlash2 speculation; `--tp N` as per-rank graphs on cuda / ggml_cuda, `--layer-split N` and their hybrid (every stage's layers as per-rank graphs); see the model card for validation limits |
 | GLM 5.x | [glm.md](glm.md) | [unsloth/GLM-5.2-GGUF](https://huggingface.co/unsloth/GLM-5.2-GGUF), [unsloth/GLM-5.3-GGUF](https://huggingface.co/unsloth/GLM-5.3-GGUF) (UD-Q2_K_XL is seven shards, 236.4 GiB), [unsloth/GLM-5.3-Flash-GGUF](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) (multi-shard per quant directory; point `--model` at the `-00001-of-` shard) | `GlmDsaModel` (+ the native `ggml_ops_glm_dsa.cpp` whole-model executor); GLM-5.3 (the same 79-block `glm-dsa` shape as 5.2, 256 experts, text only) loads on the GLM-5.2 path with no new code and no new flag — see the [card](glm.md#glm-53-glm-dsa) | `glm-dsa` (GLM-5.2 and GLM-5.3), `glm5next` (5.3-Flash) — one architecture descriptor serves all three, Flash vs non-Flash being a single boolean on `general.architecture` | Text (5.2 and 5.3 — the 5.3 repo publishes no mmproj at any quant, and `LoadVisionEncoder` warns and ignores an `--mmproj` on `glm-dsa` instead of failing the run); text + image (5.3-Flash via `mmproj`) | Yes | Yes (XML tool calls) | Native per-sequence slots (`TSGgml_GlmSlotAlloc`) rather than `IBatchedPagedModel` — servable with continuous batching through the same engine | Native whole-model ggml executor and a pure-C# per-op reference (GLM 5.2, GLM-5.3 and GLM-5.3-Flash all run on `--backend cpu`, but it is a reference implementation to A/B against rather than bit-parity: on GLM-5.3-Flash the prefill-logit cosine is 0.9567 against `ggml_cpu` and the greedy token differs — see the [card](glm.md#glm-53-flash-on---backend-cpu)), automatic whole-layer placement with `--layer-split N` **or** Megatron tensor parallelism (`--tp N`: column/row-parallel heads, every routed expert split row-wise), `--cpu-moe` host-resident experts served straight from the GGUF mapping, MLA weight absorption with a 576-wide cache row, DSA lightning indexer with a selection reused across 57 of 78 layers, and a shape-keyed graph cache replaying a captured CUDA graph; on GLM-5.3 the `blk.78` NextN block drafts with `--spec` with single-device or explicit `--layer-split N` placement (no active tensor parallelism), because it ships no LM head of its own and borrows the trunk LM head, which `--tp` splits column-wise |
@@ -149,14 +148,13 @@ rollback core is
 `SpeculativeExecution`; per-architecture mechanics are in the Qwen 3.5/3.6 (§12)
 and Gemma 4 (§12) cards.
 
-DeepSeek V4 plugs a *block* drafter into that same core: its DSpark support module
-ships as a separate GGUF loaded with `--draft-model` (on both the CLI and the server)
-and proposes a whole block of tokens per step instead of one at a time. Because the
-drafter's weights must be counted by the layer split, it is passed to
-`ModelBase.Create()` at load time rather than attached afterwards. See the
-[DeepSeek V4 card](deepseek4.md#dspark-speculative-decoding). DeepSeek V4.1 accepts
-only a `deepseek41-dspark` drafter, on `ggml_cuda` or `ggml_cpu`; that path is
-experimental; initial text/image HTTP probes with trained weights passed using two-GPU layer split on `ggml_cuda`; broad quality and throughput remain unqualified.
+DeepSeek V4.1 plugs a *block* drafter into that same core: its DSpark drafter
+(a `deepseek41-dspark` file or the 1017 `dflash` export) ships as a separate GGUF loaded
+with `--draft-model` (on both the CLI and the server) and proposes a whole block of
+tokens per step instead of one at a time. Because the drafter's weights must be counted
+by the layer split, it is passed to `ModelBase.Create()` at load time rather than
+attached afterwards. It runs on every backend as the shared block drafter, with the
+target family's own blocks as its stages (see the [DeepSeek V4.1 card](deepseek41.md#speculation-n-gram-and-dspark)).
 Muse-Glimmer (DFlash / DFlash2), Qwen 3.8-27B (DFlash2) and GPT OSS (the gpt-oss-20b DFlash drafter) also take block drafters
 through `--draft-model`. MiniMax-M3.1 takes its DSpark drafter (a `dflash` GGUF with a Markov head) the same way;
 its native executor loads it with the target on a layer split and refuses it under `--tp`
@@ -164,43 +162,43 @@ its native executor loads it with the target on a layer split and refuses it und
 
 A weight-free n-gram (prompt-lookup) speculator, selected with `--spec-type ngram`,
 needs no drafter and runs on the Qwen 3.5 family, Gemma 4, GLM 5.x, Qwen 3.8
-Flash Next, Muse-Glimmer, Nemotron-H, GPT OSS, Muse Spark (its only speculator) and MiniMax-M3.1 (layer split only), and on DeepSeek V4 / V4.1 only while their drafter is
-loaded. It does not run on Mistral 3 or Hunyuan Dense. Nemotron-H takes the published Nemotron 3.5
+Flash Next, Muse-Glimmer, Nemotron-H, GPT OSS, Muse Spark (its only speculator), MiniMax-M3.1 (layer split only) and DeepSeek V4.1.
+It does not run on Mistral 3 or Hunyuan Dense. Nemotron-H takes the published Nemotron 3.5
 Lightning DFlash / DSpark block drafters through `--draft-model`; see
 [speculative decoding](../speculative_decoding.md#nemotron-h-refuses-speculation).
 
 ## Architecture comparison
 
-| Feature | DeepSeek V4 | Gemma 4 | DiffusionGemma | Qwen 3.5 / 3.6 family | GPT OSS | Nemotron-H | Mistral 3 | Muse-Glimmer |
-|---|---|---|---|---|---|---|---|---|
-| Layer type | MoE (256 routed experts, top-6 + 1 shared) | Dense / MoE | Gemma-4-derived MoE encoder/decoder | Hybrid (Attn + Recurrent) ± MoE | MoE | Hybrid (Mamba2 + Attn + FFN, dense or MoE) | Dense | Dense (52 layers, 32 Q / 2 KV heads) |
-| Attention | Raw SWA-128 + compressed CSA 4:1 / HCA 128:1 (lightning-indexer top-512 on CSA layers) | SWA + Global | Region-aware prompt/canvas attention | Full GQA + Sigmoid Gate | SWA-128 (even layers) + full, both with sinks | Full GQA (no RoPE) | Full GQA | Interleaved SWA-2048 + full NoPE layers (39 + 13), sigmoid attention output gate |
-| FFN activation | SwiGLU with a per-layer clamp | GeGLU | Dense GeGLU + top-8 MoE | SwiGLU | SiLUAlphaLimit (clamped GLU) | ReLU² | SwiGLU | SwiGLU |
-| RoPE variant | Interleaved-pair + YaRN; separate raw and compress bases, inverted after attention | NeoX + proportional / partial | NeoX, local/global bases | NeoX / MRoPE | NeoX + YaRN | None | GPT-J + YaRN | ggml NORM (interleaved pairs) on the SWA layers only; the full layers are NoPE |
-| QK-norm | Q only (per-head RMS) | Yes | Yes | Yes | No | No | No | Yes (per-head; the Q norm carries the folded qk_scale_factor) |
-| V-norm | No | Yes (unweighted) | Yes (unweighted) | No | No | No | No | No |
-| Bias in projections | No (router selection bias only) | No | No | No | Yes (all linear) | No | No | No |
-| Per-layer scaling | No (per-layer swiglu clamp and compress ratio instead) | Yes | Encoder / decoder scalars | No | No | No | No | No (logit scale 0.19612 + tanh softcap 20.0 on the output instead) |
-| Per-Layer Embedding (PLE) | No | Yes | No | No | No | No | No | No |
-| KV sharing | Yes (one shared 512-dim K=V head for all queries) | Yes (tail layers) | Prompt-KV cache across denoising steps | No | No | No | No | No |
-| Attention sinks | Yes | No | No | No | Yes | No | No | No |
-| Circular KV cache | Yes (raw SWA-128 ring) | Yes (SWA layers) | No autoregressive KV | No | Yes (the shared runtime's 768-cell rings on the sliding-window layers, every backend) | No | No | Yes (the shared runtime's 2560-cell rings on the 39 sliding-window layers, every backend) |
-| SSM / recurrent layers | No (4-stream hyper-connections replace the plain residual) | No | No | Yes (GatedDeltaNet) | No | Yes (Mamba2) | No | No |
-| Shared experts | Yes | No | No | Yes (qwen35moe / qwen3next) | No | Yes (optional) | No | No (dense FFN) |
-| Latent bottleneck FFN | No (LoRA-factored Q / output projections instead) | No | No | No | No | Yes (optional) | No | No |
-| Position-dependent Q scaling | No | No | No | No | No | No | Yes (with YaRN) | No |
-| Vision | No | Yes | Yes (Gemma 4's `gemma4v` tower, from an mmproj GGUF or the HF safetensors shard) | Yes | No | Yes (Omni) | Yes (Pixtral) | Yes (sparse-window 2D-RoPE ViT with 2×2 pixel shuffle) |
-| Audio | No | Yes | No (refused) | No | No | Only with a companion GGUF carrying the Parakeet tower (`--mmproj` or `TS_NEMOTRON_AUDIO_MMPROJ`); the public Omni GGUFs ship none | No | No |
-| Video | No | Yes | No | No | No | No | No | No |
-| Thinking | Yes | Yes | No (not prompted) | Yes | Yes (always) | Yes | No | Yes (`assistant to=self` channel) |
-| Tool calling | Yes (DSML markup) | Yes | No (refused) | Yes | Yes | Yes | No | Yes (ATEM XML markup) |
-| MTP / NextN speculative decoding | DSpark block drafter (separate GGUF via `--draft-model`) | Yes (separate `gemma4-assistant` draft GGUF) | No | Yes: embedded NextN on Qwen 3.6 and Qwen 3.8-27B (`--spec`); a DFlash2 block drafter via `--draft-model` on Qwen 3.8-27B | gpt-oss-20b DFlash block drafter (separate GGUF via `--draft-model`) | Yes: the Nemotron 3.5 MTP head (the trunk's NextN block, or an MTP GGUF via `--draft-model`) and the Lightning DFlash / DSpark block drafters (`--draft-model`) | No | DFlash block drafter (separate 5-layer GGUF via `--draft-model`, lossless) |
-| Fused QKV | n/a (LoRA-factored Q, single shared K=V head) | Yes | Yes | Mixed (gated `attn_q`; the recurrent in-projection packed into one product where its parts share a type) | Yes | Yes | Yes | No |
-| Fused single-graph decode | Yes (whole-model executor, one graph per ubatch, CUDA-graph replayed) | Yes (Gemma4ModelDecode) | Yes (DiffusionModelDecode + lm-head tail) | Yes (one graph a step on the shared runtime; GGML backends replay the previous step's graph) | Yes (one graph a step on the shared runtime) | Yes (one graph a step on the shared runtime) | No | Yes (persistent whole-model decode graph on GGML CUDA / Vulkan / Metal / CPU) |
-| Fused single-graph prefill | Yes (same whole-model executor, chunked ubatches) | Yes (whole-model NativeGemma4ModelVerify + per-layer Gemma4LayerPrefill fallback) | Prompt-KV prefill cache | Yes (one graph a prompt chunk on the shared runtime) | Yes (one graph a prompt chunk on the shared runtime) | Yes (one graph a prompt chunk on the shared runtime) | No | Yes (same fused kernel, chunked with on-device causal+SWA band masks) |
-| Batched GPU MoE | Yes (grouped expert kernels) | Yes for all-MoE variants (fused whole-model MoE decode/verify); mixed dense+MoE pending | Fused per-canvas MoE; concurrent requests batched by diffusion scheduler | Yes (routed experts and the gated shared expert in the step's graph) | Yes (routed experts via `mul_mat_id` + `add_id` in the step's graph) | Yes | n/a | n/a (dense FFN) |
-| Fused vision encoder | n/a | Standard | Standard (Gemma 4's) | Yes (FusedVisionAttention + FusedVisionMLP) | n/a | Standard (RADIO ViT) | Standard (Pixtral) | Yes (fused vision block + flash attention on CUDA) |
-| Output parser | `DeepSeek4OutputParser` (always required) | `Gemma4OutputParser` (always required) | `Gemma4OutputParser` (always required) | `Qwen35OutputParser` | `HarmonyOutputParser` (always required) | `ChatMlOutputParser` | `PassthroughOutputParser` | `MuseGlimmerOutputParser` (always required) |
+| Feature | Gemma 4 | DiffusionGemma | Qwen 3.5 / 3.6 family | GPT OSS | Nemotron-H | Mistral 3 | Muse-Glimmer |
+|---|---|---|---|---|---|---|---|
+| Layer type | Dense / MoE | Gemma-4-derived MoE encoder/decoder | Hybrid (Attn + Recurrent) ± MoE | MoE | Hybrid (Mamba2 + Attn + FFN, dense or MoE) | Dense | Dense (52 layers, 32 Q / 2 KV heads) |
+| Attention | SWA + Global | Region-aware prompt/canvas attention | Full GQA + Sigmoid Gate | SWA-128 (even layers) + full, both with sinks | Full GQA (no RoPE) | Full GQA | Interleaved SWA-2048 + full NoPE layers (39 + 13), sigmoid attention output gate |
+| FFN activation | GeGLU | Dense GeGLU + top-8 MoE | SwiGLU | SiLUAlphaLimit (clamped GLU) | ReLU² | SwiGLU | SwiGLU |
+| RoPE variant | NeoX + proportional / partial | NeoX, local/global bases | NeoX / MRoPE | NeoX + YaRN | None | GPT-J + YaRN | ggml NORM (interleaved pairs) on the SWA layers only; the full layers are NoPE |
+| QK-norm | Yes | Yes | Yes | No | No | No | Yes (per-head; the Q norm carries the folded qk_scale_factor) |
+| V-norm | Yes (unweighted) | Yes (unweighted) | No | No | No | No | No |
+| Bias in projections | No | No | No | Yes (all linear) | No | No | No |
+| Per-layer scaling | Yes | Encoder / decoder scalars | No | No | No | No | No (logit scale 0.19612 + tanh softcap 20.0 on the output instead) |
+| Per-Layer Embedding (PLE) | Yes | No | No | No | No | No | No |
+| KV sharing | Yes (tail layers) | Prompt-KV cache across denoising steps | No | No | No | No | No |
+| Attention sinks | No | No | No | Yes | No | No | No |
+| Circular KV cache | Yes (SWA layers) | No autoregressive KV | No | Yes (the shared runtime's 768-cell rings on the sliding-window layers, every backend) | No | No | Yes (the shared runtime's 2560-cell rings on the 39 sliding-window layers, every backend) |
+| SSM / recurrent layers | No | No | Yes (GatedDeltaNet) | No | Yes (Mamba2) | No | No |
+| Shared experts | No | No | Yes (qwen35moe / qwen3next) | No | Yes (optional) | No | No (dense FFN) |
+| Latent bottleneck FFN | No | No | No | No | Yes (optional) | No | No |
+| Position-dependent Q scaling | No | No | No | No | No | Yes (with YaRN) | No |
+| Vision | Yes | Yes (Gemma 4's `gemma4v` tower, from an mmproj GGUF or the HF safetensors shard) | Yes | No | Yes (Omni) | Yes (Pixtral) | Yes (sparse-window 2D-RoPE ViT with 2×2 pixel shuffle) |
+| Audio | Yes | No (refused) | No | No | Only with a companion GGUF carrying the Parakeet tower (`--mmproj` or `TS_NEMOTRON_AUDIO_MMPROJ`); the public Omni GGUFs ship none | No | No |
+| Video | Yes | No | No | No | No | No | No |
+| Thinking | Yes | No (not prompted) | Yes | Yes (always) | Yes | No | Yes (`assistant to=self` channel) |
+| Tool calling | Yes | No (refused) | Yes | Yes | Yes | No | Yes (ATEM XML markup) |
+| MTP / NextN speculative decoding | Yes (separate `gemma4-assistant` draft GGUF) | No | Yes: embedded NextN on Qwen 3.6 and Qwen 3.8-27B (`--spec`); a DFlash2 block drafter via `--draft-model` on Qwen 3.8-27B | gpt-oss-20b DFlash block drafter (separate GGUF via `--draft-model`) | Yes: the Nemotron 3.5 MTP head (the trunk's NextN block, or an MTP GGUF via `--draft-model`) and the Lightning DFlash / DSpark block drafters (`--draft-model`) | No | DFlash block drafter (separate 5-layer GGUF via `--draft-model`, lossless) |
+| Fused QKV | Yes | Yes | Mixed (gated `attn_q`; the recurrent in-projection packed into one product where its parts share a type) | Yes | Yes | Yes | No |
+| Fused single-graph decode | Yes (Gemma4ModelDecode) | Yes (DiffusionModelDecode + lm-head tail) | Yes (one graph a step on the shared runtime; GGML backends replay the previous step's graph) | Yes (one graph a step on the shared runtime) | Yes (one graph a step on the shared runtime) | No | Yes (persistent whole-model decode graph on GGML CUDA / Vulkan / Metal / CPU) |
+| Fused single-graph prefill | Yes (whole-model NativeGemma4ModelVerify + per-layer Gemma4LayerPrefill fallback) | Prompt-KV prefill cache | Yes (one graph a prompt chunk on the shared runtime) | Yes (one graph a prompt chunk on the shared runtime) | Yes (one graph a prompt chunk on the shared runtime) | No | Yes (same fused kernel, chunked with on-device causal+SWA band masks) |
+| Batched GPU MoE | Yes for all-MoE variants (fused whole-model MoE decode/verify); mixed dense+MoE pending | Fused per-canvas MoE; concurrent requests batched by diffusion scheduler | Yes (routed experts and the gated shared expert in the step's graph) | Yes (routed experts via `mul_mat_id` + `add_id` in the step's graph) | Yes | n/a | n/a (dense FFN) |
+| Fused vision encoder | Standard | Standard (Gemma 4's) | Yes (FusedVisionAttention + FusedVisionMLP) | n/a | Standard (RADIO ViT) | Standard (Pixtral) | Yes (fused vision block + flash attention on CUDA) |
+| Output parser | `Gemma4OutputParser` (always required) | `Gemma4OutputParser` (always required) | `Qwen35OutputParser` | `HarmonyOutputParser` (always required) | `ChatMlOutputParser` | `PassthroughOutputParser` | `MuseGlimmerOutputParser` (always required) |
 
 ## Adding a new architecture
 

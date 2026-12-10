@@ -402,14 +402,29 @@ namespace TensorSharp.Graph
         /// in rank order, compiled for consecutive devices. <paramref name="exactSums"/>: sum the partials in F32 whatever the
         /// transport would round (a fast transport may carry large sums in BF16).</summary>
         bool RunRanked(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, out string error);
+
+        /// <summary>
+        /// <see cref="RunRanked(IGraphPlan[], GraphRunInputs[], bool, out string)"/> for one node of a multi-node tensor-parallel
+        /// group: each boundary's partial, once this node's ranks are summed (a gathered exchange's other nodes' shares zeros), is
+        /// summed over the nodes by <paramref name="crossNode"/> (in place, count floats) before every local rank takes it. An
+        /// executor that cannot reduce across nodes refuses (the default).
+        /// </summary>
+        bool RunRanked(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, Action<float[], int> crossNode, out string error)
+        {
+            if (crossNode == null) return RunRanked(plans, inputs, exactSums, out error);
+            error = $"{GetType().Name} reduces no ranks across nodes";
+            return false;
+        }
+
+        /// <summary>Whether this executor reduces its ranks across nodes (the reducer overload of RunRanked).</summary>
+        bool RunsRanksAcrossNodes => false;
     }
 
-    /// <summary>A plan whose outputs can stay on the device: set <see cref="KeepTensors"/> before a run and
-    /// take each output as a tensor after it (no host copy, no wait for the device).</summary>
-    public interface IGraphTensorOutputs
+    /// <summary>A plan that can leave a whole-layer stage's rows on its device for the next stage (<see cref="DeviceOutputs"/>,
+    /// then <see cref="TakeOutput"/> of those, which an <see cref="IGraphStageHandoff"/> hands over). The GGML plans are only
+    /// this: every other output of theirs is read back to the host.</summary>
+    public interface IGraphStageOutputs
     {
-        bool KeepTensors { get; set; }
-
         /// <summary>Output <paramref name="index"/> of the last run (the caller owns it).</summary>
         Tensor TakeOutput(int index);
 
@@ -425,6 +440,13 @@ namespace TensorSharp.Graph
             get => null;
             set { if (value != null) throw new NotSupportedException($"{GetType().Name} reads every output back to the host."); }
         }
+    }
+
+    /// <summary>A plan whose outputs can stay on the device: set <see cref="KeepTensors"/> before a run and
+    /// take each output as a tensor after it (no host copy, no wait for the device).</summary>
+    public interface IGraphTensorOutputs : IGraphStageOutputs
+    {
+        bool KeepTensors { get; set; }
     }
 
     /// <summary>How a stage's rows reached the next stage's device (<see cref="IGraphStageHandoff.HandOff"/>).</summary>
@@ -520,10 +542,13 @@ namespace TensorSharp.Graph
     /// that run a kernel (not a view, reshape, permute or transpose), and the leaves besides the inputs that every run copies to
     /// the device and back (ggml: states and weights placed in the graph's compute memory) with their bytes.
     /// </summary>
+    /// <param name="ComputeBytes">The device bytes the plan keeps for its intermediates between runs (a replayable GGML graph's own
+    /// compute allocator; 0 where unknown): the decoder's graph cache bounds its device memory by them.</param>
     public readonly record struct GraphPlanCensus(long Nodes, long Kernels, long LeafUploads, long LeafUploadBytes, long LeafDownloads,
-        long LeafDownloadBytes);
+        long LeafDownloadBytes, long ComputeBytes = 0);
 
-    /// <summary>A plan that reports its <see cref="GraphPlanCensus"/>. Read only by censuses: nothing the runtime decides.</summary>
+    /// <summary>A plan that reports its <see cref="GraphPlanCensus"/>. Read by censuses, and its compute bytes by the decoder's graph
+    /// cache (nothing else the runtime decides).</summary>
     public interface IGraphPlanCensus
     {
         /// <summary>One run's census, or null where the plan does not know it yet (a graph built on its first run).</summary>

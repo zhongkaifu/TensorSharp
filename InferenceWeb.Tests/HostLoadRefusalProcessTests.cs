@@ -149,9 +149,9 @@ public class HostLoadRefusalProcessTests : IDisposable
     }
 
     /// <summary>
-    /// <c>--backend cuda</c> runs the stages of a distributed <c>--layer-split</c> for DeepSeek V4.1 only (the
-    /// direct-CUDA engine's, Dsv4CudaEngine.Distributed.cs). Both hosts still refuse it for another architecture,
-    /// from the checkpoint's header, before a GPU is initialized or a peer contacted (these peers do not exist).
+    /// <c>--backend cuda</c> runs the stages of a distributed <c>--layer-split</c> only for the families that declare it
+    /// there. Both hosts refuse it for another architecture, from the checkpoint's header, before a GPU is initialized or
+    /// a peer contacted (these peers do not exist).
     /// </summary>
     [Fact]
     public void BothHosts_CudaDistributedLayerSplit_IsRefusedForArchitecturesWithoutDirectCudaStages()
@@ -314,6 +314,21 @@ public class HostLoadRefusalProcessTests : IDisposable
 
         AssertRefused(run, "is not a Qwen-Image-2.1 diffusion transformer");
         Assert.Contains("docs/models/qwenimage21.md", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>DeepSeek V4 support was removed on 2026-12-04 (docs/design/deepseek-unified.md D16): a <c>deepseek4</c>
+    /// checkpoint is one refusal line on both hosts that names the removal and the supported DeepSeek V4.1, not an unknown
+    /// architecture.</summary>
+    [Fact]
+    public void BothHosts_DeepSeekV4Checkpoint_IsRefusedAsRemoved()
+    {
+        string model = WriteGguf("DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00001-of-00003.gguf", "deepseek4", new[] { "token_embd.weight" });
+        foreach (HostRun run in new[] { RunCli(model), RunServer(model) })
+        {
+            AssertRefused(run, "DeepSeek V4 support was removed on 2026-12-04");
+            Assert.Contains("DeepSeek V4.1 Flash (general.architecture 'deepseek41'", run.Stderr, StringComparison.Ordinal);
+            Assert.DoesNotContain("Unsupported architecture", run.Stderr, StringComparison.Ordinal);
+        }
     }
 
     // ---- the Qwen-Image-2.1 checkpoint declaration (--qwen-image-variant) ---------------

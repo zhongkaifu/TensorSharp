@@ -4,6 +4,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using TensorSharp.GGML;
+using TensorSharp.Runtime;
 
 namespace TensorSharp.Models;
 
@@ -13,13 +14,88 @@ public abstract partial class ModelBase
     private IAllocator[] _layerAllocators;
 
     /// <summary>Initialize a family-independent dense layer pipeline after reading Config.</summary>
-    /// <summary>Whether a tensor's bytes weigh in the whole-layer balance: a weight no device holds (Flash Next's 28.8 GB
-    /// PLE table, read from the mapping) does not - counted as the head's, it left the last of two A40s 10 of 48 layers.</summary>
-    protected virtual bool CountsInLayerBalance(string tensorName) => true;
+    /// <summary>What a tensor weighs in the whole-layer balance: the bytes its device holds (<paramref name="residentBytes"/>
+    /// by default). A weight no device holds (Flash Next's 28.8 GB PLE table, read from the mapping) weighs nothing - counted
+    /// as the head's, it left the last of two A40s 10 of 48 layers.</summary>
+    protected virtual long LayerBalanceBytes(string tensorName, long residentBytes) => residentBytes;
+
+    /// <summary>The whole-layer balance's weights: each layer's tensors, the embedding and the head (with the embedding when no
+    /// separate output weight exists, and <paramref name="lastStageExtra"/>), each tensor at what <paramref name="weigh"/> says
+    /// of its resident bytes (quantized bytes, or F32 elements x 4).</summary>
+    internal static (long[] Layers, long Embedding, long Head) LayerBalanceTable(GgufFile gguf, int numLayers,
+        Func<GgufTensorInfo, bool> quantized, Func<string, long, long> weigh, long lastStageExtra)
+    {
+        var bytes = new long[numLayers];
+        long embedding = 0, head = 0;
+        foreach (var info in gguf.Tensors.Values)
+        {
+            long resident = weigh(info.Name, quantized(info) ? gguf.GetTensorByteCount(info) : checked(info.NumElements * 4));
+            if (resident <= 0) continue;
+            if (LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer < bytes.Length)
+                bytes[layer] = checked(bytes[layer] + resident);
+            else if (info.Name == "token_embd.weight") embedding = checked(embedding + resident);
+            else head = checked(head + resident);
+        }
+        if (!gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
+        head = checked(head + lastStageExtra);
+        return (bytes, embedding, head);
+    }
+
+    /// <summary>A stage's layers as "[first, end)" per local stage of <paramref name="plan"/> (tests, reports).</summary>
+    internal static string DescribeStages(LayerSplitPlan plan)
+    {
+        var parts = new List<string>();
+        int start = plan.FirstLayer;
+        for (int layer = plan.FirstLayer; layer < plan.EndLayer; layer++)
+            if (layer + 1 == plan.EndLayer || plan.LocalRank(layer + 1) != plan.LocalRank(layer))
+            {
+                parts.Add($"[{start}, {layer + 1})");
+                start = layer + 1;
+            }
+        return string.Join(" ", parts);
+    }
+
+    /// <summary>One line with the balanced stages and their weights; where a family weighed a tensor below its resident bytes
+    /// (<see cref="LayerBalanceBytes"/>), also the stages the resident bytes would have given.</summary>
+    private void ReportLayerBalance(long[] bytes, long embedding, long head, bool driverLast)
+    {
+        static string Gib(long b) => (b / (double)(1L << 30)).ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+        var weights = new long[LayerSplitDegree];
+        for (int layer = 0; layer < bytes.Length; layer++) weights[LayerPlacement.LocalRank(layer)] += bytes[layer];
+        weights[0] += embedding;
+        weights[^1] += head;
+        string line = $"  Layer split by weight: {DescribeStages(LayerPlacement)} ({string.Join(", ", weights.Select(Gib))} GiB weighed)";
+        var (whole, wholeEmbedding, wholeHead) = LayerBalanceTable(_gguf, Config.NumLayers, IsQuantizedLinearWeight,
+            (name, resident) => LayerBalanceBytes(name, resident) <= 0 ? 0 : resident, LastStageExtraBalanceBytes);
+        if (!whole.AsSpan().SequenceEqual(bytes) || wholeHead != head)
+        {
+            LayerSplitPlan resident = LayerSplitPlan.CreateWeighted(whole, LayerSplitDegree, 0, 1, wholeEmbedding, wholeHead, driverLast, StageCutAllowed);
+            line += $"; weighed at their resident bytes: {DescribeStages(resident)}";
+        }
+        Console.WriteLine(line + ".");
+    }
+
+    /// <summary>Bytes the last stage holds beside its layers and the head when the whole-layer balance is planned (a drafter
+    /// named for this load, attached after the plan on the head's stage: the 1017's 7.6 GB DSpark drafter left the last of
+    /// four A40s no memory for its programs).</summary>
+    protected virtual long LastStageExtraBalanceBytes => 0;
+
+    /// <summary>Tests: where else a whole-layer stage may not start in this flow (false: no cut there), so a test can place a
+    /// cut the planner's balance would not reach (inside a span a later stage reads).</summary>
+    internal static readonly System.Threading.AsyncLocal<Func<int, bool>> StageCutsForTests = new();
+
+    /// <summary>The cut rule every planner keeps: the model's (<see cref="LayerCutAllowed"/>) and a test's.</summary>
+    protected bool StageCutAllowed(int layer) => LayerCutAllowed(layer) && (StageCutsForTests.Value?.Invoke(layer) ?? true);
 
     /// <summary>Whether a whole-layer stage may start at <paramref name="layer"/> (default: any): a model whose layers read
     /// another's state within a step keeps them together.</summary>
     protected virtual bool LayerCutAllowed(int layer) => true;
+
+    /// <summary>The weights every whole-layer planner balances - the layer split's and the hybrid's (stages of tensor-parallel
+    /// ranks) alike: <see cref="LayerBalanceTable"/> over this checkpoint, each tensor at what <see cref="LayerBalanceBytes"/>
+    /// says (a weight no device holds weighs nothing), the last stage's extra with the head.</summary>
+    protected (long[] Layers, long Embedding, long Head) WholeLayerBalance()
+        => LayerBalanceTable(_gguf, Config.NumLayers, IsQuantizedLinearWeight, LayerBalanceBytes, LastStageExtraBalanceBytes);
 
     protected void ConfigureLayerPlacement(string executionIdentity, bool balanceWeightBytes = false)
     {
@@ -30,36 +106,25 @@ public abstract partial class ModelBase
         LayerSplitTopology topology = RunsMixedNodeShapes ? LayerSplitGroup?.Topology : null;
         long[] bytes = null;
         long embedding = 0, head = 0;
-        if (balanceWeightBytes)
-        {
-            bytes = new long[Config.NumLayers];
-            foreach (var info in _gguf.Tensors.Values)
-            {
-                if (!CountsInLayerBalance(info.Name)) continue;
-                long resident = IsQuantizedLinearWeight(info) ? _gguf.GetTensorByteCount(info) : checked(info.NumElements * 4);
-                if (LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer < bytes.Length)
-                    bytes[layer] = checked(bytes[layer] + resident);
-                else if (info.Name == "token_embd.weight") embedding = checked(embedding + resident);
-                else head = checked(head + resident);
-            }
-            if (!_gguf.Tensors.ContainsKey("output.weight")) head = checked(head + embedding);
-        }
+        if (balanceWeightBytes) (bytes, embedding, head) = WholeLayerBalance();
         // Every planner keeps the model's cut rule (LayerCutAllowed) on every boundary, between nodes as between a node's
         // stages: the topology planner and the even split used to drop it, so a node boundary could separate a KV-shared layer
         // from the layer whose K/V it reads.
         try
         {
             if (topology != null)
-                LayerPlacement = LayerSplitPlan.Create(Config.NumLayers, bytes, topology, node, embedding, head, driverLast, LayerCutAllowed);
+                LayerPlacement = LayerSplitPlan.Create(Config.NumLayers, bytes, topology, node, embedding, head, driverLast, StageCutAllowed);
             else if (balanceWeightBytes)
-                LayerPlacement = LayerSplitPlan.CreateWeighted(bytes, LayerSplitDegree, node, nodes, embedding, head, driverLast, LayerCutAllowed);
-            else LayerPlacement = LayerSplitPlan.CreateEven(Config.NumLayers, LayerSplitDegree, node, nodes, driverLast, LayerCutAllowed);
+                LayerPlacement = LayerSplitPlan.CreateWeighted(bytes, LayerSplitDegree, node, nodes, embedding, head, driverLast, StageCutAllowed);
+            else LayerPlacement = LayerSplitPlan.CreateEven(Config.NumLayers, LayerSplitDegree, node, nodes, driverLast, StageCutAllowed);
         }
         catch (ArgumentException e) when (e.ParamName == null)
         {
             // No legal split: refused before any device memory is spent, naming the layers that must stay together.
             throw new ModelLoadRefusedException($"{Config.Architecture}: the layer split cannot be placed. {e.Message}");
         }
+        if (balanceWeightBytes && topology == null && LayerSplitGroup == null)
+            ReportLayerBalance(bytes, embedding, head, driverLast);
         if (topology is { IsUniform: false })
             Console.WriteLine($"  Layer plan over nodes of different shapes: this node (pipeline position {LayerPlacement.StageIndex}) " +
                 $"owns layers [{LayerPlacement.FirstLayer}, {LayerPlacement.EndLayer}) of {Config.NumLayers}.");
@@ -79,21 +144,38 @@ public abstract partial class ModelBase
                 throw new NotSupportedException("Layer split requires startup configuration agreement.");
             // Metadata and execution policy must agree before loading weights or entering a pipeline.
             // Deployment tooling also verifies checkpoint hashes outside timed inference.
-            var identity = new StringBuilder(executionIdentity);
+            if (!NodesAgree(nested, LayerSplitGroup.NodeCount, $"{executionIdentity}|{balanceWeightBytes}|{driverLast}"))
+                throw new InvalidOperationException("Layer-split nodes have different model metadata or execution settings.");
+        }
+    }
+
+    /// <summary>
+    /// Whether every node of a multi-node group runs this checkpoint with the same <paramref name="executionIdentity"/> (the
+    /// model's metadata, context, tensors and the caller's execution settings), voted before any weight is loaded: a node that
+    /// differs would take other steps and leave its peers waiting in a collective. Each bit of the identity's digest is summed
+    /// over the nodes (exact F32 integers).
+    /// </summary>
+    /// <param name="withModel">Whether the model's metadata and tensors take part (at load); a later vote on state alone
+    /// (<paramref name="executionIdentity"/>) leaves them out.</param>
+    protected bool NodesAgree(INestedTensorParallelGroup nested, int nodeCount, string executionIdentity, bool withModel = true)
+    {
+        var identity = new StringBuilder(executionIdentity);
+        if (withModel)
+        {
             identity.Append('|').Append(Config.NumLayers).Append('|').Append(Config.HiddenSize)
-                .Append('|').Append(Config.VocabSize).Append('|').Append(ResolveConfiguredContextLength())
-                .Append('|').Append(balanceWeightBytes).Append('|').Append(driverLast);
+                .Append('|').Append(Config.VocabSize).Append('|').Append(ResolveConfiguredContextLength());
             foreach (var entry in _gguf.Tensors.OrderBy(entry => entry.Key, StringComparer.Ordinal))
                 identity.Append('|').Append(entry.Key).Append(':').Append(entry.Value.Type)
                     .Append(':').Append(string.Join(',', entry.Value.Shape));
-            byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(identity.ToString()));
-            var votes = new float[digest.Length * 8];
-            for (int bit = 0; bit < votes.Length; bit++) votes[bit] = (digest[bit / 8] >> (bit % 8)) & 1;
-            nested.CrossNodeAllReduce(votes, votes.Length);
-            for (int bit = 0; bit < votes.Length; bit++)
-                if (votes[bit] != (((digest[bit / 8] >> (bit % 8)) & 1) * LayerSplitGroup.NodeCount))
-                    throw new InvalidOperationException("Layer-split nodes have different model metadata or execution settings.");
         }
+        byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(identity.ToString()));
+        var votes = new float[digest.Length * 8];
+        for (int bit = 0; bit < votes.Length; bit++) votes[bit] = (digest[bit / 8] >> (bit % 8)) & 1;
+        nested.CrossNodeAllReduce(votes, votes.Length);
+        for (int bit = 0; bit < votes.Length; bit++)
+            if (votes[bit] != (((digest[bit / 8] >> (bit % 8)) & 1) * nodeCount))
+                return false;
+        return true;
     }
 
     /// <summary>

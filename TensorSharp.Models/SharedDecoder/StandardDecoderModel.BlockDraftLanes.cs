@@ -480,15 +480,13 @@ namespace TensorSharp.Models
                 step.Weight(prefix + "enc.output_norm.weight"), cfg.Eps);
             for (int il = 0; il < cfg.NumLayers; il++)
             {
-                string[] names = _dflashLayerNames[il];
-                int k = EmitDFlashHeads(step, names[DfAttnK], names[DfAttnKBias], g, kvHeads, rows, names[DfAttnKNorm], positionsAt);
-                int v = step.Reshape(DFlashProjection(step, names[DfAttnV], names[DfAttnVBias], g), hd, kvHeads, rows);
+                (int k, int v) = EmitDFlashContextKv(step, il, g, rows, positionsAt);
                 long kRow = (long)hd * kvHeads * f;
                 for (int j = 0; j < m; j++)
                 {
                     Slot slot = step.Slots[j];
                     EmitDFlashRingWrite(step, il, step.View3(k, hd, kvHeads, width, hd * f, kRow, j * width * kRow),
-                        step.View3(v, hd, kvHeads, width, hd * f, kRow, j * width * kRow), width, slotsAt[j], out _, out _,
+                        v < 0 ? -1 : step.View3(v, hd, kvHeads, width, hd * f, kRow, j * width * kRow), width, slotsAt[j], out _, out _,
                         slot.K[il][0], slot.V[il][0]);
                 }
             }

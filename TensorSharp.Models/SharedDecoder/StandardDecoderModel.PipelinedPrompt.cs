@@ -33,20 +33,37 @@ namespace TensorSharp.Models
         /// Whether the plain prompt rows [0, <paramref name="count"/>) of a refill run pipelined over the whole-layer stages
         /// (<see cref="TryRunPipelinedPrompt"/>): local stages on one executor that runs several devices' plans together (the
         /// GGML executors: their staged chunks otherwise run one device at a time, each run waiting for every device), a plain
-        /// prompt (no media, no position table, no draft or DFlash ring following it, no step adapter), no experts on the host
-        /// (a ranked run takes no host-expert pause), and two chunks at least. Direct CUDA's stages pipeline too (its tensor
-        /// executor's runs return with their device work queued).
+        /// prompt (no media, no position table, no draft or DFlash ring following it, no step adapter), experts on the host in
+        /// one stage at most and on ggml_cuda only (its ranked run of whole-layer stages runs that stage's host-expert pauses on
+        /// the stage's own thread while the other devices work: DeepSeek V4.1 over four A40s with <c>--n-cpu-moe 2</c>, a 4K
+        /// prompt in 6.5 s one stage after another and 5.4 s pipelined, against the legacy engine's 5.7 s), and two chunks at
+        /// least. Direct CUDA's stages pipeline too (its tensor executor's runs return with their device work queued).
         /// </summary>
         private bool PipelinesPrompt(int count)
         {
             if (!PipelinedPromptEnabled || PipelinedPromptDisabledForTests || _mesh == null || _mesh.Stages < 2 || _rankGraphs || _mesh.TensorParallel > 1) return false;
             if (LayerSplitGroup?.NodeCount > 1 || HasPendingMedia || _pendingPositionTable != null || _followPlainPrompt) return false;
-            if (StepAdapter != null || AnyExpertLayerOffloaded()) return false;
-            if (count <= PipelinedChunkTokens || PipelinedChunkTokens > _maxSequenceStepRows) return false;
+            if (StepAdapter != null) return false;
+            if (AnyExpertLayerOffloaded() && (_backend != BackendType.GgmlCuda || StagesWithOffloadedExperts() > 1)) return false;
+            int chunk = PipelinedChunkRows(count);
+            if (count <= chunk || chunk > _maxSequenceStepRows) return false;
             if (GraphExecutor is not { } executor || GraphUnsupportedReason() != null) return false;
             bool ggml = executor is IRankedGraphExecutor && _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan;
             bool cuda = _backend == BackendType.Cuda && executor is TensorGraphExecutor;
             return ggml || cuda || (PipelinedPromptForTests && executor is TensorGraphExecutor);
+        }
+
+        /// <summary>The whole-layer stages holding a layer whose routed experts run on the host.</summary>
+        private int StagesWithOffloadedExperts()
+        {
+            int stages = 0;
+            for (int s = 0; s < _mesh.Stages; s++)
+            {
+                (int from, int to) = StageLayers(s);
+                for (int l = from; l < to; l++)
+                    if (_moeLayer[l] && IsExpertLayerOffloaded(l)) { stages++; break; }
+            }
+            return stages;
         }
 
         /// <summary>Whether any layer's routed experts run on the host (a stage's graph then pauses for them).</summary>
@@ -79,52 +96,122 @@ namespace TensorSharp.Models
             _cacheSeqLen = baseStart + count;
         }
 
-        /// <summary>Lone prompt steps of a request's slot that ran pipelined (<see cref="TryForwardSlotPromptPipelined"/>; a test seam).</summary>
+        /// <summary>Requests' prompt chunks that ran pipelined over the stages (<see cref="TryForwardSlotPromptPipelined"/>; a test seam).</summary>
         internal int PipelinedSlotPrompts { get; private set; }
 
+        /// <summary>Steps of several requests' prompts that ran pipelined over the stages (<see cref="TryForwardSlotPromptPipelined"/>;
+        /// a test seam).</summary>
+        internal int PipelinedMultiPromptSteps { get; private set; }
+
         /// <summary>
-        /// A lone request's plain prompt step over local whole-layer stages (the engine's solo prefill: the prompt, up to
-        /// SchedulerConfig.SoloPrefillChunkSize tokens, as one step) as <see cref="RunPipelinedChunks"/>'s wavefronts of
-        /// <see cref="PipelinedChunkTokens"/> rows, its last row then a one-row step for the logits: the bits of those chunks one
-        /// after another. As one step, each stage had waited for the whole step to pass the stage before it (Qwen3.5-9B Q8_0
-        /// over two GGML stages: a 5,131-token chat prompt, a 4,096-row and a 1,035-row step, in 3.07 s, against 1.86 s in
-        /// 256-row chunks and 3.04 s on one GPU). False (nothing run) where the step does not pipeline (<see cref="PipelinesPrompt"/>, rows
-        /// handed in or out, drafter features, a prompt a draft layer or DFlash ring follows).
+        /// A step's plain prompt chunks over local whole-layer stages as one pipeline (<see cref="RunPipelinedChunks"/>'s
+        /// wavefronts): each chunk of at least <see cref="PipelinedChunkRows"/> rows but its last row, split as a lone request's
+        /// is (pieces of that many rows from its start, one sequence a piece), the pieces of every such chunk in the step one after
+        /// another; then one step of those chunks' last rows beside the step's other rows (decode rows of requests already
+        /// answering, prompt chunks shorter than a piece, a prompt a draft layer or DFlash ring follows) for the logits. A pipelined
+        /// chunk's rows are then computed by the steps its request takes alone. A lone request's step (the engine's solo prefill:
+        /// the prompt, up to SchedulerConfig.SoloPrefillChunkSize tokens, as one step) had pipelined so already (as one step, each
+        /// stage had waited for the whole step to pass the stage before it: Qwen3.5-9B Q8_0 over two GGML stages, a 5,131-token
+        /// chat prompt in 3.07 s against 1.86 s in 256-row chunks and 3.04 s on one GPU); several requests' prompts in one step
+        /// (the scheduler's even share of its token budget among concurrent prompts) had run as one step through the stages one
+        /// after another (DeepSeek V4.1 over four A40s, eight ~3.3K-token prompts at once, 512 rows each a step: 346 tok/s of
+        /// prompt against the legacy's 485). A chunk shorter than a piece stays in the logits step: pieces narrower than the
+        /// placement's chosen chunk cost about a chunk's time each where the products are bound by reading their weights (direct
+        /// CUDA's 2,048-row chunks of other families). False (nothing run) where the step does not pipeline
+        /// (<see cref="PipelinesPrompt"/> over the pipelined rows, rows handed in or out, drafter features).
         /// </summary>
         private bool TryForwardSlotPromptPipelined(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
             float[][] features, SlotRowIO rowIO)
         {
-            if (requestIds.Count != 1 || chunks.Count != 1 || starts.Length != 1 || outLogits.Length != 1 || rowIO != null) return false;
+            int n = requestIds.Count;
+            if (n == 0 || chunks.Count != n || starts.Length != n || outLogits.Length != n || rowIO != null) return false;
             if (features != null && Array.Exists(features, f => f != null)) return false;
-            if (chunks[0] is not { Length: > 1 } chunk || !PipelinesPrompt(chunk.Length - 1)) return false;
-            if (!SupportsPerSequenceFusedForward || _slots == null || _followPromptRequests?.ContainsKey(requestIds[0]) == true) return false;
+            // The pieces those prompts would take together (each chunk of two rows at least, not followed), so the step's pipelined
+            // prompts take PipelinedChunkRows of their rows (RunPipelinedChunks).
+            int candidateRows = 0;
+            for (int i = 0; i < n; i++)
+                if (chunks[i] is { Length: >= 2 } c && _followPromptRequests?.ContainsKey(requestIds[i]) != true)
+                    candidateRows += c.Length - 1;
+            int piece = PipelinedChunkRows(Math.Max(candidateRows, 1)), pipelinedRows = 0, prompts = 0;
+            var pipelined = new bool[n];
+            for (int i = 0; i < n; i++)
+            {
+                if (chunks[i] is not { Length: > 0 } c) return false;
+                if (c.Length < Math.Max(2, piece) || _followPromptRequests?.ContainsKey(requestIds[i]) == true) continue;
+                pipelined[i] = true;
+                pipelinedRows += c.Length - 1;
+                prompts++;
+            }
+            if (prompts == 0 || !PipelinesPrompt(pipelinedRows)) return false;
+            if (!SupportsPerSequenceFusedForward || _slots == null) return false;
             RestorePrimaryCache();
-            if (!_slots.TryGetValue(requestIds[0], out Slot slot) || slot.K == null || slot.Length != starts[0]) return false;
-            int start = starts[0], count = chunk.Length - 1, required = checked(start + chunk.Length);
-            EnsureSlotCapacity(slot, required, wanted: WantedCells(requestIds[0], required));
-            RunPipelinedChunks(chunk, count, start, slot);
-            slot.DeviceDirty = true;
-            slot.Length = start + count;
-            PipelinedSlotPrompts++;
-            // The slot continues at the last row's position, so the one-row step passes every check the whole step did.
-            if (!TryForwardSlots(requestIds, new[] { new[] { chunk[^1] } }, new[] { start + count }, outLogits, features, rowIO))
-                throw new InvalidOperationException($"{Config.Architecture}: the pipelined prompt's last row declined after its chunks ran.");
+            var slots = new Slot[n];
+            for (int i = 0; i < n; i++)
+            {
+                if (!_slots.TryGetValue(requestIds[i], out slots[i]) || slots[i].K == null || slots[i].Length != starts[i]) return false;
+                for (int o = 0; o < i; o++)
+                    if (ReferenceEquals(slots[o], slots[i])) return false;
+            }
+            var pieces = new List<PipelinedPrompt>(prompts);
+            for (int i = 0; i < n; i++)
+            {
+                if (!pipelined[i]) continue;
+                int required = checked(starts[i] + chunks[i].Length);
+                EnsureSlotCapacity(slots[i], required, wanted: WantedCells(requestIds[i], required));
+                pieces.Add(new PipelinedPrompt(chunks[i], chunks[i].Length - 1, starts[i], slots[i]));
+            }
+            RunPipelinedChunks(pieces);
+            var rest = new int[n][];
+            var restStarts = new int[n];
+            for (int i = 0; i < n; i++)
+            {
+                int[] chunk = chunks[i];
+                if (!pipelined[i])
+                {
+                    rest[i] = chunk;
+                    restStarts[i] = starts[i];
+                    continue;
+                }
+                rest[i] = new[] { chunk[^1] };
+                restStarts[i] = starts[i] + chunk.Length - 1;
+                slots[i].DeviceDirty = true;
+                slots[i].Length = restStarts[i];
+            }
+            PipelinedSlotPrompts += prompts;
+            if (prompts > 1) PipelinedMultiPromptSteps++;
+            // Each pipelined slot continues at its last row's position, so the step passes every check the whole step did.
+            if (!TryForwardSlots(requestIds, rest, restStarts, outLogits, features, rowIO))
+                throw new InvalidOperationException($"{Config.Architecture}: the pipelined prompts' last rows declined after their chunks ran.");
             return true;
         }
 
-        /// <summary>
-        /// <see cref="TryRunPipelinedPrompt"/>'s wavefronts over rows <paramref name="tokens"/>[0, <paramref name="count"/>) at
-        /// positions from <paramref name="baseStart"/>: of the active fields (<paramref name="bound"/> null: their rotary delta
-        /// settled chunk by chunk, BeginRotaryPositions) or of a request's slot (its own delta), capacity ensured by the caller,
-        /// which sets the length and the device-written flag once every wavefront ran.
-        /// </summary>
+        /// <summary>A prompt's rows [0, <see cref="Count"/>) of <see cref="Tokens"/> for <see cref="RunPipelinedChunks"/>, at positions
+        /// from <see cref="BaseStart"/>, of a request's slot (<see cref="Bound"/>) or of the active fields (null).</summary>
+        private readonly record struct PipelinedPrompt(int[] Tokens, int Count, int BaseStart, Slot Bound);
+
         private void RunPipelinedChunks(int[] tokens, int count, int baseStart, Slot bound)
+            => RunPipelinedChunks(new[] { new PipelinedPrompt(tokens, count, baseStart, bound) });
+
+        /// <summary>
+        /// <see cref="TryRunPipelinedPrompt"/>'s wavefronts over each prompt's rows [0, Count) at positions from its BaseStart: of
+        /// the active fields (Bound null, the one prompt: their rotary delta settled chunk by chunk, BeginRotaryPositions) or of a
+        /// request's slot (its own delta), capacity ensured by the caller, which sets the lengths and the device-written flags once
+        /// every wavefront ran. Each prompt is pieces of <see cref="PipelinedChunkRows"/> (of all the prompts' rows) rows from its start, the prompts' pieces
+        /// one after another a pipeline (a stage takes them in that order, so each prompt's pieces in theirs).
+        /// </summary>
+        private void RunPipelinedChunks(IReadOnlyList<PipelinedPrompt> prompts)
         {
-            int chunk = PipelinedChunkTokens, chunks = (count + chunk - 1) / chunk, stages = _mesh.Stages;
+            int total = 0;
+            foreach (PipelinedPrompt prompt in prompts) total += prompt.Count;
+            int chunk = PipelinedChunkRows(total), stages = _mesh.Stages;
+            var pieceOf = new List<(int Prompt, int From)>();
+            for (int p = 0; p < prompts.Count; p++)
+                for (int from = 0; from < prompts[p].Count; from += chunk) pieceOf.Add((p, from));
+            int chunks = pieceOf.Count;
             if (!_pipelinedNoted)
             {
                 _pipelinedNoted = true;
-                Console.WriteLine($"  {Config.Architecture}: long prompts pipeline over the {stages} whole-layer stages in {chunk}-row chunks (TS_PIPELINED_CHUNK; TS_PIPELINED_PROMPT=0 runs them one after another).");
+                Console.WriteLine($"  {Config.Architecture}: long prompts pipeline over the {stages} whole-layer stages in chunks ({chunk} rows for this one; TS_PIPELINED_CHUNK sets them; TS_PIPELINED_PROMPT=0 runs them one after another).");
             }
             PrepareHeadLayout();
             MarkDrafterWeights();
@@ -135,8 +222,13 @@ namespace TensorSharp.Models
             // stage's device where the executors hand them over there (HandOffStage), else as the host's copies.
             var handed = new float[stages][];
             var handedCarry = new float[stages][];
+            // A family's values of the stage's chunk for the stages after it (EmitStageExtra: DeepSeek V4.1's KV-source rows for
+            // the later stages' mirrors), on the host, as TryRunStagedGraphStep hands them on.
+            var handedExtra = new float[stages][];
             var onDevice = new Tensor[stages];
             var onDeviceCarry = new Tensor[stages];
+            var onDeviceExtra = new Tensor[stages];
+            var extraLayouts = new object[stages];
             _forwardSw.Start();
             try
             {
@@ -149,14 +241,46 @@ namespace TensorSharp.Models
                     var outputs = new StepOutputs[n];
                     var inputs = new Tensor[n];
                     var carries = new Tensor[n];
+                    var extras = new Tensor[n];
                     var starts = new int[n][];
                     var counts = new int[n][];
+                    var handedRows = new int[n];
                     try
                     {
                         for (int i = 0; i < n; i++)
                         {
-                            int s = first + i, k = t - s, from0 = k * chunk, rows = Math.Min(chunk, count - from0), start = baseStart + from0;
+                            int s = first + i;
+                            (int p, int from0) = pieceOf[t - s];
+                            (int[] tokens, int count, int baseStart, Slot bound) = prompts[p];
+                            int rows = Math.Min(chunk, count - from0), start = baseStart + from0;
                             int[] chunkTokens = tokens.AsSpan(from0, rows).ToArray();
+                            Slot slot = bound ?? SnapshotActiveFields();
+                            var slots = new[] { slot };
+                            (int from, int to) = StageLayers(s);
+                            // A row replay (RowReplay) over the stages, as TryRunStagedGraphStep's: the chunk's plan within its call
+                            // (the pipelined prompt); the stage holding the replay layer cuts the chunk's rows, a later one runs the
+                            // kept rows only, an earlier one every row.
+                            handedRows[i] = rows;
+                            _stageReplay = null;
+                            if (PlanStagedRowReplay(slots, new[] { rows }, new[] { start },
+                                    new GraphRequest { LastRowLogits = false, PromptChunks = MarksPromptChunks(true, new[] { rows }) }, media: false) is { } plan)
+                            {
+                                if (to > RowReplay.Layer)
+                                {
+                                    bool cuts = from <= RowReplay.Layer;
+                                    _stageReplay = (plan.Starts, cuts ? plan.Keep : null);
+                                    int keep = plan.Keep[0];
+                                    if (cuts) handedRows[i] = keep;
+                                    else if (keep < rows)
+                                    {
+                                        chunkTokens = chunkTokens[(rows - keep)..];
+                                        start += rows - keep;
+                                        rows = handedRows[i] = keep;
+                                    }
+                                }
+                                else
+                                    _stageReplay = (plan.Starts, null);
+                            }
                             EnterStage(s);
                             if (s == 0)
                             {
@@ -170,7 +294,8 @@ namespace TensorSharp.Models
                                 StepTokens = chunkTokens;
                                 inputs[i] = onDevice[s - 1];
                                 carries[i] = onDeviceCarry[s - 1];
-                                onDevice[s - 1] = onDeviceCarry[s - 1] = null;
+                                extras[i] = onDeviceExtra[s - 1];
+                                onDevice[s - 1] = onDeviceCarry[s - 1] = onDeviceExtra[s - 1] = null;
                             }
                             else
                             {
@@ -183,15 +308,14 @@ namespace TensorSharp.Models
                                     CountHostHandOff(carries[i]);
                                 }
                             }
-                            Slot slot = bound ?? SnapshotActiveFields();
-                            var slots = new[] { slot };
                             starts[i] = new[] { start };
                             counts[i] = new[] { rows };
                             var request = new GraphRequest { LastRowLogits = false, PromptChunks = MarksPromptChunks(true, counts[i]) };
                             PrepareWrites(slots, starts[i]);
-                            (int from, int to) = StageLayers(s);
                             steps[i] = new GraphStep(this, rows, slots, new[] { 0 }, counts[i], starts[i], false, false, record: true);
-                            outputs[i] = EmitStep(steps[i], inputs[i], request, from, to, s == stages - 1, carries[i]);
+                            outputs[i] = EmitStep(steps[i], inputs[i], request, from, to, s == stages - 1, carries[i],
+                                s > 0 && extras[i] == null ? handedExtra[s - 1] : null, extras[i], s > 0 ? extraLayouts[s - 1] : null);
+                            _stageReplay = null;
                             plans[i] = steps[i].Build(replayable: false, reorder: false);
                             GraphBuilds++;
                         }
@@ -200,13 +324,25 @@ namespace TensorSharp.Models
                         PipelinedWavefronts++;
                         for (int i = 0; i < n; i++)
                         {
-                            int s = first + i;
-                            EnterStage(s);
+                            EnterStage(first + i);
                             CountDeviceRoutes(plans[i], outputs[i]);
                             HandOverDeviceRoutes(plans[i], outputs[i], starts[i], counts[i]);
+                        }
+                        // The hand-offs from the last stage down: a device hand-off orders the next stage's stream after the rows
+                        // it takes, so stage s + 1's hand-off, made after stage s's, would order stage s + 2's next chunk after
+                        // stage s's chunk too (direct CUDA over four A40s, a 512-token prompt in 256-row chunks: the third GPU
+                        // waited 62 ms for the first GPU's second chunk, its own input long ready).
+                        for (int i = n - 1; i >= 0; i--)
+                        {
+                            int s = first + i;
+                            EnterStage(s);
                             if (s == stages - 1) continue;
-                            (onDevice[s], onDeviceCarry[s]) = HandOffStage(s, counts[i][0]);
+                            bool extraKept = _handed != null && s < _handed.Length && _handed[s].Extra != null;
+                            handedExtra[s] = outputs[i].ExtraAt > 0 && !extraKept ? (float[])plans[i].Outputs[outputs[i].ExtraAt - 1].Clone() : null;
+                            (onDevice[s], onDeviceCarry[s], onDeviceExtra[s], extraLayouts[s]) = HandOffStageAll(s, handedRows[i]);
                             if (onDevice[s] != null) continue;
+                            onDeviceExtra[s]?.Dispose();
+                            onDeviceExtra[s] = null;
                             handed[s] = (float[])plans[i].Outputs[outputs[i].Hidden].Clone();
                             handedCarry[s] = outputs[i].CarryAt > 0 ? (float[])plans[i].Outputs[outputs[i].CarryAt - 1].Clone() : null;
                         }
@@ -219,18 +355,21 @@ namespace TensorSharp.Models
                             plans[i]?.Dispose();
                             inputs[i]?.Dispose();
                             carries[i]?.Dispose();
+                            extras[i]?.Dispose();
                         }
                     }
                 }
             }
             finally
             {
+                _stageReplay = null;
                 _forwardSw.Stop();
                 runScope.Dispose();
                 for (int s = 0; s < stages; s++)
                 {
                     onDevice[s]?.Dispose();
                     onDeviceCarry[s]?.Dispose();
+                    onDeviceExtra[s]?.Dispose();
                 }
                 ReleaseHandedRows();
                 EnterStage(0);
@@ -260,11 +399,30 @@ namespace TensorSharp.Models
             {
                 var runInputs = Array.ConvertAll(steps, step => step.RunInputs());
                 var compiled = Array.ConvertAll(plans, p => p.Plan);
+                // A stage's rows the next stage takes on its device stay there (as GraphStep.Run keeps them for one plan).
+                var kept = new IGraphStageOutputs[steps.Length];
+                for (int i = 0; i < steps.Length; i++)
+                    if (steps[i].HandOffOutputs != null && compiled[i] is IGraphStageOutputs so && compiled[i] is not IGraphTensorOutputs)
+                        (kept[i] = so).DeviceOutputs = KeptOutputs(steps[i].HandOffOutputs);
                 EnterStage(first);
                 long started = Stopwatch.GetTimestamp();
-                ok = ranked.RunRanked(compiled, runInputs, exactSums: false, out error);
+                try { ok = ranked.RunRanked(compiled, runInputs, exactSums: false, out error); }
+                finally
+                {
+                    foreach (IGraphStageOutputs so in kept)
+                        if (so != null) so.DeviceOutputs = null;
+                }
                 long ticks = Stopwatch.GetTimestamp() - started;
-                for (int i = 0; i < steps.Length; i++) steps[i].CountRun(compiled[i], ticks / steps.Length);
+                for (int i = 0; i < steps.Length; i++) steps[i].CountRun(compiled[i], ticks / steps.Length, kept[i] != null ? steps[i].HandOffOutputs : null);
+                if (ok)
+                    for (int i = 0; i < steps.Length; i++)
+                    {
+                        if (kept[i] == null) continue;
+                        EnterStage(first + i);
+                        int[] h = steps[i].HandOffOutputs;
+                        KeepHandedRows(kept[i].TakeOutput(h[0]), HandOffAt(h, 1) is int c and >= 0 ? kept[i].TakeOutput(c) : null,
+                            HandOffAt(h, 2) is int x and >= 0 ? kept[i].TakeOutput(x) : null, steps[i].StageExtraLayout);
+                    }
             }
             if (!ok)
                 throw new InvalidOperationException($"{Config.Architecture} pipelined prompt wavefront (stages {first}-{first + plans.Length - 1}) failed: {error}");

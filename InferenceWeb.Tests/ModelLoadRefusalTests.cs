@@ -320,7 +320,7 @@ public class ModelLoadRefusalTests : IDisposable
 
     [Theory]
     [InlineData("nemotron_h", "cuda", "does not implement distributed --layer-split on --backend cuda")]
-    [InlineData("deepseek41", "cuda", "Backend 'cuda' is not supported on this machine.")]
+    [InlineData("deepseek41", "ggml_cuda", "Backend 'ggml_cuda' is not supported on this machine.")]
     [InlineData("nemotron_h", "not-a-backend", "Backend 'not-a-backend' is not supported on this machine.")]
     public void StartupLoad_DistributedArchitectureIsCheckedBeforeBackendAvailability(string architecture, string backend, string reasonFragment)
     {

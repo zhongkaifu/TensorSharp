@@ -1531,6 +1531,7 @@ public partial class SpeculativeExecutionTests
             get { FixedGovernorHintReads++; return _prefersFixedCostGovernor; }
             set => _prefersFixedCostGovernor = value;
         }
+        public bool SpecGreedyScheduleIsTimingFree { get; set; }
         public int SpecMaxDraftTokens { get; set; } = int.MaxValue;
         public int SpecSoloMaxDraftTokens { get; set; } = int.MaxValue;
         public string? SpecSoloDraftCapReason { get; set; }

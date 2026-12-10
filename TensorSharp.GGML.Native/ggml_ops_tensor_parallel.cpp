@@ -46,6 +46,7 @@
 #include "ggml-cuda.h"
 #endif
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -58,6 +59,20 @@ namespace tsg
 {
     std::atomic<int> g_tp_global_degree{0};
     std::atomic<int> g_tp_rank_offset{0};
+
+    // The exchanges tp_execute_plans ran since load (TSGgml_TensorParallelExchangeCensus): the segment boundaries reduced, their
+    // bytes and wall time (a host-staged one waits for its ranks' segment first), and of the host-staged reductions (pieces
+    // of a chunked one counted each) the waits plus downloads, the host sums and the uploads. Observation only.
+    namespace
+    {
+        enum TpCensusSlot { CensusExchanges, CensusBytes, CensusExchangeNs, CensusHost, CensusHostDownNs, CensusHostSumNs, CensusHostUpNs, CensusSlots };
+        std::atomic<std::int64_t> g_tp_census[CensusSlots];
+
+        inline std::int64_t census_ns_since(std::chrono::steady_clock::time_point t0)
+        {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        }
+    }
 
     // --- Communicator ------------------------------------------------------
 
@@ -84,6 +99,12 @@ namespace tsg
         // tp_device_allreduce_usable's verdict: -1 not probed yet, 0 no, 1 yes.
         // It describes the communicator it ran on, so tp_comm_free forgets it.
         std::atomic<int> g_tp_device_ar_usable{-1};
+
+        // The device collective refused an exact chunk once: exact partials take one host pass from then on (one per
+        // exchange, where the chunks had each made the round trip: 13,860 of them in a 512-row V4.1 prompt step on the A40s).
+        // Like the verdict above it describes the communicator it ran on, so tp_comm_free forgets it: a four-rank group's
+        // refusal had routed every later group's exact sums (two ranks whose collective reduces them) through the host.
+        std::atomic<bool> g_exact_device_refused{ false };
 
         // Set a process environment variable so that native getenv() sees it —
         // the backend and NCCL both read their configuration that way.
@@ -263,6 +284,7 @@ namespace tsg
 #ifdef TSG_GGML_USE_CUDA
         tp_cuda_allreduce_f32_free();
         tp_p2p_allreduce_free();
+        tp_pinned_exchange_free();
 #endif
         if (g_tp_comm.ctx != nullptr && g_tp_comm.free_fn != nullptr)
             g_tp_comm.free_fn(g_tp_comm.ctx);
@@ -271,6 +293,7 @@ namespace tsg
         g_tp_comm.allreduce_fn = nullptr;
         g_tp_comm.attempted = false;
         g_tp_device_ar_usable.store(-1, std::memory_order_release);
+        g_exact_device_refused.store(false, std::memory_order_relaxed);
     }
 
     // Whether the backend's collective can actually reduce, verified once by
@@ -503,7 +526,14 @@ namespace tsg
                 hm_cut.pop_back();
         }
 
+        // Each partial's layout (TpExchangeLayout) follows it into the segment order.
+        std::unordered_map<const ggml_tensor*, TpExchangeLayout> layout_of;
+        if (plan.ar_layout.size() == plan.ar_tensor.size())
+            for (std::size_t b = 0; b < plan.ar_tensor.size(); ++b)
+                if (plan.ar_tensor[b] != nullptr) layout_of.emplace(plan.ar_tensor[b], plan.ar_layout[b]);
+        const bool layouts = !layout_of.empty();
         plan.ar_tensor.clear();
+        plan.ar_layout.clear();
         std::size_t ia = 0, ih = 0;
         while (ia < ar_cut.size() || ih < hm_cut.size())
         {
@@ -524,6 +554,11 @@ namespace tsg
             if (ih < hm_cut.size() && hm_cut[ih] == cut) { hm = static_cast<int>(ih); ++ih; }
             plan.seg_end.push_back(cut);
             plan.ar_tensor.push_back(ar);
+            if (layouts)
+            {
+                auto found = ar != nullptr ? layout_of.find(ar) : layout_of.end();
+                plan.ar_layout.push_back(found != layout_of.end() ? found->second : TpExchangeLayout{});
+            }
             plan.host_moe_at.push_back(hm);
         }
 
@@ -628,6 +663,201 @@ namespace tsg
             return *pool;
         }
 
+        // --- One host pass an exchange (ggml-cuda): pinned staging, async copies on the ranks' own streams ----------------
+        //
+        // Each rank's download is queued behind its segment on its own stream, then one wait a rank; the total goes back up
+        // async on every stream, ahead of the rank's next segment. The total is the partials' sum in rank order (the bits
+        // tp_host_allreduce gives), a gather's shares placed (TpExchangeLayout: each rank's share is downloaded straight to
+        // its place in the total, and nothing is summed or copied on the host), or a broadcast root's value (downloaded
+        // straight into the total). The pinned blocks only grow. A rank's block is written only by its own download. The
+        // totals alternate between two blocks: the one an exchange fills was last read by the uploads of the exchange before
+        // the previous one, which that previous exchange's waits (every stream, behind those uploads) saw finish.
+        struct PinnedStage
+        {
+            ggml_backend_buffer_t buf = nullptr;
+            float* data = nullptr;
+            std::size_t bytes = 0;
+        };
+        PinnedStage g_exchange_stage[TSG_MAX_DEVICES + 2];   // one a rank, then the two totals
+        unsigned g_exchange_parity = 0;
+
+
+        float* exchange_stage(int slot, std::size_t bytes)
+        {
+            PinnedStage& s = g_exchange_stage[slot];
+            if (s.data != nullptr && s.bytes >= bytes) return s.data;
+            if (s.buf != nullptr) ggml_backend_buffer_free(s.buf);
+            s = {};
+            ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
+            ggml_backend_buffer_type_t host = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+            const std::size_t want = bytes + bytes / 4;
+            if (host == nullptr || (s.buf = ggml_backend_buft_alloc_buffer(host, want)) == nullptr) return nullptr;
+            s.data = static_cast<float*>(ggml_backend_buffer_get_base(s.buf));
+            s.bytes = want;
+            return s.data;
+        }
+
+        // dst = src[0] + src[1] + ... in rank order, element by element (tp_host_allreduce's order), threaded for large sums.
+        void exchange_sum(float* dst, float* const* src, int n, std::int64_t count)
+        {
+            auto work = [&](std::int64_t begin, std::int64_t end)
+            {
+                std::memcpy(dst + begin, src[0] + begin, static_cast<std::size_t>(end - begin) * sizeof(float));
+                for (int r = 1; r < n; ++r)
+                {
+                    const float* s = src[r];
+                    for (std::int64_t i = begin; i < end; ++i)
+                        dst[i] += s[i];
+                }
+            };
+            constexpr std::int64_t k_parallel_threshold = 1 << 16;
+            if (count < k_parallel_threshold)
+            {
+                work(0, count);
+                return;
+            }
+            unsigned hw = std::thread::hardware_concurrency();
+            const int threads = static_cast<int>(hw == 0 ? 4 : (hw > 8 ? 8 : hw));
+            const std::int64_t chunk = (count + threads - 1) / threads;
+            std::vector<std::thread> pool;
+            for (int t = 1; t < threads; ++t)
+            {
+                const std::int64_t begin = chunk * t, end = std::min(count, begin + chunk);
+                if (begin >= end) break;
+                pool.emplace_back(work, begin, end);
+            }
+            work(0, std::min(count, chunk));
+            for (auto& th : pool) th.join();
+        }
+
+        // One exchange of the ranks' partials through the host (see above); false (nothing queued) where it does not apply:
+        // not ggml-cuda, partials not equal contiguous F32, a layout that does not describe them, or no pinned memory.
+        bool tp_host_exchange(ggml_tensor** nodes, int rank_count, int first_device, const TpExchangeLayout* layouts)
+        {
+#if defined(TSG_GGML_USE_CUDA)
+            if (g_backend_type != BACKEND_TYPE_CUDA || rank_count < 1) return false;
+            const std::int64_t count = ggml_nelements(nodes[0]);
+            for (int r = 0; r < rank_count; ++r)
+                if (nodes[r] == nullptr || nodes[r]->type != GGML_TYPE_F32 || !ggml_is_contiguous(nodes[r]) || ggml_nelements(nodes[r]) != count)
+                    return false;
+            if (count <= 0) return true;
+            const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(float);
+
+            // The layout, the same on every rank but each rank's place.
+            bool gather = false;
+            int root = -1, local_root = -1;
+            std::int64_t width = 0, blocks = 0;
+            int degree = 0;
+            if (layouts != nullptr && layouts[0].root >= 0)
+            {
+                root = layouts[0].root;
+                for (int r = 0; r < rank_count; ++r)
+                {
+                    if (layouts[r].root != root) return false;
+                    if (layouts[r].rank == root) local_root = r;
+                }
+            }
+            else if (layouts != nullptr && layouts[0].width > 0)
+            {
+                width = layouts[0].width;
+                degree = layouts[0].degree;
+                const std::int64_t row = width * std::max<std::int64_t>(1, layouts[0].groups) * degree;
+                if (degree < rank_count || row <= 0 || count % row != 0) return false;
+                blocks = count / row * std::max<std::int64_t>(1, layouts[0].groups);   // shares a rank holds
+                for (int r = 0; r < rank_count; ++r)
+                    if (layouts[r].width != width || layouts[r].groups != layouts[0].groups || layouts[r].degree != degree
+                        || layouts[r].rank < 0 || layouts[r].rank >= degree)
+                        return false;
+                gather = true;
+            }
+
+            // Every block before anything is queued.
+            float* stage[TSG_MAX_DEVICES] = {};
+            if (!gather && root < 0)
+                for (int r = 0; r < rank_count; ++r)
+                {
+                    ScopedRank rank(first_device + r);
+                    if ((stage[r] = exchange_stage(r, bytes)) == nullptr) return false;
+                }
+            float* total = nullptr;
+            {
+                ScopedRank rank(first_device);
+                if ((total = exchange_stage(TSG_MAX_DEVICES + static_cast<int>(g_exchange_parity & 1u), bytes)) == nullptr) return false;
+            }
+            g_exchange_parity++;
+            // A multi-node group's other nodes' shares (or a root on another node) stay zeros here: the cross-node sum fills them.
+            if ((gather && degree > rank_count) || (root >= 0 && local_root < 0)) std::memset(total, 0, bytes);
+
+            const auto t_down = std::chrono::steady_clock::now();
+            for (int r = 0; r < rank_count; ++r)
+            {
+                ScopedRank rank(first_device + r);
+                if (gather)
+                {
+                    const std::size_t share = static_cast<std::size_t>(width) * sizeof(float), pitch = share * static_cast<std::size_t>(degree);
+                    const std::size_t at = static_cast<std::size_t>(layouts[r].rank) * share;
+                    if (tp_cuda_get_2d_async(g_backend, reinterpret_cast<char*>(total) + at, pitch,
+                                             static_cast<const char*>(nodes[r]->data) + at, pitch, share, static_cast<std::size_t>(blocks)) != 1)
+                        return false;   // nothing was summed: the caller reduces another way (the queued copies are harmless)
+                }
+                else if (root >= 0)
+                {
+                    if (r == local_root) ggml_backend_tensor_get_async(g_backend, nodes[r], total, 0, bytes);
+                }
+                else
+                    ggml_backend_tensor_get_async(g_backend, nodes[r], stage[r], 0, bytes);
+            }
+            for (int r = 0; r < rank_count; ++r)
+            {
+                ScopedRank rank(first_device + r);
+                ggml_backend_synchronize(g_backend);
+            }
+            const auto t_sum = std::chrono::steady_clock::now();
+            if (!gather && root < 0) exchange_sum(total, stage, rank_count, count);
+            const auto t_up = std::chrono::steady_clock::now();
+            for (int r = 0; r < rank_count; ++r)
+            {
+                if (r == local_root) continue;   // a broadcast root holds the value already
+                ScopedRank rank(first_device + r);
+                ggml_backend_tensor_set_async(g_backend, nodes[r], total, 0, bytes);
+            }
+            g_tp_census[CensusHost].fetch_add(1, std::memory_order_relaxed);
+            g_tp_census[CensusHostDownNs].fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t_sum - t_down).count(),
+                std::memory_order_relaxed);
+            g_tp_census[CensusHostSumNs].fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t_up - t_sum).count(),
+                std::memory_order_relaxed);
+            g_tp_census[CensusHostUpNs].fetch_add(census_ns_since(t_up), std::memory_order_relaxed);
+            return true;
+#else
+            (void) nodes; (void) rank_count; (void) first_device; (void) layouts;
+            return false;
+#endif
+        }
+
+        // One exchange: the devices drive it through pinned memory where they can (tp_pinned_exchange: events, no host wait),
+        // else one host pass (tp_host_exchange); false when neither applies, or when the devices' exchange failed part way
+        // (its error is set: the step cannot be finished another way).
+        bool tp_exchange(ggml_tensor** nodes, int rank_count, int first_device, const TpExchangeLayout* layouts)
+        {
+#if defined(TSG_GGML_USE_CUDA)
+            if (g_backend_type == BACKEND_TYPE_CUDA && rank_count > 1)
+            {
+                ggml_backend_t backends[TSG_MAX_DEVICES] = {};
+                for (int r = 0; r < rank_count; ++r) backends[r] = dev(first_device + r).backend;
+                const auto t0 = std::chrono::steady_clock::now();
+                const int queued = tp_pinned_exchange(backends, nodes, rank_count, layouts);
+                if (queued < 0) return false;
+                if (queued > 0)
+                {
+                    g_tp_census[CensusHost].fetch_add(1, std::memory_order_relaxed);
+                    g_tp_census[CensusHostDownNs].fetch_add(census_ns_since(t0), std::memory_order_relaxed);
+                    return true;
+                }
+            }
+#endif
+            return tp_host_exchange(nodes, rank_count, first_device, layouts);
+        }
+
         // Reduce one segment's partials. Returns false only when the collective
         // is genuinely unusable — a per-call refusal (an unsupported shape, say)
         // falls back to summing through the host so the token still completes.
@@ -694,6 +924,10 @@ namespace tsg
                     if (result != 0) return result > 0;
                 }
 #endif
+                // The device collective already refused an exact chunk: one host pass, not one a chunk.
+                if (g_exact_device_refused.load(std::memory_order_relaxed)
+                    && tp_exchange(nodes, rank_count, first_device, nullptr))
+                    return true;
                 if (chunk_limit > 0)
                 {
                     const int64_t count = ggml_nelements(nodes[0]);
@@ -717,8 +951,19 @@ namespace tsg
                         bool device_compatible = length % 4 == 0;
                         for (int r = 0; r < rank_count; ++r)
                             device_compatible &= reinterpret_cast<uintptr_t>(views[r].data) % 16 == 0;
-                        if ((!device_compatible || !tp_device_allreduce(pointers))
-                            && !tp_reduce_segment(pointers, rank_count, false, true))
+                        if (device_compatible && tp_device_allreduce(pointers))
+                            continue;
+                        // The first chunk refused (nothing reduced yet): the whole partial in one host pass, and so from now on.
+                        if (start == 0 && device_compatible)
+                        {
+                            if (!g_exact_device_refused.exchange(true, std::memory_order_relaxed))
+                                std::fprintf(stderr, "[TP] the device collective refused an exact F32 chunk (%d ranks, %s): this device "
+                                             "group's exact sums go through the host exchange from now on.\n", rank_count,
+                                             g_last_error.empty() ? "no error" : g_last_error.c_str());
+                            if (tp_exchange(nodes, rank_count, first_device, nullptr))
+                                return true;
+                        }
+                        if (!tp_reduce_segment(pointers, rank_count, false, true))
                             return false;
                     }
                     return true;
@@ -729,6 +974,10 @@ namespace tsg
             {
                 return true;
             }
+
+            // ggml-cuda: the devices' exchange through pinned memory, else one host pass with async copies (tp_exchange).
+            if (tp_exchange(nodes, rank_count, first_device, nullptr))
+                return true;
 
             // Host reduction: drain every rank, sum the partials in RAM, push
             // the total back. On backends with no device collective (Vulkan)
@@ -772,20 +1021,32 @@ namespace tsg
             // decode-sized partials two threads only add contention (measured
             // slower than the serial loop), while prefill-sized ones overlap
             // their PCIe time.
+            const auto t_down = std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point t_sum, t_up;
             if (rank_count > 1 && bytes >= (256u << 10))
             {
                 tp_stage_pool().run(rank_count, stage_down);
+                t_sum = std::chrono::steady_clock::now();
                 tp_host_allreduce_mt(ptrs, rank_count, count);
+                t_up = std::chrono::steady_clock::now();
                 tp_stage_pool().run(rank_count, stage_up);
             }
             else
             {
                 for (int r = 0; r < rank_count; ++r)
                     stage_down(r);
+                t_sum = std::chrono::steady_clock::now();
                 tp_host_allreduce_mt(ptrs, rank_count, count);
+                t_up = std::chrono::steady_clock::now();
                 for (int r = 0; r < rank_count; ++r)
                     stage_up(r);
             }
+            g_tp_census[CensusHost].fetch_add(1, std::memory_order_relaxed);
+            g_tp_census[CensusHostDownNs].fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t_sum - t_down).count(),
+                std::memory_order_relaxed);
+            g_tp_census[CensusHostSumNs].fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t_up - t_sum).count(),
+                std::memory_order_relaxed);
+            g_tp_census[CensusHostUpNs].fetch_add(census_ns_since(t_up), std::memory_order_relaxed);
             return true;
         }
     } // namespace
@@ -909,8 +1170,29 @@ namespace tsg
                     nodes[static_cast<std::size_t>(r)] = plans[r]->ar_tensor[s];
                 // One local rank has nothing to reduce on-node; the cross-node
                 // exchange below is the whole reduction in that configuration.
-                if (rank_count > 1 && !tp_reduce_segment(nodes.data(), rank_count, plans[0]->allreduce_f32, false, base))
+                const auto t_exchange = std::chrono::steady_clock::now();
+                // A gather's or a broadcast's partials (TpExchangeLayout) move only their values where the exchange goes
+                // through the host anyway: a stage group of a larger context, or exact partials the device refused.
+                bool exchanged = false;
+                if (rank_count > 1 && !plans[0]->ar_layout.empty()
+                    && (base != 0 || rank_count != g_device_count.load(std::memory_order_acquire)
+                        || (plans[0]->allreduce_f32 && g_exact_device_refused.load(std::memory_order_relaxed))))
+                {
+                    TpExchangeLayout layouts[TSG_MAX_DEVICES];
+                    bool shaped = true;
+                    for (int r = 0; r < rank_count && shaped; ++r)
+                    {
+                        shaped = plans[r]->ar_layout.size() == plans[r]->ar_tensor.size();
+                        if (shaped) layouts[r] = plans[r]->ar_layout[s];
+                    }
+                    exchanged = shaped && (layouts[0].width > 0 || layouts[0].root >= 0)
+                                && tp_exchange(nodes.data(), rank_count, base, layouts);
+                }
+                if (rank_count > 1 && !exchanged && !tp_reduce_segment(nodes.data(), rank_count, plans[0]->allreduce_f32, false, base))
                     return false;
+                g_tp_census[CensusExchanges].fetch_add(1, std::memory_order_relaxed);
+                g_tp_census[CensusBytes].fetch_add(static_cast<std::int64_t>(ggml_nbytes(nodes[0])), std::memory_order_relaxed);
+                g_tp_census[CensusExchangeNs].fetch_add(census_ns_since(t_exchange), std::memory_order_relaxed);
 
                 // Multi-node: the local reduce above collapsed this node's
                 // ranks. The partial is still per-NODE, so hand it to the
@@ -955,6 +1237,14 @@ namespace tsg
             ScopedRank rank(base + r);
             tsg::sync_backend(g_backend);
         }
+#if defined(TSG_GGML_USE_CUDA)
+        if (g_backend_type == BACKEND_TYPE_CUDA && rank_count > 1)
+        {
+            ggml_backend_t backends[TSG_MAX_DEVICES] = {};
+            for (int r = 0; r < rank_count; ++r) backends[r] = dev(base + r).backend;
+            tp_pinned_exchange_quiesced(backends, rank_count);
+        }
+#endif
 
         for (int r = 0; r < rank_count; ++r)
         {
@@ -1810,6 +2100,24 @@ TSG_EXPORT int TSGgml_GetTensorParallelDegree()
 TSG_EXPORT int TSGgml_TensorParallelHasDeviceAllReduce()
 {
     return tsg::tp_device_allreduce_usable() ? 1 : 0;
+}
+
+namespace tsg
+{
+    // The census values in TpCensusSlot order into `values` (up to `count`); returns how many the library keeps.
+    int tp_exchange_census(std::int64_t* values, int count)
+    {
+        for (int i = 0; values != nullptr && i < count && i < CensusSlots; ++i) values[i] = g_tp_census[i].load(std::memory_order_relaxed);
+        return CensusSlots;
+    }
+}
+
+// Tensor-parallel exchanges since load (observation only): [0] segment boundaries reduced by tp_execute_plans, [1] their
+// bytes, [2] their wall nanoseconds (a host-staged one includes its wait for the ranks' segment), [3] host-staged reductions
+// (a chunked exact sum's pieces each), [4] their waits + downloads, [5] host sums, [6] uploads (nanoseconds). Returns the count.
+TSG_EXPORT int TSGgml_TensorParallelExchangeCensus(std::int64_t* values, int count)
+{
+    return tsg::tp_exchange_census(values, count);
 }
 
 // Host AllReduce over `count` per-rank F32 buffers. Used by the managed TP

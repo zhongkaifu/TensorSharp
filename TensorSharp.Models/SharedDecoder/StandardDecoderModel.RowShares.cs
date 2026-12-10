@@ -104,6 +104,15 @@ namespace TensorSharp.Models
 
         bool IPrefixCacheModel.TryCaptureCheckpoint(string requestId, string payloadKey, bool mayShareRows, out PayloadFootprint footprint)
         {
+            PayloadFootprint measured = default;
+            bool done = MirrorSlotOp(SlotOpCaptureCheckpoint, w => w.Int(mayShareRows ? 1 : 0).Str(requestId).Str(payloadKey), true,
+                () => TryCaptureCheckpointHere(requestId, payloadKey, mayShareRows, out measured));
+            footprint = measured;
+            return done;
+        }
+
+        private bool TryCaptureCheckpointHere(string requestId, string payloadKey, bool mayShareRows, out PayloadFootprint footprint)
+        {
             if (!mayShareRows || !SlotBoundPolicies || !CheckpointRowsAppendOnly || SharedRowsDisabledForTests || !SupportsPrefixCheckpoints
                 || string.IsNullOrEmpty(requestId) || string.IsNullOrEmpty(payloadKey)
                 || !TryGetSlot(requestId, out Slot slot) || slot.Length <= 0)
@@ -128,6 +137,7 @@ namespace TensorSharp.Models
                 {
                     K = slot.K, V = slot.V, Capacity = slot.Capacity, Length = slot.Length, DraftStart = slot.DraftStart,
                     DraftFollowed = -1, RopeDelta = slot.RopeDelta, SharesRows = true,
+                    ReplaySkipped = slot.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null,
                     Recurrent = _anyRecurrent ? TakeCheckpointStates() : null,
                 };
                 NoteDeviceMemoryChanged();
@@ -472,6 +482,17 @@ namespace TensorSharp.Models
 
         bool IPrefixCacheModel.TryMaterialize(in MaterializeRequest request)
         {
+            MaterializeRequest r = request;
+            return MirrorSlotOp(SlotOpMaterialize, w =>
+            {
+                w.Int((int)r.Op).Str(r.PayloadKey).Str(r.TargetRequestId).Int(r.PayloadTokens).Int(r.TargetTokens)
+                    .Int(r.RequiredContextTokens).Int(r.EndsPrompt ? 1 : 0).Int(r.Consumable?.Count ?? -1);
+                if (r.Consumable != null) foreach (string key in r.Consumable) w.Str(key);
+            }, true, () => TryMaterializeHere(r));
+        }
+
+        private bool TryMaterializeHere(in MaterializeRequest request)
+        {
             _lastMaterializeWantedRoom = false;
             if (!string.IsNullOrEmpty(request.PayloadKey) && TryGetRetained(request.PayloadKey, out Slot slot) && slot.SharesRows)
             {
@@ -558,6 +579,7 @@ namespace TensorSharp.Models
                 owner.Length = checkpoint.Length;
                 owner.DraftStart = checkpoint.DraftStart;
                 owner.RopeDelta = checkpoint.RopeDelta;
+                owner.ReplaySkipped = checkpoint.ReplaySkipped is { Count: > 0 } skipped ? new(skipped) : null;
                 owner.DraftFollowed = -1;
                 owner.DraftCarry?.Dispose();
                 owner.DraftCarry = null;

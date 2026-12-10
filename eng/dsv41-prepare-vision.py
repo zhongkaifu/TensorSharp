@@ -143,7 +143,7 @@ def select_tensors(index, layers):
 
 
 def tokenizer_fingerprint(tokenizer, vocabulary):
-    """Same raw-token identity check as the native GGUF/Engram loader."""
+    """Same raw-token identity check as the runtime's GGUF/Engram loader (Dsv41EngramData.TokenizerHash)."""
     tokens = {int(index): token for token, index in tokenizer["model"]["vocab"].items()}
     tokens.update((int(token["id"]), token["content"]) for token in tokenizer["added_tokens"])
     if set(tokens) != set(range(vocabulary)):

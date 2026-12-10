@@ -116,6 +116,22 @@ namespace TensorSharp.Models
             get
             {
                 if (FamilySpeculationRefusal is { } family) return family;
+                // A multi-node pipeline as graphs verifies as graphs on every node (SpecForwardOnGraphNodes), the drafter on the
+                // driver, which runs the last stage. A trunk draft layer's follow of the plain prompt is the driver's alone.
+                if (IsMultiNodePipeline && RunsNodeGraphs)
+                {
+                    if (LayerPlacement is not { DriverRunsLastStage: true })
+                        return $"speculative decoding across nodes drafts on the driver, which must run the last stage " +
+                            $"({LayerSplitPlan.DriverStageVariable}=last, the default)";
+                    if (HasDraftLayer && !HasDFlash)
+                        return "a draft layer's follow of the plain prompt is not mirrored across the nodes of a multi-node pipeline";
+                    return null;
+                }
+                // Multi-node tensor parallelism as per-rank graphs: the verify (and the drafter's follows on the driver's ranks,
+                // which change what its steps run) is not mirrored to the other nodes' ranks.
+                if (SlotApiAcrossNodes)
+                    return "speculative decoding across the nodes of multi-node tensor parallelism is not mirrored to the other nodes' ranks " +
+                        "(a multi-node layer split speculates, the drafter on the driver)";
                 // The draft layer is not sharded, and per-rank graphs do not trace it.
                 // Per-rank graphs verify (each rank's recurrent states keep their window and commit on their device);
                 // the draft layer is not sharded, so a family loads none under tensor parallelism.
@@ -131,6 +147,12 @@ namespace TensorSharp.Models
         }
 
         public bool SpeculationProfitable => SpeculationRefusal == null;
+
+        /// <summary>A family-block drafter (DSpark) drafts for greedy requests on a timing-free schedule: on the GPU lanes the
+        /// verify rows round apart from the decode rows, so the text follows which steps verify, and the cost governor's
+        /// wall-clock verdicts made the legacy DSpark's sends of one prompt emit different texts (stage S0); ungoverned, the
+        /// schedule follows the request alone.</summary>
+        public bool SpecGreedyScheduleIsTimingFree => HasFamilyDrafter;
 
         public int SpecFeatureSize => HasBlockFeatures ? BlockFeatureSize : DraftFeatureWidth;
 
@@ -203,6 +225,21 @@ namespace TensorSharp.Models
         public void SpecForward(int[] tokens, float[] hAllOut, float[] logitsOut, bool allLogitsRows)
         {
             ArgumentNullException.ThrowIfNull(tokens);
+            // A forward that is not a verify is a call a family's row replay measures from, as a plain forward is (a speculating
+            // request's prompt chunk replays as the legacy's speculative forward of it did); a verify is never cut.
+            bool call = !allLogitsRows && BeginReplayCall(tokens.Length);
+            try
+            {
+                SpecForwardCall(tokens, hAllOut, logitsOut, allLogitsRows);
+            }
+            finally
+            {
+                EndReplayCall(call);
+            }
+        }
+
+        private void SpecForwardCall(int[] tokens, float[] hAllOut, float[] logitsOut, bool allLogitsRows)
+        {
             if (tokens.Length > _maxSequenceStepRows)
             {
                 SpecForwardInRingSteps(tokens, hAllOut, logitsOut, allLogitsRows);
@@ -210,7 +247,8 @@ namespace TensorSharp.Models
             }
             if (IsMultiNodePipeline)
             {
-                SpecForwardDistributed(tokens, hAllOut, logitsOut, allLogitsRows);
+                if (RunsNodeGraphs) SpecForwardOnGraphNodes(tokens, hAllOut, logitsOut, allLogitsRows);
+                else SpecForwardDistributed(tokens, hAllOut, logitsOut, allLogitsRows);
                 return;
             }
             SettlePendingVerify();
@@ -234,7 +272,7 @@ namespace TensorSharp.Models
                 CaptureLayers = dflash && hAllOut != null ? BlockFeatureLayers : Array.Empty<int>(),
                 CaptureTail = lastFeatureRow ? 1 : 0,
                 CaptureFinal = !dflash && hAllOut != null,
-                RecurrentSnapshots = _anyRecurrent && rows > 1 && rows <= SmallChunkRows,
+                RecurrentSnapshots = VerifyKeepsStateWindows && rows > 1 && rows <= SmallChunkRows,
                 PromptChunks = prompt,
                 PackedEmbedding = packed,
             };
@@ -438,7 +476,7 @@ namespace TensorSharp.Models
                 CommitRecurrentPrefix(0, rows);
                 return;
             }
-            if (_anyRecurrent)
+            if (VerifyKeepsStateWindows)
                 throw new InvalidOperationException($"{Config.Architecture}: the verify was already committed; its pre-window state is gone.");
         }
 
@@ -488,7 +526,8 @@ namespace TensorSharp.Models
             int warmed = 0;
             void Warm(string name, int widest)
             {
-                if (_quantWeights.TryGetValue(name, out QuantizedWeight weight) && weight != null
+                // (A family-block drafter's key is its value: no V projection.)
+                if (name != null && _quantWeights.TryGetValue(name, out QuantizedWeight weight) && weight != null
                     && shapes.Add((weight.GgmlType, weight.Ne0, weight.Ne1)) && executor.WarmProducts(weight, FollowWarmRows(widest)))
                     warmed++;
             }

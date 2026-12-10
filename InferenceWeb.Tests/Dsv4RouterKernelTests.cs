@@ -25,7 +25,7 @@ public sealed class Dsv4RouterKernelTests
 
     public Dsv4RouterKernelTests(ITestOutputHelper output) => _output = output;
 
-    private static IntPtr Ptr(Tensor t) => Dsv4CudaEngine.Ptr(t);
+    private static IntPtr Ptr(Tensor t) => CudaStorage.DevicePtrOf(t);
 
     private static ushort[] RandomBf16(Random rnd, int n)
     {

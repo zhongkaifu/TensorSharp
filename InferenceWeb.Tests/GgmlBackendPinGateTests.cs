@@ -54,10 +54,6 @@ public sealed class GgmlBackendPinGateTests
         // pinned to another backend skips them instead of failing them.
         (string Type, string Method, BackendType Backend)[] declared =
         {
-            (nameof(DeepSeekNativeRetentionFixtureTests), nameof(DeepSeekNativeRetentionFixtureTests.FailingPostCommitDiagnosticCannotUndoNativeOwnership), BackendType.GgmlCpu),
-            (nameof(DeepSeekNativeRetentionFixtureTests), nameof(DeepSeekNativeRetentionFixtureTests.RetainedNativeHolderPreservesContinuation_AndOutlivesANewPrimaryWhileMemoryAllows), BackendType.GgmlCpu),
-            (nameof(DeepSeek41DsparkIntegrationTests), nameof(DeepSeek41DsparkIntegrationTests.CpuAttachedBlockHead_EngagesAndPreservesSixteenGreedyTokens), BackendType.GgmlCpu),
-            (nameof(DeepSeek41DsparkIntegrationTests), nameof(DeepSeek41DsparkIntegrationTests.VerifyRewindAndTwoSlots_PreserveAcceptedPrefixAndUnrelatedContinuation), BackendType.GgmlCpu),
             // Weight-free tests that build ggml-cpu themselves ([GgmlFact]/[GgmlTheory]).
             (nameof(GgmlCopyDtypeTests), nameof(GgmlCopyDtypeTests.Copy_Float16_ContiguousTensors_RoundTripsExactBits), BackendType.GgmlCpu),
             (nameof(GgmlCopyDtypeTests), nameof(GgmlCopyDtypeTests.Copy_Float16_NarrowedKvCacheLayout_PreservesEachHeadIndependently), BackendType.GgmlCpu),

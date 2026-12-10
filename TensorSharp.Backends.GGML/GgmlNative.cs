@@ -2305,6 +2305,19 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static partial long TSGgml_MoeStageBorrows();
         [LibraryImport(DllName)]
+        internal static partial long TSGgml_MoeGroupedStreamCalls();
+        [LibraryImport(DllName)]
+        internal static partial long TSGgml_HostPinnedBytes();
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_MoEFFNHostExpertsF32(
+            IntPtr hiddenIn, IntPtr hiddenOut, int seqLen, int hiddenDim, int nFf, int numExperts, int nUsed,
+            IntPtr selectedExperts, IntPtr routingWeights,
+            IntPtr gateData, int gateType, long gateNe0, long gateNe1, long gateTotalBytes,
+            IntPtr upData, int upType, long upNe0, long upNe1, long upTotalBytes,
+            IntPtr downData, int downType, long downNe0, long downNe1, long downTotalBytes,
+            float swigluLimit, long stagingBytes);
+        [LibraryImport(DllName)]
         internal static partial long TSGgml_MoeMmSeamLayers();
         [LibraryImport(DllName)]
         internal static partial int TSGgml_HostReadRows(IntPtr table, long rowBytes, IntPtr rows, int count, IntPtr dst);
@@ -2351,6 +2364,10 @@ internal enum GgmlIndexReductionOp
         internal static unsafe partial int TSGgml_HostExpertRowsAct(IntPtr gate, IntPtr up, IntPtr down,
             int gateType, int upType, int downType, int numExperts, int hidden, int nFf, int nUsed, int rows,
             float* x, int* ids, float* weights, byte* skip, float* output, int activation);
+        [LibraryImport(DllName)]
+        internal static unsafe partial int TSGgml_HostExpertRowsClamped(IntPtr gate, IntPtr up, IntPtr down,
+            int gateType, int upType, int downType, int numExperts, int hidden, int nFf, int nUsed, int rows,
+            float* x, int* ids, float* weights, byte* skip, float* output, float limit);
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_HostExpertRowsOai(IntPtr gate, IntPtr up, IntPtr down,
             int gateType, int upType, int downType, int numExperts, int hidden, int nFf, int nUsed, int rows,

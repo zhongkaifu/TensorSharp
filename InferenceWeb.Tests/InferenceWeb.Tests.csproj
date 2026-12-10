@@ -9,6 +9,9 @@
          (BannedSymbols.txt) — gate with [CudaFact]/[MlxFact] instead, so a
          missing backend counts as Skipped rather than silently Passed. -->
     <WarningsAsErrors>$(WarningsAsErrors);RS0030</WarningsAsErrors>
+    <!-- The assembly's own entry point (TestHostProgram): `dotnet InferenceWeb.Tests.dll multinode-worker ...` runs a worker
+         node of a multi-node test in its own process (MultiNodeHarness); the test runner loads the assembly as a library. -->
+    <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
   <ItemGroup>
     <AdditionalFiles Include="BannedSymbols.txt" />
@@ -33,6 +36,7 @@
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LlamaCpp/*.json" />
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LlamaCpp/*/*.json" />
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LegacyGoldens/*.json" />
+    <EmbeddedResource Include="Fixtures/DeepSeek/LegacyGoldens/*.json" />
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LegacyReal/*.json" />
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LegacySynthetic/*.json" />
     <EmbeddedResource Include="Fixtures/Gemma4/LegacySynthetic/*.json" />

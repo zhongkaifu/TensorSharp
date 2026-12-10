@@ -19,6 +19,10 @@ try
         if (!options.TryAdd(args[i], args[i + 1])) throw new ArgumentException("Duplicate option: " + args[i]);
     var allowed = new HashSet<string> { "--model", "--tokens", "--text", "--output", "--weights-id", "--tp", "--layer-split",
         "--tp-node-id", "--tp-peers", "--chunk", "--decode-count", "--backend" };
+    // --family chose between the legacy model and the unified-runtime family until stage S10 made the runtime the only DeepSeek
+    // V4.1 implementation; it is refused since (exit 2).
+    if (options.ContainsKey("--family"))
+        throw new ArgumentException("--family was removed: DeepSeek V4.1 always loads as the unified-runtime family; drop it.");
     foreach (string key in options.Keys)
         if (!allowed.Contains(key)) throw new ArgumentException("Unknown option: " + key);
     foreach (string key in new[] { "--model", "--output", "--weights-id" })
@@ -115,12 +119,14 @@ try
     var parallel = ModelParallelismOptions.Parse(parallelArgs);
     if (parallel.Distributed is { } distributed)
     {
-        if (parallel.IsLayerSplit)
+        if (parallel.IsDistributedPipeline)
         {
+            // As the server builds it (DistributedTensorParallel.CreateGroup): this node's --layer-split stages of --tp GPUs each,
+            // the nodes exchanging their shapes and measured capacities (the multi-node hybrid with --tp 2).
             ModelBase.ValidateDistributedLayerSplit(options["--model"], backend);
-            unownedGroup = new DistributedLayerSplitGroup(
-                ModelBase.CreateLocalLayerSplitGroup(backend, distributed.LocalDegree),
-                distributed.NodeId, distributed.PeerEndpoints);
+            ITensorParallelGroup local = ModelBase.CreateLocalStageGroup(backend, parallel.LayerSplitDegree, parallel.TpDegree);
+            unownedGroup = new DistributedLayerSplitGroup(local, distributed.NodeId, distributed.PeerEndpoints,
+                parallel.TpDegree, ModelBase.MeasureStageCapacity(local, backend, parallel.TpDegree));
         }
         else
         {
@@ -136,8 +142,9 @@ try
     ITensorParallelGroup? group = unownedGroup;
     unownedGroup = null; // ModelBase owns the supplied group from this point.
     report["load_seconds"] = timer.Elapsed.TotalSeconds;
-    int localDegree = parallel.IsLayerSplit ? parallel.LayerSplitDegree : parallel.TpDegree;
-    report["topology"] = new { mode = parallel.IsLayerSplit ? "layer_split" : "tensor_parallel",
+    bool wholeLayers = parallel.IsDistributedPipeline || parallel.IsLayerSplit || parallel.LayerSplitDegree > 1;
+    int localDegree = wholeLayers ? checked(parallel.LayerSplitDegree * parallel.TpDegree) : parallel.TpDegree;
+    report["topology"] = new { mode = wholeLayers ? parallel.TpDegree > 1 ? "hybrid" : "layer_split" : "tensor_parallel",
         local_degree = localDegree, global_degree = group?.GlobalDegree ?? localDegree,
         rank_offset = group?.GlobalRankOffset ?? 0, node_count = group?.NodeCount ?? 1 };
     report["vocab_size"] = model.Config.VocabSize;

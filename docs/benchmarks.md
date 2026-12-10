@@ -6,6 +6,11 @@
 
 ## DeepSeek V4.1 Flash 1017 — five A40 GPUs
 
+> **These rows measure the native engine removed in stage S11.** V4.1 now runs on the shared decoder runtime. On four
+> A40s its `--tp 4` prefilled 612.8 tok/s at 512 tokens and 696.7 at 4,096, and decoded 37.4 tok/s, against the removed
+> engine's 697.6 / 977.8 / 36.5 on the same machine, with perplexity within 0.1% of it; see the model card's
+> [measurements](models/deepseek41.md#measured-on-real-weights). No llama.cpp comparison has been run on the runtime.
+
 **Measured 2026-10-22/23 UTC.** Unsloth UD-IQ2_XXS, six text shards at Hugging Face revision `60ad3651641b5c97679c807e064ab1d7a3ca1455`; five 46 GB A40s, CUDA 12.8 / driver 595.91. The host-mapped Q5_K Engram table was warmed. Both servers used a 32,768-token context, greedy sampling, thinking off, and one request generating 256 tokens. The same wikitext-2 summarization prompt sets were used: approximately 1.8K and 7.3K tokens, with unique first lines. Each number below is a median of three requests after one warmup.
 
 The faster TensorSharp placement was routed-MoE `--tp 5`. The reference was Unsloth's llama.cpp `be8365722ea432809818fa21a4ecebfac2e7d298` with layer split; its row/tensor split could not run this checkpoint. These are **internal server prefill timings**, not streamed TTFT or client wall time.

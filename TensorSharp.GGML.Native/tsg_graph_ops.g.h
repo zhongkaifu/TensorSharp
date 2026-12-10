@@ -11,7 +11,7 @@
 namespace tsg { namespace graph_schema {
 
 constexpr int kVersion = 1;
-constexpr const char* kHash = "1379698165e22fcd";
+constexpr const char* kHash = "f02b68da37f684ee";
 
 enum TsgGraphOp : int
 {
@@ -26,7 +26,7 @@ enum TsgGraphOp : int
     OP_NORM = 9,                    // fp: [eps]
     OP_L2_NORM = 10,                // fp: [eps]
     OP_GROUP_NORM = 11,             // ip: [groups]; fp: [eps]
-    OP_MUL_MAT = 12,                // srcs: weight, x; ip: [acc_precision], [alone]
+    OP_MUL_MAT = 12,                // srcs: weight, x; ip: [acc_precision], [alone], [src_precision], [row_share_of]
     OP_MUL_MAT_ID = 13,             // srcs: experts, x, ids
     OP_SILU = 14,
     OP_GELU = 15,
@@ -71,7 +71,7 @@ enum TsgGraphOp : int
     OP_MOE_HOST = 54,               // srcs: x, ids, route_weights, gate, up, down, [extra_0], [extra_1], [extra_2], [next_router], [next_gate]; ip: [layer], [activation], [fused_gate_up], [route_up_scales], [expert_biases], [expert_scales]; fp: [alpha], [limit]
     OP_LIGHTNING_INDEXER = 55,      // srcs: q, keys, head_weights, mask
     OP_TOP_K_MASK = 56,             // srcs: mask, picks, [score], [cells], [extra]; ip: [has_score], [has_cells], [has_extra]
-    OP_ALLREDUCE = 57,
+    OP_ALLREDUCE = 57,              // ip: [share_width], [share_groups], [share_degree], [share_rank], [root]
     OP_CONV_2D = 58,                // srcs: kernel, x; ip: [stride_0], [stride_1], [pad_0], [pad_1], [dilation_0], [dilation_1]
     OP_PAD_REFLECT_1D = 59,         // ip: [p_0], [p_1]
     OP_DEPTHWISE_CONV_2D = 70,      // srcs: x, kernel; ip: [stride_0], [stride_1], [pad_0], [pad_1], [dilation_0], [dilation_1]
@@ -81,6 +81,11 @@ enum TsgGraphOp : int
     OP_SSM_SCAN = 74,               // srcs: s, x, dt, a, b, c, ids; ip: [states_kept]
     OP_SWIGLU_OAI = 75,             // srcs: gate, up; fp: [alpha], [limit]
     OP_BYTE_LOOKUP = 76,            // srcs: packed, table; ip: width, rows
+    OP_HC_COMB = 77,                // srcs: mixes, scale, base; ip: iters; fp: eps
+    OP_HC_PRE = 78,                 // srcs: x, weights
+    OP_HC_POST = 79,                // srcs: x, residual, post, [comb]
+    OP_QUANT_ROUND = 80,            // ip: mode
+    OP_POOL_MAX_1D = 81,            // srcs: x, [pins]; ip: block
 };
 
 struct OpSignature
@@ -105,7 +110,7 @@ inline const OpSignature* signature(int op)
     case OP_NORM: { static const OpSignature s{ "Norm", 1, 1, 0, 0, 0, 1 }; return &s; }
     case OP_L2_NORM: { static const OpSignature s{ "L2Norm", 1, 1, 0, 0, 0, 1 }; return &s; }
     case OP_GROUP_NORM: { static const OpSignature s{ "GroupNorm", 1, 1, 0, 1, 0, 1 }; return &s; }
-    case OP_MUL_MAT: { static const OpSignature s{ "MulMat", 2, 2, 0, 2, 0, 0 }; return &s; }
+    case OP_MUL_MAT: { static const OpSignature s{ "MulMat", 2, 2, 0, 4, 0, 0 }; return &s; }
     case OP_MUL_MAT_ID: { static const OpSignature s{ "MulMatId", 3, 3, 0, 0, 0, 0 }; return &s; }
     case OP_SILU: { static const OpSignature s{ "Silu", 1, 1, 0, 0, 0, 0 }; return &s; }
     case OP_GELU: { static const OpSignature s{ "Gelu", 1, 1, 0, 0, 0, 0 }; return &s; }
@@ -150,7 +155,7 @@ inline const OpSignature* signature(int op)
     case OP_MOE_HOST: { static const OpSignature s{ "MoeHostExperts", 6, 11, 0, 6, 0, 2 }; return &s; }
     case OP_LIGHTNING_INDEXER: { static const OpSignature s{ "LightningIndexer", 4, 4, 0, 0, 0, 0 }; return &s; }
     case OP_TOP_K_MASK: { static const OpSignature s{ "TopKMask", 2, 5, 0, 3, 0, 0 }; return &s; }
-    case OP_ALLREDUCE: { static const OpSignature s{ "AllReduce", 1, 1, 0, 0, 0, 0 }; return &s; }
+    case OP_ALLREDUCE: { static const OpSignature s{ "AllReduce", 1, 1, 0, 5, 0, 0 }; return &s; }
     case OP_CONV_2D: { static const OpSignature s{ "Conv2d", 2, 2, 0, 6, 0, 0 }; return &s; }
     case OP_PAD_REFLECT_1D: { static const OpSignature s{ "PadReflect1d", 1, 1, 0, 2, 0, 0 }; return &s; }
     case OP_DEPTHWISE_CONV_2D: { static const OpSignature s{ "DepthwiseConv2d", 2, 2, 0, 6, 0, 0 }; return &s; }
@@ -160,6 +165,11 @@ inline const OpSignature* signature(int op)
     case OP_SSM_SCAN: { static const OpSignature s{ "SsmScan", 7, 7, 0, 1, 0, 0 }; return &s; }
     case OP_SWIGLU_OAI: { static const OpSignature s{ "SwigluOai", 2, 2, 0, 0, 0, 2 }; return &s; }
     case OP_BYTE_LOOKUP: { static const OpSignature s{ "ByteLookup", 2, 2, 2, 2, 0, 0 }; return &s; }
+    case OP_HC_COMB: { static const OpSignature s{ "HcComb", 3, 3, 1, 1, 1, 1 }; return &s; }
+    case OP_HC_PRE: { static const OpSignature s{ "HcPre", 2, 2, 0, 0, 0, 0 }; return &s; }
+    case OP_HC_POST: { static const OpSignature s{ "HcPost", 3, 4, 0, 0, 0, 0 }; return &s; }
+    case OP_QUANT_ROUND: { static const OpSignature s{ "QuantRound", 1, 1, 1, 1, 0, 0 }; return &s; }
+    case OP_POOL_MAX_1D: { static const OpSignature s{ "PoolMax1d", 1, 2, 1, 1, 0, 0 }; return &s; }
     default: return nullptr;
     }
 }
@@ -226,6 +236,8 @@ constexpr int SRC_WEIGHT = 0;
 constexpr int SRC_X = 1;
 constexpr int IP_ACC_PRECISION = 0; constexpr std::int64_t IP_ACC_PRECISION_DEFAULT = 0;
 constexpr int IP_ALONE = 1; constexpr std::int64_t IP_ALONE_DEFAULT = 0;
+constexpr int IP_SRC_PRECISION = 2; constexpr std::int64_t IP_SRC_PRECISION_DEFAULT = 0;
+constexpr int IP_ROW_SHARE_OF = 3; constexpr std::int64_t IP_ROW_SHARE_OF_DEFAULT = 0;
 }
 namespace mul_mat_id {
 constexpr int SRC_EXPERTS = 0;
@@ -424,6 +436,13 @@ constexpr int IP_HAS_SCORE = 0; constexpr std::int64_t IP_HAS_SCORE_DEFAULT = 0;
 constexpr int IP_HAS_CELLS = 1; constexpr std::int64_t IP_HAS_CELLS_DEFAULT = 0;
 constexpr int IP_HAS_EXTRA = 2; constexpr std::int64_t IP_HAS_EXTRA_DEFAULT = 0;
 }
+namespace all_reduce {
+constexpr int IP_SHARE_WIDTH = 0; constexpr std::int64_t IP_SHARE_WIDTH_DEFAULT = 0;
+constexpr int IP_SHARE_GROUPS = 1; constexpr std::int64_t IP_SHARE_GROUPS_DEFAULT = 1;
+constexpr int IP_SHARE_DEGREE = 2; constexpr std::int64_t IP_SHARE_DEGREE_DEFAULT = 0;
+constexpr int IP_SHARE_RANK = 3; constexpr std::int64_t IP_SHARE_RANK_DEFAULT = 0;
+constexpr int IP_ROOT = 4; constexpr std::int64_t IP_ROOT_DEFAULT = -1;
+}
 namespace conv_2d {
 constexpr int SRC_KERNEL = 0;
 constexpr int SRC_X = 1;
@@ -469,6 +488,31 @@ constexpr int SRC_PACKED = 0;
 constexpr int SRC_TABLE = 1;
 constexpr int IP_WIDTH = 0;
 constexpr int IP_ROWS = 1;
+}
+namespace hc_comb {
+constexpr int SRC_MIXES = 0;
+constexpr int SRC_SCALE = 1;
+constexpr int SRC_BASE = 2;
+constexpr int IP_ITERS = 0;
+constexpr int FP_EPS = 0;
+}
+namespace hc_pre {
+constexpr int SRC_X = 0;
+constexpr int SRC_WEIGHTS = 1;
+}
+namespace hc_post {
+constexpr int SRC_X = 0;
+constexpr int SRC_RESIDUAL = 1;
+constexpr int SRC_POST = 2;
+constexpr int SRC_COMB = 3;
+}
+namespace quant_round {
+constexpr int IP_MODE = 0;
+}
+namespace pool_max_1d {
+constexpr int SRC_X = 0;
+constexpr int SRC_PINS = 1;
+constexpr int IP_BLOCK = 0;
 }
 } // namespace slots
 

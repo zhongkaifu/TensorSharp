@@ -143,14 +143,13 @@ jobs:
       - name: Check Qwen4 benchmark protocols and server cleanup (local fake API, no GPU)
         run: python3 -m unittest eng/tests/test_qwen4_long_context.py
 
-      # The DeepSeek V4.1 GGUF metadata, truncation, per-stage oracle and trace-sink tools on synthetic
-      # inputs (no model, no GPU). They need numpy and gguf-py; the one test that needs torch skips.
-      - name: Check the DeepSeek V4.1 GGUF, truncation and per-stage oracle tools (synthetic inputs, no GPU)
+      # The DeepSeek V4.1 GGUF metadata and truncation tools on synthetic inputs (no model, no GPU).
+      # They need numpy and gguf-py; the one test that needs torch skips.
+      - name: Check the DeepSeek V4.1 GGUF and truncation tools (synthetic inputs, no GPU)
         run: |
           python3 -m venv "$RUNNER_TEMP/dsv41-py"
           "$RUNNER_TEMP/dsv41-py/bin/python" -m pip install --quiet numpy==1.26.4 gguf==0.17.1
-          "$RUNNER_TEMP/dsv41-py/bin/python" -m unittest eng/tests/test_dsv41_gguf.py eng/tests/test_dsv41_truncate.py \
-            eng/tests/test_dsv41_stage_oracle.py eng/tests/test_dsv41_trace_sink.py
+          "$RUNNER_TEMP/dsv41-py/bin/python" -m unittest eng/tests/test_dsv41_gguf.py eng/tests/test_dsv41_truncate.py
 
       - name: Run environment-independent tests
         run: >

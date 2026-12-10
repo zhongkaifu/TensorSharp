@@ -62,11 +62,21 @@ namespace TensorSharp.Models
 
         private static readonly bool PipelinedChunkChosen = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TS_PIPELINED_CHUNK"));
 
-        /// <summary>The rows of a pipelined prompt's chunks: on direct CUDA its lone prompt step (the activations the device's room
-        /// holds, at most 2,048 rows: its products of prompt rows cost about the same at any rows, so 256-row chunks were slower
-        /// than no pipeline, Qwen3.8-27B UD-IQ3_XXS 17.4 s against 11.5 s), elsewhere <c>TS_PIPELINED_CHUNK</c> (256).</summary>
-        private int PipelinedChunkTokens => PromptChunkTokensForTests
-            ?? (_backend == BackendType.Cuda && !PipelinedChunkChosen ? CudaPipelinedChunkRows : PipelinedChunkTokensDefault);
+        /// <summary>The rows of the chunks a pipelined prompt of <paramref name="rows"/> rows takes (all of a step's pipelined
+        /// prompts together): the family's choice (<see cref="PipelinedPromptChunkRows"/>), else on direct CUDA its lone prompt
+        /// step (the activations the device's room holds, at most 2,048 rows: its products of prompt rows cost about the same at
+        /// any rows, so 256-row chunks were slower than no pipeline, Qwen3.8-27B UD-IQ3_XXS 17.4 s against 11.5 s), elsewhere
+        /// <c>TS_PIPELINED_CHUNK</c> (256), which overrides both.</summary>
+        private int PipelinedChunkRows(int rows) => PromptChunkTokensForTests
+            ?? (PipelinedChunkChosen ? PipelinedChunkTokensDefault
+                : PipelinedPromptChunkRows(rows) is > 0 and int family ? family
+                : _backend == BackendType.Cuda ? CudaPipelinedChunkRows : PipelinedChunkTokensDefault);
+
+        /// <summary>A family's rows of the chunks a pipelined prompt of <paramref name="rows"/> rows takes on its placement (0: the
+        /// runtime's choice, <see cref="PipelinedChunkRows"/>), measured on the device by the family: a mixture of many routed
+        /// experts reads every expert's weights once a chunk, so wider chunks can win where a dense stack's 256 do, and a short
+        /// prompt pipelines only in chunks narrower than itself. <c>TS_PIPELINED_CHUNK</c> still overrides it.</summary>
+        protected virtual int PipelinedPromptChunkRows(int rows) => 0;
 
         private readonly int _requestedTensorParallel;
         private readonly int _requestedStages;
@@ -255,15 +265,40 @@ namespace TensorSharp.Models
         private protected int KvHeadsOf(int layer) => (uint)layer < (uint)_layerKvHeads.Length ? _layerKvHeads[layer] : Config.NumKVHeads;
 
         /// <summary>The KV heads of <paramref name="layer"/> one rank holds: the model's over the shard degree (all of them on
-        /// one device).</summary>
+        /// one device, and on every rank where the family replicates them, <see cref="ReplicatesKvHeads"/>).</summary>
         private protected int LocalKvHeadsOf(int layer)
-            => _shardDegree <= 1 ? KvHeadsOf(layer) : KvHeadsOf(layer) / _shardDegree;
+            => _shardDegree <= 1 || ReplicatesKvHeads ? KvHeadsOf(layer) : KvHeadsOf(layer) / _shardDegree;
+
+        /// <summary>
+        /// Whether every tensor-parallel rank keeps all of a layer's KV heads instead of its share of them (DeepSeek V4's one
+        /// 512-wide K=V latent head, which no degree divides): each rank projects the keys whole from a replicated weight, writes
+        /// its own copy of the cache and attends its query heads over it, so every rank's keys are the one-device keys. The
+        /// tensor-parallel degree then need not divide the KV heads. Graph families (the family's projections read the key
+        /// weights, which the shard specs leave whole). Default: no.
+        /// </summary>
+        protected virtual bool ReplicatesKvHeads => false;
 
         /// <summary>The layer whose cache <paramref name="layer"/> attends (<see cref="KvSourceLayer"/>).</summary>
         private protected int KvSourceOf(int layer) => (uint)layer < (uint)_kvSource.Length ? _kvSource[layer] : layer;
 
         /// <summary>Whether <paramref name="layer"/> attends another layer's cache and keeps none of its own.</summary>
         private protected bool SharesKv(int layer) => KvSourceOf(layer) != layer;
+
+        /// <summary>
+        /// Whether attention layer <paramref name="layer"/>'s values are its keys: one cache tensor of key width per KV head, read
+        /// as the keys and as the values (DeepSeek V4's single 512-wide K=V latent head, after its rotary). A slot holds no V
+        /// tensor for such a layer: nothing is allocated, copied, checkpointed or transferred for it twice, and its attention
+        /// writes the keys only and reads them for the values (ggml takes the same tensor for both). The rotated keys are the
+        /// values (<see cref="EmitQueryKey"/>'s ops run before the cache write), so a family whose values must not carry a
+        /// rotary declares none. Read once while the decoder initializes; needs equal key and value widths, and runs only as
+        /// graphs (<see cref="RequiresGraphs"/>): the per-op attention reads a V tensor. Default: no.
+        /// </summary>
+        protected virtual bool ValueIsKey(int layer) => false;
+
+        private bool[] _valueIsKey = Array.Empty<bool>();
+
+        /// <summary>Whether <paramref name="layer"/>'s values are its keys (<see cref="ValueIsKey"/>; draft layers: no).</summary>
+        private protected bool ValueIsKeyOf(int layer) => (uint)layer < (uint)_valueIsKey.Length && _valueIsKey[layer];
 
         /// <summary>Whether some layer's attention geometry differs from the default or shares another layer's cache.</summary>
         private protected bool HeterogeneousAttention => _heterogeneousAttention;
@@ -305,6 +340,18 @@ namespace TensorSharp.Models
                 _heterogeneousAttention = true;
             }
             MarkKvSharers();
+            _valueIsKey = new bool[layers];
+            for (int l = 0; l < Config.NumLayers; l++)
+            {
+                if (!ValueIsKey(l)) continue;
+                if (_layerKeyDim[l] != _layerValueDim[l])
+                    throw new NotSupportedException(
+                        $"{Config.Architecture} layer {l}: values that are the keys need equal widths, not {_layerKeyDim[l]}/{_layerValueDim[l]}.");
+                if (!RequiresGraphs)
+                    throw new NotSupportedException(
+                        $"{Config.Architecture}: layers whose values are their keys run only as graphs; the family must declare RequiresGraphs.");
+                _valueIsKey[l] = true;
+            }
             for (int l = 0; l < Config.NumLayers; l++)
                 if ((AttentionSinksWeight(l) != null || AttentionProjectionsHaveBiases) && !RequiresGraphs)
                     throw new NotSupportedException(
@@ -315,23 +362,62 @@ namespace TensorSharp.Models
                     "the family must declare RequiresGraphs.");
         }
 
-        // ---------------------------------------------------------------- extra key caches
+        // ---------------------------------------------------------------- extra caches
 
         /// <summary>A family's extra per-cell key cache for <paramref name="layer"/>: one head of this many values per
         /// cell, in the K/V cache's type (Qwen 3.8's QSA indexer keys); 0 for none. A slot keeps it after the layers'
         /// caches (entry <see cref="TotalLayers"/> + j of its K array, no V), so whatever moves a slot's rows moves it.</summary>
         protected virtual int ExtraKeyCacheWidth(int layer) => 0;
 
-        private int[] _extraCacheLayer = Array.Empty<int>();   // extra cache j -> its layer
+        /// <summary>
+        /// One extra cache of a layer beside its K/V cache: one head of <paramref name="Width"/> values a row, in the K/V cache's
+        /// type, one row per <paramref name="Ratio"/> cells of the slot (row r for the cells [r * Ratio, (r + 1) * Ratio)): 1 is a
+        /// row per cell (QSA's indexer keys), a ratio above 1 a compressed cache (DeepSeek V4's CSA and HCA rows, one per block of
+        /// 4 or 128 tokens, and its CSA indexer's keys), whose rows a slot holds as ceil(cells / Ratio), rounded up to a multiple of
+        /// <paramref name="RowAlignment"/> (a family that reads the rows in views of such multiples: the view of a short slot is
+        /// then the view of a long one, so a row's arithmetic does not depend on its slot's capacity). Rows move with the slot
+        /// (growth, copies, checkpoints and their files) by their own count; nothing is written or read past a slot's length.
+        /// </summary>
+        protected readonly record struct ExtraCache(int Width, int Ratio = 1, int RowAlignment = 1);
 
-        /// <summary>Entries of a slot's K array: the layers' caches, then the extra key caches.</summary>
-        private int CacheEntries => TotalLayers + _extraCacheLayer.Length;
+        /// <summary>The extra caches of <paramref name="layer"/>, in the order a family reads them back
+        /// (<see cref="ExtraCacheOf"/>): default the extra key cache (<see cref="ExtraKeyCacheWidth"/>) where it has one. Read
+        /// once while the decoder initializes.</summary>
+        protected virtual ExtraCache[] ExtraCaches(int layer)
+            => ExtraKeyCacheWidth(layer) is > 0 and var width ? new[] { new ExtraCache(width) } : Array.Empty<ExtraCache>();
+
+        /// <summary>Extra cache j: its layer, its index among that layer's and its geometry.</summary>
+        private (int Layer, int Index, ExtraCache Spec)[] _extraCaches = Array.Empty<(int, int, ExtraCache)>();
+
+        /// <summary>Entries of a slot's K array: the layers' caches, then the extra caches.</summary>
+        private int CacheEntries => TotalLayers + _extraCaches.Length;
 
         /// <summary>The layer a cache entry belongs to, including the extra key caches.</summary>
-        private int CacheLayer(int entry) => entry < TotalLayers ? entry : _extraCacheLayer[entry - TotalLayers];
+        private int CacheLayer(int entry) => entry < TotalLayers ? entry : _extraCaches[entry - TotalLayers].Layer;
 
-        /// <summary>The stage an entry of a slot's caches lives on.</summary>
-        private int CacheStage(int entry) => StageOfLayer(CacheLayer(entry));
+        /// <summary>The stage an entry of a slot's caches lives on; -1 for a layer another node of a multi-node pipeline holds
+        /// (this process keeps no tensor of it, and the loops over a stage's entries skip it).</summary>
+        private int CacheStage(int entry)
+        {
+            int layer = CacheLayer(entry);
+            return layer < Config.NumLayers && !OwnsLayer(layer) ? -1 : StageOfLayer(layer);
+        }
+
+        /// <summary>The rows extra cache entry <paramref name="entry"/> holds at <paramref name="capacity"/> cells (its rows'
+        /// alignment kept).</summary>
+        private int ExtraCacheRows(int entry, int capacity)
+        {
+            int rows = ExtraCacheDataRows(entry, capacity), alignment = Math.Max(1, _extraCaches[entry - TotalLayers].Spec.RowAlignment);
+            return (int)Math.Min(int.MaxValue, ((long)rows + alignment - 1) / alignment * alignment);
+        }
+
+        /// <summary>The rows of extra cache entry <paramref name="entry"/> that <paramref name="cells"/> cells (positions) reach:
+        /// one per cell, or a compressed cache's blocks, the last one partial.</summary>
+        private int ExtraCacheDataRows(int entry, int cells)
+        {
+            int ratio = Math.Max(1, _extraCaches[entry - TotalLayers].Spec.Ratio);
+            return ratio == 1 ? cells : (cells + ratio - 1) / ratio;
+        }
 
         /// <summary>Entry <paramref name="entry"/>'s cache tensor for one rank at <paramref name="capacity"/> cells (null where
         /// it has none: a recurrent layer, another node's layer, an extra cache's value side).</summary>
@@ -343,14 +429,16 @@ namespace TensorSharp.Models
             Tensor t;
             if (entry >= TotalLayers)
             {
-                int layer = _extraCacheLayer[entry - TotalLayers];
+                var (layer, _, spec) = _extraCaches[entry - TotalLayers];
                 if (value || !OwnsLayer(layer)) return null;
-                t = new Tensor(_mesh.Allocator(CacheStage(entry), rank), dtype, 1, capacity, ExtraKeyCacheWidth(layer));
+                t = new Tensor(_mesh.Allocator(CacheStage(entry), rank), dtype, 1, ExtraCacheRows(entry, capacity), spec.Width);
             }
             else
             {
                 // A KV-shared layer attends its source's cache and keeps none (KvSourceLayer).
                 if (!OwnsLayer(entry) || !IsAttentionLayer(entry) || SharesKv(entry)) return null;
+                // Values that are the keys (ValueIsKey) read the K tensor: no V tensor.
+                if (value && ValueIsKeyOf(entry)) return null;
                 // A draft layer is not sharded: under tensor parallelism it runs whole on rank 0, with every KV head.
                 bool draft = entry >= Config.NumLayers && _mesh.TensorParallel > 1;
                 if (draft && rank > 0) return null;
@@ -393,17 +481,15 @@ namespace TensorSharp.Models
         }
 
         /// <summary>A reset of one active cache tensor: zero (where the backend zeroes reset caches) the cells
-        /// <see cref="_cacheTouched"/> positions reach, a ring's whole once they pass its cells.</summary>
-        private void ResetCacheRows(Tensor t)
+        /// <see cref="_cacheTouched"/> positions reach, a ring's whole once they pass its cells. Whether its device copy
+        /// stayed (<see cref="ModelBase.ResetCacheTensor"/>).</summary>
+        private bool ResetCacheRows(Tensor t)
         {
-            if (t == null) return;
+            if (t == null) return true;
             long cells = t.Sizes[1];
             // A block-quantized cache fills whole (its row ranges are not a fill the backends take).
             if (!ShouldZeroFillCacheTensors || _cacheTouched >= cells || t.ElementType is not (DType.Float32 or DType.Float16))
-            {
-                ResetCacheTensor(t, keepDeviceCopy: true);
-                return;
-            }
+                return ResetCacheTensor(t, keepDeviceCopy: true);
             if (_cacheTouched > 0)
                 for (long h = 0; h < t.Sizes[0]; h++)
                 {
@@ -411,22 +497,34 @@ namespace TensorSharp.Models
                     using Tensor rows = head.Narrow(1, 0, _cacheTouched);
                     Ops.Fill(rows, 0f);
                 }
-            ResetCacheTensor(t, keepDeviceCopy: true, zeroFill: false);
+            return ResetCacheTensor(t, keepDeviceCopy: true, zeroFill: false);
         }
 
         /// <summary>The extra key cache of <paramref name="layer"/> in <paramref name="k"/> (a slot's K array), or null.</summary>
-        private protected Tensor ExtraKeyCache(Tensor[][] k, int layer, int rank = 0)
+        private protected Tensor ExtraKeyCache(Tensor[][] k, int layer, int rank = 0) => ExtraCacheOf(k, layer, 0, rank);
+
+        /// <summary>Extra cache <paramref name="index"/> of <paramref name="layer"/> (<see cref="ExtraCaches"/>) in
+        /// <paramref name="k"/> (a slot's K array): [1, rows, width] on <paramref name="rank"/>, or null.</summary>
+        private protected Tensor ExtraCacheOf(Tensor[][] k, int layer, int index, int rank = 0)
         {
-            int j = Array.IndexOf(_extraCacheLayer, layer);
+            int j = Array.FindIndex(_extraCaches, c => c.Layer == layer && c.Index == index);
             return j < 0 || k == null || k.Length <= TotalLayers + j ? null : k[TotalLayers + j]?[rank];
         }
 
         private void InitExtraCaches()
         {
-            var layers = new System.Collections.Generic.List<int>();
+            var caches = new System.Collections.Generic.List<(int, int, ExtraCache)>();
             for (int l = 0; l < Config.NumLayers; l++)
-                if (ExtraKeyCacheWidth(l) > 0) layers.Add(l);
-            _extraCacheLayer = layers.ToArray();
+            {
+                ExtraCache[] specs = ExtraCaches(l) ?? Array.Empty<ExtraCache>();
+                for (int i = 0; i < specs.Length; i++)
+                {
+                    if (specs[i].Width <= 0 || specs[i].Ratio <= 0)
+                        throw new NotSupportedException($"{Config.Architecture} layer {l}: extra cache {i} of width {specs[i].Width} and ratio {specs[i].Ratio}.");
+                    caches.Add((l, i, specs[i]));
+                }
+            }
+            _extraCaches = caches.ToArray();
         }
 
         /// <summary>The stage a layer runs on; draft layers run with the head, on the last stage.</summary>
@@ -696,11 +794,14 @@ namespace TensorSharp.Models
                 // its own layers), a single device from its loaded weights, as before.
                 if (multiDevice)
                     ApplyModelAlignedKvCacheDefaultFromMetadata();
+                var phases = System.Diagnostics.Stopwatch.StartNew();
                 BuildMesh(executionIdentity);
                 ValidateSharedKvStages();
+                double meshSeconds = phases.Elapsed.TotalSeconds;
                 LoadWeights();
                 FuseProjections();
                 DetectMoeLayers();
+                StartExpertPrefetch();
                 // Families reshape loaded weights here, while every host copy still exists:
                 // residency below may release them (direct and GGML CUDA preloads).
                 PrepareLoadedWeights();
@@ -711,7 +812,9 @@ namespace TensorSharp.Models
                 // A tensor executor's residency uploads every expert member the plan does not leave on the host.
                 if (!IsGgmlBackend)
                     PlanExpertPlacement();
+                double weightsSeconds = phases.Elapsed.TotalSeconds;
                 PrepareResidency();
+                double residencySeconds = phases.Elapsed.TotalSeconds;
 
                 int maxContext = ResolveConfiguredContextLength();
                 int initial = PrimaryCacheAllocationLength(InitialCacheLengthForTests.Value ?? ResolveInitialCacheAllocationLength(maxContext), maxContext);
@@ -719,17 +822,27 @@ namespace TensorSharp.Models
                     Console.WriteLine($"Initial {_backend} KV cache allocation: {initial} tokens (grows on demand up to {maxContext}).");
                 InitCaches(initial, maxContext);
                 InitRecurrentStates();
+                double cachesSeconds = phases.Elapsed.TotalSeconds;
                 if (IsGgmlBackend)
+                {
                     PlanExpertPlacement();
+                    UploadDeviceWeights();
+                }
                 RefuseHostServedExpertScales();
+                double expertsSeconds = phases.Elapsed.TotalSeconds;
                 StartHostWarm();
                 PreReplicateNormWeights();
                 Console.WriteLine($"  Placement: {_mesh.Describe()} (shared decoder runtime).");
+                Console.WriteLine($"  Load phases: devices {meshSeconds:F1}s, weights mapped and read {weightsSeconds - meshSeconds:F1}s, " +
+                    $"resident {residencySeconds - weightsSeconds:F1}s, caches {cachesSeconds - residencySeconds:F1}s" +
+                    (expertsSeconds - cachesSeconds >= 0.05 ? $", plan and file uploads {expertsSeconds - cachesSeconds:F1}s" : "") +
+                    $", the rest {phases.Elapsed.TotalSeconds - expertsSeconds:F1}s.");
                 if (_mesh.Stages > 1 && _mesh.TensorParallel > 1)
                     Console.WriteLine($"  Stage collectives: {_mesh.DescribeCollectives()}.");
             }
             catch
             {
+                StopExpertPrefetch();
                 // A Bonsai2 load releases what it owns without virtual dispatch into a subclass whose constructor has
                 // not finished, and each object independently: a missing native reset export must neither hide the
                 // load error nor leak the transcoded weights and their registered transforms.
@@ -968,19 +1081,25 @@ namespace TensorSharp.Models
             _draftFollowed = -1;
             _ropeDelta = 0;
             _pendingPositionTable = null;
+            _replaySkipped.Clear();
             _cacheSeqLen = 0;
             _linearTicks = _attnTicks = _normTicks = _embTicks = _lmHeadTicks = _logitsCopyTicks = 0;
             _forwardCount = 0;
             _forwardSw.Reset();
             // Rows past the length are masked out of every read: the device copies stay (no re-upload on the next step).
             // Where the backend zeroes a reset cache, only the rows written since its last zero are (the rest still are).
-            foreach (Tensor t in AllCacheTensors(_cacheK)) ResetCacheRows(t);
-            foreach (Tensor t in AllCacheTensors(_cacheV)) ResetCacheRows(t);
+            bool kept = true;
+            foreach (Tensor t in AllCacheTensors(_cacheK)) kept &= ResetCacheRows(t);
+            foreach (Tensor t in AllCacheTensors(_cacheV)) kept &= ResetCacheRows(t);
             _cacheTouched = 0;
-            ResetRecurrentPrimary();
+            kept &= ResetStatesInPlace(_recurrentPrimary);
             // Rows past the length are dead and the states were rewritten on the host.
             _cacheDeviceDirty = false;
-            ClearGraphCache();
+            // The caches and states kept their device copies, the bindings the cached graphs read: the graphs replay for the
+            // next sequence, as a pooled slot's do (NewSlot); the steps kept to advance on them went above (DropReplaysOf).
+            // Cleared, the CLI's every request rebuilt its prompt and first decode programs (DeepSeek V4.1 --tp 4: four rank
+            // graphs, ~0.5 s of a 512-token prompt and ~150 ms each of the first three decode steps).
+            if (!kept) ClearGraphCache();
         }
 
         protected override void TruncateKVCacheCore(int tokenCount)
@@ -992,14 +1111,19 @@ namespace TensorSharp.Models
             if (tokenCount < _draftFollowed) _draftFollowed = -1;   // the rows the draft layer followed are rewritten
             if (_anyRecurrent && tokenCount != _cacheSeqLen)
             {
-                if (tokenCount != 0)
+                // A family whose states keep a rewind (LayerStatesKeepTruncation: states addressed by position) keeps them.
+                if (tokenCount != 0 && !StatesKeepTruncation(_cacheSeqLen, tokenCount))
                     throw new NotSupportedException(
                         $"{Config.Architecture} has recurrent layers: its cache truncates only to its length or to zero, not {tokenCount}.");
-                ResetRecurrentPrimary();
+                if (tokenCount == 0) ResetRecurrentPrimary();
             }
             if (!RingsKeepTruncation(_cacheSeqLen, tokenCount))
                 throw new NotSupportedException(
                     $"{Config.Architecture}: its sliding-window rings overwrote positions a {tokenCount}-token history reads (length {_cacheSeqLen}).");
+            if (tokenCount != _cacheSeqLen && ReplaySkipBlocks(_replaySkipped, tokenCount))
+                throw new NotSupportedException(
+                    $"{Config.Architecture}: a {tokenCount}-token history's window reaches positions its row replay skipped.");
+            TrimReplaySkipped(_replaySkipped, tokenCount);
             base.TruncateKVCacheCore(tokenCount);
             foreach (Tensor t in AllCacheTensors(_cacheK)) InvalidateTensorDeviceCache(t);
             foreach (Tensor t in AllCacheTensors(_cacheV)) InvalidateTensorDeviceCache(t);
@@ -1011,8 +1135,9 @@ namespace TensorSharp.Models
         // mesh shape: a TP=2 snapshot holds half-head rows and must never reach a TP=1 cache.
 
         // Ring caches (sliding-window layers past their first lap) are not position-addressed pages.
+        // Extra caches (QSA's indexer keys, compressed rows) are not in the transferred pages either.
         public override bool SupportsKVStateSnapshot => LayerSplitGroup == null && _cacheK != null && !_anyRecurrent
-            && !HasRingCaches;
+            && !HasRingCaches && _extraCaches.Length == 0;
 
         public override string KVStateFingerprint =>
             $"{Config.Architecture}|decoder|L={Config.NumLayers}|H={Config.NumHeads}|KV={Config.NumKVHeads}" +
@@ -1026,15 +1151,25 @@ namespace TensorSharp.Models
         private Tensor[] FlatCaches(Tensor[][] caches)
             => AllCacheTensors(caches?.Take(Config.NumLayers).ToArray()).ToArray();
 
+        /// <summary>The decoder layers' value caches in transfer order, a layer whose values are its keys (<see cref="ValueIsKey"/>)
+        /// giving its K tensor: the transfer moves each storage once.</summary>
+        private Tensor[] FlatValueCaches(Tensor[][] k, Tensor[][] v)
+        {
+            if (v == null) return Array.Empty<Tensor>();
+            var layers = new Tensor[Math.Min(Config.NumLayers, v.Length)][];
+            for (int l = 0; l < layers.Length; l++) layers[l] = v[l] ?? (ValueIsKeyOf(l) ? k?[l] : null);
+            return AllCacheTensors(layers).ToArray();
+        }
+
         public override long ComputeKVBlockByteSize(int tokenCount)
-            => KvBlockTransfer.ComputeBlockByteSize(FlatCaches(_cacheK), FlatCaches(_cacheV), tokenCount);
+            => KvBlockTransfer.ComputeBlockByteSize(FlatCaches(_cacheK), FlatValueCaches(_cacheK, _cacheV), tokenCount);
 
         public override bool TryExtractKVBlock(int startToken, int tokenCount, Span<byte> destination)
         {
             if (!SupportsKVStateSnapshot) return false;
             SyncActiveToHost();
             return KvBlockTransfer.Extract(
-                _allocator, FlatCaches(_cacheK), FlatCaches(_cacheV), _cacheSeqLen, startToken, tokenCount, destination);
+                _allocator, FlatCaches(_cacheK), FlatValueCaches(_cacheK, _cacheV), _cacheSeqLen, startToken, tokenCount, destination);
         }
 
         public override bool TryInjectKVBlock(int destToken, int tokenCount, ReadOnlySpan<byte> source)
@@ -1045,7 +1180,7 @@ namespace TensorSharp.Models
             ClearGraphCache();
             _draftFollowed = -1;
             EnsureCacheCapacity(destToken + tokenCount);
-            if (!KvBlockTransfer.Inject(_allocator, FlatCaches(_cacheK), FlatCaches(_cacheV), _cacheSeqLen,
+            if (!KvBlockTransfer.Inject(_allocator, FlatCaches(_cacheK), FlatValueCaches(_cacheK, _cacheV), _cacheSeqLen,
                     destToken, tokenCount, source))
                 return false;
             _cacheSeqLen = destToken + tokenCount;
@@ -1061,6 +1196,7 @@ namespace TensorSharp.Models
             // A refill forwards prompt tokens: its chunks attend as prompt chunks (GraphRequest.PromptChunks).
             bool outer = _promptScope;
             _promptScope = true;
+            bool call = tokens != null && BeginReplayCall(tokens.Length);
             try
             {
                 // Over local whole-layer stages the chunks pipeline: each stage works on its own chunk at once.
@@ -1070,14 +1206,14 @@ namespace TensorSharp.Models
                     return ForwardCore(new[] { tokens[^1] });
                 }
                 // Long prompts run in chunks so the per-layer score tensor stays bounded
-                // (~heads x chunk x context). Media carry positions within one forward, and a
-                // multi-node pipeline follows the serialized protocol, so neither is chunked.
-                if (tokens == null || tokens.Length <= PromptChunkTokens || HasPendingMedia || LayerSplitGroup?.NodeCount > 1)
+                // (~heads x chunk x context). Media carry positions within one forward, so they are not chunked, and a
+                // multi-node pipeline's per-op stage protocol is not chunked (its graph steps are, as one process's).
+                if (tokens == null || tokens.Length <= PromptChunkTokens || HasPendingMedia || (IsMultiNodePipeline && !RunsNodeGraphs))
                     return ForwardCore(tokens);
                 int last = tokens.Length - 1;
                 // The chunks' steps overlap on the device across chunk boundaries too (InRingSteps' scopes nest in this one).
                 IDisposable overlap = null;
-                if (OverlapPromptSteps && !_followPlainPrompt && GraphExecutor != null && _mesh.Stages == 1 && !_rankGraphs)
+                if (OverlapPromptSteps && !_followPlainPrompt && GraphExecutor != null && _mesh.Stages == 1 && !_rankGraphs && !IsMultiNodePipeline)
                 {
                     EnsureCacheCapacity(checked(_cacheSeqLen + tokens.Length));
                     overlap = GraphExecutor.OverlapSteps();
@@ -1099,6 +1235,7 @@ namespace TensorSharp.Models
             finally
             {
                 _promptScope = outer;
+                EndReplayCall(call);
             }
         }
 
@@ -1106,11 +1243,26 @@ namespace TensorSharp.Models
         {
             ArgumentNullException.ThrowIfNull(tokens);
             if (tokens.Length == 0) throw new ArgumentException("A forward needs at least one token.", nameof(tokens));
-            if (LayerSplitGroup?.NodeCount > 1)
+            // A multi-node pipeline runs the per-op stage protocol where its stages do not run as graphs (NodePipeline).
+            if (IsMultiNodePipeline && !RunsNodeGraphs)
                 return tokens.Length > _maxSequenceStepRows
                     ? InRingSteps(tokens, true, (piece, _) => ForwardDistributedPipeline(piece))
                     : ForwardDistributedPipeline(tokens);
-            _logitsBuffer = RunSequence(tokens, wantLogits: true);
+            // A long plain forward over local whole-layer stages (a prefill the CLI or a library caller hands in one call) runs
+            // as a refill does: its rows but the last pipelined over the stages, which would otherwise take its steps one stage
+            // after another (DeepSeek V4.1 UD-IQ2_XXS over four ggml_cuda A40 stages: a 4,096-token prompt in 5.1 s one stage
+            // after another and 3.8 s pipelined, against the legacy engine's 4.0 s).
+            if (!_promptScope && tokens.Length > 2 && PipelinesPrompt(tokens.Length - 1))
+                return ForwardRefillCore(tokens);
+            bool call = BeginReplayCall(tokens.Length);
+            try
+            {
+                _logitsBuffer = RunSequence(tokens, wantLogits: true);
+            }
+            finally
+            {
+                EndReplayCall(call);
+            }
             _forwardCount++;
             return _logitsBuffer;
         }
@@ -1134,7 +1286,8 @@ namespace TensorSharp.Models
                 bool prompt = ForwardIsPrompt || _promptScope;
                 PackedPromptEmbedding packed = prompt && !media && positions.Table == null
                     ? PreparePackedPromptEmbedding(tokens) : null;
-                Tensor hidden = packed == null ? EmbedStep(tokens) : null;
+                // (A node of a multi-node pipeline that does not embed takes its stages' input from the previous node.)
+                Tensor hidden = packed == null ? EmbedForNode(tokens) : null;
                 _embTicks += Stopwatch.GetTimestamp() - t0;
                 if (hidden != null) InjectMedia(hidden, start);
                 // A speculating request's prompt chunk hands the draft layer, or the DFlash drafter's ring, its rows
@@ -1165,6 +1318,8 @@ namespace TensorSharp.Models
                     NoteDFlashFollowed(dflash, new[] { start }, new[] { seqLen });
                     return graphLogits?[0];
                 }
+                if (IsMultiNodePipeline)
+                    throw new InvalidOperationException($"{Config.Architecture}: a node of a multi-node pipeline ran no graph step.");
                 SyncActiveToHost();
                 ClearGraphCache();
 

@@ -30,6 +30,31 @@ public partial class SpeculativeExecutionTests
         Assert.Same(target, profile.Head);
     }
 
+    /// <summary>A target whose greedy text follows its speculation schedule runs a qualified greedy request's own block drafter
+    /// ungoverned, at any window and confidence gate; a sampled request, another head or an explicit TS_SPEC_ADAPTIVE keeps
+    /// the governor's choice.</summary>
+    [Fact]
+    public void GovernorPolicy_ATimingFreeTargetDraftsQualifiedGreedyRequestsUngoverned()
+    {
+        var target = new FakeSpeculativeModel { SpecGreedyScheduleIsTimingFree = true, BlockDraftSize = 5, ResumesAfterGap = true };
+        using var block = new BlockDraftSpeculator(target, 5, 4) { MinDraftProb = .35f };
+        var greedy = SpeculationGovernorFactory.Describe(target, block, true, null);
+        Assert.False(greedy.Enabled);
+        Assert.Equal("qualified-greedy-timing-free", greedy.Source);
+        Assert.Equal(0, target.FixedGovernorHintReads);   // not the K7 profile's capability
+        var sampled = SpeculationGovernorFactory.Describe(target, block, false, null);
+        Assert.True(sampled.Enabled);
+        Assert.Equal("legacy-default", sampled.Source);
+        var explicitOn = SpeculationGovernorFactory.Describe(target, block, true, "1");
+        Assert.True(explicitOn.Enabled);
+        Assert.Equal("explicit-TS_SPEC_ADAPTIVE", explicitOn.Source);
+        var other = new FakeSpeculativeModel { BlockDraftSize = 5, ResumesAfterGap = true };
+        using var foreign = new BlockDraftSpeculator(other, 5, 4);
+        Assert.True(SpeculationGovernorFactory.Describe(target, foreign, true, null).Enabled);
+        target.SpecGreedyScheduleIsTimingFree = false;
+        Assert.True(SpeculationGovernorFactory.Describe(target, block, true, null).Enabled);
+    }
+
     [Theory]
     [InlineData("0", false)] [InlineData("1", true)] [InlineData("", true)]
     [InlineData("false", true)] [InlineData(" 0", true)] [InlineData("anything", true)]

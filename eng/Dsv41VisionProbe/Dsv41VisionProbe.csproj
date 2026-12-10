@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- DeepSeek V4.1 vision probe (docs/design/deepseek-unified.md §7.3): the runtime family's image answers on real weights.
+       Built against an already built tree (native libraries are not rebuilt; libGgmlOps is copied from that tree):
+         dotnet build -c Release eng/Dsv41VisionProbe [-p:TsTree=/path/to/tree] -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TensorSharpSkipGgmlNative>true</TensorSharpSkipGgmlNative>
+    <TensorSharpSkipMlxNative>true</TensorSharpSkipMlxNative>
+    <TsTree Condition="'$(TsTree)' == ''">$(MSBuildThisFileDirectory)../..</TsTree>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(TsTree)/TensorSharp.Models/TensorSharp.Models.csproj" />
+  </ItemGroup>
+  <Target Name="CopyGgmlNative" AfterTargets="Build">
+    <ItemGroup>
+      <GgmlNative Include="$(TsTree)/TensorSharp.GGML.Native/build/libGgmlOps.so;$(TsTree)/TensorSharp.GGML.Native/build/libGgmlOps.dylib" />
+      <!-- the MLX lane (towers, backend mlx) on a Mac tree whose MLX native build is installed -->
+      <GgmlNative Include="$(TsTree)/TensorSharp.Backends.MLX/Native/dist/lib/*.dylib;$(TsTree)/TensorSharp.Backends.MLX/Native/dist/lib/mlx.metallib" />
+    </ItemGroup>
+    <Copy SourceFiles="@(GgmlNative)" DestinationFolder="$(OutDir)" Condition="Exists('%(GgmlNative.Identity)')" />
+  </Target>
+</Project>

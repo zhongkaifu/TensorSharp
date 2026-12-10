@@ -34,7 +34,23 @@ namespace TensorSharp.Models.Backends
             bool owns, madeGroup = false;
             IAllocator allocator;
             ITensorParallelGroup? group = request.TensorParallelGroup;
-            if (type is GgmlBackendType.Cpu or GgmlBackendType.Metal)
+            if (type is GgmlBackendType.Cpu or GgmlBackendType.Metal && ModelBase.FindGgmlContext(group) is { IsLoopback: true } loopback)
+            {
+                // Loopback ranks on the one device (GgmlContext.CreateLoopback, which tests and tools build): the group's context.
+                context = loopback;
+                owns = false;
+                allocator = group!.GetAllocator(0);
+            }
+            else if (type is GgmlBackendType.Cpu && ModelBase.FindGgmlContext(request.LayerSplitGroup) is { } node)
+            {
+                // A node of a multi-node pipeline on ggml-cpu (one stage, ModelBase.CreateGgmlLocalLayerSplitGroup): the node
+                // group's context, which its stage allocates on.
+                context = node;
+                owns = false;
+                allocator = request.LayerSplitGroup!.GetAllocator(0);
+                group = null;
+            }
+            else if (type is GgmlBackendType.Cpu or GgmlBackendType.Metal)
             {
                 context = new GgmlContext(new[] { 0 }, type);
                 owns = true;

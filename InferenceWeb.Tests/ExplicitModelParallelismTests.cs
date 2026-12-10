@@ -27,7 +27,7 @@ public sealed class ExplicitModelParallelismTests : IDisposable
     }
 
     [Theory]
-    [InlineData("deepseek4")]
+    [InlineData("raon1nano")]
     public void LayerOnlyArchitecturesNeverInterpretTpAsPlacement(string architecture)
     {
         var error = Assert.Throws<NotSupportedException>(() => Resolve(architecture, BackendType.GgmlCuda, 2, 1, out _));
@@ -71,7 +71,7 @@ public sealed class ExplicitModelParallelismTests : IDisposable
         => Assert.Throws<NotSupportedException>(() => Resolve("mistral3", backend, 2, 1, out _));
 
     [Fact]
-    public void NativeDeepSeekExpertTpRetainsExplicitTpDegree()
+    public void DeepSeekTpRetainsExplicitTpDegree()
     {
         Assert.Equal(2, Resolve("deepseek41", BackendType.GgmlCuda, 2, 1, out int split));
         Assert.Equal(1, split);
@@ -83,8 +83,6 @@ public sealed class ExplicitModelParallelismTests : IDisposable
         Assert.Equal(1, GlmDsaModel.ResolveNativeGpuCount(1, 1));
         Assert.Equal(2, GlmDsaModel.ResolveNativeGpuCount(1, 2));
         Assert.Equal(2, GlmDsaModel.ResolveNativeGpuCount(2, 1));
-        Assert.Equal(1, DeepSeek4Model.ResolveNativeGpuCount(1));
-        Assert.Equal(2, DeepSeek4Model.ResolveNativeGpuCount(2));
     }
 
     [Fact]
@@ -92,7 +90,6 @@ public sealed class ExplicitModelParallelismTests : IDisposable
     {
         Assert.Throws<NotSupportedException>(() => GlmDsaModel.ResolveNativeGpuCount(1, 9));
         Assert.Throws<NotSupportedException>(() => GlmDsaModel.ResolveNativeGpuCount(9, 1));
-        Assert.Throws<NotSupportedException>(() => DeepSeek4Model.ResolveNativeGpuCount(9));
     }
 
     [Theory]
@@ -143,7 +140,6 @@ public sealed class ExplicitModelParallelismTests : IDisposable
 
     [Theory]
     [InlineData("glm-dsa")]
-    [InlineData("deepseek4")]
     [InlineData("qwen-image")]
     [InlineData("diffusion-gemma")]
     public void DistributedPreflightRejectsExecutorsWithoutCrossNodeCollectives(string architecture)

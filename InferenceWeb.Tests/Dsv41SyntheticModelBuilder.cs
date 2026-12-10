@@ -140,7 +140,7 @@ internal static class Dsv41SyntheticModelBuilder
     //  - the head favours one next token per token (HeadBigram), so the argmax is decided by a margin and not
     //    by near-ties among 256 random logits. That also leaves the argmax check little power of its own: the
     //    relative L2 and the parity tests' per-row stage checks carry the gate.
-    // Measured (Dsv41CudaEngineParityTests): every direct route at most 8.2e-3 from ggml_cuda and 9.7e-3 from
+    // Measured (the legacy engine's Dsv41CudaEngineParityTests, deleted in stage S11): every direct route at most 8.2e-3 from ggml_cuda and 9.7e-3 from
     // ggml_cpu, which differ from each other by up to 1e-2; an IQ1_S decoder with its delta sign inverted
     // 3.9e-2 to 7.7e-2 from both, on every route (the first, 16-step form of the script). Attention and the
     // shared expert write so little that the logits see them only coarsely, hence the stage checks.

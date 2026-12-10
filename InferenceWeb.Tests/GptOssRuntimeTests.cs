@@ -596,7 +596,7 @@ public sealed class GptOssRuntimeTests : IDisposable
     }
 
     /// <summary>A prompt chunk, decode steps, a second chunk and more steps: every step's logits.</summary>
-    private static List<float[]> Script(ModelBase model, GptOssLegacySynthetic.Case c)
+    internal static List<float[]> Script(ModelBase model, GptOssLegacySynthetic.Case c)
     {
         model.ResetKVCache();
         var rows = new List<float[]> { (float[])model.ForwardRefill(c.Prompt).Clone() };

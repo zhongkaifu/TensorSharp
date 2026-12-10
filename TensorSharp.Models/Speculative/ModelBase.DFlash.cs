@@ -267,7 +267,22 @@ namespace TensorSharp.Models
             if (string.IsNullOrEmpty(ggufPath) || !System.IO.File.Exists(ggufPath))
                 throw new System.IO.FileNotFoundException("DFlash drafter GGUF not found.", ggufPath);
 
-            using var draft = new GgufFile(ggufPath);
+            var draftFile = new GgufFile(ggufPath);
+            if (DFlashConfig.IsFamilyBlockDrafter(draftFile))
+            {
+                // The family's own blocks (DeepSeek's DSpark): the model keeps the file open (its stages' weights may be views of it).
+                try
+                {
+                    AttachFamilyBlockDrafter(draftFile);
+                }
+                catch
+                {
+                    draftFile.Dispose();
+                    throw;
+                }
+                return;
+            }
+            using var draft = draftFile;
             var cfg = DFlashConfig.FromGguf(draft, AllowsCausalDFlash2(draft));
             // A full-attention drafter attends the trunk's context through its ring (at most FullAttentionWindowCap rows).
             cfg.ServeFullAttention(MaxContextLength);
@@ -352,6 +367,14 @@ namespace TensorSharp.Models
                 }
             }
 
+            CompleteDFlashAttach();
+        }
+
+        /// <summary>The drafter's state once <see cref="_dflash"/> and its layer names are set: the capture slots, the model's
+        /// ring (on <see cref="DFlashRingAllocator"/>), and the drafter marked usable.</summary>
+        private protected void CompleteDFlashAttach()
+        {
+            DFlashConfig cfg = _dflash;
             _dflashCaptureSlot = new int[Config.NumLayers + 1];
             for (int l = 0; l <= Config.NumLayers; l++)
                 _dflashCaptureSlot[l] = -1;
@@ -363,8 +386,8 @@ namespace TensorSharp.Models
             _dflashRingV = new Tensor[cfg.NumLayers];
             for (int il = 0; il < cfg.NumLayers; il++)
             {
-                _dflashRingK[il] = new Tensor(_allocator, DType.Float32, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
-                _dflashRingV[il] = new Tensor(_allocator, DType.Float32, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
+                _dflashRingK[il] = new Tensor(DFlashRingAllocator, DType.Float32, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
+                _dflashRingV[il] = new Tensor(DFlashRingAllocator, DType.Float32, cfg.NumKVHeads, _dflashRingRows, cfg.HeadDim);
                 // Unconditional zero fill (not InitializeCacheTensor, which skips
                 // GgmlCuda): the ring is only ever read over positions that have
                 // been written, but a finite ring keeps a mis-sized window from
@@ -379,6 +402,19 @@ namespace TensorSharp.Models
             Console.WriteLine($"  DFlash drafter ready: {cfg}");
             Console.WriteLine($"  DFlash KV ring: {_dflashRingRows} rows x {cfg.NumLayers} layers ({ringBytes / (1024 * 1024)} MB F32)");
         }
+
+        /// <summary>Where the drafter's rings (and their carries) live: the model's allocator, or the device of the stage that
+        /// runs the drafter's programs (StandardDecoderModel: the head's, under a whole-layer split).</summary>
+        private protected virtual IAllocator DFlashRingAllocator => _allocator;
+
+        /// <summary>
+        /// A family-block drafter (<see cref="DFlashConfig.FamilyBlocks"/>: DeepSeek's DSpark, whose stages are the target family's
+        /// own blocks): the model whose family emits those blocks loads it (StandardDecoderModel.FamilyBlockDraft.cs) and keeps
+        /// <paramref name="draft"/> open; every other model refuses it, naming why.
+        /// </summary>
+        private protected virtual void AttachFamilyBlockDrafter(GgufFile draft)
+            => throw new NotSupportedException($"'{System.IO.Path.GetFileName(draft.FilePaths[0])}' is a DSpark drafter whose stages are the " +
+                $"target family's own blocks ({draft.GetString("general.architecture") ?? "no architecture"}); {Config.Architecture} does not emit them.");
 
         /// <summary>
         /// Merges every tensor of the drafter GGUF into the shared weight
@@ -707,7 +743,7 @@ namespace TensorSharp.Models
         /// tracks the real context. Row k of <paramref name="hRows"/> is the feature
         /// row of the token PRECEDING tokens[k] -- i.e. of absolute position
         /// <paramref name="startPos"/> + k - 1, which is exactly the position whose
-        /// drafter key it writes (hence the -1, as in DeepSeek4Model.DraftCatchUp).
+        /// drafter key it writes (hence the -1, as the legacy DeepSeek DSpark catch-up had it).
         /// </summary>
         private protected void DFlashCommit(int[] tokens, float[] hRows, int startPos)
         {
@@ -770,6 +806,9 @@ namespace TensorSharp.Models
                 return;
             if (TryGraphDFlashInject(hRows, rowOffset, n, startPos))
                 return;
+            // A family-block drafter runs as the runtime's graph programs only: the fused and per-op injects are DFlash's dense layer.
+            if (_dflash.FamilyBlocks)
+                throw new NotSupportedException(FamilyBlockDrafterDeclined("its context inject"));
             _dflashFusedInjectFailed = false;
             if (TryFusedDFlashInject(hRows, rowOffset, n, startPos))
                 return;
@@ -903,6 +942,10 @@ namespace TensorSharp.Models
         private long _dflashInjectTicks, _dflashDraftTicks;
         private int _dflashTimedCalls;
 
+        /// <summary>Why a family-block drafter's program did not run (its graph programs are its only path): the model's reason.</summary>
+        private protected virtual string FamilyBlockDrafterDeclined(string what)
+            => $"{Config.Architecture}: the DSpark drafter's graph program ({what}) did not run, and a family-block drafter has no other path.";
+
         private void RequireDFlash()
         {
             if (!_hasDFlash)
@@ -1028,6 +1071,8 @@ namespace TensorSharp.Models
             int graph = TryGraphDFlashDraftBlock(anchorToken, position, b, draftOut, confOut);
             if (graph >= 0)
                 return graph;
+            if (_dflash.FamilyBlocks)
+                throw new NotSupportedException(FamilyBlockDrafterDeclined("its block"));
             int fused = TryFusedDFlashDraftBlock(anchorToken, position, b, draftOut, confOut);
             if (fused >= 0)
                 return fused;

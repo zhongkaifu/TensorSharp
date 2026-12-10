@@ -75,7 +75,9 @@ namespace TensorSharp.Models
 
         /// <summary>The cells entry <paramref name="entry"/>'s cache tensor has in a slot of <paramref name="capacity"/>
         /// cells: its ring's, or the slot's while that is smaller.</summary>
-        private int CacheCells(int entry, int capacity) => RingOf(entry) is > 0 and var ring && ring < capacity ? ring : capacity;
+        private int CacheCells(int entry, int capacity)
+            => entry >= TotalLayers && entry < CacheEntries ? ExtraCacheRows(entry, capacity)
+                : RingOf(entry) is > 0 and var ring && ring < capacity ? ring : capacity;
 
         /// <summary>Whether a step of <paramref name="count"/> rows from <paramref name="start"/> reaches a ring's cells past
         /// its first lap (cell != position).</summary>
@@ -83,6 +85,10 @@ namespace TensorSharp.Models
 
         /// <summary>Ring cells of the sliding-window layers (tests, diagnostics); 0 for linear layers.</summary>
         internal int RingCellsForTests(int layer) => RingOf(layer);
+
+        /// <summary>The ring cells of <paramref name="layer"/>'s cache (0: linear), known once the caches are sized (before the
+        /// per-sequence states are made): a family sizes a state that must reach as far back as the ring by it.</summary>
+        protected int RingCells(int layer) => RingOf(layer);
 
         /// <summary>The active cache's K/V bytes (tests, probes): those that grow with the context, per token, and the rings'
         /// fixed bytes at their full size.</summary>

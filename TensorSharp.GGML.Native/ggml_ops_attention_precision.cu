@@ -414,15 +414,9 @@ bool mqa_shape(const view & q, const view & k, const view & v) {
         q.ne[0] == MQA_WIDTH && k.ne[2] == 1 && v.ne[2] == 1;
 }
 
-bool mqa_enabled() {
-    // TS_DSV41_MQA_DECODE=0 keeps partial_kernel for A/B and diagnosis.
-    static const bool enabled = [] { const char * e = std::getenv("TS_DSV41_MQA_DECODE"); return !e || std::atoi(e) != 0; }();
-    return enabled;
-}
-
 // The MQA kernel's preconditions; anything else keeps partial_kernel.
 bool mqa_eligible(const view & q, const view & k, const view & v, const view & mask, const view & compact, bool masked) {
-    return mqa_enabled() && mqa_shape(q, k, v) && k.nb[0] == 2 && k.nb[1] % 16 == 0 &&
+    return mqa_shape(q, k, v) && k.nb[0] == 2 && k.nb[1] % 16 == 0 &&
         reinterpret_cast<uintptr_t>(k.data) % 16 == 0 && q.ne[2] % MQA_HEADS == 0 && q.ne[2] / MQA_HEADS <= 65535 &&
         q.ne[3] % k.ne[3] == 0 && q.ne[1] * q.ne[3] <= 65535 && (!masked || mask.ne[2] == 1) &&
         (!compact.data || (masked && compact.ne[2] == 1 && compact.ne[1] == q.ne[1]));
@@ -788,7 +782,7 @@ void tsg_attention_cuda_compute(ggml_tensor * dst, ggml_backend_t backend) {
         const size_t shared = q.ne[0] * sizeof(float);
         auto * out = static_cast<float *>(dst->data);
         const bool mqa = mqa_eligible(q, k, v, mask, compact, desc.i0 != 0);
-        if (!mqa && mqa_enabled() && mqa_shape(q, k, v)) {
+        if (!mqa && mqa_shape(q, k, v)) {
             static std::atomic<bool> warned{false};
             if (!warned.exchange(true))
                 std::fprintf(stderr, "[dsv41] an MLA attention launch cannot use the MQA kernel (layout: alignment, "

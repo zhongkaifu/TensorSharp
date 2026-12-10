@@ -30,6 +30,9 @@ namespace TensorSharp.Models
                     $"{Config.Architecture}: media embeddings are [{string.Join(", ", embeddings.Sizes.ToArray())}], the decoder takes rows of {Config.HiddenSize}.",
                     nameof(embeddings));
             if (insertPosition < 0) throw new ArgumentOutOfRangeException(nameof(insertPosition));
+            // A node of a multi-node pipeline as graphs: every node takes the span's place and length (each node's steps, prompt
+            // chunks and row replay calls follow the forward's media), and the node that embeds takes its rows (NodePipeline).
+            MirrorNodeMedia(embeddings, insertPosition);
             _pendingMedia.Add((embeddings, insertPosition));
         }
 
@@ -46,7 +49,7 @@ namespace TensorSharp.Models
         /// dropping them.</summary>
         private void RefuseMediaOffFirstStage()
         {
-            if (LayerSplitGroup?.NodeCount > 1 && LayerPlacement != null && !LayerPlacement.IsFirst)
+            if (LayerSplitGroup?.NodeCount > 1 && LayerPlacement != null && !LayerPlacement.IsFirst && !RunsNodeGraphs)
                 throw new NotSupportedException(
                     "Multi-node layer split runs node 0 as the last stage, so it cannot inject media embeddings. " +
                     $"Set {LayerSplitPlan.DriverStageVariable}=first on every node to serve images.");
@@ -112,6 +115,13 @@ namespace TensorSharp.Models
                     for (int i = 0; i < media.Sizes[0] && offset + i < rows; i++) mediaRows[offset + i] = true;
                 if (MediaAttendsBidirectionally) _mediaRows = mediaRows;
                 if (StreamInputReadsMediaRows) _injectedRows = mediaRows;
+            }
+            // A node that does not embed holds no rows of the forward (its stages take the previous node's stream): only the
+            // media rows' places count there.
+            if (!EmbedsOnThisNode)
+            {
+                DropPendingMedia();
+                return;
             }
             float* destination = GetFloatPtr(hidden);
             try

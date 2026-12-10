@@ -345,10 +345,8 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_moe_hot_tier.cpp
     ggml_ops_moe_expert_io.cpp
     ggml_ops_direct_read.cpp
+    ggml_ops_weight_files.cpp
     ggml_ops_buffer_reuse.cpp
-    ggml_ops_deepseek4.cpp
-    ggml_ops_deepseek41_tp.cpp
-    ggml_ops_deepseek41_vision.cpp
     ggml_ops_embeddings.cpp
     ggml_ops_glm_dsa.cpp
     ggml_ops_muse_spark_exec.cpp
@@ -447,6 +445,17 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding the TensorSharp Metal DiT segment kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_dit_segments.mm "${TSG_DITSEG_INC}")
     set_source_files_properties(tsg_metal_dit_segments.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_DITSEG_INC}")
+    # TensorSharp's own graph ops (GraphOp.QuantRound, GraphOp.PoolMax1d; tsg_metal_graph_ops.mm): a small library of its own,
+    # compiled on first use in safe math.
+    set(TSG_GRAPHOPS_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_graph_ops.metal")
+    set(TSG_GRAPHOPS_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_graph_ops_source.inc")
+    add_custom_command(OUTPUT "${TSG_GRAPHOPS_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_GRAPHOPS_INC} -DVAR=kTsgGraphOpsSource -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_GRAPHOPS_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_GRAPHOPS_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal graph-op kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_graph_ops.mm "${TSG_GRAPHOPS_INC}")
+    set_source_files_properties(tsg_metal_graph_ops.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GRAPHOPS_INC}")
 endif()
 if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_mask.cu)
@@ -455,7 +464,7 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_matmul_precision.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_attention_precision.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_q8_precision.cu)
-    list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_tp_probe.cu ggml_ops_deepseek41_tp_cuda.cu)
+    list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_tp_probe.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_host_pin.cu)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_minimax_msa.cu)
     # Inkling 2's fused stages (tsg_cuda_inkling_fused.cu), launched by the fused-op backend.
@@ -779,10 +788,28 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         target_link_libraries(GgmlOpsEmbeddingCpuMatmulTest PRIVATE ${TSG_EMBEDDING_ACCELERATE_FRAMEWORK})
     endif()
     add_test(NAME embedding-cpu-matmul COMMAND GgmlOpsEmbeddingCpuMatmulTest)
+    # GraphOp.RopeExt at negated positions against ggml_rope_ext_back (the legacy DeepSeek attention output's inverse rotary),
+    # bit for bit, on each backend this build has.
+    add_executable(GgmlOpsRopeInverseTest tests/rope_inverse_test.cpp)
+    target_link_libraries(GgmlOpsRopeInverseTest PRIVATE ggml)
+    add_test(NAME rope-inverse-cpu COMMAND GgmlOpsRopeInverseTest cpu)
+    if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
+        target_compile_definitions(GgmlOpsRopeInverseTest PRIVATE TSG_TEST_METAL=1)
+        add_test(NAME rope-inverse-metal COMMAND GgmlOpsRopeInverseTest metal)
+        set_tests_properties(rope-inverse-metal PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+    if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
+        target_compile_definitions(GgmlOpsRopeInverseTest PRIVATE TSG_TEST_CUDA=1)
+        add_test(NAME rope-inverse-cuda COMMAND GgmlOpsRopeInverseTest cuda)
+        set_tests_properties(rope-inverse-cuda PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+    endif()
+    if (TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN)
+        target_compile_definitions(GgmlOpsRopeInverseTest PRIVATE TSG_TEST_VULKAN=1)
+        add_test(NAME rope-inverse-vulkan COMMAND GgmlOpsRopeInverseTest vulkan)
+        set_tests_properties(rope-inverse-vulkan PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+    endif()
     set_property(SOURCE ggml_ops_moe_hot_tier.cpp APPEND PROPERTY COMPILE_DEFINITIONS TSG_GGML_TEST_HOOKS)
     set_property(SOURCE ggml_ops_glm_dsa.cpp APPEND PROPERTY COMPILE_DEFINITIONS TSG_GGML_TEST_HOOKS)
-    set_property(SOURCE ggml_ops_deepseek4.cpp APPEND PROPERTY COMPILE_DEFINITIONS TSG_GGML_TEST_HOOKS)
-    set_property(SOURCE ggml_ops_deepseek41_tp.cpp APPEND PROPERTY COMPILE_DEFINITIONS TSG_GGML_TEST_HOOKS)
     enable_testing()
     add_executable(GgmlOpsGraphOptimizeTest tests/graph_optimize_alloc_test.cpp ggml_ops_graph_optimize.cpp)
     target_include_directories(GgmlOpsGraphOptimizeTest PRIVATE
@@ -822,8 +849,6 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         add_test(NAME bonsai2-lossless-quant-cuda COMMAND GgmlOpsBonsaiQuantTest cuda)
         set_tests_properties(bonsai2-lossless-quant-cuda PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
     endif()
-    add_executable(GgmlOpsDsv41EngramTest tests/dsv41_engram_test.cpp)
-    add_test(NAME deepseek41-engram-hash-lookup COMMAND GgmlOpsDsv41EngramTest)
     add_executable(GgmlOpsMuseSparkTpSplitTest tests/muse_spark_tp_split_test.cpp ggml_ops_muse_spark_tp.cpp)
     target_include_directories(GgmlOpsMuseSparkTpSplitTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(GgmlOpsMuseSparkTpSplitTest PRIVATE ggml-base)
@@ -834,78 +859,25 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
     target_include_directories(GgmlOpsMiniMaxM3TpSplitTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(GgmlOpsMiniMaxM3TpSplitTest PRIVATE ggml-base)
     add_test(NAME minimax-m3-tp-split-plan COMMAND GgmlOpsMiniMaxM3TpSplitTest)
-    add_executable(GgmlOpsDsv41EngramGgufTest tests/dsv41_engram_gguf_test.cpp)
-    target_link_libraries(GgmlOpsDsv41EngramGgufTest PRIVATE ggml-base)
-    add_test(NAME deepseek41-engram-embedded-gguf COMMAND GgmlOpsDsv41EngramGgufTest)
     add_executable(GgmlOpsDsv41EngramIoTest tests/dsv41_engram_io_test.cpp)
     target_link_libraries(GgmlOpsDsv41EngramIoTest PRIVATE Threads::Threads)
-    add_test(NAME deepseek41-engram-parallel-io COMMAND GgmlOpsDsv41EngramIoTest)
+    add_test(NAME host-io-pool COMMAND GgmlOpsDsv41EngramIoTest)
     add_executable(GgmlOpsDsv4ExactReadTest tests/dsv4_exact_read_test.cpp)
     target_link_libraries(GgmlOpsDsv4ExactReadTest PRIVATE Threads::Threads)
     add_test(NAME deepseek4-exact-file-reads COMMAND GgmlOpsDsv4ExactReadTest)
     set_tests_properties(deepseek4-exact-file-reads PROPERTIES TIMEOUT 30)
     add_executable(GgmlOpsDsv4FileWarmTest tests/dsv4_file_warm_test.cpp)
     target_link_libraries(GgmlOpsDsv4FileWarmTest PRIVATE Threads::Threads)
-    add_test(NAME deepseek41-host-file-warm COMMAND GgmlOpsDsv4FileWarmTest)
+    add_test(NAME host-file-warm COMMAND GgmlOpsDsv4FileWarmTest)
 
     add_executable(GgmlOpsGlmFileStripTest tests/glm_file_strip_test.cpp)
     add_test(NAME glm-checkpoint-strips COMMAND GgmlOpsGlmFileStripTest)
-    set_tests_properties(deepseek41-host-file-warm PROPERTIES TIMEOUT 120)
+    set_tests_properties(host-file-warm PROPERTIES TIMEOUT 120)
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # Explicit host-only storage measurement on a real checkpoint shard; it
         # evicts the named range from the page cache. Never part of CTest.
         add_executable(GgmlOpsDsv4FileWarmBench tests/dsv4_file_warm_bench.cpp)
         target_link_libraries(GgmlOpsDsv4FileWarmBench PRIVATE Threads::Threads)
-    endif()
-    add_executable(GgmlOpsDsv41EngramAdviceTest tests/dsv41_engram_advice_test.cpp)
-    add_test(NAME deepseek41-engram-mapped-advice COMMAND GgmlOpsDsv41EngramAdviceTest)
-    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        add_executable(GgmlOpsDsv41EngramIoBench tests/dsv41_engram_io_bench.cpp)
-        target_link_libraries(GgmlOpsDsv41EngramIoBench PRIVATE Threads::Threads)
-        # Run explicitly with a scratch directory on the filesystem being measured.
-    endif()
-    add_executable(GgmlOpsDsv41WorkersTest tests/dsv41_workers_test.cpp)
-    target_include_directories(GgmlOpsDsv41WorkersTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(GgmlOpsDsv41WorkersTest PRIVATE Threads::Threads)
-    add_test(NAME deepseek41-tp-worker-lifetime COMMAND GgmlOpsDsv41WorkersTest)
-    set_tests_properties(deepseek41-tp-worker-lifetime PROPERTIES TIMEOUT 30)
-
-    add_executable(GgmlOpsDsv41TpTest tests/dsv41_tp_test.cpp ggml_ops_deepseek41_tp.cpp
-        ggml_ops_matmul_precision.cpp ggml_ops_dsv4_fused_cpu.cpp)
-    target_compile_definitions(GgmlOpsDsv41TpTest PRIVATE TSG_GGML_TEST_HOOKS)
-    target_include_directories(GgmlOpsDsv41TpTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(GgmlOpsDsv41TpTest PRIVATE ggml-cpu ggml-base Threads::Threads)
-    add_test(NAME deepseek41-moe-tensor-parallel COMMAND GgmlOpsDsv41TpTest)
-    add_test(NAME deepseek41-tp-failure-recovery COMMAND GgmlOpsDsv41TpTest --failure-only)
-    add_test(NAME deepseek41-distributed-moe-numerical COMMAND GgmlOpsDsv41TpTest --distributed-only)
-    set_tests_properties(deepseek41-distributed-moe-numerical PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
-    if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA AND NOT WIN32)
-        target_compile_definitions(GgmlOpsDsv41TpTest PRIVATE TSG_GGML_USE_CUDA=1)
-        target_sources(GgmlOpsDsv41TpTest PRIVATE ggml_ops_dsv4_fused.cu ggml_ops_matmul_precision.cu
-            ggml_ops_attention_precision.cu ggml_ops_q8_precision.cu ggml_ops_tp_probe.cu
-            ggml_ops_deepseek41_tp_cuda.cu)
-        target_include_directories(GgmlOpsDsv41TpTest PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src")
-        target_link_libraries(GgmlOpsDsv41TpTest PRIVATE ggml-cuda CUDA::cublas ${CMAKE_DL_LIBS})
-        add_test(NAME deepseek41-quantized-strip-projections-cuda
-                 COMMAND GgmlOpsDsv41TpTest --cuda 1 --quant-strip-only)
-        set_tests_properties(deepseek41-quantized-strip-projections-cuda PROPERTIES
-            SKIP_RETURN_CODE 77 TIMEOUT 600)
-        # A rank graph that throws on the device-resident exchange: rank 0,
-        # a worker rank, then both. A regression aborts or hangs, hence the
-        # timeout.
-        add_test(NAME deepseek41-tp-resident-failure-cuda
-                 COMMAND GgmlOpsDsv41TpTest --cuda 2 --resident-failure-only)
-        set_tests_properties(deepseek41-tp-resident-failure-cuda PROPERTIES
-            SKIP_RETURN_CODE 77 TIMEOUT 600)
-        # Multi-device tests are explicit: a one-GPU CI lane must not claim
-        # that its skipped multi-device checks established tensor parallelism.
-        foreach(TP_RANKS 2 3 4 5 6 7 8)
-            add_test(NAME deepseek41-moe-tensor-parallel-cuda-${TP_RANKS}
-                     COMMAND GgmlOpsDsv41TpTest --cuda ${TP_RANKS})
-            set_tests_properties(deepseek41-moe-tensor-parallel-cuda-${TP_RANKS}
-                                 PROPERTIES SKIP_RETURN_CODE 77)
-        endforeach()
     endif()
     add_executable(GgmlOpsSchedulerCapacityTest tests/scheduler_capacity_test.cpp)
     target_include_directories(GgmlOpsSchedulerCapacityTest PRIVATE
@@ -962,45 +934,13 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
     add_test(NAME host-moe-decode-independent-rows COMMAND GgmlOpsHostMoeDecodeRowsTest)
     set_tests_properties(host-moe-decode-independent-rows PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 
-    add_executable(GgmlOpsDsv41RawGatherTest
-        tests/dsv41_raw_gather_test.cpp ggml_ops_dsv4_fused_cpu.cpp)
-    target_include_directories(GgmlOpsDsv41RawGatherTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(GgmlOpsDsv41RawGatherTest PRIVATE ggml-base)
-    add_test(NAME deepseek41-compact-raw-gather COMMAND GgmlOpsDsv41RawGatherTest)
-
-    add_executable(GgmlOpsDsv41YocoTest tests/dsv41_yoco_test.cpp)
-    target_include_directories(GgmlOpsDsv41YocoTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME deepseek41-yoco-policy COMMAND GgmlOpsDsv41YocoTest)
-    add_executable(GgmlOpsDsv41TruncateTest tests/dsv41_truncate_test.cpp)
-    target_include_directories(GgmlOpsDsv41TruncateTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME deepseek41-truncate-guards COMMAND GgmlOpsDsv41TruncateTest)
-    add_executable(GgmlOpsDsv41DsparkRingTest tests/dsv41_dspark_ring_test.cpp)
-    target_include_directories(GgmlOpsDsv41DsparkRingTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME deepseek41-dspark-ring-guards COMMAND GgmlOpsDsv41DsparkRingTest)
-    add_executable(GgmlOpsDsv41VisionClipTest tests/dsv41_vision_clip_test.cpp)
-    target_include_directories(GgmlOpsDsv41VisionClipTest PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/include")
-    set(TSG_DSV41_VISION_CLIP_LIBRARIES GgmlOps ggml-base)
-    if (WIN32)
-        # The test's GGUF writer needs ggml-base APIs not exported by GgmlOps.
-        # Resolve its ggml functions from that static archive before the DLL's
-        # import library, or ggml.c collides with already imported ggml exports
-        # (LNK2005). Only fixture filenames, never ggml contexts, cross the DLL.
-        set(TSG_DSV41_VISION_CLIP_LIBRARIES ggml-base GgmlOps)
-    endif()
-    target_link_libraries(GgmlOpsDsv41VisionClipTest PRIVATE ${TSG_DSV41_VISION_CLIP_LIBRARIES})
-    add_test(NAME deepseek41-vision-clip-mmproj COMMAND GgmlOpsDsv41VisionClipTest)
-    add_executable(GgmlOpsDsv41RetentionTest tests/dsv41_retention_test.cpp)
-    target_include_directories(GgmlOpsDsv41RetentionTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME deepseek41-retention-budget COMMAND GgmlOpsDsv41RetentionTest)
-
     add_executable(GgmlOpsDsv41QuantTest
         tests/dsv41_quant_test.cpp ggml_ops_dsv4_fused_cpu.cpp)
     target_include_directories(GgmlOpsDsv41QuantTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/include")
     target_link_libraries(GgmlOpsDsv41QuantTest PRIVATE ggml-base)
-    add_test(NAME deepseek41-activation-quant-candidates COMMAND GgmlOpsDsv41QuantTest)
+    add_test(NAME deepseek41-activation-quant COMMAND GgmlOpsDsv41QuantTest)
     if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA AND NOT WIN32)
         add_executable(GgmlOpsDsv41SparseFaTest tests/dsv41_sparse_fa_test.cpp)
         target_link_libraries(GgmlOpsDsv41SparseFaTest PRIVATE ggml-cuda ggml-base Threads::Threads)
@@ -1012,16 +952,8 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}"
             "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/include")
         target_link_libraries(GgmlOpsDsv41QuantCudaTest PRIVATE GgmlOps ggml-cuda)
-        add_test(NAME deepseek41-activation-quant-candidates-cuda COMMAND GgmlOpsDsv41QuantCudaTest)
-        set_tests_properties(deepseek41-activation-quant-candidates-cuda PROPERTIES SKIP_RETURN_CODE 77)
-        # Explicit two-GPU transfer/attention measurement; never time this in a
-        # concurrent CTest lane or treat it as full-model throughput evidence.
-        add_executable(GgmlOpsDsv41CompactGatherBench tests/dsv41_compact_gather_bench.cpp)
-        target_compile_definitions(GgmlOpsDsv41CompactGatherBench PRIVATE TSG_GGML_USE_CUDA=1)
-        target_include_directories(GgmlOpsDsv41CompactGatherBench PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/include")
-        target_link_libraries(GgmlOpsDsv41CompactGatherBench PRIVATE GgmlOps ggml-cuda ggml-cpu)
+        add_test(NAME deepseek41-activation-quant-cuda COMMAND GgmlOpsDsv41QuantCudaTest)
+        set_tests_properties(deepseek41-activation-quant-cuda PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     # Compile the owned implementation into each precision test so Windows
@@ -1146,19 +1078,6 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
     add_test(NAME flash-attn-unsupported-shape-fallback COMMAND GgmlOpsFlashAttnGuardTest)
     set_tests_properties(flash-attn-unsupported-shape-fallback PROPERTIES TIMEOUT 120)
 
-    add_executable(GgmlOpsDsv4UbatchPlanTest tests/dsv4_ubatch_plan_test.cpp)
-    target_include_directories(GgmlOpsDsv4UbatchPlanTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME deepseek4-ubatch-plan COMMAND GgmlOpsDsv4UbatchPlanTest)
-    set_tests_properties(deepseek4-ubatch-plan PROPERTIES TIMEOUT 60)
-
-    # DeepSeek V4.1: a micro-batch's attention width (and so its attention
-    # kernel) must not depend on the forward call that contains it, or a
-    # prompt prefilled whole and in chunks builds different caches. Header-only.
-    add_executable(GgmlOpsDsv41CallInvarianceTest tests/dsv41_call_invariance_test.cpp)
-    target_include_directories(GgmlOpsDsv41CallInvarianceTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME deepseek41-call-invariant-attention-width COMMAND GgmlOpsDsv41CallInvarianceTest)
-    set_tests_properties(deepseek41-call-invariant-attention-width PROPERTIES TIMEOUT 60)
-
     add_executable(GgmlOpsLayerPartitionTest tests/layer_partition_test.cpp)
     target_include_directories(GgmlOpsLayerPartitionTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME distributed-layer-byte-partition COMMAND GgmlOpsLayerPartitionTest)
@@ -1171,17 +1090,6 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
     target_link_libraries(GgmlOpsHostReadGateTest PRIVATE Threads::Threads)
     add_test(NAME host-read-barrier-drain-gate COMMAND GgmlOpsHostReadGateTest)
     set_tests_properties(host-read-barrier-drain-gate PROPERTIES TIMEOUT 60)
-    # Explicit per-width routed-expert layer timing behind the automatic ubatch
-    # (see the source header). Never registered as a CTest.
-    add_executable(GgmlOpsDsv4MoeWidthBench tests/dsv4_moe_width_bench.cpp)
-    target_include_directories(GgmlOpsDsv4MoeWidthBench PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/include")
-    target_link_libraries(GgmlOpsDsv4MoeWidthBench PRIVATE ggml-cpu ggml-base)
-    if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
-        target_compile_definitions(GgmlOpsDsv4MoeWidthBench PRIVATE TSG_GGML_USE_CUDA=1)
-        target_link_libraries(GgmlOpsDsv4MoeWidthBench PRIVATE ggml-cuda)
-    endif()
-
     add_executable(GgmlOpsGetRowsQuantTest tests/get_rows_quant_test.cpp)
     target_include_directories(GgmlOpsGetRowsQuantTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/include"

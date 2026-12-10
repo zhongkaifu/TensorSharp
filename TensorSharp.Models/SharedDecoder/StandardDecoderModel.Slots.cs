@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Globalization;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -61,6 +62,12 @@ namespace TensorSharp.Models
             /// conversation's next turn). Those rows may still be continued, so an adopter of the checkpoint copies it instead
             /// of taking them over (StandardDecoderModel.RowShares.cs).</summary>
             public bool RowsPastTaken;
+            /// <summary>The forward call a row replay measures from (StandardDecoderModel.RowReplay.cs): positions [start, end),
+            /// -1 outside a call.</summary>
+            public int ReplayCallStart = -1, ReplayCallEnd = -1;
+            /// <summary>Spans [begin, end) whose rows the replay layers did not compute (a row replay's skipped positions); a
+            /// rewind whose next window reaches one is refused. Null: none.</summary>
+            public List<(int Begin, int End)> ReplaySkipped;
         }
 
         private static long s_retainSerial;
@@ -344,6 +351,9 @@ namespace TensorSharp.Models
             RopeDelta = _ropeDelta,
             DraftFollowed = _draftFollowed,
             DraftCarry = _draftCarry,
+            ReplayCallStart = _replayCallStart,
+            ReplayCallEnd = _replayCallEnd,
+            ReplaySkipped = _replaySkipped,
         };
 
         private void LoadActive(Slot slot)
@@ -359,6 +369,9 @@ namespace TensorSharp.Models
             _ropeDelta = slot.RopeDelta;
             _draftFollowed = slot.DraftFollowed;
             _draftCarry = slot.DraftCarry;
+            _replayCallStart = slot.ReplayCallStart;
+            _replayCallEnd = slot.ReplayCallEnd;
+            _replaySkipped = slot.ReplaySkipped ?? new();
         }
 
         // The active cache's draft-layer floor (see Slot.DraftStart).
@@ -575,8 +588,8 @@ namespace TensorSharp.Models
         }
 
         /// <summary>What the device lacks for <paramref name="needBytes"/> beside its headroom and the bytes reserved on it,
-        /// after the kept graph arenas are released and then the idle slots' device copies dropped (0 when it fits or is not
-        /// measured).</summary>
+        /// after the kept graph arenas are released, then the idle slots' device copies dropped, then the graphs a block drafter's
+        /// cache keeps past each stage's minimum (0 when it fits or is not measured).</summary>
         private long DeviceDeficit(long needBytes)
         {
             if (needBytes <= 0 || DeviceMemoryProbe() is not { } memory) return 0;
@@ -587,6 +600,8 @@ namespace TensorSharp.Models
                 deficit = Short(after);
             if (deficit > 0 && DropIdleSlotDeviceCopies() > 0 && DeviceMemoryProbe() is { } dropped)
                 deficit = Short(dropped);
+            if (deficit > 0 && ReleaseDrafterGraphs() > 0 && DeviceMemoryProbe() is { } released)
+                deficit = Short(released);
             return deficit;
         }
 
@@ -594,7 +609,8 @@ namespace TensorSharp.Models
         /// What the device shortest of room lacks for one more slot of <paramref name="capacity"/> cells beside its headroom
         /// (0 when every device fits it or none is measured yet). One device: <see cref="DeviceDeficit"/>. A mesh: every device
         /// that holds part of a slot (<see cref="_slotShares"/>: a stage's layers, a rank's heads) against its own free memory,
-        /// after the kept graph arenas are released and then the idle slots' device copies dropped. Before, a tensor-parallel or layer-split model gave every concurrent
+        /// after the kept graph arenas are released, then the idle slots' device copies dropped, then the graphs a block drafter's
+        /// cache keeps past each stage's minimum (<see cref="ReleaseDrafterGraphs"/>). Before, a tensor-parallel or layer-split model gave every concurrent
         /// request a slot, and a GPU that filled aborted the process inside ggml.
         /// </summary>
         private long SlotDeficit(int capacity)
@@ -604,11 +620,20 @@ namespace TensorSharp.Models
             long Worst()
             {
                 long worst = 0;
+                _slotDeficitDetail = null;
                 foreach (var (stage, rank, perToken, states) in _slotShares)
                 {
                     if (MeshDeviceMemory(stage, rank) is not { } m) continue;
                     long need = perToken * capacity + states + SlotMarginBytes;
-                    worst = Math.Max(worst, need + SlotHeadroom(m.Total) - m.Free);
+                    long shortBy = need + SlotHeadroom(m.Total) - m.Free;
+                    if (shortBy > worst)
+                    {
+                        worst = shortBy;
+                        _slotDeficitDetail = string.Create(CultureInfo.InvariantCulture,
+                            $"device {_mesh.GlobalDevice(stage, rank)} (stage {stage}): {m.Free / 1048576.0:F0} MB free of {m.Total / 1048576.0:F0}, " +
+                            $"its share of the slot {need / 1048576.0:F0} MB ({perToken * capacity / 1048576.0:F0} cache, {states / 1048576.0:F0} states, " +
+                            $"{SlotMarginBytes / 1048576.0:F0} margin) and the headroom {SlotHeadroom(m.Total) / 1048576.0:F0} MB");
+                    }
                 }
                 return worst;
             }
@@ -616,6 +641,8 @@ namespace TensorSharp.Models
             if (deficit > 0 && IsGgmlBackend && GgmlBasicOps.ReleaseKeptArenas() > 0)
                 deficit = Worst();
             if (deficit > 0 && DropIdleSlotDeviceCopies() > 0)
+                deficit = Worst();
+            if (deficit > 0 && ReleaseDrafterGraphs() > 0)
                 deficit = Worst();
             return deficit;
         }
@@ -712,8 +739,12 @@ namespace TensorSharp.Models
             if (deficit > 0)
                 throw new SequenceSlotUnavailableException(
                     $"{Config.Architecture}: no device memory for another request's slot ({need / 1048576.0:F0} MB, " +
-                    $"{deficit / 1048576.0:F0} MB short beside the headroom); {requestId} waits for a running request to finish.");
+                    $"{deficit / 1048576.0:F0} MB short beside the headroom{(_slotDeficitDetail != null ? ": " + _slotDeficitDetail : "")}); " +
+                    $"{requestId} waits for a running request to finish.");
         }
+
+        /// <summary>The device a mesh's last <see cref="SlotDeficit"/> found shortest of room, with its numbers (null: none short).</summary>
+        private string _slotDeficitDetail;
 
         /// <summary>
         /// A fresh slot's graph-bound caches and states get their device copies zero-filled on the device, where the executor
@@ -819,6 +850,7 @@ namespace TensorSharp.Models
             pooled.DraftFollowed = -1;
             pooled.RopeDelta = 0;
             pooled.VerifyRows = 0;
+            pooled.ReplaySkipped = null;
             return pooled;
         }
 
@@ -1104,8 +1136,8 @@ namespace TensorSharp.Models
                 for (int r = 0; r < from[l].Length; r++)
                 {
                     if (from[l][r] == null) continue;   // a rank that does not run this entry (a draft layer off rank 0)
-                    // A ring past its first lap moves whole (same cells on both sides).
-                    int n = (int)Math.Min(rows, from[l][r].Sizes[1]);
+                    // A ring past its first lap moves whole (same cells on both sides); a compressed cache the rows both hold.
+                    int n = (int)Math.Min(rows, Math.Min(from[l][r].Sizes[1], to[l][r].Sizes[1]));
                     using Tensor src = from[l][r].Narrow(1, 0, n);
                     using Tensor dst = to[l][r].Narrow(1, 0, n);
                     Ops.Copy(dst, src);
@@ -1148,9 +1180,14 @@ namespace TensorSharp.Models
         }
 
         public void OnSequenceReleased(string requestId)
+            => MirrorSlotOp(SlotOpRelease, w => w.Str(requestId), _slots != null && requestId != null && _slots.ContainsKey(requestId),
+                () => { OnSequenceReleasedHere(requestId); return true; });
+
+        private void OnSequenceReleasedHere(string requestId)
         {
             if (_slots == null || string.IsNullOrEmpty(requestId)) return;
             if (!_slots.TryGetValue(requestId, out Slot slot)) return;
+            if (requestId[0] != '\u0001') ReportRequestGraphs(requestId);
             DropReplaysOf(slot.K, slot.Recurrent);
             if (string.Equals(_activeKey, requestId, StringComparison.Ordinal)) DropReplaysOf(_cacheK, _recurrentPrimary);
             if (string.Equals(_activeKey, requestId, StringComparison.Ordinal))
@@ -1175,6 +1212,9 @@ namespace TensorSharp.Models
         /// <summary>Move <paramref name="requestId"/>'s slot into the retained set under
         /// <paramref name="key"/> (zero copy).</summary>
         public bool RetainSequenceCacheAs(string requestId, string key)
+            => MirrorSlotOp(SlotOpRetain, w => w.Str(requestId).Str(key), true, () => RetainSequenceCacheAsHere(requestId, key));
+
+        private bool RetainSequenceCacheAsHere(string requestId, string key)
         {
             if (_slots == null || string.IsNullOrEmpty(requestId) || string.IsNullOrEmpty(key)) return false;
             if (!_slots.TryGetValue(requestId, out Slot slot)) return false;
@@ -1200,6 +1240,9 @@ namespace TensorSharp.Models
         }
 
         public bool TryRebindRetainedCache(string retainedKey, string newRequestId)
+            => MirrorSlotOp(SlotOpRebind, w => w.Str(retainedKey).Str(newRequestId), true, () => TryRebindRetainedCacheHere(retainedKey, newRequestId));
+
+        private bool TryRebindRetainedCacheHere(string retainedKey, string newRequestId)
         {
             if (_retainedSlots == null || string.IsNullOrEmpty(retainedKey) || string.IsNullOrEmpty(newRequestId)) return false;
             if (!_retainedSlots.TryGetValue(retainedKey, out Slot slot) || slot.K == null) return false;
@@ -1216,6 +1259,21 @@ namespace TensorSharp.Models
             => DiscardRetainedCaches(new[] { requestId }, Runtime.Scheduling.PrefixCache.ReleaseReason.Evicted);
 
         public void DiscardRetainedCaches(ReadOnlySpan<string> payloadKeys, Runtime.Scheduling.PrefixCache.ReleaseReason reason)
+        {
+            if (!SlotApiAcrossNodes)
+            {
+                DiscardRetainedCachesHere(payloadKeys, reason);
+                return;
+            }
+            string[] keys = payloadKeys.ToArray();
+            MirrorSlotOp(SlotOpDiscard, w =>
+            {
+                w.Int((int)reason).Int(keys.Length);
+                foreach (string key in keys) w.Str(key);
+            }, true, () => { DiscardRetainedCachesHere(keys, reason); return true; });
+        }
+
+        private void DiscardRetainedCachesHere(ReadOnlySpan<string> payloadKeys, Runtime.Scheduling.PrefixCache.ReleaseReason reason)
         {
             if (_retainedSlots == null) return;
             bool dispose = reason is Runtime.Scheduling.PrefixCache.ReleaseReason.Invalidated
@@ -1304,10 +1362,24 @@ namespace TensorSharp.Models
         /// </remarks>
         private bool TryForwardSlots(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
             float[][] features = null, SlotRowIO rowIO = null)
+            => MirrorSlotOp(SlotOpForward, w => WriteSlotStep(w, requestIds, chunks, starts, rowIO?.Logits ?? true, features), false,
+                () => TryForwardSlotsHere(requestIds, chunks, starts, outLogits, features, rowIO));
+
+        private bool TryForwardSlotsHere(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
+            float[][] features, SlotRowIO rowIO)
         {
             NoteEngineThread();
             ForgetDeferredGraphs();
             if (SlotInvariantChecksForTests) CheckSlotShareInvariants();
+            // A chunk of a request's prompt is a call of the family's row replay (StandardDecoderModel.RowReplay.cs).
+            Slot[] calls = BeginSlotReplayCalls(requestIds, chunks, starts);
+            try { return TryForwardSlotsInCalls(requestIds, chunks, starts, outLogits, features, rowIO); }
+            finally { EndSlotReplayCalls(calls); }
+        }
+
+        private bool TryForwardSlotsInCalls(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
+            float[][] features, SlotRowIO rowIO)
+        {
             if (_memoryPromptStepCaps != null && requestIds.Count == chunks.Count)
                 for (int s = 0; s < requestIds.Count; s++)
                     if (chunks[s]?.Length > MemoryPromptStepRows(requestIds[s]))
@@ -1322,7 +1394,8 @@ namespace TensorSharp.Models
             if (_maxSequenceStepRows != int.MaxValue && chunks.Any(c => c != null && c.Length > _maxSequenceStepRows))
                 return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO);
             try { return TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO); }
-            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            // (Not on nodes: one node's retry would run steps its peers do not.)
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && !SlotApiAcrossNodes)
             {
                 FreeGraphMemory();
                 try { return TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO); }
@@ -1384,7 +1457,7 @@ namespace TensorSharp.Models
         {
             // Drafter features come back round by round, into each sequence's buffer at its rows.
             bool wantsFeatures = features != null && Array.Exists(features, f => f != null);
-            int featureWidth = wantsFeatures ? SpecFeatureSize : 0;
+            int featureWidth = wantsFeatures ? StepFeatureSize : 0;
             int step = stepRows > 0 ? stepRows : _maxSequenceStepRows, n = requestIds.Count, rounds = 0;
             var widths = new int[n];
             var pieces = new int[n];
@@ -1647,7 +1720,8 @@ namespace TensorSharp.Models
                     ? PreparePackedPromptEmbedding(flatTokens) : null;
                 if (packed == null)
                 {
-                    embedded = EmbedStep(flatTokens);
+                    // (A node of a multi-node pipeline that does not embed takes its stages' input from the previous node.)
+                    embedded = EmbedForNode(flatTokens);
                     InjectRows(embedded, rowIO, lastRows);
                 }
                 // A lone speculating request's prompt chunk hands the draft layer its rows, and every speculating request's
@@ -1689,6 +1763,8 @@ namespace TensorSharp.Models
             {
                 embedded?.Dispose();
             }
+            if (SlotApiAcrossNodes)
+                throw new InvalidOperationException($"{Config.Architecture}: a node of a multi-node placement ran no graph step for its slots.");
             foreach (Slot slot in slots) SyncToHost(slot);
             ClearGraphCache();
             if (features != null) Array.Clear(features);   // the per-op layers capture no drafter features

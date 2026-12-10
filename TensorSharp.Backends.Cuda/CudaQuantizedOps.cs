@@ -4,7 +4,7 @@ using TensorSharp.Cuda.Interop;
 
 namespace TensorSharp.Cuda
 {
-    public static class CudaQuantizedOps
+    public static partial class CudaQuantizedOps
     {
         /// <summary>
         /// The resident layout of an NVFP4 matrix on a GPU with the FP4 tensor-core kernels (<see cref="CudaFp4Kernels"/>):

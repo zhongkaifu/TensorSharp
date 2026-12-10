@@ -77,6 +77,15 @@ namespace TensorSharp.Runtime.Speculative
         bool SpecPrefersFixedCostGovernor => false;
 
         /// <summary>
+        /// A plain-greedy request's text follows its speculation schedule on this target (its verify rows may round apart
+        /// from its decode rows, so a near-tied argmax can flip with the step a row is computed in), so that schedule must
+        /// not follow wall-clock measurements: the factory then runs a qualified greedy request's own block drafter without
+        /// the cost governor (every step drafts; the drafter's confidence gate decides how far), and sends of the same
+        /// request emit the same text. False by default: the governor's measured schedule (whose verdicts follow timing).
+        /// </summary>
+        bool SpecGreedyScheduleIsTimingFree => false;
+
+        /// <summary>
         /// Non-null when this trunk must not speculate at all, with the reason in
         /// operator words. Unlike <see cref="SpeculationProfitable"/> (a speed
         /// judgment) this is a CORRECTNESS refusal: the trunk's multi-token verify

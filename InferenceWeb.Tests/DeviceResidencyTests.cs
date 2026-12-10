@@ -303,6 +303,7 @@ public sealed class DeviceResidencyTests
 
             Marshal.Copy(second, 0, host, floats);
             Assert.Equal(1, executor.Preload(new List<IGraphWeight> { weight }, "device-residency-test"));
+            Assert.True(GgmlBasicOps.HasResidentDeviceCopy(host, bytes));
             Assert.Equal(second, Download(host, floats));
         }
         finally
@@ -336,9 +337,23 @@ public sealed class DeviceResidencyTests
             long length = (long)count * sizeof(float);
             int copied = GgmlBasicOps.DownloadDeviceCopyRanges(key, pin.AddrOfPinnedObject(),
                 new long[] { 0 }, new long[] { 0 }, new long[] { length });
+            // -1: the download of a cached copy is single-device, and a multi-device context earlier in the process (a
+            // tensor-parallel or layer-split ggml_cuda model; nothing returns the backend to one device) left it several.
+            // A graph's weight leaf binds the same copy by its host address on the active device.
+            if (copied == -1) return ReadThroughGraph(key, values, pin.AddrOfPinnedObject(), length);
             Assert.Equal(1, copied);
             return values;
         }
         finally { pin.Free(); }
+    }
+
+    private static float[] ReadThroughGraph(IntPtr key, float[] values, IntPtr dst, long length)
+    {
+        using var graph = new GgmlGraph(8);
+        int weight = graph.Leaf(GgmlLeafRole.Weight, GgmlType.F32, [values.Length], key, length);
+        graph.Output(graph.Op(GgmlGraphOp.Cont, weight), dst, length);
+        Assert.True(graph.Run([], [], []), GgmlBasicOps.LastNativeError());
+        Assert.True(graph.IsResident(weight), "the weight leaf was uploaded, not bound to the device copy");
+        return values;
     }
 }

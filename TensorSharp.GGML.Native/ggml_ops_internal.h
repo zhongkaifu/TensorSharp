@@ -879,6 +879,18 @@ namespace tsg
     void tp_cuda_allreduce_f32_free();
     // TensorSharp's exact F32 all-reduce over peer memory (no NCCL): 1 summed, 0 not usable here (nothing queued), -1 failed.
     int tp_p2p_allreduce_f32(ggml_backend_t* backends, ggml_tensor** tensors, int count);
+    // One exchange of the ranks' partials the devices drive through pinned host memory (events order them; the host only
+    // queues): 1 queued, 0 not applicable (not ggml-cuda, a layout it does not take, no pinned memory), -1 failed.
+    struct TpExchangeLayout;
+    int tp_pinned_exchange(ggml_backend_t* backends, ggml_tensor** nodes, int count, const TpExchangeLayout* layouts);
+    // The group's devices finished everything queued (every rank synchronized): its small exchanges' block sets are free
+    // again, so the next exchanges queue no waits for their earlier readers.
+    void tp_pinned_exchange_quiesced(ggml_backend_t* backends, int count);
+    void tp_pinned_exchange_free();
+    // A 2-D device-to-host copy queued on a ggml-cuda backend's stream (cudaMemcpy2DAsync): 1 queued, 0 not a CUDA backend,
+    // -1 failed (the last error says why).
+    int tp_cuda_get_2d_async(ggml_backend_t backend, void* dst, std::size_t dpitch, const void* src, std::size_t spitch,
+                             std::size_t width, std::size_t height);
     void tp_p2p_allreduce_free();
 
     // Behavioural check that peer copies between the given devices actually
@@ -976,7 +988,9 @@ namespace tsg
         float oai_alpha = 1.702f;
         float oai_limit = 7.0f;
         // activation 0 only: > 0 clamps before silu(gate) * up as DeepSeek V4.1 does
-        // (gate to (-inf, limit], up to [-limit, limit]); the host decode kernel honours it.
+        // (gate to (-inf, limit], up to [-limit, limit]); the host decode kernel and the
+        // general host evaluation (moe_ffn_host_experts) honour it, the accelerator tiers
+        // do not (the graph builder keeps a clamped layer off them).
         float swiglu_limit = 0.0f;
 
         int num_experts = 0;
@@ -1195,6 +1209,19 @@ namespace tsg
     void host_expert_io_on_drop(const void* ptr);
     void host_expert_io_release();
 
+    // How a segment boundary's partials are laid out (GraphOp.AllReduce's optional parameters), so the exchange may move less
+    // than every partial; the sum stays the meaning. width > 0: a gather - each row of the partial is `groups` groups of
+    // `degree` shares of `width` floats, this rank's share at `rank` (its rank among the group's: a multi-node group's global
+    // rank) and zeros elsewhere. root >= 0: a broadcast - rank `root`'s partial holds the value, every other rank's zeros.
+    struct TpExchangeLayout
+    {
+        std::int64_t width = 0;
+        std::int64_t groups = 1;
+        int degree = 0;
+        int rank = 0;
+        int root = -1;
+    };
+
     struct TpRankPlan
     {
         // Optional TensorSharp wrapper sharing this rank's underlying device stream.
@@ -1212,6 +1239,8 @@ namespace tsg
         // May be null at a boundary that exists only to hand a layer's MoE to
         // the host — see host_moe below.
         std::vector<ggml_tensor*> ar_tensor;
+        // Each boundary's partial layout (empty, or one per ar_tensor entry): see TpExchangeLayout.
+        std::vector<TpExchangeLayout> ar_layout;
         // MoE CPU offload under tensor parallelism. The offloaded layers' seams
         // are boundaries too, so the two segment schedules are MERGED into the
         // one seg_end above rather than nested: host_moe_at[k] is the index into
@@ -1237,6 +1266,7 @@ namespace tsg
             graph = nullptr;
             seg_end.clear();
             ar_tensor.clear();
+            ar_layout.clear();
             host_moe.clear();
             host_moe_at.clear();
             out_tensor = nullptr;
@@ -1326,7 +1356,10 @@ namespace tsg
         // activation 3 only: each route's scale of its up product before the
         // square, F32 [seq_len, n_used] as routing_weights; null for none.
         const float* route_up_scales = nullptr,
-        const std::array<const float*, 3>& expert_scales = {}, bool q8_nvfp4_activations = false);
+        const std::array<const float*, 3>& expert_scales = {}, bool q8_nvfp4_activations = false,
+        // activation 0 only: > 0 clamps the gate to (-inf, limit] and the up
+        // product to [-limit, limit] first (HostMoeSegment::swiglu_limit).
+        float swiglu_limit = 0.0f);
 
     ggml_tensor* apply_moe_expert_scale(ggml_context* ctx, ggml_tensor* product,
         ggml_tensor* scales, ggml_tensor* ids);
@@ -1353,7 +1386,8 @@ namespace tsg
                         std::vector<std::pair<std::size_t, std::size_t>>& pieces);
     std::size_t host_pinned_bytes();
     void host_pin_release_all();
-    // Unregisters the registrations this module made whose start lies inside `ranges` (an owner's mappings going away).
+    // Forgets every registration that overlaps `ranges` (sorted, disjoint: an owner's memory going away), unregistering
+    // those this module made.
     void host_pin_release_ranges(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& ranges);
 #else
     inline bool host_pin_range(const void*, std::size_t) { return false; }

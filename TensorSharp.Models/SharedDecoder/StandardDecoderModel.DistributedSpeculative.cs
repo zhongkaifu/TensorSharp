@@ -33,6 +33,97 @@ namespace TensorSharp.Models
 
         private const int VerifyAllRows = 1, VerifyCaptureFinal = 2, VerifySnapshots = 4;
 
+        /// <summary>[flags, captures, capture layer ids..., tokens...]: a verify (or a speculating prompt's forward) on the graph
+        /// nodes of a multi-node pipeline (<see cref="SpecForwardOnGraphNodes"/>).</summary>
+        private const int SpecControlGraphVerify = TpControlModelFirst + 43;
+
+        private const int GraphVerifyAllRows = 1, GraphVerifyTail = 2, GraphVerifyFinal = 4, GraphVerifySnapshots = 8, GraphVerifyPrompt = 16;
+
+        /// <summary>
+        /// The driver's verify on a multi-node pipeline as graphs: mirrored to every node, then run as each runs it
+        /// (<see cref="RunGraphVerify"/>). The drafter is the driver's (the last stage, holding every target layer): its features
+        /// are captured there, and its ring follows the prompt there; the other nodes run their layers over the same rows.
+        /// </summary>
+        private void SpecForwardOnGraphNodes(int[] tokens, float[] hAllOut, float[] logitsOut, bool allLogitsRows)
+        {
+            if (SpeculationRefusal is { } refusal) throw new NotSupportedException(refusal);
+            int rows = tokens.Length;
+            bool dflash = HasBlockFeatures;
+            bool lastFeatureRow = dflash && hAllOut != null && hAllOut.LongLength < (long)rows * BlockFeatureSize;
+            int[] captures = dflash && hAllOut != null ? BlockFeatureLayers : Array.Empty<int>();
+            int flags = (allLogitsRows ? GraphVerifyAllRows : 0) | (lastFeatureRow ? GraphVerifyTail : 0)
+                | (!dflash && hAllOut != null ? GraphVerifyFinal : 0)
+                | (VerifyKeepsStateWindows && rows > 1 && rows <= SmallChunkRows ? GraphVerifySnapshots : 0)
+                | (_promptScope ? GraphVerifyPrompt : 0);
+            var payload = new int[2 + captures.Length + rows];
+            payload[0] = flags;
+            payload[1] = captures.Length;
+            Array.Copy(captures, 0, payload, 2, captures.Length);
+            Array.Copy(tokens, 0, payload, 2 + captures.Length, rows);
+            BroadcastModelControl(SpecControlGraphVerify, payload);
+            try
+            {
+                RunGraphVerify(tokens, flags, captures, hAllOut, logitsOut);
+            }
+            catch (Exception failure)
+            {
+                AbortDistributedModelControl(failure);
+                throw;
+            }
+        }
+
+        /// <summary>One graph verify (or speculating prompt forward) of <paramref name="tokens"/> as every node of a multi-node
+        /// pipeline runs it: SpecForwardCall's graph step, the node's stages over the rows; the driver's logits and features.</summary>
+        private void RunGraphVerify(int[] tokens, int flags, int[] captures, float[] hAllOut, float[] logitsOut)
+        {
+            SettlePendingVerify();
+            int rows = tokens.Length, start = _cacheSeqLen;
+            bool allRows = (flags & GraphVerifyAllRows) != 0, tail = (flags & GraphVerifyTail) != 0;
+            EnsureCacheCapacity(checked(start + rows));
+            PrepareWrite(_cacheK, start);
+            TokenPositions positions = BeginRotaryPositions(start, rows);
+            var request = new GraphRequest
+            {
+                PositionTable = positions.Table,
+                AllRowLogits = allRows,
+                LastRowLogits = !allRows,
+                CaptureLayers = captures,
+                CaptureTail = tail ? 1 : 0,
+                CaptureFinal = (flags & GraphVerifyFinal) != 0,
+                RecurrentSnapshots = (flags & GraphVerifySnapshots) != 0,
+                PromptChunks = MarksPromptChunks((flags & GraphVerifyPrompt) != 0 && !allRows, new[] { rows }),
+            };
+            Tensor hidden = EmbedForNode(tokens);
+            InjectMedia(hidden, start);
+            Slot active = SnapshotActive();
+            // The drafter's ring follows a prompt whose caller reads only the last row's features: the head's node (the driver).
+            DFlashFollowPlan ringFollow = !allRows && tail && rows > 1 && DraftsOnThisNode
+                ? PlanDFlashFollow(new string[1], new[] { start }, new[] { rows }, new[] { start + rows }) : null;
+            GraphResult result = null;
+            _forwardSw.Start();
+            try
+            {
+                if (!RunFollowingDFlash(ref ringFollow, plan => TryRunGraphStep(hidden, new[] { active }, new[] { 0 }, new[] { rows }, new[] { start },
+                        plan == null ? request : request.WithDFlashFollow(plan), out result)))
+                    throw new InvalidOperationException($"{Config.Architecture}: a node of a multi-node pipeline ran no graph step for the verify.");
+                NoteDFlashFollowed(ringFollow, new[] { start }, new[] { rows });
+            }
+            finally
+            {
+                hidden.Dispose();
+                _forwardSw.Stop();
+            }
+            _cacheDeviceDirty = true;
+            _cacheSeqLen += rows;
+            _verifyRows = request.RecurrentSnapshots ? rows : 0;
+            _forwardCount++;
+            int vocab = Config.VocabSize;
+            int logitFloats = checked(allRows ? rows * vocab : vocab);
+            float[] logits = ExchangeNodeLogits(result.Logits, logitFloats);
+            if (logitsOut != null && logits != null) Array.Copy(logits, 0, logitsOut, 0, Math.Min(logitFloats, logitsOut.LongLength));
+            if (hAllOut != null) WriteSpecFeatures(hAllOut, rows, result.Captures, result.Final);
+        }
+
         private bool IsMultiNodePipeline => LayerSplitGroup?.NodeCount > 1;
 
         /// <summary>Why a multi-node pipeline cannot speculate, or null: the driver drafts, so it must run the last
@@ -60,7 +151,7 @@ namespace TensorSharp.Models
             int[] captureLayers = dflash && hAllOut != null ? DFlashSettings.TargetLayerIds : Array.Empty<int>();
             int flags = (allLogitsRows ? VerifyAllRows : 0)
                 | (!dflash && hAllOut != null ? VerifyCaptureFinal : 0)
-                | (_anyRecurrent && rows > 1 && rows <= SmallChunkRows ? VerifySnapshots : 0);
+                | (VerifyKeepsStateWindows && rows > 1 && rows <= SmallChunkRows ? VerifySnapshots : 0);
             var payload = new int[2 + captureLayers.Length + rows];
             payload[0] = flags;
             payload[1] = captureLayers.Length;
@@ -204,6 +295,7 @@ namespace TensorSharp.Models
 
         protected override bool HandleModelControl(int op, int[] payload)
         {
+            if (HandleSlotControl(op, payload)) return true;   // the slot API on nodes (NodeMirror)
             switch (op)
             {
                 case SpecControlVerify:
@@ -227,6 +319,15 @@ namespace TensorSharp.Models
                         throw new InvalidOperationException($"Rewind to {payload[0]} of {_cacheSeqLen} rows.");
                     _cacheSeqLen = payload[0];
                     return true;
+                case NodeControlMedia:
+                    TakeNodeMedia(payload[0], payload[1]);
+                    return true;
+                case SpecControlGraphVerify:
+                {
+                    int flags = payload[0], captures = payload[1];
+                    RunGraphVerify(payload.AsSpan(2 + captures).ToArray(), flags, payload.AsSpan(2, captures).ToArray(), hAllOut: null, logitsOut: null);
+                    return true;
+                }
                 default:
                     return base.HandleModelControl(op, payload);
             }

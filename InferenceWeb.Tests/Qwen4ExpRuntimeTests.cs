@@ -1315,6 +1315,46 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         Assert.True(group.AllReduceCount > 0, "the ranks never reduced");
     }
 
+    /// <summary>A family whose projections' inputs split on their quantization blocks over the ranks keeps the default layout:
+    /// no layer gathers, the down projections and the attention output split by their input columns, and the ranks' partial
+    /// sums answer as before (the gathered layout is taken only where an input does not split, or where a family keeps one
+    /// device's rows).</summary>
+    [Fact]
+    public void RanksWhoseInputsSplitKeepTheDefaultLayout()
+    {
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-tp-default.gguf"), indexerTopK: 64, qsa: false,
+            projectionType: SyntheticGguf.GgmlType.BF16, expertGateUpType: SyntheticGguf.GgmlType.BF16, expertDownType: SyntheticGguf.GgmlType.BF16);
+        using var model = new Qwen4ExpRuntimeModel(path, BackendType.Cpu, tpDegree: 2, tpGroup: new SimulatedDeviceGroup(2));
+        Assert.True(model.RunsRankGraphs);
+        Assert.Equal((0, 0), model.GatheredLayersForTests);
+        var downs = model.WeightShardPlan.Specs.Where(x => x.Role is WeightRole.ExpertDown or WeightRole.SharedExpertDown or WeightRole.AttentionOutput).ToArray();
+        Assert.NotEmpty(downs);
+        Assert.All(downs, x => Assert.Equal(WeightShardAxis.InputColumns, x.Axis));
+    }
+
+    /// <summary>The gathered expert and attention-output layout (StandardDecoderModel.GatheredExperts.cs: the runtime takes it
+    /// where a down projection's input does not split on its quantization blocks; forced here by the test seam) on another MoE
+    /// family: its experts and attention output rows over gathered inputs, its recurrent mixers' outputs still summed, within
+    /// the same bound as the default layout.</summary>
+    [Fact]
+    public void GatheredRankGraphsMatchOneDeviceOnTheManagedCpu()
+    {
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-tp-gathered.gguf"), indexerTopK: 64, qsa: true,
+            projectionType: SyntheticGguf.GgmlType.BF16, expertGateUpType: SyntheticGguf.GgmlType.BF16, expertDownType: SyntheticGguf.GgmlType.BF16);
+        var group = new SimulatedDeviceGroup(2);
+        StandardDecoderModel.GatheredExpertsForTests.Value = true;
+        try
+        {
+            AssertClose(Run(() => new Qwen4ExpRuntimeModel(path, BackendType.Cpu), chunkedPrompt: true),
+                Run(() => new Qwen4ExpRuntimeModel(path, BackendType.Cpu, tpDegree: 2, tpGroup: group), chunkedPrompt: true), 1e-4, "tp2 gathered");
+        }
+        finally
+        {
+            StandardDecoderModel.GatheredExpertsForTests.Value = false;
+        }
+        Assert.True(group.AllReduceCount > 0, "the ranks never reduced");
+    }
+
     /// <summary>The hybrid (--tp 2 --layer-split 2) on four simulated devices: every whole-layer stage runs its layers as
     /// per-rank graphs over its own pair, the stream (with the per-layer embeddings and hyper-connection streams) passing from
     /// stage to stage, and every row answers as one device's.</summary>
@@ -1335,6 +1375,25 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         }
         AssertClose(Run(() => new Qwen4ExpRuntimeModel(path, BackendType.Cpu), chunkedPrompt), Run(Placed, chunkedPrompt), 1e-4,
             $"tp2 x stages2 qsa={qsa} chunked={chunkedPrompt}");
+    }
+
+    /// <summary>The hybrid's whole-layer stages are planned as --layer-split's: a weight no device holds (the per-layer embedding
+    /// table, read from the mapping; here it outweighs the layers, as Flash Next's) weighs nothing. The hybrid had counted it as
+    /// the last stage's head bytes, leaving that stage the fewest layers it could (DeepSeek V4.1 1017's 126 GB host-gathered
+    /// Engram table: 72 GB a GPU on stage 0, 6.7 GB on stage 1).</summary>
+    [Fact]
+    public void HybridStagesArePlannedAsTheLayerSplits()
+    {
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-hybrid-plan.gguf"), qsa: false, pleVocabScale: 512);
+        int[] Stages(StandardDecoderModel model)
+        {
+            using (model) return Enumerable.Range(0, model.Config.NumLayers).Select(model.Mesh.StageOf).ToArray();
+        }
+        int[] split = Stages(new Qwen4ExpRuntimeModel(path, BackendType.Cpu, layerSplitDegree: 2));
+        int[] hybrid = Stages(new Qwen4ExpRuntimeModel(path, BackendType.Cpu, layerSplitDegree: 2, tpDegree: 2, tpGroup: new SimulatedDeviceGroup(4)));
+        string stages = $"--layer-split 2: [{string.Join(",", split)}]; the hybrid's: [{string.Join(",", hybrid)}]";
+        Assert.True(split.Contains(0) && split.Contains(1), stages);
+        Assert.True(split.SequenceEqual(hybrid), stages);
     }
 
     [Fact]

@@ -140,5 +140,15 @@ namespace TensorSharp.GGML
         SwigluOai = 75,
         /// <summary><see cref="TensorSharp.Graph.GraphOp.ByteLookup"/> (OP_BYTE_LOOKUP).</summary>
         ByteLookup = 76,
+        /// <summary><see cref="TensorSharp.Graph.GraphOp.HcComb"/> (OP_HC_COMB).</summary>
+        HcComb = 77,
+        /// <summary><see cref="TensorSharp.Graph.GraphOp.HcPre"/> (OP_HC_PRE).</summary>
+        HcPre = 78,
+        /// <summary><see cref="TensorSharp.Graph.GraphOp.HcPost"/> (OP_HC_POST).</summary>
+        HcPost = 79,
+        /// <summary><see cref="TensorSharp.Graph.GraphOp.QuantRound"/> (OP_QUANT_ROUND).</summary>
+        QuantRound = 80,
+        /// <summary><see cref="TensorSharp.Graph.GraphOp.PoolMax1d"/> (OP_POOL_MAX_1D).</summary>
+        PoolMax1d = 81,
     }
 }

@@ -347,7 +347,7 @@ See [The desktop's larger models](#the-desktops-larger-models) for the historica
 | LTX 2.5 Distilled (UD-Q4_K_XL + BF16) | text or image keyframes in; video with 48 kHz stereo audio out | five pinned files, 43,077,008,276 bytes (43.08 GB): distilled denoiser, custom Gemma 4 12B prompt encoder, video/audio VAEs and x2 latent upscaler; ungated downloads | 48 GB, experimental | `unsloth/LTX-2.5-GGUF` |
 
 Additional entries in [ModelCatalog.Extended.cs](src/TensorAgent.Core/Catalog/ModelCatalog.Extended.cs)
-cover Gemma 4 26B/31B, Qwen 3.5/3.6, GPT-OSS, DeepSeek V4/V4.1 Flash,
+cover Gemma 4 26B/31B, Qwen 3.5/3.6, GPT-OSS, DeepSeek V4.1 Flash,
 GLM 5.2/5.3/5.3 Flash, Nemotron, Mistral 3, Hunyuan translation, DiffusionGemma,
 and Wan 2.1/2.2 (including Turbo and dual-expert variants). Each includes every
 required shard and network; supported vision and speculative companions are optional.

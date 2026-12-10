@@ -257,9 +257,9 @@ namespace TensorSharp.Server.Host.Hosting
                     "CPU quota) - 1 thread on 2 or fewer usable CPUs, all but one on 3 to 8, and half of them, " +
                     "capped at 64, above 8, because a one-token expert matmul is memory-bound and extra " +
                     "workers only add barrier participants while the server's own threads need room. The native " +
-                    "DeepSeek V4 / V4.1 and GLM-5.x executors are the exceptions: with offload on (and, for " +
-                    "GLM-5.x, on a GPU-less run) they use every usable CPU by default, since their offloaded " +
-                    "layers read far more expert weight per token. Do not set this above the quota: " +
+                    "GLM-5.x executors are the exception: with offload on (and on a GPU-less run) they use " +
+                    "every usable CPU by default, since their offloaded layers read far more expert weight " +
+                    "per token. Do not set this above the quota: " +
                     "ggml's pool spins at its barriers, so oversubscription collapses throughput rather than " +
                     "degrading it (TS_CPU_MOE_THREADS env var overrides).",
                     "--cpu-moe-threads 12"),
@@ -339,9 +339,8 @@ namespace TensorSharp.Server.Host.Hosting
                     "carries; 'draft-head' and 'block' pin one explicitly; 'ngram' needs no trained weights, " +
                     "drafting by suffix match over the context (strong when the answer quotes its input: " +
                     "summarizing, editing, structured output, agentic loops). N-gram still needs a trunk that " +
-                    "can verify a draft window: Qwen 3.5/3.6/3.8, Qwen 3.8 Flash Next, Gemma 4, GLM-5.x, Muse-Glimmer and Nemotron-H have " +
-                    "one; DeepSeek V4/V4.1 only while their --draft-model drafter is loaded; " +
-                    "GPT-OSS, Mistral 3 and Hunyuan Dense have no " +
+                    "can verify a draft window: Qwen 3.5/3.6/3.8, Qwen 3.8 Flash Next, Gemma 4, GLM-5.x, Muse-Glimmer, Nemotron-H and " +
+                    "DeepSeek V4.1 have one; GPT-OSS, Mistral 3 and Hunyuan Dense have no " +
                     "speculative path at all.",
                     "--spec --spec-type ngram"),
                 new OptionHelp("--spec-draft <N>",
@@ -354,13 +353,13 @@ namespace TensorSharp.Server.Host.Hosting
                     "prefix probability, so the same number means something much stricter), 0 for n-gram.",
                     "--spec-pmin 0.6"),
                 new OptionHelp("--draft-model <path>",
-                    "A drafter that ships as its own GGUF, whatever its kind: DeepSeek V4's DSpark, the DFlash / " +
+                    "A drafter that ships as its own GGUF, whatever its kind: the DFlash / " +
                     "DFlash2 drafters for Muse-Glimmer and Qwen 3.8 27B, Qwen 3.8 Flash Next's (qwen4exp) shared " +
                     "MTP head, Gemma 4's per-token assistant head, or a DSpark drafter for DeepSeek V4.1 " +
-                    "(ggml_cuda and ggml_cpu only): deepseek41-dspark, or the dflash file published beside " +
+                    "(every backend): deepseek41-dspark, or the dflash file published beside " +
                     "unsloth's V4.1-Flash-1017 GGUFs, which must match the target's deepseek41.dspark.* " +
-                    "metadata. Only the dflash Q8_0 drafter has been measured, on ggml_cuda (80% acceptance, " +
-                    "about 1.7x decode on a code prompt); deepseek41-dspark is validated on synthetic fixtures only. " +
+                    "metadata. Only the dflash Q8_0 drafter has been measured, on ggml_cuda (about 80% acceptance, " +
+                    "1.5x decode on a code prompt); deepseek41-dspark is validated on synthetic fixtures only. " +
                     "The file's own general.architecture decides how it loads (a block drafter is fused before " +
                     "the layer split, a per-token head attaches after) - never its file name, and never a " +
                     "second flag. Naming the file IS the request: speculation turns on with it, no --spec " +

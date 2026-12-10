@@ -45,7 +45,7 @@ makes each of the node's stages a T-GPU tensor-parallel group; see
 equivalents are `TENSORSHARP_LAYER_SPLIT_DEGREE`, `TENSORSHARP_TP_DEGREE`,
 `TENSORSHARP_TP_NODE_ID` and `TENSORSHARP_TP_PEERS`.
 
-For native DeepSeek, Qwen and GLM, select physical CUDA devices with `CUDA_VISIBLE_DEVICES`
+For DeepSeek V4.1, Qwen and GLM, select physical CUDA devices with `CUDA_VISIBLE_DEVICES`
 before launching each process. The managed dense layer executor also supports
 `TENSORSHARP_LAYER_SPLIT_DEVICES` for multi-GPU device ordinals. Model files and
 all shards must be available on every node; each stage loads its owned weights.
@@ -80,7 +80,7 @@ Tensor-parallel stages reduce within their node; only the activation crosses the
 network, as in any layer pipeline. Every stage's `--tp` must divide the model's
 attention, KV and recurrent head counts and FFN width.
 
-Other stage executors (DeepSeek V4.1, GLM, Qwen 3.8 Flash Next) need the same
+Other stage executors (GLM, Qwen 3.8 Flash Next) need the same
 `--layer-split` and no `--tp` on every node, and refuse other shapes at load.
 
 ## Launch tensor parallelism
@@ -98,7 +98,7 @@ matching first shard, for example
 `GLM-5.3-Flash-UD-IQ3_XXS-00001-of-00004.gguf`. These filenames identify formats,
 not a guarantee that a particular device or context has enough memory. Keep all
 sibling shards together on both nodes. DeepSeek V4.1 Flash 1017 uses the same
-commands with its first shard; see the [DeepSeek settings](models/deepseek41.md#distributed-routed-moe-tensor-parallelism).
+commands with its first shard, on `ggml_cuda`; see the [DeepSeek settings](models/deepseek41.md#multi-gpu-and-multi-node).
 
 Use the same explicit `--kv-cache-dtype f16 --n-cpu-moe 0` on both nodes for a
 matched GPU comparison. Sparse host-mapped tables such as Qwen PLE and DeepSeek
@@ -116,8 +116,8 @@ the local arithmetic, so network costs can dominate decode.
 
 | Family | Multi-node layer backend | State and limits |
 | --- | --- | --- |
-| DeepSeek V4.1 Flash, including 1017 | `ggml_cuda`, `cuda` (layer split only) | Native whole-layer graphs transfer residual streams, delayed gates, sparse selections, candidate masks and newly written shared cache rows. Exact prefill; approximate YOCO, vision and DSpark are unavailable in this mode. The direct-CUDA engine's stages move the same state in a layout-hashed payload, place layers from header bytes, need the driver on the last stage and keep every routed expert in VRAM ([card](models/deepseek41.md#backends)). |
-| Qwen3.8 Flash Next (`qwen4exp`) | `ggml_cuda` | The shared decoder runtime (`Qwen4ExpRuntimeModel`): stages transfer the complete hyper-connection residual (every stream). GDN recurrence, convolution, PLE and QSA state stay with their owning layers. The same `--layer-split` on every node and no `--tp` within a stage (a multi-node pipeline's stages run without tensor parallelism; the local hybrid is `--tp T --layer-split P` on one machine); a multi-node pipeline keeps no retained slots. |
+| DeepSeek V4.1 Flash, including 1017 | `ggml_cuda` | The shared decoder runtime (`DeepSeek41RuntimeModel`), each node's stages as whole-forward graphs ([graph families](#graph-families-on-the-shared-decoder-runtime)): stages transfer every hyper-connection stream, the delayed gate, a crossing index group's queries and the newly written rows of shared KV sources. Layer split, tensor parallelism and the hybrid; YOCO, vision and DSpark work across a layer split, and DSpark is refused across multi-node tensor parallelism ([card](models/deepseek41.md#multi-gpu-and-multi-node)). |
+| Qwen3.8 Flash Next (`qwen4exp`) | `ggml_cuda` | The shared decoder runtime (`Qwen4ExpRuntimeModel`), each node's stages as whole-forward graphs ([graph families](#graph-families-on-the-shared-decoder-runtime)): stages transfer the complete hyper-connection residual (every stream). GDN recurrence, convolution, PLE and QSA state stay with their owning layers. The same `--layer-split` on every node and no `--tp` within a stage (the local hybrid is `--tp T --layer-split P` on one machine). Its MTP head is refused across nodes ([graph families](#graph-families-on-the-shared-decoder-runtime)). |
 | GLM-5.3-Flash (`glm5next` / `glm5-next`) | `ggml_cuda` | Native stages transfer the complete hyper-connection residual. KDA recurrence and pooled DSA/MLA caches stay with their owning layers. Text forwards only; older `glm-dsa` variants remain local. |
 | Mistral 3 dense text tower | `ggml_cuda`, `ggml_vulkan` | Shared dense pipeline transfers F32 hidden activations. Each node loads only its layer weights/KV state; the first stage embeds and the last stage computes logits. Nodes may differ in GPU count and `--tp`. |
 | Qwen 3.5 / 3.6 (`qwen35`, `qwen35moe`) | `cuda`, `ggml_cuda`, `ggml_vulkan` | The shared decoder runtime: F32 hidden activations cross nodes; GDN recurrent and convolution state and the KV cache stay with their owning layers. Nodes may differ in GPU count and `--tp`. Requests run one at a time (no batched forward across nodes). Speculative decoding (the checkpoint's MTP head, a `--draft-model` DFlash/DFlash2 drafter, n-gram) drafts on node 0; see [speculative decoding across nodes](#speculative-decoding-across-nodes). |
@@ -140,19 +140,54 @@ setting is part of the startup configuration check.
 
 Placement balances estimated resident bytes while keeping each node's layers
 contiguous and assigning at least one layer to every selected GPU. The dense
-pipeline accounts for layer weights and embedding/output endpoints; DeepSeek
-also accounts for KV state, cross-stage cache replicas and explicitly offloaded
-experts. This avoids the large memory imbalance that equal layer counts can
+pipeline accounts for layer weights and embedding/output endpoints; the shared
+decoder runtime balances whole layers by resident weight bytes, where a host-only
+weight (host-served experts, DeepSeek V4.1's host-gathered Engram table) weighs
+nothing. This avoids the large memory imbalance that equal layer counts can
 produce in models with differently sized layers. Estimates do not guarantee a
 fit on heterogeneous GPUs: runtime buffers and other device allocations still
 require headroom. New architecture adapters must account for their own replicated
 weights and boundary state.
 
-Distributed requests currently use serialized forward/refill/reset/truncate
+Distributed requests of per-op stage executors use serialized forward/refill/reset/truncate
 controls. Paged multi-sequence batching and KV snapshots that bypass those
-controls are disabled for these stage executors. Layer splitting increases
+controls are disabled for these stage executors (graph families mirror their
+per-request slot operations instead; see [graph families](#graph-families-on-the-shared-decoder-runtime)). Layer splitting increases
 aggregate model capacity. Each token still traverses the stages in order, so
 more devices need not make single-request decode faster.
+
+### Graph families on the shared decoder runtime
+
+A family that runs only as whole-forward graphs on the shared decoder runtime (DeepSeek V4.1 Flash's runtime family,
+gpt-oss, Qwen3.8 Flash Next) runs each node's stages as graphs. The launch is the same: `--layer-split` (and
+`--tp` for nodes whose stages are tensor-parallel groups) with `--tp-node-id` and `--tp-peers` on every node, workers
+first. Every node runs the driver's forward calls, so it takes the steps one process takes; a node boundary carries what a
+stage boundary carries on one machine: the residual stream (every hyper-connection stream), the family's stage carry
+(DeepSeek V4.1: the delayed gate and a crossing index group's queries) and its stage extra (DeepSeek V4.1: the newly written
+rows of shared KV sources for the later nodes' copies). DeepSeek V4.1's bounded replay (YOCO) cuts on the node that holds
+its replay layer. Images: the driver encodes them and the node that embeds receives the rows; give every node
+`--mmproj` where a family reads the companion on its own layers (DeepSeek V4.1's visual router biases).
+
+Such a node also serves the server's concurrent requests and its prefix cache: node 0 mirrors every per-request slot
+operation (slots, batched steps, releases, the prefix cache's retentions and adoptions) to the other nodes, and the nodes
+check after each structural one that they hold the same slots; a node whose own memory forced an eviction stops the group
+with that reason. Checkpoint files and greedy-id heads are off across nodes.
+
+Speculative decoding runs across the nodes of such a layer split: the drafter (DeepSeek V4.1's DSpark, a DFlash drafter)
+attaches on node 0 from its `--draft-model`, and node 0 runs the last stage, which must hold every layer the drafter reads.
+Before the layer plan the nodes agree on what node 0 was given (the drafter's target layers and its bytes), so every node
+places the layers alike: no stage starts after the drafter's first target, and the drafter's weights count on the head's
+stage. Each verify window and each speculating prompt runs as graphs on every node, the drafter's features and its ring on
+node 0; the server's batched verify and its commit are mirrored to the nodes as slot operations. Greedy speculation matches
+plain greedy decoding (the synthetic DeepSeek V4.1 checkpoints on the managed executor, over single-rank nodes and the
+multi-node hybrid, alone and three requests at once). A
+trunk draft layer (an MTP head) is refused across graph nodes, as is speculation across multi-node tensor parallelism.
+
+Multi-node tensor parallelism (`--tp T` with `--tp-node-id`/`--tp-peers`, no `--layer-split`) runs such a family as per-rank
+graphs: each node's ranks hold their shards of the global degree, and every reduction sums the node's ranks, then the
+nodes in node order. On `ggml_cuda` the ranked run sums its local ranks' exchange, hands that sum to the nodes' reduction
+and writes the result back before any rank reads it (TensorSharp's own native entry point; ggml is unchanged); the managed
+executor (`--backend cpu`, a correctness path) reduces through the distributed group. Every node needs at least two ranks.
 
 ### Speculative decoding across nodes
 
@@ -184,8 +219,8 @@ partitioning. Dense adapters can use `ModelBase.ConfigureLayerPlacement` and
 `ForwardLayerPipeline`, route weights and KV allocations through the selected
 layer allocator, and leave embedding/output work at the endpoints. Mistral 3 is
 the complete managed example. Native executors can use the same group through
-a callback; DeepSeek demonstrates a boundary containing more than hidden
-activations.
+a callback. On the shared runtime, DeepSeek V4.1's stage carry and stage extra
+show a boundary containing more than hidden activations.
 
 `NativeDistributedExecution` supplies a common managed bridge for native
 all-reduce and opaque stage callbacks, startup configuration agreement and
@@ -268,13 +303,14 @@ sharded projection (96 for Qwen, 84 for GLM). Distributed layer split and tensor
 parallelism produced bit-identical full-vocabulary logits for both models on a
 3,400-token teacher-forced probe. These figures qualify this route only.
 
-DeepSeek V4.1 Flash 1017 (UD-IQ2_XXS, 300.5 GB) was measured on a second pair of
+On the native engine removed in stage S11, DeepSeek V4.1 Flash 1017 (UD-IQ2_XXS, 300.5 GB) was measured on a second pair of
 pods (two A40s each, 100 GB container limit, network model storage) with
 `--n-cpu-moe 0`: layer split 163-179 prefill / 25.2-25.9 decode tok/s at 2,048
 random tokens, TP 56-58 / 9.4-9.7 with exact prefill (139 / 9.2 with the default
 YOCO replay). Cold host-mapped Engram reads, not the network, bound layer split
-there; see [DeepSeek V4.1](models/deepseek41.md#current-limits-and-tensor-parallel-work).
-Both placements give bit-identical logits, also on a 23,357-token probe.
+there. Both placements gave bit-identical logits, also on a 23,357-token probe. The shared runtime's multi-node
+placements were validated as two processes on one four-GPU machine over loopback, bit for bit against one process; see
+[DeepSeek V4.1](models/deepseek41.md#multi-gpu-and-multi-node).
 
 Peer sockets have no built-in authentication or encryption. Use trusted private
 networking or authenticated tunnels.
@@ -301,9 +337,7 @@ Use `eng/validation/capture-multinode-environment.py` for host evidence.
 `eng/validation/DeepSeek41DistributedProbe` accepts either placement mode and
 records complete finite logits for fixed-token full/chunked prefill, decode,
 refill and resets. Compare local and distributed runs with
-`eng/validation/compare-deepseek41-distributed.py`. The native diagnostic
-`eng/validation/deepseek-layer-native-probe.py` separately isolates native stage
-state from managed transport. Synthetic fixtures test numerical plumbing; they
+`eng/validation/compare-deepseek41-distributed.py`. Synthetic fixtures test numerical plumbing; they
 do not establish checkpoint language quality.
 
 The same managed probe accepts Qwen and GLM through the public model factory.

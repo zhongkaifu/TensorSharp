@@ -414,46 +414,6 @@ public static partial class ModelCatalog
 
         yield return new CatalogModel
         {
-            Id = "deepseek-v4-flash-0731-q2kxl",
-            DisplayName = "DeepSeek V4 Flash 0731",
-            Family = CatalogFamily.DeepSeek4,
-            Kind = CatalogArchitectureKind.MixtureOfExperts,
-            Parameters = "284B",
-            Quantization = "UD-Q2_K_XL",
-            Files = new[]
-            {
-                new CatalogFile(CatalogFileRole.Weights, "DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00001-of-00003.gguf",
-                    "https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF/resolve/fbbb5b93fb787c21338159b0af3318bb3f4d9768/UD-Q2_K_XL/DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00001-of-00003.gguf",
-                    5_257_664, "de65c5bb660817b95cc281bf54935f9d1bcc3b22535f2eae63b35a14c7c5724b"),
-                new CatalogFile(CatalogFileRole.WeightsShard, "DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00002-of-00003.gguf",
-                    "https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF/resolve/fbbb5b93fb787c21338159b0af3318bb3f4d9768/UD-Q2_K_XL/DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00002-of-00003.gguf",
-                    49_437_013_568, "c8728a298862cd8736782e2e4056e5e3e03c415ba552a38173264494e41ef327"),
-                new CatalogFile(CatalogFileRole.WeightsShard, "DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00003-of-00003.gguf",
-                    "https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF/resolve/fbbb5b93fb787c21338159b0af3318bb3f4d9768/UD-Q2_K_XL/DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00003-of-00003.gguf",
-                    47_390_237_120, "a4bae0788c025c1b2388754592c98fefa1372981748ac9875039bf6a30e6eeb4"),
-                new CatalogFile(CatalogFileRole.Draft, "DSpark-drafter-Q2K-Q8-0731.gguf",
-                    "https://huggingface.co/bleysg/DeepSeek-V4-Flash-DSpark-drafter-GGUF/resolve/57fae967d0c5dac1f32a444ea8884ec46459247b/DSpark-drafter-Q2K-Q8-0731.gguf",
-                    6_971_241_504, "8fa269560dc76fd73e4233ad9b1938b5f65dd363381fd9b1a5c6183f7d12d686", Optional: true),
-            },
-            Modalities = CatalogModalities.Text,
-            MinDeviceMemoryGB = 192,
-            ContextLength = 8192,
-            DeclaredContextLength = 1_048_576,
-            // 43 layers, each a 512-wide latent row (K and V share it) and a 128-wide indexer
-            // key. Most layers keep a quarter or 1/128 of the rows; counting every row of
-            // every layer is an upper bound: 43 x (512 + 128) x 2 bytes. Desktop 32,768.
-            KvBytesPerToken = 43 * (512 + 128) * 2,
-            KvCacheDtype = "f16",
-            LeanCaches = true,
-            Sampling = new CatalogSampling(0.0f, 0, 1.0f, 0.0f),
-            SupportsThinking = true,
-            Experimental = true,
-            License = "MIT",
-            Notes = "catalog.extended.deepseek4.notes",
-        };
-
-        yield return new CatalogModel
-        {
             Id = "deepseek-v4.1-flash-engramq5-q2k",
             DisplayName = "DeepSeek V4.1 Flash",
             Family = CatalogFamily.DeepSeek41,
