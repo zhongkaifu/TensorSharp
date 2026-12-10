@@ -303,15 +303,16 @@ namespace TensorSharp.Server
             bool reasonsRegardless,
             ContextSummaryCache cache,
             ContextSummaryWriter write,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Func<List<ChatMessage>, bool>? keepsSummary = null)
         {
             if (promptLimit <= 0 || promptTokens <= promptLimit)
                 return default;
             ContextSummaryLayout? layout = AnalyzeForSummary(history);
             if (layout == null)
                 return default;
-            int retainedChars = RetainedUserCharBudget(promptLimit);
             int summaryTokens = SummaryTokenBudget(contextLimit);
+            int retainedChars = RetainedCharsFor(history, layout, promptLimit, summaryTokens, countPromptTokens);
 
             int previous = FindSummarizedBoundary(layout, cache, out string previousSummary);
             List<ChatMessage>? reused = null;
@@ -331,11 +332,66 @@ namespace TensorSharp.Server
                     : default;
             }
 
+            // A summary the drop compaction that follows would remove again (the instructions and the latest
+            // request leave it no room) costs a generation on every turn and keeps nothing: measured on a
+            // 1,950-token CLI prompt in a 2,048 window, each turn wrote one and lost it. Ask first, with a
+            // stand-in of the summary's full budget.
+            if (keepsSummary != null && !keepsSummary(
+                    ApplySummary(history, layout, boundary, SummaryStandIn(summaryTokens), retainedChars).History))
+                return default;
+
             string summary = await cache.GetOrWriteAsync(layout.KeyFor(boundary), () => WriteSummaryAsync(
                 history, layout, previous, previousSummary, boundary, contextLimit, summaryTokens, retainedChars,
                 countPromptTokens, countPlainTokens, tools, enableThinking, reasonsRegardless, write, cancellationToken)).ConfigureAwait(false);
             List<ChatMessage> compacted = ApplySummary(history, layout, boundary, summary, retainedChars).History;
             return new ContextSummaryOutcome(compacted, boundary, Written: true, summary.Length);
+        }
+
+        /// <summary>
+        /// The budget for the user's own earlier words inside the summary turn: Codex's
+        /// (<see cref="RetainedUserCharBudget"/>), unless the part no compaction can remove (the
+        /// instructions and the latest request with its rounds) leaves less room than that beside the
+        /// summary; then half of that room. A phone's shared prompt can be 6-7k tokens of an 8k window,
+        /// and words kept there would push the summary itself out. Depends only on parts every turn of a
+        /// conversation renders alike, so a reused summary renders the same prompt again.
+        /// </summary>
+        internal static int RetainedCharsFor(IReadOnlyList<ChatMessage> history, ContextSummaryLayout layout,
+            int promptLimit, int summaryTokens, Func<List<ChatMessage>, int> countPromptTokens)
+        {
+            int budget = RetainedUserCharBudget(promptLimit);
+            if (layout.InstructionCount == 0)
+                return budget;
+            // With an empty user turn after them: some templates refuse a conversation of instructions alone.
+            var instructions = new List<ChatMessage>(layout.InstructionCount + 1);
+            for (int i = 0; i < layout.InstructionCount; i++)
+                instructions.Add(history[i]);
+            instructions.Add(new ChatMessage { Role = "user", Content = string.Empty });
+            int instructionTokens = countPromptTokens(instructions);
+            int room = promptLimit - instructionTokens - summaryTokens;
+            return Math.Clamp(room * 2, 0, budget);   // half the room, at about four characters a token
+        }
+
+        /// <summary>Text the size of a whole summary, for measuring a prompt before the summary exists.</summary>
+        internal static string SummaryStandIn(int summaryTokens) =>
+            string.Join(' ', Enumerable.Repeat("x", Math.Max(1, summaryTokens)));
+
+        /// <summary>
+        /// Whether <see cref="CompactHistoryForContextBudget"/> keeps a summary in <paramref name="candidate"/>:
+        /// the check <see cref="SummarizeHistoryForContextAsync"/> makes before it writes one.
+        /// </summary>
+        internal static bool DropCompactionKeepsSummary(List<ChatMessage> candidate, int contextLimit,
+            int requestedGenerationTokens, Func<List<ChatMessage>, int> countPromptTokens)
+        {
+            try
+            {
+                ContextHistoryWindow window = CompactHistoryForContextBudget(candidate, countPromptTokens(candidate),
+                    contextLimit, requestedGenerationTokens, preserveAllInput: false, countPromptTokens);
+                return window.History.Any(m => m is ContextSummaryMessage);
+            }
+            catch (PromptContextOverflowException)
+            {
+                return false;
+            }
         }
 
         /// <summary>
@@ -364,8 +420,8 @@ namespace TensorSharp.Server
             int boundary = layout.Boundaries[^1];
             if (!CoversConversation(history, layout, boundary))
                 return default;
-            int retainedChars = RetainedUserCharBudget(promptLimit);
             int summaryTokens = SummaryTokenBudget(contextLimit);
+            int retainedChars = RetainedCharsFor(history, layout, promptLimit, summaryTokens, countPromptTokens);
 
             int previous = FindSummarizedBoundary(layout, cache, out string previousSummary);
             if (previous == boundary)
@@ -655,7 +711,8 @@ namespace TensorSharp.Server
                     tools, enableThinking, ReasonsWhetherAsked(architecture, false), _contextSummaries,
                     (messages, requestTools, thinking, budget, ct) => GenerateContextSummaryAsync(
                         architecture, messages, requestTools, thinking, budget, turnContext.CacheScope, sampling, ct),
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    candidate => DropCompactionKeepsSummary(candidate, contextLimit, maxTokens, countPromptTokens)).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException && !cancellationToken.IsCancellationRequested
                 && ex is not ModelUnloadedException)

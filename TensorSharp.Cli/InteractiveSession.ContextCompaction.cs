@@ -141,7 +141,9 @@ namespace TensorSharp.Cli
             return ChatGenerationPipeline.SummarizeHistoryForContextAsync(
                 history, promptTokens, contextLimit, promptLimit, CountPromptTokens, CountPlainTokens,
                 _tools, _enableThinking, ChatGenerationPipeline.ReasonsWhetherAsked(arch, false), _contextSummaries,
-                WriteSummary, cancellationToken).GetAwaiter().GetResult();
+                WriteSummary, cancellationToken,
+                candidate => ChatGenerationPipeline.DropCompactionKeepsSummary(candidate, contextLimit, _maxTokens, CountPromptTokens))
+                .GetAwaiter().GetResult();
         }
 
         private int CountPromptTokens(List<ChatMessage> messages) =>

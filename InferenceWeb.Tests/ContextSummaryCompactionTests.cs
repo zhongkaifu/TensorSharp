@@ -209,6 +209,44 @@ public sealed class ContextSummaryCompactionTests
         Assert.Equal(ContextCompactionText.CompactionPrompt, Assert.Single(writer.Calls).Messages[^1].Content);
     }
 
+    [Theory]
+    [InlineData(40, true)]      // a short policy: the drop step keeps the summary, so it is written
+    [InlineData(7_000, false)]  // a policy of most of the window: it would be removed again, so it is not
+    public async Task ASummaryTheDropStepWouldRemove_IsNotWritten(int policyChars, bool written)
+    {
+        var history = Conversation(turns: 14);
+        history[0] = new ChatMessage { Role = "system", Content = "POLICY " + new string('p', policyChars) };
+        history.Add(new ChatMessage { Role = "user", Content = "LATEST" });
+        var writer = new FakeWriter();
+        const int requested = 2_048;
+        int promptLimit = ContextLimit - ChatGenerationPipeline.HistoryCompactionReserve(requested, ContextLimit);
+
+        var outcome = await ChatGenerationPipeline.SummarizeHistoryForContextAsync(
+            history, Cost(history), ContextLimit, promptLimit, Cost, Cost, null,
+            enableThinking: false, reasonsRegardless: false, new ContextSummaryCache(), writer.WriteAsync, CancellationToken.None,
+            candidate => ChatGenerationPipeline.DropCompactionKeepsSummary(candidate, ContextLimit, requested, Cost));
+
+        Assert.Equal(written, outcome.History != null);
+        Assert.Equal(written ? 1 : 0, writer.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData(40, 4 * PromptLimit / 8)]   // Codex's budget when the instructions leave room for it
+    [InlineData(4_000, 2 * (PromptLimit - 4_000 - 7 - 12 - 12 - 819))]   // half the room they leave
+    [InlineData(6_000, 0)]                  // none when they leave none
+    public void RetainedWords_GetHalfTheRoomTheInstructionsLeave(int policyChars, int expected)
+    {
+        var history = Conversation(turns: 2);
+        history[0] = new ChatMessage { Role = "system", Content = "POLICY " + new string('p', policyChars) };
+        history.Add(new ChatMessage { Role = "user", Content = "LATEST" });
+        var layout = ChatGenerationPipeline.AnalyzeForSummary(history)!;
+
+        int retained = ChatGenerationPipeline.RetainedCharsFor(history, layout, PromptLimit,
+            ChatGenerationPipeline.SummaryTokenBudget(ContextLimit), Cost);
+
+        Assert.Equal(expected, retained);
+    }
+
     [Fact]
     public void ApplySummary_AlternatesRoles()
     {

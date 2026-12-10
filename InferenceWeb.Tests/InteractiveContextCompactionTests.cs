@@ -73,6 +73,25 @@ public sealed class InteractiveContextCompactionTests : IDisposable
     }
 
     [Fact]
+    public void Summarize_WhenTheSystemPromptLeavesNoRoom_WritesNoSummaryItWouldLoseAgain()
+    {
+        // A 2,900-token system prompt in the 3,584-token budget: a summary beside it would be removed
+        // by the drop step at once, so writing one every turn would only cost a generation a turn.
+        using var model = new ReplyModel(_path);
+        var renders = new List<List<ChatMessage>>();
+        var session = Session(model, renders, ContextCompactionMode.Summarize);
+        session.SetInitialSystemPrompt("POLICY " + new string('p', 2_900));
+
+        Run(session, model, Turns(8));
+
+        Assert.Equal(8, model.Replies);
+        Assert.DoesNotContain(renders, r => r[^1].Content == ContextCompactionText.CompactionPrompt);
+        List<ChatMessage> last = TurnPrompt(renders, 8);
+        Assert.DoesNotContain(last, m => m.Content == Turn(1));
+        Assert.True(Tokens(last) <= Window - MaxTokens, $"the last prompt is {Tokens(last)} tokens");
+    }
+
+    [Fact]
     public void Drop_RemovesTheOldestTurnsWithoutAskingForASummary()
     {
         using var model = new ReplyModel(_path);
