@@ -1337,6 +1337,18 @@ namespace
             && (d->kind == TSG_GRAPH_QUANT_ROUND || d->kind == TSG_GRAPH_POOL_MAX_1D);
     }
 
+    // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
+    // past 1,024 columns), so a fusion that ranks the scores itself still finds the picks it replaces.
+    bool top_k_of(const ggml_tensor* top, const ggml_tensor* scores)
+    {
+        if (top == nullptr || scores == nullptr || top->src[0] != scores) return false;
+        if (top->op == GGML_OP_TOP_K) return true;
+        if (top->op != GGML_OP_CUSTOM) return false;
+        const auto* p = reinterpret_cast<const ggml_custom_op_params*>(top->op_params);
+        const auto* d = static_cast<const tsg_dsv4_fused_desc*>(p->userdata);
+        return p->fun == tsg_dsv4_fused_cpu && d != nullptr && d->magic == TSG_DSV4_FUSED_MAGIC && d->kind == TSG_GRAPH_TOP_K;
+    }
+
     ggml_tensor* build_quant_round(TsgGraph* g, ggml_tensor* x, int mode)
     {
         require_f32(x, "QuantRound", "x");
@@ -2686,7 +2698,7 @@ namespace
         if (r.indexed_decode && width != capacity) return nullptr;
         const int stride = r.indexed_decode ? GGML_PAD(capacity, kFlashAttnKvStride) : capacity;
         const int prior_inkling_nodes = g->inkling_nodes;
-        const bool ranks_scores = r.picks == 512 && picks->op == GGML_OP_TOP_K && picks->src[0] == scores;
+        const bool ranks_scores = r.picks == 512 && top_k_of(picks, scores);
         // The block-per-row selector pays off once the FP32 score matrix reaches 64 MiB.
         constexpr int64_t minimum_score_elements = 16 * 1024 * 1024;
         const bool large_selection = !r.indexed_decode && rows >= 256 && scores->ne[0] >= 4096 &&

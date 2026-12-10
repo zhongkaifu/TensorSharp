@@ -52,12 +52,12 @@ namespace tsg_qsa_topk
         uint32_t tie_limit;
     };
 
-    // ggml ranks the raw row using IEEE bit order. Direct CUDA ranks only
-    // visible blocks and folds both signs of zero into the same order key.
+    // Both signs of zero are one order key (they tie, the lower column first, as the IR's TopK and ggml_cuda's wide top-k
+    // have them). ggml ranks the raw row (RankRaw: every block, as its TopK before TopKMask); direct CUDA only visible blocks.
     template <bool RankRaw>
     __device__ __forceinline__ uint32_t ordered(float score)
     {
-        const uint32_t bits = !RankRaw && score == 0.0f ? 0u : __float_as_uint(score);
+        const uint32_t bits = score == 0.0f ? 0u : __float_as_uint(score);
         return bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
     }
 
