@@ -90,7 +90,9 @@ namespace TensorSharp.Models
             if (GraphUnsupportedReason() is { } reason) return reason;
             // A family-block drafter runs on the head stage's first device of a whole-layer split or of per-rank graphs as well
             // (its rings and weights live there; the verify steps' lead rank writes its taps).
-            if (IsMultiNodePipeline || (!_mesh.IsSingleDevice && !(cfg.FamilyBlocks && (_mesh.TensorParallel == 1 || _rankGraphs))))
+            // (On a multi-node pipeline as graphs it runs on the head's node: the driver.)
+            if ((IsMultiNodePipeline && !(cfg.FamilyBlocks && RunsNodeGraphs))
+                || (!_mesh.IsSingleDevice && !(cfg.FamilyBlocks && (_mesh.TensorParallel == 1 || _rankGraphs))))
                 return "the drafter runs as graphs on one device";
             if (cfg.IsDSpine) return "a DSpine drafter";
             if (DFlashRingRows < cfg.SlidingWindow + cfg.BlockSize) return "a ring narrower than the window and a block";
@@ -468,7 +470,8 @@ namespace TensorSharp.Models
         /// </summary>
         private bool RunFollowingDFlash(ref DFlashFollowPlan plan, Func<DFlashFollowPlan, bool> run)
         {
-            if (plan == null) return run(null);
+            // (A node of a multi-node pipeline runs one step: its peers took part in the first; a decline stops the group.)
+            if (plan == null || IsMultiNodePipeline) return run(plan);
             try
             {
                 if (run(plan)) return true;

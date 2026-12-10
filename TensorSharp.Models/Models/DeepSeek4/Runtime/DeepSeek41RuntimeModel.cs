@@ -179,8 +179,16 @@ namespace TensorSharp.Models
         private protected override void AttachFamilyBlockDrafter(GgufFile draft)
         {
             base.AttachFamilyBlockDrafter(draft);
+            ApplyDrafterReplayRule(DFlashSettings.TargetLayerIds);
+        }
+
+        /// <summary>A node of a multi-node pipeline that does not draft takes the rule as the driver does (every node the same
+        /// steps).</summary>
+        private protected override void DrafterReadsOnAnotherNode(int[] targets) => ApplyDrafterReplayRule(targets);
+
+        private void ApplyDrafterReplayRule(int[] targets)
+        {
             if (!_replay.Active) return;
-            int[] targets = DFlashSettings.TargetLayerIds;
             int at = Array.FindIndex(targets, t => t <= _replay.Layer);
             if (at < 0) return;
             int early = targets[at];

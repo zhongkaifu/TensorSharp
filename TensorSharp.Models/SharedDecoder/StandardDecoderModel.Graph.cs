@@ -210,7 +210,9 @@ namespace TensorSharp.Models
             if (!GraphLoweringEnabled) return "disabled";
             if (GraphExecutor == null) return "this backend registers no graph executor";
             if (_mesh.TensorParallel > 1 && !_rankGraphs) return "tensor-parallel placement";
-            if (LayerSplitGroup != null) return "multi-node pipeline";
+            // A node of a multi-node pipeline runs its stages as graphs (NodePipeline) for a family that runs only as graphs; a
+            // family with per-op layers keeps the per-op stage protocol, whose speculative verify runs per op too.
+            if (LayerSplitGroup != null && !RequiresGraphs) return "multi-node pipeline";
             if (!AttentionLowers) return "the family has no graph rotary";
             if (_anyRecurrent && !RecurrentMixerLowers) return "recurrent layers without a graph mixer";
             if (StepAdapter != null && !AppliesTextLoraInGraphs) return "a request adapter is selected";
@@ -407,7 +409,7 @@ namespace TensorSharp.Models
         /// </summary>
         private void TrimGraphCache(int stage)
         {
-            if (!HasDFlash)
+            if (!KeepsDrafterGraphs)
             {
                 while (_graphLru.Count > GraphCacheEntries) EvictGraph(_graphLru.Last);
                 return;
@@ -429,6 +431,14 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>Whether the graph cache keeps a block drafter's graphs: a drafter is attached, or on a node of a multi-node
+        /// pipeline the nodes agreed on one the driver drafts with (the node's stages step through the same verify windows, and
+        /// a slot's admission releases them alike).</summary>
+        private bool KeepsDrafterGraphs => HasDFlash || _nodeDraftTargets != null;
+
+        /// <summary>Tests: <see cref="KeepsDrafterGraphs"/>.</summary>
+        internal bool KeepsDrafterGraphsForTests => KeepsDrafterGraphs;
+
         /// <summary>
         /// A request's slot finds no room: the graphs a block drafter's cache keeps past <see cref="MinDrafterGraphCacheEntries"/> a
         /// stage go (the least recently run first), their compute memory with them - the cache grows into a device's spare room,
@@ -437,7 +447,7 @@ namespace TensorSharp.Models
         /// </summary>
         private int ReleaseDrafterGraphs()
         {
-            if (!HasDFlash) return 0;
+            if (!KeepsDrafterGraphs) return 0;
             int dropped = 0;
             var counts = new Dictionary<int, int>();
             foreach (CachedGraph entry in _graphCache.Values) counts[entry.Stage] = counts.GetValueOrDefault(entry.Stage) + 1;
@@ -510,7 +520,7 @@ namespace TensorSharp.Models
         /// consumes the resulting F32 embedding, so no device-resident copy of the entire vocabulary is required.</summary>
         private unsafe PackedPromptEmbedding PreparePackedPromptEmbedding(int[] tokens)
         {
-            if (!_usePackedPromptEmbedding || tokens.Length < 128 || !_mesh.IsSingleDevice || _rankGraphs || StepAdapter != null
+            if (!_usePackedPromptEmbedding || tokens.Length < 128 || !_mesh.IsSingleDevice || _rankGraphs || StepAdapter != null || !EmbedsOnThisNode
                 || !_quantWeights.TryGetValue("token_embd.weight", out QuantizedWeight table) || !table.HasHostData
                 || table.Ne0 != Config.HiddenSize || table.HasBonsaiEmbeddingInverse
                 || GraphExecutor?.TakesPackedPromptEmbedding(table.GgmlType, table.Ne0) != true)
@@ -1245,6 +1255,9 @@ namespace TensorSharp.Models
             /// <summary>Boundaries crossed through the host instead: each one's rows read back (a wait for the stage's device),
             /// cloned into a managed array and written to the next device; <see cref="HostHandOffBytes"/> counts the rows once.</summary>
             public long HostHandOffs, HostHandOffBytes;
+            /// <summary>A multi-node pipeline's boundaries this node crossed over the network (sent or received: the stream,
+            /// the family's carry and its stage extra as one body) and their bytes.</summary>
+            public long NodeHandOffs, NodeHandOffBytes;
 
             public StepCensus Clone() => (StepCensus)MemberwiseClone();
         }
@@ -1709,6 +1722,10 @@ namespace TensorSharp.Models
             };
             if (!TryRunGraphStep(hidden, slots, first, counts, starts, request, out GraphResult result))
                 return false;
+            // A multi-node pipeline's logits come back to node 0 (the driver) from the node that runs the head (NodePipeline);
+            // the other nodes have none. (Greedy ids and row logits are not taken across nodes: SupportsUnifiedGreedyIds.)
+            if (IsMultiNodePipeline && wantLogits)
+                result.Logits = ExchangeNodeLogits(result.Logits, checked(slots.Length * Config.VocabSize));
             if (wantHidden)
             {
                 int width = Config.HiddenSize;
@@ -1794,7 +1811,8 @@ namespace TensorSharp.Models
             int rows = request.PackedEmbedding?.Rows ?? (int)hidden.Sizes[0];
             bool replayable = request.PackedEmbedding == null;
             foreach (int c in counts) replayable &= c <= SmallChunkRows;
-            if (_mesh.Stages > 1)
+            // (A node of a multi-node pipeline runs its local stages so too, its boundaries crossing the network.)
+            if (_mesh.Stages > 1 || IsMultiNodePipeline)
                 return TryRunStagedGraphStep(hidden, slots, first, counts, starts, request, replayable, out result);
             if (_rankGraphs)
                 return TryRunRankedGraphStep(hidden, null, slots, first, counts, starts, request, WholeStack, out result);
@@ -1874,11 +1892,18 @@ namespace TensorSharp.Models
                 || InjectedRowsOfStep(rows, slots.Length) != null || _blockRowsStep);
             try
             {
+                // A node of a multi-node pipeline that does not embed: its first stage takes the previous node's hand-off
+                // (NodePipeline), and the node that does not run the head hands its last stage's output to the next node.
+                if (ReceivesNodeStage)
+                {
+                    EnterStage(0);
+                    (input, carry, extra) = ReceiveNodeStage(replay, ref rows, ref first, ref counts, ref starts);
+                }
                 for (int s = 0; s < stages; s++)
                 {
                     EnterStage(s);
                     (int from, int to) = StageLayers(s);
-                    bool last = s == stages - 1;
+                    bool sends = s == stages - 1 && SendsNodeStage, last = s == stages - 1 && !sends;
                     _stageReplay = null;
                     if (replay is { } plan && to > RowReplay.Layer)
                     {
@@ -1936,6 +1961,12 @@ namespace TensorSharp.Models
                                 }
                                 (rows, first, counts, starts) = (at, keptFirst, (int[])kept.Clone(), keptStarts);
                             }
+                            if (sends)
+                            {
+                                SendNodeStage(ranked.Hidden, ranked.Carry, extra, rows);
+                                result = new GraphResult { Captures = captures };
+                                continue;
+                            }
                             if (!ReferenceEquals(input, hidden)) input.Dispose();
                             carry?.Dispose();
                             carry = null;
@@ -1986,8 +2017,10 @@ namespace TensorSharp.Models
                     }
                     if (graph == null)
                     {
-                        if (s == 0) return false;
-                        throw new InvalidOperationException($"{Config.Architecture}: stage {s}'s graph declined after stage 0 ran.");
+                        // (A node of a multi-node pipeline cannot fall back to per-op layers: its peers wait on the protocol.)
+                        if (s == 0 && !IsMultiNodePipeline) return false;
+                        throw new InvalidOperationException($"{Config.Architecture}: stage {s}'s graph declined after stage 0 ran" +
+                            (IsMultiNodePipeline ? " (or on a node of a multi-node pipeline)." : "."));
                     }
                     try
                     {
@@ -2014,6 +2047,13 @@ namespace TensorSharp.Models
                                     at += keep[q];
                                 }
                                 (rows, first, counts, starts) = (at, keptFirst, (int[])keep.Clone(), keptStarts);
+                            }
+                            if (sends)
+                            {
+                                SendNodeStage(graph.Outputs[outputs.Hidden], outputs.CarryAt > 0 ? graph.Outputs[outputs.CarryAt - 1] : null,
+                                    extra, rows);
+                                result = new GraphResult { Captures = captures };
+                                continue;
                             }
                             // The rows (and carry) the run kept on this stage's device go to the next stage's on the devices;
                             // a backend without that reads them back and they pass through managed arrays, as they always did.
@@ -2251,7 +2291,7 @@ namespace TensorSharp.Models
             int from = -1, to = -1;
             for (int l = 0; l < Config.NumLayers; l++)
             {
-                if (_mesh.StageOf(l) != stage) continue;
+                if (!OwnsLayer(l) || _mesh.StageOf(l) != stage) continue;   // (a multi-node pipeline's other nodes' layers)
                 if (from < 0) from = l;
                 else if (to != l) throw new InvalidOperationException($"{Config.Architecture}: stage {stage}'s layers are not contiguous.");
                 to = l + 1;
@@ -3216,7 +3256,9 @@ namespace TensorSharp.Models
             public bool Run(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, out string error)
             {
                 long[] before = _compiled != null && _model.IsGgmlBackend ? GgmlBasicOps.TensorParallelExchangeCensus() : null;
-                bool ran = _compiled != null ? _compiled.RunRanked(plans, inputs, exactSums, out error) : TensorGraphExecutor.RunRanked(plans, inputs, out error);
+                // (A node of multi-node tensor parallelism: each partial, summed over this node's ranks, is summed over the nodes.)
+                bool ran = _compiled != null ? _compiled.RunRanked(plans, inputs, exactSums, _model.CrossNodeReducer, out error)
+                    : TensorGraphExecutor.RunRanked(plans, inputs, out error);
                 _model.Census.RankedRuns += plans.Length;
                 if (before != null && GgmlBasicOps.TensorParallelExchangeCensus() is { } after)
                 {
@@ -5688,8 +5730,9 @@ namespace TensorSharp.Models
                 return node;
             }
 
-            /// <summary>Sequence s's recurrent state of (layer, rank 0).</summary>
-            internal RecurrentState SequenceState(int s, int layer) => Slots[s].Recurrent[layer][RankIndex];
+            /// <summary>Sequence s's recurrent state of (layer, this rank); null where this process holds none of the layer's (a
+            /// multi-node pipeline's other node's layer).</summary>
+            internal RecurrentState SequenceState(int s, int layer) => Slots[s].Recurrent?[layer]?[RankIndex];
 
             private new int TensorLeaf(GraphLeafRole role, Tensor t, int type, ReadOnlySpan<long> ne)
                 => Leaf(role, type, ne, LeafIdentity(t), t.Storage.ByteLength, t);

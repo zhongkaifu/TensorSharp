@@ -1180,6 +1180,10 @@ namespace TensorSharp.Models
         }
 
         public void OnSequenceReleased(string requestId)
+            => MirrorSlotOp(SlotOpRelease, w => w.Str(requestId), _slots != null && requestId != null && _slots.ContainsKey(requestId),
+                () => { OnSequenceReleasedHere(requestId); return true; });
+
+        private void OnSequenceReleasedHere(string requestId)
         {
             if (_slots == null || string.IsNullOrEmpty(requestId)) return;
             if (!_slots.TryGetValue(requestId, out Slot slot)) return;
@@ -1208,6 +1212,9 @@ namespace TensorSharp.Models
         /// <summary>Move <paramref name="requestId"/>'s slot into the retained set under
         /// <paramref name="key"/> (zero copy).</summary>
         public bool RetainSequenceCacheAs(string requestId, string key)
+            => MirrorSlotOp(SlotOpRetain, w => w.Str(requestId).Str(key), true, () => RetainSequenceCacheAsHere(requestId, key));
+
+        private bool RetainSequenceCacheAsHere(string requestId, string key)
         {
             if (_slots == null || string.IsNullOrEmpty(requestId) || string.IsNullOrEmpty(key)) return false;
             if (!_slots.TryGetValue(requestId, out Slot slot)) return false;
@@ -1233,6 +1240,9 @@ namespace TensorSharp.Models
         }
 
         public bool TryRebindRetainedCache(string retainedKey, string newRequestId)
+            => MirrorSlotOp(SlotOpRebind, w => w.Str(retainedKey).Str(newRequestId), true, () => TryRebindRetainedCacheHere(retainedKey, newRequestId));
+
+        private bool TryRebindRetainedCacheHere(string retainedKey, string newRequestId)
         {
             if (_retainedSlots == null || string.IsNullOrEmpty(retainedKey) || string.IsNullOrEmpty(newRequestId)) return false;
             if (!_retainedSlots.TryGetValue(retainedKey, out Slot slot) || slot.K == null) return false;
@@ -1249,6 +1259,21 @@ namespace TensorSharp.Models
             => DiscardRetainedCaches(new[] { requestId }, Runtime.Scheduling.PrefixCache.ReleaseReason.Evicted);
 
         public void DiscardRetainedCaches(ReadOnlySpan<string> payloadKeys, Runtime.Scheduling.PrefixCache.ReleaseReason reason)
+        {
+            if (!SlotApiAcrossNodes)
+            {
+                DiscardRetainedCachesHere(payloadKeys, reason);
+                return;
+            }
+            string[] keys = payloadKeys.ToArray();
+            MirrorSlotOp(SlotOpDiscard, w =>
+            {
+                w.Int((int)reason).Int(keys.Length);
+                foreach (string key in keys) w.Str(key);
+            }, true, () => { DiscardRetainedCachesHere(keys, reason); return true; });
+        }
+
+        private void DiscardRetainedCachesHere(ReadOnlySpan<string> payloadKeys, Runtime.Scheduling.PrefixCache.ReleaseReason reason)
         {
             if (_retainedSlots == null) return;
             bool dispose = reason is Runtime.Scheduling.PrefixCache.ReleaseReason.Invalidated
@@ -1337,6 +1362,11 @@ namespace TensorSharp.Models
         /// </remarks>
         private bool TryForwardSlots(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
             float[][] features = null, SlotRowIO rowIO = null)
+            => MirrorSlotOp(SlotOpForward, w => WriteSlotStep(w, requestIds, chunks, starts, rowIO?.Logits ?? true, features), false,
+                () => TryForwardSlotsHere(requestIds, chunks, starts, outLogits, features, rowIO));
+
+        private bool TryForwardSlotsHere(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
+            float[][] features, SlotRowIO rowIO)
         {
             NoteEngineThread();
             ForgetDeferredGraphs();
@@ -1364,7 +1394,8 @@ namespace TensorSharp.Models
             if (_maxSequenceStepRows != int.MaxValue && chunks.Any(c => c != null && c.Length > _maxSequenceStepRows))
                 return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO);
             try { return TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO); }
-            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            // (Not on nodes: one node's retry would run steps its peers do not.)
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && !SlotApiAcrossNodes)
             {
                 FreeGraphMemory();
                 try { return TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO); }
@@ -1426,7 +1457,7 @@ namespace TensorSharp.Models
         {
             // Drafter features come back round by round, into each sequence's buffer at its rows.
             bool wantsFeatures = features != null && Array.Exists(features, f => f != null);
-            int featureWidth = wantsFeatures ? SpecFeatureSize : 0;
+            int featureWidth = wantsFeatures ? StepFeatureSize : 0;
             int step = stepRows > 0 ? stepRows : _maxSequenceStepRows, n = requestIds.Count, rounds = 0;
             var widths = new int[n];
             var pieces = new int[n];
@@ -1689,7 +1720,8 @@ namespace TensorSharp.Models
                     ? PreparePackedPromptEmbedding(flatTokens) : null;
                 if (packed == null)
                 {
-                    embedded = EmbedStep(flatTokens);
+                    // (A node of a multi-node pipeline that does not embed takes its stages' input from the previous node.)
+                    embedded = EmbedForNode(flatTokens);
                     InjectRows(embedded, rowIO, lastRows);
                 }
                 // A lone speculating request's prompt chunk hands the draft layer its rows, and every speculating request's
@@ -1731,6 +1763,8 @@ namespace TensorSharp.Models
             {
                 embedded?.Dispose();
             }
+            if (SlotApiAcrossNodes)
+                throw new InvalidOperationException($"{Config.Architecture}: a node of a multi-node placement ran no graph step for its slots.");
             foreach (Slot slot in slots) SyncToHost(slot);
             ClearGraphCache();
             if (features != null) Array.Clear(features);   // the per-op layers capture no drafter features

@@ -84,6 +84,9 @@ namespace TensorSharp.Models
         /// must hold it: no whole-layer stage starts after it), until the drafter attaches; -1 without one.</summary>
         private int _pendingDraftFirstLayer = -1;
 
+        /// <summary>The target layers of a family-block drafter named for this load (null: none), until the drafter attaches.</summary>
+        private int[] _pendingDraftTargets;
+
         /// <summary>
         /// Before the placement (a drafter attaches after it, on the head's stage): what a drafter named for this load needs
         /// there - its bytes (<see cref="_pendingDraftBytes"/>, which the whole-layer balance and the expert plans count on that
@@ -101,10 +104,12 @@ namespace TensorSharp.Models
                 using var draft = new GgufFile(draftModelPath);
                 int[] targets = DFlashConfig.FromFamilyDrafter(draft, _gguf, shape).TargetLayerIds;
                 if (targets.Length > 0) _pendingDraftFirstLayer = Math.Min(targets.Min(), Config.NumLayers - 1);
+                _pendingDraftTargets = targets.Length > 0 ? (int[])targets.Clone() : null;
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 _pendingDraftFirstLayer = -1;
+                _pendingDraftTargets = null;
             }
         }
 
@@ -112,6 +117,7 @@ namespace TensorSharp.Models
         {
             _pendingDraftBytes = 0;
             _pendingDraftFirstLayer = -1;
+            _pendingDraftTargets = null;
         }
 
         /// <summary>The layer index of draft stage <paramref name="stage"/>: the stages follow the stack.</summary>
@@ -168,11 +174,16 @@ namespace TensorSharp.Models
         {
             if (GraphUnsupportedReason() is { } reason) return $"no whole-forward graphs: {reason}";
             if (_mesh.TensorParallel > 1 && !_rankGraphs) return "tensor parallelism off per-rank graphs";
-            if (IsMultiNodePipeline) return "a multi-node pipeline";
-            if (!_mesh.IsSingleDevice)
+            // A multi-node pipeline as graphs: the drafter on the head's node (the driver), every target on its last stage.
+            if (IsMultiNodePipeline && !RunsNodeGraphs) return "a multi-node pipeline off whole-forward graphs";
+            if (!_mesh.IsSingleDevice || IsMultiNodePipeline)
                 foreach (int target in cfg.TargetLayerIds)
-                    if (StageOfLayer(Math.Min(target, Config.NumLayers - 1)) != _mesh.Stages - 1)
-                        return $"target layer {target} is on stage {StageOfLayer(target)}, not the head's stage {_mesh.Stages - 1}";
+                {
+                    int stage = PipelineStageOf(Math.Min(target, Config.NumLayers - 1));
+                    if (stage != _mesh.Stages - 1)
+                        return stage < 0 ? $"target layer {target} is on another node, not the head's"
+                            : $"target layer {target} is on stage {stage}, not the head's stage {_mesh.Stages - 1}";
+                }
             return null;
         }
 

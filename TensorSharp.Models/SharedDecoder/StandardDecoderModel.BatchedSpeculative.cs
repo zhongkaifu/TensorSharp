@@ -182,14 +182,27 @@ namespace TensorSharp.Models
         private protected bool TryVerifySlots(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens,
             float[] logitsOut, float[] featuresOut, out float[] held, int[] idsOut = null, int capacity = 0)
         {
+            // Over the nodes of a multi-node pipeline: every node verifies the windows on its slots (SlotOpVerify), the driver's
+            // last stage returning the rows' logits and its drafter's features.
+            float[] rows = null;
+            bool ran = MirrorSlotOp(SlotOpVerify, w => WriteSlotVerify(w, requestIds, positions, window, tokens), false,
+                () => TryVerifySlotsHere(requestIds, positions, window, tokens, logitsOut, featuresOut, out rows, idsOut, capacity));
+            held = rows;
+            return ran;
+        }
+
+        private bool TryVerifySlotsHere(IReadOnlyList<string> requestIds, int[] positions, int window, int[] tokens,
+            float[] logitsOut, float[] featuresOut, out float[] held, int[] idsOut = null, int capacity = 0)
+        {
             try
             {
                 if (!TryVerifySlotsOnce(requestIds, positions, window, tokens, logitsOut, featuresOut, out held, idsOut, capacity)) return false;
                 ReplenishSpareSlot();
                 return true;
             }
-            catch (Exception ex) when (ex is VerifySnapshotReservationException
-                || (ex is InvalidOperationException && IsGraphAllocationFailure(ex)))
+            // (Not on nodes: one node's retry would run steps its peers do not.)
+            catch (Exception ex) when ((ex is VerifySnapshotReservationException
+                || (ex is InvalidOperationException && IsGraphAllocationFailure(ex))) && !SlotApiAcrossNodes)
             {
                 FreeGraphMemory();
                 // The failed plan ran no rows. Release the advisory buffers before retrying the same width.
@@ -275,7 +288,8 @@ namespace TensorSharp.Models
             };
             // The follow's program returns no features (the rings take them); where it does not run, the step captures them.
             GraphRequest following = ringFollow == null ? null : request with { CaptureLayers = Array.Empty<int>() };
-            Tensor hidden = EmbedStep(flat);
+            // (A node of a multi-node pipeline that does not embed takes its stages' input from the previous node.)
+            Tensor hidden = EmbedForNode(flat);
             GraphResult result = null;
             _forwardSw.Start();
             try
@@ -333,15 +347,16 @@ namespace TensorSharp.Models
         private bool TryRunCapturingGraph(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
             float[][] outLogits, float[][] features, PackedPromptEmbedding packed = null)
         {
-            bool dflash = HasBlockFeatures;
-            int feat0 = SpecFeatureSize;
+            // (A worker node captures the driver's layers alike, StepFeatureLayers: every node then plans the same rows.)
+            bool dflash = StepBlockFeatures;
+            int feat0 = StepFeatureSize;
             int[] taps = CaptureLayersForTests;
             // One sequence: the graph returns only the rows its drafter needs (features[0] holds that many).
             int tail = taps == null && slots.Length == 1 && dflash && features?[0] != null ? (int)Math.Min(counts[0], features[0].LongLength / feat0) : 0;
             var request = new GraphRequest
             {
                 LastRowLogits = true,
-                CaptureLayers = taps ?? (dflash ? BlockFeatureLayers : Array.Empty<int>()),
+                CaptureLayers = taps ?? (dflash ? StepFeatureLayers : Array.Empty<int>()),
                 CaptureFinal = taps == null && !dflash,
                 CaptureTail = tail,
                 // A unified step: prompt chunks and decode tokens, as the plain unified step marks them.
@@ -350,6 +365,7 @@ namespace TensorSharp.Models
             };
             if (!TryRunGraphStep(hidden, slots, first, counts, (int[])starts.Clone(), request, out GraphResult result))
                 return false;
+            if (_mirroredFeatureLayers != null) return true;   // a worker node: the logits and features are the driver's
             int n = slots.Length, vocab = Config.VocabSize, hiddenSize = Config.HiddenSize, feat = SpecFeatureSize;
             if (taps != null) LayerCapturesForTests = result.Captures;
             for (int s = 0; s < n; s++)
@@ -400,6 +416,13 @@ namespace TensorSharp.Models
         /// <summary>Each sequence keeps <c>kept[i]</c> rows of its window: its slot's length, and on a hybrid stack the
         /// recurrent state after those rows.</summary>
         public void CommitBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int[] kept)
+            => MirrorSlotOp(SlotOpCommitVerify, w =>
+            {
+                w.Int(requestIds.Count);
+                for (int i = 0; i < requestIds.Count; i++) w.Int(positions[i]).Int(kept[i]).Str(requestIds[i]);
+            }, false, () => { CommitBatchedSpecVerifyHere(requestIds, positions, kept); return true; });
+
+        private void CommitBatchedSpecVerifyHere(IReadOnlyList<string> requestIds, int[] positions, int[] kept)
         {
             RestorePrimaryCache();
             try

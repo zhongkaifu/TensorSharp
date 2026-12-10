@@ -60,7 +60,8 @@ namespace TensorSharp.Models
 
         public bool SupportsPrefixCheckpoints => SupportsPerSequenceFusedForward && RecurrentStatesCopy;
 
-        public bool SupportsRetainedCacheSerialization => SupportsPrefixCheckpoints;
+        /// <summary>(Not on nodes of a multi-node placement: a checkpoint file is one node's layers.)</summary>
+        public bool SupportsRetainedCacheSerialization => SupportsPrefixCheckpoints && !SlotApiAcrossNodes;
 
         /// <summary>The namespace a checkpoint belongs to: the cache identity and the backend kind
         /// (GGML backends keep recurrent state in device tensors, the others in managed arrays).</summary>
@@ -97,6 +98,10 @@ namespace TensorSharp.Models
             => TryCloneRetainedCache(retainedKey, newRequestId, 0);
 
         public bool TryCloneRetainedCache(string retainedKey, string newRequestId, int requiredContextTokens)
+            => MirrorSlotOp(SlotOpClone, w => w.Int(requiredContextTokens).Str(retainedKey).Str(newRequestId), true,
+                () => TryCloneRetainedCacheHere(retainedKey, newRequestId, requiredContextTokens));
+
+        private bool TryCloneRetainedCacheHere(string retainedKey, string newRequestId, int requiredContextTokens)
         {
             if (_retainedSlots == null || string.IsNullOrEmpty(retainedKey) || string.IsNullOrEmpty(newRequestId)) return false;
             if (!_retainedSlots.TryGetValue(retainedKey, out Slot source) || source.K == null) return false;

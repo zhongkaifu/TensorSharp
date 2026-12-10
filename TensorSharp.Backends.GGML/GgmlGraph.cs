@@ -266,8 +266,49 @@ namespace TensorSharp.GGML
         /// ranks between segments (the context's device collective; exactly in F32 when <paramref name="exactF32"/>).
         /// False (with the native error) when any rank failed.
         /// </summary>
-        public static unsafe bool RunRanked(GgmlGraph[] graphs, int[][] inputs, IntPtr[][] data, long[][] bytes, bool exactF32)
+        public static bool RunRanked(GgmlGraph[] graphs, int[][] inputs, IntPtr[][] data, long[][] bytes, bool exactF32)
+            => RunRanked(graphs, inputs, data, bytes, exactF32, null, out _);
+
+        /// <summary>The state of one distributed ranked run's cross-node reducer, reached from the native callback.</summary>
+        private sealed class CrossNode
         {
+            public Action<float[], int> Reduce;
+            public float[] Scratch = Array.Empty<float>();
+            public Exception Failure;
+        }
+
+        /// <summary>The native callback of <see cref="CrossNode"/>: the node's partial through the reducer, in place; 0 on failure
+        /// (no exception crosses the ABI).</summary>
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe int ReduceAcrossNodes(IntPtr user, float* values, int count)
+        {
+            var state = (CrossNode)GCHandle.FromIntPtr(user).Target!;
+            try
+            {
+                if (count < 0) return 0;
+                if (state.Scratch.Length < count) state.Scratch = new float[count];
+                new ReadOnlySpan<float>(values, count).CopyTo(state.Scratch);
+                state.Reduce(state.Scratch, count);
+                state.Scratch.AsSpan(0, count).CopyTo(new Span<float>(values, count));
+                return 1;
+            }
+            catch (Exception e)
+            {
+                state.Failure ??= e;
+                return 0;
+            }
+        }
+
+        /// <summary>
+        /// <see cref="RunRanked(GgmlGraph[], int[][], IntPtr[][], long[][], bool)"/> of one node of a multi-node group
+        /// (<paramref name="crossNode"/> non-null): each all-reduce partial, summed over this node's ranks, is summed over the nodes
+        /// by <paramref name="crossNode"/> before the ranks read it (TSGgml_GraphRunRankedDistributed). <paramref name="failure"/>:
+        /// what the reducer threw, where it did.
+        /// </summary>
+        public static unsafe bool RunRanked(GgmlGraph[] graphs, int[][] inputs, IntPtr[][] data, long[][] bytes, bool exactF32,
+            Action<float[], int> crossNode, out Exception failure)
+        {
+            failure = null;
             ArgumentNullException.ThrowIfNull(graphs);
             int n = graphs.Length;
             if (inputs.Length != n || data.Length != n || bytes.Length != n)
@@ -294,12 +335,25 @@ namespace TensorSharp.GGML
                     pb[r] = pins[3 * r + 2].AddrOfPinnedObject();
                 }
                 int ok;
-                fixed (IntPtr* ph = handles)
-                fixed (IntPtr* ppi = pi)
-                fixed (IntPtr* ppd = pd)
-                fixed (IntPtr* ppb = pb)
-                fixed (int* pc = counts)
-                    ok = GgmlNative.TSGgml_GraphRunRanked(ph, n, ppi, ppd, ppb, pc, exactF32 ? 1 : 0);
+                var state = crossNode == null ? null : new CrossNode { Reduce = crossNode };
+                GCHandle stateHandle = state == null ? default : GCHandle.Alloc(state);
+                try
+                {
+                    fixed (IntPtr* ph = handles)
+                    fixed (IntPtr* ppi = pi)
+                    fixed (IntPtr* ppd = pd)
+                    fixed (IntPtr* ppb = pb)
+                    fixed (int* pc = counts)
+                        ok = state == null
+                            ? GgmlNative.TSGgml_GraphRunRanked(ph, n, ppi, ppd, ppb, pc, exactF32 ? 1 : 0)
+                            : GgmlNative.TSGgml_GraphRunRankedDistributed(ph, n, ppi, ppd, ppb, pc, exactF32 ? 1 : 0,
+                                &ReduceAcrossNodes, GCHandle.ToIntPtr(stateHandle));
+                }
+                finally
+                {
+                    if (stateHandle.IsAllocated) stateHandle.Free();
+                }
+                failure = state?.Failure;
                 foreach (GgmlGraph g in graphs) g.IsBuilt = true;
                 return ok != 0;
             }
@@ -437,6 +491,11 @@ namespace TensorSharp.GGML
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphRunRanked(IntPtr* graphs, int nranks, IntPtr* inputs, IntPtr* data, IntPtr* bytes,
             int* ninputs, int exactF32);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_GraphRunRankedDistributed(IntPtr* graphs, int nranks, IntPtr* inputs, IntPtr* data,
+            IntPtr* bytes, int* ninputs, int exactF32, delegate* unmanaged[Cdecl]<IntPtr, float*, int, int> crossNode, IntPtr user);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

@@ -153,7 +153,9 @@ namespace TensorSharp.Models
             // them, a capture of the last row takes it): the replay keeps at least the window + 8 positions of a call, more than
             // the drafter's window reads before the next anchor. A capture of every row, or of a layer at or before the replay
             // layer, reads rows the replay cuts.
-            bool drafterAfterReplay = DFlashSettings is { } drafter && Array.TrueForAll(drafter.TargetLayerIds, t => t > replay.Layer);
+            // (A node of a multi-node pipeline without the drafter takes its targets as the nodes agreed them: every node plans alike.)
+            bool drafterAfterReplay = (DFlashSettings?.TargetLayerIds ?? _nodeDraftTargets) is { } targets
+                && Array.TrueForAll(targets, t => t > replay.Layer);
             if (request.AllRowLogits || request.CaptureFinal || request.FollowDraft != DraftFollow.None
                 || (request.FollowDFlash != null && !drafterAfterReplay) || media || request.PositionTable != null
                 || Array.Exists(request.CaptureLayers, c => c >= replay.Layer && !(drafterAfterReplay && c > replay.Layer && request.CaptureTail == 1)))

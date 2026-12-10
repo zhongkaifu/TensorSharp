@@ -1,0 +1,227 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.IO;
+using TensorSharp;
+using TensorSharp.Models;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// Multi-node placements with every node in its own process over 127.0.0.1 (<see cref="MultiNodeHarness"/>: the driver, node 0,
+/// in the test process; the other nodes <c>dotnet InferenceWeb.Tests.dll multinode-worker</c>), as nodes run: each its own native
+/// state, the stage hand-offs and the control ops over TCP. On ggml-cpu (the GGML executor's graphs and its native state, which two
+/// nodes cannot share in one process) and on the managed backend, the driver answers as one device of the same backend bit for
+/// bit (DeepSeek V4.1's synthetic fixture).
+/// </summary>
+[Collection(DeepSeekRuntimeTensorParallelTests.Serial)]
+public sealed class MultiNodeProcessTests(ITestOutputHelper output) : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-mn-proc-" + Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    private DeepSeekGoldens.Result OneDevice(DeepSeekGoldens.CaseSpec spec, MultiNodeHarness.Spec nodes, int[] forced)
+    {
+        using IDisposable flow = MultiNodeHarness.Settings(nodes);
+        try
+        {
+            using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(nodes.Model, nodes.Backend);
+            return forced != null ? DeepSeek4RuntimeGoldensTests.TeacherForcedGreedy(model, forced) : spec.Script(model);
+        }
+        finally { Reset(); }
+    }
+
+    private static void Reset()
+    {
+        DeepSeek41RuntimeModel.YocoKeepForTests.Value = null;
+        DeepSeek41RuntimeModel.EngramOnHostForTests.Value = null;
+        StandardDecoderModel.ExactFloatProductsForTests.Value = false;
+    }
+
+    private void Compare(string caseName, MultiNodeHarness.Spec nodes)
+    {
+        DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
+        DeepSeekGoldens.Result one = OneDevice(spec, nodes, null);
+        int[] forced = caseName.EndsWith("/greedy", StringComparison.Ordinal) ? one.Tokens : null;
+        DeepSeekGoldens.Result placed;
+        string log;
+        try
+        {
+            placed = MultiNodeHarness.RunWithWorkerProcesses(nodes, _dir,
+                driver => forced != null ? DeepSeek4RuntimeGoldensTests.TeacherForcedGreedy(driver, forced) : spec.Script(driver), out log);
+        }
+        finally { Reset(); }
+        output.WriteLine(log);
+        string label = $"{caseName}{(nodes.Yoco ? "@yoco" : "")} on {nodes.Backend}, {nodes.Mode} over {nodes.Peers.Length} processes " +
+            $"(stages [{string.Join(",", nodes.Stages)}] x tp [{string.Join(",", nodes.Tp)}])";
+        Assert.Equal(one.Outputs.Count, placed.Outputs.Count);
+        for (int i = 0; i < one.Outputs.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(one.Outputs[i]) == MuseGlimmerGoldens.Sha(placed.Outputs[i]),
+                $"{label} output {i}: relL2 {MuseGlimmerGoldens.Distance(one.Outputs[i], placed.Outputs[i]).RelL2:E3} from one device");
+        output.WriteLine($"{label}: {one.Outputs.Count} outputs bit-equal to one device");
+    }
+
+    private MultiNodeHarness.Spec LayerSplit(string caseName, BackendType backend, bool yoco, int nodes = 2)
+    {
+        DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
+        Directory.CreateDirectory(_dir);
+        string path = DeepSeekGoldens.WriteFixture(spec.Fixture, _dir);
+        var ones = new int[nodes];
+        Array.Fill(ones, 1);
+        return new MultiNodeHarness.Spec(path, backend, "ls", ones, (int[])ones.Clone(), MultiNodeHarness.LoopbackPeers(nodes),
+            DeepSeekGoldens.CaseKvDtype, yoco);
+    }
+
+    /// <summary>A multi-node layer split of single-stage nodes, each node its own process, on ggml-cpu: the GGML executor's stage
+    /// graphs with the stream, carry and stage extra crossing the processes.</summary>
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData("v41-f32/decode", false)]
+    [InlineData("v41/decode", false)]
+    [InlineData("v41/greedy", false)]
+    [InlineData("v41/decode", true)]
+    public void LayerSplitProcessesMatchOneDeviceOnGgmlCpu(string caseName, bool yoco)
+        => Compare(caseName, LayerSplit(caseName, BackendType.GgmlCpu, yoco));
+
+    /// <summary>
+    /// Multi-node tensor parallelism on the GGML executor (two processes of two ggml-cpu loopback ranks each, four global ranks
+    /// over a 4-group fixture): every boundary's partial, summed over the node's ranks, goes through the cross-node sum
+    /// (TSGgml_GraphRunRankedDistributed); DeepSeek's gathered layout makes every exchange one value and zeros, so the nodes
+    /// answer as four loopback ranks in one process bit for bit.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TensorParallelProcessesMatchLoopbackRanksOnGgmlCpu(bool yoco)
+    {
+        const string caseName = "v41/decode";
+        DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);
+        Directory.CreateDirectory(_dir);
+        string path = Dsv41PrefillSplitFixture.Write(_dir, DeepSeekGoldens.V41OutputGain, quantized: true, outputGroups: 4);
+        var nodes = new MultiNodeHarness.Spec(path, BackendType.GgmlCpu, "tp", new[] { 1, 1 }, new[] { 2, 2 },
+            MultiNodeHarness.LoopbackPeers(2), DeepSeekGoldens.CaseKvDtype, Yoco: yoco);
+        DeepSeekGoldens.Result local;
+        using (MultiNodeHarness.Settings(nodes))
+        {
+            try
+            {
+                using var group = new TensorSharp.GGML.GgmlTensorParallelGroup(
+                    TensorSharp.GGML.GgmlContext.CreateLoopback(TensorSharp.GGML.GgmlBackendType.Cpu, 4));
+                using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.GgmlCpu, 4, group);
+                Assert.True(((StandardDecoderModel)model).RunsRankGraphs, "the loopback ranks do not run per-rank graphs");
+                local = spec.Script(model);
+            }
+            finally { Reset(); }
+        }
+        DeepSeekGoldens.Result placed;
+        string log;
+        try
+        {
+            placed = MultiNodeHarness.RunWithWorkerProcesses(nodes, _dir, driver =>
+            {
+                Assert.True(((StandardDecoderModel)driver).RunsRankGraphs, "the driver's ranks do not run per-rank graphs");
+                return spec.Script(driver);
+            }, out log);
+        }
+        finally { Reset(); }
+        output.WriteLine(log);
+        Assert.Equal(local.Outputs.Count, placed.Outputs.Count);
+        for (int i = 0; i < local.Outputs.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(local.Outputs[i]) == MuseGlimmerGoldens.Sha(placed.Outputs[i]),
+                $"{caseName}{(yoco ? "@yoco" : "")} output {i}: relL2 {MuseGlimmerGoldens.Distance(local.Outputs[i], placed.Outputs[i]).RelL2:E3} from 4 loopback ranks");
+        output.WriteLine($"{caseName}{(yoco ? "@yoco" : "")} on ggml_cpu, 2 processes x 2 loopback ranks: {local.Outputs.Count} outputs bit-equal to 4 loopback ranks in one process");
+    }
+
+    /// <summary>
+    /// Serving over two ggml-cpu processes (the engine on the driver, the slot API mirrored to the worker process): three
+    /// conversations at once, then their follow-up turns from the prefix cache, token for token one device's engine, with the
+    /// same reuse.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void ServingOverProcessesMatchesOneDeviceOnGgmlCpu()
+    {
+        MultiNodeHarness.Spec nodes = LayerSplit("v41/decode", BackendType.GgmlCpu, yoco: false);
+        MultiNodeGraphPipelineTests.Served one, placed;
+        using (MultiNodeHarness.Settings(nodes))
+        {
+            try
+            {
+                using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(nodes.Model, nodes.Backend);
+                one = MultiNodeGraphPipelineTests.ServeConversations(model);
+            }
+            finally { Reset(); }
+        }
+        string log;
+        try { placed = MultiNodeHarness.RunWithWorkerProcesses(nodes, _dir, MultiNodeGraphPipelineTests.ServeConversations, out log); }
+        finally { Reset(); }
+        output.WriteLine(log);
+        MultiNodeGraphPipelineTests.AssertSameService(output, "v41 serving over 2 ggml-cpu processes", one, placed, reuses: true);
+    }
+
+    /// <summary>The worker processes of the factories below (a driver's dispose ends them; a failed run kills them).</summary>
+    private readonly List<System.Diagnostics.Process> _workers = new();
+    private readonly System.Text.StringBuilder _workerLog = new();
+
+    /// <summary>
+    /// DSpark over two ggml-cpu processes (the drafter on the driver, which runs the last stage): the CLI's speculative greedy
+    /// (the block drafter) and the served batched verify (alone and three requests at once) equal plain greedy, by ggml-cpu's
+    /// V4.1 near-tie allowance as on one process (DeepSeekRuntimeDsparkTests.LosslessTie).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public async Task DsparkOverProcessesIsPlainGreedyOnGgmlCpu()
+    {
+        const string fixture = "v41-dflash";
+        Directory.CreateDirectory(_dir);
+        string path = DeepSeekGoldens.WriteFixture(fixture, Path.Combine(_dir, fixture));
+        string draft = DeepSeekGoldens.WriteDrafter(Path.Combine(_dir, DeepSeekGoldens.DflashDrafter), DeepSeekGoldens.DflashDrafter);
+        var nodes = new MultiNodeHarness.Spec(path, BackendType.GgmlCpu, "ls", new[] { 1, 1 }, new[] { 1, 1 }, MultiNodeHarness.LoopbackPeers(2),
+            DeepSeekGoldens.CaseKvDtype, Yoco: false, Draft: draft);
+        ModelBase Start() => MultiNodeHarness.StartProcessNodes(nodes with { Peers = MultiNodeHarness.LoopbackPeers(2) }, _dir, _workers, _workerLog);
+        const double tie = 5e-2;
+        string label = $"{fixture}+{DeepSeekGoldens.DflashDrafter} over 2 ggml-cpu processes";
+        try
+        {
+            using (MultiNodeHarness.Settings(nodes))
+            {
+                SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(Start, label, maxNew: 24, tieTolerance: tie,
+                    reference: () => DeepSeek41Architecture.CreateRuntimeModel(path, BackendType.GgmlCpu),
+                    prompt: MultiNodeGraphPipelineTests.DsparkPrompts[0]);
+                MultiNodeHarness.EndWorkerProcesses(_workers);
+                var options = new TensorSharp.Runtime.Speculative.SpeculationOptions
+                {
+                    Enabled = true, SpeculatorName = TensorSharp.Runtime.Speculative.SpeculatorRegistry.Block, MaxDraftTokens = 3, MinDraftProb = 0,
+                };
+                await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(Start, options, label, prompts: MultiNodeGraphPipelineTests.DsparkPrompts,
+                    nearTie: tie);
+                MultiNodeHarness.EndWorkerProcesses(_workers);
+            }
+        }
+        catch
+        {
+            lock (_workerLog) output.WriteLine(_workerLog.ToString());
+            throw;
+        }
+        finally
+        {
+            Reset();
+            MultiNodeHarness.KillWorkerProcesses(_workers);
+        }
+        output.WriteLine($"{label}: speculative greedy (the CLI's and the served batched verify) equals plain greedy");
+    }
+
+    /// <summary>The same on the managed backend, each node its own process.</summary>
+    [Theory]
+    [InlineData("v41/decode", true)]
+    [InlineData("v41/greedy", false)]
+    public void LayerSplitProcessesMatchOneDeviceOnTheManagedBackend(string caseName, bool yoco)
+        => Compare(caseName, LayerSplit(caseName, BackendType.Cpu, yoco));
+}

@@ -402,6 +402,22 @@ namespace TensorSharp.Graph
         /// in rank order, compiled for consecutive devices. <paramref name="exactSums"/>: sum the partials in F32 whatever the
         /// transport would round (a fast transport may carry large sums in BF16).</summary>
         bool RunRanked(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, out string error);
+
+        /// <summary>
+        /// <see cref="RunRanked(IGraphPlan[], GraphRunInputs[], bool, out string)"/> for one node of a multi-node tensor-parallel
+        /// group: each boundary's partial, once this node's ranks are summed (a gathered exchange's other nodes' shares zeros), is
+        /// summed over the nodes by <paramref name="crossNode"/> (in place, count floats) before every local rank takes it. An
+        /// executor that cannot reduce across nodes refuses (the default).
+        /// </summary>
+        bool RunRanked(IGraphPlan[] plans, GraphRunInputs[] inputs, bool exactSums, Action<float[], int> crossNode, out string error)
+        {
+            if (crossNode == null) return RunRanked(plans, inputs, exactSums, out error);
+            error = $"{GetType().Name} reduces no ranks across nodes";
+            return false;
+        }
+
+        /// <summary>Whether this executor reduces its ranks across nodes (the reducer overload of RunRanked).</summary>
+        bool RunsRanksAcrossNodes => false;
     }
 
     /// <summary>A plan that can leave a whole-layer stage's rows on its device for the next stage (<see cref="DeviceOutputs"/>,

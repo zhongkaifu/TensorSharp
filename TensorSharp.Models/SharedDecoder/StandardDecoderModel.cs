@@ -392,8 +392,13 @@ namespace TensorSharp.Models
         /// <summary>The layer a cache entry belongs to, including the extra key caches.</summary>
         private int CacheLayer(int entry) => entry < TotalLayers ? entry : _extraCaches[entry - TotalLayers].Layer;
 
-        /// <summary>The stage an entry of a slot's caches lives on.</summary>
-        private int CacheStage(int entry) => StageOfLayer(CacheLayer(entry));
+        /// <summary>The stage an entry of a slot's caches lives on; -1 for a layer another node of a multi-node pipeline holds
+        /// (this process keeps no tensor of it, and the loops over a stage's entries skip it).</summary>
+        private int CacheStage(int entry)
+        {
+            int layer = CacheLayer(entry);
+            return layer < Config.NumLayers && !OwnsLayer(layer) ? -1 : StageOfLayer(layer);
+        }
 
         /// <summary>The rows extra cache entry <paramref name="entry"/> holds at <paramref name="capacity"/> cells (its rows'
         /// alignment kept).</summary>
@@ -1198,14 +1203,14 @@ namespace TensorSharp.Models
                     return ForwardCore(new[] { tokens[^1] });
                 }
                 // Long prompts run in chunks so the per-layer score tensor stays bounded
-                // (~heads x chunk x context). Media carry positions within one forward, and a
-                // multi-node pipeline follows the serialized protocol, so neither is chunked.
-                if (tokens == null || tokens.Length <= PromptChunkTokens || HasPendingMedia || LayerSplitGroup?.NodeCount > 1)
+                // (~heads x chunk x context). Media carry positions within one forward, so they are not chunked, and a
+                // multi-node pipeline's per-op stage protocol is not chunked (its graph steps are, as one process's).
+                if (tokens == null || tokens.Length <= PromptChunkTokens || HasPendingMedia || (IsMultiNodePipeline && !RunsNodeGraphs))
                     return ForwardCore(tokens);
                 int last = tokens.Length - 1;
                 // The chunks' steps overlap on the device across chunk boundaries too (InRingSteps' scopes nest in this one).
                 IDisposable overlap = null;
-                if (OverlapPromptSteps && !_followPlainPrompt && GraphExecutor != null && _mesh.Stages == 1 && !_rankGraphs)
+                if (OverlapPromptSteps && !_followPlainPrompt && GraphExecutor != null && _mesh.Stages == 1 && !_rankGraphs && !IsMultiNodePipeline)
                 {
                     EnsureCacheCapacity(checked(_cacheSeqLen + tokens.Length));
                     overlap = GraphExecutor.OverlapSteps();
@@ -1235,7 +1240,8 @@ namespace TensorSharp.Models
         {
             ArgumentNullException.ThrowIfNull(tokens);
             if (tokens.Length == 0) throw new ArgumentException("A forward needs at least one token.", nameof(tokens));
-            if (LayerSplitGroup?.NodeCount > 1)
+            // A multi-node pipeline runs the per-op stage protocol where its stages do not run as graphs (NodePipeline).
+            if (IsMultiNodePipeline && !RunsNodeGraphs)
                 return tokens.Length > _maxSequenceStepRows
                     ? InRingSteps(tokens, true, (piece, _) => ForwardDistributedPipeline(piece))
                     : ForwardDistributedPipeline(tokens);
@@ -1271,7 +1277,8 @@ namespace TensorSharp.Models
                 bool prompt = ForwardIsPrompt || _promptScope;
                 PackedPromptEmbedding packed = prompt && !media && positions.Table == null
                     ? PreparePackedPromptEmbedding(tokens) : null;
-                Tensor hidden = packed == null ? EmbedStep(tokens) : null;
+                // (A node of a multi-node pipeline that does not embed takes its stages' input from the previous node.)
+                Tensor hidden = packed == null ? EmbedForNode(tokens) : null;
                 _embTicks += Stopwatch.GetTimestamp() - t0;
                 if (hidden != null) InjectMedia(hidden, start);
                 // A speculating request's prompt chunk hands the draft layer, or the DFlash drafter's ring, its rows
@@ -1302,6 +1309,8 @@ namespace TensorSharp.Models
                     NoteDFlashFollowed(dflash, new[] { start }, new[] { seqLen });
                     return graphLogits?[0];
                 }
+                if (IsMultiNodePipeline)
+                    throw new InvalidOperationException($"{Config.Architecture}: a node of a multi-node pipeline ran no graph step.");
                 SyncActiveToHost();
                 ClearGraphCache();
 

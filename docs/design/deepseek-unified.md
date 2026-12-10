@@ -1178,6 +1178,90 @@ took the packed tile (4.2e-3; `RowShareOf`), and a per-head attention product's 
 full tiles use (4.2e-7; edge tiles). Both fixed; v41-f32 `--tp 4` is bit for bit on x86. The managed goldens on x86 keep their
 verdicts (622 / 626; the one failure, the legacy's v41/greedy, is S0's known x86 case with identical numbers before the change).
 
+### 7.10 S8b status: multi-node on the unified runtime (D12)
+
+**Multi-node layer split as graphs** (`StandardDecoderModel.NodePipeline.cs`, hooks in `TryRunStagedGraphStep`): every node
+runs the driver's forward calls (ModelBase mirrors forward / prompt forward / refill / reset / truncate; the prompt flag now
+reaches the workers, `TpControlForwardPrompt`), so a node takes the one-process code path: the same prompt chunks, row replay
+calls and step shapes. A node runs its own local stages as graphs; a node boundary carries what a local stage boundary
+carries, as a header (rows, stream width, carry width, extra floats) and one body: the residual stream (V4.1: hc x hidden),
+the family's stage carry (V4.1: the delayed gate, a crossing index group's queries and weights) and its stage extra (V4.1:
+the KV sources' newly written rows for the later stages' mirrors). A row replay (YOCO) cuts on the node that holds the replay
+layer; later nodes run the kept rows. Only the first stage's node embeds; the head's node returns the logits, to node 0 when
+another node runs the head. A family compares stages over the pipeline with `PipelineStageOf` (another node's layer: before
+or after every local stage) and `SplitsWholeLayers` (V4.1's `Staged`/`StageOf` take them). Media: the driver's span reaches
+every node (place and length: prompt chunks, replay calls, V4.1's visual router bias and Engram mask), the embedding node its
+rows; every node loads the companion's router biases for its own layers. Graph-only families (`RequiresGraphs`: DeepSeek
+V4.1, gpt-oss, Qwen3.8 Flash Next; Gemma 4 and the others are not multi-node tested) run so; a family with per-op layers keeps the per-op stage protocol. A node
+whose stages are tensor-parallel groups runs them as per-rank graphs (the multi-node hybrid). Generic: no family code beyond
+the stage carry / extra hooks the local layer split already had.
+
+**Multi-node tensor parallelism on the managed executor** (`RankGraphsServe` -> `DistributedRanksServe`): a distributed group's
+local ranks run their shards of the global degree (S8's `ShardRank`, 818dd29e) as per-rank graphs; each stage collective is
+the group's hierarchical all-reduce (the node's ranks, then the nodes in node order). DeepSeek's gathered layout makes every
+exchange one value and zeros, so the sum is exact (Engram's row shares over the global ranks too). The nodes vote on the
+model and settings first. Refused at load, named: a graph-only family with one rank a node, and an executor that reduces no
+ranks across nodes (direct CUDA's tensor executor keeps per-op across nodes).
+
+**Multi-node tensor parallelism on GGML** (scope 3, ab376d55; TensorSharp-owned native, ggml unchanged):
+`TSGgml_GraphRunRankedDistributed` is `TSGgml_GraphRunRanked` with a cross-node callback that `tp_execute_plans` calls after
+each exchange's local rank-order sum and before any rank reads it (S8's mechanics hook: the node's sum leaves, the nodes' sum
+in node order comes back, every local rank reads it). `GgmlGraph.RunRanked` passes the distributed group's
+`CrossNodeAllReduce` as an `[UnmanagedCallersOnly]` callback (a managed failure is carried out and rethrown after the run);
+`IRankedGraphExecutor.RunsRanksAcrossNodes` says which executors take it (GGML yes, the default refuses). DeepSeek's gathered
+exchanges ("one value and zeros") stay exact across nodes; a partial-sum exchange sums (local pair, then nodes), as the
+managed hierarchy does.
+
+**DSpark across the nodes of a layer split** (scope 5, 56b2f859 + ff0b638a): the drafter attaches on node 0, which runs the
+last stage and must hold every target layer. Before the layer plan the nodes vote what any node was given
+(`AgreeOnDrafterTargets`: target layers one count a layer, the drafter's MiB at each node's id), so every node plans the
+drafter's cut rule (no stage after its first target), its bytes on the head's stage, the trunk embedding on the head's node,
+and the row replay with the drafter's targets; a node that does not draft takes the family's own drafter rules
+(`DrafterReadsOnAnotherNode`: V4.1's YOCO-off where a target is at or before the replay layer, the hook S5's file got). The
+CLI's verify (and a speculating prompt) on graph nodes is a model control (`SpecControlGraphVerify`: flags, capture layers,
+tokens) run as `SpecForwardCall`'s graph step on every node; the server's batched verify and its commit are slot ops
+(`SlotOpVerify`, `SlotOpCommitVerify`), and a slot step that returns drafter features carries the capture layers and each
+sequence's rows, so a worker captures alike (`StepFeatureLayers`) and plans the same rows. No DFlash ring retry across nodes.
+Refused by name: a driver that does not run the last stage, a trunk draft layer (its plain-prompt follow is the driver's
+alone), and multi-node tensor parallelism (its verify is not mirrored to the other nodes' ranks; before ff0b638a a drafter on
+the driver let a verify run on the driver's ranks alone, whose cross-node sums then waited forever).
+
+**Serving over the nodes** (`StandardDecoderModel.NodeMirror.cs`): the driver mirrors every slot operation the engine drives
+(slots, slot steps, media forwards, releases, rewinds, the prefix cache's retain / discard / clone / rebind / capture /
+materialize / convert) to the workers before running it; after each operation that adds, drops or moves a slot the nodes vote
+on what they hold (a node whose own memory evicted a slot stops the group). Off across nodes: greedy ids, row IO, idle
+slices, checkpoint files, a node's own retry of a step that found no memory; speculation only across tensor parallelism.
+
+**Validation (Mac; artifacts/s8b in the worktree):** in-process nodes over TCP loopback (managed): V4.1 layer split 2-4
+nodes, two-stage nodes, YOCO, teacher-forced greedy, the hybrid, a vision request, TP 2 nodes x 2 ranks with YOCO and Engram
+row shares, serving (three conversations at once, then their follow-up turns from the prefix cache; layer split exact and
+YOCO, TP): bit for bit one device (serving: token for token, the same reuse); gpt-oss layer split == one device, hybrid ==
+the local hybrid bit for bit, TP within its reordered-sum bound; Qwen3.8 Flash Next nodes == its local stages bit for bit.
+One process a node (`dotnet InferenceWeb.Tests.dll multinode-worker`): ggml-cpu and managed layer splits bit for bit one
+device. The candidate mask across nodes is a skipped placeholder until S5's 4b910c61 reaches feature.
+Scopes 3 and 5 (wip/dsv4-mn 56b2f859..de129b3e): GGML TP over two ggml-cpu processes of two loopback ranks each == four
+loopback ranks in one process bit for bit (9 outputs; exact and YOCO). DSpark over two nodes (managed in-process: V4.1 + the
+DFlash layout exact and YOCO, + the DSpark layout, and the hybrid of two-rank stages; ggml-cpu processes: V4.1 + DFlash): the
+CLI's speculative greedy (block drafter, scripted drafts) and the served batched verify (alone and three requests at once)
+equal plain greedy within the lane's near-tie allowance (managed 0.1, ggml-cpu 5e-2, as on one device). Serving over two
+ggml-cpu processes == one device's engine token for token with the same reuse; it found a worker crash the managed lane could
+not (a slot's device copy asked the mesh for other nodes' layers, f4f43b7f). Not covered: the hybrid and vision on GGML nodes
+(ggml-cpu has one device; the vision request runs on the managed lane only), DSpark across multi-node TP (refused).
+Real-weight multi-node smoke: two processes on one 4-GPU VM over TCP loopback; the VMs cannot reach each other, and the user
+kept that. V4.1 1017 UD-IQ2_XXS on ggml_cuda (VM1, eng/validation/DeepSeek41DistributedProbe --family runtime), node 0 on GPUs
+0-1 and node 1 on GPUs 2-3, each arm against one process on the same four GPUs; all 15 logit vectors of every arm (a 22-token
+prefill, 4 decode steps, the prompt in 5-token chunks, 4 refills, a reset prefill) bit for bit, the same argmax at every step:
+- whole-layer split, 2 nodes x 2 stages vs `--layer-split 4` (tree b3cebb23, and again on the scratch tree below);
+- tensor parallelism, 2 nodes x 2 ranks vs `--tp 4` (scratch tree s8bs: wip/dsv4-mn 049c6cb0 + wip/dsv4-mem dfb45f6c, the
+  merge 3ef07929/0a29a2e8 made, with the descriptor's declaration): host memory a node peak RSS 95.5 / 94.1 GiB (anon 73.9 /
+  73.9, file 43.1 / 43.6) against one process's 184.6 (anon 145.0, file 79.4); the Engram table is one shared file mapping
+  (S9's 5c6d2b61); the container's cgroup peaked at 186.3 GiB in both (page cache included);
+- the hybrid, 2 nodes x (one stage of 2 ranks) vs `--layer-split 2 --tp 2` (same scratch tree, S8's hybrid fix in): node RSS 99.1
+  / 90.2 GiB (anon 75.4 / 71.4) against 185.0 (anon 144.1); node 0, holding no Engram layer, loads no table (5f1b6e00).
+Before S9's mapping, every node copied the 126 GiB table into anonymous memory, and two copies did not fit the VM (TP was
+undeclared until this run). A relayed VM1 + VM2 attempt held one VM's GPU lock while waiting for the other's and was stopped
+(coordinator 12-03).
+
 ## 8. Decisions
 
 Decided by the coordinator on 2026-12-02/03 (binding for every stage): D1-D15 as recommended, with D3's fallback (an
@@ -1301,6 +1385,16 @@ the synthetic `ggml_cuda`, `ggml_vulkan` and `cuda` lanes.
 | S9-11 | A prompt-width offloaded layer whose stacks exceed 512 MiB streams to a discrete device a group of experts at a time (routes compacted, each route's output written to its row, summed in the whole-stack order); every other layout keeps the whole-stack graph | the whole stacks had been leaves of a persistent allocator: ~4.8 GiB more on each hosting stage (legacy 0.45); measured x0.983 / x0.988 prompt at --n-cpu-moe 2 |
 | S9-12 | The layer balance weighs a tensor at what its device holds (`LayerBalanceBytes`): an offloaded stack that streams in groups weighs the group's staging, not its stack | weighed whole, V4.1's 7.3 GB of host experts put a layer on stage 1 of four A40s, whose 1.1 GB left fitted no second DSpark slot (the legacy served four); S8 builds its planner fix on it |
 | S9-13 | Tests: the host's spare memory a test's model sees is not the machine's (set once by the test assembly; a test opts into the pressure path per flow or per model) | on the Mac every reuse test failed with "reused 0" whenever other programs held the memory |
+| S8b-1 | A multi-node pipeline of a graph-only family runs its nodes' stages as graphs; families with per-op layers keep the per-op stage protocol | D12: generic for graph-only families; the per-op families' multi-node verify is per op and validated as it is |
+| S8b-2 | A node boundary carries the local stage boundary's payload (stream, carry, stage extra) as header + one body; the replay cut is planned alike on every node | the local layer split's carry and mirrors were already exact; the nodes take the same steps because they run the same calls |
+| S8b-3 | Multi-node TP: managed executor first (hierarchical sum through `DistributedTensorParallelGroup`); one local rank a node refused for graph-only families; GGML after S8's exchange mechanics | the rank graphs shard by local ranks; a one-rank node would hold every weight whole (a silent replication) |
+| S8b-4 | Serving across nodes mirrors the slot API from the driver; the nodes vote on their slots after structural operations and stop on a difference | memory-driven evictions are per node; a node answering from other rows must not go unnoticed |
+| S8b-5 | (Superseded by S8b-7/8.) Speculation on graph nodes refused by name until a graph verify across nodes existed | the per-op distributed verify cannot run beside graph-only nodes |
+| S8b-6 | Mac multi-node tests: managed nodes in one process (TCP loopback), GGML nodes one process each (the test assembly's own entry point as the worker) | GGML's native state is per process |
+| S8b-7 | DSpark across a multi-node layer split: the drafter on node 0 (the last stage); the nodes vote the drafter's targets and bytes before the layer plan; verifies and speculating prompts run as graphs on every node | the drafter's cut rule, balance bytes and YOCO rule change the plan: a node that weighed them alone split the layers otherwise |
+| S8b-8 | The server's batched verify and its commit are slot ops; a slot step's drafter-feature shape is mirrored so workers capture alike | the replay plan reads the request's captures; mirroring the shape keeps every node's rows the same without a per-step collective |
+| S8b-9 | Speculation across multi-node tensor parallelism is refused by name (a documented gap) | the driver's drafter follows change its ranks' steps; mirroring them is not built (it hung before the refusal). The legacy refused it too: `ValidateLoad` refused `--draft-model` on any multi-node group ("does not mirror DSpark operations") and `TSGgml_Dsv4LoadModelDistributed` loaded no drafter, so DSpark across a multi-node layer split is new |
+| S8b-10 | V4.1's serving-seam descriptor declares the multi-node layer split (and its hybrid) and multi-node tensor parallelism on `ggml_cuda` only (coordinator decisions 12-03 / 12-04) | declare only what the real-weight smoke ran: two processes on one VM, every arm bit for bit its one-process control (TP once S9's Engram mapping let two nodes share the table); S10 carries it into the switched descriptor |
 
 **Taken in S8** (stage agent, for the coordinator's review):
 

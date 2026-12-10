@@ -41,6 +41,15 @@ namespace TensorSharp.Models.Backends
                 owns = false;
                 allocator = group!.GetAllocator(0);
             }
+            else if (type is GgmlBackendType.Cpu && ModelBase.FindGgmlContext(request.LayerSplitGroup) is { } node)
+            {
+                // A node of a multi-node pipeline on ggml-cpu (one stage, ModelBase.CreateGgmlLocalLayerSplitGroup): the node
+                // group's context, which its stage allocates on.
+                context = node;
+                owns = false;
+                allocator = request.LayerSplitGroup!.GetAllocator(0);
+                group = null;
+            }
             else if (type is GgmlBackendType.Cpu or GgmlBackendType.Metal)
             {
                 context = new GgmlContext(new[] { 0 }, type);

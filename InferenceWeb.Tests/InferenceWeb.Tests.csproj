@@ -9,6 +9,9 @@
          (BannedSymbols.txt) — gate with [CudaFact]/[MlxFact] instead, so a
          missing backend counts as Skipped rather than silently Passed. -->
     <WarningsAsErrors>$(WarningsAsErrors);RS0030</WarningsAsErrors>
+    <!-- The assembly's own entry point (TestHostProgram): `dotnet InferenceWeb.Tests.dll multinode-worker ...` runs a worker
+         node of a multi-node test in its own process (MultiNodeHarness); the test runner loads the assembly as a library. -->
+    <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
   <ItemGroup>
     <AdditionalFiles Include="BannedSymbols.txt" />

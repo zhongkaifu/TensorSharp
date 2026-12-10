@@ -34,7 +34,7 @@
   <pre data-lang="bash"><code># Whole layers on two local GPUs; the server accepts the same option
 TensorSharp.Cli/bin/TensorSharp.Cli --model qwen38-flash-next.gguf \
     --backend ggml_cuda --layer-split 2</code></pre>
-  <p>Config equivalent: <code>{ "layer-split": 2 }</code>. Environment equivalent: <code>TENSORSHARP_LAYER_SPLIT_DEGREE=2</code>. Do not combine it with tensor-parallel or distributed settings; multi-node layer split is not implemented.</p>
+  <p>Config equivalent: <code>{ "layer-split": 2 }</code>. Environment equivalent: <code>TENSORSHARP_LAYER_SPLIT_DEGREE=2</code>. Where an architecture declares the hybrid, <code>--tp T</code> makes each stage a tensor-parallel group; with <code>--tp-node-id</code>/<code>--tp-peers</code> the stages span several machines on the families that declare it (Qwen 3.5/3.6, Qwen 3.8 Flash Next, Mistral 3, GLM-5.3-Flash and DeepSeek V4.1 — see <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/multi-node-inference.md">multi-node inference</a>).</p>
 
   <h2 id="how">How tensor parallelism works</h2>
   <p>Each transformer block is rewritten into a pair of complementary shardings, so exactly one collective is needed per block half:</p>
@@ -125,7 +125,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model model.gguf --backend cuda
     <li><strong>Divisibility.</strong> <code>numHeads</code>, <code>numKVHeads</code>, and <code>intermediateSize</code> must all divide evenly by the TP degree. Quantized row-parallel splits additionally need <code>ne0</code> divisible by <code>tp × blockSize</code>. Muse Spark is the exception: both of its TP paths accept uneven partitions — the native executor deals out KV groups and 256-element expert slices unevenly, the per-op path whole head groups and experts — though the per-op path's quantized attention-output cuts must still keep whole quantization blocks.</li>
     <li><strong>Batched forward under TP</strong> is provided by the shared decoder runtime (Mistral 3, Hunyuan Dense) in every placement. Gemma 4, Qwen 3.5/3.6, GPT OSS and Nemotron-H still fall back to per-sequence forward when TP is active; the <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/design/unified-execution.md">unified execution design</a> tracks every such gap.</li>
     <li><strong>Local degree ≤ visible GPUs.</strong> Requesting more ranks than the host has devices fails fast at startup.</li>
-    <li><strong>Multi-node keeps the per-op forward.</strong> The fused whole-model TP graphs are per-rank and single-process; a distributed run falls back to op-at-a-time execution.</li>
+    <li><strong>Multi-node forward.</strong> Families on the shared decoder runtime that run only as whole-forward graphs (Qwen 3.8 Flash Next, GPT OSS) run each node's stages or ranks as graphs, every reduction summing the node's ranks and then the nodes; the other families' distributed runs fall back to op-at-a-time execution.</li>
   </ul>
 
   <h2 id="performance">Measured results</h2>
