@@ -731,7 +731,7 @@ PR CI（`.github/workflows/pr-unit-tests.yml`）在 GitHub 托管的 x64（`ubun
 
 - **托管 GEMM**（`CpuSgemm`）：不超过 `CpuSgemm.SkinnyMaxM`（4）行的乘积走不打包的 skinny 路径，其求和顺序与更宽乘积的打包分块或窄点积路径不同，AVX-512、AVX2 与可移植 kernel 都是如此。
 - **ARM64 上的托管注意力**：不超过 `ManagedGraphExecutor.HostWindowRows`（16）个查询行的步骤让每一行走 decode kernel，更宽的步骤走分块的 `HostFlashAttention`。
-- **ggml-cpu**：多行的 F32 乘积走 llamafile 的 tinyBLAS（x86 上 2 行及以上，ARM NEON 上 4 行及以上），更窄的走 `ggml_vec_dot`。即使两个宽步骤也可能舍入不同：dense Gemma 4 fixture 的一个 23 行分块就是如此。
+- **ggml-cpu**：多行的 F32 乘积走 llamafile 的 tinyBLAS（x86 上 2 行及以上，ARM NEON 上 4 行及以上），更窄的走 `ggml_vec_dot`。即使两个宽步骤也可能舍入不同：dense Gemma 4 fixture 的一个 23 行分块就是如此。x86 上 2 行及以上的 BF16 乘积同样走 tinyBLAS（1 行走 `ggml_vec_dot_bf16`）；ARM64 上 BF16 乘积由 TensorSharp 自己计算（`ggml_ops_cpu_products.cpp`），逐行计算（Apple 上 64 行及以上走 Accelerate 的 sgemm）。
 - **GPU**：ggml_cuda 的量化乘积按行数选择 MMQ 或 MMVQ，多行的 F32 乘积使用 TF32 tensor core；ggml-metal 超过 8 行的乘积使用半精度分块。
 
 一个步骤遇到哪种切换取决于主机的 ISA。AVX-512 主机上舍入相同的分块方式，在 AVX2 或 ARM64 主机上可能舍入不同。使用量化权重的合成 fixture 会放大这种差异：托管量化乘积把激活量化为 8 位，一个 ulp 的变化就可能让某个码值跳一整级。Gemma 4 的 fixture 跨越行数切换时最多相差 4.9e-3 relL2。PR 测试分组的 CPU 作业一再失败，原因正是一些测试把这类比较卡在 AVX-512 开发机给出的数值（1e-5、1e-4）上，而 GitHub 分配给 x64 作业的 runner 有的有 AVX-512、有的没有，ARM64 runner 则不走任何 x64 kernel。

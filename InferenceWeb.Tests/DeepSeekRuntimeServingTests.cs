@@ -11,6 +11,7 @@
 // of V4.1's YOCO replay, rewinds as far as the rings reach, the prefix cache (truncation the model decides, prompt-end
 // checkpoints, checkpoint files), and concurrent requests through the engine. The fixtures are the frozen goldens' (S0): a
 // 128-token window in 768-cell rings, the sparse selections' budgets crossed by the prompts here.
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
 using TensorSharp.Cli;
@@ -283,6 +284,13 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// 300-row prompt chunk 1.2e-3, V4.1 with BF16 sparse weights 4.8e-3), which DeepSeek's cache rounding and top-k
     /// selections turn into the real-weight concurrency partings S4 measured. A batch-invariant quantized product is a kernel
     /// (S5's); the GPU lanes are held to ten times their chunking spread here, which only a wrong row would cross.
+    /// <para>One CPU exception: the BF16 fixture's short prompts on ggml_cpu on x86. There ggml-cpu's own BF16 product runs (on
+    /// ARM64 TensorSharp's ggml_ops_cpu_products.cpp takes every BF16 product: a row at a time, or Accelerate's sgemm from 64
+    /// rows on Apple), and upstream's sgemm.cpp sends a BF16 product of two or more columns through llamafile's tinyBLAS on AVX2
+    /// and AVX-512 (one column goes through ggml_vec_dot_bf16, which sums in another order). The x64 CPU job measured 9.331e-3
+    /// at two prompts a step on two hosts (7 of 9 outputs bit-equal; the decode row beside a prompt chunk stayed bit for bit),
+    /// so those rows are held to the lane's chunking spread (DEVELOPMENT.md, "Rounding by row count": bits only where every CI
+    /// ISA has shown them).</para>
     /// </summary>
     [Theory]
     [InlineData("v41")]
@@ -298,6 +306,10 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
         using StandardDecoderModel model = Create(fixture, backend);
         bool cpu = backend is BackendType.GgmlCpu or BackendType.Cpu;
         double bound = cpu ? 0 : 10 * ChunkingBound(fixture, backend);
+        bool tinyBlasBf16 = backend == BackendType.GgmlCpu && fixture == "v41-bf16"
+            && RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.X86;
+        double shortBound = tinyBlasBf16 ? ChunkingBound(fixture, backend) : bound;
+        bool shortBits = cpu && !tinyBlasBf16;
         int run = 0;
         List<float[]> Mixed(bool withOther)
         {
@@ -359,8 +371,9 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             double worst = Enumerable.Range(0, shortAlone.Count).Max(i => RelL2(batched[i], shortAlone[i]));
             output.WriteLine($"{fixture} {backend}: {width} {shortPrompt}-token prompts a step vs alone: prompt step relL2 " +
                 $"{RelL2(batched[0], shortAlone[0]):E1}, worst {worst:E3} over {shortAlone.Count} outputs, " +
-                $"{Enumerable.Range(0, shortAlone.Count).Count(i => batched[i].AsSpan().SequenceEqual(shortAlone[i]))} bit-equal ({(cpu ? "bit for bit required" : $"sanity bound {bound:E2}")})");
-            Assert.True(worst <= bound, $"{fixture} {backend}: {width} short prompts a step {worst:E3} from the request alone (bound {bound:E2})");
+                $"{Enumerable.Range(0, shortAlone.Count).Count(i => batched[i].AsSpan().SequenceEqual(shortAlone[i]))} bit-equal " +
+                $"({(shortBits ? "bit for bit required" : tinyBlasBf16 ? $"x86 BF16 tinyBLAS: chunking bound {shortBound:E2}" : $"sanity bound {shortBound:E2}")})");
+            Assert.True(worst <= shortBound, $"{fixture} {backend}: {width} short prompts a step {worst:E3} from the request alone (bound {shortBound:E2})");
         }
     }
 
