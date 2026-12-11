@@ -723,6 +723,8 @@ dotnet test InferenceWeb.Tests/InferenceWeb.Tests.csproj --filter "Category=Benc
 
 门控测试在前提条件缺失时会报告为**已跳过**（被跳过的 `[Theory]` 只计一次，不按数据行展开），因此在没有相应硬件/权重的机器上，绿色结果会显示为"N 通过，M 跳过"，而不是静默通过从未执行的测试。少数前提条件复杂的测试类（多个环境变量、按方法选择模型）仍在测试体内做门控，并保留显式的 `[Trait("Requires", ...)]` 标注。
 
+把 ggml_cuda 模型分布到多个设备上的测试（张量并行组或按层切分的 stage）会声明设备数（`[GgmlFact(BackendType.GgmlCuda, Devices = N)]`、`[GgmlTheory(..., Devices = N)]`、`[GgmlDevicesInlineData]`），ggml-cuda 可用的设备不足时跳过。这个设备数遵循 ggml 的 `GGML_CUDA_DEVICES=N`：它把 N 个设备轮流分配到可见的 GPU 上，因此 GPU 较少的机器也能运行这些测试：`GGML_CUDA_DEVICES=4 TS_TEST_GGML_BACKEND=cuda dotnet test InferenceWeb.Tests/InferenceWeb.Tests.csproj --filter "Category!=Bench"` 在两块 GPU 上运行四设备测试，加上 `CUDA_VISIBLE_DEVICES=0` 则在一块 GPU 上运行。TensorSharp 自己的 CUDA 代码通过 `tsg_cuda_ordinal`（`TensorSharp.GGML.Native/tsg_cuda_device.cuh`）把 ggml 设备编号换算成 GPU（`GgmlCudaDeviceOrdinalSourceTests` 会拒绝以 ggml 编号调用 `cudaSetDevice` 的代码）；共享同一 GPU 的设备在 GPU 内部交接 stage 行，张量并行交换也不使用 NCCL 或 peer access。这样的运行验证的是放置与数值，而不是多 GPU 速度。Direct CUDA 的多 GPU 测试（`[MultiCudaFact]`、`[MultiCudaTheory]`）按物理 GPU 计数，仍需要真实的多块 GPU。
+
 PR CI（`.github/workflows/pr-unit-tests.yml`）在 GitHub 托管的 x64（`ubuntu-latest`）与 ARM64（`ubuntu-24.04-arm`）runner 上运行第一个分组，触发于 pull request 以及推送到 `main`。它强制关闭 GPU 原生构建（`TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=OFF`、`TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=OFF`、`TENSORSHARP_CUDNN=OFF`），固定 `TS_TEST_GGML_BACKEND=cpu`，并先运行不需要 GPU 的 GB10 容器契约检查 `eng/tests/gb10-container.py`。它不下载模型，也不需要 GPU。无论 GitHub 分配哪种 runner CPU，x64 作业每次都固定走 AVX2 路径（见下文“按行数舍入”）。
 
 #### 按行数舍入（Rounding by row count）
