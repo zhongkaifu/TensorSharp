@@ -46,5 +46,9 @@
   "markup.model.manage": "Gestionar modelos",
   "markup.model.manageHint": "descargar, cambiar",
   "markup.loras.title": "Complementos LoRA",
-  "markup.loras.hint": "Se aplican desde la próxima imagen. Un complemento de velocidad a la vez; los estilos y las ediciones se pueden combinar con él."
+  "markup.loras.hint": "Se aplican desde la próxima imagen. Un complemento de velocidad a la vez; los estilos y las ediciones se pueden combinar con él.",
+  "markup.nav.mcp": "Servidores MCP",
+  "markup.nav.mcpHint": "web, documentación, archivos",
+  "markup.mcp.title": "Servidores MCP",
+  "markup.mcp.hint": "Cada servidor activado da herramientas al modelo en todos los chats. Uno remoto recibe lo que el modelo le envía; uno local se ejecuta en este dispositivo."
 }

@@ -1,0 +1,7 @@
+{
+ "mcpServers": {
+  "everything": {
+   "command": "${env:TS_E2E_MCP_BIN}/mcp-server-everything"
+  }
+ }
+}

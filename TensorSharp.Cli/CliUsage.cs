@@ -130,6 +130,23 @@ namespace TensorSharp.Cli
                     "writing a file, running it and fixing the traceback takes more steps than reading files. " +
                     "A value set here is used as given, either way (TS_SKILLS_MAX_ROUNDS env var overrides).",
                     "--skills-max-rounds 4"),
+                new OptionHelp("--mcp <id[,id...]>",
+                    "Start servers from the built-in MCP catalog (run --list-mcp for it) and offer their tools " +
+                    "to the model as mcp__<server>__<tool>. Repeatable. Local servers run through npx (Node.js) " +
+                    "or uvx (uv); the filesystem and git servers are scoped to the working directory. In chat, " +
+                    "/mcp on|off <id> starts and stops one. Default: none (TS_MCP env var, comma-separated, " +
+                    "when the flag is not given).",
+                    "--chat --mcp fetch,time"),
+                new OptionHelp("--mcp-config <file>",
+                    "Connect to the MCP servers a JSON file lists (the mcpServers shape Claude Desktop and Cursor " +
+                    "use; see docs/mcp.md), beside any --mcp servers. Default: none (TS_MCP_CONFIG env var when " +
+                    "the flag is not given).",
+                    "--chat --mcp-config mcp.json"),
+                new OptionHelp("--list-mcp",
+                    "Print the built-in MCP catalog: each server's id, what it does, who maintains it, what it " +
+                    "needs (npx or uvx, an optional key) and whether it reaches the network, then exit. Needs no " +
+                    "--model. Default: off.",
+                    "--list-mcp"),
                 new OptionHelp("--code-exec",
                     "Offer the model a 'shell' tool: it types a command, this host runs it in a sandbox, and " +
                     "the model reads back the exit code and everything it printed - how it runs code, searches, " +
@@ -264,6 +281,14 @@ namespace TensorSharp.Cli
                     "Enable the model's thinking/reasoning mode on architectures that support it (e.g. Qwen 3.5, " +
                     "Gemma 4). Default: off.",
                     "--think"),
+                new OptionHelp("--reasoning-effort <level>",
+                    "How much the model reasons before it answers: low, medium, high or xhigh; turns thinking on. " +
+                    "A model whose chat template reads the level (GPT-OSS, Qwen3.8-27B, Qwen4, GLM-5.3 Flash, " +
+                    "Inkling 2, Muse, MiniMax-M3) renders it; a model that only closes its reasoning with a trained " +
+                    "token (Qwen 3.5 / 3.6, Gemma 4, ...) caps the reasoning at 1,024 tokens for low and 4,096 for " +
+                    "medium, and high adds no cap. Interactive chat shows the levels the loaded model offers with " +
+                    "/effort. Default: the model's own default.",
+                    "--reasoning-effort low"),
                 new OptionHelp("--max-tokens <N>",
                     "Maximum number of tokens to generate. Range: >= 0; zero prefills without output in " +
                     "non-interactive generation. Interactive chat requires a positive limit. Default: 100.",
@@ -524,6 +549,13 @@ namespace TensorSharp.Cli
                     "lists them all. Honors " +
                     "--system, --think, --tools, and the sampling flags. Default: off (single-shot generation).",
                     "--model gemma-4-E4B-it-Q8_0.gguf --backend ggml_cuda --chat"),
+                new OptionHelp("--context-compaction <summarize|drop>",
+                    "What a chat does when the conversation no longer fits the context window. summarize: the " +
+                    "model writes a handoff summary of the oldest turns, which replaces them in the prompt (the " +
+                    "newest user requests stay verbatim); the summary is reused by later turns. drop: the oldest " +
+                    "complete turns are removed. Either way the system prompt and the latest request are kept. " +
+                    "/compact summarizes on demand. Env: TS_CONTEXT_COMPACTION. Default: summarize.",
+                    "--chat --context-compaction drop"),
             }),
             ("Batch and scripted runs", new[]
             {

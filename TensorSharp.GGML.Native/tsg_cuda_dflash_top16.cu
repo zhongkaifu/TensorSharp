@@ -4,6 +4,7 @@
 #include "tsg_dflash_top16.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda/common.cuh"
+#include "tsg_cuda_device.cuh"
 
 #include <cub/block/block_radix_sort.cuh>
 #include <cstdint>
@@ -71,7 +72,7 @@ namespace tsg_dflash_top16
     void compute(ggml_tensor* dst, ggml_backend_t backend)
     {
         auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
-        CUDA_CHECK(cudaSetDevice(context->device));
+        CUDA_CHECK(tsg_cuda_set_device(context->device));
         const auto stream = context->stream(context->device, 0);
         const ggml_tensor* src = dst->src[0];
         const int rows = static_cast<int>(src->ne[1]);

@@ -317,6 +317,10 @@ namespace TensorSharp.Server
         /// (Ollama's <c>/api/generate</c> is a <see cref="TelemetryAttributes.OperationTextCompletion"/>).
         /// Telemetry only; it changes nothing about how the turn is generated.</summary>
         public string? OperationName { get; set; } = TelemetryAttributes.OperationChat;
+
+        /// <summary>This generation writes a context summary (ChatGenerationPipeline.ContextSummary.cs):
+        /// it is never itself compacted by summary.</summary>
+        public bool IsContextCompaction { get; set; }
     }
 
     internal sealed partial class ChatGenerationPipeline : IDisposable
@@ -516,7 +520,7 @@ namespace TensorSharp.Server
             }
             // Until this request is submitted, an idle engine holds the step that would start the requests already submitted
             // (at most a few milliseconds), so requests sent together prefill together (InferenceEngine.BeginPreparation).
-            using IDisposable preparing = engine.BeginPreparation();
+            using var preparing = new PreparationHold(engine);
             var enginePoolStats = engine.PoolStats;
             long engineCapacityLong = (long)enginePoolStats.totalBlocks * enginePoolStats.blockSize;
             int engineContextLimit = (int)Math.Min(int.MaxValue, engineCapacityLong);
@@ -614,6 +618,31 @@ namespace TensorSharp.Server
                     model.Tokenizer, model.Config.ChatTemplate, candidate, arch,
                     addGenerationPrompt: true, tools: tools,
                     enableThinking: enableThinking, reasoningEffort: reasoningEffort).Count;
+
+            // Codex's local compaction first: an over-budget conversation gets a handoff summary of
+            // its oldest part (ChatGenerationPipeline.ContextSummary.cs). The drop compaction below
+            // then only acts when a summary could not be written or the protected part alone overflows.
+            if (!preserveAttachedDocuments)
+            {
+                int CountPlainTokens(List<ChatMessage> candidate) =>
+                    _kvCacheRenderer.RenderToTokens(
+                        model.Tokenizer, model.Config.ChatTemplate, candidate, arch,
+                        addGenerationPrompt: true, tools: null, enableThinking: false).Count;
+                List<ChatMessage> summarized = await TrySummarizeForContextAsync(
+                    model, session, renderHistory, inputTokens.Count, contextLimit, maxTokens,
+                    CountPromptTokens, CountPlainTokens, tools, enableThinking, samplingConfig, turnContext,
+                    preparing, cancellationToken).ConfigureAwait(false);
+                if (summarized != null)
+                {
+                    ThrowIfUnloaded(model, cancellationToken);
+                    renderHistory = summarized;
+                    inputTokens = _kvCacheRenderer.RenderToTokens(
+                        model.Tokenizer, model.Config.ChatTemplate, renderHistory, arch,
+                        addGenerationPrompt: true, out explicitBreakpoints,
+                        out generationPromptTrailingWhitespace,
+                        tools: tools, enableThinking: enableThinking, reasoningEffort: reasoningEffort);
+                }
+            }
 
             ContextHistoryWindow window = CompactHistoryForContextBudget(
                 renderHistory,
@@ -822,6 +851,14 @@ namespace TensorSharp.Server
             // A family whose prompt opens the block with thinking off too is budgeted as if asked.
             bool budgetThinking = ReasonsWhetherAsked(arch, enableThinking);
             int thinkingBudget = ThinkingBudgetFor(effectiveMaxTokens, budgetThinking, turnContext.ThinkingTokenLimit);
+            // A named level on a model whose prompt does not read it caps the reasoning instead
+            // (ReasoningEffortControl.Budget). Only a request that asked to think: an explicit
+            // think:false is given low (ReasoningEffort.ForRequest) for GPT-OSS's sake, which
+            // must not cap a family that reasons whether asked. A request naming no level is
+            // not looked at: it runs exactly as before the levels existed.
+            if (enableThinking && budgetThinking && reasoningEffort != null)
+                thinkingBudget = ReasoningEffortSupport.ApplyCap(thinkingBudget,
+                    ReasoningEffortSupport.For(model).ThinkingCapFor(reasoningEffort), effectiveMaxTokens);
             // With thinking off only a family whose model opens its channel itself is
             // given a (small) cap; WithThinkingBudget ignores it for every other family.
             int channelBudget = budgetThinking ? thinkingBudget : UnrequestedThinkingBudgetFor(effectiveMaxTokens);
@@ -3740,7 +3777,7 @@ namespace TensorSharp.Server
             return ids.ToArray();
         }
 
-        private static int TrainedSingleToken(ITokenizer tokenizer, string text)
+        internal static int TrainedSingleToken(ITokenizer tokenizer, string text)
         {
             int id = tokenizer.LookupToken(text);
             return id < 0 || id >= tokenizer.VocabSize || tokenizer.Vocab[id] != text || tokenizer.IsEos(id) ? -1 : id;

@@ -375,5 +375,20 @@
   "page.chips.identityGuides": "身分參考（Ingredients）",
   "page.chips.clipLength": "影片長度",
   "page.chips.previewLength": "0.7 秒預覽",
-  "page.composer.videoWithIdentityReferences": "描述目標場景，並按位置說明每張參考圖的內容；主體清晰、無文字的圖片效果較佳。多張參考圖可能讓影片沿用參考板的拼圖配置；單張圖片的構圖更可預測。"
+  "page.composer.videoWithIdentityReferences": "描述目標場景，並按位置說明每張參考圖的內容；主體清晰、無文字的圖片效果較佳。多張參考圖可能讓影片沿用參考板的拼圖配置；單張圖片的構圖更可預測。",
+  "page.tool.mcp.writing": "正在準備 {tool}（{server}）",
+  "page.tool.mcp.running": "正在使用 {tool}（{server}）",
+  "page.mcp.loadFailed": "無法載入 MCP 伺服器：{error}",
+  "page.mcp.switchFailed": "無法變更該伺服器：{error}",
+  "page.mcp.remote": "遠端服務",
+  "page.mcp.local": "在此裝置上執行",
+  "page.mcp.localWeb": "在此裝置上執行，會連上網路",
+  "page.mcp.starting": "正在啟動…首次啟動可能需要一分鐘",
+  "page.mcp.stopping": "正在停止…",
+  "page.mcp.on": "已開啟：{count} 個工具",
+  "page.mcp.workspace": "檔案位於 {path}",
+  "page.mcp.failed": "未能啟動：{error}",
+  "page.mcp.unavailable": "無法啟動：{reason}",
+  "page.mcp.desktopOnly": "僅限電腦：它以本機程式執行",
+  "page.mcp.use": "使用 {name}"
 }

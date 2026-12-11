@@ -75,6 +75,8 @@ namespace TensorSharp.Runtime.Logging
         public static readonly EventId PromptChunking = new(1511, nameof(PromptChunking));
         public static readonly EventId PromptTruncated = new(1512, nameof(PromptTruncated));
         public static readonly EventId VideoFrameDownsample = new(1513, nameof(VideoFrameDownsample));
+        // A conversation over the window was given a summary in place of its oldest part (or one failed).
+        public static readonly EventId PromptHistorySummarized = new(1514, nameof(PromptHistorySummarized));
         public static readonly EventId GenerationProgress = new(1520, nameof(GenerationProgress));
 
         // Paged KV cache ---------------------------------------------------
@@ -130,6 +132,13 @@ namespace TensorSharp.Runtime.Logging
         // and the count is the difference between a known platform hazard being handled
         // and it quietly costing seconds on every tool call.
         public static readonly EventId CodeExecForkWedged = new(1629, nameof(CodeExecForkWedged));
+
+        // MCP servers (--mcp-config): a server connecting or failing to, and each tool call
+        // the model makes on one. A server that cannot start loses its tools for the run,
+        // so its failure is a warning an operator can find, not a quiet absence.
+        public static readonly EventId McpServerConnected = new(1630, nameof(McpServerConnected));
+        public static readonly EventId McpServerUnavailable = new(1631, nameof(McpServerUnavailable));
+        public static readonly EventId McpToolCalled = new(1632, nameof(McpToolCalled));
 
         // Media generation: their own ids so a query (or an exported log) can tell a clip's
         // start, phase changes, completion and refusal apart.

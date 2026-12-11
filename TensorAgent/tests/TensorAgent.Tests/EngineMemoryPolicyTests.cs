@@ -132,7 +132,6 @@ public sealed class EngineMemoryPolicyTests : IDisposable
 
     [Theory]
     [InlineData("glm-5.3-flash-q2kxl")]
-    [InlineData("deepseek-v4-flash-0731-q2kxl")]
     [InlineData("deepseek-v4.1-flash-engramq5-q2k")]
     public void EagerNativeExecutorsKeepTheDeviceBudget(string id)
     {

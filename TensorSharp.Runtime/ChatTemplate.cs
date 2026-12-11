@@ -860,6 +860,50 @@ namespace TensorSharp.Runtime
             return (reasoningContent, content);
         }
 
+        /// <summary>
+        /// The parameters whose own JSON Schema says more than a flat <see cref="ToolParameter"/> holds (an
+        /// array's <c>items</c>, an object's <c>properties</c>, a union <c>type</c>, a <c>default</c>, ...), each
+        /// as that schema, read from the tool's original one (<see cref="ToolFunction.ParametersSchemaJson"/>).
+        /// Without it a nested argument reached the model as a bare <c>"type": "array"</c> and the model had to
+        /// guess the fields inside: an MCP memory server's <c>create_entities</c> wants entities of
+        /// <c>name</c>, <c>entityType</c> and <c>observations</c>, and Gemma 4 sent <c>name</c> and <c>type</c>
+        /// eight times over. Null when every parameter is flat, so a flat tool is declared as before.
+        /// </summary>
+        internal static Dictionary<string, object?>? RichPropertySchemas(ToolFunction tool)
+        {
+            if (string.IsNullOrEmpty(tool.ParametersSchemaJson))
+                return null;
+            try
+            {
+                using JsonDocument schema = JsonDocument.Parse(tool.ParametersSchemaJson);
+                if (schema.RootElement.ValueKind != JsonValueKind.Object
+                    || !schema.RootElement.TryGetProperty("properties", out JsonElement properties)
+                    || properties.ValueKind != JsonValueKind.Object)
+                    return null;
+                Dictionary<string, object?>? rich = null;
+                foreach (JsonProperty property in properties.EnumerateObject())
+                {
+                    if (property.Value.ValueKind != JsonValueKind.Object)
+                        continue;
+                    bool flat = property.Value.EnumerateObject().All(key => key.Name switch
+                    {
+                        "type" => key.Value.ValueKind == JsonValueKind.String,
+                        "description" => key.Value.ValueKind == JsonValueKind.String,
+                        "enum" => key.Value.ValueKind == JsonValueKind.Array
+                            && key.Value.EnumerateArray().All(item => item.ValueKind == JsonValueKind.String),
+                        _ => false,
+                    });
+                    if (!flat)
+                        (rich ??= new Dictionary<string, object?>())[property.Name] = ChatMlOutputParser.JsonElementToObject(property.Value);
+                }
+                return rich;
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
         private static Dictionary<string, object> BuildToolParamsDict(ToolFunction tool)
             => (Dictionary<string, object>)((Dictionary<string, object>)BuildToolDeclaration(tool)["function"])["parameters"];
 
@@ -871,10 +915,16 @@ namespace TensorSharp.Runtime
         internal static Dictionary<string, object> BuildToolDeclaration(ToolFunction t)
         {
             var props = new Dictionary<string, object>();
+            Dictionary<string, object?>? rich = RichPropertySchemas(t);
             if (t.Parameters != null)
             {
                 foreach (var kv in t.Parameters)
                 {
+                    if (rich != null && rich.TryGetValue(kv.Key, out object? full) && full != null)
+                    {
+                        props[kv.Key] = full;
+                        continue;
+                    }
                     var pDict = new Dictionary<string, object> { ["type"] = kv.Value.Type ?? "string" };
                     if (!string.IsNullOrEmpty(kv.Value.Description))
                         pDict["description"] = kv.Value.Description;
@@ -1262,6 +1312,21 @@ namespace TensorSharp.Runtime
         }
 
         /// <summary>
+        /// The <c>reasoning_effort</c> GLM-5.3 Flash's template reads (<see cref="ChatProtocol.TemplateReasoningEffort"/>).
+        /// Its levels are Low, High and Max, and it renders every value but low and high as Max, its default. OpenAI's
+        /// <c>xhigh</c>, the level above high, is therefore Max; it used to collapse to high, as on the templates whose
+        /// top level is high. Medium renders Max as it always did, and an absent level stays undefined.
+        /// </summary>
+        public static string? Glm5NextTemplateReasoningEffort(string? level, bool enableThinking, string? template)
+            => level?.Trim().ToLowerInvariant() switch
+            {
+                null or "" => null,
+                ReasoningEffort.Low => ReasoningEffort.Low,
+                ReasoningEffort.High => ReasoningEffort.High,
+                _ => "max",
+            };
+
+        /// <summary>
         /// GLM-5.3-Flash (glm5next) chat format, mirroring the template shipped in
         /// the GGUF. Differences from GLM-5.2:
         /// <list type="bullet">
@@ -1364,8 +1429,14 @@ namespace TensorSharp.Runtime
                 fn["description"] = tool.Description;
 
             var props = new Dictionary<string, object?>();
+            Dictionary<string, object?>? rich = RichPropertySchemas(tool);
             foreach (var kv in tool.Parameters ?? new Dictionary<string, ToolParameter>())
             {
+                if (rich != null && rich.TryGetValue(kv.Key, out object? full) && full != null)
+                {
+                    props[kv.Key] = full;
+                    continue;
+                }
                 var p = new Dictionary<string, object?> { ["type"] = kv.Value.Type ?? "string" };
                 if (!string.IsNullOrEmpty(kv.Value.Description))
                     p["description"] = kv.Value.Description;

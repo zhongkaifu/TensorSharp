@@ -491,6 +491,9 @@ namespace TensorSharp.Chat
                 // option only when `available`, and `reason` says why not (a model that does not
                 // speak, or LFM3-Omni without the projector that carries its speech decoder).
                 speechOutput = SpeechOutputCapability(),
+                // The reasoning-effort levels the loaded model offers (ReasoningEffortSupport), for the
+                // pages' effort pickers; null when a level changes nothing on it.
+                reasoningEffort = ReasoningEffortCapability(),
                 // Null when this build serves no skills at all, so the UI can hide the
                 // whole control by testing one field rather than discovering it after a
                 // failed /api/skills fetch. An older UI ignores the extra member.
@@ -501,6 +504,35 @@ namespace TensorSharp.Chat
                         installable = _skills.CanInstall,
                         allowScripts = _options.SkillsAllowScripts,
                         count = _skills.Skills.Count,
+                    }
+                    : null,
+            };
+        }
+
+        /// <summary>
+        /// <c>/api/models</c>' <c>reasoningEffort</c>: <c>{ control, levels, default, thinkingTokens }</c> for the loaded
+        /// model, or null when a level changes nothing on it. <c>control</c> is <c>template</c> (the prompt carries the
+        /// level) or <c>budget</c> (the level caps the reasoning; <c>thinkingTokens</c> gives the caps, high has none);
+        /// <c>levels</c> are lowest first; <c>default</c> is the level a request that names none runs at, null when the
+        /// model then chooses for itself.
+        /// </summary>
+        internal object ReasoningEffortCapability()
+        {
+            ReasoningEffortSupport support = _svc.IsLoaded
+                ? ReasoningEffortSupport.For(_svc.Model) : ReasoningEffortSupport.NoLevels;
+            if (support.Control == ReasoningEffortControl.None)
+                return null;
+            bool budget = support.Control == ReasoningEffortControl.Budget;
+            return new
+            {
+                control = budget ? "budget" : "template",
+                levels = support.Levels,
+                @default = support.DefaultLevel,
+                thinkingTokens = budget
+                    ? new Dictionary<string, int>
+                    {
+                        [ReasoningEffort.Low] = ReasoningEffortSupport.LowThinkingTokens,
+                        [ReasoningEffort.Medium] = ReasoningEffortSupport.MediumThinkingTokens,
                     }
                     : null,
             };
@@ -3318,7 +3350,8 @@ namespace TensorSharp.Chat
                 workspace: workspace,
                 captureProducedFiles: ScriptFileCapture(),
                 logger: webUiLogger,
-                multiAgent: SkillSelectionParser.ParseMultiAgent(body), knowledge: knowledge,
+                multiAgent: SkillSelectionParser.ParseMultiAgent(body),
+                mcpServers: SkillSelectionParser.ParseMcpServers(body), knowledge: knowledge,
                 studio: TensorSharp.Chat.Studio.StudioChatScope.Create(Studio, _svc, body, _options.UploadDirectory));
 
             if (unknownSkills.Count > 0)

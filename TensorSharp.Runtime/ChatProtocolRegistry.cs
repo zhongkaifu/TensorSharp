@@ -658,6 +658,8 @@ namespace TensorSharp.Runtime
                 EmitsEmptyThinkBlockForPastTurns = _ => true,
                 Render = r => ChatTemplate.RenderGlm5Next(r.Messages, r.AddGenerationPrompt, r.EnableThinking, r.Tools, r.ReasoningEffort),
                 RendersReasoningEffort = true,
+                // Low, High and Max: xhigh is Max (see Glm5NextTemplateReasoningEffort).
+                TemplateReasoningEffort = ChatTemplate.Glm5NextTemplateReasoningEffort,
                 AppendMediaPlaceholders = (msg, sb) =>
                 {
                     // The template's emit_image() macro. The host later expands the

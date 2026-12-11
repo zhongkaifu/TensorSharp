@@ -446,7 +446,7 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash2")]
     public void DFlashOverTwoStagesIsPlainGreedyOnTheManagedBackend(string variant) => DFlashOverTwoStages(BackendType.Cpu, variant);
 
-    [GgmlTheory(BackendType.GgmlCuda)]
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
     [InlineData("dflash")]
     [InlineData("dflash2")]
     public void DFlashOverTwoStagesIsPlainGreedyOnGgmlCuda(string variant) => DFlashOverTwoStages(BackendType.GgmlCuda, variant);

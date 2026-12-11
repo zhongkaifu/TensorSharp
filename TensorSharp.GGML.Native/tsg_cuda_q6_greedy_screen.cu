@@ -8,6 +8,7 @@
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/quantize.cuh"
 #include "ggml-cuda/vecdotq.cuh"
+#include "tsg_cuda_device.cuh"
 
 #include <climits>
 #include <cmath>
@@ -316,7 +317,7 @@ bool tsg_cuda_q6_greedy_screen_supported(ggml_backend_t backend, const ggml_tens
 void tsg_cuda_q6_greedy_screen_compute(ggml_tensor* dst, ggml_backend_t backend)
 {
     auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     const cudaStream_t stream = context->stream(context->device, 0);
     const auto* weights = static_cast<const block_q6_K*>(dst->src[0]->data);
     const auto* input = static_cast<const float*>(dst->src[1]->data);

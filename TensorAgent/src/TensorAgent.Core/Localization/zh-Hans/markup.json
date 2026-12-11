@@ -46,5 +46,9 @@
   "markup.model.manage": "管理模型",
   "markup.model.manageHint": "下载、切换",
   "markup.loras.title": "LoRA 插件",
-  "markup.loras.hint": "从下一张图片开始生效。每次只能使用一个加速插件；风格和编辑插件可以与其组合使用。"
+  "markup.loras.hint": "从下一张图片开始生效。每次只能使用一个加速插件；风格和编辑插件可以与其组合使用。",
+  "markup.nav.mcp": "MCP 服务器",
+  "markup.nav.mcpHint": "网页、文档、文件",
+  "markup.mcp.title": "MCP 服务器",
+  "markup.mcp.hint": "每个开启的服务器都会在所有对话中为模型提供工具。远程服务器会收到模型发送给它的内容；本地服务器在此设备上运行。"
 }

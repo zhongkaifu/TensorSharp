@@ -43,6 +43,17 @@ namespace TensorSharp.AgentHost.CodeExec
 
         /// <summary>Called once per line of standard error, without the line ending.</summary>
         public Action<string>? OnStderrLine { get; init; }
+
+        /// <summary>Called once, after the last stdout line, when standard output reaches EOF.</summary>
+        public Action? OnStdoutClosed { get; init; }
+
+        /// <summary>
+        /// Keep the child's standard input open and hand its write end to the caller as
+        /// <see cref="SpawnedProcess.StandardInput"/>, for a child that is spoken to, such as
+        /// an MCP server. Otherwise stdin is closed at once, so a program that reads it gets
+        /// EOF rather than blocking until its deadline.
+        /// </summary>
+        public bool KeepStandardInputOpen { get; init; }
     }
 
     /// <summary>
@@ -80,10 +91,17 @@ namespace TensorSharp.AgentHost.CodeExec
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Thread? _stdoutReader;
         private readonly Thread? _stderrReader;
+        private Stream? _stdin;
         private int _disposed;
 
         /// <summary>Which mechanism started it: "posix_spawn" or "fork".</summary>
         public string Mechanism { get; }
+
+        /// <summary>
+        /// The write end of the child's standard input, when <see cref="SpawnRequest.KeepStandardInputOpen"/>
+        /// asked for it; otherwise null. Writing to it after the child is gone throws <see cref="IOException"/>.
+        /// </summary>
+        public Stream? StandardInput => _stdin;
 
         private SpawnedProcess(int pid, Thread stdoutReader, Thread stderrReader)
         {
@@ -166,15 +184,26 @@ namespace TensorSharp.AgentHost.CodeExec
                     return false;
                 }
 
-                // Nothing will be typed at it, and a program that reads stdin would
-                // otherwise block until its deadline rather than failing immediately.
-                Close(ref inW);
+                // Nothing will be typed at it unless the caller asked to speak to it, and a
+                // program that reads stdin would otherwise block until its deadline rather
+                // than failing immediately.
+                Stream? stdin = null;
+                if (request.KeepStandardInputOpen)
+                {
+                    stdin = new FileStream(
+                        new SafeFileHandle((IntPtr)inW, ownsHandle: true), FileAccess.Write, bufferSize: 0);
+                    inW = -1;   // owned by the stream from here
+                }
+                else
+                {
+                    Close(ref inW);
+                }
 
-                Thread stdout = Reader(outR, request.OnStdoutLine, "stdout");
-                Thread stderr = Reader(errR, request.OnStderrLine, "stderr");
+                Thread stdout = Reader(outR, request.OnStdoutLine, "stdout", request.OnStdoutClosed);
+                Thread stderr = Reader(errR, request.OnStderrLine, "stderr", onClosed: null);
                 outR = errR = -1;   // owned by the reader threads from here
 
-                var spawned = new SpawnedProcess(pid, stdout, stderr);
+                var spawned = new SpawnedProcess(pid, stdout, stderr) { _stdin = stdin };
                 stdout.Start();
                 stderr.Start();
                 spawned.StartReaper();
@@ -190,7 +219,7 @@ namespace TensorSharp.AgentHost.CodeExec
             }
         }
 
-        private static Thread Reader(int fd, Action<string>? onLine, string name)
+        private static Thread Reader(int fd, Action<string>? onLine, string name, Action? onClosed)
         {
             var thread = new Thread(() =>
             {
@@ -211,6 +240,11 @@ namespace TensorSharp.AgentHost.CodeExec
                     }
                 }
                 catch (Exception) { /* the pipe went away; there is nothing left to read */ }
+                finally
+                {
+                    try { onClosed?.Invoke(); }
+                    catch (Exception) { /* best-effort observability */ }
+                }
             })
             {
                 IsBackground = true,
@@ -308,7 +342,13 @@ namespace TensorSharp.AgentHost.CodeExec
                 var built = new Process { StartInfo = startInfo };
                 built.OutputDataReceived += (_, e) =>
                 {
-                    if (e.Data == null || request.OnStdoutLine == null) return;
+                    if (e.Data == null)
+                    {
+                        // EOF: the last event the reader raises.
+                        try { request.OnStdoutClosed?.Invoke(); } catch (Exception) { }
+                        return;
+                    }
+                    if (request.OnStdoutLine == null) return;
                     try { request.OnStdoutLine(e.Data); } catch (Exception) { }
                 };
                 built.ErrorDataReceived += (_, e) =>
@@ -326,7 +366,10 @@ namespace TensorSharp.AgentHost.CodeExec
             {
                 started.BeginOutputReadLine();
                 started.BeginErrorReadLine();
-                try { started.StandardInput.Close(); } catch (IOException) { /* already gone */ }
+                if (!request.KeepStandardInputOpen)
+                {
+                    try { started.StandardInput.Close(); } catch (IOException) { /* already gone */ }
+                }
             }
             catch (Exception ex) when (ex is InvalidOperationException or IOException)
             {
@@ -335,7 +378,10 @@ namespace TensorSharp.AgentHost.CodeExec
                 return false;
             }
 
-            process = new SpawnedProcess(started);
+            process = new SpawnedProcess(started)
+            {
+                _stdin = request.KeepStandardInputOpen ? started.StandardInput.BaseStream : null,
+            };
             error = string.Empty;
             return true;
         }
@@ -474,6 +520,7 @@ namespace TensorSharp.AgentHost.CodeExec
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
 
+            try { _stdin?.Dispose(); } catch (Exception) { /* the child already closed its end */ }
             Kill();
 
             if (_managed != null)

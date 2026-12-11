@@ -31,6 +31,8 @@ public sealed class SettingsPageApplyTests
     {
         // Read when a chat is created (MainPage) and when the warm-up picks its prompt.
         nameof(AppSettings.ThinkByDefault),
+        // Likewise: the page seeds a new chat's level from it, and the warm-up renders with it.
+        nameof(AppSettings.ReasoningEffort),
         // Read by the Models page when a download is started.
         nameof(AppSettings.AllowCellularDownloads),
         nameof(AppSettings.DownloadOptionalFiles),

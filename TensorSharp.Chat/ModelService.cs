@@ -61,6 +61,17 @@ namespace TensorSharp.Server
             _generation = new ChatGenerationPipeline(_lifecycle, _engineHost, kvCacheRenderer, telemetry, logger);
         }
 
+        /// <summary>
+        /// What happens to a conversation that outgrows the model's context window
+        /// (<c>--context-compaction</c>): a handoff summary written by the model (the default), or the
+        /// oldest turns removed.
+        /// </summary>
+        public ContextCompactionOptions ContextCompaction
+        {
+            get => _generation.ContextCompaction;
+            init => _generation.ContextCompaction = value ?? ContextCompactionOptions.Default;
+        }
+
         /// <summary>The internal lifecycle service. Exposed so the
         /// <see cref="InferenceEngineHost"/> can hook into model load/unload
         /// transitions; do not call this from other code paths.</summary>

@@ -37,6 +37,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 #include "ggml-cuda/common.cuh"   // ggml_backend_cuda_context (device, stream)
+#include "tsg_cuda_device.cuh"
 
 namespace
 {
@@ -2414,7 +2415,7 @@ bool tsg_shared_expert_gate_exact_c1_supported(ggml_backend_t backend)
 void tsg_inkling_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
 {
     auto * context = static_cast<ggml_backend_cuda_context *>(backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     const cudaStream_t stream = context->stream(context->device, 0);
     ggml_custom_op_params params;
     memcpy(&params, dst->op_params, sizeof(params));
@@ -2881,7 +2882,7 @@ ggml_status tsg_inkling_compute(void * capture, ggml_backend_t fused_backend, gg
         return ggml_backend_graph_compute_async(fused_backend, graph);
     }
     auto * context = static_cast<ggml_backend_cuda_context *>(cuda_backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     const cudaStream_t stream = context->stream(context->device, 0);
     if (c->exec == nullptr)
     {

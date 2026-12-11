@@ -402,7 +402,7 @@ button.primary:hover { background: var(--accent-hover); }
   align-items: center;
   gap: 6px;
 }
-.speech-voice {
+.speech-voice, .effort-select {
   background: var(--surface2);
   color: var(--text2);
   border: 1px solid var(--border);
@@ -1022,6 +1022,35 @@ button.primary:hover { background: var(--accent-hover); }
   line-height: 1.5;
 }
 
+/* ---- MCP servers ---------------------------------------------------------
+   Reuses the skills modal's frame and rows; adds a state line and an on/off button. */
+.mcp-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  border: 1px solid #444;
+  color: var(--text2);
+  margin-left: 6px;
+  white-space: nowrap;
+}
+.mcp-badge.remote { border-color: #a06a1f; color: #e0a64a; }
+.mcp-state { font-size: 12px; color: var(--text2); margin-top: 3px; word-break: break-word; }
+.mcp-state.ok { color: #6fbf73; }
+.mcp-state.bad { color: #e07a6a; }
+.mcp-switch {
+  margin-left: 8px;
+  padding: 3px 10px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid #555;
+  background: #2a2a2a;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+  align-self: center;
+}
+.mcp-switch:disabled { opacity: 0.5; cursor: default; }
+
 .skills-toolbar {
   display: flex;
   align-items: center;
@@ -1368,10 +1397,11 @@ button.primary:hover { background: var(--accent-hover); }
     <div class="attachments" id="skill-chips"></div>
     <div class="model-switcher" id="model-switcher">
       <label class="reasoning-toggle" title="Enable reasoning / chain-of-thought output">
-        <input type="checkbox" id="reasoning-toggle" checked>
+        <input type="checkbox" id="reasoning-toggle" checked onchange="updateEffortControl()">
         <span class="toggle-track"></span>
         <span>Reasoning</span>
       </label>
+      <select id="effort-select" class="effort-select" style="display:none" onchange="onEffortChange()" title="Reasoning effort: how much the model thinks before it answers" aria-label="Reasoning effort"></select>
       <span class="speech-controls">
         <label class="reasoning-toggle" id="speech-toggle-label" style="display:none" title="Speak the model's replies aloud as they are generated (the answer text; reasoning, tool calls and code are not read)">
           <input type="checkbox" id="speech-toggle" onchange="onSpeechToggle()">
@@ -1381,6 +1411,7 @@ button.primary:hover { background: var(--accent-hover); }
         <select id="speech-voice" class="speech-voice" style="display:none" title="Voice of spoken replies" aria-label="Voice of spoken replies"></select>
       </span>
       <button type="button" class="model-value skills-pill" id="skills-pill" style="display:none" onclick="openSkillsModal()" title="Agent Skills the model can use">&#x1F9E9; Skills</button>
+      <button type="button" class="model-value skills-pill" id="mcp-pill" style="display:none" onclick="openMcpModal()" title="MCP servers whose tools the model can use">&#x1F50C; MCP</button>
     </div>
     <div class="input-row">
       <div class="input-wrapper">
@@ -1416,6 +1447,18 @@ button.primary:hover { background: var(--accent-hover); }
   </div>
 </div>
 
+<div class="modal-overlay" id="mcp-modal" onclick="onMcpOverlayClick(event)">
+  <div class="modal skills-modal">
+    <h2>&#x1F50C; MCP servers</h2>
+    <div class="skills-hint">Each server gives the model tools: a browser, files, documentation, the web. Tick the ones this chat may use. A <b>remote</b> server receives what the model sends it; a <b>local</b> one runs on this machine with the server's permissions.</div>
+    <div class="skills-notice" id="mcp-notice" style="display:none"></div>
+    <div class="skills-list" id="mcp-list"></div>
+    <div class="actions">
+      <button type="button" class="primary" onclick="closeMcpModal()">Done</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const chatContainer = document.getElementById('chat-container');
 const messageInput = document.getElementById('message-input');
@@ -1447,11 +1490,26 @@ const VIDEO_ARCHITECTURES = new Set(['wan', 'wan2.1', 'wan2.2', 'minimax-h3', 'l
 // skills support at all. Every read is guarded, so an older server degrades to
 // "no Skills control" rather than to a broken page.
 let currentSkillsCaps = null;
+// What /api/models says about reasoning effort ({ control, levels, default, thinkingTokens }), or
+// null when a level changes nothing on the loaded model. The effort picker beside the
+// Reasoning switch is shown only then, and only while reasoning is on.
+let currentEffortCaps = null;
+// The level the user picked, kept across model loads; a model without that level shows its default.
+let chosenEffort = null;
 // What /api/models says about spoken replies ({ available, voices, reason }), or null.
 // The "Speak replies" toggle is shown only while the loaded model can speak.
 let currentSpeechCaps = null;
 // Skill names sent with the next chat request.
 let selectedSkills = [];
+// Last /api/mcp payload: every catalog server (on or off) and the host's own. Rows are addressed
+// by index from the modal's handlers, never by a name spliced into an attribute.
+let mcpRoster = [];
+let mcpCanManage = false;
+let mcpWorkspace = '';
+// Servers that are on but this chat should not use; a server turned on later is used by default.
+const mcpExcluded = new Set();
+// Servers being started or stopped, so their buttons cannot be pressed twice.
+const mcpBusy = new Set();
 // Last /api/skills payload. The modal's inline handlers address rows by index into
 // skillsRoster, so no attacker-controlled name is ever spliced into an attribute.
 let skillsRoster = [];
@@ -1602,8 +1660,12 @@ async function fetchServerState() {
     // Nullable on purpose: a server without the feature omits the block entirely.
     currentSkillsCaps = (data && typeof data.skills === 'object' && data.skills) ? data.skills : null;
     updateSkillsControl();
+    loadMcp();
     currentSpeechCaps = (data && data.speechOutput && data.speechOutput.available === true) ? data.speechOutput : null;
     updateSpeechControl();
+    currentEffortCaps = (data && data.reasoningEffort && Array.isArray(data.reasoningEffort.levels)
+      && data.reasoningEffort.levels.length > 1) ? data.reasoningEffort : null;
+    updateEffortControl();
     renderEmptyState();
     await createSession();
     return data;
@@ -2236,6 +2298,165 @@ function updateSkillsControl() {
   pill.title = count === null
     ? 'Agent Skills the model can use'
     : count + (count === 1 ? ' skill' : ' skills') + ' available to the model';
+}
+
+// ---- MCP servers ----------------------------------------------------------
+
+async function loadMcp() {
+  try {
+    const res = await fetch('/api/mcp');
+    if (!res.ok) { mcpRoster = []; updateMcpControl(); return; }
+    const data = await res.json();
+    mcpRoster = Array.isArray(data.servers) ? data.servers : [];
+    mcpCanManage = data.canManage === true;
+    mcpWorkspace = typeof data.workspace === 'string' ? data.workspace : '';
+  } catch (e) {
+    mcpRoster = [];
+  }
+  updateMcpControl();
+  if (document.getElementById('mcp-modal').classList.contains('visible')) renderMcpList();
+}
+
+// The servers this chat uses: every server that is on and answered, less the ones unticked.
+function mcpSelection() {
+  return mcpRoster.filter(row => row.enabled && row.connected && !mcpExcluded.has(row.id)).map(row => row.id);
+}
+
+function updateMcpControl() {
+  const pill = document.getElementById('mcp-pill');
+  if (!pill) return;
+  if (mcpRoster.length === 0) { pill.style.display = 'none'; return; }
+  pill.style.display = '';
+  const used = mcpSelection().length;
+  pill.textContent = used > 0 ? '\u{1F50C} MCP: ' + used : '\u{1F50C} MCP';
+  const on = mcpRoster.filter(row => row.enabled).length;
+  pill.title = on === 0 ? 'No MCP server is on' : used + ' of ' + on + ' MCP server(s) in use for this chat';
+}
+
+function openMcpModal() {
+  const overlay = document.getElementById('mcp-modal');
+  overlay.classList.add('visible');
+  renderMcpList();
+  loadMcp();
+}
+
+function closeMcpModal() {
+  document.getElementById('mcp-modal').classList.remove('visible');
+  updateMcpControl();
+}
+
+function onMcpOverlayClick(event) {
+  if (event && event.target && event.target.id === 'mcp-modal') closeMcpModal();
+}
+
+function setMcpNotice(text) {
+  const notice = document.getElementById('mcp-notice');
+  notice.textContent = text || '';
+  notice.style.display = text ? '' : 'none';
+}
+
+function renderMcpList() {
+  const list = document.getElementById('mcp-list');
+  list.innerHTML = '';
+  if (!mcpCanManage) {
+    setMcpNotice('Only a browser on the server\'s own machine can turn servers on or off. Start the server with --mcp <id> to turn one on.');
+  }
+  mcpRoster.forEach((row, idx) => {
+    const item = document.createElement('div');
+    item.className = 'skill-row';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = row.enabled && row.connected && !mcpExcluded.has(row.id);
+    box.disabled = !(row.enabled && row.connected);
+    box.title = box.disabled ? 'Turn the server on first' : 'Use this server\'s tools in this chat';
+    box.setAttribute('onchange', 'toggleMcpUse(' + idx + ', this.checked)');
+    item.appendChild(box);
+
+    const body = document.createElement('div');
+    body.className = 'skill-row-body';
+    const name = document.createElement('div');
+    name.className = 'skill-name';
+    name.textContent = row.name || row.id;
+    const badge = document.createElement('span');
+    badge.className = 'mcp-badge' + (row.remote ? ' remote' : '');
+    badge.textContent = row.remote ? 'remote' : (row.usesNetwork ? 'local, uses the web' : 'local');
+    name.appendChild(badge);
+    if (row.category) {
+      const cat = document.createElement('span');
+      cat.className = 'mcp-badge';
+      cat.textContent = row.category;
+      name.appendChild(cat);
+    }
+    body.appendChild(name);
+    const desc = document.createElement('div');
+    desc.className = 'skill-desc';
+    desc.textContent = row.description || '';
+    body.appendChild(desc);
+    const state = document.createElement('div');
+    state.className = 'mcp-state';
+    if (mcpBusy.has(row.id)) {
+      state.textContent = row.enabled ? 'Turning off...' : 'Starting... (the first start can take a minute)';
+    } else if (row.enabled && row.connected) {
+      state.className += ' ok';
+      state.textContent = 'On: ' + row.tools + (row.tools === 1 ? ' tool' : ' tools')
+        + (row.usesWorkspace && mcpWorkspace ? ' - works in ' + mcpWorkspace : '');
+    } else if (row.enabled) {
+      state.className += ' bad';
+      state.textContent = 'Did not start: ' + (row.error || 'no reason given');
+    } else if (row.unavailable) {
+      state.className += ' bad';
+      state.textContent = 'Cannot start here: ' + row.unavailable;
+    } else {
+      const needs = (row.requires || []).filter(need => need.optional);
+      state.textContent = 'Off' + (needs.length ? ' (optional: ' + needs.map(need => need.label + ' in ' + need.envVar).join(', ') + ')' : '')
+        + (mcpCanManage ? '' : ' - start the server with --mcp ' + row.id);
+    }
+    body.appendChild(state);
+    item.appendChild(body);
+
+    if (mcpCanManage) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'mcp-switch';
+      button.textContent = row.enabled ? 'Turn off' : 'Turn on';
+      button.disabled = mcpBusy.has(row.id) || (!row.enabled && (!row.catalog || !!row.unavailable));
+      button.setAttribute('onclick', 'switchMcp(' + idx + ')');
+      item.appendChild(button);
+    }
+    list.appendChild(item);
+  });
+}
+
+function toggleMcpUse(idx, checked) {
+  const row = mcpRoster[idx];
+  if (!row) return;
+  if (checked) mcpExcluded.delete(row.id); else mcpExcluded.add(row.id);
+  updateMcpControl();
+}
+
+async function switchMcp(idx) {
+  const row = mcpRoster[idx];
+  if (!row || mcpBusy.has(row.id)) return;
+  const on = !row.enabled;
+  mcpBusy.add(row.id);
+  setMcpNotice('');
+  renderMcpList();
+  try {
+    const res = await fetch('/api/mcp/' + encodeURIComponent(row.id), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-TensorSharp-Mcp': '1' },
+      body: JSON.stringify({ enabled: on }),
+    });
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok) setMcpNotice((data && data.error) || ('HTTP ' + res.status));
+    else if (on) mcpExcluded.delete(row.id);
+  } catch (e) {
+    setMcpNotice('Could not reach the server: ' + (e && e.message ? e.message : e));
+  } finally {
+    mcpBusy.delete(row.id);
+    await loadMcp();
+  }
 }
 
 function renderSkillChips() {
@@ -3832,11 +4053,17 @@ async function requestAssistantResponse() {
 
     const reasoningOn = document.getElementById('reasoning-toggle').checked;
     const chatPayload = { messages: chatHistory, maxTokens: serverDefaultMaxTokens, think: reasoningOn, replaceActive: true };
+    const effort = reasoningOn ? effortRequestField() : null;
+    if (effort) chatPayload.reasoning_effort = effort;
     if (currentSessionId) {
       chatPayload.sessionId = currentSessionId;
     }
     if (selectedSkills.length > 0) {
       chatPayload.skills = selectedSkills.slice();
+    }
+    // Only when the host has MCP servers on: then the list says which of them this chat uses.
+    if (mcpRoster.some(row => row.enabled)) {
+      chatPayload.mcp_servers = mcpSelection();
     }
     if (needsCacheReset) {
       chatPayload.newChat = true;
@@ -4252,6 +4479,56 @@ function addAssistantBubble() {
 // click (browsers start audio only from a user gesture); the finished reply is a WAV
 // under /uploads that the bubble keeps as a player and a download, also once the
 // chat history carries it back (audioUrl / audioSeconds / audioId on the message).
+
+const EFFORT_LABELS = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high' };
+
+/** The effort picker: the loaded model's levels, shown while reasoning is on. */
+function updateEffortControl() {
+  const select = document.getElementById('effort-select');
+  const reasoningOn = document.getElementById('reasoning-toggle').checked;
+  if (!currentEffortCaps) {
+    select.style.display = 'none';
+    select.innerHTML = '';
+    return;
+  }
+  const caps = currentEffortCaps;
+  const tokens = caps.thinkingTokens || {};
+  select.innerHTML = '';
+  // A model that chooses for itself when no level is named (default null) offers that as "Auto".
+  if (!caps.default) {
+    const auto = document.createElement('option');
+    auto.value = '';
+    auto.textContent = 'Effort: Auto';
+    auto.title = 'The model decides how much to think';
+    select.appendChild(auto);
+  }
+  caps.levels.forEach(level => {
+    const option = document.createElement('option');
+    option.value = level;
+    const label = EFFORT_LABELS[level] || level;
+    option.textContent = 'Effort: ' + label + (level === caps.default ? ' (default)' : '');
+    option.title = tokens[level]
+      ? 'Thinks at most ' + tokens[level].toLocaleString() + ' tokens before it answers'
+      : (caps.control === 'budget' ? 'Thinks as long as it needs' : 'The model\'s own ' + label.toLowerCase() + ' reasoning level');
+    select.appendChild(option);
+  });
+  const wanted = chosenEffort !== null && (chosenEffort === '' ? !caps.default : caps.levels.includes(chosenEffort))
+    ? chosenEffort : (caps.default || '');
+  select.value = wanted;
+  select.style.display = reasoningOn ? '' : 'none';
+}
+
+function onEffortChange() {
+  chosenEffort = document.getElementById('effort-select').value;
+}
+
+/** The request's reasoning_effort: the picked level, or null for the model's default (sent as nothing, so the
+ * prompt is the one a request without a level renders and the warmed prefix still applies). */
+function effortRequestField() {
+  if (!currentEffortCaps) return null;
+  const value = document.getElementById('effort-select').value;
+  return value && value !== currentEffortCaps.default ? value : null;
+}
 
 function updateSpeechControl() {
   const label = document.getElementById('speech-toggle-label');

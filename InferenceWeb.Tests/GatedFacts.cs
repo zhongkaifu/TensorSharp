@@ -44,6 +44,10 @@ namespace InferenceWeb.Tests
             catch { return 0; }
         });
 
+        /// <summary>The CUDA devices the process sees: GPUs, whatever GGML_CUDA_DEVICES makes of them for ggml-cuda (0 without
+        /// the CUDA backend).</summary>
+        public static int CudaDeviceCount => CudaDevices.Value;
+
         /// <summary>Skip reason for a test that spreads work over <paramref name="count"/> CUDA devices.</summary>
         public static string CudaDevicesSkip(int count) =>
             CudaSkip ?? (CudaDevices.Value >= count ? null : $"Requires {count} CUDA devices; {CudaDevices.Value} visible.");
@@ -305,6 +309,10 @@ namespace InferenceWeb.Tests
                 $"{TensorSharp.Models.Architecture.BackendNames.Describe(descriptor.Serving.Backends)}; this process pins " +
                 $"{TensorSharp.Models.Architecture.BackendNames.OptionName(pinned)} (TS_TEST_GGML_BACKEND), which its model refuses at load.";
         }
+
+        /// <summary>The devices the pinned GGML backend addresses (ggml-cuda's GGML_CUDA_DEVICES=N makes N of fewer GPUs); 0
+        /// without one.</summary>
+        public static int GgmlDeviceCount => PinnedGgmlDevices.Value;
 
         private static readonly Lazy<int> PinnedGgmlDevices = new(() =>
         {
@@ -661,6 +669,26 @@ namespace InferenceWeb.Tests
     }
 
     /// <summary>
+    /// One row of theory data that spreads a <c>backend</c> model over <c>devices</c> devices: skips visibly unless the
+    /// pinned backend addresses that many (<see cref="TestGates.GgmlDevicesSkip"/>), while the theory's rows that need
+    /// fewer run. The row form of <see cref="GgmlTheoryAttribute.Devices"/>, for a theory whose rows place the model
+    /// differently (--tp 2 beside --tp 4, or a layer split beside the hybrid).
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Method, AllowMultiple = true)]
+    public sealed class GgmlDevicesInlineDataAttribute : DataAttribute
+    {
+        private readonly object[] _data;
+
+        public GgmlDevicesInlineDataAttribute(BackendType backend, int devices, params object[] data)
+        {
+            _data = data;
+            Skip = TestGates.GgmlDevicesSkip(backend, devices);
+        }
+
+        public override IEnumerable<object[]> GetData(System.Reflection.MethodInfo testMethod) => new[] { _data };
+    }
+
+    /// <summary>
     /// One row of theory data that launches a kernel module's sm_80+ tensor-core kernels: skips visibly
     /// where the loaded <c>module</c> has no body for them (<see cref="TestGates.TensorCoreKernelsSkip"/>),
     /// while the theory's other rows run. The row form of <see cref="CudaFactAttribute.TensorCoreModule"/>,
@@ -749,6 +777,15 @@ namespace InferenceWeb.Tests
             RequiresValue = backend.ToString();
             Skip = TestGates.GgmlPinSkip(backend);
         }
+
+        /// <summary>Devices the test spreads the model over (a tensor-parallel group or whole-layer stages); also skips
+        /// unless the pinned backend addresses that many (<see cref="TestGates.GgmlDevicesSkip"/>).</summary>
+        public int Devices
+        {
+            get => _devices;
+            set { _devices = value; Skip ??= TestGates.GgmlDevicesSkip(GgmlBackend, value); }
+        }
+        private int _devices;
     }
 
     /// <summary>[Theory] variant of <see cref="GgmlFactAttribute"/>. A skipped theory

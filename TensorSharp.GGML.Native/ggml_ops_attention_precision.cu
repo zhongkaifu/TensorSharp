@@ -5,6 +5,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda/common.cuh"
+#include "tsg_cuda_device.cuh"
 #include <cublasLt.h>
 #include <algorithm>
 #include <atomic>
@@ -740,7 +741,7 @@ void tsg_attention_cuda_compute(ggml_tensor * dst, ggml_backend_t backend) {
     ggml_custom_op_params params;
     std::memcpy(&params, dst->op_params, sizeof(params));
     const auto & desc = *static_cast<const tsg_dsv4_fused_desc *>(params.userdata);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     if (desc.kind == TSG_ATTN_VISION_F32) {
         const auto q = tensor_view(dst->src[0]), k = tensor_view(dst->src[1]), v = tensor_view(dst->src[2]);
         GGML_ASSERT((q.ne[0] == 64 || q.ne[0] == 72) && (q.ne[1] + 127) / 128 <= INT_MAX && q.ne[2] <= 65535 && q.ne[3] <= 65535);
@@ -861,7 +862,7 @@ bool tsg_vision_mma_supported(ggml_backend_t backend) {
         return false;
     const auto * context = static_cast<const ggml_backend_cuda_context *>(backend->context);
     int major = 0;
-    return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, context->device) == cudaSuccess
+    return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, tsg_cuda_ordinal(context->device)) == cudaSuccess
         && major >= 8;
 }
 
@@ -973,7 +974,7 @@ void tsg_linear_f16_cuda_compute(ggml_tensor * dst, ggml_backend_t backend) {
     auto * context = static_cast<ggml_backend_cuda_context *>(backend->context);
     const int device = context->device;
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    CUDA_CHECK(cudaSetDevice(device));
+    CUDA_CHECK(tsg_cuda_set_device(device));
     const cudaStream_t stream = context->stream(device, 0);
     ggml_custom_op_params params;
     std::memcpy(&params, dst->op_params, sizeof(params));

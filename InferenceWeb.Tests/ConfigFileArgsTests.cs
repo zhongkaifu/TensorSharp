@@ -131,6 +131,8 @@ public class ConfigFileArgsTests : IDisposable
         "lora", "lora-scale", "lora-config",
         // Text-model LoRA directory (TextLoraHostOptions): server-only.
         "loras-dir",
+        // ContextCompactionOptions.Flag and McpConfig.Flag: server-only.
+        "context-compaction", "mcp-config",
         "upload-max-mb", "upload-quota-mb", "upload-ttl-hours",
         "skills-dir", "skill", "list-skills", "no-skills", "skills-no-discovery",
         "skills-allow-exec", "skills-max-rounds", "skills-sandbox", "skills-allow-network",

@@ -1,0 +1,69 @@
+[
+ {
+  "case": "get-sum",
+  "prompt": "Use the get-sum tool to add 1234 and 8766. What is the result?",
+  "expect": [
+   "10000"
+  ],
+  "tools": [
+   "get-sum"
+  ]
+ },
+ {
+  "case": "echo",
+  "prompt": "Call the echo tool with the message 'amber-falcon-58' and tell me exactly what it returned.",
+  "expect": [
+   "amber-falcon-58"
+  ],
+  "tools": [
+   "echo"
+  ]
+ },
+ {
+  "case": "env-allow-list",
+  "prompt": "Call the get-env tool. Is there an environment variable named TS_E2E_FAKE_SECRET in its output? Answer PRESENT or ABSENT, then say whether a variable named HOME is listed (yes or no).",
+  "expect": [
+   "ABSENT"
+  ],
+  "tools": [
+   "get-env"
+  ]
+ },
+ {
+  "case": "long-running",
+  "prompt": "Run the trigger-long-running-operation tool with duration 3 and steps 3, then tell me whether it completed.",
+  "expect_any": [
+   "complete",
+   "finished",
+   "done",
+   "succeeded"
+  ],
+  "tools": [
+   "trigger-long-running-operation"
+  ]
+ },
+ {
+  "case": "image",
+  "prompt": "Call the get-tiny-image tool and tell me what kind of content it returned.",
+  "expect_any": [
+   "image",
+   "logo",
+   "png"
+  ],
+  "tools": [
+   "get-tiny-image"
+  ]
+ },
+ {
+  "case": "structured",
+  "prompt": "Use the get-structured-content tool for the location New York and report the temperature it gives.",
+  "expect_any": [
+   "temperature",
+   "\u00b0",
+   "degrees"
+  ],
+  "tools": [
+   "get-structured-content"
+  ]
+ }
+]

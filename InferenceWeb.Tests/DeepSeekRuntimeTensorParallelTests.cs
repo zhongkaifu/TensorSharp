@@ -378,22 +378,22 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     /// <summary>--tp 2 / 4 on ggml_cuda's per-rank graphs (the ranks' plans run together, the partials summed on the devices or
     /// through host staging) against one GPU, by the same rules.</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData("v41-f32/decode", 2, 2)]
-    [InlineData("v41/sparse", 2, 2)]
-    [InlineData("v41/greedy", 2, 2)]
-    [InlineData("v41/decode", 4, 4)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 2, "v41-f32/decode", 2, 2)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 2, "v41/sparse", 2, 2)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 2, "v41/greedy", 2, 2)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 4, "v41/decode", 4, 4)]
     public void RanksMatchOneDeviceOnGgmlCuda(string caseName, int tp, int groups)
         => Compare($"{caseName} tp {tp} (groups {groups}) on ggml_cuda", caseName, f => Run(caseName, BackendType.GgmlCuda, 1, groups: groups, forced: f),
             f => Run(caseName, BackendType.GgmlCuda, tp, groups: groups, forced: f));
 
-    [GgmlTheory(BackendType.GgmlCuda)]
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
     [InlineData("v41/sparse")]
     [InlineData("v41/steps-uneven")]
     public void RanksRunTheRowReplayAsOneDeviceOnGgmlCuda(string caseName)
         => Compare($"{caseName}@yoco tp 2 on ggml_cuda", caseName, f => Run(caseName, BackendType.GgmlCuda, 1, yoco: true, forced: f),
             f => Run(caseName, BackendType.GgmlCuda, 2, yoco: true, forced: f));
 
-    [GgmlTheory(BackendType.GgmlCuda)]
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 4)]
     [InlineData("v41/sparse", true)]
     public void HybridMatchesOneDeviceOnGgmlCuda(string caseName, bool yoco)
         => Compare($"{caseName}{(yoco ? "@yoco" : "")} tp 2 x stages 2 on ggml_cuda", caseName, f => Run(caseName, BackendType.GgmlCuda, 1, yoco: yoco, forced: f),
@@ -402,7 +402,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     /// <summary>Per-rank graphs whose weights cannot fit a device are refused at load, before any weight is uploaded, naming the
     /// placement and the short device (the 1017 as --layer-split 2 --tp 2 had aborted part way through its preload); with room
     /// on every device the same load is not refused. The devices' memory comes from the seam.</summary>
-    [GgmlFact(BackendType.GgmlCuda)]
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
     public void RankGraphWeightsThatCannotFitAreRefusedAtLoad()
     {
         string path = WriteFixture("v41", 2);
@@ -427,12 +427,12 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     /// <summary>The cut inside the spans a later stage reads (<see cref="ACutInsideTheSpansALaterStageReadsMatchesOneDevice"/>)
     /// on ggml_cuda: the hybrid over four GPUs and the layer split alone over two, against one GPU by the rules above.</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData("v41/decode", 2, true)]
-    [InlineData("v41/decode", 1, true)]
-    [InlineData("v41/greedy", 2, true)]
-    [InlineData("v41-f32/decode", 2, true)]
-    [InlineData("v41/decode", 2, false)]
-    [InlineData("v41/decode", 1, false)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 4, "v41/decode", 2, true)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 2, "v41/decode", 1, true)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 4, "v41/greedy", 2, true)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 4, "v41-f32/decode", 2, true)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 4, "v41/decode", 2, false)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 2, "v41/decode", 1, false)]
     public void ACutInsideTheSpansALaterStageReadsMatchesOneDeviceOnGgmlCuda(string caseName, int tp, bool span)
     {
         string fixture = span ? DeepSeek4RuntimeGoldensTests.Spec(caseName).Fixture.Replace("v41", "v41-hybspan") : null;
@@ -444,10 +444,10 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     /// <summary>A placement's request after a KV reset (the CLI's and the benchmark's path: on ggml_cuda the reset keeps the
     /// cached graphs where the device copies stay) answers bit for bit as its first request did.</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData("v41/decode", 2, 2, 4)]
-    [InlineData("v41/decode", 2, 2, 0)]
-    [InlineData("v41/decode", 1, 2, 4)]
-    [InlineData("v41/decode", 4, 1, 0)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 4, "v41/decode", 2, 2, 4)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 4, "v41/decode", 2, 2, 0)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 2, "v41/decode", 1, 2, 4)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 4, "v41/decode", 4, 1, 0)]
     public void ARequestAfterAResetAnswersAsTheFirstOnGgmlCuda(string caseName, int tp, int stages, int cut)
     {
         DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec(caseName);

@@ -374,6 +374,7 @@ public sealed class AnthropicMessagesAdapter
             allowTools: !request.ToolsDisabled, codeRunner: _codeRunner,
             workspace: workspaceLease?.Workspace, logger: logger,
             multiAgent: SkillSelectionParser.ParseMultiAgent(body),
+            mcpServers: SkillSelectionParser.ParseMcpServers(body),
             clientRunsToolLoop: clientRunsToolLoop);
         if (unknownSkills.Count > 0)
         {

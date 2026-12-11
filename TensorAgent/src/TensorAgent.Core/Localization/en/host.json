@@ -79,5 +79,7 @@
   "host.license.required": "{model} downloads only after you accept its license terms ({license}).",
   "host.license.loraRequired": "{lora} is a derivative of {model} under the same license ({license}): it downloads after you accept that license for {model} (on the Models page).",
   "host.license.changed": "The license terms of {model} have changed. Read them again and accept the current version.",
-  "host.license.notRequired": "{model} has no license terms to accept."
+  "host.license.notRequired": "{model} has no license terms to accept.",
+  "host.mcp.notFound": "no MCP server '{id}'",
+  "host.mcp.badBody": "send {\"enabled\": true} or {\"enabled\": false}"
 }

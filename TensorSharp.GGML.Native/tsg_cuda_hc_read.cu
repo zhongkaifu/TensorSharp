@@ -14,6 +14,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 #include "ggml-cuda/common.cuh"
+#include "tsg_cuda_device.cuh"
 #include "ggml-cuda/quantize.cuh"
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/vecdotq.cuh"
@@ -476,7 +477,7 @@ void tsg_hc_read::compute(ggml_tensor* dst, ggml_backend_t backend)
     const auto* d = static_cast<const tsg_dsv4_fused_desc*>(params.userdata);
     auto* ctx = static_cast<ggml_backend_cuda_context*>(backend->context);
     const int rows = d->i0;
-    CUDA_CHECK(cudaSetDevice(ctx->device));
+    CUDA_CHECK(tsg_cuda_set_device(ctx->device));
     const cudaStream_t stream = ctx->stream(ctx->device, 0);
     float* buffer = static_cast<float*>(dst->data);
     const auto f32 = [](const ggml_tensor* t) { return static_cast<const float*>(t->data); };

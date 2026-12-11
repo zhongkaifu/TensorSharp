@@ -138,6 +138,40 @@ public sealed class ConversationStoreTests : IDisposable
     }
 
     [Fact]
+    public void RecorderKeepsTheLevelATurnWithReasoningOnNamed()
+    {
+        var store = new ConversationStore(_dir);
+        Conversation conversation = store.Create();
+        var recorder = new ConversationRecorder(store);
+        recorder.Bind("effort-session", conversation.Id);
+        string Level() => new ConversationStore(_dir).Load(conversation.Id)!.ReasoningEffort ?? "(default)";
+
+        recorder.Record("effort-session", JsonSerializer.Deserialize<JsonElement>(
+            """{"messages":[{"role":"user","content":"a"}],"think":true,"reasoning_effort":" Low "}"""));
+        Assert.Equal("low", Level());
+        // A turn with reasoning off names no level and says nothing about the chat's.
+        recorder.Record("effort-session", JsonSerializer.Deserialize<JsonElement>(
+            """{"messages":[{"role":"user","content":"b"}],"think":false}"""));
+        Assert.Equal("low", Level());
+        // With reasoning on and no level, the chat runs at the model's default.
+        recorder.Record("effort-session", JsonSerializer.Deserialize<JsonElement>(
+            """{"messages":[{"role":"user","content":"c"}],"think":true}"""));
+        Assert.Equal("(default)", Level());
+        // A value no level is spelled as is not kept.
+        recorder.Record("effort-session", JsonSerializer.Deserialize<JsonElement>(
+            """{"messages":[{"role":"user","content":"d"}],"think":true,"reasoning_effort":"max"}"""));
+        Assert.Equal("(default)", Level());
+    }
+
+    [Fact]
+    public void ASettingsLevelNoRequestCouldNameReadsAsTheModelsDefault()
+    {
+        Assert.Null(new AppSettings().ReasoningEffortLevel());
+        Assert.Equal("xhigh", new AppSettings { ReasoningEffort = "XHigh" }.ReasoningEffortLevel());
+        Assert.Null(new AppSettings { ReasoningEffort = "max" }.ReasoningEffortLevel());
+    }
+
+    [Fact]
     public void ListIsNewestFirstAndSurvivesRestart()
     {
         var store = new ConversationStore(_dir);

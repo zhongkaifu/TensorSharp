@@ -8,6 +8,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda/common.cuh"
+#include "tsg_cuda_device.cuh"
 #include "../TensorSharp.Backends.Cuda/native/kernels/tensorsharp_graph_qsa_attention.cuh"
 
 #include <cub/block/block_radix_sort.cuh>
@@ -524,7 +525,7 @@ bool tsg_qsa_decode_stable_top_k_supported(ggml_backend_t backend, int64_t pools
 void tsg_qsa_keys_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
 {
     auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     ggml_custom_op_params params;
     std::memcpy(&params, dst->op_params, sizeof(params));
     const auto* desc = static_cast<const tsg_dsv4_fused_desc*>(params.userdata);
@@ -552,7 +553,7 @@ void tsg_qsa_keys_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
 void tsg_qsa_selected_cuda_compute(ggml_tensor* dst, ggml_backend_t backend)
 {
     auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     const cudaStream_t stream = context->stream(context->device, 0);
     ggml_custom_op_params params;
     std::memcpy(&params, dst->op_params, sizeof(params));

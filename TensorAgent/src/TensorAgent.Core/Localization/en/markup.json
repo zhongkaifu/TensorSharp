@@ -46,5 +46,9 @@
   "markup.model.manage": "Manage models",
   "markup.model.manageHint": "download, switch",
   "markup.loras.title": "LoRA plug-ins",
-  "markup.loras.hint": "They apply from the next picture. One speed plug-in at a time; styles and edits combine with it."
+  "markup.loras.hint": "They apply from the next picture. One speed plug-in at a time; styles and edits combine with it.",
+  "markup.nav.mcp": "MCP servers",
+  "markup.nav.mcpHint": "web, docs, files",
+  "markup.mcp.title": "MCP servers",
+  "markup.mcp.hint": "Each server that is on gives the model tools in every chat. A remote one receives what the model sends it; a local one runs on this device."
 }

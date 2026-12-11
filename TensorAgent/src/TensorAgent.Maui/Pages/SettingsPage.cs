@@ -198,6 +198,12 @@ public sealed class SettingsPage : ContentPage
             Loc.T("settings.generation.reasoning.detail"),
             settings.ThinkByDefault,
             on => _app.Settings.Update(s => { s.ThinkByDefault = on; return s; })));
+        // Saved like the reasoning switch: the page seeds each new chat from it, and the next
+        // warm-up renders the system turn with it (a template that reads the level puts it there).
+        _body.Add(Choice(Loc.T("settings.generation.effort.title"),
+            Loc.T("settings.generation.effort.detail"),
+            settings.ReasoningEffort ?? string.Empty, EffortRungs(),
+            v => _app.Settings.Update(s => { s.ReasoningEffort = v; return s; })));
         // Through Apply like the sandbox switches. It used to save the file and nothing
         // else, so the engine that was standing kept the old policy until the next model
         // load, while AgentAppHost.ApplySpeculationSetting -- written to move the running
@@ -518,6 +524,16 @@ public sealed class SettingsPage : ContentPage
     /// the labels are what the user is likely to have seen on a model card.
     /// </para>
     /// </summary>
+    /// <summary>The reasoning-effort levels, lowest first after the model's own default (an empty value).</summary>
+    private static (string Value, string Label)[] EffortRungs() => new[]
+    {
+        ("", Loc.T("settings.generation.effort.default")),
+        ("low", Loc.T("settings.generation.effort.low")),
+        ("medium", Loc.T("settings.generation.effort.medium")),
+        ("high", Loc.T("settings.generation.effort.high")),
+        ("xhigh", Loc.T("settings.generation.effort.xhigh")),
+    };
+
     private static readonly (string Value, string Label)[] KvCacheRungs =
     {
         ("f16", "FP16"),

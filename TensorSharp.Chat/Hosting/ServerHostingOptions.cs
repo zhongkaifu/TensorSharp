@@ -72,8 +72,10 @@ namespace TensorSharp.Server.Hosting
             MultiAgentOptions? multiAgent = null,
             TensorSharp.Models.Video.VideoCanvasPolicy videoCanvasPolicy = TensorSharp.Models.Video.VideoCanvasPolicy.ModelRecipe,
             string? loraDirectory = null,
-            TensorSharp.Runtime.ChatTemplateFile? chatTemplate = null)
+            TensorSharp.Runtime.ChatTemplateFile? chatTemplate = null,
+            ContextCompactionOptions? contextCompaction = null)
         {
+            ContextCompaction = contextCompaction ?? ContextCompactionOptions.Default;
             ChatTemplate = chatTemplate;
             LoraDirectory = loraDirectory;
             VideoCanvasPolicy = videoCanvasPolicy;
@@ -519,6 +521,35 @@ namespace TensorSharp.Server.Hosting
         /// to <see cref="StartupModelPath"/> only (see <c>ModelService.ChatTemplateOverride</c>).
         /// </summary>
         public TensorSharp.Runtime.ChatTemplateFile? ChatTemplate { get; }
+
+        /// <summary>
+        /// What the host does with a conversation that outgrows the model's context window
+        /// (<c>--context-compaction</c> / <c>TS_CONTEXT_COMPACTION</c>): summarize the oldest
+        /// part (the default) or drop it.
+        /// </summary>
+        public ContextCompactionOptions ContextCompaction { get; }
+
+        /// <summary>
+        /// The operator's MCP servers (<c>--mcp-config</c> / <c>TS_MCP_CONFIG</c>), connected at startup;
+        /// null when none is configured. Their tools are offered to every request that offers host
+        /// tools (see <c>SkillRequestPlan.Create</c>).
+        /// </summary>
+        public TensorSharp.AgentHost.Mcp.McpToolHost? Mcp { get; private set; }
+
+        /// <summary>
+        /// The MCP configuration read at startup (<c>--mcp-config</c> / <c>TS_MCP_CONFIG</c>), already
+        /// checked; null when none is configured. The host starts <see cref="Mcp"/> from it.
+        /// </summary>
+        public TensorSharp.AgentHost.Mcp.McpConfig? McpConfig { get; init; }
+
+        /// <summary>Attach the started MCP servers. Called once, by the host, before it serves requests.</summary>
+        public void AttachMcp(TensorSharp.AgentHost.Mcp.McpToolHost? mcp) => Mcp = mcp;
+
+        /// <summary>
+        /// The directory catalog MCP servers that work on files (filesystem, git) are given: the one the
+        /// host was started in.
+        /// </summary>
+        public string McpWorkspace { get; init; } = System.Environment.CurrentDirectory;
 
         /// <summary>True when the file logger should be wired in.</summary>
         public bool FileLoggingEnabled { get; }

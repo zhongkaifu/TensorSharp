@@ -330,6 +330,8 @@ public sealed class Conversation
     /// <summary>Catalog id of the model the conversation was held with.</summary>
     [JsonPropertyName("modelId")] public string? ModelId { get; set; }
     [JsonPropertyName("think")] public bool Think { get; set; }
+    /// <summary>The reasoning-effort level the chat thinks at, or null for the model's default.</summary>
+    [JsonPropertyName("reasoningEffort")] public string? ReasoningEffort { get; set; }
     [JsonPropertyName("skills")] public List<string> Skills { get; set; } = new();
     /// <summary>Only these explicitly selected personal knowledge collections may be retrieved for this chat.</summary>
     [JsonPropertyName("knowledgeCollections")] public List<string> KnowledgeCollections { get; set; } = new();

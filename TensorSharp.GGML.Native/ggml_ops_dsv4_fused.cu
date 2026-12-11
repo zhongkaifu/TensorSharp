@@ -42,6 +42,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 #include "ggml-cuda/common.cuh"   // ggml_backend_cuda_context (stream access)
+#include "tsg_cuda_device.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -637,7 +638,7 @@ static void tsg_dsv4_backend_event_wait(ggml_backend_t backend, ggml_backend_eve
 static void tsg_dsv4_backend_synchronize(ggml_backend_t backend)
 {
     auto * c = (tsg_dsv4_backend_ctx *) backend->context;
-    CUDA_CHECK(cudaSetDevice(c->device));
+    CUDA_CHECK(tsg_cuda_set_device(c->device));
     // A successful submission does not guarantee successful execution. Surface
     // asynchronous kernel errors here instead of losing them until a later
     // peer copy or request touches this CUDA context.
@@ -651,7 +652,7 @@ static void tsg_dsv4_backend_synchronize(ggml_backend_t backend)
 static enum ggml_status tsg_dsv4_backend_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph)
 {
     auto * c = (tsg_dsv4_backend_ctx *) backend->context;
-    CUDA_CHECK(cudaSetDevice(c->device));
+    CUDA_CHECK(tsg_cuda_set_device(c->device));
     cudaStream_t stream = tsg_dsv4_backend_stream(c);
 
     int run_start = -1;     // first node of the pending run of ordinary nodes
@@ -996,7 +997,7 @@ void * tsg_cuda_upload_fence(ggml_backend_t backend, void * fence)
     int device = -1;
     auto * cc = (ggml_backend_cuda_context *) backend->context;
     device = cc->device;
-    CUDA_CHECK(cudaSetDevice(device));
+    CUDA_CHECK(tsg_cuda_set_device(device));
     cudaEvent_t e = (cudaEvent_t) fence;
     if (e == nullptr) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventRecord(e, cc->stream(device, 0)));
@@ -1022,7 +1023,7 @@ void tsg_cuda_oneshot_mark(ggml_backend_t backend)
     cudaStream_t stream = tsg_cuda_backend_stream(backend, &device);
     if (device < 0 || device >= 64) return;
     std::lock_guard<std::mutex> lk(tsg_cuda_oneshot_mu);
-    CUDA_CHECK(cudaSetDevice(device));
+    CUDA_CHECK(tsg_cuda_set_device(device));
     if (tsg_cuda_oneshot_events[device] == nullptr)
         CUDA_CHECK(cudaEventCreateWithFlags(&tsg_cuda_oneshot_events[device], cudaEventDisableTiming));
     CUDA_CHECK(cudaEventRecord(tsg_cuda_oneshot_events[device], stream));
@@ -1052,7 +1053,7 @@ void tsg_cuda_fence_free(void * fence)
 struct tsg_cuda_link
 {
     int from = -1, to = -1;
-    bool peer = false;                // one device: a device copy, no staging buffer
+    bool peer = false;                // one GPU (one device, or emulated devices sharing it): a device copy, no staging
     cudaEvent_t produced = nullptr;   // on `from`: the rows (or their staged copy) are ready
     cudaEvent_t consumed = nullptr;   // on `to`: the copy out of them is done (the source and the buffer may be reused)
     void * staging = nullptr;
@@ -1071,13 +1072,13 @@ static tsg_cuda_link * tsg_cuda_link_for(int from, int to)
     auto * l = new tsg_cuda_link();
     l->from = from;
     l->to = to;
-    l->peer = from == to;
-    CUDA_CHECK(cudaSetDevice(from));
+    l->peer = tsg_cuda_same_gpu(from, to);
+    CUDA_CHECK(tsg_cuda_set_device(from));
     CUDA_CHECK(cudaEventCreateWithFlags(&l->produced, cudaEventDisableTiming));
-    CUDA_CHECK(cudaSetDevice(to));
+    CUDA_CHECK(tsg_cuda_set_device(to));
     CUDA_CHECK(cudaEventCreateWithFlags(&l->consumed, cudaEventDisableTiming));
-    std::fprintf(stderr, "  Layer split (ggml_cuda): stage rows GPU %d -> GPU %d %s, ordered on the devices (no host wait).\n",
-                 from, to, from == to ? "within the device" : "through a page-locked host buffer");
+    std::fprintf(stderr, "  Layer split (ggml_cuda): stage rows device %d -> device %d %s, ordered on the devices (no host wait).\n",
+                 from, to, l->peer ? "within the GPU" : "through a page-locked host buffer");
     tsg_cuda_links.push_back(l);
     return l;
 }
@@ -1110,7 +1111,7 @@ void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * sr
         const size_t had = l->staging_bytes;
         if (l->staging != nullptr)
         {
-            if (l->consumed_recorded) { CUDA_CHECK(cudaSetDevice(dst_device)); CUDA_CHECK(cudaEventSynchronize(l->consumed)); }
+            if (l->consumed_recorded) { CUDA_CHECK(tsg_cuda_set_device(dst_device)); CUDA_CHECK(cudaEventSynchronize(l->consumed)); }
             CUDA_CHECK(cudaFreeHost(l->staging));
             l->staging = nullptr;
             l->staging_bytes = 0;
@@ -1118,14 +1119,14 @@ void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * sr
         // Doubled (at least): a page-locked free waits for every device, and a prompt's growing rows otherwise paid it often.
         const size_t want = std::max(bytes, 2 * had);
         const size_t size = (want + (size_t(1) << 20) - 1) & ~((size_t(1) << 20) - 1);
-        CUDA_CHECK(cudaSetDevice(src_device));
+        CUDA_CHECK(tsg_cuda_set_device(src_device));
         CUDA_CHECK(cudaHostAlloc(&l->staging, size, cudaHostAllocPortable));
         l->staging_bytes = size;
     }
-    CUDA_CHECK(cudaSetDevice(src_device));
+    CUDA_CHECK(tsg_cuda_set_device(src_device));
     if (staged) CUDA_CHECK(cudaMemcpyAsync(l->staging, src->data, bytes, cudaMemcpyDeviceToHost, src_stream));
     CUDA_CHECK(cudaEventRecord(l->produced, src_stream));
-    CUDA_CHECK(cudaSetDevice(dst_device));
+    CUDA_CHECK(tsg_cuda_set_device(dst_device));
     CUDA_CHECK(cudaStreamWaitEvent(dst_stream, l->produced, 0));
     if (staged) CUDA_CHECK(cudaMemcpyAsync(r->data, l->staging, bytes, cudaMemcpyHostToDevice, dst_stream));
     else CUDA_CHECK(cudaMemcpyAsync(r->data, src->data, bytes, cudaMemcpyDeviceToDevice, dst_stream));
@@ -1134,9 +1135,9 @@ void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * sr
     CUDA_CHECK(cudaEventCreateWithFlags(&r->written, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventRecord(r->written, dst_stream));
     // The source's later work (its graph's next run rewrites the rows; the next copy rewrites the staging buffer) waits.
-    CUDA_CHECK(cudaSetDevice(src_device));
+    CUDA_CHECK(tsg_cuda_set_device(src_device));
     CUDA_CHECK(cudaStreamWaitEvent(src_stream, l->consumed, 0));
-    if (path != nullptr) *path = src_device == dst_device ? 1 : 3;
+    if (path != nullptr) *path = l->peer ? 1 : 3;
     return r;
 }
 
@@ -1147,7 +1148,7 @@ bool tsg_cuda_rows_bind(void * rows, ggml_backend_t dst_backend, ggml_tensor * l
     cudaStream_t stream = tsg_cuda_backend_stream(dst_backend, &device);
     if (r == nullptr || leaf == nullptr || leaf->data == nullptr || device != r->device) return false;
     const size_t bytes = std::min(r->bytes, ggml_nbytes(leaf));
-    CUDA_CHECK(cudaSetDevice(device));
+    CUDA_CHECK(tsg_cuda_set_device(device));
     CUDA_CHECK(cudaStreamWaitEvent(stream, r->written, 0));
     CUDA_CHECK(cudaMemcpyAsync(leaf->data, r->data, bytes, cudaMemcpyDeviceToDevice, stream));
     if (r->read == nullptr) CUDA_CHECK(cudaEventCreateWithFlags(&r->read, cudaEventDisableTiming));
@@ -1158,7 +1159,7 @@ bool tsg_cuda_rows_bind(void * rows, ggml_backend_t dst_backend, ggml_tensor * l
 void tsg_cuda_rows_download(void * rows, void * host, size_t bytes)
 {
     auto * r = static_cast<tsg_cuda_rows *>(rows);
-    CUDA_CHECK(cudaSetDevice(r->device));
+    CUDA_CHECK(tsg_cuda_set_device(r->device));
     CUDA_CHECK(cudaEventSynchronize(r->written));
     CUDA_CHECK(cudaMemcpy(host, r->data, std::min(bytes, r->bytes), cudaMemcpyDeviceToHost));
 }
@@ -1170,7 +1171,7 @@ static std::vector<tsg_cuda_rows *> tsg_cuda_rows_pending;
 
 static bool tsg_cuda_rows_done(const tsg_cuda_rows * r)
 {
-    CUDA_CHECK(cudaSetDevice(r->device));
+    CUDA_CHECK(tsg_cuda_set_device(r->device));
     for (cudaEvent_t e : { r->read, r->written })
         if (e != nullptr)
         {
@@ -1183,7 +1184,7 @@ static bool tsg_cuda_rows_done(const tsg_cuda_rows * r)
 
 static void tsg_cuda_rows_destroy(tsg_cuda_rows * r)
 {
-    CUDA_CHECK(cudaSetDevice(r->device));
+    CUDA_CHECK(tsg_cuda_set_device(r->device));
     if (r->read != nullptr) CUDA_CHECK(cudaEventDestroy(r->read));
     if (r->written != nullptr) CUDA_CHECK(cudaEventDestroy(r->written));
     if (r->buffer != nullptr) tsg_cuda_rows_buffer_release(r->device, r->buffer);

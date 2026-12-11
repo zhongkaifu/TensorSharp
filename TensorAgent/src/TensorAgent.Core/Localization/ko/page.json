@@ -375,5 +375,20 @@
   "page.chips.identityGuides": "인물·사물 참조(Ingredients)",
   "page.chips.clipLength": "동영상 길이",
   "page.chips.previewLength": "0.7초 미리보기",
-  "page.composer.videoWithIdentityReferences": "생성할 장면과 각 참조 이미지의 내용을 위치와 함께 설명하세요. 피사체가 명확하고 글자가 없는 이미지가 좋습니다. 참조 이미지가 여러 장이면 시트의 패널 배치가 영상에 남을 수 있습니다. 한 장만 사용하면 구도를 더 예측하기 쉽습니다."
+  "page.composer.videoWithIdentityReferences": "생성할 장면과 각 참조 이미지의 내용을 위치와 함께 설명하세요. 피사체가 명확하고 글자가 없는 이미지가 좋습니다. 참조 이미지가 여러 장이면 시트의 패널 배치가 영상에 남을 수 있습니다. 한 장만 사용하면 구도를 더 예측하기 쉽습니다.",
+  "page.tool.mcp.writing": "{tool}({server}) 준비 중",
+  "page.tool.mcp.running": "{tool}({server}) 사용 중",
+  "page.mcp.loadFailed": "MCP 서버를 불러오지 못했습니다: {error}",
+  "page.mcp.switchFailed": "서버를 변경하지 못했습니다: {error}",
+  "page.mcp.remote": "원격 서비스",
+  "page.mcp.local": "이 기기에서 실행",
+  "page.mcp.localWeb": "이 기기에서 실행, 웹 사용",
+  "page.mcp.starting": "시작하는 중… 처음 시작은 1분 정도 걸릴 수 있습니다",
+  "page.mcp.stopping": "중지하는 중…",
+  "page.mcp.on": "켜짐: 도구 {count}개",
+  "page.mcp.workspace": "파일 위치: {path}",
+  "page.mcp.failed": "시작하지 못했습니다: {error}",
+  "page.mcp.unavailable": "시작할 수 없습니다: {reason}",
+  "page.mcp.desktopOnly": "컴퓨터 전용: 로컬 프로그램으로 실행됩니다",
+  "page.mcp.use": "{name} 사용"
 }

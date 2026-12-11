@@ -642,6 +642,12 @@ internal static class DeepSeekGoldens
     /// <summary>The backend part of a lane key (<c>cpu</c>, <c>ggml_cpu</c>, <c>ggml_metal</c>, ...).</summary>
     internal static string BackendOf(string lane) => lane.Split('|')[0];
 
+    /// <summary>Whether <paramref name="backend"/>'s lane was frozen on this host (its key, runtime identifier and device
+    /// included). Elsewhere <see cref="Find"/> answers with the same backend's lane from another host - the PR lane's linux-x64
+    /// and linux-arm64 runners, which were never frozen (the legacy that froze the lanes left with stage S11) - so a spread
+    /// read from it was measured on another host's kernels.</summary>
+    internal static bool FrozenOnThisHost(BackendType backend) => s_lanes.Value.ContainsKey(LaneKey(backend));
+
     /// <summary>The names a lane must hold: every case its backend serves, and on a GGML lane every V4.1 case but DSpark's
     /// again under YOCO's default (DSpark's drafter reads layers YOCO would skip, so the loader turns YOCO off with it). The
     /// managed and the direct-CUDA executors have no YOCO: their lanes hold the exact runs only.</summary>

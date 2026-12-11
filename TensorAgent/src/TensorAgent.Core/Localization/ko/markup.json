@@ -46,5 +46,9 @@
   "markup.model.manage": "모델 관리",
   "markup.model.manageHint": "다운로드, 전환",
   "markup.loras.title": "LoRA 플러그인",
-  "markup.loras.hint": "다음 이미지부터 적용됩니다. 속도 플러그인은 한 번에 하나만 사용할 수 있으며, 스타일과 편집 플러그인은 함께 사용할 수 있습니다."
+  "markup.loras.hint": "다음 이미지부터 적용됩니다. 속도 플러그인은 한 번에 하나만 사용할 수 있으며, 스타일과 편집 플러그인은 함께 사용할 수 있습니다.",
+  "markup.nav.mcp": "MCP 서버",
+  "markup.nav.mcpHint": "웹, 문서, 파일",
+  "markup.mcp.title": "MCP 서버",
+  "markup.mcp.hint": "켜져 있는 서버는 모든 채팅에서 모델에 도구를 제공합니다. 원격 서버는 모델이 보내는 내용을 받고, 로컬 서버는 이 기기에서 실행됩니다."
 }

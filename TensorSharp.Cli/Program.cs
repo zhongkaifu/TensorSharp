@@ -36,6 +36,12 @@ namespace TensorSharp.Cli
     partial class Program
     {
         private static readonly IPromptRenderer PromptRenderer = new GgufPromptRenderer();
+
+        /// <summary>
+        /// <c>--reasoning-effort</c>: the level every prompt of this run renders and budgets at
+        /// (<see cref="ReasoningEffort"/>), or null for the model's default. Naming one turns thinking on.
+        /// </summary>
+        internal static string CliReasoningEffort;
         private static ILogger _log = NullLogger.Instance;
 
         static void Main(string[] args)
@@ -491,6 +497,11 @@ namespace TensorSharp.Cli
             bool listGpus = false;
             var parallelismArgs = new List<string>();
             string systemPrompt = null;
+            string contextCompactionFlag = null;
+            // MCP servers: --mcp names catalog servers (repeatable), --mcp-config a file of them.
+            var mcpCatalogFlags = new List<string>();
+            string mcpConfigFlag = null;
+            bool listMcp = false;
             int warmupInferenceRuns = 0;
             // DiffusionGemma sampler knobs (used only for the diffusion-gemma architecture).
             int diffusionSteps = 48;
@@ -630,6 +641,16 @@ namespace TensorSharp.Cli
                     case "--list-gpus": listGpus = true; break;
                     case "--test-templates": testTemplatesDir = args[++i]; break;
                     case "--think": enableThinking = true; break;
+                    case "--reasoning-effort":
+                    {
+                        string level = i + 1 < args.Length ? args[++i] : null;
+                        if (!ReasoningEffort.TryNormalize(level, out string known) || known == null)
+                            throw new ArgumentException(
+                                $"Invalid value for --reasoning-effort: '{level}'. Expected low, medium, high or xhigh.");
+                        CliReasoningEffort = known;
+                        enableThinking = true;
+                        break;
+                    }
                     case "--tools": toolsFile = args[++i]; break;
                     // Agent Skills. The values are collected verbatim and handed to
                     // SkillHostOptions.Parse below, which owns the validation and the
@@ -749,6 +770,10 @@ namespace TensorSharp.Cli
                         runInteractive = true;
                         break;
                     case "--system": systemPrompt = args[++i]; break;
+                    case TensorSharp.Server.ContextCompactionOptions.Flag: contextCompactionFlag = args[++i]; break;
+                    case TensorSharp.AgentHost.Mcp.McpCatalog.Flag: mcpCatalogFlags.Add(args[++i]); break;
+                    case TensorSharp.AgentHost.Mcp.McpConfig.Flag: mcpConfigFlag = args[++i]; break;
+                    case "--list-mcp": listMcp = true; break;
                     case "--system-file":
                         {
                             string spPath = args[++i];
@@ -788,6 +813,16 @@ namespace TensorSharp.Cli
             if (listGpus)
             {
                 ListVulkanGpus();
+                return;
+            }
+
+            // What a chat that outgrows the window does (summarize or drop), refused by name before a model loads.
+            TensorSharp.Server.ContextCompactionOptions contextCompaction;
+            try { contextCompaction = TensorSharp.Server.ContextCompactionOptions.FromEnvironment(contextCompactionFlag); }
+            catch (ArgumentException ex)
+            {
+                Console.Error.WriteLine("Configuration error: " + ex.Message);
+                Environment.ExitCode = HostExitCodes.ConfigurationError;
                 return;
             }
 
@@ -851,6 +886,33 @@ namespace TensorSharp.Cli
             if (skillOptions.ListOnly)
             {
                 ListSkills(skillRegistry);
+                return;
+            }
+
+            if (listMcp)
+            {
+                ListMcpCatalog();
+                return;
+            }
+
+            // The MCP servers asked for, read and checked before the model loads, so a typo or a
+            // missing token stops the run at once rather than after a long load.
+            TensorSharp.AgentHost.Mcp.McpConfig mcpConfig;
+            try
+            {
+                mcpConfig = TensorSharp.AgentHost.Mcp.McpCatalog.Combine(
+                    TensorSharp.AgentHost.Mcp.McpConfig.Resolve(mcpConfigFlag,
+                        Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpConfig.EnvVar)),
+                    TensorSharp.AgentHost.Mcp.McpCatalog.ParseSelection(mcpCatalogFlags.Count > 0
+                        ? string.Join(",", mcpCatalogFlags)
+                        : Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpCatalog.EnvVar)),
+                    Environment.CurrentDirectory);
+            }
+            catch (ArgumentException ex)
+            {
+                _log.LogError(LogEventIds.CliFailed, "cli.mcp.invalid {Error}", ex.Message);
+                Console.Error.WriteLine(ex.Message);
+                Environment.ExitCode = HostExitCodes.ConfigurationError;
                 return;
             }
 
@@ -1437,6 +1499,18 @@ namespace TensorSharp.Cli
                 return;
             }
 
+            // The MCP servers' processes start now, after the model loaded and before the first prompt,
+            // whose tool declarations they are part of. A chat gets a host even with none named, so
+            // /mcp on can add one; a family that cannot carry tools gets none.
+            TensorSharp.AgentHost.Mcp.McpToolHost mcpHost =
+                !SkillCapabilities.For(model.Config.Architecture).ToolsRendered
+                    ? WarnMcpUnrenderable(mcpConfig, model.Config.Architecture)
+                    : mcpConfig is { Servers.Count: > 0 }
+                        ? StartMcp(mcpConfig)
+                        : runInteractive ? TensorSharp.AgentHost.Mcp.McpToolHost.CreateEmpty(_log) : null;
+            // Their processes end with this run, on every way out of it.
+            using var mcpLifetime = new McpLifetime(mcpHost);
+
             if (runInteractive)
             {
                 _log.LogInformation(LogEventIds.CliStarted,
@@ -1478,6 +1552,8 @@ namespace TensorSharp.Cli
                     codeWorkspace)
                 {
                     DiffusionOptions = diffusionOptions,
+                    ContextCompaction = contextCompaction,
+                    Mcp = mcpHost,
                 };
                 if (!string.IsNullOrEmpty(systemPrompt))
                     session.SetInitialSystemPrompt(systemPrompt);
@@ -1835,6 +1911,19 @@ namespace TensorSharp.Cli
                 };
             }
 
+            // The MCP servers' tools ride beside the host's own, answered by calling the server.
+            if (mcpHost is { HasTools: true })
+            {
+                tools = MergeMcpTools(tools, mcpHost, _log);
+                skillToolContext ??= new SkillToolContext(new List<Skill>(),
+                    TensorSharp.Server.Skills.SkillRequestPlan.ReadCapFor(model.MaxContextLength))
+                {
+                    CodeRunner = codeRunner,
+                    Workspace = codeWorkspace,
+                };
+                skillToolContext.Mcp = mcpHost;
+            }
+
             // The editing rules, after every path that may have declared the code tools —
             // with skills and without. They were injected only by the SERVER's plan, so a
             // one-shot CLI run was declared all five code tools and told nothing about
@@ -1855,7 +1944,8 @@ namespace TensorSharp.Cli
                 dumpMessages.Add(new ChatMessage { Role = "user", Content = rawText });
                 string rendered = PromptRenderer.Render(
                     model.Config.ChatTemplate, dumpMessages, addGenerationPrompt: true,
-                    architecture: model.Config.Architecture, tools: tools, enableThinking: enableThinking);
+                    architecture: model.Config.Architecture, tools: tools, enableThinking: enableThinking,
+                    reasoningEffort: CliReasoningEffort);
                 _log.LogInformation(LogEventIds.HostConfiguration,
                     "Dumped rendered prompt ({Chars} chars)", rendered.Length);
                 // Prompt dump is a developer tool; emit the rendered text on stdout so
@@ -2052,7 +2142,7 @@ namespace TensorSharp.Cli
                     addGenerationPrompt: true,
                     out _,
                     out string generationPromptTrailingWhitespace,
-                    enableThinking: enableThinking);
+                    enableThinking: enableThinking, reasoningEffort: CliReasoningEffort);
 
                 string requestId = $"cli-multiturn-{Guid.NewGuid():N}";
                 CliInferenceSession.Result result;
@@ -2193,7 +2283,8 @@ namespace TensorSharp.Cli
 
                     string rendered = PromptRenderer.Render(
                         model.Config.ChatTemplate, messages, addGenerationPrompt: true,
-                        architecture: model.Config.Architecture, enableThinking: reqThinking);
+                        architecture: model.Config.Architecture, tools: null, enableThinking: reqThinking,
+                        reasoningEffort: reqThinking ? CliReasoningEffort : null);
 
                     _log.LogDebug(LogEventIds.ChatStarted,
                         "jsonl batch [{RequestId}] rendered prompt thinking={Thinking} preview={Preview}",
@@ -3073,7 +3164,7 @@ namespace TensorSharp.Cli
             List<int> Render(List<ChatMessage> messages) => renderer.RenderToTokens(
                 model.Tokenizer, model.Config.ChatTemplate, messages,
                 model.Config.Architecture, addGenerationPrompt: true,
-                tools: tools, enableThinking: enableThinking);
+                tools: tools, enableThinking: enableThinking, reasoningEffort: CliReasoningEffort);
             List<ChatMessage> NextRound() =>
                 BuildInferenceMessages(systemPrompt, rawText, imagePaths, audioPaths, isVideo, priorTurns, videoFilePaths);
 
@@ -3216,7 +3307,7 @@ namespace TensorSharp.Cli
             var inputTokens = new KVCachePromptRenderer(PromptRenderer).RenderToTokens(
                 model.Tokenizer, model.Config.ChatTemplate, messages, model.Config.Architecture,
                 addGenerationPrompt: true, out _, out string trailingWhitespace,
-                tools: tools, enableThinking: enableThinking);
+                tools: tools, enableThinking: enableThinking, reasoningEffort: CliReasoningEffort);
             var sharedPrefix = ComputeSharedPrefix(model, messages, enableThinking, tools);
             _log.LogDebug(LogEventIds.ChatStarted,
                 "cli.inference prompt tokens={Tokens}", inputTokens.Count);
@@ -3243,7 +3334,8 @@ namespace TensorSharp.Cli
                         $"{model.MaxContextLength} context tokens. No document content was truncated. " +
                         "Reduce --max-tokens, use a shorter PDF, or choose a model with a larger context window.");
 
-                var cfg = samplingConfig ?? SamplingConfig.Greedy;
+                var cfg = WithReasoningEffortCap(model, samplingConfig ?? SamplingConfig.Greedy, maxTokens,
+                    enableThinking, inputTokens);
                 var sampler = new TokenSampler(cfg);
                 var streamed = new List<int>();
                 string trimmedAtStop = null;
@@ -3401,6 +3493,27 @@ namespace TensorSharp.Cli
             return null;
         }
 
+        /// <summary>
+        /// <paramref name="sampling"/> with <c>--reasoning-effort</c>'s cap on the reasoning, on a model whose prompt
+        /// does not read the level (<see cref="TensorSharp.Server.ReasoningEffortControl.Budget"/>): low and medium close
+        /// the block at <see cref="TensorSharp.Server.ReasoningEffortSupport.LowThinkingTokens"/> /
+        /// <see cref="TensorSharp.Server.ReasoningEffortSupport.MediumThinkingTokens"/>
+        /// tokens with the family's hand-over, as the server does. A single prompt has no thinking budget otherwise,
+        /// so every other run is unchanged.
+        /// </summary>
+        internal static SamplingConfig WithReasoningEffortCap(ModelBase model, SamplingConfig sampling, int maxTokens,
+            bool enableThinking, IReadOnlyList<int> promptTokens)
+        {
+            if (!enableThinking || CliReasoningEffort == null)
+                return sampling;
+            int cap = TensorSharp.Server.ReasoningEffortSupport.ApplyCap(0,
+                TensorSharp.Server.ReasoningEffortSupport.For(model).ThinkingCapFor(CliReasoningEffort), maxTokens);
+            if (cap <= 0)
+                return sampling;
+            return TensorSharp.Server.ChatGenerationPipeline.WithThinkingBudget(sampling, model.Tokenizer,
+                model.Config.Architecture, cap, out _, enableThinking: true, promptTokens: promptTokens);
+        }
+
         private static List<int> ComputeSharedPrefix(ModelBase model, IReadOnlyList<ChatMessage> messages,
             bool enableThinking, List<ToolFunction> tools = null)
         {
@@ -3410,7 +3523,8 @@ namespace TensorSharp.Cli
                 return CliSharedPrefix.Compute(system, tools is { Count: > 0 }, (probe, generationPrompt) =>
                     model.Tokenizer.Encode(PromptRenderer.Render(model.Config.ChatTemplate,
                         new List<ChatMessage>(probe), addGenerationPrompt: generationPrompt,
-                        architecture: model.Config.Architecture, tools: tools, enableThinking: enableThinking),
+                        architecture: model.Config.Architecture, tools: tools, enableThinking: enableThinking,
+                        reasoningEffort: CliReasoningEffort),
                         addSpecial: true));
             }
             catch (Exception ex)
@@ -4176,6 +4290,65 @@ namespace TensorSharp.Cli
             return CodePrompt.Block(
                 fileTools: Declared(SkillToolNames.ReadFile) && Declared(SkillToolNames.WriteFile),
                 hasPatch: Declared(SkillToolNames.ApplyPatch));
+        }
+
+        /// <summary>
+        /// <paramref name="tools"/> with the MCP servers' declarations after them. A name already declared
+        /// (a --tools definition) keeps that declaration, as on the server.
+        /// </summary>
+        internal static List<ToolFunction> MergeMcpTools(List<ToolFunction> tools, TensorSharp.AgentHost.Mcp.McpToolHost mcp, ILogger log)
+        {
+            var merged = tools != null ? new List<ToolFunction>(tools) : new List<ToolFunction>();
+            var taken = new HashSet<string>(merged.Select(tool => tool.Name), StringComparer.OrdinalIgnoreCase);
+            foreach (ToolFunction declaration in mcp.Declarations)
+            {
+                if (taken.Add(declaration.Name))
+                    merged.Add(declaration);
+                else
+                    log.LogWarning(LogEventIds.HostConfiguration,
+                        "cli.mcp.tool-shadowed name={ToolName} - your --tools definition wins", declaration.Name);
+            }
+            return merged;
+        }
+
+        private sealed class McpLifetime(TensorSharp.AgentHost.Mcp.McpToolHost host) : IDisposable
+        {
+            public void Dispose() => host?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+
+        private static TensorSharp.AgentHost.Mcp.McpToolHost StartMcp(TensorSharp.AgentHost.Mcp.McpConfig config)
+        {
+            Console.Error.WriteLine($"Starting {config.Servers.Count} MCP server(s) (the first start can take a minute while npx or uvx fetches them)...");
+            var host = TensorSharp.AgentHost.Mcp.McpToolHost.StartAsync(config, _log).GetAwaiter().GetResult();
+            foreach (var server in host.Servers.Where(server => !server.Connected))
+                Console.Error.WriteLine($"MCP server '{server.Name}' did not start: {server.Error}");
+            _log.LogInformation(LogEventIds.HostConfiguration, "MCP servers: {Connected} of {Configured} connected, {Tools} tools offered",
+                host.ToolCounts.Count, config.Servers.Count, host.Declarations.Count);
+            return host;
+        }
+
+        private static TensorSharp.AgentHost.Mcp.McpToolHost WarnMcpUnrenderable(TensorSharp.AgentHost.Mcp.McpConfig config, string architecture)
+        {
+            if (config is { Servers.Count: > 0 })
+                _log.LogWarning(LogEventIds.HostConfiguration,
+                    "cli.mcp.unrenderable architecture={Architecture} - this family's chat template carries no tools, so the MCP servers are not started",
+                    architecture);
+            return null;
+        }
+
+        /// <summary>--list-mcp: the catalog, with what each server needs to start here.</summary>
+        private static void ListMcpCatalog()
+        {
+            Console.WriteLine("Catalog MCP servers (turn on with --mcp <id>[,<id>...], or /mcp on <id> in a chat):");
+            foreach (var row in TensorSharp.AgentHost.Mcp.McpCatalog.List(null))
+            {
+                string where = row.Remote ? "remote" : row.UsesNetwork ? "local, web" : "local";
+                Console.WriteLine($"  {row.Id,-20} {row.Category,-9} {where,-10} {row.Description}");
+                if (row.Unavailable != null)
+                    Console.WriteLine($"        cannot start here: {row.Unavailable}");
+                foreach (var need in row.Requires)
+                    Console.WriteLine($"        {(need.Optional ? "optional" : "needs")}: {need.Label} in {need.EnvVar}{(need.Url != null ? " (" + need.Url + ")" : "")}");
+            }
         }
 
         internal static List<ToolFunction> AppendCodeTool(

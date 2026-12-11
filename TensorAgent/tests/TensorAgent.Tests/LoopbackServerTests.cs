@@ -72,6 +72,30 @@ public sealed class LoopbackServerTests : IDisposable
     }
 
     [Fact]
+    public async Task ARequestRefusedBeforeItsBodyWasRead_LeavesTheConnectionCleanForTheNext()
+    {
+        // The token check answers 403 without reading the POST's body. Before the body was drained
+        // ahead of the reply, about one such POST in 200 left bytes on the connection that the next
+        // request was parsed from: the GET came back 400 "Invalid request line (parts)". At 1,000
+        // round trips the old behaviour is caught all but 0.7% of the time.
+        using var server = new LoopbackServer();
+        server.MapGet("/api/ok", (_, _) => Task.FromResult<LoopbackResponse?>(LoopbackResponse.Json(new { ok = true })));
+        server.Start();
+        var body = new { action = "projects/create", payload = new { name = "Persisted studio" } };
+        var outcomes = new Dictionary<string, int>();
+        for (int i = 0; i < 1000; i++)
+        {
+            using var http = Client();
+            var refused = await http.PostAsync(server.BaseUrl + "/api/ok",
+                System.Net.Http.Json.JsonContent.Create(body));
+            var next = await http.GetAsync(server.BaseUrl + "/api/ok?token=" + server.Token);
+            string key = $"{(int)refused.StatusCode}/{(int)next.StatusCode}";
+            outcomes[key] = outcomes.GetValueOrDefault(key) + 1;
+        }
+        Assert.Equal("403/200:1000", string.Join(" ", outcomes.Select(kv => $"{kv.Key}:{kv.Value}")));
+    }
+
+    [Fact]
     public async Task HandlerExceptionsBecomeStatusPayloads()
     {
         using var server = new LoopbackServer { RequireToken = false };

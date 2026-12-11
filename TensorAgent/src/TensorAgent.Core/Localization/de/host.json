@@ -79,5 +79,7 @@
   "host.license.required": "{model} wird erst heruntergeladen, wenn du seine Lizenzbedingungen akzeptierst ({license}).",
   "host.license.loraRequired": "{lora} ist ein Derivat von {model} unter derselben Lizenz ({license}): Es wird heruntergeladen, nachdem du diese Lizenz für {model} akzeptiert hast (auf der Seite „Modelle“).",
   "host.license.changed": "Die Lizenzbedingungen von {model} haben sich geändert. Lies sie erneut und akzeptiere die aktuelle Fassung.",
-  "host.license.notRequired": "Für {model} sind keine Lizenzbedingungen zu akzeptieren."
+  "host.license.notRequired": "Für {model} sind keine Lizenzbedingungen zu akzeptieren.",
+  "host.mcp.notFound": "kein MCP-Server „{id}“",
+  "host.mcp.badBody": "Sende {\"enabled\": true} oder {\"enabled\": false}"
 }

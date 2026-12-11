@@ -976,7 +976,10 @@ overrides the catalog entry's precision and applies at the next model load, and 
 whose attention cannot read a block-quantized cache, and Qwen3.8 Flash Next, whose engine
 reads only F16/F32 K/V, use FP16 whatever it says); the
 tool timeout (10 to 600 s in steps of 10, 120 by default); "Show reasoning by default"
-(off); "Speculative decoding" (on, applied to the running engine from the next
+(off); "Reasoning effort" (Model default; Low, Medium, High or Extra high: a new chat
+thinks at that level and a saved chat keeps its own — a model whose chat template reads the
+level renders it, Qwen 3.5 / Gemma 4 and the like stop reasoning at 1,024 tokens on Low and
+4,096 on Medium, and a level changes nothing on a model that does neither); "Speculative decoding" (on, applied to the running engine from the next
 reply — see "Speculative decoding" below); "Faster edits with small photos" (off: with it on, a
 MiniMax-H3-Image edit asks for a 512-pixel reference floor, so a reference photo smaller than 1024
 pixels keeps close to its own size; much faster, at some risk to the result — see

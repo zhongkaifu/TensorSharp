@@ -143,7 +143,10 @@ public sealed class StageHandOffTests : IDisposable
             Assert.Equal(h.HostHandOffBytes, d.SameDeviceHandOffBytes);
         else
         {
-            Assert.Equal(0, d.SameDeviceHandOffBytes);
+            // On one GPU that GGML_CUDA_DEVICES splits into the stages' devices every boundary stays within that GPU, a device
+            // copy; ggml-cuda deals its devices out over the GPUs in turn, so on two or more no neighbouring stages share one.
+            bool oneGpu = backend == BackendType.GgmlCuda && TestGates.CudaDeviceCount == 1;
+            Assert.Equal(oneGpu ? h.HostHandOffBytes : 0, d.SameDeviceHandOffBytes);
             if (staged) Assert.Equal(h.HostHandOffBytes, d.StagedHandOffBytes);
             // Decode steps record per stage and replay as they did: the replays' rows went over on the devices too (the
             // mistral3 fixture's 16-value heads take no recorded attention, so its steps run as their plans). (ggml_cuda's

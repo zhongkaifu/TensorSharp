@@ -57,6 +57,7 @@
       <tr><td><code>--interactive</code> / <code>-i</code> / <code>--chat</code></td><td>启动交互式 REPL。</td></tr>
       <tr><td><code>--system &lt;text&gt;</code> / <code>--system-file &lt;path&gt;</code></td><td>设定系统提示。</td></tr>
       <tr><td><code>--think</code></td><td>启用思考 / 推理模式。</td></tr>
+      <tr><td><code>--reasoning-effort &lt;level&gt;</code></td><td>推理强度：<code>low</code>、<code>medium</code>、<code>high</code> 或 <code>xhigh</code>（同时开启思考）。</td></tr>
       <tr><td><code>--tools &lt;path&gt;</code></td><td>含工具 / 函数定义的 JSON 文件。</td></tr>
       <tr><td><code>--skills-dir &lt;path&gt;</code> · <code>--skill &lt;name&gt;</code> · <code>--list-skills</code> · <code>--no-skills</code> · <code>--skills-no-discovery</code></td><td>发现、选择、列出或禁用 Agent Skills，并可限制发现。对支持工具的模型，已选择技能也先只披露元数据，正文按需读取。不给 <code>--skills-dir</code> 时，根目录为从工作目录向上直到 Git 根目录的每个已存在的 <code>.agents/skills</code>（由近及远），再加上可执行文件旁的 <code>skills/</code>。环境变量 <code>TS_SKILLS_DIR</code> / <code>TS_NO_SKILLS</code>。</td></tr>
       <tr><td><code>--skills-allow-exec</code> · <code>--skills-sandbox &lt;off|preferred|required&gt;</code> · <code>--skills-allow-network</code></td><td>启用 <code>skills_run</code> 并选择脚本隔离/联网策略。执行和网络默认关闭，沙箱默认 <code>required</code>。macOS 使用 Seatbelt，Linux 需要 bubblewrap 0.12+，Windows 作业对象无法限制文件/网络。</td></tr>

@@ -479,6 +479,52 @@ public class SkillChatLoopStreamingTests : IDisposable
         Assert.Equal("It is 4 degrees.", Content(updates));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACallThatCannotBeRead_IsAnsweredWithWhy_AndWrittenAgain(bool clientDeclaresIt)
+    {
+        // Qwen3.8-27B (IQ3_XXS) writing an MCP memory call: the array's closing bracket fell
+        // after its </parameter>. The parser dropped the whole call and the turn ended with an
+        // empty reply. Now the loop answers it with what was wrong, as Codex answers a function
+        // call whose arguments do not parse, and the model writes it again.
+        WriteSkill("alpha", "does alpha things", ("guide.md", "1238"));
+        string[] client = clientDeclaresIt ? new[] { "skills_read" } : Array.Empty<string>();
+        SkillRequestPlan plan = Plan(new[] { "alpha" }, false, null, client);
+        var seen = new List<List<ChatMessage>>();
+        string[] rounds =
+        {
+            "<think>read</think><tool_call>\n<function=skills_read>\n<parameter=skill>\nalpha\n</parameter>\n"
+                + "<parameter=path>\n[\"guide.md\"\n</parameter>\n]\n</parameter>\n</function>\n</tool_call>",
+            "<think>again</think><tool_call>\n<function=skills_read>\n<parameter=skill>\nalpha\n</parameter>\n"
+                + "<parameter=path>\nguide.md\n</parameter>\n</function>\n</tool_call>",
+            "<think>done</think>1238.",
+        };
+        int round = 0;
+        SkillChatGeneration generate = (messages, tools, ct) =>
+        {
+            seen.Add(new List<ChatMessage>(messages));
+            return Emit(rounds[Math.Min(round++, rounds.Length - 1)], ct);
+        };
+
+        // Qwen's parser, which used to drop the call. (Nemotron's shows an unreadable body as text,
+        // since its tag also occurs in prose, so its turn never ended empty.)
+        List<ChatStreamUpdate> updates = await Drain(SkillChatLoop.RunAsync(
+            "qwen35", new List<ChatMessage> { new() { Role = "user", Content = "go" } }, plan, true, generate,
+            logger: null, CancellationToken.None));
+
+        Assert.All(Payload(updates), u => Assert.True(
+            u.ParsedToolCalls == null || u.ParsedToolCalls.Count == 0
+                || u.ParsedToolCalls.All(call => call.ParseError == null),
+            "a call that could not be read is never handed to anyone to run"));
+        Assert.True(seen.Count >= 2, "the unreadable call must not end the turn");
+        string answered = string.Join("\n", seen[1].Select(m => m.Content ?? string.Empty));
+        Assert.Contains("could not be read", answered, StringComparison.Ordinal);
+        Assert.Contains("path", answered, StringComparison.Ordinal);
+        if (!clientDeclaresIt)
+            Assert.Equal("1238.", Content(updates).Trim());
+    }
+
     // ---- metrics survive the round trip ------------------------------------
 
     [Fact]
