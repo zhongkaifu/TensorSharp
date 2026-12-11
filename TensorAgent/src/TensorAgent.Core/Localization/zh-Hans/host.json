@@ -81,5 +81,6 @@
   "host.license.changed": "{model} 的许可条款已更改。请重新阅读并接受当前版本。",
   "host.license.notRequired": "{model} 没有需要接受的许可条款。",
   "host.mcp.notFound": "没有 MCP 服务器“{id}”",
-  "host.mcp.badBody": "请发送 {\"enabled\": true} 或 {\"enabled\": false}"
+  "host.mcp.badBody": "请发送 {\"enabled\": true} 或 {\"enabled\": false}",
+  "host.mcp.badServer": "请发送 {\"server\": {\"command\": ..., \"args\": [...]} 或 {\"url\": ...}, \"name\": ..., \"description\": ...}"
 }

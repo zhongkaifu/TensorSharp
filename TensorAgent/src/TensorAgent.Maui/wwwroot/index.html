@@ -582,6 +582,54 @@ label.skill-toggle { padding: 12px 4px; }
 #mcp-sheet .mcp-state { margin-top: 2px; }
 #mcp-sheet .mcp-state.bad { color: #fca5a5; }
 #mcp-error { font-size: 13px; color: #fca5a5; margin: 8px 4px; overflow-wrap: anywhere; }
+/* Adding, editing and deleting servers: a badge for where a row came from, and small
+   actions under its text; the switch stays where it was. */
+#mcp-sheet .mcp-row { cursor: default; }
+#mcp-sheet .mcp-row .meta { overflow-wrap: anywhere; }
+#mcp-sheet .mcp-badge { display: inline-block; margin-left: 6px; padding: 0 6px; font-size: 11px; font-weight: 500; line-height: 1.6; color: var(--muted); border: 1px solid var(--border); border-radius: 5px; vertical-align: 1px; }
+#mcp-sheet .mcp-buttons { display: flex; flex-wrap: wrap; gap: 0 4px; margin-left: -8px; }
+#mcp-sheet .mcp-confirm { font-size: 13px; color: var(--text); margin: 6px 0 0; }
+#mcp-sheet .mini { min-height: 44px; }
+/* Row actions read as links, so a long list stays the list it was. */
+#mcp-sheet .mcp-buttons .mini.quiet { border-color: transparent; padding-inline: 8px; color: var(--accent); font-size: 13px; }
+#mcp-sheet .mcp-buttons .mini.quiet.mcp-danger, #mcp-sheet .mcp-danger { color: #fca5a5; }
+#mcp-sheet .mcp-buttons .mcp-yes { font-weight: 600; }
+#mcp-sheet button:disabled { opacity: .5; cursor: default; }
+#mcp-sheet button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#mcp-sheet .mcp-removed-row .mini { flex: 0 0 auto; }
+#mcp-store-error { font-size: 13px; color: #fca5a5; margin: 8px 4px; overflow-wrap: anywhere; }
+#mcp-manage { margin-top: 10px; }
+#mcp-removed h3 { font-size: 13px; font-weight: 600; color: var(--muted); margin: 14px 4px 0; }
+/* The editor is a form, so it is anchored to the visible viewport as the knowledge
+   library is: the keyboard never covers the field being typed into. */
+#mcp-edit-sheet {
+  --mcp-edit-top: max(calc(var(--safe-top) + 8px), calc(var(--vh) * .08));
+  top: var(--mcp-edit-top); bottom: auto;
+  height: calc(var(--vh) - var(--mcp-edit-top)); max-height: none;
+  max-width: 720px; margin-inline: auto; overscroll-behavior: contain;
+}
+.mcp-field { display: flex; flex-direction: column; gap: 4px; margin: 0 0 10px; font-size: 12px; color: var(--muted); }
+.mcp-field input, .mcp-field textarea {
+  width: 100%; min-height: 44px; padding: 9px 10px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit; font-size: 16px;
+}
+.mcp-field textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; line-height: 1.45; resize: vertical; }
+.mcp-field input:disabled { opacity: .6; }
+#mcp-edit-sheet .mcp-help { margin: -4px 0 10px; }
+#mcp-edit-sheet .mcp-help:empty, #mcp-edit-note:empty, #mcp-edit-status:empty { display: none; }
+#mcp-edit-note { margin-bottom: 10px; }
+.mcp-kind { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; margin: 0 0 6px; font-size: 12px; color: var(--muted); }
+.mcp-kind > span { flex-basis: 100%; }
+.mcp-kind label { display: flex; align-items: center; gap: 8px; min-height: 44px; font-size: 14px; color: var(--text); }
+.mcp-kind input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+#mcp-edit-sheet .mini { min-height: 44px; }
+#mcp-edit-sheet button:disabled { opacity: .5; cursor: default; }
+#mcp-edit-sheet button:focus-visible, #mcp-edit-sheet input:focus-visible, #mcp-edit-sheet textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#mcp-edit-json-toggle { margin-bottom: 8px; }
+#mcp-edit-error { font-size: 13px; color: #fca5a5; margin: 0 4px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#mcp-edit-status { margin: 0 4px 8px; }
+.mcp-edit-actions { display: flex; justify-content: flex-end; gap: 8px; }
+#mcp-edit-save { min-width: 96px; font-weight: 600; background: var(--accent); border-color: var(--accent); color: #fff; }
 #skills-error { font-size: 13px; color: #fca5a5; margin: 8px 4px; overflow-wrap: anywhere; }
 #knowledgechips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
 #knowledgechips:empty { display: none; }
@@ -979,6 +1027,63 @@ button.mini.quiet { background: transparent; color: var(--muted); }
   <p class="hint-block" data-i18n="markup.mcp.hint">Each server that is on gives the model tools in every chat. A remote one receives what the model sends it; a local one runs on this device.</p>
   <p id="mcp-error" role="alert" style="display:none"></p>
   <div id="mcp-list"></div>
+  <!-- Adding and importing need the user's servers file; when it could not be read the
+       reason is shown here instead, and the host refuses changes until it is fixed. -->
+  <p id="mcp-store-error" role="status" style="display:none"></p>
+  <div id="mcp-manage" style="display:none">
+    <button class="opt" id="mcp-add" type="button"><span class="em">＋</span> <span data-i18n="markup.mcp.add">Add a server</span><span class="hint" data-i18n="markup.mcp.addHint">a program or a URL</span></button>
+    <button class="opt" id="mcp-import" type="button"><span class="em">📋</span> <span data-i18n="markup.mcp.import">Import</span><span class="hint" data-i18n="markup.mcp.importHint">mcpServers JSON</span></button>
+  </div>
+  <!-- Catalog servers the user took off the list, each with a way back. -->
+  <section id="mcp-removed" style="display:none" aria-labelledby="mcp-removed-title">
+    <h3 id="mcp-removed-title" data-i18n="markup.mcp.removed">Removed from the list</h3>
+    <div id="mcp-removed-list"></div>
+  </section>
+</div>
+
+<!-- Adding, editing or importing MCP servers. The script fills the title, the note and
+     the buttons for each of the three; the fields write the server object the host keeps,
+     and "Edit as JSON" shows the whole object as text instead. -->
+<div class="sheet" id="mcp-edit-sheet" role="dialog" aria-modal="true" aria-labelledby="mcp-edit-title">
+  <div class="grab"></div>
+  <h2 id="mcp-edit-title"></h2>
+  <p class="hint-block" id="mcp-edit-note"></p>
+  <div id="mcp-edit-names">
+    <label class="mcp-field"><span data-i18n="markup.mcpEdit.id">Name</span><input id="mcp-edit-id" type="text" maxlength="48" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="my-server" aria-describedby="mcp-edit-id-help"></label>
+    <p class="hint-block mcp-help" id="mcp-edit-id-help" data-i18n="markup.mcpEdit.idHelp">Letters, digits, _ . or -. The model sees its tools as mcp__name__tool.</p>
+    <label class="mcp-field"><span data-i18n="markup.mcpEdit.name">Display name (optional)</span><input id="mcp-edit-name" type="text" autocomplete="off"></label>
+    <label class="mcp-field"><span data-i18n="markup.mcpEdit.description">What it does (optional)</span><input id="mcp-edit-desc" type="text" autocomplete="off"></label>
+  </div>
+  <div id="mcp-edit-fields">
+    <div class="mcp-kind" role="radiogroup" aria-labelledby="mcp-edit-kind-title">
+      <span id="mcp-edit-kind-title" data-i18n="markup.mcpEdit.kind">Kind</span>
+      <label><input type="radio" name="mcp-edit-kind" id="mcp-edit-kind-local" value="local" checked><span data-i18n="markup.mcpEdit.kindLocal">Local program</span></label>
+      <label><input type="radio" name="mcp-edit-kind" id="mcp-edit-kind-remote" value="remote"><span data-i18n="markup.mcpEdit.kindRemote">Remote URL</span></label>
+    </div>
+    <p class="hint-block mcp-help" id="mcp-edit-phone" style="display:none" data-i18n="markup.mcpEdit.phoneLocal">This device cannot start local programs; only remote servers start here. A local program runs in TensorAgent on a computer.</p>
+    <div id="mcp-edit-local">
+      <label class="mcp-field"><span data-i18n="markup.mcpEdit.command">Command</span><input id="mcp-edit-command" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="npx, uvx, /path/to/program"></label>
+      <label class="mcp-field"><span data-i18n="markup.mcpEdit.args">Arguments, one per line</span><textarea id="mcp-edit-args" rows="3" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="-y&#10;@modelcontextprotocol/server-everything"></textarea></label>
+      <label class="mcp-field"><span data-i18n="markup.mcpEdit.env">Environment, one NAME=value per line</span><textarea id="mcp-edit-env" rows="2" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="API_KEY=${env:MY_API_KEY}"></textarea></label>
+    </div>
+    <div id="mcp-edit-remote" style="display:none">
+      <label class="mcp-field"><span data-i18n="markup.mcpEdit.url">URL (Streamable HTTP)</span><input id="mcp-edit-url" type="url" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://example.com/mcp"></label>
+      <label class="mcp-field"><span data-i18n="markup.mcpEdit.headers">Headers, one Name: value per line</span><textarea id="mcp-edit-headers" rows="2" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Authorization: Bearer ${env:MY_TOKEN}"></textarea></label>
+    </div>
+    <label class="mcp-field"><span data-i18n="markup.mcpEdit.enabledTools">Only these tools (comma-separated, optional)</span><input id="mcp-edit-enabled-tools" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label class="mcp-field"><span data-i18n="markup.mcpEdit.disabledTools">Never these tools (comma-separated, optional)</span><input id="mcp-edit-disabled-tools" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <p class="hint-block mcp-help" data-i18n="markup.mcpEdit.placeholders">In any value, ${workspace} is the app's workspace folder, ${state} a data folder of the server's own and ${env:NAME} an environment variable.</p>
+  </div>
+  <div id="mcp-edit-json-field" style="display:none">
+    <label class="mcp-field"><span id="mcp-edit-json-label"></span><textarea id="mcp-edit-json" rows="12" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea></label>
+  </div>
+  <button class="mini quiet" id="mcp-edit-json-toggle" type="button"></button>
+  <p id="mcp-edit-error" role="alert" style="display:none"></p>
+  <p class="hint-block" id="mcp-edit-status" role="status" aria-live="polite"></p>
+  <div class="mcp-edit-actions">
+    <button class="mini quiet" id="mcp-edit-cancel" type="button" data-i18n="page.mcp.action.cancel">Cancel</button>
+    <button class="mini" id="mcp-edit-save" type="button"></button>
+  </div>
 </div>
 
 <input type="file" id="skill-zip-input" style="display:none" accept=".zip">

@@ -542,8 +542,37 @@ namespace TensorSharp.Server.Hosting
         /// </summary>
         public TensorSharp.AgentHost.Mcp.McpConfig? McpConfig { get; init; }
 
-        /// <summary>Attach the started MCP servers. Called once, by the host, before it serves requests.</summary>
-        public void AttachMcp(TensorSharp.AgentHost.Mcp.McpToolHost? mcp) => Mcp = mcp;
+        /// <summary>
+        /// The servers of the <c>--mcp-config</c> file alone (without the <c>--mcp</c> ones): the registry
+        /// lists them as the file's, which the Web UI turns on and off but does not edit.
+        /// </summary>
+        public TensorSharp.AgentHost.Mcp.McpConfig? McpConfigFile { get; init; }
+
+        /// <summary>
+        /// Every MCP server the Web UI lists and manages: the catalog, the user's own
+        /// (<c>~/.tensorsharp/mcp-servers.json</c>) and the <c>--mcp-config</c> file's, each on or off in
+        /// <see cref="Mcp"/>. Null until the host attaches one.
+        /// </summary>
+        public TensorSharp.AgentHost.Mcp.McpServerRegistry? McpRegistry { get; private set; }
+
+        /// <summary>
+        /// Attach the started MCP servers, with a registry that offers the catalog but keeps no servers of
+        /// the user's. Called once, by the host, before it serves requests.
+        /// </summary>
+        public void AttachMcp(TensorSharp.AgentHost.Mcp.McpToolHost? mcp)
+        {
+            Mcp = mcp;
+            McpRegistry = mcp == null ? null
+                : new TensorSharp.AgentHost.Mcp.McpServerRegistry(mcp, store: null, McpWorkspace, configFile: McpConfigFile);
+        }
+
+        /// <summary>Attach the started MCP servers and the registry that manages them.</summary>
+        public void AttachMcp(TensorSharp.AgentHost.Mcp.McpServerRegistry registry)
+        {
+            ArgumentNullException.ThrowIfNull(registry);
+            McpRegistry = registry;
+            Mcp = registry.Host;
+        }
 
         /// <summary>
         /// The directory catalog MCP servers that work on files (filesystem, git) are given: the one the

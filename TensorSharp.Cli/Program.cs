@@ -897,15 +897,19 @@ namespace TensorSharp.Cli
 
             // The MCP servers asked for, read and checked before the model loads, so a typo or a
             // missing token stops the run at once rather than after a long load.
+            // --mcp names catalog servers and the user's own (~/.tensorsharp/mcp-servers.json, which /mcp add
+            // and the server's Web UI write); an edited catalog server starts as edited.
             TensorSharp.AgentHost.Mcp.McpConfig mcpConfig;
+            TensorSharp.AgentHost.Mcp.McpConfig mcpConfigFile;
+            var mcpUserServers = TensorSharp.AgentHost.Mcp.McpUserServers.Load(TensorSharp.AgentHost.Mcp.McpUserServers.DefaultPath);
             try
             {
-                mcpConfig = TensorSharp.AgentHost.Mcp.McpCatalog.Combine(
-                    TensorSharp.AgentHost.Mcp.McpConfig.Resolve(mcpConfigFlag,
-                        Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpConfig.EnvVar)),
-                    TensorSharp.AgentHost.Mcp.McpCatalog.ParseSelection(mcpCatalogFlags.Count > 0
+                mcpConfigFile = TensorSharp.AgentHost.Mcp.McpConfig.Resolve(mcpConfigFlag,
+                    Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpConfig.EnvVar));
+                mcpConfig = TensorSharp.AgentHost.Mcp.McpCatalog.Combine(mcpConfigFile,
+                    TensorSharp.AgentHost.Mcp.McpServerRegistry.ParseSelection(mcpCatalogFlags.Count > 0
                         ? string.Join(",", mcpCatalogFlags)
-                        : Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpCatalog.EnvVar)),
+                        : Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpCatalog.EnvVar), mcpUserServers),
                     Environment.CurrentDirectory);
             }
             catch (ArgumentException ex)
@@ -1554,6 +1558,9 @@ namespace TensorSharp.Cli
                     DiffusionOptions = diffusionOptions,
                     ContextCompaction = contextCompaction,
                     Mcp = mcpHost,
+                    McpRegistry = mcpHost == null ? null
+                        : new TensorSharp.AgentHost.Mcp.McpServerRegistry(mcpHost, mcpUserServers, Environment.CurrentDirectory,
+                            configFile: mcpConfigFile, logger: _log),
                 };
                 if (!string.IsNullOrEmpty(systemPrompt))
                     session.SetInitialSystemPrompt(systemPrompt);
@@ -3051,9 +3058,11 @@ namespace TensorSharp.Cli
                 // Three ways, so a name nobody declared is answered here rather than
                 // dropped: returning at this point handed the operator whatever prose
                 // preceded the call, which for a reasoning model is nothing at all.
+                // The context, so an MCP server's tool counts as the host's own and is run here;
+                // without it every mcp__ call was handed back to the operator unrun.
                 SkillTools.Partition(
                     parsed?.ToolCalls, clientTools,
-                    out var builtInCalls, out _, out var unknownCalls);
+                    out var builtInCalls, out _, out var unknownCalls, skillContext);
                 if (builtInCalls.Count == 0 && unknownCalls.Count == 0)
                     return result;
 
@@ -4336,19 +4345,30 @@ namespace TensorSharp.Cli
             return null;
         }
 
-        /// <summary>--list-mcp: the catalog, with what each server needs to start here.</summary>
+        /// <summary>--list-mcp: the catalog and the user's own servers, with what each needs to start here.</summary>
         private static void ListMcpCatalog()
         {
-            Console.WriteLine("Catalog MCP servers (turn on with --mcp <id>[,<id>...], or /mcp on <id> in a chat):");
-            foreach (var row in TensorSharp.AgentHost.Mcp.McpCatalog.List(null))
+            var store = TensorSharp.AgentHost.Mcp.McpUserServers.Load(TensorSharp.AgentHost.Mcp.McpUserServers.DefaultPath);
+            var registry = new TensorSharp.AgentHost.Mcp.McpServerRegistry(
+                TensorSharp.AgentHost.Mcp.McpToolHost.CreateEmpty(), store, Environment.CurrentDirectory);
+            Console.WriteLine("MCP servers (turn on with --mcp <id>[,<id>...], or /mcp on <id> in a chat):");
+            foreach (var row in registry.List())
             {
                 string where = row.Remote ? "remote" : row.UsesNetwork ? "local, web" : "local";
-                Console.WriteLine($"  {row.Id,-20} {row.Category,-9} {where,-10} {row.Description}");
+                string mark = row.Source == "custom" ? " [yours]" : row.Customized ? " [edited]" : string.Empty;
+                Console.WriteLine($"  {row.Id,-20} {row.Category,-9} {where,-10} {row.Description}{mark}");
                 if (row.Unavailable != null)
                     Console.WriteLine($"        cannot start here: {row.Unavailable}");
                 foreach (var need in row.Requires)
-                    Console.WriteLine($"        {(need.Optional ? "optional" : "needs")}: {need.Label} in {need.EnvVar}{(need.Url != null ? " (" + need.Url + ")" : "")}");
+                    Console.WriteLine($"        {(need.Optional ? "optional" : "needs")}: {need.Label}"
+                        + (need.EnvVar != null ? $" in {need.EnvVar}" : need.Program != null ? $" ({need.Program})" : string.Empty)
+                        + (need.Url != null ? " (" + need.Url + ")" : ""));
             }
+            if (registry.Removed.Count > 0)
+                Console.WriteLine($"Removed from your list: {string.Join(", ", registry.Removed.Select(entry => entry.Id))} (/mcp restore <id> puts one back).");
+            if (store.LoadError != null)
+                Console.WriteLine(store.LoadError);
+            Console.WriteLine($"Your servers are kept in {store.Path}; add, edit and delete them with /mcp in a chat or in the server's Web UI.");
         }
 
         internal static List<ToolFunction> AppendCodeTool(

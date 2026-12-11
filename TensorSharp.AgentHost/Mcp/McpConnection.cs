@@ -268,12 +268,17 @@ namespace TensorSharp.AgentHost.Mcp
             var stdoutLines = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
             var stderrTail = new Queue<string>();
             string serverName = config.Name;
+            // The server's PATH ends with the folders launchers are installed in, and its command is found
+            // there too: a host started outside the user's terminal still starts uvx from ~/.local/bin.
+            Dictionary<string, string> environment = ServerEnvironment(host, config);
+            environment.TryGetValue("PATH", out string? serverPath);
+            environment["PATH"] = McpLaunchers.ExtendPath(serverPath);
             var request = new SpawnRequest
             {
-                FileName = ResolveCommand(config.Command!, config.Env),
+                FileName = McpLaunchers.Locate(config.Command!, path: environment["PATH"]) ?? config.Command!,
                 Arguments = config.Args.ToArray(),
                 WorkingDirectory = config.Cwd,
-                Environment = ServerEnvironment(host, config),
+                Environment = environment,
                 KeepStandardInputOpen = true,
                 OnStdoutLine = line => stdoutLines.Writer.TryWrite(line),
                 OnStdoutClosed = () => stdoutLines.Writer.TryComplete(),
@@ -291,30 +296,6 @@ namespace TensorSharp.AgentHost.Mcp
             if (!SpawnedProcess.TryStart(request, out SpawnedProcess? process, out string error) || process == null)
                 throw new McpException($"'{config.Command}' could not be started: {error}");
             return new McpStdioConnection(serverName, process, stdoutLines.Reader, stderrTail, logger);
-        }
-
-        /// <summary>
-        /// The program to run. On Windows a bare name such as <c>npx</c> is a <c>.cmd</c> script that
-        /// <see cref="Process"/> does not find on its own, so the PATH is searched with PATHEXT.
-        /// </summary>
-        internal static string ResolveCommand(string command, IReadOnlyDictionary<string, string> env)
-        {
-            if (!OperatingSystem.IsWindows() || Path.IsPathRooted(command) || Path.HasExtension(command)
-                || command.Contains(Path.DirectorySeparatorChar) || command.Contains(Path.AltDirectorySeparatorChar))
-                return command;
-            string? path = env.TryGetValue("PATH", out string? configured) ? configured : Environment.GetEnvironmentVariable("PATH");
-            string[] extensions = (Environment.GetEnvironmentVariable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD")
-                .Split(';', StringSplitOptions.RemoveEmptyEntries);
-            foreach (string directory in (path ?? string.Empty).Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-            {
-                foreach (string extension in extensions)
-                {
-                    string candidate = Path.Combine(directory.Trim('"'), command + extension);
-                    if (File.Exists(candidate))
-                        return candidate;
-                }
-            }
-            return command;
         }
 
         /// <summary>The last lines the server wrote to stderr, for an error message.</summary>

@@ -1,0 +1,37 @@
+// One real call per catalog server, run by probe.sh without a model: the server starts as the Web UI's
+// switch starts it, lists its tools, and this call's answer must match "expect" (a case-insensitive
+// regular expression). ${workspace} is the probe's workspace, with the files probe.sh puts there.
+{
+  "filesystem": { "tool": "read_text_file", "arguments": { "path": "${workspace}/notes.txt" }, "expect": "ORCHID-4471" },
+  "git": { "tool": "git_status", "arguments": { "repo_path": "${workspace}" }, "expect": "draft-plan" },
+  "fetch": { "tool": "fetch", "arguments": { "url": "https://example.com" }, "expect": "Example Domain" },
+  "playwright": { "tool": "browser_navigate", "arguments": { "url": "https://example.com" }, "expect": "Example Domain" },
+  "memory": { "tool": "read_graph", "arguments": {}, "expect": "entities" },
+  "time": { "tool": "get_current_time", "arguments": { "timezone": "Asia/Shanghai" }, "expect": "Asia/Shanghai" },
+  "wikipedia": { "tool": "search_wikipedia", "arguments": { "query": "Alan Turing", "limit": 3 }, "expect": "Turing" },
+  "arxiv": { "tool": "search_papers", "arguments": { "query": "ti:\"Attention Is All You Need\"", "max_results": 2 }, "expect": "attention" },
+  "exa": { "tool": "web_search_exa", "arguments": { "query": "Model Context Protocol specification" }, "expect": "Model Context" },
+  "context7": { "tool": "resolve-library-id", "arguments": { "libraryName": "React", "query": "useState hook" }, "expect": "react" },
+  "microsoft-learn": { "tool": "microsoft_docs_search", "arguments": { "query": "System.Text.Json JsonDocument" }, "expect": "JsonDocument" },
+  "deepwiki": { "tool": "read_wiki_structure", "arguments": { "repoName": "modelcontextprotocol/servers" }, "expect": "\\w" },
+  "huggingface": { "tool": "hub_repo_details", "arguments": { "repo_ids": ["openai/gpt-oss-20b"] }, "expect": "gpt-oss" },
+  "grep-app": { "tool": "searchGitHub", "arguments": { "query": "McpToolHost" }, "expect": "\\w" },
+  "chrome-devtools": { "tool": "new_page", "arguments": { "url": "https://example.com" }, "expect": "Example Domain" },
+  "markitdown": { "tool": "convert_to_markdown", "arguments": { "uri": "file://${workspace}/sales.csv" }, "expect": "South" },
+  "youtube-transcript": { "tool": "get_transcript", "arguments": { "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw" }, "expect": "elephant" },
+  "excel": { "tool": "create_workbook", "arguments": { "path": "${workspace}/probe-report.xlsx", "overwrite": true }, "expect": "probe-report" },
+  "word": { "tool": "create_document", "arguments": { "filename": "${workspace}/probe-memo.docx", "title": "Memo" }, "expect": "probe-memo" },
+  "powerpoint": { "tool": "create_presentation", "arguments": {}, "expect": "presentation" },
+  "duckdb": { "tool": "execute_query", "arguments": { "sql": "SELECT region, SUM(revenue) AS total FROM read_csv_auto('${workspace}/sales.csv') GROUP BY region ORDER BY region" }, "expect": "270" },
+  "chart": { "tool": "generate_column_chart", "arguments": { "data": [ { "category": "North", "value": 270 }, { "category": "South", "value": 220 } ], "title": "Revenue" }, "expect": "https?://" },
+  "mermaid": { "tool": "generate_mermaid_diagram", "arguments": { "mermaid": "graph TD; A-->B;", "outputType": "base64" }, "expect": "image/png" },
+  "yfinance": { "tool": "yfinance_get_price_history", "arguments": { "symbol": "AAPL", "period": "5d" }, "expect": "\\d{4}-\\d{2}-\\d{2}" },
+  "akshare": { "tool": "get_hist_data", "arguments": { "symbol": "600519", "start_date": "2026-11-01", "end_date": "2026-11-30" }, "expect": "close" },
+  "coingecko": { "tool": "execute", "arguments": { "code": "async function run(client) { return await client.simple.price.get({ ids: 'bitcoin', vs_currencies: 'usd' }); }" }, "expect": "usd" },
+  "image-generation": { "tool": "generateImage", "arguments": { "prompt": "a red apple on a white table", "options": { "width": 256, "height": 256 } }, "expect": "image/" },
+  "image-editing": { "tool": "resize", "arguments": { "input_path": "${workspace}/photo.png", "width": 320 }, "expect": "png" },
+  "ffmpeg": { "tool": "trim_media", "arguments": { "inputPath": "${workspace}/clip.mp4", "outputPath": "${workspace}/probe-clip.mp4", "startTime": "1", "duration": "2" }, "expect": "probe-clip" },
+  "calculator": { "tool": "calculate", "arguments": { "expression": "1234 * 5678" }, "expect": "7006652" },
+  "weather": { "tool": "get_current_weather", "arguments": { "city": "Shanghai" }, "expect": "Shanghai" },
+  "sequential-thinking": { "tool": "sequentialthinking", "arguments": { "thought": "Plan the steps.", "nextThoughtNeeded": false, "thoughtNumber": 1, "totalThoughts": 1 }, "expect": "thoughtNumber" }
+}

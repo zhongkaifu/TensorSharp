@@ -1,273 +1,551 @@
 [
-  {
-    "case": "filesystem/read",
-    "mcp_servers": [
-      "filesystem"
-    ],
-    "prompt": "Read the file notes.txt in ${SANDBOX} and tell me the code written in it.",
-    "expect": [
-      "ORCHID-4471"
-    ],
-    "tools_any": [
-      "read_text_file",
-      "read_file",
-      "read_multiple_files"
-    ]
-  },
-  {
-    "case": "filesystem/write",
-    "mcp_servers": [
-      "filesystem"
-    ],
-    "prompt": "Create a file named todo.txt in ${SANDBOX} whose whole content is: buy oat milk",
-    "tools_any": [
-      "write_file"
-    ],
-    "check_file": {
-      "path": "${SANDBOX}/todo.txt",
-      "contains": "buy oat milk"
-    }
-  },
-  {
-    "case": "git/log",
-    "mcp_servers": [
-      "git"
-    ],
-    "prompt": "What is the message of the most recent commit in the Git repository at ${SANDBOX}?",
-    "expect": [
-      "heron budget"
-    ],
-    "tools_any": [
-      "git_log",
-      "git_show"
-    ]
-  },
-  {
-    "case": "git/status",
-    "mcp_servers": [
-      "git"
-    ],
-    "prompt": "Which files in the Git repository at ${SANDBOX} are not tracked yet?",
-    "expect": [
-      "draft-plan.md"
-    ],
-    "tools_any": [
-      "git_status"
-    ]
-  },
-  {
-    "case": "fetch/page",
-    "mcp_servers": [
-      "fetch"
-    ],
-    "prompt": "Fetch https://example.com and tell me the main heading of the page.",
-    "expect": [
-      "Example Domain"
-    ],
-    "tools": [
-      "fetch"
-    ]
-  },
-  {
-    "case": "playwright/click",
-    "mcp_servers": [
-      "playwright"
-    ],
-    "prompt": "Open http://127.0.0.1:8765/ in the browser, click the Reveal button, and tell me the code that appears.",
-    "expect": [
-      "7391"
-    ],
-    "tools": [
-      "browser_navigate",
-      "browser_click"
-    ]
-  },
-  {
-    "case": "memory/store",
-    "mcp_servers": [
-      "memory"
-    ],
-    "prompt": "Store this in your knowledge graph memory: my cat is called Pixel and she is a Siamese.",
-    "tools_any": [
-      "create_entities",
-      "add_observations"
-    ],
-    "tools_ok_any": [
-      "create_entities",
-      "add_observations"
-    ]
-  },
-  {
-    "case": "memory/recall",
-    "mcp_servers": [
-      "memory"
-    ],
-    "prompt": "Look in your knowledge graph memory: what is my cat called, and what breed is she?",
-    "expect": [
-      "Pixel",
-      "Siamese"
-    ],
-    "tools_any": [
-      "search_nodes",
-      "open_nodes",
-      "read_graph"
-    ]
-  },
-  {
-    "case": "time/now",
-    "mcp_servers": [
-      "time"
-    ],
-    "switch_on": [
-      "time"
-    ],
-    "prompt": "What is the current time in Tokyo (Asia/Tokyo)?",
-    "expect_any": [
-      "JST",
-      "+09",
-      ":"
-    ],
-    "tools": [
-      "get_current_time"
-    ]
-  },
-  {
-    "case": "time/convert",
-    "mcp_servers": [
-      "time"
-    ],
-    "prompt": "Convert 09:00 on today's date in New York (America/New_York) to London (Europe/London) time.",
-    "expect_any": [
-      "14:00",
-      "2:00 PM",
-      "2:00 pm",
-      "2 PM",
-      "13:00",
-      "1:00 PM"
-    ],
-    "tools": [
-      "convert_time"
-    ]
-  },
-  {
-    "case": "wikipedia/fact",
-    "mcp_servers": [
-      "wikipedia"
-    ],
-    "prompt": "Use Wikipedia: in what year was the construction of the Eiffel Tower completed?",
-    "expect": [
-      "1889"
-    ],
-    "tools_any": [
-      "search_wikipedia",
-      "get_article",
-      "get_summary",
-      "summarize_article_for_query",
-      "extract_key_facts",
-      "get_sections"
-    ]
-  },
-  {
-    "case": "arxiv/search",
-    "mcp_servers": [
-      "arxiv"
-    ],
-    "prompt": "Search arXiv for the paper titled 'Attention Is All You Need' and give me its arXiv ID.",
-    "expect": [
-      "1706.03762"
-    ],
-    "tools_any": [
-      "search_papers",
-      "get_abstract"
-    ]
-  },
-  {
-    "case": "exa/search",
-    "mcp_servers": [
-      "exa"
-    ],
-    "prompt": "Search the web for the official website of the Rust programming language and give me its address.",
-    "expect": [
-      "rust-lang.org"
-    ],
-    "tools_any": [
-      "web_search_exa",
-      "web_fetch_exa"
-    ]
-  },
-  {
-    "case": "context7/docs",
-    "mcp_servers": [
-      "context7"
-    ],
-    "prompt": "Use Context7 to look up the React documentation: which hook holds a mutable value that does not trigger a re-render when it changes?",
-    "expect": [
-      "useRef"
-    ],
-    "tools_any": [
-      "resolve-library-id",
-      "query-docs"
-    ]
-  },
-  {
-    "case": "microsoft-learn/docs",
-    "mcp_servers": [
-      "microsoft-learn"
-    ],
-    "prompt": "Search Microsoft Learn: which .NET method converts a string to an int and returns false instead of throwing when the text is not a number?",
-    "expect": [
-      "TryParse"
-    ],
-    "tools_any": [
-      "microsoft_docs_search",
-      "microsoft_docs_fetch",
-      "microsoft_code_sample_search"
-    ]
-  },
-  {
-    "case": "deepwiki/ask",
-    "mcp_servers": [
-      "deepwiki"
-    ],
-    "prompt": "Use DeepWiki to ask about the GitHub repository facebook/react: what is the name of the reconciler architecture React has used since version 16?",
-    "expect": [
-      "Fiber"
-    ],
-    "tools_any": [
-      "ask_question",
-      "ask_wiki_question",
-      "read_wiki_contents",
-      "read_wiki_structure"
-    ]
-  },
-  {
-    "case": "huggingface/repo",
-    "mcp_servers": [
-      "huggingface"
-    ],
-    "prompt": "Use the Hugging Face tools to look up the model repository Qwen/Qwen3-8B and tell me its license.",
-    "expect": [
-      "apache"
-    ],
-    "tools_any": [
-      "hub_repo_details",
-      "model_search",
-      "hf_fs"
-    ]
-  },
-  {
-    "case": "grep-app/search",
-    "mcp_servers": [
-      "grep-app"
-    ],
-    "prompt": "Search public GitHub code with grep.app for the exact text ggml_backend_sched_new and name one repository that contains it.",
-    "expect_any": [
-      "llama.cpp",
-      "ggml",
-      "whisper.cpp"
-    ],
-    "tools_any": [
-      "searchGitHub"
-    ]
+ {
+  "case": "filesystem/read",
+  "mcp_servers": [
+   "filesystem"
+  ],
+  "prompt": "Read the file notes.txt in ${SANDBOX} and tell me the code written in it.",
+  "expect": [
+   "ORCHID-4471"
+  ],
+  "tools_any": [
+   "read_text_file",
+   "read_file",
+   "read_multiple_files"
+  ]
+ },
+ {
+  "case": "filesystem/write",
+  "mcp_servers": [
+   "filesystem"
+  ],
+  "prompt": "Create a file named todo.txt in ${SANDBOX} whose whole content is: buy oat milk",
+  "tools_any": [
+   "write_file"
+  ],
+  "check_file": {
+   "path": "${SANDBOX}/todo.txt",
+   "contains": "buy oat milk"
   }
+ },
+ {
+  "case": "git/log",
+  "mcp_servers": [
+   "git"
+  ],
+  "prompt": "What is the message of the most recent commit in the Git repository at ${SANDBOX}?",
+  "expect": [
+   "heron budget"
+  ],
+  "tools_any": [
+   "git_log",
+   "git_show"
+  ]
+ },
+ {
+  "case": "git/status",
+  "mcp_servers": [
+   "git"
+  ],
+  "prompt": "Which files in the Git repository at ${SANDBOX} are not tracked yet?",
+  "expect": [
+   "draft-plan.md"
+  ],
+  "tools_any": [
+   "git_status"
+  ]
+ },
+ {
+  "case": "fetch/page",
+  "mcp_servers": [
+   "fetch"
+  ],
+  "prompt": "Fetch https://example.com and tell me the main heading of the page.",
+  "expect": [
+   "Example Domain"
+  ],
+  "tools": [
+   "fetch"
+  ]
+ },
+ {
+  "case": "playwright/click",
+  "mcp_servers": [
+   "playwright"
+  ],
+  "prompt": "Open http://127.0.0.1:8765/ in the browser, click the Reveal button, and tell me the code that appears.",
+  "expect": [
+   "7391"
+  ],
+  "tools": [
+   "browser_navigate",
+   "browser_click"
+  ]
+ },
+ {
+  "case": "memory/store",
+  "mcp_servers": [
+   "memory"
+  ],
+  "prompt": "Store this in your knowledge graph memory: my cat is called Pixel and she is a Siamese.",
+  "tools_any": [
+   "create_entities",
+   "add_observations"
+  ],
+  "tools_ok_any": [
+   "create_entities",
+   "add_observations"
+  ]
+ },
+ {
+  "case": "memory/recall",
+  "mcp_servers": [
+   "memory"
+  ],
+  "prompt": "Look in your knowledge graph memory: what is my cat called, and what breed is she?",
+  "expect": [
+   "Pixel",
+   "Siamese"
+  ],
+  "tools_any": [
+   "search_nodes",
+   "open_nodes",
+   "read_graph"
+  ]
+ },
+ {
+  "case": "time/now",
+  "mcp_servers": [
+   "time"
+  ],
+  "switch_on": [
+   "time"
+  ],
+  "prompt": "What is the current time in Tokyo (Asia/Tokyo)?",
+  "expect_any": [
+   "JST",
+   "+09",
+   ":"
+  ],
+  "tools": [
+   "get_current_time"
+  ]
+ },
+ {
+  "case": "time/convert",
+  "mcp_servers": [
+   "time"
+  ],
+  "prompt": "Convert 09:00 on today's date in New York (America/New_York) to London (Europe/London) time.",
+  "expect_any": [
+   "14:00",
+   "2:00 PM",
+   "2:00 pm",
+   "2 PM",
+   "13:00",
+   "1:00 PM"
+  ],
+  "tools": [
+   "convert_time"
+  ]
+ },
+ {
+  "case": "wikipedia/fact",
+  "mcp_servers": [
+   "wikipedia"
+  ],
+  "prompt": "Use Wikipedia: in what year was the construction of the Eiffel Tower completed?",
+  "expect": [
+   "1889"
+  ],
+  "tools_any": [
+   "search_wikipedia",
+   "get_article",
+   "get_summary",
+   "summarize_article_for_query",
+   "extract_key_facts",
+   "get_sections"
+  ]
+ },
+ {
+  "case": "arxiv/search",
+  "mcp_servers": [
+   "arxiv"
+  ],
+  "prompt": "Search arXiv for the paper titled 'Attention Is All You Need' and give me its arXiv ID.",
+  "expect": [
+   "1706.03762"
+  ],
+  "tools_any": [
+   "search_papers",
+   "get_abstract"
+  ]
+ },
+ {
+  "case": "exa/search",
+  "mcp_servers": [
+   "exa"
+  ],
+  "prompt": "Search the web for the official website of the Rust programming language and give me its address.",
+  "expect": [
+   "rust-lang.org"
+  ],
+  "tools_any": [
+   "web_search_exa",
+   "web_fetch_exa"
+  ]
+ },
+ {
+  "case": "context7/docs",
+  "mcp_servers": [
+   "context7"
+  ],
+  "prompt": "Use Context7 to look up the React documentation: which hook holds a mutable value that does not trigger a re-render when it changes?",
+  "expect": [
+   "useRef"
+  ],
+  "tools_any": [
+   "resolve-library-id",
+   "query-docs"
+  ]
+ },
+ {
+  "case": "microsoft-learn/docs",
+  "mcp_servers": [
+   "microsoft-learn"
+  ],
+  "prompt": "Search Microsoft Learn: which .NET method converts a string to an int and returns false instead of throwing when the text is not a number?",
+  "expect": [
+   "TryParse"
+  ],
+  "tools_any": [
+   "microsoft_docs_search",
+   "microsoft_docs_fetch",
+   "microsoft_code_sample_search"
+  ]
+ },
+ {
+  "case": "deepwiki/ask",
+  "mcp_servers": [
+   "deepwiki"
+  ],
+  "prompt": "Use DeepWiki to ask about the GitHub repository facebook/react: what is the name of the reconciler architecture React has used since version 16?",
+  "expect": [
+   "Fiber"
+  ],
+  "tools_any": [
+   "ask_question",
+   "ask_wiki_question",
+   "read_wiki_contents",
+   "read_wiki_structure"
+  ]
+ },
+ {
+  "case": "huggingface/repo",
+  "mcp_servers": [
+   "huggingface"
+  ],
+  "prompt": "Use the Hugging Face tools to look up the model repository Qwen/Qwen3-8B and tell me its license.",
+  "expect": [
+   "apache"
+  ],
+  "tools_any": [
+   "hub_repo_details",
+   "model_search",
+   "hf_fs"
+  ]
+ },
+ {
+  "case": "grep-app/search",
+  "mcp_servers": [
+   "grep-app"
+  ],
+  "prompt": "Search public GitHub code with grep.app for the exact text ggml_backend_sched_new and name one repository that contains it.",
+  "expect_any": [
+   "llama.cpp",
+   "ggml",
+   "whisper.cpp"
+  ],
+  "tools_any": [
+   "searchGitHub"
+  ]
+ },
+ {
+  "case": "chrome-devtools/console",
+  "mcp_servers": [
+   "chrome-devtools"
+  ],
+  "prompt": "Open http://127.0.0.1:8765/ with the Chrome DevTools tools and tell me the diagnostic marker the page writes to the browser console.",
+  "expect": [
+   "CEDAR-5521"
+  ],
+  "tools_any": [
+   "list_console_messages",
+   "get_console_message"
+  ]
+ },
+ {
+  "case": "chrome-devtools/performance",
+  "mcp_servers": [
+   "chrome-devtools"
+  ],
+  "prompt": "Use the Chrome DevTools tools to record a performance trace of loading http://127.0.0.1:8765/ and report its Largest Contentful Paint (LCP) time.",
+  "expect_any": [
+   "LCP",
+   "Largest Contentful Paint"
+  ],
+  "tools_ok_any": [
+   "performance_start_trace",
+   "performance_analyze_insight"
+  ]
+ },
+ {
+  "case": "markitdown/csv",
+  "mcp_servers": [
+   "markitdown"
+  ],
+  "prompt": "Convert the file ${SANDBOX}/sales.csv to Markdown with MarkItDown and tell me the revenue of the South region in Q2.",
+  "expect": [
+   "130"
+  ],
+  "tools": [
+   "convert_to_markdown"
+  ]
+ },
+ {
+  "case": "youtube-transcript/video",
+  "mcp_servers": [
+   "youtube-transcript"
+  ],
+  "prompt": "Get the transcript of the YouTube video https://www.youtube.com/watch?v=jNQXAC9IVRw and tell me which animals the speaker is standing in front of.",
+  "expect": [
+   "elephant"
+  ],
+  "tools": [
+   "get_transcript"
+  ]
+ },
+ {
+  "case": "excel/budget",
+  "mcp_servers": [
+   "excel"
+  ],
+  "prompt": "Create an Excel workbook ${SANDBOX}/budget.xlsx. In its first sheet write a header row Item, Cost and then the rows Rent 1200, Food 450, Transport 150, and below them a Total row whose cost is a SUM formula over the three costs. Then read the sheet back and tell me the total.",
+  "expect": [
+   "1800"
+  ],
+  "tools_any": [
+   "write_range"
+  ],
+  "check_exists": [
+   "${SANDBOX}/budget.xlsx"
+  ]
+ },
+ {
+  "case": "word/memo",
+  "mcp_servers": [
+   "word"
+  ],
+  "prompt": "Create a Word document ${SANDBOX}/memo.docx with the title Quarterly memo, a heading Summary, and a paragraph saying: Revenue grew 12 percent this quarter. Then read the document's text back and quote that paragraph.",
+  "expect": [
+   "12 percent"
+  ],
+  "tools_any": [
+   "add_paragraph"
+  ],
+  "check_exists": [
+   "${SANDBOX}/memo.docx"
+  ]
+ },
+ {
+  "case": "powerpoint/deck",
+  "mcp_servers": [
+   "powerpoint"
+  ],
+  "prompt": "Create a PowerPoint presentation with a title slide titled TensorSharp and a second slide titled Highlights with the bullet points Fast, Local and Open. Save it as ${SANDBOX}/deck.pptx.",
+  "tools_any": [
+   "add_slide"
+  ],
+  "tools_ok_any": [
+   "save_presentation"
+  ],
+  "check_exists": [
+   "${SANDBOX}/deck.pptx"
+  ]
+ },
+ {
+  "case": "duckdb/sql",
+  "mcp_servers": [
+   "duckdb"
+  ],
+  "prompt": "Use DuckDB SQL to read ${SANDBOX}/sales.csv and tell me the total revenue of each region.",
+  "expect": [
+   "270",
+   "220"
+  ],
+  "tools": [
+   "execute_query"
+  ]
+ },
+ {
+  "case": "chart/column",
+  "mcp_servers": [
+   "chart"
+  ],
+  "prompt": "Draw a column chart of revenue by region, North 270 and South 220, titled Revenue by region, and give me the link to the image.",
+  "expect_any": [
+   "https://",
+   "http://"
+  ],
+  "tools_any": [
+   "generate_column_chart",
+   "generate_bar_chart"
+  ]
+ },
+ {
+  "case": "mermaid/flow",
+  "mcp_servers": [
+   "mermaid"
+  ],
+  "prompt": "Render a Mermaid flowchart of three steps, Plan then Build then Ship, as an image.",
+  "tools_ok_any": [
+   "generate_mermaid_diagram"
+  ],
+  "expect_any": [
+   "flowchart",
+   "diagram",
+   "Plan"
+  ]
+ },
+ {
+  "case": "yfinance/history",
+  "mcp_servers": [
+   "yfinance"
+  ],
+  "prompt": "Use Yahoo Finance to get Apple's (AAPL) daily price history for the last five trading days and tell me the most recent closing price and its date.",
+  "expect_any": [
+   "2026-12",
+   "Dec"
+  ],
+  "tools_ok_any": [
+   "yfinance_get_price_history"
+  ]
+ },
+ {
+  "case": "akshare/history",
+  "mcp_servers": [
+   "akshare"
+  ],
+  "prompt": "Get the daily price history of the A-share stock 600519 (Kweichow Moutai) from 2026-11-01 to 2026-11-30 and tell me how many trading days it lists.",
+  "expect_any": [
+   "20",
+   "21",
+   "19",
+   "22"
+  ],
+  "tools_ok_any": [
+   "get_hist_data"
+  ]
+ },
+ {
+  "case": "coingecko/price",
+  "mcp_servers": [
+   "coingecko"
+  ],
+  "prompt": "Use CoinGecko to get the current price of Bitcoin in US dollars.",
+  "expect_any": [
+   "$",
+   "USD",
+   "usd",
+   "dollar"
+  ],
+  "tools_ok_any": [
+   "execute"
+  ]
+ },
+ {
+  "case": "image-generation/apple",
+  "mcp_servers": [
+   "image-generation"
+  ],
+  "prompt": "Generate an image of a red apple on a white table and give me its link.",
+  "expect_any": [
+   "pollinations",
+   "http"
+  ],
+  "tools_ok_any": [
+   "generateImageUrl",
+   "generateImage"
+  ]
+ },
+ {
+  "case": "image-editing/resize",
+  "mcp_servers": [
+   "image-editing"
+  ],
+  "prompt": "Resize the image ${SANDBOX}/photo.png to 320 pixels wide, keeping its aspect ratio, and tell me the path of the resized file.",
+  "expect_any": [
+   ".png"
+  ],
+  "tools_ok_any": [
+   "resize"
+  ]
+ },
+ {
+  "case": "ffmpeg/trim",
+  "mcp_servers": [
+   "ffmpeg"
+  ],
+  "prompt": "Trim the video ${SANDBOX}/clip.mp4 to its first 2 seconds and save the result as ${SANDBOX}/clip-short.mp4.",
+  "tools_ok_any": [
+   "trim_media"
+  ],
+  "check_exists": [
+   "${SANDBOX}/clip-short.mp4"
+  ]
+ },
+ {
+  "case": "calculator/multiply",
+  "mcp_servers": [
+   "calculator"
+  ],
+  "prompt": "Use the calculator: what is 48271 multiplied by 9137?",
+  "expect": [
+   "441052127"
+  ],
+  "tools": [
+   "calculate"
+  ]
+ },
+ {
+  "case": "weather/now",
+  "mcp_servers": [
+   "weather"
+  ],
+  "prompt": "What is the weather in Shanghai right now?",
+  "expect_any": [
+   "°",
+   "℃",
+   "degrees",
+   "temperature"
+  ],
+  "tools_any": [
+   "get_current_weather",
+   "get_weather_details"
+  ]
+ },
+ {
+  "case": "sequential-thinking/plan",
+  "mcp_servers": [
+   "sequential-thinking"
+  ],
+  "prompt": "Use the sequential thinking tool to plan, in three steps, how to boil an egg, then give me the plan.",
+  "expect_any": [
+   "water",
+   "boil"
+  ],
+  "tools": [
+   "sequentialthinking"
+  ]
+ }
 ]

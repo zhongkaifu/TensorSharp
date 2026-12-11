@@ -3671,7 +3671,7 @@
   function closeSheets() {
     $('sheet-bg').classList.remove('on');
     var closingLoras = $('lora-sheet').classList.contains('on');
-    ['attach-sheet', 'skills-sheet', 'model-sheet', 'nav-sheet', 'skill-sheet', 'skill-add-sheet', 'lora-sheet', 'knowledge-sheet', 'mcp-sheet'].forEach(function (s) { $(s).classList.remove('on'); });
+    ['attach-sheet', 'skills-sheet', 'model-sheet', 'nav-sheet', 'skill-sheet', 'skill-add-sheet', 'lora-sheet', 'knowledge-sheet', 'mcp-sheet', 'mcp-edit-sheet'].forEach(function (s) { $(s).classList.remove('on'); });
     $('lora-sheet').hidden = true;
     if (loraPoll) { clearInterval(loraPoll); loraPoll = null; }
     if (closingLoras && loraReturnFocus) { loraReturnFocus.focus(); loraReturnFocus = null; }
@@ -3778,6 +3778,7 @@
         }
         if (sheet === 'knowledge-sheet') loadKnowledge().catch(knowledgeFailure);
         if (sheet === 'mcp-sheet') {
+          mcpConfirm = null;
           mcpError('');
           loadMcp().catch(function (e) { mcpError(t('page.mcp.loadFailed', { error: (e && e.message) || e })); });
         }
@@ -5304,18 +5305,34 @@
 
   // ---- MCP servers ---------------------------------------------------------
   //
-  // Programs and services that give the model tools. The host owns the list (the catalog
-  // and what is on, /api/agent/mcp); a switch starts or stops the server before the
-  // answer comes back, which is why the row says "Starting..." meanwhile: a first start
-  // can spend a minute downloading the server.
-  var mcpSheet = { servers: [], canStartLocal: true, workspace: '' };
+  // Programs and services that give the model tools. The host owns the list (the catalog,
+  // the user's own servers and what is on, /api/agent/mcp); a switch starts or stops the
+  // server before the answer comes back, which is why the row says "Starting..." meanwhile:
+  // a first start can spend a minute downloading the server. The user can also add a
+  // server (a program or a URL), edit one (for a catalog server, their own copy of it),
+  // delete one (a catalog server only leaves the list, and can be restored), and import a
+  // whole mcpServers document as Claude Desktop or Cursor writes it.
+  var mcpSheet = { servers: [], removed: [], canStartLocal: true, workspace: '', storeError: '', loaded: false };
+  // What a server is doing while a request about it is out, by id: the key of its state line.
+  // Its row's controls wait meanwhile.
   var mcpBusy = {};
+  // The row whose Delete or Reset waits for a second tap: { id, action }.
+  var mcpConfirm = null;
+  // Bumped by every answer to a change, so a list read that started before it is not painted.
+  var mcpVersion = 0;
   function mcpJson(r) {
     return r.json().catch(function () { return {}; }).then(function (d) {
       if (!r.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
       return d;
     });
   }
+  function mcpSend(method, url, body) {
+    var init = { method: method, headers: { 'Content-Type': 'application/json' } };
+    if (body !== undefined) init.body = typeof body === 'string' ? body : JSON.stringify(body);
+    return fetch(url, init).then(mcpJson);
+  }
+  function mcpServerUrl(id) { return '/api/agent/mcp/servers/' + encodeURIComponent(id); }
+  function mcpFind(id) { return mcpSheet.servers.filter(function (s) { return s.id === id; })[0] || null; }
   function mcpError(message) {
     var box = $('mcp-error');
     box.textContent = message || '';
@@ -5323,20 +5340,36 @@
   }
   function applyMcp(d) {
     mcpSheet.servers = (d && d.servers) || [];
+    mcpSheet.removed = (d && d.removed) || [];
     mcpSheet.canStartLocal = !!(d && d.canStartLocal);
     mcpSheet.workspace = (d && d.workspace) || '';
+    mcpSheet.storeError = (d && d.storeError) || '';
+    mcpSheet.loaded = true;
+    if (mcpConfirm && !mcpFind(mcpConfirm.id)) mcpConfirm = null;
     paintMcpList();
     return d;
   }
+  // The list as a change left it: newer than any read still out. An answer without one
+  // (an older host) is followed by a read.
+  function mcpChanged(d) {
+    mcpVersion++;
+    if (d && Array.isArray(d.servers)) return applyMcp(d);
+    paintMcpList();
+    loadMcp().catch(function () {});
+    return d;
+  }
   function loadMcp() {
-    return fetch('/api/agent/mcp').then(mcpJson).then(applyMcp);
+    var version = mcpVersion;
+    return fetch('/api/agent/mcp').then(mcpJson).then(function (d) {
+      return version === mcpVersion ? applyMcp(d) : d;
+    });
   }
   function mcpWhere(s) {
     if (s.remote) return t('page.mcp.remote');
     return s.usesNetwork ? t('page.mcp.localWeb') : t('page.mcp.local');
   }
   function mcpStateLine(s) {
-    if (mcpBusy[s.id]) return s.enabled ? t('page.mcp.stopping') : t('page.mcp.starting');
+    if (mcpBusy[s.id]) return t(mcpBusy[s.id]);
     if (s.enabled && s.connected) {
       var line = t('page.mcp.on', { count: s.tools });
       return s.usesWorkspace && mcpSheet.workspace ? line + ' · ' + t('page.mcp.workspace', { path: mcpSheet.workspace }) : line;
@@ -5349,47 +5382,489 @@
     }
     return '';
   }
+  // Where a row came from, when it is not simply the catalog's.
+  function mcpBadge(s) {
+    if (s.source === 'config') return t('page.mcp.badge.config');
+    if (s.customized) return t('page.mcp.badge.edited');
+    if (s.source === 'custom') return t('page.mcp.badge.custom');
+    return '';
+  }
+  function mcpButton(cls, label, named, action) {
+    var b = el('button', 'mini quiet ' + cls, label);
+    b.type = 'button';
+    if (named) b.setAttribute('aria-label', named);
+    b.addEventListener('click', action);
+    return b;
+  }
+  // Delete (or, for a catalog server, Remove) and Reset ask once more on the row itself:
+  // the question, then the action and Cancel.
+  function mcpRowActions(s, name, busy) {
+    var box = el('div', 'mcp-actions');
+    var buttons = [];
+    if (mcpConfirm && mcpConfirm.id === s.id) {
+      var reset = mcpConfirm.action === 'reset';
+      var question = reset ? t('page.mcp.confirmReset', { name: name })
+        : s.catalog ? t('page.mcp.confirmRemove', { name: name }) : t('page.mcp.confirmDelete', { name: name });
+      var ask = el('div', 'mcp-confirm', question);
+      ask.setAttribute('role', 'alert');
+      box.appendChild(ask);
+      var label = reset ? t('page.mcp.action.reset') : s.catalog ? t('page.mcp.action.remove') : t('page.mcp.action.delete');
+      buttons.push(mcpButton('mcp-yes mcp-danger', label, '', function () {
+        mcpConfirm = null;
+        if (reset) restoreMcp(s.id, 'page.mcp.resetting'); else deleteMcp(s);
+      }));
+      buttons.push(mcpButton('mcp-no', t('page.mcp.action.cancel'), '', function () {
+        mcpConfirm = null;
+        paintMcpList();
+      }));
+    } else {
+      buttons.push(mcpButton('mcp-edit', t('page.mcp.action.edit'), t('page.mcp.action.editNamed', { name: name }),
+        function () { openMcpEditor(s); }));
+      if (s.customized) {
+        buttons.push(mcpButton('mcp-reset', t('page.mcp.action.reset'), t('page.mcp.action.resetNamed', { name: name }),
+          function () { mcpConfirm = { id: s.id, action: 'reset' }; paintMcpList(); }));
+      }
+      buttons.push(mcpButton('mcp-delete mcp-danger',
+        s.catalog ? t('page.mcp.action.remove') : t('page.mcp.action.delete'),
+        s.catalog ? t('page.mcp.action.removeNamed', { name: name }) : t('page.mcp.action.deleteNamed', { name: name }),
+        function () { mcpConfirm = { id: s.id, action: 'delete' }; paintMcpList(); }));
+    }
+    var row = el('div', 'mcp-buttons');
+    buttons.forEach(function (b) { b.disabled = busy; row.appendChild(b); });
+    box.appendChild(row);
+    return box;
+  }
   function paintMcpList() {
     var list = $('mcp-list');
     list.innerHTML = '';
+    // Adding and changing servers needs the user's servers file; one that could not be read
+    // is kept as it is, and the host refuses every change until it is fixed.
+    var manage = mcpSheet.loaded && !mcpSheet.storeError;
     mcpSheet.servers.forEach(function (s) {
+      var name = s.name || s.id;
+      var busy = !!mcpBusy[s.id];
       var row = el('div', 'skillrow mcp-row');
       row.setAttribute('data-mcp', s.id);
       var meta = el('div', 'meta');
-      meta.appendChild(el('div', 'nm', s.name || s.id));
+      var title = el('div', 'nm');
+      title.appendChild(el('span', 'mcp-name', name));
+      var badge = mcpBadge(s);
+      if (badge) title.appendChild(el('span', 'mcp-badge', badge));
+      meta.appendChild(title);
       meta.appendChild(el('div', 'ds', s.description || ''));
       meta.appendChild(el('div', 'ds mcp-where', mcpWhere(s)));
       var stateLine = mcpStateLine(s);
-      if (stateLine) meta.appendChild(el('div', 'ds mcp-state' + (s.enabled && !s.connected ? ' bad' : ''), stateLine));
+      if (stateLine) meta.appendChild(el('div', 'ds mcp-state' + (s.enabled && !s.connected && !busy ? ' bad' : ''), stateLine));
+      if (manage && s.editable) meta.appendChild(mcpRowActions(s, name, busy));
       row.appendChild(meta);
       var choice = el('label', 'switch mcp-choice');
       var box = el('input', 'mcp-toggle');
       box.type = 'checkbox';
       box.checked = !!s.enabled;
-      box.disabled = !!mcpBusy[s.id] || (!s.enabled && (!s.catalog || !!s.unavailable));
-      box.setAttribute('aria-label', t('page.mcp.use', { name: s.name || s.id }));
+      // Any server can be turned on, the user's own included, unless it cannot start here.
+      box.disabled = busy || (!s.enabled && !!s.unavailable);
+      box.setAttribute('aria-label', t('page.mcp.use', { name: name }));
       box.addEventListener('change', function () { switchMcp(s, box.checked); });
       choice.appendChild(box);
       choice.appendChild(el('span', 'track'));
       row.appendChild(choice);
       list.appendChild(row);
     });
+    paintMcpRemoved(manage);
+    $('mcp-manage').style.display = manage ? '' : 'none';
+    var stored = $('mcp-store-error');
+    stored.textContent = mcpSheet.storeError ? t('page.mcp.storeError', { error: mcpSheet.storeError }) : '';
+    stored.style.display = mcpSheet.storeError ? '' : 'none';
   }
-  function switchMcp(s, on) {
-    mcpBusy[s.id] = true;
+  // The catalog servers the user took off the list, each with a way back.
+  function paintMcpRemoved(manage) {
+    var section = $('mcp-removed'), list = $('mcp-removed-list');
+    list.innerHTML = '';
+    var shown = manage && mcpSheet.removed.length > 0;
+    section.style.display = shown ? '' : 'none';
+    if (!shown) return;
+    mcpSheet.removed.forEach(function (r) {
+      var name = r.name || r.id;
+      var row = el('div', 'skillrow mcp-row mcp-removed-row');
+      row.setAttribute('data-mcp-removed', r.id);
+      var meta = el('div', 'meta');
+      meta.appendChild(el('div', 'nm', name));
+      if (r.description) meta.appendChild(el('div', 'ds', r.description));
+      if (mcpBusy[r.id]) meta.appendChild(el('div', 'ds mcp-state', t(mcpBusy[r.id])));
+      row.appendChild(meta);
+      var back = mcpButton('mcp-restore', t('page.mcp.action.restore'), t('page.mcp.action.restoreNamed', { name: name }),
+        function () { restoreMcp(r.id, 'page.mcp.restoring'); });
+      back.disabled = !!mcpBusy[r.id];
+      row.appendChild(back);
+      list.appendChild(row);
+    });
+  }
+  // One request that changes a server: its row says what is happening and waits, and the
+  // answer -- the whole list again -- is painted when it comes.
+  function mcpChange(id, busyKey, request) {
+    if (mcpBusy[id]) return Promise.resolve();
+    mcpBusy[id] = busyKey;
     mcpError('');
     paintMcpList();
-    return fetch('/api/agent/mcp/' + encodeURIComponent(s.id), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: on }),
-    }).then(mcpJson).then(function (d) {
-      delete mcpBusy[s.id];
-      applyMcp(d);
+    return request().then(function (d) {
+      delete mcpBusy[id];
+      mcpChanged(d);
     }).catch(function (e) {
-      delete mcpBusy[s.id];
+      delete mcpBusy[id];
       mcpError(t('page.mcp.switchFailed', { error: (e && e.message) || e }));
       return loadMcp().catch(function () { paintMcpList(); });
     });
   }
+  function switchMcp(s, on) {
+    return mcpChange(s.id, on ? 'page.mcp.starting' : 'page.mcp.stopping', function () {
+      return mcpSend('POST', '/api/agent/mcp/' + encodeURIComponent(s.id), { enabled: on });
+    });
+  }
+  // A custom server is deleted; a catalog server leaves the list until it is restored.
+  function deleteMcp(s) {
+    return mcpChange(s.id, 'page.mcp.removing', function () { return mcpSend('DELETE', mcpServerUrl(s.id)); });
+  }
+  // Puts a removed catalog server back, and drops the user's edit of one (Reset).
+  function restoreMcp(id, busyKey) {
+    return mcpChange(id, busyKey, function () { return mcpSend('POST', mcpServerUrl(id) + '/restore'); });
+  }
+
+  // ---- the MCP server editor -------------------------------------------------
+  //
+  // One sheet for adding a server, editing one and importing an mcpServers document. The
+  // form writes the server object the host keeps ({command, args, env} or {url, headers},
+  // and the tool filters); "Edit as JSON" shows the whole object as text instead, for the
+  // keys the form has no field for -- which the form keeps as it found them.
+  var MCP_ID = /^[A-Za-z0-9][A-Za-z0-9_.\-]{0,47}$/;
+  var mcpEdit = { mode: 'add', id: null, base: {}, json: false, replace: null, loading: false, saving: false, version: 0 };
+  function mcpEditMessage(error, status) {
+    var box = $('mcp-edit-error');
+    box.textContent = error || '';
+    box.style.display = error ? '' : 'none';
+    $('mcp-edit-status').textContent = status || '';
+  }
+  function mcpField(id) { return String($(id).value || '').trim(); }
+  function mcpLines(text) {
+    return String(text || '').split('\n').map(function (line) { return line.trim(); })
+      .filter(function (line) { return line.length > 0; });
+  }
+  function mcpItems(text) {
+    return String(text || '').split(',').map(function (item) { return item.trim(); })
+      .filter(function (item) { return item.length > 0; });
+  }
+  function mcpPairs(map, separator) {
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return '';
+    return Object.keys(map).map(function (k) { return k + separator + map[k]; }).join('\n');
+  }
+  // What the host lists for a server that was given no description of its own.
+  function mcpSummary(server) {
+    if (typeof server.url === 'string') return server.url;
+    var words = [];
+    if (typeof server.command === 'string') words.push(server.command);
+    if (Array.isArray(server.args)) server.args.forEach(function (a) { if (typeof a === 'string') words.push(a); });
+    var text = words.join(' ');
+    return text.length > 120 ? text.slice(0, 117) + '...' : text;
+  }
+  function mcpRemoteKind() { return !!$('mcp-edit-kind-remote').checked; }
+  function showMcpKind() {
+    var remote = mcpRemoteKind();
+    $('mcp-edit-local').style.display = remote ? 'none' : '';
+    $('mcp-edit-remote').style.display = remote ? '' : 'none';
+    $('mcp-edit-phone').style.display = !remote && !mcpSheet.canStartLocal ? '' : 'none';
+  }
+  // The form as a server object, over the keys of the object the editor was opened with
+  // (startupTimeoutSec, toolTimeoutSec, cwd, envVars ...) that the form does not show.
+  function mcpFormToServer() {
+    var server = {};
+    Object.keys(mcpEdit.base).forEach(function (k) { server[k] = mcpEdit.base[k]; });
+    ['type', 'command', 'args', 'env', 'url', 'headers', 'enabledTools', 'disabledTools'].forEach(function (k) { delete server[k]; });
+    if (mcpRemoteKind()) {
+      server.url = mcpField('mcp-edit-url');
+      var headers = {}, anyHeader = false;
+      mcpLines($('mcp-edit-headers').value).forEach(function (line) {
+        var at = line.indexOf(':');
+        if (at > 0) { headers[line.slice(0, at).trim()] = line.slice(at + 1).trim(); anyHeader = true; }
+      });
+      if (anyHeader) server.headers = headers;
+      // Only a process has a working folder and inherits variables.
+      delete server.cwd;
+      delete server.envVars;
+    } else {
+      server.command = mcpField('mcp-edit-command');
+      var args = mcpLines($('mcp-edit-args').value);
+      if (args.length) server.args = args;
+      var env = {}, anyEnv = false;
+      mcpLines($('mcp-edit-env').value).forEach(function (line) {
+        var at = line.indexOf('=');
+        if (at > 0) { env[line.slice(0, at).trim()] = line.slice(at + 1); anyEnv = true; }
+      });
+      if (anyEnv) server.env = env;
+    }
+    var only = mcpItems($('mcp-edit-enabled-tools').value);
+    if (only.length) server.enabledTools = only;
+    var never = mcpItems($('mcp-edit-disabled-tools').value);
+    if (never.length) server.disabledTools = never;
+    return server;
+  }
+  function mcpServerToForm(server) {
+    var b = server && typeof server === 'object' && !Array.isArray(server) ? server : {};
+    mcpEdit.base = b;
+    var remote = b.type === 'http' || (typeof b.url === 'string' && !b.command);
+    $('mcp-edit-kind-remote').checked = remote;
+    $('mcp-edit-kind-local').checked = !remote;
+    $('mcp-edit-command').value = typeof b.command === 'string' ? b.command : '';
+    $('mcp-edit-args').value = Array.isArray(b.args) ? b.args.join('\n') : '';
+    $('mcp-edit-env').value = mcpPairs(b.env, '=');
+    $('mcp-edit-url').value = typeof b.url === 'string' ? b.url : '';
+    $('mcp-edit-headers').value = mcpPairs(b.headers, ': ');
+    $('mcp-edit-enabled-tools').value = Array.isArray(b.enabledTools) ? b.enabledTools.join(', ') : '';
+    $('mcp-edit-disabled-tools').value = Array.isArray(b.disabledTools) ? b.disabledTools.join(', ') : '';
+    showMcpKind();
+  }
+  function showMcpJson(on) {
+    mcpEdit.json = on;
+    $('mcp-edit-fields').style.display = on ? 'none' : '';
+    $('mcp-edit-json-field').style.display = on ? '' : 'none';
+    $('mcp-edit-json-toggle').textContent = on ? t('page.mcp.edit.asForm') : t('page.mcp.edit.asJson');
+  }
+  // The JSON box as a server object, or null with the reason shown.
+  function mcpParseServer() {
+    var server;
+    try {
+      server = JSON.parse(String($('mcp-edit-json').value || ''));
+    } catch (e) {
+      mcpEditMessage(t('page.mcp.edit.badJson', { error: (e && e.message) || e }), '');
+      return null;
+    }
+    if (!server || typeof server !== 'object' || Array.isArray(server)) {
+      mcpEditMessage(t('page.mcp.edit.notObject'), '');
+      return null;
+    }
+    return server;
+  }
+  function toggleMcpJson() {
+    if (!mcpEdit.json) {
+      $('mcp-edit-json').value = JSON.stringify(mcpFormToServer(), null, 2);
+      mcpEditMessage('', '');
+      showMcpJson(true);
+      return;
+    }
+    var server = mcpParseServer();
+    if (!server) return;
+    mcpEditMessage('', '');
+    mcpServerToForm(server);
+    showMcpJson(false);
+  }
+  function paintMcpSave() {
+    var save = $('mcp-edit-save');
+    if (mcpEdit.mode === 'import') {
+      save.textContent = t('page.mcp.import.save');
+    } else {
+      // Saving starts a new server and restarts a running one; one that is off stays off.
+      var row = mcpEdit.id ? mcpFind(mcpEdit.id) : null;
+      save.textContent = !row || row.enabled ? t('page.mcp.edit.saveStart') : t('page.mcp.edit.save');
+    }
+    save.disabled = mcpEdit.saving || mcpEdit.loading;
+  }
+  function mcpEditorOpen() { return $('mcp-edit-sheet').classList.contains('on'); }
+  function backToMcpSheet() {
+    closeSheets();
+    openSheet('mcp-sheet');
+    paintMcpList();
+  }
+  function openMcpEditorSheet(mode, title) {
+    mcpEdit.version++;
+    mcpEdit.mode = mode;
+    mcpEdit.replace = null;
+    mcpConfirm = null;
+    mcpEdit.loading = false;
+    mcpEdit.saving = false;
+    mcpEditMessage('', '');
+    $('mcp-edit-title').textContent = title;
+    var json = $('mcp-edit-json-label');
+    json.textContent = mode === 'import' ? t('page.mcp.import.label') : t('page.mcp.edit.jsonLabel');
+    $('mcp-edit-names').style.display = mode === 'import' ? 'none' : '';
+    $('mcp-edit-json-toggle').style.display = mode === 'import' ? 'none' : '';
+    closeSheets();
+    openSheet('mcp-edit-sheet');
+  }
+  // A new server (row null) or an existing one; for a catalog server the edit is the
+  // user's own copy of it, which Reset drops.
+  function openMcpEditor(row) {
+    var adding = !row;
+    openMcpEditorSheet(adding ? 'add' : 'edit',
+      adding ? t('page.mcp.edit.addTitle') : t('page.mcp.edit.editTitle', { name: row.name || row.id }));
+    mcpEdit.id = adding ? null : row.id;
+    var id = $('mcp-edit-id');
+    id.value = adding ? '' : row.id;
+    id.disabled = !adding;
+    var name = $('mcp-edit-name'), description = $('mcp-edit-desc');
+    name.value = '';
+    description.value = '';
+    name.placeholder = '';
+    description.placeholder = '';
+    $('mcp-edit-note').textContent = row && row.catalog ? t('page.mcp.edit.catalogNote') : '';
+    showMcpJson(false);
+    if (adding) {
+      // A phone cannot start a program, so a new server there is a URL unless the user says otherwise.
+      mcpServerToForm(mcpSheet.canStartLocal ? { command: 'npx' } : { url: '' });
+      paintMcpSave();
+      return Promise.resolve();
+    }
+    mcpServerToForm({});
+    mcpEdit.loading = true;
+    paintMcpSave();
+    mcpEditMessage('', t('page.mcp.edit.loading'));
+    var version = mcpEdit.version;
+    return mcpSend('GET', mcpServerUrl(row.id)).then(function (d) {
+      if (version !== mcpEdit.version) return;
+      var server = (d && d.server) || {};
+      mcpServerToForm(server);
+      // The fields hold only what the user chose: a catalog server's own name and
+      // description, and a custom one's defaults (its id, its command line), are what
+      // an empty field gives, so they are shown as placeholders and never saved over.
+      var plain = row.catalog && !row.customized;
+      var shownName = (d && d.name) || row.name || '', shownDescription = (d && d.description) || '';
+      name.value = plain || shownName === row.id ? '' : shownName;
+      description.value = plain || (!row.catalog && shownDescription === mcpSummary(server)) ? '' : shownDescription;
+      name.placeholder = plain ? shownName : '';
+      description.placeholder = plain ? shownDescription : '';
+      mcpEdit.loading = false;
+      mcpEditMessage('', '');
+      paintMcpSave();
+    }).catch(function (e) {
+      // Save stays off: an object that was never read would replace the saved one.
+      if (version === mcpEdit.version) mcpEditMessage(t('page.mcp.edit.loadFailed', { error: (e && e.message) || e }), '');
+    });
+  }
+  function openMcpImport() {
+    openMcpEditorSheet('import', t('page.mcp.import.title'));
+    mcpEdit.id = null;
+    mcpEdit.base = {};
+    $('mcp-edit-note').textContent = t('page.mcp.import.help');
+    showMcpJson(true);
+    $('mcp-edit-json').value = '{\n  "mcpServers": {\n  }\n}';
+    paintMcpSave();
+  }
+  // Warnings (keys this host does not read) and a server that was saved but did not start.
+  function mcpSaveNotes(d) {
+    var notes = [];
+    if (d && d.warnings && d.warnings.length) notes.push(t('page.mcp.edit.ignored', { keys: d.warnings.join(', ') }));
+    if (d && d.error) notes.push(t('page.mcp.edit.notStarted', { error: d.error }));
+    return notes.join('\n');
+  }
+  function saveMcpEditor() {
+    if (mcpEdit.saving || mcpEdit.loading) return Promise.resolve();
+    if (mcpEdit.mode === 'import') return importMcp();
+    var id = mcpEdit.id || mcpField('mcp-edit-id');
+    if (!MCP_ID.test(id)) { mcpEditMessage(t('page.mcp.edit.badId'), ''); return Promise.resolve(); }
+    var server = mcpEdit.json ? mcpParseServer() : mcpFormToServer();
+    if (!server) return Promise.resolve();
+    if (mcpBusy[id]) return Promise.resolve();
+    // Adding a name that is taken replaces that server's settings: said once, then done on the second Save.
+    var taken = mcpFind(id) || mcpSheet.removed.some(function (r) { return r.id === id; });
+    if (mcpEdit.mode === 'add' && taken && mcpEdit.replace !== id) {
+      mcpEdit.replace = id;
+      mcpEditMessage(t('page.mcp.edit.exists', { id: id }), '');
+      return Promise.resolve();
+    }
+    var row = mcpFind(id);
+    var starts = !row || row.enabled;
+    var name = mcpField('mcp-edit-name'), description = mcpField('mcp-edit-desc');
+    var version = mcpEdit.version;
+    mcpEdit.saving = true;
+    mcpBusy[id] = 'page.mcp.saving';
+    mcpError('');
+    paintMcpList();
+    paintMcpSave();
+    mcpEditMessage('', starts ? t('page.mcp.edit.savingStart') : t('page.mcp.saving'));
+    return mcpSend('PUT', mcpServerUrl(id), { server: server, name: name || null, description: description || null })
+      .then(function (d) {
+        delete mcpBusy[id];
+        mcpChanged(d && d.mcp);
+        if (version !== mcpEdit.version) return;
+        var notes = mcpSaveNotes(d);
+        if (!notes) {
+          if (mcpEditorOpen()) backToMcpSheet();
+          return;
+        }
+        // It is saved: from here the editor edits it, whatever it was opened for.
+        mcpEdit.mode = 'edit';
+        mcpEdit.id = (d && d.id) || id;
+        mcpEdit.base = server;
+        $('mcp-edit-id').value = mcpEdit.id;
+        $('mcp-edit-id').disabled = true;
+        var saved = mcpFind(mcpEdit.id);
+        $('mcp-edit-title').textContent = t('page.mcp.edit.editTitle', { name: (saved && saved.name) || mcpEdit.id });
+        mcpEditMessage(notes, '');
+      })
+      .catch(function (e) {
+        delete mcpBusy[id];
+        paintMcpList();
+        if (version === mcpEdit.version) mcpEditMessage(t('page.mcp.edit.failed', { error: (e && e.message) || e }), '');
+      })
+      .then(function () {
+        if (version !== mcpEdit.version) return;
+        mcpEdit.saving = false;
+        paintMcpSave();
+      });
+  }
+  function importMcp() {
+    var text = String($('mcp-edit-json').value || '');
+    // The servers it names wait in the list while they are saved and started.
+    var ids = [];
+    try {
+      var doc = JSON.parse(text);
+      if (doc && doc.mcpServers && typeof doc.mcpServers === 'object' && !Array.isArray(doc.mcpServers)) ids = Object.keys(doc.mcpServers);
+    } catch (e) { ids = []; }
+    ids = ids.filter(function (id) { return !mcpBusy[id]; });
+    var version = mcpEdit.version;
+    mcpEdit.saving = true;
+    ids.forEach(function (id) { mcpBusy[id] = 'page.mcp.saving'; });
+    mcpError('');
+    paintMcpList();
+    paintMcpSave();
+    mcpEditMessage('', t('page.mcp.import.saving'));
+    function done() { ids.forEach(function (id) { delete mcpBusy[id]; }); }
+    return mcpSend('POST', '/api/agent/mcp/servers', text).then(function (d) {
+      done();
+      mcpChanged(d && d.mcp);
+      if (version !== mcpEdit.version) return;
+      var problems = [];
+      ((d && d.results) || []).forEach(function (r) {
+        if (r.error) problems.push(r.id + ': ' + r.error);
+        if (r.warnings && r.warnings.length) problems.push(r.id + ': ' + t('page.mcp.edit.ignored', { keys: r.warnings.join(', ') }));
+      });
+      if (!problems.length) {
+        if (mcpEditorOpen()) backToMcpSheet();
+        return;
+      }
+      mcpEditMessage(t('page.mcp.import.problems', { list: problems.join('\n') }), '');
+    }).catch(function (e) {
+      done();
+      paintMcpList();
+      if (version === mcpEdit.version) mcpEditMessage(t('page.mcp.import.failed', { error: (e && e.message) || e }), '');
+    }).then(function () {
+      if (version !== mcpEdit.version) return;
+      mcpEdit.saving = false;
+      paintMcpSave();
+    });
+  }
+
+  (function () {
+    function on(id, event, handler) {
+      var node = $(id);
+      if (node) node.addEventListener(event, handler);
+    }
+    on('mcp-add', 'click', function () { openMcpEditor(null); });
+    on('mcp-import', 'click', openMcpImport);
+    on('mcp-edit-kind-local', 'change', showMcpKind);
+    on('mcp-edit-kind-remote', 'change', showMcpKind);
+    on('mcp-edit-json-toggle', 'click', toggleMcpJson);
+    on('mcp-edit-save', 'click', saveMcpEditor);
+    // Back to the list. A save still out finishes there, and its row shows how it went.
+    on('mcp-edit-cancel', 'click', function () { mcpEdit.version++; backToMcpSheet(); });
+  })();
 
   function loadSkills() {
     var version = ++skillsLoadVersion;

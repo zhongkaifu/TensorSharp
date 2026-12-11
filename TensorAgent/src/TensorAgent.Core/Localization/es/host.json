@@ -81,5 +81,6 @@
   "host.license.changed": "Las condiciones de licencia de {model} han cambiado. Vuelve a leerlas y acepta la versión actual.",
   "host.license.notRequired": "{model} no tiene condiciones de licencia que aceptar.",
   "host.mcp.notFound": "no existe el servidor MCP «{id}»",
-  "host.mcp.badBody": "Envía {\"enabled\": true} o {\"enabled\": false}"
+  "host.mcp.badBody": "Envía {\"enabled\": true} o {\"enabled\": false}",
+  "host.mcp.badServer": "Envía {\"server\": {\"command\": ..., \"args\": [...]} o {\"url\": ...}, \"name\": ..., \"description\": ...}"
 }

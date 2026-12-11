@@ -1,5 +1,9 @@
 // The built-in MCP server catalog (McpCatalog). Every entry is free to use, published by its maintainer,
-// and pinned to the version eng/agent-harness/mcp-catalog/run.sh checked end to end with a real model.
+// and pinned to the version eng/agent-harness/mcp-catalog/run.sh checked end to end with a real model
+// (probe.sh checks that each one starts and answers a call, without a model). "--with mcp<2" keeps a
+// Python server written for MCP SDK 1.x on it: SDK 2.0 (2026-07) renamed what such servers import.
+// "enabledTools" offers the tools a task needs from a server that lists far more, so its declarations
+// fit a local model's window; edit the server in a UI (or mcp-servers.json) to offer others.
 // "server" is an mcpServers entry (docs/mcp.md); ${workspace} is the directory the host gives file servers,
 // ${state} a directory of the server's own (~/.tensorsharp/mcp/<id>), ${env:NAME} a variable named in "requires".
 {
@@ -25,6 +29,7 @@
       "license": "MIT",
       "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/git",
       "runtime": "uv",
+      "requires": [ { "gitWorkspace": true, "label": "a Git repository as its workspace" } ],
       "server": { "command": "uvx", "args": ["mcp-server-git@2026.12.5", "--repository", "${workspace}"], "startupTimeoutSec": 180 }
     },
     {
@@ -49,6 +54,7 @@
       "homepage": "https://github.com/microsoft/playwright-mcp",
       "runtime": "node",
       "usesNetwork": true,
+      "argsWhenRoot": ["--no-sandbox"],
       "server": {
         "command": "npx",
         "args": ["-y", "@playwright/mcp@0.0.86", "--headless", "--isolated"],
@@ -181,6 +187,258 @@
       "remote": true,
       "usesNetwork": true,
       "server": { "url": "https://mcp.grep.app" }
+    },
+    {
+      "id": "chrome-devtools",
+      "name": "Chrome DevTools",
+      "description": "Analyze web pages in a headless Google Chrome: performance traces and insights, Lighthouse audits, network requests, console messages, screenshots.",
+      "category": "web",
+      "maintainer": "Google (Chrome DevTools)",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+      "runtime": "node",
+      "usesNetwork": true,
+      "argsWhenRoot": ["--chrome-arg=--no-sandbox", "--chrome-arg=--disable-setuid-sandbox"],
+      "server": {
+        "command": "npx",
+        "args": ["-y", "chrome-devtools-mcp@1.16.0", "--headless", "--isolated"],
+        "enabledTools": ["new_page", "navigate_page", "list_pages", "select_page", "close_page", "wait_for", "take_snapshot", "take_screenshot", "click", "fill", "press_key", "evaluate_script", "list_console_messages", "get_console_message", "list_network_requests", "get_network_request", "performance_start_trace", "performance_stop_trace", "performance_analyze_insight", "lighthouse_audit", "emulate", "resize_page"],
+        "startupTimeoutSec": 180
+      }
+    },
+    {
+      "id": "markitdown",
+      "name": "MarkItDown",
+      "description": "Turn a web page or a file - PDF, Word, Excel, PowerPoint, HTML, CSV, JSON, EPUB, ZIP - into Markdown to read and analyze.",
+      "category": "content",
+      "maintainer": "Microsoft",
+      "license": "MIT",
+      "homepage": "https://github.com/microsoft/markitdown/tree/main/packages/markitdown-mcp",
+      "runtime": "uv",
+      "usesNetwork": true,
+      "server": { "command": "uvx", "args": ["markitdown-mcp@0.0.1a9"], "startupTimeoutSec": 240}
+    },
+    {
+      "id": "youtube-transcript",
+      "name": "YouTube transcripts",
+      "description": "Read the transcript (captions) of a YouTube video, in a chosen language.",
+      "category": "content",
+      "maintainer": "jkawamoto (community)",
+      "license": "MIT",
+      "homepage": "https://github.com/jkawamoto/mcp-youtube-transcript",
+      "runtime": "uv",
+      "usesNetwork": true,
+      "server": { "command": "uvx", "args": ["--with", "mcp<2", "mcp-youtube-transcript@0.3.5"], "startupTimeoutSec": 240}
+    },
+    {
+      "id": "excel",
+      "name": "Excel",
+      "description": "Create, read and edit Excel workbooks: sheets, ranges, formulas, formatting, tables, charts and pivot tables; import and export CSV.",
+      "category": "office",
+      "maintainer": "haris-musa (community)",
+      "license": "MIT",
+      "homepage": "https://github.com/haris-musa/excel-mcp-server",
+      "runtime": "uv",
+      "server": {
+        "command": "uvx",
+        "args": ["excel-mcp-server@2.5.2", "stdio"],
+        "enabledTools": ["create_workbook", "list_workbooks", "describe_workbook", "describe_sheet", "create_sheet", "rename_sheet", "read_range", "write_range", "find_cells", "sort_range", "format_range", "merge_cells", "insert_rows_or_columns", "delete_rows_or_columns", "set_table", "create_chart", "create_pivot_table", "insert_image", "import_csv", "export_csv"],
+        "startupTimeoutSec": 240
+      }
+    },
+    {
+      "id": "word",
+      "name": "Word documents",
+      "description": "Create and edit Word (.docx) documents: headings, paragraphs, tables, pictures, styles, search and replace, and conversion to PDF.",
+      "category": "office",
+      "maintainer": "GongRzhe (community, archived 2025-12)",
+      "license": "MIT",
+      "homepage": "https://github.com/GongRzhe/Office-Word-MCP-Server",
+      "runtime": "uv",
+      "server": {
+        "command": "uvx",
+        "args": ["--with", "mcp<2", "--from", "office-word-mcp-server==1.1.11", "word_mcp_server"],
+        "enabledTools": ["create_document", "copy_document", "list_available_documents", "get_document_info", "get_document_text", "get_document_outline", "add_heading", "add_paragraph", "add_table", "add_picture", "add_page_break", "delete_paragraph", "insert_line_or_paragraph_near_text", "search_and_replace", "find_text_in_document", "format_text", "format_table", "highlight_table_header", "create_custom_style", "get_all_comments", "convert_to_pdf"],
+        "startupTimeoutSec": 240
+      }
+    },
+    {
+      "id": "powerpoint",
+      "name": "PowerPoint",
+      "description": "Build PowerPoint (.pptx) presentations: slides, titles and bullets, tables, charts, pictures, shapes and themes; read an existing deck's text.",
+      "category": "office",
+      "maintainer": "GongRzhe (community, archived 2025-12)",
+      "license": "MIT",
+      "homepage": "https://github.com/GongRzhe/Office-PowerPoint-MCP-Server",
+      "runtime": "uv",
+      "server": {
+        "command": "uvx",
+        "args": ["--with", "mcp<2", "--from", "office-powerpoint-mcp-server==2.0.7", "ppt_mcp_server"],
+        "enabledTools": ["create_presentation", "open_presentation", "save_presentation", "list_presentations", "switch_presentation", "get_presentation_info", "get_slide_info", "add_slide", "populate_placeholder", "add_bullet_points", "manage_text", "add_table", "add_chart", "manage_image", "add_shape", "apply_professional_design", "list_slide_templates", "apply_slide_template", "extract_presentation_text"],
+        "startupTimeoutSec": 240
+      }
+    },
+    {
+      "id": "duckdb",
+      "name": "DuckDB SQL",
+      "description": "Analyze data files with SQL: query CSV, Parquet, JSON and Excel files in an in-memory DuckDB database, join and aggregate them.",
+      "category": "data",
+      "maintainer": "MotherDuck",
+      "license": "MIT",
+      "homepage": "https://github.com/motherduckdb/mcp-server-motherduck",
+      "runtime": "uv",
+      "server": {
+        "command": "uvx",
+        "args": ["mcp-server-motherduck@1.1.1", "--db-path", ":memory:", "--read-write"],
+        "startupTimeoutSec": 240
+      }
+    },
+    {
+      "id": "chart",
+      "name": "AntV charts",
+      "description": "Draw charts from data - line, column, bar, pie, area, scatter, dual axes, histogram, radar, funnel - as images. Rendered by AntV's free service: the chart data leaves this machine.",
+      "category": "data",
+      "maintainer": "AntV (Ant Group)",
+      "license": "MIT",
+      "homepage": "https://github.com/antvis/mcp-server-chart",
+      "runtime": "node",
+      "usesNetwork": true,
+      "server": {
+        "command": "npx",
+        "args": ["-y", "@antv/mcp-server-chart@0.9.10"],
+        "enabledTools": ["generate_line_chart", "generate_column_chart", "generate_bar_chart", "generate_pie_chart", "generate_area_chart", "generate_scatter_chart", "generate_dual_axes_chart", "generate_histogram_chart", "generate_radar_chart", "generate_funnel_chart"],
+        "startupTimeoutSec": 180
+      }
+    },
+    {
+      "id": "mermaid",
+      "name": "Mermaid diagrams",
+      "description": "Render Mermaid diagrams - flowcharts, sequence, Gantt, class and mind maps - as PNG or SVG images, on this machine.",
+      "category": "data",
+      "maintainer": "hustcc (AntV, community)",
+      "license": "MIT",
+      "homepage": "https://github.com/hustcc/mcp-mermaid",
+      "runtime": "node",
+      "server": { "command": "npx", "args": ["-y", "mcp-mermaid@0.4.1"], "startupTimeoutSec": 180}
+    },
+    {
+      "id": "yfinance",
+      "name": "Yahoo Finance",
+      "description": "Stock, ETF and index data from Yahoo Finance: quotes, price history, financial statements, analyst estimates, holders, news and screens.",
+      "category": "finance",
+      "maintainer": "narumiruna (community)",
+      "license": "MIT",
+      "homepage": "https://github.com/narumiruna/yfinance-mcp",
+      "runtime": "uv",
+      "usesNetwork": true,
+      "server": { "command": "uvx", "args": ["yfmcp@0.14.1"], "startupTimeoutSec": 240}
+    },
+    {
+      "id": "akshare",
+      "name": "AKShare China stocks",
+      "description": "China A-share market data: real-time quotes, price history, financial statements and metrics, valuations, insider trades and news.",
+      "category": "finance",
+      "maintainer": "zwldarren (community)",
+      "license": "MIT",
+      "homepage": "https://github.com/zwldarren/akshare-one-mcp",
+      "runtime": "uv",
+      "usesNetwork": true,
+      "server": { "command": "uvx", "args": ["akshare-one-mcp@0.5.3"], "startupTimeoutSec": 240}
+    },
+    {
+      "id": "coingecko",
+      "name": "CoinGecko crypto",
+      "description": "Cryptocurrency prices, market data and history from CoinGecko's free public server (the model writes short SDK calls).",
+      "category": "finance",
+      "maintainer": "CoinGecko",
+      "license": "free hosted service",
+      "homepage": "https://docs.coingecko.com/reference/mcp-server",
+      "remote": true,
+      "usesNetwork": true,
+      "server": { "url": "https://mcp.api.coingecko.com/mcp" }
+    },
+    {
+      "id": "image-generation",
+      "name": "Pollinations images",
+      "description": "Generate images from a text prompt with Pollinations.ai's free service, as a link or a saved image file.",
+      "category": "media",
+      "maintainer": "Pollinations.ai",
+      "license": "MIT",
+      "homepage": "https://github.com/pollinations/pollinations/tree/main/model-context-protocol",
+      "runtime": "node",
+      "usesNetwork": true,
+      "server": {
+        "command": "npx",
+        "args": ["-y", "@pollinations/model-context-protocol@1.0.15"],
+        "enabledTools": ["generateImageUrl", "generateImage", "listImageModels"],
+        "startupTimeoutSec": 180
+      }
+    },
+    {
+      "id": "image-editing",
+      "name": "ImageSorcery image editing",
+      "description": "Edit images on this machine: crop, resize, rotate, blur, recolor, fill, overlay, and draw text, arrows and shapes; read an image's metadata.",
+      "category": "media",
+      "maintainer": "sunriseapps (community)",
+      "license": "MIT",
+      "homepage": "https://github.com/sunriseapps/imagesorcery-mcp",
+      "runtime": "uv",
+      "server": {
+        "command": "uvx",
+        "args": ["imagesorcery-mcp@0.12.0"],
+        "enabledTools": ["get_metainfo", "crop", "resize", "rotate", "blur", "change_color", "fill", "overlay", "draw_texts", "draw_arrows", "draw_lines", "draw_circles", "draw_rectangles"],
+        "startupTimeoutSec": 300
+      }
+    },
+    {
+      "id": "ffmpeg",
+      "name": "FFmpeg video and audio",
+      "description": "Edit video and audio with FFmpeg: probe, trim, join, convert, compress, change speed, extract or normalize audio, subtitles, thumbnails and waveforms.",
+      "category": "media",
+      "maintainer": "Ashutos1997 (community)",
+      "license": "MIT",
+      "homepage": "https://github.com/Ashutos1997/ffmpeg-mcp-server",
+      "runtime": "node",
+      "requires": [ { "program": "ffmpeg", "label": "FFmpeg", "url": "https://ffmpeg.org/download.html" }, { "program": "ffprobe", "label": "FFmpeg's ffprobe", "url": "https://ffmpeg.org/download.html" } ],
+      "server": { "command": "npx", "args": ["-y", "@ash_j1997/ffmpeg-mcp-server@0.7.3"], "startupTimeoutSec": 180}
+    },
+    {
+      "id": "calculator",
+      "name": "Calculator",
+      "description": "Evaluate arithmetic exactly, for sums, percentages and unit math a model should not do in its head.",
+      "category": "utility",
+      "maintainer": "githejie (community)",
+      "license": "MIT",
+      "homepage": "https://github.com/githejie/mcp-server-calculator",
+      "runtime": "uv",
+      "server": { "command": "uvx", "args": ["mcp-server-calculator@0.3.0"], "startupTimeoutSec": 240}
+    },
+    {
+      "id": "weather",
+      "name": "Weather",
+      "description": "Current weather, forecasts by date range and air quality for any city, from the free Open-Meteo service.",
+      "category": "utility",
+      "maintainer": "isdaniel (community)",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/isdaniel/mcp_weather_server",
+      "runtime": "uv",
+      "usesNetwork": true,
+      "server": { "command": "uvx", "args": ["--with", "mcp<2", "mcp_weather_server@0.6.1"], "startupTimeoutSec": 240}
+    },
+    {
+      "id": "sequential-thinking",
+      "name": "Sequential thinking",
+      "description": "A scratchpad for working through a hard problem step by step, revising and branching earlier steps.",
+      "category": "reasoning",
+      "maintainer": "Model Context Protocol",
+      "license": "MIT",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/sequentialthinking",
+      "runtime": "node",
+      "server": {
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-sequential-thinking@2.2.1"],
+        "startupTimeoutSec": 180
+      }
     }
   ]
 }

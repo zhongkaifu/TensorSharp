@@ -8,7 +8,7 @@
 #
 # The server runs with HOME pointed at an empty directory: the memory server's file lands there rather
 # than in the real ~/.tensorsharp, and npx and uvx start with empty caches, as on a new machine. Needs
-# node (npx), uv (uvx), git, Google Chrome (playwright), python3 and the network. Results:
+# node (npx), uv (uvx), git, Google Chrome (playwright, chrome-devtools), ffmpeg, python3 and the network. Results:
 # <out-dir>/<tag>/result.json and server.log.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -25,6 +25,11 @@ git -C "$sandbox" init -q
 git -C "$sandbox" add notes.txt
 git -C "$sandbox" -c user.name=E2E -c user.email=e2e@example.invalid commit -q -m "Record the heron budget"
 printf 'draft\n' > "$sandbox/draft-plan.md"
+# For the data, image and video servers: a CSV, an image and a five-second clip (ffmpeg).
+printf 'region,quarter,revenue\nNorth,Q1,120\nNorth,Q2,150\nSouth,Q1,90\nSouth,Q2,130\n' > "$sandbox/sales.csv"
+ffmpeg -loglevel error -y -f lavfi -i testsrc=size=640x480:rate=1 -frames:v 1 "$sandbox/photo.png"
+ffmpeg -loglevel error -y -f lavfi -i testsrc=size=320x240:rate=25 -f lavfi -i sine=frequency=440:sample_rate=44100 \
+  -t 5 -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest "$sandbox/clip.mp4"
 
 # The page the browser case opens, served on loopback only.
 python3 -m http.server 8765 --bind 127.0.0.1 --directory "$here/../mcp-real/site" > "$run/http.log" 2>&1 &
