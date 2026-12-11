@@ -7,8 +7,9 @@ reaches a browser, a desktop or a service: through an MCP server rather than a t
 in the server (`TensorSharp.Server.Host`, its Web UI and every chat API), the CLI (`TensorSharp.Cli`) and the TensorAgent
 apps.
 
-There are two ways to name servers: `--mcp <id>` picks them from a built-in catalog of free, popular servers, and
-`--mcp-config <file>` reads any servers from a JSON file. Both can be given together.
+There are three ways to name servers: `--mcp <id>` picks them from a built-in catalog of free, popular servers (or
+from your own), `--mcp-config <file>` reads any servers from a JSON file, and the Web UI, the CLI's `/mcp` and
+TensorAgent's MCP sheet add, edit and delete servers of your own ([below](#your-own-servers)). They can be combined.
 
 ## The built-in catalog
 
@@ -32,32 +33,120 @@ needs nothing to sign up for: a key, where one is listed, only raises a rate lim
 | `deepwiki` | Questions about any public GitHub repository | `https://mcp.deepwiki.com/mcp` | Cognition |
 | `huggingface` | Models, datasets and Spaces on the Hugging Face Hub | `https://huggingface.co/mcp` (optional `HF_MCP_TOKEN`) | Hugging Face |
 | `grep-app` | Search the code of public GitHub repositories for a string or pattern | `https://mcp.grep.app` | Vercel |
+| `chrome-devtools` | Web page analysis in a headless Chrome: performance traces and insights, Lighthouse audits, network requests, console, screenshots | `npx chrome-devtools-mcp@1.16.0 --headless --isolated` | Google (Chrome DevTools) |
+| `markitdown` | A web page or a file (PDF, Word, Excel, PowerPoint, HTML, CSV, JSON, EPUB, ZIP) as Markdown, to read and analyze | `uvx markitdown-mcp@0.0.1a9` | Microsoft |
+| `youtube-transcript` | The transcript (captions) of a YouTube video | `uvx mcp-youtube-transcript@0.3.5` | community (jkawamoto) |
+| `excel` | Create, read and edit Excel workbooks: ranges, formulas, formatting, tables, charts, pivot tables, CSV | `uvx excel-mcp-server@2.5.2 stdio` | community (haris-musa) |
+| `word` | Create and edit Word documents: headings, paragraphs, tables, pictures, styles, search and replace, PDF | `uvx --from office-word-mcp-server==1.1.11 word_mcp_server` | community (GongRzhe) |
+| `powerpoint` | Build PowerPoint decks: slides, bullets, tables, charts, pictures, shapes, themes; read a deck's text | `uvx --from office-powerpoint-mcp-server==2.0.7 ppt_mcp_server` | community (GongRzhe) |
+| `duckdb` | SQL over CSV, Parquet, JSON and Excel files in an in-memory DuckDB | `uvx mcp-server-motherduck@1.1.1 --db-path :memory: --read-write` | MotherDuck |
+| `chart` | Charts from data (line, column, bar, pie, area, scatter, dual axes, histogram, radar, funnel) as images | `npx @antv/mcp-server-chart@0.9.10` | AntV (Ant Group) |
+| `mermaid` | Mermaid diagrams (flowcharts, sequence, Gantt, mind maps) as PNG or SVG, rendered locally | `npx mcp-mermaid@0.4.1` | community (hustcc, AntV) |
+| `yfinance` | Stock, ETF and index data: quotes, history, statements, analyst estimates, holders, news | `uvx yfmcp@0.14.1` | community (narumiruna) |
+| `akshare` | China A-share data: quotes, history, statements, metrics, valuations, insider trades, news | `uvx akshare-one-mcp@0.5.3` | community (zwldarren) |
+| `coingecko` | Cryptocurrency prices and market data (the model writes short SDK calls) | `https://mcp.api.coingecko.com/mcp` | CoinGecko |
+| `image-generation` | Images from a text prompt, as a link or a saved file | `npx @pollinations/model-context-protocol@1.0.15` | Pollinations.ai |
+| `image-editing` | Crop, resize, rotate, blur, recolor, fill, overlay, draw text and shapes; image metadata | `uvx imagesorcery-mcp@0.12.0` | community (sunriseapps) |
+| `ffmpeg` | Video and audio editing: probe, trim, join, convert, compress, speed, audio extraction and loudness, subtitles, thumbnails | `npx @ash_j1997/ffmpeg-mcp-server@0.7.3` (needs FFmpeg) | community (Ashutos1997) |
+| `calculator` | Exact arithmetic | `uvx mcp-server-calculator@0.3.0` | community (githejie) |
+| `weather` | Current weather, forecasts and air quality for a city, from Open-Meteo | `uvx mcp_weather_server@0.6.1` | community (isdaniel) |
+| `sequential-thinking` | A scratchpad for working through a hard problem step by step | `npx @modelcontextprotocol/server-sequential-thinking@2.2.1` | Model Context Protocol |
+
+By task: **web analysis** `chrome-devtools`, `fetch`, `playwright`, `exa`, `markitdown`; **finance** `yfinance`,
+`akshare`, `coingecko` (with `duckdb`, `excel` and `chart` for the analysis); **content analysis** `markitdown`,
+`youtube-transcript`, `wikipedia`, `arxiv`; **reports** `excel`, `duckdb`, `chart`, `mermaid`, `word`; **slides**
+`powerpoint`; **images** `image-generation`, `image-editing`; **video and audio** `ffmpeg`; **office** `word`,
+`excel`, `powerpoint`, `markitdown`, `calculator`, `weather`, `time`.
 
 - **Local servers** start through `npx` (Node.js, <https://nodejs.org>) or `uvx` (uv, <https://docs.astral.sh/uv/>),
-  which download the pinned package on first use. A server whose launcher is not on `PATH` is listed as unavailable,
-  with what to install. `playwright` uses the installed Google Chrome.
+  which download the pinned package on first use. The launcher is looked for on `PATH` and then where installers put
+  it: `~/.local/bin` (uv's own installer), `~/.cargo/bin`, Homebrew (`/opt/homebrew/bin`, `/usr/local/bin`), MacPorts,
+  Volta, asdf, mise, nvm's newest Node.js, and on Windows Scoop, winget, Chocolatey and the Node.js installer's folder.
+  A host started from Finder, a service manager or a shell whose profile never adds `~/.local/bin` therefore still
+  starts the uv servers; a server is started with those folders at the end of its `PATH`, so it also finds the `node`
+  or `ffmpeg` it runs. A server whose launcher (or a program it needs, such as FFmpeg for `ffmpeg`) is in none of
+  them is listed as unavailable, with what to install. `playwright` and `chrome-devtools` use the installed Google Chrome;
+  on a Linux host that runs as root (a container, a cloud VM) they are started with Chrome's `--no-sandbox`, as
+  Playwright's own container images do, because Chrome refuses to start as root with its sandbox on.
+- **The git server** opens its workspace as a repository and exits when it is not one, so it is listed as unavailable,
+  with the reason, when the workspace is not a Git repository. TensorAgent makes its own MCP workspace a repository.
+- **Pinned dependencies.** The Python servers written for MCP's Python SDK 1.x (`word`, `powerpoint`,
+  `youtube-transcript`, `weather`) are started with `--with "mcp<2"`: SDK 2.0 (July 2026) renamed what they import, and
+  `uvx` would otherwise install it beside them and they would not start.
+- **Fewer tools from large servers.** `chrome-devtools`, `excel`, `word`, `powerpoint`, `chart`, `image-generation`
+  and `image-editing` list many more tools than a task needs (up to 14K tokens of declarations); their catalog entries
+  offer a subset through `enabledTools`, so they fit a local model's window. Edit the server
+  ([below](#your-own-servers)) to offer others.
 - **The workspace.** `filesystem` and `git` see only the workspace: the working directory for the server and the CLI,
   and the app's own `workspace` folder for TensorAgent. `memory` keeps its graph, and `arxiv` its downloaded papers,
   under `~/.tensorsharp/mcp/<id>` (TensorAgent: its data folder's `mcp/<id>`).
 - **Remote servers** are reached over Streamable HTTP. What the model sends them (search queries, repository names,
   the text of a question) leaves the machine; leave them off for private work. An optional key is read from the
   environment variable named in the table and sent as its header; an unset one is simply not sent.
-- **Not included:** servers that need an account to do anything (GitHub's, which needs a personal access token, can be
-  added with `--mcp-config`), archived reference servers, and servers that scrape search engines.
+- **Remote rendering.** `chart` draws on AntV's free service and `image-generation` on Pollinations.ai's, so the chart
+  data and the prompt leave the machine; `mermaid` renders on this machine.
+- **Not included:** servers that need an account to do anything (GitHub's, which needs a personal access token, Alpha
+  Vantage, FRED, Jina's search), archived reference servers, servers that scrape search engines, and text-to-speech:
+  the free ones checked either played the sound on the host's speakers or uploaded the audio to a third-party file
+  host. Add any of these yourself ([below](#your-own-servers)). `word` and `powerpoint` are archived by their author
+  but remain the most used Office servers (over 100,000 downloads a month each); they are pinned and checked like the
+  rest.
 
 ### Turning servers on and off
 
-- **Web UI.** The **MCP** button beside **Skills** lists the catalog and the servers of `--mcp-config` with their
-  state, tool count and any error. In a browser on the same machine as the server it also turns servers on and off
-  while the server runs (`POST /api/mcp/{id}` with `{"enabled": true}`; refused from other machines and other origins,
-  like Studio's controls). Each chat can leave out servers that are on, and sends the ones it wants as `mcp_servers`.
+- **Web UI.** The **MCP** button beside **Skills** lists the catalog, your own servers and the servers of `--mcp-config`
+  with their state, tool count and any error, with a filter box. In a browser on the same machine as the server it also
+  turns servers on and off while the server runs (`POST /api/mcp/{id}` with `{"enabled": true}`; refused from other
+  machines and other origins, like Studio's controls); what it turns on is saved and starts again with the server. Each
+  chat can leave out servers that are on, and sends the ones it wants as `mcp_servers`.
 - **Any API request** can narrow the servers it is offered with `"mcp_servers": ["fetch", "time"]` (`[]` for none) on
   `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat` and the Web UI's chat.
 - **CLI.** `--mcp` and `--mcp-config` apply to a one-shot run and to `--chat`. In chat, `/mcp` lists the servers,
   `/mcp on <id>` starts one and `/mcp off <id>` stops it. The tool list in the system prompt changes, so the KV prefix
   is rebuilt, as `/skill` does.
-- **TensorAgent.** The **MCP** sheet lists the catalog with a switch per server. The servers turned on are saved and
-  started again when the app starts. The phone app runs only remote servers; the Mac app runs local ones too.
+- **TensorAgent.** The **MCP** sheet lists the catalog and your own servers with a switch per server. The servers turned
+  on are saved and started again when the app starts. The phone app runs only remote servers; the Mac app runs local
+  ones too.
+
+## Your own servers
+
+Besides the catalog, each host keeps servers of the user's own, in the `mcpServers` format below:
+`~/.tensorsharp/mcp-servers.json` for the server and the CLI, and `mcp-servers.json` in TensorAgent's data folder.
+
+- **Add** a server: any local command or remote URL. It is checked as a `--mcp-config` entry would be, saved, and
+  started at once, so the answer says whether it works and how many tools it gave. `${workspace}`, `${state}` and
+  `${env:NAME}` work in its values as in the catalog; a variable need not be set to save the server, only to start it.
+- **Edit** a server. Editing a catalog server saves your copy under the same id (its arguments, keys, tool filters);
+  the list marks it *edited*, and **Reset** goes back to the catalog's settings. A running server restarts with the
+  new settings; one that is off stays off.
+- **Delete** a server: yours is forgotten; a catalog server is taken off the list (and any edit dropped) until it is
+  **restored**.
+- **Import** a whole `mcpServers` document (a Claude Desktop or Cursor configuration, a server's README snippet): each
+  server is added, and the ones that cannot be are reported.
+- A `--mcp-config` file's servers are listed and switched like the others but edited in that file.
+
+Where:
+
+- **Web UI.** The MCP dialog's **+ Add server**, **Import JSON**, and each row's **Edit**, **Reset** and **Delete**, with a
+  form (a local program or a remote URL, its arguments, environment, headers and tool filters) or the server object as
+  JSON. Only a browser on the server's machine sees these. The endpoints, which take the same `X-TensorSharp-Mcp: 1`
+  header and same-origin rule as the switch:
+
+  | Request | Does |
+  |---|---|
+  | `GET /api/mcp` | The list (each row's `source`: `catalog`, `custom` or `config`; `customized`; `editable`), the removed catalog servers, the file's path |
+  | `GET /api/mcp/servers/{id}` | A server's settings, for an editor |
+  | `PUT /api/mcp/servers/{id}` | `{"server": {...}, "name": "...", "description": "..."}`: add or edit; answers with the row, any ignored keys (`warnings`) and why it did not start (`error`) |
+  | `DELETE /api/mcp/servers/{id}` | Delete yours, or take a catalog server off the list |
+  | `POST /api/mcp/servers/{id}/restore` | Put a catalog server back as the catalog has it |
+  | `POST /api/mcp/servers` | `{"mcpServers": {...}}`: add every server of a document |
+
+  The servers the Web UI turns on are saved too, and start again when the server does.
+- **CLI.** `/mcp add <id> <command> [args...]`, `/mcp add <id> <url>` or `/mcp add <id> {json}`; `/mcp edit <id> {json}`;
+  `/mcp show <id>` (the object to copy into an edit); `/mcp remove <id>`; `/mcp restore <id>`; `/mcp import <file>`.
+  `--mcp <id>` and `--list-mcp` include your servers. The CLI starts only what `--mcp` names or `/mcp on` turns on.
+- **TensorAgent.** The MCP sheet's add, import, edit, reset, delete and restore actions, the same as the Web UI's (the
+  phone app adds remote servers only).
 
 ## The configuration file
 
@@ -163,6 +252,12 @@ TensorSharp has no browser or desktop tool of its own; an MCP server provides on
   accessibility description of the screen.
 
 ## Tested servers
+
+[eng/agent-harness/mcp-catalog/probe.sh](../eng/agent-harness/mcp-catalog/probe.sh) checks, without a model and in about
+a minute, that every catalog server starts as the Web UI's switch starts it and answers one real call
+([smoke.json](../eng/agent-harness/mcp-catalog/smoke.json): a file read, a fetched page, a workbook created, a CSV summed
+in SQL, a chart drawn, a video trimmed, a stock's history, ...). It catches a server that a moved package or a newly
+released dependency broke.
 
 [eng/agent-harness/mcp-catalog/run.sh](../eng/agent-harness/mcp-catalog/run.sh) checks the catalog as users get it: it
 starts every catalog server whose launcher is installed with `--mcp`, turns `time` on through `POST /api/mcp/time`, and
