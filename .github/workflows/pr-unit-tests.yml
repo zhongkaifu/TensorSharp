@@ -103,8 +103,11 @@ jobs:
     # DeepSeek V4.1 runtime suites (synthetic fixtures, mostly the managed executor) doubled the
     # step, x64 24 -> 50.5 minutes (#481's main run against #449's PR run), and the ARM64 step,
     # 42 minutes before, was still running when 60 cancelled it (about 87 at the x64 ratio).
-    # 120 leaves room for that and some growth.
-    timeout-minutes: 120
+    # 120 was not enough either: on #482 the ARM64 step took 113 minutes (14,983 tests), and the x64
+    # step was still running at 115 when 120 cancelled it, about 14 minutes short of the end at the
+    # ARM64 pace. The whole suite takes 55-60 minutes on an M5 Pro, on main and on #482 alike, so
+    # these runners take about twice that. 180 leaves room for that and some growth.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
