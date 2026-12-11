@@ -8,6 +8,7 @@
 #include "ggml-cuda/quantize.cuh"
 #include "ggml-cuda/vecdotq.cuh"
 #include "ggml_ops_dsv4_fused.h"
+#include "tsg_cuda_device.cuh"
 
 #include <cstring>
 
@@ -84,7 +85,7 @@ namespace tsg_gdn_shared_projection
         std::memcpy(&params, dst->op_params, sizeof(params));
         const auto* desc = static_cast<const tsg_dsv4_fused_desc*>(params.userdata);
         auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
-        CUDA_CHECK(cudaSetDevice(context->device));
+        CUDA_CHECK(tsg_cuda_set_device(context->device));
         const auto stream = context->stream(context->device, 0);
         const auto* input = dst->src[0];
         auto* output = static_cast<float*>(dst->data);

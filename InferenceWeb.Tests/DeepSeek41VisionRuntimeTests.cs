@@ -230,7 +230,13 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
 
     /// <summary>Image answers: the Q8_0 gates of design section 6.1 at the lane's V4.1 chunking spread (the text fixture's: the
     /// vision fixture is it with the released vocabulary), with the S2/S3 allowances (router flips; per output twice the legacy
-    /// lanes' widest distance); the new lanes at the recorded cross-backend median.</summary>
+    /// lanes' widest distance); the new lanes at the recorded cross-backend median.
+    /// <para>A new lane on a host whose ggml_cpu lane was never frozen (the CPU jobs' runners) is held to another backend's lane
+    /// from another host: the median measured between backends on one host does not cover the second step, so it takes the
+    /// provisional cross-device bound as well (<see cref="DeepSeekFrozenGoldensTests.CrossDeviceBound"/>; docs/design/
+    /// deepseek-unified.md section 8: "CI compares linux-x64 against the arm64 frozen lanes within the provisional bound"). The
+    /// managed lane on the x64 job (AVX2) gives a median of 2.9e-2 on <c>v41v/image</c> and <c>image-companion</c> (the M5
+    /// Pro's managed lane 2.1e-2), 0 of 9 outputs bit-equal on either, while its towers pass their own gates.</para></summary>
     private void VerifyAnswers(BackendType backend, string name, DeepSeekGoldens.Case frozen, DeepSeekGoldens.Result result, bool greedy, string where)
     {
         string lane = LaneOf(backend);
@@ -243,7 +249,9 @@ public sealed class DeepSeek41VisionRuntimeTests(ITestOutputHelper output) : IDi
         double median = distances.Select(d => d.RelL2).OrderBy(x => x).ElementAt(distances.Count / 2), worstL2 = distances.Max(d => d.RelL2);
         int bitEqual = Enumerable.Range(0, result.Outputs.Count).Count(i => frozen.Outputs[i].Sha256 == MuseGlimmerGoldens.Sha(result.Outputs[i]));
         double[] sensitivity = DeepSeek4RuntimeGoldensTests.CrossLaneSensitivity(name, distances.Count);
-        double baseSpread = IsNewLane(backend) ? CrossBackendMedian : spread;
+        double baseSpread = !IsNewLane(backend) ? spread
+            : DeepSeekGoldens.FrozenOnThisHost(BackendType.GgmlCpu) ? CrossBackendMedian
+            : Math.Max(CrossBackendMedian, DeepSeekFrozenGoldensTests.CrossDeviceBound);
         string designMedian = median <= baseSpread ? "PASS" : "FAIL";
         string line = $"{name} on {where}: {result.Outputs.Count} outputs, median relL2 {median:E3}, worst relL2 {worstL2:E3}, {bitEqual} bit-equal; " +
             $"V4.1 chunking spread {spread:E3}; per output relL2 {string.Join(" ", distances.Select(d => d.RelL2.ToString("E1", System.Globalization.CultureInfo.InvariantCulture)))}";

@@ -54,6 +54,7 @@
 
 // CUDA quant declarations must precede ggml_ops_internal.h's CPU declarations.
 #include "ggml-cuda/common.cuh"
+#include "tsg_cuda_device.cuh"
 #include "ggml_ops_internal.h"
 #include "ggml_ops_tp_collective.h"
 #include "ggml-backend-impl.h"
@@ -166,9 +167,11 @@ namespace
         for (int r = 0; r < count; ++r)
         {
             if (!backends[r] || !ggml_backend_is_cuda(backends[r])) return false;
+            // NCCL runs one rank a GPU: ranks on one GPU (GGML_CUDA_DEVICES emulation) leave the sums to the other paths,
+            // as ggml-cuda's own communicator does.
             const int device = static_cast<ggml_backend_cuda_context *>(backends[r]->context)->device;
             for (int previous = 0; previous < r; ++previous)
-                if (static_cast<ggml_backend_cuda_context *>(backends[previous]->context)->device == device)
+                if (tsg_cuda_same_gpu(static_cast<ggml_backend_cuda_context *>(backends[previous]->context)->device, device))
                     return false;
         }
         return true;
@@ -180,7 +183,7 @@ namespace
         if (!state.api.load()) return false;
         std::vector<int> devices;
         for (int r = 0; r < count; ++r)
-            devices.push_back(static_cast<ggml_backend_cuda_context *>(backends[r]->context)->device);
+            devices.push_back(tsg_cuda_ordinal(static_cast<ggml_backend_cuda_context *>(backends[r]->context)->device));
         state.comms.resize(count, nullptr);
         if (state.api.comm_init_all(state.comms.data(), count, devices.data()) != k_nccl_success)
         {
@@ -209,7 +212,7 @@ namespace
             for (size_t r = 0; r < state.backends.size(); ++r)
             {
                 auto * context = static_cast<ggml_backend_cuda_context *>(state.backends[r]->context);
-                const auto status = cudaSetDevice(context->device);
+                const auto status = tsg_cuda_set_device(context->device);
                 if (status != cudaSuccess) { result = -static_cast<int>(status); break; }
                 const int submitted = state.api.all_reduce(tensors[r]->data, tensors[r]->data,
                     elements, k_nccl_float32, k_nccl_sum, state.comms[r], context->stream());
@@ -220,6 +223,19 @@ namespace
         }
         if (result != k_nccl_success) exact_f32_abort(state);
         return result;
+    }
+
+    // The GPUs behind ggml-cuda devices (callers pass ggml's indices), each once, in rank order. Devices that share a GPU
+    // (GGML_CUDA_DEVICES emulation) share its memory, so a peer-copy verdict is about distinct GPUs only.
+    std::vector<int> distinct_gpus(const int* device_indices, int count)
+    {
+        std::vector<int> gpus;
+        for (int r = 0; r < count; ++r)
+        {
+            const int gpu = tsg_cuda_ordinal(device_indices[r]);
+            if (std::find(gpus.begin(), gpus.end(), gpu) == gpus.end()) gpus.push_back(gpu);
+        }
+        return gpus;
     }
 
     int probe_timeout_ms()
@@ -236,7 +252,7 @@ namespace
     // reassignment (a re-provisioned cloud instance gets fresh ids). `kind`
     // separates the peer-copy verdict from the collective verdict so the two
     // probes do not overwrite each other.
-    std::string probe_cache_key(const NcclApi& api, const int* device_indices, int count,
+    std::string probe_cache_key(const NcclApi& api, const int* gpus, int count,
                                 const char* kind)
     {
         int driver_version = 0;
@@ -251,8 +267,8 @@ namespace
         for (int r = 0; r < count; ++r)
         {
             char bus_id[64] = {};
-            if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), device_indices[r]) != cudaSuccess)
-                std::snprintf(bus_id, sizeof(bus_id), "idx%d", device_indices[r]);
+            if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), gpus[r]) != cudaSuccess)
+                std::snprintf(bus_id, sizeof(bus_id), "idx%d", gpus[r]);
             key += bus_id;
             key += (r + 1 < count) ? "," : "";
         }
@@ -720,6 +736,11 @@ namespace
 #endif // !defined(_WIN32)
 } // namespace
 
+int cuda_device_ordinal(int device)
+{
+    return tsg_cuda_ordinal(device);
+}
+
 // Behavioural pre-flight of CUDA peer copies on the given devices. Returns 1
 // when every pair that advertises P2P actually delivers the bytes, 0 when the
 // advertisement is a lie (caller should disable P2P for NCCL before any
@@ -743,11 +764,16 @@ int tp_probe_cuda_peer_access(const int* device_indices, int count)
     if (timeout_ms <= 0)
         return -1;
 
+    // Devices on one GPU copy within it: with fewer than two GPUs no copy crosses between GPUs.
+    const std::vector<int> gpus = distinct_gpus(device_indices, count);
+    if (gpus.size() < 2)
+        return 1;
+
     NcclApi api;                       // only for the cache key's NCCL version
     api.load();
 
     const std::string cache_path = probe_cache_path();
-    const std::string cache_key = probe_cache_key(api, device_indices, count, "peer");
+    const std::string cache_key = probe_cache_key(api, gpus.data(), static_cast<int>(gpus.size()), "peer");
     if (!force)
     {
         const int cached = probe_cache_read(cache_path, cache_key);
@@ -756,8 +782,7 @@ int tp_probe_cuda_peer_access(const int* device_indices, int count)
     }
 
     auto state = std::make_shared<ProbeState>();
-    std::vector<int> dev_ids(device_indices, device_indices + count);
-    std::thread worker(peer_probe_worker, dev_ids, state);
+    std::thread worker(peer_probe_worker, gpus, state);
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (!state->finished.load(std::memory_order_acquire)
@@ -800,6 +825,11 @@ int tp_probe_cuda_collective(const int* device_indices, int count)
 #else
     if (device_indices == nullptr || count < 2)
         return -1;
+    // NCCL runs one rank a GPU. Ranks sharing a GPU (GGML_CUDA_DEVICES emulation) get no communicator: ggml-cuda turns
+    // NCCL off for them itself, so there is nothing to judge.
+    const std::vector<int> gpus = distinct_gpus(device_indices, count);
+    if (static_cast<int>(gpus.size()) != count)
+        return -1;
 
     const char* mode = std::getenv("TS_GGML_TP_AR_PROBE");
     if (mode != nullptr && std::strcmp(mode, "0") == 0)
@@ -819,7 +849,7 @@ int tp_probe_cuda_collective(const int* device_indices, int count)
     // so a verdict reached with P2P disabled must not be reused when P2P is on.
     const char* p2p_off = std::getenv("NCCL_P2P_DISABLE");
     const std::string cache_key = probe_cache_key(
-        api, device_indices, count,
+        api, gpus.data(), count,
         (p2p_off != nullptr && p2p_off[0] == '1') ? "collective-shm" : "collective");
     if (!force)
     {
@@ -838,8 +868,7 @@ int tp_probe_cuda_collective(const int* device_indices, int count)
     }
 
     auto state = std::make_shared<ProbeState>();
-    std::vector<int> dev_ids(device_indices, device_indices + count);
-    std::thread worker(probe_worker, api, dev_ids, timeout_ms, state);
+    std::thread worker(probe_worker, api, gpus, timeout_ms, state);
 
     // Outer safety net: the in-thread deadline covers a wedged collective, but
     // ncclCommInitAll itself can hang on a sufficiently broken host. Give the
@@ -957,7 +986,7 @@ struct P2pAllReduce
         const bool restore = cudaGetDevice(&previous) == cudaSuccess;
         for (int r = 0; r < count; ++r)
         {
-            if (cudaSetDevice(devices[r]) != cudaSuccess) continue;
+            if (tsg_cuda_set_device(devices[r]) != cudaSuccess) continue;
             cudaDeviceSynchronize();
             if (scratch[r]) cudaFree(scratch[r]);
             if (ready[r]) cudaEventDestroy(ready[r]);
@@ -986,7 +1015,9 @@ bool p2p_prepare(P2pAllReduce& s, const int* devices, int count)
         for (int b = 0; b < count; ++b)
         {
             int can = 0;
-            if (a != b && (cudaDeviceCanAccessPeer(&can, devices[a], devices[b]) != cudaSuccess || !can)) return s.usable = false;
+            if (a != b && !tsg_cuda_same_gpu(devices[a], devices[b])
+                && (cudaDeviceCanAccessPeer(&can, tsg_cuda_ordinal(devices[a]), tsg_cuda_ordinal(devices[b])) != cudaSuccess || !can))
+                return s.usable = false;
         }
     if (tp_probe_cuda_peer_access(devices, count) != 1) return s.usable = false;
     // Peer access is left as it is (off, as the probe leaves it): enabling it changes the path the backend's own
@@ -997,7 +1028,7 @@ bool p2p_prepare(P2pAllReduce& s, const int* devices, int count)
     bool ok = true;
     for (int r = 0; r < count && ok; ++r)
     {
-        ok = cudaSetDevice(devices[r]) == cudaSuccess;
+        ok = tsg_cuda_set_device(devices[r]) == cudaSuccess;
         ok = ok && cudaEventCreateWithFlags(&s.ready[r], cudaEventDisableTiming) == cudaSuccess
                 && cudaEventCreateWithFlags(&s.copied[r], cudaEventDisableTiming) == cudaSuccess;
     }
@@ -1041,7 +1072,7 @@ int tp_p2p_allreduce_f32(ggml_backend_t* backends, ggml_tensor** tensors, int co
     {
         const size_t need = bytes * static_cast<size_t>(count - 1);
         if (s.scratch_bytes[r] >= need) continue;
-        if (cudaSetDevice(devices[r]) != cudaSuccess) return fail("device");
+        if (tsg_cuda_set_device(devices[r]) != cudaSuccess) return fail("device");
         cudaStreamSynchronize(streams[r]);
         if (s.scratch[r]) cudaFree(s.scratch[r]);
         s.scratch[r] = nullptr;
@@ -1051,18 +1082,18 @@ int tp_p2p_allreduce_f32(ggml_backend_t* backends, ggml_tensor** tensors, int co
     }
     // Every partial is ready on its own stream.
     for (int r = 0; r < count; ++r)
-        if (cudaSetDevice(devices[r]) != cudaSuccess || cudaEventRecord(s.ready[r], streams[r]) != cudaSuccess) return fail("ready");
+        if (tsg_cuda_set_device(devices[r]) != cudaSuccess || cudaEventRecord(s.ready[r], streams[r]) != cudaSuccess) return fail("ready");
     // Each rank copies its peers' partials into its scratch, slot by peer.
     for (int r = 0; r < count; ++r)
     {
-        if (cudaSetDevice(devices[r]) != cudaSuccess) return fail("device");
+        if (tsg_cuda_set_device(devices[r]) != cudaSuccess) return fail("device");
         int slot = 0;
         for (int k = 0; k < count; ++k)
         {
             if (k == r) continue;
             if (cudaStreamWaitEvent(streams[r], s.ready[k], 0) != cudaSuccess
-                || cudaMemcpyPeerAsync(s.scratch[r] + static_cast<size_t>(slot) * n, devices[r], tensors[k]->data, devices[k], bytes,
-                                       streams[r]) != cudaSuccess)
+                || cudaMemcpyPeerAsync(s.scratch[r] + static_cast<size_t>(slot) * n, tsg_cuda_ordinal(devices[r]), tensors[k]->data,
+                                       tsg_cuda_ordinal(devices[k]), bytes, streams[r]) != cudaSuccess)
                 return fail("copy");
             ++slot;
         }
@@ -1071,7 +1102,7 @@ int tp_p2p_allreduce_f32(ggml_backend_t* backends, ggml_tensor** tensors, int co
     // Once every peer has read this rank's partial, the sum in rank order over it.
     for (int r = 0; r < count; ++r)
     {
-        if (cudaSetDevice(devices[r]) != cudaSuccess) return fail("device");
+        if (tsg_cuda_set_device(devices[r]) != cudaSuccess) return fail("device");
         P2pSources src = {};
         int slot = 0;
         for (int k = 0; k < count; ++k)
@@ -1101,7 +1132,7 @@ int tp_cuda_get_2d_async(ggml_backend_t backend, void* dst, std::size_t dpitch, 
     auto* ctx = static_cast<ggml_backend_cuda_context*>(backend->context);
     int previous = 0;
     const bool restore = cudaGetDevice(&previous) == cudaSuccess;
-    cudaError_t status = cudaSetDevice(ctx->device);
+    cudaError_t status = tsg_cuda_set_device(ctx->device);
     if (status == cudaSuccess)
         status = cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToHost, ctx->stream());
     if (restore) cudaSetDevice(previous);
@@ -1179,7 +1210,7 @@ struct PinnedExchange
             if (set.slot[r]) cudaFreeHost(set.slot[r]);
             set.slot[r] = nullptr;
             set.slot_bytes[r] = 0;
-            if (cudaSetDevice(devices[r]) == cudaSuccess)
+            if (tsg_cuda_set_device(devices[r]) == cudaSuccess)
             {
                 if (set.ready[r]) cudaEventDestroy(set.ready[r]);
                 if (set.read[r]) cudaEventDestroy(set.read[r]);
@@ -1193,12 +1224,12 @@ struct PinnedExchange
         int previous = 0;
         const bool restore = cudaGetDevice(&previous) == cudaSuccess;
         for (int r = 0; r < count; ++r)
-            if (cudaSetDevice(devices[r]) == cudaSuccess) cudaDeviceSynchronize();
+            if (tsg_cuda_set_device(devices[r]) == cudaSuccess) cudaDeviceSynchronize();
         free_set(pair[0]);
         free_set(pair[1]);
         for (auto& set : ring) free_set(*set);
         for (int r = 0; r < count; ++r)
-            if (scratch[r] && cudaSetDevice(devices[r]) == cudaSuccess) cudaFree(scratch[r]);
+            if (scratch[r] && tsg_cuda_set_device(devices[r]) == cudaSuccess) cudaFree(scratch[r]);
         if (restore) cudaSetDevice(previous);
     }
 };
@@ -1227,7 +1258,7 @@ bool pinned_grow(PinnedExchange& s, float*& block, size_t& have, size_t need, bo
         int previous = 0;
         const bool restore = cudaGetDevice(&previous) == cudaSuccess;
         for (int r = 0; r < s.count; ++r)
-            if (cudaSetDevice(s.devices[r]) == cudaSuccess) cudaDeviceSynchronize();
+            if (tsg_cuda_set_device(s.devices[r]) == cudaSuccess) cudaDeviceSynchronize();
         if (restore) cudaSetDevice(previous);
     }
     if (block) cudaFreeHost(block);
@@ -1358,7 +1389,7 @@ int tp_pinned_exchange(ggml_backend_t* backends, ggml_tensor** nodes, int count,
     }
     for (int r = 0; r < count; ++r)
     {
-        if (cudaSetDevice(devices[r]) != cudaSuccess) return fail("device");
+        if (tsg_cuda_set_device(devices[r]) != cudaSuccess) return fail("device");
         if (!set->ready[r] && cudaEventCreateWithFlags(&set->ready[r], cudaEventDisableTiming) != cudaSuccess) return fail("event");
         if (!ringed && !set->read[r] && cudaEventCreateWithFlags(&set->read[r], cudaEventDisableTiming) != cudaSuccess) return fail("event");
         if (!whole && s.scratch_bytes[r] < bytes * static_cast<size_t>(count - 1))
@@ -1377,7 +1408,7 @@ int tp_pinned_exchange(ggml_backend_t* backends, ggml_tensor** nodes, int count,
     for (int r = 0; r < count; ++r)
     {
         if (root >= 0 && r != local_root) continue;
-        if (cudaSetDevice(devices[r]) != cudaSuccess) return fail("device");
+        if (tsg_cuda_set_device(devices[r]) != cudaSuccess) return fail("device");
         if (!ringed)
             for (int k = 0; k < count; ++k)
                 if (k != r && cudaStreamWaitEvent(streams[r], set->read[k], 0) != cudaSuccess) return fail("wait read");
@@ -1401,7 +1432,7 @@ int tp_pinned_exchange(ggml_backend_t* backends, ggml_tensor** nodes, int count,
     // Uploads: what each rank needs once its peers' parts are in.
     for (int r = 0; r < count; ++r)
     {
-        if (cudaSetDevice(devices[r]) != cudaSuccess) return fail("device");
+        if (tsg_cuda_set_device(devices[r]) != cudaSuccess) return fail("device");
         if (root >= 0)
         {
             if (r != local_root)
@@ -1501,7 +1532,7 @@ struct TpF32Gather
         for (size_t r = 0; r < scratch.size(); ++r)
             if (scratch[r])
             {
-                cudaSetDevice(devices[r]);
+                tsg_cuda_set_device(devices[r]);
                 cudaFree(scratch[r]);
             }
     }
@@ -1646,7 +1677,7 @@ bool tp_cuda_f32_gather(TpF32Gather * handle,
         for (size_t r = 0; r < count; ++r)
         {
             auto * context = static_cast<ggml_backend_cuda_context *>(state.backends[r]->context);
-            auto status = cudaSetDevice(context->device);
+            auto status = tsg_cuda_set_device(context->device);
             if (status == cudaSuccess && handle->scratch[r])
             {
                 status = cudaFree(handle->scratch[r]);
@@ -1669,7 +1700,7 @@ bool tp_cuda_f32_gather(TpF32Gather * handle,
     {
         auto * context = static_cast<ggml_backend_cuda_context *>(state.backends[r]->context);
         auto * slot = static_cast<char *>(handle->scratch[r]) + r * chunk_bytes;
-        auto status = cudaSetDevice(context->device);
+        auto status = tsg_cuda_set_device(context->device);
         if (status == cudaSuccess)
             status = cudaMemsetAsync(slot, 0, chunk_bytes, context->stream());
         if (status == cudaSuccess)
@@ -1691,7 +1722,7 @@ bool tp_cuda_f32_gather(TpF32Gather * handle,
         for (size_t r = 0; r < count; ++r)
         {
             auto * context = static_cast<ggml_backend_cuda_context *>(state.backends[r]->context);
-            const auto status = cudaSetDevice(context->device);
+            const auto status = tsg_cuda_set_device(context->device);
             if (status != cudaSuccess) { result = -static_cast<int>(status); break; }
             const auto * slot = static_cast<char *>(handle->scratch[r]) + r * chunk_bytes;
             result = state.api.all_gather(slot, handle->scratch[r], chunk_elements,
@@ -1710,7 +1741,7 @@ bool tp_cuda_f32_gather(TpF32Gather * handle,
     for (size_t r = 0; r < count; ++r)
     {
         auto * context = static_cast<ggml_backend_cuda_context *>(state.backends[r]->context);
-        auto status = cudaSetDevice(context->device);
+        auto status = tsg_cuda_set_device(context->device);
         for (size_t source_rank = 0; status == cudaSuccess && source_rank < count; ++source_rank)
         {
             const auto * slot = static_cast<char *>(handle->scratch[r]) + source_rank * chunk_bytes;

@@ -23,6 +23,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 #include "ggml-cuda/common.cuh"   // ggml_backend_cuda_context (device, stream), warp_reduce_sum
+#include "tsg_cuda_device.cuh"
 #include "ggml-cuda/unary.cuh"
 
 namespace
@@ -297,7 +298,7 @@ namespace
 void tsg_gdn_cuda_compute(ggml_tensor * dst, ggml_backend_t backend)
 {
     auto * context = static_cast<ggml_backend_cuda_context *>(backend->context);
-    CUDA_CHECK(cudaSetDevice(context->device));
+    CUDA_CHECK(tsg_cuda_set_device(context->device));
     const cudaStream_t stream = context->stream(context->device, 0);
     ggml_custom_op_params params;
     memcpy(&params, dst->op_params, sizeof(params));

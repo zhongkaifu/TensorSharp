@@ -181,6 +181,8 @@ public sealed partial class WebUiPageTests : IDisposable
         Assert.Contains(expectedActive, detail, StringComparison.Ordinal);
     }
 
+    /// <summary>An older host reports only the active window (no <c>modelContextTokens</c>). The header still shows it,
+    /// as the active context: since 6d5481b9 the page no longer presents that window as the model's own limit.</summary>
     [WebJavaScriptFact]
     public void HeaderKeepsCompatibilityWhenTheHostReportsOnlyOneContext()
     {
@@ -193,8 +195,8 @@ public sealed partial class WebUiPageTests : IDisposable
             """);
 
         string detail = result.GetProperty("detail").GetString()!;
-        Assert.Contains("8K context", detail, StringComparison.Ordinal);
-        Assert.DoesNotContain("active", detail, StringComparison.Ordinal);
+        Assert.Contains("8K active context", detail, StringComparison.Ordinal);
+        Assert.DoesNotContain("model context", detail, StringComparison.Ordinal);
     }
 
     [WebJavaScriptFact]

@@ -893,6 +893,10 @@ namespace tsg
                              std::size_t width, std::size_t height);
     void tp_p2p_allreduce_free();
 
+    // The CUDA runtime ordinal of the GPU behind ggml-cuda device `device` (GGML_CUDA_DEVICES can expose more ggml devices
+    // than GPUs; tsg_cuda_device.cuh), for C++ code that cannot include ggml-cuda's headers.
+    int cuda_device_ordinal(int device);
+
     // Behavioural check that peer copies between the given devices actually
     // deliver data (some hosts advertise P2P that never completes). 1 = ok,
     // 0 = advertised but broken, -1 = not applicable. Must be called before the

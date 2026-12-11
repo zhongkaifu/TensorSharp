@@ -8,6 +8,7 @@
 #include "ggml-cuda/quantize.cuh"
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/vecdotq.cuh"
+#include "tsg_cuda_device.cuh"
 
 #include <cstdint>
 
@@ -107,7 +108,7 @@ namespace tsg_q4_expert_down
         cudaStream_t stream_for(ggml_backend_t backend)
         {
             auto* context = static_cast<ggml_backend_cuda_context*>(backend->context);
-            CUDA_CHECK(cudaSetDevice(context->device));
+            CUDA_CHECK(tsg_cuda_set_device(context->device));
             return context->stream(context->device, 0);
         }
     }

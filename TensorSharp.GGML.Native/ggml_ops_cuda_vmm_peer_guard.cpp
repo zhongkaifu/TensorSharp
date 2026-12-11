@@ -203,7 +203,7 @@ namespace tsg
         bool exceeds = false;
         for (int r = 0; r < count; r++)
         {
-            const int device = device_indices[r];
+            const int device = cuda_device_ordinal(device_indices[r]);   // ggml's index, the pool's GPU
             if (device < 0 || device >= n) continue;
             if (limited(device)) { exceeds = true; continue; }
 
