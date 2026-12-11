@@ -271,6 +271,18 @@ namespace TensorSharp.Server.Host.Hosting
                     "memory. Default: auto — the backend/model pick (KV_CACHE_DTYPE env var overrides).",
                     "--kv-cache-dtype q8_0"),
             }),
+            ("Context window", new[]
+            {
+                new OptionHelp(ContextCompactionOptions.Flag + " <" + ContextCompactionOptions.Values + ">",
+                    "What happens when a conversation no longer fits the model's context window. 'summarize' " +
+                    "(default) has the model write a handoff summary of the oldest part, as Codex's compaction does, " +
+                    "and the prompt carries it in place of those messages; the latest request and its newest tool " +
+                    "round stay verbatim, and the summary is cached so later requests of the same conversation reuse " +
+                    "it (and its KV prefix) instead of writing it again. 'drop' removes the oldest turns and tool " +
+                    "rounds with no record of them. A summary that cannot be written falls back to 'drop' with a " +
+                    "warning (" + ContextCompactionOptions.EnvVar + " env var overrides the default).",
+                    ContextCompactionOptions.Flag + " drop"),
+            }),
             ("NVFP4 models", new[]
             {
                 new OptionHelp(TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName + " <a>",
@@ -777,6 +789,21 @@ namespace TensorSharp.Server.Host.Hosting
                     "the failure is, and head-only truncation reliably discards exactly the part that was " +
                     "wanted. Default: 32768.",
                     "--code-exec-max-output 65536"),
+            }),
+            ("MCP servers (tools of a browser, a desktop or any service with an MCP server)", new[]
+            {
+                new OptionHelp(TensorSharp.AgentHost.Mcp.McpConfig.Flag + " <file>",
+                    "Connect to the MCP servers a JSON file lists and offer their tools to the model beside the " +
+                    "host's own, as mcp__<server>__<tool> (as Codex does). The file is the \"mcpServers\" shape " +
+                    "MCP server READMEs use: {\"command\", \"args\", \"env\", \"cwd\"} for a local stdio server, " +
+                    "{\"url\", \"headers\"} for a remote Streamable HTTP one, and per server \"enabledTools\", " +
+                    "\"disabledTools\", \"startupTimeoutSec\" (30), \"toolTimeoutSec\" (300) and \"disabled\"; " +
+                    "${env:NAME} in a value reads that variable. The servers run with the host's permissions, " +
+                    "outside the code sandbox; their tools are offered to every request that offers host tools, " +
+                    "never to a client that runs its own tool loop. A malformed file stops startup; a server that " +
+                    "does not start is a warning and offers no tools. Default: none (" +
+                    TensorSharp.AgentHost.Mcp.McpConfig.EnvVar + " env var overrides).",
+                    TensorSharp.AgentHost.Mcp.McpConfig.Flag + " mcp.json"),
             }),
             ("Telemetry (OpenTelemetry traces, metrics and logs; off by default)", new[]
             {

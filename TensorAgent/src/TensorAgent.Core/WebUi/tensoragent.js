@@ -996,6 +996,12 @@
     var writing = phase === 'writing';
     if (pair) return t(pair[writing ? 0 : 1]);
     if (!tool) return writing ? t('page.tool.unnamed.writing') : t('page.tool.unnamed.running');
+    // An MCP server's tool, mcp__<server>__<tool>: its own name, and the server it belongs to.
+    var mcp = /^mcp__(.+?)__(.+)$/.exec(String(tool));
+    if (mcp) {
+      var args = { tool: mcp[2].replace(/_/g, ' '), server: mcp[1] };
+      return writing ? t('page.tool.mcp.writing', args) : t('page.tool.mcp.running', args);
+    }
     var name = String(tool).replace(/_/g, ' ');
     return writing ? t('page.tool.unlisted.writing', { tool: name }) : t('page.tool.unlisted.running', { tool: name });
   }
@@ -3657,7 +3663,7 @@
   function closeSheets() {
     $('sheet-bg').classList.remove('on');
     var closingLoras = $('lora-sheet').classList.contains('on');
-    ['attach-sheet', 'skills-sheet', 'model-sheet', 'nav-sheet', 'skill-sheet', 'skill-add-sheet', 'lora-sheet', 'knowledge-sheet'].forEach(function (s) { $(s).classList.remove('on'); });
+    ['attach-sheet', 'skills-sheet', 'model-sheet', 'nav-sheet', 'skill-sheet', 'skill-add-sheet', 'lora-sheet', 'knowledge-sheet', 'mcp-sheet'].forEach(function (s) { $(s).classList.remove('on'); });
     $('lora-sheet').hidden = true;
     if (loraPoll) { clearInterval(loraPoll); loraPoll = null; }
     if (closingLoras && loraReturnFocus) { loraReturnFocus.focus(); loraReturnFocus = null; }
@@ -3763,6 +3769,10 @@
           });
         }
         if (sheet === 'knowledge-sheet') loadKnowledge().catch(knowledgeFailure);
+        if (sheet === 'mcp-sheet') {
+          mcpError('');
+          loadMcp().catch(function (e) { mcpError(t('page.mcp.loadFailed', { error: (e && e.message) || e })); });
+        }
         return;
       }
       openRoute(b.getAttribute('data-route'));
@@ -5283,6 +5293,95 @@
     var box = $('skills-master');
     if (box) box.addEventListener('change', function () { setSkillsEnabled(box.checked); });
   })();
+
+  // ---- MCP servers ---------------------------------------------------------
+  //
+  // Programs and services that give the model tools. The host owns the list (the catalog
+  // and what is on, /api/agent/mcp); a switch starts or stops the server before the
+  // answer comes back, which is why the row says "Starting..." meanwhile: a first start
+  // can spend a minute downloading the server.
+  var mcpSheet = { servers: [], canStartLocal: true, workspace: '' };
+  var mcpBusy = {};
+  function mcpJson(r) {
+    return r.json().catch(function () { return {}; }).then(function (d) {
+      if (!r.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
+      return d;
+    });
+  }
+  function mcpError(message) {
+    var box = $('mcp-error');
+    box.textContent = message || '';
+    box.style.display = message ? '' : 'none';
+  }
+  function applyMcp(d) {
+    mcpSheet.servers = (d && d.servers) || [];
+    mcpSheet.canStartLocal = !!(d && d.canStartLocal);
+    mcpSheet.workspace = (d && d.workspace) || '';
+    paintMcpList();
+    return d;
+  }
+  function loadMcp() {
+    return fetch('/api/agent/mcp').then(mcpJson).then(applyMcp);
+  }
+  function mcpWhere(s) {
+    if (s.remote) return t('page.mcp.remote');
+    return s.usesNetwork ? t('page.mcp.localWeb') : t('page.mcp.local');
+  }
+  function mcpStateLine(s) {
+    if (mcpBusy[s.id]) return s.enabled ? t('page.mcp.stopping') : t('page.mcp.starting');
+    if (s.enabled && s.connected) {
+      var line = t('page.mcp.on', { count: s.tools });
+      return s.usesWorkspace && mcpSheet.workspace ? line + ' · ' + t('page.mcp.workspace', { path: mcpSheet.workspace }) : line;
+    }
+    if (s.enabled) return t('page.mcp.failed', { error: s.error || '' });
+    if (s.unavailable) {
+      return !mcpSheet.canStartLocal && s.transport === 'stdio'
+        ? t('page.mcp.desktopOnly')
+        : t('page.mcp.unavailable', { reason: s.unavailable });
+    }
+    return '';
+  }
+  function paintMcpList() {
+    var list = $('mcp-list');
+    list.innerHTML = '';
+    mcpSheet.servers.forEach(function (s) {
+      var row = el('div', 'skillrow mcp-row');
+      row.setAttribute('data-mcp', s.id);
+      var meta = el('div', 'meta');
+      meta.appendChild(el('div', 'nm', s.name || s.id));
+      meta.appendChild(el('div', 'ds', s.description || ''));
+      meta.appendChild(el('div', 'ds mcp-where', mcpWhere(s)));
+      var stateLine = mcpStateLine(s);
+      if (stateLine) meta.appendChild(el('div', 'ds mcp-state' + (s.enabled && !s.connected ? ' bad' : ''), stateLine));
+      row.appendChild(meta);
+      var choice = el('label', 'switch mcp-choice');
+      var box = el('input', 'mcp-toggle');
+      box.type = 'checkbox';
+      box.checked = !!s.enabled;
+      box.disabled = !!mcpBusy[s.id] || (!s.enabled && (!s.catalog || !!s.unavailable));
+      box.setAttribute('aria-label', t('page.mcp.use', { name: s.name || s.id }));
+      box.addEventListener('change', function () { switchMcp(s, box.checked); });
+      choice.appendChild(box);
+      choice.appendChild(el('span', 'track'));
+      row.appendChild(choice);
+      list.appendChild(row);
+    });
+  }
+  function switchMcp(s, on) {
+    mcpBusy[s.id] = true;
+    mcpError('');
+    paintMcpList();
+    return fetch('/api/agent/mcp/' + encodeURIComponent(s.id), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: on }),
+    }).then(mcpJson).then(function (d) {
+      delete mcpBusy[s.id];
+      applyMcp(d);
+    }).catch(function (e) {
+      delete mcpBusy[s.id];
+      mcpError(t('page.mcp.switchFailed', { error: (e && e.message) || e }));
+      return loadMcp().catch(function () { paintMcpList(); });
+    });
+  }
 
   function loadSkills() {
     var version = ++skillsLoadVersion;

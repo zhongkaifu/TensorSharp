@@ -317,6 +317,10 @@ namespace TensorSharp.Server
         /// (Ollama's <c>/api/generate</c> is a <see cref="TelemetryAttributes.OperationTextCompletion"/>).
         /// Telemetry only; it changes nothing about how the turn is generated.</summary>
         public string? OperationName { get; set; } = TelemetryAttributes.OperationChat;
+
+        /// <summary>This generation writes a context summary (ChatGenerationPipeline.ContextSummary.cs):
+        /// it is never itself compacted by summary.</summary>
+        public bool IsContextCompaction { get; set; }
     }
 
     internal sealed partial class ChatGenerationPipeline : IDisposable
@@ -516,7 +520,7 @@ namespace TensorSharp.Server
             }
             // Until this request is submitted, an idle engine holds the step that would start the requests already submitted
             // (at most a few milliseconds), so requests sent together prefill together (InferenceEngine.BeginPreparation).
-            using IDisposable preparing = engine.BeginPreparation();
+            using var preparing = new PreparationHold(engine);
             var enginePoolStats = engine.PoolStats;
             long engineCapacityLong = (long)enginePoolStats.totalBlocks * enginePoolStats.blockSize;
             int engineContextLimit = (int)Math.Min(int.MaxValue, engineCapacityLong);
@@ -614,6 +618,31 @@ namespace TensorSharp.Server
                     model.Tokenizer, model.Config.ChatTemplate, candidate, arch,
                     addGenerationPrompt: true, tools: tools,
                     enableThinking: enableThinking, reasoningEffort: reasoningEffort).Count;
+
+            // Codex's local compaction first: an over-budget conversation gets a handoff summary of
+            // its oldest part (ChatGenerationPipeline.ContextSummary.cs). The drop compaction below
+            // then only acts when a summary could not be written or the protected part alone overflows.
+            if (!preserveAttachedDocuments)
+            {
+                int CountPlainTokens(List<ChatMessage> candidate) =>
+                    _kvCacheRenderer.RenderToTokens(
+                        model.Tokenizer, model.Config.ChatTemplate, candidate, arch,
+                        addGenerationPrompt: true, tools: null, enableThinking: false).Count;
+                List<ChatMessage> summarized = await TrySummarizeForContextAsync(
+                    model, session, renderHistory, inputTokens.Count, contextLimit, maxTokens,
+                    CountPromptTokens, CountPlainTokens, tools, enableThinking, samplingConfig, turnContext,
+                    preparing, cancellationToken).ConfigureAwait(false);
+                if (summarized != null)
+                {
+                    ThrowIfUnloaded(model, cancellationToken);
+                    renderHistory = summarized;
+                    inputTokens = _kvCacheRenderer.RenderToTokens(
+                        model.Tokenizer, model.Config.ChatTemplate, renderHistory, arch,
+                        addGenerationPrompt: true, out explicitBreakpoints,
+                        out generationPromptTrailingWhitespace,
+                        tools: tools, enableThinking: enableThinking, reasoningEffort: reasoningEffort);
+                }
+            }
 
             ContextHistoryWindow window = CompactHistoryForContextBudget(
                 renderHistory,

@@ -375,5 +375,20 @@
   "page.chips.identityGuides": "Referencias de identidad (Ingredients)",
   "page.chips.clipLength": "Duración del clip",
   "page.chips.previewLength": "Vista previa de 0,7 s",
-  "page.composer.videoWithIdentityReferences": "Describe la escena y cada imagen de referencia según su posición; funcionan mejor los sujetos claros sin texto. Varias referencias pueden conservar la disposición en paneles; una sola imagen ofrece una composición más predecible."
+  "page.composer.videoWithIdentityReferences": "Describe la escena y cada imagen de referencia según su posición; funcionan mejor los sujetos claros sin texto. Varias referencias pueden conservar la disposición en paneles; una sola imagen ofrece una composición más predecible.",
+  "page.tool.mcp.writing": "Preparando {tool} ({server})",
+  "page.tool.mcp.running": "Usando {tool} ({server})",
+  "page.mcp.loadFailed": "No se pudieron cargar los servidores MCP: {error}",
+  "page.mcp.switchFailed": "No se pudo cambiar el servidor: {error}",
+  "page.mcp.remote": "Servicio remoto",
+  "page.mcp.local": "Se ejecuta en este dispositivo",
+  "page.mcp.localWeb": "Se ejecuta en este dispositivo, usa la web",
+  "page.mcp.starting": "Iniciando… el primer inicio puede tardar un minuto",
+  "page.mcp.stopping": "Deteniendo…",
+  "page.mcp.on": "Activado: {count} herramientas",
+  "page.mcp.workspace": "archivos en {path}",
+  "page.mcp.failed": "No se inició: {error}",
+  "page.mcp.unavailable": "No puede iniciarse: {reason}",
+  "page.mcp.desktopOnly": "Solo en un ordenador: se ejecuta como programa local",
+  "page.mcp.use": "Usar {name}"
 }

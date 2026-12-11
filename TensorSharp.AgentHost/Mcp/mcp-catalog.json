@@ -1,0 +1,186 @@
+// The built-in MCP server catalog (McpCatalog). Every entry is free to use, published by its maintainer,
+// and pinned to the version eng/agent-harness/mcp-catalog/run.sh checked end to end with a real model.
+// "server" is an mcpServers entry (docs/mcp.md); ${workspace} is the directory the host gives file servers,
+// ${state} a directory of the server's own (~/.tensorsharp/mcp/<id>), ${env:NAME} a variable named in "requires".
+{
+  "version": 1,
+  "servers": [
+    {
+      "id": "filesystem",
+      "name": "Filesystem",
+      "description": "Read, write, edit, move and search files - only inside the workspace directory.",
+      "category": "files",
+      "maintainer": "Model Context Protocol",
+      "license": "MIT",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
+      "runtime": "node",
+      "server": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem@2.4.2", "${workspace}"], "startupTimeoutSec": 120 }
+    },
+    {
+      "id": "git",
+      "name": "Git",
+      "description": "Status, diffs, log, branches and commits of the Git repository in the workspace directory.",
+      "category": "files",
+      "maintainer": "Model Context Protocol",
+      "license": "MIT",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/git",
+      "runtime": "uv",
+      "server": { "command": "uvx", "args": ["mcp-server-git@2026.12.5", "--repository", "${workspace}"], "startupTimeoutSec": 180 }
+    },
+    {
+      "id": "fetch",
+      "name": "Fetch",
+      "description": "Download a web page and read it as Markdown, a chunk at a time.",
+      "category": "web",
+      "maintainer": "Model Context Protocol",
+      "license": "MIT",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch",
+      "runtime": "uv",
+      "usesNetwork": true,
+      "server": { "command": "uvx", "args": ["mcp-server-fetch@2026.12.5"], "startupTimeoutSec": 180 }
+    },
+    {
+      "id": "playwright",
+      "name": "Playwright browser",
+      "description": "Drive a headless Google Chrome: open pages, read them as text, click, type and fill forms.",
+      "category": "browser",
+      "maintainer": "Microsoft",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/microsoft/playwright-mcp",
+      "runtime": "node",
+      "usesNetwork": true,
+      "server": {
+        "command": "npx",
+        "args": ["-y", "@playwright/mcp@0.0.86", "--headless", "--isolated"],
+        "disabledTools": ["browser_run_code_unsafe"],
+        "startupTimeoutSec": 180
+      }
+    },
+    {
+      "id": "memory",
+      "name": "Memory",
+      "description": "A knowledge graph of people, things and facts the model can store and look up across chats.",
+      "category": "memory",
+      "maintainer": "Model Context Protocol",
+      "license": "MIT",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/memory",
+      "runtime": "node",
+      "server": {
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-memory@2.2.3"],
+        "env": { "MEMORY_FILE_PATH": "${state}/memory.jsonl" },
+        "startupTimeoutSec": 120
+      }
+    },
+    {
+      "id": "time",
+      "name": "Time",
+      "description": "The current time in any time zone, and conversions between zones.",
+      "category": "utility",
+      "maintainer": "Model Context Protocol",
+      "license": "MIT",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/time",
+      "runtime": "uv",
+      "server": { "command": "uvx", "args": ["mcp-server-time@2026.12.5"], "startupTimeoutSec": 180 }
+    },
+    {
+      "id": "wikipedia",
+      "name": "Wikipedia",
+      "description": "Search Wikipedia and read articles, summaries and sections.",
+      "category": "knowledge",
+      "maintainer": "Rudra-ravi (community)",
+      "license": "MIT",
+      "homepage": "https://github.com/Rudra-ravi/wikipedia-mcp",
+      "runtime": "uv",
+      "usesNetwork": true,
+      "server": { "command": "uvx", "args": ["wikipedia-mcp@2.0.1"], "startupTimeoutSec": 180 }
+    },
+    {
+      "id": "arxiv",
+      "name": "arXiv",
+      "description": "Search arXiv papers, read abstracts, and download and read full papers.",
+      "category": "knowledge",
+      "maintainer": "blazickjp (community)",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/blazickjp/arxiv-mcp-server",
+      "runtime": "uv",
+      "usesNetwork": true,
+      "server": { "command": "uvx", "args": ["arxiv-mcp-server@0.8.2", "--storage-path", "${state}"], "startupTimeoutSec": 240 }
+    },
+    {
+      "id": "exa",
+      "name": "Exa web search",
+      "description": "Search the web and read the pages found. Works without a key, at a lower rate limit.",
+      "category": "web",
+      "maintainer": "Exa Labs",
+      "license": "MIT",
+      "homepage": "https://github.com/exa-labs/exa-mcp-server",
+      "remote": true,
+      "usesNetwork": true,
+      "requires": [ { "env": "EXA_API_KEY", "label": "an Exa API key", "url": "https://dashboard.exa.ai/api-keys", "optional": true } ],
+      "server": { "url": "https://mcp.exa.ai/mcp", "headers": { "x-api-key": "${env:EXA_API_KEY}" } }
+    },
+    {
+      "id": "context7",
+      "name": "Context7 library docs",
+      "description": "Current, version-specific documentation and code examples for programming libraries.",
+      "category": "docs",
+      "maintainer": "Upstash",
+      "license": "MIT",
+      "homepage": "https://github.com/upstash/context7",
+      "remote": true,
+      "usesNetwork": true,
+      "requires": [ { "env": "CONTEXT7_API_KEY", "label": "a Context7 API key", "url": "https://context7.com/dashboard", "optional": true } ],
+      "server": { "url": "https://mcp.context7.com/mcp", "headers": { "Authorization": "Bearer ${env:CONTEXT7_API_KEY}" } }
+    },
+    {
+      "id": "microsoft-learn",
+      "name": "Microsoft Learn",
+      "description": "Search and read Microsoft's official documentation and code samples: .NET, C#, Azure, Windows.",
+      "category": "docs",
+      "maintainer": "Microsoft",
+      "license": "MIT",
+      "homepage": "https://github.com/MicrosoftDocs/mcp",
+      "remote": true,
+      "usesNetwork": true,
+      "server": { "url": "https://learn.microsoft.com/api/mcp?maxTokenBudget=2000" }
+    },
+    {
+      "id": "deepwiki",
+      "name": "DeepWiki",
+      "description": "Ask questions about any public GitHub repository and read its generated documentation.",
+      "category": "docs",
+      "maintainer": "Cognition",
+      "license": "free hosted service",
+      "homepage": "https://docs.devin.ai/work-with-devin/deepwiki-mcp",
+      "remote": true,
+      "usesNetwork": true,
+      "server": { "url": "https://mcp.deepwiki.com/mcp" }
+    },
+    {
+      "id": "huggingface",
+      "name": "Hugging Face Hub",
+      "description": "Look up models, datasets and Spaces on the Hugging Face Hub. A token unlocks search tools.",
+      "category": "knowledge",
+      "maintainer": "Hugging Face",
+      "license": "MIT",
+      "homepage": "https://huggingface.co/docs/hub/hf-mcp-server",
+      "remote": true,
+      "usesNetwork": true,
+      "requires": [ { "env": "HF_MCP_TOKEN", "label": "a Hugging Face access token", "url": "https://huggingface.co/settings/tokens", "optional": true } ],
+      "server": { "url": "https://huggingface.co/mcp", "headers": { "Authorization": "Bearer ${env:HF_MCP_TOKEN}" } }
+    },
+    {
+      "id": "grep-app",
+      "name": "grep.app code search",
+      "description": "Search the code of a million public GitHub repositories for an exact string or pattern.",
+      "category": "docs",
+      "maintainer": "Vercel",
+      "license": "free hosted service",
+      "homepage": "https://vercel.com/blog/grep-a-million-github-repositories-via-mcp",
+      "remote": true,
+      "usesNetwork": true,
+      "server": { "url": "https://mcp.grep.app" }
+    }
+  ]
+}

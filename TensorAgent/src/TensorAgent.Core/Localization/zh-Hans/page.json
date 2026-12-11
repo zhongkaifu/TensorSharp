@@ -375,5 +375,20 @@
   "page.chips.identityGuides": "身份参考（Ingredients）",
   "page.chips.clipLength": "视频长度",
   "page.chips.previewLength": "0.7 秒预览",
-  "page.composer.videoWithIdentityReferences": "描述目标场景，并按位置说明每张参考图的内容；主体清晰、无文字的图片效果更好。多张参考图可能让视频沿用参考板的拼图布局；单张图片的构图更可预测。"
+  "page.composer.videoWithIdentityReferences": "描述目标场景，并按位置说明每张参考图的内容；主体清晰、无文字的图片效果更好。多张参考图可能让视频沿用参考板的拼图布局；单张图片的构图更可预测。",
+  "page.tool.mcp.writing": "正在准备 {tool}（{server}）",
+  "page.tool.mcp.running": "正在使用 {tool}（{server}）",
+  "page.mcp.loadFailed": "无法加载 MCP 服务器：{error}",
+  "page.mcp.switchFailed": "无法更改该服务器：{error}",
+  "page.mcp.remote": "远程服务",
+  "page.mcp.local": "在此设备上运行",
+  "page.mcp.localWeb": "在此设备上运行，会访问网络",
+  "page.mcp.starting": "正在启动…首次启动可能需要一分钟",
+  "page.mcp.stopping": "正在停止…",
+  "page.mcp.on": "已开启：{count} 个工具",
+  "page.mcp.workspace": "文件位于 {path}",
+  "page.mcp.failed": "未能启动：{error}",
+  "page.mcp.unavailable": "无法启动：{reason}",
+  "page.mcp.desktopOnly": "仅限电脑：它作为本地程序运行",
+  "page.mcp.use": "使用 {name}"
 }

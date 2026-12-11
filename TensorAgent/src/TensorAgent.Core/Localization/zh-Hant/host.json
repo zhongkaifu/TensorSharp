@@ -79,5 +79,7 @@
   "host.license.required": "須先接受 {model} 的許可條款（{license}）才能下載。",
   "host.license.loraRequired": "{lora} 是 {model} 的衍生物，適用同一許可（{license}）：須先為 {model} 接受該許可（在「模型」頁面）才能下載。",
   "host.license.changed": "{model} 的許可條款已變更。請重新閱讀並接受目前的版本。",
-  "host.license.notRequired": "{model} 沒有需要接受的許可條款。"
+  "host.license.notRequired": "{model} 沒有需要接受的許可條款。",
+  "host.mcp.notFound": "沒有 MCP 伺服器「{id}」",
+  "host.mcp.badBody": "請傳送 {\"enabled\": true} 或 {\"enabled\": false}"
 }

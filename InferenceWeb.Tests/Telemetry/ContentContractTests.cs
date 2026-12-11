@@ -78,6 +78,9 @@ public class ContentContractTests
     {
         // ---- Counts, lengths and token limits: numbers, never text. Any file. ----
         new(null, "window.OriginalPromptTokens", null, "token count"),
+        new(null, "window.FinalPromptTokens", null, "token count"),
+        new("TensorSharp.Chat/ChatGenerationPipeline.ContextSummary.cs", "promptTokens", null,
+            "token count (an int parameter of the history summary)"),
         new(null, "mediaWindow.OriginalPromptTokens", null, "token count"),
         new(null, "contextLimit - window.PromptLimit", null, "token arithmetic"),
         new(null, "contextLimit - mediaWindow.PromptLimit", null, "token arithmetic"),

@@ -3318,7 +3318,8 @@ namespace TensorSharp.Chat
                 workspace: workspace,
                 captureProducedFiles: ScriptFileCapture(),
                 logger: webUiLogger,
-                multiAgent: SkillSelectionParser.ParseMultiAgent(body), knowledge: knowledge,
+                multiAgent: SkillSelectionParser.ParseMultiAgent(body),
+                mcpServers: SkillSelectionParser.ParseMcpServers(body), knowledge: knowledge,
                 studio: TensorSharp.Chat.Studio.StudioChatScope.Create(Studio, _svc, body, _options.UploadDirectory));
 
             if (unknownSkills.Count > 0)

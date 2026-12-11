@@ -44,7 +44,7 @@ namespace TensorSharp.Cli
     /// container) - an interactive loop with explicit dependencies is the
     /// simplest thing that keeps the command surface easy to script and test.
     /// </summary>
-    internal sealed class InteractiveSession
+    internal sealed partial class InteractiveSession
     {
         internal delegate bool DraftHeadAttacher(ModelBase model, out string error);
 
@@ -439,6 +439,12 @@ namespace TensorSharp.Cli
                 case "/history":
                     PrintHistory();
                     break;
+                case "/compact":
+                    CompactNow();
+                    break;
+                case "/mcp":
+                    HandleMcpCommand(arg);
+                    break;
                 case "/model":
                     LoadDifferentModel(arg);
                     break;
@@ -476,6 +482,7 @@ namespace TensorSharp.Cli
             Console.WriteLine("  /cancel, /stop         Stop the current reply without sending a new prompt.");
             Console.WriteLine("  /reset, /new           Start a new chat; retain the shared system prefix.");
             Console.WriteLine("  /history               Print the current conversation history.");
+            Console.WriteLine("  /compact               Summarize the conversation so far and continue from the summary.");
             Console.WriteLine("  /save <file>           Write the conversation transcript to a file.");
             Console.WriteLine("  /system <text>         Set (or clear when empty) the system prompt.");
             Console.WriteLine("  /think on|off          Toggle thinking/reasoning mode for supported models.");
@@ -515,6 +522,7 @@ namespace TensorSharp.Cli
             Console.WriteLine("Agent skills:");
             Console.WriteLine("  /skills                List every installed skill and mark the active ones.");
             Console.WriteLine("  /skill <name>          Turn a skill on or off for this conversation.");
+            Console.WriteLine("  /mcp                   List the MCP servers; /mcp on|off <id> starts or stops one.");
             Console.WriteLine("                         RESETS the conversation: the skill block is part of the");
             Console.WriteLine("                         leading system message, so the KV cache no longer matches.");
             Console.WriteLine();
@@ -1403,6 +1411,8 @@ namespace TensorSharp.Cli
                 };
             }
 
+            AddMcpTools();
+
             // The editing rules, on BOTH paths — with skills and without. They were
             // injected only by the server's plan, so a CLI chat was declared all five code
             // tools and told nothing at all about which to reach for, which is the exact
@@ -1654,6 +1664,9 @@ namespace TensorSharp.Cli
         private List<ToolCall> Stream(List<ChatMessage> renderHistory, CancellationToken cancellationToken)
         {
             string arch = _model.Config.Architecture;
+            // A conversation past the window is summarized (or trimmed) first, as the server does;
+            // without this a long session failed every turn until /reset.
+            renderHistory = FitHistoryToContext(renderHistory, cancellationToken);
 
             var inputTokens = _renderer.RenderToTokens(
                 _model.Tokenizer,
@@ -2006,6 +2019,9 @@ namespace TensorSharp.Cli
             // exit paths are /exit, /quit, EOF (Ctrl+D / closed stdin) and a
             // second Ctrl+C while the prompt is idle.
             e.Cancel = true;
+
+            if (CancelCompaction())
+                return;
 
             if (_chatLoop?.InterruptOrExit() == true)
             {

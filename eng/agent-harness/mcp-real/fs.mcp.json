@@ -1,0 +1,10 @@
+{
+ "mcpServers": {
+  "fs": {
+   "command": "${env:TS_E2E_MCP_BIN}/mcp-server-filesystem",
+   "args": [
+    "${env:TS_E2E_MCP_SANDBOX}"
+   ]
+  }
+ }
+}

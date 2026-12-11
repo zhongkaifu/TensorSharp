@@ -356,7 +356,8 @@ namespace TensorSharp.Server.Skills
             bool? multiAgent = null,
             KnowledgeToolScope? knowledge = null,
             StudioToolScope? studio = null,
-            bool clientRunsToolLoop = false)
+            bool clientRunsToolLoop = false,
+            IReadOnlyList<string>? mcpServers = null)
         {
             if (clientRunsToolLoop)
             {
@@ -401,6 +402,30 @@ namespace TensorSharp.Server.Skills
                 plan = new SkillRequestPlan(plan.Prompt with { Instructions = plan.Prompt.Instructions + StudioTools.WorkflowInstructions }, plan.Selected, plan.ToolContext,
                     StudioTools.Merge(plan.Tools), plan.LoopOptions, toolsOffered: true, plan.ClientTools);
             }
+            // The host's MCP servers (--mcp, --mcp-config, the Web UI's list): their tools ride beside
+            // the host's own, answered by calling the server - every server's, or only those the request
+            // names in mcp_servers. Like every host tool they stay out of a request whose client runs its
+            // own tool loop.
+            if (unknown.Count == 0 && allowTools && !clientRunsToolLoop
+                && options?.Mcp is { } host
+                && (mcpServers == null ? host : host.Only(mcpServers)) is { HasTools: true } mcp
+                && SkillCapabilities.For(architecture).ToolsRendered)
+            {
+                plan ??= new SkillRequestPlan(SkillPlan.Empty, Array.Empty<Skill>(),
+                    new SkillToolContext(Array.Empty<Skill>(), ReadCapFor(contextTokens))
+                    {
+                        Workspace = workspace,
+                        CodeInputFiles = codeInputFiles ?? Array.Empty<CodeInputFile>(),
+                    },
+                    clientTools == null ? new List<ToolFunction>() : new List<ToolFunction>(clientTools),
+                    new SkillAgentLoopOptions { MaxRounds = RoundsFor(options, false),
+                        ToolResultsAreRendered = SkillCapabilities.For(architecture).ToolResultsRendered },
+                    toolsOffered: true, clientTools);
+                plan.ToolContext.Mcp = mcp;
+                plan = new SkillRequestPlan(plan.Prompt, plan.Selected, plan.ToolContext,
+                    MergeMcpTools(plan.Tools, mcp, logger), plan.LoopOptions, toolsOffered: true, plan.ClientTools)
+                    { MultiAgent = plan.MultiAgent };
+            }
             if (unknown.Count > 0 || !allowTools || multiAgent == false
                 || options?.MultiAgent is not { Enabled: true } agents
                 || !SkillCapabilities.For(architecture).ToolsRendered)
@@ -422,6 +447,27 @@ namespace TensorSharp.Server.Skills
             plan = new SkillRequestPlan(plan.Prompt, plan.Selected, plan.ToolContext, merged,
                 plan.LoopOptions, plan.ToolsOffered, plan.ClientTools) { MultiAgent = agents };
             return plan;
+        }
+
+        /// <summary>
+        /// <paramref name="tools"/> with the MCP servers' declarations after them. A name the request
+        /// already declares keeps that declaration (a client tool wins, as in <see cref="SkillTools.Merge"/>),
+        /// and the shadowed MCP tool is reported.
+        /// </summary>
+        private static List<ToolFunction> MergeMcpTools(
+            IReadOnlyList<ToolFunction> tools, TensorSharp.AgentHost.Mcp.McpToolHost mcp, ILogger? logger)
+        {
+            var merged = new List<ToolFunction>(tools);
+            var taken = new HashSet<string>(tools.Select(tool => tool.Name), StringComparer.OrdinalIgnoreCase);
+            foreach (ToolFunction declaration in mcp.Declarations)
+            {
+                if (taken.Add(declaration.Name))
+                    merged.Add(declaration);
+                else
+                    logger?.LogWarning(LogEventIds.HostConfiguration,
+                        "mcp.tool-shadowed name={ToolName} - the request's own tool definition wins", declaration.Name);
+            }
+            return merged;
         }
 
         private static SkillRequestPlan CreateCore(

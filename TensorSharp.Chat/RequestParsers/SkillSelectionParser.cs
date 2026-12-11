@@ -43,6 +43,24 @@ namespace TensorSharp.Server.RequestParsers
         public const string DiscoveryField = "skills_discovery";
 
         /// <summary>A request may suppress delegation but cannot expand host permissions.</summary>
+        /// <summary>
+        /// The MCP servers a request uses (<c>"mcp_servers": ["fetch", "time"]</c>): null when the field
+        /// is absent or not an array, so the request gets every server the host has; an empty list for
+        /// none. Names the host does not have are ignored: a server may have been turned off since the
+        /// page listed it.
+        /// </summary>
+        public static List<string>? ParseMcpServers(JsonElement body)
+        {
+            if (body.ValueKind != JsonValueKind.Object
+                || !body.TryGetProperty("mcp_servers", out JsonElement value)
+                || value.ValueKind != JsonValueKind.Array) return null;
+            var names = new List<string>();
+            foreach (JsonElement item in value.EnumerateArray())
+                if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                    names.Add(item.GetString()!.Trim());
+            return names;
+        }
+
         public static bool? ParseMultiAgent(JsonElement body)
         {
             if (body.ValueKind != JsonValueKind.Object

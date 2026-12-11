@@ -438,7 +438,8 @@ namespace TensorSharp.Server.Skills
                         "skills.tool round={Round} tool={Tool} skill={SkillId} path={Path} ok={Ok} bytes={Bytes}",
                         round, LogContent.Of(unknownCall.Name ?? "-"), "-", "-", false, 0);
 
-                    string refusal = SkillTools.DescribeUnknownTool(unknownCall.Name, plan.Tools, KnownSkillIds(plan));
+                    string refusal = unknownCall.ParseError
+                        ?? SkillTools.DescribeUnknownTool(unknownCall.Name, plan.Tools, KnownSkillIds(plan));
                     working.Add(BuildResult(plan, refusal, unknownCall.Name));
 
                     // Recorded as an invocation like any other, so the UI's trace shows a
@@ -893,7 +894,8 @@ namespace TensorSharp.Server.Skills
             {
                 string refusal = clientCalls.Contains(unserviceable)
                     ? "A caller-owned tool cannot be serviced inside the artifact correction."
-                    : SkillTools.DescribeUnknownTool(unserviceable.Name, plan.Tools, KnownSkillIds(plan));
+                    : unserviceable.ParseError
+                      ?? SkillTools.DescribeUnknownTool(unserviceable.Name, plan.Tools, KnownSkillIds(plan));
                 lock (plan.Invocations)
                 {
                     plan.Invocations.Add(new SkillToolInvocation(
@@ -1676,6 +1678,10 @@ namespace TensorSharp.Server.Skills
                 thinking.Append(delta.Thinking);
             if (delta.ToolCalls is { Count: > 0 })
                 calls.AddRange(delta.ToolCalls);
+            // A call the model finished but that could not be read: answered with why (see
+            // SkillTools.Partition), where the parser used to drop it and the turn ended empty.
+            if (delta.UnreadableToolCalls is { Count: > 0 })
+                calls.AddRange(delta.UnreadableToolCalls);
         }
 
         private static ChatStreamUpdate Combine(

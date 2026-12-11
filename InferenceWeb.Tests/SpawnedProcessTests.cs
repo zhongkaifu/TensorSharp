@@ -110,6 +110,57 @@ public class SpawnedProcessTests
     }
 
     [Fact]
+    public void AChildThatIsSpokenToReadsItsStdin_AndStdoutClosingIsSignalled()
+    {
+        if (!OnUnix)
+            return;
+
+        // An MCP server is a child that is written to: stdin stays open until the caller closes it.
+        var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var closed = new ManualResetEventSlim();
+        var request = new SpawnRequest
+        {
+            FileName = "/bin/cat",
+            Arguments = Array.Empty<string>(),
+            Environment = new Dictionary<string, string> { ["PATH"] = "/usr/bin:/bin" },
+            KeepStandardInputOpen = true,
+            OnStdoutLine = lines.Enqueue,
+            OnStdoutClosed = closed.Set,
+        };
+        Assert.True(SpawnedProcess.TryStart(request, out SpawnedProcess? p, out string error), error);
+        using (p)
+        {
+            Assert.NotNull(p!.StandardInput);
+            using (var writer = new StreamWriter(p.StandardInput!, new System.Text.UTF8Encoding(false)))
+            {
+                writer.Write("{\"id\":1}\nsecond line\n");
+                writer.Flush();
+                Assert.False(p.WaitForExit(300), "cat must still be waiting for input while stdin is open");
+            }
+            Assert.True(closed.Wait(30_000), "closing stdin ends cat, and stdout's EOF is signalled");
+            Assert.True(p.WaitForExit(30_000));
+            Assert.Equal(0, p.ExitCode);
+        }
+        Assert.Equal(new[] { "{\"id\":1}", "second line" }, lines.ToArray());
+    }
+
+    [Fact]
+    public void WithoutAskingStdinIsClosed_SoAReaderSeesEof()
+    {
+        if (!OnUnix)
+            return;
+
+        var lines = new List<string>();
+        Assert.True(SpawnedProcess.TryStart(Request("/bin/cat", Array.Empty<string>(), onOut: lines.Add),
+            out SpawnedProcess? p, out string error), error);
+        using (p)
+        {
+            Assert.Null(p!.StandardInput);
+            Assert.True(p.WaitForExit(30_000));
+        }
+    }
+
+    [Fact]
     public void TheChildStartsInTheDirectoryItWasGiven()
     {
         if (!OnUnix)

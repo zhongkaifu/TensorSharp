@@ -385,11 +385,30 @@ public sealed class ContextWindowLimitTests : IDisposable
         Assert.True(Count(fitted) <= 1_000, $"fitted prompt is {Count(fitted)} tokens");
         string cut = Assert.Single(fitted);
         int note = cut.IndexOf("\n\n[Truncated by the host", StringComparison.Ordinal);
-        Assert.True(note > 2_000, "most of the room went to the file itself");
+        Assert.True(note > 1_000, "most of the room went to the file itself");
         Assert.StartsWith(cut[..note], skill, StringComparison.Ordinal);
         Assert.Contains("of 20342 characters", cut);
         Assert.Contains("4096-token context window", cut);
         Assert.Contains("offset", cut);
+        // Codex's truncate_middle: the tail is kept too, after the note.
+        string tail = cut[(cut.IndexOf("]\n\n", note, StringComparison.Ordinal) + 3)..];
+        Assert.True(tail.Length > 1_000, $"tail of {tail.Length}");
+        Assert.EndsWith(tail, skill, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ACutKeepsTheTailWhereAFailedCommandReportsItsError()
+    {
+        string output = string.Concat(Enumerable.Range(0, 2_000).Select(i => $"compiling unit {i:D4}\n"))
+            + "error CS1002: ; expected at Program.cs(42,17)\nBuild FAILED.";
+
+        string cut = ToolResultContextBudget.Cut(output, 2_000, 4096);
+
+        Assert.StartsWith("compiling unit 0000", cut, StringComparison.Ordinal);
+        Assert.EndsWith("Build FAILED.", cut, StringComparison.Ordinal);
+        Assert.Contains("error CS1002", cut);
+        Assert.Contains("in between were left out", cut);
+        Assert.True(cut.Length < 2_400, $"cut is {cut.Length} characters");
     }
 
     [Fact]
@@ -466,8 +485,12 @@ public sealed class ContextWindowLimitTests : IDisposable
         for (int keep = 1; keep < text.Length; keep++)
         {
             string cut = ToolResultContextBudget.Cut(text, keep, 4096);
-            string head = cut[..cut.IndexOf("\n\n[Truncated", StringComparison.Ordinal)];
+            int note = cut.IndexOf("\n\n[Truncated", StringComparison.Ordinal);
+            string head = cut[..note];
             Assert.False(head.Length > 0 && char.IsHighSurrogate(head[^1]), $"keep={keep} ended inside a pair");
+            int tail = cut.IndexOf("]\n\n", note, StringComparison.Ordinal);
+            if (tail >= 0)
+                Assert.False(char.IsLowSurrogate(cut[tail + 3]), $"keep={keep} began the tail inside a pair");
         }
     }
 

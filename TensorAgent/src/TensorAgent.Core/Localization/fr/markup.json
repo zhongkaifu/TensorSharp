@@ -46,5 +46,9 @@
   "markup.model.manage": "Gérer les modèles",
   "markup.model.manageHint": "télécharger, changer",
   "markup.loras.title": "Modules LoRA",
-  "markup.loras.hint": "Ils s’appliquent dès la prochaine image. Un seul module de vitesse à la fois ; les styles et les retouches peuvent s’y ajouter."
+  "markup.loras.hint": "Ils s’appliquent dès la prochaine image. Un seul module de vitesse à la fois ; les styles et les retouches peuvent s’y ajouter.",
+  "markup.nav.mcp": "Serveurs MCP",
+  "markup.nav.mcpHint": "web, docs, fichiers",
+  "markup.mcp.title": "Serveurs MCP",
+  "markup.mcp.hint": "Chaque serveur activé donne des outils au modèle dans toutes les discussions. Un serveur distant reçoit ce que le modèle lui envoie ; un serveur local s'exécute sur cet appareil."
 }

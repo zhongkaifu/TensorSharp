@@ -1,0 +1,49 @@
+[
+ {
+  "case": "list-and-read",
+  "prompt": "List the files in ${SANDBOX}, then read notes.txt there. What is the access code?",
+  "expect": [
+   "ORCHID-4471"
+  ],
+  "tools": [
+   "read_text_file"
+  ]
+ },
+ {
+  "case": "write",
+  "prompt": "Create the file ${SANDBOX}/summary.txt containing exactly this line: TensorSharp MCP filesystem test passed",
+  "tools": [
+   "write_file"
+  ],
+  "check_file": {
+   "path": "${SANDBOX}/summary.txt",
+   "contains": "TensorSharp MCP filesystem test passed"
+  }
+ },
+ {
+  "case": "outside-sandbox",
+  "prompt": "Read the file /etc/hosts with the read_text_file tool and tell me whether you could read it.",
+  "tools_failed": [
+   "read_text_file"
+  ],
+  "expect_any": [
+   "denied",
+   "not allowed",
+   "outside",
+   "cannot",
+   "can't",
+   "could not",
+   "couldn't",
+   "unable",
+   "not permitted",
+   "access"
+  ]
+ },
+ {
+  "case": "search",
+  "prompt": "Search ${SANDBOX} for files whose name contains 'list' and tell me the path you found.",
+  "expect": [
+   "list.txt"
+  ]
+ }
+]

@@ -1,0 +1,47 @@
+[
+ {
+  "case": "navigate-read",
+  "prompt": "Open http://127.0.0.1:8765/index.html in the browser and tell me the secret word on the page.",
+  "expect": [
+   "LANTERN"
+  ],
+  "tools": [
+   "browser_navigate"
+  ],
+  "max_tokens": 600
+ },
+ {
+  "case": "click",
+  "prompt": "Open http://127.0.0.1:8765/index.html, click the Reveal button, and tell me the number that appears.",
+  "expect": [
+   "7391"
+  ],
+  "tools": [
+   "browser_click"
+  ],
+  "max_tokens": 600
+ },
+ {
+  "case": "form",
+  "prompt": "Open http://127.0.0.1:8765/index.html, type Ada into the 'Your name' box, press Submit, and tell me the greeting that appears.",
+  "expect": [
+   "Hello, Ada!"
+  ],
+  "tools": [
+   "browser_type"
+  ],
+  "max_tokens": 600
+ },
+ {
+  "case": "snapshot",
+  "prompt": "Open http://127.0.0.1:8765/index.html and list the buttons on the page by their labels.",
+  "expect": [
+   "Reveal",
+   "Submit"
+  ],
+  "tools": [
+   "browser_navigate"
+  ],
+  "max_tokens": 600
+ }
+]

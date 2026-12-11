@@ -46,5 +46,9 @@
   "markup.model.manage": "Modelle verwalten",
   "markup.model.manageHint": "herunterladen, wechseln",
   "markup.loras.title": "LoRA-Plug-ins",
-  "markup.loras.hint": "Sie gelten ab dem nächsten Bild. Ein Tempo-Plug-in gleichzeitig; Stile und Bearbeitungen lassen sich damit kombinieren."
+  "markup.loras.hint": "Sie gelten ab dem nächsten Bild. Ein Tempo-Plug-in gleichzeitig; Stile und Bearbeitungen lassen sich damit kombinieren.",
+  "markup.nav.mcp": "MCP-Server",
+  "markup.nav.mcpHint": "Web, Dokus, Dateien",
+  "markup.mcp.title": "MCP-Server",
+  "markup.mcp.hint": "Jeder eingeschaltete Server gibt dem Modell in jedem Chat Werkzeuge. Ein entfernter Server erhält, was das Modell ihm sendet; ein lokaler läuft auf diesem Gerät."
 }
