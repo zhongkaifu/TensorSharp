@@ -310,6 +310,10 @@ namespace InferenceWeb.Tests
                 $"{TensorSharp.Models.Architecture.BackendNames.OptionName(pinned)} (TS_TEST_GGML_BACKEND), which its model refuses at load.";
         }
 
+        /// <summary>The devices the pinned GGML backend addresses (ggml-cuda's GGML_CUDA_DEVICES=N makes N of fewer GPUs); 0
+        /// without one.</summary>
+        public static int GgmlDeviceCount => PinnedGgmlDevices.Value;
+
         private static readonly Lazy<int> PinnedGgmlDevices = new(() =>
         {
             if (Environment.GetEnvironmentVariable("TS_TEACHER_TOKEN_EXPORT") == "1") return 0;

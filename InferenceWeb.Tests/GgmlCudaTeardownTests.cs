@@ -231,10 +231,17 @@ public sealed class GgmlCudaTeardownTests : IDisposable
         }
     }
 
+    // GGML_CUDA_DEVICES=N over fewer GPUs: ggml reports each device an even share of its GPU's memory (free and total
+    // divided by the devices on that GPU), and a session's bytes come off the GPU's. ggml-cuda deals its devices out over
+    // the GPUs in turn, so device 0's GPU holds ceil(N / GPUs) of them (four on one GPU read a 200 MiB session as 50).
+    private static readonly int DevicesOnDevice0sGpu =
+        TestGates.CudaDeviceCount is int gpus and > 0 && TestGates.GgmlDeviceCount > gpus
+            ? (TestGates.GgmlDeviceCount + gpus - 1) / gpus : 1;
+
     private static long FreeMiB()
     {
         Assert.True(GgmlBasicOps.TryGetDeviceMemoryInfo(out long free, out _));
-        return free >> 20;
+        return free * DevicesOnDevice0sGpu >> 20;
     }
 
     private static long ReleasedMiBByUnload()
