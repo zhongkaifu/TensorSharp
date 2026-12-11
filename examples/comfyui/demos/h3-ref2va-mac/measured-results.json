@@ -1,0 +1,33 @@
+{
+  "duration_s": 3.75,
+  "fps": 24.0,
+  "frames": 90,
+  "resolution": [
+    512,
+    640
+  ],
+  "motion_mad": [
+    0.0,
+    14.95,
+    38.47,
+    46.65,
+    46.94,
+    46.41,
+    48.92,
+    46.92,
+    48.15,
+    47.96,
+    47.92
+  ],
+  "first_frame_inference_reexecuted": true,
+  "comfy_wall_s": 974.36,
+  "qwen_to_h3_handoff_s": 51.99,
+  "h3_comfy_stage_s": 921.47,
+  "input_png_sha256": {
+    "TSV5_01_Original_Character.png": "a8457137f2586ca5b8b706baed634581cf76e391ec25f0b645d1b9d448b519a4",
+    "TSV5_02_Original_Face.png": "1b9300c06065ebb0b2ab436970c7d0aceee0f014f3cdf1e168190676e85543b7",
+    "TSV5_03_Maid_Outfit.png": "d8de1181963c43894105fb12224fe8a180c080b18c3849f076a6a01f911438d0"
+  },
+  "gui_duration_s": 63.36,
+  "playback_verified": "ended at 1.0x"
+}
