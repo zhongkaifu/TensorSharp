@@ -822,6 +822,14 @@ namespace TensorSharp.Server
             // A family whose prompt opens the block with thinking off too is budgeted as if asked.
             bool budgetThinking = ReasonsWhetherAsked(arch, enableThinking);
             int thinkingBudget = ThinkingBudgetFor(effectiveMaxTokens, budgetThinking, turnContext.ThinkingTokenLimit);
+            // A named level on a model whose prompt does not read it caps the reasoning instead
+            // (ReasoningEffortControl.Budget). Only a request that asked to think: an explicit
+            // think:false is given low (ReasoningEffort.ForRequest) for GPT-OSS's sake, which
+            // must not cap a family that reasons whether asked. A request naming no level is
+            // not looked at: it runs exactly as before the levels existed.
+            if (enableThinking && budgetThinking && reasoningEffort != null)
+                thinkingBudget = ReasoningEffortSupport.ApplyCap(thinkingBudget,
+                    ReasoningEffortSupport.For(model).ThinkingCapFor(reasoningEffort), effectiveMaxTokens);
             // With thinking off only a family whose model opens its channel itself is
             // given a (small) cap; WithThinkingBudget ignores it for every other family.
             int channelBudget = budgetThinking ? thinkingBudget : UnrequestedThinkingBudgetFor(effectiveMaxTokens);
@@ -3740,7 +3748,7 @@ namespace TensorSharp.Server
             return ids.ToArray();
         }
 
-        private static int TrainedSingleToken(ITokenizer tokenizer, string text)
+        internal static int TrainedSingleToken(ITokenizer tokenizer, string text)
         {
             int id = tokenizer.LookupToken(text);
             return id < 0 || id >= tokenizer.VocabSize || tokenizer.Vocab[id] != text || tokenizer.IsEos(id) ? -1 : id;

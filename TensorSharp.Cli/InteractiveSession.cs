@@ -19,10 +19,12 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using TensorSharp.Cli.Logging;
 using TensorSharp.Models;
+using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Runtime.Speculative;
 using TensorSharp.Runtime.Telemetry;
+using TensorSharp.Server;
 
 namespace TensorSharp.Cli
 {
@@ -110,6 +112,8 @@ namespace TensorSharp.Cli
             return ids;
         }
         private bool _enableThinking;
+        // The reasoning-effort level (/effort, --reasoning-effort); null for the model's default.
+        private string _reasoningEffort = Program.CliReasoningEffort;
         private int _maxTokens;
         private bool _multilineInput;
 
@@ -298,6 +302,7 @@ namespace TensorSharp.Cli
                 Console.WriteLine($"Multimodal projector: {Path.GetFileName(_mmProjPath)}");
             Console.WriteLine($"Max tokens per reply: {_maxTokens}");
             Console.WriteLine($"Thinking: {(_enableThinking ? "on" : "off")}");
+            Console.WriteLine($"Reasoning effort: {DescribeEffort()}");
             PrintSampling(prefix: "Sampling: ");
             Console.WriteLine("Type /help to see all available commands. Use /exit or Ctrl+D to leave.");
             Console.WriteLine("Type a new prompt and press Enter during a reply to steer it. /cancel stops the reply.");
@@ -351,6 +356,9 @@ namespace TensorSharp.Cli
                     break;
                 case "/think":
                     SetThinking(arg);
+                    break;
+                case "/effort":
+                    SetReasoningEffort(arg);
                     break;
                 case "/max":
                 case "/maxtokens":
@@ -479,6 +487,7 @@ namespace TensorSharp.Cli
             Console.WriteLine("  /save <file>           Write the conversation transcript to a file.");
             Console.WriteLine("  /system <text>         Set (or clear when empty) the system prompt.");
             Console.WriteLine("  /think on|off          Toggle thinking/reasoning mode for supported models.");
+            Console.WriteLine("  /effort [level]        Show or set the reasoning effort: low, medium, high, xhigh or default.");
             Console.WriteLine("  /multiline on|off      Toggle multi-line input (terminate with a single '.').");
             Console.WriteLine();
             Console.WriteLine("Model and runtime:");
@@ -595,6 +604,49 @@ namespace TensorSharp.Cli
                 return;
             }
             Console.WriteLine($"Thinking is now {(_enableThinking ? "on" : "off")}.");
+        }
+
+        /// <summary>The effort line: the level and how this model carries it out.</summary>
+        private string DescribeEffort()
+        {
+            ReasoningEffortSupport support = ReasoningEffortSupport.For(_model);
+            if (support.Control == ReasoningEffortControl.None)
+                return "not supported by this model";
+            string offered = string.Join(", ", support.Levels);
+            string level = _reasoningEffort ?? (support.DefaultLevel ?? "model's choice") + " (default)";
+            string how = support.Control == ReasoningEffortControl.Template
+                ? "rendered in the prompt"
+                : $"low and medium cap reasoning at {ReasoningEffortSupport.LowThinkingTokens:N0} and {ReasoningEffortSupport.MediumThinkingTokens:N0} tokens";
+            return $"{level}; this model offers {offered} ({how})";
+        }
+
+        /// <summary><c>/effort [level]</c>: show the level, or set it (<c>default</c> clears it). Naming a level turns
+        /// thinking on, as <c>--reasoning-effort</c> does.</summary>
+        private void SetReasoningEffort(string arg)
+        {
+            if (string.IsNullOrWhiteSpace(arg))
+            {
+                Console.WriteLine($"Reasoning effort: {DescribeEffort()}");
+                return;
+            }
+            string value = arg.Trim();
+            if (string.Equals(value, "default", StringComparison.OrdinalIgnoreCase))
+            {
+                _reasoningEffort = null;
+            }
+            else if (ReasoningEffort.TryNormalize(value, out string known) && known != null)
+            {
+                _reasoningEffort = known;
+                _enableThinking = true;
+            }
+            else
+            {
+                Console.WriteLine($"Unknown reasoning effort '{value}'. Use low, medium, high, xhigh or default.");
+                return;
+            }
+            Console.WriteLine($"Reasoning effort: {DescribeEffort()}. Thinking is {(_enableThinking ? "on" : "off")}.");
+            if (ReasoningEffortSupport.For(_model).Control == ReasoningEffortControl.None)
+                Console.WriteLine("This model's prompt does not read a level and it has no trained way to end its reasoning early, so the level changes nothing.");
         }
 
         private void SetMaxTokens(string arg)
@@ -1565,7 +1617,7 @@ namespace TensorSharp.Cli
             List<int> Render(List<ChatMessage> messages) => _renderer.RenderToTokens(
                 _model.Tokenizer, _model.Config.ChatTemplate, messages,
                 _model.Config.Architecture, addGenerationPrompt: true,
-                tools: _tools, enableThinking: _enableThinking);
+                tools: _tools, enableThinking: _enableThinking, reasoningEffort: _reasoningEffort);
 
             int promptLimit = Program.SkillRoundPromptLimit(_model, _maxTokens, BuildRenderHistoryForContinuation(), Render);
             IReadOnlyList<string> fitted = TensorSharp.Server.Skills.ToolResultContextBudget.Fit(
@@ -1664,7 +1716,7 @@ namespace TensorSharp.Cli
                 out _,
                 out string generationPromptTrailingWhitespace,
                 tools: _tools,
-                enableThinking: _enableThinking);
+                enableThinking: _enableThinking, reasoningEffort: _reasoningEffort);
 
             string requestId = $"cli-{Guid.NewGuid():N}";
             try
@@ -1690,11 +1742,15 @@ namespace TensorSharp.Cli
             int replyAllowance = TensorSharp.Server.ChatGenerationPipeline.ClampGenerationReserve(
                 _maxTokens, promptTokenCount, _model.MaxContextLength);
             bool budgetThinking = TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(arch, _enableThinking);
+            int thinkingBudget = budgetThinking
+                ? TensorSharp.Server.ChatGenerationPipeline.ThinkingBudgetFor(replyAllowance, enableThinking: true)
+                : TensorSharp.Server.ChatGenerationPipeline.UnrequestedThinkingBudgetFor(replyAllowance);
+            // A level on a model whose prompt does not read it caps the reasoning, as on the server.
+            if (_enableThinking && _reasoningEffort != null)
+                thinkingBudget = ReasoningEffortSupport.ApplyCap(thinkingBudget,
+                    ReasoningEffortSupport.For(_model).ThinkingCapFor(_reasoningEffort), replyAllowance);
             SamplingConfig sampling = TensorSharp.Server.ChatGenerationPipeline.WithThinkingBudget(_samplingConfig, _model.Tokenizer, arch,
-                budgetThinking
-                    ? TensorSharp.Server.ChatGenerationPipeline.ThinkingBudgetFor(replyAllowance, enableThinking: true)
-                    : TensorSharp.Server.ChatGenerationPipeline.UnrequestedThinkingBudgetFor(replyAllowance),
-                out _, budgetThinking, inputTokens);
+                thinkingBudget, out _, budgetThinking, inputTokens);
             var sampler = new TokenSampler(sampling);
             var generatedTokens = new List<int>();
             var rawBytes = new List<byte>();
@@ -1972,7 +2028,7 @@ namespace TensorSharp.Cli
                 (messages, generationPrompt) => _renderer.RenderToTokens(
                     _model.Tokenizer, _model.Config.ChatTemplate, new List<ChatMessage>(messages),
                     _model.Config.Architecture, generationPrompt, out _, out _,
-                    tools: _tools, enableThinking: _enableThinking));
+                    tools: _tools, enableThinking: _enableThinking, reasoningEffort: _reasoningEffort));
             warm = _sharedPrefix;
             skipped = warm.Count < MinimumWarmPrefixTokens
                 ? "too few tokens are common to every first turn" : null;

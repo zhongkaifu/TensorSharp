@@ -36,6 +36,12 @@ namespace TensorSharp.Cli
     partial class Program
     {
         private static readonly IPromptRenderer PromptRenderer = new GgufPromptRenderer();
+
+        /// <summary>
+        /// <c>--reasoning-effort</c>: the level every prompt of this run renders and budgets at
+        /// (<see cref="ReasoningEffort"/>), or null for the model's default. Naming one turns thinking on.
+        /// </summary>
+        internal static string CliReasoningEffort;
         private static ILogger _log = NullLogger.Instance;
 
         static void Main(string[] args)
@@ -630,6 +636,16 @@ namespace TensorSharp.Cli
                     case "--list-gpus": listGpus = true; break;
                     case "--test-templates": testTemplatesDir = args[++i]; break;
                     case "--think": enableThinking = true; break;
+                    case "--reasoning-effort":
+                    {
+                        string level = i + 1 < args.Length ? args[++i] : null;
+                        if (!ReasoningEffort.TryNormalize(level, out string known) || known == null)
+                            throw new ArgumentException(
+                                $"Invalid value for --reasoning-effort: '{level}'. Expected low, medium, high or xhigh.");
+                        CliReasoningEffort = known;
+                        enableThinking = true;
+                        break;
+                    }
                     case "--tools": toolsFile = args[++i]; break;
                     // Agent Skills. The values are collected verbatim and handed to
                     // SkillHostOptions.Parse below, which owns the validation and the
@@ -1855,7 +1871,8 @@ namespace TensorSharp.Cli
                 dumpMessages.Add(new ChatMessage { Role = "user", Content = rawText });
                 string rendered = PromptRenderer.Render(
                     model.Config.ChatTemplate, dumpMessages, addGenerationPrompt: true,
-                    architecture: model.Config.Architecture, tools: tools, enableThinking: enableThinking);
+                    architecture: model.Config.Architecture, tools: tools, enableThinking: enableThinking,
+                    reasoningEffort: CliReasoningEffort);
                 _log.LogInformation(LogEventIds.HostConfiguration,
                     "Dumped rendered prompt ({Chars} chars)", rendered.Length);
                 // Prompt dump is a developer tool; emit the rendered text on stdout so
@@ -2052,7 +2069,7 @@ namespace TensorSharp.Cli
                     addGenerationPrompt: true,
                     out _,
                     out string generationPromptTrailingWhitespace,
-                    enableThinking: enableThinking);
+                    enableThinking: enableThinking, reasoningEffort: CliReasoningEffort);
 
                 string requestId = $"cli-multiturn-{Guid.NewGuid():N}";
                 CliInferenceSession.Result result;
@@ -2193,7 +2210,8 @@ namespace TensorSharp.Cli
 
                     string rendered = PromptRenderer.Render(
                         model.Config.ChatTemplate, messages, addGenerationPrompt: true,
-                        architecture: model.Config.Architecture, enableThinking: reqThinking);
+                        architecture: model.Config.Architecture, tools: null, enableThinking: reqThinking,
+                        reasoningEffort: reqThinking ? CliReasoningEffort : null);
 
                     _log.LogDebug(LogEventIds.ChatStarted,
                         "jsonl batch [{RequestId}] rendered prompt thinking={Thinking} preview={Preview}",
@@ -3073,7 +3091,7 @@ namespace TensorSharp.Cli
             List<int> Render(List<ChatMessage> messages) => renderer.RenderToTokens(
                 model.Tokenizer, model.Config.ChatTemplate, messages,
                 model.Config.Architecture, addGenerationPrompt: true,
-                tools: tools, enableThinking: enableThinking);
+                tools: tools, enableThinking: enableThinking, reasoningEffort: CliReasoningEffort);
             List<ChatMessage> NextRound() =>
                 BuildInferenceMessages(systemPrompt, rawText, imagePaths, audioPaths, isVideo, priorTurns, videoFilePaths);
 
@@ -3216,7 +3234,7 @@ namespace TensorSharp.Cli
             var inputTokens = new KVCachePromptRenderer(PromptRenderer).RenderToTokens(
                 model.Tokenizer, model.Config.ChatTemplate, messages, model.Config.Architecture,
                 addGenerationPrompt: true, out _, out string trailingWhitespace,
-                tools: tools, enableThinking: enableThinking);
+                tools: tools, enableThinking: enableThinking, reasoningEffort: CliReasoningEffort);
             var sharedPrefix = ComputeSharedPrefix(model, messages, enableThinking, tools);
             _log.LogDebug(LogEventIds.ChatStarted,
                 "cli.inference prompt tokens={Tokens}", inputTokens.Count);
@@ -3243,7 +3261,8 @@ namespace TensorSharp.Cli
                         $"{model.MaxContextLength} context tokens. No document content was truncated. " +
                         "Reduce --max-tokens, use a shorter PDF, or choose a model with a larger context window.");
 
-                var cfg = samplingConfig ?? SamplingConfig.Greedy;
+                var cfg = WithReasoningEffortCap(model, samplingConfig ?? SamplingConfig.Greedy, maxTokens,
+                    enableThinking, inputTokens);
                 var sampler = new TokenSampler(cfg);
                 var streamed = new List<int>();
                 string trimmedAtStop = null;
@@ -3401,6 +3420,27 @@ namespace TensorSharp.Cli
             return null;
         }
 
+        /// <summary>
+        /// <paramref name="sampling"/> with <c>--reasoning-effort</c>'s cap on the reasoning, on a model whose prompt
+        /// does not read the level (<see cref="TensorSharp.Server.ReasoningEffortControl.Budget"/>): low and medium close
+        /// the block at <see cref="TensorSharp.Server.ReasoningEffortSupport.LowThinkingTokens"/> /
+        /// <see cref="TensorSharp.Server.ReasoningEffortSupport.MediumThinkingTokens"/>
+        /// tokens with the family's hand-over, as the server does. A single prompt has no thinking budget otherwise,
+        /// so every other run is unchanged.
+        /// </summary>
+        internal static SamplingConfig WithReasoningEffortCap(ModelBase model, SamplingConfig sampling, int maxTokens,
+            bool enableThinking, IReadOnlyList<int> promptTokens)
+        {
+            if (!enableThinking || CliReasoningEffort == null)
+                return sampling;
+            int cap = TensorSharp.Server.ReasoningEffortSupport.ApplyCap(0,
+                TensorSharp.Server.ReasoningEffortSupport.For(model).ThinkingCapFor(CliReasoningEffort), maxTokens);
+            if (cap <= 0)
+                return sampling;
+            return TensorSharp.Server.ChatGenerationPipeline.WithThinkingBudget(sampling, model.Tokenizer,
+                model.Config.Architecture, cap, out _, enableThinking: true, promptTokens: promptTokens);
+        }
+
         private static List<int> ComputeSharedPrefix(ModelBase model, IReadOnlyList<ChatMessage> messages,
             bool enableThinking, List<ToolFunction> tools = null)
         {
@@ -3410,7 +3450,8 @@ namespace TensorSharp.Cli
                 return CliSharedPrefix.Compute(system, tools is { Count: > 0 }, (probe, generationPrompt) =>
                     model.Tokenizer.Encode(PromptRenderer.Render(model.Config.ChatTemplate,
                         new List<ChatMessage>(probe), addGenerationPrompt: generationPrompt,
-                        architecture: model.Config.Architecture, tools: tools, enableThinking: enableThinking),
+                        architecture: model.Config.Architecture, tools: tools, enableThinking: enableThinking,
+                        reasoningEffort: CliReasoningEffort),
                         addSpecial: true));
             }
             catch (Exception ex)

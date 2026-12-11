@@ -69,6 +69,10 @@
     // row of chrome a phone composer has. Re-read whenever the chat comes back to the
     // front, so changing it in Settings applies to the very next message.
     think: false,
+    // The chat's reasoning-effort level: low, medium, high or xhigh, or '' for the model's
+    // default. Seeded from Settings ("Reasoning effort") like `think`, kept with the chat,
+    // and sent as reasoning_effort only while reasoning is on.
+    effort: '',
     // Spoken replies (a model that speaks: LFM3-Omni with its projector). /api/models'
     // speechOutput when it is available, else null; the switch is shown only then.
     speechOutput: null,
@@ -1498,6 +1502,9 @@
       // into its saved record.
       var fresh = !msgs.length;
       state.think = !fresh && typeof s.think === 'boolean' ? s.think : thinkDefault();
+      // A saved chat keeps its own level ('' when it ran at the model's default, as every
+      // chat saved before the setting existed did); a new one starts from Settings.
+      state.effort = !fresh ? (typeof s.reasoningEffort === 'string' ? s.reasoningEffort : '') : effortDefault();
       // A chat saved while skills were on remembers which ones. Re-selecting them
       // after the feature was turned off would be the saved chat overruling the
       // setting, which is the wrong way round.
@@ -2031,6 +2038,7 @@
       think: !!state.think,
       knowledgeCollections: state.knowledgeCollections.slice(),
     };
+    if (state.think && state.effort) body.reasoning_effort = state.effort;
     if (state.session) body.sessionId = state.session;
     if (speaksReplies()) body.speech = speechField();
     if (!skillsOn()) body.skills_discovery = false;
@@ -5654,8 +5662,14 @@
       if (s && typeof s.speechLanguage === 'string') state.speech = s.speechLanguage;
       if (seed) {
         state.think = thinkDefault();
+        state.effort = effortDefault();
         state.skills = defaultSkills();
         state.skillSelectionExplicit = state.skills.length > 0;
+      } else if (!state.history.length && !state.generating) {
+        // Back from Settings to a chat nothing has been sent in yet: its first message
+        // thinks as Settings now says, not as they said when the chat was opened.
+        state.think = thinkDefault();
+        state.effort = effortDefault();
       }
       // Not only on seed: the setting can be changed from the native Settings
       // screen, and a page that came back with skills still chipped under the
@@ -5673,6 +5687,10 @@
 
   function thinkDefault() {
     return !!(state.settings && state.settings.thinkByDefault);
+  }
+  function effortDefault() {
+    var level = state.settings && state.settings.reasoningEffort;
+    return typeof level === 'string' && /^(low|medium|high|xhigh)$/.test(level) ? level : '';
   }
   function defaultSkills() {
     if (!skillsOn()) return [];
@@ -5728,6 +5746,7 @@
         skillsExplicit: state.skillSelectionExplicit,
         knowledgeCollections: state.knowledgeCollections,
         think: state.think,
+        effort: state.effort,
         shareOrder: appliedShareOrder,
         shareParts: appliedShareParts,
       }));
@@ -5752,6 +5771,7 @@
       state.skillSelectionExplicit = draft.skillsExplicit === true;
       state.knowledgeCollections = Array.isArray(draft.knowledgeCollections) ? draft.knowledgeCollections.slice() : [];
       state.think = draft.think === true;
+      state.effort = typeof draft.effort === 'string' ? draft.effort : '';
       (Array.isArray(draft.shareOrder) ? draft.shareOrder : []).forEach(function (id) {
         rememberAppliedShare(id, draft.shareParts && draft.shareParts[id]);
       });

@@ -88,7 +88,8 @@ namespace TensorSharp.Server.Hosting
         /// system prefix is public; the warm-up's user message and reply stay scoped to
         /// its own session.
         /// </remarks>
-        public static JsonElement BuildRequest(string sessionId, bool think, int maxTokens = 1, string message = "hi")
+        public static JsonElement BuildRequest(string sessionId, bool think, int maxTokens = 1, string message = "hi",
+            string? reasoningEffort = null)
         {
             if (string.IsNullOrWhiteSpace(sessionId))
                 throw new ArgumentException("a warm-up needs its own session id", nameof(sessionId));
@@ -101,6 +102,10 @@ namespace TensorSharp.Server.Hosting
                 ["think"] = think,
                 ["newChat"] = false,
             };
+            // A level is part of the prompt on a model whose template reads it, so a host whose chats send one warms
+            // with it (TensorAgent's Settings level); only with thinking on, as the page sends it.
+            if (think && !string.IsNullOrWhiteSpace(reasoningEffort))
+                body["reasoning_effort"] = reasoningEffort;
             return JsonSerializer.SerializeToElement(body);
         }
 
@@ -131,7 +136,8 @@ namespace TensorSharp.Server.Hosting
             string sessionId,
             bool think,
             ILogger logger,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            string? reasoningEffort = null)
         {
             if (frames == null) throw new ArgumentNullException(nameof(frames));
 
@@ -146,7 +152,8 @@ namespace TensorSharp.Server.Hosting
             s_runningHere.Value++;
             try
             {
-                string failure = await DriveAsync(frames, BuildRequest(sessionId, think), cancellationToken).ConfigureAwait(false);
+                string failure = await DriveAsync(frames, BuildRequest(sessionId, think, reasoningEffort: reasoningEffort),
+                    cancellationToken).ConfigureAwait(false);
                 clock.Stop();
                 if (cancellationToken.IsCancellationRequested)
                     return new Result(false, "cancelled", clock.Elapsed);

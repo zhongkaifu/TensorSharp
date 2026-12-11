@@ -309,6 +309,7 @@ dotnet run --project TensorSharp.Cli/TensorSharp.Cli.csproj -- \
       <tr><td><code>--interactive</code> / <code>-i</code> / <code>--chat</code></td><td>启动交互式 REPL（见下文）。它默认采样而不是贪心解码 —— 见<a href="#sampling">采样</a>。</td></tr>
       <tr><td><code>--system &lt;text&gt;</code> / <code>--system-file &lt;path&gt;</code></td><td>从文本或文件设定系统提示。单次运行（无论是否带技能）、交互式 REPL 与 DiffusionGemma 都会使用它；JSONL 批处理模式不使用。</td></tr>
       <tr><td><code>--think</code></td><td>启用思考 / 推理模式（思维链）。</td></tr>
+      <tr><td><code>--reasoning-effort &lt;level&gt;</code></td><td>模型推理的强度：<code>low</code>、<code>medium</code>、<code>high</code> 或 <code>xhigh</code>，并开启思考。聊天模板会读取该级别的模型（GPT-OSS、Qwen3.8-27B、Qwen4、GLM-5.3 Flash、Inkling 2、Muse、MiniMax-M3）会把它渲染进提示词；只能用训练过的结束 token 收尾推理的模型（Qwen 3.5 / 3.6、Gemma 4 等）在 <code>low</code> 时思考到 1,024 个 token、<code>medium</code> 时到 4,096 个即停止。默认：模型自身的默认级别。</td></tr>
       <tr><td><code>--tools &lt;path&gt;</code></td><td>含工具 / 函数定义的 JSON 文件。</td></tr>
       <tr><td><code>--skills-dir &lt;path&gt;</code> · <code>--skill &lt;name&gt;</code></td><td>Agent Skills：面向模型的说明文件夹所在目录，以及本次运行要选中哪些。模型所需的其余内容通过 CLI 自己应答的内置工具取回——完整参数见下方 <a href="#skills">Agent Skills</a>。</td></tr>
       <tr><td><code>--code-exec</code></td><td>启用 TensorSharp 内置智能体代码工具。默认关闭；完整说明见<a href="#code-exec">智能体工作与代码执行</a>。</td></tr>
@@ -504,6 +505,7 @@ dotnet run --project TensorSharp.Cli/TensorSharp.Cli.csproj -- \
       <tr><td><code>/history</code> · <code>/save &lt;file&gt;</code></td><td>打印对话 / 将记录写入文件。</td></tr>
       <tr><td><code>/system &lt;text&gt;</code></td><td>设置系统提示（空参数会清除它）。</td></tr>
       <tr><td><code>/think on|off</code> · <code>/multiline on|off</code></td><td>切换推理模式 / 多行输入。</td></tr>
+      <tr><td><code>/effort [level]</code></td><td>显示当前模型提供的推理强度级别，或设置一个（<code>low</code>、<code>medium</code>、<code>high</code>、<code>xhigh</code> 或 <code>default</code>）。指定级别会同时开启推理。</td></tr>
     </tbody>
   </table>
   </div>

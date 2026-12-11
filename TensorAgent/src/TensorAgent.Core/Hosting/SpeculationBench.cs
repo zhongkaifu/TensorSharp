@@ -150,7 +150,9 @@ public sealed class SpeculationBench
     {
         history.Add(new { role = "user", content = question });
         bool think = _app.Settings.Load().ThinkByDefault;
-        string json = JsonSerializer.Serialize(new { sessionId = session, messages = history.ToArray(), maxTokens, think });
+        string? effort = think ? _app.Settings.Load().ReasoningEffortLevel() : null;
+        string json = JsonSerializer.Serialize(new { sessionId = session, messages = history.ToArray(), maxTokens, think,
+            reasoning_effort = effort });
         JsonElement body = JsonDocument.Parse(json).RootElement;
 
         // The phone takes the GPU away from a backgrounded app; wait like a turn does.

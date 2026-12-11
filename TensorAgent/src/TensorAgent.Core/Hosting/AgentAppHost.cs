@@ -1050,10 +1050,13 @@ public sealed class AgentAppHost : IDisposable
                 // its thinking marker at the very top of the system turn: a prompt
                 // warmed with thinking off shares nothing with one the user sends with
                 // it on.
-                bool think = Settings.Load().ThinkByDefault;
+                // And with the user's reasoning-effort level, which a template that reads it renders into the
+                // system turn as well.
+                AppSettings warmSettings = Settings.Load();
+                bool think = warmSettings.ThinkByDefault;
                 Func<JsonElement, CancellationToken, IAsyncEnumerable<object>> frames = WarmUpFrames ?? Chat.ChatStreamAsync;
                 PrefixCacheWarmup.Result warmed = await PrefixCacheWarmup.RunAsync(
-                    frames, WarmUpSessionId(), think, HostLog, token).ConfigureAwait(false);
+                    frames, WarmUpSessionId(), think, HostLog, token, warmSettings.ReasoningEffortLevel()).ConfigureAwait(false);
                 if (token.IsCancellationRequested)
                     return;
                 if (!warmed.Warmed)

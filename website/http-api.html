@@ -125,6 +125,18 @@ curl -X POST http://localhost:5000/api/generate \
   "done": true, "done_reason": "stop"
 }</code></pre>
 
+  <h3 id="reasoning-effort">Reasoning effort</h3>
+  <p>Every chat endpoint also takes a reasoning-effort level — <code>reasoning_effort</code> on <code>/api/chat</code>, <code>/api/chat/ollama</code> and <code>/v1/chat/completions</code>, <code>reasoning.effort</code> on <code>/v1/responses</code> — one of <code>low</code>, <code>medium</code>, <code>high</code> or <code>xhigh</code>. A request that names none runs exactly as before. What a level does depends on the model:</p>
+  <ul>
+    <li><strong>Its chat template reads the level</strong> (GPT-OSS, Qwen3.8-27B, Qwen4, GLM-5.3 Flash, Inkling 2, Muse Spark / Glimmer, MiniMax-M3): the level is rendered into the prompt, as the model was trained to see it. Levels the template renders the same way are one level: Qwen4 offers low / high / xhigh, GLM-5.3 Flash low / high / xhigh (Max).</li>
+    <li><strong>Its prompt ignores the level, but it closes its reasoning with a trained token</strong> (Qwen 3.5 / 3.6, Gemma 4, DeepSeek-V4.1, LFM3, Nemotron-H, ...): <code>low</code> ends the reasoning at 1,024 tokens and <code>medium</code> at 4,096, by writing that token and letting the model answer; <code>high</code> and <code>xhigh</code> add no limit.</li>
+    <li>Any other model: the level changes nothing.</li>
+  </ul>
+  <p><code>GET /api/models</code> reports what the loaded model offers, which is what the Web UI's effort picker shows (beside the Reasoning switch, only when there are at least two levels):</p>
+  <pre data-lang="json"><code>"reasoningEffort": { "control": "budget", "levels": ["low", "medium", "high"], "default": "high",
+                     "thinkingTokens": { "low": 1024, "medium": 4096 } }</code></pre>
+  <p><code>control</code> is <code>template</code> or <code>budget</code>; <code>default</code> is the level a request without one runs at, or <code>null</code> when the model then chooses for itself (MiniMax-M3); the field is <code>null</code> when a level changes nothing. The CLI spells it <code>--reasoning-effort &lt;level&gt;</code> and <code>/effort</code>; TensorAgent has a "Reasoning effort" setting.</p>
+
   <h2 id="openai">2 · OpenAI-compatible API</h2>
 
   <h3>Chat Completions (non-streaming)</h3>

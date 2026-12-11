@@ -63,6 +63,20 @@ public sealed class AppSettings
     /// <summary>Default state of the Reasoning toggle for new chats.</summary>
     [JsonPropertyName("thinkByDefault")] public bool ThinkByDefault { get; set; } = false;
 
+    /// <summary>
+    /// The reasoning-effort level new chats think at: <c>low</c>, <c>medium</c>, <c>high</c> or <c>xhigh</c>, or empty
+    /// for the model's own default. Sent as the chat's <c>reasoning_effort</c> while reasoning is on; how a model
+    /// carries it out is the server's (TensorSharp.Server.ReasoningEffortSupport).
+    /// </summary>
+    [JsonPropertyName("reasoningEffort")] public string ReasoningEffort { get; set; } = string.Empty;
+
+    /// <summary>
+    /// <see cref="ReasoningEffort"/> as a request names it, or null for the model's default -- also for a value no
+    /// level is spelled as (a hand-edited file), which a request would be refused for.
+    /// </summary>
+    public string? ReasoningEffortLevel()
+        => TensorSharp.Runtime.ReasoningEffort.TryNormalize(ReasoningEffort, out string? level) ? level : null;
+
     /// <summary>Override of the catalog entry's context length (0 = catalog default).</summary>
     [JsonPropertyName("contextLength")] public int ContextLength { get; set; }
 
