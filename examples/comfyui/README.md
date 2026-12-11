@@ -11,6 +11,11 @@ ComfyUI needs no change. The pack is an ordinary custom node that uses ComfyUI's
 node API (`comfy_api.latest`), built the same way as ComfyUI's own API nodes for hosted
 models, but pointed at a TensorSharp server on your machine.
 
+## Recorded example
+
+[Three reference PNGs → Qwen image edit → MiniMax H3 Ref2VA video on Apple Silicon](demos/h3-ref2va-mac/README.md):
+the exact ComfyUI graph, inputs, Metal profiles, and setup commands from the Mac recording.
+
 ## Requirements
 
 - ComfyUI with the `comfy_api.latest` node API. It was tested with v0.40.0. The pack uses

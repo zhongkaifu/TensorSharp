@@ -1,0 +1,10 @@
+{
+  "description": "MiniMax-H3 Ref2VA base (no FL2VA-only LoRA), Apple Metal",
+  "config": "config/minimax-h3-fl2va.json",
+  "args": [
+    "--backend",
+    "ggml_metal"
+  ],
+  "service_name": "tensorsharp-comfyui-h3-ref-mac",
+  "startup_timeout": 7200
+}

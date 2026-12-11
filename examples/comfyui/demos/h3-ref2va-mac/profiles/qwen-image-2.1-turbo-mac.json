@@ -1,0 +1,10 @@
+{
+  "description": "Qwen-Image-2.1 Turbo, using Apple's Metal GPU",
+  "config": "config/qwen-image-2.1-turbo.json",
+  "args": [
+    "--backend",
+    "ggml_metal"
+  ],
+  "service_name": "tensorsharp-comfyui-qwen-image-mac",
+  "startup_timeout": 7200
+}
