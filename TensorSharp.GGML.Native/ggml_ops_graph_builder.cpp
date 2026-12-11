@@ -6473,8 +6473,13 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
             plan.backend = graph_backend(g);
             // A graph with fused nodes too, as TSGgml_GraphRun runs it: the batched delta-net decode of two or more sequences
             // (try_serve_gdn_decode) puts them in a tensor-parallel rank's graph and in a layer split's stage graphs, and
-            // ggml-cuda alone aborts on the first one ("op not supported ... (CUSTOM)").
-            if ((g->owned_nodes > 0 || g->inkling_nodes > 0) && g_backend_type != BACKEND_TYPE_CPU)
+            // ggml-cuda alone aborts on the first one ("op not supported ... (CUSTOM)"). Only a CUDA build has fused nodes (and
+            // TsgGraph::inkling_nodes), so every other build checks the owned nodes, as before.
+            int fused_nodes = g->owned_nodes;
+#if defined(TSG_GGML_USE_CUDA)
+            fused_nodes += g->inkling_nodes;
+#endif
+            if (fused_nodes > 0 && g_backend_type != BACKEND_TYPE_CPU)
             {
 #if defined(TSG_GGML_USE_CUDA)
                 // The rank's segments on its fused-op backend (it launches the owned and fused nodes and forwards the rest to
