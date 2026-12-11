@@ -44,6 +44,10 @@ namespace InferenceWeb.Tests
             catch { return 0; }
         });
 
+        /// <summary>The CUDA devices the process sees: GPUs, whatever GGML_CUDA_DEVICES makes of them for ggml-cuda (0 without
+        /// the CUDA backend).</summary>
+        public static int CudaDeviceCount => CudaDevices.Value;
+
         /// <summary>Skip reason for a test that spreads work over <paramref name="count"/> CUDA devices.</summary>
         public static string CudaDevicesSkip(int count) =>
             CudaSkip ?? (CudaDevices.Value >= count ? null : $"Requires {count} CUDA devices; {CudaDevices.Value} visible.");
