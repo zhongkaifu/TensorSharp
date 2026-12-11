@@ -119,8 +119,8 @@ namespace TensorSharp.Server
             // conversation summary are content: LogContent prints them unchanged here and
             // lets the OpenTelemetry exporter redact them.
             _logger.LogInformation(LogEventIds.ChatStarted,
-                "chat.start arch={Architecture}{Origin} maxTokens={MaxTokens} thinking={EnableThinking} tools={ToolCount} messages(user={UserMessages},assistant={AssistantMessages},system={SystemMessages}) attachments(image={ImageCount},audio={AudioCount},textFile={TextFileCount}) uploads={Uploads} sampling(temp={Temperature},topK={TopK},topP={TopP},minP={MinP},repeatPenalty={RepeatPenalty},repeatLastN={RepeatLastN},presencePenalty={PresencePenalty},frequencyPenalty={FrequencyPenalty},seed={Seed},stop={StopSequences}) userInput=\"{LastUserContent}\" fullInput={FullInput}",
-                arch, RequestOrigin(), maxTokens, enableThinking, tools?.Count ?? 0,
+                "chat.start arch={Architecture}{Origin} maxTokens={MaxTokens} thinking={EnableThinking} effort={ReasoningEffort} tools={ToolCount} messages(user={UserMessages},assistant={AssistantMessages},system={SystemMessages}) attachments(image={ImageCount},audio={AudioCount},textFile={TextFileCount}) uploads={Uploads} sampling(temp={Temperature},topK={TopK},topP={TopP},minP={MinP},repeatPenalty={RepeatPenalty},repeatLastN={RepeatLastN},presencePenalty={PresencePenalty},frequencyPenalty={FrequencyPenalty},seed={Seed},stop={StopSequences}) userInput=\"{LastUserContent}\" fullInput={FullInput}",
+                arch, RequestOrigin(), maxTokens, enableThinking, effective.ReasoningEffort ?? "default", tools?.Count ?? 0,
                 userMessageCount, assistantMessageCount, systemMessageCount,
                 imageAttachments, audioAttachments, textFileAttachments,
                 LogContent.Of(turnUploads),

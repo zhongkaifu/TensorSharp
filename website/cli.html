@@ -311,6 +311,7 @@ dotnet run --project TensorSharp.Cli/TensorSharp.Cli.csproj -- \
       <tr><td><code>--interactive</code> / <code>-i</code> / <code>--chat</code></td><td>Start the interactive REPL (see below). It samples by default instead of decoding greedily — see <a href="#sampling">Sampling</a>.</td></tr>
       <tr><td><code>--system &lt;text&gt;</code> / <code>--system-file &lt;path&gt;</code></td><td>System prompt from text or a file. One-shot runs (with or without skills), the interactive REPL and DiffusionGemma all use it; the JSONL batch modes do not.</td></tr>
       <tr><td><code>--think</code></td><td>Enable thinking / reasoning mode (chain-of-thought).</td></tr>
+      <tr><td><code>--reasoning-effort &lt;level&gt;</code></td><td>How much the model reasons: <code>low</code>, <code>medium</code>, <code>high</code> or <code>xhigh</code>; turns thinking on. A model whose chat template reads the level (GPT-OSS, Qwen3.8-27B, Qwen4, GLM-5.3 Flash, Inkling 2, Muse, MiniMax-M3) renders it; one that only closes its reasoning with a trained token (Qwen 3.5 / 3.6, Gemma 4, ...) stops thinking at 1,024 tokens on <code>low</code> and 4,096 on <code>medium</code>. Default: the model's own.</td></tr>
       <tr><td><code>--tools &lt;path&gt;</code></td><td>JSON file with tool / function definitions.</td></tr>
       <tr><td><code>--skills-dir &lt;path&gt;</code> · <code>--skill &lt;name&gt;</code></td><td>Agent Skills: a directory of model-facing instruction folders, and which of them to select for this run. The model pulls what it needs through built-in tools the CLI answers itself — see <a href="#skills">Agent Skills</a> below for the full set of flags.</td></tr>
       <tr><td><code>--code-exec</code></td><td>Enable TensorSharp's built-in agentic code tools. Off by default; see <a href="#code-exec">Agentic work and code execution</a>.</td></tr>
@@ -506,6 +507,7 @@ dotnet run --project TensorSharp.Cli/TensorSharp.Cli.csproj -- \
       <tr><td><code>/history</code> · <code>/save &lt;file&gt;</code></td><td>Print the conversation / write the transcript to a file.</td></tr>
       <tr><td><code>/system &lt;text&gt;</code></td><td>Set the system prompt (an empty argument clears it).</td></tr>
       <tr><td><code>/think on|off</code> · <code>/multiline on|off</code></td><td>Toggle reasoning mode / multi-line input.</td></tr>
+      <tr><td><code>/effort [level]</code></td><td>Show the levels the loaded model offers, or set one (<code>low</code>, <code>medium</code>, <code>high</code>, <code>xhigh</code>, or <code>default</code>). Naming a level turns reasoning on.</td></tr>
     </tbody>
   </table>
   </div>

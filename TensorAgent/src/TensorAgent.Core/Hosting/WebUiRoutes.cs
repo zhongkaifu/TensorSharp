@@ -236,6 +236,7 @@ public static partial class WebUiRoutes
                 title = conversation.Title,
                 messages = conversation.Messages,
                 think = conversation.Think,
+                reasoningEffort = conversation.ReasoningEffort,
                 skills = conversation.Skills,
                 knowledgeCollections = conversation.KnowledgeCollections,
                 skillsExplicit = conversation.SkillsExplicit,
@@ -700,6 +701,7 @@ public static partial class WebUiRoutes
                 updated.ModelCacheDirectory = current.ModelCacheDirectory;
                 // The Settings screen's as well (the page has no control for it).
                 updated.FastImageReferences = current.FastImageReferences;
+                updated.ReasoningEffort = current.ReasoningEffort;
                 return updated;
             });
             // Applied, not merely stored. Saving alone is what made "Allow network

@@ -125,6 +125,18 @@ curl -X POST http://localhost:5000/api/generate \
   "done": true, "done_reason": "stop"
 }</code></pre>
 
+  <h3 id="reasoning-effort">推理强度（reasoning effort）</h3>
+  <p>所有聊天端点都接受推理强度级别 —— <code>/api/chat</code>、<code>/api/chat/ollama</code> 与 <code>/v1/chat/completions</code> 上为 <code>reasoning_effort</code>，<code>/v1/responses</code> 上为 <code>reasoning.effort</code> —— 取值 <code>low</code>、<code>medium</code>、<code>high</code> 或 <code>xhigh</code>。不指定级别的请求与以前完全相同。级别的作用取决于模型：</p>
+  <ul>
+    <li><strong>聊天模板会读取级别的模型</strong>（GPT-OSS、Qwen3.8-27B、Qwen4、GLM-5.3 Flash、Inkling 2、Muse Spark / Glimmer、MiniMax-M3）：级别按模型训练时的方式渲染进提示词。模板渲染结果相同的级别视为同一级：Qwen4 提供 low / high / xhigh，GLM-5.3 Flash 提供 low / high / xhigh（Max）。</li>
+    <li><strong>提示词不读取级别、但用训练过的 token 结束推理的模型</strong>（Qwen 3.5 / 3.6、Gemma 4、DeepSeek-V4.1、LFM3、Nemotron-H 等）：<code>low</code> 在 1,024 个 token、<code>medium</code> 在 4,096 个 token 处写出该 token 结束推理并让模型作答；<code>high</code> 与 <code>xhigh</code> 不设上限。</li>
+    <li>其他模型：级别不起作用。</li>
+  </ul>
+  <p><code>GET /api/models</code> 报告当前模型提供的级别，Web UI 的推理强度选择框（位于 Reasoning 开关旁，至少有两个级别时才显示）即据此显示：</p>
+  <pre data-lang="json"><code>"reasoningEffort": { "control": "budget", "levels": ["low", "medium", "high"], "default": "high",
+                     "thinkingTokens": { "low": 1024, "medium": 4096 } }</code></pre>
+  <p><code>control</code> 为 <code>template</code> 或 <code>budget</code>；<code>default</code> 是不指定级别时的级别，模型自行决定时为 <code>null</code>（MiniMax-M3）；级别不起作用时整个字段为 <code>null</code>。CLI 中对应 <code>--reasoning-effort &lt;level&gt;</code> 与 <code>/effort</code>；TensorAgent 设置中有“推理强度”。</p>
+
   <h2 id="openai">2 · 兼容 OpenAI 的 API</h2>
 
   <h3>Chat Completions（非流式）</h3>

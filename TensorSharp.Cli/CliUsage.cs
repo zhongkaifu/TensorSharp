@@ -281,6 +281,14 @@ namespace TensorSharp.Cli
                     "Enable the model's thinking/reasoning mode on architectures that support it (e.g. Qwen 3.5, " +
                     "Gemma 4). Default: off.",
                     "--think"),
+                new OptionHelp("--reasoning-effort <level>",
+                    "How much the model reasons before it answers: low, medium, high or xhigh; turns thinking on. " +
+                    "A model whose chat template reads the level (GPT-OSS, Qwen3.8-27B, Qwen4, GLM-5.3 Flash, " +
+                    "Inkling 2, Muse, MiniMax-M3) renders it; a model that only closes its reasoning with a trained " +
+                    "token (Qwen 3.5 / 3.6, Gemma 4, ...) caps the reasoning at 1,024 tokens for low and 4,096 for " +
+                    "medium, and high adds no cap. Interactive chat shows the levels the loaded model offers with " +
+                    "/effort. Default: the model's own default.",
+                    "--reasoning-effort low"),
                 new OptionHelp("--max-tokens <N>",
                     "Maximum number of tokens to generate. Range: >= 0; zero prefills without output in " +
                     "non-interactive generation. Interactive chat requires a positive limit. Default: 100.",

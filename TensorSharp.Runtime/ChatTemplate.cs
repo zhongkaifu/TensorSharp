@@ -1312,6 +1312,21 @@ namespace TensorSharp.Runtime
         }
 
         /// <summary>
+        /// The <c>reasoning_effort</c> GLM-5.3 Flash's template reads (<see cref="ChatProtocol.TemplateReasoningEffort"/>).
+        /// Its levels are Low, High and Max, and it renders every value but low and high as Max, its default. OpenAI's
+        /// <c>xhigh</c>, the level above high, is therefore Max; it used to collapse to high, as on the templates whose
+        /// top level is high. Medium renders Max as it always did, and an absent level stays undefined.
+        /// </summary>
+        public static string? Glm5NextTemplateReasoningEffort(string? level, bool enableThinking, string? template)
+            => level?.Trim().ToLowerInvariant() switch
+            {
+                null or "" => null,
+                ReasoningEffort.Low => ReasoningEffort.Low,
+                ReasoningEffort.High => ReasoningEffort.High,
+                _ => "max",
+            };
+
+        /// <summary>
         /// GLM-5.3-Flash (glm5next) chat format, mirroring the template shipped in
         /// the GGUF. Differences from GLM-5.2:
         /// <list type="bullet">

@@ -315,7 +315,16 @@ public sealed class ConversationRecorder
             if (body.TryGetProperty("model", out JsonElement model) && model.GetString() is { Length: > 0 } name)
                 conversation.ModelId = name;
             if (body.TryGetProperty("think", out JsonElement think) && think.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
                 conversation.Think = think.GetBoolean();
+                // The page sends a level only while reasoning is on, so a turn with it off says nothing about the
+                // chat's level and keeps the one it had.
+                if (conversation.Think)
+                    conversation.ReasoningEffort = body.TryGetProperty("reasoning_effort", out JsonElement effort)
+                        && effort.ValueKind == JsonValueKind.String
+                        && TensorSharp.Runtime.ReasoningEffort.TryNormalize(effort.GetString(), out string? level)
+                            ? level : null;
+            }
             // Omission never inherits a different conversation's library scope.
             conversation.KnowledgeCollections = body.TryGetProperty("knowledgeCollections", out JsonElement collections)
                 && collections.ValueKind == JsonValueKind.Array

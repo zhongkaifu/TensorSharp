@@ -402,7 +402,7 @@ button.primary:hover { background: var(--accent-hover); }
   align-items: center;
   gap: 6px;
 }
-.speech-voice {
+.speech-voice, .effort-select {
   background: var(--surface2);
   color: var(--text2);
   border: 1px solid var(--border);
@@ -1397,10 +1397,11 @@ button.primary:hover { background: var(--accent-hover); }
     <div class="attachments" id="skill-chips"></div>
     <div class="model-switcher" id="model-switcher">
       <label class="reasoning-toggle" title="Enable reasoning / chain-of-thought output">
-        <input type="checkbox" id="reasoning-toggle" checked>
+        <input type="checkbox" id="reasoning-toggle" checked onchange="updateEffortControl()">
         <span class="toggle-track"></span>
         <span>Reasoning</span>
       </label>
+      <select id="effort-select" class="effort-select" style="display:none" onchange="onEffortChange()" title="Reasoning effort: how much the model thinks before it answers" aria-label="Reasoning effort"></select>
       <span class="speech-controls">
         <label class="reasoning-toggle" id="speech-toggle-label" style="display:none" title="Speak the model's replies aloud as they are generated (the answer text; reasoning, tool calls and code are not read)">
           <input type="checkbox" id="speech-toggle" onchange="onSpeechToggle()">
@@ -1489,6 +1490,12 @@ const VIDEO_ARCHITECTURES = new Set(['wan', 'wan2.1', 'wan2.2', 'minimax-h3', 'l
 // skills support at all. Every read is guarded, so an older server degrades to
 // "no Skills control" rather than to a broken page.
 let currentSkillsCaps = null;
+// What /api/models says about reasoning effort ({ control, levels, default, thinkingTokens }), or
+// null when a level changes nothing on the loaded model. The effort picker beside the
+// Reasoning switch is shown only then, and only while reasoning is on.
+let currentEffortCaps = null;
+// The level the user picked, kept across model loads; a model without that level shows its default.
+let chosenEffort = null;
 // What /api/models says about spoken replies ({ available, voices, reason }), or null.
 // The "Speak replies" toggle is shown only while the loaded model can speak.
 let currentSpeechCaps = null;
@@ -1656,6 +1663,9 @@ async function fetchServerState() {
     loadMcp();
     currentSpeechCaps = (data && data.speechOutput && data.speechOutput.available === true) ? data.speechOutput : null;
     updateSpeechControl();
+    currentEffortCaps = (data && data.reasoningEffort && Array.isArray(data.reasoningEffort.levels)
+      && data.reasoningEffort.levels.length > 1) ? data.reasoningEffort : null;
+    updateEffortControl();
     renderEmptyState();
     await createSession();
     return data;
@@ -4043,6 +4053,8 @@ async function requestAssistantResponse() {
 
     const reasoningOn = document.getElementById('reasoning-toggle').checked;
     const chatPayload = { messages: chatHistory, maxTokens: serverDefaultMaxTokens, think: reasoningOn, replaceActive: true };
+    const effort = reasoningOn ? effortRequestField() : null;
+    if (effort) chatPayload.reasoning_effort = effort;
     if (currentSessionId) {
       chatPayload.sessionId = currentSessionId;
     }
@@ -4467,6 +4479,56 @@ function addAssistantBubble() {
 // click (browsers start audio only from a user gesture); the finished reply is a WAV
 // under /uploads that the bubble keeps as a player and a download, also once the
 // chat history carries it back (audioUrl / audioSeconds / audioId on the message).
+
+const EFFORT_LABELS = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high' };
+
+/** The effort picker: the loaded model's levels, shown while reasoning is on. */
+function updateEffortControl() {
+  const select = document.getElementById('effort-select');
+  const reasoningOn = document.getElementById('reasoning-toggle').checked;
+  if (!currentEffortCaps) {
+    select.style.display = 'none';
+    select.innerHTML = '';
+    return;
+  }
+  const caps = currentEffortCaps;
+  const tokens = caps.thinkingTokens || {};
+  select.innerHTML = '';
+  // A model that chooses for itself when no level is named (default null) offers that as "Auto".
+  if (!caps.default) {
+    const auto = document.createElement('option');
+    auto.value = '';
+    auto.textContent = 'Effort: Auto';
+    auto.title = 'The model decides how much to think';
+    select.appendChild(auto);
+  }
+  caps.levels.forEach(level => {
+    const option = document.createElement('option');
+    option.value = level;
+    const label = EFFORT_LABELS[level] || level;
+    option.textContent = 'Effort: ' + label + (level === caps.default ? ' (default)' : '');
+    option.title = tokens[level]
+      ? 'Thinks at most ' + tokens[level].toLocaleString() + ' tokens before it answers'
+      : (caps.control === 'budget' ? 'Thinks as long as it needs' : 'The model\'s own ' + label.toLowerCase() + ' reasoning level');
+    select.appendChild(option);
+  });
+  const wanted = chosenEffort !== null && (chosenEffort === '' ? !caps.default : caps.levels.includes(chosenEffort))
+    ? chosenEffort : (caps.default || '');
+  select.value = wanted;
+  select.style.display = reasoningOn ? '' : 'none';
+}
+
+function onEffortChange() {
+  chosenEffort = document.getElementById('effort-select').value;
+}
+
+/** The request's reasoning_effort: the picked level, or null for the model's default (sent as nothing, so the
+ * prompt is the one a request without a level renders and the warmed prefix still applies). */
+function effortRequestField() {
+  if (!currentEffortCaps) return null;
+  const value = document.getElementById('effort-select').value;
+  return value && value !== currentEffortCaps.default ? value : null;
+}
 
 function updateSpeechControl() {
   const label = document.getElementById('speech-toggle-label');

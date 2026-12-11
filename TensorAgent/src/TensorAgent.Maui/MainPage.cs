@@ -1320,6 +1320,8 @@ public sealed class MainPage : ContentPage
             // The same thinking mode the warm-up used: on Gemma 4 the two modes share
             // no prompt prefix, so measuring the other one would measure nothing.
             bool think = app.Settings.Load().ThinkByDefault;
+            // And its reasoning-effort level, which a template that reads it renders into the system turn.
+            string? effort = think ? app.Settings.Load().ReasoningEffortLevel() : null;
             string session = await NewSessionAsync();
             var history = new List<object>();
             async Task AskAsync(string label, string question, bool sameConversation)
@@ -1331,7 +1333,7 @@ public sealed class MainPage : ContentPage
                 }
                 history.Add(new { role = "user", content = question });
 
-                var body = new { sessionId = session, messages = history.ToArray(), maxTokens = 24, think };
+                var body = new { sessionId = session, messages = history.ToArray(), maxTokens = 24, think, reasoning_effort = effort };
                 using var request = new HttpRequestMessage(HttpMethod.Post, "/api/chat")
                 {
                     Content = new StringContent(JsonSerializer.Serialize(body), System.Text.Encoding.UTF8, "application/json"),
