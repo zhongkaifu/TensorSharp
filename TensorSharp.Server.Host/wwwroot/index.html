@@ -1050,6 +1050,28 @@ button.primary:hover { background: var(--accent-hover); }
   align-self: center;
 }
 .mcp-switch:disabled { opacity: 0.5; cursor: default; }
+.mcp-badge.custom { border-color: #3d6fa8; color: #7fb0e8; }
+.mcp-row-actions { display: flex; flex-direction: column; gap: 4px; align-self: center; }
+.mcp-row-actions .mcp-switch { margin-left: 0; }
+.mcp-link {
+  background: none; border: none; color: var(--text2); font-size: 12px; cursor: pointer;
+  padding: 0 0 0 8px; text-decoration: underline;
+}
+.mcp-link:hover { color: var(--text); }
+.mcp-toolbar { display: flex; gap: 8px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+.mcp-toolbar input[type="text"] { flex: 1; min-width: 160px; }
+.mcp-removed { font-size: 12px; color: var(--text2); margin-top: 8px; word-break: break-word; }
+.modal.mcp-edit-modal { min-width: min(620px, 94vw); max-width: min(620px, 94vw); width: 620px; max-height: 90vh; overflow-y: auto; }
+.mcp-edit-modal textarea {
+  width: 100%; background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+  padding: 8px 12px; border-radius: 8px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  resize: vertical;
+}
+.mcp-edit-modal .field-row { display: flex; gap: 12px; }
+.mcp-edit-modal .field-row .field { flex: 1; min-width: 0; }
+.mcp-edit-modal .kind { display: flex; gap: 16px; font-size: 13px; }
+.mcp-edit-modal .kind label { display: inline-flex; gap: 6px; align-items: center; color: var(--text); font-size: 13px; margin: 0; }
+.mcp-edit-modal .field-help { font-size: 11px; color: var(--text2); margin-top: 3px; }
 
 .skills-toolbar {
   display: flex;
@@ -1452,9 +1474,87 @@ button.primary:hover { background: var(--accent-hover); }
     <h2>&#x1F50C; MCP servers</h2>
     <div class="skills-hint">Each server gives the model tools: a browser, files, documentation, the web. Tick the ones this chat may use. A <b>remote</b> server receives what the model sends it; a <b>local</b> one runs on this machine with the server's permissions.</div>
     <div class="skills-notice" id="mcp-notice" style="display:none"></div>
+    <div class="mcp-toolbar">
+      <input type="text" id="mcp-filter" placeholder="Filter servers (name, category, what it does)" oninput="renderMcpList()">
+      <button type="button" class="mcp-switch" id="mcp-add" style="display:none" onclick="openMcpEditor(null)">+ Add server</button>
+      <button type="button" class="mcp-switch" id="mcp-import" style="display:none" onclick="openMcpImport()">Import JSON</button>
+    </div>
     <div class="skills-list" id="mcp-list"></div>
+    <div class="mcp-removed" id="mcp-removed" style="display:none"></div>
     <div class="actions">
       <button type="button" class="primary" onclick="closeMcpModal()">Done</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="mcp-edit-modal" onclick="if (event.target.id === 'mcp-edit-modal') closeMcpEditor()">
+  <div class="modal mcp-edit-modal">
+    <h2 id="mcp-edit-title">Add an MCP server</h2>
+    <div class="skills-notice" id="mcp-edit-notice" style="display:none"></div>
+    <div id="mcp-edit-form">
+      <div class="field-row">
+        <div class="field">
+          <label for="mcp-edit-id">Name (its tools are called mcp__&lt;name&gt;__&lt;tool&gt;)</label>
+          <input type="text" id="mcp-edit-id" placeholder="my-server" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="mcp-edit-name">Display name (optional)</label>
+          <input type="text" id="mcp-edit-name" autocomplete="off">
+        </div>
+      </div>
+      <div class="field">
+        <label for="mcp-edit-desc">What it does (optional)</label>
+        <input type="text" id="mcp-edit-desc" autocomplete="off">
+      </div>
+      <div class="field kind">
+        <label><input type="radio" name="mcp-edit-kind" id="mcp-edit-kind-local" value="local" checked onchange="showMcpKind()"> Local program (stdio)</label>
+        <label><input type="radio" name="mcp-edit-kind" id="mcp-edit-kind-remote" value="remote" onchange="showMcpKind()"> Remote server (URL)</label>
+      </div>
+      <div id="mcp-edit-local">
+        <div class="field">
+          <label for="mcp-edit-command">Command</label>
+          <input type="text" id="mcp-edit-command" placeholder="npx, uvx, or a program's path" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="mcp-edit-args">Arguments, one per line</label>
+          <textarea id="mcp-edit-args" rows="3" placeholder="-y&#10;@modelcontextprotocol/server-everything@2.4.1"></textarea>
+          <div class="field-help">${workspace} is the host's workspace folder; ${state} a data folder of the server's own; ${env:NAME} a variable of the host.</div>
+        </div>
+        <div class="field">
+          <label for="mcp-edit-env">Environment, one NAME=value per line</label>
+          <textarea id="mcp-edit-env" rows="2" placeholder="API_KEY=${env:MY_API_KEY}"></textarea>
+        </div>
+      </div>
+      <div id="mcp-edit-remote" style="display:none">
+        <div class="field">
+          <label for="mcp-edit-url">URL (Streamable HTTP)</label>
+          <input type="text" id="mcp-edit-url" placeholder="https://example.com/mcp" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="mcp-edit-headers">Headers, one Name: value per line</label>
+          <textarea id="mcp-edit-headers" rows="2" placeholder="Authorization: Bearer ${env:MY_TOKEN}"></textarea>
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="mcp-edit-enabled-tools">Only these tools (comma-separated, optional)</label>
+          <input type="text" id="mcp-edit-enabled-tools" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="mcp-edit-disabled-tools">Never these tools (optional)</label>
+          <input type="text" id="mcp-edit-disabled-tools" autocomplete="off">
+        </div>
+      </div>
+      <button type="button" class="mcp-link" style="padding:0" onclick="toggleMcpJson()">Edit as JSON</button>
+    </div>
+    <div class="field" id="mcp-edit-json-field" style="display:none">
+      <label for="mcp-edit-json" id="mcp-edit-json-label">Server object, as in an mcpServers file</label>
+      <textarea id="mcp-edit-json" rows="14" spellcheck="false"></textarea>
+      <button type="button" class="mcp-link" id="mcp-edit-form-link" style="padding:0" onclick="toggleMcpJson()">Back to the form</button>
+    </div>
+    <div class="actions">
+      <button type="button" onclick="closeMcpEditor()">Cancel</button>
+      <button type="button" class="primary" id="mcp-edit-save" onclick="saveMcpEditor()">Save and start</button>
     </div>
   </div>
 </div>
@@ -1510,6 +1610,14 @@ let mcpWorkspace = '';
 const mcpExcluded = new Set();
 // Servers being started or stopped, so their buttons cannot be pressed twice.
 const mcpBusy = new Set();
+// Catalog servers the user took off the list (restorable), and the file the user's servers are kept in.
+let mcpRemoved = [];
+let mcpStorePath = '';
+// The editor: 'add', 'edit' or 'import'; the id being edited; the object it started from, whose keys
+// the form does not show (timeouts, cwd, ...) are kept as they were.
+let mcpEditMode = 'add';
+let mcpEditId = null;
+let mcpEditBase = {};
 // Last /api/skills payload. The modal's inline handlers address rows by index into
 // skillsRoster, so no attacker-controlled name is ever spliced into an attribute.
 let skillsRoster = [];
@@ -2310,6 +2418,9 @@ async function loadMcp() {
     mcpRoster = Array.isArray(data.servers) ? data.servers : [];
     mcpCanManage = data.canManage === true;
     mcpWorkspace = typeof data.workspace === 'string' ? data.workspace : '';
+    mcpRemoved = Array.isArray(data.removed) ? data.removed : [];
+    mcpStorePath = typeof data.storePath === 'string' ? data.storePath : '';
+    if (data.storeError) setMcpNotice(data.storeError);
   } catch (e) {
     mcpRoster = [];
   }
@@ -2359,9 +2470,17 @@ function renderMcpList() {
   const list = document.getElementById('mcp-list');
   list.innerHTML = '';
   if (!mcpCanManage) {
-    setMcpNotice('Only a browser on the server\'s own machine can turn servers on or off. Start the server with --mcp <id> to turn one on.');
+    setMcpNotice('Only a browser on the server\'s own machine can turn servers on or off or change them. Start the server with --mcp <id> to turn one on.');
   }
+  const canEdit = mcpCanManage && mcpRoster.some(row => row.editable);
+  document.getElementById('mcp-add').style.display = canEdit ? '' : 'none';
+  document.getElementById('mcp-import').style.display = canEdit ? '' : 'none';
+  const filter = (document.getElementById('mcp-filter').value || '').trim().toLowerCase();
   mcpRoster.forEach((row, idx) => {
+    // The badges' words count too: "yours", "edited", "remote", "local".
+    const badges = [row.remote ? 'remote' : 'local', row.source === 'custom' ? 'yours' : '', row.customized ? 'edited' : ''];
+    if (filter && ![row.id, row.name, row.category, row.description, row.source].concat(badges)
+        .some(text => (text || '').toLowerCase().includes(filter))) return;
     const item = document.createElement('div');
     item.className = 'skill-row';
     const box = document.createElement('input');
@@ -2387,6 +2506,12 @@ function renderMcpList() {
       cat.textContent = row.category;
       name.appendChild(cat);
     }
+    if (row.source === 'custom' || row.customized || row.source === 'config') {
+      const mine = document.createElement('span');
+      mine.className = 'mcp-badge custom';
+      mine.textContent = row.source === 'config' ? '--mcp-config' : (row.customized ? 'edited' : 'yours');
+      name.appendChild(mine);
+    }
     body.appendChild(name);
     const desc = document.createElement('div');
     desc.className = 'skill-desc';
@@ -2408,23 +2533,330 @@ function renderMcpList() {
       state.textContent = 'Cannot start here: ' + row.unavailable;
     } else {
       const needs = (row.requires || []).filter(need => need.optional);
-      state.textContent = 'Off' + (needs.length ? ' (optional: ' + needs.map(need => need.label + ' in ' + need.envVar).join(', ') + ')' : '')
+      state.textContent = 'Off' + (needs.length ? ' (optional: ' + needs.map(need => need.envVar ? need.label + ' in ' + need.envVar : need.label).join(', ') + ')' : '')
         + (mcpCanManage ? '' : ' - start the server with --mcp ' + row.id);
     }
     body.appendChild(state);
     item.appendChild(body);
 
     if (mcpCanManage) {
+      const actions = document.createElement('div');
+      actions.className = 'mcp-row-actions';
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'mcp-switch';
       button.textContent = row.enabled ? 'Turn off' : 'Turn on';
-      button.disabled = mcpBusy.has(row.id) || (!row.enabled && (!row.catalog || !!row.unavailable));
+      button.disabled = mcpBusy.has(row.id) || (!row.enabled && !!row.unavailable);
       button.setAttribute('onclick', 'switchMcp(' + idx + ')');
-      item.appendChild(button);
+      actions.appendChild(button);
+      if (row.editable) {
+        const links = document.createElement('div');
+        const edit = document.createElement('button');
+        edit.type = 'button';
+        edit.className = 'mcp-link';
+        edit.textContent = 'Edit';
+        edit.disabled = mcpBusy.has(row.id);
+        edit.setAttribute('onclick', 'openMcpEditor(' + idx + ')');
+        links.appendChild(edit);
+        if (row.customized) {
+          const reset = document.createElement('button');
+          reset.type = 'button';
+          reset.className = 'mcp-link';
+          reset.textContent = 'Reset';
+          reset.title = 'Drop your edit and use the catalog\'s settings';
+          reset.setAttribute('onclick', 'restoreMcp(' + JSON.stringify(row.id) + ')');
+          links.appendChild(reset);
+        }
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'mcp-link';
+        del.textContent = 'Delete';
+        del.disabled = mcpBusy.has(row.id);
+        del.setAttribute('onclick', 'deleteMcp(' + idx + ')');
+        links.appendChild(del);
+        actions.appendChild(links);
+      }
+      item.appendChild(actions);
     }
     list.appendChild(item);
   });
+  const removed = document.getElementById('mcp-removed');
+  removed.innerHTML = '';
+  if (mcpCanManage && mcpRemoved.length > 0) {
+    removed.style.display = '';
+    removed.appendChild(document.createTextNode('Removed from the catalog list: '));
+    mcpRemoved.forEach((entry, i) => {
+      if (i > 0) removed.appendChild(document.createTextNode(', '));
+      const back = document.createElement('button');
+      back.type = 'button';
+      back.className = 'mcp-link';
+      back.style.padding = '0';
+      back.textContent = (entry.name || entry.id) + ' (restore)';
+      back.setAttribute('onclick', 'restoreMcp(' + JSON.stringify(entry.id) + ')');
+      removed.appendChild(back);
+    });
+  } else {
+    removed.style.display = 'none';
+  }
+}
+
+async function mcpRequest(method, url, body) {
+  const res = await fetch(url, {
+    method,
+    headers: { 'Content-Type': 'application/json', 'X-TensorSharp-Mcp': '1' },
+    body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)),
+  });
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = null; }
+  if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+  return data;
+}
+
+async function deleteMcp(idx) {
+  const row = mcpRoster[idx];
+  if (!row || mcpBusy.has(row.id)) return;
+  const question = row.catalog
+    ? 'Take "' + (row.name || row.id) + '" off the list? It is stopped; you can restore it later.'
+    : 'Delete your MCP server "' + (row.name || row.id) + '"? It is stopped and its settings are removed.';
+  if (!confirm(question)) return;
+  mcpBusy.add(row.id);
+  setMcpNotice('');
+  renderMcpList();
+  try {
+    await mcpRequest('DELETE', '/api/mcp/servers/' + encodeURIComponent(row.id));
+    mcpExcluded.delete(row.id);
+  } catch (e) {
+    setMcpNotice('Could not delete it: ' + e.message);
+  } finally {
+    mcpBusy.delete(row.id);
+    await loadMcp();
+  }
+}
+
+async function restoreMcp(id) {
+  setMcpNotice('');
+  try {
+    await mcpRequest('POST', '/api/mcp/servers/' + encodeURIComponent(id) + '/restore');
+  } catch (e) {
+    setMcpNotice('Could not restore it: ' + e.message);
+  }
+  await loadMcp();
+}
+
+// ---- the server editor ------------------------------------------------------
+
+function setMcpEditNotice(text) {
+  const notice = document.getElementById('mcp-edit-notice');
+  notice.textContent = text || '';
+  notice.style.display = text ? '' : 'none';
+}
+
+function showMcpKind() {
+  const remote = document.getElementById('mcp-edit-kind-remote').checked;
+  document.getElementById('mcp-edit-local').style.display = remote ? 'none' : '';
+  document.getElementById('mcp-edit-remote').style.display = remote ? '' : 'none';
+}
+
+function mcpLines(text) {
+  return (text || '').split('\n').map(line => line.trim()).filter(line => line.length > 0);
+}
+
+function mcpList(text) {
+  return (text || '').split(',').map(item => item.trim()).filter(item => item.length > 0);
+}
+
+// The form's fields into a server object, over the keys of the object it was opened with.
+function mcpFormToServer() {
+  const server = Object.assign({}, mcpEditBase);
+  ['command', 'args', 'env', 'url', 'headers', 'enabledTools', 'disabledTools', 'type'].forEach(key => delete server[key]);
+  if (document.getElementById('mcp-edit-kind-remote').checked) {
+    server.url = document.getElementById('mcp-edit-url').value.trim();
+    const headers = {};
+    mcpLines(document.getElementById('mcp-edit-headers').value).forEach(line => {
+      const at = line.indexOf(':');
+      if (at > 0) headers[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+    });
+    if (Object.keys(headers).length) server.headers = headers;
+    delete server.cwd; delete server.envVars;
+  } else {
+    server.command = document.getElementById('mcp-edit-command').value.trim();
+    const args = mcpLines(document.getElementById('mcp-edit-args').value);
+    if (args.length) server.args = args;
+    const env = {};
+    mcpLines(document.getElementById('mcp-edit-env').value).forEach(line => {
+      const at = line.indexOf('=');
+      if (at > 0) env[line.slice(0, at).trim()] = line.slice(at + 1);
+    });
+    if (Object.keys(env).length) server.env = env;
+  }
+  const enabled = mcpList(document.getElementById('mcp-edit-enabled-tools').value);
+  if (enabled.length) server.enabledTools = enabled;
+  const disabled = mcpList(document.getElementById('mcp-edit-disabled-tools').value);
+  if (disabled.length) server.disabledTools = disabled;
+  return server;
+}
+
+function mcpServerToForm(server) {
+  mcpEditBase = Object.assign({}, server || {});
+  const remote = typeof mcpEditBase.url === 'string' && !mcpEditBase.command;
+  document.getElementById('mcp-edit-kind-remote').checked = remote;
+  document.getElementById('mcp-edit-kind-local').checked = !remote;
+  document.getElementById('mcp-edit-command').value = mcpEditBase.command || '';
+  document.getElementById('mcp-edit-args').value = Array.isArray(mcpEditBase.args) ? mcpEditBase.args.join('\n') : '';
+  document.getElementById('mcp-edit-env').value = Object.entries(mcpEditBase.env || {}).map(([k, v]) => k + '=' + v).join('\n');
+  document.getElementById('mcp-edit-url').value = mcpEditBase.url || '';
+  document.getElementById('mcp-edit-headers').value = Object.entries(mcpEditBase.headers || {}).map(([k, v]) => k + ': ' + v).join('\n');
+  document.getElementById('mcp-edit-enabled-tools').value = Array.isArray(mcpEditBase.enabledTools) ? mcpEditBase.enabledTools.join(', ') : '';
+  document.getElementById('mcp-edit-disabled-tools').value = Array.isArray(mcpEditBase.disabledTools) ? mcpEditBase.disabledTools.join(', ') : '';
+  showMcpKind();
+}
+
+function mcpJsonShown() {
+  return document.getElementById('mcp-edit-json-field').style.display !== 'none';
+}
+
+function toggleMcpJson() {
+  const field = document.getElementById('mcp-edit-json-field');
+  const box = document.getElementById('mcp-edit-json');
+  if (!mcpJsonShown()) {
+    box.value = JSON.stringify(mcpFormToServer(), null, 2);
+    field.style.display = '';
+    setMcpFormVisible(false);
+  } else {
+    let server;
+    try { server = JSON.parse(box.value); } catch (e) { setMcpEditNotice('The JSON does not parse: ' + e.message); return; }
+    if (!server || typeof server !== 'object' || Array.isArray(server)) { setMcpEditNotice('The server must be a JSON object.'); return; }
+    setMcpEditNotice('');
+    mcpServerToForm(server);
+    field.style.display = 'none';
+    setMcpFormVisible(true);
+  }
+}
+
+// In JSON mode the form keeps only its name fields; the object is edited as text.
+function setMcpFormVisible(visible) {
+  const form = document.getElementById('mcp-edit-form');
+  Array.from(form.children).forEach((child, i) => {
+    // The first two children are the names and the description.
+    if (i >= 2) child.style.display = visible ? '' : 'none';
+  });
+  if (visible) showMcpKind();
+}
+
+async function openMcpEditor(idx) {
+  const row = idx === null ? null : mcpRoster[idx];
+  mcpEditMode = row ? 'edit' : 'add';
+  mcpEditId = row ? row.id : null;
+  setMcpEditNotice('');
+  document.getElementById('mcp-edit-title').textContent = row
+    ? 'Edit ' + (row.name || row.id) + (row.catalog ? ' (your copy of the catalog server)' : '')
+    : 'Add an MCP server';
+  const idBox = document.getElementById('mcp-edit-id');
+  idBox.value = row ? row.id : '';
+  idBox.disabled = !!row;
+  document.getElementById('mcp-edit-name').value = row && !row.catalog ? (row.name === row.id ? '' : row.name || '') : '';
+  document.getElementById('mcp-edit-desc').value = row && !row.catalog ? row.description || '' : '';
+  document.getElementById('mcp-edit-json-field').style.display = 'none';
+  document.getElementById('mcp-edit-json-label').textContent = 'Server object, as in an mcpServers file';
+  document.getElementById('mcp-edit-form-link').style.display = '';
+  document.getElementById('mcp-edit-form').children[0].style.display = '';
+  document.getElementById('mcp-edit-form').children[1].style.display = '';
+  setMcpFormVisible(true);
+  document.getElementById('mcp-edit-save').textContent = row && !row.enabled ? 'Save' : 'Save and start';
+  mcpServerToForm(row ? {} : { command: 'npx', args: [] });
+  if (row) {
+    try {
+      const data = await mcpRequest('GET', '/api/mcp/servers/' + encodeURIComponent(row.id));
+      mcpServerToForm(data.server || {});
+      if (row.customized || !row.catalog) {
+        document.getElementById('mcp-edit-name').value = data.name && data.name !== data.id && !row.catalog ? data.name : '';
+      }
+    } catch (e) {
+      setMcpEditNotice('Could not read its settings: ' + e.message);
+    }
+  }
+  document.getElementById('mcp-edit-modal').classList.add('visible');
+}
+
+function openMcpImport() {
+  mcpEditMode = 'import';
+  mcpEditId = null;
+  setMcpEditNotice('');
+  document.getElementById('mcp-edit-title').textContent = 'Import MCP servers';
+  const form = document.getElementById('mcp-edit-form');
+  Array.from(form.children).forEach(child => { child.style.display = 'none'; });
+  document.getElementById('mcp-edit-json-label').textContent =
+    'Paste an mcpServers document (Claude Desktop, Cursor, a server\'s README). Each server is saved and started.';
+  document.getElementById('mcp-edit-form-link').style.display = 'none';
+  document.getElementById('mcp-edit-json').value = '{\n  "mcpServers": {\n  }\n}';
+  document.getElementById('mcp-edit-json-field').style.display = '';
+  document.getElementById('mcp-edit-save').textContent = 'Import';
+  document.getElementById('mcp-edit-modal').classList.add('visible');
+}
+
+function closeMcpEditor() {
+  document.getElementById('mcp-edit-modal').classList.remove('visible');
+}
+
+async function saveMcpEditor() {
+  const save = document.getElementById('mcp-edit-save');
+  setMcpEditNotice('');
+  if (mcpEditMode === 'import') {
+    save.disabled = true;
+    setMcpEditNotice('Importing and starting the servers... (a first start can take a minute)');
+    try {
+      const data = await mcpRequest('POST', '/api/mcp/servers', document.getElementById('mcp-edit-json').value);
+      const results = data.results || [];
+      const problems = results.filter(r => r.error).map(r => r.id + ': ' + r.error);
+      const ignored = results.filter(r => r.warnings && r.warnings.length).map(r => r.warnings.join(', '));
+      if (problems.length) {
+        setMcpEditNotice('Imported, with problems: ' + problems.join('; ') + (ignored.length ? '. Not read by this host: ' + ignored.join(', ') : ''));
+      } else {
+        closeMcpEditor();
+        setMcpNotice('Imported ' + results.length + (results.length === 1 ? ' server' : ' servers')
+          + (ignored.length ? '. Not read by this host: ' + ignored.join(', ') : '') + '.');
+      }
+    } catch (e) {
+      setMcpEditNotice(e.message);
+    } finally {
+      save.disabled = false;
+      await loadMcp();
+    }
+    return;
+  }
+  const id = mcpEditId || document.getElementById('mcp-edit-id').value.trim();
+  if (!id) { setMcpEditNotice('Give the server a name.'); return; }
+  let server;
+  if (mcpJsonShown()) {
+    try { server = JSON.parse(document.getElementById('mcp-edit-json').value); }
+    catch (e) { setMcpEditNotice('The JSON does not parse: ' + e.message); return; }
+  } else {
+    server = mcpFormToServer();
+  }
+  if (mcpEditMode === 'add' && mcpRoster.some(row => row.id === id)
+      && !confirm('A server named "' + id + '" exists. Replace its settings?')) return;
+  save.disabled = true;
+  mcpBusy.add(id);
+  setMcpEditNotice('Saving' + (save.textContent.includes('start') ? ' and starting... (a first start can take a minute)' : '...'));
+  try {
+    const data = await mcpRequest('PUT', '/api/mcp/servers/' + encodeURIComponent(id), {
+      server,
+      name: document.getElementById('mcp-edit-name').value.trim() || null,
+      description: document.getElementById('mcp-edit-desc').value.trim() || null,
+    });
+    const notes = [];
+    if (data.warnings && data.warnings.length) notes.push('Ignored keys: ' + data.warnings.join(', '));
+    if (data.error) notes.push('Saved, but it did not start: ' + data.error);
+    if (notes.length) setMcpEditNotice(notes.join('. '));
+    else closeMcpEditor();
+    mcpExcluded.delete(id);
+  } catch (e) {
+    setMcpEditNotice(e.message);
+  } finally {
+    save.disabled = false;
+    mcpBusy.delete(id);
+    await loadMcp();
+  }
 }
 
 function toggleMcpUse(idx, checked) {

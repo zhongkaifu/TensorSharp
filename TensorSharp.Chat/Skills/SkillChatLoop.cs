@@ -628,7 +628,7 @@ namespace TensorSharp.Server.Skills
             // correction below even when this configured cap has already been reached.
             SkillTools.Partition(
                 finalCalls, plan.ClientTools,
-                out List<ToolCall> stillOurs, out List<ToolCall> pending, out List<ToolCall> stillUnknown);
+                out List<ToolCall> stillOurs, out List<ToolCall> pending, out List<ToolCall> stillUnknown, plan.ToolContext);
             foreach (ToolCall dropped in stillOurs.Concat(stillUnknown))
                 yield return ChatStreamUpdate.ToolProgress("finished", dropped.Name);
 

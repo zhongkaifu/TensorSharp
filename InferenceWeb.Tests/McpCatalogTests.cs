@@ -72,8 +72,12 @@ public sealed class McpCatalogTests : IDisposable
             Assert.False(string.IsNullOrWhiteSpace(entry.Name), entry.Id);
             Assert.False(string.IsNullOrWhiteSpace(entry.Description), entry.Id);
             Assert.False(string.IsNullOrWhiteSpace(entry.Homepage), entry.Id);
-            // Optional keys only: every entry the catalog offers starts with nothing to sign up for.
-            Assert.All(entry.Requires, need => Assert.True(need.Optional, $"{entry.Id} requires {need.EnvVar}"));
+            // Optional keys only: every entry the catalog offers starts with nothing to sign up for. A program
+            // to install (FFmpeg) is the one thing that may be required.
+            Assert.All(entry.Requires, need => Assert.True(need.Optional || need.Program != null || need.GitWorkspace,
+                $"{entry.Id} requires {need.EnvVar}"));
+            Assert.All(entry.Requires, need => Assert.True(
+                (need.EnvVar != null ? 1 : 0) + (need.Program != null ? 1 : 0) + (need.GitWorkspace ? 1 : 0) == 1, $"{entry.Id}: {need.Label}"));
 
             McpServerConfig config = McpCatalog.ToServerConfig(entry, _root, Env(), Path.Combine(_root, "state"));
             Assert.Equal(entry.Id, config.Name);
@@ -81,8 +85,9 @@ public sealed class McpCatalogTests : IDisposable
             {
                 Assert.Equal(McpTransportKind.Stdio, config.Transport);
                 Assert.Contains(config.Command, new[] { "npx", "uvx" });
-                // A pinned version, so what runs is what the end-to-end check ran.
-                Assert.Contains(config.Args, arg => System.Text.RegularExpressions.Regex.IsMatch(arg, @"^[@\w./-]+@\d+(\.\d+)+$"));
+                // A pinned version, so what runs is what the end-to-end check ran: pkg@1.2.3, pkg==1.2.3, 0.0.1a9.
+                Assert.Contains(config.Args, arg => System.Text.RegularExpressions.Regex.IsMatch(arg, @"^[@\w./-]+(@|==)\d+(\.\d+)+[a-z0-9]*$"));
+                Assert.DoesNotContain(config.Args, arg => arg.EndsWith("@latest", StringComparison.Ordinal));
                 Assert.DoesNotContain(config.Args, arg => arg.Contains("${", StringComparison.Ordinal));
             }
             else
@@ -112,6 +117,12 @@ public sealed class McpCatalogTests : IDisposable
         Assert.Equal("Bearer k-1", McpCatalog.ToServerConfig(Entry("context7"), null, Env(("CONTEXT7_API_KEY", "k-1"))).Headers["Authorization"]);
 
         Assert.Throws<ArgumentException>(() => McpCatalog.ToServerConfig(Entry("filesystem"), null, Env()));
+
+        // Chrome does not start as root with its sandbox on: the browser servers take --no-sandbox only then.
+        Assert.Contains("--no-sandbox", McpCatalog.ToServerConfig(Entry("playwright"), null, Env(), runningAsRoot: true).Args);
+        Assert.DoesNotContain("--no-sandbox", McpCatalog.ToServerConfig(Entry("playwright"), null, Env(), runningAsRoot: false).Args);
+        Assert.Contains("--chrome-arg=--no-sandbox", McpCatalog.ToServerConfig(Entry("chrome-devtools"), null, Env(), runningAsRoot: true).Args);
+        Assert.Empty(McpCatalog.ToServerConfig(Entry("fetch"), null, Env(), runningAsRoot: true).Args.Where(a => a.Contains("sandbox")));
     }
 
     [Fact]
@@ -125,12 +136,40 @@ public sealed class McpCatalogTests : IDisposable
     }
 
     [Fact]
+    public void EveryShippedServerHasASmokeCall()
+    {
+        // probe.sh runs one real call per catalog server; a server without one is never checked.
+        string smoke = Path.Combine(RepoRoot(), "eng", "agent-harness", "mcp-catalog", "smoke.json");
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(smoke), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip });
+        var ids = doc.RootElement.EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+        Assert.All(McpCatalog.Entries, entry => Assert.True(ids.Contains(entry.Id), $"{entry.Id} has no smoke call"));
+        Assert.All(ids, id => Assert.NotNull(McpCatalog.Find(id)));
+    }
+
+    private static string RepoRoot()
+    {
+        string? dir = AppContext.BaseDirectory;
+        while (dir != null && !File.Exists(Path.Combine(dir, "TensorSharp.slnx")))
+            dir = Path.GetDirectoryName(dir);
+        return dir ?? throw new InvalidOperationException("The repository root was not found above the test binaries.");
+    }
+
+    [Fact]
     public void WhatCannotStartHereIsSaid()
     {
         Func<string, bool> nothingOnPath = _ => false;
         Func<string, bool> everythingOnPath = _ => true;
         Assert.Contains("npx", McpCatalog.Unavailable(Entry("filesystem"), Env(), onPath: nothingOnPath));
         Assert.Contains("uvx", McpCatalog.Unavailable(Entry("time"), Env(), onPath: nothingOnPath));
+        // The git server opens its workspace as a repository and exits when it is not one: said before it is started.
+        string plain = Path.Combine(_root, "plain");
+        Directory.CreateDirectory(plain);
+        Assert.Contains("not a Git repository", McpCatalog.Unavailable(Entry("git"), Env(), onPath: everythingOnPath, workspace: plain));
+        Directory.CreateDirectory(Path.Combine(plain, ".git"));
+        Assert.Null(McpCatalog.Unavailable(Entry("git"), Env(), onPath: everythingOnPath, workspace: plain));
+        // A program a server runs, looked for as its launcher is.
+        Assert.Contains("FFmpeg", McpCatalog.Unavailable(Entry("ffmpeg"), Env(), onPath: name => name == "npx"));
+        Assert.Null(McpCatalog.Unavailable(Entry("ffmpeg"), Env(), onPath: everythingOnPath));
         Assert.Null(McpCatalog.Unavailable(Entry("time"), Env(), onPath: everythingOnPath));
         // A phone: no local program, but a remote service is fine.
         Assert.Contains("local program", McpCatalog.Unavailable(Entry("time"), Env(), canStartProcesses: false, onPath: everythingOnPath));

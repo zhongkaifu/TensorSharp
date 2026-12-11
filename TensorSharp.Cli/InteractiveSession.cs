@@ -531,7 +531,8 @@ namespace TensorSharp.Cli
             Console.WriteLine("Agent skills:");
             Console.WriteLine("  /skills                List every installed skill and mark the active ones.");
             Console.WriteLine("  /skill <name>          Turn a skill on or off for this conversation.");
-            Console.WriteLine("  /mcp                   List the MCP servers; /mcp on|off <id> starts or stops one.");
+            Console.WriteLine("  /mcp                   List the MCP servers; /mcp on|off <id> starts or stops one;");
+            Console.WriteLine("                         /mcp add|edit|show|remove|restore|import manage your own (/mcp help).");
             Console.WriteLine("                         RESETS the conversation: the skill block is part of the");
             Console.WriteLine("                         leading system message, so the KV cache no longer matches.");
             Console.WriteLine();
@@ -1272,9 +1273,11 @@ namespace TensorSharp.Cli
                     // contract has always promised; a name NOBODY declared is answered
                     // in the conversation instead, so the model can correct itself
                     // rather than have its whole turn end on a guess.
+                    // With the context: an MCP server's tool (and a provided one) is the host's to run,
+                    // not the operator's; without it /mcp on gave the model tools it could not use.
                     SkillTools.Partition(
                         toolCalls, _clientTools,
-                        out var skillCalls, out var clientCalls, out var unknownCalls);
+                        out var skillCalls, out var clientCalls, out var unknownCalls, _skillToolContext);
 
                     if (_skillToolContext == null || (skillCalls.Count == 0 && unknownCalls.Count == 0))
                     {

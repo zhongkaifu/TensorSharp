@@ -81,5 +81,6 @@
   "host.license.changed": "{model} のライセンス条件が変更されました。もう一度読んで、現在の版に同意してください。",
   "host.license.notRequired": "{model} には同意が必要なライセンス条件はありません。",
   "host.mcp.notFound": "「{id}」という MCP サーバーはありません",
-  "host.mcp.badBody": "{\"enabled\": true} または {\"enabled\": false} を送信してください"
+  "host.mcp.badBody": "{\"enabled\": true} または {\"enabled\": false} を送信してください",
+  "host.mcp.badServer": "{\"server\": {\"command\": ..., \"args\": [...]} または {\"url\": ...}, \"name\": ..., \"description\": ...} を送信してください"
 }

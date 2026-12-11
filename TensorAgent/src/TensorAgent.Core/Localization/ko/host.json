@@ -81,5 +81,6 @@
   "host.license.changed": "{model}의 라이선스 조건이 변경되었습니다. 다시 읽고 현재 버전에 동의하세요.",
   "host.license.notRequired": "{model}에는 동의할 라이선스 조건이 없습니다.",
   "host.mcp.notFound": "'{id}' MCP 서버가 없습니다",
-  "host.mcp.badBody": "{\"enabled\": true} 또는 {\"enabled\": false}를 보내세요"
+  "host.mcp.badBody": "{\"enabled\": true} 또는 {\"enabled\": false}를 보내세요",
+  "host.mcp.badServer": "{\"server\": {\"command\": ..., \"args\": [...]} 또는 {\"url\": ...}, \"name\": ..., \"description\": ...}를 보내세요"
 }

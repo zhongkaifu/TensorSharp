@@ -819,22 +819,41 @@ if (!hostingOptions.EmbeddingsEnabled
         startupLogger.LogWarning(LogEventIds.HostConfiguration, "{QwenImageSizeDefault}", sizeWarning);
 }
 
-// The operator's MCP servers (--mcp, --mcp-config): connected before the shared prompt is prepared,
-// because their tool declarations are part of it. A server that does not start is a warning
-// and contributes no tools; the host still serves. With none configured the host still gets an
-// empty set, which a browser on this machine can add catalog servers to from the Web UI.
+// The operator's MCP servers (--mcp, --mcp-config) and the ones the Web UI left on last time
+// (~/.tensorsharp/mcp-servers.json): connected before the shared prompt is prepared, because their
+// tool declarations are part of it. A server that does not start is a warning and contributes no
+// tools; the host still serves. With none configured the host still gets an empty set, which a
+// browser on this machine can add servers to from the Web UI.
 if (!hostingOptions.EmbeddingsEnabled)
 {
     ILogger mcpLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("TensorSharp.Mcp");
-    if (hostingOptions.McpConfig is { Servers.Count: > 0 } mcpConfig)
+    TensorSharp.AgentHost.Mcp.McpToolHost mcpHost = hostingOptions.McpConfig is { Servers.Count: > 0 } mcpConfig
+        ? TensorSharp.AgentHost.Mcp.McpToolHost.StartAsync(mcpConfig, mcpLogger).GetAwaiter().GetResult()
+        : TensorSharp.AgentHost.Mcp.McpToolHost.CreateEmpty(mcpLogger);
+    var userMcp = TensorSharp.AgentHost.Mcp.McpUserServers.Load(TensorSharp.AgentHost.Mcp.McpUserServers.DefaultPath);
+    if (userMcp.LoadError != null)
+        startupLogger.LogWarning(LogEventIds.HostConfiguration, "mcp.user-servers-unreadable {Reason}", userMcp.LoadError);
+    var mcpRegistry = new TensorSharp.AgentHost.Mcp.McpServerRegistry(mcpHost, userMcp, hostingOptions.McpWorkspace,
+        configFile: hostingOptions.McpConfigFile, logger: mcpLogger);
+    // What the Web UI turns on stays on across restarts, as TensorAgent's MCP sheet does.
+    mcpRegistry.Switched += (id, on) =>
     {
-        hostingOptions.AttachMcp(TensorSharp.AgentHost.Mcp.McpToolHost.StartAsync(mcpConfig, mcpLogger).GetAwaiter().GetResult());
+        try
+        {
+            userMcp.SetOn(id, on);
+        }
+        catch (ArgumentException ex)
+        {
+            mcpLogger.LogWarning(LogEventIds.HostConfiguration, "mcp.on-state-not-saved name={Server} reason={Reason}", id, ex.Message);
+        }
+    };
+    if (userMcp.On.Count > 0)
+        mcpRegistry.StartSavedAsync(userMcp.On).GetAwaiter().GetResult();
+    hostingOptions.AttachMcp(mcpRegistry);
+    if (mcpHost.Servers.Count > 0)
         startupLogger.LogInformation(LogEventIds.HostConfiguration,
             "MCP servers: {Connected} of {Configured} connected, {Tools} tools offered",
-            hostingOptions.Mcp!.ToolCounts.Count, mcpConfig.Servers.Count, hostingOptions.Mcp.Declarations.Count);
-    }
-    else
-        hostingOptions.AttachMcp(TensorSharp.AgentHost.Mcp.McpToolHost.CreateEmpty(mcpLogger));
+            mcpHost.ToolCounts.Count, mcpHost.Servers.Count, mcpHost.Declarations.Count);
 }
 
 // Prepare the prompt Web UI conversations share after the container is live, before

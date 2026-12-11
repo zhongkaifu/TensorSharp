@@ -81,5 +81,6 @@
   "host.license.changed": "The license terms of {model} have changed. Read them again and accept the current version.",
   "host.license.notRequired": "{model} has no license terms to accept.",
   "host.mcp.notFound": "no MCP server '{id}'",
-  "host.mcp.badBody": "send {\"enabled\": true} or {\"enabled\": false}"
+  "host.mcp.badBody": "send {\"enabled\": true} or {\"enabled\": false}",
+  "host.mcp.badServer": "send {\"server\": {\"command\": ..., \"args\": [...]} or {\"url\": ...}, \"name\": ..., \"description\": ...}"
 }

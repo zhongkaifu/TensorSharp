@@ -307,7 +307,11 @@ public sealed class AgentAppHost : IDisposable
         // Empty until the MCP sheet turns a server on or launch restores the saved ones
         // (RestoreMcpServers): every chat then offers the tools of the servers that are on.
         Mcp = McpToolHost.CreateEmpty(_loggerFactory.CreateLogger("TensorAgent.Mcp"));
-        Options.AttachMcp(Mcp);
+        // The servers the user added or edited in the MCP sheet, kept beside the app's settings.
+        McpServers = McpUserServers.Load(Path.Combine(paths.DataRoot, McpUserServers.FileName));
+        McpRegistry = new McpServerRegistry(Mcp, McpServers, paths.McpWorkspaceDirectory, useProcesses,
+            paths.McpStateDirectory, logger: _loggerFactory.CreateLogger("TensorAgent.Mcp"));
+        Options.AttachMcp(McpRegistry);
         // The startup selection's card values, so the first message of a launch is
         // sampled the same way the tenth is (UseModel repoints these on every switch).
         if (settings.SelectedModelId is { Length: > 0 } startupId && ModelCatalog.Find(startupId) is { IsAvailable: true } startupModel)
@@ -542,6 +546,12 @@ public sealed class AgentAppHost : IDisposable
     /// <summary>Whether a local (stdio) MCP server can start here: a desktop, not a phone.</summary>
     public bool CanStartMcpServers { get; }
 
+    /// <summary>The servers the user added, edited or removed (<c>mcp-servers.json</c> in the data folder).</summary>
+    public McpUserServers McpServers { get; }
+
+    /// <summary>The catalog and the user's servers, as the MCP sheet lists and changes them.</summary>
+    public McpServerRegistry McpRegistry { get; }
+
     /// <summary>The directory catalog file servers (filesystem, git) work in.</summary>
     public string McpWorkspace => Paths.McpWorkspaceDirectory;
 
@@ -554,15 +564,8 @@ public sealed class AgentAppHost : IDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         Directory.CreateDirectory(McpWorkspace);
-        McpServerStatus? status = await McpCatalog.SwitchAsync(Mcp, id, on, McpWorkspace, CanStartMcpServers,
-            cancellationToken: cancellationToken, stateRoot: Paths.McpStateDirectory).ConfigureAwait(false);
-        Settings.Update(settings =>
-        {
-            settings.McpServers.RemoveAll(saved => string.Equals(saved, id, StringComparison.OrdinalIgnoreCase));
-            if (on && status is { Connected: true })
-                settings.McpServers.Add(McpCatalog.Find(id)!.Id);
-            return settings;
-        });
+        McpServerStatus? status = await McpRegistry.SwitchAsync(id, on, cancellationToken).ConfigureAwait(false);
+        RememberMcp(McpRegistry.Find(id)?.Id ?? id, on && status is { Connected: true });
         HostLog.LogInformation("MCP server {Server} turned {State}: {Detail}", id, on ? "on" : "off",
             status is null ? "stopped" : status.Connected ? $"{status.Tools} tools" : $"did not start ({status.Error})");
         WarmThePrefixCache();
@@ -570,11 +573,119 @@ public sealed class AgentAppHost : IDisposable
     }
 
     /// <summary>
+    /// Add or edit a server (for a catalog id, the user's own copy) and start it when it is new or running;
+    /// a server that answered is saved as on.
+    /// </summary>
+    /// <exception cref="ArgumentException">A bad name or object, or a store that cannot be written.</exception>
+    public async Task<McpSaveResult> SaveMcpAsync(string id, string serverJson, string? name, string? description,
+        CancellationToken cancellationToken = default)
+    {
+        Directory.CreateDirectory(McpWorkspace);
+        McpSaveResult saved = await McpRegistry.SaveAsync(id, serverJson, name, description, cancellationToken).ConfigureAwait(false);
+        if (saved.Status is { } status)
+            RememberMcp(saved.Id, status.Connected);
+        HostLog.LogInformation("MCP server {Server} saved: {Detail}", saved.Id,
+            saved.Error ?? (saved.Status is { } on ? $"{on.Tools} tools" : "off"));
+        WarmThePrefixCache();
+        return saved;
+    }
+
+    /// <summary>Add every server of a pasted <c>mcpServers</c> document.</summary>
+    public async Task<IReadOnlyList<McpSaveResult>> ImportMcpAsync(string json, CancellationToken cancellationToken = default)
+    {
+        Directory.CreateDirectory(McpWorkspace);
+        IReadOnlyList<McpSaveResult> results = await McpRegistry.ImportAsync(json, cancellationToken).ConfigureAwait(false);
+        foreach (McpSaveResult saved in results)
+            if (saved.Status is { } status)
+                RememberMcp(saved.Id, status.Connected);
+        WarmThePrefixCache();
+        return results;
+    }
+
+    /// <summary>Delete a custom server, or take a catalog server off the list; either way it stops.</summary>
+    public async Task DeleteMcpAsync(string id)
+    {
+        await McpRegistry.DeleteAsync(id).ConfigureAwait(false);
+        RememberMcp(McpCatalog.Find(id)?.Id ?? id, false);
+        HostLog.LogInformation("MCP server {Server} deleted", id);
+        WarmThePrefixCache();
+    }
+
+    /// <summary>Put a catalog server back as the catalog has it (restarting it when it is on).</summary>
+    public async Task RestoreMcpAsync(string id, CancellationToken cancellationToken = default)
+    {
+        await McpRegistry.RestoreAsync(id, cancellationToken).ConfigureAwait(false);
+        HostLog.LogInformation("MCP server {Server} restored to the catalog's settings", id);
+        WarmThePrefixCache();
+    }
+
+    /// <summary>
+    /// Make the app's MCP workspace a Git repository, once, so the catalog's git server (which opens its
+    /// workspace as a repository and exits when it is not one) can be turned on. The folder is the app's own,
+    /// not one of the user's; without git on this device, or where programs cannot start, it is left as it is
+    /// and the git server is listed as unavailable with the reason.
+    /// </summary>
+    private void PrepareMcpWorkspace()
+    {
+        try
+        {
+            Directory.CreateDirectory(McpWorkspace);
+            if (!CanStartMcpServers || McpCatalog.IsGitRepository(McpWorkspace)
+                || McpLaunchers.Locate("git") is not { } git || !IsRealGit(git))
+                return;
+            var environment = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["PATH"] = McpLaunchers.ExtendPath(Environment.GetEnvironmentVariable("PATH")),
+                ["HOME"] = Environment.GetEnvironmentVariable("HOME") ?? McpWorkspace,
+            };
+            var request = new TensorSharp.AgentHost.CodeExec.SpawnRequest
+            {
+                FileName = git,
+                Arguments = new[] { "init", "-q", McpWorkspace },
+                Environment = environment,
+            };
+            if (TensorSharp.AgentHost.CodeExec.SpawnedProcess.TryStart(request, out var process, out string error) && process != null)
+            {
+                using (process)
+                {
+                    bool done = process.WaitForExit(15000);
+                    HostLog.LogInformation("MCP workspace {Path} made a Git repository: {Result}", McpWorkspace,
+                        done ? $"git init exited {process.ExitCode}" : "git init did not finish in 15 s");
+                }
+            }
+            else
+                HostLog.LogWarning("MCP workspace {Path} was not made a Git repository: {Reason}", McpWorkspace, error);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            HostLog.LogWarning("MCP workspace {Path} was not made a Git repository: {Reason}", McpWorkspace, ex.Message);
+        }
+    }
+
+    // On a Mac without the Command Line Tools, /usr/bin/git is a stub that asks to install them: never run it
+    // unasked at launch.
+    private static bool IsRealGit(string git) =>
+        !string.Equals(git, "/usr/bin/git", StringComparison.Ordinal)
+        || File.Exists("/Library/Developer/CommandLineTools/usr/bin/git")
+        || File.Exists("/Applications/Xcode.app/Contents/Developer/usr/bin/git");
+
+    // The servers saved as on, restarted at the next launch.
+    private void RememberMcp(string id, bool on) =>
+        Settings.Update(settings =>
+        {
+            settings.McpServers.RemoveAll(saved => string.Equals(saved, id, StringComparison.OrdinalIgnoreCase));
+            if (on)
+                settings.McpServers.Add(id);
+            return settings;
+        });
+
+    /// <summary>
     /// Start the servers saved as on, in the background: a slow first download (npx, uvx) must not hold
     /// the launch. One that cannot start stays saved, shown with its error in the sheet.
     /// </summary>
     private void RestoreMcpServers()
     {
+        PrepareMcpWorkspace();
         List<string> saved = Settings.Load().McpServers;
         if (saved.Count == 0)
             return;
@@ -585,8 +696,7 @@ public sealed class AgentAppHost : IDisposable
             {
                 try
                 {
-                    McpServerStatus? status = await McpCatalog.SwitchAsync(Mcp, id, on: true, McpWorkspace,
-                        CanStartMcpServers, stateRoot: Paths.McpStateDirectory).ConfigureAwait(false);
+                    McpServerStatus? status = await McpRegistry.SwitchAsync(id, on: true).ConfigureAwait(false);
                     HostLog.LogInformation("MCP server {Server} restored: {Detail}", id,
                         status is { Connected: true } ? $"{status.Tools} tools" : $"did not start ({status?.Error})");
                 }

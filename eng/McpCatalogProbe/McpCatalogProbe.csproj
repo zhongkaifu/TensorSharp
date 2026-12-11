@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Starts catalog MCP servers the way the Web UI's switch does (McpCatalog.SwitchAsync) and calls
+       one tool of each without a model: eng/agent-harness/mcp-catalog/probe.sh. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TensorSharpSkipGgmlNative>true</TensorSharpSkipGgmlNative>
+    <TensorSharpSkipMlxNative>true</TensorSharpSkipMlxNative>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../TensorSharp.AgentHost/TensorSharp.AgentHost.csproj" />
+  </ItemGroup>
+</Project>

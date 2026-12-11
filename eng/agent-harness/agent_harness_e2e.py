@@ -322,6 +322,10 @@ def check_mcp_case(case, content, calls):
     for tool in case.get("tools_failed", []):
         if not any(re.search(rf"\btool={re.escape(tool)}\b.*\bok=False", line) for line in calls):
             failed.append(f"{tool} did not fail as expected")
+    # A binary file a case must leave behind (a workbook, a deck, a video): it exists and is not empty.
+    for path in case.get("check_exists", []):
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            failed.append(f"{path} was not written")
     check = case.get("check_file")
     if check:
         try:
@@ -427,7 +431,7 @@ def main():
     p.add_argument("--case-filter", help="mcp: run only the cases whose name matches this regex")
     p.add_argument("--server-cwd", help="the server's working directory: the workspace catalog servers are given")
     p.add_argument("--mcp-cases", help="mcp: JSON list of cases {case, prompt, expect, expect_any, tools, "
-                                       "tools_failed, check_file, max_tokens}")
+                                       "tools_failed, check_file, check_exists, max_tokens}")
     p.add_argument("--server-env", action="append", default=[], metavar="KEY=VALUE",
                    help="mcp: a variable set in the server's environment (repeatable)")
     p.add_argument("--skills", action="store_true",

@@ -205,7 +205,8 @@ public static class ServerOptionsBuilder
             chatTemplate: chatTemplate,
             contextCompaction: ResolveContextCompaction(args))
         {
-            McpConfig = ResolveMcpConfig(args, embeddingsEnabled),
+            McpConfig = ResolveMcpConfig(args, embeddingsEnabled, out TensorSharp.AgentHost.Mcp.McpConfig? mcpConfigFile),
+            McpConfigFile = mcpConfigFile,
         };
     }
 
@@ -215,8 +216,10 @@ public static class ServerOptionsBuilder
     /// the model loads; null when neither is set. An embedding server runs no tools, so the
     /// flag is refused with <c>--embeddings</c> and the variable is ignored there.
     /// </summary>
-    private static TensorSharp.AgentHost.Mcp.McpConfig? ResolveMcpConfig(string[] args, bool embeddingsEnabled)
+    private static TensorSharp.AgentHost.Mcp.McpConfig? ResolveMcpConfig(string[] args, bool embeddingsEnabled,
+        out TensorSharp.AgentHost.Mcp.McpConfig? file)
     {
+        file = null;
         string? configured = null;
         var catalog = new List<string>();
         for (int i = 0; i < args.Length; i++)
@@ -232,14 +235,25 @@ public static class ServerOptionsBuilder
                 "does not apply to --embeddings: an embedding server runs no tools.");
         if (embeddingsEnabled)
             return null;
-        TensorSharp.AgentHost.Mcp.McpConfig? file = TensorSharp.AgentHost.Mcp.McpConfig.Resolve(
+        file = TensorSharp.AgentHost.Mcp.McpConfig.Resolve(
             configured, Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpConfig.EnvVar));
-        // --mcp names catalog servers; repeated, the lists add up. TS_MCP is read only without the flag.
+        // --mcp names catalog servers and the user's own (mcp-servers.json); repeated, the lists add up.
+        // TS_MCP is read only without the flag.
         string? chosen = catalog.Count > 0 ? string.Join(",", catalog)
             : Environment.GetEnvironmentVariable(TensorSharp.AgentHost.Mcp.McpCatalog.EnvVar);
         return TensorSharp.AgentHost.Mcp.McpCatalog.Combine(file,
-            TensorSharp.AgentHost.Mcp.McpCatalog.ParseSelection(chosen), Environment.CurrentDirectory);
+            TensorSharp.AgentHost.Mcp.McpServerRegistry.ParseSelection(chosen, UserMcpServersFor(chosen)),
+            Environment.CurrentDirectory);
     }
+
+    /// <summary>
+    /// The user's saved MCP servers (their own, and their edits of catalog servers), read when
+    /// <paramref name="selection"/> names any server, so <c>--mcp</c> starts a server as the Web UI shows it.
+    /// </summary>
+    private static TensorSharp.AgentHost.Mcp.McpUserServers? UserMcpServersFor(string? selection) =>
+        string.IsNullOrWhiteSpace(selection)
+            ? null
+            : TensorSharp.AgentHost.Mcp.McpUserServers.Load(TensorSharp.AgentHost.Mcp.McpUserServers.DefaultPath);
 
     /// <summary>
     /// What the host does with a conversation that outgrows the context window: the last

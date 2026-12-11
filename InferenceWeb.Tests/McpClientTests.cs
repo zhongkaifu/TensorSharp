@@ -222,7 +222,8 @@ public sealed class McpClientTests : IDisposable
         Assert.Contains("saved as mcp/fix-image-", image.Content);
         string saved = image.Content[(image.Content.IndexOf("saved as ", StringComparison.Ordinal) + 9)..].TrimEnd(']');
         Assert.True(File.Exists(Path.Combine(workspace.WorkDirectory, saved)));
-        Assert.Contains("[image (image/png, 70 bytes); not shown]", host.Execute(Call("mcp__fix__image"), null, default).Content);
+        Assert.Contains("[the tool succeeded and returned an image (image/png, 70 bytes); this request keeps no files, so it is not shown]",
+            host.Execute(Call("mcp__fix__image"), null, default).Content);
 
         // A call past the tool timeout is cancelled and reported; the server keeps answering.
         SkillToolResult slow = host.Execute(Call("mcp__fix__slow", new { ms = 3000 }), null, default);

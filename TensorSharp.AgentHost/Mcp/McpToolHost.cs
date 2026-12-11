@@ -515,7 +515,10 @@ namespace TensorSharp.AgentHost.Mcp
                 ? (bytes.Length / 1024.0).ToString("0.#", CultureInfo.InvariantCulture) + " KB"
                 : bytes.Length.ToString(CultureInfo.InvariantCulture) + " bytes";
             if (workspace == null || bytes.Length == 0)
-                return $"[{type} ({mime}, {size}); not shown]";
+                // Said as what happened: the call worked and made an image. A bare "[image ...; not shown]"
+                // read to Qwen4-35B-A3B (temperature 0, no system prompt) as if nothing had come back, and it
+                // answered the user's request with a greeting.
+                return $"[the tool succeeded and returned {Article(type)} {type} ({mime}, {size}); this request keeps no files, so it is not shown]";
             // Its return says whether anything had to be rebuilt; a failure shows up as the write's own.
             workspace.TryEnsureDirectories();
             string extension = mime switch
@@ -543,6 +546,8 @@ namespace TensorSharp.AgentHost.Mcp
                 return $"[{type} ({mime}, {size}); could not be saved: {ex.Message}]";
             }
         }
+
+        private static string Article(string word) => word.Length > 0 && "aeiou".Contains(word[0]) ? "an" : "a";
 
         private static string? Str(JsonElement obj, string name) =>
             obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String
