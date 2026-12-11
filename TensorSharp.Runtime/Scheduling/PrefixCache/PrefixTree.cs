@@ -1484,9 +1484,10 @@ internal sealed class PrefixTree
 
     /// <summary>
     /// Evict (§5.11): leaf-first LRU, tier by tier up to <paramref name="ceiling"/>, until
-    /// <paramref name="need"/> units of <paramref name="cls"/> are freed.
+    /// <paramref name="need"/> units of <paramref name="cls"/> are freed. <paramref name="keep"/>, when given, is
+    /// passed over in every tier (<see cref="MostRecentScopeNewestLeaf"/>).
     /// </summary>
-    internal bool Evict(ResourceClass cls, long need, ReleaseReason why, EvictionTier ceiling)
+    internal bool Evict(ResourceClass cls, long need, ReleaseReason why, EvictionTier ceiling, RadixNode? keep = null)
     {
         Counters.EvictCalls++;
         if (need <= 0) return true;
@@ -1496,8 +1497,8 @@ internal sealed class PrefixTree
             var tier = (EvictionTier)t;
             while (freed < need)
             {
-                RadixNode? a = FirstWithBytes(EvictionLists.ListId(LruKind.Leaf, tier), cls, stateOnly: false);
-                RadixNode? b = FirstWithBytes(EvictionLists.ListId(LruKind.State, tier), cls, stateOnly: true);
+                RadixNode? a = FirstWithBytes(EvictionLists.ListId(LruKind.Leaf, tier), cls, stateOnly: false, keep);
+                RadixNode? b = FirstWithBytes(EvictionLists.ListId(LruKind.State, tier), cls, stateOnly: true, keep);
                 if (a is null && b is null) break;
                 if (a is not null && (b is null || a.LastAccess <= b.LastAccess))
                 {
@@ -1518,10 +1519,11 @@ internal sealed class PrefixTree
         return freed >= need;
     }
 
-    private RadixNode? FirstWithBytes(byte listId, ResourceClass cls, bool stateOnly)
+    private RadixNode? FirstWithBytes(byte listId, ResourceClass cls, bool stateOnly, RadixNode? keep = null)
     {
         for (RadixNode? n = Lists.First(listId); n is not null; n = n.LruNext)
         {
+            if (ReferenceEquals(n, keep)) continue;
             long bytes = stateOnly ? n.EndState!.Bytes[cls] : n.Bytes[cls];
             if (bytes > 0) return n;
             Counters.EvictScanSkips++;
@@ -1741,6 +1743,25 @@ internal sealed class PrefixTree
     }
 
     /// <summary>
+    /// The newest leaf of the most recently used conversation scope that has one: the state the next request most
+    /// likely continues from (an agent's next tool round, the user's next turn). Memory relief keeps it, both at
+    /// <see cref="PressureLevel.Critical"/> and for a host memory deficit (PrefixCacheCoordinator.RelieveHostMemoryDeficit):
+    /// that request would otherwise prefill the whole conversation again into memory of the same size, so evicting
+    /// it frees nothing for long and costs the full prompt.
+    /// </summary>
+    internal RadixNode? MostRecentScopeNewestLeaf()
+    {
+        RadixNode? keep = null;
+        long newestUse = long.MinValue;
+        foreach (ScopeRecord rec in Scopes.LiveRecords())
+        {
+            if (rec.Index == 0 || rec.NewestLeaf is null) continue;
+            if (rec.LastUseTick > newestUse) { newestUse = rec.LastUseTick; keep = rec.NewestLeaf; }
+        }
+        return keep;
+    }
+
+    /// <summary>
     /// RelieveMemoryPressure (§5.11 triggers). Moderate: every class to 50% of its cap, never above
     /// tier Breakpoint. Critical: everything except the newest PublicTop node and the most recently
     /// used scope's newest leaf.
@@ -1773,13 +1794,7 @@ internal sealed class PrefixTree
         RadixNode? keepPublic = null;
         foreach (RadixNode n in _publicBoundaries)
             if (n.InPublicTop && (keepPublic is null || n.LastAccess > keepPublic.LastAccess)) keepPublic = n;
-        RadixNode? keepScoped = null;
-        long newestUse = long.MinValue;
-        foreach (ScopeRecord rec in Scopes.LiveRecords())
-        {
-            if (rec.Index == 0 || rec.NewestLeaf is null) continue;
-            if (rec.LastUseTick > newestUse) { newestUse = rec.LastUseTick; keepScoped = rec.NewestLeaf; }
-        }
+        RadixNode? keepScoped = MostRecentScopeNewestLeaf();
         bool progress = true;
         while (progress)
         {

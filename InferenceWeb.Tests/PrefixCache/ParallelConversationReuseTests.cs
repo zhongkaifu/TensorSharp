@@ -86,6 +86,27 @@ public sealed class ParallelConversationReuseTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// What a deficit must not take: the conversation that runs next. An agent on a Mac short of memory (Qwen4-35B-A3B
+    /// on a 48 GB M5 Pro, the machine under its reserve all the time) lost each round's state as soon as the round kept
+    /// it, so every round reused only the shared system prompt and prefilled the whole conversation again, into memory
+    /// of the same size. The most recently used conversation's newest state stays, as at critical pressure: a lone
+    /// conversation reuses as much short of memory as with it, and answers like a cold run.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Families))]
+    public async Task UnderAMemoryDeficit_TheLiveConversationKeepsItsLastTurn(string family)
+    {
+        int[][] plenty = await RunAsync(family, 1);
+        int[][] shortOfMemory = await RunAsync(family, 1, (model, _) => model.HostMemoryDeficitBytes = long.MaxValue / 4);
+        for (int turn = 1; turn < Turns; turn++)
+        {
+            Assert.True(plenty[turn][0] > 0, $"{family} turn {turn}: with memory the conversation reused nothing");
+            Assert.True(shortOfMemory[turn][0] == plenty[turn][0],
+                $"{family} turn {turn}: reused {shortOfMemory[turn][0]} tokens short of memory, {plenty[turn][0]} with it");
+        }
+    }
+
     /// <summary>The case the deficit is for: Qwen 3.5 holders (R). With memory the server keeps every conversation
     /// it is not running; short of it, the finished conversations are given back as they are kept, and what a turn
     /// captured on the way (a prompt-tail checkpoint, which does not pass the trim) goes at the next admission.</summary>
@@ -133,11 +154,12 @@ public sealed class ParallelConversationReuseTests : IDisposable
         });
 
         Assert.True(oracle!.IdleScratchReclaimAttempts > 0);
-        Assert.All(reuse[1], tokens =>
-        {
-            if (enoughScratch) Assert.True(tokens > 0);
-            else Assert.Equal(0, tokens);
-        });
+        if (enoughScratch)
+            Assert.All(reuse[1], tokens => Assert.True(tokens > 0));
+        else
+            // Still short after the scratch: the other conversation's state goes, and the most recently used one's
+            // stays (PrefixTree.MostRecentScopeNewestLeaf), so exactly one conversation continues from its last turn.
+            Assert.Equal(1, reuse[1].Count(tokens => tokens > 0));
     }
 
     private static long CachedBytes(InferenceEngine engine)

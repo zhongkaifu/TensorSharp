@@ -1067,8 +1067,13 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
 
     /// <summary>Before a request is admitted and after a payload is kept: when the machine is short of
     /// memory (<see cref="IPrefixCacheModel.QueryHostMemoryDeficitBytes"/>), evict that many cached bytes,
-    /// oldest first and short of the public prefixes. The memory is the machine's, so every byte class
-    /// counts: host K/V first, then recurrent state, device K/V and native slots.</summary>
+    /// oldest first, short of the public prefixes and of the most recently used conversation's newest state
+    /// (<see cref="PrefixTree.MostRecentScopeNewestLeaf"/>, which critical pressure keeps too). The memory is the
+    /// machine's, so every byte class counts: host K/V first, then recurrent state, device K/V and native slots.</summary>
+    /// <remarks>That state was evicted too, as soon as each turn kept it: Qwen4-35B-A3B on a 48 GB Mac (31 GB wired,
+    /// the machine 0.3-4 GB under the reserve all the time) reused only the 7-22K-token shared system prompt on every
+    /// agent round, prefilling up to 44K tokens again (TTFT 25-32 s at 52-66K-token prompts), and the deficit stood
+    /// unchanged at the next round: the round's own prefill took the evicted bytes straight back.</remarks>
     private void RelieveHostMemoryDeficit()
     {
         long deficit = _cacheModel.QueryHostMemoryDeficitBytes();
@@ -1084,13 +1089,14 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             deficit = remaining;
             if (deficit <= 0) return;
         }
+        RadixNode? live = _tree.MostRecentScopeNewestLeaf();
         foreach (ResourceClass cls in s_deficitClasses)
         {
             // A payload or page evicted for one class frees its bytes of the others too.
             long remaining = deficit - (start - CachedDeficitBytes());
             if (remaining <= 0) break;
             if (_tree.Cached[cls] > 0)
-                _tree.Evict(cls, remaining, ReleaseReason.Pressure, EvictionTier.ScopeNewest);
+                _tree.Evict(cls, remaining, ReleaseReason.Pressure, EvictionTier.ScopeNewest, keep: live);
         }
         Drain();
         long kept = CachedDeficitBytes();
