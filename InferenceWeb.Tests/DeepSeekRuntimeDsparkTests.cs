@@ -30,7 +30,9 @@ namespace InferenceWeb.Tests;
 /// <item>the runtime's own plain greedy on every lane (lossless: bit for bit where a verify row is a decode row on the lane, else
 /// equal up to a near-tie), alone and several requests at once through the engine (the batched verify);</item>
 /// <item>a verify's rejected rows leaving no trace: the rows after a rejection are a fresh prefill's;</item>
-/// <item>the loader's refusals (a layout another target's, a dflash export without the target's record) and V4.1's YOCO rule.</item>
+/// <item>the loader's refusals (a layout another target's, a dflash export with no noise token, or one that disagrees with the
+/// target's record), a dflash export's own noise token and Markov rank beside a target that records none, and V4.1's YOCO
+/// rule.</item>
 /// </list>
 /// </summary>
 public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisposable
@@ -273,12 +275,14 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
 
     // ---------------------------------------------------------------- lossless on every lane
 
-    /// <summary>The drafter fixtures: the target fixture, the drafter layout, YOCO (the dflash drafter keeps it).</summary>
+    /// <summary>The drafter fixtures: the target fixture, the drafter layout, YOCO (the dflash drafter keeps it). The last: the
+    /// dflash drafter beside a target that records no drafter (its own noise token and Markov rank).</summary>
     public static TheoryData<string, string, bool> Drafters() => new()
     {
         { "v41", DeepSeekGoldens.V41Drafter, false },
         { "v41-dflash", DeepSeekGoldens.DflashDrafter, false },
         { "v41-dflash", DeepSeekGoldens.DflashDrafter, true },
+        { "v41", DeepSeekGoldens.DflashDrafterOwnNoise, true },
     };
 
     /// <summary>Prompts whose greedy continuations on the V4.1 fixtures hold no end-of-sequence id (1) for 24 tokens on
@@ -861,16 +865,69 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
 
     // ---------------------------------------------------------------- the loader
 
-    /// <summary>V4.1 takes its own layouts: V4's <c>deepseek4-dspark</c> no (V4 left the project), a dflash export only with the
-    /// target's record of its noise token and Markov rank (the v41 fixture has none); each refusal names why.</summary>
+    /// <summary>V4.1 takes its own layouts: V4's <c>deepseek4-dspark</c> no (V4 left the project); a dflash export only with a
+    /// noise token and Markov rank (the target's record, else the drafter's own: the plain dflash fixture records none beside
+    /// the v41 fixture, which records none either), and only one that agrees with the target's record; each refusal names
+    /// why.</summary>
     [Theory]
     [InlineData("v41", DeepSeekGoldens.RefusedV4Layout, "not a deepseek41 DSpark drafter")]
-    [InlineData("v41", DeepSeekGoldens.DflashDrafter, "deepseek41.dspark.")]
+    [InlineData("v41", DeepSeekGoldens.DflashDrafter, "tokenizer.ggml.mask_token_id")]
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafterOtherNoise, "deepseek41.dspark.noise_token_id")]
+    [InlineData("v41-dflash", DeepSeekGoldens.DflashDrafterOtherRank, "deepseek41.dspark.markov_rank")]
     public void ADrafterOfAnotherLayoutIsRefused(string fixture, string layout, string because)
     {
         var e = Assert.ThrowsAny<NotSupportedException>(() => Create(fixture, layout, BackendType.Cpu, _dir).Dispose());
         output.WriteLine(e.Message);
         Assert.Contains(because, e.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A dflash export beside a V4.1 target that records no drafter (GGUFs from publishers other than Unsloth: the
+    /// EngramQ5-Q2_K shards) takes its own noise token (<c>tokenizer.ggml.mask_token_id</c>) and Markov rank (<c>markov_w1</c>'s
+    /// rows), as llama.cpp does: the same drafter configuration, and the same drafts and confidences bit for bit, as beside the
+    /// target that records them; beside a target whose record agrees it loads alike.
+    /// </summary>
+    [Fact]
+    public void ADflashDrafterBringsItsOwnNoiseTokenWhereTheTargetRecordsNone()
+    {
+        int[] prompt = DeepSeekGoldens.Tokens(150, 0x51ED27u);
+        int anchor = DeepSeekGoldens.Tokens(1, 0x7A3C55u)[0];
+        (DFlashConfig Settings, int[] Drafts, float[] Confidences) Draft(string fixture, string layout)
+        {
+            using StandardDecoderModel model = Create(fixture, layout, BackendType.Cpu, _dir);
+            Assert.True(model.HasDFlash && model.DFlashSettings.FamilyBlocks, $"{fixture}+{layout}: no family-block drafter attached");
+            // The prompt, then its last two rows committed into the drafter's ring (the catch-up), then a block from the anchor.
+            var spec = (ISpeculativeModel)model;
+            int vocab = model.Config.VocabSize, feat = spec.SpecFeatureSize;
+            var carry = new float[feat];
+            spec.SpecForward(prompt[..^2], carry, new float[vocab], false);
+            var features = new float[2 * feat];
+            spec.SpecForward(prompt[^2..], features, new float[2 * vocab], true);
+            var commit = new float[2 * feat];
+            Array.Copy(carry, commit, feat);
+            Array.Copy(features, 0, commit, feat, feat);
+            spec.DraftCatchUp(prompt[^2..], commit, prompt.Length - 2);
+            Array.Copy(features, feat, carry, 0, feat);
+            var drafts = new int[spec.DraftBlockSize];
+            var confidences = new float[drafts.Length];
+            spec.DraftBlock(anchor, carry, prompt.Length, drafts, confidences);
+            return (model.DFlashSettings, drafts, confidences);
+        }
+        var recorded = Draft("v41-dflash", DeepSeekGoldens.DflashDrafter);
+        var own = Draft("v41", DeepSeekGoldens.DflashDrafterOwnNoise);
+        var both = Draft("v41-dflash", DeepSeekGoldens.DflashDrafterOwnNoise);
+        output.WriteLine($"target's record: {recorded.Settings} drafts [{string.Join(",", recorded.Drafts)}]");
+        output.WriteLine($"drafter's own:   {own.Settings} drafts [{string.Join(",", own.Drafts)}]");
+        Assert.Equal(Dsv41DflashFixture.NoiseToken, own.Settings.MaskTokenId);
+        Assert.Equal(Dsv41DflashFixture.MarkovRank, own.Settings.MarkovRank);
+        foreach (var other in new[] { own, both })
+        {
+            Assert.Equal(recorded.Settings.ToString(), other.Settings.ToString());
+            Assert.Equal(recorded.Settings.MaskTokenId, other.Settings.MaskTokenId);
+            Assert.Equal(recorded.Settings.MarkovRank, other.Settings.MarkovRank);
+            Assert.Equal(recorded.Drafts, other.Drafts);
+            Assert.Equal(recorded.Confidences, other.Confidences);
+        }
     }
 
     /// <summary>V4.1's YOCO with a drafter (the legacy's rule): off when the drafter reads a layer at or before the replay layer
