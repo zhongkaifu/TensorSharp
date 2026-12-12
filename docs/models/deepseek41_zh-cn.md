@@ -119,9 +119,12 @@ Q2_K-Q5。每次新验证都须记录 revision 与全部分片哈希。
   用 token 映射压缩原始的 `engram.pad_token_id`。
 - `blk.N.engram_gate.weight` 存的是 Engram 的 `q_weight * k_weight` 乘积，这也是参考
   实现使用这两个权重的唯一方式。
-- DSpark 草稿器 `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` 是 `dflash` 文件。它的噪声
-  token、Markov 秩、块大小、专家数与目标层来自目标模型的 `deepseek41.dspark.*`
-  元数据，与之不符的草稿器会被拒绝。
+- DSpark 草稿器 `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` 是 `dflash` 文件。它的几何
+  参数来自自身的 `dflash.*` 键；噪声 token 与 Markov 秩在目标模型带有
+  `deepseek41.dspark.*` 元数据时（unsloth 的 1017 分片）取自目标，否则像 llama.cpp
+  一样取自草稿器自己的 `tokenizer.ggml.mask_token_id` 与 `markov_w1` 的行数。因此它也能
+  与不记录草稿器的 V4.1 目标（如 `EngramQ5-Q2_K` 分片）一起加载。与目标的
+  `deepseek41.dspark.*` 记录不符的草稿器会被拒绝。
 - 视觉塔以 llama.cpp 的 `mmproj-BF16.gguf` / `mmproj-F16.gguf`（`clip`，projector
   `deepseek41v`）发布，`--mmproj` 可直接加载；图像 token 的路由偏置取自文本分片
   （`blk.N.exp_probs_b_vl.bias`）。

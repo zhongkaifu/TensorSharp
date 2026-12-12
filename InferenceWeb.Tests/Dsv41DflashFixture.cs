@@ -4,7 +4,7 @@
 // A tiny DeepSeek V4.1 DSpark drafter in llama.cpp's `dflash` export layout (the layout of Unsloth's
 // dspark-DeepSeek-V4.1-Flash-1017 drafters, the migration's real-weight V4.1 drafter) for Dsv41PrefillSplitFixture's target
 // written with `dsparkTarget` (its `deepseek41.dspark.*` record: the noise token and the Markov rank a dflash export reads from
-// the target). `dflash.*` geometry keys, `blk.{s}.*` stage tensors, the heads under llama.cpp's DFlash names (`fc` =
+// the target where the target has it; Write's `ownNoiseToken` records the drafter's own, for targets with none). `dflash.*` geometry keys, `blk.{s}.*` stage tensors, the heads under llama.cpp's DFlash names (`fc` =
 // main_proj, `enc.output_norm` = main_norm, `output_norm` = the drafter's norm, `markov_w1/w2`, `conf_proj`). Two V4.1 stages
 // whose MoE has 3 routed experts top-2 (the trunk has 4: a drafter's own expert counts) in MXFP4 (as the 1017 drafter's), Q8_0
 // projections, BF16 Markov tables, F32 elsewhere; block size 4, Markov rank 16. One target layer, 4: after the target's YOCO
@@ -39,12 +39,19 @@ internal static class Dsv41DflashFixture
     };
 
     /// <summary>Writes the drafter into <paramref name="dir"/>; returns its path. <paramref name="quantized"/> false writes every
-    /// tensor F32 (its experts' F32 values seeded alike), for the F32 target.</summary>
-    public static string Write(string dir, bool quantized = true)
+    /// tensor F32 (its experts' F32 values seeded alike), for the F32 target. <paramref name="ownNoiseToken"/> records the
+    /// drafter's own noise token (<c>tokenizer.ggml.mask_token_id</c>, as Unsloth's dflash exports do, so it loads beside a
+    /// target with no <c>deepseek41.dspark.*</c> record); <paramref name="markovRank"/> sizes its Markov tables (and so the
+    /// rank llama.cpp reads from <c>markov_w1</c>). The defaults write the frozen fixture, byte for byte.</summary>
+    public static string Write(string dir, bool quantized = true, int? ownNoiseToken = null, int markovRank = MarkovRank)
     {
         Directory.CreateDirectory(dir);
-        string path = Path.Combine(dir, quantized ? "deepseek41-dflash-synthetic.gguf" : "deepseek41-dflash-synthetic-f32.gguf");
-        SyntheticGguf.Write(path, Metadata(), Tensors(quantized));
+        string name = "deepseek41-dflash-synthetic" + (quantized ? "" : "-f32") + (ownNoiseToken is { } n ? $"-noise{n}" : "")
+            + (markovRank == MarkovRank ? "" : $"-r{markovRank}") + ".gguf";
+        string path = Path.Combine(dir, name);
+        List<Kv> metadata = Metadata();
+        if (ownNoiseToken is { } noise) metadata.Add(new U32 { Key = "tokenizer.ggml.mask_token_id", V = (uint)noise });
+        SyntheticGguf.Write(path, metadata, Tensors(quantized, markovRank));
         return path;
     }
 
@@ -90,7 +97,7 @@ internal static class Dsv41DflashFixture
         };
     }
 
-    private static List<Tensor> Tensors(bool quantized)
+    private static List<Tensor> Tensors(bool quantized, int markovRank)
     {
         const int hidden = Dsv41PrefillSplitFixture.Hidden, head = Dsv41PrefillSplitFixture.HeadDim;
         const int heads = Dsv41PrefillSplitFixture.Heads, hc = Dsv41PrefillSplitFixture.Hc;
@@ -148,9 +155,9 @@ internal static class Dsv41DflashFixture
         t.Add(Proj("fc.weight", hidden * TargetLayers.Length, hidden));
         t.Add(Norm("enc.output_norm.weight", hidden));
         t.Add(Norm("output_norm.weight", hidden));
-        t.Add(Brain("markov_w1.weight", 0.05f, MarkovRank, vocab));
-        t.Add(Brain("markov_w2.weight", 0.05f, MarkovRank, vocab));
-        t.Add(Normal("conf_proj.weight", 0.03f, hidden + MarkovRank, 1));
+        t.Add(Brain("markov_w1.weight", 0.05f, markovRank, vocab));
+        t.Add(Brain("markov_w2.weight", 0.05f, markovRank, vocab));
+        t.Add(Normal("conf_proj.weight", 0.03f, hidden + markovRank, 1));
         return t;
     }
 }

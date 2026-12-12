@@ -369,8 +369,8 @@ namespace TensorSharp.Server.Host.Hosting
                     "DFlash2 drafters for Muse-Glimmer and Qwen 3.8 27B, Qwen 3.8 Flash Next's (qwen4exp) shared " +
                     "MTP head, Gemma 4's per-token assistant head, or a DSpark drafter for DeepSeek V4.1 " +
                     "(every backend): deepseek41-dspark, or the dflash file published beside " +
-                    "unsloth's V4.1-Flash-1017 GGUFs, which must match the target's deepseek41.dspark.* " +
-                    "metadata. Only the dflash Q8_0 drafter has been measured, on ggml_cuda (about 80% acceptance, " +
+                    "unsloth's V4.1-Flash-1017 GGUFs (beside any V4.1 target), which must match the target's deepseek41.dspark.* " +
+                    "metadata where the target has it. Only the dflash Q8_0 drafter has been measured, on ggml_cuda (about 80% acceptance, " +
                     "1.5x decode on a code prompt); deepseek41-dspark is validated on synthetic fixtures only. " +
                     "The file's own general.architecture decides how it loads (a block drafter is fused before " +
                     "the layer split, a per-token head attaches after) - never its file name, and never a " +
