@@ -146,8 +146,10 @@ The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse
   time to first token. A BF16 projector is held as F16 on `ggml_cuda` and MLX. Direct CUDA's page-locked upload ring
   could overwrite bytes still in flight when a slot wrapped past an older lap's pending tail; it now waits for every
   slot it overlaps. The fused per-block vision exports (`TSGgml_FusedVisionAttentionF32`, `TSGgml_FusedVisionMLPF32`,
-  `TSGgml_Qwen35VisionEncoderMerged(Batch)F32`) are removed. `TS_QWEN_VISION_MERGED`, `TS_QWEN_VISION_ROPE`,
-  `TS_QWEN_VISION_F16` and `TS_QWEN35_VENC_TRACE` now stop the server or CLI at startup.
+  `TSGgml_Qwen35VisionEncoderMerged(Batch)F32`, `TSGgml_Qwen35VisionEncoderF32`) are removed; MiniMax M3's tower keeps
+  its one-graph encoder (`TSGgml_Qwen21VisionEncoderF32`). `TS_QWEN_VISION_MERGED`, `TS_QWEN_VISION_ROPE`,
+  `TS_QWEN_VISION_F16`, `TS_QWEN_VISION_ATTN`, `TS_QWEN_VISION_F32` and `TS_QWEN35_VENC_TRACE` now stop the server or CLI
+  at startup.
 - **GPT OSS runs on the shared decoder runtime, and its legacy model is removed.** `GptOssRuntimeModel` serves `gptoss`
   and `gpt-oss` on every backend with whole-forward graphs, continuous batching (each request's own K/V, with a 768-cell
   ring for each sliding-window layer), the prefix cache through the runtime's holder adapter (no K/V block snapshots),

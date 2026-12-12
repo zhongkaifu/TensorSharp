@@ -1229,25 +1229,6 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_Qwen35VisionEncoderF32(
-            GgmlTensorView2D hidden,
-            int blockCount, float eps, float attnScale,
-            int numPatches, int numHeads, int headDim, int halfDim,
-            IntPtr cosTable, IntPtr sinTable,
-            IntPtr[] ln1W, IntPtr[] ln1B,
-            IntPtr[] qkvW, IntPtr[] qkvB,
-            IntPtr[] outW, IntPtr[] outB,
-            IntPtr[] ln2W, IntPtr[] ln2B,
-            IntPtr[] upW, IntPtr[] upB,
-            IntPtr[] downW, IntPtr[] downB,
-            int lnDim,
-            int qkvNe0, int qkvNe1, long qkvBytes, int qkvBDim,
-            int outNe0, int outNe1, long outBytes, int outBDim,
-            int upNe0, int upNe1, long upBytes, int upBDim,
-            int downNe0, int downNe1, long downBytes, int downBDim);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_Qwen21VisionEncoderF32(
             GgmlTensorView2D hidden,
             int blockCount, float eps, float attnScale,
@@ -3032,10 +3013,9 @@ internal enum GgmlIndexReductionOp
                 halfDim), "fused_outproj_ffn");
         }
 
-        /// <summary>Whole Qwen3.5/3.6-VL vision encoder (all blocks, one graph).
-        /// Returns false on native failure so the caller can fall back to the
-        /// per-block path.</summary>
-        public static bool Qwen35VisionEncoder(
+        /// <summary>MiniMax M3's Qwen-style ViT, every block as one graph (LayerNorm with bias, cos/sin-table RoPE,
+        /// exact GELU MLP, F32 weights). Returns false on native failure so the caller can fall back to the per-op path.</summary>
+        public static bool QwenStyleVisionEncoder(
             GgmlTensorView2D hidden,
             int blockCount, float eps, float attnScale,
             int numPatches, int numHeads, int headDim, int halfDim,
@@ -3051,31 +3031,7 @@ internal enum GgmlIndexReductionOp
             int outNe0, int outNe1, long outBytes, int outBDim,
             int upNe0, int upNe1, long upBytes, int upBDim,
             int downNe0, int downNe1, long downBytes, int downBDim)
-            => Qwen35VisionEncoder(hidden, blockCount, eps, attnScale, numPatches, numHeads, headDim, halfDim,
-                cosTable, sinTable, ln1W, ln1B, qkvW, qkvB, outW, outB,
-                ln2W, ln2B, upW, upB, downW, downB, lnDim,
-                qkvNe0, qkvNe1, qkvBytes, qkvBDim, outNe0, outNe1, outBytes, outBDim,
-                upNe0, upNe1, upBytes, upBDim, downNe0, downNe1, downBytes, downBDim,
-                geluErf: false);
-
-        public static bool Qwen35VisionEncoder(
-            GgmlTensorView2D hidden,
-            int blockCount, float eps, float attnScale,
-            int numPatches, int numHeads, int headDim, int halfDim,
-            IntPtr cosTable, IntPtr sinTable,
-            IntPtr[] ln1W, IntPtr[] ln1B,
-            IntPtr[] qkvW, IntPtr[] qkvB,
-            IntPtr[] outW, IntPtr[] outB,
-            IntPtr[] ln2W, IntPtr[] ln2B,
-            IntPtr[] upW, IntPtr[] upB,
-            IntPtr[] downW, IntPtr[] downB,
-            int lnDim,
-            int qkvNe0, int qkvNe1, long qkvBytes, int qkvBDim,
-            int outNe0, int outNe1, long outBytes, int outBDim,
-            int upNe0, int upNe1, long upBytes, int upBDim,
-            int downNe0, int downNe1, long downBytes, int downBDim, bool geluErf)
-        {
-            int rc = geluErf ? TSGgml_Qwen21VisionEncoderF32(hidden,
+            => TSGgml_Qwen21VisionEncoderF32(hidden,
                 blockCount, eps, attnScale,
                 numPatches, numHeads, headDim, halfDim,
                 cosTable, sinTable,
@@ -3084,19 +3040,7 @@ internal enum GgmlIndexReductionOp
                 qkvNe0, qkvNe1, qkvBytes, qkvBDim,
                 outNe0, outNe1, outBytes, outBDim,
                 upNe0, upNe1, upBytes, upBDim,
-                downNe0, downNe1, downBytes, downBDim) :
-                TSGgml_Qwen35VisionEncoderF32(hidden,
-                blockCount, eps, attnScale,
-                numPatches, numHeads, headDim, halfDim,
-                cosTable, sinTable,
-                ln1W, ln1B, qkvW, qkvB, outW, outB, ln2W, ln2B, upW, upB, downW, downB,
-                lnDim,
-                qkvNe0, qkvNe1, qkvBytes, qkvBDim,
-                outNe0, outNe1, outBytes, outBDim,
-                upNe0, upNe1, upBytes, upBDim,
-                downNe0, downNe1, downBytes, downBDim);
-            return rc != 0;
-        }
+                downNe0, downNe1, downBytes, downBDim) != 0;
 
         public static bool GlmVisionEncoder(
             GgmlTensorView2D hidden,

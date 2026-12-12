@@ -161,15 +161,8 @@ switch (type)
         geom = $"{resW}x{resH}, patch={enc.PatchSize}, merge={enc.SpatialMergeSize}, executor={enc.Graph.Executor.GetType().Name}";
         encodeOnce = () => enc.Encode(pixels, resH, resW);
         // TS_VBENCH_PAIRS=N: N video pairs through EncodeVideoPairs (pair k: the image rolled right by 32k and 32k + 16
-        // columns), returned as one [N * tokens, width] tensor. TS_VBENCH_PAIR_PATCHES sets the patches stacked a program
-        // (QwenVLVisionTower.VideoBatchPatches; below two pairs' worth encodes them one at a time).
-        int pairPatches = EnvInt("TS_VBENCH_PAIR_PATCHES", -1);
-        if (pairPatches >= 0) enc.VideoBatchPatches = pairPatches;
-        // TS_VBENCH_PLANS=N keeps N compiled programs for replay (the tower compiles each image's program by default).
-        int plans = EnvInt("TS_VBENCH_PLANS", -1);
-        if (plans >= 0) enc.Graph.MaxCachedPlans = plans;
-        // TS_VBENCH_ROWNORM=0 runs the layer norms as their ops (the tower serves them as RowNorm regions by default).
-        if (Env("TS_VBENCH_ROWNORM", "1") == "0") enc.Graph.RowNormRegions = false;
+        // columns), returned as one [N * tokens, width] tensor; TS_QWEN_VISION_BATCH_PATCHES sets the patches stacked a
+        // program, as it does for the server.
         int pairs = EnvInt("TS_VBENCH_PAIRS", 0);
         if (pairs > 0)
         {

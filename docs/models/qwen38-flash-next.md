@@ -194,8 +194,9 @@ Experimental `TS_QWEN_VISION_F32=1` selected TensorSharp-owned streaming F32
 CUDA attention for 72-wide heads: the same encoder measured 2,635.7 ms, an
 11.6% improvement, with 36.5 MB of attention scratch. Its full-embedding
 comparison failed the conservative minimum-row cosine gate (0.999856 versus
-0.9999 required; aggregate relative L2 0.002069), so it remains opt-in without
-end-to-end model-quality qualification. Validation used a single RTX 3080
+0.9999 required; aggregate relative L2 0.002069), so it stayed opt-in without
+end-to-end model-quality qualification; the switch went with the legacy encoder in
+2026-12 (the graph tower's choices are in [Qwen 3.5, § 4.5](qwen35.md#45-vision-encoder-qwenvlvisiontower)). Validation used a single RTX 3080
 Laptop GPU (16 GB, WDDM, CUDA 12.6) and unchanged upstream ggml
 `353b63b439f27ab2cc19dac97ab1681ba6d2d084`: 168 native numerical cases and ten
 broader CPU regression targets passed, with no failures or skips. The numeric

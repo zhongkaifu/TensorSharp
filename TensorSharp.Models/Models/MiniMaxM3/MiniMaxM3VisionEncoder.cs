@@ -29,9 +29,9 @@
 // re-permutes the mmproj rows once at load to [Ta Ha Wa p0 | Tb Hb Wb p1], which
 // makes the whole rotation ONE half-split rotation over a [patch, 40] cos/sin table
 // (t and pass entries are cos 1, sin 0 for a still image). That is the layout the
-// shared Qwen-VL whole-encoder graph (TSGgml_Qwen21VisionEncoderF32: LayerNorm with
+// Qwen-style whole-encoder graph (GgmlBasicOps.QwenStyleVisionEncoder: LayerNorm with
 // bias, fused qkv + bias, erf GELU MLP) consumes, so the 32 blocks run as one
-// device-resident GGML graph with no MiniMax-specific native code.
+// device-resident GGML graph.
 //
 // Load-time folds, all exact: the two Conv3d temporal slices are summed into one
 // [588 -> 1280] kernel and q/k/v are fused into one [1280 -> 3840] projection (rows
@@ -463,10 +463,9 @@ namespace TensorSharp.Models
 
             try
             {
-                bool ok = GgmlBasicOps.Qwen35VisionEncoder(hidden, _eps, 1f / MathF.Sqrt(_headDim),
+                bool ok = GgmlBasicOps.QwenStyleVisionEncoder(hidden, _eps, 1f / MathF.Sqrt(_headDim),
                     n, _numHeads, _headDim, _headDim / 2, cos, sin,
-                    ln1W, ln1B, qkvW, qkvB, outW, outB, ln2W, ln2B, upW, upB, downW, downB,
-                    geluErf: true);
+                    ln1W, ln1B, qkvW, qkvB, outW, outB, ln2W, ln2B, upW, upB, downW, downB);
                 if (!ok)
                     DeclineWholeEncoder(GgmlBasicOps.LastNativeError("graph build or compute failed"));
                 return ok;

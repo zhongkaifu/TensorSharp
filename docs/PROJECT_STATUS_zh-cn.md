@@ -120,9 +120,10 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
   与旧视觉塔相当。温度 0 下的服务端回答在 0.8B、9B、Qwen3-VL-8B 与 35B-A3B 模型（图像与视频）上、两个 CUDA 后端以及
   Metal 和 MLX 上都没有变化，首 token 时间更短。BF16 投影器在 `ggml_cuda` 与 MLX 上以 F16 保存。直接 CUDA 的页锁定上传环
   在槽位绕回、越过上一圈仍未完成的尾部时可能覆盖仍在传输的字节；现在它会等待所有与之重叠的槽位。逐 block 融合视觉导出
-  （`TSGgml_FusedVisionAttentionF32`、`TSGgml_FusedVisionMLPF32`、`TSGgml_Qwen35VisionEncoderMerged(Batch)F32`）已移除。
-  设置 `TS_QWEN_VISION_MERGED`、`TS_QWEN_VISION_ROPE`、`TS_QWEN_VISION_F16` 与 `TS_QWEN35_VENC_TRACE` 现在会让服务器或 CLI
-  在启动时停止。
+  （`TSGgml_FusedVisionAttentionF32`、`TSGgml_FusedVisionMLPF32`、`TSGgml_Qwen35VisionEncoderMerged(Batch)F32`、
+  `TSGgml_Qwen35VisionEncoderF32`）已移除；MiniMax M3 视觉塔保留其单图编码器（`TSGgml_Qwen21VisionEncoderF32`）。设置
+  `TS_QWEN_VISION_MERGED`、`TS_QWEN_VISION_ROPE`、`TS_QWEN_VISION_F16`、`TS_QWEN_VISION_ATTN`、`TS_QWEN_VISION_F32` 与
+  `TS_QWEN35_VENC_TRACE` 现在会让服务器或 CLI 在启动时停止。
 - **GPT OSS 运行在共享解码运行时上，旧模型已移除。** `GptOssRuntimeModel` 在所有后端上以整前向计算图服务 `gptoss` 与
   `gpt-oss`，支持连续批处理（每个请求有自己的 K/V，每个滑动窗口层一个 768 单元的环）、经运行时 holder 适配器的前缀缓存
   （不提供 K/V 块快照）、`cuda`、`ggml_cuda` 与 `ggml_vulkan` 上保留批处理的 `--tp N` 与 `--layer-split N`（两者的混合是

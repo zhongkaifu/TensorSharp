@@ -89,11 +89,10 @@ public sealed unsafe class QwenImageCpuKernelTests
                 fixed (float* pc = c1) CpuPackedGemm.Gemm(packedA, new StridedPanelSource(pb, n, 1, n), n, pc, n, biasM: pbm);
                 AssertClose(expected, c1, 1e-5, 1e-5, $"{isa} {m}x{n}x{k} row-major B");
 
-                // B column-major (B^T given), prepacked once.
-                var packedB = CpuPackedGemm.PackB(pbt, k, n, 1, k, isa);
+                // B column-major (B^T given).
                 var c2 = new float[m * n];
-                fixed (float* pc = c2) CpuPackedGemm.Gemm(packedA, new PrepackedPanelSource(packedB), n, pc, n, biasM: pbm);
-                AssertClose(expected, c2, 1e-5, 1e-5, $"{isa} {m}x{n}x{k} prepacked B");
+                fixed (float* pc = c2) CpuPackedGemm.Gemm(packedA, new StridedPanelSource(pbt, 1, k, n), n, pc, n, biasM: pbm);
+                AssertClose(expected, c2, 1e-5, 1e-5, $"{isa} {m}x{n}x{k} column-major B");
 
                 // A given transposed (column access), per-column bias, then accumulate twice.
                 var at = new float[k * m];

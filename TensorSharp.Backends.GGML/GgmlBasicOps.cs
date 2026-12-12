@@ -1092,24 +1092,15 @@ namespace TensorSharp.GGML
             }
         }
 
-        public static unsafe bool Qwen35VisionEncoder(
+        /// <summary>MiniMax M3's Qwen-style ViT, every block as one GGML graph (<see cref="GgmlNative.QwenStyleVisionEncoder"/>):
+        /// LayerNorm with bias, cos/sin-table RoPE, exact GELU MLP, F32 weights. False where the graph could not run.</summary>
+        public static unsafe bool QwenStyleVisionEncoder(
             Tensor hidden, float eps, float attnScale,
             int numPatches, int numHeads, int headDim, int halfDim,
             float[] cosTable, float[] sinTable,
             Tensor[] ln1W, Tensor[] ln1B, Tensor[] qkvW, Tensor[] qkvB,
             Tensor[] outW, Tensor[] outB, Tensor[] ln2W, Tensor[] ln2B,
             Tensor[] upW, Tensor[] upB, Tensor[] downW, Tensor[] downB)
-            => Qwen35VisionEncoder(hidden, eps, attnScale, numPatches, numHeads, headDim, halfDim,
-                cosTable, sinTable, ln1W, ln1B, qkvW, qkvB, outW, outB,
-                ln2W, ln2B, upW, upB, downW, downB, geluErf: false);
-
-        public static unsafe bool Qwen35VisionEncoder(
-            Tensor hidden, float eps, float attnScale,
-            int numPatches, int numHeads, int headDim, int halfDim,
-            float[] cosTable, float[] sinTable,
-            Tensor[] ln1W, Tensor[] ln1B, Tensor[] qkvW, Tensor[] qkvB,
-            Tensor[] outW, Tensor[] outB, Tensor[] ln2W, Tensor[] ln2B,
-            Tensor[] upW, Tensor[] upB, Tensor[] downW, Tensor[] downB, bool geluErf)
         {
             if (!HasNativeBufferStorage(hidden))
                 return false;
@@ -1148,7 +1139,7 @@ namespace TensorSharp.GGML
 
             fixed (float* cosPtr = cosTable, sinPtr = sinTable)
             {
-                return GgmlNative.Qwen35VisionEncoder(hiddenView,
+                return GgmlNative.QwenStyleVisionEncoder(hiddenView,
                     blockCount, eps, attnScale, numPatches, numHeads, headDim, halfDim,
                     (IntPtr)cosPtr, (IntPtr)sinPtr,
                     Ptrs(ln1W), Ptrs(ln1B), Ptrs(qkvW), Ptrs(qkvB),
@@ -1158,7 +1149,7 @@ namespace TensorSharp.GGML
                     qkvNe0, qkvNe1, qkvBytes, qkvBDim,
                     outNe0, outNe1, outBytes, outBDim,
                     upNe0, upNe1, upBytes, upBDim,
-                    downNe0, downNe1, downBytes, downBDim, geluErf);
+                    downNe0, downNe1, downBytes, downBDim);
             }
         }
 

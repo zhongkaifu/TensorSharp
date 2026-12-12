@@ -405,6 +405,8 @@ namespace TensorSharp.Runtime
             ("TS_QWEN_VISION_F16",
                 "the Qwen-VL vision tower picks its products' precision per backend (F16 operands with F32 accumulation on "
                 + "CUDA, F32 weights on the CPU backends); the switch was removed."),
+            ("TS_QWEN_VISION_ATTN", QwenVisionTowerGraphSwitchRemoved),
+            ("TS_QWEN_VISION_F32", QwenVisionTowerGraphSwitchRemoved),
             ("TS_QWEN35_VENC_TRACE",
                 "the legacy Qwen vision encoder that printed the trace was removed; TS_QWEN_VISION_DUMP writes the tower's "
                 + "projected rows and TS_GGML_NODE_PROFILE profiles its GGML programs."),
