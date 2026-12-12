@@ -97,11 +97,24 @@ internal static class DeepSeekGoldens
 
     internal static readonly string[] DrafterLayouts = { V41Drafter, DflashDrafter, DflashDrafterF32 };
 
+    /// <summary>The dflash drafter recording its own noise token (<c>tokenizer.ggml.mask_token_id</c>, as Unsloth's 1017 export
+    /// does): it loads beside the plain <c>v41</c> target, which records no drafter (as V4.1 GGUFs from other publishers).
+    /// Loader checks only, not frozen.</summary>
+    internal const string DflashDrafterOwnNoise = "dflash-own-noise";
+
+    /// <summary>A dflash drafter whose own noise token, or Markov rank, disagrees with the <c>v41-dflash</c> target's record:
+    /// refused. Loader checks only.</summary>
+    internal const string DflashDrafterOtherNoise = "dflash-other-noise", DflashDrafterOtherRank = "dflash-other-rank";
+
     internal static string WriteDrafter(string dir, string layout = V41Drafter) => layout switch
     {
         V41Drafter => Dsv41DsparkFixture.Write(dir),
         DflashDrafter => Dsv41DflashFixture.Write(dir),
         DflashDrafterF32 => Dsv41DflashFixture.Write(dir, quantized: false),
+        DflashDrafterOwnNoise => Dsv41DflashFixture.Write(dir, ownNoiseToken: Dsv41DflashFixture.NoiseToken),
+        DflashDrafterOtherNoise => Dsv41DflashFixture.Write(dir, ownNoiseToken: Dsv41DflashFixture.NoiseToken + 1),
+        DflashDrafterOtherRank => Dsv41DflashFixture.Write(dir, ownNoiseToken: Dsv41DflashFixture.NoiseToken,
+            markovRank: Dsv41DflashFixture.MarkovRank / 2),
         RefusedV4Layout => Dsv41DsparkFixture.Write(dir, RefusedV4Layout),
         _ => throw new ArgumentOutOfRangeException(nameof(layout)),
     };

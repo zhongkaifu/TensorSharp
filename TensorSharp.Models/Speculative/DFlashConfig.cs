@@ -305,8 +305,8 @@ namespace TensorSharp.Models
         /// layouts it serves and how their target layers are named (<see cref="FromFamilyDrafter"/>).</summary>
         public sealed record FamilyShape
         {
-            /// <summary>The trunk's architecture (<c>deepseek41</c>); its <c>{arch}.dspark.*</c> keys describe a <c>dflash</c>
-            /// export's noise token and Markov rank.</summary>
+            /// <summary>The trunk's architecture (<c>deepseek41</c>); its <c>{arch}.dspark.*</c> keys, where a target has them,
+            /// record a <c>dflash</c> export's noise token and Markov rank (the drafter's own say them otherwise).</summary>
             public required string TargetArchitecture { get; init; }
             /// <summary>The drafter architectures the family serves.</summary>
             public required string[] Layouts { get; init; }
@@ -337,8 +337,10 @@ namespace TensorSharp.Models
         /// <summary>
         /// A family-block drafter's configuration (DeepSeek V4.1 DSpark, the legacy dsv4_scan_dspark's rules): the layout from its
         /// architecture; block size, stage count, Markov rank, noise token, target layers and experts from its <c>dspark.*</c>
-        /// keys (a <c>dflash</c> export's geometry under <c>dflash.*</c> with its noise token and Markov rank from the target's
-        /// <c>{arch}.dspark.*</c>, which must agree with it). The target layers name the stream entering the layer after its
+        /// keys (a <c>dflash</c> export's geometry under <c>dflash.*</c>, its noise token and Markov rank from the target's
+        /// <c>{arch}.dspark.*</c> where the target records its drafter, else from the drafter's own
+        /// <c>tokenizer.ggml.mask_token_id</c> and <c>markov_w1</c> rows, as llama.cpp reads them; a target's record must agree
+        /// with the drafter). The target layers name the stream entering the layer after its
         /// prologue (V4.1's attention input after Engram), which the runtime captures there. Refuses a layout the family does
         /// not serve, a geometry other than the trunk's, a drafter that does not record its experts, and a bonus-anchor or
         /// multi-pass export, naming why.
@@ -377,11 +379,25 @@ namespace TensorSharp.Models
                 targets = A("dflash.target_layers");
                 cfg.ExpertCount = U(new[] { "dflash.expert_count" }, 0);
                 cfg.ExpertsUsed = U(new[] { "dflash.expert_used_count" }, 0);
-                cfg.MaskTokenId = TargetU("noise_token_id");
-                cfg.MarkovRank = TargetU("markov_rank");
+                // The noise token and Markov rank: the target's record of its drafter where it has one (unsloth's 1017 GGUFs),
+                // else the drafter's own, as llama.cpp reads every dflash export (tokenizer.ggml.mask_token_id, markov_w1's
+                // rows): a target from another publisher records no drafter. Where both say, they must agree.
+                const string maskKey = "tokenizer.ggml.mask_token_id";
+                int ownNoise = draft.Metadata.ContainsKey(maskKey) ? (int)draft.GetUint32(maskKey) : -1;
+                int ownRank = FamilyHeadTensor(draft, cfg.NumLayers, "markov_w1.weight") is { } w1 ? (int)draft.Tensors[w1].Shape[0] : 0;
+                int recordedNoise = TargetU("noise_token_id"), recordedRank = TargetU("markov_rank");
+                if (recordedNoise >= 0 && ownNoise >= 0 && recordedNoise != ownNoise)
+                    throw new NotSupportedException($"The dflash drafter's noise token {ownNoise} ({maskKey}) does not match the target's " +
+                        $"{tp}noise_token_id {recordedNoise}.");
+                if (recordedRank > 0 && ownRank > 0 && recordedRank != ownRank)
+                    throw new NotSupportedException($"The dflash drafter's Markov rank {ownRank} (markov_w1) does not match the target's " +
+                        $"{tp}markov_rank {recordedRank}.");
+                cfg.MaskTokenId = recordedNoise >= 0 ? recordedNoise : ownNoise;
+                cfg.MarkovRank = recordedRank > 0 ? recordedRank : ownRank;
                 if (cfg.MaskTokenId < 0 || cfg.MarkovRank <= 0)
                     throw new NotSupportedException($"A dflash DSpark export takes its noise token and Markov rank from the target's {tp}* " +
-                        "metadata, which this target does not record.");
+                        $"metadata or from its own {maskKey} and markov_w1; this pair records no " +
+                        $"{(cfg.MaskTokenId < 0 ? "noise token" : "Markov rank")}.");
                 if (draft.Metadata.TryGetValue("dflash.sample_from_anchor", out object anchor) && anchor is false)
                     throw new NotSupportedException("dflash.sample_from_anchor=false (bonus-anchor drafters) is not implemented for a family-block drafter.");
                 if (draft.Metadata.TryGetValue("dflash.hyper_connection.single_pass", out object single) && single is false)

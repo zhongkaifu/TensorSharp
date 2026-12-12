@@ -143,9 +143,13 @@ layout differs from the one above in four ways, handled by the loader:
 - `blk.N.engram_gate.weight` stores Engram's `q_weight * k_weight` product, the
   only form in which the reference uses the two.
 - The DSpark drafter `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` is a `dflash`
-  file. Its noise token, Markov rank, block size, expert counts and target
-  layers come from the target's `deepseek41.dspark.*` metadata, and a drafter
-  that disagrees with them is refused.
+  file. Its geometry comes from its own `dflash.*` keys; its noise token and
+  Markov rank come from the target's `deepseek41.dspark.*` metadata when the
+  target has it (unsloth's 1017 shards), otherwise from the drafter's own
+  `tokenizer.ggml.mask_token_id` and `markov_w1` rows, as llama.cpp reads them.
+  So it also loads beside V4.1 targets that record no drafter, such as the
+  `EngramQ5-Q2_K` shards. A drafter that disagrees with the target's
+  `deepseek41.dspark.*` record is refused.
 - The vision tower ships as llama.cpp's `mmproj-BF16.gguf` / `mmproj-F16.gguf`
   (`clip`, projector `deepseek41v`), which `--mmproj` loads directly; the image
   tokens' routing biases come from the text shards (`blk.N.exp_probs_b_vl.bias`).

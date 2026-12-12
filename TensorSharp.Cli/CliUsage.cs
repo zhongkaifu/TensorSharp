@@ -526,7 +526,7 @@ namespace TensorSharp.Cli
                     "per-token assistant head (gemma4-assistant), or Qwen 3.8 Flash Next's shared MTP head " +
                     "(ggml_* backends only). DeepSeek V4.1 loads a DSpark drafter on every backend, " +
                     "either as deepseek41-dspark or as the dflash file published beside unsloth's " +
-                    "V4.1-Flash-1017 GGUFs (it must match the target's deepseek41.dspark.* metadata). Only the " +
+                    "V4.1-Flash-1017 GGUFs (beside any V4.1 target; it must match the target's deepseek41.dspark.* metadata where the target has it). Only the " +
                     "dflash Q8_0 drafter has been measured, on ggml_cuda: about 80% acceptance and 1.5x decode on a " +
                     "code prompt; deepseek41-dspark is validated on synthetic fixtures only. " +
                     "The file's own general.architecture decides " +

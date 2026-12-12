@@ -262,7 +262,7 @@ the MoE of G7) instead of the dense DFlash layer, configured by the drafter GGUF
 | features | `hc_mean` of the target layers' outputs | `hc_mean` of the target layers' attention inputs | same as V4.1 |
 | `fc` | `main_proj` + `main_norm` | same | `fc` -> `main_proj`, `enc.output_norm` -> `main_norm` |
 | head | `hc_head` mixer, `norm`, trunk LM head | delayed-gate collapse, `norm`, trunk head | same, `output_norm` -> `norm` |
-| Markov / confidence | `markov_w1/w2`, `confidence_head` | same | noise token / Markov rank in the target's `deepseek41.dspark.*` |
+| Markov / confidence | `markov_w1/w2`, `confidence_head` | same | noise token / Markov rank from the target's `deepseek41.dspark.*`, else the drafter's `tokenizer.ggml.mask_token_id` / `markov_w1` rows |
 
 The ring update (`main_proj` over the captured features, per-stage `wkv` + norm + RoPE + V4.1 FP8 round, `SetRows`) is the
 shared "catch-up" program; `EmitCaptureRow` gives `hc_mean`. The Markov head and confidences are the shared DSpark head's
