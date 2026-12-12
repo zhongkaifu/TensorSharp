@@ -189,8 +189,8 @@ namespace TensorSharp.Runtime
             ("TS_QWEN_TE_TRACE_LAYER", Qwen21CompanionDiagnosticRemoved),
             ("TS_QWEN_TE_PROFILE", Qwen21CompanionDiagnosticRemoved),
             ("TS_QWEN21_VISION_FUSED",
-                "Qwen-Image-2.1's vision encoder runs its fused path on ggml_cuda and the per-block one elsewhere; the switch "
-                + "between them was removed."),
+                "Qwen-Image-2.1's vision encoder is the Qwen-VL vision tower's graph program on every backend; the switch "
+                + "between the legacy fused and per-block paths was removed."),
             ("TS_H3_IMAGE_VAE_BATCH",
                 "MiniMax-H3-Image's VAE decoder sizes its own programs (a row of tiles, at most 64); the native decoder whose "
                 + "tiles a call it capped was removed with the legacy model."),
@@ -400,6 +400,14 @@ namespace TensorSharp.Runtime
             ("TS_QWEN35_TP_FUSED_PREFILL", DefaultPathSwitchRemoved),
             ("TS_QWEN35_VENC_FUSED", DefaultPathSwitchRemoved),
             ("TS_QWEN35_VENC_FUSED_ATTN", DefaultPathSwitchRemoved),
+            ("TS_QWEN_VISION_MERGED", QwenVisionTowerGraphSwitchRemoved),
+            ("TS_QWEN_VISION_ROPE", QwenVisionTowerGraphSwitchRemoved),
+            ("TS_QWEN_VISION_F16",
+                "the Qwen-VL vision tower picks its products' precision per backend (F16 operands with F32 accumulation on "
+                + "CUDA, F32 weights on the CPU backends); the switch was removed."),
+            ("TS_QWEN35_VENC_TRACE",
+                "the legacy Qwen vision encoder that printed the trace was removed; TS_QWEN_VISION_DUMP writes the tower's "
+                + "projected rows and TS_GGML_NODE_PROFILE profiles its GGML programs."),
             ("QWEN35_DISABLE_FUSED_FFN", DefaultPathSwitchRemoved),
             ("TS_GEMMA4_MOE_MODEL_DECODE", DefaultPathSwitchRemoved),
             ("TS_GEMMA4_FLASH_GLOBAL", DefaultPathSwitchRemoved),
@@ -893,6 +901,11 @@ namespace TensorSharp.Runtime
         private const string FusedGraphSwitchRemoved =
             "the GGML backends always build, keep and replay their whole-model graphs where the backend supports it; "
             + "the switch was removed.";
+
+        private const string QwenVisionTowerGraphSwitchRemoved =
+            "the Qwen-VL vision tower (Qwen 3.5 / 3.6 / 3.8, Qwen3-VL, the Qwen-Image-2.1 conditioner) runs as one graph "
+            + "program, its merger and vision rope inside, on every backend; the switch between the legacy encoder's "
+            + "graphs was removed.";
 
         private const string DefaultPathSwitchRemoved =
             "the path it switched off always runs where the backend supports it (its fallback still serves the "

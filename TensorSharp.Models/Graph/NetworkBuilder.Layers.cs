@@ -182,6 +182,9 @@ namespace TensorSharp.Models.Graph
         /// <summary>The exact GELU, 0.5 x (1 + erf(x / sqrt 2)) (torch's nn.GELU(), ggml_gelu_erf).</summary>
         public NetValue GeluErf(NetValue x) => Unary(GraphOp.GeluErf, x);
 
+        /// <summary>GELU in its tanh form, 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))) (gelu_pytorch_tanh, ggml_gelu).</summary>
+        public NetValue Gelu(NetValue x) => Unary(GraphOp.Gelu, x);
+
         /// <summary>silu(gate) * up.</summary>
         public NetValue SwiGlu(NetValue gate, NetValue up)
         {
@@ -207,12 +210,25 @@ namespace TensorSharp.Models.Graph
         /// <summary>rms_norm(x) * weight <paramref name="weight"/> (by name).</summary>
         public NetValue RmsNorm(NetValue x, string weight, float eps) => RmsNorm(x, eps, Vector(weight, x.Ne0));
 
-        /// <summary>Layer norm over each row: (x - mean) / sqrt(var + eps) * weight + bias (weight and bias optional).</summary>
+        /// <summary>Layer norm over each row: (x - mean) / sqrt(var + eps) * weight + bias (weight and bias optional). Where
+        /// <see cref="NetworkGraph.RowNormRegions"/> is set the ops are a <see cref="GraphFusion.RowNorm"/> region, which the
+        /// tensor executors serve with their norm kernel in one pass (GGML runs the ops).</summary>
         public NetValue LayerNorm(NetValue x, float eps, NetValue weight = default, NetValue bias = default)
         {
-            NetValue n = Emit(GraphOp.Norm, Packed(x), x.Ne0, x.Ne1, x.Ne2, x.Ne3, default, stackalloc[] { eps });
+            if (bias.Valid && !weight.Valid) throw new ArgumentException("a layer norm's bias comes with its weight", nameof(bias));
+            x = Packed(x);
+            bool region = _graph.RowNormRegions && !x.Strided && (!weight.Valid || weight.Elements == x.Ne0)
+                && (!bias.Valid || bias.Elements == x.Ne0);
+            if (region)
+            {
+                if (bias.Valid) _b.BeginFused(GraphFusion.RowNorm, stackalloc[] { x.Id, weight.Id, bias.Id }, stackalloc long[] { 1, 1, 1 }, stackalloc[] { eps });
+                else if (weight.Valid) _b.BeginFused(GraphFusion.RowNorm, stackalloc[] { x.Id, weight.Id }, stackalloc long[] { 1, 1 }, stackalloc[] { eps });
+                else _b.BeginFused(GraphFusion.RowNorm, stackalloc[] { x.Id }, stackalloc long[] { 1, 0 }, stackalloc[] { eps });
+            }
+            NetValue n = Emit(GraphOp.Norm, x, x.Ne0, x.Ne1, x.Ne2, x.Ne3, default, stackalloc[] { eps });
             if (weight.Valid) n = Mul(n, weight);
             if (bias.Valid) n = Add(n, bias);
+            if (region) _b.EndFused(stackalloc[] { n.Id });
             return n;
         }
 
@@ -254,6 +270,10 @@ namespace TensorSharp.Models.Graph
 
         /// <summary>GGML_PREC_F32 (ggml_prec): an F32 accumulator, or F32 operands where a product may convert them.</summary>
         public const int PrecisionF32Value = (int)PrecisionF32;
+
+        /// <summary>GGML_PREC_F16 (ggml_prec): F16 operands allowed (with <see cref="PrecisionF32Value"/> as the accumulator's: F16
+        /// operands accumulated in F32, which the graph builder runs on ggml_cuda as TensorSharp's tensor-core linear).</summary>
+        public const int PrecisionF16Value = (int)GraphProductPrecision.F16Operands;
 
         /// <summary>A linear layer: weight · x (+ bias), with a product weight's per-tensor scale applied.</summary>
         public NetValue Linear(NetValue x, string weight, string bias = null)
@@ -491,7 +511,7 @@ namespace TensorSharp.Models.Graph
                 vp = Cast(vp, GraphFormat.F16);
             }
             Span<int> srcs = stackalloc[] { qp.Id, kp.Id, vp.Id, mask.Valid ? mask.Id : 0 };
-            int fa = _b.Op(GraphOp.FlashAttnExt, mask.Valid ? srcs : srcs[..3], stackalloc long[] { PrecisionF32 }, stackalloc[] { scale, 0f, 0f });
+            int fa = _b.Op(GraphOp.FlashAttnExt, mask.Valid ? srcs : srcs[..3], stackalloc long[] { _graph.AttentionPrecision }, stackalloc[] { scale, 0f, 0f });
             return Reshape(new NetValue(fa, dv, heads, rows, 1, false, GraphFormat.F32), dv * heads, rows);
         }
 

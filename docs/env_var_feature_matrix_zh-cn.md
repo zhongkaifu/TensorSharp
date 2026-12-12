@@ -264,8 +264,8 @@ Transformer）的开关随之移除。设置其中任何一个，服务端或 CL
   上 37 token 的默认提示用时 0.76-0.88 s，`f32` 选择的 packed F32 GEMM 为 1.8-1.9 s，`ggml_cpu` 约 1.4 s）；
   F32 GEMM 已移除。
 - `TS_QWEN21_TE_PRESCALE`：文本编码器的融合主干直接相乘，不再预先缩放激活；旧的缩放方式已移除。
-- `TS_QWEN21_VISION_FUSED`：Qwen-Image 模式下的视觉编码器在 `ggml_cuda` 上走融合路径，在其他所有后端上走逐块
-  （主机端 erf）路径。
+- `TS_QWEN21_VISION_FUSED`：Qwen-Image 模式下的视觉编码器在每个后端上都是 Qwen-VL 视觉塔的图程序（见
+  [Qwen 3.5 § 4.5](models/qwen35_zh-cn.md#45-视觉编码器qwenvlvisiontower)）。
 - `TS_QWEN21_VAE_TRACE`、`TS_QWEN_VAE_PROFILE`、`TS_QWEN_VAE_POOL_TRACE`、`TS_QWEN_TE_TRACE_DIR`、
   `TS_QWEN_TE_TRACE_LAYER`、`TS_QWEN_TE_PROFILE`：没有替代；运行的 `[diffusion]` 日志行仍报告每个阶段的秒数。
 
@@ -350,11 +350,11 @@ ggml_cuda 延迟注入读取它。批处理投机步在草稿模型以图程序�
 | `TS_SCHED_PREFILL_FCFS` | 连续批处理调度器 | `1` 在没有解码进行时按先到先得把步骤预算分给提示，而不是平均分配 | 关 | 未注册 | 否 |
 | `TS_SCHED_MIXED_PREFILL_TOKENS` / `TS_SCHED_MIXED_PREFILL_FCFS` | 连续批处理调度器 | 同时有解码的步骤里所有预填充序列合计可携带的提示 token 数（`0`：只受每序列分块上限约束）；FCFS 把这份预算留给最早的提示。 | 无 / 关 | 未注册 | 否 |
 | `TS_SCHED_MIXED_STEP` | 已移除 | 原为 `0` 表示不把一步的提示分块并入批量投机验证（`IMixedStepPrefillTarget`；自 Qwen 3.5 / 3.8 直连 CUDA 引擎移除后没有模型实现它）。现在设置它会使主机带着建议停止启动；`TS_SCHED_MIXED_PREFILL_TOKENS` 仍然限制混合步骤的提示 token 数 | — | 未注册 | 否 |
-| `TS_QWEN_VISION_MERGED` | Qwen 3.5 / 3.8 视觉编码器 | `0` 在融合编码器图之后以独立算子运行 post-LN 空间合并器，而不是放在图内（两者结果逐位一致） | 开 | 未注册 | 否 |
-| `TS_QWEN_VISION_F16` | Qwen 3.5 / 3.8 视觉编码器（CUDA） | `1` 让合并编码器使用 F16 线性权重（F32 累加）：常驻权重内存减半，相对 F32 的相对 L2 约 0.002-0.003，未测得加速 | 关 | 未注册 | 否 |
-| `TS_QWEN_VISION_DUMP` | Qwen 3.5 / 3.8 视觉编码器 | 将每张图像的投影嵌入（int32 个数 + float32 值）写入该目录，供 `eng/validation/compare-vision-embeddings.py` 比较 | 未设置 | 未注册 | 否 |
-| `TS_QWEN_VISION_ATTN` | Qwen 3.5 / 3.8 视觉编码器（CUDA sm_80+） | 视觉注意力内核：`mma`（张量核心，F16 操作数，F32 分数/softmax/输出；相对精确 F32 的精度与分解路径相同，编码器耗时约减半）、`ggml`（分解的 TF32 矩阵乘 + softmax）、`f32`（精确 F32 内核，较慢） | `mma` | 未注册 | 否 |
-| `TS_QWEN_VISION_F32` | Qwen 3.5 / 3.8 视觉编码器（CUDA） | `1` 选择精确 F32 注意力内核（等同 `TS_QWEN_VISION_ATTN=f32`） | 关 | 未注册 | 否 |
+| `TS_QWEN_VISION_DUMP` | Qwen-VL 视觉塔（Qwen 3.5 / 3.8、Qwen3-VL） | 将每张图像（每个视频帧对）的投影行（int32 个数 + float32 值）写入该目录，供 `eng/validation/compare-vision-embeddings.py` 比较 | 未设置 | 未注册 | 否 |
+| `TS_QWEN_VISION_WARMUP` | Qwen-VL 视觉塔 | `0` 跳过 GPU 后端加载投影器时的空白帧编码（约 0.4 s；第一张图像或第一段视频随后承担视觉塔一次性的设备初始化） | 开 | 未注册 | 否 |
+| `TS_QWEN_VISION_BATCH_PATCHES` | Qwen-VL 视觉塔（视频） | 每个程序堆叠的视频帧对 patch 数（`0`：每个程序一对） | `8192` | 未注册 | 否 |
+| `TS_QWEN_VISION_ATTN` | MiniMax M3 视觉编码器（`ggml_cuda` sm_80+；原生 Qwen 风格视觉塔） | 视觉注意力内核：`mma`（张量核心，F16 操作数，F32 分数/softmax/输出；相对精确 F32 的精度与分解路径相同，编码器耗时约减半）、`ggml`（分解的 TF32 矩阵乘 + softmax）、`f32`（精确 F32 内核，较慢） | `mma` | 未注册 | 否 |
+| `TS_QWEN_VISION_F32` | MiniMax M3 视觉编码器（`ggml_cuda`） | `1` 选择精确 F32 注意力内核（等同 `TS_QWEN_VISION_ATTN=f32`） | 关 | 未注册 | 否 |
 | `TS_SPEC_ADAPTIVE` | 投机解码（所有草稿器） | `0` 关闭成本调节器，于是起草不再与普通 baseline 做对比、也永远不会被暂停。用于 A/B 测量：调节器每一轮的 baseline 步骤都是普通 decode，它们并不免费 | 开 | 未注册 | 否 |
 | `TS_SPEC_TURNS` | 并发解码、目标模型没有批量验证时的投机解码 | `0` 从不轮流投机，`1` 在目标模型支持时总是轮流。轮流：一个序列在自己的 holder 上做单序列投机步（最多 64 步），其他序列等待，然后由最久未被服务的序列接手，而不是每个序列在批量步中各解一个 token。未设置时：由目标模型决定（`ISpeculativeTarget.SpecTurnsPreferred`；目前没有模型偏好轮流——`ggml_metal` 上的 Qwen 3.8 Flash Next 在其 arena 把注意力半层按槽位批量运行之前偏好轮流：M5 Pro、ISTA `Q2_0`，parallel_2 批量 38.4 tok/s，轮流 37.0-37.9；parallel_4 批量 44.7-44.9，轮流 38.1-39.7） | 关闭（由模型决定） | 未注册 | 否 |
 | `TS_GGML_LOG_DEBUG` | GGML 后端 | `1` 把 ggml 的 DEBUG 日志通道透传出来而不是丢弃。它承载 CUDA 后端的 "CUDA graph warmup complete" / "reset" 这两行，而这是唯一能看出一张图是否真的被 CUDA graph 捕获的途径 | 关 | 未注册 | 否 |

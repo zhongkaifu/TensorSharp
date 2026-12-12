@@ -69,10 +69,42 @@ namespace TensorSharp.Models.Graph
             CpuWorkerPool.SelectWidthForStep(WideTokenProducts ? long.MaxValue : rows);
         }
 
-        protected override void DenseProduct(Tensor result, Tensor rows, Tensor weight)
+        protected override unsafe void DenseProduct(Tensor result, Tensor rows, Tensor weight)
         {
             SetStepWidth(rows.Sizes[0]);
+            // Only in a program of whole-image products: a decoder's step keeps the product every row count takes, so a
+            // request's rows compute what they compute alone whatever the batch beside them.
+            if (WideTokenProducts && TryPackedProduct(result, rows, weight)) return;
             base.DenseProduct(result, rows, weight);
+        }
+
+        /// <summary>Rows from which a dense F32 product runs as <see cref="QwenImage.CpuPackedGemm"/>.</summary>
+        internal const int PackedProductRows = 256;
+
+        [ThreadStatic] private static QwenImage.PackedPanels t_packedRows;
+
+        /// <summary>
+        /// rows [m, k] times an F32 weight [n, k] (transposed) through <see cref="QwenImage.CpuPackedGemm"/> where the rows are
+        /// many in a program of whole-image products (<see cref="TensorGraphExecutor.WideTokenProducts"/>: a vision tower's
+        /// image): the rows packed into MR-row panels, the weight read as NR-column
+        /// panels in place. The generic product took 1,247 ms of a Qwen3.5-0.8B tower's 4096-patch encode on an M5 Pro where
+        /// the packed GEMM the per-op tower used took about 60% of that. False for fewer rows or other layouts.
+        /// </summary>
+        private unsafe bool TryPackedProduct(Tensor result, Tensor rows, Tensor weight)
+        {
+            if (rows.DimensionCount != 2 || weight.DimensionCount != 2 || result.DimensionCount != 2 || rows.Sizes[0] < PackedProductRows
+                || rows.ElementType != DType.Float32 || weight.ElementType != DType.Float32 || result.ElementType != DType.Float32
+                || !rows.IsContiguous() || !weight.IsContiguous() || !result.IsContiguous()
+                || rows.Sizes[1] != weight.Sizes[1] || result.Sizes[0] != rows.Sizes[0] || result.Sizes[1] != weight.Sizes[0]
+                || rows.Sizes[0] > int.MaxValue || rows.Sizes[1] > int.MaxValue || weight.Sizes[0] > int.MaxValue)
+                return false;
+            int m = (int)rows.Sizes[0], k = (int)rows.Sizes[1], n = (int)weight.Sizes[0];
+            QwenImage.CpuGemmIsa isa = QwenImage.CpuPackedGemm.Isa;
+            var a = QwenImage.CpuPackedGemm.PackA(TensorComputePrimitives.GetFloatPointer(rows), m, k, k, 1, isa, reuse: t_packedRows);
+            t_packedRows = a;
+            QwenImage.CpuPackedGemm.Gemm(a, new QwenImage.StridedPanelSource(TensorComputePrimitives.GetFloatPointer(weight), 1, k, n), n,
+                TensorComputePrimitives.GetFloatPointer(result), n);
+            return true;
         }
 
         /// <summary>The base executor's capabilities, and a decode row's recurrence updates the slot's state in place (see
@@ -598,6 +630,10 @@ namespace TensorSharp.Models.Graph
                 && q.ElementType == DType.Float32 && (half || (k.ElementType == DType.Float32 && v.ElementType == DType.Float32))
                 && k.Strides[2] == 1 && k.Strides[1] == d && v.Strides[2] == 1 && v.Strides[1] == d
                 && k.Strides[0] == v.Strides[0] && k.Strides[0] % d == 0 && v.Sizes[1] == keys;
+            // Every key of every row only: no padded tail (trimmed), leading floor or mask values.
+            if (WideTokenProducts && !trimmed && pattern == MaskPattern.None && floor == 0 && !mask.HasTensor && !half
+                && TryFullSelfAttention(q, k, v, scale, out Tensor full))
+                return full;
             // One row over the run of keys [floor, end): the decode kernel (past a floor on ARM64 only).
             bool run = q.Sizes[1] == 1 && (pattern == MaskPattern.None || pattern == MaskPattern.Causal)
                 && (floor == 0 || HostFlashAttention.Supported);
@@ -636,6 +672,39 @@ namespace TensorSharp.Models.Graph
             {
                 packed?.Dispose();
             }
+        }
+
+        /// <summary>Rows from which an unmasked self-attention runs through <see cref="QwenImage.CpuFullAttention"/>.</summary>
+        internal const int FullSelfAttentionRows = 256;
+
+        private readonly QwenImage.CpuAttentionWorkspace _fullAttention = new();
+
+        /// <summary>
+        /// Every row over every row of the same F32 rows with no mask (a vision tower's block, an encoder's layer) through
+        /// <see cref="QwenImage.CpuFullAttention"/>: per head and block of 64 queries two packed GEMMs (the scores kept
+        /// transposed in a slab that stays in cache, a column softmax between them), where the tiled online-softmax path took
+        /// 1,428 ms of a Qwen3.5-0.8B tower's 4096-patch encode (12 blocks) on an M5 Pro. The rows of q, k and v are the
+        /// [tokens, heads, d] rows of one projection each (the head-major views the attention reads); false for any other
+        /// layout, grouped heads or few rows.
+        /// </summary>
+        private unsafe bool TryFullSelfAttention(Tensor q, Tensor k, Tensor v, float scale, out Tensor result)
+        {
+            result = null;
+            long heads = q.Sizes[0], n = q.Sizes[1], d = q.Sizes[2];
+            if (n < FullSelfAttentionRows || k.Sizes[0] != heads || k.Sizes[1] != n || k.Sizes[2] != d || v.Sizes[0] != heads
+                || v.Sizes[1] != n || v.Sizes[2] != d || q.ElementType != DType.Float32 || k.ElementType != DType.Float32
+                || v.ElementType != DType.Float32 || n > int.MaxValue / Math.Max(1, heads * d))
+                return false;
+            static bool TokenMajor(Tensor t, long heads, long d) => t.Strides[0] == d && t.Strides[1] == heads * d && t.Strides[2] == 1;
+            if (!TokenMajor(q, heads, d) || !TokenMajor(k, heads, d) || !TokenMajor(v, heads, d)) return false;
+            var output = new Tensor(Allocator, DType.Float32, n, heads, d);
+            // The packed K / V^T panels are reused call to call; programs on one executor may run on several threads.
+            lock (_fullAttention)
+                QwenImage.CpuFullAttention.Run(TensorComputePrimitives.GetFloatPointer(q), TensorComputePrimitives.GetFloatPointer(k),
+                TensorComputePrimitives.GetFloatPointer(v), TensorComputePrimitives.GetFloatPointer(output), (int)n, (int)heads, (int)d,
+                scale, _fullAttention);
+            result = output;
+            return true;
         }
 
         /// <summary>Rows of an attention node from which <see cref="HostFlashAttention"/> takes over from row-by-row decodes

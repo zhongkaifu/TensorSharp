@@ -92,7 +92,7 @@ public class MultimodalInjectorFamilyBoundaryTests
         HashSet<string> family = FamilyTypeNames();
         Assert.NotEmpty(family);
         Assert.Contains("Gemma4VisionEncoder", family);   // the scan sees the family folders at all
-        Assert.Contains("Qwen35VisionEncoder", family);
+        Assert.Contains("QwenVLVisionTower", family);
         Assert.DoesNotContain("ModelMultimodalInjector", family);
 
         foreach (Type type in GenericSeam)

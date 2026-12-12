@@ -23,16 +23,18 @@ namespace TensorSharp.Models
 
         protected override int[] RotarySections => _ropeSections;
 
-        public Qwen35VisionEncoder VisionEncoder { get; private set; }
+        public QwenVLVisionTower VisionEncoder { get; private set; }
 
         bool IVisionCapableModel.IsVisionEncoderLoaded => VisionEncoder != null;
 
         public void LoadVisionEncoder(string mmProjPath)
         {
             VisionEncoder?.Dispose();
-            VisionEncoder = new Qwen35VisionEncoder(mmProjPath, _allocator);
-            VisionEncoder.SetHostModel(this);
-            VisionEncoder.WarmUp();
+            VisionEncoder = null;
+            var tower = new QwenVLVisionTower(mmProjPath, _allocator, _backend);
+            tower.SetHostModel(this);
+            VisionEncoder = tower;
+            tower.WarmUp();
         }
 
         public void SetVisionEmbeddings(Tensor embeddings, int insertPosition) => QueueMedia(embeddings, insertPosition);

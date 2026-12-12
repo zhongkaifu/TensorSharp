@@ -100,8 +100,6 @@
     <ReferenceNativeSymbol Include="TSGgml_FusedPrefillAttentionF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedRmsNormMatMulQuantF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedRmsNormResidualAddF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_FusedVisionAttentionF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_FusedVisionMLPF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GatedDeltaNetChunkedF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Gemma4AudioAttentionF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Gemma4AudioConformerBlockF32" SymbolType="Function" />
@@ -307,8 +305,6 @@
     <ReferenceNativeSymbol Include="TSGgml_Qwen35GdnDropTpGraphs" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Qwen35GdnLayerTP" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Qwen35VisionEncoderF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Qwen35VisionEncoderMergedBatchF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Qwen35VisionEncoderMergedF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_QwenTeTrunk" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_QwenVaeAttention" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_QwenVaeRun" SymbolType="Function" />

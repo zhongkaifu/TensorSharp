@@ -371,6 +371,10 @@ namespace TensorSharp.Graph
         /// <paramref name="promptChunk"/>: the op says its rows are one sequence's prompt chunk
         /// (<see cref="GraphAttentionRows.PromptChunk"/>), which an executor may attend with arithmetic decode rows do not
         /// share; the default ignores it.</summary>
+        /// <summary>While <see cref="FlashAttention"/> runs: the attention op's accumulation request (GraphAttentionPrecision; 0 where
+        /// it named none). An executor with a kernel of another precision takes it only where the program asked for that.</summary>
+        protected long AttentionPrecisionRequested { get; private set; }
+
         protected virtual Tensor FlashAttention(Tensor q, Tensor k, Tensor v, AttentionMask mask, float scale,
             CacheWindow kWindow, CacheWindow vWindow, bool promptChunk)
         {
@@ -2550,7 +2554,11 @@ namespace TensorSharp.Graph
                     int decision = Cpu.CpuSgemm.DecisionColumns;
                     Cpu.CpuSgemm.DecisionColumns = (int)Math.Min(int.MaxValue, Ip(GraphOpParams.MulMat.Ip.RowShareOf, 0));
                     Tensor y;
-                    try { y = MatMul(a, n.Srcs[1], T(1), run, alone: n.Ip != null && n.Ip.Length > 1 && n.Ip[1] != 0); }
+                    try
+                    {
+                        y = MatMul(a, n.Srcs[1], T(1), run, alone: n.Ip != null && n.Ip.Length > 1 && n.Ip[1] != 0,
+                            halfOperands: Ip(GraphOpParams.MulMat.Ip.SrcPrecision, 0) == GraphProductPrecision.F16Operands);
+                    }
                     finally { Cpu.CpuSgemm.DecisionColumns = decision; }
                     return new Value { Tensor = y, Relaid = !y.IsContiguous() };
                 }
@@ -2711,7 +2719,15 @@ namespace TensorSharp.Graph
                     // srcs[4]: per-head attention sinks (F32 [heads]), one more logit in each query's softmax.
                     if (n.Srcs.Length > 4)
                         return V(FlashAttentionWithSinks(q, k, v, mask, Fp(0, 1f), T(4)));
-                    return V(FlashAttention(q, k, v, mask, Fp(0, 1f), values[n.Srcs[1]].Window, values[n.Srcs[2]].Window, promptChunk));
+                    AttentionPrecisionRequested = Ip(GraphOpParams.FlashAttnExt.Ip.AccPrecision, 0);
+                    try
+                    {
+                        return V(FlashAttention(q, k, v, mask, Fp(0, 1f), values[n.Srcs[1]].Window, values[n.Srcs[2]].Window, promptChunk));
+                    }
+                    finally
+                    {
+                        AttentionPrecisionRequested = 0;
+                    }
                 }
                 case GraphOp.SoftMaxExt:
                 {
@@ -2929,6 +2945,12 @@ namespace TensorSharp.Graph
             Ops.Addmm(result, 0, result, 1f, rows, wt);
         }
 
+        /// <summary><see cref="DenseProduct(Tensor, Tensor, Tensor)"/> where the program allows half operands with F32 accumulation
+        /// (<see cref="GraphProductPrecision.F16Operands"/>): a backend whose GEMM rounds its operands to half without a
+        /// conversion pass overrides it; the default is the exact product.</summary>
+        protected virtual void DenseProduct(Tensor result, Tensor rows, Tensor weight, bool halfOperands)
+            => DenseProduct(result, rows, weight);
+
         /// <summary>Whether the executor queued a write to a node's tensor that it finishes later (<see cref="BeforeRead"/>):
         /// then every op's sources pass through <see cref="BeforeRead"/> first.</summary>
         protected bool PendingWrites { get; set; }
@@ -3055,7 +3077,7 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>ggml_mul_mat(a, b) = b · aᵀ: [a.ne1, b.ne1, b.ne2, b.ne3], a repeating over b's batches.</summary>
-        private Tensor MatMul(Value a, int bNode, Tensor b, RunState run, bool alone = false)
+        private Tensor MatMul(Value a, int bNode, Tensor b, RunState run, bool alone = false, bool halfOperands = false)
         {
             long[] nb = Ne(b);
             if (a.Weight != null)
@@ -3102,7 +3124,8 @@ namespace TensorSharp.Graph
                 using Tensor a2 = ac.View(m, kd);
                 using Tensor b2 = bc.View(n, kd);
                 var r2 = run.Keep(new Tensor(Allocator, DType.Float32, n, m));
-                DenseProduct(r2, b2, a2);
+                if (halfOperands) DenseProduct(r2, b2, a2, halfOperands: true);
+                else DenseProduct(r2, b2, a2);
                 return run.Keep(r2.View(Sizes(stackalloc long[] { m, n, 1, 1 })));
             }
             Tensor a3 = run.Keep(ac.View(na[2] * na[3], m, kd));
@@ -3927,7 +3950,7 @@ namespace TensorSharp.Graph
             int[] pos = multi || !BroadcastsPositionsOnDevice || positions.Tensor == null ? Ints(positions) : null;
             // A vision tower's 2-D rotary (ggml's VISION mode) rotates pairs (i, i + n_dims) over the whole head, sections
             // reading different axes: never the NeoX shortcut below, and not the interleaved host loop after it.
-            if (multi && mode == RopeTypeVision) return RopeVision(x, pos, n, run);
+            if (multi && mode == RopeTypeVision) return RopeVision(x, pos, n, run, positionsNode);
             // Negated positions (DeepSeek's inverse rotary of the attention output: ggml_rope_ext_back's rotation) where the
             // backend's kernel cannot take them: R(-theta) = S R(theta) S, S negating every rotated pair's second element, so
             // the rotary at |p| between two sign flips of the rows at negative positions (exact: the flips move signs only).

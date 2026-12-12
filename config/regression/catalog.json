@@ -3634,7 +3634,7 @@
         "config/regression/source-pins.json",
         "TensorSharp.Models/Models/Qwen35/Qwen35Architecture.cs",
         "TensorSharp.Models/Models/Qwen35/Runtime/Qwen35RuntimeModel.cs",
-        "TensorSharp.Models/Models/Qwen35/Qwen35VisionEncoder.cs",
+        "TensorSharp.Models/Models/Qwen35/QwenVLVisionTower.cs",
         "InferenceWeb.Tests/DirectCudaRealModelTests.cs",
         "docs/models/qwen35.md"
       ],
@@ -3647,7 +3647,7 @@
       "notes": [
         "Small dense Q8_0 representative with optional matching image projector. Publisher metadata confirms qwen35 and exact pinned file identities; local file integrity and runtime qualification require execution.",
         "The cuda route loads the shared Qwen35RuntimeModel (graphs on CudaGraphExecutor), as every qwen35 checkpoint does. No learned draft or speculative scenario is implied.",
-        "The F16 vision projector is converted to F32 on load; its 204987232-byte download is not a resident-memory estimate. Include model, expanded vision weights and scratch in a full image plan."
+        "The F16 vision projector stays F16 on the GPU backends and is converted to F32 on cpu, ggml_cpu and ggml_vulkan; its 204987232-byte download is not a resident-memory estimate there. Include model, vision weights and scratch in a full image plan."
       ]
     },
     {

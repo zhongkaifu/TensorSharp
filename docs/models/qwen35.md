@@ -7,7 +7,7 @@
 | Provider | Alibaba |
 | GGUF architecture keys | `qwen35`, `qwen35moe`, `qwen3next` |
 | Source class | [`Qwen35RuntimeModel`](../../TensorSharp.Models/Models/Qwen35/Runtime/Qwen35RuntimeModel.cs) on the shared decoder runtime, on every backend |
-| Vision encoder | [`Qwen35VisionEncoder`](../../TensorSharp.Models/Models/Qwen35/Qwen35VisionEncoder.cs) |
+| Vision encoder | [`QwenVLVisionTower`](../../TensorSharp.Models/Models/Qwen35/QwenVLVisionTower.cs) |
 | Image processor | [`Qwen35ImageProcessor`](../../TensorSharp.Models/Models/Qwen35/ImageProcessor.cs) |
 | Example models | Qwen3.5-9B (dense hybrid), Qwen3.5-35B-A3B / Qwen3.6-35B-A3B (MoE-family), Qwen3.6-27B / Qwen3.8-27B (dense); also [Bonsai2 27B](bonsai2.md) (PRISM PQ2_0 / PTQ1_0) |
 | Modalities | Text, image, video (`video_url`, sampled into timed frame pairs; see § 4.6) |
@@ -126,7 +126,7 @@ most heavily optimized model in TensorSharp:
   sigmoid gate that multiplies the attention output before the output
   projection.
 - **Dynamic-resolution vision.** Image inputs go through
-  `Qwen35VisionEncoder`, a 2D-RoPE ViT that supports arbitrary image
+  `QwenVLVisionTower`, a 2D-RoPE ViT that supports arbitrary image
   resolutions via patch embedding plus a spatial merger.
 
 All three GGUF arch keys (`qwen35`, `qwen35moe`, `qwen3next`) load through the
@@ -471,33 +471,53 @@ All 24 replies of that run equal a run of the same build with prompt reuse off
 (`TS_SCHED_PREFIX_CACHE=0`), the image was encoded once, and the text controls are
 unchanged.
 
-### 4.5 Vision encoder (`Qwen35VisionEncoder`)
+### 4.5 Vision encoder (`QwenVLVisionTower`)
 
 A SigLIP-style ViT with:
 
-- Conv-style patch embedding implemented as parallel im2col + matmul (replaces
-  the original quintuple-nested scalar loop).
-- 2D RoPE position embeddings.
-- LayerNorm + multi-head attention + residual + LayerNorm + GELU MLP +
-  residual blocks.
-- Spatial patch merging (`SpatialMergeSize × SpatialMergeSize` neighbours into
-  one merged token).
-- A multimodal projector (RMSNorm + Linear + GELU + Linear) to the LM hidden
-  dim.
+- Conv-style patch embedding as one product over im2col rows: an image takes the sum of the two temporal kernel
+  slices, a video frame pair the two slices side by side over its two frames.
+- The learned position grid, bilinearly resampled to the image's patch grid, and 2D RoPE (ggml's vision rope,
+  rows then columns).
+- LayerNorm + multi-head attention + residual + LayerNorm + GELU MLP + residual blocks.
+- Spatial patch merging (`SpatialMergeSize × SpatialMergeSize` neighbours into one merged token). The patches are
+  kept in merge-group order, so the merge is a reshape.
+- A projector (post-LayerNorm, then Linear + GELU + Linear) to the LM hidden dim.
 
-On a GGML backend the whole tower, post-LN and merger run as one graph
-(`TSGgml_Qwen35VisionEncoderMergedBatchF32`): Q and K turn by ggml's vision rope straight from the QKV
-projection, bias adds broadcast, and several video pairs can share the graph (§ 4.6). `TS_QWEN_VISION_ROPE=tables`
-keeps the cos/sin-table rotation (`TSGgml_Qwen35VisionEncoderMergedF32`). The per-block fused kernels
-(`FusedVisionAttention` and `FusedVisionMLP`) are the fallback; see § 8.
+The tower is one graph program (`NetworkGraph`) on the unified runtime's executors: GGML (cpu, metal, cuda, vulkan),
+MLX, direct CUDA and the managed CPU executor all run the same program. Its precision is chosen per backend:
 
-On CUDA, where the graph runs on TensorSharp's tensor-core vision attention, the tower keeps F16 copies of its linear
-weights and every linear is one cuBLASLt GEMM on F16 operands with F32 accumulation, with the bias, the tanh GELU and the
-residual add in the GEMM's epilogue (`tsg_linear_f16`); the up projection hands its GELU output to the down projection
-in F16. ggml's own `mul_mat` honours an F32-accumulation request for F16 weights only by widening them back to F32, so
-F16 weights alone were no faster. `TS_QWEN_VISION_F16=0` keeps F32 linears. A 2,880-patch Qwen3-VL frame pair took
-114 ms through the graph (167 ms with F32 linears, 231 ms with the table rotation and materialized bias rows), within
-1.8e-3 relative L2 of the managed CPU tower (1.7e-3 with F32 linears; the vision-embedding comparison gates at 3e-3).
+| Backend | Weights and products | Attention |
+|---|---|---|
+| `ggml_cuda` | F16 weights (a BF16 projector converted at load); each linear is TensorSharp's `tsg_linear_f16` (cuBLASLt, F16 operands, F32 accumulation, bias / tanh GELU / residual in the epilogue) | TensorSharp's tensor-core vision attention (64- and 72-wide heads, F32 softmax and accumulation) |
+| `cuda` | F32 weights on cuBLAS's half-operand GEMMs (`32F_FAST_16F`: the operands rounded to half inside the GEMM, no conversion pass), as the legacy tower held them; layer norms on the executor's norm kernel, rotary tables kept across images | `TryVisionAttention` (tensor cores) |
+| `ggml_metal` | F16 weights (ggml-metal rounds the activations to F16) | flash attention with F16 K/V |
+| `mlx` | F16 weights (a BF16 projector converted at load: as fast, and nearer the F32 tower) | MLX's fused attention |
+| `ggml_cpu` | F32 weights (ggml-cpu would round the activations to F16 for F16 weights) | flash attention |
+| `ggml_vulkan` | F32 weights | scores and softmax as products, a query chunk at a time |
+| `cpu` | F32 weights, packed GEMM | TensorSharp's CPU attention |
+
+An image of more than 16,384 patches runs as up to four programs over block ranges, and the GPU lock is yielded
+between them so a long encode does not stall decoding. Qwen3-VL's DeepStack taps (blocks 8, 16 and 24) come out of
+the same program, beside the main rows. The Qwen-Image-2.1 conditioner takes them as separate outputs.
+
+Against the legacy `Qwen35VisionEncoder` it replaced (1,024 × 1,024 image, 4,096 patches; median of 3 on the M5 Pro, 5
+on the A40; 2026-12-12, ggml `bb877c0c`):
+
+| Tower | Backend | Legacy | Graph program |
+|---|---|---|---|
+| Qwen3.5-0.8B | `ggml_metal` (M5 Pro) | 226 ms | 123 ms |
+| Qwen3.5-9B | `ggml_metal` (M5 Pro) | 934 ms | 732 ms |
+| Qwen3.5-9B | `mlx` (M5 Pro) | 1,286 ms | 667 ms |
+| Qwen3.5-0.8B | `ggml_cuda` (A40) | 142 ms | 36 ms |
+| Qwen3.5-9B | `ggml_cuda` (A40) | 131 ms | 123 ms |
+| Qwen3.8-27B (BF16) | `ggml_cuda` (A40) | 131 ms | 121 ms |
+| Qwen3.5-9B | `cuda` (A40) | 136 ms | 137 ms |
+| Qwen3-VL-8B | `cuda` (A40) | 395 ms | 179 ms |
+
+The projected rows stay at the legacy tower's distance from the managed F32 tower: about 3e-3 relative L2 on CUDA and
+5e-2 on Metal, and 1.2-4.5 times closer on MLX. `TS_QWEN_VISION_DUMP=<dir>` writes each image's
+projected rows (an int32 count, then float32 values) for `eng/validation/compare-vision-embeddings.py`.
 
 ### 4.6 Video (`video_url`)
 
@@ -515,13 +535,12 @@ the way the Qwen3-VL processor does ([`QwenVideoFrames`](../../TensorSharp.Runti
 
 `fps` / `max_frames` in the part (or `VIDEO_SAMPLE_FPS` / `VIDEO_MAX_FRAMES`) choose the frames; the
 processor's own rate is 2 frames per second. The pairs of a clip are encoded together
-(`Qwen35VisionEncoder.EncodeVideoPairs`): their frames are decoded in parallel and, on the GGML backends,
-the merged graph stacks up to `TS_QWEN_VISION_BATCH_PATCHES` (8,192) patches of pairs per call, with
-attention kept within each pair. Where OpenCvSharp's native library does not load (it is not shipped for every platform), frames
+(`QwenVLVisionTower.EncodeVideoPairs`): their frames are decoded in parallel and the tower's program stacks up to
+`TS_QWEN_VISION_BATCH_PATCHES` (8,192) patches of pairs per run, with attention kept within each pair. Where OpenCvSharp's native library does not load (it is not shipped for every platform), frames
 are read through the `ffmpeg` / `ffprobe` executables
 ([`FfmpegVideoDecoder`](../../TensorSharp.Models/Media/Desktop/FfmpegVideoDecoder.cs)).
 
-Loading the projector encodes one small blank frame pair on a GGML GPU backend (`WarmUp`, about 0.4 s), so
+Loading the projector encodes one small blank frame pair on a GPU backend (`WarmUp`, about 0.4 s), so
 the first clip does not pay the tower's one-time device setup (about 10 s on CUDA beside the language model).
 `TS_QWEN_VISION_WARMUP=0` skips it. Beside a language model that serves routed experts from the host (offloaded or
 tiered expert layers, such as Qwen 3.8 Flash Next on a 48 GB Mac) the tower does not warm up, and its device copies
@@ -646,7 +665,7 @@ removed after it, so those checkpoints now run on the runtime too; see
   `--tp`).
 - **FFN.** Dense SwiGLU with gate/up fused where their types match, or routed experts with a shared
   expert and its sigmoid gate.
-- **Images.** [`Qwen35VisionEncoder`](../../TensorSharp.Models/Models/Qwen35/Qwen35VisionEncoder.cs)
+- **Images.** [`QwenVLVisionTower`](../../TensorSharp.Models/Models/Qwen35/QwenVLVisionTower.cs)
   embeds the patches, the rows are injected at the image span, and the text positions after it
   follow the compressed M-RoPE delta ([`Qwen35RopePositions`](../../TensorSharp.Models/Models/Qwen35/Qwen35RopePositions.cs)).
 - **Checkpoint variants.** Bonsai2's PRISM rotations run on the GGML backends (the graph builder

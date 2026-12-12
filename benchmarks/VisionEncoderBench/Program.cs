@@ -18,7 +18,8 @@
 //   TS_VBENCH_IMAGE   path to a test image (default imgs/banner_1.png)
 //   TS_VBENCH_ITERS   timed iterations (default 5)
 //   TS_VBENCH_WARMUP  warmup iterations (default 1)
-//   TS_VBENCH_QWEN3VL 1: the qwen35 tower as Qwen3-VL runs it (DeepStack taps, exact-GELU mergers)
+//   TS_VBENCH_QWEN3VL 1: the qwen35 tower (QwenVLVisionTower, graph programs on the allocator's executor) as Qwen3-VL
+//                     runs it (DeepStack taps, exact-GELU mergers)
 using System.Diagnostics;
 using TensorSharp;
 using TensorSharp.Cpu;
@@ -149,7 +150,7 @@ switch (type)
         // TS_VBENCH_QWEN3VL=1: the tower as the Qwen3-VL chat models run it (exact-GELU mergers, the DeepStack taps
         // concatenated to the output).
         bool qwen3vl = Env("TS_VBENCH_QWEN3VL", "0") == "1";
-        var enc = new Qwen35VisionEncoder(mmproj, allocator, mergerGeluErf: qwen3vl);
+        var enc = new QwenVLVisionTower(mmproj, allocator, backendType, mergerGeluErf: qwen3vl);
         if (qwen3vl)
         {
             enc.ConcatenateDeepStack = true;
@@ -157,10 +158,18 @@ switch (type)
         encoder = enc;
         var proc = new Qwen35ImageProcessor(enc.PatchSize, enc.SpatialMergeSize);
         var (pixels, resH, resW) = proc.ProcessImage(image);
-        geom = $"{resW}x{resH}, patch={enc.PatchSize}, merge={enc.SpatialMergeSize}";
+        geom = $"{resW}x{resH}, patch={enc.PatchSize}, merge={enc.SpatialMergeSize}, executor={enc.Graph.Executor.GetType().Name}";
         encodeOnce = () => enc.Encode(pixels, resH, resW);
         // TS_VBENCH_PAIRS=N: N video pairs through EncodeVideoPairs (pair k: the image rolled right by 32k and 32k + 16
-        // columns), returned as one [N * tokens, width] tensor. TS_QWEN_VISION_BATCH_PATCHES=0 encodes them one at a time.
+        // columns), returned as one [N * tokens, width] tensor. TS_VBENCH_PAIR_PATCHES sets the patches stacked a program
+        // (QwenVLVisionTower.VideoBatchPatches; below two pairs' worth encodes them one at a time).
+        int pairPatches = EnvInt("TS_VBENCH_PAIR_PATCHES", -1);
+        if (pairPatches >= 0) enc.VideoBatchPatches = pairPatches;
+        // TS_VBENCH_PLANS=N keeps N compiled programs for replay (the tower compiles each image's program by default).
+        int plans = EnvInt("TS_VBENCH_PLANS", -1);
+        if (plans >= 0) enc.Graph.MaxCachedPlans = plans;
+        // TS_VBENCH_ROWNORM=0 runs the layer norms as their ops (the tower serves them as RowNorm regions by default).
+        if (Env("TS_VBENCH_ROWNORM", "1") == "0") enc.Graph.RowNormRegions = false;
         int pairs = EnvInt("TS_VBENCH_PAIRS", 0);
         if (pairs > 0)
         {

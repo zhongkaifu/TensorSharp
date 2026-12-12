@@ -112,6 +112,17 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
 
 以下变化跨越多个发布标签。上文的 LTX 2.5、EmbeddingGemma 2、Muse Spark、从任意分片加载分片 GGUF、原生技能发现和最新 MiniMax-H3 改动晚于 `v2026.10.11`；知识集合与生成中引导已包含于该标签。下面保留早期工作的兼容性说明和性能实测记录。
 
+- **Qwen 系列视觉塔在每个执行器上都是图程序。** `QwenVLVisionTower` 取代了 `Qwen35VisionEncoder`，服务 Qwen 3.5 / 3.6 / 3.8
+  （包括 Flash Next）、Qwen3-VL（及其 DeepStack 抽头）与 Qwen-Image-2.1 条件编码器。它在 GGML（cpu、metal、cuda、vulkan）、
+  MLX、直接 CUDA 与托管 CPU 执行器上运行，每个后端的精度都对照托管 F32 视觉塔测量（[Qwen 3.5 § 4.5](models/qwen35_zh-cn.md#45-视觉编码器qwenvlvisiontower)）。
+  4,096 个 patch 的图像编码从 226 ms 降到 123 ms（Qwen3.5-0.8B，`ggml_metal`，M5 Pro）、从 1,286 降到 667 ms（Qwen3.5-9B，
+  `mlx`）、从 142 降到 36 ms（0.8B，`ggml_cuda`，A40）、从 395 降到 179 ms（Qwen3-VL-8B，`cuda`），其余持平，与 F32 的距离
+  与旧视觉塔相当。温度 0 下的服务端回答在 0.8B、9B、Qwen3-VL-8B 与 35B-A3B 模型（图像与视频）上、两个 CUDA 后端以及
+  Metal 和 MLX 上都没有变化，首 token 时间更短。BF16 投影器在 `ggml_cuda` 与 MLX 上以 F16 保存。直接 CUDA 的页锁定上传环
+  在槽位绕回、越过上一圈仍未完成的尾部时可能覆盖仍在传输的字节；现在它会等待所有与之重叠的槽位。逐 block 融合视觉导出
+  （`TSGgml_FusedVisionAttentionF32`、`TSGgml_FusedVisionMLPF32`、`TSGgml_Qwen35VisionEncoderMerged(Batch)F32`）已移除。
+  设置 `TS_QWEN_VISION_MERGED`、`TS_QWEN_VISION_ROPE`、`TS_QWEN_VISION_F16` 与 `TS_QWEN35_VENC_TRACE` 现在会让服务器或 CLI
+  在启动时停止。
 - **GPT OSS 运行在共享解码运行时上，旧模型已移除。** `GptOssRuntimeModel` 在所有后端上以整前向计算图服务 `gptoss` 与
   `gpt-oss`，支持连续批处理（每个请求有自己的 K/V，每个滑动窗口层一个 768 单元的环）、经运行时 holder 适配器的前缀缓存
   （不提供 K/V 块快照）、`cuda`、`ggml_cuda` 与 `ggml_vulkan` 上保留批处理的 `--tp N` 与 `--layer-split N`（两者的混合是

@@ -666,39 +666,6 @@ public sealed unsafe class QwenImageCpuKernelTests
         Assert.Equal(8 * 5 * 6, VaeReferenceMath.Conv2dCpu(x, packed, null, 8, 3, 3, 1, 1, 1, 1, 1, 1).D.Length);
         Assert.Throws<ArgumentException>(() => VaeReferenceMath.AttentionCpu(new float[3 * 4 * 30 - 1], 4, 5, 6));
     }
-
-    [Fact]
-    public void VectorizedErfGeluMatchesHostLoop()
-    {
-        var rng = new Random(31);
-        float[] values = Random(rng, 50_003, 8f);
-        values[0] = 0f; values[1] = -0f; values[2] = 30f; values[3] = -30f; values[4] = 1e-30f;
-        var expected = new float[values.Length];
-        for (int i = 0; i < values.Length; i++)
-        {
-            // Qwen35VisionEncoder.ApplyVisionGelu's host loop.
-            double x = values[i] / Math.Sqrt(2.0);
-            double sign = x < 0 ? -1.0 : 1.0;
-            x = Math.Abs(x);
-            double t = 1.0 / (1.0 + 0.3275911 * x);
-            double p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
-            double erf = sign * (1.0 - p * Math.Exp(-x * x));
-            expected[i] = (float)(0.5 * values[i] * (1.0 + erf));
-        }
-        var allocator = new CpuAllocator(BlasEnum.DotNet);
-        using var tensor = new Tensor(allocator, DType.Float32, values.Length);
-        tensor.SetElementsAsFloat(values);
-        Qwen35VisionEncoder.GeluErfInPlace(tensor);
-        float[] actual = tensor.GetElementsAsFloat(values.Length);
-        int different = 0;
-        for (int i = 0; i < values.Length; i++)
-        {
-            if (expected[i] != actual[i]) different++;
-            Assert.True(Math.Abs(expected[i] - actual[i]) <= 1e-6f * Math.Max(1f, Math.Abs(expected[i])), $"gelu({values[i]})");
-        }
-        // Only the double-precision exp differs; almost every value rounds to the same float.
-        Assert.True(different <= values.Length / 1000, $"{different} values differ");
-    }
 }
 
 [CollectionDefinition("CpuPackedGemmIsa", DisableParallelization = true)]

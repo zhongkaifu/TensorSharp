@@ -135,6 +135,19 @@ CUDA results are committed. See the [Bonsai2 card](models/bonsai2.md).
 
 The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse Spark, loading split GGUFs from any shard, native skill discovery and the latest MiniMax-H3 work are newer than `v2026.10.11`, as described above. Knowledge collections and active-turn steering are included in that tag; the entries below retain compatibility and measured-performance history from earlier work.
 
+- **The Qwen-family vision tower is a graph program on every executor.** `QwenVLVisionTower` replaces
+  `Qwen35VisionEncoder` for Qwen 3.5 / 3.6 / 3.8 (Flash Next included), Qwen3-VL (its DeepStack taps) and the
+  Qwen-Image-2.1 conditioner. It runs on GGML (cpu, metal, cuda, vulkan), MLX, direct CUDA and the managed CPU executor,
+  with each backend's precision measured against the managed F32 tower ([Qwen 3.5, § 4.5](models/qwen35.md#45-vision-encoder-qwenvlvisiontower)).
+  A 4,096-patch image encodes in 123 ms instead of 226 (Qwen3.5-0.8B, `ggml_metal`, M5 Pro), 667 ms instead of 1,286
+  (Qwen3.5-9B, `mlx`), 36 ms instead of 142 (0.8B, `ggml_cuda`, A40) and 179 ms instead of 395 (Qwen3-VL-8B, `cuda`), and at
+  parity elsewhere, with the legacy tower's distance from F32. Server answers at temperature 0 were unchanged on the
+  0.8B, 9B, Qwen3-VL-8B and 35B-A3B models (images and video) on both CUDA backends and on Metal and MLX, with a lower
+  time to first token. A BF16 projector is held as F16 on `ggml_cuda` and MLX. Direct CUDA's page-locked upload ring
+  could overwrite bytes still in flight when a slot wrapped past an older lap's pending tail; it now waits for every
+  slot it overlaps. The fused per-block vision exports (`TSGgml_FusedVisionAttentionF32`, `TSGgml_FusedVisionMLPF32`,
+  `TSGgml_Qwen35VisionEncoderMerged(Batch)F32`) are removed. `TS_QWEN_VISION_MERGED`, `TS_QWEN_VISION_ROPE`,
+  `TS_QWEN_VISION_F16` and `TS_QWEN35_VENC_TRACE` now stop the server or CLI at startup.
 - **GPT OSS runs on the shared decoder runtime, and its legacy model is removed.** `GptOssRuntimeModel` serves `gptoss`
   and `gpt-oss` on every backend with whole-forward graphs, continuous batching (each request's own K/V, with a 768-cell
   ring for each sliding-window layer), the prefix cache through the runtime's holder adapter (no K/V block snapshots),

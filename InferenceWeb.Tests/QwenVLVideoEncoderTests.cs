@@ -37,7 +37,7 @@ public sealed class QwenVLVideoEncoderTests : IDisposable
     [Fact]
     public void TemporalPair_MergesBothFramesInOrderAndADuplicatedFrameEqualsTheStillPath()
     {
-        using var encoder = new Qwen35VisionEncoder(_mmproj, _allocator);
+        using var encoder = new QwenVLVisionTower(_mmproj, _allocator, BackendType.Cpu);
         Assert.Equal(2, encoder.TemporalPatchSize);
         float[] a = Pixels(seed: 1), b = Pixels(seed: 2);
 
@@ -65,7 +65,7 @@ public sealed class QwenVLVideoEncoderTests : IDisposable
     [Fact]
     public void Injector_ExpandsVideoPairsWithIncreasingTemporalIdsAndInjectsEachPair()
     {
-        using var encoder = new Qwen35VisionEncoder(_mmproj, _allocator);
+        using var encoder = new QwenVLVisionTower(_mmproj, _allocator, BackendType.Cpu);
         var (model, injector) = Host(encoder);
         try
         {
@@ -137,7 +137,7 @@ public sealed class QwenVLVideoEncoderTests : IDisposable
     [Fact]
     public void Injector_RefusesVideoWhenTheTokenizerHasNoVideoPad()
     {
-        using var encoder = new Qwen35VisionEncoder(_mmproj, _allocator);
+        using var encoder = new QwenVLVisionTower(_mmproj, _allocator, BackendType.Cpu);
         var (model, injector) = Host(encoder, videoPad: -1);
         try
         {
@@ -160,7 +160,7 @@ public sealed class QwenVLVideoEncoderTests : IDisposable
     [Fact]
     public void TemporalPair_RejectsMalformedFrameBuffersBeforeUnsafePatchReads()
     {
-        using var encoder = new Qwen35VisionEncoder(_mmproj, _allocator);
+        using var encoder = new QwenVLVisionTower(_mmproj, _allocator, BackendType.Cpu);
         var valid = Pixels(1);
         Assert.Throws<ArgumentException>(() => encoder.Encode(new float[1], new float[1], Side, Side));
         Assert.Throws<ArgumentException>(() => encoder.Encode(valid, valid, Side + 1, Side));
@@ -173,7 +173,7 @@ public sealed class QwenVLVideoEncoderTests : IDisposable
     [Fact]
     public void VideoCache_ReencodesWhenOlderFrameChangesWithoutChangingPairSizeOrLatestTimestamp()
     {
-        using var encoder = new Qwen35VisionEncoder(_mmproj, _allocator);
+        using var encoder = new QwenVLVisionTower(_mmproj, _allocator, BackendType.Cpu);
         var (model, injector) = Host(encoder);
         try
         {
@@ -243,7 +243,7 @@ public sealed class QwenVLVideoEncoderTests : IDisposable
     // ---- helpers -------------------------------------------------------------
 
     /// <summary>A Qwen 3.5 runtime host with just what the injector reaches: the tokenizer's pads, the encoder, the media queue.</summary>
-    private (Qwen35RuntimeModel Model, ModelMultimodalInjector Injector) Host(Qwen35VisionEncoder encoder, int videoPad = 101)
+    private (Qwen35RuntimeModel Model, ModelMultimodalInjector Injector) Host(QwenVLVisionTower encoder, int videoPad = 101)
     {
         var model = (Qwen35RuntimeModel)RuntimeHelpers.GetUninitializedObject(typeof(Qwen35RuntimeModel));
         GC.SuppressFinalize(model);

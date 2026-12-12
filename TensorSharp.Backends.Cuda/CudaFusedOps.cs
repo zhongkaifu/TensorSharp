@@ -51,6 +51,12 @@ namespace TensorSharp.Cuda
             return CudaKernelOps.TryVisionAttention(result, query, key, value, numHeads, seq, headDim, scale);
         }
 
+        /// <summary>Whether <see cref="TryVisionAttention"/> has a kernel for <paramref name="headDim"/>-wide heads on
+        /// <paramref name="allocator"/>'s device.</summary>
+        public static bool HasVisionAttention(IAllocator allocator, int headDim)
+            => allocator is CudaAllocator cuda && CudaKernelOps.TryGetKernels(cuda, out CudaKernels kernels)
+               && (kernels.HasVisionAttentionMma(headDim) || kernels.HasVisionAttentionF32(headDim));
+
         /// <summary>
         /// In-place NeoX-style RoPE over a flat [seq, numHeads, headDim] tensor using
         /// caller-supplied per-position cos/sin tables of [seq, ropeHalf]. Returns

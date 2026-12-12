@@ -18,7 +18,7 @@ Q/K 的处理、交错 M-RoPE 分段和 DeepStack。
 | GGUF 架构 | `qwen3vl`（稠密）、`qwen3vlmoe`（混合专家） |
 | 模型类 | [`Qwen3VLModel`](../../TensorSharp.Models/Models/Qwen3VL/Qwen3VLModel.cs) |
 | 架构插件 | [`Qwen3VLArchitecture`](../../TensorSharp.Models/Models/Qwen3VL/Qwen3VLArchitecture.cs) |
-| 视觉塔 | [`Qwen35VisionEncoder`](../../TensorSharp.Models/Models/Qwen35/Qwen35VisionEncoder.cs)（Qwen 3.5 / 3.6 也使用的 Qwen3-VL 视觉塔），带 DeepStack 合并器 |
+| 视觉塔 | [`QwenVLVisionTower`](../../TensorSharp.Models/Models/Qwen35/QwenVLVisionTower.cs)（Qwen 3.5 / 3.6 也使用的 Qwen3-VL 视觉塔），带 DeepStack 合并器 |
 | 投影器 | 模型的 `mmproj`（`clip.projector_type = qwen3vl_merger`）；在模型旁按 `mmproj-Qwen3VL-30B-A3B-Instruct-F16.gguf`、`mmproj-F16.gguf` 等名称查找，或用 `--mmproj` 指定 |
 | 模态 | 文本、图像、视频（`video_url`，采样为带时间的帧） |
 | 思维链 | 仅 Thinking 检查点（其模板会打开 `<think>`）；Instruct 检查点没有推理块 |
@@ -72,8 +72,8 @@ Qwen3-VL-30B-A3B：48 层，hidden 2048，32 个查询头和 4 个 KV 头（每�
 归一化再合并），再经过 fc1、精确 GELU 和 fc2 投影到语言模型的宽度。语言模型在第 i 个解码层之后，把第 i 个 tap 加到
 媒体行的残差流上。
 
-- 视觉塔对每个媒体行返回 `[main | tap 0 | tap 1 | tap 2]`（`ConcatenateDeepStack`），在 GGML 后端上与各 block
-  在同一张合并图中计算（`TSGgml_Qwen35VisionEncoderMergedBatchF32`）。
+- 视觉塔对每个媒体行返回 `[main | tap 0 | tap 1 | tap 2]`（`ConcatenateDeepStack`），在每个后端上都与各 block
+  在同一个图程序中计算（见 Qwen 3.5 页面 § 4.5）。
 - `Qwen3VLModel.SetVisionEmbeddings` 把主体部分交给运行时的媒体行，并保留各 tap，锚定到注入其媒体的那次前向的 KV
   索引（`StandardDecoderModel.OnMediaInjected`），因此前缀缓存截断或拆分的提示也能保持对齐。
 - 每个图步骤把它所含行的 tap 作为每个 tap 层的一个逐次输入相加（文本行为零），在 `EmitBlockOutput` 中完成。tap 尚未
@@ -94,8 +94,8 @@ Qwen3-VL 的视觉塔就是 Qwen 3.5 的：27 个宽 1152 的 block，16 个宽 
 每个 patch 是一个 `<t seconds><|vision_start|><|video_pad|>...<|vision_end|>` 块，整段视频按处理器的 25,165,824
 像素预算统一缩放。TensorSharp 还会在视频前用一行文本写出采样帧的时间，Hugging Face 处理器没有这一行。
 
-一段视频的帧对一起编码（`Qwen35VisionEncoder.EncodeVideoPairs`）：帧并行解码，在 GGML 后端上合并图每次最多堆叠
-`TS_QWEN_VISION_BATCH_PATCHES`（8,192）个 patch 的帧对，attention 仍限于每对之内。在 GGML GPU 后端上加载投影器时会
+一段视频的帧对一起编码（`QwenVLVisionTower.EncodeVideoPairs`）：帧并行解码，视觉塔的程序每次最多堆叠
+`TS_QWEN_VISION_BATCH_PATCHES`（8,192）个 patch 的帧对，attention 仍限于每对之内。在 GPU 后端上加载投影器时会
 编码一对小的空白帧（`WarmUp`，约 0.4 s），这样第一段视频不必承担视觉塔一次性的设备初始化（在 CUDA 上与语言模型同时
 运行时约 10 s）；`TS_QWEN_VISION_WARMUP=0` 跳过它。语言模型从主机内存提供路由专家时，视觉塔既不预热，也不在请求的
 媒体编码完成后保留设备副本（见 Qwen 3.5 页面）。

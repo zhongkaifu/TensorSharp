@@ -212,13 +212,93 @@ namespace TensorSharp.Graph
             }
         }
 
+        /// <summary>The executor's vision rotary tables (<see cref="VisionRotaryTables"/>).</summary>
+        protected VisionRotaryTables VisionRotaryCache { get; } = new();
+
+        /// <summary>
+        /// Tables a vision rotary turns its rows by, made once for a set of positions and parameters and kept across runs (the
+        /// next image of a size turns by the same): the last 8, by content. A run takes references of its own
+        /// (<see cref="RunState.KeepLasting"/>), so an entry dropped while a run reads it stays until that run ends.
+        /// </summary>
+        protected sealed class VisionRotaryTables
+        {
+            private const int Capacity = 8;
+            private readonly LinkedList<(int[] Pos, int Tokens, long Shape, long Sections, long Factors, Tensor A, Tensor B)> _entries = new();
+
+            public (Tensor Cos, Tensor Sin) GetOrAdd(int[] pos, int tokens, long shape, long sections, long factors, RunState run,
+                Func<(Tensor, Tensor)> make)
+            {
+                lock (_entries)
+                {
+                    for (var e = _entries.First; e != null; e = e.Next)
+                    {
+                        var v = e.Value;
+                        if (v.Tokens != tokens || v.Shape != shape || v.Sections != sections || v.Factors != factors) continue;
+                        if (!SamePositions(v.Pos, pos, tokens)) continue;
+                        _entries.Remove(e);
+                        _entries.AddFirst(e);
+                        return (run.KeepLasting(v.A.CopyRef()), run.KeepLasting(v.B.CopyRef()));
+                    }
+                }
+                (Tensor a, Tensor b) = make();
+                var copy = new int[4 * tokens];
+                Array.Copy(pos, copy, copy.Length);
+                lock (_entries)
+                {
+                    _entries.AddFirst((copy, tokens, shape, sections, factors, a, b));
+                    while (_entries.Count > Capacity)
+                    {
+                        var last = _entries.Last.Value;
+                        _entries.RemoveLast();
+                        last.A.Dispose();
+                        last.B.Dispose();
+                    }
+                    return (run.KeepLasting(a.CopyRef()), run.KeepLasting(b.CopyRef()));
+                }
+            }
+
+            private static bool SamePositions(int[] cached, int[] pos, int tokens)
+                => pos.Length >= 4 * tokens && cached.AsSpan().SequenceEqual(pos.AsSpan(0, 4 * tokens));
+        }
+
+        /// <summary>The angles of ggml_rope_multi's VISION mode, [tokens * dims] (pair i of token t at t * dims + i, the pair
+        /// (i, i + dims) of each head), for an override that turns the rows with its own kernel.</summary>
+        protected static float[] VisionRotaryAngles(int[] pos, int tokens, int dims, int s0, int s1, int s2, int s3, float freqBase, float freqScale)
+        {
+            int sect = s0 + s1 + s2 + s3;
+            float thetaScale = MathF.Pow(freqBase, -2.0f / dims);
+            var angles = new float[(long)tokens * dims];
+            System.Threading.Tasks.Parallel.For(0, tokens, t =>
+            {
+                float bt = pos[t], bh = pos[tokens + t], bw = pos[2 * tokens + t], be = pos[3 * tokens + t];
+                float tt = bt, th = bh, tw = bw, te = be;
+                for (int i = 0; i < dims; i++)
+                {
+                    int sector = i % sect;
+                    if (sector == 0) tt = bt;
+                    else if (sector == s0) th = bh;
+                    else if (sector == s0 + s1) tw = bw;
+                    else if (sector == s0 + s1 + s2) te = be;
+                    float theta = sector < s0 ? tt : sector < s0 + s1 ? th : sector < s0 + s1 + s2 ? tw : te;
+                    angles[(long)t * dims + i] = theta * freqScale;
+                    tt *= thetaScale;
+                    th *= thetaScale;
+                    tw *= thetaScale;
+                    te *= thetaScale;
+                }
+            });
+            return angles;
+        }
+
         /// <summary>
         /// ggml_rope_multi's VISION mode over x [d, heads, tokens] (d = 2 n_dims): pair (i, i + n_dims), i &lt; n_dims, turns
         /// by the angle of its section's axis (sections restart their frequencies: indep_sects), the positions axis-major
         /// [4 * tokens]. The angles are computed on the host as ggml-cpu computes them (each section's theta multiplied on
-        /// by base^(-2 / n_dims) a pair); the rotation runs on the device as x * cos + (-x_hi | x_lo) * sin.
+        /// by base^(-2 / n_dims) a pair), once for a set of positions (<see cref="VisionRotaryCache"/>: a tower's blocks all turn
+        /// by the same, and so do its next images of that size); the rotation runs on the device as
+        /// x * cos + (x_hi | x_lo) * (-sin | sin).
         /// </summary>
-        private Tensor RopeVision(Tensor x, int[] pos, GraphNode n, RunState run)
+        protected virtual Tensor RopeVision(Tensor x, int[] pos, GraphNode n, RunState run, int positionsNode)
         {
             long[] ne = Ne(x);
             int d = (int)ne[0], heads = (int)ne[1], tokens = (int)ne[2];
@@ -232,41 +312,38 @@ namespace TensorSharp.Graph
             float freqBase = n.Fp[0], freqScale = n.Fp[1], extFactor = n.Fp[2], attnFactor = n.Fp[3];
             if (extFactor != 0f) throw new NotSupportedException("YaRN vision rotary");
             if (pos.Length < 4L * tokens) throw new NotSupportedException($"vision rotary positions: {pos.Length} for {tokens} tokens (needs 4 a token)");
-            float thetaScale = MathF.Pow(freqBase, -2.0f / dims);
-            var cos = new float[(long)tokens * d];
-            var sin = new float[(long)tokens * d];
-            for (int t = 0; t < tokens; t++)
+            long sections = ((long)s0 << 48) | ((long)s1 << 32) | ((long)s2 << 16) | (long)s3;
+            long factors = ((long)BitConverter.SingleToInt32Bits(freqBase) << 32) ^ ((long)BitConverter.SingleToInt32Bits(freqScale) << 16)
+                ^ BitConverter.SingleToInt32Bits(attnFactor);
+            var tables = VisionRotaryCache.GetOrAdd(pos, tokens, d | (dims << 16), sections, factors, run, () =>
             {
-                float bt = pos[t], bh = pos[tokens + t], bw = pos[2 * tokens + t], be = pos[3 * tokens + t];
-                float tt = bt, th = bh, tw = bw, te = be;
-                for (int i = 0; i < dims; i++)
+                // Each pair's angle, as ggml-cpu computes it (each section's theta multiplied on by base^(-2 / n_dims) a pair).
+                float[] angles = VisionRotaryAngles(pos, tokens, dims, s0, s1, s2, s3, freqBase, freqScale);
+                var cos = new float[(long)tokens * d];
+                var sin = new float[(long)tokens * d];
+                System.Threading.Tasks.Parallel.For(0, tokens, t =>
                 {
-                    int sector = i % sect;
-                    if (sector == 0) tt = bt;
-                    else if (sector == s0) th = bh;
-                    else if (sector == s0 + s1) tw = bw;
-                    else if (sector == s0 + s1 + s2) te = be;
-                    float theta = sector < s0 ? tt : sector < s0 + s1 ? th : sector < s0 + s1 + s2 ? tw : te;
-                    float cv = MathF.Cos(theta * freqScale) * attnFactor, sv = MathF.Sin(theta * freqScale) * attnFactor;
-                    long at = (long)t * d + i;
-                    cos[at] = cos[at + dims] = cv;
-                    sin[at] = sin[at + dims] = sv;
-                    tt *= thetaScale;
-                    th *= thetaScale;
-                    tw *= thetaScale;
-                    te *= thetaScale;
-                }
-            }
+                    for (int i = 0; i < dims; i++)
+                    {
+                        float a = angles[(long)t * dims + i];
+                        float cv = MathF.Cos(a) * attnFactor, sv = MathF.Sin(a) * attnFactor;
+                        long at = (long)t * d + i;
+                        cos[at] = cos[at + dims] = cv;
+                        sin[at] = -sv;
+                        sin[at + dims] = sv;
+                    }
+                });
+                var cosT = new Tensor(Allocator, DType.Float32, tokens, 1, d);
+                cosT.SetElementsAsFloat(cos);
+                var sinT = new Tensor(Allocator, DType.Float32, tokens, 1, d);
+                sinT.SetElementsAsFloat(sin);
+                return (cosT, sinT);
+            });
             Tensor x3 = run.Keep(Contig(x, run).View(tokens, heads, d));
-            Tensor cosT = run.Keep(new Tensor(Allocator, DType.Float32, tokens, 1, d));
-            cosT.SetElementsAsFloat(cos);
-            Tensor sinT = run.Keep(new Tensor(Allocator, DType.Float32, tokens, 1, d));
-            sinT.SetElementsAsFloat(sin);
             Tensor lo = run.Keep(x3.Narrow(2, 0, dims)), hi = run.Keep(x3.Narrow(2, dims, dims));
-            Tensor negHi = run.Keep(Ops.Neg(null, In(hi, run)));
-            Tensor rotated = run.Keep(Concat(negHi, In(lo, run), 0, run));
-            Tensor straight = run.Keep(Binary(x3, cosT, run, (r, a, b) => Ops.Mul(r, a, b), GraphOp.Mul));
-            Tensor turned = run.Keep(Binary(rotated, sinT, run, (r, a, b) => Ops.Mul(r, a, b), GraphOp.Mul));
+            Tensor swapped = run.Keep(Concat(In(hi, run), In(lo, run), 0, run));
+            Tensor straight = run.Keep(Binary(x3, tables.Cos, run, (r, a, b) => Ops.Mul(r, a, b), GraphOp.Mul));
+            Tensor turned = run.Keep(Binary(swapped, tables.Sin, run, (r, a, b) => Ops.Mul(r, a, b), GraphOp.Mul));
             return Ops.Add(null, straight, turned);
         }
     }

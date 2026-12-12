@@ -19,7 +19,7 @@ namespace TensorSharp.Models
     /// </summary>
     public sealed partial class Qwen3VLModel : IVisionCapableModel, IMRoPEPositionSink, IMultimodalPromptExpander
     {
-        public Qwen35VisionEncoder VisionEncoder { get; private set; }
+        public QwenVLVisionTower VisionEncoder { get; private set; }
 
         bool IVisionCapableModel.IsVisionEncoderLoaded => VisionEncoder != null;
 
@@ -28,7 +28,7 @@ namespace TensorSharp.Models
             VisionEncoder?.Dispose();
             VisionEncoder = null;
             // Qwen3-VL's tower: tanh GELU in its blocks, exact (erf) GELU in the final and DeepStack mergers.
-            var encoder = new Qwen35VisionEncoder(mmProjPath, _allocator, mergerGeluErf: true);
+            var encoder = new QwenVLVisionTower(mmProjPath, _allocator, _backend, mergerGeluErf: true);
             if (encoder.ProjectionDim != Config.HiddenSize || encoder.DeepStackCount != _deepStackLayers)
             {
                 int projection = encoder.ProjectionDim, taps = encoder.DeepStackCount;

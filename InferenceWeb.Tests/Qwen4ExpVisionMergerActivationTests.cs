@@ -1,6 +1,5 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using TensorSharp;
 using TensorSharp.Cpu;
@@ -11,7 +10,7 @@ namespace InferenceWeb.Tests;
 
 /// <summary>
 /// Qwen4Exp's patch merger uses GELU(erf), while its transformer-block MLPs
-/// use gelu_pytorch_tanh. The primary reference is Qwen4ExpVisionPatchMerger in
+/// use gelu_pytorch_tanh (the tower's mergerGeluErf; the block activation is covered by QwenVLVisionTowerTests). The primary reference is Qwen4ExpVisionPatchMerger in
 /// https://github.com/huggingface/transformers/blob/v5.16.1/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1705.
 /// These tests use a synthetic projector and independent scalar goldens;
 /// they qualify activation wiring, not trained-model vision quality.
@@ -36,26 +35,10 @@ public sealed class Qwen4ExpVisionMergerActivationTests : IDisposable
     }
 
     [Fact]
-    public void MergerErfOptInChangesFinalProjectionAndKeepsBlockMlpTanh()
+    public void MergerErfOptInChangesFinalProjection()
     {
-        using var qwen4 = new Qwen35VisionEncoder(_mmproj, _allocator, mergerGeluErf: true);
-        using var legacy = new Qwen35VisionEncoder(_mmproj, _allocator);
-
-        // Exercise the actual block MLP under the same opt-in. A mistaken shared
-        // activation switch would turn this output into the distinct erf goldens.
-        var weights = Weights(qwen4);
-        int intermediate = QwenVLSyntheticMmprojBuilder.Intermediate;
-        weights["v.blk.0.ffn_up.weight"].SetElementsAsFloat(new float[intermediate * Inputs.Length]);
-        var bias = new float[intermediate];
-        Inputs.CopyTo(bias, 0);
-        weights["v.blk.0.ffn_up.bias"].SetElementsAsFloat(bias);
-        weights["v.blk.0.ffn_down.weight"].SetElementsAsFloat(SelectionMatrix(Inputs.Length, intermediate));
-        weights["v.blk.0.ffn_down.bias"].SetElementsAsFloat(new float[Inputs.Length]);
-        using var hidden = new Tensor(_allocator, DType.Float32, 1, Inputs.Length);
-        hidden.SetElementsAsFloat(new float[Inputs.Length]);
-        using var block = (Tensor)typeof(Qwen35VisionEncoder).GetMethod("VisionMLP", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(qwen4, [hidden, "v.blk.0"])!;
-        AssertClose(Tanh, block.GetElementsAsFloat(Inputs.Length));
+        using var qwen4 = new QwenVLVisionTower(_mmproj, _allocator, BackendType.Cpu, mergerGeluErf: true);
+        using var legacy = new QwenVLVisionTower(_mmproj, _allocator, BackendType.Cpu);
         AssertClose(Erf, EncodeControlledMerger(qwen4));
         AssertClose(Tanh, EncodeControlledMerger(legacy));
     }
@@ -93,26 +76,33 @@ public sealed class Qwen4ExpVisionMergerActivationTests : IDisposable
     {
         var context = new GgmlContext([0], GgmlBackendType.Metal);
         var allocator = new GgmlAllocator(context, 0);
-        using var encoder = new Qwen35VisionEncoder(_mmproj, allocator, mergerGeluErf: true);
+        using var encoder = new QwenVLVisionTower(_mmproj, allocator, BackendType.GgmlMetal, mergerGeluErf: true);
         AssertClose(Erf, EncodeControlledMerger(encoder));
     }
 
-    private float[] EncodeControlledMerger(Qwen35VisionEncoder encoder)
+    private float[] EncodeControlledMerger(QwenVLVisionTower encoder)
     {
-        var weights = Weights(encoder);
         int merged = QwenVLSyntheticMmprojBuilder.Hidden * QwenVLSyntheticMmprojBuilder.MergeSize * QwenVLSyntheticMmprojBuilder.MergeSize;
-        // A zero first projection plus known bias isolates activation in the real
-        // EncodeCore merger; the output projection selects all eight test values.
-        weights["mm.0.weight"].SetElementsAsFloat(new float[merged * merged]);
+        // A zero first projection plus known bias isolates activation in the real merger; the output projection selects all
+        // eight test values. The synthetic projector's weights are F32, held as F32 tensors the programs read.
+        Set(encoder, "mm.0.weight", new float[merged * merged]);
         var bias = new float[merged];
         Inputs.CopyTo(bias, 0);
-        weights["mm.0.bias"].SetElementsAsFloat(bias);
-        weights["mm.2.weight"].SetElementsAsFloat(SelectionMatrix(Inputs.Length, merged));
-        weights["mm.2.bias"].SetElementsAsFloat(new float[Inputs.Length]);
+        Set(encoder, "mm.0.bias", bias);
+        Set(encoder, "mm.2.weight", SelectionMatrix(Inputs.Length, merged));
+        Set(encoder, "mm.2.bias", new float[Inputs.Length]);
         int side = QwenVLSyntheticMmprojBuilder.ImageSize;
         using var encoded = encoder.Encode(new float[3 * side * side], side, side);
         Assert.Equal(new long[] { 1, Inputs.Length }, encoded.Sizes.ToArray());
         return encoded.GetElementsAsFloat(Inputs.Length);
+    }
+
+    private static void Set(QwenVLVisionTower encoder, string name, float[] values)
+    {
+        Tensor dense = encoder.Weights.Get(name).Dense ?? throw new InvalidOperationException($"{name} is not an F32 tensor");
+        // The host rewrites the bytes: a backend that keeps a copy of them by address drops it first.
+        TensorSharp.Graph.DeviceResidency.InvalidateHostCopy(dense.Allocator, TensorComputePrimitives.GetStoragePointer(dense));
+        dense.SetElementsAsFloat(values);
     }
 
     private static float[] SelectionMatrix(int outputs, int inputs)
@@ -121,9 +111,6 @@ public sealed class Qwen4ExpVisionMergerActivationTests : IDisposable
         for (int i = 0; i < outputs; i++) values[i * inputs + i] = 1f;
         return values;
     }
-
-    private static Dictionary<string, Tensor> Weights(Qwen35VisionEncoder encoder) =>
-        (Dictionary<string, Tensor>)typeof(Qwen35VisionEncoder).GetField("_weights", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(encoder)!;
 
     private static void AssertClose(float[] expected, float[] actual)
     {

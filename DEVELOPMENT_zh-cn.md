@@ -647,7 +647,7 @@ span 记账、前缀裁剪、截断、切片——并且不再出现任何模型
 - **原地 Metal GatedDeltaNet 状态**（Qwen 3.5/3.6-family）：单 token decode 让每个递归层融合 GDN 的输出与其状态输入共用同一块内存，在 64 层的 Qwen 3.6-27B 上每 token 省去 48 次状态拷贝调度与约 302 MB 的状态读写流量。
 - **融合输出投影 + FFN**（Qwen 3.5/3.6-family）：对于 FullAttention 和 GatedDeltaNet 中的 dense FFN 层，`FusedOutProjFFN` 将输出投影、残差加法、post-attention RMSNorm 以及完整的 SwiGLU FFN（gate_up matmul + SiLU + down matmul + 残差加法）合并为单次 GGML 计算图调度，将每层 2 次 GPU 往返减少为 1 次。
 - **融合输出投影 + 归一化 + 路由器**（Qwen 3.5/3.6-family MoE）：`FusedOutProjNormRouter` 将 GatedDeltaNet 输出投影、残差加法、post-attention RMSNorm 和 MoE 路由器投影合并为一次调度。预计算的路由器 logits 随后由批量 MoE 内核直接消费，消除了每个 MoE 层的独立路由器调度。
-- **融合视觉编码器**（Qwen 3.5/3.6-family）：`FusedVisionAttention` 将 LayerNorm + QKV + 偏置 + 2D RoPE + 缩放点积注意力 + 输出投影 + 偏置 + 残差合并为一次 GGML 计算图调度（~8 个算子 → 1）。`FusedVisionMLP` 将 LayerNorm + up + 偏置 + GELU + down + 偏置 + 残差合并为一次调度（7 个算子 → 1）。两者结合将每个编码器块的 GPU 往返从约 15 次减少到 2 次。
+- **视觉塔作为一个图程序**（Qwen 3.5/3.6/3.8、Qwen3-VL、Qwen-Image-2.1 条件编码器）：`QwenVLVisionTower` 把 patch embedding、所有 block、合并器与 Qwen3-VL 的 DeepStack 抽头作为一个 `NetworkGraph` 程序，在每个执行器（GGML、MLX、直接 CUDA、托管 CPU）上运行。在 `ggml_cuda` 上，其线性层降为 TensorSharp 的 `tsg_linear_f16`（F16 操作数，F32 累加，偏置 / tanh GELU / 残差在 epilogue 中），attention 降为张量核视觉 attention kernel。
 - **融合权重投影**：同类型的 Q/K/V 投影融合为单次 QKV matmul；混合类型的 importance-matrix / UD 量化投影保持独立，以免产生数 GB 的 FP32 展开。gate 与 up 投影融合为单次 gate_up matmul。
 - **原生量化计算**：量化权重（Q4_K_M、Q6_K、Q8_0、IQ2_XXS、MXFP4、NVFP4 等）直接参与 matmul，无需展开为 FP32，节省内存与带宽。批量 `AddmmQuantBatch` 内核可在一次调度内完成对同一量化权重块的多个子矩阵 matmul。
 - **Direct CUDA 内核**：`cuda` 后端加速 fill/copy、unary ops、融合激活、RMSNorm、softmax、index select、因果掩码、RoPE/RoPEEx、cuBLAS GEMM，以及受支持的量化 matmul/get-rows；未覆盖算子会安全回退。

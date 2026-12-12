@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Threading;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
@@ -169,8 +170,11 @@ namespace TensorSharp.Models.Graph
             long elements = info.NumElements;
             long rows = elements / Math.Max(1, ne[0]);
             var flat = new GgufTensorInfo { Name = info.Name, Type = info.Type, Offset = info.Offset, Shape = new[] { (ulong)ne[0], (ulong)rows } };
-            if (ne.Length >= 2 && info.Type != GgmlTensorType.F32 && IsProductShape(info.Type, ne[0]) && KeepsBlocks(flat))
+            if (ne.Length >= 2 && info.Type != GgmlTensorType.F32 && (IsProductShape(info.Type, ne[0]) || IsFloatProductShape(info.Type, ne[0]))
+                && KeepsBlocks(flat))
             {
+                if (info.Type == GgmlTensorType.BF16 && BFloat16ProductsAsF16 && LoadBFloat16AsHalf(file, info, name, ne, rows) is { } half)
+                    return half;
                 long bytes = file.GetTensorByteCount(info);
                 IntPtr ptr = QuantizedWeight.AllocateBuffer(bytes);
                 try
@@ -382,6 +386,54 @@ namespace TensorSharp.Models.Graph
             }
         }
 
+        /// <summary>
+        /// A BF16 product weight as an F16 one: each value rounded to the nearest half (BF16's 7-bit mantissa fits F16's 10, so a
+        /// value in F16's normal range is exact; one below 6.1e-5 keeps F16's subnormal spacing of 6e-8). Null, nothing added,
+        /// where a value is beyond F16's range: the weight then stays BF16.
+        /// </summary>
+        private unsafe NetworkWeight LoadBFloat16AsHalf(GgufFile file, GgufTensorInfo info, string name, long[] ne, long rows)
+        {
+            long elements = info.NumElements;
+            byte[] raw = file.ReadTensorData(info);
+            if (raw.LongLength < elements * 2) return null;
+            long bytes = elements * 2;
+            IntPtr ptr = QuantizedWeight.AllocateBuffer(bytes);
+            int overflow = 0;
+            try
+            {
+                ushort* dst = (ushort*)ptr;
+                fixed (byte* srcBytes = raw)
+                {
+                    ushort* src = (ushort*)srcBytes;
+                    const long chunk = 1 << 20;
+                    long chunks = (elements + chunk - 1) / chunk;
+                    System.Threading.Tasks.Parallel.For(0L, chunks, c =>
+                    {
+                        long first = c * chunk, end = Math.Min(elements, first + chunk);
+                        for (long i = first; i < end; i++)
+                        {
+                            float v = BitConverter.Int32BitsToSingle(src[i] << 16);
+                            System.Half h = (System.Half)v;
+                            if (System.Half.IsInfinity(h) && !float.IsInfinity(v)) Interlocked.Exchange(ref overflow, 1);
+                            dst[i] = BitConverter.HalfToUInt16Bits(h);
+                        }
+                    });
+                }
+                if (overflow != 0)
+                {
+                    QuantizedWeight.FreeBuffer(ptr);
+                    return null;
+                }
+            }
+            catch
+            {
+                QuantizedWeight.FreeBuffer(ptr);
+                throw;
+            }
+            var q = new QuantizedWeight(ptr, bytes, (int)GgmlTensorType.F16, ne[0], rows);
+            return Add(new NetworkWeight(name, ne, (int)GgmlTensorType.F16, q, null));
+        }
+
         private static readonly HashSet<(BackendType, GgmlTensorType)> s_denseNoted = new();
 
         /// <summary>
@@ -390,8 +442,30 @@ namespace TensorSharp.Models.Graph
         /// bytes (MlxQuantizedOps.TryAddmmFloatWeight); any other format's products would run on the host. A format that is
         /// not kept is held as F32, noted once.
         /// </summary>
+        /// <summary>
+        /// Hold F16 and BF16 product weights as F32 tensors (set before loading): their products then run as dense F32 products
+        /// (the managed CPU executor's packed GEMM, which beat its F16 kernel 1,198 to 1,965 ms over a Qwen3.5-0.8B vision
+        /// tower's 4096-patch encode on an M5 Pro), at twice the bytes. Default off: the backend's rule.
+        /// </summary>
+        public bool FloatProductsAsF32 { get; set; }
+
+        /// <summary>
+        /// Hold BF16 product weights as F16 (set before loading) where the backend's F16 products are both faster and closer:
+        /// direct CUDA's prompt-size BF16 product rounds its activations to BF16 (8 significant bits), and ggml_cuda's BF16
+        /// products miss TensorSharp's F16 linear kernel. A tensor with a value beyond F16's range stays BF16.
+        /// </summary>
+        public bool BFloat16ProductsAsF16 { get; set; }
+
+        /// <summary>
+        /// Values a row an F16 or BF16 tensor needs (a multiple of this, at least 32) to be held as a product weight in its
+        /// format, set before loading; narrower or other rows stay dense (a conv kernel's). Default 32, the block formats'
+        /// rule; 8 keeps an FFN's 4304-wide down projection F16 where the backend's kernels take any multiple of 8.
+        /// </summary>
+        public int FloatProductWidthMultiple { get; set; } = 32;
+
         private bool KeepsBlocks(GgufTensorInfo flat)
         {
+            if (FloatProductsAsF32 && (flat.Type == GgmlTensorType.F16 || flat.Type == GgmlTensorType.BF16)) return false;
             bool keep = Backend == BackendType.Mlx
                 ? MlxQuantizedOps.CanPreloadDirectFloatType((int)flat.Type) || MlxQuantizedOps.IsFloatWeightType((int)flat.Type)
                 : ModelBase.ShouldStoreWeightQuantized(Backend, flat);
@@ -411,6 +485,11 @@ namespace TensorSharp.Models.Graph
         private static bool IsProductShape(GgmlTensorType type, long width)
             => width >= 32 && width % 32 == 0 && width % GgufFile.GetBlockSize(type) == 0;
 
+        /// <summary>An F16 / BF16 row of <paramref name="width"/> values held as a product weight under
+        /// <see cref="FloatProductWidthMultiple"/>.</summary>
+        private bool IsFloatProductShape(GgmlTensorType type, long width)
+            => type is GgmlTensorType.F16 or GgmlTensorType.BF16 && width >= 32 && width % Math.Max(1, FloatProductWidthMultiple) == 0;
+
         /// <summary>Row bytes of <paramref name="width"/> values of a GGUF type.</summary>
         internal static long RowBytes(int ggmlType, long width)
         {
@@ -418,6 +497,43 @@ namespace TensorSharp.Models.Graph
             long block = GgufFile.GetBlockSize(type);
             if (width % block != 0) throw new ArgumentException($"{type} rows hold whole blocks of {block} values; {width} is not");
             return width / block * GgufFile.GetTypeSize(type);
+        }
+
+        /// <summary>Drops weight <paramref name="name"/> (its device copies first, then its bytes); false where none is
+        /// loaded. A weight other weights view (<see cref="Reshaped"/>, <see cref="RowBlock"/>) must outlive them.</summary>
+        public bool Remove(string name)
+        {
+            NetworkWeight w;
+            lock (_sync)
+            {
+                if (_disposed || !_weights.Remove(name, out w)) return false;
+                if (w.Quantized != null && w.OwnsQuantized) QuantizedBytes -= w.Quantized.RawBytes;
+                if (w.Dense != null) DenseBytes -= w.Elements * sizeof(float);
+            }
+            Release(w);
+            return true;
+        }
+
+        /// <summary>
+        /// Drops the device copies a backend keeps of these weights by their host address (the GGML backends' pointer cache:
+        /// a resident copy on ggml_cuda / ggml_vulkan, a wrapped mapping on ggml_metal); the host bytes stay and the next
+        /// program binds them again. The copies other backends keep under a weight's cache key (direct CUDA's and MLX's
+        /// resident weights) are left. Returns how many weights it went through.
+        /// </summary>
+        public int ReleaseHostBoundCopies()
+        {
+            List<NetworkWeight> all;
+            lock (_sync)
+            {
+                if (_disposed || !DeviceResidency.KeepsHostCopies(Allocator)) return 0;
+                all = new List<NetworkWeight>(_weights.Values);
+            }
+            foreach (NetworkWeight w in all)
+            {
+                IntPtr data = w.Quantized != null ? w.Quantized.Data : TensorComputePrimitives.GetStoragePointer(w.Dense);
+                DeviceResidency.InvalidateHostCopy(Allocator, data);
+            }
+            return all.Count;
         }
 
         private void Release(NetworkWeight w)

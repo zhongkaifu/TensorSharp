@@ -19,7 +19,7 @@ sections and DeepStack.
 | GGUF architecture | `qwen3vl` (dense), `qwen3vlmoe` (mixture of experts) |
 | Source class | [`Qwen3VLModel`](../../TensorSharp.Models/Models/Qwen3VL/Qwen3VLModel.cs) |
 | Architecture plug-in | [`Qwen3VLArchitecture`](../../TensorSharp.Models/Models/Qwen3VL/Qwen3VLArchitecture.cs) |
-| Vision tower | [`Qwen35VisionEncoder`](../../TensorSharp.Models/Models/Qwen35/Qwen35VisionEncoder.cs) (the Qwen3-VL tower Qwen 3.5 / 3.6 also use), with its DeepStack mergers |
+| Vision tower | [`QwenVLVisionTower`](../../TensorSharp.Models/Models/Qwen35/QwenVLVisionTower.cs) (the Qwen3-VL tower Qwen 3.5 / 3.6 also use), with its DeepStack mergers |
 | Projector | the model's `mmproj` (`clip.projector_type = qwen3vl_merger`); found beside the model as `mmproj-Qwen3VL-30B-A3B-Instruct-F16.gguf`, `mmproj-F16.gguf` and similar, or passed with `--mmproj` |
 | Modalities | Text, image, video (`video_url`, sampled into timed frames) |
 | Thinking | Thinking checkpoints only (their template opens `<think>`); Instruct checkpoints have no reasoning block |
@@ -74,7 +74,7 @@ row (the final merger normalizes before merging) and projects it through fc1, ex
 model's width. The language model adds tap i to the residual stream at the media rows after decoder layer i.
 
 - The tower returns `[main | tap 0 | tap 1 | tap 2]` per media row (`ConcatenateDeepStack`), computed in the same
-  merged graph as the blocks on the GGML backends (`TSGgml_Qwen35VisionEncoderMergedBatchF32`).
+  graph program as the blocks on every backend (see the Qwen 3.5 page, § 4.5).
 - `Qwen3VLModel.SetVisionEmbeddings` hands the main part to the runtime's media rows and keeps the taps, anchored to
   the KV index of the forward that injects their media (`StandardDecoderModel.OnMediaInjected`), so a prefix-cache
   trim or a split prompt keeps them aligned.
@@ -97,9 +97,9 @@ patch, every patch is a `<t seconds><|vision_start|><|video_pad|>...<|vision_end
 as a whole against the processor's 25,165,824-pixel budget. TensorSharp also writes the sampled frame times as a line
 of text before the clip, which the Hugging Face processor does not.
 
-A clip's pairs are encoded together (`Qwen35VisionEncoder.EncodeVideoPairs`): their frames are decoded in parallel
-and, on the GGML backends, the merged graph stacks up to `TS_QWEN_VISION_BATCH_PATCHES` (8,192) patches of pairs per
-call, with attention kept within each pair. Loading the projector encodes one small blank frame pair on a GGML GPU
+A clip's pairs are encoded together (`QwenVLVisionTower.EncodeVideoPairs`): their frames are decoded in parallel
+and the tower's program stacks up to `TS_QWEN_VISION_BATCH_PATCHES` (8,192) patches of pairs per run, with attention
+kept within each pair. Loading the projector encodes one small blank frame pair on a GPU
 backend (`WarmUp`, about 0.4 s), so the first clip does not pay the tower's one-time device setup (about 10 s on CUDA
 beside the language model); `TS_QWEN_VISION_WARMUP=0` skips it. Beside a language model that serves routed experts
 from the host, the tower neither warms up nor keeps its device copies after a request's media are encoded (see the

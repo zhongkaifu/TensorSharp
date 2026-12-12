@@ -8,9 +8,9 @@ using TensorSharp.Models;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// The Qwen3-VL tower on GGML CUDA as it serves: one merged graph with the DeepStack mergers, ggml's vision rope, the
-/// tensor-core vision attention and the F16 linears (tsg_linear_f16: cuBLASLt GEMMs with the bias, tanh GELU and
-/// residual in the epilogue), and video pairs stacked in one graph. Against the managed CPU tower on the same pixels,
+/// The Qwen3-VL tower on GGML CUDA as it serves (<see cref="QwenVLVisionTower"/>): one program with the DeepStack mergers,
+/// ggml's vision rope, TensorSharp's tensor-core vision attention and F16 linears accumulated in F32 (tsg_linear_f16), and
+/// video pairs stacked in one program. Against the managed CPU tower on the same pixels,
 /// every column block ([main | tap 0 | tap 1 | tap 2]) stays inside the 3e-3 relative L2 the vision-embedding
 /// comparison gates on. TENSORSHARP_QWEN3VL_MMPROJ names the projector (or a directory holding it).
 /// </summary>
@@ -25,9 +25,9 @@ public sealed class Qwen3VLTowerCudaTests
         if (Directory.Exists(path)) path = TestGates.FindGguf(path, "mmproj")!;
         float[] a = Pixels(1), b = Pixels(2), c = Pixels(3), d = Pixels(4);
 
-        using var cuda = new Qwen35VisionEncoder(path, new GgmlAllocator(new GgmlContext([0], GgmlBackendType.Cuda), 0),
-            mergerGeluErf: true) { ConcatenateDeepStack = true };
-        using var cpu = new Qwen35VisionEncoder(path, new CpuAllocator(BlasEnum.DotNet), mergerGeluErf: true)
+        using var cuda = new QwenVLVisionTower(path, new GgmlAllocator(new GgmlContext([0], GgmlBackendType.Cuda), 0),
+            BackendType.GgmlCuda, mergerGeluErf: true) { ConcatenateDeepStack = true };
+        using var cpu = new QwenVLVisionTower(path, new CpuAllocator(BlasEnum.DotNet), BackendType.Cpu, mergerGeluErf: true)
             { ConcatenateDeepStack = true };
         Assert.True(cuda.DeepStackCount > 0, "a Qwen3-VL projector carries DeepStack mergers");
 

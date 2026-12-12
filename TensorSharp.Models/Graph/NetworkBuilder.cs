@@ -36,6 +36,7 @@ namespace TensorSharp.Models.Graph
         {
             _graph = graph;
             _b = new GraphProgramBuilder(record) { FloatProducts = graph.FloatProducts };
+            if (graph.WideTokenProducts) _b.MarkWideTokenProducts();
             _bindsHost = graph.Executor.Capabilities.BindsHostPointers;
         }
 

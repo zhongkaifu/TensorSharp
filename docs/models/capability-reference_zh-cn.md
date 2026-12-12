@@ -119,7 +119,7 @@ DeepSeek V4.1 把一个**块级**草稿器接入了同一套核心：它的 DSpa
 | 融合单调用 decode | 是（Gemma4ModelDecode） | 是（DiffusionModelDecode + lm-head tail） | 是（共享运行时每步一张图；GGML 后端重放上一步的图） | 是（共享运行时每步一张图） | 是（共享运行时每步一张图） | 否 | 是（GGML CUDA / Vulkan / Metal / CPU 上的常驻整模型 decode 图） |
 | 融合单调用 prefill | 是（整模型 NativeGemma4ModelVerify + 逐层 Gemma4LayerPrefill 回退） | prompt-KV prefill cache | 是（共享运行时每个提示块一张图） | 是（共享运行时每个提示块一张图） | 是（共享运行时每个提示块一张图） | 否 | 是（同一融合内核，分块并在设备端生成 causal+SWA 带状掩码） |
 | 批量 GPU MoE | 全 MoE 变体已支持（融合整模型 MoE decode/verify）；混合 dense+MoE 待实现 | 融合单 canvas MoE；并发请求由 diffusion scheduler 批处理 | 是（路由专家与门控共享专家在同一步的图中） | 是（路由专家在每步的图中以 `mul_mat_id` + `add_id` 计算） | 是 | n/a | n/a（稠密 FFN） |
-| 融合视觉编码器 | 标准 | 标准（沿用 Gemma 4） | 是（FusedVisionAttention + FusedVisionMLP） | n/a | 标准（RADIO ViT） | 标准（Pixtral） | 是（CUDA 上融合视觉块 + flash attention） |
+| 融合视觉编码器 | 标准 | 标准（沿用 Gemma 4） | 是（`QwenVLVisionTower`：每个后端上一个图程序；CUDA 上张量核 attention 与融合线性层） | n/a | 标准（RADIO ViT） | 标准（Pixtral） | 是（CUDA 上融合视觉块 + flash attention） |
 | 输出解析器 | `Gemma4OutputParser`（始终启用） | `Gemma4OutputParser`（始终启用） | `Qwen35OutputParser` | `HarmonyOutputParser`（始终启用） | `ChatMlOutputParser` | `PassthroughOutputParser` | `MuseGlimmerOutputParser`（始终启用） |
 
 ## 新增模型架构
