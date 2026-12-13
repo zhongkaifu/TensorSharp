@@ -1,11 +1,11 @@
 # GLM-5.3 Flash on the unified runtime and tensor executors
 
-Status: **stage S0's Mac part (this design + the legacy frozen on the Mac's synthetic lanes) done on
-`feature/glm53flash-unified`**, cut from `main` 94e7ffdc (after #487); S0's VM part (real-weight baselines, the CUDA/Vulkan
-synthetic lanes) is not run yet. Written 2026-12-13. ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with
-`TENSORSHARP_GGML_NO_UPDATE=1`. Every statement about TensorSharp comes from the code at 94e7ffdc unless it names a record;
-statements about CUDA speed and real-weight quality come from earlier campaigns' records (`docs/models/glm.md`, the
-2026-09-30 direct-CUDA campaign) until stage S0's VM part re-measures them.
+Status: **stage S0 done**: this design, the legacy frozen on the Mac's synthetic lanes and on the A40 VM's (`ggml_cuda`,
+`ggml_vulkan`, `cuda`), and the legacy's real-weight baselines on the VM ([§5.2](#52-real-weights-vm-s0-vm-measured)), on
+`feature/glm53flash-unified`, cut from `main` 94e7ffdc (after #487). Written 2026-12-13. ggml is upstream bb877c0c (v1.1.1),
+unchanged (AGENTS.md), built with `TENSORSHARP_GGML_NO_UPDATE=1`. Every statement about TensorSharp comes from the code at
+94e7ffdc unless it names a record; real-weight quality and speed come from §5.2's measurements (earlier campaigns' records,
+`docs/models/glm.md` and the 2026-09-30 direct-CUDA campaign, are context only).
 
 This document covers one piece of work, in stages:
 
@@ -423,23 +423,109 @@ native lanes on both fixtures** - the §2.1 defect measured: its greedy stream p
 the selection starts at cell 68), its `spec-rollback` stream at the first verify. The two native lanes' greedy tokens are equal
 on both fixtures; the Q8_0 and F32 fixtures part at step 29.
 
-Not frozen on the Mac: the `ggml_cuda`, `ggml_vulkan` and `cuda` lanes (S0-VM, same script); vision (no synthetic GLM-OCR mmproj
+Frozen on the A40 VM by S0-VM with the same script (two writer processes, byte-identical, and a second-process self-check
+each): `ggml_cuda` and `ggml_vulkan` (12 cases; uneven-call spread Q8_0 3.8e-2 / 4.7e-4, F32 5.5e-4 / 1.5e-4; aligned calls
+bit-equal) and `cuda` (the direct-CUDA engine refuses F32 experts, so the Q8_0 fixture's 6 cases only; uneven 4.0e-2, aligned
+bit-equal); the fixtures README holds the cross-lane record. Not frozen: vision (no synthetic GLM-OCR mmproj
 exists yet, and the legacy's managed text path drops images, so the vision goldens are S7's first step on `ggml_cpu` /
 `ggml_metal`, as DeepSeek's S7 did); the fused batched decode and slots (a serving property: the runtime is gated on its own
 content independence, S4); local TP and layer split (the legacy's `ggml_cpu` loopback TP needs `TS_GLM_TP_OVERSUBSCRIBE=1`,
 which tests may not set; S8 compares placements on the VM); the n-gram drafter through `SpeculativeDecoder` (its stream equals
 plain greedy by the legacy's own tests; the frozen script covers the verify/rollback numerics); MLX (no legacy).
 
-### 5.2 Real weights (VM, S0-VM)
+### 5.2 Real weights (VM, S0-VM, measured)
 
-Not run in this stage (no GPU here). The S0-VM job freezes the legacy on real weights, `ggml_cuda`, `cuda` and (if it loads)
-`ggml_vulkan`, with the same scripts' synthetic lanes first (`eng/validation/freeze-glm5next-goldens.sh ggml_cuda ggml_vulkan cuda`,
-seconds each), then: greedy continuations (>= 8 prompts x 128-256 tokens, plain greedy requests: top_k 1, top_p 1, repeat
-penalty 1); teacher-forced top-10 logprobs; **paired NLL over >= 20 windows of 4,096 tokens** (past `top_k + kpool - 1` = 2,051
-cached tokens, so the pooled selection runs; the 2026-09-30 lesson: 1,024-token windows never exercised it); image answers
-(mmproj-BF16); n-gram lossless + acceptance; prefill at 512 / 4K / 16K (/32K), decode at matched depth, TTFT, server C = 1/2/4/8,
-multi-turn exact-prefix reuse, load time (cold, evicted), memory; main's known full-suite failures on the cuda and vulkan pins.
-Hardware and quant: [§11](#11-hardware-risks-and-open-questions).
+Measured 2026-12-13 by the legacy (main 94e7ffdc, built Release with CUDA and Vulkan) on the campaign's VM: 4x A40 (46,068
+MiB, driver 595.112.07, CUDA 13.2; GPU0-1 and GPU2-3 on separate NUMA nodes, SYS between the pairs), Xeon Gold 6342, a
+200 GB memory cgroup and a **32.3-CPU quota** (`cpu.max`; `nproc` says 96), 1 TB NVMe overlay, Linux 6.8, .NET 11.0.101,
+ggml bb877c0c unchanged. Weights: `unsloth/GLM-5.3-Flash-GGUF` a38483c8, **UD-Q3_K_XL** (4 shards, 147,535,922,080 bytes) and
+`mmproj-F16.gguf` (the VM has F16, not the BF16 the plan named), every file checked against its LFS sha256. NVIDIA's Vulkan
+ICD enumerates the four A40s, so `ggml_vulkan` was measured too. Tools: `eng/TeacherForcedNll`,
+`eng/validation/tfnll-paired.py`, `glm53flash-serving-{bench,abba.sh,summary}`, `glm53flash-greedy-cases.py`,
+`run-full-suite-chunked.py`; the raw record is the ignored `artifacts/glm53/s0vm-report.md` (+ `artifacts/glm53/s0vm/`).
+
+**Placements.** `ggml_cuda --layer-split 4`, `cuda --layer-split 4` and `ggml_vulkan --layer-split 4` load at the defaults.
+**`--tp 4` does not**, on ggml_cuda or ggml_vulkan, at any context (refused at 1,048,576, 20,480 and 8,192 tokens: the
+loader estimates 40.1 GiB of weights a rank against 41.1 GiB usable after its 3 GiB `TS_GLM_VRAM_RESERVE_MB`; its advice is
+`--n-cpu-moe 5-6`). Loaded, a rank holds ~35.4 GiB (141.7 GiB over 4) and keeps 8.0-8.7 GiB free, so the estimate is ~4.7 GiB
+high. The TP baselines (**tp4-fit**) therefore run `TS_GLM_VRAM_RESERVE_MB=1024` with every routed expert in VRAM (the
+segmented TP path); the `--n-cpu-moe` TP path was not measured. Every serving run sets `MAX_CONTEXT=20480`: left alone the
+layer split sizes the context to fill VRAM (561,152 tokens), a sequence slot then costs 2.5 GiB on device 0 and a second one
+does not fit, so prefix reuse and C = 4 stop working.
+
+**Quality** (teacher-forced NLL, the second half of each window scored: one prompt forward of ctx/2 - 1 tokens, then decode;
+corpus = main's `docs/*.md` concatenated in name order, 445,970 tokens; paired against `ggml_cuda` layer split 4):
+
+| lane / placement | ppl 20 x 4,608 (46,080 scored) | top-1 | ppl ratio, t | argmax agree | McNemar p | mean \|dNLL\| | top-10 \|dlogprob\| | ppl 20 x 1,024 |
+|---|---|---|---|---|---|---|---|---|
+| `ggml_cuda` ls4 | **8.5751** | 54.79% | - | - | - | - | - | **10.4232** |
+| `cuda` ls4 | **8.5874** | 54.86% | 1.0014, 1.33 | 93.1% | 0.39 | 0.127 nat | 0.230 | **10.4452** (1.0021, t 0.78) |
+| `ggml_cuda` tp4-fit | **8.5889** | 54.98% | 1.0016, 1.04 | 93.3% | **0.0076** | 0.129 nat | 0.234 | not run |
+| `ggml_vulkan` ls4 (10 chunks) | **9.0533** (ls4 on the same 10: 9.0197) | 53.25% | 1.0037, 1.09 | 92.0% | 0.21 | 0.144 nat | 0.248 | not run |
+
+A repeat of the first 2 chunks in a fresh process is **bit-identical** on ggml_cuda ls4, cuda ls4 and tp4-fit. Vulkan takes 473 s
+a chunk (decode slows with depth), so it has 10 chunks, not 20. Two legacy placements already part at McNemar p < 0.01 (ls4 vs
+tp4-fit, tp4 the better one) and agree on 93% of argmaxes with 0.13 nat mean |dNLL| a token: §6.1's real-weight gates must
+compare a runtime placement with **the same legacy placement**, never across placements.
+
+**Greedy references** (8 fixed prompts, <= 256 tokens, think:false - served at effort low - greedy pinned on the server):
+identical across every round of every placement; teacher-forced with TeacherForcedNll `--cases` (prompt rendered as the
+server renders it) the argmax is the generated token at **every** position on ggml_cuda ls4, tp4-fit, cuda ls4 and vulkan ls4
+(the files carry the top-10 and the top-2 margin per token for the near-tie rule). Across placements the streams part within
+8-475 characters on 7 of 8 prompts. **Image answers** (`mmproj-F16`, the 4 labeled images of `eng/minimax-m3-bench-media`): 4/4
+on ggml_cuda ls4, tp4-fit, cuda ls4 and vulkan ls4, 2 rounds each, same answers.
+
+**Speed** (`glm53flash-serving-bench.py`, median over rounds of each round's median, (min-max over rounds); 3 rounds on the CUDA
+lanes, 2 on Vulkan; prompts sized by the server's own count, a different body per repeat, the same in every arm; greedy;
+`--no-prefix-cache` except the reuse session; the cold load after evicting the shards from the page cache, 150 -> 6 GB):
+
+| metric | ggml_cuda ls4 | ggml_cuda tp4-fit | cuda ls4 | ggml_vulkan ls4 | ggml_vulkan tp4-fit |
+|---|---|---|---|---|---|
+| load cold, ready / loader (s) | 29.3 / 26.3 | 30.3 / 27.3 | 26.8 / 23.2 | 41.9 / 37.9 | 35.8 / 33.0 |
+| load warm, ready / loader (s) | 27.3 / 24.5 | 12.9 / 9.9 | 8.4 / 5.0 | 30.6 / 27.2 | 19.6 / 16.6 |
+| decode, short prompt (tok/s) | 33.00 (32.98-33.03) | 35.07 (34.49-35.73) | 32.90 (32.90-32.91) | 12.45 (10.88-14.02) | 15.99 (15.99-16.00) |
+| TTFT, short prompt (ms) | 254 | 342 | 361 | 1,141 | 421 |
+| prefill ~512 / 2K / 4K / 16K (tok/s) | 599 / 762 / 748 / 646 | 669 / 748 / 778 / 710 | 534 / 951 / 969 / 874 | 187 / 296 / 288 / 255 | 582 / 814 / 800 / 692 |
+| TTFT ~16K (ms) | 25,380 | 23,098 | 18,743 | 64,314 | 23,712 |
+| decode after ~512 / 4K / 16K (tok/s) | 32.9 / 29.1 / 22.2 | 34.7 / 29.5 / 22.1 | 32.3 / 30.2 / 29.8 | 13.9 / 12.5 / 4.2 | 16.7 / 14.2 / 14.5 |
+| C = 4 aggregate (tok/s) | 31.9 (31.9-32.0) | 30.2 (29.0-30.5) | 28.3 (28.3-28.3) | 11.0 | 14.7 |
+| n-gram prompts plain / `--spec-type ngram` (tok/s) | 33.1 / 38.8 | 36.4 / 19.9 | 32.6 / 67.5 | 7.0 / 12.9 | 16.5 / 2.5 |
+| n-gram acceptance | 98.6% | 98.5% | 98.5% | 98.3% | 98.6% |
+| multi-turn reuse (tokens from the cache: turn 1, turn 2) | 2,126/2,142 (TTFT 216 vs 3,016 ms), 0/2,248 | 0, 0 | 0, 0 | 0, 0 | 0, 0 |
+| VRAM peak per GPU, any session (MiB of 46,068) | 39,334 / 38,997 / 38,805 / 36,693 | 42,428 / 41,919 x3 | 37,655 / 37,171 / 36,515 / **44,585** | 38,729 / 38,573 / 38,032 / 36,301 | 41,166 / 40,654 x3 |
+| free after load (GiB) | 9.7 / 10.1 / 10.2 / 12.1 | 8.0 / 8.5 x3 | (9.7 GiB of F16 prefill copies) | 10.0 / 10.4 / 10.4 / 12.3 | 8.2 / 8.7 x3 |
+| host RSS peak (GiB) | 2.0 | 3.4 | 2.1 | 2.0 | 2.1 |
+
+Run-to-run spread (max - min over rounds, of the median): cuda ls4 <= 0.4% on every metric; ggml_cuda ls4 <= 0.3% on decode
+and C = 4, 0.3-1.7% on prefill (512: 1.7%) - §6.2's x0.98 band holds where the spread is <= 1%; tp4-fit spreads 1-11% (decode
+after 4K 10.5%, TTFT short 11.2%), so its bands sit at §6.2's x0.95 floor; Vulkan ls4 decode spreads 8-25%. n-gram output equals plain greedy on every placement and round (lossless). C = 4 brings no
+aggregate gain on any placement (the legacy runs the server's PerSequence plan). The legacy's prefix reuse works on ggml_cuda
+layer split only, for a reply the client sends back as received with no reasoning; a reply whose reasoning comes back inside
+`<think></think>` is not reused, nor is anything on cuda, TP or Vulkan.
+
+**Main's known full-suite failures on the VM** (`run-full-suite-chunked.py`: every `InferenceWeb.Tests` class in 28 chunks of
+40 plus a remainder chunk, which ran 0 tests; ts-base = main 94e7ffdc; every failing group re-run alone in a fresh process):
+
+* **cuda pin** (`TS_TEST_GGML_BACKEND=cuda`, 66 min): 17,011 passed, **5 failed**, 997 skipped, no chunk aborted. Reproduced
+  alone (deterministic here): `HostPinLifetimeTests.AReloadedModelLocksWhatTheFirstLoadLockedAndNoMore` and
+  `.AModelDisposedBesideALiveOneGivesBackOnlyItsOwnLocks` ("the prompt streamed no locked experts"),
+  `Qwen35RuntimeTests.TradedOutExpertsAreLockedBeforeTheyLeaveTheTierWithoutPackedCopiesOnDirectCuda` ("no trade was made"),
+  `Qwen35RuntimeTests.DirectCudaTensorParallelDecodeReplaysItsRecording(dense)` ("0 recordings, 0 replays"). **Order-dependent**
+  (failed in its chunk, passes alone): `PendingDeviceCopyTests.AFailedPreloadLeavesNoUnwrittenDeviceCopy`. The GLM classes gated
+  on `TS_TEST_GLM_CUDA=1` (9 classes, run apart): 28 passed, 0 failed, 11 skipped.
+* **vulkan pin** (`TS_TEST_GGML_BACKEND=vulkan`, 65 min): 16,440 passed, **28 failed**, 1,277 skipped, no chunk aborted; all 28
+  reproduce alone: MiniMax-H3 denoiser/LoRA/Turbo tests x18 (the product refuses ggml_vulkan: `NotSupportedException`, a test
+  gate gap), **`RaonRuntimeTests` x3 on the ggml executor (relL2 NaN: `PinnedGgmlBackendMatchesTheManagedBackend`,
+  `CheckpointsContinueExactly`, `ChunkedPrefillMatchesOneChunk`)**, `SharedRuntimeConformanceTests` qwen3vl (relL2 1.31e-3),
+  `GptOssRuntimeTests` x2 (mxfp4 host experts 0.157, mixed q/k/v 2.8e-2), `DiffusionGemmaRuntimeTests.GgmlMatchesManaged`
+  (2.6e-2), `Qwen35RuntimeTests` x3 (the two direct-CUDA ones above, and `HostExpertScaleSidecarsApplyToPrefillAndDecode`
+  NVFP4 untiered 3.0e-2 > 2e-2). Raon is the runtime's KDA template family (§3): its NaN on ggml_vulkan is the first thing the
+  GLM runtime family's Vulkan lane must rule out (the legacy's own Vulkan KDA, `ggml_gated_delta_net_ext`, scores normally).
+
+Not measured: `--n-cpu-moe`/`--cpu-moe` placements (on any backend, and the TP refusal's own advice); multi-node; 32K prompts and
+C = 1/2/8 (only C = 4; the 20,480-token cap keeps TP comparable); `ggml_vulkan` NLL past 10 chunks and at 1,024, and its tp4-fit
+greedy cases; UD-Q4_K_XL (the 2026-09 6x A40 records stay context); the KDA verify snapshot memory (D3) on its own; the BF16
+mmproj.
 
 ## 6. Gates
 
@@ -605,10 +691,10 @@ If the coordinator prefers removing every `TS_GLM_*` from Flash's reach by name 
   * **Host:** RAM >= the file for a warm page cache (the loaders read through it; the legacy's cold-load figures assume it), so
     **>= 200 GB for UD-Q4_K_XL** (more with host experts: the mapped experts stay resident); disk >= 200 GB for the file +
     ~140 GB if UD-Q3_K_XL is kept beside it + mmproj + two builds and logs: **~400 GB**.
-  * **The campaign's box** (4x A40 46,068 MiB, 96 cores, 200 GB cgroup, 1 TB NVMe overlay, CUDA 13.2, driver 595; pairs SYS, no
-    fast P2P) holds every legacy placement only at UD-Q3_K_XL (D6): 34.4 GiB a device at `--layer-split 4` and on direct CUDA,
-    ~34 + 5-8 GiB a rank at `--tp 4` (tight; estimate; the load's own refusal message decides). UD-Q4_K_XL on that box runs
-    ggml_cuda with `--n-cpu-moe` only.
+  * **The campaign's box** (4x A40 46,068 MiB, 96 cores under a 32.3-CPU quota, 200 GB cgroup, 1 TB NVMe overlay, CUDA 13.2,
+    driver 595; pairs SYS, no fast P2P) holds every legacy layer split at UD-Q3_K_XL (D6); **`--tp 4` loads only with
+    `TS_GLM_VRAM_RESERVE_MB=1024`** (measured, §5.2: the loader's estimate is ~4.7 GiB a rank high and refuses at the defaults;
+    loaded, a rank keeps 8.0-8.7 GiB free). UD-Q4_K_XL on that box runs ggml_cuda with `--n-cpu-moe` only.
 * **Risks.** (1) KDA prompts: upstream ggml-cuda's chunked MMA GDN path is scalar-g only (`gated_delta_net.cu:371`), and the
   CUDA executor's WY chunked path skips KDA (`CudaGraphExecutor.cs:3430`): both the legacy ggml_cuda lane and the runtime run
   per-token KDA scans in prefill; the direct-CUDA engine has its own KDA scan kernels, so the `cuda` lane's prefill gate is S6's

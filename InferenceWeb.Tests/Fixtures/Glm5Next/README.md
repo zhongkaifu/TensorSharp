@@ -36,9 +36,8 @@ backends) before any stage changed shared code, so the runtime family can be hel
   2,048, n_ubatch 1,024): `ggml_cuda` (device 0 of four visible; F16 cache rows), `ggml_vulkan` (NVIDIA's Vulkan ICD, device 0
   of four; F16 cache rows) and `cuda` (the direct-CUDA engine `GlmCudaEngine`; F16 cache rows; **the Q8_0 fixture only**: its
   expert kernels decode no F32 and it refuses `g5n-f32` by name, so the runtime's CUDA lane has no legacy reference on the F32
-  fixture). Every case ran twice in each writer process; `ggml_cuda` and `ggml_vulkan` came from two writer processes with
-  byte-identical cases, `cuda` from one; the second-process self-checks reproduced every output byte for byte (12/12, 12/12,
-  6/6).
+  fixture). Every case ran twice in each writer process; each lane came from two writer processes with byte-identical cases, and
+  the second-process self-checks reproduced every output byte for byte (12/12, 12/12, 6/6).
 
 Spreads measured at the freeze (relative L2 of the logits, worst output; `TheChunkingSpreadsOfEachLane`,
 `TheFrozenLanesSpread`):
