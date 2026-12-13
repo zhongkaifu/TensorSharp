@@ -495,7 +495,9 @@ def session(args, name, extra, corpus, out_dir, evict_first):
         log = srv.log_text()
         res["loader_lines"] = LOAD_RE.findall(log)
         res["placement_lines"] = [l for l in log.splitlines() if re.search(r"\[glm(-cuda)?\]\s+(device|context|rank|tp|tensor|layer)", l)][:40]
-        res["warnings"] = [l for l in log.splitlines() if re.search(r"fallback|unavailable|preempt|waits for capacity|has no GPU implementation|OutOfMemory|out of memory", l, re.I)][:40]
+        res["warnings"] = [l for l in log.splitlines()
+                           if re.search(r"fallback|unavailable|preempt|waits for capacity|has no GPU implementation|OutOfMemory|out of memory", l, re.I)
+                           and not re.search(r"userInput=|assistantOutput=|fullInput=", l)][:40]
         res["memory_samples"] = rec.samples
         srv.stop()
         res["exit_code"] = srv.proc.returncode

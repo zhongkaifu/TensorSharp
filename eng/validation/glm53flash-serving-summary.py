@@ -105,7 +105,8 @@ def round_metrics(run):
         m["load_vision_loader_s"] = loader_seconds(vision.get("loader_lines", []))
     m["placement_lines"] = plain.get("placement_lines", [])[:12]
     m["loader_lines"] = plain.get("loader_lines", [])
-    m["warnings"] = sorted(set(plain.get("warnings", []) + spec.get("warnings", []) + reuse.get("warnings", [])))[:10]
+    m["warnings"] = sorted({w for w in plain.get("warnings", []) + spec.get("warnings", []) + reuse.get("warnings", [])
+                            if not re.search(r"userInput=|assistantOutput=|fullInput=", w)})[:10]
     m["greedy_texts"] = [r["thinking"] + "␟" + r["content"] for r in g]
     return m
 
