@@ -447,7 +447,9 @@ All logs, reports and snapshots go to the ignored `artifacts/` or `docs/validati
 device, the driver and file sha256s; a skipped or unavailable scenario is reported as **not run**. Tests never set process
 environment variables; options vary through model seams.
 
-### 6.1 Quality (per lane, against that lane's frozen legacy; lanes are never compared with each other)
+### 6.1 Quality (per lane, against that lane's frozen legacy)
+
+Lanes are never compared with each other, except where D1 names the reference.
 
 * **Synthetic F32 fixture** (`g5n-f32`): runtime vs frozen legacy per output, relative L2 and largest difference over the
   largest value, bound **max(10 x the lane's legacy uneven-chunking spread, 1e-4)**: `cpu` 1e-4, `ggml_cpu` 1e-4,
