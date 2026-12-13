@@ -1456,17 +1456,8 @@ namespace TensorSharp.Models
             if (_maxSequenceStepRows != int.MaxValue && chunks.Any(c => c != null && c.Length > _maxSequenceStepRows))
                 return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO);
             // A prompt step whose compute would not fit the device's room runs in rounds that do (PromptRowsWithinRoom).
-            int roomRows = PromptRowsWithinRoom(chunks);
-            if (roomRows != int.MaxValue)
-            {
-                int sequences = Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows }));
-                int perSequence = Math.Max(MinMemoryPromptStepRows, roomRows / sequences / MinMemoryPromptStepRows * MinMemoryPromptStepRows);
-                if (chunks.Any(c => c != null && c.Length > perSequence))
-                {
-                    PromptStepsNarrowedForRoom++;
-                    return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, Math.Min(perSequence, _maxSequenceStepRows));
-                }
-            }
+            if (PromptRoundRows(chunks) is int narrowed and > 0)
+                return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, narrowed);
             (long Prompt, long PerOp, long MoeStream, long Kept) arenasBefore = MeasuresPromptRows(chunks, out int promptRows)
                 ? GgmlBasicOps.SharedArenaBytes() : default;
             try
@@ -1478,7 +1469,11 @@ namespace TensorSharp.Models
             // (Not on nodes: one node's retry would run steps its peers do not.)
             catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && !SlotApiAcrossNodes)
             {
+                LearnPromptRowBytesFromFailure(ex.Message, chunks);
                 FreeGraphMemory();
+                // What the failed step asked for now sizes it: it runs in rounds the device's room holds.
+                if (PromptRoundRows(chunks) is int fitted and > 0)
+                    return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, fitted);
                 try { return TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO); }
                 catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count > 1)
                 {
@@ -1743,6 +1738,40 @@ namespace TensorSharp.Models
             return rows <= fits ? int.MaxValue : (int)Math.Min(fits, int.MaxValue - 1);
         }
 
+        /// <summary>The rows a sequence's piece takes in the rounds a prompt step runs in for the device's room
+        /// (<see cref="PromptRowsWithinRoom"/>); 0 where the step runs whole.</summary>
+        private int PromptRoundRows(IReadOnlyList<int[]> chunks)
+        {
+            int roomRows = PromptRowsWithinRoom(chunks);
+            if (roomRows == int.MaxValue) return 0;
+            int sequences = Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows }));
+            int perSequence = Math.Max(MinMemoryPromptStepRows, roomRows / sequences / MinMemoryPromptStepRows * MinMemoryPromptStepRows);
+            if (!chunks.Any(c => c != null && c.Length > perSequence)) return 0;
+            PromptStepsNarrowedForRoom++;
+            return Math.Min(perSequence, _maxSequenceStepRows);
+        }
+
+        private static readonly System.Text.RegularExpressions.Regex AllocationMiB =
+            new(@"allocating ([0-9]+(?:\.[0-9]+)?) MiB", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        /// <summary>
+        /// A prompt step that found no device memory: the largest allocation its message names (the graph's arena, as ggml-cuda
+        /// logged it) over its rows teaches the bytes a prompt row takes, as a step that ran would have. DeepSeek V4.1's first
+        /// prompt step of four 512-row chunks asked 6.3 GB with 5.6 GB free, before any step had taught the rate.
+        /// </summary>
+        private void LearnPromptRowBytesFromFailure(string message, IReadOnlyList<int[]> chunks)
+        {
+            if (!MeasuresPromptRows(chunks, out int rows) || rows < MinMemoryPromptStepRows || message == null) return;
+            double most = 0;
+            foreach (System.Text.RegularExpressions.Match m in AllocationMiB.Matches(message))
+                if (double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double mib)) most = Math.Max(most, mib);
+            long perRow = (long)(most * 1048576.0) / rows;
+            if (perRow <= _promptBytesPerRow) return;
+            _promptBytesPerRow = perRow;
+            Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"[{Config.Architecture}] a prompt row takes about {perRow / 1024.0:F0} KiB of compute (a {rows}-row step asked {most:F0} MiB and found no room)."));
+        }
+
         /// <summary>The room a narrowest prompt step wants beyond the shared arena a step regrows in place (0 where nothing was learned).</summary>
         private long NarrowestGgmlPromptStepBytes()
         {
@@ -1768,7 +1797,9 @@ namespace TensorSharp.Models
             ClearGraphCache();
             if (IsGgmlBackend) GgmlBasicOps.ReleaseKeptArenas();
             DropIdleSlotDeviceCopies();
-            if (_backend == BackendType.GgmlCuda)
+            // Not where experts run at host seams: their streamed segments keep tensors in the shared arenas past a step's graph,
+            // and freed under them DeepSeek V4.1's tiers asserted in host_moe_split_hot_routes (a tensor with no buffer).
+            if (_backend == BackendType.GgmlCuda && (HasDFlash || !AnyExpertLayerOffloaded()))
             {
                 // This runs between graph attempts, when a one-shot plan can no longer refer to the shared arena.
                 // The native run guard cannot free that arena while a plan bound to it is waiting to execute. The arena is a
