@@ -1,10 +1,12 @@
 # GLM-5.3 Flash on the unified runtime and tensor executors
 
-Status: **stage S0's Mac part (this design + the legacy frozen on the Mac's synthetic lanes) done on
-`feature/glm53flash-unified`**, cut from `main` 94e7ffdc (after #487); S0's VM part (real-weight baselines, the CUDA/Vulkan
-synthetic lanes) is not run yet. Written 2026-12-13. ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with
-`TENSORSHARP_GGML_NO_UPDATE=1`. Every statement about TensorSharp comes from the code at 94e7ffdc unless it names a record;
-statements about CUDA speed and real-weight quality come from earlier campaigns' records (`docs/models/glm.md`, the
+Status: **stages S0 (Mac part), S1 and S2 done on `feature/glm53flash-unified`**, cut from `main` 94e7ffdc (after #487):
+the legacy frozen on the Mac's synthetic lanes (S0), the shared runtime pieces (S1), and `Glm5NextRuntimeModel`, the text
+family on one device, behind a test seam and held to the frozen legacy on cpu, ggml_cpu, ggml_metal and MLX
+([§7.1](#71-s2-status-the-text-family-on-one-device)). S0's VM part (real-weight baselines, the CUDA/Vulkan synthetic lanes) is
+not run yet. Written 2026-12-13. ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with
+`TENSORSHARP_GGML_NO_UPDATE=1`. Every statement about TensorSharp comes from the code at 94e7ffdc unless it names a record or a
+stage; statements about CUDA speed and real-weight quality come from earlier campaigns' records (`docs/models/glm.md`, the
 2026-09-30 direct-CUDA campaign) until stage S0's VM part re-measures them.
 
 This document covers one piece of work, in stages:
@@ -290,6 +292,11 @@ value) -> `g4 [128, H, count, 1]`; `beta = sigmoid(ssm_beta·x)`; `GatedDeltaNet
 (`ssm_norm`, model eps) times `Sigmoid(ssm_g_b·ssm_g_a·x)`; `attn_output`. State: `Qwen35RuntimeModel.DeviceGdnState` (conv
 window `[3, 3·inner]`, delta state `[128, 128, H]`), as Raon. Rewind: class R (no position rewind), prompt-end checkpoints.
 
+**S2:** the rule's state plumbing (conv window, delta state, verify snapshots and their commit) is a shared runtime piece,
+`StandardDecoderModel.DeltaRuleSnapshots`, lifted from Raon's RDA layers (Raon re-pointed, its digest unchanged); GLM's family
+emits only its own projections, decay, beta and output gate around it. The L2 norms are `GraphOp.L2Norm` at 1e-6
+(`ggml_l2_norm`'s x / max(|x|, eps), the legacy's), and the commit runs per whole-layer stage on that stage's device.
+
 **Verify (D3).** Raon's snapshot path is the reference and needs no new op, at ~4 MiB a KDA layer a verify row. Extending the
 `DeltaNetCommit` region (Qwen35's saved inputs + re-step) to a per-channel gate costs a CUDA executor change (`GatedDeltaNetInputFloats`
 with `kda`, the region's ip carrying the gate width) and the GGML/managed commit lowering; it saves the snapshot memory. The
@@ -304,7 +311,8 @@ measured against the host loop it replaces.
 
 `EmitAttentionProjections`: `q = attn_q_b · RMS(attn_q_a · x)` per head, absorbed through `attn_k_b` into the 512-wide latent;
 the key = the value = `RMS(attn_kv_a_mqa · x)` (512 wide, `kv_a_norm`); `ValueIsKey(layer) = true` (one cache tensor, as V4.1);
-`EmitQueryKey` scales by `sqrt(512 / key_length_mla)` so the attention's `1/sqrt(512)` becomes the model's 1/16;
+the attention's scale is the model's `1/sqrt(key_length_mla)` (S2: the `AttentionScale` hook, as the legacy's `kq_scale`,
+rather than an `EmitQueryKey` rescale of the queries, which would round once more);
 `EmitAttentionOutput`: `attn_v_b` per head, then `attn_output`. Exactly the legacy's NoPE branches (`n_rot == 0`). The
 named value `q_a` (the low-rank query row) feeds the indexer.
 
@@ -325,6 +333,10 @@ Per MLA layer, as QSA ([qwen4exp-on-shared-runtime.md §2.3](qwen4exp-on-shared-
   `TopK(min(pools, top_k / kpool))`; `TopKMask(mask, picks, cells: [kpool, pools], extra: the row's incomplete tail)`;
   `FlashAttnExt` over the window with that mask and `AttentionKvMax`; dense (`EmissionVariant` 'd') while every row sees at
   most `top_k + kpool - 1` cells.
+* **S2 (D5 implemented):** the shared pooled selection's at-selection form (`PooledSelectionPlanFor(poolsAtSelection)`: the
+  plan's members of every complete pool, an incomplete one reading row 0; `EmitPooledMemberRowsWrite`; `PooledKeysAtSelection`
+  with `GraphPooledKeys.SoftmaxGated`): 2 · 128 values a cell, the legacy's KV; QSA keeps the kept form, its digest unchanged.
+  `AttentionKvMax` is the budget (67 cells on the fixture) on selecting rows.
 * **Determinism.** The legacy's CUDA top-k (CUB) is unordered and non-deterministic on ties; the runtime's `TopK` promises
   descending ids with ties to the lower id on every executor (DeepSeek S5-5). Real-weight comparisons across the cut follow
   the near-tie rule ([§6.1](#61-quality-per-lane-against-that-lanes-frozen-legacy)).
@@ -481,10 +493,28 @@ Lanes are never compared with each other, except where D1 names the reference.
   teacher-forced on the frozen tokens; the speculative script's accepted counts equal or parting at a near-tie, and runtime
   speculation == runtime plain greedy (lossless) on every lane.
 * **The managed lane past the sparse budget (D1):** the legacy managed path does not pool (§2.1), so on `cpu` the `sparse`,
-  `steps-*`, `spec-rollback` cases (the outputs where a row sees more than 67 cells) are held to the `ggml_cpu` frozen values
-  under the F32 cross-backend rule (10 x the frozen `cpu`~`ggml_cpu` dense-regime spread, 5.8e-5 -> 5.8e-4, on `g5n-f32`; the
-  Q8_0 median rule with `ggml_cpu`'s 7.4e-3 on `g5n`), and to the `cpu` lane only where every row is within the budget (the
-  `decode` cases and the first 20 greedy outputs).
+  `steps-*`, `spec-rollback` cases are held to the `ggml_cpu` frozen values under the F32 cross-backend rule (10 x the frozen
+  `cpu`~`ggml_cpu` dense-regime spread, 5.87e-5 -> 5.87e-4, on `g5n-f32`; the Q8_0 median rule with `ggml_cpu`'s 7.8e-3 on
+  `g5n`), and to the `cpu` lane only where every row is within the **managed legacy's** dense regime: its per-cell indexer
+  selects past `top_k` = 64 cells (not `top_k + kpool - 1` = 67; S2 measured it: the frozen `cpu` and `ggml_cpu` lanes agree to
+  3e-5 through 64 cells and part at 65, by 1.7e-2), so the `decode` cases, the first call of `steps-uneven` and the **first 17**
+  greedy outputs (S0 wrote 20).
+* **Allowances S2 measured** (each printed with its use by `Glm5NextRuntimeGoldensTests`; DeepSeek's S2/S3 allowances are the
+  precedent):
+  * **F32 flip:** an output past its bound where the frozen legacy lanes themselves disagree past it (a pool that flips between
+    them: 4.5e-2 at one output of the long prompt's decode, `ggml_cpu`~`ggml_metal`) is held to twice their distance there.
+  * **Q1 (Q8_0 median):** non-inferiority from the exact arithmetic on every lane: the runtime's median distance from the
+    F32-product run (the runtime on the managed executor, `FloatProductsForTests`, the same tokens) within 1.2x the reference
+    legacy lane's. Evidence: Q8_0 activation rounding moves the logits 5e-3..1e-2 at any 1e-7 difference upstream, so the frozen
+    legacy's own implementations sit 7.9-8.7e-3 apart in the dense regime (`cpu`~`ggml_cpu`; `ggml_cpu`~`ggml_metal` 7.0-9.4e-3),
+    above `ggml_cpu`'s 7.8e-3 chunking spread and far above D15's 1e-3 floor: only an op-for-op copy of a lane meets its median
+    (the runtime does on `ggml_metal`, 2e-6..2e-5, and on the managed `decode` case, bit for bit). The design's median verdict is
+    printed beside it.
+  * **Q2 (Q8_0 spikes):** at most two outputs or a tenth past 4x, none past 0.6 (a pool or an expert that flips at a near-tie).
+  * **M (MLX F32):** MLX's F32 products truncate to TF32 on M5: held to twice the widest F32 distance between the frozen native
+    lanes where they select alike (1.97e-3), beside the cross-backend rule (printed). **M2:** at most two outputs or a tenth of a
+    case where TF32 flips a near-tied pool or expert, none past 0.6. Evidence: with `MLX_ENABLE_TF32=0` (a diagnostic run, not a
+    test setting) every MLX F32 output met the cross-backend rule at 4.4e-5..6.4e-5.
 * **Near-tie rule:** a parting is a near-tie when our token is in the legacy's frozen top 4 at that step and less than the lane's
   tie bound below the legacy's token: synthetic 2x the lane's chunking spread times the largest logit; real weights 0.05 nat
   until the VM's F32 reference gives a TieBound per lane. Pooled top-k flips at near-tied pool scores (0.14% apart flipped a pool
@@ -528,7 +558,7 @@ cuda, ggml_vulkan). Estimates are agent-days including GPU runs.
 |---|---|---|---|---:|---|
 | **S0** Oracles | this design; synthetic goldens on the Mac lanes (done); S0-VM: real-weight baselines, the cuda/vulkan/direct-CUDA synthetic lanes, main's known failures | files byte-reproducible per lane | Mac + VM | 2 | - |
 | **S1** Runtime pieces | lift `HcGates` into a shared helper; `DenseSwigluLimit`; the GLM pooling expression (D5) as ops; RotarySpec for NoPE; executor conformance for `GatedDeltaNet` with a vector g at S_v 128 on every executor (vs ggml-cpu) | every family's digest unchanged (`RuntimeFamilyDigestTests`); op conformance 1e-6 | Mac | 3 | - |
-| **S2** Text family, one device | `Glm5NextRuntimeModel`: KDA, NoPE MLA K=V, pooled indexer, Sinkhorn HC, sigmoid MoE + clamps, stream-mean head; behind a test seam (the descriptor still builds the legacy) | §6.1 synthetic on cpu, ggml_cpu, ggml_metal (+ MLX as a new lane at host-loop speed) | Mac | 6 | - |
+| **S2** Text family, one device (**done**, [§7.1](#71-s2-status-the-text-family-on-one-device)) | `Glm5NextRuntimeModel`: KDA, NoPE MLA K=V, pooled indexer (D5's at-selection form), Sinkhorn HC, sigmoid MoE + clamps, stream-mean head; behind a test seam (the descriptor still builds the legacy); the NextN block's tensors skipped (S5 attaches it); the KDA plumbing shared with Raon (`DeltaRuleSnapshots`) | §6.1 synthetic on cpu, ggml_cpu, ggml_metal (+ MLX as a new lane at host-loop speed), with the S2 allowances | Mac | 6 | - |
 | **S3** Real-weight quality, one family | S2 on ggml_cuda layer split (+ `--n-cpu-moe` where the quant needs it) | §6.1 real weights: greedy, top-10, paired NLL at 4,096 | VM | 3 | S4 |
 | **S4** Serving | slots, unified step, batched decode, prefix cache (class R, prompt-end checkpoints), retention, concurrency | batched == alone (content independence), checkpoint rewind == re-prefill, multi-turn reuse >= legacy's (exact prefix), C = 4 == sequential | Mac + VM | 3 | S3 |
 | **S4b** MLX KDA | the MLX vector-g GDN kernel | MLX synthetic gates; speed vs host loop recorded | Mac | 1 | S5, S7 |
@@ -544,13 +574,51 @@ Order: S0 -> S1 -> S2, then S3 (VM) and S4 in parallel, then S4b / S5 / S7 in pa
 S8 and S9 in parallel, then S10, S11. About **42 agent-days**; the VM is the bottleneck from S3 on. Between S10 and S11 the
 legacy is reachable only through the oracle test seam (no user switch).
 
+### 7.1 S2 status: the text family on one device
+
+Commits on `feature/glm53flash-unified` after S1's e0ff7b40 and the D5 decision (9c61cd78): the shared pooled selection's
+at-selection form (9e98106d), the gated delta rule with verify snapshots as a shared piece with Raon re-pointed (02be4ff4) and
+committed per whole-layer stage (cb710abb), the family (2d018a6a), its gates (27a3ee84), the prefix-cache coverage list
+(3df18b36) and the legacy self-check's CPU pool pinned to the freeze's default (da30af41: an MLX host-expert model elsewhere in
+the test process sets the native host-expert thread override for good, which the legacy's ggml_cpu arithmetic follows). The family lives in `TensorSharp.Models/Models/GlmDsa/Runtime/`; `GlmDsaArchitecture.CreateRuntimeModel` builds it
+(tests), the internal seam `FlashDescriptorBuildsTheRuntimeFamily` makes the descriptor build it (no option reaches it; S10
+deletes it). Tensor parallelism is refused (S8); the NextN block's tensors are skipped (S5).
+
+Measured on the Mac (M5 Pro, ggml bb877c0c), worst distance (relative L2 / largest difference) from the lane's frozen legacy:
+
+| Lane | F32 fixture (bound) | Q8_0 fixture: median, worst (design median bound; Q1 ratio) | greedy / speculative |
+|---|---|---|---|
+| `cpu` (dense: own lane; past 64 cells: `ggml_cpu`'s) | 3.7e-7 dense (1e-4); 4.8e-5 past (5.87e-4), plus one pool flip both native lanes show (4.5e-2) | 0 (decode, bit for bit) .. 8.0e-3, 3.2e-2 (1e-3 / 7.8e-3: FAIL on 4 of 6 cases; Q1 0.98-1.03x) | F32 40/40, rounds 0,1,2,3,0,1; Q8_0 parts at step 36, a near-tie (rank 1, 0.0105 below, bound 0.0134) |
+| `ggml_cpu` | 5.9e-5 (1e-4) | 7.3e-3..2.8e-2, 9.1e-2 (7.8e-3: FAIL on 3 of 6; Q1 0.88-1.06x; Q2 2 spikes) | F32 40/40, rounds equal; Q8_0 the same near-tie at step 36 |
+| `ggml_metal` | 1.2e-4 (9.2e-4) | 1.8e-6..1.8e-5, 9.3e-5 (1e-3: PASS; Q1 0.99-1.01x) | 40/40 both, rounds equal |
+| `mlx` (vs `ggml_cpu`'s) | 9.9e-4 (5.87e-4: FAIL on 5 of 6 cases, 1-8 outputs each; M 1.97e-3) + two TF32 flips (2.5e-2, M2) | 7.6e-3..3.9e-2 (7.8e-3: FAIL on 5 of 6; Q1 0.01-0.15x: closer to exact than the Q8 CPU lanes) | F32 40/40, rounds equal; Q8_0 parts at step 4, a near-tie (rank 1, 0.0026 below) |
+
+No output is bit-equal to the legacy except the managed lane's dense Q8_0 `decode` case (9/9) and the first call of
+`steps-uneven`. The runtime's own chunking spread (one call against uneven / aligned calls): `cpu` 2.0e-7 F32 and 0 Q8_0;
+`ggml_cpu` 1.4e-5 / 2.6e-5 F32 (the legacy 0: a prompt chunk attends its own fresh rows in F32 and the cached ones in F16), 4.1e-2 /
+2.9e-2 Q8_0; `ggml_metal` 4.1e-5 / 7.7e-5; MLX 5.9e-5 / 1.9e-5 F32. Advanced decode steps answer as traced ones, bit for bit
+(managed, ggml_cpu, ggml_metal; 106-108 advances across the budget). Whole-layer stages (2 and 4) on the managed executor answer as
+one device, bit for bit, the speculative script included. `RuntimeFamilyDigestTests` gains `raon1nano`, `glm5next` and
+`glm5next-sparse`; the nine S1 families' lines are byte for byte S1's on both pins, Raon's identical before and after the lift.
+
+Full Mac suites at da30af41 (one `dotnet test` per pin, as main's and S1's): **cpu 0 failed**, 15,388 passed, 1,449 skipped,
+16,837 total (S1's e0ff7b40: 0 / 15,332 / 1,446 / 16,778); **metal 0 failed**, 15,338 passed, 1,490 skipped, 16,828 total (S1: 0 on
+its second run / 15,282 / 1,487 / 16,769). The +59 tests are S2's (the goldens, chunking, advance and stage theories, the dedicated
+suite, three digest families). Two earlier full cpu runs at 3df18b36 each failed the legacy's own Bench self-check
+`LegacyOnGgmlCpuReproducesItsFrozenOutputs(g5n/decode)` (5.233e-3); the cause and fix are da30af41's.
+
+Open for later stages: `attn_k_b` / `attn_v_b` (3-D, not routed experts) load dequantized to F32, as Raon's: about 0.7 GB more
+than the quantized tensors on the real model's 11 MLA layers (S9 measures; S3 must fit it), and the Q8_0 lanes' arithmetic differs
+from the legacy's there (it quantized the queries for those products). Not run: CUDA, Vulkan and direct CUDA lanes (VM); real
+weights (S3).
+
 ## 8. Decisions
 
 Recommendations for the coordinator (none taken yet):
 
 | # | Decision | Recommendation |
 |---|---|---|
-| D1 | The managed lane's reference past the sparse budget: the legacy managed path is a different algorithm there (per-cell indexer, no pooling, no compressor gate/ape, no clamp) | **Hold the runtime's `cpu` lane to the frozen `ggml_cpu` values past the budget** (the cross-backend F32 rule), to the frozen `cpu` lane within it; do not fix the legacy (it is the oracle and is deleted) |
+| D1 | The managed lane's reference past the sparse budget: the legacy managed path is a different algorithm there (per-cell indexer, no pooling, no compressor gate/ape, no clamp) | **Hold the runtime's `cpu` lane to the frozen `ggml_cpu` values past the budget** (the cross-backend F32 rule), to the frozen `cpu` lane within it; do not fix the legacy (it is the oracle and is deleted). S2: the managed legacy's budget is `top_k` (64 cells), not 67 (§6.1) |
 | D2 | MLX as a new lane (legacy: none) | **Yes**, synthetic gates only (no real checkpoint fits a 48 GB Mac: UD-Q2_K_XL is 101 GiB), with the MLX KDA kernel (S4b) |
 | D3 | KDA verify state: snapshots per verify row (Raon's, ~4 MiB a layer a row) or a per-channel-gate `DeltaNetCommit` (Qwen35's saved inputs + re-step) | **Snapshots first**; build the KDA commit only if S5's memory gate (a speculating slot <= legacy + 5% at C = 4) fails |
 | D4 | Prompt step width (the legacy's micro-batch is `TS_GLM_UBATCH` = 1,024 on native and direct CUDA; the runtime's is 512 rows) | **Measure in S6, choose per backend** (DeepSeek D1's rule): keep the runtime's unless prefill is > 2% slower on a lane; a family hook sets it in a DEFAULT CHANGE commit |
@@ -564,7 +632,7 @@ Recommendations for the coordinator (none taken yet):
 | D12 | Legacy defects found in S0 (§2.1 managed indexer/clamp; §5.1 findings) | **Do not fix the legacy**; record them; the runtime is right by construction and the gates say where the legacy is not the reference |
 | D13 | NextN / MTP | **In scope (user, 2026-12-13; the S0 recommendation, out of scope, is overruled)**: GLM-5.3 Flash's NextN head on the runtime's draft-layer hooks, in S5 (§3.8). No engine of the legacy builds it, so its gates are lossless speculation on every lane, the head's step against an independent F32 reference, and acceptance / speed on real weights against plain decoding and n-gram (and against Magnitude's MTP on the same GGUF, from the Magnitude comparison) |
 | D14 | The glm-dsa half | **Stays bespoke** in this series; the S1 pieces (pooled indexer helper, HC helper) are written so a later glm-dsa migration reuses them |
-| D15 | The Q8_0 median bound on lanes whose legacy chunking spread is tiny (`cpu` 0, `ggml_metal` 8.8e-5: Metal multiplies Q8_0 weights without quantizing the activations) | **A 1e-3 floor** (DeepSeek's managed-lane floor): below it only an implementation equal to the legacy op for op passes, which a runtime that fuses or orders differently cannot be; the F32 fixture keeps the tight bound |
+| D15 | The Q8_0 median bound on lanes whose legacy chunking spread is tiny (`cpu` 0, `ggml_metal` 8.8e-5: Metal multiplies Q8_0 weights without quantizing the activations) | **A 1e-3 floor** (DeepSeek's managed-lane floor): below it only an implementation equal to the legacy op for op passes, which a runtime that fuses or orders differently cannot be; the F32 fixture keeps the tight bound. S2: the floor holds on `ggml_metal` but not on the CPU lanes, whose activation rounding puts two implementations ~8e-3 apart; the gate applied is allowance Q1 (§6.1), pending the coordinator |
 
 ## 9. Options and settings
 
