@@ -46,10 +46,16 @@ namespace TensorSharp.Cuda
         /// <see cref="Ops.ScaledDotProductAttention"/>.
         /// </summary>
         public static bool TryVisionAttention(Tensor result, Tensor query, Tensor key, Tensor value,
-            int numHeads, int seq, int headDim, float scale)
+            int numHeads, int seq, int headDim, float scale, bool float32 = false)
         {
-            return CudaKernelOps.TryVisionAttention(result, query, key, value, numHeads, seq, headDim, scale);
+            return CudaKernelOps.TryVisionAttention(result, query, key, value, numHeads, seq, headDim, scale, float32);
         }
+
+        /// <summary>Whether <see cref="TryVisionAttention"/> has a kernel for <paramref name="headDim"/>-wide heads on
+        /// <paramref name="allocator"/>'s device (<paramref name="float32"/>: its F32 kernel, not the tensor-core one).</summary>
+        public static bool HasVisionAttention(IAllocator allocator, int headDim, bool float32 = false)
+            => allocator is CudaAllocator cuda && CudaKernelOps.TryGetKernels(cuda, out CudaKernels kernels)
+               && ((!float32 && kernels.HasVisionAttentionMma(headDim)) || kernels.HasVisionAttentionF32(headDim));
 
         /// <summary>
         /// In-place NeoX-style RoPE over a flat [seq, numHeads, headDim] tensor using

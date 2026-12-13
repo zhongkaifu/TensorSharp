@@ -1,7 +1,7 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // https://github.com/zhongkaifu/TensorSharp
 //
-// Runs Gemma4VisionEncoder over a FROZEN pixel array and dumps the projected soft tokens.
+// Runs Gemma4VisionTower over a FROZEN pixel array and dumps the projected soft tokens.
 //
 // The point of taking pixels from a file rather than decoding an image here is that it makes the
 // result a test of the TOWER, not of two independently-written resize routines. The numpy oracle
@@ -105,7 +105,7 @@ internal static class Program
         var allocator = new GgmlAllocator(ctx, 0);
 
         var swLoad = Stopwatch.StartNew();
-        using var encoder = new Gemma4VisionEncoder(projector, allocator);
+        using var encoder = new Gemma4VisionTower(projector, allocator);
         swLoad.Stop();
         Console.WriteLine($"load: {swLoad.ElapsedMilliseconds} ms");
 

@@ -112,6 +112,47 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
 
 以下变化跨越多个发布标签。上文的 LTX 2.5、EmbeddingGemma 2、Muse Spark、从任意分片加载分片 GGUF、原生技能发现和最新 MiniMax-H3 改动晚于 `v2026.10.11`；知识集合与生成中引导已包含于该标签。下面保留早期工作的兼容性说明和性能实测记录。
 
+- **Gemma 4 视觉塔在每个执行器上都是图程序。** `Gemma4VisionTower` 取代了 `Gemma4VisionEncoder`，服务 Gemma 4（SigLIP
+  `gemma4v` 视觉塔与 12B 的统一 `gemma4uv` embedder）、DiffusionGemma 与 EmbeddingGemma 2。它运行在 GGML（cpu、metal、cuda、
+  vulkan）、MLX、直连 CUDA（在设备上运行，逐算子视觉塔在那里运行于 CPU）与托管 CPU 执行器上，各后端的算术依据独立参考实现
+  选定（[Gemma 4，§ 4.9](models/gemma4_zh-cn.md#49-视觉管线图像与视频帧)）。2,304 个 patch 的 Gemma 4 E4B 图像编码从 209 ms
+  降到 119 ms（`ggml_cuda`，A40）、从 546 降到 102 ms（`mlx`，M5 Pro），26B 视觉塔从 547 降到 271 ms（`ggml_cuda`），12B 的从
+  400 降到 8.7 ms，且都更接近参考实现。EmbeddingGemma 2 的图像行在所有后端上与参考实现相差不超过 5e-6（逐算子视觉塔：
+  `ggml_cuda` 上 2.5e-4，MLX 上 1.9e-4），速度持平或更快。温度 0 下 Gemma 4 E4B 与 12B 的服务端回答在两个 CUDA 后端、
+  Metal 与 MLX 上都没有变化。张量执行器新增了它所需的算术：MLX 上不经 M5 TF32 舍入的 F32 操作数乘积与注意力
+  （`GraphProductPrecision.F32Operands`、`GraphAttentionPrecision.ExactF32`）以及最近 TF32 乘积
+  （`GraphProductPrecision.NearestTf32Operands`），直连 CUDA 为 `ExactF32` 使用的 F32 视觉注意力，MLX 上一遍完成的视觉旋转
+  位置编码，以及 `ggml_cpu` 的精确 GELU（`Gelu` 算子的 `Exact` 槽）。逐算子视觉塔的原生导出
+  （`TSGgml_FusedGemma4VisionBlockF32` 及其 Metal、CUDA 精确形式，`TSGgml_Gemma4VisionStackF32PreciseCuda`）与直连 CUDA
+  内核 `ts_gemma4_vision_rope2d_f32`、`ts_gemma4_vision_pad_f32` 已移除。`TS_GEMMA4_VISION_DEVICE`、
+  `TS_GEMMA4_VISION_CUDA_DEVICE`、`TS_GEMMA4_VISION_METAL_PRECISE`、`TS_GEMMA4_VISION_METAL_MPS_MM`、
+  `TS_GEMMA4_VISION_SPATIAL_DEVICE`、`TS_GEMMA4_VISION_CPU_Q16`、`TS_VISION_STAGE`、`TS_VISION_TRACE` 与 `TS_VISION_PROF`
+  现在会让服务器或 CLI 在启动时停止。
+- **MiniMax-H3 的视觉塔是 Qwen-VL 图视觉塔。** `QwenVLVisionTower.FromMiniMaxH3` 从 H3 的文本编码器 GGUF 加载 Qwen3-VL-32B
+  视觉塔（Hugging Face 名称，Conv3d patch 核拆为时间切片，BF16 权重留在文件映射中），Ref2VA 参考图、关键帧与 MiniMax-H3-Image
+  编辑在每个执行器上都以一个图程序编码（[MiniMax-H3，视觉塔](models/minimax-h3_zh-cn.md#视觉塔)）。对照 transformers 的 F32
+  视觉塔，4,096 个 patch 的图像在 `ggml_cuda`（A40）上从 346 ms 降到 271 ms，误差从 2.0e-2 降到 2.7e-3；`cuda` 上从 522 降到
+  401 ms，误差与逐算子视觉塔相同（1.2e-3）；`ggml_metal` 上从 887 降到 766 ms、`mlx` 上从 709 降到 659 ms（M5 Pro）；`ggml_cpu`
+  上从 62 s 降到 10 s，误差从 2.1e-2 降到 1.8e-3。端到端的 H3-Image 编辑与 Ref2VA 片段在 `ggml_cuda`、`cuda`、`ggml_metal` 上
+  耗时与逐算子视觉塔相同（在运行间波动之内）；`ggml_cuda` 上两张图编辑的视觉阶段长 0.3 s（首次编码的上传），Mac 进程峰值占用
+  高 0.4–0.7 GB，wired 内存不变。张量执行器新增了它所需的能力：MLX 在程序要求时于边界处等待（`GraphProgramBuilder.Boundary` 的
+  `wait`）、直连 CUDA 对缓存键不是地址的权重做 F32 乘法（`CudaMiniMaxH3Ops.TryLinear` 的 `cacheKey`），以及
+  `NetworkWeights.MapFileBlocks`。直连 CUDA 上释放一组权重不再为每个张量新建执行器（这个视觉塔的 238 个 norm 与 bias 原需 2.3 s）。
+  逐算子视觉塔已移除（`MiniMaxH3DirectVisionEncoder`、`TSGgml_MiniMaxH3VisionEncode` 及其互操作）；`TS_H3_DUMP_VIS` 现在会让
+  服务器或 CLI 在启动时停止（`TS_QWEN_VISION_DUMP` 可导出视觉塔的输出行）。未覆盖：`ggml_vulkan`、MLX 端到端、
+  stable-diffusion.cpp 对照测试（夹具缺失）。
+- **Qwen 系列视觉塔在每个执行器上都是图程序。** `QwenVLVisionTower` 取代了 `Qwen35VisionEncoder`，服务 Qwen 3.5 / 3.6 / 3.8
+  （包括 Flash Next）、Qwen3-VL（及其 DeepStack 抽头）与 Qwen-Image-2.1 条件编码器。它在 GGML（cpu、metal、cuda、vulkan）、
+  MLX、直接 CUDA 与托管 CPU 执行器上运行，每个后端的精度都对照托管 F32 视觉塔测量（[Qwen 3.5 § 4.5](models/qwen35_zh-cn.md#45-视觉编码器qwenvlvisiontower)）。
+  4,096 个 patch 的图像编码从 226 ms 降到 123 ms（Qwen3.5-0.8B，`ggml_metal`，M5 Pro）、从 1,286 降到 667 ms（Qwen3.5-9B，
+  `mlx`）、从 142 降到 36 ms（0.8B，`ggml_cuda`，A40）、从 395 降到 179 ms（Qwen3-VL-8B，`cuda`），其余持平，与 F32 的距离
+  与旧视觉塔相当。温度 0 下的服务端回答在 0.8B、9B、Qwen3-VL-8B 与 35B-A3B 模型（图像与视频）上、两个 CUDA 后端以及
+  Metal 和 MLX 上都没有变化，首 token 时间更短。BF16 投影器在 `ggml_cuda` 与 MLX 上以 F16 保存。直接 CUDA 的页锁定上传环
+  在槽位绕回、越过上一圈仍未完成的尾部时可能覆盖仍在传输的字节；现在它会等待所有与之重叠的槽位。逐 block 融合视觉导出
+  （`TSGgml_FusedVisionAttentionF32`、`TSGgml_FusedVisionMLPF32`、`TSGgml_Qwen35VisionEncoderMerged(Batch)F32`、
+  `TSGgml_Qwen35VisionEncoderF32`）已移除；MiniMax M3 视觉塔保留其单图编码器（`TSGgml_Qwen21VisionEncoderF32`）。设置
+  `TS_QWEN_VISION_MERGED`、`TS_QWEN_VISION_ROPE`、`TS_QWEN_VISION_F16`、`TS_QWEN_VISION_ATTN`、`TS_QWEN_VISION_F32` 与
+  `TS_QWEN35_VENC_TRACE` 现在会让服务器或 CLI 在启动时停止。
 - **GPT OSS 运行在共享解码运行时上，旧模型已移除。** `GptOssRuntimeModel` 在所有后端上以整前向计算图服务 `gptoss` 与
   `gpt-oss`，支持连续批处理（每个请求有自己的 K/V，每个滑动窗口层一个 768 单元的环）、经运行时 holder 适配器的前缀缓存
   （不提供 K/V 块快照）、`cuda`、`ggml_cuda` 与 `ggml_vulkan` 上保留批处理的 `--tp N` 与 `--layer-split N`（两者的混合是

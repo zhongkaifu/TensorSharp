@@ -23,9 +23,11 @@ of its own, run once a prompt), which the GGML graph executor runs on `ggml_meta
 `ggml_cuda` and `ggml_cpu` (with the CUDA offload's fused modulation, attention and
 cuBLAS/cuDNN routes) and the tensor executors run on `cpu` (managed C#), `cuda` and
 `mlx`, each with the products, attention and row kernels the retired direct DiT took
-on its backend. The text encoder, vision tower and VAEs are
+on its backend. The text encoder and VAEs are
 the runtime's components: TensorSharp-owned native graphs against unchanged ggml on
-the GGML backends, direct tensor implementations on `mlx`, `cuda` and `cpu`. The
+the GGML backends, direct tensor implementations on `mlx`, `cuda` and `cpu`. The vision
+tower is the Qwen-VL family's graph tower, loaded from the text encoder's GGUF: one graph
+program on every executor ([Vision tower](#vision-tower)). The
 residency plan keeps what fits on the device between phases and clips (on
 `ggml_metal` the denoiser and both VAEs release after each phase instead); the 17 GB
 text encoder is always released after its phase, so it never sits beside the
@@ -282,8 +284,8 @@ caches were not controlled.
 
 Two exact changes account for these results:
 
-- **RoPE rewrite.** In the DiT, text encoder, vision tower and video VAE, RoPE
-  now reads the half-swapped head straight out of the projection. It multiplies
+- **RoPE rewrite.** In the DiT, text encoder, video VAE and (until it became the
+  Qwen-VL graph tower) the vision tower, RoPE now reads the half-swapped head straight out of the projection. It multiplies
   that head by a sine table with the sign folded in, built once per graph, because
   (−a)·b and a·(−b) round identically. A rotation therefore takes five
   elementwise passes instead of ten, and q, k and v stay views of the fused
@@ -1207,6 +1209,67 @@ Qwen3-VL-32B truncated to 50 language layers **with the final norm removed** —
 DiT consumes the raw layer-50 hidden state, whose massive-activation outliers
 (absmax ~15 000) are load-bearing rather than a bug. **There is no chat template**:
 the prompt is the raw text. Applying one shifts every hidden state.
+
+### Vision tower
+
+Ref2VA's reference pictures, keyframe conditioning and MiniMax-H3-Image's edits pass through the
+Qwen3-VL-32B vision tower stored in the text encoder's GGUF: 27 blocks of 1152 (16 heads of 72),
+a 2 x 2 merger to 5120 and DeepStack mergers after blocks 8, 16 and 24 (5, 11 and 17 in a 24-block
+tower), all BF16 under the Hugging Face `visual.*` names with no metadata. It is the Qwen-VL
+family's graph tower (`QwenVLVisionTower.FromMiniMaxH3`, which maps the names, splits the Conv3d
+patch kernel into its two temporal slices and reads the sizes from the shapes), one graph program
+on every executor; `MiniMaxH3VisionEncoder` keeps H3's sizing rules and pixel mapping (channel
+first, clamped to [0, 1], then to [-1, 1]). The product weights stay in the encoder file's mapping
+on `ggml_metal`, `ggml_cuda`, `mlx`, `cuda` and `cpu`; `ggml_cpu` and `ggml_vulkan` hold F32 copies
+(ggml-cpu's BF16 products round the activations to BF16). Per backend:
+
+- `cuda`: F32 activations in every product over the mapped BF16 weights (the retired direct
+  engine's pedantic F32 GEMM) and TensorSharp's tensor-core vision attention, as the per-op tower ran.
+- `ggml_cuda`, `ggml_metal` and `mlx`: the patch product with F32 operands (ggml-cuda multiplies F32
+  weights at TF32, ggml-metal's matrix kernel rounds F32 to F16, M5's MLX GEMM truncates to TF32);
+  on a 576 x 704 photograph the rounded patch product alone put the rows 1.5e-2, 1.1e-2 and 1.1e-2
+  from the reference instead of 3.9e-3, 6.6e-3 and 5.9e-3. The rest is the Qwen-VL towers'
+  arithmetic on those backends.
+- `mlx`: the program finishes each block before it builds the next (a waiting boundary), which holds
+  0.4-1.5 GB less than building ahead at the same speed.
+
+Measured against transformers' `Qwen3VLVisionModel` in F32 with the same weights and pixels
+([`eng/minimax-h3-vision-reference.py`](../../eng/minimax-h3-vision-reference.py)), median of five
+encodes after one, relative L2 distance of the merged rows (the DeepStack rows track it). To
+reproduce one cell, `benchmarks/VisionEncoderBench` with `TS_VBENCH_TYPE=minimax-h3` (and
+`TS_VBENCH_MMPROJ` the text encoder's GGUF) times the encode and writes the pixels it read
+(`TS_VBENCH_PIXELS_OUT`) and the rows (`TS_VBENCH_DUMP`, the layout `TS_QWEN_VISION_DUMP` writes in a
+run); the script turns the pixels into the reference rows and
+`eng/validation/compare-vision-embeddings.py --width 5120` compares the two.
+
+| Machine, backend | 576 x 704 (1,584 patches) | 1024 x 1024 (4,096) | 1792 x 1344 (9,408) |
+|---|---|---|---|
+| A40, `ggml_cuda` | 134 -> 122 ms; 3.0e-2 -> 3.3e-3 | 346 -> 271 ms; 2.0e-2 -> 2.7e-3 | 813 -> 560 ms; 3.9e-2 -> 5.4e-3 |
+| A40, `cuda` | 198 -> 160 ms; 1.3e-3 -> 1.3e-3 | 522 -> 401 ms; 1.1e-3 -> 1.2e-3 | 3,274 -> 975 ms; 1.7e-3 -> 1.6e-3 |
+| M5 Pro, `ggml_metal` | 219 -> 189 ms; 1.2e-2 -> 6.6e-3 | 887 -> 766 ms; 4.4e-3 -> 4.3e-3 | 3,455 -> 3,156 ms; 8.1e-3 -> 7.7e-3 |
+| M5 Pro, `mlx` | 236 -> 196 ms; 1.1e-2 -> 5.9e-3 | 709 -> 659 ms; 4.4e-3 -> 4.3e-3 | 2,621 -> 2,533 ms; 7.6e-3 -> 7.7e-3 |
+| M5 Pro, `cpu` | 2,903 -> 2,516 ms; 4.4e-5 -> 5.0e-5 | 10,232 -> 8,890 ms; 2.3e-5 -> 2.9e-5 | 38,460 -> 27,556 ms; 6.1e-5 -> 9.7e-5 |
+| M5 Pro, `ggml_cpu` | 23,579 -> 3,248 ms; 3.0e-2 -> 2.8e-3 | 62,040 -> 10,261 ms; 2.1e-2 -> 1.8e-3 | not run |
+
+Each cell is the per-op tower it replaced, then the graph tower (ggml `bb877c0c`, unchanged). Device
+memory on the A40 is within 0.2 GB of the per-op tower's and host memory lower. On the M5 Pro the
+process's peak footprint for the 4,096-patch encode is 1.56 GB on `ggml_metal` (1.23 before), 2.84
+on `mlx` (2.01), 1.66 on `cpu` (1.30) and 3.82 on `ggml_cpu` (1.08: the F32 copies).
+
+End to end, each run once per tree in alternation (A40 runs twice): a two-picture
+MiniMax-H3-Image edit at 1024 x 1024 and a 640 x 384 x 22, 8-step Ref2VA clip. The vision phase of
+the edit takes 1.49-1.53 s on `ggml_cuda` where the per-op tower took 1.15-1.29 (its first encode
+uploads the tower's 1.2 GB again each time the conditioner opens it; the edits, 43.4-45.7 s, are
+within run-to-run spread) and 1.81 s on `cuda` (2.20). Ref2VA's conditioning phase is 5.5 s on
+`ggml_cuda` (5.1-6.0), 9.1-9.2 s on `cuda` (8.6-9.3) and 1.65 s on `ggml_metal` (1.52); the clips'
+totals are within run-to-run spread on all three. Peak device memory changes by under 0.1 GB, peak
+wired memory on the Mac not at all; the Mac process's peak footprint is 0.4-0.7 GB higher. The
+pictures and clips differ from the per-op tower's (18.5-31.4 dB PSNR; reruns of one tree are bit
+identical), as different conditioning rows do, and are equivalent on inspection. Not covered:
+`ggml_vulkan` (no device), MLX end to end (the 17 GB text encoder is over this Mac's MLX limit for
+wired memory) and `MiniMaxH3VisionOracleTests` (its stable-diffusion.cpp fixtures are not in the
+repository; the test returns early without them). `MiniMaxH3VisionTowerTests` checks the loader
+against a double-precision reference on synthetic 24-block towers in H3's layout on every executor.
 
 ### Video VAE
 

@@ -62,6 +62,10 @@ namespace TensorSharp.MLX
             public MlxNative.MlxArray Biases;
             public MlxNative.MlxArray FloatScales;
             public MlxNative.MlxArray FloatBiases;
+            // The F32-operand product's copy with one more zero group a row (AffineQuantizedMatmul, exactFloat32).
+            public MlxNative.MlxArray PaddedWeight;
+            public MlxNative.MlxArray PaddedScales;
+            public MlxNative.MlxArray PaddedBiases;
             public int DeviceId;
             public int GgmlType;
             public long Ne0;
@@ -88,6 +92,10 @@ namespace TensorSharp.MLX
                 MlxNative.FreeArray(Biases);
                 MlxNative.FreeArray(FloatScales);
                 MlxNative.FreeArray(FloatBiases);
+                MlxNative.FreeArray(PaddedWeight);
+                MlxNative.FreeArray(PaddedScales);
+                MlxNative.FreeArray(PaddedBiases);
+                PaddedWeight = PaddedScales = PaddedBiases = default;
                 Weight = default;
                 Scales = default;
                 Biases = default;
@@ -630,10 +638,12 @@ namespace TensorSharp.MLX
             long rawBytes)
             => TryAddmmQuantizedToFloat32(result, input, cacheKey, hostData, ggmlType, ne0, ne1, rawBytes, preserveFloat32: false);
 
-        /// <summary>Compressed weight matmul with an explicit F32 activation path for models whose hidden states exceed F16 range.</summary>
+        /// <summary>Compressed weight matmul with an explicit F32 activation path for models whose hidden states exceed F16 range.
+        /// <paramref name="exactFloat32"/>: an affine weight's product keeps its operands F32 even where MLX's quantized GEMM
+        /// would round them to TF32 (the program asked for it, GraphProductPrecision.F32Operands).</summary>
         public static bool TryAddmmQuantizedToFloat32(
             Tensor result, Tensor input, IntPtr cacheKey, IntPtr hostData,
-            int ggmlType, long ne0, long ne1, long rawBytes, bool preserveFloat32)
+            int ggmlType, long ne0, long ne1, long rawBytes, bool preserveFloat32, bool exactFloat32 = false)
         {
             if (!CanPreloadQuantizedType(ggmlType))
                 return false;
@@ -642,21 +652,26 @@ namespace TensorSharp.MLX
 
             DeviceWeight weight = EnsureWeight(resultStorage.DeviceId, cacheKey, hostData, ggmlType, ne0, ne1, rawBytes);
             return MlxWorker.Shared.Invoke(() => RunAddmmQuantizedToFloat32(
-                result, input, weight, ggmlType, ne0, ne1, inputStorage, rows, preserveFloat32));
+                result, input, weight, ggmlType, ne0, ne1, inputStorage, rows, preserveFloat32 || exactFloat32, exactFloat32));
         }
 
         /// <summary>Whether <see cref="TryAddmmFloatWeight"/> takes this GGML type (F32, F16, BF16).</summary>
         public static bool IsFloatWeightType(int ggmlType) => MlxNative.IsFloatWeightType(ggmlType);
 
+        /// <summary>Whether MLX's F32 GEMM rounds its operands to TF32 on this device (MlxNative.F32GemmRoundsOperands: M5's NAX
+        /// path).</summary>
+        public static bool F32GemmRoundsOperands => MlxNative.F32GemmRoundsOperands;
+
         /// <summary>
         /// x [rows, ne0] (F32) times an unquantized F32/F16/BF16 weight [ne1, ne0] kept on the device as its GGUF bytes:
         /// decode-sized row counts run a matrix-vector kernel that reads each weight element once and sums in F32, larger
-        /// ones MLX's GEMM (MlxNative.FloatWeightMatmul; an F16 weight's in F16 unless <paramref name="floatActivations"/>).
+        /// ones MLX's GEMM (MlxNative.FloatWeightMatmul; an F16 weight's in F16 unless <paramref name="floatActivations"/>;
+        /// <paramref name="exactFloat32"/>: F32 operands even where MLX's GEMM would round them to TF32).
         /// False when the operands are not MLX F32 rows or the type is not one of the three.
         /// </summary>
         public static bool TryAddmmFloatWeight(
             Tensor result, Tensor input, IntPtr cacheKey, IntPtr hostData, int ggmlType, long ne0, long ne1, long rawBytes,
-            bool floatActivations = false)
+            bool floatActivations = false, bool exactFloat32 = false, bool nearestTf32 = false)
         {
             if (!MlxNative.IsFloatWeightType(ggmlType))
                 return false;
@@ -671,7 +686,8 @@ namespace TensorSharp.MLX
                 try
                 {
                     inputView = inputStorage.CreateArrayView(input);
-                    output = MlxNative.FloatWeightMatmul(inputView, weight.Weight, ggmlType, rows, (int)ne0, (int)ne1, floatActivations);
+                    output = MlxNative.FloatWeightMatmul(inputView, weight.Weight, ggmlType, rows, (int)ne0, (int)ne1, floatActivations,
+                        exactFloat32, nearestTf32);
                     SetDeviceResult(result, output);
                     output = default;
                     return true;
@@ -779,7 +795,7 @@ namespace TensorSharp.MLX
 
         private static bool RunAddmmQuantizedToFloat32(
             Tensor result, Tensor input, DeviceWeight weight, int ggmlType,
-            long ne0, long ne1, MlxStorage inputStorage, int rows, bool preserveFloat32)
+            long ne0, long ne1, MlxStorage inputStorage, int rows, bool preserveFloat32, bool exactFloat32 = false)
         {
             MlxNative.MlxArray inputView = default;
             MlxNative.MlxArray output = default;
@@ -877,7 +893,7 @@ namespace TensorSharp.MLX
                         }
                     }
 
-                    output = AffineQuantizedMatmul(inputView, weight, rows, preserveFloat32);
+                    output = AffineQuantizedMatmul(inputView, weight, rows, preserveFloat32, exactFloat32);
                     // mlx_quantized_matmul returns a row-major contiguous
                     // [rows, outDim] array for the standard 2D matmul case
                     // used by Forward/Decode. Skip the explicit
@@ -1600,8 +1616,27 @@ namespace TensorSharp.MLX
             return 1;
         }
 
-        private static MlxNative.MlxArray AffineQuantizedMatmul(MlxNative.MlxArray input, DeviceWeight weight, int rows, bool preserveFloat32 = false)
+        private static MlxNative.MlxArray AffineQuantizedMatmul(MlxNative.MlxArray input, DeviceWeight weight, int rows, bool preserveFloat32 = false,
+            bool exactFloat32 = false)
         {
+            // F32 operands where MLX's quantized GEMM would round them (M5's TF32 path takes K a multiple of 64): the weight with
+            // one more zero group a row and the input with as many zero columns run on MLX's F32 SIMD kernel instead.
+            if (exactFloat32 && weight.Ne0 % 64 == 0 && weight.GroupSize == 32 && weight.Biases.IsValid
+                && string.Equals(weight.Mode, MlxAffineMode, StringComparison.Ordinal) && MlxNative.F32GemmRoundsOperands)
+            {
+                if (!weight.FloatScales.IsValid) weight.FloatScales = MlxNative.Astype(weight.Scales, DType.Float32);
+                if (!weight.FloatBiases.IsValid) weight.FloatBiases = MlxNative.Astype(weight.Biases, DType.Float32);
+                if (!weight.PaddedWeight.IsValid)
+                    (weight.PaddedWeight, weight.PaddedScales, weight.PaddedBiases) = MlxNative.PadAffineGroup(weight.Weight,
+                        weight.FloatScales, weight.FloatBiases, checked((int)weight.Ne1), weight.GroupSize, weight.Bits);
+                MlxNative.MlxArray padded = MlxNative.PadColumns(input, rows, weight.GroupSize);
+                try
+                {
+                    return MlxNative.QuantizedMatmul(padded, weight.PaddedWeight, weight.PaddedScales, weight.PaddedBiases,
+                        transpose: true, weight.GroupSize, weight.Bits, weight.Mode);
+                }
+                finally { MlxNative.FreeArray(padded); }
+            }
             if (preserveFloat32)
             {
                 // Cache widened affine parameters once. No activation or result

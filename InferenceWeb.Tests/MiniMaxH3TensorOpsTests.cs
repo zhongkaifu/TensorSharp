@@ -22,10 +22,6 @@ public sealed class MiniMaxH3TensorOpsTests
     public void MlxVaeInterleavedProjectionPreservesEveryElement() => Mlx(Interleaved);
     [CudaFact]
     public void CudaVaeInterleavedProjectionPreservesEveryElement() => Cuda(Interleaved);
-    [MlxFact]
-    public void MlxVisionGeluErfMatchesScalarAndRetainsFloat32Range() => Mlx(Gelu);
-    [CudaFact]
-    public void CudaVisionGeluErfMatchesScalarAndRetainsFloat32Range() => Cuda(Gelu);
 
     private static void Mlx(Action<DirectContext, MiniMaxH3TensorOps> test)
         => MlxWorker.Shared.Invoke(() =>
@@ -137,20 +133,4 @@ public sealed class MiniMaxH3TensorOpsTests
         }
     }
 
-    private static void Gelu(DirectContext context, MiniMaxH3TensorOps operations)
-    {
-        float[] input = [-80000, -9, -3, -1, -.1f, -0f, 0, .1f, 1, 3, 9, 80000];
-        using var tensor = context.FromFloats(input, 1, input.Length);
-        operations.GeluErf(tensor);
-        float[] actual = tensor.GetElementsAsFloat(input.Length);
-        for (int i = 0; i < input.Length; ++i)
-        {
-            double x = input[i] / Math.Sqrt(2), absolute = Math.Abs(x), t = 1 / (1 + .3275911 * absolute);
-            double polynomial = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - .284496736) * t + .254829592) * t;
-            double erf = Math.Sign(x) * (1 - polynomial * Math.Exp(-absolute * absolute));
-            double expected = .5 * input[i] * (1 + erf);
-            Assert.True(float.IsFinite(actual[i]));
-            Assert.InRange(Math.Abs(actual[i] - expected), 0, Math.Max(1, Math.Abs(expected)) * 1e-6);
-        }
-    }
 }

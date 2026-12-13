@@ -13,17 +13,6 @@ internal sealed class EmbeddingGemma2MlxFactAttribute : FactAttribute, ITraitAtt
 
 [TraitDiscoverer("InferenceWeb.Tests.RequiresTraitDiscoverer", "InferenceWeb.Tests")]
 [AttributeUsage(AttributeTargets.Method)]
-internal sealed class EmbeddingGemma2VisionCudaFactAttribute : FactAttribute, ITraitAttribute
-{
-    public string RequiresValue => "GgmlCuda,Models";
-    public EmbeddingGemma2VisionCudaFactAttribute()
-        => Skip = TestGates.GgmlPinSkip(BackendType.GgmlCuda)
-            ?? TestGates.ModelSkip("TENSORSHARP_EMBEDDINGGEMMA2_MODEL", "embeddinggemma")
-            ?? TestGates.ModelSkip("TENSORSHARP_EMBEDDINGGEMMA2_MMPROJ", "mmproj");
-}
-
-[TraitDiscoverer("InferenceWeb.Tests.RequiresTraitDiscoverer", "InferenceWeb.Tests")]
-[AttributeUsage(AttributeTargets.Method)]
 internal sealed class EmbeddingGemma2AudioCpuBlasFactAttribute : FactAttribute, ITraitAttribute
 {
     public string RequiresValue => "GgmlCpu,Models";

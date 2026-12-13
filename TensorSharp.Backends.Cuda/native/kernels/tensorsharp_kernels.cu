@@ -8581,7 +8581,6 @@ extern "C" __global__ void ts_silu_mul_clamp_quantize_q8_1_f32(
 #include "tensorsharp_minimax_h3_bf16.cuh"
 #include "tensorsharp_minimax_h3_quant_f32.cuh"
 
-#include "tensorsharp_gemma4_vision.cuh"
 
 // Marker: the partitioned group-4 decode kernels take live_partition_base (a module without it sizes a recorded launch's
 // partitions from the capacity its launcher passes). At the end of the file, so adding it renumbered no other entry.

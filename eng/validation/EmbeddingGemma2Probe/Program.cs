@@ -72,7 +72,7 @@ void WriteReport(bool completed)
         cpu_split_graph_profile_requested = Environment.GetEnvironmentVariable("TSG_EMBEDDING_CPU_PROFILE") == "1",
         cpu_attention_profile_requested = Environment.GetEnvironmentVariable("TSG_EMBEDDING_CPU_ATTENTION_PROFILE") == "1",
         timings_are_diagnostic = new[] { "TSG_EMBEDDING_CPU_PROFILE", "TSG_EMBEDDING_CPU_ATTENTION_PROFILE",
-            "TENSORSHARP_EMBEDDING_CPU_PROFILE", "TS_EMBEDDING_CUDA_PHASES", "TS_VISION_PROF", "TS_GEMMA4_AUDIO_METAL_PROFILE" }
+            "TENSORSHARP_EMBEDDING_CPU_PROFILE", "TS_EMBEDDING_CUDA_PHASES", "TS_GEMMA4_AUDIO_METAL_PROFILE" }
             .Any(name => Environment.GetEnvironmentVariable(name) == "1") ||
             Environment.GetEnvironmentVariable("TSG_CUPTI_ACTIVITY_OUTPUT") != null,
         openblas_num_threads = Environment.GetEnvironmentVariable("OPENBLAS_NUM_THREADS"),

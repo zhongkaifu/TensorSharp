@@ -173,22 +173,6 @@ namespace TensorSharp.Models.QwenImage
             return packed;
         }
 
-        /// <summary>Pack B[k, n] (element (j, i) at src[j*strideK + i*strideN]) into NR-column panels
-        /// over the full K, for a B operand that is reused across calls (a linear layer's W^T).</summary>
-        internal static PackedPanels PackB(float* src, int k, int n, long strideK, long strideN, CpuGemmIsa isa,
-            CpuWorkers pool = null)
-        {
-            var packed = new PackedPanels(n, k, Nr(isa), isa);
-            int nr = packed.Panel;
-            nint srcL = (nint)src, dstL = packed.Base;
-            ForEach(packed.Panels, (long)n * k >= 1 << 18, p =>
-            {
-                var source = new StridedPanelSource((float*)srcL, strideK, strideN, n);
-                source.Pack(0, k, p * nr, nr, (float*)dstL + (long)p * k * nr);
-            }, pool);
-            return packed;
-        }
-
         // ---- driver -------------------------------------------------------------------
 
         /// <summary>
@@ -665,13 +649,12 @@ namespace TensorSharp.Models.QwenImage
         }
     }
 
-    /// <summary>B packed ahead of time over the full K (a reused operand such as W^T).</summary>
+    /// <summary>B packed ahead of time over the full K: the panels a parallel product shares between its row blocks.</summary>
     internal readonly unsafe struct PrepackedPanelSource : IGemmPanelSource
     {
         private readonly nint _base;
         private readonly int _k;
 
-        internal PrepackedPanelSource(PackedPanels packed) { _base = packed.Base; _k = packed.K; }
         internal PrepackedPanelSource(nint panels, int k) { _base = panels; _k = k; }
 
         public int KAlignment => 1;

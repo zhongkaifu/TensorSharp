@@ -11,7 +11,7 @@
 namespace tsg { namespace graph_schema {
 
 constexpr int kVersion = 1;
-constexpr const char* kHash = "f02b68da37f684ee";
+constexpr const char* kHash = "6a21621897ccbd0e";
 
 enum TsgGraphOp : int
 {
@@ -29,7 +29,7 @@ enum TsgGraphOp : int
     OP_MUL_MAT = 12,                // srcs: weight, x; ip: [acc_precision], [alone], [src_precision], [row_share_of]
     OP_MUL_MAT_ID = 13,             // srcs: experts, x, ids
     OP_SILU = 14,
-    OP_GELU = 15,
+    OP_GELU = 15,                   // ip: [exact]
     OP_GELU_QUICK = 16,
     OP_SIGMOID = 17,
     OP_SOFTPLUS = 18,
@@ -113,7 +113,7 @@ inline const OpSignature* signature(int op)
     case OP_MUL_MAT: { static const OpSignature s{ "MulMat", 2, 2, 0, 4, 0, 0 }; return &s; }
     case OP_MUL_MAT_ID: { static const OpSignature s{ "MulMatId", 3, 3, 0, 0, 0, 0 }; return &s; }
     case OP_SILU: { static const OpSignature s{ "Silu", 1, 1, 0, 0, 0, 0 }; return &s; }
-    case OP_GELU: { static const OpSignature s{ "Gelu", 1, 1, 0, 0, 0, 0 }; return &s; }
+    case OP_GELU: { static const OpSignature s{ "Gelu", 1, 1, 0, 1, 0, 0 }; return &s; }
     case OP_GELU_QUICK: { static const OpSignature s{ "GeluQuick", 1, 1, 0, 0, 0, 0 }; return &s; }
     case OP_SIGMOID: { static const OpSignature s{ "Sigmoid", 1, 1, 0, 0, 0, 0 }; return &s; }
     case OP_SOFTPLUS: { static const OpSignature s{ "Softplus", 1, 1, 0, 0, 0, 0 }; return &s; }
@@ -243,6 +243,9 @@ namespace mul_mat_id {
 constexpr int SRC_EXPERTS = 0;
 constexpr int SRC_X = 1;
 constexpr int SRC_IDS = 2;
+}
+namespace gelu {
+constexpr int IP_EXACT = 0; constexpr std::int64_t IP_EXACT_DEFAULT = 0;
 }
 namespace swiglu_split {
 constexpr int SRC_A = 0;

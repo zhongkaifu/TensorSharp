@@ -13,7 +13,8 @@ namespace TensorSharp.Models.QwenImage
         internal const string SystemPrompt = "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
         private readonly QwenImageTextEncoder _text;
         private readonly string _visionPath;
-        private Qwen35VisionEncoder _vision;
+        private QwenVLVisionTower _vision;
+        private readonly BackendType _backend;
         private readonly Dictionary<RgbImage, float[][]> _imageCache = new();
 
         public QwenImage21Conditioner(string textGguf, string visionGguf, BackendType backend)
@@ -22,6 +23,7 @@ namespace TensorSharp.Models.QwenImage
             if (_text.HiddenSize != 4096)
                 throw new ArgumentException("Qwen-Image-2.1 requires a Qwen3-VL-8B encoder with 4096 hidden channels.");
             _visionPath = visionGguf;
+            _backend = backend;
         }
 
         public (float[] Embeddings, int SequenceLength, int[] ImageSlots) EncodePrompt(string prompt, RgbImage[] refs = null)
@@ -33,7 +35,7 @@ namespace TensorSharp.Models.QwenImage
             {
                 if (string.IsNullOrWhiteSpace(_visionPath))
                     throw new InvalidOperationException("Qwen-Image-2.1 editing requires a Qwen3-VL-8B vision projector.");
-                _vision ??= new Qwen35VisionEncoder(_visionPath, _text.ConditionerAllocator, qwenImage21: true);
+                _vision ??= new QwenVLVisionTower(_visionPath, _text.ConditionerAllocator, _backend, qwenImage21: true);
                 foreach (var image in refs)
                 {
                     if (image.Width % 32 != 0 || image.Height % 32 != 0)

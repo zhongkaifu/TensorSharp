@@ -11,14 +11,19 @@
 // exactly the work being optimized.
 //
 // Env knobs:
-//   TS_VBENCH_TYPE    gemma4 | mistral3 | qwen35 | muse-glimmer (the tower as graph programs on the allocator's executor,
-//                     which Muse-Glimmer and Muse Spark load; the legacy per-op tower was deleted in stage S9)
-//                     (default gemma4)
+//   TS_VBENCH_TYPE    gemma4 | mistral3 | qwen35 | muse-glimmer (gemma4, qwen35 and muse-glimmer: the towers as graph
+//                     programs on the allocator's executor) (default gemma4; TS_VBENCH_PRECISE=1 runs the Gemma 4 tower
+//                     with EmbeddingGemma 2's F32 arithmetic)
 //   TS_VBENCH_MMPROJ  path to the mmproj .gguf
 //   TS_VBENCH_IMAGE   path to a test image (default imgs/banner_1.png)
 //   TS_VBENCH_ITERS   timed iterations (default 5)
 //   TS_VBENCH_WARMUP  warmup iterations (default 1)
-//   TS_VBENCH_QWEN3VL 1: the qwen35 tower as Qwen3-VL runs it (DeepStack taps, exact-GELU mergers)
+//   TS_VBENCH_QWEN3VL 1: the qwen35 tower (QwenVLVisionTower, graph programs on the allocator's executor) as Qwen3-VL
+//                     runs it (DeepStack taps, exact-GELU mergers)
+//   minimax-h3        TS_VBENCH_TYPE=minimax-h3: MiniMax-H3's vision tower (TS_VBENCH_MMPROJ is its text-encoder GGUF,
+//                     which stores the tower) through MiniMaxH3VisionEncoder; the output is each token's merged row, then
+//                     its three DeepStack rows (TS_QWEN_VISION_DUMP's layout). TS_VBENCH_PIXELS_OUT and TS_VBENCH_DUMP feed
+//                     eng/minimax-h3-vision-reference.py and eng/validation/compare-vision-embeddings.py (--width 5120).
 using System.Diagnostics;
 using TensorSharp;
 using TensorSharp.Cpu;
@@ -26,6 +31,8 @@ using TensorSharp.Cuda;
 using TensorSharp.GGML;
 using TensorSharp.MLX;
 using TensorSharp.Models;
+using TensorSharp.Models.MiniMaxH3;
+using TensorSharp.Models.QwenImage;
 using TensorSharp.Runtime;
 
 static string Env(string k, string fallback)
@@ -118,6 +125,7 @@ else
 Func<Tensor> encodeOnce;
 string geom;
 IDisposable encoder = null;
+float[] lastPixels = null;
 
 switch (type)
 {
@@ -132,6 +140,34 @@ switch (type)
         geom = $"{w}x{h}, patch={enc.PatchSize}, merge={enc.MergeSize}, rawPatches={rawPatches}, " +
             $"mergedTokens={rawPatches / (enc.MergeSize * enc.MergeSize)}, executor={enc.Graph.Executor.GetType().Name}";
         encodeOnce = () => enc.Encode(pixels, w, h);
+        break;
+    }
+    case "minimax-h3":
+    case "minimax_h3":
+    {
+        var gguf = new GgufFile(mmproj);   // the tower's weights stay in this file's mapping: open for the run
+        var enc = new MiniMaxH3VisionEncoder(gguf, backendType, allocator);
+        encoder = new DisposeAll(enc, gguf);
+        RgbImage fitted = MiniMaxH3VisionEncoder.FitForVision(ImageIO.Load(image));
+        lastPixels = MiniMaxH3VisionEncoder.TowerPixels(fitted);
+        int tokens = fitted.Width / MiniMaxH3VisionEncoder.Factor * (fitted.Height / MiniMaxH3VisionEncoder.Factor);
+        geom = $"{fitted.Width}x{fitted.Height}, patch={MiniMaxH3VisionEncoder.PatchSize}, blocks={enc.NumBlocks}, tokens={tokens}";
+        var host = new CpuAllocator(BlasEnum.DotNet);
+        encodeOnce = () =>
+        {
+            MiniMaxH3VisionOutput o = enc.Encode(fitted);
+            int width = enc.OutDim, parts = 1 + o.DeepStack.Length;
+            var rows = new float[(long)o.TokenCount * width * parts];
+            for (int t = 0; t < o.TokenCount; t++)
+            {
+                Array.Copy(o.Merged, (long)t * width, rows, (long)t * parts * width, width);
+                for (int d = 0; d < o.DeepStack.Length; d++)
+                    Array.Copy(o.DeepStack[d], (long)t * width, rows, ((long)t * parts + 1 + d) * width, width);
+            }
+            var result = new Tensor(host, DType.Float32, o.TokenCount, (long)width * parts);
+            result.SetElementsAsFloat(rows);
+            return result;
+        };
         break;
     }
     case "mistral3":
@@ -149,7 +185,7 @@ switch (type)
         // TS_VBENCH_QWEN3VL=1: the tower as the Qwen3-VL chat models run it (exact-GELU mergers, the DeepStack taps
         // concatenated to the output).
         bool qwen3vl = Env("TS_VBENCH_QWEN3VL", "0") == "1";
-        var enc = new Qwen35VisionEncoder(mmproj, allocator, mergerGeluErf: qwen3vl);
+        var enc = new QwenVLVisionTower(mmproj, allocator, backendType, mergerGeluErf: qwen3vl);
         if (qwen3vl)
         {
             enc.ConcatenateDeepStack = true;
@@ -157,10 +193,11 @@ switch (type)
         encoder = enc;
         var proc = new Qwen35ImageProcessor(enc.PatchSize, enc.SpatialMergeSize);
         var (pixels, resH, resW) = proc.ProcessImage(image);
-        geom = $"{resW}x{resH}, patch={enc.PatchSize}, merge={enc.SpatialMergeSize}";
+        geom = $"{resW}x{resH}, patch={enc.PatchSize}, merge={enc.SpatialMergeSize}, executor={enc.Graph.Executor.GetType().Name}";
         encodeOnce = () => enc.Encode(pixels, resH, resW);
         // TS_VBENCH_PAIRS=N: N video pairs through EncodeVideoPairs (pair k: the image rolled right by 32k and 32k + 16
-        // columns), returned as one [N * tokens, width] tensor. TS_QWEN_VISION_BATCH_PATCHES=0 encodes them one at a time.
+        // columns), returned as one [N * tokens, width] tensor; TS_QWEN_VISION_BATCH_PATCHES sets the patches stacked a
+        // program, as it does for the server.
         int pairs = EnvInt("TS_VBENCH_PAIRS", 0);
         if (pairs > 0)
         {
@@ -197,19 +234,28 @@ switch (type)
     }
     default: // gemma4
     {
-        var enc = new Gemma4VisionEncoder(mmproj, allocator);
+        // TS_VBENCH_PRECISE=1: EmbeddingGemma 2's arithmetic ([0, 1] pixels, F32 products and attention).
+        bool precise = Env("TS_VBENCH_PRECISE", "0") == "1";
+        var enc = new Gemma4VisionTower(mmproj, allocator, inputPixelsInZeroToOneRange: precise, requireValidatedFloat32Precision: precise);
         encoder = enc;
-        var proc = enc.IsUnified
-            ? new Gemma4ImageProcessor(imageMean: enc.ImageMean, imageStd: enc.ImageStd)
-            : new Gemma4ImageProcessor();
+        var proc = precise ? new Gemma4ImageProcessor(imageMean: new float[] { 0, 0, 0 }, imageStd: new float[] { 1, 1, 1 })
+            : enc.IsUnified ? new Gemma4ImageProcessor(imageMean: enc.ImageMean, imageStd: enc.ImageStd) : new Gemma4ImageProcessor();
         var (pixels, w, h) = proc.ProcessImage(image);
-        geom = $"{w}x{h}, unified={enc.IsUnified}";
+        geom = $"{w}x{h}, unified={enc.IsUnified}, precise={precise}, executor={enc.Graph.Executor.GetType().Name}";
+        lastPixels = pixels;
         encodeOnce = () => enc.Encode(pixels, w, h);
         break;
     }
 }
 
 Console.WriteLine($"[vbench] geometry: {geom}");
+// TS_VBENCH_PIXELS_OUT=<file>: the pixels the encoder read (channel-first F32), for an independent reference.
+if (Environment.GetEnvironmentVariable("TS_VBENCH_PIXELS_OUT") is { Length: > 0 } pixelsOut && lastPixels != null)
+{
+    using var stream = File.Create(pixelsOut);
+    stream.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(lastPixels.AsSpan()));
+    Console.WriteLine($"[vbench] pixels: {lastPixels.Length} values -> {pixelsOut}");
+}
 
 // Warmup (also builds caches: rope tables, transposed weights, position embd).
 Tensor last = null;
@@ -281,3 +327,12 @@ GC.WaitForPendingFinalizers();
 GC.Collect();
 if (context != null)
     GgmlBasicOps.Shutdown();
+
+/// <summary>Disposes its members in order (an encoder, then the file it reads).</summary>
+sealed class DisposeAll(params IDisposable[] members) : IDisposable
+{
+    public void Dispose()
+    {
+        foreach (IDisposable m in members) m.Dispose();
+    }
+}

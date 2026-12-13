@@ -769,9 +769,51 @@ namespace TensorSharp.MLX
                 MlxFusedOps.TryAsyncEvaluate(value);
         }
 
+        /// <summary>The work so far runs to completion before the next unit is built: running ahead, MiniMax-H3's vision tower
+        /// (27 blocks over 1,584 to 9,408 patches, M5 Pro) held 0.4-1.5 GB more of its blocks' temporaries and widened BF16
+        /// weights in flight, at the same speed.</summary>
+        protected override void AtWaitingBoundary(Tensor value, int index)
+        {
+            if (MlxFusedOps.TryAsyncEvaluate(value)) MlxNative.Synchronize();
+        }
+
+        /// <summary>A dense product whose operands the program keeps in F32 (GraphProductPrecision.F32Operands): without M5's TF32
+        /// rounding (MlxExactOps.TryMatmulTransposedKeepingF32); whose input it asks rounded to the nearest TF32 value
+        /// (GraphProductPrecision.NearestTf32Operands): MlxExactOps.TryMatmulTransposedNearestTf32; else MLX's GEMM.</summary>
+        protected override void DenseProduct(Tensor result, Tensor rows, Tensor weight)
+        {
+            if (ProductOperandsF32Requested && MlxExactOps.TryMatmulTransposedKeepingF32(result, rows, weight)) return;
+            if (ProductOperandsNearestTf32Requested && MlxExactOps.TryMatmulTransposedNearestTf32(result, rows, weight)) return;
+            base.DenseProduct(result, rows, weight);
+        }
+
         protected override Tensor QuantizedMatMul(IGraphWeight weight, Tensor x)
         {
             if (DirectProducts) return DirectProduct(weight, x);
+            // A product whose operands the program keeps in F32 (GraphProductPrecision.F32Operands): without M5's TF32 rounding
+            // (a float weight's three-GEMM split, an affine weight's product on MLX's F32 SIMD kernel).
+            if (ProductOperandsF32Requested)
+            {
+                var exact = new Tensor(Allocator, DType.Float32, x.Sizes[0], weight.Ne1);
+                if (MlxQuantizedOps.IsFloatWeightType(weight.Format)
+                        ? MlxQuantizedOps.TryAddmmFloatWeight(exact, x, weight.CacheKey, weight.Data, weight.Format, weight.Ne0,
+                            weight.Ne1, weight.Bytes, floatActivations: true, exactFloat32: true)
+                        : MlxQuantizedOps.CanPreloadQuantizedType(weight.Format)
+                          && MlxQuantizedOps.TryAddmmQuantizedToFloat32(exact, x, weight.CacheKey, weight.Data, weight.Format,
+                              weight.Ne0, weight.Ne1, weight.Bytes, preserveFloat32: true, exactFloat32: true))
+                    return exact;
+                exact.Dispose();
+            }
+            // A float weight's product whose input the program asks rounded to the nearest TF32 value
+            // (GraphProductPrecision.NearestTf32Operands).
+            if (ProductOperandsNearestTf32Requested && MlxQuantizedOps.IsFloatWeightType(weight.Format))
+            {
+                var rounded = new Tensor(Allocator, DType.Float32, x.Sizes[0], weight.Ne1);
+                if (MlxQuantizedOps.TryAddmmFloatWeight(rounded, x, weight.CacheKey, weight.Data, weight.Format, weight.Ne0, weight.Ne1,
+                        weight.Bytes, floatActivations: true, nearestTf32: true))
+                    return rounded;
+                rounded.Dispose();
+            }
             if (FloatProducts) return FloatProduct(weight, x);
             var result = new Tensor(Allocator, DType.Float32, x.Sizes[0], weight.Ne1);
             // Unquantized F32/F16/BF16 weights on the device as their own bytes (a matrix-vector kernel for decode rows, MLX's
@@ -1042,7 +1084,23 @@ namespace TensorSharp.MLX
                         new[] { 0L, 0L, mask.Tensor.Strides[0], mask.Tensor.Strides[1] }, mask.Tensor.StorageOffset);
                     if (cache != DType.Float32) mt = MlxNative.Astype(ma, cache);
                 }
-                att = MlxNative.FastScaledDotProductAttention(query, ka, va, scale, mode, mt.IsValid ? mt : ma);
+                // Attention the program asked to keep in F32 (GraphAttentionPrecision.ExactF32) where MLX's F32 GEMM rounds to TF32:
+                // unchanged upstream MLX runs F32 full attention (more than 8 query rows) of 64-, 96-, 128- and 256-wide heads on
+                // M5's TF32 path and of 72-, 80- and 192-wide heads on its F32 SIMD kernels; its vector kernels (8 rows or fewer)
+                // take 64, 96, 128, 192 and 256 in F32; any other width falls back to its unfused ops, whose GEMMs round. The head is
+                // padded with zero channels to the next SIMD width (the scores and the first dv output channels are unchanged), the
+                // fused kernel forced, the output cropped back.
+                int exactWidth = cache == DType.Float32 && dv == q.Sizes[2] && dv == keys.Sizes[2]
+                    && AttentionPrecisionRequested == GraphAttentionPrecision.ExactF32 && MlxQuantizedOps.F32GemmRoundsOperands
+                    ? ExactAttentionWidth((int)dv, nq > 8)
+                    : 0;
+                if (exactWidth > 0)
+                {
+                    att = PaddedHeadAttention(query, ka, va, scale, mode, mt.IsValid ? mt : ma, exactWidth, (int)dv,
+                        new[] { 1, (int)heads, (int)nq }, new[] { 1, (int)keys.Sizes[0], (int)keys.Sizes[1] });
+                }
+                else
+                    att = MlxNative.FastScaledDotProductAttention(query, ka, va, scale, mode, mt.IsValid ? mt : ma);
                 rows = MlxNative.Transpose(att, new[] { 0, 2, 1, 3 });
                 typed = cache != DType.Float32 ? MlxNative.Astype(rows, DType.Float32) : MlxNative.Contiguous(rows);
                 flat = MlxNative.Reshape(typed, new[] { (int)nq, (int)heads, (int)dv });
@@ -1054,6 +1112,68 @@ namespace TensorSharp.MLX
             finally
             {
                 foreach (var a in new[] { qa, qt, ka, va, ma, mt, att, rows, typed, flat }) MlxNative.FreeArray(a);
+            }
+        }
+
+        /// <summary>The vision rotary's rotation in one Metal pass (MlxNative.VisionRotary) where its operands are MLX F32 tensors.</summary>
+        protected override Tensor ApplyVisionRotary(Tensor x3, Tensor cos, Tensor sin, int dims, RunState run)
+        {
+            if (x3.Storage is not MlxStorage xs || cos.Storage is not MlxStorage cs || sin.Storage is not MlxStorage ss
+                || x3.ElementType != DType.Float32 || cos.ElementType != DType.Float32 || sin.ElementType != DType.Float32
+                || !x3.IsContiguous() || !cos.IsContiguous() || !sin.IsContiguous() || 2 * dims != x3.Sizes[2])
+                return base.ApplyVisionRotary(x3, cos, sin, dims, run);
+            int tokens = (int)x3.Sizes[0], heads = (int)x3.Sizes[1], d = (int)x3.Sizes[2];
+            var result = new Tensor(Allocator, DType.Float32, tokens, heads, d);
+            MlxWorker.Shared.Invoke(() =>
+            {
+                MlxNative.MlxArray x = default, c = default, s = default, y = default;
+                try
+                {
+                    x = xs.CreateArrayView(x3);
+                    c = cs.CreateArrayView(new[] { tokens, d }, new[] { (long)d, 1L }, cos.StorageOffset);
+                    s = ss.CreateArrayView(new[] { tokens, d }, new[] { (long)d, 1L }, sin.StorageOffset);
+                    y = MlxNative.VisionRotary(x, c, s, tokens, heads, d);
+                    ((MlxStorage)result.Storage).ReplaceDeviceArray(y);
+                    y = default;
+                }
+                finally { MlxNative.FreeArray(x); MlxNative.FreeArray(c); MlxNative.FreeArray(s); MlxNative.FreeArray(y); }
+            });
+            return result;
+        }
+
+        /// <summary>The head width MLX's F32 SIMD attention kernels take at or above <paramref name="d"/> (0: none).</summary>
+        private static int ExactAttentionWidth(int d, bool fullAttention)
+        {
+            foreach (int width in fullAttention ? stackalloc[] { 72, 80, 192 } : stackalloc[] { 64, 96, 128, 192, 256 })
+                if (d <= width) return width;
+            return 0;
+        }
+
+        /// <summary>MLX's fused attention over q, k, v [1, h, n, d] padded with zero channels to <paramref name="width"/> (where
+        /// it is wider), cropped back to [1, h, nq, <paramref name="dv"/>].</summary>
+        private static MlxNative.MlxArray PaddedHeadAttention(MlxNative.MlxArray q, MlxNative.MlxArray k, MlxNative.MlxArray v,
+            float scale, string mode, MlxNative.MlxArray mask, int width, int dv, int[] qShape, int[] kShape)
+        {
+            var arrays = new List<MlxNative.MlxArray>();
+            try
+            {
+                MlxNative.MlxArray Pad(MlxNative.MlxArray x, int[] shape)
+                {
+                    MlxNative.MlxArray zeros = MlxNative.Full(new[] { shape[0], shape[1], shape[2], width - dv }, 0f, DType.Float32);
+                    arrays.Add(zeros);
+                    MlxNative.MlxArray padded = MlxNative.ConcatenateAxis(x, zeros, 3);
+                    arrays.Add(padded);
+                    return padded;
+                }
+                if (width == dv) return MlxNative.FastScaledDotProductAttention(q, k, v, scale, mode, mask, forceFused: true);
+                MlxNative.MlxArray qp = Pad(q, qShape), kp = Pad(k, kShape), vp = Pad(v, kShape);
+                MlxNative.MlxArray full = MlxNative.FastScaledDotProductAttention(qp, kp, vp, scale, mode, mask, forceFused: true);
+                arrays.Add(full);
+                return MlxNative.Slice(full, new[] { 0, 0, 0, 0 }, new[] { qShape[0], qShape[1], qShape[2], dv }, new[] { 1, 1, 1, 1 });
+            }
+            finally
+            {
+                foreach (MlxNative.MlxArray a in arrays) MlxNative.FreeArray(a);
             }
         }
 

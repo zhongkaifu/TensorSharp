@@ -34,7 +34,7 @@ namespace TensorSharp.Models
         /// splits a video grid into per-pair (t = 1) entries.</para>
         /// </summary>
         internal static List<int> ProcessQwenVLHistory(IMultimodalPromptContext context, ModelBase model,
-            Qwen35VisionEncoder encoder, List<ChatMessage> history, List<int> inputTokens)
+            QwenVLVisionTower encoder, List<ChatMessage> history, List<int> inputTokens)
         {
             var layouts = new List<(ChatMessage Message, List<QwenVideoFrames.Item> Items)>();
             bool anyVideo = false;
@@ -246,7 +246,7 @@ namespace TensorSharp.Models
 
         private static IMediaEmbedding GetOrCreateQwenVLVisionEmbedding(
             IMultimodalPromptContext context,
-            Qwen35VisionEncoder encoder,
+            QwenVLVisionTower encoder,
             Qwen35ImageProcessor processor,
             string imagePath)
         {
@@ -268,12 +268,12 @@ namespace TensorSharp.Models
         /// frames are resized to the clip size; a pair that repeats the clip's last frame
         /// encodes that frame twice, as the Qwen-VL processor pads an odd clip. The pairs
         /// not cached yet are decoded in parallel and encoded together
-        /// (<see cref="Qwen35VisionEncoder.EncodeVideoPairs"/>), which stacks several per
+        /// (<see cref="QwenVLVisionTower.EncodeVideoPairs"/>), which stacks several per
         /// tower graph where the backend can.
         /// </summary>
         private static IReadOnlyList<IMediaEmbedding> GetOrCreateQwenVLVideoEmbeddings(
             IMultimodalPromptContext context,
-            Qwen35VisionEncoder encoder,
+            QwenVLVisionTower encoder,
             Qwen35ImageProcessor processor,
             ChatMessage message,
             IReadOnlyList<QwenVideoFrames.Group> groups,

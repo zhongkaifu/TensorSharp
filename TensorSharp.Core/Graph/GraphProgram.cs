@@ -95,6 +95,12 @@ namespace TensorSharp.Graph
         /// engine's), elsewhere it is <see cref="F32Accumulation"/>. For a model whose outputs are step functions of the
         /// attention (DeepSeek V4.1's quantized caches).</summary>
         public const long ExactF32 = 11;
+
+        /// <summary>F16 operands, F32 scores, softmax and output, on tensor cores (TensorSharp's own value, outside ggml's):
+        /// ggml_cuda runs TensorSharp's tensor-core vision attention (sm_80+, an unmasked attention of 64- or 72-wide heads
+        /// without grouped heads), where ggml-cuda's only flash-attention kernel for 72-wide heads accumulates in F16;
+        /// elsewhere it is <see cref="F32Accumulation"/>. For a vision tower's bidirectional attention.</summary>
+        public const long TensorCores = 12;
     }
 
     /// <summary>A weight product's <see cref="GraphOp.MulMat"/> accumulation precision (ip[0]) beyond ggml's (0: its default,
@@ -107,6 +113,23 @@ namespace TensorSharp.Graph
         /// backends each column as its own mat-vec. For the families whose float projections must not round by the step's row
         /// count (StandardDecoderModel.ExactFloatRowProducts).</summary>
         public const long ExactRows = 11;
+
+        /// <summary>As a product's source precision (<see cref="GraphOpParams.MulMat.Ip.SrcPrecision"/>, TensorSharp's value beside
+        /// ggml's GGML_PREC_F32): its operands may be rounded to IEEE half, the result accumulated in F32. ggml_cuda runs an F16
+        /// weight's product so on TensorSharp's tensor-core linear; a tensor executor may take an F32 weight's product on half
+        /// operands (direct CUDA: cuBLAS's 32F_FAST_16F, no conversion pass over the activations).</summary>
+        public const long F16Operands = 20;
+
+        /// <summary>As a product's source precision: ggml's GGML_PREC_F32, every operand kept in F32. ggml-metal runs its F32 matrix
+        /// kernels; a tensor executor whose GEMM rounds F32 operands (MLX on M5's TF32 path) takes a product that does not
+        /// (<see cref="TensorGraphExecutor.ProductOperandsF32Requested"/>).</summary>
+        public const long F32Operands = 10;
+
+        /// <summary>As a product's source precision (TensorSharp's value, outside ggml's): where the executor's F32 GEMM truncates
+        /// its operands to TF32 (MLX on M5's NAX path), the F32 input is rounded to its nearest TF32 value first, one pass over
+        /// it: the product's error without the truncation's bias toward zero. Elsewhere the executor's usual product. Only the
+        /// tensor executors read it (a GGML program does not carry it).</summary>
+        public const long NearestTf32Operands = 30;
     }
 
     public static class GraphAttentionRows
@@ -815,11 +838,13 @@ namespace TensorSharp.Graph
 
         /// <summary>A scheduling hint, not a computation: <paramref name="node"/> closes a unit of work (a
         /// layer). An executor that builds work lazily may start running what precedes it there; one
-        /// that compiles the whole program ignores it.</summary>
-        public void Boundary(int node)
+        /// that compiles the whole program ignores it. <paramref name="wait"/>: that executor finishes the work so far before
+        /// it builds the next unit, so the program holds one unit's temporaries at a time.</summary>
+        public void Boundary(int node, bool wait = false)
         {
             Mix(6); Mix(node);
-            if (Keeping) Emit(-1, new GraphNode { Kind = GraphNodeKind.Boundary, Node = node });
+            if (wait) Mix(1);
+            if (Keeping) Emit(-1, new GraphNode { Kind = GraphNodeKind.Boundary, Node = node, Bytes = wait ? 1 : 0 });
         }
 
         /// <summary>

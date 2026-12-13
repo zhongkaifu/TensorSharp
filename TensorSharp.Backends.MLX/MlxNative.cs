@@ -8848,6 +8848,6 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
 
         [LibraryImport(LibraryName, EntryPoint = "mlx_array_dtype")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int mlx_array_dtype(out int dtype, MlxArray array);
+        private static partial int mlx_array_dtype(MlxArray array); // mlx_dtype mlx_array_dtype(const mlx_array arr): the type itself
     }
 }

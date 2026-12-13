@@ -18,8 +18,4 @@ ggml_tensor * tsg_gemma4_audio_metal_attention(ggml_context * ctx,
     int sequence, int heads, int head, int past, int future, float cap);
 ggml_tensor * tsg_gemma4_audio_metal_depthwise(ggml_context * ctx,
     ggml_tensor * input, ggml_tensor * weight, int sequence, int channels, int kernel);
-// Small bidirectional vision blocks avoid upstream flash attention's Half Q
-// staging. Bounded full-head F32 arithmetic; larger blocks use ordinary ggml.
-ggml_tensor * tsg_gemma4_vision_metal_attention(ggml_context * ctx,
-    ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, int sequence, int heads, int head);
 

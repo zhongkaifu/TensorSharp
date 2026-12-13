@@ -670,9 +670,39 @@ namespace
 #if defined(TSG_GGML_USE_CUDA)
     ggml_backend_t inkling_backend();
 #endif
+    // GraphOp.Gelu with Exact on ggml-cpu: 0.5 x (1 + tanh(sqrt(2 / pi) x (1 + 0.044715 x^2))) in F32 over the rows' disjoint
+    // spans (upstream's CPU GELU rounds through a half table). Saturates where tanh does: 0 below -10, x above 10.
+    static void exact_gelu_f32(ggml_tensor* dst, const ggml_tensor* a, int ith, int nth, void*)
+    {
+        const auto* x = static_cast<const float*>(a->data);
+        auto* y = static_cast<float*>(dst->data);
+        const std::int64_t count = ggml_nelements(dst);
+        const std::int64_t begin = count * ith / nth, end = count * (ith + 1) / nth;
+        for (std::int64_t i = begin; i < end; ++i)
+        {
+            const float v = x[i];
+            y[i] = v <= -10.0f ? 0.0f : v >= 10.0f ? v
+                : 0.5f * v * (1.0f + std::tanh(0.7978845608028654f * v * (1.0f + 0.044715f * v * v)));
+        }
+    }
+
     ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0, int srcPrec = 0)
     {
         if (prec == kExactRowsProduct) return exact_rows_product(g, w, x);
+#if defined(TSG_GGML_USE_CUDA)
+        // F16 operands with F32 accumulation (acc GGML_PREC_F32, src GGML_PREC_F16) of an F16 weight on ggml_cuda:
+        // TensorSharp's tensor-core linear (tsg_linear_f16: one cuBLASLt GEMM, F16 operands, F32 accumulation), which the
+        // per-op Qwen-VL tower ran. ggml-cuda honours an F32 accumulation request on an F16 weight only by widening the
+        // weight to F32 (SGEMM), and without it accumulates in F16 (CUBLAS_COMPUTE_16F).
+        if (srcPrec == GGML_PREC_F16 && prec == GGML_PREC_F32 && g_backend_type == BACKEND_TYPE_CUDA && w->type == GGML_TYPE_F16
+            && ggml_is_contiguous(w) && w->ne[2] == 1 && w->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1
+            && ((x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float)) || (x->type == GGML_TYPE_F16 && ggml_is_contiguous(x)))
+            && inkling_backend() != nullptr)
+        {
+            g->owned_nodes++;   // the graph runs on the fused-op backend, which launches the GEMM
+            return tsg_linear_f16(g->ctx, w, x, nullptr, nullptr, false);
+        }
+#endif
         if (srcPrec != 0)
         {
             // The product exactly as ggml runs it, with both precisions on it (a TensorSharp product, a mat-vec split or a
@@ -1081,8 +1111,17 @@ namespace
 
     // GraphAttentionPrecision.ExactF32 (C#): every product of the attention in F32, operands included.
     constexpr std::int64_t kExactF32Attention = 11;
+    // GraphAttentionPrecision.TensorCores: F16 operands, F32 scores, softmax and output (TensorSharp's tensor-core vision
+    // attention where it applies, else GGML_PREC_F32).
+    constexpr std::int64_t kTensorCoreAttention = 12;
     ggml_tensor* try_exact_f32_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
                                          ggml_tensor* sinks, float scale, std::int64_t width);
+
+#if defined(TSG_GGML_USE_CUDA)
+    ggml_tensor* try_tensor_core_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, float scale);
+    ggml_tensor* fold_linear_add(TsgGraph* g, ggml_tensor* a, ggml_tensor* b);
+    ggml_tensor* fold_linear_gelu(TsgGraph* g, ggml_tensor* a);
+#endif
 
     // ggml_lightning_indexer as plain ggml ops, for a backend with no kernel for the shape (ggml-cuda runs 128-wide keys
     // with 4, 32 or 64 heads only, and aborts on others): every head's q.k, ReLU, the heads summed by their prescaled
@@ -1751,7 +1790,12 @@ namespace
         switch (op)
         {
         case OP_GET_ROWS: need(2); return ggml_get_rows(ctx, src(0), src(1));
-        case OP_ADD: need(2); return ggml_add(ctx, src(0), src(1));
+        case OP_ADD:
+            need(2);
+#if defined(TSG_GGML_USE_CUDA)
+            if (ggml_tensor* folded = fold_linear_add(g, src(0), src(1))) return folded;
+#endif
+            return ggml_add(ctx, src(0), src(1));
         case OP_SUB: need(2); return ggml_sub(ctx, src(0), src(1));
         case OP_MUL:
             need(2);
@@ -1779,7 +1823,22 @@ namespace
         }
         case OP_MUL_MAT_ID: need(3); return experts_product(g, src(0), src(1), src(2));
         case OP_SILU: need(1); return ggml_silu(ctx, src(0));
-        case OP_GELU: need(1); return ggml_gelu(ctx, src(0));
+        case OP_GELU:
+        {
+            need(1);
+            // Exact (GraphOp.Gelu's Exact slot): the tanh equation in F32. ggml-cpu reads GELU from a half table (its input and
+            // result rounded to F16), so there TensorSharp's kernel runs it; the GPU backends' kernels compute the equation.
+            const bool exact = ipar(slots::gelu::IP_EXACT, slots::gelu::IP_EXACT_DEFAULT) != 0;
+            if (exact && g_backend_type == BACKEND_TYPE_CPU && src(0)->type == GGML_TYPE_F32)
+                return ggml_map_custom1(ctx, ggml_is_contiguous(src(0)) ? src(0) : ggml_cont(ctx, src(0)), exact_gelu_f32,
+                    GGML_N_TASKS_MAX, nullptr);
+#if defined(TSG_GGML_USE_CUDA)
+            // The tensor-core linear's GELU epilogue writes F16 rows: not for an exact request.
+            if (!exact)
+                if (ggml_tensor* folded = fold_linear_gelu(g, src(0))) return folded;
+#endif
+            return ggml_gelu(ctx, src(0));
+        }
         case OP_GELU_QUICK: need(1); return ggml_gelu_quick(ctx, src(0));
         case OP_SIGMOID: need(1); return ggml_sigmoid(ctx, src(0));
         case OP_SOFTPLUS: need(1); return ggml_softplus(ctx, src(0));
@@ -1928,7 +1987,13 @@ namespace
             const float softcap = fpar(a::FP_SOFTCAP, a::FP_SOFTCAP_DEFAULT);
             const std::int64_t precision_param = ipar(a::IP_ACC_PRECISION, a::IP_ACC_PRECISION_DEFAULT);
             const bool exact_f32 = precision_param == kExactF32Attention;
-            const auto precision = static_cast<ggml_prec>(exact_f32 ? GGML_PREC_F32 : precision_param);
+            const bool tensor_cores = precision_param == kTensorCoreAttention;
+            const auto precision = static_cast<ggml_prec>(exact_f32 || tensor_cores ? GGML_PREC_F32 : precision_param);
+#if defined(TSG_GGML_USE_CUDA)
+            if (tensor_cores && width <= 0 && mask == nullptr && sinks == nullptr && max_bias == 0 && softcap == 0)
+                if (ggml_tensor* tc = try_tensor_core_attention(g, q, k, v, scale))
+                    return tc;
+#endif
 #if defined(TSG_GGML_USE_CUDA)
             if (width > 0 && sinks == nullptr && max_bias == 0 && softcap == 0 && ipar(a::IP_BAND, a::IP_BAND_DEFAULT) == 0)
                 if (ggml_tensor* sel = try_cuda_qsa_selected_attention(g, q, k, v, mask, scale, precision, width))
@@ -2321,6 +2386,87 @@ namespace
         return nullptr;
 #endif
     }
+
+#if defined(TSG_GGML_USE_CUDA)
+    // GraphAttentionPrecision.TensorCores on ggml_cuda: an unmasked attention of 64- or 72-wide heads, no grouped heads, as
+    // TensorSharp's tensor-core vision attention (tsg_vision_attention_mma: Q, K and V rounded to F16, scores, softmax and
+    // output in F32, on sm_80+), which the per-op Qwen-VL tower ran. ggml-cuda has no tensor-core or vec flash-attention
+    // kernel for 72-wide heads: its tile kernel accumulates in F16 on fast-F16 GPUs and ignores GGML_PREC_F32. Null where
+    // it does not apply (the caller's flash attention then runs at GGML_PREC_F32).
+    ggml_tensor* try_tensor_core_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, float scale)
+    {
+        if (g_backend_type != BACKEND_TYPE_CUDA || inkling_backend() == nullptr || !tsg_vision_mma_supported(g_backend)) return nullptr;
+        const auto floating = [](const ggml_tensor* t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16; };
+        if (q->type != GGML_TYPE_F32 || !floating(k) || !floating(v) || (q->ne[0] != 64 && q->ne[0] != 72)
+            || k->ne[0] != q->ne[0] || v->ne[0] != q->ne[0] || v->ne[1] != k->ne[1] || q->ne[2] != k->ne[2] || q->ne[2] != v->ne[2]
+            || q->ne[3] != k->ne[3] || q->ne[3] != v->ne[3])
+            return nullptr;
+        g->owned_nodes++;   // the graph runs on the fused-op backend, which launches the attention's own kernel
+        return tsg_vision_attention_mma(g->ctx, q, k, v, scale);
+    }
+#endif
+
+#if defined(TSG_GGML_USE_CUDA)
+    // A tensor-core linear (tsg_linear_f16, which an F16-operand, F32-accumulation weight product lowers to on ggml_cuda) and
+    // the epilogue it carries so far: `t` is its [N, T] rows.
+    struct TensorCoreLinear
+    {
+        ggml_tensor* w = nullptr;
+        ggml_tensor* x = nullptr;
+        ggml_tensor* bias = nullptr;
+        bool residual = false;
+        bool gelu = false;
+    };
+
+    bool tensor_core_linear_of(const ggml_tensor* t, TensorCoreLinear& out)
+    {
+        if (t == nullptr || t->op != GGML_OP_VIEW || t->view_src == nullptr || t->view_offs != 0) return false;
+        const ggml_tensor* node = t->view_src;
+        if (node->op != GGML_OP_CUSTOM) return false;
+        ggml_custom_op_params p;
+        std::memcpy(&p, node->op_params, sizeof(p));
+        const auto* d = static_cast<const tsg_dsv4_fused_desc*>(p.userdata);
+        if (d == nullptr || d->magic != TSG_DSV4_FUSED_MAGIC || d->kind != TSG_VISION_LINEAR_F16) return false;
+        out.w = node->src[0];
+        out.x = node->src[1];
+        out.bias = d->i0 != 0 ? node->src[2] : nullptr;
+        out.residual = d->i1 != 0;
+        out.gelu = d->i2 != 0;
+        return t->ne[0] == out.w->ne[1] && t->ne[1] == out.x->ne[1] && t->ne[2] == 1 && t->ne[3] == 1;
+    }
+
+    // An add over a tensor-core linear's rows folded into its GEMM's epilogue, as the per-op Qwen-VL tower ran it: its bias
+    // (an F32 vector of its N values) on an unbiased linear, then a residual (F32 rows of its shape) on a biased one. The
+    // separate adds were full passes over the rows: at 8,112 patches Qwen3.5-9B's tower spent about 45 ms of an A40's encode in
+    // them. Null where neither applies.
+    ggml_tensor* fold_linear_add(TsgGraph* g, ggml_tensor* a, ggml_tensor* b)
+    {
+        if (g_backend_type != BACKEND_TYPE_CUDA) return nullptr;
+        for (int side = 0; side < 2; side++)
+        {
+            ggml_tensor* lin = side == 0 ? a : b;
+            ggml_tensor* other = side == 0 ? b : a;
+            TensorCoreLinear l;
+            if (!tensor_core_linear_of(lin, l) || l.residual || l.gelu || other->type != GGML_TYPE_F32 || !ggml_is_contiguous(other))
+                continue;
+            if (l.bias == nullptr && ggml_nelements(other) == lin->ne[0])
+                return tsg_linear_f16(g->ctx, l.w, l.x, other, nullptr, false);
+            if (l.bias != nullptr && ggml_are_same_shape(other, lin))
+                return tsg_linear_f16(g->ctx, l.w, l.x, l.bias, other, false);
+        }
+        return nullptr;
+    }
+
+    // ggml's tanh GELU of a biased tensor-core linear's rows folded into its epilogue (F16 rows out, what the next tensor-core
+    // linear reads), as the per-op Qwen-VL tower ran its MLPs. Null where it does not apply.
+    ggml_tensor* fold_linear_gelu(TsgGraph* g, ggml_tensor* a)
+    {
+        TensorCoreLinear l;
+        if (g_backend_type != BACKEND_TYPE_CUDA || !tensor_core_linear_of(a, l) || l.bias == nullptr || l.residual || l.gelu)
+            return nullptr;
+        return tsg_linear_f16(g->ctx, l.w, l.x, l.bias, nullptr, true);
+    }
+#endif
 
     // A prompt chunk's flash attention over a wide window, where each mask row leaves at most `width` finite cells.
     // Compact the selection into ascending cell lists and run tsm_qsa_attn. When the mask is a TopKMask, its operands

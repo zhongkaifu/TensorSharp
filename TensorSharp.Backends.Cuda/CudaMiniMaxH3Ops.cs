@@ -25,13 +25,16 @@ public static class CudaMiniMaxH3Ops
     /// <summary>H3 projections retain raw F32 activations at every row count.
     /// Supported quantized weights use bounded conversion and pedantic F32 GEMM.
     /// TS_H3_CUDA_F32_BANDS=0 selects the original F32 kernels; 1 or tf32 opts
-    /// into approximate TF32 products. No activation q8_1 or Half conversion occurs.</summary>
-    public static bool TryLinear(Tensor output, Tensor input, IntPtr host, int type, long inner, long columns, long bytes)
+    /// into approximate TF32 products. No activation q8_1 or Half conversion occurs.
+    /// <paramref name="cacheKey"/>: the key of the weight's device copy (zero: <paramref name="host"/>).</summary>
+    public static bool TryLinear(Tensor output, Tensor input, IntPtr host, int type, long inner, long columns, long bytes,
+        IntPtr cacheKey = default)
     {
-        if (type is 0 or 1 or 30) return TryMappedDense(output,input,host,type,inner,columns,bytes);
+        if (type is 0 or 1 or 30) return TryMappedDense(output,input,host,type,inner,columns,bytes,cacheKey:cacheKey);
         if (QuantBandMode != "0" && (type is 2 or 8 or 12 or 14) &&
             TryQuantizedBands(output,input,host,type,inner,columns,bytes,
-                forcePedantic:QuantBandMode is not ("1" or "tf32"))) return true;
+                forcePedantic:QuantBandMode is not ("1" or "tf32"),cacheKey:cacheKey)) return true;
+        IntPtr key=cacheKey == IntPtr.Zero ? host : cacheKey;
         if (host == IntPtr.Zero || !CudaQuantizedOps.SupportsQuantizedType(type) || bytes <= 0 ||
             inner <= 0 || columns <= 0 || inner > int.MaxValue || columns > int.MaxValue ||
             !CudaKernelOps.TryGetContiguousFloat(output,out var os,out var yp,out _) ||
@@ -41,8 +44,8 @@ public static class CudaMiniMaxH3Ops
         var allocator=os.AllocatorImpl;
         if (!CudaKernelOps.TryGetKernels(allocator,out var kernels)) return false;
         allocator.Context.MakeCurrent();
-        CudaQuantizedOps.PreloadQuantizedWeight(allocator,host,host,type,inner,columns,bytes);
-        if (!CudaQuantizedOps.TryGetResidentDevicePtr(allocator,host,out var resident,out int residentType) || residentType != type) return false;
+        CudaQuantizedOps.PreloadQuantizedWeight(allocator,key,host,type,inner,columns,bytes);
+        if (!CudaQuantizedOps.TryGetResidentDevicePtr(allocator,key,out var resident,out int residentType) || residentType != type) return false;
         xs.EnsureDeviceCurrent();
         int rows=checked((int)input.Sizes[0]), width=checked((int)inner), total=checked((int)columns);
         TraceLinear(type == 8 ? "Q8 scalar F32" : type == 2 ? "Q4_0 scalar F32" : rows >= 2 ? "quant batched F32" : "quant vector F32",
@@ -60,8 +63,9 @@ public static class CudaMiniMaxH3Ops
     /// most 64MiB. Inputs/results retain F32 storage and range. Pedantic F32
     /// products are the default; TF32 requires forcePedantic=false.</summary>
     public static bool TryQuantizedBands(Tensor output,Tensor input,IntPtr host,int type,long inner,long columns,long bytes,
-        int maximumConvertedWeightBytes=64<<20,bool forcePedantic=true)
+        int maximumConvertedWeightBytes=64<<20,bool forcePedantic=true,IntPtr cacheKey=default)
     {
+        IntPtr key=cacheKey == IntPtr.Zero ? host : cacheKey;
         int block=type is 2 or 8 ? 32 : type is 12 or 14 ? 256 : 0;
         int blockBytes=type switch {2=>18,8=>34,12=>144,14=>210,_=>0};
         if(host == IntPtr.Zero || block == 0 || inner <= 0 || columns <= 0 || inner > int.MaxValue || columns > int.MaxValue ||
@@ -75,8 +79,8 @@ public static class CudaMiniMaxH3Ops
         var allocator=os.AllocatorImpl;
         if(!CudaKernelOps.TryGetKernels(allocator,out var kernels) || !kernels.HasH3QuantBandKernel) return false;
         allocator.Context.MakeCurrent();
-        CudaQuantizedOps.PreloadQuantizedWeight(allocator,host,host,type,inner,columns,bytes);
-        if(!CudaQuantizedOps.TryGetResidentDevicePtr(allocator,host,out var resident,out int residentType) || residentType != type) return false;
+        CudaQuantizedOps.PreloadQuantizedWeight(allocator,key,host,type,inner,columns,bytes);
+        if(!CudaQuantizedOps.TryGetResidentDevicePtr(allocator,key,out var resident,out int residentType) || residentType != type) return false;
         xs.EnsureDeviceCurrent(); os.EnsureDeviceCurrent(); allocator.Blas.SetStream(allocator.Stream.Handle);
         int rows=checked((int)input.Sizes[0]),width=checked((int)inner),total=checked((int)columns);
         int band=checked((int)Math.Min(columns,maximumConvertedWeightBytes/(sizeof(float)*inner)));
@@ -101,8 +105,9 @@ public static class CudaMiniMaxH3Ops
     /// BF16 weights use pedantic F32 by default, preserving activation precision.
     /// Other dense weight types retain their existing GEMM policy.</summary>
     public static bool TryMappedDense(Tensor output,Tensor input,IntPtr host,int type,long inner,long columns,long bytes,
-        int maximumConvertedWeightBytes=64<<20)
+        int maximumConvertedWeightBytes=64<<20,IntPtr cacheKey=default)
     {
+        IntPtr key=cacheKey == IntPtr.Zero ? host : cacheKey;
         if(host == IntPtr.Zero || type is not (0 or 1 or 30) || inner <= 0 || columns <= 0 || inner > int.MaxValue || columns > int.MaxValue ||
             maximumConvertedWeightBytes < sizeof(float) || bytes != checked(inner*columns*(type == 0 ? sizeof(float) : sizeof(ushort))) ||
             !CudaKernelOps.TryGetContiguousFloat(output,out var os,out var yp,out _) ||
@@ -112,8 +117,8 @@ public static class CudaMiniMaxH3Ops
         var allocator=os.AllocatorImpl;
         if(!CudaKernelOps.TryGetKernels(allocator,out var kernels) || !kernels.HasH3Kernels)return false;
         allocator.Context.MakeCurrent();
-        CudaQuantizedOps.PreloadQuantizedWeight(allocator,host,host,type,inner,columns,bytes);
-        if(!CudaQuantizedOps.TryGetResidentDevicePtr(allocator,host,out var resident,out int residentType) || residentType != type)return false;
+        CudaQuantizedOps.PreloadQuantizedWeight(allocator,key,host,type,inner,columns,bytes);
+        if(!CudaQuantizedOps.TryGetResidentDevicePtr(allocator,key,out var resident,out int residentType) || residentType != type)return false;
         xs.EnsureDeviceCurrent(); os.EnsureDeviceCurrent(); allocator.Blas.SetStream(allocator.Stream.Handle);
         int rows=checked((int)input.Sizes[0]), width=checked((int)inner), total=checked((int)columns);
         if(type == 0)

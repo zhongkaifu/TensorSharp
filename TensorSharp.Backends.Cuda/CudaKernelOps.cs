@@ -805,7 +805,7 @@ namespace TensorSharp.Cuda
         private static readonly bool s_visionAttentionScalar = Environment.GetEnvironmentVariable("TS_VISION_ATTN_MMA") == "0";
 
         public static bool TryVisionAttention(Tensor result, Tensor query, Tensor key, Tensor value,
-            int numHeads, int seq, int headDim, float scale)
+            int numHeads, int seq, int headDim, float scale, bool float32 = false)
         {
             long expected = (long)seq * numHeads * headDim;
             if (!TryGetContiguousFloat(result, out CudaStorage resultStorage, out IntPtr resultPtr, out int resultCount) ||
@@ -821,7 +821,7 @@ namespace TensorSharp.Cuda
 
             CudaAllocator allocator = resultStorage.AllocatorImpl;
             if (!TryGetKernels(allocator, out CudaKernels kernels)
-                || !(kernels.HasVisionAttentionMma(headDim) || kernels.HasVisionAttentionF32(headDim)))
+                || !((!float32 && kernels.HasVisionAttentionMma(headDim)) || kernels.HasVisionAttentionF32(headDim)))
                 return false;
 
             queryStorage.EnsureDeviceCurrent();
@@ -829,7 +829,7 @@ namespace TensorSharp.Cuda
             valueStorage.EnsureDeviceCurrent();
             allocator.Context.MakeCurrent();
             IntPtr stream = allocator.Stream.Handle;
-            if (kernels.HasVisionAttentionMma(headDim) && !s_visionAttentionScalar)
+            if (!float32 && kernels.HasVisionAttentionMma(headDim) && !s_visionAttentionScalar)
             {
                 // Tensor cores: q/k/v once to padded f16 [heads, seq, dp] (stream-ordered pool memory,
                 // returned once the work that reads it is queued), then the FlashAttention-2 kernel.

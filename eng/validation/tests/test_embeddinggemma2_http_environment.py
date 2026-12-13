@@ -43,7 +43,7 @@ class HttpEnvironmentAuditTests(unittest.TestCase):
                 self.assertIn(name, str(failure.exception))
         for name in ("TS_EMBEDDING_CUDA_NORMALIZED_HALF", "TS_EMBEDDING_CUDA_MATERIALIZED_ATTENTION_TF32"):
             self.assertIn(name, environment.OPTIMIZATION_FLAGS)
-        for name in ("TSG_EMBEDDING_LINUX_BLAS", "TSG_EMBEDDING_BLAS_LIBRARY", "TSG_EMBEDDING_CPU_ATTENTION", "TSG_EMBEDDING_CPU_PROFILE", "TS_VISION_PROF", "TSG_CUPTI_ACTIVITY_OUTPUT"):
+        for name in ("TSG_EMBEDDING_LINUX_BLAS", "TSG_EMBEDDING_BLAS_LIBRARY", "TSG_EMBEDDING_CPU_ATTENTION", "TSG_EMBEDDING_CPU_PROFILE", "TSG_CUPTI_ACTIVITY_OUTPUT"):
             self.assertIn(name, environment.OPTIMIZATION_FLAGS)
 
     def test_known_command_override_is_rejected_before_launch(self):

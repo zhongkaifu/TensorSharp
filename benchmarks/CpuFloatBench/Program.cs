@@ -675,7 +675,7 @@ internal static unsafe class Program
     {
         Console.WriteLine($"gemma4-vision: {mmproj}  env TS_CPU_POOL={Env("TS_CPU_POOL")} TS_CPU_DISABLE_AVX512={Env("TS_CPU_DISABLE_AVX512")}");
         var load = Stopwatch.StartNew();
-        using var enc = new TensorSharp.Models.Gemma4VisionEncoder(mmproj, new CpuAllocator(BlasEnum.DotNet));
+        using var enc = new TensorSharp.Models.Gemma4VisionTower(mmproj, new CpuAllocator(BlasEnum.DotNet));
         var proc = enc.IsUnified
             ? new TensorSharp.Models.Gemma4ImageProcessor(imageMean: enc.ImageMean, imageStd: enc.ImageStd)
             : new TensorSharp.Models.Gemma4ImageProcessor();

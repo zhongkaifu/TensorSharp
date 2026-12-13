@@ -7,7 +7,6 @@
 using System;
 using System.Collections.Generic;
 
-using TensorSharp.Cpu;
 using TensorSharp.Models.Architecture;
 using TensorSharp.Runtime;
 
@@ -62,7 +61,7 @@ namespace TensorSharp.Models
     }
 
     /// <summary>
-    /// Image input for <see cref="DiffusionGemmaModel"/>: the Gemma 4 SigLIP tower (<see cref="Gemma4VisionEncoder"/>, projector
+    /// Image input for <see cref="DiffusionGemmaModel"/>: the Gemma 4 SigLIP tower (<see cref="Gemma4VisionTower"/>, projector
     /// <c>gemma4v</c>, loaded from an mmproj GGUF or the HuggingFace <c>.safetensors</c> shard), Gemma 4's prompt expansion
     /// (<c>&lt;|image&gt;</c> into BOI + soft rows + EOI; no audio tower), and the projected rows written over their placeholder
     /// rows when the prompt prefills (<see cref="StandardDecoderModel.QueueMedia"/>, after the sqrt(n_embd) scale, which skips
@@ -72,7 +71,7 @@ namespace TensorSharp.Models
     /// </summary>
     public sealed partial class DiffusionGemmaModel : IVisionCapableModel, IMultimodalPromptExpander
     {
-        private Gemma4VisionEncoder _visionEncoder;
+        private Gemma4VisionTower _visionEncoder;
         private readonly VisionSet _ownVision = new();
         private VisionSet _visionOverride;
 
@@ -80,7 +79,7 @@ namespace TensorSharp.Models
         private VisionSet ActiveVision => _visionOverride ?? _ownVision;
 
         /// <summary>The loaded gemma4v tower, or null.</summary>
-        public Gemma4VisionEncoder VisionEncoder => _visionEncoder;
+        public Gemma4VisionTower VisionEncoder => _visionEncoder;
 
         bool IVisionCapableModel.IsVisionEncoderLoaded => _visionEncoder != null;
 
@@ -95,9 +94,8 @@ namespace TensorSharp.Models
         public void LoadVisionEncoder(string projectorPath)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(projectorPath);
-            // As Gemma 4's: the direct CUDA backend's gemma4v stack diverged numerically, so its tower runs on the CPU.
-            IAllocator visionAllocator = _backend == BackendType.Cuda ? new CpuAllocator(BlasEnum.DotNet) : _allocator;
-            var encoder = new Gemma4VisionEncoder(projectorPath, visionAllocator);
+            // As Gemma 4's: on the model's backend, direct CUDA included.
+            var encoder = new Gemma4VisionTower(projectorPath, _allocator);
             if (encoder.ProjectionDim != Config.HiddenSize)
             {
                 encoder.Dispose();

@@ -87,50 +87,6 @@ internal sealed class MiniMaxH3TensorOps : IDisposable
         return contiguous.View(sequence, checked(heads * head));
     }
 
-    internal void GeluErf(Tensor values)
-    {
-        if (_context.IsMlx || _context.IsCuda)
-        {
-            bool success = _context.IsCuda
-                ? CudaMiniMaxH3Ops.TryTransform(values, values, null, null, 5, 0)
-                : MlxMiniMaxH3Ops.TryTransform(values, values, null, null, 5, 0);
-            if (!success)
-                throw new NotSupportedException("The selected H3 backend cannot execute its F32 vision GELU-erf operation.");
-            return;
-        }
-        // The A&S polynomial is the same bounded approximation as the managed
-        // vision merger. Every operation stays on the selected device.
-        using var absolute = _context.NewF32(values.Sizes);
-        using var t = _context.NewF32(values.Sizes);
-        using var polynomial = _context.NewF32(values.Sizes);
-        using var exponential = _context.NewF32(values.Sizes);
-        using var sign = _context.NewF32(values.Sizes);
-        Ops.Mul(absolute, values, 0.7071067811865475f);
-        Ops.Sign(sign, absolute);
-        Ops.Abs(absolute, absolute);
-        Ops.Mul(t, absolute, 0.3275911f);
-        Ops.Add(t, t, 1);
-        Ops.Div(t, 1, t);
-        Ops.Mul(polynomial, t, 1.061405429f);
-        Ops.Sub(polynomial, polynomial, 1.453152027f);
-        Ops.Mul(polynomial, polynomial, t);
-        Ops.Add(polynomial, polynomial, 1.421413741f);
-        Ops.Mul(polynomial, polynomial, t);
-        Ops.Sub(polynomial, polynomial, 0.284496736f);
-        Ops.Mul(polynomial, polynomial, t);
-        Ops.Add(polynomial, polynomial, 0.254829592f);
-        Ops.Mul(polynomial, polynomial, t);
-        Ops.Mul(exponential, absolute, absolute);
-        Ops.Neg(exponential, exponential);
-        Ops.Exp(exponential, exponential);
-        Ops.Mul(polynomial, polynomial, exponential);
-        Ops.Sub(polynomial, 1, polynomial);
-        Ops.Mul(polynomial, polynomial, sign);
-        Ops.Add(polynomial, polynomial, 1);
-        Ops.Mul(polynomial, polynomial, 0.5f);
-        Ops.Mul(values, values, polynomial);
-    }
-
     public void Dispose()
     {
         _cos?.Dispose(); _sin?.Dispose();

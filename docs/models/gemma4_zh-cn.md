@@ -7,7 +7,7 @@
 | 提供方 | Google |
 | GGUF 架构标识 | `gemma4` |
 | 模型类 | 共享解码器运行时上的 [`Gemma4RuntimeModel`](../../TensorSharp.Models/Models/Gemma4/Gemma4RuntimeModel.cs)（`StandardDecoderModel`；所有执行器上的计算图程序） |
-| 视觉编码器 | [`Gemma4VisionEncoder`](../../TensorSharp.Models/Models/Gemma4/Gemma4VisionEncoder.cs)（SigLIP 风格 ViT） |
+| 视觉编码器 | [`Gemma4VisionTower`](../../TensorSharp.Models/Models/Gemma4/Gemma4VisionTower.cs)（SigLIP 风格 ViT，在所有后端上作为一个计算图程序运行） |
 | 音频编码器 | [`Gemma4AudioEncoder`](../../TensorSharp.Models/Models/Gemma4/Gemma4AudioEncoder.cs)（USM 风格 chunked transformer） |
 | 音频前端 | [`Gemma4AudioPreprocessor`](../../TensorSharp.Models/Models/Gemma4/Gemma4AudioPreprocessor.cs)（16 kHz 单声道 → 128 bin log-mel） |
 | 图像处理器 | [`Gemma4ImageProcessor`](../../TensorSharp.Models/Models/Gemma4/Gemma4ImageProcessor.cs) |
@@ -289,9 +289,37 @@ V 投影后，`ApplyUnweightedRMSNorm()` 用全 1 权重张量（`_onesForVNorm`
 
 ### 4.9 视觉管线（图像与视频帧）
 
-`Gemma4VisionEncoder` 是 SigLIP 风格 ViT：2D 位置 embedding、门控 GELU-tanh MLP（`gelu_pytorch_tanh`，与视觉配置声明一致；融合原生 block 与托管回退路径都使用它，早期构建用的是 QuickGELU），以及到 LM hidden 维的池化投影：先在视觉 hidden 维上做无权 RMSNorm（`embedding_pre_projection_norm`），再做线性投影。早期构建是在投影之后才做归一化；现在的顺序与上游 `Gemma4MultimodalEmbedder` 一致。
+`Gemma4VisionTower` 是 SigLIP 风格 ViT：2D 位置 embedding、门控 GELU-tanh MLP（`gelu_pytorch_tanh`，与视觉配置声明一致；早期构建用的是 QuickGELU），以及到 LM hidden 维的池化投影：先在视觉 hidden 维上做无权 RMSNorm（`embedding_pre_projection_norm`），再做线性投影。早期构建是在投影之后才做归一化；现在的顺序与上游 `Gemma4MultimodalEmbedder` 一致。
 
-视觉塔可以从 mmproj GGUF 加载，也可以通过同一个 `--mmproj` 选项，从 HuggingFace `.safetensors` 分片加载——分片中的塔位于 `model.encoder.vision_tower.*`，投影器为 `model.encoder.embed_vision.embedding_projection.weight`（[`Gemma4VisionEncoder.Safetensors.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4VisionEncoder.Safetensors.cs)）。几何尺寸由张量形状推出；池化因子与 RMSNorm epsilon 取自分片旁 `config.json` 中宽度与该塔一致的 `vision_config`，否则使用 Gemma 4 默认值并打印一次警告。这条路径是为没有发布 mmproj 的检查点准备的（最初就是为 [DiffusionGemma](diffusiongemma_zh-cn.md) 编写的）。分片里没有音频塔，因此音频输入仍需要 mmproj GGUF。
+视觉塔是一个计算图程序，由后端的计算图执行器运行：GGML（cpu、metal、cuda、vulkan）、MLX、直连 CUDA 与托管 `cpu` 执行器。直连 CUDA 现在在设备上运行它；早期构建在那里把它移到 CPU 上。量化投影器的权重按 F32 保存（与逐算子视觉塔一致），因此没有执行器会把激活舍入到 8 位。Gemma 4 投影器的 QAT 激活截断是每个线性层前后的图截断。轴向 2-D 旋转位置编码是一次 VISION 模式的旋转：加载器把每个 q、k 头的中间两个四分之一（权重行与归一化权重）互换，注意力分数不变，列与行的配对正好落在该旋转处理的位置上。在 `ggml_cpu` 后端上，GELU 由 TensorSharp 的 F32 内核计算（ggml-cpu 的 GELU 查 F16 表）。
+
+各后端的算术依据独立参考实现（每个视觉塔的 numpy 转写版；768x768 收据图，2,304 个 patch）选定，目标是在更短的时间内至少达到逐算子视觉塔的精度：
+
+- `ggml_cuda` 以 F32 计算乘积（TensorSharp 的精确 F32 乘积；ggml-cuda 对 F32 权重按 TF32 相乘），注意力拆成 softmax 前后两次精确 F32 乘积（ggml-cuda 的 flash attention 会把 query 与概率舍入为 F16，72 宽头的内核还以 F16 累加）。
+- 直连 CUDA 使用其 F32 视觉注意力内核（K、V 经共享内存流式读取），原先的通用注意力会把每个头的分数全部物化。
+- M5 上的 MLX 会把 F32 乘积的操作数截断为 TF32。视觉塔把乘积权重存为最近的 TF32 值，并先把每个乘积的输入舍入到最近的 TF32 值，消除截断带来的向零偏差。
+- `ggml_metal` 的 flash attention 保留 F16 的 key 与 value，与逐算子视觉塔的 Metal block 一致。
+- EmbeddingGemma 2 在所有后端上都以 F32 乘积与 F32 注意力构建视觉塔。在 MLX 上这些运算走其 F32 SIMD 内核：量化权重每行多一个全零分组，浮点权重拆成三次 TF32 精确的 GEMM，注意力的头补零到 MLX F32 注意力支持的宽度。
+
+| 视觉塔、后端（机器） | 逐算子视觉塔 | 计算图视觉塔 |
+|---|---|---|
+| E4B Q8_0，`ggml_cuda`（A40） | 209 ms，7.4e-4 | 119 ms，3.1e-6 |
+| E4B Q8_0，`cuda`（A40） | 2,254 ms，1.5e-6 | 97 ms，3.9e-6 |
+| 26B，`ggml_cuda`（A40） | 547 ms，1.9e-3 | 271 ms，6.7e-6 |
+| 26B，`cuda`（A40） | 667 ms，5.1e-6 | 245 ms，1.0e-5 |
+| E4B Q8_0，`ggml_metal`（M5 Pro） | 132 ms，9.2e-4 | 101 ms，1.1e-3 |
+| E4B Q8_0，`mlx`（M5 Pro） | 546 ms，1.8e-3 | 102 ms，1.0e-3 |
+| 26B，`ggml_metal`（M5 Pro） | 417 ms，3.0e-3 | 351 ms，3.1e-3 |
+| 26B，`mlx`（M5 Pro） | 477 ms，2.2e-3 | 311 ms，1.9e-3 |
+| 26B，`cpu`（M5 Pro） | 6,519 ms，8.8e-6 | 4,305 ms，9.9e-6 |
+| 12B（`gemma4uv`），`ggml_cuda`（A40） | 400 ms，1.1e-4 | 8.7 ms，7.3e-7 |
+| EmbeddingGemma 2，`ggml_cuda`（A40） | 109 ms，2.5e-4 | 105 ms，4.6e-6 |
+| EmbeddingGemma 2，`cuda`（A40） | 105 ms，4.0e-6 | 91 ms，4.0e-6 |
+| EmbeddingGemma 2，`mlx`（M5 Pro） | 199 ms，1.9e-4 | 200 ms，2.7e-6 |
+
+每格为编码时间的中位数，以及与参考实现的相对 L2 距离。`ggml_cpu` 的时间与逐算子视觉塔相差不到 1%，与参考实现的距离相同（2e-6 到 8e-6）。在 Metal 上，计算图视觉塔的距离在逐算子视觉塔的 ±15% 之内浮动：两者都经过 ggml-metal 以 F16 中转的矩阵内核。在温度 0 下，Gemma 4 E4B 与 12B 在 `ggml_metal`、`mlx`、`ggml_cuda` 与 `cuda` 上的服务器回答不变，首 token 时间更短。
+
+视觉塔可以从 mmproj GGUF 加载，也可以通过同一个 `--mmproj` 选项，从 HuggingFace `.safetensors` 分片加载——分片中的塔位于 `model.encoder.vision_tower.*`，投影器为 `model.encoder.embed_vision.embedding_projection.weight`（[`Gemma4VisionTower.Load.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4VisionTower.Load.cs)）。几何尺寸由张量形状推出；池化因子与 RMSNorm epsilon 取自分片旁 `config.json` 中宽度与该塔一致的 `vision_config`，否则使用 Gemma 4 默认值并打印一次警告。这条路径是为没有发布 mmproj 的检查点准备的（最初就是为 [DiffusionGemma](diffusiongemma_zh-cn.md) 编写的）。分片里没有音频塔，因此音频输入仍需要 mmproj GGUF。
 
 视频帧按时间采样从 MP4 中提取（默认通过 OpenCV 每秒一帧，可用 `VIDEO_SAMPLE_FPS` 调整；`VIDEO_MAX_FRAMES` 可额外设置帧数上限），每帧独立编码，最终的 embedding 串联起来按顺序注入到连续的 `<|image>` 占位上。
 

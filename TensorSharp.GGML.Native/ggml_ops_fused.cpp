@@ -11,13 +11,11 @@
 #include "ggml_ops_attention_precision.h"
 #include "ggml_ops_matmul_precision.h"
 #include "ggml_ops_dsv4_fused.h"
-#include "gemma4_vision_stack.h"
 #include "embedding_cpu_matmul.h"
 #include "embedding_cpu_attention.h"
 #if defined(TSG_GGML_USE_METAL)
 #include "ggml_gemma4_audio_metal_precision.h"
 #endif
-#include <chrono>   // TS_VISION_PROF per-block timing
 #include <limits>
 
 using namespace tsg;
@@ -1018,10 +1016,8 @@ int fused_ffn_act_project_quant_f32_impl(
 //
 // These build the attention / MLP residual subgraph INTO an existing ggml
 // context (no compute, no buffer alloc) and return the new residual-stream
-// tensor (2D, [hidden, rows] in ggml layout). The single-block fused ops below
-// and the whole-encoder fusion (fused_qwen35_vision_encoder_f32_impl) both call
-// these, so the per-block correctness test re-validates the exact math used by
-// the whole-encoder path.
+// tensor (2D, [hidden, rows] in ggml layout). The whole-encoder graph of MiniMax M3's
+// Qwen-style ViT (fused_vision_encoder_f32_impl) builds its blocks from these.
 // ============================================================================
 
 // ----------------------------------------------------------------------------
@@ -1051,48 +1047,16 @@ int fused_ffn_act_project_quant_f32_impl(
 // [head_dim, heads, rows]. Returns a [head_dim, heads, rows] node, the same
 // logical shape ggml_flash_attn_ext produces, so callers cont+reshape
 // identically on either path.
-//
-// kv_f16 casts K and V to F16 before the flash node, which is exactly what
-// llama.cpp's clip.cpp build_attn does (tools/mtmd/clip.cpp: ggml_cast(k, F16)
-// / ggml_cast(v, F16) before ggml_flash_attn_ext). ggml-metal's flash kernel
-// still accumulates the softmax and the PV product in F32; only the K/V operand
-// loads become half-width, which is worth ~10% of a whole Gemma-4 vision encode
-// on an M5 Pro. It is opt-in per call site because it changes numerics and only
-// the Gemma-4 tower has an oracle gate (Gemma4VisionOracleTests) to prove the
-// loss is small. Measured there, against the numpy reference, with everything
-// else held fixed: Metal 1.99051% -> 2.11059% relative L2 (bound 3.0%), CPU
-// 0.09207% -> 0.19729% (bound 0.4%). Both stay well inside a gate that catches
-// a real defect an order of magnitude sooner (the QuickGELU bug read 8.14%).
-// The headroom is structural, not luck: the tower's k and v absmax are 3.38 and
-// 8.27, four orders below the F16 max of 65504, so no value can saturate. Q
-// stays F32 (ggml requires it) and the CUDA/Vulkan explicit path is untouched.
 // ----------------------------------------------------------------------------
 ggml_tensor* build_vision_attention(
     ggml_context* ctx,
     ggml_tensor* q_perm, ggml_tensor* k_perm, ggml_tensor* v_3d,
-    int rows, int num_heads, int head_dim, float attn_scale,
-    bool kv_f16, int owned_vision = 0)
+    int rows, int num_heads, int head_dim, float attn_scale)
 {
-    // owned_vision: 1 = TensorSharp's F32 kernel, 2 = its tensor-core kernel.
-    if (owned_vision == 2)
-        return tsg_vision_attention_mma(ctx, q_perm, k_perm,
-            ggml_permute(ctx, v_3d, 0, 2, 1, 3), attn_scale);
-    if (owned_vision == 1)
-        return tsg_vision_attention_f32(ctx, q_perm, k_perm,
-            ggml_permute(ctx, v_3d, 0, 2, 1, 3), attn_scale);
     if (g_backend_type != BACKEND_TYPE_CUDA && g_backend_type != BACKEND_TYPE_VULKAN)
     {
         ggml_tensor* v_perm = ggml_permute(ctx, v_3d, 0, 2, 1, 3); // [hd, rows, heads]
-        ggml_tensor* k_in = k_perm;
-        ggml_tensor* v_in = v_perm;
-        if (kv_f16)
-        {
-            // ggml_cast is a cpy, so it reads the permuted source strides itself:
-            // an explicit ggml_cont first is pure loss (measured +0.8 ms/block).
-            k_in = ggml_cast(ctx, k_perm, GGML_TYPE_F16);
-            v_in = ggml_cast(ctx, v_perm, GGML_TYPE_F16);
-        }
-        return flash_attn_ext_guarded(ctx, "vision attention", q_perm, k_in, v_in, nullptr,
+        return flash_attn_ext_guarded(ctx, "vision attention", q_perm, k_perm, v_perm, nullptr,
             attn_scale, 0.0f, 0.0f, nullptr, GGML_PREC_F32);
     }
 
@@ -1150,29 +1114,6 @@ ggml_tensor* build_vision_attention(
     return ggml_permute(ctx, out, 0, 2, 1, 3); // [hd, heads, rows]
 }
 
-// Set while fused_qwen35_vision_encoder_f32_impl builds a graph the fused-op backend will run on CUDA. Its F16 linears
-// then run as tsg_linear_f16 (F16 operands, F32 accumulation on tensor cores, the bias, tanh GELU and residual in the
-// GEMM's epilogue) instead of ggml's mul_mat, which honours the F32 accumulation request below only by widening the
-// weights back to F32, plus separate bias, GELU and residual passes.
-static thread_local bool t_vision_owned_f16_linears = false;
-
-static bool vision_owned_linear(const ggml_tensor* w, const ggml_tensor* x)
-{
-    return t_vision_owned_f16_linears && w->type == GGML_TYPE_F16 && x->ne[2] == 1 && x->ne[3] == 1 &&
-        ((x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float)) || (x->type == GGML_TYPE_F16 && ggml_is_contiguous(x)));
-}
-
-// Vision linear. F16 weights run as tensor-core GEMMs; ggml-cuda accumulates an
-// F16 x F16 GEMM in F16 unless the node asks for F32, which a 1152-4608 wide
-// reduction over a 4000-patch image cannot afford. F32 weights are unchanged.
-static ggml_tensor* vision_linear(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x)
-{
-    ggml_tensor* y = ggml_mul_mat(ctx, w, x);
-    if (w->type == GGML_TYPE_F16)
-        ggml_prec_set_acc(y, GGML_PREC_F32);
-    return y;
-}
-
 // The residual stream as a block's input: graph intermediates are already contiguous, so only a
 // leaf (the bound input, possibly host-mapped) or a strided view is copied.
 static ggml_tensor* vision_block_input(ggml_context* ctx, ggml_tensor* cur)
@@ -1186,29 +1127,16 @@ static ggml_tensor* vision_add_bias(ggml_context* ctx, ggml_tensor* x, ggml_tens
     return ggml_add(ctx, x, ggml_reshape_2d(ctx, bias, width, 1));
 }
 
-// w x + bias (+ residual), as one owned F16 linear where it applies.
+// w x + bias (+ residual), F32 weights.
 static ggml_tensor* vision_linear_bias(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* bias, int width,
     ggml_tensor* residual = nullptr)
 {
-    if (vision_owned_linear(w, x))
-        return tsg_linear_f16(ctx, w, x, bias, residual, /*gelu=*/ false);
-    ggml_tensor* y = vision_add_bias(ctx, vision_linear(ctx, w, x), bias, width);
+    ggml_tensor* y = vision_add_bias(ctx, ggml_mul_mat(ctx, w, x), bias, width);
     return residual != nullptr ? ggml_add(ctx, residual, y) : y;
 }
 
-// LN + QKV(+bias) + split + NeoX RoPE + flash-attn + out(+bias) + residual.
-//
-// The rotary comes from the cos/sin tables (rows x half_dim, block order), or, with rope_pos, from
-// ggml's vision rope over the QKV projection's own Q and K views: one op each instead of a split
-// copy, two half copies, four multiplies, a sub, an add and a concat. rope_pos holds 4 int32 per
-// patch (row, column, row, column) and its rotation is the tables' exactly as math (the first
-// half_dim / 2 frequencies turn by the row, the rest by the column, base rope_theta); the angles are
-// computed on the device instead of read from the tables.
-//
-// images > 1 (rope_pos only) treats rows as that many independent images of rows / images patches
-// each, stacked: the linears and norms run over every row at once and attention stays within an
-// image (a 4-D batch). The owned CUDA kernels and the flash path take the batch; the explicit
-// CUDA/Vulkan fallback attends over all rows, so the caller must not batch on it.
+// LN + QKV(+bias) + split + NeoX RoPE from the cos/sin tables (rows x half_dim, block order) + attention +
+// out(+bias) + residual.
 static ggml_tensor* build_vision_attn_subgraph(
     ggml_context* ctx, ggml_tensor* cur,
     ggml_tensor* ln_w_t, ggml_tensor* ln_b_t, float eps,
@@ -1216,8 +1144,7 @@ static ggml_tensor* build_vision_attn_subgraph(
     ggml_tensor* out_w_t, ggml_tensor* out_b_t,
     ggml_tensor* cos_t, ggml_tensor* sin_t,
     int rows, int hidden, int num_heads, int head_dim, int half_dim,
-    float attn_scale, int owned_vision = 0,
-    ggml_tensor* rope_pos = nullptr, int images = 1, float rope_theta = 10000.0f)
+    float attn_scale)
 {
     const int triple_hidden = 3 * hidden;
     ggml_tensor* inp = vision_block_input(ctx, cur);
@@ -1234,31 +1161,6 @@ static ggml_tensor* build_vision_attn_subgraph(
     // Split Q, K, V
     std::size_t row_bytes = static_cast<std::size_t>(triple_hidden) * sizeof(float);
     std::size_t d_bytes = static_cast<std::size_t>(hidden) * sizeof(float);
-    if (rope_pos != nullptr)
-    {
-        const int patches = rows / images;
-        const std::size_t head_bytes = static_cast<std::size_t>(head_dim) * sizeof(float);
-        auto part = [&](std::size_t offset) {
-            return ggml_view_4d(ctx, qkv_biased, head_dim, num_heads, patches, images,
-                head_bytes, row_bytes, row_bytes * patches, offset);
-        };
-        int sections[GGML_MROPE_SECTIONS] = { half_dim / 2, half_dim / 2, 0, 0 };
-        auto rotate = [&](ggml_tensor* x) {
-            return ggml_rope_multi(ctx, x, rope_pos, nullptr, half_dim, sections, GGML_ROPE_TYPE_VISION,
-                0, rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        };
-        // [head_dim, patches, heads, images]: the layout every attention path below takes.
-        ggml_tensor* q_perm = ggml_permute(ctx, rotate(part(0)), 0, 2, 1, 3);
-        ggml_tensor* k_perm = ggml_permute(ctx, rotate(part(d_bytes)), 0, 2, 1, 3);
-        ggml_tensor* v_4d = part(2 * d_bytes);
-        if (owned_vision == 0)
-            v_4d = ggml_cont(ctx, v_4d);
-        ggml_tensor* attn_out = build_vision_attention(ctx, q_perm, k_perm, v_4d,
-            patches, num_heads, head_dim, attn_scale, /*kv_f16=*/ false, owned_vision);
-        if (!ggml_is_contiguous(attn_out))
-            attn_out = ggml_cont(ctx, attn_out);
-        return vision_linear_bias(ctx, out_w_t, ggml_reshape_2d(ctx, attn_out, hidden, rows), out_b_t, hidden, inp);
-    }
     ggml_tensor* q_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv_biased, hidden, rows, row_bytes, 0));
     ggml_tensor* k_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv_biased, hidden, rows, row_bytes, d_bytes));
     ggml_tensor* v_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv_biased, hidden, rows, row_bytes, 2 * d_bytes));
@@ -1293,11 +1195,8 @@ static ggml_tensor* build_vision_attn_subgraph(
     ggml_tensor* q_perm = ggml_permute(ctx, q_roped, 0, 2, 1, 3);
     ggml_tensor* k_perm = ggml_permute(ctx, k_roped, 0, 2, 1, 3);
 
-    // kv_f16=false: the Qwen3.5 / GLM towers have no numeric oracle gate in this
-    // repo, so they keep the F32 K/V they were validated with. See the note on
-    // build_vision_attention for what enabling it is worth and what proves it safe.
     ggml_tensor* attn_out = build_vision_attention(ctx, q_perm, k_perm, v_3d,
-        rows, num_heads, head_dim, attn_scale, /*kv_f16=*/ false, owned_vision);
+        rows, num_heads, head_dim, attn_scale);
     ggml_tensor* attn_flat = ggml_reshape_2d(ctx,
         ggml_is_contiguous(attn_out) ? attn_out : ggml_cont(ctx, attn_out), hidden, rows);
 
@@ -1305,13 +1204,13 @@ static ggml_tensor* build_vision_attn_subgraph(
     return vision_linear_bias(ctx, out_w_t, attn_flat, out_b_t, hidden, inp);
 }
 
-// LN + up(+bias) + GELU + down(+bias) + residual.
+// LN + up(+bias) + exact (erf) GELU + down(+bias) + residual.
 static ggml_tensor* build_vision_mlp_subgraph(
     ggml_context* ctx, ggml_tensor* cur,
     ggml_tensor* ln_w_t, ggml_tensor* ln_b_t, float eps,
     ggml_tensor* up_w_t, ggml_tensor* up_b_t,
     ggml_tensor* down_w_t, ggml_tensor* down_b_t,
-    int rows, int hidden, int dff, bool gelu_erf = false)
+    int rows, int hidden, int dff)
 {
     ggml_tensor* inp = vision_block_input(ctx, cur);
 
@@ -1320,1046 +1219,10 @@ static ggml_tensor* build_vision_mlp_subgraph(
     ggml_tensor* ln_out = ggml_add(ctx, scaled, ln_b_t);
 
     ggml_tensor* ln_2d = (rows == 1) ? ggml_reshape_2d(ctx, ln_out, hidden, 1) : ln_out;
-    // The owned F16 linear applies the tanh GELU in its epilogue and hands the F16 result straight to the down
-    // projection; the exact (erf) GELU stays a separate op.
-    ggml_tensor* fc1_gelu = !gelu_erf && vision_owned_linear(up_w_t, ln_2d)
-        ? tsg_linear_f16(ctx, up_w_t, ln_2d, up_b_t, nullptr, /*gelu=*/ true)
-        : nullptr;
-    if (fc1_gelu == nullptr)
-    {
-        ggml_tensor* fc1_bias = vision_linear_bias(ctx, up_w_t, ln_2d, up_b_t, dff);
-        fc1_gelu = gelu_erf ? ggml_gelu_erf(ctx, fc1_bias) : ggml_gelu(ctx, fc1_bias);
-    }
+    ggml_tensor* fc1_gelu = ggml_gelu_erf(ctx, vision_linear_bias(ctx, up_w_t, ln_2d, up_b_t, dff));
 
     ggml_tensor* fc1_2d = (rows == 1) ? ggml_reshape_2d(ctx, fc1_gelu, dff, 1) : fc1_gelu;
     return vision_linear_bias(ctx, down_w_t, fc1_2d, down_b_t, hidden, inp);
-}
-
-// ============================================================================
-// Fused vision encoder block: runs the entire attention sub-block (minus RoPE)
-// and the entire MLP sub-block as ONE Metal graph dispatch instead of ~14
-// separate dispatches. For 27 encoder blocks this eliminates ~350 Metal command
-// buffer round-trips, cutting the vision encoder time by an order of magnitude.
-//
-// Graph topology:
-//   ln1 -> qkv_matmul+bias -> [output: split qkv for CPU RoPE + SDPA]
-//   attn_in (post-SDPA) -> out_proj+bias -> residual1
-//   ln2 -> up_matmul+bias -> GELU -> down_matmul+bias -> residual2
-// ============================================================================
-int fused_vision_mlp_f32_impl(
-    const TensorView2DDesc& hidden_desc,   // [N, D] in/out (residual is in-place)
-    const float* ln_w, const float* ln_b, int ln_dim, float eps,
-    const float* up_w_data,   int up_ne0, int up_ne1, std::size_t up_bytes,   // [D, Dff] transposed already
-    const float* up_b_data,   int up_b_dim,
-    const float* down_w_data, int down_ne0, int down_ne1, std::size_t down_bytes,
-    const float* down_b_data, int down_b_dim)
-{
-    if (!ensure_backend())
-        return 0;
-    if (!validate_desc(hidden_desc, "hidden"))
-        return 0;
-
-    const int rows = hidden_desc.dim0;   // numPatches
-    const int hidden = hidden_desc.dim1; // hiddenSize
-    const int dff = up_ne1;              // intermediate_size
-
-    const std::size_t ctx_size = 4 * 1024 * 1024;
-    PooledContextHandle context;
-    if (!context.init(ctx_size))
-    {
-        set_last_error("fused_vision_mlp: context init failed.");
-        return 0;
-    }
-
-    std::vector<BufferHandle> host_ptr_buffers;
-    bool use_zero_copy = can_map_standard_view(hidden_desc);
-
-    TensorBinding hidden_binding;
-    if (use_zero_copy)
-    {
-        ggml_backend_buffer_t buf = nullptr;
-        if (!create_binding_from_host_ptr_2d(context.value, g_backend, hidden_desc, hidden_binding, buf))
-        {
-            use_zero_copy = false;
-            hidden_binding = create_standard_binding(context.value, hidden_desc);
-        }
-        else
-            host_ptr_buffers.emplace_back(buf);
-    }
-    else
-        hidden_binding = create_standard_binding(context.value, hidden_desc);
-
-    ggml_tensor* ln_w_t  = ggml_new_tensor_1d(context.value, GGML_TYPE_F32, ln_dim);
-    ggml_tensor* ln_b_t  = ggml_new_tensor_1d(context.value, GGML_TYPE_F32, ln_dim);
-    ggml_tensor* up_w_t  = ggml_new_tensor_2d(context.value, GGML_TYPE_F32, up_ne0, up_ne1);
-    ggml_tensor* up_b_t  = ggml_new_tensor_1d(context.value, GGML_TYPE_F32, up_b_dim);
-    ggml_tensor* down_w_t = ggml_new_tensor_2d(context.value, GGML_TYPE_F32, down_ne0, down_ne1);
-    ggml_tensor* down_b_t = ggml_new_tensor_1d(context.value, GGML_TYPE_F32, down_b_dim);
-
-    if (!hidden_binding.storage || !ln_w_t || !ln_b_t || !up_w_t || !up_b_t || !down_w_t || !down_b_t)
-    {
-        set_last_error("fused_vision_mlp: tensor alloc failed.");
-        return 0;
-    }
-
-    // Pre-bind cacheable weight tensors BEFORE graph allocation so that
-    // ggml_backend_alloc_ctx_tensors skips already-bound tensors.
-    auto try_cache_weight = [&](ggml_tensor* t, const void* data, std::size_t bytes, bool& bound, bool& needs_upload) {
-        bound = false;
-        needs_upload = false;
-        void* mutable_data = const_cast<void*>(data);
-        ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
-        if (dev && bytes >= 4096)
-        {
-            ggml_backend_buffer_t buf = nullptr;
-            void* addr = nullptr;
-            if (try_get_cacheable_tensor_buffer(g_backend, dev, t, mutable_data, bytes, buf, addr, needs_upload))
-            {
-                ggml_status st = ggml_backend_tensor_alloc(buf, t, addr);
-                bound = (st == GGML_STATUS_SUCCESS);
-                if (!bound) invalidate_cached_buffer(mutable_data);
-            }
-        }
-    };
-
-    bool ln_w_bound = false, ln_w_upload = false;
-    bool ln_b_bound = false, ln_b_upload = false;
-    bool up_w_bound = false, up_w_upload = false;
-    bool up_b_bound = false, up_b_upload = false;
-    bool down_w_bound = false, down_w_upload = false;
-    bool down_b_bound = false, down_b_upload = false;
-
-    try_cache_weight(ln_w_t,   ln_w,       ln_dim * sizeof(float),       ln_w_bound, ln_w_upload);
-    try_cache_weight(ln_b_t,   ln_b,       ln_dim * sizeof(float),       ln_b_bound, ln_b_upload);
-    try_cache_weight(up_w_t,   up_w_data,  up_bytes,                     up_w_bound, up_w_upload);
-    try_cache_weight(up_b_t,   up_b_data,  up_b_dim * sizeof(float),     up_b_bound, up_b_upload);
-    try_cache_weight(down_w_t, down_w_data, down_bytes,                  down_w_bound, down_w_upload);
-    try_cache_weight(down_b_t, down_b_data, down_b_dim * sizeof(float),  down_b_bound, down_b_upload);
-
-    // Build the computation graph (shared with the whole-encoder fusion).
-    ggml_context* ctx = context.value;
-    ggml_tensor* added = build_vision_mlp_subgraph(ctx, hidden_binding.tensor,
-        ln_w_t, ln_b_t, eps, up_w_t, up_b_t, down_w_t, down_b_t, rows, hidden, dff);
-
-    ggml_tensor* output = ggml_cpy(ctx, added, hidden_binding.tensor);
-    if (!output)
-    {
-        set_last_error("fused_vision_mlp: output cpy failed.");
-        return 0;
-    }
-    ggml_set_output(output);
-
-    ggml_cgraph* graph = ggml_new_graph(ctx);
-    if (!graph)
-    {
-        set_last_error("fused_vision_mlp: graph creation failed.");
-        return 0;
-    }
-    ggml_build_forward_expand(graph, output);
-
-    BufferHandle buffer(ggml_backend_alloc_ctx_tensors(ctx, g_backend));
-    if (!buffer.value)
-    {
-        set_last_error("fused_vision_mlp: buffer alloc failed.");
-        return 0;
-    }
-
-    // Upload data.
-    if (!use_zero_copy)
-        upload_binding(hidden_binding, hidden_desc.data, hidden_binding.raw_bytes);
-
-    auto upload_if_needed = [](ggml_tensor* t, const void* data, std::size_t bytes, bool bound, bool needs_upload) {
-        if (!bound || needs_upload)
-            ggml_backend_tensor_set(t, data, 0, bytes);
-    };
-    upload_if_needed(ln_w_t,   ln_w,       ln_dim * sizeof(float),      ln_w_bound, ln_w_upload);
-    upload_if_needed(ln_b_t,   ln_b,       ln_dim * sizeof(float),      ln_b_bound, ln_b_upload);
-    upload_if_needed(up_w_t,   up_w_data,  up_bytes,                    up_w_bound, up_w_upload);
-    upload_if_needed(up_b_t,   up_b_data,  up_b_dim * sizeof(float),    up_b_bound, up_b_upload);
-    upload_if_needed(down_w_t, down_w_data, down_bytes,                 down_w_bound, down_w_upload);
-    upload_if_needed(down_b_t, down_b_data, down_b_dim * sizeof(float), down_b_bound, down_b_upload);
-
-    ggml_status status = tsg::compute_graph(g_backend, graph);
-    if (status != GGML_STATUS_SUCCESS)
-    {
-        set_last_error("fused_vision_mlp: graph compute failed.");
-        return 0;
-    }
-    finalize_compute(use_zero_copy, hidden_binding.storage, hidden_desc.data, hidden_binding.raw_bytes);
-
-    clear_last_error();
-    return 1;
-}
-
-// ============================================================================
-// Fused vision attention: LN + QKV + bias + RoPE (cos/sin tables) + SDPA +
-// output proj + bias + residual. All in one GGML graph dispatch.
-// ============================================================================
-int fused_vision_attention_f32_impl(
-    const TensorView2DDesc& hidden_desc,  // [N, D] in/out
-    const float* ln_w, const float* ln_b, int ln_dim, float eps,
-    const float* qkv_w_data, int qkv_ne0, int qkv_ne1, std::size_t qkv_bytes,
-    const float* qkv_b_data, int qkv_b_dim,
-    const float* out_w_data, int out_ne0, int out_ne1, std::size_t out_bytes,
-    const float* out_b_data, int out_b_dim,
-    const float* cos_table, const float* sin_table,
-    int num_patches, int num_heads, int head_dim, int half_dim,
-    float attn_scale)
-{
-    if (!ensure_backend())
-        return 0;
-    if (!validate_desc(hidden_desc, "hidden"))
-        return 0;
-
-    const int rows = hidden_desc.dim0;
-    const int hidden = hidden_desc.dim1;
-
-    const std::size_t ctx_size = 8 * 1024 * 1024;
-    PooledContextHandle context;
-    if (!context.init(ctx_size))
-    {
-        set_last_error("fused_vision_attn: context init failed.");
-        return 0;
-    }
-
-    std::vector<BufferHandle> host_ptr_buffers;
-    bool use_zero_copy = can_map_standard_view(hidden_desc);
-
-    TensorBinding hidden_binding;
-    if (use_zero_copy)
-    {
-        ggml_backend_buffer_t buf = nullptr;
-        if (!create_binding_from_host_ptr_2d(context.value, g_backend, hidden_desc, hidden_binding, buf))
-        {
-            use_zero_copy = false;
-            hidden_binding = create_standard_binding(context.value, hidden_desc);
-        }
-        else
-            host_ptr_buffers.emplace_back(buf);
-    }
-    else
-        hidden_binding = create_standard_binding(context.value, hidden_desc);
-
-    ggml_context* ctx = context.value;
-
-    ggml_tensor* ln_w_t   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ln_dim);
-    ggml_tensor* ln_b_t   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ln_dim);
-    ggml_tensor* qkv_w_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, qkv_ne0, qkv_ne1);
-    ggml_tensor* qkv_b_t  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, qkv_b_dim);
-    ggml_tensor* out_w_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, out_ne0, out_ne1);
-    ggml_tensor* out_b_t  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, out_b_dim);
-
-    int cos_sin_elems = num_patches * half_dim;
-    ggml_tensor* cos_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, cos_sin_elems);
-    ggml_tensor* sin_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, cos_sin_elems);
-
-    if (!hidden_binding.storage || !ln_w_t || !ln_b_t || !qkv_w_t || !qkv_b_t || !out_w_t || !out_b_t || !cos_t || !sin_t)
-    {
-        set_last_error("fused_vision_attn: tensor alloc failed.");
-        return 0;
-    }
-
-    // Pre-bind cacheable weights.
-    auto try_bind = [&](ggml_tensor* t, const void* data, std::size_t bytes, bool& bound, bool& needs_upload) {
-        bound = false; needs_upload = false;
-        void* md = const_cast<void*>(data);
-        ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
-        if (dev && bytes >= 4096)
-        {
-            ggml_backend_buffer_t buf = nullptr; void* addr = nullptr;
-            if (try_get_cacheable_tensor_buffer(g_backend, dev, t, md, bytes, buf, addr, needs_upload))
-            { ggml_status st = ggml_backend_tensor_alloc(buf, t, addr); bound = (st == GGML_STATUS_SUCCESS); if (!bound) invalidate_cached_buffer(md); }
-        }
-    };
-
-    bool b1, u1, b2, u2, b3, u3, b4, u4, b5, u5, b6, u6;
-    try_bind(ln_w_t,  ln_w,       ln_dim * sizeof(float),      b1, u1);
-    try_bind(ln_b_t,  ln_b,       ln_dim * sizeof(float),      b2, u2);
-    try_bind(qkv_w_t, qkv_w_data, qkv_bytes,                  b3, u3);
-    try_bind(qkv_b_t, qkv_b_data, qkv_b_dim * sizeof(float),  b4, u4);
-    try_bind(out_w_t, out_w_data, out_bytes,                   b5, u5);
-    try_bind(out_b_t, out_b_data, out_b_dim * sizeof(float),   b6, u6);
-
-    // Build graph (shared with the whole-encoder fusion).
-    ggml_tensor* added = build_vision_attn_subgraph(ctx, hidden_binding.tensor,
-        ln_w_t, ln_b_t, eps, qkv_w_t, qkv_b_t, out_w_t, out_b_t, cos_t, sin_t,
-        rows, hidden, num_heads, head_dim, half_dim, attn_scale);
-
-    ggml_tensor* output = ggml_cpy(ctx, added, hidden_binding.tensor);
-    if (!output)
-    {
-        set_last_error("fused_vision_attn: output cpy failed.");
-        return 0;
-    }
-    ggml_set_output(output);
-
-    ggml_cgraph* graph = ggml_new_graph_custom(ctx, 4096, false);
-    if (!graph) { set_last_error("fused_vision_attn: graph failed."); return 0; }
-    ggml_build_forward_expand(graph, output);
-
-    BufferHandle buffer(ggml_backend_alloc_ctx_tensors(ctx, g_backend));
-    if (!buffer.value) { set_last_error("fused_vision_attn: buffer alloc failed."); return 0; }
-
-    if (!use_zero_copy)
-        upload_binding(hidden_binding, hidden_desc.data, hidden_binding.raw_bytes);
-
-    auto up_if = [](ggml_tensor* t, const void* d, std::size_t s, bool bound, bool need) { if (!bound || need) ggml_backend_tensor_set(t, d, 0, s); };
-    up_if(ln_w_t,  ln_w,       ln_dim * sizeof(float),      b1, u1);
-    up_if(ln_b_t,  ln_b,       ln_dim * sizeof(float),      b2, u2);
-    up_if(qkv_w_t, qkv_w_data, qkv_bytes,                  b3, u3);
-    up_if(qkv_b_t, qkv_b_data, qkv_b_dim * sizeof(float),  b4, u4);
-    up_if(out_w_t, out_w_data, out_bytes,                   b5, u5);
-    up_if(out_b_t, out_b_data, out_b_dim * sizeof(float),   b6, u6);
-    ggml_backend_tensor_set(cos_t, cos_table, 0, cos_sin_elems * sizeof(float));
-    ggml_backend_tensor_set(sin_t, sin_table, 0, cos_sin_elems * sizeof(float));
-
-    ggml_status status = tsg::compute_graph(g_backend, graph);
-    if (status != GGML_STATUS_SUCCESS) { set_last_error("fused_vision_attn: compute failed."); return 0; }
-    finalize_compute(use_zero_copy, hidden_binding.storage, hidden_desc.data, hidden_binding.raw_bytes);
-
-    clear_last_error();
-    return 1;
-}
-
-// ============================================================================
-// Fused Gemma-4 SigLIP vision block (attention + gated MLP) in ONE GGML graph.
-//
-// Mirrors Gemma4VisionEncoder.EncoderBlock (the per-op C# path) exactly:
-//   r0 = hidden
-//   n1 = rms_norm(r0)*ln1_w
-//   q  = clampO(matmul(q_w, clampI(n1)));  k,v likewise   (no bias)
-//   q  = rms_norm_perhead(q)*q_norm_w;  k likewise;  v = rms_norm_perhead(v)  (unweighted)
-//   q,k = rope2d(q,k)        [NeoX X-rot on first half, Y-rot on second half]
-//   a  = flash_attn(q,k16,v16, scale=1)                   (full bidirectional)
-//   o  = clampO(matmul(out_w, clampI(a)))
-//   r1 = r0 + rms_norm(o)*attn_post_norm_w                (sandwich norm)
-//   n2 = rms_norm(r1)*ln2_w
-//   g  = clampO(matmul(gate_w, clampI(n2)));  u = clampO(matmul(up_w, clampI(n2)))
-//   h  = gelu(g) * u                                      (gelu_pytorch_tanh gated MLP)
-//   d  = clampO(matmul(down_w, clampI(h)))
-//   out = r1 + rms_norm(d)*ffn_post_norm_w   -> hidden (in place)
-//
-// clamps[28] = {q,k,v,out,gate,up,down} x {inMin,inMax,outMin,outMax} (QAT
-// activation clamps); a |bound| >= 3e38 means "no clamp on that side".
-// All weights (F32) are cached on-device by host pointer across encodes; the
-// whole block is one upload + one download, replacing ~30 per-op round-trips.
-// ============================================================================
-void gemma4_vision_cpu_gelu_mul_f32(ggml_tensor* dst, int ith, int nth, void*)
-{
-    // Upstream CPU GELU rounds even F32 inputs and results through a half lookup
-    // table. This tower's qualified F32 path needs the actual tanh equation.
-    // Both projection/clamp leaves are contiguous and output partitions are
-    // disjoint, so this also avoids a separate GELU intermediate and multiply.
-    const auto* gate = static_cast<const float*>(dst->src[0]->data);
-    const auto* up = static_cast<const float*>(dst->src[1]->data);
-    auto* result = static_cast<float*>(dst->data);
-    const int64_t count = ggml_nelements(dst);
-    const int64_t begin = count * ith / nth, end = count * (ith + 1) / nth;
-    for (int64_t i = begin; i < end; ++i)
-    {
-        const float x = gate[i];
-        const float gelu = x <= -10.0f ? 0.0f : x >= 10.0f ? x :
-            0.5f * x * (1.0f + std::tanh(0.7978845608028654f * x * (1.0f + 0.044715f * x * x)));
-        result[i] = gelu * up[i];
-    }
-}
-
-// Shared node builder: the block and stack retain exactly the same arithmetic.
-// Owner-provided weights, positions and callback state outlive graph execution.
-struct Gemma4VisionNodeWeights {
-    ggml_tensor* matrices[7]; // Q,K,V,out,gate,up,down
-    ggml_tensor* norms[6];    // ln1,Qnorm,Knorm,attention post,ln2,FFN post
-};
-
-ggml_tensor* build_gemma4_vision_block_nodes(ggml_context* ctx, ggml_tensor* input,
-    const Gemma4VisionNodeWeights& w, ggml_tensor* pos_x_t, ggml_tensor* pos_y_t,
-    const float* clamps, float eps, float rope_theta, int N, int D, int nH, int hd,
-    bool precise_metal, bool precise_cuda, tsg_embeddings::linux_blas_plan* vision_cpu_blas,
-    tsg_embeddings::cpu_attention_workspace* vision_cpu_attention,
-    std::vector<std::unique_ptr<tsg_embeddings::cpu_attention_node>>& vision_cpu_attention_nodes)
-{
-    const int half = hd / 2;
-    auto* q_w_t=w.matrices[0]; auto* k_w_t=w.matrices[1]; auto* v_w_t=w.matrices[2];
-    auto* out_w_t=w.matrices[3]; auto* gate_w_t=w.matrices[4];
-    auto* up_w_t=w.matrices[5]; auto* down_w_t=w.matrices[6];
-    auto* ln1_w_t=w.norms[0]; auto* q_norm_t=w.norms[1]; auto* k_norm_t=w.norms[2];
-    auto* apn_t=w.norms[3]; auto* ln2_w_t=w.norms[4]; auto* fpn_t=w.norms[5];
-    const float NC = 3.0e38f;
-    auto clampt = [&](ggml_tensor* x, float lo, float hi) -> ggml_tensor* {
-        if (lo <= -NC && hi >= NC) return x;
-        return ggml_clamp(ctx, x, lo, hi);
-    };
-
-    // 2D split RoPE as two ggml_rope_ext nodes instead of the ~25-node
-    // cont/mul/sub/add/concat expansion this used to build.
-    //
-    // The tower's rotation is: dims [0, hd/2) rotated by the patch's X index and
-    // dims [hd/2, hd) by its Y index, in both cases pairing element j with
-    // element j + hd/4 and using angle pos * rope_theta^(-2j / (hd/2)). That is
-    // exactly GGML_ROPE_TYPE_NEOX with n_dims = hd/2 (NeoX pairs j with
-    // j + n_dims/2 and uses freq_base^(-2j/n_dims)), applied twice: once at
-    // offset 0 with the X positions and once at offset hd/2 with the Y positions.
-    // ggml_rope_set_offset provides that second window; every backend in the tree
-    // (CPU, Metal, CUDA, Vulkan, SYCL) implements n_offs, and llama.cpp builds the
-    // same 2D rope from two ggml_rope_ext calls in tools/mtmd/clip.cpp
-    // (build_rope_2d), using two views plus a concat rather than the offset.
-    //
-    // The second rope is NOT built in place on the first one's output, although
-    // ggml_rope_ext_inplace would let the backends skip re-copying the already-final
-    // X half: measured on this tower it is worth nothing (330.3 vs 330.5 ms steady,
-    // bit-identical output), which does not pay for aliasing a node the graph
-    // allocator would otherwise be free to place anywhere.
-    // Must stay in lockstep with Gemma4VisionEncoder.Apply2DRoPE, the per-op
-    // managed fallback, which walks the same four quarters by hand.
-    auto rope2d = [&](ggml_tensor* x3 /*[hd, nH, N] contiguous*/) -> ggml_tensor* {
-        ggml_tensor* rx = ggml_rope_ext(ctx, x3, pos_x_t, nullptr, half,
-            GGML_ROPE_TYPE_NEOX, 0, rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        ggml_tensor* ry = ggml_rope_ext(ctx, rx, pos_y_t, nullptr, half,
-            GGML_ROPE_TYPE_NEOX, 0, rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        return ggml_rope_set_offset(ry, half);
-    };
-
-    // ---------------- Build graph ----------------
-    ggml_tensor* inp = ggml_cont(ctx, input);   // [D, N]
-    auto projection = [&](ggml_tensor* weight, ggml_tensor* input) {
-        ggml_tensor* output = precise_cuda ? tsg_matmul_f32(ctx, weight, input) : vision_cpu_blas
-            ? tsg_embeddings::cpu_matmul(ctx, weight, input, 1, vision_cpu_blas) : nullptr;
-        if (precise_cuda && !output)
-            throw std::runtime_error("Gemma4 required precise CUDA projection node unavailable.");
-        if (!output) output = ggml_mul_mat(ctx, weight, input);
-        if (precise_metal)
-        {
-            ggml_prec_set_acc(output, GGML_PREC_F32);
-            ggml_set_name(output, "tsg_gemma4_vision_f32_projection");
-        }
-        return output;
-    };
-
-    // Attention sublayer.
-    ggml_tensor* n1 = ggml_mul(ctx, ggml_rms_norm(ctx, inp, eps), ln1_w_t);
-    ggml_tensor* q = clampt(projection(q_w_t, clampt(n1, clamps[0], clamps[1])), clamps[2], clamps[3]);
-    ggml_tensor* k = clampt(projection(k_w_t, clampt(n1, clamps[4], clamps[5])), clamps[6], clamps[7]);
-    ggml_tensor* v = clampt(projection(v_w_t, clampt(n1, clamps[8], clamps[9])), clamps[10], clamps[11]);
-
-    ggml_tensor* qn = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_2d(ctx, q, hd, nH * N), eps), q_norm_t);
-    ggml_tensor* kn = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_2d(ctx, k, hd, nH * N), eps), k_norm_t);
-    ggml_tensor* vn = ggml_rms_norm(ctx, ggml_reshape_2d(ctx, v, hd, nH * N), eps);  // unweighted
-
-    ggml_tensor* qr = rope2d(ggml_reshape_3d(ctx, qn, hd, nH, N));
-    ggml_tensor* kr = rope2d(ggml_reshape_3d(ctx, kn, hd, nH, N));
-    if (!backend_supports_op(qr))
-    {
-        set_last_error("fused_gemma4_vision_block: rope(NEOX, offset) unsupported for this backend.");
-        return nullptr;
-    }
-    ggml_tensor* v3 = ggml_reshape_3d(ctx, vn, hd, nH, N);
-
-    ggml_tensor* qp = ggml_permute(ctx, qr, 0, 2, 1, 3);  // [hd, N, nH]
-    ggml_tensor* kp = ggml_permute(ctx, kr, 0, 2, 1, 3);
-    ggml_tensor* flash = nullptr;
-#if defined(TSG_GGML_USE_METAL)
-    if (precise_metal)
-        flash = tsg_gemma4_vision_metal_attention(ctx, qp, kp, ggml_permute(ctx, v3, 0, 2, 1, 3), N, nH, hd);
-#endif
-    if (!flash && precise_cuda)
-        // The qualified embedding tower has 64-wide global vision heads.
-        // Share F32 K/V tiles across queries; keep the existing generic F32
-        // route for any other explicitly precise Gemma4 head geometry.
-        flash = hd == 64
-            ? tsg_vision_attention_f32(ctx, qp, kp, ggml_permute(ctx, v3, 0, 2, 1, 3), 1.0f)
-            : tsg_attention_f32(ctx, qp, kp, ggml_permute(ctx, v3, 0, 2, 1, 3), nullptr, nullptr, 1.0f);
-    if (precise_cuda && !flash)
-        throw std::runtime_error("Gemma4 required precise CUDA attention node unavailable.");
-    if (!flash && vision_cpu_attention)
-        // Gemma4 vision uses global attention with scale exactly one. Keep the
-        // head/row strides from the axial RoPE views; the owned tiled helper
-        // accepts those directly and returns the same flattened token layout.
-        flash = tsg_embeddings::cpu_attention(ctx, qp, kp, ggml_permute(ctx, v3, 0, 2, 1, 3),
-            nullptr, -1, 1.0f, *vision_cpu_attention, vision_cpu_attention_nodes);
-    const bool owned_attention = flash != nullptr;
-    // CPU has no bandwidth benefit from narrowing these short-lived operands:
-    // retain F32 K/V so the independent EmbeddingGemma 2 raw-row oracle stays
-    // within its error bound. Metal's qualified path already retains F32.
-    if (!flash) flash = build_vision_attention(ctx, qp, kp, v3, N, nH, hd, 1.0f,
-        /*kv_f16=*/ !precise_metal && g_backend_type != BACKEND_TYPE_CPU);
-    if (!owned_attention && !backend_supports_op(flash))
-    {
-        set_last_error("fused_gemma4_vision_block: flash_attn unsupported for this head_dim/backend.");
-        return nullptr;
-    }
-    ggml_tensor* aflat = ggml_reshape_2d(ctx, ggml_cont(ctx, flash), D, N);
-    ggml_tensor* o = clampt(projection(out_w_t, clampt(aflat, clamps[12], clamps[13])), clamps[14], clamps[15]);
-    ggml_tensor* postA = ggml_mul(ctx, ggml_rms_norm(ctx, o, eps), apn_t);
-    ggml_tensor* r1 = ggml_add(ctx, postA, inp);
-
-    // MLP sublayer (gated gelu_pytorch_tanh).
-    // Gemma 4's vision config declares hidden_activation = "gelu_pytorch_tanh", so this uses
-    // ggml_gelu (the tanh approximation), NOT ggml_gelu_quick. Must stay in lockstep with the
-    // managed fallback in Gemma4VisionEncoder.VisionMLP, which calls Ops.GELUMul.
-    ggml_tensor* n2 = ggml_mul(ctx, ggml_rms_norm(ctx, r1, eps), ln2_w_t);
-    ggml_tensor* g = clampt(projection(gate_w_t, clampt(n2, clamps[16], clamps[17])), clamps[18], clamps[19]);
-    ggml_tensor* u = clampt(projection(up_w_t, clampt(n2, clamps[20], clamps[21])), clamps[22], clamps[23]);
-    ggml_tensor* act = nullptr;
-    if (g_backend_type == BACKEND_TYPE_CPU && ggml_is_contiguous(g) && ggml_is_contiguous(u))
-    {
-        ggml_tensor* args[] = {g, u};
-        act = ggml_custom_4d(ctx, GGML_TYPE_F32, g->ne[0], g->ne[1], g->ne[2], g->ne[3],
-            args, 2, gemma4_vision_cpu_gelu_mul_f32, GGML_N_TASKS_MAX, nullptr);
-    }
-    if (!act) act = ggml_mul(ctx, ggml_gelu(ctx, g), u);
-    ggml_tensor* dn = clampt(projection(down_w_t, clampt(act, clamps[24], clamps[25])), clamps[26], clamps[27]);
-    ggml_tensor* postF = ggml_mul(ctx, ggml_rms_norm(ctx, dn, eps), fpn_t);
-    ggml_tensor* outv = ggml_add(ctx, postF, r1);   // normed first: lets ggml-metal fuse rms_norm+mul+add into one kernel
-
-    return outv;
-}
-
-int fused_gemma4_vision_block_f32_impl(
-    const TensorView2DDesc& hidden_desc,        // [N, D] in/out
-    float eps,
-    const float* ln1_w,
-    const float* q_w, int q_ne0, int q_ne1, std::size_t q_bytes,
-    const float* k_w, int k_ne0, int k_ne1, std::size_t k_bytes,
-    const float* v_w, int v_ne0, int v_ne1, std::size_t v_bytes,
-    const float* q_norm_w, const float* k_norm_w,
-    const float* attn_post_norm_w,
-    const float* out_w, int out_ne0, int out_ne1, std::size_t out_bytes,
-    const std::int32_t* pos_x, const std::int32_t* pos_y, float rope_theta,
-    const float* ln2_w,
-    const float* gate_w, int gate_ne0, int gate_ne1, std::size_t gate_bytes,
-    const float* up_w, int up_ne0, int up_ne1, std::size_t up_bytes,
-    const float* down_w, int down_ne0, int down_ne1, std::size_t down_bytes,
-    const float* ffn_post_norm_w,
-    const float* clamps,
-    int num_patches, int num_heads, int head_dim, bool require_float32_precision,
-    bool require_cuda_precision = false)
-{
-    if (!ensure_backend())
-        return 0;
-    if (!validate_desc(hidden_desc, "hidden"))
-        return 0;
-
-    if (require_float32_precision && g_backend_type != BACKEND_TYPE_METAL)
-    {
-        set_last_error("fused_gemma4_vision_block: precise Metal entry point requires the Metal backend.");
-        return 0;
-    }
-    if (require_cuda_precision && g_backend_type != BACKEND_TYPE_CUDA)
-    {
-        set_last_error("fused_gemma4_vision_block: precise CUDA entry point requires the CUDA backend.");
-        return 0;
-    }
-
-    const int N  = hidden_desc.dim0;       // num_patches
-    const int D  = hidden_desc.dim1;       // hidden_size
-    const int hd = head_dim;
-    const int nH = num_heads;
-    const int half = hd / 2;
-    const int ff = gate_ne1;               // intermediate_size
-
-    // The embedding tower is checked against raw independent F32 rows. Its
-    // learned projections cannot use Metal's internally narrowed multiply.
-    // The explicit precision entry point is used only by a qualified tower.
-    const char* metal_precision = std::getenv("TS_GEMMA4_VISION_METAL_PRECISE");
-    const bool precise_metal = g_backend_type == BACKEND_TYPE_METAL &&
-        (require_float32_precision ||
-            (metal_precision && metal_precision[0] == '1' && metal_precision[1] == '\0'));
-    // Ordinary CUDA F32 projections/attention can narrow operands internally.
-    // This block preserves its F32 contract through owned graph nodes and a
-    // private precision backend; other backends keep their existing routes.
-    const bool precise_cuda = require_cuda_precision;
-
-    // The 2D rope below rotates [0, half) by the patch X index and [half, hd) by
-    // the patch Y index, each as a NeoX pair (j, j + hd/4). ggml_rope_ext needs an
-    // even n_offs and n_offs + n_dims <= hd for that, which holds for any head_dim
-    // divisible by 4 (64 here).
-    if (hd % 4 != 0)
-    {
-        set_last_error("fused_gemma4_vision_block: head_dim must be a multiple of 4 for the 2D rope.");
-        return 0;
-    }
-
-    // TS_VISION_PROF=1: attribute the per-block cost to build / alloc / upload /
-    // compute, and report the node count and the bytes actually uploaded (which is
-    // how the zero-copy weight binding above is verified to be engaging). Inert
-    // unless set; when set it adds explicit syncs so each phase is measured rather
-    // than enqueued, which makes the block slightly slower than it really is.
-    static const bool ts_prof = [] {
-        const char* e = std::getenv("TS_VISION_PROF");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
-    }();
-    using ts_clock = std::chrono::steady_clock;
-    auto ts_now = [] { return ts_clock::now(); };
-    auto ts_ms = [](ts_clock::time_point a, ts_clock::time_point b) {
-        return std::chrono::duration<double, std::milli>(b - a).count();
-    };
-    auto ts_t0 = ts_now();
-
-    const std::size_t ctx_size = 16 * 1024 * 1024;
-    PooledContextHandle context;
-    if (!context.init(ctx_size))
-    {
-        set_last_error("fused_gemma4_vision_block: context init failed.");
-        return 0;
-    }
-    ggml_context* ctx = context.value;
-
-    std::vector<BufferHandle> host_ptr_buffers;
-    bool use_zero_copy = can_map_standard_view(hidden_desc);
-    TensorBinding hidden_binding;
-    if (use_zero_copy)
-    {
-        ggml_backend_buffer_t buf = nullptr;
-        if (!create_binding_from_host_ptr_2d(ctx, g_backend, hidden_desc, hidden_binding, buf))
-        {
-            use_zero_copy = false;
-            hidden_binding = create_standard_binding(ctx, hidden_desc);
-        }
-        else
-            host_ptr_buffers.emplace_back(buf);
-    }
-    else
-        hidden_binding = create_standard_binding(ctx, hidden_desc);
-
-    // Ordinary chat vision weights are never given a DEVICE COPY: the tower runs briefly (once
-    // per image) and its ~0.5 GB of F32 weights would otherwise pile into VRAM via
-    // the persistent device-copy cache, stealing residency from the (much larger)
-    // language model and triggering paging that worsens block by block on a
-    // VRAM-tight multimodal model (e.g. 26B-A4B).
-    //
-    // They are instead bound ZERO-COPY where that costs no device memory at all:
-    // on unified-memory Metal an MTLBuffer can wrap the weight's existing host
-    // pages (ggml_backend_dev_buffer_from_host_ptr), so the GPU reads the bytes in
-    // place. CPU also wraps the existing host memory, but keeps that wrapper only
-    // for this synchronous block call; it needs neither a copy nor a persistent
-    // cache entry. Nothing new becomes resident — the Metal cache entry is the wrapper object,
-    // not a copy, which is why DeviceCopyCacheResidentBytes() excludes it — so the
-    // rationale above is unaffected: this bound is zero by construction rather
-    // than by a budget. On ordinary CUDA calls, and for any weight whose pointer
-    // the backend cannot wrap, the weight stays a plain graph leaf STREAMED fresh
-    // into the reused per-graph buffer below, exactly as before.
-    //
-    // Worth 36 MB of host->device traffic per block: the measured per-block upload
-    // drops from 36.04 MB / 0.79 ms to 0.04 MB / 0.19 ms (only the position leaves
-    // below are still streamed), 8 ms of a 329 ms encode.
-    //
-    // CONTRACT: the Metal wrapper or qualified CUDA copy is cached by host pointer
-    // and outlives this call, so the
-    // owner of these weights MUST invalidate it before freeing them
-    // (Gemma4VisionEncoder.Dispose -> GgmlBasicOps.InvalidateTensorHostBuffer). Skipping
-    // that leaves a live GPU mapping over memory the allocator hands out again; measured
-    // cost of getting this wrong was 131% relative L2 on the SECOND tower built in one
-    // process, with the first still correct. Gemma4VisionOracleTests builds two towers in
-    // one process on Metal, which is what catches it.
-    struct UP { ggml_tensor* t; const void* data; std::size_t bytes; };
-    std::vector<UP> ups;
-    std::size_t ts_cached_up_bytes = 0;
-    double ts_cached_upload_ms = 0;
-
-    ggml_backend_dev_t w_dev = ggml_backend_get_device(g_backend);
-    // The validated embedding-only CUDA constructor has a small fixed tower:
-    // 16 blocks of seven matrices, 36 MiB per block / 576 MiB in total. Retain
-    // those immutable matrices across images, subject to the existing global
-    // device-copy budget. Ordinary chat towers keep streaming their weights.
-    const bool cache_cuda_weights = precise_cuda && D == 768 && ff == 3072 &&
-        nH == 12 && hd == 64 && q_ne0 == D && q_ne1 == D &&
-        k_ne0 == D && k_ne1 == D && v_ne0 == D && v_ne1 == D &&
-        out_ne0 == D && out_ne1 == D && gate_ne0 == D && gate_ne1 == ff &&
-        up_ne0 == D && up_ne1 == ff && down_ne0 == ff && down_ne1 == D;
-    // CPU/Metal only wrap existing host pages; CUDA residency is explicitly
-    // limited to the required embedding entry point and geometry above.
-    const bool cpu_weight_alias = g_backend_type == BACKEND_TYPE_CPU;
-    const bool w_zero_copy_backend = w_dev != nullptr &&
-        (g_backend_type == BACKEND_TYPE_METAL || cpu_weight_alias);
-    auto bind_readonly_weight = [&](ggml_tensor* t, const void* d, std::size_t bytes) -> bool {
-        if (cache_cuda_weights && w_dev != nullptr && t != nullptr && bytes >= 4096)
-        {
-            ggml_backend_buffer_t buf = nullptr;
-            void* addr = nullptr;
-            bool needs_upload = false;
-            void* data = const_cast<void*>(d);
-            if (try_get_cacheable_tensor_buffer(g_backend, w_dev, t, data, bytes,
-                                               buf, addr, needs_upload))
-            {
-                if (ggml_backend_tensor_alloc(buf, t, addr) == GGML_STATUS_SUCCESS)
-                {
-                    // The cache publishes a new entry before filling it. Upload
-                    // immediately: a later graph/allocation failure must never
-                    // leave an uninitialized entry that the next call accepts.
-                    if (needs_upload)
-                    {
-                        const auto upload_start = ts_prof ? ts_now() : ts_clock::time_point{};
-                        try
-                        {
-                            host_read_barrier();
-                            ggml_backend_tensor_set(t, resolve_upload_source(data), 0, bytes);
-                        }
-                        catch (...)
-                        {
-                            invalidate_cached_buffer(data);
-                            t->buffer = nullptr;
-                            t->data = nullptr;
-                            throw;
-                        }
-                        ts_cached_up_bytes += bytes;
-                        if (ts_prof)
-                        {
-                            sync_backend(g_backend);
-                            ts_cached_upload_ms += ts_ms(upload_start, ts_now());
-                        }
-                    }
-                    return true;
-                }
-                invalidate_cached_buffer(data);
-                // Upstream attaches these fields before init_tensor, even if
-                // initialization fails. The streamed fallback must be a leaf
-                // without a dangling reference to the discarded cache buffer.
-                t->buffer = nullptr;
-                t->data = nullptr;
-            }
-            // Budget/allocation refusal leaves this weight streamed normally.
-        }
-        if (!w_zero_copy_backend || t == nullptr || bytes < 4096) return false;
-        void* data = const_cast<void*>(d);
-        if (!host_ptr_buffer_capable(g_backend, w_dev, data, bytes)) return false;
-        ggml_backend_buffer_t buf = nullptr;
-        if (!try_get_host_ptr_buffer(g_backend, w_dev, data, bytes, /*cacheable=*/ !cpu_weight_alias, buf,
-                                     /*allow_unified_weight=*/ true))
-            return false;
-        if (ggml_backend_tensor_alloc(buf, t, data) != GGML_STATUS_SUCCESS)
-        {
-            if (cpu_weight_alias) ggml_backend_buffer_free(buf);
-            else invalidate_cached_buffer(data);
-            return false;
-        }
-        // CPU graph execution completes before this call returns. Borrowing
-        // read-only weights therefore requires no owner-side invalidation and
-        // cannot retain a mapping after a tensor is disposed or its address is
-        // reused. Keep the wrapper alive through compute and final readback.
-        if (cpu_weight_alias) host_ptr_buffers.emplace_back(buf);
-        return true;
-    };
-
-    auto w1d = [&](const float* d, int n) {
-        ggml_tensor* t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
-        const std::size_t bytes = (std::size_t)n * sizeof(float);
-        if (!bind_readonly_weight(t, d, bytes)) ups.push_back({ t, d, bytes });
-        return t; };
-
-    auto w2d = [&](const float* d, int ne0, int ne1, std::size_t bytes) {
-        ggml_tensor* t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
-        if (!bind_readonly_weight(t, d, bytes)) ups.push_back({ t, d, bytes });
-        return t; };
-
-    ggml_tensor* ln1_w_t   = w1d(ln1_w, D);
-    ggml_tensor* q_w_t     = w2d(q_w, q_ne0, q_ne1, q_bytes);
-    ggml_tensor* k_w_t     = w2d(k_w, k_ne0, k_ne1, k_bytes);
-    ggml_tensor* v_w_t     = w2d(v_w, v_ne0, v_ne1, v_bytes);
-    ggml_tensor* q_norm_t  = w1d(q_norm_w, hd);
-    ggml_tensor* k_norm_t  = w1d(k_norm_w, hd);
-    ggml_tensor* apn_t     = w1d(attn_post_norm_w, D);
-    ggml_tensor* out_w_t   = w2d(out_w, out_ne0, out_ne1, out_bytes);
-    ggml_tensor* ln2_w_t   = w1d(ln2_w, D);
-    ggml_tensor* gate_w_t  = w2d(gate_w, gate_ne0, gate_ne1, gate_bytes);
-    ggml_tensor* up_w_t    = w2d(up_w, up_ne0, up_ne1, up_bytes);
-    ggml_tensor* down_w_t  = w2d(down_w, down_ne0, down_ne1, down_bytes);
-    ggml_tensor* fpn_t     = w1d(ffn_post_norm_w, D);
-
-    // Patch (x, y) grid indices, one pair per patch: ggml_rope_ext derives the
-    // angles from these and rope_theta on-device. Two I32 [N] leaves (32 KB at
-    // N=3978) replace the four F32 [N * head_dim/4] cos/sin tables this used to
-    // upload (0.97 MB per block, 15.5 MB per encode).
-    ggml_tensor* pos_x_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, N);
-    ggml_tensor* pos_y_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, N);
-    if (pos_x_t && pos_y_t)
-    {
-        ups.push_back({ pos_x_t, pos_x, (std::size_t)N * sizeof(std::int32_t) });
-        ups.push_back({ pos_y_t, pos_y, (std::size_t)N * sizeof(std::int32_t) });
-    }
-
-    if (!hidden_binding.storage || !ln1_w_t || !q_w_t || !pos_x_t || !pos_y_t)
-    {
-        set_last_error("fused_gemma4_vision_block: tensor alloc failed.");
-        return 0;
-    }
-
-    // The optional Linux provider belongs to this synchronous block call. Its
-    // graph callbacks finish before destruction, without changing OpenBLAS's
-    // global worker policy or retaining a shared model/device cache.
-    std::unique_ptr<tsg_embeddings::linux_blas_plan> vision_cpu_blas;
-    std::unique_ptr<tsg_embeddings::cpu_attention_workspace> vision_cpu_attention;
-    std::vector<std::unique_ptr<tsg_embeddings::cpu_attention_node>> vision_cpu_attention_nodes;
-#if defined(__linux__)
-    const char* vision_blas_setting = std::getenv("TSG_EMBEDDING_LINUX_BLAS");
-    if (g_backend_type == BACKEND_TYPE_CPU && vision_blas_setting &&
-        std::strcmp(vision_blas_setting, "1") == 0)
-        vision_cpu_blas = std::make_unique<tsg_embeddings::linux_blas_plan>(
-            std::getenv("TSG_EMBEDDING_BLAS_LIBRARY"), 8);
-    const char* vision_attention_setting = std::getenv("TSG_EMBEDDING_CPU_ATTENTION");
-    if (vision_cpu_blas && vision_cpu_blas->available() && vision_attention_setting &&
-        std::strcmp(vision_attention_setting, "1") == 0)
-        vision_cpu_attention = std::make_unique<tsg_embeddings::cpu_attention_workspace>(vision_cpu_blas.get());
-#endif
-
-    const Gemma4VisionNodeWeights node_weights{
-        {q_w_t,k_w_t,v_w_t,out_w_t,gate_w_t,up_w_t,down_w_t},
-        {ln1_w_t,q_norm_t,k_norm_t,apn_t,ln2_w_t,fpn_t}};
-    ggml_tensor* outv = build_gemma4_vision_block_nodes(ctx, hidden_binding.tensor, node_weights,
-        pos_x_t, pos_y_t, clamps, eps, rope_theta, N, D, nH, hd, precise_metal, precise_cuda,
-        vision_cpu_blas.get(), vision_cpu_attention.get(), vision_cpu_attention_nodes);
-    if (!outv) return 0;
-
-    ggml_tensor* output = ggml_cpy(ctx, outv, hidden_binding.tensor);
-    if (!output)
-    {
-        set_last_error("fused_gemma4_vision_block: output cpy failed.");
-        return 0;
-    }
-    ggml_set_output(output);
-
-    ggml_cgraph* graph = ggml_new_graph_custom(ctx, 8192, false);
-    if (!graph) { set_last_error("fused_gemma4_vision_block: graph failed."); return 0; }
-    ggml_build_forward_expand(graph, output);
-
-    // Allocate the per-graph intermediates (and the streamed weight leaves) into
-    // the persistent, reused gallocr buffer rather than a fresh device buffer per
-    // block. A per-call alloc+free of this ~40 MB scratch fragments device VRAM
-    // across the tower's blocks and gets progressively slower on a near-full GPU;
-    // the reused buffer is grown once and kept. Falls back to per-call allocation
-    // when the reuse path is unavailable (disabled / non-Metal-or-CUDA backend).
-    BufferHandle buffer(nullptr);
-    if (!alloc_graph_reuse_gallocr(graph))
-    {
-        buffer.value = ggml_backend_alloc_ctx_tensors(ctx, g_backend);
-        if (!buffer.value) { set_last_error("fused_gemma4_vision_block: buffer alloc failed."); return 0; }
-    }
-
-    // Drain the previous block's GPU work before overwriting the shared reused
-    // buffer (no-op on the eager-sync path).
-    host_read_barrier();
-
-    auto ts_t1 = ts_now();   // end of build + alloc
-
-    if (!use_zero_copy)
-        upload_binding(hidden_binding, hidden_desc.data, hidden_binding.raw_bytes);
-    std::size_t ts_up_bytes = ts_cached_up_bytes;
-    for (auto& u : ups)
-    {
-        ggml_backend_tensor_set(u.t, u.data, 0, u.bytes);
-        ts_up_bytes += u.bytes;
-    }
-    if (ts_prof) sync_backend(g_backend);
-    auto ts_t2 = ts_now();   // end of weight upload
-
-    ggml_status status = GGML_STATUS_SUCCESS;
-    bool owned_compute = false;
-#if defined(TSG_GGML_USE_METAL)
-    if (precise_metal)
-        owned_compute = tsg_gemma4_audio_metal_graph_compute(g_backend, graph, &status, true);
-#endif
-    if (!owned_compute && precise_metal) {
-        set_last_error("fused_gemma4_vision_block: required F32 Metal helper did not execute."); return 0;
-    }
-#if defined(TSG_GGML_USE_CUDA)
-    if (precise_cuda)
-    {
-        // Same owned backend used by qualified audio graphs: its cuBLAS handle
-        // is private and pedantic, while ordinary nodes keep the CUDA stream.
-        // Finish all graph work before releasing either the wrapper or leaves.
-        std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> precise(
-            tsg_dsv4_fused_backend_init(g_backend), &ggml_backend_free);
-        if (!precise) {
-            set_last_error("fused_gemma4_vision_block: cannot create scoped precise CUDA backend."); return 0;
-        }
-        status = ggml_backend_graph_compute(precise.get(), graph);
-        ggml_backend_synchronize(precise.get());
-        owned_compute = true;
-    }
-#endif
-    if (!owned_compute) status = tsg::compute_graph(g_backend, graph);
-    if (status != GGML_STATUS_SUCCESS) { set_last_error("fused_gemma4_vision_block: compute failed."); return 0; }
-    if (ts_prof)
-    {
-        sync_backend(g_backend);
-        auto ts_t3 = ts_now();
-        std::fprintf(stderr,
-            "[vision-prof] N=%d D=%d ff=%d nodes=%d build+alloc=%.2fms upload=%.2fms (%.2f MB, %.1f GB/s) compute=%.2fms total=%.2fms\n",
-            N, D, ff, ggml_graph_n_nodes(graph), ts_ms(ts_t0, ts_t1) - ts_cached_upload_ms,
-            ts_ms(ts_t1, ts_t2) + ts_cached_upload_ms,
-            ts_up_bytes / 1048576.0,
-            (ts_up_bytes / 1e9) / ((ts_ms(ts_t1, ts_t2) + ts_cached_upload_ms) / 1000.0),
-            ts_ms(ts_t2, ts_t3), ts_ms(ts_t0, ts_t3));
-        if (vision_cpu_blas)
-        {
-            const auto counts = vision_cpu_blas->counts();
-            std::fprintf(stderr,
-                "[vision-cpu-blas-prof] available=%d provider=%s reason=%s gemm_calls=%llu channel_calls=%llu token_calls=%llu workers=0x%llx shape_rejections=%llu policy_rejections=%llu active_calls=%llu attention_tiles=%llu attention_scalar_products=%llu\n",
-                vision_cpu_blas->available() ? 1 : 0, vision_cpu_blas->library_path().c_str(),
-                vision_cpu_blas->reason().c_str(), (unsigned long long)counts.gemm_calls,
-                (unsigned long long)counts.output_channel_calls, (unsigned long long)counts.token_row_calls,
-                (unsigned long long)counts.worker_mask, (unsigned long long)counts.shape_rejections,
-                (unsigned long long)counts.policy_rejections, (unsigned long long)counts.active_calls,
-                vision_cpu_attention ? (unsigned long long)vision_cpu_attention->tiles.load() : 0,
-                vision_cpu_attention ? (unsigned long long)vision_cpu_attention->scalar_products.load() : 0);
-        }
-    }
-    finalize_compute(use_zero_copy, hidden_binding.storage, hidden_desc.data, hidden_binding.raw_bytes);
-    // Drain the queued async download before the per-call fallback buffer frees
-    // (no-op on the reuse-gallocr path, where buffer.value == nullptr).
-    if (buffer.value != nullptr) host_read_barrier();
-
-    clear_last_error();
-    return 1;
-}
-
-// CUDA-only transient stack. Admission never changes either caller activation.
-// No tensor, graph, private backend or scratch pointer survives this call.
-int gemma4_vision_stack_f32_precise_cuda_impl(const Gemma4VisionStackArgs* args)
-{
-    auto fail = [](const char* message) { set_last_error(message); return GEMMA4_VISION_STACK_FAILURE; };
-    if (!args || args->struct_bytes != sizeof(Gemma4VisionStackArgs) || args->version != 1 ||
-        args->block_struct_bytes != sizeof(Gemma4VisionStackBlockDesc) || args->block_count != 16 ||
-        !args->blocks || !args->pos_x || !args->pos_y || args->heads != 12 || args->head_dim != 64 ||
-        !std::isfinite(args->eps) || args->eps <= 0 || !std::isfinite(args->rope_theta) || args->rope_theta <= 0)
-        return fail("Gemma4 CUDA stack: invalid descriptor/version or unqualified geometry.");
-    const int N=args->input.dim0, D=768;
-    auto matrix = [](const TensorView2DDesc& d, int rows, int columns) {
-        const auto address=reinterpret_cast<std::uintptr_t>(d.data);
-        const auto expected=static_cast<std::int64_t>(rows)*columns*sizeof(float);
-        return rows > 0 && columns > 0 && d.data && d.dim0 == rows && d.dim1 == columns &&
-            d.stride0 == columns && d.stride1 == 1 && d.raw_bytes == expected &&
-            address <= std::numeric_limits<std::uintptr_t>::max()-static_cast<std::uintptr_t>(expected);
-    };
-    if (N <= 0 || N > 16384 || args->position_count != N ||
-        !matrix(args->input,N,D) || !matrix(args->result,N,D))
-        return fail("Gemma4 CUDA stack: invalid contiguous activation/position span.");
-    const auto input_address=reinterpret_cast<std::uintptr_t>(args->input.data);
-    const auto result_address=reinterpret_cast<std::uintptr_t>(args->result.data);
-    const auto bytes=static_cast<std::uintptr_t>(args->input.raw_bytes);
-    if ((input_address <= result_address && result_address-input_address < bytes) ||
-        (result_address < input_address && input_address-result_address < bytes))
-        return fail("Gemma4 CUDA stack: transactional result must not overlap input.");
-    auto result_overlaps=[&](const TensorView2DDesc& d) {
-        const auto address=reinterpret_cast<std::uintptr_t>(d.data);
-        return result_address < address+static_cast<std::uintptr_t>(d.raw_bytes) && address < result_address+bytes;
-    };
-    std::unordered_map<void*,std::int64_t> cache_key_sizes;
-    for (int b=0;b<16;++b) {
-        const auto& block=args->blocks[b];
-        for (int m=0;m<7;++m) {
-            const int rows=m==4 || m==5 ? 3072 : D;
-            const int columns=m==6 ? 3072 : D;
-            const auto& d=block.matrices[m];
-            if (!matrix(d,rows,columns) || result_overlaps(d))
-                return fail("Gemma4 CUDA stack: invalid or result-overlapping learned F32 matrix span.");
-            const auto key=cache_key_sizes.emplace(d.data,d.raw_bytes);
-            if (!key.second && key.first->second!=d.raw_bytes)
-                return fail("Gemma4 CUDA stack: inconsistent byte spans for one immutable matrix cache key.");
-        }
-        for (int n=0;n<6;++n)
-            if (!matrix(block.norms[n],1,n==1 || n==2 ? 64 : D) || result_overlaps(block.norms[n]))
-                return fail("Gemma4 CUDA stack: invalid or result-overlapping learned F32 norm span.");
-        for (int c=0;c<28;c+=2)
-            if (!std::isfinite(block.clamps[c]) || !std::isfinite(block.clamps[c+1]) || block.clamps[c]>block.clamps[c+1])
-                return fail("Gemma4 CUDA stack: invalid activation clamp bounds.");
-    }
-    for (int i=0;i<N;++i) if (args->pos_x[i]<0 || args->pos_y[i]<0)
-        return fail("Gemma4 CUDA stack: negative patch coordinates.");
-#if !defined(TSG_GGML_USE_CUDA)
-    clear_last_error(); return GEMMA4_VISION_STACK_NOT_APPLICABLE;
-#else
-    // Tensor parallelism and diagnostic per-block observations keep their old path.
-    auto diagnostic=[](const char* name) { const char* v=std::getenv(name); return v && *v && *v!='0'; };
-    if (g_active_rank!=0 || g_device_count.load(std::memory_order_acquire)!=1 ||
-        diagnostic("TS_VISION_STAGE") || diagnostic("TS_VISION_TRACE") || diagnostic("TS_VISION_PROF")) {
-        clear_last_error(); return GEMMA4_VISION_STACK_NOT_APPLICABLE;
-    }
-    if (!ensure_backend()) return GEMMA4_VISION_STACK_FAILURE;
-    if (g_backend_compute_failed.load(std::memory_order_acquire))
-        return fail("Gemma4 CUDA stack: backend has a prior sticky compute failure.");
-    if (g_backend_type!=BACKEND_TYPE_CUDA) {
-        clear_last_error(); return GEMMA4_VISION_STACK_NOT_APPLICABLE;
-    }
-    PooledContextHandle context;
-    if (!context.init(16*1024*1024)) return fail("Gemma4 CUDA stack: metadata allocation failed.");
-    auto* ctx=context.value;
-    Gemma4VisionNodeWeights weights[16]{};
-    auto* device=ggml_backend_get_device(g_backend);
-    if (!device) return fail("Gemma4 CUDA stack: missing CUDA device.");
-    // Admission is all-or-nothing for this graph. Budget refusal preserves the
-    // old one-layer streaming bound; already-filled immutable cache entries are
-    // valid for that fallback and are not discarded or copied into graph scratch.
-    for (int b=0;b<16;++b) for (int m=0;m<7;++m) {
-        const auto& d=args->blocks[b].matrices[m];
-        auto* tensor=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,d.dim1,d.dim0);
-        if (!tensor) return fail("Gemma4 CUDA stack: matrix metadata allocation failed.");
-        ggml_backend_buffer_t buffer=nullptr; void* address=nullptr; bool upload=false;
-        if (!try_get_cacheable_tensor_buffer(g_backend,device,tensor,d.data,static_cast<std::size_t>(d.raw_bytes),buffer,address,upload)) {
-            clear_last_error(); return GEMMA4_VISION_STACK_NOT_APPLICABLE;
-        }
-        if (ggml_backend_tensor_alloc(buffer,tensor,address)!=GGML_STATUS_SUCCESS) {
-            invalidate_cached_buffer(d.data); tensor->buffer=nullptr; tensor->data=nullptr;
-            clear_last_error(); return GEMMA4_VISION_STACK_NOT_APPLICABLE;
-        }
-        if (upload) {
-            try { host_read_barrier(); ggml_backend_tensor_set(tensor,resolve_upload_source(d.data),0,static_cast<std::size_t>(d.raw_bytes)); }
-            catch (...) { invalidate_cached_buffer(d.data); tensor->buffer=nullptr; tensor->data=nullptr; throw; }
-        }
-        weights[b].matrices[m]=tensor;
-    }
-    // Do not alias the caller's result: even a failed graph leaves its bytes
-    // untouched until the final successful synchronous readback.
-    auto input=create_standard_binding(ctx,args->input);
-    auto result=create_standard_binding(ctx,args->result);
-    if (!input.tensor || !input.storage || !result.tensor || !result.storage)
-        return fail("Gemma4 CUDA stack: activation metadata allocation failed.");
-    ggml_set_input(input.storage);
-    auto* px=ggml_new_tensor_1d(ctx,GGML_TYPE_I32,N);
-    auto* py=ggml_new_tensor_1d(ctx,GGML_TYPE_I32,N);
-    if (!px || !py) return fail("Gemma4 CUDA stack: position metadata allocation failed.");
-    ggml_set_input(px); ggml_set_input(py);
-    for (int b=0;b<16;++b) for (int n=0;n<6;++n) {
-        const auto& d=args->blocks[b].norms[n];
-        weights[b].norms[n]=ggml_new_tensor_1d(ctx,GGML_TYPE_F32,d.dim1);
-        if (!weights[b].norms[n]) return fail("Gemma4 CUDA stack: norm metadata allocation failed.");
-        ggml_set_input(weights[b].norms[n]);
-    }
-    std::vector<std::unique_ptr<tsg_embeddings::cpu_attention_node>> no_cpu_nodes;
-    auto* hidden=input.tensor;
-    for (int b=0;b<16;++b) {
-        hidden=build_gemma4_vision_block_nodes(ctx,hidden,weights[b],px,py,args->blocks[b].clamps,
-            args->eps,args->rope_theta,N,D,12,64,false,true,nullptr,nullptr,no_cpu_nodes);
-        if (!hidden) return GEMMA4_VISION_STACK_FAILURE;
-    }
-    auto* output=ggml_cpy(ctx,hidden,result.tensor);
-    if (!output) return fail("Gemma4 CUDA stack: final copy allocation failed.");
-    ggml_set_output(output);
-    auto* graph=ggml_new_graph_custom(ctx,8192,false);
-    if (!graph) return fail("Gemma4 CUDA stack: graph allocation failed.");
-    ggml_build_forward_expand(graph,output);
-    struct Allocator { ggml_gallocr_t value=nullptr; ~Allocator() { if(value) ggml_gallocr_free(value); } } allocator;
-    allocator.value=ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_backend));
-    if (!allocator.value || !ggml_gallocr_alloc_graph(allocator.value,graph))
-        return fail("Gemma4 CUDA stack: dedicated graph scratch allocation failed.");
-    upload_binding(input,args->input.data,input.raw_bytes);
-    ggml_backend_tensor_set(px,args->pos_x,0,static_cast<std::size_t>(N)*sizeof(std::int32_t));
-    ggml_backend_tensor_set(py,args->pos_y,0,static_cast<std::size_t>(N)*sizeof(std::int32_t));
-    for (int b=0;b<16;++b) for (int n=0;n<6;++n)
-        ggml_backend_tensor_set(weights[b].norms[n],args->blocks[b].norms[n].data,0,
-            static_cast<std::size_t>(args->blocks[b].norms[n].raw_bytes));
-    struct PreciseBackend {
-        ggml_backend_t value=nullptr;
-        ~PreciseBackend() { if(value) { ggml_backend_synchronize(value); ggml_backend_free(value); } }
-    } precise;
-    precise.value=tsg_dsv4_fused_backend_init(g_backend);
-    if (!precise.value) return fail("Gemma4 CUDA stack: required private precision backend unavailable.");
-    const auto status=tsg::compute_graph(precise.value,graph);
-    tsg::sync_backend(precise.value);
-    if (status!=GGML_STATUS_SUCCESS || g_backend_compute_failed.load(std::memory_order_acquire))
-        return fail("Gemma4 CUDA stack: required precise graph execution failed.");
-    ggml_backend_tensor_get(result.storage,args->result.data,0,result.raw_bytes);
-    clear_last_error(); return GEMMA4_VISION_STACK_SUCCESS;
-#endif
 }
 
 // ============================================================================
@@ -3286,106 +2149,16 @@ TSG_EXPORT int TSGgml_FusedPleBlockQuantF32(
     }
 }
 
-TSG_EXPORT int TSGgml_FusedVisionMLPF32(
-    TensorView2DDesc hidden,
-    const float* ln_w, const float* ln_b, int ln_dim, float eps,
-    const float* up_w, int up_ne0, int up_ne1, std::int64_t up_bytes,
-    const float* up_b, int up_b_dim,
-    const float* down_w, int down_ne0, int down_ne1, std::int64_t down_bytes,
-    const float* down_b, int down_b_dim)
-{
-    try
-    {
-        return fused_vision_mlp_f32_impl(
-            hidden, ln_w, ln_b, ln_dim, eps,
-            up_w, up_ne0, up_ne1, static_cast<std::size_t>(up_bytes),
-            up_b, up_b_dim,
-            down_w, down_ne0, down_ne1, static_cast<std::size_t>(down_bytes),
-            down_b, down_b_dim);
-    }
-    catch (const std::exception& ex)
-    {
-        set_last_error(ex.what());
-        return 0;
-    }
-    catch (...)
-    {
-        set_last_error("Unknown error in fused vision MLP.");
-        return 0;
-    }
-}
-
-TSG_EXPORT int TSGgml_FusedVisionAttentionF32(
-    TensorView2DDesc hidden,
-    const float* ln_w, const float* ln_b, int ln_dim, float eps,
-    const float* qkv_w, int qkv_ne0, int qkv_ne1, std::int64_t qkv_bytes,
-    const float* qkv_b, int qkv_b_dim,
-    const float* out_w, int out_ne0, int out_ne1, std::int64_t out_bytes,
-    const float* out_b, int out_b_dim,
-    const float* cos_table, const float* sin_table,
-    int num_patches, int num_heads, int head_dim, int half_dim,
-    float attn_scale)
-{
-    try { return fused_vision_attention_f32_impl(hidden, ln_w, ln_b, ln_dim, eps,
-        qkv_w, qkv_ne0, qkv_ne1, static_cast<std::size_t>(qkv_bytes), qkv_b, qkv_b_dim,
-        out_w, out_ne0, out_ne1, static_cast<std::size_t>(out_bytes), out_b, out_b_dim,
-        cos_table, sin_table, num_patches, num_heads, head_dim, half_dim, attn_scale); }
-    catch (const std::exception& ex) { set_last_error(ex.what()); return 0; }
-    catch (...) { set_last_error("Unknown error in fused vision attention."); return 0; }
-}
-
 // ============================================================================
-// Whole vision encoder (Qwen3.5/3.6-VL): ALL transformer blocks as ONE device
-// graph. The per-block fused ops (above) each issue a separate synchronous
-// graph_compute and round-trip the [N, hidden] residual over PCIe; for 27
-// blocks that is 54 dispatches at ~10% GPU utilisation. This runs every block
-// back-to-back in a single graph with the residual kept device-resident
-// (gallocr liveness-reuse bounds the activation peak) and ONE sync at the end.
+// Whole vision encoder of MiniMax M3's Qwen-style ViT: ALL transformer blocks as ONE
+// device graph, the residual kept device-resident (gallocr liveness-reuse bounds the
+// activation peak) and ONE sync at the end. LayerNorm with bias, cos/sin-table NeoX
+// RoPE, exact (erf) GELU MLP, F32 weights.
 //
 // Weight pointer arrays are block-major (index [b]); all blocks share identical
-// shapes. Math is byte-identical to the per-block path (shared subgraph
-// builders), so the per-block correctness checksum re-validates this path.
+// shapes.
 // ============================================================================
-// Post-encoder spatial merger, optionally folded into the whole-encoder graph:
-// post LayerNorm, then each `merge_unit` consecutive (block-ordered) patches as one
-// row through fc1 + GELU + fc2. Weights are F32 [out, in] rows like the blocks'.
-struct TSGgmlVisionMergerArgs
-{
-    std::int32_t struct_bytes;
-    std::int32_t merge_unit;
-    std::int32_t gelu_erf;
-    std::int32_t ln_dim;
-    const float* post_ln_w;
-    const float* post_ln_b;
-    const float* fc1_w;
-    const float* fc1_b;
-    std::int32_t fc1_ne0;
-    std::int32_t fc1_ne1;
-    const float* fc2_w;
-    const float* fc2_b;
-    std::int32_t fc2_ne0;
-    std::int32_t fc2_ne1;
-};
-
-// Qwen3-VL's DeepStack mergers, folded into the merged-encoder graph: after each tap block, every `merge_unit`
-// consecutive patches of the residual stream as one row, LayerNorm over that row (unlike the final merger, whose norm
-// precedes the merge), then fc1 + GELU + fc2 at the final merger's widths and activation. Their rows follow the final
-// merger's in the output, [main | tap 0 | tap 1 | ...], the layout llama.cpp's qwen3vl_merger projector produces.
-constexpr int kVisionDeepStackMax = 4;
-struct TSGgmlVisionDeepStackArgs
-{
-    std::int32_t struct_bytes;
-    std::int32_t count;                         // 1..kVisionDeepStackMax
-    std::int32_t blocks[kVisionDeepStackMax];   // tap block indices, ascending
-    const float* ln_w[kVisionDeepStackMax];
-    const float* ln_b[kVisionDeepStackMax];
-    const float* fc1_w[kVisionDeepStackMax];
-    const float* fc1_b[kVisionDeepStackMax];
-    const float* fc2_w[kVisionDeepStackMax];
-    const float* fc2_b[kVisionDeepStackMax];
-};
-
-static int fused_qwen35_vision_encoder_f32_impl(
+static int fused_vision_encoder_f32_impl(
     const TensorView2DDesc& hidden_desc,
     int block_count, float eps, float attn_scale,
     int num_patches, int num_heads, int head_dim, int half_dim,
@@ -3400,98 +2173,18 @@ static int fused_qwen35_vision_encoder_f32_impl(
     int qkv_ne0, int qkv_ne1, std::size_t qkv_bytes, int qkv_b_dim,
     int out_ne0, int out_ne1, std::size_t out_bytes, int out_b_dim,
     int up_ne0, int up_ne1, std::size_t up_bytes, int up_b_dim,
-    int down_ne0, int down_ne1, std::size_t down_bytes, int down_b_dim,
-    bool gelu_erf = false,
-    const TSGgmlVisionMergerArgs* merger = nullptr, const TensorView2DDesc* merged_desc = nullptr,
-    ggml_type linear_type = GGML_TYPE_F32, const TSGgmlVisionDeepStackArgs* deepstack = nullptr,
-    const std::int32_t* positions = nullptr, int images = 1, float rope_theta = 10000.0f)
+    int down_ne0, int down_ne1, std::size_t down_bytes, int down_b_dim)
 {
-    const int taps = deepstack != nullptr ? deepstack->count : 0;
-    // positions (4 int32 per patch: row, column, row, column) select ggml's vision rope instead of
-    // the cos/sin tables; images > 1 stacks that many same-sized images of num_patches rows each.
-    if (images < 1 || (images > 1 && positions == nullptr) ||
-        static_cast<std::int64_t>(hidden_desc.dim0) != static_cast<std::int64_t>(images) * num_patches ||
-        (positions == nullptr && (cos_table == nullptr || sin_table == nullptr)) ||
-        (positions != nullptr && !(rope_theta > 0.0f)))
+    if (static_cast<std::int64_t>(hidden_desc.dim0) != num_patches || cos_table == nullptr || sin_table == nullptr)
     {
-        set_last_error("vision_encoder: inconsistent image count, positions or rotary tables.");
-        return 0;
-    }
-    if (merger != nullptr && num_patches % merger->merge_unit != 0)
-    {
-        set_last_error("vision_encoder: an image's patch count is not a multiple of the merge unit.");
-        return 0;
-    }
-    if (deepstack != nullptr)
-    {
-        bool ok = merger != nullptr && deepstack->struct_bytes == static_cast<std::int32_t>(sizeof(TSGgmlVisionDeepStackArgs))
-            && taps >= 1 && taps <= kVisionDeepStackMax;
-        for (int i = 0; ok && i < taps; i++)
-            ok = deepstack->blocks[i] >= 0 && deepstack->blocks[i] < block_count && (i == 0 || deepstack->blocks[i] > deepstack->blocks[i - 1])
-                && deepstack->ln_w[i] && deepstack->ln_b[i] && deepstack->fc1_w[i] && deepstack->fc1_b[i] && deepstack->fc2_w[i] && deepstack->fc2_b[i];
-        if (!ok) { set_last_error("vision_encoder: inconsistent DeepStack arguments."); return 0; }
-    }
-    if (linear_type != GGML_TYPE_F32 && linear_type != GGML_TYPE_F16)
-    {
-        set_last_error("vision_encoder: linear weights must be F32 or F16.");
+        set_last_error("vision_encoder: inconsistent patch count or missing rotary tables.");
         return 0;
     }
     if (!ensure_backend()) return 0;
     if (!validate_desc(hidden_desc, "hidden")) return 0;
     if (block_count <= 0 || block_count > 128) { set_last_error("vision_encoder: bad block_count"); return 0; }
-    if (merger != nullptr)
-    {
-        if (merger->struct_bytes != static_cast<std::int32_t>(sizeof(TSGgmlVisionMergerArgs)) ||
-            merged_desc == nullptr || !validate_desc(*merged_desc, "merged") || merger->merge_unit <= 0 ||
-            hidden_desc.dim0 % merger->merge_unit != 0 || merger->ln_dim != hidden_desc.dim1 ||
-            merger->fc1_ne0 != hidden_desc.dim1 * merger->merge_unit || merger->fc2_ne0 != merger->fc1_ne1 ||
-            merged_desc->dim0 != hidden_desc.dim0 / merger->merge_unit || merged_desc->dim1 != merger->fc2_ne1 * (1 + taps) ||
-            !merger->post_ln_w || !merger->post_ln_b || !merger->fc1_w || !merger->fc1_b || !merger->fc2_w || !merger->fc2_b)
-        {
-            set_last_error("vision_encoder: inconsistent merger arguments.");
-            return 0;
-        }
-    }
 
-    // The paired backend runs owned kernels and upstream nodes in order on the
-    // same CUDA stream. It owns no model weights or activation buffers, and is
-    // destroyed only after compute_graph has drained the encoder. Other towers
-    // and the per-block fallback retain their existing graph and numerics.
-    ggml_backend_t compute_backend = g_backend;
-    struct OwnedBackend {
-        ggml_backend_t value = nullptr;
-        ~OwnedBackend() { if (value) ggml_backend_free(value); }
-    } owned_backend;
-    int owned_vision = 0;
-#ifdef TSG_GGML_USE_CUDA
-    // Attention runs on TensorSharp's tensor-core kernel (sm_80+): F16 operands,
-    // F32 scores/softmax/output, the decomposed TF32 path's accuracy against an
-    // exact F32 reference at about half the encoder time on Qwen3.8 (4032-patch
-    // images: 87 vs 167 ms of blocks). TS_QWEN_VISION_ATTN=ggml restores the
-    // decomposed path, =f32 (or TS_QWEN_VISION_F32=1) the exact F32 kernel.
-    const char * owned_env = std::getenv("TS_QWEN_VISION_F32");
-    const char * attn_env = std::getenv("TS_QWEN_VISION_ATTN");
-    const int requested = owned_env != nullptr && std::atoi(owned_env) != 0 ? 1
-        : attn_env == nullptr || std::strcmp(attn_env, "mma") == 0 ? 2
-        : std::strcmp(attn_env, "f32") == 0 ? 1 : 0;
-    if (g_backend_type == BACKEND_TYPE_CUDA && head_dim == 72 && requested != 0 &&
-        (requested != 2 || tsg_vision_mma_supported(g_backend))) {
-        owned_backend.value = tsg_dsv4_fused_backend_init(g_backend);
-        if (owned_backend.value) {
-            compute_backend = owned_backend.value;
-            owned_vision = requested;
-        }
-    }
-#endif
-    // Only the owned kernels and the flash path keep attention within each stacked image.
-    if (images > 1 && owned_vision == 0 &&
-        (g_backend_type == BACKEND_TYPE_CUDA || g_backend_type == BACKEND_TYPE_VULKAN))
-    {
-        set_last_error("vision_encoder: stacked images need the owned vision attention on this backend.");
-        return 0;
-    }
-
-    const int rows = hidden_desc.dim0;     // images * numPatches
+    const int rows = hidden_desc.dim0;     // numPatches
     const int hidden = hidden_desc.dim1;   // hiddenSize
     const int dff = up_ne1;                // intermediate_size
     const std::size_t cos_sin_elems = static_cast<std::size_t>(num_patches) * half_dim;
@@ -3523,25 +2216,13 @@ static int fused_qwen35_vision_encoder_f32_impl(
         hidden_binding = create_standard_binding(ctx, hidden_desc);
     if (!hidden_binding.storage) { set_last_error("vision_encoder: hidden bind failed."); return 0; }
 
-    // cos/sin tables (or the rope positions): shared across all blocks. Uploaded after gallocr
-    // alloc, so mark as inputs (gallocr never reuses input memory → upload stays valid).
-    ggml_tensor* cos_t = nullptr;
-    ggml_tensor* sin_t = nullptr;
-    ggml_tensor* pos_t = nullptr;
-    if (positions != nullptr)
-    {
-        pos_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<std::int64_t>(num_patches) * 4);
-        if (!pos_t) { set_last_error("vision_encoder: rope position alloc failed."); return 0; }
-        ggml_set_input(pos_t);
-    }
-    else
-    {
-        cos_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, cos_sin_elems);
-        sin_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, cos_sin_elems);
-        if (!cos_t || !sin_t) { set_last_error("vision_encoder: cos/sin alloc failed."); return 0; }
-        ggml_set_input(cos_t);
-        ggml_set_input(sin_t);
-    }
+    // cos/sin tables: shared across all blocks. Uploaded after gallocr alloc, so mark as
+    // inputs (gallocr never reuses input memory → upload stays valid).
+    ggml_tensor* cos_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, cos_sin_elems);
+    ggml_tensor* sin_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, cos_sin_elems);
+    if (!cos_t || !sin_t) { set_last_error("vision_encoder: cos/sin alloc failed."); return 0; }
+    ggml_set_input(cos_t);
+    ggml_set_input(sin_t);
 
     ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
     struct HostBinding { ggml_tensor* tensor; const void* data; std::size_t bytes; };
@@ -3569,38 +2250,30 @@ static int fused_qwen35_vision_encoder_f32_impl(
         upload_list.push_back({ t, data, bytes });
     };
 
-    // F16 linears on the owned CUDA backend run as tsg_linear_f16 (vision_linear_bias); reset however the build ends.
-    struct OwnedLinears {
-        explicit OwnedLinears(bool on) { t_vision_owned_f16_linears = on; }
-        ~OwnedLinears() { t_vision_owned_f16_linears = false; }
-    } owned_linears(owned_vision != 0 && linear_type == GGML_TYPE_F16);
-
     ggml_tensor* cur = hidden_binding.tensor;
-    std::vector<ggml_tensor*> tap_rows;
     for (int b = 0; b < block_count; b++)
     {
         ggml_tensor* ln1w_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ln_dim);
         ggml_tensor* ln1b_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ln_dim);
-        ggml_tensor* qkvw_t = ggml_new_tensor_2d(ctx, linear_type, qkv_ne0, qkv_ne1);
+        ggml_tensor* qkvw_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, qkv_ne0, qkv_ne1);
         ggml_tensor* qkvb_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, qkv_b_dim);
-        ggml_tensor* outw_t = ggml_new_tensor_2d(ctx, linear_type, out_ne0, out_ne1);
+        ggml_tensor* outw_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, out_ne0, out_ne1);
         ggml_tensor* outb_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, out_b_dim);
         ggml_tensor* ln2w_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ln_dim);
         ggml_tensor* ln2b_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ln_dim);
-        ggml_tensor* upw_t = ggml_new_tensor_2d(ctx, linear_type, up_ne0, up_ne1);
+        ggml_tensor* upw_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, up_ne0, up_ne1);
         ggml_tensor* upb_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, up_b_dim);
-        ggml_tensor* downw_t = ggml_new_tensor_2d(ctx, linear_type, down_ne0, down_ne1);
+        ggml_tensor* downw_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, down_ne0, down_ne1);
         ggml_tensor* downb_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, down_b_dim);
         if (!ln1w_t || !qkvw_t || !outw_t || !ln2w_t || !upw_t || !downw_t)
         { set_last_error("vision_encoder: block tensor alloc failed."); return 0; }
 
         bind_w(ln1w_t, ln1_w[b], static_cast<std::size_t>(ln_dim) * sizeof(float));
         bind_w(ln1b_t, ln1_b[b], static_cast<std::size_t>(ln_dim) * sizeof(float));
-        // The weight byte counts follow the tensor type (F16 linears are half the
-        // caller's F32 extent); a mismatched size would rebuild the cached copy.
+        // A weight byte count other than the F32 extent would rebuild the cached copy.
         if (qkv_bytes != ggml_nbytes(qkvw_t) || out_bytes != ggml_nbytes(outw_t) ||
             up_bytes != ggml_nbytes(upw_t) || down_bytes != ggml_nbytes(downw_t))
-        { set_last_error("vision_encoder: linear weight byte counts do not match their type."); return 0; }
+        { set_last_error("vision_encoder: linear weight byte counts are not their F32 extents."); return 0; }
         bind_w(qkvw_t, qkv_w[b], qkv_bytes);
         bind_w(qkvb_t, qkv_b[b], static_cast<std::size_t>(qkv_b_dim) * sizeof(float));
         bind_w(outw_t, out_w[b], out_bytes);
@@ -3614,74 +2287,12 @@ static int fused_qwen35_vision_encoder_f32_impl(
 
         cur = build_vision_attn_subgraph(ctx, cur, ln1w_t, ln1b_t, eps,
             qkvw_t, qkvb_t, outw_t, outb_t, cos_t, sin_t,
-            rows, hidden, num_heads, head_dim, half_dim, attn_scale, owned_vision,
-            pos_t, images, rope_theta);
+            rows, hidden, num_heads, head_dim, half_dim, attn_scale);
         cur = build_vision_mlp_subgraph(ctx, cur, ln2w_t, ln2b_t, eps,
-            upw_t, upb_t, downw_t, downb_t, rows, hidden, dff, gelu_erf);
-
-        const int tap = static_cast<int>(tap_rows.size());
-        if (tap < taps && deepstack->blocks[tap] == b)
-        {
-            // A DeepStack merger over this block's output: merge, then normalize the merged row.
-            const int unit = merger->merge_unit;
-            ggml_tensor* ds_lnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden * unit);
-            ggml_tensor* ds_lnb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden * unit);
-            ggml_tensor* ds_fc1w = ggml_new_tensor_2d(ctx, linear_type, merger->fc1_ne0, merger->fc1_ne1);
-            ggml_tensor* ds_fc1b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, merger->fc1_ne1);
-            ggml_tensor* ds_fc2w = ggml_new_tensor_2d(ctx, linear_type, merger->fc2_ne0, merger->fc2_ne1);
-            ggml_tensor* ds_fc2b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, merger->fc2_ne1);
-            if (!ds_lnw || !ds_lnb || !ds_fc1w || !ds_fc1b || !ds_fc2w || !ds_fc2b)
-            { set_last_error("vision_encoder: DeepStack tensor alloc failed."); return 0; }
-            const std::size_t ds_ln_bytes = static_cast<std::size_t>(hidden) * unit * sizeof(float);
-            bind_w(ds_lnw, deepstack->ln_w[tap], ds_ln_bytes);
-            bind_w(ds_lnb, deepstack->ln_b[tap], ds_ln_bytes);
-            bind_w(ds_fc1w, deepstack->fc1_w[tap], ggml_nbytes(ds_fc1w));
-            bind_w(ds_fc1b, deepstack->fc1_b[tap], static_cast<std::size_t>(merger->fc1_ne1) * sizeof(float));
-            bind_w(ds_fc2w, deepstack->fc2_w[tap], ggml_nbytes(ds_fc2w));
-            bind_w(ds_fc2b, deepstack->fc2_b[tap], static_cast<std::size_t>(merger->fc2_ne1) * sizeof(float));
-            ggml_tensor* merged_rows = ggml_reshape_2d(ctx, vision_block_input(ctx, cur), hidden * unit, rows / unit);
-            ggml_tensor* normed = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, merged_rows, eps), ds_lnw), ds_lnb);
-            ggml_tensor* fc1 = vision_linear_bias(ctx, ds_fc1w, normed, ds_fc1b, merger->fc1_ne1);
-            fc1 = merger->gelu_erf != 0 ? ggml_gelu_erf(ctx, fc1) : ggml_gelu(ctx, fc1);
-            tap_rows.push_back(vision_linear_bias(ctx, ds_fc2w, fc1, ds_fc2b, merger->fc2_ne1));
-        }
-    }
-    if (static_cast<int>(tap_rows.size()) != taps)
-    { set_last_error("vision_encoder: a DeepStack tap block was not reached."); return 0; }
-
-    // The merger reads the residual stream directly instead of a host round
-    // trip through post-LN, a contiguous copy and two separately dispatched linears.
-    TensorBinding merged_binding;
-    if (merger != nullptr)
-    {
-        const int unit = merger->merge_unit;
-        ggml_tensor* post_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, merger->ln_dim);
-        ggml_tensor* post_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, merger->ln_dim);
-        ggml_tensor* fc1_w = ggml_new_tensor_2d(ctx, linear_type, merger->fc1_ne0, merger->fc1_ne1);
-        ggml_tensor* fc1_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, merger->fc1_ne1);
-        ggml_tensor* fc2_w = ggml_new_tensor_2d(ctx, linear_type, merger->fc2_ne0, merger->fc2_ne1);
-        ggml_tensor* fc2_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, merger->fc2_ne1);
-        const std::size_t ln_bytes = static_cast<std::size_t>(merger->ln_dim) * sizeof(float);
-        bind_w(post_w, merger->post_ln_w, ln_bytes);
-        bind_w(post_b, merger->post_ln_b, ln_bytes);
-        bind_w(fc1_w, merger->fc1_w, ggml_nbytes(fc1_w));
-        bind_w(fc1_b, merger->fc1_b, static_cast<std::size_t>(merger->fc1_ne1) * sizeof(float));
-        bind_w(fc2_w, merger->fc2_w, ggml_nbytes(fc2_w));
-        bind_w(fc2_b, merger->fc2_b, static_cast<std::size_t>(merger->fc2_ne1) * sizeof(float));
-
-        ggml_tensor* normed = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, vision_block_input(ctx, cur), eps), post_w), post_b);
-        ggml_tensor* merged = ggml_reshape_2d(ctx, normed, hidden * unit, rows / unit);
-        ggml_tensor* fc1 = vision_linear_bias(ctx, fc1_w, merged, fc1_b, merger->fc1_ne1);
-        fc1 = merger->gelu_erf != 0 ? ggml_gelu_erf(ctx, fc1) : ggml_gelu(ctx, fc1);
-        cur = vision_linear_bias(ctx, fc2_w, fc1, fc2_b, merger->fc2_ne1);
-        for (ggml_tensor* t : tap_rows)
-            cur = ggml_concat(ctx, cur, t, 0);   // [main | tap 0 | ...] per merged row
-        merged_binding = create_standard_binding(ctx, *merged_desc);
-        if (!merged_binding.storage) { set_last_error("vision_encoder: merged output bind failed."); return 0; }
-        ggml_set_output(merged_binding.storage);
+            upw_t, upb_t, downw_t, downb_t, rows, hidden, dff);
     }
 
-    ggml_tensor* output = ggml_cpy(ctx, cur, merger != nullptr ? merged_binding.tensor : hidden_binding.tensor);
+    ggml_tensor* output = ggml_cpy(ctx, cur, hidden_binding.tensor);
     if (!output) { set_last_error("vision_encoder: output cpy failed."); return 0; }
     ggml_set_output(output);
 
@@ -3704,23 +2315,15 @@ static int fused_qwen35_vision_encoder_f32_impl(
         upload_binding(hidden_binding, hidden_desc.data, hidden_binding.raw_bytes);
     for (auto& u : upload_list)
         ggml_backend_tensor_set(u.tensor, resolve_upload_source(u.data), 0, u.bytes);
-    if (pos_t != nullptr)
-        ggml_backend_tensor_set(pos_t, positions, 0, ggml_nbytes(pos_t));
-    else
-    {
-        ggml_backend_tensor_set(cos_t, cos_table, 0, cos_sin_elems * sizeof(float));
-        ggml_backend_tensor_set(sin_t, sin_table, 0, cos_sin_elems * sizeof(float));
-    }
+    ggml_backend_tensor_set(cos_t, cos_table, 0, cos_sin_elems * sizeof(float));
+    ggml_backend_tensor_set(sin_t, sin_table, 0, cos_sin_elems * sizeof(float));
 
     // TS_GGML_NODE_PROFILE times the tower's nodes too (each node synchronized, so totals are inflated).
     ggml_status status = graph_node_profile_enabled()
-        ? graph_compute_profiled(compute_backend, graph, "qwen35-vision", nullptr)
-        : tsg::compute_graph(compute_backend, graph);
+        ? graph_compute_profiled(g_backend, graph, "minimax-m3-vision", nullptr)
+        : tsg::compute_graph(g_backend, graph);
     if (status != GGML_STATUS_SUCCESS) { ggml_gallocr_free(galloc); set_last_error("vision_encoder: graph compute failed."); return 0; }
-    if (merger != nullptr)
-        finalize_compute(false, merged_binding.storage, merged_desc->data, merged_binding.raw_bytes);
-    else
-        finalize_compute(use_zero_copy, hidden_binding.storage, hidden_desc.data, hidden_binding.raw_bytes);
+    finalize_compute(use_zero_copy, hidden_binding.storage, hidden_desc.data, hidden_binding.raw_bytes);
 
     ggml_gallocr_free(galloc);
     clear_last_error();
@@ -3730,7 +2333,7 @@ static int fused_qwen35_vision_encoder_f32_impl(
 
 // ---------------------------------------------------------------------------
 // GLM-5.3-Flash (glm5next) vision encoder: the GLM-OCR ViT as ONE graph.
-// Differences from the Qwen3.5 tower above: RMS norms without biases, per-head
+// Differences from the Qwen-style tower above: RMS norms without biases, per-head
 // RMS q/k norms (one [head_dim] weight shared by every head), and a SwiGLU-clamp
 // MLP (gate <= L, up in [-L, L]) instead of the GELU 2-layer MLP. The rope, the
 // attention core and the whole-graph mechanics are shared.
@@ -3795,11 +2398,8 @@ static ggml_tensor* build_glm_vision_attn_subgraph(
     ggml_tensor* q_perm = ggml_permute(ctx, q_roped, 0, 2, 1, 3);
     ggml_tensor* k_perm = ggml_permute(ctx, k_roped, 0, 2, 1, 3);
 
-    // kv_f16=false: the Qwen3.5 / GLM towers have no numeric oracle gate in this
-    // repo, so they keep the F32 K/V they were validated with. See the note on
-    // build_vision_attention for what enabling it is worth and what proves it safe.
     ggml_tensor* attn_out = build_vision_attention(ctx, q_perm, k_perm, v_3d,
-        rows, num_heads, head_dim, attn_scale, /*kv_f16=*/ false);
+        rows, num_heads, head_dim, attn_scale);
     ggml_tensor* attn_flat = ggml_reshape_2d(ctx, ggml_cont(ctx, attn_out), hidden, rows);
 
     ggml_tensor* out_proj = ggml_mul_mat(ctx, out_w_t, attn_flat);
@@ -4024,115 +2624,7 @@ TSG_EXPORT int TSGgml_GlmVisionEncoderF32(
     catch (...) { set_last_error("glm_vision_encoder: unknown error"); return 0; }
 }
 
-TSG_EXPORT int TSGgml_Qwen35VisionEncoderF32(
-    TensorView2DDesc hidden,
-    int block_count, float eps, float attn_scale,
-    int num_patches, int num_heads, int head_dim, int half_dim,
-    const float* cos_table, const float* sin_table,
-    const float* const* ln1_w, const float* const* ln1_b,
-    const float* const* qkv_w, const float* const* qkv_b,
-    const float* const* out_w, const float* const* out_b,
-    const float* const* ln2_w, const float* const* ln2_b,
-    const float* const* up_w,  const float* const* up_b,
-    const float* const* down_w, const float* const* down_b,
-    int ln_dim,
-    int qkv_ne0, int qkv_ne1, std::int64_t qkv_bytes, int qkv_b_dim,
-    int out_ne0, int out_ne1, std::int64_t out_bytes, int out_b_dim,
-    int up_ne0, int up_ne1, std::int64_t up_bytes, int up_b_dim,
-    int down_ne0, int down_ne1, std::int64_t down_bytes, int down_b_dim)
-{
-    try {
-        return fused_qwen35_vision_encoder_f32_impl(hidden, block_count, eps, attn_scale,
-            num_patches, num_heads, head_dim, half_dim, cos_table, sin_table,
-            ln1_w, ln1_b, qkv_w, qkv_b, out_w, out_b, ln2_w, ln2_b, up_w, up_b, down_w, down_b,
-            ln_dim,
-            qkv_ne0, qkv_ne1, static_cast<std::size_t>(qkv_bytes), qkv_b_dim,
-            out_ne0, out_ne1, static_cast<std::size_t>(out_bytes), out_b_dim,
-            up_ne0, up_ne1, static_cast<std::size_t>(up_bytes), up_b_dim,
-            down_ne0, down_ne1, static_cast<std::size_t>(down_bytes), down_b_dim);
-    }
-    catch (const std::exception& ex) { set_last_error(ex.what()); return 0; }
-    catch (...) { set_last_error("Unknown error in fused vision encoder."); return 0; }
-}
-
-// Additive ABI: the whole encoder plus the post-LN spatial merger, writing the
-// projected [merged, out] rows to `merged` (the residual stream is not copied back).
-TSG_EXPORT int TSGgml_Qwen35VisionEncoderMergedF32(
-    TensorView2DDesc hidden, TensorView2DDesc merged, const TSGgmlVisionMergerArgs* merger,
-    int block_count, float eps, float attn_scale,
-    int num_patches, int num_heads, int head_dim, int half_dim,
-    const float* cos_table, const float* sin_table,
-    const float* const* ln1_w, const float* const* ln1_b,
-    const float* const* qkv_w, const float* const* qkv_b,
-    const float* const* out_w, const float* const* out_b,
-    const float* const* ln2_w, const float* const* ln2_b,
-    const float* const* up_w,  const float* const* up_b,
-    const float* const* down_w, const float* const* down_b,
-    int ln_dim,
-    int qkv_ne0, int qkv_ne1, std::int64_t qkv_bytes, int qkv_b_dim,
-    int out_ne0, int out_ne1, std::int64_t out_bytes, int out_b_dim,
-    int up_ne0, int up_ne1, std::int64_t up_bytes, int up_b_dim,
-    int down_ne0, int down_ne1, std::int64_t down_bytes, int down_b_dim, int gelu_erf, int linear_weight_type)
-{
-    if (merger == nullptr) { set_last_error("vision_encoder: merger arguments missing."); return 0; }
-    try {
-        return fused_qwen35_vision_encoder_f32_impl(hidden, block_count, eps, attn_scale,
-            num_patches, num_heads, head_dim, half_dim, cos_table, sin_table,
-            ln1_w, ln1_b, qkv_w, qkv_b, out_w, out_b, ln2_w, ln2_b, up_w, up_b, down_w, down_b,
-            ln_dim,
-            qkv_ne0, qkv_ne1, static_cast<std::size_t>(qkv_bytes), qkv_b_dim,
-            out_ne0, out_ne1, static_cast<std::size_t>(out_bytes), out_b_dim,
-            up_ne0, up_ne1, static_cast<std::size_t>(up_bytes), up_b_dim,
-            down_ne0, down_ne1, static_cast<std::size_t>(down_bytes), down_b_dim,
-            gelu_erf != 0, merger, &merged, static_cast<ggml_type>(linear_weight_type));
-    }
-    catch (const std::exception& ex) { set_last_error(ex.what()); return 0; }
-    catch (...) { set_last_error("Unknown error in fused vision encoder."); return 0; }
-}
-
-// Additive ABI: the merged encoder over `images` stacked same-sized images of num_patches rows each
-// (hidden is [images * num_patches, D], merged [images * num_patches / unit, ...]), with
-//  - deepstack (optional): Qwen3-VL's DeepStack mergers in the same graph, writing
-//    [merged, out * (1 + taps)] rows: the final merger's, then each tap's;
-//  - positions (optional, 4 int32 per patch: row, column, row, column, shared by every image):
-//    ggml's vision rope at rope_theta instead of the cos/sin tables (which may then be null).
-//    Stacking more than one image needs positions.
-TSG_EXPORT int TSGgml_Qwen35VisionEncoderMergedBatchF32(
-    TensorView2DDesc hidden, TensorView2DDesc merged, const TSGgmlVisionMergerArgs* merger,
-    const TSGgmlVisionDeepStackArgs* deepstack, int images, const std::int32_t* positions, float rope_theta,
-    int block_count, float eps, float attn_scale,
-    int num_patches, int num_heads, int head_dim, int half_dim,
-    const float* cos_table, const float* sin_table,
-    const float* const* ln1_w, const float* const* ln1_b,
-    const float* const* qkv_w, const float* const* qkv_b,
-    const float* const* out_w, const float* const* out_b,
-    const float* const* ln2_w, const float* const* ln2_b,
-    const float* const* up_w,  const float* const* up_b,
-    const float* const* down_w, const float* const* down_b,
-    int ln_dim,
-    int qkv_ne0, int qkv_ne1, std::int64_t qkv_bytes, int qkv_b_dim,
-    int out_ne0, int out_ne1, std::int64_t out_bytes, int out_b_dim,
-    int up_ne0, int up_ne1, std::int64_t up_bytes, int up_b_dim,
-    int down_ne0, int down_ne1, std::int64_t down_bytes, int down_b_dim, int gelu_erf, int linear_weight_type)
-{
-    if (merger == nullptr) { set_last_error("vision_encoder: merger arguments missing."); return 0; }
-    try {
-        return fused_qwen35_vision_encoder_f32_impl(hidden, block_count, eps, attn_scale,
-            num_patches, num_heads, head_dim, half_dim, cos_table, sin_table,
-            ln1_w, ln1_b, qkv_w, qkv_b, out_w, out_b, ln2_w, ln2_b, up_w, up_b, down_w, down_b,
-            ln_dim,
-            qkv_ne0, qkv_ne1, static_cast<std::size_t>(qkv_bytes), qkv_b_dim,
-            out_ne0, out_ne1, static_cast<std::size_t>(out_bytes), out_b_dim,
-            up_ne0, up_ne1, static_cast<std::size_t>(up_bytes), up_b_dim,
-            down_ne0, down_ne1, static_cast<std::size_t>(down_bytes), down_b_dim,
-            gelu_erf != 0, merger, &merged, static_cast<ggml_type>(linear_weight_type), deepstack,
-            positions, images, rope_theta);
-    }
-    catch (const std::exception& ex) { set_last_error(ex.what()); return 0; }
-    catch (...) { set_last_error("Unknown error in fused vision encoder."); return 0; }
-}
-
-// Additive ABI: Qwen3-VL uses GELU(erf); the existing Qwen3.5 export retains tanh GELU.
+// MiniMax M3's vision tower (exact GELU) as one graph: fused_vision_encoder_f32_impl.
 TSG_EXPORT int TSGgml_Qwen21VisionEncoderF32(
     TensorView2DDesc hidden,
     int block_count, float eps, float attn_scale,
@@ -4151,129 +2643,17 @@ TSG_EXPORT int TSGgml_Qwen21VisionEncoderF32(
     int down_ne0, int down_ne1, std::int64_t down_bytes, int down_b_dim)
 {
     try {
-        return fused_qwen35_vision_encoder_f32_impl(hidden, block_count, eps, attn_scale,
+        return fused_vision_encoder_f32_impl(hidden, block_count, eps, attn_scale,
             num_patches, num_heads, head_dim, half_dim, cos_table, sin_table,
             ln1_w, ln1_b, qkv_w, qkv_b, out_w, out_b, ln2_w, ln2_b, up_w, up_b, down_w, down_b,
             ln_dim,
             qkv_ne0, qkv_ne1, static_cast<std::size_t>(qkv_bytes), qkv_b_dim,
             out_ne0, out_ne1, static_cast<std::size_t>(out_bytes), out_b_dim,
             up_ne0, up_ne1, static_cast<std::size_t>(up_bytes), up_b_dim,
-            down_ne0, down_ne1, static_cast<std::size_t>(down_bytes), down_b_dim, true);
+            down_ne0, down_ne1, static_cast<std::size_t>(down_bytes), down_b_dim);
     }
     catch (const std::exception& ex) { set_last_error(ex.what()); return 0; }
     catch (...) { set_last_error("Unknown error in fused vision encoder."); return 0; }
-}
-
-TSG_EXPORT int TSGgml_Gemma4VisionStackF32PreciseCuda(const Gemma4VisionStackArgs* args)
-{
-    try { return gemma4_vision_stack_f32_precise_cuda_impl(args); }
-    catch (const std::exception& ex) { set_last_error(ex.what()); return GEMMA4_VISION_STACK_FAILURE; }
-    catch (...) { set_last_error("Unknown error in Gemma4 CUDA vision stack."); return GEMMA4_VISION_STACK_FAILURE; }
-}
-
-TSG_EXPORT int TSGgml_FusedGemma4VisionBlockF32(
-    TensorView2DDesc hidden, float eps,
-    const float* ln1_w,
-    const float* q_w, int q_ne0, int q_ne1, std::int64_t q_bytes,
-    const float* k_w, int k_ne0, int k_ne1, std::int64_t k_bytes,
-    const float* v_w, int v_ne0, int v_ne1, std::int64_t v_bytes,
-    const float* q_norm_w, const float* k_norm_w,
-    const float* attn_post_norm_w,
-    const float* out_w, int out_ne0, int out_ne1, std::int64_t out_bytes,
-    const std::int32_t* pos_x, const std::int32_t* pos_y, float rope_theta,
-    const float* ln2_w,
-    const float* gate_w, int gate_ne0, int gate_ne1, std::int64_t gate_bytes,
-    const float* up_w, int up_ne0, int up_ne1, std::int64_t up_bytes,
-    const float* down_w, int down_ne0, int down_ne1, std::int64_t down_bytes,
-    const float* ffn_post_norm_w,
-    const float* clamps,
-    int num_patches, int num_heads, int head_dim)
-{
-    try {
-        return fused_gemma4_vision_block_f32_impl(hidden, eps, ln1_w,
-            q_w, q_ne0, q_ne1, static_cast<std::size_t>(q_bytes),
-            k_w, k_ne0, k_ne1, static_cast<std::size_t>(k_bytes),
-            v_w, v_ne0, v_ne1, static_cast<std::size_t>(v_bytes),
-            q_norm_w, k_norm_w, attn_post_norm_w,
-            out_w, out_ne0, out_ne1, static_cast<std::size_t>(out_bytes),
-            pos_x, pos_y, rope_theta, ln2_w,
-            gate_w, gate_ne0, gate_ne1, static_cast<std::size_t>(gate_bytes),
-            up_w, up_ne0, up_ne1, static_cast<std::size_t>(up_bytes),
-            down_w, down_ne0, down_ne1, static_cast<std::size_t>(down_bytes),
-            ffn_post_norm_w, clamps, num_patches, num_heads, head_dim, false);
-    }
-    catch (const std::exception& ex) { set_last_error(ex.what()); return 0; }
-    catch (...) { set_last_error("Unknown error in fused gemma4 vision block."); return 0; }
-}
-
-TSG_EXPORT int TSGgml_FusedGemma4VisionBlockF32PreciseMetal(
-    TensorView2DDesc hidden, float eps,
-    const float* ln1_w,
-    const float* q_w, int q_ne0, int q_ne1, std::int64_t q_bytes,
-    const float* k_w, int k_ne0, int k_ne1, std::int64_t k_bytes,
-    const float* v_w, int v_ne0, int v_ne1, std::int64_t v_bytes,
-    const float* q_norm_w, const float* k_norm_w,
-    const float* attn_post_norm_w,
-    const float* out_w, int out_ne0, int out_ne1, std::int64_t out_bytes,
-    const std::int32_t* pos_x, const std::int32_t* pos_y, float rope_theta,
-    const float* ln2_w,
-    const float* gate_w, int gate_ne0, int gate_ne1, std::int64_t gate_bytes,
-    const float* up_w, int up_ne0, int up_ne1, std::int64_t up_bytes,
-    const float* down_w, int down_ne0, int down_ne1, std::int64_t down_bytes,
-    const float* ffn_post_norm_w,
-    const float* clamps,
-    int num_patches, int num_heads, int head_dim)
-{
-    try {
-        return fused_gemma4_vision_block_f32_impl(hidden, eps, ln1_w,
-            q_w, q_ne0, q_ne1, static_cast<std::size_t>(q_bytes),
-            k_w, k_ne0, k_ne1, static_cast<std::size_t>(k_bytes),
-            v_w, v_ne0, v_ne1, static_cast<std::size_t>(v_bytes),
-            q_norm_w, k_norm_w, attn_post_norm_w,
-            out_w, out_ne0, out_ne1, static_cast<std::size_t>(out_bytes),
-            pos_x, pos_y, rope_theta, ln2_w,
-            gate_w, gate_ne0, gate_ne1, static_cast<std::size_t>(gate_bytes),
-            up_w, up_ne0, up_ne1, static_cast<std::size_t>(up_bytes),
-            down_w, down_ne0, down_ne1, static_cast<std::size_t>(down_bytes),
-            ffn_post_norm_w, clamps, num_patches, num_heads, head_dim, true);
-    }
-    catch (const std::exception& ex) { set_last_error(ex.what()); return 0; }
-    catch (...) { set_last_error("Unknown error in fused gemma4 vision block."); return 0; }
-}
-
-TSG_EXPORT int TSGgml_FusedGemma4VisionBlockF32PreciseCuda(
-    TensorView2DDesc hidden, float eps,
-    const float* ln1_w,
-    const float* q_w, int q_ne0, int q_ne1, std::int64_t q_bytes,
-    const float* k_w, int k_ne0, int k_ne1, std::int64_t k_bytes,
-    const float* v_w, int v_ne0, int v_ne1, std::int64_t v_bytes,
-    const float* q_norm_w, const float* k_norm_w,
-    const float* attn_post_norm_w,
-    const float* out_w, int out_ne0, int out_ne1, std::int64_t out_bytes,
-    const std::int32_t* pos_x, const std::int32_t* pos_y, float rope_theta,
-    const float* ln2_w,
-    const float* gate_w, int gate_ne0, int gate_ne1, std::int64_t gate_bytes,
-    const float* up_w, int up_ne0, int up_ne1, std::int64_t up_bytes,
-    const float* down_w, int down_ne0, int down_ne1, std::int64_t down_bytes,
-    const float* ffn_post_norm_w,
-    const float* clamps,
-    int num_patches, int num_heads, int head_dim)
-{
-    try {
-        return fused_gemma4_vision_block_f32_impl(hidden, eps, ln1_w,
-            q_w, q_ne0, q_ne1, static_cast<std::size_t>(q_bytes),
-            k_w, k_ne0, k_ne1, static_cast<std::size_t>(k_bytes),
-            v_w, v_ne0, v_ne1, static_cast<std::size_t>(v_bytes),
-            q_norm_w, k_norm_w, attn_post_norm_w,
-            out_w, out_ne0, out_ne1, static_cast<std::size_t>(out_bytes),
-            pos_x, pos_y, rope_theta, ln2_w,
-            gate_w, gate_ne0, gate_ne1, static_cast<std::size_t>(gate_bytes),
-            up_w, up_ne0, up_ne1, static_cast<std::size_t>(up_bytes),
-            down_w, down_ne0, down_ne1, static_cast<std::size_t>(down_bytes),
-            ffn_post_norm_w, clamps, num_patches, num_heads, head_dim, false, true);
-    }
-    catch (const std::exception& ex) { set_last_error(ex.what()); return 0; }
-    catch (...) { set_last_error("Unknown error in fused gemma4 vision block."); return 0; }
 }
 
 TSG_EXPORT int TSGgml_FusedOutProjFFNQuantF32(

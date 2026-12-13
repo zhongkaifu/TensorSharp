@@ -138,6 +138,11 @@ namespace TensorSharp.Graph
         public static void RegisterHostCopyInvalidator(Type allocatorType, Action<IAllocator, IntPtr> invalidate)
             => Register(s_hostCopyInvalidators, allocatorType, invalidate);
 
+        /// <summary>Whether <paramref name="allocator"/>'s backend keeps device copies of host bytes by their address
+        /// (<see cref="RegisterHostCopyInvalidator"/>).</summary>
+        public static bool KeepsHostCopies(IAllocator? allocator)
+            => allocator != null && s_hostCopyInvalidators.ContainsKey(allocator.GetType());
+
         /// <summary>Drops the copy <paramref name="allocator"/>'s backend keeps of the host bytes at <paramref name="data"/>
         /// (bytes the host rewrote, or is about to free), where it keeps copies by address; no executor is asked or made.</summary>
         public static void InvalidateHostCopy(IAllocator? allocator, IntPtr data)

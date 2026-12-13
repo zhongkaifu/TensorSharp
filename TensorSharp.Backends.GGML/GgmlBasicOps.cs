@@ -1025,92 +1025,6 @@ namespace TensorSharp.GGML
         }
 
         /// <summary>
-        /// Fused vision encoder MLP: LayerNorm + up + bias + GELU + down + bias + residual
-        /// as a single GGML graph dispatch. Replaces 7 separate dispatches with 1.
-        /// </summary>
-        public static unsafe void FusedVisionMLP(
-            Tensor hidden, Tensor lnWeight, Tensor lnBias, float eps,
-            Tensor upWeight, Tensor upBias,
-            Tensor downWeight, Tensor downBias)
-        {
-            if (!HasNativeBufferStorage(hidden))
-                throw new ArgumentException("FusedVisionMLP requires native-backed hidden tensor.");
-
-            if (!TryCreateStandardView(hidden, out GgmlTensorView2D hiddenView))
-                throw new NotSupportedException("FusedVisionMLP requires standard layout for hidden.");
-
-            IntPtr lnWPtr = GetBufferStart(lnWeight);
-            IntPtr lnBPtr = GetBufferStart(lnBias);
-            int lnDim = (int)lnWeight.ElementCount();
-
-            IntPtr upWPtr = GetBufferStart(upWeight);
-            int upNe0 = (int)upWeight.Sizes[upWeight.DimensionCount - 1];
-            int upNe1 = (int)upWeight.Sizes[0];
-            long upBytes = upWeight.ElementCount() * sizeof(float);
-            IntPtr upBPtr = GetBufferStart(upBias);
-            int upBDim = (int)upBias.ElementCount();
-
-            IntPtr downWPtr = GetBufferStart(downWeight);
-            int downNe0 = (int)downWeight.Sizes[downWeight.DimensionCount - 1];
-            int downNe1 = (int)downWeight.Sizes[0];
-            long downBytes = downWeight.ElementCount() * sizeof(float);
-            IntPtr downBPtr = GetBufferStart(downBias);
-            int downBDim = (int)downBias.ElementCount();
-
-            GgmlNative.FusedVisionMLP(hiddenView,
-                lnWPtr, lnBPtr, lnDim, eps,
-                upWPtr, upNe0, upNe1, upBytes, upBPtr, upBDim,
-                downWPtr, downNe0, downNe1, downBytes, downBPtr, downBDim);
-        }
-
-        /// <summary>
-        /// Fused vision attention: LN + QKV + bias + RoPE + SDPA + out + bias + residual
-        /// as a single GGML graph dispatch. Replaces ~8 separate dispatches with 1.
-        /// </summary>
-        public static unsafe void FusedVisionAttention(
-            Tensor hidden, Tensor lnWeight, Tensor lnBias, float eps,
-            Tensor qkvWeight, Tensor qkvBias,
-            Tensor outWeight, Tensor outBias,
-            float[] cosTable, float[] sinTable,
-            int numPatches, int numHeads, int headDim, int halfDim,
-            float attnScale)
-        {
-            if (!HasNativeBufferStorage(hidden))
-                throw new ArgumentException("FusedVisionAttention requires native-backed hidden tensor.");
-
-            if (!TryCreateStandardView(hidden, out GgmlTensorView2D hiddenView))
-                throw new NotSupportedException("FusedVisionAttention requires standard layout for hidden.");
-
-            IntPtr lnWPtr = GetBufferStart(lnWeight);
-            IntPtr lnBPtr = GetBufferStart(lnBias);
-            int lnDim = (int)lnWeight.ElementCount();
-
-            IntPtr qkvWPtr = GetBufferStart(qkvWeight);
-            int qkvNe0 = (int)qkvWeight.Sizes[qkvWeight.DimensionCount - 1];
-            int qkvNe1 = (int)qkvWeight.Sizes[0];
-            long qkvBytes = qkvWeight.ElementCount() * sizeof(float);
-            IntPtr qkvBPtr = GetBufferStart(qkvBias);
-            int qkvBDim = (int)qkvBias.ElementCount();
-
-            IntPtr outWPtr = GetBufferStart(outWeight);
-            int outNe0 = (int)outWeight.Sizes[outWeight.DimensionCount - 1];
-            int outNe1 = (int)outWeight.Sizes[0];
-            long outBytes = outWeight.ElementCount() * sizeof(float);
-            IntPtr outBPtr = GetBufferStart(outBias);
-            int outBDim = (int)outBias.ElementCount();
-
-            fixed (float* cosPtr = cosTable, sinPtr = sinTable)
-            {
-                GgmlNative.FusedVisionAttention(hiddenView,
-                    lnWPtr, lnBPtr, lnDim, eps,
-                    qkvWPtr, qkvNe0, qkvNe1, qkvBytes, qkvBPtr, qkvBDim,
-                    outWPtr, outNe0, outNe1, outBytes, outBPtr, outBDim,
-                    (IntPtr)cosPtr, (IntPtr)sinPtr,
-                    numPatches, numHeads, headDim, halfDim, attnScale);
-            }
-        }
-
-        /// <summary>
         /// Whole Qwen3.5/3.6-VL vision encoder: runs ALL transformer blocks as a single
         /// device-resident GGML graph (one sync; residual stays on-device across blocks)
         /// instead of the per-block fused ops (2 synchronous PCIe-round-tripping dispatches
@@ -1178,24 +1092,15 @@ namespace TensorSharp.GGML
             }
         }
 
-        public static unsafe bool Qwen35VisionEncoder(
+        /// <summary>MiniMax M3's Qwen-style ViT, every block as one GGML graph (<see cref="GgmlNative.QwenStyleVisionEncoder"/>):
+        /// LayerNorm with bias, cos/sin-table RoPE, exact GELU MLP, F32 weights. False where the graph could not run.</summary>
+        public static unsafe bool QwenStyleVisionEncoder(
             Tensor hidden, float eps, float attnScale,
             int numPatches, int numHeads, int headDim, int halfDim,
             float[] cosTable, float[] sinTable,
             Tensor[] ln1W, Tensor[] ln1B, Tensor[] qkvW, Tensor[] qkvB,
             Tensor[] outW, Tensor[] outB, Tensor[] ln2W, Tensor[] ln2B,
             Tensor[] upW, Tensor[] upB, Tensor[] downW, Tensor[] downB)
-            => Qwen35VisionEncoder(hidden, eps, attnScale, numPatches, numHeads, headDim, halfDim,
-                cosTable, sinTable, ln1W, ln1B, qkvW, qkvB, outW, outB,
-                ln2W, ln2B, upW, upB, downW, downB, geluErf: false);
-
-        public static unsafe bool Qwen35VisionEncoder(
-            Tensor hidden, float eps, float attnScale,
-            int numPatches, int numHeads, int headDim, int halfDim,
-            float[] cosTable, float[] sinTable,
-            Tensor[] ln1W, Tensor[] ln1B, Tensor[] qkvW, Tensor[] qkvB,
-            Tensor[] outW, Tensor[] outB, Tensor[] ln2W, Tensor[] ln2B,
-            Tensor[] upW, Tensor[] upB, Tensor[] downW, Tensor[] downB, bool geluErf)
         {
             if (!HasNativeBufferStorage(hidden))
                 return false;
@@ -1234,7 +1139,7 @@ namespace TensorSharp.GGML
 
             fixed (float* cosPtr = cosTable, sinPtr = sinTable)
             {
-                return GgmlNative.Qwen35VisionEncoder(hiddenView,
+                return GgmlNative.QwenStyleVisionEncoder(hiddenView,
                     blockCount, eps, attnScale, numPatches, numHeads, headDim, halfDim,
                     (IntPtr)cosPtr, (IntPtr)sinPtr,
                     Ptrs(ln1W), Ptrs(ln1B), Ptrs(qkvW), Ptrs(qkvB),
@@ -1244,263 +1149,7 @@ namespace TensorSharp.GGML
                     qkvNe0, qkvNe1, qkvBytes, qkvBDim,
                     outNe0, outNe1, outBytes, outBDim,
                     upNe0, upNe1, upBytes, upBDim,
-                    downNe0, downNe1, downBytes, downBDim, geluErf);
-            }
-        }
-
-        /// <summary>Qwen3-VL's DeepStack mergers for <see cref="Qwen35VisionEncoderMerged"/>: the tap blocks (ascending) and
-        /// each tap's post-merge LayerNorm and fc1 / fc2, at the final merger's widths.</summary>
-        public sealed record VisionDeepStackTaps(int[] Blocks, Tensor[] LnW, Tensor[] LnB, Tensor[] Fc1W, Tensor[] Fc1B,
-            Tensor[] Fc2W, Tensor[] Fc2B);
-
-        /// <summary>
-        /// The whole Qwen3.5-family encoder plus its post-LN spatial merger as one
-        /// graph: writes the projected [merged, out] rows into <paramref name="merged"/>.
-        /// <paramref name="hidden"/> is the encoder input and is not written back.
-        /// With <paramref name="deepStack"/> the same graph also runs Qwen3-VL's DeepStack mergers after their blocks, and
-        /// <paramref name="merged"/> takes [merged, out * (1 + taps)] rows: the final merger's, then each tap's.
-        /// With <paramref name="ropePositions"/> (4 per patch: row, column, row, column) the rotary is ggml's vision rope
-        /// at <paramref name="ropeTheta"/> instead of the cos/sin tables, and <paramref name="images"/> &gt; 1 stacks that
-        /// many same-sized images of <paramref name="numPatches"/> rows each in <paramref name="hidden"/> (attention stays
-        /// within an image); false when the backend cannot batch them, so the caller encodes one at a time.
-        /// </summary>
-        public static unsafe bool Qwen35VisionEncoderMerged(
-            Tensor hidden, Tensor merged, float eps, float attnScale,
-            int numPatches, int numHeads, int headDim, int halfDim,
-            float[] cosTable, float[] sinTable,
-            Tensor[] ln1W, Tensor[] ln1B, Tensor[] qkvW, Tensor[] qkvB,
-            Tensor[] outW, Tensor[] outB, Tensor[] ln2W, Tensor[] ln2B,
-            Tensor[] upW, Tensor[] upB, Tensor[] downW, Tensor[] downB, bool geluErf,
-            Tensor postLnW, Tensor postLnB, Tensor fc1W, Tensor fc1B, Tensor fc2W, Tensor fc2B,
-            int mergeUnit, bool mergerGeluErf, VisionDeepStackTaps deepStack = null,
-            int images = 1, int[] ropePositions = null, float ropeTheta = 10000f)
-        {
-            if (images < 1 || (images > 1 && ropePositions == null) || hidden.Sizes[0] != (long)images * numPatches)
-                return false;
-            if (deepStack != null)
-            {
-                int taps = deepStack.Blocks.Length;
-                if (taps < 1 || taps > GgmlNative.VisionDeepStackArgs.Max)
-                    return false;
-                foreach (Tensor[] set in new[] { deepStack.LnW, deepStack.LnB, deepStack.Fc1B, deepStack.Fc2B })
-                    if (set.Length != taps || Array.Exists(set, t => t == null || t.ElementType != DType.Float32 || !t.IsContiguous()))
-                        return false;
-                foreach (Tensor[] set in new[] { deepStack.Fc1W, deepStack.Fc2W })
-                    if (set.Length != taps || Array.Exists(set, t => t == null || t.ElementType != qkvW[0].ElementType || !t.IsContiguous()))
-                        return false;
-            }
-            if (!HasNativeBufferStorage(hidden) || !HasNativeBufferStorage(merged))
-                return false;
-            if (!TryCreateStandardView(hidden, out GgmlTensorView2D hiddenView)
-                || !TryCreateStandardView(merged, out GgmlTensorView2D mergedView))
-                return false;
-            int blockCount = ln1W.Length;
-            if (blockCount == 0)
-                return false;
-            // Linear weights (blocks and merger) are all F32 or all F16; norms and biases stay F32.
-            DType linear = qkvW[0].ElementType;
-            if (linear != DType.Float32 && linear != DType.Float16)
-                return false;
-            foreach (Tensor[] set in new[] { qkvW, outW, upW, downW })
-                foreach (Tensor t in set)
-                    if (t.ElementType != linear || !t.IsContiguous())
-                        return false;
-            foreach (Tensor t in new[] { postLnW, postLnB, fc1B, fc2B })
-                if (t == null || t.ElementType != DType.Float32 || !t.IsContiguous())
-                    return false;
-            foreach (Tensor t in new[] { fc1W, fc2W })
-                if (t == null || t.ElementType != linear || !t.IsContiguous())
-                    return false;
-            int linearBytes = linear == DType.Float16 ? 2 : sizeof(float);
-
-            IntPtr[] Ptrs(Tensor[] ws)
-            {
-                var a = new IntPtr[blockCount];
-                for (int i = 0; i < blockCount; i++)
-                    a[i] = GetBufferStart(ws[i]);
-                return a;
-            }
-
-            var args = new GgmlNative.VisionMergerArgs
-            {
-                StructBytes = Marshal.SizeOf<GgmlNative.VisionMergerArgs>(),
-                MergeUnit = mergeUnit,
-                GeluErf = mergerGeluErf ? 1 : 0,
-                LnDim = (int)postLnW.ElementCount(),
-                PostLnW = GetBufferStart(postLnW),
-                PostLnB = GetBufferStart(postLnB),
-                Fc1W = GetBufferStart(fc1W),
-                Fc1B = GetBufferStart(fc1B),
-                Fc1Ne0 = (int)fc1W.Sizes[fc1W.DimensionCount - 1],
-                Fc1Ne1 = (int)fc1W.Sizes[0],
-                Fc2W = GetBufferStart(fc2W),
-                Fc2B = GetBufferStart(fc2B),
-                Fc2Ne0 = (int)fc2W.Sizes[fc2W.DimensionCount - 1],
-                Fc2Ne1 = (int)fc2W.Sizes[0],
-            };
-            fixed (float* cosPtr = cosTable, sinPtr = sinTable)
-            {
-                if (deepStack != null || ropePositions != null)
-                {
-                    GgmlNative.VisionDeepStackArgs? taps = null;
-                    if (deepStack != null)
-                    {
-                        var ds = new GgmlNative.VisionDeepStackArgs
-                        {
-                            StructBytes = Marshal.SizeOf<GgmlNative.VisionDeepStackArgs>(),
-                            Count = deepStack.Blocks.Length,
-                        };
-                        for (int i = 0; i < deepStack.Blocks.Length; i++)
-                            ds.Set(i, deepStack.Blocks[i], GetBufferStart(deepStack.LnW[i]), GetBufferStart(deepStack.LnB[i]),
-                                GetBufferStart(deepStack.Fc1W[i]), GetBufferStart(deepStack.Fc1B[i]),
-                                GetBufferStart(deepStack.Fc2W[i]), GetBufferStart(deepStack.Fc2B[i]));
-                        taps = ds;
-                    }
-                    return GgmlNative.Qwen35VisionEncoderMergedBatch(hiddenView, mergedView, args, taps,
-                        images, ropePositions, ropeTheta,
-                        blockCount, eps, attnScale, numPatches, numHeads, headDim, halfDim,
-                        (IntPtr)cosPtr, (IntPtr)sinPtr,
-                        Ptrs(ln1W), Ptrs(ln1B), Ptrs(qkvW), Ptrs(qkvB),
-                        Ptrs(outW), Ptrs(outB), Ptrs(ln2W), Ptrs(ln2B),
-                        Ptrs(upW), Ptrs(upB), Ptrs(downW), Ptrs(downB),
-                        (int)ln1W[0].ElementCount(),
-                        (int)qkvW[0].Sizes[qkvW[0].DimensionCount - 1], (int)qkvW[0].Sizes[0],
-                        qkvW[0].ElementCount() * linearBytes, (int)qkvB[0].ElementCount(),
-                        (int)outW[0].Sizes[outW[0].DimensionCount - 1], (int)outW[0].Sizes[0],
-                        outW[0].ElementCount() * linearBytes, (int)outB[0].ElementCount(),
-                        (int)upW[0].Sizes[upW[0].DimensionCount - 1], (int)upW[0].Sizes[0],
-                        upW[0].ElementCount() * linearBytes, (int)upB[0].ElementCount(),
-                        (int)downW[0].Sizes[downW[0].DimensionCount - 1], (int)downW[0].Sizes[0],
-                        downW[0].ElementCount() * linearBytes, (int)downB[0].ElementCount(), geluErf,
-                        linear == DType.Float16 ? 1 : 0);
-                }
-                return GgmlNative.Qwen35VisionEncoderMerged(hiddenView, mergedView, args,
-                    blockCount, eps, attnScale, numPatches, numHeads, headDim, halfDim,
-                    (IntPtr)cosPtr, (IntPtr)sinPtr,
-                    Ptrs(ln1W), Ptrs(ln1B), Ptrs(qkvW), Ptrs(qkvB),
-                    Ptrs(outW), Ptrs(outB), Ptrs(ln2W), Ptrs(ln2B),
-                    Ptrs(upW), Ptrs(upB), Ptrs(downW), Ptrs(downB),
-                    (int)ln1W[0].ElementCount(),
-                    (int)qkvW[0].Sizes[qkvW[0].DimensionCount - 1], (int)qkvW[0].Sizes[0],
-                    qkvW[0].ElementCount() * linearBytes, (int)qkvB[0].ElementCount(),
-                    (int)outW[0].Sizes[outW[0].DimensionCount - 1], (int)outW[0].Sizes[0],
-                    outW[0].ElementCount() * linearBytes, (int)outB[0].ElementCount(),
-                    (int)upW[0].Sizes[upW[0].DimensionCount - 1], (int)upW[0].Sizes[0],
-                    upW[0].ElementCount() * linearBytes, (int)upB[0].ElementCount(),
-                    (int)downW[0].Sizes[downW[0].DimensionCount - 1], (int)downW[0].Sizes[0],
-                    downW[0].ElementCount() * linearBytes, (int)downB[0].ElementCount(), geluErf,
-                    linear == DType.Float16 ? 1 : 0);
-            }
-        }
-
-        /// <summary>
-        /// Fused Gemma-4 SigLIP vision block: the whole EncoderBlock (RMSNorm + QKV +
-        /// per-head QK/V RMSNorm + 2D split RoPE + SDPA + out proj + sandwich post-norm
-        /// + residual, then RMSNorm + gated QuickGELU MLP + sandwich post-norm +
-        /// residual) as a single on-device GGML graph. Replaces ~30 per-op dispatches
-        /// (each a host<->device round-trip) with one. Weights are F32. <paramref name="clamps"/>
-        /// is a 28-float array {q,k,v,out,gate,up,down} x {inMin,inMax,outMin,outMax}
-        /// (a |bound| >= 3e38 disables clamping on that side).
-        /// <paramref name="posX"/>/<paramref name="posY"/> are the per-patch grid indices
-        /// (one int per patch); the kernel derives the 2D rope angles from them and
-        /// <paramref name="ropeTheta"/> on-device via ggml_rope_ext, so no cos/sin table
-        /// is uploaded.
-        /// </summary>
-        public static unsafe void FusedGemma4VisionBlock(
-            Tensor hidden, float eps,
-            Tensor ln1W,
-            Tensor qW, Tensor kW, Tensor vW,
-            Tensor qNormW, Tensor kNormW, Tensor attnPostNormW,
-            Tensor outW,
-            int[] posX, int[] posY, float ropeTheta,
-            Tensor ln2W,
-            Tensor gateW, Tensor upW, Tensor downW,
-            Tensor ffnPostNormW,
-            float[] clamps,
-            int numPatches, int numHeads, int headDim)
-        {
-            FusedGemma4VisionBlock(hidden, eps, ln1W, qW, kW, vW, qNormW, kNormW,
-                attnPostNormW, outW, posX, posY, ropeTheta, ln2W, gateW, upW, downW,
-                ffnPostNormW, clamps, numPatches, numHeads, headDim, false);
-        }
-
-        public static unsafe void FusedGemma4VisionBlock(
-            Tensor hidden, float eps,
-            Tensor ln1W,
-            Tensor qW, Tensor kW, Tensor vW,
-            Tensor qNormW, Tensor kNormW, Tensor attnPostNormW,
-            Tensor outW,
-            int[] posX, int[] posY, float ropeTheta,
-            Tensor ln2W,
-            Tensor gateW, Tensor upW, Tensor downW,
-            Tensor ffnPostNormW,
-            float[] clamps,
-            int numPatches, int numHeads, int headDim, bool requireFloat32MetalPrecision)
-        {
-            FusedGemma4VisionBlock(hidden, eps, ln1W, qW, kW, vW, qNormW, kNormW,
-                attnPostNormW, outW, posX, posY, ropeTheta, ln2W, gateW, upW, downW,
-                ffnPostNormW, clamps, numPatches, numHeads, headDim, requireFloat32MetalPrecision, false);
-        }
-
-        public static unsafe void FusedGemma4VisionBlock(
-            Tensor hidden, float eps,
-            Tensor ln1W,
-            Tensor qW, Tensor kW, Tensor vW,
-            Tensor qNormW, Tensor kNormW, Tensor attnPostNormW,
-            Tensor outW,
-            int[] posX, int[] posY, float ropeTheta,
-            Tensor ln2W,
-            Tensor gateW, Tensor upW, Tensor downW,
-            Tensor ffnPostNormW,
-            float[] clamps,
-            int numPatches, int numHeads, int headDim, bool requireFloat32MetalPrecision, bool requireFloat32CudaPrecision)
-        {
-            if (requireFloat32MetalPrecision && requireFloat32CudaPrecision)
-                throw new ArgumentException("Select one backend precision requirement.");
-            if (!HasNativeBufferStorage(hidden))
-                throw new ArgumentException("FusedGemma4VisionBlock requires native-backed hidden tensor.");
-            if (!TryCreateStandardView(hidden, out GgmlTensorView2D hiddenView))
-                throw new NotSupportedException("FusedGemma4VisionBlock requires standard layout for hidden.");
-
-            void WInfo(Tensor w, out IntPtr ptr, out int ne0, out int ne1, out long bytes)
-            {
-                ptr = GetBufferStart(w);
-                ne0 = (int)w.Sizes[w.DimensionCount - 1];
-                ne1 = (int)w.Sizes[0];
-                bytes = w.ElementCount() * sizeof(float);
-            }
-
-            WInfo(qW, out var qPtr, out int qNe0, out int qNe1, out long qBytes);
-            WInfo(kW, out var kPtr, out int kNe0, out int kNe1, out long kBytes);
-            WInfo(vW, out var vPtr, out int vNe0, out int vNe1, out long vBytes);
-            WInfo(outW, out var oPtr, out int oNe0, out int oNe1, out long oBytes);
-            WInfo(gateW, out var gPtr, out int gNe0, out int gNe1, out long gBytes);
-            WInfo(upW, out var uPtr, out int uNe0, out int uNe1, out long uBytes);
-            WInfo(downW, out var dPtr, out int dNe0, out int dNe1, out long dBytes);
-
-            IntPtr ln1Ptr = GetBufferStart(ln1W);
-            IntPtr qNormPtr = GetBufferStart(qNormW);
-            IntPtr kNormPtr = GetBufferStart(kNormW);
-            IntPtr apnPtr = GetBufferStart(attnPostNormW);
-            IntPtr ln2Ptr = GetBufferStart(ln2W);
-            IntPtr fpnPtr = GetBufferStart(ffnPostNormW);
-
-            fixed (int* pxPtr = posX, pyPtr = posY)
-            fixed (float* clPtr = clamps)
-            {
-                GgmlNative.FusedGemma4VisionBlock(hiddenView, eps, ln1Ptr,
-                    qPtr, qNe0, qNe1, qBytes,
-                    kPtr, kNe0, kNe1, kBytes,
-                    vPtr, vNe0, vNe1, vBytes,
-                    qNormPtr, kNormPtr, apnPtr,
-                    oPtr, oNe0, oNe1, oBytes,
-                    (IntPtr)pxPtr, (IntPtr)pyPtr, ropeTheta,
-                    ln2Ptr,
-                    gPtr, gNe0, gNe1, gBytes,
-                    uPtr, uNe0, uNe1, uBytes,
-                    dPtr, dNe0, dNe1, dBytes,
-                    fpnPtr, (IntPtr)clPtr,
-                    numPatches, numHeads, headDim, requireFloat32MetalPrecision, requireFloat32CudaPrecision);
+                    downNe0, downNe1, downBytes, downBDim);
             }
         }
 
@@ -2001,12 +1650,6 @@ namespace TensorSharp.GGML
         public static bool TryMiniMaxH3AudioVaeEncode(in H3AudioVaeEncodeArgs args)
         {
             return GgmlNative.TryMiniMaxH3AudioVaeEncode(in args);
-        }
-
-        /// <summary>Qwen3-VL vision tower in ONE ggml graph.</summary>
-        public static bool TryMiniMaxH3VisionEncode(in H3VisionEncodeArgs args)
-        {
-            return GgmlNative.TryMiniMaxH3VisionEncode(in args);
         }
 
         /// <summary>Whole Wan causal 3D video-VAE encode (pixels -> posterior mean) in ONE

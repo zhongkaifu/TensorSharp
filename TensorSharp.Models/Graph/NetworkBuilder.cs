@@ -36,11 +36,16 @@ namespace TensorSharp.Models.Graph
         {
             _graph = graph;
             _b = new GraphProgramBuilder(record) { FloatProducts = graph.FloatProducts };
+            if (graph.WideTokenProducts) _b.MarkWideTokenProducts();
             _bindsHost = graph.Executor.Capabilities.BindsHostPointers;
         }
 
         /// <summary>The weights the network reads.</summary>
         public NetworkWeights Weights => _graph.Weights;
+
+        /// <summary>A scheduling hint (<see cref="GraphProgramBuilder.Boundary"/>): <paramref name="value"/> closes a unit of work
+        /// (a block); where <paramref name="wait"/>, a lazy executor finishes the work so far before it builds the next.</summary>
+        public void Boundary(NetValue value, bool wait = false) => _b.Boundary(value.Id, wait);
 
         /// <summary>What the executor that runs the program does (strided reads, replays, ...).</summary>
         public GraphCapabilities Capabilities => _graph.Executor.Capabilities;

@@ -71,7 +71,14 @@ if (args.Length >= 4 && args[0] == "vision")
         context = new GgmlContext(new[] { 0 }, device);
         var allocator = new GgmlAllocator(context, 0);
         watch.Restart();
-        using var encoder = new Qwen35VisionEncoder(args[1], allocator, qwenImage21: true);
+        BackendType backendType = device switch
+        {
+            GgmlBackendType.Metal => BackendType.GgmlMetal,
+            GgmlBackendType.Cuda => BackendType.GgmlCuda,
+            GgmlBackendType.Vulkan => BackendType.GgmlVulkan,
+            _ => BackendType.GgmlCpu,
+        };
+        using var encoder = new QwenVLVisionTower(args[1], allocator, backendType, qwenImage21: true);
         double loadSeconds = watch.Elapsed.TotalSeconds;
         int tokenCount = checked(width / 32 * (height / 32));
         if (encoder.ProjectionDim != 4096 || encoder.PatchSize != 16 || encoder.SpatialMergeSize != 2)
@@ -127,7 +134,7 @@ if (args.Length >= 4 && args[0] == "vision")
             backend = device.ToString(),
             outputs = files, binaries = new {
                 native = Stamp(Path.Combine(AppContext.BaseDirectory, nativeName)),
-                models = Stamp(typeof(Qwen35VisionEncoder).Assembly.Location),
+                models = Stamp(typeof(QwenVLVisionTower).Assembly.Location),
                 probe = Stamp(System.Reflection.Assembly.GetExecutingAssembly().Location) }
         });
         File.WriteAllText(prefix + ".json", json);

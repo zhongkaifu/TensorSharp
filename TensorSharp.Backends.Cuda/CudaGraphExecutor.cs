@@ -499,6 +499,106 @@ namespace TensorSharp.Cuda
         /// <summary>Tests: sink attentions run on the generic products (the reference the listed kernel is held to).</summary>
         internal bool ListedSinkAttentionDisabledForTests { get; set; }
 
+        private readonly Dictionary<long, Tensor> _normOnes = new();
+
+        /// <summary>
+        /// A layer norm's rows ((x - mean) / sqrt(var + eps), unweighted) on the direct engine's layer-norm kernel (one pass,
+        /// weight ones), where the interpreter's took a row sum, a scale, a subtraction and an RMS norm: four passes over a
+        /// vision tower's [patches, width] rows, twice a block.
+        /// </summary>
+        protected override Tensor NormRows(Tensor x, float eps)
+        {
+            long cols = x.Sizes[1];
+            if (x.ElementType == DType.Float32 && x.IsContiguous() && cols <= int.MaxValue && x.Storage is CudaStorage)
+            {
+                Tensor ones;
+                lock (_normOnes)
+                {
+                    if (!_normOnes.TryGetValue(cols, out ones))
+                    {
+                        ones = new Tensor(Allocator, DType.Float32, cols);
+                        Ops.Fill(ones, 1f);
+                        _normOnes[cols] = ones;
+                    }
+                }
+                var result = new Tensor(Allocator, DType.Float32, x.Sizes);
+                if (CudaKernelOps.TryLayerNorm(result, x, ones, null, eps)) return result;
+                result.Dispose();
+            }
+            return base.NormRows(x, eps);
+        }
+
+        /// <summary>
+        /// ggml's VISION rotary (a vision tower's q and k) as the direct engine's in-place NeoX rotary over the rows with per-row
+        /// cos / sin tables (CudaFusedOps.TryNeoxRopeFlat), which the per-op Qwen-VL tower ran: one copy and one launch, where the
+        /// interpreter's took a concatenation and three elementwise passes. The tables are made once for a set of positions
+        /// (VisionRotaryCache: every block turns by the same, and so does the next image of a size).
+        /// </summary>
+        protected override Tensor RopeVision(Tensor x, int[] pos, GraphNode n, RunState run, int positionsNode)
+        {
+            long[] ne = Ne(x);
+            int d = (int)ne[0], heads = (int)ne[1], tokens = (int)ne[2], dims = (int)n.Ip[0];
+            int Ip(int i) => n.Ip.Length > i ? (int)n.Ip[i] : 0;
+            float freqBase = n.Fp[0], freqScale = n.Fp[1], extFactor = n.Fp[2], attnFactor = n.Fp[3];
+            if (ne[3] != 1 || 2 * dims != d || extFactor != 0f || attnFactor != 1f || pos.Length < 4L * tokens || Ip(3) + Ip(4) + Ip(5) + Ip(6) <= 0)
+                return base.RopeVision(x, pos, n, run, positionsNode);
+            long sections = ((long)Ip(3) << 48) | ((long)Ip(4) << 32) | ((long)Ip(5) << 16) | (long)Ip(6);
+            long factors = ((long)BitConverter.SingleToInt32Bits(freqBase) << 32) ^ BitConverter.SingleToInt32Bits(freqScale);
+            // Its own shape key (negative): the interpreter's tables for the same positions are [tokens, 1, d].
+            var tables = VisionRotaryCache.GetOrAdd(pos, tokens, -(d | (dims << 16)), sections, factors, run, () =>
+            {
+                float[] angles = VisionRotaryAngles(pos, tokens, dims, Ip(3), Ip(4), Ip(5), Ip(6), freqBase, freqScale);
+                var cos = new float[angles.Length];
+                var sin = new float[angles.Length];
+                for (long i = 0; i < angles.Length; i++)
+                {
+                    cos[i] = MathF.Cos(angles[i]);
+                    sin[i] = MathF.Sin(angles[i]);
+                }
+                var cosT = new Tensor(Allocator, DType.Float32, tokens, dims);
+                cosT.SetElementsAsFloat(cos);
+                var sinT = new Tensor(Allocator, DType.Float32, tokens, dims);
+                sinT.SetElementsAsFloat(sin);
+                return (cosT, sinT);
+            });
+            Tensor rows = Ops.NewContiguous(x);
+            if (CudaFusedOps.TryNeoxRopeFlat(rows, tables.Cos, tables.Sin, heads, tokens, d, dims)) return rows;
+            rows.Dispose();
+            return base.RopeVision(x, pos, n, run, positionsNode);
+        }
+
+        /// <summary>
+        /// Every row over every row of the same tensors with no mask (a vision tower's block): the direct engine's vision
+        /// attention (CudaFusedOps.TryVisionAttention: tensor cores where it has them for the head width, else its F32 kernel,
+        /// K and V streamed through shared memory), which the per-op Qwen-VL tower ran. The generic attention materialized every
+        /// head's scores in pieces: a Qwen3.5-0.8B tower's 4096-patch encode took 226 ms on an A40 where the per-op tower took 41.
+        /// The rows of q, k and v are the [tokens, heads, d] rows of one tensor each (the head-major views the attention reads);
+        /// false for any other layout, grouped heads or a head width without a kernel.
+        /// </summary>
+        private bool TryVisionSelfAttention(Tensor q, Tensor k, Tensor v, float scale, out Tensor result, bool float32 = false)
+        {
+            result = null;
+            if (q.DimensionCount != 3 || k.DimensionCount != 3 || v.DimensionCount != 3) return false;
+            long heads = q.Sizes[0], n = q.Sizes[1], d = q.Sizes[2];
+            if (n < 2 || k.Sizes[0] != heads || k.Sizes[1] != n || k.Sizes[2] != d || v.Sizes[0] != heads || v.Sizes[1] != n
+                || v.Sizes[2] != d || q.ElementType != DType.Float32 || k.ElementType != DType.Float32 || v.ElementType != DType.Float32
+                || n * heads * d > int.MaxValue || !CudaFusedOps.HasVisionAttention(Allocator, (int)d, float32))
+                return false;
+            static bool TokenMajor(Tensor t, long heads, long d) => t.Strides[0] == d && t.Strides[1] == heads * d && t.Strides[2] == 1;
+            if (!TokenMajor(q, heads, d) || !TokenMajor(k, heads, d) || !TokenMajor(v, heads, d)) return false;
+            using Tensor qt = q.Transpose(0, 1), kt = k.Transpose(0, 1), vt = v.Transpose(0, 1);
+            using Tensor qr = qt.View(n, heads * d), kr = kt.View(n, heads * d), vr = vt.View(n, heads * d);
+            var output = new Tensor(Allocator, DType.Float32, n, heads, d);
+            using Tensor rows = output.View(n, heads * d);
+            if (!CudaFusedOps.TryVisionAttention(rows, qr, kr, vr, (int)heads, (int)n, (int)d, scale, float32))
+            {
+                output.Dispose();
+                return false;
+            }
+            result = output;
+            return true;
+        }
+
         /// <summary>
         /// Attention over cache windows with the per-op path's kernels: a decode row runs the GQA decode kernel
         /// on the head-first cache in place (F32 or F16); a prompt chunk expands the window's KV heads, runs the
@@ -510,6 +610,18 @@ namespace TensorSharp.Cuda
         {
             // Writes held for several sequences' attention region are made before any attention reads a cache.
             FlushHeldWrites();
+            // The vision kernel's F16 operands only where the program asked for tensor-core attention (the Qwen-VL tower): other
+            // unmasked self-attention (other towers, audio encoders) keeps the arithmetic it was validated with.
+            if (AttentionPrecisionRequested == GraphAttentionPrecision.TensorCores && kWindow == null && vWindow == null
+                && mask.Pattern == MaskPattern.None && !mask.HasTensor && TryVisionSelfAttention(q, k, v, scale, out Tensor vision))
+                return vision;
+            // Where the program asked for an attention all in F32 (GraphAttentionPrecision.ExactF32: the Gemma 4 tower), the vision
+            // kernel's F32 form (K and V streamed through shared memory): the generic attention materialized every head's scores
+            // and their softmax, 40 of a 112 ms EmbeddingGemma 2 encode (2,304 patches, A40).
+            if (AttentionPrecisionRequested == GraphAttentionPrecision.ExactF32 && kWindow == null && vWindow == null
+                && mask.Pattern == MaskPattern.None && !mask.HasTensor
+                && TryVisionSelfAttention(q, k, v, scale, out Tensor exactVision, float32: true))
+                return exactVision;
             // Rows over K and V that are tensors, not cache windows (a block drafter's ring), with a mask tensor: its values, whatever
             // pattern an eager run reads in them (a recorded run cannot read them; the eager run had then taken the generic path,
             // 54 ms a layer of Qwen3.8-27B's drafter on an A40, the first two blocks of every request). A draft step's run on the
@@ -2225,6 +2337,20 @@ namespace TensorSharp.Cuda
                 return;
             }
             base.DenseProduct(result, rows, weight);
+        }
+
+        /// <summary>An F32 weight's product the program allows half operands (GraphProductPrecision.F16Operands) on cuBLAS's
+        /// 32F_FAST_16F: the operands rounded to half inside the GEMM, accumulated in F32, as the per-op vision towers ran theirs
+        /// (CudaHalfOperandGemm). F16 weights would need the activations converted first: a pass over every product's input,
+        /// 5.5 of a Qwen3.5-0.8B tower's 95 ms on an 8,112-patch image (A40).</summary>
+        protected override void DenseProduct(Tensor result, Tensor rows, Tensor weight, bool halfOperands)
+        {
+            if (halfOperands && rows.Sizes[0] > SmallProductMaxRows && AllF32OnDevice(result, rows, weight))
+            {
+                using Tensor wt = weight.Transpose();
+                if (CudaHalfOperandGemm.TryAddmm(result, 0, result, 1f, rows, wt)) return;
+            }
+            DenseProduct(result, rows, weight);
         }
 
         protected override bool TryBinaryBroadcast(GraphOp kind, Tensor result, Tensor a, Tensor b, long[] na, long[] nb)
@@ -6052,11 +6178,14 @@ namespace TensorSharp.Cuda
         private Tensor FloatDitProduct(IGraphWeight weight, Tensor x)
         {
             var cuda = (CudaAllocator)Allocator;
-            if (weight.Ne2 > 1 || weight.Data == IntPtr.Zero || weight.CacheKey != weight.Data || CudaGraphCapture.IsCapturing(cuda)
+            if (weight.Ne2 > 1 || weight.Data == IntPtr.Zero || weight.CacheKey == IntPtr.Zero || CudaGraphCapture.IsCapturing(cuda)
                 || x.Storage is not CudaStorage || x.ElementType != DType.Float32 || !x.IsContiguous() || x.DimensionCount != 2)
                 return null;
             var result = new Tensor(Allocator, DType.Float32, x.Sizes[0], weight.Ne1);
-            if (CudaMiniMaxH3Ops.TryLinear(result, x, weight.Data, weight.Format, weight.Ne0, weight.Ne1, weight.Bytes)) return result;
+            // The device copy under the weight's own key (a NetworkWeights block weight's differs from its bytes' address: the
+            // Qwen-VL tower's MiniMax-H3 weights), which releasing the weight frees.
+            if (CudaMiniMaxH3Ops.TryLinear(result, x, weight.Data, weight.Format, weight.Ne0, weight.Ne1, weight.Bytes, weight.CacheKey))
+                return result;
             result.Dispose();
             return null;
         }

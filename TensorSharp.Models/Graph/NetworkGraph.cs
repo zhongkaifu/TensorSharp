@@ -92,11 +92,29 @@ namespace TensorSharp.Models.Graph
         public bool AttentionHalfKv { get; set; }
 
         /// <summary>
+        /// <see cref="NetworkBuilder.LayerNorm"/> emits its ops as a <see cref="GraphFusion.RowNorm"/> region, which the tensor
+        /// executors serve with their backend's layer-norm kernel (the weight and bias in the same pass) where they otherwise
+        /// run a mean, a subtraction, an RMS norm, a multiply and an add. GGML runs the ops either way. Default off; set it before
+        /// the first run (it is part of the programs' signatures).
+        /// </summary>
+        public bool RowNormRegions { get; set; }
+
+        /// <summary>The accumulation precision <see cref="NetworkBuilder.Attention"/> asks of its flash attention
+        /// (<see cref="GraphAttentionPrecision"/>; GGML reads it, the tensor executors compute their own way). Default
+        /// <see cref="GraphAttentionPrecision.F32Accumulation"/>.</summary>
+        public long AttentionPrecision { get; set; } = GraphAttentionPrecision.F32Accumulation;
+
+        /// <summary>
         /// <see cref="NetworkBuilder.Attention"/> as two products around a masked softmax (q k^T, softmax, then the values), all
         /// in F32, where it is otherwise one flash-attention op: llama.cpp's mtmd graphs with flash attention off (its LFM3
         /// speech projector), for a network whose attention is a few rows over a few dozen keys. Default off.
         /// </summary>
         public bool AttentionByProducts { get; set; }
+
+        /// <summary>The source precision of <see cref="AttentionByProducts"/>' two products (<see cref="GraphProductPrecision"/>;
+        /// 0: the backend's own). <see cref="GraphProductPrecision.F32Operands"/> keeps their operands F32 with F32 sums
+        /// (ggml_cuda: TensorSharp's exact F32 product, where ggml-cuda's own multiplies at TF32). Default 0.</summary>
+        public long AttentionProductOperands { get; set; }
 
         /// <summary>
         /// The network's block-format products keep their activations in F32 (<see cref="GraphProgram.FloatProducts"/>): on an
@@ -120,6 +138,14 @@ namespace TensorSharp.Models.Graph
         }
 
         private bool _floatProducts;
+
+        /// <summary>
+        /// The network's products have thousands of rows (a vision tower's whole image; <see cref="GraphProgram.WideTokenProducts"/>):
+        /// an executor may take the wide-GEMM routes it keeps for that. Set it before the first run (it is part of the programs'
+        /// signatures), and only on an executor whose routes the family measured: on ggml_cuda it also selects the
+        /// diffusion transformers' product and attention routes.
+        /// </summary>
+        public bool WideTokenProducts { get; set; }
 
         /// <summary>Programs compiled (cache misses).</summary>
         public int Builds { get; private set; }

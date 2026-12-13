@@ -86,25 +86,43 @@ namespace TensorSharp.Cuda
         }
 
         /// <summary>The ring offset of <paramref name="n"/> free bytes (n at most a quarter of the ring): at the head, or at the
-        /// ring's start when they do not fit before its end; the oldest slots they overlap are waited for and released.</summary>
+        /// ring's start when they do not fit before its end. Every pending slot they overlap is waited for: the newest such
+        /// slot's event, which completes after the older slots' copies (one stream), then every slot up to it is released.</summary>
         private long Reserve(long n)
         {
             if (_head + n > RingBytes) _head = 0;
             long start = _head, end = start + n;
-            while (_pending.Count > 0)
+            int through = PendingThrough(_pending, start, end);
+            if (through > 0)
             {
-                (long s, long b, IntPtr ev) = _pending.Peek();
-                if (s + b <= start || s >= end)
-                {
-                    // The oldest slot lies outside the new one: so do the newer ones (they follow it in the ring up to the head).
-                    break;
-                }
-                CudaDriverApi.cuEventSynchronize(ev).ThrowOnError();
-                _pending.Dequeue();
-                _events.Push(ev);
+                IntPtr last = IntPtr.Zero;
+                int i = 0;
+                foreach ((_, _, IntPtr ev) in _pending)
+                    if (++i == through) { last = ev; break; }
+                CudaDriverApi.cuEventSynchronize(last).ThrowOnError();
+                for (i = 0; i < through; i++) _events.Push(_pending.Dequeue().Event);
             }
             _head = end;
             return start;
+        }
+
+        /// <summary>
+        /// How many of the oldest pending slots a new slot [<paramref name="start"/>, <paramref name="end"/>) must wait for: up
+        /// to and including the newest one it overlaps (0: none). Not only the oldest: a slot that wraps to the ring's start
+        /// while the tail of the lap before still waits (the device far behind the host) lies past that tail, over the newer
+        /// slots of the current lap. Checking the oldest alone had such a slot overwrite bytes whose copy had not run: a
+        /// Qwen3-VL tower's first 8,112-patch encode on direct CUDA, its F32 weights uploading behind long kernels, read
+        /// corrupt weights from block 9 on.
+        /// </summary>
+        internal static int PendingThrough(IEnumerable<(long Start, long Bytes, IntPtr Event)> pending, long start, long end)
+        {
+            int through = 0, i = 0;
+            foreach ((long s, long b, _) in pending)
+            {
+                i++;
+                if (s < end && s + b > start) through = i;
+            }
+            return through;
         }
 
         private static IntPtr NewEvent()

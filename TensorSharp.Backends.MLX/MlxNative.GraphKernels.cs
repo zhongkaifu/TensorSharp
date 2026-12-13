@@ -163,6 +163,27 @@ for (int i = 0; i < n_per_t; ++i) o_state[n_per_t * dk_idx + i] = state[i];
             });
         }
 
+        private static MlxFastMetalKernel visionRotaryKernel;
+
+        /// <summary>A vision tower's 2-D rotary in one pass (TensorGraphExecutor.ApplyVisionRotary): x [tokens, heads, d] F32,
+        /// cos and sin [tokens, d] (sin's first half negated); y = x * cos + (x_hi | x_lo) * sin.</summary>
+        internal static MlxArray VisionRotary(MlxArray x, MlxArray cos, MlxArray sin, int tokens, int heads, int d)
+        {
+            MlxFastMetalKernel kernel = GraphKernel(ref visionRotaryKernel, "tensorsharp_graph_vision_rotary", new[] { "x", "cs", "sn" },
+                new[] { "y" }, """
+                const uint i = thread_position_in_grid.x;
+                if (i < Count) {
+                    const uint c = i % D, token = i / (Heads * D);
+                    const uint partner = c < D / 2 ? i + D / 2 : i - D / 2;
+                    const uint table = token * D + c;
+                    y[i] = x[i] * cs[table] + x[partner] * sn[table];
+                }
+                """);
+            int count = checked(tokens * heads * d);
+            return RunGraphKernel(kernel, new[] { x, cos, sin }, new[] { (new[] { tokens, heads, d }, "vision rotary") },
+                new[] { ("Count", count), ("Heads", heads), ("D", d) }, count, 1, 256, "running the vision rotary")[0];
+        }
+
         /// <summary>GraphFusion.DeltaNetPrep (shapes above); returns conv_in, q, k, v, g, beta.</summary>
         internal static MlxArray[] DeltaNetPrep(MlxArray window, MlxArray qkv, MlxArray convW, MlxArray alpha, MlxArray beta,
             MlxArray dt, MlxArray a, int rows, int channels, int convRows, int width, int d, int kHeads, int vHeads, float eps)

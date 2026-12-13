@@ -261,7 +261,7 @@ switch (args[0])
         GgmlContext context = ggml ? new GgmlContext(new[] { 0 }, GgmlBackendType.Cpu) : null;
         IAllocator allocator = ggml ? new GgmlAllocator(context, 0) : new CpuAllocator(BlasEnum.DotNet);
         var load = Stopwatch.StartNew();
-        using var encoder = new Qwen35VisionEncoder(args[1], allocator, qwenImage21: true);
+        using var encoder = new QwenVLVisionTower(args[1], allocator, ggml ? BackendType.GgmlCpu : BackendType.Cpu, qwenImage21: true);
         double loadSeconds = load.Elapsed.TotalSeconds;
         var seconds = new List<double>();
         float[][] outputs = null;

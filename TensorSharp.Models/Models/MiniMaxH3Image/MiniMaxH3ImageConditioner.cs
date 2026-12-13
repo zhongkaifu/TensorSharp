@@ -30,11 +30,11 @@ namespace TensorSharp.Models.MiniMaxH3Image
     /// The MiniMax-H3 text encoder as an <see cref="IConditioner"/>. Making one maps the encoder GGUF, reads its tokenizer
     /// files and its small tensors on the host; its first encode makes the trunk resident. <see cref="ReleaseDevice"/>
     /// hands the trunk's device copies back and keeps the mapping, so the next encode uploads from memory.
-    /// <para>On direct CUDA (<see cref="BackendType.Cuda"/>) the trunk and the vision tower are MiniMax-H3's direct
-    /// implementations on the device's allocator (MiniMaxH3DirectTextEncoder and MiniMaxH3DirectVisionEncoder, the ones
-    /// MiniMax-H3 video's conditioner runs there): the encoder opens at the first encode and <see cref="ReleaseDevice"/>
-    /// disposes it (its weights' device copies live in the direct linears, which the GGML residency calls do not reach), as
-    /// the video conditioner releases its encoder; the next encode opens it again.</para>
+    /// <para>On direct CUDA (<see cref="BackendType.Cuda"/>) the trunk is MiniMax-H3's direct implementation
+    /// (MiniMaxH3DirectTextEncoder, the one MiniMax-H3 video's conditioner runs there) and the vision tower the Qwen-VL graph
+    /// tower on the CUDA executor, both on the device's allocator: the encoder opens at the first encode and
+    /// <see cref="ReleaseDevice"/> disposes it (the trunk's device copies live in the direct linears, which the GGML residency
+    /// calls do not reach), as the video conditioner releases its encoder; the next encode opens it again.</para>
     /// </summary>
     public sealed class MiniMaxH3ImageConditioner : IConditioner
     {

@@ -300,8 +300,8 @@ the server or CLI at startup in the same way:
   selected, and about 1.4 s on `ggml_cpu`); the F32 GEMM was removed.
 - `TS_QWEN21_TE_PRESCALE`: the text encoder's fused trunk multiplies without pre-scaling its
   activations; the older scaling was removed.
-- `TS_QWEN21_VISION_FUSED`: the vision encoder in Qwen-Image mode takes its fused path on
-  `ggml_cuda` and the per-block (host-erf) path on every other backend.
+- `TS_QWEN21_VISION_FUSED`: the vision encoder in Qwen-Image mode is the Qwen-VL vision tower's
+  graph program on every backend (see [Qwen 3.5, § 4.5](models/qwen35.md#45-vision-encoder-qwenvlvisiontower)).
 - `TS_QWEN21_VAE_TRACE`, `TS_QWEN_VAE_PROFILE`, `TS_QWEN_VAE_POOL_TRACE`,
   `TS_QWEN_TE_TRACE_DIR`, `TS_QWEN_TE_TRACE_LAYER`, `TS_QWEN_TE_PROFILE`: no replacement;
   the run's `[diffusion]` line still reports each phase's seconds.
@@ -401,11 +401,9 @@ writes every request's ring catch-up in one, wherever the drafter runs as graph 
 | `TS_SCHED_PREFILL_FCFS` | Continuous batching scheduler | `1` gives a step with no decode in flight to prompts oldest first instead of an even share per prompt | OFF | not registered | no |
 | `TS_SCHED_MIXED_PREFILL_TOKENS` / `TS_SCHED_MIXED_PREFILL_FCFS` | Continuous batching scheduler | Prompt tokens a step that also decodes may carry across all its prefilling sequences (`0`: only the per-sequence chunk bound); FCFS keeps that budget on the oldest prompt. | none / OFF | not registered | no |
 | `TS_SCHED_MIXED_STEP` | removed | Was `0` = keep a step's prompt chunk out of its batched speculative verify (`IMixedStepPrefillTarget`, which no model has implemented since the Qwen 3.5 / 3.8 direct-CUDA engine was removed). Setting it now stops the host with advice; `TS_SCHED_MIXED_PREFILL_TOKENS` still bounds a mixed step's prompt tokens | — | not registered | no |
-| `TS_QWEN_VISION_MERGED` | Qwen 3.5 / 3.8 vision encoder | `0` runs the post-LN spatial merger as separate ops after the fused encoder graph instead of inside it (bit-identical either way) | ON | not registered | no |
-| `TS_QWEN_VISION_F16` | Qwen 3.5 / 3.8 vision encoder (CUDA) | `1` gives the merged encoder F16 linear weights (F32 accumulation): half the resident weight memory, relative L2 ~0.002-0.003 vs F32, no measured speedup | OFF | not registered | no |
-| `TS_QWEN_VISION_DUMP` | Qwen 3.5 / 3.8 vision encoder | Directory to write each image's projected embeddings (int32 count + float32 values) for `eng/validation/compare-vision-embeddings.py` | unset | not registered | no |
-| `TS_QWEN_VISION_ATTN` | Qwen 3.5 / 3.8 vision encoder (CUDA sm_80+) | Vision attention kernel: `mma` (tensor cores, F16 operands with F32 scores/softmax/output; the decomposed path's accuracy against exact F32 at about half the encoder time), `ggml` (decomposed TF32 matmul + softmax), `f32` (exact F32 kernel, slower) | `mma` | not registered | no |
-| `TS_QWEN_VISION_F32` | Qwen 3.5 / 3.8 vision encoder (CUDA) | `1` selects the exact F32 attention kernel (same as `TS_QWEN_VISION_ATTN=f32`) | OFF | not registered | no |
+| `TS_QWEN_VISION_DUMP` | Qwen-VL vision tower (Qwen 3.5 / 3.8, Qwen3-VL, MiniMax-H3) | Directory to write each image's (each video pair's) projected rows (int32 count + float32 values) for `eng/validation/compare-vision-embeddings.py` | unset | not registered | no |
+| `TS_QWEN_VISION_WARMUP` | Qwen-VL vision tower | `0` skips the blank-frame encode at projector load on a GPU backend (about 0.4 s; the first image or clip then pays the tower's one-time device setup) | ON | not registered | no |
+| `TS_QWEN_VISION_BATCH_PATCHES` | Qwen-VL vision tower (video) | Patches of a clip's frame pairs stacked per program (`0`: one pair a program) | `8192` | not registered | no |
 | `TS_SPEC_ADAPTIVE` | Speculative decoding (all drafters) | `0` disables the cost governor, so drafting is never measured against a plain baseline and never parked. For A/B measurement: a governor round's baseline steps are plain decodes and they are not free | ON | not registered | no |
 | `TS_SPEC_TURNS` | Speculative decoding with concurrent decoders on a trunk without a batched verify | `0` never takes speculative turns, `1` takes them wherever the trunk can. A turn: one sequence takes solo speculative steps on its own holder (up to 64) while the others wait, then the one served longest ago takes it, instead of every sequence decoding one token per batched step. Unset: where the trunk prefers it (`ISpeculativeTarget.SpecTurnsPreferred`; no model prefers it now - Qwen 3.8 Flash Next on `ggml_metal` did until its arena batched the attention halves over the slots: M5 Pro, ISTA `Q2_0`, parallel_2 38.4 tok/s batched against 37.0-37.9 in turns, parallel_4 44.7-44.9 against 38.1-39.7) | off (model preference) | not registered | no |
 | `TS_GGML_LOG_DEBUG` | GGML backends | `1` passes ggml's DEBUG log channel through instead of dropping it. Carries the CUDA backend's "CUDA graph warmup complete"/"reset" lines, which are the only way to see whether a graph is actually being CUDA-graph-captured | OFF | not registered | no |

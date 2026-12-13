@@ -135,6 +135,55 @@ CUDA results are committed. See the [Bonsai2 card](models/bonsai2.md).
 
 The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse Spark, loading split GGUFs from any shard, native skill discovery and the latest MiniMax-H3 work are newer than `v2026.10.11`, as described above. Knowledge collections and active-turn steering are included in that tag; the entries below retain compatibility and measured-performance history from earlier work.
 
+- **The Gemma 4 vision tower is a graph program on every executor.** `Gemma4VisionTower` replaces
+  `Gemma4VisionEncoder` for Gemma 4 (the SigLIP `gemma4v` towers and the 12B's unified `gemma4uv` embedder), DiffusionGemma
+  and EmbeddingGemma 2. It runs on GGML (cpu, metal, cuda, vulkan), MLX, direct CUDA (on the device, where the per-op tower
+  ran on the CPU) and the managed CPU executor, each backend's arithmetic chosen against independent references
+  ([Gemma 4, § 4.9](models/gemma4.md#49-vision-pipeline-images-and-video-frames)). A 2,304-patch Gemma 4 E4B image encodes in
+  119 ms instead of 209 (`ggml_cuda`, A40) and 102 instead of 546 (`mlx`, M5 Pro), the 26B tower in 271 ms instead of 547
+  (`ggml_cuda`) and the 12B's in 8.7 ms instead of 400, each closer to its reference. EmbeddingGemma 2's image rows are
+  within 5e-6 of their reference on every backend (the per-op tower: 2.5e-4 on `ggml_cuda`, 1.9e-4 on MLX) at its speed or
+  faster. Server answers at temperature 0 were unchanged on Gemma 4 E4B and 12B on both CUDA backends, Metal and MLX. The
+  tensor executors gained the arithmetic it asks for: MLX's F32-operand products and attention without M5's TF32 rounding
+  (`GraphProductPrecision.F32Operands`, `GraphAttentionPrecision.ExactF32`) and its nearest-TF32 products
+  (`GraphProductPrecision.NearestTf32Operands`), direct CUDA's F32 vision attention for `ExactF32`, a one-pass vision rotary
+  on MLX, and `ggml_cpu`'s exact GELU (the `Gelu` op's `Exact` slot). The per-op tower's native exports
+  (`TSGgml_FusedGemma4VisionBlockF32`, its Metal and CUDA precise forms, `TSGgml_Gemma4VisionStackF32PreciseCuda`) and the
+  direct-CUDA kernels `ts_gemma4_vision_rope2d_f32` and `ts_gemma4_vision_pad_f32` are removed. `TS_GEMMA4_VISION_DEVICE`,
+  `TS_GEMMA4_VISION_CUDA_DEVICE`, `TS_GEMMA4_VISION_METAL_PRECISE`, `TS_GEMMA4_VISION_METAL_MPS_MM`,
+  `TS_GEMMA4_VISION_SPATIAL_DEVICE`, `TS_GEMMA4_VISION_CPU_Q16`, `TS_VISION_STAGE`, `TS_VISION_TRACE` and `TS_VISION_PROF`
+  now stop the server or CLI at startup.
+- **MiniMax-H3's vision tower is the Qwen-VL graph tower.** `QwenVLVisionTower.FromMiniMaxH3` loads the Qwen3-VL-32B tower
+  from H3's text-encoder GGUF (its Hugging Face names, the Conv3d patch kernel split into its temporal slices, the BF16 weights
+  left in the file's mapping), so Ref2VA references, keyframes and MiniMax-H3-Image edits encode as one graph program on every
+  executor ([MiniMax-H3, Vision tower](models/minimax-h3.md#vision-tower)). Against transformers' F32 tower, a 4,096-patch image
+  encodes in 271 ms instead of 346 on `ggml_cuda` (A40) at 2.7e-3 instead of 2.0e-2, in 401 ms instead of 522 on `cuda` at the
+  per-op tower's 1.2e-3, in 766 ms instead of 887 on `ggml_metal` and 659 instead of 709 on `mlx` (M5 Pro), and in 10 s instead
+  of 62 on `ggml_cpu` at 1.8e-3 instead of 2.1e-2. End to end, H3-Image edits and Ref2VA clips take the per-op tower's time
+  within run-to-run spread on `ggml_cuda`, `cuda` and `ggml_metal`; a two-picture edit's vision phase on `ggml_cuda` is 0.3 s
+  longer (the first encode's upload), and the Mac process's peak footprint is 0.4-0.7 GB higher with unchanged wired memory.
+  The tensor executors gained what it needs: MLX waits at a program's boundaries when asked (`GraphProgramBuilder.Boundary`
+  with `wait`), direct CUDA's F32 products over a weight whose cache key is not its address
+  (`CudaMiniMaxH3Ops.TryLinear`'s `cacheKey`), and `NetworkWeights.MapFileBlocks`. Releasing a weight set on direct CUDA no
+  longer makes an executor a tensor (2.3 s for this tower's 238 norms and biases). The per-op tower is removed
+  (`MiniMaxH3DirectVisionEncoder`, `TSGgml_MiniMaxH3VisionEncode` and its interop); `TS_H3_DUMP_VIS` now stops the server or
+  CLI at startup (`TS_QWEN_VISION_DUMP` dumps the tower's rows). Not covered: `ggml_vulkan`, MLX end to end, the
+  stable-diffusion.cpp oracle test (fixtures absent).
+- **The Qwen-family vision tower is a graph program on every executor.** `QwenVLVisionTower` replaces
+  `Qwen35VisionEncoder` for Qwen 3.5 / 3.6 / 3.8 (Flash Next included), Qwen3-VL (its DeepStack taps) and the
+  Qwen-Image-2.1 conditioner. It runs on GGML (cpu, metal, cuda, vulkan), MLX, direct CUDA and the managed CPU executor,
+  with each backend's precision measured against the managed F32 tower ([Qwen 3.5, § 4.5](models/qwen35.md#45-vision-encoder-qwenvlvisiontower)).
+  A 4,096-patch image encodes in 123 ms instead of 226 (Qwen3.5-0.8B, `ggml_metal`, M5 Pro), 667 ms instead of 1,286
+  (Qwen3.5-9B, `mlx`), 36 ms instead of 142 (0.8B, `ggml_cuda`, A40) and 179 ms instead of 395 (Qwen3-VL-8B, `cuda`), and at
+  parity elsewhere, with the legacy tower's distance from F32. Server answers at temperature 0 were unchanged on the
+  0.8B, 9B, Qwen3-VL-8B and 35B-A3B models (images and video) on both CUDA backends and on Metal and MLX, with a lower
+  time to first token. A BF16 projector is held as F16 on `ggml_cuda` and MLX. Direct CUDA's page-locked upload ring
+  could overwrite bytes still in flight when a slot wrapped past an older lap's pending tail; it now waits for every
+  slot it overlaps. The fused per-block vision exports (`TSGgml_FusedVisionAttentionF32`, `TSGgml_FusedVisionMLPF32`,
+  `TSGgml_Qwen35VisionEncoderMerged(Batch)F32`, `TSGgml_Qwen35VisionEncoderF32`) are removed; MiniMax M3's tower keeps
+  its one-graph encoder (`TSGgml_Qwen21VisionEncoderF32`). `TS_QWEN_VISION_MERGED`, `TS_QWEN_VISION_ROPE`,
+  `TS_QWEN_VISION_F16`, `TS_QWEN_VISION_ATTN`, `TS_QWEN_VISION_F32` and `TS_QWEN35_VENC_TRACE` now stop the server or CLI
+  at startup.
 - **GPT OSS runs on the shared decoder runtime, and its legacy model is removed.** `GptOssRuntimeModel` serves `gptoss`
   and `gpt-oss` on every backend with whole-forward graphs, continuous batching (each request's own K/V, with a 768-cell
   ring for each sliding-window layer), the prefix cache through the runtime's holder adapter (no K/V block snapshots),

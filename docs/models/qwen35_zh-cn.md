@@ -7,7 +7,7 @@
 | 提供方 | 阿里巴巴 |
 | GGUF 架构标识 | `qwen35`、`qwen35moe`、`qwen3next` |
 | 模型类 | 共享解码运行时上的 [`Qwen35RuntimeModel`](../../TensorSharp.Models/Models/Qwen35/Runtime/Qwen35RuntimeModel.cs)，所有后端通用 |
-| 视觉编码器 | [`Qwen35VisionEncoder`](../../TensorSharp.Models/Models/Qwen35/Qwen35VisionEncoder.cs) |
+| 视觉编码器 | [`QwenVLVisionTower`](../../TensorSharp.Models/Models/Qwen35/QwenVLVisionTower.cs) |
 | 图像处理器 | [`Qwen35ImageProcessor`](../../TensorSharp.Models/Models/Qwen35/ImageProcessor.cs) |
 | 示例模型 | Qwen3.5-9B（dense hybrid）、Qwen3.5-35B-A3B / Qwen3.6-35B-A3B（MoE 系列）、Qwen3.6-27B / Qwen3.8-27B（dense）；另有 [Bonsai2 27B](bonsai2_zh-cn.md)（PRISM PQ2_0 / PTQ1_0） |
 | 模态 | 文本、图像、视频（`video_url`，采样为带时间的帧对，见 § 4.6） |
@@ -103,7 +103,7 @@ Qwen 3.5 / 3.6 系是阿里第一个「混合」Qwen 系列，也是 TensorSharp
 - **混合 attention + recurrent 堆栈。** 大多数层是 GatedDeltaNet（一种 linear-attention / SSM 风格的递归层）；少量层是 FullAttention 层，按 `full_attention_interval` 间隔均匀分布。Recurrent 层在 token 间维护形如 `[numVHeads, headVDim, headKDim]` 的隐状态；attention 层维护标准 KV cache。
 - **MoE FFN** 出现在 `qwen35moe` / `qwen3next` 变体（如 Qwen3.5-35B-A3B、Qwen3.6-35B-A3B）。256 个 routed expert，每 token 激活 8 个，外加可选的 always-on shared expert。
 - **Sigmoid-gated FullAttention。** Q 投影输出行数翻倍（`2 × numHeads × headDim`）；后半 deinterleave 后作为 sigmoid gate，在输出投影之前与 attention 输出相乘。
-- **动态分辨率视觉。** 图像走 `Qwen35VisionEncoder`，一个支持任意分辨率的 2D-RoPE ViT，通过 patch embedding + spatial merger 完成 tokenization。
+- **动态分辨率视觉。** 图像走 `QwenVLVisionTower`，一个支持任意分辨率的 2D-RoPE ViT，通过 patch embedding + spatial merger 完成 tokenization。
 
 三种 GGUF 架构标识（`qwen35`、`qwen35moe`、`qwen3next`）共用同一个 `Qwen35RuntimeModel`（§ 7）；MoE 变体在其 FFN 中加入路由专家。
 
@@ -385,27 +385,48 @@ Metal，Qwen3.5-9B-Q8_0，贪心，每轮 96 token），图片之后的每一轮
 该次运行的全部 24 条回复都与同一构建关闭提示复用（`TS_SCHED_PREFIX_CACHE=0`）时的结果相同，图片
 只编码一次，纯文本对照不变。
 
-### 4.5 视觉编码器（`Qwen35VisionEncoder`）
+### 4.5 视觉编码器（`QwenVLVisionTower`）
 
 SigLIP 风格 ViT：
 
-- conv 风格 patch embedding，实现为并行 im2col + matmul（替代了原来的五重嵌套标量循环）。
-- 2D RoPE 位置编码。
+- conv 风格 patch embedding，实现为对 im2col 行的一次乘积：图像使用两个时间卷积切片之和，视频帧对把两个切片并排作用于两帧。
+- 可学习的位置网格按图像的 patch 网格双线性重采样，并使用 2D RoPE（ggml 的视觉 rope，先行后列）。
 - LayerNorm + 多头 attention + residual + LayerNorm + GELU MLP + residual block。
-- Spatial patch merging（`SpatialMergeSize × SpatialMergeSize` 邻居合并为一个 token）。
-- 多模态 projector（RMSNorm + Linear + GELU + Linear）映射到语言模型 hidden dim。
+- Spatial patch merging（`SpatialMergeSize × SpatialMergeSize` 邻居合并为一个 token）。patch 按合并组顺序排列，所以合并只是一次 reshape。
+- projector（post-LayerNorm，然后 Linear + GELU + Linear）映射到语言模型 hidden dim。
 
-GGML 后端上整个视觉塔、post-LN 与合并器作为一张图运行（`TSGgml_Qwen35VisionEncoderMergedBatchF32`）：Q 与 K
-直接在 QKV 投影上用 ggml 的视觉 rope 旋转，偏置加法走广播，多个视频帧对可共用一张图（§ 4.6）。
-`TS_QWEN_VISION_ROPE=tables` 保留 cos/sin 表旋转（`TSGgml_Qwen35VisionEncoderMergedF32`）。逐 block 的融合 kernel
-（`FusedVisionAttention` 与 `FusedVisionMLP`）作为回退，见 § 8。
+视觉塔是统一运行时上的一个图程序（`NetworkGraph`）：GGML（cpu、metal、cuda、vulkan）、MLX、直接 CUDA 与托管 CPU
+执行器都运行同一个程序。精度按后端选择：
 
-在 CUDA 上、图运行于 TensorSharp 的张量核视觉 attention 时，视觉塔保留线性层权重的 F16 副本，每个线性层是一次 cuBLASLt
-GEMM：F16 操作数、F32 累加，偏置、tanh GELU 与残差加法都在 GEMM 的 epilogue 中完成（`tsg_linear_f16`）；上投影以 F16
-把 GELU 输出直接交给下投影。ggml 自己的 `mul_mat` 对 F16 权重的 F32 累加请求只能通过把权重扩回 F32 来满足，所以单用
-F16 权重并不更快。`TS_QWEN_VISION_F16=0` 保留 F32 线性层。一对 2,880 patch 的 Qwen3-VL 帧经过这张图需要 114 ms
-（F32 线性层为 167 ms，使用表旋转和展开的偏置行时为 231 ms），与托管 CPU 视觉塔的相对 L2 误差在 1.8e-3 以内（F32
-线性层为 1.7e-3；视觉嵌入比较的门限为 3e-3）。
+| 后端 | 权重与乘积 | Attention |
+|---|---|---|
+| `ggml_cuda` | F16 权重（BF16 投影器在加载时转换）；每个线性层是 TensorSharp 的 `tsg_linear_f16`（cuBLASLt，F16 操作数，F32 累加，偏置 / tanh GELU / 残差在 epilogue 中） | TensorSharp 的张量核视觉 attention（64 与 72 宽的头，F32 softmax 与累加） |
+| `cuda` | F32 权重，走 cuBLAS 的半精度操作数 GEMM（`32F_FAST_16F`：操作数在 GEMM 内舍入为 half，没有单独的转换遍历），与旧视觉塔相同；LayerNorm 走执行器的 norm kernel，旋转表跨图像保留 | `TryVisionAttention`（张量核） |
+| `ggml_metal` | F16 权重（ggml-metal 把激活舍入到 F16） | F16 K/V 的 flash attention |
+| `mlx` | F16 权重（BF16 投影器在加载时转换：速度相同，更接近 F32 视觉塔） | MLX 的融合 attention |
+| `ggml_cpu` | F32 权重（F16 权重时 ggml-cpu 会把激活舍入到 F16） | flash attention |
+| `ggml_vulkan` | F32 权重 | 分数与 softmax 以乘积计算，每次一段查询 |
+| `cpu` | F32 权重，packed GEMM | TensorSharp 的 CPU attention |
+
+超过 16,384 个 patch 的图像按 block 范围最多分为四个程序运行，其间让出 GPU 锁，长编码不会阻塞解码。Qwen3-VL 的
+DeepStack 抽头（第 8、16、24 个 block）由同一个程序输出，放在主行旁边；Qwen-Image-2.1 条件编码器把它们作为单独的输出。
+
+与它取代的旧 `Qwen35VisionEncoder` 对比（1,024 × 1,024 图像，4,096 个 patch；M5 Pro 上 3 次、A40 上 5 次的中位数；
+2026-12-12，ggml `bb877c0c`）：
+
+| 视觉塔 | 后端 | 旧编码器 | 图程序 |
+|---|---|---|---|
+| Qwen3.5-0.8B | `ggml_metal`（M5 Pro） | 226 ms | 123 ms |
+| Qwen3.5-9B | `ggml_metal`（M5 Pro） | 934 ms | 732 ms |
+| Qwen3.5-9B | `mlx`（M5 Pro） | 1,286 ms | 667 ms |
+| Qwen3.5-0.8B | `ggml_cuda`（A40） | 142 ms | 36 ms |
+| Qwen3.5-9B | `ggml_cuda`（A40） | 131 ms | 123 ms |
+| Qwen3.8-27B（BF16） | `ggml_cuda`（A40） | 131 ms | 121 ms |
+| Qwen3.5-9B | `cuda`（A40） | 136 ms | 137 ms |
+| Qwen3-VL-8B | `cuda`（A40） | 395 ms | 179 ms |
+
+投影行与托管 F32 视觉塔的距离与旧编码器相当：CUDA 上相对 L2 约 3e-3，Metal 上约 5e-2，MLX 上近 1.2-4.5 倍。`TS_QWEN_VISION_DUMP=<dir>` 把每张图像的投影行（int32 个数，然后是 float32 值）写入该目录，供
+`eng/validation/compare-vision-embeddings.py` 比较。
 
 ### 4.6 视频（`video_url`）
 
@@ -420,12 +441,12 @@ Qwen 3.5 / 3.6 / 3.8-27B 的投影器带有视觉塔的第二个时间 patch 切
 - TensorSharp 会在视频前用一行文本写出采样帧的时间，Hugging Face 处理器没有这一行。
 
 部分中的 `fps` / `max_frames`（或 `VIDEO_SAMPLE_FPS` / `VIDEO_MAX_FRAMES`）决定取哪些帧；处理器自身的采样率是每秒
-2 帧。一段视频的帧对一起编码（`Qwen35VisionEncoder.EncodeVideoPairs`）：帧并行解码，在 GGML 后端上合并图每次最多
+2 帧。一段视频的帧对一起编码（`QwenVLVisionTower.EncodeVideoPairs`）：帧并行解码，视觉塔的程序每次最多
 堆叠 `TS_QWEN_VISION_BATCH_PATCHES`（8,192）个 patch 的帧对，attention 仍限于每对之内。在 OpenCvSharp 原生库
 无法加载的平台（并非每个平台都提供该库）上，通过 `ffmpeg` / `ffprobe` 可执行文件读帧
 （[`FfmpegVideoDecoder`](../../TensorSharp.Models/Media/Desktop/FfmpegVideoDecoder.cs)）。
 
-在 GGML GPU 后端上加载投影器时会编码一对小的空白帧（`WarmUp`，约 0.4 s），这样第一段视频不必承担视觉塔一次性的
+在 GPU 后端上加载投影器时会编码一对小的空白帧（`WarmUp`，约 0.4 s），这样第一段视频不必承担视觉塔一次性的
 设备初始化（在 CUDA 上与语言模型同时运行时约 10 s）。`TS_QWEN_VISION_WARMUP=0` 跳过它。语言模型从主机内存提供路由专家时（专家层被卸载或分层，例如 48 GB Mac 上的
 Qwen 3.8 Flash Next），视觉塔不做预热，并在请求的图片和视频编码完成后释放它的设备副本：这些副本常驻时会从专家读取所用的
 内存中占去 1.4 GB，长提示之后四个并发的 Flash Next 请求合计只有 49 tok/s，而不是 67。
@@ -523,7 +544,7 @@ output.weight
 - **带门控的注意力。** `attn_q` 按头输出 `[q_h | gate_h]`；逐头 Q/K RMSNorm 后接部分 NeoX 旋转（图像之后用 M-RoPE 分段），注意力输出先乘 `sigmoid(gate)` 再进 `attn_output`。
 - **Gated DeltaNet 作为递归混合层。** 输入投影（`attn_qkv`、`attn_gate`、`ssm_beta`、`ssm_alpha`）在量化类型一致时打包为一次乘积；随后是 `ssm_conv1d`、q/k L2 归一化、delta 规则（GGML 后端用 ggml 的 `ggml_gated_delta_net`，直连 CUDA、MLX 与托管 CPU 用运行时自己的内核）、带 `silu(z)` 的门控 RMSNorm 与 `ssm_out`。卷积窗口与 delta 状态按序列槽位保存（`--tp` 下按 rank 保存）。
 - **FFN。** 稠密 SwiGLU（类型一致时 gate/up 融合），或带共享专家及其 sigmoid 门的路由专家。
-- **图像。** [`Qwen35VisionEncoder`](../../TensorSharp.Models/Models/Qwen35/Qwen35VisionEncoder.cs) 编码图块，在图像区间注入行，之后文本位置遵循压缩后的 M-RoPE delta（[`Qwen35RopePositions`](../../TensorSharp.Models/Models/Qwen35/Qwen35RopePositions.cs)）。
+- **图像。** [`QwenVLVisionTower`](../../TensorSharp.Models/Models/Qwen35/QwenVLVisionTower.cs) 编码图块，在图像区间注入行，之后文本位置遵循压缩后的 M-RoPE delta（[`Qwen35RopePositions`](../../TensorSharp.Models/Models/Qwen35/Qwen35RopePositions.cs)）。
 - **检查点变体。** Bonsai2 的 PRISM 旋转在 GGML 后端运行（图构建器旋转每个被旋转乘积的输入；其他后端与 `--tp` 拒绝加载）。NVFP4 旁路缩放乘到各自投影上，路由专家上的除外（运行时拒绝）。
 
 每一步都降为一张图：GGML 后端上是整次前向的 GGML 图（decode 步以新输入重放上一步的图），直连 CUDA、MLX 与托管 CPU 上是张量执行器的程序。[`Fixtures/Qwen35Legacy`](../../InferenceWeb.Tests/Fixtures/Qwen35Legacy/README.md) 中的黄金 logits 保存了被删实现的输出，`Qwen35RuntimeTests` 让运行时在各后端的舍入范围内与之一致。
