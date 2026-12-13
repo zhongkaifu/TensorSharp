@@ -299,13 +299,18 @@ internal static class GlmDsaSyntheticModelBuilder
     /// dot product is negative, and with two heads a quarter of the pools would, leaving the
     /// selection mostly to tie order.
     /// </summary>
+    /// <param name="float32Matrices">Keep every matrix F32 (the same values; Q8_0 otherwise), for the frozen legacy goldens'
+    /// F32 fixture (<c>Glm5NextGoldens</c>), where engines that agree in arithmetic agree to float rounding. Every other
+    /// caller's bytes are unchanged.</param>
     /// <param name="indexerTopK">Cells the indexer keeps per query once it selects; the default is
     /// past any prompt the tests use (dense attention), a small value makes the pooled selection
     /// run from the first ubatch.</param>
     public static string WriteGlm5NextCudaFixture(string path, int contextLength = 512, int indexerTopK = 2048,
         string distributedQuantizationProfile = null, int distributedLayers = 4, bool distributedDenseOnly = false,
-        bool distributedKdaOnly = false, int distributedExpertFfn = 2048)
+        bool distributedKdaOnly = false, int distributedExpertFfn = 2048, bool float32Matrices = false)
     {
+        if (float32Matrices && distributedQuantizationProfile != null)
+            throw new ArgumentException("The F32 variant keeps the default geometry: no distributed quantization profile.", nameof(float32Matrices));
         if (distributedQuantizationProfile is not (null or "all" or "attention" or "experts" or "q8-control" or "iq3-iq4" or "mixed" or "mixed-checkpoint"))
             throw new ArgumentException("Unknown distributed quantization profile.", nameof(distributedQuantizationProfile));
         if (distributedLayers < 1)
@@ -415,7 +420,7 @@ internal static class GlmDsaSyntheticModelBuilder
         }
         // As the published checkpoint stores them: matrices Q8_0 (the router stays F32), 1D F32.
         foreach (var t in tensors)
-            if (t.Dims.Length >= 2 && !t.Name.EndsWith("ffn_gate_inp.weight", StringComparison.Ordinal)
+            if (!float32Matrices && t.Dims.Length >= 2 && !t.Name.EndsWith("ffn_gate_inp.weight", StringComparison.Ordinal)
                 && !t.Name.Contains("ssm_conv1d", StringComparison.Ordinal)
                 && !t.Name.EndsWith("indexer.proj.weight", StringComparison.Ordinal)
                 && !t.Name.EndsWith("indexer_compressor_ape.weight", StringComparison.Ordinal))
@@ -523,7 +528,7 @@ internal static class GlmDsaSyntheticModelBuilder
         kv.Add(new KvU32 { Key = "tokenizer.ggml.eos_token_id", V = 'Z' });
         kv.Add(new KvBool { Key = "tokenizer.ggml.add_bos_token", V = false });
         kv.Add(new KvBool { Key = "tokenizer.ggml.add_eos_token", V = false });
-        kv.Add(new KvU32 { Key = "general.file_type", V = 7u });
+        kv.Add(new KvU32 { Key = "general.file_type", V = float32Matrices ? 0u : 7u });
         kv.Add(new KvU32 { Key = "general.quantization_version", V = 2 });
 
         using var fs = new FileStream(path, FileMode.Create, FileAccess.Write);
