@@ -114,10 +114,12 @@ namespace TensorSharp.Models
             /// <summary>
             /// The default per backend:
             /// <list type="bullet">
-            /// <item>managed CPU, ggml_metal, ggml_vulkan: F32 weights and F32 keys and values, the legacy's arithmetic
-            /// (ggml_vulkan with the attention as products, as the legacy built it there). ggml_metal measured (M5 Pro, the
-            /// production widths): the file's BF16 weights no faster, F16 keys and values 1.0-1.7x faster at twice the distance
-            /// from the legacy's rows (recorded, not taken: docs/design/glm53flash-unified.md D25);</item>
+            /// <item>managed CPU, ggml_vulkan: F32 weights and F32 keys and values, the legacy's arithmetic (ggml_vulkan with the
+            /// attention as products, as the legacy built it there);</item>
+            /// <item>ggml_metal: F32 weights (the file's BF16 measured no faster) and F16 keys and values in the flash attention (the
+            /// Qwen-VL towers' choice there): 1.1x / 1.4x / 1.7x the F32 keys' speed at 1,024 / 3,072 / 6,912 patches of the
+            /// production widths (M5 Pro), 2-5% further from the legacy's rows there (summed 1 - cos 1.05e-4 against 1.00e-4 at
+            /// 1,024 patches), within every gate on the frozen synthetic cases (docs/design/glm53flash-unified.md D25);</item>
             /// <item>ggml_cpu: the file's weights (BF16 for the published mmproj): 2.0-2.8x the F32 weights' speed at the production
             /// widths and the same distance from the legacy's F32 rows (summed 1 - cos 2e-11 over the synthetic tower's rows; F32:
             /// 7e-12);</item>
@@ -144,6 +146,7 @@ namespace TensorSharp.Models
                 },
                 BackendType.GgmlVulkan => new GlmOcrPolicy { AttentionByProducts = true },
                 BackendType.GgmlCpu => new GlmOcrPolicy { F32Weights = false },
+                BackendType.GgmlMetal => new GlmOcrPolicy { HalfKv = true },
                 BackendType.Mlx => new GlmOcrPolicy { NearestTf32 = true },
                 _ => new GlmOcrPolicy(),
             };

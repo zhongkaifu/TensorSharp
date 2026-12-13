@@ -93,6 +93,7 @@ public sealed class Glm5NextVisionSpeedTests(ITestOutputHelper output) : IDispos
         {
             "default" => d,
             "halfkv" => d with { HalfKv = true },
+            "f32kv" => d with { HalfKv = false },
             "file" => d with { F32Weights = false },
             "f32" => d with { F32Weights = true },
             "file-halfkv" => d with { F32Weights = false, HalfKv = true },
@@ -122,8 +123,7 @@ public sealed class Glm5NextVisionSpeedTests(ITestOutputHelper output) : IDispos
 
     [Glm5NextVisionBenchTheory(BackendType.GgmlMetal)]
     [InlineData("default", 3)]
-    [InlineData("halfkv", 3)]
-    [InlineData("file", 3)]
+    [InlineData("f32kv", 3)]
     [InlineData("file-halfkv", 3)]
     [InlineData("f32-operands", 3)]
     public void EncodeTimeOnGgmlMetal(string policy, int sizes)

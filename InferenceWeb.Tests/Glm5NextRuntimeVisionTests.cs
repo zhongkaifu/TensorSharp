@@ -184,8 +184,7 @@ public sealed class Glm5NextRuntimeVisionTests(ITestOutputHelper output) : IDisp
 
     [Trait("Category", "Bench")]
     [GgmlTheory(BackendType.GgmlMetal)]
-    [InlineData("file")]
-    [InlineData("halfkv")]
+    [InlineData("f32kv")]
     [InlineData("file-halfkv")]
     [InlineData("f32-operands")]
     public void TowerPolicyCandidatesOnGgmlMetal(string policy) => ReportCandidate(BackendType.GgmlMetal, policy);
@@ -199,7 +198,7 @@ public sealed class Glm5NextRuntimeVisionTests(ITestOutputHelper output) : IDisp
     /// <summary>The image answers with a candidate policy's tower (printed with the gates' verdicts, never asserted).</summary>
     [Trait("Category", "Bench")]
     [GgmlTheory(BackendType.GgmlMetal)]
-    [InlineData("halfkv")]
+    [InlineData("f32kv")]
     public void AnswerPolicyCandidatesOnGgmlMetal(string policy)
     {
         foreach (string caseName in Glm5NextVisionGoldens.Cases.Where(c => !c.IsTower).Select(c => c.Name))
