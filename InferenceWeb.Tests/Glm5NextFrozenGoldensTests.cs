@@ -106,10 +106,31 @@ public sealed class Glm5NextFrozenGoldensTests(ITestOutputHelper output) : IDisp
     [MemberData(nameof(CasesOn), "ggml_metal")]
     public void LegacyOnGgmlMetalReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.GgmlMetal, Spec(caseName));
 
+    /// <summary>The native executor on ggml_cuda (the lane that pins CUDA; Bench, as the managed one). Frozen on the A40 VM
+    /// (S0-VM). Goes with the legacy.</summary>
+    [Trait("Category", "Bench")]
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [MemberData(nameof(CasesOn), "ggml_cuda")]
+    public void LegacyOnGgmlCudaReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.GgmlCuda, Spec(caseName));
+
+    /// <summary>The native executor on ggml_vulkan (the lane that pins Vulkan; Bench, as the managed one). Frozen on the A40 VM
+    /// (S0-VM). Goes with the legacy.</summary>
+    [Trait("Category", "Bench")]
+    [GgmlTheory(BackendType.GgmlVulkan)]
+    [MemberData(nameof(CasesOn), "ggml_vulkan")]
+    public void LegacyOnGgmlVulkanReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.GgmlVulkan, Spec(caseName));
+
+    /// <summary>The direct-CUDA engine (<c>GlmCudaEngine</c>, <c>--backend cuda</c>; Bench, as the managed one). Frozen on the
+    /// A40 VM (S0-VM). Goes with the legacy.</summary>
+    [Trait("Category", "Bench")]
+    [CudaTheory]
+    [MemberData(nameof(CasesOn), "cuda")]
+    public void LegacyOnDirectCudaReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.Cuda, Spec(caseName));
+
     // ---------------------------------------------------------------- the files
 
-    /// <summary>The lanes the S0 freeze covers (the Mac's). A lane frozen later (a GPU VM's) adds itself here.</summary>
-    private static readonly string[] FrozenBackends = { "cpu", "ggml_cpu", "ggml_metal" };
+    /// <summary>The lanes the S0 freeze covers: the Mac's, then the A40 VM's (S0-VM, 2026-12-13).</summary>
+    private static readonly string[] FrozenBackends = { "cpu", "ggml_cpu", "ggml_metal", "ggml_cuda", "ggml_vulkan", "cuda" };
 
     /// <summary>Every frozen lane holds every case its backend serves, each from the fixture bytes the generator writes today,
     /// with the legacy's cache rows of that backend; every output is whole rows of the 256-token vocabulary, its bytes match its
@@ -276,9 +297,10 @@ public sealed class Glm5NextFrozenGoldensTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>The backends whose legacy left micro-batch-aligned calls (1,024 rows, the native micro-batch) bit for bit one
-    /// call's at the freeze, on both fixtures (2026-12-13, M5 Pro). The managed path did not (the Q8_0 fixture's prompt call
-    /// moved by 4.2e-3; its uneven calls were bit-equal instead).</summary>
-    internal static readonly string[] AlignedBitEqualBackends = { "ggml_cpu", "ggml_metal" };
+    /// call's at the freeze, on every fixture they serve (2026-12-13: M5 Pro; A40 for ggml_cuda, ggml_vulkan and the
+    /// direct-CUDA engine, which serves the Q8_0 fixture only). The managed path did not (the Q8_0 fixture's prompt call moved
+    /// by 4.2e-3; its uneven calls were bit-equal instead).</summary>
+    internal static readonly string[] AlignedBitEqualBackends = { "ggml_cpu", "ggml_metal", "ggml_cuda", "ggml_vulkan", "cuda" };
 
     private static double Median(double[] values)
     {
@@ -354,7 +376,12 @@ public sealed class Glm5NextGoldenWriterTests(ITestOutputHelper output)
                     ["lane"] = lane,
                     ["about"] = "The legacy GLM-5.3-Flash (glm5next) model's outputs on the synthetic fixtures, frozen on this lane in stage S0 of " +
                         "the unified-runtime migration (InferenceWeb.Tests/Glm5NextGoldens.cs reads them; docs/design/glm53flash-unified.md).",
-                    ["producer"] = "GlmDsaModel (legacy): " + (backend == BackendType.Cpu ? "the managed per-op path" : "the native executor ggml_ops_glm_dsa.cpp"),
+                    ["producer"] = "GlmDsaModel (legacy): " + backend switch
+                    {
+                        BackendType.Cpu => "the managed per-op path",
+                        BackendType.Cuda => "the direct-CUDA engine GlmCudaEngine",
+                        _ => "the native executor ggml_ops_glm_dsa.cpp",
+                    },
                     ["provenance"] = Environment.GetEnvironmentVariable("TS_TEST_FREEZE_PROVENANCE") ?? "",
                     ["frozenUtc"] = DateTime.UtcNow.ToString("O"),
                     ["cases"] = SortedCases(cases),

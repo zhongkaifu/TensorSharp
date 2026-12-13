@@ -30,8 +30,14 @@ backends) before any stage changed shared code, so the runtime family can be hel
   `ggml_metal` (MTL0, native hyper-connection ops, flash attention and the fused indexer on; F16 cache rows), each from a
   process pinned to its GGML backend, with every `TS_GLM_*`, `MAX_CONTEXT`, `TS_PREFILL_CHUNK` and `TS_CPU_MOE_THREADS` unset
   (the loader picked n_ctx 2,048, n_ubatch 1,024). Every case ran twice in the writer's process and again in a second process
-  (`Legacy*ReproducesItsFrozenOutputs`, Bench): byte for byte on every lane. The VM adds `ggml_cuda`, `ggml_vulkan` and `cuda`
-  with the same script.
+  (`Legacy*ReproducesItsFrozenOutputs`, Bench): byte for byte on every lane.
+* **VM lanes** frozen on 2026-12-13 on the campaign's 4x A40 (46,068 MiB each, driver 595.112.07, CUDA 13.2, Linux 6.8), ggml
+  bb877c0c unchanged, from `wip/glm53-s0vm` 742de61e (the legacy GLM code is main 94e7ffdc's), with the same defaults (n_ctx
+  2,048, n_ubatch 1,024): `ggml_cuda` (device 0 of four visible; F16 cache rows), `ggml_vulkan` (NVIDIA's Vulkan ICD, device 0
+  of four; F16 cache rows) and `cuda` (the direct-CUDA engine `GlmCudaEngine`; F16 cache rows; **the Q8_0 fixture only**: its
+  expert kernels decode no F32 and it refuses `g5n-f32` by name, so the runtime's CUDA lane has no legacy reference on the F32
+  fixture). Every case ran twice in each writer process; each lane came from two writer processes with byte-identical cases, and
+  the second-process self-checks reproduced every output byte for byte (12/12, 12/12, 6/6).
 
 Spreads measured at the freeze (relative L2 of the logits, worst output; `TheChunkingSpreadsOfEachLane`,
 `TheFrozenLanesSpread`):
@@ -41,6 +47,9 @@ Spreads measured at the freeze (relative L2 of the logits, worst output; `TheChu
 | `cpu` | 0 (bit-equal) / 1.6e-7 | Q8_0 4.2e-3 (8 of 9 outputs bit-equal); F32 1.9e-7 |
 | `ggml_cpu` | 7.4e-3 / 0 (bit-equal) | bit-equal (both fixtures) |
 | `ggml_metal` | 8.8e-5 / 8.9e-5 | bit-equal (both fixtures) |
+| `ggml_cuda` | 3.8e-2 / 5.5e-4 | bit-equal (both fixtures) |
+| `ggml_vulkan` | 4.7e-4 / 1.5e-4 | bit-equal (both fixtures) |
+| `cuda` (direct) | 4.0e-2 / - (no F32 lane) | bit-equal (Q8_0) |
 
 Cross-lane (recorded, never gated): in the dense regime (`decode`) Q8_0 medians 7.9e-3 to 8.7e-3, F32 `cpu`~`ggml_cpu` 4.9e-5
 (worst 5.8e-5) and Metal~CPU lanes 1.3-1.6e-4 (worst 3.2e-4). Past the sparse budget the native lanes stay close (F32
@@ -50,6 +59,12 @@ from the native lanes' at step 28 (cell 76; the selection starts at cell 68) and
 verify. The legacy managed path runs glm-dsa's per-cell indexer (no pooling, no compressor gate or position embedding) and no
 SwiGLU clamp (design §2.1, D1). The native lanes' greedy tokens agree with each other on both fixtures; the Q8_0 and F32
 fixtures part at step 29 on the native lanes.
+
+VM lanes against the rest (recorded, never gated): dense-regime Q8_0 medians 6.4e-3 to 9.0e-3 between any two lanes except
+`ggml_metal`~`ggml_vulkan` (2.5e-4); F32 `ggml_cuda` sits 5.3e-4 (median; worst 7.4e-4) from the CPU lanes and `ggml_vulkan`
+1.3e-4 (worst 1.6e-4). The four native GGML lanes' F32 greedy tokens are equal (40 of 40). On Q8_0 `ggml_cuda` parts from the
+other native lanes at greedy step 36 and the direct-CUDA engine at step 4, at a near-tie (top-2 logits 0.52119 / 0.51998 there,
+0.5204 / 0.51875 on `ggml_cuda`). The speculative script accepts 0, 1, 2, 3, 0, 1 drafts on every native lane and on `cuda`.
 
 The writer (`Glm5NextGoldenWriterTests`, Bench, `TS_TEST_FREEZE_GLM5NEXT_GOLDENS`) and `eng/validation/freeze-glm5next-goldens.sh`
 go with the legacy code in the deletion stage; these files are then the record and cannot be regenerated.
