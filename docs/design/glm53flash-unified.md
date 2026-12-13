@@ -1,10 +1,11 @@
 # GLM-5.3 Flash on the unified runtime and tensor executors
 
-Status: **stages S0 (Mac part), S1 and S2 done on `feature/glm53flash-unified`**, cut from `main` 94e7ffdc (after #487):
-the legacy frozen on the Mac's synthetic lanes (S0), the shared runtime pieces (S1), and `Glm5NextRuntimeModel`, the text
-family on one device, behind a test seam and held to the frozen legacy on cpu, ggml_cpu, ggml_metal and MLX
-([§7.1](#71-s2-status-the-text-family-on-one-device)). S0's VM part (real-weight baselines, the CUDA/Vulkan synthetic lanes) is
-not run yet. Written 2026-12-13. ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with
+Status: **stages S0 (Mac part), S1, S2 and S4 (Mac part) done on `feature/glm53flash-unified`**, cut from `main` 94e7ffdc
+(after #487): the legacy frozen on the Mac's synthetic lanes (S0), the shared runtime pieces (S1), `Glm5NextRuntimeModel`, the
+text family on one device, behind a test seam and held to the frozen legacy on cpu, ggml_cpu, ggml_metal and MLX
+([§7.1](#71-s2-status-the-text-family-on-one-device)), and its serving on those lanes: slots, batched steps, checkpoints,
+multi-turn reuse and concurrency ([§7.2](#72-s4-status-serving-mac-part)). S0's and S4's VM parts (real-weight baselines and
+serving, the CUDA/Vulkan synthetic lanes) are not run yet. Written 2026-12-13. ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with
 `TENSORSHARP_GGML_NO_UPDATE=1`. Every statement about TensorSharp comes from the code at 94e7ffdc unless it names a record or a
 stage; statements about CUDA speed and real-weight quality come from earlier campaigns' records (`docs/models/glm.md`, the
 2026-09-30 direct-CUDA campaign) until stage S0's VM part re-measures them.
@@ -560,7 +561,7 @@ cuda, ggml_vulkan). Estimates are agent-days including GPU runs.
 | **S1** Runtime pieces | lift `HcGates` into a shared helper; `DenseSwigluLimit`; the GLM pooling expression (D5) as ops; RotarySpec for NoPE; executor conformance for `GatedDeltaNet` with a vector g at S_v 128 on every executor (vs ggml-cpu) | every family's digest unchanged (`RuntimeFamilyDigestTests`); op conformance 1e-6 | Mac | 3 | - |
 | **S2** Text family, one device (**done**, [§7.1](#71-s2-status-the-text-family-on-one-device)) | `Glm5NextRuntimeModel`: KDA, NoPE MLA K=V, pooled indexer (D5's at-selection form), Sinkhorn HC, sigmoid MoE + clamps, stream-mean head; behind a test seam (the descriptor still builds the legacy); the NextN block's tensors skipped (S5 attaches it); the KDA plumbing shared with Raon (`DeltaRuleSnapshots`) | §6.1 synthetic on cpu, ggml_cpu, ggml_metal (+ MLX as a new lane at host-loop speed), with the S2 allowances | Mac | 6 | - |
 | **S3** Real-weight quality, one family | S2 on ggml_cuda layer split (+ `--n-cpu-moe` where the quant needs it) | §6.1 real weights: greedy, top-10, paired NLL at 4,096 | VM | 3 | S4 |
-| **S4** Serving | slots, unified step, batched decode, prefix cache (class R, prompt-end checkpoints), retention, concurrency | batched == alone (content independence), checkpoint rewind == re-prefill, multi-turn reuse >= legacy's (exact prefix), C = 4 == sequential | Mac + VM | 3 | S3 |
+| **S4** Serving (**Mac part done**, [§7.2](#72-s4-status-serving-mac-part); VM part: `eng/validation/glm5next-serving-vm.sh`) | slots, unified step, batched decode, prefix cache (class R, prompt-end checkpoints), retention, concurrency | batched == alone (content independence), checkpoint rewind == re-prefill, multi-turn reuse >= legacy's (exact prefix), C = 4 == sequential | Mac + VM | 3 | S3 |
 | **S4b** MLX KDA | the MLX vector-g GDN kernel | MLX synthetic gates; speed vs host loop recorded | Mac | 1 | S5, S7 |
 | **S5** Speculation | n-gram and the NextN (MTP) head (§3.8, D13) on the runtime family: verify with snapshots (D3), rollback, batched verify; the NextN block's KV/indexer state in the slot and its checkpoints | lossless on every lane (both drafters), the frozen `spec-rollback` case, the NextN step vs its F32 reference, §6.2 speed + acceptance on ggml_cuda and cuda for n-gram and NextN (NextN against plain decoding and n-gram; recorded beside Magnitude's MTP on the same GGUF) | Mac + VM | 4 | S4b, S7 |
 | **S6** CUDA and performance | executor kernels/fusions where measured faster (KDA prompt path for a vector g on the CUDA executor's WY/chunked kernels; pooled-key and pool-score kernels; HC pre fusion; captured decode); ggml_cuda fused regions only where faster; Metal pooled attention if worthwhile | §6.2/6.3 on ggml_cuda, cuda, ggml_vulkan vs legacy; Metal/MLX speed recorded | VM (+ Mac) | 7 | S7 |
@@ -612,6 +613,70 @@ than the quantized tensors on the real model's 11 MLA layers (S9 measures; S3 mu
 from the legacy's there (it quantized the queries for those products). Not run: CUDA, Vulkan and direct CUDA lanes (VM); real
 weights (S3).
 
+### 7.2 S4 status: serving (Mac part)
+
+The family needed no serving code of its own: S2's emission already runs every per-sequence state (each KDA layer's delta state
+and conv window, each MLA layer's K = V latent rows and the indexer's `[key | gate]` rows, the selection plan, the mask, the
+`EmissionVariant` per sequence), and the shared slot machinery moves the extra caches with the slot. One shared fix: a checkpoint
+file of a family whose attention layers keep K = V rows and no sliding rings (this one; DeepSeek's rings take another path) was
+refused. `FlatValueCaches` read a slot's value entry of such a layer (a rank array holding no tensor, not null) as the values, so
+the value list came out shorter than the key list and `KvBlockTransfer.Extract` declined; it now reads the keys for every
+`ValueIsKey` layer, as its comment always said (`StandardDecoderModel.cs`; no graph changes: `RuntimeFamilyDigestTests` byte for
+byte S2's on both pins). The prefix cache serves the family as a recurrent stack: class R, `TruncationKind.None`, end states copied
+and donated, prompt-end checkpoints that keep the prompt's last logits, persistable checkpoint files (format 5: the indexer rows
+after the KDA states).
+
+**Mac gates** (`Glm5NextRuntimeServingTests`; the frozen goldens' `g5n` (Q8_0) and `g5n-f32` fixtures, cpu and metal pins:
+managed, ggml_cpu, ggml_metal, MLX). A step's members: prompts of 300, 40, 66, 120, 20, 60, 90 and 9 tokens, then 10 batched decode
+steps: selecting from the prompt, dense throughout, and crossing the 67-cell budget at the second and eighth decode steps.
+
+| Gate | managed | ggml_cpu | ggml_metal | MLX |
+|---|---|---|---|---|
+| content independence: each member's 11 outputs at 8, 4, 2 a step, its companions' tokens changed (same lengths) | Q8_0 bit for bit (also over 2 stages); F32 2.9e-7 (6/88 bit-equal; bound 1e-4: its F32 expert products round by the run of rows routed to an expert, which the companions' routes set) | bit for bit, both fixtures | bit for bit, both | prompts a step each: bit for bit; prompts batched: F32 bit for bit, Q8_0 2.5e-4 (bound 3.5e-2, MLX's Q8_0 chunking spread: host-routed experts past 16 rows, DeepSeek S4's finding) |
+| batched == alone (every member at 2, 4, 8 a step) | Q8_0 bit for bit at 2 and 4; at 8 two members' logits at one step 3.7e-3 / 4.0e-3 (85/88 bit-equal; the states the next steps read stay bit for bit) - bound ggml_cpu's 7.8e-3; F32 4.2e-7 (bound 1e-4) | Q8_0 bit for bit at every width; F32 2.1e-7 (78/88; bound 1e-4) | Q8_0 4.1e-4 (bound 1e-3); F32 3.5e-4 (bound 9.2e-4) | Q8_0 4.7e-4 (bound 7.8e-3); F32 9.5e-4 (allowance M 1.97e-3) plus two TF32 near-tie flips (4.6e-2, 1.2e-1; S2's M2 rule) |
+| a decode row beside a 300-token prompt chunk (then both decoding) vs alone | Q8_0 bit for bit; F32 2.2e-7 | bit for bit, both | 2.3e-4 Q8_0, 2.1e-4 F32 | 1.9e-4 Q8_0, 9.4e-4 F32 |
+| advanced batched decode steps (8 a step, modes changing) == traced | bit for bit (7 of 10 advanced) | bit for bit (7) | bit for bit (5) | - |
+| the shared slot contract (`SlotParity`) | pass (Q8_0, F32) | pass | pass | - |
+| caches grown mid-sequence (primary from 256 cells, a slot reserved for 1 token) vs presized, 31 forwards across the budget | bit for bit | bit for bit | bit for bit | bit for bit |
+| checkpoints (clone, file, device copies, pooled slots) at 23 (dense), 65 (the tail crosses the budget), 300 (selecting) tokens == fresh prefill | bit for bit | bit for bit | bit for bit | bit for bit (65, 300) |
+| through the engine: a prompt sent again (60, 300 tokens) resumes at its end (reused all of it) and a conversation sharing a 64-token public prefix starts from it (reused 64) | replies = the first's = a cold run's | same | same | same |
+| C concurrent requests through the engine (prompts 37-700, chunks of 256 beside decode rows) == each alone | C = 4: 4/4 identical (both fixtures; also over 2 stages) | C = 2, 4, 8: 2/2, 4/4, 8/8 (F32 C = 4: 4/4) | 2/2, 4/4, 8/8 (F32 4/4) | C = 4: 4/4 |
+| multi-turn reuse >= the legacy's (4 turns + an identical resend; replies 40 tokens) | plain 0, 81, 152, 223, 254 (legacy 0, 81, 152, 223, 0); reasoning dropped 0, 41, 103, 165, 227 (legacy 0 every turn) | same | same | - |
+
+Every reused turn's reply is a cold run's of its prompt, or parts at a near-tie (ggml_cpu Q8_0: relative top-two gaps 1.8e-3..3.1e-3,
+the served token second; managed Q8_0: 1.2e-3; bound 2 x 4.1e-2, the runtime's own Q8_0 chunking spread). The legacy's reuse is
+measured by `TheLegacyReusesWhatItsRecordSays` on all three Mac lanes (the same numbers) and recorded for the runtime's test after
+S11: the legacy keeps each conversation's exact state and nothing else (class N, no truncation for glm5next, no checkpoints), so a
+plain turn (GLM-5.3 Flash's template keeps past reasoning, `clear_thinking` false) reuses the whole previous turn on both, while a
+turn whose client dropped the reasoning (`<think></think>` where the reasoning was) and an identical resend reuse nothing on the
+legacy and the previous prompt / the whole prompt on the runtime (its prompt-end checkpoints).
+
+Off the measured host (CI's x64 and ARM64 runners, the VMs' GPU lanes) content independence and the checkpoints take the batched
+rows' bound (at least the runtime's widest recorded chunking spread) and the concurrent streams the near-tie rule (another ISA's
+kernels may round a routed product by its run's length): each test prints its bit-equal counts there. Growth and advanced steps
+stay bit for bit everywhere (the same shapes on both sides).
+
+Full Mac suites at 0686afce (one `dotnet test` per pin, as S2's): **cpu 0 failed**, 15,454 passed, 1,454 skipped, 16,908 total
+(S2's da30af41: 0 / 15,388 / 1,449 / 16,837); **metal 0 failed**, 15,404 passed, 1,495 skipped, 16,899 total (S2: 0 / 15,338 /
+1,490 / 16,828). The +71 tests a pin are S4's; the +5 skipped are its VM-only rows (two ggml_cuda-stage rows, three real-weight
+tests), not counted as passing.
+
+**Declared** in `Glm5NextRuntimeConformanceTests` (delegating to the serving suite on the managed backend, as DeepSeek's):
+`SlotBatchesMatchEachSequenceAlone` (one device: the slot contract and content independence; two stages),
+`ConcurrentRequestsAreBatched` (one device, two stages) and `CheckpointsContinueExactly` (23, 65, 300 tokens), beside S2's
+`PlacementMatchesOneDevice`. Not yet: `SpeculativeDecodingMatchesPlainGreedy` (S5), tensor parallelism and
+`HostExpertsMatchDeviceExperts` (S8). The descriptor is unchanged (S10).
+
+**VM part (not run here):** `eng/validation/glm5next-serving-vm.sh --model <UD-Q3_K_XL shard 1> --layer-split 4` on the 4x A40:
+(1) the serving suites on the ggml_cuda pin (synthetic; adds two ggml_cuda-stage rows, skipped on the Mac); (2)
+`Glm5NextRuntimeRealWeightServingTests` in process (`TS_TEST_GLM53_GGUF`, `MAX_CONTEXT`): C = 4 (prompts of about 200, 900, 2,600
+and 3,500 tokens) == each alone with partings classified by teacher forcing (near-tie <= 0.05 nat), the legacy's own arm as
+context, and the conversation above on real tokens (a 2,000-token first prompt, so every later turn selects) with the runtime's
+reuse per turn >= the legacy's and every reused reply a cold run's up to a near-tie; (3) the real server through
+`eng/validation/Glm5NextRuntimeHost` (the descriptor seam; S10 deletes it) against the shipped host, driven by
+`eng/concurrent-parity.py --n 4` and `eng/validation/multiturn-reuse.py --surface openai --think on|off` (the same nonces on both
+arms), summarized per turn (reuse, waste). Not run on the Mac: any GPU lane but Metal, real weights, the CUDA/Vulkan stages.
+
 ## 8. Decisions
 
 Recommendations for the coordinator (none taken yet):
@@ -638,6 +703,9 @@ Recommendations for the coordinator (none taken yet):
 | D18 | D1's dense regime: the managed legacy's ends at 64 cells (`top_k`), not 67 | **Accepted** (measured): the `cpu` lane is held to its own frozen values through the greedy case's 17th output, to `ggml_cpu`'s after |
 | D19 | `attn_k_b` / `attn_v_b` loaded dequantized to F32 (about 0.7 GB more on the 11 MLA layers; the Q8_0 lanes' arithmetic there differs from the legacy's) | **Accepted for S3** if the real model fits the 4x A40 layer split with it; S3's NLL is the quality check. **S9 owns the memory side**: within §6.3's weight-memory gate it stays; past it, a quantized 3-D product path (a shared-layer change, digest-gated) is built before S10 |
 | D20 | `DeltaRuleSnapshots` lifted from Raon-1 nano into the shared runtime (shared code outside GLM) | **Confirmed**: one implementation per algorithm in the shared layer; Raon's digest identical before and after, its suite 19/19, both full Mac suites 0 failed |
+| D21 | S4's bounds where a lane's batched rows are not bit for bit (§7.2): the managed executor's F32 routed products round by the run of rows routed to an expert (content independence on the F32 fixture held to 1e-4: 2.9e-7 measured); its Q8_0 batched rows at 8 a step held to ggml_cpu's chunking spread (7.8e-3: 4.0e-3 measured, logits only); MLX's Q8_0 prompts batched to its Q8_0 chunking spread (3.5e-2: 2.5e-4), its F32 batched rows to allowance M with S2's M2 flips (two near-tie flips, 4.6e-2 and 1.2e-1); off the measured host (CI, the VMs) content independence and checkpoints take the batched rows' bound and concurrent streams the near-tie rule | **Recommendation: accept** (DeepSeek S4's rules: content independence bit for bit wherever a row's products are its own, batched == alone within the lane's chunking spread). Making the managed F32 expert product row-invariant is a shared-executor change that moves every family's managed F32 digest |
+| D22 | The `FlatValueCaches` fix (shared slot code outside GLM): a K = V family without rings could not write a checkpoint file | **Recommendation: confirm** (no graph changes; `RuntimeFamilyDigestTests` byte for byte S2's on both pins; DeepSeek, the other K = V family, writes ring files and never reached it) |
+| D23 | `eng/validation/Glm5NextRuntimeHost` (the descriptor seam for the real hosts; an `InternalsVisibleTo` entry) for S3's and S4's VM runs | **Recommendation: keep one such tool** (S3 may have written its own; deleted at S10 with the seam) |
 
 ## 9. Options and settings
 
