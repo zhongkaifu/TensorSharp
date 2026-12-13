@@ -49,6 +49,17 @@ public sealed class Glm5NextFrozenGoldensTests(ITestOutputHelper output) : IDisp
     internal static (string FixtureSha, Glm5NextGoldens.Result Result) RunLegacy(Glm5NextGoldens.CaseSpec spec, BackendType backend, string dir)
     {
         string path = Glm5NextGoldens.WriteFixture(spec.Fixture, dir);
+        // The native executor sizes its CPU worker pool at load from the process-wide host-expert thread override (when set),
+        // and its ggml_cpu arithmetic follows the pool's size: the frozen outputs are the default's (no override: every core).
+        // A model in this process that runs host experts on MLX or CUDA sets that override for good
+        // (MoeCpuOffloadConfig.SizeTeamForDoorbell, 15 threads of 18 here), and a self-check loaded after it left the frozen
+        // Q8_0 bytes (g5n/decode 5.2e-3, the same with TS_CPU_MOE_THREADS=15 alone). Back to the default before the load: a later
+        // host-expert model sets its team again when it builds its expert host.
+        if (backend != BackendType.Cpu)
+        {
+            try { TensorSharp.GGML.GgmlBasicOps.SetHostMoeThreads(0); }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
+        }
         using ModelBase model = ModelBase.Create(path, backend);
         Assert.IsType<GlmDsaModel>(model);
         Assert.Equal("glm5next", model.Config.Architecture);
