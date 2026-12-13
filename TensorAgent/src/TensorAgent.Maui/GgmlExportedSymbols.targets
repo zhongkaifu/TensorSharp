@@ -322,6 +322,7 @@
     <ReferenceNativeSymbol Include="TSGgml_SetOffloadableBudget" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SetRowInvariantDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SetVulkanDeviceIndex" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_SharedArenaBytes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Shutdown" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SoftmaxF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SoftmaxGradF32" SymbolType="Function" />
