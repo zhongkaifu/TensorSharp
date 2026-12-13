@@ -1763,6 +1763,9 @@ namespace TensorSharp.Models
             int perSequence = Math.Max(MinMemoryPromptStepRows, roomRows / sequences / MinMemoryPromptStepRows * MinMemoryPromptStepRows);
             if (!chunks.Any(c => c != null && c.Length > perSequence)) return 0;
             PromptStepsNarrowedForRoom++;
+            if (GgmlVramLog)
+                Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"[vram-hold] {Config.Architecture} prompt step of {chunks.Sum(c => c?.Length ?? 0)} rows ({sequences} sequence(s)) runs in rounds of {perSequence} rows a sequence: room for {roomRows} rows at {_promptBytesPerRow / 1024} KiB a row."));
             return Math.Min(perSequence, _maxSequenceStepRows);
         }
 
