@@ -123,6 +123,19 @@ namespace tsg
         return std::max(kHostMoeHotTierMaxRows, moe_stream_rows_threshold() - 1);
     }
 
+    bool host_moe_tier_takes_prompt(const MoeHotTier& tier, const HostMoeSegment& hm)
+    {
+        const int from = moe_stream_rows_threshold();
+        const int mode = tier.prompt_mode >= 0 ? tier.prompt_mode : moe_prompt_cold_mode();
+        if (tier.cpu_visible || g_backend_type != BACKEND_TYPE_CUDA || mode == 0 || from <= 0
+            || hm.seq_len < from || hm.up_data == nullptr)
+            return false;
+        // The tier's routes need no transfer, and the cold experts are each read once: fewer bytes than the whole-stack
+        // streamed graph, which uploaded every routed expert of the span (the tier's included) and, where the stacks did not
+        // fit beside the tier (DeepSeek V4.1 on an A40: 3.0-3.7 GB a layer, 2.5 GB free), ran every route on the host.
+        return true;
+    }
+
     MoeHotTier* moe_hot_tier_find(const void* gate_source)
     {
         if (gate_source == nullptr || g_backend == nullptr) return nullptr;
@@ -1093,6 +1106,16 @@ TSG_EXPORT int TSGgml_MoeOffloadCounters(long long* out, int capacity)
     const int n = capacity < 9 ? capacity : 9;
     for (int i = 0; i < n; ++i) out[i] = v[i];
     return n;
+}
+
+// Test seam: the prompt-width cold-route split's mode (0 off, 1 split, 2 host, 3 device; -1 the process default) for the
+// tier of the layer whose gate stack is mapped at `gate`. 1 when that tier exists.
+TSG_EXPORT int TSGgml_MoeHotTierSetPromptMode(const void* gate, int mode)
+{
+    tsg::MoeHotTier* tier = tsg::moe_hot_tier_find(gate);
+    if (tier == nullptr) return 0;
+    tier->prompt_mode = mode < -1 || mode > 3 ? -1 : mode;
+    return 1;
 }
 
 TSG_EXPORT long long TSGgml_MoeHotTierTotalBytes()

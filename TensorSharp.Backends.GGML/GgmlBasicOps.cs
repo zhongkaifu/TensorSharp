@@ -2150,6 +2150,20 @@ namespace TensorSharp.GGML
             return values;
         }
 
+        /// <summary>Process totals of the prompt-width cold-route split (TSGgml_MoePromptColdCounters): spans, routes on the
+        /// host, routes on the device, experts on the host, experts streamed to the device, their bytes. Monotonic.</summary>
+        public static unsafe long[] MoePromptColdCounters()
+        {
+            var values = new long[6];
+            fixed (long* p = values)
+                GgmlNative.TSGgml_MoePromptColdCounters(p, values.Length);
+            return values;
+        }
+
+        /// <summary>Test seam: the prompt-width cold-route split's mode for the tier of the layer whose gate stack is at
+        /// <paramref name="gate"/> (0 off, 1 split, 2 host, 3 device, -1 the default). False when it has no tier.</summary>
+        public static bool MoeHotTierSetPromptMode(IntPtr gate, int mode) => GgmlNative.TSGgml_MoeHotTierSetPromptMode(gate, mode) != 0;
+
         /// <summary>Routed experts of up to 8 independent rows on the host, from expert stacks of
         /// <paramref name="numExperts"/> experts (ggml's CPU dot products, as an offloaded layer computes them).
         /// Slots with <paramref name="skip"/>[k] != 0 are left out. False for a shape or type it does not cover.</summary>

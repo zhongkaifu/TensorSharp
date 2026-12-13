@@ -57,6 +57,7 @@ namespace TensorSharp.Models
             var (countF32, countQuant, totalQuantBytes, totalF32Bytes, mappedQuantBytes) = LoadTensorsFrom(_gguf);
             Console.WriteLine($" done ({countF32} F32 tensors, {countQuant} quantized tensors)");
             ReportNvfp4Widening();
+            ReportFp8Widening();
             AttachSidecarWeightScales();
             if (countQuant > 0)
             {
@@ -90,6 +91,7 @@ namespace TensorSharp.Models
             }, logProgress: false);
             var (f32, quant, quantBytes, _, _) = LoadTensorsFrom(file, rename);
             Console.WriteLine($"  {System.IO.Path.GetFileName(file.FilePaths[0])}: {f32} F32 and {quant} quantized tensors ({quantBytes / 1024 / 1024} MB).");
+            ReportFp8Widening();
         }
 
         private (int F32, int Quant, long QuantBytes, long F32Bytes, long MappedBytes) LoadTensorsFrom(GgufFile file, Func<string, string> rename = null)
@@ -112,7 +114,25 @@ namespace TensorSharp.Models
                     info = new GgufTensorInfo { Name = renamed, Shape = stored.Shape, Type = stored.Type, Offset = stored.Offset };
                 }
                 if (!ShouldLoadWeight(info)) continue;
+                // A block-scaled FP8 weight's scale grid is read with its weight (LoadBlockScaledFp8).
+                if (IsFp8ScaleGrid(file, stored)) continue;
                 long byteCount = file.GetTensorByteCount(stored);
+
+                if (info.Type == GgmlTensorType.F8_E4M3)
+                {
+                    if (LoadBlockScaledFp8(file, stored, info) is { } widened)
+                    {
+                        _quantWeights[info.Name] = widened;
+                        countQuant++;
+                        totalQuantBytes += widened.RawBytes;
+                    }
+                    else
+                    {
+                        countF32++;
+                        totalF32Bytes += info.NumElements * 4;
+                    }
+                    continue;
+                }
 
                 if (info.Type is GgmlTensorType.PQ2_0 or GgmlTensorType.PTQ1_0)
                 {
@@ -253,6 +273,186 @@ namespace TensorSharp.Models
                 }
             }
             return (countF32, countQuant, totalQuantBytes, totalF32Bytes, mappedQuantBytes);
+        }
+
+        // ---------------------------------------------------------------- block-scaled FP8 weights
+
+        /// <summary>
+        /// A block-scaled FP8 weight <c>X.weight</c>: F8_E4M3 codes [ne0, ne1] beside <c>X.scale</c>, a grid [ne0 / c, ne1 / r]
+        /// with one scale per [c, r] tile (Magnitude's GGUFs, magnitudedev/magnitude inference/docs/precision.md, "Block-scaled
+        /// FP8 weights"): I8 bytes b, the scale 2^(b - 127) (UE8M0; DeepSeek V4.1's DSpark drafter, 32 x 32 tiles), or F32
+        /// scales; no grid, scale 1. A value is its code times its tile's scale, one F32 product, exact for UE8M0 bytes up to 246.
+        /// ggml has no block-scaled FP8 matmul (its F8_E4M3 takes no scales, and a tile's scale varies along the product's
+        /// reduction), so the weight loads widened: as F16 when every product is an F16 value (an E4M3 code has 4 significant
+        /// bits), else as BF16 when every one is a BF16 value, else as F32 - each exact, every backend's matmul. 2-D weights;
+        /// a stacked F8 expert tensor is refused, naming it. Returns the widened weight, or null where the backend keeps the
+        /// weight as an F32 tensor (<see cref="IsQuantizedLinearWeight"/> declined the half type), already stored.
+        /// </summary>
+        private QuantizedWeight LoadBlockScaledFp8(GgufFile file, GgufTensorInfo stored, GgufTensorInfo info)
+        {
+            if (info.Shape.Length != 2)
+                throw new NotSupportedException($"{info.Name}: a {info.Shape.Length}-D F8_E4M3 tensor is not supported (block-scaled FP8 weights load as 2-D matrices).");
+            long ne0 = (long)info.Shape[0], ne1 = (long)info.Shape[1], count = ne0 * ne1;
+            GgufTensorInfo grid = Fp8ScaleGridOf(file, stored);
+            long g0 = 1, g1 = 1;
+            if (grid != null)
+            {
+                if (grid.Shape.Length != 2 || (grid.Type != GgmlTensorType.I8 && grid.Type != GgmlTensorType.F32))
+                    throw new NotSupportedException($"{info.Name}: its scale grid {grid.Name} is {grid.Type} [{string.Join(", ", grid.Shape)}], not an I8 (UE8M0) or F32 grid of two extents.");
+                g0 = (long)grid.Shape[0];
+                g1 = (long)grid.Shape[1];
+                if (g0 <= 0 || g1 <= 0 || ne0 % g0 != 0 || ne1 % g1 != 0 || !BitOperations.IsPow2(ne0 / g0) || !BitOperations.IsPow2(ne1 / g1))
+                    throw new NotSupportedException($"{info.Name}: [{ne0}, {ne1}] is not whole power-of-two tiles of its grid {grid.Name} [{g0}, {g1}].");
+            }
+            long tile0 = ne0 / g0, tile1 = ne1 / g1;
+            var scales = new float[g0 * g1];
+            if (grid == null)
+                scales[0] = 1f;
+            else
+            {
+                long gridBytes = file.GetTensorByteCount(grid);
+                IntPtr raw = QuantizedWeight.AllocateBuffer(gridBytes);
+                try
+                {
+                    file.ReadTensorDataToNative(grid, raw, gridBytes);
+                    unsafe
+                    {
+                        for (long i = 0; i < scales.Length; i++)
+                        {
+                            float v;
+                            if (grid.Type == GgmlTensorType.I8)
+                            {
+                                int b = ((byte*)raw)[i];
+                                if (b > 246)
+                                    throw new NotSupportedException($"{info.Name}: UE8M0 scale byte {b} in {grid.Name} is above 246, where E4M3 products leave F32's range.");
+                                v = MathF.ScaleB(1f, b - 127);
+                            }
+                            else
+                            {
+                                v = ((float*)raw)[i];
+                                if (!float.IsFinite(v))
+                                    throw new NotSupportedException($"{info.Name}: a scale in {grid.Name} is not finite.");
+                            }
+                            scales[i] = v;
+                        }
+                    }
+                }
+                finally { QuantizedWeight.FreeBuffer(raw); }
+            }
+
+            IntPtr codes = QuantizedWeight.AllocateBuffer(count);
+            float[] values = new float[count];
+            try
+            {
+                file.ReadTensorDataToNative(stored, codes, count);
+                float[] e4m3 = E4M3Values;
+                Parallel.For(0, ne1, row =>
+                {
+                    unsafe
+                    {
+                        byte* src = (byte*)codes + row * ne0;
+                        long scaleRow = row / tile1 * g0;
+                        long at = row * ne0;
+                        for (long col = 0; col < ne0; col++)
+                        {
+                            float code = e4m3[src[col]];
+                            if (float.IsNaN(code))
+                                throw new NotSupportedException($"{info.Name}: an E4M3 code is NaN (row {row}, column {col}).");
+                            values[at + col] = code * scales[scaleRow + col / tile0];
+                        }
+                    }
+                });
+            }
+            finally { QuantizedWeight.FreeBuffer(codes); }
+
+            // The narrowest exact type.
+            bool f16 = true, bf16 = true;
+            for (long i = 0; i < count && (f16 || bf16); i++)
+            {
+                float v = values[i];
+                if (f16 && (float)(System.Half)v != v) f16 = false;
+                if (bf16 && (BitConverter.SingleToUInt32Bits(v) & 0xFFFFu) != 0) bf16 = false;
+            }
+            GgmlTensorType half = f16 ? GgmlTensorType.F16 : bf16 ? GgmlTensorType.BF16 : GgmlTensorType.F32;
+            _fp8Widened++;
+            _fp8WidenedBytes += count + (grid != null ? file.GetTensorByteCount(grid) : 0);
+            _fp8WidenedTo[half] = _fp8WidenedTo.GetValueOrDefault(half) + 1;
+            var asHalf = new GgufTensorInfo { Name = info.Name, Shape = info.Shape, Type = half, Offset = info.Offset };
+            if (half != GgmlTensorType.F32 && IsQuantizedLinearWeight(asHalf))
+            {
+                IntPtr dst = QuantizedWeight.AllocateBuffer(count * sizeof(ushort));
+                unsafe
+                {
+                    ushort* d = (ushort*)dst;
+                    if (half == GgmlTensorType.F16)
+                        Parallel.For(0, ne1, row =>
+                        {
+                            long at = row * ne0;
+                            for (long col = 0; col < ne0; col++) d[at + col] = BitConverter.HalfToUInt16Bits((System.Half)values[at + col]);
+                        });
+                    else
+                        Parallel.For(0, ne1, row =>
+                        {
+                            long at = row * ne0;
+                            for (long col = 0; col < ne0; col++) d[at + col] = (ushort)(BitConverter.SingleToUInt32Bits(values[at + col]) >> 16);
+                        });
+                }
+                return new QuantizedWeight(dst, count * sizeof(ushort), (int)half, ne0, ne1);
+            }
+            var tensor = new Tensor(AllocatorForWeight(info.Name), DType.Float32, new[] { ne1, ne0 });
+            Marshal.Copy(values, 0, GetStoragePtr(tensor), checked((int)count));
+            _weights[info.Name] = tensor;
+            return null;
+        }
+
+        /// <summary>The F32 value of each E4M3 byte (OCP FP8 E4M3: bias 7, no infinities, S.1111.111 NaN).</summary>
+        private static readonly float[] E4M3Values = BuildE4M3Values();
+
+        private static float[] BuildE4M3Values()
+        {
+            var table = new float[256];
+            for (int b = 0; b < 256; b++)
+            {
+                int sign = b >> 7, exp = (b >> 3) & 0xF, man = b & 7;
+                float v = exp == 0xF && man == 7 ? float.NaN
+                    : exp == 0 ? MathF.ScaleB(man / 8f, -6)
+                    : MathF.ScaleB(1f + man / 8f, exp - 7);
+                table[b] = sign != 0 ? -v : v;
+            }
+            return table;
+        }
+
+        /// <summary>The scale grid <c>X.scale</c> of a block-scaled FP8 weight <c>X.weight</c> in <paramref name="file"/>, or
+        /// null.</summary>
+        private static GgufTensorInfo Fp8ScaleGridOf(GgufFile file, GgufTensorInfo weight)
+        {
+            const string suffix = ".weight";
+            if (weight.Type != GgmlTensorType.F8_E4M3 || !weight.Name.EndsWith(suffix, StringComparison.Ordinal)) return null;
+            return file.Tensors.TryGetValue(weight.Name[..^suffix.Length] + ".scale", out var grid) ? grid : null;
+        }
+
+        /// <summary>Whether <paramref name="tensor"/> is the scale grid of a block-scaled FP8 weight in the same file.</summary>
+        private static bool IsFp8ScaleGrid(GgufFile file, GgufTensorInfo tensor)
+        {
+            const string suffix = ".scale";
+            return tensor.Name.EndsWith(suffix, StringComparison.Ordinal)
+                && file.Tensors.TryGetValue(tensor.Name[..^suffix.Length] + ".weight", out var weight)
+                && weight.Type == GgmlTensorType.F8_E4M3;
+        }
+
+        private int _fp8Widened;
+        private long _fp8WidenedBytes;
+        private readonly Dictionary<GgmlTensorType, int> _fp8WidenedTo = new();
+
+        /// <summary>Name the FP8 widening once a load did it.</summary>
+        private void ReportFp8Widening()
+        {
+            if (_fp8Widened == 0) return;
+            Console.WriteLine($"  F8_E4M3: {_fp8Widened} block-scaled FP8 weights ({_fp8WidenedBytes / 1048576} MB of codes and scales) " +
+                $"widened exactly at load: {string.Join(", ", _fp8WidenedTo.Select(kv => $"{kv.Value} as {kv.Key}"))}.");
+            _fp8Widened = 0;
+            _fp8WidenedBytes = 0;
+            _fp8WidenedTo.Clear();
         }
 
         // ---------------------------------------------------------------- NVFP4 on backends without its matmul

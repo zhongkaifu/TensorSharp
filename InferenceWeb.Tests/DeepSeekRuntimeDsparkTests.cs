@@ -284,6 +284,7 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         { "v41-dflash", DeepSeekGoldens.DflashDrafter, false },
         { "v41-dflash", DeepSeekGoldens.DflashDrafter, true },
         { "v41", DeepSeekGoldens.DflashDrafterOwnNoise, true },
+        { "v41", DeepSeekGoldens.DflashDrafterFp8, true },
     };
 
     /// <summary>Prompts whose greedy continuations on the V4.1 fixtures hold no end-of-sequence id (1) for 24 tokens on
@@ -340,6 +341,58 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [CudaTheory]
     [MemberData(nameof(Drafters))]
     public void DsparkIsPlainGreedyOnCuda(string fixture, string layout, bool yoco) => Lossless(BackendType.Cuda, fixture, layout, yoco);
+
+    // ---------------------------------------------------------------- block-scaled FP8 drafter weights
+
+    /// <summary>
+    /// magnitudedev's DSpark export stores the drafter's projections as F8_E4M3 codes beside I8 grids of UE8M0 tile scales
+    /// (<see cref="DeepSeekGoldens.DflashDrafterFp8"/>); the loader widens each product exactly. The drafter then drafts what the
+    /// same products written as F16 draft, bit for bit: the same drafts, confidences and verify logits.
+    /// </summary>
+    private void Fp8DrafterIsItsProducts(BackendType backend)
+    {
+        (int[] Drafts, float[] Confidence, float[] Logits) Run(string layout)
+        {
+            using StandardDecoderModel model = Create("v41", layout, backend, _dir, true);
+            var spec = (ISpeculativeModel)model;
+            int vocab = model.Config.VocabSize, feat = spec.SpecFeatureSize;
+            var carry = new float[feat];
+            var logits = new float[vocab];
+            int[] context = Prompts[0][..^1];
+            spec.SpecForward(context, carry, logits, false);
+            var drafts = new int[spec.DraftBlockSize];
+            var conf = new float[drafts.Length];
+            spec.DraftBlock(Prompts[0][^1], carry, context.Length, drafts, conf);
+            return (drafts, conf, logits);
+        }
+        var fp8 = Run(DeepSeekGoldens.DflashDrafterFp8);
+        var f16 = Run(DeepSeekGoldens.DflashDrafterFp8AsF16);
+        output.WriteLine($"FP8 drafter on {backend}: drafts [{string.Join(",", fp8.Drafts)}], its F16 products' [{string.Join(",", f16.Drafts)}]");
+        Assert.Equal(f16.Drafts, fp8.Drafts);
+        Assert.Equal(f16.Confidence, fp8.Confidence);
+        Assert.Equal(f16.Logits, fp8.Logits);
+    }
+
+    [Fact]
+    public void Fp8DrafterIsItsProductsOnTheManagedBackend() => Fp8DrafterIsItsProducts(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void Fp8DrafterIsItsProductsOnGgmlCpu() => Fp8DrafterIsItsProducts(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void Fp8DrafterIsItsProductsOnGgmlMetal() => Fp8DrafterIsItsProducts(BackendType.GgmlMetal);
+
+    [MlxFact]
+    public void Fp8DrafterIsItsProductsOnMlx() => Fp8DrafterIsItsProducts(BackendType.Mlx);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void Fp8DrafterIsItsProductsOnGgmlCuda() => Fp8DrafterIsItsProducts(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void Fp8DrafterIsItsProductsOnGgmlVulkan() => Fp8DrafterIsItsProducts(BackendType.GgmlVulkan);
+
+    [CudaFact]
+    public void Fp8DrafterIsItsProductsOnCuda() => Fp8DrafterIsItsProducts(BackendType.Cuda);
 
     // ---------------------------------------------------------------- several requests at once (the batched verify)
 
@@ -875,6 +928,73 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
 
     /// <summary>The binding clamp of the host-expert checks.</summary>
     private const float BindingClamp = 0.5f;
+
+    /// <summary>
+    /// A prompt-width span (from the stream threshold, 128 rows) of tiered layers on a discrete device: the tier keeps its routes
+    /// and the cold ones are computed each expert once, on the host, streamed to the device, or split between them by measured
+    /// cost (ggml_ops_moe.cpp, prompt_cold_routes_impl; Magnitude's device/host miss split), under V4.1's binding clamp. Before,
+    /// such a span left the tier unused (the host computed every route of the layer). Each mode answers as the device's own
+    /// experts do: the device mode's prompt row with the device's products (summed per route, 1e-2), the host and split modes'
+    /// within the host arithmetic's near-tie bound (ClampedTiers'), as are the decode rows after the prompt in every mode.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PromptWidthTierSplitAnswersAsTheDeviceOnGgmlCuda()
+    {
+        const BackendType backend = BackendType.GgmlCuda;
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u);
+        int[] next = DeepSeekGoldens.Tokens(3, 0x4B7D1u);
+        int experts = Dsv41PrefillSplitFixture.Experts;
+        List<float[]> Rows(int? mode, float? clamp)
+        {
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = clamp;
+            IDisposable scope = mode != null ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+            try
+            {
+                using StandardDecoderModel model = Create("v41", null, backend, _dir);
+                if (mode is int m)
+                {
+                    Assert.True(model.RegisterExpertTiersForTests(experts / 2, 0) > 0, "v41 on ggml_cuda: no layer took a tier");
+                    Assert.True(model.SetExpertTierPromptModeForTests(m) > 0, "v41 on ggml_cuda: no tier took the prompt mode");
+                }
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+                return rows;
+            }
+            finally
+            {
+                scope?.Dispose();
+                DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+            }
+        }
+        List<float[]> device = Rows(null, BindingClamp), unclamped = Rows(null, null);
+        var failures = new List<string>();
+        // The prompt's row (its last row's logits) is where the modes differ: the device mode runs every route on the device's
+        // products (the device's arithmetic but for the order of a row's route sums), the host and split modes some on the host's.
+        // The decode rows after it take the tier's decode path in every mode (half the experts in slots, the rest on the host's
+        // decode kernel), so they carry the host arithmetic's near-tie bound (ClampedTiers').
+        foreach (var (mode, label, promptBound) in new[] { (3, "device", 1e-2), (2, "host", 0.1), (1, "split", 0.1) })
+        {
+            long[] before = GgmlBasicOps.MoePromptColdCounters();
+            List<float[]> rows = Rows(mode, BindingClamp);
+            long[] after = GgmlBasicOps.MoePromptColdCounters();
+            long spans = after[0] - before[0], hostRoutes = after[1] - before[1], deviceRoutes = after[2] - before[2];
+            double promptRow = RelL2(rows[0], device[0]), decodeRows = 0, clampEffect = double.MaxValue;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (i > 0) decodeRows = Math.Max(decodeRows, RelL2(rows[i], device[i]));
+                clampEffect = Math.Min(clampEffect, RelL2(unclamped[i], device[i]));
+            }
+            output.WriteLine($"v41 on ggml_cuda, prompt cold routes {label}: {spans} spans, {hostRoutes} host routes, {deviceRoutes} device " +
+                $"routes; the prompt's row {promptRow:E3} from the device's experts (bound {promptBound:E1}), the decode rows {decodeRows:E3} " +
+                $"(bound 1.0E-001); the clamp moves a row by {clampEffect:E3}");
+            if (spans <= 0) failures.Add($"{label}: the prompt's spans did not take the split");
+            if (mode == 3 && (hostRoutes != 0 || deviceRoutes <= 0)) failures.Add($"device: {hostRoutes} host routes, {deviceRoutes} device routes");
+            if (mode == 2 && (deviceRoutes != 0 || hostRoutes <= 0)) failures.Add($"host: {hostRoutes} host routes, {deviceRoutes} device routes");
+            if (!(promptRow <= promptBound)) failures.Add($"{label}: the prompt's row is {promptRow:E3} from the device's experts (bound {promptBound:E1})");
+            if (!(decodeRows <= 0.1)) failures.Add($"{label}: a decode row is {decodeRows:E3} from the device's experts (bound 1.0E-001)");
+        }
+        Assert.True(failures.Count == 0, "v41 on ggml_cuda: " + string.Join("; ", failures));
+    }
 
     private void ClampedHostExperts(BackendType backend, string fixture)
     {

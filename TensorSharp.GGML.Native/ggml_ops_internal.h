@@ -1103,6 +1103,9 @@ namespace tsg
         // expert; every few seams the hottest host-served experts take the coldest slots.
         std::vector<float> heat;
         std::uint64_t adapt_calls = 0;
+        // The prompt-width cold-route split for this tier's layer (moe_prompt_cold_mode's values), -1: the process default.
+        // Set by a test on one model's tiers (TSGgml_MoeHotTierSetPromptMode), never by a process-wide switch.
+        int prompt_mode = -1;
     };
 
     using MulMatIdFn = ggml_tensor* (*)(ggml_context*, ggml_tensor*, ggml_tensor*, ggml_tensor*);
@@ -1207,6 +1210,24 @@ namespace tsg
     // 1.1-1.4 s on a 73-76 token prompt (0.27-0.29 s at 64) and 2.2 s on 120 tokens; split up to 127 rows, 0.55-0.77 s.
     // A wider span streams the layer. Read per graph build.
     int host_moe_tier_max_rows(const MoeHotTier& tier);
+    // A prompt-width span (from moe_stream_rows_threshold) of a tiered layer on a discrete CUDA device: the tier keeps its
+    // routes and the seam streams the cold ones' experts to the device once each (moe_prompt_cold_routes), instead of the
+    // span streaming the layer's whole routed set (or, where that does not fit beside the tier, every route running on the
+    // host). TS_HOST_MOE_PROMPT_COLD=0 (or a tier's test mode 0) keeps the old way. Read per graph build.
+    bool host_moe_tier_takes_prompt(const MoeHotTier& tier, const HostMoeSegment& hm);
+    // Whether the step's graph allocator placed `t` (its buffer and data are set): a boundary or tier-part tensor whose
+    // consumers reach no output of the step is not placed, and nothing may write it.
+    bool host_moe_tensor_placed(const ggml_tensor* t);
+    // The cold routes of a tiered prompt span (ids / weights / pad [cold_used, seq] from host_moe_split_hot_routes, x
+    // [hidden, seq]) into out [hidden, seq], each cold expert read once and computed on the device or the host, whichever
+    // the measured split gives it (ggml_ops_moe.cpp). False, with nothing written, where it does not apply.
+    bool moe_prompt_cold_routes(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* weights,
+                                const std::uint8_t* pad, int cold_used, float* out);
+    // TS_HOST_MOE_PROMPT_COLD: 0 off, 1 the measured split, 2 every cold expert on the host, 3 every one on the device
+    // (default: reproducible arithmetic run to run).
+    int moe_prompt_cold_mode();
+    // Frees the device staging a prompt pass's split used (end of host_moe_execute_segments); nothing when none ran.
+    void moe_prompt_cold_release_device();
     // The span width from which an offloaded MoE layer streams its routed experts to the accelerator.
     int moe_stream_rows_threshold();
     bool host_expert_io_active();

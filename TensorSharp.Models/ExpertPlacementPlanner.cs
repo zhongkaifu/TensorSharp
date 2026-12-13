@@ -46,11 +46,29 @@ namespace TensorSharp.Models
         {
             try
             {
-                return ModelFileLength.Of(path) + DFlashRingAllowanceBytes;
+                return ModelFileLength.Of(path) + DFlashRingAllowanceBytes + Fp8WideningBytes(path);
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
             {
                 return 0;   // the attach reports the file itself
+            }
+        }
+
+        /// <summary>What a drafter's block-scaled FP8 weights add once widened at load (ModelBase.LoadBlockScaledFp8): a byte
+        /// a value more, as F16 or BF16 (F32's three more where neither holds them exactly is not foreseen here).</summary>
+        private static long Fp8WideningBytes(string path)
+        {
+            try
+            {
+                using var file = new GgufFile(path);
+                long extra = 0;
+                foreach (var t in file.Tensors.Values)
+                    if (t.Type == GgmlTensorType.F8_E4M3) extra += t.NumElements;
+                return extra;
+            }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is NotSupportedException)
+            {
+                return 0;
             }
         }
 
