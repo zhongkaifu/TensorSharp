@@ -77,6 +77,12 @@ internal static class Glm5NextGoldens
 
     private static bool Everywhere(BackendType _) => true;
 
+    /// <summary>The lanes the legacy serves a fixture on. The direct-CUDA engine (<c>--backend cuda</c>) decodes quantized
+    /// expert matrices only (its expert kernels take no F32: it refuses the load by name), so the F32 fixture has no case on
+    /// that lane; the runtime's CUDA lane has no legacy reference there.</summary>
+    internal static Func<BackendType, bool> Serves(string fixture) =>
+        fixture == "g5n-f32" ? (BackendType b) => b != BackendType.Cuda : Everywhere;
+
     /// <summary>The long prompt: past the sparse budget (67 cells) many times over and past the native executor's 1,024-row
     /// micro-batch (<c>TS_GLM_UBATCH</c>'s default), within the fixture's 2,048-token context.</summary>
     internal const int LongPrompt = 1100;
@@ -102,12 +108,12 @@ internal static class Glm5NextGoldens
     /// </summary>
     internal static readonly CaseSpec[] Cases = Fixtures.SelectMany(f => new CaseSpec[]
     {
-        new($"{f}/decode", f, Everywhere, DecodeScript),
-        new($"{f}/sparse", f, Everywhere, m => LongScript(m, null)),
-        new($"{f}/steps-uneven", f, Everywhere, m => LongScript(m, new[] { 37, 300 })),
-        new($"{f}/steps-aligned", f, Everywhere, m => LongScript(m, new[] { 1024 })),
-        new($"{f}/greedy", f, Everywhere, GreedyScript),
-        new($"{f}/spec-rollback", f, Everywhere, SpecRollbackScript),
+        new($"{f}/decode", f, Serves(f), DecodeScript),
+        new($"{f}/sparse", f, Serves(f), m => LongScript(m, null)),
+        new($"{f}/steps-uneven", f, Serves(f), m => LongScript(m, new[] { 37, 300 })),
+        new($"{f}/steps-aligned", f, Serves(f), m => LongScript(m, new[] { 1024 })),
+        new($"{f}/greedy", f, Serves(f), GreedyScript),
+        new($"{f}/spec-rollback", f, Serves(f), SpecRollbackScript),
     }).ToArray();
 
     /// <summary>Deterministic token ids over the 256-token vocabulary (xorshift; no model's argmax, so a near-tie cannot change
