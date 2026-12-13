@@ -107,23 +107,38 @@ namespace TensorSharp.Models
             }
 
             /// <summary>The active request's states after <paramref name="kept"/> rows of the last <paramref name="rows"/>-row verify,
-            /// copied from its verify buffers (0 rows: the live states are still the ones before the window).</summary>
+            /// copied from its verify buffers (0 rows: the live states are still the ones before the window). One commit program per
+            /// whole-layer stage, on that stage's device: each binds its own layers' states.</summary>
             public void Commit(int kept, int rows)
             {
                 if (kept == 0) return;
-                IntPtr key = IntPtr.Zero;
-                for (int layer = 0; layer < _m.Config.NumLayers && key == IntPtr.Zero; layer++)
-                    if (_m.ActiveRecurrentState(layer) is Qwen35RuntimeModel.DeviceGdnState first && first.Verify != null)
-                        key = Identity(first.Verify);
-                if (key == IntPtr.Zero) return;
-                if (!_commits.TryGetValue((key, kept, rows), out IGraphPlan plan))
+                int stages = _m.Mesh.Stages;
+                for (int stage = 0; stage < stages; stage++)
                 {
-                    plan = _m.CompileForDevice(CommitProgram(kept, rows), 0, 0);
-                    _commits[(key, kept, rows)] = plan;
+                    IntPtr key = IntPtr.Zero;
+                    for (int layer = 0; layer < _m.Config.NumLayers && key == IntPtr.Zero; layer++)
+                        if (OnStage(layer, stage) && _m.ActiveRecurrentState(layer) is Qwen35RuntimeModel.DeviceGdnState first && first.Verify != null)
+                            key = Identity(first.Verify);
+                    if (key == IntPtr.Zero) continue;
+                    if (stages > 1) _m.EnterGraphStage(stage);
+                    try
+                    {
+                        if (!_commits.TryGetValue((key, kept, rows), out IGraphPlan plan))
+                        {
+                            plan = _m.CompileForDevice(CommitProgram(kept, rows, stage), stage, 0);
+                            _commits[(key, kept, rows)] = plan;
+                        }
+                        if (!plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty))
+                            throw new InvalidOperationException($"{_m.Config.Architecture} recurrent-state commit failed: {plan.LastError}");
+                    }
+                    finally
+                    {
+                        if (stages > 1) _m.EnterGraphStage(0);
+                    }
                 }
-                if (!plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty))
-                    throw new InvalidOperationException($"{_m.Config.Architecture} recurrent-state commit failed: {plan.LastError}");
             }
+
+            private bool OnStage(int layer, int stage) => _m.OwnsLayer(layer) && _m.Mesh.StageOf(layer) == stage;
 
             /// <summary>Drop the commit programs (the model's graphs were cleared, or it is disposed).</summary>
             public void Clear()
@@ -132,15 +147,16 @@ namespace TensorSharp.Models
                 _commits.Clear();
             }
 
-            /// <summary>Per layer with a verify window: the state after the kept rows from the verify buffer, and the conv window
-            /// after them from the window's history.</summary>
-            private GraphProgram CommitProgram(int kept, int rows)
+            /// <summary>Per layer of <paramref name="stage"/> with a verify window: the state after the kept rows from the verify
+            /// buffer, and the conv window after them from the window's history.</summary>
+            private GraphProgram CommitProgram(int kept, int rows, int stage)
             {
                 var g = new GraphProgramBuilder(record: true);
                 bool inPlace = InPlace;
                 for (int layer = 0; layer < _m.Config.NumLayers; layer++)
                 {
-                    if (_m.ActiveRecurrentState(layer) is not Qwen35RuntimeModel.DeviceGdnState state || state.Verify == null) continue;
+                    if (!OnStage(layer, stage)
+                        || _m.ActiveRecurrentState(layer) is not Qwen35RuntimeModel.DeviceGdnState state || state.Verify == null) continue;
                     long stateFloats = state.StateFloats, stateBytes = stateFloats * F;
                     int cap = state.SnapshotCapacity, convRows = state.ConvRows, channels = state.Channels;
                     int verify = Leaf(g, state.Verify, cap * (state.RowFloats + stateFloats));
