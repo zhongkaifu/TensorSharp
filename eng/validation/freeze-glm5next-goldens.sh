@@ -66,6 +66,8 @@ for lane in "${LANES[@]}"; do
         cpu) check self-cpu "FullyQualifiedName~Glm5NextFrozenGoldensTests.LegacyOnTheManagedBackendReproduces" TS_TEST_GGML_BACKEND=cpu ;;
         ggml_cpu) check self-ggml_cpu "FullyQualifiedName~Glm5NextFrozenGoldensTests.LegacyOnGgmlCpuReproduces" TS_TEST_GGML_BACKEND=cpu ;;
         ggml_metal) check self-ggml_metal "FullyQualifiedName~Glm5NextFrozenGoldensTests.LegacyOnGgmlMetalReproduces" TS_TEST_GGML_BACKEND=metal ;;
+        ggml_cuda) check self-ggml_cuda "FullyQualifiedName~Glm5NextFrozenGoldensTests.LegacyOnGgmlCudaReproduces" TS_TEST_GGML_BACKEND=cuda ;;
+        cuda) check self-cuda "FullyQualifiedName~Glm5NextFrozenGoldensTests.LegacyOnDirectCudaReproduces" TS_TEST_GGML_BACKEND=cpu ;;
         *) echo "(no self-check written for ${lane} yet)" ;;
     esac
 done
