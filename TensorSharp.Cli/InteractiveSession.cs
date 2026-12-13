@@ -981,7 +981,7 @@ namespace TensorSharp.Cli
                 // The reload keeps the placement the session's model was loaded with (its snapshot, not the environment), and
                 // the diffusion load options the CLI resolved.
                 var loaded = CreateModelForReload(modelPath, backend, placement: _model?.Placement,
-                    diffusion: _model?.DiffusionOptions ?? DiffusionOptions);
+                    diffusion: _model?.DiffusionOptions ?? DiffusionOptions, speculation: _specSettings);
                 newModel = loaded.Model;
                 string draftHeadError = loaded.DraftHeadError;
                 if (draftHeadError != null)
@@ -1075,7 +1075,9 @@ namespace TensorSharp.Cli
         /// Construct a replacement model with the process-wide draft-model
         /// configuration and attach any draft weights that load after the trunk.
         /// The delegates are a unit-test seam; production uses the same factory and
-        /// shared attachment loader as initial CLI startup.
+        /// shared attachment loader as initial CLI startup. <paramref name="speculation"/>
+        /// is the session's speculation (a checkpoint's own drafter loads only when it
+        /// drafts with it); null reads the environment when the model asks.
         /// </summary>
         internal static (ModelBase Model, string DraftHeadError) CreateModelForReload(
             string modelPath,
@@ -1083,11 +1085,13 @@ namespace TensorSharp.Cli
             Func<string, BackendType, string, ModelBase> createModel = null,
             DraftHeadAttacher attachDraftHead = null,
             ModelPlacementOptions placement = null,
-            TensorSharp.Models.DiffusionLoadOptions diffusion = null)
+            TensorSharp.Models.DiffusionLoadOptions diffusion = null,
+            SpeculationOptions speculation = null)
         {
             ModelPlacementOptions reloadPlacement = placement ?? ModelPlacementOptions.FromEnvironment();
             createModel ??= (path, selectedBackend, draftPath) =>
-                ModelBase.Create(path, selectedBackend, reloadPlacement, draftModelPath: draftPath, diffusion: diffusion);
+                ModelBase.Create(path, selectedBackend, reloadPlacement, draftModelPath: draftPath, diffusion: diffusion,
+                    speculation: speculation);
             attachDraftHead ??= SpeculativeDraftHeadLoader.TryAttachConfiguredDraftHead;
 
             ModelBase model = null;

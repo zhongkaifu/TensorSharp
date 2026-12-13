@@ -369,6 +369,17 @@ namespace TensorSharp.Server
         }
 
         /// <summary>
+        /// The speculative decoding the host resolved (<c>--spec</c>, <c>--spec-type</c>, <c>--draft-model</c>, then the
+        /// environment): handed to every load (<see cref="ModelLifecycleService.Speculation"/>), where a checkpoint's own drafter
+        /// loads only when it drafts with it. Null reads the environment at each load. Set it before <see cref="LoadModel"/>.
+        /// </summary>
+        public TensorSharp.Runtime.Speculative.SpeculationOptions? Speculation
+        {
+            get => _lifecycle.Speculation;
+            set => _lifecycle.Speculation = value;
+        }
+
+        /// <summary>
         /// The operator's <c>--chat-template-file</c> and the model it applies to (the
         /// host's <c>--model</c>); see <see cref="ModelLifecycleService.ChatTemplateOverride"/>.
         /// Read at load time: set it before <see cref="LoadModel"/>.

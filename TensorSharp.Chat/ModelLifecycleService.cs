@@ -36,7 +36,7 @@ namespace TensorSharp.Server
         }
 
         /// <summary>Test seam: <paramref name="createModel"/> stands in for
-        /// <see cref="ModelBase.Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>.</summary>
+        /// <see cref="ModelBase.Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions, TensorSharp.Runtime.Speculative.SpeculationOptions)"/>.</summary>
         internal ModelLifecycleService(ILogger logger, Func<string, BackendType, ITensorParallelGroup, string, ModelBase> createModel)
         {
             _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
@@ -62,6 +62,15 @@ namespace TensorSharp.Server
         /// <summary>The options the load in progress was given (<see cref="Diffusion"/>, or the environment read once as it began).</summary>
         private TensorSharp.Models.DiffusionLoadOptions _loadDiffusion;
 
+        /// <summary>
+        /// The speculative decoding the host resolved from its flags and environment (<c>--spec</c>, <c>--spec-type</c>,
+        /// <c>--draft-model</c>; the policy its engine runs), handed to every load as
+        /// <see cref="TensorSharp.Models.Architecture.ModelCreateContext.Speculation"/>: a checkpoint's own drafter (a NextN /
+        /// MTP block) loads only when it drafts with it (docs/design/glm53flash-unified.md D25). Null: the <c>TS_SPEC_*</c>
+        /// environment, read at each load when a family asks (a host such as TensorAgent sets it per model before loading).
+        /// </summary>
+        public TensorSharp.Runtime.Speculative.SpeculationOptions Speculation { get; set; }
+
         /// <remarks>A node of a multi-node layer split runs its group's local stages (its GPUs over its stages' <c>--tp</c>),
         /// as the CLI passes its <c>--layer-split</c>.</remarks>
         private ModelBase CreateWithPlacement(string path, BackendType backend, ITensorParallelGroup tpGroup, string draftPath)
@@ -74,7 +83,7 @@ namespace TensorSharp.Server
                     LayerSplitDegree = tpGroup is ILayerSplitGroup layers ? layers.LocalStages : 1,
                 };
             return ModelBase.Create(path, backend, placement, tpGroup, draftPath,
-                _loadDiffusion ?? Diffusion ?? TensorSharp.Models.DiffusionLoadOptions.FromEnvironment());
+                _loadDiffusion ?? Diffusion ?? TensorSharp.Models.DiffusionLoadOptions.FromEnvironment(), Speculation);
         }
 
         public bool IsLoaded => _model != null;
