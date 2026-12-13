@@ -2405,6 +2405,15 @@ namespace TensorSharp.Runtime.Scheduling
                             token = TakePendingOrSample(seq);
                         sampleTicks += Stopwatch.GetTimestamp() - drawn;
                         decoders++;
+                        // A token that ends its request (a stop token, or the last its budget allows) is emitted without a
+                        // forward, as a speculative step's ending anchor is (EmitEndingAnchor): nothing reads the row it would
+                        // compute. Forwarded, it cost every request one more decode step, and its stream waited for it
+                        // (Qwen3.5-4B: 8 steps for 8 tokens at max_tokens 8, the first token coming from the prompt).
+                        if (EndsSequence(_model.Tokenizer, seq, token) || seq.OutputTokens.Count + 1 >= seq.MaxNewTokens)
+                        {
+                            EmitEndingToken(seq, token, results);
+                            continue;
+                        }
                         seq.AppendOutputToken(token);
                         batch.Add((work, new[] { token }, start, token, null, null));
                     }
@@ -4301,6 +4310,13 @@ namespace TensorSharp.Runtime.Scheduling
         private void EmitEndingAnchor(SequenceState seq, SpecSeqContext ctx, int anchor, List<SequenceStepResult> results)
         {
             ctx.PendingNextToken = -1;
+            EmitEndingToken(seq, anchor, results);
+        }
+
+        /// <summary>A token that ends its request, committed and handed on without a forward (the request finishes on it, so
+        /// no step reads the logits its row would compute).</summary>
+        private static void EmitEndingToken(SequenceState seq, int anchor, List<SequenceStepResult> results)
+        {
             seq.PendingDeviceToken = null;
             seq.AppendOutputToken(anchor);
             seq.LastLogits = null;

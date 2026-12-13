@@ -919,6 +919,50 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         }
     }
 
+    /// <summary>A request's last token (here the last its budget allows) is emitted without a forward: the prompt's step gives
+    /// the first token, so a request of N tokens runs N - 1 decode rows, not N, with the same stream.</summary>
+    [Fact]
+    public async Task TheTokenThatEndsARequestIsNotForwarded()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string target = Fixture(qsa: true);
+        int[][] prompts =
+        {
+            Enumerable.Range(0, 24).Select(i => 40 + i % 6).ToArray(),
+            Enumerable.Range(0, 19).Select(i => 50 + (i * 5) % 9).ToArray(),
+        };
+        const int maxNew = 7;
+        using var model = new Qwen4ExpRuntimeModel(target, BackendType.Cpu);
+        var decodeRows = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+        model.ForwardAllocationFailureForTests = (ids, counts) =>
+        {
+            for (int i = 0; i < ids.Count; i++)
+                if (counts[i] == 1) decodeRows.AddOrUpdate(ids[i], 1, (_, n) => n + 1);
+            return false;
+        };
+        var cfg = new TensorSharp.Runtime.Scheduling.SchedulerConfig
+        {
+            MaxNumBatchedTokens = 256, MaxNumRunningSequences = 4, MaxPrefillChunkSize = 16, NumBlocks = 64, BlockSize = 16,
+            EnablePrefixCaching = false, StopRepetition = false,
+        };
+        using var engine = new TensorSharp.Runtime.Scheduling.InferenceEngine(model, cfg,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        var handles = prompts.Select((p, i) => engine.SubmitRequest(new TensorSharp.Runtime.Scheduling.SequenceState($"req{i}", p, maxNew,
+            cfg.BlockSize, SamplingConfig.Greedy))).ToList();
+        int[][] outputs = await Task.WhenAll(handles.Select(async h =>
+        {
+            var tokens = new List<int>();
+            await foreach (int t in h.Tokens.ReadAllAsync()) tokens.Add(t);
+            await h.Completion;
+            return tokens.ToArray();
+        })).WaitAsync(TimeSpan.FromMinutes(3));
+        for (int r = 0; r < prompts.Length; r++)
+        {
+            Assert.Equal(maxNew, outputs[r].Length);
+            Assert.Equal(maxNew - 1, decodeRows.GetValueOrDefault($"req{r}"));
+        }
+    }
+
     /// <summary>The first decode step after a prompt drafts with the MTP head the trunk keeps in step, from the carry (the
     /// hyper-connection streams it chains) the prompt's plain steps left with it, and the speculating streams are plain
     /// decoding's: through the engine's unified step and through a context armed after a plain prompt.</summary>
