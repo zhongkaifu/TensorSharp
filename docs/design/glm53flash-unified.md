@@ -371,6 +371,23 @@ of a pp512, decode GPU-bound in ~1,500 small kernels a token, CUDA-graph capture
 rule (nvcc 13.0.88, the baseline reproduced byte for byte first) - if nothing moved into another module, deleting the `.cu` and
 `.ptx` needs no regeneration of other modules.
 
+### 3.8 G13: the NextN (MTP) head
+
+The checkpoint carries one NextN block (`glm5-next.nextn_predict_layers` = 1, `block_count` = 46: trunk blocks 0-44 and
+the NextN block `blk.45`; read from unsloth/GLM-5.3-Flash-GGUF a38483c8 UD-Q3_K_XL on 2026-12-13). Block 45 holds
+`nextn.eh_proj` [8192 -> 4096], `nextn.enorm`, `nextn.hnorm`, `nextn.shared_head_norm`, an MLA attention block with its own
+pooled DSA indexer and compressor (`attn_q_a/q_b/kv_a_mqa/k_b/v_b`, `indexer.*`, `indexer_compressor_*`), and the
+288-expert MoE FFN with its shared expert; it has **no** `hc_*` weights (the trunk's 4 hyper-connection streams enter it as
+one hidden row). `glm5-next.attention.indexer.index_share_mtp` = true: the MTP layer shares the trunk's indexer selection;
+which selection, and how the 4 HC streams become the `hnorm` input, are pinned against the model's reference code before
+any kernel work (Magnitude's `glm5-next` family, Apache-2.0, may be read for semantics; the GLM-5.x NextN in
+`GlmDsaModel.Speculative.cs` / the native glm-dsa path is the closest in-tree precedent, MLA without HC).
+
+On the runtime it is a draft layer like Qwen 3.6's NextN and DeepSeek V4.1's MTP: `--spec` engages it (embedded drafter),
+its KV and indexer state live beside the trunk's in the slot (checkpoints and rewind carry them), and the verify window
+reuses S5's KDA snapshots. Synthetic fixtures gain a NextN block (the builder writes `blk.<n>.nextn.*`), with an F32 numpy
+reference of one draft step as its oracle (no legacy reference exists).
+
 ## 4. Per-backend lanes
 
 | Lane | Legacy today | Runtime target | Notes |
@@ -515,7 +532,7 @@ cuda, ggml_vulkan). Estimates are agent-days including GPU runs.
 | **S3** Real-weight quality, one family | S2 on ggml_cuda layer split (+ `--n-cpu-moe` where the quant needs it) | §6.1 real weights: greedy, top-10, paired NLL at 4,096 | VM | 3 | S4 |
 | **S4** Serving | slots, unified step, batched decode, prefix cache (class R, prompt-end checkpoints), retention, concurrency | batched == alone (content independence), checkpoint rewind == re-prefill, multi-turn reuse >= legacy's (exact prefix), C = 4 == sequential | Mac + VM | 3 | S3 |
 | **S4b** MLX KDA | the MLX vector-g GDN kernel | MLX synthetic gates; speed vs host loop recorded | Mac | 1 | S5, S7 |
-| **S5** Speculation | n-gram on the runtime family: verify with snapshots (D3), rollback, batched verify | lossless on every lane, the frozen `spec-rollback` case, §6.2 n-gram speed + acceptance on ggml_cuda and cuda | Mac + VM | 2 | S4b, S7 |
+| **S5** Speculation | n-gram and the NextN (MTP) head (§3.8, D13) on the runtime family: verify with snapshots (D3), rollback, batched verify; the NextN block's KV/indexer state in the slot and its checkpoints | lossless on every lane (both drafters), the frozen `spec-rollback` case, the NextN step vs its F32 reference, §6.2 speed + acceptance on ggml_cuda and cuda for n-gram and NextN (NextN against plain decoding and n-gram; recorded beside Magnitude's MTP on the same GGUF) | Mac + VM | 4 | S4b, S7 |
 | **S6** CUDA and performance | executor kernels/fusions where measured faster (KDA prompt path for a vector g on the CUDA executor's WY/chunked kernels; pooled-key and pool-score kernels; HC pre fusion; captured decode); ggml_cuda fused regions only where faster; Metal pooled attention if worthwhile | §6.2/6.3 on ggml_cuda, cuda, ggml_vulkan vs legacy; Metal/MLX speed recorded | VM (+ Mac) | 7 | S7 |
 | **S7** Vision | GLM-OCR tower as a graph program; first a synthetic mmproj + `<|image|>` fixture and its legacy goldens on ggml_cpu / ggml_metal (the legacy's managed text path drops images) | tower rows vs legacy rows (cos >= 0.99999 F32; spread rule on quantized lanes), image answers, encode time <= legacy x 1.02 | Mac + VM | 3 | S4b, S5, S6 |
 | **S8** Multi-GPU and host experts | TP per rank (KDA head shards, replicated indexer/HC), layer split, hybrid, multi-node layer split + TP on ggml_cuda (relayed correctness), `--n-cpu-moe` + auto, `--n-cpu-moe` on `cuda` | TP / layer split == 1 GPU within legacy's own spread; §6.2 vs legacy `--tp N` and `--layer-split N`; host-expert runs == accelerator within bound | VM | 5 | S9 |
@@ -545,7 +562,7 @@ Recommendations for the coordinator (none taken yet):
 | D10 | Capabilities the legacy lacked: `--tp` and `--n-cpu-moe` on `cuda`, concurrency on `cpu` and `cuda`, vision on `cpu`, MLX, any batch width | **Turn them on at S10**, each with its gate; a SharedRuntime contract cannot declare less. This closes the `KnownGaps` rows `glm5next: ContinuousBatching@cpu`, `ContinuousBatching@cuda`, `ExpertOffload@cuda`, `TensorParallel@cuda` and, if S8 serves the hybrid (TP stages inside a layer split, as DeepSeek V4.1), `HybridParallel@cuda/ggml_cuda/ggml_vulkan` |
 | D11 | Retired switches (§9) | **All `TS_GLM_*` read only by Flash code retire through the removed-names registry; names glm-dsa still reads stay** (the native executor serves both), with the docs saying they no longer affect GLM-5.3 Flash |
 | D12 | Legacy defects found in S0 (§2.1 managed indexer/clamp; §5.1 findings) | **Do not fix the legacy**; record them; the runtime is right by construction and the gates say where the legacy is not the reference |
-| D13 | NextN / MTP | **Out of scope** (no engine builds it; llama.cpp neither); a later feature on the runtime's draft-layer hooks |
+| D13 | NextN / MTP | **In scope (user, 2026-12-13; the S0 recommendation, out of scope, is overruled)**: GLM-5.3 Flash's NextN head on the runtime's draft-layer hooks, in S5 (§3.8). No engine of the legacy builds it, so its gates are lossless speculation on every lane, the head's step against an independent F32 reference, and acceptance / speed on real weights against plain decoding and n-gram (and against Magnitude's MTP on the same GGUF, from the Magnitude comparison) |
 | D14 | The glm-dsa half | **Stays bespoke** in this series; the S1 pieces (pooled indexer helper, HC helper) are written so a later glm-dsa migration reuses them |
 | D15 | The Q8_0 median bound on lanes whose legacy chunking spread is tiny (`cpu` 0, `ggml_metal` 8.8e-5: Metal multiplies Q8_0 weights without quantizing the activations) | **A 1e-3 floor** (DeepSeek's managed-lane floor): below it only an implementation equal to the legacy op for op passes, which a runtime that fuses or orders differently cannot be; the F32 fixture keeps the tight bound |
 
