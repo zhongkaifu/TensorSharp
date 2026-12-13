@@ -96,6 +96,13 @@ def round_metrics(run):
         m[f"rss_anon_kib_{key}"] = max((s["proc"].get("RssAnon_kib", 0) for s in sess.get("memory_samples", [])), default=None)
         loaded = next((s for s in sess.get("memory_samples", []) if s["phase"] == "loaded"), None)
         m[f"vram_loaded_mib_{key}"] = loaded.get("gpu_mib") if loaded else None
+    vision = run["sessions"].get("vision", {})
+    if vision.get("images"):
+        m["vision_correct"] = sum(1 for r in vision["images"] if r["correct"])
+        m["vision_ttft_s"] = med(r["ttft_s"] for r in vision["images"])
+        m["vision_prompt_tokens"] = med(r["prompt_tokens"] for r in vision["images"])
+        m["vision_answers"] = [(r["name"], r["content"].strip()[:60], r["correct"]) for r in vision["images"]]
+        m["load_vision_loader_s"] = loader_seconds(vision.get("loader_lines", []))
     m["placement_lines"] = plain.get("placement_lines", [])[:12]
     m["loader_lines"] = plain.get("loader_lines", [])
     m["warnings"] = sorted(set(plain.get("warnings", []) + spec.get("warnings", []) + reuse.get("warnings", [])))[:10]
@@ -140,6 +147,7 @@ def main():
         arm["greedy_identical_across_rounds"] = all(t == texts[0] for t in texts)
         arm["ngram_lossless_every_round"] = all(m["ngram_lossless"] for m in ms)
         arm["greedy_eval_tokens"] = [m["greedy_eval_tokens"] for m in ms]
+        arm["vision_answers"] = [m.get("vision_answers") for m in ms if m.get("vision_answers")]
         arm["placement_lines"] = ms[0]["placement_lines"]
         arm["loader_lines"] = ms[0]["loader_lines"]
         arm["warnings"] = sorted({w for m in ms for w in m["warnings"]})[:10]
@@ -174,6 +182,7 @@ def main():
     rows += [("C=4 aggregate (tok/s)", "conc4_aggregate_tps", 1, 2), ("C=4 aggregate decode (tok/s)", "conc4_aggregate_decode_tps", 1, 2),
              ("n-gram prompts, plain (tok/s)", "ngram_plain_tps", 1, 2), ("n-gram prompts, spec (tok/s)", "ngram_spec_tps", 1, 2),
              ("n-gram acceptance", "ngram_acceptance", 100, 1),
+             ("images answered correctly", "vision_correct", 1, 0), ("image TTFT (ms)", "vision_ttft_s", 1000, 0),
              ("host RSS peak, plain (GiB)", "rss_peak_kib_plain", 1 / 1048576, 1), ("host RSS peak, spec (GiB)", "rss_peak_kib_spec", 1 / 1048576, 1),
              ("host RSS peak, reuse (GiB)", "rss_peak_kib_reuse", 1 / 1048576, 1)]
     lines.append("| metric | " + " | ".join(keys) + " |")

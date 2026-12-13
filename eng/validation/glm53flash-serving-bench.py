@@ -19,6 +19,9 @@ Session "spec" (``--no-prefix-cache --spec --spec-type ngram``; a warm load):
 Session "reuse" (the prefix cache on, its default; no speculation; a warm load):
   * multiturn: a client that sends every reply back as received, three turns over a ~2K-token document: prompt tokens
     served from the cache, TTFT.
+Session "vision" (opt-in: --sessions ...,vision with --mmproj and --media MANIFEST; the prefix cache off, a warm load): the
+labeled images of MANIFEST (eng/minimax-m3-bench-media/manifest.json: file, question, expect_regex) one request each, greedy
+-> the answer, whether it matches, TTFT (the image's encode is inside it) and the prompt tokens.
 Every session runs with MAX_CONTEXT = --max-context (20,480 by default: the 16K prefill fits, and so does --tp 4 once its
 reserve is lowered): left to itself the legacy sizes the context to fill VRAM (561,152 tokens at --layer-split 4), and then
 a second sequence slot no longer fits (2.5 GiB a slot on device 0) and C = 4 runs one request at a time.
@@ -30,9 +33,10 @@ After every phase, idle: per-GPU used memory (nvidia-smi) and the server's RSS (
 
 Usage: glm53flash-serving-bench.py --tree TREE --model SHARD1.gguf --corpus TEXT --placement ggml_cuda-ls4 --out DIR
        [--label base] [--round 1] [--evict] [--port 5180] [--sessions plain,spec,reuse] [--max-context 20480]
-       [--dotnet dotnet] [--quick]
+       [--dotnet dotnet] [--quick] [--mmproj MMPROJ.gguf --media MANIFEST.json]
 """
 import argparse
+import base64
 import glob
 import json
 import os
@@ -146,7 +150,8 @@ class Server:
         scratch = os.path.join(out_dir, f"scratch-{session}")
         os.makedirs(os.path.join(scratch, "prefix-cache"), exist_ok=True)
         os.makedirs(os.path.join(scratch, "studio"), exist_ok=True)
-        cmd = [args.dotnet, dll, "--model", args.model, "--mmproj", "none", "--host", "127.0.0.1", "--port", str(args.port),
+        mmproj = args.mmproj if session == "vision" and args.mmproj else "none"
+        cmd = [args.dotnet, dll, "--model", args.model, "--mmproj", mmproj, "--host", "127.0.0.1", "--port", str(args.port),
                "--no-webui", "--no-multi-agent", "--no-skills",
                "--temperature", "0", "--top-k", "1", "--top-p", "1", "--min-p", "0", "--repeat-penalty", "1", "--seed", "0",
                "--max-tokens", "32768"] + placement_args(args) + extra_args
@@ -443,6 +448,23 @@ def run_spec(server, corpus, rec, results):
     rec.sample("ngram")
 
 
+def run_vision(server, corpus, rec, results):
+    rec.sample("loaded")
+    results["warmup"] = chat(server, [{"role": "user", "content": "Say hello."}], 32)
+    manifest = json.load(open(server.args.media))
+    base = os.path.dirname(os.path.abspath(server.args.media))
+    out = []
+    for it in manifest["images"]:
+        with open(os.path.join(base, it["file"]), "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        r = chat(server, [{"role": "user", "content": it["question"], "images": [b64]}], 512)
+        r.update(name=it["file"], question=it["question"],
+                 correct=re.search(it["expect_regex"], r["content"], re.I) is not None)
+        out.append(r)
+    results["images"] = out
+    rec.sample("vision")
+
+
 def run_reuse(server, corpus, rec, results):
     rec.sample("loaded")
     results["warmup"] = chat(server, [{"role": "user", "content": "Say hello."}], 32)
@@ -466,7 +488,7 @@ def session(args, name, extra, corpus, out_dir, evict_first):
     try:
         res["ready_s"] = srv.wait_ready()
         res["model_name"] = srv.model_name
-        {"plain": run_plain, "spec": run_spec, "reuse": run_reuse}[name](srv, corpus, rec, res)
+        {"plain": run_plain, "spec": run_spec, "reuse": run_reuse, "vision": run_vision}[name](srv, corpus, rec, res)
     except Exception as ex:  # recorded, never a pass
         res["error"] = f"{type(ex).__name__}: {ex}"
     finally:
@@ -496,6 +518,8 @@ def main():
     ap.add_argument("--max-context", type=int, default=20480, help="MAX_CONTEXT for every session; 0 leaves it unset")
     ap.add_argument("--dotnet", default="dotnet")
     ap.add_argument("--quick", action="store_true", help="a smoke run of every phase at a fraction of its size")
+    ap.add_argument("--mmproj", default="", help="the vision companion GGUF (the vision session)")
+    ap.add_argument("--media", default="", help="a labeled image manifest (the vision session)")
     args = ap.parse_args()
     if args.quick:
         global GREEDY_PROMPTS, GREEDY_TOKENS, PREFILL_SIZES, PREFILL_REPEATS, CONC_REPEATS, CONC_TOKENS, NGRAM_PROMPTS, MULTITURN_QUESTIONS
@@ -512,7 +536,8 @@ def main():
     except OSError:
         pass
     for name in args.sessions.split(","):
-        extra = {"plain": ["--no-prefix-cache"], "spec": ["--no-prefix-cache", "--spec", "--spec-type", "ngram"], "reuse": []}[name]
+        extra = {"plain": ["--no-prefix-cache"], "spec": ["--no-prefix-cache", "--spec", "--spec-type", "ngram"], "reuse": [],
+                 "vision": ["--no-prefix-cache"]}[name]
         run["sessions"][name] = session(args, name, extra, corpus, out_dir, evict_first=args.evict and name == "plain")
         with open(os.path.join(out_dir, "result.json"), "w") as f:
             json.dump(run, f, indent=1)
