@@ -14,9 +14,19 @@ namespace TensorSharp.Models
     {
         /// <summary>
         /// The gated delta rule of a family's recurrent layers on device states (<see cref="Qwen35RuntimeModel.DeviceGdnState"/>: a
-        /// short-conv window and the delta state) whose verify windows keep a snapshot of the state after every row, so the commit
-        /// of an accept count copies the kept prefix's state and conv window back with no second forward (Raon-1 nano's RDA layers;
-        /// GLM-5.3 Flash's KDA layers, docs/design/glm53flash-unified.md G1 and D3). The family emits what is its own (the
+        /// short-conv window and the delta state) whose verify windows leave the live state as it was and keep what the commit of
+        /// an accept count needs (Raon-1 nano's RDA layers; GLM-5.3 Flash's KDA layers, docs/design/glm53flash-unified.md G1 and
+        /// D3), in one of two forms, chosen by the state (<see cref="Qwen35RuntimeModel.DeviceGdnState.ReplaysVerifyPrefix"/>):
+        /// <list type="bullet">
+        /// <item><b>Snapshots</b> (Raon's): the state after every row of the window in the state's verify buffer; the commit
+        /// copies the kept prefix's state back (no recurrence), at a whole state a verify row (4 MiB a KDA layer of GLM-5.3 Flash's
+        /// 64 heads of 128) held by every speculating slot.</item>
+        /// <item><b>Saved inputs</b> (GLM-5.3 Flash's KDA commit, D3): the rule's operands of every row (q, k, v, the gate - a
+        /// value a head or a channel - and beta) in the state's saved-input buffer; the commit steps the kept rows again on the
+        /// live state, as the window's recurrence did (the same op, the same snapshot count, so the same kernel and bits), at
+        /// 4 x 128 + 1 values a head a row (128 KiB a GLM-5.3 Flash KDA layer a row) where a snapshot holds 128 x 128 + 128.</item>
+        /// </list>
+        /// Both copy the conv window after the kept rows from the window's conv history. The family emits what is its own (the
         /// projections, the conv kernel, the q/k/v transforms, the gate and beta, the output norm); <see cref="Emit"/> runs one
         /// sequence's rows over its state and <see cref="Commit"/> settles a verify window. One instance per model: it keeps the
         /// commit programs.
@@ -43,7 +53,8 @@ namespace TensorSharp.Models
             /// <paramref name="headDim"/>; returns the rows' outputs [headDim, heads, count]. A decode row or a prompt chunk leaves the
             /// state and the conv window after its last row; a verify window (<see cref="GraphStep.RecurrentSnapshots"/>, more than one
             /// row) leaves them as they were and writes [its rows' outputs | the state after the last row | a row before | ...] into
-            /// the state's verify buffer and its conv inputs into the conv history, which <see cref="Commit"/> reads.
+            /// the state's verify buffer (snapshots) or its rows' operands into the saved-input buffer (saved inputs), and its conv
+            /// inputs into the conv history, which <see cref="Commit"/> reads.
             /// </summary>
             public int Emit(GraphStep step, int s, int layer, int qkv, int convWeight, int heads, int headDim, Operands operands)
             {
@@ -73,23 +84,43 @@ namespace TensorSharp.Models
                 }
 
                 int verify = -1;
+                bool saves = keep && state.ReplaysVerifyPrefix;
                 if (keep)
                 {
                     if (state.EnsureSpecBuffers(count)) _m.NoteGraphBindingsChanged();
-                    verify = step.State(state.Verify, GraphFormat.F32, state.SnapshotCapacity * (state.RowFloats + stateFloats));
+                    if (saves)
+                    {
+                        // The rule's operands of the window's rows, each a region of the buffer's capacity in rows.
+                        SavedRegions r = Regions(state);
+                        int saved = step.State(state.SavedInputs, GraphFormat.F32, state.SavedInputFloats);
+                        void Save(int source, long width, long offset)
+                            => step.Effect(step.Op(GraphOp.Cpy, source, step.View4(saved, width, heads, count, 1, width * F, width * heads * F,
+                                width * heads * count * F, offset * F)));
+                        Save(q4, r.KeyWidth, r.Q);
+                        Save(k4, r.KeyWidth, r.K);
+                        Save(v4, r.ValueWidth, r.V);
+                        Save(g4, r.GateWidth, r.G);
+                        Save(b4, 1, r.Beta);
+                    }
+                    else verify = step.State(state.Verify, GraphFormat.F32, state.SnapshotCapacity * (state.RowFloats + stateFloats));
                 }
                 else
                 {
                     step.Effect(step.Op(GraphOp.Cpy, step.View2(convIn, convRows, channels, (convRows + count) * F, count * F), window));
                 }
+                // A window keeps a state after each of its rows either way (the snapshot count selects the recurrence's kernel:
+                // the saved form's commit steps the kept rows again at the same count, so on the same kernel and to the same bits).
                 int gdn = step.Op(GraphOp.GatedDeltaNet, [q4, k4, v4, g4, b4, s4], [keep ? count : 1]);
                 if (keep)
                 {
-                    // [rows' outputs | state after the last row | state a row before | ...] into the verify buffer, and the
-                    // window's conv inputs into the history the commit reads.
-                    long total = inner * count + stateFloats * count;
-                    int fallback = step.Op(GraphOp.Cpy, step.View2(gdn, total, 1, total * F, 0), step.View2(verify, total, 1, total * F, 0));
-                    step.Alias(gdn, verify, 0, fallback);
+                    // Snapshots: [rows' outputs | state after the last row | state a row before | ...] into the verify buffer (the
+                    // saved form leaves them to the step's own memory); the window's conv inputs into the history the commit reads.
+                    if (!saves)
+                    {
+                        long total = inner * count + stateFloats * count;
+                        int fallback = step.Op(GraphOp.Cpy, step.View2(gdn, total, 1, total * F, 0), step.View2(verify, total, 1, total * F, 0));
+                        step.Alias(gdn, verify, 0, fallback);
+                    }
                     int history = step.State(state.ConvHistory, GraphFormat.F32, convRows + state.SnapshotCapacity, channels);
                     step.Effect(step.Op(GraphOp.Cpy, convIn, step.View2(history, convRows + count, channels, (convRows + count) * F, 0)));
                 }
@@ -107,8 +138,9 @@ namespace TensorSharp.Models
             }
 
             /// <summary>The active request's states after <paramref name="kept"/> rows of the last <paramref name="rows"/>-row verify,
-            /// copied from its verify buffers (0 rows: the live states are still the ones before the window). One commit program per
-            /// whole-layer stage, on that stage's device: each binds its own layers' states.</summary>
+            /// copied from its verify buffers or stepped again from its saved inputs (0 rows: the live states are still the ones
+            /// before the window). One commit program per whole-layer stage, on that stage's device: each binds its own layers'
+            /// states.</summary>
             public void Commit(int kept, int rows)
             {
                 if (kept == 0) return;
@@ -117,8 +149,9 @@ namespace TensorSharp.Models
                 {
                     IntPtr key = IntPtr.Zero;
                     for (int layer = 0; layer < _m.Config.NumLayers && key == IntPtr.Zero; layer++)
-                        if (OnStage(layer, stage) && _m.ActiveRecurrentState(layer) is Qwen35RuntimeModel.DeviceGdnState first && first.Verify != null)
-                            key = Identity(first.Verify);
+                        if (OnStage(layer, stage) && _m.ActiveRecurrentState(layer) is Qwen35RuntimeModel.DeviceGdnState first
+                            && Kept(first) is { } source)
+                            key = Identity(source);
                     if (key == IntPtr.Zero) continue;
                     if (stages > 1) _m.EnterGraphStage(stage);
                     try
@@ -140,6 +173,26 @@ namespace TensorSharp.Models
 
             private bool OnStage(int layer, int stage) => _m.OwnsLayer(layer) && _m.Mesh.StageOf(layer) == stage;
 
+            /// <summary>What a commit reads of <paramref name="state"/>'s last window: its snapshots or its saved inputs (null: no
+            /// window ran on it).</summary>
+            private static Tensor Kept(Qwen35RuntimeModel.DeviceGdnState state)
+                => state.ConvHistory == null ? null : state.ReplaysVerifyPrefix ? state.SavedInputs : state.Verify;
+
+            /// <summary>The saved-input buffer's regions (floats from its start) and widths a head: q and k [cap, heads, key],
+            /// v [cap, heads, value], the gate [cap, heads, gate] (1 or the key width) and beta [cap, heads].</summary>
+            private readonly record struct SavedRegions(long KeyWidth, long ValueWidth, long GateWidth, long Q, long K, long V, long G, long Beta);
+
+            private static SavedRegions Regions(Qwen35RuntimeModel.DeviceGdnState state)
+            {
+                long heads = state.VHeads, cap = state.SnapshotCapacity;
+                long value = state.RowFloats / heads, key = state.StateFloats / state.RowFloats, gate = state.GateFloatsPerRow / heads;
+                if (state.Channels != heads * (2 * key + value) || gate * heads != state.GateFloatsPerRow)
+                    throw new NotSupportedException($"saved delta-rule inputs need q, k and v of one head count ({state.Channels} channels, " +
+                        $"{heads} heads of {key}/{value}, a gate of {state.GateFloatsPerRow})");
+                long q = 0, k = q + cap * heads * key, v = k + cap * heads * key, g = v + cap * heads * value, beta = g + cap * heads * gate;
+                return new SavedRegions(key, value, gate, q, k, v, g, beta);
+            }
+
             /// <summary>Drop the commit programs (the model's graphs were cleared, or it is disposed).</summary>
             public void Clear()
             {
@@ -147,8 +200,9 @@ namespace TensorSharp.Models
                 _commits.Clear();
             }
 
-            /// <summary>Per layer of <paramref name="stage"/> with a verify window: the state after the kept rows from the verify
-            /// buffer, and the conv window after them from the window's history.</summary>
+            /// <summary>Per layer of <paramref name="stage"/> with a verify window: the state after the kept rows (from the verify
+            /// buffer, or the kept rows' saved inputs stepped again on the live state), and the conv window after them from the
+            /// window's history.</summary>
             private GraphProgram CommitProgram(int kept, int rows, int stage)
             {
                 var g = new GraphProgramBuilder(record: true);
@@ -156,16 +210,41 @@ namespace TensorSharp.Models
                 for (int layer = 0; layer < _m.Config.NumLayers; layer++)
                 {
                     if (!OnStage(layer, stage)
-                        || _m.ActiveRecurrentState(layer) is not Qwen35RuntimeModel.DeviceGdnState state || state.Verify == null) continue;
+                        || _m.ActiveRecurrentState(layer) is not Qwen35RuntimeModel.DeviceGdnState state || Kept(state) == null) continue;
                     long stateFloats = state.StateFloats, stateBytes = stateFloats * F;
                     int cap = state.SnapshotCapacity, convRows = state.ConvRows, channels = state.Channels;
-                    int verify = Leaf(g, state.Verify, cap * (state.RowFloats + stateFloats));
-                    long from = state.RowFloats * rows + (rows - kept) * stateFloats;
-                    int source = g.Op(GraphOp.View, [verify], [1, stateFloats, 1, 1, 1, stateBytes, 0, 0, from * F]);
+                    int backing = inPlace ? Leaf(g, state.Backing, state.StateOffset + stateFloats) : -1;
+                    int ssm = inPlace ? -1 : Leaf(g, state.Ssm, state.Ssm.Sizes[2], state.Ssm.Sizes[1], state.Ssm.Sizes[0]);
                     int target = inPlace
-                        ? g.Op(GraphOp.View, stackalloc[] { Leaf(g, state.Backing, state.StateOffset + stateFloats) },
-                            [1, stateFloats, 1, 1, 1, stateBytes, 0, 0, state.StateOffset * F])
-                        : g.Op(GraphOp.Reshape, [Leaf(g, state.Ssm, state.Ssm.Sizes[2], state.Ssm.Sizes[1], state.Ssm.Sizes[0])], [stateFloats]);
+                        ? g.Op(GraphOp.View, stackalloc[] { backing }, [1, stateFloats, 1, 1, 1, stateBytes, 0, 0, state.StateOffset * F])
+                        : g.Op(GraphOp.Reshape, [ssm], [stateFloats]);
+                    int source;
+                    if (state.ReplaysVerifyPrefix)
+                    {
+                        // The kept rows' operands through the rule again from the live state, at the window's snapshot count
+                        // (kept states: the same kernel as the window's), the newest state written back over the one it read.
+                        SavedRegions r = Regions(state);
+                        long heads = state.VHeads;
+                        int saved = Leaf(g, state.SavedInputs, state.SavedInputFloats);
+                        int Region(long width, long offset) => g.Op(GraphOp.View, stackalloc[] { saved },
+                            stackalloc long[] { 4, width, heads, kept, 1, width * F, width * heads * F, width * heads * kept * F, offset * F });
+                        // The live state as the window's step bound it: [key, value, heads, 1].
+                        int live = inPlace
+                            ? g.Op(GraphOp.View, stackalloc[] { backing }, stackalloc long[] { 4, r.KeyWidth, r.ValueWidth, heads, 1, r.KeyWidth * F,
+                                r.KeyWidth * r.ValueWidth * F, stateBytes, state.StateOffset * F })
+                            : g.Op(GraphOp.Reshape, stackalloc[] { ssm }, stackalloc long[] { r.KeyWidth, r.ValueWidth, heads, 1 });
+                        int gdn = g.Op(GraphOp.GatedDeltaNet, stackalloc[]
+                        {
+                            Region(r.KeyWidth, r.Q), Region(r.KeyWidth, r.K), Region(r.ValueWidth, r.V), Region(r.GateWidth, r.G), Region(1, r.Beta), live,
+                        }, stackalloc long[] { kept });
+                        source = g.Op(GraphOp.View, [gdn], [1, stateFloats, 1, 1, 1, stateBytes, 0, 0, kept * state.RowFloats * F]);
+                    }
+                    else
+                    {
+                        int verify = Leaf(g, state.Verify, cap * (state.RowFloats + stateFloats));
+                        long from = state.RowFloats * rows + (rows - kept) * stateFloats;
+                        source = g.Op(GraphOp.View, [verify], [1, stateFloats, 1, 1, 1, stateBytes, 0, 0, from * F]);
+                    }
                     g.Effect(g.Op(GraphOp.Cpy, source, target));
                     int history = Leaf(g, state.ConvHistory, convRows + cap, channels);
                     long pitch = convRows + rows;   // the window wrote its conv inputs at its own pitch

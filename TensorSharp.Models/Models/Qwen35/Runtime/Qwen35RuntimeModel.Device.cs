@@ -264,10 +264,13 @@ namespace TensorSharp.Models
             protected readonly bool _host;
             private readonly Tensor[] _graphTensors;
 
+            /// <param name="gateFloatsPerRow">A row's decay gate in the saved scan inputs (<see cref="SavedInputFloats"/>): 0, one a
+            /// value head (a scalar gate, Qwen 3.5's); a per-channel gate (KDA, GLM-5.3 Flash's) saves vHeads x dk.</param>
             public DeviceGdnState(IAllocator allocator, IGraphExecutor executor, Func<Tensor, IntPtr> hostPointer,
                 int convRows, int channels, int vHeads, int dv, int dk, int backingRows = 1, bool lazyHostZero = false,
-                bool replaysVerifyPrefix = false)
+                bool replaysVerifyPrefix = false, int gateFloatsPerRow = 0)
             {
+                GateFloatsPerRow = gateFloatsPerRow > 0 ? gateFloatsPerRow : vHeads;
                 _hostPointer = hostPointer;
                 _executor = executor;
                 _host = executor?.Capabilities.BindsHostPointers ?? true;
@@ -329,9 +332,13 @@ namespace TensorSharp.Models
                 => ConvHistory == null ? null : (WindowInPlace(rows) || ReplaysVerifyPrefix ? SavedInputs : Verify);
 
             /// <summary>Floats of a window's saved scan inputs: q and k [rows, kHeads, dk], v [rows, vHeads, dv], the gates
-            /// and the betas [rows, vHeads], each a region of <see cref="SavedInputRows"/> rows (the conv channels are q|k|v).</summary>
+            /// [rows, <see cref="GateFloatsPerRow"/>] and the betas [rows, vHeads], each a region of <see cref="SavedInputRows"/> rows
+            /// (the conv channels are q|k|v).</summary>
             public int SavedInputRows => ReplaysVerifyPrefix ? SnapshotCapacity : BackingRows;
-            public long SavedInputFloats => SavedInputRows * ((long)Channels + 2L * VHeads);
+            public long SavedInputFloats => SavedInputRows * ((long)Channels + GateFloatsPerRow + VHeads);
+
+            /// <summary>A row's decay gate in the saved scan inputs: vHeads (a scalar gate) or vHeads x dk (a per-channel one).</summary>
+            public int GateFloatsPerRow { get; }
 
             /// <summary>A retained slot drops its verify buffers: [rows | states] for up to SnapshotCapacity rows is
             /// several GB on a 27B DFlash2 slot, which the prefix cache's budget did not see (a 24 GB A5000 ran out of
