@@ -305,7 +305,7 @@ path costs up to the window width times more device memory per speculating slot.
 saved-input commit for KDA only if S7's memory gate fails.
 
 **MLX:** KDA is a new MLX lane; an MLX kernel for a vector g (the scalar `MlxNative.GatedDelta*` kernels generalized) is S4b's,
-measured against the host loop it replaces.
+measured against the host loop it replaces. **S4b:** `MlxNative.GatedDeltaKda` ([§7.2](#72-s4b-status-the-mlx-kda-kernel)).
 
 ### 3.2 G2: NoPE MLA
 
@@ -514,7 +514,8 @@ Lanes are never compared with each other, except where D1 names the reference.
   * **M (MLX F32):** MLX's F32 products truncate to TF32 on M5: held to twice the widest F32 distance between the frozen native
     lanes where they select alike (1.97e-3), beside the cross-backend rule (printed). **M2:** at most two outputs or a tenth of a
     case where TF32 flips a near-tied pool or expert, none past 0.6. Evidence: with `MLX_ENABLE_TF32=0` (a diagnostic run, not a
-    test setting) every MLX F32 output met the cross-backend rule at 4.4e-5..6.4e-5.
+    test setting) every MLX F32 output met the cross-backend rule at 4.4e-5..6.4e-5. S4b (D17): the router, `indexer.proj` and HC
+    mixes exact on MLX leave both needed ([§7.2](#72-s4b-status-the-mlx-kda-kernel)); M and M2 stay.
 * **Near-tie rule:** a parting is a near-tie when our token is in the legacy's frozen top 4 at that step and less than the lane's
   tie bound below the legacy's token: synthetic 2x the lane's chunking spread times the largest logit; real weights 0.05 nat
   until the VM's F32 reference gives a TieBound per lane. Pooled top-k flips at near-tied pool scores (0.14% apart flipped a pool
@@ -561,7 +562,7 @@ cuda, ggml_vulkan). Estimates are agent-days including GPU runs.
 | **S2** Text family, one device (**done**, [§7.1](#71-s2-status-the-text-family-on-one-device)) | `Glm5NextRuntimeModel`: KDA, NoPE MLA K=V, pooled indexer (D5's at-selection form), Sinkhorn HC, sigmoid MoE + clamps, stream-mean head; behind a test seam (the descriptor still builds the legacy); the NextN block's tensors skipped (S5 attaches it); the KDA plumbing shared with Raon (`DeltaRuleSnapshots`) | §6.1 synthetic on cpu, ggml_cpu, ggml_metal (+ MLX as a new lane at host-loop speed), with the S2 allowances | Mac | 6 | - |
 | **S3** Real-weight quality, one family | S2 on ggml_cuda layer split (+ `--n-cpu-moe` where the quant needs it) | §6.1 real weights: greedy, top-10, paired NLL at 4,096 | VM | 3 | S4 |
 | **S4** Serving | slots, unified step, batched decode, prefix cache (class R, prompt-end checkpoints), retention, concurrency | batched == alone (content independence), checkpoint rewind == re-prefill, multi-turn reuse >= legacy's (exact prefix), C = 4 == sequential | Mac + VM | 3 | S3 |
-| **S4b** MLX KDA | the MLX vector-g GDN kernel | MLX synthetic gates; speed vs host loop recorded | Mac | 1 | S5, S7 |
+| **S4b** MLX KDA (**done**, [§7.2](#72-s4b-status-the-mlx-kda-kernel)) | the MLX vector-g GDN kernel | MLX synthetic gates; speed vs host loop recorded | Mac | 1 | S5, S7 |
 | **S5** Speculation | n-gram and the NextN (MTP) head (§3.8, D13) on the runtime family: verify with snapshots (D3), rollback, batched verify; the NextN block's KV/indexer state in the slot and its checkpoints | lossless on every lane (both drafters), the frozen `spec-rollback` case, the NextN step vs its F32 reference, §6.2 speed + acceptance on ggml_cuda and cuda for n-gram and NextN (NextN against plain decoding and n-gram; recorded beside Magnitude's MTP on the same GGUF) | Mac + VM | 4 | S4b, S7 |
 | **S6** CUDA and performance | executor kernels/fusions where measured faster (KDA prompt path for a vector g on the CUDA executor's WY/chunked kernels; pooled-key and pool-score kernels; HC pre fusion; captured decode); ggml_cuda fused regions only where faster; Metal pooled attention if worthwhile | §6.2/6.3 on ggml_cuda, cuda, ggml_vulkan vs legacy; Metal/MLX speed recorded | VM (+ Mac) | 7 | S7 |
 | **S7** Vision | GLM-OCR tower as a graph program; first a synthetic mmproj + `<|image|>` fixture and its legacy goldens on ggml_cpu / ggml_metal (the legacy's managed text path drops images) | tower rows vs legacy rows (cos >= 0.99999 F32; spread rule on quantized lanes), image answers, encode time <= legacy x 1.02 | Mac + VM | 3 | S4b, S5, S6 |
@@ -612,6 +613,49 @@ than the quantized tensors on the real model's 11 MLA layers (S9 measures; S3 mu
 from the legacy's there (it quantized the queries for those products). Not run: CUDA, Vulkan and direct CUDA lanes (VM); real
 weights (S3).
 
+### 7.2 S4b status: the MLX KDA kernel
+
+Branch `wip/glm53-s4b` (from 10117c4d), commit ee03c3a3. MLX ran KDA's gated delta rule on the host (the executor declined a
+vector g): at the real model's 64 heads of 128, 7-8 ms a layer a decode row (~250 ms a token over 34 layers) and 665 ms a 128-row
+prompt chunk. `MlxNative.GatedDeltaKda` (`MlxNative.KdaKernels.cs`, TensorSharp-owned Metal kernels through MLX's custom-kernel
+API) takes ggml's operands as they are (q unscaled, g as log decays, outputs scaled by 1/sqrt(S)) in ggml-cpu's order, exp(g) by
+`metal::precise::exp`: a per-row kernel (one simdgroup a value row, the key channels in registers, T a runtime scalar) for decode
+rows and, writing every row's state, for `DeltaRuleSnapshots`' verify windows; the blocked prefill layout of the scalar path with
+exp(g) staged per row and channel for prompt chunks. An MLX op composition of the decode step (exp, broadcast multiply, three
+batched products) measured ~3x slower a step (32 chained steps at 64 heads: 10.1-11.9 ms against 4.0-5.1 ms, uploads included)
+and rounds at TF32. Raon-1 nano emits the same op but refuses MLX (its descriptor), so nothing of Raon's changes.
+
+* **Conformance** (`GraphGlm5NextOpsConformanceTests`, 8 shapes incl. 64 heads and a 40-row chunk): largest difference over the
+  largest value 1.5e-7 from the double reference and 2.1e-7 from ggml-cpu (bound 1e-6; the host loop it replaces: 3-4e-7), and
+  other bits than the loop on every shape (`MlxGraphExecutor.KdaOnHostForTests`); a mutation of the decay failed all 8.
+* **MLX gates** (`Glm5NextRuntimeGoldensTests`, 14/14 with M/M2): F32 worst 1.0e-3 (design 5.87e-4 met on `greedy` only, as S2),
+  the two TF32 flips in `g5n-f32/spec-rollback` (2.3e-2, 2.5e-2); Q8_0 within Q1/Q2 (0.01-0.15x the legacy's distance from exact);
+  greedy F32 40/40, Q8_0 parting at step 4 at a near-tie (as S2); speculative rounds 0,1,2,3,0,1 on both fixtures. MLX chunking
+  spread 7.1e-5 / 2.5e-5 F32.
+* **Speed** (`Glm5NextMlxSpeedTests`, 6 rounds ABBA, median (min..max), two runs): `g5n` prompt 512 tokens 62,595 (57,887..
+  66,677) and 65,135 (62,863..66,623) tok/s against the loop's 3,589 and 3,751, x17.4; decode at positions 48..111 299.1
+  (272.2..305.5) and 283.9 (268.4..308.3) against 183.8 and 197.7, x1.63 and x1.44; `g5n-f32` prompt x18.2 / x18.6, decode x1.46 /
+  x1.41. One layer at 64 heads, a program run each (upload, op, download), median of 7 ABBA: decode row 1.6-2.1 against 6.5-8.4
+  ms, a 4-row verify keeping its states 4.8-5.3 against 25.2-25.6 ms, 128 rows 7.7-9.6 against 660-665 ms, 512 rows 15.8-19.1
+  against 2,645-2,653 ms.
+* **D17:** the router (`ffn_gate_inp`), `indexer.proj` and the HC mixes (`hc_*_fn`) with F32 operands on MLX (the
+  `ExactFloatRowProducts` hook given an MLX branch, `GraphProductPrecision.F32Operands`, the executor's three-GEMM split) leave the
+  F32 fixture past 5.87e-4 at 1-8 outputs a case (worst 1.0e-3) and both TF32 flips in place, and decode on the F32 fixture ran at
+  0.897 / 0.953 / 0.915 of TF32's (three ABBA runs; the Q8_0 fixture, where only the router and `indexer.proj` are F32: 0.945 /
+  0.948 / 1.017). So M and M2 stay and the change is not kept (its patch and logs in `artifacts/glm53/s4b/`). Diagnostic: every
+  2-D float product exact removes the flips and meets 5.87e-4 but for one output (5.98e-4), at 0.846 of decode on the F32
+  fixture; what then still runs at TF32 is MLX's SDPA and the 3-D F32 products (`attn_k_b` / `attn_v_b`, the F32 expert stacks).
+* `RuntimeFamilyDigestTests` (10117c4d against ee03c3a3, cpu and metal pins): 70 of 72 lines a pin byte for byte (base = S2's),
+  `qwen35-dense`/`qwen35-moe` on MLX included (the scalar path, its result assembly now shared); only `glm5next` and
+  `glm5next-sparse` on MLX change (the kernels replace the host loop); `raon1nano` on MLX is still the descriptor's refusal.
+* Full Mac suites at ee03c3a3 (one `dotnet test` per pin): **cpu 0 failed**, 15,399 passed, 1,449 skipped, 16,848 total (S2's
+  da30af41: 0 / 15,388 / 1,449 / 16,837); **metal 0 failed**, 15,349 passed, 1,490 skipped, 16,839 total (S2: 0 / 15,338 / 1,490 /
+  16,828). The +11 a pin are S4b's (the two new KDA shapes across the executors' theories, the 512-row speed case, the family's
+  speed bench).
+
+Not run: Raon-1 nano on MLX (refused by its descriptor); real weights on MLX (no checkpoint fits the Mac, D2); the kernels on a
+device other than the M5 Pro.
+
 ## 8. Decisions
 
 Recommendations for the coordinator (none taken yet):
@@ -634,7 +678,7 @@ Recommendations for the coordinator (none taken yet):
 | D14 | The glm-dsa half | **Stays bespoke** in this series; the S1 pieces (pooled indexer helper, HC helper) are written so a later glm-dsa migration reuses them |
 | D15 | The Q8_0 median bound on lanes whose legacy chunking spread is tiny (`cpu` 0, `ggml_metal` 8.8e-5: Metal multiplies Q8_0 weights without quantizing the activations) | **A 1e-3 floor** (DeepSeek's managed-lane floor): below it only an implementation equal to the legacy op for op passes, which a runtime that fuses or orders differently cannot be; the F32 fixture keeps the tight bound. S2: the floor holds on `ggml_metal` but not on the CPU lanes, whose activation rounding puts two implementations ~8e-3 apart; the gate applied is allowance Q1 (§6.1); decided in D16 |
 | D16 | S2's Q8_0 allowances on the CPU lanes: Q1 (the median gate as non-inferiority from the exact F32-product run, within 1.2x of the legacy's own distance from it) and Q2 (at most two outputs or a tenth of a case past 4x, none past 0.6) | **Coordinator 2026-12-13: accepted on `cpu` and `ggml_cpu`** (DeepSeek's S2 rules): the frozen legacy's own `cpu`~`ggml_cpu` dense medians (7.9e-3..8.7e-3) already exceed the 7.8e-3 spread, so only an op-for-op copy passes the design median there, and the runtime is as close to exact as the legacy (0.88-1.06x). `ggml_metal` keeps the design bound (it passes). The binding quality gate stays S3's real-weight paired NLL and top-10 |
-| D17 | S2's MLX allowances M (1.97e-3 on the F32 fixture) and M2 (two TF32 flips at 2.5e-2), MLX having no legacy | **Accepted for the synthetic gates, provisionally.** With TF32 off every MLX output passes the design, so the family's arithmetic is right; the risk is TF32 in the selection-driving F32 products (router, `indexer.proj` scores, the HC mixes). **S4b measures** those products exact on MLX (the `ExactFloatRowProducts` hook): if decode is <= 2% slower, they go exact and M/M2 are dropped; otherwise M/M2 stay, recorded with the cost |
+| D17 | S2's MLX allowances M (1.97e-3 on the F32 fixture) and M2 (two TF32 flips at 2.5e-2), MLX having no legacy | **Accepted for the synthetic gates, provisionally.** With TF32 off every MLX output passes the design, so the family's arithmetic is right; the risk is TF32 in the selection-driving F32 products (router, `indexer.proj` scores, the HC mixes). **S4b measures** those products exact on MLX (the `ExactFloatRowProducts` hook): if decode is <= 2% slower, they go exact and M/M2 are dropped; otherwise M/M2 stay, recorded with the cost. **S4b outcome: M/M2 stay**, the products are not made exact: exact, they leave the F32 fixture past 5.87e-4 (1-8 outputs a case, worst 1.0e-3) and both TF32 flips in place, and cost 4.7-10.3% of decode on the F32 fixture (§7.2) |
 | D18 | D1's dense regime: the managed legacy's ends at 64 cells (`top_k`), not 67 | **Accepted** (measured): the `cpu` lane is held to its own frozen values through the greedy case's 17th output, to `ggml_cpu`'s after |
 | D19 | `attn_k_b` / `attn_v_b` loaded dequantized to F32 (about 0.7 GB more on the 11 MLA layers; the Q8_0 lanes' arithmetic there differs from the legacy's) | **Accepted for S3** if the real model fits the 4x A40 layer split with it; S3's NLL is the quality check. **S9 owns the memory side**: within §6.3's weight-memory gate it stays; past it, a quantized 3-D product path (a shared-layer change, digest-gated) is built before S10 |
 | D20 | `DeltaRuleSnapshots` lifted from Raon-1 nano into the shared runtime (shared code outside GLM) | **Confirmed**: one implementation per algorithm in the shared layer; Raon's digest identical before and after, its suite 19/19, both full Mac suites 0 failed |
