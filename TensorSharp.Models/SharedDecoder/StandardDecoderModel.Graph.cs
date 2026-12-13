@@ -47,8 +47,11 @@ namespace TensorSharp.Models
         /// the family has none the graph can express (the step then runs per op).</summary>
         protected virtual RotarySpec GraphRotary => null;
 
-        /// <summary>The family's attention carries no positional encoding (Nemotron-H: the recurrent layers carry position), so
-        /// it lowers with no <see cref="GraphRotary"/> and the default <see cref="EmitQueryKey"/> leaves Q and K as projected.</summary>
+        /// <summary>The family's attention carries no positional encoding (NoPE: Nemotron-H's attention layers, GLM-5.3 Flash's
+        /// MLA layers; their recurrent layers carry position), so it lowers with no <see cref="GraphRotary"/> and the default
+        /// <see cref="EmitQueryKey"/> leaves Q and K as projected. This is how a family says NoPE: a <see cref="RotarySpec"/>
+        /// rotates at least two dimensions (it has no zero-width form), and a family whose layers mix rotated and NoPE attention
+        /// rotates in its own <see cref="EmitQueryKey"/>.</summary>
         protected virtual bool AttentionIsPositionless => false;
 
         /// <summary>
