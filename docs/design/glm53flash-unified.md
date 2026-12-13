@@ -1,0 +1,619 @@
+# GLM-5.3 Flash on the unified runtime and tensor executors
+
+Status: **stage S0's Mac part (this design + the legacy frozen on the Mac's synthetic lanes) done on
+`feature/glm53flash-unified`**, cut from `main` 94e7ffdc (after #487); S0's VM part (real-weight baselines, the CUDA/Vulkan
+synthetic lanes) is not run yet. Written 2026-12-13. ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with
+`TENSORSHARP_GGML_NO_UPDATE=1`. Every statement about TensorSharp comes from the code at 94e7ffdc unless it names a record;
+statements about CUDA speed and real-weight quality come from earlier campaigns' records (`docs/models/glm.md`, the
+2026-09-30 direct-CUDA campaign) until stage S0's VM part re-measures them.
+
+This document covers one piece of work, in stages:
+
+1. Move GLM-5.3 Flash (GGUF `glm5next`, alias `glm5-next`) onto the shared decoder runtime ([unified-execution.md](unified-execution.md):
+   `StandardDecoderModel`, the graph IR in `TensorSharp.Core/Graph`, the executor plugins): text, vision, n-gram speculation,
+   layer split, tensor parallelism, multi-node, host experts, KV reuse, concurrent requests, every serving surface.
+2. Show that it has no quality or performance regression against today's engines on every backend they serve.
+3. Delete the Flash-only legacy (managed, native ggml, direct CUDA), its exports, switches and settings; retired names go
+   through the removed-names registry as hard errors naming the replacement.
+
+**Out of scope: `glm-dsa`** (GLM-5.2 and the non-Flash GLM-5.3). The same managed class (`GlmDsaModel`) and the same native
+executor (`ggml_ops_glm_dsa.cpp`) serve it; they stay, minus their Flash-only branches. A later campaign may migrate glm-dsa
+too; nothing here should make that harder (the pooled indexer, Sinkhorn HC and sigmoid MoE pieces are written as shared
+runtime pieces, not Flash-private code).
+
+[§1](#1-todays-glm-53-flash-path) is today's path, [§2](#2-inventory-of-the-legacy-surface) the inventory,
+[§3](#3-mapping-onto-the-shared-runtime) the mapping per feature, [§4](#4-per-backend-lanes) the lanes,
+[§5](#5-the-legacy-baseline-stage-s0) the baseline, [§6](#6-gates) the gates, [§7](#7-stages) the stages,
+[§8](#8-decisions) the decisions, [§9](#9-options-and-settings) the switch clean-up, [§10](#10-tests) the tests and
+[§11](#11-hardware-risks-and-open-questions) hardware, risks and open questions.
+
+---
+
+## 1. Today's GLM-5.3 Flash path
+
+`GlmDsaArchitecture.FlashDescriptor` (id `glm5next`, aliases `glm5next`/`glm5-next`) builds `GlmDsaModel`, a bespoke family
+(`ServingImplementation.Bespoke`) shared with `glm-dsa`. The constructor (`GlmDsaModel.cs:167-244`) picks one of three engines
+by `--backend` and one switch:
+
+| `--backend` | Engine | Notes |
+|---|---|---|
+| `cpu` | managed per-op path (`GlmDsaModel.Glm5Next.cs` `ForwardCoreGlm5Next`, shared `Attention`/`Moe`) | "correct rather than fast"; one sequence (no slots); n-gram speculation with host-array KDA snapshots. **Not the native algorithm past the sparse budget** (below) |
+| `ggml_cpu`, `ggml_metal`, `ggml_cuda`, `ggml_vulkan` | native whole-model executor `ggml_ops_glm_dsa.cpp` (`build_g5n`, `TSGgml_Glm*`) | slots, fused batched decode (2-16 rows), graph LRU, local `--tp` (segmented rank graphs, NCCL/host reduce), `--layer-split` (CUDA/Vulkan), multi-node TP and layer split (ggml_cuda), `--n-cpu-moe`, vision row override, n-gram verify with device KDA snapshots. `TS_GLM_NATIVE=0` selects the managed path on a GGML backend instead |
+| `cuda` | direct CUDA `GlmDsaCudaExecutor` -> `GlmCudaEngine` (`TensorSharp.Backends.Cuda/Glm/*`, `tensorsharp_glm_kernels.cu`) | local layer split, slots, batched decode, CUDA-graph decode, F16 prefill weight copies; every routed expert in VRAM; vision encoded on the managed CPU path; n-gram verify (<= 65 rows) |
+| `mlx` | none (refused: not in the contract's backends) | - |
+
+The model (records: `docs/models/glm.md` §"GLM-5.3-Flash", the benchmark config's GGUF notes): 320B parameters, 46 blocks = 45
+trunk + 1 NextN (the NextN block is **not built** by any engine; llama.cpp leaves it unimplemented too), vocabulary 154,880.
+
+* **KDA** on 34 of 45 trunk layers (`attention.head_count_kv[l] == 0`): 64 heads x 128; separate `attn_q/k/v`, each through
+  its own short causal conv (kernel 4, `ssm_conv1d_q/k/v`) and SiLU; per-head L2 norm (eps 1e-6); beta = sigmoid(`ssm_beta·x`);
+  **per-channel** decay `g = exp(lb · sigmoid((f_b·f_a·x + dt) · exp(A_log)))`, `lb` = `kda.gate_lower_bound` (-5),
+  `ssm_a` = -exp(A_log); the gated delta rule; per-head RMS norm (`ssm_norm`) times sigmoid of a low-rank gate
+  (`ssm_g_b·ssm_g_a·x`); `attn_output`.
+* **MLA + pooled DSA** on 11 layers (3, 7, ..., 43): **NoPE** (`rope.dimension_count` 0), absorbed form: the 512-wide latent is
+  the whole cache row (K = V), scale `1/sqrt(key_length_mla)` = 1/16. Per layer a lightning indexer whose keys
+  (`LayerNorm(indexer.attn_k·x)`, weight + bias) and compressor gate (`indexer_compressor_gate·x`) are cached per cell; a pool
+  of `kpool` = 4 cells is compressed by a softmax over its members' gates plus a per-slot position embedding
+  (`indexer_compressor_ape`); queries `indexer.attn_q_b·q_a` (NoPE), head weights `indexer.proj·x / sqrt(D·H)`; **top-k over
+  pools** (`top_k / kpool` = 512 pools) expanded to their cells, the query's own incomplete trailing pool always attended;
+  dense while a row sees at most `top_k + kpool - 1` = 2,051 cells.
+* **Sinkhorn hyper-connections** around every sublayer, 4 streams (the DeepSeek-V4 mHC recipe: `hc_*_fn/scale/base`, pre =
+  sigmoid + eps, post = 2·sigmoid, comb = softmax + eps then 20 Sinkhorn iterations), embedding replicated x4, head = the
+  **unweighted stream mean** before `output_norm`.
+* **MoE**: 288 routed experts top-8, sigmoid gating with a selection bias (`exp_probs_b`), weights renormalized and scaled
+  x2.5, one shared expert; leading dense layers; **clamped SwiGLU** (limit 10: `up` in [-L, L], `gate` <= L) on every FFN,
+  dense and shared included (`swiglu_clamp_exp/shexp`).
+* **Vision**: a GLM-OCR ViT companion (`mmproj-BF16.gguf`, `clip.projector_type = glm5next`, 24 blocks, 448 px, patch 14);
+  image rows override `<|image|>` placeholders (the text tower is NoPE: no MRoPE bookkeeping).
+
+Published files (Hugging Face `unsloth/GLM-5.3-Flash-GGUF`, sizes read from the hub API on 2026-12-13, `main`): UD-Q2_K_XL
+108,720,071,427 bytes (101.3 GiB, 4 shards; the repo's pinned preset), UD-Q3_K_XL 147,535,922,080 (137.4 GiB, 4 shards),
+**UD-Q4_K_XL 199,707,321,472 (186.0 GiB, 6 shards)**, mmproj-BF16 1,164,010,080.
+
+## 2. Inventory of the legacy surface
+
+Paths are relative to the repository root. "Flash-only" = deletable after the switch; "shared" = kept for glm-dsa (its Flash
+branches removed); line ranges are at 94e7ffdc.
+
+### 2.1 Managed model (`TensorSharp.Models/Models/GlmDsa/`, 22 files, 6,179 lines)
+
+| File (lines) | Verdict | What / Flash parts |
+|---|---|---|
+| `GlmDsaArchitecture.cs` (105) | shared | `FlashDescriptor` (33-45), `CreateFlash` (84-86) and the `flash:` branches of `GlmServing` are Flash-only; registry entry `Architecture/BuiltInArchitectures.cs:53` |
+| `GlmDsaModel.cs` (826) | shared | Flash-only members: `Config.Architecture = "glm5next"` (196), `ParseGlm5NextConfig` call (215), `SupportsKVCacheTruncation => !IsGlm5NextArch` (252), the `kda=…|hc=…` part of `KVStateFingerprint` (272), `ResolveIndexerTypes` Flash branch (370-384), recurrent skip in `BuildLayerNames` (481-482), `_ropeDim > 0` guard in `InitCaches` (558), `ResetKdaState`/`Glm5NextInvalidateSnapshot` in `ResetKVCacheCore` (639-647), `IsGlm5Next` dispatch in `ForwardCore` (671) and `PrefillWithoutLogits` (763-771) |
+| `GlmDsaModel.Glm5Next.cs` (736) | **Flash-only** | config + KDA state (42-125), hyper-connected block and forward (144-242), Sinkhorn HC (257-525), `KdaLayer`/`KdaConvStep`/`L2NormPerHead` (528-736) |
+| `GlmDsaModel.Glm5NextSpeculative.cs` (256) | **Flash-only** | KDA snapshot/restore/rewind for managed and native paths, `SpecForwardGlm5Next`; `IsFlashArchitecture` (53) is called by shared code and moves before deletion |
+| `GlmDsaModel.Cuda.cs` (54), `GlmDsaCudaExecutor.cs` (243) | **Flash-only** | `DirectCudaApplies`, `ValidateDirectCuda` (65,536 context cap), `IGlmExecutor` over `GlmCudaEngine` |
+| `GlmDsaModel.Vision.cs` (83), `GlmDsaModel.Multimodal.cs` (24), `GlmNextVisionEncoder.cs` (732), `GlmNextImageProcessor.cs` (257), `GlmNextMultimodalPrompt.cs` (80) | **Flash-only** (glm-dsa has no vision) | encoder (managed per block, or one native graph `TSGgml_GlmVisionEncoderF32` under a `GgmlAllocator`), Pillow-style processor, `<|image|>` expansion. **The processor and the prompt expander stay** (moved under the runtime family) |
+| `GlmDsaModel.Distributed.cs` (106) | mixed | `LoadDistributedNative` (62-99) and `ValidateNativeDistributedGroup` (44-60) Flash-only; `CleanupFailedConstruction`, `RefuseUnmirroredGlmOperation`, `IsDistributedGlm` become trivial |
+| `GlmDsaModel.Native.cs` (318), `IGlmExecutor.cs` (106) | shared | native load/forward/reset/rewind; `QueueVisionRows`, `ClearVisionRows`, `KdaStateCapture/Restore` and executor kind "cuda" are Flash-only |
+| `GlmDsaModel.Attention.cs` (584) | shared (glm-dsa core) | NoPE branches for glm5next (`nopeOnly` 118-~215, `_ropeDim > 0` guards 279-285, 322-327) |
+| `GlmDsaModel.Moe.cs` (320), `.PerSeqCache.cs` (293), `.PrefixCache.cs` (244), `.TensorParallel.cs` (55), `.Debug.cs` (89), `.Speculative.cs` (527), `.SpeculativeNative.cs` (141) | shared | `.Speculative.cs` has `IsGlm5NextArch` branches (176, 186, 231-250, 279-283); NextN/MTP is glm-dsa only |
+
+**Legacy defect found in S0 (D13-style, not fixed):** the managed Flash path parses `attention.indexer.kpool` but never uses
+it. `Attention()` runs glm-dsa's per-cell indexer and ignores `indexer_compressor_gate` and `indexer_compressor_ape`, and the
+FFNs apply no `swiglu_clamp_*`. Past the sparse budget the managed `cpu` lane is therefore a different algorithm from the
+native executor, and so is any FFN whose activations reach the clamp. The frozen goldens measure the consequence
+([§5.1](#51-synthetic-fixtures-and-frozen-goldens-mac-done)).
+
+### 2.2 Native whole-model executor (`TensorSharp.GGML.Native/ggml_ops_glm_dsa.cpp`, 7,336 lines)
+
+| Lines | Section | Verdict |
+|---|---|---|
+| 123-317 | `glm_hparams`, `glm_layer_weights`, `glm_layer`, `glm_slot` | shared; g5n block (151-166), KDA (210-225), HC (227-233), compressor (235-237) fields and slot KDA state Flash-only |
+| 372-415, 740-798 | `glm_tp_comm`, `init_glm_tp_comm` (NCCL/host reduce for segmented TP) | **Flash-only** |
+| 491-726 | `glm_model` | shared; `cross_node`, `pipeline`, `replicated_tp_attention`, `kda_snapshot`, `hc_native`, `tp_fused`, `tp_comm`, `embd_ovr` Flash-only |
+| 802-1580 | GGUF helpers, shard resolution, loader/mmap/upload (`glm_file_strip.h`), slot sizing/alloc | shared; KDA slot state (1376-1410) Flash-only |
+| 1598-3331 | `glm_load` | shared; g5n hparams 1786-1843, KDA/HC/compressor weights 2637-~2833, HC native-op probe 3089-3104, segmented TP enable 3107-3135 Flash-only |
+| 3642-3981 | `build_kda_bd`, `build_indexer_g5n_bd`, `build_topk_mask_g5n_1`, `build_batched_g5n` (batched decode) | **Flash-only** |
+| 4278-4620 | MLA attention, SwiGLU (clamp 4424-4427 Flash), dense/shared/routed MoE | shared |
+| 4620-4983 | HC (`hc_affine`, `build_hc_pre(_op)`, `build_hc_post`, `hc_mean`), `build_kda`, `build_indexer_g5n`, `build_topk_mask_g5n` | **Flash-only** |
+| 4993-5386 | `build_g5n_rank` (segmented rank-local TP), `build_g5n` (one device, layer split, monolithic TP, vision override at 5213) | **Flash-only** |
+| 5983-6587 | graph cache, `fused_rank_graph`, `glm_tp_host_reduce`, `execute_fused_tp` (6211-6347), `glm_pipeline_hidden` (6347-6378), `forward_ubatch` | shared; the fused-TP, multi-node pipeline and sparse-g5n branches Flash-only |
+| 6672-7066 | exports | see §2.3 |
+| 7068-7322 | KDA snapshot arena (capture/restore, test fault hook) | **Flash-only** |
+
+Ops it calls (upstream ggml): KDA `ggml_gated_delta_net_ext(q, k, v, g[hd,H,T,1], beta, s, NULL x4, false)` (3710, 4807);
+short conv `tsg::ssm_conv_any` (wraps `ggml_ssm_conv`, shared helper) + `ggml_silu`; HC `ggml_dsv4_hc_comb` always,
+`ggml_dsv4_hc_pre/post` after a load probe, else a mul_mat decomposition; indexer `ggml_lightning_indexer` (pooled keys F32
+with a pool-bias mask) + `ggml_top_k`, pooling composed (`get_rows`, softmax over gate + ape, `sum_rows`, top-k over pools,
+`get_rows` expand); the top-k mask composed from `ggml_fill`/`set_rows` (upstream `ggml_top_k_mask` is not used);
+`ggml_argsort_top_k` (routing), `ggml_mul_mat_id`, `ggml_l2_norm`, `ggml_clamp`. TensorSharp-owned: `tsg_flash_attn_ext_guarded`,
+`tsg_matmul_id_quant_strip` (exact expert strips), `tsg_dsv4_fused_backend_init` / `tsg_dsv4_fused_desc` TP matmuls,
+`tsg_optimize_graph_with_alloc_dependencies`, `tsg_dsv4::warm_file_ranges`, `tsg_layer_pipeline::channel`.
+
+Other native: the vision tower graph `ggml_ops_fused.cpp:2335-2625` (`TSGgml_GlmVisionEncoderF32`, **Flash-only**);
+`glm_file_strip.h` + `tests/glm_file_strip_test.cpp` (shared); `CMakeLists.txt:351, 802, 863-864` (shared); the iOS export list
+`TensorAgent/src/TensorAgent.Maui/GgmlExportedSymbols.targets:120-147` (28 `TSGgml_Glm*`; Flash-only entries go);
+`tests/cuda_matmul_precision_test.cpp` `--quant-strip-glm-only` (288-expert geometry; stays, it tests the quant strip).
+
+### 2.3 Bindings (`TensorSharp.Backends.GGML/GgmlGlmNative.cs`, 307 lines)
+
+Shared: `TSGgml_GlmLoadModel`, `VocabSize`, `CtxSize`, `NPast`, `HiddenSize`, `Free`, `Forward`, `Reset`, `ResetChecked`,
+`Rewind`, slots (`SlotAlloc`, `SetActiveSlot`, `SlotFree`, `SetReclaimableSlots`, `TakeReclaimedSlots`),
+`ForwardBatchedDecode`, `SpecForward`; glm-dsa only: `HasMtp`, `MtpDraftStep`, `MtpCatchUp`. **Flash-only**: `KdaStateCapture`,
+`KdaStateRestore`, `QueueVisionRows`, `ClearVisionRows`, `LoadModelDistributed`, `LoadModelLayerPipeline`, `SetPipelineDriver`
+and the `CrossNodeAllReduce`/`LayerTransfer` delegates; `TSGgml_GlmVisionEncoderF32` (`GgmlNative.cs:1208/2928`,
+`GgmlBasicOps.cs:1040`); test hook `TSGgml_GlmTestKdaSnapshotFault` (`TSGgml_GlmTestFailGraphAllocs` is shared).
+
+### 2.4 Direct-CUDA engine (all Flash-only)
+
+`TensorSharp.Backends.Cuda/Glm/`: `GlmCudaEngine.cs` (686: descriptors, placement, `CudaWeightArena` upload, F16 prefill copies),
+`.Forward.cs` (719: `RunLayer`, `HcPre`, `Kda`, `Mla` pooled sparse, FFN, MoE, head), `.Graphs.cs` (167: captured decode per
+(slot, sparse regime); `TS_GLM_GRAPHS`), `.Slots.cs` (314: slots, batched decode, vision row queue), `.Spec.cs` (117: KDA
+snapshot/restore, `SpecForward` <= 65 rows), `GlmKernels.cs` (234). Kernels `native/kernels/tensorsharp_glm_kernels.cu` (688
+lines) + committed `native/ptx/tensorsharp_glm_kernels.ptx` (7,871): `ts_glm_kda_prep/scan/scan_r1/out/conv_update_f32`,
+`mla_kv_store`, `indexer_store`, `pool_keys`, `pool_scores`, `expand_cells_i32`, `head_gemv_{1,4,8,16}`, `set_stream_rows`.
+Shared modules it uses stay: `Dsv4Kernels` (HC, attention, top-k, MoE select, GEMV, embed), `CudaMoe`, `CudaWeightArena`,
+`CudaQuantizedOps`, `CudaPdl`, `CudaStageTimer`, `GgufShardSet`. The csproj globs `native/kernels/*.cu`, so deleting the `.cu`
+and the `.ptx` removes the module. Non-GLM references to edit at deletion: `Qwen4ExpPrefillKernelTests` (uses `GlmKernels` as a
+KDA reference), `CudaKernelAvailabilityTests:135`, `CudaMoeQ5_1ExpertTests:450-461` (`GlmCudaEngine.ModelDesc`),
+`CudaF32GemmPrecisionTests:607` (`GlmCudaEngine.Ptr`).
+
+### 2.5 Vision
+
+GLM-OCR ViT + GLM4V merger (`GlmNextVisionEncoder.cs`): patch 14 (two patch kernels summed), hidden 1024, 16 heads, 24 blocks:
+RMS `ln1`, fused qkv + bias, per-head RMS q/k norms, NeoX 2D vision RoPE (blocked Y|X), SDPA, output + bias, RMS `ln2`,
+clamped-SwiGLU FFN with biases; no position table; tail: RMS `post_ln`, 2x2 merge as a linear (`mm.patch_merger`), `mm.model.fc`,
+LayerNorm (`mm.post_norm`), GELU-erf, clamped SwiGLU (`mm.gate/up/down`) -> 4096-wide rows. Runs as one native graph on the GGML
+backends; the managed per-block loop elsewhere; under direct CUDA on the managed CPU path. The managed `cpu` text path drops
+images ("requires the native executor"); distributed mode refuses media.
+
+### 2.6 Speculation
+
+Only the weight-free n-gram drafter (`--spec --spec-type ngram`). `SpecVerifyPersistsAcceptedKv = false`: before a verify the
+engine snapshots every KDA layer's conv tail and delta state (native: a device arena, ~150 MB on the real model; managed:
+arrays; direct CUDA: `GlmCudaEngine.Spec.cs`), verifies `[last, d1..dK]` with every row's logits, and on a partial rejection
+restores, rewinds and re-forwards the accepted prefix. `SpecPreferredDraftWindow` = 3. Native verify rows use single-token
+projection, expert and attention arithmetic (the IQ1_S verification-width fix), windows over 8 rows in bounded graphs. NextN:
+not built (`--spec` alone prints a notice). Plain KV truncation: only to 0 or to the head (`GlmTruncateRefusalTests`).
+
+### 2.7 Switches and options
+
+No GLM-specific CLI or server flag exists (help text only: `TensorSharp.Cli/CliUsage.cs:288,326,483-504,536,597`,
+`TensorSharp.Server.Host/Hosting/ServerUsage.cs:260,343-378`). Environment switches (`docs/env_var_feature_matrix.md` "Out-of-Matrix
+GLM 5.x (glm-dsa) Knobs" 495-520 and the TP table 552-559) - every one listed is read today:
+
+| Variable | Read at | Default / effect | Reaches Flash via |
+|---|---|---|---|
+| `TS_GLM_NATIVE` | `GlmDsaModel.Native.cs:100`, `GlmDsaArchitecture.cs:48` | `0` = managed per-op path on a GGML backend | managed |
+| `TS_GLM_UBATCH` | `GlmDsaModel.Native.cs:158`, `GlmDsaModel.Cuda.cs:43` | prefill micro-batch 1024 | native, direct CUDA |
+| `TS_GLM_THREADS` | `GlmDsaModel.Native.cs:160` | min(cores, 32); ignored when no GPU (pool = all cores) | native |
+| `TS_GLM_TP_SHARD` | `Native.cs:75`, cpp:1676, `Distributed.cs:74` | 3 (heads + experts) | native TP |
+| `TS_GLM_TP_OVERSUBSCRIBE` | `Native.cs:69`, `Distributed.cs:47`, `GlmDsaArchitecture.cs:49`, cpp:1665 | `1`: more ranks than GPUs, ggml_cpu loopback TP | native |
+| `TS_GLM_TP_GRAPH_OPTIMIZE` | cpp:1536, `Distributed.cs:75` | on; `0` old allocation (undocumented in the matrix) | native TP |
+| `TS_GLM_DEBUG`, `TS_GLM_DEBUG_LAYERS` | `GlmDsaModel.Debug.cs:30-40` | managed tracer | managed |
+| `TS_GLM_TRACE`, `TS_GLM_BD_DEBUG` | cpp:4082/2583/3116, cpp:98 | native tracers (TRACE also disables fused TP and rank embeddings) | native |
+| `TS_GLM_SLOT_HEADROOM_MB`, `TS_GLM_PLAN_SLOTS` | cpp:1297, cpp:3152 | 1024 MB; 1 slot | native |
+| `TS_GLM_GRAPH_CACHE`, `TS_GLM_NODES_PER_LAYER` | cpp:1716-1718 (+ TS_SPEC_DRAFT at 1980), cpp:5792/6040 | 8 graphs; 256 nodes | native |
+| `TS_GLM_VRAM_RESERVE_MB` | cpp:2172 | 3072 MB per device | native |
+| `TS_GLM_MOE_MMAP` | cpp:2857 | host experts mapped; `0` copies | native |
+| `TS_GLM_LOAD_CHUNK_MB`, `TS_GLM_LOAD_THREADS` | cpp:2911, 2913 | 64 MB, 16 threads | native |
+| `TS_GLM_OP_OFFLOAD` | cpp:3138, `Distributed.cs:74` | `n_cpu_moe == 0` | native |
+| `TS_GLM_PERF`, `TS_GLM_GRAPHS` | `GlmCudaEngine.cs:209`, `GlmCudaEngine.Graphs.cs:34` | 0; graphs on (both undocumented) | direct CUDA |
+| `TS_KDA_SCAN_R4` | `GlmKernels.cs:34` | direct-CUDA KDA scan variant | direct CUDA |
+
+Every native variable is also read for glm-dsa (one executor). Test/tool variables: `TS_TEST_GLM_CUDA`,
+`TS_TEST_GLM_NATIVE_HOOKS` (`GlmNativeCudaFact.cs`), `TS_GLM_REF`, `TS_GLM_BACKEND`, `TS_GLM_MTP_TOKENS` (glm-dsa parity tests).
+Generic variables the Flash path reads and that stay: `TS_PREFILL_CHUNK` (managed path), `TS_CPU_MOE_THREADS`, `TS_SPEC_DRAFT`,
+`TS_SPEC`, `MAX_CONTEXT` (direct CUDA caps at 65,536 when unset), `TS_N_CPU_MOE`/`TS_CPU_MOE`, `TS_PER_SEQ_FUSED`,
+`TS_BATCHED_FUSED_DECODE`, `TS_RETAINED_FUSED_CACHE_MAX`, `TS_LOAD_THREADS/CHUNK_MB/STATS` (`CudaWeightArena`), `TS_DENSE_FAST`,
+`TS_MOE_Q80_LANES`, `TS_MOE_GATEUP_Q80_PAIR`, `TS_CUDA_PDL`, `TS_Q80_PAIR_SWAP`, `GGML_CUDA_ALLREDUCE`/`NCCL_P2P_DISABLE` (read and
+defaulted by the native TP setup). Already removed (`TensorSharp.Runtime/RemovedCliFlags.cs`): `TS_GLM_HC_NATIVE` (510),
+`TS_GLM_BATCHED_DECODE` (513), `TS_GLM_MTP` (515), `TS_GLM_NGPU` (582), `TS_GLM_FA` (652), `TS_GLM_FUSED_LID` (654),
+`TS_GLM_TOPK` (656), `TS_GLM_TP_FUSED` (658), `TS_GLM_VENC_FUSED` (659). The guard
+`ServerStartupWarningsTests.NoSourceFile_StillReadsARemovedEnvironmentVariable` scans `.cs/.cpp/.h/.cu/...` outside the test
+project, so a retired name must leave every quoted literal (the `Distributed.cs:74-75` identity list included).
+
+Host-side GLM code that **stays unchanged**: `ChatProtocolRegistry.cs:629-688`, `ChatTemplate.cs:1222-1365` (`RenderGlm5Next`,
+reasoning effort), `OutputParser.cs:3026` (`GlmDsaOutputParser`, `promptAlwaysOpensThinking`), `ReasoningEffort.cs`,
+`BpeTokenizer.cs:173-177` (glm4 pre-tokenizer). There is no GLM tool grammar.
+
+Configuration and catalogs to re-point at S10: `config/glm-5.3-flash.json` (ggml_cuda, UD-Q2_K_XL + mmproj, pinned sha256s),
+`config/regression/catalog.json:849-873, 1829-1873` (cite `GlmDsaArchitecture.cs`), TensorAgent
+`ModelCatalog.Extended.cs:570-608` (`glm-5.3-flash-q2kxl`, `KvBytesPerToken` = 12 x (512 + 128) x 2: an F16 MLA row + indexer
+key per attention layer; the runtime's row must not exceed it), `benchmarks/engine_comparison/benchmark_config_glm53_qwen38.json`,
+`eng/validation/GlmDistributedFixture/`, `create-glm53-prefix*.py`, `validate-glm-quantized-distributed.py`,
+`run-parallel-case.py`, the release tools that parse `[glm]` log lines (`native_release_evidence.py:100,108,154`,
+`eng/regression/scaling_remote.py:575`).
+
+### 2.8 Tests (`InferenceWeb.Tests`)
+
+| Class (lines) | Covers | Lanes / gating | Fate |
+|---|---|---|---|
+| `Glm5NextCudaEngineTests` (488) | direct CUDA vs native ggml_cuda: layer split, slots, graphs, batched decode, rollback, sparse probe | CudaFact x7, GgmlFact(GgmlCuda), MultiCudaFact(2) | **dies**; the runtime's CUDA executor takes the frozen goldens + content independence |
+| `Glm5NextSpeculativeRollbackTests` (436) | n-gram == greedy, rollback, verify rows == sequential, managed vs native SpecForward | cpu, GgmlFact(GgmlCpu), GlmNativeCudaFact | **port** (the managed-vs-native test dies) |
+| `Glm5NextVerificationWidthTests` (144) | verify rows == sequential; layer split / TP x2 | GgmlTheory(GgmlCpu), GlmNativeCudaFact(2) | **port** |
+| `Glm5NextSpeculationEligibilityTests` (174) | n-gram eligibility, rewind refusal (+ a glm-dsa case) | cpu, GgmlCpu | **port** (glm-dsa case stays) |
+| `Glm5NextDistributedTests` (233) | native TCP stages/ranks, metadata aborts | GgmlFact(GgmlCpu) | **port** to the runtime's multi-node tests |
+| `Glm5NextNativeTensorParallelTests` (119) | native TP head-group partition | GgmlFact(GgmlCpu) | **port** (rank partition of the runtime family) |
+| `Glm5NextNativeSnapshotBoundaryTests` (84) | KDA capture/restore exception containment | `TS_TEST_GLM_NATIVE_HOOKS` | **dies** |
+| `GlmTruncateRefusalTests` (129) | rewind refusals, both archs | GgmlFact(GgmlCpu) | split: glm-dsa stays; Flash part rewritten (the runtime rewinds by checkpoint) |
+| `Glm5NextReasoningEffortTests` (58), `Glm4TokenizerParityTests` (73), `GlmDsaTinyModelTests` template/parser rows | host side | every lane | **stay** |
+| `GlmDsaTinyModelTests`, `GlmDsaSpeculative(Model)Tests`, `GlmDsaNativeMtpRequestTests`, `GlmDsaParityTests`, `GlmDsaNativeBatchedDecodeLayerSplitTests`, `GlmExplicitParallelismCudaTests`, `GlmNativeMappedExpertTests`, `GlmSlotAdmissionTests`, `GlmGraphReclaimTests`, `GlmSlotRetentionTests`, `GlmNativeCudaFact` | glm-dsa / shared | various | **stay** (snapshot-boundary attributes die) |
+| `CudaF32GemmPrecisionTests` (GlmEngine rows), `ExplicitModelParallelismTests`, `KvStateFingerprintNonEmptyTests`, `TensorParallelSupportGateTests`, `DistributedNativeArchitectureGateTests`, `ServingContractConformanceTests` (`LegacyBespokeFamilies`, `KnownGaps` glm5next rows), `GgmlBackendPinGateTests`, `PrefixCacheFamilyCoverageTests`, `CudaKernelAvailabilityTests`, `Qwen4ExpPrefillKernelTests`, `CudaMoeQ5_1ExpertTests` | lists / Flash rows | - | **edit** at S10/S11 |
+| `GlmDsaSyntheticModelBuilder` (914) | in-process GGUF writer: `Write` (glm-dsa), `WriteGlm5NextTpFixture` (tiny, KDA head 16), `WriteGlm5NextCudaFixture` (production widths; now with `float32Matrices`) | - | **stays** (the runtime's fixtures) |
+| `Glm5NextGoldens`, `Glm5NextFrozenGoldensTests` (new, S0) | frozen legacy outputs per lane | cpu, GgmlCpu, GgmlMetal | the files and their self-checks stay; the legacy self-check theories and the writer die with the legacy |
+
+Native GLM tests: `tests/glm_file_strip_test.cpp` (stays). No native test covers the Flash graphs directly.
+
+### 2.9 Docs and website
+
+Rewrite at S10/S11: `docs/models/glm.md` + zh-cn (§ "GLM-5.3-Flash on --backend cpu", "Tensor parallelism", "Serving",
+"Environment knobs", 704-968), `FEATURES.md`, `USAGE.md` (GLM knob table 2318-2335, TP 2083), `DEVELOPMENT.md`,
+`docs/env_var_feature_matrix.md` (+ zh-cn: it lacks `TS_GLM_PLAN_SLOTS` and `TS_GLM_SLOT_HEADROOM_MB` rows today),
+`docs/multi-node-inference.md` (83-121, 293-294), `docs/speculative_decoding.md` (303-309, 919),
+`docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md` (332, 365, 373), `docs/PROJECT_STATUS.md`, `docs/supported_models.md`,
+`docs/model_cards.md`, `docs/models/capability-reference.md`, `docs/local-regression-coverage.md` (all + zh-cn where present);
+website `models-text.html` (85-114), `backends.html` (100-108), `advanced.html`, `distributed.html`, `features.html`,
+`architecture-reference.html`, `models.html`, `cli.html`, `server.html` (+ `_zh-cn`), then regenerate `assets/search-index*.js`
+(the doc refresh method's rules). `TENSOR_PARALLELISM_PLAN.md` is historical; `MODEL_DOWNLOADS.md` and
+`structured_output_grammar.md` need no change.
+
+## 3. Mapping onto the shared runtime
+
+One runtime family, `Glm5NextRuntimeModel : StandardDecoderModel` under `TensorSharp.Models/Models/GlmDsa/Runtime/` (or
+`Models/Glm5Next/`), declaring `RequiresGraphs` (every executor runs graphs; no per-op layers for this family),
+`ServingContract.SharedRuntime(hasRoutedExperts: true)` and `IVisionCapableModel`. The closest existing families are
+**Raon-1 nano** (KDA with per-channel decay, short conv, NoPE absorbed MLA, 4-stream HC without Sinkhorn, on the runtime
+since its port; `RaonRuntimeModel.Graph.cs`), **DeepSeek V4.1** (Sinkhorn HC, one K=V head, indexer + top-k, sigmoid/bias
+routers, clamped SwiGLU, TP and multi-node on graphs) and **Qwen4Exp / Flash Next** (QSA: pooled block selection, `TopKMask`
+with block cells and a forced tail). Gap ids (G1..G12) are used by the stages.
+
+| Feature | Runtime today (verified at 94e7ffdc) | New for GLM | Gap |
+|---|---|---|---|
+| KDA recurrence, per-channel g | `GraphOp.GatedDeltaNet` (code 42) takes g `[S_v, H, T, B]`; managed host loop (`TensorGraphExecutor.GatedDeltaNetHost`, `ManagedGraphExecutor` SIMD override) and the CUDA executor's `*_kda_*` scans (rows4, gdn8, per-sequence) handle it; GGML passes g to `ggml_gated_delta_net_ext` unchanged, which upstream bb877c0c supports with a vector g on CPU (`ops.cpp:11308`), CUDA (templated `KDA`, S_v 16-128), Metal (`gated_delta_net.metal` KDA branch; `supports_op` needs S_v % 32 == 0) and Vulkan (S_v in {16,32,64,128}, KDA variant). Raon emits it | family emission only (separate q/k/v, `ssm_a` factor, plain beta, low-rank output gate). **MLX declines a vector g** (`MlxGraphExecutor.cs:1190-1197`) and falls back to the host loop: an MLX KDA kernel is new | G1 |
+| KDA verify (speculation) | Raon: `RecurrentSnapshots` keeps `count` states (`Ip Snapshots`), commit by copies; Qwen35: saved inputs + `DeltaNetCommit` re-step region | the CUDA executor's `TryDeltaNetCommit` sizes saved inputs for a scalar g (`CudaGraphExecutor.cs:2183`) and its WY chunked prompt path skips KDA (`:3430`); a GLM verify either keeps snapshots (64·128·128 F32 = 4 MiB a layer a row: ~1.1 GB a verifying slot at 34 layers x 8 rows) or the commit region learns a per-channel gate | G1, D3 |
+| Short conv | `GraphOp.SsmConv` on every executor; conv windows in `DeviceGdnState.Conv`/`ConvHistory` | concatenate `ssm_conv1d_q/k/v` at load into one `[4, 3·inner]` F32 constant (Raon's `PrepareLoadedWeights` + `Constant` pattern), per rank under TP | G1 |
+| NoPE absorbed MLA, K = V | `ValueIsKey(layer)` (DeepSeek, one K=V cache), Raon's absorbed MLA (`EmitAttentionProjections`: `attn_k_b` per head on the query, `attn_v_b` on the output; `EmitQueryKey` rescale) | family code: 512-wide K=V rows (no extra channels), scale `1/sqrt(key_length_mla)` by an `EmitQueryKey` rescale; whether a zero-dimension `RotarySpec` is legal is unknown (Raon passes a never-applied spec) | G2 |
+| Pooled DSA indexer | `GraphOp.LightningIndexer`, `TopK`, `TopKMask` (cells `[ratio, pools]` = expand, extra `[ratio-1, rows]` = forced tail), `ExtraCaches`/`ExtraKeyCacheWidth`, `EmissionVariant` (dense vs selecting), `AttentionKvMax`; on every executor (managed, GGML upstream ops, MLX host/`MlxLightningIndexer`, CUDA kernels). Qwen4Exp's QSA (`Qwen4ExpRuntimeModel.Qsa.cs:421-466`) is the template: same budget formula, scoreable-only-when-complete pools, forced trailing pool, `select = top_k / ratio` | family code: indexer key = `LayerNorm(w, b)` (no RMS, no rotary); a per-cell compressor gate cached beside the key; pool key = `SumRows(key · SoftMax(gate + ape[slot]))` over the pool's members (QSA pools by mean); the extra cache `[key | gate | pooled key]` (3·128 wide) or `[key | gate]` with pooling at selection time (D5). QSA's fast paths (`QsaKeys`/`QsaAttention` fused regions, CUDA `_qsa*`, Metal `tsm_qsa_attn`) are gated on QSA's geometry and mean pooling and will not engage: GLM's selecting regime runs plain ops (masked `FlashAttnExt` with `n_kv_max`) until S6 measures a fused region | G3 |
+| Sinkhorn HC | `GraphOp.HcComb/HcPre/HcPost` on every executor (managed `TensorGraphExecutor.HyperConnections.cs`; GGML `ggml_dsv4_hc_*` where `supports_op` allows, else decomposed; MLX `MlxGraphExecutor.DeepSeek.cs:116-165`; CUDA `CudaGraphExecutor.DeepSeek.cs:58-112`, fast for width 24 = hc 4); hooks `StreamWidth`, `EmitStreamInput`, `EmitBlockInput/Output`, `EmitStreamOutput`, `EmitCaptureRow`, stage carry | `DeepSeek4RuntimeModel.HcGates` (pre/post/comb, identical to GLM's `build_hc_pre`) is `private protected`: lift it into a shared helper (no copy). Head = Raon's unweighted stream mean, not V4's head mixer. No delayed gate, so no stage carry beyond the streams | G4 |
+| Sigmoid MoE, bias, scale 2.5 | `ExpertRouter(GraphMoeGating.Sigmoid, "exp_probs_b.bias", WeightScale: 2.5)`, `EmitRouter`; CUDA `TryRouterExperts` serves sigmoid + bias + scale + clamp (<= 512 experts, k <= 16: 288/8 fit); CUDA `TryMoeSelect` and MLX `TryRoutedExperts` decline non-default routers (their ops run); GGML lowers ops | nothing for routed/shared experts | - |
+| Clamped SwiGLU on every FFN | `ExpertSwigluLimit` / `SharedExpertSwigluLimit` (`ClampedSwiglu`), the TP gathered layout | **dense leading layers**: `EmitDenseFfn` has no clamp and its `SwigluFfn` region computes plain SwiGLU: a `DenseSwigluLimit` hook that also declines the region (or a family `EmitFeedForward` override) | G5 |
+| Host experts (`--n-cpu-moe`) | `GraphOp.MoeHostExperts` activation 4 = clamped SwiGLU (S6-8 of the DeepSeek design), `ExpertPlacementPlanner`; GGML and CUDA executors host experts | activation 4 disables the accelerator hot tier (`Graph.cs:1042`): a clamped layer computes every route on the host. The legacy computes its host experts on the CPU too (its CPU lane), so parity is likely, but the tier gap is recorded (D7) | G6 |
+| Vision tower | graph towers from #487: `QwenVLVisionTower` (`FromMiniMaxH3` variant), `Gemma4VisionTower`, `NetworkBuilder` (RmsNorm, LayerNorm, Rope2D, SwiGlu, GeluErf, Conv2d, SelfAttention, generic ops incl. `Clamp`); media queue `StandardDecoderModel.Media.cs`, `IVisionCapableModel`, `IMultimodalPromptExpander` | a GLM-OCR tower as a `NetworkGraph` (a `QwenVLVisionTower.FromGlmOcr` variant or its own class, D8): RMS norms, per-head q/k RMS, biased clamped SwiGLU, no position table, summed dual patch kernels, the merger (post_ln, 2x2 linear, fc, LayerNorm, GELU-erf, clamped SwiGLU). `GlmNextImageProcessor` and `GlmNextMultimodalPrompt` stay. Media rows enter before `EmitStreamInput`, so the x4 replication applies | G7 |
+| n-gram speculation | `NGramSpeculator`, verify through `RecurrentSnapshots` / commit, batched verify over slots, `SpecPreferredDraftWindow` (3 for a recurrent stack); Raon `SpeculativeDecodingMatchesPlainGreedy` | none beyond G1's verify choice. NextN stays unbuilt (the legacy has none; llama.cpp neither): a later MTP port would use the runtime's draft-layer hooks (`EmitDraftInput/Head`) | G8 |
+| Layer split | whole-layer stages, streams cross at `StreamWidth` (Raon declares ggml_cuda/ggml_vulkan + `KeepsBatching`) | nothing (no delayed gate, no KV sharing between layers) | - |
+| Tensor parallelism | per-rank graphs (`EmitRankedStep`, `GraphOp.AllReduce`), `ShardRecurrentLayer` (Qwen35 GDN key-head blocks rank-local), DeepSeek41: HC, indexer and K=V head replicated, heads + experts split (`DeepSeek4RuntimeModel.TensorParallel.cs`, `TensorParallelKeepsOneDevicesRows`) | KDA head shards (q/k/v/conv/f/g/beta/norm slices per rank, per-channel g follows its head), MLA heads split with the latent and indexer replicated (the legacy's rule: every rank selects the same pools), experts by width, the dense/shared FFN by width; Raon has no TP (`RaonArchitecture.cs:24-26`), so this is new family code | G9 |
+| Multi-node | distributed layer split (`ForwardLayerPipeline`, node payload = stream + carry), nested distributed TP for graph-only families (DeepSeek S8b-1..10), speculation refused across multi-node TP | declare what the real-weight smoke runs (D9) | G9 |
+| Serving | unified step (any batch width), slots, retention, radix prefix cache (recurrent stacks class R, `TruncationKind.None`; prompt-end checkpoints when `RecurrentStatesCopy`), checkpoint files with extra caches (format 7/8) | nothing GLM-specific; the indexer's extra caches ride the slot machinery | G10 |
+| Loading | the shared loader (contiguous reads, page-cache rule, `tsg_file_reads.h`), expert residency at load | the legacy's `TS_GLM_LOAD_*`/`TS_GLM_MOE_MMAP` behaviours map onto the shared loader's (S9 of DeepSeek); `glm_file_strip.h` stays for glm-dsa | G11 |
+| Direct CUDA | `CudaGraphExecutor` with KDA scans, HC kernels, router experts, lightning indexer/top-k mask kernels | the engine's wins as executor kernels or fusions where S6 measures them faster: captured decode (the executor's `DecodeCapture`), KDA prep/out fusion, pooled-key/pool-score kernels, F16 prefill weight copies | G12 |
+
+### 3.1 G1: KDA
+
+`EmitRecurrentMixer(step, layer, normed)` (Raon's shape): `attn_q/k/v` products (or one fused `[q|k|v]` weight concatenated at
+load, measured in S6), `Concat(window, transpose(qkv))`, `SsmConv` with the concatenated kernel, `Silu`, views per stream,
+`L2Norm` (1e-6) on q and k; `fa = ssm_f_a·x`, `f = ssm_f_b·fa + dt`, `y = f · exp(A_log)` (`exp(A_log) = -ssm_a`, a per-head
+scale broadcast over its 128 channels), `logDecay = lb · sigmoid(y)` (the managed legacy writes `sigmoid(-(f+dt)·ssm_a)`, the same
+value) -> `g4 [128, H, count, 1]`; `beta = sigmoid(ssm_beta·x)`; `GatedDeltaNet [q4, k4, v4, g4, b4, s4]`; per-head `RmsNorm`
+(`ssm_norm`, model eps) times `Sigmoid(ssm_g_b·ssm_g_a·x)`; `attn_output`. State: `Qwen35RuntimeModel.DeviceGdnState` (conv
+window `[3, 3·inner]`, delta state `[128, 128, H]`), as Raon. Rewind: class R (no position rewind), prompt-end checkpoints.
+
+**Verify (D3).** Raon's snapshot path is the reference and needs no new op, at ~4 MiB a KDA layer a verify row. Extending the
+`DeltaNetCommit` region (Qwen35's saved inputs + re-step) to a per-channel gate costs a CUDA executor change (`GatedDeltaNetInputFloats`
+with `kda`, the region's ip carrying the gate width) and the GGML/managed commit lowering; it saves the snapshot memory. The
+legacy's own snapshot is one copy per verify (~150 MB on the real model, restored on rejection), so the runtime's snapshot
+path costs up to the window width times more device memory per speculating slot. Recommendation: snapshots first (S5), the
+saved-input commit for KDA only if S7's memory gate fails.
+
+**MLX:** KDA is a new MLX lane; an MLX kernel for a vector g (the scalar `MlxNative.GatedDelta*` kernels generalized) is S4b's,
+measured against the host loop it replaces.
+
+### 3.2 G2: NoPE MLA
+
+`EmitAttentionProjections`: `q = attn_q_b · RMS(attn_q_a · x)` per head, absorbed through `attn_k_b` into the 512-wide latent;
+the key = the value = `RMS(attn_kv_a_mqa · x)` (512 wide, `kv_a_norm`); `ValueIsKey(layer) = true` (one cache tensor, as V4.1);
+`EmitQueryKey` scales by `sqrt(512 / key_length_mla)` so the attention's `1/sqrt(512)` becomes the model's 1/16;
+`EmitAttentionOutput`: `attn_v_b` per head, then `attn_output`. Exactly the legacy's NoPE branches (`n_rot == 0`). The
+named value `q_a` (the low-rank query row) feeds the indexer.
+
+### 3.3 G3: the pooled indexer
+
+Per MLA layer, as QSA ([qwen4exp-on-shared-runtime.md §2.3](qwen4exp-on-shared-runtime.md#23-qsa)) with GLM's pooling:
+
+* **Cache.** An extra cache of the layer (`ExtraCaches(layer)` -> `ExtraCache(Width: 2·128 or 3·128, Ratio: 1)`): every step
+  writes its rows' `[LayerNorm(indexer.attn_k · x) | indexer_compressor_gate · x]` (the legacy packs `[key | gate]` per cell,
+  cpp:1420, 3747-3756). Slot growth, copies, checkpoints and their files move it with the rest.
+* **Pools.** A pool is `kpool` consecutive cells; its key is `Σ_m key_m · softmax_m(gate_m + ape[m])` (per channel, over the
+  pool's members; `ape` is `[128, 4]`, the member's slot in the pool). Option (a): computed at selection time from the cached
+  `[key | gate]` rows of the visible window (one `SoftMax` over a `[4, 128, pools]` view, `Mul`, `SumRows`; cost linear in the
+  window per selecting step). Option (b): QSA's form, the pooled key written into its last member's row once the pool
+  completes (3·128-wide rows; decode pays nothing). D5 picks; (b) matches QSA's decode cost.
+* **Scores and selection.** `iq = indexer.attn_q_b · q_a` (NoPE), `iw = indexer.proj · x / sqrt(128 · heads)`,
+  `LightningIndexer(iq, pooled keys, iw, pool mask)`; a pool scores only once complete at or before the row;
+  `TopK(min(pools, top_k / kpool))`; `TopKMask(mask, picks, cells: [kpool, pools], extra: the row's incomplete tail)`;
+  `FlashAttnExt` over the window with that mask and `AttentionKvMax`; dense (`EmissionVariant` 'd') while every row sees at
+  most `top_k + kpool - 1` cells.
+* **Determinism.** The legacy's CUDA top-k (CUB) is unordered and non-deterministic on ties; the runtime's `TopK` promises
+  descending ids with ties to the lower id on every executor (DeepSeek S5-5). Real-weight comparisons across the cut follow
+  the near-tie rule ([§6.1](#61-quality-per-lane-against-that-lanes-frozen-legacy)).
+
+### 3.4 G4: Sinkhorn HC
+
+`EmitStreamInput` = 4 copies of the embedding; `EmitBlockInput` = flat RMS norm, `hc_*_fn` product (F32), the gate affine
+(`hc_*_scale` [3], `hc_*_base`), `HcComb(iters = hyper_connection.sinkhorn_iterations, eps)`, `HcPre`, then the sublayer's norm;
+`EmitBlockOutput` = `HcPost`; `EmitStreamOutput`/`EmitCaptureRow` = the stream mean (Raon's). The legacy's own arithmetic on
+GGML is upstream `ggml_dsv4_hc_*` after a probe, so the GGML lowering reproduces it. The helper lifted from
+`DeepSeek4RuntimeModel.HcGates` serves both families (DeepSeek's digest unchanged: `RuntimeFamilyDigestTests`).
+
+### 3.5 G5..G7
+
+* **G5 dense clamp:** a `DenseSwigluLimit(layer)` hook beside `ExpertSwigluLimit`, emitting `ClampedSwiglu` and declining the
+  `SwigluFfn` region where set (every other family's program unchanged).
+* **G6 host experts:** activation 4 as DeepSeek; D7 asks whether a clamped hot tier is wanted.
+* **G7 vision:** the tower program per #487's pattern; image rows through the media queue; video stays frames as images if the
+  chat layer sends them (the legacy accepts images only); audio refused.
+
+### 3.6 G9: placements
+
+* **TP (per-rank graphs, every executor that has them):** KDA heads split across ranks where 64 / T divides (every per-head
+  tensor sliced; the conv constant sliced per q/k/v block; the delta state per rank); MLA query heads split, the latent K=V
+  row replicated (one KV head, as V4.1); the pooled indexer, its caches and its top-k replicated (every rank selects the same
+  pools; the legacy's rule); HC mixes, router, norms, embedding replicated; routed experts by width (the runtime's expert TP;
+  `TensorParallelKeepsOneDevicesRows` where a down projection's input does not split into whole quantization blocks), shared
+  and dense FFNs by width; `AllReduce` before every HC crossing (the legacy reduces attention partials before the nonlinear
+  HC; the runtime's block output is the reduced sum, the same order).
+* **Layer split:** whole-layer stages (streams carried); the KDA state and the indexer caches stay with their layers.
+* **Multi-node:** the DeepSeek S8b mechanisms (graph-only families: node stages as graphs, the node payload = streams; nested
+  distributed TP via `DistributedTensorParallelGroup`); speculation across multi-node TP refused by name (the legacy refuses
+  media, speculation and slots across nodes entirely).
+* **Host experts:** `--n-cpu-moe`/`--cpu-moe`/auto through `ExpertPlacementPlanner`; on `--backend cuda` too (the legacy's direct
+  engine refused it: a capability gained, D10).
+
+### 3.7 G10..G12
+
+Serving needs nothing GLM-specific (G10). Loading follows the shared loader (G11). The direct-CUDA engine is replaced by the
+CUDA graph executor (G12); its kernels move only where S6 measures a fused region faster than the executor's general kernels
+(the engine's 2026-09 measurements, `docs/models/glm.md` and the campaign record, say where its time went: experts 751 of 1,072 ms
+of a pp512, decode GPU-bound in ~1,500 small kernels a token, CUDA-graph capture +4.7% decode). After the deletion the
+`tensorsharp_glm_kernels` module and its PTX go (the kernels the executor did not take), with the committed-PTX regeneration
+rule (nvcc 13.0.88, the baseline reproduced byte for byte first) - if nothing moved into another module, deleting the `.cu` and
+`.ptx` needs no regeneration of other modules.
+
+## 4. Per-backend lanes
+
+| Lane | Legacy today | Runtime target | Notes |
+|---|---|---|---|
+| `cpu` (managed) | managed per-op path: one sequence, n-gram, no vision, **per-cell indexer, no clamp** (a different algorithm past the sparse budget) | `ManagedGraphExecutor`: everything incl. slots, batching, vision tower, TP on the managed executor (multi-node TP's first lane) | frozen; the runtime is held to it in the dense regime, to the native lanes' algorithm past it (D1) |
+| `ggml_cpu` | native executor; TP only as the explicit loopback fixture (`TS_GLM_TP_OVERSUBSCRIBE=1`) | GGML executor; the reference GGML lane on the Mac | frozen |
+| `ggml_metal` | native executor (KDA, HC ops on Metal where `supports_op` allows) | GGML executor | frozen |
+| `mlx` | none | new lane (D2), synthetic gates only; needs the MLX KDA kernel for speed | no legacy: held to the managed / ggml_cpu frozen values (DeepSeek S2 allowance 4's rule) |
+| `ggml_cuda` | native: layer split, local TP (segmented), multi-node TP + layer split, `--n-cpu-moe`, slots, fused batched decode, vision, n-gram | GGML executor: all of it | VM freeze (S0-VM) |
+| `ggml_vulkan` | native: layer split, TP (`GgmlMultiDevice`), `--n-cpu-moe`, slots | GGML executor | VM freeze; Vulkan KDA S_v 128 supported upstream |
+| `cuda` (direct) | `GlmCudaEngine`: layer split, engine slots and batched decode, captured decode, vision (encoded on CPU), n-gram; **no** `--n-cpu-moe`, **no** `--tp`; the serving contract declares concurrent requests one at a time there (`KnownGaps`: ContinuousBatching@cuda) | `CudaGraphExecutor`: layer split, TP, `--n-cpu-moe`, batching (D10: capabilities gained) | VM freeze; the speed bar is this engine ([§6.2](#62-performance-same-lane-abba)) |
+
+## 5. The legacy baseline (stage S0)
+
+### 5.1 Synthetic fixtures and frozen goldens (Mac, done)
+
+`InferenceWeb.Tests/Fixtures/Glm5Next/LegacyGoldens/<lane>.json`, read by `Glm5NextGoldens.cs`, checked by
+`Glm5NextFrozenGoldensTests`, written by `eng/validation/freeze-glm5next-goldens.sh` (the writer and the script go with the
+legacy in S11; the README beside the files is the record):
+
+* **Fixtures**, written in process (no Python, no download; a missing fixture cannot skip):
+  `GlmDsaSyntheticModelBuilder.WriteGlm5NextCudaFixture(path, 2048, indexerTopK: 64)` - the direct-CUDA campaign's fixture at
+  GLM-5.3 Flash's production widths (KDA heads of 128, a 512-wide NoPE latent, a 16 x 128 pooled indexer in pools of 4, 4
+  Sinkhorn streams, sigmoid MoE with bias, scale 2.5, clamp 10; layers KDA + dense FFN, MLA, KDA, MLA; hidden 256, vocabulary
+  256) with top-k 64, so the selection starts past 67 cached cells; `g5n` keeps its Q8_0 matrices, `g5n-f32` the same values
+  in F32 (a new `float32Matrices` option; every other caller's bytes unchanged).
+* **12 cases** (6 per fixture): prompt + decode in the dense regime; a 1,100-token prompt past the sparse budget and past the
+  native 1,024-row micro-batch in one call, in uneven calls (37, 300, rest) and in micro-batch-aligned calls (1,024, rest),
+  each followed by 8 decode steps; 40 greedy steps; the speculative protocol by hand (snapshot, a 4-row verify with every row's
+  logits, acceptance by argmax, restore + rewind + re-forward of the accepted prefix; rounds accepting 0, 1, 2, 3, 0, 1 drafts:
+  5 rollbacks), then 4 decode steps. No plain rewind case: glm5next refuses truncation other than to 0 or to the head.
+* **Lanes:** `cpu` (managed), `ggml_cpu`, `ggml_metal` on the M5 Pro, every `TS_GLM_*` / `MAX_CONTEXT` / `TS_PREFILL_CHUNK` /
+  `TS_CPU_MOE_THREADS` unset (n_ctx 2,048, n_ubatch 1,024, 18-thread CPU pool; Metal: native HC ops, flash attention and the
+  fused indexer on). Every case ran twice in the writer and again in a second process: **byte for byte on every lane**
+  (12 / 12 per lane). `Glm5NextFrozenGoldensTests` (always run: fixture SHAs, output SHAs / norms, tokens implied by the logits,
+  the aligned-call property; Bench: the legacy self-checks) holds the files.
+
+Measured spreads (relative L2 of the logits, worst output):
+
+| lane | uneven calls vs one call: Q8_0 / F32 | 1,024-row aligned calls vs one call |
+|---|---|---|
+| `cpu` | 0 (bit-equal) / 1.6e-7 | Q8_0 4.2e-3 (8 / 9 bit-equal); F32 1.9e-7 |
+| `ggml_cpu` | 7.4e-3 / 0 (bit-equal) | bit-equal |
+| `ggml_metal` | 8.8e-5 / 8.9e-5 | bit-equal |
+
+Cross-lane (recorded, never gated): dense regime Q8_0 medians 7.9-8.7e-3; F32 `cpu`~`ggml_cpu` 4.9e-5 (worst 5.8e-5),
+Metal~CPU lanes 1.3-1.6e-4 (worst 3.2e-4). Selecting regime: F32 `ggml_cpu`~`ggml_metal` medians 3.2-4.2e-4 with single outputs
+to 4.5e-2 (one call) and 1.6e-1 (uneven calls) where a near-tied pool flips; **the managed lane is 0.34-0.36 (median) from both
+native lanes on both fixtures** - the §2.1 defect measured: its greedy stream parts from the native lanes' at step 28 (cell 76;
+the selection starts at cell 68), its `spec-rollback` stream at the first verify. The two native lanes' greedy tokens are equal
+on both fixtures; the Q8_0 and F32 fixtures part at step 29.
+
+Not frozen on the Mac: the `ggml_cuda`, `ggml_vulkan` and `cuda` lanes (S0-VM, same script); vision (no synthetic GLM-OCR mmproj
+exists yet, and the legacy's managed text path drops images, so the vision goldens are S7's first step on `ggml_cpu` /
+`ggml_metal`, as DeepSeek's S7 did); the fused batched decode and slots (a serving property: the runtime is gated on its own
+content independence, S4); local TP and layer split (the legacy's `ggml_cpu` loopback TP needs `TS_GLM_TP_OVERSUBSCRIBE=1`,
+which tests may not set; S8 compares placements on the VM); the n-gram drafter through `SpeculativeDecoder` (its stream equals
+plain greedy by the legacy's own tests; the frozen script covers the verify/rollback numerics); MLX (no legacy).
+
+### 5.2 Real weights (VM, S0-VM)
+
+Not run in this stage (no GPU here). The S0-VM job freezes the legacy on real weights, `ggml_cuda`, `cuda` and (if it loads)
+`ggml_vulkan`, with the same scripts' synthetic lanes first (`eng/validation/freeze-glm5next-goldens.sh ggml_cuda ggml_vulkan cuda`,
+seconds each), then: greedy continuations (>= 8 prompts x 128-256 tokens, plain greedy requests: top_k 1, top_p 1, repeat
+penalty 1); teacher-forced top-10 logprobs; **paired NLL over >= 20 windows of 4,096 tokens** (past `top_k + kpool - 1` = 2,051
+cached tokens, so the pooled selection runs; the 2026-09-30 lesson: 1,024-token windows never exercised it); image answers
+(mmproj-BF16); n-gram lossless + acceptance; prefill at 512 / 4K / 16K (/32K), decode at matched depth, TTFT, server C = 1/2/4/8,
+multi-turn exact-prefix reuse, load time (cold, evicted), memory; main's known full-suite failures on the cuda and vulkan pins.
+Hardware and quant: [§11](#11-hardware-risks-and-open-questions).
+
+## 6. Gates
+
+All logs, reports and snapshots go to the ignored `artifacts/` or `docs/validation/`; every report records ggml bb877c0c, the
+device, the driver and file sha256s; a skipped or unavailable scenario is reported as **not run**. Tests never set process
+environment variables; options vary through model seams.
+
+### 6.1 Quality (per lane, against that lane's frozen legacy; lanes are never compared with each other)
+
+* **Synthetic F32 fixture** (`g5n-f32`): runtime vs frozen legacy per output, relative L2 and largest difference over the
+  largest value, bound **max(10 x the lane's legacy uneven-chunking spread, 1e-4)**: `cpu` 1e-4, `ggml_cpu` 1e-4,
+  `ggml_metal` 8.9e-4 (§5.1). Where the runtime emits
+  the legacy's ops in the legacy's order on `ggml_cpu`, byte equality is the goal and is reported. A bound may tighten from the
+  runtime's own measured chunking spread, never widen, except by an allowance written here with its evidence (DeepSeek's S2/S3
+  allowances are the precedent: an output where two frozen legacy lanes disagree past the bound is held to twice their
+  distance).
+* **Synthetic Q8_0 fixture** (`g5n`): median relative L2 <= max(the lane's legacy uneven-chunking spread, 1e-3) (`cpu` 1e-3,
+  `ggml_cpu` 7.4e-3, `ggml_metal` 1e-3; the 1e-3 floor is D15), worst output <= 4x that;
+  argmax equal where the frozen top-2 margin is above the near-tie bound; greedy tokens equal up to the first near-tie, then
+  teacher-forced on the frozen tokens; the speculative script's accepted counts equal or parting at a near-tie, and runtime
+  speculation == runtime plain greedy (lossless) on every lane.
+* **The managed lane past the sparse budget (D1):** the legacy managed path does not pool (§2.1), so on `cpu` the `sparse`,
+  `steps-*`, `spec-rollback` cases (the outputs where a row sees more than 67 cells) are held to the `ggml_cpu` frozen values
+  under the F32 cross-backend rule (10 x the frozen `cpu`~`ggml_cpu` dense-regime spread, 5.8e-5 -> 5.8e-4, on `g5n-f32`; the
+  Q8_0 median rule with `ggml_cpu`'s 7.4e-3 on `g5n`), and to the `cpu` lane only where every row is within the budget (the
+  `decode` cases and the first 20 greedy outputs).
+* **Near-tie rule:** a parting is a near-tie when our token is in the legacy's frozen top 4 at that step and less than the lane's
+  tie bound below the legacy's token: synthetic 2x the lane's chunking spread times the largest logit; real weights 0.05 nat
+  until the VM's F32 reference gives a TieBound per lane. Pooled top-k flips at near-tied pool scores (0.14% apart flipped a pool
+  in 2026-09) are expected and do not fail a gate by themselves; the paired NLL decides.
+* **Real weights (VM):** per lane greedy continuations token-identical to legacy or parting at a near-tie; teacher-forced top-10
+  |dlogprob| paired non-inferiority (fail if mean(d) - 2.33 SE > 0.10 x legacy's lane mean; McNemar p < 0.01 on argmax);
+  **paired NLL over >= 20 chunks of 4,096 tokens**, |t| < 2 and |ppl ratio - 1| <= 0.3% (the legacy's own direct-CUDA vs
+  ggml_cuda record at 10 x 4,096: 7.4562 vs 7.4531, +0.04%, mean dNLL +0.0004 nat, SE 0.0013); image answers equal legacy's or
+  agreement >= frozen legacy - 1 point.
+
+### 6.2 Performance (same lane, ABBA)
+
+Interleave arms ABBA x 3 rounds on a quiet box, evict the page cache before each load arm, a different prompt body per prefill
+repeat, matched decode depth. Bands from the legacy's own repeat spread on the VM: **x0.98** where its run-to-run spread is
+<= 1%, else x(1 - 2 x spread), never wider than x0.95. Per lane against that lane's legacy: prefill 512/4K/16K(/32K) >= band;
+decode at matched depth >= band; TTFT <= legacy x 1.02 + 5 ms; aggregate at C = 1/2/4/8 >= band (the legacy batches 2..16
+rows in one fused graph on GGML); n-gram tok/s >= band and acceptance within 2 points; load <= legacy x 1.05 cold; `--tp N`
+>= legacy `--tp N`; `--layer-split N` >= legacy's. **Direct CUDA: >= the legacy `cuda` lane**, which was tuned past ggml_cuda
+(2026-09-30, 6x A40, UD-Q4_K_XL, layer split 6, same session: decode 31.39 vs 30.72 tok/s, pp512 478.2 vs 474.4; records, to
+be re-measured by S0-VM on the campaign's box and quant).
+
+### 6.3 Memory
+
+Peak VRAM per GPU and host RSS at 512, 16K and 32K contexts and at C = 4: <= legacy + 5% (+ the DeepSeek S9-8 allowance of
+1.5 GiB host for the runtime's fixed overhead if the same breakdown holds). KV per token <= legacy's (one K=V latent row + the
+indexer rows; the TensorAgent catalog's 12 x (512 + 128) x 2 bytes). A speculating slot's KDA verify state is reported
+separately (D3).
+
+### 6.4 Full suites
+
+Before any push: the full chunked `InferenceWeb.Tests` suites on the exact head - cpu + metal pins on the Mac, cuda + vulkan
+pins on the VM - every failure checked against main's known list (S0-VM records it), classes run alone where chunk order could
+hide a failure; plus the native ctest targets that remain. A targeted run is never PR validation.
+
+## 7. Stages
+
+"Mac" = M5 Pro 48 GB (synthetic lanes cpu / ggml_cpu / ggml_metal / MLX); "VM" = the campaign's 4x A40 (real weights; ggml_cuda,
+cuda, ggml_vulkan). Estimates are agent-days including GPU runs.
+
+| Stage | Scope | Must prove | Machine | Size | Parallel with |
+|---|---|---|---|---:|---|
+| **S0** Oracles | this design; synthetic goldens on the Mac lanes (done); S0-VM: real-weight baselines, the cuda/vulkan/direct-CUDA synthetic lanes, main's known failures | files byte-reproducible per lane | Mac + VM | 2 | - |
+| **S1** Runtime pieces | lift `HcGates` into a shared helper; `DenseSwigluLimit`; the GLM pooling expression (D5) as ops; RotarySpec for NoPE; executor conformance for `GatedDeltaNet` with a vector g at S_v 128 on every executor (vs ggml-cpu) | every family's digest unchanged (`RuntimeFamilyDigestTests`); op conformance 1e-6 | Mac | 3 | - |
+| **S2** Text family, one device | `Glm5NextRuntimeModel`: KDA, NoPE MLA K=V, pooled indexer, Sinkhorn HC, sigmoid MoE + clamps, stream-mean head; behind a test seam (the descriptor still builds the legacy) | §6.1 synthetic on cpu, ggml_cpu, ggml_metal (+ MLX as a new lane at host-loop speed) | Mac | 6 | - |
+| **S3** Real-weight quality, one family | S2 on ggml_cuda layer split (+ `--n-cpu-moe` where the quant needs it) | §6.1 real weights: greedy, top-10, paired NLL at 4,096 | VM | 3 | S4 |
+| **S4** Serving | slots, unified step, batched decode, prefix cache (class R, prompt-end checkpoints), retention, concurrency | batched == alone (content independence), checkpoint rewind == re-prefill, multi-turn reuse >= legacy's (exact prefix), C = 4 == sequential | Mac + VM | 3 | S3 |
+| **S4b** MLX KDA | the MLX vector-g GDN kernel | MLX synthetic gates; speed vs host loop recorded | Mac | 1 | S5, S7 |
+| **S5** Speculation | n-gram on the runtime family: verify with snapshots (D3), rollback, batched verify | lossless on every lane, the frozen `spec-rollback` case, §6.2 n-gram speed + acceptance on ggml_cuda and cuda | Mac + VM | 2 | S4b, S7 |
+| **S6** CUDA and performance | executor kernels/fusions where measured faster (KDA prompt path for a vector g on the CUDA executor's WY/chunked kernels; pooled-key and pool-score kernels; HC pre fusion; captured decode); ggml_cuda fused regions only where faster; Metal pooled attention if worthwhile | §6.2/6.3 on ggml_cuda, cuda, ggml_vulkan vs legacy; Metal/MLX speed recorded | VM (+ Mac) | 7 | S7 |
+| **S7** Vision | GLM-OCR tower as a graph program; first a synthetic mmproj + `<|image|>` fixture and its legacy goldens on ggml_cpu / ggml_metal (the legacy's managed text path drops images) | tower rows vs legacy rows (cos >= 0.99999 F32; spread rule on quantized lanes), image answers, encode time <= legacy x 1.02 | Mac + VM | 3 | S4b, S5, S6 |
+| **S8** Multi-GPU and host experts | TP per rank (KDA head shards, replicated indexer/HC), layer split, hybrid, multi-node layer split + TP on ggml_cuda (relayed correctness), `--n-cpu-moe` + auto, `--n-cpu-moe` on `cuda` | TP / layer split == 1 GPU within legacy's own spread; §6.2 vs legacy `--tp N` and `--layer-split N`; host-expert runs == accelerator within bound | VM | 5 | S9 |
+| **S9** Loading and memory | shared loader parity (contiguous reads, page cache, mapped host experts), device-OOM avoidance at C = 4 x long prompts | load <= legacy x 1.05 cold; §6.3 | VM | 2 | S8 |
+| **S10** Switch | the `glm5next` descriptor builds the runtime family (`ServingContract.SharedRuntime(true)`); conformance lists (`LegacyBespokeFamilies`, `KnownGaps`), the dedicated runtime suite, prefix-cache coverage; docs, presets, catalogs re-measured | §6 through the real surfaces (CLI, server OpenAI/Ollama, Web UI) on the VM; Mac synthetic E2E; full suites | Mac + VM | 2 | - |
+| **S11** Deletion | Flash-only legacy (§2): managed files, native `build_g5n*`/KDA/HC/vision/TP-comm/pipeline/snapshot code and exports, `GlmCudaEngine` + kernels + PTX, Flash-only tests, retired switches -> removed registry (§9), docs rewritten | full suites on all four pins vs main's known list; a final real-weight smoke (text, image, n-gram, TP, layer split, multi-turn); glm-dsa's suites unchanged | Mac + VM | 3 | - |
+
+Order: S0 -> S1 -> S2, then S3 (VM) and S4 in parallel, then S4b / S5 / S7 in parallel on the Mac while S6 runs on the VM, then
+S8 and S9 in parallel, then S10, S11. About **42 agent-days**; the VM is the bottleneck from S3 on. Between S10 and S11 the
+legacy is reachable only through the oracle test seam (no user switch).
+
+## 8. Decisions
+
+Recommendations for the coordinator (none taken yet):
+
+| # | Decision | Recommendation |
+|---|---|---|
+| D1 | The managed lane's reference past the sparse budget: the legacy managed path is a different algorithm there (per-cell indexer, no pooling, no compressor gate/ape, no clamp) | **Hold the runtime's `cpu` lane to the frozen `ggml_cpu` values past the budget** (the cross-backend F32 rule), to the frozen `cpu` lane within it; do not fix the legacy (it is the oracle and is deleted) |
+| D2 | MLX as a new lane (legacy: none) | **Yes**, synthetic gates only (no real checkpoint fits a 48 GB Mac: UD-Q2_K_XL is 101 GiB), with the MLX KDA kernel (S4b) |
+| D3 | KDA verify state: snapshots per verify row (Raon's, ~4 MiB a layer a row) or a per-channel-gate `DeltaNetCommit` (Qwen35's saved inputs + re-step) | **Snapshots first**; build the KDA commit only if S5's memory gate (a speculating slot <= legacy + 5% at C = 4) fails |
+| D4 | Prompt step width (the legacy's micro-batch is `TS_GLM_UBATCH` = 1,024 on native and direct CUDA; the runtime's is 512 rows) | **Measure in S6, choose per backend** (DeepSeek D1's rule): keep the runtime's unless prefill is > 2% slower on a lane; a family hook sets it in a DEFAULT CHANGE commit |
+| D5 | Pooled keys: computed at selection time from `[key | gate]` rows, or kept in the pool's last row (QSA's form, 3·128-wide rows) | **Kept in the last row** (decode cost flat; checkpoints carry it); measure the extra 128 floats a cell against the catalog's KV budget |
+| D6 | Real-weight quant for the campaign: UD-Q4_K_XL (186.0 GiB, the 2026-09 campaign's) does not fit 4x A40 VRAM (4 x 45.0 GiB, each less the legacy's 3 GiB reserve and the CUDA context) without host experts, and the legacy direct-CUDA engine cannot host experts | **UD-Q3_K_XL (137.4 GiB) on the 4x A40 VM** so every legacy placement (ggml_cuda layer split 4, `--tp 4`, direct CUDA layer split 4) loads like for like; the 2026-09 6x A40 UD-Q4_K_XL numbers stay context, not gates. If the user wants Q4_K_XL gates, a 6x A40 box is needed (§11) |
+| D7 | Host experts with the clamp have no accelerator hot tier (activation 4) | **Accept for the migration** (the legacy computes host experts on the CPU too); a clamped hot tier is a follow-up for every clamped family |
+| D8 | Vision tower: a `QwenVLVisionTower` variant (`FromGlmOcr`) or its own class | **A variant** if the GLM-OCR differences stay flags of the existing program (RMS vs LayerNorm, q/k norms, clamped biased SwiGLU, merger); else its own class on `NetworkBuilder`. The #487 author's call |
+| D9 | Multi-node: the legacy declares multi-node TP and layer split on ggml_cuda | **Port onto the DeepSeek S8b mechanisms** and declare only what the relayed real-weight smoke runs (VM-to-VM TCP does not work here: two processes on one VM) |
+| D10 | Capabilities the legacy lacked: `--tp` and `--n-cpu-moe` on `cuda`, concurrency on `cpu` and `cuda`, vision on `cpu`, MLX, any batch width | **Turn them on at S10**, each with its gate; a SharedRuntime contract cannot declare less. This closes the `KnownGaps` rows `glm5next: ContinuousBatching@cpu`, `ContinuousBatching@cuda`, `ExpertOffload@cuda`, `TensorParallel@cuda` and, if S8 serves the hybrid (TP stages inside a layer split, as DeepSeek V4.1), `HybridParallel@cuda/ggml_cuda/ggml_vulkan` |
+| D11 | Retired switches (§9) | **All `TS_GLM_*` read only by Flash code retire through the removed-names registry; names glm-dsa still reads stay** (the native executor serves both), with the docs saying they no longer affect GLM-5.3 Flash |
+| D12 | Legacy defects found in S0 (§2.1 managed indexer/clamp; §5.1 findings) | **Do not fix the legacy**; record them; the runtime is right by construction and the gates say where the legacy is not the reference |
+| D13 | NextN / MTP | **Out of scope** (no engine builds it; llama.cpp neither); a later feature on the runtime's draft-layer hooks |
+| D14 | The glm-dsa half | **Stays bespoke** in this series; the S1 pieces (pooled indexer helper, HC helper) are written so a later glm-dsa migration reuses them |
+| D15 | The Q8_0 median bound on lanes whose legacy chunking spread is tiny (`cpu` 0, `ggml_metal` 8.8e-5: Metal multiplies Q8_0 weights without quantizing the activations) | **A 1e-3 floor** (DeepSeek's managed-lane floor): below it only an implementation equal to the legacy op for op passes, which a runtime that fuses or orders differently cannot be; the F32 fixture keeps the tight bound |
+
+## 9. Options and settings
+
+No CLI flag is GLM-specific; the generic flags keep their spelling (`--backend`, `--tp`, `--layer-split`, `--tp-node-id`/`--tp-peers`,
+`--n-cpu-moe`/`--cpu-moe`/`--cpu-moe-threads`, `--spec`/`--spec-type ngram`/`--spec-draft`, `--mmproj`, `--think`). Environment
+variables, at S11 ("removed" = an entry in `RemovedCliFlags.RemovedEnvironmentVariables` naming the replacement, once no source
+file reads the name; "stays (glm-dsa)" = still read by the native executor for glm-dsa, docs updated to say Flash ignores it):
+
+| Variable | Action at S11 | Replacement / advice |
+|---|---|---|
+| `TS_GLM_PERF`, `TS_GLM_GRAPHS`, `TS_KDA_SCAN_R4` | removed | direct-CUDA engine observers/selectors: the runtime's node profile; the executor picks the faster kernel per device (measured) |
+| `TS_GLM_NATIVE` | stays (glm-dsa) | Flash: "GLM-5.3 Flash runs on the shared runtime on every backend" |
+| `TS_GLM_UBATCH` | stays (glm-dsa); Flash ignores it | the runtime's prompt step width (D4), `TS_SCHED_*` budgets |
+| `TS_GLM_THREADS` | stays (glm-dsa) | Flash: `TS_CPU_THREADS` / the ggml CPU thread setting |
+| `TS_GLM_TP_SHARD`, `TS_GLM_TP_OVERSUBSCRIBE`, `TS_GLM_TP_GRAPH_OPTIMIZE` | stays (glm-dsa TP); Flash's segmented TP and its NCCL setup are deleted | Flash: `--tp N` on the runtime |
+| `TS_GLM_DEBUG(_LAYERS)`, `TS_GLM_TRACE`, `TS_GLM_BD_DEBUG` | stays (glm-dsa) | Flash: the runtime's node profile / `ForcedLogitProbe` |
+| `TS_GLM_SLOT_HEADROOM_MB`, `TS_GLM_PLAN_SLOTS`, `TS_GLM_GRAPH_CACHE`, `TS_GLM_NODES_PER_LAYER`, `TS_GLM_VRAM_RESERVE_MB` | stays (glm-dsa) | Flash: runtime slot sizing, `GpuMemoryBudget`, graph caches |
+| `TS_GLM_MOE_MMAP`, `TS_GLM_LOAD_CHUNK_MB`, `TS_GLM_LOAD_THREADS`, `TS_GLM_OP_OFFLOAD` | stays (glm-dsa) | Flash: the shared loader (`TS_LOAD_*`) and expert placement |
+| `TS_TEST_GLM_NATIVE_HOOKS` | stays (glm-dsa hooks); the KDA snapshot fault hook goes | - |
+| `TS_TEST_FREEZE_GLM5NEXT_GOLDENS`, `TS_TEST_FREEZE_GLM5NEXT_BACKENDS` (new, S0 writer) | die with the writer at S11 | the frozen files are the record |
+
+If the coordinator prefers removing every `TS_GLM_*` from Flash's reach by name (a Flash-specific refusal when set with a
+`glm5next` model), that is a startup warning in the host, not a removed-name entry (the names stay valid for glm-dsa).
+
+## 10. Tests
+
+| Class(es) | Today | After |
+|---|---|---|
+| `Glm5NextFrozenGoldensTests` (S0) | files, token consistency, spreads, legacy self-checks | + `Runtime*MatchesFrozenLegacy` per lane from S2 (a `Glm5NextRuntimeGoldensTests`); the legacy self-checks and the writer go in S11 |
+| `Glm5NextSpeculativeRollbackTests`, `Glm5NextVerificationWidthTests`, `Glm5NextSpeculationEligibilityTests` | legacy managed + native | **port** to the runtime family (lossless, verify rows == sequential within the executor's row invariance, refusals) |
+| `Glm5NextDistributedTests`, `Glm5NextNativeTensorParallelTests` | native TCP stages / rank partition | **port** (runtime multi-node and rank partition on the synthetic fixtures) |
+| `Glm5NextCudaEngineTests`, `Glm5NextNativeSnapshotBoundaryTests`, `CudaF32GemmPrecisionTests` GlmEngine rows | direct CUDA / native internals | **die**; the runtime's CUDA lane takes the frozen goldens |
+| `GlmTruncateRefusalTests` | both archs | glm-dsa rows stay; Flash rows rewritten for the runtime (checkpoint rewinds) |
+| `ServingContractConformanceTests`, `PrefixCacheFamilyCoverageTests`, `KvStateFingerprintNonEmptyTests`, `TensorParallelSupportGateTests`, `DistributedNativeArchitectureGateTests`, `ExplicitModelParallelismTests`, `GgmlBackendPinGateTests` | lists / Flash rows | **edit at S10/S11** |
+| `Qwen4ExpPrefillKernelTests` (GlmKernels reference), `CudaKernelAvailabilityTests`, `CudaMoeQ5_1ExpertTests` | reference the GLM module | **re-point** before S11 (the KDA reference becomes the managed host loop or the executor's KDA scan) |
+| host-side (`Glm5NextReasoningEffortTests`, `Glm4TokenizerParityTests`, template/parser rows) and glm-dsa classes | - | **stay unchanged** |
+| `GlmDsaSyntheticModelBuilder` | fixtures | **stays** (`WriteGlm5NextCudaFixture` is the runtime's production-width fixture) |
+
+## 11. Hardware, risks and open questions
+
+* **Mac** (M5 Pro 48 GB): every synthetic lane; no real checkpoint fits (D2). Heavy jobs serialize through the session's Mac lock.
+* **What the real-weight baselines need.** Weights only, before KV and graphs: UD-Q4_K_XL 186.0 GiB, UD-Q3_K_XL 137.4 GiB,
+  UD-Q2_K_XL 101.3 GiB, + mmproj-BF16 1.1 GiB. An A40 (46,068 MiB) leaves ~41-42 GiB per device after the legacy's 3 GiB
+  `TS_GLM_VRAM_RESERVE_MB` and CUDA context. Per legacy placement, UD-Q4_K_XL:
+  * **ggml_cuda `--layer-split N`:** 186 / N GiB a device + KV/graphs. 6x A40 is the recorded box (`docs/models/glm.md`: a 1,034,240-token
+    context fitted under `--layer-split 6` on six A40s; the quant is not stated there); 5x A40 fits by weight (37.2 GiB a device) with a small context (estimate); 4x A40 (46.5 GiB a device) needs
+    `--n-cpu-moe` (~25-30 GiB of experts on the host; estimate).
+  * **ggml_cuda `--tp N`:** each rank holds 1/N of the sharded weights plus every replicated tensor (HC, indexer, router, norms,
+    dense layers, shared experts, embedding; the head on rank 0) and a full-length KV. From the UD-Q2_K_XL record (52.5 GiB a
+    rank at `--tp 2` for 101.3 GiB: ~4 GiB replicated), UD-Q4_K_XL needs ~31 + 5-8 GiB a rank at `--tp 6` (the docs record 143,872
+    tokens fitted under `--tp 6` on six A40s, quant not stated) and does not fit `--tp 4` (~47 + 5-8 GiB a rank) without `--n-cpu-moe` (which
+    takes the combined-scheduler fallback, not the segmented path). Estimates; the load's own refusal message (it names the per-rank bytes) is the authority.
+  * **direct CUDA (`--backend cuda`, layer split only):** every routed expert in VRAM (no `--n-cpu-moe`), + ~3 GiB of F16
+    prefill weight copies: **6x A40** recorded; 5x A40 marginal (unknown); 4x A40 impossible.
+  * **Host:** RAM >= the file for a warm page cache (the loaders read through it; the legacy's cold-load figures assume it), so
+    **>= 200 GB for UD-Q4_K_XL** (more with host experts: the mapped experts stay resident); disk >= 200 GB for the file +
+    ~140 GB if UD-Q3_K_XL is kept beside it + mmproj + two builds and logs: **~400 GB**.
+  * **The campaign's box** (4x A40 46,068 MiB, 96 cores, 200 GB cgroup, 1 TB NVMe overlay, CUDA 13.2, driver 595; pairs SYS, no
+    fast P2P) holds every legacy placement only at UD-Q3_K_XL (D6): 34.4 GiB a device at `--layer-split 4` and on direct CUDA,
+    ~34 + 5-8 GiB a rank at `--tp 4` (tight; estimate; the load's own refusal message decides). UD-Q4_K_XL on that box runs
+    ggml_cuda with `--n-cpu-moe` only.
+* **Risks.** (1) KDA prompts: upstream ggml-cuda's chunked MMA GDN path is scalar-g only (`gated_delta_net.cu:371`), and the
+  CUDA executor's WY chunked path skips KDA (`CudaGraphExecutor.cs:3430`): both the legacy ggml_cuda lane and the runtime run
+  per-token KDA scans in prefill; the direct-CUDA engine has its own KDA scan kernels, so the `cuda` lane's prefill gate is S6's
+  real work. (2) The pooled selection's fast paths (QSA's) will not engage; long-context decode on the selecting regime may lag
+  the legacy until S6. (3) Speculation memory (D3). (4) Pooled top-k near-ties make greedy comparisons fragile across any
+  arithmetic change past 2,051 cells: teacher-forced and NLL gates carry the weight. (5) Metal `supports_op` for the upstream HC
+  ops at GLM's shapes was probed by the legacy at load (`hc_native`); S1 records the per-shape answer. (6) MLX F32 products
+  truncate to TF32 on M5 (the MLX lane's bounds follow DeepSeek's S2 allowance 4).
+* **Open questions.** Which quant does the user want the gates on (D6)? Is MLX wanted as a lane (D2)? Should the Flash half of
+  the shared `TS_GLM_*` names warn when set with a `glm5next` model (§9)? Does the user want NextN later (D13)?
