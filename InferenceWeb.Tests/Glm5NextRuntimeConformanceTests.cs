@@ -18,13 +18,14 @@ namespace InferenceWeb.Tests;
 /// the same whatever its companions are, selecting sequences beside dense ones, on one device and over two stages), continuous
 /// batching (concurrent requests through the engine == each alone, on one device and over two stages) and checkpoints (class R's
 /// only rewind: clones, files and pooled slots continue as a fresh prefill, taken inside the dense budget, just before it and
-/// past it).</item>
+/// past it);</item>
+/// <item>stage S5 (speculation, <see cref="Glm5NextRuntimeSpeculationTests"/>): n-gram drafts and the NextN head emit plain greedy
+/// decoding's tokens (<see cref="SpeculativeDecodingMatchesPlainGreedy"/>).</item>
 /// </list>
 /// The other mechanisms the shared runtime's contract claims are later stages' and are declared here by them, before stage S10
 /// switches the <c>glm5next</c> descriptor to <c>ServingContract.SharedRuntime</c> (when
 /// <see cref="ServingContractConformanceTests.EverySharedRuntimeFamilyHasAConformanceFixture"/> starts requiring every one):
-/// speculative decoding (S5; S2's frozen speculative rollback script already runs the verify, restore and rewind), tensor
-/// parallelism and host experts (S8). The GPU lanes are the serving suite's own.
+/// tensor parallelism and host experts (S8). The GPU lanes are the serving and speculation suites' own.
 /// </summary>
 public sealed class Glm5NextRuntimeConformanceTests(ITestOutputHelper output)
 {
@@ -60,6 +61,17 @@ public sealed class Glm5NextRuntimeConformanceTests(ITestOutputHelper output)
     {
         using var suite = new Glm5NextRuntimeServingTests(output);
         await suite.AssertConcurrentMatchesSequential("g5n", BackendType.Cpu, 4, stages);
+    }
+
+    /// <summary>Stage S5: greedy speculation emits plain greedy decoding's tokens, with n-gram drafts on the frozen fixture and
+    /// through the checkpoint's NextN head on its twin with the block (<see cref="Glm5NextRuntimeSpeculationTests"/>), on prompts
+    /// whose verify windows straddle the pooled selection's dense budget and roll back there, and past it from the prompt.</summary>
+    [Fact]
+    public void SpeculativeDecodingMatchesPlainGreedy()
+    {
+        using var suite = new Glm5NextRuntimeSpeculationTests(output);
+        suite.NGramSpeculationMatchesPlainGreedy("g5n", "managed");
+        suite.NextNSpeculationMatchesPlainGreedy("g5n-mtp", "managed");
     }
 
     [Theory]

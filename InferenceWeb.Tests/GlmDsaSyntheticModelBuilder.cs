@@ -305,12 +305,20 @@ internal static class GlmDsaSyntheticModelBuilder
     /// <param name="indexerTopK">Cells the indexer keeps per query once it selects; the default is
     /// past any prompt the tests use (dense attention), a small value makes the pooled selection
     /// run from the first ubatch.</param>
+    /// <param name="nextn">Append the checkpoint's NextN (MTP) block after the trunk, as the published files lay it out
+    /// (<c>block_count</c> = trunk + 1, <c>nextn_predict_layers</c> 1, <c>blk.{trunk}</c>: <c>nextn.eh_proj</c> [2 x hidden ->
+    /// hidden], <c>nextn.enorm</c>, <c>nextn.hnorm</c>, <c>nextn.shared_head_norm</c> around an MLA block with its own pooled
+    /// indexer and the routed MoE with its shared expert, no <c>hc_*</c> weights; docs/design/glm53flash-unified.md G13). Every
+    /// trunk tensor keeps its values (each is generated from its own name); the file is another one. Off: every caller's bytes
+    /// are unchanged.</param>
     public static string WriteGlm5NextCudaFixture(string path, int contextLength = 512, int indexerTopK = 2048,
         string distributedQuantizationProfile = null, int distributedLayers = 4, bool distributedDenseOnly = false,
-        bool distributedKdaOnly = false, int distributedExpertFfn = 2048, bool float32Matrices = false)
+        bool distributedKdaOnly = false, int distributedExpertFfn = 2048, bool float32Matrices = false, bool nextn = false)
     {
         if (float32Matrices && distributedQuantizationProfile != null)
             throw new ArgumentException("The F32 variant keeps the default geometry: no distributed quantization profile.", nameof(float32Matrices));
+        if (nextn && (distributedQuantizationProfile != null || distributedDenseOnly || distributedKdaOnly))
+            throw new ArgumentException("The NextN block extends the default geometry only.", nameof(nextn));
         if (distributedQuantizationProfile is not (null or "all" or "attention" or "experts" or "q8-control" or "iq3-iq4" or "mixed" or "mixed-checkpoint"))
             throw new ArgumentException("Unknown distributed quantization profile.", nameof(distributedQuantizationProfile));
         if (distributedLayers < 1)
@@ -336,7 +344,8 @@ internal static class GlmDsaSyntheticModelBuilder
             Gen("output_norm.weight", 0.5f, hidden),
             Gen("output.weight", 0.08f, hidden, vocab),
         };
-        var kvHeads = new uint[layers];
+        int blocks = nextn ? layers + 1 : layers;
+        var kvHeads = new uint[blocks];
         for (int l = 0; l < layers; l++)
         {
             string p = $"blk.{l}.";
@@ -418,6 +427,45 @@ internal static class GlmDsaSyntheticModelBuilder
                 });
             }
         }
+        if (nextn)
+        {
+            // The NextN block: its input (the next token's embedding and the trunk's final-normed row, each RMS-normed, joined
+            // and projected), one plain-residual MLA + pooled-DSA layer and the routed MoE, its head norm (the trunk's head).
+            string p = $"blk.{layers}.";
+            kvHeads[layers] = 1;
+            tensors.AddRange(new[]
+            {
+                Gen(p + "nextn.eh_proj.weight", 0.08f, 2 * hidden, hidden),
+                Gen(p + "nextn.enorm.weight", 0.5f, hidden),
+                Gen(p + "nextn.hnorm.weight", 0.5f, hidden),
+                Gen(p + "nextn.shared_head_norm.weight", 0.5f, hidden),
+                Gen(p + "attn_norm.weight", 0.5f, hidden),
+                Gen(p + "ffn_norm.weight", 0.5f, hidden),
+                Gen(p + "attn_q_a.weight", 0.08f, hidden, qLora),
+                Gen(p + "attn_q_a_norm.weight", 0.5f, qLora),
+                Gen(p + "attn_q_b.weight", 0.08f, qLora, heads * headK),
+                Gen(p + "attn_kv_a_mqa.weight", 0.08f, hidden, kvLora),
+                Gen(p + "attn_kv_a_norm.weight", 0.5f, kvLora),
+                Gen(p + "attn_k_b.weight", 0.08f, headK, kvLora, heads),
+                Gen(p + "attn_v_b.weight", 0.08f, kvLora, headV, heads),
+                Gen(p + "attn_output.weight", 0.08f, heads * headV, hidden),
+                Gen(p + "indexer.attn_q_b.weight", 0.08f, qLora, idxHeads * idxDim),
+                Gen(p + "indexer.attn_k.weight", 0.08f, hidden, idxDim),
+                Gen(p + "indexer.k_norm.weight", 0.5f, idxDim),
+                Gen(p + "indexer.k_norm.bias", 0.05f, idxDim),
+                Gen(p + "indexer.proj.weight", 0.2f, hidden, idxHeads),
+                Gen(p + "indexer_compressor_gate.weight", 0.08f, hidden, idxDim),
+                Gen(p + "indexer_compressor_ape.weight", 0.2f, idxDim, 4),
+                Gen(p + "ffn_gate_inp.weight", 0.3f, hidden, experts),
+                Gen(p + "exp_probs_b.bias", 0.1f, experts),
+                Gen(p + "ffn_gate_exps.weight", 0.08f, hidden, expertFfn, experts),
+                Gen(p + "ffn_up_exps.weight", 0.08f, hidden, expertFfn, experts),
+                Gen(p + "ffn_down_exps.weight", 0.08f, expertFfn, hidden, experts),
+                Gen(p + "ffn_gate_shexp.weight", 0.08f, hidden, expertFfn),
+                Gen(p + "ffn_up_shexp.weight", 0.08f, hidden, expertFfn),
+                Gen(p + "ffn_down_shexp.weight", 0.08f, expertFfn, hidden),
+            });
+        }
         // As the published checkpoint stores them: matrices Q8_0 (the router stays F32), 1D F32.
         foreach (var t in tensors)
             if (!float32Matrices && t.Dims.Length >= 2 && !t.Name.EndsWith("ffn_gate_inp.weight", StringComparison.Ordinal)
@@ -468,13 +516,13 @@ internal static class GlmDsaSyntheticModelBuilder
             }
         }
 
-        var clamp = new float[layers];
+        var clamp = new float[blocks];
         Array.Fill(clamp, 10.0f);
         var kv = new List<KvEntry>
         {
             new KvStr  { Key = "general.architecture", V = a },
             new KvStr  { Key = "general.name", V = "tiny-glm5next-cuda" },
-            new KvU32  { Key = $"{a}.block_count", V = (uint)layers },
+            new KvU32  { Key = $"{a}.block_count", V = (uint)blocks },
             new KvU32  { Key = $"{a}.context_length", V = (uint)contextLength },
             new KvU32  { Key = $"{a}.embedding_length", V = hidden },
             new KvU32  { Key = $"{a}.feed_forward_length", V = ffn },
@@ -515,6 +563,11 @@ internal static class GlmDsaSyntheticModelBuilder
             new KvF32  { Key = $"{a}.hyper_connection.epsilon", V = 1e-6f },
             new KvU32  { Key = $"{a}.vocab_size", V = vocab },
         };
+        if (nextn)
+        {
+            kv.Add(new KvU32 { Key = $"{a}.nextn_predict_layers", V = 1 });
+            kv.Add(new KvBool { Key = $"{a}.attention.indexer.index_share_mtp", V = true });
+        }
         var tokens = new List<string>(vocab);
         foreach (int b in ByteToUnicode(vocab)) tokens.Add(char.ConvertFromUtf32(b));
         var types = new int[vocab];
