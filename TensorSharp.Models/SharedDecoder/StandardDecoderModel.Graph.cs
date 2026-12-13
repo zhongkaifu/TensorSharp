@@ -412,6 +412,7 @@ namespace TensorSharp.Models
             if (!KeepsDrafterGraphs)
             {
                 while (_graphLru.Count > GraphCacheEntries) EvictGraph(_graphLru.Last);
+                TrimGraphCacheToDeviceRoom();
                 return;
             }
             int count = CachedGraphsForTests(stage);
@@ -431,6 +432,48 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>
+        /// One ggml_cuda device whose memory admits the slots (<see cref="BoundsReplayGraphsByDeviceRoom"/>): past
+        /// <see cref="MinDrafterGraphCacheEntries"/> graphs, the least recently run go while the device is inside the room a new
+        /// slot leaves free (<see cref="SlotHeadroom"/>). Each replayable graph keeps its own compute arena; unbounded, the
+        /// graphs of every decode and verify width a few requests step through, with a prompt's arena and their slots, left
+        /// Qwen3.8 Flash Next (all experts resident, MTP drafter) on an A40 under 128 MB free at four requests at once, and
+        /// each step that then found no room dropped every graph and built them again. Magnitude plans its graphs' arenas into
+        /// the load's working set (a fixed number of activation slots a graph family, planning/resources.rs GraphSlots); this
+        /// keeps the replays within what the device has left.
+        /// </summary>
+        private void TrimGraphCacheToDeviceRoom()
+        {
+            if (!BoundsReplayGraphsByDeviceRoom || _graphLru.Count <= MinDrafterGraphCacheEntries) return;
+            long spare = ReplayGraphSpareBytes();
+            for (LinkedListNode<(ulong, ulong)> node = _graphLru.Last;
+                 node != null && spare < 0 && _graphLru.Count > MinDrafterGraphCacheEntries;)
+            {
+                LinkedListNode<(ulong, ulong)> newer = node.Previous;
+                spare += _graphCache[node.Value].ComputeBytes;
+                EvictGraph(node);
+                ReplayGraphsTrimmedForRoom++;
+                node = newer;
+            }
+        }
+
+        /// <summary>Graphs <see cref="TrimGraphCacheToDeviceRoom"/> let go (tests and diagnostics).</summary>
+        internal int ReplayGraphsTrimmedForRoom { get; private set; }
+
+        /// <summary>The replayable graphs of one ggml_cuda device are bounded by its room (<see cref="TrimGraphCacheToDeviceRoom"/>),
+        /// and a new request's slot outranks them (<see cref="ReleaseDrafterGraphs"/>).</summary>
+        private bool BoundsReplayGraphsByDeviceRoom => _backend == BackendType.GgmlCuda && _mesh.IsSingleDevice
+            && LayerSplitGroup == null && AdmitsSlotsByDeviceMemory;
+
+        /// <summary>The device's free bytes past the room a new slot leaves free and the bytes reserved on it (below zero when
+        /// inside it); long.MaxValue where unread (<see cref="GraphCacheDeviceMemoryForTests"/> stands in for tests).</summary>
+        private long ReplayGraphSpareBytes()
+        {
+            (long Free, long Total)? memory = GraphCacheDeviceMemoryForTests is { } stand ? stand() : DeviceMemoryProbe();
+            if (memory is not { Total: > 0 } m) return long.MaxValue;
+            return m.Free - SlotHeadroom(m.Total) - GgmlReservedBytes;
+        }
+
         /// <summary>Whether the graph cache keeps a block drafter's graphs: a drafter is attached, or on a node of a multi-node
         /// pipeline the nodes agreed on one the driver drafts with (the node's stages step through the same verify windows, and
         /// a slot's admission releases them alike).</summary>
@@ -447,7 +490,7 @@ namespace TensorSharp.Models
         /// </summary>
         private int ReleaseDrafterGraphs()
         {
-            if (!KeepsDrafterGraphs) return 0;
+            if (!KeepsDrafterGraphs && !BoundsReplayGraphsByDeviceRoom) return 0;
             int dropped = 0;
             var counts = new Dictionary<int, int>();
             foreach (CachedGraph entry in _graphCache.Values) counts[entry.Stage] = counts.GetValueOrDefault(entry.Stage) + 1;

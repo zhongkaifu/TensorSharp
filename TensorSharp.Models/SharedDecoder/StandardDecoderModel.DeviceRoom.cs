@@ -435,7 +435,7 @@ namespace TensorSharp.Models
                 Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
                     $"[vram-hold] {Config.Architecture} {label}: running {Group(_slots?.Values ?? Enumerable.Empty<Slot>())}; " +
                     $"retained {Group(_retainedSlots?.Values ?? Enumerable.Empty<Slot>())}; pooled {Group(_slotPool ?? Enumerable.Empty<Slot>())}; " +
-                    $"graphs {_graphCache.Count} = {Mib(graphBytes)} MiB; prompt arena {Mib(arenas.Prompt)} MiB, per-op {Mib(arenas.PerOp)}, " +
+                    $"graphs {_graphCache.Count} = {Mib(graphBytes)} MiB (built {GraphBuilds}, trimmed for room {ReplayGraphsTrimmedForRoom}, cache drops {GraphCacheClears}); prompt arena {Mib(arenas.Prompt)} MiB, per-op {Mib(arenas.PerOp)}, " +
                     $"moe stream {Mib(arenas.MoeStream)}, kept {Mib(arenas.Kept)}; device {device}"));
             }
             catch (Exception)

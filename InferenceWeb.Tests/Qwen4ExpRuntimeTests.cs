@@ -150,6 +150,57 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
             candidate.Select(row => Array.IndexOf(row, row.Max())));
     }
 
+    /// <summary>On one ggml_cuda device whose room a new slot needs is gone, the replayable graphs past eight go, the least
+    /// recently run first (each keeps its own compute arena), and the steps answer as with every graph kept.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ReplayGraphsPastEightGoWhenTheDeviceIsShortOfRoom()
+    {
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Fixture();
+        string[] all = ["a", "b", "c"];
+        float[][] Run(bool shortOfRoom, out Qwen4ExpRuntimeModel inspected)
+        {
+            var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda);
+            inspected = model;
+            if (shortOfRoom) model.GraphCacheDeviceMemoryForTests = () => (0, 48L << 30);
+            TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
+            var positions = new Dictionary<string, int>();
+            foreach (string id in all)
+            {
+                unified.EnsureSequenceSlot(id, 128);
+                var prompt = new float[1][];
+                Assert.True(unified.TryForwardUnified([id], [Prompt], [0], prompt));
+                positions[id] = Prompt.Length;
+            }
+            var output = new List<float[]>();
+            // Decode steps of one, two and three sequences in turn, each width its own graphs.
+            for (int step = 0; step < 12; step++)
+            {
+                string[] ids = all.Take(1 + step % 3).ToArray();
+                var logits = new float[ids.Length][];
+                Assert.True(unified.TryForwardUnified(ids, ids.Select(_ => new[] { Decode[step % Decode.Length] }).ToArray(),
+                    ids.Select(id => positions[id]).ToArray(), logits));
+                foreach (string id in ids) positions[id]++;
+                output.AddRange(logits.Select(row => (float[])row.Clone()));
+                if (shortOfRoom) Assert.True(model.CachedGraphCountForTests <= 8, $"{model.CachedGraphCountForTests} graphs kept");
+            }
+            return output.ToArray();
+        }
+        float[][] reference = Run(false, out Qwen4ExpRuntimeModel roomy);
+        float[][] candidate = Run(true, out Qwen4ExpRuntimeModel tight);
+        try
+        {
+            AssertClose(reference, candidate, 1e-5, "replay graphs bounded by the device's room");
+            if (tight.GraphBuilds > 8) Assert.True(tight.ReplayGraphsTrimmedForRoom > 0);
+            Assert.Equal(0, roomy.ReplayGraphsTrimmedForRoom);
+        }
+        finally
+        {
+            roomy.Dispose();
+            tight.Dispose();
+        }
+    }
+
     [GgmlFact(BackendType.GgmlCuda)]
     public void RaggedShortGdnPrefillRetainsSequenceStatesOnCuda()
         => AssertRaggedShortGdnPrefill(BackendType.GgmlCuda, expectServed: true);

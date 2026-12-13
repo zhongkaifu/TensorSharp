@@ -1633,14 +1633,16 @@ namespace TensorSharp.Models
             ClearGraphCache();
             if (IsGgmlBackend) GgmlBasicOps.ReleaseKeptArenas();
             DropIdleSlotDeviceCopies();
-            if (_backend == BackendType.GgmlCuda && HasDFlash)
+            if (_backend == BackendType.GgmlCuda)
             {
                 // This runs between graph attempts, when a one-shot plan can no longer refer to the shared arena.
-                // The native run guard cannot free that arena while a plan bound to it is waiting to execute.
+                // The native run guard cannot free that arena while a plan bound to it is waiting to execute. The arena is a
+                // prompt step's (a few GB at 4,096 rows): it had stayed through every decode step after the prompt, only a
+                // DFlash drafter's runs giving it back, and a step of the MTP head beside four requests found 103 MB free.
                 RunWhileOtherGgmlModelsAreIdle(() =>
                 {
                     GgmlBasicOps.ReleaseReuseComputeBuffers();
-                    GgmlBasicOps.DFlashResetCaches();
+                    if (HasDFlash) GgmlBasicOps.DFlashResetCaches();
                 });
             }
         }
