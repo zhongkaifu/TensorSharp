@@ -150,6 +150,45 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
             candidate.Select(row => Array.IndexOf(row, row.Max())));
     }
 
+    /// <summary>A prompt step whose learned compute per row does not fit the device's room runs in rounds of the rows that do
+    /// (the stand-in device: room for 300 rows of 1 MB, so a 600-row chunk goes in 256-row rounds), answering as the step
+    /// run whole: the prompt-step allowance from the scratch budget Magnitude derives its step rows from.</summary>
+    [Fact]
+    public void PromptStepsPastTheDevicesRoomRunInRoundsThatFit()
+    {
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Fixture(qsa: false);
+        int[] prompt = Enumerable.Range(0, 600).Select(i => 3 + (i * 37) % 240).ToArray();
+        float[][] Run(bool narrow, out int narrowed)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.Cpu);
+            if (narrow)
+            {
+                model.PromptBytesPerRowForTests = 1L << 20;
+                model.GraphCacheDeviceMemoryForTests = () => ((1L << 30) + 300L * (1L << 20), 4L << 30);
+            }
+            TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
+            unified.EnsureSequenceSlot("p", 1024);
+            var logits = new float[1][];
+            var output = new List<float[]>();
+            Assert.True(unified.TryForwardUnified(["p"], [prompt], [0], logits));
+            output.Add((float[])logits[0].Clone());
+            int position = prompt.Length;
+            foreach (int token in Decode)
+            {
+                Assert.True(unified.TryForwardUnified(["p"], [new[] { token }], [position++], logits));
+                output.Add((float[])logits[0].Clone());
+            }
+            narrowed = model.PromptStepsNarrowedForRoom;
+            return output.ToArray();
+        }
+        float[][] whole = Run(false, out int wholeNarrowed), rounds = Run(true, out int roundsNarrowed);
+        Assert.Equal(0, wholeNarrowed);
+        Assert.Equal(1, roundsNarrowed);
+        AssertClose(whole, rounds, 1e-4, "prompt rows within the device's room");
+        Assert.Equal(whole.Select(row => Array.IndexOf(row, row.Max())), rounds.Select(row => Array.IndexOf(row, row.Max())));
+    }
+
     /// <summary>On one ggml_cuda device whose room a new slot needs is gone, the replayable graphs past eight go, the least
     /// recently run first (each keeps its own compute arena), and the steps answer as with every graph kept.</summary>
     [GgmlFact(BackendType.GgmlCuda)]
