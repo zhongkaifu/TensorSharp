@@ -102,6 +102,13 @@ public sealed class Glm5NextFrozenGoldensTests(ITestOutputHelper output) : IDisp
     [MemberData(nameof(CasesOn), "ggml_cuda")]
     public void LegacyOnGgmlCudaReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.GgmlCuda, Spec(caseName));
 
+    /// <summary>The native executor on ggml_vulkan (the lane that pins Vulkan; Bench, as the managed one). Frozen on the A40 VM
+    /// (S0-VM). Goes with the legacy.</summary>
+    [Trait("Category", "Bench")]
+    [GgmlTheory(BackendType.GgmlVulkan)]
+    [MemberData(nameof(CasesOn), "ggml_vulkan")]
+    public void LegacyOnGgmlVulkanReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.GgmlVulkan, Spec(caseName));
+
     /// <summary>The direct-CUDA engine (<c>GlmCudaEngine</c>, <c>--backend cuda</c>; Bench, as the managed one). Frozen on the
     /// A40 VM (S0-VM). Goes with the legacy.</summary>
     [Trait("Category", "Bench")]

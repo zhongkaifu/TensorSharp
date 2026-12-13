@@ -9,7 +9,7 @@
 #
 # Usage: eng/validation/freeze-glm5next-goldens.sh [lanes...]   (default on macOS: cpu ggml_cpu ggml_metal; elsewhere:
 #        cpu ggml_cpu, plus ggml_cuda / ggml_vulkan / cuda when named). Build first:
-#        TENSORSHARP_GGML_NO_UPDATE=1 dotnet build InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release -nodeReuse:false
+#        TENSORSHARP_GGML_NO_UPDATE=1 dotnet build InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release -nodeReuse:false -p:UseSharedCompilation=false
 # Logs go to artifacts/glm5next-goldens/ (ignored). TS_TEST_FREEZE_PROVENANCE is recorded in every file; set it to the commit
 # and the ggml revision. Goes with the legacy code (the files are the record after the deletion stage).
 set -euo pipefail
@@ -48,7 +48,7 @@ for lane in "${LANES[@]}"; do
 done
 
 echo "== rebuild (the files are embedded resources)"
-(cd "${ROOT}" && TENSORSHARP_GGML_NO_UPDATE=1 dotnet build InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release -nodeReuse:false > "${LOGS}/rebuild.log" 2>&1) \
+(cd "${ROOT}" && TENSORSHARP_GGML_NO_UPDATE=1 dotnet build InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release -nodeReuse:false -p:UseSharedCompilation=false > "${LOGS}/rebuild.log" 2>&1) \
     || { echo "rebuild failed: see ${LOGS}/rebuild.log"; exit 1; }
 
 check() { # name, filter, then env assignments
@@ -67,6 +67,7 @@ for lane in "${LANES[@]}"; do
         ggml_cpu) check self-ggml_cpu "FullyQualifiedName~Glm5NextFrozenGoldensTests.LegacyOnGgmlCpuReproduces" TS_TEST_GGML_BACKEND=cpu ;;
         ggml_metal) check self-ggml_metal "FullyQualifiedName~Glm5NextFrozenGoldensTests.LegacyOnGgmlMetalReproduces" TS_TEST_GGML_BACKEND=metal ;;
         ggml_cuda) check self-ggml_cuda "FullyQualifiedName~Glm5NextFrozenGoldensTests.LegacyOnGgmlCudaReproduces" TS_TEST_GGML_BACKEND=cuda ;;
+        ggml_vulkan) check self-ggml_vulkan "FullyQualifiedName~Glm5NextFrozenGoldensTests.LegacyOnGgmlVulkanReproduces" TS_TEST_GGML_BACKEND=vulkan ;;
         cuda) check self-cuda "FullyQualifiedName~Glm5NextFrozenGoldensTests.LegacyOnDirectCudaReproduces" TS_TEST_GGML_BACKEND=cpu ;;
         *) echo "(no self-check written for ${lane} yet)" ;;
     esac
