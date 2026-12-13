@@ -334,6 +334,7 @@ namespace TensorSharp.Models
 
         public override void Dispose()
         {
+            DisposeVision();
             foreach (Tensor t in _convKernels.Values) t.Dispose();
             _convKernels.Clear();
             _deltaRule?.Clear();
