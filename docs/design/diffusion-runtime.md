@@ -167,7 +167,8 @@ H3-Image itself has no CLI flags. It reuses the generic image flags and the H3 c
   family, and their assertions are kept.
 
 **Stays because H3 video uses it:** `MiniMaxH3DiT.Forward`, `MiniMaxH3DirectDiT` and the
-direct ops, `MiniMaxH3TextEncoder` and the vision tower with their native entry points,
+direct ops, `MiniMaxH3TextEncoder` with its native entry points, the vision tower (since 2026-12-12 the Qwen-VL graph
+tower, `QwenVLVisionTower.FromMiniMaxH3`, which replaced its native entry point),
 `MiniMaxH3VideoVae` (including the single-frame encoder that editing reuses as its weight
 layout reference, §4.2), `MiniMaxH3Pipeline`, `MiniMaxH3Layout`, `MiniMaxH3Scheduler`,
 `MiniMaxH3LoraSet/Keys/Config`, the whole of `ggml_ops_minimax_h3.cpp` except the image-only
@@ -1423,7 +1424,7 @@ names its gates. Estimates are agent-days including GPU runs.
 | **S8** Catalogs, configs, docs | TensorAgent `ModelCatalog` entry (Q4_K_M, optional Q8_0), `CatalogFamily.MiniMaxH3Image`, licence strings (en, zh-Hans, ja), `LoraCatalog` pDMD entry; `config/minimax-h3-image-q8.json`; `docs/models/minimax-h3-image*.md`, `USAGE*`, the env-var matrix, the regression catalog, ComfyUI profiles | TensorAgent `Catalog/*`, `Localization/*`, `config/*`, `docs/*` | catalog tests (sizes, sha256, licences), `ModelCatalogTests`; a TensorAgent download-and-run on the **PRO 4500** (Q4_K_M) | 2 |
 | **S9** (optional) DiT tensor parallelism | per-rank emission of the denoiser, exact F32 all-reduce, the ServingContract `TensorParallel` gap closed for ggml_cuda | family folder | **2x A40** bf16 at 4096^2: velocity versus one GPU within the floor; timings recorded | 5 |
 | **S10** Legacy deletion (done: "S10, as built", §1.6) | delete the §1.6 deletable list; retire `TS_H3_IMAGE_VAE_BATCH` (and `TS_H3_INT8_MATMUL` per D4) through the removed-names registry (a hard error naming the replacement); golden fixtures frozen before deletion; docs | `MiniMaxH3/*Image*`, `MiniMaxH3DiT.cs`, `MiniMaxH3Config.cs`, `MiniMaxH3WeightFile.cs`, `ggml_ops_minimax_h3.cpp`, `GgmlNative.cs`, `examples/comfyui/profiles/*` | the whole suite; H3 video regression (DitProbe bit-exact, Turbo LoRA tests); a final **H100** smoke run of T2I and edit | 2 |
-| **S11** (later, with H3 video) | the conditioner and vision tower on the shared decoder runtime (prefill to the layer-50 hidden state, DeepStack injection) | `SharedDecoder/*` | text-phase <= legacy x 1.02; hidden-state parity | 5+ |
+| **S11** (later, with H3 video) | the conditioner on the shared decoder runtime (prefill to the layer-50 hidden state, DeepStack injection); the vision tower is done (2026-12-12, the Qwen-VL graph tower, D6) | `SharedDecoder/*` | text-phase <= legacy x 1.02; hidden-state parity | 5+ |
 
 Order: S1 -> S2 -> S3 -> S4 (text-to-image parity, production switched) -> S5 -> S6 (editing)
 -> S7 (LoRA) -> S8 (surfaces) -> S9 (optional) -> S10 (deletion). S8 can land piecemeal with
@@ -1440,7 +1441,7 @@ S4, S5 and S7. The total is about 43 agent-days, plus 5 for S9.
 | D3 | Adopt upstream's 4 MP generation floor (smaller requests sample larger and are resized down) | **adopt**, model-declared, no new flag; the pDMD contract lowers it to the asked size (1024 px; S7); TensorAgent turns use the model's area |
 | D4 | int8 products (`TS_H3_INT8_MATMUL`, 17% faster at 16 MP, 17.5-19.8 dB from bf16) | **keep as an option**, one spelling for H3 image and video: config key `diffusion-products` (`bf16` default, `int8`), the CLI `--diffusion-products`; retire `TS_H3_INT8_MATMUL` with a hard error. (S10: done, with `int8-all` added for the video VAE's int8 products) |
 | D5 | When legacy goes: in the switching change (S4, the unified-execution policy) or after editing and LoRA (S10) | **S10**, with legacy reachable only through a test seam after S4 (no user switch), because legacy is the text-to-image oracle while S5-S7 change shared code |
-| D6 | Text encoder and vision tower: wrap the native ones (shared with H3 video) now, or migrate them in this series | **wrap now**; migrate with H3 video (S11) |
+| D6 | Text encoder and vision tower: wrap the native ones (shared with H3 video) now, or migrate them in this series | **wrap now**; migrate with H3 video (S11). The vision tower moved on 2026-12-12: the Qwen-VL graph tower loads it from the encoder GGUF (`QwenVLVisionTower.FromMiniMaxH3`) and the native tower was deleted |
 | D7 | Catalog LoRAs | TensorAgent: **linoyts pDMD 2-step only**. Configs: linoyts, akhaliq-comfy, Realem. Exclude NSFW (Tadness x2, training-assistant), training adapters (Fizgig), experiments (t8star/Resize8004, SimpleTuner), mirrors and waryusya |
 | D8 | TensorAgent tier | **Q4_K_M at 32 GB** with phase residency (Experimental until measured); optional Q8_0 at 48 GB; no bf16 entry |
 | D9 | Listing a model whose licence excludes the US, EU, UK and KR in TensorAgent | **Decided by the user (2026-11-19): list it.** TensorAgent shows the terms and requires acceptance at download. Today a catalog entry carries only a licence name (`CatalogModel.License`) and nothing asks for acceptance, so S8 adds the flow: the entry declares its terms (a summary in every locale, the territory and revenue clauses, and a link to the licence), the download does not start until the user accepts, and the acceptance is stored with the licence's revision so a changed licence asks again |

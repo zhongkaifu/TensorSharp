@@ -566,26 +566,6 @@ public struct H3AudioVaeDecodeArgs
     public float SnakeEps;
 }
 
-/// <summary>One Qwen3-VL vision block. MUST match native TSGH3VisBlockW.</summary>
-[StructLayout(LayoutKind.Sequential)]
-public struct H3VisBlockW
-{
-    public IntPtr Norm1W, Norm1B, Norm2W, Norm2B;
-    public H3Lin Qkv, Proj, Fc1, Fc2;
-}
-
-/// <summary>A vision merger. MUST match native TSGH3VisMerger.</summary>
-[StructLayout(LayoutKind.Sequential)]
-public struct H3VisMerger
-{
-    public IntPtr NormW, NormB;
-    public H3Lin Fc1, Fc2;
-    /// <summary>1 = normalize at <c>dim</c> BEFORE the 2x2 merge (the final merger);
-    /// 0 = normalize at <c>dim*4</c> AFTER it (the DeepStack mergers).</summary>
-    public int NormBeforeMerge;
-    public int Pad;
-}
-
 /// <summary>A 3-D convolution kernel, ggml order [KW, KH, KD, IC*OC] — which is
 /// torch's [OC, IC, KD, KH, KW] read backwards. MUST match native TSGH3Conv3d.</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -697,29 +677,6 @@ public struct H3AudioVaeEncodeArgs
     public int Pad;
 }
 
-/// <summary>Qwen3-VL vision tower (TSGgml_MiniMaxH3VisionEncode).</summary>
-[StructLayout(LayoutKind.Sequential)]
-public struct H3VisionEncodeArgs
-{
-    public int StructBytes;
-    public int NumBlocks;
-    public int NumDeepstack;
-    public int Pad;
-
-    public IntPtr Patches;    // F32 [patchDim, tokens]
-    public IntPtr PosEmbed;   // F32 [dim, tokens]
-    public IntPtr Cos;        // F32 [headDim, tokens]
-    public IntPtr Sin;
-    public IntPtr Out;        // F32 [outDim, merged * (1 + numDeepstack)] written
-
-    public H3Lin PatchEmbed;
-    public IntPtr Blocks;             // H3VisBlockW[NumBlocks]
-    public IntPtr DeepstackLayers;    // int[NumDeepstack]
-    public IntPtr Mergers;            // H3VisMerger[1 + NumDeepstack]; [0] is the final one
-
-    public int Tokens, Dim, Heads, HeadDim, PatchDim, MergeSize, OutDim;
-    public float Eps;
-}
 
 // One encoder Resample stage. MUST match native TSGWanVaeDownW.
 [StructLayout(LayoutKind.Sequential)]
@@ -1893,20 +1850,6 @@ internal enum GgmlIndexReductionOp
             int r = TSGgml_MiniMaxH3AudioVaeEncode(in desc);
             if (r == 0)
                 Console.Error.WriteLine($"[h3-audio-encode FAIL] {GetLastErrorMessage("(no native error)")}");
-            return r != 0;
-        }
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_MiniMaxH3VisionEncode(in H3VisionEncodeArgs desc);
-
-        /// <summary>Qwen3-VL vision tower: one graph producing the final merger output
-        /// plus the three DeepStack outputs.</summary>
-        public static bool TryMiniMaxH3VisionEncode(in H3VisionEncodeArgs desc)
-        {
-            int r = TSGgml_MiniMaxH3VisionEncode(in desc);
-            if (r == 0)
-                Console.Error.WriteLine($"[h3-vision FAIL] {GetLastErrorMessage("(no native error)")}");
             return r != 0;
         }
 

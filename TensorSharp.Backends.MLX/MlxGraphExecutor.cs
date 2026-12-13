@@ -769,6 +769,14 @@ namespace TensorSharp.MLX
                 MlxFusedOps.TryAsyncEvaluate(value);
         }
 
+        /// <summary>The work so far runs to completion before the next unit is built: running ahead, MiniMax-H3's vision tower
+        /// (27 blocks over 1,584 to 9,408 patches, M5 Pro) held 0.4-1.5 GB more of its blocks' temporaries and widened BF16
+        /// weights in flight, at the same speed.</summary>
+        protected override void AtWaitingBoundary(Tensor value, int index)
+        {
+            if (MlxFusedOps.TryAsyncEvaluate(value)) MlxNative.Synchronize();
+        }
+
         /// <summary>A dense product whose operands the program keeps in F32 (GraphProductPrecision.F32Operands): without M5's TF32
         /// rounding (MlxExactOps.TryMatmulTransposedKeepingF32); whose input it asks rounded to the nearest TF32 value
         /// (GraphProductPrecision.NearestTf32Operands): MlxExactOps.TryMatmulTransposedNearestTf32; else MLX's GEMM.</summary>

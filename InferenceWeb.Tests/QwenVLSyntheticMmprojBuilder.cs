@@ -92,6 +92,66 @@ internal static class QwenVLSyntheticMmprojBuilder
         return path;
     }
 
+    /// <summary>
+    /// The same tower in MiniMax-H3's text-encoder layout: the Hugging Face <c>visual.*</c> tensors with no vision metadata
+    /// (the blocks, the final merger and the DeepStack mergers under their transformers names, the position table as
+    /// <c>visual.pos_embed.weight</c>) and the two patch slices as one Conv3d kernel [C_out, C_in, T, P, P] (ggml extents
+    /// [P, P, T, 3 C]). <see cref="Spec.DeepStack"/> must be the blocks the depth implies: MiniMax-H3 does not store them.
+    /// </summary>
+    internal static string WriteMiniMaxH3(string path, Spec spec)
+    {
+        Dictionary<string, TensorSpec> mmproj = Build(spec).ToDictionary(t => t.Name, StringComparer.Ordinal);
+        var tensors = new List<TensorSpec>();
+        void Add(string from, string to)
+        {
+            TensorSpec t = mmproj[from];
+            tensors.Add(new TensorSpec { Name = "visual." + to, Dims = t.Dims, Data = t.Data, Half = t.Half, BFloat = t.BFloat });
+        }
+        foreach (string end in new[] { "weight", "bias" })
+        {
+            for (int b = 0; b < spec.Blocks; b++)
+            {
+                Add($"v.blk.{b}.ln1.{end}", $"blocks.{b}.norm1.{end}");
+                Add($"v.blk.{b}.ln2.{end}", $"blocks.{b}.norm2.{end}");
+                Add($"v.blk.{b}.attn_qkv.{end}", $"blocks.{b}.attn.qkv.{end}");
+                Add($"v.blk.{b}.attn_out.{end}", $"blocks.{b}.attn.proj.{end}");
+                Add($"v.blk.{b}.ffn_up.{end}", $"blocks.{b}.mlp.linear_fc1.{end}");
+                Add($"v.blk.{b}.ffn_down.{end}", $"blocks.{b}.mlp.linear_fc2.{end}");
+            }
+            Add($"v.post_ln.{end}", $"merger.norm.{end}");
+            Add($"mm.0.{end}", $"merger.linear_fc1.{end}");
+            Add($"mm.2.{end}", $"merger.linear_fc2.{end}");
+            for (int i = 0; i < spec.DeepStack.Length; i++)
+            {
+                string from = $"v.deepstack.{spec.DeepStack[i]}.", to = $"deepstack_merger_list.{i}.";
+                Add(from + "norm." + end, to + "norm." + end);
+                Add(from + "fc1." + end, to + "linear_fc1." + end);
+                Add(from + "fc2." + end, to + "linear_fc2." + end);
+            }
+        }
+        Add("v.patch_embd.bias", "patch_embed.proj.bias");
+        Add("v.position_embd.weight", "pos_embed.weight");
+        float[] slice0 = mmproj["v.patch_embd.weight"].Data, slice1 = mmproj["v.patch_embd.weight.1"].Data;
+        int pp = spec.PatchSize * spec.PatchSize, planes = 3 * spec.Hidden;
+        var conv = new float[2L * planes * pp];
+        for (int plane = 0; plane < planes; plane++)
+        {
+            Array.Copy(slice0, (long)plane * pp, conv, (2L * plane) * pp, pp);
+            Array.Copy(slice1, (long)plane * pp, conv, (2L * plane + 1) * pp, pp);
+        }
+        tensors.Add(new TensorSpec
+        {
+            Name = "visual.patch_embed.proj.weight",
+            Dims = new[] { (ulong)spec.PatchSize, (ulong)spec.PatchSize, 2UL, (ulong)planes },
+            Data = conv,
+        });
+        var kv = new List<KvEntry> { new KvStr { Key = "general.architecture", V = "qwen3vl" } };
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write);
+        WriteGguf(fs, kv, tensors);
+        return path;
+    }
+
     private static List<TensorSpec> Build(Spec spec)
     {
         int hidden = spec.Hidden, ff = spec.Intermediate, patch = spec.PatchSize;

@@ -131,6 +131,10 @@ namespace TensorSharp.Graph
         /// start running the work so far.</summary>
         protected virtual void AtBoundary(Tensor value, int index, int count) { }
 
+        /// <summary>A boundary the program waits at (<see cref="GraphProgramBuilder.Boundary"/> with wait): a lazy backend runs
+        /// the work so far to completion before the next unit is built. By default <see cref="AtBoundary"/>.</summary>
+        protected virtual void AtWaitingBoundary(Tensor value, int index) => AtBoundary(value, index, -1);
+
         public virtual void SyncToHost(IntPtr data, long bytes) { }
 
         public virtual void Invalidate(IntPtr data) { }
@@ -997,8 +1001,8 @@ namespace TensorSharp.Graph
                     }
                     case GraphNodeKind.Output: Pinned(e.Node); _outputs.Add(e.Node); _outputFloats.Add(e.Bytes); break;
                     case GraphNodeKind.Boundary:
-                        if (_state[e.Node] == Done) Boundary(e.Node);
-                        else _boundaryPending[e.Node] = 0;
+                        if (_state[e.Node] == Done) Boundary(e.Node, e.Bytes != 0);
+                        else _boundaryPending[e.Node] = e.Bytes != 0 ? 1 : 0;
                         break;
                     case GraphNodeKind.Fused:
                         Run.ClearExpertRoutes();
@@ -1302,12 +1306,16 @@ namespace TensorSharp.Graph
                 _fresh[node] = fresh;
                 _setDuring.Add(node);
                 Consumed(node);
-                if (_boundaryPending.Count > 0 && _boundaryPending.Remove(node)) Boundary(node);
+                if (_boundaryPending.Count > 0 && _boundaryPending.Remove(node, out int wait)) Boundary(node, wait != 0);
             }
 
-            private void Boundary(int node)
+            private void Boundary(int node, bool wait)
             {
-                if (_values[node].Tensor != null) _x.AtBoundary(_values[node].Tensor, ++_boundaries, -1);
+                if (_values[node].Tensor is { } value)
+                {
+                    if (wait) _x.AtWaitingBoundary(value, ++_boundaries);
+                    else _x.AtBoundary(value, ++_boundaries, -1);
+                }
                 Use(node);
             }
 

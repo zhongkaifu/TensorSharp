@@ -43,6 +43,10 @@ namespace TensorSharp.Models.Graph
         /// <summary>The weights the network reads.</summary>
         public NetworkWeights Weights => _graph.Weights;
 
+        /// <summary>A scheduling hint (<see cref="GraphProgramBuilder.Boundary"/>): <paramref name="value"/> closes a unit of work
+        /// (a block); where <paramref name="wait"/>, a lazy executor finishes the work so far before it builds the next.</summary>
+        public void Boundary(NetValue value, bool wait = false) => _b.Boundary(value.Id, wait);
+
         /// <summary>What the executor that runs the program does (strided reads, replays, ...).</summary>
         public GraphCapabilities Capabilities => _graph.Executor.Capabilities;
 

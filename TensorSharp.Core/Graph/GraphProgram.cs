@@ -838,11 +838,13 @@ namespace TensorSharp.Graph
 
         /// <summary>A scheduling hint, not a computation: <paramref name="node"/> closes a unit of work (a
         /// layer). An executor that builds work lazily may start running what precedes it there; one
-        /// that compiles the whole program ignores it.</summary>
-        public void Boundary(int node)
+        /// that compiles the whole program ignores it. <paramref name="wait"/>: that executor finishes the work so far before
+        /// it builds the next unit, so the program holds one unit's temporaries at a time.</summary>
+        public void Boundary(int node, bool wait = false)
         {
             Mix(6); Mix(node);
-            if (Keeping) Emit(-1, new GraphNode { Kind = GraphNodeKind.Boundary, Node = node });
+            if (wait) Mix(1);
+            if (Keeping) Emit(-1, new GraphNode { Kind = GraphNodeKind.Boundary, Node = node, Bytes = wait ? 1 : 0 });
         }
 
         /// <summary>

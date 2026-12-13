@@ -19,9 +19,10 @@ MiniMax-H3 系列的钩子位于 `MiniMaxH3Family`），扩散 Transformer 是�
 （`MiniMaxH3Denoiser`）：每一步是一个图程序（token refiner 是单独的程序，每个提示词运行一次），
 在 `ggml_metal`、`ggml_cuda`、`ggml_cpu` 上由 GGML 图执行器运行（含 CUDA 卸载的融合调制、注意力与
 cuBLAS/cuDNN 路线），在 `cpu`（托管 C#）、`cuda` 与 `mlx` 上由张量执行器运行，各自采用退役直接 DiT
-在该后端上的乘积、注意力与逐行内核。文本编码器、视觉塔和各 VAE 是
+在该后端上的乘积、注意力与逐行内核。文本编码器和各 VAE 是
 运行时的组件：GGML 后端上为 TensorSharp 自有的原生图（上游 ggml 未修改），`mlx`、`cuda`、
-`cpu` 上为直接张量实现。驻留计划在阶段与片段之间保留设备上放得下的部分（`ggml_metal` 上去噪器与两个 VAE 则在每个阶段后释放）；17 GB 的
+`cpu` 上为直接张量实现。视觉塔是 Qwen-VL 系列的图视觉塔，从文本编码器的 GGUF 加载，在每个执行器上都是一个图程序
+（[视觉塔](#视觉塔)）。驻留计划在阶段与片段之间保留设备上放得下的部分（`ggml_metal` 上去噪器与两个 VAE 则在每个阶段后释放）；17 GB 的
 文本编码器总在其阶段结束后释放，从不与去噪器同时驻留。实现某条路径不表示已验证每种输入或长片段。
 
 ```sh
@@ -185,7 +186,7 @@ A40 为 03f0267b（更新的上游 ggml 已无法构建 TensorSharp 的 DSV4 CUD
 
 结果来自两项精确改动：
 
-- **RoPE 重写。** DiT、文本编码器、视觉塔和视频 VAE 中的 RoPE 直接从投影读取半交换的
+- **RoPE 重写。** DiT、文本编码器、视频 VAE 以及（改为 Qwen-VL 图视觉塔之前的）视觉塔中的 RoPE 直接从投影读取半交换的
   head，再乘以每个图只构建一次、已折入符号的正弦表；(−a)·b 与 a·(−b) 舍入完全相同。
   因此一次旋转只需 5 遍逐元素运算而不是 10 遍，q、k、v 也保持为融合投影的视图。
   Metal 每步中位数 5.44 → 4.85 秒，A40 每步中位数 1.39 → 1.31 秒。
@@ -659,6 +660,50 @@ AdaLN 来自学习的 `[8,1025]` 曲线表，三模态分别取调制参数。
 模型分阶段交还设备权重，由运行时的驻留计划决定：文本编码器在其阶段后释放；Metal 上
 去噪器在每次去噪后释放，CUDA 上每段片段结束时释放其步的工作区。原生 CUDA 预读不可变待上传权重，
 自动预算为物理/cgroup 内存较小值的一半，未知容量时关闭；它不同于托管去噪器文件预读。
+
+### 视觉塔
+
+Ref2VA 的参考图、关键帧条件与 MiniMax-H3-Image 的编辑都经过文本编码器 GGUF 中的 Qwen3-VL-32B 视觉塔：27 个宽 1152 的块
+（16 个 72 维的头）、2×2 合并到 5120，以及第 8、16、24 块（24 块的塔为第 5、11、17 块）之后的 DeepStack 合并器，全部为 BF16，
+使用 Hugging Face 的 `visual.*` 名称且没有元数据。它就是 Qwen-VL 系列的图视觉塔（`QwenVLVisionTower.FromMiniMaxH3` 映射名称、
+把 Conv3d patch 核拆成两个时间切片、从形状读出尺寸），在每个执行器上都是一个图程序；`MiniMaxH3VisionEncoder` 保留 H3 的尺寸
+规则与像素映射（通道优先，先截断到 [0, 1]，再映射到 [-1, 1]）。`ggml_metal`、`ggml_cuda`、`mlx`、`cuda` 与 `cpu` 上乘法权重留在
+编码器文件的映射中；`ggml_cpu` 与 `ggml_vulkan` 持有 F32 副本（ggml-cpu 的 BF16 乘法会把激活舍入为 BF16）。各后端：
+
+- `cuda`：所有乘法在映射的 BF16 权重上保持 F32 激活（退役直接引擎的精确 F32 GEMM），注意力为 TensorSharp 的张量核心视觉注意力，
+  与逐算子视觉塔一致。
+- `ggml_cuda`、`ggml_metal` 与 `mlx`：patch 乘法使用 F32 操作数（ggml-cuda 以 TF32 计算 F32 权重，ggml-metal 的矩阵内核把 F32
+  舍入为 F16，M5 上 MLX 的 GEMM 截断为 TF32）；576×704 的照片上，仅 patch 乘法的舍入就让输出与参考相差 1.5e-2、1.1e-2、1.1e-2，
+  改用 F32 后为 3.9e-3、6.6e-3、5.9e-3。其余为 Qwen-VL 视觉塔在这些后端上的算术。
+- `mlx`：程序先完成每个块再构建下一个（等待边界），速度不变，比提前构建少占 0.4–1.5 GB。
+
+与 transformers 的 `Qwen3VLVisionModel`（F32，同样的权重与像素；[`eng/minimax-h3-vision-reference.py`](../../eng/minimax-h3-vision-reference.py)）
+对比，一次预热后五次编码的中位数，合并行的相对 L2 距离（DeepStack 行与之同步）。复现某一格：`benchmarks/VisionEncoderBench`
+设 `TS_VBENCH_TYPE=minimax-h3`（`TS_VBENCH_MMPROJ` 为文本编码器 GGUF）计时，并写出读入的像素（`TS_VBENCH_PIXELS_OUT`）与输出行
+（`TS_VBENCH_DUMP`，与运行时 `TS_QWEN_VISION_DUMP` 的布局相同）；脚本由像素算出参考行，
+`eng/validation/compare-vision-embeddings.py --width 5120` 比较两者：
+
+| 机器、后端 | 576×704（1,584 个 patch） | 1024×1024（4,096） | 1792×1344（9,408） |
+|---|---|---|---|
+| A40，`ggml_cuda` | 134 → 122 ms；3.0e-2 → 3.3e-3 | 346 → 271 ms；2.0e-2 → 2.7e-3 | 813 → 560 ms；3.9e-2 → 5.4e-3 |
+| A40，`cuda` | 198 → 160 ms；1.3e-3 → 1.3e-3 | 522 → 401 ms；1.1e-3 → 1.2e-3 | 3,274 → 975 ms；1.7e-3 → 1.6e-3 |
+| M5 Pro，`ggml_metal` | 219 → 189 ms；1.2e-2 → 6.6e-3 | 887 → 766 ms；4.4e-3 → 4.3e-3 | 3,455 → 3,156 ms；8.1e-3 → 7.7e-3 |
+| M5 Pro，`mlx` | 236 → 196 ms；1.1e-2 → 5.9e-3 | 709 → 659 ms；4.4e-3 → 4.3e-3 | 2,621 → 2,533 ms；7.6e-3 → 7.7e-3 |
+| M5 Pro，`cpu` | 2,903 → 2,516 ms；4.4e-5 → 5.0e-5 | 10,232 → 8,890 ms；2.3e-5 → 2.9e-5 | 38,460 → 27,556 ms；6.1e-5 → 9.7e-5 |
+| M5 Pro，`ggml_cpu` | 23,579 → 3,248 ms；3.0e-2 → 2.8e-3 | 62,040 → 10,261 ms；2.1e-2 → 1.8e-3 | 未运行 |
+
+每格为被替换的逐算子视觉塔与图视觉塔（ggml `bb877c0c`，未修改）。A40 上设备内存与逐算子视觉塔相差不超过 0.2 GB，主机内存更低；
+M5 Pro 上 4,096 个 patch 的编码进程峰值占用为 `ggml_metal` 1.56 GB（原 1.23）、`mlx` 2.84（2.01）、`cpu` 1.66（1.30）、
+`ggml_cpu` 3.82（1.08，F32 副本）。
+
+端到端（每棵树交替运行，A40 各两次）：1024×1024、两张图的 MiniMax-H3-Image 编辑，以及 640×384×22、8 步的 Ref2VA。编辑的视觉阶段在
+`ggml_cuda` 上为 1.49–1.53 s，逐算子视觉塔为 1.15–1.29 s（条件器每次打开视觉塔时，首次编码都要重新上传 1.2 GB 权重；整次编辑
+43.4–45.7 s，在运行间波动之内）；`cuda` 上为 1.81 s（原 2.20）。Ref2VA 的条件阶段在 `ggml_cuda` 上为 5.5 s（原 5.1–6.0），
+`cuda` 上 9.1–9.2 s（原 8.6–9.3），`ggml_metal` 上 1.65 s（原 1.52）；三者的片段总时长都在运行间波动之内。峰值设备内存变化不到
+0.1 GB，Mac 的峰值 wired 内存不变，Mac 进程峰值占用高 0.4–0.7 GB。图片与片段与逐算子视觉塔的不同（PSNR 18.5–31.4 dB；同一棵树
+重复运行逐位相同），这是条件行不同的正常结果，目视等价。未覆盖：`ggml_vulkan`（无设备）、MLX 端到端（17 GB 文本编码器超出本机
+MLX 的 wired 内存限制）与 `MiniMaxH3VisionOracleTests`（其 stable-diffusion.cpp 夹具不在仓库中，缺失时测试直接返回）。
+`MiniMaxH3VisionTowerTests` 在每个执行器上，用 H3 布局的合成 24 块视觉塔对照双精度参考检查加载器。
 
 ## 环境变量
 

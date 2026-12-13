@@ -419,6 +419,8 @@ namespace TensorSharp.Runtime
             ("TS_VISION_STAGE", Gemma4VisionTraceRemoved),
             ("TS_VISION_TRACE", Gemma4VisionTraceRemoved),
             ("TS_VISION_PROF", Gemma4VisionTraceRemoved),
+            ("TS_H3_DUMP_VIS",
+                "MiniMax-H3's vision tower is the Qwen-VL graph tower; TS_QWEN_VISION_DUMP=<dir> writes its projected rows."),
             ("QWEN35_DISABLE_FUSED_FFN", DefaultPathSwitchRemoved),
             ("TS_GEMMA4_MOE_MODEL_DECODE", DefaultPathSwitchRemoved),
             ("TS_GEMMA4_FLASH_GLOBAL", DefaultPathSwitchRemoved),

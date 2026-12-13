@@ -153,6 +153,22 @@ The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse
   `TS_GEMMA4_VISION_CUDA_DEVICE`, `TS_GEMMA4_VISION_METAL_PRECISE`, `TS_GEMMA4_VISION_METAL_MPS_MM`,
   `TS_GEMMA4_VISION_SPATIAL_DEVICE`, `TS_GEMMA4_VISION_CPU_Q16`, `TS_VISION_STAGE`, `TS_VISION_TRACE` and `TS_VISION_PROF`
   now stop the server or CLI at startup.
+- **MiniMax-H3's vision tower is the Qwen-VL graph tower.** `QwenVLVisionTower.FromMiniMaxH3` loads the Qwen3-VL-32B tower
+  from H3's text-encoder GGUF (its Hugging Face names, the Conv3d patch kernel split into its temporal slices, the BF16 weights
+  left in the file's mapping), so Ref2VA references, keyframes and MiniMax-H3-Image edits encode as one graph program on every
+  executor ([MiniMax-H3, Vision tower](models/minimax-h3.md#vision-tower)). Against transformers' F32 tower, a 4,096-patch image
+  encodes in 271 ms instead of 346 on `ggml_cuda` (A40) at 2.7e-3 instead of 2.0e-2, in 401 ms instead of 522 on `cuda` at the
+  per-op tower's 1.2e-3, in 766 ms instead of 887 on `ggml_metal` and 659 instead of 709 on `mlx` (M5 Pro), and in 10 s instead
+  of 62 on `ggml_cpu` at 1.8e-3 instead of 2.1e-2. End to end, H3-Image edits and Ref2VA clips take the per-op tower's time
+  within run-to-run spread on `ggml_cuda`, `cuda` and `ggml_metal`; a two-picture edit's vision phase on `ggml_cuda` is 0.3 s
+  longer (the first encode's upload), and the Mac process's peak footprint is 0.4-0.7 GB higher with unchanged wired memory.
+  The tensor executors gained what it needs: MLX waits at a program's boundaries when asked (`GraphProgramBuilder.Boundary`
+  with `wait`), direct CUDA's F32 products over a weight whose cache key is not its address
+  (`CudaMiniMaxH3Ops.TryLinear`'s `cacheKey`), and `NetworkWeights.MapFileBlocks`. Releasing a weight set on direct CUDA no
+  longer makes an executor a tensor (2.3 s for this tower's 238 norms and biases). The per-op tower is removed
+  (`MiniMaxH3DirectVisionEncoder`, `TSGgml_MiniMaxH3VisionEncode` and its interop); `TS_H3_DUMP_VIS` now stops the server or
+  CLI at startup (`TS_QWEN_VISION_DUMP` dumps the tower's rows). Not covered: `ggml_vulkan`, MLX end to end, the
+  stable-diffusion.cpp oracle test (fixtures absent).
 - **The Qwen-family vision tower is a graph program on every executor.** `QwenVLVisionTower` replaces
   `Qwen35VisionEncoder` for Qwen 3.5 / 3.6 / 3.8 (Flash Next included), Qwen3-VL (its DeepStack taps) and the
   Qwen-Image-2.1 conditioner. It runs on GGML (cpu, metal, cuda, vulkan), MLX, direct CUDA and the managed CPU executor,

@@ -107,6 +107,22 @@ namespace TensorSharp.Models.Graph
         /// <summary>Bytes held as dense F32 tensors.</summary>
         public long DenseBytes { get; private set; }
 
+        /// <summary>Bytes every weight takes once a backend binds it: block-format weights at their size (views of a file's
+        /// mapping included, <see cref="MapFileBlocks"/>), dense ones as F32.</summary>
+        public long BoundBytes
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    long total = 0;
+                    foreach (NetworkWeight w in _weights.Values)
+                        total += w.Quantized != null ? w.Quantized.RawBytes : w.Elements * sizeof(float);
+                    return total;
+                }
+            }
+        }
+
         public IReadOnlyCollection<string> Names
         {
             get { lock (_sync) return new List<string>(_weights.Keys); }
@@ -160,9 +176,14 @@ namespace TensorSharp.Models.Graph
         }
 
         /// <summary>Load tensor <paramref name="name"/> of <paramref name="file"/>.</summary>
-        public NetworkWeight LoadTensor(GgufFile file, string name)
+        public NetworkWeight LoadTensor(GgufFile file, string name) => LoadTensor(file, name, name);
+
+        /// <summary>Load tensor <paramref name="name"/> of <paramref name="file"/> as weight <paramref name="asName"/> (a
+        /// network whose program reads another file layout's names: MiniMax-H3's vision tower under its Hugging Face names).</summary>
+        public NetworkWeight LoadTensor(GgufFile file, string name, string asName)
         {
             ArgumentNullException.ThrowIfNull(file);
+            ArgumentException.ThrowIfNullOrEmpty(asName);
             if (!file.Tensors.TryGetValue(name, out GgufTensorInfo info))
                 throw new KeyNotFoundException($"the GGUF has no tensor '{name}'");
             long[] ne = new long[info.Shape.Length];
@@ -173,9 +194,12 @@ namespace TensorSharp.Models.Graph
             if (ne.Length >= 2 && info.Type != GgmlTensorType.F32 && (IsProductShape(info.Type, ne[0]) || IsFloatProductShape(info.Type, ne[0]))
                 && KeepsBlocks(flat))
             {
-                if (info.Type == GgmlTensorType.BF16 && BFloat16ProductsAsF16 && LoadBFloat16AsHalf(file, info, name, ne, rows) is { } half)
+                if (info.Type == GgmlTensorType.BF16 && BFloat16ProductsAsF16 && LoadBFloat16AsHalf(file, info, asName, ne, rows) is { } half)
                     return half;
                 long bytes = file.GetTensorByteCount(info);
+                if (MapFileBlocks && file.TryGetTensorDataPointer(info, out IntPtr mapped) && mapped != IntPtr.Zero)
+                    return Add(new NetworkWeight(asName, ne, (int)info.Type,
+                        QuantizedWeight.CreateExternalView(mapped, bytes, (int)info.Type, ne[0], rows, file), null, ownsQuantized: false));
                 IntPtr ptr = QuantizedWeight.AllocateBuffer(bytes);
                 try
                 {
@@ -187,7 +211,7 @@ namespace TensorSharp.Models.Graph
                     throw;
                 }
                 var q = new QuantizedWeight(ptr, bytes, (int)info.Type, ne[0], rows);
-                return Add(new NetworkWeight(name, ne, (int)info.Type, q, null));
+                return Add(new NetworkWeight(asName, ne, (int)info.Type, q, null));
             }
             var values = new float[elements];
             if (info.Type == GgmlTensorType.F32)
@@ -199,7 +223,7 @@ namespace TensorSharp.Models.Graph
                 byte[] raw = file.ReadTensorData(info);
                 NativeDequant.DequantizeToFloat32((int)info.Type, raw, 0, values, 0, elements);
             }
-            return Add(new NetworkWeight(name, ne, (int)info.Type, null, NewDense(Tf32(name, values), ne)));
+            return Add(new NetworkWeight(asName, ne, (int)info.Type, null, NewDense(Tf32(asName, values), ne)));
         }
 
         /// <summary>Add an F32 weight from host values with ggml extents <paramref name="ne"/> (innermost first).</summary>
@@ -482,6 +506,14 @@ namespace TensorSharp.Models.Graph
         public Func<string, bool> RoundToNearestTf32 { get; set; }
 
         /// <summary>
+        /// Block-format product weights kept in their file's format bind the GGUF's memory mapping (set before loading) instead
+        /// of a copy of it: the file must outlive the set. For a network read out of a file another component keeps open
+        /// (MiniMax-H3's vision tower inside its text encoder's GGUF: 1.2 GB of BF16 the per-op tower read in place). A
+        /// weight the backend converts (BF16 held as F16, a format held as F32) is still a copy. Default off.
+        /// </summary>
+        public bool MapFileBlocks { get; set; }
+
+        /// <summary>
         /// Hold BF16 product weights as F16 (set before loading) where the backend's F16 products are both faster and closer:
         /// direct CUDA's prompt-size BF16 product rounds its activations to BF16 (8 significant bits), and ggml_cuda's BF16
         /// products miss TensorSharp's F16 linear kernel. A tensor with a value beyond F16's range stays BF16.
@@ -568,7 +600,16 @@ namespace TensorSharp.Models.Graph
             return all.Count;
         }
 
-        private void Release(NetworkWeight w)
+        private void Release(NetworkWeight w) => Release(w, BoundExecutor());
+
+        /// <summary>The executor that binds this set's dense tensors by their host address (GGML's), told when one goes; null
+        /// where none does. Asked once for a whole set: on direct CUDA each <see cref="GraphExecutors.For"/> made an executor that
+        /// loaded its kernels to answer (9.6 ms a tensor: 2.3 s for MiniMax-H3's vision tower's 238 norms and biases, each time
+        /// its conditioner released it).</summary>
+        private IGraphExecutor BoundExecutor()
+            => GraphExecutors.For(Allocator) is { Capabilities.BindsHostPointers: true } bound ? bound : null;
+
+        private void Release(NetworkWeight w, IGraphExecutor bound)
         {
             if (w.Quantized != null)
             {
@@ -579,7 +620,10 @@ namespace TensorSharp.Models.Graph
                 q.Dispose();
             }
             if (w.Dense != null)
-                DeviceResidency.ReleaseTensor(w.Dense);
+            {
+                if (bound != null) DeviceResidency.ReleaseTensor(w.Dense, bound);
+                else w.Dense.Dispose();
+            }
         }
 
         public void Dispose()
@@ -593,8 +637,9 @@ namespace TensorSharp.Models.Graph
                 _weights.Clear();
             }
             // Views first: they borrow their owners' bytes.
-            foreach (NetworkWeight w in all) if (!w.OwnsQuantized || (w.Dense != null && w.Quantized == null)) Release(w);
-            foreach (NetworkWeight w in all) if (w.OwnsQuantized && w.Quantized != null) Release(w);
+            IGraphExecutor bound = BoundExecutor();
+            foreach (NetworkWeight w in all) if (!w.OwnsQuantized || (w.Dense != null && w.Quantized == null)) Release(w, bound);
+            foreach (NetworkWeight w in all) if (w.OwnsQuantized && w.Quantized != null) Release(w, bound);
         }
     }
 }

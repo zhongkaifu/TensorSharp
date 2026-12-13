@@ -1652,12 +1652,6 @@ namespace TensorSharp.GGML
             return GgmlNative.TryMiniMaxH3AudioVaeEncode(in args);
         }
 
-        /// <summary>Qwen3-VL vision tower in ONE ggml graph.</summary>
-        public static bool TryMiniMaxH3VisionEncode(in H3VisionEncodeArgs args)
-        {
-            return GgmlNative.TryMiniMaxH3VisionEncode(in args);
-        }
-
         /// <summary>Whole Wan causal 3D video-VAE encode (pixels -> posterior mean) in ONE
         /// ggml graph; 1+4k pixel-frame chunks iterated in-graph with the causal caches.</summary>
         public static bool TryWanVaeEncode(in WanVaeEncodeArgs args)

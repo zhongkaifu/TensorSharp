@@ -128,6 +128,19 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
   `TS_GEMMA4_VISION_CUDA_DEVICE`、`TS_GEMMA4_VISION_METAL_PRECISE`、`TS_GEMMA4_VISION_METAL_MPS_MM`、
   `TS_GEMMA4_VISION_SPATIAL_DEVICE`、`TS_GEMMA4_VISION_CPU_Q16`、`TS_VISION_STAGE`、`TS_VISION_TRACE` 与 `TS_VISION_PROF`
   现在会让服务器或 CLI 在启动时停止。
+- **MiniMax-H3 的视觉塔是 Qwen-VL 图视觉塔。** `QwenVLVisionTower.FromMiniMaxH3` 从 H3 的文本编码器 GGUF 加载 Qwen3-VL-32B
+  视觉塔（Hugging Face 名称，Conv3d patch 核拆为时间切片，BF16 权重留在文件映射中），Ref2VA 参考图、关键帧与 MiniMax-H3-Image
+  编辑在每个执行器上都以一个图程序编码（[MiniMax-H3，视觉塔](models/minimax-h3_zh-cn.md#视觉塔)）。对照 transformers 的 F32
+  视觉塔，4,096 个 patch 的图像在 `ggml_cuda`（A40）上从 346 ms 降到 271 ms，误差从 2.0e-2 降到 2.7e-3；`cuda` 上从 522 降到
+  401 ms，误差与逐算子视觉塔相同（1.2e-3）；`ggml_metal` 上从 887 降到 766 ms、`mlx` 上从 709 降到 659 ms（M5 Pro）；`ggml_cpu`
+  上从 62 s 降到 10 s，误差从 2.1e-2 降到 1.8e-3。端到端的 H3-Image 编辑与 Ref2VA 片段在 `ggml_cuda`、`cuda`、`ggml_metal` 上
+  耗时与逐算子视觉塔相同（在运行间波动之内）；`ggml_cuda` 上两张图编辑的视觉阶段长 0.3 s（首次编码的上传），Mac 进程峰值占用
+  高 0.4–0.7 GB，wired 内存不变。张量执行器新增了它所需的能力：MLX 在程序要求时于边界处等待（`GraphProgramBuilder.Boundary` 的
+  `wait`）、直连 CUDA 对缓存键不是地址的权重做 F32 乘法（`CudaMiniMaxH3Ops.TryLinear` 的 `cacheKey`），以及
+  `NetworkWeights.MapFileBlocks`。直连 CUDA 上释放一组权重不再为每个张量新建执行器（这个视觉塔的 238 个 norm 与 bias 原需 2.3 s）。
+  逐算子视觉塔已移除（`MiniMaxH3DirectVisionEncoder`、`TSGgml_MiniMaxH3VisionEncode` 及其互操作）；`TS_H3_DUMP_VIS` 现在会让
+  服务器或 CLI 在启动时停止（`TS_QWEN_VISION_DUMP` 可导出视觉塔的输出行）。未覆盖：`ggml_vulkan`、MLX 端到端、
+  stable-diffusion.cpp 对照测试（夹具缺失）。
 - **Qwen 系列视觉塔在每个执行器上都是图程序。** `QwenVLVisionTower` 取代了 `Qwen35VisionEncoder`，服务 Qwen 3.5 / 3.6 / 3.8
   （包括 Flash Next）、Qwen3-VL（及其 DeepStack 抽头）与 Qwen-Image-2.1 条件编码器。它在 GGML（cpu、metal、cuda、vulkan）、
   MLX、直接 CUDA 与托管 CPU 执行器上运行，每个后端的精度都对照托管 F32 视觉塔测量（[Qwen 3.5 § 4.5](models/qwen35_zh-cn.md#45-视觉编码器qwenvlvisiontower)）。

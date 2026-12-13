@@ -6178,11 +6178,14 @@ namespace TensorSharp.Cuda
         private Tensor FloatDitProduct(IGraphWeight weight, Tensor x)
         {
             var cuda = (CudaAllocator)Allocator;
-            if (weight.Ne2 > 1 || weight.Data == IntPtr.Zero || weight.CacheKey != weight.Data || CudaGraphCapture.IsCapturing(cuda)
+            if (weight.Ne2 > 1 || weight.Data == IntPtr.Zero || weight.CacheKey == IntPtr.Zero || CudaGraphCapture.IsCapturing(cuda)
                 || x.Storage is not CudaStorage || x.ElementType != DType.Float32 || !x.IsContiguous() || x.DimensionCount != 2)
                 return null;
             var result = new Tensor(Allocator, DType.Float32, x.Sizes[0], weight.Ne1);
-            if (CudaMiniMaxH3Ops.TryLinear(result, x, weight.Data, weight.Format, weight.Ne0, weight.Ne1, weight.Bytes)) return result;
+            // The device copy under the weight's own key (a NetworkWeights block weight's differs from its bytes' address: the
+            // Qwen-VL tower's MiniMax-H3 weights), which releasing the weight frees.
+            if (CudaMiniMaxH3Ops.TryLinear(result, x, weight.Data, weight.Format, weight.Ne0, weight.Ne1, weight.Bytes, weight.CacheKey))
+                return result;
             result.Dispose();
             return null;
         }

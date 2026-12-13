@@ -20,6 +20,10 @@
 //   TS_VBENCH_WARMUP  warmup iterations (default 1)
 //   TS_VBENCH_QWEN3VL 1: the qwen35 tower (QwenVLVisionTower, graph programs on the allocator's executor) as Qwen3-VL
 //                     runs it (DeepStack taps, exact-GELU mergers)
+//   minimax-h3        TS_VBENCH_TYPE=minimax-h3: MiniMax-H3's vision tower (TS_VBENCH_MMPROJ is its text-encoder GGUF,
+//                     which stores the tower) through MiniMaxH3VisionEncoder; the output is each token's merged row, then
+//                     its three DeepStack rows (TS_QWEN_VISION_DUMP's layout). TS_VBENCH_PIXELS_OUT and TS_VBENCH_DUMP feed
+//                     eng/minimax-h3-vision-reference.py and eng/validation/compare-vision-embeddings.py (--width 5120).
 using System.Diagnostics;
 using TensorSharp;
 using TensorSharp.Cpu;
@@ -27,6 +31,8 @@ using TensorSharp.Cuda;
 using TensorSharp.GGML;
 using TensorSharp.MLX;
 using TensorSharp.Models;
+using TensorSharp.Models.MiniMaxH3;
+using TensorSharp.Models.QwenImage;
 using TensorSharp.Runtime;
 
 static string Env(string k, string fallback)
@@ -134,6 +140,34 @@ switch (type)
         geom = $"{w}x{h}, patch={enc.PatchSize}, merge={enc.MergeSize}, rawPatches={rawPatches}, " +
             $"mergedTokens={rawPatches / (enc.MergeSize * enc.MergeSize)}, executor={enc.Graph.Executor.GetType().Name}";
         encodeOnce = () => enc.Encode(pixels, w, h);
+        break;
+    }
+    case "minimax-h3":
+    case "minimax_h3":
+    {
+        var gguf = new GgufFile(mmproj);   // the tower's weights stay in this file's mapping: open for the run
+        var enc = new MiniMaxH3VisionEncoder(gguf, backendType, allocator);
+        encoder = new DisposeAll(enc, gguf);
+        RgbImage fitted = MiniMaxH3VisionEncoder.FitForVision(ImageIO.Load(image));
+        lastPixels = MiniMaxH3VisionEncoder.TowerPixels(fitted);
+        int tokens = fitted.Width / MiniMaxH3VisionEncoder.Factor * (fitted.Height / MiniMaxH3VisionEncoder.Factor);
+        geom = $"{fitted.Width}x{fitted.Height}, patch={MiniMaxH3VisionEncoder.PatchSize}, blocks={enc.NumBlocks}, tokens={tokens}";
+        var host = new CpuAllocator(BlasEnum.DotNet);
+        encodeOnce = () =>
+        {
+            MiniMaxH3VisionOutput o = enc.Encode(fitted);
+            int width = enc.OutDim, parts = 1 + o.DeepStack.Length;
+            var rows = new float[(long)o.TokenCount * width * parts];
+            for (int t = 0; t < o.TokenCount; t++)
+            {
+                Array.Copy(o.Merged, (long)t * width, rows, (long)t * parts * width, width);
+                for (int d = 0; d < o.DeepStack.Length; d++)
+                    Array.Copy(o.DeepStack[d], (long)t * width, rows, ((long)t * parts + 1 + d) * width, width);
+            }
+            var result = new Tensor(host, DType.Float32, o.TokenCount, (long)width * parts);
+            result.SetElementsAsFloat(rows);
+            return result;
+        };
         break;
     }
     case "mistral3":
@@ -293,3 +327,12 @@ GC.WaitForPendingFinalizers();
 GC.Collect();
 if (context != null)
     GgmlBasicOps.Shutdown();
+
+/// <summary>Disposes its members in order (an encoder, then the file it reads).</summary>
+sealed class DisposeAll(params IDisposable[] members) : IDisposable
+{
+    public void Dispose()
+    {
+        foreach (IDisposable m in members) m.Dispose();
+    }
+}

@@ -383,7 +383,8 @@ TensorAgent 的聊天（其 `/api/chat` 轮次）会把每条消息与之前的�
 
 - **`--backend cuda`。** DiT 在 CUDA 图执行器上运行同一个每步程序，与 MiniMax-H3 视频去噪器在该后端运行其 50 个块的方式相同：
   所有矩阵乘保持 F32 激活（不加 q8_1 保护），注意力、旋转位置编码、调制、门控残差与 LoRA 更新由执行器自带的内核完成。
-  文本编码器与视觉塔使用 MiniMax-H3 的直接实现，VAE 解码器与编码器在 CUDA 执行器上运行同样的程序（其 `GraphOp.GroupNorm`
+  文本编码器使用 MiniMax-H3 的直接实现，视觉塔是 CUDA 执行器上的 Qwen-VL 图视觉塔（在映射的 BF16 权重上做 F32 乘法，
+  各后端一致：[MiniMax-H3，视觉塔](minimax-h3_zh-cn.md#视觉塔)），VAE 解码器与编码器在 CUDA 执行器上运行同样的程序（其 `GraphOp.GroupNorm`
   即每组连续数据的 layer norm），因此编辑也可在该后端运行。其矩阵乘保持 F32 激活，所以同一张卡上一步比 `ggml_cuda` 的 int8
   张量核心乘法慢约五倍（见下文）。
 - **`--layer-split N`**（`ggml_cuda`、`cuda`）。把 50 个块按整块分段，每张 GPU 一段（按权重字节均衡）；每张 GPU 只保存

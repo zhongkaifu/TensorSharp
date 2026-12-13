@@ -509,8 +509,10 @@ selection and words). In TensorAgent:
 - **`--backend cuda`.** The DiT runs the same step program on the CUDA graph executor, as
   MiniMax-H3 video's denoiser runs its 50 blocks there: F32 activations in every product
   (no q8_1 guard), the attention, rotary, modulations, gated residuals and LoRA updates on
-  the executor's own kernels. The text encoder and vision tower are MiniMax-H3's direct
-  implementations, the VAE decoder and encoder the same programs on the CUDA executor (its
+  the executor's own kernels. The text encoder is MiniMax-H3's direct implementation, the vision
+  tower the Qwen-VL graph tower on the CUDA executor (F32 products over the mapped BF16 weights,
+  as on every backend: [MiniMax-H3, Vision tower](minimax-h3.md#vision-tower)), the VAE decoder
+  and encoder the same programs on the CUDA executor (its
   `GraphOp.GroupNorm` is the layer norm of each group's contiguous run), so edits run there
   too. Its products keep F32 activations, which makes a step about five times slower than
   `ggml_cuda`'s int8 tensor-core products on the same GPU (below).

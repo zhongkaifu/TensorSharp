@@ -61,6 +61,7 @@ namespace TensorSharp.Models
         /// <summary>The patch embedding's source precision (its kernels are F32 on every backend): half operands on direct
         /// CUDA, as the products'.</summary>
         private readonly int _patchOperands;
+        private readonly bool _waitsPerBlock;
 
         /// <summary>Most geometries whose host tables are kept (the position rows of a 16K-patch image are 75 MB).</summary>
         private const int MaxCachedGeometries = 6;
@@ -104,17 +105,45 @@ namespace TensorSharp.Models
         /// registered for the allocator).</summary>
         internal QwenVLVisionTower(string mmProjPath, IAllocator allocator, BackendType backend, bool mergerGeluErf, bool blockGeluErf,
             bool qwenImage21Companion, IGraphExecutor executor)
+            : this(OpenMmproj(mmProjPath), ownsFile: true, miniMaxH3: false, allocator, backend, mergerGeluErf, blockGeluErf,
+                qwenImage21Companion, executor)
+        {
+        }
+
+        /// <summary>
+        /// MiniMax-H3's tower: the Qwen3-VL-32B vision tower inside H3's text-encoder GGUF (<c>qwen3vl_32b_minimax_h3-*.gguf</c>),
+        /// under its Hugging Face names (<c>visual.*</c>) and with no metadata: the hyperparameters come from the tensors' shapes
+        /// and Qwen3-VL's fixed values (16 heads, merge 2, rope base 10000, the DeepStack taps after blocks 8 / 16 / 24 of 27).
+        /// The mergers' GELU is the exact form, the blocks' the tanh form. <paramref name="gguf"/> stays the caller's.
+        /// </summary>
+        public static QwenVLVisionTower FromMiniMaxH3(GgufFile gguf, IAllocator allocator, BackendType backend)
+            => FromMiniMaxH3(gguf, allocator, backend, executor: null);
+
+        internal static QwenVLVisionTower FromMiniMaxH3(GgufFile gguf, IAllocator allocator, BackendType backend, IGraphExecutor executor)
+        {
+            ArgumentNullException.ThrowIfNull(gguf);
+            return new QwenVLVisionTower(gguf, ownsFile: false, miniMaxH3: true, allocator, backend, mergerGeluErf: true,
+                blockGeluErf: false, qwenImage21Companion: false, executor);
+        }
+
+        private static GgufFile OpenMmproj(string mmProjPath)
         {
             ArgumentException.ThrowIfNullOrEmpty(mmProjPath);
-            ArgumentNullException.ThrowIfNull(allocator);
+            return new GgufFile(mmProjPath);
+        }
+
+        private QwenVLVisionTower(GgufFile gguf, bool ownsFile, bool miniMaxH3, IAllocator allocator, BackendType backend,
+            bool mergerGeluErf, bool blockGeluErf, bool qwenImage21Companion, IGraphExecutor executor)
+        {
             _blockGeluErf = blockGeluErf;
             _mergerGeluErf = mergerGeluErf;
-            using var gguf = new GgufFile(mmProjPath);
             try
             {
+                ArgumentNullException.ThrowIfNull(allocator);
                 if (qwenImage21Companion) QwenImage.QwenImage21CompanionValidation.ValidateVision(gguf);
-                ReadHyperparameters(gguf);
-                _positionTable = ReadPositionTable(gguf);
+                if (miniMaxH3) ReadMiniMaxH3Hyperparameters(gguf);
+                else ReadHyperparameters(gguf);
+                _positionTable = ReadPositionTable(gguf, miniMaxH3 ? MiniMaxH3Prefix + "pos_embed.weight" : PositionTable);
                 IGraphExecutor runs = executor ?? GraphExecutors.For(allocator);
                 // F32 weights where the executor multiplies them faster or nearer F32 than their F16 / BF16 file format, as the
                 // per-op tower held them on every backend: the managed CPU executor's packed GEMM (1,198 ms where its F16 kernel
@@ -138,8 +167,26 @@ namespace TensorSharp.Models
                     // tower's F32 copies gave 2.8e-3); the F32 copies there avoid that too.
                     BFloat16ProductsAsF16 = backend is BackendType.GgmlCuda or BackendType.Mlx,
                 };
-                Weights.LoadGguf(gguf, n => (n.StartsWith("v.", StringComparison.Ordinal) && n != PositionTable)
-                    || n.StartsWith("mm.", StringComparison.Ordinal));
+                if (miniMaxH3)
+                {
+                    // MiniMax-H3's BF16 tensors stay in its text encoder's mapping (the caller keeps that file open), as the per-op
+                    // tower read them, where the backend multiplies BF16 as it stands: ggml_metal, ggml_cuda, MLX, the managed CPU
+                    // executor and direct CUDA (its F32 products over BF16, below). F32 copies on ggml_cpu (ggml-cpu's BF16
+                    // products round the activations to BF16: the per-op tower read 2-4e-2 from transformers' F32 tower there)
+                    // and ggml_vulkan. Measured on 1,584 / 4,096 / 9,408 patches: on ggml_cuda (A40) BF16 encodes in 122 / 271 /
+                    // 560 ms at 3.3e-3 / 2.7e-3 / 5.4e-3 from transformers' F32 tower (the per-op tower: 134 / 346 / 813 ms at
+                    // 3.0e-2 / 2.0e-2 / 3.9e-2); F16 copies saved 44-73 ms an encode and took 1.5 s to make each time a
+                    // diffusion conditioner opened the tower. F32 copies on MLX held 3.8-4.2 GB more for the same rows, F16 copies
+                    // there 0.5 GB more and no closer.
+                    Weights.MapFileBlocks = true;
+                    Weights.BFloat16ProductsAsF16 = false;
+                    Weights.FloatProductsAsF32 = backend is BackendType.GgmlCpu or BackendType.GgmlVulkan;
+                    _waitsPerBlock = true;
+                }
+                if (miniMaxH3) LoadMiniMaxH3Weights(gguf);
+                else
+                    Weights.LoadGguf(gguf, n => (n.StartsWith("v.", StringComparison.Ordinal) && n != PositionTable)
+                        || n.StartsWith("mm.", StringComparison.Ordinal));
                 _deepStackBlocks = ValidateWeights(out _hasPatchBias);
                 AddPatchKernels();
                 // Layer norms in one pass on the tensor executors (their norm kernel with the weight and bias): composed, they
@@ -182,6 +229,18 @@ namespace TensorSharp.Models
                         Graph.AttentionPrecision = GraphAttentionPrecision.TensorCores;
                         Graph.AttentionHalfKv = false;
                         break;
+                    case BackendType.Cuda when miniMaxH3:
+                        // MiniMax-H3's products as its per-op tower ran them: F32 activations over the mapped BF16 weights on the
+                        // retired direct engines' pedantic F32 GEMM (FloatProducts with WideTokenProducts: CudaMiniMaxH3Ops.TryLinear),
+                        // with TensorSharp's tensor-core vision attention. 1.2-1.6e-3 from transformers' F32 tower where the per-op
+                        // tower read 1.1-1.7e-3, in 161 / 417 / 984 ms on 1,584 / 4,096 / 9,408 patches where it took 215 / 526 /
+                        // 3,294 (A40). The Qwen towers' F16 operands read 2.9e-3 to 1.5e-2; F32 copies held 1.4 GB more of host and
+                        // device memory for the same rows; the F32 vision attention (ExactF32) read 5e-5 in 216 / 613 / 2,021 ms.
+                        Graph.AttentionPrecision = GraphAttentionPrecision.TensorCores;
+                        Graph.AttentionHalfKv = false;
+                        Graph.FloatProducts = true;
+                        Graph.WideTokenProducts = true;
+                        break;
                     case BackendType.Cuda:
                         // TensorSharp's tensor-core vision attention (TryVisionAttention), as the per-op tower ran it.
                         Graph.AttentionPrecision = GraphAttentionPrecision.TensorCores;
@@ -198,6 +257,13 @@ namespace TensorSharp.Models
                         Graph.AttentionHalfKv = false;
                         break;
                 }
+                // MiniMax-H3's patch product with F32 operands on ggml_cuda (TensorSharp's exact F32 product; ggml-cuda multiplies
+                // F32 weights at TF32), ggml_metal (its F32 matrix kernels; its matrix-matrix kernel rounds F32 to F16) and MLX
+                // (M5's GEMM truncates F32 operands to TF32): a 576 x 704 photograph read 1.5e-2, 1.1e-2 and 1.1e-2 from
+                // transformers' F32 tower with them rounded (the per-op tower 3.0e-2, 1.2e-2 and 1.1e-2), 3.9e-3, 6.6e-3 and
+                // 5.9e-3 without, in the same time.
+                if (miniMaxH3 && backend is BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.Mlx)
+                    _patchOperands = NetworkBuilder.PrecisionF32Value;
                 // The attention holds every score of its query rows at once on ggml_vulkan (as products) and on a tensor executor
                 // without a kernel that streams the keys; GGML's flash attention, MLX's fused one, the managed executor's (packed
                 // GEMMs over 64-query slabs) and direct CUDA's vision attention (where it has one for the head width) do not.
@@ -211,7 +277,11 @@ namespace TensorSharp.Models
                 Weights?.Dispose();
                 throw;
             }
-            Console.WriteLine($"Qwen-VL vision tower: patch {PatchSize}, width {EmbeddingLength}, ff {FeedForwardLength}, {HeadCount} heads, " +
+            finally
+            {
+                if (ownsFile) gguf?.Dispose();
+            }
+            Console.WriteLine($"Qwen-VL vision tower{(miniMaxH3 ? " (MiniMax-H3)" : "")}: patch {PatchSize}, width {EmbeddingLength}, ff {FeedForwardLength}, {HeadCount} heads, " +
                 $"{BlockCount} blocks, projection {ProjectionDim}, merge {SpatialMergeSize}, grid {GridPerSide}, rope base {RopeTheta}, " +
                 $"{_deepStackBlocks.Length} DeepStack mergers, on {Graph.Executor.GetType().Name}");
         }
@@ -313,17 +383,114 @@ namespace TensorSharp.Models
                 throw new NotSupportedException($"qwen-vl vision: a {HeadDim}-wide head (the 2-D rotary turns quarters of each head)");
         }
 
-        private float[] ReadPositionTable(GgufFile gguf)
+        private float[] ReadPositionTable(GgufFile gguf, string name)
         {
-            if (!gguf.Tensors.TryGetValue(PositionTable, out GgufTensorInfo info) || info.Shape.Length != 2 || (int)info.Shape[0] != EmbeddingLength
+            if (!gguf.Tensors.TryGetValue(name, out GgufTensorInfo info) || info.Shape.Length != 2 || (int)info.Shape[0] != EmbeddingLength
                 || (long)info.Shape[1] != (long)GridPerSide * GridPerSide)
-                throw new NotSupportedException($"qwen-vl vision: the mmproj has no [{EmbeddingLength}, {GridPerSide * GridPerSide}] '{PositionTable}'");
+                throw new NotSupportedException($"qwen-vl vision: the GGUF has no [{EmbeddingLength}, {GridPerSide * GridPerSide}] '{name}'");
             var values = new float[info.NumElements];
             if (info.Type == GgmlTensorType.F32)
                 gguf.ReadTensorDataToFloat32(info, values, values.LongLength);
             else
                 NativeDequant.DequantizeToFloat32((int)info.Type, gguf.ReadTensorData(info), 0, values, 0, values.LongLength);
             return values;
+        }
+
+        // ================================================================ MiniMax-H3's layout
+
+        private const string MiniMaxH3Prefix = "visual.";
+
+        /// <summary>MiniMax-H3's tower's hyperparameters: its GGUF has no metadata, so the widths come from the tensors' shapes and
+        /// the rest are Qwen3-VL's (the head count is not stored).</summary>
+        private void ReadMiniMaxH3Hyperparameters(GgufFile gguf)
+        {
+            const string p = MiniMaxH3Prefix;
+            GgufTensorInfo Tensor(string name) => gguf.Tensors.TryGetValue(p + name, out GgufTensorInfo info) ? info
+                : throw new NotSupportedException($"MiniMax-H3 vision: the text-encoder GGUF has no '{p + name}' (it carries no vision tower)");
+            GgufTensorInfo patch = Tensor("patch_embed.proj.weight");   // [P, P, T, 3 C] (ggml extents)
+            PatchSize = (int)patch.Shape[0];
+            EmbeddingLength = (int)Tensor("blocks.0.norm1.weight").Shape[0];
+            FeedForwardLength = (int)Tensor("blocks.0.mlp.linear_fc1.weight").Shape[1];
+            HeadCount = 16;
+            int blocks = 0;
+            while (gguf.Tensors.ContainsKey($"{p}blocks.{blocks}.norm1.weight")) blocks++;
+            BlockCount = blocks;
+            NormEps = 1e-6f;
+            ProjectionDim = (int)Tensor("merger.linear_fc2.weight").Shape[1];
+            SpatialMergeSize = 2;
+            RopeTheta = 10000f;
+            long positions = (long)Tensor("pos_embed.weight").Shape[1];
+            GridPerSide = (int)Math.Round(Math.Sqrt(positions));
+            if (patch.Shape.Length != 4 || (int)patch.Shape[1] != PatchSize || (int)patch.Shape[2] != 2
+                || (long)patch.Shape[3] != 3L * EmbeddingLength || (long)GridPerSide * GridPerSide != positions
+                || EmbeddingLength % HeadCount != 0 || HeadDim % 4 != 0 || BlockCount < 1)
+                throw new NotSupportedException($"MiniMax-H3 vision: patch [{string.Join(", ", patch.Shape)}], width {EmbeddingLength}, " +
+                    $"{BlockCount} blocks, {positions} positions");
+        }
+
+        /// <summary>The blocks after which Qwen3-VL taps its DeepStack mergers (not stored: they follow the depth).</summary>
+        internal static int[] MiniMaxH3DeepStackBlocks(int blocks) => blocks switch
+        {
+            27 => new[] { 8, 16, 24 },
+            24 => new[] { 5, 11, 17 },
+            _ => throw new NotSupportedException($"MiniMax-H3 vision: DeepStack taps are defined for 24 or 27 blocks, not {blocks}"),
+        };
+
+        /// <summary>
+        /// MiniMax-H3's tensors under the names the program reads (llama.cpp's Qwen3-VL mmproj names): the blocks
+        /// (<c>norm1/2</c> -&gt; <c>ln1/2</c>, <c>attn.qkv</c> -&gt; <c>attn_qkv</c>, <c>attn.proj</c> -&gt; <c>attn_out</c>,
+        /// <c>mlp.linear_fc1/2</c> -&gt; <c>ffn_up/down</c>), the final merger (<c>merger.norm</c> -&gt; <c>v.post_ln</c>, its
+        /// products -&gt; <c>mm.0</c> / <c>mm.2</c>), the DeepStack mergers at their blocks, and the Conv3d patch kernel
+        /// ([C_out, C_in, T, P, P]) as its two temporal slices.
+        /// </summary>
+        private void LoadMiniMaxH3Weights(GgufFile gguf)
+        {
+            const string p = MiniMaxH3Prefix;
+            void Load(string from, string to) => Weights.LoadTensor(gguf, p + from, to);
+            for (int l = 0; l < BlockCount; l++)
+            {
+                string h = $"blocks.{l}.", v = $"v.blk.{l}.";
+                foreach (string end in new[] { "weight", "bias" })
+                {
+                    Load(h + "norm1." + end, v + "ln1." + end);
+                    Load(h + "norm2." + end, v + "ln2." + end);
+                    Load(h + "attn.qkv." + end, v + "attn_qkv." + end);
+                    Load(h + "attn.proj." + end, v + "attn_out." + end);
+                    Load(h + "mlp.linear_fc1." + end, v + "ffn_up." + end);
+                    Load(h + "mlp.linear_fc2." + end, v + "ffn_down." + end);
+                }
+            }
+            foreach (string end in new[] { "weight", "bias" })
+            {
+                Load("merger.norm." + end, "v.post_ln." + end);
+                Load("merger.linear_fc1." + end, "mm.0." + end);
+                Load("merger.linear_fc2." + end, "mm.2." + end);
+            }
+            int[] taps = MiniMaxH3DeepStackBlocks(BlockCount);
+            for (int i = 0; i < taps.Length; i++)
+                foreach (string end in new[] { "weight", "bias" })
+                {
+                    string h = $"deepstack_merger_list.{i}.", v = $"v.deepstack.{taps[i]}.";
+                    Load(h + "norm." + end, v + "norm." + end);
+                    Load(h + "linear_fc1." + end, v + "fc1." + end);
+                    Load(h + "linear_fc2." + end, v + "fc2." + end);
+                }
+            Load("patch_embed.proj.bias", PatchBias);
+            // [C_out][C_in][T][P][P] -> slice t's [C_out][C_in][P][P].
+            GgufTensorInfo kernel = gguf.Tensors[p + "patch_embed.proj.weight"];
+            var conv = new float[kernel.NumElements];
+            if (kernel.Type == GgmlTensorType.F32) gguf.ReadTensorDataToFloat32(kernel, conv, conv.LongLength);
+            else NativeDequant.DequantizeToFloat32((int)kernel.Type, gguf.ReadTensorData(kernel), 0, conv, 0, conv.LongLength);
+            int pp = PatchSize * PatchSize, planes = 3 * EmbeddingLength;
+            var slice0 = new float[(long)planes * pp];
+            var slice1 = new float[(long)planes * pp];
+            for (long plane = 0; plane < planes; plane++)
+            {
+                Array.Copy(conv, (plane * 2) * pp, slice0, plane * pp, pp);
+                Array.Copy(conv, (plane * 2 + 1) * pp, slice1, plane * pp, pp);
+            }
+            Weights.AddF32(PatchKernel, slice0, PatchSize, PatchSize, 3, EmbeddingLength);
+            Weights.AddF32(PatchKernel1, slice1, PatchSize, PatchSize, 3, EmbeddingLength);
         }
 
         private int[] ValidateWeights(out bool patchBias)
@@ -557,10 +724,21 @@ namespace TensorSharp.Models
 
         /// <summary>The Qwen-Image-2.1 conditioner's form: [main, tap 0, tap 1, ...], each [tokens, ProjectionDim] (the
         /// projector's DeepStack mergers feed the text encoder's first blocks).</summary>
-        internal Tensor[] EncodeWithDeepStack(float[] pixels, int height, int width)
+        internal Tensor[] EncodeWithDeepStack(float[] pixels, int height, int width) => EncodeWithDeepStack(pixels, null, height, width);
+
+        /// <summary><see cref="EncodeWithDeepStack(float[], int, int)"/> of one temporal patch: <paramref name="secondFrame"/> the
+        /// patch's second frame (MiniMax-H3's video blocks), or null for a still image.</summary>
+        internal Tensor[] EncodeWithDeepStack(float[] pixels, float[] secondFrame, int height, int width)
         {
             ArgumentNullException.ThrowIfNull(pixels);
-            return EncodeImages(new[] { pixels }, null, height, width, withTaps: DeepStackCount > 0, separateTaps: true);
+            if (secondFrame != null)
+            {
+                RequirePairs();
+                if (secondFrame.Length != pixels.Length)
+                    throw new ArgumentException("Both frames of a temporal patch must have the same resized size.");
+            }
+            return EncodeImages(new[] { pixels }, secondFrame == null ? null : new[] { secondFrame }, height, width,
+                withTaps: DeepStackCount > 0, separateTaps: true);
         }
 
         private void RequirePairs()
@@ -654,15 +832,38 @@ namespace TensorSharp.Models
                 $"{parts} program{(parts == 1 ? "" : "s")} on {Graph.Executor.GetType().Name}), " +
                 $"{(images > 1 ? $"{images} {(second != null ? "pairs" : "images")} of " : "")}{gw}x{gh} patches ({n}) -> {geo.Tokens} tokens");
             Tensor[] shaped = Shape(rows, images, geo.Tokens, width, outputs);
-            if (!string.IsNullOrEmpty(s_projectionDumpDir) && outputs == 1)
-                foreach (Tensor t in shaped) DumpProjection(t);
+            if (!string.IsNullOrEmpty(s_projectionDumpDir))
+            {
+                if (outputs == 1) foreach (Tensor t in shaped) DumpProjection(t);
+                else DumpProjection(shaped);
+            }
             return shaped;
         }
 
         private static void DumpProjection(Tensor projected)
         {
             int count = checked((int)projected.ElementCount());
-            float[] values = projected.GetElementsAsFloat(count);
+            WriteProjectionDump(projected.GetElementsAsFloat(count));
+        }
+
+        /// <summary>Separate outputs (the main rows, then each DeepStack merger's, each [tokens, width]) dumped as the
+        /// concatenated layout's rows: each token's main row, then its DeepStack rows.</summary>
+        private static void DumpProjection(Tensor[] parts)
+        {
+            int tokens = checked((int)parts[0].Sizes[0]), width = checked((int)parts[0].Sizes[1]);
+            var values = new float[(long)tokens * width * parts.Length];
+            for (int p = 0; p < parts.Length; p++)
+            {
+                float[] part = parts[p].GetElementsAsFloat(tokens * width);
+                for (int t = 0; t < tokens; t++)
+                    Array.Copy(part, (long)t * width, values, ((long)t * parts.Length + p) * width, width);
+            }
+            WriteProjectionDump(values);
+        }
+
+        private static void WriteProjectionDump(float[] values)
+        {
+            int count = values.Length;
             Directory.CreateDirectory(s_projectionDumpDir);
             string path = Path.Combine(s_projectionDumpDir, $"vision-{Interlocked.Increment(ref s_projectionDumpIndex):D3}.f32");
             using var stream = File.Create(path);
@@ -1011,6 +1212,9 @@ namespace TensorSharp.Models
                 NetValue up = Linear(b, h, p + "ffn_up.weight", p + "ffn_up.bias");
                 up = _blockGeluErf ? b.GeluErf(up) : b.Gelu(up);
                 x = b.Add(x, Linear(b, up, p + "ffn_down.weight", p + "ffn_down.bias"));
+                // MiniMax-H3's tower block by block on MLX (the other executors ignore it): built ahead, its blocks' temporaries
+                // held 0.4-1.5 GB more at the same speed (1,584 to 9,408 patches, M5 Pro).
+                if (_waitsPerBlock) b.Boundary(x, wait: true);
                 if (withTaps && Array.IndexOf(_deepStackBlocks, l) >= 0)
                     taps.Add(Merger(b, MergeBlocks(b, x, rows), $"v.deepstack.{l}.norm.weight", $"v.deepstack.{l}.norm.bias",
                         $"v.deepstack.{l}.fc1.weight", $"v.deepstack.{l}.fc1.bias", $"v.deepstack.{l}.fc2.weight", $"v.deepstack.{l}.fc2.bias"));
