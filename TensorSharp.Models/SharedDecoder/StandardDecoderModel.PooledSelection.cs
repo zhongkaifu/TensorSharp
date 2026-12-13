@@ -1,0 +1,241 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using TensorSharp.Graph;
+
+namespace TensorSharp.Models
+{
+    /// <summary>
+    /// A pooled sparse-attention indexer on the shared runtime (Qwen 3.8's QSA, GLM-5.3 Flash's pooled DSA,
+    /// docs/design/glm53flash-unified.md G3): cells in pools of <c>ratio</c> consecutive cells. Every step writes its rows'
+    /// indexer rows into the layer's extra key cache and pools the pools it completes into their last members' rows, so the
+    /// selection reads each pool's key (one row per pool) instead of pooling the window again. A query row scores every pool it
+    /// can see (complete at or before it) with the lightning indexer and attends the cells of its top <c>top_k / ratio</c> pools
+    /// and of its own incomplete tail pool, under the causal mask. The family supplies what is its own: the indexer rows, the
+    /// pooling (<see cref="Graph.GraphPooledKeys"/>), the queries, the head weights and the dense budget.
+    /// </summary>
+    public abstract partial class StandardDecoderModel
+    {
+        /// <summary>Layer <paramref name="layer"/>'s extra key cache for sequence <paramref name="s"/>, [its
+        /// <see cref="ExtraKeyCacheWidth"/>, the slot's capacity] in <see cref="PooledKeyCacheFormat"/>: the step's rank's copy
+        /// (every rank keeps the whole indexer cache and selects the same pools).</summary>
+        protected int PooledKeyCache(GraphStep step, int layer, int s)
+        {
+            Slot slot = step.Slots[s];
+            return step.State(ExtraKeyCache(slot.K, layer, Math.Max(step.Rank, 0)), KvCacheGraphType, ExtraKeyCacheWidth(layer), slot.Capacity, 1);
+        }
+
+        /// <summary>The graph type of the extra key caches (the K/V caches').</summary>
+        protected int PooledKeyCacheFormat => KvCacheGraphType;
+
+        /// <summary>The pools sequence <paramref name="s"/>'s step pools at a layer of <paramref name="ratio"/>: those it
+        /// completes; a decode or verify step pools its last ceil(count / ratio) complete pools (again where they were complete
+        /// before: the same values), so its graph is the same at every position.</summary>
+        protected static (int First, int Count) PoolSpan(GraphStep step, int s, int ratio)
+        {
+            int count = step.Counts[s], start = step.Starts[s];
+            int end = (start + count) / ratio;
+            int first = Math.Max(count <= SmallChunkRows ? end - (count + ratio - 1) / ratio : (start + ratio) / ratio - 1, 0);
+            return (first, Math.Max(end - first, 0));
+        }
+
+        /// <summary>The members (<paramref name="ratio"/> a pool, in slot order) and last rows of the <paramref name="pools"/>
+        /// pools from <paramref name="first"/>.</summary>
+        protected static void FillPoolMembers(int ratio, int first, int pools, int[] members, int[] lastRows)
+        {
+            for (int b = 0; b < pools; b++)
+            {
+                int pool = first + b;
+                lastRows[b] = pool * ratio + ratio - 1;
+                for (int i = 0; i < ratio; i++) members[b * ratio + i] = pool * ratio + i;
+            }
+        }
+
+        /// <summary>The pools sequence <paramref name="s"/>'s step completes (<see cref="PoolSpan"/>) as graph inputs: their
+        /// members (I32 [ratio · pools]) and last rows (the cache rows their keys go to), refilled where a decode step advances
+        /// (another count of pools is another graph: the advance is refused). (-1, -1, 0) when the step completes none. A family
+        /// whose pooling reads the pools' positions (QSA's rotary) builds its own.</summary>
+        protected (int Members, int LastRows, int Pools) PoolWriteInputs(GraphStep step, int s, int ratio)
+        {
+            (int first, int n) = PoolSpan(step, s, ratio);
+            if (n <= 0) return (-1, -1, 0);
+            var members = new int[ratio * n];
+            var lastRows = new int[n];
+            FillPoolMembers(ratio, first, n, members, lastRows);
+            int membersInput = step.InputI32(members, members.Length);
+            int lastInput = step.InputRows(lastRows);
+            step.RefillOnAdvance(membersInput, () =>
+            {
+                (int from, int now) = PoolSpan(step, s, ratio);
+                if (now != n) return false;
+                FillPoolMembers(ratio, from, n, members, lastRows);
+                step.RewriteInput(membersInput, members);
+                step.RewriteInput(lastInput, lastRows);
+                return true;
+            });
+            step.RefillOnAdvance(lastInput, () => true);
+            return (membersInput, lastInput, n);
+        }
+
+        /// <summary>
+        /// One sequence's indexer rows into its extra key cache, and the pools its step completes pooled into their last members'
+        /// rows. A cache row is [<paramref name="width"/> values of the row's own | <paramref name="dim"/> of its pool's key, set
+        /// in the pool's last member once the pool completes]: <paramref name="rows"/> [width, count] F32 go in at
+        /// <paramref name="writeRows"/> with a zero pool part; then, after that write, the members' own parts are gathered
+        /// ([width, ratio · pools], read back from the cache: the cache's type rounds them as the selection's reads will) and
+        /// <paramref name="pool"/> makes the pool keys [dim, pools] from them, which go into the last members' rows beside their
+        /// own parts. Returns the last write (an effect of the step unless <paramref name="effect"/> is false: a caller that
+        /// closes a region over the writes keeps the last one's effect).
+        /// </summary>
+        protected static int EmitPooledRowsWrite(GraphStep step, int cache, int kvType, long capacity, int rows, long width, long dim,
+            int count, int writeRows, int members, int lastRows, int pools, int ratio, Func<int, int> pool, bool effect = true)
+        {
+            const long f = sizeof(float);
+            // [own | 0]: a row's pool part is written once its pool is complete.
+            int packed = step.Op(GraphOp.Concat, stackalloc[]
+            {
+                step.Cont(rows),
+                step.Op(GraphOp.Scale, stackalloc[] { step.Cont(width == dim ? rows : step.View2(rows, dim, count, width * f, 0)) }, default,
+                    stackalloc[] { 0f }),
+            }, stackalloc long[] { 0 });
+            int rowWrite = step.Op(GraphOp.SetRows, cache, step.Reshape(packed, width + dim, count, 1), writeRows);
+            step.Effect(rowWrite);
+            if (pools <= 0) return rowWrite;
+
+            // The members' own parts (rows of width + dim), read after this step's write.
+            int own = step.View2(cache, width, capacity, RowBytes(kvType, width + dim), 0);
+            int gathered = step.Op(GraphOp.GetRows, own, members);                                            // [width, ratio · pools]
+            int pooled = pool(gathered);                                                                        // [dim, pools]
+            // [the last member's own part | the pool key] into the last member's row.
+            int lastOwn = step.Cont(step.View2(gathered, width, pools, ratio * width * f, (ratio - 1) * width * f));
+            int row = step.Op(GraphOp.Concat, stackalloc[] { lastOwn, step.Reshape(pooled, dim, pools) }, stackalloc long[] { 0 });
+            int poolWrite = step.Op(GraphOp.SetRows, cache, step.Reshape(row, width + dim, pools, 1), lastRows);
+            if (effect) step.Effect(poolWrite);
+            return poolWrite;
+        }
+
+        /// <summary>One sequence's selection plan over a window of <paramref name="keys"/> cells as graph inputs: the rows holding
+        /// each pool's key (I32 [pools]; null where the family reads the keys through a strided view), the cells each pool keeps
+        /// (I32 [ratio · pools]; a pool not complete in the window keeps none: out of range), each row's visible pools (F16
+        /// [pools, rows]: 0 where complete at or before the row, -inf elsewhere) and each row's incomplete tail cells (I32
+        /// [(ratio - 1) · rows], out of range past the row). <paramref name="FamilyInput"/> is the node the family made with the
+        /// plan (QSA's head weights), -1 for none.</summary>
+        protected sealed record PooledSelectionPlan(int PooledRows, int Cells, int Visible, int Tail, int FamilyInput);
+
+        private object _pooledPlanStep;
+        private readonly Dictionary<(int Sequence, int Ratio, int Keys, bool StridedKeys), PooledSelectionPlan> _pooledPlans = new();
+
+        /// <summary>
+        /// Sequence <paramref name="s"/>'s selection plan (<see cref="PooledSelectionPlan"/>): every layer of the step with the same
+        /// ratio and window reads the same one (as llama.cpp shares them across layers; each layer had built and refilled its
+        /// own on the host at every step: four inputs and their uploads per layer and token, ~80 copies a token at 16K). It follows
+        /// the rows' positions: run again one position on, a decode step refills it in place (the same graph: the window, and so
+        /// the pools, unchanged). <paramref name="familyInput"/>, where given, makes the family's own input of the plan once, after
+        /// the plan's.
+        /// </summary>
+        protected PooledSelectionPlan PooledSelectionPlanFor(GraphStep step, int s, int ratio, int keys, int count, bool stridedKeys,
+            Func<int> familyInput = null)
+        {
+            if (!ReferenceEquals(_pooledPlanStep, step))
+            {
+                _pooledPlanStep = step;
+                _pooledPlans.Clear();
+            }
+            var key = (s, ratio, keys, stridedKeys);
+            if (_pooledPlans.TryGetValue(key, out PooledSelectionPlan shared)) return shared;
+            int start = step.Starts[s];
+            // Pools over the window, complete ones holding cells, the rest padded and invisible.
+            int pools = (keys + ratio - 1) / ratio;
+            var pooledRows = stridedKeys ? null : new int[pools];  // padded pools read row 0
+            var cells = new int[ratio * pools];           // the members a picked pool keeps (padded: out of range)
+            bool structuralVisibility = !step.IsDecode && !step.RecurrentSnapshots && step.UsesStructuralCausalMask(count);
+            var visible = structuralVisibility ? null : new ushort[pools * count];
+            var tail = new int[(ratio - 1) * count];      // row q's incomplete pool's cells (out of range past them)
+            Array.Fill(cells, keys);
+            int previousComplete = 0;
+            void Plan(int first)
+            {
+                int complete = Math.Min(pools, (first + count) / ratio);
+                // Most decode steps only change the tail. Update the range that became complete or was rewound.
+                if (complete < previousComplete)
+                {
+                    if (pooledRows != null) Array.Clear(pooledRows, complete, previousComplete - complete);
+                    Array.Fill(cells, keys, complete * ratio, (previousComplete - complete) * ratio);
+                }
+                for (int b = previousComplete; b < complete; b++)
+                {
+                    int firstCell = b * ratio;
+                    if (pooledRows != null) pooledRows[b] = firstCell + ratio - 1;
+                    for (int i = 0; i < ratio; i++)
+                        cells[firstCell + i] = firstCell + i;
+                }
+                previousComplete = complete;
+                for (int r = 0; r < count; r++)
+                {
+                    int p = first + r, tailStart = (p + 1) / ratio * ratio;
+                    if (visible != null)
+                    {
+                        int visiblePools = Math.Min(pools, (p + 1) / ratio);
+                        Span<ushort> maskRow = visible.AsSpan(r * pools, pools);
+                        maskRow[..visiblePools].Clear();
+                        maskRow[visiblePools..].Fill(0xFC00);
+                    }
+                    for (int t = 0; t < ratio - 1; t++)
+                        tail[r * (ratio - 1) + t] = tailStart + t <= p ? tailStart + t : keys;
+                }
+            }
+            Plan(start);
+            int pooledInput = stridedKeys ? -1 : step.InputI32(pooledRows, pools);
+            int visibleInput = structuralVisibility
+                ? step.InputF16(new CausalMaskInput(pools, start, count, floor: 0, blockSize: ratio))
+                : step.InputF16(visible, pools, count);
+            int cellsInput = step.InputI32(cells, cells.Length), tailInput = step.InputI32(tail, tail.Length);
+            int seq = s;
+            if (stridedKeys && !step.RecurrentSnapshots) step.LimitAdvance(start, start, seq);
+            step.RefillOnAdvance(stridedKeys ? tailInput : pooledInput, () => { Plan(step.Starts[seq]); return true; });
+            if (!structuralVisibility) step.RefillOnAdvance(visibleInput, () => true);
+            step.RefillOnAdvance(cellsInput, () => true);
+            if (!stridedKeys) step.RefillOnAdvance(tailInput, () => true);
+            var plan = new PooledSelectionPlan(pooledInput, cellsInput, visibleInput, tailInput, familyInput?.Invoke() ?? -1);
+            _pooledPlans[key] = plan;
+            return plan;
+        }
+
+        /// <summary>The pool keys [dim, 1, pools] a plan's pools read from their last members' rows of a cache whose rows are
+        /// <paramref name="rowWidth"/> wide with the pool key at <paramref name="poolOffset"/> (gathered: F32).</summary>
+        protected static int PooledKeysOfPlan(GraphStep step, int cache, int kvType, long capacity, long rowWidth, long poolOffset, long dim,
+            PooledSelectionPlan plan, int pools)
+            => step.Reshape(step.Op(GraphOp.GetRows, step.View2(cache, dim, capacity, RowBytes(kvType, rowWidth), RowBytes(kvType, poolOffset)),
+                plan.PooledRows), dim, 1, pools);
+
+        /// <summary>
+        /// A sequence's selection over its window: its rows' indexer queries <paramref name="query"/> [d, heads, rows] scored
+        /// against every pool's key <paramref name="pooledKeys"/> [d, 1, pools] with the heads' weights <paramref name="weights"/>
+        /// [heads, rows] (the lightning indexer: the heads' rectified dot products, weighted and summed, the plan's visibility
+        /// added); the top <c>min(pools, topK / ratio)</c> pools picked; and <paramref name="mask"/> [window, rows] kept at the
+        /// picked pools' cells and the rows' tail cells, -inf elsewhere. Returns the mask; <paramref name="score"/> and
+        /// <paramref name="picks"/> for a layer that shares the selection.
+        /// </summary>
+        protected static int EmitPooledSelection(GraphStep step, int mask, int query, int pooledKeys, int weights, PooledSelectionPlan plan,
+            int ratio, int pools, int topK, int count, out int score, out int picks)
+        {
+            score = step.Op(GraphOp.LightningIndexer, stackalloc[] { query, pooledKeys, weights, plan.Visible });   // [pools, rows]
+            picks = step.Op(GraphOp.TopK, stackalloc[] { score }, stackalloc long[] { Math.Min(pools, topK / ratio) });
+            return EmitPooledSelectionMask(step, mask, picks, score, plan, ratio, pools, count);
+        }
+
+        /// <summary><paramref name="mask"/> [window, rows] kept at the cells of the pools <paramref name="picks"/> names (those
+        /// whose <paramref name="score"/> is above -inf) and at the rows' tail cells, -inf elsewhere (TopKMask).</summary>
+        protected static int EmitPooledSelectionMask(GraphStep step, int mask, int picks, int score, PooledSelectionPlan plan, int ratio,
+            int pools, int count)
+            => step.Op(GraphOp.TopKMask, stackalloc[]
+            {
+                mask, picks, score, step.Reshape(plan.Cells, ratio, pools), step.Reshape(plan.Tail, ratio - 1, count),
+            }, stackalloc long[] { 1, 1, 1 });
+    }
+}
