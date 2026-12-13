@@ -38,6 +38,7 @@
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LegacyGoldens/*.json" />
     <EmbeddedResource Include="Fixtures/DeepSeek/LegacyGoldens/*.json" />
     <EmbeddedResource Include="Fixtures/Glm5Next/LegacyGoldens/*.json" />
+    <EmbeddedResource Include="Fixtures/Glm5Next/LegacyVisionGoldens/*.json" />
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LegacyReal/*.json" />
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LegacySynthetic/*.json" />
     <EmbeddedResource Include="Fixtures/Gemma4/LegacySynthetic/*.json" />
