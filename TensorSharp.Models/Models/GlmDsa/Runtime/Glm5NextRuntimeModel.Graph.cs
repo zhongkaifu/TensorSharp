@@ -40,9 +40,11 @@ namespace TensorSharp.Models
         protected override int EmitStreamInput(GraphStep step, int embedded) => _hc.Replicate(step, embedded);
 
         /// <summary>A block's gates from the streams entering it (<c>hc_{attn|ffn}_*</c>), the streams collapsed by its pre gate,
-        /// then the block's RMS norm (the legacy's build_hc_pre and rms).</summary>
+        /// then the block's RMS norm (the legacy's build_hc_pre and rms). The NextN block has no hyper-connection site: its
+        /// sublayers take the plain pre-norm (<c>attn_norm</c>, <c>ffn_norm</c>) over one hidden row.</summary>
         protected override int EmitBlockInput(GraphStep step, int layer, int stream, BlockSite site, out int context)
         {
+            if (IsNextNLayer(layer)) return base.EmitBlockInput(step, layer, stream, site, out context);
             string part = site == BlockSite.Mixer ? "attn" : "ffn";
             (int pre, int post, int comb) = _hc.Gates(step, stream, LayerName(layer, $"hc_{part}_fn.weight"),
                 LayerName(layer, $"hc_{part}_scale.weight"), LayerName(layer, $"hc_{part}_base.weight"));
@@ -52,9 +54,10 @@ namespace TensorSharp.Models
             return step.RmsNorm(collapsed, LayerName(layer, $"{part}_norm.weight"));
         }
 
-        /// <summary>out · post + comb · streams (the legacy's build_hc_post).</summary>
+        /// <summary>out · post + comb · streams (the legacy's build_hc_post); the NextN block's plain residual add.</summary>
         protected override int EmitBlockOutput(GraphStep step, int layer, int stream, BlockSite site, int context, int output)
         {
+            if (IsNextNLayer(layer)) return base.EmitBlockOutput(step, layer, stream, site, context, output);
             if (!FrameOf(step).Hc.TryGetValue(context, out var gates))
                 throw new InvalidOperationException($"{Family} layer {layer}: no hyper-connection gates for the block's output.");
             return _hc.Write(step, stream, output, gates.Post, gates.Comb);

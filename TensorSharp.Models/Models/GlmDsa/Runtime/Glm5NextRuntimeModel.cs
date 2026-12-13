@@ -33,8 +33,9 @@ namespace TensorSharp.Models
     /// <item><b>MoE</b>: sigmoid routing with a selection bias, the picked weights renormalized and scaled, a shared expert,
     /// leading dense layers; every SwiGLU (routed, shared and dense) clamped.</item>
     /// </list>
-    /// The checkpoint's NextN block (<c>blk.{trunk layers}</c>, <c>nextn_predict_layers</c>) is not built here: its tensors are
-    /// not loaded (<see cref="ShouldLoadWeight"/>); stage S5 attaches it as the runtime's draft layer (design §3.8).
+    /// The checkpoint's NextN (MTP) block (<c>blk.{trunk layers}</c>, <c>nextn_predict_layers</c>) is the runtime's draft layer
+    /// (stage S5, design §3.8, Glm5NextRuntimeModel.NextN.cs): the shared NextN head (StandardDecoderModel.Draft.cs) drafts with
+    /// it, one plain-residual MLA + pooled-DSA + MoE layer whose K = V rows and indexer rows live in the request's slot.
     /// The <c>glm5next</c> descriptor still builds the legacy model; this family is built through
     /// <see cref="GlmDsaArchitecture.CreateRuntimeModel"/> (tests) until stage S10 switches the descriptor.
     /// </summary>
@@ -53,10 +54,15 @@ namespace TensorSharp.Models
         /// legacy's concatenation), made at load on the layer's stage.</summary>
         private readonly Dictionary<int, Tensor> _convKernels = new();
 
+        /// <summary>Tests: KDA verify windows keep a snapshot of the state after every row (Raon's form) instead of their rows'
+        /// saved inputs (the family's, D3), to hold the two forms to each other.</summary>
+        private readonly bool _kdaVerifySnapshots;
+
         internal Glm5NextRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1)
+            int layerSplitDegree = 1, bool kdaVerifySnapshotsForTests = false)
             : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree)
         {
+            _kdaVerifySnapshots = kdaVerifySnapshotsForTests;
             string fileArch = _gguf.GetString("general.architecture") ?? FamilyId;
             if (!GlmDsaModel.IsFlashArchitecture(fileArch))
             {
@@ -97,7 +103,7 @@ namespace TensorSharp.Models
                 $"Model: {fileArch} ({Family}), Layers={p.Layers} ({kda} KDA, {p.Layers - kda} NoPE MLA + pooled DSA), Hidden={p.Hidden}, " +
                 $"Heads={p.Heads} (KDA {p.Heads}x{p.KdaDim}, conv {p.ConvKernel}; MLA latent {p.KvLora}, q rank {p.QLora}, scale " +
                 $"1/sqrt({p.KeyMla})), indexer {p.IndexerHeads}x{p.IndexerDim} top-k {p.IndexerTopK} in pools of {p.Kpool}, hc={p.Hc} " +
-                $"(Sinkhorn {p.Sinkhorn}), Vocab={Config.VocabSize}{(p.NextN > 0 ? $" (NextN block {p.Layers} not built: stage S5)" : "")}"));
+                $"(Sinkhorn {p.Sinkhorn}), Vocab={Config.VocabSize}{(DraftLayerCount > 0 ? $"; NextN block {p.Layers} (draft layer)" : "")}"));
 
             InitializeDecoder(p.KvLora, p.KvLora, string.Create(CultureInfo.InvariantCulture,
                 $"{FamilyId}|{p.Layers}|{p.Hidden}|{p.Heads}|{p.KdaDim}|{p.ConvKernel}|{p.KvLora}|{p.QLora}|{p.KeyMla}|{p.ValueMla}|" +
@@ -212,7 +218,7 @@ namespace TensorSharp.Models
         protected override bool IsRecurrentLayer(int layer) => layer < Spec.Layers && Spec.IsKda[layer];
         protected override bool FusesQkv(int layer) => false;
         protected override bool ValueIsKey(int layer) => !IsRecurrentLayer(layer);
-        protected override string FingerprintExtras => $"|{FamilyId}|{LayerBits(Spec.IsKda)}";
+        protected override string FingerprintExtras => $"|{FamilyId}|{LayerBits(Spec.IsKda)}" + (DraftLayerCount > 0 ? "|nextn1" : "");
 
         /// <summary>The NoPE MLA's scale: 1/sqrt(<c>key_length_mla</c>), the width of the unabsorbed query, over the 512-wide
         /// absorbed product (the legacy's kq_scale).</summary>
@@ -227,20 +233,27 @@ namespace TensorSharp.Models
             => throw new NotSupportedException($"{Family} runs whole-forward graphs only.");
 
         /// <summary>
-        /// The trunk's layers only. The checkpoint's NextN (MTP) block, <c>blk.{trunk layers}</c> (blk.45 in the published
-        /// files: <c>nextn.eh_proj</c>, <c>nextn.enorm</c>, <c>nextn.hnorm</c>, <c>nextn.shared_head_norm</c>, an MLA block with
-        /// its own pooled indexer and the MoE), is not loaded here. Stage S5 attaches it as the runtime's draft layer
-        /// (<see cref="StandardDecoderModel.DraftLayerCount"/> and the draft-layer emission hooks; design §3.8): this is where
-        /// it stops being skipped.
+        /// The trunk's layers and the first NextN (MTP) block, <c>blk.{trunk layers}</c> (blk.45 in the published files:
+        /// <c>nextn.eh_proj</c>, <c>nextn.enorm</c>, <c>nextn.hnorm</c>, <c>nextn.shared_head_norm</c>, an MLA block with its own
+        /// pooled indexer and the MoE), the draft layer (<see cref="DraftLayerCount"/>); later NextN blocks are not read.
         /// </summary>
         protected override bool ShouldLoadWeight(GgufTensorInfo info)
-            => (Spec.NextN == 0 || !info.Name.StartsWith($"blk.{Spec.Layers}.", StringComparison.Ordinal)) && base.ShouldLoadWeight(info);
+            => !(LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer >= Spec.Layers + DraftLayerCount) && base.ShouldLoadWeight(info);
 
+        /// <summary>
+        /// A KDA layer's state: its conv window and delta state, and for a verify window the KDA commit's buffers (decision D3):
+        /// the window's rows' operands (q, k, v, the per-channel log decay and beta: 4 x 128 + 1 values a head a row) and conv
+        /// inputs, from which the commit steps the kept rows again on the live state (<see cref="StandardDecoderModel.DeltaRuleSnapshots"/>'
+        /// saved form). A snapshot of the state after every row (Raon's form, 128 x 128 + 128 values a head a row) held 4 MiB a
+        /// layer a verify row on the real model: about 0.55 GB a speculating slot at a four-row window, where the legacy keeps
+        /// one 0.15 GB copy for every slot.
+        /// </summary>
         protected override RecurrentState CreateRecurrentState(RankScope scope, int layer)
         {
             Glm5NextSpec p = Spec;
             return new Qwen35RuntimeModel.DeviceGdnState(scope.Allocator, ExecutorFor(scope.Allocator), HostPointer,
-                p.ConvKernel - 1, p.KdaChannels, p.Heads, p.KdaDim, p.KdaDim);
+                p.ConvKernel - 1, p.KdaChannels, p.Heads, p.KdaDim, p.KdaDim,
+                replaysVerifyPrefix: !_kdaVerifySnapshots, gateFloatsPerRow: p.KdaInner);
         }
 
         private static unsafe IntPtr HostPointer(Tensor tensor) => (IntPtr)GetFloatPtr(tensor);
@@ -312,6 +325,8 @@ namespace TensorSharp.Models
         {
             Glm5NextSpec p = Spec;
             var names = new List<string> { "token_embd.weight", "output_norm.weight" };
+            if (DraftLayerCount > 0)
+                foreach (string s in NextNWeights) names.Add(LayerName(p.Layers, s));
             for (int l = 0; l < p.Layers; l++)
             {
                 if (!OwnsLayer(l)) continue;
