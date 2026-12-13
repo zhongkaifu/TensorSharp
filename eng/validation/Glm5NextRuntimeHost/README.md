@@ -1,0 +1,29 @@
+# GLM-5.3 Flash runtime host
+
+Runs `TensorSharp.Server.Host` (or, with `cli` first, `TensorSharp.Cli`) with its own arguments and code, except that a GLM-5.3
+Flash GGUF (`glm5next`) loads as the unified-runtime family (`Glm5NextRuntimeModel`) instead of the legacy `GlmDsaModel`. Until
+stage S10 of `docs/design/glm53flash-unified.md` points the descriptor at the runtime family, this is how the serving and quality
+gates of stages S3 and S4 (concurrent requests, multi-turn prefix reuse, identical resends, real-weight greedy runs) go through the
+real server, its OpenAI and Ollama routes, and the CLI. It sets the internal seam
+`GlmDsaArchitecture.FlashDescriptorBuildsTheRuntimeFamily` before the host's entry point runs; no option, switch or environment
+variable of the shipped hosts reaches it. glm-dsa GGUFs load as before. Stage S10 deletes the seam and this tool.
+
+Build it into the server's output directory, which holds the Web UI, the skills and the native libraries the hosts load from
+their base directory:
+
+```bash
+TENSORSHARP_GGML_NO_UPDATE=1 dotnet build eng/validation/Glm5NextRuntimeHost -c Release -o TensorSharp.Server.Host/bin
+H=TensorSharp.Server.Host/bin/Glm5NextRuntimeHost.dll
+M=GLM-5.3-Flash-UD-Q3_K_XL-00001-of-00004.gguf
+
+# The server (every TensorSharp.Server.Host option), the agent loop off for plain generations:
+MAX_CONTEXT=16384 dotnet $H --model $M --backend ggml_cuda --layer-split 4 --port 5120 --no-multi-agent --no-skills \
+    --sampling-precedence request
+
+# The CLI (every TensorSharp.Cli option):
+dotnet $H cli --model $M --backend ggml_cuda --layer-split 4 --no-skills --input prompt.txt
+```
+
+The first stderr line says which family loads. The legacy arm of an A/B is the shipped host itself
+(`dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll ...`), from the same build. `eng/validation/glm5next-serving-vm.sh`
+runs stage S4's VM part through both (with `eng/concurrent-parity.py` and `eng/validation/multiturn-reuse.py`).
