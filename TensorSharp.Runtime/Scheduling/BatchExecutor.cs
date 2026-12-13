@@ -2433,10 +2433,14 @@ namespace TensorSharp.Runtime.Scheduling
             var lastLogits = new float[batch.Count][];
             // Where the step found no device memory even in pieces: the rows of each request that ran (null: every row ran).
             int[]? ran = null;
+            // Requests whose prompt has not produced a token yet, preempted to give their slots back when nothing of a step of
+            // every running request ran (Magnitude's relief order: never the earliest admitted).
+            HashSet<int>? yielding = null;
             bool Forward(Func<bool> forward)
             {
                 try { return forward(); }
-                catch (DeviceMemoryExhaustedException ex) when (ex.RowsRun != null && DefersForDeviceMemory(ex.RowsRun, ids))
+                catch (DeviceMemoryExhaustedException ex) when (ex.RowsRun != null
+                    && DefersForDeviceMemory(ex.RowsRun, ids, batch.ConvertAll(item => item.Work.Sequence), out yielding))
                 {
                     ran = new int[ids.Length];
                     for (int i = 0; i < ids.Length; i++) ran[i] = Math.Clamp(ex.RowsRun.GetValueOrDefault(ids[i]), 0, tokens[i].Length);
@@ -2450,6 +2454,12 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 if (ran == null || ran[i] >= tokens[i].Length) return false;
                 var seq = batch[i].Work.Sequence;
+                if (yielding?.Contains(i) == true)
+                {
+                    // Its slot goes back; it is admitted again (and prefills again) once a running request finishes.
+                    results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
+                    return true;
+                }
                 if (ran[i] > 0) CompleteUnified(seq, ran[i], -1, null, 0, results);
                 else
                 {
@@ -2582,11 +2592,24 @@ namespace TensorSharp.Runtime.Scheduling
         /// outside it run (their progress, and their ends, free memory). A step of every running request of which nothing ran
         /// would only find the same device again, so it fails as before.
         /// </summary>
-        private bool DefersForDeviceMemory(IReadOnlyDictionary<string, int> rowsRun, string[] ids)
+        private bool DefersForDeviceMemory(IReadOnlyDictionary<string, int> rowsRun, string[] ids, List<SequenceState> sequences,
+            out HashSet<int>? yielding)
         {
+            yielding = null;
             foreach (string id in ids)
                 if (rowsRun.GetValueOrDefault(id) > 0) return true;
-            return _scheduler.RunningCount > ids.Length;
+            if (_scheduler.RunningCount > ids.Length) return true;
+            // Nothing ran and every running request is here: the ones still in their prompt (no token streamed, so their
+            // recompute is their prompt again), the latest admitted first, give their slots back; the earliest admitted stays.
+            int earliest = -1;
+            for (int i = 0; i < sequences.Count; i++)
+                if (earliest < 0 || (sequences[i].FirstScheduledAt ?? DateTime.MaxValue) < (sequences[earliest].FirstScheduledAt ?? DateTime.MaxValue))
+                    earliest = i;
+            for (int i = 0; i < sequences.Count; i++)
+                if (i != earliest && sequences[i].OutputTokens.Count == 0 && !sequences[i].OutputTokenAwaitsForward
+                    && sequences[i].NumComputedTokens < sequences[i].PromptTokens.Count && !sequences[i].EarlyFirstTokenPublished)
+                    (yielding ??= new HashSet<int>()).Add(i);
+            return yielding != null;
         }
 
         private void NoteMemoryDeferral(string[] ids, int[] ran, int[][] tokens, Exception ex)

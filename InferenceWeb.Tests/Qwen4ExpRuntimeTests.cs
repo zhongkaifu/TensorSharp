@@ -908,8 +908,10 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     }
 
     /// <summary>A step of several requests that finds no device memory for some of them even in pieces completes the rows
-    /// that ran and takes the rest again at a later step (a decode row keeps the token it drew) instead of failing the
-    /// requests with the error: every request answers its whole budget, its stream the one it gives without the shortage.</summary>
+    /// that ran and takes the rest again at a later step (a decode row keeps the token it drew), and where nothing of a step
+    /// of every running request ran, the later-admitted requests still in their prompts give their slots back, instead of
+    /// failing the requests with the error: every request answers its whole budget, its stream the one it gives without the
+    /// shortage.</summary>
     [Fact]
     public async Task StepsWithoutDeviceMemoryRunTheirRestLaterInsteadOfFailing()
     {
@@ -956,11 +958,15 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         int[][] decodes = await Serve(12, (ids, counts) => ids.Contains("req1") && counts.All(c => c == 1));
         // Prompt chunks that carry request 2 find none either, five times: its leading pieces run, the rest later.
         int[][] prompted = await Serve(5, (ids, counts) => ids.Contains("req2") && counts.Any(c => c > 1));
+        // Every prompt step finds none, ten times: nothing of the first step runs, so the requests admitted after the first
+        // give their slots back and prefill again once it finishes (the earliest stays and runs).
+        int[][] yielded = await Serve(10, (ids, counts) => counts.Any(c => c > 1));
         for (int r = 0; r < prompts.Length; r++)
         {
             Assert.Equal(maxNew, plain[r].Length);
             Assert.Equal(plain[r], decodes[r]);
             Assert.Equal(plain[r], prompted[r]);
+            Assert.Equal(plain[r], yielded[r]);
         }
     }
 

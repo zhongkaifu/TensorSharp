@@ -618,7 +618,7 @@ namespace TensorSharp.Models
         /// </summary>
         private long SlotDeficit(int capacity)
         {
-            if (_mesh.IsSingleDevice) return DeviceDeficit(SlotDeviceBytes(capacity));
+            if (_mesh.IsSingleDevice) return DeviceDeficit(SlotDeviceBytes(capacity) + SpeculatingSlotExtraBytes());
             if (_slotShares == null || _slotShares.Length == 0) return 0;
             long Worst()
             {
@@ -687,6 +687,9 @@ namespace TensorSharp.Models
             foreach (Slot slot in IdleSlots())
             {
                 if (slot?.K == null) continue;
+                // An idle slot's verify buffers are allocated again by its next verify; dropped with its copies they had
+                // stayed (two pooled Flash Next MTP slots held 891 MB of them on a full A40).
+                ReleaseWindowBuffers(slot);
                 SyncToHost(slot);
                 foreach (Tensor t in AllCacheTensors(slot.K)) InvalidateTensorDeviceCache(t);
                 foreach (Tensor t in AllCacheTensors(slot.V)) InvalidateTensorDeviceCache(t);
@@ -745,6 +748,27 @@ namespace TensorSharp.Models
                     $"{Config.Architecture}: no device memory for another request's slot ({need / 1048576.0:F0} MB, " +
                     $"{deficit / 1048576.0:F0} MB short beside the headroom{(_slotDeficitDetail != null ? ": " + _slotDeficitDetail : "")}); " +
                     $"{requestId} waits for a running request to finish.");
+        }
+
+        /// <summary>
+        /// The verify buffers a running request's slot holds beside its caches and states (the most any holds), which a new
+        /// slot will hold too once it speculates: its size was measured before any verify, so admission left them out, and
+        /// four Qwen3.8 Flash Next MTP requests (445 MB of verify buffers a slot) were admitted where three fit.
+        /// </summary>
+        private long SpeculatingSlotExtraBytes()
+        {
+            long most = 0;
+            foreach (Slot slot in RunningSlots())
+            {
+                if (slot?.Recurrent == null) continue;
+                long bytes = 0;
+                foreach (RecurrentState[] layer in slot.Recurrent)
+                    if (layer != null)
+                        foreach (RecurrentState state in layer)
+                            if (state != null) bytes += state.SpecBufferBytes;
+                most = Math.Max(most, bytes);
+            }
+            return most;
         }
 
         /// <summary>The device a mesh's last <see cref="SlotDeficit"/> found shortest of room, with its numbers (null: none short).</summary>
@@ -930,7 +954,12 @@ namespace TensorSharp.Models
             }
             _slotPool ??= new List<Slot>(SlotPoolMax);
             if (_slotPool.Count < Math.Min(SlotPoolMax, _holderPoolMax) && RoomToPool(slot))
+            {
+                // A pooled slot belongs to no conversation: on one ggml_cuda device its verify buffers go (its next request's
+                // verify allocates them again), where they had stayed beside every slot of the pool.
+                if (BoundsReplayGraphsByDeviceRoom) ReleaseWindowBuffers(slot);
                 _slotPool.Add(slot);
+            }
             else
                 DisposeSlot(slot);
         }
@@ -940,6 +969,8 @@ namespace TensorSharp.Models
         /// no conversation, and kept on a device near full it is the first thing the next allocation frees.</summary>
         private bool RoomToPool(Slot slot)
         {
+            if (BoundsReplayGraphsByDeviceRoom)
+                return DeviceMemoryProbe() is not { } m || m.Free >= SlotDeviceBytes(Math.Max(1, slot.Capacity)) + SlotHeadroom(m.Total) + GgmlReservedBytes;
             if (!SizesSlotsToRoom) return true;
             var (free, total) = DeviceMemory();
             return total <= 0 || free >= SlotStorageBytes(slot) + DeviceHeadroom(total) + PromptStepBytes;
