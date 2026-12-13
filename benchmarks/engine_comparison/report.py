@@ -93,7 +93,7 @@ def _partial_workflow(rec) -> bool:
 # Performance-ratio comparisons: TensorSharp (numerator) vs a reference engine
 # on the *same* backend, so the columns stay apples-to-apples. A ratio > 1.0×
 # means TensorSharp is faster (for throughput metrics) / lower-latency (TTFT).
-_RATIO_REF_ENGINES = ("llamacpp", "vllm")
+_RATIO_REF_ENGINES = ("llamacpp", "vllm", "magnitude")
 
 
 def load_all() -> dict:
@@ -544,14 +544,22 @@ def _mark(v) -> str:
 _CHECKED_KINDS = ("function_call", "agentic", "code_edit")
 
 
+def _quality_ref_engine(data: dict) -> str:
+    """The engine the output-quality table compares TensorSharp against: llama.cpp when the run has any of its
+    cells, else Magnitude when it has those."""
+    engines = {e for scen_map in data.values() for col_map in scen_map.values() for (e, _, _) in col_map}
+    return "llamacpp" if "llamacpp" in engines or "magnitude" not in engines else "magnitude"
+
+
 def quality_section(data: dict) -> str:
     """Output-quality comparison of TensorSharp vs llama.cpp on the same
     backend. Both engines decode the same GGUF greedily (temperature=0), so
     their outputs should agree closely; low text similarity or a failed
     structural check (valid JSON in json_mode, tool call emitted in
     function_call) flags a quality problem on one side. Prefill scenarios are
-    excluded (their 8-token outputs carry no quality signal)."""
-    ref_engine = "llamacpp"
+    excluded (their 8-token outputs carry no quality signal). A run without
+    llama.cpp (TensorSharp vs Magnitude) compares against Magnitude instead."""
+    ref_engine = _quality_ref_engine(data)
     rows = []       # (model_id, backend, scenario, ts_rec, ref_rec, sim)
     for model_id in config.MODELS:
         scen_map = data.get(model_id)
@@ -626,7 +634,7 @@ def quality_section(data: dict) -> str:
         out.append(f"<details><summary>{model_id} · {backend} · {scenario_id} "
                    f"(similarity {sim:.2f})</summary>\n")
         out.append(f"**TensorSharp**\n\n```\n{ts_txt}\n```\n")
-        out.append(f"**llama.cpp**\n\n```\n{ref_txt}\n```\n")
+        out.append(f"**{'llama.cpp' if ref_engine == 'llamacpp' else 'Magnitude'}**\n\n```\n{ref_txt}\n```\n")
         out.append("</details>")
     return "\n".join(out)
 

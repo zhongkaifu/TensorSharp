@@ -104,6 +104,10 @@ def thinking_body(engine: str, enabled: bool) -> dict:
         return {"think": bool(enabled)}
     if engine == "llamacpp":
         return {"chat_template_kwargs": {"enable_thinking": bool(enabled)}}
+    if engine == "magnitude":
+        # Its own benchmark's request shape: thinking through the chat template, and no retained prefix reused
+        # (cache_prompt false), which the TensorSharp side matches with --no-prefix-cache in the A/B config.
+        return {"chat_template_kwargs": {"enable_thinking": bool(enabled)}, "cache_prompt": False}
     return {}
 
 
@@ -845,6 +849,74 @@ class LlamaCppServer(ServerHandle):
 
 
 # ---------------------------------------------------------------------------
+# Magnitude engine (magnitude-engine, built from https://github.com/magnitudedev/magnitude)
+# ---------------------------------------------------------------------------
+class MagnitudeServer(ServerHandle):
+    """Magnitude's headless engine CLI over the same GGUF: every shard as its own `--model`, the drafter as
+    `--draft` with its kind as `--method` when the run drafts (`plain` otherwise), a fixed context, and its
+    readiness from `/health` (`ready: true` once the load, and its first-load kernel tuning, are done).
+    The backend picks no Magnitude device: `magnitude.device` does (it has no ggml backends)."""
+
+    def __init__(self, model: config.ModelSpec, backend: str, log_path: Path, mtp: bool = False):
+        super().__init__(f"http://127.0.0.1:{config.MAGNITUDE_PORT}", config.MAGNITUDE_PORT, log_path)
+        self.model = model
+        self.backend = backend
+        self.mtp = mtp
+
+    def command(self) -> list:
+        exe = config.MAGNITUDE_ENGINE
+        if exe is None:
+            raise RuntimeError("Magnitude is not configured: set paths.magnitude_engine (or BENCH_MAGNITUDE_ENGINE) "
+                               "to a magnitude-engine binary built from source.")
+        cmd = [str(exe)]
+        for shard in config.expand_shards(self.model.gguf):
+            cmd += ["--model", str(shard)]
+        if self.model.mmproj is not None and self.model.mmproj.exists():
+            cmd += ["--projector", str(self.model.mmproj)]
+        else:
+            cmd += ["--no-projector"]
+        cmd += ["--host", "127.0.0.1", "--port", str(self.port),
+                "--served-model", self.model.short_id,
+                "--context-tokens", str(config.MAGNITUDE_CONTEXT_TOKENS),
+                "--device", config.MAGNITUDE_DEVICE]
+        if config.MAGNITUDE_CACHE_DIR is not None:
+            cmd += ["--cache-dir", str(config.MAGNITUDE_CACHE_DIR)]
+        if config.MAGNITUDE_TUNING_SECONDS is not None:
+            cmd += ["--tuning-budget", str(config.MAGNITUDE_TUNING_SECONDS)]
+        if self.mtp:
+            cmd += ["--method", self.model.draft_method or "auto"]
+            if self.model.mtp_draft is not None:
+                cmd += ["--draft", str(self.model.mtp_draft)]
+        else:
+            cmd += ["--method", "plain"]
+        return cmd
+
+    def start(self):
+        if _port_open("127.0.0.1", self.port):
+            pid = _pid_listening(self.port)
+            raise RuntimeError(f"port {self.port} is already in use by PID {pid}; stop it or set BENCH_MAGNITUDE_PORT.")
+        exe = config.MAGNITUDE_ENGINE
+        self._spawn(self.command(), cwd=exe.parent if exe is not None else None, env=os.environ.copy())
+
+    def wait_ready(self, timeout_s: float) -> bool:
+        url = self.base_url.rstrip("/") + "/health"
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self.proc is not None and self.proc.poll() is not None:
+                self.ready_hint = f"process exited early with code {self.proc.returncode}. "
+                return False
+            try:
+                r = requests.get(url, timeout=3)
+                if r.status_code == 200 and r.json().get("ready") is True:
+                    self._served_name = r.json().get("model") or self.model.short_id
+                    return True
+            except (requests.RequestException, ValueError):
+                pass
+            time.sleep(1.0)
+        return False
+
+
+# ---------------------------------------------------------------------------
 # vLLM connector (never launched here; connect-only)
 # ---------------------------------------------------------------------------
 class VllmConnector(ServerHandle):
@@ -886,6 +958,8 @@ def make_server(engine: str, model: config.ModelSpec, backend: str,
         return LlamaCppServer(model, backend, log_path, tp=tp, cpu_moe=cpu_moe)
     if engine == "vllm":
         return VllmConnector(model, backend, log_path)
+    if engine == "magnitude":
+        return MagnitudeServer(model, backend, log_path, mtp=mtp)
     raise ValueError(f"unknown engine {engine}")
 
 

@@ -569,6 +569,8 @@ def main():
         elif engine_id == "llamacpp" and not config.llama_server_exe_for(backend).exists():
             missing = (f"llama-server for backend '{backend}' not found: "
                        f"{config.llama_server_exe_for(backend)}")
+        elif engine_id == "magnitude" and (config.MAGNITUDE_ENGINE is None or not config.MAGNITUDE_ENGINE.exists()):
+            missing = f"magnitude-engine not found: {config.MAGNITUDE_ENGINE} (paths.magnitude_engine)"
         if missing:
             print(f"    SKIP group: {missing}")
             for c in cells:
