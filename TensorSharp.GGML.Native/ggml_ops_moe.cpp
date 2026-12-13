@@ -2132,13 +2132,13 @@ namespace
         // the down projection, then each token's weighted sum in route order into hidden_out_t.
         bool experts_on_tsm = false;
 #if defined(TSG_GGML_USE_METAL)
-        if (stream_experts && standalone_mode && activation_type == 0 && swiglu_limit <= 0.0f && up_w != nullptr && !fused_gate_up
+        if (stream_experts && standalone_mode && activation_type == 0 && up_w != nullptr && !fused_gate_up
             && !single_projection_activation && gate_bias_t == nullptr && up_bias_t == nullptr && down_bias_t == nullptr
             && post_expert_norm_t == nullptr && route_up_scale_t == nullptr && !expert_scales[0] && !expert_scales[1] && !expert_scales[2]
             && tsm::moe_mm_supported(g_backend, gate_type, up_type, down_type, hidden_dim, n_ff, num_experts, n_used))
         {
             experts_on_tsm = tsm::moe_mm_encode(g_backend, hidden_t, ids_t, weights_t, gate_w, up_w, down_w, hidden_out_t,
-                seq_len, hidden_dim, n_ff, num_experts, n_used, true);
+                seq_len, hidden_dim, n_ff, num_experts, n_used, true, swiglu_limit);
             if (!experts_on_tsm)
             {
                 static std::atomic<bool> warned{false};
@@ -3120,7 +3120,7 @@ namespace tsg
         const int stream_from = moe_offload_stream_batch_threshold();
         if (stream_from <= 0 || hm.seq_len < stream_from) return false;
         if (hm.hot_tier != nullptr || hm.verify_gpu != nullptr || hm.tp_reduced != 0 || hm.activation != 0
-            || hm.swiglu_limit > 0.0f || hm.up_data == nullptr || hm.gate_bias != nullptr || hm.up_bias != nullptr
+            || hm.up_data == nullptr || hm.gate_bias != nullptr || hm.up_bias != nullptr
             || hm.down_bias != nullptr || hm.has_expert_scales())
             return false;
         const std::int64_t T = hm.seq_len, acts = static_cast<std::int64_t>(hm.hidden) * T;
@@ -3155,7 +3155,7 @@ namespace tsg
             && ggml_backend_tensor_alloc(buf, d, base + off[2]) == GGML_STATUS_SUCCESS;
         if (ok)
             ok = tsm::moe_mm_encode(backend, hm.moe_in, hm.sel_ids, hm.weights, g, u, d, hm.moe_out,
-                                    hm.seq_len, hm.hidden, hm.n_ff, hm.num_experts, hm.n_used, true);
+                                    hm.seq_len, hm.hidden, hm.n_ff, hm.num_experts, hm.n_used, true, hm.swiglu_limit);
         ggml_free(ctx);
         if (!ok)
         {
@@ -3221,7 +3221,7 @@ namespace tsg
 
     bool host_moe_execute_seams(ggml_cgraph* graph, const std::vector<HostMoeSegment>& segments,
                                 const std::vector<int>& seg_end, const char* kernel_name, ggml_backend_t backend,
-                                double* acc_gpu, double* acc_host, double* acc_up)
+                                double* acc_gpu, double* acc_host, double* acc_up, const NodeOffload* offload)
     {
         using clock = std::chrono::steady_clock;
         auto ms_since = [](clock::time_point t) { return std::chrono::duration<double, std::milli>(clock::now() - t).count(); };
@@ -3252,8 +3252,11 @@ namespace tsg
             const int b = c == 0 ? 0 : seg_end[c - 1], e = seg_end[c];
             if (e > b)
             {
+                // A queued offload's nodes (TensorSharp's Metal kernels) go on the same queue between the chunk's stretches,
+                // without a wait: nothing may wait on the queue while the pass holds it.
                 ggml_cgraph view = ggml_graph_view(graph, b, e);
-                if (ggml_backend_graph_compute_async(backend, &view) != GGML_STATUS_SUCCESS)
+                if ((offload != nullptr ? graph_compute_offload(backend, &view, kernel_name, *offload)
+                                        : ggml_backend_graph_compute_async(backend, &view)) != GGML_STATUS_SUCCESS)
                 {
                     set_last_error(std::string(kernel_name) + ": host-MoE segment execution failed.");
                     return false;
@@ -3263,7 +3266,7 @@ namespace tsg
             {
                 const HostMoeSegment& hm = segments[c];
                 if (!tsm::seams_enqueue(c, *hm.hot_tier, hm.moe_in, hm.sel_ids, hm.weights, hm.tsm_hot, hm.hidden,
-                                        hm.n_ff, hm.seq_len, hm.n_used))
+                                        hm.n_ff, hm.seq_len, hm.n_used, hm.swiglu_limit))
                     return false;
             }
             ++enqueued;
@@ -3304,6 +3307,12 @@ namespace tsg
         tsm::seams_end(!ok);
         const auto t_sync = timing ? clock::now() : clock::time_point{};
         sync_backend(backend);
+        // The offload's last kernel may still run behind ggml's own work.
+        if (offload != nullptr && offload->finish != nullptr && !offload->finish(offload->ctx) && ok)
+        {
+            set_last_error(std::string(kernel_name) + ": a node the host-MoE seams offloaded failed on the device.");
+            ok = false;
+        }
         if (timing) *acc_gpu += ms_since(t_sync);
         return ok && !g_backend_compute_failed.load(std::memory_order_acquire);
     }
@@ -3314,7 +3323,8 @@ namespace tsg
         const std::vector<HostMoeSegment>& segments,
         const std::vector<int>& seg_end,
         const char* kernel_name,
-        ggml_backend_t backend)
+        ggml_backend_t backend,
+        const NodeOffload* offload)
     {
         if (backend == nullptr)
             backend = g_backend;
@@ -3412,14 +3422,57 @@ namespace tsg
         const bool prefetch = moe_stage_prefetch_enabled() && !debug_this_call;
         if (prefetch && prefetchable(next_host(0))) moe_stage_prefetch_start(segments[next_host(0)]);
 
+        // An accelerator slice [a, b) of the graph. `wait`: the host reads what it wrote next, so it is complete on return,
+        // a queued offload's own work included; otherwise it is submitted without a wait where the backend allows. Under
+        // TS_GGML_NODE_PROFILE it runs profiled (synchronously). With `offload` the nodes the backend cannot run go the
+        // offload's way and the stretches between them run as ggml views (graph_compute_offload, which profiles them too).
+        auto run_slice = [&](int a, int b, bool wait) -> bool {
+            ggml_cgraph view = ggml_graph_view(graph, a, b);
+            ggml_status status;
+            if (offload != nullptr)
+            {
+                status = graph_compute_offload(backend, &view, kernel_name, *offload);
+                if (status == GGML_STATUS_SUCCESS && wait)
+                {
+                    sync_backend(backend);
+                    if (offload->finish != nullptr && !offload->finish(offload->ctx))
+                    {
+                        set_last_error(std::string(kernel_name) + ": a node the host-MoE segment offloaded failed on the device.");
+                        return false;
+                    }
+                }
+                if (status != GGML_STATUS_SUCCESS)
+                {
+                    // The offloaded node's own error (graph ops: ...) says more than a generic one: keep it.
+                    set_last_error(std::string(kernel_name) + ": host-MoE segment execution failed"
+                                   + (g_last_error.empty() ? std::string(".") : ": " + g_last_error));
+                    return false;
+                }
+                return true;
+            }
+            if (graph_node_profile_enabled())
+                status = graph_compute_profiled(backend, &view, kernel_name);
+            else
+                status = wait ? tsg::compute_graph(backend, &view) : ggml_backend_graph_compute_async(backend, &view);
+            if (status != GGML_STATUS_SUCCESS)
+            {
+                set_last_error(std::string(kernel_name) + ": host-MoE segment execution failed.");
+                return false;
+            }
+            return true;
+        };
+
         int begin = 0;
 #if defined(TSG_GGML_USE_METAL)
-        const bool seamed = host_moe_seams_eligible(segments, seg_end, backend, debug_this_call);
+        // The event seams submit their slices ahead without a wait: a graph with nodes ggml-metal cannot run (TensorSharp's
+        // own graph ops) takes them only through a queued offload, and not under the node profile, which waits per node.
+        const bool seamed = (offload == nullptr || (offload->queued && !graph_node_profile_enabled()))
+            && host_moe_seams_eligible(segments, seg_end, backend, debug_this_call);
         if (seamed)
         {
             if (!host_moe_execute_seams(graph, segments, seg_end, kernel_name, backend,
                     s_pass_timing ? &s_acc_gpu : nullptr, s_pass_timing ? &s_acc_host : nullptr,
-                    s_pass_timing ? &s_acc_up : nullptr))
+                    s_pass_timing ? &s_acc_up : nullptr, offload))
                 return false;
         }
 #else
@@ -3439,16 +3492,8 @@ namespace tsg
                 // runs profiled (synchronously) and the operation is timed on its own, so a prompt chunk's ops and
                 // the TS kernels between them are attributed instead of hidden in one asynchronous span.
                 const bool prof = graph_node_profile_enabled();
-                if (end > begin)
-                {
-                    ggml_cgraph view = ggml_graph_view(graph, begin, end);
-                    if ((prof ? graph_compute_profiled(backend, &view, kernel_name)
-                              : ggml_backend_graph_compute_async(backend, &view)) != GGML_STATUS_SUCCESS)
-                    {
-                        set_last_error(std::string(kernel_name) + ": host-MoE segment execution failed.");
-                        return false;
-                    }
-                }
+                if (end > begin && !run_slice(begin, end, /*wait*/ false))
+                    return false;
                 begin = end;
                 const auto t_op = pass_clock::now();
                 if (!segments[seg].device_op(backend))
@@ -3476,13 +3521,8 @@ namespace tsg
             if (end > begin)
             {
                 const auto t_gpu = s_pass_timing ? pass_clock::now() : pass_clock::time_point{};
-                ggml_cgraph view = ggml_graph_view(graph, begin, end);
-                if ((graph_node_profile_enabled() ? graph_compute_profiled(backend, &view, kernel_name)
-                                                  : tsg::compute_graph(backend, &view)) != GGML_STATUS_SUCCESS)
-                {
-                    set_last_error(std::string(kernel_name) + ": host-MoE segment execution failed.");
+                if (!run_slice(begin, end, /*wait*/ true))
                     return false;
-                }
                 if (s_pass_timing) s_acc_gpu += ms_since(t_gpu);
             }
             begin = end;
@@ -3515,8 +3555,8 @@ namespace tsg
             // seam has uploaded its slot ids, then computes the cold routes on the host
             // while that runs - Strata's split, where neither side waits for the other.
             // Same nodes, same order, same stream: the results are bit-identical.
-            struct HotLaunch { ggml_backend_t backend; ggml_cgraph* graph; int begin, end; bool launched; };
-            HotLaunch hot{backend, graph, end, -1, false};
+            struct HotLaunch { ggml_backend_t backend; ggml_cgraph* graph; int begin, end; bool launched; const NodeOffload* offload; };
+            HotLaunch hot{backend, graph, end, -1, false, offload};
             if (hm.hot_out != nullptr && host_moe_overlap_enabled() && hm.verify_gpu == nullptr && !debug_this_call)
             {
                 const int next_end = seg + 1 < seg_end.size() ? seg_end[seg + 1] : ggml_graph_n_nodes(graph);
@@ -3526,7 +3566,9 @@ namespace tsg
             auto launch_hot = [](void* p) {
                 auto* h = static_cast<HotLaunch*>(p);
                 ggml_cgraph view = ggml_graph_view(h->graph, h->begin, h->end);
-                h->launched = ggml_backend_graph_compute_async(h->backend, &view) == GGML_STATUS_SUCCESS;
+                // With an offload its nodes go its way (queued on ggml_metal: still no wait; the slice that follows waits).
+                h->launched = (h->offload != nullptr ? graph_compute_offload(h->backend, &view, "host-MoE hot launch", *h->offload)
+                                                     : ggml_backend_graph_compute_async(h->backend, &view)) == GGML_STATUS_SUCCESS;
             };
             const auto t_host = s_pass_timing ? pass_clock::now() : pass_clock::time_point{};
 #if defined(TSG_GGML_USE_METAL)

@@ -85,9 +85,8 @@ These architecture families carry limits worth knowing before you plan around th
   engine's perplexity (paired NLL ratio 1.00006 at `--layer-split 4`) and decoded a
   code prompt at 36.8 tok/s with DSpark against 23.7-24.1 plain. `ggml_cpu` and `cpu`
   are correctness and portability paths. Multi-node placement runs on `ggml_cuda`
-  only, and host experts fail on `ggml_metal` and `ggml_vulkan`. The native
-  whole-model ggml engine, the direct-CUDA engine and the pure-C# executor V4.1 ran
-  on before were removed with their variables. New downloads should use unsloth's
+  only. The native whole-model ggml engine, the direct-CUDA engine and the pure-C#
+  executor V4.1 ran on before were removed with their variables. New downloads should use unsloth's
   1017 GGUFs or the repaired ten-shard Q2_K/Q5_K package pinned in the
   [model card](models/deepseek41.md#download-the-repaired-q2_kq5_k-checkpoint),
   whose Engram weights and hash constants TensorSharp reads directly from the GGUF.

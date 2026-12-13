@@ -74,7 +74,7 @@ BM25 检索不需要嵌入模型。可选 GGUF 嵌入增加语义检索；聊天
   张量并行及其混合放置、主机专家、共享 slot 与基数前缀缓存。`ggml_cuda` 是服务后端，也是唯一用完整检查点测量过的后端：
   四张 A40 上的 1017 `UD-IQ2_XXS` 困惑度与已移除引擎一致（`--layer-split 4` 成对 NLL 比值 1.00006），DSpark 下代码提示
   解码 36.8 tok/s，普通解码 23.7-24.1 tok/s。`ggml_cpu` 与 `cpu` 是正确性与可移植性路径。多节点放置只在 `ggml_cuda` 上
-  运行，主机专家在 `ggml_metal` 与 `ggml_vulkan` 上会失败。V4.1 以前运行的原生整模型 ggml 引擎、Direct CUDA 引擎与纯 C#
+  运行。V4.1 以前运行的原生整模型 ggml 引擎、Direct CUDA 引擎与纯 C#
   执行器已连同其变量一起移除。新下载请使用 unsloth 的 1017 GGUF，或[模型卡片](models/deepseek41_zh-cn.md#下载修复后的-q2_kq5_k-检查点)
   中固定的十分片修复版 Q2_K/Q5_K，TensorSharp 直接从 GGUF 读取其 Engram 权重与哈希常量。量化报告
   `docs/validation/deepseek41-quants/README.md` 为本地验证记录，未提交到 Git。哪些已测量、哪些明确未测量，记录在

@@ -28,11 +28,13 @@ namespace tsm
     bool moe_supported(ggml_backend* backend, const tsg::MoeHotTier& tier, int hidden, int n_ff, int T, int n_used);
 
     // Encodes (and commits, without waiting) out[t] = sum over the held routes of row t, in route order, of
-    // weight * down(silu(gate x_t) * up x_t), x = moe_in [hidden, T], out = [hidden, T] F32. slots[i] is route i's tier
+    // weight * down(silu(gate x_t) * up x_t), x = moe_in [hidden, T], out = [hidden, T] F32 (with swiglu_limit > 0 DeepSeek
+    // V4.1's clamped SwiGLU: gate x_t <= limit, up x_t in [-limit, limit] before the product). slots[i] is route i's tier
     // slot, or -1 for a route the host computes. Both tensors must live in ggml-metal buffers. False with
     // set_last_error on a failure; nothing is committed then.
     bool moe_encode(ggml_backend* backend, const tsg::MoeHotTier& tier, const ggml_tensor* moe_in, ggml_tensor* out,
-                    int hidden, int n_ff, int T, int n_used, const std::int32_t* slots, const float* weights);
+                    int hidden, int n_ff, int T, int n_used, const std::int32_t* slots, const float* weights,
+                    float swiglu_limit = 0.0f);
 
     // ---- Seams on a shared event (Strata's host turns, metal/src/mtl_rt.mm run_graph_seg, over ggml's queue).
     //
@@ -56,7 +58,8 @@ namespace tsm
     bool seams_active();
     // Enqueues seam `seam`'s command buffer, right after the segment that ends at it.
     bool seams_enqueue(int seam, const tsg::MoeHotTier& tier, const ggml_tensor* moe_in, const ggml_tensor* sel_ids,
-                       const ggml_tensor* weights, ggml_tensor* out, int hidden, int n_ff, int T, int n_used);
+                       const ggml_tensor* weights, ggml_tensor* out, int hidden, int n_ff, int T, int n_used,
+                       float swiglu_limit = 0.0f);
     // Spins until the accelerator has finished the segment before `seam`, whose host turn then runs; false when a
     // command buffer failed.
     bool seams_wait(int seam);
@@ -161,10 +164,11 @@ namespace tsm
     bool moe_mm_supported(ggml_backend* backend, int gate_type, int up_type, int down_type, int hidden, int n_ff,
                           int n_expert, int n_used);
     // x / out F32 [hidden, T]; ids I32 and wts F32 [n_used, T]; gate / up [hidden, n_ff, n_expert], down [n_ff, hidden,
-    // n_expert]. wait: return only once the output is written. False with the last error set.
+    // n_expert]. wait: return only once the output is written. swiglu_limit > 0: DeepSeek V4.1's clamped SwiGLU (gate <=
+    // limit, up in [-limit, limit] before silu(gate) * up). False with the last error set.
     bool moe_mm_encode(ggml_backend* backend, const ggml_tensor* x, const ggml_tensor* ids, const ggml_tensor* wts,
                        const ggml_tensor* gate, const ggml_tensor* up, const ggml_tensor* down, ggml_tensor* out,
-                       int T, int hidden, int n_ff, int n_expert, int n_used, bool wait);
+                       int T, int hidden, int n_ff, int n_expert, int n_used, bool wait, float swiglu_limit = 0.0f);
     long long moe_mm_count();
     // Drops moe_mm_encode's scratch (~0.8 GB at a 4096-row chunk of Flash Next): called once a prompt pass is done, so
     // decode does not carry it.

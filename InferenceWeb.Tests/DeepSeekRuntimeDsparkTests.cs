@@ -10,6 +10,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using TensorSharp;
+using TensorSharp.GGML;
 using TensorSharp.Models;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
@@ -724,8 +725,9 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// Routed experts at host seams (--cpu-moe for the models this flow loads; the legacy measured V4.1 DSpark at --n-cpu-moe 2):
     /// DeepSeek's clamped SwiGLU computed on the host (<c>MoeHostExperts</c> activation 4) answers as the device's experts do,
     /// under a clamp that binds (0.5 on every layer: the fixtures' own 10 never does, so the clamp is shown to matter first),
-    /// and DSpark over host experts is plain greedy over them. Not on ggml_metal: V4.1's QuantRound nodes do not run between
-    /// host-expert pauses there yet (refused, named).
+    /// and DSpark over host experts is plain greedy over them. On ggml_metal and ggml_vulkan V4.1's own graph ops (QuantRound,
+    /// PoolMax1d) run inside the slices between the host-expert pauses (TensorSharp's Metal kernels queued between a slice's
+    /// stretches; the host's code on ggml_vulkan).
     /// </summary>
     [Theory]
     [InlineData("v41")]
@@ -735,16 +737,13 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [InlineData("v41")]
     public void ClampedHostExpertsMatchTheDeviceOnGgmlCpu(string fixture) => ClampedHostExperts(BackendType.GgmlCpu, fixture);
 
-    /// <summary>V4.1 over host experts on ggml_metal: refused at its first step, named (its QuantRound nodes and the pauses).</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
-    public void HostExpertsBesideQuantRoundAreRefusedOnGgmlMetal()
-    {
-        using IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
-        using StandardDecoderModel model = Create("v41", null, BackendType.GgmlMetal, _dir);
-        Exception e = Assert.ThrowsAny<Exception>(() => model.Forward(Prompts[0]));
-        output.WriteLine(e.Message);
-        Assert.Contains("host-expert pauses", e.ToString(), StringComparison.Ordinal);
-    }
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("v41")]
+    public void ClampedHostExpertsMatchTheDeviceOnGgmlMetal(string fixture) => ClampedHostExperts(BackendType.GgmlMetal, fixture);
+
+    [GgmlTheory(BackendType.GgmlVulkan)]
+    [InlineData("v41")]
+    public void ClampedHostExpertsMatchTheDeviceOnGgmlVulkan(string fixture) => ClampedHostExperts(BackendType.GgmlVulkan, fixture);
 
     [MlxTheory]
     [InlineData("v41")]
@@ -767,9 +766,108 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [InlineData("v41", DeepSeekGoldens.V41Drafter)]
     public void DsparkOverHostExpertsIsPlainGreedyOnGgmlCuda(string fixture, string layout) => DsparkOverHostExperts(BackendType.GgmlCuda, fixture, layout);
 
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("v41", DeepSeekGoldens.V41Drafter)]
+    public void DsparkOverHostExpertsIsPlainGreedyOnGgmlMetal(string fixture, string layout) => DsparkOverHostExperts(BackendType.GgmlMetal, fixture, layout);
+
+    [GgmlTheory(BackendType.GgmlVulkan)]
+    [InlineData("v41", DeepSeekGoldens.V41Drafter)]
+    public void DsparkOverHostExpertsIsPlainGreedyOnGgmlVulkan(string fixture, string layout) => DsparkOverHostExperts(BackendType.GgmlVulkan, fixture, layout);
+
     [MlxTheory]
     [InlineData("v41", DeepSeekGoldens.V41Drafter)]
     public void DsparkOverHostExpertsIsPlainGreedyOnMlx(string fixture, string layout) => DsparkOverHostExperts(BackendType.Mlx, fixture, layout);
+
+    /// <summary>
+    /// Accelerator expert tiers over V4.1's clamped layers (every layer at a host seam with a tier, ggml_ops_moe_hot_tier.cpp),
+    /// under the binding clamp: with a window wide enough for every route the accelerator computes every decode route from the
+    /// tier's slots - ggml's MUL_MAT_ID with the clamps as ggml ops, and on ggml_metal Strata's tier kernels with the limit in
+    /// their arguments, on the event seams with V4.1's own graph ops queued between their chunks - and answers as the device
+    /// does; with fixed slots for half the experts and no window the host computes the rest. Before, a clamped layer took no
+    /// tier (the host computed every route).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void ClampedTiersAnswerAsTheDeviceOnGgmlMetal() => ClampedTiers(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ClampedTiersAnswerAsTheDeviceOnGgmlCuda() => ClampedTiers(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void ClampedTiersAnswerAsTheDeviceOnGgmlVulkan() => ClampedTiers(BackendType.GgmlVulkan);
+
+    private void ClampedTiers(BackendType backend)
+    {
+        // A prompt of decode-class width, so the prompt runs on the tier too: at 21 rows the device's own experts and the tier's
+        // take different ggml-metal kernels (2.6e-3 apart on an M5 Pro with or without the clamp: not the tier's arithmetic).
+        int[] prompt = DeepSeekGoldens.Tokens(6, 0x51A7u);
+        int[] next = DeepSeekGoldens.Tokens(6, 0x7A11E5u);
+        // tiers: (fixed, window) slots a layer, or null for no offload (the device's experts).
+        List<float[]> Rows((int Fixed, int Window)? tiers, float? clamp, string metalMoe)
+        {
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = clamp;
+            using var env = new NativeEnvScope();
+            env.Set("TS_METAL_MOE", metalMoe);
+            IDisposable scope = tiers != null ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+            try
+            {
+                using StandardDecoderModel model = Create("v41", null, backend, _dir);
+                if (tiers is { } t && t.Fixed + t.Window > 0)
+                    Assert.True(model.RegisterExpertTiersForTests(t.Fixed, t.Window) > 0, $"v41 on {backend}: no layer took a tier");
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+                return rows;
+            }
+            finally
+            {
+                scope?.Dispose();
+                DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+            }
+        }
+        int experts = Dsv41PrefillSplitFixture.Experts;
+        List<float[]> device = Rows(null, BindingClamp, null), unclamped = Rows(null, null, null);
+        long[] before = GgmlBasicOps.MoeOffloadCounters();
+        List<float[]> wide = Rows((experts / 4, experts), BindingClamp, "0");
+        long[] after = GgmlBasicOps.MoeOffloadCounters();
+        Assert.True(after[0] - before[0] >= next.Length, $"v41 on {backend}: the tier held {after[0] - before[0]} routes over {next.Length} decode steps");
+        List<float[]> fixedOnly = Rows((experts / 2, 0), BindingClamp, "0");
+        var failures = new List<string>();
+        void Check(string label, List<float[]> rows, List<float[]> reference, double bound, int from = 1)
+        {
+            double worst = 0, clampEffect = double.MaxValue;
+            var each = new List<string>();
+            for (int i = from; i < rows.Count; i++)
+            {
+                double rel = RelL2(rows[i], reference[i]);
+                each.Add(rel.ToString("E2"));
+                worst = Math.Max(worst, rel);
+                clampEffect = Math.Min(clampEffect, RelL2(unclamped[i], device[i]));
+            }
+            output.WriteLine($"v41 on {backend}, {label}: {worst:E3} from the reference (bound {bound:E1}; rows {string.Join(" ", each)}); "
+                + $"the clamp moves a row by {clampEffect:E3}");
+            if (!(clampEffect > 0.3)) failures.Add($"the clamp {BindingClamp} moves a row by only {clampEffect:E3}");
+            if (!(worst <= bound)) failures.Add($"{label}: {worst:E3} from the reference (bound {bound:E1})");
+        }
+        // Every route on the accelerator's products over the tier's slots, summed per route: the device's arithmetic but for the
+        // order of the experts' sums, which the fixture's gain and the binding clamp carry to 1.1e-4..3.4e-4 (M5 Pro). Fixed slots
+        // for half the experts meet the host's arithmetic, which may flip a near-tied route (5.5e-2 at one row on an M5 Pro;
+        // ClampedHostExperts' bound).
+        Check("tier, window covers every route (MUL_MAT_ID)", wide, device, 1e-3, from: 0);
+        Check("tier, fixed slots for half the experts", fixedOnly, device, 0.1);
+        // The host's own arithmetic at the same decode steps (every layer's routes on the host): the bound's measure.
+        Check("host experts, no tier", Rows((0, 0), BindingClamp, "0"), device, 0.1);
+        if (backend != BackendType.GgmlMetal)
+        {
+            Assert.True(failures.Count == 0, $"v41 on {backend}: " + string.Join("; ", failures));
+            return;
+        }
+        // Strata's tier kernels (tsm/kernels/moe.metal) with the limit, on the event seams: the same routes in another order.
+        long passes = GgmlBasicOps.TsmSeamPasses();
+        List<float[]> tsm = Rows((experts / 4, experts), BindingClamp, "1");
+        Assert.True(GgmlBasicOps.TsmSeamPasses() - passes >= next.Length, "v41 on ggml_metal: the decode steps did not run on the event seams");
+        Check("tier on tsm's kernels and the event seams vs MUL_MAT_ID", tsm, wide, 1e-4);
+        Check("tier on tsm's kernels, fixed slots for half the experts", Rows((experts / 2, 0), BindingClamp, "1"), device, 0.1);
+        Assert.True(failures.Count == 0, $"v41 on {backend}: " + string.Join("; ", failures));
+    }
 
     /// <summary>The binding clamp of the host-expert checks.</summary>
     private const float BindingClamp = 0.5f;

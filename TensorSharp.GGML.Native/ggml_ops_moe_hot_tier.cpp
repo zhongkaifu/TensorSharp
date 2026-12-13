@@ -43,6 +43,7 @@ TSG_EXPORT void TSGgml_HostExpertIoStats(long long* stats4);
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -188,6 +189,12 @@ namespace tsg
             ggml_tensor* up = mul_mat_id(ctx, w[1], x, slot);
             gate = apply_moe_expert_scale(ctx, gate, scales[0], slot);
             up = apply_moe_expert_scale(ctx, up, scales[1], slot);
+            if (hm.swiglu_limit > 0.0f)
+            {
+                // DeepSeek V4.1's clamped SwiGLU, as the host kernels compute it: gate <= L, up in [-L, L], then silu(gate) * up.
+                gate = ggml_clamp(ctx, gate, -FLT_MAX, hm.swiglu_limit);
+                up = ggml_clamp(ctx, up, -hm.swiglu_limit, hm.swiglu_limit);
+            }
             ggml_tensor* activation = hm.hot_scales != nullptr ? ggml_swiglu_split(ctx, gate, up)
                 : ggml_mul(ctx, ggml_silu(ctx, gate), up);
             ggml_tensor* down = mul_mat_id(ctx, w[2], activation, slot);   // [hidden, n, T]
@@ -711,7 +718,7 @@ namespace tsg
             if (tsm::seams_active())
                 tsm::seams_write_plan(hm.hidden, hm.n_ff, T, n_used, s_tsm_slots.data(), weights);
             else if (!tsm::moe_encode(g_backend, tier, hm.moe_in, hm.tsm_hot, hm.hidden, hm.n_ff, T, n_used,
-                    s_tsm_slots.data(), weights))
+                    s_tsm_slots.data(), weights, hm.swiglu_limit))
                 return false;
         }
         else

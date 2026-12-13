@@ -1508,6 +1508,9 @@ namespace tsg
         // buffers' hazard tracking order it): the stretches between offloaded nodes are then submitted without a wait and
         // nothing waits before run. The caller synchronizes, and waits for run's own work, when the graph is done.
         bool queued = false;
+        // A queued run's own work, waited for (null: nothing to wait for beyond the backend's synchronize); false when some
+        // of it failed on the device since the last call.
+        bool (*finish)(void* ctx) = nullptr;
     };
     // A GGML_OP_FLASH_ATTN_EXT node on cuDNN's fused SDPA (ggml_cuda with cuDNN; see
     // ggml_ops_minimax_h3.cpp): whether cuDNN can take the node (F32 Q, F16 K/V, no
@@ -1612,13 +1615,18 @@ namespace tsg
     // above. `seg_end` must come from host_moe_build_segment_ends. `backend`
     // runs the accelerator segments; null means g_backend. A graph computed on
     // a wrapper backend (the graph builder's graph_backend) passes that one, so
-    // the slices see the same kernels.
+    // the slices see the same kernels. `offload`: nodes of the graph that
+    // `backend` cannot run (TensorSharp's own graph ops on ggml_metal or
+    // ggml_vulkan), run its way inside every accelerator slice, the stretches
+    // between them as ggml views (graph_compute_offload); a queued offload's
+    // work is finished before the host reads a slice's results.
     bool host_moe_execute_segments(
         ggml_cgraph* graph,
         const std::vector<HostMoeSegment>& segments,
         const std::vector<int>& seg_end,
         const char* kernel_name,
-        ggml_backend_t backend = nullptr);
+        ggml_backend_t backend = nullptr,
+        const NodeOffload* offload = nullptr);
 
     // One seam, split so tensor parallelism can reuse it. `compute` downloads
     // the segment's inputs from the ACTIVE rank and leaves the expert result in

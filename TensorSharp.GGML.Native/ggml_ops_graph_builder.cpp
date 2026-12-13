@@ -1038,8 +1038,10 @@ namespace
         tsg::HostMoeSegment overlap_wait;
         constexpr int overlap_routes = 2;
         // An accelerator tier's part runs gated products (host_moe_build_hot_part): the one-projection experts have none, and
-        // it has neither the experts' biases nor either clamped SwiGLU (the host computes every route of such a layer).
-        if (tsg::MoeHotTier* tier = one_projection || expert_biases || activation == 1 || activation == 4 ? nullptr
+        // it has neither the experts' biases nor GPT-OSS's clamped SwiGLU (the host computes every route of such a layer).
+        // DeepSeek V4.1's clamped SwiGLU (activation 4) it clamps as the host does (hm.swiglu_limit: ggml_clamp on the gate
+        // and up products, the limit in tsm_moe's arguments on Metal).
+        if (tsg::MoeHotTier* tier = one_projection || expert_biases || activation == 1 ? nullptr
                 : tsg::moe_hot_tier_find(hm.gate_data))
             if (T <= tsg::host_moe_tier_max_rows(*tier) && tier->num_experts == hm.num_experts && tier->count >= hm.n_used
                 && tier->type[0] == hm.gate_type && tier->type[1] == hm.up_type && tier->type[2] == hm.down_type)
@@ -1459,9 +1461,14 @@ namespace
 
     bool owned_node_wanted(const ggml_tensor* node, void*) { return is_owned_node(node); }
 
-    // A graph holding owned nodes on ggml_metal or ggml_vulkan: ggml runs the stretches between them; ggml_metal queues each
-    // node's kernel behind the stretch before it (no wait), ggml_vulkan waits and runs the node on the host.
-    ggml_status run_owned_offload(ggml_backend_t backend, ggml_cgraph* graph, const char* tag)
+#if defined(TSG_GGML_USE_METAL)
+    bool owned_node_metal_finish(void*) { return tsg::metal_graph_ops_finish(); }
+#endif
+
+    // The owned nodes of a graph on ggml_metal or ggml_vulkan, as a NodeOffload: ggml runs the stretches between them;
+    // ggml_metal queues each node's kernel behind the stretch before it (no wait; `finish` waits for the last one),
+    // ggml_vulkan waits and runs the node on the host. Also the host-MoE segments' offload (host_moe_execute_segments).
+    tsg::NodeOffload owned_offload(ggml_backend_t backend)
     {
         tsg::NodeOffload offload;
         offload.wants = owned_node_wanted;
@@ -1471,19 +1478,28 @@ namespace
             offload.run = owned_node_metal_run;
             offload.ctx = backend;
             offload.queued = true;
-            ggml_status status = tsg::graph_compute_offload(backend, graph, tag, offload);
-            // The last node's kernel may still run behind ggml's own work: wait for it before the outputs are read.
-            if (!tsg::metal_graph_ops_finish() && status == GGML_STATUS_SUCCESS)
-            {
-                set_last_error("graph builder: a QuantRound or PoolMax1d kernel failed on the device.");
-                status = GGML_STATUS_FAILED;
-            }
-            return status;
+            offload.finish = owned_node_metal_finish;
+            return offload;
         }
 #endif
+        (void) backend;
         offload.run = owned_node_host_run;
         offload.queued = false;
-        return tsg::graph_compute_offload(backend, graph, tag, offload);
+        return offload;
+    }
+
+    // A graph holding owned nodes on ggml_metal or ggml_vulkan (owned_offload), complete when this returns.
+    ggml_status run_owned_offload(ggml_backend_t backend, ggml_cgraph* graph, const char* tag)
+    {
+        const tsg::NodeOffload offload = owned_offload(backend);
+        ggml_status status = tsg::graph_compute_offload(backend, graph, tag, offload);
+        // The last node's kernel may still run behind ggml's own work: wait for it before the outputs are read.
+        if (offload.finish != nullptr && !offload.finish(offload.ctx) && status == GGML_STATUS_SUCCESS)
+        {
+            set_last_error("graph builder: a QuantRound or PoolMax1d kernel failed on the device.");
+            status = GGML_STATUS_FAILED;
+        }
+        return status;
     }
 
     // A wide program's power-of-two guard around a product its run takes on cuBLAS BF16 (scale x by 1/s, product, scale
@@ -6387,19 +6403,27 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             if (ggml_backend_t fused = inkling_backend())
                 segments_backend = fused;
 #endif
+        // On ggml_metal and ggml_vulkan the host-expert segments run the graph's own nodes the way a graph without pauses runs
+        // them (owned_offload): TensorSharp's Metal kernels queued between a slice's stretches, the host's code on ggml_vulkan.
+        const bool owned_in_segments = g->owned_nodes > 0 && !g->host_moe.empty() && segments_backend == graph_backend(g)
+            && (g_backend_type == BACKEND_TYPE_METAL || g_backend_type == BACKEND_TYPE_VULKAN);
         if (g->owned_nodes > 0 && g_backend_type != BACKEND_TYPE_CPU
-            && ((!g->host_moe.empty() && segments_backend == graph_backend(g)) || g->dit_regions > 0 || g->fast_convs > 0))
+            && ((!g->host_moe.empty() && segments_backend == graph_backend(g) && !owned_in_segments) || g->dit_regions > 0
+                || g->fast_convs > 0))
         {
-            set_last_error("graph builder: QuantRound and PoolMax1d nodes do not run yet in a graph with host-expert pauses (but on "
-                           "ggml_cuda), DiT offload nodes or platform convolutions off the CPU backend.");
+            set_last_error("graph builder: QuantRound and PoolMax1d nodes do not run in a graph with DiT offload nodes or platform "
+                           "convolutions off the CPU backend, nor beside host-expert pauses off ggml_cuda, ggml_metal and ggml_vulkan.");
             return 0;
         }
         if (!g->host_moe.empty())
         {
             // Accelerator segments and host-expert pauses in turn (the outputs are read below). On ggml_cuda a graph with
             // TensorSharp's own nodes runs its segments on the fused-op backend, which launches those nodes and hands the
-            // rest to ggml-cuda as views, on the stream the pauses wait for.
-            if (!tsg::host_moe_execute_segments(g->graph, g->host_moe, g->seg_end, "graph builder", segments_backend))
+            // rest to ggml-cuda as views, on the stream the pauses wait for; on ggml_metal and ggml_vulkan each slice runs
+            // them through the owned-node offload.
+            const tsg::NodeOffload offload = owned_in_segments ? owned_offload(segments_backend) : tsg::NodeOffload{};
+            if (!tsg::host_moe_execute_segments(g->graph, g->host_moe, g->seg_end, "graph builder", segments_backend,
+                                                owned_in_segments ? &offload : nullptr))
             {
                 sync_backend(segments_backend);
                 return 0;

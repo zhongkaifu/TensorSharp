@@ -39,7 +39,8 @@ namespace
     struct MoeArgs
     {
         std::uint64_t gate_off, up_off, down_off, gu_stride, d_stride;
-        std::uint32_t gu_row, d_row, n_embd, n_ff, n_tok, topk, n_expert, gx_gu, gx_dn, pad;
+        std::uint32_t gu_row, d_row, n_embd, n_ff, n_tok, topk, n_expert, gx_gu, gx_dn;
+        std::uint32_t limit;   // the SwiGLU limit's float bits, 0: none (moe.metal's swiglu())
     };
     static_assert(sizeof(MoeArgs) == 80, "MoeArgs must match moe.metal");
 
@@ -347,7 +348,7 @@ namespace
         return ng;
     }
 
-    MoeArgs moe_args(const tsg::MoeHotTier& tier, const Geometry& g, int hidden, int n_ff, int T, int n_used)
+    MoeArgs moe_args(const tsg::MoeHotTier& tier, const Geometry& g, int hidden, int n_ff, int T, int n_used, float swiglu_limit)
     {
         MoeArgs a{};
         a.gate_off = tier.offset[0];
@@ -364,6 +365,7 @@ namespace
         a.n_expert = static_cast<std::uint32_t>(tier.count);
         a.gx_gu = static_cast<std::uint32_t>(n_ff / g.gu_rows);
         a.gx_dn = static_cast<std::uint32_t>(hidden / g.dn_rows);
+        if (swiglu_limit > 0.0f) std::memcpy(&a.limit, &swiglu_limit, sizeof(a.limit));
         return a;
     }
 
@@ -500,7 +502,7 @@ namespace tsm
     }
 
     bool moe_encode(ggml_backend* backend, const tsg::MoeHotTier& tier, const ggml_tensor* moe_in, ggml_tensor* out,
-                    int hidden, int n_ff, int T, int n_used, const std::int32_t* slots, const float* weights)
+                    int hidden, int n_ff, int T, int n_used, const std::int32_t* slots, const float* weights, float swiglu_limit)
     {
         try
         {
@@ -515,7 +517,7 @@ namespace tsm
                 ensure_library(s, device);
                 const Geometry g = geometry(tier, hidden, n_ff);
                 const int ng = write_plan(s, g, hidden, n_ff, T, n_used, slots, weights);
-                const MoeArgs a = moe_args(tier, g, hidden, n_ff, T, n_used);
+                const MoeArgs a = moe_args(tier, g, hidden, n_ff, T, n_used, swiglu_limit);
                 ensure_scratch(s, hidden, n_ff, T);
                 const ggml_metal_buffer_id x_id = tensor_id(moe_in), out_id = tensor_id(out), w_id = tier_id(tier);
 
@@ -743,7 +745,7 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
     bool seams_active() { return t_pass.active; }
 
     bool seams_enqueue(int seam, const tsg::MoeHotTier& tier, const ggml_tensor* moe_in, const ggml_tensor* sel_ids,
-                       const ggml_tensor* weights, ggml_tensor* out, int hidden, int n_ff, int T, int n_used)
+                       const ggml_tensor* weights, ggml_tensor* out, int hidden, int n_ff, int T, int n_used, float swiglu_limit)
     {
         SeamPass& p = t_pass;
         try
@@ -758,7 +760,7 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
                 id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
                 const Geometry g = geometry(tier, hidden, n_ff);
                 p.geo[seam] = g;
-                const MoeArgs a = moe_args(tier, g, hidden, n_ff, T, n_used);
+                const MoeArgs a = moe_args(tier, g, hidden, n_ff, T, n_used, swiglu_limit);
                 ensure_scratch(s, hidden, n_ff, T);
                 const ggml_metal_buffer_id x_id = tensor_id(moe_in), out_id = tensor_id(out), w_id = tier_id(tier);
                 const ggml_metal_buffer_id ids_id = tensor_id(sel_ids), wts_id = tensor_id(weights);
@@ -1464,8 +1466,10 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         {
             std::uint64_t gate_off, up_off, down_off, gu_stride, d_stride;
             std::uint32_t gu_row, d_row, n_embd, n_ff;
+            std::uint32_t limit;   // the SwiGLU limit's float bits, 0: none (mm_gu3's clamped SwiGLU)
+            std::uint32_t pad;
         };
-        static_assert(sizeof(MmArgs) == 56, "MmArgs must match tsm_moe_mm.metal");
+        static_assert(sizeof(MmArgs) == 64, "MmArgs must match tsm_moe_mm.metal");
     }
 
     bool moe_mm_enabled()
@@ -1501,7 +1505,7 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
 
     bool moe_mm_encode(ggml_backend* backend, const ggml_tensor* x, const ggml_tensor* ids, const ggml_tensor* wts,
                        const ggml_tensor* gate, const ggml_tensor* up, const ggml_tensor* down, ggml_tensor* out,
-                       int T, int hidden, int n_ff, int n_expert, int n_used, bool wait)
+                       int T, int hidden, int n_ff, int n_expert, int n_used, bool wait, float swiglu_limit)
     {
         try
         {
@@ -1531,6 +1535,7 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
             ma.d_stride = static_cast<std::uint64_t>(ma.d_row) * hidden;
             ma.n_embd = static_cast<std::uint32_t>(hidden);
             ma.n_ff = static_cast<std::uint32_t>(n_ff);
+            if (swiglu_limit > 0.0f) std::memcpy(&ma.limit, &swiglu_limit, sizeof(ma.limit));
             if (gate->nb[2] != ma.gu_stride || up->nb[2] != ma.gu_stride || down->nb[2] != ma.d_stride)
                 throw std::runtime_error("tsm moe mm: expert strides");
             const std::uint32_t n_ent = static_cast<std::uint32_t>(n_used) * static_cast<std::uint32_t>(T);
