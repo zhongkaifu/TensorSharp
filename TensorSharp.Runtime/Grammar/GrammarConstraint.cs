@@ -10,6 +10,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace TensorSharp.Runtime.Grammar
 {
@@ -100,22 +101,18 @@ namespace TensorSharp.Runtime.Grammar
         private readonly GrammarTokenVocabulary _vocab;
 
         private readonly Dictionary<GrammarState, GrammarState> _interned = new();
-        private readonly Dictionary<TransitionKey, GrammarState> _transitions = new();
         private readonly Dictionary<GrammarState, ulong[]> _masks = new();
         private readonly Dictionary<(GrammarState, PartialUtf8), ulong[]> _partialMasks = new();
         private readonly Dictionary<(GrammarState, PartialUtf8, string, int, int, bool), ulong[]> _delayedMasks = new();
         private readonly Dictionary<GrammarState, ulong[]> _leadingMasks = new();
         private readonly object _lock = new();
 
-        /// <summary>
-        /// Direct-mapped transitions for ASCII, which is nearly every edge in the
-        /// trie: an array index instead of hashing a (state, code point) tuple.
-        /// Null = not yet computed. Measured worth only ~2% of a cold mask on a
-        /// 592k-node trie — the walk itself dominates, not the lookup — but it is
-        /// a few KB per state and removes the tuple hashing from the inner loop.
-        /// </summary>
-        private readonly Dictionary<GrammarState, GrammarState?[]> _asciiTransitions = new();
-        private const int AsciiLimit = 128;
+        // Transitions are memoized on the interned states themselves, by code-point class (GrammarState.Next): a walk
+        // follows an edge with an array read. A dictionary keyed by the state and the code point cost a hash and a deep
+        // stack comparison per trie edge, and a transition computed again for every distinct character of the vocabulary.
+
+        /// <summary>Most classes a grammar may have for <see cref="GrammarState.Next"/> to be an array (else a dictionary).</summary>
+        private const int MaxClassRow = 512;
 
         /// <summary>Cap on retained masks; each costs vocabSize/8 bytes.</summary>
         private const int MaxCachedMasks = 4096;
@@ -131,18 +128,6 @@ namespace TensorSharp.Runtime.Grammar
         public GrammarState InitialState { get; }
         public GrammarTokenVocabulary Vocabulary => _vocab;
         public GrammarMatcher Matcher => _matcher;
-
-        private readonly struct TransitionKey : IEquatable<TransitionKey>
-        {
-            public readonly GrammarState State;
-            public readonly uint CodePoint;
-            public TransitionKey(GrammarState s, uint c) { State = s; CodePoint = c; }
-            public bool Equals(TransitionKey o) =>
-                ReferenceEquals(State, o.State) && CodePoint == o.CodePoint;
-            public override bool Equals(object? o) => o is TransitionKey k && Equals(k);
-            public override int GetHashCode() =>
-                System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(State) * 397 ^ (int)CodePoint;
-        }
 
         private GrammarState Intern(GrammarState state)
         {
@@ -160,27 +145,86 @@ namespace TensorSharp.Runtime.Grammar
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private GrammarState AdvanceLocked(GrammarState state, uint codePoint)
         {
-            if (codePoint < AsciiLimit)
+            // Every code point of a class advances a state alike (GrammarMatcher.ClassOf).
+            int cls = _matcher.ClassOf(codePoint);
+            if (_matcher.ClassCount <= MaxClassRow)
             {
-                if (!_asciiTransitions.TryGetValue(state, out GrammarState?[]? row))
-                {
-                    row = new GrammarState?[AsciiLimit];
-                    _asciiTransitions[state] = row;
-                }
-                GrammarState? hit = row[codePoint];
-                if (hit != null) return hit;
-                GrammarState computed = Intern(_matcher.AcceptCodePoint(state, codePoint));
-                row[codePoint] = computed;
-                return computed;
+                GrammarState?[] row = state.Next ??= new GrammarState?[_matcher.ClassCount];
+                return row[cls] ??= Intern(_matcher.AcceptCodePoint(state, codePoint));
             }
 
-            var key = new TransitionKey(state, codePoint);
-            if (_transitions.TryGetValue(key, out GrammarState? next)) return next;
+            var wide = state.WideNext ??= new Dictionary<int, GrammarState>();
+            if (wide.TryGetValue(cls, out GrammarState? next)) return next;
             next = Intern(_matcher.AcceptCodePoint(state, codePoint));
-            _transitions[key] = next;
+            wide[cls] = next;
             return next;
+        }
+
+        /// <summary><see cref="GrammarMatcher.AcceptsPartial"/>, memoized on the state (every mid-character edge of a walk
+        /// asks it: the multi-byte tokens of a large vocabulary make several hundred thousand of them).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private bool AcceptsPartialLocked(GrammarState state, PartialUtf8 partial)
+        {
+            int slot = GrammarMatcher.PartialSlot(partial);
+            if (slot < 0) return _matcher.AcceptsPartial(state, partial);
+            byte[] memo;
+            if (slot < GrammarMatcher.PartialSlots) memo = state.PartialAccepts ??= new byte[GrammarMatcher.PartialSlots];
+            else
+            {
+                memo = state.PartialAcceptsDeep ??= new byte[GrammarMatcher.DeepPartialSlots];
+                slot -= GrammarMatcher.PartialSlots;
+            }
+            byte known = memo[slot];
+            if (known != 0) return known == 1;
+            bool accepts = _matcher.AcceptsPartial(state, partial);
+            memo[slot] = accepts ? (byte)1 : (byte)2;
+            return accepts;
+        }
+
+        /// <summary>The mask of <paramref name="state"/> (and <paramref name="partial"/>) if it is cached already, else null:
+        /// nothing is computed.</summary>
+        internal ulong[]? TryGetCachedMask(GrammarState state, PartialUtf8 partial)
+        {
+            lock (_lock)
+            {
+                if (partial.Remaining == 0)
+                    return _masks.TryGetValue(state, out ulong[]? mask) ? mask : null;
+                return _partialMasks.TryGetValue((state, partial), out ulong[]? partialMask) ? partialMask : null;
+            }
+        }
+
+        /// <summary>
+        /// Whether the mask of <paramref name="state"/> (and <paramref name="partial"/>, <see cref="GetMask(GrammarState, PartialUtf8)"/>)
+        /// sets <paramref name="tokenId"/>'s bit, decided from the token's own bytes alone: the walk the mask makes down the
+        /// trie, along one path. A greedy draw asks this of the one token it would pick instead of walking the whole trie
+        /// for a state it has not seen (~600,000 nodes inside a JSON string of a 248K vocabulary).
+        /// </summary>
+        /// <param name="bytes">The token's bytes (<see cref="ITokenizer.AppendTokenBytes"/>), as the trie was built from.</param>
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal bool Admits(GrammarState state, PartialUtf8 partial, int tokenId, List<byte> bytes)
+        {
+            if (!_vocab.InTrie(tokenId) || bytes.Count == 0) return false;
+            lock (_lock)
+            {
+                for (int i = 0; i < bytes.Count; i++)
+                {
+                    // DescendEdge, one edge at a time: a malformed byte, a dead state or a partial character the grammar
+                    // cannot complete prunes the token, exactly as it prunes the subtree below that edge.
+                    if (!GrammarMatcher.TryFeedByte(ref partial, bytes[i], out uint codePoint, out bool complete))
+                        return false;
+                    if (complete)
+                    {
+                        state = AdvanceLocked(state, codePoint);
+                        if (state.IsDead) return false;
+                    }
+                    else if (!AcceptsPartialLocked(state, partial))
+                        return false;
+                }
+                return true;
+            }
         }
 
         /// <summary>
@@ -198,7 +242,7 @@ namespace TensorSharp.Runtime.Grammar
                 // Walk the shared-prefix trie once, carrying the grammar state
                 // down each branch and abandoning a subtree the moment its prefix
                 // stops being derivable.
-                Descend(0, state, PartialUtf8.Empty, mask);
+                Walk(state, PartialUtf8.Empty, mask);
 
                 if (_masks.Count >= MaxCachedMasks) _masks.Clear();
                 _masks[state] = mask;
@@ -214,7 +258,7 @@ namespace TensorSharp.Runtime.Grammar
                 var key = (state, partial);
                 if (_partialMasks.TryGetValue(key, out ulong[]? cached)) return cached;
                 var mask = new ulong[_vocab.MaskWords];
-                Descend(0, state, partial, mask);
+                Walk(state, partial, mask);
                 if (_partialMasks.Count >= MaxCachedMasks) _partialMasks.Clear();
                 return _partialMasks[key] = mask;
             }
@@ -270,6 +314,7 @@ namespace TensorSharp.Runtime.Grammar
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private bool AdvanceByte(ref GrammarState state, ref PartialUtf8 partial, byte value)
         {
             if (!GrammarMatcher.TryFeedByte(ref partial, value, out uint codePoint, out bool complete)) return false;
@@ -278,9 +323,10 @@ namespace TensorSharp.Runtime.Grammar
                 state = AdvanceLocked(state, codePoint);
                 return !state.IsDead;
             }
-            return _matcher.AcceptsPartial(state, partial);
+            return AcceptsPartialLocked(state, partial);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private void ClearSubtree(int node, ulong[] mask)
         {
             foreach (int token in _vocab.TokensAt(node))
@@ -296,6 +342,7 @@ namespace TensorSharp.Runtime.Grammar
         internal static bool IsLeadingWhitespace(byte value) =>
             value == (byte)' ' || value == (byte)'\t' || value == (byte)'\n' || value == (byte)'\r';
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private void DescendDelayed(int node, GrammarState state, PartialUtf8 partial,
             GrammarByteTriggers trigger, int stage, int matched, Phase phase, bool skipLeadingWhitespace, ulong[] mask)
         {
@@ -343,6 +390,7 @@ namespace TensorSharp.Runtime.Grammar
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private void DescendLeading(int node, GrammarState state, ulong[] mask)
         {
             int end = _vocab.ChildEnd(node);
@@ -360,6 +408,64 @@ namespace TensorSharp.Runtime.Grammar
             }
         }
 
+        /// <summary>
+        /// The mask of <paramref name="state"/> and <paramref name="partial"/> into <paramref name="mask"/>: the trie walk
+        /// of <see cref="Descend"/> from the root, as llguidance's TokTrie walks it (Magnitude's token masks). One
+        /// forward loop over the pre-order nodes carries the state reached at each depth; a node whose byte is not
+        /// derivable from its parent's state skips its whole subtree. Same edges, same tests, same bits as the
+        /// recursion; a few nanoseconds a node instead of a chain of calls.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private void Walk(GrammarState state, PartialUtf8 partial, ulong[] mask)
+        {
+            byte[] nodeByte = _vocab.NodeBytes;
+            int[] depth = _vocab.NodeDepths, end = _vocab.SubtreeEnds, token = _vocab.NodeTokens;
+            var states = new GrammarState[_vocab.MaxDepth + 1];
+            var partials = new PartialUtf8[_vocab.MaxDepth + 1];
+            states[0] = state;
+            partials[0] = partial;
+            int count = nodeByte.Length;
+            int node = 1;
+            while (node < count)
+            {
+                int d = depth[node];
+                GrammarState parent = states[d - 1];
+                PartialUtf8 utf8 = partials[d - 1];
+                byte b = nodeByte[node];
+                GrammarState next;
+                if (utf8.Remaining == 0 && b < 0x80)
+                {
+                    // ASCII outside a character: the code point is the byte (TryFeedByte), the transition memoized.
+                    next = parent.Next is { } row && row[_matcher.ClassOf(b)] is { } hit ? hit : AdvanceLocked(parent, b);
+                    if (next.IsDead) { node = end[node]; continue; }
+                }
+                else if (!GrammarMatcher.TryFeedByte(ref utf8, b, out uint codePoint, out bool complete))
+                {
+                    node = end[node];
+                    continue;
+                }
+                else if (complete)
+                {
+                    next = parent.Next is { } row && row[_matcher.ClassOf(codePoint)] is { } hit ? hit : AdvanceLocked(parent, codePoint);
+                    if (next.IsDead) { node = end[node]; continue; }
+                }
+                else
+                {
+                    if (!AcceptsPartialLocked(parent, utf8)) { node = end[node]; continue; }
+                    next = parent;
+                }
+                int t = token[node];
+                if (t >= 0) mask[t >> 6] |= 1UL << (t & 63);
+                else if (t < -1)
+                    foreach (int alias in _vocab.AliasList(-2 - t))
+                        mask[alias >> 6] |= 1UL << (alias & 63);
+                states[d] = next;
+                partials[d] = utf8;
+                node++;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private void Descend(int node, GrammarState state, PartialUtf8 partial, ulong[] mask)
         {
             int end = _vocab.ChildEnd(node);
@@ -367,6 +473,7 @@ namespace TensorSharp.Runtime.Grammar
                 DescendEdge(edge, state, partial, mask);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private void DescendEdge(int edge, GrammarState state, PartialUtf8 partial, ulong[] mask)
         {
             byte b = _vocab.EdgeByte(edge);
@@ -385,7 +492,7 @@ namespace TensorSharp.Runtime.Grammar
             {
                 // Mid-character: keep the branch only if some completion of
                 // this partial code point could still satisfy the grammar.
-                if (!_matcher.AcceptsPartial(state, nextPartial)) return;
+                if (!AcceptsPartialLocked(state, nextPartial)) return;
                 nextState = state;
             }
 
@@ -524,6 +631,43 @@ namespace TensorSharp.Runtime.Grammar
             : _inLeadingWhitespace ? _cache.GetLeadingWhitespaceMask(_state)
             : _cache.GetMask(_state, _partial);
 
+        /// <summary>
+        /// Whether <see cref="ApplyMask"/> over a row of <paramref name="logitsLength"/> logits, with
+        /// <paramref name="allowEos"/>, leaves token <paramref name="tokenId"/>'s logit as it is (does not set it to
+        /// negative infinity), decided without the whole mask where it is not cached yet: an id past the vocabulary
+        /// (a padded head's tail, which the mask never touches) keeps it, an EOS id keeps it when EOS is allowed, and
+        /// any other id where the mask sets its bit, which an active grammar answers from the token's own bytes
+        /// (<see cref="GrammarMaskCache.Admits"/>).
+        /// </summary>
+        /// <remarks>
+        /// A greedy draw is the first largest of the masked row. When the first largest of the unmasked row is a token
+        /// whose logit the mask keeps, it is the first largest of the masked row as well (the mask only lowers others),
+        /// so the draw needs this one answer and not the mask: a grammar state the request has not visited before cost a
+        /// walk of the whole token trie (~12 ms inside a JSON string of Qwen's 248K vocabulary, 60-90 ms before the walk
+        /// is jitted) on every such state of a structured answer.
+        /// </remarks>
+        public bool KeepsLogit(int tokenId, int logitsLength, bool allowEos)
+        {
+            int vocab = Math.Min(logitsLength, _cache.Vocabulary.VocabSize);
+            if (tokenId < 0 || tokenId >= logitsLength) return false;
+            if (tokenId >= vocab) return true;
+            if (allowEos && Array.IndexOf(_tokenizer.EosTokenIds, tokenId) >= 0) return true;
+            ulong[]? mask = _active && !_inLeadingWhitespace ? _cache.TryGetCachedMask(_state, _partial) : CurrentMask();
+            if (mask != null) return (mask[tokenId >> 6] & (1UL << (tokenId & 63))) != 0;
+            _tokenBytes.Clear();
+            try { _tokenizer.AppendTokenBytes(tokenId, _tokenBytes); }
+            catch { return false; }   // the trie leaves out what the tokenizer cannot spell (GrammarTokenVocabulary.Build)
+            return _cache.Admits(_state, _partial, tokenId, _tokenBytes);
+        }
+
+        /// <summary>
+        /// Compute the next state's mask on a worker as soon as <see cref="Accept"/> has advanced the parser, so it is
+        /// ready (cached) when the draw after the forward asks for it: the host builds the mask while the device runs the
+        /// step that produces the logits it masks, as Magnitude builds a request's selection mask beside its numerical
+        /// work. For a sampler that reads every mask (a sampled draw); a greedy draw asks <see cref="KeepsLogit"/>.
+        /// </summary>
+        public bool PrefetchMasks { get; set; }
+
         /// <summary>Opaque snapshot for rollback (speculative decoding).</summary>
         public (GrammarState State, PartialUtf8 Partial) Snapshot() => (_state, _partial);
 
@@ -612,6 +756,24 @@ namespace TensorSharp.Runtime.Grammar
             {
                 if (!AcceptByte(_tokenBytes[i])) return;
             }
+            if (PrefetchMasks) Prefetch();
+        }
+
+        /// <summary>Warm the cache with the current state's mask on the thread pool (<see cref="PrefetchMasks"/>). Only the
+        /// immutable state is captured; <see cref="CurrentMask"/> later finds the mask cached, or waits on the cache's lock
+        /// while the walk finishes.</summary>
+        private void Prefetch()
+        {
+            if (!_active || _inLeadingWhitespace || _state.IsDead) return;
+            GrammarState state = _state;
+            PartialUtf8 partial = _partial;
+            if (_cache.TryGetCachedMask(state, partial) != null) return;
+            System.Threading.ThreadPool.UnsafeQueueUserWorkItem(static s =>
+            {
+                // A failure is the draw's to report: CurrentMask computes the same mask again on its own thread.
+                try { s.Cache.GetMask(s.State, s.Partial); }
+                catch { }
+            }, (Cache: _cache, State: state, Partial: partial), preferLocal: false);
         }
 
         /// <summary>
