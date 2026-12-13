@@ -36,12 +36,14 @@ namespace TensorSharp.Models
         private RaonSpec _spec;
         private readonly RotarySpec _rotary;
         private readonly Dictionary<(int Layer, bool Ffn), (Tensor K, Tensor R, Tensor C0)> _charts = new();
-        private readonly Dictionary<(IntPtr Key, int Kept, int Rows), IGraphPlan> _commitGraphs = new();
+        /// <summary>The RDA layers' gated delta rule and its verify snapshots (the shared runtime's; it keeps the commit programs).</summary>
+        private readonly DeltaRuleSnapshots _deltaRule;
 
         public RaonRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
             int layerSplitDegree = 1)
             : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree)
         {
+            _deltaRule = new DeltaRuleSnapshots(this);
             string arch = _gguf.GetString("general.architecture") ?? "raon1nano";
             Config = new ModelConfig { Architecture = arch };
             ParseBaseConfig();
@@ -297,8 +299,7 @@ namespace TensorSharp.Models
                 c0.Dispose();
             }
             _charts.Clear();
-            foreach (IGraphPlan g in _commitGraphs.Values) g.Dispose();
-            _commitGraphs.Clear();
+            _deltaRule?.Clear();
             _pleStep = null;
             base.Dispose();
         }

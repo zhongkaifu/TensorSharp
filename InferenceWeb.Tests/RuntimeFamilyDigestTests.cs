@@ -19,7 +19,8 @@ namespace InferenceWeb.Tests;
 /// <summary>
 /// A before/after instrument for changes to the shared decoder runtime that must leave every family's arithmetic alone
 /// (the Muse-Glimmer migration's runtime hooks, docs/design/muse-glimmer-unified.md stage S1; GLM-5.3 Flash's shared pieces,
-/// docs/design/glm53flash-unified.md stage S1, which added DeepSeek V4.1 and Qwen 3.8's QSA past its budget): each runtime family's
+/// docs/design/glm53flash-unified.md stage S1, which added DeepSeek V4.1 and Qwen 3.8's QSA past its budget, and stage S2, which
+/// added Raon-1 nano): each runtime family's
 /// synthetic fixture runs a fixed script on the managed backend, the pinned GGML backend and MLX, as whole-step programs and
 /// on the per-op path, and the SHA-256 of every forward's logits is printed. Two builds that print the same lines computed
 /// the same bytes. A Bench test: it asserts nothing about the values, only that the script runs (or fails the same way).
@@ -53,6 +54,8 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
             "qwen4exp" or "qwen4exp-sparse" => Qwen4ExpSyntheticModelBuilder.Write(path, indexerTopK: 64),
             // Sinkhorn hyper-connections, the K=V head, the indexer and the clamped experts (the GLM-5.3 Flash stage S1 pieces).
             "deepseek41" => DeepSeekGoldens.WriteFixture("v41", Directory.CreateDirectory(Path.Combine(_dir, family)).FullName),
+            // The gated delta rule with a per-channel decay and its verify snapshots (StandardDecoderModel.DeltaRuleSnapshots).
+            "raon1nano" => new RaonSyntheticModelBuilder().Write(path),
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };
     }
@@ -61,14 +64,18 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
     private static List<float[]> Script(ModelBase model, int promptTokens = 40)
     {
         var rows = new List<float[]>();
-        int[] prompt = Enumerable.Range(0, promptTokens).Select(i => 40 + (i * 11) % 150).ToArray();
+        // The ids reach 189: a fixture with a smaller vocabulary (Raon's 128) reads them modulo its own (every other family's
+        // vocabulary is larger, so its ids, and its digest, are the ones printed before).
+        int vocab = model.Config.VocabSize;
+        int Id(int t) => vocab > 189 ? t : t % vocab;
+        int[] prompt = Enumerable.Range(0, promptTokens).Select(i => Id(40 + (i * 11) % 150)).ToArray();
         rows.Add((float[])model.ForwardRefill(prompt).Clone());
         foreach (int token in new[] { 71, 72, 73, 74, 75, 76 })
-            rows.Add((float[])model.Forward(new[] { token }).Clone());
+            rows.Add((float[])model.Forward(new[] { Id(token) }).Clone());
         model.ResetKVCache();
-        rows.Add((float[])model.ForwardRefill(new[] { 33, 34, 35, 36, 37, 38, 39, 40, 41 }).Clone());
-        rows.Add((float[])model.Forward(new[] { 42 }).Clone());
-        rows.Add((float[])model.Forward(new[] { 43 }).Clone());
+        rows.Add((float[])model.ForwardRefill(new[] { 33, 34, 35, 36, 37, 38, 39, 40, 41 }.Select(Id).ToArray()).Clone());
+        rows.Add((float[])model.Forward(new[] { Id(42) }).Clone());
+        rows.Add((float[])model.Forward(new[] { Id(43) }).Clone());
         return rows;
     }
 
@@ -89,6 +96,7 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
     [InlineData("qwen4exp")]
     [InlineData("qwen4exp-sparse")]
     [InlineData("deepseek41")]
+    [InlineData("raon1nano")]
     public void PrintLogitDigests(string family)
     {
         string path = Fixture(family);
