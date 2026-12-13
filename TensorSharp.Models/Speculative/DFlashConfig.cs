@@ -114,6 +114,10 @@ namespace TensorSharp.Models
         /// 0-based target layer L" == "the output of target layer L-1".</summary>
         public int[] TargetLayerIds { get; private set; } = Array.Empty<int>();
 
+        /// <summary>The taps in TensorSharp's numbering (a file that numbers them otherwise than TensorSharp:
+        /// <see cref="TargetLayerIds"/> name the layer whose input each reads).</summary>
+        internal void UseTargetLayers(int[] layers) => TargetLayerIds = (int[])layers.Clone();
+
         /// <summary>dflash.attention.sliding_window (the drafter's own SWA span,
         /// applied against its KV ring).</summary>
         public int SlidingWindow { get; private set; }
@@ -728,12 +732,16 @@ namespace TensorSharp.Models
             string softcapMode = gguf.GetString($"{ArchName}.selector_softcap_mode");
             if (softcapMode != null && !cfg.HasSelector)
                 throw new NotSupportedException($"{ArchName}.selector_softcap_mode on a drafter without a candidate selector.");
-            if (softcapMode != null && softcapMode != "before_correction")
-            {
-                // TensorSharp's selector caps the unary logits before the transitions are added (Magnitude's default,
-                // before_correction); a cap over the corrected score is another lattice.
+            if (softcapMode is not (null or "before_correction" or "after_correction"))
                 throw new NotSupportedException(
-                    $"{ArchName}.selector_softcap_mode '{softcapMode}' is not implemented (the selector softcaps its unary term before the correction).");
+                    $"{ArchName}.selector_softcap_mode '{softcapMode}' is neither before_correction nor after_correction.");
+            if (softcapMode == "after_correction")
+            {
+                // The cap goes over unary + transition (Inkling-2-Mini's DFlash2): cap * tanh(score / cap) is strictly
+                // increasing, so the walk's greedy choice, and the softmax ranking it takes its confidence from, are those of
+                // the uncapped score; Magnitude passes the uncapped logits to the walk for the same reason. (before_correction,
+                // the default, caps the unary term alone, as the selector always did.)
+                cfg.FinalLogitSoftcap = 0f;
             }
 
             // YaRN (llama.cpp's LLM_KV_ROPE_SCALING_*; the extrapolation mix defaults to 1 for a YaRN file, as

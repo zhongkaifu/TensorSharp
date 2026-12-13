@@ -159,11 +159,15 @@ public sealed class DFlashDraftAdmissionTests : IDisposable
     }
 
     [Fact]
-    public void TheSelectorsSoftcapIsBeforeTheCorrection()
+    public void TheSelectorsSoftcapModesAreRead()
     {
         Assert.True(Parse(Draft("before", dflash2: true, edit: (kv, _) => kv.Add(new Str { Key = "dflash.selector_softcap_mode", V = "before_correction" }))).HasSelector);
-        string after = Draft("after", dflash2: true, edit: (kv, _) => kv.Add(new Str { Key = "dflash.selector_softcap_mode", V = "after_correction" }));
-        Assert.Contains("after_correction", Assert.Throws<NotSupportedException>(() => Parse(after)).Message);
+        Assert.Equal(30f, Parse(Draft("plain-cap", dflash2: true)).FinalLogitSoftcap);
+        // A cap over the corrected score leaves the greedy walk's choices and its softmax ranking as the uncapped score's.
+        var after = Parse(Draft("after", dflash2: true, edit: (kv, _) => kv.Add(new Str { Key = "dflash.selector_softcap_mode", V = "after_correction" })));
+        Assert.Equal(0f, after.FinalLogitSoftcap);
+        string other = Draft("other", dflash2: true, edit: (kv, _) => kv.Add(new Str { Key = "dflash.selector_softcap_mode", V = "during" }));
+        Assert.Contains("during", Assert.Throws<NotSupportedException>(() => Parse(other)).Message);
         // A DFlash2 drafter whose layers differ in causality is not one TensorSharp's graphs run.
         string mixed = Draft("mixed-dflash2", dflash2: true, layout: new() { Causal = new[] { true, true, false } });
         Assert.Contains("differ in block causality", Assert.Throws<NotSupportedException>(() => Parse(mixed)).Message);
@@ -184,6 +188,37 @@ public sealed class DFlashDraftAdmissionTests : IDisposable
         // The DSpark layout's Markov head, sinks and sidecar scale are read.
         Assert.Null(Unread(Draft("dspark", layers: 2, dspark: true)));
         Assert.Null(Unread(Draft("dflash2", layers: 2, dflash2: true)));
+    }
+
+    /// <summary>Qwen4-35B-A3B's causal DFlash2 companion in its two numberings: llama.cpp's export (foobarbif's, the taps the
+    /// streams entering [20, 24, 28, 32, 36]) runs as recorded, magnitudedev's export of the same checkpoint ([19, 23, 27,
+    /// 31, 35], read by Magnitude's qwen4exp family as the streams leaving those layers) moves up one; any other drafter, or
+    /// another target, is not the companion.</summary>
+    [Fact]
+    public void Qwen4CompanionIsAdmittedInBothNumberings()
+    {
+        string Companion(string name, int[] targets, bool repo) => Draft(name, layers: 2, dflash2: true, edit: (kv, _) =>
+        {
+            Replace(kv, new U32 { Key = "dflash.selector_rank", V = 256 });
+            Replace(kv, new U32 { Key = "dflash.selector_top_k", V = 16 });
+            Replace(kv, new I32Arr { Key = "dflash.target_layers", V = targets });
+            if (repo) kv.Add(new Str { Key = "general.base_model.0.repo_url", V = "https://huggingface.co/Qwen/Qwen4-35B-A3B" });
+        });
+        int Offset(string path, int hidden = 2048, int layers = 40)
+        {
+            using var gguf = new GgufFile(path);
+            return Qwen4ExpRuntimeModel.CausalDFlash2CompanionOffset(hidden, layers, gguf);
+        }
+        string llama = Companion("llama", new[] { 20, 24, 28, 32, 36 }, repo: true);
+        string magnitude = Companion("magnitude", new[] { 19, 23, 27, 31, 35 }, repo: false);
+        Assert.Equal(0, Offset(llama));
+        Assert.Equal(1, Offset(magnitude));
+        Assert.Equal(-1, Offset(magnitude, hidden: 4096));
+        Assert.Equal(-1, Offset(Companion("unpinned", new[] { 20, 24, 28, 32, 36 }, repo: false)));
+        Assert.Equal(-1, Offset(Companion("other", new[] { 2, 5, 7 }, repo: true)));
+        var cfg = Parse(magnitude);
+        cfg.UseTargetLayers(Array.ConvertAll(cfg.TargetLayerIds, id => id + 1));
+        Assert.Equal(new[] { 20, 24, 28, 32, 36 }, cfg.TargetLayerIds);
     }
 
     /// <summary>Through a target's load: a header the drafter cannot run is a refusal (ModelLoadRefusal: exit 2, one line),

@@ -850,12 +850,23 @@ namespace TensorSharp.Models
             return result;
         }
 
+        /// <summary>The target head's raw logits of <paramref name="n"/> rows <paramref name="rows"/>: [vocab, n], the first
+        /// Config.VocabSize rows of a head padded past the vocabulary (Inkling 2's 201024 rows over 200058 tokens) made contiguous,
+        /// so no padding row is ever a candidate; a head of the vocabulary's rows is the product alone (the program as it was).
+        /// <paramref name="columns"/> &gt;= 0 names the product's columns (MatMul's third operand).</summary>
+        private int EmitDFlashHeadLogits(GraphStep step, int rows, int n, int columns)
+        {
+            int logits = columns >= 0 ? step.MatMul(DFlashTargetOutputWeightName, rows, columns) : step.MatMul(DFlashTargetOutputWeightName, rows);
+            long padded = DFlashTargetHeadRows();
+            return padded > Config.VocabSize ? step.Cont(step.View2(logits, Config.VocabSize, n, padded * sizeof(float), 0)) : logits;
+        }
+
         /// <summary>Plain DFlash: each row's top-1 of the target head's softmax and its probability (the head's raw logits:
         /// no logit scale, no softcap). Outputs: the ids as F32 [gamma], the confidences [gamma].</summary>
         private int[] EmitDFlashTop1(GraphStep step, int rows, int gamma, List<int> trace = null)
         {
             int vocab = Config.VocabSize;
-            int logits = step.MatMul(DFlashTargetOutputWeightName, rows);
+            int logits = EmitDFlashHeadLogits(step, rows, gamma, -1);
             trace?.Add(step.Output(logits, (long)vocab * gamma));
             int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { logits }, default, stackalloc[] { 1f, 0f });
             int best = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, stackalloc[] { probs }, stackalloc long[] { 1 }));        // I32 [1, gamma]
@@ -875,7 +886,7 @@ namespace TensorSharp.Models
             int vocab = Config.VocabSize;
             string prefix = DFlashConfig.WeightPrefix;
             const long f = sizeof(float);
-            int logits = step.MatMul(DFlashTargetOutputWeightName, rows, drafts);                                          // [vocab, drafts]
+            int logits = EmitDFlashHeadLogits(step, rows, drafts, drafts);                                                 // [vocab, drafts]
             trace?.Add(step.Output(logits, (long)vocab * drafts));
             var anchor = new[] { _graphDraftAnchor };
             int prev = step.InputI32(anchor, 1);
@@ -931,7 +942,7 @@ namespace TensorSharp.Models
             string prefix = DFlashConfig.WeightPrefix;
             const long f = sizeof(float);
             if (lanes > 1) return EmitDFlashSelectorLanes(step, rows, gamma, lanes, anchors);
-            int logits = step.MatMul(DFlashTargetOutputWeightName, rows);                                                  // [vocab, gamma]
+            int logits = EmitDFlashHeadLogits(step, rows, gamma, -1);                                                      // [vocab, gamma]
             trace?.Add(step.Output(logits, (long)vocab * gamma));
             int cand = EmitDFlashSelectorCandidates(step, logits, vocab, gamma, k);                                         // I32 [k, gamma]
             int unary = EmitDFlashUnaryTransform(step,
@@ -1011,7 +1022,7 @@ namespace TensorSharp.Models
             int vocab = Config.VocabSize, k = cfg.SelectorTopK, rank = cfg.SelectorRank, n = gamma * lanes;
             string prefix = DFlashConfig.WeightPrefix;
             const long f = sizeof(float);
-            int logits = step.MatMul(DFlashTargetOutputWeightName, rows);                                                  // [vocab, n]
+            int logits = EmitDFlashHeadLogits(step, rows, n, -1);                                                          // [vocab, n]
             int cand = EmitDFlashSelectorCandidates(step, logits, vocab, n, k);                                             // I32 [k, n]
             int unary = EmitDFlashUnaryTransform(step,
                 step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(logits, 1, vocab, n), cand), k, n));

@@ -372,8 +372,10 @@ internal static class Qwen4ExpSyntheticModelBuilder
     public static string WriteDFlash(string path, int blockSize = 4, int hidden = Hidden, int layers = 1, int slidingWindow = 4096,
         bool dflash2 = false, GgmlType codebookType = GgmlType.F32, bool kQuantProjections = false, int convTaps = 2,
         bool dspark = false, float yarnFactor = 0f, int yarnOriginalContext = 0, int[] targetLayers = null, bool ownEmbedding = false,
-        bool causal = false, DFlashLayout perLayer = null, System.Action<List<Kv>, List<Tensor>> edit = null)
+        bool causal = false, DFlashLayout perLayer = null, System.Action<List<Kv>, List<Tensor>> edit = null, int vocab = Vocab)
     {
+        // The target's head rows: the selector's codebooks and the Markov head span them, the mask token sits below its vocabulary.
+        int Vocab = vocab;
         const int heads = 4, kvHeads = 2, headDim = 64, ffn = 512;
         const int convGroup = 16, selectorRank = 32, selectorTopK = 8, markovRank = 32;
         int Hidden = hidden;
@@ -393,7 +395,7 @@ internal static class Qwen4ExpSyntheticModelBuilder
             new U32 { Key = "dflash.block_size", V = (uint)blockSize },
             new I32Arr { Key = "dflash.target_layers", V = taps },
             new U32 { Key = "dflash.attention.sliding_window", V = (uint)slidingWindow },
-            new U32 { Key = "tokenizer.ggml.mask_token_id", V = Vocab - 3 },
+            new U32 { Key = "tokenizer.ggml.mask_token_id", V = (uint)Vocab - 3 },
         };
         // A full-attention drafter carries no window key (the default layout's keys keep their order: fixtures pin its bytes).
         if (slidingWindow <= 0)

@@ -2935,7 +2935,7 @@ namespace TensorSharp.Models
             for (int t = 0; t < targets.Length; t++)
             {
                 if (taps[t] >= 0 || (layer < Config.NumLayers ? targets[t] != layer : targets[t] < Config.NumLayers)) continue;
-                if (row < 0) row = mixerInput ? h : EmitCaptureRow(step, h);
+                if (row < 0) row = mixerInput ? h : EmitCaptureRow(step, h, layer);
                 taps[t] = row;
                 tapped = true;
             }
