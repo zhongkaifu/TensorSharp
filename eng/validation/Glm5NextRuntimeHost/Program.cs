@@ -1,18 +1,28 @@
 // Copyright (c) Zhongkai Fu. All rights reserved.
 // Licensed under the BSD-3-Clause license in the repository root.
 //
-// Runs TensorSharp.Server.Host (or, with "cli" first, TensorSharp.Cli) unchanged, except that a GLM-5.3 Flash (glm5next) GGUF
-// loads as the unified-runtime family (Glm5NextRuntimeModel) instead of the legacy GlmDsaModel: the serving gates of the migration
-// (docs/design/glm53flash-unified.md stage S4, and S3's real-weight runs) go through the real surfaces before the descriptor
-// switches (stage S10, which deletes this tool and the seam). See README.md.
+// Runs TensorSharp.Server.Host (or, with "cli" first, TensorSharp.Cli; with "tool PATH.dll" first, an eng/ tool built from the same
+// tree, such as eng/TeacherForcedNll) unchanged, except that a GLM-5.3 Flash (glm5next) GGUF loads as the unified-runtime family
+// (Glm5NextRuntimeModel) instead of the legacy GlmDsaModel: the serving and quality gates of the migration
+// (docs/design/glm53flash-unified.md stage S4, and S3's real-weight runs) go through the real surfaces and tools before the
+// descriptor switches (stage S10, which deletes this tool and the seam). See README.md.
 using System.Reflection;
 using TensorSharp.Models;
 
 string surface = "server";
+string? toolPath = null;
 if (args.Length > 0 && args[0] is "server" or "cli")
 {
     surface = args[0];
     args = args[1..];
+}
+else if (args.Length > 1 && args[0] == "tool")
+{
+    // A tool whose loads go through ModelBase (TeacherForcedNll, the probes): loaded into this process beside the hosts' assemblies,
+    // so its TensorSharp.Models is the one whose seam is set below (build it from the same tree).
+    surface = "tool";
+    toolPath = Path.GetFullPath(args[1]);
+    args = args[2..];
 }
 
 // Before anything loads a model: the descriptor's factory reads it at every load.
@@ -20,7 +30,9 @@ GlmDsaArchitecture.FlashDescriptorBuildsTheRuntimeFamily = true;
 Console.Error.WriteLine($"[Glm5NextRuntimeHost] {surface}: a GLM-5.3 Flash (glm5next) GGUF loads as the unified-runtime family " +
     "(Glm5NextRuntimeModel), not the legacy GlmDsaModel; glm-dsa GGUFs load as before.");
 
-Assembly host = Assembly.Load(surface == "cli" ? "TensorSharp.Cli" : "TensorSharp.Server.Host");
+Assembly host = toolPath != null
+    ? Assembly.LoadFrom(toolPath)
+    : Assembly.Load(surface == "cli" ? "TensorSharp.Cli" : "TensorSharp.Server.Host");
 MethodInfo entry = host.EntryPoint ?? throw new InvalidOperationException($"{host.GetName().Name} has no entry point.");
 object?[]? parameters = entry.GetParameters().Length == 0 ? null : new object?[] { args };
 object? result = entry.Invoke(null, BindingFlags.DoNotWrapExceptions, binder: null, parameters, culture: null);

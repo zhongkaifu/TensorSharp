@@ -144,7 +144,7 @@ class Server:
         self.args, self.session = args, session
         self.base = f"http://127.0.0.1:{args.port}"
         self.log_path = os.path.join(out_dir, f"server-{session}.log")
-        dll = os.path.join(args.tree, "TensorSharp.Server.Host", "bin", "TensorSharp.Server.Host.dll")
+        dll = os.path.join(args.tree, "TensorSharp.Server.Host", "bin", args.server_dll)
         if not os.path.exists(dll):
             sys.exit(f"no server build at {dll}")
         scratch = os.path.join(out_dir, f"scratch-{session}")
@@ -436,16 +436,32 @@ def run_multiturn(server, corpus):
     return convs
 
 
+def spec_stats(server, log_before):
+    time.sleep(1.0)
+    stats = SPEC_RE.findall(server.log_text()[log_before:])
+    return [dict(zip(("request", "drafted", "accepted", "verify_steps", "plain_steps", "rollbacks"),
+                     (s[0],) + tuple(int(x) for x in s[1:]))) for s in stats]
+
+
 def run_spec(server, corpus, rec, results):
+    """The speculative sessions ("spec": --spec-type ngram; "nextn": --spec-type draft-head, the checkpoint's NextN head, which
+    the runtime family loads only then, D25): the n-gram prompts (they quote their input), then the free-text greedy prompts
+    (the plain session's; lossless and speed against its streams)."""
     rec.sample("loaded")
     results["warmup"] = chat(server, [{"role": "user", "content": "Say hello."}], 32)
     log_before = len(server.log_text())
     results["ngram"] = run_ngram(server, corpus)
-    time.sleep(1.0)
-    stats = SPEC_RE.findall(server.log_text()[log_before:])
-    results["ngram_stats_lines"] = [dict(zip(("request", "drafted", "accepted", "verify_steps", "plain_steps", "rollbacks"),
-                                             (s[0],) + tuple(int(x) for x in s[1:]))) for s in stats]
+    results["ngram_stats_lines"] = spec_stats(server, log_before)
     rec.sample("ngram")
+    log_before = len(server.log_text())
+    greedy = []
+    for i, p in enumerate(GREEDY_PROMPTS):
+        r = chat(server, [{"role": "user", "content": p}], GREEDY_TOKENS)
+        r["name"], r["prompt"] = f"greedy-{i}", p
+        greedy.append(r)
+    results["greedy"] = greedy
+    results["greedy_stats_lines"] = spec_stats(server, log_before)
+    rec.sample("greedy")
 
 
 def run_vision(server, corpus, rec, results):
@@ -488,7 +504,7 @@ def session(args, name, extra, corpus, out_dir, evict_first):
     try:
         res["ready_s"] = srv.wait_ready()
         res["model_name"] = srv.model_name
-        {"plain": run_plain, "spec": run_spec, "reuse": run_reuse, "vision": run_vision}[name](srv, corpus, rec, res)
+        {"plain": run_plain, "spec": run_spec, "nextn": run_spec, "reuse": run_reuse, "vision": run_vision}[name](srv, corpus, rec, res)
     except Exception as ex:  # recorded, never a pass
         res["error"] = f"{type(ex).__name__}: {ex}"
     finally:
@@ -519,6 +535,9 @@ def main():
     ap.add_argument("--sessions", default="plain,spec,reuse")
     ap.add_argument("--max-context", type=int, default=20480, help="MAX_CONTEXT for every session; 0 leaves it unset")
     ap.add_argument("--dotnet", default="dotnet")
+    ap.add_argument("--server-dll", default="TensorSharp.Server.Host.dll",
+                    help="the host in TREE/TensorSharp.Server.Host/bin: the shipped server (the legacy arm), or "
+                         "Glm5NextRuntimeHost.dll (the runtime family through the descriptor seam, until stage S10)")
     ap.add_argument("--quick", action="store_true", help="a smoke run of every phase at a fraction of its size")
     ap.add_argument("--mmproj", default="", help="the vision companion GGUF (the vision session)")
     ap.add_argument("--media", default="", help="a labeled image manifest (the vision session)")
@@ -530,7 +549,7 @@ def main():
     out_dir = os.path.join(args.out, f"{args.label}.{args.placement}.r{args.round}")
     os.makedirs(out_dir, exist_ok=True)
     corpus = Corpus(args.corpus)
-    run = {"label": args.label, "tree": os.path.abspath(args.tree), "placement": args.placement, "round": args.round,
+    run = {"label": args.label, "tree": os.path.abspath(args.tree), "server_dll": args.server_dll, "placement": args.placement, "round": args.round,
            "model": args.model, "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "sessions": {}}
     try:
         with open(os.path.join(args.tree, ".s0-commit")) as f:
@@ -539,7 +558,8 @@ def main():
         pass
     for name in args.sessions.split(","):
         extra = {"plain": ["--no-prefix-cache"], "spec": ["--no-prefix-cache", "--spec", "--spec-type", "ngram"], "reuse": [],
-                 "vision": ["--no-prefix-cache"]}[name]
+                 "vision": ["--no-prefix-cache"],
+                 "nextn": ["--no-prefix-cache", "--spec", "--spec-type", "draft-head"]}[name]
         run["sessions"][name] = session(args, name, extra, corpus, out_dir, evict_first=args.evict and name == "plain")
         with open(os.path.join(out_dir, "result.json"), "w") as f:
             json.dump(run, f, indent=1)

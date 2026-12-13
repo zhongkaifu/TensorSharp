@@ -5,9 +5,11 @@
 # the legacy tree and the runtime tree as two arms. Before every arm it records the load average and the GPU's other
 # processes (a decode number taken beside another GPU job is not a measurement).
 #
-# Usage: MODEL=shard1.gguf CORPUS=text.txt [LOCK=gpu.lock] [PORT=5180] [DOTNET=dotnet] \
-#        eng/validation/glm53flash-serving-abba.sh OUT ROUNDS "base=/path/tree [cand=/path/tree]" placement...
-# Placements: ggml_cuda-ls4 ggml_cuda-tp4 cuda-ls4 (glm53flash-serving-bench.py PLACEMENTS).
+# Usage: MODEL=shard1.gguf CORPUS=text.txt [LOCK=gpu.lock] [PORT=5180] [DOTNET=dotnet] [SESSIONS=plain,spec,reuse] \
+#        eng/validation/glm53flash-serving-abba.sh OUT ROUNDS "base=/path/tree [cand=/path/tree@Host.dll^sessions]" placement...
+# Placements: ggml_cuda-ls4 ggml_cuda-tp4 cuda-ls4 (glm53flash-serving-bench.py PLACEMENTS). An arm is LABEL=TREE, optionally
+# @DLL (the host in TREE/TensorSharp.Server.Host/bin; Glm5NextRuntimeHost.dll serves the runtime family through the descriptor
+# seam until stage S10) and ^SESSIONS (that arm's sessions, e.g. plain,spec,reuse,nextn; default $SESSIONS or the bench's).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="$1"; ROUNDS="$2"; read -r -a ARMS <<< "$3"; shift 3; PLACEMENTS=("$@")
@@ -15,13 +17,19 @@ OUT="$1"; ROUNDS="$2"; read -r -a ARMS <<< "$3"; shift 3; PLACEMENTS=("$@")
 PORT="${PORT:-5180}"; DOTNET="${DOTNET:-dotnet}"
 mkdir -p "${OUT}"
 
-run_arm() { # label tree placement round
+run_arm() { # label tree[@dll][^sessions] placement round
     {
         echo "== $(date -u +%FT%TZ) $1 $3 r$4 load: $(cut -d' ' -f1-3 /proc/loadavg)"
         nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null | sed 's/^/   gpu app: /'
     } >> "${OUT}/quiet.log"
-    local cmd=(python3 "${HERE}/glm53flash-serving-bench.py" --tree "$2" --model "${MODEL}" --corpus "${CORPUS}"
+    local spec="$2" sessions="${SESSIONS:-}" dll=""
+    if [[ "$spec" == *^* ]]; then sessions="${spec#*^}"; spec="${spec%%^*}"; fi
+    if [[ "$spec" == *@* ]]; then dll="${spec#*@}"; spec="${spec%%@*}"; fi
+    local cmd=(python3 "${HERE}/glm53flash-serving-bench.py" --tree "$spec" --model "${MODEL}" --corpus "${CORPUS}"
                --placement "$3" --out "${OUT}" --label "$1" --round "$4" --evict --port "${PORT}" --dotnet "${DOTNET}")
+    [[ -n "$dll" ]] && cmd+=(--server-dll "$dll")
+    [[ -n "$sessions" ]] && cmd+=(--sessions "$sessions")
+    [[ -n "${BENCH_ARGS:-}" ]] && read -r -a extra <<< "${BENCH_ARGS}" && cmd+=("${extra[@]}")
     if [[ -n "${LOCK:-}" ]]; then flock "${LOCK}" "${cmd[@]}"; else "${cmd[@]}"; fi
 }
 

@@ -22,6 +22,10 @@ MAX_CONTEXT=16384 dotnet $H --model $M --backend ggml_cuda --layer-split 4 --por
 
 # The CLI (every TensorSharp.Cli option):
 dotnet $H cli --model $M --backend ggml_cuda --layer-split 4 --no-skills --input prompt.txt
+
+# An eng/ tool that loads through ModelBase (built from the same tree), e.g. the teacher-forced NLL of stage S3:
+dotnet build eng/TeacherForcedNll -c Release -o out/tfnll
+TENSORSHARP_LAYER_SPLIT_DEGREE=4 dotnet $H tool out/tfnll/TeacherForcedNll.dll $M ggml_cuda runs/rt corpus.txt --ctx 4608 --chunks 20
 ```
 
 The first stderr line says which family loads. The legacy arm of an A/B is the shipped host itself

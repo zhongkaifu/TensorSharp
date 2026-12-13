@@ -78,6 +78,34 @@ def round_metrics(run):
     m["ngram_stats_lines"] = len(st)
     m["ngram_lossless"] = (len(np_) == len(ns) and len(ns) > 0
                            and all(a["thinking"] == b["thinking"] and a["content"] == b["content"] for a, b in zip(np_, ns)))
+    # The speculative sessions' free-text greedy prompts (spec: n-gram; nextn: the NextN head, the runtime family only) against
+    # the plain session's streams of the same prompts: decode tok/s, acceptance, lossless.
+    nextn = run["sessions"].get("nextn", {})
+    for key, sess in (("ngram", spec), ("nextn", nextn)):
+        if not sess:
+            continue
+        if sess.get("error"):
+            m["errors"].append(sess["error"])
+        sg = sess.get("greedy", [])
+        if sg:
+            m[f"{key}_greedy_tps"] = med(r["decode_tps"] for r in sg)
+            st = sess.get("greedy_stats_lines", [])
+            d_, a_ = sum(x["drafted"] for x in st), sum(x["accepted"] for x in st)
+            m[f"{key}_greedy_acceptance"] = a_ / d_ if d_ else None
+            m[f"{key}_greedy_lossless"] = (len(sg) == len(g) and all(a["thinking"] == b["thinking"] and a["content"] == b["content"]
+                                                                       for a, b in zip(g, sg)))
+            m[f"{key}_greedy_first_diff"] = [next((j for j in range(min(len(x), len(y))) if x[j] != y[j]), None if len(x) == len(y) else min(len(x), len(y)))
+                                             for x, y in ((a["thinking"] + "\u241f" + a["content"], b["thinking"] + "\u241f" + b["content"]) for a, b in zip(g, sg))]
+        if key == "nextn":
+            nn = sess.get("ngram", [])
+            m["nextn_ngramprompts_tps"] = med(r["decode_tps"] for r in nn)
+            st = sess.get("ngram_stats_lines", [])
+            d_, a_ = sum(x["drafted"] for x in st), sum(x["accepted"] for x in st)
+            m["nextn_ngramprompts_acceptance"] = a_ / d_ if d_ else None
+            m["nextn_ngramprompts_lossless"] = (len(np_) == len(nn) and len(nn) > 0
+                                                and all(a["thinking"] == b["thinking"] and a["content"] == b["content"] for a, b in zip(np_, nn)))
+            m["load_nextn_loader_s"] = loader_seconds(sess.get("loader_lines", []))
+            m["load_nextn_ready_s"] = sess.get("ready_s")
     for key, sess in (("plain", plain), ("reuse", reuse)):
         for conv in sess.get("multiturn" if key == "reuse" else "multiturn_plain", []):
             for t in conv["turns"]:
@@ -86,7 +114,7 @@ def round_metrics(run):
                 m[tag + "_hit_tokens"] = t["cache_hit_tokens"]
                 m[tag + "_ttft_s"] = t["ttft_s"]
                 m[tag + "_done"] = t["done_reason"]
-    for key, sess in (("plain", plain), ("spec", spec), ("reuse", reuse)):
+    for key, sess in (("plain", plain), ("spec", spec), ("reuse", reuse), ("nextn", nextn)):
         peaks = defaultdict(int)
         for s in sess.get("memory_samples", []):
             for gpu, mib in s.get("gpu_mib", {}).items():
@@ -141,12 +169,18 @@ def main():
         arm = {"rounds": [r for r, _ in rounds], "errors": [e for m in ms for e in m["errors"]]}
         for k in keys:
             arm[k] = spread(m.get(k) for m in ms)
-        for key in ("plain", "spec", "reuse"):
+        for key in ("plain", "spec", "reuse", "nextn"):
             gpus = sorted({g for m in ms for g in m[f"vram_peak_mib_{key}"]})
             arm[f"vram_peak_mib_{key}"] = {g: spread(m[f"vram_peak_mib_{key}"].get(g) for m in ms) for g in gpus}
         texts = [m["greedy_texts"] for m in ms]
         arm["greedy_identical_across_rounds"] = all(t == texts[0] for t in texts)
         arm["ngram_lossless_every_round"] = all(m["ngram_lossless"] for m in ms)
+        for k in ("ngram_greedy_lossless", "nextn_greedy_lossless", "nextn_ngramprompts_lossless"):
+            if any(k in m for m in ms):
+                arm[k + "_every_round"] = all(m.get(k) for m in ms)
+        for k in ("ngram_greedy_first_diff", "nextn_greedy_first_diff"):
+            if any(k in m for m in ms):
+                arm[k] = [m.get(k) for m in ms]
         arm["greedy_eval_tokens"] = [m["greedy_eval_tokens"] for m in ms]
         arm["vision_answers"] = [m.get("vision_answers") for m in ms if m.get("vision_answers")]
         arm["placement_lines"] = ms[0]["placement_lines"]
@@ -183,6 +217,10 @@ def main():
     rows += [("C=4 aggregate (tok/s)", "conc4_aggregate_tps", 1, 2), ("C=4 aggregate decode (tok/s)", "conc4_aggregate_decode_tps", 1, 2),
              ("n-gram prompts, plain (tok/s)", "ngram_plain_tps", 1, 2), ("n-gram prompts, spec (tok/s)", "ngram_spec_tps", 1, 2),
              ("n-gram acceptance", "ngram_acceptance", 100, 1),
+             ("free-text greedy, n-gram (tok/s)", "ngram_greedy_tps", 1, 2), ("free-text n-gram acceptance", "ngram_greedy_acceptance", 100, 1),
+             ("free-text greedy, NextN (tok/s)", "nextn_greedy_tps", 1, 2), ("free-text NextN acceptance", "nextn_greedy_acceptance", 100, 1),
+             ("n-gram prompts, NextN (tok/s)", "nextn_ngramprompts_tps", 1, 2), ("n-gram prompts, NextN acceptance", "nextn_ngramprompts_acceptance", 100, 1),
+             ("load with NextN, ready (s)", "load_nextn_ready_s", 1, 1),
              ("images answered correctly", "vision_correct", 1, 0), ("image TTFT (ms)", "vision_ttft_s", 1000, 0),
              ("host RSS peak, plain (GiB)", "rss_peak_kib_plain", 1 / 1048576, 1), ("host RSS peak, spec (GiB)", "rss_peak_kib_spec", 1 / 1048576, 1),
              ("host RSS peak, reuse (GiB)", "rss_peak_kib_reuse", 1 / 1048576, 1)]
@@ -190,12 +228,16 @@ def main():
     lines.append("|---|" + "---|" * len(keys))
     for title, k, scale, digits in rows:
         lines.append(f"| {title} | " + " | ".join(fmt(summary[a_].get(k), scale, digits) for a_ in keys) + " |")
-    for key in ("plain", "spec", "reuse"):
+    for key in ("plain", "spec", "reuse", "nextn"):
         lines.append(f"| VRAM peak per GPU, {key} (MiB) | " + " | ".join(
             ", ".join(f"{g}: {summary[a_][f'vram_peak_mib_{key}'][g]['max']}" for g in sorted(summary[a_][f"vram_peak_mib_{key}"])) or "not measured"
             for a_ in keys) + " |")
     lines.append("| greedy identical across rounds | " + " | ".join(str(summary[a_]["greedy_identical_across_rounds"]) for a_ in keys) + " |")
     lines.append("| n-gram lossless every round | " + " | ".join(str(summary[a_]["ngram_lossless_every_round"]) for a_ in keys) + " |")
+    for k, title in (("ngram_greedy_lossless_every_round", "free-text n-gram lossless every round"),
+                     ("nextn_greedy_lossless_every_round", "free-text NextN lossless every round"),
+                     ("nextn_ngramprompts_lossless_every_round", "n-gram prompts NextN lossless every round")):
+        lines.append(f"| {title} | " + " | ".join(str(summary[a_].get(k, "not measured")) for a_ in keys) + " |")
     md = "\n".join(lines) + "\n\nCells: median over rounds of each round's median (min-max over rounds, (max-min)/median).\n"
     mt = ["", "Multi-turn (round medians): prompt tokens / served from cache / TTFT ms", ""]
     for a_ in keys:
