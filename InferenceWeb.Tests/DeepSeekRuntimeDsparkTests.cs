@@ -934,8 +934,8 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// and the cold ones are computed each expert once, on the host, streamed to the device, or split between them by measured
     /// cost (ggml_ops_moe.cpp, prompt_cold_routes_impl; Magnitude's device/host miss split), under V4.1's binding clamp. Before,
     /// such a span left the tier unused (the host computed every route of the layer). Each mode answers as the device's own
-    /// experts do: the device mode with the device's products (summed per route), the host and split modes within the host
-    /// arithmetic's near-tie bound (ClampedTiers').
+    /// experts do: the device mode's prompt row with the device's products (summed per route, 1e-2), the host and split modes'
+    /// within the host arithmetic's near-tie bound (ClampedTiers'), as are the decode rows after the prompt in every mode.
     /// </summary>
     [GgmlFact(BackendType.GgmlCuda)]
     public void PromptWidthTierSplitAnswersAsTheDeviceOnGgmlCuda()
@@ -968,24 +968,30 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         }
         List<float[]> device = Rows(null, BindingClamp), unclamped = Rows(null, null);
         var failures = new List<string>();
-        foreach (var (mode, label, bound) in new[] { (3, "device", 1e-2), (2, "host", 0.1), (1, "split", 0.1) })
+        // The prompt's row (its last row's logits) is where the modes differ: the device mode runs every route on the device's
+        // products (the device's arithmetic but for the order of a row's route sums), the host and split modes some on the host's.
+        // The decode rows after it take the tier's decode path in every mode (half the experts in slots, the rest on the host's
+        // decode kernel), so they carry the host arithmetic's near-tie bound (ClampedTiers').
+        foreach (var (mode, label, promptBound) in new[] { (3, "device", 1e-2), (2, "host", 0.1), (1, "split", 0.1) })
         {
             long[] before = GgmlBasicOps.MoePromptColdCounters();
             List<float[]> rows = Rows(mode, BindingClamp);
             long[] after = GgmlBasicOps.MoePromptColdCounters();
             long spans = after[0] - before[0], hostRoutes = after[1] - before[1], deviceRoutes = after[2] - before[2];
-            double worst = 0, clampEffect = double.MaxValue;
+            double promptRow = RelL2(rows[0], device[0]), decodeRows = 0, clampEffect = double.MaxValue;
             for (int i = 0; i < rows.Count; i++)
             {
-                worst = Math.Max(worst, RelL2(rows[i], device[i]));
+                if (i > 0) decodeRows = Math.Max(decodeRows, RelL2(rows[i], device[i]));
                 clampEffect = Math.Min(clampEffect, RelL2(unclamped[i], device[i]));
             }
             output.WriteLine($"v41 on ggml_cuda, prompt cold routes {label}: {spans} spans, {hostRoutes} host routes, {deviceRoutes} device " +
-                $"routes; rows {worst:E3} from the device's experts (bound {bound:E1}); the clamp moves a row by {clampEffect:E3}");
+                $"routes; the prompt's row {promptRow:E3} from the device's experts (bound {promptBound:E1}), the decode rows {decodeRows:E3} " +
+                $"(bound 1.0E-001); the clamp moves a row by {clampEffect:E3}");
             if (spans <= 0) failures.Add($"{label}: the prompt's spans did not take the split");
             if (mode == 3 && (hostRoutes != 0 || deviceRoutes <= 0)) failures.Add($"device: {hostRoutes} host routes, {deviceRoutes} device routes");
             if (mode == 2 && (deviceRoutes != 0 || hostRoutes <= 0)) failures.Add($"host: {hostRoutes} host routes, {deviceRoutes} device routes");
-            if (!(worst <= bound)) failures.Add($"{label}: {worst:E3} from the device's experts (bound {bound:E1})");
+            if (!(promptRow <= promptBound)) failures.Add($"{label}: the prompt's row is {promptRow:E3} from the device's experts (bound {promptBound:E1})");
+            if (!(decodeRows <= 0.1)) failures.Add($"{label}: a decode row is {decodeRows:E3} from the device's experts (bound 1.0E-001)");
         }
         Assert.True(failures.Count == 0, "v41 on ggml_cuda: " + string.Join("; ", failures));
     }
