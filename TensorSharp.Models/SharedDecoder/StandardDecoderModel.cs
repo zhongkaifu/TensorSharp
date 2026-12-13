@@ -1156,12 +1156,14 @@ namespace TensorSharp.Models
             => AllCacheTensors(caches?.Take(Config.NumLayers).ToArray()).ToArray();
 
         /// <summary>The decoder layers' value caches in transfer order, a layer whose values are its keys (<see cref="ValueIsKey"/>)
-        /// giving its K tensor: the transfer moves each storage once.</summary>
+        /// giving its K tensor: the transfer moves each storage once. (A slot's entry of such a layer holds a rank array of no
+        /// tensors, <see cref="AllocateCacheEntry"/>, not null: read as the values, it left the value list shorter than the key
+        /// list, and a checkpoint file of a family without rings, GLM-5.3 Flash's, was refused.)</summary>
         private Tensor[] FlatValueCaches(Tensor[][] k, Tensor[][] v)
         {
             if (v == null) return Array.Empty<Tensor>();
             var layers = new Tensor[Math.Min(Config.NumLayers, v.Length)][];
-            for (int l = 0; l < layers.Length; l++) layers[l] = v[l] ?? (ValueIsKeyOf(l) ? k?[l] : null);
+            for (int l = 0; l < layers.Length; l++) layers[l] = ValueIsKeyOf(l) ? k?[l] : v[l];
             return AllCacheTensors(layers).ToArray();
         }
 
