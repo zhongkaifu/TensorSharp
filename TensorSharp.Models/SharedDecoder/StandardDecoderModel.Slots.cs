@@ -1675,13 +1675,19 @@ namespace TensorSharp.Models
             return BoundsReplayGraphsByDeviceRoom && GraphCacheDeviceMemoryForTests == null && PromptStep(chunks, out rows);
         }
 
-        /// <summary>A prompt step of <paramref name="rows"/> ran: where it grew the shared arenas, their bytes over its rows.</summary>
+        /// <summary>A prompt step of <paramref name="rows"/> ran: where it grew the shared arenas, their bytes over its rows. Only
+        /// a step of <see cref="MinMemoryPromptStepRows"/> rows or more teaches: a short one's arena is mostly what any step holds
+        /// (a 248K-vocabulary head's rows, the layers' fixed scratch), and Qwen3.8 Flash Next's 900 MB arena over a short step
+        /// read as 900 MB a row, which cut every later prompt to 256-row rounds (a 32K prompt 27 s against 18).</summary>
         private void LearnPromptRowBytes((long Prompt, long PerOp, long MoeStream, long Kept) before, int rows)
         {
+            if (rows < MinMemoryPromptStepRows) return;
             var after = GgmlBasicOps.SharedArenaBytes();
             long grown = after.Prompt + after.MoeStream;
-            if (rows <= 0 || grown <= before.Prompt + before.MoeStream) return;
-            _promptBytesPerRow = Math.Max(_promptBytesPerRow, grown / rows);
+            if (grown <= before.Prompt + before.MoeStream || grown / rows <= _promptBytesPerRow) return;
+            _promptBytesPerRow = grown / rows;
+            Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"[{Config.Architecture}] a prompt row takes about {_promptBytesPerRow / 1024.0:F0} KiB of compute (a {rows}-row step grew the shared arenas to {grown >> 20} MiB)."));
         }
 
         /// <summary>
