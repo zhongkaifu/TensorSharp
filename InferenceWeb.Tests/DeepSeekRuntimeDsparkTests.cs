@@ -824,9 +824,13 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
             }
         }
         int experts = Dsv41PrefillSplitFixture.Experts;
+        // A window needs slots the host writes in place (unified memory: ggml_metal); a discrete device's tier keeps its
+        // fixed slots only (ggml_ops_moe_hot_tier.cpp), and binds no accelerator part below the layer's routes a row (2).
+        bool unified = backend == BackendType.GgmlMetal;
+        (int Fixed, int Window) every = unified ? (experts / 4, experts) : (experts, 0);
         List<float[]> device = Rows(null, BindingClamp, null), unclamped = Rows(null, null, null);
         long[] before = GgmlBasicOps.MoeOffloadCounters();
-        List<float[]> wide = Rows((experts / 4, experts), BindingClamp, "0");
+        List<float[]> wide = Rows(every, BindingClamp, "0");
         long[] after = GgmlBasicOps.MoeOffloadCounters();
         Assert.True(after[0] - before[0] >= next.Length, $"v41 on {backend}: the tier held {after[0] - before[0]} routes over {next.Length} decode steps");
         List<float[]> fixedOnly = Rows((experts / 2, 0), BindingClamp, "0");
