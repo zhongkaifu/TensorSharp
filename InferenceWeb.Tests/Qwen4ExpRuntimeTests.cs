@@ -151,7 +151,7 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     }
 
     /// <summary>A prompt step whose learned compute per row does not fit the device's room runs in rounds of the rows that do
-    /// (the stand-in device: room for 300 rows of 1 MB, so a 600-row chunk goes in 256-row rounds), answering as the step
+    /// (the stand-in device: 300 MB free past a run's 128 MB floor, 1 MB a row, so a 600-row chunk goes in 256-row rounds), answering as the step
     /// run whole: the prompt-step allowance from the scratch budget Magnitude derives its step rows from.</summary>
     [Fact]
     public void PromptStepsPastTheDevicesRoomRunInRoundsThatFit()
@@ -165,7 +165,7 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
             if (narrow)
             {
                 model.PromptBytesPerRowForTests = 1L << 20;
-                model.GraphCacheDeviceMemoryForTests = () => ((1L << 30) + 300L * (1L << 20), 4L << 30);
+                model.GraphCacheDeviceMemoryForTests = () => ((128L << 20) + 300L * (1L << 20), 4L << 30);
             }
             TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
             unified.EnsureSequenceSlot("p", 1024);

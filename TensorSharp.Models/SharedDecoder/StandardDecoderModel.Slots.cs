@@ -1710,7 +1710,9 @@ namespace TensorSharp.Models
             if (rows < MinMemoryPromptStepRows) return;
             var after = GgmlBasicOps.SharedArenaBytes();
             long grown = after.Prompt + after.MoeStream;
-            if (grown <= before.Prompt + before.MoeStream || grown / rows <= _promptBytesPerRow) return;
+            if (grown <= before.Prompt + before.MoeStream || grown / rows == _promptBytesPerRow) return;
+            // The latest wide step's rate (its window is the next step's nearest): the largest seen, a 32K prompt's last
+            // chunk's, over-sized every shorter step after it and cut them into narrower rounds than they needed.
             _promptBytesPerRow = grown / rows;
             Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
                 $"[{Config.Architecture}] a prompt row takes about {_promptBytesPerRow / 1024.0:F0} KiB of compute (a {rows}-row step grew the shared arenas to {grown >> 20} MiB)."));
@@ -1736,10 +1738,17 @@ namespace TensorSharp.Models
             (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : DeviceMemoryProbe();
             if (memory is not { Total: > 0 } m) return int.MaxValue;
             var arenas = stand ? default : GgmlBasicOps.SharedArenaBytes();
-            long room = m.Free + arenas.Prompt + arenas.MoeStream - SlotHeadroom(m.Total) - GgmlReservedBytes;
+            // The arenas regrow in place (their bytes come back first); past them a step needs only what a run keeps free
+            // (ggml_ops_graph_builder.cpp, kCudaRunFloor). Measured against a new slot's whole room, a 4,096-row step that its
+            // existing 2 GB arena held was cut to 2,048-row rounds once pooled slots filled the rest (a 32K prompt 27 s
+            // against 16).
+            long room = m.Free + arenas.Prompt + arenas.MoeStream - PromptRunFloorBytes - GgmlReservedBytes;
             long fits = Math.Max(0, room / _promptBytesPerRow);
             return rows <= fits ? int.MaxValue : (int)Math.Min(fits, int.MaxValue - 1);
         }
+
+        /// <summary>What a prompt step leaves free past its arena: the 128 MB ggml-cuda's own allocations during a run need.</summary>
+        private const long PromptRunFloorBytes = 128L << 20;
 
         /// <summary>The rows a sequence's piece takes in the rounds a prompt step runs in for the device's room
         /// (<see cref="PromptRowsWithinRoom"/>); 0 where the step runs whole.</summary>
