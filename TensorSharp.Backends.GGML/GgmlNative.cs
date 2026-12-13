@@ -2049,6 +2049,10 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_MoeOffloadCounters(long* output, int capacity);
         [LibraryImport(DllName)]
+        internal static unsafe partial int TSGgml_MoePromptColdCounters(long* output, int capacity);
+        [LibraryImport(DllName)]
+        internal static partial int TSGgml_MoeHotTierSetPromptMode(IntPtr gate, int mode);
+        [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_HostExpertRows(IntPtr gate, IntPtr up, IntPtr down,
             int gateType, int upType, int downType, int numExperts, int hidden, int nFf, int nUsed, int rows,
             float* x, int* ids, float* weights, byte* skip, float* output);

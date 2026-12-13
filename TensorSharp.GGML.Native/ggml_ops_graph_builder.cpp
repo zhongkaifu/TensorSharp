@@ -1043,7 +1043,8 @@ namespace
         // and up products, the limit in tsm_moe's arguments on Metal).
         if (tsg::MoeHotTier* tier = one_projection || expert_biases || activation == 1 ? nullptr
                 : tsg::moe_hot_tier_find(hm.gate_data))
-            if (T <= tsg::host_moe_tier_max_rows(*tier) && tier->num_experts == hm.num_experts && tier->count >= hm.n_used
+            if ((T <= tsg::host_moe_tier_max_rows(*tier) || tsg::host_moe_tier_takes_prompt(*tier, hm))
+                && tier->num_experts == hm.num_experts && tier->count >= hm.n_used
                 && tier->type[0] == hm.gate_type && tier->type[1] == hm.up_type && tier->type[2] == hm.down_type)
                 hot = tsg::host_moe_build_hot_part(ctx, hm, hm.moe_in, *tier, ggml_mul_mat_id,
                     T >= 2 && T <= TSG_PRECISION_DECODE_COLUMNS ? overlap_routes : 0, nullptr, &overlap_wait);

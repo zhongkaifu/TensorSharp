@@ -876,6 +876,67 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// <summary>The binding clamp of the host-expert checks.</summary>
     private const float BindingClamp = 0.5f;
 
+    /// <summary>
+    /// A prompt-width span (from the stream threshold, 128 rows) of tiered layers on a discrete device: the tier keeps its routes
+    /// and the cold ones are computed each expert once, on the host, streamed to the device, or split between them by measured
+    /// cost (ggml_ops_moe.cpp, prompt_cold_routes_impl; Magnitude's device/host miss split), under V4.1's binding clamp. Before,
+    /// such a span left the tier unused (the host computed every route of the layer). Each mode answers as the device's own
+    /// experts do: the device mode with the device's products (summed per route), the host and split modes within the host
+    /// arithmetic's near-tie bound (ClampedTiers').
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PromptWidthTierSplitAnswersAsTheDeviceOnGgmlCuda()
+    {
+        const BackendType backend = BackendType.GgmlCuda;
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u);
+        int[] next = DeepSeekGoldens.Tokens(3, 0x4B7D1u);
+        int experts = Dsv41PrefillSplitFixture.Experts;
+        List<float[]> Rows(int? mode, float? clamp)
+        {
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = clamp;
+            IDisposable scope = mode != null ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+            try
+            {
+                using StandardDecoderModel model = Create("v41", null, backend, _dir);
+                if (mode is int m)
+                {
+                    Assert.True(model.RegisterExpertTiersForTests(experts / 2, 0) > 0, "v41 on ggml_cuda: no layer took a tier");
+                    Assert.True(model.SetExpertTierPromptModeForTests(m) > 0, "v41 on ggml_cuda: no tier took the prompt mode");
+                }
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+                return rows;
+            }
+            finally
+            {
+                scope?.Dispose();
+                DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+            }
+        }
+        List<float[]> device = Rows(null, BindingClamp), unclamped = Rows(null, null);
+        var failures = new List<string>();
+        foreach (var (mode, label, bound) in new[] { (3, "device", 1e-2), (2, "host", 0.1), (1, "split", 0.1) })
+        {
+            long[] before = GgmlBasicOps.MoePromptColdCounters();
+            List<float[]> rows = Rows(mode, BindingClamp);
+            long[] after = GgmlBasicOps.MoePromptColdCounters();
+            long spans = after[0] - before[0], hostRoutes = after[1] - before[1], deviceRoutes = after[2] - before[2];
+            double worst = 0, clampEffect = double.MaxValue;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                worst = Math.Max(worst, RelL2(rows[i], device[i]));
+                clampEffect = Math.Min(clampEffect, RelL2(unclamped[i], device[i]));
+            }
+            output.WriteLine($"v41 on ggml_cuda, prompt cold routes {label}: {spans} spans, {hostRoutes} host routes, {deviceRoutes} device " +
+                $"routes; rows {worst:E3} from the device's experts (bound {bound:E1}); the clamp moves a row by {clampEffect:E3}");
+            if (spans <= 0) failures.Add($"{label}: the prompt's spans did not take the split");
+            if (mode == 3 && (hostRoutes != 0 || deviceRoutes <= 0)) failures.Add($"device: {hostRoutes} host routes, {deviceRoutes} device routes");
+            if (mode == 2 && (deviceRoutes != 0 || hostRoutes <= 0)) failures.Add($"host: {hostRoutes} host routes, {deviceRoutes} device routes");
+            if (!(worst <= bound)) failures.Add($"{label}: {worst:E3} from the device's experts (bound {bound:E1})");
+        }
+        Assert.True(failures.Count == 0, "v41 on ggml_cuda: " + string.Join("; ", failures));
+    }
+
     private void ClampedHostExperts(BackendType backend, string fixture)
     {
         int[] prompt = Prompts[0];
