@@ -72,7 +72,11 @@ namespace TensorSharp.Models
                 _m = m;
                 using var gguf = new GgufFile(path);
                 string a = gguf.GetString("general.architecture");
-                if (a != "inkling2_dspark") throw new InvalidOperationException($"{path} is a '{a}' GGUF, not an Inkling 2 DSpark drafter.");
+                // Anything else is a drafter this family does not host (a refusal, not a crash): a dflash GGUF's DFlash2 block
+                // drafter (Inkling-2-Mini's) needs the shared block drafter's captures on this family's looped runs.
+                if (a != "inkling2_dspark")
+                    throw new NotSupportedException($"'{System.IO.Path.GetFileName(path)}' is a '{a ?? "(no architecture)"}' GGUF; Inkling 2 drafts only " +
+                        "with its DSpark drafter (an inkling2_dspark GGUF, eng/inkling2/dspark_to_gguf.py).");
                 _layers = (int)gguf.GetUint32($"{a}.block_count");
                 _hidden = (int)gguf.GetUint32($"{a}.embedding_length");
                 _heads = (int)gguf.GetUint32($"{a}.attention.head_count");

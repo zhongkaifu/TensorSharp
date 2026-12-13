@@ -668,7 +668,7 @@ namespace TensorSharp.Models
             for (int i = 0; i < b; i++) positions[i] = step.Starts[0] + i;
             step.SetPositions(positions);
             int ringRows = DFlashRingRowsInput(step, b);
-            int mask = DFlashBlockMaskInput(step, b);
+            int[] masks = DFlashBlockMaskInputs(step, b);
             // The convolution's taps reach back up to taps - 1 rows; the rows before the block are zeros.
             int zeros = cfg.HasConv && cfg.ConvKernelSize > 1
                 ? step.ConstantInputF32(new float[(long)hidden * (cfg.ConvKernelSize - 1)], hidden, cfg.ConvKernelSize - 1) : -1;
@@ -692,7 +692,7 @@ namespace TensorSharp.Models
                 EmitDFlashRingWrite(step, il, k, v, b, ringRows, out int ringK, out int ringV);
                 // Attention sinks (the DSpark module's): one logit per head in each query's softmax, the op's fifth operand.
                 int sinks = cfg.HasAttentionSinks ? step.Weight(names[DfAttnSinks]) : -1;
-                int fa = step.FlashAttention(step.Permute(q, 0, 2, 1, 3), ringK, ringV, mask, scale, sinks: sinks);
+                int fa = step.FlashAttention(step.Permute(q, 0, 2, 1, 3), ringK, ringV, masks[il], scale, sinks: sinks);
                 int attn = DFlashProjection(step, names[DfAttnOutput], names[DfAttnOutputBias], step.Reshape(fa, (long)heads * hd, b));
                 if (cfg.HasConv) attn = EmitDFlashConv(step, attn, attnTaps, names[DfAttnConvBase], side: 1, b, zeros);
                 x = step.Op(GraphOp.Add, attn, x);
@@ -726,19 +726,40 @@ namespace TensorSharp.Models
 
         /// <summary>The additive mask [ringRows, b] (F16) of sequence <paramref name="sequence"/>'s block attending its ring,
         /// whose slots hold the positions <paramref name="held"/> returns (the bound ring's when null), refilled when the step
-        /// advances.</summary>
-        private int DFlashBlockMaskInput(GraphStep step, int b, int sequence = 0, Func<int[]> held = null)
+        /// advances: over <paramref name="window"/> positions with the block <paramref name="causal"/> or not (the drafter's
+        /// when null, every layer's alike).</summary>
+        private int DFlashBlockMaskInput(GraphStep step, int b, int sequence = 0, Func<int[]> held = null, int? window = null, bool? causal = null)
         {
             held ??= BuildRingSlotPositions;
+            int swa = window ?? DFlashSettings.SlidingWindow;
+            bool blockCausal = causal ?? DFlashSettings.CausalBlock;
             var mask = new ushort[(long)DFlashRingRows * b];
-            FillDFlashBlockMask(mask, held(), step.Starts[sequence], b);
+            FillDFlashBlockMask(mask, held(), step.Starts[sequence], b, swa, blockCausal);
             int node = step.InputF16(mask, DFlashRingRows, b);
             step.RefillOnAdvance(node, () =>
             {
-                FillDFlashBlockMask(mask, held(), step.Starts[sequence], b);
+                FillDFlashBlockMask(mask, held(), step.Starts[sequence], b, swa, blockCausal);
                 return true;
             });
             return node;
+        }
+
+        /// <summary>Each draft layer's mask (<see cref="DFlashBlockMaskInput"/>): one per distinct window and block causality, in
+        /// layer order, so a drafter whose layers all attend alike has the one mask it always had and Qwen3.5-4B's (causal
+        /// sliding layers 0-4, a bidirectional global layer 5) has two.</summary>
+        private int[] DFlashBlockMaskInputs(GraphStep step, int b, int sequence = 0, Func<int[]> held = null)
+        {
+            DFlashConfig cfg = DFlashSettings;
+            var byLayer = new int[cfg.NumLayers];
+            var made = new Dictionary<(int Window, bool Causal), int>();
+            for (int il = 0; il < cfg.NumLayers; il++)
+            {
+                var kind = (cfg.LayerWindow(il), cfg.IsCausalLayer(il));
+                if (!made.TryGetValue(kind, out int node))
+                    made[kind] = node = DFlashBlockMaskInput(step, b, sequence, held, kind.Item1, kind.Item2);
+                byLayer[il] = node;
+            }
+            return byLayer;
         }
 
         /// <summary>
@@ -749,11 +770,11 @@ namespace TensorSharp.Models
         /// (<see cref="DFlashConfig.CausalBlock"/>, the DSpark module), the block's slots 0 .. s. Built from the ring's
         /// bookkeeping alone, so nothing is read back.
         /// </summary>
-        private void FillDFlashBlockMask(ushort[] mask, int[] held, int p, int b)
+        private void FillDFlashBlockMask(ushort[] mask, int[] held, int p, int b, int swa, bool causal)
         {
             const ushort open = 0, closed = 0xFC00;   // F16 0 and -inf
-            int ringRows = DFlashRingRows, swa = DFlashSettings.SlidingWindow;
-            bool causal = DFlashSettings.CausalBlock, beforeAnchor = DFlashSettings.WindowBeforeAnchor;
+            int ringRows = DFlashRingRows;
+            bool beforeAnchor = DFlashSettings.WindowBeforeAnchor;
             for (int s = 0; s < b; s++)
             {
                 Span<ushort> row = mask.AsSpan(s * ringRows, ringRows);

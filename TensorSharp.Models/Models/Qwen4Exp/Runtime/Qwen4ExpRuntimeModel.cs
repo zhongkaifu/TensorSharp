@@ -363,7 +363,7 @@ namespace TensorSharp.Models
             string path = DFlashDraftFiles.Resolve(draftModelPath);
             if (path == null) return false;
             using var draft = new GgufFile(path);
-            return draft.GetBool("dflash.attention.causal", false) && AllowsCausalDFlash2(draft);
+            return DFlashConfig.DeclaresEveryLayerCausal(draft) && AllowsCausalDFlash2(draft);
         }
 
         /// <summary>Keep the verify window narrow when the rows route different experts: a pair gets three rows

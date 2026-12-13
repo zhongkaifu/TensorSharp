@@ -283,11 +283,32 @@ namespace TensorSharp.Models
                 return;
             }
             using var draft = draftFile;
-            var cfg = DFlashConfig.FromGguf(draft, AllowsCausalDFlash2(draft));
+            string drafterName = System.IO.Path.GetFileName(ggufPath);
+            DFlashConfig cfg;
+            try
+            {
+                cfg = DFlashConfig.FromGguf(draft, AllowsCausalDFlash2(draft));
+            }
+            catch (Exception e) when (e is InvalidOperationException or InvalidCastException or FormatException or OverflowException
+                && e is not ModelLoadRefusedException)
+            {
+                // The header is the drafter file's: whatever it lacks or misstates is the operator's to fix (a refusal, exit 2,
+                // one line), never a crash with a stack trace.
+                throw new ModelLoadRefusedException($"DFlash drafter '{drafterName}': {e.Message}", e);
+            }
+            // Tensors the drafter's graphs would never read are another drafter's (a learned mask, a recurrent Markov head, a
+            // corrector's layers): refused, not ignored.
+            if (cfg.UnreadTensors(draft) is { } unread)
+                throw new NotSupportedException($"DFlash drafter '{drafterName}' carries tensors TensorSharp's drafter does not implement: {unread}.");
+            if (cfg.VocabSize > 0 && cfg.VocabSize != Config.VocabSize)
+                throw new NotSupportedException($"DFlash drafter '{drafterName}' records dflash.vocab_size {cfg.VocabSize}; the target's vocabulary is {Config.VocabSize}.");
             // A full-attention drafter attends the trunk's context through its ring (at most FullAttentionWindowCap rows).
             cfg.ServeFullAttention(MaxContextLength);
             if (cfg.FullAttention)
                 Console.WriteLine($"  DFlash: the drafter attends the whole history; served with a window of {cfg.SlidingWindow} positions (its ring's).");
+            else if (cfg.HasFullLayers)
+                Console.WriteLine($"  DFlash: the drafter's full-attention layers are served with a window of {cfg.SlidingWindow} positions (its ring's); " +
+                    "its sliding layers keep their own.");
 
             if (cfg.HiddenSize != Config.HiddenSize)
             {
@@ -1334,8 +1355,9 @@ namespace TensorSharp.Models
             int rings = _dflashRingRows;
 
             // The FIRST query (position p) sees cached keys down to p - (n_swa - 1);
-            // later queries in the block see a strict subset, masked below.
-            int winStart = Math.Max(0, position - (cfg.SlidingWindow - 1));
+            // later queries in the block see a strict subset, masked below. Each layer reads its own window (a full-attention
+            // layer of a mixed drafter the ring's whole span).
+            int winStart = Math.Max(0, position - (cfg.LayerWindow(il) - 1));
             int w = position - winStart;
             int total = w + b;
 
@@ -1380,7 +1402,7 @@ namespace TensorSharp.Models
             qHeads.Dispose();
             gk.Dispose();
 
-            DFlashApplyWindowMask(scores, b, groupSize, kvHeads, w, total, position, winStart);
+            DFlashApplyWindowMask(scores, b, groupSize, kvHeads, w, total, position, winStart, cfg.LayerWindow(il), cfg.IsCausalLayer(il));
             if (cfg.HasAttentionSinks)
             {
                 // Sinks are extra softmax LOGITS (gpt-oss / ggml_soft_max_add_sinks),
@@ -1413,16 +1435,15 @@ namespace TensorSharp.Models
         /// (position + s) - (winStart + c) &gt;= n_swa. The block's own b columns
         /// are never masked when attention inside the block is non-causal; a
         /// block-causal drafter (<see cref="DFlashConfig.CausalBlock"/>) masks the
-        /// block columns past each query's own slot.
+        /// block columns past each query's own slot. <paramref name="swa"/> and <paramref name="causal"/> are the layer's
+        /// (<see cref="DFlashConfig.LayerWindow"/>, <see cref="DFlashConfig.IsCausalLayer"/>).
         /// </summary>
         private unsafe void DFlashApplyWindowMask(Tensor scores, int b, int groupSize, int kvHeads,
-            int w, int total, int position, int winStart)
+            int w, int total, int position, int winStart, int swa, bool causal)
         {
-            bool causal = _dflash.CausalBlock;
             if (w <= 0 && !causal)
                 return;
 
-            int swa = _dflash.SlidingWindow;
             Span<int> widths = stackalloc int[b];
             bool any = causal;
             for (int s = 0; s < b; s++)
@@ -1959,6 +1980,8 @@ namespace TensorSharp.Models
                         ManagedQuantizedOps.DequantizeToFloat32Native(_dflashOwnEmbdType, _dflashOwnEmbd + (nint)(ids[i] * _dflashOwnEmbdRowBytes),
                             (IntPtr)(dst + (long)i * dim), dim);
                     }
+                if (_dflash is { EmbeddingScale: not 1f } scaled)
+                    for (long i = 0; i < values.LongLength; i++) values[i] *= scaled.EmbeddingScale;
                 var own = new Tensor(_allocator, DType.Float32, ids.Length, dim);
                 own.SetElementsAsFloat(values);
                 return own;
@@ -1966,6 +1989,10 @@ namespace TensorSharp.Models
             Tensor rows = Embedding(ids);
             if (_quantWeights.TryGetValue("token_embd.weight", out var weight) && weight.Scale != 1f)
                 Ops.Mul(rows, rows, weight.Scale);
+            // dflash.embedding_scale (the Nemotron-3.5-Bolt-E4B drafter's sqrt(hidden)): the block's rows times the drafter's
+            // factor, a separate product after the sidecar's so an unscaled drafter's rows are the bytes they were.
+            if (_dflash is { EmbeddingScale: not 1f } cfg)
+                Ops.Mul(rows, rows, cfg.EmbeddingScale);
             return rows;
         }
 

@@ -235,13 +235,13 @@ namespace TensorSharp.Models
             }
             var carryRows = new int[m];
             var blockRows = new int[m];
-            var masks = new int[m];
+            var masks = new int[m][];
             for (int j = 0; j < m; j++)
             {
                 int lane = j;
                 carryRows[j] = carryOf[j] >= 0 ? DFlashRingRowsInput(step, 1, lane, offset: -1) : -1;
                 blockRows[j] = DFlashRingRowsInput(step, b, lane);
-                masks[j] = DFlashBlockMaskInput(step, b, lane, () => _dflashLanes[lane].SlotPositions);
+                masks[j] = DFlashBlockMaskInputs(step, b, lane, () => _dflashLanes[lane].SlotPositions);
             }
             // The convolution's taps reach back up to taps - 1 rows; the rows before each lane's block are zeros.
             int zeros = cfg.HasConv && cfg.ConvKernelSize > 1
@@ -301,7 +301,7 @@ namespace TensorSharp.Models
                     attendSrcs[4 * j] = step.Permute(step.View3(q, hd, heads, b, hd * f, qRow, j * b * qRow), 0, 2, 1, 3);
                     attendSrcs[4 * j + 1] = laneRings[2 * j];
                     attendSrcs[4 * j + 2] = laneRings[2 * j + 1];
-                    attendSrcs[4 * j + 3] = masks[j];
+                    attendSrcs[4 * j + 3] = masks[j][il];
                 }
                 bool attendRegion = m > 1;
                 if (attendRegion) step.BeginFused(GraphFusion.RingAttentionLanes, attendSrcs, [m], [scale]);
