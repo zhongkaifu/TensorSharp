@@ -751,12 +751,16 @@ class TensorSharpServer(ServerHandle):
         # and it adds five coordination tools and a coordination prompt to every
         # request on a tool-capable model. llama.cpp and vLLM never see those, so
         # prompt tokens, TTFT and output similarity would not be like-for-like.
+        # --no-skills: the server's agent skills are on by default too and add their
+        # catalog to every request's system prompt (~2,150 tokens on DeepSeek V4.1:
+        # a 1,948-token text_short prompt reached the model as ~4,100), which the
+        # other engines never see.
         cmd = ["dotnet", str(config.TENSORSHARP_SERVER_DLL),
                "--model", str(self.model.gguf),
                "--backend", spec.ts_backend,
                "--host", "127.0.0.1",
                "--port", str(self.port),
-               "--no-multi-agent"]
+               "--no-multi-agent", "--no-skills"]
         cmd += [str(a) for a in spec.ts_extra_args]
         cmd += ["--max-tokens", str(self.max_tokens)]
         if self.model.mmproj is not None and self.model.mmproj.exists():
