@@ -1,0 +1,343 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using TensorSharp.Graph;
+
+namespace TensorSharp.Models
+{
+    /// <summary>
+    /// GLM-5.3 Flash (GGUF <c>glm5next</c> / <c>glm5-next</c>) on the shared decoder runtime (docs/design/glm53flash-unified.md,
+    /// stage S2): the text trunk of the legacy <see cref="GlmDsaModel"/> (its native executor <c>ggml_ops_glm_dsa.cpp</c>
+    /// <c>build_g5n</c>, the oracle until stage S11) as graph programs every executor plugin runs, on one device.
+    /// <list type="bullet">
+    /// <item><b>Sinkhorn hyper-connections</b> (<see cref="StandardDecoderModel.SinkhornHyperConnections"/>, <c>hc</c> streams):
+    /// every block reads its gates from the streams entering it, collapses them by its pre gate and writes back through its post
+    /// gate and Sinkhorn stream mix; the embedding is replicated into every stream, the head reads the streams' unweighted
+    /// mean.</item>
+    /// <item><b>KDA</b> on the layers whose <c>attention.head_count_kv</c> is 0 (Glm5NextRuntimeModel.Graph.cs): separate q, k, v
+    /// projections through one short causal conv and a SiLU, L2-normed q and k, the per-channel decay
+    /// <c>g = lb · sigmoid(exp(A_log) · (f_b · f_a · x + dt))</c>, beta = sigmoid(<c>ssm_beta</c> · x), the gated delta rule
+    /// (<see cref="StandardDecoderModel.DeltaRuleSnapshots"/>), a per-head RMS norm times the sigmoid of a low-rank gate.</item>
+    /// <item><b>NoPE MLA</b> on the others: absorbed, one 512-wide latent row per cell is the key and the value (K = V), scale
+    /// <c>1/sqrt(key_length_mla)</c>; and the <b>pooled DSA indexer</b>: <c>[LayerNorm(indexer.attn_k · x) | compressor gate · x]</c>
+    /// cached per cell, pools of <c>kpool</c> cells keyed at selection time by a softmax over their members' gates plus a per-slot
+    /// position embedding (decision D5, the shared pooled selection's at-selection form), the top <c>top_k / kpool</c> pools and
+    /// the row's own incomplete pool attended once a row sees more than <c>top_k + kpool - 1</c> cells.</item>
+    /// <item><b>MoE</b>: sigmoid routing with a selection bias, the picked weights renormalized and scaled, a shared expert,
+    /// leading dense layers; every SwiGLU (routed, shared and dense) clamped.</item>
+    /// </list>
+    /// The checkpoint's NextN block (<c>blk.{trunk layers}</c>, <c>nextn_predict_layers</c>) is not built here: its tensors are
+    /// not loaded (<see cref="ShouldLoadWeight"/>); stage S5 attaches it as the runtime's draft layer (design §3.8).
+    /// The <c>glm5next</c> descriptor still builds the legacy model; this family is built through
+    /// <see cref="GlmDsaArchitecture.CreateRuntimeModel"/> (tests) until stage S10 switches the descriptor.
+    /// </summary>
+    internal sealed partial class Glm5NextRuntimeModel : StandardDecoderModel
+    {
+        /// <summary>The family id chat protocols and capability checks see (the GGUF's own prefix reads the metadata).</summary>
+        internal const string FamilyId = "glm5next";
+
+        private const string Family = "GLM-5.3 Flash (shared decoder runtime)";
+
+        private Glm5NextSpec _spec;
+        private readonly SinkhornHyperConnections _hc;
+        private readonly DeltaRuleSnapshots _deltaRule;
+
+        /// <summary>Per KDA layer, its three short-conv kernels as one [3 · inner channels, kernel] F32 constant (q | k | v, the
+        /// legacy's concatenation), made at load on the layer's stage.</summary>
+        private readonly Dictionary<int, Tensor> _convKernels = new();
+
+        internal Glm5NextRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
+            int layerSplitDegree = 1)
+            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree)
+        {
+            string fileArch = _gguf.GetString("general.architecture") ?? FamilyId;
+            if (!GlmDsaModel.IsFlashArchitecture(fileArch))
+            {
+                Dispose();
+                throw new NotSupportedException($"{Family} serves glm5next checkpoints, not '{fileArch}'.");
+            }
+            MetadataArchitecture = fileArch;
+            Config = new ModelConfig { Architecture = FamilyId };
+            ParseBaseConfig();
+            if (tpDegree > 1 || tpGroup != null)
+            {
+                Dispose();
+                throw new NotSupportedException($"{Family}: tensor parallelism is stage S8's (KDA head shards, a replicated indexer); " +
+                    "this family runs on one device or as whole-layer stages.");
+            }
+
+            Glm5NextSpec p;
+            try
+            {
+                p = Spec;
+            }
+            catch (NotSupportedException)
+            {
+                Dispose();
+                throw;
+            }
+            Config.NumLayers = p.Layers;
+            Config.NumHeads = p.Heads;
+            Config.NumKVHeads = 1;
+            Config.KeyLength = p.KvLora;
+            Config.ValueLength = p.KvLora;
+            _hc = new SinkhornHyperConnections(this, p.Hc, p.Sinkhorn, p.HcEps);
+            _deltaRule = new DeltaRuleSnapshots(this);
+            ParseTokenizer();
+
+            int kda = p.IsKda.Count(k => k);
+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"Model: {fileArch} ({Family}), Layers={p.Layers} ({kda} KDA, {p.Layers - kda} NoPE MLA + pooled DSA), Hidden={p.Hidden}, " +
+                $"Heads={p.Heads} (KDA {p.Heads}x{p.KdaDim}, conv {p.ConvKernel}; MLA latent {p.KvLora}, q rank {p.QLora}, scale " +
+                $"1/sqrt({p.KeyMla})), indexer {p.IndexerHeads}x{p.IndexerDim} top-k {p.IndexerTopK} in pools of {p.Kpool}, hc={p.Hc} " +
+                $"(Sinkhorn {p.Sinkhorn}), Vocab={Config.VocabSize}{(p.NextN > 0 ? $" (NextN block {p.Layers} not built: stage S5)" : "")}"));
+
+            InitializeDecoder(p.KvLora, p.KvLora, string.Create(CultureInfo.InvariantCulture,
+                $"{FamilyId}|{p.Layers}|{p.Hidden}|{p.Heads}|{p.KdaDim}|{p.ConvKernel}|{p.KvLora}|{p.QLora}|{p.KeyMla}|{p.ValueMla}|" +
+                $"{p.IndexerHeads}|{p.IndexerDim}|{p.IndexerTopK}|{p.Kpool}|{p.Hc}|{p.Sinkhorn}|{p.HcEps:R}|{p.GateLowerBound:R}|" +
+                $"{p.IndexerNormEps:R}|{Config.Eps:R}|{p.ExpertWeightsScale:R}|{string.Join(",", p.ClampExp)}|{string.Join(",", p.ClampShared)}|" +
+                $"{LayerBits(p.IsKda)}"));
+            try
+            {
+                ValidateWeights();
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        // ---------------------------------------------------------------- configuration
+
+        /// <summary>The family's constants, read from the GGUF on first use (the base constructor may call hooks first).</summary>
+        private Glm5NextSpec Spec => _spec ??= new Glm5NextSpec(_gguf, MetadataArchitecture ?? _gguf.GetString("general.architecture") ?? FamilyId);
+
+        private sealed class Glm5NextSpec
+        {
+            public readonly int Layers, NextN, Hidden, Heads, KdaDim, ConvKernel, KvLora, QLora, KeyMla, ValueMla;
+            public readonly int IndexerHeads, IndexerDim, IndexerTopK, Kpool, Hc, Sinkhorn;
+            public readonly float HcEps, GateLowerBound, IndexerNormEps, ExpertWeightsScale;
+            public readonly float[] ClampExp, ClampShared;
+            public readonly bool[] IsKda;
+
+            public Glm5NextSpec(GgufFile gguf, string arch)
+            {
+                string a = arch + ".";
+                int blocks = (int)gguf.GetUint32(a + "block_count");
+                NextN = (int)gguf.GetUint32(a + "nextn_predict_layers", 0);
+                Layers = blocks - NextN;
+                Hidden = (int)gguf.GetUint32(a + "embedding_length");
+                Heads = (int)gguf.GetUint32(a + "attention.head_count");
+                KdaDim = (int)gguf.GetUint32(a + "kda.head_dim");
+                ConvKernel = (int)gguf.GetUint32(a + "ssm.conv_kernel");
+                GateLowerBound = gguf.GetFloat32(a + "kda.gate_lower_bound", -5f);
+                KvLora = (int)gguf.GetUint32(a + "attention.kv_lora_rank");
+                QLora = (int)gguf.GetUint32(a + "attention.q_lora_rank");
+                KeyMla = (int)gguf.GetUint32(a + "attention.key_length_mla");
+                ValueMla = (int)gguf.GetUint32(a + "attention.value_length_mla");
+                int rope = (int)gguf.GetUint32(a + "rope.dimension_count", 0);
+                IndexerHeads = (int)gguf.GetUint32(a + "attention.indexer.head_count");
+                IndexerDim = (int)gguf.GetUint32(a + "attention.indexer.key_length");
+                IndexerTopK = (int)gguf.GetUint32(a + "attention.indexer.top_k");
+                Kpool = (int)gguf.GetUint32(a + "attention.indexer.kpool");
+                IndexerNormEps = gguf.GetFloat32(a + "attention.layer_norm_epsilon", 1e-6f);
+                Hc = (int)gguf.GetUint32(a + "hyper_connection.count");
+                Sinkhorn = (int)gguf.GetUint32(a + "hyper_connection.sinkhorn_iterations", 20);
+                HcEps = gguf.GetFloat32(a + "hyper_connection.epsilon", 1e-6f);
+                ExpertWeightsScale = gguf.GetFloat32(a + "expert_weights_scale", 1f);
+                ClampExp = gguf.GetFloatArray(a + "swiglu_clamp_exp") ?? Array.Empty<float>();
+                ClampShared = gguf.GetFloatArray(a + "swiglu_clamp_shexp") ?? ClampExp;
+                uint gating = gguf.GetUint32(a + "expert_gating_func", 2);
+
+                uint[] kvHeads = gguf.GetUint32Array(a + "attention.head_count_kv");
+                if (kvHeads == null || kvHeads.Length < Layers)
+                    throw new NotSupportedException($"{arch}: the per-layer attention.head_count_kv array (0 on KDA layers) is required.");
+                IsKda = new bool[Layers];
+                for (int l = 0; l < Layers; l++)
+                {
+                    IsKda[l] = kvHeads[l] == 0;
+                    if (!IsKda[l] && kvHeads[l] != 1)
+                        throw new NotSupportedException($"{arch}: MLA layer {l} declares {kvHeads[l]} KV heads (absorbed MLA has one).");
+                }
+                string problem =
+                    Layers <= 0 || Hidden <= 0 || Heads <= 0 ? $"{Layers} trunk layers, hidden {Hidden}, {Heads} heads"
+                    : KdaDim <= 0 || ConvKernel < 2 ? $"KDA heads of {KdaDim}, conv kernel {ConvKernel}"
+                    : rope != 0 ? $"rotary over {rope} dims (GLM-5.3 Flash's MLA is NoPE)"
+                    : KvLora <= 0 || QLora <= 0 || KeyMla <= 0 || ValueMla <= 0 ? $"MLA latent {KvLora}, q rank {QLora}, key {KeyMla}, value {ValueMla}"
+                    : IndexerHeads <= 0 || IndexerDim <= 0 || Kpool < 2 || IndexerTopK < Kpool || IndexerTopK % Kpool != 0
+                        ? $"an indexer of {IndexerHeads} heads of {IndexerDim}, top-k {IndexerTopK}, pools of {Kpool}"
+                    : Hc < 2 ? $"{Hc} hyper-connection streams"
+                    : !(GateLowerBound < 0) ? $"a KDA gate lower bound of {GateLowerBound}"
+                    : gating != 2 ? $"expert gating {gating} (GLM-5.3 Flash routes by sigmoid, 2)"
+                    : null;
+                if (problem != null) throw new NotSupportedException($"{Family}: {problem}.");
+            }
+
+            public long StreamFloats => (long)Hc * Hidden;
+            public int KdaInner => Heads * KdaDim;
+            public int KdaChannels => 3 * KdaInner;
+
+            /// <summary>Cells a row attends densely: a row that sees more selects (the legacy's n_select).</summary>
+            public int Budget => IndexerTopK + Kpool - 1;
+
+            /// <summary>The SwiGLU clamp of layer <paramref name="layer"/> from a per-layer array: its own value where it is
+            /// positive, else the array's first (the legacy executor clamps every feed-forward with the first value of
+            /// <c>swiglu_clamp_exp</c>).</summary>
+            public static float ClampOf(float[] values, int layer)
+                => values.Length == 0 ? 0f : layer < values.Length && values[layer] > 0f ? values[layer] : values[0];
+        }
+
+        private static string LayerBits(bool[] kda)
+        {
+            var c = new char[kda.Length];
+            for (int i = 0; i < kda.Length; i++) c[i] = kda[i] ? 'k' : 'm';
+            return new string(c);
+        }
+
+        // ---------------------------------------------------------------- runtime hooks
+
+        protected override bool RequiresGraphs => true;
+        protected override bool RecurrentMixerLowers => true;
+        protected override bool AttentionIsPositionless => true;
+        protected override bool DecodeStepsAdvance => true;
+        protected override int StreamWidth => checked((int)Spec.StreamFloats);
+        protected override bool IsRecurrentLayer(int layer) => layer < Spec.Layers && Spec.IsKda[layer];
+        protected override bool FusesQkv(int layer) => false;
+        protected override bool ValueIsKey(int layer) => !IsRecurrentLayer(layer);
+        protected override string FingerprintExtras => $"|{FamilyId}|{LayerBits(Spec.IsKda)}";
+
+        /// <summary>The NoPE MLA's scale: 1/sqrt(<c>key_length_mla</c>), the width of the unabsorbed query, over the 512-wide
+        /// absorbed product (the legacy's kq_scale).</summary>
+        protected override float AttentionScale(int layer) => 1f / MathF.Sqrt(Spec.KeyMla);
+
+        /// <summary>The pooled indexer reads its cache through gathers and its mask rows by index: a block-quantized K/V cache is
+        /// refused (the legacy keeps F16 rows and reads no KV_CACHE_DTYPE).</summary>
+        protected override bool SupportsBlockQuantizedKvCache => false;
+
+        /// <summary>The per-op path is not implemented: the family runs whole-forward graphs only.</summary>
+        protected override void RotateQueryKey(RankScope rank, int layer, ref Tensor q, ref Tensor k, TokenPositions positions)
+            => throw new NotSupportedException($"{Family} runs whole-forward graphs only.");
+
+        /// <summary>
+        /// The trunk's layers only. The checkpoint's NextN (MTP) block, <c>blk.{trunk layers}</c> (blk.45 in the published
+        /// files: <c>nextn.eh_proj</c>, <c>nextn.enorm</c>, <c>nextn.hnorm</c>, <c>nextn.shared_head_norm</c>, an MLA block with
+        /// its own pooled indexer and the MoE), is not loaded here. Stage S5 attaches it as the runtime's draft layer
+        /// (<see cref="StandardDecoderModel.DraftLayerCount"/> and the draft-layer emission hooks; design §3.8): this is where
+        /// it stops being skipped.
+        /// </summary>
+        protected override bool ShouldLoadWeight(GgufTensorInfo info)
+            => (Spec.NextN == 0 || !info.Name.StartsWith($"blk.{Spec.Layers}.", StringComparison.Ordinal)) && base.ShouldLoadWeight(info);
+
+        protected override RecurrentState CreateRecurrentState(RankScope scope, int layer)
+        {
+            Glm5NextSpec p = Spec;
+            return new Qwen35RuntimeModel.DeviceGdnState(scope.Allocator, ExecutorFor(scope.Allocator), HostPointer,
+                p.ConvKernel - 1, p.KdaChannels, p.Heads, p.KdaDim, p.KdaDim);
+        }
+
+        private static unsafe IntPtr HostPointer(Tensor tensor) => (IntPtr)GetFloatPtr(tensor);
+
+        // ---------------------------------------------------------------- MoE
+
+        /// <summary>Sigmoid scores, the top K of the scores plus <c>exp_probs_b</c>, the picked scores renormalized and scaled by
+        /// <c>expert_weights_scale</c> (the legacy's build_moe).</summary>
+        protected override ExpertRouter MoeRouter(int layer)
+            => new(GraphMoeGating.Sigmoid, LayerName(layer, "exp_probs_b.bias"), WeightScale: Spec.ExpertWeightsScale is 0f ? 1f : Spec.ExpertWeightsScale);
+
+        protected override float ExpertSwigluLimit(int layer) => Glm5NextSpec.ClampOf(Spec.ClampExp, layer);
+
+        protected override float SharedExpertSwigluLimit(int layer) => Glm5NextSpec.ClampOf(Spec.ClampShared, layer);
+
+        /// <summary>The leading dense layers' feed-forwards are clamped too (the legacy's swiglu clamps every FFN).</summary>
+        protected override float DenseSwigluLimit(int layer) => Glm5NextSpec.ClampOf(Spec.ClampExp, layer);
+
+        // ---------------------------------------------------------------- weights
+
+        /// <summary>F32 routed experts (the F32 synthetic fixture) are held as a stack all the same, so every executor's
+        /// routed-expert product reads them (as DeepSeek's).</summary>
+        protected override bool IsQuantizedLinearWeight(GgufTensorInfo info)
+            => info.Type == GgmlTensorType.F32 && info.Shape.Length == 3 && info.Name.Contains("_exps.", StringComparison.Ordinal)
+               || base.IsQuantizedLinearWeight(info);
+
+        /// <summary>The hyper-connection sites' scales on the host, and each KDA layer's conv kernels as one constant.</summary>
+        protected override void PrepareLoadedWeights()
+        {
+            base.PrepareLoadedWeights();
+            Glm5NextSpec p = Spec;
+            for (int l = 0; l < p.Layers; l++)
+            {
+                if (!OwnsLayer(l)) continue;
+                foreach (string part in new[] { "attn", "ffn" })
+                {
+                    string name = LayerName(l, $"hc_{part}_scale.weight");
+                    _hc.SetScales(name, HostFloats(name, 3));
+                }
+                if (!p.IsKda[l]) continue;
+                int inner = p.KdaInner, kernel = p.ConvKernel;
+                var values = new float[(long)3 * inner * kernel];
+                int at = 0;
+                foreach (string part in new[] { "q", "k", "v" })
+                {
+                    float[] taps = HostFloats(LayerName(l, $"ssm_conv1d_{part}.weight"), inner * kernel);
+                    if (taps.Length != inner * kernel)
+                        throw new NotSupportedException($"{Family}: layer {l}'s ssm_conv1d_{part} holds {taps.Length} values, not {inner} x {kernel}.");
+                    Array.Copy(taps, 0, values, at, taps.Length);
+                    at += taps.Length;
+                }
+                var t = new Tensor(Mesh.Allocator(Mesh.StageOf(l), 0), DType.Float32, 3L * inner, kernel);
+                t.SetElementsAsFloat(values);
+                HostWritten(t);
+                _convKernels[l] = t;
+            }
+        }
+
+        private float[] HostFloats(string name, int atLeast)
+        {
+            if (!_weights.TryGetValue(name, out Tensor t))
+                throw new NotSupportedException($"{Family}: {name} is missing (or not a float tensor).");
+            float[] v = t.GetElementsAsFloat(checked((int)t.ElementCount()));
+            if (v.Length < atLeast) throw new NotSupportedException($"{Family}: {name} holds {v.Length} values, not {atLeast}.");
+            return v;
+        }
+
+        private void ValidateWeights()
+        {
+            Glm5NextSpec p = Spec;
+            var names = new List<string> { "token_embd.weight", "output_norm.weight" };
+            for (int l = 0; l < p.Layers; l++)
+            {
+                if (!OwnsLayer(l)) continue;
+                foreach (string s in new[] { "attn_norm.weight", "ffn_norm.weight", "hc_attn_fn.weight", "hc_attn_base.weight",
+                             "hc_ffn_fn.weight", "hc_ffn_base.weight", "attn_output.weight" })
+                    names.Add(LayerName(l, s));
+                string[] block = p.IsKda[l]
+                    ? new[] { "attn_q.weight", "attn_k.weight", "attn_v.weight", "ssm_f_a.weight", "ssm_f_b.weight", "ssm_dt.bias", "ssm_a",
+                        "ssm_beta.weight", "ssm_g_a.weight", "ssm_g_b.weight", "ssm_norm.weight" }
+                    : new[] { "attn_q_a.weight", "attn_q_a_norm.weight", "attn_q_b.weight", "attn_kv_a_mqa.weight", "attn_kv_a_norm.weight",
+                        "attn_k_b.weight", "attn_v_b.weight", "indexer.attn_q_b.weight", "indexer.attn_k.weight", "indexer.k_norm.weight",
+                        "indexer.k_norm.bias", "indexer.proj.weight", "indexer_compressor_gate.weight", "indexer_compressor_ape.weight" };
+                foreach (string s in block) names.Add(LayerName(l, s));
+                if (p.IsKda[l] && !_convKernels.ContainsKey(l))
+                    throw new InvalidOperationException($"{Family}: KDA layer {l} has no conv kernels.");
+            }
+            foreach (string name in names)
+                if (!HasWeight(name)) throw new InvalidOperationException($"{Family} is missing '{name}'.");
+        }
+
+        public override void Dispose()
+        {
+            foreach (Tensor t in _convKernels.Values) t.Dispose();
+            _convKernels.Clear();
+            _deltaRule?.Clear();
+            base.Dispose();
+        }
+    }
+}

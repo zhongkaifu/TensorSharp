@@ -82,8 +82,25 @@ namespace TensorSharp.Models
         }
 
         private static ModelBase CreateFlash(ModelCreateContext context)
-            => new GlmDsaModel(context.GgufPath, context.Backend, context.TpDegree, context.TpGroup,
-                context.LayerSplitDegree, GlmDsaModel.DirectCudaApplies(context.Backend, context.Probe));
+            => FlashDescriptorBuildsTheRuntimeFamily
+                ? CreateRuntimeModel(context.GgufPath, context.Backend, context.TpDegree, context.TpGroup, context.LayerSplitDegree)
+                : new GlmDsaModel(context.GgufPath, context.Backend, context.TpDegree, context.TpGroup,
+                    context.LayerSplitDegree, GlmDsaModel.DirectCudaApplies(context.Backend, context.Probe));
+
+        /// <summary>
+        /// GLM-5.3 Flash on the shared decoder runtime (<see cref="Glm5NextRuntimeModel"/>, docs/design/glm53flash-unified.md stage
+        /// S2). Until stage S10 switches the descriptor, tests build it here and the legacy <see cref="GlmDsaModel"/> stays the
+        /// descriptor's (the oracle).
+        /// </summary>
+        internal static ModelBase CreateRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
+            int layerSplitDegree = 1)
+            => new Glm5NextRuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree);
+
+        /// <summary>An internal seam: set, the <c>glm5next</c> descriptor builds the runtime family (<see cref="CreateRuntimeModel"/>)
+        /// instead of the legacy model, so a validation tool can run the real hosts on it before stage S10 (as DeepSeek's and
+        /// Muse-Glimmer's did). No option, switch or environment variable of the shipped hosts reaches it; stage S10 deletes
+        /// it.</summary>
+        internal static volatile bool FlashDescriptorBuildsTheRuntimeFamily;
 
         private static ModelBase Create(ModelCreateContext context)
         {

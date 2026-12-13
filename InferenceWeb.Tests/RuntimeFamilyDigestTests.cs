@@ -20,7 +20,7 @@ namespace InferenceWeb.Tests;
 /// A before/after instrument for changes to the shared decoder runtime that must leave every family's arithmetic alone
 /// (the Muse-Glimmer migration's runtime hooks, docs/design/muse-glimmer-unified.md stage S1; GLM-5.3 Flash's shared pieces,
 /// docs/design/glm53flash-unified.md stage S1, which added DeepSeek V4.1 and Qwen 3.8's QSA past its budget, and stage S2, which
-/// added Raon-1 nano): each runtime family's
+/// added Raon-1 nano and GLM-5.3 Flash's runtime family in and past its sparse budget): each runtime family's
 /// synthetic fixture runs a fixed script on the managed backend, the pinned GGML backend and MLX, as whole-step programs and
 /// on the per-op path, and the SHA-256 of every forward's logits is printed. Two builds that print the same lines computed
 /// the same bytes. A Bench test: it asserts nothing about the values, only that the script runs (or fails the same way).
@@ -56,6 +56,9 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
             "deepseek41" => DeepSeekGoldens.WriteFixture("v41", Directory.CreateDirectory(Path.Combine(_dir, family)).FullName),
             // The gated delta rule with a per-channel decay and its verify snapshots (StandardDecoderModel.DeltaRuleSnapshots).
             "raon1nano" => new RaonSyntheticModelBuilder().Write(path),
+            // GLM-5.3 Flash on the runtime (stage S2): KDA, NoPE MLA, the pooled selection's at-selection form, Sinkhorn
+            // hyper-connections, the clamped sigmoid MoE ("-sparse": past its 67-cell budget).
+            "glm5next" or "glm5next-sparse" => Glm5NextGoldens.WriteFixture("g5n", Directory.CreateDirectory(Path.Combine(_dir, family)).FullName),
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };
     }
@@ -97,6 +100,8 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
     [InlineData("qwen4exp-sparse")]
     [InlineData("deepseek41")]
     [InlineData("raon1nano")]
+    [InlineData("glm5next")]
+    [InlineData("glm5next-sparse")]
     public void PrintLogitDigests(string family)
     {
         string path = Fixture(family);
@@ -110,7 +115,10 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
                 try
                 {
                     using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
-                    using ModelBase model = ModelBase.Create(path, backend);
+                    // The glm5next descriptor builds the legacy model until stage S10: the runtime family is built directly.
+                    using ModelBase model = family.StartsWith("glm5next", StringComparison.Ordinal)
+                        ? GlmDsaArchitecture.CreateRuntimeModel(path, backend)
+                        : ModelBase.Create(path, backend);
                     var decoder = Assert.IsAssignableFrom<StandardDecoderModel>(model);
                     decoder.GraphLoweringEnabled = graphs;
                     // "-sparse": a prompt past the family's sparse-attention budget (QSA's top_k + ratio - 1 = 67 cells here), so
