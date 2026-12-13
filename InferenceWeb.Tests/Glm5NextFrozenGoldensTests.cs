@@ -118,8 +118,8 @@ public sealed class Glm5NextFrozenGoldensTests(ITestOutputHelper output) : IDisp
 
     // ---------------------------------------------------------------- the files
 
-    /// <summary>The lanes the S0 freeze covers (the Mac's). A lane frozen later (a GPU VM's) adds itself here.</summary>
-    private static readonly string[] FrozenBackends = { "cpu", "ggml_cpu", "ggml_metal" };
+    /// <summary>The lanes the S0 freeze covers: the Mac's, then the A40 VM's (S0-VM, 2026-12-13).</summary>
+    private static readonly string[] FrozenBackends = { "cpu", "ggml_cpu", "ggml_metal", "ggml_cuda", "ggml_vulkan", "cuda" };
 
     /// <summary>Every frozen lane holds every case its backend serves, each from the fixture bytes the generator writes today,
     /// with the legacy's cache rows of that backend; every output is whole rows of the 256-token vocabulary, its bytes match its
@@ -286,9 +286,10 @@ public sealed class Glm5NextFrozenGoldensTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>The backends whose legacy left micro-batch-aligned calls (1,024 rows, the native micro-batch) bit for bit one
-    /// call's at the freeze, on both fixtures (2026-12-13, M5 Pro). The managed path did not (the Q8_0 fixture's prompt call
-    /// moved by 4.2e-3; its uneven calls were bit-equal instead).</summary>
-    internal static readonly string[] AlignedBitEqualBackends = { "ggml_cpu", "ggml_metal" };
+    /// call's at the freeze, on every fixture they serve (2026-12-13: M5 Pro; A40 for ggml_cuda, ggml_vulkan and the
+    /// direct-CUDA engine, which serves the Q8_0 fixture only). The managed path did not (the Q8_0 fixture's prompt call moved
+    /// by 4.2e-3; its uneven calls were bit-equal instead).</summary>
+    internal static readonly string[] AlignedBitEqualBackends = { "ggml_cpu", "ggml_metal", "ggml_cuda", "ggml_vulkan", "cuda" };
 
     private static double Median(double[] values)
     {
