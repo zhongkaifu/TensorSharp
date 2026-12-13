@@ -7,6 +7,7 @@
 using System;
 using System.Linq;
 using TensorSharp.Models.Architecture;
+using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Models
 {
@@ -83,18 +84,27 @@ namespace TensorSharp.Models
 
         private static ModelBase CreateFlash(ModelCreateContext context)
             => FlashDescriptorBuildsTheRuntimeFamily
-                ? CreateRuntimeModel(context.GgufPath, context.Backend, context.TpDegree, context.TpGroup, context.LayerSplitDegree)
+                ? CreateRuntimeModel(context)
                 : new GlmDsaModel(context.GgufPath, context.Backend, context.TpDegree, context.TpGroup,
                     context.LayerSplitDegree, GlmDsaModel.DirectCudaApplies(context.Backend, context.Probe));
 
         /// <summary>
         /// GLM-5.3 Flash on the shared decoder runtime (<see cref="Glm5NextRuntimeModel"/>, docs/design/glm53flash-unified.md stage
         /// S2). Until stage S10 switches the descriptor, tests build it here and the legacy <see cref="GlmDsaModel"/> stays the
-        /// descriptor's (the oracle).
+        /// descriptor's (the oracle). <paramref name="speculation"/>: the operator's speculative decoding; the checkpoint's NextN
+        /// block loads only when it drafts with a per-token head (D25); null, as <see cref="SpeculationOptions.Disabled"/>: the
+        /// trunk alone.
         /// </summary>
         internal static ModelBase CreateRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1)
-            => new Glm5NextRuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree);
+            int layerSplitDegree = 1, SpeculationOptions speculation = null)
+            => new Glm5NextRuntimeModel(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, speculation);
+
+        /// <summary><see cref="CreateRuntimeModel(string, BackendType, int, ITensorParallelGroup, int, SpeculationOptions)"/> from
+        /// what the loader resolved (the descriptor's factory once the seam below is set, or stage S10): the placement and the
+        /// host's speculation (<see cref="ModelCreateContext.Speculation"/>).</summary>
+        internal static ModelBase CreateRuntimeModel(ModelCreateContext context)
+            => CreateRuntimeModel(context.GgufPath, context.Backend, context.TpDegree, context.TpGroup, context.LayerSplitDegree,
+                context.Speculation);
 
         /// <summary>An internal seam: set, the <c>glm5next</c> descriptor builds the runtime family (<see cref="CreateRuntimeModel"/>)
         /// instead of the legacy model, so a validation tool can run the real hosts on it before stage S10 (as DeepSeek's and

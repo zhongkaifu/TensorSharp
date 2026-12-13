@@ -58,8 +58,12 @@ public sealed class Glm5NextRuntimeSpeculationTests(ITestOutputHelper output) : 
         return _fixtures[fixture] = WriteFixture(fixture, _dir);
     }
 
-    private Glm5NextRuntimeModel Create(string fixture, BackendType backend, bool snapshots = false)
-        => new(Fixture(fixture), backend, kdaVerifySnapshotsForTests: snapshots);
+    /// <summary>The speculation <c>--spec</c> resolves to (on, auto): it drafts with a per-token head, so the NextN block loads
+    /// (decision D25). The gates below run their models with it, as S5's ran with the block always loaded.</summary>
+    internal static readonly SpeculationOptions Drafting = new() { Enabled = true };
+
+    private Glm5NextRuntimeModel Create(string fixture, BackendType backend, bool snapshots = false, SpeculationOptions speculation = null)
+        => new(Fixture(fixture), backend, speculation: speculation ?? Drafting, kdaVerifySnapshotsForTests: snapshots);
 
     private static IDisposable Kv(BackendType backend) => KvCacheDtypeConfig.ForCurrentFlowInTests(Glm5NextRuntimeGoldensTests.CacheDtype(backend));
 
@@ -139,6 +143,141 @@ public sealed class Glm5NextRuntimeSpeculationTests(ITestOutputHelper output) : 
             }
             return outputs;
         }
+    }
+
+    // ---------------------------------------------------------------- the NextN block loads only to draft with (D25)
+
+    /// <summary>The speculations that do not draft with the NextN head: none (no <c>--spec</c>), an explicit <c>--no-spec</c>,
+    /// the weight-free n-gram algorithm, a block drafter's (the head is per-token), and <c>--spec-type draft-head</c> without
+    /// <c>--spec</c>.</summary>
+    private static readonly (string Label, SpeculationOptions Options)[] NotDrafting =
+    {
+        ("none", SpeculationOptions.Disabled),
+        ("--no-spec", new SpeculationOptions { ExplicitlyDisabled = true }),
+        ("--spec --spec-type ngram", new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.NGram }),
+        ("--spec --spec-type block", new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block }),
+        ("--spec-type draft-head", new SpeculationOptions { SpeculatorName = SpeculatorRegistry.DraftHead }),
+    };
+
+    /// <summary>The speculations that draft with it: <c>--spec</c> (auto) and <c>--spec --spec-type draft-head</c>.</summary>
+    private static readonly (string Label, SpeculationOptions Options)[] DraftingWithTheHead =
+    {
+        ("--spec", Drafting),
+        ("--spec --spec-type draft-head", new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead }),
+    };
+
+    /// <summary>
+    /// Decision D25: the checkpoint's NextN block loads only when the run drafts with it. With a speculation that does not, the
+    /// <c>-mtp</c> fixture loads exactly as its trunk-only twin (the frozen fixture: the same trunk bytes, no block): the same
+    /// weights by name and bytes (none of <c>blk.{trunk layers}</c>), the same K/V bytes a token in a slot, no draft head, and the
+    /// trunk's 31 greedy outputs bit for bit. With one that does, the block is the draft layer: its weights besides the trunk's
+    /// (every one under <c>blk.{trunk layers}</c>) and one more MLA layer's rows a token (the trunk's per MLA layer, K = V latent
+    /// and indexer rows).
+    /// </summary>
+    [Theory]
+    [InlineData("g5n-mtp", "managed")]
+    [InlineData("g5n-mtp-f32", "managed")]
+    [InlineData("g5n-mtp", "ggml")]
+    [InlineData("g5n-mtp-f32", "ggml")]
+    public void TheNextNBlockLoadsOnlyToDraftWith(string fixture, string executor) => NextNLoadsOnlyToDraftWith(fixture, BackendOf(executor));
+
+    [MlxTheory]
+    [InlineData("g5n-mtp")]
+    [InlineData("g5n-mtp-f32")]
+    public void TheNextNBlockLoadsOnlyToDraftWithOnMlx(string fixture) => NextNLoadsOnlyToDraftWith(fixture, BackendType.Mlx);
+
+    private void NextNLoadsOnlyToDraftWith(string fixture, BackendType backend)
+    {
+        using var _ = Kv(backend);
+        string label = $"{fixture} {MuseGlimmerGoldens.BackendName(backend)}";
+        Footprint trunk;
+        int layers, mla;
+        using (Glm5NextRuntimeModel model = Create(fixture.Replace("g5n-mtp", "g5n"), backend, speculation: SpeculationOptions.Disabled))
+        {
+            Assert.Equal(DraftHeadKind.None, model.DraftHeadKind);
+            trunk = Measure(model);
+            layers = model.Config.NumLayers;
+            mla = layers - model.KdaStateBytesForTests().Layers;
+        }
+        Assert.True(mla > 0 && trunk.KvPerToken > 0 && trunk.KvPerToken % mla == 0, $"{label}: {trunk.KvPerToken} B a token over {mla} MLA layers");
+        string head = $"blk.{layers}.";
+        Assert.DoesNotContain(trunk.Weights.Keys, n => n.StartsWith(head, StringComparison.Ordinal));
+        output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+            $"{label}: trunk-only twin: {trunk.Weights.Count} weights, {trunk.WeightBytes:N0} B; K/V {trunk.KvPerToken:N0} B a token ({mla} MLA layers)"));
+
+        foreach ((string name, SpeculationOptions options) in NotDrafting)
+        {
+            using Glm5NextRuntimeModel model = Create(fixture, backend, speculation: options);
+            Assert.Equal(DraftHeadKind.None, model.DraftHeadKind);
+            Footprint got = Measure(model);
+            Assert.Equal(trunk.Weights, got.Weights);
+            Assert.Equal(trunk.KvPerToken, got.KvPerToken);
+            for (int i = 0; i < trunk.Outputs.Count; i++)
+                Assert.True(trunk.Outputs[i].AsSpan().SequenceEqual(got.Outputs[i]), $"{label} {name}: output {i} differs from the trunk-only model's");
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"{label} {name}: no head; {got.Weights.Count} weights, {got.WeightBytes:N0} B; K/V {got.KvPerToken:N0} B a token; " +
+                $"{got.Outputs.Count} outputs bit for bit the trunk's"));
+        }
+
+        foreach ((string name, SpeculationOptions options) in DraftingWithTheHead)
+        {
+            using Glm5NextRuntimeModel model = Create(fixture, backend, speculation: options);
+            Assert.Equal(DraftHeadKind.PerToken, model.DraftHeadKind);
+            Footprint got = Measure(model);
+            foreach ((string weight, long bytes) in trunk.Weights)
+                Assert.True(got.Weights.TryGetValue(weight, out long have) && have == bytes, $"{label} {name}: trunk weight {weight} changed");
+            string[] added = got.Weights.Keys.Except(trunk.Weights.Keys).ToArray();
+            Assert.NotEmpty(added);
+            Assert.All(added, n => Assert.StartsWith(head, n));
+            Assert.Contains(head + "nextn.eh_proj.weight", added);
+            Assert.Equal(trunk.KvPerToken + trunk.KvPerToken / mla, got.KvPerToken);
+            for (int i = 0; i < trunk.Outputs.Count; i++)
+                Assert.True(trunk.Outputs[i].AsSpan().SequenceEqual(got.Outputs[i]), $"{label} {name}: output {i} differs from the trunk-only model's");
+            long addedBytes = got.WeightBytes - trunk.WeightBytes;
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"{label} {name}: per-token head; +{added.Length} weights, +{addedBytes:N0} B ({100.0 * addedBytes / trunk.WeightBytes:F1}%); " +
+                $"K/V {got.KvPerToken:N0} B a token (+{got.KvPerToken - trunk.KvPerToken:N0}, " +
+                $"{100.0 * (got.KvPerToken - trunk.KvPerToken) / trunk.KvPerToken:F1}%); outputs bit for bit the trunk's"));
+        }
+    }
+
+    /// <summary>The loader's resolved speculation (<c>ModelCreateContext.Speculation</c>, what the hosts and the library API hand
+    /// it) decides the load through the descriptor's factory: drafting with the head loads it, n-gram does not.</summary>
+    [Fact]
+    public void TheCreateContextsSpeculationDecidesTheLoad()
+    {
+        using var _ = Kv(BackendType.Cpu);
+        string path = Fixture("g5n-mtp-f32");
+        foreach ((SpeculationOptions options, DraftHeadKind want) in new[]
+                 {
+                     (Drafting, DraftHeadKind.PerToken),
+                     (new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.NGram }, DraftHeadKind.None),
+                     (SpeculationOptions.Disabled, DraftHeadKind.None),
+                 })
+        {
+            var context = new TensorSharp.Models.Architecture.ModelCreateContext(path, BackendType.Cpu, probe: null) { Speculation = options };
+            using var model = Assert.IsType<Glm5NextRuntimeModel>(GlmDsaArchitecture.CreateRuntimeModel(context));
+            Assert.Equal(want, model.DraftHeadKind);
+        }
+    }
+
+    private sealed record Footprint(SortedDictionary<string, long> Weights, long KvPerToken, List<float[]> Outputs)
+    {
+        public long WeightBytes => Weights.Values.Sum();
+    }
+
+    /// <summary>The load's weights, its K/V bytes a token in the slot, and the trunk's 31 greedy outputs on a 48-token prompt.</summary>
+    private static Footprint Measure(Glm5NextRuntimeModel model)
+    {
+        int[] prompt = Glm5NextGoldens.Tokens(48, 0x1B873593u);
+        float[] last = (float[])model.ForwardRefill(prompt).Clone();
+        var outputs = new List<float[]> { last };
+        for (int i = 0; i < 30; i++)
+        {
+            last = (float[])model.Forward(new[] { Glm5NextGoldens.ArgMax(last) }).Clone();
+            outputs.Add(last);
+        }
+        return new Footprint(model.LoadedWeightBytesForTests(), model.KvCacheFootprint().BytesPerToken, outputs);
     }
 
     // ---------------------------------------------------------------- lossless through the speculative decoder

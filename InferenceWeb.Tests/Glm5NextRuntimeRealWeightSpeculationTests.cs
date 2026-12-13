@@ -46,8 +46,10 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
 
     private static StandardDecoderModel Runtime()
     {
+        // Loaded to draft with the NextN head (--spec: decision D25 loads the block only then); the plain and n-gram arms run on
+        // the same load.
         var model = (StandardDecoderModel)GlmDsaArchitecture.CreateRuntimeModel(
-            Environment.GetEnvironmentVariable(EnvModel), Backend, layerSplitDegree: Stages);
+            Environment.GetEnvironmentVariable(EnvModel), Backend, layerSplitDegree: Stages, speculation: Glm5NextRuntimeSpeculationTests.Drafting);
         Assert.IsType<Glm5NextRuntimeModel>(model);
         return model;
     }

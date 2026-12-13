@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using TensorSharp.Graph;
+using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Models
 {
@@ -35,7 +36,8 @@ namespace TensorSharp.Models
     /// </list>
     /// The checkpoint's NextN (MTP) block (<c>blk.{trunk layers}</c>, <c>nextn_predict_layers</c>) is the runtime's draft layer
     /// (stage S5, design §3.8, Glm5NextRuntimeModel.NextN.cs): the shared NextN head (StandardDecoderModel.Draft.cs) drafts with
-    /// it, one plain-residual MLA + pooled-DSA + MoE layer whose K = V rows and indexer rows live in the request's slot.
+    /// it, one plain-residual MLA + pooled-DSA + MoE layer whose K = V rows and indexer rows live in the request's slot. It loads
+    /// only when the operator's speculation drafts with a per-token head (decision D25); otherwise the model is the trunk alone.
     /// The <c>glm5next</c> descriptor still builds the legacy model; this family is built through
     /// <see cref="GlmDsaArchitecture.CreateRuntimeModel"/> (tests) until stage S10 switches the descriptor.
     /// </summary>
@@ -58,10 +60,16 @@ namespace TensorSharp.Models
         /// saved inputs (the family's, D3), to hold the two forms to each other.</summary>
         private readonly bool _kdaVerifySnapshots;
 
+        /// <param name="speculation">The operator's speculative decoding (the host's <c>--spec</c>, <c>--spec-type</c>; the
+        /// loader's <c>ModelCreateContext.Speculation</c>): the checkpoint's NextN block loads, as the draft layer, only when it
+        /// drafts with a per-token head (<see cref="SpeculationOptions.DraftsWith"/>; decision D25). Null: as
+        /// <see cref="SpeculationOptions.Disabled"/>, the trunk alone.</param>
         internal Glm5NextRuntimeModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
-            int layerSplitDegree = 1, bool kdaVerifySnapshotsForTests = false)
+            int layerSplitDegree = 1, SpeculationOptions speculation = null, bool kdaVerifySnapshotsForTests = false)
             : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree)
         {
+            // First: DraftLayerCount reads it, and through it the weights, caches and geometry below.
+            _draftsWithNextN = (speculation ?? SpeculationOptions.Disabled).DraftsWith(DraftHeadKind.PerToken);
             _kdaVerifySnapshots = kdaVerifySnapshotsForTests;
             string fileArch = _gguf.GetString("general.architecture") ?? FamilyId;
             if (!GlmDsaModel.IsFlashArchitecture(fileArch))
@@ -103,7 +111,7 @@ namespace TensorSharp.Models
                 $"Model: {fileArch} ({Family}), Layers={p.Layers} ({kda} KDA, {p.Layers - kda} NoPE MLA + pooled DSA), Hidden={p.Hidden}, " +
                 $"Heads={p.Heads} (KDA {p.Heads}x{p.KdaDim}, conv {p.ConvKernel}; MLA latent {p.KvLora}, q rank {p.QLora}, scale " +
                 $"1/sqrt({p.KeyMla})), indexer {p.IndexerHeads}x{p.IndexerDim} top-k {p.IndexerTopK} in pools of {p.Kpool}, hc={p.Hc} " +
-                $"(Sinkhorn {p.Sinkhorn}), Vocab={Config.VocabSize}{(DraftLayerCount > 0 ? $"; NextN block {p.Layers} (draft layer)" : "")}"));
+                $"(Sinkhorn {p.Sinkhorn}), Vocab={Config.VocabSize}{NextNLoadNote(p)}"));
 
             InitializeDecoder(p.KvLora, p.KvLora, string.Create(CultureInfo.InvariantCulture,
                 $"{FamilyId}|{p.Layers}|{p.Hidden}|{p.Heads}|{p.KdaDim}|{p.ConvKernel}|{p.KvLora}|{p.QLora}|{p.KeyMla}|{p.ValueMla}|" +

@@ -5,6 +5,8 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 
+using TensorSharp.Runtime.Speculative;
+
 namespace TensorSharp.Models
 {
     /// <summary>
@@ -32,11 +34,31 @@ namespace TensorSharp.Models
     /// <c>attention.indexer.index_share_mtp</c> (true in GLM-5.3 Flash) allows chained draft steps after the first to reuse the
     /// first one's pool selection; the head selects with its own indexer on every step instead (as Magnitude does), which the
     /// flag allows and which leaves the target's outputs unchanged (only the drafts can differ).
+    /// <para>
+    /// <b>Loaded only to draft with</b> (decision D25): the block is one more MLA + 288-expert layer of weights (about 2-3% of the
+    /// real model) and (512 + 256) x 2 more bytes of K = V and indexer rows a token in every slot (+9.1% of the trunk's), which a
+    /// run that never drafts with it must not pay (design §6.3: KV per token at most the legacy's). It loads when the operator's
+    /// speculation drafts with a per-token head (<see cref="SpeculationOptions.DraftsWith"/>: <c>--spec</c>, <c>--spec-type</c>
+    /// <c>auto</c> or <c>draft-head</c>); otherwise none of its tensors are read and no slot holds its rows, and the model is the
+    /// trunk alone, as a checkpoint without the block would load.
+    /// </para>
     /// </summary>
     internal sealed partial class Glm5NextRuntimeModel
     {
-        /// <summary>The first NextN block is the draft layer (later ones, none in the published files, are not read).</summary>
-        protected override int DraftLayerCount => Spec.NextN > 0 ? 1 : 0;
+        /// <summary>Whether the operator's speculation drafts with a per-token head (D25): the NextN block loads only then.</summary>
+        private readonly bool _draftsWithNextN;
+
+        /// <summary>The first NextN block is the draft layer when the run drafts with it (later ones, none in the published files,
+        /// are not read); none otherwise (D25).</summary>
+        protected override int DraftLayerCount => Spec.NextN > 0 && _draftsWithNextN ? 1 : 0;
+
+        /// <summary>The model line's account of the NextN block: loaded as the draft layer, or left unread and why (a later
+        /// speculation request that wants the head declines and points here).</summary>
+        private string NextNLoadNote(Glm5NextSpec p)
+            => p.NextN <= 0 ? ""
+                : DraftLayerCount > 0 ? $"; NextN block {p.Layers} (draft layer)"
+                : $"; NextN block {p.Layers} not loaded (no speculation drafts with it; --spec with --spec-type auto or draft-head " +
+                  "loads it)";
 
         /// <summary>Whether <paramref name="layer"/> is the NextN block (past the trunk).</summary>
         private bool IsNextNLayer(int layer) => layer >= Spec.Layers;
@@ -53,6 +75,17 @@ namespace TensorSharp.Models
         };
 
         protected override string[] DraftLayerWeights => NextNWeights;
+
+        /// <summary>Tests (D25): every weight the load kept, by name, with its bytes (a host or device tensor's storage, a quantized
+        /// weight's or an expert stack's raw bytes).</summary>
+        internal System.Collections.Generic.SortedDictionary<string, long> LoadedWeightBytesForTests()
+        {
+            var bytes = new System.Collections.Generic.SortedDictionary<string, long>(System.StringComparer.Ordinal);
+            foreach (var (name, tensor) in _weights) bytes[name] = tensor.Storage.ByteLength;
+            foreach (var (name, weight) in _quantWeights) bytes[name] = weight.RawBytes;
+            foreach (var (name, stack) in _stackedExpertWeights) bytes[name] = stack.TotalRawBytes;
+            return bytes;
+        }
 
         /// <summary>Tests: the active request's KDA states' bytes: the live ones (conv windows and delta states) and a verify
         /// window's buffers (saved inputs or snapshots, and the conv history), over its KDA layers.</summary>
