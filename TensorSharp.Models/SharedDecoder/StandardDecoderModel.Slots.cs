@@ -736,6 +736,7 @@ namespace TensorSharp.Models
                 || _slotPool?.Exists(p => !p.DeviceCopiesDropped) == true) return;
             long need = SlotDeviceBytes(capacity);
             long deficit = SlotDeficit(capacity);
+            LogGgmlDeviceHoldings($"{requestId}'s slot ({need >> 20} MiB, {deficit >> 20} MiB short)");
             if (deficit > 0)
                 throw new SequenceSlotUnavailableException(
                     $"{Config.Architecture}: no device memory for another request's slot ({need / 1048576.0:F0} MB, " +
@@ -1372,9 +1373,36 @@ namespace TensorSharp.Models
             ForgetDeferredGraphs();
             if (SlotInvariantChecksForTests) CheckSlotShareInvariants();
             // A chunk of a request's prompt is a call of the family's row replay (StandardDecoderModel.RowReplay.cs).
+            int[] lengths = SlotLengths(requestIds);
             Slot[] calls = BeginSlotReplayCalls(requestIds, chunks, starts);
             try { return TryForwardSlotsInCalls(requestIds, chunks, starts, outLogits, features, rowIO); }
+            // Every retry in smaller pieces found no memory for some of them: the rows each request ran (pieces before the
+            // failing one may have), so the executor completes those and takes the rest again later.
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            {
+                throw new DeviceMemoryExhaustedException(ex.Message, ex is DeviceMemoryExhaustedException inner ? inner.InnerException ?? ex : ex,
+                    RowsRunSince(requestIds, lengths));
+            }
             finally { EndSlotReplayCalls(calls); }
+        }
+
+        /// <summary>Each request's slot length (-1: no slot).</summary>
+        private int[] SlotLengths(IReadOnlyList<string> requestIds)
+        {
+            var lengths = new int[requestIds.Count];
+            for (int s = 0; s < requestIds.Count; s++)
+                lengths[s] = TryGetSlot(requestIds[s], out Slot slot) ? slot.Length : -1;
+            return lengths;
+        }
+
+        /// <summary>The rows each request's slot gained since <paramref name="lengths"/> were read.</summary>
+        private Dictionary<string, int> RowsRunSince(IReadOnlyList<string> requestIds, int[] lengths)
+        {
+            var rows = new Dictionary<string, int>(StringComparer.Ordinal);
+            int[] now = SlotLengths(requestIds);
+            for (int s = 0; s < requestIds.Count; s++)
+                if (lengths[s] >= 0 && now[s] > lengths[s]) rows[requestIds[s]] = now[s] - lengths[s];
+            return rows;
         }
 
         private bool TryForwardSlotsInCalls(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
@@ -1403,8 +1431,18 @@ namespace TensorSharp.Models
                 {
                     FreeGraphMemory();
                     int half = requestIds.Count / 2;
-                    // The halves pass the same checks the whole did, so each runs or throws: none declines.
-                    return ForwardPart(0, half) && ForwardPart(half, requestIds.Count - half);
+                    // The halves pass the same checks the whole did, so each runs or throws: none declines. A first half that
+                    // finds no memory ran nothing; the second still runs, so the step makes what progress it can (the caller
+                    // learns each request's rows from its slot, DeviceMemoryExhaustedException.RowsRun).
+                    bool first;
+                    try { first = ForwardPart(0, half); }
+                    catch (InvalidOperationException part) when (IsGraphAllocationFailure(part))
+                    {
+                        try { ForwardPart(half, requestIds.Count - half); }
+                        catch (InvalidOperationException other) when (IsGraphAllocationFailure(other)) { }
+                        throw;
+                    }
+                    return first && ForwardPart(half, requestIds.Count - half);
                 }
                 catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count == 1
                                                               && CanonicalGreedyPrefillChunk == 0
@@ -1438,10 +1476,13 @@ namespace TensorSharp.Models
                     logits[i] = outLogits[from + i];
                     if (partFeatures != null) partFeatures[i] = features[from + i];
                 }
-                bool ran = TryForwardSlots(ids, parts, partStarts, logits, partFeatures, rowIO?.Slice(from, count));
-                Array.Copy(logits, 0, outLogits, from, count);
-                if (partFeatures != null) Array.Copy(partFeatures, 0, features, from, count);
-                return ran;
+                try { return TryForwardSlots(ids, parts, partStarts, logits, partFeatures, rowIO?.Slice(from, count)); }
+                finally
+                {
+                    // Also where a piece of the part found no memory: the requests whose rows ran keep their outputs.
+                    Array.Copy(logits, 0, outLogits, from, count);
+                    if (partFeatures != null) Array.Copy(partFeatures, 0, features, from, count);
+                }
             }
         }
 
@@ -1588,6 +1629,7 @@ namespace TensorSharp.Models
         /// device copies.</summary>
         private protected void FreeGraphMemory()
         {
+            LogGgmlDeviceHoldings("graph memory short");
             ClearGraphCache();
             if (IsGgmlBackend) GgmlBasicOps.ReleaseKeptArenas();
             DropIdleSlotDeviceCopies();

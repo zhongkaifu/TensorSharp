@@ -792,6 +792,88 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     [InlineData(true)]
     public Task MtpSpeculationOnDirectCudaMatchesPlain(bool qsa) => AssertMtpSpeculation(qsa, BackendType.Cuda);
 
+    /// <summary>An MTP head step that finds no device memory for its graph even after the model freed its cached graphs is
+    /// given up: the speculator proposes what it drafted before it (possibly nothing) and the requests' streams stay plain
+    /// greedy's, alone and three at once. It had failed the request (Qwen3.8 Flash Next on an A40, four MTP requests at once).</summary>
+    [Fact]
+    public async Task MtpDraftStepsWithoutDeviceMemoryLeaveThePlainStreams()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        (string target, string mtp) = SpecFixtures(qsa: true);
+        var options = new TensorSharp.Runtime.Speculative.SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = TensorSharp.Runtime.Speculative.SpeculatorRegistry.DraftHead, MaxDraftTokens = 3, MinDraftProb = 0,
+        };
+        var models = new List<Qwen4ExpRuntimeModel>();
+        await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(() =>
+        {
+            var model = new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draftModelPath: mtp);
+            // Every eighth draft-layer run and the retry after it find no memory: that step is lost, the next ones run.
+            int runs = 0;
+            model.DraftAllocationFailureForTests = () => ++runs % 8 is 5 or 6;
+            models.Add(model);
+            return model;
+        }, options, "qwen4exp mtp draft without memory");
+        Assert.True(models.Sum(m => m.DraftStepsLostToMemory) > 0, "no draft step was given up");
+    }
+
+    /// <summary>A step of several requests that finds no device memory for some of them even in pieces completes the rows
+    /// that ran and takes the rest again at a later step (a decode row keeps the token it drew) instead of failing the
+    /// requests with the error: every request answers its whole budget, its stream the one it gives without the shortage.</summary>
+    [Fact]
+    public async Task StepsWithoutDeviceMemoryRunTheirRestLaterInsteadOfFailing()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string target = Fixture(qsa: true);
+        int[][] prompts =
+        {
+            Enumerable.Range(0, 24).Select(i => 40 + i % 6).ToArray(),
+            Enumerable.Range(0, 19).Select(i => 50 + (i * 5) % 9).ToArray(),
+            Enumerable.Range(0, 27).Select(i => 44 + i % 4).ToArray(),
+        };
+        const int maxNew = 12;
+        async Task<int[][]> Serve(int failures, Func<IReadOnlyList<string>, int[], bool> fail)
+        {
+            using var model = new Qwen4ExpRuntimeModel(target, BackendType.Cpu);
+            int injected = 0;
+            if (failures > 0)
+                model.ForwardAllocationFailureForTests = (ids, counts) => injected < failures && fail(ids, counts) && ++injected > 0;
+            var cfg = new TensorSharp.Runtime.Scheduling.SchedulerConfig
+            {
+                MaxNumBatchedTokens = 256, MaxNumRunningSequences = 4, MaxPrefillChunkSize = 16, NumBlocks = 64, BlockSize = 16,
+                EnablePrefixCaching = false, StopRepetition = false,
+            };
+            using var engine = new TensorSharp.Runtime.Scheduling.InferenceEngine(model, cfg,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+            var gate = new TensorSharp.Runtime.Scheduling.ComputeGate();
+            gate.Close();
+            engine.ComputeGate = gate;
+            var handles = prompts.Select((p, i) => engine.SubmitRequest(new TensorSharp.Runtime.Scheduling.SequenceState($"req{i}", p, maxNew,
+                cfg.BlockSize, SamplingConfig.Greedy))).ToList();
+            gate.Open();
+            int[][] outputs = await Task.WhenAll(handles.Select(async h =>
+            {
+                var tokens = new List<int>();
+                await foreach (int t in h.Tokens.ReadAllAsync()) tokens.Add(t);
+                await h.Completion;
+                return tokens.ToArray();
+            })).WaitAsync(TimeSpan.FromMinutes(3));
+            Assert.Equal(failures, injected);
+            return outputs;
+        }
+        int[][] plain = await Serve(0, null);
+        // Request 1's decode rows find no memory beside other requests, whole and in pieces, twelve times.
+        int[][] decodes = await Serve(12, (ids, counts) => ids.Contains("req1") && counts.All(c => c == 1));
+        // Prompt chunks that carry request 2 find none either, five times: its leading pieces run, the rest later.
+        int[][] prompted = await Serve(5, (ids, counts) => ids.Contains("req2") && counts.Any(c => c > 1));
+        for (int r = 0; r < prompts.Length; r++)
+        {
+            Assert.Equal(maxNew, plain[r].Length);
+            Assert.Equal(plain[r], decodes[r]);
+            Assert.Equal(plain[r], prompted[r]);
+        }
+    }
+
     /// <summary>The first decode step after a prompt drafts with the MTP head the trunk keeps in step, from the carry (the
     /// hyper-connection streams it chains) the prompt's plain steps left with it, and the speculating streams are plain
     /// decoding's: through the engine's unified step and through a context armed after a plain prompt.</summary>

@@ -267,6 +267,15 @@ namespace tsg
 
     ggml_backend_buffer_type_t reuse_buffer_type_inner(const ReuseBufferType* type) { return type ? type->inner : nullptr; }
 
+    long long kept_arena_bytes()
+    {
+        long long bytes = 0;
+        std::lock_guard<std::mutex> lock(g_reuse_mu);
+        for (ReuseBufferType* t : g_types)
+            if (t->kept != nullptr) bytes += (long long)ggml_backend_buffer_get_size(t->kept);
+        return bytes;
+    }
+
     void reuse_buffer_type_trim(ReuseBufferType* type)
     {
         if (type == nullptr) return;

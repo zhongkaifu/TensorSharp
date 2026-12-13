@@ -1606,6 +1606,7 @@ namespace TensorSharp.Models
         /// </summary>
         private void ReportRequestGraphs(string requestId)
         {
+            LogGgmlDeviceHoldings($"{requestId} ended");
             int builds = GraphBuilds - _reportedGraphBuilds, clears = GraphCacheClears - _reportedGraphClears;
             _reportedGraphBuilds = GraphBuilds;
             _reportedGraphClears = GraphCacheClears;

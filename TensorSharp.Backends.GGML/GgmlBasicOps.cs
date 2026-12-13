@@ -2139,6 +2139,20 @@ namespace TensorSharp.GGML
             catch (EntryPointNotFoundException) { return 0; }
         }
 
+        /// <summary>The device bytes the shared compute arenas of the active device hold now (diagnostics): the one-shot
+        /// graphs' reused allocator (a prompt step's arena), the per-op reuse buffer, the MoE-offload streaming graphs'
+        /// allocator, and the graph slots' kept arenas; zeros where the native library predates the export.</summary>
+        public static unsafe (long Prompt, long PerOp, long MoeStream, long Kept) SharedArenaBytes()
+        {
+            long* values = stackalloc long[4];
+            try
+            {
+                if (GgmlNative.TSGgml_SharedArenaBytes(values, 4) < 4) return default;
+            }
+            catch (EntryPointNotFoundException) { return default; }
+            return (values[0], values[1], values[2], values[3]);
+        }
+
         /// <summary>Process totals of MoE expert offload (TSGgml_MoeOffloadCounters): tier hits, window reads, host
         /// overflow routes, background reads, adaptive swaps, host kernel ns, host kernel calls, host-computed slots,
         /// explicit expert I/O bytes. Monotonic; touches no backend.</summary>

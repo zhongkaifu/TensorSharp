@@ -1133,6 +1133,8 @@ namespace tsg
     ggml_backend_buffer_type_t reuse_buffer_type_get(ReuseBufferType* type);
     ggml_backend_buffer_type_t reuse_buffer_type_inner(const ReuseBufferType* type);
     // Frees the kept buffer.
+    // The bytes of every reusing type's kept arena (diagnostics: TSGgml_SharedArenaBytes).
+    long long kept_arena_bytes();
     void reuse_buffer_type_trim(ReuseBufferType* type);
     void reuse_buffer_type_release(ReuseBufferType* type);
     void moe_hot_tier_bind(const MoeHotTier& tier, int part, ggml_tensor* tensor);

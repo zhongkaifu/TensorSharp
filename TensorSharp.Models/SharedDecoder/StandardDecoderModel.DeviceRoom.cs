@@ -395,6 +395,55 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>TS_GGML_LOG_VRAM=1 or 2: <see cref="LogGgmlDeviceHoldings"/> reports.</summary>
+        private static readonly bool GgmlVramLog = Environment.GetEnvironmentVariable("TS_GGML_LOG_VRAM") is "1" or "2";
+
+        /// <summary>
+        /// Diagnostic (TS_GGML_LOG_VRAM=1): what holds one GGML device's memory beside the weights, by kind - the running,
+        /// retained and pooled slots (their verify buffers apart), the graphs kept for replay (each keeps its own compute
+        /// arena), the shared arenas (a prompt step's, the per-op buffer, the MoE streaming graphs', the graph slots' kept
+        /// ones) - beside the device reading.
+        /// </summary>
+        private void LogGgmlDeviceHoldings(string label)
+        {
+            if (!GgmlVramLog || !IsGgmlBackend) return;
+            try
+            {
+                var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+                string Group(IEnumerable<Slot> slots)
+                {
+                    long bytes = 0, spec = 0;
+                    int count = 0;
+                    foreach (Slot slot in slots)
+                    {
+                        if (slot?.K == null || !seen.Add(slot.K)) continue;
+                        count++;
+                        bytes += SlotStorageBytes(slot);
+                        if (slot.Recurrent != null)
+                            foreach (RecurrentState[] layer in slot.Recurrent)
+                                if (layer != null)
+                                    foreach (RecurrentState state in layer)
+                                        if (state != null) spec += state.SpecBufferBytes;
+                    }
+                    return string.Create(CultureInfo.InvariantCulture, $"{count} = {Mib(bytes)} MiB (verify buffers {Mib(spec)})");
+                }
+                long graphBytes = 0;
+                foreach (CachedGraph entry in _graphCache.Values) graphBytes += entry.ComputeBytes;
+                var arenas = TensorSharp.GGML.GgmlBasicOps.SharedArenaBytes();
+                string device = DeviceMemoryProbe() is { } m
+                    ? string.Create(CultureInfo.InvariantCulture, $"{Mib(m.Free)} MiB free of {Mib(m.Total)}") : "unread";
+                Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"[vram-hold] {Config.Architecture} {label}: running {Group(_slots?.Values ?? Enumerable.Empty<Slot>())}; " +
+                    $"retained {Group(_retainedSlots?.Values ?? Enumerable.Empty<Slot>())}; pooled {Group(_slotPool ?? Enumerable.Empty<Slot>())}; " +
+                    $"graphs {_graphCache.Count} = {Mib(graphBytes)} MiB; prompt arena {Mib(arenas.Prompt)} MiB, per-op {Mib(arenas.PerOp)}, " +
+                    $"moe stream {Mib(arenas.MoeStream)}, kept {Mib(arenas.Kept)}; device {device}"));
+            }
+            catch (Exception)
+            {
+                // Diagnostics must never break inference.
+            }
+        }
+
         /// <summary>Gives back idle drafter rings for <paramref name="shortBy"/> bytes of room (ModelBase.ReleaseIdleDFlashRings,
         /// counted as stage 4) and returns the free bytes after them.</summary>
         private long ReleaseRingsForRoom(long shortBy, long free, RoomUse use)
@@ -470,6 +519,9 @@ namespace TensorSharp.Models
             if (also != null) running.Add(also);
             return running.ToArray();
         }
+
+        /// <summary>Tests: the slots requests run on.</summary>
+        internal int RunningSlotCountForTests => RunningSlots().Length;
 
         /// <summary>A slot's caches' and states' device bytes.</summary>
         private long SlotStorageBytes(Slot slot)

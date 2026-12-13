@@ -2383,6 +2383,13 @@ namespace TensorSharp.Runtime.Scheduling
                         seq.AppendOutputToken(slot.Token);
                         batch.Add((work, new[] { slot.Token }, start, slot.Token, null, slot.Row));
                     }
+                    else if (seq.OutputTokenAwaitsForward)
+                    {
+                        // Drawn and committed for a step that found no device memory: forwarded now as it is.
+                        int token = seq.OutputTokens[^1];
+                        decoders++;
+                        batch.Add((work, new[] { token }, start, token, null, null));
+                    }
                     else
                     {
                         long drawn = Stopwatch.GetTimestamp();
@@ -2424,6 +2431,33 @@ namespace TensorSharp.Runtime.Scheduling
                 stepRows += tokens[i].Length;
             }
             var lastLogits = new float[batch.Count][];
+            // Where the step found no device memory even in pieces: the rows of each request that ran (null: every row ran).
+            int[]? ran = null;
+            bool Forward(Func<bool> forward)
+            {
+                try { return forward(); }
+                catch (DeviceMemoryExhaustedException ex) when (ex.RowsRun != null && DefersForDeviceMemory(ex.RowsRun, ids))
+                {
+                    ran = new int[ids.Length];
+                    for (int i = 0; i < ids.Length; i++) ran[i] = Math.Clamp(ex.RowsRun.GetValueOrDefault(ids[i]), 0, tokens[i].Length);
+                    NoteMemoryDeferral(ids, ran, tokens, ex);
+                    return true;
+                }
+            }
+            // A request whose rows did not all run: what ran completes (a prompt chunk's leading rows), the rest is taken
+            // again at a later step - a decode row keeps the token it drew (it was never streamed).
+            bool Deferred(int i)
+            {
+                if (ran == null || ran[i] >= tokens[i].Length) return false;
+                var seq = batch[i].Work.Sequence;
+                if (ran[i] > 0) CompleteUnified(seq, ran[i], -1, null, 0, results);
+                else
+                {
+                    if (batch[i].Sampled >= 0) seq.OutputTokenAwaitsForward = true;
+                    results.Add(SequenceStepResult.NoOp(seq));
+                }
+                return true;
+            }
             // A prompt-conditioned drafter's chunks come back with the features of the rows its context needs.
             float[][]? features = null;
             for (int i = 0; i < batch.Count; i++)
@@ -2456,8 +2490,8 @@ namespace TensorSharp.Runtime.Scheduling
                         && GreedyOnDevice(item.Work.Sequence.GetOrCreateSampler(), model, ref suppressed)))
                 {
                     var next = new int[batch.Count];
-                    if (suppressed is { Count: > 0 } ? model.TryForwardUnifiedGreedy(ids, tokens, starts, next, suppressed)
-                        : model.TryForwardUnifiedGreedy(ids, tokens, starts, next))
+                    if (Forward(() => suppressed is { Count: > 0 } ? model.TryForwardUnifiedGreedy(ids, tokens, starts, next, suppressed)
+                        : model.TryForwardUnifiedGreedy(ids, tokens, starts, next)))
                     {
                         RecordStepPhase(s_phaseIssue, started, stepRows);
                         long ticks = (Stopwatch.GetTimestamp() - started) / batch.Count;
@@ -2465,6 +2499,7 @@ namespace TensorSharp.Runtime.Scheduling
                             ReportBatchedFusedDecodeSuccess(batch.Count);
                         for (int i = 0; i < batch.Count; i++)
                         {
+                            if (Deferred(i)) continue;
                             var seq = batch[i].Work.Sequence;
                             CompleteUnified(seq, tokens[i].Length, batch[i].Sampled, null, ticks, results);
                             seq.PendingDeviceToken = next[i];
@@ -2480,7 +2515,7 @@ namespace TensorSharp.Runtime.Scheduling
                     && GreedyRows(batch, model, out bool[] greedyRows, out IReadOnlyList<int>? rowSuppressed))
                 {
                     var next = new int[batch.Count];
-                    if (model.TryForwardUnifiedGreedyRows(ids, tokens, starts, greedyRows, next, lastLogits, rowSuppressed))
+                    if (Forward(() => model.TryForwardUnifiedGreedyRows(ids, tokens, starts, greedyRows, next, lastLogits, rowSuppressed)))
                     {
                         RecordStepPhase(s_phaseIssue, started, stepRows);
                         long ticks = (Stopwatch.GetTimestamp() - started) / batch.Count;
@@ -2488,6 +2523,7 @@ namespace TensorSharp.Runtime.Scheduling
                         GreedyRowStepsForTests++;
                         for (int i = 0; i < batch.Count; i++)
                         {
+                            if (Deferred(i)) continue;
                             var seq = batch[i].Work.Sequence;
                             CompleteUnified(seq, tokens[i].Length, batch[i].Sampled, greedyRows[i] ? null : lastLogits[i], ticks, results);
                             if (!greedyRows[i]) continue;
@@ -2505,18 +2541,32 @@ namespace TensorSharp.Runtime.Scheduling
                     && !_stepAdapterActive && !_cbDebug && !FirstTokenLogitsDump.IsArmed
                     && batch.TrueForAll(item => item.Work.IsPrefill && item.Row == null && item.Work.Sequence.MediaSpans.Count == 0
                         && MorePromptFollows(item.Work.Sequence, item.Start + item.Tokens.Length))
-                    && model.TryForwardUnifiedRows(ids, tokens, starts, new float[batch.Count][], new bool[batch.Count],
-                        lastLogits, new float[batch.Count][]);
-                if (!forwardedWithoutLogits && !model.TryForwardUnified(ids, tokens, starts, lastLogits, features))
+                    && Forward(() => model.TryForwardUnifiedRows(ids, tokens, starts, new float[batch.Count][], new bool[batch.Count],
+                        lastLogits, new float[batch.Count][]));
+                if (!forwardedWithoutLogits && !Forward(() => model.TryForwardUnified(ids, tokens, starts, lastLogits, features)))
                     throw new InvalidOperationException("the model declined a unified step whose slots it had prepared");
                 RecordStepPhase(s_phaseIssue, started, stepRows);
                 long ticksPerSequence = (Stopwatch.GetTimestamp() - started) / batch.Count;
                 if (batch.Count >= 2) ReportBatchedFusedDecodeSuccess(batch.Count);
                 if (features != null)
-                    CommitPromptFeatures(batch.ConvertAll(item => (item.Work.Sequence, item.Tokens, item.Start, item.Drafter)), features);
+                {
+                    // Only the chunks whose rows all ran hand their features on.
+                    var whole = new List<(SequenceState, int[], int, SpecSeqContext?)>(batch.Count);
+                    var wholeFeatures = new List<float[]>(batch.Count);
+                    for (int i = 0; i < batch.Count; i++)
+                        if (ran == null || ran[i] >= tokens[i].Length)
+                        {
+                            whole.Add((batch[i].Work.Sequence, batch[i].Tokens, batch[i].Start, batch[i].Drafter));
+                            wholeFeatures.Add(features[i]);
+                        }
+                    CommitPromptFeatures(whole, ran == null ? features : wholeFeatures.ToArray());
+                }
                 for (int i = 0; i < batch.Count; i++)
+                {
+                    if (Deferred(i)) continue;
                     CompleteUnified(batch[i].Work.Sequence, tokens[i].Length, batch[i].Sampled,
                         forwardedWithoutLogits ? null : lastLogits[i], ticksPerSequence, results);
+                }
             }
             catch (Exception ex)
             {
@@ -2525,6 +2575,35 @@ namespace TensorSharp.Runtime.Scheduling
                     FailUnified(item.Work.Sequence, ex, results);
             }
         }
+
+        /// <summary>
+        /// Whether a unified step that found no device memory even in pieces (<see cref="DeviceMemoryExhaustedException"/>)
+        /// completes what ran and takes the rest again later instead of failing its requests: some of its rows ran, or requests
+        /// outside it run (their progress, and their ends, free memory). A step of every running request of which nothing ran
+        /// would only find the same device again, so it fails as before.
+        /// </summary>
+        private bool DefersForDeviceMemory(IReadOnlyDictionary<string, int> rowsRun, string[] ids)
+        {
+            foreach (string id in ids)
+                if (rowsRun.GetValueOrDefault(id) > 0) return true;
+            return _scheduler.RunningCount > ids.Length;
+        }
+
+        private void NoteMemoryDeferral(string[] ids, int[] ran, int[][] tokens, Exception ex)
+        {
+            int waiting = 0;
+            for (int i = 0; i < ids.Length; i++)
+                if (ran[i] < tokens[i].Length) waiting++;
+            MemoryDeferrals += waiting;
+            if (Interlocked.Increment(ref _memoryDeferralsReported) <= 4)
+                _logger.LogWarning("No device memory for part of a step ({Waiting} of {Count} request(s) did not run all their rows: {Reason}); " +
+                    "they run at a later step, as the other requests progress and finish.", waiting, ids.Length, ex.Message);
+        }
+
+        private int _memoryDeferralsReported;
+
+        /// <summary>Requests whose rows a unified step left for a later step for lack of device memory (tests).</summary>
+        internal int MemoryDeferrals { get; private set; }
 
         private static bool CanPickFirstTokenOnDevice(SequenceState sequence, int start, int rows)
             // A single-row chunk shares the decode shape and has no explicit prompt marker in this forward.
@@ -2621,6 +2700,7 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 var seq = work.Sequence;
                 if (work.IsPrefill || seq.StepDriver != null || (handled != null && handled.Contains(seq.RequestId)) || seq.LastLogits == null
+                    || seq.OutputTokenAwaitsForward
                     || (seq.EarlyFirstToken >= 0 && seq.OutputTokens.Count == 0)
                     || (seq.PendingDeviceToken.HasValue && seq.PendingDevicePosition == seq.NumComputedTokens))
                     continue;
@@ -2751,8 +2831,9 @@ namespace TensorSharp.Runtime.Scheduling
             foreach (var work in prepared)
             {
                 var seq = work.Sequence;
+                // A token awaiting its forward (its step found no device memory) is forwarded plainly first.
                 if (!work.IsPrefill && seq.NumComputedTokens > 0 && CanSpeculate(seq) && seq.StepDriver == null
-                    && !_fusedSpecDeclined.Contains(seq.RequestId))
+                    && !_fusedSpecDeclined.Contains(seq.RequestId) && !seq.OutputTokenAwaitsForward)
                     (speculating ??= new List<ScheduledSequenceWork>()).Add(work);
             }
             return speculating;
@@ -2764,6 +2845,7 @@ namespace TensorSharp.Runtime.Scheduling
             bool prefill = sampled < 0;
             seq.LastLogits = logits;
             seq.AdvanceComputedTokens(forwarded);
+            if (!prefill) seq.OutputTokenAwaitsForward = false;
             if (prefill)
                 MaybeCheckpointSharedPrefix(seq);
             if (!seq.FirstTokenAt.HasValue && sampled >= 0)
