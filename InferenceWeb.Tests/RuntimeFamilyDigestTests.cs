@@ -18,7 +18,8 @@ namespace InferenceWeb.Tests;
 
 /// <summary>
 /// A before/after instrument for changes to the shared decoder runtime that must leave every family's arithmetic alone
-/// (the Muse-Glimmer migration's runtime hooks, docs/design/muse-glimmer-unified.md stage S1): each runtime family's
+/// (the Muse-Glimmer migration's runtime hooks, docs/design/muse-glimmer-unified.md stage S1; GLM-5.3 Flash's shared pieces,
+/// docs/design/glm53flash-unified.md stage S1, which added DeepSeek V4.1 and Qwen 3.8's QSA past its budget): each runtime family's
 /// synthetic fixture runs a fixed script on the managed backend, the pinned GGML backend and MLX, as whole-step programs and
 /// on the per-op path, and the SHA-256 of every forward's logits is printed. Two builds that print the same lines computed
 /// the same bytes. A Bench test: it asserts nothing about the values, only that the script runs (or fails the same way).
@@ -49,16 +50,18 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
             "qwen35-moe" => new Qwen35MoeSyntheticModelBuilder { Layers = 8 }.Write(path),
             "lfm3-dense" => new Lfm3SyntheticModelBuilder { UntiedOutput = true }.Write(path),
             "lfm3-tied" => new Lfm3SyntheticModelBuilder().Write(path),
-            "qwen4exp" => Qwen4ExpSyntheticModelBuilder.Write(path, indexerTopK: 64),
+            "qwen4exp" or "qwen4exp-sparse" => Qwen4ExpSyntheticModelBuilder.Write(path, indexerTopK: 64),
+            // Sinkhorn hyper-connections, the K=V head, the indexer and the clamped experts (the GLM-5.3 Flash stage S1 pieces).
+            "deepseek41" => DeepSeekGoldens.WriteFixture("v41", Directory.CreateDirectory(Path.Combine(_dir, family)).FullName),
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };
     }
 
     /// <summary>Prefill, decode, reset, a short prefill and decode: what every family's single-sequence path runs.</summary>
-    private static List<float[]> Script(ModelBase model)
+    private static List<float[]> Script(ModelBase model, int promptTokens = 40)
     {
         var rows = new List<float[]>();
-        int[] prompt = Enumerable.Range(0, 40).Select(i => 40 + (i * 11) % 150).ToArray();
+        int[] prompt = Enumerable.Range(0, promptTokens).Select(i => 40 + (i * 11) % 150).ToArray();
         rows.Add((float[])model.ForwardRefill(prompt).Clone());
         foreach (int token in new[] { 71, 72, 73, 74, 75, 76 })
             rows.Add((float[])model.Forward(new[] { token }).Clone());
@@ -84,6 +87,8 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
     [InlineData("lfm3-dense")]
     [InlineData("lfm3-tied")]
     [InlineData("qwen4exp")]
+    [InlineData("qwen4exp-sparse")]
+    [InlineData("deepseek41")]
     public void PrintLogitDigests(string family)
     {
         string path = Fixture(family);
@@ -100,7 +105,9 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
                     using ModelBase model = ModelBase.Create(path, backend);
                     var decoder = Assert.IsAssignableFrom<StandardDecoderModel>(model);
                     decoder.GraphLoweringEnabled = graphs;
-                    List<float[]> rows = Script(model);
+                    // "-sparse": a prompt past the family's sparse-attention budget (QSA's top_k + ratio - 1 = 67 cells here), so
+                    // the pooled selection runs in the prompt and in every decode step.
+                    List<float[]> rows = Script(model, family.EndsWith("-sparse", StringComparison.Ordinal) ? 100 : 40);
                     output.WriteLine($"{label}: graphRuns={(decoder.GraphRuns > 0 ? "yes" : "no")} " + string.Join(" ", rows.Select(Sha)));
                     ran++;
                 }
