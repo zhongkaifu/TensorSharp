@@ -18,15 +18,16 @@ using Xunit.Abstractions;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// The shared runtime's pooled selection (StandardDecoderModel.PooledSelection.cs) in GLM-5.3 Flash's layout
-/// (docs/design/glm53flash-unified.md G3, decision D5): cache rows [key | gate | pool key], the pool key kept in a pool's last
-/// row once the pool completes, pooled by the softmax over its members' gates (<see cref="GraphPooledKeys.SoftmaxGated"/>). Qwen
-/// 3.8's QSA runs the same mechanism in its own layout ([key | pool key], mean pooling; RuntimeFamilyDigestTests' qwen4exp-sparse
-/// and its suites). A toy family on the Mistral 3 synthetic fixture adds a pooled indexer to both attention layers (its keys and
-/// gates the layer input's first channels, its queries the next ones; pools of 4, top-k 8, so a row sees every cell up to 11
-/// cells and selects past them): its prompt and decode steps select, and each decode step advances its graph over the plan
-/// and the pool writes. Held to the pool keys computed again from the cached [key | gate] rows at every selection (D5's
-/// alternative), which an F32 cache makes the same values; an F16 cache rounds the kept pool keys once more, which is measured.
+/// The shared runtime's pooled selection (StandardDecoderModel.PooledSelection.cs) in its two forms, with GLM-5.3 Flash's
+/// pooling (docs/design/glm53flash-unified.md G3, decision D5): the softmax over a pool's members' gates
+/// (<see cref="GraphPooledKeys.SoftmaxGated"/>), the pool key either kept in the pool's last row once the pool completes (the
+/// kept form, rows [key | gate | pool key]; Qwen 3.8's QSA runs it with [key | pool key] and mean pooling, RuntimeFamilyDigestTests'
+/// qwen4exp-sparse and its suites) or pooled from the cached [key | gate] rows at every selection (the at-selection form GLM-5.3
+/// Flash runs, as its legacy executor does: D5). A toy family on the Mistral 3 synthetic fixture adds a pooled indexer to both
+/// attention layers (its keys and gates the layer input's first channels, its queries the next ones; pools of 4, top-k 8, so a
+/// row sees every cell up to 11 cells and selects past them): its prompt and decode steps select, and each decode step advances
+/// its graph over the plan and the writes. The two forms are held to each other: an F32 cache makes them the same values; an
+/// F16 cache rounds the kept pool keys once more, which is measured.
 /// </summary>
 public sealed class SharedRuntimePooledSelectionTests(ITestOutputHelper output) : IDisposable
 {
@@ -40,17 +41,20 @@ public sealed class SharedRuntimePooledSelectionTests(ITestOutputHelper output) 
     private const int D = 16, Heads = 2, Ratio = 4, TopK = 8;
     private const int Budget = TopK + Ratio - 1;
 
-    /// <summary>Mistral 3 with a toy pooled indexer on every attention layer: kept pool keys (the mechanism) or, with
-    /// <c>recompute</c>, the pool keys of every complete pool pooled again from the cached rows at each selection.</summary>
+    /// <summary>Mistral 3 with a toy pooled indexer on every attention layer: kept pool keys (the kept form) or, with
+    /// <c>recompute</c>, the at-selection form (every complete pool pooled from the cached [key | gate] rows at each
+    /// selection).</summary>
     private sealed class PooledToyMistral3 : Mistral3Model
     {
         private readonly bool _recompute, _ownKeys;
         private readonly float[] _ape;
 
         /// <param name="ownKeys">A broken reader (the negative control): a pool's last member's own key in place of the pool key.</param>
-        public PooledToyMistral3(string path, BackendType backend, bool recompute, bool ownKeys = false) : base(path, backend, 1, null, 1)
+        public PooledToyMistral3(string path, BackendType backend, bool recompute, bool ownKeys = false)
+            : base(Remember(path, recompute), backend, 1, null, 1)
         {
             _recompute = recompute;
+            _built = true;
             _ownKeys = ownKeys;
             var rng = new Random(7);
             _ape = Enumerable.Range(0, D * Ratio).Select(_ => (float)(rng.NextDouble() - 0.5)).ToArray();
@@ -58,7 +62,19 @@ public sealed class SharedRuntimePooledSelectionTests(ITestOutputHelper output) 
 
         protected override bool RequiresGraphs => true;
 
-        protected override int ExtraKeyCacheWidth(int layer) => 3 * D;
+        /// <summary>The form the next instance on this thread takes: the base constructor sizes the caches
+        /// (<see cref="ExtraKeyCacheWidth"/>) before this class's constructor body runs.</summary>
+        [ThreadStatic] private static bool s_recompute;
+
+        private static string Remember(string path, bool recompute)
+        {
+            s_recompute = recompute;
+            return path;
+        }
+
+        private readonly bool _built;
+
+        protected override int ExtraKeyCacheWidth(int layer) => (_built ? _recompute : s_recompute) ? 2 * D : 3 * D;
 
         internal int Selecting { get; private set; }
 
@@ -71,8 +87,8 @@ public sealed class SharedRuntimePooledSelectionTests(ITestOutputHelper output) 
 
         private int Ape(GraphStep step) => step.ConstantInputF32(_ape, D, Ratio);
 
-        /// <summary>Each sequence's rows [key | gate] (the layer input's first 2 D channels) into the cache, and the pools the
-        /// step completes pooled into their last rows.</summary>
+        /// <summary>Each sequence's rows [key | gate] (the layer input's first 2 D channels) into the cache, and in the kept form
+        /// the pools the step completes pooled into their last rows.</summary>
         protected override void EmitAttentionInput(GraphStep step, int layer, int x)
         {
             const long f = sizeof(float);
@@ -82,6 +98,11 @@ public sealed class SharedRuntimePooledSelectionTests(ITestOutputHelper output) 
                 int count = step.Counts[s];
                 int rows = step.Cont(step.View2(x, 2 * D, count, hidden * f, step.First[s] * hidden * f));
                 int cache = PooledKeyCache(step, layer, s);
+                if (_recompute)
+                {
+                    EmitPooledMemberRowsWrite(step, cache, rows, 2 * D, count, step.WriteRows(step.Starts[s], count, s));
+                    continue;
+                }
                 (int members, int lastRows, int pools) = PoolWriteInputs(step, s, Ratio);
                 int ape = pools > 0 ? Ape(step) : -1;
                 EmitPooledRowsWrite(step, cache, PooledKeyCacheFormat, step.Slots[s].Capacity, rows, 2 * D, D, count,
@@ -104,27 +125,11 @@ public sealed class SharedRuntimePooledSelectionTests(ITestOutputHelper output) 
             int pools = (keys + Ratio - 1) / Ratio;
             int capacity = step.Slots[s].Capacity;
             int cache = PooledKeyCache(step, layer, s);
-            PooledSelectionPlan plan = PooledSelectionPlanFor(step, s, Ratio, keys, count, stridedKeys: false);
-            int pooled;
-            if (!_recompute)
-                pooled = PooledKeysOfPlan(step, cache, PooledKeyCacheFormat, capacity, 3 * D, _ownKeys ? 0 : 2 * D, D, plan, pools);
-            else
-            {
-                // Every complete pool's members (an incomplete pool's read row 0: invisible), pooled again.
-                var members = new int[Ratio * pools];
-                void Fill(int first)
-                {
-                    int complete = Math.Min(pools, (first + count) / Ratio);
-                    for (int b = 0; b < pools; b++)
-                        for (int i = 0; i < Ratio; i++) members[b * Ratio + i] = b < complete ? b * Ratio + i : 0;
-                }
-                Fill(start);
-                int membersInput = step.InputI32(members, members.Length);
-                step.RefillOnAdvance(membersInput, () => { Fill(step.Starts[s]); step.RewriteInput(membersInput, members); return true; });
-                int own = step.View2(cache, 2 * D, capacity, RowBytesOf(PooledKeyCacheFormat, 3 * D), 0);
-                int gathered = step.Op(GraphOp.GetRows, own, membersInput);
-                pooled = step.Reshape(GraphPooledKeys.SoftmaxGated(step, gathered, D, Ratio, pools, Ape(step)), D, 1, pools);
-            }
+            PooledSelectionPlan plan = PooledSelectionPlanFor(step, s, Ratio, keys, count, stridedKeys: false, poolsAtSelection: _recompute);
+            int pooled = _recompute
+                ? PooledKeysAtSelection(step, cache, PooledKeyCacheFormat, capacity, 2 * D, D, plan, pools,
+                    gathered => GraphPooledKeys.SoftmaxGated(step, gathered, D, Ratio, pools, Ape(step)))
+                : PooledKeysOfPlan(step, cache, PooledKeyCacheFormat, capacity, 3 * D, _ownKeys ? 0 : 2 * D, D, plan, pools);
             int xs = step.Cont(step.View2(x, Heads * D, count, hidden * f, (step.First[s] * hidden + 2 * D) * f));
             int query = step.Reshape(xs, D, Heads, count);
             var w = new float[Heads * count];
@@ -132,8 +137,6 @@ public sealed class SharedRuntimePooledSelectionTests(ITestOutputHelper output) 
             int weights = step.ConstantInputF32(w, Heads, count);
             return EmitPooledSelection(step, mask, query, pooled, weights, plan, Ratio, pools, TopK, count, out _, out _);
         }
-
-        private static long RowBytesOf(int format, long width) => format == GraphFormat.F16 ? width * 2 : width * 4;
     }
 
     private string Fixture()
@@ -196,9 +199,9 @@ public sealed class SharedRuntimePooledSelectionTests(ITestOutputHelper output) 
             double rel = RelL2(kept[i], again[i]), dense = RelL2(kept[i], plain[i]);
             worst = Math.Max(worst, rel);
             departed = Math.Max(departed, dense);
-            output.WriteLine($"{backend} {dtype} row {i}: kept pool keys vs pooled again {rel:E2}; vs dense attention {dense:E2}");
+            output.WriteLine($"{backend} {dtype} row {i}: kept pool keys vs pooled at selection {rel:E2}; vs dense attention {dense:E2}");
         }
-        Assert.True(worst <= bound, $"{backend} {dtype}: kept pool keys are {worst:E2} from the keys pooled again");
+        Assert.True(worst <= bound, $"{backend} {dtype}: kept pool keys are {worst:E2} from the keys pooled at selection");
         Assert.True(departed >= 1e-3, $"{backend} {dtype}: the selection never left dense attention ({departed:E2})");
         // The comparison's teeth: scoring the pools by a wrong key (the last member's own) selects other cells.
         var (broken, _) = Run(path, backend, recompute: false, dtype, ownKeys: true);

@@ -13,11 +13,21 @@ namespace TensorSharp.Models
     /// <summary>
     /// A pooled sparse-attention indexer on the shared runtime (Qwen 3.8's QSA, GLM-5.3 Flash's pooled DSA,
     /// docs/design/glm53flash-unified.md G3): cells in pools of <c>ratio</c> consecutive cells. Every step writes its rows'
-    /// indexer rows into the layer's extra key cache and pools the pools it completes into their last members' rows, so the
-    /// selection reads each pool's key (one row per pool) instead of pooling the window again. A query row scores every pool it
-    /// can see (complete at or before it) with the lightning indexer and attends the cells of its top <c>top_k / ratio</c> pools
-    /// and of its own incomplete tail pool, under the causal mask. The family supplies what is its own: the indexer rows, the
-    /// pooling (<see cref="Graph.GraphPooledKeys"/>), the queries, the head weights and the dense budget.
+    /// indexer rows into the layer's extra key cache. A query row scores every pool it can see (complete at or before it) by the
+    /// pool's key with the lightning indexer and attends the cells of its top <c>top_k / ratio</c> pools and of its own
+    /// incomplete tail pool, under the causal mask. A pool's key reaches the selection in one of two forms, one plan and one
+    /// selection for both:
+    /// <list type="bullet">
+    /// <item><b>Kept</b> (QSA): a cache row is [own | pool key]; the step pools the pools it completes into their last members'
+    /// rows (<see cref="EmitPooledRowsWrite"/>), and the selection reads each pool's key, one row a pool
+    /// (<see cref="PooledKeysOfPlan"/>). Decode pays nothing to pool; a row costs the pool key's width more.</item>
+    /// <item><b>At selection</b> (GLM-5.3 Flash, decision D5, as its legacy executor does): a cache row is the family's own
+    /// values only (<see cref="EmitPooledMemberRowsWrite"/>); the selection gathers every complete pool's members from the
+    /// cache and pools them when it scores, in F32 (<see cref="PooledKeysAtSelection"/>). No pool key is stored (the KV a
+    /// cell is the legacy's) or rounded to the cache's type; the pooling costs a pass over the window a selecting step.</item>
+    /// </list>
+    /// The family supplies what is its own: the indexer rows, the pooling (<see cref="Graph.GraphPooledKeys"/>), the queries,
+    /// the head weights and the dense budget.
     /// </summary>
     public abstract partial class StandardDecoderModel
     {
@@ -119,16 +129,32 @@ namespace TensorSharp.Models
             return poolWrite;
         }
 
+        /// <summary>
+        /// One sequence's indexer rows into its extra key cache in the at-selection form (a cache row is the family's own values
+        /// only, no pool part): <paramref name="rows"/> [<paramref name="width"/>, <paramref name="count"/>] F32 go in at
+        /// <paramref name="writeRows"/>. Nothing is pooled here; the selection pools the members it reads
+        /// (<see cref="PooledKeysAtSelection"/>). Returns the write, an effect of the step.
+        /// </summary>
+        protected static int EmitPooledMemberRowsWrite(GraphStep step, int cache, int rows, long width, int count, int writeRows)
+        {
+            int write = step.Op(GraphOp.SetRows, cache, step.Reshape(step.Cont(rows), width, count, 1), writeRows);
+            step.Effect(write);
+            return write;
+        }
+
         /// <summary>One sequence's selection plan over a window of <paramref name="keys"/> cells as graph inputs: the rows holding
-        /// each pool's key (I32 [pools]; null where the family reads the keys through a strided view), the cells each pool keeps
-        /// (I32 [ratio · pools]; a pool not complete in the window keeps none: out of range), each row's visible pools (F16
-        /// [pools, rows]: 0 where complete at or before the row, -inf elsewhere) and each row's incomplete tail cells (I32
-        /// [(ratio - 1) · rows], out of range past the row). <paramref name="FamilyInput"/> is the node the family made with the
-        /// plan (QSA's head weights), -1 for none.</summary>
-        protected sealed record PooledSelectionPlan(int PooledRows, int Cells, int Visible, int Tail, int FamilyInput);
+        /// each pool's key in the kept form (I32 [pools]; -1 where the family reads the keys through a strided view or pools at
+        /// selection), the cells each pool keeps (I32 [ratio · pools]; a pool not complete in the window keeps none: out of
+        /// range), each row's visible pools (F16 [pools, rows]: 0 where complete at or before the row, -inf elsewhere) and each
+        /// row's incomplete tail cells (I32 [(ratio - 1) · rows], out of range past the row). In the at-selection form,
+        /// <paramref name="Members"/> are the cache rows the pools pool from (I32 [ratio · pools], a pool's members in slot order;
+        /// a pool not complete in the window reads row 0, a row every selecting step has written, and is invisible), -1 in the
+        /// kept form. <paramref name="FamilyInput"/> is the node the family made with the plan (QSA's head weights), -1 for
+        /// none.</summary>
+        protected sealed record PooledSelectionPlan(int PooledRows, int Cells, int Visible, int Tail, int FamilyInput, int Members = -1);
 
         private object _pooledPlanStep;
-        private readonly Dictionary<(int Sequence, int Ratio, int Keys, bool StridedKeys), PooledSelectionPlan> _pooledPlans = new();
+        private readonly Dictionary<(int Sequence, int Ratio, int Keys, bool StridedKeys, bool AtSelection), PooledSelectionPlan> _pooledPlans = new();
 
         /// <summary>
         /// Sequence <paramref name="s"/>'s selection plan (<see cref="PooledSelectionPlan"/>): every layer of the step with the same
@@ -136,22 +162,23 @@ namespace TensorSharp.Models
         /// own on the host at every step: four inputs and their uploads per layer and token, ~80 copies a token at 16K). It follows
         /// the rows' positions: run again one position on, a decode step refills it in place (the same graph: the window, and so
         /// the pools, unchanged). <paramref name="familyInput"/>, where given, makes the family's own input of the plan once, after
-        /// the plan's.
+        /// the plan's. <paramref name="poolsAtSelection"/>: the at-selection form's plan (the pools' members, no pool-key rows).
         /// </summary>
         protected PooledSelectionPlan PooledSelectionPlanFor(GraphStep step, int s, int ratio, int keys, int count, bool stridedKeys,
-            Func<int> familyInput = null)
+            Func<int> familyInput = null, bool poolsAtSelection = false)
         {
             if (!ReferenceEquals(_pooledPlanStep, step))
             {
                 _pooledPlanStep = step;
                 _pooledPlans.Clear();
             }
-            var key = (s, ratio, keys, stridedKeys);
+            var key = (s, ratio, keys, stridedKeys, poolsAtSelection);
             if (_pooledPlans.TryGetValue(key, out PooledSelectionPlan shared)) return shared;
             int start = step.Starts[s];
             // Pools over the window, complete ones holding cells, the rest padded and invisible.
             int pools = (keys + ratio - 1) / ratio;
-            var pooledRows = stridedKeys ? null : new int[pools];  // padded pools read row 0
+            var pooledRows = stridedKeys || poolsAtSelection ? null : new int[pools];  // padded pools read row 0
+            var members = poolsAtSelection ? new int[ratio * pools] : null;   // incomplete pools read row 0
             var cells = new int[ratio * pools];           // the members a picked pool keeps (padded: out of range)
             bool structuralVisibility = !step.IsDecode && !step.RecurrentSnapshots && step.UsesStructuralCausalMask(count);
             var visible = structuralVisibility ? null : new ushort[pools * count];
@@ -165,6 +192,7 @@ namespace TensorSharp.Models
                 if (complete < previousComplete)
                 {
                     if (pooledRows != null) Array.Clear(pooledRows, complete, previousComplete - complete);
+                    if (members != null) Array.Clear(members, complete * ratio, (previousComplete - complete) * ratio);
                     Array.Fill(cells, keys, complete * ratio, (previousComplete - complete) * ratio);
                 }
                 for (int b = previousComplete; b < complete; b++)
@@ -172,7 +200,10 @@ namespace TensorSharp.Models
                     int firstCell = b * ratio;
                     if (pooledRows != null) pooledRows[b] = firstCell + ratio - 1;
                     for (int i = 0; i < ratio; i++)
+                    {
                         cells[firstCell + i] = firstCell + i;
+                        if (members != null) members[firstCell + i] = firstCell + i;
+                    }
                 }
                 previousComplete = complete;
                 for (int r = 0; r < count; r++)
@@ -190,18 +221,21 @@ namespace TensorSharp.Models
                 }
             }
             Plan(start);
-            int pooledInput = stridedKeys ? -1 : step.InputI32(pooledRows, pools);
+            int pooledInput = pooledRows == null ? -1 : step.InputI32(pooledRows, pools);
+            int membersInput = members == null ? -1 : step.InputI32(members, members.Length);
             int visibleInput = structuralVisibility
                 ? step.InputF16(new CausalMaskInput(pools, start, count, floor: 0, blockSize: ratio))
                 : step.InputF16(visible, pools, count);
             int cellsInput = step.InputI32(cells, cells.Length), tailInput = step.InputI32(tail, tail.Length);
             int seq = s;
             if (stridedKeys && !step.RecurrentSnapshots) step.LimitAdvance(start, start, seq);
-            step.RefillOnAdvance(stridedKeys ? tailInput : pooledInput, () => { Plan(step.Starts[seq]); return true; });
+            // One input's refill replans the arrays every input of the plan binds; the others only follow it.
+            int replanned = pooledInput >= 0 ? pooledInput : membersInput >= 0 ? membersInput : tailInput;
+            step.RefillOnAdvance(replanned, () => { Plan(step.Starts[seq]); return true; });
             if (!structuralVisibility) step.RefillOnAdvance(visibleInput, () => true);
             step.RefillOnAdvance(cellsInput, () => true);
-            if (!stridedKeys) step.RefillOnAdvance(tailInput, () => true);
-            var plan = new PooledSelectionPlan(pooledInput, cellsInput, visibleInput, tailInput, familyInput?.Invoke() ?? -1);
+            if (replanned != tailInput) step.RefillOnAdvance(tailInput, () => true);
+            var plan = new PooledSelectionPlan(pooledInput, cellsInput, visibleInput, tailInput, familyInput?.Invoke() ?? -1, membersInput);
             _pooledPlans[key] = plan;
             return plan;
         }
@@ -212,6 +246,19 @@ namespace TensorSharp.Models
             PooledSelectionPlan plan, int pools)
             => step.Reshape(step.Op(GraphOp.GetRows, step.View2(cache, dim, capacity, RowBytes(kvType, rowWidth), RowBytes(kvType, poolOffset)),
                 plan.PooledRows), dim, 1, pools);
+
+        /// <summary>The pool keys [dim, 1, pools] (F32) of a plan of the at-selection form: every complete pool's members gathered
+        /// from the cache (rows <paramref name="rowWidth"/> wide, read whole: F32) and pooled by <paramref name="pool"/> (members
+        /// [rowWidth, ratio · pools] in slot order -> [dim, pools]); a pool that is not complete pools row 0's copies, invisible to
+        /// every row.</summary>
+        protected static int PooledKeysAtSelection(GraphStep step, int cache, int kvType, long capacity, long rowWidth, long dim,
+            PooledSelectionPlan plan, int pools, Func<int, int> pool)
+        {
+            if (plan.Members < 0)
+                throw new InvalidOperationException("a kept-form selection plan has no pool members (PooledSelectionPlanFor poolsAtSelection)");
+            int gathered = step.Op(GraphOp.GetRows, step.View2(cache, rowWidth, capacity, RowBytes(kvType, rowWidth), 0), plan.Members);
+            return step.Reshape(pool(gathered), dim, 1, pools);
+        }
 
         /// <summary>
         /// A sequence's selection over its window: its rows' indexer queries <paramref name="query"/> [d, heads, rows] scored
