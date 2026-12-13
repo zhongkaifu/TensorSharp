@@ -311,9 +311,14 @@ internal static class GlmDsaSyntheticModelBuilder
     /// indexer and the routed MoE with its shared expert, no <c>hc_*</c> weights; docs/design/glm53flash-unified.md G13). Every
     /// trunk tensor keeps its values (each is generated from its own name); the file is another one. Off: every caller's bytes
     /// are unchanged.</param>
+    /// <param name="imageTokens">GLM-5.3 Flash's image tokens in the vocabulary (the vision goldens' text fixtures,
+    /// <c>Glm5NextVisionGoldens</c>): ids <see cref="Glm5NextBeginOfImage"/>, <see cref="Glm5NextImage"/> and
+    /// <see cref="Glm5NextEndOfImage"/> become the control tokens <c>&lt;|begin_of_image|&gt;</c>, <c>&lt;|image|&gt;</c> and
+    /// <c>&lt;|end_of_image|&gt;</c> instead of three byte tokens. Same weights; every other caller's bytes are unchanged.</param>
     public static string WriteGlm5NextCudaFixture(string path, int contextLength = 512, int indexerTopK = 2048,
         string distributedQuantizationProfile = null, int distributedLayers = 4, bool distributedDenseOnly = false,
-        bool distributedKdaOnly = false, int distributedExpertFfn = 2048, bool float32Matrices = false, bool nextn = false)
+        bool distributedKdaOnly = false, int distributedExpertFfn = 2048, bool float32Matrices = false, bool nextn = false,
+        bool imageTokens = false)
     {
         if (float32Matrices && distributedQuantizationProfile != null)
             throw new ArgumentException("The F32 variant keeps the default geometry: no distributed quantization profile.", nameof(float32Matrices));
@@ -572,6 +577,13 @@ internal static class GlmDsaSyntheticModelBuilder
         foreach (int b in ByteToUnicode(vocab)) tokens.Add(char.ConvertFromUtf32(b));
         var types = new int[vocab];
         Array.Fill(types, 1);
+        if (imageTokens)
+        {
+            tokens[Glm5NextBeginOfImage] = "<|begin_of_image|>";
+            tokens[Glm5NextImage] = "<|image|>";
+            tokens[Glm5NextEndOfImage] = "<|end_of_image|>";
+            types[Glm5NextBeginOfImage] = types[Glm5NextImage] = types[Glm5NextEndOfImage] = 3;   // control
+        }
         kv.Add(new KvStr { Key = "tokenizer.ggml.model", V = "gpt2" });
         kv.Add(new KvStr { Key = "tokenizer.ggml.pre", V = "gpt-2" });
         kv.Add(new KvStrArr { Key = "tokenizer.ggml.tokens", V = tokens });
@@ -588,6 +600,9 @@ internal static class GlmDsaSyntheticModelBuilder
         WriteGguf(fs, kv, tensors);
         return path;
     }
+
+    /// <summary>The image tokens' ids in <see cref="WriteGlm5NextCudaFixture"/>'s vocabulary with <c>imageTokens</c>.</summary>
+    internal const int Glm5NextBeginOfImage = 253, Glm5NextImage = 254, Glm5NextEndOfImage = 255;
 
     private enum GgmlType { F32 = 0, Q8_0 = 8, Q6_K = 14, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23 }
 

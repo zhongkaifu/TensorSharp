@@ -198,7 +198,7 @@ namespace TensorSharp.Models.Graph
                     return half;
                 long bytes = file.GetTensorByteCount(info);
                 if (MapFileBlocks && file.TryGetTensorDataPointer(info, out IntPtr mapped) && mapped != IntPtr.Zero)
-                    return Add(new NetworkWeight(asName, ne, (int)info.Type,
+                    return AddFresh(new NetworkWeight(asName, ne, (int)info.Type,
                         QuantizedWeight.CreateExternalView(mapped, bytes, (int)info.Type, ne[0], rows, file), null, ownsQuantized: false));
                 IntPtr ptr = QuantizedWeight.AllocateBuffer(bytes);
                 try
@@ -211,7 +211,7 @@ namespace TensorSharp.Models.Graph
                     throw;
                 }
                 var q = new QuantizedWeight(ptr, bytes, (int)info.Type, ne[0], rows);
-                return Add(new NetworkWeight(asName, ne, (int)info.Type, q, null));
+                return AddFresh(new NetworkWeight(asName, ne, (int)info.Type, q, null));
             }
             var values = new float[elements];
             if (info.Type == GgmlTensorType.F32)
@@ -223,7 +223,7 @@ namespace TensorSharp.Models.Graph
                 byte[] raw = file.ReadTensorData(info);
                 NativeDequant.DequantizeToFloat32((int)info.Type, raw, 0, values, 0, elements);
             }
-            return Add(new NetworkWeight(asName, ne, (int)info.Type, null, NewDense(Tf32(asName, values), ne)));
+            return AddFresh(new NetworkWeight(asName, ne, (int)info.Type, null, NewDense(Tf32(asName, values), ne)));
         }
 
         /// <summary>Add an F32 weight from host values with ggml extents <paramref name="ne"/> (innermost first).</summary>
@@ -234,7 +234,7 @@ namespace TensorSharp.Models.Graph
             long n = 1;
             foreach (long d in ne) n *= d;
             if (n != values.LongLength) throw new ArgumentException($"network weight '{name}': {values.LongLength} values for extents [{string.Join(", ", ne)}]");
-            return Add(new NetworkWeight(name, (long[])ne.Clone(), GraphFormat.F32, null, NewDense(Tf32(name, values), ne)));
+            return AddFresh(new NetworkWeight(name, (long[])ne.Clone(), GraphFormat.F32, null, NewDense(Tf32(name, values), ne)));
         }
 
         /// <summary>Add a product weight from the raw blocks of <paramref name="rows"/> rows of <paramref name="rowWidth"/>
@@ -253,11 +253,11 @@ namespace TensorSharp.Models.Graph
                 {
                     fixed (byte* src = raw) Buffer.MemoryCopy(src, (void*)ptr, raw.Length, raw.Length);
                 }
-                return Add(new NetworkWeight(name, ne, ggmlType, new QuantizedWeight(ptr, raw.Length, ggmlType, rowWidth, rows), null));
+                return AddFresh(new NetworkWeight(name, ne, ggmlType, new QuantizedWeight(ptr, raw.Length, ggmlType, rowWidth, rows), null));
             }
             var values = new float[rowWidth * rows];
             NativeDequant.DequantizeToFloat32(ggmlType, raw.ToArray(), 0, values, 0, values.LongLength);
-            return Add(new NetworkWeight(name, ne, ggmlType, null, NewDense(Tf32(name, values), ne)));
+            return AddFresh(new NetworkWeight(name, ne, ggmlType, null, NewDense(Tf32(name, values), ne)));
         }
 
         /// <summary>
@@ -409,6 +409,20 @@ namespace TensorSharp.Models.Graph
             return t;
         }
 
+        /// <summary>
+        /// <see cref="Add"/> for a weight in memory just allocated or mapped: any copy the backend still keeps by that address
+        /// (the GGML backends' pointer cache) is a stale one, of bytes another owner freed there without releasing it, and is
+        /// dropped first. Bound by address and size alone, such a copy would hand this weight the freed bytes: a GLM-OCR tower
+        /// loaded on ggml_metal after the legacy encoder was disposed (which leaves its wrapped buffers behind) read another
+        /// weight's pages (rows 0.6 relative L2 from the same tower loaded first).
+        /// </summary>
+        private NetworkWeight AddFresh(NetworkWeight w)
+        {
+            if (DeviceResidency.KeepsHostCopies(Allocator))
+                DeviceResidency.InvalidateHostCopy(Allocator, w.Quantized != null ? w.Quantized.Data : TensorComputePrimitives.GetStoragePointer(w.Dense));
+            return Add(w);
+        }
+
         private NetworkWeight Add(NetworkWeight w)
         {
             lock (_sync)
@@ -471,7 +485,7 @@ namespace TensorSharp.Models.Graph
                 throw;
             }
             var q = new QuantizedWeight(ptr, bytes, (int)GgmlTensorType.F16, ne[0], rows);
-            return Add(new NetworkWeight(name, ne, (int)GgmlTensorType.F16, q, null));
+            return AddFresh(new NetworkWeight(name, ne, (int)GgmlTensorType.F16, q, null));
         }
 
         private static readonly HashSet<(BackendType, GgmlTensorType)> s_denseNoted = new();

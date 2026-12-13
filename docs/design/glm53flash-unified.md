@@ -1,12 +1,14 @@
 # GLM-5.3 Flash on the unified runtime and tensor executors
 
-Status: **stages S0 (Mac part), S1, S2, S4 (Mac part), S4b and S5 (Mac part) done on `feature/glm53flash-unified`**, cut from
+Status: **stages S0 (Mac part), S1, S2, S4 (Mac part), S4b, S5 (Mac part) and S7 (Mac part) done on `feature/glm53flash-unified`**, cut from
 `main` 94e7ffdc (after #487): the legacy frozen on the Mac's synthetic lanes (S0), the shared runtime pieces (S1), `Glm5NextRuntimeModel`, the
 text family on one device, behind a test seam and held to the frozen legacy on cpu, ggml_cpu, ggml_metal and MLX
 ([§7.1](#71-s2-status-the-text-family-on-one-device)), its serving on those lanes: slots, batched steps, checkpoints,
 multi-turn reuse and concurrency ([§7.2](#72-s4-status-serving-mac-part)), MLX's KDA kernel ([§7.3](#73-s4b-status-the-mlx-kda-kernel))
 and speculation: n-gram and the NextN head, lossless on every Mac lane, the saved-input KDA commit
-([§7.4](#74-s5-status-speculation-mac-part)). S0's, S4's and S5's VM parts (real-weight baselines, serving and speculation, the
+([§7.4](#74-s5-status-speculation-mac-part); the NextN block loads only when the run drafts with it, D25),
+and vision: the GLM-OCR tower as a Qwen-VL graph-tower variant, images through the family ([§7.5](#75-s7-status-vision-mac-part),
+merged from `wip/glm53-s7`). S0's, S4's, S5's and S7's VM parts (real-weight baselines, serving, speculation and images, the
 CUDA/Vulkan synthetic lanes) are not run yet. Written 2026-12-13. ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with
 `TENSORSHARP_GGML_NO_UPDATE=1`. Every statement about TensorSharp comes from the code at 94e7ffdc unless it names a record or a
 stage; statements about CUDA speed and real-weight quality come from earlier campaigns' records (`docs/models/glm.md`, the
@@ -590,7 +592,7 @@ cuda, ggml_vulkan). Estimates are agent-days including GPU runs.
 | **S4b** MLX KDA (**done**, [§7.3](#73-s4b-status-the-mlx-kda-kernel)) | the MLX vector-g GDN kernel | MLX synthetic gates; speed vs host loop recorded | Mac | 1 | S5, S7 |
 | **S5** Speculation (**Mac part done**, [§7.4](#74-s5-status-speculation-mac-part); VM part: `eng/validation/glm5next-spec-vm.sh`) | n-gram and the NextN (MTP) head (§3.8, D13) on the runtime family: verify with snapshots (D3; S5: the saved-input KDA commit), rollback, batched verify; the NextN block's KV/indexer state in the slot and its checkpoints | lossless on every lane (both drafters), the frozen `spec-rollback` case, the NextN step vs its F32 reference, §6.2 speed + acceptance on ggml_cuda and cuda for n-gram and NextN (NextN against plain decoding and n-gram; recorded beside Magnitude's MTP on the same GGUF) | Mac + VM | 4 | S4b, S7 |
 | **S6** CUDA and performance | executor kernels/fusions where measured faster (KDA prompt path for a vector g on the CUDA executor's WY/chunked kernels; pooled-key and pool-score kernels; HC pre fusion; captured decode); ggml_cuda fused regions only where faster; Metal pooled attention if worthwhile | §6.2/6.3 on ggml_cuda, cuda, ggml_vulkan vs legacy; Metal/MLX speed recorded | VM (+ Mac) | 7 | S7 |
-| **S7** Vision | GLM-OCR tower as a graph program; first a synthetic mmproj + `<|image|>` fixture and its legacy goldens on ggml_cpu / ggml_metal (the legacy's managed text path drops images) | tower rows vs legacy rows (cos >= 0.99999 F32; spread rule on quantized lanes), image answers, encode time <= legacy x 1.02 | Mac + VM | 3 | S4b, S5, S6 |
+| **S7** Vision (**Mac part done**, [§7.5](#75-s7-status-vision-mac-part); VM part: `eng/validation/glm5next-vision-vm.sh`) | GLM-OCR tower as a graph program; first a synthetic mmproj + `<|image|>` fixture and its legacy goldens on ggml_cpu / ggml_metal (the legacy's managed text path drops images) | tower rows vs legacy rows (cos >= 0.99999 F32; spread rule on quantized lanes), image answers, encode time <= legacy x 1.02 | Mac + VM | 3 | S4b, S5, S6 |
 | **S8** Multi-GPU and host experts | TP per rank (KDA head shards, replicated indexer/HC), layer split, hybrid, multi-node layer split + TP on ggml_cuda (relayed correctness), `--n-cpu-moe` + auto, `--n-cpu-moe` on `cuda` | TP / layer split == 1 GPU within legacy's own spread; §6.2 vs legacy `--tp N` and `--layer-split N`; host-expert runs == accelerator within bound | VM | 5 | S9 |
 | **S9** Loading and memory | shared loader parity (contiguous reads, page cache, mapped host experts), device-OOM avoidance at C = 4 x long prompts | load <= legacy x 1.05 cold; §6.3 | VM | 2 | S8 |
 | **S10** Switch | the `glm5next` descriptor builds the runtime family (`ServingContract.SharedRuntime(true)`); conformance lists (`LegacyBespokeFamilies`, `KnownGaps`), the dedicated runtime suite, prefix-cache coverage; docs, presets, catalogs re-measured | §6 through the real surfaces (CLI, server OpenAI/Ollama, Web UI) on the VM; Mac synthetic E2E; full suites | Mac + VM | 2 | - |
@@ -834,6 +836,124 @@ legacy's); (3) the same on the CUDA graph executor (`TS_TEST_GLM53_SPEC_BACKEND=
 `eng/concurrent-spec-bench.py` at C = 1, 2, 4. Magnitude's MTP on the same GGUF is context from the magnitude-port A/B harness,
 run only with the user's OK.
 
+### 7.5 S7 status: vision (Mac part)
+
+Branch `wip/glm53-s7` (from b42531d5): d7e79bac (the fixtures and the legacy's frozen image path), 192c37f3 (the tower, the
+family's image path, the gates, the benches, the VM part, the stale-copy fix), beed89e4 (DEFAULT CHANGE: F16 keys and values on
+ggml_metal, D28), and this section. ggml bb877c0c unchanged.
+
+**D8: a variant of the Qwen-VL graph tower**, `QwenVLVisionTower.FromGlmOcr` (`QwenVLVisionTower.GlmOcr.cs`). GLM-OCR differs
+from the Qwen-VL program at five local points, each a flag of its `EmitTower`: RMS norms without biases (`ln1`, `ln2`,
+`v.post_ln`); a per-head RMS norm of q and k before the rotary; the blocks' clamped biased SwiGLU; no position rows; GLM4V's
+merger (the 2 x 2 patch-merger conv as a linear over the block-ordered rows, its kernel re-laid out at load in its own format,
+`mm.model.fc`, LayerNorm 1e-5, exact GELU, the clamped SwiGLU to the text width). The rest is the Qwen-VL program and machinery
+as they are: the two summed patch slices, the block order, the 2-D VISION rotary (the legacy's host tables pair (i, i + d/2)
+with the row's then the column's frequencies: ggml's VISION mode, the same pairs and bands), the attention and its per-backend
+pieces, the encode machinery (staging, geometries, large images as several programs with GPU-lock yields, device copies dropped
+beside host-expert models, warm-up), which a class of its own would have copied. With the flags off every existing program is
+the one it was: the Qwen-VL, Qwen3-VL, Qwen-Image, Gemma 4 and MiniMax-H3 tower tests, the video and merger tests and the
+multimodal coverage tests pass on both pins (in the full suites below: Qwen-VL 14, MiniMax-H3 11, Gemma 4 15, video 6 passed a pin,
+the rest of each class other lanes' rows), and `RuntimeFamilyDigestTests` prints S4b's ee03c3a3 lines byte for byte (72 of 72 a
+pin, read from the full suites' trx; the merged base's digests: S4 changed none). `NetworkBuilder` gains `Clamp` and `ClampedSwiGlu` (nothing else calls them).
+
+**The family's image path** (`Glm5NextRuntimeModel.Multimodal.cs`): `IVisionCapableModel` + `IMultimodalPromptExpander`; the
+tower on the model's allocator and executor (its rows must be the text width: an mmproj of another projector or width is refused
+at load, where the legacy warned and dropped); `<|image|>` expansion is the legacy's (`GlmNextMultimodalPrompt`, now over either
+tower; the graph tower's media preparation brackets the encodes); rows enter through the shared media queue over the
+placeholders' embeddings before the hyper-connection fan-out, the legacy's `ggml_set_rows` override. No text-family code changed
+but `Dispose`.
+
+**Oracle (Mac, first step):** `Fixtures/Glm5Next/LegacyVisionGoldens` (README there): two GLM-OCR mmprojs (2 blocks of 256,
+four 64-wide heads as the real tower's, a clamped SwiGLU the activations reach, the GLM4V merger to 256; `glmocr` BF16 as the
+published file, `glmocr-f32`), S0's text weights with the image tokens in the vocabulary (`g5n-vis` Q8_0, `g5n-vis-f32`), two
+images (24 and 21 rows); cases: each tower's rows, and image answers (one span; two spans past the 67-cell budget; a span in a
+later call; 8 greedy steps). Frozen on `cpu` (towers), `ggml_cpu` and `ggml_metal`, byte for byte in the writer's process and in
+a second one. **The legacy's managed text path drops images** (bit for bit its text-only answer: `LegacyManagedTextPathDropsImages`),
+and it has no MLX lane: the runtime's managed and MLX answers are new lanes, held to the frozen `ggml_cpu` lane. Legacy spreads:
+cpu~ggml_cpu summed 1-cos 4e-11 (min cos 1.0); Metal~CPU 2.84e-5 (BF16 tower) / 4.63e-5 (F32), relL2 1.5-1.8e-3 (ggml-metal's
+matrix kernels round F32 operands); answers Metal~CPU medians 1.5-3.0e-4 (F32), 8.0-8.4e-3 (Q8_0).
+
+**Gates (Mac, `Glm5NextRuntimeVisionTests`, both pins, 0 failed):**
+
+| lane | tower rows `glmocr-f32` (min cos; summed 1-cos) | tower rows `glmocr` (summed 1-cos; rule) | answers F32: worst relL2 (bound) | answers Q8_0: medians (unit; Q1) |
+|---|---|---|---|---|
+| `cpu` (towers vs frozen `cpu`; answers vs `ggml_cpu`, new) | 1.000000000; 3.1e-11 | 2.9e-11; 3.55e-5 | 3.5e-5 / 3.8e-5 / 4.5e-5 (5.87e-4) | 7.3e-3 / 7.9e-3 / 7.0e-3 (7.82e-3; 0.92-1.04x) |
+| `ggml_cpu` | 1.000000000; 6.8e-12 | 2.2e-11; 3.55e-5 | 3.3e-5 / 2.9e-5 / 4.5e-5 (1e-4) | 7.1e-3 / 7.5e-3 / 7.5e-3 (7.82e-3; 0.93-1.05x) |
+| `ggml_metal` | 0.99999922; 1.92e-5 | 2.07e-5; 3.55e-5 | 1.8e-4 / 1.6e-4 / 8.8e-5 (9.19e-4) | 1.2e-4 / 1.4e-4 / 8.7e-5 (1e-3; 0.95-1.04x) |
+| `mlx` (vs `ggml_cpu`, new) | 0.99999795; 4.86e-5 (rule 5.78e-5) | 2.80e-5; 3.55e-5 | 5.0e-4 / 5.5e-4 / 6.1e-4 (M 1.97e-3) | 8.0e-3 / 8.4e-3 / 8.1e-3 (7.82e-3: design FAIL; Q1 0.03-0.04x; one Q2 output, 3.6e-2, where the frozen lanes are 3.6e-2 apart) |
+
+Answers in case order `image` / `two-images` / `later-call`; greedy 8/8 tokens on every lane and case. The F32 tower is held
+to min cos >= 0.99999 against its own lane's legacy; the BF16 tower and MLX to the spread rule (summed 1-cos <= 1.25x the frozen
+legacy lanes' widest: 3.55e-5 BF16, 5.78e-5 F32). Answers take S2's bounds and allowances from S0's spreads of the same weights.
+The runtime's own rules: an image moves the prompt's logits by 0.50 (relL2) from the text-only answer; whole-layer stages (2, 4)
+answer an image as one device, bit for bit; two PNGs through the model's injector (the processor's minimum-budget upscale, the
+tower, the spans) answer as the same rows queued by hand, bit for bit; the engine's prefix cache reuses through an image and the
+previous turn (60 of 60 tokens; the span ends at 41) and not past another image (0; class R reuses at checkpoints), every stream a
+cold engine's; mismatched mmprojs refuse.
+
+**Precision policy per backend** (`QwenVLVisionTower.GlmOcrPolicy.For`, measured against the frozen rows and the encode-time
+bench; candidates in `TowerPolicyCandidates*` and `Glm5NextVisionSpeedTests`):
+
+| backend | policy | why |
+|---|---|---|
+| managed | F32 weights, F32 keys and values (the legacy's arithmetic) | the managed executor's packed F32 GEMM |
+| ggml_metal | F32 weights, F16 keys and values (beed89e4, D28) | BF16 weights no faster than F32; F16 keys and values 1.1-1.7x faster, 2-5% further from the legacy's rows at the production widths (twice on the small fixture: 2.1e-5 against 1.1e-5, within the rule); F32 operands *further* from the legacy (3.4e-5: its own kernels round) and 1.3-1.9x slower |
+| ggml_cpu | the file's weights (BF16) | 2.0-2.6x the F32 weights' speed (937 against 2,013 ms at 1,024 patches) at the same distance from the legacy's F32 rows (2.2e-11 summed 1-cos, F32 6.8e-12; 4.2e-6 relative L2 at the production widths) |
+| MLX | F32 weights at their nearest TF32, TF32-rounded inputs (Gemma 4's) | plain F32: 4.4e-5 / 8.6e-5 summed 1-cos, past the rule; nearest TF32: 2.8e-5 / 4.9e-5, within it, same speed |
+| ggml_cuda (VM) | F32 weights; products and the attention's two products exact F32 (Gemma 4's) | the legacy's ggml-cuda products are TF32; candidates `legacy` (TF32, as the legacy) and `tensor-cores` (Qwen-VL's) for the VM bench |
+| direct CUDA (VM) | F32 weights on its F32 GEMM (FloatProducts), its F32 vision attention | the legacy encoded on the managed CPU path there |
+| ggml_vulkan | F32 weights, the attention as products | as the legacy built it; no device here |
+
+**Encode time** (`Glm5NextVisionSpeedTests`, M5 Pro, the published tower's geometry with synthetic BF16 values: 24 blocks of
+1024, 16 heads, FFN 4096, the merger to 6144 through 6144, inferred from mmproj-BF16's 1,164,010,080 bytes; three rounds of
+A B B A after a warm-up each; median (min..max); the legacy's spread = (max - min) / median):
+
+| lane (policy) | 1,024 patches (256 rows) | 3,072 patches (768 rows) | 6,912 patches (1,728 rows) | rows vs the legacy's (summed 1-cos at 1,024) |
+|---|---|---|---|---|
+| `ggml_metal` legacy | 1,047.9 (1,046.1..1,055.9; 0.9%) | 1,550.9 (1,547.1..1,555.7; 0.6%) | 3,049.8 (3,048.1..3,054.2; 0.2%) | - |
+| `ggml_metal` runtime (F16 K/V) | 88.1 (82.9..93.3): **x0.084** | 315.9 (314.5..322.9): **x0.204** | 972.1 (969.8..975.5): **x0.319** | 1.05e-4 (min cos 0.9999995) |
+| `ggml_metal` runtime (F32 K/V) | 95.6: x0.092 | 431.9: x0.279 | 1,668.3: x0.547 | 1.00e-4 |
+| `ggml_cpu` legacy | 3,132.9 (3,093.5..3,176.7; 2.7%) | 8,010.9 (7,934.1..8,220.6; 3.6%) | not run | - |
+| `ggml_cpu` runtime (BF16 weights) | 936.9 (884.9..1,120.0): **x0.299** | 2,770.5 (2,716.3..2,991.9): **x0.346** | not run | 2.3e-9 (min cos 1.0) |
+| `ggml_cpu` runtime (F32 weights) | 2,012.8: x0.683 | 7,241.8: x0.874 | not run | 1.9e-10 |
+| `mlx` runtime, against the legacy Metal encoder | 82.4 (77.4..89.2): x0.079 | 287.0 (273.3..349.6): x0.185 | 828.3 (792.4..870.2): x0.273 | 3.3e-4 vs legacy Metal (plain F32: 4.2e-4) |
+
+ms; every lane far inside the gate (<= legacy x 1.02; the legacy's own spread 0.2-3.6%). The legacy runs its blocks as one
+graph but its merger (6,144 wide) op by op, with host loops for the GELU and the clamped SwiGLU between the products; the graph
+tower is one program. The ggml_cpu lane's largest size was not run (the legacy takes about 20 s an encode there).
+
+**A stale device copy (found here, fixed in the shared tower weights):** the legacy encoder disposes its tensors without
+releasing the native device-copy cache's entries for them (it never calls `InvalidateHostBuffer`). On ggml_metal those entries
+wrap the freed pages; a later tensor allocated at a freed address with the same size is bound to the stale wrap. A GLM-OCR graph
+tower loaded after a legacy encoder was disposed in the same process read garbage (rows 0.62 relative L2 from the same tower
+loaded first; 2.4e2 summed 1-cos from the legacy). `NetworkWeights` now drops any copy the backend keeps at a weight's address
+when the weight's memory is freshly allocated or mapped (`AddFresh`; views of an existing weight excluded): every graph tower
+and network is immune to stale entries left by other owners; no arithmetic changes. Regression:
+`ATowerLoadedAfterTheLegacyEncoderWasFreedKeepsItsRows` (ggml_metal, a medium tower of 1024-wide blocks: the tower after a
+legacy load and free equals its first load bit for bit; with `AddFresh` reverted it is 0.30 relative L2 off and fails). The legacy's own reload can drift too (6.0e-3
+relative L2 at the production widths in one sequence before the fix; 0 in the medium regression test): its defect, recorded, not
+fixed (D12). The bench loads the legacy once a process.
+
+**Full Mac suites at beed89e4** (one unfiltered `dotnet test` per pin, as S4's): **cpu 0 failed**, 15,520 passed, 1,472 skipped,
+16,992 total (b42531d5's expected 15,465 / 1,454 / 16,919: S4's 0686afce plus S4b's 11); **metal 0 failed**, 15,474 passed, 1,511
+skipped, 16,985 total (expected 15,415 / 1,495 / 16,910). The +73 (cpu) and +75 (metal) tests are S7's, every other class's
+count unchanged; the skipped ones are other pins' rows, the CUDA lanes, the opt-in encode-time benches, the freeze writer and the
+real-weight tests (not counted as passing).
+
+**VM part (not run here):** `eng/validation/glm5next-vision-vm.sh --model <UD-Q3_K_XL shard 1> --mmproj <mmproj-BF16.gguf>
+[--images DIR] --layer-split 4`: (1) freeze the legacy's synthetic image path on `ggml_cuda` and `cuda`
+(`eng/validation/freeze-glm5next-vision-goldens.sh ggml_cuda cuda`; bring the two files back to the branch); (2) the gates on the
+cuda pin (`Glm5NextRuntimeVisionTests`, `Glm5NextVisionFrozenGoldensTests`: their `GgmlCuda` and `DirectCuda` rows); (3) encode
+time on ggml_cuda (`default`, `legacy`, `tensor-cores`) and direct CUDA, synthetic and real mmproj; (4) in process on real
+weights (`Glm5NextRuntimeRealWeightVisionTests`: tower rows vs the legacy encoder on ggml_cuda and its managed lane, the spread
+rule; image answers teacher-forced on the legacy's, near-tie <= 0.05 nat); (5) both real servers with `--mmproj`
+(`eng/validation/image-answers.py`, greedy, thinking off, `--compare`). Its policy choices for ggml_cuda and direct CUDA are
+defaults to be confirmed there. The GPU lanes' answer gates read S0-VM's frozen text cases on the same lane for their bounds
+(merge S0-VM's ggml_cuda / cuda goldens first; the test says so where they are missing).
+
+**Not run:** any GPU lane but Metal (ggml_cuda, direct CUDA, ggml_vulkan); real weights (the mmproj and checkpoint are not on the
+Mac); video (the legacy has none; the tower takes frame pairs as Qwen-VL's does, untested for GLM).
+
 ## 8. Decisions
 
 Recommendations for the coordinator (none taken yet):
@@ -847,7 +967,7 @@ Recommendations for the coordinator (none taken yet):
 | D5 | Pooled keys: computed at selection time from `[key | gate]` rows, or kept in the pool's last row (QSA's form) | **Coordinator 2026-12-13, after S1: pool at selection time, as the legacy does** (`ggml_ops_glm_dsa.cpp` keeps 256-value `[key | gate]` rows and re-pools every pool with `sum_rows(keys x softmax(gate + ape))` when it scores). S1 measured the last-row form at 384 values a row (+16.7% KV a token on every MLA layer), which fails §6.3 (KV <= legacy) and stores the pool key at the cache type (one rounding more than the legacy's F32 pooling). The shared pooled selection keeps QSA's kept-key form for QSA and gains the selection-time form for GLM; S6 may fuse the pool-and-score step (a TensorSharp-owned kernel) where it measures faster than the graph form |
 | D6 | Real-weight quant for the campaign: UD-Q4_K_XL (186.0 GiB, the 2026-09 campaign's) does not fit 4x A40 VRAM (4 x 45.0 GiB, each less the legacy's 3 GiB reserve and the CUDA context) without host experts, and the legacy direct-CUDA engine cannot host experts | **UD-Q3_K_XL (137.4 GiB) on the 4x A40 VM** so every legacy placement (ggml_cuda layer split 4, `--tp 4`, direct CUDA layer split 4) loads like for like; the 2026-09 6x A40 UD-Q4_K_XL numbers stay context, not gates. If the user wants Q4_K_XL gates, a 6x A40 box is needed (§11) |
 | D7 | Host experts with the clamp have no accelerator hot tier (activation 4) | **Accept for the migration** (the legacy computes host experts on the CPU too); a clamped hot tier is a follow-up for every clamped family. **2026-12-13:** the DeepSeek V4.1 host-expert branch (`feature/dsv41-metal-host-experts`, not merged) adds the clamp to the hot tier, the Metal tier kernels and the grouped expert GEMM; S8 uses it if that branch lands first, with its own host-expert-vs-accelerator gate |
-| D8 | Vision tower: a `QwenVLVisionTower` variant (`FromGlmOcr`) or its own class | **A variant** if the GLM-OCR differences stay flags of the existing program (RMS vs LayerNorm, q/k norms, clamped biased SwiGLU, merger); else its own class on `NetworkBuilder`. The #487 author's call |
+| D8 | Vision tower: a `QwenVLVisionTower` variant (`FromGlmOcr`) or its own class | **A variant** if the GLM-OCR differences stay flags of the existing program (RMS vs LayerNorm, q/k norms, clamped biased SwiGLU, merger); else its own class on `NetworkBuilder`. The #487 author's call. **S7 outcome: a variant**, `QwenVLVisionTower.FromGlmOcr` (§7.5): the five differences stay flags of the program |
 | D9 | Multi-node: the legacy declares multi-node TP and layer split on ggml_cuda | **Port onto the DeepSeek S8b mechanisms** and declare only what the relayed real-weight smoke runs (VM-to-VM TCP does not work here: two processes on one VM) |
 | D10 | Capabilities the legacy lacked: `--tp` and `--n-cpu-moe` on `cuda`, concurrency on `cpu` and `cuda`, vision on `cpu`, MLX, any batch width | **Turn them on at S10**, each with its gate; a SharedRuntime contract cannot declare less. This closes the `KnownGaps` rows `glm5next: ContinuousBatching@cpu`, `ContinuousBatching@cuda`, `ExpertOffload@cuda`, `TensorParallel@cuda` and, if S8 serves the hybrid (TP stages inside a layer split, as DeepSeek V4.1), `HybridParallel@cuda/ggml_cuda/ggml_vulkan` |
 | D11 | Retired switches (§9) | **All `TS_GLM_*` read only by Flash code retire through the removed-names registry; names glm-dsa still reads stay** (the native executor serves both), with the docs saying they no longer affect GLM-5.3 Flash |
@@ -866,6 +986,12 @@ Recommendations for the coordinator (none taken yet):
 | D24 | `index_share_mtp` (true in GLM-5.3 Flash): chained NextN steps after the first may reuse the first step's pool selection | **The head selects with its own indexer on every step** (S5, as Magnitude's family does; the flag allows it, and the target's outputs cannot change: only the drafts can). Sharing the first step's picks is a draft-speed option for S6 if the VM measures the head's indexer as a visible share of a draft step. **Coordinator 2026-12-13: accepted** |
 | D25 | The NextN block loads whenever the checkpoint carries it (the Qwen 3.5/3.6 and Nemotron precedent: no load option reaches a model): about 2-3% more weight memory on the real model (one MLA + 288-expert layer of 46 blocks) and its own K = V latent and indexer rows in every slot, (512 + 256) x 2 bytes a token against the trunk's 11 x 1,536: **+9.1% KV a token**, which fails §6.3's "KV per token <= legacy's" for requests that never draft | **Coordinator 2026-12-13: load the NextN block only when the host can draft with it.** A request that never drafts must not pay (no-regression rule; §6.3 KV per token <= legacy). The hosts' speculation settings reach the model through `ModelCreateContext`; without a draft-head speculation setting the family skips the NextN tensors and allocates none of its rows (as S2-S4 do today). Built by S10 at the latest, gated by §6.3 with and without `--spec`; S9 measures both. With drafting on, the +9.1% KV and 2-3% weights are the head's price, reported beside its speed-up. **Built 2026-12-13 (06057e91 shared, fab0627b family):** the shared layer carries the operator's speculation to the loader without a new flag or variable: `SpeculationOptions.DraftsWith(DraftHeadKind)` (on, and the algorithm runs on that kind of drafter: `auto` either, `draft-head` per-token, `block` block, n-gram none), `SpeculativeCliFlags.Parse` (the variables `--spec*` / `--draft-model` stand for, without the process environment; `Apply` publishes that list), `ModelCreateContext.Speculation` (what the host resolved; not given, the `TS_SPEC_*` environment, read lazily when a family asks), `ModelBase.Create(..., speculation)`; the server resolves it once after `--spec*` and hands it to `ModelService.Speculation` (every load), the CLI hands its engine's speculation to its startup load and interactive reloads. The family's `DraftLayerCount` is 1 only when `Speculation.DraftsWith(PerToken)` (`--spec`, `--spec-type auto` or `draft-head`); otherwise no `blk.45` tensor is read and no slot holds its rows, and the model line says so. **Measured** (`TheNextNBlockLoadsOnlyToDraftWith`, managed / ggml_cpu / ggml_metal / MLX, both g5n-mtp fixtures): not drafting (none, `--no-spec`, ngram, block, `--spec-type draft-head` alone) = the trunk-only twin exactly: 193 weights, the same names and bytes (15,016,464 B Q8_0, 50,441,680 B F32), K/V 6,144 B a token (managed, F32 rows) / 3,072 B (F16 lanes) = S5's 6,144 for the S2-S4 trunk, 31 greedy outputs bit for bit; drafting: +53 weights (+34.8% / +33.1% of the 4-layer fixture), K/V 9,216 / 4,608 B a token (+1 MLA layer's rows, +50% on the fixture's 2 MLA layers), outputs still the trunk's. At GLM-5.3 Flash's geometry that is 16,896 B a token not drafting (11 x (512 + 256) x 2, the trunk's: §7.4's "runtime, saved inputs" column, 1.006-1.021 of the legacy at C = 4) and 18,432 B drafting (+9.1%, §7.4's "+ the NextN head's rows" column). The real model's weight share of the block is not measured on the Mac (S9, VM). Not changed: the legacy `GlmDsaModel` (reads `TS_SPEC` itself); other families (digests 72/72 a pin byte for byte S5's): Qwen 3.5/3.6/3.8 27B, Nemotron's in-trunk MTP could read `Speculation` the same way. Full Mac suites at fab0627b: metal 0 failed / 15,493 passed / 1,499 skipped; cpu 1 / 15,542 / 1,458 (S5 + 32 tests a pin), the failure `BatchedExecutorTests.BatchExecutor_PerSeqFused_ServesConcurrentSequencesViaForwardNotForwardBatch` (a stub model's first engine step taken alone, a scheduling-timing flake: it touches no D25 code, passed on the metal pin, alone 5/5 and in 29 earlier recorded runs) |
 | D26 | The NextN head's conditioning row on a hyper-connection trunk: the 4 streams' mean before or after `output_norm`, or the streams | **After `output_norm`** (S5; Magnitude: "the target's normalized output row", `DraftChainsStream` false). A wrong choice is not visible in the lossless gates (only acceptance drops), so the VM's acceptance on real weights is its check: near-zero acceptance on UD-Q3_K_XL would reopen it. **Coordinator 2026-12-13: accepted provisionally**, the VM acceptance decides |
+| D27 | S7's tower precision per backend (`GlmOcrPolicy.For`, §7.5): the legacy's arithmetic (F32 weights and keys/values) on the managed executor; F32 weights with F16 keys and values on ggml_metal (D28); the file's BF16 weights on ggml_cpu (2.0-2.6x faster at the legacy's distance); nearest-TF32 F32 weights with TF32-rounded inputs on MLX (plain F32 fails the spread rule); exact F32 on ggml_cuda and direct CUDA (defaults, unmeasured) | **Take the Mac choices**; the VM run confirms or replaces the CUDA defaults with its candidates (`legacy`, `tensor-cores`) by the same rule (within the spread rule, encode <= legacy x 1.02, then fastest), in a DEFAULT CHANGE commit. **Coordinator 2026-12-13: accepted** (the Mac choices); the CUDA defaults wait for the VM's measurement by the same rule |
+| D28 | F16 keys and values on ggml_metal (the Qwen-VL towers' choice): 1.1x / 1.4x / 1.7x the F32 keys' speed at 1,024 / 3,072 / 6,912 patches of the production widths, 2-5% further from the legacy's rows there (twice on the small fixture: summed 1-cos 2.1e-5 vs 1.1e-5, within the spread rule 3.55e-5, min cos 0.9999992), image answers within every gate (worst 1.9e-4, greedy 8/8) | **Taken** (beed89e4, DEFAULT CHANGE; the faster-kernels rule: different arithmetic, measured, fixed per architecture). Not yet seen on real weights on Metal (the mmproj is not on the Mac; GLM-OCR reads text, where attention precision would show first): the first Mac run with the real mmproj should compare `f32kv` (`Glm5NextVisionSpeedTests` with TS_TEST_GLM53_MMPROJ); revert in one line if it reads worse. **Coordinator 2026-12-13: accepted provisionally**, until the first Metal run with the real mmproj compares `f32kv` (the one-line revert stays the fallback) |
+| D29 | The stale device-copy fix in the shared `NetworkWeights` (§7.5): a fresh weight drops any copy the GGML backends keep at its address | **Confirm** (no arithmetic change; every tower's tests and the family digests unchanged). The root, tensors freed without releasing their cached device copies (the legacy encoder, and any per-op code doing so), is a GGML-backend question for a later change: invalidating in `GgmlStorage`'s release would cover every owner. **Coordinator 2026-12-13: confirmed** |
+| D30 | The runtime refuses an mmproj whose projector is not `glm5next` or whose rows are not the text width, where the legacy warned and then dropped the rows | **Confirm** (a wrong mmproj answers without its images on the legacy). **Coordinator 2026-12-13: confirmed** |
+| D31 | Image answers on the managed lane and MLX are new lanes (the legacy's managed text path drops images; it has no MLX), held to the frozen ggml_cpu answers with S2's cross-backend bounds | **Confirm** (DeepSeek S7-4's rule). **Coordinator 2026-12-13: confirmed** |
+| D32 | The legacy encoder frees its tensors without releasing their cached device copies: a later owner at a freed address reads stale pages on ggml_metal (the graph tower before the D29 fix: 0.62 relative L2; the legacy reloaded: 6.0e-3 in one sequence) | **Record, do not fix** (D12); it goes at S11, and D29 protects the graph towers meanwhile. **Coordinator 2026-12-13: recorded**; it goes with the legacy at S11 |
 
 ## 9. Options and settings
 
