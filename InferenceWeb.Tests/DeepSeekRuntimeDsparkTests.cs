@@ -284,6 +284,7 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         { "v41-dflash", DeepSeekGoldens.DflashDrafter, false },
         { "v41-dflash", DeepSeekGoldens.DflashDrafter, true },
         { "v41", DeepSeekGoldens.DflashDrafterOwnNoise, true },
+        { "v41", DeepSeekGoldens.DflashDrafterFp8, true },
     };
 
     /// <summary>Prompts whose greedy continuations on the V4.1 fixtures hold no end-of-sequence id (1) for 24 tokens on
@@ -340,6 +341,58 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [CudaTheory]
     [MemberData(nameof(Drafters))]
     public void DsparkIsPlainGreedyOnCuda(string fixture, string layout, bool yoco) => Lossless(BackendType.Cuda, fixture, layout, yoco);
+
+    // ---------------------------------------------------------------- block-scaled FP8 drafter weights
+
+    /// <summary>
+    /// magnitudedev's DSpark export stores the drafter's projections as F8_E4M3 codes beside I8 grids of UE8M0 tile scales
+    /// (<see cref="DeepSeekGoldens.DflashDrafterFp8"/>); the loader widens each product exactly. The drafter then drafts what the
+    /// same products written as F16 draft, bit for bit: the same drafts, confidences and verify logits.
+    /// </summary>
+    private void Fp8DrafterIsItsProducts(BackendType backend)
+    {
+        (int[] Drafts, float[] Confidence, float[] Logits) Run(string layout)
+        {
+            using StandardDecoderModel model = Create("v41", layout, backend, _dir, true);
+            var spec = (ISpeculativeModel)model;
+            int vocab = model.Config.VocabSize, feat = spec.SpecFeatureSize;
+            var carry = new float[feat];
+            var logits = new float[vocab];
+            int[] context = Prompts[0][..^1];
+            spec.SpecForward(context, carry, logits, false);
+            var drafts = new int[spec.DraftBlockSize];
+            var conf = new float[drafts.Length];
+            spec.DraftBlock(Prompts[0][^1], carry, context.Length, drafts, conf);
+            return (drafts, conf, logits);
+        }
+        var fp8 = Run(DeepSeekGoldens.DflashDrafterFp8);
+        var f16 = Run(DeepSeekGoldens.DflashDrafterFp8AsF16);
+        output.WriteLine($"FP8 drafter on {backend}: drafts [{string.Join(",", fp8.Drafts)}], its F16 products' [{string.Join(",", f16.Drafts)}]");
+        Assert.Equal(f16.Drafts, fp8.Drafts);
+        Assert.Equal(f16.Confidence, fp8.Confidence);
+        Assert.Equal(f16.Logits, fp8.Logits);
+    }
+
+    [Fact]
+    public void Fp8DrafterIsItsProductsOnTheManagedBackend() => Fp8DrafterIsItsProducts(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void Fp8DrafterIsItsProductsOnGgmlCpu() => Fp8DrafterIsItsProducts(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void Fp8DrafterIsItsProductsOnGgmlMetal() => Fp8DrafterIsItsProducts(BackendType.GgmlMetal);
+
+    [MlxFact]
+    public void Fp8DrafterIsItsProductsOnMlx() => Fp8DrafterIsItsProducts(BackendType.Mlx);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void Fp8DrafterIsItsProductsOnGgmlCuda() => Fp8DrafterIsItsProducts(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void Fp8DrafterIsItsProductsOnGgmlVulkan() => Fp8DrafterIsItsProducts(BackendType.GgmlVulkan);
+
+    [CudaFact]
+    public void Fp8DrafterIsItsProductsOnCuda() => Fp8DrafterIsItsProducts(BackendType.Cuda);
 
     // ---------------------------------------------------------------- several requests at once (the batched verify)
 
