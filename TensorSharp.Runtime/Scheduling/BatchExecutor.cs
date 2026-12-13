@@ -2436,12 +2436,14 @@ namespace TensorSharp.Runtime.Scheduling
             // Requests whose prompt has not produced a token yet, preempted to give their slots back when nothing of a step of
             // every running request ran (Magnitude's relief order: never the earliest admitted).
             HashSet<int>? yielding = null;
+            DeviceMemoryExhaustedException? shortage = null;
             bool Forward(Func<bool> forward)
             {
                 try { return forward(); }
                 catch (DeviceMemoryExhaustedException ex) when (ex.RowsRun != null
                     && DefersForDeviceMemory(ex.RowsRun, ids, batch.ConvertAll(item => item.Work.Sequence), out yielding))
                 {
+                    shortage = ex;
                     ran = new int[ids.Length];
                     for (int i = 0; i < ids.Length; i++) ran[i] = Math.Clamp(ex.RowsRun.GetValueOrDefault(ids[i]), 0, tokens[i].Length);
                     NoteMemoryDeferral(ids, ran, tokens, ex);
@@ -2461,6 +2463,10 @@ namespace TensorSharp.Runtime.Scheduling
                     return true;
                 }
                 if (ran[i] > 0) CompleteUnified(seq, ran[i], -1, null, 0, results);
+                else if (batch[i].Sampled >= 0 && seq.StepDriver != null)
+                    // A driven request's next slot comes from its driver (a token or an embedding row), which would draw again:
+                    // it fails with the step, as before.
+                    FailUnified(seq, shortage!, results);
                 else
                 {
                     if (batch[i].Sampled >= 0) seq.OutputTokenAwaitsForward = true;
