@@ -1727,8 +1727,11 @@ namespace TensorSharp.Models
         private int PromptRowsWithinRoom(IReadOnlyList<int[]> chunks)
         {
             bool stand = GraphCacheDeviceMemoryForTests != null;
+            // Not where experts run at host seams: DeepSeek V4.1's tiers, whose prompt rounds stream their experts through the
+            // MoE-stream arena, asserted in host_moe_split_hot_routes (a staged tensor without a buffer) once their steps were
+            // narrowed to the device's room; such a step keeps its own halving.
             if (_promptBytesPerRow <= 0 || !(BoundsReplayGraphsByDeviceRoom || stand) || CanonicalGreedyPrefillChunk > 0
-                || HasPendingMedia || _pendingPositionTable != null || !PromptStep(chunks, out int rows))
+                || HasPendingMedia || _pendingPositionTable != null || AnyExpertLayerOffloaded() || !PromptStep(chunks, out int rows))
                 return int.MaxValue;
             (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : DeviceMemoryProbe();
             if (memory is not { Total: > 0 } m) return int.MaxValue;
