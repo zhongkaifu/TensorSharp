@@ -360,6 +360,10 @@ namespace TensorSharp.Models
                 throw new NotSupportedException(
                     $"{Config.Architecture}: layers of different attention geometry or shared K/V caches run only as graphs; " +
                     "the family must declare RequiresGraphs.");
+            for (int l = 0; l < Config.NumLayers; l++)
+                if (DenseSwigluLimit(l) > 0f && !RequiresGraphs)
+                    throw new NotSupportedException(
+                        $"{Config.Architecture}: a clamped dense feed-forward runs only as graphs; the family must declare RequiresGraphs.");
         }
 
         // ---------------------------------------------------------------- extra caches

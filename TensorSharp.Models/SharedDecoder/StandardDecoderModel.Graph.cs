@@ -4691,22 +4691,48 @@ namespace TensorSharp.Models
             bool fused = _gateUpFused[layer];
             string gate = LayerName(layer, fused ? "ffn_gate_up.weight" : "ffn_gate.weight"), up = LayerName(layer, "ffn_up.weight");
             string down = LayerName(layer, "ffn_down.weight");
+            float limit = DenseSwigluLimit(layer);
             // Quantized weights without per-tensor scales form a region a backend may run as one feed-forward. Not while the
             // step's text LoRA adapter adapts one of them: the region's kernel reads the weights itself and would leave out the
-            // delta GraphStep.MatMul adds, so the products run as their ops.
-            bool region = UnscaledQuantized(gate) && UnscaledQuantized(down) && (fused || UnscaledQuantized(up))
+            // delta GraphStep.MatMul adds, so the products run as their ops. Not with a clamp either: the region's kernels
+            // compute a plain SwiGLU.
+            bool region = limit <= 0f && UnscaledQuantized(gate) && UnscaledQuantized(down) && (fused || UnscaledQuantized(up))
                 && !(AppliesTextLoraInGraphs && (StepLoraAdapts(gate) || StepLoraAdapts(down) || (!fused && StepLoraAdapts(up))));
             if (region)
             {
                 if (fused) step.BeginFused(GraphFusion.SwigluFfn, stackalloc[] { x, step.Weight(gate), step.Weight(down) });
                 else step.BeginFused(GraphFusion.SwigluFfn, stackalloc[] { x, step.Weight(gate), step.Weight(up), step.Weight(down) }, stackalloc long[] { 1 });
             }
-            int act = fused
-                ? step.Op(GraphOp.Swiglu, step.MatMul(gate, x))
-                : step.Op(GraphOp.SwigluSplit, step.MatMul(gate, x), step.MatMul(up, x));
+            int act;
+            if (limit > 0f && fused)
+            {
+                // [gate | up] rows of one product (a rank's [gate_r | up_r] under tensor parallelism): the halves clamped apart.
+                int gu = step.MatMul(gate, x);
+                long half = FusedGateUpRows(gate, step.Rank) / 2, rows = step.Rows;
+                const long f = sizeof(float);
+                act = ClampedSwiglu(step, step.Cont(step.View2(gu, half, rows, 2 * half * f, 0)),
+                    step.Cont(step.View2(gu, half, rows, 2 * half * f, half * f)), limit);
+            }
+            else if (limit > 0f)
+                act = ClampedSwiglu(step, step.MatMul(gate, x), step.MatMul(up, x), limit);
+            else
+                act = fused
+                    ? step.Op(GraphOp.Swiglu, step.MatMul(gate, x))
+                    : step.Op(GraphOp.SwigluSplit, step.MatMul(gate, x), step.MatMul(up, x));
             int y = step.MatMul(down, act);
             if (region) step.EndFused(stackalloc[] { y });
             return y;
+        }
+
+        /// <summary>The output rows of a fused <c>ffn_gate_up</c> weight [gate | up] as <paramref name="rank"/>'s step reads it
+        /// (its shard under tensor parallelism, -1 the whole weight).</summary>
+        private long FusedGateUpRows(string name, int rank)
+        {
+            if (rank >= 0 && _tpQuantWeights.TryGetValue(name, out QuantizedWeight[] shards)) return shards[rank].Ne1;
+            if (rank >= 0 && _tpWeights.TryGetValue(name, out Tensor[] tensors)) return tensors[rank].Sizes[0];
+            if (_quantWeights.TryGetValue(name, out QuantizedWeight q)) return q.Ne1;
+            if (_weights.TryGetValue(name, out Tensor t)) return t.Sizes[0];
+            throw new NotSupportedException($"{Config.Architecture}: {name} is missing.");
         }
 
         private bool UnscaledQuantized(string name) => _quantWeights.TryGetValue(name, out QuantizedWeight q) && q.Scale == 1.0f;
@@ -4820,6 +4846,12 @@ namespace TensorSharp.Models
 
         /// <summary>The same clamp for the layer's shared expert (<c>swiglu_clamp_shexp</c>); 0 (the default) for none.</summary>
         protected virtual float SharedExpertSwigluLimit(int layer) => 0f;
+
+        /// <summary>The same clamp for a dense (non-routed) layer's feed-forward (GLM-5.3 Flash clamps every FFN, its leading dense
+        /// layers included); 0 (the default) for none. A clamped layer's FFN runs as its ops (Clamp, SwigluSplit), never as a
+        /// <see cref="GraphFusion.SwigluFfn"/> region, whose kernels compute a plain SwiGLU; graph paths only (a family that
+        /// declares one must declare <see cref="RequiresGraphs"/>).</summary>
+        protected virtual float DenseSwigluLimit(int layer) => 0f;
 
         /// <summary>silu(gate) * up, after the clamp of <paramref name="limit"/> when it is positive (llama.cpp's
         /// <c>swiglu_clamped</c>).</summary>
