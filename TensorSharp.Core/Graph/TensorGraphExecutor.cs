@@ -375,6 +375,14 @@ namespace TensorSharp.Graph
         /// it named none). An executor with a kernel of another precision takes it only where the program asked for that.</summary>
         protected long AttentionPrecisionRequested { get; private set; }
 
+        /// <summary>While a product runs: the program asked to keep its operands in F32 (<see cref="GraphProductPrecision.F32Operands"/>
+        /// as its source precision). An executor whose GEMM rounds F32 operands takes a product that does not.</summary>
+        protected bool ProductOperandsF32Requested { get; private set; }
+
+        /// <summary>While a product runs: the program asked for its F32 input rounded to the nearest TF32 value where the GEMM
+        /// would truncate it (<see cref="GraphProductPrecision.NearestTf32Operands"/>).</summary>
+        protected bool ProductOperandsNearestTf32Requested { get; private set; }
+
         protected virtual Tensor FlashAttention(Tensor q, Tensor k, Tensor v, AttentionMask mask, float scale,
             CacheWindow kWindow, CacheWindow vWindow, bool promptChunk)
         {
@@ -2553,13 +2561,21 @@ namespace TensorSharp.Graph
                     // whole product's narrow-dot or packed path, so the rows round as the whole product's (CpuSgemm.DecisionColumns).
                     int decision = Cpu.CpuSgemm.DecisionColumns;
                     Cpu.CpuSgemm.DecisionColumns = (int)Math.Min(int.MaxValue, Ip(GraphOpParams.MulMat.Ip.RowShareOf, 0));
+                    long sourcePrecision = Ip(GraphOpParams.MulMat.Ip.SrcPrecision, 0);
+                    ProductOperandsF32Requested = sourcePrecision == GraphProductPrecision.F32Operands;
+                    ProductOperandsNearestTf32Requested = sourcePrecision == GraphProductPrecision.NearestTf32Operands;
                     Tensor y;
                     try
                     {
                         y = MatMul(a, n.Srcs[1], T(1), run, alone: n.Ip != null && n.Ip.Length > 1 && n.Ip[1] != 0,
-                            halfOperands: Ip(GraphOpParams.MulMat.Ip.SrcPrecision, 0) == GraphProductPrecision.F16Operands);
+                            halfOperands: sourcePrecision == GraphProductPrecision.F16Operands);
                     }
-                    finally { Cpu.CpuSgemm.DecisionColumns = decision; }
+                    finally
+                    {
+                        Cpu.CpuSgemm.DecisionColumns = decision;
+                        ProductOperandsF32Requested = false;
+                        ProductOperandsNearestTf32Requested = false;
+                    }
                     return new Value { Tensor = y, Relaid = !y.IsContiguous() };
                 }
                 case GraphOp.MulMatId: return V(MatMulId(values[n.Srcs[0]], T(1), values[n.Srcs[2]], run, mayReduceSorted));

@@ -11,9 +11,9 @@
 // exactly the work being optimized.
 //
 // Env knobs:
-//   TS_VBENCH_TYPE    gemma4 | mistral3 | qwen35 | muse-glimmer (the tower as graph programs on the allocator's executor,
-//                     which Muse-Glimmer and Muse Spark load; the legacy per-op tower was deleted in stage S9)
-//                     (default gemma4)
+//   TS_VBENCH_TYPE    gemma4 | mistral3 | qwen35 | muse-glimmer (gemma4, qwen35 and muse-glimmer: the towers as graph
+//                     programs on the allocator's executor) (default gemma4; TS_VBENCH_PRECISE=1 runs the Gemma 4 tower
+//                     with EmbeddingGemma 2's F32 arithmetic)
 //   TS_VBENCH_MMPROJ  path to the mmproj .gguf
 //   TS_VBENCH_IMAGE   path to a test image (default imgs/banner_1.png)
 //   TS_VBENCH_ITERS   timed iterations (default 5)
@@ -119,6 +119,7 @@ else
 Func<Tensor> encodeOnce;
 string geom;
 IDisposable encoder = null;
+float[] lastPixels = null;
 
 switch (type)
 {
@@ -199,19 +200,28 @@ switch (type)
     }
     default: // gemma4
     {
-        var enc = new Gemma4VisionEncoder(mmproj, allocator);
+        // TS_VBENCH_PRECISE=1: EmbeddingGemma 2's arithmetic ([0, 1] pixels, F32 products and attention).
+        bool precise = Env("TS_VBENCH_PRECISE", "0") == "1";
+        var enc = new Gemma4VisionTower(mmproj, allocator, inputPixelsInZeroToOneRange: precise, requireValidatedFloat32Precision: precise);
         encoder = enc;
-        var proc = enc.IsUnified
-            ? new Gemma4ImageProcessor(imageMean: enc.ImageMean, imageStd: enc.ImageStd)
-            : new Gemma4ImageProcessor();
+        var proc = precise ? new Gemma4ImageProcessor(imageMean: new float[] { 0, 0, 0 }, imageStd: new float[] { 1, 1, 1 })
+            : enc.IsUnified ? new Gemma4ImageProcessor(imageMean: enc.ImageMean, imageStd: enc.ImageStd) : new Gemma4ImageProcessor();
         var (pixels, w, h) = proc.ProcessImage(image);
-        geom = $"{w}x{h}, unified={enc.IsUnified}";
+        geom = $"{w}x{h}, unified={enc.IsUnified}, precise={precise}, executor={enc.Graph.Executor.GetType().Name}";
+        lastPixels = pixels;
         encodeOnce = () => enc.Encode(pixels, w, h);
         break;
     }
 }
 
 Console.WriteLine($"[vbench] geometry: {geom}");
+// TS_VBENCH_PIXELS_OUT=<file>: the pixels the encoder read (channel-first F32), for an independent reference.
+if (Environment.GetEnvironmentVariable("TS_VBENCH_PIXELS_OUT") is { Length: > 0 } pixelsOut && lastPixels != null)
+{
+    using var stream = File.Create(pixelsOut);
+    stream.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(lastPixels.AsSpan()));
+    Console.WriteLine($"[vbench] pixels: {lastPixels.Length} values -> {pixelsOut}");
+}
 
 // Warmup (also builds caches: rope tables, transposed weights, position embd).
 Tensor last = null;

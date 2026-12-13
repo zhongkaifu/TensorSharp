@@ -199,7 +199,7 @@ namespace TensorSharp.Models.Graph
                 byte[] raw = file.ReadTensorData(info);
                 NativeDequant.DequantizeToFloat32((int)info.Type, raw, 0, values, 0, elements);
             }
-            return Add(new NetworkWeight(name, ne, (int)info.Type, null, NewDense(values, ne)));
+            return Add(new NetworkWeight(name, ne, (int)info.Type, null, NewDense(Tf32(name, values), ne)));
         }
 
         /// <summary>Add an F32 weight from host values with ggml extents <paramref name="ne"/> (innermost first).</summary>
@@ -210,7 +210,7 @@ namespace TensorSharp.Models.Graph
             long n = 1;
             foreach (long d in ne) n *= d;
             if (n != values.LongLength) throw new ArgumentException($"network weight '{name}': {values.LongLength} values for extents [{string.Join(", ", ne)}]");
-            return Add(new NetworkWeight(name, (long[])ne.Clone(), GraphFormat.F32, null, NewDense(values, ne)));
+            return Add(new NetworkWeight(name, (long[])ne.Clone(), GraphFormat.F32, null, NewDense(Tf32(name, values), ne)));
         }
 
         /// <summary>Add a product weight from the raw blocks of <paramref name="rows"/> rows of <paramref name="rowWidth"/>
@@ -233,7 +233,7 @@ namespace TensorSharp.Models.Graph
             }
             var values = new float[rowWidth * rows];
             NativeDequant.DequantizeToFloat32(ggmlType, raw.ToArray(), 0, values, 0, values.LongLength);
-            return Add(new NetworkWeight(name, ne, ggmlType, null, NewDense(values, ne)));
+            return Add(new NetworkWeight(name, ne, ggmlType, null, NewDense(Tf32(name, values), ne)));
         }
 
         /// <summary>
@@ -360,6 +360,22 @@ namespace TensorSharp.Models.Graph
             return values;
         }
 
+        /// <summary><paramref name="values"/> at their nearest TF32 values where <see cref="RoundToNearestTf32"/> takes
+        /// <paramref name="name"/> (a copy: the caller's array is left alone).</summary>
+        private float[] Tf32(string name, float[] values)
+        {
+            if (RoundToNearestTf32 == null || !RoundToNearestTf32(name)) return values;
+            var rounded = new float[values.LongLength];
+            for (long i = 0; i < rounded.LongLength; i++)
+            {
+                uint bits = BitConverter.SingleToUInt32Bits(values[i]);
+                // Round half away from zero on the magnitude's bits; Inf and NaN stay (their low bits are not carried into
+                // the exponent: an all-ones exponent is left as it is).
+                rounded[i] = (bits & 0x7F800000u) == 0x7F800000u ? values[i] : BitConverter.UInt32BitsToSingle((bits + 0x1000u) & 0xFFFFE000u);
+            }
+            return rounded;
+        }
+
         private Tensor NewDense(float[] values, long[] ne)
         {
             var sizes = new long[ne.Length];
@@ -450,6 +466,22 @@ namespace TensorSharp.Models.Graph
         public bool FloatProductsAsF32 { get; set; }
 
         /// <summary>
+        /// Hold every product weight as F32 (set before loading), the block formats (Q8_0, Q4_K, ...) too: their products then
+        /// multiply F32 activations on every executor, where a kept block format has some executors round the activations
+        /// (the managed executor's and direct CUDA's 8-bit dots). A network held to an F32 oracle whose file stores its weights
+        /// quantized sets it; it implies <see cref="FloatProductsAsF32"/>.
+        /// </summary>
+        public bool ProductsAsF32 { get; set; }
+
+        /// <summary>
+        /// The F32 weights whose names it accepts are held at their nearest TF32 values (10 mantissa bits; set before loading).
+        /// For a backend whose F32 GEMM truncates its operands to TF32 (MLX on M5's NAX path: every product biased toward zero
+        /// by about 2^-11 of each operand), a weight held so loses nothing to the truncation and its products half that bias.
+        /// Default null: every weight as loaded.
+        /// </summary>
+        public Func<string, bool> RoundToNearestTf32 { get; set; }
+
+        /// <summary>
         /// Hold BF16 product weights as F16 (set before loading) where the backend's F16 products are both faster and closer:
         /// direct CUDA's prompt-size BF16 product rounds its activations to BF16 (8 significant bits), and ggml_cuda's BF16
         /// products miss TensorSharp's F16 linear kernel. A tensor with a value beyond F16's range stays BF16.
@@ -465,7 +497,7 @@ namespace TensorSharp.Models.Graph
 
         private bool KeepsBlocks(GgufTensorInfo flat)
         {
-            if (FloatProductsAsF32 && (flat.Type == GgmlTensorType.F16 || flat.Type == GgmlTensorType.BF16)) return false;
+            if (ProductsAsF32 || (FloatProductsAsF32 && (flat.Type == GgmlTensorType.F16 || flat.Type == GgmlTensorType.BF16))) return false;
             bool keep = Backend == BackendType.Mlx
                 ? MlxQuantizedOps.CanPreloadDirectFloatType((int)flat.Type) || MlxQuantizedOps.IsFloatWeightType((int)flat.Type)
                 : ModelBase.ShouldStoreWeightQuantized(Backend, flat);

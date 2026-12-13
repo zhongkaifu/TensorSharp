@@ -90,9 +90,6 @@
     <ReferenceNativeSymbol Include="TSGgml_FusedActMulSplitF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedFFNActProjectQuantF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedFFNSwiGLUQuantF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_FusedGemma4VisionBlockF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_FusedGemma4VisionBlockF32PreciseCuda" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_FusedGemma4VisionBlockF32PreciseMetal" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedOutProjFFNQuantF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedOutProjNormRouterQuantF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_FusedPleBlockQuantF32" SymbolType="Function" />
@@ -106,7 +103,6 @@
     <ReferenceNativeSymbol Include="TSGgml_Gemma4AudioConformerStackF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Gemma4AudioDepthwiseF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Gemma4AudioSscpF32" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_Gemma4VisionStackF32PreciseCuda" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetActiveDevice" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetAsyncCompute" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetBackendFailureText" SymbolType="Function" />

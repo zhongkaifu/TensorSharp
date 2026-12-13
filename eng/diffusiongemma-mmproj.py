@@ -5,7 +5,7 @@ The upstream checkpoint ships no mmproj. Every vision weight lives in one shard
 (``model-00011-of-00011.safetensors``, 356 BF16 tensors); this script reads them
 directly and emits a ``clip`` / ``mmproj`` GGUF with ``projector_type = gemma4v``
 that both llama.cpp's clip loader (tools/mtmd/clip.cpp + models/gemma4v.cpp) and
-TensorSharp's ``Gemma4VisionEncoder`` can load.
+TensorSharp's ``Gemma4VisionTower`` can load.
 
     python3 eng/diffusiongemma-mmproj.py \\
         --src  ~/work/models/diffusiongemma-vision/model-00011-of-00011.safetensors \\
@@ -275,7 +275,7 @@ SRC_PROJ = "model.encoder.embed_vision.embedding_projection.weight"
 # checkpoint has use_clipped_linears=true, which is why its mmproj additionally
 # carries `.input_min/.input_max/.output_min/.output_max` scalars per linear --
 # clip.cpp reads those with a FLT_MAX default (clip.cpp:2607-2626) and
-# Gemma4VisionEncoder.cs leaves the clamp disabled when they are absent, so
+# Gemma4VisionTower leaves the clamp disabled when they are absent, so
 # omitting them here is correct, not a gap.)
 LAYER_MAP = [
     ("input_layernorm.weight",             "ln1.weight",            True),
@@ -313,7 +313,7 @@ def permute_patch_embed(w):
     embeddings_0, inp_raw, patch_size, patch_size, ...)`` (gemma4v.cpp:16), whose
     kernel is OIHW: ne = [KW, KH, IC, OC], i.e. numpy [OC, IC, KH, KW], so its
     im2col row is indexed ``c * p * p + ky * p + kx`` -- CHANNEL SLOWEST.
-    TensorSharp's own im2col (Gemma4VisionEncoder.cs:426-438) builds rows in the
+    TensorSharp's own patch rows (Gemma4VisionTower.Load.cs, v.patch_rows) are in the
     same channel-slowest order.
 
     The two orders differ, so the weight must be permuted once here:
@@ -405,8 +405,8 @@ def build(st, writer, dtype_code, rows):
     # the tensor MUST stay 3-D with ne = [n_embd, pos_size, 2]. Flattening it to
     # a 2-D [n_embd, 2*pos_size] would make pos_size 20480 and push the y-table
     # view past the end of the buffer. TensorSharp reads it the same way
-    # (Gemma4VisionEncoder.cs:365-370: maxPos = Sizes[1], yTable = ptr +
-    # maxPos*hidden). The E4B reference dumps as ne [768, 10240, 2]; ours is
+    # (Gemma4VisionTower.Load.cs: maxPos = elements / (2*hidden), the row table
+    # after the column table's maxPos*hidden values). The E4B reference dumps as ne [768, 10240, 2]; ours is
     # ne [1152, 10240, 2]. F32, matching the reference.
     pos_src = SRC_PREFIX + ".patch_embedder.position_embedding_table"
     pos_shape = st.shape(pos_src)
@@ -464,7 +464,7 @@ def add_metadata(writer, dtype_code, name):
     # ("clip.vision.projector_type") when it is empty. The shipped E4B mmproj is
     # a mixed-modality file so it carries only the latter. This file is
     # vision-only, so both are unambiguous; TensorSharp reads
-    # "clip.vision.projector_type" (Gemma4VisionEncoder.cs:112). Emit both.
+    # "clip.vision.projector_type" (Gemma4VisionTower.Load.cs). Emit both.
     writer.add_string("clip.projector_type", "gemma4v")
     writer.add_string("clip.vision.projector_type", "gemma4v")
 
@@ -492,7 +492,7 @@ def add_metadata(writer, dtype_code, name):
     # Pooling / merge factor, value 3 (Gemma4VisionPooler's 3x3 average pool).
     # llama.cpp's canonical key is "clip.vision.projector.scale_factor"
     # (clip-impl.h:61, read at clip.cpp:1648); TensorSharp reads
-    # "clip.vision.projector_scale_factor" (Gemma4VisionEncoder.cs:108). Both
+    # "clip.vision.projector_scale_factor" (Gemma4VisionTower.Load.cs). Both
     # default to 3 when absent, but emit both spellings so neither runtime has
     # to rely on its default.
     writer.add_uint32("clip.vision.projector.scale_factor", N_MERGE)

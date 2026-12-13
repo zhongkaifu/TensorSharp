@@ -315,7 +315,7 @@ is a large, realistic image of a red apple. There is no text written in the
 image."* — some vision signal was arriving, and the rest was invention. The same
 model on `ggml_cuda` and `ggml_vulkan` described it correctly.
 
-`TS_VISION_TRACE=1` (new) prints per-stage activation statistics through the
+`TS_VISION_TRACE=1` (since removed with the per-op encoder) printed per-stage activation statistics through the
 encoder. All 27 encoder blocks matched the working backend to five decimal
 places; the divergence appeared in a single stage:
 
@@ -719,7 +719,6 @@ Diagnostics worth knowing:
 |---|---|
 | `TS_GGML_PHASE_TIMING=1` | Splits a whole-model prefill kernel into graph build / weight bind / buffer alloc / upload / compute / download. |
 | `TS_GGML_NODE_PROFILE=1` | Runs a whole-model graph node by node and dumps the cost per op type. `TS_GGML_NODE_PROFILE_EVERY` sets the dump interval (default 64 graphs). |
-| `TS_VISION_TRACE=1` | Per-stage mean/rms/min/max of the Gemma 4 vision encoder — how the backend divergence below was located. |
 | `TS_HOST_MOE_TIMING=1` | Splits an offloaded layer into setup vs host matmul; prints streamed bytes, used experts, effective bandwidth. `=2` adds a per-weight transfer rate. |
 | `TS_HOST_MOE_DEBUG=1` | Prints the segment plan and each seam's activation norms. |
 | `TS_HOST_MOE_VERIFY=1` | Runs the on-GPU expert chain alongside the host one and reports the divergence. |

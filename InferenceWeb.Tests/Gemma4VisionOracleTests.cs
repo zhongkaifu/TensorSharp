@@ -105,7 +105,7 @@ namespace InferenceWeb.Tests
             var ctx = new GgmlContext(new[] { 0 }, Backend);
             var allocator = new GgmlAllocator(ctx, 0);
 
-            using var encoder = new Gemma4VisionEncoder(projectorPath, allocator);
+            using var encoder = new Gemma4VisionTower(projectorPath, allocator);
             using Tensor actualTensor = encoder.Encode(pixels, width, height);
 
             Assert.Equal(outShape[0], (int)actualTensor.Sizes[0]);

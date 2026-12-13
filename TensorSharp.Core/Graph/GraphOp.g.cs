@@ -56,7 +56,10 @@ namespace TensorSharp.Graph
         MulMatId = 13,
         /// <summary>x * sigmoid(x) (ggml_silu). Schema: operands x.</summary>
         Silu = 14,
-        /// <summary>ggml_gelu's tanh approximation of GELU. Schema: operands x.</summary>
+        /// <summary>ggml_gelu's tanh approximation of GELU: 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))). Ip Exact
+        /// 1: that equation in F32 on every backend (ggml-cpu otherwise reads GELU from a half-precision table, which
+        /// rounds the input and the result to F16). Schema: operands x; ip [exact] (bracketed slots may be left
+        /// out).</summary>
         Gelu = 15,
         /// <summary>x * sigmoid(1.702 x) (ggml_gelu_quick). Schema: operands x.</summary>
         GeluQuick = 16,
@@ -302,7 +305,7 @@ namespace TensorSharp.Graph
         /// <summary>The ABI hash of the schema's structure (codes, names, slots, bounds, defaults): the native bridge
         /// reports its own (TSGgml_GraphSchemaHash), and a mismatch is refused when the GGML backend
         /// initializes.</summary>
-        public const string Hash = "f02b68da37f684ee";
+        public const string Hash = "6a21621897ccbd0e";
 
         private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[82];
 
@@ -322,7 +325,7 @@ namespace TensorSharp.Graph
             s_signatures[12] = new GraphOpSignature(GraphOp.MulMat, 2, 2, 0, 4, 0, 0);
             s_signatures[13] = new GraphOpSignature(GraphOp.MulMatId, 3, 3, 0, 0, 0, 0);
             s_signatures[14] = new GraphOpSignature(GraphOp.Silu, 1, 1, 0, 0, 0, 0);
-            s_signatures[15] = new GraphOpSignature(GraphOp.Gelu, 1, 1, 0, 0, 0, 0);
+            s_signatures[15] = new GraphOpSignature(GraphOp.Gelu, 1, 1, 0, 1, 0, 0);
             s_signatures[16] = new GraphOpSignature(GraphOp.GeluQuick, 1, 1, 0, 0, 0, 0);
             s_signatures[17] = new GraphOpSignature(GraphOp.Sigmoid, 1, 1, 0, 0, 0, 0);
             s_signatures[18] = new GraphOpSignature(GraphOp.Softplus, 1, 1, 0, 0, 0, 0);
@@ -511,6 +514,7 @@ namespace TensorSharp.Graph
             (GraphOp.MulMatId, 'o') => "experts, x, ids",
             (GraphOp.Silu, 'o') => "x",
             (GraphOp.Gelu, 'o') => "x",
+            (GraphOp.Gelu, 'i') => "[exact]",
             (GraphOp.GeluQuick, 'o') => "x",
             (GraphOp.Sigmoid, 'o') => "x",
             (GraphOp.Softplus, 'o') => "x",
@@ -770,6 +774,17 @@ namespace TensorSharp.Graph
                 public const int X = 1;
                 public const int Ids = 2;
                 public const int MinCount = 3, MaxCount = 3;
+            }
+        }
+
+        /// <summary><see cref="GraphOp.Gelu"/>'s slots.</summary>
+        public static class Gelu
+        {
+            public static class Ip
+            {
+                public const int Exact = 0;
+                public const long DefaultExact = 0;
+                public const int MinCount = 0, MaxCount = 1;
             }
         }
 
@@ -1644,11 +1659,16 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>Records <see cref="GraphOp.Gelu"/>.</summary>
-        public static int EmitGelu(this IGraphOpEmitter e, int x)
+        public static int EmitGelu(this IGraphOpEmitter e, int x, long? exact = null)
         {
             Span<int> srcs = stackalloc int[1];
             srcs[0] = x;
-            return e.Op(GraphOp.Gelu, srcs, default, default);
+            Span<long> ip = stackalloc long[1];
+            int nip = 0;
+            if (exact.HasValue && nip < 1) nip = 1;
+            if (nip > 0) ip[0] = exact ?? 0;
+            ip = ip[..nip];
+            return e.Op(GraphOp.Gelu, srcs, ip, default);
         }
 
         /// <summary>Records <see cref="GraphOp.GeluQuick"/>.</summary>

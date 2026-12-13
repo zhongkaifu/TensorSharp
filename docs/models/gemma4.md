@@ -7,7 +7,7 @@
 | Provider | Google |
 | GGUF architecture key | `gemma4` |
 | Source class | [`Gemma4RuntimeModel`](../../TensorSharp.Models/Models/Gemma4/Gemma4RuntimeModel.cs) on the shared decoder runtime (`StandardDecoderModel`; graph programs on every executor) |
-| Vision encoder | [`Gemma4VisionEncoder`](../../TensorSharp.Models/Models/Gemma4/Gemma4VisionEncoder.cs) (SigLIP-style ViT) |
+| Vision encoder | [`Gemma4VisionTower`](../../TensorSharp.Models/Models/Gemma4/Gemma4VisionTower.cs) (SigLIP-style ViT, one graph program on every backend) |
 | Audio encoder | [`Gemma4AudioEncoder`](../../TensorSharp.Models/Models/Gemma4/Gemma4AudioEncoder.cs) (USM-style chunked transformer) |
 | Audio frontend | [`Gemma4AudioPreprocessor`](../../TensorSharp.Models/Models/Gemma4/Gemma4AudioPreprocessor.cs) (16 kHz mono → 128-bin log-mel) |
 | Image processor | [`Gemma4ImageProcessor`](../../TensorSharp.Models/Models/Gemma4/Gemma4ImageProcessor.cs) |
@@ -342,19 +342,72 @@ Uses `tanh(logits / cap) * cap` when
 
 ### 4.9 Vision pipeline (images and video frames)
 
-`Gemma4VisionEncoder` is a SigLIP-style ViT with 2D position embeddings, a
-gated GELU-tanh MLP (`gelu_pytorch_tanh`, as the vision config declares; the
-fused native block and the managed fallback both use it, where earlier builds
-used QuickGELU), and a pooled projection to the LM hidden dim: an unweighted
+`Gemma4VisionTower` is a SigLIP-style ViT with 2D position embeddings, a
+gated GELU-tanh MLP (`gelu_pytorch_tanh`, as the vision config declares; earlier
+builds used QuickGELU), and a pooled projection to the LM hidden dim: an unweighted
 RMSNorm over the vision hidden size (`embedding_pre_projection_norm`) followed
 by the linear projector. Earlier builds normalized after the projection
 instead; the order now matches upstream `Gemma4MultimodalEmbedder`.
+
+The tower is one graph program, run by the backend's graph executor: GGML (cpu,
+metal, cuda, vulkan), MLX, direct CUDA and the managed `cpu` executor. Direct CUDA
+runs it on the device; earlier builds moved it to the CPU there. A quantized
+projector's weights are held as F32, as the per-op tower held them, so no executor
+rounds the activations to 8 bits. The QAT activation clamps of Gemma 4's projectors
+are graph clamps around each linear. The axial 2-D rotary is one VISION-mode rotary:
+the loader swaps the middle two quarters of every q and k head (their weight rows and
+norm weights), which leaves the attention scores unchanged and puts the column and
+row pairs where that rotary turns them. On the `ggml_cpu` backend the GELU runs a
+TensorSharp kernel in F32, where ggml-cpu's looks the activation up in an F16 table.
+
+Each backend's arithmetic was chosen against independent references (numpy
+transcriptions of each tower; a 768x768 receipt, 2,304 patches), so that it is at
+least as accurate as the per-op tower in less time:
+
+- `ggml_cuda` multiplies in F32 (TensorSharp's exact F32 product; ggml-cuda
+  multiplies F32 weights at TF32) and runs the attention as two exact F32 products
+  around the softmax (ggml-cuda's flash attention rounds the queries and the
+  probabilities to F16, and its kernel for 72-wide heads accumulates in F16).
+- Direct CUDA runs its F32 vision attention kernel (K and V streamed through shared
+  memory), where its generic attention materialized every head's scores.
+- MLX on an M5 truncates the operands of F32 products to TF32. The tower holds its
+  product weights at their nearest TF32 values and rounds each product's input to
+  its nearest TF32 value first, which removes the truncation's bias toward zero.
+- `ggml_metal` keeps F16 keys and values in its flash attention, as the per-op
+  tower's Metal block did.
+- EmbeddingGemma 2 builds the tower with F32 products and an F32 attention on every
+  backend. On MLX those run on its F32 SIMD kernels: a quantized weight with one
+  more zero group a row, a float weight as three TF32-exact GEMMs, and the
+  attention's heads padded to a width MLX's F32 attention takes.
+
+| Tower, backend (machine) | Per-op tower | Graph tower |
+|---|---|---|
+| E4B Q8_0, `ggml_cuda` (A40) | 209 ms, 7.4e-4 | 119 ms, 3.1e-6 |
+| E4B Q8_0, `cuda` (A40) | 2,254 ms, 1.5e-6 | 97 ms, 3.9e-6 |
+| 26B, `ggml_cuda` (A40) | 547 ms, 1.9e-3 | 271 ms, 6.7e-6 |
+| 26B, `cuda` (A40) | 667 ms, 5.1e-6 | 245 ms, 1.0e-5 |
+| E4B Q8_0, `ggml_metal` (M5 Pro) | 132 ms, 9.2e-4 | 101 ms, 1.1e-3 |
+| E4B Q8_0, `mlx` (M5 Pro) | 546 ms, 1.8e-3 | 102 ms, 1.0e-3 |
+| 26B, `ggml_metal` (M5 Pro) | 417 ms, 3.0e-3 | 351 ms, 3.1e-3 |
+| 26B, `mlx` (M5 Pro) | 477 ms, 2.2e-3 | 311 ms, 1.9e-3 |
+| 26B, `cpu` (M5 Pro) | 6,519 ms, 8.8e-6 | 4,305 ms, 9.9e-6 |
+| 12B (`gemma4uv`), `ggml_cuda` (A40) | 400 ms, 1.1e-4 | 8.7 ms, 7.3e-7 |
+| EmbeddingGemma 2, `ggml_cuda` (A40) | 109 ms, 2.5e-4 | 105 ms, 4.6e-6 |
+| EmbeddingGemma 2, `cuda` (A40) | 105 ms, 4.0e-6 | 91 ms, 4.0e-6 |
+| EmbeddingGemma 2, `mlx` (M5 Pro) | 199 ms, 1.9e-4 | 200 ms, 2.7e-6 |
+
+Each cell is the median encode time and the relative L2 distance from the reference.
+`ggml_cpu` matches the per-op tower's time to within 1% at the same distance from
+the reference (2e-6 to 8e-6). On Metal the graph tower's distance moves within 15%
+of the per-op tower's either way: both multiply through ggml-metal's F16-staged
+matrix kernels. Server answers at temperature 0 were the same on Gemma 4 E4B and 12B
+on `ggml_metal`, `mlx`, `ggml_cuda` and `cuda`, with a lower time to first token.
 
 The tower loads from an mmproj GGUF or, through the same `--mmproj` option,
 from a HuggingFace `.safetensors` shard that holds it under
 `model.encoder.vision_tower.*` with the projector
 `model.encoder.embed_vision.embedding_projection.weight`
-([`Gemma4VisionEncoder.Safetensors.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4VisionEncoder.Safetensors.cs)).
+([`Gemma4VisionTower.Load.cs`](../../TensorSharp.Models/Models/Gemma4/Gemma4VisionTower.Load.cs)).
 Geometry comes from the tensor shapes; the pooling factor and RMSNorm epsilon
 come from a `config.json` beside the shard when its `vision_config` matches the
 tower's width, otherwise from the Gemma 4 defaults with a one-time warning.

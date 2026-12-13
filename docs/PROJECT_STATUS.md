@@ -135,6 +135,24 @@ CUDA results are committed. See the [Bonsai2 card](models/bonsai2.md).
 
 The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse Spark, loading split GGUFs from any shard, native skill discovery and the latest MiniMax-H3 work are newer than `v2026.10.11`, as described above. Knowledge collections and active-turn steering are included in that tag; the entries below retain compatibility and measured-performance history from earlier work.
 
+- **The Gemma 4 vision tower is a graph program on every executor.** `Gemma4VisionTower` replaces
+  `Gemma4VisionEncoder` for Gemma 4 (the SigLIP `gemma4v` towers and the 12B's unified `gemma4uv` embedder), DiffusionGemma
+  and EmbeddingGemma 2. It runs on GGML (cpu, metal, cuda, vulkan), MLX, direct CUDA (on the device, where the per-op tower
+  ran on the CPU) and the managed CPU executor, each backend's arithmetic chosen against independent references
+  ([Gemma 4, § 4.9](models/gemma4.md#49-vision-pipeline-images-and-video-frames)). A 2,304-patch Gemma 4 E4B image encodes in
+  119 ms instead of 209 (`ggml_cuda`, A40) and 102 instead of 546 (`mlx`, M5 Pro), the 26B tower in 271 ms instead of 547
+  (`ggml_cuda`) and the 12B's in 8.7 ms instead of 400, each closer to its reference. EmbeddingGemma 2's image rows are
+  within 5e-6 of their reference on every backend (the per-op tower: 2.5e-4 on `ggml_cuda`, 1.9e-4 on MLX) at its speed or
+  faster. Server answers at temperature 0 were unchanged on Gemma 4 E4B and 12B on both CUDA backends, Metal and MLX. The
+  tensor executors gained the arithmetic it asks for: MLX's F32-operand products and attention without M5's TF32 rounding
+  (`GraphProductPrecision.F32Operands`, `GraphAttentionPrecision.ExactF32`) and its nearest-TF32 products
+  (`GraphProductPrecision.NearestTf32Operands`), direct CUDA's F32 vision attention for `ExactF32`, a one-pass vision rotary
+  on MLX, and `ggml_cpu`'s exact GELU (the `Gelu` op's `Exact` slot). The per-op tower's native exports
+  (`TSGgml_FusedGemma4VisionBlockF32`, its Metal and CUDA precise forms, `TSGgml_Gemma4VisionStackF32PreciseCuda`) and the
+  direct-CUDA kernels `ts_gemma4_vision_rope2d_f32` and `ts_gemma4_vision_pad_f32` are removed. `TS_GEMMA4_VISION_DEVICE`,
+  `TS_GEMMA4_VISION_CUDA_DEVICE`, `TS_GEMMA4_VISION_METAL_PRECISE`, `TS_GEMMA4_VISION_METAL_MPS_MM`,
+  `TS_GEMMA4_VISION_SPATIAL_DEVICE`, `TS_GEMMA4_VISION_CPU_Q16`, `TS_VISION_STAGE`, `TS_VISION_TRACE` and `TS_VISION_PROF`
+  now stop the server or CLI at startup.
 - **The Qwen-family vision tower is a graph program on every executor.** `QwenVLVisionTower` replaces
   `Qwen35VisionEncoder` for Qwen 3.5 / 3.6 / 3.8 (Flash Next included), Qwen3-VL (its DeepStack taps) and the
   Qwen-Image-2.1 conditioner. It runs on GGML (cpu, metal, cuda, vulkan), MLX, direct CUDA and the managed CPU executor,

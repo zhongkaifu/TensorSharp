@@ -50,7 +50,7 @@ namespace TensorSharp.Models
         private readonly Dictionary<string, Tensor> _transposedWeights = new();
         private readonly IAllocator _allocator;
         private readonly bool _useNativeAttention;
-        // Cooperative GpuComputeLock yielding (see Gemma4VisionEncoder).
+        // Cooperative GpuComputeLock yielding (see ModelBase.YieldGpuComputeLock).
         private ModelBase _hostModel;
         public void SetHostModel(ModelBase model) => _hostModel = model;
 
@@ -469,7 +469,7 @@ namespace TensorSharp.Models
             {
                 hidden = EncoderBlock(hidden, i, totalTokens);
                 // Yield GpuComputeLock between encoder blocks (see
-                // Gemma4VisionEncoder).
+                // ModelBase.YieldGpuComputeLock).
                 _hostModel?.YieldGpuComputeLock();
             }
 

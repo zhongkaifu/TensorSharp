@@ -25,7 +25,7 @@ namespace TensorSharp.Models
     {
         /// <summary>Gemma 4's image, video and audio spans for a model holding these towers.</summary>
         internal static List<int> ProcessGemma4History(IMultimodalPromptContext context, ModelBase model,
-            Gemma4VisionEncoder visionEncoder, Gemma4AudioEncoder audioEncoder,
+            Gemma4VisionTower visionEncoder, Gemma4AudioEncoder audioEncoder,
             List<ChatMessage> history, List<int> inputTokens)
             => ProcessGemma4MediaHistory(context, model, visionEncoder, audioEncoder, history, inputTokens);
 
@@ -45,13 +45,13 @@ namespace TensorSharp.Models
         /// identical. Only the audio branch differs, and it differs by being absent.</para>
         /// </summary>
         internal static List<int> ProcessGemma4VisionHistory(IMultimodalPromptContext context, ModelBase model,
-            Gemma4VisionEncoder visionEncoder, List<ChatMessage> history, List<int> inputTokens)
+            Gemma4VisionTower visionEncoder, List<ChatMessage> history, List<int> inputTokens)
             => ProcessGemma4MediaHistory(context, model, visionEncoder, audioEncoder: null, history, inputTokens);
 
         private static List<int> ProcessGemma4MediaHistory(
             IMultimodalPromptContext context,
             ModelBase model,
-            Gemma4VisionEncoder visionEncoder,
+            Gemma4VisionTower visionEncoder,
             Gemma4AudioEncoder audioEncoder,
             List<ChatMessage> history,
             List<int> inputTokens)
@@ -137,7 +137,7 @@ namespace TensorSharp.Models
 
         private static IMediaEmbedding GetOrCreateGemma4VisionEmbedding(
             IMultimodalPromptContext context,
-            Gemma4VisionEncoder encoder,
+            Gemma4VisionTower encoder,
             Gemma4ImageProcessor processor,
             string imagePath, bool videoFrame)
         {

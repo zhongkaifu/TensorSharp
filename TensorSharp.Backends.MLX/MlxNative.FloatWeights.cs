@@ -102,17 +102,211 @@ namespace TensorSharp.MLX
         /// transposed: [rows, outDim] F32. Runs on the MLX worker. An F16 weight's GEMM runs in F16 (the activations rounded to
         /// half) unless <paramref name="floatActivations"/>, which widens its values to F32 as the other two types' are.
         /// </summary>
+        /// <para><paramref name="exactFloat32"/>: the product's operands stay F32 (the program asked for it,
+        /// GraphProductPrecision.F32Operands), where MLX's GEMM rounds them to TF32 (<see cref="F32GemmRoundsOperands"/>): the
+        /// GEMM of <see cref="ExactTf32Matmul"/>.</para>
         internal static MlxArray FloatWeightMatmul(MlxArray input, MlxArray rawWeight, int ggmlType, int rows, int inDim, int outDim,
-            bool floatActivations = false)
+            bool floatActivations = false, bool exactFloat32 = false, bool nearestTf32 = false)
         {
             if (!input.IsValid || !rawWeight.IsValid)
                 throw new ArgumentException("A float-weight product needs valid input and weight arrays.");
             if (rows <= 0 || inDim <= 0 || outDim <= 0)
                 throw new ArgumentOutOfRangeException(nameof(rows), "A float-weight product needs positive dimensions.");
-            return MlxWorker.Shared.Invoke(() => rows <= FloatMatvecMaxRows && inDim % 4 == 0
-                ? FloatMatvec(input, rawWeight, ggmlType, rows, inDim, outDim)
-                : FloatGemm(input, rawWeight, ggmlType, rows, inDim, outDim, floatActivations));
+            return MlxWorker.Shared.Invoke(() =>
+            {
+                if (rows <= FloatMatvecMaxRows && inDim % 4 == 0) return FloatMatvec(input, rawWeight, ggmlType, rows, inDim, outDim);
+                if (!nearestTf32 || exactFloat32 || !F32GemmRoundsOperands)
+                    return FloatGemm(input, rawWeight, ggmlType, rows, inDim, outDim, floatActivations || exactFloat32,
+                        exactFloat32 && F32GemmRoundsOperands);
+                MlxArray f32 = default, rounded = default;
+                try
+                {
+                    Check(mlx_astype(out f32, input, 10, DefaultStream()), "casting a rounded product's input");
+                    rounded = NearestTf32(f32, rows, inDim);
+                    return FloatGemm(rounded, rawWeight, ggmlType, rows, inDim, outDim, floatActivations: true);
+                }
+                finally { FreeArray(f32); FreeArray(rounded); }
+            });
         }
+
+        private static int f32GemmRoundsOperands = -1;
+
+        /// <summary>
+        /// Whether MLX's F32 GEMM rounds its operands on this device: unchanged upstream MLX runs F32 products on M5's NAX path at
+        /// TF32 (MLX_ENABLE_TF32, on by default, read once per process), which keeps 10 of an operand's 23 mantissa bits. Probed
+        /// once: a 32 x 32 product of 1 + 2^-11 + 2^-13 by 2^-5 sums to that value exactly in F32 and to 1 at TF32.
+        /// </summary>
+        internal static bool F32GemmRoundsOperands
+        {
+            get
+            {
+                if (f32GemmRoundsOperands >= 0) return f32GemmRoundsOperands == 1;
+                lock (fastKernelSync)
+                {
+                    if (f32GemmRoundsOperands >= 0) return f32GemmRoundsOperands == 1;
+                    const float value = 1f + 1f / 2048 + 1f / 8192;
+                    bool rounds = MlxWorker.Shared.Invoke(() =>
+                    {
+                        MlxArray a = default, b = default, product = default;
+                        try
+                        {
+                            a = Full(new[] { 32, 32 }, value, DType.Float32);
+                            b = Full(new[] { 32, 32 }, 1f / 32, DType.Float32);
+                            Check(mlx_matmul(out product, a, b, DefaultStream()), "probing MLX's F32 GEMM");
+                            Eval(product);
+                            unsafe { return *(float*)mlx_array_data_float32(product) != value; }
+                        }
+                        finally { FreeArray(a); FreeArray(b); FreeArray(product); }
+                    });
+                    f32GemmRoundsOperands = rounds ? 1 : 0;
+                    return rounds;
+                }
+            }
+        }
+
+        /// <summary>
+        /// An affine-quantized weight (its packed values [rows, K bits / 32], F32 scales and biases [rows, K / groupSize]) with one
+        /// more group of zeros a row: K + groupSize columns whose last group adds nothing to a product with any input whose last
+        /// <paramref name="groupSize"/> columns are zero. Unchanged upstream MLX runs an F32 quantized product of K a multiple of
+        /// 64 on M5's TF32 path and any other K on its F32 SIMD kernel, which keeps the operands F32.
+        /// </summary>
+        internal static (MlxArray Weight, MlxArray Scales, MlxArray Biases) PadAffineGroup(MlxArray weight, MlxArray scales,
+            MlxArray biases, int rows, int groupSize, int bits)
+            => MlxWorker.Shared.Invoke(() =>
+            {
+                MlxArray zero = mlx_array_new_float32(0f), packedZeros = default, groupZeros = default;
+                MlxArray paddedWeight = default, paddedScales = default, paddedBiases = default;
+                try
+                {
+                    int packedType = mlx_array_dtype(weight);
+                    Check(mlx_full(out packedZeros, new[] { rows, groupSize * bits / 32 }, 2, zero, packedType, DefaultStream()),
+                        "creating a zero group of packed values");
+                    Check(mlx_full(out groupZeros, new[] { rows, 1 }, 2, zero, ToMlxDtype(DType.Float32), DefaultStream()),
+                        "creating a zero group's scales");
+                    paddedWeight = ConcatenateAxis(weight, packedZeros, 1);
+                    paddedScales = ConcatenateAxis(scales, groupZeros, 1);
+                    paddedBiases = ConcatenateAxis(biases, groupZeros, 1);
+                    Eval(paddedWeight); Eval(paddedScales); Eval(paddedBiases);
+                    var result = (paddedWeight, paddedScales, paddedBiases);
+                    paddedWeight = paddedScales = paddedBiases = default;
+                    return result;
+                }
+                finally
+                {
+                    FreeArray(zero); FreeArray(packedZeros); FreeArray(groupZeros);
+                    FreeArray(paddedWeight); FreeArray(paddedScales); FreeArray(paddedBiases);
+                }
+            });
+
+        /// <summary>x [rows, columns] F32 with <paramref name="extra"/> zero columns appended.</summary>
+        internal static MlxArray PadColumns(MlxArray x, int rows, int extra)
+            => MlxWorker.Shared.Invoke(() =>
+            {
+                MlxArray zeros = Full(new[] { rows, extra }, 0f, DType.Float32);
+                try { return ConcatenateAxis(x, zeros, 1); }
+                finally { FreeArray(zeros); }
+            });
+
+        private static MlxFastMetalKernel tf32NearestKernel;
+
+        /// <summary>An F32 matrix (2-D, any layout) at its nearest TF32 values (half away from zero; Inf and NaN kept).</summary>
+        internal static MlxArray NearestTf32(MlxArray values, int rows, int columns)
+        {
+            MlxFastMetalKernel kernel = GraphKernel(ref tf32NearestKernel, "tensorsharp_tf32_nearest", new[] { "v" }, new[] { "rounded" },
+                """
+                const uint i = thread_position_in_grid.x;
+                if (i < v_shape[0] * v_shape[1]) {
+                    const uint bits = as_type<uint>(v[i]);
+                    rounded[i] = (bits & 0x7F800000u) == 0x7F800000u ? v[i] : as_type<float>((bits + 0x1000u) & 0xFFFFE000u);
+                }
+                """);
+            int count = checked(rows * columns);
+            return RunGraphKernel(kernel, new[] { values }, new[] { (new[] { rows, columns }, "rounded") },
+                Array.Empty<(string, int)>(), count, 1, 256, "rounding F32 operands to TF32")[0];
+        }
+
+        /// <summary>x [rows, inner] rounded to its nearest TF32 values times weight rows [columns, inner] transposed (F32 MLX
+        /// arrays, any layout). Runs on the MLX worker.</summary>
+        internal static MlxArray NearestTf32MatmulTransposed(MlxArray input, MlxArray weightRows, int rows, int inner)
+            => MlxWorker.Shared.Invoke(() =>
+            {
+                MlxArray rounded = default, weightT = default;
+                try
+                {
+                    rounded = NearestTf32(input, rows, inner);
+                    Check(mlx_transpose_axes(out weightT, weightRows, new[] { 1, 0 }, 2, DefaultStream()), "transposing a rounded product's weight");
+                    Check(mlx_matmul(out MlxArray result, rounded, weightT, DefaultStream()), "running a rounded product's GEMM");
+                    return result;
+                }
+                finally { FreeArray(rounded); FreeArray(weightT); }
+            });
+
+        private static MlxFastMetalKernel tf32SplitKernel;
+
+        /// <summary>An F32 matrix (2-D, any layout: the kernel reads it row-contiguous) as two that are each exact at TF32: <c>high</c> (the value rounded to TF32,
+        /// nearest) and <c>low</c> (the rest, exact in F32: |low| &lt;= 2^-11 |value|).</summary>
+        private static (MlxArray High, MlxArray Low) SplitTf32(MlxArray values, int[] shape)
+        {
+            MlxFastMetalKernel kernel = GraphKernel(ref tf32SplitKernel, "tensorsharp_tf32_split", new[] { "v" }, new[] { "high", "low" },
+                """
+                const uint i = thread_position_in_grid.x;
+                if (i < v_shape[0] * v_shape[1]) {
+                    const float value = v[i];
+                    const float rounded = as_type<float>((as_type<uint>(value) + 0x1000u) & 0xFFFFE000u);
+                    high[i] = rounded;
+                    low[i] = value - rounded;
+                }
+                """);
+            long count = 1;
+            foreach (int d in shape) count *= d;
+            MlxArray[] parts = RunGraphKernel(kernel, new[] { values }, new[] { (shape, "high"), (shape, "low") },
+                Array.Empty<(string, int)>(), checked((int)count), 1, 256, "splitting F32 operands at TF32");
+            return (parts[0], parts[1]);
+        }
+
+        /// <summary>
+        /// x [rows, inner] times weight rows [columns, inner] transposed, both F32, on a GEMM that rounds its operands to TF32
+        /// (<see cref="F32GemmRoundsOperands"/>): each operand split into a high and a low part exact at TF32, then
+        /// xh wh + (xh wl + xl wh), three GEMMs whose operands lose nothing. The dropped xl wl term is below 2^-22 of each
+        /// product: the result is F32's (within a factor of two of MLX's own F32 SIMD kernels' error). The low terms are summed
+        /// first, so they are not lost against the large one.
+        /// </summary>
+        internal static MlxArray ExactTf32Matmul((MlxArray High, MlxArray Low) x, MlxArray weightRows, int inner, int columns)
+        {
+            MlxArray wh = default, wl = default, whT = default, wlT = default, high = default, crossA = default, crossB = default,
+                cross = default;
+            try
+            {
+                (wh, wl) = SplitTf32(weightRows, new[] { columns, inner });
+                Check(mlx_transpose_axes(out whT, wh, new[] { 1, 0 }, 2, DefaultStream()), "transposing an exact product's weight");
+                Check(mlx_transpose_axes(out wlT, wl, new[] { 1, 0 }, 2, DefaultStream()), "transposing an exact product's weight");
+                Check(mlx_matmul(out crossA, x.High, wlT, DefaultStream()), "running an exact product's x-high w-low GEMM");
+                Check(mlx_matmul(out crossB, x.Low, whT, DefaultStream()), "running an exact product's x-low w-high GEMM");
+                Check(mlx_add(out cross, crossA, crossB, DefaultStream()), "summing an exact product's cross terms");
+                Check(mlx_matmul(out high, x.High, whT, DefaultStream()), "running an exact product's high GEMM");
+                Check(mlx_add(out MlxArray result, high, cross, DefaultStream()), "summing an exact product");
+                return result;
+            }
+            finally
+            {
+                FreeArray(wh); FreeArray(wl); FreeArray(whT); FreeArray(wlT); FreeArray(high);
+                FreeArray(crossA); FreeArray(crossB); FreeArray(cross);
+            }
+        }
+
+        /// <summary>x [rows, inner] times weight rows [columns, inner] transposed (F32 MLX arrays, any layout) with every
+        /// operand kept F32 (<see cref="ExactTf32Matmul"/>). Runs on the MLX worker.</summary>
+        internal static MlxArray ExactTf32MatmulTransposed(MlxArray input, MlxArray weightRows, int rows, int inner, int columns)
+            => MlxWorker.Shared.Invoke(() =>
+            {
+                (MlxArray High, MlxArray Low) split = default;
+                try
+                {
+                    split = SplitTf32(input, new[] { rows, inner });
+                    return ExactTf32Matmul(split, weightRows, inner, columns);
+                }
+                finally { FreeArray(split.High); FreeArray(split.Low); }
+            });
 
         private static MlxArray FloatMatvec(MlxArray input, MlxArray rawWeight, int ggmlType, int rows, int inDim, int outDim)
         {
@@ -152,7 +346,7 @@ namespace TensorSharp.MLX
         /// bounded slice of output rows at a time (bf16 products would round the result to 8 bits).
         /// </summary>
         private static MlxArray FloatGemm(MlxArray input, MlxArray rawWeight, int ggmlType, int rows, int inDim, int outDim,
-            bool floatActivations)
+            bool floatActivations, bool exactTf32 = false)
         {
             string label = ((GgmlTensorType)ggmlType).ToString();
             // mlx_dtype: float16 9, float32 10, bfloat16 12.
@@ -167,10 +361,12 @@ namespace TensorSharp.MLX
             int sliceRows = (int)Math.Clamp(DequantSliceBytes / (4L * inDim), 1, outDim);
             var parts = new List<MlxArray>();
             MlxArray x = default, all = default, product = default, joined = default;
+            (MlxArray High, MlxArray Low) xSplit = default;
             MlxVectorArray partVector = default;
             try
             {
                 Check(mlx_astype(out x, input, compute, DefaultStream()), $"casting {label} matmul input");
+                if (exactTf32) xSplit = SplitTf32(x, new[] { rows, inDim });
                 all = ViewRawAs(rawWeight, typed, outDim, inDim, label);
                 for (int row0 = 0; row0 < outDim; row0 += sliceRows)
                 {
@@ -187,7 +383,8 @@ namespace TensorSharp.MLX
                             source = widened;
                         }
                         Check(mlx_transpose_axes(out weightT, source, new[] { 1, 0 }, 2, DefaultStream()), $"transposing {label} weight");
-                        Check(mlx_matmul(out part, x, weightT, DefaultStream()), $"running {label} matmul");
+                        if (exactTf32) part = ExactTf32Matmul(xSplit, source, inDim, count);
+                        else Check(mlx_matmul(out part, x, weightT, DefaultStream()), $"running {label} matmul");
                         // Several slices: each finished before the next widened copy exists.
                         if (sliceRows < outDim) Eval(part);
                         parts.Add(part);
@@ -225,6 +422,7 @@ namespace TensorSharp.MLX
                 foreach (MlxArray part in parts) FreeArray(part);
                 if (partVector.IsValid) _ = mlx_vector_array_free(partVector);
                 FreeArray(x); FreeArray(all); FreeArray(product); FreeArray(joined);
+                FreeArray(xSplit.High); FreeArray(xSplit.Low);
             }
         }
 

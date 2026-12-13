@@ -592,7 +592,7 @@ def pool_and_project(W, hidden, n_rows, n_cols, pos_xy=None, cfg=VisionConfig, d
     # Gemma4MultimodalEmbedder / DiffusionGemmaMultimodalEmbedder:
     #   embs_normed = embedding_pre_projection_norm(inputs_embeds)   # weightless RMSNorm
     #   return embedding_projection(embs_normed)                     # Linear, no bias
-    # NORM BEFORE PROJECTION.  TensorSharp's Gemma4VisionEncoder.cs does it the other way
+    # NORM BEFORE PROJECTION.  TensorSharp's per-op encoder (since replaced) did it the other way
     # round; that is bug D1.
     normed = rms_norm(std, None, cfg.rms_norm_eps)
     _dump(dump, "pre_projection_norm", normed)

@@ -749,16 +749,6 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         set_tests_properties(metal-flash-kv-pad-metal PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
-    add_executable(GgmlOpsGemma4VisionStackTest tests/gemma4_vision_stack_test.cpp)
-    target_include_directories(GgmlOpsGemma4VisionStackTest PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src")
-    target_link_libraries(GgmlOpsGemma4VisionStackTest PRIVATE GgmlOps)
-    add_test(NAME gemma4-vision-stack-descriptors COMMAND GgmlOpsGemma4VisionStackTest)
-    if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
-        add_test(NAME gemma4-vision-stack-cuda-admission COMMAND GgmlOpsGemma4VisionStackTest --require-cuda)
-        set_tests_properties(gemma4-vision-stack-cuda-admission PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
-    endif()
     add_executable(GgmlOpsHeadNormTest tests/head_norm_test.cpp)
     target_include_directories(GgmlOpsHeadNormTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(GgmlOpsHeadNormTest PRIVATE ggml-cpu ggml-base)

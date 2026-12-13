@@ -111,6 +111,11 @@ namespace TensorSharp.Models.Graph
         /// </summary>
         public bool AttentionByProducts { get; set; }
 
+        /// <summary>The source precision of <see cref="AttentionByProducts"/>' two products (<see cref="GraphProductPrecision"/>;
+        /// 0: the backend's own). <see cref="GraphProductPrecision.F32Operands"/> keeps their operands F32 with F32 sums
+        /// (ggml_cuda: TensorSharp's exact F32 product, where ggml-cuda's own multiplies at TF32). Default 0.</summary>
+        public long AttentionProductOperands { get; set; }
+
         /// <summary>
         /// The network's block-format products keep their activations in F32 (<see cref="GraphProgram.FloatProducts"/>): on an
         /// executor whose products would round them (direct CUDA's int8 and F16 kernels, the managed executor's integer dot) the

@@ -25,11 +25,9 @@
 
 namespace {
 constexpr const char * projection_name = "tsg_gemma4_audio_f32_projection";
-constexpr const char * vision_projection_name = "tsg_gemma4_vision_f32_projection";
 constexpr const char * shared_projection_name = "tsg_gemma4_f32_projection";
 constexpr const char * attention_name = "tsg_gemma4_audio_f32_attention";
 constexpr const char * depthwise_name = "tsg_gemma4_audio_f32_depthwise";
-constexpr const char * vision_attention_name = "tsg_gemma4_vision_f32_attention";
 
 // 8 output columns x 16 input rows share each 32-channel weight/input tile.
 // Every product and accumulator is float, including Q8_0 dequantization.
@@ -88,39 +86,6 @@ struct AttentionParameters {
     uint sequence, heads, head, past, future;
     float cap;
 };
-struct VisionAttentionParameters { uint sequence, heads, head; };
-kernel void vision_attention_f32(
-    device const float * q [[buffer(0)]], device const float * k [[buffer(1)]],
-    device const float * v [[buffer(2)]], device float * output [[buffer(3)]],
-    constant VisionAttentionParameters& p [[buffer(4)]],
-    uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float scores[128];
-    const uint time = group.x, h = group.y;
-    for (uint key = 0; key < p.sequence; ++key) {
-        float dot = 0.0f;
-        for (uint d = lane; d < p.head; d += 32)
-            dot = fma(q[(ulong(h) * p.sequence + time) * p.head + d],
-                k[(ulong(h) * p.sequence + key) * p.head + d], dot);
-        dot = simd_sum(dot);
-        if (lane == 0) scores[key] = dot;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) {
-        float maximum = -INFINITY, denominator = 0.0f;
-        for (uint key = 0; key < p.sequence; ++key) maximum = max(maximum, scores[key]);
-        for (uint key = 0; key < p.sequence; ++key) {
-            scores[key] = exp(scores[key] - maximum); denominator += scores[key];
-        }
-        for (uint key = 0; key < p.sequence; ++key) scores[key] /= denominator;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint d = lane; d < p.head; d += 32) {
-        float sum = 0.0f;
-        for (uint key = 0; key < p.sequence; ++key)
-            sum = fma(scores[key], v[(ulong(h) * p.sequence + key) * p.head + d], sum);
-        output[(ulong(time) * p.heads + h) * p.head + d] = sum;
-    }
-}
 kernel void audio_attention_f32(
     device const float * q [[buffer(0)]], device const float * k [[buffer(1)]],
     device const float * v [[buffer(2)]], device const float * relative [[buffer(3)]],
@@ -187,17 +152,14 @@ struct parameters {
 };
 static_assert(sizeof(parameters) == 40);
 struct attention_parameters { uint32_t sequence, heads, head, past, future; float cap; };
-struct vision_attention_parameters { uint32_t sequence, heads, head; };
 struct depthwise_parameters { uint32_t sequence, channels, kernel; };
 static_assert(sizeof(attention_parameters) == 24);
 static_assert(sizeof(depthwise_parameters) == 12);
-static_assert(sizeof(vision_attention_parameters) == 12);
 
 struct state {
     std::mutex mutex;
     id<MTLDevice> device = nil;
     id<MTLComputePipelineState> pipeline = nil;
-    id<MTLComputePipelineState> vision_attention_pipeline = nil;
     id<MTLComputePipelineState> attention_pipeline = nil;
     id<MTLComputePipelineState> depthwise_pipeline = nil;
     // Shape-only objects never retain model weights or graph buffers.
@@ -209,9 +171,9 @@ state& kernel_state() { static state value; return value; }
 
 bool tagged(const ggml_tensor * node) {
     return (node->op == GGML_OP_MUL_MAT && (std::strcmp(node->name, projection_name) == 0 ||
-            std::strcmp(node->name, vision_projection_name) == 0 || std::strcmp(node->name, shared_projection_name) == 0)) ||
+            std::strcmp(node->name, shared_projection_name) == 0)) ||
         (node->op == GGML_OP_DUP && (std::strcmp(node->name, attention_name) == 0 ||
-            std::strcmp(node->name, depthwise_name) == 0 || std::strcmp(node->name, vision_attention_name) == 0));
+            std::strcmp(node->name, depthwise_name) == 0));
 }
 
 ggml_backend_buffer_t buffer(const ggml_tensor * tensor) {
@@ -242,8 +204,7 @@ bool valid_projection(const ggml_tensor * output) {
 bool valid_owned_elementwise(const ggml_tensor * node) {
     if (node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node)) return false;
     const bool attention = std::strcmp(node->name, attention_name) == 0;
-    const bool vision = std::strcmp(node->name, vision_attention_name) == 0;
-    const int sources = vision ? 3 : attention ? 4 : 2;
+    const int sources = attention ? 4 : 2;
     for (int index = 0; index < sources; ++index)
         if (!node->src[index] || node->src[index]->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(node->src[index])) return false;
@@ -270,35 +231,24 @@ void ensure_pipeline(state& cache, id<MTLDevice> device) {
     if (!attention || attention.threadExecutionWidth != 32 || attention.maxTotalThreadsPerThreadgroup < 32 ||
         !depthwise || depthwise.maxTotalThreadsPerThreadgroup < 256)
         throw std::runtime_error("Cannot create audio F32 Metal attention/depthwise pipelines.");
-    id<MTLComputePipelineState> vision_attention = [device newComputePipelineStateWithFunction:
-        [library newFunctionWithName:@"vision_attention_f32"] error:&error];
-    if (!vision_attention || vision_attention.threadExecutionWidth != 32 || vision_attention.maxTotalThreadsPerThreadgroup < 32)
-        throw std::runtime_error("Cannot create the F32 small vision attention pipeline.");
     cache.matrix_kernels.clear(); cache.device = device; cache.pipeline = pipeline;
     cache.attention_pipeline = attention; cache.depthwise_pipeline = depthwise;
-    cache.vision_attention_pipeline = vision_attention;
 
 }
 
 void encode_owned_elementwise(ggml_backend_dev_t device, id<MTLCommandBuffer> command,
     state& cache, ggml_tensor * output) {
     const bool attention = std::strcmp(output->name, attention_name) == 0;
-    const bool vision = std::strcmp(output->name, vision_attention_name) == 0;
-    const int sources = vision ? 3 : attention ? 4 : 2;
+    const int sources = attention ? 4 : 2;
     id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-    [encoder setComputePipelineState:vision ? cache.vision_attention_pipeline : attention ? cache.attention_pipeline : cache.depthwise_pipeline];
+    [encoder setComputePipelineState:attention ? cache.attention_pipeline : cache.depthwise_pipeline];
     for (int index = 0; index < sources; ++index) {
         const auto input = buffer_id(device, output->src[index]);
         [encoder setBuffer:(__bridge id<MTLBuffer>)input.metal offset:input.offs atIndex:index];
     }
     const auto result = buffer_id(device, output);
     [encoder setBuffer:(__bridge id<MTLBuffer>)result.metal offset:result.offs atIndex:sources];
-    if (vision) {
-        vision_attention_parameters args{}; std::memcpy(&args, output->op_params, sizeof(args));
-        [encoder setBytes:&args length:sizeof(args) atIndex:4];
-        [encoder dispatchThreadgroups:MTLSizeMake(args.sequence, args.heads, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    } else if (attention) {
+    if (attention) {
         attention_parameters args{}; std::memcpy(&args, output->op_params, sizeof(args));
         [encoder setBytes:&args length:sizeof(args) atIndex:5];
         [encoder dispatchThreadgroups:MTLSizeMake(args.sequence, args.heads, 1)
@@ -349,8 +299,7 @@ void encode_mps_projection(state& cache, ggml_backend_dev_t device, id<MTLComman
 void encode_projection(ggml_backend_dev_t device, id<MTLCommandBuffer> command,
     state& cache, ggml_tensor * output, bool prefer_mps) {
     const auto * w = output->src[0]; const auto * x = output->src[1];
-    const char * mps = std::getenv(std::strcmp(output->name, vision_projection_name) == 0
-        ? "TS_GEMMA4_VISION_METAL_MPS_MM" : "TS_GEMMA4_AUDIO_METAL_MPS_MM");
+    const char * mps = std::getenv("TS_GEMMA4_AUDIO_METAL_MPS_MM");
     const bool opt_out = mps && mps[0] == '0' && mps[1] == '\0';
     if (!opt_out && (prefer_mps || (mps && mps[0] == '1' && mps[1] == '\0')) && w->type == GGML_TYPE_F32) {
         encode_mps_projection(cache, device, command, output); return;
@@ -412,20 +361,6 @@ ggml_tensor * tsg_gemma4_audio_metal_depthwise(ggml_context * ctx,
     return output;
 }
 
-ggml_tensor * tsg_gemma4_vision_metal_attention(ggml_context * ctx,
-    ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, int sequence, int heads, int head) {
-    if (!ctx || !q || !k || !v || sequence <= 0 || sequence > 128 || heads <= 0 || head != 64) return nullptr;
-    for (const auto * input : {q, k, v})
-        if (input->type != GGML_TYPE_F32 || input->ne[0] != head || input->ne[1] != sequence ||
-            input->ne[2] != heads || input->ne[3] != 1) return nullptr;
-    auto * output = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head, heads, sequence);
-    output->op = GGML_OP_DUP;
-    output->src[0] = ggml_cont(ctx, q); output->src[1] = ggml_cont(ctx, k); output->src[2] = ggml_cont(ctx, v);
-    const vision_attention_parameters args{static_cast<uint32_t>(sequence), static_cast<uint32_t>(heads), static_cast<uint32_t>(head)};
-    std::memcpy(output->op_params, &args, sizeof(args)); ggml_set_name(output, vision_attention_name);
-    return output;
-}
-
 bool tsg_gemma4_audio_metal_graph_compute(ggml_backend_t backend, ggml_cgraph * graph, ggml_status * status, bool prefer_mps) {
     if (!status || !backend || !graph || !ggml_backend_is_metal(backend)) return false;
     const auto backend_device = ggml_backend_get_device(backend);
@@ -440,8 +375,7 @@ bool tsg_gemma4_audio_metal_graph_compute(ggml_backend_t backend, ggml_cgraph * 
             if (projection) ++projections;
             ++owned_operations;
             // Resolve/check every tensor before encoding any GPU work.
-            const int sources = projection || std::strcmp(node->name, depthwise_name) == 0 ? 2 :
-                std::strcmp(node->name, vision_attention_name) == 0 ? 3 : 4;
+            const int sources = projection || std::strcmp(node->name, depthwise_name) == 0 ? 2 : 4;
             for (int source = 0; source < sources; ++source) buffer_id(backend_device, node->src[source]);
             buffer_id(backend_device, node);
         } else if (!ggml_backend_supports_op(backend, node)) {

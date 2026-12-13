@@ -410,6 +410,15 @@ namespace TensorSharp.Runtime
             ("TS_QWEN35_VENC_TRACE",
                 "the legacy Qwen vision encoder that printed the trace was removed; TS_QWEN_VISION_DUMP writes the tower's "
                 + "projected rows and TS_GGML_NODE_PROFILE profiles its GGML programs."),
+            ("TS_GEMMA4_VISION_DEVICE", Gemma4VisionTowerGraphSwitchRemoved),
+            ("TS_GEMMA4_VISION_CUDA_DEVICE", Gemma4VisionTowerGraphSwitchRemoved),
+            ("TS_GEMMA4_VISION_METAL_PRECISE", Gemma4VisionTowerGraphSwitchRemoved),
+            ("TS_GEMMA4_VISION_METAL_MPS_MM", Gemma4VisionTowerGraphSwitchRemoved),
+            ("TS_GEMMA4_VISION_SPATIAL_DEVICE", Gemma4VisionTowerGraphSwitchRemoved),
+            ("TS_GEMMA4_VISION_CPU_Q16", Gemma4VisionTowerGraphSwitchRemoved),
+            ("TS_VISION_STAGE", Gemma4VisionTraceRemoved),
+            ("TS_VISION_TRACE", Gemma4VisionTraceRemoved),
+            ("TS_VISION_PROF", Gemma4VisionTraceRemoved),
             ("QWEN35_DISABLE_FUSED_FFN", DefaultPathSwitchRemoved),
             ("TS_GEMMA4_MOE_MODEL_DECODE", DefaultPathSwitchRemoved),
             ("TS_GEMMA4_FLASH_GLOBAL", DefaultPathSwitchRemoved),
@@ -908,6 +917,15 @@ namespace TensorSharp.Runtime
             "the Qwen-VL vision tower (Qwen 3.5 / 3.6 / 3.8, Qwen3-VL, the Qwen-Image-2.1 conditioner) runs as one graph "
             + "program, its merger and vision rope inside, on every backend; the switch between the legacy encoder's "
             + "graphs was removed.";
+
+        private const string Gemma4VisionTowerGraphSwitchRemoved =
+            "the Gemma 4 vision tower (Gemma 4, DiffusionGemma, EmbeddingGemma 2) runs as one graph program on every backend, "
+            + "its precision chosen per backend and per caller (EmbeddingGemma 2's keeps every product and the attention in F32); "
+            + "the legacy encoder's device and precision switches were removed.";
+
+        private const string Gemma4VisionTraceRemoved =
+            "the legacy Gemma 4 vision encoder that printed the stage trace and profile was removed; TS_GGML_NODE_PROFILE "
+            + "profiles the tower's GGML programs.";
 
         private const string DefaultPathSwitchRemoved =
             "the path it switched off always runs where the backend supports it (its fallback still serves the "

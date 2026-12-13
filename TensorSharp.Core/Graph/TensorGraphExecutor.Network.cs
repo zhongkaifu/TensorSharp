@@ -340,6 +340,17 @@ namespace TensorSharp.Graph
                 return (cosT, sinT);
             });
             Tensor x3 = run.Keep(Contig(x, run).View(tokens, heads, d));
+            return ApplyVisionRotary(x3, tables.Cos, tables.Sin, dims, run);
+        }
+
+        /// <summary>
+        /// <see cref="RopeVision"/>'s rotation: x3 [tokens, heads, d] (contiguous) turned by its tables [tokens, 1, d]
+        /// (<paramref name="sin"/>'s first <paramref name="dims"/> values negated) as x * cos + (x_hi | x_lo) * sin. The default
+        /// runs it as five ops; an executor with a kernel of the whole runs it in one pass.
+        /// </summary>
+        protected virtual Tensor ApplyVisionRotary(Tensor x3, Tensor cos, Tensor sin, int dims, RunState run)
+        {
+            var tables = (Cos: cos, Sin: sin);
             Tensor lo = run.Keep(x3.Narrow(2, 0, dims)), hi = run.Keep(x3.Narrow(2, dims, dims));
             Tensor swapped = run.Keep(Concat(In(hi, run), In(lo, run), 0, run));
             Tensor straight = run.Keep(Binary(x3, tables.Cos, run, (r, a, b) => Ops.Mul(r, a, b), GraphOp.Mul));

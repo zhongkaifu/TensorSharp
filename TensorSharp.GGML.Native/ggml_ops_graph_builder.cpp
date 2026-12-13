@@ -670,6 +670,22 @@ namespace
 #if defined(TSG_GGML_USE_CUDA)
     ggml_backend_t inkling_backend();
 #endif
+    // GraphOp.Gelu with Exact on ggml-cpu: 0.5 x (1 + tanh(sqrt(2 / pi) x (1 + 0.044715 x^2))) in F32 over the rows' disjoint
+    // spans (upstream's CPU GELU rounds through a half table). Saturates where tanh does: 0 below -10, x above 10.
+    static void exact_gelu_f32(ggml_tensor* dst, const ggml_tensor* a, int ith, int nth, void*)
+    {
+        const auto* x = static_cast<const float*>(a->data);
+        auto* y = static_cast<float*>(dst->data);
+        const std::int64_t count = ggml_nelements(dst);
+        const std::int64_t begin = count * ith / nth, end = count * (ith + 1) / nth;
+        for (std::int64_t i = begin; i < end; ++i)
+        {
+            const float v = x[i];
+            y[i] = v <= -10.0f ? 0.0f : v >= 10.0f ? v
+                : 0.5f * v * (1.0f + std::tanh(0.7978845608028654f * v * (1.0f + 0.044715f * v * v)));
+        }
+    }
+
     ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0, int srcPrec = 0)
     {
         if (prec == kExactRowsProduct) return exact_rows_product(g, w, x);
@@ -1808,11 +1824,21 @@ namespace
         case OP_MUL_MAT_ID: need(3); return experts_product(g, src(0), src(1), src(2));
         case OP_SILU: need(1); return ggml_silu(ctx, src(0));
         case OP_GELU:
+        {
             need(1);
+            // Exact (GraphOp.Gelu's Exact slot): the tanh equation in F32. ggml-cpu reads GELU from a half table (its input and
+            // result rounded to F16), so there TensorSharp's kernel runs it; the GPU backends' kernels compute the equation.
+            const bool exact = ipar(slots::gelu::IP_EXACT, slots::gelu::IP_EXACT_DEFAULT) != 0;
+            if (exact && g_backend_type == BACKEND_TYPE_CPU && src(0)->type == GGML_TYPE_F32)
+                return ggml_map_custom1(ctx, ggml_is_contiguous(src(0)) ? src(0) : ggml_cont(ctx, src(0)), exact_gelu_f32,
+                    GGML_N_TASKS_MAX, nullptr);
 #if defined(TSG_GGML_USE_CUDA)
-            if (ggml_tensor* folded = fold_linear_gelu(g, src(0))) return folded;
+            // The tensor-core linear's GELU epilogue writes F16 rows: not for an exact request.
+            if (!exact)
+                if (ggml_tensor* folded = fold_linear_gelu(g, src(0))) return folded;
 #endif
             return ggml_gelu(ctx, src(0));
+        }
         case OP_GELU_QUICK: need(1); return ggml_gelu_quick(ctx, src(0));
         case OP_SIGMOID: need(1); return ggml_sigmoid(ctx, src(0));
         case OP_SOFTPLUS: need(1); return ggml_softplus(ctx, src(0));

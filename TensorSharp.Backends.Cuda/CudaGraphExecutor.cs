@@ -575,14 +575,14 @@ namespace TensorSharp.Cuda
         /// The rows of q, k and v are the [tokens, heads, d] rows of one tensor each (the head-major views the attention reads);
         /// false for any other layout, grouped heads or a head width without a kernel.
         /// </summary>
-        private bool TryVisionSelfAttention(Tensor q, Tensor k, Tensor v, float scale, out Tensor result)
+        private bool TryVisionSelfAttention(Tensor q, Tensor k, Tensor v, float scale, out Tensor result, bool float32 = false)
         {
             result = null;
             if (q.DimensionCount != 3 || k.DimensionCount != 3 || v.DimensionCount != 3) return false;
             long heads = q.Sizes[0], n = q.Sizes[1], d = q.Sizes[2];
             if (n < 2 || k.Sizes[0] != heads || k.Sizes[1] != n || k.Sizes[2] != d || v.Sizes[0] != heads || v.Sizes[1] != n
                 || v.Sizes[2] != d || q.ElementType != DType.Float32 || k.ElementType != DType.Float32 || v.ElementType != DType.Float32
-                || n * heads * d > int.MaxValue || !CudaFusedOps.HasVisionAttention(Allocator, (int)d))
+                || n * heads * d > int.MaxValue || !CudaFusedOps.HasVisionAttention(Allocator, (int)d, float32))
                 return false;
             static bool TokenMajor(Tensor t, long heads, long d) => t.Strides[0] == d && t.Strides[1] == heads * d && t.Strides[2] == 1;
             if (!TokenMajor(q, heads, d) || !TokenMajor(k, heads, d) || !TokenMajor(v, heads, d)) return false;
@@ -590,7 +590,7 @@ namespace TensorSharp.Cuda
             using Tensor qr = qt.View(n, heads * d), kr = kt.View(n, heads * d), vr = vt.View(n, heads * d);
             var output = new Tensor(Allocator, DType.Float32, n, heads, d);
             using Tensor rows = output.View(n, heads * d);
-            if (!CudaFusedOps.TryVisionAttention(rows, qr, kr, vr, (int)heads, (int)n, (int)d, scale))
+            if (!CudaFusedOps.TryVisionAttention(rows, qr, kr, vr, (int)heads, (int)n, (int)d, scale, float32))
             {
                 output.Dispose();
                 return false;
@@ -615,6 +615,13 @@ namespace TensorSharp.Cuda
             if (AttentionPrecisionRequested == GraphAttentionPrecision.TensorCores && kWindow == null && vWindow == null
                 && mask.Pattern == MaskPattern.None && !mask.HasTensor && TryVisionSelfAttention(q, k, v, scale, out Tensor vision))
                 return vision;
+            // Where the program asked for an attention all in F32 (GraphAttentionPrecision.ExactF32: the Gemma 4 tower), the vision
+            // kernel's F32 form (K and V streamed through shared memory): the generic attention materialized every head's scores
+            // and their softmax, 40 of a 112 ms EmbeddingGemma 2 encode (2,304 patches, A40).
+            if (AttentionPrecisionRequested == GraphAttentionPrecision.ExactF32 && kWindow == null && vWindow == null
+                && mask.Pattern == MaskPattern.None && !mask.HasTensor
+                && TryVisionSelfAttention(q, k, v, scale, out Tensor exactVision, float32: true))
+                return exactVision;
             // Rows over K and V that are tensors, not cache windows (a block drafter's ring), with a mask tensor: its values, whatever
             // pattern an eager run reads in them (a recorded run cannot read them; the eager run had then taken the generic path,
             // 54 ms a layer of Qwen3.8-27B's drafter on an A40, the first two blocks of every request). A draft step's run on the

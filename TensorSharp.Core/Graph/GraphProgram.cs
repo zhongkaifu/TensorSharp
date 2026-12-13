@@ -119,6 +119,17 @@ namespace TensorSharp.Graph
         /// weight's product so on TensorSharp's tensor-core linear; a tensor executor may take an F32 weight's product on half
         /// operands (direct CUDA: cuBLAS's 32F_FAST_16F, no conversion pass over the activations).</summary>
         public const long F16Operands = 20;
+
+        /// <summary>As a product's source precision: ggml's GGML_PREC_F32, every operand kept in F32. ggml-metal runs its F32 matrix
+        /// kernels; a tensor executor whose GEMM rounds F32 operands (MLX on M5's TF32 path) takes a product that does not
+        /// (<see cref="TensorGraphExecutor.ProductOperandsF32Requested"/>).</summary>
+        public const long F32Operands = 10;
+
+        /// <summary>As a product's source precision (TensorSharp's value, outside ggml's): where the executor's F32 GEMM truncates
+        /// its operands to TF32 (MLX on M5's NAX path), the F32 input is rounded to its nearest TF32 value first, one pass over
+        /// it: the product's error without the truncation's bias toward zero. Elsewhere the executor's usual product. Only the
+        /// tensor executors read it (a GGML program does not carry it).</summary>
+        public const long NearestTf32Operands = 30;
     }
 
     public static class GraphAttentionRows

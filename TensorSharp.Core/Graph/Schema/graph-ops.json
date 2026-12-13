@@ -26,7 +26,7 @@
     { "name": "MulMatId", "code": 13, "native": "OP_MUL_MAT_ID", "srcs": ["experts", "x", "ids"],
       "doc": "The stacked experts' products of each row's routes (ggml_mul_mat_id)." },
     { "name": "Silu", "code": 14, "native": "OP_SILU", "srcs": ["x"], "doc": "x * sigmoid(x) (ggml_silu)." },
-    { "name": "Gelu", "code": 15, "native": "OP_GELU", "srcs": ["x"], "doc": "ggml_gelu's tanh approximation of GELU." },
+    { "name": "Gelu", "code": 15, "native": "OP_GELU", "srcs": ["x"], "ip": { "slots": ["Exact=0"] }, "doc": "ggml_gelu's tanh approximation of GELU: 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))). Ip Exact 1: that equation in F32 on every backend (ggml-cpu otherwise reads GELU from a half-precision table, which rounds the input and the result to F16)." },
     { "name": "GeluQuick", "code": 16, "native": "OP_GELU_QUICK", "srcs": ["x"], "doc": "x * sigmoid(1.702 x) (ggml_gelu_quick)." },
     { "name": "Sigmoid", "code": 17, "native": "OP_SIGMOID", "srcs": ["x"], "doc": "ggml_sigmoid." },
     { "name": "Softplus", "code": 18, "native": "OP_SOFTPLUS", "srcs": ["x"], "doc": "log(1 + exp(x)) (ggml_softplus)." },

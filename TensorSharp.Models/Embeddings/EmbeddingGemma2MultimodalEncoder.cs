@@ -49,7 +49,7 @@ public sealed class EmbeddingGemma2MultimodalEncoder : IEmbeddingModel
     private readonly Gemma4AudioLogPolicy _audioLogPolicy;
     private readonly ITokenizer _tokenizer;
     private readonly GgmlContext _context;
-    private readonly Gemma4VisionEncoder _vision;
+    private readonly Gemma4VisionTower _vision;
     private readonly Gemma4AudioEncoder _audio;
     private readonly Gemma4ImageProcessor _imageProcessor;
     private readonly int _imageStart, _imageEnd, _audioStart, _audioEnd;
@@ -124,7 +124,7 @@ public sealed class EmbeddingGemma2MultimodalEncoder : IEmbeddingModel
             {
                 if (projector.GetString("clip.vision.projector_type", "") != "gemma4v")
                     throw new InvalidDataException("EmbeddingGemma 2 requires a gemma4v vision projector.");
-                _vision = new Gemma4VisionEncoder(mmprojPath, allocator, inputPixelsInZeroToOneRange: true,
+                _vision = new Gemma4VisionTower(mmprojPath, allocator, inputPixelsInZeroToOneRange: true,
                     requireValidatedFloat32Precision: true);
                 if (_vision.ProjectionDim != TextModel.HiddenSize)
                     throw new InvalidDataException("Vision projector dimension does not match the text model.");

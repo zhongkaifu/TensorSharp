@@ -185,6 +185,11 @@ namespace TensorSharp.Models.Graph
         /// <summary>GELU in its tanh form, 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))) (gelu_pytorch_tanh, ggml_gelu).</summary>
         public NetValue Gelu(NetValue x) => Unary(GraphOp.Gelu, x);
 
+        /// <summary><see cref="Gelu(NetValue)"/>; <paramref name="exact"/>: the tanh equation in F32 on every backend (GraphOp.Gelu's
+        /// Exact slot: ggml-cpu otherwise reads GELU from a half table).</summary>
+        public NetValue Gelu(NetValue x, bool exact)
+            => exact ? Emit(GraphOp.Gelu, Packed(x), x.Ne0, x.Ne1, x.Ne2, x.Ne3, stackalloc long[] { 1 }) : Gelu(x);
+
         /// <summary>silu(gate) * up.</summary>
         public NetValue SwiGlu(NetValue gate, NetValue up)
         {
@@ -503,7 +508,9 @@ namespace TensorSharp.Models.Graph
                 throw new ArgumentException($"attention of q {q} over k {k}, v {v}");
             if (mask.Valid && (mask.Ne0 != keys || mask.Ne1 != rows || mask.Format != GraphFormat.F16))
                 throw new ArgumentException($"attention mask {mask}: F16 [keys {keys}, rows {rows}]");
-            if (_graph.AttentionByProducts) return AttentionByProducts(q, k, v, scale, mask);
+            if (_graph.AttentionByProducts)
+                return _graph.AttentionProductOperands == 0 ? AttentionByProducts(q, k, v, scale, mask)
+                    : AttentionByProducts(q, k, v, scale, mask, PrecisionF32Value, (int)_graph.AttentionProductOperands);
             NetValue qp = Permute(q, 0, 2, 1, 3), kp = Permute(k, 0, 2, 1, 3), vp = Permute(v, 0, 2, 1, 3);
             if (_graph.AttentionHalfKv)
             {

@@ -28,6 +28,62 @@ public static class MlxExactOps
             finally { MlxNative.FreeArray(x); MlxNative.FreeArray(w); MlxNative.FreeArray(y); }
         });
     }
+
+    /// <summary>
+    /// rows [n, k] times weight [m, k] transposed into result [n, m] (F32 MLX tensors, any strides), every operand kept F32 where
+    /// MLX's F32 GEMM rounds them to TF32 (M5's NAX path, <see cref="MlxQuantizedOps.F32GemmRoundsOperands"/>): the three-GEMM
+    /// split of MlxNative.ExactTf32Matmul. False where the GEMM does not round (its own product is then exact) or the operands
+    /// do not fit.
+    /// </summary>
+    /// <summary>
+    /// rows [n, k] times weight [m, k] transposed into result [n, m] (F32 MLX tensors) with the rows rounded to their nearest TF32
+    /// values first where MLX's F32 GEMM truncates its operands (<see cref="MlxQuantizedOps.F32GemmRoundsOperands"/>): the
+    /// truncation's bias toward zero gone from that operand, at one pass over it. False where the GEMM does not truncate.
+    /// </summary>
+    public static bool TryMatmulTransposedNearestTf32(Tensor result, Tensor rows, Tensor weight)
+    {
+        if (result?.Storage is not MlxStorage rs || rows?.Storage is not MlxStorage xs || weight?.Storage is not MlxStorage ws ||
+            result.ElementType != DType.Float32 || rows.ElementType != DType.Float32 || weight.ElementType != DType.Float32 ||
+            result.DimensionCount != 2 || rows.DimensionCount != 2 || weight.DimensionCount != 2 ||
+            !result.IsContiguous() || result.StorageOffset != 0 || result.Storage.ElementCount != result.ElementCount() ||
+            result.Sizes[0] != rows.Sizes[0] || result.Sizes[1] != weight.Sizes[0] || rows.Sizes[1] != weight.Sizes[1] ||
+            rows.Sizes[0] == 0 || !MlxNative.F32GemmRoundsOperands ||
+            !ReferenceEquals(rs.AllocatorImpl, xs.AllocatorImpl) || !ReferenceEquals(rs.AllocatorImpl, ws.AllocatorImpl)) return false;
+        return MlxWorker.Shared.Invoke(() =>
+        {
+            MlxNative.MlxArray x = default, w = default, y = default;
+            try
+            {
+                x = xs.CreateArrayView(rows); w = ws.CreateArrayView(weight);
+                y = MlxNative.NearestTf32MatmulTransposed(x, w, checked((int)rows.Sizes[0]), checked((int)rows.Sizes[1]));
+                rs.ReplaceDeviceArray(y); y = default; return true;
+            }
+            finally { MlxNative.FreeArray(x); MlxNative.FreeArray(w); MlxNative.FreeArray(y); }
+        });
+    }
+
+    public static bool TryMatmulTransposedKeepingF32(Tensor result, Tensor rows, Tensor weight)
+    {
+        if (result?.Storage is not MlxStorage rs || rows?.Storage is not MlxStorage xs || weight?.Storage is not MlxStorage ws ||
+            result.ElementType != DType.Float32 || rows.ElementType != DType.Float32 || weight.ElementType != DType.Float32 ||
+            result.DimensionCount != 2 || rows.DimensionCount != 2 || weight.DimensionCount != 2 ||
+            !result.IsContiguous() || result.StorageOffset != 0 || result.Storage.ElementCount != result.ElementCount() ||
+            result.Sizes[0] != rows.Sizes[0] || result.Sizes[1] != weight.Sizes[0] || rows.Sizes[1] != weight.Sizes[1] ||
+            rows.Sizes[0] == 0 || !MlxNative.F32GemmRoundsOperands ||
+            !ReferenceEquals(rs.AllocatorImpl, xs.AllocatorImpl) || !ReferenceEquals(rs.AllocatorImpl, ws.AllocatorImpl)) return false;
+        return MlxWorker.Shared.Invoke(() =>
+        {
+            MlxNative.MlxArray x = default, w = default, y = default;
+            try
+            {
+                x = xs.CreateArrayView(rows); w = ws.CreateArrayView(weight);
+                y = MlxNative.ExactTf32MatmulTransposed(x, w, checked((int)rows.Sizes[0]), checked((int)rows.Sizes[1]),
+                    checked((int)weight.Sizes[0]));
+                rs.ReplaceDeviceArray(y); y = default; return true;
+            }
+            finally { MlxNative.FreeArray(x); MlxNative.FreeArray(w); MlxNative.FreeArray(y); }
+        });
+    }
 }
 
 internal static partial class MlxNative

@@ -235,7 +235,7 @@ namespace TensorSharp.Models
         }
 
         /// <summary>Whether a projector path is a HuggingFace safetensors shard rather
-        /// than an mmproj GGUF; see <c>Gemma4VisionEncoder.IsSafetensorsProjector</c>,
+        /// than an mmproj GGUF; see <c>Gemma4VisionTower.IsSafetensorsProjector</c>,
         /// which dispatches on the same extension and then validates the header.</summary>
         private static bool IsSafetensorsProjector(string path)
             => !string.IsNullOrEmpty(path)

@@ -112,6 +112,22 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
 
 以下变化跨越多个发布标签。上文的 LTX 2.5、EmbeddingGemma 2、Muse Spark、从任意分片加载分片 GGUF、原生技能发现和最新 MiniMax-H3 改动晚于 `v2026.10.11`；知识集合与生成中引导已包含于该标签。下面保留早期工作的兼容性说明和性能实测记录。
 
+- **Gemma 4 视觉塔在每个执行器上都是图程序。** `Gemma4VisionTower` 取代了 `Gemma4VisionEncoder`，服务 Gemma 4（SigLIP
+  `gemma4v` 视觉塔与 12B 的统一 `gemma4uv` embedder）、DiffusionGemma 与 EmbeddingGemma 2。它运行在 GGML（cpu、metal、cuda、
+  vulkan）、MLX、直连 CUDA（在设备上运行，逐算子视觉塔在那里运行于 CPU）与托管 CPU 执行器上，各后端的算术依据独立参考实现
+  选定（[Gemma 4，§ 4.9](models/gemma4_zh-cn.md#49-视觉管线图像与视频帧)）。2,304 个 patch 的 Gemma 4 E4B 图像编码从 209 ms
+  降到 119 ms（`ggml_cuda`，A40）、从 546 降到 102 ms（`mlx`，M5 Pro），26B 视觉塔从 547 降到 271 ms（`ggml_cuda`），12B 的从
+  400 降到 8.7 ms，且都更接近参考实现。EmbeddingGemma 2 的图像行在所有后端上与参考实现相差不超过 5e-6（逐算子视觉塔：
+  `ggml_cuda` 上 2.5e-4，MLX 上 1.9e-4），速度持平或更快。温度 0 下 Gemma 4 E4B 与 12B 的服务端回答在两个 CUDA 后端、
+  Metal 与 MLX 上都没有变化。张量执行器新增了它所需的算术：MLX 上不经 M5 TF32 舍入的 F32 操作数乘积与注意力
+  （`GraphProductPrecision.F32Operands`、`GraphAttentionPrecision.ExactF32`）以及最近 TF32 乘积
+  （`GraphProductPrecision.NearestTf32Operands`），直连 CUDA 为 `ExactF32` 使用的 F32 视觉注意力，MLX 上一遍完成的视觉旋转
+  位置编码，以及 `ggml_cpu` 的精确 GELU（`Gelu` 算子的 `Exact` 槽）。逐算子视觉塔的原生导出
+  （`TSGgml_FusedGemma4VisionBlockF32` 及其 Metal、CUDA 精确形式，`TSGgml_Gemma4VisionStackF32PreciseCuda`）与直连 CUDA
+  内核 `ts_gemma4_vision_rope2d_f32`、`ts_gemma4_vision_pad_f32` 已移除。`TS_GEMMA4_VISION_DEVICE`、
+  `TS_GEMMA4_VISION_CUDA_DEVICE`、`TS_GEMMA4_VISION_METAL_PRECISE`、`TS_GEMMA4_VISION_METAL_MPS_MM`、
+  `TS_GEMMA4_VISION_SPATIAL_DEVICE`、`TS_GEMMA4_VISION_CPU_Q16`、`TS_VISION_STAGE`、`TS_VISION_TRACE` 与 `TS_VISION_PROF`
+  现在会让服务器或 CLI 在启动时停止。
 - **Qwen 系列视觉塔在每个执行器上都是图程序。** `QwenVLVisionTower` 取代了 `Qwen35VisionEncoder`，服务 Qwen 3.5 / 3.6 / 3.8
   （包括 Flash Next）、Qwen3-VL（及其 DeepStack 抽头）与 Qwen-Image-2.1 条件编码器。它在 GGML（cpu、metal、cuda、vulkan）、
   MLX、直接 CUDA 与托管 CPU 执行器上运行，每个后端的精度都对照托管 F32 视觉塔测量（[Qwen 3.5 § 4.5](models/qwen35_zh-cn.md#45-视觉编码器qwenvlvisiontower)）。
