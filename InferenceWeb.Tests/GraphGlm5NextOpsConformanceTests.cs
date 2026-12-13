@@ -26,8 +26,9 @@ namespace InferenceWeb.Tests;
 /// executor is held to a double-precision reference at 1e-6 of the result's largest magnitude, and in the cpu-pinned process
 /// (where the pinned GGML backend is ggml-cpu) the managed and MLX executors are also held to ggml-cpu's own outputs directly at
 /// 1e-6. In the metal-pinned process ggml-cpu cannot run (one GGML backend a process): there ggml-metal is held to the reference
-/// and to the managed executor, which the cpu-pinned run holds to ggml-cpu. MLX runs a vector g on the host (its Metal kernels
-/// take a scalar decay; the KDA kernel is stage S4b): <see cref="KdaHostLoopSpeedOnMlx"/> records that path's speed.
+/// and to the managed executor, which the cpu-pinned run holds to ggml-cpu. MLX runs a vector g on TensorSharp's KDA kernels
+/// (stage S4b, <c>MlxNative.GatedDeltaKda</c>), held to the same bounds and shown to differ from the host loop it replaced (so
+/// the kernels, not the loop, ran); <see cref="KdaSpeedOnMlx"/> records both paths' speed.
 /// </summary>
 public sealed class GraphGlm5NextOpsConformanceTests(ITestOutputHelper output)
 {
@@ -214,6 +215,9 @@ public sealed class GraphGlm5NextOpsConformanceTests(ITestOutputHelper output)
         yield return new object[] { 128, 2, 64, 2, 1 };
         yield return new object[] { 128, 2, 4, 1, 4 };
         yield return new object[] { 128, 2, 4, 2, 4 };
+        // GLM-5.3 Flash's 64 heads: a decode row, and a prompt chunk over three of the MLX kernel's 16-row stages (a ragged last).
+        yield return new object[] { 128, 64, 1, 1, 1 };
+        yield return new object[] { 128, 8, 40, 1, 1 };
     }
 
     public static IEnumerable<object[]> KdaCases()
@@ -265,9 +269,24 @@ public sealed class GraphGlm5NextOpsConformanceTests(ITestOutputHelper output)
         Assert.True(outErr <= 1e-6 && stateErr <= 1e-6, $"{outErr:E2} / {stateErr:E2} of the largest value");
     }
 
+    /// <summary>MLX's KDA kernels at the bounds every executor meets, and not the host loop they replaced: the same case on an
+    /// executor that runs the loop (<c>MlxGraphExecutor.KdaOnHostForTests</c>) answers other bits.</summary>
     [MlxTheory]
     [MemberData(nameof(KdaShapes))]
-    public void GatedDeltaNetWithAPerChannelDecay_Mlx(int s, int h, int t, int b, int snapshots) => CheckKda(Mlx(), "mlx", s, h, t, b, snapshots);
+    public void GatedDeltaNetWithAPerChannelDecay_Mlx(int s, int h, int t, int b, int snapshots)
+    {
+        CheckKda(Mlx(), "mlx", s, h, t, b, snapshots);
+        KdaCase c = MakeKda(s, h, t, b, snapshots);
+        float[] kernels = RunKda(Mlx(), c);
+        var onHost = new TensorSharp.MLX.MlxGraphExecutor(new TensorSharp.MLX.MlxAllocator()) { KdaOnHostForTests = true };
+        float[] loop = RunKda(onHost, c);
+        int differ = 0;
+        for (int i = 0; i < kernels.Length; i++)
+            if (BitConverter.SingleToInt32Bits(kernels[i]) != BitConverter.SingleToInt32Bits(loop[i])) differ++;
+        output.WriteLine($"mlx kernels vs host loop: outputs {RelMax(kernels, loop, 0, c.AttentionFloats):E2}, states " +
+                         $"{RelMax(kernels, loop, c.AttentionFloats, c.StateFloats * snapshots):E2}; {differ} of {kernels.Length} values differ");
+        Assert.True(differ > 0, "MLX answered the host loop's bits: its KDA kernels did not run");
+    }
 
     [CudaTheory]
     [MemberData(nameof(KdaShapes))]
@@ -277,33 +296,47 @@ public sealed class GraphGlm5NextOpsConformanceTests(ITestOutputHelper output)
         CheckKda(executor, "cuda", s, h, t, b, snapshots);
     }
 
-    /// <summary>MLX's host loop for a per-channel decay at GLM-5.3 Flash's 64 heads of 128 (one layer): a decode row, a verify
-    /// window of 4 rows keeping their states and a 128-row prompt chunk, each the median of 5 runs after a warm-up, with the
-    /// pinned GGML backend's time for the same op beside it. Recorded, not gated (the MLX kernel is stage S4b).</summary>
+    /// <summary>MLX's KDA kernels against the host loop they replaced (<c>MlxGraphExecutor.KdaOnHostForTests</c>) at GLM-5.3
+    /// Flash's 64 heads of 128 (one layer): a decode row, a verify window of 4 rows keeping their states and prompt chunks of 128
+    /// and 512 rows; seven rounds alternating the two paths after a warm-up of each (min / median / max), the pinned GGML
+    /// backend's median beside them. One program run each: the upload, the op and the download. Recorded, not gated.</summary>
     [MlxTheory]
     [Trait("Category", "Bench")]
     [InlineData(1, 1)]
     [InlineData(4, 4)]
     [InlineData(128, 1)]
-    public void KdaHostLoopSpeedOnMlx(int rows, int snapshots)
+    [InlineData(512, 1)]
+    public void KdaSpeedOnMlx(int rows, int snapshots)
     {
         KdaCase c = MakeKda(128, 64, rows, 1, snapshots);
-        double Median(IGraphExecutor executor)
+        double Time(IGraphExecutor executor)
         {
+            var watch = Stopwatch.StartNew();
             RunKda(executor, c);
-            var times = new List<double>();
-            for (int i = 0; i < 5; i++)
-            {
-                var watch = Stopwatch.StartNew();
-                RunKda(executor, c);
-                times.Add(watch.Elapsed.TotalMilliseconds);
-            }
-            times.Sort();
-            return times[2];
+            return watch.Elapsed.TotalMilliseconds;
         }
-        double mlx = Median(Mlx()), ggml = Median(Ggml());
-        output.WriteLine($"GatedDeltaNet KDA S 128 H 64 rows {rows} snapshots {snapshots}: mlx (host loop) {mlx:F2} ms, {GgmlName} {ggml:F2} ms " +
-            "(one program run each: upload, the op, download)");
+        IGraphExecutor mlx = Mlx(), ggml = Ggml();
+        var onHost = new TensorSharp.MLX.MlxGraphExecutor(new TensorSharp.MLX.MlxAllocator()) { KdaOnHostForTests = true };
+        Time(mlx);
+        Time(onHost);
+        Time(ggml);
+        var kernels = new List<double>();
+        var loop = new List<double>();
+        var native = new List<double>();
+        for (int round = 0; round < 7; round++)
+        {
+            // ABBA within each pair of rounds.
+            if (round % 2 == 0) { kernels.Add(Time(mlx)); loop.Add(Time(onHost)); }
+            else { loop.Add(Time(onHost)); kernels.Add(Time(mlx)); }
+            native.Add(Time(ggml));
+        }
+        string Spread(List<double> t)
+        {
+            t.Sort();
+            return $"{t[t.Count / 2]:F2} ms (min {t[0]:F2}, max {t[^1]:F2})";
+        }
+        output.WriteLine($"GatedDeltaNet KDA S 128 H 64 rows {rows} snapshots {snapshots}: mlx kernels {Spread(kernels)}, mlx host loop " +
+                         $"{Spread(loop)}, {GgmlName} {Spread(native)} (one program run each: upload, the op, download)");
     }
 
     // ------------------------------------------------------------------ the pooled indexer's pool keys
