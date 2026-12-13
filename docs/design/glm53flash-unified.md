@@ -1,11 +1,13 @@
 # GLM-5.3 Flash on the unified runtime and tensor executors
 
-Status: **stages S0 (Mac part), S1, S2 and S4 (Mac part) done on `feature/glm53flash-unified`**, cut from `main` 94e7ffdc
-(after #487): the legacy frozen on the Mac's synthetic lanes (S0), the shared runtime pieces (S1), `Glm5NextRuntimeModel`, the
+Status: **stages S0 (Mac part), S1, S2, S4 (Mac part), S4b and S5 (Mac part) done on `feature/glm53flash-unified`**, cut from
+`main` 94e7ffdc (after #487): the legacy frozen on the Mac's synthetic lanes (S0), the shared runtime pieces (S1), `Glm5NextRuntimeModel`, the
 text family on one device, behind a test seam and held to the frozen legacy on cpu, ggml_cpu, ggml_metal and MLX
-([§7.1](#71-s2-status-the-text-family-on-one-device)), and its serving on those lanes: slots, batched steps, checkpoints,
-multi-turn reuse and concurrency ([§7.2](#72-s4-status-serving-mac-part)). S0's and S4's VM parts (real-weight baselines and
-serving, the CUDA/Vulkan synthetic lanes) are not run yet. Written 2026-12-13. ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with
+([§7.1](#71-s2-status-the-text-family-on-one-device)), its serving on those lanes: slots, batched steps, checkpoints,
+multi-turn reuse and concurrency ([§7.2](#72-s4-status-serving-mac-part)), MLX's KDA kernel ([§7.3](#73-s4b-status-the-mlx-kda-kernel))
+and speculation: n-gram and the NextN head, lossless on every Mac lane, the saved-input KDA commit
+([§7.4](#74-s5-status-speculation-mac-part)). S0's, S4's and S5's VM parts (real-weight baselines, serving and speculation, the
+CUDA/Vulkan synthetic lanes) are not run yet. Written 2026-12-13. ggml is upstream bb877c0c (v1.1.1), unchanged (AGENTS.md), built with
 `TENSORSHARP_GGML_NO_UPDATE=1`. Every statement about TensorSharp comes from the code at 94e7ffdc unless it names a record or a
 stage; statements about CUDA speed and real-weight quality come from earlier campaigns' records (`docs/models/glm.md`, the
 2026-09-30 direct-CUDA campaign) until stage S0's VM part re-measures them.
@@ -305,6 +307,17 @@ legacy's own snapshot is one copy per verify (~150 MB on the real model, restore
 path costs up to the window width times more device memory per speculating slot. Recommendation: snapshots first (S5), the
 saved-input commit for KDA only if S7's memory gate fails.
 
+**S5 (D3's outcome):** the snapshots fail the memory gate (a speculating slot holds 4 x (64 x 128 + 64 x 128 x 128) floats a KDA
+layer at a four-row window: 548 MiB over 34 layers, against the legacy's one 146 MiB arena for every slot; at C = 4 the
+speculating slots take 1.75-3.7x the legacy's, [§7.4](#74-s5-status-speculation-mac-part)), so the KDA commit is built, as a
+second form of the shared `DeltaRuleSnapshots` rather than a region: a verify window keeps its rows' operands (q, k, v, the
+per-channel log decay, beta: 4 x 128 + 1 values a head a row, in the state's saved-input buffer, `DeviceGdnState.GateFloatsPerRow`
+sizing the gate) and its conv inputs, the recurrence runs at the window's snapshot count exactly as before (the same kernel on
+every executor, its states left in the step's own memory), and the commit steps the kept rows again on the live state with the
+same op at the kept count. No new op, no executor change (the CUDA executor's `DeltaNetCommit` region is not emitted), Raon's
+snapshot form and digest unchanged. 39 MiB a speculating slot on the real model; the two forms answer bit for bit on every Mac
+lane.
+
 **MLX:** KDA is a new MLX lane; an MLX kernel for a vector g (the scalar `MlxNative.GatedDelta*` kernels generalized) is S4b's,
 measured against the host loop it replaces. **S4b:** `MlxNative.GatedDeltaKda` ([§7.3](#73-s4b-status-the-mlx-kda-kernel)).
 
@@ -400,6 +413,16 @@ On the runtime it is a draft layer like Qwen 3.6's NextN and DeepSeek V4.1's MTP
 its KV and indexer state live beside the trunk's in the slot (checkpoints and rewind carry them), and the verify window
 reuses S5's KDA snapshots. Synthetic fixtures gain a NextN block (the builder writes `blk.<n>.nextn.*`), with an F32 numpy
 reference of one draft step as its oracle (no legacy reference exists).
+
+**S5 (done on the Mac, [§7.4](#74-s5-status-speculation-mac-part)):** pinned against Magnitude's `glm5next` family (its
+`HeadInput::Combine`, `HeadChain::Output`, `HeadHistory::Own`; transformers' `Glm5NextForConditionalGeneration`): the input is
+`eh_proj · [RMS(e) · enorm ‖ RMS(h) · hnorm]` with h **the trunk's final-normed row** (`output_norm` over the 4 streams' mean,
+what the trunk's head reads; the shared draft layer with `DraftChainsStream` false), one plain-residual layer (`attn_norm` /
+`ffn_norm` pre-norms, residual adds) of the trunk's MLA with its **own** pooled indexer over its own rows, and the MoE; then
+`shared_head_norm` into the trunk's `output.weight`, the normed row chaining the next step. `index_share_mtp` lets chained steps
+after the first reuse the first's selection; the head selects on every step instead (as Magnitude does; D24). The family's part
+is `Glm5NextRuntimeModel.NextN.cs` (the draft layer count, its weights, plain block hooks for it); the shared runtime honours
+`ValueIsKey` and extra caches on draft layers (no other family's draft layer declares either).
 
 ## 4. Per-backend lanes
 
@@ -564,7 +587,7 @@ cuda, ggml_vulkan). Estimates are agent-days including GPU runs.
 | **S3** Real-weight quality, one family | S2 on ggml_cuda layer split (+ `--n-cpu-moe` where the quant needs it) | §6.1 real weights: greedy, top-10, paired NLL at 4,096 | VM | 3 | S4 |
 | **S4** Serving (**Mac part done**, [§7.2](#72-s4-status-serving-mac-part); VM part: `eng/validation/glm5next-serving-vm.sh`) | slots, unified step, batched decode, prefix cache (class R, prompt-end checkpoints), retention, concurrency | batched == alone (content independence), checkpoint rewind == re-prefill, multi-turn reuse >= legacy's (exact prefix), C = 4 == sequential | Mac + VM | 3 | S3 |
 | **S4b** MLX KDA (**done**, [§7.3](#73-s4b-status-the-mlx-kda-kernel)) | the MLX vector-g GDN kernel | MLX synthetic gates; speed vs host loop recorded | Mac | 1 | S5, S7 |
-| **S5** Speculation | n-gram and the NextN (MTP) head (§3.8, D13) on the runtime family: verify with snapshots (D3), rollback, batched verify; the NextN block's KV/indexer state in the slot and its checkpoints | lossless on every lane (both drafters), the frozen `spec-rollback` case, the NextN step vs its F32 reference, §6.2 speed + acceptance on ggml_cuda and cuda for n-gram and NextN (NextN against plain decoding and n-gram; recorded beside Magnitude's MTP on the same GGUF) | Mac + VM | 4 | S4b, S7 |
+| **S5** Speculation (**Mac part done**, [§7.4](#74-s5-status-speculation-mac-part); VM part: `eng/validation/glm5next-spec-vm.sh`) | n-gram and the NextN (MTP) head (§3.8, D13) on the runtime family: verify with snapshots (D3; S5: the saved-input KDA commit), rollback, batched verify; the NextN block's KV/indexer state in the slot and its checkpoints | lossless on every lane (both drafters), the frozen `spec-rollback` case, the NextN step vs its F32 reference, §6.2 speed + acceptance on ggml_cuda and cuda for n-gram and NextN (NextN against plain decoding and n-gram; recorded beside Magnitude's MTP on the same GGUF) | Mac + VM | 4 | S4b, S7 |
 | **S6** CUDA and performance | executor kernels/fusions where measured faster (KDA prompt path for a vector g on the CUDA executor's WY/chunked kernels; pooled-key and pool-score kernels; HC pre fusion; captured decode); ggml_cuda fused regions only where faster; Metal pooled attention if worthwhile | §6.2/6.3 on ggml_cuda, cuda, ggml_vulkan vs legacy; Metal/MLX speed recorded | VM (+ Mac) | 7 | S7 |
 | **S7** Vision | GLM-OCR tower as a graph program; first a synthetic mmproj + `<|image|>` fixture and its legacy goldens on ggml_cpu / ggml_metal (the legacy's managed text path drops images) | tower rows vs legacy rows (cos >= 0.99999 F32; spread rule on quantized lanes), image answers, encode time <= legacy x 1.02 | Mac + VM | 3 | S4b, S5, S6 |
 | **S8** Multi-GPU and host experts | TP per rank (KDA head shards, replicated indexer/HC), layer split, hybrid, multi-node layer split + TP on ggml_cuda (relayed correctness), `--n-cpu-moe` + auto, `--n-cpu-moe` on `cuda` | TP / layer split == 1 GPU within legacy's own spread; §6.2 vs legacy `--tp N` and `--layer-split N`; host-expert runs == accelerator within bound | VM | 5 | S9 |
@@ -665,8 +688,8 @@ tests), not counted as passing.
 **Declared** in `Glm5NextRuntimeConformanceTests` (delegating to the serving suite on the managed backend, as DeepSeek's):
 `SlotBatchesMatchEachSequenceAlone` (one device: the slot contract and content independence; two stages),
 `ConcurrentRequestsAreBatched` (one device, two stages) and `CheckpointsContinueExactly` (23, 65, 300 tokens), beside S2's
-`PlacementMatchesOneDevice`. Not yet: `SpeculativeDecodingMatchesPlainGreedy` (S5), tensor parallelism and
-`HostExpertsMatchDeviceExperts` (S8). The descriptor is unchanged (S10).
+`PlacementMatchesOneDevice`. Not yet: `SpeculativeDecodingMatchesPlainGreedy` (S5: declared since, [§7.4](#74-s5-status-speculation-mac-part)),
+tensor parallelism and `HostExpertsMatchDeviceExperts` (S8). The descriptor is unchanged (S10).
 
 **VM part (not run here):** `eng/validation/glm5next-serving-vm.sh --model <UD-Q3_K_XL shard 1> --layer-split 4` on the 4x A40:
 (1) the serving suites on the ggml_cuda pin (synthetic; adds two ggml_cuda-stage rows, skipped on the Mac); (2)
@@ -721,6 +744,94 @@ and rounds at TF32. Raon-1 nano emits the same op but refuses MLX (its descripto
 Not run: Raon-1 nano on MLX (refused by its descriptor); real weights on MLX (no checkpoint fits the Mac, D2); the kernels on a
 device other than the M5 Pro.
 
+### 7.4 S5 status: speculation (Mac part)
+
+Commits on `feature/glm53flash-unified` after b42531d5: the saved-input form of the shared `DeltaRuleSnapshots` (3e6c2983, the KDA
+commit), draft layers honouring `ValueIsKey` and their extra caches in the shared runtime (83a01784), the family's NextN draft layer
+and saved-input KDA verify (091320ed), the Mac gates and the NextN reference (bbc5beb9), the VM part (6353ef3d). Both drafters run
+through the runtime's one implementation of each (the speculative decoder, the engine's batched verify, the shared draft layer and
+its draft chains); the family adds no speculative loop of its own.
+
+* **The NextN head** ([§3.8](#38-g13-the-nextn-mtp-head)): `Glm5NextRuntimeModel.NextN.cs` declares the block the draft layer
+  (the checkpoint's first NextN block; later ones are not read) and plain block hooks for it; the shared draft layer does the rest
+  (the input, the head, the chain, the catch-up, the trunk following the prompt into it, batched draft chains). Its K = V rows and
+  indexer rows are the slot's: checkpoints, clones and files carry them as every layer's.
+* **The KDA commit (D3):** verify windows keep their rows' operands, not a snapshot a row ([§3.1](#31-g1-kda)); the snapshot form
+  stays behind a test seam (`kdaVerifySnapshotsForTests`) to hold the two to each other.
+* **Fixtures:** `WriteGlm5NextCudaFixture(nextn: true)` appends the NextN block (MLA + pooled indexer + 8-expert MoE + `nextn.*`,
+  no `hc_*`) to the frozen fixtures' trunk: `g5n-mtp` (Q8_0) and `g5n-mtp-f32` are other files; the frozen fixtures' bytes and
+  SHA-256 are unchanged (the frozen goldens' fixture checks pass), and the trunk's outputs are bit for bit the frozen fixtures'.
+
+**Mac gates** (`Glm5NextRuntimeSpeculationTests`, cpu and metal pins; the n-gram rows on `g5n`/`g5n-f32`, the NextN rows on
+`g5n-mtp`/`g5n-mtp-f32`; prompts of 54 tokens, whose windows straddle the 67-cell budget, and 100, selecting from the prompt):
+
+| Gate | managed | ggml_cpu | ggml_metal | MLX |
+|---|---|---|---|---|
+| the NextN block is a per-token draft head; the trunk's 31 greedy outputs with it loaded == without, both fixtures | bit for bit | bit for bit | bit for bit | - |
+| speculative decoder, n-gram-style scripted drafts (rounds right 0, 1, 2, 3 then wrong; 37 drafted, 18 accepted, 13 verify windows, 10 rolled back a prompt), == plain greedy | 32/32 tokens, both prompts and fixtures | same | same | same |
+| ... windows straddling the budget and rolled back there | from 64 (kept 1 of 4) and 65 (kept 2 of 4) | same | same | same |
+| speculative decoder, the NextN head drafting every step (gate 0; 90 drafted, 0 accepted: a random head; 31 windows, every one rolled back to its anchor, at every position across the budget), == plain greedy | 32/32, both | same | same | same |
+| through the engine, C = 1 and C = 4 (batched verify over 4 slots; prompts 57, 65, 90 and 30 tokens, 28 new), n-gram and NextN, == plain decoding | token for token | token for token | token for token | token for token |
+| the frozen `spec-rollback` case (S2's gates, the legacy protocol: restore, rewind, re-forward) | pass (F32 3.4e-5 vs `ggml_cpu`'s; bound 5.87e-4) | pass (F32 3.4e-5; bound 1e-4) | pass (F32 7.8e-5; bound 9.2e-4) | pass (F32 median 6.3e-4, two M2 flips as S2) |
+| saved-input commit == snapshots (the `spec-rollback` script, 16 outputs, rounds 0, 1, 2, 3, 0, 1) | bit for bit, both fixtures | bit for bit | bit for bit | bit for bit |
+| checkpoints with the NextN layer (clone, file, device copies) continue as a fresh prefill | 23, 65: bit for bit | 65, 300: bit for bit | 65, 300: bit for bit | - |
+| speculating requests through the prefix cache (a resent 60- and 300-token prompt resumes at its end; a 64-token shared prefix) | reused 60, 300, 64; replies = cold | same | same | - |
+| batched NextN draft chains (`TryDraftChainBatch`) == each request alone | pass (test seam: only CUDA/Vulkan executors read draft ids on the device) | - | - | - |
+| the NextN draft step (P = 40 dense, 66 crossing the budget, 103 selecting; two chained steps each) vs the float64 reference: worst relative L2 / largest difference of logits and the chained row | 3.6e-7 (bound 1e-5) | 2.7e-7 (1e-5) | 8.3e-5 (9.2e-4) | 1.6e-4 (allowance M 1.97e-3) |
+| ... the draft token the reference's (6 steps; top-two margins 1.8e-2..2.2e-1 of the largest logit) | 6/6 | 6/6 | 6/6 | 6/6 |
+
+**The NextN reference** (`eng/validation/glm5next-nextn-oracle.py`): its own GGUF reader and float64 numpy over the F32 fixture,
+from the model's definition (not TensorSharp's graphs, not the legacy): the head's input, the plain-residual MLA with its own pooled
+indexer (pool keys by the gated softmax with the per-slot embedding, top `top_k / kpool` pools with ties to the lower pool, the
+tail), the sigmoid MoE with its clamps and shared expert, `shared_head_norm` and the trunk's head. Inputs both sides make the same
+way (tokens by `Glm5NextGoldens.Tokens`, conditioning rows by the fixture builder's xorshift), the head's history caught up, two
+chained steps; the fixture's SHA-256 is held. Each selecting step's top-k boundary gap is printed (5.5e-2..1.6e-1 of the largest
+pool score), so the cases are not near-tied pools. The bound on the CPU lanes is F32 rounding of sums of at most 2,048 products
+(1e-5, 30x the measured); elsewhere the lane's F32 bound against its frozen legacy (S2).
+
+**D3's memory gate**, measured on the fixture (the allocations equal the closed forms: live states 141,312 B a KDA layer, verify state
+37,920 B saved inputs and 549,888 B snapshots at a four-row capacity) and projected to GLM-5.3 Flash's geometry (34 KDA layers of 64
+x 128, conv 4; 11 MLA layers of 512 + 2 x 128 F16 values a cell; the legacy: each slot's states and K/V, one snapshot arena of a slot's
+KDA states for every slot) at C = 4 speculating slots:
+
+| context | legacy | runtime, saved inputs | ratio | + the NextN head's rows (D25) | ratio | runtime, snapshots | ratio |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 512 | 761 MiB | 777 MiB | 1.021 | 780 MiB | 1.025 | 2,902 MiB | 3.814 |
+| 4,096 | 992 MiB | 1,008 MiB | 1.016 | 1,032 MiB | 1.040 | 3,133 MiB | 3.159 |
+| 16,384 | 1,784 MiB | 1,800 MiB | 1.009 | 1,896 MiB | 1.063 | 3,925 MiB | 2.200 |
+| 32,768 | 2,840 MiB | 2,856 MiB | 1.006 | 3,048 MiB | 1.073 | 4,981 MiB | 1.754 |
+
+The saved-input form meets the gate (<= legacy + 5%) at every context; the snapshot form fails it everywhere, so it is not the
+family's (D3). A speculating slot's KDA verify state: 39.3 MiB (snapshots 570.6 MiB; the legacy's arena 145.6 MiB for all slots). The
+NextN head's own rows (1,536 B a token) are a cost the legacy cannot have (it has no head); with them the gate fails from about 8K
+tokens on, which D25 asks about. The commit's compute (the kept rows' recurrence again, per KDA layer) and the verify's transient
+states (the window's snapshots now in the step's compute memory, 16 MiB a KDA layer a sequence at four rows) are the VM's to measure.
+
+`RuntimeFamilyDigestTests` (cpu and metal pins): 72 of 72 lines a pin byte for byte S4b's head (ee03c3a3) and so the base's: no
+family's program changed, GLM-5.3 Flash's included (the digest runs no verify window). Raon-1 nano's suite passes on both pins.
+
+**Declared** in `Glm5NextRuntimeConformanceTests`: `SpeculativeDecodingMatchesPlainGreedy` (the managed n-gram and NextN rows).
+
+Full Mac suites at 6353ef3d (one unfiltered `dotnet test` per pin, as S4's): **cpu 0 failed**, 15,511 passed, 1,458 skipped, 16,969
+total (24 m 37 s); **metal 0 failed**, 15,461 passed, 1,499 skipped, 16,960 total (22 m). Against the base b42531d5 (S4's 0686afce
+plus S4b's 11 a pin: cpu 15,465 / 1,454 / 16,919, metal 15,415 / 1,495 / 16,910) the +50 tests a pin are S5's: +46 passed and +4
+skipped, the skipped ones the VM's three real-weight speculation tests and the reference fixture's writer (run when its directory
+variable is set), not counted as passing.
+
+**Not run here:** every VM item (below); real weights (acceptance, speed, the commit's cost); the draft chains on an executor that
+advertises them (CUDA, Vulkan); MLX checkpoints and resent prompts with the head (the engine's MLX rows cover speculation through the
+engine); Magnitude's MTP arm (needs the user's OK to fetch and run it).
+
+**VM part:** `eng/validation/glm5next-spec-vm.sh --model <UD-Q3_K_XL shard 1> --layer-split 4` on the 4x A40: (1) the speculation,
+conformance and frozen-goldens suites on the ggml_cuda pin (synthetic, minutes); (2) `Glm5NextRuntimeRealWeightSpeculationTests` on
+ggml_cuda: plain, n-gram and NextN greedy on four prompts (two quoting their input, two free), ABBA x 3 on one load: decode tok/s,
+acceptance, tokens a verify step, every speculative stream plain decoding's or parting at a 0.05-nat near-tie; the engine at C = 1 and
+C = 4; the legacy's plain and n-gram arms on the same prompts (§6.2: n-gram tok/s >= the band and acceptance within 2 points of the
+legacy's); (3) the same on the CUDA graph executor (`TS_TEST_GLM53_SPEC_BACKEND=cuda`); (4) the real server
+(`Glm5NextRuntimeHost --spec --spec-type ngram|draft-head`, the legacy's `--spec --spec-type ngram`) through
+`eng/concurrent-spec-bench.py` at C = 1, 2, 4. Magnitude's MTP on the same GGUF is context from the magnitude-port A/B harness,
+run only with the user's OK.
+
 ## 8. Decisions
 
 Recommendations for the coordinator (none taken yet):
@@ -729,7 +840,7 @@ Recommendations for the coordinator (none taken yet):
 |---|---|---|
 | D1 | The managed lane's reference past the sparse budget: the legacy managed path is a different algorithm there (per-cell indexer, no pooling, no compressor gate/ape, no clamp) | **Hold the runtime's `cpu` lane to the frozen `ggml_cpu` values past the budget** (the cross-backend F32 rule), to the frozen `cpu` lane within it; do not fix the legacy (it is the oracle and is deleted). S2: the managed legacy's budget is `top_k` (64 cells), not 67 (§6.1) |
 | D2 | MLX as a new lane (legacy: none) | **Yes**, synthetic gates only (no real checkpoint fits a 48 GB Mac: UD-Q2_K_XL is 101 GiB), with the MLX KDA kernel (S4b) |
-| D3 | KDA verify state: snapshots per verify row (Raon's, ~4 MiB a layer a row) or a per-channel-gate `DeltaNetCommit` (Qwen35's saved inputs + re-step) | **Snapshots first**; build the KDA commit only if S5's memory gate (a speculating slot <= legacy + 5% at C = 4) fails |
+| D3 | KDA verify state: snapshots per verify row (Raon's, ~4 MiB a layer a row) or a per-channel-gate `DeltaNetCommit` (Qwen35's saved inputs + re-step) | **Snapshots first**; build the KDA commit only if S5's memory gate (a speculating slot <= legacy + 5% at C = 4) fails. **S5: the gate fails for snapshots (1.75-3.7x the legacy's at C = 4), so the KDA commit is built** as `DeltaRuleSnapshots`' saved-input form (§3.1, §7.4): within 0.6-2.1% of the legacy's at C = 4 from 512 to 32K tokens; Raon keeps snapshots |
 | D4 | Prompt step width (the legacy's micro-batch is `TS_GLM_UBATCH` = 1,024 on native and direct CUDA; the runtime's is 512 rows) | **Measure in S6, choose per backend** (DeepSeek D1's rule): keep the runtime's unless prefill is > 2% slower on a lane; a family hook sets it in a DEFAULT CHANGE commit |
 | D5 | Pooled keys: computed at selection time from `[key | gate]` rows, or kept in the pool's last row (QSA's form) | **Coordinator 2026-12-13, after S1: pool at selection time, as the legacy does** (`ggml_ops_glm_dsa.cpp` keeps 256-value `[key | gate]` rows and re-pools every pool with `sum_rows(keys x softmax(gate + ape))` when it scores). S1 measured the last-row form at 384 values a row (+16.7% KV a token on every MLA layer), which fails §6.3 (KV <= legacy) and stores the pool key at the cache type (one rounding more than the legacy's F32 pooling). The shared pooled selection keeps QSA's kept-key form for QSA and gains the selection-time form for GLM; S6 may fuse the pool-and-score step (a TensorSharp-owned kernel) where it measures faster than the graph form |
 | D6 | Real-weight quant for the campaign: UD-Q4_K_XL (186.0 GiB, the 2026-09 campaign's) does not fit 4x A40 VRAM (4 x 45.0 GiB, each less the legacy's 3 GiB reserve and the CUDA context) without host experts, and the legacy direct-CUDA engine cannot host experts | **UD-Q3_K_XL (137.4 GiB) on the 4x A40 VM** so every legacy placement (ggml_cuda layer split 4, `--tp 4`, direct CUDA layer split 4) loads like for like; the 2026-09 6x A40 UD-Q4_K_XL numbers stay context, not gates. If the user wants Q4_K_XL gates, a 6x A40 box is needed (§11) |
@@ -750,6 +861,9 @@ Recommendations for the coordinator (none taken yet):
 | D21 | S4's bounds where a lane's batched rows are not bit for bit (§7.2): the managed executor's F32 routed products round by the run of rows routed to an expert (content independence on the F32 fixture held to 1e-4: 2.9e-7 measured); its Q8_0 batched rows at 8 a step held to ggml_cpu's chunking spread (7.8e-3: 4.0e-3 measured, logits only); MLX's Q8_0 prompts batched to its Q8_0 chunking spread (3.5e-2: 2.5e-4), its F32 batched rows to allowance M with S2's M2 flips (two near-tie flips, 4.6e-2 and 1.2e-1); off the measured host (CI, the VMs) content independence and checkpoints take the batched rows' bound and concurrent streams the near-tie rule | **Coordinator 2026-12-13: accepted** (DeepSeek S4's rules: content independence bit for bit wherever a row's products are its own, batched == alone within the lane's chunking spread). Making the managed F32 expert product row-invariant is a shared-executor change that moves every family's managed F32 digest. The MLX rows were measured on the host loop; after S4b's merge they are re-run on the kernels and must hold the same bounds |
 | D22 | The `FlatValueCaches` fix (shared slot code outside GLM): a K = V family without rings could not write a checkpoint file | **Coordinator 2026-12-13: confirmed** (no graph changes; `RuntimeFamilyDigestTests` byte for byte S2's on both pins; DeepSeek, the other K = V family, writes ring files and never reached it) |
 | D23 | `eng/validation/Glm5NextRuntimeHost` (the descriptor seam for the real hosts; an `InternalsVisibleTo` entry) for S3's and S4's VM runs | **Coordinator 2026-12-13: one tool, this one**: S3 has not started and uses it (deleted at S10 with the seam) |
+| D24 | `index_share_mtp` (true in GLM-5.3 Flash): chained NextN steps after the first may reuse the first step's pool selection | **The head selects with its own indexer on every step** (S5, as Magnitude's family does; the flag allows it, and the target's outputs cannot change: only the drafts can). Sharing the first step's picks is a draft-speed option for S6 if the VM measures the head's indexer as a visible share of a draft step |
+| D25 | The NextN block loads whenever the checkpoint carries it (the Qwen 3.5/3.6 and Nemotron precedent: no load option reaches a model): about 2-3% more weight memory on the real model (one MLA + 288-expert layer of 46 blocks) and its own K = V latent and indexer rows in every slot, (512 + 256) x 2 bytes a token against the trunk's 11 x 1,536: **+9.1% KV a token**, which fails §6.3's "KV per token <= legacy's" for requests that never draft | **Recommendation: a load option at S10** - the hosts' speculation settings (`--spec`, the server's speculation options) reach the model (`ModelCreateContext`), and the family loads the NextN block (and so allocates its rows) only when the host may draft with it; until S10 the family loads it when present (the tests). Alternatively accept the cost for every request (the Qwen precedent) - a coordinator call |
+| D26 | The NextN head's conditioning row on a hyper-connection trunk: the 4 streams' mean before or after `output_norm`, or the streams | **After `output_norm`** (S5; Magnitude: "the target's normalized output row", `DraftChainsStream` false). A wrong choice is not visible in the lossless gates (only acceptance drops), so the VM's acceptance on real weights is its check: near-zero acceptance on UD-Q3_K_XL would reopen it |
 
 ## 9. Options and settings
 
