@@ -297,7 +297,7 @@ namespace TensorSharp.Models
 
         private bool[] _valueIsKey = Array.Empty<bool>();
 
-        /// <summary>Whether <paramref name="layer"/>'s values are its keys (<see cref="ValueIsKey"/>; draft layers: no).</summary>
+        /// <summary>Whether <paramref name="layer"/>'s values are its keys (<see cref="ValueIsKey"/>, draft layers included).</summary>
         private protected bool ValueIsKeyOf(int layer) => (uint)layer < (uint)_valueIsKey.Length && _valueIsKey[layer];
 
         /// <summary>Whether some layer's attention geometry differs from the default or shares another layer's cache.</summary>
@@ -340,8 +340,10 @@ namespace TensorSharp.Models
                 _heterogeneousAttention = true;
             }
             MarkKvSharers();
+            // Draft layers too (GLM-5.3 Flash's NextN block attends its own K = V latent rows); no other family's draft layer
+            // declares it.
             _valueIsKey = new bool[layers];
-            for (int l = 0; l < Config.NumLayers; l++)
+            for (int l = 0; l < layers; l++)
             {
                 if (!ValueIsKey(l)) continue;
                 if (_layerKeyDim[l] != _layerValueDim[l])
@@ -518,7 +520,9 @@ namespace TensorSharp.Models
         private void InitExtraCaches()
         {
             var caches = new System.Collections.Generic.List<(int, int, ExtraCache)>();
-            for (int l = 0; l < Config.NumLayers; l++)
+            // Draft layers too (GLM-5.3 Flash's NextN block keeps its own pooled indexer rows); no other family's draft layer
+            // has one.
+            for (int l = 0; l < TotalLayers; l++)
             {
                 ExtraCache[] specs = ExtraCaches(l) ?? Array.Empty<ExtraCache>();
                 for (int i = 0; i < specs.Length; i++)
