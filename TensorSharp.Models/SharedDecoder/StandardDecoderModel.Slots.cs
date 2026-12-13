@@ -1412,7 +1412,10 @@ namespace TensorSharp.Models
             try { return TryForwardSlotsInCalls(requestIds, chunks, starts, outLogits, features, rowIO); }
             // Every retry in smaller pieces found no memory for some of them: the rows each request ran (pieces before the
             // failing one may have), so the executor completes those and takes the rest again later.
-            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            // Not where experts run at host seams: DeepSeek V4.1's tiers, kept running after a step found no memory, asserted in
+            // host_moe_split_hot_routes on their next prompt step (its MoE-stream graph left on the CPU path without buffers), so
+            // their requests fail with the step as before.
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && !AnyExpertLayerOffloaded())
             {
                 throw new DeviceMemoryExhaustedException(ex.Message, ex is DeviceMemoryExhaustedException inner ? inner.InnerException ?? ex : ex,
                     RowsRunSince(requestIds, lengths));
@@ -1484,7 +1487,7 @@ namespace TensorSharp.Models
                     // learns each request's rows from its slot, DeviceMemoryExhaustedException.RowsRun).
                     bool first;
                     try { first = ForwardPart(0, half); }
-                    catch (InvalidOperationException part) when (IsGraphAllocationFailure(part))
+                    catch (InvalidOperationException part) when (IsGraphAllocationFailure(part) && !AnyExpertLayerOffloaded())
                     {
                         try { ForwardPart(half, requestIds.Count - half); }
                         catch (InvalidOperationException other) when (IsGraphAllocationFailure(other)) { }
