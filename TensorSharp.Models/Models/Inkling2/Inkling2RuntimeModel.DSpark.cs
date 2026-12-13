@@ -887,7 +887,11 @@ namespace TensorSharp.Models
         /// <summary>A dflash drafter names its taps by the visit whose result it reads (Magnitude's inkling2 layer_entry: id L &lt;
         /// the runs is the stream entering run L + 1, the runs' count the head's input, post-norm), which is
         /// <see cref="EmitCaptureRow(GraphStep, int, int)"/>'s run L + 1.</summary>
-        private protected override int[] DFlashTapLayers(GgufFile draft, int[] ids) => TapsLeavingLayers(ids);
+        private protected override int[] DFlashTapLayers(GgufFile draft, int[] ids) => DFlashTapsAsRecorded ? ids : TapsLeavingLayers(ids);
+
+        /// <summary>TS_INKLING2_DFLASH_TAPS=entering reads a dflash drafter's ids as the runs they enter (llama.cpp's numbering).
+        /// DIAGNOSTIC ONLY: an acceptance A/B of the two numberings on real weights.</summary>
+        private static readonly bool DFlashTapsAsRecorded = Environment.GetEnvironmentVariable("TS_INKLING2_DFLASH_TAPS") == "entering";
 
         /// <summary>A block drafter's captured row: the stream's current slot entering a run, or the head's input past the last.</summary>
         protected override int EmitCaptureRow(GraphStep step, int stream, int layer)
