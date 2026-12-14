@@ -2737,6 +2737,23 @@ namespace
         }
     }
 
+    // ggml-vulkan's pinned host buffers are entries of its static instance (vk_instance.host_allocations, each holding a
+    // device buffer view), and that instance's destructor runs at process exit, after the device and the driver have gone:
+    // a process that ended with the conveyor's halves still allocated segfaulted there, every time (Flash Next and DeepSeek
+    // V4.1 tiered loads on an A40, after their last request; with TS_HOST_MOE_PROMPT_COLD=0 the same runs exited 0). The
+    // halves are kept between prompt passes (reallocating pinned memory every pass costs time), so they are freed by an
+    // exit handler instead, registered after ggml-vulkan's statics were constructed and so run before their destructors.
+    // CUDA's pinned memory needs no such handler (the driver reclaims it, and freeing it after the driver's own teardown
+    // aborts), and TSGgml_Shutdown frees the halves while the backend is alive (moe_grouped_stream_release).
+    void moe_pinned_conveyor_free_at_exit()
+    {
+#if defined(TSG_GGML_USE_VULKAN)
+        static std::once_flag s_registered;
+        if (g_backend_type == BACKEND_TYPE_VULKAN)
+            std::call_once(s_registered, [] { std::atexit([] { moe_pinned_conveyor_release(); }); });
+#endif
+    }
+
     int moe_routes_on_device(const MoEFFNGraphParams& p)
     {
         if (!ensure_backend()) return 0;
@@ -2847,6 +2864,7 @@ namespace
             for (ggml_backend_buffer_t& b : conveyor.host)
                 if (b != nullptr) { ggml_backend_buffer_free(b); b = nullptr; }
             conveyor.size = 0;
+            moe_pinned_conveyor_free_at_exit();
             for (ggml_backend_buffer_t& b : conveyor.host)
                 if ((b = ggml_backend_buft_alloc_buffer(host_buft, h_size)) == nullptr)
                 {
