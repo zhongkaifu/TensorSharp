@@ -70,6 +70,9 @@ PLACEMENTS = {
     # Two A40s (UD-Q3_K_XL needs about 62 GiB of experts in host memory there): --tp with host experts (the legacy's combined
     # scheduler; the runtime's per-rank graphs with one host seam a hosted layer) and the layer split with them.
     "ggml_cuda-tp2-ncpumoe24": (["--backend", "ggml_cuda", "--tp", "2", "--n-cpu-moe", "24"], {}),
+    # Four A40s with four layers' experts on the host: --tp beside host experts at a host share a 32-core VM serves in time.
+    "ggml_cuda-tp4-ncpumoe4": (["--backend", "ggml_cuda", "--tp", "4", "--n-cpu-moe", "4"], {}),
+    "ggml_cuda-ls4-ncpumoe4": (["--backend", "ggml_cuda", "--layer-split", "4", "--n-cpu-moe", "4"], {}),
     "ggml_cuda-ls2-ncpumoe24": (["--backend", "ggml_cuda", "--layer-split", "2", "--n-cpu-moe", "24"], {}),
     "cuda-ls4-ncpumoe4": (["--backend", "cuda", "--layer-split", "4", "--n-cpu-moe", "4"], {}),
     # The hybrid (two whole-layer stages of two ranks): the runtime's; the legacy refuses --tp with --layer-split.
