@@ -134,7 +134,10 @@ namespace TensorSharp.Models
             int step = Math.Min(remaining, PipelinedSoloStepTokens);
             int rest = remaining - step;
             if (rest > 0 && rest <= PipelinedSoloStepTokens / 4) step = remaining;
-            if (step <= own || !PipelinesPrompt(step - 1)) return own;
+            // On direct CUDA a chunk narrower than its own step (a family's measured rule, PipelinedPromptChunkRows, or
+            // TS_PIPELINED_CHUNK) pipelines a prompt that step would have taken whole; otherwise the chunks are the step.
+            int whole = _backend == BackendType.Cuda && PipelinedChunkRows(step - 1) is > 0 and int chunk && chunk < own ? chunk : own;
+            if (step <= whole || !PipelinesPrompt(step - 1)) return own;
             // The step it would have had: its own, else the scheduler's (the refill's chunk where no engine said).
             _pipelinedSoloFallbackRows = own > 0 ? own : _schedulerSoloStepTokens > 0 ? _schedulerSoloStepTokens : PromptChunkTokens;
             return step;

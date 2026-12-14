@@ -63,13 +63,14 @@ namespace TensorSharp.Models
         private static readonly bool PipelinedChunkChosen = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TS_PIPELINED_CHUNK"));
 
         /// <summary>The rows of the chunks a pipelined prompt of <paramref name="rows"/> rows takes (all of a step's pipelined
-        /// prompts together): the family's choice (<see cref="PipelinedPromptChunkRows"/>), else on direct CUDA its lone prompt
+        /// prompts together): the family's choice (<see cref="PipelinedPromptChunkRows"/>; on direct CUDA at most its lone prompt
+        /// step, the rows the device's room holds), else on direct CUDA its lone prompt
         /// step (the activations the device's room holds, at most 2,048 rows: its products of prompt rows cost about the same at
         /// any rows, so 256-row chunks were slower than no pipeline, Qwen3.8-27B UD-IQ3_XXS 17.4 s against 11.5 s), elsewhere
         /// <c>TS_PIPELINED_CHUNK</c> (256), which overrides both.</summary>
         private int PipelinedChunkRows(int rows) => PromptChunkTokensForTests
             ?? (PipelinedChunkChosen ? PipelinedChunkTokensDefault
-                : PipelinedPromptChunkRows(rows) is > 0 and int family ? family
+                : PipelinedPromptChunkRows(rows) is > 0 and int family ? (_backend == BackendType.Cuda ? Math.Min(family, CudaPipelinedChunkRows) : family)
                 : _backend == BackendType.Cuda ? CudaPipelinedChunkRows : PipelinedChunkTokensDefault);
 
         /// <summary>A family's rows of the chunks a pipelined prompt of <paramref name="rows"/> rows takes on its placement (0: the

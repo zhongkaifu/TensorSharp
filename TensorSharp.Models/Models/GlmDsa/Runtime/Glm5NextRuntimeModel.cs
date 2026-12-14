@@ -301,16 +301,36 @@ namespace TensorSharp.Models
         /// 512-row chunks 646-651 / 906-946 / 1,213-1,269 / 1,464-1,487 / 1,527-1,580 / 1,439-1,454; 1,024-row chunks 650 / 805 /
         /// 1,224 / 1,605 / 1,834 / 1,670; 768: 650 / 822 / 1,286 / 1,543 / 1,802 / 1,584; 384: 638 / 952 / 1,216 / 1,415 / 1,450 /
         /// 1,319. A 515-row body in 512-row chunks took a second pass for 3 rows: ~512 TTFT 921-951 ms against 879-892 unpipelined
-        /// (the legacy 878). Elsewhere: the runtime's choice.
+        /// (the legacy 878). Direct CUDA: its own measured rule below. Elsewhere: the runtime's choice.
         /// </summary>
-        protected override int PipelinedPromptChunkRows(int rows) => _backend != BackendType.GgmlCuda ? 0
-            : rows < GgmlCudaPipelineFromRows ? GgmlCudaPipelineFromRows : rows < GgmlCudaWideChunkFromRows ? 512 : 1024;
+        protected override int PipelinedPromptChunkRows(int rows) => _backend switch
+        {
+            BackendType.GgmlCuda => rows < GgmlCudaPipelineFromRows ? GgmlCudaPipelineFromRows : rows < GgmlCudaWideChunkFromRows ? 512 : 1024,
+            BackendType.Cuda => rows < CudaPipelineFromRows ? CudaPipelineFromRows : rows < CudaMidChunkFromRows ? 256
+                : rows < CudaWideChunkFromRows ? 512 : 1024,
+            _ => 0,
+        };
 
         /// <summary>ggml_cuda: the fewest pipelined prompt rows that pipeline (in 512-row chunks): 1.25 chunks.</summary>
         internal const int GgmlCudaPipelineFromRows = 640;
 
         /// <summary>ggml_cuda: the pipelined prompt rows from which the chunks are 1,024 rows (between the measured 2K and 4K).</summary>
         internal const int GgmlCudaWideChunkFromRows = 3072;
+
+        // Direct CUDA (S6b, decision D64): the pipelined prompt's chunks by its rows, where the runtime's own choice (the step the
+        // device's room fits, up to 2,048 rows) ran a prompt of up to 2,048 rows as one step through the four stages. glm-b,
+        // UD-Q3_K_XL, --layer-split 4, prefill tok/s of the bench's bodies at ~512 / 1K / 2K / 4K / 16K (TS_PIPELINED_CHUNK arms,
+        // one lock hold): the legacy engine 557 / 691 / 991 / 1,005 / 900; the room's step 468 / 693 / 797 / 1,105 / 1,049;
+        // 256-row chunks 588 / 805 / 986 / 1,088 / 993; 512 518 / 800 / 1,111 / 1,311 / 1,213; 1,024 495 / 689 / 1,066 / 1,376 / 1,251.
+
+        /// <summary>Direct CUDA: the fewest pipelined prompt rows that pipeline (in 256-row chunks): 1.25 chunks.</summary>
+        internal const int CudaPipelineFromRows = 320;
+
+        /// <summary>Direct CUDA: the pipelined prompt rows from which the chunks are 512 rows (between the measured 1K and 2K).</summary>
+        internal const int CudaMidChunkFromRows = 1536;
+
+        /// <summary>Direct CUDA: the pipelined prompt rows from which the chunks are 1,024 rows (between the measured 2K and 4K).</summary>
+        internal const int CudaWideChunkFromRows = 3072;
 
         // ---------------------------------------------------------------- weights
 
