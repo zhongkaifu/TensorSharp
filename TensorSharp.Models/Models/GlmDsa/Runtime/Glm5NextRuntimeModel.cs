@@ -280,6 +280,17 @@ namespace TensorSharp.Models
         /// <summary>The leading dense layers' feed-forwards are clamped too (the legacy's swiglu clamps every FFN).</summary>
         protected override float DenseSwigluLimit(int layer) => Glm5NextSpec.ClampOf(Spec.ClampExp, layer);
 
+        /// <summary>
+        /// The CUDA lanes take the family's float matrices (the router, the hyper-connection mixes, the indexer's head weights, the
+        /// F32 fixture's projections) as exact row products: each row reduced in one order whatever rows share its step
+        /// (TensorSharp's batch-invariant kernel on ggml_cuda; the one-row kernels on direct CUDA, its Q8_0 and Q6_K decode rows
+        /// too), where ggml-cuda runs an F32 weight's product of four rows or more on TF32 tiles: a verify window's rows then rounded
+        /// apart from the decode rows at their positions (a TF32 router flips a near-tied expert), the legacy's own verify rows
+        /// being its single-token products. The F32 fixture's speculative script on ggml_cuda: one output 1.27e-2 from the frozen
+        /// legacy before, every output within the lane's rule after (S6, design §7.7).
+        /// </summary>
+        protected override bool ExactFloatRowProducts(string weight) => _backend is BackendType.GgmlCuda or BackendType.Cuda;
+
         // ---------------------------------------------------------------- weights
 
         /// <summary>F32 routed experts (the F32 synthetic fixture) are held as a stack all the same, so every executor's
