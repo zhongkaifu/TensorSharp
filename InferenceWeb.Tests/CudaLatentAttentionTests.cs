@@ -14,11 +14,11 @@ namespace InferenceWeb.Tests;
 
 /// <summary>
 /// Attention over one shared K = V latent head of 512 values on the CUDA graph executor (GLM-5.3 Flash's NoPE MLA, where the
-/// program asks for exact F32): a selection's decode rows and verify windows on the listed F32 kernel
-/// (CudaGraphExecutor.TryLatentAttention) equal a double-precision reference, each row of a window the one-row launch's bit for
-/// bit (a verify window's rows are the decode rows at their positions); a prompt chunk's rows, causal or under a selection's F16
-/// mask, take the tiled half-operand products on the device (no host fallback; the F16 mask widened there) within their
-/// rounding. A program that does not ask for exact F32 keeps the other paths.
+/// program asks for exact F32): decode rows and verify windows, a selection's or causal, on the listed F32 kernel
+/// (CudaGraphExecutor.TryLatentAttention, TryLatentCausalRows) equal a double-precision reference, each row of a window the
+/// one-row launch's bit for bit (a verify window's rows are the decode rows at their positions); a prompt chunk's rows, causal or
+/// under a selection's F16 mask, take the tiled half-operand products on the device (no host fallback; the F16 mask widened
+/// there) within their rounding. A program that does not ask for exact F32 keeps the other paths.
 /// </summary>
 public sealed class CudaLatentAttentionTests
 {
@@ -28,6 +28,9 @@ public sealed class CudaLatentAttentionTests
     [InlineData(1, 300, 320, 64, true)]
     [InlineData(5, 300, 320, 64, true)]
     [InlineData(37, 1100, 1152, 8, true)]
+    [InlineData(1, 300, 320, 64, false)]
+    [InlineData(5, 300, 320, 64, false)]
+    [InlineData(16, 1100, 1152, 8, false)]
     [InlineData(40, 100, 128, 8, false)]
     public void LatentRowsMatchADoubleReference(int rows, int keys, int capacity, int heads, bool selection)
     {
@@ -40,8 +43,8 @@ public sealed class CudaLatentAttentionTests
         float[] mask = Mask(rng, rows, keys, selection);
         float[] got = Run(q, cache, mask, rows, keys, capacity, heads, scale, GraphAttentionPrecision.ExactF32, out long latent, out long fallbacks);
         Assert.Equal(0, fallbacks);
-        // Decode rows and verify windows under a selection take the listed kernel; prompt chunks the tiled products (F16 operands).
-        bool listed = selection && rows <= 16;
+        // Decode rows and verify windows take the listed kernel; prompt chunks the tiled products (F16 operands).
+        bool listed = rows <= 16;
         Assert.Equal(listed ? 1 : 0, latent);
         double absTol = listed ? 1e-5 : 3e-3, relTol = listed ? 1e-4 : 1e-2;
         var scores = new double[keys];

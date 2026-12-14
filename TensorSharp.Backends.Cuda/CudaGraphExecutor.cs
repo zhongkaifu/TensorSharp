@@ -639,6 +639,8 @@ namespace TensorSharp.Cuda
             // (GLM-5.3 Flash's MLA): a selection's decode rows and verify windows on the listed F32 kernel.
             if (TryLatentAttention(q, k, v, mask, trimmed, scale, kWindow, vWindow, out Tensor latent))
                 return latent;
+            if (TryLatentCausalRows(q, k, v, mask, trimmed, scale, kWindow, vWindow, promptChunk, out Tensor latentRows))
+                return latentRows;
             if (q.DimensionCount == 3 && q.Sizes[1] > 1 && q.Sizes[1] <= WidestVerifyWindow
                 && TryWindowRowsAsDecode(q, k, v, mask, trimmed, scale, kWindow, vWindow, out Tensor byRow))
                 return byRow;
@@ -4552,6 +4554,9 @@ namespace TensorSharp.Cuda
             {
                 foreach (Tensor t in _noSinks.Values) t.Dispose();
                 _noSinks.Clear();
+                _latentCells?.Dispose();
+                _latentZeros?.Dispose();
+                _latentCells = _latentZeros = null;
             }
             if (_onLaunching != null) cuda.RecordedStepLaunching -= _onLaunching;
             _onLaunching = null;
