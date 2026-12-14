@@ -244,7 +244,8 @@ public sealed class Glm5NextRuntimeGoldensTests(ITestOutputHelper output) : IDis
     /// arithmetic (inside the design median bound, 3.8-6.3e-2 on these lanes), at selecting-regime outputs where the frozen
     /// legacy lanes themselves disagree by 2.8-5.5e-2 (near-tied pools and experts): ggml_cuda's speculative script (its verify
     /// rows on ggml-cuda's multi-row kernels, the legacy's on its single-token ones) and direct CUDA's long prompts (the
-    /// selection the legacy engine made like the exact run, the runtime like the GGML lanes) - with and without S6's changes.
+    /// selection the legacy engine made like the exact run, the runtime like the GGML lanes) - all but direct CUDA's steps-aligned
+    /// without S6's changes too.
     /// </summary>
     internal static readonly HashSet<(BackendType Backend, string Case)> Q1PendingD41 = new()
     {

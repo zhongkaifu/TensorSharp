@@ -41,6 +41,11 @@ public sealed class Glm5NextRuntimeCudaPathTests(ITestOutputHelper output) : IDi
     [InlineData("g5n")]
     public void DirectCudaLayerSplitRunsEveryStepOnTheDeviceAndReplaysItsDecodeSteps(string fixture) => AssertDevicePaths(fixture, stages: 2);
 
+    /// <summary>The same over three stages (every MLA layer a stage boundary away from a KDA one).</summary>
+    [MultiCudaTheory(3)]
+    [InlineData("g5n")]
+    public void DirectCudaThreeStagesRunEveryStepOnTheDeviceAndReplayTheirDecodeSteps(string fixture) => AssertDevicePaths(fixture, stages: 3);
+
     private void AssertDevicePaths(string fixture, int stages)
     {
         // A 48-token prompt (dense), 60 decode steps across the 67-cell budget into the selecting regime, then a 200-token prompt
@@ -58,9 +63,11 @@ public sealed class Glm5NextRuntimeCudaPathTests(ITestOutputHelper output) : IDi
             model.ResetKVCache();
             Decode(model.Forward(Glm5NextGoldens.Tokens(200, 0x2545F491u)), 20);
             GraphPathCounts paths = sdm.Census.Paths;
+            StandardDecoderModel.StepCensus census = sdm.Census;
             output.WriteLine($"{fixture} on direct CUDA over {stages} stage(s): {sdm.Census.Runs} runs, {sdm.DecodeRecordings} decode recordings, {sdm.RecordedDecodeReplays} replays; " +
                 $"products {paths.Products} ({paths.HostProducts} on the host), {paths.HostOpFallbacks} op fallbacks ({paths.LastFallback ?? "none"}); " +
-                $"latent attentions {executor.LatentAttentions}");
+                $"latent attentions {executor.LatentAttentions}; input leaves {census.InputLeaves} ({census.InputBytes} B), leaf uploads " +
+                $"{census.LeafUploads} ({census.LeafUploadBytes} B), stage hand-offs {census.DeviceHandOffs} on the devices, {census.HostHandOffs} through the host");
             Assert.True(paths.HostProducts == 0 && paths.HostOpFallbacks == 0, $"host work on direct CUDA: {paths.LastFallback}");
             Assert.True(executor.LatentAttentions > 0, "no MLA rows took the latent kernel");
             // The quantized fixture (the published checkpoints' kind) records its decode steps. The F32 fixture (F32 experts and
