@@ -31,10 +31,6 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
 {
     internal const string EnvModel = "TS_TEST_GLM53_GGUF";
 
-    /// <summary>A greedy parting on real weights is a near-tie at most this far (nats) below the reference's token (the design's
-    /// §6.1 rule until the VM's F32 reference gives a TieBound per lane).</summary>
-    private const double NearTieNats = 0.05;
-
     private static string ModelPath => Environment.GetEnvironmentVariable(EnvModel);
 
     /// <summary>Whole-layer stages over every visible ggml_cuda device.</summary>
@@ -87,8 +83,9 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
     /// <summary>
     /// Four requests served together by the engine (prompts of about 200, 900, 2,600 and 3,500 tokens: two past the 2,051-cell
     /// dense budget, so pooled selection runs beside dense rows; 256-row prompt chunks beside decode rows) give the greedy tokens
-    /// each gives served alone by the same engine, or part at a near-tie: the concurrent token within <see cref="NearTieNats"/> of
-    /// the sequential one's logit there, teacher-forced on the sequential stream.
+    /// each gives served alone by the same engine, or part from them no more often and no wider than the legacy's second
+    /// arithmetic parts from its own greedy streams on the lane (D33, <see cref="Glm5NextSecondArithmetic"/>; each parting's gap
+    /// teacher-forced on the sequential stream).
     /// </summary>
     [ModelFact(EnvModel, GgmlBackend = BackendType.GgmlCuda)]
     public Task ConcurrentRequestsMatchSequentialOnesOnRealWeights() => AssertConcurrentMatchesSequential(Runtime, gate: true);
@@ -126,7 +123,8 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
         }
         int identical = 0;
         var partings = new List<string>();
-        var hard = new List<string>();
+        var gaps = new List<(string, double)>();
+        var ends = new List<string>();
         for (int r = 0; r < prompts.Length; r++)
         {
             Assert.True(concurrent[r].Length > 0, $"{arm}: request {r} produced nothing");
@@ -138,19 +136,19 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
             }
             if (at < 0)
             {
-                hard.Add($"request {r} ends otherwise ({concurrent[r].Length} vs {sequential[r].Length} tokens)");
+                ends.Add($"request {r} ends otherwise ({concurrent[r].Length} vs {sequential[r].Length} tokens)");
                 continue;
             }
             (double gap, int rank) = Gap(model, prompts[r], sequential[r], at, concurrent[r][at]);
-            string line = string.Create(CultureInfo.InvariantCulture,
-                $"request {r} (prompt {prompts[r].Length}) at token {at}: {gap:F4} nat below the sequential token (rank {rank})");
-            partings.Add(line);
-            if (!(gap <= NearTieNats)) hard.Add(line);
+            partings.Add(string.Create(CultureInfo.InvariantCulture,
+                $"request {r} (prompt {prompts[r].Length}) at token {at}: {gap:F4} nat below the sequential token (rank {rank})"));
+            gaps.Add(($"request {r} at {at}", gap));
         }
         output.WriteLine($"{arm} on ggml_cuda over {Stages} stages, 4 concurrent requests (prompts {string.Join(",", prompts.Select(p => p.Length))}): " +
             $"{identical}/4 streams identical to the sequential ones" + (partings.Count > 0 ? "; partings: " + string.Join("; ", partings) : ""));
-        if (gate)
-            Assert.True(hard.Count == 0, $"{arm}: {hard.Count} partings past the near-tie bound ({NearTieNats} nat): {string.Join("; ", hard)}");
+        if (!gate) return;
+        Assert.True(ends.Count == 0, $"{arm}: {string.Join("; ", ends)}");
+        Glm5NextSecondArithmetic.AssertFirstPartings(BackendType.GgmlCuda, $"{arm} C = 4 against sequential", prompts.Length, gaps, output);
     }
 
     /// <summary>How far (nats) <paramref name="other"/> sits below the reference's token at step <paramref name="at"/> of
@@ -179,7 +177,8 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
     /// identical resend, plain and with the reasoning dropped) on real weights: a first prompt of about 2,000 tokens, so every
     /// later turn's prompt is past the 2,051-cell dense budget, 64-token replies (16 of reasoning), 100-token user messages. The
     /// runtime reuses at least the legacy's per turn (both measured here, on the same lane) and at least the conversation's own
-    /// floor; each runtime reply is a cold run's of the same prompt or parts from it at a near-tie.
+    /// floor; each runtime reply is a cold run's of the same prompt or parts from it no more often and no wider than the legacy's
+    /// second arithmetic parts from its own greedy streams on the lane (D33, <see cref="Glm5NextSecondArithmetic"/>).
     /// </summary>
     [ModelTheory(EnvModel, GgmlBackend = BackendType.GgmlCuda)]
     [InlineData(false)]
@@ -198,7 +197,7 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
         }
         (int[] Reused, List<(List<int> Prompt, List<int> Reply)> Served) runtime, legacy;
         var colds = new List<string>();
-        var hard = new List<string>();
+        var gaps = new List<(string, double)>();
         using (StandardDecoderModel model = Runtime())
         {
             runtime = await Conversation(model);
@@ -215,7 +214,7 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
                 (double gap, int rank) = Gap(model, prompt.ToArray(), cold.ToArray(), at, served[at]);
                 string line = string.Create(CultureInfo.InvariantCulture, $"turn {turn} parts at token {at} ({gap:F4} nat, rank {rank})");
                 colds.Add(line);
-                if (!(gap <= NearTieNats)) hard.Add(line);
+                gaps.Add(($"turn {turn} at {at}", gap));
             }
         }
         using (ModelBase model = Legacy())
@@ -231,6 +230,6 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
             // Fixed-length replies: both arms' prompts have the same lengths turn by turn.
             Assert.True(runtime.Reused[turn] >= legacy.Reused[turn], $"{label} turn {turn}: the runtime reused {runtime.Reused[turn]}, the legacy {legacy.Reused[turn]}");
         }
-        Assert.True(hard.Count == 0, $"{label}: reused turns part from a cold run past the near-tie bound: {string.Join("; ", hard)}");
+        Glm5NextSecondArithmetic.AssertFirstPartings(BackendType.GgmlCuda, $"{label}, reused turns against cold runs", runtime.Served.Count, gaps, output);
     }
 }

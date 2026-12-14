@@ -8,9 +8,9 @@
 // GLM-5.3 Flash speculation on real weights (the VM part of stage S5 of docs/design/glm53flash-unified.md): the runtime family
 // over every visible device as whole-layer stages (the campaign's 4x A40 VM, --layer-split 4; decision D6: UD-Q3_K_XL), plain
 // greedy decoding against the n-gram drafter and the checkpoint's NextN head, in process, ABBA rounds on one load: each arm's
-// decode tok/s, acceptance (accepted / drafted), tokens a verify step, and its stream against plain decoding's (lossless up to a
-// near-tie, classified by teacher forcing on the plain stream). Then the same through the engine at C = 1 and C = 4 (batched
-// verify over the requests' slots). The legacy's own n-gram arm on the same lane is context (the legacy has no NextN head).
+// decode tok/s, acceptance (accepted / drafted), tokens a verify step, and its stream against plain decoding's (partings classified
+// by teacher forcing on the plain stream and held to D33's rule, Glm5NextSecondArithmetic). Then the same through the engine at
+// C = 1 and C = 4 (batched verify over the requests' slots). The legacy's own n-gram arm on the same lane is context (the legacy has no NextN head).
 // Gated on TS_TEST_GLM53_GGUF (the GGUF's first shard) and the ggml_cuda pin; TS_TEST_GLM53_SPEC_BACKEND=cuda runs the CUDA
 // graph executor (BackendType.Cuda) instead of ggml_cuda. eng/validation/glm5next-spec-vm.sh runs it; nothing here sets the
 // environment.
@@ -33,9 +33,6 @@ namespace InferenceWeb.Tests;
 public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper output)
 {
     private const string EnvModel = Glm5NextRuntimeRealWeightServingTests.EnvModel;
-
-    /// <summary>A parting on real weights is a near-tie at most this far (nats) below plain decoding's token (§6.1's rule).</summary>
-    private const double NearTieNats = 0.05;
 
     private const int MaxNew = 256;
     private const int Rounds = 3;
@@ -72,7 +69,9 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
 
     /// <summary>Plain, n-gram and NextN greedy decoding of four prompts, ABBA x <see cref="Rounds"/> on one load: per arm its
     /// decode rate (median over rounds of the four prompts' tokens over their decode time), acceptance and tokens a verify
-    /// step; every speculative stream plain decoding's or parting at a near-tie.</summary>
+    /// step; the speculative streams plain decoding's, or parting from them no more often and no wider than the legacy's second
+    /// arithmetic parts from its own greedy streams on the lane (D33, <see cref="Glm5NextSecondArithmetic"/>; the count of
+    /// identical streams is printed: §6.1's lossless contract is reported, not hidden).</summary>
     [ModelFact(EnvModel, GgmlBackend = BackendType.GgmlCuda)]
     public void SpeculationIsLosslessAndMeasuredOnRealWeights()
     {
@@ -155,18 +154,18 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
                 $"{(s.Verify == 0 ? 0 : (double)(s.Accepted + s.Verify) / s.Verify):F2} tokens a verify step; x{median / plainMedian:F3} of plain");
             output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{arm,-6}: decode {median:F2} tok/s (rounds {rounds}); {drafts}"));
         }
-        // Lossless: each speculative stream is plain decoding's, or parts at a near-tie of plain decoding's logits there.
         if (!gate) return;
-        var hard = new List<string>();
+        var gaps = new List<(string, double)>();
+        int compared = 0;
         foreach (string arm in arms.Where(a => a != "plain"))
-            for (int p = 0; p < prompts.Length; p++)
-                AssertSameOrNearTie(model, prompts[p], streams[("plain", p)], streams[(arm, p)], $"{arm} prompt {p}", hard);
-        Assert.True(hard.Count == 0, $"{hard.Count} partings past the near-tie bound: {string.Join("; ", hard)}");
+            for (int p = 0; p < prompts.Length; p++, compared++)
+                Parting(model, prompts[p], streams[("plain", p)], streams[(arm, p)], $"{arm} prompt {p}", gaps);
+        Glm5NextSecondArithmetic.AssertFirstPartings(Backend, "speculative streams against plain decoding", compared, gaps, output);
     }
 
-    /// <param name="hard">Where given, a parting past the bound is added to it (the caller asserts once every arm has been
-    /// measured) instead of failing at once.</param>
-    private void AssertSameOrNearTie(ModelBase model, int[] prompt, int[] plain, int[] drafted, string label, List<string> hard = null)
+    /// <summary>Where <paramref name="drafted"/> first parts from <paramref name="plain"/>: its gap below plain decoding's token
+    /// there (teacher-forced on the plain stream) added to <paramref name="gaps"/>; nothing when the streams are identical.</summary>
+    private void Parting(ModelBase model, int[] prompt, int[] plain, int[] drafted, string label, List<(string, double)> gaps)
     {
         int at = Enumerable.Range(0, Math.Min(plain.Length, drafted.Length)).FirstOrDefault(i => plain[i] != drafted[i], -1);
         if (at < 0)
@@ -179,13 +178,7 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
         float[] logits = model.ForwardRefill(prompt.Concat(plain.Take(at)).ToArray());
         double gap = LogSoftmax(logits, plain[at]) - LogSoftmax(logits, drafted[at]);
         output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{label}: parts at token {at}: plain {plain[at]}, speculative {drafted[at]}, {gap:F4} nat apart"));
-        string message = string.Create(CultureInfo.InvariantCulture, $"{label}: parts at token {at} by {gap:F4} nat (near-tie bound {NearTieNats})");
-        if (hard != null)
-        {
-            if (!(gap <= NearTieNats)) hard.Add(message);
-            return;
-        }
-        Assert.True(gap <= NearTieNats, message);
+        gaps.Add(($"{label} at {at}", gap));
     }
 
     private static double LogSoftmax(float[] logits, int token)
@@ -196,7 +189,8 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
     }
 
     /// <summary>Through the engine at C = 1 and C = 4 (four requests' windows verified in one forward over their slots): each
-    /// arm's aggregate tok/s and per-request streams; the speculative streams plain decoding's or parting at a near-tie.</summary>
+    /// arm's aggregate tok/s and per-request streams; the speculative streams held to plain decoding's as the in-process arms
+    /// are (D33).</summary>
     [ModelFact(EnvModel, GgmlBackend = BackendType.GgmlCuda)]
     public async Task EngineSpeculationOnRealWeights()
     {
@@ -204,7 +198,8 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
         int[][] prompts = Users.Select(u => Prompt(model, u)).ToArray();
         string[] arms = model.DraftHeadKind == DraftHeadKind.PerToken
             ? new[] { "plain", SpeculatorRegistry.NGram, SpeculatorRegistry.DraftHead } : new[] { "plain", SpeculatorRegistry.NGram };
-        var hard = new List<string>();
+        var gaps = new List<(string, double)>();
+        int compared = 0;
         foreach (int concurrent in new[] { 1, 4 })
         {
             var plainStreams = new int[prompts.Length][];
@@ -253,10 +248,10 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
                     $"batched verify steps {model.BatchedSpecVerifySteps}"));
                 if (arm == "plain") Array.Copy(streams, plainStreams, streams.Length);
                 else
-                    for (int r = 0; r < prompts.Length; r++)
-                        AssertSameOrNearTie(model, prompts[r], plainStreams[r], streams[r], $"C={concurrent} {arm} request {r}", hard);
+                    for (int r = 0; r < prompts.Length; r++, compared++)
+                        Parting(model, prompts[r], plainStreams[r], streams[r], $"C={concurrent} {arm} request {r}", gaps);
             }
         }
-        Assert.True(hard.Count == 0, $"{hard.Count} partings past the near-tie bound: {string.Join("; ", hard)}");
+        Glm5NextSecondArithmetic.AssertFirstPartings(Backend, "the engine's speculative streams against plain decoding", compared, gaps, output);
     }
 }

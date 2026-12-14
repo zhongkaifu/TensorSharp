@@ -1,0 +1,226 @@
+{
+ "rule": "D33",
+ "lanes": {
+  "ggml_cuda": {
+   "reference": "the legacy's native ggml_cuda executor (GlmDsaModel, ggml_ops_glm_dsa.cpp), --layer-split 4: its 8 greedy streams of glm53flash-greedy-cases.py (think:false, up to 256 tokens; S0-VM eval/greedy/ggml_cuda-ls4)",
+   "second": "the legacy's direct-CUDA engine (GlmCudaEngine), --layer-split 4, teacher-forced on those tokens (eng/TeacherForcedNll --cases; S3 eval/base-cuda-cases-on-ls4)",
+   "recorded": "2026-12-14, the campaign's 4x A40 (driver 595.112.07, CUDA 13.2), unsloth/GLM-5.3-Flash-GGUF a38483c8 UD-Q3_K_XL, legacy = main 94e7ffdc, ggml bb877c0c unchanged, MAX_CONTEXT 20480",
+   "tie_nats": 0.05,
+   "positions": 1237,
+   "argmax_forced": 1207,
+   "near_tie": 9,
+   "hard": 21,
+   "streams": 8,
+   "streams_identical": 1,
+   "first_near_tie": 3,
+   "first_hard": 4,
+   "widest_first_nats": 1.03919,
+   "cases": [
+    {
+     "name": "greedy-0",
+     "tokens": 256,
+     "argmax_forced": 249,
+     "first": {
+      "pos": 37,
+      "gap": 0.10628,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [
+      104,
+      154,
+      186
+     ],
+     "hard": [
+      {
+       "pos": 37,
+       "gap": 0.10628
+      },
+      {
+       "pos": 38,
+       "gap": 0.98059
+      },
+      {
+       "pos": 157,
+       "gap": 0.08358
+      },
+      {
+       "pos": 160,
+       "gap": 0.3158
+      }
+     ]
+    },
+    {
+     "name": "greedy-1",
+     "tokens": 138,
+     "argmax_forced": 136,
+     "first": {
+      "pos": 54,
+      "gap": 0.30309,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [],
+     "hard": [
+      {
+       "pos": 54,
+       "gap": 0.30309
+      },
+      {
+       "pos": 73,
+       "gap": 0.17428
+      }
+     ]
+    },
+    {
+     "name": "greedy-2",
+     "tokens": 256,
+     "argmax_forced": 253,
+     "first": {
+      "pos": 26,
+      "gap": 0.01005,
+      "rank": 2,
+      "near_tie": true
+     },
+     "near_tie": [
+      26
+     ],
+     "hard": [
+      {
+       "pos": 133,
+       "gap": 0.17221
+      },
+      {
+       "pos": 228,
+       "gap": 0.17626
+      }
+     ]
+    },
+    {
+     "name": "greedy-3",
+     "tokens": 64,
+     "argmax_forced": 62,
+     "first": {
+      "pos": 3,
+      "gap": 1.03919,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [
+      24
+     ],
+     "hard": [
+      {
+       "pos": 3,
+       "gap": 1.03919
+      }
+     ]
+    },
+    {
+     "name": "greedy-4",
+     "tokens": 256,
+     "argmax_forced": 247,
+     "first": {
+      "pos": 22,
+      "gap": 0.04553,
+      "rank": 2,
+      "near_tie": true
+     },
+     "near_tie": [
+      22,
+      162
+     ],
+     "hard": [
+      {
+       "pos": 70,
+       "gap": 0.43282
+      },
+      {
+       "pos": 106,
+       "gap": 0.08187
+      },
+      {
+       "pos": 121,
+       "gap": 0.40123
+      },
+      {
+       "pos": 186,
+       "gap": 0.21757
+      },
+      {
+       "pos": 199,
+       "gap": 0.28288
+      },
+      {
+       "pos": 205,
+       "gap": 0.38153
+      },
+      {
+       "pos": 253,
+       "gap": 0.19694
+      }
+     ]
+    },
+    {
+     "name": "greedy-5",
+     "tokens": 19,
+     "argmax_forced": 19,
+     "first": null,
+     "near_tie": [],
+     "hard": []
+    },
+    {
+     "name": "greedy-6",
+     "tokens": 109,
+     "argmax_forced": 103,
+     "first": {
+      "pos": 5,
+      "gap": 0.50493,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [
+      89
+     ],
+     "hard": [
+      {
+       "pos": 5,
+       "gap": 0.50493
+      },
+      {
+       "pos": 42,
+       "gap": 0.50454
+      },
+      {
+       "pos": 96,
+       "gap": 0.39886
+      },
+      {
+       "pos": 97,
+       "gap": 0.74704
+      },
+      {
+       "pos": 105,
+       "gap": 0.20855
+      }
+     ]
+    },
+    {
+     "name": "greedy-7",
+     "tokens": 139,
+     "argmax_forced": 138,
+     "first": {
+      "pos": 20,
+      "gap": 0.0006,
+      "rank": 2,
+      "near_tie": true
+     },
+     "near_tie": [
+      20
+     ],
+     "hard": []
+    }
+   ]
+  }
+ }
+}
