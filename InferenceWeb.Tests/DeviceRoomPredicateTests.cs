@@ -19,17 +19,18 @@ namespace InferenceWeb.Tests;
 /// </summary>
 public class DeviceRoomPredicateTests
 {
-    /// <summary>One ggml_cuda device reports its room, as the gate it replaces held for it alone; a mesh's devices do not (yet),
-    /// and no other executor does.</summary>
+    /// <summary>One ggml_cuda device reports its room, as the gate it replaces held for it alone, and one ggml_metal device (its
+    /// working set capped by what macOS can give without compressing); a mesh's devices do not (yet), and no other executor
+    /// does.</summary>
     [Fact]
-    public void OneGgmlCudaDeviceReportsItsRoom()
+    public void OneGgmlCudaOrMetalDeviceReportsItsRoom()
     {
         Assert.True(StandardDecoderModel.DeviceReportsRoom(BackendType.GgmlCuda, singleDevice: true, 0, 0));
+        Assert.True(StandardDecoderModel.DeviceReportsRoom(BackendType.GgmlMetal, singleDevice: true, 0, 0));
         foreach (BackendType backend in new[] { BackendType.GgmlCuda, BackendType.GgmlVulkan, BackendType.GgmlMetal, BackendType.Cuda })
             for (int rank = 0; rank < 2; rank++)
                 Assert.False(StandardDecoderModel.DeviceReportsRoom(backend, singleDevice: false, 0, rank), $"{backend} mesh device {rank}");
-        foreach (BackendType backend in new[] { BackendType.Cpu, BackendType.GgmlCpu, BackendType.Mlx, BackendType.Cuda, BackendType.GgmlVulkan,
-                     BackendType.GgmlMetal })
+        foreach (BackendType backend in new[] { BackendType.Cpu, BackendType.GgmlCpu, BackendType.Mlx, BackendType.Cuda, BackendType.GgmlVulkan })
             Assert.False(StandardDecoderModel.DeviceReportsRoom(backend, singleDevice: true, 0, 0), $"one {backend} device");
     }
 }

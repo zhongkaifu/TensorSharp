@@ -457,17 +457,18 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Whether device (<paramref name="stage"/>, <paramref name="rank"/>) of a step on <paramref name="backend"/> reports the
-        /// room its work is sized to (<see cref="StepDeviceRoom"/>): one ggml_cuda device, where the sizing was measured. A mesh's
-        /// devices answer here as their executors report a reading of their own (<see cref="MeshDeviceMemory"/>, each device's).
+        /// room its work is sized to (<see cref="StepDeviceRoom"/>): one ggml_cuda device, where the sizing was measured, and one
+        /// ggml_metal device, whose room is the unified memory's (<see cref="DeviceRoomReading"/>). A mesh's devices answer here as
+        /// their executors report a reading of their own (<see cref="MeshDeviceMemory"/>, each device's).
         /// </summary>
         internal static bool DeviceReportsRoom(BackendType backend, bool singleDevice, int stage, int rank)
-            => singleDevice && backend == BackendType.GgmlCuda;
+            => singleDevice && backend is BackendType.GgmlCuda or BackendType.GgmlMetal;
 
         /// <summary>The room the step's work is sized to: the one device's (<see cref="DeviceMemoryProbe"/>), or the tightest of the
         /// mesh's devices (<see cref="MeshDeviceMemory"/>: the least free); null where a device cannot say.</summary>
         private (long Free, long Total)? StepDeviceRoom()
         {
-            if (_mesh.IsSingleDevice) return DeviceMemoryProbe();
+            if (_mesh.IsSingleDevice) return DeviceRoomReading();
             (long Free, long Total)? tightest = null;
             for (int stage = 0; stage < _mesh.Stages; stage++)
                 for (int rank = 0; rank < _mesh.TensorParallel; rank++)

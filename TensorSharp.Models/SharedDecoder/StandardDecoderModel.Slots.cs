@@ -572,6 +572,22 @@ namespace TensorSharp.Models
         private static readonly Func<(long Free, long Total)?> GgmlDeviceMemory = static ()
             => GgmlBasicOps.TryGetDeviceMemoryInfo(out long free, out long total) && total > 0 ? (free, total) : null;
 
+        /// <summary>
+        /// The device's room as the slots and the steps size to it: <see cref="DeviceMemoryProbe"/>'s reading, which on one
+        /// ggml_metal device (unified memory) is capped by what macOS can give without compressing (free, purgeable and clean file
+        /// pages: <see cref="GgmlBasicOps.HostAvailableMemoryBytes"/>) - ggml-metal reports its working set less what this process
+        /// allocated, and a Metal allocation past it does not fail, it pages the machine. Magnitude sizes its budget the same way
+        /// (min of the OS grant and what is in use plus reclaimable; magnitudedev/magnitude, Apache-2.0,
+        /// inference/engine/executor/src/planning/resources.rs). Every other device's reading as it is; tests' stand-ins as given.
+        /// </summary>
+        private (long Free, long Total)? DeviceRoomReading()
+        {
+            if (DeviceMemoryProbe() is not { } m) return null;
+            if (_backend != BackendType.GgmlMetal || !ReferenceEquals(DeviceMemoryProbe, GgmlDeviceMemory)) return m;
+            long host = GgmlBasicOps.HostAvailableMemoryBytes();
+            return host > 0 ? (Math.Min(m.Free, host), m.Total) : m;
+        }
+
         /// <summary>The bytes claimed ahead of use on the device the GGML backend reports (<see cref="GpuMemoryBudget.Reserve"/>,
         /// <see cref="GpuMemoryBudget.GgmlDevice"/>: a loaded vision tower's weights before their upload and the compute of the
         /// largest image it accepts), which a new slot leaves free beside the headroom. A test's probe sees only the
@@ -592,18 +608,18 @@ namespace TensorSharp.Models
         /// cache keeps past each stage's minimum (0 when it fits or is not measured).</summary>
         private long DeviceDeficit(long needBytes)
         {
-            if (needBytes <= 0 || DeviceMemoryProbe() is not { } memory) return 0;
+            if (needBytes <= 0 || DeviceRoomReading() is not { } memory) return 0;
             // Beside the slot, a narrowest prompt step's compute: admitted where only the slot fit, a request found no room for its
             // prompt and failed (DeepSeek V4.1 at four requests on an A40).
             needBytes += NarrowestGgmlPromptStepBytes();
             long reserved = GgmlReservedBytes;
             long Short((long Free, long Total) m) => Math.Max(0, needBytes + SlotHeadroom(m.Total) + reserved - m.Free);
             long deficit = Short(memory);
-            if (deficit > 0 && GgmlBasicOps.ReleaseKeptArenas() > 0 && DeviceMemoryProbe() is { } after)
+            if (deficit > 0 && GgmlBasicOps.ReleaseKeptArenas() > 0 && DeviceRoomReading() is { } after)
                 deficit = Short(after);
-            if (deficit > 0 && DropIdleSlotDeviceCopies() > 0 && DeviceMemoryProbe() is { } dropped)
+            if (deficit > 0 && DropIdleSlotDeviceCopies() > 0 && DeviceRoomReading() is { } dropped)
                 deficit = Short(dropped);
-            if (deficit > 0 && ReleaseDrafterGraphs() > 0 && DeviceMemoryProbe() is { } released)
+            if (deficit > 0 && ReleaseDrafterGraphs() > 0 && DeviceRoomReading() is { } released)
                 deficit = Short(released);
             return deficit;
         }
