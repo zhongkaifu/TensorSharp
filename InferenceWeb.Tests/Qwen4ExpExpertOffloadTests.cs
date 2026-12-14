@@ -433,9 +433,9 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// streamed the whole layer (staged from the slots and the file) into the same GEMM. Same kernels on the same rows of
     /// the same expert bytes, the routes summed in route order once: the prompt answers bit for bit as the untiered stream,
     /// with fixed slots only and with a window holding some experts, and the decode steps after it as the stream on the
-    /// same tier (<c>TS_HOST_MOE_PROMPT_COLD=0</c>). The conveyor takes such a span by default (Q2_0 experts, from 128 rows), as
-    /// <c>TS_HOST_MOE_PROMPT_COLD=device</c> asks; <c>TS_HOST_MOE_TIER_MAX_ROWS=64</c> puts the 160-token prompt past the
-    /// window's split for the asked arm too.</summary>
+    /// same tier (<c>TS_HOST_MOE_PROMPT_COLD=0</c>). The conveyor takes such a span by default (Q2_0 experts, from 128 rows;
+    /// <c>TS_HOST_MOE_PROMPT_COLD=device</c> is the same default); <c>TS_HOST_MOE_TIER_MAX_ROWS=64</c> keeps the 160-token prompt
+    /// past the window's split.</summary>
     [GgmlFact(BackendType.GgmlMetal)]
     public void TieredExperts_PromptConveyor_AnswersAsTheStream_Metal()
     {
@@ -484,45 +484,6 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
                 if (!conveyed[i].AsSpan().SequenceEqual(streamed[i])) failures.Add($"{label}: decode step {i} differs from the stream's on the same tier");
         }
         Assert.True(failures.Count == 0, string.Join("; ", failures));
-    }
-
-    /// <summary>The prompt conveyor on formats Strata's grouped GEMM does not take (the fixture's i-quant experts: IQ3_S / IQ4_XS
-    /// gate and up over IQ4_NL / Q8_0 down), where asked for (<c>TS_HOST_MOE_PROMPT_COLD=device</c>; not the default until a
-    /// real model measures it): every pass runs on ggml-metal's MUL_MAT_ID, one route a row, and the routes are summed in
-    /// route order as the streamed layer sums them. The products are ggml's own on the same expert bytes, so the prompt answers
-    /// as the stream on the same tier within the kernels' rounding (each pass's MUL_MAT_ID sees fewer rows than the whole
-    /// layer's), and the decode steps after it too; by default these formats keep the stream.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
-    public void TieredExperts_PromptConveyor_OtherFormats_AnswerAsTheStream_Metal()
-    {
-        float[][] Answer(string? cold, out long spans, out long coldExperts)
-        {
-            using var env = new NativeEnvScope();
-            env.Set("TS_HOST_MOE_PROMPT_COLD", cold);
-            env.Set("TS_HOST_MOE_TIER_MAX_ROWS", "64");
-            long[] before = GgmlBasicOps.MoePromptColdCounters();
-            float[][] rows = Run(BackendType.GgmlMetal, MoeCpuOffloadConfig.SetAllLayers, LongPrompt, model =>
-            {
-                var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
-                int experts = q.ExpertCountForTests;
-                Assert.Equal(8, q.RegisterExpertTiersForTests(experts / 4, experts / 4));
-            });
-            long[] after = GgmlBasicOps.MoePromptColdCounters();
-            spans = after[0] - before[0];
-            coldExperts = after[4] - before[4];
-            return rows;
-        }
-        float[][] conveyed = Answer("device", out long spans, out long coldExperts);
-        float[][] streamed = Answer("0", out long offSpans, out _);
-        float[][] byDefault = Answer(null, out long defaultSpans, out _);
-        _output.WriteLine($"{spans} conveyed spans, {coldExperts} cold experts; off: {offSpans}; by default: {defaultSpans}");
-        Assert.Equal(8, spans);
-        Assert.True(coldExperts > 0, "no cold expert was conveyed");
-        Assert.Equal(0, offSpans);
-        Assert.Equal(0, defaultSpans);
-        for (int i = 0; i < streamed.Length; i++)
-            Assert.True(byDefault[i].AsSpan().SequenceEqual(streamed[i]), $"row {i}: the default changed for these formats");
-        AssertClose("conveyed prompt (MUL_MAT_ID passes) vs the stream", conveyed, streamed, 1e-4);
     }
 
     /// <summary>A tier with window slots on unified memory splits prompt chunks too (up to

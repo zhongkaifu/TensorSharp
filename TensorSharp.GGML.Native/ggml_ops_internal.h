@@ -1256,10 +1256,9 @@ namespace tsg
     // The span width from which an offloaded MoE layer streams its routed experts to the accelerator.
     int moe_stream_rows_threshold();
     // A prompt-width span of a tiered layer on Metal's unified memory, of separate SwiGLU gate and up stacks, that the seam
-    // computes through the prompt conveyor (HostMoeSegment::prompt_tier): by default a span of 128 rows or more whose experts
-    // Strata's grouped GEMM takes (Q2_0, tsm::moe_mm_supported); where TS_HOST_MOE_PROMPT_COLD=device (or a tier's test mode
-    // 3) asks for it, any format (MUL_MAT_ID for the others) past the window's split (host_moe_tier_max_rows). Not with
-    // TS_HOST_MOE_PROMPT_COLD=0. Read per graph build.
+    // computes through the prompt conveyor (HostMoeSegment::prompt_tier): a span of 128 rows or more (past
+    // TS_HOST_MOE_TIER_MAX_ROWS where that is set) whose experts Strata's grouped GEMM takes (Q2_0, tsm::moe_mm_supported).
+    // Not with TS_HOST_MOE_PROMPT_COLD=0 (or a tier's test mode 0). Read per graph build.
     bool host_moe_tier_conveys_prompt(const MoeHotTier& tier, const HostMoeSegment& hm);
     // The seam's half (ggml_ops_moe_hot_tier.cpp): every route of hm's span into hm.moe_out, the held ones from the tier's
     // slots and the cold experts conveyed, queued on the accelerator ahead of the next segment. False, with nothing left

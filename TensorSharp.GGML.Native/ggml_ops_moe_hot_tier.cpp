@@ -831,9 +831,8 @@ namespace tsg
     // ISTA Q2_0), the experts the fixed slots hold copied over from them and the rest read from the file, then the GEMM over
     // all of it. Past the split the arithmetic is the stream's (the same kernels on the same rows of the same expert bytes, the
     // routes summed in route order once), so such a span answers bit for bit as it did; up to it the grouped GEMM's replaces
-    // MUL_MAT_ID's. Formats the grouped GEMM does not take run the same passes on ggml-metal's MUL_MAT_ID
-    // (conveyor_generic_pass) where TS_HOST_MOE_PROMPT_COLD=device asks for it, the old paths otherwise.
-    // TS_HOST_MOE_PROMPT_COLD=0 keeps the old paths for every format.
+    // MUL_MAT_ID's. Formats the grouped GEMM does not take keep the old paths, as TS_HOST_MOE_PROMPT_COLD=0 keeps them for all.
+    // (Their passes on ggml-metal's MUL_MAT_ID were built in 5b92d61f, conveyor_generic_pass, and taken out unmeasured.)
     namespace
     {
         constexpr int kConveyorGroup = 32;   // cold experts a staging half holds (~44 MB of Flash Next's Q2_0)
@@ -847,8 +846,6 @@ namespace tsg
             ggml_backend_buffer_t buf = nullptr;
             std::size_t capacity = 0;
             void* pending[2] = {};   // the last pass that read each half (tsm handles)
-            ggml_backend_buffer_t acc = nullptr;   // the MUL_MAT_ID passes' routes (conveyor_generic_pass)
-            std::size_t acc_capacity = 0;
         };
         ConveyorStaging g_conveyor;
         std::mutex g_conveyor_mutex;
@@ -906,129 +903,12 @@ namespace tsg
             || tier.type[2] != hm.down_type || tier.stride[0] != tier.stride[1]
             || tier.source[0] != hm.gate_data || tier.source[1] != hm.up_data || tier.source[2] != hm.down_data)
             return false;
-        // By default where Strata's grouped GEMM takes the experts (Q2_0, measured on Flash Next) from kConveyorMinRows rows: the
-        // window split below that. Other formats run every pass on ggml-metal's MUL_MAT_ID (conveyor_generic_pass), which no real
-        // model has measured yet: only where asked for (TS_HOST_MOE_PROMPT_COLD=device, or a tier's test mode 3), past the
-        // window's split (host_moe_tier_max_rows). TS_HOST_MOE_TIER_MAX_ROWS moves the split either way (tests).
-        const char* e = std::getenv("TS_HOST_MOE_PROMPT_COLD");
-        const bool asked = tier.prompt_mode == 3 || (e != nullptr && std::strcmp(e, "device") == 0);
-        const bool grouped = tsm::moe_mm_supported(g_backend, hm.gate_type, hm.up_type, hm.down_type, hm.hidden, hm.n_ff,
-                                                   hm.num_experts, hm.n_used);
-        if (!asked && !grouped) return false;
-        const bool split_set = std::getenv("TS_HOST_MOE_TIER_MAX_ROWS") != nullptr;
-        const int widest_split = asked || split_set ? host_moe_tier_max_rows(tier) : kConveyorMinRows - 1;
+        // Where Strata's grouped GEMM takes the experts (Q2_0, measured on Flash Next), from kConveyorMinRows rows (the window split
+        // below that); TS_HOST_MOE_TIER_MAX_ROWS moves the split (tests).
+        if (!tsm::moe_mm_supported(g_backend, hm.gate_type, hm.up_type, hm.down_type, hm.hidden, hm.n_ff, hm.num_experts, hm.n_used))
+            return false;
+        const int widest_split = std::getenv("TS_HOST_MOE_TIER_MAX_ROWS") != nullptr ? host_moe_tier_max_rows(tier) : kConveyorMinRows - 1;
         return hm.seq_len > widest_split;
-    }
-
-    namespace
-    {
-        // A pass's expert stacks as ggml tensors over the buffer they sit in: [ne0, ne1, slots] at base + off[p], expert s at
-        // base + off[p] + s * stride[p].
-        struct ConveyorPassWeights
-        {
-            ggml_backend_buffer_t buffer = nullptr;
-            std::uint8_t* base = nullptr;
-            std::size_t off[3] = {};
-            int slots = 0;
-        };
-
-        // The span on ggml-metal's MUL_MAT_ID, for formats the grouped GEMM does not take: each pass's routes (one route a
-        // row, its input row gathered) through gate and up, the clamps and SwiGLU, down and the route weight, written to the
-        // route's row of `acc` (F32 [hidden, T * n_used]); then every row's routes summed in route order (the streamed
-        // layer's aggregation: route 0 + route 1, then + route 2, ...) into moe_out. Asynchronous: the caller reads the next
-        // group while a pass runs, then synchronizes before the next one (the passes share the MoE-stream allocator).
-        bool conveyor_generic_pass(const HostMoeSegment& hm, ggml_backend_t backend, const ConveyorPassWeights& w,
-                                   const std::vector<std::int32_t>& rows, const std::vector<std::int32_t>& slots,
-                                   const std::vector<float>& wts, const std::vector<std::int32_t>& entries, ggml_tensor* acc)
-        {
-            const int R = static_cast<int>(rows.size());
-            if (R == 0) return true;
-            PooledContextHandle context;
-            if (!context.init(ggml_tensor_overhead() * 48 + ggml_graph_overhead_custom(64, false) + 4096))
-            {
-                set_last_error("MoE prompt conveyor: graph context failed.");
-                return false;
-            }
-            ggml_context* ctx = context.value;
-            const std::int64_t ne[3][2] = { { hm.gate_ne0, hm.gate_ne1 }, { hm.up_ne0, hm.up_ne1 }, { hm.down_ne0, hm.down_ne1 } };
-            const int types[3] = { hm.gate_type, hm.up_type, hm.down_type };
-            ggml_tensor* wt[3];
-            for (int p = 0; p < 3; ++p)
-            {
-                wt[p] = ggml_new_tensor_3d(ctx, static_cast<ggml_type>(types[p]), ne[p][0], ne[p][1], w.slots);
-                if (ggml_backend_tensor_alloc(w.buffer, wt[p], w.base + w.off[p]) != GGML_STATUS_SUCCESS)
-                {
-                    set_last_error("MoE prompt conveyor: could not bind a pass's expert stacks.");
-                    return false;
-                }
-            }
-            ggml_tensor* rows_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, R);
-            ggml_tensor* ids_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, R);
-            ggml_tensor* w_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, R);
-            ggml_tensor* dst_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, R);
-            for (ggml_tensor* t : { rows_t, ids_t, w_t, dst_t }) { ggml_set_input(t); ggml_set_output(t); }
-            ggml_tensor* x = ggml_view_2d(ctx, hm.moe_in, hm.hidden, hm.seq_len, static_cast<std::size_t>(hm.hidden) * sizeof(float), 0);
-            ggml_tensor* cur = ggml_reshape_3d(ctx, ggml_get_rows(ctx, x, rows_t), hm.hidden, 1, R);
-            ggml_tensor* gate = ggml_mul_mat_id(ctx, wt[0], cur, ids_t);
-            ggml_tensor* up = ggml_mul_mat_id(ctx, wt[1], cur, ids_t);
-            if (hm.swiglu_limit > 0.0f)
-            {
-                gate = ggml_clamp(ctx, gate, -INFINITY, hm.swiglu_limit);
-                up = ggml_clamp(ctx, up, -hm.swiglu_limit, hm.swiglu_limit);
-            }
-            ggml_tensor* act = ggml_swiglu_split(ctx, gate, up);
-            ggml_tensor* weighted = ggml_mul(ctx, ggml_mul_mat_id(ctx, wt[2], act, ids_t), w_t);   // [hidden, 1, R]
-            ggml_tensor* written = ggml_set_rows(ctx, acc, ggml_reshape_2d(ctx, weighted, hm.hidden, R), dst_t);
-            ggml_set_output(written);
-            ggml_cgraph* graph = ggml_new_graph_custom(ctx, 64, false);
-            ggml_build_forward_expand(graph, written);
-            if (!alloc_graph_moe_stream_gallocr(graph))
-            {
-                set_last_error("MoE prompt conveyor: could not allocate a pass's graph.");
-                return false;
-            }
-            ggml_backend_tensor_set(rows_t, rows.data(), 0, rows.size() * sizeof(std::int32_t));
-            ggml_backend_tensor_set(ids_t, slots.data(), 0, slots.size() * sizeof(std::int32_t));
-            ggml_backend_tensor_set(w_t, wts.data(), 0, wts.size() * sizeof(float));
-            ggml_backend_tensor_set(dst_t, entries.data(), 0, entries.size() * sizeof(std::int32_t));
-            if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS)
-            {
-                set_last_error("MoE prompt conveyor: a pass's compute failed.");
-                return false;
-            }
-            return true;
-        }
-
-        // Every row's routes of `acc` summed in route order into moe_out.
-        bool conveyor_generic_end(const HostMoeSegment& hm, ggml_backend_t backend, ggml_tensor* acc)
-        {
-            PooledContextHandle context;
-            if (!context.init(ggml_tensor_overhead() * (2 * hm.n_used + 8) + ggml_graph_overhead_custom(4 * hm.n_used + 16, false) + 4096))
-            {
-                set_last_error("MoE prompt conveyor: graph context failed.");
-                return false;
-            }
-            ggml_context* ctx = context.value;
-            const std::size_t row = static_cast<std::size_t>(hm.hidden) * sizeof(float);
-            ggml_tensor* sum = nullptr;
-            for (int k = 0; k < hm.n_used; ++k)
-            {
-                ggml_tensor* v = ggml_view_2d(ctx, acc, hm.hidden, hm.seq_len, row * hm.n_used, row * k);
-                sum = sum == nullptr ? v : ggml_add(ctx, sum, v);
-            }
-            if (hm.n_used == 1) sum = ggml_cont(ctx, sum);
-            ggml_tensor* out = ggml_view_2d(ctx, hm.moe_out, hm.hidden, hm.seq_len, row, 0);
-            ggml_tensor* written = ggml_cpy(ctx, sum, out);
-            ggml_set_output(written);
-            ggml_cgraph* graph = ggml_new_graph_custom(ctx, 4 * hm.n_used + 16, false);
-            ggml_build_forward_expand(graph, written);
-            if (!alloc_graph_moe_stream_gallocr(graph) || tsg::compute_graph(backend, graph) != GGML_STATUS_SUCCESS)
-            {
-                set_last_error("MoE prompt conveyor: the routes' sum failed.");
-                return false;
-            }
-            return true;
-        }
     }
 
     bool host_moe_prompt_conveyor(const HostMoeSegment& hm, ggml_backend_t backend)
@@ -1224,89 +1104,6 @@ namespace tsg
             }
             return true;
         };
-        const bool use_mm = tsm::moe_mm_supported(backend, hm.gate_type, hm.up_type, hm.down_type, hm.hidden, hm.n_ff,
-                                                  hm.num_experts, hm.n_used);
-        if (!use_mm)
-        {
-            // ggml-metal's MUL_MAT_ID (conveyor_generic_pass): each pass's routes one a row; the passes share the MoE-stream
-            // allocator, so each waits for the one before it (the next group's reads overlap it).
-            const std::size_t acc_bytes = static_cast<std::size_t>(hm.hidden) * entries * sizeof(float);
-            if (c.acc == nullptr || c.acc_capacity < acc_bytes)
-            {
-                if (c.acc != nullptr) { sync_backend(backend); ggml_backend_buffer_free(c.acc); }
-                c.acc = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), acc_bytes);
-                c.acc_capacity = c.acc != nullptr ? acc_bytes : 0;
-                if (c.acc == nullptr) { set_last_error("MoE prompt conveyor: the routes' accumulator could not be allocated."); return false; }
-            }
-            ContextHandle actx(ggml_init({ ggml_tensor_overhead() * 2 + 256, nullptr, true }));
-            if (actx.value == nullptr) return false;
-            ggml_tensor* acc = ggml_new_tensor_2d(actx.value, GGML_TYPE_F32, hm.hidden, static_cast<std::int64_t>(entries));
-            if (ggml_backend_tensor_alloc(c.acc, acc, ggml_backend_buffer_get_base(c.acc)) != GGML_STATUS_SUCCESS) return false;
-            static thread_local std::vector<std::int32_t> g_rows, g_slots, g_entries;
-            static thread_local std::vector<float> g_wts;
-            auto routes_of = [&](int pass) {
-                g_rows.clear(); g_slots.clear(); g_entries.clear(); g_wts.clear();
-                for (std::size_t i = 0; i < entries; ++i)
-                {
-                    const int e = ids[i];
-                    if (pass_of[static_cast<std::size_t>(e)] != pass) continue;
-                    g_rows.push_back(static_cast<std::int32_t>(i / static_cast<std::size_t>(n_used)));
-                    g_slots.push_back(local[static_cast<std::size_t>(e)]);
-                    g_entries.push_back(static_cast<std::int32_t>(i));
-                    g_wts.push_back(weights[i]);
-                }
-            };
-            bool ok = true;
-            bool queued = false;
-            auto launch = [&](int pass, const ConveyorPassWeights& w) {
-                routes_of(pass);
-                if (g_rows.empty()) return true;
-                if (queued) sync_backend(backend);
-                queued = conveyor_generic_pass(hm, backend, w, g_rows, g_slots, g_wts, g_entries, acc);
-                return queued;
-            };
-            ConveyorPassWeights held_w;
-            held_w.buffer = tier.buffer;
-            held_w.base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(tier.buffer));
-            for (int p = 0; p < 3; ++p) held_w.off[p] = tier.offset[p];
-            held_w.slots = tier.count;
-            ok = launch(0, held_w);
-            if (ok && ahead && !by_pass[1].empty())
-            {
-                ConveyorPassWeights ahead_w;
-                ahead_w.buffer = f.buf;
-                ahead_w.base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(f.buf));
-                for (int p = 0; p < 3; ++p) ahead_w.off[p] = f.part_off[p];
-                ahead_w.slots = static_cast<int>(f.experts.size());
-                ok = launch(1, ahead_w);
-            }
-            for (int g = 0; ok && g < groups; ++g)
-            {
-                std::uint8_t* base = staging + static_cast<std::size_t>(g % 2) * half;
-                ok = read_group(g, base);   // overlaps the pass before; its half's last reader (g - 2) has completed
-                if (!ok) break;
-                ConveyorPassWeights gw;
-                gw.buffer = c.buf;
-                gw.base = base;
-                for (int p = 0; p < 3; ++p) gw.off[p] = part_off[p];
-                gw.slots = kConveyorGroup;
-                ok = launch(2 + g, gw);
-            }
-            if (queued) sync_backend(backend);
-            if (ok) ok = conveyor_generic_end(hm, backend, acc);
-            if (!ok)
-            {
-                f.ok = f.active = false;
-                return false;
-            }
-            if (f.gate == hm.gate_data) f.ok = f.active = false;
-            moe_routing_count(hm.gate_data, n_exp, ids.data(), entries);
-            tier.hits += static_cast<std::uint64_t>(held_experts);
-            moe_prompt_cold_note(static_cast<long long>(entries - held_routes), static_cast<long long>(cold.size()) + ahead_experts,
-                                 static_cast<long long>(read_bytes + static_cast<std::size_t>(ahead_experts) * (stride[0] + stride[1] + stride[2])));
-            return true;
-        }
-
         static thread_local std::vector<int> first_row;   // per expert: its first row
         first_row.assign(static_cast<std::size_t>(n_exp), 0);
         static thread_local std::vector<int> tile_range;  // per pass: first tile, then the end
@@ -1528,13 +1325,6 @@ namespace tsg
         }
         ConveyorStaging& c = g_conveyor;
         conveyor_settle_halves(c);
-        if (c.acc != nullptr)
-        {
-            if (c.backend != nullptr) sync_backend(c.backend);
-            ggml_backend_buffer_free(c.acc);
-            c.acc = nullptr;
-            c.acc_capacity = 0;
-        }
         if (c.buf == nullptr) return;
         // The span's last passes (the combine reads no staging) are complete once the halves settled.
         ggml_backend_buffer_free(c.buf);
