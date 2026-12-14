@@ -232,6 +232,25 @@ namespace TensorSharp.Models
             return true;
         }
 
+        /// <summary>
+        /// Direct CUDA: an MLA layer's attention asks for exact F32 (<see cref="GraphAttentionPrecision.ExactF32"/>): the CUDA executor
+        /// runs a selection's decode rows and verify windows on the legacy direct engine's arithmetic (GlmCudaEngine.Mla's
+        /// ts_dsv4_attention_f32: every product in F32, one block a head and row over the keys the row keeps, so a verify row is the
+        /// decode row at its position; CudaGraphExecutor.TryLatentAttention), where the one 512-wide K = V head, wider than its flash
+        /// kernels' heads, had sent them to the generic attention's host products. Causal decode rows and verify windows keep the
+        /// decode kernels (each verify row as the decode row at its position) and prompt chunks the tiled products. Every other
+        /// backend: the runtime's attention, unchanged. (ggml_cuda's TensorSharp F32 attention for decode-size rows was measured and
+        /// not taken: its decode kernel and its tiled prompt form round apart, so a request that reached a row through another split
+        /// of its rows - a checkpoint's remainder, a re-forwarded accepted prefix - parted from plain decoding on the synthetic
+        /// fixture, design §7.7.)
+        /// </summary>
+        protected override int EmitAttentionCore(GraphStep step, int layer, int x, int s, int q, int k, int v, int mask, int keys,
+            in AttentionKeys layout, float scale)
+            => _backend == BackendType.Cuda && !IsRecurrentLayer(layer)
+                ? step.FlashAttention(q, k, v, mask, scale, AttentionKvMax(step, layer, s),
+                    promptChunk: step.PromptChunks && step.Counts[s] > SmallChunkRows, exactF32: true)
+                : -1;
+
         /// <summary>Each head's latent context through <c>attn_v_b</c>: [heads · value_length_mla, rows] for <c>attn_output</c>.</summary>
         protected override int EmitAttentionOutput(GraphStep step, int layer, int x, int attn)
         {
