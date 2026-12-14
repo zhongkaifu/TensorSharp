@@ -1,6 +1,6 @@
 # TensorSharp 项目状态
 
-**当前发布：**[v2026.12.07](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07) 提供自带 .NET 10 运行时的 CLI / Server 和桌面包（Mac 包已签名并公证），也提供 NVIDIA DGX Spark 的 GB10 归档。该标签的 ARM64 构建和打包检查已完成；不能据此宣称实机 GB10 推理通过。**当前源码：**此分支用 .NET 11 构建；发布包只包含各自标签中的功能。见[文档索引](README_zh-cn.md)。
+**当前发布：**[v2026.12.09](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.09) 提供自带 .NET 与原生运行库的 CLI / Server 和桌面包（Mac 包已签名并公证），也提供 NVIDIA DGX Spark 的 GB10 归档。该标签的 ARM64 构建和打包检查已完成；不能据此宣称实机 GB10 推理通过。**当前源码：**此分支用 .NET 11 构建；发布包只包含各自标签中的功能。见[文档索引](README_zh-cn.md)。
 
 **Qwen4 支持更新（2026-12-04）：** [Qwen4-35B-A3B](models/qwen4_zh-cn.md) 通过 `qwen4exp` 共享解码运行时执行，包含 Qwen4 分词器/模板处理与合并投影加载。带 SHA-256 校验的 Metal UD-Q4_K_XL 和 CUDA UD-IQ4_XS 预设内嵌 NextN MTP（`--spec`），TensorAgent 提供 48 GB 目录条目。卡片区分已有 M5 Pro / RTX A5000 与 Mac 应用验证记录，以及尚未测量的后端、视频、多 GPU 和声明的 1M 上下文。本次文档更新没有重跑原生或完整模型验证；当前源码支持不代表特定发布资源已包含此功能。
 

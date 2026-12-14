@@ -4,14 +4,14 @@
 
 TensorAgent 在你的电脑上运行 AI 模型。本指南介绍 Mac 和 Windows 应用的下载、安装、首次聊天、附件与可选代码工具。使用桌面安装包无需构建 TensorSharp，也无需安装 .NET SDK。模型权重需要在应用内另外下载。
 
-**[下载已签名和公证的 Mac DMG](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/tensoragent-desktop-2026.12.07-osx-arm64.dmg)** · [SHA-256 校验文件](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/SHA256SUMS-tensoragent-desktop-2026.12.07-osx-arm64.txt)
-**[Windows x64 下载](https://github.com/zhongkaifu/TensorSharp/releases/latest)** · [完整发行文件](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07) · [源码构建与实际验证范围](../TensorAgent/README.md)
+**[下载已签名和公证的 Mac DMG](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.09/tensoragent-desktop-2026.12.09-osx-arm64.dmg)** · [SHA-256 校验文件](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.09/SHA256SUMS-tensoragent-desktop-2026.12.09-osx-arm64.txt)
+**[Windows x64 下载](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.09)** · [完整发行文件](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.09) · [源码构建与实际验证范围](../TensorAgent/README.md)
 
-请选择以 `tensoragent-desktop-` 开头的桌面包，而不是 CLI 或 Server 归档。`v2026.12.07` 的安装包自带 .NET 10 运行时。本指南也覆盖当前源码；部分功能因安装版本而异。
+请选择以 `tensoragent-desktop-` 开头的桌面包，而不是 CLI 或 Server 归档。桌面安装包自带 .NET 运行时与原生推理库。本指南也覆盖当前源码；部分功能因安装版本而异。
 
 ## 1. 选择下载文件
 
-下表中的 `<version>` 是去掉开头 `v` 的发布标签。例如，`v2026.12.07` 对应文件名中的 `2026.12.07`。
+下表中的 `<version>` 是去掉开头 `v` 的发布标签。例如，`v2026.12.09` 对应文件名中的 `2026.12.09`。
 
 | 你的电脑 | 首选文件 | 其他格式 |
 |---|---|---|
@@ -37,7 +37,7 @@ shasum -a 256 "tensoragent-desktop-VERSION-osx-arm64.dmg"
 Get-FileHash ".\tensoragent-desktop-VERSION-win-x64-cpu.msi" -Algorithm SHA256
 ```
 
-此 [v2026.12.07 Mac 发行包](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07)已使用 Developer ID 签名、通过 Apple 公证并附上公证票据。旧版可能不同，请核对相应发行说明及 `BUILD.txt`。Windows 安装程序仍未签名；校验和不能代替可信发布者签名。
+此 [v2026.12.09 Mac 发行包](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.09)已使用 Developer ID 签名、通过 Apple 公证并附上公证票据。旧版可能不同，请核对相应发行说明及 `BUILD.txt`。Windows 安装程序仍未签名；校验和不能代替可信发布者签名。
 
 ## 2. 安装并打开
 
