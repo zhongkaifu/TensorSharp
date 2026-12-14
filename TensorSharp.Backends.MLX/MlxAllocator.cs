@@ -5,7 +5,7 @@ using System.Threading;
 namespace TensorSharp.MLX
 {
     [Serializable]
-    public sealed class MlxAllocator : IAllocator, IDisposable
+    public sealed class MlxAllocator : IAllocator, IDeviceMemoryInfo, IDisposable
     {
         // The resident weights (MlxQuantizedOps' cache) are keyed by device, not by allocator. The backend sessions' allocators
         // (ForSharedDevice: one a model, as the hosts load them) share the device: each model releases its own keys when it
@@ -67,6 +67,12 @@ namespace TensorSharp.MLX
         {
             return MlxBackend.GetMemorySnapshot();
         }
+
+        /// <summary>The device room (<see cref="MlxNative.TryGetDeviceRoom"/>): MLX's memory limit less its live arrays.</summary>
+        public bool TryGetDeviceMemory(out long freeBytes, out long totalBytes) => MlxNative.TryGetDeviceRoom(out freeBytes, out totalBytes);
+
+        /// <summary>MLX's arrays are the host's memory (unified memory).</summary>
+        public bool SharesHostMemory => true;
 
         /// <summary>Shared allocators (<see cref="ForSharedDevice"/>) of <paramref name="deviceId"/> made and not yet disposed
         /// in this process.</summary>

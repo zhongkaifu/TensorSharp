@@ -1285,6 +1285,23 @@ namespace TensorSharp.GGML
         public static void SetDeviceCopyBudget(long bytes) => GgmlNative.SetDeviceCopyBudget(bytes);
         public static bool TryGetDeviceMemoryInfo(out long freeBytes, out long totalBytes)
             => GgmlNative.TryGetDeviceMemoryInfo(out freeBytes, out totalBytes);
+
+        /// <summary>Free/total memory of GGML device <paramref name="rank"/> (a mesh's device: its GgmlAllocator.DeviceId); the
+        /// calling thread's active rank is the same after the call. (Read here by making the rank active for the call; a native
+        /// per-rank reading can take its place behind this signature.)</summary>
+        public static bool TryGetDeviceMemoryInfo(int rank, out long freeBytes, out long totalBytes)
+        {
+            int previous = GetActiveRank();
+            SetActiveRank(rank);
+            try
+            {
+                return TryGetDeviceMemoryInfo(out freeBytes, out totalBytes);
+            }
+            finally
+            {
+                SetActiveRank(previous);
+            }
+        }
         public static bool TryRegisterPinnedHostBuffer(IntPtr ptr, long bytes)
             => GgmlNative.TryRegisterPinnedHostBuffer(ptr, bytes);
         public static void UnregisterPinnedHostBuffer(IntPtr ptr) => GgmlNative.UnregisterPinnedHostBuffer(ptr);

@@ -427,6 +427,65 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         }
     }
 
+    /// <summary>A prompt span of a tiered layer past the window's split keeps its tier through Magnitude's prompt conveyor
+    /// (ggml_ops_moe_hot_tier.cpp host_moe_prompt_conveyor): the routes the slots hold run from the slots, the cold experts
+    /// are read a group at a time into staging slots, and every route runs on Strata's grouped GEMM, where the span had
+    /// streamed the whole layer (staged from the slots and the file) into the same GEMM. Same kernels on the same rows of
+    /// the same expert bytes, the routes summed in route order once: the prompt answers bit for bit as the untiered stream,
+    /// with fixed slots only and with a window holding some experts, and the decode steps after it as the stream on the
+    /// same tier (<c>TS_HOST_MOE_PROMPT_COLD=0</c>). The conveyor takes such a span by default (Q2_0 experts, from 128 rows;
+    /// <c>TS_HOST_MOE_PROMPT_COLD=device</c> is the same default); <c>TS_HOST_MOE_TIER_MAX_ROWS=64</c> keeps the 160-token prompt
+    /// past the window's split.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void TieredExperts_PromptConveyor_AnswersAsTheStream_Metal()
+    {
+        string fixture = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "qwen4exp-q2.gguf"), 16,
+            expertGateUpType: SyntheticGguf.GgmlType.Q2_0, expertDownType: SyntheticGguf.GgmlType.Q2_0);
+        float[][] Answer(string? cold, int fixedDivisor, int windowDivisor, out long spans, out long coldExperts, out long bytes)
+        {
+            using var env = new NativeEnvScope();
+            env.Set("TS_HOST_MOE_PROMPT_COLD", cold);
+            env.Set("TS_HOST_MOE_TIER_MAX_ROWS", "64");
+            Action<ModelBase>? tiers = null;
+            if (fixedDivisor > 0)
+                tiers = model =>
+                {
+                    var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
+                    int experts = q.ExpertCountForTests;
+                    Assert.Equal(8, q.RegisterExpertTiersForTests(experts / fixedDivisor, windowDivisor > 0 ? experts / windowDivisor : 0));
+                };
+            long[] before = GgmlBasicOps.MoePromptColdCounters();
+            float[][] rows = Run(BackendType.GgmlMetal, MoeCpuOffloadConfig.SetAllLayers, LongPrompt, Steps, tiers, null, fixture);
+            long[] after = GgmlBasicOps.MoePromptColdCounters();
+            spans = after[0] - before[0];
+            coldExperts = after[4] - before[4];
+            bytes = after[5] - before[5];
+            return rows;
+        }
+        float[][] stream = Answer(null, 0, 0, out long streamSpans, out _, out _);
+        Assert.Equal(0, streamSpans);
+        var failures = new List<string>();
+        foreach (var (label, fixedDivisor, windowDivisor) in new[] { ("fixed half", 2, 0), ("fixed quarter, window quarter", 4, 4) })
+        {
+            float[][] conveyed = Answer("device", fixedDivisor, windowDivisor, out long spans, out long coldExperts, out long bytes);
+            float[][] streamed = Answer("0", fixedDivisor, windowDivisor, out long offSpans, out _, out _);
+            float[][] byDefault = Answer(null, fixedDivisor, windowDivisor, out long defaultSpans, out _, out _);
+            _output.WriteLine($"{label}: {spans} conveyed spans, {coldExperts} cold experts read ({bytes / 1048576.0:F2} MiB); " +
+                $"off: {offSpans} spans; by default: {defaultSpans}");
+            if (spans != 8) failures.Add($"{label}: {spans} of the 8 layers' prompt spans took the conveyor");
+            if (coldExperts <= 0 || bytes <= 0) failures.Add($"{label}: no cold expert was read ({coldExperts}, {bytes} bytes)");
+            if (offSpans != 0) failures.Add($"{label}: {offSpans} spans conveyed with TS_HOST_MOE_PROMPT_COLD=0");
+            if (defaultSpans != 8) failures.Add($"{label}: {defaultSpans} of the 8 layers' spans conveyed by default");
+            for (int i = 0; i < byDefault.Length; i++)
+                if (!byDefault[i].AsSpan().SequenceEqual(conveyed[i])) failures.Add($"{label}: row {i} by default differs from the conveyor asked for");
+            if (!conveyed[0].AsSpan().SequenceEqual(stream[0])) failures.Add($"{label}: the prompt's logits differ from the untiered stream's");
+            if (!streamed[0].AsSpan().SequenceEqual(stream[0])) failures.Add($"{label}: the tiered stream's prompt differs from the untiered one");
+            for (int i = 1; i < conveyed.Length; i++)
+                if (!conveyed[i].AsSpan().SequenceEqual(streamed[i])) failures.Add($"{label}: decode step {i} differs from the stream's on the same tier");
+        }
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+    }
+
     /// <summary>A tier with window slots on unified memory splits prompt chunks too (up to
     /// <c>kHostMoeHotTierWindowMaxRows</c>): the fixed slots hold most of a prompt's routes and the window reads the
     /// rest, where streaming would first stage the whole layer (~1.3 s a chunk on Flash Next at any width, which made

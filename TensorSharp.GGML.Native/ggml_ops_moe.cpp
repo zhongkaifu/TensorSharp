@@ -3496,6 +3496,14 @@ namespace tsg
         return prompt_cold_routes_impl(hm, x, ids, weights, pad, cold_used, out);
     }
 
+    void moe_prompt_cold_note(long long device_routes, long long device_experts, long long device_bytes)
+    {
+        g_prompt_cold_counters[0].fetch_add(1, std::memory_order_relaxed);
+        g_prompt_cold_counters[2].fetch_add(device_routes, std::memory_order_relaxed);
+        g_prompt_cold_counters[4].fetch_add(device_experts, std::memory_order_relaxed);
+        g_prompt_cold_counters[5].fetch_add(device_bytes, std::memory_order_relaxed);
+    }
+
     void moe_prompt_cold_release_device()
     {
         if (!g_prompt_cold_device_used.exchange(false, std::memory_order_relaxed)) return;
@@ -4289,10 +4297,17 @@ namespace tsg
         auto prefetchable = [&](std::size_t i) {
             return i < segments.size() && !segments[i].io_wait && stream_threshold > 0
                 && segments[i].seq_len >= stream_threshold && segments[i].verify_gpu == nullptr
-                && segments[i].hot_tier == nullptr;   // a tiered layer splits: it stages nothing
+                && segments[i].hot_tier == nullptr    // a tiered layer splits: it stages nothing
+                && segments[i].prompt_tier == nullptr;   // nor does one the conveyor computes (it reads its cold experts)
         };
         const bool prefetch = moe_stage_prefetch_enabled() && !debug_this_call;
-        if (prefetch && prefetchable(next_host(0))) moe_stage_prefetch_start(segments[next_host(0)]);
+        // The next host segment's experts read ahead: a streamed layer staged whole, a conveyed span's likely cold experts.
+        auto stage_next = [&](std::size_t i) {
+            if (!prefetch || i >= segments.size()) return;
+            if (prefetchable(i)) moe_stage_prefetch_start(segments[i]);
+            else if (segments[i].prompt_tier != nullptr && !segments[i].io_wait) moe_prompt_conveyor_prefetch(segments[i], backend);
+        };
+        stage_next(next_host(0));
 
         // An accelerator slice [a, b) of the graph. `wait`: the host reads what it wrote next, so it is complete on return,
         // a queued offload's own work included; otherwise it is submitted without a wait where the backend allows. Under
@@ -4444,10 +4459,18 @@ namespace tsg
             };
             const auto t_host = s_pass_timing ? pass_clock::now() : pass_clock::time_point{};
 #if defined(TSG_GGML_USE_METAL)
+            // A tiered prompt span the conveyor takes: every route computed on the accelerator into moe_out, nothing to
+            // upload. Declined (its plan or staging failed), the layer runs as an untiered one below.
+            if (!debug_this_call && hm.prompt_tier != nullptr && host_moe_prompt_conveyor(hm, backend))
+            {
+                if (s_pass_timing) s_acc_host += ms_since(t_host);
+                stage_next(next_host(seg + 1));
+                continue;
+            }
             if (!debug_this_call && hot.end <= hot.begin && host_moe_prompt_mm(hm, backend))
             {
                 if (s_pass_timing) s_acc_host += ms_since(t_host);
-                if (prefetch && prefetchable(next_host(seg + 1))) moe_stage_prefetch_start(segments[next_host(seg + 1)]);
+                stage_next(next_host(seg + 1));
                 continue;
             }
 #endif
@@ -4461,7 +4484,7 @@ namespace tsg
             if (s_pass_timing) s_acc_host += ms_since(t_host);
             if (hot.launched) begin = hot.end;   // the next slice starts after what already ran
             // This layer's experts are computed: stage the next one's while the accelerator runs on.
-            if (prefetch && prefetchable(next_host(seg + 1))) moe_stage_prefetch_start(segments[next_host(seg + 1)]);
+            stage_next(next_host(seg + 1));
 
             const std::size_t act_count = static_cast<std::size_t>(hm.hidden) * static_cast<std::size_t>(hm.seq_len);
             const std::size_t route_count = static_cast<std::size_t>(hm.n_used) * static_cast<std::size_t>(hm.seq_len);
@@ -4515,8 +4538,13 @@ namespace tsg
             }
         }
 #if defined(TSG_GGML_USE_METAL)
-        // A prompt pass may have run its experts on the tensor-API GEMM: its scratch goes with the pass.
-        if (pass_seq > 8) tsm::moe_mm_release();
+        // A prompt pass may have run its experts on the tensor-API GEMM: its scratch goes with the pass, and the conveyor's
+        // staging with it.
+        if (pass_seq > 8)
+        {
+            moe_prompt_conveyor_release();
+            tsm::moe_mm_release();
+        }
 #endif
         // A prompt pass whose cold routes went to the device: its staging goes with the pass (the next step's graphs, a new
         // request's slot, may need the memory; the next prompt pass allocates it again).
