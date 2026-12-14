@@ -627,6 +627,14 @@ namespace TensorSharp.Runtime.Speculative
         /// drafts the step's windows can verify) and drafts only that many.</summary>
         bool BatchDraftTakesNarrowBlocks => false;
 
+        /// <summary>
+        /// Whether a batched step verifies a block drafter's first proposal when the drafter's gate kept none of the block: the
+        /// draft is paid before the gate, and where a two-row verify costs little more than the one-row step (the GPUs, where a
+        /// decode step reads every weight once whatever its rows) its first proposal is accepted often enough to pay the
+        /// row. Magnitude chooses the verified count from measured costs, its draft already paid (draft_control.rs).
+        /// </summary>
+        bool BatchedSpecVerifiesSunkProposal => false;
+
         /// <summary>With <see cref="BatchDraftTakesNarrowBlocks"/>: the block is as wide as the sequences' draft windows
         /// (their executions' MaxDraftTokens), not their step's caps: a block that attends inside itself both ways
         /// (<see cref="IDraftHead.DraftBlockFitsWindow"/>), which each sequence drafts at that width alone too.</summary>

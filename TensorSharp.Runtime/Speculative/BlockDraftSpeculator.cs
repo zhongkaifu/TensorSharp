@@ -141,17 +141,25 @@ namespace TensorSharp.Runtime.Speculative
         private int[]? _lastBlock;
         private int _lastBlockCount;
 
+        /// <summary>Forgets the last drafted block: a step that drafts nothing (no carry, no room) has no lookahead.</summary>
+        public void ForgetLastBlock()
+        {
+            _lastBlock = null;
+            _lastBlockCount = 0;
+        }
+
         /// <summary>
         /// Appends the last drafted block's proposals past those in <paramref name="drafts"/> (which hold its gated prefix), up
         /// to <paramref name="maxTokens"/> in all: the lookahead a verify window padded to its row class verifies for nothing
-        /// more (Magnitude's lookahead tail, DraftDefinition::extended_max_proposals). Returns how many it appended; none when
-        /// <paramref name="drafts"/> is not the start of that block.
+        /// more (Magnitude's lookahead tail, DraftDefinition::extended_max_proposals), or, from an empty list, the block's first
+        /// proposals the gate cut. Returns how many it appended; none when <paramref name="drafts"/> is not the start of that
+        /// block or no block was drafted since <see cref="ForgetLastBlock"/>.
         /// </summary>
         public int AppendLookahead(List<int> drafts, int maxTokens)
         {
             int[]? block = _lastBlock;
             int had = drafts.Count;
-            if (block == null || had == 0 || had > _lastBlockCount)
+            if (block == null || had > _lastBlockCount)
                 return 0;
             for (int i = 0; i < had; i++)
                 if (drafts[i] != block[i])

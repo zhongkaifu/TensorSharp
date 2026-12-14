@@ -94,6 +94,12 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual bool VerifyRowClasses => _backend == BackendType.GgmlCuda;
 
+        /// <summary>A block drafter's first proposal is verified when its gate kept none (IBatchedSpeculativeTarget
+        /// .BatchedSpecVerifiesSunkProposal) where windows take row classes: on an A40 a Qwen3.5-4B step drafted (5.2 ms) and
+        /// gated to nothing then verified its anchor alone (7.4 ms) for one token, 35% of a forced-drafting reply's steps, where
+        /// the two-row window costs 8.0 ms.</summary>
+        public bool BatchedSpecVerifiesSunkProposal => VerifyRowClasses;
+
         public virtual bool BatchedSpecCostGovernor => false;
 
         public virtual int CanonicalGreedyPrefillChunk => 0;

@@ -4000,6 +4000,12 @@ namespace TensorSharp.Runtime.Scheduling
                     ctxs[i].Exec.ProposeForBatch(anchors[i], positions[i], kMaxes[i], drafts[i]);
                 }
             }
+            // A sequence whose drafter paid for a block its gate kept none of verifies the block's first proposal where a two-row
+            // verify costs about the one-row step it would run anyway (BatchedSpecVerifiesSunkProposal).
+            if (!suffix && batched.BatchedSpecVerifiesSunkProposal)
+                for (int i = 0; i < n; i++)
+                    if (drafts[i].Count == 0 && kMaxes[i] > 0)
+                        ctxs[i].Exec.AppendLookahead(drafts[i], 1);
             int longest = 0;
             for (int i = 0; i < n; i++)
                 longest = Math.Max(longest, drafts[i].Count);
