@@ -2863,17 +2863,27 @@ namespace TensorSharp.Graph
         /// with eps^2 / n gave x / sqrt(|x|^2 + eps^2), the same only where eps is negligible: Inkling 2's clip runs it with
         /// eps = 22.6.
         /// </summary>
+        /// <remarks>Built from the overridable pieces (<see cref="SumRows"/>, <see cref="Sqrt"/>, <see cref="TryBinaryBroadcast"/>),
+        /// which here are the same ops as before (Ops.Sum over the rows, Ops.Pow 0.5, the division by the expanded norms), so an
+        /// executor with kernels for them runs it on the device: the CUDA executor has no pow, and its host-side reductions and
+        /// broadcasts would copy every KDA layer's q and k to the host (GLM-5.3 Flash's L2 norms).</remarks>
         protected virtual Tensor L2Norm(Tensor x, float eps)
         {
             long cols = x.Sizes[^1];
             using Tensor rows = x.View(x.ElementCount() / cols, cols);
             using Tensor squares = Ops.Mul(null, rows, rows);
-            using Tensor norm = Ops.Sum(null, squares, 1);                                                      // [rows, 1]
-            Ops.Pow(norm, norm, 0.5f);
+            using Tensor sums = SumRows(squares);                                                              // [rows, 1]
+            using Tensor norm = Sqrt(sums);
             Ops.Clamp(norm, norm, eps, float.MaxValue);
-            using Tensor spread = norm.Expand(rows.Sizes);
-            using Tensor y = Ops.Div(null, rows, spread);
-            return y.View(x.Sizes);
+            var y = new Tensor(Allocator, DType.Float32, rows.Sizes);
+            if (!TryBinaryBroadcast(GraphOp.Div, y, rows, norm, Ne(rows), Ne(norm)))
+            {
+                y.Dispose();
+                using Tensor spread = norm.Expand(rows.Sizes);
+                y = Ops.Div(null, rows, spread);
+            }
+            using (y)
+                return y.View(x.Sizes);
         }
 
         /// <summary>
