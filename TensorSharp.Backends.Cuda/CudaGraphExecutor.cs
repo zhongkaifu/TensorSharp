@@ -4557,6 +4557,12 @@ namespace TensorSharp.Cuda
                 _latentCells?.Dispose();
                 _latentZeros?.Dispose();
                 _latentCells = _latentZeros = null;
+                foreach ((Tensor cells, Tensor zeros) in _retiredLatentCells)
+                {
+                    cells.Dispose();
+                    zeros.Dispose();
+                }
+                _retiredLatentCells.Clear();
             }
             if (_onLaunching != null) cuda.RecordedStepLaunching -= _onLaunching;
             _onLaunching = null;

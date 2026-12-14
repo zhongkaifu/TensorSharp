@@ -83,6 +83,22 @@ public sealed class CudaLatentAttentionTests
         }
     }
 
+    /// <summary>The kept cells grow for a wider slot without freeing the narrower pair: a recorded decode step of a smaller slot
+    /// holds its pointers and replays after the growth (a freed pair was an illegal address in a real-weight serving run).</summary>
+    [CudaFact]
+    public void GrownLatentCellsKeepTheNarrowerPairAlive()
+    {
+        using var allocator = new CudaAllocator();
+        using var executor = new CudaGraphExecutor(allocator);
+        (Tensor cells, Tensor zeros) = executor.LatentCells(100);
+        (Tensor wide, _) = executor.LatentCells(100_000);
+        Assert.NotSame(cells, wide);
+        Assert.True(wide.Sizes[0] >= 100_000);
+        int[] first = cells.GetElementsAsInt(4096);
+        for (int i = 0; i < first.Length; i++) Assert.Equal(i, first[i]);
+        Assert.All(zeros.GetElementsAsFloat(4096), z => Assert.Equal(0f, z));
+    }
+
     /// <summary>Without the exact-F32 request the executor's other paths serve the same rows.</summary>
     [CudaFact]
     public void OnlyAnExactF32RequestTakesTheLatentKernel()

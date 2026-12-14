@@ -169,8 +169,11 @@ namespace TensorSharp.Cuda
         }
 
         /// <summary>The cells 0 .. n - 1 (Int32) and n zeros (F32) of at least <paramref name="n"/> cells, made outside a recording
-        /// and kept, grown in powers of two (nulls while recording before ones that wide were made).</summary>
-        private (Tensor Cells, Tensor Zeros) LatentCells(int n)
+        /// and kept, grown in powers of two (nulls while recording before ones that wide were made). A grown pair does not free the
+        /// one it replaces: a recorded decode step of a smaller slot holds its pointers and replays after the growth (freed, they
+        /// were an illegal address in a real-weight serving run: a short slot's recording replayed after a 2K prompt's slot grew
+        /// them); the executor frees them all on its disposal.</summary>
+        internal (Tensor Cells, Tensor Zeros) LatentCells(int n)
         {
             lock (_noSinks)
             {
@@ -184,14 +187,14 @@ namespace TensorSharp.Cuda
                 cells.Storage.SetElementsAsInt(0, iota);
                 var zeros = new Tensor(Allocator, DType.Float32, wide);
                 Ops.Fill(zeros, 0f);
-                _latentCells?.Dispose();
-                _latentZeros?.Dispose();
+                if (_latentCells != null) _retiredLatentCells.Add((_latentCells, _latentZeros));
                 (_latentCells, _latentZeros) = (cells, zeros);
                 return (cells, zeros);
             }
         }
 
         private Tensor _latentCells, _latentZeros;
+        private readonly List<(Tensor Cells, Tensor Zeros)> _retiredLatentCells = new();
 
         /// <summary>A selection's mask as F32 rows [nq, nkv] on this device (an F16 mask widened on the device), or null.</summary>
         private Tensor SelectionRows(Tensor m, int nq, int nkv)
