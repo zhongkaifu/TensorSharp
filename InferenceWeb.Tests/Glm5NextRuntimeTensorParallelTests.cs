@@ -151,8 +151,31 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
         {
             double bound = Q8MedianGate(label, caseName, lane, one, result, median, forced, oneDeviceIsTheReference);
             int[] spikes = Enumerable.Range(0, distances.Length).Where(i => distances[i] > 4 * bound).ToArray();
-            Assert.True(spikes.Length <= Math.Max(2, distances.Length / 10) && worst <= 0.6,
-                $"{label}: {spikes.Length} outputs past 4 x {bound:E2}, worst {worst:E3} (allowance Q2: max(2, 10%), none past 0.6)");
+            int allowance = Math.Max(2, distances.Length / 10);
+            if (spikes.Length > allowance)
+            {
+                // A spike is an output where the placed run and one device part; it counts against the placement only where the
+                // placed run is the farther from the exact arithmetic (the managed runtime with F32 products on the same tokens),
+                // past D16's 1.2x: on ggml_cuda one device's own rows part from the exact ones at a speculative case's verify rows
+                // (D37), and the placed run sits closer to them there.
+                Glm5NextGoldens.Result exact = Run(caseName, BackendType.Cpu, 1, forced: forced ? one.Tokens : null,
+                    prepare: m => m.FloatProductsForTests = true);
+                var placementSpikes = new List<int>();
+                foreach (int i in spikes)
+                {
+                    double placedExact = MuseGlimmerGoldens.Distance(exact.Outputs[i], result.Outputs[i]).RelL2;
+                    double oneExact = MuseGlimmerGoldens.Distance(exact.Outputs[i], one.Outputs[i]).RelL2;
+                    bool placements = placedExact > Glm5NextRuntimeGoldensTests.Q8NonInferiority * oneExact;
+                    if (placements) placementSpikes.Add(i);
+                    output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                        $"{label} spike output {i}: {distances[i]:E2} from one device; from the exact arithmetic: placed {placedExact:E2}, " +
+                        $"one device {oneExact:E2} ({(placements ? "the placement's" : "one device's")})"));
+                }
+                output.WriteLine($"{label}: spike rule: D16 per output ({spikes.Length} outputs past 4 x {bound:E2}, {placementSpikes.Count} the placement's)");
+                spikes = placementSpikes.ToArray();
+            }
+            Assert.True(spikes.Length <= allowance && worst <= 0.6,
+                $"{label}: {spikes.Length} outputs past 4 x {bound:E2} the placement's, worst {worst:E3} (allowance Q2: max(2, 10%), none past 0.6)");
         }
         if (one.Tokens != null && caseName.EndsWith("/greedy", StringComparison.Ordinal))
         {
@@ -184,6 +207,9 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
         // LegacyPlacementSpreadOnGgmlCuda (glm-b, 2 x A40, 2026-12-14): --tp 2 against one device on g5n/sparse 7.70e-3, g5n/greedy
         // 7.01e-3, g5n/spec-rollback 6.17e-3 (none bit-equal); --layer-split 2 on g5n/spec-rollback bit for bit; F32 1.0e-4.
         ["ggml_cuda"] = 7.70e-3,
+        // LegacyPlacementSpreadOnGgmlVulkan (glm-b, 2 x A40, 2026-12-14): --tp 2 against one device on g5n/sparse 3.92e-4, g5n/decode
+        // 1.91e-4, g5n/greedy 1.56e-4, g5n/spec-rollback 1.51e-4 (none bit-equal); --layer-split 2 bit for bit; F32 1.1e-4.
+        ["ggml_vulkan"] = 3.92e-4,
     };
 
     /// <summary>
