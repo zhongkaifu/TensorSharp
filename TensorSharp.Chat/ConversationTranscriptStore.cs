@@ -437,6 +437,8 @@ namespace TensorSharp.Server
 
         // ---- emitted-form comparison --------------------------------------------
 
+        private const string ThinkOpenTag = "<think>", ThinkCloseTag = "</think>";
+
         private static bool EmittedMatches(ChatMessage client, TurnRecord record)
         {
             EmittedAssistantTurn emitted = record.Emitted;
@@ -467,6 +469,26 @@ namespace TensorSharp.Server
                     || (emitted.RawText != null
                         && string.Equals(clientContent, emitted.RawText, StringComparison.Ordinal))))
                 return true;
+            // The reasoning sent back inside the reply, in the tags the templates render past reasoning in
+            // ("<think>T</think>C": a client that keeps a streamed reply as one text, as an Ollama chat client that
+            // shows the thinking inline does): this turn when T is its reasoning (trimmed, as above) and C its
+            // content. Without this such a client's next turn proved no lineage and re-prefilled the whole
+            // conversation on every shared-runtime family (GLM-5.3 Flash on the A40: 0 of 2,142 prompt tokens
+            // reused, where its legacy engine, which keeps one native slot per conversation, reused 2,126).
+            if (client.Thinking is null or "" && clientContent.StartsWith(ThinkOpenTag, StringComparison.Ordinal))
+            {
+                int close = clientContent.IndexOf(ThinkCloseTag, ThinkOpenTag.Length, StringComparison.Ordinal);
+                if (close >= 0)
+                {
+                    string taggedThinking = clientContent.Substring(ThinkOpenTag.Length, close - ThinkOpenTag.Length).Trim();
+                    string taggedContent = clientContent.Substring(close + ThinkCloseTag.Length);
+                    bool reasoningMatches = string.Equals(taggedThinking, (emitted.Thinking ?? string.Empty).Trim(), StringComparison.Ordinal)
+                        || (record.Replacement.Count > 1
+                            && string.Equals(taggedThinking, (record.FinalThinking ?? string.Empty).Trim(), StringComparison.Ordinal));
+                    if (reasoningMatches && ContentMatches(taggedContent, emitted.Content ?? string.Empty, emitted, record))
+                        return true;
+                }
+            }
             // What an append-only stream sent (LFM3: a thinking-off reply that reasoned past the
             // closed block, as generated, and a whole reply cut short the same way) when the parse
             // above kept the reasoning apart: a client sends back whichever it got, each form with
