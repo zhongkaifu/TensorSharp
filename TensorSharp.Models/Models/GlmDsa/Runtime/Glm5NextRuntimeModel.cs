@@ -71,6 +71,26 @@ namespace TensorSharp.Models
 
         private readonly float? _routedClampForTests = RoutedExpertClampForTests.Value;
 
+        /// <summary>Tests: whether the KDA states give their host pages back on a reset (null: they do, Qwen35RuntimeModel.DeviceGdnState's
+        /// lazyHostReset), to hold the two to each other.</summary>
+        internal static readonly System.Threading.AsyncLocal<bool?> LazyHostResetForTests = new();
+
+        private readonly bool _lazyHostReset = LazyHostResetForTests.Value ?? true;
+
+        /// <summary>Tests: the active request's KDA states' host tensors (each state's conv window and backing).</summary>
+        internal IEnumerable<Tensor> KdaStateHostTensorsForTests
+        {
+            get
+            {
+                foreach (RecurrentState state in ActiveRecurrentStates())
+                    if (state is Qwen35RuntimeModel.DeviceGdnState gdn)
+                    {
+                        yield return gdn.Conv;
+                        yield return gdn.Backing;
+                    }
+            }
+        }
+
         /// <param name="speculation">The operator's speculative decoding (the host's <c>--spec</c>, <c>--spec-type</c>; the
         /// loader's <c>ModelCreateContext.Speculation</c>): the checkpoint's NextN block loads, as the draft layer, only when it
         /// drafts with a per-token head (<see cref="SpeculationOptions.DraftsWith"/>; decision D25). Null: as
@@ -281,7 +301,7 @@ namespace TensorSharp.Models
             int heads = scope.LocalHeads, inner = heads * p.KdaDim;
             return new Qwen35RuntimeModel.DeviceGdnState(scope.Allocator, ExecutorFor(scope.Allocator), HostPointer,
                 p.ConvKernel - 1, 3 * inner, heads, p.KdaDim, p.KdaDim,
-                replaysVerifyPrefix: !_kdaVerifySnapshots, gateFloatsPerRow: inner, lazyHostReset: true);
+                replaysVerifyPrefix: !_kdaVerifySnapshots, gateFloatsPerRow: inner, lazyHostReset: _lazyHostReset);
         }
 
         private static unsafe IntPtr HostPointer(Tensor tensor) => (IntPtr)GetFloatPtr(tensor);

@@ -90,6 +90,59 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     [InlineData("g5n/sparse", 1)]
     public void AbsorbedWeightsMadeOnTheDeviceAnswerAsHostTensorsOnGgmlVulkan(string caseName, int tp) => Compare(BackendType.GgmlVulkan, caseName, tp);
 
+    /// <summary>
+    /// A reset of the KDA states (a slot taken again: the device copies authoritative, the host bytes never read) gives their host
+    /// pages back on ggml_cuda (Linux) instead of writing zeros into them (DeviceGdnState's lazyHostReset): after a prompt and a
+    /// reset no page of the states' host allocations is resident, where clearing them on the host made every page resident
+    /// (GLM-5.3 Flash: 4 MiB a KDA layer a slot). The next request answers as the first, bit for bit, either way.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AResetGivesTheKdaStatesHostPagesBackOnGgmlCuda(bool lazy)
+    {
+        Assert.True(OperatingSystem.IsLinux(), "the pages are given back on Linux only");
+        string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        Glm5NextRuntimeModel.LazyHostResetForTests.Value = lazy;
+        try
+        {
+            using var model = (Glm5NextRuntimeModel)GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.GgmlCuda);
+            int[] prompt = Glm5NextGoldens.Tokens(48, 0x9E3779B9u);
+            float[] first = (float[])model.Forward(prompt).Clone();
+            model.ResetKVCache();
+            (long resident, long pages) = ResidentPages(model.KdaStateHostTensorsForTests);
+            float[] again = (float[])model.Forward(prompt).Clone();
+            Assert.True(MuseGlimmerGoldens.Sha(first) == MuseGlimmerGoldens.Sha(again), "the request after the reset answers otherwise");
+            output.WriteLine($"lazyHostReset {lazy}: after a reset {resident} of the KDA states' {pages} host pages resident; the next request bit for bit the first");
+            if (lazy) Assert.Equal(0, resident);
+            else Assert.True(resident > 0, "clearing the states on the host made no page resident: the measure sees nothing");
+        }
+        finally
+        {
+            Glm5NextRuntimeModel.LazyHostResetForTests.Value = null;
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    private static extern int mincore(IntPtr addr, UIntPtr length, byte[] vec);
+
+    private static (long Resident, long Pages) ResidentPages(System.Collections.Generic.IEnumerable<Tensor> tensors)
+    {
+        const long page = 4096;
+        long resident = 0, pages = 0;
+        foreach (Tensor t in tensors)
+        {
+            long start = (long)TensorComputePrimitives.GetStoragePointer(t), bytes = t.Storage.ByteLength;
+            long first = start & ~(page - 1), end = (start + bytes + page - 1) & ~(page - 1);
+            var vec = new byte[(end - first) / page];
+            Assert.True(mincore((IntPtr)first, (UIntPtr)(ulong)(end - first), vec) == 0, "mincore failed");
+            pages += vec.Length;
+            foreach (byte b in vec) resident += b & 1;
+        }
+        return (resident, pages);
+    }
+
     /// <summary>The managed executor keeps its F32 host tensors (its device is host memory).</summary>
     [Fact]
     public void TheManagedBackendKeepsTheAbsorbedWeightsAsHostTensors()
