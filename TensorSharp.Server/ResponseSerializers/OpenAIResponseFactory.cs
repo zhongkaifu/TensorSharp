@@ -12,6 +12,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace TensorSharp.Server.ResponseSerializers;
 
@@ -131,6 +132,47 @@ internal static class OpenAIResponseFactory
         },
             usage = BuildUsage(promptTokens, evalTokens, kvCacheReusedTokens),
         };
+
+    /// <summary>
+    /// <paramref name="payload"/> (a stream's final chunk) with the generation's <c>timings</c>, the object llama.cpp's
+    /// server and Magnitude attach for a request that sets <c>timings_per_token</c>; <paramref name="payload"/> itself
+    /// when <paramref name="timings"/> is null (not asked for, or none measured).
+    /// </summary>
+    public static object WithTimings(object payload, GenerationTimings? timings)
+    {
+        if (timings == null)
+            return payload;
+        JsonObject chunk = payload as JsonObject ?? JsonSerializer.SerializeToNode(payload)!.AsObject();
+        chunk["timings"] = Timings(timings);
+        return chunk;
+    }
+
+    /// <summary>The <c>timings</c> object: llama.cpp's field names, rates as Magnitude computes them (the decode rate over
+    /// the tokens after the first). <c>draft_n</c> and <c>draft_n_accepted</c> only when the request drafted.</summary>
+    internal static JsonObject Timings(GenerationTimings t)
+    {
+        (double promptPerTokenMs, double promptPerSecond) = t.PromptRate;
+        (double predictedPerTokenMs, double predictedPerSecond) = t.PredictedRate;
+        var timings = new JsonObject
+        {
+            ["cache_n"] = t.CachedPromptTokens,
+            ["prompt_n"] = t.PromptTokens,
+            ["prompt_ms"] = t.PromptMs,
+            ["prompt_per_token_ms"] = promptPerTokenMs,
+            ["prompt_per_second"] = promptPerSecond,
+            ["predicted_n"] = t.PredictedTokens,
+            ["predicted_ms"] = t.PredictedMs,
+            ["predicted_per_token_ms"] = predictedPerTokenMs,
+            ["predicted_per_second"] = predictedPerSecond,
+            ["time_to_first_token_ms"] = t.TimeToFirstTokenMs,
+        };
+        if (t.DraftTokens is long drafted)
+        {
+            timings["draft_n"] = drafted;
+            timings["draft_n_accepted"] = t.AcceptedDraftTokens ?? 0;
+        }
+        return timings;
+    }
 
     public static object ErrorContentChunk(string requestId, string model, string errorMessage) => new
     {

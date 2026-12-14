@@ -44,6 +44,9 @@ namespace TensorSharp.Runtime.Scheduling
         private int _publishedTokens;
         private long _prefillElapsedTicks;
         private long _decodeElapsedTicks;
+        // When the engine streamed the first and the latest token (engine thread only).
+        private DateTime? _firstTokenStreamedAt;
+        private DateTime? _lastTokenStreamedAt;
 
         public string RequestId => Sequence.RequestId;
         public SequenceState Sequence { get; }
@@ -113,6 +116,9 @@ namespace TensorSharp.Runtime.Scheduling
 
         internal void PublishToken(int tokenId)
         {
+            DateTime now = DateTime.UtcNow;
+            _firstTokenStreamedAt ??= now;
+            _lastTokenStreamedAt = now;
             // Channel is unbounded; should never fail in practice.
             _tokens.Writer.TryWrite(tokenId);
             Interlocked.Increment(ref _publishedTokens);
@@ -144,6 +150,8 @@ namespace TensorSharp.Runtime.Scheduling
                 FirstTokenAt = Sequence.FirstTokenAt,
                 SubmittedAt = Sequence.SubmittedAt,
                 FinishedAt = DateTime.UtcNow,
+                FirstTokenStreamedAt = _firstTokenStreamedAt,
+                LastTokenStreamedAt = _lastTokenStreamedAt,
                 PrefillElapsedTicks = _prefillElapsedTicks + Sequence.ReplayPrefillElapsedTicks,
                 DecodeElapsedTicks = _decodeElapsedTicks + Sequence.ReplayDecodeElapsedTicks,
             };
@@ -173,6 +181,8 @@ namespace TensorSharp.Runtime.Scheduling
                 FirstTokenAt = Sequence.FirstTokenAt,
                 SubmittedAt = Sequence.SubmittedAt,
                 FinishedAt = DateTime.UtcNow,
+                FirstTokenStreamedAt = _firstTokenStreamedAt,
+                LastTokenStreamedAt = _lastTokenStreamedAt,
                 PrefillElapsedTicks = _prefillElapsedTicks + Sequence.ReplayPrefillElapsedTicks,
                 DecodeElapsedTicks = _decodeElapsedTicks + Sequence.ReplayDecodeElapsedTicks,
             };
@@ -195,6 +205,15 @@ namespace TensorSharp.Runtime.Scheduling
         /// its client reads, so time measured from there includes a slow client. Null on a
         /// completion built outside the engine.</summary>
         public DateTime? FinishedAt { get; init; }
+
+        /// <summary>UTC time the engine streamed the request's first token to <see cref="InferenceRequestHandle.Tokens"/>;
+        /// null when it streamed none (an end of sequence first, or a completion built outside the engine).</summary>
+        public DateTime? FirstTokenStreamedAt { get; init; }
+
+        /// <summary>UTC time the engine streamed the request's last token. With <see cref="FirstTokenStreamedAt"/> it is the
+        /// request's decode window as the engine served it (what llama.cpp's and Magnitude's servers report as
+        /// <c>predicted_ms</c>: from the first output token to the last).</summary>
+        public DateTime? LastTokenStreamedAt { get; init; }
 
         /// <summary>Prompt forward time in <see cref="System.Diagnostics.Stopwatch"/>
         /// ticks, including prompt replay after a cache restoration shortfall.

@@ -706,7 +706,9 @@ def main():
                "model-load cost.\n"
                "- Metrics come from the **streamed** response: `ttft` is time-to-first-token "
                "(prefill latency proxy), `prefill_tps = prompt_tokens / ttft`, and "
-               "`decode_tps = (completion_tokens - 1) / (t_last - t_first)`.\n"
+               "`decode_tps` is the engine's own decode timer when its stream reports one "
+               "(`timings.predicted_per_second`), else `(completion_tokens - 1) / (t_last - t_first)`; "
+               "both are recorded per cell as `server_decode_tps` and `stream_decode_tps`.\n"
                "- DiffusionGemma denoises whole blocks (no token stream), so it is run "
                "non-streaming and its `decode_tps` is wall-clock tokens/second.\n"
                "- Greedy sampling (`temperature=0`); one warmup request per server is discarded.\n"
@@ -817,7 +819,8 @@ def main():
     fields = ["engine", "backend", "model", "scenario", "mtp", "tp",
               "cpu_moe_layers", "cpu_moe_threads", "concurrency",
               "status", "detail", "prompt_tokens", "completion_tokens", "ttft_ms",
-              "prefill_tps", "decode_tps", "aggregate_decode_tps", "requests_ok",
+              "prefill_tps", "decode_tps", "stream_decode_tps", "server_decode_tps",
+              "aggregate_decode_tps", "requests_ok",
               "turns", "turns_expected", "total_wall_ms", "finish_reason", "tool_call_ok"]
     with open(CSV_PATH, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")

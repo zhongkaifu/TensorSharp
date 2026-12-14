@@ -8,7 +8,12 @@ response so they are independent of any engine-specific internal timer:
 
   * ttft_ms      - time to first streamed token (prefill latency proxy)
   * prefill_tps  - prompt_tokens / ttft
-  * decode_tps   - (completion_tokens - 1) / (t_last_token - t_first_token)
+  * decode_tps   - the engine's own decode rate when its stream reports one
+                   (`timings.predicted_per_second`), else stream_decode_tps
+  * stream_decode_tps - (completion_tokens - 1) / (t_last_token - t_first_token),
+                   the client's window over the streamed tokens
+  * server_decode_tps - `timings.predicted_per_second` from the final stream
+                   chunk, 0 when the engine sends no `timings`
   * prompt_tokens / completion_tokens come from the final `usage` block
 
 DiffusionGemma denoises a whole block at once (no per-token stream), so it is
@@ -51,6 +56,11 @@ class BenchResult:
     ttft_ms: float = 0.0
     prefill_tps: float = 0.0
     decode_tps: float = 0.0
+    # Both decode yardsticks behind decode_tps, for every engine: the client's stream
+    # window and the engine's own timer (0 when it reports none). decode_tps prefers
+    # the second, so two engines are compared on one yardstick only when both report it.
+    stream_decode_tps: float = 0.0
+    server_decode_tps: float = 0.0
     total_wall_ms: float = 0.0
     finish_reason: str = ""
     tool_call_ok: Optional[bool] = None     # function_call scenario correctness
@@ -136,15 +146,17 @@ def run_openai_chat(base_url: str, model_name: str, messages: list, *,
         body["response_format"] = response_format
     if stream:
         body["stream_options"] = {"include_usage": True}
-        # Ask the server to attach its own generation timer to the stream
-        # (llama.cpp + TensorSharp both honor this). The client-side window
-        # `t_last - t_first` over a handful of tokens is NOT a reliable decode
-        # rate: some servers batch several tokens into one SSE frame and flush
-        # them in a burst, compressing the measured window and inflating the
-        # client rate (e.g. ~64 t/s reported for a true ~40 t/s at max_tokens=8).
-        # The server timer measures actual compute and is burst-immune, so we
-        # prefer it for decode_tps when present (see `_run_streaming`). Unknown
-        # to an engine that ignores it; harmless.
+        # Ask the server to attach its own generation timer to the stream's final
+        # chunk (`timings`: llama.cpp, Magnitude, and TensorSharp since 2026-12-14
+        # honor it). The client-side window `t_last - t_first` over a handful of
+        # tokens is NOT a reliable decode rate: some servers batch several tokens
+        # into one SSE frame and flush them in a burst, compressing the measured
+        # window and inflating the client rate (e.g. ~64 t/s reported for a true
+        # ~40 t/s at max_tokens=8). The server timer is burst-immune, so decode_tps
+        # prefers it when present; both are recorded (stream_decode_tps,
+        # server_decode_tps; see `_run_streaming`), so a comparison can be made on
+        # the same yardstick for every engine. Unknown to an engine that ignores
+        # it; harmless.
         body["timings_per_token"] = True
 
     if not stream:
@@ -174,6 +186,8 @@ def _run_blocking(url: str, body: dict, timeout_s: float) -> dict:
         "ttft_ms": 0.0,
         "prefill_tps": 0.0,
         "decode_tps": (completion / wall) if wall > 0 and completion else 0.0,
+        "stream_decode_tps": 0.0,
+        "server_decode_tps": 0.0,
         "total_wall_ms": wall * 1000.0,
         "finish_reason": choice.get("finish_reason", "") or "",
         "tool_calls": [_tc_name(t) for t in tool_calls],
@@ -293,7 +307,7 @@ def _run_streaming(url: str, body: dict, timeout_s: float,
     prompt = int(usage.get("prompt_tokens", 0) or 0)
     ttft_ms = ((t_first - t_start) * 1000.0) if t_first else 0.0
     decode_window = (t_last - t_first) if (t_first and t_last and t_last > t_first) else 0.0
-    decode_tps = ((completion - 1) / decode_window) if (decode_window > 0 and completion > 1) else 0.0
+    stream_decode_tps = ((completion - 1) / decode_window) if (decode_window > 0 and completion > 1) else 0.0
     prefill_tps = (prompt / (ttft_ms / 1000.0)) if (ttft_ms > 0 and prompt) else 0.0
 
     # Prefer the engine's own decode timer (burst-immune) over the streamed-chunk
@@ -302,9 +316,11 @@ def _run_streaming(url: str, body: dict, timeout_s: float,
     # wire. This removes the client-side measurement artifact that otherwise makes
     # a burst-flushing server look ~1.5-2x faster than its true compute at small
     # max_tokens. Falls back to the streamed estimate when no timer is reported.
+    # Both are kept: an engine without `timings` is otherwise timed on another
+    # yardstick than one with them.
     pps = srv_timings.get("predicted_per_second") if srv_timings else None
-    if pps and pps > 0:
-        decode_tps = float(pps)
+    server_decode_tps = float(pps) if pps and pps > 0 else 0.0
+    decode_tps = server_decode_tps if server_decode_tps > 0 else stream_decode_tps
     tool_calls = [tool_fragments[i] for i in sorted(tool_fragments)]
     assistant_message = {"role": "assistant", "content": "".join(text_parts) or None}
     if reasoning_parts:
@@ -317,6 +333,8 @@ def _run_streaming(url: str, body: dict, timeout_s: float,
         "ttft_ms": ttft_ms,
         "prefill_tps": prefill_tps,
         "decode_tps": decode_tps,
+        "stream_decode_tps": stream_decode_tps,
+        "server_decode_tps": server_decode_tps,
         "total_wall_ms": (t_end - t_start) * 1000.0,
         "finish_reason": finish_reason,
         "tool_calls": [_tc_name(tc) for tc in tool_calls],
@@ -324,7 +342,7 @@ def _run_streaming(url: str, body: dict, timeout_s: float,
         "assistant_message": assistant_message,
         "usage_present": "prompt_tokens" in usage and "completion_tokens" in usage,
         "raw_usage": usage,
-        "decode_timing_source": "server" if pps and pps > 0 else "stream_window",
+        "decode_timing_source": "server" if server_decode_tps > 0 else "stream_window",
         "server_timings": srv_timings,
         "reasoning_text": "".join(reasoning_parts),
         "output_text": "".join(text_parts) or "".join(reasoning_parts),
@@ -412,6 +430,8 @@ def _aggregate_parallel(ok: list) -> dict:
         "ttft_ms": _mean("ttft_ms"),
         "prefill_tps": _mean("prefill_tps"),
         "decode_tps": _mean("decode_tps"),
+        "stream_decode_tps": _mean("stream_decode_tps"),
+        "server_decode_tps": _mean("server_decode_tps"),
         "aggregate_decode_tps": aggregate_decode_tps,
         "total_wall_ms": total_wall_ms,
         "finish_reason": rep.get("finish_reason", "") or "",

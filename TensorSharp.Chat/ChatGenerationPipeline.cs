@@ -138,6 +138,11 @@ namespace TensorSharp.Server
         /// </summary>
         public IReadOnlyList<int> RawOutputTokens { get; init; }
 
+        /// <summary>The generation's timings as the engine served it (llama.cpp's and Magnitude's <c>timings</c>).
+        /// Terminal update of one engine generation only; null elsewhere (a loop of several generations, a cancelled
+        /// one).</summary>
+        public GenerationTimings Timings { get; init; }
+
         /// <summary>How many of the generated tokens were reasoning (<see cref="ReasoningTokenCount"/>), for OpenAI's
         /// <c>reasoning_tokens</c>. Terminal update only; a loop of several generations reports the sum.</summary>
         public int ReasoningTokens { get; init; }
@@ -508,6 +513,8 @@ namespace TensorSharp.Server
             // timing channel reads would charge all prefill to decode and include
             // client backpressure in the reported token generation speed.
             var totalSw = Stopwatch.StartNew();
+            // The time to first token (GenerationTimings) is counted from here, on the clock the engine stamps tokens with.
+            DateTime requestStartUtc = DateTime.UtcNow;
             var engine = _engineHost.TryGetEngine();
             if (engine == null)
             {
@@ -1256,6 +1263,8 @@ namespace TensorSharp.Server
                 // Carried so the skills loop can splice this round back verbatim on its
                 // next render instead of re-tokenizing it. See RawOutputTokens.
                 RawOutputTokens = speechDriver != null ? null : generatedTokens,
+                Timings = wasCancelled ? null
+                    : GenerationTimings.Of(completion, seq, requestStartUtc, promptTokenCount, kvCacheReusedTokens, generatedTokens.Count),
                 ReasoningTokens = reasoningTokens,
                 // Which of the caller's stop strings ended the turn (a family's own turn end at its
                 // first tool call reports stop_sequence too, and names none).
