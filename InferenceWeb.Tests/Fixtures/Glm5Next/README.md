@@ -85,6 +85,10 @@ being hard past 0.05 nat.
   think:false, up to 256 tokens: 1,237 positions); the second arithmetic is the legacy direct-CUDA engine teacher-forced on them
   (S3, 2026-12-14). 1 stream identical, first partings 3 near-tie and 4 hard (the widest 1.03919 nat), 9 near-tie and 21 hard
   partings of 1,237 positions. Recorded on the campaign's 4x A40 (driver 595.112.07, CUDA 13.2), UD-Q3_K_XL (unsloth a38483c8),
-  legacy = main 94e7ffdc, ggml bb877c0c unchanged, `MAX_CONTEXT=20480`.
-* **`cuda`**: not frozen yet (the legacy ggml_cuda executor on the direct-CUDA engine's streams; see the design's §7.7). Until it
-  is, the direct-CUDA lane's real-weight streams are held to 0.05 nat (`Glm5NextSecondArithmetic.For` returns null).
+  legacy = main 94e7ffdc, ggml bb877c0c unchanged, `MAX_CONTEXT=20480`. S6 re-forced both on glm-b, the campaign's second 4x A40
+  (ECC off): every count and parting the same.
+* **`cuda`** (layer split 4): the reference is the legacy direct-CUDA engine's 8 greedy streams (S0-VM, the same prompts: 1,285
+  positions), re-forced by that engine on glm-b; the second arithmetic is the legacy native ggml_cuda executor teacher-forced on
+  them (S6, 2026-12-14, glm-b). 1 stream identical, first partings 0 near-tie and 7 hard (the widest 0.80974 nat), 2 near-tie and
+  33 hard partings of 1,285 positions. Recorded on glm-b (driver 595.112.07, CUDA 13.2, ECC off), the same weights, legacy and
+  ggml.
