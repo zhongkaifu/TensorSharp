@@ -91,6 +91,26 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     public void AbsorbedWeightsMadeOnTheDeviceAnswerAsHostTensorsOnGgmlVulkan(string caseName, int tp) => Compare(BackendType.GgmlVulkan, caseName, tp);
 
     /// <summary>
+    /// With speculation on (D25: the NextN block loads as the draft layer) its routed experts go to their device from the model
+    /// file at load, with the trunk's (the shared loader). Left to the first draft step's binding they were read through the
+    /// mapping instead (GLM-5.3 Flash UD-Q3_K_XL, ggml_cuda --layer-split 4 --spec: 3.8 GiB of model pages in the process for
+    /// its life, and the first request's page faults).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void TheDraftLayersExpertsAreResidentAtLoadOnGgmlCuda()
+    {
+        string path = Glm5NextRuntimeSpeculationTests.WriteFixture("g5n-mtp", _dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        using var model = new Glm5NextRuntimeModel(path, BackendType.GgmlCuda, speculation: Glm5NextRuntimeSpeculationTests.Drafting);
+        int draft = model.Config.NumLayers;
+        (IntPtr Data, long Bytes)[] stacks = model.LayerExpertStacksForTests(draft);
+        Assert.True(stacks.Length > 0, "the fixture's NextN block has no routed experts");
+        foreach (var (data, bytes) in stacks)
+            Assert.True(GgmlBasicOps.HasResidentDeviceCopy(data, bytes), $"a draft-layer expert stack ({bytes} bytes) is not resident after the load");
+        output.WriteLine($"draft layer {draft}: {stacks.Length} expert stacks resident at load");
+    }
+
+    /// <summary>
     /// A reset of the KDA states (a slot taken again: the device copies authoritative, the host bytes never read) gives their host
     /// pages back on ggml_cuda (Linux) instead of writing zeros into them (DeviceGdnState's lazyHostReset): after a prompt and a
     /// reset no page of the states' host allocations holds memory of the process (pagemap: present and exclusively mapped; a page
