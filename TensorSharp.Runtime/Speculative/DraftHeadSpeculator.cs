@@ -128,6 +128,17 @@ namespace TensorSharp.Runtime.Speculative
 
         public int Propose(in DraftContext ctx, List<int> draftOut)
         {
+            try { return ProposeDrafts(ctx, draftOut); }
+            catch (DraftHeadUnavailableException)
+            {
+                // The head gave the step up (no device memory) and restarts past its rows: what it drafted stands.
+                _hasPend = false;
+                return draftOut.Count;
+            }
+        }
+
+        private int ProposeDrafts(in DraftContext ctx, List<int> draftOut)
+        {
             float[] hIn = ctx.CarryHidden ?? throw new ArgumentException("A learned draft head requires carry hidden state.", nameof(ctx));
             if (_head.SupportsDraftChain && ctx.AdjustLogits == null && ctx.MaxTokens >= 1)
                 return ProposeChain(ctx, hIn, draftOut);

@@ -3791,6 +3791,36 @@ TSG_EXPORT int TSGgml_RecreateBackend()
 // resident through the final VAE decode, competing with its im2col scratch for the
 // (19 GB) Metal working set. The pipeline calls this after the denoise loop, before
 // Vae.Decode, to hand that scratch back; the next graph re-creates the gallocr on demand.
+// The device bytes the shared compute arenas of the active rank hold now, for a caller that accounts device memory: [0] the
+// one-shot graphs' reused allocator (a prompt step's arena), [1] the per-op reuse buffer, [2] the MoE-offload streaming
+// graphs' allocator, [3] the kept arenas of the graph slots (all ranks). Returns how many entries it wrote.
+TSG_EXPORT int TSGgml_SharedArenaBytes(long long* out, int capacity)
+{
+    if (out == nullptr || capacity <= 0) return 0;
+    long long values[4] = {};
+    {
+        auto& slot = g_reuse_gallocr_slots[::tsg::g_active_rank];
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        if (slot.gallocr != nullptr && slot.backend == g_backend)
+            values[0] = static_cast<long long>(ggml_gallocr_get_buffer_size(slot.gallocr, 0));
+    }
+    {
+        auto& slot = g_reuse_compute_slots[::tsg::g_active_rank];
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        values[1] = slot.buf != nullptr ? static_cast<long long>(slot.size) : 0;
+    }
+    {
+        auto& slot = g_moe_stream_gallocr_slots[::tsg::g_active_rank];
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        if (slot.gallocr != nullptr && slot.backend == g_backend)
+            values[2] = static_cast<long long>(ggml_gallocr_get_buffer_size(slot.gallocr, 0));
+    }
+    values[3] = tsg::kept_arena_bytes();
+    const int n = capacity < 4 ? capacity : 4;
+    for (int i = 0; i < n; ++i) out[i] = values[i];
+    return n;
+}
+
 TSG_EXPORT void TSGgml_ReleaseReuseComputeBuffers()
 {
     // Drain first. Under async compute the last graph's command buffer is still

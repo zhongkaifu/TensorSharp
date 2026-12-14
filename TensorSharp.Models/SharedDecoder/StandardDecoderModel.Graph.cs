@@ -431,6 +431,13 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>One ggml_cuda device whose memory admits the slots: its prompt steps are sized to the room it has
+        /// (StandardDecoderModel.Slots.cs, PromptRowsWithinRoom). Its replayable graphs are not bounded by it: each keeps a
+        /// few MB of arena (Qwen3.8 Flash Next's 20 decode, verify and draft graphs held 42 MB), and evicting them past eight
+        /// whenever the device sat under a slot's room rebuilt one every step (an MTP request decoded at 17 tok/s against 87).</summary>
+        private bool BoundsReplayGraphsByDeviceRoom => _backend == BackendType.GgmlCuda && _mesh.IsSingleDevice
+            && LayerSplitGroup == null && AdmitsSlotsByDeviceMemory;
+
         /// <summary>Whether the graph cache keeps a block drafter's graphs: a drafter is attached, or on a node of a multi-node
         /// pipeline the nodes agreed on one the driver drafts with (the node's stages step through the same verify windows, and
         /// a slot's admission releases them alike).</summary>
@@ -1606,6 +1613,7 @@ namespace TensorSharp.Models
         /// </summary>
         private void ReportRequestGraphs(string requestId)
         {
+            LogGgmlDeviceHoldings($"{requestId} ended");
             int builds = GraphBuilds - _reportedGraphBuilds, clears = GraphCacheClears - _reportedGraphClears;
             _reportedGraphBuilds = GraphBuilds;
             _reportedGraphClears = GraphCacheClears;

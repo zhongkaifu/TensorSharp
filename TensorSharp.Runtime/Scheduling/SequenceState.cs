@@ -283,6 +283,11 @@ namespace TensorSharp.Runtime.Scheduling
         /// sequence's "current" position. Used by the next step's sampler.</summary>
         public float[]? LastLogits { get; internal set; }
 
+        /// <summary>The last output token was drawn and committed for a decode step that then found no device memory and ran
+        /// nothing (<see cref="DeviceMemoryExhaustedException"/>): the next decode step forwards it as it is, without drawing
+        /// another (its grammar already took it, and it was never streamed).</summary>
+        internal bool OutputTokenAwaitsForward { get; set; }
+
         /// <summary>Next output token sampled ON-DEVICE by the batched greedy
         /// fast path (argmax of the step's logits, which are never downloaded).
         /// Valid only while <see cref="PendingDevicePosition"/> equals
@@ -480,6 +485,7 @@ namespace TensorSharp.Runtime.Scheduling
             NumComputedTokens = 0;
             LastLogits = null;
             PendingDeviceToken = null;
+            OutputTokenAwaitsForward = false;
             // A preempted sequence re-prefills on re-admission; any prior live-cache
             // continuation claim is stale (its blocks were freed and the model's live
             // cache has since moved on), so drop it and let admission re-decide.

@@ -5608,6 +5608,7 @@ namespace
             set_last_error("graph builder: failed to allocate the graph's compute memory.");
             return false;
         }
+        if (vram_log_enabled()) vram_log("graph-arena(replayable)", static_cast<std::int64_t>(ggml_gallocr_get_buffer_size(g->galloc, 0)));
         refuse_self_reading_fusions();
         // A graph that replays keeps every node and binding for its lifetime: a stable non-zero id
         // lets ggml-cuda reuse its captured CUDA graph without re-comparing every node per run (it

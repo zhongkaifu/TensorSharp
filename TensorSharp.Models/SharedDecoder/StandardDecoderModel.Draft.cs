@@ -61,7 +61,38 @@ namespace TensorSharp.Models
         /// <summary>The replay shapes of the draft layer's steps start with this.</summary>
         private const string DraftShapePrefix = "draft-";
 
-        private enum DraftLayerRun { Declined, Completed, Resident }
+        private enum DraftLayerRun { Declined, Completed, Resident, NoRoom }
+
+        /// <summary>Tests: a draft-layer step fails as its graph's compute allocation would (nothing ran) when this answers true.</summary>
+        internal Func<bool> DraftAllocationFailureForTests { get; set; }
+
+        /// <summary>Draft-layer steps given up for device memory (<see cref="RunDraftLayerWithRoom"/>; tests).</summary>
+        internal int DraftStepsLostToMemory { get; private set; }
+
+        /// <summary>
+        /// <see cref="RunDraftLayer"/> where its graph finds no device memory for its compute (nothing ran): the cached graphs
+        /// and kept arenas are freed and it runs once more; still short, the step is given up (<see cref="DraftLayerRun.NoRoom"/>)
+        /// and the layer restarts past its rows, as after a gap (its later steps attend only to rows written after them). A draft
+        /// is only a guess the trunk verifies, so the request goes on with fewer drafts. It had failed: Qwen3.8 Flash Next's MTP
+        /// head on an A40 found 103 MB free beside four requests, and its chain's exception failed the request with HTTP 500.
+        /// </summary>
+        private DraftLayerRun RunDraftLayerWithRoom(int[] tokens, float[] hRows, int startPos, float[] logitsOut, float[] hOut,
+            float[] topOut = null, bool writeChain = false, string chainEmbedding = null)
+        {
+            try { return RunDraftLayer(tokens, hRows, startPos, logitsOut, hOut, topOut, writeChain, chainEmbedding); }
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && !SlotApiAcrossNodes)
+            {
+                FreeGraphMemory();
+                try { return RunDraftLayer(tokens, hRows, startPos, logitsOut, hOut, topOut, writeChain, chainEmbedding); }
+                catch (InvalidOperationException again) when (IsGraphAllocationFailure(again))
+                {
+                    DraftStepsLostToMemory++;
+                    _draftStart = Math.Max(_draftStart, checked(startPos + tokens.Length));
+                    _draftFollowed = -1;
+                    return DraftLayerRun.NoRoom;
+                }
+            }
+        }
 
         private DraftLayerRun RunDraftLayer(int[] tokens, float[] hRows, int startPos, float[] logitsOut, float[] hOut, float[] topOut = null,
             bool writeChain = false, string chainEmbedding = null)
@@ -101,6 +132,8 @@ namespace TensorSharp.Models
                 // as decode steps and verify windows do: its rows are the token embeddings and the trunk's rows.
                 string shape = writeChain ? chainEmbedding == null ? "top-chain-start" : "top-chain-next"
                     : top ? "top" : wantLogits ? "logits" : "rows";
+                if (DraftAllocationFailureForTests?.Invoke() == true)
+                    throw new InvalidOperationException($"{Config.Architecture} graph step failed: graph builder: failed to allocate the graph's compute memory. (injected)");
                 graph = RunTraced(rows, new[] { active }, new[] { 0 }, new[] { rows }, new[] { startPos },
                     replayable: rows <= SmallChunkRows, snapshots: false, attentionFloor: active.DraftStart,
                     step => EmitDraftLayer(step, embedded, hidden, wantLogits, top, writeChain, chainEmbedding), out outputs, out owned,
@@ -293,7 +326,8 @@ namespace TensorSharp.Models
                 return;
             }
             if (!HasDraftLayer) throw new InvalidOperationException($"{Config.Architecture} has no NextN/MTP draft layer.");
-            RunDraftLayer(new[] { token }, hPrev, pos, logitsOut, hOut);
+            if (RunDraftLayerWithRoom(new[] { token }, hPrev, pos, logitsOut, hOut) == DraftLayerRun.NoRoom)
+                throw new TensorSharp.Runtime.Speculative.DraftHeadUnavailableException($"{Config.Architecture}: no device memory for the draft layer's step.");
         }
 
         /// <summary>
@@ -367,8 +401,9 @@ namespace TensorSharp.Models
             while (steps < maxTokens)
             {
                 if (chainEmbedding == null) hOut ??= new float[width];
-                DraftLayerRun run = RunDraftLayer(stepTokens, hIn, pos, null, hOut, top, writeChain: chainEmbedding != null,
+                DraftLayerRun run = RunDraftLayerWithRoom(stepTokens, hIn, pos, null, hOut, top, writeChain: chainEmbedding != null,
                     chainEmbedding: readChain ? chainEmbedding : null);
+                if (run == DraftLayerRun.NoRoom) break;   // the drafts so far stand; the step verifies those
                 if (chainEmbedding != null && run != DraftLayerRun.Resident)
                 {
                     // A rejected graph performed no writes. A completed graph backed by host state has already saved its row.
@@ -376,7 +411,7 @@ namespace TensorSharp.Models
                     {
                         if (readChain) hIn = ReadDeviceDraftChainResidual();
                         hOut = new float[width];
-                        RunDraftLayer(stepTokens, hIn, pos, null, hOut, top);
+                        if (RunDraftLayerWithRoom(stepTokens, hIn, pos, null, hOut, top) == DraftLayerRun.NoRoom) break;
                     }
                     else hOut = ReadDeviceDraftChainResidual();
                     chainEmbedding = null;
@@ -643,7 +678,8 @@ namespace TensorSharp.Models
         public void DraftCatchUpAndStep(int[] tokens, float[] hRows, int startPos, float[] logitsOut, float[] hOut)
         {
             if (!SupportsFusedCatchUpStep) throw new InvalidOperationException($"{Config.Architecture} has no NextN/MTP draft layer to fold.");
-            RunDraftLayer(tokens, hRows, startPos, logitsOut, hOut);
+            if (RunDraftLayerWithRoom(tokens, hRows, startPos, logitsOut, hOut) == DraftLayerRun.NoRoom)
+                throw new TensorSharp.Runtime.Speculative.DraftHeadUnavailableException($"{Config.Architecture}: no device memory for the draft layer's step.");
         }
 
         /// <summary>After plain steps (no trunk rows to replay) the draft layer resumes on a fresh suffix.</summary>
@@ -831,7 +867,7 @@ namespace TensorSharp.Models
                 _draftFollowed = -1;
                 return;
             }
-            RunDraftLayer(tokens, hRows, startPos, null, null);
+            RunDraftLayerWithRoom(tokens, hRows, startPos, null, null);   // no room: the layer restarts past these rows
         }
     }
 }

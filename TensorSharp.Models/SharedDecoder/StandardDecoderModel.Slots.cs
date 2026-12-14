@@ -593,6 +593,9 @@ namespace TensorSharp.Models
         private long DeviceDeficit(long needBytes)
         {
             if (needBytes <= 0 || DeviceMemoryProbe() is not { } memory) return 0;
+            // Beside the slot, a narrowest prompt step's compute: admitted where only the slot fit, a request found no room for its
+            // prompt and failed (DeepSeek V4.1 at four requests on an A40).
+            needBytes += NarrowestGgmlPromptStepBytes();
             long reserved = GgmlReservedBytes;
             long Short((long Free, long Total) m) => Math.Max(0, needBytes + SlotHeadroom(m.Total) + reserved - m.Free);
             long deficit = Short(memory);
@@ -615,7 +618,7 @@ namespace TensorSharp.Models
         /// </summary>
         private long SlotDeficit(int capacity)
         {
-            if (_mesh.IsSingleDevice) return DeviceDeficit(SlotDeviceBytes(capacity));
+            if (_mesh.IsSingleDevice) return DeviceDeficit(SlotDeviceBytes(capacity) + SpeculatingSlotExtraBytes());
             if (_slotShares == null || _slotShares.Length == 0) return 0;
             long Worst()
             {
@@ -684,6 +687,9 @@ namespace TensorSharp.Models
             foreach (Slot slot in IdleSlots())
             {
                 if (slot?.K == null) continue;
+                // An idle slot's verify buffers are allocated again by its next verify; dropped with its copies they had
+                // stayed (two pooled Flash Next MTP slots held 891 MB of them on a full A40).
+                ReleaseWindowBuffers(slot);
                 SyncToHost(slot);
                 foreach (Tensor t in AllCacheTensors(slot.K)) InvalidateTensorDeviceCache(t);
                 foreach (Tensor t in AllCacheTensors(slot.V)) InvalidateTensorDeviceCache(t);
@@ -736,11 +742,33 @@ namespace TensorSharp.Models
                 || _slotPool?.Exists(p => !p.DeviceCopiesDropped) == true) return;
             long need = SlotDeviceBytes(capacity);
             long deficit = SlotDeficit(capacity);
+            LogGgmlDeviceHoldings($"{requestId}'s slot ({need >> 20} MiB, {deficit >> 20} MiB short)");
             if (deficit > 0)
                 throw new SequenceSlotUnavailableException(
                     $"{Config.Architecture}: no device memory for another request's slot ({need / 1048576.0:F0} MB, " +
                     $"{deficit / 1048576.0:F0} MB short beside the headroom{(_slotDeficitDetail != null ? ": " + _slotDeficitDetail : "")}); " +
                     $"{requestId} waits for a running request to finish.");
+        }
+
+        /// <summary>
+        /// The verify buffers a running request's slot holds beside its caches and states (the most any holds), which a new
+        /// slot will hold too once it speculates: its size was measured before any verify, so admission left them out, and
+        /// four Qwen3.8 Flash Next MTP requests (445 MB of verify buffers a slot) were admitted where three fit.
+        /// </summary>
+        private long SpeculatingSlotExtraBytes()
+        {
+            long most = 0;
+            foreach (Slot slot in RunningSlots())
+            {
+                if (slot?.Recurrent == null) continue;
+                long bytes = 0;
+                foreach (RecurrentState[] layer in slot.Recurrent)
+                    if (layer != null)
+                        foreach (RecurrentState state in layer)
+                            if (state != null) bytes += state.SpecBufferBytes;
+                most = Math.Max(most, bytes);
+            }
+            return most;
         }
 
         /// <summary>The device a mesh's last <see cref="SlotDeficit"/> found shortest of room, with its numbers (null: none short).</summary>
@@ -926,7 +954,12 @@ namespace TensorSharp.Models
             }
             _slotPool ??= new List<Slot>(SlotPoolMax);
             if (_slotPool.Count < Math.Min(SlotPoolMax, _holderPoolMax) && RoomToPool(slot))
+            {
+                // A pooled slot belongs to no conversation: on one ggml_cuda device its verify buffers go (its next request's
+                // verify allocates them again), where they had stayed beside every slot of the pool.
+                if (BoundsReplayGraphsByDeviceRoom) ReleaseWindowBuffers(slot);
                 _slotPool.Add(slot);
+            }
             else
                 DisposeSlot(slot);
         }
@@ -936,6 +969,8 @@ namespace TensorSharp.Models
         /// no conversation, and kept on a device near full it is the first thing the next allocation frees.</summary>
         private bool RoomToPool(Slot slot)
         {
+            if (BoundsReplayGraphsByDeviceRoom)
+                return DeviceMemoryProbe() is not { } m || m.Free >= SlotDeviceBytes(Math.Max(1, slot.Capacity)) + SlotHeadroom(m.Total) + GgmlReservedBytes;
             if (!SizesSlotsToRoom) return true;
             var (free, total) = DeviceMemory();
             return total <= 0 || free >= SlotStorageBytes(slot) + DeviceHeadroom(total) + PromptStepBytes;
@@ -1372,14 +1407,45 @@ namespace TensorSharp.Models
             ForgetDeferredGraphs();
             if (SlotInvariantChecksForTests) CheckSlotShareInvariants();
             // A chunk of a request's prompt is a call of the family's row replay (StandardDecoderModel.RowReplay.cs).
+            int[] lengths = SlotLengths(requestIds);
             Slot[] calls = BeginSlotReplayCalls(requestIds, chunks, starts);
             try { return TryForwardSlotsInCalls(requestIds, chunks, starts, outLogits, features, rowIO); }
+            // Every retry in smaller pieces found no memory for some of them: the rows each request ran (pieces before the
+            // failing one may have), so the executor completes those and takes the rest again later.
+            // Not where experts run at host seams: DeepSeek V4.1's tiers, kept running after a step found no memory, asserted in
+            // host_moe_split_hot_routes on their next prompt step (its MoE-stream graph left on the CPU path without buffers), so
+            // their requests fail with the step as before.
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && !AnyExpertLayerOffloaded())
+            {
+                throw new DeviceMemoryExhaustedException(ex.Message, ex is DeviceMemoryExhaustedException inner ? inner.InnerException ?? ex : ex,
+                    RowsRunSince(requestIds, lengths));
+            }
             finally { EndSlotReplayCalls(calls); }
+        }
+
+        /// <summary>Each request's slot length (-1: no slot).</summary>
+        private int[] SlotLengths(IReadOnlyList<string> requestIds)
+        {
+            var lengths = new int[requestIds.Count];
+            for (int s = 0; s < requestIds.Count; s++)
+                lengths[s] = TryGetSlot(requestIds[s], out Slot slot) ? slot.Length : -1;
+            return lengths;
+        }
+
+        /// <summary>The rows each request's slot gained since <paramref name="lengths"/> were read.</summary>
+        private Dictionary<string, int> RowsRunSince(IReadOnlyList<string> requestIds, int[] lengths)
+        {
+            var rows = new Dictionary<string, int>(StringComparer.Ordinal);
+            int[] now = SlotLengths(requestIds);
+            for (int s = 0; s < requestIds.Count; s++)
+                if (lengths[s] >= 0 && now[s] > lengths[s]) rows[requestIds[s]] = now[s] - lengths[s];
+            return rows;
         }
 
         private bool TryForwardSlotsInCalls(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
             float[][] features, SlotRowIO rowIO)
         {
+            ReleasePromptArenaForDecode(chunks);
             if (_memoryPromptStepCaps != null && requestIds.Count == chunks.Count)
                 for (int s = 0; s < requestIds.Count; s++)
                     if (chunks[s]?.Length > MemoryPromptStepRows(requestIds[s]))
@@ -1393,18 +1459,42 @@ namespace TensorSharp.Models
                 return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, Math.Min(fallback, _maxSequenceStepRows));
             if (_maxSequenceStepRows != int.MaxValue && chunks.Any(c => c != null && c.Length > _maxSequenceStepRows))
                 return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO);
-            try { return TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO); }
+            // A prompt step whose compute would not fit the device's room runs in rounds that do (PromptRowsWithinRoom).
+            if (PromptRoundRows(chunks) is int narrowed and > 0)
+                return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, narrowed);
+            (long Prompt, long PerOp, long MoeStream, long Kept) arenasBefore = MeasuresPromptRows(chunks, out int promptRows)
+                ? GgmlBasicOps.SharedArenaBytes() : default;
+            try
+            {
+                bool ran = TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO);
+                if (ran && promptRows > 0) LearnPromptRowBytes(arenasBefore, promptRows);
+                return ran;
+            }
             // (Not on nodes: one node's retry would run steps its peers do not.)
             catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && !SlotApiAcrossNodes)
             {
+                LearnPromptRowBytesFromFailure(ex.Message, chunks);
                 FreeGraphMemory();
+                // What the failed step asked for now sizes it: it runs in rounds the device's room holds.
+                if (PromptRoundRows(chunks) is int fitted and > 0)
+                    return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, fitted);
                 try { return TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO); }
                 catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count > 1)
                 {
                     FreeGraphMemory();
                     int half = requestIds.Count / 2;
-                    // The halves pass the same checks the whole did, so each runs or throws: none declines.
-                    return ForwardPart(0, half) && ForwardPart(half, requestIds.Count - half);
+                    // The halves pass the same checks the whole did, so each runs or throws: none declines. A first half that
+                    // finds no memory ran nothing; the second still runs, so the step makes what progress it can (the caller
+                    // learns each request's rows from its slot, DeviceMemoryExhaustedException.RowsRun).
+                    bool first;
+                    try { first = ForwardPart(0, half); }
+                    catch (InvalidOperationException part) when (IsGraphAllocationFailure(part) && !AnyExpertLayerOffloaded())
+                    {
+                        try { ForwardPart(half, requestIds.Count - half); }
+                        catch (InvalidOperationException other) when (IsGraphAllocationFailure(other)) { }
+                        throw;
+                    }
+                    return first && ForwardPart(half, requestIds.Count - half);
                 }
                 catch (InvalidOperationException again) when (IsGraphAllocationFailure(again) && requestIds.Count == 1
                                                               && CanonicalGreedyPrefillChunk == 0
@@ -1438,10 +1528,13 @@ namespace TensorSharp.Models
                     logits[i] = outLogits[from + i];
                     if (partFeatures != null) partFeatures[i] = features[from + i];
                 }
-                bool ran = TryForwardSlots(ids, parts, partStarts, logits, partFeatures, rowIO?.Slice(from, count));
-                Array.Copy(logits, 0, outLogits, from, count);
-                if (partFeatures != null) Array.Copy(partFeatures, 0, features, from, count);
-                return ran;
+                try { return TryForwardSlots(ids, parts, partStarts, logits, partFeatures, rowIO?.Slice(from, count)); }
+                finally
+                {
+                    // Also where a piece of the part found no memory: the requests whose rows ran keep their outputs.
+                    Array.Copy(logits, 0, outLogits, from, count);
+                    if (partFeatures != null) Array.Copy(partFeatures, 0, features, from, count);
+                }
             }
         }
 
@@ -1575,6 +1668,170 @@ namespace TensorSharp.Models
         /// <summary>The fewest rows a lone prompt step is cut to when its compute does not fit.</summary>
         private const int MinMemoryPromptStepRows = 256;
 
+        /// <summary>
+        /// The device bytes a prompt row's compute took on one ggml_cuda device (the shared one-shot and MoE-streaming arenas a
+        /// prompt step grew, over its rows; the largest seen), learned from the steps that ran (0: none yet). With it a prompt step
+        /// is sized to the room the device has (<see cref="PromptRowsWithinRoom"/>) and a new request's slot is admitted only
+        /// beside the room of a narrowest prompt step (<see cref="DeviceDeficit"/>) - Magnitude's step allowances, the prompt
+        /// rows a step carries derived from the scratch budget and the bytes a row takes (planning/resources.rs
+        /// StepAllowances::from_budget).
+        /// </summary>
+        private long _promptBytesPerRow;
+
+        /// <summary>Prompt steps run in narrower rounds for the device's room (tests and diagnostics).</summary>
+        internal int PromptStepsNarrowedForRoom { get; private set; }
+
+        /// <summary>Tests: <see cref="_promptBytesPerRow"/>.</summary>
+        internal long PromptBytesPerRowForTests { get => _promptBytesPerRow; set => _promptBytesPerRow = value; }
+
+        /// <summary>A step with a prompt chunk (more than <see cref="SmallChunkRows"/> rows of a sequence), and its rows.</summary>
+        private static bool PromptStep(IReadOnlyList<int[]> chunks, out int rows)
+        {
+            rows = 0;
+            bool prompt = false;
+            foreach (int[] chunk in chunks)
+                if (chunk != null)
+                {
+                    rows += chunk.Length;
+                    prompt |= chunk.Length > SmallChunkRows;
+                }
+            return prompt;
+        }
+
+        /// <summary>Whether a step's compute is learned per prompt row (one ggml_cuda device; a prompt step), and its rows.</summary>
+        private bool MeasuresPromptRows(IReadOnlyList<int[]> chunks, out int rows)
+        {
+            rows = 0;
+            return BoundsReplayGraphsByDeviceRoom && GraphCacheDeviceMemoryForTests == null && PromptStep(chunks, out rows);
+        }
+
+        /// <summary>A prompt step of <paramref name="rows"/> ran: where it grew the shared arenas, their bytes over its rows. Only
+        /// a step of <see cref="MinMemoryPromptStepRows"/> rows or more teaches: a short one's arena is mostly what any step holds
+        /// (a 248K-vocabulary head's rows, the layers' fixed scratch), and Qwen3.8 Flash Next's 900 MB arena over a short step
+        /// read as 900 MB a row, which cut every later prompt to 256-row rounds (a 32K prompt 27 s against 18).</summary>
+        private void LearnPromptRowBytes((long Prompt, long PerOp, long MoeStream, long Kept) before, int rows)
+        {
+            if (rows < MinMemoryPromptStepRows) return;
+            var after = GgmlBasicOps.SharedArenaBytes();
+            long grown = after.Prompt + after.MoeStream;
+            if (grown <= before.Prompt + before.MoeStream || grown / rows == _promptBytesPerRow) return;
+            // The latest wide step's rate (its window is the next step's nearest): the largest seen, a 32K prompt's last
+            // chunk's, over-sized every shorter step after it and cut them into narrower rounds than they needed.
+            _promptBytesPerRow = grown / rows;
+            Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"[{Config.Architecture}] a prompt row takes about {_promptBytesPerRow / 1024.0:F0} KiB of compute (a {rows}-row step grew the shared arenas to {grown >> 20} MiB)."));
+        }
+
+        /// <summary>
+        /// The prompt rows a step may carry on one ggml_cuda device: what <see cref="_promptBytesPerRow"/> fits in its free bytes
+        /// with the shared arenas a step regrows in place, past the room a new slot leaves (<see cref="SlotHeadroom"/>) and the
+        /// bytes reserved on it; int.MaxValue where the step fits, is no prompt step, or nothing was learned. A step past it ran
+        /// whole and failed: DeepSeek V4.1 on an A40 (30 of 40 expert layers on the host) asked 4.7 GB for four 512-row
+        /// prompt chunks with 95 MB free, and failed all four requests. Tests stand in for the device
+        /// (<see cref="GraphCacheDeviceMemoryForTests"/>, <see cref="PromptBytesPerRowForTests"/>).
+        /// </summary>
+        private int PromptRowsWithinRoom(IReadOnlyList<int[]> chunks)
+        {
+            bool stand = GraphCacheDeviceMemoryForTests != null;
+            // Not where experts run at host seams: DeepSeek V4.1's tiers, whose prompt rounds stream their experts through the
+            // MoE-stream arena, asserted in host_moe_split_hot_routes (a staged tensor without a buffer) once their steps were
+            // narrowed to the device's room; such a step keeps its own halving.
+            if (_promptBytesPerRow <= 0 || !(BoundsReplayGraphsByDeviceRoom || stand) || CanonicalGreedyPrefillChunk > 0
+                || HasPendingMedia || _pendingPositionTable != null || AnyExpertLayerOffloaded() || !PromptStep(chunks, out int rows))
+                return int.MaxValue;
+            (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : DeviceMemoryProbe();
+            if (memory is not { Total: > 0 } m) return int.MaxValue;
+            var arenas = stand ? default : GgmlBasicOps.SharedArenaBytes();
+            // The arenas regrow in place (their bytes come back first); past them a step needs only what a run keeps free
+            // (ggml_ops_graph_builder.cpp, kCudaRunFloor). Measured against a new slot's whole room, a 4,096-row step that its
+            // existing 2 GB arena held was cut to 2,048-row rounds once pooled slots filled the rest (a 32K prompt 27 s
+            // against 16).
+            long room = m.Free + arenas.Prompt + arenas.MoeStream - PromptRunFloorBytes - GgmlReservedBytes;
+            long fits = Math.Max(0, room / _promptBytesPerRow);
+            return rows <= fits ? int.MaxValue : (int)Math.Min(fits, int.MaxValue - 1);
+        }
+
+        /// <summary>Prompt arenas given back to decode and verify steps short of room (tests).</summary>
+        internal int PromptArenasReleasedForDecode { get; private set; }
+
+        /// <summary>Tests: the shared prompt arena's bytes in place of the native report.</summary>
+        internal Func<long> PromptArenaBytesForTests { get; set; }
+
+        private long _promptArenaProbedAt;
+
+        /// <summary>
+        /// A decode or verify step (no prompt rows) on one ggml_cuda device inside the room a slot leaves free: the shared prompt
+        /// arena, which only prompt steps use, goes back before it runs (the next prompt step regrows it). Kept through the
+        /// decode, Qwen3.8 Flash Next's 1.8 GB arena left four MTP requests' verify buffers 2 MiB, and their uploads failed 496
+        /// times (10 tok/s a request against 37). Not where experts run at host seams (their segments keep tensors in the
+        /// shared arenas, FreeGraphMemory). The device is read at most every 100 ms.
+        /// </summary>
+        private void ReleasePromptArenaForDecode(IReadOnlyList<int[]> chunks)
+        {
+            bool stand = GraphCacheDeviceMemoryForTests != null;
+            if (!(BoundsReplayGraphsByDeviceRoom || stand) || PromptStep(chunks, out _) || AnyExpertLayerOffloaded()) return;
+            long arena = PromptArenaBytesForTests?.Invoke() ?? GgmlBasicOps.SharedArenaBytes().Prompt;
+            if (arena <= 0) return;
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (!stand && now - _promptArenaProbedAt < System.Diagnostics.Stopwatch.Frequency / 10) return;
+            _promptArenaProbedAt = now;
+            (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : DeviceMemoryProbe();
+            if (memory is not { Total: > 0 } m || m.Free >= SlotHeadroom(m.Total) + GgmlReservedBytes) return;
+            RunWhileOtherGgmlModelsAreIdle(() => GgmlBasicOps.ReleaseReuseComputeBuffers());
+            PromptArenasReleasedForDecode++;
+            if (GgmlVramLog)
+                Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"[vram-hold] {Config.Architecture} prompt arena ({arena >> 20} MiB) released for decode: {m.Free >> 20} MiB free."));
+        }
+
+        /// <summary>What a prompt step leaves free past its arena: the 128 MB ggml-cuda's own allocations during a run need.</summary>
+        private const long PromptRunFloorBytes = 128L << 20;
+
+        /// <summary>The rows a sequence's piece takes in the rounds a prompt step runs in for the device's room
+        /// (<see cref="PromptRowsWithinRoom"/>); 0 where the step runs whole.</summary>
+        private int PromptRoundRows(IReadOnlyList<int[]> chunks)
+        {
+            int roomRows = PromptRowsWithinRoom(chunks);
+            if (roomRows == int.MaxValue) return 0;
+            int sequences = Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows }));
+            int perSequence = Math.Max(MinMemoryPromptStepRows, roomRows / sequences / MinMemoryPromptStepRows * MinMemoryPromptStepRows);
+            if (!chunks.Any(c => c != null && c.Length > perSequence)) return 0;
+            PromptStepsNarrowedForRoom++;
+            if (GgmlVramLog)
+                Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"[vram-hold] {Config.Architecture} prompt step of {chunks.Sum(c => c?.Length ?? 0)} rows ({sequences} sequence(s)) runs in rounds of {perSequence} rows a sequence: room for {roomRows} rows at {_promptBytesPerRow / 1024} KiB a row."));
+            return Math.Min(perSequence, _maxSequenceStepRows);
+        }
+
+        private static readonly System.Text.RegularExpressions.Regex AllocationMiB =
+            new(@"allocating ([0-9]+(?:\.[0-9]+)?) MiB", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        /// <summary>
+        /// A prompt step that found no device memory: the largest allocation its message names (the graph's arena, as ggml-cuda
+        /// logged it) over its rows teaches the bytes a prompt row takes, as a step that ran would have. DeepSeek V4.1's first
+        /// prompt step of four 512-row chunks asked 6.3 GB with 5.6 GB free, before any step had taught the rate.
+        /// </summary>
+        private void LearnPromptRowBytesFromFailure(string message, IReadOnlyList<int[]> chunks)
+        {
+            if (!MeasuresPromptRows(chunks, out int rows) || rows < MinMemoryPromptStepRows || message == null) return;
+            double most = 0;
+            foreach (System.Text.RegularExpressions.Match m in AllocationMiB.Matches(message))
+                if (double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double mib)) most = Math.Max(most, mib);
+            long perRow = (long)(most * 1048576.0) / rows;
+            if (perRow <= _promptBytesPerRow) return;
+            _promptBytesPerRow = perRow;
+            Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"[{Config.Architecture}] a prompt row takes about {perRow / 1024.0:F0} KiB of compute (a {rows}-row step asked {most:F0} MiB and found no room)."));
+        }
+
+        /// <summary>The room a narrowest prompt step wants beyond the shared arena a step regrows in place (0 where nothing was learned).</summary>
+        private long NarrowestGgmlPromptStepBytes()
+        {
+            if (_promptBytesPerRow <= 0 || !BoundsReplayGraphsByDeviceRoom) return 0;
+            var arenas = GraphCacheDeviceMemoryForTests != null ? default : GgmlBasicOps.SharedArenaBytes();
+            return Math.Max(0, MinMemoryPromptStepRows * _promptBytesPerRow - arenas.Prompt - arenas.MoeStream);
+        }
+
         private readonly bool _useLearnedPromptStepCaps = Environment.GetEnvironmentVariable("TS_PREFILL_LEARNED_STEP_CAP") != "0";
         private int _legacyMemoryPromptStepCap;
 
@@ -1588,17 +1845,22 @@ namespace TensorSharp.Models
         /// device copies.</summary>
         private protected void FreeGraphMemory()
         {
+            LogGgmlDeviceHoldings("graph memory short");
             ClearGraphCache();
             if (IsGgmlBackend) GgmlBasicOps.ReleaseKeptArenas();
             DropIdleSlotDeviceCopies();
-            if (_backend == BackendType.GgmlCuda && HasDFlash)
+            // Not where experts run at host seams: their streamed segments keep tensors in the shared arenas past a step's graph,
+            // and freed under them DeepSeek V4.1's tiers asserted in host_moe_split_hot_routes (a tensor with no buffer).
+            if (_backend == BackendType.GgmlCuda && (HasDFlash || !AnyExpertLayerOffloaded()))
             {
                 // This runs between graph attempts, when a one-shot plan can no longer refer to the shared arena.
-                // The native run guard cannot free that arena while a plan bound to it is waiting to execute.
+                // The native run guard cannot free that arena while a plan bound to it is waiting to execute. The arena is a
+                // prompt step's (a few GB at 4,096 rows): it had stayed through every decode step after the prompt, only a
+                // DFlash drafter's runs giving it back, and a step of the MTP head beside four requests found 103 MB free.
                 RunWhileOtherGgmlModelsAreIdle(() =>
                 {
                     GgmlBasicOps.ReleaseReuseComputeBuffers();
-                    GgmlBasicOps.DFlashResetCaches();
+                    if (HasDFlash) GgmlBasicOps.DFlashResetCaches();
                 });
             }
         }
