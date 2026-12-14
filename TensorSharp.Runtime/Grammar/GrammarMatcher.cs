@@ -10,6 +10,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace TensorSharp.Runtime.Grammar
 {
@@ -60,6 +61,25 @@ namespace TensorSharp.Runtime.Grammar
         internal readonly int[][] Stacks;
         private readonly int _hash;
 
+        /// <summary>Memoized transitions out of this state by code-point class (<see cref="GrammarMatcher.ClassOf"/>; null
+        /// entries not yet computed), kept by the one <see cref="GrammarMaskCache"/> whose matcher made the state and read
+        /// and written under its lock. On the state itself, so a mask walk follows an edge with an array read; and by
+        /// class, so the ~25,000 distinct characters of a 248K vocabulary's tokens cost a JSON string state one transition
+        /// each class (every character but a quote, a backslash and the controls), not one each character.</summary>
+        internal GrammarState?[]? Next;
+
+        /// <summary><see cref="Next"/> for a grammar with too many classes for an array a state.</summary>
+        internal Dictionary<int, GrammarState>? WideNext;
+
+        /// <summary>Memoized <see cref="GrammarMatcher.AcceptsPartial"/> by partial character
+        /// (<see cref="GrammarMatcher.PartialSlot"/>): 0 not yet computed, 1 accepted, 2 rejected. Owned as <see cref="Next"/>.
+        /// The characters' first bytes here; past a three- or four-byte character's second byte in
+        /// <see cref="PartialAcceptsDeep"/>, which only a state whose walk goes inside such characters allocates.</summary>
+        internal byte[]? PartialAccepts;
+
+        /// <summary>See <see cref="PartialAccepts"/>.</summary>
+        internal byte[]? PartialAcceptsDeep;
+
         internal GrammarState(int[][] stacks)
         {
             Stacks = stacks;
@@ -91,6 +111,7 @@ namespace TensorSharp.Runtime.Grammar
 
         public bool Equals(GrammarState? other)
         {
+            if (ReferenceEquals(this, other)) return true;
             if (other is null || other._hash != _hash || other.Stacks.Length != Stacks.Length)
                 return false;
             for (int i = 0; i < Stacks.Length; i++)
@@ -123,7 +144,92 @@ namespace TensorSharp.Runtime.Grammar
         {
             _grammar = grammar ?? throw new ArgumentNullException(nameof(grammar));
             InitialState = BuildInitialState();
+            _classStarts = BuildClassStarts(grammar);
+            // Classes of the Basic Multilingual Plane by table (nearly every character of a vocabulary), the rest by search.
+            if (_classStarts.Length <= ushort.MaxValue)
+            {
+                _bmpClass = new ushort[0x10000];
+                for (int cls = 0; cls < _classStarts.Length; cls++)
+                {
+                    uint from = _classStarts[cls], to = cls + 1 < _classStarts.Length ? _classStarts[cls + 1] : 0x10000;
+                    for (uint c = from; c < Math.Min(to, 0x10000u); c++) _bmpClass[c] = (ushort)cls;
+                }
+            }
         }
+
+        // ---- code-point classes ----
+        //
+        // A code point reaches the grammar only through MatchChar, which compares it with the bounds of char elements
+        // (a value, or an inclusive range). Between two consecutive bounds every comparison comes out the same, so every
+        // code point of such an interval -- a class -- advances any state to the same state. Transitions are memoized by
+        // class (GrammarMaskCache), which makes them exact for every code point of the class.
+
+        /// <summary>First code point of each class, ascending from 0.</summary>
+        private readonly uint[] _classStarts;
+        private readonly ushort[]? _bmpClass;
+
+        /// <summary>Number of code-point classes.</summary>
+        internal int ClassCount => _classStarts.Length;
+
+        /// <summary>The class of <paramref name="codePoint"/>: every code point of a class matches every char element alike.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal int ClassOf(uint codePoint) =>
+            codePoint < 0x10000 && _bmpClass != null ? _bmpClass[codePoint] : SearchClass(codePoint);
+
+        private int SearchClass(uint codePoint)
+        {
+            // The last start at or below the code point.
+            int index = Array.BinarySearch(_classStarts, codePoint);
+            return index >= 0 ? index : ~index - 1;
+        }
+
+        private static uint[] BuildClassStarts(Grammar grammar)
+        {
+            var bounds = new SortedSet<uint> { 0 };
+            void Bound(uint value) { if (value <= 0x10FFFF) bounds.Add(value); }
+            for (int p = 0; p < grammar.ElementCount; p++)
+            {
+                GrammarElement e = grammar[p];
+                bool ranged = p + 1 < grammar.ElementCount && grammar[p + 1].Type == GrammarElementType.CharRngUpper;
+                if (ranged)
+                {
+                    // MatchChar reads any element before an upper bound as the range's lower bound.
+                    Bound(e.Value);
+                    if (grammar[p + 1].Value < 0x10FFFF) Bound(grammar[p + 1].Value + 1);
+                }
+                else if (e.Type is GrammarElementType.Char or GrammarElementType.CharNot or GrammarElementType.CharAlt
+                         or GrammarElementType.CharRngUpper)
+                {
+                    Bound(e.Value);
+                    if (e.Value < 0x10FFFF) Bound(e.Value + 1);
+                }
+            }
+            var starts = new uint[bounds.Count];
+            bounds.CopyTo(starts);
+            return starts;
+        }
+
+        /// <summary>
+        /// The slot of a partial character in <see cref="GrammarState.PartialAccepts"/> (0 up to <see cref="PartialSlots"/>)
+        /// or, from <see cref="PartialSlots"/> on, in <see cref="GrammarState.PartialAcceptsDeep"/>; -1 for none. The strict
+        /// decoder (<see cref="TryFeedByte"/>) leaves a code point's bits above the outstanding continuation bytes: below
+        /// 0x20 after a two-byte lead, up to 0x10F with two bytes to come, 4 with three, and from 0x20 to 0x43FF with one
+        /// byte to come inside a three- or four-byte character.
+        /// </summary>
+        internal static int PartialSlot(PartialUtf8 partial) => partial.Remaining switch
+        {
+            1 when partial.Value < 0x20 => (int)partial.Value,
+            2 when partial.Value <= 0x10F => 0x20 + (int)partial.Value,
+            3 when partial.Value <= 4 => 0x20 + 0x110 + (int)partial.Value,
+            1 when partial.Value <= 0x43FF => PartialSlots + (int)partial.Value - 0x20,
+            _ => -1,
+        };
+
+        /// <summary>Size of <see cref="GrammarState.PartialAccepts"/>.</summary>
+        internal const int PartialSlots = 0x20 + 0x110 + 5;
+
+        /// <summary>Size of <see cref="GrammarState.PartialAcceptsDeep"/>.</summary>
+        internal const int DeepPartialSlots = 0x4400 - 0x20;
 
         public Grammar Grammar => _grammar;
 
@@ -392,6 +498,7 @@ namespace TensorSharp.Runtime.Grammar
         /// sequence; on success <paramref name="complete"/> says whether a code
         /// point finished.
         /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool TryFeedByte(ref PartialUtf8 partial, byte b, out uint codePoint, out bool complete)
         {
             codePoint = 0;

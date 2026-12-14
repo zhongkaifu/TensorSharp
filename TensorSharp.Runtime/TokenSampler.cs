@@ -60,7 +60,16 @@ namespace TensorSharp.Runtime
             _config = config ?? SamplingConfig.Default;
             _rng = config?.Seed >= 0 ? new Random(config.Seed) : new Random();
             _vectorizeArgmax = vectorizeArgmax;
+            // A sampled draw reads every mask: build each one while the forward runs (GrammarConstraint.PrefetchMasks).
+            // A greedy draw usually needs none (Draw).
+            if (_config.Grammar != null && _config.Temperature > 0f)
+                _config.Grammar.PrefetchMasks = true;
         }
+
+        /// <summary>Greedy draws under a grammar that took the unmasked first largest because the grammar keeps it
+        /// (<see cref="Grammar.GrammarConstraint.KeepsLogit"/>), without building the mask; and those that masked the row.</summary>
+        internal int GrammarGreedyKept { get; private set; }
+        internal int GrammarGreedyMasked { get; private set; }
 
         /// <summary>
         /// Sample a token from the logits array, applying all configured transformations.
@@ -145,19 +154,36 @@ namespace TensorSharp.Runtime
             // ever see legal tokens. Filtering afterwards would not be equivalent:
             // top-p would compute its nucleus over a distribution including
             // tokens that cannot be emitted, and could leave nothing behind.
+            var allow = _config.FirstTokenAllowList;
+            bool firstTokenAllowed = allow != null && allow.Count > 0
+                && (generatedTokenIds == null || generatedTokenIds.Count == 0);
             var grammar = _config.Grammar;
             if (grammar != null && !grammar.IsDead)
             {
-                grammar.ApplyMask(array ?? throw new InvalidOperationException("A grammar masks an array of logits."),
-                    allowEos: grammar.IsComplete);
+                float[] masked = array ?? throw new InvalidOperationException("A grammar masks an array of logits.");
+                bool allowEos = grammar.IsComplete;
+                // A greedy draw is the first largest of the masked logits. The mask only lowers logits, so when the
+                // first largest of the unmasked ones is a token the grammar keeps, it is that draw too: one token's
+                // check replaces building the mask (a whole-trie walk on every grammar state the request reaches
+                // first). Penalties change the same logits on both sides, finite ones keep a masked -inf at -inf, and
+                // a NaN first largest (a leading NaN) leaves the masked draw to the mask. Otherwise mask and draw.
+                if (_config.Temperature <= 0f && !firstTokenAllowed && PenaltiesFinite())
+                {
+                    int pick = GreedyPick(logits, generatedTokenIds);
+                    if (!float.IsNaN(logits[pick]) && grammar.KeepsLogit(pick, masked.Length, allowEos))
+                    {
+                        GrammarGreedyKept++;
+                        return pick;
+                    }
+                    GrammarGreedyMasked++;
+                }
+                grammar.ApplyMask(masked, allowEos);
             }
 
             // First-token constraint (structured output): pick the most probable
             // of the allowed ids. Applies only before anything has been generated;
             // later tokens sample normally.
-            var allow = _config.FirstTokenAllowList;
-            if (allow != null && allow.Count > 0
-                && (generatedTokenIds == null || generatedTokenIds.Count == 0))
+            if (firstTokenAllowed)
             {
                 int best = -1;
                 foreach (int id in allow)
@@ -179,12 +205,7 @@ namespace TensorSharp.Runtime
             // per-token vocab-sized allocation + memcpy (~250k floats per token
             // at this vocab size — pure waste on the hot decode path).
             if (_config.Temperature <= 0f)
-            {
-                bool hasHistory = generatedTokenIds != null && generatedTokenIds.Count > 0;
-                if (!HasPenalties() || !hasHistory)
-                    return SelectArgmax(logits);
-                return ArgmaxWithPenaltiesInPlace(logits, generatedTokenIds!);
-            }
+                return GreedyPick(logits, generatedTokenIds);
 
             // Non-greedy: work on a copy to avoid mutating the caller's buffer.
             float[] scores = _scoreBuffer != null && _scoreBuffer.Length == vocabSize
@@ -431,6 +452,19 @@ namespace TensorSharp.Runtime
         /// <summary>Whether <see cref="ApplyPenalties"/> can change logits (a draft head must then draft from the same
         /// penalized distribution the verify draws from).</summary>
         internal bool AdjustsDraftLogits => HasPenalties();
+
+        /// <summary>The greedy draw over <paramref name="logits"/> as they are: the first largest, of the penalized logits
+        /// where penalties apply (the caller's buffer is left as it was).</summary>
+        private int GreedyPick(Span<float> logits, IList<int>? generatedTokenIds)
+        {
+            bool hasHistory = generatedTokenIds != null && generatedTokenIds.Count > 0;
+            if (!HasPenalties() || !hasHistory)
+                return SelectArgmax(logits);
+            return ArgmaxWithPenaltiesInPlace(logits, generatedTokenIds!);
+        }
+
+        private bool PenaltiesFinite() => float.IsFinite(_config.RepetitionPenalty)
+            && float.IsFinite(_config.PresencePenalty) && float.IsFinite(_config.FrequencyPenalty);
 
         private bool HasPenalties()
         {
