@@ -138,6 +138,13 @@ internal static class Glm5NextVisionGoldens
     private static bool LegacyAnswers(BackendType backend) => backend is BackendType.GgmlCpu or BackendType.GgmlMetal
         or BackendType.GgmlCuda or BackendType.GgmlVulkan or BackendType.Cuda;
 
+    /// <summary>The lanes the legacy encodes a tower fixture on. The legacy loads its encoder beside the paired text weights, and
+    /// the direct-CUDA engine refuses the F32 text fixture (below), so the F32 tower has no case on that lane either; the runtime's
+    /// direct-CUDA F32 tower is held to the frozen ggml_cpu lane (the Q8_0 pair's BF16 tower keeps its own: the legacy encoded it
+    /// on the managed CPU path there).</summary>
+    private static Func<BackendType, bool> TowerOn(string tower) =>
+        tower.EndsWith("-f32", StringComparison.Ordinal) ? b => LegacyTower(b) && b != BackendType.Cuda : LegacyTower;
+
     /// <summary>The lanes the legacy answers a text fixture's images on. The direct-CUDA engine decodes quantized expert matrices
     /// only (it refuses the F32 fixture's F32 experts by name, as S0-VM found for the text goldens), so the F32 text fixture has
     /// no answer case on that lane; the runtime's direct-CUDA answers there are held to the frozen ggml_cpu lane (the lanes the
@@ -146,7 +153,7 @@ internal static class Glm5NextVisionGoldens
         textFixture.EndsWith("-f32", StringComparison.Ordinal) ? b => LegacyAnswers(b) && b != BackendType.Cuda : LegacyAnswers;
 
     internal static readonly CaseSpec[] Cases =
-        Towers.Select(t => new CaseSpec($"{t}/tower", t, TextOf(t), true, LegacyTower, (arm, _) => TowerScript(arm)))
+        Towers.Select(t => new CaseSpec($"{t}/tower", t, TextOf(t), true, TowerOn(t), (arm, _) => TowerScript(arm)))
         .Concat(TextFixtures.SelectMany(f => new CaseSpec[]
         {
             new($"{f}/image", TowerOf(f), f, false, AnswersOf(f), ImageScript),
