@@ -51,7 +51,7 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
     /// <paramref name="stages"/> whole-layer stages (1 and 1: one device); a greedy or speculative case teacher-forced on
     /// <paramref name="forced"/> where given.</summary>
     private Glm5NextGoldens.Result Run(string caseName, BackendType backend, int tp, int stages = 1, int[] forced = null,
-        Action<StandardDecoderModel> inspect = null)
+        Action<StandardDecoderModel> inspect = null, Action<StandardDecoderModel> prepare = null)
     {
         Glm5NextGoldens.CaseSpec spec = Spec(caseName);
         string path = Glm5NextGoldens.WriteFixture(spec.Fixture, _dir);
@@ -68,6 +68,7 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
         Assert.Equal(tp, family.Mesh.TensorParallel);
         Assert.Equal(stages, family.Mesh.Stages);
         if (tp > 1) Assert.True(family.RunsRankGraphs, $"{caseName}: tp {tp} x stages {stages} does not run per-rank graphs");
+        prepare?.Invoke(family);
         Glm5NextGoldens.Result result = forced == null ? spec.Script(model)
             : caseName.EndsWith("/greedy", StringComparison.Ordinal) ? Glm5NextRuntimeGoldensTests.TeacherForcedGreedy(model, forced)
             : Glm5NextRuntimeGoldensTests.TeacherForcedSpec(model, forced);
@@ -110,7 +111,8 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
 
     /// <summary>One device's run, then the placed run (a greedy or speculative case teacher-forced on one device's record),
     /// held by the class's rules; returns the distances.</summary>
-    private double[] Compare(string label, string caseName, BackendType backend, Func<int[], Glm5NextGoldens.Result> placed)
+    private double[] Compare(string label, string caseName, BackendType backend, Func<int[], Glm5NextGoldens.Result> placed,
+        bool oneDeviceIsTheReference = false)
     {
         Glm5NextGoldens.CaseSpec spec = Spec(caseName);
         Glm5NextGoldens.Result one = Run(caseName, backend, 1);
@@ -147,9 +149,8 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
         }
         else
         {
-            double bound = Q8Bound(lane, spec.Fixture);
+            double bound = Q8MedianGate(label, caseName, lane, one, result, median, forced, oneDeviceIsTheReference);
             int[] spikes = Enumerable.Range(0, distances.Length).Where(i => distances[i] > 4 * bound).ToArray();
-            Assert.True(median <= bound, $"{label}: median relL2 {median:E3} from one device (bound {bound:E2})");
             Assert.True(spikes.Length <= Math.Max(2, distances.Length / 10) && worst <= 0.6,
                 $"{label}: {spikes.Length} outputs past 4 x {bound:E2}, worst {worst:E3} (allowance Q2: max(2, 10%), none past 0.6)");
         }
@@ -170,20 +171,69 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
         return distances;
     }
 
+    /// <summary>
+    /// The legacy's own placement spread on the Q8_0 fixture, per lane: the median relL2 of its native executor at --tp 2 and at
+    /// --layer-split 2 against itself on one device, over the cases <see cref="LegacyPlacementSpreadOnGgmlCuda"/> measures (the
+    /// widest case median); a lane absent here has no measured legacy placement (the managed legacy has no tensor parallelism).
+    /// </summary>
+    private static readonly Dictionary<string, double> LegacyQ8PlacementSpread = new()
+    {
+        // LegacyPlacementSpreadOnGgmlCpuLoopback (M5 Pro, TS_GLM_TP_OVERSUBSCRIBE=1, 2026-12-14): --tp 2 against one device on
+        // g5n/decode and g5n/sparse bit for bit, g5n/spec-rollback median 3.86e-3 (worst 5.72e-3); g5n-f32/sparse 1.5e-6.
+        ["ggml_cpu"] = 3.86e-3,
+    };
+
+    /// <summary>
+    /// The Q8_0 median gate of a placement against one device (the design's rule: the placement equals one device within the
+    /// legacy's own placement spread on the lane). Where the legacy's own spread on the lane is recorded
+    /// (<see cref="LegacyQ8PlacementSpread"/>), the median is held to it; elsewhere, and where it is narrower than the
+    /// runtime's, to D16's non-inferiority form (allowance Q1): the placement's median distance from the exact arithmetic (the
+    /// runtime on the managed executor with F32 products, the same tokens) within 1.2x the frozen legacy lane's on the same tokens,
+    /// or, where the placed run follows the runtime's own tokens and they part from the frozen ones, within 1.2x the runtime's
+    /// own one-device distance (which the frozen-goldens gate holds to 1.2x the legacy's). Prints the rule it used; returns the
+    /// unit the spike allowance multiplies.
+    /// </summary>
+    private double Q8MedianGate(string label, string caseName, string lane, Glm5NextGoldens.Result one, Glm5NextGoldens.Result placed,
+        double median, bool forced, bool oneDeviceIsTheReference)
+    {
+        if (LegacyQ8PlacementSpread.TryGetValue(Glm5NextGoldens.BackendOf(lane), out double legacy) && median <= legacy)
+        {
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"{label}: Q8_0 rule: the legacy's own placement spread on the lane, {legacy:E2}: median {median:E3} PASS"));
+            return legacy;
+        }
+        Glm5NextGoldens.Result exact = Run(caseName, BackendType.Cpu, 1, forced: forced ? one.Tokens : null,
+            prepare: m => m.FloatProductsForTests = true);
+        Glm5NextGoldens.Case frozen = Glm5NextGoldens.Find(caseName, lane);
+        // Host experts beside the ranks: the one device runs the same host experts (their activations rounded to the experts'
+        // 8 bits on the host, where ggml-metal's device products keep F32 rows), so it is the reference, not the frozen lane.
+        bool sameTokens = !oneDeviceIsTheReference && frozen != null && frozen.Outputs.Length == one.Outputs.Count
+            && (one.Tokens == null || (frozen.Tokens != null && frozen.Tokens.AsSpan().SequenceEqual(one.Tokens)));
+        static double Median(IEnumerable<double> v) { double[] a = v.OrderBy(x => x).ToArray(); return a[a.Length / 2]; }
+        int n = one.Outputs.Count;
+        double placedExact = Median(Enumerable.Range(0, n).Select(i => MuseGlimmerGoldens.Distance(exact.Outputs[i], placed.Outputs[i]).RelL2));
+        double referenceExact = sameTokens
+            ? Median(Enumerable.Range(0, n).Select(i => MuseGlimmerGoldens.Distance(exact.Outputs[i], frozen.Outputs[i].Values).RelL2))
+            : Median(Enumerable.Range(0, n).Select(i => MuseGlimmerGoldens.Distance(exact.Outputs[i], one.Outputs[i]).RelL2));
+        string reference = sameTokens ? "the frozen legacy lane's"
+            : oneDeviceIsTheReference ? "the runtime's own one device's beside the same host experts"
+            : "the runtime's own one device's (its tokens part from the frozen lane's)";
+        output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+            $"{label}: Q8_0 rule: D16 non-inferiority (Q1){(LegacyQ8PlacementSpread.TryGetValue(Glm5NextGoldens.BackendOf(lane), out double l2) ? $" (the legacy's own spread {l2:E2} is narrower)" : " (no legacy placement spread recorded on the lane)")}: " +
+            $"median {median:E3} from one device; from the exact arithmetic: placed {placedExact:E3}, {reference} {referenceExact:E3} " +
+            $"({placedExact / referenceExact:F2}x; held to {Glm5NextRuntimeGoldensTests.Q8NonInferiority}x)"));
+        Assert.True(placedExact <= Glm5NextRuntimeGoldensTests.Q8NonInferiority * referenceExact,
+            $"{label}: {placedExact:E3} from the exact arithmetic, {reference} {referenceExact:E3} (above {Glm5NextRuntimeGoldensTests.Q8NonInferiority}x)");
+        return Math.Max(median, referenceExact);
+    }
+
     /// <summary>The section 6.1 F32 bound of a lane: max(10 x its legacy uneven-chunking spread, 1e-4).</summary>
     private static double F32Bound(string lane, string fixture)
         => Math.Max(10 * Glm5NextRuntimeGoldensTests.LegacyChunkingSpread(lane, fixture), 1e-4);
 
-    /// <summary>
-    /// The Q8_0 median bound of a reordered sum on a lane: max(its legacy uneven-chunking spread, the frozen legacy's own two
-    /// implementations' dense-regime distance on the Q8_0 fixture). A Q8_0 lane quantizes the activations a product reads, so a
-    /// last-bit difference upstream (a rank's partial summed in another order) moves the logits by the quantization step: the
-    /// runtime's ranks sit 2e-7 from one device on the F32 fixture and 3.1e-3..4.8e-3 on the Q8_0 one on the managed backend
-    /// (M5 Pro), as the frozen legacy's managed and ggml_cpu lanes sit 7.9e-3..8.7e-3 apart in the dense regime (S2's allowance
-    /// Q1 evidence). The section 6.1 floor of 1e-3 holds only an op-for-op copy of one device's arithmetic.
-    /// </summary>
+    /// <summary>The greedy check's near-tie unit on the Q8_0 fixture: the lane's legacy chunking spread (section 6.1).</summary>
     private static double Q8Bound(string lane, string fixture)
-        => Math.Max(Glm5NextRuntimeGoldensTests.LegacyChunkingSpread(lane, fixture), Glm5NextRuntimeGoldensTests.LegacyDenseCrossSpread(fixture));
+        => Math.Max(Glm5NextRuntimeGoldensTests.LegacyChunkingSpread(lane, fixture), 1e-3);
 
     // ---------------------------------------------------------------- tensor parallelism == one device
 
@@ -276,13 +326,34 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
     [InlineData("g5n-f32/sparse", 1, 2)]
     [InlineData("g5n/sparse", 1, 2)]
     [InlineData("g5n/spec-rollback", 1, 2)]
-    public void LegacyPlacementSpreadOnGgmlCuda(string caseName, int tp, int stages)
+    public void LegacyPlacementSpreadOnGgmlCuda(string caseName, int tp, int stages) => LegacyPlacementSpread(BackendType.GgmlCuda, caseName, tp, stages);
+
+    /// <summary>The legacy's loopback tensor parallelism on ggml_cpu against itself on one device (Bench): its native executor
+    /// takes ranks on one CPU device only with TS_GLM_TP_OVERSUBSCRIBE=1 in the process environment, which the operator sets for
+    /// this run (a test never does); without it the legacy refuses and the case says so.</summary>
+    [Trait("Category", "Bench")]
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData("g5n/decode", 2, 1)]
+    [InlineData("g5n/sparse", 2, 1)]
+    [InlineData("g5n/spec-rollback", 2, 1)]
+    [InlineData("g5n-f32/sparse", 2, 1)]
+    public void LegacyPlacementSpreadOnGgmlCpuLoopback(string caseName, int tp, int stages)
+    {
+        if (Environment.GetEnvironmentVariable("TS_GLM_TP_OVERSUBSCRIBE") != "1")
+        {
+            output.WriteLine($"{caseName}: not run (the legacy runs ggml_cpu loopback ranks only with TS_GLM_TP_OVERSUBSCRIBE=1 in the process environment)");
+            return;
+        }
+        LegacyPlacementSpread(BackendType.GgmlCpu, caseName, tp, stages);
+    }
+
+    private void LegacyPlacementSpread(BackendType backend, string caseName, int tp, int stages)
     {
         Glm5NextGoldens.CaseSpec spec = Spec(caseName);
         Glm5NextGoldens.Result Legacy(int t, int s)
         {
             string path = Glm5NextGoldens.WriteFixture(spec.Fixture, _dir);
-            using ModelBase model = ModelBase.Create(path, BackendType.GgmlCuda, tpDegree: t, layerSplitDegree: s);
+            using ModelBase model = ModelBase.Create(path, backend, tpDegree: t, layerSplitDegree: s);
             Assert.IsType<GlmDsaModel>(model);
             return spec.Script(model);
         }
@@ -292,7 +363,7 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
         int bitEqual = Enumerable.Range(0, count).Count(i => MuseGlimmerGoldens.Sha(one.Outputs[i]) == MuseGlimmerGoldens.Sha(placed.Outputs[i]));
         double[] sorted = d.Select(x => x.RelL2).OrderBy(x => x).ToArray();
         output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"legacy {caseName} tp {tp} x {stages} stages vs one device (ggml_cuda): {count} outputs ({one.Outputs.Count} / {placed.Outputs.Count}), " +
+            $"legacy {caseName} tp {tp} x {stages} stages vs one device ({backend}): {count} outputs ({one.Outputs.Count} / {placed.Outputs.Count}), " +
             $"{bitEqual} bit-equal, median relL2 {sorted[sorted.Length / 2]:E2}, worst {sorted[^1]:E2}, largest difference {d.Max(x => x.RelMax):E2}; " +
             $"tokens {(one.Tokens == null ? "-" : one.Tokens.SequenceEqual(placed.Tokens) ? "equal" : "differ")} " +
             $"[{string.Join(" ", d.Select(x => x.RelL2.ToString("E1", CultureInfo.InvariantCulture)))}]"));
