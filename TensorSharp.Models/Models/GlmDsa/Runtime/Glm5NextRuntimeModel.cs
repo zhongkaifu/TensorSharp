@@ -350,6 +350,46 @@ namespace TensorSharp.Models
                 HostWritten(t);
                 _convKernels[l] = t;
             }
+            KeepLatentHeadBlocks();
+        }
+
+        /// <summary>The suffix of the latent head products' Q8_0 copies (<see cref="KeepLatentHeadBlocks"/>).</summary>
+        internal const string LatentHeadBlocks = ".q8_0";
+
+        /// <summary>
+        /// Direct CUDA: each MLA layer's <c>attn_k_b</c> and <c>attn_v_b</c> (Q8_0 in the published checkpoints, [in, out, heads]) kept
+        /// beside their F32 tensors (decision D19, the dequantized blocks) as the checkpoint's own blocks, a 2-D weight [in, out ·
+        /// heads] (mapped from the file where it can be, so no host copy): decode-size steps take the head products from them as one
+        /// grouped product with F32 operands (<see cref="LatentHeadProduct"/>), 8.9 MB a product read where the F32 tensor's
+        /// batched mat-vec read 33.5 MB. Elsewhere, and for another type, nothing.
+        /// </summary>
+        private void KeepLatentHeadBlocks()
+        {
+            if (_backend != BackendType.Cuda || Mesh.TensorParallel > 1) return;
+            Glm5NextSpec p = Spec;
+            for (int l = 0; l < p.Layers + DraftLayerCount; l++)
+            {
+                if (!OwnsLayer(l) || IsRecurrentLayer(l)) continue;
+                foreach (string w in new[] { "attn_k_b.weight", "attn_v_b.weight" })
+                {
+                    string name = LayerName(l, w);
+                    if (!_gguf.Tensors.TryGetValue(name, out GgufTensorInfo info) || info.Type != GgmlTensorType.Q8_0 || info.Shape.Length != 3
+                        || (long)info.Shape[0] % 128 != 0)
+                        continue;
+                    long ne0 = (long)info.Shape[0], ne1 = (long)info.Shape[1] * (long)info.Shape[2];
+                    long bytes = _gguf.GetTensorByteCount(info);
+                    QuantizedWeight q;
+                    if (_gguf.TryGetTensorDataPointer(info, out IntPtr mapped))
+                        q = QuantizedWeight.CreateExternalView(mapped, bytes, (int)info.Type, ne0, ne1, _gguf);
+                    else
+                    {
+                        IntPtr ptr = QuantizedWeight.AllocateBuffer(bytes);
+                        _gguf.ReadTensorDataToNative(info, ptr, bytes);
+                        q = new QuantizedWeight(ptr, bytes, (int)info.Type, ne0, ne1);
+                    }
+                    _quantWeights[name + LatentHeadBlocks] = q;
+                }
+            }
         }
 
         private float[] HostFloats(string name, int atLeast)

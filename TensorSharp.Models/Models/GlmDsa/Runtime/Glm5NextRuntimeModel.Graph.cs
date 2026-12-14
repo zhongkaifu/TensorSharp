@@ -46,13 +46,26 @@ namespace TensorSharp.Models
         {
             if (IsNextNLayer(layer)) return base.EmitBlockInput(step, layer, stream, site, out context);
             string part = site == BlockSite.Mixer ? "attn" : "ffn";
-            (int pre, int post, int comb) = _hc.Gates(step, stream, LayerName(layer, $"hc_{part}_fn.weight"),
-                LayerName(layer, $"hc_{part}_scale.weight"), LayerName(layer, $"hc_{part}_base.weight"));
+            string fn = LayerName(layer, $"hc_{part}_fn.weight"), scale = LayerName(layer, $"hc_{part}_scale.weight"),
+                baseW = LayerName(layer, $"hc_{part}_base.weight"), norm = LayerName(layer, $"{part}_norm.weight");
+            // The site's read as one region (GraphFusion.SinkhornHcRead): an executor with kernels for it (direct CUDA: the legacy
+            // engine's two, its mixes' partial products and the gates, collapse and norm per row) runs it so; every other executor
+            // runs the ops (eleven launches a site on direct CUDA, S6b's profile: 48 against the legacy engine's 29 us).
+            bool region = !HcReadRegionDisabledForTests;
+            if (region)
+                step.BeginFused(GraphFusion.SinkhornHcRead, stackalloc[] { stream, step.Weight(fn), step.Weight(scale), step.Weight(baseW), step.Weight(norm) },
+                    stackalloc long[] { Config.HiddenSize, _hc.Streams, _hc.SinkhornIterations }, stackalloc[] { Config.Eps, _hc.Epsilon });
+            (int pre, int post, int comb) = _hc.Gates(step, stream, fn, scale, baseW);
+            int collapsed = _hc.Collapse(step, stream, pre);
+            int normed = step.RmsNorm(collapsed, norm);
+            if (region) step.EndFused(stackalloc[] { normed, post, comb });
             FrameOf(step).Hc[comb] = (post, comb);
             context = comb;
-            int collapsed = _hc.Collapse(step, stream, pre);
-            return step.RmsNorm(collapsed, LayerName(layer, $"{part}_norm.weight"));
+            return normed;
         }
+
+        /// <summary>Tests: every hyper-connection read runs as its ops (no <see cref="GraphFusion.SinkhornHcRead"/> region).</summary>
+        internal bool HcReadRegionDisabledForTests { get; set; }
 
         /// <summary>out · post + comb · streams (the legacy's build_hc_post); the NextN block's plain residual add.</summary>
         protected override int EmitBlockOutput(GraphStep step, int layer, int stream, BlockSite site, int context, int output)
@@ -234,7 +247,7 @@ namespace TensorSharp.Models
             int rows = step.Rows, heads = p.Heads, lat = p.KvLora;
             int qb = step.MatMul(LayerName(layer, "attn_q_b.weight"), MlaOf(step, layer).QueryLowRank);              // [heads · keyMla, rows]
             int qNope = step.Cont(step.Permute(step.Reshape(qb, p.KeyMla, heads, rows), 0, 2, 1, 3));                // [keyMla, rows, heads]
-            int qLat = step.Op(GraphOp.MulMat, step.Weight(LayerName(layer, "attn_k_b.weight")), qNope);             // [lat, rows, heads]
+            int qLat = LatentHeadProduct(step, layer, "attn_k_b.weight", qNope, p.KeyMla, lat);                       // [lat, rows, heads]
             q = step.Cont(step.Permute(qLat, 0, 2, 1, 3));                                                            // [lat, heads, rows]
             int latent = step.RmsNorm(step.MatMul(LayerName(layer, "attn_kv_a_mqa.weight"), x), LayerName(layer, "attn_kv_a_norm.weight"));
             k = step.Reshape(latent, lat, 1, rows);
@@ -261,13 +274,36 @@ namespace TensorSharp.Models
                     promptChunk: step.PromptChunks && step.Counts[s] > SmallChunkRows, exactF32: true)
                 : -1;
 
+        /// <summary>
+        /// One head-batched latent product (<c>attn_k_b</c> or <c>attn_v_b</c>, [in, out, heads]) of <paramref name="x"/> [in, rows,
+        /// heads]: on direct CUDA, a step of at most <see cref="LatentHeadBlockRows"/> rows (decode steps, verify windows) as the
+        /// checkpoint's Q8_0 blocks in groups of a head's rows with F32 operands (<see cref="KeepLatentHeadBlocks"/>; the CUDA
+        /// executor's grouped Q8_0 kernel: the same weight values as the F32 tensor, each row summed in one order at any row
+        /// count); every other step and backend, the F32 tensor's product (decision D19).
+        /// </summary>
+        private int LatentHeadProduct(GraphStep step, int layer, string weight, int x, long inDim, long outDim)
+        {
+            string blocks = LayerName(layer, weight) + LatentHeadBlocks;
+            if (_backend == BackendType.Cuda && step.Rows <= LatentHeadBlockRows && step.Degree == 1 && !LatentHeadBlocksDisabledForTests
+                && HasWeight(blocks))
+                return step.Op(GraphOp.MulMat, stackalloc[] { step.Reshape(step.Weight(blocks), inDim, outDim, Spec.Heads), x },
+                    stackalloc long[] { 0, 0, GraphProductPrecision.F32Operands });
+            return step.Op(GraphOp.MulMat, step.Weight(LayerName(layer, weight)), x);
+        }
+
+        /// <summary>The most rows a step takes the latent head products from the Q8_0 blocks in (the grouped kernel's).</summary>
+        private const int LatentHeadBlockRows = 16;
+
+        /// <summary>Tests: the latent head products stay the F32 tensors' on direct CUDA.</summary>
+        internal bool LatentHeadBlocksDisabledForTests { get; set; }
+
         /// <summary>Each head's latent context through <c>attn_v_b</c>: [heads · value_length_mla, rows] for <c>attn_output</c>.</summary>
         protected override int EmitAttentionOutput(GraphStep step, int layer, int x, int attn)
         {
             Glm5NextSpec p = Spec;
             int rows = step.Rows, heads = p.Heads;
             int context = step.Cont(step.Permute(step.Reshape(attn, p.KvLora, heads, rows), 0, 2, 1, 3));          // [lat, rows, heads]
-            int values = step.Op(GraphOp.MulMat, step.Weight(LayerName(layer, "attn_v_b.weight")), context);       // [vMla, rows, heads]
+            int values = LatentHeadProduct(step, layer, "attn_v_b.weight", context, p.KvLora, p.ValueMla);             // [vMla, rows, heads]
             return step.Reshape(step.Cont(step.Permute(values, 0, 2, 1, 3)), (long)heads * p.ValueMla, rows);
         }
 

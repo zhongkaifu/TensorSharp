@@ -48,10 +48,11 @@ public sealed class Glm5NextRuntimeCudaPathTests(ITestOutputHelper output) : IDi
 
     /// <summary>
     /// The pool keys of every selecting step on direct CUDA as one kernel (GraphFusion.SoftmaxGatedPoolKeys, stage S6b), every
-    /// L2 norm (the KDA layers' q and k) as one kernel and every KDA decay as one (GraphFusion.KdaDecay), against their ops on the
-    /// same executor: the kernels keep the ops' arithmetic on this executor, so every output of every frozen case - prompts in the
-    /// dense regime and past the budget in one call and in uneven and aligned calls, the decode steps (recorded and replayed) and
-    /// the speculative script's verify windows and rollbacks - is bit for bit the ops'.
+    /// L2 norm (the KDA layers' q and k) as one kernel and every KDA decay as one (GraphFusion.KdaDecay), against their ops on the same executor (the hyper-connection reads, which
+    /// keep the legacy engine's arithmetic instead, run as their ops in both): the kernels keep the ops' arithmetic on this
+    /// executor, so every output of every frozen case - prompts in the dense regime and past the budget in one call and in
+    /// uneven and aligned calls, the decode steps (recorded and replayed) and the speculative script's verify windows and
+    /// rollbacks - is bit for bit the ops'.
     /// </summary>
     [CudaTheory]
     [InlineData("g5n")]
@@ -63,6 +64,7 @@ public sealed class Glm5NextRuntimeCudaPathTests(ITestOutputHelper output) : IDi
             bool selects = !spec.Name.EndsWith("/decode") && !spec.Name.EndsWith("/greedy");
             long served = 0, opsServed = 0, norms = 0, opsNorms = 0, decays = 0, opsDecays = 0;
             var region = Glm5NextRuntimeGoldensTests.RunRuntime(fixture, BackendType.Cuda, _dir, spec.Script,
+                prepare: m => ((Glm5NextRuntimeModel)m).HcReadRegionDisabledForTests = true,
                 inspect: m =>
                 {
                     var x = Assert.IsType<CudaGraphExecutor>(m.GraphExecutorForTests);
@@ -72,7 +74,7 @@ public sealed class Glm5NextRuntimeCudaPathTests(ITestOutputHelper output) : IDi
                 prepare: m =>
                 {
                     var family = (Glm5NextRuntimeModel)m;
-                    family.PoolKeysRegionDisabledForTests = family.KdaDecayRegionDisabledForTests = true;
+                    family.PoolKeysRegionDisabledForTests = family.HcReadRegionDisabledForTests = family.KdaDecayRegionDisabledForTests = true;
                     Assert.IsType<CudaGraphExecutor>(family.GraphExecutorForTests).L2NormKernelDisabledForTests = true;
                 },
                 inspect: m =>
@@ -96,6 +98,82 @@ public sealed class Glm5NextRuntimeCudaPathTests(ITestOutputHelper output) : IDi
                     if (BitConverter.SingleToInt32Bits(ops.Outputs[i][j]) != BitConverter.SingleToInt32Bits(region.Outputs[i][j])) differ++;
                 Assert.True(differ == 0, $"{spec.Name} output {i}: {differ} of {ops.Outputs[i].Length} logits differ from the ops'");
             }
+        }
+    }
+
+    /// <summary>
+    /// Every hyper-connection read on direct CUDA as the legacy engine's two kernels (GraphFusion.SinkhornHcRead, stage S6b)
+    /// against the region's ops on the same executor, over every frozen case: the region engages at every site of every step
+    /// and the ops never do in the ops' run; the region computes the legacy engine's arithmetic (F32 mixes, not the ops' q8_1
+    /// product), so its outputs part from the ops' by rounding only: printed per case, and held to the lane's frozen legacy by
+    /// Glm5NextRuntimeGoldensTests.
+    /// </summary>
+    [CudaTheory]
+    [InlineData("g5n")]
+    [InlineData("g5n-f32")]
+    public void HcReadRegionOnDirectCudaRunsEverySiteAsTheLegacyKernels(string fixture)
+    {
+        foreach (Glm5NextGoldens.CaseSpec spec in Glm5NextGoldens.Cases.Where(c => c.Fixture == fixture))
+        {
+            long served = 0, opsServed = 0;
+            var region = Glm5NextRuntimeGoldensTests.RunRuntime(fixture, BackendType.Cuda, _dir, spec.Script,
+                inspect: m => served = Assert.IsType<CudaGraphExecutor>(m.GraphExecutorForTests).HcReadRegions).Result;
+            var ops = Glm5NextRuntimeGoldensTests.RunRuntime(fixture, BackendType.Cuda, _dir, spec.Script,
+                prepare: m => ((Glm5NextRuntimeModel)m).HcReadRegionDisabledForTests = true,
+                inspect: m => opsServed = Assert.IsType<CudaGraphExecutor>(m.GraphExecutorForTests).HcReadRegions).Result;
+            Assert.Equal(ops.Outputs.Count, region.Outputs.Count);
+            double worst = 0;
+            for (int i = 0; i < ops.Outputs.Count; i++)
+            {
+                double num = 0, den = 0;
+                for (int j = 0; j < ops.Outputs[i].Length; j++)
+                {
+                    double d = region.Outputs[i][j] - ops.Outputs[i][j];
+                    num += d * d;
+                    den += (double)ops.Outputs[i][j] * ops.Outputs[i][j];
+                    Assert.True(float.IsFinite(region.Outputs[i][j]), $"{spec.Name} output {i}: a non-finite logit");
+                }
+                worst = Math.Max(worst, Math.Sqrt(num / Math.Max(den, 1e-30)));
+            }
+            output.WriteLine($"{spec.Name}: {served} hyper-connection reads as the region (ops run: {opsServed}); region vs ops worst relL2 {worst:E2}");
+            Assert.True(served > 0, $"{spec.Name}: no hyper-connection read ran as the region");
+            Assert.Equal(0, opsServed);
+        }
+    }
+
+    /// <summary>
+    /// The latent head products (attn_k_b, attn_v_b) of decode-size steps on direct CUDA from the checkpoint's Q8_0 blocks with F32
+    /// operands (one grouped product a layer, stage S6b) against the F32 tensors' products on the same executor, over every frozen
+    /// case: the grouped kernel engages on the quantized fixture and its outputs part from the F32 products' by summation order
+    /// only (the same weight values; printed per case, and held to the lane's frozen legacy by Glm5NextRuntimeGoldensTests).
+    /// </summary>
+    [CudaFact]
+    public void LatentHeadBlocksOnDirectCudaTakeTheDecodeSteps()
+    {
+        foreach (Glm5NextGoldens.CaseSpec spec in Glm5NextGoldens.Cases.Where(c => c.Fixture == "g5n"))
+        {
+            long served = 0, opsServed = 0;
+            var blocks = Glm5NextRuntimeGoldensTests.RunRuntime("g5n", BackendType.Cuda, _dir, spec.Script,
+                inspect: m => served = Assert.IsType<CudaGraphExecutor>(m.GraphExecutorForTests).GroupedQ8F32Products).Result;
+            var f32 = Glm5NextRuntimeGoldensTests.RunRuntime("g5n", BackendType.Cuda, _dir, spec.Script,
+                prepare: m => ((Glm5NextRuntimeModel)m).LatentHeadBlocksDisabledForTests = true,
+                inspect: m => opsServed = Assert.IsType<CudaGraphExecutor>(m.GraphExecutorForTests).GroupedQ8F32Products).Result;
+            Assert.Equal(f32.Outputs.Count, blocks.Outputs.Count);
+            double worst = 0;
+            for (int i = 0; i < f32.Outputs.Count; i++)
+            {
+                double num = 0, den = 0;
+                for (int j = 0; j < f32.Outputs[i].Length; j++)
+                {
+                    double d = blocks.Outputs[i][j] - f32.Outputs[i][j];
+                    num += d * d;
+                    den += (double)f32.Outputs[i][j] * f32.Outputs[i][j];
+                }
+                worst = Math.Max(worst, Math.Sqrt(num / Math.Max(den, 1e-30)));
+            }
+            output.WriteLine($"{spec.Name}: {served} grouped Q8_0 head products (F32 tensors' run: {opsServed}); blocks vs F32 worst relL2 {worst:E2}");
+            Assert.True(served > 0, $"{spec.Name}: no decode step took the latent head products from the Q8_0 blocks");
+            Assert.Equal(0, opsServed);
         }
     }
 
