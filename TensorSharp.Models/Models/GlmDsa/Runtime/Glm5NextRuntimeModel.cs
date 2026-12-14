@@ -130,8 +130,9 @@ namespace TensorSharp.Models
                 if (Mesh.TensorParallel > 1 && !RankGraphs)
                     throw new NotSupportedException($"{Family} runs tensor parallelism as per-rank graphs, which this placement cannot run" +
                         (MoeOffload.IsEnabled
-                            ? ": routed experts on the host (--n-cpu-moe / --cpu-moe) are not served beside --tp. Use --layer-split N " +
-                              "with --n-cpu-moe, or --tp N with every expert on the devices."
+                            ? $": routed experts on the host (--n-cpu-moe / --cpu-moe) beside the ranks run on one node's GGML ranks " +
+                              $"(ggml_cuda, ggml_vulkan, the loopback ranks) or the tensor executors, without whole-layer stages " +
+                              $"({Mesh.Describe()} on {backend}). Use --tp N alone with them, or --layer-split N with --n-cpu-moe."
                             : $" on {backend}. Use --layer-split N."));
                 MakeAbsorbedOnDevices();
                 ValidateWeights();

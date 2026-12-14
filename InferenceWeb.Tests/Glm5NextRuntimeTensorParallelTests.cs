@@ -399,10 +399,71 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
             Assert.True(family.WeightResidencyForTests(whole) is (false, true), $"{whole} is not whole on every rank");
     }
 
-    /// <summary>Tensor parallelism beside host experts is refused at load, naming the alternatives (the family lowers only as
-    /// graphs, and per-rank graphs do not serve host-offloaded experts; the legacy ran them through its combined scheduler).</summary>
+    // ---------------------------------------------------------------- tensor parallelism beside host experts
+
+    /// <summary>
+    /// --tp 2 with the routed experts on the host (--cpu-moe; --n-cpu-moe 2: the fixture's dense layer 0 and MoE layer 1) answers
+    /// as one device with the same host experts, by the rules for a reordered sum: each hosted layer's experts run once, on the
+    /// host, over the whole stacks from the replicated FFN input, rank 0 carrying them into the block's sum and the other ranks
+    /// zeros (the legacy ran --tp beside --n-cpu-moe through its combined scheduler); the shared expert and the rest split as
+    /// without host experts.
+    /// </summary>
+    [Theory]
+    [InlineData("g5n/sparse", 0)]
+    [InlineData("g5n-f32/decode", 0)]
+    [InlineData("g5n/spec-rollback", 2)]
+    public void RanksBesideHostExpertsMatchOneDeviceOnTheManagedBackend(string caseName, int layers)
+        => RanksBesideHostExperts(BackendType.Cpu, caseName, layers);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData("g5n/sparse", 0)]
+    [InlineData("g5n-f32/decode", 0)]
+    [InlineData("g5n/spec-rollback", 2)]
+    public void RanksBesideHostExpertsMatchOneDeviceOnGgmlCpuLoopbackRanks(string caseName, int layers)
+        => RanksBesideHostExperts(BackendType.GgmlCpu, caseName, layers);
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("g5n/sparse", 0)]
+    [InlineData("g5n/spec-rollback", 2)]
+    public void RanksBesideHostExpertsMatchOneDeviceOnGgmlMetalLoopbackRanks(string caseName, int layers)
+        => RanksBesideHostExperts(BackendType.GgmlMetal, caseName, layers);
+
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
+    [InlineData("g5n/sparse", 0)]
+    [InlineData("g5n-f32/decode", 0)]
+    [InlineData("g5n/spec-rollback", 2)]
+    public void RanksBesideHostExpertsMatchOneDeviceOnGgmlCuda(string caseName, int layers)
+        => RanksBesideHostExperts(BackendType.GgmlCuda, caseName, layers);
+
+    [GgmlTheory(BackendType.GgmlVulkan, Devices = 2)]
+    [InlineData("g5n/sparse", 0)]
+    [InlineData("g5n/spec-rollback", 2)]
+    public void RanksBesideHostExpertsMatchOneDeviceOnGgmlVulkan(string caseName, int layers)
+        => RanksBesideHostExperts(BackendType.GgmlVulkan, caseName, layers);
+
+    private void RanksBesideHostExperts(BackendType backend, string caseName, int layers)
+    {
+        using IDisposable hosted = layers == 0 ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : MoeCpuOffloadConfig.LayersForCurrentFlowInTests(layers);
+        long hostRoutes = 0;
+        Compare($"{caseName} tp 2 beside host experts ({(layers == 0 ? "--cpu-moe" : $"--n-cpu-moe {layers}")})", caseName, backend,
+            forced => Run(caseName, backend, 2, forced: forced, inspect: m =>
+            {
+                int offloaded = Enumerable.Range(0, m.Config.NumLayers).Count(m.IsExpertLayerOffloadedForTests);
+                Assert.True(offloaded > 0, $"{caseName}: no layer's experts on the host");
+                hostRoutes = backend is BackendType.Cpu ? m.Census.Paths.HostExpertOps
+                    : Enumerable.Range(1, m.Config.NumLayers - 1).Where(m.IsExpertLayerOffloadedForTests)
+                        .Sum(l => m.RoutingCountsForTests(l)?.Sum(r => (long)r) ?? 0);
+            }), oneDeviceIsTheReference: true);
+        Assert.True(hostRoutes > 0, $"{caseName} on {backend}: no route ran on the host beside the ranks");
+        output.WriteLine($"{caseName} on {backend}: {hostRoutes} host-expert ops / routes beside the ranks");
+    }
+
+    /// <summary>A placement whose ranks cannot run host experts (whole-layer stages of ranks: a hybrid's stage threads run a
+    /// stage's seams) is refused at load, naming the alternatives. The legacy refuses every hybrid at load (its contract's
+    /// HybridParallel gap, "GLM runs --tp and --layer-split as separate placement modes"; glm-b 2026-12-14, with and without
+    /// --n-cpu-moe 10), so no placement it served is refused here.</summary>
     [Fact]
-    public void RanksBesideHostExpertsAreRefusedAtLoad()
+    public void AHybridBesideHostExpertsIsRefusedAtLoad()
     {
         Directory.CreateDirectory(_dir);
         string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
@@ -410,7 +471,7 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
         using IDisposable hosted = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
         var ex = Assert.Throws<NotSupportedException>(() =>
         {
-            using ModelBase model = GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.Cpu, 2, new SimulatedDeviceGroup(2));
+            using ModelBase model = GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.Cpu, 2, new SimulatedDeviceGroup(4), 2);
         });
         Assert.Contains("--n-cpu-moe", ex.Message);
         output.WriteLine(ex.Message);

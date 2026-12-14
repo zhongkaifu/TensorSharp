@@ -163,7 +163,7 @@ namespace TensorSharp.Models
         /// the host, and the executor runs ranks of <paramref name="tp"/> devices over the mesh's stages. The group is this
         /// process's own devices, or this node's ranks of a distributed group (<see cref="DistributedRanksServe"/>).</summary>
         private bool RankGraphsServe(int tp)
-            => GraphLoweringEnabled && AttentionLowers && RanksLower && !MoeOffload.IsEnabled
+            => GraphLoweringEnabled && AttentionLowers && RanksLower && (!MoeOffload.IsEnabled || RankedHostExpertsServe)
                && StepAdapter == null
                && (OwnsTheMeshRanks
                    ? ExecutorFor(_mesh.Allocator(0, 0)) switch
@@ -173,6 +173,26 @@ namespace TensorSharp.Models
                        _ => false,
                    }
                    : DistributedRanksServe());
+
+        /// <summary>
+        /// Whether per-rank graphs serve host-offloaded experts (<c>--n-cpu-moe</c> / <c>--cpu-moe</c> beside <c>--tp</c>): each
+        /// rank's graph pauses at the same seams (<see cref="GraphOp.MoeHostExperts"/> marked as a summed partial), the routed
+        /// experts of a hosted layer are computed once on the host from the replicated FFN input over the whole stacks (not
+        /// sharded), rank 0 carrying them into the block's sum and every other rank zeros; the shared expert and everything else
+        /// split as without host experts. GGML's ranked runner on one node (tsg::tp_execute_plans' host seam: ggml_cuda's and
+        /// ggml_vulkan's devices and the loopback ranks) and the tensor executors' lockstep ranks (the managed executor, the CUDA
+        /// executor). Not across nodes, and not where a family's step adapter or a hybrid's stages run them (the stage threads
+        /// run a stage's seams).
+        /// </summary>
+        private bool RankedHostExpertsServe
+            => LayerSplitGroup == null && _mesh.Stages == 1 && !(_tpGroup?.NodeCount > 1)
+               && ExecutorFor(_mesh.Allocator(0, 0)) is TensorGraphExecutor
+                   or GgmlGraphExecutor { Backend: GgmlBackendType.Cuda or GgmlBackendType.Vulkan or GgmlBackendType.Cpu or GgmlBackendType.Metal };
+
+        /// <summary>Whether <paramref name="name"/> is a routed-expert stack of a layer whose experts the host serves.</summary>
+        private bool HostServedLayerWeight(string name)
+            => MoeOffload.IsEnabled && LayerSplitPlan.TryGetLayer(name, out int layer) && layer < Config.NumLayers
+               && IsExpertLayerOffloaded(layer);
 
         /// <summary>Whether the mesh's ranks are this process's whole group: a local group's (its global degree is the mesh's,
         /// from offset 0), or a pipeline node's local devices (each stage's ranks reducing within the node).</summary>
@@ -466,6 +486,9 @@ namespace TensorSharp.Models
                 }
                 Matrix(p + "ffn_down.weight", WeightRole.FeedForwardDown, l, WeightShardAxis.InputColumns);
                 if (!(_rankGraphs && _moeLayer[l])) continue;
+                // A host-served layer's routed experts stay whole (one host seam computes them, RankedHostExpertsServe); its
+                // shared expert splits as a resident layer's.
+                bool hostServed = IsExpertLayerOffloaded(l);
                 // Each routed expert and the shared expert split by their width, like a dense feed-forward: every rank runs
                 // every selected expert's slice. GGML's mul_mat_id reads one stacked tensor, so there each rank gets its own
                 // stack; other executors take the members one at a time. A fused [gate | up] stack (Gemma 4's
@@ -481,7 +504,8 @@ namespace TensorSharp.Models
                     foreach (string member in _stackedExpertMemberNames.Where(n => n.StartsWith(prefix, StringComparison.Ordinal)))
                         specs.Add(new WeightShardSpec(member, role, l, axis, WeightStorage.ExpertMember, Halves: halves));
                 }
-                if (IsGgmlBackend)
+                if (hostServed) { }
+                else if (IsGgmlBackend)
                 {
                     if (fusedExperts)
                         Stack(p + "ffn_gate_up_exps.weight", WeightRole.ExpertGateUp, WeightShardAxis.OutputRows, halves: true);
@@ -513,6 +537,7 @@ namespace TensorSharp.Models
                 Matrix(p + "ffn_down_shexp.weight", WeightRole.SharedExpertDown, l, downAxis);
                 // Per-expert biases of the gate and up rows (GPT-OSS's ffn_{gate,up}_exps.bias, [E, ff]): each rank's slice of
                 // every expert's width, as its stacks'. The down bias stays whole: a family adds it on rank 0 only.
+                if (hostServed) continue;
                 specs.Add(new WeightShardSpec(p + "ffn_gate_exps.bias", WeightRole.ExpertBias, l, WeightShardAxis.OutputRows, WeightStorage.ExpertBias));
                 specs.Add(new WeightShardSpec(p + "ffn_up_exps.bias", WeightRole.ExpertBias, l, WeightShardAxis.OutputRows, WeightStorage.ExpertBias));
             }

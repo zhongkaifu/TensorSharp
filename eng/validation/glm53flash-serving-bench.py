@@ -67,6 +67,10 @@ PLACEMENTS = {
     # The "-auto" variant leaves the placement to the runtime's planner (the legacy refuses it and names --n-cpu-moe).
     "ggml_cuda-ls3-ncpumoe10": (["--backend", "ggml_cuda", "--layer-split", "3", "--n-cpu-moe", "10"], {}),
     "ggml_cuda-ls3-auto": (["--backend", "ggml_cuda", "--layer-split", "3"], {}),
+    # Two A40s (UD-Q3_K_XL needs about 62 GiB of experts in host memory there): --tp with host experts (the legacy's combined
+    # scheduler; the runtime's per-rank graphs with one host seam a hosted layer) and the layer split with them.
+    "ggml_cuda-tp2-ncpumoe24": (["--backend", "ggml_cuda", "--tp", "2", "--n-cpu-moe", "24"], {}),
+    "ggml_cuda-ls2-ncpumoe24": (["--backend", "ggml_cuda", "--layer-split", "2", "--n-cpu-moe", "24"], {}),
     "cuda-ls4-ncpumoe4": (["--backend", "cuda", "--layer-split", "4", "--n-cpu-moe", "4"], {}),
     # The hybrid (two whole-layer stages of two ranks): the runtime's; the legacy refuses --tp with --layer-split.
     "ggml_cuda-ls2-tp2": (["--backend", "ggml_cuda", "--layer-split", "2", "--tp", "2"], {}),

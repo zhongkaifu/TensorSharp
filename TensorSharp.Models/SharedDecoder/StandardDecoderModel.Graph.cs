@@ -5035,7 +5035,12 @@ namespace TensorSharp.Models
                 // A clamped SwiGLU (DeepSeek V4.1) is the op's activation 4 at fp[1] = the limit (the native seam refuses it
                 // with outer scales).
                 long activation = limit > 0f ? 4 : 0;
-                ReadOnlySpan<long> ip = scaleMask != 0 ? stackalloc long[] { layer, activation, 0, 0, 0, scaleMask }
+                // A tensor-parallel rank's seam (ip[6], RankedHostExperts): the experts' output joins the rank's partial the ranks
+                // sum, so it is computed once, rank 0 carrying it (1) and every other rank zeros (2): GGML's ranked runner computes
+                // the seam from rank 0's inputs and zeros the others' itself; the tensor executors skip it on the other ranks.
+                long ranked = step.Rank >= 0 && step.Degree > 1 ? step.ShardRank == 0 ? 1 : 2 : 0;
+                ReadOnlySpan<long> ip = ranked != 0 ? stackalloc long[] { layer, activation, 0, 0, 0, scaleMask, ranked }
+                    : scaleMask != 0 ? stackalloc long[] { layer, activation, 0, 0, 0, scaleMask }
                     : activation != 0 ? stackalloc long[] { layer, activation } : stackalloc long[] { layer };
                 ReadOnlySpan<float> fp = limit > 0f ? stackalloc float[] { 0f, limit } : default;
                 output = step.Op(GraphOp.MoeHostExperts, operands[..count], ip, fp);
@@ -5702,7 +5707,9 @@ namespace TensorSharp.Models
             public int Experts(string name)
             {
                 if (_weights.TryGetValue(name, out int node)) return node;
-                if (Rank >= 0 && _m._mesh.TensorParallel > 1)
+                // A host-served layer's stacks are whole on the host under tensor parallelism too (one seam computes them,
+                // RankedHostExperts).
+                if (Rank >= 0 && _m._mesh.TensorParallel > 1 && !_m.HostServedLayerWeight(name))
                 {
                     IGraphExpertWeights shard = _m.RankExpertSet(name, Rank) ?? throw Reject($"experts '{name}' have no shards for rank {Rank}");
                     // ggml-cpu's ranks (loopback) read the slices' host bytes in place; a device's ranks their preloaded copy by key.
