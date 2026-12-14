@@ -433,8 +433,9 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// streamed the whole layer (staged from the slots and the file) into the same GEMM. Same kernels on the same rows of
     /// the same expert bytes, the routes summed in route order once: the prompt answers bit for bit as the untiered stream,
     /// with fixed slots only and with a window holding some experts, and the decode steps after it as the stream on the
-    /// same tier (<c>TS_HOST_MOE_PROMPT_COLD=0</c>, and by default, until real weights measured it). <c>TS_HOST_MOE_PROMPT_COLD=device</c>
-    /// takes it; <c>TS_HOST_MOE_TIER_MAX_ROWS=64</c> puts the 160-token prompt past the window's split.</summary>
+    /// same tier (<c>TS_HOST_MOE_PROMPT_COLD=0</c>). The conveyor takes such a span by default (Q2_0 experts, from 128 rows), as
+    /// <c>TS_HOST_MOE_PROMPT_COLD=device</c> asks; <c>TS_HOST_MOE_TIER_MAX_ROWS=64</c> puts the 160-token prompt past the
+    /// window's split for the asked arm too.</summary>
     [GgmlFact(BackendType.GgmlMetal)]
     public void TieredExperts_PromptConveyor_AnswersAsTheStream_Metal()
     {
@@ -473,9 +474,10 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
                 $"off: {offSpans} spans; by default: {defaultSpans}");
             if (spans != 8) failures.Add($"{label}: {spans} of the 8 layers' prompt spans took the conveyor");
             if (coldExperts <= 0 || bytes <= 0) failures.Add($"{label}: no cold expert was read ({coldExperts}, {bytes} bytes)");
-            if (offSpans != 0 || defaultSpans != 0) failures.Add($"{label}: {offSpans} spans conveyed with TS_HOST_MOE_PROMPT_COLD=0, {defaultSpans} by default");
+            if (offSpans != 0) failures.Add($"{label}: {offSpans} spans conveyed with TS_HOST_MOE_PROMPT_COLD=0");
+            if (defaultSpans != 8) failures.Add($"{label}: {defaultSpans} of the 8 layers' spans conveyed by default");
             for (int i = 0; i < byDefault.Length; i++)
-                if (!byDefault[i].AsSpan().SequenceEqual(streamed[i])) failures.Add($"{label}: row {i} by default differs from the stream");
+                if (!byDefault[i].AsSpan().SequenceEqual(conveyed[i])) failures.Add($"{label}: row {i} by default differs from the conveyor asked for");
             if (!conveyed[0].AsSpan().SequenceEqual(stream[0])) failures.Add($"{label}: the prompt's logits differ from the untiered stream's");
             if (!streamed[0].AsSpan().SequenceEqual(stream[0])) failures.Add($"{label}: the tiered stream's prompt differs from the untiered one");
             for (int i = 1; i < conveyed.Length; i++)

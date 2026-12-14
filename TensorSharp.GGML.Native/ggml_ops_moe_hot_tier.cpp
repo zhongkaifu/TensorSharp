@@ -820,20 +820,26 @@ namespace tsg
     // staging records (no RAM tier, no copy), half the staging at a time while the other half computes, from files reopened
     // with F_NOCACHE / F_RDAHEAD 0 by a pool of readers (ggml_ops_moe_expert_io.cpp's explicit reads).
     //
-    // Here: a prompt span of a tiered layer keeps its tier. The routes of the experts its slots hold (fixed or window) run
+    // Here: a prompt span of a tiered layer (by default one of 128 rows or more of Q2_0 experts, where the window split and the
+    // stream had run it) keeps its tier. The routes of the experts its slots hold (fixed or window) run
     // from the slots; the cold experts the span is likely to route were read ahead while the accelerator worked up to the
     // seam (moe_prompt_conveyor_prefetch, Magnitude's cross-layer prefetch for prompt groups), and the rest are read a group
     // at a time into one half of a staging buffer while the accelerator computes the passes before. Every route runs on
-    // Strata's grouped expert GEMM (tsm conveyor_*). Before, a span wider than the window split (kHostMoeHotTierWindowMaxRows)
-    // streamed the layer whole: the next layer's stacks staged into a buffer the size of a layer (~0.72 GB for Flash Next's
+    // Strata's grouped expert GEMM (tsm conveyor_*); the span's most-routed cold experts seed the window for the decode after it.
+    // Before, a span up to the window split (kHostMoeHotTierWindowMaxRows) read its misses into the window and computed the
+    // tier's routes on MUL_MAT_ID (the rest streamed), and a wider one streamed the layer whole: the next layer's stacks staged into a buffer the size of a layer (~0.72 GB for Flash Next's
     // ISTA Q2_0), the experts the fixed slots hold copied over from them and the rest read from the file, then the GEMM over
-    // all of it. The arithmetic is the same (the same kernels on the same rows of the same expert bytes, the routes summed
-    // in route order once), so the span answers bit for bit as the stream did. Formats the grouped GEMM does not take run
-    // the same passes on ggml-metal's MUL_MAT_ID (conveyor_generic_pass). Taken where TS_HOST_MOE_PROMPT_COLD=device (or a
-    // tier's test mode 3) asks for it; the stream otherwise.
+    // all of it. Past the split the arithmetic is the stream's (the same kernels on the same rows of the same expert bytes, the
+    // routes summed in route order once), so such a span answers bit for bit as it did; up to it the grouped GEMM's replaces
+    // MUL_MAT_ID's. Formats the grouped GEMM does not take run the same passes on ggml-metal's MUL_MAT_ID
+    // (conveyor_generic_pass) where TS_HOST_MOE_PROMPT_COLD=device asks for it, the old paths otherwise.
+    // TS_HOST_MOE_PROMPT_COLD=0 keeps the old paths for every format.
     namespace
     {
         constexpr int kConveyorGroup = 32;   // cold experts a staging half holds (~44 MB of Flash Next's Q2_0)
+        // The narrowest prompt span the conveyor takes by default (Q2_0 tiers): Flash Next on the M5 Pro, a 1,955-row span
+        // conveyed against split through the window (ab/flashnext-abba).
+        constexpr int kConveyorMinRows = 128;
 
         struct ConveyorStaging
         {
@@ -889,8 +895,7 @@ namespace tsg
         if (g_backend_type != BACKEND_TYPE_METAL || !tier.cpu_visible || tier.buffer == nullptr) return false;
         const int mode = tier.prompt_mode >= 0 ? tier.prompt_mode : moe_prompt_cold_mode();
         const int from = moe_stream_rows_threshold();
-        // Up to the window's split (host_moe_tier_max_rows) the span keeps that path; past it the conveyor takes it.
-        if (mode == 0 || from <= 0 || hm.seq_len < from || hm.seq_len <= host_moe_tier_max_rows(tier)) return false;
+        if (mode == 0 || from <= 0 || hm.seq_len < from) return false;
         if (hm.up_data == nullptr || hm.activation != 0 || hm.has_expert_scales() || hm.up_scales != nullptr
             || hm.gate_bias != nullptr || hm.up_bias != nullptr || hm.down_bias != nullptr || hm.q8_nvfp4_activations)
             return false;
@@ -901,10 +906,18 @@ namespace tsg
             || tier.type[2] != hm.down_type || tier.stride[0] != tier.stride[1]
             || tier.source[0] != hm.gate_data || tier.source[1] != hm.up_data || tier.source[2] != hm.down_data)
             return false;
-        // Where asked for (TS_HOST_MOE_PROMPT_COLD=device, or a tier's test mode 3) until real weights measured it: Strata's
-        // grouped GEMM where it takes the format (Q2_0), otherwise every pass on ggml-metal's MUL_MAT_ID (conveyor_generic_pass).
+        // By default where Strata's grouped GEMM takes the experts (Q2_0, measured on Flash Next) from kConveyorMinRows rows: the
+        // window split below that. Other formats run every pass on ggml-metal's MUL_MAT_ID (conveyor_generic_pass), which no real
+        // model has measured yet: only where asked for (TS_HOST_MOE_PROMPT_COLD=device, or a tier's test mode 3), past the
+        // window's split (host_moe_tier_max_rows). TS_HOST_MOE_TIER_MAX_ROWS moves the split either way (tests).
         const char* e = std::getenv("TS_HOST_MOE_PROMPT_COLD");
-        return tier.prompt_mode == 3 || (e != nullptr && std::strcmp(e, "device") == 0);
+        const bool asked = tier.prompt_mode == 3 || (e != nullptr && std::strcmp(e, "device") == 0);
+        const bool grouped = tsm::moe_mm_supported(g_backend, hm.gate_type, hm.up_type, hm.down_type, hm.hidden, hm.n_ff,
+                                                   hm.num_experts, hm.n_used);
+        if (!asked && !grouped) return false;
+        const bool split_set = std::getenv("TS_HOST_MOE_TIER_MAX_ROWS") != nullptr;
+        const int widest_split = asked || split_set ? host_moe_tier_max_rows(tier) : kConveyorMinRows - 1;
+        return hm.seq_len > widest_split;
     }
 
     namespace
@@ -1135,6 +1148,59 @@ namespace tsg
         static thread_local std::vector<std::size_t> len;
         static thread_local std::vector<std::uint8_t*> dst;
         // Group g's experts read into staging half `base` (false: a read failed).
+        // Magnitude's prompt groups seed the bank by rank: the span's most-routed cold experts (read ahead or conveyed) are copied
+        // into the window slots the span does not read, the least recently used first, as their bytes arrive, so the decode steps
+        // after a prompt find them in place - as the window split had left the prompt's misses there. A slot this span's held
+        // pass reads is never one of them, and the plan above is built: the copies change what later steps read, not this span.
+        static thread_local std::vector<int> seed_slot;     // per expert: the window slot it seeds, or -1
+        seed_slot.assign(static_cast<std::size_t>(n_exp), -1);
+        if (tier.count > tier.fixed)
+        {
+            static thread_local std::vector<int> victims;
+            static thread_local std::vector<std::pair<int, int>> ranked;
+            victims.clear();
+            ranked.clear();
+            for (int s2 = tier.fixed; s2 < tier.count; ++s2)
+            {
+                const int old = tier.expert_of[static_cast<std::size_t>(s2)];
+                if (old < 0 || count[static_cast<std::size_t>(old)] == 0) victims.push_back(s2);
+            }
+            std::sort(victims.begin(), victims.end(), [&](int a, int b) {
+                return tier.last_use[static_cast<std::size_t>(a)] < tier.last_use[static_cast<std::size_t>(b)]; });
+            for (int e = 0; e < n_exp; ++e)
+                if (count[static_cast<std::size_t>(e)] > 0 && pass_of[static_cast<std::size_t>(e)] >= 1)
+                    ranked.emplace_back(count[static_cast<std::size_t>(e)], e);
+            std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second); });
+            const std::size_t n = std::min(victims.size(), ranked.size());
+            for (std::size_t i = 0; i < n; ++i) seed_slot[static_cast<std::size_t>(ranked[i].second)] = victims[i];
+        }
+        auto* tier_base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(tier.buffer));
+        int seeded = 0;
+        // Expert e's gate / up / down bytes at parts[] (host-visible staging) into its window slot, if it seeds one.
+        auto seed = [&](int e, const std::uint8_t* const parts[3]) {
+            const int slot = seed_slot[static_cast<std::size_t>(e)];
+            if (slot < 0) return;
+            for (int p = 0; p < 3; ++p)
+                std::memcpy(tier_base + tier.offset[p] + static_cast<std::size_t>(slot) * tier.stride[p], parts[p], tier.stride[p]);
+            const int old = tier.expert_of[static_cast<std::size_t>(slot)];
+            if (old >= 0) tier.slot_of[static_cast<std::size_t>(old)] = -1;
+            tier.expert_of[static_cast<std::size_t>(slot)] = e;
+            tier.slot_of[static_cast<std::size_t>(e)] = slot;
+            tier.last_use[static_cast<std::size_t>(slot)] = ++tier.clock;
+            ++seeded;
+        };
+        if (ahead)
+        {
+            auto* fb = static_cast<const std::uint8_t*>(ggml_backend_buffer_get_base(f.buf));
+            for (int e : by_pass[1])
+            {
+                const std::size_t j = static_cast<std::size_t>(local[static_cast<std::size_t>(e)]);
+                const std::uint8_t* parts[3] = { fb + f.part_off[0] + j * f.stride[0], fb + f.part_off[1] + j * f.stride[1],
+                    fb + f.part_off[2] + j * f.stride[2] };
+                seed(e, parts);
+            }
+        }
         auto read_group = [&](int g, std::uint8_t* base) {
             const std::vector<int>& members = by_pass[static_cast<std::size_t>(g) + 2];
             src.clear(); len.clear(); dst.clear();
@@ -1149,8 +1215,14 @@ namespace tsg
             const auto tr = std::chrono::steady_clock::now();
             const bool done = host_expert_io_read_slices(src.data(), len.data(), dst.data(), static_cast<int>(src.size()));
             read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
-            if (!done) set_last_error("MoE prompt conveyor: reading a group's experts failed.");
-            return done;
+            if (!done) { set_last_error("MoE prompt conveyor: reading a group's experts failed."); return false; }
+            for (std::size_t j = 0; j < members.size(); ++j)
+            {
+                const std::uint8_t* parts[3] = { base + part_off[0] + j * stride[0], base + part_off[1] + j * stride[1],
+                    base + part_off[2] + j * stride[2] };
+                seed(members[j], parts);
+            }
+            return true;
         };
         const bool use_mm = tsm::moe_mm_supported(backend, hm.gate_type, hm.up_type, hm.down_type, hm.hidden, hm.n_ff,
                                                   hm.num_experts, hm.n_used);
@@ -1340,10 +1412,11 @@ namespace tsg
         {
             std::fprintf(stderr, "[HOSTMOE-PROMPT-COLD] layer=%d rows=%d routes=%zu experts=%d | host 0 experts 0 routes 0.0 ms"
                 " | device %zu experts %zu routes %.1f MiB %.1f ms | total %.1f ms | held %d experts %zu routes, read ahead %d "
-                "of %zu (conveyor, %d groups)\n", hm.layer, T, entries, held_experts + ahead_experts + static_cast<int>(cold.size()),
-                cold.size() + static_cast<std::size_t>(ahead_experts), entries - held_routes, read_bytes / 1048576.0, read_ms,
+                "of %zu, %d seeded into the window (conveyor, %d groups)\n", hm.layer, T, entries,
+                held_experts + ahead_experts + static_cast<int>(cold.size()), cold.size() + static_cast<std::size_t>(ahead_experts),
+                entries - held_routes, read_bytes / 1048576.0, read_ms,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), held_experts,
-                held_routes, ahead_experts, ahead ? f.experts.size() : std::size_t(0), groups);
+                held_routes, ahead_experts, ahead ? f.experts.size() : std::size_t(0), seeded, groups);
             std::fflush(stderr);
         }
         return true;
