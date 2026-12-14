@@ -153,11 +153,16 @@ namespace TensorSharp.Models
             finally { copies.Clear(); }
         }
 
-        protected override void OnGraphCacheCleared()
+        protected override void OnGraphCacheCleared() => DropCommitGraphs();
+
+        private void DropCommitGraphs()
         {
             foreach (IGraphPlan g in _commitGraphs.Values) g.Dispose();
             _commitGraphs.Clear();
         }
+
+        /// <summary>Tests: the commit programs kept (<see cref="RunRecurrentCommitGraph"/>).</summary>
+        internal int CommitGraphsForTests => _commitGraphs.Count;
 
         /// <summary>Set the active request's recurrent states to those after <paramref name="kept"/> rows of
         /// the last <paramref name="rows"/>-row verify, from its verify buffers (0 rows: the live state is
