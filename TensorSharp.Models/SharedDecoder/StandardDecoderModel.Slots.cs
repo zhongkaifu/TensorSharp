@@ -1411,11 +1411,10 @@ namespace TensorSharp.Models
             Slot[] calls = BeginSlotReplayCalls(requestIds, chunks, starts);
             try { return TryForwardSlotsInCalls(requestIds, chunks, starts, outLogits, features, rowIO); }
             // Every retry in smaller pieces found no memory for some of them: the rows each request ran (pieces before the
-            // failing one may have), so the executor completes those and takes the rest again later.
-            // Not where experts run at host seams: DeepSeek V4.1's tiers, kept running after a step found no memory, asserted in
-            // host_moe_split_hot_routes on their next prompt step (its MoE-stream graph left on the CPU path without buffers), so
-            // their requests fail with the step as before.
-            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && !AnyExpertLayerOffloaded())
+            // failing one may have), so the executor completes those and takes the rest again later. (Models whose experts run
+            // at host seams too: their seams no longer write a tensor the step's graph left without memory - DeepSeek V4.1's
+            // tiers had asserted in host_moe_split_hot_routes on the step after one that found no memory.)
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
             {
                 throw new DeviceMemoryExhaustedException(ex.Message, ex is DeviceMemoryExhaustedException inner ? inner.InnerException ?? ex : ex,
                     RowsRunSince(requestIds, lengths));
@@ -1488,7 +1487,7 @@ namespace TensorSharp.Models
                     // learns each request's rows from its slot, DeviceMemoryExhaustedException.RowsRun).
                     bool first;
                     try { first = ForwardPart(0, half); }
-                    catch (InvalidOperationException part) when (IsGraphAllocationFailure(part) && !AnyExpertLayerOffloaded())
+                    catch (InvalidOperationException part) when (IsGraphAllocationFailure(part))
                     {
                         try { ForwardPart(half, requestIds.Count - half); }
                         catch (InvalidOperationException other) when (IsGraphAllocationFailure(other)) { }
@@ -1733,11 +1732,11 @@ namespace TensorSharp.Models
         private int PromptRowsWithinRoom(IReadOnlyList<int[]> chunks)
         {
             bool stand = GraphCacheDeviceMemoryForTests != null;
-            // Not where experts run at host seams: DeepSeek V4.1's tiers, whose prompt rounds stream their experts through the
-            // MoE-stream arena, asserted in host_moe_split_hot_routes (a staged tensor without a buffer) once their steps were
-            // narrowed to the device's room; such a step keeps its own halving.
+            // (Also where experts run at host seams: DeepSeek V4.1's tiers had asserted in host_moe_split_hot_routes once their
+            // steps were narrowed - a narrower round's replay cut left a layer's tier part out of the step's graph, and the seam
+            // wrote it; the seam now computes such a layer untiered.)
             if (_promptBytesPerRow <= 0 || !(BoundsReplayGraphsByDeviceRoom || stand) || CanonicalGreedyPrefillChunk > 0
-                || HasPendingMedia || _pendingPositionTable != null || AnyExpertLayerOffloaded() || !PromptStep(chunks, out int rows))
+                || HasPendingMedia || _pendingPositionTable != null || !PromptStep(chunks, out int rows))
                 return int.MaxValue;
             (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : DeviceMemoryProbe();
             if (memory is not { Total: > 0 } m) return int.MaxValue;

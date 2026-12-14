@@ -996,6 +996,138 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         Assert.True(failures.Count == 0, "v41 on ggml_cuda: " + string.Join("; ", failures));
     }
 
+    /// <summary>
+    /// A host-MoE seam never reads or writes a step-graph tensor without memory (ggml aborts the process there: "tensor
+    /// buffer not set"). DeepSeek V4.1 on an A40 (tiers on all 40 layers) aborted in host_moe_split_hot_routes at four
+    /// concurrent requests: a prompt piece before YOCO's replay start runs the later layers over one kept row, the step needs
+    /// no tier part there, the allocator placed none, and the seam wrote its slots. Here a 700-token prompt under YOCO runs
+    /// such a piece (rows 0-511 of a call whose replay starts at 560) with every layer tiered: the seams compute those layers
+    /// untiered, and the rows answer as the untiered model's do.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void AReplayCutPieceWithoutItsTierPartAnswersWithoutAbortOnGgmlCuda()
+    {
+        const BackendType backend = BackendType.GgmlCuda;
+        int[] prompt = DeepSeekGoldens.Tokens(700, 0x5E1D7u);
+        int[] next = DeepSeekGoldens.Tokens(3, 0x2C4B9u);
+        List<float[]> Rows(bool tiered)
+        {
+            using IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+            using StandardDecoderModel model = Create("v41", null, backend, _dir, yoco: true);
+            if (tiered) Assert.True(model.RegisterExpertTiersForTests(Dsv41PrefillSplitFixture.Experts / 2, 0) > 0, "no layer took a tier");
+            var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+            foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+            return rows;
+        }
+        List<float[]> untiered = Rows(false);
+        long before = GgmlBasicOps.HostMoeSeamGuards()[0];
+        List<float[]> tiered = Rows(true);
+        long untieredSeams = GgmlBasicOps.HostMoeSeamGuards()[0] - before;
+        double worst = 0;
+        for (int i = 0; i < tiered.Count; i++)
+        {
+            Assert.All(tiered[i], v => Assert.True(float.IsFinite(v)));
+            worst = Math.Max(worst, RelL2(tiered[i], untiered[i]));
+        }
+        output.WriteLine($"v41 yoco on ggml_cuda, tiered: {untieredSeams} seam(s) computed untiered for a missing tier part; rows {worst:E3} from the untiered model's");
+        Assert.True(untieredSeams > 0, "the prompt ran no seam without its tier part: the test no longer reaches the case");
+        Assert.True(worst <= 0.1, $"tiered rows {worst:E3} from the untiered model's (bound 1.0E-001)");
+    }
+
+    /// <summary>
+    /// Forced allocation and placement failures at the host-MoE seams (TSGgml_HostMoeInjectSeamFaults) of a tiered V4.1
+    /// prompt and its decode steps on ggml_cuda: a step graph without the tier part, the prompt conveyor's device staging
+    /// and the MoE-stream graphs failing to allocate each take their fallback and answer as the unhindered model does
+    /// (within the host arithmetic's near-tie bound, ClampedTiers'); a seam whose inputs have no memory fails its step with
+    /// the graph-allocation error the runtime retries ("failed to allocate the graph's compute memory"), not an abort, and
+    /// the model serves the next request.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void HostSeamAllocationFailuresFallBackOrFailCleanlyOnGgmlCuda()
+    {
+        const BackendType backend = BackendType.GgmlCuda;
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u);
+        int[] next = DeepSeekGoldens.Tokens(3, 0x4B7D1u);
+        StandardDecoderModel Tiered(IDisposable[] scope)
+        {
+            scope[0] = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+            StandardDecoderModel model = Create("v41", null, backend, _dir);
+            Assert.True(model.RegisterExpertTiersForTests(Dsv41PrefillSplitFixture.Experts / 2, 0) > 0, "no layer took a tier");
+            return model;
+        }
+        List<float[]> Serve(StandardDecoderModel model)
+        {
+            model.ResetKVCache();
+            var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+            foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+            return rows;
+        }
+        var scope = new IDisposable[1];
+        try
+        {
+            List<float[]> reference;
+            try
+            {
+                using StandardDecoderModel model = Tiered(scope);
+                reference = Serve(model);
+            }
+            finally { scope[0]?.Dispose(); }
+            var failures = new List<string>();
+            foreach (var fault in new[] { GgmlBasicOps.HostMoeSeamFault.TierUnplaced, GgmlBasicOps.HostMoeSeamFault.StagingAllocation,
+                         GgmlBasicOps.HostMoeSeamFault.StreamAllocation })
+            {
+                long[] guardsBefore = GgmlBasicOps.HostMoeSeamGuards();
+                List<float[]> rows;
+                try
+                {
+                    using StandardDecoderModel model = Tiered(scope);
+                    GgmlBasicOps.HostMoeInjectSeamFaults(fault, int.MaxValue);
+                    rows = Serve(model);
+                }
+                finally { GgmlBasicOps.HostMoeInjectSeamFaults(fault, 0); scope[0]?.Dispose(); }
+                long untiered = GgmlBasicOps.HostMoeSeamGuards()[0] - guardsBefore[0];
+                double worst = 0;
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    if (!rows[i].All(float.IsFinite)) failures.Add($"{fault}: row {i} is not finite");
+                    worst = Math.Max(worst, RelL2(rows[i], reference[i]));
+                }
+                output.WriteLine($"{fault}: rows {worst:E3} from the unhindered model's; {untiered} seam(s) computed untiered");
+                if (!(worst <= 0.1)) failures.Add($"{fault}: rows {worst:E3} from the unhindered model's (bound 1.0E-001)");
+                if (fault == GgmlBasicOps.HostMoeSeamFault.TierUnplaced && untiered <= 0) failures.Add("TierUnplaced: no seam computed untiered");
+            }
+
+            try
+            {
+                using StandardDecoderModel model = Tiered(scope);
+                {
+                    long failedBefore = GgmlBasicOps.HostMoeSeamGuards()[2];
+                    model.ResetKVCache();
+                    GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.InputsUnplaced, 1);
+                    InvalidOperationException error;
+                    try { error = Assert.ThrowsAny<InvalidOperationException>(() => model.Forward(prompt)); }
+                    finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.InputsUnplaced, 0); }
+                    output.WriteLine($"InputsUnplaced: {error.Message}");
+                    if (!error.Message.Contains("failed to allocate the graph's compute memory", StringComparison.Ordinal))
+                        failures.Add($"InputsUnplaced: the step failed with \"{error.Message}\", not as a graph's compute allocation");
+                    if (GgmlBasicOps.HostMoeSeamGuards()[2] <= failedBefore) failures.Add("InputsUnplaced: no seam reported the failure");
+                    List<float[]> after = Serve(model);
+                    double worst = 0;
+                    for (int i = 0; i < after.Count; i++) worst = Math.Max(worst, RelL2(after[i], reference[i]));
+                    output.WriteLine($"InputsUnplaced: the next request's rows {worst:E3} from the unhindered model's");
+                    if (!(worst <= 0.1)) failures.Add($"InputsUnplaced: the next request's rows {worst:E3} from the unhindered model's");
+                }
+            }
+            finally { scope[0]?.Dispose(); }
+            Assert.True(failures.Count == 0, "v41 seams on ggml_cuda: " + string.Join("; ", failures));
+        }
+        finally
+        {
+            foreach (GgmlBasicOps.HostMoeSeamFault fault in Enum.GetValues<GgmlBasicOps.HostMoeSeamFault>())
+                GgmlBasicOps.HostMoeInjectSeamFaults(fault, 0);
+        }
+    }
+
     private void ClampedHostExperts(BackendType backend, string fixture)
     {
         int[] prompt = Prompts[0];
