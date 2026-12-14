@@ -658,19 +658,12 @@ namespace TensorSharp.Models
             IAllocator allocator = _mesh.Allocator(stage, rank);
             if (allocator is IDeviceMemoryInfo memory)
                 return !memory.SharesHostMemory && memory.TryGetDeviceMemory(out long free, out long total) && total > 0 ? (free, total) : null;
-            // One GGML device keeps its own probe (DeviceMemoryProbe); a mesh's GGML devices are each asked in turn, the backend
-            // reporting the calling thread's active device.
+            // One GGML device keeps its own probe (DeviceMemoryProbe); a mesh's ggml_cuda devices are each asked by rank (the calling
+            // thread's active device is left as it was).
+            // TODO(ggml_vulkan meshes): read each device by rank here as well once the Vulkan reading is measured (its own commit).
             if (_mesh.IsSingleDevice || allocator is not GgmlAllocator ggml || _backend != BackendType.GgmlCuda) return null;
-            int previous = GgmlBasicOps.GetActiveRank();
-            GgmlBasicOps.SetActiveRank(ggml.DeviceId);
-            try
-            {
-                return GgmlBasicOps.TryGetDeviceMemoryInfo(out long free, out long total) && total > 0 ? (free, total) : null;
-            }
-            finally
-            {
-                GgmlBasicOps.SetActiveRank(previous);
-            }
+            return GgmlBasicOps.TryGetDeviceMemoryInfo(ggml.DeviceId, out long rankFree, out long rankTotal) && rankTotal > 0
+                ? (rankFree, rankTotal) : null;
         }
 
         /// <summary>
@@ -970,7 +963,7 @@ namespace TensorSharp.Models
         private bool RoomToPool(Slot slot)
         {
             if (BoundsReplayGraphsByDeviceRoom)
-                return DeviceMemoryProbe() is not { } m || m.Free >= SlotDeviceBytes(Math.Max(1, slot.Capacity)) + SlotHeadroom(m.Total) + GgmlReservedBytes;
+                return StepDeviceRoom() is not { } m || m.Free >= SlotDeviceBytes(Math.Max(1, slot.Capacity)) + SlotHeadroom(m.Total) + GgmlReservedBytes;
             if (!SizesSlotsToRoom) return true;
             var (free, total) = DeviceMemory();
             return total <= 0 || free >= SlotStorageBytes(slot) + DeviceHeadroom(total) + PromptStepBytes;
@@ -1777,7 +1770,7 @@ namespace TensorSharp.Models
             if (_promptBytesPerRow <= 0 || !(BoundsReplayGraphsByDeviceRoom || stand) || CanonicalGreedyPrefillChunk > 0
                 || HasPendingMedia || _pendingPositionTable != null || !PromptStep(chunks, out int rows))
                 return int.MaxValue;
-            (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : DeviceMemoryProbe();
+            (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : StepDeviceRoom();
             if (memory is not { Total: > 0 } m) return int.MaxValue;
             var arenas = stand ? default : GgmlBasicOps.SharedArenaBytes();
             // The arenas regrow in place (their bytes come back first); past them a step needs only what a run keeps free
@@ -1816,7 +1809,7 @@ namespace TensorSharp.Models
             long now = System.Diagnostics.Stopwatch.GetTimestamp();
             if (!stand && now - _promptArenaProbedAt < System.Diagnostics.Stopwatch.Frequency / 10) return;
             _promptArenaProbedAt = now;
-            (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : DeviceMemoryProbe();
+            (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : StepDeviceRoom();
             if (memory is not { Total: > 0 } m || m.Free >= SlotHeadroom(m.Total) + GgmlReservedBytes) return;
             RunWhileOtherGgmlModelsAreIdle(() => GgmlBasicOps.ReleaseReuseComputeBuffers());
             PromptArenasReleasedForDecode++;
