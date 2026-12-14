@@ -291,6 +291,15 @@ namespace TensorSharp.Models
         /// </summary>
         protected override bool ExactFloatRowProducts(string weight) => _backend is BackendType.GgmlCuda or BackendType.Cuda;
 
+        /// <summary>
+        /// ggml_cuda: a pipelined prompt's chunks are 512 rows (the runtime's default is 256 on GGML), so a prompt of up to 512 rows
+        /// runs as one step through the stages and a longer one reads every routed expert (288 a layer, top 8) once a 512-row chunk.
+        /// S3's probe on four A40s at --layer-split 4 (UD-Q3_K_XL): a ~512-token prompt at 586 tok/s in 256-row chunks, 620 in
+        /// 512-row ones (617 not pipelined; the legacy 598), a ~2K prompt at 945 and 1,173 (the legacy 760). DeepSeek V4.1 took the
+        /// same rule on the same box (its prompt steps' 512 rows). Elsewhere: the runtime's choice.
+        /// </summary>
+        protected override int PipelinedPromptChunkRows(int rows) => _backend == BackendType.GgmlCuda ? 512 : 0;
+
         // ---------------------------------------------------------------- weights
 
         /// <summary>F32 routed experts (the F32 synthetic fixture) are held as a stack all the same, so every executor's
