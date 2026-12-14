@@ -139,13 +139,10 @@ namespace TensorSharp.Models
             /// </summary>
             public static GlmOcrPolicy For(BackendType backend) => backend switch
             {
-                BackendType.GgmlCuda => new GlmOcrPolicy
-                {
-                    AttentionByProducts = true,
-                    AttentionProductOperands = GraphProductPrecision.F32Operands,
-                    ProductAccumulation = NetworkBuilder.PrecisionF32Value,
-                    ProductOperands = NetworkBuilder.PrecisionF32Value,
-                },
+                // The legacy's arithmetic (ggml-cuda's own products, TF32 on Ampere; the attention as products): D27, measured on
+                // the A40 against the exact F32 candidate, 1.36-1.44x its speed and as close to the exact rows as the legacy's own
+                // ggml_cuda encoder on real images (inside the spread rule; tensor cores were past it on one image).
+                BackendType.GgmlCuda => new GlmOcrPolicy { AttentionByProducts = true },
                 BackendType.Cuda => new GlmOcrPolicy
                 {
                     FloatProducts = true,

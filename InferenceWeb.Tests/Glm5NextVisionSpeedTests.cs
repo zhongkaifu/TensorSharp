@@ -98,8 +98,15 @@ public sealed class Glm5NextVisionSpeedTests(ITestOutputHelper output) : IDispos
             "f32" => d with { F32Weights = true },
             "file-halfkv" => d with { F32Weights = false, HalfKv = true },
             "f32-operands" => d with { ProductAccumulation = NetworkBuilder.PrecisionF32Value, ProductOperands = NetworkBuilder.PrecisionF32Value },
-            // ggml_cuda: the legacy's arithmetic (ggml's own F32 products, the attention as F32-accumulated products).
+            // ggml_cuda: the legacy's arithmetic (ggml's own F32 products, the attention as F32-accumulated products); the shipped
+            // default there since D27.
             "legacy" => new QwenVLVisionTower.GlmOcrPolicy { AttentionByProducts = true },
+            // ggml_cuda: every product and the attention's two products exact F32 (Gemma 4's; the default until D27).
+            "exact" => new QwenVLVisionTower.GlmOcrPolicy
+            {
+                AttentionByProducts = true, AttentionProductOperands = GraphProductPrecision.F32Operands,
+                ProductAccumulation = NetworkBuilder.PrecisionF32Value, ProductOperands = NetworkBuilder.PrecisionF32Value,
+            },
             // ggml_cuda: the Qwen-VL towers' (F16 operands, F32 sums; TensorSharp's tensor-core attention; BF16 as F16).
             "tensor-cores" => new QwenVLVisionTower.GlmOcrPolicy
             {
@@ -146,7 +153,7 @@ public sealed class Glm5NextVisionSpeedTests(ITestOutputHelper output) : IDispos
     /// <summary>ggml_cuda (VM): the shipped policy and the candidates.</summary>
     [Glm5NextVisionBenchTheory(BackendType.GgmlCuda)]
     [InlineData("default", 3)]
-    [InlineData("legacy", 3)]
+    [InlineData("exact", 3)]
     [InlineData("tensor-cores", 3)]
     public void EncodeTimeOnGgmlCuda(string policy, int sizes)
     {

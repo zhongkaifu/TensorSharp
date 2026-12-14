@@ -151,8 +151,8 @@ public sealed class Glm5NextRuntimeRealWeightVisionTests(ITestOutputHelper outpu
 
     /// <summary>
     /// D27's evidence on real images (Bench, printed, never asserted): each ggml_cuda tower candidate
-    /// (<see cref="Glm5NextVisionSpeedTests.PolicyOf"/>: the shipped default, the legacy's arithmetic, the Qwen-VL towers'
-    /// tensor cores) against the exact reference (the legacy's managed F32 encoder; the direct-CUDA tower's exact F32 sits 1e-6 from
+    /// (<see cref="Glm5NextVisionSpeedTests.PolicyOf"/>: the shipped default - the legacy's arithmetic since D27 -, exact F32, the
+    /// Qwen-VL towers' tensor cores) against the exact reference (the legacy's managed F32 encoder; the direct-CUDA tower's exact F32 sits 1e-6 from
     /// it) and against the legacy's own ggml_cuda encoder, with its encode time (median of 3 after a warm-up). Every candidate
     /// encodes before any legacy encoder runs (D32).
     /// </summary>
@@ -162,7 +162,7 @@ public sealed class Glm5NextRuntimeRealWeightVisionTests(ITestOutputHelper outpu
     {
         var ggml = new GgmlAllocator(new GgmlContext([0], GgmlBackendType.Cuda), 0);
         string[] images = Images();
-        var candidates = new[] { "default", "legacy", "tensor-cores" };
+        var candidates = new[] { "default", "exact", "tensor-cores" };
         var rows = new Dictionary<string, List<float[]>>();
         var ms = new Dictionary<string, List<double>>();
         var prepared = new List<(float[] Pixels, int H, int W)>();
