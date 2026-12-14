@@ -1445,6 +1445,7 @@ namespace TensorSharp.Models
         private bool TryForwardSlotsInCalls(IReadOnlyList<string> requestIds, IReadOnlyList<int[]> chunks, int[] starts, float[][] outLogits,
             float[][] features, SlotRowIO rowIO)
         {
+            ReleasePromptArenaForDecode(chunks);
             if (_memoryPromptStepCaps != null && requestIds.Count == chunks.Count)
                 for (int s = 0; s < requestIds.Count; s++)
                     if (chunks[s]?.Length > MemoryPromptStepRows(requestIds[s]))
@@ -1748,6 +1749,39 @@ namespace TensorSharp.Models
             long room = m.Free + arenas.Prompt + arenas.MoeStream - PromptRunFloorBytes - GgmlReservedBytes;
             long fits = Math.Max(0, room / _promptBytesPerRow);
             return rows <= fits ? int.MaxValue : (int)Math.Min(fits, int.MaxValue - 1);
+        }
+
+        /// <summary>Prompt arenas given back to decode and verify steps short of room (tests).</summary>
+        internal int PromptArenasReleasedForDecode { get; private set; }
+
+        /// <summary>Tests: the shared prompt arena's bytes in place of the native report.</summary>
+        internal Func<long> PromptArenaBytesForTests { get; set; }
+
+        private long _promptArenaProbedAt;
+
+        /// <summary>
+        /// A decode or verify step (no prompt rows) on one ggml_cuda device inside the room a slot leaves free: the shared prompt
+        /// arena, which only prompt steps use, goes back before it runs (the next prompt step regrows it). Kept through the
+        /// decode, Qwen3.8 Flash Next's 1.8 GB arena left four MTP requests' verify buffers 2 MiB, and their uploads failed 496
+        /// times (10 tok/s a request against 37). Not where experts run at host seams (their segments keep tensors in the
+        /// shared arenas, FreeGraphMemory). The device is read at most every 100 ms.
+        /// </summary>
+        private void ReleasePromptArenaForDecode(IReadOnlyList<int[]> chunks)
+        {
+            bool stand = GraphCacheDeviceMemoryForTests != null;
+            if (!(BoundsReplayGraphsByDeviceRoom || stand) || PromptStep(chunks, out _) || AnyExpertLayerOffloaded()) return;
+            long arena = PromptArenaBytesForTests?.Invoke() ?? GgmlBasicOps.SharedArenaBytes().Prompt;
+            if (arena <= 0) return;
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (!stand && now - _promptArenaProbedAt < System.Diagnostics.Stopwatch.Frequency / 10) return;
+            _promptArenaProbedAt = now;
+            (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : DeviceMemoryProbe();
+            if (memory is not { Total: > 0 } m || m.Free >= SlotHeadroom(m.Total) + GgmlReservedBytes) return;
+            RunWhileOtherGgmlModelsAreIdle(() => GgmlBasicOps.ReleaseReuseComputeBuffers());
+            PromptArenasReleasedForDecode++;
+            if (GgmlVramLog)
+                Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"[vram-hold] {Config.Architecture} prompt arena ({arena >> 20} MiB) released for decode: {m.Free >> 20} MiB free."));
         }
 
         /// <summary>What a prompt step leaves free past its arena: the 128 MB ggml-cuda's own allocations during a run need.</summary>

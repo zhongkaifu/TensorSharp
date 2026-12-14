@@ -189,6 +189,47 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         Assert.Equal(whole.Select(row => Array.IndexOf(row, row.Max())), rounds.Select(row => Array.IndexOf(row, row.Max())));
     }
 
+    /// <summary>Decode steps on a device inside the room a slot leaves free give the shared prompt arena back (only prompt
+    /// steps use it; the next one regrows it), once while it is held, and answer as with it kept; prompt steps keep it.</summary>
+    [Fact]
+    public void DecodeStepsShortOfRoomGiveThePromptArenaBack()
+    {
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Fixture(qsa: false);
+        int[] prompt = Enumerable.Range(0, 300).Select(i => 3 + (i * 37) % 240).ToArray();
+        float[][] Run(bool shortOfRoom, out int released)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.Cpu);
+            long arena = 1L << 30;
+            if (shortOfRoom)
+            {
+                // 100 MB free of 4 GB: inside a slot's 512 MB headroom; the arena is held until it is released.
+                model.GraphCacheDeviceMemoryForTests = () => (100L << 20, 4L << 30);
+                model.PromptArenaBytesForTests = () => arena;
+            }
+            TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
+            unified.EnsureSequenceSlot("p", 1024);
+            var logits = new float[1][];
+            var output = new List<float[]>();
+            Assert.True(unified.TryForwardUnified(["p"], [prompt], [0], logits));
+            Assert.Equal(0, model.PromptArenasReleasedForDecode);
+            output.Add((float[])logits[0].Clone());
+            int position = prompt.Length;
+            foreach (int token in Decode)
+            {
+                Assert.True(unified.TryForwardUnified(["p"], [new[] { token }], [position++], logits));
+                if (model.PromptArenasReleasedForDecode > 0) arena = 0;
+                output.Add((float[])logits[0].Clone());
+            }
+            released = model.PromptArenasReleasedForDecode;
+            return output.ToArray();
+        }
+        float[][] kept = Run(false, out int keptReleases), given = Run(true, out int givenReleases);
+        Assert.Equal(0, keptReleases);
+        Assert.Equal(1, givenReleases);
+        AssertClose(kept, given, 1e-5, "prompt arena released for decode");
+    }
+
     [GgmlFact(BackendType.GgmlCuda)]
     public void RaggedShortGdnPrefillRetainsSequenceStatesOnCuda()
         => AssertRaggedShortGdnPrefill(BackendType.GgmlCuda, expectServed: true);
