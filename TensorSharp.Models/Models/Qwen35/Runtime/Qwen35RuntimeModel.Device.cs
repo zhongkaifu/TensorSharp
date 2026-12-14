@@ -266,10 +266,17 @@ namespace TensorSharp.Models
 
             /// <param name="gateFloatsPerRow">A row's decay gate in the saved scan inputs (<see cref="SavedInputFloats"/>): 0, one a
             /// value head (a scalar gate, Qwen 3.5's); a per-channel gate (KDA, GLM-5.3 Flash's) saves vHeads x dk.</param>
+            /// <param name="lazyHostReset">A reset (<see cref="Reset"/>, <see cref="ResetInPlace"/>) of a state whose device copy is
+            /// authoritative zeroes its host allocation by giving its pages back (<see cref="IHostStateGraphExecutor.TryZeroOwnedHostStorage"/>,
+            /// ggml_cuda on Linux) instead of writing zeros into them, and the device copy from those (untouched) pages: a reused
+            /// slot's states then hold no host memory (GLM-5.3 Flash: 34 KDA layers' 4 MiB states a slot, written on the host at
+            /// every reuse, were most of the runtime's host-memory growth over concurrent requests, stage S9). Elsewhere, and where
+            /// the executor declines, the host bytes are cleared as before.</param>
             public DeviceGdnState(IAllocator allocator, IGraphExecutor executor, Func<Tensor, IntPtr> hostPointer,
                 int convRows, int channels, int vHeads, int dv, int dk, int backingRows = 1, bool lazyHostZero = false,
-                bool replaysVerifyPrefix = false, int gateFloatsPerRow = 0)
+                bool replaysVerifyPrefix = false, int gateFloatsPerRow = 0, bool lazyHostReset = false)
             {
+                _lazyHostReset = lazyHostReset;
                 GateFloatsPerRow = gateFloatsPerRow > 0 ? gateFloatsPerRow : vHeads;
                 _hostPointer = hostPointer;
                 _executor = executor;
@@ -455,9 +462,19 @@ namespace TensorSharp.Models
             {
                 long bytes = t.ElementCount() * sizeof(float);
                 IntPtr p = _hostPointer(t);
-                new Span<float>((float*)p, checked((int)t.ElementCount())).Clear();
+                // Given-back pages read as zero without becoming resident: the upload below writes zeros either way.
+                if (!GiveBackHostPages(t))
+                    new Span<float>((float*)p, checked((int)t.ElementCount())).Clear();
                 GgmlBasicOps.UploadHostBufferRanges(p, stackalloc long[] { 0 }, stackalloc long[] { bytes });
             }
+
+            private readonly bool _lazyHostReset;
+
+            /// <summary>With <c>lazyHostReset</c>: zero <paramref name="t"/>'s whole host allocation by giving its pages back to the
+            /// system (no write, no resident page); false where it is not a whole allocation or the executor declines.</summary>
+            private bool GiveBackHostPages(Tensor t)
+                => _lazyHostReset && _host && t.StorageOffset == 0 && t.ElementCount() * sizeof(float) == t.Storage.ByteLength
+                   && _executor is IHostStateGraphExecutor hostState && hostState.TryZeroOwnedHostStorage(t.Storage, enabledForModel: true);
 
             protected internal override bool CopyFromInPlace(RecurrentState source)
             {
@@ -633,8 +650,11 @@ namespace TensorSharp.Models
                     Ops.Fill(t, 0);
                     return;
                 }
-                IntPtr p = _hostPointer(t);
-                new Span<float>((float*)p, checked((int)t.ElementCount())).Clear();
+                if (!GiveBackHostPages(t))
+                {
+                    IntPtr p = _hostPointer(t);
+                    new Span<float>((float*)p, checked((int)t.ElementCount())).Clear();
+                }
                 Invalidate(t);
             }
 

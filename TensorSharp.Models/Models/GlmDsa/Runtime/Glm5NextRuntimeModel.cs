@@ -280,7 +280,7 @@ namespace TensorSharp.Models
             int heads = scope.LocalHeads, inner = heads * p.KdaDim;
             return new Qwen35RuntimeModel.DeviceGdnState(scope.Allocator, ExecutorFor(scope.Allocator), HostPointer,
                 p.ConvKernel - 1, 3 * inner, heads, p.KdaDim, p.KdaDim,
-                replaysVerifyPrefix: !_kdaVerifySnapshots, gateFloatsPerRow: inner);
+                replaysVerifyPrefix: !_kdaVerifySnapshots, gateFloatsPerRow: inner, lazyHostReset: true);
         }
 
         private static unsafe IntPtr HostPointer(Tensor tensor) => (IntPtr)GetFloatPtr(tensor);
