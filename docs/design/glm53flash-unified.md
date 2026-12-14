@@ -1214,30 +1214,57 @@ keeps its warning and is not run again (D55).
 **Tensor parallelism (S8).** Per-rank graphs (8c41e2f5): KDA heads sharded, the MLA heads split, the indexer and HC replicated, the
 absorbed MLA weights made on each rank's device (1bae06ae). Synthetic, against one device: F32 within 2e-7 (managed), 6e-7..1.8e-6
 (ggml_cpu loopback), 1e-5..5e-5 (Metal loopback); Q8_0 by the legacy's own placement spread on the lane (ggml_cpu loopback 3.86e-3;
-ggml_cuda 7.70e-3, glm-b's cuda pin: the legacy's tp 2 parts from its one device by 6.2e-3..7.7e-3, its layer split 2 bit for bit),
-else D16's Q1; a placement bit for bit with one device passes as such (D52). Real weights, `--tp 4` (defaults; the legacy loads it
-on these A40s without a reserve override), teacher-forced NLL 20 x 4,608: legacy 8.588917, runtime 8.578640, ratio 0.998804, t
--1.12; argmax agreement 0.931; top-10 non-inferiority against the legacy's own ls4 (noise): d -0.0022 (margin 0.0237), forced d
--0.00076 (margin 0.0129), McNemar 552 / 582 p 0.39: **PASS**. (The legacy's tp4 and ls4 part more from each other: McNemar p
-0.0075.) Speed (§6.2 ABBA x 3) and the greedy cases (D33): pending (jobS, jobC).
+ggml_cuda 7.70e-3 and ggml_vulkan 3.92e-4, glm-b: the legacy's tp 2 against its one device; its layer split 2 bit for bit on both),
+else D16's Q1; a placement bit for bit with one device passes as such (D52). The D52 spike extension decided one case only:
+g5n/spec-rollback at --tp 2 on the cuda pin. Real weights, `--tp 4` at defaults (the legacy loads it on these A40s without a reserve
+override), both arms on glm-b:
+- quality, teacher-forced NLL 20 x 4,608: legacy 8.588917, runtime 8.578640, ratio 0.998804, t -1.12, argmax agreement 0.931;
+  top-10 non-inferiority against the legacy's own ls4 (noise) d -0.0022 (margin 0.0237), forced d -0.00076 (0.0129), McNemar
+  552 / 582 p 0.39: **PASS** (the legacy's own tp4 and ls4 part more: McNemar p 0.0075);
+- greedy cases (D33; the legacy's ls4 its second arithmetic): 1,270 positions, hard partings 20 (legacy 23), first partings 7 (7),
+  widest 0.438 (0.486): **PASS**;
+- speed (section 6.2, ABBA x 3, `bench/tp4`): decode 38.8 -> 57.3 tok/s, prefill 2K 793 -> 1,008, 16K 752 -> 880 tok/s, C = 4
+  aggregate 32.4 -> 85.2 tok/s, n-gram prompts with speculation 20.9 -> 100.4 tok/s, cold load 28.8 / 28.8 s: **PASS** on every
+  metric;
+- free-text n-gram speculation parts from plain greedy on 6 of 8 prompts (the legacy on none), deterministic: held to D33 under
+  D40 (its streams teacher-forced through the runtime's plain arithmetic, against the legacy's ls4 through its tp4 streams on the
+  same prompts): first partings 6 (widest 0.246) against 7 (1.039), hard 6 of 1,290 against 22 of 1,270 (one-sided Fisher p
+  0.9996): **PASS**.
 
 **Host experts beside --tp (S8, 3e222315; D50).** The legacy serves `--tp N --n-cpu-moe K`; the runtime refused it. Per-rank graphs
 now pause at the same MoeHostExperts seams (RankedSum: rank 0 carries the host result into the block's partial, the other ranks
 zeros; native `tsg::tp_execute_plans` computes each hosted layer once). Served on ggml_cuda, ggml_vulkan, the loopback ranks and
-the tensor executors; synthetic: equal to one device with the same host experts on every lane (rules printed). A hybrid (stages x
-ranks) beside host experts stays refused: the legacy refuses every hybrid (D51). Real weights (`--tp 4 --n-cpu-moe 4`, both arms):
-pending (jobH). `--tp 2 --n-cpu-moe 24` is not run: about 3 hours of host expert work in one 20 x 4,608 run on glm-b's 32-core
-quota.
+the tensor executors; synthetic: equal to one device with the same host experts on every lane (rules printed; cuda and vulkan pins
+included). A hybrid beside host experts stays refused: the legacy refuses every hybrid (D51). Real weights `--tp 4 --n-cpu-moe 4`:
+legacy NLL 10 x 4,608 ppl 9.048034; the runtime arm, the noise arm and the speed rounds are queued (jobH). `--tp 2 --n-cpu-moe 24`
+is not run: about 3 hours of host expert work in one 20 x 4,608 run on glm-b's 32-core quota.
 
-**Loading (S9).** The runtime's first `--tp 4` load faulted the whole 137 GB checkpoint into the process (peak RSS 135 GiB, 55 s).
-Now (4fc29be6, 24685307, 8169a947; D53): every rank's shards, expert stacks and whole weights come from the model files through the
-shared loader in one call; the expert stacks (each rank's output rows of every expert, or its input columns of every row) and the
-row-parallel shards are assembled on the devices from file pieces, one read of an expert serving every rank, with no host copy (the
-legacy's native loader's way). Device copies byte for byte the host cut's (GLM tp 2, DeepSeek V4.1 tp 2). Cold loads (page cache
-evicted before every arm, ABBA x 3): pending (jobL).
+**Loading (S9).** The runtime's first `--tp 4` load faulted the whole 137 GB checkpoint into the process (peak RSS 135 GiB). Now
+every rank's shards, expert stacks and whole weights come from the files through the shared loader in one call, the stacks and
+row-parallel shards as file pieces (24685307, 8169a947; device copies byte for byte the host cut's: GLM tp2 78 copies, DeepSeek V4.1
+tp2 84); the vocabulary head's slices are views and the embedding table is uploaded from the file (18fcf894). Cold loads (page cache
+of the shards evicted and checked empty before every arm, ABBA x 3): ls4 27.8 vs 28.3 s (0.98), tp4 28.8 vs 28.8 s (1.00): **PASS**.
+With `--spec` the NextN block's experts were bound at the first draft step from the mapping (3.8 GiB of model pages in the process):
+they now go with the trunk's through the loader (approved shared fix; committed after the Mac classes).
 
-**Memory (S9).** Pending (jobA: the large anonymous mappings attributed; jobM: §6.3 at 512 / 16K / 32K / C = 4, with and without
---spec, both arms; the C = 4 x 16K wave).
+**Memory (S9).** Host RSS peak (VmHWM) at load, cold: ls4 2.60 vs 2.05 GiB, tp4 3.08 vs 2.05 GiB (after 18fcf894; before it 4.02):
+both fail the plain 5% gate and pass under the S9-8 allowance (legacy + 1.5 GiB) with its breakdown: anonymous fixed overhead
+(ls4 1.13 vs 0.37 GiB, tp4 1.48 vs 0.44: the .NET GC heap, native malloc, other anonymous mappings), file pages equal (0.43 vs 0.41).
+The old box's 648 MiB anonymous region was the absorbed MLA weights' host F32 copies, removed by 1bae06ae. A slot reset gives the
+KDA states' host pages back (3477411a; cuda pin, pagemap: 0 of 72 pages resident against 72 of 72 without it).
+Serving (D49, the bench's settings: MAX_CONTEXT 20480, no prefix cache; plain-session workload, 16K, C = 4, C = 8; the fixed
+build): ls4 peaks at 2.75 GiB (legacy 2.05-2.08), within the allowance; no model page resident; shmem flat at ~0.44 GiB at
+C = 8 (S6's 1.12 GiB does not reproduce here). tp4 peaks at 8.62 GiB: **FAIL** (D57): the GGML host pool's blocks (4.75 GB handed
+out during the session, 1.2-3.45 GB held for reuse), the GC heap committed up to 1.76 GB, and token_embd read whole through the
+mapping by a reader on rank 3. Section 6.3's tables at 512 / 16K / 32K / C = 4 with and without `--spec` and the C = 4 x 16K wave
+(admitted, the server alive after it) are in the raw record; tp4 serving RSS blocks S10 for tp4 serving until D57's items land.
+
+**Suites.** Mac cpu full suite (18fcf894 + tests c3f15a59): 15,588 passed, 1 failed (the Maui export manifest, fixed a1159736),
+1,543 skipped; the metal pin, the VM cuda and vulkan full suites at the final head and the final re-runs: see the raw record
+(open at this writing). VM cuda failures so far are main's known HostPinLifetimeTests x2.
+
+**Not run:** multi-node TP and layer split (one box); `--tp 2 --n-cpu-moe 24` (time); real-weight loads of other families on glm-b
+(no weights there; the loader's existing export is unchanged); direct-CUDA (`--backend cuda`) host experts (the legacy refuses them).
 
 ## 8. Decisions
 
@@ -1284,11 +1311,13 @@ Recommendations for the coordinator (D1-D37 decided as each row says; D33-D37 fr
 | D37 | Test bounds the VM measured for the GPU lanes (each printed with its evidence): content independence on the F32 fixture on ggml_cuda and the engine's speculative near-tie on the GGML GPU lanes take the lane's batched-rows bound (1d58f854, 8bdb6ec5); S1's unreached-clamp check a tenth of the executor bound on the CUDA lanes (25d24aab); the GLM-OCR ggml_cuda tower held to the exact rows, not the legacy's ggml_cuda rows (25d24aab) | **Accept** (DeepSeek S4's rule: bit for bit only where a row's products are its own; ggml-cuda chooses kernels by row count). **Coordinator 2026-12-14: accepted** |
 | D50 | `--tp` beside `--n-cpu-moe` / `--cpu-moe` (the legacy serves it through its combined scheduler; the runtime refused it at load) | **Confirm 3e222315** (S8): per-rank graphs pause at the same MoeHostExperts seams (RankedSum), each hosted layer computed once on the host from rank 0's replicated FFN input over the whole stacks, rank 0 carrying it into the block's partial and the other ranks zeros (native `tsg::tp_execute_plans`' seam; the tensor executors answer zeros off rank 0). Served on ggml_cuda, ggml_vulkan, the loopback ranks and the managed and CUDA executors; equal to one device with the same host experts on every synthetic lane. Real weights: `--tp 4 --n-cpu-moe 4` both arms (§7.8); `--tp 2 --n-cpu-moe 24` not run (~3 h of host expert work an NLL run on glm-b) |
 | D51 | A hybrid (whole-layer stages of ranks) beside host experts | **Keep the refusal** (S8): the legacy refuses every hybrid at load (exit 2, "GLM runs --tp and --layer-split as separate placement modes", glm-b, with and without `--n-cpu-moe 10`); the runtime serves the plain hybrid, which the legacy does not |
-| D52 | The TP / layer-split Q8_0 bound on the synthetic fixtures | **Coordinator 2026-12-14** rule (d4ea74cf, 039b05c9): the legacy's own placement-vs-one-device spread on the lane where measured (ggml_cpu loopback 3.86e-3, ggml_cuda 7.70e-3; the ggml_vulkan Bench records its own), else D16's non-inferiority (Q1, 1.2x the frozen lane's or the runtime's own one device's distance from the exact arithmetic); a placement bit for bit with one device passes as such; each case prints its rule |
+| D52 | The TP / layer-split Q8_0 bound on the synthetic fixtures | **Coordinator 2026-12-14** rule (d4ea74cf, 039b05c9): the legacy's own placement-vs-one-device spread on the lane where measured (ggml_cpu loopback 3.86e-3, ggml_cuda 7.70e-3, ggml_vulkan 3.92e-4), else D16's non-inferiority (Q1, 1.2x the frozen lane's or the runtime's own one device's distance from the exact arithmetic); a placement bit for bit with one device passes as such; each case prints its rule. **Coordinator extension 2026-12-14 (spikes, c3f15a59, a6a4ee92):** only spikes past the Q2 allowance are re-examined; a spike counts for the placement unless the placed run is closer to the exact arithmetic (the managed F32-product run on the same tokens) than 1.2x one device's distance; the median gate and the 0.6 bound stay on every output; a case it decides prints "[D52 spike extension]". It decided g5n/spec-rollback at --tp 2 on the cuda pin only: four spikes, placed vs one device from the exact arithmetic 2.18e-2 / 4.92e-2, 2.68e-2 / 9.21e-2, 8.95e-3 / 3.32e-2, 7.85e-3 / 3.07e-2 (one device's verify rows the outlier, D37) |
 | D53 | Per-rank graph loads on ggml_cuda / ggml_vulkan (shared code: StandardDecoderModel, ModelBase's TP sharding, the shared file loader) | **Confirm 4fc29be6, 24685307, 8169a947** (S9): every rank's shards, stacks and whole weights from the model files in one loader call; stacks and row-parallel shards as file pieces (one read of an expert serves every rank; no host copy); the loader's existing export and its callers unchanged (a call without pieces makes the same jobs); device copies byte for byte the host cut's (GLM, DeepSeek V4.1). Load numbers: §7.8 |
-| D54 | The KDA states' host pages on a slot reset (3477411a) | **Confirm** once glm-b's cuda pin passes the pagemap measure (039b05c9): the first run's mincore measure counted the shared zero page a reset's upload maps when it reads the given-back pages (present, no memory of the process) |
+| D54 | The KDA states' host pages on a slot reset (3477411a) | **Confirm**: glm-b's cuda pin, pagemap (present and exclusively mapped): 0 of the KDA states' 72 host pages after a reset with it, 72 of 72 without; the next request bit for bit the first. (The first run's mincore measure counted the shared zero page a reset's upload maps when it reads the given-back pages: present, no memory of the process.) |
 | D55 | Peer access on the A40 boxes | **Record** (S8): the old box's P2P path failed the first peer copy and left GPU 1 needing a reset (the driver reported every pair capable); peer access stays off on every box; `cuda_peer_probe.cu` keeps its warning and is not run again |
 | D56 | Multi-node TP and layer split | **Not run** (one box) |
+| D57 | Host RSS of a tp4 serving session (D49 at tp4): runtime 8.62 GiB peak against the legacy's ~2 GiB (ls4 serving 2.75, within the allowance) | **Coordinator 12-14: FAIL; the shared GGML host pool's policy stays unchanged for now** (the gate reads a peak: an idle Trim() or a compacting GC cannot lower it; a per-model cap trades speed on every model for an unattributed number). In order: (a) the rank-3 reader of token_embd (642 MiB through the mapping; S9's); (b) the pool blocks handed out at tp4 (4.75 GB at C = 8) attributed by allocation site and compared with the legacy's TP staging: where the runtime's exchange holds step-sized host buffers, bounded chunked staging in TS-owned code, proved by tp4 ABBA x 3 (prefill 2K / 16K, C = 4) and the tp4 greedy cases; (c) the GC's allocation per request at tp4 vs ls4, the TP path's per-step churn removed (process GC settings unchanged). Then VmHWM again; only a pool-retention share left on the peak goes back to the coordinator with a cap's speed cost. Blocks S10 for tp4 serving |
+| D58 | The NextN draft layer's routed experts on ggml_cuda / ggml_vulkan (shared: StandardDecoderModel.CollectDeviceExperts) | **Coordinator 12-14: approved**: collected over every MoE layer (trunk and draft) for the file upload; before, the draft layer's experts were bound at the first draft step from the mapping (GLM-5.3 Flash --spec ls4: file pages 0.43 -> 4.27 GiB, VmHWM 9.88 GiB). Cuda-pin test: the draft experts resident after load. Committed after the Mac classes (DeepSeek V4.1's and Qwen 3.8's host-expert classes included) |
 
 ## 9. Options and settings
 
