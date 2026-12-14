@@ -514,7 +514,22 @@ namespace tsg
         const int T = hm.seq_len, n_used = hm.n_used;
         const std::size_t routes = static_cast<std::size_t>(T) * n_used;
         for (std::size_t i = 0; i < routes; ++i)
-            if (ids[i] < 0 || ids[i] >= tier.num_experts) return false;
+            if (ids[i] < 0 || ids[i] >= tier.num_experts)
+            {
+                set_last_error("routed expert id outside the tiered layer.");
+                return false;
+            }
+        // Every tier-part tensor written below must have memory (host_moe_seam_count): the seam checked the slots and their
+        // weights; the scales and the second part's slots are checked here, before anything changed.
+        if (hm.tsm_hot == nullptr)
+            for (const ggml_tensor* t : { hm.hot_scales, hm.hot_slot_b, hm.hot_weight_b })
+                if (t != nullptr && !host_moe_tensor_placed(t))
+                {
+                    host_moe_seam_count(2);
+                    set_last_error("failed to allocate the graph's compute memory (layer " + std::to_string(hm.layer)
+                        + "'s tier part has a tensor without device memory).");
+                    return false;
+                }
         // The read-ahead the previous seam issued for this step: complete before anything reads the slots.
         tier_prefetch_settle(tier);
         if (!tier.prefetched.empty())

@@ -188,6 +188,8 @@
     <ReferenceNativeSymbol Include="TSGgml_HostExpertRowsOai" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphBackendFusions" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostExpertRowsReluSquared" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostMoeInjectSeamFaults" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostMoeSeamGuards" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostReadBarrier" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostReadRows" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_IndexReductionF32" SymbolType="Function" />

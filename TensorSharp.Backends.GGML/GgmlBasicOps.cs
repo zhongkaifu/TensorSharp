@@ -2194,6 +2194,34 @@ namespace TensorSharp.GGML
         /// <paramref name="gate"/> (0 off, 1 split, 2 host, 3 device, -1 the default). False when it has no tier.</summary>
         public static bool MoeHotTierSetPromptMode(IntPtr gate, int mode) => GgmlNative.TSGgml_MoeHotTierSetPromptMode(gate, mode) != 0;
 
+        /// <summary>Process totals of the host-MoE seams' memory guards (TSGgml_HostMoeSeamGuards): layers computed untiered
+        /// because the step's graph held no tier part, seams skipped because nothing read their result, steps failed because a
+        /// seam's tensors had no memory. Monotonic.</summary>
+        public static unsafe long[] HostMoeSeamGuards()
+        {
+            var values = new long[3];
+            fixed (long* p = values)
+                GgmlNative.TSGgml_HostMoeSeamGuards(p, values.Length);
+            return values;
+        }
+
+        /// <summary>Host-MoE seam faults a test can force (TSGgml_HostMoeInjectSeamFaults).</summary>
+        public enum HostMoeSeamFault
+        {
+            /// <summary>The step's graph holds no tier part: the seam computes the layer untiered.</summary>
+            TierUnplaced = 1,
+            /// <summary>The seam's inputs have no memory: the step fails as a graph's compute allocation does.</summary>
+            InputsUnplaced = 2,
+            /// <summary>The prompt conveyor's device staging is not allocated: the seam takes its fallback.</summary>
+            StagingAllocation = 3,
+            /// <summary>A MoE-stream graph is not allocated: the stream takes its fallback.</summary>
+            StreamAllocation = 4,
+        }
+
+        /// <summary>Test seam: the next <paramref name="count"/> checks of <paramref name="fault"/> fail as their allocation or
+        /// placement would (0 clears it).</summary>
+        public static void HostMoeInjectSeamFaults(HostMoeSeamFault fault, int count) => GgmlNative.TSGgml_HostMoeInjectSeamFaults((int)fault, count);
+
         /// <summary>Routed experts of up to 8 independent rows on the host, from expert stacks of
         /// <paramref name="numExperts"/> experts (ggml's CPU dot products, as an offloaded layer computes them).
         /// Slots with <paramref name="skip"/>[k] != 0 are left out. False for a shape or type it does not cover.</summary>

@@ -2745,7 +2745,8 @@ namespace
         const std::size_t us = static_cast<std::size_t>(p.up_total_bytes / n_exp);
         const std::size_t ds = static_cast<std::size_t>(p.down_total_bytes / n_exp);
         const std::size_t per_expert = gs + us + ds;
-        const int epg = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>(kGroupedStagingBytes / per_expert, n_exp)));
+        // Experts a group takes: a kGroupedStagingBytes group, fewer where the device has no room for its staging (below).
+        int epg = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>(kGroupedStagingBytes / per_expert, n_exp)));
         ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
         ggml_backend_buffer_type_t host_buft = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
         if (R <= 0 || p.n_used != 1 || host_buft == nullptr)
@@ -2767,7 +2768,7 @@ namespace
                 packed.push_back(e);
             }
         }
-        const int n_groups = (static_cast<int>(packed.size()) + epg - 1) / epg;
+        int n_groups = (static_cast<int>(packed.size()) + epg - 1) / epg;
 
         GroupedStreamSlot& slot = g_grouped_slots[tsg::g_active_rank];
         std::lock_guard<std::mutex> slot_lock(slot.mutex);
@@ -2788,7 +2789,7 @@ namespace
         ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(g_backend);
         const std::size_t align = std::max<std::size_t>(ggml_backend_buft_get_alignment(buft), 256);
 
-        ContextHandle fixed(ggml_init({ ggml_tensor_overhead() * 8 + 1024, nullptr, true }));
+        ContextHandle fixed(ggml_init({ ggml_tensor_overhead() * 64 + 1024, nullptr, true }));
         if (fixed.value == nullptr) { set_last_error("MoE device routes: context failed."); return 0; }
         ggml_tensor* x_t = ggml_new_tensor_2d(fixed.value, GGML_TYPE_F32, hidden, R);
         ggml_tensor* acc_t = ggml_new_tensor_2d(fixed.value, GGML_TYPE_F32, hidden, static_cast<std::int64_t>(R) + kGroupedMinRoutes);
@@ -2797,29 +2798,49 @@ namespace
         // The staging: a group's gate, up and down stacks, each part contiguous (packed experts). On the device each part
         // takes its tensor's allocation size (ggml-cuda pads a quantized tensor's rows and zeroes the padding when a tensor is
         // bound: a product's tile reads past the last expert there); in the pinned host buffers the parts are packed.
-        ggml_tensor* full[3] = {
-            ggml_new_tensor_3d(fixed.value, static_cast<ggml_type>(p.gate_type), p.gate_ne0, p.gate_ne1, epg),
-            ggml_new_tensor_3d(fixed.value, static_cast<ggml_type>(p.up_type), p.up_ne0, p.up_ne1, epg),
-            ggml_new_tensor_3d(fixed.value, static_cast<ggml_type>(p.down_type), p.down_ne0, p.down_ne1, epg) };
-        if (full[0]->nb[2] != gs || full[1]->nb[2] != us || full[2]->nb[2] != ds)
+        std::size_t st_off[3], h_off[3];
+        std::size_t st_size = 0, h_size = 0;
+        // The staging of `experts` experts a group: each part's offsets, on the device and in the pinned host buffers.
+        auto size_staging = [&](int experts) -> bool {
+            ggml_tensor* full[3] = {
+                ggml_new_tensor_3d(fixed.value, static_cast<ggml_type>(p.gate_type), p.gate_ne0, p.gate_ne1, experts),
+                ggml_new_tensor_3d(fixed.value, static_cast<ggml_type>(p.up_type), p.up_ne0, p.up_ne1, experts),
+                ggml_new_tensor_3d(fixed.value, static_cast<ggml_type>(p.down_type), p.down_ne0, p.down_ne1, experts) };
+            if (full[0] == nullptr || full[1] == nullptr || full[2] == nullptr
+                || full[0]->nb[2] != gs || full[1]->nb[2] != us || full[2]->nb[2] != ds)
+                return false;
+            st_size = h_size = 0;
+            for (int part = 0; part < 3; ++part)
+            {
+                st_off[part] = st_size;
+                st_size += grouped_align(ggml_backend_buft_get_alloc_size(buft, full[part]), align);
+                h_off[part] = h_size;
+                h_size += grouped_align(ggml_nbytes(full[part]), 64);
+            }
+            return true;
+        };
+        if (!size_staging(epg))
         {
             set_last_error("MoE device routes: an expert stack's stride is not its bytes per expert.");
             return 0;
         }
-        std::size_t st_off[3], h_off[3];
-        std::size_t st_size = 0, h_size = 0;
-        for (int part = 0; part < 3; ++part)
-        {
-            st_off[part] = st_size;
-            st_size += grouped_align(ggml_backend_buft_get_alloc_size(buft, full[part]), align);
-            h_off[part] = h_size;
-            h_size += grouped_align(ggml_nbytes(full[part]), 64);
-        }
-        if (!grouped_buffer(g_backend, slot.io, slot.io_size, io_size)
-            || !grouped_buffer(g_backend, slot.staging, slot.staging_size, st_size))
+        if (tsg::host_moe_seam_fault(tsg::kSeamFaultStagingAlloc) || !grouped_buffer(g_backend, slot.io, slot.io_size, io_size))
         {
             set_last_error("MoE device routes: the device could not allocate the staging buffers.");
             return 0;
+        }
+        // A device without room for a whole group's staging (several prompts' compute beside the tier) streams smaller
+        // groups, down to one expert, rather than leaving the span's cold routes to the host.
+        while (!grouped_buffer(g_backend, slot.staging, slot.staging_size, st_size))
+        {
+            const int fewer = std::max(1, epg / 2);
+            if (epg <= 1 || !size_staging(fewer))
+            {
+                set_last_error("MoE device routes: the device could not allocate the staging buffers.");
+                return 0;
+            }
+            epg = fewer;
+            n_groups = (static_cast<int>(packed.size()) + epg - 1) / epg;
         }
         if (conveyor.size < h_size)
         {
@@ -3226,7 +3247,14 @@ namespace
             dev_experts = static_cast<std::size_t>(N - C);
         }
         if (host_thread.joinable()) host_thread.join();
-        if (!dev_ok) return false;              // the error is set; the caller computes the span its own way
+        if (!dev_ok)                            // the error is set; the caller computes the span its own way
+        {
+            static std::atomic<int> s_noted{0};
+            if (s_noted.fetch_add(1, std::memory_order_relaxed) < 8)
+                std::fprintf(stderr, "[host-moe] layer %d (%d rows): the prompt conveyor failed (%s); the span's cold routes take "
+                    "the seam's other path\n", hm.layer, T, g_last_error.c_str());
+            return false;
+        }
         if (!host_ok) { set_last_error(host_error); return false; }
 
         g_prompt_cold_counters[0].fetch_add(1, std::memory_order_relaxed);
@@ -3706,6 +3734,29 @@ namespace tsg
         s_weights.resize(route_count);
         out.resize(act_count);
 
+        // The graph tensors the seam reads must have memory (host_moe_seam_count): ggml aborts the process on a read of one
+        // the step's allocator did not place. Where nothing reads the layer's result either (moe_out not placed), the seam
+        // has nothing to compute; otherwise the step fails as a graph's compute allocation does, and the runtime frees
+        // memory and retries it.
+        const bool inputs_placed = host_moe_tensor_placed(hm.sel_ids) && host_moe_tensor_placed(hm.moe_in)
+            && host_moe_tensor_placed(hm.weights) && !host_moe_seam_fault(kSeamFaultInputsUnplaced);
+        if (!inputs_placed)
+        {
+            // (A placed tier part would run on what the seam had not written: the step fails instead.)
+            const bool tier_part_placed = hm.hot_tier != nullptr && (host_moe_tensor_placed(hm.tsm_hot)
+                || host_moe_tensor_placed(hm.hot_slot) || host_moe_tensor_placed(hm.hot_weight));
+            if (!host_moe_tensor_placed(hm.moe_out) && !tier_part_placed)
+            {
+                host_moe_seam_count(1);
+                std::fill(out.begin(), out.end(), 0.0f);
+                return true;
+            }
+            host_moe_seam_count(2);
+            set_last_error(std::string(kernel_name) + ": failed to allocate the graph's compute memory (layer "
+                + std::to_string(hm.layer) + "'s host-MoE seam: its inputs have no device memory).");
+            return false;
+        }
+
         // The caller synchronized the segment that produced these, so the reads
         // see its results.
         ggml_backend_tensor_get(hm.sel_ids, s_ids.data(), 0, route_count * sizeof(std::int32_t));
@@ -3714,10 +3765,12 @@ namespace tsg
         // A tier part the graph does not hold (its sum reaches no output the step computes, so the allocator placed none of
         // it): nothing reads it, and its inputs have no memory to write. The layer runs as an untiered one (whose result,
         // equally unread when moe_out is not placed, the seam does not upload: host_moe_upload_segment).
-        const bool hot_placed = hm.tsm_hot != nullptr ? host_moe_tensor_placed(hm.tsm_hot)
-            : hm.hot_slot != nullptr && hm.hot_weight != nullptr && host_moe_tensor_placed(hm.hot_slot) && host_moe_tensor_placed(hm.hot_weight);
+        const bool hot_placed = (hm.tsm_hot != nullptr ? host_moe_tensor_placed(hm.tsm_hot)
+            : hm.hot_slot != nullptr && hm.hot_weight != nullptr && host_moe_tensor_placed(hm.hot_slot) && host_moe_tensor_placed(hm.hot_weight))
+            && !(hm.hot_tier != nullptr && host_moe_seam_fault(kSeamFaultTierUnplaced));
         if (hm.hot_tier != nullptr && !hot_placed)
         {
+            host_moe_seam_count(0);
             static std::atomic<int> s_noted{0};
             if (s_noted.fetch_add(1, std::memory_order_relaxed) < 4)
                 std::fprintf(stderr, "[host-moe] %s: layer %d (%d rows): the tier part is not in the step's graph (moe_out %s); "
@@ -3735,10 +3788,12 @@ namespace tsg
             static thread_local std::vector<float> s_cold_w;
             static thread_local std::vector<std::uint8_t> s_cold_pad;
             int cold_used = 0;
+            g_last_error.clear();
             const bool split_ok = host_moe_split_hot_routes(hm, s_ids.data(), s_weights.data(), s_cold_ids, s_cold_w, s_cold_pad, cold_used);
             if (!split_ok)
             {
-                set_last_error(std::string(kernel_name) + ": routed expert id outside the tiered layer.");
+                set_last_error(std::string(kernel_name) + ": "
+                    + (g_last_error.empty() ? std::string("routed expert id outside the tiered layer.") : g_last_error));
                 return false;
             }
             if (after_split != nullptr) after_split(after_split_ctx);
@@ -3838,6 +3893,13 @@ namespace tsg
         const float* up_scales = nullptr;
         if (hm.up_scales != nullptr)
         {
+            if (!host_moe_tensor_placed(hm.up_scales))
+            {
+                host_moe_seam_count(2);
+                set_last_error(std::string(kernel_name) + ": failed to allocate the graph's compute memory (layer "
+                    + std::to_string(hm.layer) + "'s host-MoE seam: its up scales have no device memory).");
+                return false;
+            }
             s_up_scales.resize(route_count);
             ggml_backend_tensor_get(hm.up_scales, s_up_scales.data(), 0, route_count * sizeof(float));
             up_scales = s_up_scales.data();
@@ -3974,6 +4036,27 @@ namespace tsg
         return s_on;
     }
 
+    namespace
+    {
+        std::atomic<long long> g_seam_guard_counts[3];
+        std::atomic<int> g_seam_faults[kSeamFaultKinds];
+    }
+
+    void host_moe_seam_count(int which)
+    {
+        if (which >= 0 && which < 3) g_seam_guard_counts[which].fetch_add(1, std::memory_order_relaxed);
+    }
+
+    bool host_moe_seam_fault(int kind)
+    {
+        if (kind <= 0 || kind >= kSeamFaultKinds) return false;
+        std::atomic<int>& left = g_seam_faults[kind];
+        int n = left.load(std::memory_order_relaxed);
+        while (n > 0)
+            if (left.compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) return true;
+        return false;
+    }
+
     bool host_moe_tensor_placed(const ggml_tensor* t)
     {
         if (t == nullptr) return false;
@@ -3991,6 +4074,7 @@ namespace tsg
 
     void host_moe_zero_segment(const HostMoeSegment& hm)
     {
+        if (!host_moe_tensor_placed(hm.moe_out)) return;   // nothing reads it (host_moe_upload_segment)
         static thread_local std::vector<float> s_zeros;
         const std::size_t act_count = static_cast<std::size_t>(hm.hidden) * static_cast<std::size_t>(hm.seq_len);
         if (s_zeros.size() < act_count)
@@ -4087,7 +4171,7 @@ namespace tsg
             if (!ok) break;
             // The accelerator runs this layer's tier routes now (the split released them): read the next tier's
             // predicted misses meanwhile (Strata's read-ahead), so its seam finds them in place.
-            if (hm.pred_next != nullptr && k + 1 < n_seams && segments[k + 1].hot_tier != nullptr)
+            if (hm.pred_next != nullptr && k + 1 < n_seams && segments[k + 1].hot_tier != nullptr && host_moe_tensor_placed(hm.pred_next))
             {
                 static thread_local std::vector<float> s_pred;
                 s_pred.resize(static_cast<std::size_t>(hm.num_experts) * hm.seq_len);
@@ -4391,7 +4475,7 @@ namespace tsg
             const std::size_t act_count = static_cast<std::size_t>(hm.hidden) * static_cast<std::size_t>(hm.seq_len);
             const std::size_t route_count = static_cast<std::size_t>(hm.n_used) * static_cast<std::size_t>(hm.seq_len);
 
-            if (hm.verify_gpu != nullptr)
+            if (hm.verify_gpu != nullptr && host_moe_tensor_placed(hm.verify_gpu))
             {
                 static thread_local std::vector<float> s_ref;
                 s_ref.resize(act_count);
@@ -4674,6 +4758,26 @@ extern "C"
         const int n = capacity < 6 ? capacity : 6;
         for (int i = 0; i < n; ++i) out[i] = g_prompt_cold_counters[i].load(std::memory_order_relaxed);
         return n;
+    }
+
+    // The host-MoE seams' memory guards (tsg::host_moe_seam_count): layers computed untiered because the step's graph held
+    // no tier part, seams skipped because nothing read their result, steps failed because a seam's tensors had no memory.
+    // Writes min(capacity, 3); returns the count written.
+    TSG_EXPORT int TSGgml_HostMoeSeamGuards(long long* out, int capacity)
+    {
+        if (out == nullptr || capacity <= 0) return 0;
+        const int n = capacity < 3 ? capacity : 3;
+        for (int i = 0; i < n; ++i) out[i] = tsg::g_seam_guard_counts[i].load(std::memory_order_relaxed);
+        return n;
+    }
+
+    // Tests: the next `count` checks of fault `kind` (tsg::HostMoeSeamFault) fail as their allocation or placement would;
+    // count 0 clears it. Returns 0, or -1 for an unknown kind.
+    TSG_EXPORT int TSGgml_HostMoeInjectSeamFaults(int kind, int count)
+    {
+        if (kind <= 0 || kind >= tsg::kSeamFaultKinds) return -1;
+        tsg::g_seam_faults[kind].store(count > 0 ? count : 0, std::memory_order_relaxed);
+        return 0;
     }
 
     TSG_EXPORT long long TSGgml_MoeGroupedStreamCalls()
