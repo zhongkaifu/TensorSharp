@@ -149,9 +149,16 @@ namespace TensorSharp.Models
             try
             {
                 ValidateLayerWeights();
-                // The checkpoint's DSpark drafter (an inkling2_dspark GGUF), a block drafter of the family's own.
+                // The checkpoint's DSpark drafter (an inkling2_dspark GGUF), a block drafter of the family's own; a dflash GGUF
+                // (Inkling-2-Mini's DFlash2) is the shared block drafter, its taps in Magnitude's inkling2 numbering
+                // (DFlashTapLayers).
                 if (!string.IsNullOrEmpty(draftModelPath))
-                    FamilyDrafter = new DSpark(this, draftModelPath);
+                {
+                    if (SpeculativeDraftHeadLoader.IsDFlashDrafter(draftModelPath))
+                        AttachDraftModel(draftModelPath);
+                    else
+                        FamilyDrafter = new DSpark(this, draftModelPath);
+                }
             }
             catch
             {

@@ -331,7 +331,44 @@ public sealed class Inkling2RuntimeTests : IDisposable
         }, $"inkling2 looped={looped}");
     }
 
-    /// <summary>A fixture whose vocabulary holds the token ids of the shared slot, engine and checkpoint scripts, with conv
+    /// <summary>
+    /// A dflash GGUF (Inkling-2-Mini's DFlash2 layout: grouped convolution, candidate selector with its softcap after the
+    /// correction, the head padded past the vocabulary) is the shared block drafter on this family: its taps read as recorded
+    /// (the family's run numbering), its block rows through token_embd_norm, its graphs' head over the vocabulary's rows of the
+    /// padded head, and greedy speculation with it emits plain greedy decoding's tokens.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DFlash2DrafterSpeculationMatchesPlainGreedy(bool looped)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        var builder = new Inkling2SyntheticModelBuilder { Looped = looped };
+        string target = builder.Write(Path.Combine(_dir, $"inkling2-dflash2-{looped}.gguf"));
+        int runs = builder.Slots;
+        string draft = Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, $"inkling2-dflash2-draft-{looped}.gguf"), blockSize: 5,
+            hidden: builder.Hidden, layers: 2, slidingWindow: 16, dflash2: true, targetLayers: new[] { 1, runs / 2, runs - 1 },
+            vocab: builder.VocabPadded, edit: (kv, _) =>
+            {
+                kv.RemoveAll(k => k.Key == "tokenizer.ggml.mask_token_id");
+                kv.Add(new SyntheticGguf.U32 { Key = "tokenizer.ggml.mask_token_id", V = (uint)builder.Vocab - 3 });
+                kv.Add(new SyntheticGguf.Str { Key = "dflash.selector_softcap_mode", V = "after_correction" });
+                kv.Add(new SyntheticGguf.U32 { Key = "dflash.vocab_size", V = (uint)builder.VocabPadded });
+            });
+        Inkling2RuntimeModel created = null;
+        SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(() =>
+            {
+                created = new Inkling2RuntimeModel(target, BackendType.Cpu, draftModelPath: draft);
+                created.GraphLoweringEnabled = true;
+                return created;
+            }, $"inkling2 dflash2 looped={looped}", prompt: Enumerable.Range(0, 21).Select(i => 3 + (i * 7) % 50).ToArray());
+        Assert.Equal(new[] { 1, runs / 2, runs - 1 }, created.DFlashSettings.TargetLayerIds);
+        Assert.Equal(0f, created.DFlashSettings.FinalLogitSoftcap);
+        Assert.Null(created.GraphBlockDraftDeclineReason);
+        Assert.True(created.GraphBlockDrafts > 0, "no block ran as a graph");
+    }
+
+    /// <summary>A fixture whose vocabulary holds the token ids of the shared slot, engine and checkpoint scripts    /// <summary>A fixture whose vocabulary holds the token ids of the shared slot, engine and checkpoint scripts, with conv
     /// windows of 4.5 KB a layer (192 channels x 6 columns), as the real model's are large (80 KB): the GGML graph builder
     /// keeps a state leaf under 4 KB in per-run compute memory (uploaded, then downloaded), not in the device copy a slot
     /// copy on the device reads and writes.</summary>
