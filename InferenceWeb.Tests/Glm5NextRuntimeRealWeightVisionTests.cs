@@ -73,37 +73,55 @@ public sealed class Glm5NextRuntimeRealWeightVisionTests(ITestOutputHelper outpu
     [ModelFact(EnvMmproj, GgmlBackend = BackendType.GgmlCuda)]
     public void TowerRowsMatchTheLegacyEncoderOnRealWeights()
     {
+        // The runtime's towers encode every image first, the legacy encoders after: the legacy frees its tensors without releasing
+        // their cached device copies (D32), and a graph tower encoding after it in the same process read a freed device buffer on
+        // ggml_cuda (cudaMemcpyAsync: invalid argument, the A40, S3); its stale entries are dropped before anything else runs.
         var ggml = new GgmlAllocator(new GgmlContext([0], GgmlBackendType.Cuda), 0);
         var cpu = new CpuAllocator(BlasEnum.DotNet);
-        using var legacyCuda = new GlmNextVisionEncoder(Mmproj, ggml);
-        using var legacyCpu = new GlmNextVisionEncoder(Mmproj, cpu);
-        using var tower = QwenVLVisionTower.FromGlmOcr(Mmproj, ggml, BackendType.GgmlCuda);
-        QwenVLVisionTower direct = null;
+        string[] images = Images();
+        var prepared = new List<(string Image, float[] Pixels, int H, int W)>();
+        var towerRows = new List<(float[] Rows, double Ms)>();
+        var directRows = new List<(float[] Rows, double Ms)>();
+        int width, patch, merge;
+        static float[] Rows(Func<float[], int, int, Tensor> encode, float[] pixels, int h, int w, out double ms)
+        {
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            using Tensor t = encode(pixels, h, w);
+            float[] v = t.GetElementsAsFloat(checked((int)t.ElementCount()));
+            ms = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            return v;
+        }
+        using (var tower = QwenVLVisionTower.FromGlmOcr(Mmproj, ggml, BackendType.GgmlCuda))
+        {
+            width = tower.ProjectionDim;
+            patch = tower.PatchSize;
+            merge = tower.SpatialMergeSize;
+            var processor = new GlmNextImageProcessor(patch, merge);
+            foreach (string image in images)
+            {
+                var (pixels, h, w) = processor.ProcessImage(image);
+                prepared.Add((image, pixels, h, w));
+                towerRows.Add((Rows(tower.Encode, pixels, h, w, out double ms), ms));
+            }
+        }
         try
         {
-            direct = QwenVLVisionTower.FromGlmOcr(Mmproj, new TensorSharp.Cuda.CudaAllocator(0), BackendType.Cuda);
+            using var direct = QwenVLVisionTower.FromGlmOcr(Mmproj, new TensorSharp.Cuda.CudaAllocator(0), BackendType.Cuda);
+            foreach (var (_, pixels, h, w) in prepared)
+                directRows.Add((Rows(direct.Encode, pixels, h, w, out double ms), ms));
         }
-        catch (Exception e)
+        catch (Exception e) when (directRows.Count == 0)
         {
             output.WriteLine($"direct CUDA: not run ({e.GetType().Name}: {e.Message})");
         }
-        try
+        var failures = new List<string>();
+        using (var legacyCuda = new GlmNextVisionEncoder(Mmproj, ggml))
+        using (var legacyCpu = new GlmNextVisionEncoder(Mmproj, cpu))
         {
-            var processor = new GlmNextImageProcessor(tower.PatchSize, tower.SpatialMergeSize);
-            var failures = new List<string>();
-            foreach (string image in Images())
+            for (int i = 0; i < prepared.Count; i++)
             {
-                var (pixels, h, w) = processor.ProcessImage(image);
-                float[] Rows(Func<float[], int, int, Tensor> encode, out double ms)
-                {
-                    long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    using Tensor t = encode(pixels, h, w);
-                    float[] v = t.GetElementsAsFloat(checked((int)t.ElementCount()));
-                    ms = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
-                    return v;
-                }
-                float[] lc = Rows(legacyCuda.Encode, out double lcMs), lp = Rows(legacyCpu.Encode, out double lpMs), rc = Rows(tower.Encode, out double rcMs);
-                int width = tower.ProjectionDim;
+                var (image, pixels, h, w) = prepared[i];
+                float[] lc = Rows(legacyCuda.Encode, pixels, h, w, out double lcMs), lp = Rows(legacyCpu.Encode, pixels, h, w, out double lpMs);
                 var legacySpread = Glm5NextVisionGoldens.TowerDistance(new[] { lp }, new[] { lc }, width);
                 void Check(string lane, float[] reference, float[] got, double ms, double refMs)
                 {
@@ -116,14 +134,83 @@ public sealed class Glm5NextRuntimeRealWeightVisionTests(ITestOutputHelper outpu
                     output.WriteLine(line);
                     if (!pass) failures.Add(line);
                 }
-                Check("ggml_cuda vs legacy ggml_cuda", lc, rc, rcMs, lcMs);
-                if (direct != null) Check("cuda vs legacy (managed CPU)", lp, Rows(direct.Encode, out double dMs), dMs, lpMs);
+                Check("ggml_cuda vs legacy ggml_cuda", lc, towerRows[i].Rows, towerRows[i].Ms, lcMs);
+                if (i < directRows.Count) Check("cuda vs legacy (managed CPU)", lp, directRows[i].Rows, directRows[i].Ms, lpMs);
             }
-            Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
         }
-        finally
+        GgmlBasicOps.ClearHostBufferCache();
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    /// <summary>
+    /// D27's evidence on real images (Bench, printed, never asserted): each ggml_cuda tower candidate
+    /// (<see cref="Glm5NextVisionSpeedTests.PolicyOf"/>: the shipped default, the legacy's arithmetic, the Qwen-VL towers'
+    /// tensor cores) against the exact reference (the legacy's managed F32 encoder; the direct-CUDA tower's exact F32 sits 1e-6 from
+    /// it) and against the legacy's own ggml_cuda encoder, with its encode time (median of 3 after a warm-up). Every candidate
+    /// encodes before any legacy encoder runs (D32).
+    /// </summary>
+    [Trait("Category", "Bench")]
+    [ModelFact(EnvMmproj, GgmlBackend = BackendType.GgmlCuda)]
+    public void GgmlCudaTowerCandidatesOnRealImages()
+    {
+        var ggml = new GgmlAllocator(new GgmlContext([0], GgmlBackendType.Cuda), 0);
+        string[] images = Images();
+        var candidates = new[] { "default", "legacy", "tensor-cores" };
+        var rows = new Dictionary<string, List<float[]>>();
+        var ms = new Dictionary<string, List<double>>();
+        var prepared = new List<(float[] Pixels, int H, int W)>();
+        int width = 0;
+        foreach (string name in candidates)
         {
-            direct?.Dispose();
+            using var tower = QwenVLVisionTower.FromGlmOcr(Mmproj, ggml, BackendType.GgmlCuda, executor: null,
+                policy: Glm5NextVisionSpeedTests.PolicyOf(name, BackendType.GgmlCuda));
+            width = tower.ProjectionDim;
+            if (prepared.Count == 0)
+            {
+                var processor = new GlmNextImageProcessor(tower.PatchSize, tower.SpatialMergeSize);
+                foreach (string image in images) prepared.Add(processor.ProcessImage(image));
+            }
+            rows[name] = new List<float[]>();
+            ms[name] = new List<double>();
+            foreach (var (pixels, h, w) in prepared)
+            {
+                using (Tensor warm = tower.Encode(pixels, h, w)) { }
+                var times = new List<double>();
+                float[] last = null;
+                for (int r = 0; r < 3; r++)
+                {
+                    long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    using Tensor t = tower.Encode(pixels, h, w);
+                    last = t.GetElementsAsFloat(checked((int)t.ElementCount()));
+                    times.Add(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds);
+                }
+                rows[name].Add(last);
+                ms[name].Add(times.OrderBy(x => x).ElementAt(1));
+            }
+        }
+        var exact = new List<float[]>();
+        var legacyGgml = new List<float[]>();
+        using (var legacyCpu = new GlmNextVisionEncoder(Mmproj, new CpuAllocator(BlasEnum.DotNet)))
+        using (var legacyCuda = new GlmNextVisionEncoder(Mmproj, ggml))
+            foreach (var (pixels, h, w) in prepared)
+            {
+                using (Tensor t = legacyCpu.Encode(pixels, h, w)) exact.Add(t.GetElementsAsFloat(checked((int)t.ElementCount())));
+                using (Tensor t = legacyCuda.Encode(pixels, h, w)) legacyGgml.Add(t.GetElementsAsFloat(checked((int)t.ElementCount())));
+            }
+        GgmlBasicOps.ClearHostBufferCache();
+        for (int i = 0; i < prepared.Count; i++)
+        {
+            var own = Glm5NextVisionGoldens.TowerDistance(new[] { exact[i] }, new[] { legacyGgml[i] }, width);
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"{Path.GetFileName(images[i])}: the legacy's ggml_cuda encoder vs exact: summed 1-cos {own.Summed:E3}, min cos {own.MinCos:F6}"));
+            foreach (string name in candidates)
+            {
+                var toExact = Glm5NextVisionGoldens.TowerDistance(new[] { exact[i] }, new[] { rows[name][i] }, width);
+                var toLegacy = Glm5NextVisionGoldens.TowerDistance(new[] { legacyGgml[i] }, new[] { rows[name][i] }, width);
+                output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"   {name,-12}: vs exact summed 1-cos {toExact.Summed:E3} (min cos {toExact.MinCos:F6}); vs the legacy's ggml_cuda " +
+                    $"{toLegacy.Summed:E3} (min cos {toLegacy.MinCos:F6}); {ms[name][i]:F1} ms"));
+            }
         }
     }
 
@@ -179,6 +266,9 @@ public sealed class Glm5NextRuntimeRealWeightVisionTests(ITestOutputHelper outpu
             Assert.IsType<GlmDsaModel>(model);
             legacy = Answers(model, null);
         }
+        // The legacy encoder frees its tensors without releasing their cached device copies (D32): drop them before the runtime
+        // family allocates (see TowerRowsMatchTheLegacyEncoderOnRealWeights).
+        GgmlBasicOps.ClearHostBufferCache();
         List<Answer> runtime;
         using (ModelBase model = GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.GgmlCuda, layerSplitDegree: Stages))
         {
