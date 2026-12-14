@@ -29,7 +29,7 @@ namespace TensorSharp.Models
 
         bool IVisionCapableModel.IsVisionEncoderLoaded => VisionEncoder != null;
 
-        /// <summary>Load GLM-5.3 Flash's vision tower from its mmproj (<c>clip.projector_type</c> <c>glm5next</c>); its rows must
+        /// <summary>Load GLM-5.3 Flash's vision tower from its mmproj (<c>clip.projector_type</c> <c>glm5v</c>, as published, or <c>glm5next</c>); its rows must
         /// be this model's width.</summary>
         public void LoadVisionEncoder(string mmProjPath) => LoadGlmOcrTower(mmProjPath, policy: null);
 

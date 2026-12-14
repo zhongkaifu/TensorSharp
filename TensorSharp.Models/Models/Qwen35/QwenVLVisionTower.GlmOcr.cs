@@ -13,7 +13,7 @@ using TensorSharp.Models.Graph;
 namespace TensorSharp.Models
 {
     /// <summary>
-    /// GLM-5.3 Flash's vision tower (mmproj projector type <c>glm5next</c>): the GLM-OCR ViT and the GLM4V merger, llama.cpp's
+    /// GLM-5.3 Flash's vision tower (mmproj projector type <c>glm5v</c>, as published, or <c>glm5next</c>): the GLM-OCR ViT and the GLM4V merger, llama.cpp's
     /// <c>clip_graph_glm5next</c> / <c>clip_graph_glm4v</c>, as the Qwen-VL program with its differences as flags
     /// (docs/design/glm53flash-unified.md D8):
     /// <list type="bullet">
@@ -32,8 +32,15 @@ namespace TensorSharp.Models
     /// </summary>
     public sealed partial class QwenVLVisionTower
     {
-        /// <summary>The mmproj projector type of GLM-5.3 Flash's tower.</summary>
+        /// <summary>The mmproj projector type of GLM-5.3 Flash's tower (the synthetic fixtures' and the legacy encoder's name).</summary>
         public const string GlmOcrProjector = "glm5next";
+
+        /// <summary>The projector type the published mmproj files carry (unsloth/GLM-5.3-Flash-GGUF a38483c8: mmproj-F16 and
+        /// mmproj-BF16 say <c>glm5v</c>); the same tower.</summary>
+        public const string GlmOcrPublishedProjector = "glm5v";
+
+        /// <summary>Whether <paramref name="projector"/> names GLM-5.3 Flash's tower.</summary>
+        public static bool IsGlmOcrProjector(string projector) => projector is GlmOcrProjector or GlmOcrPublishedProjector;
 
         private const string MergerKernel = "mm.patch_merger.weight";
         private const string MergerLinear = "mm.patch_merger.linear";
@@ -51,7 +58,7 @@ namespace TensorSharp.Models
         /// <summary>The SwiGLU clamp of the GLM-OCR tower's blocks and merger (0: none; other towers 0).</summary>
         public float SwigluLimit { get; private set; }
 
-        /// <summary>Load GLM-5.3 Flash's vision tower from its mmproj (<c>clip.projector_type</c> <c>glm5next</c>) onto
+        /// <summary>Load GLM-5.3 Flash's vision tower from its mmproj (<c>clip.projector_type</c> <c>glm5v</c> or <c>glm5next</c>) onto
         /// <paramref name="allocator"/> (<paramref name="backend"/> decides the weights' formats and the products' precision).</summary>
         public static QwenVLVisionTower FromGlmOcr(string mmProjPath, IAllocator allocator, BackendType backend)
             => FromGlmOcr(mmProjPath, allocator, backend, executor: null, policy: null);
@@ -166,8 +173,8 @@ namespace TensorSharp.Models
         private void ReadGlmOcrHyperparameters(GgufFile gguf)
         {
             string projector = gguf.GetString("clip.projector_type") ?? "";
-            if (projector != GlmOcrProjector)
-                throw new NotSupportedException($"GLM-OCR vision: the mmproj's projector is '{projector}', not '{GlmOcrProjector}' " +
+            if (!IsGlmOcrProjector(projector))
+                throw new NotSupportedException($"GLM-OCR vision: the mmproj's projector is '{projector}', not '{GlmOcrPublishedProjector}' or '{GlmOcrProjector}' " +
                     "(GLM-5.3 Flash's mmproj-*.gguf)");
             PatchSize = (int)gguf.GetUint32("clip.vision.patch_size", 14);
             EmbeddingLength = (int)gguf.GetUint32("clip.vision.embedding_length", 1024);
