@@ -4021,6 +4021,12 @@ namespace TensorSharp.Runtime.Scheduling
             }
             else if (window > NarrowBatchedWindow && 1 + longest <= NarrowBatchedWindow)
                 window = NarrowBatchedWindow;
+            // A window wider than its drafts (a verify row class, SelectBatchedVerifyWindow) verifies the block drafter's next
+            // proposals in the rows it pays for anyway, within each sequence's own cap (Magnitude's lookahead tail).
+            if (window > 1 + longest && !suffix)
+                for (int i = 0; i < n; i++)
+                    if (drafts[i].Count > 0)
+                        ctxs[i].Exec.AppendLookahead(drafts[i], Math.Min(window - 1, kMaxes[i]));
             var tokens = new int[n * window];
             for (int i = 0; i < n; i++)
             {

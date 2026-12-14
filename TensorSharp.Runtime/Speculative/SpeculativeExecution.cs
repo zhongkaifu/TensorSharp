@@ -857,6 +857,21 @@ namespace TensorSharp.Runtime.Speculative
             return block.SelectDrafts(blockTokens, blockConf, Math.Min(blockTokens.Length, blockConf.Length), maxTokens, draftsOut);
         }
 
+        /// <summary>
+        /// Pads this step's drafts (the gated prefix of the block its drafter last proposed) with the block's next proposals,
+        /// up to <paramref name="maxTokens"/>: the rows a verify window rounded up to its row class
+        /// (<see cref="IBatchedSpeculativeTarget.SelectBatchedVerifyWindow"/>) runs anyway take proposals that can still be
+        /// accepted instead of copies of the last token that never are. Only a block drafter has them; returns how many were
+        /// appended.
+        /// </summary>
+        public int AppendLookahead(List<int> drafts, int maxTokens)
+        {
+            ArgumentNullException.ThrowIfNull(drafts);
+            if (_speculator is not BlockDraftSpeculator block)
+                return 0;
+            return block.AppendLookahead(drafts, Math.Min(maxTokens, MaxDraftTokens));
+        }
+
         /// <summary>True when this execution's drafts can come from a per-token head's chain run for several
         /// sequences in one pass (<see cref="IBatchedSpeculativeTarget.TryDraftChainBatch"/>).</summary>
         public bool SupportsBatchChain => NeedsHidden && _speculator is DraftHeadSpeculator;
