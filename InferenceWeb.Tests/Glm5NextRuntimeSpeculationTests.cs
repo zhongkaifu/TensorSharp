@@ -436,7 +436,9 @@ public sealed class Glm5NextRuntimeSpeculationTests(ITestOutputHelper output) : 
     /// MLX).</summary>
     private static double EngineNearTie(string fixture, BackendType backend)
         => backend is BackendType.Cpu or BackendType.GgmlCpu or BackendType.GgmlMetal or BackendType.Mlx ? 0
-            : backend is BackendType.GgmlCuda or BackendType.GgmlVulkan ? Glm5NextRuntimeServingTests.BatchedBound(fixture, backend)
+            // The -mtp fixtures are the frozen fixtures' trunk plus the NextN block: the trunk's frozen spreads are theirs.
+            : backend is BackendType.GgmlCuda or BackendType.GgmlVulkan
+                ? Glm5NextRuntimeServingTests.BatchedBound(fixture.Replace("-mtp", "", StringComparison.Ordinal), backend)
             : 2 * 9.5e-4;
 
     /// <summary>Several requests drafting through the NextN head at once chain their heads in one pass a step (the executors that
