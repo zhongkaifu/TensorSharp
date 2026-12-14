@@ -40,6 +40,9 @@ namespace TensorSharp.Models
                && (_expertOnHost == null ? MoeOffload.IsLayerOnCpu(layer)
                    : layer >= 0 && layer < _expertOnHost.Length && _expertOnHost[layer]);
 
+        /// <summary>Tests: whether <paramref name="layer"/>'s routed experts run at a host seam.</summary>
+        internal bool IsExpertLayerOffloadedForTests(int layer) => IsExpertLayerOffloaded(layer);
+
         /// <summary>Whether a host-only table the process can hold beside 6 GB more is copied into process memory on Linux
         /// (<see cref="StartHostWarm"/>: Flash Next's PLE table, whose warmed pages a memory cgroup's page cache dropped for the
         /// model's other files). A family whose tables are most of the host's memory keeps them mapped and warmed instead:

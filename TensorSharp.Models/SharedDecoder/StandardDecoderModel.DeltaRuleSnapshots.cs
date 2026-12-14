@@ -139,17 +139,18 @@ namespace TensorSharp.Models
 
             /// <summary>The active request's states after <paramref name="kept"/> rows of the last <paramref name="rows"/>-row verify,
             /// copied from its verify buffers or stepped again from its saved inputs (0 rows: the live states are still the ones
-            /// before the window). One commit program per whole-layer stage, on that stage's device: each binds its own layers'
-            /// states.</summary>
+            /// before the window). One commit program per whole-layer stage and tensor-parallel rank, on that device: each binds
+            /// its own layers' states (a rank's states hold its heads).</summary>
             public void Commit(int kept, int rows)
             {
                 if (kept == 0) return;
                 int stages = _m.Mesh.Stages;
                 for (int stage = 0; stage < stages; stage++)
+                for (int rank = 0; rank < _m.Mesh.TensorParallel; rank++)
                 {
                     IntPtr key = IntPtr.Zero;
                     for (int layer = 0; layer < _m.Config.NumLayers && key == IntPtr.Zero; layer++)
-                        if (OnStage(layer, stage) && _m.ActiveRecurrentState(layer) is Qwen35RuntimeModel.DeviceGdnState first
+                        if (OnStage(layer, stage) && _m.ActiveRecurrentState(layer, rank) is Qwen35RuntimeModel.DeviceGdnState first
                             && Kept(first) is { } source)
                             key = Identity(source);
                     if (key == IntPtr.Zero) continue;
@@ -158,7 +159,7 @@ namespace TensorSharp.Models
                     {
                         if (!_commits.TryGetValue((key, kept, rows), out IGraphPlan plan))
                         {
-                            plan = _m.CompileForDevice(CommitProgram(kept, rows, stage), stage, 0);
+                            plan = _m.CompileForDevice(CommitProgram(kept, rows, stage, rank), stage, rank);
                             _commits[(key, kept, rows)] = plan;
                         }
                         if (!plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty))
@@ -200,17 +201,17 @@ namespace TensorSharp.Models
                 _commits.Clear();
             }
 
-            /// <summary>Per layer of <paramref name="stage"/> with a verify window: the state after the kept rows (from the verify
-            /// buffer, or the kept rows' saved inputs stepped again on the live state), and the conv window after them from the
-            /// window's history.</summary>
-            private GraphProgram CommitProgram(int kept, int rows, int stage)
+            /// <summary>Per layer of <paramref name="stage"/> with a verify window on <paramref name="rank"/>: the state after the
+            /// kept rows (from the verify buffer, or the kept rows' saved inputs stepped again on the live state), and the conv
+            /// window after them from the window's history.</summary>
+            private GraphProgram CommitProgram(int kept, int rows, int stage, int rank)
             {
                 var g = new GraphProgramBuilder(record: true);
                 bool inPlace = InPlace;
                 for (int layer = 0; layer < _m.Config.NumLayers; layer++)
                 {
                     if (!OnStage(layer, stage)
-                        || _m.ActiveRecurrentState(layer) is not Qwen35RuntimeModel.DeviceGdnState state || Kept(state) == null) continue;
+                        || _m.ActiveRecurrentState(layer, rank) is not Qwen35RuntimeModel.DeviceGdnState state || Kept(state) == null) continue;
                     long stateFloats = state.StateFloats, stateBytes = stateFloats * F;
                     int cap = state.SnapshotCapacity, convRows = state.ConvRows, channels = state.Channels;
                     int backing = inPlace ? Leaf(g, state.Backing, state.StateOffset + stateFloats) : -1;

@@ -81,8 +81,9 @@ namespace TensorSharp.Models
         protected override int EmitRecurrentMixer(GraphStep step, int layer, int normed)
         {
             Glm5NextSpec p = Spec;
-            int heads = p.Heads, d = p.KdaDim, rows = step.Rows;
-            long inner = p.KdaInner, channels = p.KdaChannels;
+            // A rank's heads under tensor parallelism (its rows of every per-head projection and constant), all of them on one device.
+            int heads = StepHeads(step), d = p.KdaDim, rows = step.Rows;
+            long inner = (long)heads * d, channels = 3 * inner;
             int q = step.MatMul(LayerName(layer, "attn_q.weight"), normed);
             int k = step.MatMul(LayerName(layer, "attn_k.weight"), normed);
             int v = step.MatMul(LayerName(layer, "attn_v.weight"), normed);
@@ -95,7 +96,7 @@ namespace TensorSharp.Models
             int logDecay = step.Op(GraphOp.Scale, stackalloc[] { decay }, default, stackalloc[] { p.GateLowerBound });   // [d, heads, rows]
             int betaAll = step.Op(GraphOp.Sigmoid, step.MatMul(LayerName(layer, "ssm_beta.weight"), normed));          // [heads, rows]
             int gateAll = step.MatMul(LayerName(layer, "ssm_g_b.weight"), step.MatMul(LayerName(layer, "ssm_g_a.weight"), normed));
-            int convW = step.TensorWeight(_convKernels[layer], p.ConvKernel, channels);
+            int convW = step.TensorWeight(step.Rank >= 0 ? _convKernelRanks[layer][step.RankIndex] : _convKernels[layer], p.ConvKernel, channels);
             int ssmNorm = step.Weight(LayerName(layer, "ssm_norm.weight"));
 
             int output = -1;
@@ -221,10 +222,11 @@ namespace TensorSharp.Models
         protected override bool EmitAttentionProjections(GraphStep step, int layer, int x, out int q, out int k, out int v)
         {
             Glm5NextSpec p = Spec;
-            int rows = step.Rows, heads = p.Heads, lat = p.KvLora;
+            // A rank's query heads (attn_q_b's rows, attn_k_b's heads); the latent row is every rank's whole.
+            int rows = step.Rows, heads = StepHeads(step), lat = p.KvLora;
             int qb = step.MatMul(LayerName(layer, "attn_q_b.weight"), MlaOf(step, layer).QueryLowRank);              // [heads · keyMla, rows]
             int qNope = step.Cont(step.Permute(step.Reshape(qb, p.KeyMla, heads, rows), 0, 2, 1, 3));                // [keyMla, rows, heads]
-            int qLat = step.Op(GraphOp.MulMat, step.Weight(LayerName(layer, "attn_k_b.weight")), qNope);             // [lat, rows, heads]
+            int qLat = step.Op(GraphOp.MulMat, step.Weight(LayerName(layer, "attn_k_b.weight")), qNope);               // [lat, rows, heads]
             q = step.Cont(step.Permute(qLat, 0, 2, 1, 3));                                                            // [lat, heads, rows]
             int latent = step.RmsNorm(step.MatMul(LayerName(layer, "attn_kv_a_mqa.weight"), x), LayerName(layer, "attn_kv_a_norm.weight"));
             k = step.Reshape(latent, lat, 1, rows);
@@ -236,9 +238,9 @@ namespace TensorSharp.Models
         protected override int EmitAttentionOutput(GraphStep step, int layer, int x, int attn)
         {
             Glm5NextSpec p = Spec;
-            int rows = step.Rows, heads = p.Heads;
+            int rows = step.Rows, heads = StepHeads(step);
             int context = step.Cont(step.Permute(step.Reshape(attn, p.KvLora, heads, rows), 0, 2, 1, 3));          // [lat, rows, heads]
-            int values = step.Op(GraphOp.MulMat, step.Weight(LayerName(layer, "attn_v_b.weight")), context);       // [vMla, rows, heads]
+            int values = step.Op(GraphOp.MulMat, step.Weight(LayerName(layer, "attn_v_b.weight")), context);         // [vMla, rows, heads]
             return step.Reshape(step.Cont(step.Permute(values, 0, 2, 1, 3)), (long)heads * p.ValueMla, rows);
         }
 
