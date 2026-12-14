@@ -52,6 +52,7 @@ extern "C" int TSGgml_MoeOffloadCounters(long long* out, int capacity);
 #include <vector>
 #include <map>
 #include <atomic>
+#include <ctime>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -2761,6 +2762,44 @@ namespace
         }
     }
 
+    // TS_HOST_MOE_NEED_LOG=1: what the host's decode steps need of the expert stacks it computes from (a tiered layer's cold
+    // routes, an untiered host layer's every route): the distinct experts a step routes to and their bytes, summed over the
+    // process and printed every 256 decode seams with the wall clock, to set against the bytes the process reads (a memory
+    // cgroup that cannot hold the host experts reads them again from disk). Decode only: spans of up to 4 rows.
+    void host_moe_need_note(const HostMoeSegment& hm, const std::int32_t* ids, const std::uint8_t* pad, int used, int rows)
+    {
+        static const bool s_on = [] { const char* e = std::getenv("TS_HOST_MOE_NEED_LOG"); return e != nullptr && e[0] == '1'; }();
+        if (!s_on || rows <= 0 || rows > 4 || used <= 0 || hm.num_experts <= 0) return;
+        static std::atomic<long long> s_calls{0}, s_routes{0}, s_experts{0}, s_bytes{0};
+        const long long expert_bytes = (hm.gate_bytes + hm.up_bytes + hm.down_bytes) / hm.num_experts;
+        int seen[64];
+        int distinct = 0, routes = 0;
+        for (int i = 0; i < used * rows; ++i)
+        {
+            if (pad != nullptr && pad[i] != 0) continue;
+            const int e = ids[i];
+            if (e < 0 || e >= hm.num_experts) continue;
+            ++routes;
+            bool dup = false;
+            for (int j = 0; j < distinct && !dup; ++j) dup = seen[j] == e;
+            if (!dup && distinct < 64) seen[distinct++] = e;
+        }
+        s_routes.fetch_add(routes, std::memory_order_relaxed);
+        s_experts.fetch_add(distinct, std::memory_order_relaxed);
+        const long long bytes = s_bytes.fetch_add(static_cast<long long>(distinct) * expert_bytes, std::memory_order_relaxed)
+            + static_cast<long long>(distinct) * expert_bytes;
+        const long long calls = s_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (calls % 256 == 0)
+        {
+            const std::time_t now = std::time(nullptr);
+            char stamp[16];
+            std::strftime(stamp, sizeof(stamp), "%H:%M:%S", std::localtime(&now));
+            std::fprintf(stderr, "[host-moe-need] %s decode seams %lld, routes %lld, distinct experts %lld, %.3f GB (expert %.2f MB)\n",
+                stamp, calls, s_routes.load(std::memory_order_relaxed), s_experts.load(std::memory_order_relaxed), bytes / 1e9,
+                expert_bytes / 1e6);
+        }
+    }
+
     void moe_pinned_conveyor_free_at_exit()
     {
 #if defined(TSG_GGML_USE_VULKAN)
@@ -3843,6 +3882,7 @@ namespace tsg
                 return false;
             }
             if (after_split != nullptr) after_split(after_split_ctx);
+            host_moe_need_note(hm, s_cold_ids.data(), s_cold_pad.data(), cold_used, hm.seq_len);
             if (cold_used == 0)
             {
                 std::fill(out.begin(), out.end(), 0.0f);
@@ -3933,6 +3973,7 @@ namespace tsg
 
         ggml_backend_tensor_get(hm.moe_in, s_moe_in.data(), 0, act_count * sizeof(float));
         ggml_backend_tensor_get(hm.weights, s_weights.data(), 0, route_count * sizeof(float));
+        host_moe_need_note(hm, s_ids.data(), nullptr, hm.n_used, hm.seq_len);
         // The one-projection relu(up)^2 experts' per-route up scales: only the general host evaluation applies them (the
         // decode kernels take activations 0 and 2, so they decline these segments).
         static thread_local std::vector<float> s_up_scales;
