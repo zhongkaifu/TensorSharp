@@ -196,12 +196,16 @@ public sealed class Glm5NextRuntimeServingTests(ITestOutputHelper output) : IDis
     /// <item>the managed executor's F32 experts (the F32 fixture; its Q8_0 experts' products are row for row the per-row dot
     /// products): the design's F32 floor, 1e-4 (measured 2.5e-7);</item>
     /// <item>MLX's Q8_0 experts in a prompt step past 16 rows (routes given by the host): MLX's Q8_0 chunking spread S2
-    /// recorded, 3.5e-2 (measured 1.3e-4); its decode steps and every F32 step bit for bit.</item>
+    /// recorded, 3.5e-2 (measured 1.3e-4); its decode steps and every F32 step bit for bit;</item>
+    /// <item>ggml_cuda's F32 experts: upstream ggml-cuda's mul_mat_id runs a float expert's routed rows as one product whose
+    /// kernel follows their count (a vector kernel for a few rows, cuBLAS past them): the batched rows' bound (measured on the
+    /// A40 VM, S3: 2.5e-4; its Q8_0 experts, one MMQ kernel over every expert's rows, bit for bit).</item>
     /// </list>
     /// </summary>
     internal static double CompanionBound(string fixture, BackendType backend, bool promptsApart)
     {
         bool f32 = fixture.EndsWith("-f32", StringComparison.Ordinal);
+        if (backend == BackendType.GgmlCuda && f32) return BatchedBound(fixture, backend);
         // Off the host these were measured on (CI's x64 and ARM64 runners, the VMs' GPU lanes), another ISA's or device's kernels
         // may round a routed product by its run's length too: there the batched rows' bound, each bit-equal count printed.
         if (!MeasuredHere(backend)) return BatchedBound(fixture, backend);
@@ -437,7 +441,7 @@ public sealed class Glm5NextRuntimeServingTests(ITestOutputHelper output) : IDis
     /// at most two outputs or a tenth of them, none past 0.6 (a pool or an expert at a near-tie that the rounding flips), each
     /// printed.
     /// </summary>
-    private static double BatchedBound(string fixture, BackendType backend)
+    internal static double BatchedBound(string fixture, BackendType backend)
     {
         bool f32 = fixture.EndsWith("-f32", StringComparison.Ordinal);
         double unit;

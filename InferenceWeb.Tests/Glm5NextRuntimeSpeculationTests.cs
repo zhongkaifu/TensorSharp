@@ -423,15 +423,21 @@ public sealed class Glm5NextRuntimeSpeculationTests(ITestOutputHelper output) : 
         using var _ = Kv(backend);
         var options = new SpeculationOptions { Enabled = true, SpeculatorName = speculator, MaxDraftTokens = 3, MinDraftProb = 0 };
         await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(() => Create(fixture, backend), options,
-            $"glm5next {fixture} {backend} {speculator}", EngineNew, EnginePrompts, EngineNearTie(backend));
+            $"glm5next {fixture} {backend} {speculator}", EngineNew, EnginePrompts, EngineNearTie(fixture, backend));
     }
 
     /// <summary>0 on the Mac lanes: every stream is plain decoding's, token for token (measured on the managed CPU, ggml_cpu,
-    /// ggml_metal and MLX). Elsewhere (the VMs' GPU lanes, measured nowhere yet) a verify window's rows, plain decoding's batched
-    /// rows and a prompt's rows may each take other products, so a stream may part only at a near-tie: twice the widest Mac
-    /// batched-rows distance (S4: 9.5e-4 F32 on MLX) of the largest logit.</summary>
-    private static double EngineNearTie(BackendType backend)
-        => backend is BackendType.Cpu or BackendType.GgmlCpu or BackendType.GgmlMetal or BackendType.Mlx ? 0 : 2 * 9.5e-4;
+    /// ggml_metal and MLX). On the GGML GPU lanes a verify window's rows, plain decoding's batched rows and a prompt's rows each
+    /// take other products (ggml-cuda picks its matrix kernel by the rows a product has), so a stream may part only at a
+    /// near-tie: the lane's batched-rows bound (<see cref="Glm5NextRuntimeServingTests.BatchedBound"/>) of the largest logit.
+    /// Measured on the A40 VM (S3): batched rows against each request alone up to 4.0e-2 relative L2 on the Q8_0 fixture and
+    /// 1.4e-3 on the F32 one (bounds 5.1e-2 and 5.5e-3), and one C = 4 NextN stream on the Q8_0 fixture parting where the two
+    /// tokens' logits are 3.1e-3 of the largest apart. Elsewhere twice the widest Mac batched-rows distance (S4: 9.5e-4 F32 on
+    /// MLX).</summary>
+    private static double EngineNearTie(string fixture, BackendType backend)
+        => backend is BackendType.Cpu or BackendType.GgmlCpu or BackendType.GgmlMetal or BackendType.Mlx ? 0
+            : backend is BackendType.GgmlCuda or BackendType.GgmlVulkan ? Glm5NextRuntimeServingTests.BatchedBound(fixture, backend)
+            : 2 * 9.5e-4;
 
     /// <summary>Several requests drafting through the NextN head at once chain their heads in one pass a step (the executors that
     /// read a draft's top ids on the device run it: ggml_cuda, ggml_vulkan, the CUDA executor, on the VM; here the managed CPU
