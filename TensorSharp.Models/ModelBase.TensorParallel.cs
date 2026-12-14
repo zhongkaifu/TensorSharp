@@ -131,16 +131,13 @@ namespace TensorSharp.Models
                             buffers[lr] = QuantizedWeight.AllocateBuffer(totalBytesPerShard);
                             shards[lr] = new QuantizedWeight(buffers[lr], totalBytesPerShard, qw.GgmlType, ne0PerShard, qw.Ne1) { Scale = qw.Scale };
                         }
-                        QuantizedWeight source = qw;
-                        long shardRowBytes = dstRowBytes, rankBlockBytes = blocksPerShard * typeSize, wholeRowBytes = srcRowBytes;
-                        int firstRank = rankOffset;
-                        lock (_deferredRowShardFills)
-                            _deferredRowShardFills[name] = (() => FillRowShards(name, source.Data, source.RawBytes, source.Ne1, wholeRowBytes,
-                                shardRowBytes, rankBlockBytes, firstRank, buffers), source);
+                        lock (_deferredRowShards)
+                            _deferredRowShards[name] = new DeferredRowShards(qw, qw.Ne1, srcRowBytes, dstRowBytes, blocksPerShard * typeSize,
+                                rankOffset, buffers);
                         _tpQuantWeights[name] = shards;
                         RecordTpWeightScale(name, qw);
                         quantToRemove.Add(name);
-                        // The source stays alive until the fill reads it (disposed there).
+                        // The source stays alive until its shards are cut or their devices hold them (disposed there).
                         colParallelOwners.Add(qw);
                         continue;
                     }
@@ -253,51 +250,76 @@ namespace TensorSharp.Models
         /// </summary>
         private protected bool DeferRowParallelShardFill { get; set; }
 
-        /// <summary>The deferred row-parallel shards' fills and their whole weights by weight name
-        /// (<see cref="DeferRowParallelShardFill"/>).</summary>
-        private readonly Dictionary<string, (Action Fill, QuantizedWeight Source)> _deferredRowShardFills = new();
+        /// <summary>A row-parallel weight whose shards are cut at upload (<see cref="DeferRowParallelShardFill"/>): the whole weight,
+        /// its rows, a row's bytes in it and in a shard, a rank's block of a row (the shard row), the first rank's global index
+        /// and the local ranks' shard buffers.</summary>
+        private protected sealed record DeferredRowShards(QuantizedWeight Source, long Rows, long SourceRowBytes, long ShardRowBytes,
+            long RankBlockBytes, int FirstRank, IntPtr[] Buffers);
+
+        /// <summary>The deferred row-parallel weights by name (<see cref="DeferRowParallelShardFill"/>).</summary>
+        private readonly Dictionary<string, DeferredRowShards> _deferredRowShards = new();
 
         /// <summary>Whether <paramref name="name"/>'s row-parallel shards are still to be cut.</summary>
         private protected bool HasDeferredRowShards(string name)
         {
-            lock (_deferredRowShardFills) return _deferredRowShardFills.ContainsKey(name);
+            lock (_deferredRowShards) return _deferredRowShards.ContainsKey(name);
+        }
+
+        /// <summary>The layout of <paramref name="name"/>'s deferred row-parallel shards (false: none deferred).</summary>
+        private protected bool TryGetDeferredRowShards(string name, out DeferredRowShards deferred)
+        {
+            lock (_deferredRowShards) return _deferredRowShards.TryGetValue(name, out deferred);
         }
 
         /// <summary>Cut the deferred row-parallel shards of <paramref name="name"/> and dispose its whole weight (no-op when it has
         /// none, or they are cut). Safe from any thread.</summary>
         private protected void FillDeferredRowShards(string name)
         {
-            (Action Fill, QuantizedWeight Source) deferred;
-            lock (_deferredRowShardFills)
-                if (!_deferredRowShardFills.Remove(name, out deferred)) return;
-            try { deferred.Fill(); }
+            DeferredRowShards deferred;
+            lock (_deferredRowShards)
+                if (!_deferredRowShards.Remove(name, out deferred)) return;
+            try { FillRowShards(name, deferred); }
             finally { deferred.Source.Dispose(); }
+        }
+
+        /// <summary>Forget <paramref name="name"/>'s deferred row-parallel shards without cutting them (their devices hold them,
+        /// written from the model files) and dispose its whole weight.</summary>
+        private protected void ForgetDeferredRowShards(string name)
+        {
+            DeferredRowShards deferred;
+            lock (_deferredRowShards)
+                if (!_deferredRowShards.Remove(name, out deferred)) return;
+            deferred.Source.Dispose();
         }
 
         /// <summary>Cut every deferred row-parallel shard (a residency that does not take them a weight at a time).</summary>
         private protected void FillAllDeferredRowShards()
         {
             string[] names;
-            lock (_deferredRowShardFills) names = _deferredRowShardFills.Keys.ToArray();
+            lock (_deferredRowShards) names = _deferredRowShards.Keys.ToArray();
             foreach (string name in names) FillDeferredRowShards(name);
         }
 
         /// <summary>Dispose the whole weights of deferred row-parallel shards that were never cut (a load that failed first).</summary>
         private protected void DropDeferredRowShards()
         {
-            lock (_deferredRowShardFills)
+            lock (_deferredRowShards)
             {
-                foreach (var deferred in _deferredRowShardFills.Values) deferred.Source.Dispose();
-                _deferredRowShardFills.Clear();
+                foreach (DeferredRowShards deferred in _deferredRowShards.Values) deferred.Source.Dispose();
+                _deferredRowShards.Clear();
             }
         }
 
         /// <summary>Every rank's input columns of every row of a row-parallel weight, into the ranks' buffers: the weight's bytes read
         /// once from the model file by positional reads where it is mapped (no page of the mapping becomes resident in the
         /// process), else copied from where they are.</summary>
-        private unsafe void FillRowShards(string name, IntPtr source, long sourceBytes, long rows, long srcRowBytes, long dstRowBytes,
-            long rankBlockBytes, int rankOffset, IntPtr[] buffers)
+        private unsafe void FillRowShards(string name, DeferredRowShards deferred)
         {
+            IntPtr source = deferred.Source.Data;
+            long sourceBytes = deferred.Source.RawBytes, rows = deferred.Rows, srcRowBytes = deferred.SourceRowBytes;
+            long dstRowBytes = deferred.ShardRowBytes, rankBlockBytes = deferred.RankBlockBytes;
+            int rankOffset = deferred.FirstRank;
+            IntPtr[] buffers = deferred.Buffers;
             byte* src = (byte*)source;
             IntPtr temp = IntPtr.Zero;
             try

@@ -291,10 +291,61 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
     private void RankExpertStacksOneAtATime(BackendType backend)
     {
         int held = -1;
-        var placed = Run("g5n/decode", backend, 2, inspect: m => held = m.RankStacksHeldForTests);
-        // One group a stacked weight (every rank's slices of it); ggml_cuda's file-loader residency reads the next while one uploads.
-        Assert.True(held is >= 1 and <= 2, $"{backend}: {held} stacked weights' rank slices held host bytes at once");
-        output.WriteLine($"{backend}: at most {held} rank expert stack held host bytes while the residency built them; {placed.Outputs.Count} outputs");
+        // ggml_cuda's file-loader residency cuts the stacks on the host only where it does not assemble them from file pieces.
+        if (backend == BackendType.GgmlCuda) StandardDecoderModel.FilePiecesForTests.Value = false;
+        try
+        {
+            var placed = Run("g5n/decode", backend, 2, inspect: m => held = m.RankStacksHeldForTests);
+            // One group a stacked weight (every rank's slices of it); ggml_cuda's file-loader residency reads the next while one uploads.
+            Assert.True(held is >= 1 and <= 2, $"{backend}: {held} stacked weights' rank slices held host bytes at once");
+            output.WriteLine($"{backend}: at most {held} rank expert stack held host bytes while the residency built them; {placed.Outputs.Count} outputs");
+        }
+        finally
+        {
+            StandardDecoderModel.FilePiecesForTests.Value = null;
+        }
+    }
+
+    /// <summary>
+    /// The file-loader residency (ggml_cuda, ggml_vulkan) assembles the ranks' expert stacks (each rank's output rows of every
+    /// expert, and its input columns of every row) and the row-parallel shards on their devices straight from pieces of the
+    /// model file, no host copy of them made: every device copy is byte for byte the one the host-cut path writes, and the load
+    /// answers the same, bit for bit.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
+    public void RankWeightsFromFilePiecesAreTheHostCutBytesOnGgmlCuda() => RankWeightsFromFilePieces(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan, Devices = 2)]
+    public void RankWeightsFromFilePiecesAreTheHostCutBytesOnGgmlVulkan() => RankWeightsFromFilePieces(BackendType.GgmlVulkan);
+
+    private void RankWeightsFromFilePieces(BackendType backend)
+    {
+        Dictionary<(string Name, int Device), string> pieced = null, hostCut = null;
+        int stacks = 0, rows = 0, held = -1;
+        var fromPieces = Run("g5n/decode", backend, 2, prepare: m =>
+        {
+            pieced = RankWeightCopies.Hashes(m);
+            stacks = m.RankStacksFromFilePiecesForTests;
+            rows = m.RowShardsFromFilePiecesForTests;
+            held = m.RankStacksHeldForTests;
+        });
+        StandardDecoderModel.FilePiecesForTests.Value = false;
+        Glm5NextGoldens.Result fromHost;
+        try
+        {
+            fromHost = Run("g5n/decode", backend, 2, prepare: m => hostCut = RankWeightCopies.Hashes(m));
+        }
+        finally
+        {
+            StandardDecoderModel.FilePiecesForTests.Value = null;
+        }
+        Assert.True(stacks > 0 && rows > 0, $"{backend}: {stacks} stacked expert weights and {rows} row-parallel weights from file pieces");
+        Assert.Equal(0, held);
+        RankWeightCopies.AssertEqual(hostCut, pieced, output, $"{backend}: file pieces against the host cut");
+        Assert.Equal(fromHost.Outputs.Count, fromPieces.Outputs.Count);
+        for (int i = 0; i < fromHost.Outputs.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(fromHost.Outputs[i]) == MuseGlimmerGoldens.Sha(fromPieces.Outputs[i]), $"{backend}: output {i} differs");
+        output.WriteLine($"{backend}: {stacks} stacked expert weights and {rows} row-parallel weights from file pieces; {fromPieces.Outputs.Count} outputs bit for bit");
     }
 
     /// <summary>--tp 2 and --layer-split 2 over ggml_cuda's devices answer as one device by the rules.</summary>
