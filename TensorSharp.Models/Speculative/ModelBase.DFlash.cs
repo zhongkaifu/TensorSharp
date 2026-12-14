@@ -226,6 +226,11 @@ namespace TensorSharp.Models
         /// <summary>Whether the target supports the trained mixer inputs of this causal DFlash2 companion.</summary>
         private protected virtual bool AllowsCausalDFlash2(GgufFile draft) => false;
 
+        /// <summary>The target's weighted entry RMSNorm of its token rows (Inkling 2's token_embd_norm), which a drafter's block
+        /// embedding takes too when it embeds with the target's table (Magnitude: DraftEmbedding::Target with EntryNorm::Rms), or
+        /// null. An unweighted entry norm (Muse-Glimmer's) is not a drafter's.</summary>
+        private protected virtual string DFlashEntryNormWeight => null;
+
         /// <summary>The layers whose input each of <paramref name="draft"/>'s dflash.target_layers <paramref name="ids"/> taps, in
         /// TensorSharp's numbering (llama.cpp's: id L is the stream entering layer L, id NumLayers the stream leaving the stack): the
         /// ids, unless the target's family numbers its drafters' taps otherwise (Magnitude's qwen4exp and inkling2 families: id L
@@ -2029,6 +2034,12 @@ namespace TensorSharp.Models
             // factor, a separate product after the sidecar's so an unscaled drafter's rows are the bytes they were.
             if (_dflash is { EmbeddingScale: not 1f } cfg)
                 Ops.Mul(rows, rows, cfg.EmbeddingScale);
+            if (DFlashEntryNormWeight is { } norm)
+            {
+                Tensor normed = RMSNormOp(rows, norm, Config.Eps);
+                rows.Dispose();
+                return normed;
+            }
             return rows;
         }
 

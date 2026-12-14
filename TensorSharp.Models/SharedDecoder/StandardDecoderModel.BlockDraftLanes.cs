@@ -248,7 +248,7 @@ namespace TensorSharp.Models
                 ? step.ConstantInputF32(new float[(long)hidden * (cfg.ConvKernelSize - 1) * m], hidden, (long)(cfg.ConvKernelSize - 1) * m) : -1;
             float scale = 1f / MathF.Sqrt(hd);
 
-            int x = step.HiddenInput(embedded, hidden, rows);
+            int x = EmitDFlashEntryNorm(step, step.HiddenInput(embedded, hidden, rows));
             // PASS A on the carried rows: g = rmsnorm(fc · feat, enc.output_norm), one row a carried lane.
             int g = mc == 0 ? -1 : step.RmsNorm(step.MatMul(prefix + "fc.weight", step.HiddenInput(carried, cfg.FeatureSize, mc)),
                 step.Weight(prefix + "enc.output_norm.weight"), cfg.Eps);

@@ -153,7 +153,9 @@ namespace TensorSharp.Models
             // programs or per op.
             (_dflash.IsDSpine || (!_dflash.HasYarn && !_dflash.AnyCausalLayer && _dflash.UniformBlockAttention && _dflash.EmbeddingScale == 1f
                 // ... and scores a head of the vocabulary's rows (not Inkling 2's padded one).
-                && DFlashTargetHeadRows() is var headRows && (headRows < 0 || headRows == Config.VocabSize))) &&
+                && DFlashTargetHeadRows() is var headRows && (headRows < 0 || headRows == Config.VocabSize)
+                // ... and embeds the block with the target's raw rows (no entry norm).
+                && DFlashEntryNormWeight == null)) &&
             (_backend == BackendType.GgmlCuda || _backend == BackendType.GgmlVulkan ||
              _backend == BackendType.GgmlMetal ||
              // DSpine has no per-op draft; its inject runs fused on ggml_cpu too.

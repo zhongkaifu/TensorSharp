@@ -674,7 +674,7 @@ namespace TensorSharp.Models
                 ? step.ConstantInputF32(new float[(long)hidden * (cfg.ConvKernelSize - 1)], hidden, cfg.ConvKernelSize - 1) : -1;
             float scale = 1f / MathF.Sqrt(hd);
 
-            int x = step.HiddenInput(embedded, hidden, b);
+            int x = EmitDFlashEntryNorm(step, step.HiddenInput(embedded, hidden, b));
             for (int il = 0; il < cfg.NumLayers; il++)
             {
                 string[] names = _dflashLayerNames[il];
@@ -723,6 +723,12 @@ namespace TensorSharp.Models
             int[] draft = cfg.HasSelector ? EmitDFlashSelector(step, rows, gamma, trace: trace) : EmitDFlashTop1(step, rows, gamma, trace);
             return new StepOutputs { Logits = -1, Final = -1, Hidden = -1, Draft = draft, Trace = trace?.ToArray() };
         }
+
+        /// <summary>The block's embedded rows [hidden, n] through the target's weighted entry norm where it has one
+        /// (<see cref="ModelBase.DFlashEntryNormWeight"/>: Inkling 2's token_embd_norm), as Magnitude's drafter embeds the
+        /// target's table rows; the rows as they are otherwise (the program as it was).</summary>
+        private int EmitDFlashEntryNorm(GraphStep step, int x)
+            => DFlashEntryNormWeight is { } norm ? step.RmsNorm(x, step.Weight(norm), Config.Eps) : x;
 
         /// <summary>The additive mask [ringRows, b] (F16) of sequence <paramref name="sequence"/>'s block attending its ring,
         /// whose slots hold the positions <paramref name="held"/> returns (the bound ring's when null), refilled when the step

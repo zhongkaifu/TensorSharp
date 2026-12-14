@@ -889,6 +889,9 @@ namespace TensorSharp.Models
         /// <see cref="EmitCaptureRow(GraphStep, int, int)"/>'s run L + 1.</summary>
         private protected override int[] DFlashTapLayers(GgufFile draft, int[] ids) => DFlashTapsAsRecorded ? ids : TapsLeavingLayers(ids);
 
+        /// <summary>A dflash drafter's block rows take the token rows' entry norm, as the trunk's and the DSpark drafter's do.</summary>
+        private protected override string DFlashEntryNormWeight => "token_embd_norm.weight";
+
         /// <summary>TS_INKLING2_DFLASH_TAPS=entering reads a dflash drafter's ids as the runs they enter (llama.cpp's numbering).
         /// DIAGNOSTIC ONLY: an acceptance A/B of the two numberings on real weights.</summary>
         private static readonly bool DFlashTapsAsRecorded = Environment.GetEnvironmentVariable("TS_INKLING2_DFLASH_TAPS") == "entering";
