@@ -99,11 +99,12 @@ namespace TensorSharp.Runtime.Speculative
         {
             int[] tokens = _blockTokens;
             float[] conf = _blockConf;
-            // A causal block's first w rows are a w-row block (IDraftHead.DraftBlockIsCausal):
-            // draft only what this step can verify. The head sizes its block off the buffers.
-            if (_head.DraftBlockIsCausal && ctx.MaxTokens > 0 && ctx.MaxTokens < _blockTokens.Length)
+            // A head whose block fits the verify window (IDraftHead.DraftBlockFitsWindow) drafts only what a window can verify:
+            // a causal block this step's cap, one that attends both ways the window every step takes (the gate below keeps
+            // what this step can verify). The head sizes its block off the buffers.
+            int w = !_head.DraftBlockFitsWindow ? 0 : _head.DraftBlockIsCausal ? ctx.MaxTokens : MaxDraftTokens;
+            if (ctx.MaxTokens > 0 && w > 0 && w < _blockTokens.Length)
             {
-                int w = ctx.MaxTokens;
                 _narrowTokens ??= new int[_blockTokens.Length][];
                 _narrowConf ??= new float[_blockTokens.Length][];
                 tokens = _narrowTokens[w] ??= new int[w];

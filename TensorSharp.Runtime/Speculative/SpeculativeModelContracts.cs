@@ -371,6 +371,18 @@ namespace TensorSharp.Runtime.Speculative
         bool DraftBlockIsCausal => false;
 
         /// <summary>
+        /// True when a <see cref="DraftHeadKind.Block"/> head drafts only the rows its verify window can take, not its trained
+        /// block: the anchor and one row a proposal (<see cref="BlockDraftSpeculator"/> hands it buffers that wide). A causal
+        /// block (<see cref="DraftBlockIsCausal"/>) is sized to each step's own cap, its first w rows being a w-row block; a
+        /// block whose layers attend inside it both ways to the execution's draft window (its MaxDraftTokens), the same width
+        /// every step, so a request drafts the same block alone or beside others. It then drafts from fewer mask rows than it
+        /// was trained on, which is how Magnitude serves its DFlash, DFlash2 and DSpark drafters
+        /// (DraftDefinition::block_rows: the block through its last proposing row, as serving engines size it to the verify
+        /// window).
+        /// </summary>
+        bool DraftBlockFitsWindow => DraftBlockIsCausal;
+
+        /// <summary>
         /// True when <see cref="ISpeculativeTarget.SpecForward"/> replays this
         /// head's own state for every row it processes, so prompt prefill needs
         /// neither per-row hidden states nor a <see cref="DraftCatchUp"/> call.
@@ -614,6 +626,11 @@ namespace TensorSharp.Runtime.Speculative
         /// <summary>Whether <see cref="TryDraftBatch"/> takes blocks narrower than <see cref="BatchDraftBlockWidth"/> (the
         /// drafts the step's windows can verify) and drafts only that many.</summary>
         bool BatchDraftTakesNarrowBlocks => false;
+
+        /// <summary>With <see cref="BatchDraftTakesNarrowBlocks"/>: the block is as wide as the sequences' draft windows
+        /// (their executions' MaxDraftTokens), not their step's caps: a block that attends inside itself both ways
+        /// (<see cref="IDraftHead.DraftBlockFitsWindow"/>), which each sequence drafts at that width alone too.</summary>
+        bool BatchDraftNarrowsToWindow => false;
 
         /// <summary>Whether <see cref="TryDraftChainBatch"/> runs the per-token draft head chains
         /// (<see cref="IDraftHead.DraftChain"/>) of several sequences in one pass.</summary>

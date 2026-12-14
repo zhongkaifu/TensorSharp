@@ -3954,12 +3954,14 @@ namespace TensorSharp.Runtime.Scheduling
                 if (lanes.Count >= 2)
                 {
                     int m = lanes.Count;
-                    // A drafter that takes narrower blocks drafts only what the windows can verify.
+                    // A drafter that takes narrower blocks drafts only what the windows can verify: the step's caps, or
+                    // the sequences' draft windows for a block that attends both ways (each drafts that width alone too).
                     int width = blockWidth;
                     if (batched.BatchDraftTakesNarrowBlocks)
                     {
                         int need = 1;
-                        foreach (int cap in caps) need = Math.Max(need, cap);
+                        bool toWindow = batched.BatchDraftNarrowsToWindow;
+                        for (int j = 0; j < caps.Count; j++) need = Math.Max(need, toWindow ? ctxs[lanes[j]].Exec.MaxDraftTokens : caps[j]);
                         width = Math.Min(blockWidth, need);
                     }
                     var laneIds = new string[m];
