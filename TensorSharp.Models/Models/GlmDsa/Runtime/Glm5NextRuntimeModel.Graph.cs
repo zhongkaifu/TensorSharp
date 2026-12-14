@@ -226,7 +226,7 @@ namespace TensorSharp.Models
             int rows = step.Rows, heads = StepHeads(step), lat = p.KvLora;
             int qb = step.MatMul(LayerName(layer, "attn_q_b.weight"), MlaOf(step, layer).QueryLowRank);              // [heads · keyMla, rows]
             int qNope = step.Cont(step.Permute(step.Reshape(qb, p.KeyMla, heads, rows), 0, 2, 1, 3));                // [keyMla, rows, heads]
-            int qLat = step.Op(GraphOp.MulMat, step.Weight(LayerName(layer, "attn_k_b.weight")), qNope);               // [lat, rows, heads]
+            int qLat = step.Op(GraphOp.MulMat, AbsorbedWeight(step, layer, "attn_k_b.weight"), qNope);               // [lat, rows, heads]
             q = step.Cont(step.Permute(qLat, 0, 2, 1, 3));                                                            // [lat, heads, rows]
             int latent = step.RmsNorm(step.MatMul(LayerName(layer, "attn_kv_a_mqa.weight"), x), LayerName(layer, "attn_kv_a_norm.weight"));
             k = step.Reshape(latent, lat, 1, rows);
@@ -240,7 +240,7 @@ namespace TensorSharp.Models
             Glm5NextSpec p = Spec;
             int rows = step.Rows, heads = StepHeads(step);
             int context = step.Cont(step.Permute(step.Reshape(attn, p.KvLora, heads, rows), 0, 2, 1, 3));          // [lat, rows, heads]
-            int values = step.Op(GraphOp.MulMat, step.Weight(LayerName(layer, "attn_v_b.weight")), context);         // [vMla, rows, heads]
+            int values = step.Op(GraphOp.MulMat, AbsorbedWeight(step, layer, "attn_v_b.weight"), context);         // [vMla, rows, heads]
             return step.Reshape(step.Cont(step.Permute(values, 0, 2, 1, 3)), (long)heads * p.ValueMla, rows);
         }
 

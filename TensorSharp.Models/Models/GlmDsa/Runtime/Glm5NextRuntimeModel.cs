@@ -133,6 +133,7 @@ namespace TensorSharp.Models
                             ? ": routed experts on the host (--n-cpu-moe / --cpu-moe) are not served beside --tp. Use --layer-split N " +
                               "with --n-cpu-moe, or --tp N with every expert on the devices."
                             : $" on {backend}. Use --layer-split N."));
+                MakeAbsorbedOnDevices();
                 ValidateWeights();
             }
             catch
@@ -259,7 +260,10 @@ namespace TensorSharp.Models
         /// pooled indexer and the MoE), the draft layer (<see cref="DraftLayerCount"/>); later NextN blocks are not read.
         /// </summary>
         protected override bool ShouldLoadWeight(GgufTensorInfo info)
-            => !(LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer >= Spec.Layers + DraftLayerCount) && base.ShouldLoadWeight(info);
+            => !(LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer >= Spec.Layers + DraftLayerCount)
+               // The absorbed MLA weights on the GGML backends are made on their devices from the file's rows (Glm5NextRuntimeModel.Absorbed.cs).
+               && !(AbsorbedOnDevice && IsAbsorbedName(info.Name))
+               && base.ShouldLoadWeight(info);
 
         /// <summary>
         /// A KDA layer's state: its conv window and delta state, and for a verify window the KDA commit's buffers (decision D3):
@@ -310,6 +314,7 @@ namespace TensorSharp.Models
             base.PrepareLoadedWeights();
             Glm5NextSpec p = Spec;
             bool ranks = Mesh.TensorParallel > 1;
+            if (AbsorbedOnDevice) PlanAbsorbedOnDevices();
             for (int l = 0; l < p.Layers; l++)
             {
                 if (!OwnsLayer(l)) continue;
@@ -320,7 +325,7 @@ namespace TensorSharp.Models
                 }
                 if (!p.IsKda[l])
                 {
-                    if (ranks) SliceRankConstants(l, null);
+                    if (ranks && !AbsorbedOnDevice) SliceRankConstants(l, null);
                     continue;
                 }
                 int inner = p.KdaInner, kernel = p.ConvKernel;
@@ -378,12 +383,13 @@ namespace TensorSharp.Models
                     throw new InvalidOperationException($"{Family}: KDA layer {l} has no conv kernels.");
             }
             foreach (string name in names)
-                if (!HasWeight(name)) throw new InvalidOperationException($"{Family} is missing '{name}'.");
+                if (!HasWeight(name) && !HasAbsorbed(name)) throw new InvalidOperationException($"{Family} is missing '{name}'.");
         }
 
         public override void Dispose()
         {
             DisposeVision();
+            DisposeAbsorbed();
             foreach (Tensor t in _convKernels.Values) t.Dispose();
             _convKernels.Clear();
             foreach (Tensor[] parts in _convKernelRanks.Values)
