@@ -2745,12 +2745,28 @@ namespace
     // exit handler instead, registered after ggml-vulkan's statics were constructed and so run before their destructors.
     // CUDA's pinned memory needs no such handler (the driver reclaims it, and freeing it after the driver's own teardown
     // aborts), and TSGgml_Shutdown frees the halves while the backend is alive (moe_grouped_stream_release).
+    // The handler never waits: a conveyor another thread holds (a process told to exit in the middle of a prompt pass, a
+    // server stopped during a prefill) is skipped and keeps its halves, where a lock taken outright had blocked the exit
+    // until that pass ended and then freed halves the pass could take again.
+    void moe_pinned_conveyor_release_unheld()
+    {
+        for (PinnedConveyor& c : g_pinned_conveyor)
+        {
+            std::unique_lock<std::mutex> lock(c.mutex, std::try_to_lock);
+            if (!lock.owns_lock()) continue;
+            for (ggml_backend_buffer_t& b : c.host)
+                if (b != nullptr) { ggml_backend_buffer_free(b); b = nullptr; }
+            c.size = 0;
+            c.backend = nullptr;
+        }
+    }
+
     void moe_pinned_conveyor_free_at_exit()
     {
 #if defined(TSG_GGML_USE_VULKAN)
         static std::once_flag s_registered;
         if (g_backend_type == BACKEND_TYPE_VULKAN)
-            std::call_once(s_registered, [] { std::atexit([] { moe_pinned_conveyor_release(); }); });
+            std::call_once(s_registered, [] { std::atexit([] { moe_pinned_conveyor_release_unheld(); }); });
 #endif
     }
 
