@@ -630,6 +630,21 @@ namespace TensorSharp.Models
 
         public bool DraftBlockIsCausal => HasDFlash && DFlashSettings.CausalBlock;
 
+        /// <summary>
+        /// A DFlash drafter drafts the rows its step verifies, its block sized to the window (Magnitude's
+        /// DraftDefinition::block_rows), causal or not. Drafting the trained block whatever the window ran Qwen3.5-4B's drafter
+        /// (block 16, a bidirectional last layer) over 16 rows for at most 7 proposals: twice the rows, and a width past the
+        /// 8 rows whose steps advance as kept recordings (MaxAdvancedWindowRows), so every draft was traced again. A
+        /// family-block drafter (DFlashConfig.FamilyBlocks: DeepSeek V4.1's DSpark, whose stages are the target family's own
+        /// layers) keeps its whole block unless it is causal: its acceptance over a narrower block is unmeasured.
+        /// </summary>
+        public bool DraftBlockFitsWindow => HasDFlash
+            && (DFlashSettings.CausalBlock || (!DFlashSettings.FamilyBlocks && !DFlashWholeBlockForTests));
+
+        /// <summary>Tests: a DFlash drafter whose block attends both ways drafts its whole trained block, as before
+        /// <see cref="DraftBlockFitsWindow"/>.</summary>
+        internal bool DFlashWholeBlockForTests { get; set; }
+
         public int DraftContextRows => HasDFlash && DFlashRingRows > 0 ? DFlashRingRows : int.MaxValue;
 
         public int DraftBlock(int lastToken, float[] hPrev, int position, int[] draftOut, float[] confOut)
