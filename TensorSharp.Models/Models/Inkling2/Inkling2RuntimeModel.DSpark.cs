@@ -884,17 +884,20 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>A dflash drafter names its taps by the visit whose result it reads (Magnitude's inkling2 layer_entry: id L &lt;
-        /// the runs is the stream entering run L + 1, the runs' count the head's input, post-norm), which is
-        /// <see cref="EmitCaptureRow(GraphStep, int, int)"/>'s run L + 1.</summary>
-        private protected override int[] DFlashTapLayers(GgufFile draft, int[] ids) => DFlashTapsAsRecorded ? ids : TapsLeavingLayers(ids);
+        /// <summary>
+        /// A dflash drafter's taps read as recorded: id L is <see cref="EmitCaptureRow(GraphStep, int, int)"/>'s run L (the
+        /// value run L - 1 wrote into the current slot), the run count the head's input, as this family's DSpark drafter reads
+        /// the same ids. Magnitude's inkling2 layer_entry reads id L as the post-visit residual of visit L (one run later);
+        /// on Inkling-2-Mini's DFlash2 (A40, forced drafting over four scenarios) the ids as recorded took 430 of 1281 drafts
+        /// (0.83 a verify) against 233 of 1538 (0.33) one run later, so TensorSharp's run numbering is taken to sit one off
+        /// Magnitude's visit numbering. TS_INKLING2_DFLASH_TAPS=leaving reads them one run later (DIAGNOSTIC ONLY).
+        /// </summary>
+        private protected override int[] DFlashTapLayers(GgufFile draft, int[] ids) => DFlashTapsLeaving ? TapsLeavingLayers(ids) : ids;
+
+        private static readonly bool DFlashTapsLeaving = Environment.GetEnvironmentVariable("TS_INKLING2_DFLASH_TAPS") == "leaving";
 
         /// <summary>A dflash drafter's block rows take the token rows' entry norm, as the trunk's and the DSpark drafter's do.</summary>
         private protected override string DFlashEntryNormWeight => "token_embd_norm.weight";
-
-        /// <summary>TS_INKLING2_DFLASH_TAPS=entering reads a dflash drafter's ids as the runs they enter (llama.cpp's numbering).
-        /// DIAGNOSTIC ONLY: an acceptance A/B of the two numberings on real weights.</summary>
-        private static readonly bool DFlashTapsAsRecorded = Environment.GetEnvironmentVariable("TS_INKLING2_DFLASH_TAPS") == "entering";
 
         /// <summary>A block drafter's captured row: the stream's current slot entering a run, or the head's input past the last.</summary>
         protected override int EmitCaptureRow(GraphStep step, int stream, int layer)

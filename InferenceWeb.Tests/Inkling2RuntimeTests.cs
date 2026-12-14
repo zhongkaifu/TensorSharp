@@ -333,9 +333,9 @@ public sealed class Inkling2RuntimeTests : IDisposable
 
     /// <summary>
     /// A dflash GGUF (Inkling-2-Mini's DFlash2 layout: grouped convolution, candidate selector with its softcap after the
-    /// correction, the head padded past the vocabulary) is the shared block drafter on this family: its taps read in Magnitude's
-    /// inkling2 numbering (id L the stream leaving run L, the last the head's input), its graphs' head over the vocabulary's
-    /// rows of the padded head, and greedy speculation with it emits plain greedy decoding's tokens.
+    /// correction, the head padded past the vocabulary) is the shared block drafter on this family: its taps read as recorded
+    /// (the family's run numbering), its block rows through token_embd_norm, its graphs' head over the vocabulary's rows of the
+    /// padded head, and greedy speculation with it emits plain greedy decoding's tokens.
     /// </summary>
     [Theory]
     [InlineData(true)]
@@ -362,7 +362,7 @@ public sealed class Inkling2RuntimeTests : IDisposable
                 created.GraphLoweringEnabled = true;
                 return created;
             }, $"inkling2 dflash2 looped={looped}", prompt: Enumerable.Range(0, 21).Select(i => 3 + (i * 7) % 50).ToArray());
-        Assert.Equal(new[] { 2, runs / 2 + 1, runs }, created.DFlashSettings.TargetLayerIds);
+        Assert.Equal(new[] { 1, runs / 2, runs - 1 }, created.DFlashSettings.TargetLayerIds);
         Assert.Equal(0f, created.DFlashSettings.FinalLogitSoftcap);
         Assert.Null(created.GraphBlockDraftDeclineReason);
         Assert.True(created.GraphBlockDrafts > 0, "no block ran as a graph");
