@@ -2182,7 +2182,7 @@ namespace TensorSharp.Models
         {
             UnregisterDeviceRoomReclaimer();
             StopHostWarm();
-            foreach (RankExpertStack stack in _rankStacks.Values) stack.Stack.Dispose();
+            foreach (RankExpertStack stack in _rankStacks.Values) stack.Dispose();
             _rankStacks.Clear();
             foreach (Tensor t in AllCacheTensors(_cacheK)) t.Dispose();
             foreach (Tensor t in AllCacheTensors(_cacheV)) t.Dispose();
