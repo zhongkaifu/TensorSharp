@@ -445,8 +445,7 @@ namespace TensorSharp.Models
             if (allExperts + pending + headroom + DeviceScratchBytes <= free)
                 return;
             // Offloading into tiers (the tensor executors): the direct engines' budget, a GiB beside the
-            // caches, the non-expert weights and the prompt scratch, and no staging reserve (the CUDA executor's staging arena
-            // caps itself to what is free and returns the pool's cached blocks first). The general headroom (1/16 of the card)
+            // caches, the non-expert weights, the prompt scratch and the staging reserve (below). The general headroom (1/16 of the card)
             // and a layer's staging held Qwen3.8 Flash Next UD-Q2_K_XL's tier at 34.4 GB on an A40, where the engine kept
             // 38.5 GB: 37 GB held 99.92% of the profiled routes, decoded 60.3 / 56.5 tok/s (short / after 4K) against 56.3 /
             // 54.6, and still prefilled a 16K prompt in 8.6 s.
@@ -454,7 +453,11 @@ namespace TensorSharp.Models
             for (int l = 0; l < n; l++) largest = Math.Max(largest, layerBytes[l]);
             bool tiers = ExpertTiersEnabled();
             if (tiers) headroom = 1L << 30;
-            else pending += Math.Min(largest, StagingReserveCapBytes);
+            // The staging arena a prompt chunk's host experts go through is allocated at the load's warm-up beside the tier as
+            // beside resident layers: left out of a tier's budget, DeepSeek V4.1 GSQ-RCO IQ2_XXS on an A40 (38.2 GB of tiered
+            // experts, a 1.6 GB arena) left 0.31 GB past the headroom and a prompt step, and every request past the first was
+            // refused its slot (C=1 8K prompts, C=4 short ones).
+            pending += Math.Min(largest, StagingReserveCapBytes);
             int resident = PlanCudaDeviceExpertLayers(layerBytes, pending, free, headroom, 0);
             if (resident >= n)
                 return;
