@@ -197,23 +197,6 @@ namespace TensorSharp.Models
             int[] tokens, float[] features, ref float[] scratch, long scratchLength, out float[] logits)
             => TryVerifySlots(requestIds, positions, window, tokens, null, features, out logits);
 
-        // A DFlash drafter's windows reserve the snapshot rows of the widest window (BatchExecutor's reservedRows) at their first
-        // verify (Qwen35RuntimeModel.EnsureVerifyBuffers). Without the hint (the interface's default ignored it here: only Qwen3.8
-        // Flash Next's MTP took it), Qwen3.5-4B's first windows reserved 4 rows and the first 8-row window regrew every layer's
-        // buffers mid-reply: on ggml_cuda every cached graph went with them, and the server later faulted (CUDA illegal address)
-        // on an A40, on main's tree too. Qwen4ExpRuntimeModel keeps its own reservation.
-        bool IBatchedSpeculativeTarget.TryBatchedSpecVerify(IReadOnlyList<string> requestIds, int[] positions, int window,
-            int[] tokens, int[] drawn, float[] features, int reservedRows)
-            => TryVerifySlots(requestIds, positions, window, tokens, null, features, out _, drawn, BlockDraftVerifyCapacity(window, reservedRows));
-
-        bool IBatchedSpeculativeTarget.TryBatchedSpecVerifyLogits(IReadOnlyList<string> requestIds, int[] positions, int window,
-            int[] tokens, float[] features, ref float[] scratch, long scratchLength, out float[] logits, int reservedRows)
-            => TryVerifySlots(requestIds, positions, window, tokens, null, features, out logits,
-                capacity: BlockDraftVerifyCapacity(window, reservedRows));
-
-        private int BlockDraftVerifyCapacity(int window, int reservedRows)
-            => HasDFlash && reservedRows > window ? Math.Min(reservedRows, SmallChunkRows) : 0;
-
         /// <summary>
         /// <see cref="TryVerifySlotsOnce"/>, retried once after the cached graphs and kept arenas are freed when the
         /// verify's graph finds no device memory for its compute buffer (nothing ran), and declined (false) when it still

@@ -355,7 +355,7 @@ public partial class SpeculativeExecutionTests
     /// <summary>
     /// A block drafter's window padded past its gated drafts (a verify row class) verifies the block's next proposals there
     /// (Magnitude's lookahead tail): the padded row is the proposal the gate cut, not a copy of the last draft, and it is kept
-    /// when it is right. A step reserves the snapshot rows of the window for a block drafter as for a draft head.
+    /// when it is right.
     /// </summary>
     [Fact]
     public void BatchedBlockDraftPaddingVerifiesTheBlocksLookahead()
@@ -399,7 +399,7 @@ public partial class SpeculativeExecutionTests
         Assert.Equal(4, drafted.Window);
         Assert.Equal(Enumerable.Range(at, 4).Select(p => p == at ? drafted.Tokens[0] : model.ExpectedNext(p - 1)), drafted.Tokens);
         Assert.Equal(4, Assert.Single(drafted.Kept));
-        Assert.Equal(new[] { 0, 5 }, model.VerifyReservations);   // the drafted step reserved its widest window (5 rows)
+        Assert.Equal(new[] { 0, 0 }, model.VerifyReservations);   // a block drafter's window reserves nothing (a draft head's does)
         Assert.Equal(Enumerable.Range(promptLen - 1, seq.OutputTokens.Count).Select(model.ExpectedNext), seq.OutputTokens);
         Assert.Empty(model.ProtocolViolations);
     }
