@@ -10,7 +10,8 @@ server's own token count), and after every phase records:
     validation host's SIGUSR1 line gives the managed heap's committed bytes so the rest is native), the GPU driver's mappings
     (/dev/nvidia*), the model files' pages (*.gguf), code (*.so, *.dll), other files,
   * the validation host's managed-heap line (SIGUSR1 -> "[gcinfo] ..."; the legacy's own host has none),
-  * per-GPU used memory: after the phase, and the peak over the phase (nvidia-smi polled every 0.25 s while it runs).
+  * per-GPU used memory: after the phase, and the peak over the phase (nvidia-smi polled every 0.25 s while it runs),
+  * while the server loads: its RSS, anonymous and file peaks (/proc status every 0.2 s), each with the log line it followed.
 Phases: loaded, short (one short request), p512 / p16k / p32k (one prompt each, then 64 tokens), c4 (4 x ~512-token prompts x 256
 tokens together), c4long (4 x --long-tokens prompts together: admitted, queued or refused - each outcome is recorded with the
 server's answer; the process must still be serving afterwards).
@@ -115,6 +116,41 @@ class GpuPeak:
         self._t.join()
 
 
+class LoadTrace:
+    """The server's host memory while it loads (/proc/<pid>/status every 0.2 s): the samples at the peaks of RSS, of its anonymous
+    part and of its file part, each with the server log's last line then (which load step was running)."""
+
+    def __init__(self, server):
+        self.server, self.peaks, self._stop, self._t = server, {}, threading.Event(), None
+
+    def __enter__(self):
+        self._t = threading.Thread(target=self._run, daemon=True)
+        self._t.start()
+        return self
+
+    def _run(self):
+        t0 = time.time()
+        while not self._stop.is_set():
+            m = bench.proc_memory(self.server.proc.pid)
+            for key in ("VmRSS_kib", "RssAnon_kib", "RssFile_kib"):
+                if m.get(key, 0) > self.peaks.get(key, {}).get(key, -1):
+                    try:
+                        lines = [l for l in self.server.log_text().splitlines() if l.strip()]
+                    except OSError:
+                        lines = []
+                    self.peaks[key] = dict(m, t=round(time.time() - t0, 1), last_log=(lines[-1][:200] if lines else ""))
+            self._stop.wait(0.2)
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._t.join()
+
+    def describe(self):
+        return "; ".join(f"peak {k[:-4]} {v[k] / 1048576:.2f} GiB at {v['t']} s (anon {v.get('RssAnon_kib', 0) / 1048576:.2f}, "
+                         f"file {v.get('RssFile_kib', 0) / 1048576:.2f}) after \"{v['last_log'][:120]}\""
+                         for k, v in self.peaks.items())
+
+
 def gcinfo(server, timeout=5.0):
     """The validation host's managed-heap line after SIGUSR1 (None from a host without the probe)."""
     before = len(server.log_text())
@@ -208,8 +244,10 @@ def main():
     extra = ["--no-prefix-cache"] + (["--spec"] if args.spec else [])
     server = bench.Server(args, "memory" + ("-spec" if args.spec else ""), extra, args.out)
     try:
-        with GpuPeak() as gp:
+        with GpuPeak() as gp, LoadTrace(server) as lt:
             record["ready_s"] = server.wait_ready()
+        record["load_trace"] = lt.peaks
+        print(f"[load] ready in {record['ready_s']:.1f} s; {lt.describe()}", flush=True)
         record["phases"].append(snapshot(server, "loaded", gp.peak))
         plan = {"short": ("one", 0), "p512": ("one", 512), "p16k": ("one", 16384), "p32k": ("one", 32768)}
         for phase in phases[1:]:
