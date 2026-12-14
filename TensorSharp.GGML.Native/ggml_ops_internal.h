@@ -1225,6 +1225,24 @@ namespace tsg
     // Whether the step's graph allocator placed `t` (its buffer and data are set): a boundary or tier-part tensor whose
     // consumers reach no output of the step is not placed, and nothing may write it.
     bool host_moe_tensor_placed(const ggml_tensor* t);
+    // The seam's memory guards. A host-MoE seam reads and writes the step graph's own tensors (sel_ids, moe_in, weights,
+    // moe_out, the tier part's slots and weights): one the allocator did not place has no memory, and ggml aborts the
+    // process on a read or write of it (ggml_backend_tensor_get/set: "tensor buffer not set"). The seam instead computes
+    // a layer whose tier part is missing untiered, skips one whose result nothing reads, and fails a step whose inputs or
+    // tier part it must use have no memory as a graph's compute allocation fails ("failed to allocate the graph's compute
+    // memory"), which the runtime frees memory for and retries. Counters: 0 layers computed untiered, 1 seams skipped,
+    // 2 steps failed (TSGgml_HostMoeSeamGuards).
+    void host_moe_seam_count(int which);
+    // Tests: forced faults (TSGgml_HostMoeInjectSeamFaults); each call consumes one injected fault of its kind.
+    enum HostMoeSeamFault
+    {
+        kSeamFaultTierUnplaced = 1,     // the tier part reads as not placed
+        kSeamFaultInputsUnplaced = 2,   // the seam's inputs read as not placed (moe_out placed)
+        kSeamFaultStagingAlloc = 3,     // the prompt conveyor's device staging allocation fails
+        kSeamFaultStreamAlloc = 4,      // a MoE-stream graph allocation fails (alloc_graph_moe_stream_gallocr)
+        kSeamFaultKinds = 5,
+    };
+    bool host_moe_seam_fault(int kind);
     // The cold routes of a tiered prompt span (ids / weights / pad [cold_used, seq] from host_moe_split_hot_routes, x
     // [hidden, seq]) into out [hidden, seq], each cold expert read once and computed on the device or the host, whichever
     // the measured split gives it (ggml_ops_moe.cpp). False, with nothing written, where it does not apply.

@@ -1411,11 +1411,10 @@ namespace TensorSharp.Models
             Slot[] calls = BeginSlotReplayCalls(requestIds, chunks, starts);
             try { return TryForwardSlotsInCalls(requestIds, chunks, starts, outLogits, features, rowIO); }
             // Every retry in smaller pieces found no memory for some of them: the rows each request ran (pieces before the
-            // failing one may have), so the executor completes those and takes the rest again later.
-            // Not where experts run at host seams: DeepSeek V4.1's tiers, kept running after a step found no memory, asserted in
-            // host_moe_split_hot_routes on their next prompt step (its MoE-stream graph left on the CPU path without buffers), so
-            // their requests fail with the step as before.
-            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && !AnyExpertLayerOffloaded())
+            // failing one may have), so the executor completes those and takes the rest again later. (Models whose experts run
+            // at host seams too: their seams no longer write a tensor the step's graph left without memory - DeepSeek V4.1's
+            // tiers had asserted in host_moe_split_hot_routes on the step after one that found no memory.)
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
             {
                 throw new DeviceMemoryExhaustedException(ex.Message, ex is DeviceMemoryExhaustedException inner ? inner.InnerException ?? ex : ex,
                     RowsRunSince(requestIds, lengths));
@@ -1467,7 +1466,11 @@ namespace TensorSharp.Models
             try
             {
                 bool ran = TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO);
-                if (ran && promptRows > 0) LearnPromptRowBytes(arenasBefore, promptRows);
+                if (ran && promptRows > 0)
+                {
+                    LearnPromptRowBytes(arenasBefore, promptRows);
+                    NotePromptStepRanWhole(chunks, promptRows);
+                }
                 return ran;
             }
             // (Not on nodes: one node's retry would run steps its peers do not.)
@@ -1488,7 +1491,7 @@ namespace TensorSharp.Models
                     // learns each request's rows from its slot, DeviceMemoryExhaustedException.RowsRun).
                     bool first;
                     try { first = ForwardPart(0, half); }
-                    catch (InvalidOperationException part) when (IsGraphAllocationFailure(part) && !AnyExpertLayerOffloaded())
+                    catch (InvalidOperationException part) when (IsGraphAllocationFailure(part))
                     {
                         try { ForwardPart(half, requestIds.Count - half); }
                         catch (InvalidOperationException other) when (IsGraphAllocationFailure(other)) { }
@@ -1722,6 +1725,41 @@ namespace TensorSharp.Models
                 $"[{Config.Architecture}] a prompt row takes about {_promptBytesPerRow / 1024.0:F0} KiB of compute (a {rows}-row step grew the shared arenas to {grown >> 20} MiB)."));
         }
 
+        /// <summary>The widest prompt step that ran whole at each sequence count (one ggml_cuda device): its rows and the shared
+        /// arenas' bytes after it (<see cref="PromptRowsWithinRoom"/>).</summary>
+        private Dictionary<int, (int Rows, long Bytes)> _promptStepsRanWhole;
+
+        /// <summary>A prompt step of <paramref name="rows"/> rows ran whole: noted as the widest at its sequence count.</summary>
+        private void NotePromptStepRanWhole(IReadOnlyList<int[]> chunks, int rows)
+        {
+            if (rows < MinMemoryPromptStepRows) return;
+            int sequences = Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows }));
+            var arenas = GgmlBasicOps.SharedArenaBytes();
+            long bytes = arenas.Prompt + arenas.MoeStream;
+            _promptStepsRanWhole ??= new Dictionary<int, (int Rows, long Bytes)>();
+            if (!_promptStepsRanWhole.TryGetValue(sequences, out var widest) || rows > widest.Rows
+                || (rows == widest.Rows && bytes < widest.Bytes))
+                _promptStepsRanWhole[sequences] = (rows, bytes);
+        }
+
+        /// <summary>Tests: a prompt step that ran whole, as <see cref="NotePromptStepRanWhole"/> notes one from the device.</summary>
+        internal void NotePromptStepRanWholeForTests(int rows, int sequences, long bytes)
+            => (_promptStepsRanWhole ??= new Dictionary<int, (int Rows, long Bytes)>())[sequences] = (rows, bytes);
+
+        /// <summary>Whether a step of <paramref name="rows"/> rows over <paramref name="sequences"/> sequences is no wider than one
+        /// that ran whole (as many rows or more, over as many sequences or more) with arenas the device still has room for: it
+        /// fits whatever a row's learned rate says. The rate is one step's arena over its rows, so it carries the step's fixed
+        /// scratch and, from a step over several sequences, their per-sequence scratch: DeepSeek V4.1 on an A40 learned 13.6 MB
+        /// a row from four prompts' rounds (3.1 MB from one prompt's 512-row step) and then ran every one-prompt 512-row step in
+        /// 256-row rounds, re-reading its streamed experts for each (C=1 text_long 51.8 s against 29-32 s).</summary>
+        private bool FitsAPromptStepThatRan(int rows, int sequences, long room)
+        {
+            if (_promptStepsRanWhole == null) return false;
+            foreach (var (count, step) in _promptStepsRanWhole)
+                if (count >= sequences && step.Rows >= rows && step.Bytes <= room) return true;
+            return false;
+        }
+
         /// <summary>
         /// The prompt rows a step may carry on one ggml_cuda device: what <see cref="_promptBytesPerRow"/> fits in its free bytes
         /// with the shared arenas a step regrows in place, past the room a new slot leaves (<see cref="SlotHeadroom"/>) and the
@@ -1733,11 +1771,11 @@ namespace TensorSharp.Models
         private int PromptRowsWithinRoom(IReadOnlyList<int[]> chunks)
         {
             bool stand = GraphCacheDeviceMemoryForTests != null;
-            // Not where experts run at host seams: DeepSeek V4.1's tiers, whose prompt rounds stream their experts through the
-            // MoE-stream arena, asserted in host_moe_split_hot_routes (a staged tensor without a buffer) once their steps were
-            // narrowed to the device's room; such a step keeps its own halving.
+            // (Also where experts run at host seams: DeepSeek V4.1's tiers had asserted in host_moe_split_hot_routes once their
+            // steps were narrowed - a narrower round's replay cut left a layer's tier part out of the step's graph, and the seam
+            // wrote it; the seam now computes such a layer untiered.)
             if (_promptBytesPerRow <= 0 || !(BoundsReplayGraphsByDeviceRoom || stand) || CanonicalGreedyPrefillChunk > 0
-                || HasPendingMedia || _pendingPositionTable != null || AnyExpertLayerOffloaded() || !PromptStep(chunks, out int rows))
+                || HasPendingMedia || _pendingPositionTable != null || !PromptStep(chunks, out int rows))
                 return int.MaxValue;
             (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : DeviceMemoryProbe();
             if (memory is not { Total: > 0 } m) return int.MaxValue;
@@ -1747,6 +1785,9 @@ namespace TensorSharp.Models
             // existing 2 GB arena held was cut to 2,048-row rounds once pooled slots filled the rest (a 32K prompt 27 s
             // against 16).
             long room = m.Free + arenas.Prompt + arenas.MoeStream - PromptRunFloorBytes - GgmlReservedBytes;
+            // (The run floor is the native run's own check, cuda_run_has_room: a step that ran beside these arenas runs again.)
+            if (FitsAPromptStepThatRan(rows, Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows })), room + PromptRunFloorBytes))
+                return int.MaxValue;
             long fits = Math.Max(0, room / _promptBytesPerRow);
             return rows <= fits ? int.MaxValue : (int)Math.Min(fits, int.MaxValue - 1);
         }
