@@ -12,7 +12,7 @@ namespace TensorSharp.Models
     /// <summary>
     /// The room a step's work is sized to, with the shared compute arenas a prompt step regrows in place, on every device of the
     /// step (StandardDecoderModel.Slots.cs: PromptRowsWithinRoom, ReleasePromptArenaForDecode, NarrowestGgmlPromptStepBytes, the
-    /// learned bytes a prompt row takes). One device: its probe (<see cref="DeviceMemoryProbe"/>) and the active rank's arenas, as
+    /// learned bytes a prompt row takes). One device: its reading (<see cref="DeviceRoomReading"/>) and the active rank's arenas, as
     /// the sizing was measured. A mesh (tensor-parallel ranks, layer-split stages): each device's own reading
     /// (<see cref="MeshDeviceMemory"/>) and, on a GGML device, its own arenas by rank (TSGgml_SharedArenaBytesOfRank); the step
     /// fits where its tightest device does.
@@ -45,7 +45,7 @@ namespace TensorSharp.Models
         {
             if (_mesh.IsSingleDevice)
             {
-                if (DeviceMemoryProbe() is not { } m) return null;
+                if (DeviceRoomReading() is not { } m) return null;
                 long arenas = StepArenaBytes(0, 0);
                 return (m.Free + arenas, m.Total, arenas);
             }

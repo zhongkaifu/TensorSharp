@@ -93,6 +93,10 @@ namespace
             df_tok_bytes = 0, df_out_bytes = 0;
         id<MTLBuffer> mm_bcnt = nil, mm_boff = nil, mm_eoff = nil, mm_tiles = nil, mm_meta = nil, mm_stok = nil,
             mm_sw = nil, mm_pos = nil, mm_xs = nil, mm_hs = nil, mm_ye = nil;
+        // The prompt conveyor (conveyor_*): its span's shape and the last command buffer of the previous span, which the
+        // next span's plan waits for before the host rewrites the plan buffers.
+        id<MTLCommandBuffer> conv_last = nil;
+        int conv_T = 0, conv_hidden = 0, conv_n_ff = 0, conv_n_used = 0;
         std::size_t mm_bcnt_bytes = 0, mm_boff_bytes = 0, mm_eoff_bytes = 0, mm_tiles_bytes = 0, mm_meta_bytes = 0,
             mm_stok_bytes = 0, mm_sw_bytes = 0, mm_pos_bytes = 0, mm_xs_bytes = 0, mm_hs_bytes = 0, mm_ye_bytes = 0;
     };
@@ -1666,6 +1670,188 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
     }
 
     long long moe_mm_count() { return g_moe_mm_count.load(std::memory_order_relaxed); }
+
+    // ---- a tiered prompt span on the grouped GEMM, its cold experts conveyed (tsm_moe.h conveyor_*)
+    namespace
+    {
+        std::atomic<long long> g_conveyor_count{0};
+
+        void conveyor_check(const id<MTLCommandBuffer> cb)
+        {
+            if (cb != nil && cb.status == MTLCommandBufferStatusError)
+                throw std::runtime_error(std::string("tsm conveyor: ") +
+                    (cb.error ? cb.error.localizedDescription.UTF8String : "command buffer failed"));
+        }
+    }
+
+    bool conveyor_begin(ggml_backend* backend, const ggml_tensor* x, const ConveyorPlan& p)
+    {
+        try
+        {
+            ggml_metal_device_t dev = metal_device(backend);
+            if (dev == nullptr) throw std::runtime_error("tsm conveyor: not a Metal backend");
+            if (p.tok == nullptr || p.weight == nullptr || p.pos == nullptr || p.tiles == nullptr || p.rows <= 0
+                || p.n_tiles <= 0 || p.T <= 0 || p.n_used <= 0 || p.rows % kMmTm != 0 || p.n_tiles * kMmTm != p.rows)
+                throw std::runtime_error("tsm conveyor: an empty or malformed plan");
+            if (p.hidden <= 0 || p.n_ff <= 0 || p.hidden % 128 != 0 || p.n_ff % 128 != 0)
+                throw std::runtime_error("tsm conveyor: expert shapes the tiles do not cover");
+            require_type(x, GGML_TYPE_F32, static_cast<std::int64_t>(p.hidden) * p.T, "x");
+            const ggml_metal_buffer_id xi = tensor_id(x);
+            State& s = state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            @autoreleasepool
+            {
+                id<MTLDevice> device = (__bridge id<MTLDevice>)ggml_metal_device_get_obj(dev);
+                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
+                ensure_library(s, device);
+                if (!mm_library(s, device)) throw std::runtime_error("tsm conveyor: the tensor API does not run here");
+                // The previous span's passes read the plan buffers the host rewrites below.
+                if (s.conv_last != nil) { [s.conv_last waitUntilCompleted]; s.conv_last = nil; }
+                const std::size_t rows = static_cast<std::size_t>(p.rows), ent = static_cast<std::size_t>(p.T) * p.n_used;
+                s.mm_tiles = grow(s, s.mm_tiles, s.mm_tiles_bytes, static_cast<std::size_t>(p.n_tiles) * 2 * sizeof(std::int32_t));
+                s.mm_stok = grow(s, s.mm_stok, s.mm_stok_bytes, rows * sizeof(std::int32_t));
+                s.mm_sw = grow(s, s.mm_sw, s.mm_sw_bytes, rows * sizeof(float));
+                s.mm_pos = grow(s, s.mm_pos, s.mm_pos_bytes, ent * sizeof(std::int32_t));
+                s.mm_xs = grow(s, s.mm_xs, s.mm_xs_bytes, rows * p.hidden * sizeof(std::uint16_t));
+                s.mm_hs = grow(s, s.mm_hs, s.mm_hs_bytes, rows * p.n_ff * sizeof(std::uint16_t));
+                s.mm_ye = grow(s, s.mm_ye, s.mm_ye_bytes, rows * p.hidden * sizeof(float));
+                std::memcpy([s.mm_tiles contents], p.tiles, static_cast<std::size_t>(p.n_tiles) * 2 * sizeof(std::int32_t));
+                std::memcpy([s.mm_stok contents], p.tok, rows * sizeof(std::int32_t));
+                std::memcpy([s.mm_sw contents], p.weight, rows * sizeof(float));
+                std::memcpy([s.mm_pos contents], p.pos, ent * sizeof(std::int32_t));
+                s.conv_T = p.T; s.conv_hidden = p.hidden; s.conv_n_ff = p.n_ff; s.conv_n_used = p.n_used;
+                const std::uint32_t ne = static_cast<std::uint32_t>(p.hidden);
+                id<MTLCommandBuffer> cmd = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:pipeline_mm(s, "mm_gather")];
+                bind(enc, xi, 0, 0);
+                [enc setBuffer:s.mm_stok offset:0 atIndex:1];
+                [enc setBuffer:s.mm_xs offset:0 atIndex:2];
+                [enc setBytes:&ne length:sizeof(ne) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                [cmd commit];
+                s.last = cmd;
+                s.conv_last = cmd;
+            }
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            tsg::set_last_error(e.what());
+            return false;
+        }
+    }
+
+    void* conveyor_pass(ggml_backend* backend, const ConveyorWeights& w, int tile_begin, int tile_end, float swiglu_limit)
+    {
+        try
+        {
+            ggml_metal_device_t dev = metal_device(backend);
+            if (dev == nullptr) throw std::runtime_error("tsm conveyor: not a Metal backend");
+            if (w.buffer == nullptr || w.base == nullptr || w.bytes == 0 || w.gu_stride == 0 || w.d_stride == 0)
+                throw std::runtime_error("tsm conveyor: a pass without weights");
+            State& s = state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            if (s.conv_T <= 0 || tile_begin < 0 || tile_end <= tile_begin
+                || static_cast<std::size_t>(tile_end) * 2 * sizeof(std::int32_t) > s.mm_tiles_bytes)
+                throw std::runtime_error("tsm conveyor: a pass outside the span's tiles");
+            const ggml_metal_buffer_id wi = buffer_at(w.buffer, const_cast<void*>(w.base), w.bytes);
+            MmArgs ma{};
+            ma.gate_off = w.gate_off; ma.up_off = w.up_off; ma.down_off = w.down_off;
+            ma.gu_stride = w.gu_stride; ma.d_stride = w.d_stride;
+            ma.gu_row = static_cast<std::uint32_t>(row_bytes(GGML_TYPE_Q2_0, s.conv_hidden));
+            ma.d_row = static_cast<std::uint32_t>(row_bytes(GGML_TYPE_Q2_0, s.conv_n_ff));
+            ma.n_embd = static_cast<std::uint32_t>(s.conv_hidden);
+            ma.n_ff = static_cast<std::uint32_t>(s.conv_n_ff);
+            if (swiglu_limit > 0.0f) std::memcpy(&ma.limit, &swiglu_limit, sizeof(ma.limit));
+            const std::size_t tiles = static_cast<std::size_t>(tile_end - tile_begin);
+            const std::size_t tile_offset = static_cast<std::size_t>(tile_begin) * 2 * sizeof(std::int32_t);
+            @autoreleasepool
+            {
+                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
+                id<MTLBuffer> W = (__bridge id<MTLBuffer>)wi.metal;
+                id<MTLCommandBuffer> cmd = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:pipeline_mm(s, "mm_gu3_42_16_32_32_4")];
+                [enc setBuffer:W offset:wi.offs atIndex:0];
+                [enc setBuffer:s.mm_xs offset:0 atIndex:1];
+                [enc setBuffer:s.mm_hs offset:0 atIndex:2];
+                [enc setBuffer:s.mm_tiles offset:tile_offset atIndex:3];
+                [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+                for (int b = 5; b <= 8; ++b) [enc setBuffer:W offset:wi.offs atIndex:b];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<std::size_t>(s.conv_n_ff / (32 * 4)), tiles, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32 * 4, 1, 1)];
+                [enc setComputePipelineState:pipeline_mm(s, "mm_down3_42_16_64_32_2")];
+                [enc setBuffer:W offset:wi.offs atIndex:0];
+                [enc setBuffer:s.mm_hs offset:0 atIndex:1];
+                [enc setBuffer:s.mm_ye offset:0 atIndex:2];
+                [enc setBuffer:s.mm_tiles offset:tile_offset atIndex:3];
+                [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+                for (int b = 5; b <= 8; ++b) [enc setBuffer:W offset:wi.offs atIndex:b];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<std::size_t>(s.conv_hidden / (64 * 2)), tiles, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32 * 2, 1, 1)];
+                [enc endEncoding];
+                [cmd commit];
+                s.last = cmd;
+                s.conv_last = cmd;
+                return (__bridge_retained void*)cmd;
+            }
+        }
+        catch (const std::exception& e)
+        {
+            tsg::set_last_error(e.what());
+            return nullptr;
+        }
+    }
+
+    bool conveyor_end(ggml_backend* backend, ggml_tensor* out)
+    {
+        try
+        {
+            ggml_metal_device_t dev = metal_device(backend);
+            if (dev == nullptr) throw std::runtime_error("tsm conveyor: not a Metal backend");
+            State& s = state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            if (s.conv_T <= 0) throw std::runtime_error("tsm conveyor: no span begun");
+            require_type(out, GGML_TYPE_F32, static_cast<std::int64_t>(s.conv_hidden) * s.conv_T, "out");
+            const ggml_metal_buffer_id oi = tensor_id(out);
+            const std::uint32_t ca[4] = {static_cast<std::uint32_t>(s.conv_T), static_cast<std::uint32_t>(s.conv_hidden),
+                static_cast<std::uint32_t>(s.conv_n_used), 0};
+            @autoreleasepool
+            {
+                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
+                id<MTLCommandBuffer> cmd = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:pipeline_mm(s, "mm_combine")];
+                [enc setBuffer:s.mm_ye offset:0 atIndex:0];
+                [enc setBuffer:s.mm_pos offset:0 atIndex:1];
+                [enc setBuffer:s.mm_sw offset:0 atIndex:2];
+                bind(enc, oi, 0, 3);
+                [enc setBytes:ca length:sizeof(ca) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((static_cast<std::size_t>(s.conv_T) * s.conv_hidden + 255) / 256, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                [cmd commit];
+                s.last = cmd;
+                s.conv_last = cmd;
+                s.conv_T = 0;
+            }
+            g_conveyor_count.fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<bool> reported{false};
+            if (!reported.exchange(true))
+                std::fprintf(stderr, "[tsm] tiered prompt spans keep their tier: held routes from the slots, cold experts conveyed "
+                    "a group at a time through staging slots, on the grouped GEMM (TS_HOST_MOE_PROMPT_COLD=0 streams the layer)\n");
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            tsg::set_last_error(e.what());
+            return false;
+        }
+    }
+
+    long long conveyor_count() { return g_conveyor_count.load(std::memory_order_relaxed); }
 
     void wait_last()
     {

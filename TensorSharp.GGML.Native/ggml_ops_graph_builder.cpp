@@ -1041,13 +1041,19 @@ namespace
         // it has neither the experts' biases nor GPT-OSS's clamped SwiGLU (the host computes every route of such a layer).
         // DeepSeek V4.1's clamped SwiGLU (activation 4) it clamps as the host does (hm.swiglu_limit: ggml_clamp on the gate
         // and up products, the limit in tsm_moe's arguments on Metal).
+        // A prompt span past the window's split on unified memory keeps the tier through the prompt conveyor: the seam
+        // computes the whole layer (host_moe_prompt_conveyor), so the graph builds no tier part for it.
         if (tsg::MoeHotTier* tier = one_projection || expert_biases || activation == 1 ? nullptr
                 : tsg::moe_hot_tier_find(hm.gate_data))
-            if ((T <= tsg::host_moe_tier_max_rows(*tier) || tsg::host_moe_tier_takes_prompt(*tier, hm))
+        {
+            if (tsg::host_moe_tier_conveys_prompt(*tier, hm))
+                hm.prompt_tier = tier;
+            else if ((T <= tsg::host_moe_tier_max_rows(*tier) || tsg::host_moe_tier_takes_prompt(*tier, hm))
                 && tier->num_experts == hm.num_experts && tier->count >= hm.n_used
                 && tier->type[0] == hm.gate_type && tier->type[1] == hm.up_type && tier->type[2] == hm.down_type)
                 hot = tsg::host_moe_build_hot_part(ctx, hm, hm.moe_in, *tier, ggml_mul_mat_id,
                     T >= 2 && T <= TSG_PRECISION_DECODE_COLUMNS ? overlap_routes : 0, nullptr, &overlap_wait);
+        }
         // Strata's read-ahead (srcs 6 and 7: the next offloaded layer's router and gate stack): that router applied
         // to this layer's FFN input before the pause, so the seam reads the next tier's predicted misses into its
         // window while the accelerator works (moe_hot_tier_prefetch). Only where the seam computes the tier's routes
