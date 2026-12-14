@@ -98,7 +98,7 @@ def main():
     ap.add_argument("--tie", type=float, default=0.05)
     ap.add_argument("--json")
     ap.add_argument("--second", help="the D33 second-arithmetic fixture")
-    ap.add_argument("--lane", help="its lane (ggml_cuda, cuda)")
+    ap.add_argument("--lane", help="its lane (ggml_cuda, cuda, ggml_vulkan)")
     a = ap.parse_args()
     record = json.load(open(a.second))["lanes"][a.lane] if a.second else None
     ref, _ = load(a.ref)

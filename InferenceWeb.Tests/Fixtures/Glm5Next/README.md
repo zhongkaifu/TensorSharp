@@ -71,8 +71,8 @@ go with the legacy code in the deletion stage; these files are then the record a
 
 ## The legacy's second arithmetic on real weights (`LegacyRealWeights/second-arithmetic.json`)
 
-Decision D33 (design §8): on a lane where the legacy has two arithmetics (its native ggml_cuda executor and its direct-CUDA
-engine), real-weight greedy streams are held to how far the legacy's other arithmetic parts from the lane's own greedy streams,
+Decision D33 (design §8): on a lane with a record (where the legacy has two arithmetics, its native ggml_cuda executor and its
+direct-CUDA engine, and ggml_vulkan by D48), real-weight greedy streams are held to how far the legacy's other arithmetic parts from the lane's own greedy streams,
 not to a fixed 0.05-nat near-tie bound, which the legacy fails there. `Glm5NextSecondArithmetic` reads the file;
 `Glm5NextSecondArithmeticTests` checks it on every pin; the real-weight tests (`Glm5NextRuntimeRealWeight*Tests`) assert the rule
 (hard first partings no more a stream than the record's, the widest no wider than its widest); `eng/validation/tfnll-cases-compare.py
@@ -92,3 +92,8 @@ being hard past 0.05 nat.
   them (S6, 2026-12-14, glm-b). 1 stream identical, first partings 0 near-tie and 7 hard (the widest 0.80974 nat), 2 near-tie and
   33 hard partings of 1,285 positions. Recorded on glm-b (driver 595.112.07, CUDA 13.2, ECC off), the same weights, legacy and
   ggml.
+* **`ggml_vulkan`** (layer split 4; D48): the legacy has one arithmetic on this lane, so the coordinator applied D33's principle with
+  the legacy's ggml_cuda executor as the second: the reference is the legacy native Vulkan executor's 8 greedy streams (S0-VM, the
+  same prompts: 1,236 positions), re-forced by that executor on glm-b (1,236 of 1,236 reproduced); the second arithmetic is the
+  legacy native ggml_cuda executor teacher-forced on them (S6, 2026-12-14, glm-b). 1 stream identical, first partings 1 near-tie
+  and 6 hard (the widest 0.44783 nat), 5 near-tie and 25 hard partings of 1,236 positions. The same box, weights, legacy and ggml.

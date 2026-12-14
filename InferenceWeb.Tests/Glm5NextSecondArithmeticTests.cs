@@ -43,12 +43,14 @@ public sealed class Glm5NextSecondArithmeticTests(ITestOutputHelper output)
             output.WriteLine($"{lane.Name}: {record.Streams} streams ({record.StreamsIdentical} identical), first partings {record.FirstNearTie} near-tie / " +
                 $"{record.FirstHard} hard, widest {record.WidestFirstNats} nat; {record.Hard} hard and {record.NearTie} near-tie partings of {record.Positions} positions");
         }
-        // Both lanes the legacy serves with two arithmetics carry a record.
+        // The VM lanes carry a record: ggml_cuda and direct CUDA (the legacy's two arithmetics), ggml_vulkan (D48).
         Assert.NotNull(Glm5NextSecondArithmetic.For(BackendType.GgmlCuda));
+        Assert.NotNull(Glm5NextSecondArithmetic.For(BackendType.Cuda));
+        Assert.NotNull(Glm5NextSecondArithmetic.For(BackendType.GgmlVulkan));
     }
 
     /// <summary>The rule's arithmetic: hard first partings no more a stream than the record's, rounded down; the widest no wider
-    /// than its widest; a lane without a record (one legacy arithmetic) allows none past 0.05 nat.</summary>
+    /// than its widest; a lane without a record allows none past 0.05 nat.</summary>
     [Fact]
     public void TheRuleScalesTheRecordsRateToTheStreams()
     {
@@ -67,8 +69,8 @@ public sealed class Glm5NextSecondArithmeticTests(ITestOutputHelper output)
             new List<(string, double)> { ("a", 0.1), ("b", 0.2), ("c", 0.3) }, output));
         Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => Glm5NextSecondArithmetic.AssertFirstPartings(BackendType.GgmlCuda, "too wide", 8,
             new List<(string, double)> { ("a", 1.5) }, output));
-        Glm5NextSecondArithmetic.AssertFirstPartings(BackendType.GgmlVulkan, "one arithmetic", 4, new List<(string, double)> { ("a", 0.04) }, output);
-        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => Glm5NextSecondArithmetic.AssertFirstPartings(BackendType.GgmlVulkan, "one arithmetic", 4,
+        Glm5NextSecondArithmetic.AssertFirstPartings(BackendType.GgmlMetal, "no record", 4, new List<(string, double)> { ("a", 0.04) }, output);
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => Glm5NextSecondArithmetic.AssertFirstPartings(BackendType.GgmlMetal, "no record", 4,
             new List<(string, double)> { ("a", 0.06) }, output));
     }
 }

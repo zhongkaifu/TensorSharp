@@ -5,11 +5,12 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
-// Decision D33 of docs/design/glm53flash-unified.md: real-weight greedy streams on a lane where the legacy has two arithmetics
-// (its native ggml_cuda executor and its direct-CUDA engine) are held to how far the legacy's other arithmetic parts from the
-// lane's own greedy streams, not to a fixed 0.05-nat near-tie bound, which the legacy itself fails there. The record is frozen in
-// Fixtures/Glm5Next/LegacyRealWeights/second-arithmetic.json (eng/validation/glm53flash-freeze-second-arithmetic.py; its README
-// section says where each lane's numbers come from). A lane with one legacy arithmetic keeps 0.05 nat.
+// Decision D33 of docs/design/glm53flash-unified.md: real-weight greedy streams on a lane with a record are held to how far the
+// legacy's other arithmetic (its native ggml_cuda executor or its direct-CUDA engine) parts from the lane's own legacy greedy
+// streams, not to a fixed 0.05-nat near-tie bound, which the legacy itself fails there (D48 measured ggml_vulkan's the same way).
+// The records are frozen in Fixtures/Glm5Next/LegacyRealWeights/second-arithmetic.json
+// (eng/validation/glm53flash-freeze-second-arithmetic.py; its README section says where each lane's numbers come from). A lane
+// without a record keeps 0.05 nat.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -36,15 +37,16 @@ internal sealed record Glm5NextSecondArithmetic(string Lane, int Streams, int St
 
     private static readonly Lazy<Dictionary<string, Glm5NextSecondArithmetic>> s_lanes = new(Load);
 
-    /// <summary>The fixture's lanes by name (ggml_cuda, cuda).</summary>
+    /// <summary>The fixture's lanes by name (ggml_cuda, cuda, ggml_vulkan).</summary>
     internal static IReadOnlyDictionary<string, Glm5NextSecondArithmetic> Lanes => s_lanes.Value;
 
-    /// <summary>The record of <paramref name="backend"/>'s lane, or null where the legacy has one arithmetic there.</summary>
+    /// <summary>The record of <paramref name="backend"/>'s lane, or null where there is none (0.05 nat).</summary>
     internal static Glm5NextSecondArithmetic For(BackendType backend)
         => backend switch
         {
             BackendType.GgmlCuda => Lanes.GetValueOrDefault("ggml_cuda"),
             BackendType.Cuda => Lanes.GetValueOrDefault("cuda"),
+            BackendType.GgmlVulkan => Lanes.GetValueOrDefault("ggml_vulkan"),
             _ => null,
         };
 
@@ -69,7 +71,7 @@ internal sealed record Glm5NextSecondArithmetic(string Lane, int Streams, int St
         if (record == null)
         {
             output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"{label}: {streams - partings.Count}/{streams} streams identical, {hard.Count} first partings past {TieNats} nat (one legacy arithmetic on {lane}: none allowed)")
+                $"{label}: {streams - partings.Count}/{streams} streams identical, {hard.Count} first partings past {TieNats} nat (no second-arithmetic record on {lane}: none allowed)")
                 + (partings.Count > 0 ? $": {list}" : ""));
             Assert.True(hard.Count == 0, $"{label}: {hard.Count} partings past the near-tie bound ({TieNats} nat): {list}");
             return;
