@@ -4038,18 +4038,21 @@ namespace TensorSharp.Cuda
             int layer, RunState run, int activation = 0, bool fusedGateUp = false, Value upScales = default, ExpertBiases biases = null,
             float clampLimit = 0f)
         {
-            // The doorbell's and the staged paths' kernels run SwiGLU over separate gate and up stacks, or GPT-OSS's biased
-            // clamped SwiGLU on the MoE engine (CudaMoe's oai); a fused GeGLU layer (Gemma 4) takes the executor's own path: its
-            // device routes through the generic ops, the host's through the host kernel at that activation.
+            // The doorbell's and the staged paths' kernels run SwiGLU over separate gate and up stacks, DeepSeek V4.1's clamped
+            // SwiGLU (activation 4: the MoE engine's clamp, as the direct DeepSeek V4 engine ran it: the gate clamped from above,
+            // the up product on both sides, CudaMoe's clamp), or GPT-OSS's biased clamped SwiGLU on the MoE engine (CudaMoe's
+            // oai); a fused GeGLU layer (Gemma 4) takes the executor's own path: its device routes through the generic ops, the
+            // host's through the host kernel at that activation.
             CudaOaiExperts oai = activation == 1 && !fusedGateUp ? OaiExpertsOf(biases) : null;
-            if ((activation == 0 || oai != null) && !fusedGateUp && gateValue.Weight is IGraphHostedExperts gate
+            float clamp = activation == 4 && clampLimit > 0f && ClampedExpertKernels ? clampLimit : 0f;
+            if ((activation == 0 || clamp > 0f || oai != null) && !fusedGateUp && gateValue.Weight is IGraphHostedExperts gate
                 && upValue.Weight is IGraphExpertWeights up && downValue.Weight is IGraphExpertWeights down)
             {
                 // Every MoE layer the executor meets is remembered, so a long prompt chunk stages each next layer ahead.
                 if (!_moeLayers.ContainsKey(layer) && gate.Format == up.Format)
                     _moeLayers[layer] = Tables(gate, up, down, layer);
                 SizeStagingArenas(gate, up, down);
-                if (TryDoorbellExperts(x, selected, weightValue, gate, up, down, layer, oai, out Tensor result))
+                if (TryDoorbellExperts(x, selected, weightValue, gate, up, down, layer, oai, clamp, out Tensor result))
                 {
                     DoorbellCalls++;
                     return result;
@@ -4057,18 +4060,18 @@ namespace TensorSharp.Cuda
                 // The other paths stage experts through the arenas an adaptive round borrows, or read the tier by its
                 // resident copies: a round in flight finishes first.
                 FlushTrades();
-                if (TryStagedExperts(x, selected, weightValue, gate, up, down, layer, oai, out result))
+                if (TryStagedExperts(x, selected, weightValue, gate, up, down, layer, oai, clamp, out result))
                     return result;
             }
             FlushTrades();
             HostExpertFallbacks++;
-            // DeepSeek V4.1's clamped SwiGLU (activation 4): the doorbell's and the staged paths' kernels have no clamps, so its
-            // layers take the executor's own path (device routes through the generic ops, host routes on the host kernel).
-            if (activation == 4 && !_clampedHostExpertsWarned)
+            // DeepSeek V4.1's clamped SwiGLU (activation 4) where the clamped expert kernels are off (TS_CUDA_CLAMPED_HOST_EXPERTS=0):
+            // its layers take the executor's own path (device routes through the generic ops, host routes on the host kernel).
+            if (activation == 4 && clamp == 0f && !_clampedHostExpertsWarned)
             {
                 _clampedHostExpertsWarned = true;
-                Console.Error.WriteLine("[cuda] host experts with the clamped SwiGLU (DeepSeek V4.1) do not take the doorbell or the staged "
-                    + "expert paths, which have no clamps: those layers run on the executor's generic path.");
+                Console.Error.WriteLine("[cuda] host experts with the clamped SwiGLU (DeepSeek V4.1) take the executor's generic path "
+                    + "(TS_CUDA_CLAMPED_HOST_EXPERTS=0).");
             }
             return base.HostExperts(x, selected, weightValue, gateValue, upValue, downValue, layer, run, activation, fusedGateUp, upScales, biases,
                 clampLimit);
@@ -4076,6 +4079,12 @@ namespace TensorSharp.Cuda
 
         /// <summary>The executor's one warning that clamped SwiGLU host experts take its generic path.</summary>
         private bool _clampedHostExpertsWarned;
+
+        /// <summary>Whether DeepSeek V4.1's clamped host experts take the doorbell and the staged expert paths (the MoE engine's
+        /// clamped SwiGLU: CudaMoe.Experts' clamp, the host's ComputeClamped). TS_CUDA_CLAMPED_HOST_EXPERTS=0 keeps the generic
+        /// path (every route of a prompt chunk one expert at a time through the generic ops, a decode row's host routes read
+        /// back to the host while the device waits). Read per executor.</summary>
+        internal bool ClampedExpertKernels { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_CLAMPED_HOST_EXPERTS") != "0";
 
         /// <summary>GPT-OSS's expert biases as the MoE engine reads them (device F32 rows, [ff, E], [ff, E], [hidden, E]), or
         /// null: no biases, or biases the device does not hold as such (the executor's own path then runs the layer).</summary>
@@ -4110,7 +4119,7 @@ namespace TensorSharp.Cuda
         /// staged experts do not fit runs in batches. Every route is computed (the route-tail skip is for decode rows).
         /// </summary>
         private bool TryStagedExperts(Tensor x, Value selected, Value weightValue, IGraphHostedExperts gate, IGraphExpertWeights up,
-            IGraphExpertWeights down, int layer, CudaOaiExperts oai, out Tensor result)
+            IGraphExpertWeights down, int layer, CudaOaiExperts oai, float clamp, out Tensor result)
         {
             result = null;
             var cuda = (CudaAllocator)Allocator;
@@ -4125,8 +4134,8 @@ namespace TensorSharp.Cuda
                 return false;
             // A prompt's routes teach the tiers what its answer will route: a round after it (BeginDueRound).
             _afterPrompt = true;
-            if (TryPrefetchedExperts(x, selected, weightValue, gate, up, down, layer, rows, k, oai, out result)
-                || TryDeviceStagedExperts(x, selected, weightValue, gate, up, down, layer, rows, k, oai, out result))
+            if (TryPrefetchedExperts(x, selected, weightValue, gate, up, down, layer, rows, k, oai, clamp, out result)
+                || TryDeviceStagedExperts(x, selected, weightValue, gate, up, down, layer, rows, k, oai, clamp, out result))
                 return true;
             // GPT-OSS's experts run on the grouped kernels only (below; the per-row and per-expert routes run plain SwiGLU).
             if (oai != null && !GroupedTakes(new IGraphExpertWeights[] { gate, up, down }, rows, (int)gate.Ne0, (int)gate.Ne1, warp: true))
@@ -4206,7 +4215,8 @@ namespace TensorSharp.Cuda
                 using var upOut = new Tensor(Allocator, DType.Float32, n, ff);
                 CudaQuantizedOps.AddmmResidentToFloat32(gateOut, xs, g, gate.Format, hidden, ff);
                 CudaQuantizedOps.AddmmResidentToFloat32(upOut, xs, u, up.Format, hidden, ff);
-                Ops.SiLUMul(gateOut, gateOut, upOut);
+                if (clamp > 0f) Ops.SiLUMulClamp(gateOut, gateOut, upOut, clamp);
+                else Ops.SiLUMul(gateOut, gateOut, upOut);
                 using var downOut = new Tensor(Allocator, DType.Float32, n, hidden);
                 CudaQuantizedOps.AddmmResidentToFloat32(downOut, gateOut, d, down.Format, ff, hidden);
                 if (!CudaFusedOps.TryMoEScatterAddWeightedRows(output, downOut, at, w))
@@ -4218,8 +4228,9 @@ namespace TensorSharp.Cuda
             if ((long)staged.Count * perExpert <= _stagingBytes
                 && TryStagedTables(selected, weightValue, sets, resident, staged, memberBytes, perExpert, Source, experts, layer))
             {
-                if (TryGroupedMoe(x2, output, selected.Tensor, weightValue.Tensor, sets, _stepTables, rows, k, hidden, ff, experts, oai: oai)
-                    || (oai == null && rows <= StagedPerRowMaxRows
+                if (TryGroupedMoe(x2, output, selected.Tensor, weightValue.Tensor, sets, _stepTables, rows, k, hidden, ff, experts, oai: oai,
+                        clamp: clamp)
+                    || (oai == null && clamp == 0f && rows <= StagedPerRowMaxRows
                         && TryStagedPerRow(x2, output, selected, weightValue, sets, rows, k, hidden, ff, experts)))
                 {
                     result = output;
@@ -4384,7 +4395,7 @@ namespace TensorSharp.Cuda
         /// </summary>
         private bool TryGroupedMoe(Tensor x2, Tensor output, Tensor sel, Tensor w, IGraphExpertWeights[] sets, Tensor[] tables, int rows,
             int k, int hidden, int ff, int experts, CudaExpertStage stage = null, CudaExpertStageLayer stageLayer = default,
-            CudaOaiExperts oai = null)
+            CudaOaiExperts oai = null, float clamp = 0f)
         {
             var cuda = (CudaAllocator)Allocator;
             Dsv4Kernels dk = MoeKernels;
@@ -4413,7 +4424,7 @@ namespace TensorSharp.Cuda
                 var down = new DeviceWeight { Type = downType, Ne0 = ff, Ne1 = hidden, RowBytes = RowBytes(sets[2]), Table = Ptr(tables[2]) };
                 foreach (Tensor t in new[] { x2, output }) ((CudaStorage)t.Storage).EnsureDeviceCurrent();
                 cuda.Context.MakeCurrent();
-                CudaMoe.Experts(dk, cuda.Kernels, scratch, gate, up, down, x2, null, output, rows, k, experts, hidden, ff, 0f,
+                CudaMoe.Experts(dk, cuda.Kernels, scratch, gate, up, down, x2, null, output, rows, k, experts, hidden, ff, clamp,
                     GroupedPerSlotMaxRows, cuda.Stream.Handle, stage: stage, stageLayer: stageLayer, oai: oai);
                 ((CudaStorage)output.Storage).MarkDeviceModified();
                 return true;
@@ -4614,7 +4625,7 @@ namespace TensorSharp.Cuda
         }
 
         private bool TryDoorbellExperts(Tensor x, Value selected, Value weightValue, IGraphHostedExperts gate, IGraphExpertWeights up,
-            IGraphExpertWeights down, int layer, CudaOaiExperts oai, out Tensor result)
+            IGraphExpertWeights down, int layer, CudaOaiExperts oai, float clamp, out Tensor result)
         {
             result = null;
             var cuda = (CudaAllocator)Allocator;
@@ -4637,7 +4648,8 @@ namespace TensorSharp.Cuda
             // GPT-OSS's experts: the device's routes on the grouped kernels with the host's at the zeroed expert, whose rows
             // then carry each route's down bias alone (the device adds it for every route; the host leaves it out).
             bool grouped = tables.Zero != 0 && GroupedTakes(tables.Sets, rows, hidden, ff, warp: oai != null);
-            if (oai != null && !grouped)
+            // DeepSeek V4.1's clamped experts as GPT-OSS's: the grouped kernels clamp (the fused decode kernels do not).
+            if ((oai != null || clamp > 0f) && !grouped)
                 return false;
             // The mailbox holds one request: the previous layer's host sum is added before this layer rings.
             FinishJoins();
@@ -4665,7 +4677,7 @@ namespace TensorSharp.Cuda
             }
             // A decode-size step run as it comes: a due round begins beside it (the run's start counted it, BeginRun).
             if (!CudaGraphCapture.IsCapturing(cuda) && BeginDueRound()) StepsBesideTrades++;
-            _doorbell.Register(layer, gate.Host, oai);
+            _doorbell.Register(layer, gate.Host, oai, clamp);
             _doorbell.Arm();
 
             bool gateUpDp4a = CudaQuantizedOps.IsMoeDp4aEnabledForType(gate.Format) && CudaFusedOps.IsMoeDp4aDimensionSupported(gate.Format, hidden);
@@ -4691,7 +4703,7 @@ namespace TensorSharp.Cuda
             // they add nothing), as the direct engines run them (UD-Q2_K_XL on an A40: 3.16 -> 2.77 ms a step's experts);
             // else on the fused kernels, the host's ids read -1. The router's weights; a decode row, or a verify window's rows.
             bool ran = grouped ? TryGroupedMoe(x2, output, sel, w, tables.Sets, new[] { tables.Gate, tables.Up, tables.Down }, rows, k, hidden, ff,
-                    experts, oai: oai)
+                    experts, oai: oai, clamp: clamp)
                 : rows == 1
                 ? CudaFusedOps.TryMoEExpertFFNDecodeSwiGLU(null, x2, output, devSel, w1, gateOut, upOut, IntPtr.Zero, Ptr(tables.Gate),
                     Ptr(tables.Up), Ptr(tables.Down), gate.Format, down.Format, experts, k, hidden, ff, null, IntPtr.Zero, inputQ8, gateQ8,

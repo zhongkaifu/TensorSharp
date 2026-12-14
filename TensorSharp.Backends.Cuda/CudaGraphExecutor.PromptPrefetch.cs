@@ -61,7 +61,7 @@ namespace TensorSharp.Cuda
         private readonly Dictionary<HostedTables, int> _promptCounted = new(ReferenceEqualityComparer.Instance);
 
         private bool TryPrefetchedExperts(Tensor x, Value selected, Value weightValue, IGraphHostedExperts gate, IGraphExpertWeights up,
-            IGraphExpertWeights down, int layer, int rows, int k, CudaOaiExperts oai, out Tensor result)
+            IGraphExpertWeights down, int layer, int rows, int k, CudaOaiExperts oai, float clamp, out Tensor result)
         {
             result = null;
             var cuda = (CudaAllocator)Allocator;
@@ -94,7 +94,7 @@ namespace TensorSharp.Cuda
             using Tensor x2 = x.View(rows, hidden);
             var output = new Tensor(Allocator, DType.Float32, rows, hidden);
             Ops.Fill(output, 0f);
-            if (!TryGroupedMoe(x2, output, sel, w, t.Sets, tables, rows, k, hidden, ff, experts, oai: oai))
+            if (!TryGroupedMoe(x2, output, sel, w, t.Sets, tables, rows, k, hidden, ff, experts, oai: oai, clamp: clamp))
             {
                 output.Dispose();
                 return false;

@@ -806,6 +806,20 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [InlineData("v41")]
     public void ClampedHostExpertsMatchTheDeviceOnGgmlCuda(string fixture) => ClampedHostExperts(BackendType.GgmlCuda, fixture);
 
+    /// <summary>The direct CUDA executor: the clamped experts take its own expert paths (the decode rows' host routes ring the
+    /// doorbell and the host computes them clamped, the device's run on the MoE engine's clamped SwiGLU; the prompt streams its
+    /// experts to the grouped kernels), none its generic path, which had computed every route one expert at a time.</summary>
+    [CudaTheory]
+    [InlineData("v41")]
+    public void ClampedHostExpertsMatchTheDeviceOnCuda(string fixture) => ClampedHostExperts(BackendType.Cuda, fixture, model =>
+    {
+        var executor = (TensorSharp.Cuda.CudaGraphExecutor)model.GraphExecutorForTests;
+        output.WriteLine($"{fixture} on cuda: {executor.DoorbellCalls} doorbell calls, {executor.HostExpertFallbacks} generic-path calls, "
+            + $"{model.ExpertHostCountsForTests.HostRoutes} host routes");
+        Assert.True(executor.DoorbellCalls > 0, $"{fixture} on cuda: no doorbell call");
+        Assert.Equal(0, executor.HostExpertFallbacks);
+    });
+
     [Theory]
     [InlineData("v41", DeepSeekGoldens.V41Drafter)]
     public void DsparkOverHostExpertsIsPlainGreedyOnTheManagedBackend(string fixture, string layout)
@@ -1002,7 +1016,7 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         Assert.True(failures.Count == 0, $"v41 on {backend}: " + string.Join("; ", failures));
     }
 
-    private void ClampedHostExperts(BackendType backend, string fixture)
+    private void ClampedHostExperts(BackendType backend, string fixture, Action<StandardDecoderModel> onHostRun = null)
     {
         int[] prompt = Prompts[0];
         int[] next = DeepSeekGoldens.Tokens(4, 0x3C1A5Bu);
@@ -1019,10 +1033,14 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
                 {
                     // The tensor executors ran host-expert ops (the managed one computes their routes where its device is, host
                     // memory; MLX's expert host computes them on the host kernel); GGML's seams count the routes they computed.
-                    bool ran = backend is BackendType.Cpu or BackendType.Mlx
+                    // The direct CUDA executor runs the op on its own paths (the doorbell's host routes, the staged prompt), which
+                    // the census does not count; its expert host counts the routes it computed.
+                    bool ran = backend == BackendType.Cuda ? model.ExpertHostCountsForTests.HostRoutes > 0
+                        : backend is BackendType.Cpu or BackendType.Mlx
                         ? model.Census.Paths.HostExpertOps > 0 && (backend == BackendType.Cpu || model.ExpertHostCountsForTests.HostRoutes > 0)
                         : model.RoutingCountsForTests(model.Config.NumLayers - 1) is { } routes && routes.Any(r => r > 0);
                     Assert.True(ran, $"{fixture} on {backend}: no route ran on the host");
+                    onHostRun?.Invoke(model);
                 }
                 return rows;
             }
