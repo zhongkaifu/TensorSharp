@@ -1135,7 +1135,10 @@ namespace TensorSharp.Server
 
             try
             {
-                completion = await handle.Completion.ConfigureAwait(false);
+                // The reply's end, which the engine can reach a step before it has finished with the request: the forward of
+                // the token that ended it, which only the state a later turn adopts needs (InferenceEngine.EndStreamAhead).
+                // That turn's request is admitted after that step.
+                completion = await handle.StreamCompletion.ConfigureAwait(false);
                 kvCacheReusedTokens = completion.PrefixCacheReusedTokens;
                 if (!wasCancelled && finishReason == "max_tokens")
                 {

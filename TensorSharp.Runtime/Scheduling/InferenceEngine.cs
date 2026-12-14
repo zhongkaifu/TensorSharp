@@ -125,6 +125,8 @@ namespace TensorSharp.Runtime.Scheduling
                 if (HandleOf(seq) is { } handle)
                     PublishEarlyFirstToken(seq, handle);
             };
+            // A plain decode token that ends its request ends its stream before the step forwards it.
+            _executor.PlainDecodeTokenDrawn = EndStreamAhead;
             // So admission can say WHY a turn reused nothing.
             _scheduler.AttachReuseDiagnostics(() => _executor.LastFusedContinuationDeclineReason);
             // Shared-prefix checkpoints: end a prefill chunk exactly where the chat
@@ -1372,8 +1374,10 @@ namespace TensorSharp.Runtime.Scheduling
                             break;
                         }
 
-                        // Every token the reply keeps (a stop is not one) goes past the reasoning tracker.
-                        reasoning?.Observe(seq.OutputTokens, emittedCount - 1, token, committedAt, stepSampler);
+                        // Every token the reply keeps (a stop is not one) goes past the reasoning tracker (a stream that
+                        // ended ahead took it there: EndStreamAhead).
+                        if (!seq.StreamEndedAhead)
+                            reasoning?.Observe(seq.OutputTokens, emittedCount - 1, token, committedAt, stepSampler);
 
                         if (t == 0 && baseCount == 0 && seq.EarlyFirstTokenPublished)
                         {
@@ -1383,7 +1387,7 @@ namespace TensorSharp.Runtime.Scheduling
                                 throw new InvalidOperationException(
                                     $"Request {seq.RequestId} emitted first token {token} after streaming {seq.EarlyFirstToken}.");
                         }
-                        else
+                        else if (!seq.StreamEndedAhead)   // streamed when it was drawn (EndStreamAhead)
                             handle?.PublishToken(token);
 
                         // Stop on max-new-tokens, or where the context window ends. Every
@@ -1483,6 +1487,52 @@ namespace TensorSharp.Runtime.Scheduling
                 }
             }
         }
+
+        /// <summary>
+        /// A plain decode token that ends its request (an end of sequence, the last its budget allows, or the context
+        /// window's last), drawn by a unified step that has yet to forward it: the request's reply ends now, the token
+        /// streamed (an end of sequence is not) and <see cref="InferenceRequestHandle.StreamCompletion"/> set, instead of
+        /// after that forward. A step's forward takes as long as the step before it, so the last token and the end of the
+        /// reply reach the client a step sooner (Qwen3.5-4B on an A40, 8K prompt, max_tokens 8: 8 decode steps for 7
+        /// tokens, the last token waiting ~9 ms for the 8th). The forward still runs: a later turn adopts the state it
+        /// leaves (a slot taken over, a prompt end kept), which one token short it would not (54d5c9a5, reverted). The
+        /// step's results then finish the request as before (<see cref="InferenceRequestHandle.Completion"/>, the handle
+        /// retired), so the engine's users that wait for Completion see what they always saw. The stop and length checks
+        /// are ApplyResults' own for that token, in its order.
+        /// </summary>
+        private void EndStreamAhead(SequenceState seq, int token)
+        {
+            if (!EndStreamAheadForTests || seq.StreamEndedAhead || seq.StepDriver != null || HandleOf(seq) is not { } handle)
+                return;
+            int emitted = seq.OutputTokens.Count;
+            SequenceStatus status;
+            string reason;
+            if (BatchExecutor.EndsSequence(_model.Tokenizer, seq, token))
+            {
+                status = SequenceStatus.FinishedStopped;
+                reason = "eos";
+            }
+            else if (emitted >= seq.MaxNewTokens || (_contextLimit > 0 && (long)seq.PromptTokens.Count + emitted >= _contextLimit))
+            {
+                // Streamed when the prompt finished (PublishEarlyFirstToken): ApplyResults checks it is the same token.
+                if (emitted == 1 && seq.EarlyFirstTokenPublished && token != seq.EarlyFirstToken)
+                    return;
+                status = SequenceStatus.FinishedLengthCapped;
+                reason = "max_tokens";
+                var reasoning = seq.Reasoning;
+                reasoning?.Observe(seq.OutputTokens, emitted - 1, token, DateTime.UtcNow, seq.GetOrCreateSampler());
+                if (!(emitted == 1 && seq.EarlyFirstTokenPublished))
+                    handle.PublishToken(token);
+            }
+            else
+                return;
+            seq.StreamEndedAhead = true;
+            handle.EndStream(status, reason);
+        }
+
+        /// <summary>Tests: false streams every request's end with the results of the step that forwards its last token, as
+        /// before <see cref="EndStreamAhead"/>, to compare the two.</summary>
+        internal bool EndStreamAheadForTests { get; set; } = true;
 
         /// <summary>Stream a request's first token the moment its prompt is prefilled. The
         /// step that forwards it -- with speculation a whole draft and verify, ~15 ms on a 27B

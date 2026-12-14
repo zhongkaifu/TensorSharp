@@ -34,6 +34,8 @@ namespace TensorSharp.Runtime.Scheduling
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
         private readonly TaskCompletionSource<InferenceCompletion> _completionTcs =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<InferenceCompletion> _streamTcs =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly CancellationToken _cancellation;
         // Orders the cancellation registration against the terminal result: the engine registers
         // after publishing the handle, and the worker may finish the handle before that returns.
@@ -52,6 +54,16 @@ namespace TensorSharp.Runtime.Scheduling
         public SequenceState Sequence { get; }
         public ChannelReader<int> Tokens => _tokens.Reader;
         public Task<InferenceCompletion> Completion => _completionTcs.Task;
+
+        /// <summary>
+        /// The request's reply has ended: every token is in <see cref="Tokens"/> (which is complete) and the result is
+        /// final. Never later than <see cref="Completion"/>, and with its values; earlier where the engine ends a request's
+        /// stream when it draws the token that ends it, a step before the step that forwards that token
+        /// (InferenceEngine.EndStreamAhead), whose forward the request's retained state still needs. A consumer that only
+        /// delivers the reply can finish here; <see cref="Completion"/> is when the engine has finished with the request
+        /// (its state released or retained, its ID free to submit again, its forward times all counted).
+        /// </summary>
+        public Task<InferenceCompletion> StreamCompletion => _streamTcs.Task;
         public DateTime SubmittedAt => Sequence.SubmittedAt;
 
         internal InferenceRequestHandle(SequenceState seq, CancellationToken ct = default)
@@ -72,6 +84,9 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>How many times the engine finished this handle (tests): every finished
         /// handle is finished exactly once, so anything but 1 is a lifecycle bug.</summary>
         internal int TerminalCalls => Volatile.Read(ref _terminalCalls);
+
+        /// <summary>Tokens the engine has streamed to <see cref="Tokens"/> (tests).</summary>
+        internal int PublishedTokens => Volatile.Read(ref _publishedTokens);
 
         /// <summary>
         /// Abort this submission when its token is cancelled. Called by the engine after the
@@ -135,26 +150,25 @@ namespace TensorSharp.Runtime.Scheduling
                 _decodeElapsedTicks += result.ForwardElapsedTicks;
         }
 
+        /// <summary>The reply has ended with <paramref name="status"/> and <paramref name="reason"/>, the ones the step that
+        /// forwards its ending token will finish the request with (InferenceEngine.EndStreamAhead): <see cref="Tokens"/> is
+        /// completed and <see cref="StreamCompletion"/> set now; <see cref="Completion"/> follows once the engine has finished
+        /// with the request. Engine thread.</summary>
+        internal void EndStream(SequenceStatus status, string? reason)
+        {
+            if (_streamTcs.Task.IsCompleted)
+                return;
+            _tokens.Writer.TryComplete();
+            _streamTcs.TrySetResult(Build(status, reason));
+        }
+
         internal void CompleteFinished()
         {
             if (!BeginTerminal())
                 return;
             _tokens.Writer.TryComplete();
-            var completion = new InferenceCompletion
-            {
-                Status = Sequence.Status,
-                FinishReason = Sequence.FinishReason,
-                OutputTokenCount = Sequence.OutputTokens.Count,
-                PromptTokenCount = Sequence.PromptTokens.Count,
-                PrefixCacheReusedTokens = Sequence.PrefixCacheReusedTokens,
-                FirstTokenAt = Sequence.FirstTokenAt,
-                SubmittedAt = Sequence.SubmittedAt,
-                FinishedAt = DateTime.UtcNow,
-                FirstTokenStreamedAt = _firstTokenStreamedAt,
-                LastTokenStreamedAt = _lastTokenStreamedAt,
-                PrefillElapsedTicks = _prefillElapsedTicks + Sequence.ReplayPrefillElapsedTicks,
-                DecodeElapsedTicks = _decodeElapsedTicks + Sequence.ReplayDecodeElapsedTicks,
-            };
+            InferenceCompletion completion = Build(Sequence.Status, Sequence.FinishReason);
+            _streamTcs.TrySetResult(completion);
             _completionTcs.TrySetResult(completion);
         }
 
@@ -163,31 +177,45 @@ namespace TensorSharp.Runtime.Scheduling
             if (!BeginTerminal())
                 return;
             _tokens.Writer.TryComplete(ex);
+            // A reply that had ended (EndStream) keeps its result: the step that failed after it was the forward only the
+            // retained state needed.
+            _streamTcs.TrySetException(ex);
             _completionTcs.TrySetException(ex);
+            // A consumer reads one of the two (a reply's reader StreamCompletion, the engine's users Completion): the
+            // other's failure is not left unobserved.
+            Observe(_streamTcs.Task);
+            Observe(_completionTcs.Task);
         }
+
+        private static void Observe(Task task)
+            => task.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
         internal void CompleteAborted()
         {
             if (!BeginTerminal())
                 return;
             _tokens.Writer.TryComplete();
-            var completion = new InferenceCompletion
-            {
-                Status = SequenceStatus.FinishedAborted,
-                FinishReason = "aborted",
-                OutputTokenCount = Sequence.OutputTokens.Count,
-                PromptTokenCount = Sequence.PromptTokens.Count,
-                PrefixCacheReusedTokens = Sequence.PrefixCacheReusedTokens,
-                FirstTokenAt = Sequence.FirstTokenAt,
-                SubmittedAt = Sequence.SubmittedAt,
-                FinishedAt = DateTime.UtcNow,
-                FirstTokenStreamedAt = _firstTokenStreamedAt,
-                LastTokenStreamedAt = _lastTokenStreamedAt,
-                PrefillElapsedTicks = _prefillElapsedTicks + Sequence.ReplayPrefillElapsedTicks,
-                DecodeElapsedTicks = _decodeElapsedTicks + Sequence.ReplayDecodeElapsedTicks,
-            };
+            InferenceCompletion completion = Build(SequenceStatus.FinishedAborted, "aborted");
+            _streamTcs.TrySetResult(completion);
             _completionTcs.TrySetResult(completion);
         }
+
+        private InferenceCompletion Build(SequenceStatus status, string? reason) => new()
+        {
+            Status = status,
+            FinishReason = reason,
+            OutputTokenCount = Sequence.OutputTokens.Count,
+            PromptTokenCount = Sequence.PromptTokens.Count,
+            PrefixCacheReusedTokens = Sequence.PrefixCacheReusedTokens,
+            FirstTokenAt = Sequence.FirstTokenAt,
+            SubmittedAt = Sequence.SubmittedAt,
+            FinishedAt = DateTime.UtcNow,
+            FirstTokenStreamedAt = _firstTokenStreamedAt,
+            LastTokenStreamedAt = _lastTokenStreamedAt,
+            PrefillElapsedTicks = _prefillElapsedTicks + Sequence.ReplayPrefillElapsedTicks,
+            DecodeElapsedTicks = _decodeElapsedTicks + Sequence.ReplayDecodeElapsedTicks,
+        };
     }
 
     public sealed class InferenceCompletion

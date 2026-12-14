@@ -329,6 +329,11 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary><see cref="EarlyFirstToken"/> was already published to the consumer.</summary>
         internal bool EarlyFirstTokenPublished;
 
+        /// <summary>The request's reply ended when its ending token was drawn, before the step that forwards that token
+        /// (InferenceEngine.EndStreamAhead): the token is streamed and the handle's StreamCompletion set; the step's results
+        /// finish the request as before (the retained state then holds the token), streaming nothing more.</summary>
+        internal bool StreamEndedAhead;
+
         /// <summary>Reason the sequence finished, set when <see cref="Status"/>
         /// becomes one of the Finished* values.</summary>
         public string? FinishReason { get; internal set; }
