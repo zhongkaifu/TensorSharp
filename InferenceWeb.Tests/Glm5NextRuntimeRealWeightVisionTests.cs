@@ -64,9 +64,9 @@ public sealed class Glm5NextRuntimeRealWeightVisionTests(ITestOutputHelper outpu
     }
 
     /// <summary>
-    /// The tower's rows on the published mmproj against the legacy encoder's on the same images, per lane: ggml_cuda against the
-    /// legacy's ggml_cuda encoder (its one-graph blocks); direct CUDA (where a CUDA device is visible) against the legacy's direct-CUDA
-    /// lane, which encoded on the managed CPU path. The gate is the spread rule (summed 1 - cos within 1.25x the legacy lanes' own
+    /// The tower's rows on the published mmproj against the legacy encoder's on the same images, per lane, both held to the exact
+    /// reference, the legacy's managed F32 encoder (the legacy's direct-CUDA lane encoded there; its ggml_cuda encoder rounds far from
+    /// it on real images). The gate is the spread rule (summed 1 - cos within 1.25x the legacy lanes' own
     /// distance, ggml_cuda against managed CPU, on the same image), or every row's cosine at least 0.99999. Encode times are
     /// printed (the speed gate is Glm5NextVisionSpeedTests').
     /// </summary>
@@ -134,7 +134,14 @@ public sealed class Glm5NextRuntimeRealWeightVisionTests(ITestOutputHelper outpu
                     output.WriteLine(line);
                     if (!pass) failures.Add(line);
                 }
-                Check("ggml_cuda vs legacy ggml_cuda", lc, towerRows[i].Rows, towerRows[i].Ms, lcMs);
+                // Held to the exact reference (the legacy's managed F32 encoder), the unit the legacy's ggml_cuda encoder's own distance
+                // from it: on real images that encoder is 4.9e-2..3.7e-1 summed 1 - cos from the exact rows (A40, S3), so holding the
+                // tower to it penalized the tower for being closer to exact (D27). Its distance from the legacy's ggml_cuda rows is
+                // printed.
+                Check("ggml_cuda vs exact (legacy managed F32)", lp, towerRows[i].Rows, towerRows[i].Ms, lcMs);
+                var toLegacyGgml = Glm5NextVisionGoldens.TowerDistance(new[] { lc }, new[] { towerRows[i].Rows }, width);
+                output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"   ggml_cuda vs the legacy's ggml_cuda rows: summed 1-cos {toLegacyGgml.Summed:E3}, min cos {toLegacyGgml.MinCos:F9}"));
                 if (i < directRows.Count) Check("cuda vs legacy (managed CPU)", lp, directRows[i].Rows, directRows[i].Ms, lpMs);
             }
         }

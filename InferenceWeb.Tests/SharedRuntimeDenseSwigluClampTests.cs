@@ -107,6 +107,14 @@ public sealed class SharedRuntimeDenseSwigluClampTests(ITestOutputHelper output)
         _ => 1e-3,
     };
 
+    /// <summary>How far an unreached clamp may move the logits: the clamped graph takes the ops path while the plain one may run a
+    /// fused SwiGLU region, the same arithmetic on the CPU lanes, ggml-metal and MLX (measured 0 there, held to 1e-5), not on the
+    /// CUDA lanes, where a fused region and the ops path round apart (the A40, stage S3 of docs/design/glm53flash-unified.md:
+    /// ggml_cuda 1.55e-4 and the CUDA executor 2.25e-5 at one step of five, 0 at the others): a tenth of the lane's executor
+    /// bound there.</summary>
+    private static double UnreachedBound(BackendType backend)
+        => backend is BackendType.GgmlCuda or BackendType.GgmlVulkan or BackendType.Cuda ? Tolerance(backend) / 10 : 1e-5;
+
     private void Check(BackendType backend)
     {
         string path = Fixture();
@@ -119,7 +127,7 @@ public sealed class SharedRuntimeDenseSwigluClampTests(ITestOutputHelper output)
             double moved = RelL2(clamped[i], plain[i]);
             double across = RelL2(clamped[i], managed[i]);
             output.WriteLine($"{backend} row {i}: unreached clamp vs plain {same:E2}, binding clamp vs plain {moved:E2}, vs managed {across:E2}");
-            Assert.True(same <= 1e-5, $"{backend} row {i}: an unreached clamp moved the logits {same:E2}");
+            Assert.True(same <= UnreachedBound(backend), $"{backend} row {i}: an unreached clamp moved the logits {same:E2}");
             Assert.True(moved >= 1e-2, $"{backend} row {i}: a binding clamp moved the logits only {moved:E2}");
             Assert.True(across <= Tolerance(backend), $"{backend} row {i}: the clamped model is {across:E2} from the managed executor's");
         }
