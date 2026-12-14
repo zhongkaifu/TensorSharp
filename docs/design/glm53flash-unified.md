@@ -1198,6 +1198,11 @@ mmproj (the VM has F16); the vision driver's server part (`image-answers.py`; th
 **the Mac cpu and metal suites at this head** (the shared 4b291631 and 4f3dbbae, the family's 9cdadf7a and D27's policy change ran on
 the VM's pins only): run them before the merge.
 
+**Mac suites at the merged head (coordinator, 2026-12-14; c754ff3d = this branch + D33-D37, M5 Pro, ggml bb877c0c unchanged):** targeted
+(GLM, vision, speculation, transcript, graph-executor classes) cpu 582 passed / 0 failed / 90 skipped, metal 559 / 0 / 104; full
+`InferenceWeb.Tests` cpu **15,604 passed / 0 failed** / 1,480 skipped, metal **15,558 passed / 0 failed** / 1,519 skipped. D34 and D36
+hold on the Mac lanes. Raw logs: the ignored `artifacts/glm53/merge-s3/`.
+
 ## 8. Decisions
 
 Recommendations for the coordinator (D1-D37 decided as each row says; D33-D37 from the VM runs of S3):
