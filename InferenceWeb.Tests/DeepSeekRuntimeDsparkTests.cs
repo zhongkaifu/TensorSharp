@@ -820,6 +820,47 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         Assert.Equal(0, executor.HostExpertFallbacks);
     });
 
+    /// <summary>
+    /// The direct CUDA executor stages a prompt's host experts from where they lie when no packed copy holds them (their file
+    /// ranges, which a container may refuse to page-lock): a pageable source goes through the conveyor (read from the model's
+    /// files into page-locked halves, then DMA; CudaExpertConveyor), a locked one as it is. Either way the same bytes reach the
+    /// same kernels, so the rows equal those of each expert copied from its mapping one at a time.
+    /// </summary>
+    [CudaFact]
+    public void PromptExpertsThroughTheConveyorAnswerAsCopiedOnCuda()
+    {
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x5E1D7u);
+        int[] next = DeepSeekGoldens.Tokens(2, 0x2C7A1u);
+        DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = BindingClamp;
+        IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+        try
+        {
+            List<float[]> Rows(bool conveyor, out (long Conveyed, long Direct, long MappedFallback) counts)
+            {
+                using StandardDecoderModel model = Create("v41", null, BackendType.Cuda, _dir);
+                model.DropHostExpertCopiesForTests();
+                var executor = (TensorSharp.Cuda.CudaGraphExecutor)model.GraphExecutorForTests;
+                executor.ExpertConveyor = conveyor;
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int t in next) rows.Add((float[])model.Forward(new[] { t }).Clone());
+                counts = executor.ConveyorCountsForTests;
+                return rows;
+            }
+            List<float[]> copied = Rows(conveyor: false, out _), conveyed = Rows(conveyor: true, out var counts);
+            output.WriteLine($"v41 on cuda: the conveyor moved {counts.Conveyed} bytes through its halves ({counts.MappedFallback} of them copied "
+                + $"from the mapping where the model's files could not be read), {counts.Direct} bytes from locked ranges as they are");
+            Assert.True(counts.Conveyed + counts.Direct > 0, "v41 on cuda: the prompt staged no host expert");
+            for (int i = 0; i < copied.Count; i++)
+                Assert.True(copied[i].AsSpan().SequenceEqual(conveyed[i]), $"v41 on cuda: row {i} differs between the conveyor and the copies "
+                    + $"(relL2 {RelL2(conveyed[i], copied[i]):E3})");
+        }
+        finally
+        {
+            scope.Dispose();
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+        }
+    }
+
     [Theory]
     [InlineData("v41", DeepSeekGoldens.V41Drafter)]
     public void DsparkOverHostExpertsIsPlainGreedyOnTheManagedBackend(string fixture, string layout)

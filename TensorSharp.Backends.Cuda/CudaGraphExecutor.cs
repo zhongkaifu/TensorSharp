@@ -4190,6 +4190,7 @@ namespace TensorSharp.Cuda
                 IGraphExpertWeights set = sets[m];
                 return set.Data != IntPtr.Zero ? set.Data + (nint)(set.Bytes / set.Ne2 * e) : sets[m].Expert(e).Data;
             }
+            bool Packed(int m, int e) => copies?.Bytes(m, e) is { } packedAt && packedAt != IntPtr.Zero;
             foreach (int e in staged)
                 for (int m = 0; m < 3; m++)
                     if (Source(m, e) == IntPtr.Zero) return false;
@@ -4226,7 +4227,7 @@ namespace TensorSharp.Cuda
             // tensor-core grouped GEMMs for a long chunk, per-slot kernels for a short one) over tables of the step's expert
             // copies, else the batched per-row kernels; a handful of launches an expert only where neither takes them.
             if ((long)staged.Count * perExpert <= _stagingBytes
-                && TryStagedTables(selected, weightValue, sets, resident, staged, memberBytes, perExpert, Source, experts, layer))
+                && TryStagedTables(selected, weightValue, sets, resident, staged, memberBytes, perExpert, Source, Packed, gate.Host, experts, layer))
             {
                 if (TryGroupedMoe(x2, output, selected.Tensor, weightValue.Tensor, sets, _stepTables, rows, k, hidden, ff, experts, oai: oai,
                         clamp: clamp)
@@ -4254,21 +4255,7 @@ namespace TensorSharp.Cuda
                 for (int b = 0; b < staged.Count; b += perBatch)
                 {
                     int batch = Math.Min(perBatch, staged.Count - b);
-                    for (int j = 0; j < batch; j++)
-                    {
-                        int e = staged[b + j];
-                        long offset = (long)j * perExpert;
-                        for (int m = 0; m < 3; m++)
-                        {
-                            int rc = CudaHostPins.CopyToDevice(_stagingArena + (nint)offset, Source(m, e), memberBytes[m], cuda.Stream.Handle);
-                            if (rc != 0)
-                                throw new InvalidOperationException($"layer {layer}: staging expert {e} matrix {m} failed (CUDA error {rc}): " +
-                                    $"{memberBytes[m]} bytes from 0x{Source(m, e).ToInt64():x} (stack 0x{sets[m].Data.ToInt64():x}, {sets[m].Bytes} " +
-                                    $"bytes) to arena offset {offset} of {_stagingBytes}; {CudaHostPins.PinnedBytes} bytes page-locked");
-                            resident[3 * e + m] = _stagingArena + (nint)offset;
-                            offset += memberBytes[m];
-                        }
-                    }
+                    StageExperts(staged, b, batch, perExpert, memberBytes, Source, Packed, gate.Host, resident, cuda.Stream.Handle, layer);
                     for (int j = 0; j < batch; j++)
                     {
                         int e = staged[b + j];
@@ -4296,7 +4283,8 @@ namespace TensorSharp.Cuda
         /// (<see cref="_stepTables"/>). False, with nothing launched, where the routes are not on the device.
         /// </summary>
         private bool TryStagedTables(Value selected, Value weightValue, IGraphExpertWeights[] sets, IntPtr[] resident, List<int> staged,
-            long[] memberBytes, long perExpert, Func<int, int, IntPtr> source, int experts, int layer)
+            long[] memberBytes, long perExpert, Func<int, int, IntPtr> source, Func<int, int, bool> packed, IGraphExpertHost host, int experts,
+            int layer)
         {
             var cuda = (CudaAllocator)Allocator;
             Tensor sel = selected.Tensor, w = weightValue.Tensor;
@@ -4304,19 +4292,7 @@ namespace TensorSharp.Cuda
                 || !sel.IsContiguous() || !w.IsContiguous())
                 return false;
             cuda.Context.MakeCurrent();
-            for (int j = 0; j < staged.Count; j++)
-            {
-                int e = staged[j];
-                long offset = (long)j * perExpert;
-                for (int m = 0; m < 3; m++)
-                {
-                    int rc = CudaHostPins.CopyToDevice(_stagingArena + (nint)offset, source(m, e), memberBytes[m], cuda.Stream.Handle);
-                    if (rc != 0)
-                        throw new InvalidOperationException($"layer {layer}: staging expert {e} matrix {m} failed (CUDA error {rc})");
-                    resident[3 * e + m] = _stagingArena + (nint)offset;
-                    offset += memberBytes[m];
-                }
-            }
+            StageExperts(staged, 0, staged.Count, perExpert, memberBytes, source, packed, host, resident, cuda.Stream.Handle, layer);
             _stepTables ??= new[] { new Tensor(Allocator, DType.Int32, 2L * experts), new Tensor(Allocator, DType.Int32, 2L * experts),
                 new Tensor(Allocator, DType.Int32, 2L * experts) };
             for (int m = 0; m < 3; m++)
@@ -4338,6 +4314,69 @@ namespace TensorSharp.Cuda
             }
             return true;
         }
+
+        /// <summary>
+        /// Experts <paramref name="staged"/>[<paramref name="from"/> ..+ <paramref name="count"/>] copied into the staging arena's
+        /// slots 0.. on <paramref name="stream"/>, each slot <paramref name="perExpert"/> bytes with the three matrices in a row, and
+        /// their places written to <paramref name="resident"/>. A pageable source (a mapping the host could not page-lock, no
+        /// packed copy) goes through the conveyor (<see cref="CudaExpertConveyor"/>: read from the model's files in parallel into
+        /// page-locked halves, then DMA) where <see cref="ExpertConveyor"/> is on; page-locked ones go as they are.
+        /// </summary>
+        private void StageExperts(List<int> staged, int from, int count, long perExpert, long[] memberBytes, Func<int, int, IntPtr> source,
+            Func<int, int, bool> packed, IGraphExpertHost host, IntPtr[] resident, IntPtr stream, int layer)
+        {
+            var copies = new List<(IntPtr Destination, IntPtr Source, long Bytes, bool Pinned)>(3 * count);
+            for (int j = 0; j < count; j++)
+            {
+                int e = staged[from + j];
+                long offset = (long)j * perExpert;
+                for (int m = 0; m < 3; m++)
+                {
+                    IntPtr dst = _stagingArena + (nint)offset;
+                    copies.Add((dst, source(m, e), memberBytes[m], packed(m, e)));
+                    resident[3 * e + m] = dst;
+                    offset += memberBytes[m];
+                }
+            }
+            CopyExperts(copies, host, stream, layer);
+        }
+
+        /// <summary>Host experts' matrices copied to the device on <paramref name="stream"/>: through the conveyor where
+        /// <see cref="ExpertConveyor"/> is on, else each as it is (<see cref="CudaHostPins.CopyToDevice"/>).</summary>
+        private void CopyExperts(List<(IntPtr Destination, IntPtr Source, long Bytes, bool Pinned)> copies, IGraphExpertHost host, IntPtr stream,
+            int layer)
+        {
+            if (ExpertConveyor)
+            {
+                try
+                {
+                    (_conveyor ??= new CudaExpertConveyor((CudaAllocator)Allocator)).Stage(copies, host, stream);
+                    return;
+                }
+                catch (InvalidOperationException ex)
+                {
+                    throw new InvalidOperationException($"layer {layer}: staging host experts failed: {ex.Message}", ex);
+                }
+            }
+            foreach (var (dst, src, bytes, _) in copies)
+            {
+                int rc = CudaHostPins.CopyToDevice(dst, src, bytes, stream);
+                if (rc != 0)
+                    throw new InvalidOperationException($"layer {layer}: staging {bytes} bytes from 0x{src.ToInt64():x} failed (CUDA error {rc}); "
+                        + $"{CudaHostPins.PinnedBytes} bytes page-locked");
+            }
+        }
+
+        /// <summary>Whether host experts whose bytes are pageable are staged through <see cref="CudaExpertConveyor"/>
+        /// (TS_CUDA_EXPERT_CONVEYOR=0: each copied from its mapping as it is). Read per executor.</summary>
+        internal bool ExpertConveyor { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_EXPERT_CONVEYOR") != "0";
+
+        private CudaExpertConveyor _conveyor;
+
+        /// <summary>Bytes the conveyor moved through its halves, from locked sources as they are, and through the mapping where the
+        /// expert host could not read its files (tests).</summary>
+        internal (long Conveyed, long Direct, long MappedFallback) ConveyorCountsForTests
+            => _conveyor == null ? default : (_conveyor.ConveyedBytes, _conveyor.DirectBytes, _conveyor.MappedFallbackBytes);
 
         /// <summary>The chunk's routes through the batched per-row MoE kernels over this step's tables (one launch a
         /// projection).</summary>

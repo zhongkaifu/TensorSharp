@@ -184,18 +184,19 @@ namespace TensorSharp.Cuda
             cuda.Context.MakeCurrent();
             CudaDriverApi.cuStreamWaitEvent(_copyStream, _halfFree[h], 0).ThrowOnError();
             IntPtr half = _prefetchArena + (nint)(h * _halfBytes);
+            var copies = new List<(IntPtr Destination, IntPtr Source, long Bytes, bool Pinned)>(3 * t.HostList.Length);
             for (int j = 0; j < t.HostList.Length; j++)
             {
                 int e = t.HostList[j];
                 long offset = j * t.PerExpert;
                 for (int m = 0; m < 3; m++)
                 {
-                    int rc = CudaHostPins.CopyToDevice(half + (nint)offset, HostBytes(t, m, e), t.MemberBytes[m], _copyStream);
-                    if (rc != 0)
-                        throw new InvalidOperationException($"layer {t.Layer}: staging host expert {e} matrix {m} ahead failed (CUDA error {rc})");
+                    IntPtr packed = t.Copies?.Bytes(m, e) ?? IntPtr.Zero;
+                    copies.Add((half + (nint)offset, HostBytes(t, m, e), t.MemberBytes[m], packed != IntPtr.Zero));
                     offset += t.MemberBytes[m];
                 }
             }
+            CopyExperts(copies, t.Host, _copyStream, t.Layer);
             CudaDriverApi.cuEventRecord(_halfReady[h], _copyStream).ThrowOnError();
             _halfLayer[h] = t.Layer;
             _halfRun[h] = _runOrdinal;
@@ -384,6 +385,8 @@ namespace TensorSharp.Cuda
             _promptCounted.Clear();
             _tradedPins?.Dispose();
             _tradedPins = null;
+            _conveyor?.Dispose();
+            _conveyor = null;
         }
     }
 }
