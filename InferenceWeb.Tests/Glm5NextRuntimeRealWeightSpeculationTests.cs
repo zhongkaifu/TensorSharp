@@ -157,12 +157,16 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
         }
         // Lossless: each speculative stream is plain decoding's, or parts at a near-tie of plain decoding's logits there.
         if (!gate) return;
+        var hard = new List<string>();
         foreach (string arm in arms.Where(a => a != "plain"))
             for (int p = 0; p < prompts.Length; p++)
-                AssertSameOrNearTie(model, prompts[p], streams[("plain", p)], streams[(arm, p)], $"{arm} prompt {p}");
+                AssertSameOrNearTie(model, prompts[p], streams[("plain", p)], streams[(arm, p)], $"{arm} prompt {p}", hard);
+        Assert.True(hard.Count == 0, $"{hard.Count} partings past the near-tie bound: {string.Join("; ", hard)}");
     }
 
-    private void AssertSameOrNearTie(ModelBase model, int[] prompt, int[] plain, int[] drafted, string label)
+    /// <param name="hard">Where given, a parting past the bound is added to it (the caller asserts once every arm has been
+    /// measured) instead of failing at once.</param>
+    private void AssertSameOrNearTie(ModelBase model, int[] prompt, int[] plain, int[] drafted, string label, List<string> hard = null)
     {
         int at = Enumerable.Range(0, Math.Min(plain.Length, drafted.Length)).FirstOrDefault(i => plain[i] != drafted[i], -1);
         if (at < 0)
@@ -175,7 +179,13 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
         float[] logits = model.ForwardRefill(prompt.Concat(plain.Take(at)).ToArray());
         double gap = LogSoftmax(logits, plain[at]) - LogSoftmax(logits, drafted[at]);
         output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{label}: parts at token {at}: plain {plain[at]}, speculative {drafted[at]}, {gap:F4} nat apart"));
-        Assert.True(gap <= NearTieNats, $"{label}: parts at token {at} by {gap:F4} nat (near-tie bound {NearTieNats})");
+        string message = string.Create(CultureInfo.InvariantCulture, $"{label}: parts at token {at} by {gap:F4} nat (near-tie bound {NearTieNats})");
+        if (hard != null)
+        {
+            if (!(gap <= NearTieNats)) hard.Add(message);
+            return;
+        }
+        Assert.True(gap <= NearTieNats, message);
     }
 
     private static double LogSoftmax(float[] logits, int token)
@@ -194,6 +204,7 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
         int[][] prompts = Users.Select(u => Prompt(model, u)).ToArray();
         string[] arms = model.DraftHeadKind == DraftHeadKind.PerToken
             ? new[] { "plain", SpeculatorRegistry.NGram, SpeculatorRegistry.DraftHead } : new[] { "plain", SpeculatorRegistry.NGram };
+        var hard = new List<string>();
         foreach (int concurrent in new[] { 1, 4 })
         {
             var plainStreams = new int[prompts.Length][];
@@ -243,8 +254,9 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
                 if (arm == "plain") Array.Copy(streams, plainStreams, streams.Length);
                 else
                     for (int r = 0; r < prompts.Length; r++)
-                        AssertSameOrNearTie(model, prompts[r], plainStreams[r], streams[r], $"C={concurrent} {arm} request {r}");
+                        AssertSameOrNearTie(model, prompts[r], plainStreams[r], streams[r], $"C={concurrent} {arm} request {r}", hard);
             }
         }
+        Assert.True(hard.Count == 0, $"{hard.Count} partings past the near-tie bound: {string.Join("; ", hard)}");
     }
 }
