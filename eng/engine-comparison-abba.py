@@ -13,6 +13,8 @@ printed side by side, the passes of each arm (the folder name after its 'pN-' pr
   agg       aggregate decode tok/s (concurrency > 1)
   wall      the cell's total wall time (ms)
 
+Then each single-request cell's output text across passes (greedy runs: the TensorSharp passes should agree).
+
 Usage: engine-comparison-abba.py RUN_DIR [--metrics ttft,stream,server,same,agg] [--json OUT]
 """
 import argparse, glob, json, os, re, statistics, sys
@@ -88,6 +90,27 @@ def main():
             mean = "  ".join(f"{arm}={means[arm]:.1f}" for arm in arms if arm in means)
             print(f"  {m:7s} {row}   | mean {mean}")
             out.setdefault(f"{model}|{scenario}|c{conc}|{'mtp' if mtp else 'plain'}", {})[m] = {"passes": vals, "means": means}
+    # Greedy outputs: each single-request cell's text in every pass, grouped by identical text.
+    print("\noutputs (C=1 cells; passes with the same text share a letter)")
+    same = differ = 0
+    for key in sorted(cells, key=lambda k: (k[0] or "", k[3], order.index(k[1]) if k[1] in order else 99)):
+        model, scenario, conc, mtp = key
+        if conc != 1:
+            continue
+        by = cells[key]
+        texts = {p: by[p].get("output_text") or "" for p in passes if p in by and by[p].get("status") == "ok"}
+        letters, groups = {}, []
+        for p, t in texts.items():
+            if t not in groups:
+                groups.append(t)
+            letters[p] = "ABCDEFGHIJ"[groups.index(t)]
+        ts_passes = [p for p in texts if not p.startswith("mag")]
+        agree = len({texts[p] for p in ts_passes}) <= 1
+        same += agree
+        differ += not agree
+        print(f"  {model} {scenario}{' mtp' if mtp else ''}: " + " ".join(f"{p}={letters[p]}" for p in texts)
+              + ("" if agree else "   <- TensorSharp passes differ"))
+    print(f"  TensorSharp passes identical in {same} of {same + differ} cells")
     if a.json:
         with open(a.json, "w") as fh:
             json.dump(out, fh, indent=1)
