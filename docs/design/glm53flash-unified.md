@@ -1259,9 +1259,10 @@ out during the session, 1.2-3.45 GB held for reuse), the GC heap committed up to
 mapping by a reader on rank 3. Section 6.3's tables at 512 / 16K / 32K / C = 4 with and without `--spec` and the C = 4 x 16K wave
 (admitted, the server alive after it) are in the raw record; tp4 serving RSS blocks S10 for tp4 serving until D57's items land.
 
-**Suites.** Mac cpu full suite (18fcf894 + tests c3f15a59): 15,588 passed, 1 failed (the Maui export manifest, fixed a1159736),
-1,543 skipped; the metal pin, the VM cuda and vulkan full suites at the final head and the final re-runs: see the raw record
-(open at this writing). VM cuda failures so far are main's known HostPinLifetimeTests x2.
+**Suites.** Mac full suites at 18fcf894 (tests c3f15a59): cpu 15,641 passed, 1 failed, 1,504 skipped; metal 15,588 passed, 1
+failed, 1,543 skipped, no chunk aborted; the one failure on both is TensorAgentMauiProjectTests' export manifest, which lacked the
+loader's two new exports (fixed a1159736; its class re-run in s8-mac7). The VM cuda and vulkan full suites at the final head and
+the final re-runs: see the raw record (open at this writing); VM cuda failures so far are main's known HostPinLifetimeTests x2.
 
 **Not run:** multi-node TP and layer split (one box); `--tp 2 --n-cpu-moe 24` (time); real-weight loads of other families on glm-b
 (no weights there; the loader's existing export is unchanged); direct-CUDA (`--backend cuda`) host experts (the legacy refuses them).
