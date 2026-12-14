@@ -1198,6 +1198,320 @@ mmproj (the VM has F16); the vision driver's server part (`image-answers.py`; th
 **the Mac cpu and metal suites at this head** (the shared 4b291631 and 4f3dbbae, the family's 9cdadf7a and D27's policy change ran on
 the VM's pins only): run them before the merge.
 
+### 7.7 S6 status: CUDA and performance
+
+Branch `wip/glm53-s6` (from c754ff3d; local only), 2026-12-14. S6 began on the campaign's 4x A40 (S0-VM's box). **GPU 1 of that box
+faulted at 04:25 UTC** (the S8/S9 agent's CUDA peer-copy probe; a real peer DMA between the pairs faults the device: never enable
+peer access on these boxes). S6's first measured job died at load; it and everything queued behind it were discarded, and no number
+from the broken window is kept. Before the coordinator's instruction arrived S6 tried `nvidia-smi -r -i 1` once ("Not Supported" in
+the container; nothing changed); the coordinator's own attempt at 05:44 UTC failed too (the reset domain spans six GPUs the container
+cannot see). The user shut that box down (results not yet copied to the Mac went with it, S6's cuda-pin suite on GPUs 0, 2 and 3
+among them) and gave a second 4x A40, **glm-b** (49,140 MiB a GPU, ECC off; driver 595.112.07, CUDA 13.2, the same topology, cgroup
+and CPU quota; the same UD-Q3_K_XL shards and mmproj, sha256-checked; ggml bb877c0c with 0 local changes; the legacy arm main
+94e7ffdc built there). **Every real-weight number below is from glm-b with both arms on glm-b**: the legacy's NLL and teacher-forced
+references were re-run there, never paired with an old-box number. glm-b's GPU lock was shared with two other agents (from 11:05 UTC
+through `eng/gpufifo`, FIFO tickets; holds of up to an hour each), so S6 packed its jobs into few holds; every arm logs the load
+average and the GPUs' other processes beside it. VM trees: `ts-s6` (512430f9: the ggml_cuda measurements), `ts-s6n` (the final head:
+direct CUDA, ggml_vulkan, the TTFT re-measure and the suites), `ts-s6b` (c754ff3d, the before arm), `ts-s6x` (an experiment tree,
+512430f9 plus `s6vm/s6x-patch3.py` and `s6x-patch4.py`, never committed). Raw record: the ignored `artifacts/glm53/s6vm/` (scripts)
+and `artifacts/glm53/s6vm/b-results/` (glm-b's logs and results, copied back every 10 minutes).
+
+**Commits** (local): bcb15955 (D33 as a test rule), 755c4e9c (DEFAULT CHANGE: direct CUDA's MLA selection rows on the device),
+8b2405d6 (DEFAULT CHANGE: exact float rows on the CUDA lanes; the runtime held to the VM lanes' frozen legacy), e589f90d (512-row
+chunks, superseded by 512430f9), dd33d49c (the latent attention's kept rows freed with the executor), e7a32029 (the serving bench's
+`--concurrency` and `--prefill-sizes`), c806f975 (the direct-CUDA path census over three stages), 512430f9 (DEFAULT CHANGE: the
+measured ggml_cuda chunk rule), 84abee62 (DEFAULT CHANGE: narrow strided F32 copies one thread an element), 3c37f058 (DEFAULT
+CHANGE: direct CUDA's causal MLA rows on the listed kernel), 9ba96e6d (D33's cuda-lane record frozen), 751884a6 (3c37f058's grown
+cell list keeps the narrower one: a crash fix), a1977259 (direct CUDA `steps-aligned` asserts Q1 again), 9883004c (DEFAULT CHANGE:
+ggml_cuda stage hand-offs keep headroom), a64cf3f4 (a test's type named), 8f614ee1 (a stage's rows through the host without a managed copy
+first; no measurable change on Vulkan, kept: one 50 MB copy fewer a boundary), 3f986c9f (D48: ggml_vulkan's second-arithmetic
+record, test and fixture only), and the commit with this section.
+
+**Quality (§6.1, real weights; all PASS but ggml_vulkan's greedy streams against its record, D48).**
+
+| gate | runtime | legacy / bound | verdict |
+|---|---|---|---|
+| ggml_cuda ls4 paired NLL 20 x 4,608 (`s6vm/jobQ.sh`, 512430f9) | ppl 8.5798 vs 8.5751: ratio 1.00055, t 0.39 (mean dNLL 0.00055, SE 0.0014); top-1 0.5494 vs 0.5479, McNemar p 0.040 (598 positions only the runtime's argmax right, 528 only the legacy's) | \|t\| < 2, \|ratio - 1\| <= 0.3%, McNemar p >= 0.01 | PASS |
+| ggml_cuda ls4 on the legacy's greedy streams (D33) | 26 hard partings of 1,237 against the second arithmetic's 21 (17 only the runtime's, 12 only the legacy's: p 0.229); first partings 4 hard (at most 4), widest 1.0392 nat (at most 1.0392) | D33 | PASS |
+| direct CUDA ls4 paired NLL 20 x 4,608 (`s6vm/jobNn.sh`, 9ba96e6d) | ppl 8.6009 vs 8.5868: ratio 1.00165, t 0.97 (mean dNLL 0.0016, SE 0.0017); top-1 0.5477 vs 0.5485, McNemar p 0.33 | as above | PASS |
+| direct CUDA ls4 on the legacy engine's greedy streams (D33; its record frozen here, D43) | 30 hard partings of 1,285 against the second arithmetic's 33 (p 0.744); first partings 7 hard (at most 7), widest 0.5384 nat (at most 0.8097) | D33 | PASS |
+| ggml_vulkan ls4 paired NLL 5 x 4,608 (`s6vm/jobV-nll.sh`, a1977259) | ppl 8.1451 vs 8.1506: ratio 0.99934, t -0.85 (mean dNLL -0.0007, SE 0.0008); top-1 0.5393 vs 0.5401, McNemar p 0.66 | \|t\| < 2, \|ratio - 1\| <= 0.3% | PASS |
+| **ggml_vulkan ls4 on the legacy's greedy streams** (D48: the legacy re-forced on S0-VM's streams on glm-b reproduces them, 1,236 of 1,236; the lane's record, 3f986c9f: the legacy ggml_cuda executor teacher-forced on them, `s6vm/jobL-vk.sh`: 1 identical, first partings 1 near-tie and 6 hard, widest 0.44783 nat; 25 hard of 1,236 positions) | 1 stream identical; first partings 2 near-tie and 5 hard (at most 6), **widest 0.5724 nat** (greedy-0 at token 81, where the record does not part; at most 0.44783); 18 hard positions against the record's 25 (11 only the runtime's, 18 only the record's: one-sided sign test p 0.93) | D33 on the lane's record | **FAIL** on the widest first parting (count and positions pass); the lane is held at S10 (D48) |
+| VM-lane synthetic goldens (`Glm5NextRuntimeGoldensTests`, cuda pin, ts-s6n) | ggml_cuda 12/12, ggml_vulkan 12/12, direct CUDA 6/6; Q1 printed for ggml_cuda `spec-rollback` 1.85x and direct CUDA `sparse` 4.66x, `steps-uneven` 1.24x (D41) | §6.1 median gate, Q2 | PASS (Q1 pending D41) |
+
+**Item 1, ggml_cuda: the serving ABBA x 3 (`s6vm/jobA.sh`, `s6vm/abba-rounds.sh`: the bench a round a hold through the box's FIFO;
+C = 1, 2, 4 and 8; the runtime at 512430f9 in `ts-s6`; medians with the rounds' range).**
+
+| metric | legacy | runtime | band / bound | verdict |
+|---|---|---|---|---|
+| decode, short prompt (tok/s) | 35.28 | 36.45 | >= 34.57 | PASS |
+| TTFT, short prompt (ms) | 247 (241-247) | 244 (244-249) | <= 257 | PASS |
+| prefill ~512 / 2K / 4K / 16K (tok/s) | 640.7 / 824.7 / 803.4 / 690.9 | 642.3 / 1,236.5 / 1,524.3 / 1,684.8 | >= x0.98 | PASS (x1.00 / 1.50 / 1.90 / 2.44) |
+| **TTFT ~512 (ms)** | 880 (870-891) | **970 (957-989)** | <= 902.6 | **FAIL at 512430f9; fixed by 9883004c (below)** |
+| TTFT ~2K / 4K / 16K (ms) | 2,517 / 5,140 / 23,728 | 1,707 / 2,780 / 9,777 | <= x1.02 + 5 | PASS |
+| decode after ~512 / 2K / 4K / 16K (tok/s) | 35.06 / 32.40 / 30.91 / 23.34 | 36.27 / 33.63 / 32.21 / 24.84 | >= x0.98 | PASS |
+| C=1 / 2 / 4 / 8 aggregate decode (tok/s) | 35.29 / 38.38 / 40.67 / 41.70 | 36.66 / 53.14 / 73.97 / 82.34 | >= x0.98 | PASS (x1.04 / 1.38 / 1.82 / 1.97) |
+| n-gram prompts, spec (tok/s), acceptance | 42.01, 98.6% | 78.14, 98.6% | >= x0.98, within 2 points | PASS |
+| free-text n-gram (tok/s), acceptance | 33.28, 19.2% | 36.16, 21.9% | as above | PASS |
+| NextN free text / n-gram prompts (tok/s) | (no legacy NextN) | 52.50 (56.6%) / 70.99 (98.0%) | - | recorded |
+| load cold, ready (s) | 28.8 | 28.3 | <= x1.05 | PASS |
+| VRAM peak a GPU, plain (MiB) | 39,333 / 38,998 / 38,804 / 36,694 | 38,347 / 38,360 / 38,336 / 36,322 | <= x1.05 | PASS |
+| **host RSS peak, plain / spec / reuse (GiB)** | 2.2 / 2.0 / 2.0 | **6.2** / 3.4 / 3.0 | <= x1.05 + 1.5 (§6.3) | **plain FAIL** (spec, reuse PASS) |
+
+Greedy streams identical across rounds and n-gram lossless against plain in every round on both arms. The host RSS failure is new
+since S3 (3.9 against 2.0 GiB then): the plain session now runs C = 1, 2 and 8 as well as 4, and S6 did not split where the 4 GiB
+go (an open §6.3 failure, D49; direct CUDA 4.8 against 2.2 GiB, ggml_vulkan 4.0 against 2.1, in this campaign's bench).
+
+**Item 1, TTFT ~512 on ggml_cuda: the cause and the fix (9883004c, D47).** The scheduler's step log (`TS_SCHED_STEP_LOG=1`), step
+probes in the experiment tree (`s6vm/s6x-patch4.py`: each stage's graph trace, build and run; graph-cache drops with their callers)
+and a variant probe (`s6vm/ttftprobe-v.sh`) over the bench's ~512 bodies (511, 511 and 515 rows) split the gap in two.
+
+(1) **The 515-row body** (the ABBA's third ~512 sample): its prompt step took 920-966 ms against 805-811 at 511 rows (the legacy 824
+and 813). Not pipelining (no prompt under 640 rows pipelines) and not its graphs (each stage's trace and build 1-3 ms): its stage
+runs returned at once and the step waited in the stage hand-offs. A layer split's rows cross devices through one page-locked buffer
+a link and pooled device buffers (TensorSharp's `tsg_cuda_rows_hand_off`), each sized to the hand-off that made it; the server's first
+long prompt runs in 512-row chunks, so 515 rows freed and allocated them again on every link (a page-locked free waits for every
+device) and every device. The variant probe on the same build: the 515-row step 953 ms under the family's rule, 808 ms with
+`TS_PIPELINED_CHUNK=1024` (its first prompt's 1,024-row chunks had sized the buffers past 515 rows), 826 with pipelining off; TTFT ~512
+990 / 867 / 885 ms. 9883004c gives the page-locked buffer twice the rows (and still doubles it) and the device buffers a quarter more,
+in whole MiB (DEFAULT CHANGE; TensorSharp-owned native code, ggml unchanged). **Re-measured at the final head (8f614ee1, `s6vm/ttftprobe-f2.sh`: the bench's
+bodies through the sweep tool, legacy / runtime / runtime / legacy, 6 samples an arm): TTFT ~512 median 891 ms (samples 955, 867,
+884, 959, 859, 899) against the legacy's 882 (893, 889, 873, 901, 875, 874), bound 905 (x1.02 + 5 ms; x1.025: 904): PASS;** the
+515-row body now 797 ms (646 tok/s; it had taken 906-931). The two runtime samples at 955-959 are each round's first ~512 request:
+(2) below.
+
+(2) **The first ~512 request after the short prompts** (the first sample): its slot grows from the short prompts' class
+(`EnsureSlotCapacity`, whose `ForgetGraphsOfGrowing` drops the graph cache whole): **+121 ms in the scheduler's gap** before its step
+(the slot's new caches and states over four devices) and **+93 ms in the step** (its graphs and first runs at the grown slot's
+shapes; the trace and builds themselves **22 ms**). That is the capacity-window design (graphs independent of a slot's capacity,
+decode reading the KV length on the device, fixed capacity classes), not S6's (D47): about 215 ms on the first request of a larger
+class, against the legacy's fixed cache.
+
+**Short prompts: not settled.** The serving ABBA x 3 (the gate's method) has them at 244 against the legacy's 247 ms (PASS); the
+sweep tool's 16 prompts an arm, legacy / runtime / runtime / legacy at the final head, at 244 against 231 ms (bound 241: 3 ms over).
+The step log puts the runtime's extra in its prompt step, +5..+30 ms outside the prompt's compute (the step's trace and lookup over
+four stages and their runs), while its first decode step is 0.6 ms faster than the legacy's: the capacity-window and trace-cost work
+again (D47), not changed in S6. Moved to S6b (coordinator): settle it with more interleaved samples and, if real, remove that time.
+
+**Item 1, ggml_cuda prompts: the chunk rule (512430f9, D42).** The family's pipelined prompts on ggml_cuda (D42,
+`PipelinedPromptChunkRows`, scoped to this family): none below 640 rows, 512-row chunks up to 3,072 rows, 1,024 from there. The
+sweep on glm-b (`eng/validation/glm53flash-prefill-sweep.py`, `s6vm/sweep1.sh`: the bench's bodies, 3 repeats, 32 decoded tokens, the
+legacy and every setting in one lock hold, `TS_PIPELINED_CHUNK` as the diagnostic variable), prefill tok/s at ~512 / 1K / 2K / 4K /
+8K / 16K:
+
+| arm | ~512 (TTFT ms) | 1K | 2K | 4K | 8K | 16K |
+|---|---|---|---|---|---|---|
+| legacy | 642 (878) | 808 | 826 | 805 | 750 | 687 |
+| 512-row chunks (e589f90d's default: four arms, two of them unset) | 646-651 (921-952) | 906-946 | 1,213-1,269 | 1,464-1,487 | 1,527-1,580 | 1,439-1,454 |
+| 768 | 650 (886) | 822 | 1,286 | 1,543 | 1,802 | 1,584 |
+| 1,024 | 650 (879) | 805 | 1,224 | 1,605 | 1,834 | 1,670 |
+| 384 | 638 (892) | 952 | 1,216 | 1,415 | 1,450 | 1,319 |
+
+The second legacy arm and the not-pipelined arm ran while another agent's 300 GB download loaded the host (load 13-21; their
+decode after 8K fell to 9-11 tok/s): discarded. The ~512 bodies are 511, 511 and 515 rows: in 512-row chunks the 515-row one took a
+second pass through the four stages for 3 rows (TTFT 921-952 against 879-886 in one chunk in the 1,024- and 768-row arms, the legacy's 878), hence no pipelining below
+1.25 chunks.
+
+**Item 2, `--backend cuda`: the MLA attention on the device (755c4e9c, 3c37f058, 751884a6; D38).** The family asks for exact F32
+attention on its MLA layers on direct CUDA. A selection's decode rows and verify windows (an explicit mask computed on the device, up
+to 16 rows) run on the listed kernel the executor already had for DeepSeek V4.1 (`ts_graph_sink_attn_listed`, -inf sinks: the
+legacy `GlmCudaEngine.Mla`'s `ts_dsv4_attention_f32` arithmetic, all F32, a block a head and row over the keys the row keeps); they
+had gone to the generic attention (`TensorGraphExecutor.Attention`, the host `addmmbatch`). S3's host fallback itself was a
+selection's prompt rows: the pooled selection's F16 mask, which the tiled path refused; it is widened on the device and added to every
+head in one broadcast launch. The listed kernel does not take prompt chunks (86 against 16 ms of device time for a 2,048-row causal
+chunk over 2,048 keys, 174 against 96 ms under a selection of ~2,051 of 8,192 keys, A40, nsys). `TryLatentCausalRows` (3c37f058) puts
+the causal decode rows and verify windows (before a step selects) on the same kernel, each row listing the window's first cells up to
+its length (kept cells and zeros, -inf sinks): every decode row in the legacy engine's arithmetic, a verify row the decode row at its
+position, a row crossing into the selection on the same kernel; a recorded step reads each row's length from the decode parameters on
+the device (a recorded window wider than their 8 row blocks aborts the recording and runs unrecorded). 751884a6 fixes its first form:
+the kept cell list grew for a wider slot by freeing the one it replaced while a smaller slot's recorded decode step still held its
+pointers (CUDA error 700 in the serving bench after the 4K and 16K prompts, every round; `GrownLatentCellsKeepTheNarrowerPairAlive`).
+
+**Item 2, the decode gap at short context: where it was and what closed (84abee62, 3c37f058; D45).** `TeacherForcedNll` 1 x 1,024 (a
+511-token prompt, 512 teacher-forced decode steps) on `--backend cuda --layer-split 4` under nsys, CUDA graphs traced by node
+(`s6vm/jobP.sh`, `jobPn.sh`): a decode step took the legacy engine 36.29 ms of wall time and 27.14 ms of kernels (its steps are not
+CUDA graphs: ~9 ms of gaps), the runtime at 512430f9 39.99 and 37.89 ms (replays: no gaps). By kernel the runtime's 10.8 ms more of
+device time a step: `ts_copy4d_bytes` 4.11 ms (none in the legacy: the KDA layers' conv window, `DeltaRuleSnapshots`' concat of the
+window [3 of 24,576 channels] with the row and its write-back, rows of 12 bytes, a 256-thread block a row: 56 us a copy, the driver's
+pitched `cuMemcpy2DAsync` 18 us, `s6vm/micro/copybench.py`), the MLA attention 3.26 ms (`ts_gqa_decode_attention_partition_f16`: a block
+a head over the whole window, all 64 heads reading the one latent head again) against the legacy's 0.79, RMS norms 1.62 against 0.06
+(`ts_rmsnorm_f32` one block a row: 113 a step at 8.7 us and 90 at 6.2 us, single rows of the hidden and stream widths), the Q8_0
+mat-vec 13.68 against 12.77 and its activation quantizer 0.93 against 0.46 (more, smaller launches than the legacy's fused ones),
+cuBLAS's F32 mat-vec 1.16 against the legacy's head and block gemvs' 0.97, the routers' key select 0.87 against 0.41, small elementwise
+kernels ~1 ms; its hyper-connection kernels are cheaper (1.04 against 2.51). 84abee62 copies narrow F32 rows (one group, at most 512
+bytes, one side dense) one thread an element on the per-head cache kernels the committed PTX already has
+(`ts_gather_circular_head_first_f32`, `ts_copy_head_first_to_cache_f32`: no `.cu` change, no PTX regeneration, a pure copy); 3c37f058
+moves the causal MLA rows to the listed kernel. After both (`s6vm/jobPn.sh`): **36.61 ms of wall time and 31.91 ms of kernels a
+step** (the attention 1.30 ms on `ts_graph_sink_attn_listed_f16` over the F16 cache); in process (`Glm5NextRuntimeRealWeight
+SpeculationTests`, `s6vm/jobSn.sh`): **plain decode 33.94 tok/s** (rounds 33.72-33.96) from 29.55, n-gram 33.90 (31.2%), NextN 45.24
+(61.3%, 2.83 tokens a verify, x1.333), **8 of 8 speculative streams identical to plain decoding**.
+
+**Item 2, the serving gates: open failures, moved to S6b (D46; not accepted as passing; they block S10's switch on the cuda lane).**
+The serving ABBA on cuda ls4 (`s6vm/jobCn.sh`, runtime at 9ba96e6d, the legacy direct-CUDA engine; rounds 1-3 in one hold; the
+runtime arm crashed in every round at the 4K/16K slots' first later request (751884a6's bug), so its n-gram and later sessions are
+partial, and the legacy's first plain arm failed at load on a previous holder's 28 GB process still on the GPUs; the medians below are
+the legacy's 2-3 rounds and the runtime's 3 up to the crash):
+
+| metric | legacy | runtime | ratio |
+|---|---|---|---|
+| decode, short prompt (tok/s) | 37.56 | 34.09 | 0.91 (FAIL) |
+| decode after ~512 / 2K / 4K / 16K | 36.85 / 34.40 / 34.06 / 33.55 | 33.07 / 27.91 / 25.73 / **16.48** | 0.90 / 0.81 / 0.76 / **0.49** (FAIL) |
+| prefill ~512 / 2K / 4K / 16K (tok/s) | 554.7 / 985.0 / 998.5 / 897.1 | 463.6 / 801.5 / 1,068.5 / 960.3 | 0.84 / 0.81 (FAIL) / 1.07 / 1.07 |
+| TTFT short / ~512 / 2K / 4K / 16K (ms) | 343 / 979 / 2,098 / 4,125 / 18,266 | 321 / 1,174 / 2,577 / 3,934 / 17,068 | ~512 and 2K FAIL |
+| C=4 aggregate decode (tok/s) | 73.91 | 67.37 | 0.91 (FAIL) |
+| n-gram prompts, spec (tok/s) | 73.32 | 67.62 | 0.92 (FAIL) |
+| load cold, ready (s) | 26.0 | 29.3 | 1.13 (FAIL) |
+
+One round at the final head (8f614ee1, with 751884a6's fix; `s6vm/jobCn.sh` ROUNDS=1, `bench/cuda-ls4n2`): the runtime ran every
+session without a fault and the numbers stand: decode short 34.06 against 37.56 tok/s (0.91); after ~512 / 2K / 4K / 16K 33.06 /
+27.98 / 25.79 / 16.46 against 36.85 / 34.41 / 34.06 / 33.56; prefill ~512 / 2K / 4K / 16K 468.9 / 805.6 / 1,082.0 / 966.3 against
+558.2 / 990.3 / 1,005.2 / 903.2; TTFT short 319 against 344 ms (PASS), ~512 1,163 against 973; C=4 aggregate decode 67.52 against
+73.64; n-gram prompts plain 33.10 against 37.09, spec 67.84 against 73.42 (acceptance 98.6 against 98.5%); free-text n-gram 33.93
+against 33.75 (PASS); load cold 28.8 against 26.3 s (FAIL, 1.10); host RSS plain 4.6 against 2.2 GiB, VRAM peak 48.2 against 38.2
+GiB on GPUs 0-2 (D49); greedy streams identical across rounds and n-gram lossless on both arms.
+
+Where the time goes, for S6b: at short context the remaining device time is the list above after the copies and the attention (the
+one-block RMS norms 1.6 ms, the Q8_0 mat-vec's and quantizer's extra launches 1.4 ms, cuBLAS's F32 mat-vec and the key select
+0.6 ms; ~3.6 ms a step against the legacy's kernels, with ~5 ms of the legacy's gaps in the runtime's favour): kernel work (fused
+norms, a multi-block single-row norm, fused quantize-matvec), each a `.cu` change and a PTX refresh (nvcc 13.0.88, not on glm-b).
+At depth the selection path dominates (`s6vm/jobPd.sh`: `TeacherForcedNll` 1 x 8,192, a 4,095-token prompt then
+4,096 teacher-forced decode steps at 4K-8K keys, every MLA step selecting; nsys, CUDA graphs by node; final head against the legacy
+engine): a step **47.11 ms of wall time and 44.22 ms of kernels against the legacy's 31.50 and 29.26**. The runtime's 15 ms more of
+device time: **`ts_softmax_f32` 5.95 ms (11 a step, one an MLA layer, 541 us each) and `ts_graph_sum_rows_f32` 3.60 ms (79 a step,
+46 us each), neither in the legacy**: the pooled selection rebuilt from the cached [key | gate] rows of the whole window every step
+(`PooledKeysAtSelection`, `GraphPooledKeys.SoftmaxGated`: a softmax over each pool's members and the gated sums, then the indexer's
+scores), where the legacy engine scores its kept pools in one fused kernel (`ts_glm_pool_scores_f32` 0.25 ms a step) and selects
+them (`ts_dsv4_topk_f32` 0.27; the runtime's `ts_graph_topk_wide_f32` 0.32); its listed attention 2.47 against the legacy's 2.16 ms
+(both over ~2,051 selected keys); and the short-context list above (RMS norms 1.62, the Q8_0 mat-vec +0.90 and quantizer +0.47, the
+key select +0.47, cuBLAS's F32 mat-vec 1.20, elementwise ~1.3). The pooled-key work grows with the window (16K: decode 16.5 against
+33.6 tok/s): S6b's first target is pooled keys kept as the cache grows (a pool's softmax-gated key written once, when its last
+member is), not rebuilt each step, and the pool scoring fused. Prefill at ~512 and 2K (0.84x, 0.81x; 4K and 16K pass): not profiled in S6. The
+first suspect is the direct-CUDA prompt step's size (`CudaPipelinedChunkRows`, the step the device's room fits, up to 2,048 rows),
+which decides whether and how such a prompt pipelines over the four stages.
+
+**Item 3, D33 as a test rule (bcb15955, done).** The legacy direct-CUDA engine teacher-forced on the legacy ggml_cuda greedy streams
+(S3's record: 8 streams, 1 identical, first partings 3 near-tie and 4 hard, the widest 1.03919 nat; 9 near-tie and 21 hard partings of
+1,237 positions) is frozen in `InferenceWeb.Tests/Fixtures/Glm5Next/LegacyRealWeights/second-arithmetic.json`
+(`eng/validation/glm53flash-freeze-second-arithmetic.py`). `Glm5NextSecondArithmetic` holds the real-weight tests' first partings to
+it on a lane with two legacy arithmetics: hard ones no more a stream than the record's (rounded down: 4 of 8, 2 of 4 or 5) and the
+widest no wider than 1.03919 nat; 0.05 nat on a lane with one. The serving and speculation real-weight tests assert it (the
+speculative arms print how many streams are identical: §6.1's lossless contract stays reported). `tfnll-cases-compare.py --second
+FILE --lane LANE` adds the position-by-position part (an exact one-sided sign test, fail at p < 0.01): S3's runtime arm passes (24
+against 21 hard positions, 12 only ours and 9 only theirs, p 0.33), the legacy engine itself trivially. **The cuda lane's record, frozen on glm-b (D43):** the legacy
+direct-CUDA engine re-forced on its own S0-VM greedy streams there, the legacy ggml_cuda executor teacher-forced on them
+(`s6vm/jobL.sh`): 1 stream identical, first partings 0 near-tie and 7 hard (the widest 0.80974 nat), 2 near-tie and 33 hard
+partings of 1,285 positions; the direct-CUDA lane's real-weight streams are held to it (at most 7 hard first partings of 8, none
+wider than 0.80974). The ggml_cuda lane's record re-forced on glm-b came out the same in every count and gap (the arithmetic does
+not depend on the box).
+
+**Item 4, speculation against plain decoding (D39, D40).** ggml-cuda runs an F32 weight's product of four rows or more on TF32 tiles
+and one row on the F32 mat-vec, so a verify window's router, hyper-connection and indexer-weight products rounded apart from the
+decode rows at their positions (a near-tied expert or pool then flips); the legacy's verify spans are single-token products. 8b2405d6
+makes the family's float matrices exact row products on the CUDA lanes (`ExactFloatRowProducts`: the batch-invariant kernel on
+ggml_cuda, the one-row kernels on direct CUDA, D39); on the synthetic F32 fixture the speculative script's outlier (1.27e-2 from the
+frozen legacy, bound 5.53e-3) is gone. On real weights, in process (`Glm5NextRuntimeRealWeightSpeculationTests`, 4 prompts x 256
+tokens, plain / n-gram / NextN ABBA x 3 on one load, `s6vm/jobS.sh`):
+
+| lane, arm | plain tok/s | n-gram tok/s (acceptance) | NextN tok/s (acceptance, tokens a verify) | streams = plain | first partings |
+|---|---|---|---|---|---|
+| ggml_cuda, c754ff3d | 36.80 | 36.95 (29.7%) | 49.79 (58.5%, 2.75) | 0 of 8 | 3 past 0.05 nat |
+| ggml_cuda, as built (D39) | 36.70 | 37.10 (30.9%) | 51.91 (62.5%, 2.87) | 0 of 8 | 6 near-tie, 2 hard, widest 0.55 (D33 PASS) |
+| ggml_cuda, + exact F32 MLA attention <= 8 rows (experiment) | 36.70 | 36.79 (29.3%) | 49.85 (59.8%, 2.77) | 0 of 8 | 5 near-tie, 3 hard |
+| ggml_cuda, + that and row-invariant decode products (experiment) | 36.72 | 36.02 (29.7%) | 46.60 (62.2%, 2.86) | 1 of 8 | 6 near-tie, 1 hard |
+| direct CUDA, 512430f9 | 29.55 | 29.88 (31.4%) | 42.10 (62.0%, 2.86) | **8 of 8** | none |
+| direct CUDA, final (3c37f058) | 33.94 | 33.90 (31.2%) | 45.24 (61.3%, 2.83) | **8 of 8** | none |
+
+**Direct CUDA gives §6.1's lossless contract back** (its float rows and Q8_0/Q6_K decode rows on the one-row kernels, its verify rows
+the decode rows at their positions on the listed MLA kernel). **ggml_cuda does not (D40, the coordinator's fallback):** the two exact
+forms measured (the experiment tree `ts-s6x`: `s6x-patch3.py`'s `TS_S6X_ATTN_ROWS=8`, TensorSharp's native `try_exact_f32_attention`
+for steps of up to 8 rows, with and without the native row-invariant decode products `TS_GGML_ROW_INVARIANT_DECODE=1`; never
+committed) are not exact on real weights either (0 and 1 of 8 streams), and the closer one costs NextN 10% (46.60 against 51.91);
+plain decode is unchanged in both. The remaining partings come from kernels that follow the step's row count outside the MLA
+attention (ggml-cuda's quantized products' and MoE paths by rows; a request's rows reached through another split, a checkpoint's
+remainder or a re-forwarded accepted prefix: on the synthetic fixture the exact attention for short steps broke three of the
+runtime's own speculation-equals-plain tests, `NGramSpeculationMatchesPlainGreedy(g5n)`, `NextNSpeculationMatchesPlainGreedy(g5n-mtp)`,
+`SpeculatingRequestsReuseCheckpoints(g5n-mtp)`). ggml_cuda's speculative streams are held to D33's rule (the speculation tests
+assert it and print the partings); the legacy's ggml_cuda n-gram streams were plain's bit for bit (S0-VM).
+
+**The runtime against the VM lanes' frozen legacy (8b2405d6, a1977259; new coverage).** S0-VM froze ggml_cuda, ggml_vulkan and direct
+CUDA, but no test held the runtime to them (S2's `Glm5NextRuntimeGoldensTests` covered cpu, ggml_cpu, ggml_metal and MLX). Added with
+the Mac lanes' rules: ggml_cuda (both fixtures) 12/12 and ggml_vulkan 12/12 pass; direct CUDA (the Q8_0 fixture: the legacy engine
+refuses F32 experts) 6/6, with **three Q8_0 cases where allowance Q1 fails and is printed, not asserted, pending D41**: the runtime's
+median distance from the exact arithmetic against the legacy lane's, ggml_cuda `spec-rollback` 1.54e-2 against 8.34e-3 (1.85x; its
+verify rows on ggml-cuda's multi-row kernels, D40), direct CUDA `sparse` 3.69e-2 against 7.91e-3 (4.66x) and `steps-uneven`
+3.73e-2 against 3.01e-2 (1.24x), all three the same without S6's changes (the CUDA executor's selection, not its attention). Direct
+CUDA `steps-aligned` failed Q1 at 3.55x while its causal MLA rows ran the GQA decode kernel and holds it (0.98x) since they run the
+legacy engine's arithmetic (3c37f058): a1977259 asserts it again. Every one passes the design's own median gate (§6.1: 5.08e-2 on
+ggml_cuda, 6.26e-2 on direct CUDA) and Q2; at those selecting outputs the frozen legacy lanes themselves disagree by 2.8-5.5e-2
+(cuda~ggml_cuda on `sparse`: 3.9e-2, 2.8e-2, 6.0e-3, 7.4e-3, 3.2e-2, 3.4e-2, 4.3e-2, 1.0e-2, 2.9e-2), and on `sparse` the legacy
+engine made the exact run's selections where the runtime (on both CUDA lanes) and the legacy ggml_cuda executor did not.
+
+**Item 5, ggml_vulkan real weights (D48).** One round of the bench's plain session (`s6vm/jobV.sh`, the runtime at a1977259, the
+legacy in `ts-base`; ~512 / 2K / 8K bodies): decode short 21.75 against 13.67 tok/s, after ~512 / 2K / 8K 24.66 / 20.40 / 13.43
+against 14.47 / 11.60 / 12.48; prefill ~512 / 2K / 8K 199.8 / 381.3 / 443.2 against 197.0 / 299.8 / 286.4; TTFT 2K / 8K 5,476 /
+18,793 against 6,924 / 28,956 ms; C=4 aggregate decode 18.98 against 13.02; load cold 35.8 against 37.4 s; VRAM below the legacy's;
+host RSS 4.0 against 2.1 GiB (D49): all PASS but **TTFT**. **TTFT on Vulkan: open (FAIL).** The round had ~512 at 2,855 against
+2,763 ms (bound 2,823) and short at 1,066 against 1,105 (PASS); the TTFT cells again at the final head with the step log
+(`s6vm/ttftprobe-vk2.sh`, the sweep tool, legacy / runtime / runtime / legacy, 6 samples an arm at ~512 and 16 prompts an arm short):
+**~512 median 2,316 against 2,155 ms (bound 2,204), short 798 against 753 (bound 773)**, every ~512 sample 100-250 ms behind (not
+only the first after the short prompts: the slot growth costs the same on Vulkan as on the legacy, a 97-151 ms gap against 139-151).
+The step log puts it in the prompt step's own time: the ~512 prompt's prefill 237-245 against 253-257 tok/s (-6%) and the short
+prompt step 711-729 against 677-679 ms, with pipelining off or in 1,024-row chunks the same (~512 TTFT 2,346 default, 2,334 off,
+2,274 at 1,024; `s6vm/ttftprobe-vkp.sh`), and 8f614ee1's removal of the host hand-off's managed copy (50 MB a boundary at ~512 rows)
+changed nothing measurable: the runtime's prompt graph on ggml-vulkan computes ~6% slower at these sizes than the legacy's native
+one (larger prompts pipeline and win). Not local and cheap in S6: an open gate (D48), moved to S6b with a per-op profile of the
+~512 and short prompt steps, runtime against legacy; it blocks S10's switch on the Vulkan lane until fixed. **Quality:** the paired NLL passes (ratio
+0.99934, t -0.85); the greedy streams, held to D33's rule on a record measured for this lane (the coordinator's D48: the legacy ggml_cuda
+executor teacher-forced on the legacy's Vulkan streams, frozen in 3f986c9f), fail it on the widest first parting: 0.5724 nat
+(greedy-0, token 81) against the record's 0.44783; 5 hard first partings (at most 6) and 18 hard positions against 25 (p 0.93)
+pass. For scale, the record's own hard partings reach 1.35 nat past the first ones (greedy-6, token 90); the rule compares first
+partings. The lane is held at S10. **The failing parting, for S6b** (`s6vm/vkpos.py`, CPU only, on the three teacher-forced runs' top-10
+log-probabilities a position): at greedy-0 token 81 the legacy Vulkan's own margin is 0.5724 nat (its token 518 at -0.515 against
+382 at -1.087). The runtime turns it to -0.5957 (382 first): a margin shift of 1.168 nat, 13th largest of the 1,236 positions
+(the 99th percentile is 1.155; the median 0.133), and the forced token's log-probability 0.683 nat off, **3rd of 1,236** (the
+99th percentile 0.290). The legacy's ggml_cuda record at the same position keeps 518 first (margin 0.165): a shift of 0.407, 312th
+of 1,236 (75th percentile), its forced token 0.156 off (52nd, 96th percentile). So the position is moderately sensitive, but the
+runtime's deviation there is an outlier of its own (forced-token deviation past its 99.8th percentile, where the second arithmetic
+sits at its 96th): a local arithmetic difference to find, not a near-tie. greedy-0 carries three more of the runtime's eight largest
+margin shifts (tokens 137, 224, 225). S6b's start: the runtime's and the legacy Vulkan executor's per-layer outputs on greedy-0's
+prefix to token 81, after its Vulkan kernel work, which re-runs these streams anyway. The synthetic Vulkan lane holds the frozen legacy 12/12
+(`RuntimeOnGgmlVulkanMatchesFrozenLegacy`).
+
+**Item 6, Magnitude's MTP: not run** (optional, last; no lock time left on glm-b).
+
+**Suites at the final head** (full `InferenceWeb.Tests`, every failure classified against main's known list, §5.2):
+
+* **Mac cpu and metal** (3f986c9f): cpu 15,606 passed, 0 failed, 1,490 skipped; metal 15,560 passed, 0 failed, 1,529 skipped. At
+  8f614ee1 the cpu pin had one failure, main's known flake `BatchedExecutorTests.BatchExecutor_PerSeqFused_ServesConcurrent
+  SequencesViaForwardNotForwardBatch` (its class alone 20/20).
+* **VM cuda pin** (glm-b, 8f614ee1; chunked, in turns under an hour: chunks 0-13 then 14-27): 17,354 passed, **6 failed**, 1,060
+  skipped, no chunk aborted. Known: `HostPinLifetimeTests` x2, `Qwen35RuntimeTests` DirectCuda x2. **Order-dependent, and the same on
+  main:** `GgmlZeroDeviceCopiesTests.ResidentStateCopiesValidateTheEntireBatchBeforeWriting` (after the ggml tensor-parallel classes:
+  passes alone at the final head; chunk 8's classes on main 94e7ffdc fail it the same way, 120 passed and 1 failed; `s6vm/jobZ.sh`).
+  **Not reproduced:** `StageHandOffTests.HandingStageRowsOverOnTwoCudaGpusIsTheHostsHandOffBitForBit(mistral3, pipelined)` (logits 0
+  apart by 3.47e-2 in chunk 24; the class alone 3/3 on the final head, on S6's base c754ff3d and on main, `s6vm/jobZ2.sh`;
+  and chunk 24's classes in the runner's order 2/2 on the final head and 2/2 on main, `s6vm/jobZ3.sh`: one failure in
+  six runs of the final head, none in eight of main's and S6's base: a flake, not on §5.2's list).
+* **VM vulkan pin** (glm-b, 8f614ee1; chunks 0-13 then 14-27): 16,773 passed, **29 failed**, 1,344 skipped, no chunk aborted
+  (main's §5.2 run: 16,440, 28, 1,277). 28 are §5.2's list: MiniMax-H3 x18 (`NotSupportedException` on ggml_vulkan), `RaonRuntimeTests`
+  x3 (relL2 NaN), `Qwen35RuntimeTests` x3, `GptOssRuntimeTests` x2, `DiffusionGemmaRuntimeTests.GgmlMatchesManaged`,
+  `SharedRuntimeConformanceTests.PinnedGgmlBackendMatchesTheManagedReference(qwen3vl)` (relL2 1.31e-3). **Not on the list:**
+  `SharedRuntimeConformanceTests.RankGraphsOnGgmlVulkanMatchOneDevice(qwen3vl)` (tp2's first token 191 against plain greedy's 64,
+  191 the runner-up at a relative margin of 3.79e-2: a near tie). No S6 change reaches a ggml_vulkan TP run
+  (its one shared-code change, 8f614ee1, is the layer split's host hand-off; the rest is direct CUDA, ggml_cuda's native hand-off
+  and the GLM family). Recorded as not on §5.2's list and not classified: its classification run is queued on glm-b (ticket 67,
+  `s6vm/jobZ4.sh`: alone x3 on the final head, S6's base and main, then chunk 23's classes on main; summary
+  `/workspace/glm/s6/suites-n/classify/jobZ4-summary.txt`, done-file `jobZ4.done` beside it), for the coordinator to classify.
+* The code after 8f614ee1 (3f986c9f) is the test helper and its fixture: `Glm5NextSecondArithmeticTests` 2/2 on the Mac, and in the
+  Mac suites above.
+
+**Not run, and why.** Magnitude's MTP (optional; no lock time). The 32K prefill sweep (the coordinator's scope). ggml_vulkan: one
+serving round (2K / 8K bodies instead of 4K / 16K), the TTFT cells two more. Direct CUDA: one round at the final head (the
+coordinator's call; its earlier three rounds crashed on 751884a6's bug). The ggml_cuda serving ABBA ran at 512430f9: later commits
+touch ggml_cuda's paths only in 9883004c's hand-off buffers (re-measured for TTFT) and 8f614ee1's host hand-off (not taken on
+ggml_cuda's device hand-offs). S6's first cuda-pin suite and GPU-0 synthetic runs on the old box were lost with it (re-run on glm-b
+above).
+
 ## 8. Decisions
 
 Recommendations for the coordinator (D1-D37 decided as each row says; D33-D37 from the VM runs of S3):
@@ -1207,7 +1521,7 @@ Recommendations for the coordinator (D1-D37 decided as each row says; D33-D37 fr
 | D1 | The managed lane's reference past the sparse budget: the legacy managed path is a different algorithm there (per-cell indexer, no pooling, no compressor gate/ape, no clamp) | **Hold the runtime's `cpu` lane to the frozen `ggml_cpu` values past the budget** (the cross-backend F32 rule), to the frozen `cpu` lane within it; do not fix the legacy (it is the oracle and is deleted). S2: the managed legacy's budget is `top_k` (64 cells), not 67 (§6.1) |
 | D2 | MLX as a new lane (legacy: none) | **Yes**, synthetic gates only (no real checkpoint fits a 48 GB Mac: UD-Q2_K_XL is 101 GiB), with the MLX KDA kernel (S4b) |
 | D3 | KDA verify state: snapshots per verify row (Raon's, ~4 MiB a layer a row) or a per-channel-gate `DeltaNetCommit` (Qwen35's saved inputs + re-step) | **Snapshots first**; build the KDA commit only if S5's memory gate (a speculating slot <= legacy + 5% at C = 4) fails. **S5: the gate fails for snapshots (1.75-3.7x the legacy's at C = 4), so the KDA commit is built** as `DeltaRuleSnapshots`' saved-input form (§3.1, §7.4): within 0.6-2.1% of the legacy's at C = 4 from 512 to 32K tokens; Raon keeps snapshots. **Coordinator 2026-12-13: closed** (the saved-input form passes at every measured context) |
-| D4 | Prompt step width (the legacy's micro-batch is `TS_GLM_UBATCH` = 1,024 on native and direct CUDA; the runtime's is 512 rows) | **Measure in S6, choose per backend** (DeepSeek D1's rule): keep the runtime's unless prefill is > 2% slower on a lane; a family hook sets it in a DEFAULT CHANGE commit |
+| D4 | Prompt step width (the legacy's micro-batch is `TS_GLM_UBATCH` = 1,024 on native and direct CUDA; the runtime's is 512 rows) | **Measure in S6, choose per backend** (DeepSeek D1's rule): keep the runtime's unless prefill is > 2% slower on a lane; a family hook sets it in a DEFAULT CHANGE commit S6 measured it on ggml_cuda: D42 (direct CUDA's prompt step is S6b's, D46) |
 | D5 | Pooled keys: computed at selection time from `[key | gate]` rows, or kept in the pool's last row (QSA's form) | **Coordinator 2026-12-13, after S1: pool at selection time, as the legacy does** (`ggml_ops_glm_dsa.cpp` keeps 256-value `[key | gate]` rows and re-pools every pool with `sum_rows(keys x softmax(gate + ape))` when it scores). S1 measured the last-row form at 384 values a row (+16.7% KV a token on every MLA layer), which fails §6.3 (KV <= legacy) and stores the pool key at the cache type (one rounding more than the legacy's F32 pooling). The shared pooled selection keeps QSA's kept-key form for QSA and gains the selection-time form for GLM; S6 may fuse the pool-and-score step (a TensorSharp-owned kernel) where it measures faster than the graph form |
 | D6 | Real-weight quant for the campaign: UD-Q4_K_XL (186.0 GiB, the 2026-09 campaign's) does not fit 4x A40 VRAM (4 x 45.0 GiB, each less the legacy's 3 GiB reserve and the CUDA context) without host experts, and the legacy direct-CUDA engine cannot host experts | **UD-Q3_K_XL (137.4 GiB) on the 4x A40 VM** so every legacy placement (ggml_cuda layer split 4, `--tp 4`, direct CUDA layer split 4) loads like for like; the 2026-09 6x A40 UD-Q4_K_XL numbers stay context, not gates. If the user wants Q4_K_XL gates, a 6x A40 box is needed (§11) |
 | D7 | Host experts with the clamp have no accelerator hot tier (activation 4) | **Accept for the migration** (the legacy computes host experts on the CPU too); a clamped hot tier is a follow-up for every clamped family. **2026-12-13:** the DeepSeek V4.1 host-expert branch (`feature/dsv41-metal-host-experts`, not merged) adds the clamp to the hot tier, the Metal tier kernels and the grouped expert GEMM; S8 uses it if that branch lands first, with its own host-expert-vs-accelerator gate |
@@ -1241,6 +1555,18 @@ Recommendations for the coordinator (D1-D37 decided as each row says; D33-D37 fr
 | D35 | The published mmproj's projector is `glm5v` (unsloth a38483c8), not `glm5next`: D30's refusal turned the real file away | **Confirm f38dec19** (both names; any other projector or width still refused). **Coordinator 2026-12-14: confirmed** |
 | D36 | Shared code changed by the VM runs: `TensorGraphExecutor.L2Norm` from overridable pieces (4b291631, bit for bit on the managed executor; the CUDA executor ran no GLM-5.3 Flash prompt without it), and narrow per-sequence rows copied in the family's emission (9cdadf7a, ggml-vulkan's alignment; the real model's widths unaffected) | **Confirm**; the Mac suites have not run them (the VM's cuda-pin suite and both pins' Glm5Next classes have). **Coordinator 2026-12-14: confirmed**, with the Mac cpu and metal suites at the merged head (§7.6 records them) |
 | D37 | Test bounds the VM measured for the GPU lanes (each printed with its evidence): content independence on the F32 fixture on ggml_cuda and the engine's speculative near-tie on the GGML GPU lanes take the lane's batched-rows bound (1d58f854, 8bdb6ec5); S1's unreached-clamp check a tenth of the executor bound on the CUDA lanes (25d24aab); the GLM-OCR ggml_cuda tower held to the exact rows, not the legacy's ggml_cuda rows (25d24aab) | **Accept** (DeepSeek S4's rule: bit for bit only where a row's products are its own; ggml-cuda chooses kernels by row count). **Coordinator 2026-12-14: accepted** |
+| D38 | Direct CUDA's MLA attention: the family asks for exact F32 on its MLA layers there; a selection's decode rows and verify windows on the listed F32 kernel (755c4e9c), and the causal ones too (3c37f058, 751884a6: the legacy engine's `ts_dsv4_attention_f32` arithmetic for every decode row); a selection's prompt rows the tiled half-operand path with the F16 mask widened on the device (S3's host fallback) | **Keep (DEFAULT CHANGE)**: 0 host products and fallbacks over 1-3 stages; decode 29.55 -> 33.94 tok/s in process; 8/8 speculative streams = plain; direct-CUDA NLL ratio 1.00165, D33 PASS |
+| D39 | GLM-5.3 Flash's float matrices (router, hyper-connection mixes, indexer head weights) as exact row products on ggml_cuda and direct CUDA (8b2405d6, DEFAULT CHANGE) | **Keep**: no plain-decode cost (36.70 vs 36.80 tok/s), ggml_cuda NLL ratio 1.00055 (t 0.39), D33 PASS on both lanes; on direct CUDA a precondition of 8/8 |
+| D40 | Exact speculation on ggml_cuda (verify rows = decode rows), coordinator 14:xx: build it if n-gram / NextN stay within §6.2's band with plain decode unchanged, else hold the streams to D33 with the numbers | **Coordinator 16:xx: fallback.** Neither exact form measured is exact on real weights: exact F32 MLA attention for steps of up to 8 rows 0/8 streams = plain (NextN 49.85 tok/s, -4%), with row-invariant decode products too 1/8 (NextN 46.60, -10%); plain decode unchanged in both. ggml_cuda's speculative streams are held to D33's rule (as built: 0/8, 6 near-tie and 2 hard first partings, widest 0.55 nat: PASS); the experiment forms are not committed. Direct CUDA is exact (8/8) |
+| D41 | Allowance Q1 on the VM lanes' frozen legacy: ggml_cuda `spec-rollback` 1.85x, direct CUDA `sparse` 4.66x and `steps-uneven` 1.24x (pre-existing; the design median gate and Q2 pass; the frozen legacy lanes disagree with each other by 2.8-5.5e-2 there); direct CUDA `steps-aligned` back under Q1 (0.98x) since 3c37f058 and asserted again (a1977259) | **Coordinator** (printed, not asserted, until decided) |
+| D42 | ggml_cuda's pipelined prompt chunks for the family by the prompt's rows (512430f9, DEFAULT CHANGE): none below 640, 512 up to 3,072, 1,024 from there | **Keep**: the glm-b sweep (2K +47-54% in 512-row chunks; 4K / 8K / 16K +99% / +145% / +143% in 1,024-row ones, against the legacy) and the serving ABBA x 3 (prefill ~512 / 2K / 4K / 16K x1.00 / 1.50 / 1.90 / 2.44 against the legacy) |
+| D43 | D33's cuda-lane record: the legacy ggml_cuda executor on the legacy direct-CUDA engine's greedy streams (glm-b): 1 identical, first partings 0 near-tie / 7 hard, widest 0.80974; 2 near-tie and 33 hard of 1,285 | **Frozen (9ba96e6d)**; the ggml_cuda record re-forced on glm-b matched the frozen one exactly |
+| D44 | S6's VM part on glm-b after GPU 1 of the old box faulted (04:25) and the box was shut down: both arms of every A/B on glm-b, references re-run there | **Done**; numbers from the old box before 04:25 are not used |
+| D45 | Direct CUDA's strided F32 copies of narrow rows one thread an element on existing kernels (84abee62, DEFAULT CHANGE; a pure copy): a KDA conv window's 24,576 rows of 12 bytes took 56 us a copy in `ts_copy4d_bytes` (4.1 ms of each decode step) | **Keep**: 4.1 ms a step gone; bitwise the host copy (tests) |
+| D46 | Direct CUDA's open §6.2 / §6.3 failures (final head, one round: decode short 0.91x, after 2K / 4K / 16K 0.81x / 0.76x / 0.49x, prefill ~512 0.84x and 2K 0.81x, C=4 0.92x, n-gram 0.92x, load cold 1.10x; VRAM peak 48.2 against 38.2 GiB on GPUs 0-2) | **Moved to S6b (coordinator 13:5x, 18:4x)**: not accepted as passing; they block S10's switch on the cuda lane. Starting point (§7.7's depth profile): the pooled selection's softmax-gated keys rebuilt over the whole window every step (`ts_softmax_f32` 5.95 + `ts_graph_sum_rows_f32` 3.60 ms a step at 4-8K keys against the legacy's fused `ts_glm_pool_scores_f32` 0.25 ms): fuse and keep them; then the short-context kernels (~3.6 ms a step) and the VRAM peak |
+| D47 | TTFT on ggml_cuda: ~512 failed at 512430f9 (970 against 880 ms, bound 903) | **Fixed (9883004c, DEFAULT CHANGE)**: the stage hand-offs' page-locked and device buffers keep headroom; final head ~512 median 891 against 882 (bound 905) over 6 samples an arm. **Open for the capacity-window work (not S6):** the first request of a larger slot class pays +121 ms (scheduler gap: the slot's growth, `ForgetGraphsOfGrowing` drops the graph cache) and +93 ms in its step (22 ms of trace and build); **short prompts not settled, to S6b (coordinator 18:4x)**: 244 against 247 ms in the ABBA x 3 but 244 against 231 in the 32-prompt probe (bound 241); settle with more interleaved samples and, if real, remove the prompt step's +5..+30 ms outside its compute |
+| D48 | ggml_vulkan real weights (one round of §6.2, NLL 5 x 4,608, the greedy streams; the TTFT cells at the final head, ABBA x 2, the step log) | **FAIL, the lane held at S10 (coordinator 18:4x).** NLL PASS (0.99934, t -0.85). Greedy streams by D33's rule on this lane's own record (the legacy ggml_cuda executor on the legacy Vulkan streams, 3f986c9f: first partings 6 hard of 8, widest 0.44783; 25 hard positions): the runtime's widest first parting 0.5724 nat FAILS (count 5 of at most 6 and positions 18 against 25, p 0.93, pass). TTFT open (~512 2,316 against 2,155 ms, bound 2,204; short 798 against 753, bound 773: the prompt graph's compute ~6% slower at ~512 rows, every sample; pipelining, slot growth and the host copy ruled out): to S6b with a per-op profile of the ~512 and short prompt steps; it blocks S10's switch on the Vulkan lane. Other §6.2 cells PASS |
+| D49 | §6.3 host memory: host RSS peak (`/proc/PID/status` VmHWM of the server, read by `glm53flash-serving-bench.py` after every phase, idle) in the bench's plain session, runtime against legacy: 6.2 / 2.2 GiB ggml_cuda (S3: 3.9 / 2.0 before the C = 1, 2, 8 cells), 4.6 / 2.2 direct CUDA, 4.0 / 2.1 ggml_vulkan (bound legacy x1.05 + 1.5 GiB) | **Open, not diagnosed in S6; coordinator: to S8/S9 (§6.3 owner).** Recipe: `glm53flash-serving-bench.py --tree TREE [--server-dll Glm5NextRuntimeHost.dll] --model UD-Q3_K_XL --corpus eval/corpus.txt --placement ggml_cuda-ls4 --evict --sessions plain --concurrency 1,2,4,8` (server `--backend ggml_cuda --layer-split 4 --no-prefix-cache`, MAX_CONTEXT 20480; `s6vm/jobA.sh` via `abba-rounds.sh`); its `memory_samples` give VmHWM / VmRSS / RssAnon / RssFile / RssShmem a phase. ggml_cuda r1: after load 2.96 against 1.15 GiB RSS (anon 2.06 against 0.37), then anon grows with the prompt sizes (2.12 at ~512 to 2.84 after 16K; the legacy 0.76 to 1.04) and with C (3.11 at C=4, **4.62 anon + 1.12 shmem at C=8**: the peak; the legacy 1.32 + 0.37); direct CUDA r1 peaks after 16K (anon 3.01, shmem 1.00); ggml_vulkan after the multi-turn conversations (anon 2.80). Spec and reuse sessions within the bound. Direct CUDA's VRAM peak 48.2 against 38.2 GiB on GPUs 0-2: S6b |
 
 ## 9. Options and settings
 
