@@ -674,10 +674,10 @@ namespace TensorSharp.Models
             IAllocator allocator = _mesh.Allocator(stage, rank);
             if (allocator is IDeviceMemoryInfo memory)
                 return !memory.SharesHostMemory && memory.TryGetDeviceMemory(out long free, out long total) && total > 0 ? (free, total) : null;
-            // One GGML device keeps its own probe (DeviceMemoryProbe); a mesh's ggml_cuda devices are each asked by rank (the calling
-            // thread's active device is left as it was).
-            // TODO(ggml_vulkan meshes): read each device by rank here as well once the Vulkan reading is measured (its own commit).
-            if (_mesh.IsSingleDevice || allocator is not GgmlAllocator ggml || _backend != BackendType.GgmlCuda) return null;
+            // One GGML device keeps its own probe (DeviceMemoryProbe); a mesh's ggml_cuda and ggml_vulkan devices are each asked by
+            // rank (TSGgml_DeviceMemoryInfoOfRank; the calling thread's active device is left as it was).
+            if (_mesh.IsSingleDevice || allocator is not GgmlAllocator ggml || _backend is not (BackendType.GgmlCuda or BackendType.GgmlVulkan))
+                return null;
             return GgmlBasicOps.TryGetDeviceMemoryInfo(ggml.DeviceId, out long rankFree, out long rankTotal) && rankTotal > 0
                 ? (rankFree, rankTotal) : null;
         }
