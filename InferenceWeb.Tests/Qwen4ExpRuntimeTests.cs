@@ -189,6 +189,40 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         Assert.Equal(whole.Select(row => Array.IndexOf(row, row.Max())), rounds.Select(row => Array.IndexOf(row, row.Max())));
     }
 
+    /// <summary>A prompt step no wider than one that ran whole (as many rows or more, over as many sequences or more) with arenas
+    /// the device still has room for runs whole, whatever a row's learned rate says; one whose widest such step's arenas no longer
+    /// fit runs in the rate's rounds. The stand-in device of <see cref="PromptStepsPastTheDevicesRoomRunInRoundsThatFit"/>: 1 MB
+    /// a row learned (as from four prompts' rounds), 300 MB past the run floor, a 600-row prompt chunk, a 1,024-row step over
+    /// four sequences noted as having run beside 400 MB (fits) or 500 MB (does not).</summary>
+    [Fact]
+    public void PromptStepsNoWiderThanOneThatRanSkipTheRateRounds()
+    {
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Fixture(qsa: false);
+        int[] prompt = Enumerable.Range(0, 600).Select(i => 3 + (i * 37) % 240).ToArray();
+        float[] Run(long? ranBesideBytes, out int narrowed)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.Cpu);
+            model.PromptBytesPerRowForTests = 1L << 20;
+            model.GraphCacheDeviceMemoryForTests = () => ((128L << 20) + 300L * (1L << 20), 4L << 30);
+            if (ranBesideBytes is long bytes) model.NotePromptStepRanWholeForTests(1024, 4, bytes);
+            TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
+            unified.EnsureSequenceSlot("p", 1024);
+            var logits = new float[1][];
+            Assert.True(unified.TryForwardUnified(["p"], [prompt], [0], logits));
+            narrowed = model.PromptStepsNarrowedForRoom;
+            return (float[])logits[0].Clone();
+        }
+        float[] rate = Run(null, out int rateNarrowed);
+        float[] fits = Run(400L << 20, out int fitsNarrowed);
+        float[] gone = Run(500L << 20, out int goneNarrowed);
+        Assert.Equal(1, rateNarrowed);
+        Assert.Equal(0, fitsNarrowed);
+        Assert.Equal(1, goneNarrowed);
+        Assert.Equal(Array.IndexOf(rate, rate.Max()), Array.IndexOf(fits, fits.Max()));
+        Assert.Equal(rate, gone);
+    }
+
     /// <summary>Decode steps on a device inside the room a slot leaves free give the shared prompt arena back (only prompt
     /// steps use it; the next one regrows it), once while it is held, and answer as with it kept; prompt steps keep it.</summary>
     [Fact]

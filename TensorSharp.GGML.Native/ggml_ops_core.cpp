@@ -1816,6 +1816,7 @@ namespace tsg
 
     bool alloc_graph_moe_stream_gallocr(ggml_cgraph* graph)
     {
+        if (host_moe_seam_fault(kSeamFaultStreamAlloc)) return false;   // tests (TSGgml_HostMoeInjectSeamFaults)
         return alloc_graph_in_gallocr_slot(graph, g_moe_stream_gallocr_slots, "moe-stream-gallocr");
     }
 
