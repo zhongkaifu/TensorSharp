@@ -66,9 +66,13 @@ namespace TensorSharp.Models
         public int BatchDraftBlockWidth => HasDFlash ? (BatchedBlockDraftRefusal() == null ? DFlashSettings.MaxDraftTokens : 0)
             : BatchedBlockDraftDisabledForTests ? 0 : FamilyDrafter?.BatchDraftWidth ?? 0;
 
-        /// <summary>A causal drafter can omit rows beyond the longest verify window. Neither its attention,
-        /// convolution nor candidate selector reads those rows to produce the prefix.</summary>
-        public bool BatchDraftTakesNarrowBlocks => HasDFlash ? DraftBlockIsCausal : FamilyDrafter?.DraftsNarrowBatches == true;
+        /// <summary>A drafter whose block fits the verify window (<see cref="DraftBlockFitsWindow"/>) omits rows beyond the
+        /// longest one: a causal drafter's attention, convolution and candidate selector do not read them for the prefix, and a
+        /// drafter that attends both ways drafts from the window's rows, as a lone request's draft does.</summary>
+        public bool BatchDraftTakesNarrowBlocks => HasDFlash ? DraftBlockFitsWindow : FamilyDrafter?.DraftsNarrowBatches == true;
+
+        /// <summary>A DFlash block that attends both ways is as wide as the sequences' draft windows, alone or together.</summary>
+        public bool BatchDraftNarrowsToWindow => HasDFlash && DraftBlockFitsWindow && !DraftBlockIsCausal;
 
         /// <summary>The lanes of the block program being run: a kept step refills each lane's mask from its ring's map and
         /// the selector's anchors from here.</summary>
@@ -96,7 +100,7 @@ namespace TensorSharp.Models
             }
             if (m < 1 || BatchedBlockDraftRefusal() != null) return false;
             DFlashConfig cfg = DFlashSettings;
-            int gamma = DraftBlockIsCausal ? Math.Min(cfg.MaxDraftTokens, tokensOut[0].Length) : cfg.MaxDraftTokens;
+            int gamma = DraftBlockFitsWindow ? Math.Min(cfg.MaxDraftTokens, tokensOut[0].Length) : cfg.MaxDraftTokens;
             if (gamma < 1) throw new ArgumentException("A draft block must hold at least one proposal.", nameof(tokensOut));
             bool narrowed = gamma < cfg.MaxDraftTokens;
             for (int j = 0; j < m; j++)

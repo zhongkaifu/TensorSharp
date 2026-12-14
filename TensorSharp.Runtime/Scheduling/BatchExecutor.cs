@@ -3965,12 +3965,14 @@ namespace TensorSharp.Runtime.Scheduling
                 if (lanes.Count >= 2)
                 {
                     int m = lanes.Count;
-                    // A drafter that takes narrower blocks drafts only what the windows can verify.
+                    // A drafter that takes narrower blocks drafts only what the windows can verify: the step's caps, or
+                    // the sequences' draft windows for a block that attends both ways (each drafts that width alone too).
                     int width = blockWidth;
                     if (batched.BatchDraftTakesNarrowBlocks)
                     {
                         int need = 1;
-                        foreach (int cap in caps) need = Math.Max(need, cap);
+                        bool toWindow = batched.BatchDraftNarrowsToWindow;
+                        for (int j = 0; j < caps.Count; j++) need = Math.Max(need, toWindow ? ctxs[lanes[j]].Exec.MaxDraftTokens : caps[j]);
                         width = Math.Min(blockWidth, need);
                     }
                     var laneIds = new string[m];
@@ -4009,6 +4011,12 @@ namespace TensorSharp.Runtime.Scheduling
                     ctxs[i].Exec.ProposeForBatch(anchors[i], positions[i], kMaxes[i], drafts[i]);
                 }
             }
+            // A sequence whose drafter paid for a block its gate kept none of verifies the block's first proposal where a two-row
+            // verify costs about the one-row step it would run anyway (BatchedSpecVerifiesSunkProposal).
+            if (!suffix && batched.BatchedSpecVerifiesSunkProposal)
+                for (int i = 0; i < n; i++)
+                    if (drafts[i].Count == 0 && kMaxes[i] > 0)
+                        ctxs[i].Exec.AppendLookahead(drafts[i], 1);
             int longest = 0;
             for (int i = 0; i < n; i++)
                 longest = Math.Max(longest, drafts[i].Count);
@@ -4026,6 +4034,12 @@ namespace TensorSharp.Runtime.Scheduling
             }
             else if (window > NarrowBatchedWindow && 1 + longest <= NarrowBatchedWindow)
                 window = NarrowBatchedWindow;
+            // A window wider than its drafts (a verify row class, SelectBatchedVerifyWindow) verifies the block drafter's next
+            // proposals in the rows it pays for anyway, within each sequence's own cap (Magnitude's lookahead tail).
+            if (window > 1 + longest && !suffix)
+                for (int i = 0; i < n; i++)
+                    if (drafts[i].Count > 0)
+                        ctxs[i].Exec.AppendLookahead(drafts[i], Math.Min(window - 1, kMaxes[i]));
             var tokens = new int[n * window];
             for (int i = 0; i < n; i++)
             {

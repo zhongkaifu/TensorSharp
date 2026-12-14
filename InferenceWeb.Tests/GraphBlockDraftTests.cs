@@ -138,6 +138,7 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash-yarn")]
     [InlineData("dflash-perlayer")]
     [InlineData("dflash-scaled")]
+    [InlineData("dflash-wide")]
     public void GraphDraftsMatchThePerOpDrafterOnTheManagedCpu(string variant) => DraftsMatch(BackendType.Cpu, variant);
 
     [GgmlTheory(BackendType.GgmlCpu)]
@@ -148,6 +149,7 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash-yarn")]
     [InlineData("dflash-perlayer")]
     [InlineData("dflash-scaled")]
+    [InlineData("dflash-wide")]
     public void GraphDraftsMatchThePerOpDrafterOnGgmlCpu(string variant) => DraftsMatch(BackendType.GgmlCpu, variant);
 
     [GgmlTheory(BackendType.GgmlMetal)]
@@ -156,6 +158,7 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash2-q8")]
     [InlineData("dflash-perlayer")]
     [InlineData("dflash-scaled")]
+    [InlineData("dflash-wide")]
     public void GraphDraftsMatchThePerOpDrafterOnMetal(string variant) => DraftsMatch(BackendType.GgmlMetal, variant);
 
     [MlxTheory]
@@ -500,6 +503,7 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash-yarn")]
     [InlineData("dflash-perlayer")]
     [InlineData("dflash-scaled")]
+    [InlineData("dflash-wide")]
     public void GraphDraftsMatchTheFusedDrafterOnGgmlCuda(string variant) => DraftsMatch(BackendType.GgmlCuda, variant);
 
     /// <summary>Speculation with the graph drafter emits plain greedy decoding's stream, on the Qwen 3.5 trunk and on Qwen 3.8
@@ -1307,6 +1311,10 @@ public sealed class GraphBlockDraftTests : IDisposable
                     Causal = new[] { true, true, false }, Sliding = new[] { true, true, false }, RopeSections = new[] { 32, 0, 0, 0 },
                     ContextLength = 48, MaskSlots = true,
                 }),
+            // A 128-row ring the test's positions never wrap, its lone blocks attending only the slots written so far
+            // (StandardDecoderModel.DFlashRingAttentionSlots, with a 16-position granule: DraftsMatch), against the per-op drafter's
+            // whole ring.
+            "dflash-wide" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 96),
             // The Nemotron-3.5-Bolt-E4B drafter's dflash.embedding_scale (its trunk's sqrt(hidden)).
             "dflash-scaled" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 16,
                 perLayer: new Qwen4ExpSyntheticModelBuilder.DFlashLayout { EmbeddingScale = 2.5f }),
@@ -1325,7 +1333,8 @@ public sealed class GraphBlockDraftTests : IDisposable
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         var (target, draft) = Fixtures(variant);
-        using var graph = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft) { GraphBlockDraftOnMetalForTests = true };
+        using var graph = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft)
+            { GraphBlockDraftOnMetalForTests = true, DFlashRingWindowStepForTests = variant == "dflash-wide" ? 16 : 0 };
         if (!ringKernel && graph.GraphExecutorForTests is TensorSharp.Cuda.CudaGraphExecutor cuda) cuda.RingAttentionDisabledForTests = true;
         using var perOp = new Qwen35RuntimeModel(target, reference ?? backend, 1, null, 1, draft) { GraphBlockDraftDisabledForTests = true };
         // Each block's slots as the two drafters decided them, to tell a near-tie from a real difference.
@@ -1333,7 +1342,7 @@ public sealed class GraphBlockDraftTests : IDisposable
         string label = $"{backend} {variant}";
         Assert.True(graph.HasDFlash && perOp.HasDFlash, $"{label}: the drafter did not attach");
         // A full-attention drafter's ring holds the trunk's context (no wrap in these cycles); the others' 32 rows wrap.
-        Assert.Equal(graph.DFlashSettings.HasFullLayers ? graph.DFlashSettings.RingRows : 32, graph.DFlashRingRowsForTests);
+        Assert.Equal(graph.DFlashSettings.HasFullLayers || variant == "dflash-wide" ? graph.DFlashSettings.RingRows : 32, graph.DFlashRingRowsForTests);
 
         var trunk = (ISpeculativeModel)graph;
         var drafters = new IDraftHead[] { graph, perOp };

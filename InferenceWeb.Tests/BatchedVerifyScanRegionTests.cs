@@ -182,6 +182,31 @@ public sealed class BatchedVerifyScanRegionTests : IDisposable
         Assert.Equal(0, Apart(Measure(packed: false), Measure(packed: true)));
     }
 
+    /// <summary>Qwen3.5's verify commits take the resident copy too (Qwen35RuntimeModel.UsesResidentStateCommit): the bytes of
+    /// the per-slot commit graphs, a lone request's windows (the speculating server's) and four requests' together.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void Qwen35ResidentSnapshotCommitMatchesThePerSlotGraphs(int requests)
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        string path = new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true, Width = 1024 }
+            .Write(Path.Combine(_dir, "q35-resident-commit.gguf"));
+        int[] lanes = Enumerable.Range(0, requests).ToArray();
+        List<float[]>[] perSlot;
+        using (var model = new Qwen35RuntimeModel(path, BackendType.GgmlCuda) { ResidentStateCommitDisabledForTests = true })
+        {
+            perSlot = Run(model, lanes);
+            Assert.Equal(0, model.ResidentStateCommitBatches);
+        }
+        using (var model = new Qwen35RuntimeModel(path, BackendType.GgmlCuda))
+        {
+            var batched = Run(model, lanes);
+            Assert.Equal(Kept.Length, model.ResidentStateCommitBatches);
+            for (int i = 0; i < lanes.Length; i++) Assert.Equal(0, Apart(perSlot[i], batched[i]));
+        }
+    }
+
     [GgmlFact(BackendType.GgmlCuda)]
     public void ResidentSnapshotCommitMatchesThePerSlotGraphs()
     {
