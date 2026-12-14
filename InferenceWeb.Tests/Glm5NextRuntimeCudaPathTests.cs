@@ -46,6 +46,59 @@ public sealed class Glm5NextRuntimeCudaPathTests(ITestOutputHelper output) : IDi
     [InlineData("g5n")]
     public void DirectCudaThreeStagesRunEveryStepOnTheDeviceAndReplayTheirDecodeSteps(string fixture) => AssertDevicePaths(fixture, stages: 3);
 
+    /// <summary>
+    /// The pool keys of every selecting step on direct CUDA as one kernel (GraphFusion.SoftmaxGatedPoolKeys, stage S6b), every
+    /// L2 norm (the KDA layers' q and k) as one kernel and every KDA decay as one (GraphFusion.KdaDecay), against their ops on the
+    /// same executor: the kernels keep the ops' arithmetic on this executor, so every output of every frozen case - prompts in the
+    /// dense regime and past the budget in one call and in uneven and aligned calls, the decode steps (recorded and replayed) and
+    /// the speculative script's verify windows and rollbacks - is bit for bit the ops'.
+    /// </summary>
+    [CudaTheory]
+    [InlineData("g5n")]
+    [InlineData("g5n-f32")]
+    public void PoolKeyNormAndDecayKernelsOnDirectCudaAnswerAsTheirOps(string fixture)
+    {
+        foreach (Glm5NextGoldens.CaseSpec spec in Glm5NextGoldens.Cases.Where(c => c.Fixture == fixture))
+        {
+            bool selects = !spec.Name.EndsWith("/decode") && !spec.Name.EndsWith("/greedy");
+            long served = 0, opsServed = 0, norms = 0, opsNorms = 0, decays = 0, opsDecays = 0;
+            var region = Glm5NextRuntimeGoldensTests.RunRuntime(fixture, BackendType.Cuda, _dir, spec.Script,
+                inspect: m =>
+                {
+                    var x = Assert.IsType<CudaGraphExecutor>(m.GraphExecutorForTests);
+                    (served, norms, decays) = (x.SoftmaxGatedPoolKeyRegions, x.L2NormKernels, x.KdaDecayRegions);
+                }).Result;
+            var ops = Glm5NextRuntimeGoldensTests.RunRuntime(fixture, BackendType.Cuda, _dir, spec.Script,
+                prepare: m =>
+                {
+                    var family = (Glm5NextRuntimeModel)m;
+                    family.PoolKeysRegionDisabledForTests = family.KdaDecayRegionDisabledForTests = true;
+                    Assert.IsType<CudaGraphExecutor>(family.GraphExecutorForTests).L2NormKernelDisabledForTests = true;
+                },
+                inspect: m =>
+                {
+                    var x = Assert.IsType<CudaGraphExecutor>(m.GraphExecutorForTests);
+                    (opsServed, opsNorms, opsDecays) = (x.SoftmaxGatedPoolKeyRegions, x.L2NormKernels, x.KdaDecayRegions);
+                }).Result;
+            output.WriteLine($"{spec.Name}: {region.Outputs.Count} outputs, {served} pool-key regions, {norms} L2 norm kernels and {decays} KDA " +
+                $"decays (ops run: {opsServed}, {opsNorms}, {opsDecays})");
+            Assert.True(!selects || served > 0, $"{spec.Name}: no selecting step ran its pool keys as the region");
+            Assert.True(norms > 0, $"{spec.Name}: no L2 norm ran as the kernel");
+            Assert.True(decays > 0, $"{spec.Name}: no KDA decay ran as the region");
+            Assert.Equal(0, opsServed);
+            Assert.Equal(0, opsNorms);
+            Assert.Equal(0, opsDecays);
+            Assert.Equal(ops.Outputs.Count, region.Outputs.Count);
+            for (int i = 0; i < ops.Outputs.Count; i++)
+            {
+                int differ = 0;
+                for (int j = 0; j < ops.Outputs[i].Length; j++)
+                    if (BitConverter.SingleToInt32Bits(ops.Outputs[i][j]) != BitConverter.SingleToInt32Bits(region.Outputs[i][j])) differ++;
+                Assert.True(differ == 0, $"{spec.Name} output {i}: {differ} of {ops.Outputs[i].Length} logits differ from the ops'");
+            }
+        }
+    }
+
     private void AssertDevicePaths(string fixture, int stages)
     {
         // A 48-token prompt (dense), 60 decode steps across the 67-cell budget into the selecting regime, then a 200-token prompt

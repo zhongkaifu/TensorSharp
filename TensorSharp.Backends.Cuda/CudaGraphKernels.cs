@@ -20,7 +20,7 @@ namespace TensorSharp.Cuda
 
         /// <summary>TS_GRAPH_KERNELS_VERSION in tensorsharp_graph_kernels.cu. Bump both for changes to the
         /// required kernel interface. Optional kernels are probed by name.</summary>
-        public const int CurrentVersion = 41;
+        public const int CurrentVersion = 42;
 
         private readonly IntPtr _gatedDeltaNet, _gatedDeltaNetRows4, _gatedDeltaNetScan4, _gatedDeltaNetScan4Kda, _gdnCommit, _softplus, _sqrt, _topk, _topkWide, _argmaxPart, _argmaxMerge, _topkFewPart, _topkFewMerge, _getRows, _getRowsF16, _setRows, _lightningIndexer, _topkMask, _maskCells, _sumRows, _smallMatvec, _countRoutes, _binaryBcast, _hcNorm, _hcPartials, _hcPostPartials, _hcApply, _scaleSilu, _hcGateMix, _hcScatter, _f16ToF32, _f32ToF16, _routeSplit, _waitAdd, _stageCopy, _ssmConv, _ssmScan, _deltaNetPrep, _deltaNetPrepTiled, _gatedRmsNorm, _addRmsNorm, _addRmsNormReg, _sigmoidGate, _repackQ6kTiled, _ropeStrided, _sharedGate, _qsaScores, _qsaSelect, _qsaAttention, _qsaStorePool, _attnPrep, _ringAttn64, _ringAttn128, _ringAttnCombine, _setRowsQ8, _q8ToF32, _dflashConv, _geluErf, _q8WeightToF32;
         private readonly IntPtr[] _gemmQ6kTiled = new IntPtr[4];
@@ -36,6 +36,8 @@ namespace TensorSharp.Cuda
         private readonly IntPtr _qsaPairAttention, _qsaCoalescedAttention, _qsaSelect512, _qsaTiledScores, _qsaWideTiledScores;
         private readonly IntPtr _hcScatterNorm;
         private readonly IntPtr _byteLookup;
+        private readonly IntPtr _poolKeysSoftmaxGated4, _l2Norm, _kdaDecay;
+        private readonly IntPtr[] _groupedQ8Rows = new IntPtr[4];
         private readonly IntPtr _sinkAttnListedF16, _sinkAttnListedF32;
         private readonly IntPtr _rowsNarrowC1, _rowsNarrowC1P, _rowsNarrowC4, _rowsNarrowC4P, _rowsWholeC1, _rowsWholeC1P, _rowsWholeC4,
             _rowsWholeC4P, _rowsTiledR2C16, _rowsTiledR2C32, _rowsPairsR4C16, _rowsFinish;
@@ -102,6 +104,20 @@ namespace TensorSharp.Cuda
             _getRowsF16 = module.GetFunction("ts_graph_get_rows_f16");
             try { _byteLookup = module.GetFunction("ts_graph_byte_lookup_f32"); }
             catch (CudaException ex) when (ex.ErrorCode == 500) { _byteLookup = IntPtr.Zero; }
+            try { _poolKeysSoftmaxGated4 = module.GetFunction("ts_graph_pool_keys_softmax_gated4_f32"); }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { _poolKeysSoftmaxGated4 = IntPtr.Zero; }
+            try { _l2Norm = module.GetFunction("ts_graph_l2_norm_f32"); }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { _l2Norm = IntPtr.Zero; }
+            try { _kdaDecay = module.GetFunction("ts_graph_kda_decay_f32"); }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { _kdaDecay = IntPtr.Zero; }
+            try
+            {
+                _groupedQ8Rows[0] = module.GetFunction("ts_graph_grouped_q8_rows1_f32");
+                _groupedQ8Rows[1] = module.GetFunction("ts_graph_grouped_q8_rows4_f32");
+                _groupedQ8Rows[2] = module.GetFunction("ts_graph_grouped_q8_rows8_f32");
+                _groupedQ8Rows[3] = module.GetFunction("ts_graph_grouped_q8_rows16_f32");
+            }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { Array.Clear(_groupedQ8Rows); }
             _setRows = module.GetFunction("ts_graph_set_rows_f32");
             try { _setRowsHeads = module.GetFunction("ts_graph_set_rows_heads_f32"); }
             catch (CudaException ex) when (ex.ErrorCode == 500) { _setRowsHeads = IntPtr.Zero; }
@@ -899,6 +915,26 @@ namespace TensorSharp.Cuda
             CudaDriverApi.cuLaunchKernel(_setRowsHeads, (uint)count, (uint)heads, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
+        /// <summary>The members a pool of <see cref="LaunchSoftmaxGatedPoolKeys"/> has (GLM-5.3 Flash's kpool).</summary>
+        public const int SoftmaxGatedPoolRatio = 4;
+
+        /// <summary>Whether the loaded image has <see cref="LaunchSoftmaxGatedPoolKeys"/>'s kernel.</summary>
+        public bool TakesSoftmaxGatedPoolKeys => _poolKeysSoftmaxGated4 != IntPtr.Zero;
+
+        /// <summary>GLM-5.3 Flash's pool keys at selection (GraphFusion.SoftmaxGatedPoolKeys): keys [pools][d] F32, pool b's
+        /// channel c the sum over its four members m of key_m[c] * softmax_m(gate_m[c] + ape[m][c]), the members' [key | gate]
+        /// read from <paramref name="cache"/>'s rows (F16 where <paramref name="half"/>, else F32; <paramref name="rowWidth"/>
+        /// values apart) named by <paramref name="members"/> [pools * 4] (I32); ape [4][d] F32.</summary>
+        public void LaunchSoftmaxGatedPoolKeys(IntPtr cache, IntPtr members, IntPtr ape, IntPtr keys, int d, int pools, long rowWidth, bool half,
+            IntPtr stream)
+        {
+            int h = half ? 1 : 0;
+            long total = (long)pools * d;
+            void** args = stackalloc void*[] { &cache, &members, &ape, &keys, &d, &pools, &rowWidth, &h };
+            CudaDriverApi.cuLaunchKernel(_poolKeysSoftmaxGated4, (uint)((total + 255) / 256), 1, 1, 256, 1, 1, 0, stream, (IntPtr)args,
+                IntPtr.Zero).ThrowOnError();
+        }
+
         /// <summary>Most q floats (heads * d) a row of <see cref="LaunchLightningIndexer"/> holds; d &lt;= 256.</summary>
         public const int LightningIndexerMaxQ = 12 * 1024;
 
@@ -994,7 +1030,8 @@ namespace TensorSharp.Cuda
         /// Attention with a sink logit per head over one shared K / V head's listed keys (<see cref="LaunchMaskCells"/>'s cells and
         /// count of each row), each key's mask value added: q [rows, heads, d] at <paramref name="qRow"/> / <paramref name="qHead"/>
         /// floats apart, k and v rows (F16 when <paramref name="half"/>, else F32) <paramref name="kPitch"/> / <paramref name="vPitch"/>
-        /// elements apart, mask [rows, nkv], out [rows, heads, d]. d a multiple of 32, at most 512.
+        /// elements apart, mask [rows, nkv], out [rows, heads, d]. d a multiple of 32, at most 512. Null <paramref name="cells"/>: a
+        /// row's keys are cells 0 .. count - 1; null <paramref name="mask"/>: every listed key's mask is 0 (nothing added).
         /// </summary>
         public void LaunchSinkAttentionListed(IntPtr q, IntPtr k, IntPtr v, IntPtr mask, IntPtr cells, IntPtr count, IntPtr sinks, IntPtr output,
             int rows, int heads, int d, int nkv, long qRow, long qHead, long kPitch, long vPitch, float scale, bool half, IntPtr stream)
@@ -1190,6 +1227,46 @@ namespace TensorSharp.Cuda
             void** args = stackalloc void*[] { &streamIn, &block, &inject, &output, &rows, &n, &hc };
             long total = (long)rows * hc * n;
             CudaDriverApi.cuLaunchKernel(_hcScatter, (uint)((total + 255) / 256), 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
+        /// <summary>The most rows <see cref="LaunchGroupedQ8Rows"/> takes (a verify window's).</summary>
+        public const int GroupedQ8MaxRows = 16;
+
+        /// <summary>Whether the loaded image has <see cref="LaunchGroupedQ8Rows"/>'s kernels.</summary>
+        public bool TakesGroupedQ8Rows => _groupedQ8Rows[3] != IntPtr.Zero;
+
+        /// <summary>A Q8_0 weight in <paramref name="groups"/> groups of <paramref name="n"/> rows of <paramref name="k"/> values
+        /// (k % 128 == 0) times each group's <paramref name="rows"/> rows of x [groups][rows][k] F32 (at most
+        /// <see cref="GroupedQ8MaxRows"/>), the weight dequantized exactly and the activations F32: y [groups][rows][n].</summary>
+        public void LaunchGroupedQ8Rows(IntPtr w, IntPtr x, IntPtr y, int k, int n, int groups, int rows, IntPtr stream)
+        {
+            if (rows < 1 || rows > GroupedQ8MaxRows || k % 128 != 0)
+                throw new ArgumentOutOfRangeException(nameof(rows), $"a grouped Q8_0 product of {rows} rows of {k} values");
+            IntPtr fn = _groupedQ8Rows[rows == 1 ? 0 : rows <= 4 ? 1 : rows <= 8 ? 2 : 3];
+            void** args = stackalloc void*[] { &w, &x, &y, &k, &n, &rows };
+            CudaDriverApi.cuLaunchKernel(fn, (uint)((n + 7) / 8), (uint)groups, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
+        /// <summary>Whether the loaded image has <see cref="LaunchKdaDecay"/>'s kernel.</summary>
+        public bool TakesKdaDecay => _kdaDecay != IntPtr.Zero;
+
+        /// <summary>GLM-5.3 Flash's KDA log decay (GraphFusion.KdaDecay): y = lb * sigmoid(-((f + dt) * a)), f and y
+        /// [rows][heads * d] (<paramref name="n"/> values), dt [heads * d], a [heads]; the ops' arithmetic.</summary>
+        public void LaunchKdaDecay(IntPtr f, IntPtr dt, IntPtr a, IntPtr y, int d, int heads, long n, float lb, IntPtr stream)
+        {
+            void** args = stackalloc void*[] { &f, &dt, &a, &y, &d, &heads, &n, &lb };
+            CudaDriverApi.cuLaunchKernel(_kdaDecay, (uint)((n + 255) / 256), 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
+        /// <summary>Whether the loaded image has <see cref="LaunchL2Norm"/>'s kernel.</summary>
+        public bool TakesL2Norm => _l2Norm != IntPtr.Zero;
+
+        /// <summary>ggml_l2_norm over <paramref name="rows"/> contiguous rows of <paramref name="cols"/> floats in one launch, the
+        /// ops' arithmetic (squares, ts_graph_sum_rows_f32's sum, the square root, the clamp to eps, the division).</summary>
+        public void LaunchL2Norm(IntPtr x, IntPtr y, int rows, int cols, float eps, IntPtr stream)
+        {
+            void** args = stackalloc void*[] { &x, &y, &cols, &eps };
+            CudaDriverApi.cuLaunchKernel(_l2Norm, (uint)rows, 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
         /// <summary>ggml_sum_rows over <paramref name="rows"/> contiguous rows of <paramref name="cols"/> floats.</summary>

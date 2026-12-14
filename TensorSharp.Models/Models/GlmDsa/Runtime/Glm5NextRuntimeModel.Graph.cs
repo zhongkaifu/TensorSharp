@@ -89,10 +89,17 @@ namespace TensorSharp.Models
             int qkvAll = step.Op(GraphOp.Concat, [step.Op(GraphOp.Concat, [q, k], [0]), v], [0]);                 // [channels, rows]
 
             int decay = step.MatMul(LayerName(layer, "ssm_f_b.weight"), step.MatMul(LayerName(layer, "ssm_f_a.weight"), normed));
-            decay = step.Op(GraphOp.Add, decay, step.Weight(LayerName(layer, "ssm_dt.bias")));
-            decay = step.Op(GraphOp.Mul, step.Reshape(decay, d, heads, rows), step.Reshape(step.Weight(LayerName(layer, "ssm_a")), 1, heads, 1));
+            int dtBias = step.Weight(LayerName(layer, "ssm_dt.bias")), ssmA = step.Weight(LayerName(layer, "ssm_a"));
+            // One region (GraphFusion.KdaDecay): an executor with its kernel (direct CUDA) runs the five element-wise ops in one pass.
+            bool decayRegion = !KdaDecayRegionDisabledForTests;
+            if (decayRegion)
+                step.BeginFused(GraphFusion.KdaDecay, stackalloc[] { decay, dtBias, ssmA }, stackalloc long[] { d, heads },
+                    stackalloc[] { p.GateLowerBound });
+            decay = step.Op(GraphOp.Add, decay, dtBias);
+            decay = step.Op(GraphOp.Mul, step.Reshape(decay, d, heads, rows), step.Reshape(ssmA, 1, heads, 1));
             decay = step.Op(GraphOp.Sigmoid, step.Op(GraphOp.Scale, stackalloc[] { decay }, default, stackalloc[] { -1f }));
             int logDecay = step.Op(GraphOp.Scale, stackalloc[] { decay }, default, stackalloc[] { p.GateLowerBound });   // [d, heads, rows]
+            if (decayRegion) step.EndFused(stackalloc[] { logDecay });
             int betaAll = step.Op(GraphOp.Sigmoid, step.MatMul(LayerName(layer, "ssm_beta.weight"), normed));          // [heads, rows]
             int gateAll = step.MatMul(LayerName(layer, "ssm_g_b.weight"), step.MatMul(LayerName(layer, "ssm_g_a.weight"), normed));
             int convW = step.TensorWeight(_convKernels[layer], p.ConvKernel, channels);
@@ -133,6 +140,9 @@ namespace TensorSharp.Models
             }
             return step.MatMul(LayerName(layer, "attn_output.weight"), output);
         }
+
+        /// <summary>Tests: the KDA decay runs as its ops on every executor (no <see cref="GraphFusion.KdaDecay"/> region).</summary>
+        internal bool KdaDecayRegionDisabledForTests { get; set; }
 
         /// <summary>The L2 norm's floor on q and k: x / max(|x|, 1e-6) (the reference's constant, not the model's eps).</summary>
         private const float KdaL2Eps = 1e-6f;
@@ -282,8 +292,18 @@ namespace TensorSharp.Models
             int pools = (keys + ratio - 1) / ratio;
             PooledSelectionPlan plan = PooledSelectionPlanFor(step, s, ratio, keys, count, stridedKeys: false, poolsAtSelection: true);
             int ape = step.Weight(LayerName(layer, "indexer_compressor_ape.weight"));
-            int pooled = PooledKeysAtSelection(step, PooledKeyCache(step, layer, s), PooledKeyCacheFormat, step.Slots[s].Capacity,
+            int cache = PooledKeyCache(step, layer, s);
+            // The pool keys as one region (GraphFusion.SoftmaxGatedPoolKeys): an executor with a kernel for it (direct CUDA)
+            // pools every visible pool in one pass over the cached rows, where the ops gather the members, move them slot-major
+            // and run the softmax and sum as launches over every pool's four values (S6's depth profile: 13.6 ms of a 50 ms step
+            // at 8K keys, against the legacy engine's 0.3 ms); every other executor runs the ops.
+            bool region = !PoolKeysRegionDisabledForTests;
+            if (region)
+                step.BeginFused(GraphFusion.SoftmaxGatedPoolKeys, stackalloc[] { cache, plan.Members, ape },
+                    stackalloc long[] { d, ratio, pools, 2L * d }, default);
+            int pooled = PooledKeysAtSelection(step, cache, PooledKeyCacheFormat, step.Slots[s].Capacity,
                 2L * d, d, plan, pools, members => GraphPooledKeys.SoftmaxGated(step, members, d, ratio, pools, ape));
+            if (region) step.EndFused(stackalloc[] { pooled });
             MlaNodes nodes = MlaOf(step, layer);
             long first = step.First[s];
             int query = step.Sequences == 1 ? nodes.IndexerQuery
@@ -293,5 +313,9 @@ namespace TensorSharp.Models
             return EmitPooledSelection(step, mask, step.Reshape(query, d, heads, count), pooled, weights, plan, ratio, pools, p.IndexerTopK,
                 count, out _, out _);
         }
+
+        /// <summary>Tests: the pool keys run as their ops on every executor (no <see cref="GraphFusion.SoftmaxGatedPoolKeys"/>
+        /// region).</summary>
+        internal bool PoolKeysRegionDisabledForTests { get; set; }
     }
 }

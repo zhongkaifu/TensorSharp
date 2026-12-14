@@ -1974,6 +1974,152 @@ namespace TensorSharp.Cuda
         internal long QsaKeysRegions { get; private set; }
 
         /// <summary>
+        /// GLM-5.3 Flash's pool keys at selection (<see cref="GraphFusion.SoftmaxGatedPoolKeys"/>) in one launch
+        /// (ts_graph_pool_keys_softmax_gated4_f32: a thread a pool's channel, its four members' [key | gate] read from their cache
+        /// rows) with the region's ops' arithmetic on this executor, so the keys are the ops' bits. The ops gathered every member,
+        /// moved the keys and gates slot-major and ran the add, the softmax, the products and the sum as launches over every
+        /// pool's four values, ts_softmax_f32 and ts_graph_sum_rows_f32 a 256-thread block each (S6's depth profile: 13.6 ms of
+        /// a 50 ms decode step at 8K keys, against the legacy engine's fused 0.3 ms). The members are read on the device, so a
+        /// recorded step replays. Declined (the ops run) unless the pools have four members, the cache is F16 or F32 rows and
+        /// the embedding a plain F32 [R, d].
+        /// </summary>
+        private bool TrySoftmaxGatedPoolKeys(Tensor[] inputs, long[] ip, Tensor[] results)
+        {
+            CudaGraphKernels kernels = Kernels;
+            if (kernels is not { TakesSoftmaxGatedPoolKeys: true } || inputs.Length < 3 || ip == null || ip.Length < 4 || results.Length < 1)
+                return false;
+            Tensor cache = inputs[0], members = inputs[1], ape = inputs[2];
+            long d = ip[0], ratio = ip[1], pools = ip[2], rowWidth = ip[3];
+            if (ratio != CudaGraphKernels.SoftmaxGatedPoolRatio || d < 1 || pools < 1 || rowWidth < 2 * d || pools * d > int.MaxValue
+                || !DeviceInts(members) || members.ElementCount() != ratio * pools
+                || ape == null || ape.Storage is not CudaStorage || ape.ElementType != DType.Float32 || !ape.IsContiguous()
+                || ape.ElementCount() != ratio * d
+                || cache?.Storage is not CudaStorage || !cache.IsContiguous() || cache.ElementType is not (DType.Float16 or DType.Float32)
+                || cache.ElementCount() % rowWidth != 0)
+                return false;
+            ReadNow(cache);
+            ReadNow(members);
+            ReadNow(ape);
+            var keys = new Tensor(Allocator, DType.Float32, pools, 1, d);
+            bool half = cache.ElementType == DType.Float16;
+            Launch(new[] { cache, members, ape }, keys, (k, stream) => k.LaunchSoftmaxGatedPoolKeys(Ptr(cache), Ptr(members), Ptr(ape),
+                Ptr(keys), (int)d, (int)pools, rowWidth, half, stream));
+            results[0] = keys;
+            SoftmaxGatedPoolKeyRegions++;
+            return true;
+        }
+
+        /// <summary>Pool keys made as <see cref="TrySoftmaxGatedPoolKeys"/> (tests check the region engaged).</summary>
+        internal long SoftmaxGatedPoolKeyRegions { get; private set; }
+
+        /// <summary>
+        /// A Sinkhorn hyper-connection site's read whose block takes its own pre gate (<see cref="GraphFusion.SinkhornHcRead"/>,
+        /// GLM-5.3 Flash) on the legacy direct engine's two kernels (GlmCudaEngine.HcPre: ts_dsv4_hc_mix_partials_f32, each mix's
+        /// partial products with the site's fn - Q8_0 blocks or F32, dequantized against the F32 streams - and the streams'
+        /// partial sum of squares a 512-value slice; ts_dsv4_hc_pre_finish_f32, per row the mixes from the partials in slice
+        /// order times the streams' inverse RMS, the gates and the Sinkhorn mix, the streams collapsed by the pre gate and RMS
+        /// normed with the block's weight), in place of the ops' eleven launches (the streams' norm, their q8_1 copy, the mixes'
+        /// q8_1 product, five elementwise ops, the gates' kernel, the collapse and the block's norm; S6b's profile: 48 against the
+        /// legacy's 29 us a site, 90 sites a decode step). The legacy engine's arithmetic, not the ops': the mixes are F32 products
+        /// of the unnormed streams scaled after (the ops' q8_1 product of the normed streams rounds the activations to 8 bits),
+        /// as direct CUDA's MLA rows take the legacy's (D38). Each row's sums run in one order whatever the row count, so a verify
+        /// row is the decode row at its position. Declined (the ops run) unless hc = 4 with 24 mixes, the streams' width is a
+        /// multiple of the 512-value slice, fn is resident in Q8_0 blocks (or an F32 [24, hc · n] tensor) and the rest plain F32.
+        /// </summary>
+        private bool TrySinkhornHcRead(Tensor[] inputs, IGraphWeight[] weights, long[] ip, float[] fp, Tensor[] results)
+        {
+            if (HcReadRegionDisabledForTests || inputs.Length < 5 || ip == null || ip.Length < 3 || fp == null || fp.Length < 2 || results.Length < 3)
+                return false;
+            long n = ip[0];
+            int hc = (int)ip[1], iters = (int)ip[2];
+            long flat = hc * n;
+            Tensor x = inputs[0], scale = inputs[2], baseW = inputs[3], norm = inputs[4];
+            if (hc != 4 || iters < 1 || n < 1 || flat % Dsv4Kernels.HcSlice != 0 || flat > int.MaxValue
+                || !AllF32OnDevice(x, scale, baseW, norm) || !Contiguous(x, scale, baseW, norm)
+                || x.ElementCount() % flat != 0 || scale.ElementCount() < 3 || baseW.ElementCount() != 24 || norm.ElementCount() != n)
+                return false;
+            long rows = x.ElementCount() / flat;
+            if (rows < 1 || rows > int.MaxValue) return false;
+            var cuda = (CudaAllocator)Allocator;
+            IntPtr fn;
+            int wtype;
+            Tensor fnTensor = null;
+            if (weights[1] is IGraphWeight w)
+            {
+                if (w.Format != 8 || w.Ne0 != flat || w.Ne1 != 24 || w.Ne2 > 1 || w.CacheKey == IntPtr.Zero) return false;
+                if (!CudaGraphCapture.IsCapturing(cuda))
+                    CudaQuantizedOps.TryEnsureResident(cuda, w.CacheKey, w.Data, w.Format, w.Ne0, w.Ne1, w.Bytes, out _, out _);
+                if (!CudaQuantizedOps.TryGetResidentDevicePtr(cuda, w.CacheKey, out fn, out wtype) || wtype != 8) return false;
+            }
+            else if (inputs[1] is { } t && t.Storage is CudaStorage && t.ElementType == DType.Float32 && t.IsContiguous()
+                && t.ElementCount() == 24 * flat && t.Sizes[^1] == flat)
+            {
+                fnTensor = t;
+                fn = IntPtr.Zero;
+                wtype = 0;
+            }
+            else return false;
+            Dsv4Kernels dk = DeepSeekKernels;
+            if (dk == null) return false;
+            for (int i = 0; i < 5; i++)
+                if (inputs[i] is { } operand) ReadNow(operand);
+            int slices = (int)(flat / Dsv4Kernels.HcSlice);
+            var cur = new Tensor(Allocator, DType.Float32, rows, n);
+            var post = new Tensor(Allocator, DType.Float32, rows, hc);
+            var comb = new Tensor(Allocator, DType.Float32, rows, hc, hc);
+            using var pre = new Tensor(Allocator, DType.Float32, rows, hc);
+            using var partials = new Tensor(Allocator, DType.Float32, rows * slices * Dsv4Kernels.HcPartialFloats);
+            Tensor[] reads = fnTensor == null ? new[] { x, scale, baseW, norm } : new[] { x, scale, baseW, norm, fnTensor };
+            LaunchDsv4(reads, new[] { partials, pre, post, comb, cur }, (k, stream) =>
+            {
+                IntPtr fnPtr = fnTensor != null ? Ptr(fnTensor) : fn;
+                k.HcMixPartials(x, fnPtr, wtype, partials, (int)flat, (int)rows, stream);
+                k.HcPreFinish(partials, slices, x, Ptr(scale), Ptr(baseW), Ptr(norm), pre, post, comb, null, false, null, cur, (int)n, (int)rows,
+                    iters, fp[1], fp[0], stream);
+            }, dk);
+            results[0] = cur;
+            results[1] = post;
+            results[2] = comb;
+            HcReadRegions++;
+            return true;
+        }
+
+        /// <summary>
+        /// GLM-5.3 Flash's KDA log decay (<see cref="GraphFusion.KdaDecay"/>: lb · sigmoid(-((f + dt) · a))) in one launch
+        /// (ts_graph_kda_decay_f32) with the five ops' arithmetic, so the decay is their bits: the bias add, the per-head product,
+        /// the negation, the sigmoid and the scale had taken five launches a KDA layer and step (S6b's profile: 6.6 us).
+        /// Declined (the ops run) unless every operand is a plain F32 tensor of the region's widths.
+        /// </summary>
+        private bool TryKdaDecay(Tensor[] inputs, long[] ip, float[] fp, Tensor[] results)
+        {
+            CudaGraphKernels kernels = Kernels;
+            if (kernels is not { TakesKdaDecay: true } || inputs.Length < 3 || ip == null || ip.Length < 2 || fp == null || fp.Length < 1
+                || results.Length < 1)
+                return false;
+            Tensor f = inputs[0], dt = inputs[1], a = inputs[2];
+            long d = ip[0], heads = ip[1], width = d * heads;
+            if (d < 1 || heads < 1 || !AllF32OnDevice(f, dt, a) || !Contiguous(f, dt, a) || dt.ElementCount() != width
+                || a.ElementCount() != heads || f.ElementCount() % width != 0 || width > int.MaxValue)
+                return false;
+            for (int i = 0; i < 3; i++) ReadNow(inputs[i]);
+            long rows = f.ElementCount() / width;
+            var y = new Tensor(Allocator, DType.Float32, rows, heads, d);
+            Launch(new[] { f, dt, a }, y, (k, stream) => k.LaunchKdaDecay(Ptr(f), Ptr(dt), Ptr(a), Ptr(y), (int)d, (int)heads, f.ElementCount(), fp[0], stream));
+            results[0] = y;
+            KdaDecayRegions++;
+            return true;
+        }
+
+        /// <summary>KDA decays run as <see cref="TryKdaDecay"/> (tests).</summary>
+        internal long KdaDecayRegions { get; private set; }
+
+        /// <summary>Hyper-connection reads run as <see cref="TrySinkhornHcRead"/> (tests check the region engaged).</summary>
+        internal long HcReadRegions { get; private set; }
+
+        /// <summary>Tests: Sinkhorn hyper-connection reads run as their ops on this executor.</summary>
+        internal bool HcReadRegionDisabledForTests { get; set; }
+
+        /// <summary>
         /// A step's query/key prep and K/V cache writes (<see cref="GraphFusion.AttentionPrep"/>) in one launch
         /// (ts_graph_attn_prep_f32: a warp per query, key and value head of each row, the direct engines' ts_q35_attn_prep /
         /// ts_q4e_attn_prep layout) with the ops' arithmetic: each head read where the projection put it, ts_rmsnorm_f32's weighted
@@ -2399,6 +2545,28 @@ namespace TensorSharp.Cuda
             return result;
         }
 
+        /// <summary>ggml_l2_norm as one kernel with the arithmetic of the base's five ops (the squares, ts_graph_sum_rows_f32's
+        /// sum, the square root, the clamp, the division), so its rows are theirs bit for bit: a GLM-5.3 Flash KDA layer's q and k
+        /// norms had taken ten launches a layer and step (S6b's profile).</summary>
+        protected override Tensor L2Norm(Tensor x, float eps)
+        {
+            CudaGraphKernels kernels = Kernels;
+            long cols = x.Sizes[^1], rows = x.ElementCount() / Math.Max(1, cols);
+            if (L2NormKernelDisabledForTests || kernels is not { TakesL2Norm: true } || x.Storage is not CudaStorage || !x.IsContiguous()
+                || x.ElementType != DType.Float32 || cols < 1 || cols > int.MaxValue || rows < 1 || rows > int.MaxValue)
+                return base.L2Norm(x, eps);
+            var result = new Tensor(Allocator, DType.Float32, x.Sizes);
+            Launch(new[] { x }, result, (k, stream) => k.LaunchL2Norm(Ptr(x), Ptr(result), (int)rows, (int)cols, eps, stream));
+            L2NormKernels++;
+            return result;
+        }
+
+        /// <summary>L2 norms run as <see cref="L2Norm"/>'s one kernel (tests).</summary>
+        internal long L2NormKernels { get; private set; }
+
+        /// <summary>Tests: L2 norms run as the base's ops on this executor.</summary>
+        internal bool L2NormKernelDisabledForTests { get; set; }
+
         /// <summary>ggml_sqrt as one kernel (the CUDA ops have no pow).</summary>
         protected override Tensor Sqrt(Tensor x)
         {
@@ -2492,6 +2660,9 @@ namespace TensorSharp.Cuda
             GraphFusion.AdaLnModulate or GraphFusion.GatedResidual => ServesDitModulation,
             GraphFusion.FullAttention or GraphFusion.HeadRotary => ((CudaAllocator)Allocator).Kernels != null,
             GraphFusion.PairRotaryAttention => ServesDitAttention,
+            GraphFusion.SoftmaxGatedPoolKeys => Kernels is { TakesSoftmaxGatedPoolKeys: true },
+            GraphFusion.SinkhornHcRead => !HcReadRegionDisabledForTests,
+            GraphFusion.KdaDecay => Kernels is { TakesKdaDecay: true },
             _ => false,
         };
 
@@ -2526,6 +2697,9 @@ namespace TensorSharp.Cuda
             if (kind == GraphFusion.FullAttention) return TryFullAttention(inputs, fp, results);
             if (kind == GraphFusion.HeadRotary) return TryHeadRotary(inputs, ip, fp, results);
             if (kind == GraphFusion.PairRotaryAttention) return TryPairRotaryAttention(inputs, ip, fp, results);
+            if (kind == GraphFusion.SoftmaxGatedPoolKeys) return TrySoftmaxGatedPoolKeys(inputs, ip, results);
+            if (kind == GraphFusion.SinkhornHcRead) return TrySinkhornHcRead(inputs, weights, ip, fp, results);
+            if (kind == GraphFusion.KdaDecay) return TryKdaDecay(inputs, ip, fp, results);
             CudaGraphKernels kernels = Kernels;
             if (kernels == null || Array.Exists(inputs, t => t == null || t.Storage is not CudaStorage || t.ElementType != DType.Float32))
                 return false;
@@ -5992,6 +6166,42 @@ namespace TensorSharp.Cuda
         /// layer, ~0.75 ms a step on four A40s). Elsewhere (a drafter's weight, F32 products, a weight not resident in ggml's
         /// layout, other formats at decode size) the base's group-by-group products.
         /// </summary>
+        /// <summary>
+        /// A grouped product that asks for F32 operands (<see cref="GraphProductPrecision.F32Operands"/>: GLM-5.3 Flash's latent head
+        /// products attn_k_b and attn_v_b, a group a head, at decode size) over a Q8_0 weight's blocks as they are, each value
+        /// dequantized exactly and the activations F32 (CudaGraphKernels.LaunchGroupedQ8Rows: a warp an output row, every row's
+        /// products summed in one order whatever the row count). The family had taken them as F32 tensors (decision D19: the
+        /// dequantized blocks, the same values) through cuBLAS's batched F32 mat-vec, 33.5 MB a product read at 52 us on an A40;
+        /// the blocks are 8.9 MB. Null (the usual grouped product) past <see cref="CudaGraphKernels.GroupedQ8MaxRows"/> rows,
+        /// for another format or shape, or a module without the kernels.
+        /// </summary>
+        private Tensor TryGroupedQ8F32(IGraphWeight weight, long groupRows, long groups, long columns, Tensor x, RunState run)
+        {
+            var cuda = (CudaAllocator)Allocator;
+            CudaGraphKernels kernels = Kernels;
+            long k = weight.Ne0;
+            if (kernels is not { TakesGroupedQ8Rows: true } || weight.Format != 8 || columns > CudaGraphKernels.GroupedQ8MaxRows
+                || k % 128 != 0 || groupRows > int.MaxValue || groups > 65535 || x.ElementCount() != groups * columns * k)
+                return null;
+            if (!CudaQuantizedOps.TryGetResidentDevicePtr(cuda, weight.CacheKey, out IntPtr wPtr, out int type) || type != 8)
+            {
+                // Made resident at the eager run before a recording; a recording that finds it missing runs unrecorded (the
+                // usual grouped product rounds the activations to q8_1: not the program's F32 operands).
+                if (CudaGraphCapture.IsCapturing(cuda))
+                    throw new CudaGraphCaptureAbortedException("a grouped F32-operand product's Q8_0 weight is made resident outside a recording");
+                return null;
+            }
+            ReadNow(x);
+            Tensor xc = x.IsContiguous() ? x : run.Keep(Ops.NewContiguous(x));
+            var y = new Tensor(Allocator, DType.Float32, groups, columns, groupRows);
+            Launch(new[] { xc }, y, (kn, stream) => kn.LaunchGroupedQ8Rows(wPtr, Ptr(xc), Ptr(y), (int)k, (int)groupRows, (int)groups, (int)columns, stream));
+            GroupedQ8F32Products++;
+            return y;
+        }
+
+        /// <summary>Grouped products run as <see cref="TryGroupedQ8F32"/> (tests, probes).</summary>
+        internal long GroupedQ8F32Products { get; private set; }
+
         protected override Tensor GroupedWeightProduct(IGraphWeight weight, long groupRows, long groups, Tensor x, RunState run, bool exactRows)
         {
             var cuda = (CudaAllocator)Allocator;
@@ -6003,6 +6213,8 @@ namespace TensorSharp.Cuda
                 return base.GroupedWeightProduct(weight, groupRows, groups, x, run, exactRows);
             if (!CudaGraphCapture.IsCapturing(cuda))
                 CudaQuantizedOps.TryEnsureResident(cuda, weight.CacheKey, weight.Data, weight.Format, k, weight.Ne1, weight.Bytes, out _, out _);
+            if (ProductOperandsF32Requested && TryGroupedQ8F32(weight, groupRows, groups, columns, x, run) is { } f32Operands)
+                return f32Operands;
             Dsv4Kernels dk = null;
             bool decode = columns <= DenseDecodeRows;
             if (!CudaQuantizedOps.TryGetResidentDevicePtr(cuda, weight.CacheKey, out IntPtr wPtr, out int type) || type != weight.Format

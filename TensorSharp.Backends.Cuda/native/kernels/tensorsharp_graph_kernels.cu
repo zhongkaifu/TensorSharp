@@ -13,7 +13,7 @@
 #include <stdint.h>
 #include <float.h>
 
-#define TS_GRAPH_KERNELS_VERSION 41
+#define TS_GRAPH_KERNELS_VERSION 42
 
 extern "C" __global__ void ts_graph_caps(int* out)
 {
@@ -894,20 +894,22 @@ __device__ __forceinline__ void ts_graph_sink_attn_listed(const float* __restric
 #pragma unroll
     for (int i = 0; i < 16; ++i) qReg[i] = i < dpl ? qr[lane * dpl + i] : 0.0f;
     const int n = count[t];
-    const int* list = cells + (size_t)t * nkv;
-    const float* mrow = mask + (size_t)t * nkv;
+    // Null cells: the row's keys are cells 0 .. n - 1 in order; null mask: every listed key's mask is 0 (a causal row's), so the
+    // score is the scaled product alone (adding the 0 changes no value the softmax reads). Neither is then read per key.
+    const int* list = cells != nullptr ? cells + (size_t)t * nkv : nullptr;
+    const float* mrow = mask != nullptr ? mask + (size_t)t * nkv : nullptr;
     float m = -INFINITY, sum = 0.0f, acc[16];
 #pragma unroll
     for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
     for (int i = warp; i < n; i += 8)
     {
-        const int c = list[i];
+        const int c = list != nullptr ? list[i] : i;
         float kReg[16], vReg[16];
         ts_graph_lane_dims(k + c * kPitch, lane, dpl, kReg);
         float part = 0.0f;
 #pragma unroll
         for (int d = 0; d < 16; ++d) part += qReg[d] * kReg[d];
-        const float s = ts_graph_warp_sum(part) * scale + mrow[c];
+        const float s = mrow != nullptr ? ts_graph_warp_sum(part) * scale + mrow[c] : ts_graph_warp_sum(part) * scale;
         if (s > m)
         {
             const float r = expf(m - s);
@@ -4999,3 +5001,151 @@ extern "C" __global__ void __launch_bounds__(TS_GRAPH_ATTN_PREP_WARPS * 32) ts_g
     }
 }
 
+// GLM-5.3 Flash's pool keys at selection (GraphFusion.SoftmaxGatedPoolKeys) for pools of four members: keys[b][c] = sum over
+// the members m of pool b (slot order) of key_m[c] * softmax_m(gate_m[c] + ape[m][c]), each member's [key (d) | gate (d)] read
+// from its cache row members[b * 4 + m] (rows rowWidth values apart, F16 where half != 0, else F32). The region's ops'
+// arithmetic on this executor, each step rounded on its own: the add (ts_graph_binary_bcast_f32), ts_softmax_f32 over the
+// four slots (the max from -FLT_MAX, expf(x - max), the sum in block_reduce_sum's shuffle order (e0 + e2) + (e1 + e3),
+// 1 / sum, each e times it), the products by the keys (ts_binary_f32) and ts_graph_sum_rows_f32's sum ((p0 + p2) + (p1 + p3),
+// then 0 plus the warp's part), so the keys are the ops' bits. Launch: grid ceil(pools * d / 256), block 256.
+extern "C" __global__ void ts_graph_pool_keys_softmax_gated4_f32(const void* __restrict__ cache, const int* __restrict__ members,
+    const float* __restrict__ ape, float* __restrict__ keys, int d, int pools, long long rowWidth, int half)
+{
+    const long long j = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= (long long)pools * d) return;
+    const long long b = j / d;
+    const int c = (int)(j - b * d);
+    float k[4], x[4];
+#pragma unroll
+    for (int m = 0; m < 4; m++)
+    {
+        const long long row = (long long)members[b * 4 + m] * rowWidth;
+        float gate;
+        if (half)
+        {
+            const __half* r = (const __half*)cache + row;
+            k[m] = __half2float(r[c]);
+            gate = __half2float(r[d + c]);
+        }
+        else
+        {
+            const float* r = (const float*)cache + row;
+            k[m] = r[c];
+            gate = r[d + c];
+        }
+        x[m] = __fadd_rn(gate, ape[(long long)m * d + c]);
+    }
+    const float mx = fmaxf(fmaxf(fmaxf(fmaxf(-FLT_MAX, x[0]), x[1]), x[2]), x[3]);
+    float e[4];
+#pragma unroll
+    for (int m = 0; m < 4; m++) e[m] = expf(__fsub_rn(x[m], mx));
+    const float inv = 1.0f / __fadd_rn(__fadd_rn(e[0], e[2]), __fadd_rn(e[1], e[3]));
+    float p[4];
+#pragma unroll
+    for (int m = 0; m < 4; m++) p[m] = __fmul_rn(k[m], __fmul_rn(e[m], inv));
+    keys[j] = __fadd_rn(0.f, __fadd_rn(__fadd_rn(p[0], p[2]), __fadd_rn(p[1], p[3])));
+}
+
+// ggml_l2_norm over contiguous rows of cols floats (y = x / max(|x|, eps)) in one launch, with the arithmetic of the ops the
+// executor otherwise runs (TensorGraphExecutor.L2Norm: ts_binary_f32's squares, ts_graph_sum_rows_f32's sum - each thread's
+// columns in order from 0, the xor tree, then 0 plus each warp's part in order - ts_graph_sqrt_f32, ts_h3_clamp_f32 to
+// [eps, FLT_MAX] and ts_graph_binary_bcast_f32's division), each step rounded on its own, so the rows are the ops' bits.
+// Launch: grid rows, block 256.
+extern "C" __global__ void ts_graph_l2_norm_f32(const float* __restrict__ x, float* __restrict__ y, int cols, float eps)
+{
+    __shared__ float part[8];
+    __shared__ float norm;
+    const float* row = x + (size_t)blockIdx.x * cols;
+    float s = 0.f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x)
+        s = __fadd_rn(s, __fmul_rn(row[c], row[c]));
+    for (int off = 16; off > 0; off >>= 1)
+        s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, off));
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        float t = 0.f;
+        for (int w = 0; w < (int)(blockDim.x >> 5); w++) t = __fadd_rn(t, part[w]);
+        const float n = sqrtf(t);
+        norm = n < eps ? eps : (n > FLT_MAX ? FLT_MAX : n);
+    }
+    __syncthreads();
+    const float n = norm;
+    float* out = y + (size_t)blockIdx.x * cols;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x)
+        out[c] = __fdiv_rn(row[c], n);
+}
+
+// A weight in groups of its rows times each group's own rows of x (GraphStep's grouped product: GLM-5.3 Flash's latent head products,
+// attn_k_b / attn_v_b, a group a head) over decode-size rows, the weight's Q8_0 blocks read as they are and each value dequantized
+// exactly (its block's scale times the int8, exact in F32), the activations F32: y[g][r][j] = sum over i of dq(W[g * n + j][i]) *
+// x[g][r][i]. W: Q8_0 rows of K values (K % 128 == 0), n rows a group; x F32 [groups][rows][K]; y F32 [groups][rows][n]. A warp an
+// output row of a group, its lanes over the row four values at a time (eight lanes a block, four blocks a pass); every row's
+// products accumulated by fused multiply-adds in one order (each lane's four, its passes in order, then the xor tree) whatever the
+// row count, so a verify row is the decode row at its position. Launch: grid (ceil(n / 8), groups), block 256.
+template <int MAXR>
+__device__ __forceinline__ void ts_graph_grouped_q8_rows(const unsigned char* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ y, int K, int n, int rows)
+{
+    const int lane = threadIdx.x & 31;
+    const int g = blockIdx.y;
+    const int j = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (j >= n) return;
+    const int blocks = K >> 5;
+    const unsigned char* wr = w + ((size_t)g * n + j) * (size_t)blocks * 34;
+    float acc[MAXR];
+#pragma unroll
+    for (int r = 0; r < MAXR; ++r) acc[r] = 0.0f;
+    for (int b0 = 0; b0 < blocks; b0 += 4)
+    {
+        const int blk = b0 + (lane >> 3);
+        const unsigned char* bp = wr + (size_t)blk * 34;
+        const float d = __half2float(*reinterpret_cast<const __half*>(bp));
+        const signed char* q = reinterpret_cast<const signed char*>(bp + 2) + (lane & 7) * 4;
+        const float w0 = d * (float)q[0], w1 = d * (float)q[1], w2 = d * (float)q[2], w3 = d * (float)q[3];
+        const int col = blk * 32 + (lane & 7) * 4;
+#pragma unroll
+        for (int r = 0; r < MAXR; ++r)
+        {
+            if (r >= rows) break;
+            const float4 xv = *reinterpret_cast<const float4*>(x + ((size_t)g * rows + r) * K + col);
+            acc[r] = fmaf(w0, xv.x, acc[r]);
+            acc[r] = fmaf(w1, xv.y, acc[r]);
+            acc[r] = fmaf(w2, xv.z, acc[r]);
+            acc[r] = fmaf(w3, xv.w, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < MAXR; ++r)
+    {
+        if (r >= rows) break;
+        const float v = ts_graph_warp_sum(acc[r]);
+        if (lane == 0) y[((size_t)g * rows + r) * n + j] = v;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) ts_graph_grouped_q8_rows1_f32(const unsigned char* w, const float* x, float* y, int K, int n, int rows)
+{ ts_graph_grouped_q8_rows<1>(w, x, y, K, n, rows); }
+extern "C" __global__ void __launch_bounds__(256) ts_graph_grouped_q8_rows4_f32(const unsigned char* w, const float* x, float* y, int K, int n, int rows)
+{ ts_graph_grouped_q8_rows<4>(w, x, y, K, n, rows); }
+extern "C" __global__ void __launch_bounds__(256) ts_graph_grouped_q8_rows8_f32(const unsigned char* w, const float* x, float* y, int K, int n, int rows)
+{ ts_graph_grouped_q8_rows<8>(w, x, y, K, n, rows); }
+extern "C" __global__ void __launch_bounds__(256) ts_graph_grouped_q8_rows16_f32(const unsigned char* w, const float* x, float* y, int K, int n, int rows)
+{ ts_graph_grouped_q8_rows<16>(w, x, y, K, n, rows); }
+
+// GLM-5.3 Flash's KDA log decay (GraphFusion.KdaDecay): y = lb * sigmoid(-((f + dt) * a)) over f [rows][heads * d], dt [heads * d],
+// a [heads], with the ops' arithmetic each step rounded on its own (ts_add_bias_rows_f32's add, ts_graph_binary_bcast_f32's product,
+// ts_scalar_f32's -1, ts_unary_f32's 1 / (1 + expf(-x)), ts_scalar_f32's lb), so the decay is the ops' bits. Launch: grid ceil(n / 256),
+// block 256.
+extern "C" __global__ void ts_graph_kda_decay_f32(const float* __restrict__ f, const float* __restrict__ dt, const float* __restrict__ a,
+    float* __restrict__ y, int d, int heads, long long n, float lb)
+{
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int c = (int)(i % ((long long)d * heads));
+    const float u = __fmul_rn(__fadd_rn(f[i], dt[c]), a[c / d]);
+    const float v = __fmul_rn(u, -1.0f);
+    const float s = 1.0f / (1.0f + expf(-v));
+    y[i] = __fmul_rn(s, lb);
+}

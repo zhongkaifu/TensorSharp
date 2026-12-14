@@ -121,11 +121,11 @@ namespace TensorSharp.Cuda
             if (kc.StorageOffset % align != 0 || vc.StorageOffset % align != 0) return false;
             var cuda = (CudaAllocator)Allocator;
             bool capturing = CudaGraphCapture.IsCapturing(cuda);
-            int cap = (int)kc.Sizes[1];
-            // Kept rows made outside a recording; a recording that finds them missing or short runs unrecorded (it makes them).
+            // Kept rows made outside a recording; a recording that finds them missing or short runs unrecorded (it makes them). A
+            // causal row's keys are cells 0 .. n - 1 with a mask of 0: the kernel reads neither a cell list nor a mask for them
+            // (null), the same scores and softmax as over the listed iota and zeros, without two dependent loads a key.
             Tensor sinks = NoSinks(heads);
-            (Tensor cells, Tensor zeros) = LatentCells(cap);
-            if (sinks == null || cells == null)
+            if (sinks == null)
                 throw new CudaGraphCaptureAbortedException("the latent attention's kept rows are made outside a recording");
             IntPtr dyn = CudaDecodeDynParams.GetActiveDevicePtr(cuda, kc.Storage);
             bool onDevice = dyn != IntPtr.Zero && nq <= CudaDecodeDynParams.WindowRowBlocks;
@@ -136,7 +136,7 @@ namespace TensorSharp.Cuda
             if (onDevice)
             {
                 // Recorded (or run with the step's lengths on the device): each row reads its own attended keys.
-                Launch(new[] { q, kc, vc, cells, zeros, sinks }, new[] { result }, (kn, stream) =>
+                Launch(new[] { q, kc, vc, sinks }, new[] { result }, (kn, stream) =>
                 {
                     for (int r = 0; r < nq; r++)
                     {
@@ -147,7 +147,7 @@ namespace TensorSharp.Cuda
                             try { count = CudaDecodeDynParams.GetActiveDevicePtr(cuda, kc.Storage); }
                             finally { CudaDecodeDynParams.WindowRow(null); }
                         }
-                        kn.LaunchSinkAttentionListed(Ptr(q) + (nint)(r * qRow * sizeof(float)), Ptr(kc), Ptr(vc), Ptr(zeros), Ptr(cells), count, Ptr(sinks),
+                        kn.LaunchSinkAttentionListed(Ptr(q) + (nint)(r * qRow * sizeof(float)), Ptr(kc), Ptr(vc), IntPtr.Zero, IntPtr.Zero, count, Ptr(sinks),
                             Ptr(result) + (nint)((long)r * heads * d * sizeof(float)), 1, heads, d, 0, qRow, qHead, d, d, scale, half, stream);
                     }
                 });
@@ -159,8 +159,8 @@ namespace TensorSharp.Cuda
                 using var count = new Tensor(Allocator, DType.Int32, nq);
                 count.Storage.SetElementsAsInt(0, lengths);
                 // nkv 0: every row reads the same cells and zeros from their start.
-                Launch(new[] { q, kc, vc, cells, zeros, sinks, count }, new[] { result }, (kn, stream) =>
-                    kn.LaunchSinkAttentionListed(Ptr(q), Ptr(kc), Ptr(vc), Ptr(zeros), Ptr(cells), Ptr(count), Ptr(sinks), Ptr(result), nq, heads,
+                Launch(new[] { q, kc, vc, sinks, count }, new[] { result }, (kn, stream) =>
+                    kn.LaunchSinkAttentionListed(Ptr(q), Ptr(kc), Ptr(vc), IntPtr.Zero, IntPtr.Zero, Ptr(count), Ptr(sinks), Ptr(result), nq, heads,
                         d, 0, qRow, qHead, d, d, scale, half, stream));
             }
             LatentAttentions++;

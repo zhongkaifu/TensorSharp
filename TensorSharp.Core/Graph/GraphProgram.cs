@@ -585,6 +585,25 @@ namespace TensorSharp.Graph
         /// <summary>Exact greedy selection over a Q6_K projection using a losslessly prepared screening plane.
         /// Inputs: the ordinary logits node and the packed screening weights. Result: one I32 token ID.</summary>
         Q6ScreenedGreedy = 70,
+        /// <summary>GLM-5.3 Flash's pool keys at selection (the shared pooled selection's at-selection form with
+        /// <c>GraphPooledKeys.SoftmaxGated</c>): for pool b and channel c, the sum over its R members m (slot order) of
+        /// <c>key_m[c] · softmax_m(gate_m[c] + ape[c, m])</c>, each member's [key (d) | gate (d)] read from its row of the indexer
+        /// cache. Inputs: the cache [rowWidth, capacity] (rows from offset 0), the members I32 [R · pools] (a pool's in slot order;
+        /// a pool not complete in the window reads row 0) and the per-slot embedding ape [d, R] (F32). Ip: d, R, pools, rowWidth.
+        /// Result: the pool keys [d, 1, pools] (F32).</summary>
+        SoftmaxGatedPoolKeys = 71,
+        /// <summary>A Sinkhorn hyper-connection site's read whose block takes its own pre gate (GLM-5.3 Flash's blocks:
+        /// <c>SinkhornHyperConnections.Gates</c>, the streams collapsed by the pre gate, then the block's RMS norm): the mixes
+        /// <c>fn · rms(streams)</c>, the gates and the Sinkhorn-normalized stream mix, the streams collapsed and normed with the
+        /// block's norm weight. Inputs: the streams [hc · n, rows], fn [hc · n -> (2 + hc) · hc] (a quantized weight or F32), the
+        /// site's scales [3] and base [(2 + hc) · hc], the block's norm weight [n]. Ip: n, hc, the Sinkhorn rounds. Fp: the RMS
+        /// epsilon (the streams' and the block's), the gates' epsilon. Results: the normed block input [n, rows], the post gate
+        /// [hc, rows] and the stream mix [hc (dst), hc (src), rows].</summary>
+        SinkhornHcRead = 72,
+        /// <summary>GLM-5.3 Flash's KDA per-channel log decay: <c>lb · sigmoid(-((f + dt) · a))</c>, f the low-rank decay product
+        /// [d · heads, rows], dt its bias [d · heads], a the per-head <c>ssm_a</c> [heads]. Inputs: f, dt, a. Ip: d, heads. Fp: lb.
+        /// Result: [d, heads, rows].</summary>
+        KdaDecay = 73,
     }
 
     /// <summary>One recorded entry of a program. Leaves and ops are nodes (numbered in order);
