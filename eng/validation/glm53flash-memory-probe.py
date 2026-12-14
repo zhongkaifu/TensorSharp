@@ -12,7 +12,7 @@ server's own token count), and after every phase records:
   * the validation host's managed-heap line (SIGUSR1 -> "[gcinfo] ..."; the legacy's own host has none),
   * per-GPU used memory: after the phase, and the peak over the phase (nvidia-smi polled every 0.25 s while it runs),
   * while the server loads: its RSS, anonymous and file peaks (/proc status every 0.2 s), each with the log line it followed.
-Phases: loaded, short (one short request), p512 / p16k / p32k (one prompt each, then 64 tokens), c4 (4 x ~512-token prompts x 256
+Phases: loaded, short (one short request), p512 / p16k / p32k (one prompt each, then 64 tokens), c4 / c8 (4 / 8 x ~512-token prompts x 256
 tokens together), c4long (4 x --long-tokens prompts together: admitted, queued or refused - each outcome is recorded with the
 server's answer; the process must still be serving afterwards).
 
@@ -362,6 +362,8 @@ def main():
                     out, rec = {}, bench.Recorder(server)
                     bench.run_plain(server, corpus, rec, out)
                     res = {"memory_samples": rec.samples, "error": out.get("error")}
+                elif phase == "c8":
+                    res = together(server, corpus, 512, "mem-c8", 8, 256)
                 elif phase == "c4long":
                     res = together(server, corpus, args.long_tokens, "mem-c4long", 4, 64)
                 else:
