@@ -1198,6 +1198,47 @@ mmproj (the VM has F16); the vision driver's server part (`image-answers.py`; th
 **the Mac cpu and metal suites at this head** (the shared 4b291631 and 4f3dbbae, the family's 9cdadf7a and D27's policy change ran on
 the VM's pins only): run them before the merge.
 
+### 7.8 S8 + S9 status: multi-GPU, host experts, loading and memory
+
+Branch `wip/glm53-s8s9` (from c754ff3d). Every 4-GPU and real-weight number is from glm-b (4x A40 49,140 MiB), both arms there:
+the legacy is S0-VM's `ts-base` (main 94e7ffdc), the runtime `ts-s8` staged from a named commit; ggml bb877c0c unchanged on every
+tree. The old box (`:22023`) is gone; nothing from it is paired with a glm-b number. Raw record: the ignored
+`artifacts/glm53/s8s9-report.md`, `artifacts/glm53/s8vm/` (old box) and `artifacts/glm53/s8glmb/`.
+
+**The old box's peer path broke a GPU (S8).** `eng/validation/cuda_peer_probe.cu` (no TensorSharp code): the driver reported peer
+access on every pair (`cudaDeviceCanAccessPeer` 1, P2P attribute 1, `nvidia-smi topo -p2p` OK), a copy 0 -> 1 with peer access off
+was correct (13.7 GB/s through the host), and the first copy with peer access enabled failed (`unspecified launch failure`); GPU 1
+then reported "GPU requires reset" and was not recovered (the box was shut down). Peer access stays off on every box; the probe
+keeps its warning and is not run again (D55).
+
+**Tensor parallelism (S8).** Per-rank graphs (8c41e2f5): KDA heads sharded, the MLA heads split, the indexer and HC replicated, the
+absorbed MLA weights made on each rank's device (1bae06ae). Synthetic, against one device: F32 within 2e-7 (managed), 6e-7..1.8e-6
+(ggml_cpu loopback), 1e-5..5e-5 (Metal loopback); Q8_0 by the legacy's own placement spread on the lane (ggml_cpu loopback 3.86e-3;
+ggml_cuda 7.70e-3, glm-b's cuda pin: the legacy's tp 2 parts from its one device by 6.2e-3..7.7e-3, its layer split 2 bit for bit),
+else D16's Q1; a placement bit for bit with one device passes as such (D52). Real weights, `--tp 4` (defaults; the legacy loads it
+on these A40s without a reserve override), teacher-forced NLL 20 x 4,608: legacy 8.588917, runtime 8.578640, ratio 0.998804, t
+-1.12; argmax agreement 0.931; top-10 non-inferiority against the legacy's own ls4 (noise): d -0.0022 (margin 0.0237), forced d
+-0.00076 (margin 0.0129), McNemar 552 / 582 p 0.39: **PASS**. (The legacy's tp4 and ls4 part more from each other: McNemar p
+0.0075.) Speed (§6.2 ABBA x 3) and the greedy cases (D33): pending (jobS, jobC).
+
+**Host experts beside --tp (S8, 3e222315; D50).** The legacy serves `--tp N --n-cpu-moe K`; the runtime refused it. Per-rank graphs
+now pause at the same MoeHostExperts seams (RankedSum: rank 0 carries the host result into the block's partial, the other ranks
+zeros; native `tsg::tp_execute_plans` computes each hosted layer once). Served on ggml_cuda, ggml_vulkan, the loopback ranks and
+the tensor executors; synthetic: equal to one device with the same host experts on every lane (rules printed). A hybrid (stages x
+ranks) beside host experts stays refused: the legacy refuses every hybrid (D51). Real weights (`--tp 4 --n-cpu-moe 4`, both arms):
+pending (jobH). `--tp 2 --n-cpu-moe 24` is not run: about 3 hours of host expert work in one 20 x 4,608 run on glm-b's 32-core
+quota.
+
+**Loading (S9).** The runtime's first `--tp 4` load faulted the whole 137 GB checkpoint into the process (peak RSS 135 GiB, 55 s).
+Now (4fc29be6, 24685307, 8169a947; D53): every rank's shards, expert stacks and whole weights come from the model files through the
+shared loader in one call; the expert stacks (each rank's output rows of every expert, or its input columns of every row) and the
+row-parallel shards are assembled on the devices from file pieces, one read of an expert serving every rank, with no host copy (the
+legacy's native loader's way). Device copies byte for byte the host cut's (GLM tp 2, DeepSeek V4.1 tp 2). Cold loads (page cache
+evicted before every arm, ABBA x 3): pending (jobL).
+
+**Memory (S9).** Pending (jobA: the large anonymous mappings attributed; jobM: §6.3 at 512 / 16K / 32K / C = 4, with and without
+--spec, both arms; the C = 4 x 16K wave).
+
 ## 8. Decisions
 
 Recommendations for the coordinator (D1-D37 decided as each row says; D33-D37 from the VM runs of S3):
@@ -1241,6 +1282,13 @@ Recommendations for the coordinator (D1-D37 decided as each row says; D33-D37 fr
 | D35 | The published mmproj's projector is `glm5v` (unsloth a38483c8), not `glm5next`: D30's refusal turned the real file away | **Confirm f38dec19** (both names; any other projector or width still refused). **Coordinator 2026-12-14: confirmed** |
 | D36 | Shared code changed by the VM runs: `TensorGraphExecutor.L2Norm` from overridable pieces (4b291631, bit for bit on the managed executor; the CUDA executor ran no GLM-5.3 Flash prompt without it), and narrow per-sequence rows copied in the family's emission (9cdadf7a, ggml-vulkan's alignment; the real model's widths unaffected) | **Confirm**; the Mac suites have not run them (the VM's cuda-pin suite and both pins' Glm5Next classes have). **Coordinator 2026-12-14: confirmed**, with the Mac cpu and metal suites at the merged head (§7.6 records them) |
 | D37 | Test bounds the VM measured for the GPU lanes (each printed with its evidence): content independence on the F32 fixture on ggml_cuda and the engine's speculative near-tie on the GGML GPU lanes take the lane's batched-rows bound (1d58f854, 8bdb6ec5); S1's unreached-clamp check a tenth of the executor bound on the CUDA lanes (25d24aab); the GLM-OCR ggml_cuda tower held to the exact rows, not the legacy's ggml_cuda rows (25d24aab) | **Accept** (DeepSeek S4's rule: bit for bit only where a row's products are its own; ggml-cuda chooses kernels by row count). **Coordinator 2026-12-14: accepted** |
+| D50 | `--tp` beside `--n-cpu-moe` / `--cpu-moe` (the legacy serves it through its combined scheduler; the runtime refused it at load) | **Confirm 3e222315** (S8): per-rank graphs pause at the same MoeHostExperts seams (RankedSum), each hosted layer computed once on the host from rank 0's replicated FFN input over the whole stacks, rank 0 carrying it into the block's partial and the other ranks zeros (native `tsg::tp_execute_plans`' seam; the tensor executors answer zeros off rank 0). Served on ggml_cuda, ggml_vulkan, the loopback ranks and the managed and CUDA executors; equal to one device with the same host experts on every synthetic lane. Real weights: `--tp 4 --n-cpu-moe 4` both arms (§7.8); `--tp 2 --n-cpu-moe 24` not run (~3 h of host expert work an NLL run on glm-b) |
+| D51 | A hybrid (whole-layer stages of ranks) beside host experts | **Keep the refusal** (S8): the legacy refuses every hybrid at load (exit 2, "GLM runs --tp and --layer-split as separate placement modes", glm-b, with and without `--n-cpu-moe 10`); the runtime serves the plain hybrid, which the legacy does not |
+| D52 | The TP / layer-split Q8_0 bound on the synthetic fixtures | **Coordinator 2026-12-14** rule (d4ea74cf, 039b05c9): the legacy's own placement-vs-one-device spread on the lane where measured (ggml_cpu loopback 3.86e-3, ggml_cuda 7.70e-3; the ggml_vulkan Bench records its own), else D16's non-inferiority (Q1, 1.2x the frozen lane's or the runtime's own one device's distance from the exact arithmetic); a placement bit for bit with one device passes as such; each case prints its rule |
+| D53 | Per-rank graph loads on ggml_cuda / ggml_vulkan (shared code: StandardDecoderModel, ModelBase's TP sharding, the shared file loader) | **Confirm 4fc29be6, 24685307, 8169a947** (S9): every rank's shards, stacks and whole weights from the model files in one loader call; stacks and row-parallel shards as file pieces (one read of an expert serves every rank; no host copy); the loader's existing export and its callers unchanged (a call without pieces makes the same jobs); device copies byte for byte the host cut's (GLM, DeepSeek V4.1). Load numbers: §7.8 |
+| D54 | The KDA states' host pages on a slot reset (3477411a) | **Confirm** once glm-b's cuda pin passes the pagemap measure (039b05c9): the first run's mincore measure counted the shared zero page a reset's upload maps when it reads the given-back pages (present, no memory of the process) |
+| D55 | Peer access on the A40 boxes | **Record** (S8): the old box's P2P path failed the first peer copy and left GPU 1 needing a reset (the driver reported every pair capable); peer access stays off on every box; `cuda_peer_probe.cu` keeps its warning and is not run again |
+| D56 | Multi-node TP and layer split | **Not run** (one box) |
 
 ## 9. Options and settings
 
