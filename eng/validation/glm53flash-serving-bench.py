@@ -63,6 +63,13 @@ PLACEMENTS = {
     "ggml_vulkan-ls4": (["--backend", "ggml_vulkan", "--layer-split", "4"], {}),
     "ggml_vulkan-tp4": (["--backend", "ggml_vulkan", "--tp", "4"], {}),
     "ggml_vulkan-tp4-fit": (["--backend", "ggml_vulkan", "--tp", "4"], FIT_TP),
+    # Host experts where they are needed (stage S8): UD-Q3_K_XL over three A40s does not fit with every routed expert in VRAM.
+    # The "-auto" variant leaves the placement to the runtime's planner (the legacy refuses it and names --n-cpu-moe).
+    "ggml_cuda-ls3-ncpumoe10": (["--backend", "ggml_cuda", "--layer-split", "3", "--n-cpu-moe", "10"], {}),
+    "ggml_cuda-ls3-auto": (["--backend", "ggml_cuda", "--layer-split", "3"], {}),
+    "cuda-ls4-ncpumoe4": (["--backend", "cuda", "--layer-split", "4", "--n-cpu-moe", "4"], {}),
+    # The hybrid (two whole-layer stages of two ranks): the runtime's; the legacy refuses --tp with --layer-split.
+    "ggml_cuda-ls2-tp2": (["--backend", "ggml_cuda", "--layer-split", "2", "--tp", "2"], {}),
 }
 
 GREEDY_PROMPTS = [

@@ -30,6 +30,21 @@ GlmDsaArchitecture.FlashDescriptorBuildsTheRuntimeFamily = true;
 Console.Error.WriteLine($"[Glm5NextRuntimeHost] {surface}: a GLM-5.3 Flash (glm5next) GGUF loads as the unified-runtime family " +
     "(Glm5NextRuntimeModel), not the legacy GlmDsaModel; glm-dsa GGUFs load as before.");
 
+// A memory probe for the validation drivers (stage S9's host-memory breakdown, as DeepSeek's host had): SIGUSR1 prints the managed
+// heap and the JIT's totals on one stderr line, beside which a driver classifies /proc/<pid>/smaps (Linux 10, macOS 30; Windows has
+// no such signal).
+int sigusr1 = OperatingSystem.IsLinux() ? 10 : OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD() ? 30 : 0;
+using System.Runtime.InteropServices.PosixSignalRegistration? memoryProbe = sigusr1 == 0 ? null
+    : System.Runtime.InteropServices.PosixSignalRegistration.Create((System.Runtime.InteropServices.PosixSignal)sigusr1, context =>
+{
+    context.Cancel = true;
+    GCMemoryInfo gc = GC.GetGCMemoryInfo();
+    Console.Error.WriteLine($"[gcinfo] heap_bytes={gc.HeapSizeBytes} committed_bytes={gc.TotalCommittedBytes} " +
+        $"fragmented_bytes={gc.FragmentedBytes} total_memory={GC.GetTotalMemory(false)} " +
+        $"jit_il_bytes={System.Runtime.JitInfo.GetCompiledILBytes()} jit_methods={System.Runtime.JitInfo.GetCompiledMethodCount()} " +
+        $"jit_ms={System.Runtime.JitInfo.GetCompilationTime().TotalMilliseconds:F0} threads={System.Diagnostics.Process.GetCurrentProcess().Threads.Count}");
+});
+
 Assembly host = toolPath != null
     ? Assembly.LoadFrom(toolPath)
     : Assembly.Load(surface == "cli" ? "TensorSharp.Cli" : "TensorSharp.Server.Host");
