@@ -938,9 +938,15 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// within the host arithmetic's near-tie bound (ClampedTiers'), as are the decode rows after the prompt in every mode.
     /// </summary>
     [GgmlFact(BackendType.GgmlCuda)]
-    public void PromptWidthTierSplitAnswersAsTheDeviceOnGgmlCuda()
+    public void PromptWidthTierSplitAnswersAsTheDeviceOnGgmlCuda() => PromptWidthTierSplit(BackendType.GgmlCuda);
+
+    /// <summary><see cref="PromptWidthTierSplitAnswersAsTheDeviceOnGgmlCuda"/> on ggml_vulkan: the conveyor's pinned host staging
+    /// is ggml-vulkan's host buffer type, its uploads the transfer queue's copies.</summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void PromptWidthTierSplitAnswersAsTheDeviceOnGgmlVulkan() => PromptWidthTierSplit(BackendType.GgmlVulkan);
+
+    private void PromptWidthTierSplit(BackendType backend)
     {
-        const BackendType backend = BackendType.GgmlCuda;
         int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u);
         int[] next = DeepSeekGoldens.Tokens(3, 0x4B7D1u);
         int experts = Dsv41PrefillSplitFixture.Experts;
@@ -953,8 +959,8 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
                 using StandardDecoderModel model = Create("v41", null, backend, _dir);
                 if (mode is int m)
                 {
-                    Assert.True(model.RegisterExpertTiersForTests(experts / 2, 0) > 0, "v41 on ggml_cuda: no layer took a tier");
-                    Assert.True(model.SetExpertTierPromptModeForTests(m) > 0, "v41 on ggml_cuda: no tier took the prompt mode");
+                    Assert.True(model.RegisterExpertTiersForTests(experts / 2, 0) > 0, $"v41 on {backend}: no layer took a tier");
+                    Assert.True(model.SetExpertTierPromptModeForTests(m) > 0, $"v41 on {backend}: no tier took the prompt mode");
                 }
                 var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
                 foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
@@ -984,7 +990,7 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
                 if (i > 0) decodeRows = Math.Max(decodeRows, RelL2(rows[i], device[i]));
                 clampEffect = Math.Min(clampEffect, RelL2(unclamped[i], device[i]));
             }
-            output.WriteLine($"v41 on ggml_cuda, prompt cold routes {label}: {spans} spans, {hostRoutes} host routes, {deviceRoutes} device " +
+            output.WriteLine($"v41 on {backend}, prompt cold routes {label}: {spans} spans, {hostRoutes} host routes, {deviceRoutes} device " +
                 $"routes; the prompt's row {promptRow:E3} from the device's experts (bound {promptBound:E1}), the decode rows {decodeRows:E3} " +
                 $"(bound 1.0E-001); the clamp moves a row by {clampEffect:E3}");
             if (spans <= 0) failures.Add($"{label}: the prompt's spans did not take the split");
@@ -993,7 +999,7 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
             if (!(promptRow <= promptBound)) failures.Add($"{label}: the prompt's row is {promptRow:E3} from the device's experts (bound {promptBound:E1})");
             if (!(decodeRows <= 0.1)) failures.Add($"{label}: a decode row is {decodeRows:E3} from the device's experts (bound 1.0E-001)");
         }
-        Assert.True(failures.Count == 0, "v41 on ggml_cuda: " + string.Join("; ", failures));
+        Assert.True(failures.Count == 0, $"v41 on {backend}: " + string.Join("; ", failures));
     }
 
     private void ClampedHostExperts(BackendType backend, string fixture)

@@ -349,7 +349,7 @@ namespace TensorSharp.Models
             if (_mesh.Stages > 1)
             {
                 // Explicit flags already name the layers; otherwise each stage plans against its own GPU.
-                if (!MoeOffload.IsExplicitlySet && _backend == BackendType.GgmlCuda)
+                if (!MoeOffload.IsExplicitlySet && (_backend == BackendType.GgmlCuda || DiscreteGgmlVulkan))
                     PlanCudaStages(n);
                 return;
             }
@@ -368,13 +368,19 @@ namespace TensorSharp.Models
                 }
                 return;
             }
-            if (_backend == BackendType.GgmlCuda)
+            if (_backend == BackendType.GgmlCuda || DiscreteGgmlVulkan)
                 PlanCuda(n);
             else if (_backend == BackendType.GgmlMetal)
                 PlanMetal(n);
         }
 
-        /// <summary>Discrete VRAM: whole trailing layers within the free memory, or a tier of the same bytes.</summary>
+        /// <summary>A discrete ggml_vulkan device: planned as discrete ggml_cuda VRAM is (<see cref="PlanCuda"/>). Without a plan it
+        /// kept every routed expert resident, so a model past its VRAM failed to load (DeepSeek V4.1 GSQ-RCO IQ2_XXS on an A40: the
+        /// first 0.9 GiB expert stack found no device memory) unless <c>--n-cpu-moe</c> named the layers, and no tier was made.</summary>
+        private bool DiscreteGgmlVulkan => _backend == BackendType.GgmlVulkan && !GgmlBasicOps.IsActiveDeviceIntegrated();
+
+        /// <summary>Discrete VRAM (ggml_cuda, a discrete ggml_vulkan device): whole trailing layers within the free memory, or a
+        /// tier of the same bytes.</summary>
         private void PlanCuda(int n)
         {
             if (!GgmlBasicOps.TryGetDeviceMemoryInfo(out long free, out long total) || total <= 0)
@@ -402,7 +408,8 @@ namespace TensorSharp.Models
                 return;
             _expertOnHost = new bool[n];
             for (int l = 0; l < n - resident; l++) _expertOnHost[l] = _moeLayer[l];
-            ReportExpertPlacement("planned", $"CUDA free {Gb(free)}, reserved scratch {Gb(DeviceScratchBytes)}; --n-cpu-moe N overrides");
+            ReportExpertPlacement("planned", $"{(_backend == BackendType.GgmlVulkan ? "Vulkan" : "CUDA")} free {Gb(free)}, reserved scratch "
+                + $"{Gb(DeviceScratchBytes)}; --n-cpu-moe N overrides");
         }
 
         /// <summary>
@@ -588,7 +595,7 @@ namespace TensorSharp.Models
                         continue;
                     int resident = PlanCudaDeviceExpertLayers(layerBytes, pending, free, headroom, 0);
                     for (int l = from; l < to - resident; l++) onHost[l] = _moeLayer[l];
-                    details.Add($"stage {s}: {to - from - resident} of {to - from} layers on the host, CUDA free {Gb(free)}");
+                    details.Add($"stage {s}: {to - from - resident} of {to - from} layers on the host, device free {Gb(free)}");
                 }
             }
             finally

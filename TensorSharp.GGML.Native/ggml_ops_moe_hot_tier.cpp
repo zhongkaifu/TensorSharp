@@ -127,7 +127,7 @@ namespace tsg
     {
         const int from = moe_stream_rows_threshold();
         const int mode = tier.prompt_mode >= 0 ? tier.prompt_mode : moe_prompt_cold_mode();
-        if (tier.cpu_visible || g_backend_type != BACKEND_TYPE_CUDA || mode == 0 || from <= 0
+        if (tier.cpu_visible || !moe_prompt_conveyor_backend() || mode == 0 || from <= 0
             || hm.seq_len < from || hm.up_data == nullptr)
             return false;
         // The tier's routes need no transfer, and the cold experts are each read once: fewer bytes than the whole-stack

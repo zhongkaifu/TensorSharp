@@ -1212,11 +1212,14 @@ namespace tsg
     // 1.1-1.4 s on a 73-76 token prompt (0.27-0.29 s at 64) and 2.2 s on 120 tokens; split up to 127 rows, 0.55-0.77 s.
     // A wider span streams the layer. Read per graph build.
     int host_moe_tier_max_rows(const MoeHotTier& tier);
-    // A prompt-width span (from moe_stream_rows_threshold) of a tiered layer on a discrete CUDA device: the tier keeps its
-    // routes and the seam streams the cold ones' experts to the device once each (moe_prompt_cold_routes), instead of the
-    // span streaming the layer's whole routed set (or, where that does not fit beside the tier, every route running on the
-    // host). TS_HOST_MOE_PROMPT_COLD=0 (or a tier's test mode 0) keeps the old way. Read per graph build.
+    // A prompt-width span (from moe_stream_rows_threshold) of a tiered layer on a discrete device (moe_prompt_conveyor_backend):
+    // the tier keeps its routes and the seam streams the cold ones' experts to the device once each (moe_prompt_cold_routes),
+    // instead of the span streaming the layer's whole routed set (or, where that does not fit beside the tier, every route
+    // running on the host). TS_HOST_MOE_PROMPT_COLD=0 (or a tier's test mode 0) keeps the old way. Read per graph build.
     bool host_moe_tier_takes_prompt(const MoeHotTier& tier, const HostMoeSegment& hm);
+    // The backends the prompt conveyor serves (moe_routes_on_device: pinned host staging through the device's host buffer
+    // type, async uploads, the grouped products): discrete ggml_cuda and ggml_vulkan devices.
+    bool moe_prompt_conveyor_backend();
     // A discrete ggml_vulkan device's free and total bytes from its VRAM heap's VK_EXT_memory_budget reading
     // (ggml_ops_vulkan_memory.cpp); false where ggml's own report answers (another backend, an integrated device, no budget
     // extension, TS_VULKAN_MEMORY_PROBE=0).

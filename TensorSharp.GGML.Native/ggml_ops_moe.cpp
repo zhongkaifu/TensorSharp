@@ -3037,6 +3037,15 @@ namespace
 
 namespace tsg
 {
+    bool moe_prompt_conveyor_backend()
+    {
+        // ggml_vulkan as ggml_cuda: its host buffer type is pinned memory the device copies from (ggml_vk_host_malloc), so
+        // ggml_backend_tensor_set_async from it records a buffer copy on the transfer queue that the group's compute waits on
+        // (ggml_vk_submit_transfer_ctx); its MUL_MAT_ID, clamps, GLUs and SET_ROWS take the grouped stream's nodes. A tier the
+        // host can write (unified memory) never comes here (host_moe_tier_takes_prompt).
+        return g_backend_type == BACKEND_TYPE_CUDA || g_backend_type == BACKEND_TYPE_VULKAN;
+    }
+
     int moe_prompt_cold_mode()
     {
         // Default: every cold expert on the device. The measured split assigns experts by timing, so a route's arithmetic
@@ -3063,7 +3072,7 @@ namespace
     {
         const MoeHotTier* tier = moe_hot_tier_find(hm.gate_data);
         const int mode = tier != nullptr && tier->prompt_mode >= 0 ? tier->prompt_mode : tsg::moe_prompt_cold_mode();
-        if (mode == 0 || g_backend == nullptr || g_backend_type != BACKEND_TYPE_CUDA) return false;
+        if (mode == 0 || g_backend == nullptr || !tsg::moe_prompt_conveyor_backend()) return false;
         if (hm.up_data == nullptr || hm.gate_bias != nullptr || hm.up_bias != nullptr || hm.down_bias != nullptr
             || hm.has_expert_scales() || hm.up_scales != nullptr || hm.q8_nvfp4_activations
             || (hm.activation != MOE_ACT_SWIGLU_SPLIT && hm.activation != MOE_ACT_SWIGLU_OAI && hm.activation != MOE_ACT_GEGLU_SPLIT))
@@ -3741,7 +3750,7 @@ namespace tsg
             HostMoeSegment cold = hm;
             cold.n_used = cold_used;
             cold.hot_tier = nullptr;
-            // A prompt-width span on a discrete CUDA device (host_moe_tier_takes_prompt kept the tier on it): each cold
+            // A prompt-width span on a discrete CUDA or Vulkan device (host_moe_tier_takes_prompt kept the tier on it): each cold
             // expert read once and streamed to the device through the conveyor (moe_prompt_cold_routes).
             const int prompt_from = moe_offload_stream_batch_threshold();
             if (allow_device_stream && prompt_from > 0 && cold.seq_len >= prompt_from
