@@ -38,7 +38,8 @@ namespace InferenceWeb.Tests;
 /// expert, none past 0.6).</item>
 /// <item><b>Q8_0 allowances</b> (Q1: the median gate as non-inferiority from the exact F32-product arithmetic, within 1.2x the
 /// reference legacy lane's, on every lane; Q2: at most two outputs or a tenth past 4x, none past 0.6), with their evidence in
-/// the design's section 6.1; the design's own median verdict is printed beside them.</item>
+/// the design's section 6.1; the design's own median verdict is printed beside them. Three VM-lane cases take decision D41's
+/// rule instead of Q1 (<see cref="CrossLaneD41"/>: the frozen lanes' cross-lane distance on the case).</item>
 /// <item><b>Greedy and speculative scripts</b> are teacher-forced on the reference lane's tokens (so every output compares
 /// however our own choice parts); our greedy choices and accepted counts must equal the frozen ones up to the first near-tie.</item>
 /// </list>
@@ -238,21 +239,44 @@ public sealed class Glm5NextRuntimeGoldensTests(ITestOutputHelper output) : IDis
     internal const double Q8NonInferiority = 1.2;
 
     /// <summary>
-    /// VM-lane Q8_0 cases whose allowance Q1 (the non-inferiority above) is printed, not asserted, until the coordinator decides
-    /// D41 (design §8): the design's own median gate (§6.1) and Q2 still bind. S6 ran the runtime against the VM lanes' frozen
-    /// legacy for the first time; on these cases the runtime sits 1.24-4.65x the legacy lane's distance from the exact
-    /// arithmetic (inside the design median bound, 3.8-6.3e-2 on these lanes), at selecting-regime outputs where the frozen
-    /// legacy lanes themselves disagree by 2.8-5.5e-2 (near-tied pools and experts): ggml_cuda's speculative script (its verify
-    /// rows on ggml-cuda's multi-row kernels, the legacy's on its single-token ones) and direct CUDA's long prompts (the
-    /// selection the legacy engine made like the exact run, the runtime like the GGML lanes), the same without S6's changes.
-    /// Direct CUDA's steps-aligned, pending while its causal MLA rows ran the GQA decode kernel, holds Q1 (0.98x) since they run
-    /// the legacy engine's arithmetic (3c37f058): asserted again.
+    /// VM-lane Q8_0 cases held by decision D41 (coordinator 12-14: asserted at the frozen lanes' cross-lane distance) instead of
+    /// allowance Q1 (printed for them): the runtime's median distance from its lane's frozen legacy within the largest median
+    /// distance between that lane's frozen legacy and another lane's on the same case (<see cref="CrossLaneMedian"/>), as the
+    /// spread rule holds a lane to what the legacy's own arithmetic varies by. On these cases the legacy lanes themselves part at
+    /// selecting-regime outputs (near-tied pools and experts; 2.8-5.5e-2 at single outputs, S6): ggml_cuda's speculative script
+    /// (its verify rows on ggml-cuda's multi-row kernels, the legacy's on its single-token ones) and direct CUDA's long prompts
+    /// (the selection the legacy engine made like the exact run, the runtime like the GGML lanes). S6 had them 1.24-4.66x the
+    /// legacy lane's distance from the exact arithmetic; the design's own median gate (§6.1) and Q2 still bind.
     /// </summary>
-    internal static readonly HashSet<(BackendType Backend, string Case)> Q1PendingD41 = new()
+    internal static readonly HashSet<(BackendType Backend, string Case)> CrossLaneD41 = new()
     {
         (BackendType.GgmlCuda, "g5n/spec-rollback"),
         (BackendType.Cuda, "g5n/sparse"), (BackendType.Cuda, "g5n/steps-uneven"),
     };
+
+    /// <summary>
+    /// D41's bound for <paramref name="caseName"/> on <paramref name="lane"/>: over every other frozen lane that serves the case
+    /// whole (the managed cpu lane left out: past the budget it is another algorithm, D1) and read the same tokens (a greedy
+    /// record before each output, a speculative record whole), the median over the case's outputs of the relative L2 distance
+    /// between the two lanes' frozen outputs; the largest of them, and the lane it was measured against. NaN where no lane pairs.
+    /// </summary>
+    internal static (double Bound, string Against) CrossLaneMedian(string caseName, string lane)
+    {
+        Glm5NextGoldens.Case own = Glm5NextGoldens.Find(caseName, lane);
+        double bound = double.NaN;
+        string against = null;
+        if (own == null) return (bound, against);
+        foreach (string other in Glm5NextGoldens.Lanes)
+        {
+            if (other == lane || Glm5NextGoldens.BackendOf(other) == "cpu") continue;
+            if (!Glm5NextGoldens.CasesOf(other).TryGetValue(caseName, out Glm5NextGoldens.Case y) || y.Outputs.Length != own.Outputs.Length) continue;
+            bool sameTokens = own.Tokens == null || (y.Tokens != null && Enumerable.Range(0, own.Outputs.Length).All(i => TokensAgreeBefore(caseName, own.Tokens, y.Tokens, i)));
+            if (!sameTokens) continue;
+            double median = Median(Enumerable.Range(0, own.Outputs.Length).Select(i => MuseGlimmerGoldens.Distance(own.Outputs[i].Values, y.Outputs[i].Values).RelL2));
+            if (double.IsNaN(bound) || median > bound) (bound, against) = (median, Glm5NextGoldens.BackendOf(other));
+        }
+        return (bound, against);
+    }
 
     private static double Median(IEnumerable<double> values)
     {
@@ -390,10 +414,15 @@ public sealed class Glm5NextRuntimeGoldensTests(ITestOutputHelper output) : IDis
                 output.WriteLine(string.Create(CultureInfo.InvariantCulture,
                     $"  vs {against}: median relL2 {median:E3}, design bound {unit:E2}: design median gate {design}; from the exact (F32-product) " +
                     $"arithmetic: legacy median relL2 {legacyExact:E3}, runtime {runtimeExact:E3} ({runtimeExact / legacyExact:F2}x; held to {Q8NonInferiority}x)"));
-                if (Q1PendingD41.Contains((backend, caseName)))
+                if (CrossLaneD41.Contains((backend, caseName)))
                 {
+                    (double cross, string pair) = CrossLaneMedian(caseName, g.First().r.Case.Lane);
                     output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                        $"  Q1 {(runtimeExact <= Q8NonInferiority * legacyExact ? "PASS" : "FAIL")} (printed, not asserted: pending D41); the design median gate {design}"));
+                        $"  D41 (the frozen lanes' cross-lane distance): median relL2 {median:E3} from the frozen {against}, held to the frozen " +
+                        $"{against}~{pair ?? "none"} median relL2 {cross:E3}: {(median <= cross ? "PASS" : "FAIL")}; Q1 {(runtimeExact <= Q8NonInferiority * legacyExact ? "PASS" : "FAIL")} " +
+                        $"(printed); the design median gate {design}"));
+                    Assert.True(!double.IsNaN(cross), $"{caseName} on {lane}: no other frozen lane serves the case with the same tokens (D41's bound)");
+                    Assert.True(median <= cross, $"{caseName} vs {against} on {lane}: median relL2 {median:E3} above the frozen lanes' cross-lane distance {cross:E3} ({against}~{pair}, D41)");
                     Assert.True(median <= unit, $"{caseName} vs {against} on {lane}: median relL2 {median:E3} above the design bound {unit:E2}");
                 }
                 else
