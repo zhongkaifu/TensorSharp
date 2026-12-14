@@ -464,7 +464,10 @@ namespace TensorSharp.Models
         /// (<see cref="MeshDeviceMemory"/>, each device's).
         /// </summary>
         internal static bool DeviceReportsRoom(BackendType backend, bool singleDevice, int stage, int rank)
-            => singleDevice && backend is BackendType.GgmlCuda or BackendType.GgmlVulkan or BackendType.GgmlMetal;
+            => singleDevice ? backend is BackendType.GgmlCuda or BackendType.GgmlVulkan or BackendType.GgmlMetal
+                // A mesh's devices: each ggml_cuda or ggml_vulkan rank read by its GGML rank (TSGgml_DeviceMemoryInfoOfRank, its
+                // arenas by TSGgml_SharedArenaBytesOfRank: StepRoomWithArenas), each direct-CUDA device by its allocator.
+                : backend is BackendType.GgmlCuda or BackendType.GgmlVulkan or BackendType.Cuda;
 
         /// <summary>The room the step's work is sized to: the one device's (<see cref="DeviceMemoryProbe"/>), or the tightest of the
         /// mesh's devices (<see cref="MeshDeviceMemory"/>: the least free); null where a device cannot say.</summary>

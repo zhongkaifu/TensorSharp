@@ -21,16 +21,18 @@ public class DeviceRoomPredicateTests
 {
     /// <summary>One ggml_cuda device reports its room, as the gate it replaces held for it alone, one ggml_vulkan device (its
     /// VRAM heap's budget) and one ggml_metal device (its working set capped by what macOS can give without compressing); a
-    /// mesh's devices do not (yet), and no other executor does.</summary>
+    /// mesh's ggml_cuda, ggml_vulkan and direct-CUDA devices each report theirs; no other executor does (a direct-CUDA device
+    /// alone accounts its memory itself: StandardDecoderModel.DeviceRoomManaged).</summary>
     [Fact]
-    public void OneGgmlCudaVulkanOrMetalDeviceReportsItsRoom()
+    public void DiscreteAndMetalDevicesAndMeshDevicesReportTheirRoom()
     {
-        Assert.True(StandardDecoderModel.DeviceReportsRoom(BackendType.GgmlCuda, singleDevice: true, 0, 0));
-        Assert.True(StandardDecoderModel.DeviceReportsRoom(BackendType.GgmlVulkan, singleDevice: true, 0, 0));
-        Assert.True(StandardDecoderModel.DeviceReportsRoom(BackendType.GgmlMetal, singleDevice: true, 0, 0));
-        foreach (BackendType backend in new[] { BackendType.GgmlCuda, BackendType.GgmlVulkan, BackendType.GgmlMetal, BackendType.Cuda })
+        foreach (BackendType backend in new[] { BackendType.GgmlCuda, BackendType.GgmlVulkan, BackendType.GgmlMetal })
+            Assert.True(StandardDecoderModel.DeviceReportsRoom(backend, singleDevice: true, 0, 0), $"one {backend} device");
+        foreach (BackendType backend in new[] { BackendType.GgmlCuda, BackendType.GgmlVulkan, BackendType.Cuda })
             for (int rank = 0; rank < 2; rank++)
-                Assert.False(StandardDecoderModel.DeviceReportsRoom(backend, singleDevice: false, 0, rank), $"{backend} mesh device {rank}");
+                Assert.True(StandardDecoderModel.DeviceReportsRoom(backend, singleDevice: false, rank, rank), $"{backend} mesh device {rank}");
+        foreach (BackendType backend in new[] { BackendType.GgmlMetal, BackendType.Mlx, BackendType.Cpu, BackendType.GgmlCpu })
+            Assert.False(StandardDecoderModel.DeviceReportsRoom(backend, singleDevice: false, 0, 1), $"{backend} mesh device");
         foreach (BackendType backend in new[] { BackendType.Cpu, BackendType.GgmlCpu, BackendType.Mlx, BackendType.Cuda })
             Assert.False(StandardDecoderModel.DeviceReportsRoom(backend, singleDevice: true, 0, 0), $"one {backend} device");
     }
