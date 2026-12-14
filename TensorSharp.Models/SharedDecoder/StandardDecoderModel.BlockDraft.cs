@@ -767,24 +767,24 @@ namespace TensorSharp.Models
         /// <see cref="DFlashRingWindowStep"/>s (the slots past them are closed in the mask anyway); once it wraps, the whole ring.
         /// ggml-cuda converts an F32 K/V to F16 whole at every flash attention and attends every row it is given: Qwen3.5-4B's
         /// drafter spent 2.2 ms of a 4.8 ms block (A40) on its 8224-row ring's conversion and attention at a 3K-token context.
-        /// The step's graph then changes once a window step (its kept step advances no further, LimitAdvance).
+        /// The step's graph then changes once a window step (its kept step advances no further, LimitAdvance). On ggml_cuda,
+        /// where it was measured (tests window the other ggml backends through DFlashRingWindowStepForTests); the direct CUDA
+        /// executor's ring kernel takes only a whole, contiguous ring.
         /// </summary>
         private int DFlashRingAttentionSlots(int p, int b)
         {
             int ringRows = DFlashRingRows;
             long end = (long)p + b;
-            if (DFlashRingWindowsDisabledForTests || end > ringRows) return ringRows;
+            if ((_backend != BackendType.GgmlCuda && DFlashRingWindowStepForTests <= 0) || end > ringRows) return ringRows;
             return (int)Math.Min(ringRows, (end + DFlashRingWindowStep - 1) / DFlashRingWindowStep * DFlashRingWindowStep);
         }
 
         /// <summary>The granule of <see cref="DFlashRingAttentionSlots"/>: a draft's graph is traced again once this many positions.</summary>
         private int DFlashRingWindowStep => DFlashRingWindowStepForTests > 0 ? DFlashRingWindowStepForTests : 1024;
 
-        /// <summary>Tests: a finer granule, so a small ring's windows change within a test's positions.</summary>
+        /// <summary>Tests: a finer granule, so a small ring's windows change within a test's positions (on every backend).</summary>
         internal int DFlashRingWindowStepForTests { get; set; }
 
-        /// <summary>Tests: a lone block attends its whole ring, as before <see cref="DFlashRingAttentionSlots"/>.</summary>
-        internal bool DFlashRingWindowsDisabledForTests { get; set; }
 
         /// <summary>Each draft layer's mask (<see cref="DFlashBlockMaskInput"/>): one per distinct window and block causality, in
         /// layer order, so a drafter whose layers all attend alike has the one mask it always had and Qwen3.5-4B's (causal
