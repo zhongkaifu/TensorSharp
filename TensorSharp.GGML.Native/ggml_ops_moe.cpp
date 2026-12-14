@@ -3064,6 +3064,10 @@ namespace tsg
         // ggml_backend_tensor_set_async from it records a buffer copy on the transfer queue that the group's compute waits on
         // (ggml_vk_submit_transfer_ctx); its MUL_MAT_ID, clamps, GLUs and SET_ROWS take the grouped stream's nodes. A tier the
         // host can write (unified memory) never comes here (host_moe_tier_takes_prompt).
+        // On ggml_vulkan the tiers' prompt spans need it: without it (TS_HOST_MOE_PROMPT_COLD=0) a tiered layer's span leaves the
+        // tier and runs the old untiered way, slower than no tier at all (A40, Flash Next Q2_0 with 16 GiB of VRAM headroom:
+        // text_short TTFT 14.8 s and prefill_8k 42.1 s with tiers and no conveyor, 8.0 / 24.8 s untiered, 3.9 / 17.9 s with
+        // both; DeepSeek V4.1 IQ2_XXS: 47.6 / 141.0 s, 48.8 / 136.3 s, 22.9 / 68.7 s).
         return g_backend_type == BACKEND_TYPE_CUDA || g_backend_type == BACKEND_TYPE_VULKAN;
     }
 
