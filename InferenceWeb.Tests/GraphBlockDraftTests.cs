@@ -488,6 +488,52 @@ public sealed class GraphBlockDraftTests : IDisposable
         Assert.True(created.GraphBlockDrafts > 0, $"{backend} {variant}: no block ran as a graph");
     }
 
+    /// <summary>
+    /// A DFlash drafter's first verify reserves the snapshot rows of the step's widest window when the step asks
+    /// (BatchExecutor's reservedRows): a later 8-row window does not regrow the recurrent states' verify buffers, which on an
+    /// executor whose plans bind host addresses dropped every cached graph mid-reply.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void AFirstDFlashVerifyReservesTheWidestWindowOnGgmlCpu() => FirstVerifyReservesTheWidestWindow(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void AFirstDFlashVerifyReservesTheWidestWindowOnGgmlCuda() => FirstVerifyReservesTheWidestWindow(BackendType.GgmlCuda);
+
+    private void FirstVerifyReservesTheWidestWindow(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        var (target, draft) = Fixtures("dflash");
+        foreach (bool reserve in new[] { false, true })
+        {
+            using var model = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft);
+            var unified = (IUnifiedBatchModel)model;
+            var batched = (IBatchedSpeculativeTarget)model;
+            const string id = "reserve";
+            int[] prompt = Enumerable.Range(0, 21).Select(i => 40 + (i * 7) % 23).ToArray();
+            unified.EnsureSequenceSlot(id, 128);
+            var last = new float[1][];
+            Assert.True(unified.TryForwardUnified(new[] { id }, new[] { prompt }, new[] { 0 }, last));
+            int pos = prompt.Length;
+            var drawn = new int[8];
+            int clears;
+            using (batched.BeginBatchedSpeculation())
+            {
+                batched.BindDraftState(id);
+                float[] features = batched.BatchedSpecVerifyKeepsDrafter ? null : new float[8L * model.SpecFeatureSize];
+                Assert.True(batched.TryBatchedSpecVerify(new[] { id }, new[] { pos }, 2, new[] { 5, 6 }, drawn, features, reserve ? 8 : 0));
+                batched.CommitBatchedSpecVerify(new[] { id }, new[] { pos }, new[] { 2 });
+                pos += 2;
+                clears = model.GraphCacheClears;
+                Assert.True(batched.TryBatchedSpecVerify(new[] { id }, new[] { pos }, 8, Enumerable.Range(7, 8).ToArray(), drawn, features, 0));
+                batched.CommitBatchedSpecVerify(new[] { id }, new[] { pos }, new[] { 8 });
+            }
+            _output.WriteLine($"{backend} reserve={reserve}: graph-cache drops at the 8-row window {model.GraphCacheClears - clears}");
+            if (reserve) Assert.Equal(clears, model.GraphCacheClears);
+            else Assert.True(model.GraphCacheClears > clears, $"{backend}: the 8-row window regrew nothing; the test no longer shows the regrowth");
+            model.OnSequenceReleased(id);
+        }
+    }
+
     /// <summary>The same on ggml_cuda, where the old path is the fused native drafter (where it takes the drafter's weights:
     /// these fixtures' F32 projections keep the per-op drafter).</summary>
     /// <remarks>The fused graph takes no YaRN rotary and no causal block: "dspark" and "dflash-yarn" are checked against the
