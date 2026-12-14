@@ -138,13 +138,20 @@ internal static class Glm5NextVisionGoldens
     private static bool LegacyAnswers(BackendType backend) => backend is BackendType.GgmlCpu or BackendType.GgmlMetal
         or BackendType.GgmlCuda or BackendType.GgmlVulkan or BackendType.Cuda;
 
+    /// <summary>The lanes the legacy answers a text fixture's images on. The direct-CUDA engine decodes quantized expert matrices
+    /// only (it refuses the F32 fixture's F32 experts by name, as S0-VM found for the text goldens), so the F32 text fixture has
+    /// no answer case on that lane; the runtime's direct-CUDA answers there are held to the frozen ggml_cpu lane (the lanes the
+    /// legacy never had).</summary>
+    private static Func<BackendType, bool> AnswersOf(string textFixture) =>
+        textFixture.EndsWith("-f32", StringComparison.Ordinal) ? b => LegacyAnswers(b) && b != BackendType.Cuda : LegacyAnswers;
+
     internal static readonly CaseSpec[] Cases =
         Towers.Select(t => new CaseSpec($"{t}/tower", t, TextOf(t), true, LegacyTower, (arm, _) => TowerScript(arm)))
         .Concat(TextFixtures.SelectMany(f => new CaseSpec[]
         {
-            new($"{f}/image", TowerOf(f), f, false, LegacyAnswers, ImageScript),
-            new($"{f}/two-images", TowerOf(f), f, false, LegacyAnswers, TwoImagesScript),
-            new($"{f}/later-call", TowerOf(f), f, false, LegacyAnswers, LaterCallScript),
+            new($"{f}/image", TowerOf(f), f, false, AnswersOf(f), ImageScript),
+            new($"{f}/two-images", TowerOf(f), f, false, AnswersOf(f), TwoImagesScript),
+            new($"{f}/later-call", TowerOf(f), f, false, AnswersOf(f), LaterCallScript),
         })).ToArray();
 
     internal static CaseSpec Spec(string name) => Cases.Single(c => c.Name == name);
