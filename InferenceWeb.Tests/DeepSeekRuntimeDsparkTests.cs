@@ -806,9 +806,10 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [InlineData("v41")]
     public void ClampedHostExpertsMatchTheDeviceOnGgmlCuda(string fixture) => ClampedHostExperts(BackendType.GgmlCuda, fixture);
 
-    /// <summary>The direct CUDA executor: the clamped experts take its own expert paths (the decode rows' host routes ring the
-    /// doorbell and the host computes them clamped, the device's run on the MoE engine's clamped SwiGLU; the prompt streams its
-    /// experts to the grouped kernels), none its generic path, which had computed every route one expert at a time.</summary>
+    /// <summary>The direct CUDA executor: the clamped experts take its own expert paths (the decode rows on the doorbell, their
+    /// routes on the MoE engine's clamped SwiGLU - the experts outside the tier read in place from their packed pinned copies,
+    /// or computed clamped by the host where they have none; the prompt streams its experts to the grouped kernels), none its
+    /// generic path, which had computed every route one expert at a time and failed on released host copies.</summary>
     [CudaTheory]
     [InlineData("v41")]
     public void ClampedHostExpertsMatchTheDeviceOnCuda(string fixture) => ClampedHostExperts(BackendType.Cuda, fixture, model =>
@@ -1218,13 +1219,19 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
                 {
                     // The tensor executors ran host-expert ops (the managed one computes their routes where its device is, host
                     // memory; MLX's expert host computes them on the host kernel); GGML's seams count the routes they computed.
-                    // The direct CUDA executor runs the op on its own paths (the doorbell's host routes, the staged prompt), which
-                    // the census does not count; its expert host counts the routes it computed.
-                    bool ran = backend == BackendType.Cuda ? model.ExpertHostCountsForTests.HostRoutes > 0
+                    // The direct CUDA executor runs the op on its own paths, which the census does not count: the prompt's steps
+                    // stream their experts (the expert host counts them), and a decode row's experts outside the tier are read
+                    // in place from their packed pinned copies or computed by the host behind the doorbell.
+                    bool ran = backend == BackendType.Cuda
+                        ? model.ExpertHostCountsForTests.HostRoutes + model.ExpertHostCountsForTests.StreamedSteps > 0
                         : backend is BackendType.Cpu or BackendType.Mlx
                         ? model.Census.Paths.HostExpertOps > 0 && (backend == BackendType.Cpu || model.ExpertHostCountsForTests.HostRoutes > 0)
                         : model.RoutingCountsForTests(model.Config.NumLayers - 1) is { } routes && routes.Any(r => r > 0);
-                    Assert.True(ran, $"{fixture} on {backend}: no route ran on the host");
+                    string detail = model.GraphExecutorForTests is TensorSharp.Cuda.CudaGraphExecutor cuda
+                        ? $" (host routes {model.ExpertHostCountsForTests.HostRoutes}, streamed steps {model.ExpertHostCountsForTests.StreamedSteps}, "
+                          + $"doorbell calls {cuda.DoorbellCalls}, generic-path calls {cuda.HostExpertFallbacks})"
+                        : "";
+                    Assert.True(ran, $"{fixture} on {backend}: no route ran on the host{detail}");
                     onHostRun?.Invoke(model);
                 }
                 return rows;
