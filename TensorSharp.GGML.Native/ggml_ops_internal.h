@@ -1056,6 +1056,11 @@ namespace tsg
         // TensorSharp Metal (tsm/tsm_moe.h): the tier's routes computed at the seam by the grouped expert kernels,
         // into this pinned F32 [hidden, seq] input, instead of MUL_MAT_ID in the next segment. Null otherwise.
         ggml_tensor* tsm_hot = nullptr;
+        // A prompt span of a tiered layer on unified memory that the seam computes whole through Magnitude's prompt
+        // conveyor (host_moe_prompt_conveyor: the held routes from the slots, the cold experts read a group at a time into
+        // staging, all on the grouped GEMM, written into moe_out). The graph has no tier part then (hot_tier stays null),
+        // and no prefetch stages the layer. Null otherwise.
+        struct MoeHotTier* prompt_tier = nullptr;
         // The NEXT layer's router logits from this layer's FFN input (F32 [num_experts, seq], pinned), computed in
         // this segment so the seam can read the next tier's predicted misses ahead (moe_hot_tier_prefetch,
         // Strata's read-ahead). Null when the next layer has no window or TS_MOE_TIER_PREFETCH=0.
@@ -1232,6 +1237,24 @@ namespace tsg
     void moe_prompt_cold_release_device();
     // The span width from which an offloaded MoE layer streams its routed experts to the accelerator.
     int moe_stream_rows_threshold();
+    // A prompt-width span of a tiered layer on Metal's unified memory, wider than the window splits
+    // (host_moe_tier_max_rows), of separate SwiGLU gate and up stacks, where TS_HOST_MOE_PROMPT_COLD=device (or a tier's test
+    // mode 3) asks for it: the seam computes it through the prompt conveyor (HostMoeSegment::prompt_tier) - Strata's grouped
+    // GEMM where it takes the experts (Q2_0, tsm::moe_mm_supported), MUL_MAT_ID otherwise. Read per graph build.
+    bool host_moe_tier_conveys_prompt(const MoeHotTier& tier, const HostMoeSegment& hm);
+    // The seam's half (ggml_ops_moe_hot_tier.cpp): every route of hm's span into hm.moe_out, the held ones from the tier's
+    // slots and the cold experts conveyed, queued on the accelerator ahead of the next segment. False, with nothing left
+    // queued, where it does not apply (the caller then computes the layer as an untiered one).
+    bool host_moe_prompt_conveyor(const HostMoeSegment& hm, ggml_backend_t backend);
+    // Reads ahead the cold experts `next` (a conveyed span: prompt_tier set) will likely route, on a thread, while the
+    // accelerator works up to its seam (Magnitude's cross-layer prefetch for prompt groups); its conveyor takes them.
+    // TS_HOST_MOE_STAGE_PREFETCH=0 turns it off with the layer staging it replaces.
+    void moe_prompt_conveyor_prefetch(const HostMoeSegment& next, ggml_backend_t backend);
+    // Frees the conveyor's staging and read-ahead buffer (end of a prompt pass, and with the tiers).
+    void moe_prompt_conveyor_release();
+    // Adds a conveyed span to the prompt cold-route counters (TSGgml_MoePromptColdCounters): its routes, experts and bytes
+    // read on the device's side.
+    void moe_prompt_cold_note(long long device_routes, long long device_experts, long long device_bytes);
     bool host_expert_io_active();
     void host_expert_io_on_drop(const void* ptr);
     void host_expert_io_release();
