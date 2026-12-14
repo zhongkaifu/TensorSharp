@@ -93,7 +93,9 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     /// <summary>
     /// A reset of the KDA states (a slot taken again: the device copies authoritative, the host bytes never read) gives their host
     /// pages back on ggml_cuda (Linux) instead of writing zeros into them (DeviceGdnState's lazyHostReset): after a prompt and a
-    /// reset no page of the states' host allocations is resident, where clearing them on the host made every page resident
+    /// reset no page of the states' host allocations holds memory of the process (pagemap: present and exclusively mapped; a page
+    /// read again after it was given back maps the shared zero page, which mincore counts and RSS does not), where clearing them on
+    /// the host made every page resident
     /// (GLM-5.3 Flash: 4 MiB a KDA layer a slot). The next request answers as the first, bit for bit, either way.
     /// </summary>
     [GgmlTheory(BackendType.GgmlCuda)]
@@ -124,21 +126,26 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
         }
     }
 
-    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
-    private static extern int mincore(IntPtr addr, UIntPtr length, byte[] vec);
-
+    /// <summary>The tensors' host pages that hold memory of their own: present and mapped by this process alone
+    /// (/proc/self/pagemap bits 63 and 56). A given-back page that is read again maps the shared zero page, which is present but
+    /// holds no memory of the process (mincore counts it resident; RSS does not).</summary>
     private static (long Resident, long Pages) ResidentPages(System.Collections.Generic.IEnumerable<Tensor> tensors)
     {
         const long page = 4096;
         long resident = 0, pages = 0;
+        using var map = new FileStream("/proc/self/pagemap", FileMode.Open, FileAccess.Read);
+        var entry = new byte[8];
         foreach (Tensor t in tensors)
         {
             long start = (long)TensorComputePrimitives.GetStoragePointer(t), bytes = t.Storage.ByteLength;
-            long first = start & ~(page - 1), end = (start + bytes + page - 1) & ~(page - 1);
-            var vec = new byte[(end - first) / page];
-            Assert.True(mincore((IntPtr)first, (UIntPtr)(ulong)(end - first), vec) == 0, "mincore failed");
-            pages += vec.Length;
-            foreach (byte b in vec) resident += b & 1;
+            for (long p = start & ~(page - 1); p < start + bytes; p += page)
+            {
+                map.Position = p / page * 8;
+                Assert.Equal(8, map.Read(entry, 0, 8));
+                ulong bits = BitConverter.ToUInt64(entry, 0);
+                pages++;
+                if ((bits >> 63 & 1) != 0 && (bits >> 56 & 1) != 0) resident++;
+            }
         }
         return (resident, pages);
     }

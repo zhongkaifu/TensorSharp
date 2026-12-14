@@ -181,6 +181,9 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
         // LegacyPlacementSpreadOnGgmlCpuLoopback (M5 Pro, TS_GLM_TP_OVERSUBSCRIBE=1, 2026-12-14): --tp 2 against one device on
         // g5n/decode and g5n/sparse bit for bit, g5n/spec-rollback median 3.86e-3 (worst 5.72e-3); g5n-f32/sparse 1.5e-6.
         ["ggml_cpu"] = 3.86e-3,
+        // LegacyPlacementSpreadOnGgmlCuda (glm-b, 2 x A40, 2026-12-14): --tp 2 against one device on g5n/sparse 7.70e-3, g5n/greedy
+        // 7.01e-3, g5n/spec-rollback 6.17e-3 (none bit-equal); --layer-split 2 on g5n/spec-rollback bit for bit; F32 1.0e-4.
+        ["ggml_cuda"] = 7.70e-3,
     };
 
     /// <summary>
@@ -196,7 +199,14 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
     private double Q8MedianGate(string label, string caseName, string lane, Glm5NextGoldens.Result one, Glm5NextGoldens.Result placed,
         double median, bool forced, bool oneDeviceIsTheReference)
     {
-        if (LegacyQ8PlacementSpread.TryGetValue(Glm5NextGoldens.BackendOf(lane), out double legacy) && median <= legacy)
+        bool recorded = LegacyQ8PlacementSpread.TryGetValue(Glm5NextGoldens.BackendOf(lane), out double legacy);
+        if (median == 0)
+        {
+            // Bit for bit with one device: the placement adds nothing (one device's own distance is the frozen goldens' gate).
+            output.WriteLine($"{label}: Q8_0 rule: bit for bit with one device: median 0 PASS");
+            return recorded ? legacy : 1e-3;
+        }
+        if (recorded && median <= legacy)
         {
             output.WriteLine(string.Create(CultureInfo.InvariantCulture,
                 $"{label}: Q8_0 rule: the legacy's own placement spread on the lane, {legacy:E2}: median {median:E3} PASS"));
@@ -379,6 +389,18 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
     [InlineData("g5n/sparse", 1, 2)]
     [InlineData("g5n/spec-rollback", 1, 2)]
     public void LegacyPlacementSpreadOnGgmlCuda(string caseName, int tp, int stages) => LegacyPlacementSpread(BackendType.GgmlCuda, caseName, tp, stages);
+
+    /// <summary>The legacy's placement spread on ggml_vulkan's devices (Bench; the lane's entry of
+    /// <see cref="LegacyQ8PlacementSpread"/>).</summary>
+    [Trait("Category", "Bench")]
+    [GgmlTheory(BackendType.GgmlVulkan, Devices = 2)]
+    [InlineData("g5n/decode", 2, 1)]
+    [InlineData("g5n/sparse", 2, 1)]
+    [InlineData("g5n/greedy", 2, 1)]
+    [InlineData("g5n/spec-rollback", 2, 1)]
+    [InlineData("g5n-f32/sparse", 2, 1)]
+    [InlineData("g5n/spec-rollback", 1, 2)]
+    public void LegacyPlacementSpreadOnGgmlVulkan(string caseName, int tp, int stages) => LegacyPlacementSpread(BackendType.GgmlVulkan, caseName, tp, stages);
 
     /// <summary>The legacy's loopback tensor parallelism on ggml_cpu against itself on one device (Bench): its native executor
     /// takes ranks on one CPU device only with TS_GLM_TP_OVERSUBSCRIBE=1 in the process environment, which the operator sets for
