@@ -1377,6 +1377,19 @@ namespace TensorSharp.GGML
         /// <summary>True if the active GGML backend device is an integrated GPU (unified-memory iGPU).</summary>
         public static bool IsActiveDeviceIntegrated() => GgmlNative.IsActiveDeviceIntegrated();
         public static void SyncHostBuffer(IntPtr ptr, long byteCount) => GgmlNative.SyncHostBuffer(ptr, byteCount);
+
+        /// <summary>The bytes of <paramref name="key"/>'s device copy on device slot <paramref name="rank"/> (validation: one rank's
+        /// copy in a multi-device process), or null when that rank holds none of <paramref name="length"/> bytes.</summary>
+        public static unsafe byte[] ReadRankDeviceCopy(int rank, IntPtr key, long length)
+        {
+            var bytes = new byte[length];
+            fixed (byte* p = bytes)
+            {
+                int read = GgmlNative.ReadRankDeviceCopy(rank, key, (IntPtr)p, 0, length);
+                if (read < 0) throw new InvalidOperationException($"reading device slot {rank}'s copy failed: {LastNativeError()}");
+                return read == 1 ? bytes : null;
+            }
+        }
         public static void PrefaultHostSpans(IntPtr[] ptrs, long[] lengths) => GgmlNative.PrefaultHostSpans(ptrs, lengths);
         public static void SyncHostBufferRanges(IntPtr ptr, ReadOnlySpan<long> offsets, ReadOnlySpan<long> lengths)
             => GgmlNative.SyncHostBufferRanges(ptr, offsets, lengths);

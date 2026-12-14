@@ -548,6 +548,27 @@ namespace TensorSharp.GGML
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_PreloadWeightFiles(GgmlFileWeight* items, int count, IntPtr* paths, int pathCount,
             int threads, long mappedBytes, string tag, int* resident, int* uploaded, long* uploadedBytes, int* droppedCache);
+
+        [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_PreloadWeightFilePieces(GgmlFileWeight* items, int count, GgmlFilePiece* pieces,
+            int pieceCount, IntPtr* paths, int pathCount, int threads, long mappedBytes, string tag, int* resident, int* uploaded,
+            long* uploadedBytes, int* droppedCache);
+    }
+
+    /// <summary>One piece of a weight TSGgml_PreloadWeightFilePieces assembles on its device (ggml_ops_weight_files.cpp's
+    /// TSGgmlFilePiece).</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GgmlFilePiece
+    {
+        public int Item;
+        public int Path;
+        public long FileOffset;
+        public long TensorOffset;
+        public long Length;
+        public long SourceRow;
+        public long RowBytes;
+        public long Group;
     }
 
     /// <summary>One weight of TSGgml_PreloadWeightFiles (ggml_ops_weight_files.cpp's TSGgmlFileWeight): the key of its device

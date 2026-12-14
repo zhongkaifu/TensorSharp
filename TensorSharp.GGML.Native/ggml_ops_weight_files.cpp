@@ -86,9 +86,30 @@ struct TSGgmlFileWeight
 };
 static_assert(sizeof(TSGgmlFileWeight) == 80, "TSGgmlFileWeight must match the managed layout");
 
+// One piece of a weight TSGgml_PreloadWeightFilePieces assembles on its device (a weight whose `path` is -2): `length` bytes
+// land at `tensor_offset` of weight `item`'s device copy, read from file `path` at `file_offset`, contiguous
+// (`source_row` 0) or as rows of `row_bytes` each `source_row` bytes apart in the file (a column slice of a row-major
+// weight: a tensor-parallel rank's input columns). The pieces of one `group` are served by ONE read of the file range
+// they span (every rank's slice of an expert: its rows read once, cut for each rank), so a group spans at most
+// kGroupBytes and one file.
+struct TSGgmlFilePiece
+{
+    std::int32_t item;
+    std::int32_t path;
+    std::int64_t file_offset;
+    std::int64_t tensor_offset;
+    std::int64_t length;
+    std::int64_t source_row;
+    std::int64_t row_bytes;
+    std::int64_t group;
+};
+static_assert(sizeof(TSGgmlFilePiece) == 56, "TSGgmlFilePiece must match the managed layout");
+
 namespace
 {
     constexpr std::size_t kJobBytes = std::size_t{64} << 20;
+    // The widest file range one group of pieces may span (one read serves the group).
+    constexpr std::uint64_t kGroupBytes = std::uint64_t{256} << 20;
 
     struct Upload
     {
@@ -101,10 +122,20 @@ namespace
     {
         std::size_t upload;
         std::size_t tensor_offset;
-        std::size_t length;
+        std::size_t length;          // bytes read (a group: the range its pieces span)
         int path;
         std::uint64_t file_offset;
+        std::size_t piece_begin = 0; // a group's pieces: [piece_begin, piece_end) of the sorted pieces (none: a plain range)
+        std::size_t piece_end = 0;
     };
+
+    // A piece's last byte in the file, past its first.
+    std::uint64_t piece_span(const TSGgmlFilePiece& p)
+    {
+        if (p.source_row == 0) return static_cast<std::uint64_t>(p.length);
+        const std::uint64_t rows = static_cast<std::uint64_t>(p.length / p.row_bytes);
+        return (rows - 1) * static_cast<std::uint64_t>(p.source_row) + static_cast<std::uint64_t>(p.row_bytes);
+    }
 
     // Device copies bound and not yet written, on their own ranks: dropped unless the upload completes.
     struct PendingCopies
@@ -208,9 +239,9 @@ namespace
 // the graphs that bind it. Outputs (each nullable): per weight whether its device holds it now (`resident`, count
 // entries), how many weights and bytes were written now, and whether the uploaded ranges' page cache was dropped.
 // 1 on success; 0 with the error set, every copy it bound dropped again.
-TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int count, const char* const* paths, int path_count,
-    int threads, std::int64_t mapped_bytes, const char* tag, std::int32_t* resident, int* uploaded, std::int64_t* uploaded_bytes,
-    int* dropped_cache)
+static int preload_weight_files(const TSGgmlFileWeight* items, int count, const TSGgmlFilePiece* pieces_in, int piece_count,
+    const char* const* paths, int path_count, int threads, std::int64_t mapped_bytes, const char* tag, std::int32_t* resident,
+    int* uploaded, std::int64_t* uploaded_bytes, int* dropped_cache)
 {
     try
     {
@@ -219,7 +250,8 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
         if (uploaded_bytes != nullptr) *uploaded_bytes = 0;
         if (dropped_cache != nullptr) *dropped_cache = 0;
         const char* name = tag != nullptr ? tag : "weight files";
-        if (count < 0 || (count > 0 && items == nullptr) || path_count < 0 || (path_count > 0 && paths == nullptr))
+        if (count < 0 || (count > 0 && items == nullptr) || path_count < 0 || (path_count > 0 && paths == nullptr)
+            || piece_count < 0 || (piece_count > 0 && pieces_in == nullptr))
             throw std::runtime_error(std::string(name) + ": bad weight file upload list");
         if (count == 0) { clear_last_error(); return 1; }
         const int devices = std::max(1, g_device_count.load(std::memory_order_acquire));
@@ -242,7 +274,7 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
             if (w.key == nullptr || w.host == nullptr || w.nd < 1 || w.nd > 4 || w.type < 0 || w.type >= GGML_TYPE_COUNT)
                 throw std::runtime_error(which + " is not a weight");
             if (w.rank < 0 || w.rank >= devices) throw std::runtime_error(which + " names device slot " + std::to_string(w.rank));
-            if (w.path < -1 || w.path >= path_count || (w.path >= 0 && (paths[w.path] == nullptr || w.offset < 0)))
+            if (w.path < -2 || w.path >= path_count || (w.path >= 0 && (paths[w.path] == nullptr || w.offset < 0)))
                 throw std::runtime_error(which + " names no file range");
             // A key that is not the host bytes resolves to them for any upload from the key (TSGgml_PreloadQuantizedWeight's
             // rule), registered before anything may hand the key to an op.
@@ -260,6 +292,37 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
                 host_read_barrier();
                 ranks[static_cast<std::size_t>(w.rank)] = true;
             }
+        }
+
+        // The pieces, by group then file offset: each pieced weight's are in range and add up to its bytes; a group is one file
+        // and spans at most kGroupBytes.
+        std::vector<TSGgmlFilePiece> pieces(pieces_in, pieces_in + piece_count);
+        {
+            std::vector<std::uint64_t> covered(static_cast<std::size_t>(count), 0);
+            for (std::size_t k = 0; k < pieces.size(); k++)
+            {
+                const TSGgmlFilePiece& p = pieces[k];
+                const std::string which = std::string(name) + ": piece " + std::to_string(k);
+                if (p.item < 0 || p.item >= count || items[p.item].path != -2)
+                    throw std::runtime_error(which + " names no pieced weight");
+                if (p.path < 0 || p.path >= path_count || paths[p.path] == nullptr || p.file_offset < 0 || p.tensor_offset < 0
+                    || p.length <= 0 || p.source_row < 0 || (p.source_row > 0 && (p.row_bytes <= 0 || p.row_bytes > p.source_row
+                    || p.length % p.row_bytes != 0)))
+                    throw std::runtime_error(which + " names no file range");
+                const std::size_t nbytes = ggml_nbytes(tensors[static_cast<std::size_t>(p.item)]);
+                if (static_cast<std::uint64_t>(p.tensor_offset) + static_cast<std::uint64_t>(p.length) > nbytes)
+                    throw std::runtime_error(which + " lands past its weight's end");
+                covered[static_cast<std::size_t>(p.item)] += static_cast<std::uint64_t>(p.length);
+            }
+            for (int i = 0; i < count; i++)
+                if (items[i].path == -2 && covered[static_cast<std::size_t>(i)] != ggml_nbytes(tensors[static_cast<std::size_t>(i)]))
+                    throw std::runtime_error(std::string(name) + ": weight " + std::to_string(i) + "'s pieces hold " +
+                        std::to_string(covered[static_cast<std::size_t>(i)]) + " of its " +
+                        std::to_string(ggml_nbytes(tensors[static_cast<std::size_t>(i)])) + " bytes");
+            std::sort(pieces.begin(), pieces.end(), [](const TSGgmlFilePiece& a, const TSGgmlFilePiece& b)
+            {
+                return a.group != b.group ? a.group < b.group : a.file_offset < b.file_offset;
+            });
         }
 
         // Each device's new copies as slices of a few shared buffers (one per run up to the buffer type's limit), the
@@ -382,9 +445,38 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
 
         std::vector<Job> jobs;
         std::uint64_t file_bytes = 0, copy_bytes = 0;
+        // A pieced weight's upload, by item (none: resident already, or left to its graphs).
+        std::vector<std::size_t> upload_of(static_cast<std::size_t>(count), SIZE_MAX);
+        for (std::size_t u = 0; u < uploads.size(); u++)
+            if (uploads[u].weight->path == -2) upload_of[static_cast<std::size_t>(uploads[u].weight - items)] = u;
+        for (std::size_t k = 0; k < pieces.size();)
+        {
+            std::size_t end = k;
+            std::uint64_t first = UINT64_MAX, last = 0;
+            bool any = false;
+            for (; end < pieces.size() && pieces[end].group == pieces[k].group; end++)
+            {
+                const TSGgmlFilePiece& p = pieces[end];
+                if (p.path != pieces[k].path)
+                    throw std::runtime_error(std::string(name) + ": a group of pieces reads two files");
+                first = std::min(first, static_cast<std::uint64_t>(p.file_offset));
+                last = std::max(last, static_cast<std::uint64_t>(p.file_offset) + piece_span(p));
+                any = any || upload_of[static_cast<std::size_t>(p.item)] != SIZE_MAX;
+            }
+            if (last - first > kGroupBytes)
+                throw std::runtime_error(std::string(name) + ": a group of pieces spans " + std::to_string(last - first) + " bytes");
+            if (any)
+            {
+                Job job{ SIZE_MAX, 0, static_cast<std::size_t>(last - first), pieces[k].path, first, k, end };
+                jobs.push_back(job);
+                file_bytes += last - first;
+            }
+            k = end;
+        }
         for (std::size_t u = 0; u < uploads.size(); u++)
         {
             const TSGgmlFileWeight& w = *uploads[u].weight;
+            if (w.path == -2) continue;
             if (w.path < 0) { copy_bytes += uploads[u].bytes; continue; }
             for (std::size_t at = 0; at < uploads[u].bytes; at += kJobBytes)
                 jobs.push_back({ u, at, std::min(kJobBytes, uploads[u].bytes - at), w.path,
@@ -425,7 +517,7 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
             auto worker = [&](int k)
             {
                 std::vector<FILE*> files(static_cast<std::size_t>(path_count), nullptr);
-                std::vector<unsigned char> staging;
+                std::vector<unsigned char> staging, compact;
                 try
                 {
                     std::size_t i = 0;
@@ -439,7 +531,6 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
                             break;
                         }
                         if (staging.size() < j.length) staging.resize(j.length);
-                        const Upload& u = uploads[j.upload];
                         const auto read = tsg_files::read_range_exact(staging.data(), j.length, j.file_offset,
                             [&](std::uint64_t offset, void* data, std::size_t length)
                             {
@@ -461,7 +552,30 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
                                 tsg_files::exact_read_failure(read, j.length, j.file_offset));
                             break;
                         }
-                        ggml_backend_tensor_set(u.tensor, staging.data(), j.tensor_offset, j.length);
+                        if (j.piece_end > j.piece_begin)
+                        {
+                            for (std::size_t m = j.piece_begin; m < j.piece_end; m++)
+                            {
+                                const TSGgmlFilePiece& p = pieces[m];
+                                const std::size_t u = upload_of[static_cast<std::size_t>(p.item)];
+                                if (u == SIZE_MAX) continue;
+                                const unsigned char* from = staging.data() + (static_cast<std::uint64_t>(p.file_offset) - j.file_offset);
+                                if (p.source_row == 0)
+                                {
+                                    ggml_backend_tensor_set(uploads[u].tensor, from, static_cast<std::size_t>(p.tensor_offset),
+                                        static_cast<std::size_t>(p.length));
+                                    continue;
+                                }
+                                const std::size_t rows = static_cast<std::size_t>(p.length / p.row_bytes);
+                                const std::size_t row = static_cast<std::size_t>(p.row_bytes), stride = static_cast<std::size_t>(p.source_row);
+                                if (compact.size() < static_cast<std::size_t>(p.length)) compact.resize(static_cast<std::size_t>(p.length));
+                                for (std::size_t r = 0; r < rows; r++) std::memcpy(compact.data() + r * row, from + r * stride, row);
+                                ggml_backend_tensor_set(uploads[u].tensor, compact.data(), static_cast<std::size_t>(p.tensor_offset),
+                                    static_cast<std::size_t>(p.length));
+                            }
+                        }
+                        else
+                            ggml_backend_tensor_set(uploads[j.upload].tensor, staging.data(), j.tensor_offset, j.length);
 #if defined(__linux__)
                         if (drop.drop)
                             posix_fadvise(fileno(f), static_cast<off_t>(j.file_offset), static_cast<off_t>(j.length), POSIX_FADV_DONTNEED);
@@ -493,7 +607,7 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
         {
             std::vector<std::size_t> host_uploads;
             for (std::size_t u = 0; u < uploads.size(); u++)
-                if (uploads[u].weight->path < 0) host_uploads.push_back(u);
+                if (uploads[u].weight->path == -1) host_uploads.push_back(u);
             if (host_uploads.size() <= 1)
             {
                 for (std::size_t u : host_uploads) ggml_backend_tensor_set(uploads[u].tensor, uploads[u].weight->host, 0, uploads[u].bytes);
@@ -581,4 +695,71 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
         set_last_error("weight file upload failed");
         return 0;
     }
+}
+
+// Make `count` weights resident on their devices (see preload_weight_files); every weight is a file range (`path` >= 0) or
+// its host bytes (-1).
+TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int count, const char* const* paths, int path_count,
+    int threads, std::int64_t mapped_bytes, const char* tag, std::int32_t* resident, int* uploaded, std::int64_t* uploaded_bytes,
+    int* dropped_cache)
+{
+    for (int i = 0; i < count && items != nullptr; i++)
+        if (items[i].path == -2)
+        {
+            set_last_error("weight file upload: a pieced weight needs TSGgml_PreloadWeightFilePieces");
+            return 0;
+        }
+    return preload_weight_files(items, count, nullptr, 0, paths, path_count, threads, mapped_bytes, tag, resident, uploaded,
+        uploaded_bytes, dropped_cache);
+}
+
+// As TSGgml_PreloadWeightFiles, where a weight whose `path` is -2 is assembled on its device from `pieces` (TSGgmlFilePiece):
+// a tensor-parallel rank's slice of a weight the model files hold whole (its expert stack, its input columns), written
+// straight from the files with no host copy of it.
+TSG_EXPORT int TSGgml_PreloadWeightFilePieces(const TSGgmlFileWeight* items, int count, const TSGgmlFilePiece* pieces,
+    int piece_count, const char* const* paths, int path_count, int threads, std::int64_t mapped_bytes, const char* tag,
+    std::int32_t* resident, int* uploaded, std::int64_t* uploaded_bytes, int* dropped_cache)
+{
+    return preload_weight_files(items, count, pieces, piece_count, paths, path_count, threads, mapped_bytes, tag, resident,
+        uploaded, uploaded_bytes, dropped_cache);
+}
+
+// Read `length` bytes at `offset` of `key`'s device copy on device slot `rank` into `dst`: one rank's copy in a multi-device
+// process (TSGgml_DownloadDeviceCopyRanges reads a single device's), for validation (a copy assembled from file pieces held
+// against one written from host bytes). 1 read; 0 when the rank holds no device copy of the key covering the range; -1 failure.
+TSG_EXPORT int TSGgml_ReadRankDeviceCopy(int rank, const void* key, void* dst, std::int64_t offset, std::int64_t length)
+{
+    try
+    {
+        if (key == nullptr || dst == nullptr || offset < 0 || length <= 0) return 0;
+        if (rank < 0 || rank >= std::max(1, g_device_count.load(std::memory_order_acquire))) return 0;
+        ScopedRank scoped(rank);
+        if (!ensure_backend() || g_backend == nullptr) return -1;
+        host_read_barrier();
+        ggml_backend_buffer_t buffer = nullptr;
+        std::size_t buffer_offset = 0, bytes = 0;
+        CachedBufferMode mode = CachedBufferMode::HostPtr;
+        {
+            std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+            auto it = g_host_buffer_cache.find(const_cast<void*>(key));
+            if (it == g_host_buffer_cache.end()) return 0;
+            buffer = it->second.buffer;
+            buffer_offset = it->second.offset;
+            bytes = it->second.bytes;
+            mode = it->second.mode;
+        }
+        if (mode != CachedBufferMode::DeviceCopy || buffer == nullptr
+            || static_cast<std::uint64_t>(offset) + static_cast<std::uint64_t>(length) > bytes)
+            return 0;
+        char* base = static_cast<char*>(ggml_backend_buffer_get_base(buffer));
+        if (base == nullptr) return -1;
+        ggml_init_params params{ ggml_tensor_overhead() * 2, nullptr, /*no_alloc=*/true };
+        ContextHandle ctx(ggml_init(params));
+        if (ctx.value == nullptr) return -1;
+        ggml_tensor* tensor = ggml_new_tensor_1d(ctx.value, GGML_TYPE_I8, static_cast<std::int64_t>(bytes));
+        if (tensor == nullptr || ggml_backend_tensor_alloc(buffer, tensor, base + buffer_offset) != GGML_STATUS_SUCCESS) return -1;
+        ggml_backend_tensor_get(tensor, dst, static_cast<std::size_t>(offset), static_cast<std::size_t>(length));
+        return 1;
+    }
+    catch (...) { return -1; }
 }

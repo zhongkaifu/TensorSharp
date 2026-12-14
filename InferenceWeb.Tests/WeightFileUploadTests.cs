@@ -145,6 +145,95 @@ public sealed class WeightFileUploadTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Pieced weights (GgmlWeightFile.Pieced): two ranks' slices of a stacked weight [64 x 8 rows, 3 experts] in the file are
+    /// assembled on the device straight from it, each rank's output rows of every expert (contiguous pieces) and each rank's input
+    /// columns of every row (row strips), every rank's pieces of one expert served by one read; a plain file weight and a
+    /// host-sourced weight go in the same call. Each device copy holds exactly the bytes the host cut gives (the host buffers hold
+    /// others and are never read); a pieced weight whose pieces leave a byte uncovered is refused and leaves no device copy.
+    /// </summary>
+    [CudaFact(GgmlBackend = BackendType.GgmlCuda)]
+    public void GgmlCudaDevicesAssembleRankSlicesFromFilePieces() => RankSlicesFromFilePieces(GgmlBackendType.Cuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void GgmlVulkanDevicesAssembleRankSlicesFromFilePieces() => RankSlicesFromFilePieces(GgmlBackendType.Vulkan);
+
+    private void RankSlicesFromFilePieces(GgmlBackendType backend)
+    {
+        const int Experts = 3, Rows = 8, Cols = 64, Ranks = 2;
+        const long RowBytes = Cols * 4, PerExpert = Rows * RowBytes;
+        byte[] stack = Floats(Experts * Rows * Cols, 11), plain = Floats(4096, 12), hosted = Floats(2048, 13);
+        long[] at = WriteFile(Header, plain, stack);
+        // The host cuts: rank r's output rows [r*4, r*4+4) of every expert, and its input columns [r*32, r*32+32) of every row.
+        byte[] OutputRows(int r)
+        {
+            var b = new byte[Experts * (Rows / Ranks) * RowBytes];
+            for (int e = 0; e < Experts; e++)
+                Array.Copy(stack, e * PerExpert + r * (Rows / Ranks) * RowBytes, b, e * (Rows / Ranks) * RowBytes, (Rows / Ranks) * RowBytes);
+            return b;
+        }
+        byte[] InputColumns(int r)
+        {
+            long strip = RowBytes / Ranks;
+            var b = new byte[Experts * Rows * strip];
+            for (int e = 0; e < Experts; e++)
+                for (int j = 0; j < Rows; j++)
+                    Array.Copy(stack, e * PerExpert + j * RowBytes + r * strip, b, (e * Rows + j) * strip, strip);
+            return b;
+        }
+        var expected = new List<byte[]> { OutputRows(0), OutputRows(1), InputColumns(0), InputColumns(1), plain, hosted };
+        var hosts = new List<IntPtr>();
+        GgmlGraphExecutor executor = GgmlGraphExecutor.For(backend);
+        try
+        {
+            for (int i = 0; i < expected.Count; i++)
+            {
+                IntPtr h = Marshal.AllocHGlobal(expected[i].Length);
+                Marshal.Copy(i == 5 ? hosted : Floats(expected[i].Length / 4, 20 + i), 0, h, expected[i].Length);
+                hosts.Add(h);
+            }
+            GgmlWeightFile Pieced(int i, long ne0, long ne1) => new(hosts[i], hosts[i], expected[i].Length, F32, ne0, ne1, 1, 0, GgmlWeightFile.Pieced, 0);
+            var weights = new List<GgmlWeightFile>
+            {
+                Pieced(0, Cols, Experts * Rows / Ranks), Pieced(1, Cols, Experts * Rows / Ranks),
+                Pieced(2, Cols / Ranks, Experts * Rows), Pieced(3, Cols / Ranks, Experts * Rows),
+                new(hosts[4], hosts[4], plain.Length, F32, plain.Length / 4, 1, 1, 0, 0, at[0]),
+                new(hosts[5], hosts[5], hosted.Length, F32, hosted.Length / 4, 1, 1, 0, -1, 0),
+            };
+            var pieces = new List<GgmlWeightFilePiece>();
+            for (int e = 0; e < Experts; e++)
+                for (int r = 0; r < Ranks; r++)
+                {
+                    long expert = at[1] + e * PerExpert, rows = (Rows / Ranks) * RowBytes, strip = RowBytes / Ranks;
+                    pieces.Add(new GgmlWeightFilePiece(r, 0, expert + r * rows, e * rows, rows, 0, 0, Group: e));
+                    pieces.Add(new GgmlWeightFilePiece(2 + r, 0, expert + r * strip, e * Rows * strip, Rows * strip, RowBytes, strip, Group: e));
+                }
+            GgmlWeightFilesResult done = GgmlWeightFiles.Upload(weights, pieces, new[] { _path }, 4, 0, "weight-file-pieces-test");
+            Assert.Equal(new[] { true, true, true, true, true, true }, done.Resident);
+            Assert.Equal(6, done.Uploaded);
+            for (int i = 0; i < expected.Count; i++)
+                Assert.True(expected[i].AsSpan().SequenceEqual(GgmlBasicOps.ReadRankDeviceCopy(0, hosts[i], expected[i].Length)),
+                    $"weight {i}'s device copy is not the bytes its host cut gives");
+            foreach (IntPtr h in hosts) executor.Invalidate(h);
+
+            // A rank's pieces that leave its last row strip uncovered: refused before anything is written, no copy left behind.
+            var short_ = pieces.FindAll(p => !(p.Item == 3 && p.Group == Experts - 1));
+            var error = Assert.Throws<InvalidOperationException>(() =>
+                GgmlWeightFiles.Upload(weights, short_, new[] { _path }, 4, 0, "weight-file-pieces-test"));
+            Assert.Contains("pieces hold", error.Message);
+            for (int i = 0; i < expected.Count; i++)
+                Assert.False(GgmlBasicOps.HasResidentDeviceCopy(hosts[i], expected[i].Length), $"the refused upload left weight {i}'s device copy");
+        }
+        finally
+        {
+            foreach (IntPtr h in hosts)
+            {
+                executor.Invalidate(h);
+                Marshal.FreeHGlobal(h);
+            }
+        }
+    }
+
     [CudaFact]
     public void DirectCudaDevicesHoldTheFileBytes()
     {
