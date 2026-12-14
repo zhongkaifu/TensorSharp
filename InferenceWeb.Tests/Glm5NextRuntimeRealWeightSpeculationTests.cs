@@ -206,33 +206,37 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
                     Speculation = arm == "plain" ? new SpeculationOptions { Enabled = false }
                         : new SpeculationOptions { Enabled = true, SpeculatorName = arm },
                 };
-                using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
                 var watch = Stopwatch.StartNew();
                 long tokens = 0;
                 var streams = new int[prompts.Length][];
-                for (int first = 0; first < prompts.Length; first += concurrent)
+                // The engine owns the model until it is disposed (its worker releases the requests' slots and their recorded
+                // steps after the last token): the teacher forcing below runs on the model only after that.
+                using (var engine = new InferenceEngine(model, cfg, NullLogger.Instance))
                 {
-                    int[] batch = Enumerable.Range(first, Math.Min(concurrent, prompts.Length - first)).ToArray();
-                    var gate = new ComputeGate();
-                    gate.Close();
-                    engine.ComputeGate = gate;
-                    var handles = batch.Select(r => engine.SubmitRequest(new SequenceState($"{arm}-{concurrent}-{r}", prompts[r], MaxNew, cfg.BlockSize,
-                        SamplingConfig.Greedy))).ToArray();
-                    gate.Open();
-                    int[][] got = await Task.WhenAll(handles.Select(async h =>
+                    for (int first = 0; first < prompts.Length; first += concurrent)
                     {
-                        var list = new List<int>();
-                        await foreach (int t in h.Tokens.ReadAllAsync()) list.Add(t);
-                        await h.Completion;
-                        return list.ToArray();
-                    })).WaitAsync(TimeSpan.FromMinutes(60));
-                    for (int i = 0; i < batch.Length; i++)
-                    {
-                        streams[batch[i]] = got[i];
-                        tokens += got[i].Length;
+                        int[] batch = Enumerable.Range(first, Math.Min(concurrent, prompts.Length - first)).ToArray();
+                        var gate = new ComputeGate();
+                        gate.Close();
+                        engine.ComputeGate = gate;
+                        var handles = batch.Select(r => engine.SubmitRequest(new SequenceState($"{arm}-{concurrent}-{r}", prompts[r], MaxNew, cfg.BlockSize,
+                            SamplingConfig.Greedy))).ToArray();
+                        gate.Open();
+                        int[][] got = await Task.WhenAll(handles.Select(async h =>
+                        {
+                            var list = new List<int>();
+                            await foreach (int t in h.Tokens.ReadAllAsync()) list.Add(t);
+                            await h.Completion;
+                            return list.ToArray();
+                        })).WaitAsync(TimeSpan.FromMinutes(60));
+                        for (int i = 0; i < batch.Length; i++)
+                        {
+                            streams[batch[i]] = got[i];
+                            tokens += got[i].Length;
+                        }
                     }
+                    watch.Stop();
                 }
-                watch.Stop();
                 output.WriteLine(string.Create(CultureInfo.InvariantCulture,
                     $"C={concurrent} {arm,-10}: {tokens} tokens in {watch.Elapsed.TotalSeconds:F1} s ({tokens / watch.Elapsed.TotalSeconds:F2} tok/s, prompts included); " +
                     $"batched verify steps {model.BatchedSpecVerifySteps}"));
