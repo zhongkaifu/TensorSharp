@@ -165,13 +165,18 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
                 {
                     double placedExact = MuseGlimmerGoldens.Distance(exact.Outputs[i], result.Outputs[i]).RelL2;
                     double oneExact = MuseGlimmerGoldens.Distance(exact.Outputs[i], one.Outputs[i]).RelL2;
-                    bool placements = placedExact > Glm5NextRuntimeGoldensTests.Q8NonInferiority * oneExact;
+                    // Counts for the placement unless the placed run is closer to the exact arithmetic than 1.2x one device's
+                    // distance (D52, coordinator extension 2026-12-14).
+                    bool placements = placedExact >= Glm5NextRuntimeGoldensTests.Q8NonInferiority * oneExact;
                     if (placements) placementSpikes.Add(i);
                     output.WriteLine(string.Create(CultureInfo.InvariantCulture,
                         $"{label} spike output {i}: {distances[i]:E2} from one device; from the exact arithmetic: placed {placedExact:E2}, " +
                         $"one device {oneExact:E2} ({(placements ? "the placement's" : "one device's")})"));
                 }
                 output.WriteLine($"{label}: spike rule: D16 per output ({spikes.Length} outputs past 4 x {bound:E2}, {placementSpikes.Count} the placement's)");
+                if (placementSpikes.Count <= allowance)
+                    output.WriteLine($"[D52 spike extension] {label} on {lane}: passes the spike allowance only by the extension " +
+                        $"({spikes.Length} spikes, {placementSpikes.Count} the placement's, allowance {allowance})");
                 spikes = placementSpikes.ToArray();
             }
             Assert.True(spikes.Length <= allowance && worst <= 0.6,
