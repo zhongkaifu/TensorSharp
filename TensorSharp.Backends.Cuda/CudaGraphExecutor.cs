@@ -4496,8 +4496,14 @@ namespace TensorSharp.Cuda
         /// <summary>Most bytes the staging arena takes (the placement's reserve for it: one layer's experts at most).</summary>
         private const long StagingArenaCapBytes = 2L << 30;
 
-        /// <summary>Device memory the arena leaves free for the step's own buffers.</summary>
-        private const long StagingFreeFloorBytes = 1L << 30;
+        /// <summary>
+        /// Device memory the staging arenas (this one and the prompt prefetch's halves) leave free: 1 GiB for the step's own
+        /// buffers, or what the model sets, the room its requests' slots are admitted with (StandardDecoderModel: the headroom, the
+        /// narrowest prompt step and a slot's reserve). The arenas are sized at the load's warm-up, while the device is still free:
+        /// beside 1 GiB, DeepSeek V4.1's 2 GiB arena on an A40 (34.9 GB of tiered experts) left 0.17 GB past the headroom and a
+        /// prompt step, and every 8K-token prompt's slot was refused.
+        /// </summary>
+        public long StagingFreeFloorBytes { get; set; } = 1L << 30;
 
         /// <summary>A staging arena for at least one and up to <paramref name="wanted"/> experts of
         /// <paramref name="perExpert"/> bytes, within <see cref="StagingArenaCapBytes"/> and the device's free memory less

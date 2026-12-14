@@ -424,6 +424,7 @@ namespace TensorSharp.Models
         {
             if (_mesh.Stages > 1 || _allocator is not IDeviceMemoryInfo memory || memory.SharesHostMemory)
                 return;
+            LeaveSlotRoomBesideExpertStaging(memory);
             int n = Config.NumLayers;
             if (MoeOffload.IsExplicitlySet)
             {
@@ -468,6 +469,26 @@ namespace TensorSharp.Models
 
         /// <summary>A slot's states and its first caches, reserved when a tensor executor plans before any slot exists.</summary>
         private const long TensorExecutorSlotReserveBytes = 1L << 30;
+
+        /// <summary>
+        /// The direct CUDA executor's staging arenas for host experts (sized at the load's warm-up from the free memory) leave the
+        /// room a request's slot is admitted with: the headroom, the narrowest prompt step and the slot reserve the plan made
+        /// (<see cref="TensorExecutorSlotReserveBytes"/>). Beside the executor's own 1 GiB, DeepSeek V4.1 on an A40 (34.9 GB of
+        /// tiered experts) kept a 2 GiB arena and then refused every 8K-token prompt's slot (0.17 GB past the headroom and a
+        /// prompt step).
+        /// </summary>
+        private void LeaveSlotRoomBesideExpertStaging(IDeviceMemoryInfo memory)
+        {
+            if (_backend != BackendType.Cuda || GraphExecutor is not TensorSharp.Cuda.CudaGraphExecutor cuda
+                || !memory.TryGetDeviceMemory(out _, out long total) || total <= 0)
+                return;
+            cuda.StagingFreeFloorBytes = CudaStagingFloorBytes(total);
+        }
+
+        /// <summary>The free memory the direct CUDA executor's staging arenas leave on a device of <paramref name="total"/> bytes
+        /// (<see cref="LeaveSlotRoomBesideExpertStaging"/>); never under the executor's own 1 GiB.</summary>
+        internal long CudaStagingFloorBytes(long total)
+            => Math.Max(1L << 30, DeviceHeadroom(total) + NarrowestPromptStepBytes + TensorExecutorSlotReserveBytes);
 
         /// <summary>Device memory a speculating request holds beside its slot (a family whose verify windows keep a state after
         /// each row): an offloaded plan leaves it free.</summary>

@@ -819,6 +819,13 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
             + $"{model.ExpertHostCountsForTests.HostRoutes} host routes");
         Assert.True(executor.DoorbellCalls > 0, $"{fixture} on cuda: no doorbell call");
         Assert.Equal(0, executor.HostExpertFallbacks);
+        // The executor's staging arenas leave the room a request's slot is admitted with (the headroom, the narrowest prompt
+        // step, the slot reserve), not only its own 1 GiB.
+        var allocator = (TensorSharp.Cuda.CudaAllocator)model.DirectAllocatorForTelemetry;
+        Assert.True(allocator.TryGetDeviceMemory(out _, out long total) && total > 0);
+        Assert.Equal(model.CudaStagingFloorBytes(total), executor.StagingFreeFloorBytes);
+        Assert.True(executor.StagingFreeFloorBytes > (1L << 30) + Math.Max(1L << 30, total / 32),
+            $"{fixture} on cuda: staging floor {executor.StagingFreeFloorBytes >> 20} MiB");
     });
 
     /// <summary>
