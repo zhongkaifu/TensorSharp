@@ -103,7 +103,17 @@ namespace TensorSharp.Models
             {
                 int count = step.Counts[s];
                 long first = step.First[s];
-                int Rows(int all, long width) => step.Sequences == 1 ? all : step.Cont(step.View2(all, width, count, width * F, first * width * F));
+                // A sequence's rows of a step-wide tensor. A contiguous slice stays a view (Cont copies only strided ones), so its
+                // first byte is the earlier rows' width: ggml-vulkan binds the gated delta rule's operands at the device's storage
+                // offset alignment and aborts on a view off it (GGML_ASSERT misalign_bytes == 0; the synthetic fixtures' two-head
+                // beta rows are 8 bytes, on the A40). Rows whose width is not a multiple of 256 bytes are copied; GLM-5.3 Flash's
+                // own widths (64 heads: 256 bytes and up) stay views, as before.
+                int Rows(int all, long width)
+                {
+                    if (step.Sequences == 1) return all;
+                    int rows = step.View2(all, width, count, width * F, first * width * F);
+                    return width * F % 256 == 0 ? step.Cont(rows) : step.Op(GraphOp.Cont, rows);
+                }
                 int y = _deltaRule.Emit(step, s, layer, Rows(qkvAll, channels), convW, heads, d, conv =>
                 {
                     long token = channels * F, all = channels * count * F;
