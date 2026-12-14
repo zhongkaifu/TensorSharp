@@ -435,6 +435,52 @@ namespace TensorSharp.Cuda
             return true;
         }
 
+        /// <summary>
+        /// <see cref="TryCopyDeviceFrom2D"/> for F32 rows of a few elements where one side's rows are dense: one thread an
+        /// element (the per-head cache kernels with a head a row: ts_gather_circular_head_first_f32 reads strided rows into dense
+        /// ones, ts_copy_head_first_to_cache_f32 writes dense rows into strided ones; neither wraps here). The pitched-copy kernel
+        /// gives every row a block of 256 threads: a recurrent conv window's columns of every channel (GLM-5.3 Flash's 24,576
+        /// rows of 12 bytes, twice a KDA layer a decode step) took 56 us a copy on an A40, against 18 for the driver's pitched copy
+        /// and ~3 for this (design §7.7). False (the caller's other copies run) for other operands: another allocator, element
+        /// offsets or pitches not whole floats, both sides strided, more than <see cref="int.MaxValue"/> elements.
+        /// </summary>
+        internal bool TryCopyDeviceFromNarrowRowsF32(
+            CudaStorage src,
+            long destByteOffset, long srcByteOffset,
+            long rows, long innerBytes,
+            long destPitchBytes, long srcPitchBytes)
+        {
+            if (src == null || !ReferenceEquals(AllocatorImpl, src.AllocatorImpl))
+                return false;
+            var kernels = AllocatorImpl.Kernels;
+            if (kernels == null || rows <= 0 || innerBytes <= 0)
+                return false;
+            if (((innerBytes | destPitchBytes | srcPitchBytes | destByteOffset | srcByteOffset) & 3) != 0
+                || destPitchBytes < innerBytes || srcPitchBytes < innerBytes)
+                return false;
+            bool denseDest = destPitchBytes == innerBytes, denseSrc = srcPitchBytes == innerBytes;
+            if (!denseDest && !denseSrc)
+                return false;
+            long inner = innerBytes / sizeof(float), pitch = (denseDest ? srcPitchBytes : destPitchBytes) / sizeof(float);
+            if (rows * inner > int.MaxValue || pitch > int.MaxValue)
+                return false;
+            long srcLast = checked(srcByteOffset + (rows - 1) * srcPitchBytes + innerBytes);
+            long dstLast = checked(destByteOffset + (rows - 1) * destPitchBytes + innerBytes);
+            if (srcByteOffset < 0 || destByteOffset < 0 || srcLast > src.ByteLength || dstLast > ByteLength)
+                return false;
+
+            src.EnsureDeviceCurrent();
+            EnsureDeviceCurrent();   // a partial write as well (CopyDeviceFrom's rule)
+            AllocatorImpl.Context.MakeCurrent();
+            IntPtr dst = AddBytes(deviceBuffer, destByteOffset), source = AddBytes(src.deviceBuffer, srcByteOffset);
+            if (denseDest)
+                kernels.LaunchGatherCircularHeadFirstF32(source, dst, (int)rows, (int)inner, 1, 0, (int)pitch, AllocatorImpl.Stream.Handle);
+            else
+                kernels.LaunchCopyHeadFirstToCacheF32(source, dst, (int)rows, (int)inner, 1, 0, (int)pitch, 0, AllocatorImpl.Stream.Handle);
+            MarkDeviceModified();
+            return true;
+        }
+
         /// <summary><see cref="TryCopyDeviceFrom2D"/> over <paramref name="n0"/> x <paramref name="n1"/> groups of rows,
         /// each level with its own byte pitches, in one kernel launch. Same allocator only; non-negative pitches.</summary>
         internal bool TryCopyDeviceFrom4D(
