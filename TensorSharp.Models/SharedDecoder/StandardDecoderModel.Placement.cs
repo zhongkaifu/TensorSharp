@@ -689,12 +689,15 @@ namespace TensorSharp.Models
                 long rowBytes = NativeDequant.RowSize(q.GgmlType, q.Ne0);
                 var shards = new QuantizedWeight[ranks];
                 long first = 0;
+                // Each rank's rows are one contiguous run of the head: a view of it (the head owns the bytes), which the
+                // file-loader residency uploads from the model file. Copied, every slice was read through the mapping (GLM-5.3
+                // Flash --tp 4: the 496 MiB head resident in the process for its life, and as many anonymous bytes until the upload).
                 for (int r = 0; r < ranks; r++)
                 {
                     long bytes = counts[r] * rowBytes;
-                    IntPtr data = QuantizedWeight.AllocateBuffer(bytes);
-                    Buffer.MemoryCopy((byte*)q.Data + first * rowBytes, (byte*)data, bytes, bytes);
-                    shards[r] = new QuantizedWeight(data, bytes, q.GgmlType, q.Ne0, counts[r]) { Scale = q.Scale };
+                    shards[r] = QuantizedWeight.CreateExternalView((IntPtr)((byte*)q.Data + first * rowBytes), bytes, q.GgmlType, q.Ne0,
+                        counts[r], q);
+                    shards[r].Scale = q.Scale;
                     first += counts[r];
                 }
                 _tpQuantWeights[VocabHeadName] = shards;
@@ -1480,7 +1483,15 @@ namespace TensorSharp.Models
             foreach (var kv in _quantWeights)
             {
                 QuantizedWeight weight = kv.Value;
-                if (!weight.HasHostData || !ShouldPreloadCudaQuantWeightToDevice(kv.Key) || kv.Key == "token_embd.weight") continue;
+                if (!weight.HasHostData || !ShouldPreloadCudaQuantWeightToDevice(kv.Key)) continue;
+                if (kv.Key == "token_embd.weight")
+                {
+                    // The embedding is a row gather on the first stage's rank 0 where ggml gathers the table's type (else the host
+                    // gathers the rows): from the file here. Bound at its first gather instead, the whole table was read through
+                    // the mapping (GLM-5.3 Flash --tp 4: 643 MiB resident in the process for its life).
+                    if (CanUseGgmlQuantizedGetRows(weight.GgmlType)) Add(weight, _mesh.GlobalDevice(0, 0), shard: false);
+                    continue;
+                }
                 if (wholeHeadOnHost && kv.Key == "output.weight") continue;
                 int stage = StageOfWeight(kv.Key), holders = IsHeadWeight(kv.Key) ? 1 : ranks, reader = RankReadingWeight(kv.Key);
                 for (int r = 0; r < holders; r++)
