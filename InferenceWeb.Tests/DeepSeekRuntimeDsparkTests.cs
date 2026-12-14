@@ -1066,9 +1066,15 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// untiered, and the rows answer as the untiered model's do.
     /// </summary>
     [GgmlFact(BackendType.GgmlCuda)]
-    public void AReplayCutPieceWithoutItsTierPartAnswersWithoutAbortOnGgmlCuda()
+    public void AReplayCutPieceWithoutItsTierPartAnswersWithoutAbortOnGgmlCuda() => AReplayCutPieceWithoutItsTierPart(BackendType.GgmlCuda);
+
+    /// <summary><see cref="AReplayCutPieceWithoutItsTierPartAnswersWithoutAbortOnGgmlCuda"/> on ggml_vulkan, whose tiered prompt
+    /// spans take the same seams and conveyor.</summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void AReplayCutPieceWithoutItsTierPartAnswersWithoutAbortOnGgmlVulkan() => AReplayCutPieceWithoutItsTierPart(BackendType.GgmlVulkan);
+
+    private void AReplayCutPieceWithoutItsTierPart(BackendType backend)
     {
-        const BackendType backend = BackendType.GgmlCuda;
         int[] prompt = DeepSeekGoldens.Tokens(700, 0x5E1D7u);
         int[] next = DeepSeekGoldens.Tokens(3, 0x2C4B9u);
         List<float[]> Rows(bool tiered)
@@ -1090,7 +1096,7 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
             Assert.All(tiered[i], v => Assert.True(float.IsFinite(v)));
             worst = Math.Max(worst, RelL2(tiered[i], untiered[i]));
         }
-        output.WriteLine($"v41 yoco on ggml_cuda, tiered: {untieredSeams} seam(s) computed untiered for a missing tier part; rows {worst:E3} from the untiered model's");
+        output.WriteLine($"v41 yoco on {backend}, tiered: {untieredSeams} seam(s) computed untiered for a missing tier part; rows {worst:E3} from the untiered model's");
         Assert.True(untieredSeams > 0, "the prompt ran no seam without its tier part: the test no longer reaches the case");
         Assert.True(worst <= 0.1, $"tiered rows {worst:E3} from the untiered model's (bound 1.0E-001)");
     }
@@ -1104,9 +1110,15 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// the model serves the next request.
     /// </summary>
     [GgmlFact(BackendType.GgmlCuda)]
-    public void HostSeamAllocationFailuresFallBackOrFailCleanlyOnGgmlCuda()
+    public void HostSeamAllocationFailuresFallBackOrFailCleanlyOnGgmlCuda() => HostSeamAllocationFailures(BackendType.GgmlCuda);
+
+    /// <summary><see cref="HostSeamAllocationFailuresFallBackOrFailCleanlyOnGgmlCuda"/> on ggml_vulkan: its tiered prompt spans
+    /// stage their cold experts through the same conveyor, whose staging may find no device memory.</summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void HostSeamAllocationFailuresFallBackOrFailCleanlyOnGgmlVulkan() => HostSeamAllocationFailures(BackendType.GgmlVulkan);
+
+    private void HostSeamAllocationFailures(BackendType backend)
     {
-        const BackendType backend = BackendType.GgmlCuda;
         int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u);
         int[] next = DeepSeekGoldens.Tokens(3, 0x4B7D1u);
         StandardDecoderModel Tiered(IDisposable[] scope)
@@ -1180,7 +1192,7 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
                 }
             }
             finally { scope[0]?.Dispose(); }
-            Assert.True(failures.Count == 0, "v41 seams on ggml_cuda: " + string.Join("; ", failures));
+            Assert.True(failures.Count == 0, $"v41 seams on {backend}: " + string.Join("; ", failures));
         }
         finally
         {
