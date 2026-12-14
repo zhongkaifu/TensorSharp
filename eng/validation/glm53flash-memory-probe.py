@@ -168,10 +168,99 @@ def gcinfo(server, timeout=5.0):
     return None
 
 
+def attribute(pid, model, min_mib=32):
+    """The large anonymous regions (size, resident, sampled share of zero pages) and the model tensors resident in the process
+    through its mappings of the shards (pagemap present bit): what host memory a phase left behind. Needs the server as this
+    process's child (yama ptrace_scope 1)."""
+    out = {"anon": [], "model_tensors": [], "model_resident_bytes": 0}
+    try:
+        vmas, cur = [], None
+        with open(f"/proc/{pid}/smaps") as f:
+            for line in f:
+                m = re.match(r"^([0-9a-f]+)-([0-9a-f]+) (\S+) ([0-9a-f]+) \S+ \S+\s*(.*)$", line)
+                if m:
+                    cur = {"lo": int(m.group(1), 16), "hi": int(m.group(2), 16), "off": int(m.group(4), 16), "path": m.group(5).strip()}
+                    vmas.append(cur)
+                elif cur is not None and line.startswith("Rss:"):
+                    cur["rss"] = int(line.split()[1]) * 1024
+        with open(f"/proc/{pid}/mem", "rb", 0) as mem:
+            for v in sorted((v for v in vmas if v["path"] == "" and v.get("rss", 0) >= min_mib << 20), key=lambda v: -v["rss"])[:12]:
+                pages = (v["hi"] - v["lo"]) // 4096
+                step, zero, seen = max(1, pages // 256), 0, 0
+                for k in range(0, pages, step):
+                    try:
+                        mem.seek(v["lo"] + k * 4096); page = mem.read(4096)
+                    except OSError:
+                        continue
+                    seen += 1
+                    zero += page.count(0) == 4096
+                out["anon"].append({"mib": (v["hi"] - v["lo"]) >> 20, "rss_mib": v["rss"] >> 20, "zero_share": round(zero / max(seen, 1), 2)})
+        tensors = bench_tensor_table(model)
+        maps = [v for v in vmas if v["path"].endswith(".gguf")]
+        with open(f"/proc/{pid}/pagemap", "rb", 0) as pm:
+            for name, (path, off, size) in tensors.items():
+                for v in maps:
+                    if os.path.realpath(v["path"]) != os.path.realpath(path) or off < v["off"] or off + size > v["off"] + (v["hi"] - v["lo"]):
+                        continue
+                    va = v["lo"] + (off - v["off"])
+                    first, last = va // 4096, (va + size - 1) // 4096
+                    pm.seek(first * 8)
+                    present = sum(b >> 7 for b in pm.read((last - first + 1) * 8)[7::8]) * 4096
+                    if present:
+                        out["model_tensors"].append((name, present >> 20))
+                        out["model_resident_bytes"] += present
+                    break
+        out["model_tensors"] = sorted(out["model_tensors"], key=lambda t: -t[1])[:8]
+    except OSError as ex:
+        out["error"] = str(ex)
+    return out
+
+
+_tensor_table = None
+
+
+def bench_tensor_table(model):
+    """name -> (shard path, absolute file offset, bytes) of every tensor of the checkpoint (GGUF v3 headers)."""
+    global _tensor_table
+    if _tensor_table is not None:
+        return _tensor_table
+    import struct
+    bs = {0: (1, 4), 1: (1, 2), 8: (32, 34), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 10: (256, 84), 11: (256, 110),
+          12: (256, 144), 13: (256, 176), 14: (256, 210), 15: (256, 292), 30: (1, 2), 16: (256, 66), 17: (256, 74), 18: (256, 98),
+          19: (256, 50), 20: (32, 18), 21: (256, 110), 22: (256, 82), 23: (256, 136), 29: (256, 56)}
+    def rd(f, fmt): return struct.unpack('<' + fmt, f.read(struct.calcsize('<' + fmt)))
+    def rstr(f): (n,) = rd(f, 'Q'); return f.read(n).decode('utf-8', 'replace')
+    def skip(f, t):
+        sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+        if t in sizes: f.read(sizes[t]); return
+        if t == 8: rstr(f); return
+        (et,) = rd(f, 'I'); (n,) = rd(f, 'Q')
+        for _ in range(n): skip(f, et)
+    table = {}
+    for p in bench.shards(model):
+        with open(p, 'rb') as f:
+            rd(f, '4sI'); nt, nkv = rd(f, 'QQ'); align = 32
+            for _ in range(nkv):
+                k = rstr(f); (t,) = rd(f, 'I')
+                if k == "general.alignment" and t == 4: (align,) = rd(f, 'I')
+                else: skip(f, t)
+            infos = []
+            for _ in range(nt):
+                name = rstr(f); (nd,) = rd(f, 'I'); shape = rd(f, 'Q' * nd); (ty,) = rd(f, 'I'); (off,) = rd(f, 'Q')
+                n = 1
+                for x in shape: n *= x
+                b, ts = bs.get(ty, (1, 0)); infos.append((name, off, n // b * ts))
+            data = (f.tell() + align - 1) // align * align
+            for name, off, size in infos: table[name] = (p, data + off, size)
+    _tensor_table = table
+    return table
+
+
 def snapshot(server, phase, peak, extra=None):
     s = {"phase": phase, "t": time.time(), "proc": bench.proc_memory(server.proc.pid), "smaps": classify_smaps(server.proc.pid),
          "anon_top": anon_mmap_sizes(server.proc.pid), "gpu_mib_after": bench.gpu_memory(), "gpu_mib_peak": peak,
-         "gcinfo": gcinfo(server) if server.args.gcinfo else None}
+         "gcinfo": gcinfo(server) if server.args.gcinfo else None,
+         "attribution": attribute(server.proc.pid, server.args.model) if server.args.attribute else None}
     if extra:
         s.update(extra)
     p = s["proc"]
@@ -179,6 +268,12 @@ def snapshot(server, phase, peak, extra=None):
           f"anon {p.get('RssAnon_kib', 0) / 1048576:.2f}, file {p.get('RssFile_kib', 0) / 1048576:.2f}; GPU peak {peak}; "
           f"heap {s['smaps'].get('native_heap', {}).get('rss_kib', 0) / 1048576:.2f}, anon mmap "
           f"{s['smaps'].get('anon_mmap', {}).get('rss_kib', 0) / 1048576:.2f}; gc {s['gcinfo']}", flush=True)
+    if s["attribution"]:
+        a = s["attribution"]
+        print(f"   [{phase}] anonymous regions (MiB, resident, zero share): " +
+              ", ".join(f"{r['mib']}/{r['rss_mib']}/{r['zero_share']}" for r in a["anon"]) +
+              f"; model tensors resident {a['model_resident_bytes'] / 2**30:.2f} GiB {a['model_tensors'][:4]}" +
+              (f"; error {a['error']}" if a.get("error") else ""), flush=True)
     return s
 
 
@@ -232,6 +327,8 @@ def main():
     ap.add_argument("--port", type=int, default=5186)
     ap.add_argument("--dotnet", default="dotnet")
     ap.add_argument("--mmproj", default=None)
+    ap.add_argument("--attribute", action="store_true",
+                    help="after every phase, the large anonymous regions and the model tensors resident through the mappings")
     ap.add_argument("--gcinfo", action="store_true",
                     help="send SIGUSR1 for the managed-heap line (only a host with the probe: SIGUSR1 ends a process without a handler)")
     args = ap.parse_args()
@@ -260,6 +357,11 @@ def main():
                     res = one(server, corpus, plan[phase][1], f"mem-{phase}")
                 elif phase == "c4":
                     res = together(server, corpus, 512, "mem-c4", 4, 256)
+                elif phase == "plain":
+                    # The serving bench's plain session's workload (glm53flash-serving-bench.py run_plain) on this server.
+                    out, rec = {}, bench.Recorder(server)
+                    bench.run_plain(server, corpus, rec, out)
+                    res = {"memory_samples": rec.samples, "error": out.get("error")}
                 elif phase == "c4long":
                     res = together(server, corpus, args.long_tokens, "mem-c4long", 4, 64)
                 else:

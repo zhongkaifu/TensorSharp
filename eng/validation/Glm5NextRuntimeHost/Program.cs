@@ -42,7 +42,10 @@ using System.Runtime.InteropServices.PosixSignalRegistration? memoryProbe = sigu
     Console.Error.WriteLine($"[gcinfo] heap_bytes={gc.HeapSizeBytes} committed_bytes={gc.TotalCommittedBytes} " +
         $"fragmented_bytes={gc.FragmentedBytes} total_memory={GC.GetTotalMemory(false)} " +
         $"jit_il_bytes={System.Runtime.JitInfo.GetCompiledILBytes()} jit_methods={System.Runtime.JitInfo.GetCompiledMethodCount()} " +
-        $"jit_ms={System.Runtime.JitInfo.GetCompilationTime().TotalMilliseconds:F0} threads={System.Diagnostics.Process.GetCurrentProcess().Threads.Count}");
+        $"jit_ms={System.Runtime.JitInfo.GetCompilationTime().TotalMilliseconds:F0} threads={System.Diagnostics.Process.GetCurrentProcess().Threads.Count} " +
+        // The GGML host pools: blocks held for reuse (the CUDA pool's byte-budgeted retention) and blocks handed out.
+        $"pool_retained_bytes={TensorSharp.GGML.GgmlBasicOps.HostPoolTotals().RetainedBytes} " +
+        $"pool_outstanding_bytes={TensorSharp.GGML.GgmlBasicOps.HostPoolTotals().OutstandingBytes}");
 });
 
 Assembly host = toolPath != null

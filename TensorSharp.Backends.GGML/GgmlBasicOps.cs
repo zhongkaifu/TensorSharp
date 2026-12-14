@@ -1378,6 +1378,9 @@ namespace TensorSharp.GGML
         public static bool IsActiveDeviceIntegrated() => GgmlNative.IsActiveDeviceIntegrated();
         public static void SyncHostBuffer(IntPtr ptr, long byteCount) => GgmlNative.SyncHostBuffer(ptr, byteCount);
 
+        /// <summary>Diagnostics: the process's GGML host pools: bytes held for reuse, bytes handed out, pools.</summary>
+        public static (long RetainedBytes, long OutstandingBytes, int Pools) HostPoolTotals() => GgmlMemoryPool.HostTotals();
+
         /// <summary>The bytes of <paramref name="key"/>'s device copy on device slot <paramref name="rank"/> (validation: one rank's
         /// copy in a multi-device process), or null when that rank holds none of <paramref name="length"/> bytes.</summary>
         public static unsafe byte[] ReadRankDeviceCopy(int rank, IntPtr key, long length)

@@ -91,8 +91,35 @@ namespace TensorSharp.GGML
         {
         }
 
+        // Every pool of the process, for a diagnostic total of its host memory (HostTotals); weak, so a closed context's pool goes.
+        private static readonly List<WeakReference<GgmlMemoryPool>> s_pools = new();
+
+        /// <summary>Diagnostics: the host memory of every live pool of the process: its blocks held for reuse (retained, free), its
+        /// blocks handed out (outstanding: tensors' host buffers), and the pools counted.</summary>
+        internal static (long RetainedBytes, long OutstandingBytes, int Pools) HostTotals()
+        {
+            long retained = 0, outstanding = 0;
+            int pools = 0;
+            lock (s_pools)
+            {
+                s_pools.RemoveAll(w => !w.TryGetTarget(out _));
+                foreach (WeakReference<GgmlMemoryPool> w in s_pools)
+                {
+                    if (!w.TryGetTarget(out GgmlMemoryPool pool)) continue;
+                    pools++;
+                    lock (pool._lock)
+                    {
+                        retained += pool._retainedBytes;
+                        foreach (PoolBlock block in pool._outstanding.Values) outstanding += (long)block.Size;
+                    }
+                }
+            }
+            return (retained, outstanding, pools);
+        }
+
         internal GgmlMemoryPool(GgmlBackendType backendType, string hugePagesSetting, long retainBudgetBytes)
         {
+            lock (s_pools) s_pools.Add(new WeakReference<GgmlMemoryPool>(this));
             _backendType = backendType;
             _retainBudgetBytes = Math.Max(0, retainBudgetBytes);
             _hostHugePageAdviceEnabled = ShouldAdviseHostHugePages(
