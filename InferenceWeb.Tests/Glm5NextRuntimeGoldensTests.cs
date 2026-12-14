@@ -244,13 +244,14 @@ public sealed class Glm5NextRuntimeGoldensTests(ITestOutputHelper output) : IDis
     /// arithmetic (inside the design median bound, 3.8-6.3e-2 on these lanes), at selecting-regime outputs where the frozen
     /// legacy lanes themselves disagree by 2.8-5.5e-2 (near-tied pools and experts): ggml_cuda's speculative script (its verify
     /// rows on ggml-cuda's multi-row kernels, the legacy's on its single-token ones) and direct CUDA's long prompts (the
-    /// selection the legacy engine made like the exact run, the runtime like the GGML lanes) - all but direct CUDA's steps-aligned
-    /// without S6's changes too.
+    /// selection the legacy engine made like the exact run, the runtime like the GGML lanes), the same without S6's changes.
+    /// Direct CUDA's steps-aligned, pending while its causal MLA rows ran the GQA decode kernel, holds Q1 (0.98x) since they run
+    /// the legacy engine's arithmetic (3c37f058): asserted again.
     /// </summary>
     internal static readonly HashSet<(BackendType Backend, string Case)> Q1PendingD41 = new()
     {
         (BackendType.GgmlCuda, "g5n/spec-rollback"),
-        (BackendType.Cuda, "g5n/sparse"), (BackendType.Cuda, "g5n/steps-uneven"), (BackendType.Cuda, "g5n/steps-aligned"),
+        (BackendType.Cuda, "g5n/sparse"), (BackendType.Cuda, "g5n/steps-uneven"),
     };
 
     private static double Median(IEnumerable<double> values)
