@@ -90,8 +90,8 @@ public sealed class CudaLatentAttentionTests
     {
         using var allocator = new CudaAllocator();
         using var executor = new CudaGraphExecutor(allocator);
-        (Tensor cells, Tensor zeros) = executor.LatentCells(100);
-        (Tensor wide, _) = executor.LatentCells(100_000);
+        (TensorSharp.Tensor cells, TensorSharp.Tensor zeros) = executor.LatentCells(100);
+        (TensorSharp.Tensor wide, _) = executor.LatentCells(100_000);
         Assert.NotSame(cells, wide);
         Assert.True(wide.Sizes[0] >= 100_000);
         int[] first = cells.GetElementsAsInt(4096);
