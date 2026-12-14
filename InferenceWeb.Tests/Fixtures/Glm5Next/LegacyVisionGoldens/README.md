@@ -42,3 +42,10 @@ ggml-metal's matrix kernels round the F32 operands (1.5-1.8e-3 relative L2 a tow
 
 The writer (`Glm5NextVisionGoldenWriterTests`, Bench, `TS_TEST_FREEZE_GLM5NEXT_VISION_GOLDENS`) and the freeze script go with the
 legacy code in the deletion stage; these files are then the record and cannot be regenerated.
+
+**VM lanes** (2026-12-14, the 4x A40 of the migration, NVIDIA A40 driver 595.112.07, CUDA 13.2, ggml bb877c0c unchanged, frozen by
+`eng/validation/freeze-glm5next-vision-goldens.sh ggml_cuda cuda` from `wip/glm53-s3` with the legacy code untouched): `ggml_cuda` (8
+cases) and `cuda` (4: the direct-CUDA engine refuses the F32 text fixture's F32 experts, so `glmocr-f32/tower` and the
+`g5n-vis-f32` answers have no case there; the runtime's direct-CUDA lane is held to the frozen `ggml_cpu` lane for them). Each case
+ran twice in the writer's process, byte for byte; no second-process self-check was written for these lanes.
+
