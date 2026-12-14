@@ -1217,6 +1217,10 @@ namespace tsg
     // span streaming the layer's whole routed set (or, where that does not fit beside the tier, every route running on the
     // host). TS_HOST_MOE_PROMPT_COLD=0 (or a tier's test mode 0) keeps the old way. Read per graph build.
     bool host_moe_tier_takes_prompt(const MoeHotTier& tier, const HostMoeSegment& hm);
+    // A discrete ggml_vulkan device's free and total bytes from its VRAM heap's VK_EXT_memory_budget reading
+    // (ggml_ops_vulkan_memory.cpp); false where ggml's own report answers (another backend, an integrated device, no budget
+    // extension, TS_VULKAN_MEMORY_PROBE=0).
+    bool try_vulkan_device_memory(ggml_backend_dev_t dev, std::size_t& free_sz, std::size_t& total_sz);
     // Whether the step's graph allocator placed `t` (its buffer and data are set): a boundary or tier-part tensor whose
     // consumers reach no output of the step is not placed, and nothing may write it.
     bool host_moe_tensor_placed(const ggml_tensor* t);

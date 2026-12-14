@@ -1285,6 +1285,12 @@ namespace TensorSharp.GGML
         public static void SetDeviceCopyBudget(long bytes) => GgmlNative.SetDeviceCopyBudget(bytes);
         public static bool TryGetDeviceMemoryInfo(out long freeBytes, out long totalBytes)
             => GgmlNative.TryGetDeviceMemoryInfo(out freeBytes, out totalBytes);
+        /// <summary>The free and total bytes of the device of <paramref name="rank"/> (a mesh's tensor-parallel rank or layer-split
+        /// stage, by its GGML device slot: <c>GgmlAllocator.DeviceId</c>), without moving the calling thread's active rank: ggml_cuda's
+        /// cudaMemGetInfo, ggml_vulkan's VRAM heap budget (ggml_ops_vulkan_memory.cpp), else ggml's report. False where the rank has
+        /// no backend or the device cannot say.</summary>
+        public static bool TryGetDeviceMemoryInfo(int rank, out long freeBytes, out long totalBytes)
+            => GgmlNative.TryGetDeviceMemoryInfo(rank, out freeBytes, out totalBytes);
         public static bool TryRegisterPinnedHostBuffer(IntPtr ptr, long bytes)
             => GgmlNative.TryRegisterPinnedHostBuffer(ptr, bytes);
         public static void UnregisterPinnedHostBuffer(IntPtr ptr) => GgmlNative.UnregisterPinnedHostBuffer(ptr);
@@ -2150,6 +2156,16 @@ namespace TensorSharp.GGML
                 if (GgmlNative.TSGgml_SharedArenaBytes(values, 4) < 4) return default;
             }
             catch (EntryPointNotFoundException) { return default; }
+            return (values[0], values[1], values[2], values[3]);
+        }
+
+        /// <summary><see cref="SharedArenaBytes()"/> of the device of <paramref name="rank"/> (a mesh's tensor-parallel rank or
+        /// layer-split stage, by its GGML device slot), the calling thread's active rank unchanged; zeros where that rank has no
+        /// backend.</summary>
+        public static unsafe (long Prompt, long PerOp, long MoeStream, long Kept) SharedArenaBytes(int rank)
+        {
+            long* values = stackalloc long[4];
+            if (GgmlNative.TSGgml_SharedArenaBytesOfRank(rank, values, 4) < 4) return default;
             return (values[0], values[1], values[2], values[3]);
         }
 

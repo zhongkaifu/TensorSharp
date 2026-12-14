@@ -3821,6 +3821,17 @@ TSG_EXPORT int TSGgml_SharedArenaBytes(long long* out, int capacity)
     return n;
 }
 
+// TSGgml_SharedArenaBytes for the device of `rank` (a mesh's tensor-parallel rank or layer-split stage), the calling thread's rank
+// unchanged; 0 where that rank has no backend.
+TSG_EXPORT int TSGgml_SharedArenaBytesOfRank(int rank, long long* out, int capacity)
+{
+    if (rank < 0 || rank >= tsg::TSG_MAX_DEVICES || rank >= tsg::g_device_count.load(std::memory_order_acquire)
+        || tsg::dev(rank).backend == nullptr)
+        return 0;
+    tsg::ScopedRank scoped(rank);
+    return TSGgml_SharedArenaBytes(out, capacity);
+}
+
 TSG_EXPORT void TSGgml_ReleaseReuseComputeBuffers()
 {
     // Drain first. Under async compute the last graph's command buffer is still
@@ -4091,7 +4102,7 @@ TSG_EXPORT int TSGgml_DeviceMemoryInfo(int64_t* free_bytes, int64_t* total_bytes
     if (dev == nullptr)
         return 0;
     std::size_t free_sz = 0, total_sz = 0;
-    if (!try_discrete_cuda_memory(dev, free_sz, total_sz))
+    if (!try_discrete_cuda_memory(dev, free_sz, total_sz) && !tsg::try_vulkan_device_memory(dev, free_sz, total_sz))
         ggml_backend_dev_memory(dev, &free_sz, &total_sz);
     if (total_sz == 0)
         return 0;
@@ -4100,6 +4111,17 @@ TSG_EXPORT int TSGgml_DeviceMemoryInfo(int64_t* free_bytes, int64_t* total_bytes
     return 1;
 }
 
+
+// TSGgml_DeviceMemoryInfo for the device of `rank` (a tensor-parallel rank's or a layer-split stage's GPU), the calling thread's
+// rank unchanged. 0 where that rank has no backend yet (nothing is initialized for it here).
+TSG_EXPORT int TSGgml_DeviceMemoryInfoOfRank(int rank, int64_t* free_bytes, int64_t* total_bytes)
+{
+    if (rank < 0 || rank >= TSG_MAX_DEVICES || rank >= tsg::g_device_count.load(std::memory_order_acquire)
+        || tsg::dev(rank).backend == nullptr)
+        return 0;
+    tsg::ScopedRank scoped(rank);
+    return TSGgml_DeviceMemoryInfo(free_bytes, total_bytes);
+}
 
 TSG_EXPORT void TSGgml_InvalidateHostBuffer(void* ptr)
 {

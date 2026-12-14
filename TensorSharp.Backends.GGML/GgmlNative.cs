@@ -2048,6 +2048,10 @@ internal enum GgmlIndexReductionOp
         internal static partial long TSGgml_ReleaseKeptArenas();
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_SharedArenaBytes(long* output, int capacity);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_SharedArenaBytesOfRank(int rank, long* output, int capacity);
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_MoeOffloadCounters(long* output, int capacity);
         [LibraryImport(DllName)]
@@ -2393,6 +2397,10 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_DeviceMemoryInfo(out long freeBytes, out long totalBytes);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_DeviceMemoryInfoOfRank(int rank, out long freeBytes, out long totalBytes);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -3776,6 +3784,16 @@ internal enum GgmlIndexReductionOp
             freeBytes = 0;
             totalBytes = 0;
             return TSGgml_DeviceMemoryInfo(out freeBytes, out totalBytes) != 0;
+        }
+
+        /// <summary><see cref="TryGetDeviceMemoryInfo(out long, out long)"/> for the device of <paramref name="rank"/> (a
+        /// tensor-parallel rank's or a layer-split stage's GPU), the calling thread's active rank unchanged; false where that
+        /// rank has no backend.</summary>
+        public static bool TryGetDeviceMemoryInfo(int rank, out long freeBytes, out long totalBytes)
+        {
+            freeBytes = 0;
+            totalBytes = 0;
+            return TSGgml_DeviceMemoryInfoOfRank(rank, out freeBytes, out totalBytes) != 0;
         }
 
         /// <summary>
