@@ -79,7 +79,7 @@ Mac app is shown under [On the desktop](#on-the-desktop-macos-and-windows).</sub
 
 ## Install TensorAgent Desktop
 
-Open the **[latest release](https://github.com/zhongkaifu/TensorSharp/releases/latest)**
+Open the **[stable v2026.12.09 release](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.09)**
 and expand **Assets**. The desktop filenames start with `tensoragent-desktop-`,
 followed by the release version and platform:
 
@@ -91,11 +91,10 @@ followed by the release version and platform:
 
 Desktop packages carry their .NET runtime and native engine. Windows WebView2 is
 a separate prerequisite; Python/Node are optional system tools for skills, rather
-than bundled desktop interpreters. The [v2026.12.07 Mac DMG](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/tensoragent-desktop-2026.12.07-osx-arm64.dmg) is Developer ID signed, Apple-notarized and
+than bundled desktop interpreters. The [v2026.12.09 Mac DMG](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.09/tensoragent-desktop-2026.12.09-osx-arm64.dmg) is Developer ID signed, Apple-notarized and
 stapled; older builds may be ad hoc signed and are covered in the [installation
 guide](../docs/tensoragent_desktop.md#2-install-and-open). Windows installers
-remain unsigned. Stable packages include the .NET 10 runtime; the .NET 11
-source migration is not in this release.
+remain unsigned.
 
 After opening the app, choose **☰ → Models → Download → Use**, wait for loading,
 and type your first message. Model weights are separate downloads, and catalog
