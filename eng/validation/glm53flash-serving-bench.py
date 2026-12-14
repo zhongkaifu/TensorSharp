@@ -332,6 +332,39 @@ def shards(model):
     return sorted(glob.glob(f"{m.group(1)}-*-of-{m.group(2)}.gguf")) if m else [model]
 
 
+def cached_bytes(paths):
+    """The bytes of PATHS in the page cache (mincore over a fresh read-only mapping; None where that is not available)."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        total = 0
+        for p in paths:
+            size = os.path.getsize(p)
+            if size == 0:
+                continue
+            fd = os.open(p, os.O_RDONLY)
+            try:
+                addr = libc.mmap(None, size, 1, 1, fd, 0)
+                if addr in (None, ctypes.c_void_p(-1).value):
+                    return None
+                try:
+                    vec = (ctypes.c_ubyte * ((size + 4095) // 4096))()
+                    if libc.mincore(addr, size, vec) != 0:
+                        return None
+                    total += sum(v & 1 for v in bytes(vec)) * 4096
+                finally:
+                    libc.munmap(addr, size)
+            finally:
+                os.close(fd)
+        return total
+    except (OSError, AttributeError):
+        return None
+
+
 def evict(model):
     before = cgroup_file_bytes()
     t0 = now()
@@ -341,8 +374,9 @@ def evict(model):
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         finally:
             os.close(fd)
+    # The model's own pages left cached (another process mapping them keeps them): a cold load needs this near 0.
     return {"files": len(shards(model)), "cgroup_file_bytes_before": before, "cgroup_file_bytes_after": cgroup_file_bytes(),
-            "seconds": now() - t0}
+            "model_cached_bytes_after": cached_bytes(shards(model)), "seconds": now() - t0}
 
 
 class Recorder:
