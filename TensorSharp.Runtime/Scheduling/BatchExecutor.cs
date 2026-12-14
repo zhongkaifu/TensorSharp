@@ -2307,6 +2307,14 @@ namespace TensorSharp.Runtime.Scheduling
         /// </summary>
         internal Action<SequenceState>? PromptFinished { get; set; }
 
+        /// <summary>
+        /// Invoked on the engine's thread, inside a unified step, for each plain decode token the step has drawn and
+        /// committed, before it forwards the token, so a token that ends its request can end the request's stream then
+        /// (InferenceEngine sets it: <see cref="SequenceState.StreamEndedAhead"/>). Null: a request's stream ends with the
+        /// results of the step that forwards its last token.
+        /// </summary>
+        internal Action<SequenceState, int>? PlainDecodeTokenDrawn { get; set; }
+
         /// <summary>One forward of the prepared requests not in <paramref name="skip"/>: their prompt chunks and decode tokens
         /// (a request with pending media embeddings through the model's media path), each request's result into
         /// <paramref name="results"/>. A failed forward fails the requests it carried.</summary>
@@ -2406,6 +2414,9 @@ namespace TensorSharp.Runtime.Scheduling
                         sampleTicks += Stopwatch.GetTimestamp() - drawn;
                         decoders++;
                         seq.AppendOutputToken(token);
+                        // A token that ends its request still runs its forward below (a later turn adopts the state it
+                        // leaves), but nothing reads its logits: the request's stream ends now, not after that forward.
+                        PlainDecodeTokenDrawn?.Invoke(seq, token);
                         batch.Add((work, new[] { token }, start, token, null, null));
                     }
                 }
