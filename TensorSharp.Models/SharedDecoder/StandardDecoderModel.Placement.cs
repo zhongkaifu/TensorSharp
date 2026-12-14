@@ -407,6 +407,8 @@ namespace TensorSharp.Models
             // Which MoE layers' experts take the gathered layout (StandardDecoderModel.GatheredExperts.cs), before the specs.
             PlanGatheredExperts();
             _rankStacksDeferred = RankStacksPreload;
+            // The residency that cuts the row-parallel shards a weight at a time (PrepareRankGraphResidencyFromFiles).
+            DeferRowParallelShardFill = _rankGraphs && RankGraphResidencyFromFiles;
             var plan = new WeightShardPlan();
             for (int stage = 0; stage < _mesh.Stages; stage++)
             {
@@ -734,8 +736,8 @@ namespace TensorSharp.Models
         /// </summary>
         private bool _rankStacksDeferred;
 
-        /// <summary>Tests: the most rank expert stacks that held host bytes at once while a deferred stack was built (1: built,
-        /// uploaded and released one at a time; 0: none was deferred).</summary>
+        /// <summary>Tests: the most stacked weights whose rank stacks held host bytes at once while the deferred groups were built
+        /// (1: a group at a time; 2 where the next group is read while one uploads; 0: none was deferred).</summary>
         internal int RankStacksHeldForTests { get; private set; }
 
         /// <summary>
@@ -762,43 +764,166 @@ namespace TensorSharp.Models
             long shardBytes = checked(shardRowBytes * shardNe1 * experts);
             IntPtr source = w.Data;
             int format = w.GgmlType;
-            for (int r = 0; r < ranks; r++)
+            // Every local rank's slice of every expert, each rank's contiguous, from one pass over the experts: each expert's bytes
+            // read once (from the model file by explicit reads where it is mapped: no page of the mapping becomes resident in the
+            // process, MappedReads; else copied from where they are) and scattered to the ranks' buffers.
+            QuantizedWeight[] BuildAll()
             {
-                int rank = offset + r;
-                // The rank's slice of every expert, contiguous: built now, or when the residency uploads it (_rankStacksDeferred).
-                QuantizedWeight Build()
+                var buffers = new IntPtr[ranks];
+                for (int r = 0; r < ranks; r++) buffers[r] = QuantizedWeight.AllocateBuffer(shardBytes);
+                MappedReads files = _rankStacksDeferred ? RankStackFiles() : null;
+                (Microsoft.Win32.SafeHandles.SafeFileHandle handle, long at) = files != null ? files.Resolve(source) : (null, -1);
+                // A rank's slice of an expert's output rows is contiguous in the file: read straight into the rank's buffer.
+                void ReadInto(byte* to, long fileOffset, long count, int e)
                 {
-                    IntPtr buffer = QuantizedWeight.AllocateBuffer(shardBytes);
-                    byte* src = (byte*)source, dst = (byte*)buffer;
-                    System.Threading.Tasks.Parallel.For(0, experts, e =>
+                    for (long read = 0; read < count;)
                     {
-                        byte* from = src + e * perExpert;
-                        byte* to = dst + e * shardRowBytes * shardNe1;
-                        if (columns && halves)
-                        {
-                            long half = ne1 / 2, slice = shardNe1 / 2;
-                            Buffer.MemoryCopy(from + rank * slice * rowBytes, to, slice * rowBytes, slice * rowBytes);
-                            Buffer.MemoryCopy(from + (half + rank * slice) * rowBytes, to + slice * rowBytes, slice * rowBytes, slice * rowBytes);
-                        }
-                        else if (columns)
-                            Buffer.MemoryCopy(from + rank * shardNe1 * rowBytes, to, shardRowBytes * shardNe1, shardRowBytes * shardNe1);
-                        else
-                            for (long j = 0; j < ne1; j++)
-                                Buffer.MemoryCopy(from + j * rowBytes + rank * shardRowBytes, to + j * shardRowBytes, shardRowBytes, shardRowBytes);
-                    });
-                    return new QuantizedWeight(buffer, shardBytes, format, shardNe0, shardNe1 * experts);
+                        int n = System.IO.RandomAccess.Read(handle, new Span<byte>(to + read, (int)Math.Min(count - read, 1 << 30)), fileOffset + read);
+                        if (n <= 0) throw new System.IO.EndOfStreamException($"{name}: the model file ended inside expert {e}.");
+                        read += n;
+                    }
                 }
-                _rankStacks[(name, _mesh.GlobalDevice(stage, r))] = _rankStacksDeferred
-                    ? new RankExpertStack(Build, shardBytes, shardNe0, shardNe1, experts)
-                    : new RankExpertStack(Build(), shardNe0, shardNe1, experts);
+                System.Threading.Tasks.Parallel.For(0, experts,
+                    () => handle != null && !columns ? (IntPtr)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)perExpert) : IntPtr.Zero,
+                    (e, _, scratch) =>
+                    {
+                        byte* from = (byte*)source + e * perExpert;
+                        if (handle != null && columns)
+                        {
+                            for (int r = 0; r < ranks; r++)
+                            {
+                                int rank = offset + r;
+                                byte* to = (byte*)buffers[r] + e * shardRowBytes * shardNe1;
+                                long expertAt = at + e * perExpert;
+                                if (halves)
+                                {
+                                    long half = ne1 / 2, slice = shardNe1 / 2;
+                                    ReadInto(to, expertAt + rank * slice * rowBytes, slice * rowBytes, e);
+                                    ReadInto(to + slice * rowBytes, expertAt + (half + rank * slice) * rowBytes, slice * rowBytes, e);
+                                }
+                                else
+                                    ReadInto(to, expertAt + rank * shardNe1 * rowBytes, shardRowBytes * shardNe1, e);
+                            }
+                            return scratch;
+                        }
+                        if (handle != null)
+                        {
+                            // A rank's input columns of every row: the expert's rows read once, each rank's columns taken from them.
+                            ReadInto((byte*)scratch, at + e * perExpert, perExpert, e);
+                            from = (byte*)scratch;
+                        }
+                        for (int r = 0; r < ranks; r++)
+                        {
+                            int rank = offset + r;
+                            byte* to = (byte*)buffers[r] + e * shardRowBytes * shardNe1;
+                            if (columns && halves)
+                            {
+                                long half = ne1 / 2, slice = shardNe1 / 2;
+                                Buffer.MemoryCopy(from + rank * slice * rowBytes, to, slice * rowBytes, slice * rowBytes);
+                                Buffer.MemoryCopy(from + (half + rank * slice) * rowBytes, to + slice * rowBytes, slice * rowBytes, slice * rowBytes);
+                            }
+                            else if (columns)
+                                Buffer.MemoryCopy(from + rank * shardNe1 * rowBytes, to, shardRowBytes * shardNe1, shardRowBytes * shardNe1);
+                            else
+                                for (long j = 0; j < ne1; j++)
+                                    Buffer.MemoryCopy(from + j * rowBytes + rank * shardRowBytes, to + j * shardRowBytes, shardRowBytes, shardRowBytes);
+                        }
+                        return scratch;
+                    },
+                    scratch => { if (scratch != IntPtr.Zero) System.Runtime.InteropServices.NativeMemory.Free((void*)scratch); });
+                var stacks = new QuantizedWeight[ranks];
+                for (int r = 0; r < ranks; r++) stacks[r] = new QuantizedWeight(buffers[r], shardBytes, format, shardNe0, shardNe1 * experts);
+                return stacks;
+            }
+            // Built now, or when the residency uploads the group (_rankStacksDeferred): one group a stack, every rank's slices of it.
+            var group = new RankStackGroup(name, BuildAll);
+            QuantizedWeight[] eager = _rankStacksDeferred ? null : group.Materialize();
+            for (int r = 0; r < ranks; r++)
+                _rankStacks[(name, _mesh.GlobalDevice(stage, r))] = eager != null
+                    ? new RankExpertStack(eager[r], shardNe0, shardNe1, experts)
+                    : new RankExpertStack(group, r, shardBytes, shardNe0, shardNe1, experts);
+        }
+
+        /// <summary>The model files behind the mapping (positional reads instead of page faults), open while the residency builds
+        /// the deferred rank stacks.</summary>
+        private MappedReads _rankStackFiles;
+
+        private MappedReads RankStackFiles() => _rankStackFiles ??= new MappedReads(_gguf.MappedRegions());
+
+        /// <summary>A mapped model file's bytes read with explicit positional reads: a pointer into one of the mappings (each from file
+        /// offset 0, <see cref="GgufFile.MappedRegions"/>) resolves to its file and offset.</summary>
+        private sealed class MappedReads : IDisposable
+        {
+            private readonly (IntPtr Base, long Length, string Path)[] _regions;
+            private readonly Microsoft.Win32.SafeHandles.SafeFileHandle[] _handles;
+
+            public MappedReads(IReadOnlyList<(IntPtr Base, long Length, string Path)> regions)
+            {
+                _regions = regions.ToArray();
+                _handles = new Microsoft.Win32.SafeHandles.SafeFileHandle[_regions.Length];
+            }
+
+            /// <summary>The file holding <paramref name="pointer"/> and its offset there, or (null, -1) outside every mapping.</summary>
+            public (Microsoft.Win32.SafeHandles.SafeFileHandle Handle, long Offset) Resolve(IntPtr pointer)
+            {
+                for (int i = 0; i < _regions.Length; i++)
+                {
+                    long offset = (long)pointer - (long)_regions[i].Base;
+                    if (offset < 0 || offset >= _regions[i].Length) continue;
+                    lock (_handles)
+                        _handles[i] ??= System.IO.File.OpenHandle(_regions[i].Path, System.IO.FileMode.Open, System.IO.FileAccess.Read,
+                            System.IO.FileShare.Read, System.IO.FileOptions.RandomAccess);
+                    return (_handles[i], offset);
+                }
+                return (null, -1);
+            }
+
+            public void Dispose()
+            {
+                foreach (var h in _handles) h?.Dispose();
+            }
+        }
+
+        /// <summary>Every rank's slices of one stacked expert weight (one group a stack): built in one pass when the first of them is
+        /// needed (ShardStackedExperts' builder); each rank takes its own.</summary>
+        private sealed class RankStackGroup
+        {
+            private Func<QuantizedWeight[]> _build;
+            private QuantizedWeight[] _built;
+
+            public RankStackGroup(string name, Func<QuantizedWeight[]> build)
+            {
+                Name = name;
+                _build = build;
+            }
+
+            public string Name { get; }
+
+            public bool Built => _built != null;
+
+            public QuantizedWeight[] Materialize()
+            {
+                if (_built == null)
+                {
+                    _built = _build();
+                    _build = null;
+                }
+                return _built;
+            }
+
+            /// <summary>Releases what was never handed to a rank (a load that failed before its upload).</summary>
+            public void Abandon()
+            {
+                _build = null;
             }
         }
 
         /// <summary>One rank's stacked expert slices [ne0, ne1, E] (contiguous), read whole by mul_mat_id: built at once, or
-        /// deferred (a builder and the stack's bytes) until <see cref="Materialize"/> (the residency's upload, or a first read).</summary>
+        /// deferred (its group and the stack's bytes) until <see cref="Materialize"/> (the residency's upload, or a first read).</summary>
         private sealed class RankExpertStack : IGraphExpertWeights
         {
-            private Func<QuantizedWeight> _build;
+            private RankStackGroup _group;
+            private readonly int _rank;
             private readonly long _bytes;
             private QuantizedWeight _stack;
             private IntPtr _cacheKey;
@@ -811,12 +936,16 @@ namespace TensorSharp.Models
                 _cacheKey = stack.EnsureDeviceCacheKey();
             }
 
-            public RankExpertStack(Func<QuantizedWeight> build, long bytes, long ne0, long ne1, int experts)
+            public RankExpertStack(RankStackGroup group, int rank, long bytes, long ne0, long ne1, int experts)
                 : this(ne0, ne1, experts)
             {
-                _build = build;
+                _group = group;
+                _rank = rank;
                 _bytes = bytes;
             }
+
+            /// <summary>The group this stack is built with (null: built at once).</summary>
+            public RankStackGroup Group => _group;
 
             private RankExpertStack(long ne0, long ne1, int experts)
             {
@@ -828,12 +957,12 @@ namespace TensorSharp.Models
             /// <summary>Not built yet (its host bytes are made when it is uploaded or first read).</summary>
             public bool Pending => _stack == null;
 
-            /// <summary>Build a deferred stack's host bytes (no-op once built).</summary>
+            /// <summary>Build a deferred stack's host bytes, with every other rank's of its group (no-op once built).</summary>
             public void Materialize()
             {
                 if (_stack != null) return;
-                _stack = _build();
-                _build = null;
+                _stack = _group.Materialize()[_rank];
+                _group = null;
                 _cacheKey = _stack.EnsureDeviceCacheKey();
             }
 
@@ -847,10 +976,12 @@ namespace TensorSharp.Models
                 }
             }
 
-            /// <summary>Releases the stack's memory; a deferred stack never built holds none.</summary>
+            /// <summary>Releases the stack's memory (a deferred stack whose group was built but which never took its slices: they
+            /// are taken and released here).</summary>
             public void Dispose()
             {
-                _build = null;
+                if (_stack == null && _group is { Built: true }) _stack = _group.Materialize()[_rank];
+                _group = null;
                 _stack?.Dispose();
             }
 
@@ -885,6 +1016,8 @@ namespace TensorSharp.Models
                 for (int s = 0; s < stageDevices.Length; s++) stageDevices[s] = _mesh.Allocator(s, 0);
                 CudaGraphExecutor.ProbeStageLinks(stageDevices);
             }
+            if (!(_rankGraphs && RankGraphResidencyFromFiles))
+                FillAllDeferredRowShards();   // only the file-loader residency cuts them a weight at a time
             if (_mesh.TensorParallel == 1)
             {
                 // One device, or whole layers: the single-device preload places each weight on
@@ -973,6 +1106,18 @@ namespace TensorSharp.Models
             long[] bytes = new long[devices];
             var resident = new HashSet<QuantizedWeight>[devices];
             for (int d = 0; d < devices; d++) resident[d] = new HashSet<QuantizedWeight>(ReferenceEqualityComparer.Instance);
+            // ggml_cuda's and ggml_vulkan's devices take their weights through the shared file loader (GgmlWeightFiles): a shard or a
+            // whole weight whose bytes the model files hold as they are (a column-parallel shard is a contiguous run of its
+            // weight's rows) is read straight from the files by the loader's threads, the mapping never touched; the row-parallel
+            // shards and the expert stacks are cut on the host from positional reads of the files, a batch or a stacked weight at a
+            // time, and written from those bytes. Before, each weight was copied to its device out of the mapping one at a time:
+            // GLM-5.3 Flash's --tp 4 load faulted the whole 137 GB file into the process (peak RSS 135 GiB) and took 46 s where
+            // the legacy's took 13.
+            if (RankGraphResidencyFromFiles)
+            {
+                PrepareRankGraphResidencyFromFiles(bytes, resident);
+                return;
+            }
             void PreloadShards(int stage, int r)
             {
                 int device = _mesh.GlobalDevice(stage, r);
@@ -992,26 +1137,57 @@ namespace TensorSharp.Models
                 int s = stage;
                 // A ggml preload lands on the calling thread's active rank: one thread, device by device.
                 if (ggml)
+                {
+                    var stageDevices = new HashSet<int>();
                     for (int r = 0; r < ranks; r++)
                     {
                         int device = _mesh.GlobalDevice(s, r);
+                        stageDevices.Add(device);
                         GgmlBasicOps.SetActiveRank(device);
                         PreloadShards(s, r);
-                        // The rank's expert stacks (each its own copy, read whole by its graph's mul_mat_id), one at a time: a deferred
-                        // stack's host bytes are built here, uploaded and released before the next is built.
+                        // The rank's expert stacks built at once (each its own copy, read whole by its graph's mul_mat_id).
                         foreach (var ((_, holder), stack) in _rankStacks)
-                        {
-                            if (holder != device) continue;
-                            bool built = stack.Pending;
-                            stack.Materialize();
-                            if (built) RankStacksHeldForTests = Math.Max(RankStacksHeldForTests, 1 + _rankStacks.Values.Count(x => !x.Pending && x != stack && x.Stack.HasHostData));
-                            if (stack.Stack.HasHostData && Preload(stack.Stack, null, ggml: true))
+                            if (holder == device && stack.Group == null && stack.Stack.HasHostData && Preload(stack.Stack, null, ggml: true))
                             {
                                 bytes[device] += stack.Bytes;
                                 stack.Stack.ReleaseHostData();
                             }
+                    }
+                    // The deferred stacks a group at a time: every rank's slices of one stacked weight built in one pass over the
+                    // model file, each uploaded to its rank's device and released before the next group is built.
+                    var groups = new List<(RankStackGroup Group, List<(int Device, RankExpertStack Stack)> Ranks)>();
+                    var index = new Dictionary<RankStackGroup, int>(ReferenceEqualityComparer.Instance);
+                    foreach (var ((_, holder), stack) in _rankStacks)
+                    {
+                        if (stack.Group is not { } group || !stageDevices.Contains(holder)) continue;
+                        if (!index.TryGetValue(group, out int at)) { index[group] = at = groups.Count; groups.Add((group, new())); }
+                        groups[at].Ranks.Add((holder, stack));
+                    }
+                    try
+                    {
+                        foreach (var (group, members) in groups)
+                        {
+                            group.Materialize();
+                            RankStacksHeldForTests = Math.Max(RankStacksHeldForTests,
+                        groups.Count(x => x.Group.Built && x.Ranks.Any(m => m.Stack.Pending || m.Stack.Stack.HasHostData)));
+                            foreach (var (device, stack) in members)
+                            {
+                                stack.Materialize();
+                                GgmlBasicOps.SetActiveRank(device);
+                                if (stack.Stack.HasHostData && Preload(stack.Stack, null, ggml: true))
+                                {
+                                    bytes[device] += stack.Bytes;
+                                    stack.Stack.ReleaseHostData();
+                                }
+                            }
                         }
                     }
+                    finally
+                    {
+                        _rankStackFiles?.Dispose();
+                        _rankStackFiles = null;
+                    }
+                }
                 else
                     _mesh.RunPerRank(s, r => PreloadShards(s, r));
             }
@@ -1042,6 +1218,204 @@ namespace TensorSharp.Models
                 Console.WriteLine(_mesh.Stages == 1
                     ? $"  Rank {d}: {bytes[d] / 1024 / 1024} MB of quantized weights resident."
                     : $"  Device {d} (stage {d / ranks}, rank {d % ranks}): {bytes[d] / 1024 / 1024} MB of quantized weights resident.");
+        }
+
+        /// <summary>
+        /// <see cref="PrepareRankGraphResidency"/> through the shared file loader (ggml_cuda, ggml_vulkan): every rank's shards and
+        /// every whole weight its stage's ranks read in one upload (file ranges where the model files hold the bytes as they are,
+        /// host bytes otherwise), then the deferred expert stacks a group at a time (every rank's slices of one stacked weight built
+        /// with positional reads of the files, uploaded to every rank's device in one pass, released before the next is built).
+        /// The same residency as the per-weight path: the same keys, the head's rule, a shard its rank holds releasing its host
+        /// copy, a weight the device does not take keeping it.
+        /// </summary>
+        /// <summary>Whether per-rank graphs take their weights through the shared file loader
+        /// (<see cref="PrepareRankGraphResidencyFromFiles"/>).</summary>
+        private bool RankGraphResidencyFromFiles => _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan && _gguf != null;
+
+        private void PrepareRankGraphResidencyFromFiles(long[] bytes, HashSet<QuantizedWeight>[] resident)
+        {
+            int ranks = _mesh.TensorParallel;
+            var paths = new List<string>();
+            var pathIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+            var items = new List<GgmlWeightFile>();
+            var owners = new List<(QuantizedWeight Weight, int Device, bool Shard)>();
+            void Add(QuantizedWeight w, int device, bool shard)
+            {
+                IntPtr key = w.EnsureDeviceCacheKey();
+                int path = -1;
+                long offset = 0;
+                if (_gguf.TryResolveMapped(w.Data, w.RawBytes, out GgufFile file, out long at))
+                {
+                    string name = file.FilePaths[0];
+                    if (!pathIndex.TryGetValue(name, out path))
+                    {
+                        pathIndex[name] = path = paths.Count;
+                        paths.Add(name);
+                    }
+                    offset = at;
+                }
+                items.Add(new GgmlWeightFile(key, w.Data, w.RawBytes, w.GgmlType, w.Ne0, w.Ne1, 1, device, path, offset));
+                owners.Add((w, device, shard));
+            }
+            var rowShardWeights = new List<string>();
+            foreach (var kv in _tpQuantWeights)
+            {
+                if (HasDeferredRowShards(kv.Key)) { rowShardWeights.Add(kv.Key); continue; }
+                for (int r = 0; r < ranks && r < kv.Value.Length; r++)
+                {
+                    QuantizedWeight shard = kv.Value[r];
+                    if (shard.HasHostData && ShouldPreloadCudaQuantWeightToDevice(kv.Key))
+                        Add(shard, _mesh.GlobalDevice(StageOfWeight(kv.Key), r), shard: true);
+                }
+            }
+            bool wholeHeadOnHost = WholeHeadStaysOnHost;
+            foreach (var kv in _quantWeights)
+            {
+                QuantizedWeight weight = kv.Value;
+                if (!weight.HasHostData || !ShouldPreloadCudaQuantWeightToDevice(kv.Key) || kv.Key == "token_embd.weight") continue;
+                if (wholeHeadOnHost && kv.Key == "output.weight") continue;
+                int stage = StageOfWeight(kv.Key), holders = IsHeadWeight(kv.Key) ? 1 : ranks, reader = RankReadingWeight(kv.Key);
+                for (int r = 0; r < holders; r++)
+                    if (reader == -1 || r == reader) Add(weight, _mesh.GlobalDevice(stage, r), shard: false);
+            }
+            string tag = Config?.Architecture ?? _backend.ToString();
+            GgmlWeightFilesResult uploaded = GgmlWeightFiles.Upload(items, paths, WeightFileReaderCount, HostMappedWeightBytes(), tag);
+            for (int i = 0; i < owners.Count; i++)
+            {
+                (QuantizedWeight w, int device, bool shard) = owners[i];
+                if (!uploaded.Resident[i]) { w.MarkDevicePreloadTooLarge(); continue; }
+                bytes[device] += w.RawBytes;
+                if (shard) resident[device].Add(w);
+            }
+            Console.WriteLine($"  Per-rank weights from the model files: {uploaded.Uploaded} copies, {uploaded.Bytes >> 20} MiB" +
+                (uploaded.DroppedPageCache ? " (their page cache dropped)." : "."));
+            UploadRowShardBatches(rowShardWeights, bytes, resident, tag);
+            // The deferred expert stacks a group at a time, every rank's device in one pass.
+            var groups = new List<(RankStackGroup Group, List<(int Device, RankExpertStack Stack)> Ranks)>();
+            var index = new Dictionary<RankStackGroup, int>(ReferenceEqualityComparer.Instance);
+            foreach (var ((_, holder), stack) in _rankStacks)
+            {
+                if (stack.Group is not { } group) continue;
+                if (!index.TryGetValue(group, out int at)) { index[group] = at = groups.Count; groups.Add((group, new())); }
+                groups[at].Ranks.Add((holder, stack));
+            }
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            long stackBytes = 0;
+            // The next group is built (read from the files) while this one uploads: two groups' host bytes at most.
+            System.Threading.Tasks.Task building = groups.Count > 0
+                ? System.Threading.Tasks.Task.Run(() => groups[0].Group.Materialize()) : System.Threading.Tasks.Task.CompletedTask;
+            try
+            {
+                for (int g = 0; g < groups.Count; g++)
+                {
+                    var (group, members) = groups[g];
+                    building.GetAwaiter().GetResult();
+                    RankStackGroup following = g + 1 < groups.Count ? groups[g + 1].Group : null;
+                    building = following != null ? System.Threading.Tasks.Task.Run(() => following.Materialize()) : System.Threading.Tasks.Task.CompletedTask;
+                    RankStacksHeldForTests = Math.Max(RankStacksHeldForTests,
+                        1 + groups.Count(g => !ReferenceEquals(g.Group, group) && g.Ranks.Any(m => !m.Stack.Pending && m.Stack.Stack.HasHostData)));
+                    var stackItems = new List<GgmlWeightFile>(members.Count);
+                    foreach (var (device, stack) in members)
+                    {
+                        stack.Materialize();
+                        QuantizedWeight w = stack.Stack;
+                        stackItems.Add(new GgmlWeightFile(w.EnsureDeviceCacheKey(), w.Data, w.RawBytes, w.GgmlType, w.Ne0, w.Ne1, 1, device, -1, 0));
+                    }
+                    GgmlWeightFilesResult done = GgmlWeightFiles.Upload(stackItems, Array.Empty<string>(), WeightFileReaderCount, HostMappedWeightBytes(), tag);
+                    for (int i = 0; i < members.Count; i++)
+                    {
+                        (int device, RankExpertStack stack) = members[i];
+                        if (!done.Resident[i]) { stack.Stack.MarkDevicePreloadTooLarge(); continue; }
+                        bytes[device] += stack.Bytes;
+                        stackBytes += stack.Bytes;
+                        stack.Stack.ReleaseHostData();
+                    }
+                }
+            }
+            finally
+            {
+                try { building.GetAwaiter().GetResult(); } catch { /* the load is failing already */ }
+                _rankStackFiles?.Dispose();
+                _rankStackFiles = null;
+            }
+            if (groups.Count > 0)
+                Console.WriteLine($"  Rank expert stacks: {groups.Count} stacked weights cut for {ranks} ranks and uploaded, {stackBytes >> 20} MiB in " +
+                    $"{watch.Elapsed.TotalSeconds:F1}s.");
+            // Only a shard its rank holds gives up its host copy (another is read from the host).
+            foreach (var kv in _tpQuantWeights)
+                for (int r = 0; r < kv.Value.Length; r++)
+                    if (resident[_mesh.GlobalDevice(StageOfWeight(kv.Key), r)].Contains(kv.Value[r]) && !ShouldRetainCudaHostQuantWeight(kv.Key))
+                        kv.Value[r].ReleaseHostData();
+            for (int d = 0; d < bytes.Length; d++)
+                Console.WriteLine(_mesh.Stages == 1
+                    ? $"  Rank {d}: {bytes[d] / 1024 / 1024} MB of quantized weights resident."
+                    : $"  Device {d} (stage {d / ranks}, rank {d % ranks}): {bytes[d] / 1024 / 1024} MB of quantized weights resident.");
+        }
+
+        /// <summary>
+        /// The row-parallel shards left to be cut at upload (<see cref="ModelBase.DeferRowParallelShardFill"/>): a batch of weights
+        /// is read from the files and cut for every rank while the previous batch uploads, and a batch's host bytes are given back
+        /// once its ranks hold it. Before, every row-parallel shard was cut out of the mapping when the weights were sharded and
+        /// all of them stayed in host memory, with the mapped pages they were read from, until the upload.
+        /// </summary>
+        private void UploadRowShardBatches(List<string> names, long[] bytes, HashSet<QuantizedWeight>[] resident, string tag)
+        {
+            const long BatchBytes = 256L << 20;
+            var batches = new List<List<string>>();
+            long batchBytes = BatchBytes;
+            foreach (string name in names)
+            {
+                if (batchBytes >= BatchBytes) { batches.Add(new List<string>()); batchBytes = 0; }
+                batches[^1].Add(name);
+                foreach (QuantizedWeight shard in _tpQuantWeights[name]) batchBytes += shard?.RawBytes ?? 0;
+            }
+            if (batches.Count == 0) return;
+            void Cut(List<string> batch) { foreach (string name in batch) FillDeferredRowShards(name); }
+            int ranks = _mesh.TensorParallel;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            long uploadedBytes = 0;
+            System.Threading.Tasks.Task building = System.Threading.Tasks.Task.Run(() => Cut(batches[0]));
+            try
+            {
+                for (int b = 0; b < batches.Count; b++)
+                {
+                    building.GetAwaiter().GetResult();
+                    List<string> following = b + 1 < batches.Count ? batches[b + 1] : null;
+                    building = following != null ? System.Threading.Tasks.Task.Run(() => Cut(following)) : System.Threading.Tasks.Task.CompletedTask;
+                    var items = new List<GgmlWeightFile>();
+                    var owners = new List<(string Name, QuantizedWeight Shard, int Device)>();
+                    foreach (string name in batches[b])
+                    {
+                        if (!ShouldPreloadCudaQuantWeightToDevice(name)) continue;   // read from the host: keeps its bytes
+                        QuantizedWeight[] shards = _tpQuantWeights[name];
+                        for (int r = 0; r < ranks && r < shards.Length; r++)
+                        {
+                            QuantizedWeight w = shards[r];
+                            if (w == null || !w.HasHostData) continue;
+                            int device = _mesh.GlobalDevice(StageOfWeight(name), r);
+                            items.Add(new GgmlWeightFile(w.EnsureDeviceCacheKey(), w.Data, w.RawBytes, w.GgmlType, w.Ne0, w.Ne1, 1, device, -1, 0));
+                            owners.Add((name, w, device));
+                        }
+                    }
+                    if (items.Count == 0) continue;
+                    GgmlWeightFilesResult done = GgmlWeightFiles.Upload(items, Array.Empty<string>(), WeightFileReaderCount, HostMappedWeightBytes(), tag);
+                    for (int i = 0; i < owners.Count; i++)
+                    {
+                        (string name, QuantizedWeight w, int device) = owners[i];
+                        if (!done.Resident[i]) { w.MarkDevicePreloadTooLarge(); continue; }
+                        bytes[device] += w.RawBytes;
+                        uploadedBytes += w.RawBytes;
+                        resident[device].Add(w);
+                        if (!ShouldRetainCudaHostQuantWeight(name)) w.ReleaseHostData();
+                    }
+                }
+            }
+            finally
+            {
+                try { building.GetAwaiter().GetResult(); } catch { /* the load is failing already */ }
+            }
+            Console.WriteLine($"  Row-parallel shards: {names.Count} weights cut for {ranks} ranks and uploaded, {uploadedBytes >> 20} MiB in " +
+                $"{watch.Elapsed.TotalSeconds:F1}s.");
         }
 
         /// <summary>

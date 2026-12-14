@@ -4023,6 +4023,7 @@ namespace TensorSharp.Models
             }
             _stackedExpertWeights.Clear();
 
+            DropDeferredRowShards();
             _gguf?.Dispose();
 
             // Dispose TP sharded weights.

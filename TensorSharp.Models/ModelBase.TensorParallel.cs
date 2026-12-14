@@ -120,6 +120,31 @@ namespace TensorSharp.Models
                     long blockBytesPerShard = blocksPerShard * typeSize;
 
 
+                    // A load whose residency uploads the shards from their host bytes (per-rank graphs through the file loader,
+                    // DeferRowParallelShardFill) cuts them there, a weight at a time with positional reads of the model file:
+                    // the buffers are allocated now (untouched pages hold no memory) and filled just before their upload.
+                    if (DeferRowParallelShardFill)
+                    {
+                        var buffers = new IntPtr[tp];
+                        for (int lr = 0; lr < tp; lr++)
+                        {
+                            buffers[lr] = QuantizedWeight.AllocateBuffer(totalBytesPerShard);
+                            shards[lr] = new QuantizedWeight(buffers[lr], totalBytesPerShard, qw.GgmlType, ne0PerShard, qw.Ne1) { Scale = qw.Scale };
+                        }
+                        QuantizedWeight source = qw;
+                        long shardRowBytes = dstRowBytes, rankBlockBytes = blocksPerShard * typeSize, wholeRowBytes = srcRowBytes;
+                        int firstRank = rankOffset;
+                        lock (_deferredRowShardFills)
+                            _deferredRowShardFills[name] = (() => FillRowShards(name, source.Data, source.RawBytes, source.Ne1, wholeRowBytes,
+                                shardRowBytes, rankBlockBytes, firstRank, buffers), source);
+                        _tpQuantWeights[name] = shards;
+                        RecordTpWeightScale(name, qw);
+                        quantToRemove.Add(name);
+                        // The source stays alive until the fill reads it (disposed there).
+                        colParallelOwners.Add(qw);
+                        continue;
+                    }
+
                     // Extract every rank's slice concurrently: each rank writes
                     // its own buffer, and when the source is the memory-mapped
                     // GGUF the parallel ranks fault in disjoint file regions at
@@ -218,6 +243,89 @@ namespace TensorSharp.Models
             }
 
             Console.WriteLine($"  TP sharded: {quantToRemove.Count} quantized + {f32ToRemove.Count} F32 weights across {tp} GPUs.");
+        }
+
+        /// <summary>
+        /// Whether <see cref="ShardWeightsForTensorParallelism"/> leaves the row-parallel quantized shards' bytes to be cut just
+        /// before their upload (<see cref="FillDeferredRowShards"/>): set by a residency that uploads them from their host bytes a
+        /// weight at a time (per-rank graphs through the file loader). Before, every row-parallel shard was cut out of the mapping
+        /// while the weights were sharded, all of them held at once beside the mapped pages they were read from.
+        /// </summary>
+        private protected bool DeferRowParallelShardFill { get; set; }
+
+        /// <summary>The deferred row-parallel shards' fills and their whole weights by weight name
+        /// (<see cref="DeferRowParallelShardFill"/>).</summary>
+        private readonly Dictionary<string, (Action Fill, QuantizedWeight Source)> _deferredRowShardFills = new();
+
+        /// <summary>Whether <paramref name="name"/>'s row-parallel shards are still to be cut.</summary>
+        private protected bool HasDeferredRowShards(string name)
+        {
+            lock (_deferredRowShardFills) return _deferredRowShardFills.ContainsKey(name);
+        }
+
+        /// <summary>Cut the deferred row-parallel shards of <paramref name="name"/> and dispose its whole weight (no-op when it has
+        /// none, or they are cut). Safe from any thread.</summary>
+        private protected void FillDeferredRowShards(string name)
+        {
+            (Action Fill, QuantizedWeight Source) deferred;
+            lock (_deferredRowShardFills)
+                if (!_deferredRowShardFills.Remove(name, out deferred)) return;
+            try { deferred.Fill(); }
+            finally { deferred.Source.Dispose(); }
+        }
+
+        /// <summary>Cut every deferred row-parallel shard (a residency that does not take them a weight at a time).</summary>
+        private protected void FillAllDeferredRowShards()
+        {
+            string[] names;
+            lock (_deferredRowShardFills) names = _deferredRowShardFills.Keys.ToArray();
+            foreach (string name in names) FillDeferredRowShards(name);
+        }
+
+        /// <summary>Dispose the whole weights of deferred row-parallel shards that were never cut (a load that failed first).</summary>
+        private protected void DropDeferredRowShards()
+        {
+            lock (_deferredRowShardFills)
+            {
+                foreach (var deferred in _deferredRowShardFills.Values) deferred.Source.Dispose();
+                _deferredRowShardFills.Clear();
+            }
+        }
+
+        /// <summary>Every rank's input columns of every row of a row-parallel weight, into the ranks' buffers: the weight's bytes read
+        /// once from the model file by positional reads where it is mapped (no page of the mapping becomes resident in the
+        /// process), else copied from where they are.</summary>
+        private unsafe void FillRowShards(string name, IntPtr source, long sourceBytes, long rows, long srcRowBytes, long dstRowBytes,
+            long rankBlockBytes, int rankOffset, IntPtr[] buffers)
+        {
+            byte* src = (byte*)source;
+            IntPtr temp = IntPtr.Zero;
+            try
+            {
+                if (_gguf != null && _gguf.TryResolveMapped(source, sourceBytes, out GgufFile file, out long offset))
+                {
+                    temp = (IntPtr)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)sourceBytes);
+                    for (long read = 0; read < sourceBytes;)
+                    {
+                        int n = file.ReadMappedBytes(offset + read, new Span<byte>((byte*)temp + read, (int)Math.Min(sourceBytes - read, 1 << 30)));
+                        if (n <= 0) throw new System.IO.EndOfStreamException($"{name}: the model file ended inside the weight.");
+                        read += n;
+                    }
+                    src = (byte*)temp;
+                }
+                byte* from = src;
+                Parallel.For(0, buffers.Length, lr =>
+                {
+                    byte* dst = (byte*)buffers[lr];
+                    long at = (rankOffset + lr) * rankBlockBytes;
+                    for (long row = 0; row < rows; row++)
+                        Buffer.MemoryCopy(from + row * srcRowBytes + at, dst + row * dstRowBytes, dstRowBytes, rankBlockBytes);
+                });
+            }
+            finally
+            {
+                if (temp != IntPtr.Zero) System.Runtime.InteropServices.NativeMemory.Free((void*)temp);
+            }
         }
 
         /// <summary>

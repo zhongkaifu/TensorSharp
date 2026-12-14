@@ -487,9 +487,54 @@ TSG_EXPORT int TSGgml_PreloadWeightFiles(const TSGgmlFileWeight* items, int coun
             for (std::thread& th : pool) th.join();
             if (failed.load()) throw std::runtime_error(error);
         }
-        // Weights no file holds as they are: written from their host bytes.
-        for (const Upload& u : uploads)
-            if (u.weight->path < 0) ggml_backend_tensor_set(u.tensor, u.weight->host, 0, u.bytes);
+        // Weights no file holds as they are: written from their host bytes, each on a thread of its own (a host-sourced copy is a
+        // pageable copy the calling thread waits for, so the devices take theirs at the same time: the rank expert stacks of a
+        // tensor-parallel load are one such weight a rank).
+        {
+            std::vector<std::size_t> host_uploads;
+            for (std::size_t u = 0; u < uploads.size(); u++)
+                if (uploads[u].weight->path < 0) host_uploads.push_back(u);
+            if (host_uploads.size() <= 1)
+            {
+                for (std::size_t u : host_uploads) ggml_backend_tensor_set(uploads[u].tensor, uploads[u].weight->host, 0, uploads[u].bytes);
+            }
+            else
+            {
+                std::atomic<std::size_t> next(0);
+                std::atomic<bool> failed(false);
+                std::string error;
+                std::mutex error_mutex;
+                const int writers = std::max(1, std::min(threads > 0 ? threads : 16, static_cast<int>(host_uploads.size())));
+                std::vector<std::thread> pool;
+                pool.reserve(static_cast<std::size_t>(writers));
+                for (int k = 0; k < writers; k++)
+                    pool.emplace_back([&]()
+                    {
+                        try
+                        {
+                            for (std::size_t i; !failed.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < host_uploads.size();)
+                            {
+                                const Upload& u = uploads[host_uploads[i]];
+                                ggml_backend_tensor_set(u.tensor, u.weight->host, 0, u.bytes);
+                            }
+                        }
+                        catch (const std::exception& ex)
+                        {
+                            std::lock_guard<std::mutex> lock(error_mutex);
+                            if (error.empty()) error = std::string(name) + ": " + ex.what();
+                            failed.store(true);
+                        }
+                        catch (...)
+                        {
+                            std::lock_guard<std::mutex> lock(error_mutex);
+                            if (error.empty()) error = std::string(name) + ": a host-sourced upload failed";
+                            failed.store(true);
+                        }
+                    });
+                for (std::thread& th : pool) th.join();
+                if (failed.load()) throw std::runtime_error(error);
+            }
+        }
         for (int r = 0; r < devices; r++)
             if (ranks[static_cast<std::size_t>(r)])
             {

@@ -278,10 +278,10 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
     public void RanksMatchOneDeviceOnGgmlMetalLoopbackRanks(string caseName)
         => Compare($"{caseName} tp 2", caseName, BackendType.GgmlMetal, forced => Run(caseName, BackendType.GgmlMetal, 2, forced: forced));
 
-    /// <summary>The ranks' expert stacks are cut when they are uploaded, one at a time (each built, uploaded to its rank's device
-    /// and released before the next is built), not every layer's at once while the weights are sharded (GLM-5.3 Flash UD-Q3_K_XL
-    /// at --tp 4: the whole routed experts, 125 GiB, in host memory before the first upload); the outputs are those of a
-    /// load that built them all first.</summary>
+    /// <summary>The ranks' expert stacks are cut when they are uploaded, a stacked weight at a time (every rank's slices of it
+    /// built, uploaded to the ranks' devices and released before the next but one is built), not every layer's at once while the
+    /// weights are sharded (GLM-5.3 Flash UD-Q3_K_XL at --tp 4: the whole routed experts, 125 GiB, in host memory before the
+    /// first upload).</summary>
     [GgmlFact(BackendType.GgmlMetal)]
     public void RankExpertStacksAreBuiltOneAtATimeOnGgmlMetalLoopbackRanks() => RankExpertStacksOneAtATime(BackendType.GgmlMetal);
 
@@ -292,7 +292,8 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
     {
         int held = -1;
         var placed = Run("g5n/decode", backend, 2, inspect: m => held = m.RankStacksHeldForTests);
-        Assert.Equal(1, held);
+        // One group a stacked weight (every rank's slices of it); ggml_cuda's file-loader residency reads the next while one uploads.
+        Assert.True(held is >= 1 and <= 2, $"{backend}: {held} stacked weights' rank slices held host bytes at once");
         output.WriteLine($"{backend}: at most {held} rank expert stack held host bytes while the residency built them; {placed.Outputs.Count} outputs");
     }
 
