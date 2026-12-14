@@ -28,8 +28,8 @@ namespace TensorSharp.Cuda
 
         /// <summary>
         /// A selection's rows of a decode step or a verify window (up to <see cref="WidestVerifyWindow"/>: an explicit mask computed
-        /// on the device) over one shared K = V head of an F16 or F32 cache window, <paramref name="d"/> a multiple of 32 above 256
-        /// and at most 512, on the listed kernel (ts_graph_sink_attn_listed with -inf sinks: the legacy direct-CUDA GLM engine's
+        /// on the device) over one shared K = V head of an F16 or F32 cache window, its width a multiple of 32 above 256 and at
+        /// most 512, on the listed kernel (ts_graph_sink_attn_listed with -inf sinks: the legacy direct-CUDA GLM engine's
         /// ts_dsv4_attention_f32 arithmetic, all F32, each (head, row) one block over the keys its row keeps, in column order): a
         /// row's values are its own whatever rows run beside it, so a verify window's row is the decode row at its position, and a
         /// recorded decode step replays it with each position's selection (the cells listed on the device). Declined (the other
