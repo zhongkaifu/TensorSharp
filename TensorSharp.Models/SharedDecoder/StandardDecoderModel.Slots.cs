@@ -546,7 +546,7 @@ namespace TensorSharp.Models
         /// the process inside ggml. One direct-CUDA device accounts its memory itself (<see cref="DeviceRoomManaged"/>).
         /// </summary>
         private bool AdmitsSlotsByDeviceMemory => LayerSplitGroup == null && (_mesh.IsSingleDevice
-            ? IsGgmlBackend && (_backend == BackendType.GgmlMetal || _backend == BackendType.GgmlCuda)
+            ? IsGgmlBackend && _backend is BackendType.GgmlMetal or BackendType.GgmlCuda or BackendType.GgmlVulkan
             : true);   // a mesh whose devices report no memory (host-memory or simulated devices) measures no deficit
 
         /// <summary>The device memory kept free beside the slots: the larger of 1 GB and 1/32 of it.</summary>

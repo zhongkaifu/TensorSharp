@@ -457,11 +457,13 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Whether device (<paramref name="stage"/>, <paramref name="rank"/>) of a step on <paramref name="backend"/> reports the
-        /// room its work is sized to (<see cref="StepDeviceRoom"/>): one ggml_cuda device, where the sizing was measured. A mesh's
-        /// devices answer here as their executors report a reading of their own (<see cref="MeshDeviceMemory"/>, each device's).
+        /// room its work is sized to (<see cref="StepDeviceRoom"/>): one ggml_cuda device, where the sizing was measured, and one
+        /// ggml_vulkan device, whose reading is its VRAM heap's memory budget (TSGgml_DeviceMemoryInfo, ggml_ops_vulkan_memory.cpp:
+        /// other processes counted, 0.009 ms a query). A mesh's devices answer here as their executors report a reading of their own
+        /// (<see cref="MeshDeviceMemory"/>, each device's).
         /// </summary>
         internal static bool DeviceReportsRoom(BackendType backend, bool singleDevice, int stage, int rank)
-            => singleDevice && backend == BackendType.GgmlCuda;
+            => singleDevice && backend is BackendType.GgmlCuda or BackendType.GgmlVulkan;
 
         /// <summary>The room the step's work is sized to: the one device's (<see cref="DeviceMemoryProbe"/>), or the tightest of the
         /// mesh's devices (<see cref="MeshDeviceMemory"/>: the least free); null where a device cannot say.</summary>
