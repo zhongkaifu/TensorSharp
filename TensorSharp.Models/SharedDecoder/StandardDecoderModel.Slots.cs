@@ -1454,8 +1454,7 @@ namespace TensorSharp.Models
             // A prompt step whose compute would not fit the device's room runs in rounds that do (PromptRowsWithinRoom).
             if (PromptRoundRows(chunks) is int narrowed and > 0)
                 return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, narrowed);
-            (long Prompt, long PerOp, long MoeStream, long Kept) arenasBefore = MeasuresPromptRows(chunks, out int promptRows)
-                ? GgmlBasicOps.SharedArenaBytes() : default;
+            long arenasBefore = MeasuresPromptRows(chunks, out int promptRows) ? StepArenaBytesMost() : 0;
             try
             {
                 bool ran = TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO);
@@ -1705,12 +1704,12 @@ namespace TensorSharp.Models
         /// a step of <see cref="MinMemoryPromptStepRows"/> rows or more teaches: a short one's arena is mostly what any step holds
         /// (a 248K-vocabulary head's rows, the layers' fixed scratch), and Qwen3.8 Flash Next's 900 MB arena over a short step
         /// read as 900 MB a row, which cut every later prompt to 256-row rounds (a 32K prompt 27 s against 18).</summary>
-        private void LearnPromptRowBytes((long Prompt, long PerOp, long MoeStream, long Kept) before, int rows)
+        private void LearnPromptRowBytes(long before, int rows)
         {
             if (rows < MinMemoryPromptStepRows) return;
-            var after = GgmlBasicOps.SharedArenaBytes();
-            long grown = after.Prompt + after.MoeStream;
-            if (grown <= before.Prompt + before.MoeStream || grown / rows == _promptBytesPerRow) return;
+            // The step's devices' shared arenas (one device's, or the largest a mesh device holds: StepArenaBytesMost).
+            long grown = StepArenaBytesMost();
+            if (grown <= before || grown / rows == _promptBytesPerRow) return;
             // The latest wide step's rate (its window is the next step's nearest): the largest seen, a 32K prompt's last
             // chunk's, over-sized every shorter step after it and cut them into narrower rounds than they needed.
             _promptBytesPerRow = grown / rows;
@@ -1727,8 +1726,7 @@ namespace TensorSharp.Models
         {
             if (rows < MinMemoryPromptStepRows) return;
             int sequences = Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows }));
-            var arenas = GgmlBasicOps.SharedArenaBytes();
-            long bytes = arenas.Prompt + arenas.MoeStream;
+            long bytes = StepArenaBytesMost();
             _promptStepsRanWhole ??= new Dictionary<int, (int Rows, long Bytes)>();
             if (!_promptStepsRanWhole.TryGetValue(sequences, out var widest) || rows > widest.Rows
                 || (rows == widest.Rows && bytes < widest.Bytes))
@@ -1770,14 +1768,22 @@ namespace TensorSharp.Models
             if (_promptBytesPerRow <= 0 || !(BoundsReplayGraphsByDeviceRoom || stand) || CanonicalGreedyPrefillChunk > 0
                 || HasPendingMedia || _pendingPositionTable != null || !PromptStep(chunks, out int rows))
                 return int.MaxValue;
-            (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : StepDeviceRoom();
-            if (memory is not { Total: > 0 } m) return int.MaxValue;
-            var arenas = stand ? default : GgmlBasicOps.SharedArenaBytes();
             // The arenas regrow in place (their bytes come back first); past them a step needs only what a run keeps free
             // (ggml_ops_graph_builder.cpp, kCudaRunFloor). Measured against a new slot's whole room, a 4,096-row step that its
             // existing 2 GB arena held was cut to 2,048-row rounds once pooled slots filled the rest (a 32K prompt 27 s
-            // against 16).
-            long room = m.Free + arenas.Prompt + arenas.MoeStream - PromptRunFloorBytes - GgmlReservedBytes;
+            // against 16). On a mesh, the tightest device's room with its own arenas (StepRoomWithArenas).
+            long room;
+            if (stand)
+            {
+                if (GraphCacheDeviceMemoryForTests() is not { Total: > 0 } m) return int.MaxValue;
+                room = m.Free;
+            }
+            else
+            {
+                if (StepRoomWithArenas() is not { Total: > 0 } step) return int.MaxValue;
+                room = step.Room;
+            }
+            room -= PromptRunFloorBytes + GgmlReservedBytes;
             // (The run floor is the native run's own check, cuda_run_has_room: a step that ran beside these arenas runs again.)
             if (FitsAPromptStepThatRan(rows, Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows })), room + PromptRunFloorBytes))
                 return int.MaxValue;
@@ -1804,14 +1810,14 @@ namespace TensorSharp.Models
         {
             bool stand = GraphCacheDeviceMemoryForTests != null;
             if (!(BoundsReplayGraphsByDeviceRoom || stand) || PromptStep(chunks, out _) || AnyExpertLayerOffloaded()) return;
-            long arena = PromptArenaBytesForTests?.Invoke() ?? GgmlBasicOps.SharedArenaBytes().Prompt;
+            long arena = PromptArenaBytesForTests?.Invoke() ?? StepPromptArenaBytesMost();
             if (arena <= 0) return;
             long now = System.Diagnostics.Stopwatch.GetTimestamp();
             if (!stand && now - _promptArenaProbedAt < System.Diagnostics.Stopwatch.Frequency / 10) return;
             _promptArenaProbedAt = now;
             (long Free, long Total)? memory = stand ? GraphCacheDeviceMemoryForTests() : StepDeviceRoom();
             if (memory is not { Total: > 0 } m || m.Free >= SlotHeadroom(m.Total) + GgmlReservedBytes) return;
-            RunWhileOtherGgmlModelsAreIdle(() => GgmlBasicOps.ReleaseReuseComputeBuffers());
+            RunWhileOtherGgmlModelsAreIdle(ReleaseStepPromptArenas);
             PromptArenasReleasedForDecode++;
             if (GgmlVramLog)
                 Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
@@ -1862,8 +1868,9 @@ namespace TensorSharp.Models
         private long NarrowestGgmlPromptStepBytes()
         {
             if (_promptBytesPerRow <= 0 || !BoundsReplayGraphsByDeviceRoom) return 0;
-            var arenas = GraphCacheDeviceMemoryForTests != null ? default : GgmlBasicOps.SharedArenaBytes();
-            return Math.Max(0, MinMemoryPromptStepRows * _promptBytesPerRow - arenas.Prompt - arenas.MoeStream);
+            // The tightest device's arenas (one device's, as measured; StepRoomWithArenas).
+            long arenas = GraphCacheDeviceMemoryForTests != null ? 0 : _mesh.IsSingleDevice ? StepArenaBytes(0, 0) : StepRoomWithArenas()?.Arenas ?? 0;
+            return Math.Max(0, MinMemoryPromptStepRows * _promptBytesPerRow - arenas);
         }
 
         private readonly bool _useLearnedPromptStepCaps = Environment.GetEnvironmentVariable("TS_PREFILL_LEARNED_STEP_CAP") != "0";
