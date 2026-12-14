@@ -1466,7 +1466,11 @@ namespace TensorSharp.Models
             try
             {
                 bool ran = TryForwardSlotsOnce(requestIds, chunks, starts, outLogits, features, rowIO);
-                if (ran && promptRows > 0) LearnPromptRowBytes(arenasBefore, promptRows);
+                if (ran && promptRows > 0)
+                {
+                    LearnPromptRowBytes(arenasBefore, promptRows);
+                    NotePromptStepRanWhole(chunks, promptRows);
+                }
                 return ran;
             }
             // (Not on nodes: one node's retry would run steps its peers do not.)
@@ -1721,6 +1725,41 @@ namespace TensorSharp.Models
                 $"[{Config.Architecture}] a prompt row takes about {_promptBytesPerRow / 1024.0:F0} KiB of compute (a {rows}-row step grew the shared arenas to {grown >> 20} MiB)."));
         }
 
+        /// <summary>The widest prompt step that ran whole at each sequence count (one ggml_cuda device): its rows and the shared
+        /// arenas' bytes after it (<see cref="PromptRowsWithinRoom"/>).</summary>
+        private Dictionary<int, (int Rows, long Bytes)> _promptStepsRanWhole;
+
+        /// <summary>A prompt step of <paramref name="rows"/> rows ran whole: noted as the widest at its sequence count.</summary>
+        private void NotePromptStepRanWhole(IReadOnlyList<int[]> chunks, int rows)
+        {
+            if (rows < MinMemoryPromptStepRows) return;
+            int sequences = Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows }));
+            var arenas = GgmlBasicOps.SharedArenaBytes();
+            long bytes = arenas.Prompt + arenas.MoeStream;
+            _promptStepsRanWhole ??= new Dictionary<int, (int Rows, long Bytes)>();
+            if (!_promptStepsRanWhole.TryGetValue(sequences, out var widest) || rows > widest.Rows
+                || (rows == widest.Rows && bytes < widest.Bytes))
+                _promptStepsRanWhole[sequences] = (rows, bytes);
+        }
+
+        /// <summary>Tests: a prompt step that ran whole, as <see cref="NotePromptStepRanWhole"/> notes one from the device.</summary>
+        internal void NotePromptStepRanWholeForTests(int rows, int sequences, long bytes)
+            => (_promptStepsRanWhole ??= new Dictionary<int, (int Rows, long Bytes)>())[sequences] = (rows, bytes);
+
+        /// <summary>Whether a step of <paramref name="rows"/> rows over <paramref name="sequences"/> sequences is no wider than one
+        /// that ran whole (as many rows or more, over as many sequences or more) with arenas the device still has room for: it
+        /// fits whatever a row's learned rate says. The rate is one step's arena over its rows, so it carries the step's fixed
+        /// scratch and, from a step over several sequences, their per-sequence scratch: DeepSeek V4.1 on an A40 learned 13.6 MB
+        /// a row from four prompts' rounds (3.1 MB from one prompt's 512-row step) and then ran every one-prompt 512-row step in
+        /// 256-row rounds, re-reading its streamed experts for each (C=1 text_long 51.8 s against 29-32 s).</summary>
+        private bool FitsAPromptStepThatRan(int rows, int sequences, long room)
+        {
+            if (_promptStepsRanWhole == null) return false;
+            foreach (var (count, step) in _promptStepsRanWhole)
+                if (count >= sequences && step.Rows >= rows && step.Bytes <= room) return true;
+            return false;
+        }
+
         /// <summary>
         /// The prompt rows a step may carry on one ggml_cuda device: what <see cref="_promptBytesPerRow"/> fits in its free bytes
         /// with the shared arenas a step regrows in place, past the room a new slot leaves (<see cref="SlotHeadroom"/>) and the
@@ -1746,6 +1785,9 @@ namespace TensorSharp.Models
             // existing 2 GB arena held was cut to 2,048-row rounds once pooled slots filled the rest (a 32K prompt 27 s
             // against 16).
             long room = m.Free + arenas.Prompt + arenas.MoeStream - PromptRunFloorBytes - GgmlReservedBytes;
+            // (The run floor is the native run's own check, cuda_run_has_room: a step that ran beside these arenas runs again.)
+            if (FitsAPromptStepThatRan(rows, Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows })), room + PromptRunFloorBytes))
+                return int.MaxValue;
             long fits = Math.Max(0, room / _promptBytesPerRow);
             return rows <= fits ? int.MaxValue : (int)Math.Min(fits, int.MaxValue - 1);
         }
