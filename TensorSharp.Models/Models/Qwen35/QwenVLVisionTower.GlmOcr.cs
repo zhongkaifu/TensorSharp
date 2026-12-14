@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 
 using TensorSharp.Graph;
 using TensorSharp.Models.Graph;
@@ -127,9 +128,14 @@ namespace TensorSharp.Models
             /// Qwen-VL towers' choice there): 1.1x / 1.4x / 1.7x the F32 keys' speed at 1,024 / 3,072 / 6,912 patches of the
             /// production widths (M5 Pro), 2-5% further from the legacy's rows there (summed 1 - cos 1.05e-4 against 1.00e-4 at
             /// 1,024 patches), within every gate on the frozen synthetic cases (docs/design/glm53flash-unified.md D25);</item>
-            /// <item>ggml_cpu: the file's weights (BF16 for the published mmproj): 2.0-2.8x the F32 weights' speed at the production
-            /// widths and the same distance from the legacy's F32 rows (summed 1 - cos 2e-11 over the synthetic tower's rows; F32:
-            /// 7e-12);</item>
+            /// <item>ggml_cpu on ARM64: the file's weights (BF16 for the published mmproj): 2.0-2.8x the F32 weights' speed at the
+            /// production widths and the same distance from the legacy's F32 rows (summed 1 - cos 2e-11 over the synthetic tower's
+            /// rows; F32: 7e-12). TensorSharp multiplies BF16 weights there itself, with the F32 activations unrounded
+            /// (<see cref="GgmlCpuBFloat16ProductsKeepF32Activations"/>);</item>
+            /// <item>ggml_cpu elsewhere (x64): F32 weights, the legacy's arithmetic. ggml-cpu's BF16 product rounds the activations
+            /// to BF16: the file's weights put the synthetic tower's rows at summed 1 - cos 8.3e-4 from the legacy's (Xeon Gold 6342,
+            /// and 8.8e-4 on CI's EPYC 9V45), against 5e-5 between the frozen lanes, while the legacy's own x64 rows are 9e-12 from
+            /// its ARM64 ones;</item>
             /// <item>ggml_cuda: F32 weights, the products and the attention's two products exact in F32 (TensorSharp's exact F32
             /// product; ggml-cuda multiplies F32 weights at TF32, where the legacy's arithmetic sat);</item>
             /// <item>direct CUDA: F32 weights on its F32 GEMM and its F32 vision attention (the legacy encoded on the managed CPU
@@ -137,6 +143,11 @@ namespace TensorSharp.Models
             /// <item>MLX (no legacy): F32 weights at their nearest TF32 values with TF32-rounded inputs.</item>
             /// </list>
             /// </summary>
+            /// <summary>Whether ggml_cpu's BF16 weight products read the F32 activations unrounded: on ARM64, where TensorSharp takes
+            /// them over (ggml_ops_cpu_products.cpp, under the same ARM64 guard). ggml-cpu's own BF16 product, everywhere else,
+            /// rounds the activations to BF16.</summary>
+            internal static bool GgmlCpuBFloat16ProductsKeepF32Activations => RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64;
+
             public static GlmOcrPolicy For(BackendType backend) => backend switch
             {
                 // The legacy's arithmetic (ggml-cuda's own products, TF32 on Ampere; the attention as products): D27, measured on
@@ -149,7 +160,7 @@ namespace TensorSharp.Models
                     AttentionPrecision = GraphAttentionPrecision.ExactF32,
                 },
                 BackendType.GgmlVulkan => new GlmOcrPolicy { AttentionByProducts = true },
-                BackendType.GgmlCpu => new GlmOcrPolicy { F32Weights = false },
+                BackendType.GgmlCpu => new GlmOcrPolicy { F32Weights = !GgmlCpuBFloat16ProductsKeepF32Activations },
                 BackendType.GgmlMetal => new GlmOcrPolicy { HalfKv = true },
                 BackendType.Mlx => new GlmOcrPolicy { NearestTf32 = true },
                 _ => new GlmOcrPolicy(),

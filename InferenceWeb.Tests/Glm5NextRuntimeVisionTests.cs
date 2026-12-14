@@ -618,9 +618,10 @@ public sealed class Glm5NextRuntimeVisionTests(ITestOutputHelper output) : IDisp
 
     /// <summary>
     /// The weights each backend's tower multiplies (its default policy, built on the managed executor so that no device is
-    /// needed): F32 copies of the BF16 matrices (the legacy held every weight F32), but on ggml_cpu the file's BF16 (as fast
-    /// again at the same distance); the merger's conv kernel as the re-laid-out linear in either format; on MLX the F32 values
-    /// at their nearest TF32 where its F32 products truncate.
+    /// needed): F32 copies of the BF16 matrices (the legacy held every weight F32), but on ggml_cpu on ARM64 the file's BF16 (as
+    /// fast again at the same distance: TensorSharp's BF16 products there keep the activations F32; ggml-cpu's own, on x64,
+    /// rounds them to BF16, so x64 takes F32 too); the merger's conv kernel as the re-laid-out linear in either format; on MLX
+    /// the F32 values at their nearest TF32 where its F32 products truncate.
     /// </summary>
     [Theory]
     [InlineData(BackendType.Cpu, GraphFormat.F32)]
@@ -636,6 +637,8 @@ public sealed class Glm5NextRuntimeVisionTests(ITestOutputHelper output) : IDisp
         var allocator = new CpuAllocator(BlasEnum.DotNet);
         using var tower = QwenVLVisionTower.FromGlmOcr(path, allocator, backend, new ManagedGraphExecutor(allocator), policy: null);
         Assert.Equal(QwenVLVisionTower.GlmOcrPolicy.For(backend), tower.Policy);
+        if (backend == BackendType.GgmlCpu && !QwenVLVisionTower.GlmOcrPolicy.GgmlCpuBFloat16ProductsKeepF32Activations)
+            format = GraphFormat.F32;
         foreach (string name in new[] { "v.blk.0.attn_qkv.weight", "v.blk.1.ffn_down.weight", "mm.patch_merger.linear", "mm.gate.weight" })
         {
             NetworkWeight w = tower.Weights.Get(name);
