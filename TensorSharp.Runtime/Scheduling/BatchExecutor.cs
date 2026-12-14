@@ -4003,8 +4003,12 @@ namespace TensorSharp.Runtime.Scheduling
             int longest = 0;
             for (int i = 0; i < n; i++)
                 longest = Math.Max(longest, drafts[i].Count);
-            // Size the draft-head buffers from the request's resolved limit. The actual verify uses the proposals below.
-            int reservedRows = n == 1 && ending == null && longest > 0 && ctxs[0].Exec.SupportsBatchChain
+            // Size the draft-head buffers from the request's resolved limit. The actual verify uses the proposals below. A block
+            // drafter's are sized so too: reserved at its first window's width, a recurrent stack's snapshot buffers grew at its
+            // first wider window, and on an executor whose plans bind host addresses every cached graph went with them (Qwen3.5-4B
+            // with its DFlash drafter on ggml_cuda: the drafter's, the decode's and each verify width's, traced and recorded again
+            // mid-reply).
+            int reservedRows = n == 1 && ending == null && longest > 0 && (ctxs[0].Exec.SupportsBatchChain || ctxs[0].Exec.SupportsBatchDraft)
                 ? Math.Min(window, Math.Min(ctxs[0].Seq.MaxNewTokens - ctxs[0].Seq.OutputTokens.Count,
                     spec.MaxContextLength - positions[0] - 1))
                 : 0;
