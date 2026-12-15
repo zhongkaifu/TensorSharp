@@ -1772,7 +1772,7 @@ namespace TensorSharp.Models
                     return true;
                 }
                 // Every pending row belongs to its sequence, including a singleton. A ranked
-                // step joins vocabulary shards into the model-wide _vocabLogits buffer, and
+                // step joins vocabulary shards into a model-wide buffer (_vocabLogits), and
                 // compiled plans may reuse their output arrays. A mixed scheduler step runs
                 // new prompts before existing decoders; returning that shared array for a
                 // singleton lets another request overwrite a decoder's LastLogits before
@@ -3186,19 +3186,24 @@ namespace TensorSharp.Models
         {
             int vocab = Config.VocabSize;
             long size = (long)vocab * n;
-            if (_vocabLogits == null || _vocabLogits.LongLength != size) _vocabLogits = new float[size];
+            // One buffer a sequence count up to JoinedLogitCounts, as a plan keeps its outputs (the counts a serving session's
+            // batches move between; at most 36 vocabularies): one buffer resized whenever a step's count changed put n
+            // vocabularies on the large-object heap at every such step. Wider steps share one buffer, as before.
+            int key = n <= JoinedLogitCounts ? n : 0;
+            if (!_vocabLogits.TryGetValue(key, out float[] joined) || joined.LongLength != size) _vocabLogits[key] = joined = new float[size];
             int offset = 0;
             for (int r = 0; r < rankLogits.Length; r++)
             {
                 float[] part = output(r, rankLogits[r]);
                 int rows = _vocabHeadRows[r];
-                for (int s = 0; s < n; s++) Array.Copy(part, (long)s * rows, _vocabLogits, (long)s * vocab + offset, rows);
+                for (int s = 0; s < n; s++) Array.Copy(part, (long)s * rows, joined, (long)s * vocab + offset, rows);
                 offset += rows;
             }
-            return _vocabLogits;
+            return joined;
         }
 
-        private float[] _vocabLogits;
+        private readonly Dictionary<int, float[]> _vocabLogits = new();
+        private const int JoinedLogitCounts = 8;
 
         /// <summary>A per-rank step's results from its ranks' outputs (<paramref name="output"/>: rank, output index): rank 0's
         /// but the vocabulary slices, which every rank scores.</summary>
@@ -3850,7 +3855,7 @@ namespace TensorSharp.Models
         /// <summary>The step's rows on every rank's allocator of <paramref name="stage"/>. Rank 0 copies them too unless they are
         /// its allocator's: another allocator of the same GPU (the model's) works on another stream, which the rank's kernels do
         /// not wait for.</summary>
-        private Tensor[] RankInputs(Tensor hidden, int stage)
+        private unsafe Tensor[] RankInputs(Tensor hidden, int stage)
         {
             var inputs = new Tensor[_mesh.TensorParallel];
             float[] values = null;
@@ -3862,9 +3867,19 @@ namespace TensorSharp.Models
                     inputs[r] = hidden;
                     continue;
                 }
-                values ??= TensorToFloatArray(hidden);
                 inputs[r] = new Tensor(alloc, DType.Float32, hidden.Sizes);
-                inputs[r].SetElementsAsFloat(values);
+                if (hidden.ElementType == DType.Float32 && hidden.IsContiguous())
+                {
+                    // Host to host: through a managed array, every tensor-parallel prompt step put its rows x hidden floats on
+                    // the large-object heap (2 MiB a 128-row step of a 4,096-wide model), garbage only a full collection frees.
+                    long bytes = hidden.ElementCount() * sizeof(float);
+                    Buffer.MemoryCopy(GetFloatPtrForRead(hidden), GetFloatPtrForOverwrite(inputs[r]), bytes, bytes);
+                }
+                else
+                {
+                    values ??= TensorToFloatArray(hidden);
+                    inputs[r].SetElementsAsFloat(values);
+                }
                 HostWritten(inputs[r]);
             }
             return inputs;
