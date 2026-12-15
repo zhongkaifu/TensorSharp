@@ -68,6 +68,12 @@ def round_metrics(run):
     m["conc4_aggregate_tps"] = med(x["aggregate_tps"] for x in c)
     m["conc4_aggregate_decode_tps"] = med(x["aggregate_decode_tps"] for x in c)
     m["conc4_ttft_s"] = med(r["ttft_s"] for x in c for r in x["requests"])
+    # --concurrency levels other than 4 (the bench's concurrency_by_c).
+    for level, cc in (plain.get("concurrency_by_c") or {}).items():
+        if level == "4":
+            continue
+        m[f"conc{level}_aggregate_tps"] = med(x["aggregate_tps"] for x in cc)
+        m[f"conc{level}_aggregate_decode_tps"] = med(x["aggregate_decode_tps"] for x in cc)
     np_, ns = plain.get("ngram_plain", []), spec.get("ngram", [])
     m["ngram_plain_tps"] = med(r["decode_tps"] for r in np_)
     m["ngram_spec_tps"] = med(r["decode_tps"] for r in ns)
@@ -211,9 +217,16 @@ def main():
             ("load warm, ready (s)", "load_warm_ready_s", 1, 1), ("load warm, loader (s)", "load_warm_loader_s", 1, 1),
             ("load warm (2nd), loader (s)", "load_warm2_loader_s", 1, 1),
             ("decode, short prompt (tok/s)", "decode_short_tps", 1, 2), ("TTFT, short prompt (ms)", "ttft_short_s", 1000, 0)]
-    for size in (512, 2048, 4096, 16384):
+    sizes = sorted({int(k.split("_")[1]) for arm in summary.values() if isinstance(arm, dict) for k in arm
+                    if k.startswith("prefill_") and k.endswith("_tps")} | {512, 2048, 4096, 16384})
+    for size in sizes:
         rows += [(f"prefill ~{size} (tok/s)", f"prefill_{size}_tps", 1, 1), (f"TTFT ~{size} (ms)", f"ttft_{size}_s", 1000, 0),
                  (f"decode after ~{size} (tok/s)", f"decode_after_{size}_tps", 1, 2)]
+    levels = sorted({int(k[4:].split("_")[0]) for arm in summary.values() if isinstance(arm, dict) for k in arm
+                     if k.startswith("conc") and k.endswith("_aggregate_tps")} | {4})
+    for level in (l for l in levels if l != 4):
+        rows += [(f"C={level} aggregate (tok/s)", f"conc{level}_aggregate_tps", 1, 2),
+                 (f"C={level} aggregate decode (tok/s)", f"conc{level}_aggregate_decode_tps", 1, 2)]
     rows += [("C=4 aggregate (tok/s)", "conc4_aggregate_tps", 1, 2), ("C=4 aggregate decode (tok/s)", "conc4_aggregate_decode_tps", 1, 2),
              ("n-gram prompts, plain (tok/s)", "ngram_plain_tps", 1, 2), ("n-gram prompts, spec (tok/s)", "ngram_spec_tps", 1, 2),
              ("n-gram acceptance", "ngram_acceptance", 100, 1),

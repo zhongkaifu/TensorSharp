@@ -968,7 +968,10 @@ static ggml_backend_buffer_t tsg_cuda_rows_buffer(ggml_backend_t backend, int de
             return b;
         }
     }
-    return ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), bytes);
+    // A quarter more than the rows, in whole MiB: the pool's buffers then serve a few rows more than the hand-off that made them
+    // (a 515-row prompt after 511-row ones had allocated anew on every device, each allocation synchronizing it).
+    const size_t sized = (bytes + bytes / 4 + (size_t(1) << 20) - 1) & ~((size_t(1) << 20) - 1);
+    return ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), sized);
 }
 
 static void tsg_cuda_rows_buffer_release(int device, ggml_backend_buffer_t buffer)
@@ -1116,8 +1119,10 @@ void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * sr
             l->staging = nullptr;
             l->staging_bytes = 0;
         }
-        // Doubled (at least): a page-locked free waits for every device, and a prompt's growing rows otherwise paid it often.
-        const size_t want = std::max(bytes, 2 * had);
+        // Twice the rows and at least doubled: a page-locked free waits for every device, and a prompt's growing rows otherwise
+        // paid it often. Sized to the rows alone, the first buffer (a 512-row pipelined chunk's) made the next 515-row prompt
+        // free and allocate again on every link (GLM-5.3 Flash over four A40s: its step 920 ms against 811 at 511 rows).
+        const size_t want = std::max(2 * bytes, 2 * had);
         const size_t size = (want + (size_t(1) << 20) - 1) & ~((size_t(1) << 20) - 1);
         CUDA_CHECK(tsg_cuda_set_device(src_device));
         CUDA_CHECK(cudaHostAlloc(&l->staging, size, cudaHostAllocPortable));

@@ -68,3 +68,32 @@ other native lanes at greedy step 36 and the direct-CUDA engine at step 4, at a 
 
 The writer (`Glm5NextGoldenWriterTests`, Bench, `TS_TEST_FREEZE_GLM5NEXT_GOLDENS`) and `eng/validation/freeze-glm5next-goldens.sh`
 go with the legacy code in the deletion stage; these files are then the record and cannot be regenerated.
+
+## The legacy's second arithmetic on real weights (`LegacyRealWeights/second-arithmetic.json`)
+
+Decision D33 (design §8): on a lane with a record (where the legacy has two arithmetics, its native ggml_cuda executor and its
+direct-CUDA engine, and ggml_vulkan by D48), real-weight greedy streams are held to how far the legacy's other arithmetic parts from the lane's own greedy streams,
+not to a fixed 0.05-nat near-tie bound, which the legacy fails there. `Glm5NextSecondArithmetic` reads the file;
+`Glm5NextSecondArithmeticTests` checks it on every pin; the real-weight tests (`Glm5NextRuntimeRealWeight*Tests`) assert the rule
+(hard first partings no more a stream than the record's, the widest no wider than its widest); `eng/validation/tfnll-cases-compare.py
+--second FILE --lane LANE` adds the position-by-position part (hard partings not more frequent at p < 0.01, an exact one-sided sign
+test) for a run on the same cases. `eng/validation/glm53flash-freeze-second-arithmetic.py` wrote each lane from a
+`tfnll-cases-compare.py` report; gaps are in nats below the reference's token by the reference's own top-10 margins, a parting
+being hard past 0.05 nat.
+
+* **`ggml_cuda`** (layer split 4): the reference is the legacy native executor's 8 greedy streams (S0-VM, `glm53flash-greedy-cases.py`,
+  think:false, up to 256 tokens: 1,237 positions); the second arithmetic is the legacy direct-CUDA engine teacher-forced on them
+  (S3, 2026-12-14). 1 stream identical, first partings 3 near-tie and 4 hard (the widest 1.03919 nat), 9 near-tie and 21 hard
+  partings of 1,237 positions. Recorded on the campaign's 4x A40 (driver 595.112.07, CUDA 13.2), UD-Q3_K_XL (unsloth a38483c8),
+  legacy = main 94e7ffdc, ggml bb877c0c unchanged, `MAX_CONTEXT=20480`. S6 re-forced both on glm-b, the campaign's second 4x A40
+  (ECC off): every count and parting the same.
+* **`cuda`** (layer split 4): the reference is the legacy direct-CUDA engine's 8 greedy streams (S0-VM, the same prompts: 1,285
+  positions), re-forced by that engine on glm-b; the second arithmetic is the legacy native ggml_cuda executor teacher-forced on
+  them (S6, 2026-12-14, glm-b). 1 stream identical, first partings 0 near-tie and 7 hard (the widest 0.80974 nat), 2 near-tie and
+  33 hard partings of 1,285 positions. Recorded on glm-b (driver 595.112.07, CUDA 13.2, ECC off), the same weights, legacy and
+  ggml.
+* **`ggml_vulkan`** (layer split 4; D48): the legacy has one arithmetic on this lane, so the coordinator applied D33's principle with
+  the legacy's ggml_cuda executor as the second: the reference is the legacy native Vulkan executor's 8 greedy streams (S0-VM, the
+  same prompts: 1,236 positions), re-forced by that executor on glm-b (1,236 of 1,236 reproduced); the second arithmetic is the
+  legacy native ggml_cuda executor teacher-forced on them (S6, 2026-12-14, glm-b). 1 stream identical, first partings 1 near-tie
+  and 6 hard (the widest 0.44783 nat), 5 near-tie and 25 hard partings of 1,236 positions. The same box, weights, legacy and ggml.

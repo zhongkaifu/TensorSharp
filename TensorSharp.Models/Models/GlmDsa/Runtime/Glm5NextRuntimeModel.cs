@@ -280,6 +280,38 @@ namespace TensorSharp.Models
         /// <summary>The leading dense layers' feed-forwards are clamped too (the legacy's swiglu clamps every FFN).</summary>
         protected override float DenseSwigluLimit(int layer) => Glm5NextSpec.ClampOf(Spec.ClampExp, layer);
 
+        /// <summary>
+        /// The CUDA lanes take the family's float matrices (the router, the hyper-connection mixes, the indexer's head weights, the
+        /// F32 fixture's projections) as exact row products: each row reduced in one order whatever rows share its step
+        /// (TensorSharp's batch-invariant kernel on ggml_cuda; the one-row kernels on direct CUDA, its Q8_0 and Q6_K decode rows
+        /// too), where ggml-cuda runs an F32 weight's product of four rows or more on TF32 tiles: a verify window's rows then rounded
+        /// apart from the decode rows at their positions (a TF32 router flips a near-tied expert), the legacy's own verify rows
+        /// being its single-token products. The F32 fixture's speculative script on ggml_cuda: one output 1.27e-2 from the frozen
+        /// legacy before, every output within the lane's rule after (S6, design §7.7).
+        /// </summary>
+        protected override bool ExactFloatRowProducts(string weight) => _backend is BackendType.GgmlCuda or BackendType.Cuda;
+
+        /// <summary>
+        /// ggml_cuda: a pipelined prompt's chunks by its rows (the runtime's default is 256 on GGML): none below
+        /// <see cref="GgmlCudaPipelineFromRows"/> (the prompt runs as one step through the stages), 512 rows up to
+        /// <see cref="GgmlCudaWideChunkFromRows"/>, 1,024 from there. Each chunk reads every routed expert (288 a layer, top 8) once:
+        /// wider chunks read them less often, narrower ones keep the four stages busy on a shorter prompt, and a chunk of a few
+        /// rows past the last full one costs a pass through the stages for them. Four A40s at --layer-split 4 (glm-b, UD-Q3_K_XL,
+        /// prefill tok/s of the bench's bodies, the legacy's 642 / 808 / 826 / 805 / 750 / 687 at ~512 / 1K / 2K / 4K / 8K / 16K):
+        /// 512-row chunks 646-651 / 906-946 / 1,213-1,269 / 1,464-1,487 / 1,527-1,580 / 1,439-1,454; 1,024-row chunks 650 / 805 /
+        /// 1,224 / 1,605 / 1,834 / 1,670; 768: 650 / 822 / 1,286 / 1,543 / 1,802 / 1,584; 384: 638 / 952 / 1,216 / 1,415 / 1,450 /
+        /// 1,319. A 515-row body in 512-row chunks took a second pass for 3 rows: ~512 TTFT 921-951 ms against 879-892 unpipelined
+        /// (the legacy 878). Elsewhere: the runtime's choice.
+        /// </summary>
+        protected override int PipelinedPromptChunkRows(int rows) => _backend != BackendType.GgmlCuda ? 0
+            : rows < GgmlCudaPipelineFromRows ? GgmlCudaPipelineFromRows : rows < GgmlCudaWideChunkFromRows ? 512 : 1024;
+
+        /// <summary>ggml_cuda: the fewest pipelined prompt rows that pipeline (in 512-row chunks): 1.25 chunks.</summary>
+        internal const int GgmlCudaPipelineFromRows = 640;
+
+        /// <summary>ggml_cuda: the pipelined prompt rows from which the chunks are 1,024 rows (between the measured 2K and 4K).</summary>
+        internal const int GgmlCudaWideChunkFromRows = 3072;
+
         // ---------------------------------------------------------------- weights
 
         /// <summary>F32 routed experts (the F32 synthetic fixture) are held as a stack all the same, so every executor's

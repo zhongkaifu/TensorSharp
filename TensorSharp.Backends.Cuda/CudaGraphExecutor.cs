@@ -635,6 +635,12 @@ namespace TensorSharp.Cuda
             }
             // A padded decode window (its unwritten tail masked) runs its pattern over the written keys only.
             bool trimmed = mask.Pattern == MaskPattern.Explicit && mask.Trimmed != MaskPattern.Explicit && mask.Keys > 0;
+            // One shared K = V latent head wider than the flash kernels' heads, where the program asked for exact F32 attention
+            // (GLM-5.3 Flash's MLA): a selection's decode rows and verify windows on the listed F32 kernel.
+            if (TryLatentAttention(q, k, v, mask, trimmed, scale, kWindow, vWindow, out Tensor latent))
+                return latent;
+            if (TryLatentCausalRows(q, k, v, mask, trimmed, scale, kWindow, vWindow, promptChunk, out Tensor latentRows))
+                return latentRows;
             if (q.DimensionCount == 3 && q.Sizes[1] > 1 && q.Sizes[1] <= WidestVerifyWindow
                 && TryWindowRowsAsDecode(q, k, v, mask, trimmed, scale, kWindow, vWindow, out Tensor byRow))
                 return byRow;
@@ -765,9 +771,11 @@ namespace TensorSharp.Cuda
                 : !CudaFusedOps.TryExpandKvHeads(kx, kc, 1, len) || !CudaFusedOps.TryExpandKvHeads(vx, vc, 1, len))
                 return GenericAttention(q, k, v, mask, scale, kWindow, vWindow, promptChunk, "a cache window the tiled path cannot widen");
             using Tensor kt = kx.Transpose(1, 2);
-            using Tensor maskTensor = explicitRows ? Contiguous2(mask.Tensor, nq, len) : null;
+            // An F16 mask (a selection's, as GLM-5.3 Flash's pooled selection gives it) widened on the device: it had sent such
+            // prompt rows to the generic attention, whose batched product over one broadcast KV head runs on the host.
+            using Tensor maskTensor = explicitRows ? SelectionRows(mask.Tensor, nq, len) : null;
             if (explicitRows && maskTensor == null)
-                return GenericAttention(q, k, v, mask, scale, kWindow, vWindow, promptChunk, "a mask that is not an F32 device tensor");
+                return GenericAttention(q, k, v, mask, scale, kWindow, vWindow, promptChunk, "a mask that is not an F16 or F32 device tensor");
             var output = new Tensor(Allocator, DType.Float32, nq, heads, d);
             // Query tiles keep the scores [heads, tile, len] within ScoreBudgetBytes at any context length.
             int tile = (int)Math.Clamp(ScoreBudgetBytes / ((long)heads * len * sizeof(float)), 1, nq);
@@ -789,11 +797,13 @@ namespace TensorSharp.Cuda
                 if (explicitRows)
                 {
                     using Tensor maskRows = maskTensor.Narrow(0, first, rows);
-                    for (int h = 0; h < heads; h++)
-                    {
-                        using Tensor head = perHead.Select(0, h);
-                        Ops.Add(head, head, maskRows);
-                    }
+                    // Every head's scores plus the rows' mask in one broadcast launch (a launch a head otherwise).
+                    if (!TryBinaryBroadcast(GraphOp.Add, perHead, perHead, maskRows, new long[] { len, rows, heads, 1 }, new long[] { len, rows, 1, 1 }))
+                        for (int h = 0; h < heads; h++)
+                        {
+                            using Tensor head = perHead.Select(0, h);
+                            Ops.Add(head, head, maskRows);
+                        }
                 }
                 Ops.Softmax(perHead, perHead);
                 using var attn = new Tensor(Allocator, DType.Float32, kvHeads, (long)group * rows, d);
@@ -4540,6 +4550,20 @@ namespace TensorSharp.Cuda
             _ones = null;
             foreach (Tensor t in _retiredOnes) t.Dispose();
             _retiredOnes.Clear();
+            lock (_noSinks)
+            {
+                foreach (Tensor t in _noSinks.Values) t.Dispose();
+                _noSinks.Clear();
+                _latentCells?.Dispose();
+                _latentZeros?.Dispose();
+                _latentCells = _latentZeros = null;
+                foreach ((Tensor cells, Tensor zeros) in _retiredLatentCells)
+                {
+                    cells.Dispose();
+                    zeros.Dispose();
+                }
+                _retiredLatentCells.Clear();
+            }
             if (_onLaunching != null) cuda.RecordedStepLaunching -= _onLaunching;
             _onLaunching = null;
             if (_onTradeBoundary != null) cuda.RecordedStepLaunched -= _onTradeBoundary;

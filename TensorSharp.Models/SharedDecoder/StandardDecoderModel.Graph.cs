@@ -2077,11 +2077,14 @@ namespace TensorSharp.Models
                                 continue;
                             }
                             nextExtra?.Dispose();
-                            input = CreateFloatTensor((float[])graph.Outputs[outputs.Hidden].Clone(), rows, StreamWidth);
+                            // CreateFloatTensor copies the plan's output into the new tensor: no managed copy first (a prompt's
+                            // rows are hidden x hyper-connection streams wide: 50 MB a stage boundary for GLM-5.3 Flash's ~512-row
+                            // prompt on ggml_vulkan, a large-object allocation and copy each).
+                            input = CreateFloatTensor(graph.Outputs[outputs.Hidden], rows, StreamWidth);
                             CountHostHandOff(input);
                             if (outputs.CarryAt > 0)
                             {
-                                carry = CreateFloatTensor((float[])graph.Outputs[outputs.CarryAt - 1].Clone(), rows, StageCarryWidth);
+                                carry = CreateFloatTensor(graph.Outputs[outputs.CarryAt - 1], rows, StageCarryWidth);
                                 CountHostHandOff(carry);
                             }
                             continue;

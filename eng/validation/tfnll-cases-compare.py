@@ -7,7 +7,14 @@ stream of the candidate would leave A's), the mean |dlogprob| over A's top-10 id
 forced token. With a NOISE run (another arithmetic of the reference's own implementation on the same cases), the candidate's
 distances are also put beside the noise's (the legacy's own spread).
 
+With --second FIXTURE --lane LANE (InferenceWeb.Tests/Fixtures/Glm5Next/LegacyRealWeights/second-arithmetic.json, frozen by
+glm53flash-freeze-second-arithmetic.py from such a report), every candidate also gets decision D33's verdict against the legacy's
+second arithmetic on that lane (the same cases): hard first partings no more a stream than the record's (rounded down), the
+widest first parting no wider than its widest, and hard partings by position not more frequent at p < 0.01 (an exact one-sided
+sign test on the positions where one of the two parts hard and the other does not).
+
 Usage: tfnll-cases-compare.py A/cases.json B/cases.json [C/cases.json ...] [--tie 0.05] [--json out.json]
+       [--second FIXTURE --lane LANE]
 """
 import argparse
 import json
@@ -63,13 +70,37 @@ def compare(ref, cand, tie):
     return out
 
 
+def d33(run, record):
+    """Decision D33's verdict for a candidate run against a lane's second-arithmetic record (same cases)."""
+    streams = len(run["first_partings"])
+    firsts = [f["first"] for f in run["first_partings"] if f["first"] is not None]
+    gaps = [float("inf") if f["gap_by_ref"] is None else f["gap_by_ref"] for f in firsts]
+    tie = record["tie_nats"]
+    hard_first = sum(1 for g in gaps if g > tie)
+    allowed = record["first_hard"] * streams // record["streams"]
+    widest = max(gaps) if gaps else 0.0
+    mine = {(c["name"], h["pos"]) for c in run["cases"] for h in c["hard"]}
+    theirs = {(c["name"], h["pos"]) for c in record["cases"] for h in c["hard"]}
+    b, c = len(mine - theirs), len(theirs - mine)
+    n = b + c
+    # One-sided exact sign test: P(X >= b) for X ~ Binomial(n, 1/2).
+    p = sum(math.comb(n, k) for k in range(b, n + 1)) / 2 ** n if n else 1.0
+    ok = hard_first <= allowed and widest <= record["widest_first_nats"] and not (b > c and p < 0.01)
+    return {"streams": streams, "hard_first": hard_first, "hard_first_allowed": allowed, "widest_first": widest,
+            "widest_allowed": record["widest_first_nats"], "hard_positions": len(mine), "second_hard_positions": len(theirs),
+            "only_candidate": b, "only_second": c, "sign_test_p": p, "pass": ok}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ref")
     ap.add_argument("cands", nargs="+")
     ap.add_argument("--tie", type=float, default=0.05)
     ap.add_argument("--json")
+    ap.add_argument("--second", help="the D33 second-arithmetic fixture")
+    ap.add_argument("--lane", help="its lane (ggml_cuda, cuda, ggml_vulkan)")
     a = ap.parse_args()
+    record = json.load(open(a.second))["lanes"][a.lane] if a.second else None
     ref, _ = load(a.ref)
     report = {"ref": a.ref, "tie_nats": a.tie, "runs": {}}
     for c in a.cands:
@@ -84,6 +115,12 @@ def main():
             print(f"   {f['name']}: " + ("identical" if f["first"] is None else
                   f"first parting at {f['first']['pos']} of {f['tokens']} (ref gap {f['first']['gap_by_ref']}, rank {f['first']['ref_rank_of_ours']}, "
                   f"{'near-tie' if f['first']['near_tie'] else 'HARD'})"))
+        if record is not None:
+            v = r["d33"] = d33(r, record)
+            print(f"   D33 on {a.lane}: hard first partings {v['hard_first']} (at most {v['hard_first_allowed']}), widest "
+                  f"{v['widest_first']:.4f} nat (at most {v['widest_allowed']:.4f}); hard positions {v['hard_positions']} vs the "
+                  f"second arithmetic's {v['second_hard_positions']} (only ours {v['only_candidate']}, only theirs {v['only_second']}, "
+                  f"one-sided sign test p {v['sign_test_p']:.3f}) -> {'PASS' if v['pass'] else 'FAIL'}")
     if a.json:
         json.dump(report, open(a.json, "w"), indent=1)
 

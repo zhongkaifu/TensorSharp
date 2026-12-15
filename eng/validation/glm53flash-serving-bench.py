@@ -80,6 +80,7 @@ PREFILL_SIZES = [512, 2048, 4096, 16384]
 PREFILL_REPEATS = 3
 PREFILL_DECODE = 128
 CONC = 4
+CONC_LEVELS = [4]  # --concurrency: the levels run (C = 4 is the S0-VM baselines' "concurrency")
 CONC_REPEATS = 3
 CONC_PROMPT = 512
 CONC_TOKENS = 256
@@ -366,10 +367,27 @@ def run_plain(server, corpus, rec, results):
         rec.sample(f"prefill-{size}")
     results["prefill"] = prefill
 
+    for c_level in CONC_LEVELS:
+        conc = run_concurrency(server, corpus, c_level)
+        results.setdefault("concurrency_by_c", {})[str(c_level)] = conc
+        if c_level == CONC:
+            results["concurrency"] = conc
+        rec.sample(f"concurrency-{c_level}")
+
+    results["ngram_plain"] = run_ngram(server, corpus)
+    rec.sample("ngram-plain")
+    results["multiturn_plain"] = run_multiturn(server, corpus)
+    rec.sample("multiturn-plain")
+
+
+def run_concurrency(server, corpus, CONC):
+    """CONC requests of ~CONC_PROMPT-token prompts x CONC_TOKENS started together, CONC_REPEATS times (C = 4's bodies are the
+    bench's original ones; other levels take their own slots of the corpus)."""
     conc = []
     for rep in range(CONC_REPEATS):
         q = "\n\nSummarize the text above in a short paragraph."
-        prompts = [corpus.body(server, CONC_PROMPT, f"conc-{rep}-{k}", q) + q for k in range(CONC)]
+        slot = (lambda k: f"conc-{rep}-{k}") if CONC == 4 else (lambda k: f"conc{CONC}-{rep}-{k}")
+        prompts = [corpus.body(server, CONC_PROMPT, slot(k), q) + q for k in range(CONC)]
         out = [None] * CONC
         barrier = threading.Barrier(CONC)
 
@@ -393,13 +411,7 @@ def run_plain(server, corpus, rec, results):
                      "aggregate_tps": toks / (end - start),
                      "aggregate_decode_tps": sum(r["eval_tokens"] - 1 for r in out) / decoding if decoding > 0 else None,
                      "first_token_spread_s": max(r["t_first"] for r in out) - min(r["t_first"] for r in out)})
-    results["concurrency"] = conc
-    rec.sample("concurrency")
-
-    results["ngram_plain"] = run_ngram(server, corpus)
-    rec.sample("ngram-plain")
-    results["multiturn_plain"] = run_multiturn(server, corpus)
-    rec.sample("multiturn-plain")
+    return conc
 
 
 def ngram_messages(server, corpus, k):
@@ -541,9 +553,17 @@ def main():
     ap.add_argument("--quick", action="store_true", help="a smoke run of every phase at a fraction of its size")
     ap.add_argument("--mmproj", default="", help="the vision companion GGUF (the vision session)")
     ap.add_argument("--media", default="", help="a labeled image manifest (the vision session)")
+    ap.add_argument("--prefill-sizes", default="", help="comma list of prefill body sizes (default 512,2048,4096,16384; a 32768 "
+                                                        "body needs --max-context of about 40960)")
+    ap.add_argument("--concurrency", default="", help="comma list of concurrency levels (default 4)")
     args = ap.parse_args()
+    global GREEDY_PROMPTS, GREEDY_TOKENS, PREFILL_SIZES, PREFILL_REPEATS, CONC_REPEATS, CONC_TOKENS, NGRAM_PROMPTS, MULTITURN_QUESTIONS
+    global CONC_LEVELS
+    if args.prefill_sizes:
+        PREFILL_SIZES = [int(x) for x in args.prefill_sizes.split(",") if x]
+    if args.concurrency:
+        CONC_LEVELS = [int(x) for x in args.concurrency.split(",") if x]
     if args.quick:
-        global GREEDY_PROMPTS, GREEDY_TOKENS, PREFILL_SIZES, PREFILL_REPEATS, CONC_REPEATS, CONC_TOKENS, NGRAM_PROMPTS, MULTITURN_QUESTIONS
         GREEDY_PROMPTS, GREEDY_TOKENS, PREFILL_SIZES, PREFILL_REPEATS = GREEDY_PROMPTS[:2], 32, [512], 1
         CONC_REPEATS, CONC_TOKENS, NGRAM_PROMPTS, MULTITURN_QUESTIONS = 1, 32, 1, MULTITURN_QUESTIONS[:2]
     out_dir = os.path.join(args.out, f"{args.label}.{args.placement}.r{args.round}")
