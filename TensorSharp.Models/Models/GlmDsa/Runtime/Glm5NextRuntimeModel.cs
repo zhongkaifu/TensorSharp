@@ -301,15 +301,29 @@ namespace TensorSharp.Models
         /// 512-row chunks 646-651 / 906-946 / 1,213-1,269 / 1,464-1,487 / 1,527-1,580 / 1,439-1,454; 1,024-row chunks 650 / 805 /
         /// 1,224 / 1,605 / 1,834 / 1,670; 768: 650 / 822 / 1,286 / 1,543 / 1,802 / 1,584; 384: 638 / 952 / 1,216 / 1,415 / 1,450 /
         /// 1,319. A 515-row body in 512-row chunks took a second pass for 3 rows: ~512 TTFT 921-951 ms against 879-892 unpipelined
-        /// (the legacy 878). Direct CUDA: its own measured rule below. Elsewhere: the runtime's choice.
+        /// (the legacy 878). Direct CUDA and ggml_vulkan: their own measured rules below. Elsewhere: the runtime's choice.
         /// </summary>
         protected override int PipelinedPromptChunkRows(int rows) => _backend switch
         {
             BackendType.GgmlCuda => rows < GgmlCudaPipelineFromRows ? GgmlCudaPipelineFromRows : rows < GgmlCudaWideChunkFromRows ? 512 : 1024,
             BackendType.Cuda => rows < CudaPipelineFromRows ? CudaPipelineFromRows : rows < CudaMidChunkFromRows ? 256
                 : rows < CudaWideChunkFromRows ? 512 : 1024,
+            BackendType.GgmlVulkan => rows < VulkanPipelineFromRows ? VulkanPipelineFromRows : rows < VulkanWideChunkFromRows ? 512 : 1024,
             _ => 0,
         };
+
+        // ggml_vulkan (S6b, decision D67): the runtime's default, 256-row chunks, read every routed expert once a chunk, and on
+        // ggml-vulkan a 256-row MUL_MAT_ID took about as long as a 511-row one (GGML_VK_PERF_LOGGER, design §7.9). glm-b, UD-Q3_K_XL,
+        // --layer-split 4, prefill tok/s of the bench's bodies at ~512 / 1K / 2K / 4K (TS_PIPELINED_CHUNK arms, one lock hold, ~512
+        // TTFT in brackets): the legacy 255.9 (2,181 ms) / 328.3 / 329.4 / 312.2; 256-row chunks 223.9 (2,439) / 321.6 / 386.0 /
+        // 426.6; 512 232.1 (2,435) / 359.2 / 499.8 / 587.8; 1,024 239.9 (2,295) / 340.3 / 528.2 / 678.3; 2,048 237.4 (2,302) /
+        // 347.6 / 441.5 / 669.7.
+
+        /// <summary>ggml_vulkan: the fewest pipelined prompt rows that pipeline (in 512-row chunks): 1.25 chunks.</summary>
+        internal const int VulkanPipelineFromRows = 640;
+
+        /// <summary>ggml_vulkan: the pipelined prompt rows from which the chunks are 1,024 rows (between the measured 1K and 2K).</summary>
+        internal const int VulkanWideChunkFromRows = 1536;
 
         /// <summary>ggml_cuda: the fewest pipelined prompt rows that pipeline (in 512-row chunks): 1.25 chunks.</summary>
         internal const int GgmlCudaPipelineFromRows = 640;
