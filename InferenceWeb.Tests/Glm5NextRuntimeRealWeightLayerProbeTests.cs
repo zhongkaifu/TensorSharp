@@ -13,7 +13,10 @@
 // forced token's log-probability does. Opt-in: TS_TEST_GLM53_GGUF (the GGUF's first shard) and TS_TEST_GLM53_PROBE_OUT (a directory;
 // without it the test returns before loading); TS_TEST_GLM53_PROBE_CASES (the cases file), TS_TEST_GLM53_PROBE_CASE (default
 // greedy-0), TS_TEST_GLM53_PROBE_AT (positions FROM-TO, default 76-86) and TS_TEST_GLM53_PROBE_BACKEND (ggml_cuda, ggml_vulkan or
-// cuda; default ggml_cuda) choose the run. Every visible device is a whole-layer stage. Nothing here sets the environment.
+// cuda; default ggml_cuda) choose the run; TS_TEST_GLM53_PROBE_ROUTERS (layers, e.g. 21,23) also writes those layers' routing at
+// every probed position (routers.json: each expert's selection score, sigmoid(router logit) + exp_probs_b, and the gap between
+// the 8th and the 9th; the router's product tapped, StandardDecoderModel.ProductTapPrefixesForTests). Every visible device is a
+// whole-layer stage. Nothing here sets the environment.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -71,6 +74,11 @@ public sealed class Glm5NextRuntimeRealWeightLayerProbeTests(ITestOutputHelper o
         to = Math.Min(to, cont.Length - 1);
 
         int layers = model.Config.NumLayers, hidden = model.Config.HiddenSize, vocab = model.Config.VocabSize;
+        int[] routerLayers = (Environment.GetEnvironmentVariable("TS_TEST_GLM53_PROBE_ROUTERS") ?? "")
+            .Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
+        if (routerLayers.Length > 0) model.ProductTapPrefixesForTests = routerLayers.Select(l => $"blk.{l}.ffn_gate_inp.weight").ToArray();
+        var routerBias = routerLayers.ToDictionary(l => l, l => model.WeightValuesForTests($"blk.{l}.exp_probs_b.bias"));
+        var routers = new List<object>();
         var unified = Assert.IsAssignableFrom<IUnifiedBatchModel>(model);
         const string id = "probe";
         unified.EnsureSequenceSlot(id, p.Length + cont.Length + 16);
@@ -93,6 +101,17 @@ public sealed class Glm5NextRuntimeRealWeightLayerProbeTests(ITestOutputHelper o
                 Assert.True(captures != null && captures.Length == layers, $"position {j}: {captures?.Length ?? 0} layers captured, not {layers}");
                 foreach (float[] layer in captures)
                     for (int i = 0; i < hidden; i++) bin.Write(layer[i]);
+                foreach (int l in routerLayers)
+                {
+                    Assert.True(model.ProductCapturesForTests?.TryGetValue($"blk.{l}.ffn_gate_inp.weight", out float[] logit) == true,
+                        $"position {j}: layer {l}'s router was not tapped");
+                    logit = model.ProductCapturesForTests[$"blk.{l}.ffn_gate_inp.weight"];
+                    float[] bias = routerBias[l];
+                    double[] score = logit.Select((x, e) => 1.0 / (1.0 + Math.Exp(-(double)x)) + (bias?[e] ?? 0)).ToArray();
+                    int[] order = Enumerable.Range(0, score.Length).OrderByDescending(e => score[e]).ToArray();
+                    routers.Add(new { pos = j, layer = l, top9 = order.Take(9).ToArray(), score9 = order.Take(9).Select(e => Math.Round(score[e], 7)).ToArray(),
+                        gap89 = score[order[7]] - score[order[8]], logits = logit, bias_known = bias != null });
+                }
             }
             if (j == to) break;
             // The forward that gives position j + 1 captures every layer when that position is probed.
@@ -100,7 +119,9 @@ public sealed class Glm5NextRuntimeRealWeightLayerProbeTests(ITestOutputHelper o
             Assert.True(unified.TryForwardUnified(new[] { id }, new[] { new[] { cont[j] } }, new[] { p.Length + j }, logits));
         }
         model.CaptureLayersForTests = null;
+        model.ProductTapPrefixesForTests = null;
         model.OnSequenceReleased(id);
+        if (routerLayers.Length > 0) File.WriteAllText(Path.Combine(outDir, "routers.json"), JsonSerializer.Serialize(routers));
         File.WriteAllText(Path.Combine(outDir, "probe.json"), JsonSerializer.Serialize(new
         {
             backend = backend.ToString(), stages = Math.Max(1, TestGates.GgmlDeviceCount), @case = caseName, prompt_tokens = p.Length,
