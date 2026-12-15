@@ -3373,6 +3373,7 @@ namespace TensorSharp.Models
             Tensor[] inputs = RankInputs(hidden, span.Stage), carries = carry == null ? null : RankInputs(carry, span.Stage);
             var steps = new GraphStep[ranks];
             var streams = new IGraphStream[ranks];
+            var masks = new RankedStepMasks(_stepMasks);
             try
             {
                 GraphProgram[] templates = null;
@@ -3400,7 +3401,7 @@ namespace TensorSharp.Models
                     steps[r] = new GraphStep(this, rows, slots, first, counts, starts, false, request.RecurrentSnapshots, record: false)
                         { Rank = r, Sink = streams[r] };
                 }
-                ShareChunkMasks(steps);
+                ShareChunkMasks(steps, masks);
                 StepOutputs outputs = default;
                 bool ok = streams[0].Execute(() =>
                 {
@@ -3423,6 +3424,7 @@ namespace TensorSharp.Models
             {
                 foreach (GraphStep step in steps) step?.Dispose();
                 foreach (IGraphStream stream in streams) stream?.Dispose();
+                masks.Release();
                 DisposeRankInputs(inputs, hidden);
                 DisposeRankInputs(carries, carry);
             }
@@ -3744,6 +3746,7 @@ namespace TensorSharp.Models
                     : request.PositionTable != null ? "a position table" : request.RecurrentSnapshots ? "recurrent snapshots" : "advancing is off");
             Tensor[] inputs = RankInputs(hidden, span.Stage), carries = carry == null ? null : RankInputs(carry, span.Stage);
             var steps = new GraphStep[ranks];
+            var masks = new RankedStepMasks(_stepMasks);
             CachedGraph[] plans = null;
             bool owned = false, replayed = false;
             StepOutputs outputs = default;
@@ -3763,7 +3766,7 @@ namespace TensorSharp.Models
                 {
                     for (int r = 0; r < ranks; r++)
                         steps[r] = new GraphStep(this, rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, record: false) { Rank = r };
-                    ShareChunkMasks(steps);
+                    ShareChunkMasks(steps, masks);
                     outputs = EmitRankedStep(steps, inputs, carries, request, span);
                     var key = RankedSignature(steps);
                     if (_rankGraphCache.TryGetValue(key, out plans))
@@ -3783,7 +3786,7 @@ namespace TensorSharp.Models
                 {
                     for (int r = 0; r < ranks; r++)
                         steps[r] = new GraphStep(this, rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, record: true) { Rank = r };
-                    ShareChunkMasks(steps);
+                    ShareChunkMasks(steps, masks);
                     outputs = EmitRankedStep(steps, inputs, carries, request, span);
                     plans = new CachedGraph[ranks];
                     try
@@ -3850,20 +3853,162 @@ namespace TensorSharp.Models
                     foreach (GraphStep step in steps) step?.Dispose();
                 if (owned)
                     foreach (CachedGraph plan in plans) plan?.Dispose();
+                masks.Release();   // (a step that keeps its plans, a replayable one, made no shared mask)
                 DisposeRankInputs(inputs, hidden);
                 DisposeRankInputs(carries, carry);
             }
         }
 
-        /// <summary>The ranks of one ranked step make each prompt chunk's causal mask once (<see cref="GraphStep.SharedChunkMasks"/>):
-        /// each rank's step had filled its own copy of the same [keys, rows] F16 values, on the large-object heap at every
-        /// prompt step (GLM-5.3 Flash --tp 4 serving on glm-b: 16.6 GB of such arrays a session, up to 128 MiB each, the GC heap
-        /// committed to 2 GB against 0.4 at --layer-split 4).</summary>
-        private static void ShareChunkMasks(GraphStep[] steps)
+        /// <summary>The ranks of one ranked step make each prompt chunk's masks once, in reused buffers (<see cref="RankedStepMasks"/>):
+        /// each rank's step had filled its own copy of the same values into a new array at every prompt step (GLM-5.3 Flash
+        /// --tp 4 serving on glm-b: 16.6 GB of F16 masks a session on the large-object heap, up to 128 MiB each, the GC heap
+        /// committed to 2 GB against 0.4 at --layer-split 4, whose 256-row chunks' masks are at most 8 MiB).</summary>
+        private static void ShareChunkMasks(GraphStep[] steps, RankedStepMasks masks)
         {
-            var masks = new Dictionary<(int Window, int Start, int Count, int Sequence), ushort[]>();
             foreach (GraphStep step in steps)
                 if (step != null) step.SharedChunkMasks = masks;
+        }
+
+        /// <summary>What a step-sized row buffer holds (<see cref="StepRowBuffer"/>).</summary>
+        private enum StepRows { Embedded, RankCopy }
+
+        /// <summary>The step-sized row buffers by (purpose, allocator, rows, width), most recently used first.</summary>
+        private readonly Dictionary<(StepRows, IAllocator, long, long), Tensor> _stepRowBuffers = new();
+        private readonly LinkedList<(StepRows Purpose, IAllocator Allocator, long Rows, long Width)> _stepRowOrder = new();
+
+        /// <summary>The shapes a purpose and allocator keep (a prompt's full steps and its last).</summary>
+        private const int StepRowShapes = 2;
+
+        /// <summary>
+        /// A step-sized host tensor of a tensor-parallel prompt step (the embedded rows, a rank's copy of them), kept from step to
+        /// step by (purpose, allocator, rows, width) and handed out as a reference: the caller disposes its reference, the buffer
+        /// stays. Allocated and freed at every step, each had stayed in the GGML host pool's byte budget once freed (GLM-5.3
+        /// Flash --tp 4 on glm-b: 64 MiB a copy at the scheduler's 4,096-row steps; the pool's blocks held for reuse 1.2-1.4 GiB
+        /// resident in a serving session). The caller writes it whole and marks it (<see cref="HostWritten"/>).
+        /// </summary>
+        private Tensor StepRowBuffer(StepRows purpose, IAllocator allocator, long rows, long width)
+        {
+            var key = (purpose, allocator, rows, width);
+            if (_stepRowBuffers.TryGetValue(key, out Tensor buffer))
+            {
+                _stepRowOrder.Remove(key);
+                _stepRowOrder.AddFirst(key);
+                return buffer.CopyRef();
+            }
+            buffer = new Tensor(allocator, DType.Float32, rows, width);
+            _stepRowBuffers[key] = buffer;
+            _stepRowOrder.AddFirst(key);
+            int kept = 0;
+            for (var node = _stepRowOrder.First; node != null;)
+            {
+                var next = node.Next;
+                if (node.Value.Purpose == purpose && ReferenceEquals(node.Value.Allocator, allocator) && ++kept > StepRowShapes)
+                {
+                    _stepRowBuffers.Remove(node.Value, out Tensor old);
+                    old.Dispose();   // (a reference a caller still holds keeps its storage until it is disposed)
+                    _stepRowOrder.Remove(node);
+                }
+                node = next;
+            }
+            return buffer.CopyRef();
+        }
+
+        /// <summary>Tests: the step-sized row buffers kept, and the mask buffers held free between steps.</summary>
+        internal int StepRowBuffersForTests => _stepRowBuffers.Count;
+        internal int StepMaskBuffersHeldForTests => _stepMasks.HeldForTests;
+
+        /// <summary>Gives the step-sized row buffers back (<see cref="StepRowBuffer"/>).</summary>
+        private void ReleaseStepRowBuffers()
+        {
+            foreach (Tensor buffer in _stepRowBuffers.Values) buffer.Dispose();
+            _stepRowBuffers.Clear();
+            _stepRowOrder.Clear();
+        }
+
+        /// <summary>The reused mask buffers of tensor-parallel prompt steps (<see cref="StepMaskBuffers"/>).</summary>
+        private readonly StepMaskBuffers _stepMasks = new();
+
+        /// <summary>
+        /// Host buffers for the large masks of tensor-parallel prompt steps, reused from step to step: pinned arrays (the pinned
+        /// object heap: no copy, no compaction), each rented by a step at least as long as its mask and given back when the step
+        /// has run. The buffers held free stay within <see cref="HeldBytes"/> or the two largest, so their memory is that of a
+        /// step's masks, not of every step's.
+        /// </summary>
+        internal sealed class StepMaskBuffers
+        {
+            private const long HeldBytes = 256L << 20;
+            private readonly List<ushort[]> _free = new();
+
+            public ushort[] Rent(long values)
+            {
+                int best = -1;
+                for (int i = 0; i < _free.Count; i++)
+                    if (_free[i].LongLength >= values && (best < 0 || _free[i].LongLength < _free[best].LongLength)) best = i;
+                if (best < 0) return GC.AllocateUninitializedArray<ushort>(checked((int)values), pinned: true);
+                ushort[] buffer = _free[best];
+                _free.RemoveAt(best);
+                return buffer;
+            }
+
+            public void Return(ushort[] buffer)
+            {
+                _free.Add(buffer);
+                _free.Sort((a, b) => b.LongLength.CompareTo(a.LongLength));
+                long held = 0;
+                for (int i = 0; i < _free.Count; i++)
+                {
+                    held += _free[i].LongLength * sizeof(ushort);
+                    if (i >= 2 && held > HeldBytes)
+                    {
+                        _free.RemoveRange(i, _free.Count - i);
+                        break;
+                    }
+                }
+            }
+
+            /// <summary>Tests: the buffers held free.</summary>
+            internal int HeldForTests => _free.Count;
+        }
+
+        /// <summary>One ranked step's shared prompt-chunk masks: the causal masks by (window, start, count, sequence) and the
+        /// pooled selections' visibility by (sequence, ratio, keys, start, count), each filled once by the first rank that asks,
+        /// in a buffer rented from the model's <see cref="StepMaskBuffers"/> and given back when the step has run
+        /// (<see cref="Release"/>).</summary>
+        internal sealed class RankedStepMasks
+        {
+            private readonly StepMaskBuffers _buffers;
+            private readonly Dictionary<(int Window, int Start, int Count, int Sequence), ushort[]> _causal = new();
+            private readonly Dictionary<(int Sequence, int Ratio, int Keys, int Start, int Count), ushort[]> _visible = new();
+            private readonly List<ushort[]> _rented = new();
+
+            public RankedStepMasks(StepMaskBuffers buffers) => _buffers = buffers;
+
+            public bool TryGetCausal((int, int, int, int) key, out ushort[] mask) => _causal.TryGetValue(key, out mask);
+
+            public ushort[] RentCausal((int, int, int, int) key, long values) => _causal[key] = Rent(values);
+
+            /// <summary>A pooled selection's visibility [pools, count]; <paramref name="filled"/>: another rank filled it.</summary>
+            public ushort[] Visible((int, int, int, int, int) key, long values, out bool filled)
+            {
+                filled = _visible.TryGetValue(key, out ushort[] mask);
+                return filled ? mask : _visible[key] = Rent(values);
+            }
+
+            private ushort[] Rent(long values)
+            {
+                ushort[] buffer = _buffers.Rent(values);
+                _rented.Add(buffer);
+                return buffer;
+            }
+
+            /// <summary>The step has run: its buffers go back for the next.</summary>
+            public void Release()
+            {
+                foreach (ushort[] buffer in _rented) _buffers.Return(buffer);
+                _rented.Clear();
+                _causal.Clear();
+                _visible.Clear();
+            }
         }
 
         /// <summary>The step's rows on every rank's allocator of <paramref name="stage"/>. Rank 0 copies them too unless they are
@@ -3881,7 +4026,9 @@ namespace TensorSharp.Models
                     inputs[r] = hidden;
                     continue;
                 }
-                inputs[r] = new Tensor(alloc, DType.Float32, hidden.Sizes);
+                inputs[r] = hidden.DimensionCount == 2 && hidden.Sizes[0] > SmallChunkRows
+                    ? StepRowBuffer(StepRows.RankCopy, alloc, hidden.Sizes[0], hidden.Sizes[1])
+                    : new Tensor(alloc, DType.Float32, hidden.Sizes);
                 if (hidden.ElementType == DType.Float32 && hidden.IsContiguous())
                 {
                     // Host to host: through a managed array, every tensor-parallel prompt step put its rows x hidden floats on
@@ -5483,10 +5630,10 @@ namespace TensorSharp.Models
             /// <summary>The rank's index into per-rank arrays (0 without a rank).</summary>
             internal int RankIndex => Rank < 0 ? 0 : Rank;
 
-            /// <summary>A prompt chunk's causal masks by (window, start, count, sequence), shared by the ranks of one ranked step
-            /// (<see cref="ShareChunkMasks"/>): every rank's mask has the same values and a chunk's never change (never replayed,
+            /// <summary>A prompt chunk's masks shared by the ranks of one ranked step, in reused buffers
+            /// (<see cref="RankedStepMasks"/>): every rank's mask has the same values and a chunk's never change (never replayed,
             /// advanced or recorded). Null: the step makes its own.</summary>
-            internal Dictionary<(int Window, int Start, int Count, int Sequence), ushort[]> SharedChunkMasks { get; set; }
+            internal RankedStepMasks SharedChunkMasks { get; set; }
 
             /// <summary>The attention returns what its output projection reads (the rank's share, before the projection): the
             /// block's walk gathers the shares over the ranks and projects the rank's output rows (the gathered layout).</summary>
@@ -5957,14 +6104,15 @@ namespace TensorSharp.Models
                 }
                 int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { window, count }, IntPtr.Zero, 0);
                 bool shared = SharedChunkMasks != null && count > SmallChunkRows;
-                if (!shared || !SharedChunkMasks.TryGetValue(key, out ushort[] mask))
+                if (!shared || !SharedChunkMasks.TryGetCausal(key, out ushort[] mask))
                 {
-                    mask = GC.AllocateUninitializedArray<ushort>(checked((int)pattern.Values));   // the fill writes every cell
+                    // (A shared mask's buffer is the ranked step's, reused across steps, and may be longer than the mask.)
+                    mask = shared ? SharedChunkMasks.RentCausal(key, pattern.Values)
+                        : GC.AllocateUninitializedArray<ushort>(checked((int)pattern.Values));   // the fill writes every cell
                     pattern.FillF16(mask);
                     OpenMediaCells(mask, window, start, count, sequence, p => p, fullAttention: true);
-                    if (shared) SharedChunkMasks[key] = mask;
                 }
-                AddInput(node, Pin(mask), mask.LongLength * sizeof(ushort), kind: InputKind.DecodeMask, values: mask,
+                AddInput(node, Pin(mask), pattern.Values * sizeof(ushort), kind: InputKind.DecodeMask, values: mask,
                     window: window, start: start, count: count, sequence: sequence);
                 return CacheMask(_chunkMasks, key, KeepMaskValues(node, mask));
             }
@@ -6135,11 +6283,19 @@ namespace TensorSharp.Models
                 var key = (start, count, floor);
                 if (_causalMasks.TryGetValue(key, out int cached)) return cached;
                 int kv = start + count;
-                var mask = GC.AllocateUninitializedArray<ushort>(checked(kv * count));
-                new CausalMaskInput(kv, start, count, floor).FillF16(mask);
-                OpenMediaCells(mask, kv, start, count, sequence < 0 ? 0 : sequence, p => p, fullAttention: true);
+                long values = (long)kv * count;
+                // A ranked prompt step's ranks share the mask, in a buffer rented from the model (RankedStepMasks): the same
+                // pattern as ChunkMask's of a window of kv keys.
+                bool shared = SharedChunkMasks != null && count > SmallChunkRows;
+                var sharedKey = (kv, start, count, sequence);
+                if (!shared || !SharedChunkMasks.TryGetCausal(sharedKey, out ushort[] mask))
+                {
+                    mask = shared ? SharedChunkMasks.RentCausal(sharedKey, values) : GC.AllocateUninitializedArray<ushort>(checked(kv * count));
+                    new CausalMaskInput(kv, start, count, floor).FillF16(mask);
+                    OpenMediaCells(mask, kv, start, count, sequence < 0 ? 0 : sequence, p => p, fullAttention: true);
+                }
                 int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { kv, count }, IntPtr.Zero, 0);
-                AddInput(node, Pin(mask), mask.LongLength * sizeof(ushort));
+                AddInput(node, Pin(mask), values * sizeof(ushort));
                 return CacheMask(_causalMasks, key, KeepMaskValues(node, mask));
             }
 

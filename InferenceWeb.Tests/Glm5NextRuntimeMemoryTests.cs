@@ -188,6 +188,62 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>
+    /// A tensor-parallel prompt step's step-sized host buffers are reused from step to step (D57): the embedded rows and each
+    /// rank's copy (kept by shape), the causal masks and the pooled selections' visibility (shared by the ranks, in buffers
+    /// rented from the model and given back when the step has run, possibly longer than the next step's masks). A prompt after
+    /// a longer one and after one of the same length answers as on a fresh model, bit for bit. ggml_cpu's ranks are loopback
+    /// ranks (its masks are host values, as ggml_cuda's are by default); ggml_cuda's are the devices.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void ReusedPromptStepBuffersAnswerAsFreshOnesOnGgmlCpu() => ReusedPromptStepBuffers(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ReusedPromptStepBuffersAnswerAsFreshOnesOnGgmlCuda() => ReusedPromptStepBuffers(BackendType.GgmlCuda);
+
+    private void ReusedPromptStepBuffers(BackendType backend)
+    {
+        string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(Glm5NextRuntimeGoldensTests.CacheDtype(backend));
+        int[] longer = Glm5NextGoldens.Tokens(56, 0x9E3779B9u), first = Glm5NextGoldens.Tokens(40, 0x85EBCA6Bu),
+            second = Glm5NextGoldens.Tokens(40, 0xC2B2AE35u);
+        Glm5NextRuntimeModel Create(out IDisposable group)
+        {
+            var loopback = backend == BackendType.GgmlCpu ? new GgmlTensorParallelGroup(GgmlContext.CreateLoopback(GgmlBackendType.Cpu, 2)) : null;
+            group = loopback;
+            return (Glm5NextRuntimeModel)GlmDsaArchitecture.CreateRuntimeModel(path, backend, 2, loopback);
+        }
+        float[] Fresh(int[] prompt)
+        {
+            Glm5NextRuntimeModel model = Create(out IDisposable group);
+            try { return (float[])model.Forward(prompt).Clone(); }
+            finally { model.Dispose(); group?.Dispose(); }
+        }
+        float[] afterLonger, afterSame;
+        int rowBuffers, maskBuffers;
+        Glm5NextRuntimeModel reused = Create(out IDisposable reusedGroup);
+        try
+        {
+            reused.Forward(longer);
+            reused.ResetKVCache();
+            afterLonger = (float[])reused.Forward(first).Clone();
+            reused.ResetKVCache();
+            afterSame = (float[])reused.Forward(second).Clone();
+            rowBuffers = reused.StepRowBuffersForTests;
+            maskBuffers = reused.StepMaskBuffersHeldForTests;
+        }
+        finally
+        {
+            reused.Dispose();
+            reusedGroup?.Dispose();
+        }
+        Assert.True(rowBuffers > 0, "no prompt step kept a row buffer");
+        Assert.True(maskBuffers > 0, "no prompt step's mask buffer was given back for the next");
+        Assert.True(MuseGlimmerGoldens.Sha(Fresh(first)) == MuseGlimmerGoldens.Sha(afterLonger), "a prompt after a longer one answers otherwise");
+        Assert.True(MuseGlimmerGoldens.Sha(Fresh(second)) == MuseGlimmerGoldens.Sha(afterSame), "a prompt after one of its length answers otherwise");
+        output.WriteLine($"{backend} tp 2: {rowBuffers} row buffers kept, {maskBuffers} mask buffers held; both prompts bit for bit a fresh model's");
+    }
+
+    /// <summary>
     /// A reset of the KDA states (a slot taken again: the device copies authoritative, the host bytes never read) gives their host
     /// pages back on ggml_cuda (Linux) instead of writing zeros into them (DeviceGdnState's lazyHostReset): after a prompt and a
     /// reset no page of the states' host allocations holds memory of the process (pagemap: present and exclusively mapped; a page

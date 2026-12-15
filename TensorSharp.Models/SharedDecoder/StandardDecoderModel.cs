@@ -898,7 +898,13 @@ namespace TensorSharp.Models
         private Tensor EmbedStep(int[] tokens)
         {
             BeginEmbeddingStep(tokens);
-            return Embedding(tokens);
+            // A tensor-parallel prompt step's rows go into a step-sized buffer kept from step to step (StepRowBuffer).
+            if (!_rankGraphs || !IsGgmlBackend || tokens.Length <= SmallChunkRows) return Embedding(tokens);
+            Tensor into = StepRowBuffer(StepRows.Embedded, _allocator, tokens.Length, Config.HiddenSize);
+            Tensor rows = Embedding(tokens, into);
+            if (ReferenceEquals(rows, into)) HostWritten(rows);
+            else into.Dispose();
+            return rows;
         }
 
         private void BeginEmbeddingStep(int[] tokens)
@@ -2185,6 +2191,7 @@ namespace TensorSharp.Models
         private void ReleaseDecoderResources()
         {
             UnregisterDeviceRoomReclaimer();
+            ReleaseStepRowBuffers();
             StopHostWarm();
             foreach (RankExpertStack stack in _rankStacks.Values) stack.Dispose();
             _rankStacks.Clear();
