@@ -1247,7 +1247,8 @@ namespace tsg
         kSeamFaultInputsUnplaced = 2,   // the seam's inputs read as not placed (moe_out placed)
         kSeamFaultStagingAlloc = 3,     // the prompt conveyor's device staging allocation fails
         kSeamFaultStreamAlloc = 4,      // a MoE-stream graph allocation fails (alloc_graph_moe_stream_gallocr)
-        kSeamFaultKinds = 5,
+        kSeamFaultSwapSourceEvicted = 5,   // a tier swap's source pages read as not in memory (tier_adapt skips the swap)
+        kSeamFaultKinds = 6,
     };
     bool host_moe_seam_fault(int kind);
     // The cold routes of a tiered prompt span (ids / weights / pad [cold_used, seq] from host_moe_split_hot_routes, x
@@ -1772,11 +1773,13 @@ namespace tsg
     // (host-MoE seams, TensorSharp's own graph ops on the host) queue their transfers through pinned memory on the backend's
     // own command buffer instead of waiting on a fence each. TS_VULKAN_QUEUED_TRANSFERS=0 keeps the synchronous transfers.
     bool vulkan_queued_transfers(ggml_backend_t backend);
-    // A seam's write of `bytes` of `data` into `t` at offset 0 (the tier plan: slots, weights, scales). While a pass on a
-    // discrete ggml_vulkan device queues its seams' transfers (host_moe_execute_segments, vulkan_queued_transfers) it goes
-    // through pinned memory into the backend's command buffer, in front of the nodes that read it; else
-    // ggml_backend_tensor_set.
-    void host_moe_seam_set(ggml_tensor* t, const void* data, std::size_t bytes);
+    // A seam's write of `bytes` of `data` into `t` at `offset` (the tier plan: slots, weights, scales; an adaptive swap's
+    // expert). While a pass on a discrete ggml_vulkan device queues its seams' transfers (host_moe_execute_segments,
+    // vulkan_queued_transfers) it goes through pinned memory into the backend's command buffer, in front of the nodes that read
+    // it; else ggml_backend_tensor_set.
+    void host_moe_seam_set(ggml_tensor* t, const void* data, std::size_t bytes, std::size_t offset = 0);
+    // The most bytes one seam's adaptation round can copy into `tier` (its swaps' experts); 0 where it never swaps.
+    std::size_t moe_hot_tier_swap_bytes(const MoeHotTier& tier);
     // Passes that queued their seams' transfers so (process total; TSGgml_HostMoeSeamIoPasses).
     long long host_moe_seam_io_passes();
 

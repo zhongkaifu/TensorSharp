@@ -4000,7 +4000,8 @@ namespace tsg
                 const std::size_t act = seam_io_round(static_cast<std::size_t>(hm.hidden) * hm.seq_len * sizeof(float));
                 const std::size_t routes = seam_io_round(static_cast<std::size_t>(hm.n_used) * hm.seq_len * sizeof(float));
                 need = std::max(need, 2 * act + 4 * routes + seam_io_bytes(hm.hot_slot) + seam_io_bytes(hm.hot_weight)
-                    + seam_io_bytes(hm.hot_scales) + seam_io_bytes(hm.hot_slot_b) + seam_io_bytes(hm.hot_weight_b));
+                    + seam_io_bytes(hm.hot_scales) + seam_io_bytes(hm.hot_slot_b) + seam_io_bytes(hm.hot_weight_b)
+                    + (hm.hot_tier != nullptr ? seam_io_round(moe_hot_tier_swap_bytes(*hm.hot_tier)) + 8 * kSeamIoAlign : 0));
             }
             if (need == 0) return false;
             ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
@@ -4096,17 +4097,17 @@ namespace tsg
 
     long long host_moe_seam_io_passes() { return g_seam_io_passes.load(std::memory_order_relaxed); }
 
-    void host_moe_seam_set(ggml_tensor* t, const void* data, std::size_t bytes)
+    void host_moe_seam_set(ggml_tensor* t, const void* data, std::size_t bytes, std::size_t offset)
     {
         HostMoeSeamIo* io = t_seam_io;
         void* p = io != nullptr && io->takes(t) ? io->take(bytes) : nullptr;
         if (p == nullptr)
         {
-            ggml_backend_tensor_set(t, data, 0, bytes);
+            ggml_backend_tensor_set(t, data, offset, bytes);
             return;
         }
         std::memcpy(p, data, bytes);
-        ggml_backend_tensor_set_async(io->backend, t, p, 0, bytes);
+        ggml_backend_tensor_set_async(io->backend, t, p, offset, bytes);
     }
 
     bool host_moe_compute_segment(const HostMoeSegment& hm, std::vector<float>& out, const char* kernel_name,

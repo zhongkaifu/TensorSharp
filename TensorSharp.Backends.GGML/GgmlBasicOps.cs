@@ -2171,10 +2171,11 @@ namespace TensorSharp.GGML
 
         /// <summary>Process totals of MoE expert offload (TSGgml_MoeOffloadCounters): tier hits, window reads, host
         /// overflow routes, background reads, adaptive swaps, host kernel ns, host kernel calls, host-computed slots,
-        /// explicit expert I/O bytes. Monotonic; touches no backend.</summary>
+        /// explicit expert I/O bytes, adaptive swaps left out because their source was not in memory. Monotonic; touches
+        /// no backend.</summary>
         public static unsafe long[] MoeOffloadCounters()
         {
-            var values = new long[9];
+            var values = new long[10];
             fixed (long* p = values)
                 GgmlNative.TSGgml_MoeOffloadCounters(p, values.Length);
             return values;
@@ -2247,6 +2248,8 @@ namespace TensorSharp.GGML
             StagingAllocation = 3,
             /// <summary>A MoE-stream graph is not allocated: the stream takes its fallback.</summary>
             StreamAllocation = 4,
+            /// <summary>An adaptive tier swap's source pages read as not in memory: the swap is left out.</summary>
+            SwapSourceEvicted = 5,
         }
 
         /// <summary>Test seam: the next <paramref name="count"/> checks of <paramref name="fault"/> fail as their allocation or
