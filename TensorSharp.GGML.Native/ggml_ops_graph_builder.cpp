@@ -43,6 +43,7 @@
 #include "ggml_ops_attention_precision.h"
 #include "ggml_ops_matmul_precision.h"
 #if defined(TSG_GGML_USE_CUDA)
+#include "tsg_cuda_graph_keys.h"
 #include "tsg_inkling_fused.h"
 #include "tsg_gdn_batch.h"
 #include "tsg_shared_expert_overlap.h"
@@ -5611,6 +5612,31 @@ namespace
 TSG_EXPORT void TSGgml_SetRowInvariantDecode(int enabled) { g_row_invariant_decode.store(enabled != 0 ? 1 : 0); }
 
 TSG_EXPORT int TSGgml_GetRowInvariantDecode() { return g_row_invariant_decode.load(); }
+
+// Diagnostics, read-only: ggml-cuda's graph table summed over the context's devices (tsg_cuda_graph_census): out[0] records
+// (ggml-cuda keeps one a run of nodes it is handed, keyed by the run's first node: a tensor-parallel rank's graph is a run a
+// segment between its exchanges),
+// out[1] their node property bytes, out[2] CUDA graph instances, out[3] enabled records. Call it while nothing runs.
+TSG_EXPORT int TSGgml_CudaGraphCensus(std::int64_t* out, int n)
+{
+    if (out == nullptr || n < 4) return 0;
+    for (int i = 0; i < 4; i++) out[i] = 0;
+#if defined(TSG_GGML_USE_CUDA)
+    if (g_backend_type != BACKEND_TYPE_CUDA) return 0;
+    const int devices = tsg::g_device_count.load(std::memory_order_acquire);
+    for (int r = 0; r < devices; r++)
+    {
+        ggml_backend_t backend = g_device_states[r].backend;
+        if (backend == nullptr) continue;
+        long long one[4] = {};
+        if (!tsg_cuda_graph_census(backend, one)) return 0;
+        for (int i = 0; i < 4; i++) out[i] += one[i];
+    }
+    return 1;
+#else
+    return 0;
+#endif
+}
 
 TSG_EXPORT void* TSGgml_GraphCreate(int max_nodes, int replay_flags, int reorder)
 {

@@ -93,7 +93,7 @@ internal static class Attribution
         lock (s_peakLock) peak = s_peak;
         var byChurn = new List<GgmlHostPoolSite>(now);
         byChurn.Sort((a, b) => b.AllocatedBytes.CompareTo(a.AllocatedBytes));
-        return SiteLines("[poolsites]", now, 20) + "\n" + SiteLines("[poolchurn]", byChurn, 12) + "\n" + $"[mallinfo] {Malloc()}; {Arenas()}\n" + Graphs() + "\n" + peak + "\n" +
+        return SiteLines("[poolsites]", now, 20) + "\n" + SiteLines("[poolchurn]", byChurn, 12) + "\n" + $"[mallinfo] {Malloc()}; {Arenas()}\n" + Graphs() + "\n" + CudaGraphs() + "\n" + peak + "\n" +
                (s_ticks?.Report() ?? "[gcalloc] (not listening)");
     }
 
@@ -171,6 +171,12 @@ internal static class Attribution
         return $"[graphs] {graphs} alive ({replayable} replayable), {slots} node slots, contexts ~{Mib(slots * 2 * 368)} MiB; " +
                string.Join("; ", parts);
     }
+
+    /// <summary>ggml-cuda's graph table (records by a run's first node), read while the server is idle (the SIGUSR1 report).</summary>
+    private static string CudaGraphs()
+        => GgmlBasicOps.CudaGraphCensus() is { } c
+            ? $"[cudagraphs] {c.Records} records ({c.Enabled} enabled), node properties {Mib(c.Bytes)} MiB, {c.Instances} CUDA graph instances"
+            : "[cudagraphs] n/a";
 
     [DllImport("libc", EntryPoint = "open_memstream")]
     private static extern IntPtr open_memstream(out IntPtr buffer, out nuint size);

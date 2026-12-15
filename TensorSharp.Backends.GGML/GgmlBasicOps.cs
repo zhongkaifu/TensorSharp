@@ -1401,6 +1401,22 @@ namespace TensorSharp.GGML
         /// ones (a CUDA graph instance each on ggml_cuda once it replays).</summary>
         public static (long Graphs, long NodeSlots, long Replayable)[] LiveGraphCensus() => GgmlGraph.LiveCensus();
 
+        /// <summary>Diagnostics, read-only: ggml-cuda's graph table summed over the devices (its records, keyed by a run's first
+        /// node: the bytes of their node properties, CUDA graph instances, records enabled), or null where there is none (no
+        /// ggml_cuda, a library without the export). Call it while nothing runs: the table is ggml-cuda's.</summary>
+        public static unsafe (long Records, long Bytes, long Instances, long Enabled)? CudaGraphCensus()
+        {
+            long* values = stackalloc long[4];
+            try
+            {
+                return GgmlNative.TSGgml_CudaGraphCensus(values, 4) == 0 ? null : (values[0], values[1], values[2], values[3]);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return null;
+            }
+        }
+
         /// <summary>The bytes of <paramref name="key"/>'s device copy on device slot <paramref name="rank"/> (validation: one rank's
         /// copy in a multi-device process), or null when that rank holds none of <paramref name="length"/> bytes.</summary>
         public static unsafe byte[] ReadRankDeviceCopy(int rank, IntPtr key, long length)

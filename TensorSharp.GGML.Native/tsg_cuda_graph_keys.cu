@@ -120,3 +120,29 @@ void TsgCudaGraphCaptureScope::restore()
     suspended.clear();
 #endif
 }
+
+int tsg_cuda_graph_census(ggml_backend_t cuda_backend, long long * out)
+{
+#ifdef USE_CUDA_GRAPH
+    auto * context = static_cast<ggml_backend_cuda_context *>(cuda_backend->context);
+    long long records = 0, bytes = 0, instances = 0, enabled = 0;
+    for (const auto & [key, graph] : context->cuda_graphs)
+    {
+        (void)key;
+        records++;
+        if (!graph) continue;
+        bytes += (long long)(graph->node_props.capacity() * sizeof(ggml_cuda_graph::node_properties)
+                             + graph->nodes.capacity() * sizeof(cudaGraphNode_t));
+        instances += (long long)graph->instances.size();
+        enabled += graph->is_enabled() ? 1 : 0;
+    }
+    out[0] = records;
+    out[1] = bytes;
+    out[2] = instances;
+    out[3] = enabled;
+    return 1;
+#else
+    (void)cuda_backend; (void)out;
+    return 0;
+#endif
+}
