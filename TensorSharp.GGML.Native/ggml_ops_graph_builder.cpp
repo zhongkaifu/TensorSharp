@@ -1508,7 +1508,7 @@ namespace
         }
         // Not queued: the stretch before it was submitted without a wait (the offload is queued), so wait for it first.
         auto synchronous = [&] { tsg::sync_backend(backend); return owned_node_host_run(node, nullptr); };
-        if (!queued) return synchronous();
+        if (!queued || tsg::host_moe_seam_fault(tsg::kSeamFaultPinnedUnavailable)) return synchronous();
         try
         {
             std::lock_guard<std::mutex> lock(g_owned_node_io.mutex);

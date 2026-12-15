@@ -752,12 +752,30 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         }
         float[][] fixedRows = Run(backend, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, Register, null);
         long[] before = GgmlBasicOps.MoeOffloadCounters(), resident, evictedCounts;
-        float[][] evicted;
+        float[][] adaptive, evicted, waited = null;
+        long waitedSwaps = 0;
         using (var env = new NativeEnvScope())
         {
             env.Set("TS_MOE_TIER_ADAPT", "1");
-            Run(backend, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, Register, null);
+            adaptive = Run(backend, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, Register, null);
             resident = GgmlBasicOps.MoeOffloadCounters();
+            if (backend == BackendType.GgmlVulkan)
+            {
+                // A discrete Vulkan device queues the swaps' copies through pinned memory (host_moe_seam_set); without it
+                // they are synchronous writes. The same swaps, the same bytes.
+                GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.PinnedUnavailable, int.MaxValue);
+                try
+                {
+                    waited = Run(backend, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, Register, null);
+                }
+                finally
+                {
+                    GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.PinnedUnavailable, 0);
+                }
+                long[] afterWaited = GgmlBasicOps.MoeOffloadCounters();
+                waitedSwaps = afterWaited[4] - resident[4];
+                resident = afterWaited;
+            }
             GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.SwapSourceEvicted, int.MaxValue);
             try
             {
@@ -773,6 +791,13 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         long leftOut = evictedCounts[9] - resident[9];
         _output.WriteLine($"{backend}: sources in memory {swaps} swaps; sources evicted {swapsEvicted} swaps, {leftOut} left out");
         Assert.True(swaps > 0, "the steps made no swap with their sources in memory: the test no longer reaches the case");
+        if (waited != null)
+        {
+            _output.WriteLine($"{backend}: synchronous swap copies {waitedSwaps} swaps");
+            Assert.Equal(swaps - waitedSwaps, waitedSwaps);
+            for (int i = 0; i < adaptive.Length; i++)
+                Assert.True(adaptive[i].AsSpan().SequenceEqual(waited[i]), $"row {i}: queued and synchronous swap copies differ");
+        }
         Assert.Equal(0, swapsEvicted);
         Assert.True(leftOut > 0, "no swap was counted as left out");
         for (int i = 0; i < fixedRows.Length; i++)

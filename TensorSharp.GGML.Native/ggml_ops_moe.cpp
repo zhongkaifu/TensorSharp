@@ -3906,13 +3906,11 @@ namespace tsg
     // front of the tier part's nodes and moe_out's upload in front of the next segment's (ggml_backend_vk_graph_compute opens
     // every graph with a full barrier, behind which its nodes read what the copies wrote). The bytes are the same, so the
     // results are. Decode and verify widths only (the prompt spans' transfers are a sliver of their work); one device
-    // (pinned memory belongs to device 0); TS_VULKAN_QUEUED_TRANSFERS=0 keeps the synchronous transfers (vulkan_queued_transfers).
+    // (pinned memory belongs to device 0; vulkan_queued_transfers). Without pinned memory the transfers wait, as before.
     bool vulkan_queued_transfers(ggml_backend_t backend)
     {
         if (g_backend_type != BACKEND_TYPE_VULKAN || backend == nullptr || tsg::g_device_count.load(std::memory_order_acquire) > 1)
             return false;
-        const char* e = std::getenv("TS_VULKAN_QUEUED_TRANSFERS");
-        if (e != nullptr && e[0] == '0') return false;
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         return dev != nullptr && get_device_static_props(dev).type == GGML_BACKEND_DEVICE_TYPE_GPU;
     }
@@ -3989,7 +3987,7 @@ namespace tsg
         bool seam_io_begin(HostMoeSeamIo& io, std::unique_lock<std::mutex>& hold, const std::vector<HostMoeSegment>& segments,
                            ggml_backend_t backend)
         {
-            if (segments.empty() || !vulkan_queued_transfers(backend))
+            if (segments.empty() || !vulkan_queued_transfers(backend) || host_moe_seam_fault(kSeamFaultPinnedUnavailable))
                 return false;
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
             std::size_t need = 0;

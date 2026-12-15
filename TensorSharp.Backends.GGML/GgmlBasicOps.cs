@@ -2250,6 +2250,9 @@ namespace TensorSharp.GGML
             StreamAllocation = 4,
             /// <summary>An adaptive tier swap's source pages read as not in memory: the swap is left out.</summary>
             SwapSourceEvicted = 5,
+            /// <summary>A discrete ggml_vulkan device's pinned transfer memory is unavailable: host-MoE seams and owned nodes
+            /// transfer synchronously.</summary>
+            PinnedUnavailable = 6,
         }
 
         /// <summary>Test seam: the next <paramref name="count"/> checks of <paramref name="fault"/> fail as their allocation or

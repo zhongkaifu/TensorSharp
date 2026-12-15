@@ -1325,8 +1325,8 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// weights and moe_out's upload written in front of the nodes that read them, the tier part submitted without a wait beside
     /// the host's routes - where each transfer had waited on a fence of its own. The same bytes move, so V4.1's prompt and
     /// decode rows with fixed slots for half the experts (the host computing the other routes, V4.1's own graph ops on the host
-    /// between the slices) are bit for bit those of the synchronous transfers (TS_VULKAN_QUEUED_TRANSFERS=0), and every step queued
-    /// them.
+    /// between the slices) are bit for bit those of the synchronous transfers they fall back to without pinned memory (the
+    /// PinnedUnavailable fault), and every step queued them.
     /// </summary>
     [GgmlFact(BackendType.GgmlVulkan)]
     public void TieredSeamsQueueTheirTransfersBitForBitOnGgmlVulkan()
@@ -1337,25 +1337,34 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         bool integrated = false;
         List<float[]> Rows(bool queued, out long passes)
         {
-            using var env = new NativeEnvScope();
-            env.Set("TS_VULKAN_QUEUED_TRANSFERS", queued ? null : "0");
-            using IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
-            using StandardDecoderModel model = Create("v41", null, backend, _dir);
-            Assert.True(model.RegisterExpertTiersForTests(Dsv41PrefillSplitFixture.Experts / 2, 0) > 0, "no layer took a tier");
-            integrated = GgmlBasicOps.IsActiveDeviceIntegrated();
-            long before = GgmlBasicOps.HostMoeSeamIoPasses();
-            var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
-            foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
-            passes = before < 0 ? -1 : GgmlBasicOps.HostMoeSeamIoPasses() - before;
-            return rows;
+            if (!queued) GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.PinnedUnavailable, int.MaxValue);
+            try
+            {
+                using IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+                using StandardDecoderModel model = Create("v41", null, backend, _dir);
+                Assert.True(model.RegisterExpertTiersForTests(Dsv41PrefillSplitFixture.Experts / 2, 0) > 0, "no layer took a tier");
+                integrated = GgmlBasicOps.IsActiveDeviceIntegrated();
+                long before = GgmlBasicOps.HostMoeSeamIoPasses();
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+                passes = before < 0 ? -1 : GgmlBasicOps.HostMoeSeamIoPasses() - before;
+                return rows;
+            }
+            finally
+            {
+                if (!queued) GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.PinnedUnavailable, 0);
+            }
         }
         List<float[]> queuedRows = Rows(true, out long queuedPasses);
-        List<float[]> waitedRows = Rows(false, out _);
+        List<float[]> waitedRows = Rows(false, out long waitedPasses);
         output.WriteLine($"v41 on {backend} (integrated {integrated}): {queuedPasses} passes queued their seams' transfers over "
-            + $"{1 + next.Length} steps");
+            + $"{1 + next.Length} steps; without pinned memory {waitedPasses}");
         // An integrated device's memory is the host's: its transfers are plain copies, so nothing is queued there.
         if (queuedPasses >= 0 && !integrated)
+        {
             Assert.True(queuedPasses >= 1 + next.Length, $"only {queuedPasses} passes queued their transfers over {1 + next.Length} steps");
+            Assert.Equal(0, waitedPasses);
+        }
         for (int i = 0; i < queuedRows.Count; i++)
             Assert.True(queuedRows[i].AsSpan().SequenceEqual(waitedRows[i]),
                 $"row {i} differs between queued and synchronous seam transfers (relL2 {RelL2(queuedRows[i], waitedRows[i]):E3})");

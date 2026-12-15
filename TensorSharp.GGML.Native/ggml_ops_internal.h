@@ -1248,7 +1248,8 @@ namespace tsg
         kSeamFaultStagingAlloc = 3,     // the prompt conveyor's device staging allocation fails
         kSeamFaultStreamAlloc = 4,      // a MoE-stream graph allocation fails (alloc_graph_moe_stream_gallocr)
         kSeamFaultSwapSourceEvicted = 5,   // a tier swap's source pages read as not in memory (tier_adapt skips the swap)
-        kSeamFaultKinds = 6,
+        kSeamFaultPinnedUnavailable = 6,   // discrete Vulkan's pinned transfer memory is unavailable (the transfers wait)
+        kSeamFaultKinds = 7,
     };
     bool host_moe_seam_fault(int kind);
     // The cold routes of a tiered prompt span (ids / weights / pad [cold_used, seq] from host_moe_split_hot_routes, x
@@ -1771,7 +1772,8 @@ namespace tsg
     void host_moe_zero_segment(const HostMoeSegment& hm);
     // A discrete ggml_vulkan device alone (pinned memory belongs to device 0): the host's round trips between graph slices
     // (host-MoE seams, TensorSharp's own graph ops on the host) queue their transfers through pinned memory on the backend's
-    // own command buffer instead of waiting on a fence each. TS_VULKAN_QUEUED_TRANSFERS=0 keeps the synchronous transfers.
+    // own command buffer instead of waiting on a fence each. Where pinned memory is unavailable (kSeamFaultPinnedUnavailable
+    // in tests) they wait, as everywhere else.
     bool vulkan_queued_transfers(ggml_backend_t backend);
     // A seam's write of `bytes` of `data` into `t` at `offset` (the tier plan: slots, weights, scales; an adaptive swap's
     // expert). While a pass on a discrete ggml_vulkan device queues its seams' transfers (host_moe_execute_segments,
