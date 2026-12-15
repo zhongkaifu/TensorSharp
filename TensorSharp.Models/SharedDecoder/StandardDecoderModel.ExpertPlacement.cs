@@ -439,6 +439,36 @@ namespace TensorSharp.Models
                 + $"{Gb(DeviceScratchBytes)}{(why != null ? "; " + why : "")}; --n-cpu-moe N overrides");
         }
 
+        /// <summary>
+        /// Whole host layers (no tiers) whose routed experts the host's page cache cannot hold - the automatic plan's whole
+        /// layers for the host's memory, or an explicit <c>--n-cpu-moe</c> - on a discrete ggml_vulkan device: their prompt-width
+        /// spans stream each routed expert to the device once through the prompt conveyor, read with many preads in flight
+        /// (GgmlBasicOps.MoeWholeLayerPromptStacks). DeepSeek V4.1 GSQ-RCO IQ2_XXS on an A40 in a 55 GB cgroup, 31 whole host
+        /// layers (100.2 GB of experts), ABBA x3: an 8K prompt 220 -> 104 s, a 1,948-token one 59.3 -> 27.4 s. Where the cache
+        /// holds them the stream path's uploads from cached pages are faster (Qwen3.8 Flash Next --n-cpu-moe 18, 16 GiB: an 8K
+        /// prompt 13.4 s against 20.2 with the conveyor), so those layers keep it.
+        /// </summary>
+        private void MarkWholeLayerPromptConveyor()
+        {
+            if (!DiscreteGgmlVulkan || _placedTierExperts != null || _mesh.Stages > 1
+                || _mesh.TensorParallel > 1)
+                return;
+            var gates = new List<IntPtr>();
+            long bytes = 0;
+            for (int l = 0; l < Config.NumLayers; l++)
+                if (_moeLayer[l] && IsExpertLayerOffloaded(l) && TryGetLayerExperts(l, out var gate, out _, out _) && gate.Data != IntPtr.Zero)
+                {
+                    gates.Add(gate.Data);
+                    bytes += LayerExpertBytes(l);
+                }
+            if (gates.Count == 0 || ExpertPlacementPlanner.HostCacheHoldsExperts(bytes,
+                    HostMemoryAvailableForTests.Value ?? MappedTableWarm.HostMemoryAvailable(), out long room))
+                return;
+            GgmlBasicOps.MoeWholeLayerPromptStacks(gates.ToArray(), on: true);
+            Console.WriteLine($"[moe-offload] {Config.Architecture}: {gates.Count} whole host layers' prompt spans stream their experts to the "
+                + $"device through the prompt conveyor ({Gb(bytes)} of experts, past the {Gb(room)} the host's page cache can hold).");
+        }
+
         /// <summary>Tests: the host's available memory in bytes (<see cref="MappedTableWarm.HostMemoryAvailable"/>'s reading) for
         /// the plans this flow makes.</summary>
         internal static readonly System.Threading.AsyncLocal<long?> HostMemoryAvailableForTests = new();

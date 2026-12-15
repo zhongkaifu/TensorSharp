@@ -248,6 +248,8 @@
     <ReferenceNativeSymbol Include="TSGgml_MoeOffloadCounters" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoePromptColdCounters" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeMappedSourceReadForTests" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoeWholeLayerPromptMode" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoeWholeLayerPromptStacks" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeRoutingCount" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeRoutingCounts" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeRoutingRecordDevice" SymbolType="Function" />

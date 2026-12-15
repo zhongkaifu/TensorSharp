@@ -2194,6 +2194,21 @@ namespace TensorSharp.GGML
         /// <paramref name="gate"/> (0 off, 1 split, 2 host, 3 device, -1 the default). False when it has no tier.</summary>
         public static bool MoeHotTierSetPromptMode(IntPtr gate, int mode) => GgmlNative.TSGgml_MoeHotTierSetPromptMode(gate, mode) != 0;
 
+        /// <summary>Test seam: whether a whole host layer's prompt-width span takes the prompt conveyor (1 every whole host layer,
+        /// on a discrete CUDA or Vulkan device for experts the mapping serves from their file; 0 none; -1 the default:
+        /// TS_HOST_MOE_WHOLE_LAYER_PROMPT, else the layers marked by <see cref="MoeWholeLayerPromptStacks"/>, on ggml_vulkan).</summary>
+        public static void MoeWholeLayerPromptModeForTests(int mode) => GgmlNative.TSGgml_MoeWholeLayerPromptMode(mode);
+
+        /// <summary>Marks (or unmarks) the whole host layers, by their gate stacks, whose prompt-width spans take the prompt
+        /// conveyor on ggml_vulkan: a model whose host experts its host's page cache cannot hold. A release of the stacks' bytes
+        /// unmarks them.</summary>
+        public static unsafe void MoeWholeLayerPromptStacks(IntPtr[] gates, bool on)
+        {
+            if (gates == null || gates.Length == 0) return;
+            fixed (IntPtr* g = gates)
+                GgmlNative.TSGgml_MoeWholeLayerPromptStacks(g, gates.Length, on ? 1 : 0);
+        }
+
         /// <summary>Test seam: <paramref name="output"/>.Length bytes at <paramref name="p"/> read the way the prompt conveyor reads a
         /// mapped expert (pread on the file behind the mapping, its source cached by address). 1 read, 0 no file source, -1 failed.</summary>
         public static unsafe int MoeMappedSourceReadForTests(IntPtr p, byte[] output)

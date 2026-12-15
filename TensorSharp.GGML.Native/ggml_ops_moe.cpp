@@ -53,6 +53,7 @@ extern "C" int TSGgml_MoeOffloadCounters(long long* out, int capacity);
 #include <map>
 #include <atomic>
 #include <ctime>
+#include <unordered_set>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -3629,6 +3630,58 @@ namespace tsg
         g_mapped_sources.clear();
     }
 
+    std::atomic<int> g_whole_layer_prompt_override{ -2 };   // TSGgml_MoeWholeLayerPromptMode: -2 none, else the mode
+    std::mutex g_whole_layer_stacks_mutex;
+    std::unordered_set<const void*> g_whole_layer_stacks;  // gate stacks of the whole host layers marked for the conveyor
+
+    bool moe_whole_layer_prompt_conveyor(const HostMoeSegment& hm)
+    {
+        // By default only the layers the model marked (TSGgml_MoeWholeLayerPromptStacks: whole host layers whose experts the
+        // host's page cache cannot hold), on ggml_vulkan. Where the cache holds them the stream path's uploads from cached pages
+        // are faster: Qwen3.8 Flash Next --n-cpu-moe 18 on an A40 (16 GiB of host experts, cached), ABBA x3 with the conveyor
+        // on every whole layer: an 8K prompt 13.4 -> 20.2 s, at C=4 49.3 -> 69.9 s. Not ggml_cuda: its stream path's rows are
+        // the resident layers' exactly while the conveyor's grouped products round elsewhere (9.1e-3 from them on the V4.1
+        // fixture; on the Qwen4Exp streamed-prefill check the prompt row 2.26e-2 from F32 against the resident span's 1.46e-2,
+        // 1.55x, past its 1.25x share). TS_HOST_MOE_WHOLE_LAYER_PROMPT: 1 every whole host layer on either backend, 0 none.
+        static const int s_env = [] {
+            const char* e = std::getenv("TS_HOST_MOE_WHOLE_LAYER_PROMPT");
+            if (e == nullptr || e[0] == 0) return -1;
+            return e[0] == '0' ? 0 : 1;
+        }();
+        const int forced = g_whole_layer_prompt_override.load(std::memory_order_relaxed);
+        const int mode = forced != -2 ? forced : s_env;
+        bool on = mode > 0;
+        if (mode < 0 && g_backend_type == BACKEND_TYPE_VULKAN)
+        {
+            std::lock_guard<std::mutex> lock(g_whole_layer_stacks_mutex);
+            on = g_whole_layer_stacks.count(hm.gate_data) != 0;
+        }
+        // One device: a mesh's stages plan whole host layers without tiers, and the conveyor has not run on one.
+        if (!on || !moe_prompt_conveyor_backend() || tsg::g_device_count.load(std::memory_order_acquire) > 1)
+            return false;
+        // Only experts the mapping serves from their file, which the conveyor reads with many preads in flight: packed copies
+        // in pinned host memory already stream to the device at the bus's rate, and the conveyor would copy them once more.
+        return mapped_source_of(hm.gate_data).first >= 0 && (hm.up_data == nullptr || mapped_source_of(hm.up_data).first >= 0)
+            && mapped_source_of(hm.down_data).first >= 0;
+    }
+
+    void moe_whole_layer_stacks_forget(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans)
+    {
+        std::lock_guard<std::mutex> lock(g_whole_layer_stacks_mutex);
+        for (auto it = g_whole_layer_stacks.begin(); it != g_whole_layer_stacks.end();)
+        {
+            const auto a = reinterpret_cast<std::uintptr_t>(*it);
+            bool inside = false;
+            for (const auto& s : spans) inside |= a >= s.first && a < s.second;
+            it = inside ? g_whole_layer_stacks.erase(it) : std::next(it);
+        }
+    }
+
+    void moe_whole_layer_stacks_forget_all()
+    {
+        std::lock_guard<std::mutex> lock(g_whole_layer_stacks_mutex);
+        g_whole_layer_stacks.clear();
+    }
 
     void moe_prompt_cold_note(long long device_routes, long long device_experts, long long device_bytes)
     {
@@ -4045,6 +4098,22 @@ namespace tsg
             staged->moe_in = s_moe_in.data();
             staged->sel_ids = s_ids.data();
             staged->weights = s_weights.data();
+        }
+
+        // A whole host layer's prompt-width span on a discrete device: the layer as a tier with no hot part - every routed
+        // expert read once from its file (many preads in flight) and streamed to the device through the prompt conveyor
+        // (moe_prompt_cold_routes), its routes on the device's grouped products - rather than the stream path's uploads from
+        // the mapping, which faults the experts in a page at a time. DeepSeek V4.1 GSQ-RCO IQ2_XXS on an A40 whose 55 GB
+        // cgroup cannot cache the 93 GiB of host experts, 31 whole host layers on ggml_vulkan (ABBA x3): an 8K prompt 220 ->
+        // 104 s, a 1,948-token one 59.3 -> 27.4 s, decode within noise, and the paired NLL identical at every position.
+        // Declined (a layout the conveyor does not take, packed experts, no staging), the span runs below as before.
+        const int whole_from = moe_offload_stream_batch_threshold();
+        if (staged == nullptr && allow_device_stream && whole_from > 0 && hm.seq_len >= whole_from && up_scales == nullptr
+            && moe_whole_layer_prompt_conveyor(hm)
+            && moe_prompt_cold_routes(hm, s_moe_in.data(), s_ids.data(), s_weights.data(), nullptr, hm.n_used, out.data()))
+        {
+            host_read_barrier();
+            return true;
         }
 
         if (host_moe_decode_experts(hm, s_moe_in.data(), s_ids.data(), s_weights.data(), out.data(), nullptr, up_scales))
@@ -4928,6 +4997,25 @@ extern "C"
         (void)p; (void)out; (void)n;
         return 0;
 #endif
+    }
+
+    // Marks (on != 0) or unmarks the whole host layers, by their gate stacks, whose prompt-width spans take the prompt conveyor
+    // (tsg::moe_whole_layer_prompt_conveyor): a model whose host experts its host's page cache cannot hold. A release of the
+    // stacks' bytes (TSGgml_ReleaseHostRanges, TSGgml_ClearHostBufferCache) unmarks them.
+    TSG_EXPORT void TSGgml_MoeWholeLayerPromptStacks(const void* const* gates, int n, int on)
+    {
+        if (gates == nullptr || n <= 0) return;
+        std::lock_guard<std::mutex> lock(tsg::g_whole_layer_stacks_mutex);
+        for (int i = 0; i < n; ++i)
+            if (gates[i] != nullptr) { if (on) tsg::g_whole_layer_stacks.insert(gates[i]); else tsg::g_whole_layer_stacks.erase(gates[i]); }
+    }
+
+    // Test seam: whether a whole host layer's prompt-width span takes the prompt conveyor (tsg::moe_whole_layer_prompt_conveyor):
+    // 1 every whole host layer (a conveyor backend: discrete CUDA or Vulkan), 0 none, -1 back to TS_HOST_MOE_WHOLE_LAYER_PROMPT
+    // and the default (the marked layers, on ggml_vulkan).
+    TSG_EXPORT void TSGgml_MoeWholeLayerPromptMode(int mode)
+    {
+        tsg::g_whole_layer_prompt_override.store(mode < 0 ? -2 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
     }
 
     // The host-MoE seams' memory guards (tsg::host_moe_seam_count): layers computed untiered because the step's graph held

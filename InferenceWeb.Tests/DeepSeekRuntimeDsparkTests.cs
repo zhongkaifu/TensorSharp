@@ -1066,6 +1066,116 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>
+    /// A whole host layer's prompt-width span takes the prompt conveyor as a tier with no hot part: every routed expert read
+    /// once from its file and computed on the device's grouped products (ggml_ops_moe.cpp, moe_whole_layer_prompt_conveyor).
+    /// V4.1 with every layer's experts on the host, a 200-token prompt: on, the conveyor counts the prompt's spans and the
+    /// prompt's row answers as the device's own experts do (1e-2: the device's products but for the order of a row's route
+    /// sums), the decode rows after it (the host's kernels) within the host arithmetic's near-tie bound (ClampedTiers'); off,
+    /// no span takes it and the rows are the old path's. The test seam turns it on and off for every whole host layer; by
+    /// default only the layers a model marks take it, on ggml_vulkan (<see cref="WholeHostLayersTakeTheConveyorWhereThePageCacheCannotHoldThemOnGgmlVulkan"/>).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void WholeHostLayerPromptSpansTakeTheConveyorOnGgmlCuda() => WholeHostLayerPromptConveyor(BackendType.GgmlCuda);
+
+    /// <summary><see cref="WholeHostLayerPromptSpansTakeTheConveyorOnGgmlCuda"/> on ggml_vulkan (DeepSeek V4.1's whole-layer plan on
+    /// an A40 whose host cannot cache the tiered plan's host experts).</summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void WholeHostLayerPromptSpansTakeTheConveyorOnGgmlVulkan() => WholeHostLayerPromptConveyor(BackendType.GgmlVulkan);
+
+    private void WholeHostLayerPromptConveyor(BackendType backend)
+    {
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u);
+        int[] next = DeepSeekGoldens.Tokens(3, 0x4B7D1u);
+        List<float[]> Rows(int? conveyor, out long spans)
+        {
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = BindingClamp;
+            IDisposable scope = conveyor != null ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+            try
+            {
+                using StandardDecoderModel model = Create("v41", null, backend, _dir);
+                if (conveyor is int mode) GgmlBasicOps.MoeWholeLayerPromptModeForTests(mode);
+                long before = GgmlBasicOps.MoePromptColdCounters()[0];
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+                spans = GgmlBasicOps.MoePromptColdCounters()[0] - before;
+                return rows;
+            }
+            finally
+            {
+                GgmlBasicOps.MoeWholeLayerPromptModeForTests(-1);
+                scope?.Dispose();
+                DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+            }
+        }
+        List<float[]> device = Rows(null, out _);
+        List<float[]> on = Rows(1, out long onSpans), off = Rows(0, out long offSpans);
+        double onPrompt = RelL2(on[0], device[0]), offPrompt = RelL2(off[0], device[0]), onDecode = 0, offDecode = 0;
+        for (int i = 1; i < on.Count; i++)
+        {
+            onDecode = Math.Max(onDecode, RelL2(on[i], device[i]));
+            offDecode = Math.Max(offDecode, RelL2(off[i], device[i]));
+        }
+        output.WriteLine($"v41 on {backend}, whole host layers: the conveyor took {onSpans} prompt spans on, {offSpans} off; the prompt's row "
+            + $"{onPrompt:E3} from the device's experts on (bound 1.0E-002), {offPrompt:E3} off; the decode rows {onDecode:E3} on, {offDecode:E3} off "
+            + "(bound 1.0E-001)");
+        Assert.True(onSpans > 0, $"v41 on {backend}: no whole host layer's prompt span took the conveyor");
+        Assert.True(offSpans == 0, $"v41 on {backend}: {offSpans} prompt spans took the conveyor with it off");
+        Assert.True(onPrompt <= 1e-2, $"v41 on {backend}: the conveyed prompt's row is {onPrompt:E3} from the device's experts (bound 1.0E-002)");
+        Assert.True(onDecode <= 0.1 && offDecode <= 0.1,
+            $"v41 on {backend}: a decode row is {Math.Max(onDecode, offDecode):E3} from the device's experts (bound 1.0E-001)");
+    }
+
+    /// <summary>
+    /// By default a whole host layer's prompt spans take the conveyor on a discrete ggml_vulkan device only where the host's page
+    /// cache cannot hold the host experts (the model marks those layers at load): there each routed expert's read from disk is
+    /// the cost, and the conveyor's parallel preads halved DeepSeek V4.1's prompts on an A40; where the cache holds them the
+    /// stream path's uploads from cached pages were faster (Qwen3.8 Flash Next, --n-cpu-moe 18: an 8K prompt 13.4 s against
+    /// 20.2). Never by default on ggml_cuda. V4.1 with every layer's experts on the host, a 200-token prompt; the host's memory
+    /// is a test seam.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void WholeHostLayersTakeTheConveyorWhereThePageCacheCannotHoldThemOnGgmlVulkan() => WholeLayerConveyorByHostMemory(BackendType.GgmlVulkan);
+
+    /// <summary><see cref="WholeHostLayersTakeTheConveyorWhereThePageCacheCannotHoldThemOnGgmlVulkan"/> on ggml_cuda, which keeps
+    /// the stream path (its rows are the resident layers' exactly) whatever the host's memory.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void WholeHostLayersKeepTheStreamPathOnGgmlCuda() => WholeLayerConveyorByHostMemory(BackendType.GgmlCuda);
+
+    private void WholeLayerConveyorByHostMemory(BackendType backend)
+    {
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u);
+        long Spans(long hostMemory)
+        {
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = hostMemory;
+            IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+            try
+            {
+                using StandardDecoderModel model = Create("v41", null, backend, _dir);
+                if (GgmlBasicOps.IsActiveDeviceIntegrated())
+                    return -1;   // an integrated device shares the host's memory: nothing is marked
+                long before = GgmlBasicOps.MoePromptColdCounters()[0];
+                model.Forward(prompt);
+                return GgmlBasicOps.MoePromptColdCounters()[0] - before;
+            }
+            finally
+            {
+                scope.Dispose();
+                StandardDecoderModel.HostMemoryAvailableForTests.Value = null;
+            }
+        }
+        long noRoom = Spans(1L << 20), room = Spans(1L << 50);
+        output.WriteLine($"v41 on {backend}, whole host layers: {noRoom} conveyor spans where the page cache cannot hold the host experts, "
+            + $"{room} where it can");
+        if (noRoom < 0)
+            return;
+        if (backend == BackendType.GgmlVulkan)
+            Assert.True(noRoom > 0, $"v41 on {backend}: no prompt span took the conveyor where the page cache cannot hold the host experts");
+        else
+            Assert.True(noRoom == 0, $"v41 on {backend}: {noRoom} prompt spans took the conveyor by default");
+        Assert.True(room == 0, $"v41 on {backend}: {room} prompt spans took the conveyor where the page cache holds the host experts");
+    }
+
+    /// <summary>
     /// The prompt conveyor reads a mapped expert with pread on the file behind the mapping, its file source cached by address.
     /// A later mapping placed over a released one's addresses is another file (or the same file at another base): the cached
     /// source must not answer for it. Before, it did: a whole-layer V4.1 model and then a tiered one in one process on

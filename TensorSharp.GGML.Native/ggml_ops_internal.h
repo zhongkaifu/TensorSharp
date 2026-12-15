@@ -1255,10 +1255,17 @@ namespace tsg
     // the measured split gives it (ggml_ops_moe.cpp). False, with nothing written, where it does not apply.
     bool moe_prompt_cold_routes(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* weights,
                                 const std::uint8_t* pad, int cold_used, float* out);
+    // Whether a whole (untiered) host layer's prompt-width span goes through the prompt conveyor as a tier with no hot part:
+    // one discrete device, experts the mapping serves from their file; by default the layers the model marked
+    // (TSGgml_MoeWholeLayerPromptStacks) on ggml_vulkan; TS_HOST_MOE_WHOLE_LAYER_PROMPT=1 every whole host layer, =0 none.
+    bool moe_whole_layer_prompt_conveyor(const HostMoeSegment& hm);
     // The prompt conveyor's cached file sources (fd and offset of a mapped expert stack) for host bytes a release covers, or
     // all of them: a later mapping at those addresses is another file or another base.
     void moe_mapped_sources_forget(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans);
     void moe_mapped_sources_forget_all();
+    // The whole host layers marked for the prompt conveyor whose gate stacks a release covers, or all of them.
+    void moe_whole_layer_stacks_forget(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans);
+    void moe_whole_layer_stacks_forget_all();
     // TS_HOST_MOE_PROMPT_COLD: 0 off, 1 the measured split, 2 every cold expert on the host, 3 every one on the device
     // (default: reproducible arithmetic run to run).
     int moe_prompt_cold_mode();
