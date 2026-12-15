@@ -3400,6 +3400,7 @@ namespace TensorSharp.Models
                     steps[r] = new GraphStep(this, rows, slots, first, counts, starts, false, request.RecurrentSnapshots, record: false)
                         { Rank = r, Sink = streams[r] };
                 }
+                ShareChunkMasks(steps);
                 StepOutputs outputs = default;
                 bool ok = streams[0].Execute(() =>
                 {
@@ -3762,6 +3763,7 @@ namespace TensorSharp.Models
                 {
                     for (int r = 0; r < ranks; r++)
                         steps[r] = new GraphStep(this, rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, record: false) { Rank = r };
+                    ShareChunkMasks(steps);
                     outputs = EmitRankedStep(steps, inputs, carries, request, span);
                     var key = RankedSignature(steps);
                     if (_rankGraphCache.TryGetValue(key, out plans))
@@ -3781,6 +3783,7 @@ namespace TensorSharp.Models
                 {
                     for (int r = 0; r < ranks; r++)
                         steps[r] = new GraphStep(this, rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, record: true) { Rank = r };
+                    ShareChunkMasks(steps);
                     outputs = EmitRankedStep(steps, inputs, carries, request, span);
                     plans = new CachedGraph[ranks];
                     try
@@ -3850,6 +3853,17 @@ namespace TensorSharp.Models
                 DisposeRankInputs(inputs, hidden);
                 DisposeRankInputs(carries, carry);
             }
+        }
+
+        /// <summary>The ranks of one ranked step make each prompt chunk's causal mask once (<see cref="GraphStep.SharedChunkMasks"/>):
+        /// each rank's step had filled its own copy of the same [keys, rows] F16 values, on the large-object heap at every
+        /// prompt step (GLM-5.3 Flash --tp 4 serving on glm-b: 16.6 GB of such arrays a session, up to 128 MiB each, the GC heap
+        /// committed to 2 GB against 0.4 at --layer-split 4).</summary>
+        private static void ShareChunkMasks(GraphStep[] steps)
+        {
+            var masks = new Dictionary<(int Window, int Start, int Count, int Sequence), ushort[]>();
+            foreach (GraphStep step in steps)
+                if (step != null) step.SharedChunkMasks = masks;
         }
 
         /// <summary>The step's rows on every rank's allocator of <paramref name="stage"/>. Rank 0 copies them too unless they are
@@ -5469,6 +5483,11 @@ namespace TensorSharp.Models
             /// <summary>The rank's index into per-rank arrays (0 without a rank).</summary>
             internal int RankIndex => Rank < 0 ? 0 : Rank;
 
+            /// <summary>A prompt chunk's causal masks by (window, start, count, sequence), shared by the ranks of one ranked step
+            /// (<see cref="ShareChunkMasks"/>): every rank's mask has the same values and a chunk's never change (never replayed,
+            /// advanced or recorded). Null: the step makes its own.</summary>
+            internal Dictionary<(int Window, int Start, int Count, int Sequence), ushort[]> SharedChunkMasks { get; set; }
+
             /// <summary>The attention returns what its output projection reads (the rank's share, before the projection): the
             /// block's walk gathers the shares over the ranks and projects the rank's output rows (the gathered layout).</summary>
             internal bool DefersOutputProjection { get; set; }
@@ -5937,9 +5956,14 @@ namespace TensorSharp.Models
                     return CacheMask(_chunkMasks, key, structural);
                 }
                 int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { window, count }, IntPtr.Zero, 0);
-                var mask = GC.AllocateUninitializedArray<ushort>(checked((int)pattern.Values));   // the fill writes every cell
-                pattern.FillF16(mask);
-                OpenMediaCells(mask, window, start, count, sequence, p => p, fullAttention: true);
+                bool shared = SharedChunkMasks != null && count > SmallChunkRows;
+                if (!shared || !SharedChunkMasks.TryGetValue(key, out ushort[] mask))
+                {
+                    mask = GC.AllocateUninitializedArray<ushort>(checked((int)pattern.Values));   // the fill writes every cell
+                    pattern.FillF16(mask);
+                    OpenMediaCells(mask, window, start, count, sequence, p => p, fullAttention: true);
+                    if (shared) SharedChunkMasks[key] = mask;
+                }
                 AddInput(node, Pin(mask), mask.LongLength * sizeof(ushort), kind: InputKind.DecodeMask, values: mask,
                     window: window, start: start, count: count, sequence: sequence);
                 return CacheMask(_chunkMasks, key, KeepMaskValues(node, mask));
