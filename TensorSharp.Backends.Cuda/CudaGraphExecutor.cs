@@ -484,7 +484,8 @@ namespace TensorSharp.Cuda
             var result = new Tensor(Allocator, DType.Float32, nq, heads, d);
             Launch(new[] { m, q, k, v, sink }, new[] { cells, count, result }, (kn, stream) =>
             {
-                kn.LaunchMaskCells(Ptr(m), Ptr(cells), Ptr(count), nq, nkv, stream);
+                if (kn.TakesMaskCellsZero && !ListedMaskReadsForTests) kn.LaunchMaskCellsZero(Ptr(m), Ptr(cells), Ptr(count), nq, nkv, stream);
+                else kn.LaunchMaskCells(Ptr(m), Ptr(cells), Ptr(count), nq, nkv, stream);
                 kn.LaunchSinkAttentionListed(Ptr(q), Ptr(k), Ptr(v), Ptr(m), Ptr(cells), Ptr(count), Ptr(sink), Ptr(result), nq, heads, d, nkv,
                     q.Strides[1], q.Strides[0], kPitch, vPitch, scale, half, stream);
             });

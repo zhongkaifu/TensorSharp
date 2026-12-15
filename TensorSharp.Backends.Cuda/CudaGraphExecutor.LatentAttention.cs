@@ -23,6 +23,10 @@ namespace TensorSharp.Cuda
         /// <summary>Latent-head attentions <see cref="TryLatentAttention"/> served (tests, probes).</summary>
         internal long LatentAttentions { get; private set; }
 
+        /// <summary>Tests: the listed sink attention reads every listed key's mask value (<see cref="CudaGraphKernels.LaunchMaskCells"/>)
+        /// even where the kept values are zeros (<see cref="CudaGraphKernels.LaunchMaskCellsZero"/>).</summary>
+        internal bool ListedMaskReadsForTests { get; set; }
+
         /// <summary>-inf a head: the listed kernel's sink logits for an attention without sinks (exp(-inf - m) adds nothing).</summary>
         private readonly Dictionary<int, Tensor> _noSinks = new();
 
@@ -71,7 +75,9 @@ namespace TensorSharp.Cuda
             var result = new Tensor(Allocator, DType.Float32, nq, heads, d);
             Launch(new[] { rows, q, kc, vc, sinks }, new[] { cells, count, result }, (kn, stream) =>
             {
-                kn.LaunchMaskCells(Ptr(rows), Ptr(cells), Ptr(count), nq, nkv, stream);
+                // A selection's kept cells are zeros of the mask (a causal mask's): the kernel then reads none of them.
+                if (kn.TakesMaskCellsZero && !ListedMaskReadsForTests) kn.LaunchMaskCellsZero(Ptr(rows), Ptr(cells), Ptr(count), nq, nkv, stream);
+                else kn.LaunchMaskCells(Ptr(rows), Ptr(cells), Ptr(count), nq, nkv, stream);
                 kn.LaunchSinkAttentionListed(Ptr(q), Ptr(kc), Ptr(vc), Ptr(rows), Ptr(cells), Ptr(count), Ptr(sinks), Ptr(result), nq, heads, d,
                     nkv, q.Strides[1], q.Strides[0], d, d, scale, half, stream);
             });

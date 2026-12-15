@@ -13,7 +13,7 @@
 #include <stdint.h>
 #include <float.h>
 
-#define TS_GRAPH_KERNELS_VERSION 42
+#define TS_GRAPH_KERNELS_VERSION 43
 
 extern "C" __global__ void ts_graph_caps(int* out)
 {
@@ -893,11 +893,13 @@ __device__ __forceinline__ void ts_graph_sink_attn_listed(const float* __restric
     float qReg[16];
 #pragma unroll
     for (int i = 0; i < 16; ++i) qReg[i] = i < dpl ? qr[lane * dpl + i] : 0.0f;
-    const int n = count[t];
+    // A count with its sign bit set (ts_graph_mask_cells_zero): every listed key's mask value is zero, as with a null mask.
+    const int raw = count[t];
+    const int n = raw & 0x7fffffff;
     // Null cells: the row's keys are cells 0 .. n - 1 in order; null mask: every listed key's mask is 0 (a causal row's), so the
     // score is the scaled product alone (adding the 0 changes no value the softmax reads). Neither is then read per key.
     const int* list = cells != nullptr ? cells + (size_t)t * nkv : nullptr;
-    const float* mrow = mask != nullptr ? mask + (size_t)t * nkv : nullptr;
+    const float* mrow = mask != nullptr && raw >= 0 ? mask + (size_t)t * nkv : nullptr;
     float m = -INFINITY, sum = 0.0f, acc[16];
 #pragma unroll
     for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
@@ -5148,4 +5150,46 @@ extern "C" __global__ void ts_graph_kda_decay_f32(const float* __restrict__ f, c
     const float v = __fmul_rn(u, -1.0f);
     const float s = 1.0f / (1.0f + expf(-v));
     y[i] = __fmul_rn(s, lb);
+}
+
+// ts_graph_mask_cells for the listed sink attention: the cells each mask row keeps (above -inf) in order, and count[r] their
+// number with its sign bit set when every kept cell's mask value is zero (+0 or -0: a selection or a causal mask's), so the
+// attention reads no mask value per key (adding a zero changes no value its softmax reads). Grid rows, block a multiple of 32
+// up to 1024.
+extern "C" __global__ void ts_graph_mask_cells_zero(const float* __restrict__ mask, int* __restrict__ cells, int* __restrict__ count, int n)
+{
+    __shared__ unsigned int warpCounts[32];
+    __shared__ unsigned int s_base;
+    __shared__ int s_nonzero;
+    const float* m = mask + (size_t)blockIdx.x * n;
+    int* out = cells + (size_t)blockIdx.x * n;
+    if (threadIdx.x == 0)
+    {
+        s_base = 0;
+        s_nonzero = 0;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
+    for (int base = 0; base < n; base += blockDim.x)
+    {
+        const int c = base + threadIdx.x;
+        const float value = c < n ? m[c] : -INFINITY;
+        const bool keep = c < n && value != -INFINITY;
+        if (keep && value != 0.0f) s_nonzero = 1;
+        const unsigned int ballot = __ballot_sync(0xffffffffu, keep);
+        if (lane == 0) warpCounts[warp] = __popc(ballot);
+        __syncthreads();
+        unsigned int at = s_base + __popc(ballot & ((1u << lane) - 1u));
+        for (int w = 0; w < warp; w++) at += warpCounts[w];
+        if (keep) out[at] = c;
+        __syncthreads();
+        if (threadIdx.x == 0)
+        {
+            unsigned int total = 0;
+            for (int w = 0; w < warps; w++) total += warpCounts[w];
+            s_base += total;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) count[blockIdx.x] = (int)(s_base | (s_nonzero != 0 ? 0u : 0x80000000u));
 }

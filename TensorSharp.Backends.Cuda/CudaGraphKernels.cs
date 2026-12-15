@@ -20,7 +20,7 @@ namespace TensorSharp.Cuda
 
         /// <summary>TS_GRAPH_KERNELS_VERSION in tensorsharp_graph_kernels.cu. Bump both for changes to the
         /// required kernel interface. Optional kernels are probed by name.</summary>
-        public const int CurrentVersion = 42;
+        public const int CurrentVersion = 43;
 
         private readonly IntPtr _gatedDeltaNet, _gatedDeltaNetRows4, _gatedDeltaNetScan4, _gatedDeltaNetScan4Kda, _gdnCommit, _softplus, _sqrt, _topk, _topkWide, _argmaxPart, _argmaxMerge, _topkFewPart, _topkFewMerge, _getRows, _getRowsF16, _setRows, _lightningIndexer, _topkMask, _maskCells, _sumRows, _smallMatvec, _countRoutes, _binaryBcast, _hcNorm, _hcPartials, _hcPostPartials, _hcApply, _scaleSilu, _hcGateMix, _hcScatter, _f16ToF32, _f32ToF16, _routeSplit, _waitAdd, _stageCopy, _ssmConv, _ssmScan, _deltaNetPrep, _deltaNetPrepTiled, _gatedRmsNorm, _addRmsNorm, _addRmsNormReg, _sigmoidGate, _repackQ6kTiled, _ropeStrided, _sharedGate, _qsaScores, _qsaSelect, _qsaAttention, _qsaStorePool, _attnPrep, _ringAttn64, _ringAttn128, _ringAttnCombine, _setRowsQ8, _q8ToF32, _dflashConv, _geluErf, _q8WeightToF32;
         private readonly IntPtr[] _gemmQ6kTiled = new IntPtr[4];
@@ -36,7 +36,7 @@ namespace TensorSharp.Cuda
         private readonly IntPtr _qsaPairAttention, _qsaCoalescedAttention, _qsaSelect512, _qsaTiledScores, _qsaWideTiledScores;
         private readonly IntPtr _hcScatterNorm;
         private readonly IntPtr _byteLookup;
-        private readonly IntPtr _poolKeysSoftmaxGated4, _l2Norm, _kdaDecay;
+        private readonly IntPtr _poolKeysSoftmaxGated4, _l2Norm, _kdaDecay, _maskCellsZero;
         private readonly IntPtr[] _groupedQ8Rows = new IntPtr[4];
         private readonly IntPtr _sinkAttnListedF16, _sinkAttnListedF32;
         private readonly IntPtr _rowsNarrowC1, _rowsNarrowC1P, _rowsNarrowC4, _rowsNarrowC4P, _rowsWholeC1, _rowsWholeC1P, _rowsWholeC4,
@@ -110,6 +110,8 @@ namespace TensorSharp.Cuda
             catch (CudaException ex) when (ex.ErrorCode == 500) { _l2Norm = IntPtr.Zero; }
             try { _kdaDecay = module.GetFunction("ts_graph_kda_decay_f32"); }
             catch (CudaException ex) when (ex.ErrorCode == 500) { _kdaDecay = IntPtr.Zero; }
+            try { _maskCellsZero = module.GetFunction("ts_graph_mask_cells_zero"); }
+            catch (CudaException ex) when (ex.ErrorCode == 500) { _maskCellsZero = IntPtr.Zero; }
             try
             {
                 _groupedQ8Rows[0] = module.GetFunction("ts_graph_grouped_q8_rows1_f32");
@@ -956,6 +958,17 @@ namespace TensorSharp.Cuda
             CudaDriverApi.cuLaunchKernel(_maskCells, (uint)rows, 1, 1, 1024, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
         }
 
+        /// <summary>Whether the module has <see cref="LaunchMaskCellsZero"/>.</summary>
+        public bool TakesMaskCellsZero => _maskCellsZero != IntPtr.Zero;
+
+        /// <summary><see cref="LaunchMaskCells"/> for <see cref="LaunchSinkAttentionListed"/>: each count has its sign bit set
+        /// where every kept cell's mask value is zero, so the attention reads none of them (the same values).</summary>
+        public void LaunchMaskCellsZero(IntPtr mask, IntPtr cells, IntPtr count, int rows, int n, IntPtr stream)
+        {
+            void** args = stackalloc void*[] { &mask, &cells, &count, &n };
+            CudaDriverApi.cuLaunchKernel(_maskCellsZero, (uint)rows, 1, 1, 1024, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero).ThrowOnError();
+        }
+
         /// <summary>Whether the module has the exact-rows product (<see cref="LaunchRowsProduct"/>).</summary>
         public bool TakesRowsProduct => _rowsFinish != IntPtr.Zero;
 
@@ -1031,7 +1044,8 @@ namespace TensorSharp.Cuda
         /// count of each row), each key's mask value added: q [rows, heads, d] at <paramref name="qRow"/> / <paramref name="qHead"/>
         /// floats apart, k and v rows (F16 when <paramref name="half"/>, else F32) <paramref name="kPitch"/> / <paramref name="vPitch"/>
         /// elements apart, mask [rows, nkv], out [rows, heads, d]. d a multiple of 32, at most 512. Null <paramref name="cells"/>: a
-        /// row's keys are cells 0 .. count - 1; null <paramref name="mask"/>: every listed key's mask is 0 (nothing added).
+        /// row's keys are cells 0 .. count - 1; null <paramref name="mask"/>, or a row's count with its sign bit set
+        /// (<see cref="LaunchMaskCellsZero"/>): every listed key's mask is 0 (nothing added, no mask value read).
         /// </summary>
         public void LaunchSinkAttentionListed(IntPtr q, IntPtr k, IntPtr v, IntPtr mask, IntPtr cells, IntPtr count, IntPtr sinks, IntPtr output,
             int rows, int heads, int d, int nkv, long qRow, long qHead, long kPitch, long vPitch, float scale, bool half, IntPtr stream)
