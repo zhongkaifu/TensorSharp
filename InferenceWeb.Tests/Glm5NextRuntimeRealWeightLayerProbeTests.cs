@@ -76,7 +76,12 @@ public sealed class Glm5NextRuntimeRealWeightLayerProbeTests(ITestOutputHelper o
         int layers = model.Config.NumLayers, hidden = model.Config.HiddenSize, vocab = model.Config.VocabSize;
         int[] routerLayers = (Environment.GetEnvironmentVariable("TS_TEST_GLM53_PROBE_ROUTERS") ?? "")
             .Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
-        if (routerLayers.Length > 0) model.ProductTapPrefixesForTests = routerLayers.Select(l => $"blk.{l}.ffn_gate_inp.weight").ToArray();
+        if (routerLayers.Length > 0)
+        {
+            model.ProductTapPrefixesForTests = routerLayers.Select(l => $"blk.{l}.ffn_gate_inp.weight").ToArray();
+            // Every probed step emits its graph (a decode step that advances the previous one's emits nothing, so taps nothing).
+            model.DecodeAdvanceDisabled = true;
+        }
         var routerBias = routerLayers.ToDictionary(l => l, l => model.WeightValuesForTests($"blk.{l}.exp_probs_b.bias"));
         var routers = new List<object>();
         var unified = Assert.IsAssignableFrom<IUnifiedBatchModel>(model);
