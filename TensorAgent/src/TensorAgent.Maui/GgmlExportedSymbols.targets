@@ -351,5 +351,6 @@
     <ReferenceNativeSymbol Include="TSGgml_WanVaeEncode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ZeroDeviceCopies" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ZeroCachedCudaCopies" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_ZeroExistingDeviceCopies" SymbolType="Function" />
   </ItemGroup>
 </Project>

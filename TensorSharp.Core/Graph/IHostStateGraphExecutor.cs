@@ -19,6 +19,11 @@ namespace TensorSharp.Graph
         /// any copies keyed by this storage after success.</summary>
         bool TryZeroOwnedHostStorage(Storage storage, bool enabledForModel);
 
+        /// <summary>Zero the existing device copies at these keys on their own devices, any device count, through the backend's
+        /// own memset (the reset of a recycled slot's states without an upload); keys without a copy are skipped. The caller
+        /// clears the host values after success; on false nothing was zeroed and the caller resets through its ordinary path.</summary>
+        bool TryZeroDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths) => false;
+
         /// <summary>Whether the executor can copy several already-resident F32 state rectangles as a single operation.</summary>
         bool CanCopyResidentF32State => false;
 

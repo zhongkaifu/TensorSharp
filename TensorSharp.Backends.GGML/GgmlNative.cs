@@ -2286,6 +2286,10 @@ internal enum GgmlIndexReductionOp
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_ZeroCachedCudaCopies(IntPtr* keys, long* lengths, int count);
 
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_ZeroExistingDeviceCopies(IntPtr* keys, long* lengths, int count);
+
         [StructLayout(LayoutKind.Sequential)]
         internal readonly record struct ResidentF32Copy(IntPtr Source, IntPtr Target, long SourceOffset, long TargetOffset,
             long RowBytes, long Rows, long SourceStride, long TargetStride);
@@ -3547,6 +3551,25 @@ internal enum GgmlIndexReductionOp
             fixed (long* o = offsets)
             fixed (long* l = lengths)
                 CheckResult(TSGgml_UploadHostBufferRanges(ptr, o, l, offsets.Length), "upload_host_buffer_ranges");
+        }
+
+        /// <summary>Zero the existing device copies of <paramref name="keys"/> (host buffers of <paramref name="lengths"/> bytes) on
+        /// their own devices, any device count (TSGgml_ZeroExistingDeviceCopies); keys without a copy are skipped. False: nothing zeroed
+        /// (an older bridge, a key that is not a whole device copy, a buffer without memset).</summary>
+        public static unsafe bool TryZeroExistingDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
+        {
+            if (keys.Length != lengths.Length)
+                throw new ArgumentException("keys and lengths must have the same length.");
+            try
+            {
+                fixed (IntPtr* k = keys)
+                fixed (long* l = lengths)
+                    return TSGgml_ZeroExistingDeviceCopies(k, l, keys.Length) == 1;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return false;
+            }
         }
 
         public static unsafe bool TryZeroCachedCudaCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
