@@ -1066,6 +1066,47 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>
+    /// The prompt conveyor reads a mapped expert with pread on the file behind the mapping, its file source cached by address.
+    /// A later mapping placed over a released one's addresses is another file (or the same file at another base): the cached
+    /// source must not answer for it. Before, it did: a whole-layer V4.1 model and then a tiered one in one process on
+    /// ggml_vulkan computed the second model's experts from the first mapping's offsets (rows 1.5 relL2 from the reference in
+    /// every other run). Two files of different bytes, mapped one after the other (Linux, where the conveyor preads).
+    /// </summary>
+    [Fact]
+    public unsafe void TheConveyorsFileSourceFollowsTheMappingNowAtAnAddress()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+        Directory.CreateDirectory(_dir);
+        const int bytes = 1 << 20;
+        string a = Path.Combine(_dir, "conveyor-source-a.bin"), b = Path.Combine(_dir, "conveyor-source-b.bin");
+        File.WriteAllBytes(a, Enumerable.Range(0, bytes).Select(i => (byte)(i * 7 + 1)).ToArray());
+        File.WriteAllBytes(b, Enumerable.Range(0, bytes).Select(i => (byte)(i * 13 + 5)).ToArray());
+        var reused = 0;
+        IntPtr previous = IntPtr.Zero;
+        foreach (string path in new[] { a, b, a, b })
+        {
+            using var file = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0,
+                System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
+            using var view = file.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
+            byte* basePtr = null;
+            view.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
+            try
+            {
+                var at = (IntPtr)(basePtr + view.PointerOffset + 4096);
+                var read = new byte[256];
+                Assert.Equal(1, GgmlBasicOps.MoeMappedSourceReadForTests(at, read));
+                Assert.True(new ReadOnlySpan<byte>((void*)at, read.Length).SequenceEqual(read),
+                    $"the conveyor read {Path.GetFileName(path)}'s mapping from another file's bytes");
+                if (at == previous) reused++;
+                previous = at;
+            }
+            finally { view.SafeMemoryMappedViewHandle.ReleasePointer(); }
+        }
+        output.WriteLine($"{reused} of 3 mappings landed on the previous one's address");
+    }
+
+    /// <summary>
     /// A host-MoE seam never reads or writes a step-graph tensor without memory (ggml aborts the process there: "tensor
     /// buffer not set"). DeepSeek V4.1 on an A40 (tiers on all 40 layers) aborted in host_moe_split_hot_routes at four
     /// concurrent requests: a prompt piece before YOCO's replay start runs the later layers over one kept row, the step needs

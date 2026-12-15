@@ -2673,6 +2673,20 @@ namespace
     std::mutex g_mapped_sources_mutex;
     std::vector<MappedSource> g_mapped_sources;
 
+    // A cached source stays valid only while the same file is mapped at the same address. A model's release drops the entries
+    // of its ranges (tsg::moe_mapped_sources_forget, from TSGgml_ReleaseHostRanges / TSGgml_ClearHostBufferCache), and a hit
+    // is checked against the bytes at the address before it is used: a later mapping placed over a released one's addresses
+    // (another model, or the same file at another base) read the old offsets - the conveyor computed a second model's experts
+    // from the wrong bytes (DeepSeek V4.1 fixture on ggml_vulkan: an untiered model then a tiered one in one process, rows
+    // 1.5 relL2 from the reference in every other run).
+    void close_mapped_source_locked(MappedSource& m)
+    {
+#if defined(__linux__)
+        if (m.fd >= 0) close(m.fd);
+#endif
+        m.fd = -1;
+    }
+
     // fd and file offset of `p`, or fd -1 (no file mapping found, not Linux, or TS_HOST_MOE_PROMPT_COLD_READ=copy).
     std::pair<int, std::uint64_t> mapped_source_of(const void* p)
     {
@@ -2684,8 +2698,18 @@ namespace
         if (!s_pread) return { -1, 0 };
         const auto a = reinterpret_cast<std::uintptr_t>(p);
         std::lock_guard<std::mutex> lock(g_mapped_sources_mutex);
-        for (const MappedSource& m : g_mapped_sources)
-            if (a >= m.start && a < m.end) return { m.fd, m.file_offset + (a - m.start) };
+        for (auto it = g_mapped_sources.begin(); it != g_mapped_sources.end(); ++it)
+        {
+            if (a < it->start || a >= it->end) continue;
+            const std::uint64_t at = it->file_offset + (a - it->start);
+            unsigned char probe[64];
+            const std::size_t n = std::min<std::size_t>(sizeof(probe), it->end - a);
+            if (pread(it->fd, probe, n, static_cast<off_t>(at)) == static_cast<ssize_t>(n) && std::memcmp(probe, p, n) == 0)
+                return { it->fd, at };
+            close_mapped_source_locked(*it);   // stale: resolved again below
+            g_mapped_sources.erase(it);
+            break;
+        }
         FILE* f = std::fopen("/proc/self/maps", "r");
         if (f == nullptr) return { -1, 0 };
         char line[4096];
@@ -2709,6 +2733,10 @@ namespace
         if (found.end == 0) return { -1, 0 };
         found.fd = open(path, O_RDONLY | O_CLOEXEC);
         if (found.fd < 0) return { -1, 0 };
+        // Entries this mapping now covers belong to mappings that are gone.
+        for (auto it = g_mapped_sources.begin(); it != g_mapped_sources.end();)
+            if (it->start < found.end && found.start < it->end) { close_mapped_source_locked(*it); it = g_mapped_sources.erase(it); }
+            else ++it;
         g_mapped_sources.push_back(found);
         return { found.fd, found.file_offset + (a - found.start) };
 #else
@@ -3581,6 +3609,26 @@ namespace tsg
     {
         return prompt_cold_routes_impl(hm, x, ids, weights, pad, cold_used, out);
     }
+
+    void moe_mapped_sources_forget(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans)
+    {
+        std::lock_guard<std::mutex> lock(g_mapped_sources_mutex);
+        for (auto it = g_mapped_sources.begin(); it != g_mapped_sources.end();)
+        {
+            bool overlaps = false;
+            for (const auto& s : spans) overlaps |= it->start < s.second && s.first < it->end;
+            if (overlaps) { close_mapped_source_locked(*it); it = g_mapped_sources.erase(it); }
+            else ++it;
+        }
+    }
+
+    void moe_mapped_sources_forget_all()
+    {
+        std::lock_guard<std::mutex> lock(g_mapped_sources_mutex);
+        for (MappedSource& m : g_mapped_sources) close_mapped_source_locked(m);
+        g_mapped_sources.clear();
+    }
+
 
     void moe_prompt_cold_note(long long device_routes, long long device_experts, long long device_bytes)
     {
@@ -4865,6 +4913,21 @@ extern "C"
         const int n = capacity < 6 ? capacity : 6;
         for (int i = 0; i < n; ++i) out[i] = g_prompt_cold_counters[i].load(std::memory_order_relaxed);
         return n;
+    }
+
+    // Test seam: n bytes at p read the way the prompt conveyor reads a mapped expert (pread on the file behind the mapping, the
+    // source cached by address). 1 read, 0 when p has no file source (anonymous memory, not Linux), -1 a failed read.
+    TSG_EXPORT int TSGgml_MoeMappedSourceReadForTests(const void* p, void* out, int n)
+    {
+#if defined(__linux__)
+        if (p == nullptr || out == nullptr || n <= 0) return -1;
+        const auto [fd, at] = mapped_source_of(p);
+        if (fd < 0) return 0;
+        return pread(fd, out, static_cast<std::size_t>(n), static_cast<off_t>(at)) == n ? 1 : -1;
+#else
+        (void)p; (void)out; (void)n;
+        return 0;
+#endif
     }
 
     // The host-MoE seams' memory guards (tsg::host_moe_seam_count): layers computed untiered because the step's graph held

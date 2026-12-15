@@ -2194,6 +2194,14 @@ namespace TensorSharp.GGML
         /// <paramref name="gate"/> (0 off, 1 split, 2 host, 3 device, -1 the default). False when it has no tier.</summary>
         public static bool MoeHotTierSetPromptMode(IntPtr gate, int mode) => GgmlNative.TSGgml_MoeHotTierSetPromptMode(gate, mode) != 0;
 
+        /// <summary>Test seam: <paramref name="output"/>.Length bytes at <paramref name="p"/> read the way the prompt conveyor reads a
+        /// mapped expert (pread on the file behind the mapping, its source cached by address). 1 read, 0 no file source, -1 failed.</summary>
+        public static unsafe int MoeMappedSourceReadForTests(IntPtr p, byte[] output)
+        {
+            fixed (byte* o = output)
+                return GgmlNative.TSGgml_MoeMappedSourceReadForTests(p, o, output.Length);
+        }
+
         /// <summary>Process totals of the host-MoE seams' memory guards (TSGgml_HostMoeSeamGuards): layers computed untiered
         /// because the step's graph held no tier part, seams skipped because nothing read their result, steps failed because a
         /// seam's tensors had no memory. Monotonic.</summary>

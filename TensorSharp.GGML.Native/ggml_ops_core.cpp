@@ -3554,6 +3554,8 @@ TSG_EXPORT void TSGgml_ClearHostBufferCache()
     // test process did exactly that). A model still loaded locks its ranges again
     // at its next streamed prefill.
     tsg::host_pin_release_all();
+    // The prompt conveyor's file sources keyed by mapped addresses (tsg::moe_mapped_sources_forget).
+    tsg::moe_mapped_sources_forget_all();
 
     // Every rank owns its own device copies; clear all of them.
     for (int r = 0; r < tsg::g_device_count.load(std::memory_order_acquire); ++r)
@@ -4202,6 +4204,7 @@ TSG_EXPORT int TSGgml_ReleaseHostRanges(const void* const* bases, const std::uin
         tsg::moe_hot_tier_drop_ranges(ranges);
         for (const auto& span : ranges.spans) tsg::host_expert_io_on_drop(reinterpret_cast<const void*>(span.first));
         tsg::host_pin_release_ranges(ranges.spans);
+        tsg::moe_mapped_sources_forget(ranges.spans);
         clear_last_error();
         return dropped;
     }

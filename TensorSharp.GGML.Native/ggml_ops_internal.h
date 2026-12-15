@@ -1255,6 +1255,10 @@ namespace tsg
     // the measured split gives it (ggml_ops_moe.cpp). False, with nothing written, where it does not apply.
     bool moe_prompt_cold_routes(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* weights,
                                 const std::uint8_t* pad, int cold_used, float* out);
+    // The prompt conveyor's cached file sources (fd and offset of a mapped expert stack) for host bytes a release covers, or
+    // all of them: a later mapping at those addresses is another file or another base.
+    void moe_mapped_sources_forget(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans);
+    void moe_mapped_sources_forget_all();
     // TS_HOST_MOE_PROMPT_COLD: 0 off, 1 the measured split, 2 every cold expert on the host, 3 every one on the device
     // (default: reproducible arithmetic run to run).
     int moe_prompt_cold_mode();

@@ -2059,6 +2059,8 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static partial int TSGgml_MoeHotTierSetPromptMode(IntPtr gate, int mode);
         [LibraryImport(DllName)]
+        internal static unsafe partial int TSGgml_MoeMappedSourceReadForTests(IntPtr p, byte* output, int n);
+        [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_HostMoeSeamGuards(long* output, int capacity);
         [LibraryImport(DllName)]
         internal static partial int TSGgml_HostMoeInjectSeamFaults(int kind, int count);
