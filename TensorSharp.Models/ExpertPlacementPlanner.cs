@@ -168,10 +168,12 @@ namespace TensorSharp.Models
         /// cache layouts preserve whole resident layers, reserving cache quota only
         /// for offloaded layers whose selected experts can fit it.
         /// Models that fit keep the uninterrupted all-device graph.</summary>
+        /// <param name="scratchBytes">The graph scratch kept beside the experts: <see cref="DeviceScratchBytes"/> unless a caller
+        /// sized its working set itself (a whole-layer plan's reserve rides in <paramref name="headroomBytes"/>).</param>
         internal static int PlanCudaDeviceExpertLayers(long[] layerExpertBytes, long pendingBytes,
             long freeBytes, long headroomBytes, long expertCacheBytes,
             long[] layerCacheMinimumBytes = null, ulong cacheLayers = 48,
-            long[] layerCacheAllocationFloorBytes = null)
+            long[] layerCacheAllocationFloorBytes = null, long scratchBytes = DeviceScratchBytes)
         {
             ArgumentNullException.ThrowIfNull(layerExpertBytes);
             if (pendingBytes < 0 || headroomBytes < 0 || expertCacheBytes < 0)
@@ -191,7 +193,8 @@ namespace TensorSharp.Models
                     if (layerCacheAllocationFloorBytes[l] < 0 || layerCacheAllocationFloorBytes[l] > layerCacheMinimumBytes[l])
                         throw new ArgumentOutOfRangeException(nameof(layerCacheAllocationFloorBytes));
             long available = Math.Max(0, freeBytes);
-            foreach (long reserve in new[] { pendingBytes, headroomBytes, DeviceScratchBytes })
+            if (scratchBytes < 0) throw new ArgumentOutOfRangeException(nameof(scratchBytes));
+            foreach (long reserve in new[] { pendingBytes, headroomBytes, scratchBytes })
                 available = reserve >= available ? 0 : available - reserve;
             int Fit(long budget)
             {

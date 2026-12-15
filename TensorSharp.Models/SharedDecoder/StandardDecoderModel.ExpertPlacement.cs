@@ -388,16 +388,17 @@ namespace TensorSharp.Models
             for (int l = 0; l < n; l++)
                 allExperts += layerBytes[l] = _moeLayer[l] ? LayerExpertBytes(l) : 0;
             int resident;
-            long free = 0;
+            long free = 0, total = 0, pending = 0;
+            bool forcedResident = PlanResidentExpertLayersForTests.Value is int;
             if (PlanResidentExpertLayersForTests.Value is int forced)
                 resident = forced;
             else
             {
-                if (!GgmlBasicOps.TryGetDeviceMemoryInfo(out free, out long total) || total <= 0)
+                if (!GgmlBasicOps.TryGetDeviceMemoryInfo(out free, out total) || total <= 0)
                     return;
                 // The caches and float weights were filled on the host; their first device bindings are still to come, and the
                 // file-backed weights go up with the routed experts after this plan.
-                long pending = checked(CacheBytes() + _pendingDraftBytes + DeviceBoundFloatBytes()
+                pending = checked(CacheBytes() + _pendingDraftBytes + DeviceBoundFloatBytes()
                     + DeferredWeightFileBytes(GgmlBasicOps.GetActiveRank()));
                 long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total);
                 // Experts that fit beside everything else stay whole on the device: the plan's scratch reserve is Flash Next's
@@ -428,6 +429,17 @@ namespace TensorSharp.Models
                 WholeLayersForHostMemory = (hostExperts, room);
                 why = $"a tiered plan would leave {Gb(hostExperts)} of experts on the host, past the {Gb(room)} its page cache can "
                     + "hold, so whole layers run there";
+                // Whole layers keep beside their experts what a serving step holds, not the tier plan's fixed graph scratch
+                // and 1/16 headroom (WholeLayerReserveBytes).
+                if (!forcedResident)
+                {
+                    long reserve = WholeLayerReserveBytes(total);
+                    resident = PlanCudaDeviceExpertLayers(layerBytes, pending, free, reserve, 0, scratchBytes: 0);
+                    why += $" ({resident} layers stay on the device beside {Gb(pending)} of other weights and caches and a "
+                        + $"{Gb(reserve)} reserve)";
+                    if (resident >= n)
+                        return;
+                }
                 // An explicit offload records the routing; so does this one (the profile a larger host's tiers rank by).
                 AttachRoutingProfile(Config.Architecture, _numExperts);
             }
@@ -435,8 +447,8 @@ namespace TensorSharp.Models
                 return;
             _expertOnHost = new bool[n];
             for (int l = 0; l < n - resident; l++) _expertOnHost[l] = _moeLayer[l];
-            ReportExpertPlacement("planned", $"{(_backend == BackendType.GgmlVulkan ? "Vulkan" : "CUDA")} free {Gb(free)}, reserved scratch "
-                + $"{Gb(DeviceScratchBytes)}{(why != null ? "; " + why : "")}; --n-cpu-moe N overrides");
+            ReportExpertPlacement("planned", $"{(_backend == BackendType.GgmlVulkan ? "Vulkan" : "CUDA")} free {Gb(free)}"
+                + (why == null ? $", reserved scratch {Gb(DeviceScratchBytes)}" : "; " + why) + "; --n-cpu-moe N overrides");
         }
 
         /// <summary>
@@ -468,6 +480,23 @@ namespace TensorSharp.Models
             Console.WriteLine($"[moe-offload] {Config.Architecture}: {gates.Count} whole host layers' prompt spans stream their experts to the "
                 + $"device through the prompt conveyor ({Gb(bytes)} of experts, past the {Gb(room)} the host's page cache can hold).");
         }
+
+        /// <summary>
+        /// What a whole-layer plan keeps free on a discrete ggml_vulkan device beside its resident experts, the other weights and
+        /// the caches as allocated: the runtime's own headroom beside its slots (<see cref="DeviceHeadroom"/>), the prompt
+        /// conveyor's device staging and one step's compute - the tier plan's fixed 3 GiB of graph scratch and 1/16 of the card
+        /// kept DeepSeek V4.1 GSQ-RCO IQ2_XXS to 9 device layers on an A40 where --n-cpu-moe 30 keeps 10 and decoded 3.95
+        /// against 3.50 tok/s. With 10 layers (32.5 GiB of experts, 37.9 GiB of weights) four 8K prompts at once peaked at
+        /// 42.9 GiB of the card's 45.0 and one 32K prompt at 41.4, every request served, none refused.
+        /// </summary>
+        internal static long WholeLayerReserveBytes(long totalBytes)
+            => DeviceHeadroom(totalBytes) + WholeLayerConveyorStagingBytes + WholeLayerStepComputeBytes;
+
+        /// <summary>The prompt conveyor's device staging: a group's stacks (512 MiB, kGroupedStagingBytes) and the routes' rows.</summary>
+        private const long WholeLayerConveyorStagingBytes = 640L << 20;
+
+        /// <summary>One step's compute buffers beside the caches.</summary>
+        private const long WholeLayerStepComputeBytes = 1L << 30;
 
         /// <summary>Tests: the host's available memory in bytes (<see cref="MappedTableWarm.HostMemoryAvailable"/>'s reading) for
         /// the plans this flow makes.</summary>

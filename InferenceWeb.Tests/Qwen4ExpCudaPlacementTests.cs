@@ -21,6 +21,19 @@ public sealed class Qwen4ExpCudaPlacementTests
     }
 
     [Fact]
+    public void Plan_ACallerSizedReserveReplacesTheGraphScratch()
+    {
+        long[] layers = { 4 * GiB, 3 * GiB, 2 * GiB, GiB };
+        // 10 GiB free, 1 GiB pending, 1 GiB headroom: the 3 GiB graph scratch leaves 5 GiB (two layers) ...
+        Assert.Equal(2, ExpertPlacementPlanner.PlanCudaDeviceExpertLayers(layers, GiB, 10 * GiB, GiB, 0));
+        // ... a whole-layer plan's own reserve in its place (here 2 GiB as the headroom, no scratch) 7 GiB (three).
+        Assert.Equal(3, ExpertPlacementPlanner.PlanCudaDeviceExpertLayers(layers, GiB, 10 * GiB, 2 * GiB, 0, scratchBytes: 0));
+        // An A40's whole-layer reserve: the runtime's headroom beside its slots (1/32), the conveyor's staging, one step.
+        Assert.Equal((45L * GiB / 32) + (640L << 20) + GiB, TensorSharp.Models.StandardDecoderModel.WholeLayerReserveBytes(45L * GiB));
+        Assert.Equal(GiB + (640L << 20) + GiB, TensorSharp.Models.StandardDecoderModel.WholeLayerReserveBytes(16L * GiB));
+    }
+
+    [Fact]
     public void Plan_HostCacheHoldsTieredExpertsOnlyWithinTheRoomPastTheHeadroom()
     {
         // 55 GiB available (a 55 GB cgroup): 47 GiB of room past the 8 GiB the rest of the process takes.
