@@ -1388,6 +1388,15 @@ namespace TensorSharp.GGML
         /// <summary>Diagnostics: the process's GGML host pools: bytes held for reuse, bytes handed out, pools.</summary>
         public static (long RetainedBytes, long OutstandingBytes, int Pools) HostPoolTotals() => GgmlMemoryPool.HostTotals();
 
+        /// <summary>Diagnostics (validation hosts): charge every GGML host-pool block handed out from now on to its caller (the
+        /// first frames outside the backend and the tensor types), for <see cref="HostPoolSites"/>. Costs a stack walk an
+        /// allocation while on.</summary>
+        public static void TraceHostPoolSites(bool on) => GgmlMemoryPool.TraceSites = on;
+
+        /// <summary>Diagnostics: each traced caller's blocks now (bytes, count, resident bytes where <paramref name="resident"/>
+        /// and Linux), and what it was handed in all; a row "(held for reuse)" gives the pools' retained blocks.</summary>
+        public static System.Collections.Generic.List<GgmlHostPoolSite> HostPoolSites(bool resident) => GgmlMemoryPool.Sites(resident);
+
         /// <summary>The bytes of <paramref name="key"/>'s device copy on device slot <paramref name="rank"/> (validation: one rank's
         /// copy in a multi-device process), or null when that rank holds none of <paramref name="length"/> bytes.</summary>
         public static unsafe byte[] ReadRankDeviceCopy(int rank, IntPtr key, long length)

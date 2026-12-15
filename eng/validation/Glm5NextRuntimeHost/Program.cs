@@ -34,6 +34,10 @@ Console.Error.WriteLine($"[Glm5NextRuntimeHost] {surface}: a GLM-5.3 Flash (glm5
 // heap and the JIT's totals on one stderr line, beside which a driver classifies /proc/<pid>/smaps (Linux 10, macOS 30; Windows has
 // no such signal).
 int sigusr1 = OperatingSystem.IsLinux() ? 10 : OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD() ? 30 : 0;
+// With GLM5NEXT_HOST_ATTRIBUTION=1 (this tool only), the host pools by caller, the composition at the resident peak and the GC's
+// allocations by type follow the [gcinfo] line (Attribution.cs; D57's attribution).
+if (Environment.GetEnvironmentVariable("GLM5NEXT_HOST_ATTRIBUTION") == "1")
+    Attribution.Start();
 using System.Runtime.InteropServices.PosixSignalRegistration? memoryProbe = sigusr1 == 0 ? null
     : System.Runtime.InteropServices.PosixSignalRegistration.Create((System.Runtime.InteropServices.PosixSignal)sigusr1, context =>
 {
@@ -45,7 +49,9 @@ using System.Runtime.InteropServices.PosixSignalRegistration? memoryProbe = sigu
         $"jit_ms={System.Runtime.JitInfo.GetCompilationTime().TotalMilliseconds:F0} threads={System.Diagnostics.Process.GetCurrentProcess().Threads.Count} " +
         // The GGML host pools: blocks held for reuse (the CUDA pool's byte-budgeted retention) and blocks handed out.
         $"pool_retained_bytes={TensorSharp.GGML.GgmlBasicOps.HostPoolTotals().RetainedBytes} " +
-        $"pool_outstanding_bytes={TensorSharp.GGML.GgmlBasicOps.HostPoolTotals().OutstandingBytes}");
+        $"pool_outstanding_bytes={TensorSharp.GGML.GgmlBasicOps.HostPoolTotals().OutstandingBytes} " +
+        $"allocated_bytes={GC.GetTotalAllocatedBytes(false)} gen0={GC.CollectionCount(0)} gen1={GC.CollectionCount(1)} gen2={GC.CollectionCount(2)}");
+    if (Attribution.On) Console.Error.WriteLine(Attribution.Report());
 });
 
 Assembly host = toolPath != null

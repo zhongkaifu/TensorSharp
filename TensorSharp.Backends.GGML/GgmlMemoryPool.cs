@@ -208,6 +208,19 @@ namespace TensorSharp.GGML
         /// hands out zero-filled; a reused pooled block and the heap fallback may hold old bytes.</param>
         public IntPtr AllocateReportingZero(long byteLength, out bool zeroed)
         {
+            IntPtr ptr = AllocateCore(byteLength, out zeroed);
+            if (s_traceSites)
+            {
+                long size = byteLength;
+                lock (_lock)
+                    if (_outstanding.TryGetValue(ptr, out PoolBlock block)) size = (long)block.Size;   // a pooled block may be larger
+                ChargeSite(ptr, size);
+            }
+            return ptr;
+        }
+
+        private IntPtr AllocateCore(long byteLength, out bool zeroed)
+        {
             zeroed = false;
             nuint size = (nuint)byteLength;
             nuint alignedSize = AlignSize(size);
@@ -299,6 +312,7 @@ namespace TensorSharp.GGML
         public void Free(IntPtr ptr, long byteLength)
         {
             if (ptr == IntPtr.Zero) return;
+            if (s_traceSites) ReleaseSite(ptr);
 
             PoolBlock block;
             List<PoolBlock> evicted = null;
