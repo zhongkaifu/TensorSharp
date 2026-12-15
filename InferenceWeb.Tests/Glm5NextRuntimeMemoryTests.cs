@@ -111,6 +111,83 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>
+    /// A prompt's embedding rows are gathered on the rank that holds the step's rows and the load's copy of the table (rank 0),
+    /// whatever rank the calling thread was left on: the per-op dispatch hook leaves a thread on the rank of the last op's result,
+    /// and the gather (a direct native entry point) ran there, uploading the whole table to that rank from the model's mapping
+    /// (GLM-5.3 Flash --tp 4 on glm-b: token_embd, 642 MiB of model pages in the process and as much of rank 3's memory, after the
+    /// first prompt that followed an op on rank 3's tensors). The rows are the same either way.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void APromptsEmbeddingIsGatheredOnRankZeroOnGgmlCuda()
+    {
+        string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        using var model = (Glm5NextRuntimeModel)GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.GgmlCuda, 2, null);
+        (IntPtr key, long bytes) = model.QuantizedWeightKeyForTests("token_embd.weight");
+        Assert.NotEqual(IntPtr.Zero, key);
+        int[] prompt = Glm5NextGoldens.Tokens(48, 0x9E3779B9u);
+        // The serving path (slots), whose prompt steps embed without selecting a device first.
+        var logits = new float[1][];
+        Assert.True(model.BindSequenceCache("a"), "a new request gets a fresh slot");
+        Assert.True(model.TryForwardBatchedFusedPrefill(["a"], [prompt], [0], logits));
+        float[] first = (float[])logits[0].Clone();
+        Assert.True(model.BindSequenceCache("b"), "a new request gets a fresh slot");
+        int previous = GgmlBasicOps.GetActiveRank();
+        GgmlBasicOps.SetActiveRank(1);   // as an op on one of rank 1's tensors leaves the thread
+        try
+        {
+            Assert.True(model.TryForwardBatchedFusedPrefill(["b"], [prompt], [0], logits));
+        }
+        finally
+        {
+            GgmlBasicOps.SetActiveRank(previous);
+        }
+        Assert.True(MuseGlimmerGoldens.Sha(first) == MuseGlimmerGoldens.Sha(logits[0]), "the prompt answers otherwise from a thread left on rank 1");
+        Assert.NotNull(GgmlBasicOps.ReadRankDeviceCopy(0, key, bytes));
+        Assert.Null(GgmlBasicOps.ReadRankDeviceCopy(1, key, bytes));
+        output.WriteLine($"token_embd ({bytes} bytes): a device copy on rank 0 only after a prompt from a thread left on rank 1");
+    }
+
+    /// <summary>
+    /// A draft layer on a later whole-layer stage (the NextN block under --spec with a layer split) takes the trunk's embedding
+    /// rows gathered on the first stage, whose device holds the table (its file upload), instead of gathering on its own device,
+    /// which put the whole table there from the model's mapping (GLM-5.3 Flash --layer-split 4 --spec on glm-b: token_embd, 642 MiB
+    /// of model pages in the process and as much of the last device's memory, from the first drafted prompt). The draft layer
+    /// answers as on one device, bit for bit.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void TheDraftLayersEmbeddingIsGatheredOnTheFirstStageOnGgmlCuda()
+    {
+        string path = Glm5NextRuntimeSpeculationTests.WriteFixture("g5n-mtp", _dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        (float[] Logits, float[] Next, bool FirstCopy, bool LastCopy) Run(int stages)
+        {
+            using var model = (Glm5NextRuntimeModel)GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.GgmlCuda, 1, null, stages,
+                Glm5NextRuntimeSpeculationTests.Drafting);
+            int hidden = model.Config.HiddenSize, vocab = model.Config.VocabSize, p = 32;
+            int[] tokens = Glm5NextGoldens.Tokens(p + 1, 0x9E3779B9u);
+            var random = new Random(7);
+            float[] rows = Enumerable.Range(0, (p + 1) * hidden).Select(_ => (float)(random.NextDouble() * 2 - 1)).ToArray();
+            model.ResetKVCache();
+            model.DraftCatchUp(tokens[..p], rows[..(p * hidden)], 0);   // p rows embedded at once: a device gather
+            var logits = new float[vocab];
+            var next = new float[hidden];
+            model.DraftStep(tokens[p], rows[(p * hidden)..], p, logits, next);
+            (IntPtr key, long bytes) = model.QuantizedWeightKeyForTests("token_embd.weight");
+            return (logits, next, GgmlBasicOps.ReadRankDeviceCopy(0, key, bytes) != null,
+                stages > 1 && GgmlBasicOps.ReadRankDeviceCopy(stages - 1, key, bytes) != null);
+        }
+        var one = Run(1);
+        var split = Run(2);
+        Assert.True(split.FirstCopy, "the first stage's device holds no copy of the embedding table");
+        Assert.False(split.LastCopy, "the draft layer's stage gathered the embedding on its own device: the whole table went there");
+        Assert.True(MuseGlimmerGoldens.Sha(one.Logits) == MuseGlimmerGoldens.Sha(split.Logits)
+            && MuseGlimmerGoldens.Sha(one.Next) == MuseGlimmerGoldens.Sha(split.Next),
+            $"the draft step over two stages answers {MuseGlimmerGoldens.Distance(one.Logits, split.Logits).RelL2:E3} from one device's");
+        output.WriteLine("draft layer on stage 1 of 2: the embedding gathered on stage 0 (no copy of the table on device 1); the draft step bit for bit one device's");
+    }
+
+    /// <summary>
     /// A reset of the KDA states (a slot taken again: the device copies authoritative, the host bytes never read) gives their host
     /// pages back on ggml_cuda (Linux) instead of writing zeros into them (DeviceGdnState's lazyHostReset): after a prompt and a
     /// reset no page of the states' host allocations holds memory of the process (pagemap: present and exclusively mapped; a page

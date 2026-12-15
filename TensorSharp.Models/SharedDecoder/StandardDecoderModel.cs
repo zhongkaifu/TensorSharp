@@ -686,6 +686,10 @@ namespace TensorSharp.Models
         /// <summary>The per-tensor output scale of a loaded quantized weight (an NVFP4 .scale sidecar; 1 without one).</summary>
         internal float QuantizedWeightScaleForTests(string name) => _quantWeights.TryGetValue(name, out QuantizedWeight w) ? w.Scale : float.NaN;
 
+        /// <summary>The key a loaded quantized weight's device copies are found by, and its bytes (zero: not a quantized weight).</summary>
+        internal (IntPtr Key, long Bytes) QuantizedWeightKeyForTests(string name)
+            => _quantWeights.TryGetValue(name, out QuantizedWeight w) ? (w.CacheKey, w.RawBytes) : (IntPtr.Zero, 0);
+
         /// <summary>Placement summary, e.g. "2 whole-layer stages x tensor parallel 2 = 4 devices".</summary>
         public string PlacementDescription => _mesh?.Describe() ?? "not initialized";
 

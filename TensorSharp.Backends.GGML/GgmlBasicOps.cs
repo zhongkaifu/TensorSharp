@@ -1170,6 +1170,13 @@ namespace TensorSharp.GGML
                 throw new NotSupportedException("GGML GetRowsQuant requires a standard-layout result and contiguous Int32 indices.");
             }
 
+            // On the GPU that owns the result, as AddmmQuant: a direct native entry point runs on the rank the calling thread was
+            // left on, and the per-op dispatch hook leaves it on the last op's rank. The table's device copy is per rank, so a
+            // gather on another rank uploaded the whole table there (GLM-5.3 Flash --tp 4: token_embd, 642 MiB, read through the
+            // model's mapping into rank 3 by the first prompt after an op on rank 3's states). Yields to a RunPerRank pin.
+            if (result.Storage is GgmlStorage resultStorage)
+                GgmlNative.SetActiveRankIfUnpinned(resultStorage.DeviceId);
+
             GgmlNative.GetRowsQuant(resultView, weightData, ggmlType, ne0, ne1, rawBytes, indexTensor);
         }
 
