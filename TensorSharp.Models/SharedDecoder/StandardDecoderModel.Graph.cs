@@ -3872,58 +3872,40 @@ namespace TensorSharp.Models
         /// <summary>What a step-sized row buffer holds (<see cref="StepRowBuffer"/>).</summary>
         private enum StepRows { Embedded, RankCopy }
 
-        /// <summary>The step-sized row buffers by (purpose, allocator, rows, width), most recently used first.</summary>
-        private readonly Dictionary<(StepRows, IAllocator, long, long), Tensor> _stepRowBuffers = new();
-        private readonly LinkedList<(StepRows Purpose, IAllocator Allocator, long Rows, long Width)> _stepRowOrder = new();
-
-        /// <summary>The shapes a purpose and allocator keep (a prompt's full steps and its last).</summary>
-        private const int StepRowShapes = 2;
+        /// <summary>The step-sized row buffers by (purpose, allocator, width): each as long as the widest step it served.</summary>
+        private readonly Dictionary<(StepRows, IAllocator, long), Tensor> _stepRowBuffers = new();
 
         /// <summary>
-        /// A step-sized host tensor of a tensor-parallel prompt step (the embedded rows, a rank's copy of them), kept from step to
-        /// step by (purpose, allocator, rows, width) and handed out as a reference: the caller disposes its reference, the buffer
-        /// stays. Allocated and freed at every step, each had stayed in the GGML host pool's byte budget once freed (GLM-5.3
-        /// Flash --tp 4 on glm-b: 64 MiB a copy at the scheduler's 4,096-row steps; the pool's blocks held for reuse 1.2-1.4 GiB
-        /// resident in a serving session). The caller writes it whole and marks it (<see cref="HostWritten"/>).
+        /// A step-sized host tensor of a tensor-parallel prompt step (the embedded rows, a rank's copy of them): the first
+        /// <paramref name="rows"/> rows of a buffer kept by (purpose, allocator, width) and grown to the widest step it served,
+        /// handed out as a view (the caller disposes its view, the buffer stays). Allocated and freed at every step, each had
+        /// stayed in the GGML host pool's byte budget once freed (GLM-5.3 Flash --tp 4 on glm-b: 64 MiB a copy at the
+        /// scheduler's 4,096-row steps; the pool's blocks held for reuse 1.2-1.4 GiB resident in a serving session), and buffers
+        /// kept by exact shape were evicted as often by the varied rows of mixed steps (0.75 GiB held). The caller writes the
+        /// view's rows and marks them (<see cref="HostWritten"/>).
         /// </summary>
         private Tensor StepRowBuffer(StepRows purpose, IAllocator allocator, long rows, long width)
         {
-            var key = (purpose, allocator, rows, width);
-            if (_stepRowBuffers.TryGetValue(key, out Tensor buffer))
+            var key = (purpose, allocator, width);
+            if (!_stepRowBuffers.TryGetValue(key, out Tensor buffer) || buffer.Sizes[0] < rows)
             {
-                _stepRowOrder.Remove(key);
-                _stepRowOrder.AddFirst(key);
-                return buffer.CopyRef();
+                buffer?.Dispose();   // (a view a caller still holds keeps its storage until it is disposed)
+                _stepRowBuffers[key] = buffer = new Tensor(allocator, DType.Float32, rows, width);
             }
-            buffer = new Tensor(allocator, DType.Float32, rows, width);
-            _stepRowBuffers[key] = buffer;
-            _stepRowOrder.AddFirst(key);
-            int kept = 0;
-            for (var node = _stepRowOrder.First; node != null;)
-            {
-                var next = node.Next;
-                if (node.Value.Purpose == purpose && ReferenceEquals(node.Value.Allocator, allocator) && ++kept > StepRowShapes)
-                {
-                    _stepRowBuffers.Remove(node.Value, out Tensor old);
-                    old.Dispose();   // (a reference a caller still holds keeps its storage until it is disposed)
-                    _stepRowOrder.Remove(node);
-                }
-                node = next;
-            }
-            return buffer.CopyRef();
+            return buffer.Narrow(0, 0, rows);
         }
-
-        /// <summary>Tests: the step-sized row buffers kept, and the mask buffers held free between steps.</summary>
-        internal int StepRowBuffersForTests => _stepRowBuffers.Count;
-        internal int StepMaskBuffersHeldForTests => _stepMasks.HeldForTests;
 
         /// <summary>Gives the step-sized row buffers back (<see cref="StepRowBuffer"/>).</summary>
         private void ReleaseStepRowBuffers()
         {
             foreach (Tensor buffer in _stepRowBuffers.Values) buffer.Dispose();
             _stepRowBuffers.Clear();
-            _stepRowOrder.Clear();
         }
+
+        /// <summary>Tests: the step-sized row buffers kept, and the mask buffers held free between steps.</summary>
+        internal int StepRowBuffersForTests => _stepRowBuffers.Count;
+        internal int StepMaskBuffersHeldForTests => _stepMasks.HeldForTests;
+
 
         /// <summary>The reused mask buffers of tensor-parallel prompt steps (<see cref="StepMaskBuffers"/>).</summary>
         private readonly StepMaskBuffers _stepMasks = new();
@@ -4034,7 +4016,10 @@ namespace TensorSharp.Models
                     // Host to host: through a managed array, every tensor-parallel prompt step put its rows x hidden floats on
                     // the large-object heap (2 MiB a 128-row step of a 4,096-wide model), garbage only a full collection frees.
                     long bytes = hidden.ElementCount() * sizeof(float);
-                    Buffer.MemoryCopy(GetFloatPtrForRead(hidden), GetFloatPtrForOverwrite(inputs[r]), bytes, bytes);
+                    // (A step row buffer's view: its rows are written whole, the buffer's other rows are not this step's.)
+                    float* into = inputs[r].ElementCount() == inputs[r].Storage.ElementCount
+                        ? GetFloatPtrForOverwrite(inputs[r]) : (float*)TensorComputePrimitives.GetStoragePointer(inputs[r]);
+                    Buffer.MemoryCopy(GetFloatPtrForRead(hidden), into, bytes, bytes);
                 }
                 else
                 {
