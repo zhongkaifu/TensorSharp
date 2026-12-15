@@ -61,6 +61,36 @@ namespace TensorSharp.GGML
             _handle = GgmlNative.TSGgml_GraphCreate(maxNodes, replayFlags, reorder ? 1 : 0);
             if (_handle == IntPtr.Zero)
                 throw new InvalidOperationException("ggml graph creation failed: " + GgmlBasicOps.LastNativeError());
+            _censusNodes = maxNodes;
+            _censusReplayable = replayable;
+            _censusRank = Math.Clamp(GgmlNative.GetActiveRank(), 0, CensusRanks - 1);
+            Census(+1);
+        }
+
+        // Diagnostics (GgmlBasicOps.LiveGraphCensus): the graphs alive in the process, the node slots their contexts were made
+        // for (each a ggml context of about 2 x ggml_tensor_overhead() a slot, malloc'd), the replayable ones (each a CUDA graph
+        // instance on ggml_cuda once it replays), by the device each was made on.
+        private const int CensusRanks = 16;
+        private static readonly long[] s_censusGraphs = new long[CensusRanks], s_censusNodes = new long[CensusRanks],
+            s_censusReplayable = new long[CensusRanks];
+        private readonly int _censusNodes, _censusRank;
+        private readonly bool _censusReplayable;
+
+        private void Census(int sign)
+        {
+            System.Threading.Interlocked.Add(ref s_censusGraphs[_censusRank], sign);
+            System.Threading.Interlocked.Add(ref s_censusNodes[_censusRank], sign * (long)_censusNodes);
+            if (_censusReplayable) System.Threading.Interlocked.Add(ref s_censusReplayable[_censusRank], sign);
+        }
+
+        /// <summary>Diagnostics: per device, the graphs alive, their node slots and the replayable ones.</summary>
+        internal static (long Graphs, long NodeSlots, long Replayable)[] LiveCensus()
+        {
+            var census = new (long, long, long)[CensusRanks];
+            for (int r = 0; r < CensusRanks; r++)
+                census[r] = (System.Threading.Interlocked.Read(ref s_censusGraphs[r]), System.Threading.Interlocked.Read(ref s_censusNodes[r]),
+                    System.Threading.Interlocked.Read(ref s_censusReplayable[r]));
+            return census;
         }
 
         public bool IsBuilt { get; private set; }
@@ -410,6 +440,7 @@ namespace TensorSharp.GGML
             if (_handle == IntPtr.Zero) return;
             GgmlNative.TSGgml_GraphFree(_handle);
             _handle = IntPtr.Zero;
+            Census(-1);
         }
     }
 

@@ -1397,6 +1397,10 @@ namespace TensorSharp.GGML
         /// and Linux), and what it was handed in all; a row "(held for reuse)" gives the pools' retained blocks.</summary>
         public static System.Collections.Generic.List<GgmlHostPoolSite> HostPoolSites(bool resident) => GgmlMemoryPool.Sites(resident);
 
+        /// <summary>Diagnostics: per device, the GGML graphs alive, the node slots their contexts were made for and the replayable
+        /// ones (a CUDA graph instance each on ggml_cuda once it replays).</summary>
+        public static (long Graphs, long NodeSlots, long Replayable)[] LiveGraphCensus() => GgmlGraph.LiveCensus();
+
         /// <summary>The bytes of <paramref name="key"/>'s device copy on device slot <paramref name="rank"/> (validation: one rank's
         /// copy in a multi-device process), or null when that rank holds none of <paramref name="length"/> bytes.</summary>
         public static unsafe byte[] ReadRankDeviceCopy(int rank, IntPtr key, long length)

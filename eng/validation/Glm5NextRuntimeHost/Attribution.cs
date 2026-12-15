@@ -55,7 +55,8 @@ internal static class Attribution
                 string text = $"[poolpeak] at {DateTime.UtcNow:HH:mm:ss.f} VmRSS {Mib(rss)} RssAnon {Mib(status.GetValueOrDefault("RssAnon"))} " +
                     $"RssFile {Mib(status.GetValueOrDefault("RssFile"))} RssShmem {Mib(status.GetValueOrDefault("RssShmem"))} MiB; " +
                     $"GC heap {Mib(gc.HeapSizeBytes)} committed {Mib(gc.TotalCommittedBytes)} MiB; pool resident {Mib(poolResident)} of " +
-                    $"{Mib(poolOutstanding)} MiB (outstanding + held); {Malloc()}\n" + SiteLines("[poolpeak]", sites, 14);
+                    $"{Mib(poolOutstanding)} MiB (outstanding + held); {Malloc()}\n" + Graphs().Replace("[graphs]", "[poolpeak] graphs") + "\n" +
+                    SiteLines("[poolpeak]", sites, 14);
                 lock (s_peakLock)
                 {
                     s_peakRss = rss;
@@ -92,7 +93,7 @@ internal static class Attribution
         lock (s_peakLock) peak = s_peak;
         var byChurn = new List<GgmlHostPoolSite>(now);
         byChurn.Sort((a, b) => b.AllocatedBytes.CompareTo(a.AllocatedBytes));
-        return SiteLines("[poolsites]", now, 20) + "\n" + SiteLines("[poolchurn]", byChurn, 12) + "\n" + $"[mallinfo] {Malloc()}\n" + peak + "\n" +
+        return SiteLines("[poolsites]", now, 20) + "\n" + SiteLines("[poolchurn]", byChurn, 12) + "\n" + $"[mallinfo] {Malloc()}; {Arenas()}\n" + Graphs() + "\n" + peak + "\n" +
                (s_ticks?.Report() ?? "[gcalloc] (not listening)");
     }
 
@@ -127,6 +128,61 @@ internal static class Attribution
             return "malloc n/a (" + ex.GetType().Name + ")";
         }
     }
+
+    /// <summary>glibc's arenas (malloc_info's heaps: the main arena and one a group of threads), their bytes in use and held.</summary>
+    private static string Arenas()
+    {
+        if (!OperatingSystem.IsLinux()) return "arenas n/a";
+        try
+        {
+            IntPtr stream = open_memstream(out IntPtr buffer, out nuint size);
+            if (stream == IntPtr.Zero) return "arenas n/a (open_memstream)";
+            int ok = malloc_info(0, stream);
+            fclose(stream);
+            string xml = Marshal.PtrToStringUTF8(buffer, checked((int)size)) ?? "";
+            free(buffer);
+            if (ok != 0) return "arenas n/a (malloc_info)";
+            int heaps = System.Text.RegularExpressions.Regex.Matches(xml, "<heap nr=").Count;
+            var current = System.Text.RegularExpressions.Regex.Matches(xml, "<system type=\"current\" size=\"(\\d+)\"/>");
+            // (The last "current" is the process's total over the heaps.)
+            return $"{heaps} arenas" + (current.Count > 0 ? $", system bytes {Mib(long.Parse(current[^1].Groups[1].Value))} MiB" : "");
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException)
+        {
+            return "arenas n/a (" + ex.GetType().Name + ")";
+        }
+    }
+
+    /// <summary>The GGML graphs alive by device: count, node slots (their contexts about 2 x 368 bytes a slot), replayable
+    /// (a CUDA graph instance each once it replays on ggml_cuda).</summary>
+    private static string Graphs()
+    {
+        var parts = new List<string>();
+        long graphs = 0, slots = 0, replayable = 0;
+        var census = GgmlBasicOps.LiveGraphCensus();
+        for (int r = 0; r < census.Length; r++)
+        {
+            if (census[r].Graphs == 0) continue;
+            graphs += census[r].Graphs;
+            slots += census[r].NodeSlots;
+            replayable += census[r].Replayable;
+            parts.Add($"device {r}: {census[r].Graphs} graphs ({census[r].Replayable} replayable), {census[r].NodeSlots} slots");
+        }
+        return $"[graphs] {graphs} alive ({replayable} replayable), {slots} node slots, contexts ~{Mib(slots * 2 * 368)} MiB; " +
+               string.Join("; ", parts);
+    }
+
+    [DllImport("libc", EntryPoint = "open_memstream")]
+    private static extern IntPtr open_memstream(out IntPtr buffer, out nuint size);
+
+    [DllImport("libc", EntryPoint = "malloc_info")]
+    private static extern int malloc_info(int options, IntPtr stream);
+
+    [DllImport("libc", EntryPoint = "fclose")]
+    private static extern int fclose(IntPtr stream);
+
+    [DllImport("libc", EntryPoint = "free")]
+    private static extern void free(IntPtr pointer);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MallInfo2
