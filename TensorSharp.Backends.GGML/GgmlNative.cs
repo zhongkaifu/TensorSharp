@@ -2067,6 +2067,8 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_HostMoeSeamGuards(long* output, int capacity);
         [LibraryImport(DllName)]
+        internal static partial long TSGgml_HostMoeSeamIoPasses();
+        [LibraryImport(DllName)]
         internal static partial int TSGgml_HostMoeInjectSeamFaults(int kind, int count);
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_HostExpertRows(IntPtr gate, IntPtr up, IntPtr down,

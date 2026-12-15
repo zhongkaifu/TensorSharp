@@ -3896,6 +3896,219 @@ namespace tsg
         return true;
     }
 
+    // ---- Discrete ggml_vulkan: a decode seam's transfers queued through pinned memory ----------------------------------
+    // ggml-vulkan's synchronous tensor_set / tensor_get on device-local memory each record a copy in a command buffer of their
+    // own on the transfer queue and block on a fence (ggml_vk_buffer_write_2d / _read_2d: vkWaitForFences, a sleeping wait);
+    // a tiered decode seam made six to eight of them (its ids, input and weights read, the tier plan's slots, weights and
+    // scales written, moe_out uploaded). From and into the device's pinned host memory (its host buffer type,
+    // ggml_vk_host_malloc) ggml_backend_tensor_get_async / _set_async record the copy in the backend's own compute command
+    // buffer instead, without a wait: a segment's reads join its submit and its one synchronize, the tier plan's writes go in
+    // front of the tier part's nodes and moe_out's upload in front of the next segment's (ggml_backend_vk_graph_compute opens
+    // every graph with a full barrier, behind which its nodes read what the copies wrote). The bytes are the same, so the
+    // results are. Decode and verify widths only (the prompt spans' transfers are a sliver of their work); one device
+    // (pinned memory belongs to device 0); TS_VULKAN_QUEUED_TRANSFERS=0 keeps the synchronous transfers (vulkan_queued_transfers).
+    bool vulkan_queued_transfers(ggml_backend_t backend)
+    {
+        if (g_backend_type != BACKEND_TYPE_VULKAN || backend == nullptr || tsg::g_device_count.load(std::memory_order_acquire) > 1)
+            return false;
+        const char* e = std::getenv("TS_VULKAN_QUEUED_TRANSFERS");
+        if (e != nullptr && e[0] == '0') return false;
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        return dev != nullptr && get_device_static_props(dev).type == GGML_BACKEND_DEVICE_TYPE_GPU;
+    }
+
+    namespace
+    {
+        constexpr int kSeamIoMaxRows = 64;
+        constexpr std::size_t kSeamIoAlign = 256;
+
+        struct SeamIoArena
+        {
+            std::mutex mutex;
+            ggml_backend_t backend = nullptr;
+            ggml_backend_buffer_t buffer = nullptr;
+            std::size_t size = 0;
+        };
+        SeamIoArena g_seam_io_arena;
+        std::atomic<long long> g_seam_io_passes{0};   // passes that queued their seams' transfers (TSGgml_HostMoeSeamIoPasses)
+
+        // ggml-vulkan frees its pinned allocations with its static instance at exit, after the device: a buffer still held
+        // then faults (as the prompt conveyor's halves did, 3c4e3a28). Freed first; skipped while a pass holds the arena.
+        void seam_io_arena_free_at_exit()
+        {
+            std::unique_lock<std::mutex> lock(g_seam_io_arena.mutex, std::try_to_lock);
+            if (!lock.owns_lock()) return;
+            if (g_seam_io_arena.buffer != nullptr) ggml_backend_buffer_free(g_seam_io_arena.buffer);
+            g_seam_io_arena.buffer = nullptr;
+            g_seam_io_arena.size = 0;
+            g_seam_io_arena.backend = nullptr;
+        }
+
+        std::size_t seam_io_round(std::size_t bytes) { return (bytes + kSeamIoAlign - 1) / kSeamIoAlign * kSeamIoAlign; }
+        std::size_t seam_io_bytes(const ggml_tensor* t) { return t != nullptr ? seam_io_round(ggml_nbytes(t)) : 0; }
+    }
+
+    struct HostMoeSeamIo
+    {
+        ggml_backend_t backend = nullptr;
+        ggml_backend_buffer_type_t device_buft = nullptr;
+        std::uint8_t* base = nullptr;
+        std::size_t size = 0, used = 0;
+        // The inputs read for the seam `pre` behind its segment (host_moe_seam_io_read), in the arena until the next seam.
+        const HostMoeSegment* pre = nullptr;
+        const std::int32_t* ids = nullptr;
+        const float* moe_in = nullptr;
+        const float* weights = nullptr;
+        const float* up_scales = nullptr;
+
+        void* take(std::size_t bytes)
+        {
+            bytes = seam_io_round(bytes);
+            if (used + bytes > size) return nullptr;
+            void* p = base + used;
+            used += bytes;
+            return p;
+        }
+
+        // A tensor ggml-vulkan's asynchronous copies take: one of the backend's own device buffers (its get/set_tensor_async
+        // assert the buffer type).
+        bool takes(const ggml_tensor* t) const
+        {
+            if (!host_moe_tensor_placed(t)) return false;
+            const ggml_tensor* b = t->view_src != nullptr ? t->view_src : t;
+            return ggml_backend_buffer_get_type(b->buffer) == device_buft;
+        }
+    };
+
+    namespace
+    {
+        thread_local HostMoeSeamIo* t_seam_io = nullptr;
+
+        // The pass's seam I/O, or null for the synchronous transfers: a discrete ggml_vulkan device alone, decode and verify
+        // widths, a pinned arena of the size the pass's widest seam needs.
+        bool seam_io_begin(HostMoeSeamIo& io, std::unique_lock<std::mutex>& hold, const std::vector<HostMoeSegment>& segments,
+                           ggml_backend_t backend)
+        {
+            if (segments.empty() || !vulkan_queued_transfers(backend))
+                return false;
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            std::size_t need = 0;
+            for (const HostMoeSegment& hm : segments)
+            {
+                if (hm.device_op || hm.io_wait) continue;
+                if (hm.seq_len > kSeamIoMaxRows) return false;
+                const std::size_t act = seam_io_round(static_cast<std::size_t>(hm.hidden) * hm.seq_len * sizeof(float));
+                const std::size_t routes = seam_io_round(static_cast<std::size_t>(hm.n_used) * hm.seq_len * sizeof(float));
+                need = std::max(need, 2 * act + 4 * routes + seam_io_bytes(hm.hot_slot) + seam_io_bytes(hm.hot_weight)
+                    + seam_io_bytes(hm.hot_scales) + seam_io_bytes(hm.hot_slot_b) + seam_io_bytes(hm.hot_weight_b));
+            }
+            if (need == 0) return false;
+            ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+            if (host_buft == nullptr) return false;
+            hold = std::unique_lock<std::mutex>(g_seam_io_arena.mutex);
+            SeamIoArena& a = g_seam_io_arena;
+            if (a.buffer != nullptr && (a.backend != backend || a.size < need))
+            {
+                // Nothing of the last pass is in flight (it ended on a synchronize), but another backend's might be.
+                if (a.backend != nullptr) sync_backend(a.backend);
+                ggml_backend_buffer_free(a.buffer);
+                a.buffer = nullptr;
+                a.size = 0;
+            }
+            if (a.buffer == nullptr)
+            {
+                static std::once_flag s_exit;
+                std::call_once(s_exit, [] { std::atexit(seam_io_arena_free_at_exit); });
+                const std::size_t size = std::max<std::size_t>(need, 1u << 20);
+                a.buffer = ggml_backend_buft_alloc_buffer(host_buft, size);
+                // ggml-vulkan falls back to an ordinary CPU buffer when it cannot pin: its copies would stage and wait.
+                if (a.buffer != nullptr && ggml_backend_buffer_get_type(a.buffer) != host_buft)
+                {
+                    ggml_backend_buffer_free(a.buffer);
+                    a.buffer = nullptr;
+                }
+                if (a.buffer == nullptr)
+                {
+                    static std::atomic<bool> warned{false};
+                    if (!warned.exchange(true))
+                        std::fprintf(stderr, "[host-moe] ggml_vulkan: no pinned host memory for the seams' transfers (%zu bytes); "
+                            "each seam reads and writes the device synchronously\n", size);
+                    hold.unlock();
+                    return false;
+                }
+                a.size = ggml_backend_buffer_get_size(a.buffer);
+                a.backend = backend;
+            }
+            io.backend = backend;
+            io.device_buft = ggml_backend_get_default_buffer_type(backend);
+            io.base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(a.buffer));
+            io.size = a.size;
+            io.used = 0;
+            return true;
+        }
+
+        // Queues the reads of a seam's inputs (ids, input, weights, up scales) behind the segment that produced them; the
+        // caller's synchronize completes them. A tensor without memory is left to host_moe_compute_segment's guards.
+        void host_moe_seam_io_read(HostMoeSeamIo& io, const HostMoeSegment& hm)
+        {
+            io.used = 0;
+            io.pre = nullptr;
+            io.ids = nullptr; io.moe_in = io.weights = io.up_scales = nullptr;
+            if (!io.takes(hm.sel_ids) || !io.takes(hm.moe_in) || !io.takes(hm.weights)
+                || (hm.up_scales != nullptr && !io.takes(hm.up_scales)))
+                return;
+            const std::size_t acts = static_cast<std::size_t>(hm.hidden) * hm.seq_len * sizeof(float);
+            const std::size_t routes = static_cast<std::size_t>(hm.n_used) * hm.seq_len * sizeof(float);
+            void* ids = io.take(routes);
+            void* x = io.take(acts);
+            void* w = io.take(routes);
+            void* s = hm.up_scales != nullptr ? io.take(routes) : nullptr;
+            if (ids == nullptr || x == nullptr || w == nullptr || (hm.up_scales != nullptr && s == nullptr))
+            {
+                io.used = 0;
+                return;
+            }
+            ggml_backend_tensor_get_async(io.backend, hm.sel_ids, ids, 0, routes);
+            ggml_backend_tensor_get_async(io.backend, hm.moe_in, x, 0, acts);
+            ggml_backend_tensor_get_async(io.backend, hm.weights, w, 0, routes);
+            if (s != nullptr) ggml_backend_tensor_get_async(io.backend, hm.up_scales, s, 0, routes);
+            io.pre = &hm;
+            io.ids = static_cast<const std::int32_t*>(ids);
+            io.moe_in = static_cast<const float*>(x);
+            io.weights = static_cast<const float*>(w);
+            io.up_scales = static_cast<const float*>(s);
+        }
+
+        // The seam's input `t` into `dst`: what host_moe_seam_io_read queued for this seam (complete since the caller's
+        // synchronize), else a synchronous read.
+        void seam_get(const HostMoeSegment& hm, const ggml_tensor* t, void* dst, std::size_t bytes)
+        {
+            const HostMoeSeamIo* io = t_seam_io;
+            const void* pre = nullptr;
+            if (io != nullptr && io->pre == &hm)
+                pre = t == hm.sel_ids ? static_cast<const void*>(io->ids) : t == hm.moe_in ? static_cast<const void*>(io->moe_in)
+                    : t == hm.weights ? static_cast<const void*>(io->weights) : t == hm.up_scales ? static_cast<const void*>(io->up_scales)
+                    : nullptr;
+            if (pre != nullptr) std::memcpy(dst, pre, bytes);
+            else ggml_backend_tensor_get(t, dst, 0, bytes);
+        }
+    }
+
+    long long host_moe_seam_io_passes() { return g_seam_io_passes.load(std::memory_order_relaxed); }
+
+    void host_moe_seam_set(ggml_tensor* t, const void* data, std::size_t bytes)
+    {
+        HostMoeSeamIo* io = t_seam_io;
+        void* p = io != nullptr && io->takes(t) ? io->take(bytes) : nullptr;
+        if (p == nullptr)
+        {
+            ggml_backend_tensor_set(t, data, 0, bytes);
+            return;
+        }
+        std::memcpy(p, data, bytes);
+        ggml_backend_tensor_set_async(io->backend, t, p, 0, bytes);
+    }
+
     bool host_moe_compute_segment(const HostMoeSegment& hm, std::vector<float>& out, const char* kernel_name,
                                   HostMoeStagedInputs* staged, bool allow_device_stream,
                                   void (*after_split)(void*), void* after_split_ctx)
@@ -3944,8 +4157,8 @@ namespace tsg
         }
 
         // The caller synchronized the segment that produced these, so the reads
-        // see its results.
-        ggml_backend_tensor_get(hm.sel_ids, s_ids.data(), 0, route_count * sizeof(std::int32_t));
+        // see its results (or the reads it queued behind it: seam_get).
+        seam_get(hm, hm.sel_ids, s_ids.data(), route_count * sizeof(std::int32_t));
         moe_routing_count(hm.gate_data, hm.num_experts, s_ids.data(), route_count);
 
         // A tier part the graph does not hold (its sum reaches no output the step computes, so the allocator placed none of
@@ -3968,8 +4181,8 @@ namespace tsg
             // Tiered layer: the accelerator computes the tier's routes from its
             // compact copy (in the next segment, or - tsm_hot - by the grouped
             // kernels the split encodes); only the rest run here.
-            ggml_backend_tensor_get(hm.moe_in, s_moe_in.data(), 0, act_count * sizeof(float));
-            ggml_backend_tensor_get(hm.weights, s_weights.data(), 0, route_count * sizeof(float));
+            seam_get(hm, hm.moe_in, s_moe_in.data(), act_count * sizeof(float));
+            seam_get(hm, hm.weights, s_weights.data(), route_count * sizeof(float));
             static thread_local std::vector<std::int32_t> s_cold_ids;
             static thread_local std::vector<float> s_cold_w;
             static thread_local std::vector<std::uint8_t> s_cold_pad;
@@ -4072,8 +4285,8 @@ namespace tsg
             return ok;
         }
 
-        ggml_backend_tensor_get(hm.moe_in, s_moe_in.data(), 0, act_count * sizeof(float));
-        ggml_backend_tensor_get(hm.weights, s_weights.data(), 0, route_count * sizeof(float));
+        seam_get(hm, hm.moe_in, s_moe_in.data(), act_count * sizeof(float));
+        seam_get(hm, hm.weights, s_weights.data(), route_count * sizeof(float));
         host_moe_need_note(hm, s_ids.data(), nullptr, hm.n_used, hm.seq_len);
         // The one-projection relu(up)^2 experts' per-route up scales: only the general host evaluation applies them (the
         // decode kernels take activations 0 and 2, so they decline these segments).
@@ -4089,7 +4302,7 @@ namespace tsg
                 return false;
             }
             s_up_scales.resize(route_count);
-            ggml_backend_tensor_get(hm.up_scales, s_up_scales.data(), 0, route_count * sizeof(float));
+            seam_get(hm, hm.up_scales, s_up_scales.data(), route_count * sizeof(float));
             up_scales = s_up_scales.data();
         }
 
@@ -4273,7 +4486,7 @@ namespace tsg
         // A segment whose result no output of the step reads has no placed moe_out (see host_moe_compute_segment).
         if (!host_moe_tensor_placed(hm.moe_out)) return;
         const std::size_t act_count = static_cast<std::size_t>(hm.hidden) * static_cast<std::size_t>(hm.seq_len);
-        ggml_backend_tensor_set(hm.moe_out, data, 0, act_count * sizeof(float));
+        host_moe_seam_set(hm.moe_out, data, act_count * sizeof(float));
     }
 
     void host_moe_zero_segment(const HostMoeSegment& hm)
@@ -4514,6 +4727,24 @@ namespace tsg
         };
         stage_next(next_host(0));
 
+        // Discrete ggml_vulkan: the seams' transfers queued through pinned memory (HostMoeSeamIo), installed for this thread's
+        // split and upload while the pass runs. The pass ends on a synchronize (an early return too), so no copy it queued
+        // outlives it or the arena's hold.
+        HostMoeSeamIo seam_io;
+        std::unique_lock<std::mutex> seam_io_hold;
+        const bool queued_io = !debug_this_call && !graph_node_profile_enabled()
+            && seam_io_begin(seam_io, seam_io_hold, segments, backend);
+        struct SeamIoScope
+        {
+            HostMoeSeamIo* prev; bool on; ggml_backend_t backend;
+            ~SeamIoScope() { if (!on) return; t_seam_io = prev; sync_backend(backend); }
+        } seam_io_scope{t_seam_io, queued_io, backend};
+        if (queued_io)
+        {
+            t_seam_io = &seam_io;
+            g_seam_io_passes.fetch_add(1, std::memory_order_relaxed);
+        }
+
         // An accelerator slice [a, b) of the graph. `wait`: the host reads what it wrote next, so it is complete on return,
         // a queued offload's own work included; otherwise it is submitted without a wait where the backend allows. Under
         // TS_GGML_NODE_PROFILE it runs profiled (synchronously). With `offload` the nodes the backend cannot run go the
@@ -4610,11 +4841,23 @@ namespace tsg
                 }
                 continue;
             }
-            if (end > begin)
+            // Queued I/O: the seam's inputs read behind its segment, one synchronize for both.
+            const bool read_behind = queued_io && seg < segments.size() && !segments[seg].io_wait;
+            if (end > begin || read_behind)
             {
                 const auto t_gpu = s_pass_timing ? pass_clock::now() : pass_clock::time_point{};
-                if (!run_slice(begin, end, /*wait*/ true))
+                if (end > begin && !run_slice(begin, end, /*wait*/ !read_behind))
                     return false;
+                if (read_behind)
+                {
+                    host_moe_seam_io_read(seam_io, segments[seg]);
+                    sync_backend(backend);
+                    if (offload != nullptr && offload->finish != nullptr && !offload->finish(offload->ctx))
+                    {
+                        set_last_error(std::string(kernel_name) + ": a node the host-MoE segment offloaded failed on the device.");
+                        return false;
+                    }
+                }
                 if (s_pass_timing) s_acc_gpu += ms_since(t_gpu);
             }
             begin = end;
@@ -4654,6 +4897,15 @@ namespace tsg
                 const int next_end = seg + 1 < seg_end.size() ? seg_end[seg + 1] : ggml_graph_n_nodes(graph);
                 for (int i = end; i < next_end; ++i)
                     if (ggml_graph_node(graph, i) == hm.hot_out) { hot.end = i + 1; break; }
+                // Queued I/O (ggml_vulkan, whose offload runs a stretch and waits): a tier part none of whose nodes the
+                // offload takes is submitted without a wait behind the plan's copies, and runs beside the host's routes.
+                if (queued_io && hot.offload != nullptr && !hot.offload->queued && hot.end > hot.begin)
+                {
+                    bool offloaded = false;
+                    for (int i = hot.begin; i < hot.end && !offloaded; ++i)
+                        offloaded = hot.offload->wants(ggml_graph_node(graph, i), hot.offload->ctx);
+                    if (!offloaded) hot.offload = nullptr;
+                }
             }
             auto launch_hot = [](void* p) {
                 auto* h = static_cast<HotLaunch*>(p);
@@ -5016,6 +5268,13 @@ extern "C"
     TSG_EXPORT void TSGgml_MoeWholeLayerPromptMode(int mode)
     {
         tsg::g_whole_layer_prompt_override.store(mode < 0 ? -2 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+    }
+
+    // Passes whose host-MoE seams queued their transfers through pinned memory (discrete ggml_vulkan: HostMoeSeamIo),
+    // process total.
+    TSG_EXPORT long long TSGgml_HostMoeSeamIoPasses()
+    {
+        return tsg::host_moe_seam_io_passes();
     }
 
     // The host-MoE seams' memory guards (tsg::host_moe_seam_count): layers computed untiered because the step's graph held

@@ -2228,6 +2228,14 @@ namespace TensorSharp.GGML
             return values;
         }
 
+        /// <summary>Passes whose host-MoE seams queued their transfers through pinned memory instead of waiting on each (a discrete
+        /// ggml_vulkan device; TSGgml_HostMoeSeamIoPasses), process total. -1 where the native library lacks the export.</summary>
+        public static long HostMoeSeamIoPasses()
+        {
+            try { return GgmlNative.TSGgml_HostMoeSeamIoPasses(); }
+            catch (EntryPointNotFoundException) { return -1; }
+        }
+
         /// <summary>Host-MoE seam faults a test can force (TSGgml_HostMoeInjectSeamFaults).</summary>
         public enum HostMoeSeamFault
         {

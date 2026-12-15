@@ -755,8 +755,8 @@ namespace tsg
         else
 #endif
         {
-        ggml_backend_tensor_set(hm.hot_slot, s_slots.data(), 0, routes * sizeof(std::int32_t));
-        ggml_backend_tensor_set(hm.hot_weight, s_hot_w.data(), 0, routes * sizeof(float));
+        host_moe_seam_set(hm.hot_slot, s_slots.data(), routes * sizeof(std::int32_t));
+        host_moe_seam_set(hm.hot_weight, s_hot_w.data(), routes * sizeof(float));
         if (hm.hot_scales != nullptr)
         {
             static thread_local std::vector<float> slot_scales;
@@ -773,13 +773,13 @@ namespace tsg
                         values[slot] = expert >= 0 ? hm.expert_scales[i][expert] : 1.0f;
                     }
             }
-            ggml_backend_tensor_set(hm.hot_scales, slot_scales.data(), 0, ggml_nbytes(hm.hot_scales));
+            host_moe_seam_set(hm.hot_scales, slot_scales.data(), ggml_nbytes(hm.hot_scales));
         }
         }
         if (hm.hot_b > 0)
         {
-            ggml_backend_tensor_set(hm.hot_slot_b, s_slots_b.data(), 0, routes_b * sizeof(std::int32_t));
-            ggml_backend_tensor_set(hm.hot_weight_b, s_hot_w_b.data(), 0, routes_b * sizeof(float));
+            host_moe_seam_set(hm.hot_slot_b, s_slots_b.data(), routes_b * sizeof(std::int32_t));
+            host_moe_seam_set(hm.hot_weight_b, s_hot_w_b.data(), routes_b * sizeof(float));
         }
 
         cold_ids.clear();

@@ -1320,6 +1320,48 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>
+    /// On a discrete ggml_vulkan device a tiered pass's seams queue their transfers through pinned memory (ggml_ops_moe.cpp,
+    /// HostMoeSeamIo): a seam's ids, input and weights read behind its segment and waited for with it, the tier plan's slots and
+    /// weights and moe_out's upload written in front of the nodes that read them, the tier part submitted without a wait beside
+    /// the host's routes - where each transfer had waited on a fence of its own. The same bytes move, so V4.1's prompt and
+    /// decode rows with fixed slots for half the experts (the host computing the other routes, V4.1's own graph ops on the host
+    /// between the slices) are bit for bit those of the synchronous transfers (TS_VULKAN_QUEUED_TRANSFERS=0), and every step queued
+    /// them.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void TieredSeamsQueueTheirTransfersBitForBitOnGgmlVulkan()
+    {
+        const BackendType backend = BackendType.GgmlVulkan;
+        int[] prompt = DeepSeekGoldens.Tokens(6, 0x51A7u);
+        int[] next = DeepSeekGoldens.Tokens(6, 0x7A11E5u);
+        bool integrated = false;
+        List<float[]> Rows(bool queued, out long passes)
+        {
+            using var env = new NativeEnvScope();
+            env.Set("TS_VULKAN_QUEUED_TRANSFERS", queued ? null : "0");
+            using IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+            using StandardDecoderModel model = Create("v41", null, backend, _dir);
+            Assert.True(model.RegisterExpertTiersForTests(Dsv41PrefillSplitFixture.Experts / 2, 0) > 0, "no layer took a tier");
+            integrated = GgmlBasicOps.IsActiveDeviceIntegrated();
+            long before = GgmlBasicOps.HostMoeSeamIoPasses();
+            var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+            foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+            passes = before < 0 ? -1 : GgmlBasicOps.HostMoeSeamIoPasses() - before;
+            return rows;
+        }
+        List<float[]> queuedRows = Rows(true, out long queuedPasses);
+        List<float[]> waitedRows = Rows(false, out _);
+        output.WriteLine($"v41 on {backend} (integrated {integrated}): {queuedPasses} passes queued their seams' transfers over "
+            + $"{1 + next.Length} steps");
+        // An integrated device's memory is the host's: its transfers are plain copies, so nothing is queued there.
+        if (queuedPasses >= 0 && !integrated)
+            Assert.True(queuedPasses >= 1 + next.Length, $"only {queuedPasses} passes queued their transfers over {1 + next.Length} steps");
+        for (int i = 0; i < queuedRows.Count; i++)
+            Assert.True(queuedRows[i].AsSpan().SequenceEqual(waitedRows[i]),
+                $"row {i} differs between queued and synchronous seam transfers (relL2 {RelL2(queuedRows[i], waitedRows[i]):E3})");
+    }
+
+    /// <summary>
     /// Forced allocation and placement failures at the host-MoE seams (TSGgml_HostMoeInjectSeamFaults) of a tiered V4.1
     /// prompt and its decode steps on ggml_cuda: a step graph without the tier part, the prompt conveyor's device staging
     /// and the MoE-stream graphs failing to allocate each take their fallback and answer as the unhindered model does

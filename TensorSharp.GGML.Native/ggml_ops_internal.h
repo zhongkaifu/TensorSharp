@@ -1768,6 +1768,17 @@ namespace tsg
     void host_moe_decode_counters(long long* ns, long long* calls, long long* slots);
     void host_moe_upload_segment(const HostMoeSegment& hm, const float* data);
     void host_moe_zero_segment(const HostMoeSegment& hm);
+    // A discrete ggml_vulkan device alone (pinned memory belongs to device 0): the host's round trips between graph slices
+    // (host-MoE seams, TensorSharp's own graph ops on the host) queue their transfers through pinned memory on the backend's
+    // own command buffer instead of waiting on a fence each. TS_VULKAN_QUEUED_TRANSFERS=0 keeps the synchronous transfers.
+    bool vulkan_queued_transfers(ggml_backend_t backend);
+    // A seam's write of `bytes` of `data` into `t` at offset 0 (the tier plan: slots, weights, scales). While a pass on a
+    // discrete ggml_vulkan device queues its seams' transfers (host_moe_execute_segments, vulkan_queued_transfers) it goes
+    // through pinned memory into the backend's command buffer, in front of the nodes that read it; else
+    // ggml_backend_tensor_set.
+    void host_moe_seam_set(ggml_tensor* t, const void* data, std::size_t bytes);
+    // Passes that queued their seams' transfers so (process total; TSGgml_HostMoeSeamIoPasses).
+    long long host_moe_seam_io_passes();
 
     // Memoized static device properties. ggml_backend_dev_get_props also
     // refreshes free/total device memory, which some backends answer with an
