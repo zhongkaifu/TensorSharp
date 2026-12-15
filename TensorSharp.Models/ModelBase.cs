@@ -1742,12 +1742,12 @@ namespace TensorSharp.Models
         /// a download and a wait before every prompt step. Default: on the device.</summary>
         protected virtual bool EmbedsPromptRowsOnHost => false;
 
-        protected Tensor Embedding(int[] tokens) => Embedding(tokens, null);
+        protected Tensor Embedding(int[] tokens) => EmbeddingInto(tokens, null);
 
         /// <summary><see cref="Embedding(int[])"/> into <paramref name="into"/> ([tokens, hidden] F32, written whole) where the
         /// rows are gathered on a GGML backend (a caller's reused buffer: returned, and the caller marks it written); else a new
         /// tensor, as without one.</summary>
-        protected unsafe Tensor Embedding(int[] tokens, Tensor into)
+        protected unsafe Tensor EmbeddingInto(int[] tokens, Tensor into)
         {
             int dim = Config.HiddenSize;
             if (into != null && (into.DimensionCount != 2 || into.ElementType != DType.Float32 || into.Sizes[0] != tokens.Length

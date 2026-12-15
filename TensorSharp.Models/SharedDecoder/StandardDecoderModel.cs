@@ -901,7 +901,7 @@ namespace TensorSharp.Models
             // A tensor-parallel prompt step's rows go into a step-sized buffer kept from step to step (StepRowBuffer).
             if (!_rankGraphs || !IsGgmlBackend || tokens.Length <= SmallChunkRows) return Embedding(tokens);
             Tensor into = StepRowBuffer(StepRows.Embedded, _allocator, tokens.Length, Config.HiddenSize);
-            Tensor rows = Embedding(tokens, into);
+            Tensor rows = EmbeddingInto(tokens, into);
             if (ReferenceEquals(rows, into)) HostWritten(rows);
             else into.Dispose();
             return rows;
