@@ -11,6 +11,11 @@ dotnet eng/validation/GlmDistributedFixture/bin/Release/net11.0/GlmDistributedFi
 dotnet build eng/validation/DeepSeek41DistributedProbe -c Release -p:TensorSharpSkipGgmlNative=true -p:TensorSharpSkipMlxNative=true
 ```
 
+`GlmDistributedFixture DIR serving` writes instead the frozen goldens' production-width `glm5next` fixture (the
+`g5n` geometry: 2,048-token context, indexer top-k 64) with image placeholder tokens and the NextN block, beside the
+synthetic GLM-OCR mmproj: the files a synthetic end-to-end run of the real server and CLI loads (text, images,
+n-gram and NextN speculation, multi-turn reuse, concurrent requests).
+
 Use a fresh output directory for each run and the matching TensorSharp native
 library. Keep upstream ggml unchanged. The generic `DeepSeek41DistributedProbe`
 also accepts this GLM fixture through the public model factory. For example,
