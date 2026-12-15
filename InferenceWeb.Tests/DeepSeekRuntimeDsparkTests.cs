@@ -1107,6 +1107,65 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>
+    /// The automatic plan on a discrete ggml_vulkan device takes whole host layers - the trailing layers the device holds stay,
+    /// the layers an explicit <c>--n-cpu-moe</c> would name run on the host - when the host's page cache cannot hold the
+    /// experts a tiered plan would leave on the host (DeepSeek V4.1 GSQ-RCO IQ2_XXS on an A40 in a 55 GB cgroup: 93 GiB of them,
+    /// read from disk at every token), and records both byte counts; with the room it plans tiers as before; an explicit
+    /// offload is left as named. The host's memory and the device's resident layers are test seams.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void AutoPlanTakesWholeLayersWhereThePageCacheCannotHoldTheTieredExpertsOnGgmlVulkan() => AutoPlanHostMemory(BackendType.GgmlVulkan);
+
+    /// <summary><see cref="AutoPlanTakesWholeLayersWhereThePageCacheCannotHoldTheTieredExpertsOnGgmlVulkan"/>'s plan on ggml_cuda
+    /// is left to the device: its tiered plan won every measure on the same host (DeepSeek V4.1, A40, 55 GB cgroup: decode 9.55
+    /// against 5.30 tok/s, text_short TTFT 17.4 against 44.1 s), so the host's memory changes nothing there.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void AutoPlanKeepsTiersWhateverTheHostsMemoryOnGgmlCuda() => AutoPlanHostMemory(BackendType.GgmlCuda);
+
+    private void AutoPlanHostMemory(BackendType backend)
+    {
+        const int resident = 2;
+        StandardDecoderModel.PlanResidentExpertLayersForTests.Value = resident;
+        try
+        {
+            // 1 MiB available: past the process's headroom, no room for any host expert.
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = 1L << 20;
+            using (StandardDecoderModel model = Create("v41", null, backend, _dir))
+            {
+                if (backend == BackendType.GgmlVulkan && GgmlBasicOps.IsActiveDeviceIntegrated())
+                    return;   // an integrated device shares the host's memory: no discrete plan
+                var held = model.WholeLayersForHostMemory;
+                if (backend == BackendType.GgmlCuda)
+                {
+                    Assert.True(held == null, $"{backend}: the host's memory changed the plan");
+                    return;
+                }
+                bool[] onHost = model.ExpertOnHostForTests;
+                Assert.True(held is { HostExpertBytes: > 0, RoomBytes: 0 }, $"{backend}: the plan did not take whole layers for the host's memory");
+                Assert.NotNull(onHost);
+                int n = onHost.Length;
+                Assert.True(onHost.Take(n - resident).All(h => h), $"{backend}: a leading layer's experts are not on the host");
+                Assert.True(onHost.Skip(n - resident).All(h => !h), $"{backend}: a trailing layer's experts left the device");
+                output.WriteLine($"{backend}: no room: whole layers 0..{n - resident - 1} on the host ({held.Value.HostExpertBytes:N0} bytes of experts)");
+            }
+            // Room for every host expert: the tiered plan is tried as before.
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = 1L << 50;
+            using (StandardDecoderModel model = Create("v41", null, backend, _dir))
+                Assert.True(model.WholeLayersForHostMemory == null, $"{backend}: the plan took whole layers for a host with room");
+            // An explicit offload is left as named.
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = 1L << 20;
+            using (MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests())
+            using (StandardDecoderModel model = Create("v41", null, backend, _dir))
+                Assert.True(model.WholeLayersForHostMemory == null, $"{backend}: the host's memory changed an explicit offload");
+        }
+        finally
+        {
+            StandardDecoderModel.PlanResidentExpertLayersForTests.Value = null;
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = null;
+        }
+    }
+
+    /// <summary>
     /// A host-MoE seam never reads or writes a step-graph tensor without memory (ggml aborts the process there: "tensor
     /// buffer not set"). DeepSeek V4.1 on an A40 (tiers on all 40 layers) aborted in host_moe_split_hot_routes at four
     /// concurrent requests: a prompt piece before YOCO's replay start runs the later layers over one kept row, the step needs

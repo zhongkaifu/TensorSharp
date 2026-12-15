@@ -22,6 +22,25 @@ namespace TensorSharp.Models
     /// </summary>
     internal static class ExpertPlacementPlanner
     {
+        /// <summary>
+        /// Whether the host's page cache can hold <paramref name="hostExpertBytes"/> of routed experts that a tiered plan
+        /// would leave on the host. Its room (<paramref name="roomBytes"/>) is the host's available memory - the memory
+        /// cgroup's limit, else MemAvailable, less what the cgroup holds that the kernel cannot reclaim
+        /// (<see cref="MappedTableWarm.HostMemoryAvailable"/>) - less what the rest of the process takes after the plan
+        /// (<see cref="MappedTableWarm.Headroom"/>). An unknown reading (<paramref name="hostAvailableBytes"/> 0 or less): they
+        /// fit, and the plan stays as it was.
+        /// </summary>
+        internal static bool HostCacheHoldsExperts(long hostExpertBytes, long hostAvailableBytes, out long roomBytes)
+        {
+            if (hostAvailableBytes <= 0)
+            {
+                roomBytes = 0;
+                return true;
+            }
+            roomBytes = Math.Max(0, hostAvailableBytes - MappedTableWarm.Headroom);
+            return hostExpertBytes <= roomBytes;
+        }
+
         /// <summary>RAM the host keeps for itself - the OS, other processes, and
         /// the PLE table's hot pages - before any wired weight is counted.</summary>
         internal const long HostReserveFloorBytes = 8L << 30;

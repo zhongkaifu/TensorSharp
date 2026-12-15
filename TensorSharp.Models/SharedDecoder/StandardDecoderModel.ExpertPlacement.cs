@@ -383,34 +383,76 @@ namespace TensorSharp.Models
         /// tier of the same bytes.</summary>
         private void PlanCuda(int n)
         {
-            if (!GgmlBasicOps.TryGetDeviceMemoryInfo(out long free, out long total) || total <= 0)
-                return;
             var layerBytes = new long[n];
+            long allExperts = 0;
             for (int l = 0; l < n; l++)
-                layerBytes[l] = _moeLayer[l] ? LayerExpertBytes(l) : 0;
-            // The caches and float weights were filled on the host; their first device bindings are still to come, and the
-            // file-backed weights go up with the routed experts after this plan.
-            long pending = checked(CacheBytes() + _pendingDraftBytes + DeviceBoundFloatBytes()
-                + DeferredWeightFileBytes(GgmlBasicOps.GetActiveRank()));
-            long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total), allExperts = 0;
-            foreach (long b in layerBytes) allExperts += b;
-            // Experts that fit beside everything else stay whole on the device: the plan's scratch reserve is Flash Next's
-            // prompt arena, and on a 24 GB slice it offloaded 5 of Qwen3.6-35B-A3B's 40 layers that run whole there
-            // (decode 73.6 against 85.9 tok/s on an RTX PRO 6000 MIG slice).
-            if (allExperts + pending + headroom <= free)
-                return;
-            int resident = PlanCudaDeviceExpertLayers(layerBytes, pending, free, headroom, 0);
+                allExperts += layerBytes[l] = _moeLayer[l] ? LayerExpertBytes(l) : 0;
+            int resident;
+            long free = 0;
+            if (PlanResidentExpertLayersForTests.Value is int forced)
+                resident = forced;
+            else
+            {
+                if (!GgmlBasicOps.TryGetDeviceMemoryInfo(out free, out long total) || total <= 0)
+                    return;
+                // The caches and float weights were filled on the host; their first device bindings are still to come, and the
+                // file-backed weights go up with the routed experts after this plan.
+                long pending = checked(CacheBytes() + _pendingDraftBytes + DeviceBoundFloatBytes()
+                    + DeferredWeightFileBytes(GgmlBasicOps.GetActiveRank()));
+                long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total);
+                // Experts that fit beside everything else stay whole on the device: the plan's scratch reserve is Flash Next's
+                // prompt arena, and on a 24 GB slice it offloaded 5 of Qwen3.6-35B-A3B's 40 layers that run whole there
+                // (decode 73.6 against 85.9 tok/s on an RTX PRO 6000 MIG slice).
+                if (allExperts + pending + headroom <= free)
+                    return;
+                resident = PlanCudaDeviceExpertLayers(layerBytes, pending, free, headroom, 0);
+            }
             if (resident >= n)
                 return;
             long vram = 0;
             for (int l = n - resident; l < n; l++) vram += layerBytes[l];
-            if (TryPlanExpertTiers(vram, long.MaxValue, unified: false))
+            // Discrete ggml_vulkan: a tier keeps every layer's most-routed experts and leaves the host the rest, which a host whose
+            // page cache cannot hold them reads from disk at every token; whole layers leave the host the most-routed experts of
+            // theirs too, which stay cached. DeepSeek V4.1 GSQ-RCO IQ2_XXS on an A40 in a 55 GB cgroup (93 GiB of host experts
+            // either way): the tiered plan read 180-660 MB a decode token from disk against 86-115 MB and decoded 3.0-3.1
+            // against 3.75-3.95 tok/s; with the whole-layer prompt conveyor its prompts are within ~20% of the tier's (text_short
+            // TTFT 27 s against 25, an 8K prompt 104 s against 84). Not ggml_cuda: on the same host and model its tiered plan won
+            // everything (ABBA x3: decode 9.55 against 5.30 tok/s, text_short TTFT 17.4 against 44.1 s, an 8K prompt 48 against
+            // 162 s), so the host's memory leaves its plan as it was.
+            long hostExperts = allExperts - vram;
+            string why = null;
+            if (_backend == BackendType.GgmlVulkan
+                && !ExpertPlacementPlanner.HostCacheHoldsExperts(hostExperts, HostMemoryAvailableForTests.Value ?? MappedTableWarm.HostMemoryAvailable(),
+                    out long room))
+            {
+                WholeLayersForHostMemory = (hostExperts, room);
+                why = $"a tiered plan would leave {Gb(hostExperts)} of experts on the host, past the {Gb(room)} its page cache can "
+                    + "hold, so whole layers run there";
+                // An explicit offload records the routing; so does this one (the profile a larger host's tiers rank by).
+                AttachRoutingProfile(Config.Architecture, _numExperts);
+            }
+            else if (TryPlanExpertTiers(vram, long.MaxValue, unified: false))
                 return;
             _expertOnHost = new bool[n];
             for (int l = 0; l < n - resident; l++) _expertOnHost[l] = _moeLayer[l];
             ReportExpertPlacement("planned", $"{(_backend == BackendType.GgmlVulkan ? "Vulkan" : "CUDA")} free {Gb(free)}, reserved scratch "
-                + $"{Gb(DeviceScratchBytes)}; --n-cpu-moe N overrides");
+                + $"{Gb(DeviceScratchBytes)}{(why != null ? "; " + why : "")}; --n-cpu-moe N overrides");
         }
+
+        /// <summary>Tests: the host's available memory in bytes (<see cref="MappedTableWarm.HostMemoryAvailable"/>'s reading) for
+        /// the plans this flow makes.</summary>
+        internal static readonly System.Threading.AsyncLocal<long?> HostMemoryAvailableForTests = new();
+
+        /// <summary>Tests: the trailing MoE layers whose experts the device holds, in place of the plan's sizing to the device's
+        /// free memory (<see cref="PlanCuda"/>).</summary>
+        internal static readonly System.Threading.AsyncLocal<int?> PlanResidentExpertLayersForTests = new();
+
+        /// <summary>Set when <see cref="PlanCuda"/> took whole host layers on a discrete ggml_vulkan device because the host's page
+        /// cache cannot hold the experts a tiered plan would leave there: those bytes and the cache's room.</summary>
+        internal (long HostExpertBytes, long RoomBytes)? WholeLayersForHostMemory { get; private set; }
+
+        /// <summary>Tests: whether each layer's routed experts run on the host (null: no plan offloaded any).</summary>
+        internal bool[] ExpertOnHostForTests => _expertOnHost;
 
         /// <summary>
         /// A tensor executor on one discrete device (direct CUDA), planned before residency, whose preload uploads every
