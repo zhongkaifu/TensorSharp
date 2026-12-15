@@ -134,7 +134,10 @@ namespace TensorSharp.Models
             int step = Math.Min(remaining, PipelinedSoloStepTokens);
             int rest = remaining - step;
             if (rest > 0 && rest <= PipelinedSoloStepTokens / 4) step = remaining;
-            if (step <= own || !PipelinesPrompt(step - 1)) return own;
+            // On direct CUDA a chunk narrower than its own step (a family's measured rule, PipelinedPromptChunkRows, or
+            // TS_PIPELINED_CHUNK) pipelines a prompt that step would have taken whole; otherwise the chunks are the step.
+            int whole = _backend == BackendType.Cuda && PipelinedChunkRows(step - 1) is > 0 and int chunk && chunk < own ? chunk : own;
+            if (step <= whole || !PipelinesPrompt(step - 1)) return own;
             // The step it would have had: its own, else the scheduler's (the refill's chunk where no engine said).
             _pipelinedSoloFallbackRows = own > 0 ? own : _schedulerSoloStepTokens > 0 ? _schedulerSoloStepTokens : PromptChunkTokens;
             return step;
@@ -810,7 +813,8 @@ namespace TensorSharp.Models
         /// other step rents: kept, they piled up in the cache to its budget, a quarter of the device (Qwen3.8-27B on an RTX PRO
         /// 4500 after 6.6K, 24K, 47K and 69K-token prompts: 2-3.5 GB in 40-odd sizes, beside the conversations), and on WDDM
         /// that pushed the next conversation's slot into shared system memory (issue #383). The device is idle, and the frees go
-        /// a slice at a time, so a request that arrives waits for one slice at most. On a device this model manages only.
+        /// a slice at a time, so a request that arrives waits for one slice at most. On a device this model manages, and on each
+        /// stage device of a direct-CUDA layer split (<see cref="IdleTrimAllocators"/>).
         /// </summary>
         /// <returns>True while blocks are left to give back (the next idle slice goes on): a slice frees for at most
         /// <see cref="SpareSliceTicks"/>, since each cuMemFree synchronizes (about 0.7 ms on an RTX PRO 4500) and a request
@@ -818,28 +822,59 @@ namespace TensorSharp.Models
         private bool TrimCacheWhenIdle()
         {
             if (!_trimCacheWhenIdle) return false;
-            if (!DeviceRoomManaged || DeviceRoomForTests != null || _allocator is not TensorSharp.Cuda.CudaAllocator cuda)
+            TensorSharp.Cuda.CudaAllocator[] devices = IdleTrimAllocators();
+            if (devices == null)
             {
                 _trimCacheWhenIdle = false;
                 return false;
             }
+            // Each device gives back its own blocks for at most a slice (a layer split's devices at once, each on its own thread:
+            // every cuMemFree waits for its device only).
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            long over = cuda.ReclaimableBytes - PromptStepBytes;
-            bool freed = false;
-            while (over > 0 && System.Diagnostics.Stopwatch.GetTimestamp() - start < SpareSliceTicks)
+            int freedAny = 0, leftAny = 0;
+            void Trim(TensorSharp.Cuda.CudaAllocator cuda)
             {
-                long got = cuda.TrimLargeCache(Math.Min(over, IdleTrimChunkBytes));
-                if (got <= 0) break;
-                freed = true;
-                over -= got;
+                long over = cuda.ReclaimableBytes - PromptStepBytes;
+                while (over > 0 && System.Diagnostics.Stopwatch.GetTimestamp() - start < SpareSliceTicks)
+                {
+                    long got = cuda.TrimLargeCache(Math.Min(over, IdleTrimChunkBytes));
+                    if (got <= 0) return;
+                    System.Threading.Volatile.Write(ref freedAny, 1);
+                    over -= got;
+                }
+                if (over > 0) System.Threading.Volatile.Write(ref leftAny, 1);
             }
+            if (devices.Length == 1) Trim(devices[0]);
+            else System.Threading.Tasks.Parallel.ForEach(devices, Trim);
+            bool freed = freedAny != 0, left = leftAny != 0;
             if (freed)
             {
                 IdleCacheTrims++;
                 NoteDeviceMemoryChanged();
             }
-            if (over <= 0 || !freed) _trimCacheWhenIdle = false;
+            if (!left || !freed) _trimCacheWhenIdle = false;
             return _trimCacheWhenIdle;
+        }
+
+        /// <summary>
+        /// The allocators an idle engine gives cached blocks back on (<see cref="TrimCacheWhenIdle"/>): the one device this model
+        /// manages, or on direct CUDA each whole-layer stage's device (a layer split of one rank a stage in this process). A
+        /// layer split's devices kept every prompt's activation sizes cached to the pool's budget, a quarter of each device:
+        /// GLM-5.3 Flash over four A40s held 35.9 GiB a device loaded and 44.7 after the serving bench's prompts (~512 to 16K,
+        /// C = 4, the multi-turn conversations), the legacy engine 38.2 (S6b, D65). Null where none is trimmed.
+        /// </summary>
+        private TensorSharp.Cuda.CudaAllocator[] IdleTrimAllocators()
+        {
+            if (DeviceRoomForTests != null) return null;
+            if (DeviceRoomManaged) return _allocator is TensorSharp.Cuda.CudaAllocator one ? new[] { one } : null;
+            if (_backend != BackendType.Cuda || _mesh is not { Stages: > 1, TensorParallel: 1 } || LayerSplitGroup != null) return null;
+            var devices = new TensorSharp.Cuda.CudaAllocator[_mesh.Stages];
+            for (int stage = 0; stage < devices.Length; stage++)
+            {
+                if (_mesh.Allocator(stage, 0) is not TensorSharp.Cuda.CudaAllocator cuda) return null;
+                devices[stage] = cuda;
+            }
+            return devices;
         }
 
         /// <summary>What one call of an idle trim asks the allocator for (a few blocks: each is a synchronizing cuMemFree).</summary>

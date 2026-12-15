@@ -2032,6 +2032,16 @@ namespace TensorSharp.Models
                         if (outputs.Captures != null)
                             for (int c = 0; c < outputs.Captures.Length; c++)
                                 if (outputs.Captures[c] >= 0) captures[c] = (float[])graph.Outputs[outputs.Captures[c]].Clone();
+                        // Tests: every stage's product taps, the step's first row of each (as a single device reads them).
+                        if (CaptureLayersForTests != null)
+                        {
+                            var products = s == 0 || ProductCapturesForTests == null
+                                ? new Dictionary<string, float[]>(StringComparer.Ordinal)
+                                : new Dictionary<string, float[]>(ProductCapturesForTests, StringComparer.Ordinal);
+                            if (_productTaps != null)
+                                foreach (var (name, tap) in _productTaps) products[name] = (float[])graph.Outputs[tap].Clone();
+                            ProductCapturesForTests = products;
+                        }
                         if (!last)
                         {
                             // An extra the run kept on the device goes on beside the rows (its host array was not written).
@@ -2565,8 +2575,13 @@ namespace TensorSharp.Models
         /// run into <see cref="ProductCapturesForTests"/>. Not inside a fused region, whose ops' results are not read.</summary>
         private Dictionary<string, int> _productTaps;
 
-        /// <summary>The last single-device step's product taps, by weight name (see <see cref="_productTaps"/>).</summary>
+        /// <summary>The last step's product taps, by weight name (see <see cref="_productTaps"/>): a single device's, or every
+        /// whole-layer stage's of a layer split.</summary>
         internal Dictionary<string, float[]> ProductCapturesForTests { get; private set; }
+
+        /// <summary>Tests: a loaded F32 weight's values, read back (null where the model holds no F32 weight of that name).</summary>
+        internal float[] WeightValuesForTests(string name)
+            => _weights.TryGetValue(name, out Tensor t) && t.ElementType == DType.Float32 ? t.GetElementsAsFloat(checked((int)t.ElementCount())) : null;
 
         /// <summary>Tests: the names <see cref="_productTaps"/> takes, by prefix (null: every one; empty: none). A tap reads an
         /// intermediate, so it keeps a backend from fusing that node with the next: tapping a part of a step narrows down

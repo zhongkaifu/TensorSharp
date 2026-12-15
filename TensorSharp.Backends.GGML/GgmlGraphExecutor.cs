@@ -209,6 +209,11 @@ namespace TensorSharp.GGML
         public bool TryZeroCachedHostState(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
             => Backend == GgmlBackendType.Cuda && GgmlBasicOps.TryZeroCachedCudaCopies(keys, lengths);
 
+        /// <summary>ggml-cuda and ggml-vulkan memset a device copy on its own device (ggml_backend_tensor_memset), however many
+        /// devices the model spans (a layer split's stages).</summary>
+        public bool TryZeroDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
+            => Backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan && GgmlBasicOps.TryZeroExistingDeviceCopies(keys, lengths);
+
         public bool TryZeroOwnedHostStorage(Storage storage, bool enabledForModel)
             => (_lazyRecurrentState || enabledForModel) && Backend == GgmlBackendType.Cuda
                 && storage is GgmlStorage ggml && ggml.TryZeroHostPages();

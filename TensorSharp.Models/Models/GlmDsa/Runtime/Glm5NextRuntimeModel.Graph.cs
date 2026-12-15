@@ -46,13 +46,26 @@ namespace TensorSharp.Models
         {
             if (IsNextNLayer(layer)) return base.EmitBlockInput(step, layer, stream, site, out context);
             string part = site == BlockSite.Mixer ? "attn" : "ffn";
-            (int pre, int post, int comb) = _hc.Gates(step, stream, LayerName(layer, $"hc_{part}_fn.weight"),
-                LayerName(layer, $"hc_{part}_scale.weight"), LayerName(layer, $"hc_{part}_base.weight"));
+            string fn = LayerName(layer, $"hc_{part}_fn.weight"), scale = LayerName(layer, $"hc_{part}_scale.weight"),
+                baseW = LayerName(layer, $"hc_{part}_base.weight"), norm = LayerName(layer, $"{part}_norm.weight");
+            // The site's read as one region (GraphFusion.SinkhornHcRead): an executor with kernels for it (direct CUDA: the legacy
+            // engine's two, its mixes' partial products and the gates, collapse and norm per row) runs it so; every other executor
+            // runs the ops (eleven launches a site on direct CUDA, S6b's profile: 48 against the legacy engine's 29 us).
+            bool region = !HcReadRegionDisabledForTests;
+            if (region)
+                step.BeginFused(GraphFusion.SinkhornHcRead, stackalloc[] { stream, step.Weight(fn), step.Weight(scale), step.Weight(baseW), step.Weight(norm) },
+                    stackalloc long[] { Config.HiddenSize, _hc.Streams, _hc.SinkhornIterations }, stackalloc[] { Config.Eps, _hc.Epsilon });
+            (int pre, int post, int comb) = _hc.Gates(step, stream, fn, scale, baseW);
+            int collapsed = _hc.Collapse(step, stream, pre);
+            int normed = step.RmsNorm(collapsed, norm);
+            if (region) step.EndFused(stackalloc[] { normed, post, comb });
             FrameOf(step).Hc[comb] = (post, comb);
             context = comb;
-            int collapsed = _hc.Collapse(step, stream, pre);
-            return step.RmsNorm(collapsed, LayerName(layer, $"{part}_norm.weight"));
+            return normed;
         }
+
+        /// <summary>Tests: every hyper-connection read runs as its ops (no <see cref="GraphFusion.SinkhornHcRead"/> region).</summary>
+        internal bool HcReadRegionDisabledForTests { get; set; }
 
         /// <summary>out · post + comb · streams (the legacy's build_hc_post); the NextN block's plain residual add.</summary>
         protected override int EmitBlockOutput(GraphStep step, int layer, int stream, BlockSite site, int context, int output)
@@ -90,10 +103,17 @@ namespace TensorSharp.Models
             int qkvAll = step.Op(GraphOp.Concat, [step.Op(GraphOp.Concat, [q, k], [0]), v], [0]);                 // [channels, rows]
 
             int decay = step.MatMul(LayerName(layer, "ssm_f_b.weight"), step.MatMul(LayerName(layer, "ssm_f_a.weight"), normed));
-            decay = step.Op(GraphOp.Add, decay, step.Weight(LayerName(layer, "ssm_dt.bias")));
-            decay = step.Op(GraphOp.Mul, step.Reshape(decay, d, heads, rows), step.Reshape(step.Weight(LayerName(layer, "ssm_a")), 1, heads, 1));
+            int dtBias = step.Weight(LayerName(layer, "ssm_dt.bias")), ssmA = step.Weight(LayerName(layer, "ssm_a"));
+            // One region (GraphFusion.KdaDecay): an executor with its kernel (direct CUDA) runs the five element-wise ops in one pass.
+            bool decayRegion = !KdaDecayRegionDisabledForTests;
+            if (decayRegion)
+                step.BeginFused(GraphFusion.KdaDecay, stackalloc[] { decay, dtBias, ssmA }, stackalloc long[] { d, heads },
+                    stackalloc[] { p.GateLowerBound });
+            decay = step.Op(GraphOp.Add, decay, dtBias);
+            decay = step.Op(GraphOp.Mul, step.Reshape(decay, d, heads, rows), step.Reshape(ssmA, 1, heads, 1));
             decay = step.Op(GraphOp.Sigmoid, step.Op(GraphOp.Scale, stackalloc[] { decay }, default, stackalloc[] { -1f }));
             int logDecay = step.Op(GraphOp.Scale, stackalloc[] { decay }, default, stackalloc[] { p.GateLowerBound });   // [d, heads, rows]
+            if (decayRegion) step.EndFused(stackalloc[] { logDecay });
             int betaAll = step.Op(GraphOp.Sigmoid, step.MatMul(LayerName(layer, "ssm_beta.weight"), normed));          // [heads, rows]
             int gateAll = step.MatMul(LayerName(layer, "ssm_g_b.weight"), step.MatMul(LayerName(layer, "ssm_g_a.weight"), normed));
             int convW = step.TensorWeight(step.Rank >= 0 ? _convKernelRanks[layer][step.RankIndex] : _convKernels[layer], p.ConvKernel, channels);
@@ -134,6 +154,9 @@ namespace TensorSharp.Models
             }
             return step.MatMul(LayerName(layer, "attn_output.weight"), output);
         }
+
+        /// <summary>Tests: the KDA decay runs as its ops on every executor (no <see cref="GraphFusion.KdaDecay"/> region).</summary>
+        internal bool KdaDecayRegionDisabledForTests { get; set; }
 
         /// <summary>The L2 norm's floor on q and k: x / max(|x|, 1e-6) (the reference's constant, not the model's eps).</summary>
         private const float KdaL2Eps = 1e-6f;
@@ -226,7 +249,7 @@ namespace TensorSharp.Models
             int rows = step.Rows, heads = StepHeads(step), lat = p.KvLora;
             int qb = step.MatMul(LayerName(layer, "attn_q_b.weight"), MlaOf(step, layer).QueryLowRank);              // [heads · keyMla, rows]
             int qNope = step.Cont(step.Permute(step.Reshape(qb, p.KeyMla, heads, rows), 0, 2, 1, 3));                // [keyMla, rows, heads]
-            int qLat = step.Op(GraphOp.MulMat, AbsorbedWeight(step, layer, "attn_k_b.weight"), qNope);               // [lat, rows, heads]
+            int qLat = LatentHeadProduct(step, layer, "attn_k_b.weight", qNope, p.KeyMla, lat);                       // [lat, rows, heads]
             q = step.Cont(step.Permute(qLat, 0, 2, 1, 3));                                                            // [lat, heads, rows]
             int latent = step.RmsNorm(step.MatMul(LayerName(layer, "attn_kv_a_mqa.weight"), x), LayerName(layer, "attn_kv_a_norm.weight"));
             k = step.Reshape(latent, lat, 1, rows);
@@ -253,13 +276,37 @@ namespace TensorSharp.Models
                     promptChunk: step.PromptChunks && step.Counts[s] > SmallChunkRows, exactF32: true)
                 : -1;
 
+        /// <summary>
+        /// One head-batched latent product (<c>attn_k_b</c> or <c>attn_v_b</c>, [in, out, heads]) of <paramref name="x"/> [in, rows,
+        /// heads]: on direct CUDA, a step of at most <see cref="LatentHeadBlockRows"/> rows (decode steps, verify windows) as the
+        /// checkpoint's Q8_0 blocks in groups of a head's rows with F32 operands (<see cref="KeepLatentHeadBlocks"/>; the CUDA
+        /// executor's grouped Q8_0 kernel: the same weight values as the F32 tensor, each row summed in one order at any row
+        /// count); every other step and backend, the F32 tensor's product (decision D19).
+        /// </summary>
+        private int LatentHeadProduct(GraphStep step, int layer, string weight, int x, long inDim, long outDim)
+        {
+            string blocks = LayerName(layer, weight) + LatentHeadBlocks;
+            if (_backend == BackendType.Cuda && step.Rows <= LatentHeadBlockRows && step.Degree == 1 && !LatentHeadBlocksDisabledForTests
+                && HasWeight(blocks))
+                return step.Op(GraphOp.MulMat, stackalloc[] { step.Reshape(step.Weight(blocks), inDim, outDim, Spec.Heads), x },
+                    stackalloc long[] { 0, 0, GraphProductPrecision.F32Operands });
+            // Every other step and backend: the absorbed weight as this step's rank reads it (S8's per-rank slices, D19's F32).
+            return step.Op(GraphOp.MulMat, AbsorbedWeight(step, layer, weight), x);
+        }
+
+        /// <summary>The most rows a step takes the latent head products from the Q8_0 blocks in (the grouped kernel's).</summary>
+        private const int LatentHeadBlockRows = 16;
+
+        /// <summary>Tests: the latent head products stay the F32 tensors' on direct CUDA.</summary>
+        internal bool LatentHeadBlocksDisabledForTests { get; set; }
+
         /// <summary>Each head's latent context through <c>attn_v_b</c>: [heads · value_length_mla, rows] for <c>attn_output</c>.</summary>
         protected override int EmitAttentionOutput(GraphStep step, int layer, int x, int attn)
         {
             Glm5NextSpec p = Spec;
             int rows = step.Rows, heads = StepHeads(step);
             int context = step.Cont(step.Permute(step.Reshape(attn, p.KvLora, heads, rows), 0, 2, 1, 3));          // [lat, rows, heads]
-            int values = step.Op(GraphOp.MulMat, AbsorbedWeight(step, layer, "attn_v_b.weight"), context);         // [vMla, rows, heads]
+            int values = LatentHeadProduct(step, layer, "attn_v_b.weight", context, p.KvLora, p.ValueMla);             // [vMla, rows, heads]
             return step.Reshape(step.Cont(step.Permute(values, 0, 2, 1, 3)), (long)heads * p.ValueMla, rows);
         }
 
@@ -284,8 +331,18 @@ namespace TensorSharp.Models
             int pools = (keys + ratio - 1) / ratio;
             PooledSelectionPlan plan = PooledSelectionPlanFor(step, s, ratio, keys, count, stridedKeys: false, poolsAtSelection: true);
             int ape = step.Weight(LayerName(layer, "indexer_compressor_ape.weight"));
-            int pooled = PooledKeysAtSelection(step, PooledKeyCache(step, layer, s), PooledKeyCacheFormat, step.Slots[s].Capacity,
+            int cache = PooledKeyCache(step, layer, s);
+            // The pool keys as one region (GraphFusion.SoftmaxGatedPoolKeys): an executor with a kernel for it (direct CUDA)
+            // pools every visible pool in one pass over the cached rows, where the ops gather the members, move them slot-major
+            // and run the softmax and sum as launches over every pool's four values (S6's depth profile: 13.6 ms of a 50 ms step
+            // at 8K keys, against the legacy engine's 0.3 ms); every other executor runs the ops.
+            bool region = !PoolKeysRegionDisabledForTests;
+            if (region)
+                step.BeginFused(GraphFusion.SoftmaxGatedPoolKeys, stackalloc[] { cache, plan.Members, ape },
+                    stackalloc long[] { d, ratio, pools, 2L * d }, default);
+            int pooled = PooledKeysAtSelection(step, cache, PooledKeyCacheFormat, step.Slots[s].Capacity,
                 2L * d, d, plan, pools, members => GraphPooledKeys.SoftmaxGated(step, members, d, ratio, pools, ape));
+            if (region) step.EndFused(stackalloc[] { pooled });
             MlaNodes nodes = MlaOf(step, layer);
             long first = step.First[s];
             int query = step.Sequences == 1 ? nodes.IndexerQuery
@@ -295,5 +352,9 @@ namespace TensorSharp.Models
             return EmitPooledSelection(step, mask, step.Reshape(query, d, heads, count), pooled, weights, plan, ratio, pools, p.IndexerTopK,
                 count, out _, out _);
         }
+
+        /// <summary>Tests: the pool keys run as their ops on every executor (no <see cref="GraphFusion.SoftmaxGatedPoolKeys"/>
+        /// region).</summary>
+        internal bool PoolKeysRegionDisabledForTests { get; set; }
     }
 }

@@ -2559,7 +2559,10 @@ namespace TensorSharp.Graph
                         if (nx[0] != a.Weight.Ne0 || nx[2] != groups[2] || nx[3] != 1)
                             throw new NotSupportedException($"product of a weight in {groups[2]} groups of [{a.Weight.Ne0}, {groups[1]}] with [{string.Join(",", nx)}]");
                         _paths.Products++;
-                        return new Value { Tensor = run.Keep(GroupedWeightProduct(a.Weight, groups[1], groups[2], T(1), run, exactRows)) };
+                        // The program's operand request holds for the groups' products too (an executor with a kernel that keeps them F32).
+                        ProductOperandsF32Requested = Ip(GraphOpParams.MulMat.Ip.SrcPrecision, 0) == GraphProductPrecision.F32Operands;
+                        try { return new Value { Tensor = run.Keep(GroupedWeightProduct(a.Weight, groups[1], groups[2], T(1), run, exactRows)) }; }
+                        finally { ProductOperandsF32Requested = false; }
                     }
                     // A product the program asks to reduce each column in one order whatever the columns beside it
                     // (GraphProductPrecision.ExactRows), where the executor has such a kernel; else its usual product.

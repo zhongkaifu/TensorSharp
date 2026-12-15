@@ -1772,6 +1772,66 @@ public sealed class Qwen35RuntimeTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// A recycled slot's recurrent states are reset by zeroing their device copies where they live (the backend's own memset,
+    /// IHostStateGraphExecutor.TryZeroDeviceCopies; ggml-cuda and ggml-vulkan, one device or a layer split's stages), not by
+    /// clearing the host values and uploading them: the request that takes the slot runs bit for bit as the first did on its
+    /// fresh slot, and as a request whose slot is reset the old way. On the pinned GGML backend, over one stage and (where the
+    /// backend has two devices) two; where the backend does not zero its copies (ggml_cpu, ggml_metal) the old way runs and the
+    /// comparison still holds.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ARecycledSlotsStatesZeroedOnTheirDevicesRunAsAFreshSlot(int stages)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        BackendType backend = TestGates.PinnedGgmlBackend;
+        if (stages > 1 && TestGates.GgmlDeviceCount < stages)
+        {
+            _output.WriteLine($"{backend}: {TestGates.GgmlDeviceCount} device(s), no {stages}-stage split here");
+            return;
+        }
+        int[] prompt = Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray();
+        using var model = Create(Fixture("dense"), stages: stages, backend: backend);
+        var unified = (IUnifiedBatchModel)model;
+        List<float[]> Request(string id)
+        {
+            unified.EnsureSequenceSlot(id, 64);
+            var logits = new float[1][];
+            Assert.True(unified.TryForwardUnified(new[] { id }, new[] { prompt }, new[] { 0 }, logits));
+            var trace = new List<float[]> { (float[])logits[0].Clone() };
+            int next = ArgMax(logits[0]), length = prompt.Length;
+            for (int t = 0; t < 4; t++)
+            {
+                Assert.True(unified.TryForwardUnified(new[] { id }, new[] { new[] { next } }, new[] { length }, logits));
+                trace.Add((float[])logits[0].Clone());
+                next = ArgMax(logits[0]);
+                length++;
+            }
+            model.OnSequenceReleased(id);
+            return trace;
+        }
+        void Same(List<float[]> want, List<float[]> got, string what)
+        {
+            Assert.Equal(want.Count, got.Count);
+            for (int i = 0; i < want.Count; i++)
+                Assert.True(want[i].AsSpan().SequenceEqual(got[i]), $"{what}: row {i} differs from the first request's");
+        }
+
+        List<float[]> first = Request("a");
+        Assert.Equal(1, model.SlotPoolForTests.Pooled);
+        Same(first, Request("b"), "a recycled slot");
+        bool zeroes = backend is BackendType.GgmlCuda or BackendType.GgmlVulkan;
+        _output.WriteLine($"{backend}, {stages} stage(s): {model.DeviceStateZeroResets} reset(s) zeroed on the devices");
+        int zeroed = model.DeviceStateZeroResets;
+        if (zeroes) Assert.True(zeroed >= 1, "the recycled slot's states were not zeroed on their devices");
+        else Assert.Equal(0, zeroed);
+        model.DeviceStateZeroDisabledForTests = true;
+        Same(first, Request("c"), "a recycled slot reset by the host clear and upload");
+        Assert.Equal(zeroed, model.DeviceStateZeroResets);
+    }
+
     /// <summary>On direct CUDA a slot that grows forgets only its own graphs: another request's recorded decode step keeps
     /// replaying, and the grown slot's request continues as it would have.</summary>
     [CudaFact]

@@ -341,16 +341,50 @@ namespace TensorSharp.Models
         /// 512-row chunks 646-651 / 906-946 / 1,213-1,269 / 1,464-1,487 / 1,527-1,580 / 1,439-1,454; 1,024-row chunks 650 / 805 /
         /// 1,224 / 1,605 / 1,834 / 1,670; 768: 650 / 822 / 1,286 / 1,543 / 1,802 / 1,584; 384: 638 / 952 / 1,216 / 1,415 / 1,450 /
         /// 1,319. A 515-row body in 512-row chunks took a second pass for 3 rows: ~512 TTFT 921-951 ms against 879-892 unpipelined
-        /// (the legacy 878). Elsewhere: the runtime's choice.
+        /// (the legacy 878). Direct CUDA and ggml_vulkan: their own measured rules below. Elsewhere: the runtime's choice.
         /// </summary>
-        protected override int PipelinedPromptChunkRows(int rows) => _backend != BackendType.GgmlCuda ? 0
-            : rows < GgmlCudaPipelineFromRows ? GgmlCudaPipelineFromRows : rows < GgmlCudaWideChunkFromRows ? 512 : 1024;
+        protected override int PipelinedPromptChunkRows(int rows) => _backend switch
+        {
+            BackendType.GgmlCuda => rows < GgmlCudaPipelineFromRows ? GgmlCudaPipelineFromRows : rows < GgmlCudaWideChunkFromRows ? 512 : 1024,
+            BackendType.Cuda => rows < CudaPipelineFromRows ? CudaPipelineFromRows : rows < CudaMidChunkFromRows ? 256
+                : rows < CudaWideChunkFromRows ? 512 : 1024,
+            BackendType.GgmlVulkan => rows < VulkanPipelineFromRows ? VulkanPipelineFromRows : rows < VulkanWideChunkFromRows ? 512 : 1024,
+            _ => 0,
+        };
+
+        // ggml_vulkan (S6b, decision D67): the runtime's default, 256-row chunks, read every routed expert once a chunk, and on
+        // ggml-vulkan a 256-row MUL_MAT_ID took about as long as a 511-row one (GGML_VK_PERF_LOGGER, design §7.9). glm-b, UD-Q3_K_XL,
+        // --layer-split 4, prefill tok/s of the bench's bodies at ~512 / 1K / 2K / 4K (TS_PIPELINED_CHUNK arms, one lock hold, ~512
+        // TTFT in brackets): the legacy 255.9 (2,181 ms) / 328.3 / 329.4 / 312.2; 256-row chunks 223.9 (2,439) / 321.6 / 386.0 /
+        // 426.6; 512 232.1 (2,435) / 359.2 / 499.8 / 587.8; 1,024 239.9 (2,295) / 340.3 / 528.2 / 678.3; 2,048 237.4 (2,302) /
+        // 347.6 / 441.5 / 669.7.
+
+        /// <summary>ggml_vulkan: the fewest pipelined prompt rows that pipeline (in 512-row chunks): 1.25 chunks.</summary>
+        internal const int VulkanPipelineFromRows = 640;
+
+        /// <summary>ggml_vulkan: the pipelined prompt rows from which the chunks are 1,024 rows (between the measured 1K and 2K).</summary>
+        internal const int VulkanWideChunkFromRows = 1536;
 
         /// <summary>ggml_cuda: the fewest pipelined prompt rows that pipeline (in 512-row chunks): 1.25 chunks.</summary>
         internal const int GgmlCudaPipelineFromRows = 640;
 
         /// <summary>ggml_cuda: the pipelined prompt rows from which the chunks are 1,024 rows (between the measured 2K and 4K).</summary>
         internal const int GgmlCudaWideChunkFromRows = 3072;
+
+        // Direct CUDA (S6b, decision D64): the pipelined prompt's chunks by its rows, where the runtime's own choice (the step the
+        // device's room fits, up to 2,048 rows) ran a prompt of up to 2,048 rows as one step through the four stages. glm-b,
+        // UD-Q3_K_XL, --layer-split 4, prefill tok/s of the bench's bodies at ~512 / 1K / 2K / 4K / 16K (TS_PIPELINED_CHUNK arms,
+        // one lock hold): the legacy engine 557 / 691 / 991 / 1,005 / 900; the room's step 468 / 693 / 797 / 1,105 / 1,049;
+        // 256-row chunks 588 / 805 / 986 / 1,088 / 993; 512 518 / 800 / 1,111 / 1,311 / 1,213; 1,024 495 / 689 / 1,066 / 1,376 / 1,251.
+
+        /// <summary>Direct CUDA: the fewest pipelined prompt rows that pipeline (in 256-row chunks): 1.25 chunks.</summary>
+        internal const int CudaPipelineFromRows = 320;
+
+        /// <summary>Direct CUDA: the pipelined prompt rows from which the chunks are 512 rows (between the measured 1K and 2K).</summary>
+        internal const int CudaMidChunkFromRows = 1536;
+
+        /// <summary>Direct CUDA: the pipelined prompt rows from which the chunks are 1,024 rows (between the measured 2K and 4K).</summary>
+        internal const int CudaWideChunkFromRows = 3072;
 
         // ---------------------------------------------------------------- weights
 
@@ -401,6 +435,46 @@ namespace TensorSharp.Models
                 t.SetElementsAsFloat(values);
                 HostWritten(t);
                 _convKernels[l] = t;
+            }
+            KeepLatentHeadBlocks();
+        }
+
+        /// <summary>The suffix of the latent head products' Q8_0 copies (<see cref="KeepLatentHeadBlocks"/>).</summary>
+        internal const string LatentHeadBlocks = ".q8_0";
+
+        /// <summary>
+        /// Direct CUDA: each MLA layer's <c>attn_k_b</c> and <c>attn_v_b</c> (Q8_0 in the published checkpoints, [in, out, heads]) kept
+        /// beside their F32 tensors (decision D19, the dequantized blocks) as the checkpoint's own blocks, a 2-D weight [in, out ·
+        /// heads] (mapped from the file where it can be, so no host copy): decode-size steps take the head products from them as one
+        /// grouped product with F32 operands (<see cref="LatentHeadProduct"/>), 8.9 MB a product read where the F32 tensor's
+        /// batched mat-vec read 33.5 MB. Elsewhere, and for another type, nothing.
+        /// </summary>
+        private void KeepLatentHeadBlocks()
+        {
+            if (_backend != BackendType.Cuda || Mesh.TensorParallel > 1) return;
+            Glm5NextSpec p = Spec;
+            for (int l = 0; l < p.Layers + DraftLayerCount; l++)
+            {
+                if (!OwnsLayer(l) || IsRecurrentLayer(l)) continue;
+                foreach (string w in new[] { "attn_k_b.weight", "attn_v_b.weight" })
+                {
+                    string name = LayerName(l, w);
+                    if (!_gguf.Tensors.TryGetValue(name, out GgufTensorInfo info) || info.Type != GgmlTensorType.Q8_0 || info.Shape.Length != 3
+                        || (long)info.Shape[0] % 128 != 0)
+                        continue;
+                    long ne0 = (long)info.Shape[0], ne1 = (long)info.Shape[1] * (long)info.Shape[2];
+                    long bytes = _gguf.GetTensorByteCount(info);
+                    QuantizedWeight q;
+                    if (_gguf.TryGetTensorDataPointer(info, out IntPtr mapped))
+                        q = QuantizedWeight.CreateExternalView(mapped, bytes, (int)info.Type, ne0, ne1, _gguf);
+                    else
+                    {
+                        IntPtr ptr = QuantizedWeight.AllocateBuffer(bytes);
+                        _gguf.ReadTensorDataToNative(info, ptr, bytes);
+                        q = new QuantizedWeight(ptr, bytes, (int)info.Type, ne0, ne1);
+                    }
+                    _quantWeights[name + LatentHeadBlocks] = q;
+                }
             }
         }
 

@@ -248,7 +248,16 @@ namespace TensorSharp.Models
         /// <summary>An additional model opt-in to batched clears of cached recurrent state.</summary>
         protected virtual bool EnableCachedStateReset => false;
 
-        internal static unsafe bool TryResetCachedHostStates(IHostStateGraphExecutor executor, RecurrentState[][] states)
+        internal static bool TryResetCachedHostStates(IHostStateGraphExecutor executor, RecurrentState[][] states)
+            => TryResetCachedHostStates(states, executor.TryZeroCachedHostState);
+
+        /// <summary>A zeroing of device copies keyed by host address (<see cref="IHostStateGraphExecutor"/>).</summary>
+        internal delegate bool DeviceCopyZero(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths);
+
+        /// <summary>Every state's reset targets zeroed by <paramref name="zero"/> on their devices, then their host values cleared
+        /// (the owners', in parallel) and the states' metadata reset; false (nothing changed) where a state has no targets or the
+        /// zeroing declined.</summary>
+        internal static unsafe bool TryResetCachedHostStates(RecurrentState[][] states, DeviceCopyZero zero)
         {
             int count = 0;
             foreach (RecurrentState[] layer in states)
@@ -276,20 +285,33 @@ namespace TensorSharp.Models
                     lengths[index++] = elements * sizeof(float);
                 }
             }
-            if (!executor.TryZeroCachedHostState(keys, lengths)) return false;
+            if (!zero(keys, lengths)) return false;
 
+            var clear = new List<int>(count);
             index = 0;
             foreach (RecurrentState[] layer in states)
             {
                 if (layer == null) continue;
                 RecurrentState state = layer[0];
                 for (int i = 0; i < state.CachedResetTargetCount; i++, index++)
-                    if (state.CachedResetTarget(i).ClearHost)
-                        new Span<float>((void*)keys[index], (int)(lengths[index] / sizeof(float))).Clear();
-                state.ResetHostMetadata();
+                    if (state.CachedResetTarget(i).ClearHost) clear.Add(index);
             }
+            // The host values in parallel (GLM-5.3 Flash's 34 KDA layers hold ~150 MB).
+            System.Threading.Tasks.Parallel.For(0, clear.Count, c =>
+            {
+                int at = clear[c];
+                new Span<float>((void*)keys[at], (int)(lengths[at] / sizeof(float))).Clear();
+            });
+            foreach (RecurrentState[] layer in states)
+                if (layer != null) layer[0].ResetHostMetadata();
             return true;
         }
+
+        /// <summary>States reset by zeroing their device copies where they live (<see cref="IHostStateGraphExecutor.TryZeroDeviceCopies"/>; tests).</summary>
+        internal int DeviceStateZeroResets { get; private set; }
+
+        /// <summary>Tests: states reset as before (cleared on the host and uploaded), not zeroed on their devices.</summary>
+        internal bool DeviceStateZeroDisabledForTests { get; set; }
 
         /// <summary><see cref="RecurrentState.ResetInPlace"/> for every state; false when any dropped its device copies.</summary>
         private bool ResetStatesInPlace(RecurrentState[][] states)
@@ -299,6 +321,15 @@ namespace TensorSharp.Models
             if (Mesh.IsSingleDevice && LayerSplitGroup == null && GraphExecutor is IHostStateGraphExecutor executor
                 && executor.CanZeroCachedHostState(EnableCachedStateReset) && TryResetCachedHostStates(executor, states))
                 return true;
+            // Each device's copies zeroed where they live (a layer split's stages too: the backend's own memset), the host values
+            // cleared beside them: nothing uploaded. A ggml layer split had cleared and uploaded every state whole for each new
+            // request, ~25 ms of GLM-5.3 Flash's prompt step on ggml_cuda over four A40s and 60-88 ms on ggml_vulkan (design §7.9).
+            if (!DeviceStateZeroDisabledForTests && LayerSplitGroup == null && GraphExecutor is IHostStateGraphExecutor zeroing
+                && TryResetCachedHostStates(states, zeroing.TryZeroDeviceCopies))
+            {
+                DeviceStateZeroResets++;
+                return true;
+            }
             foreach (RecurrentState[] layer in states)
                 if (layer != null)
                     foreach (RecurrentState s in layer)
