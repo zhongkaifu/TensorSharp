@@ -5613,6 +5613,8 @@ TSG_EXPORT void TSGgml_SetRowInvariantDecode(int enabled) { g_row_invariant_deco
 
 TSG_EXPORT int TSGgml_GetRowInvariantDecode() { return g_row_invariant_decode.load(); }
 
+namespace { std::atomic<std::int64_t> g_forgotten_graph_records{ 0 }; }
+
 // Diagnostics, read-only: ggml-cuda's graph table summed over the context's devices (tsg_cuda_graph_census): out[0] records
 // (ggml-cuda keeps one a run of nodes it is handed, keyed by the run's first node: a tensor-parallel rank's graph is a run a
 // segment between its exchanges),
@@ -5679,6 +5681,19 @@ TSG_EXPORT void TSGgml_GraphFree(void* handle)
     auto* g = static_cast<TsgGraph*>(handle);
     if (g == nullptr) return;
     ScopedRank scope(g->rank);
+#if defined(TSG_GGML_USE_CUDA)
+    // ggml-cuda's records of this graph's runs (keyed by each run's first node, an upstream implementation detail) go with it:
+    // left to ggml-cuda's 10 s sweep, the records and CUDA graph instances of the graphs a cache evicted stayed while new ones
+    // were made (GLM-5.3 Flash --tp 4 serving: ~3,300 instances, ~0.6 MB of host memory each, beside 32 graphs alive; D60).
+    if (g_backend_type == BACKEND_TYPE_CUDA && g->graph != nullptr && g->built && g_backend != nullptr)
+    {
+        const int nodes = ggml_graph_n_nodes(g->graph);
+        std::vector<const void*> keys(static_cast<std::size_t>(nodes));
+        for (int i = 0; i < nodes; i++) keys[static_cast<std::size_t>(i)] = ggml_graph_node(g->graph, i);
+        tsg_cuda_forget_graphs(g_backend, keys.data(), nodes);
+        g_forgotten_graph_records.fetch_add(1, std::memory_order_relaxed);
+    }
+#endif
     delete g;
 }
 

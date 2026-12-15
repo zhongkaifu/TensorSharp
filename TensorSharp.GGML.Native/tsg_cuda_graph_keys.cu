@@ -20,6 +20,11 @@
 // ---------------------------------------------------------------------------
 #include "tsg_cuda_graph_keys.h"
 
+#include <memory>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "ggml-cuda/common.cuh"
@@ -143,6 +148,39 @@ int tsg_cuda_graph_census(ggml_backend_t cuda_backend, long long * out)
     return 1;
 #else
     (void)cuda_backend; (void)out;
+    return 0;
+#endif
+}
+
+#ifdef USE_CUDA_GRAPH
+// The census and tsg_cuda_forget_graphs read and change ggml-cuda's graph table, a private detail of ggml-cuda at the pinned
+// revision (ExternalProjects/ggml bb877c0c): a ggml bump that changes the members relied on fails the build here.
+static_assert(std::is_same_v<decltype(ggml_backend_cuda_context::cuda_graphs),
+                             std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>>>,
+              "ggml-cuda's graph table changed (TensorSharp reads it as at ggml bb877c0c): revisit tsg_cuda_graph_census and tsg_cuda_forget_graphs");
+static_assert(std::is_same_v<decltype(ggml_cuda_graph::instances), std::vector<ggml_cuda_graph_instance>>,
+              "ggml-cuda's graph record changed (TensorSharp reads it as at ggml bb877c0c)");
+static_assert(std::is_same_v<decltype(ggml_cuda_graph::node_props), std::vector<ggml_cuda_graph::node_properties>>,
+              "ggml-cuda's graph record changed (TensorSharp reads it as at ggml bb877c0c)");
+#endif
+
+int tsg_cuda_forget_graphs(ggml_backend_t cuda_backend, const void * const * keys, int count)
+{
+#ifdef USE_CUDA_GRAPH
+    auto * context = static_cast<ggml_backend_cuda_context *>(cuda_backend->context);
+    if (context->cuda_graphs.empty() || keys == nullptr || count <= 0) return 0;
+    int previous = -1;
+    cudaGetDevice(&previous);
+    ggml_cuda_set_device(context->device);
+    // Every stream of the device finishes first: no launch of an instance dropped here is still in flight. The caller frees the
+    // graph between steps or at a cache's eviction, under the model's compute lock (the engine's steps take it).
+    CUDA_CHECK(cudaDeviceSynchronize());
+    int dropped = 0;
+    for (int i = 0; i < count; i++) dropped += (int)context->cuda_graphs.erase(keys[i]);
+    if (previous >= 0) cudaSetDevice(previous);
+    return dropped;
+#else
+    (void)cuda_backend; (void)keys; (void)count;
     return 0;
 #endif
 }

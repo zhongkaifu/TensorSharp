@@ -302,6 +302,58 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>
+    /// A graph TensorSharp frees takes ggml-cuda's records of its runs with it (TSGgml_GraphFree: ggml-cuda keeps a record and a CUDA
+    /// graph instance a run, keyed by the run's first node, an upstream detail at ggml bb877c0c, until 10 s after its last use; a
+    /// rank graph is a run a segment). With the rank graph cache at a budget of 2 and three decode kinds rotating through it (an
+    /// eviction a step), ggml-cuda's records do not outgrow the live graphs, and once the model is gone none of its records is left.
+    /// Fails loudly if ggml-cuda keys its records otherwise.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void FreedGraphsTakeTheirCudaGraphRecordsOnGgmlCuda()
+    {
+        string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        long Records() => GgmlBasicOps.CudaGraphCensus() is { } c ? c.Records
+            : throw new InvalidOperationException("no census of ggml-cuda's graph table (a library without the export)");
+        long baseline = Records(), afterTwo, afterSix, during;
+        string[] ids = ["a", "b", "c"];
+        using (var model = (Glm5NextRuntimeModel)GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.GgmlCuda, 2, null))
+        {
+            model.RankGraphCacheEntriesForTests = 2;
+            var lengths = new int[ids.Length];
+            for (int s = 0; s < ids.Length; s++)
+            {
+                int[] prompt = Glm5NextGoldens.Tokens(24 + s, 0x4000u + (uint)s);
+                Assert.True(model.BindSequenceCache(ids[s]), "a new request gets a fresh slot");
+                Assert.True(model.TryForwardBatchedFusedPrefill([ids[s]], [prompt], [0], new float[1][]));
+                lengths[s] = prompt.Length;
+            }
+            void Rounds(int rounds)
+            {
+                for (int round = 0; round < rounds; round++)
+                    for (int width = 1; width <= ids.Length; width++)
+                    {
+                        int[] tokens = Enumerable.Range(0, width).Select(s => 1 + (lengths[s] * 5 + s) % 50).ToArray();
+                        Assert.True(model.TryForwardBatchedFusedDecode(ids[..width], tokens, lengths[..width], new float[width][]));
+                        for (int s = 0; s < width; s++) lengths[s]++;
+                    }
+            }
+            Rounds(2);
+            afterTwo = Records();
+            Rounds(4);
+            afterSix = Records();
+            during = afterSix - baseline;
+        }
+        long after = Records();
+        output.WriteLine($"ggml-cuda records: {baseline} before the model, {afterTwo} after 2 rounds of 3 kinds, {afterSix} after 6 " +
+            $"(a budget of 2: an eviction a step), {after} once the model is gone");
+        Assert.True(during > 0, "the model's graphs left no ggml-cuda records to count: the census sees nothing");
+        Assert.True(afterSix <= afterTwo, $"ggml-cuda's records grew from {afterTwo} to {afterSix} while kinds were evicted and rebuilt: " +
+            "the records of freed graphs stay (ggml-cuda no longer keys them by a run's first node?): revisit TSGgml_GraphFree (D60)");
+        Assert.True(after <= baseline, $"{after - baseline} ggml-cuda records outlived the model's graphs (TSGgml_GraphFree, D60)");
+    }
+
+    /// <summary>
     /// A reset of the KDA states (a slot taken again: the device copies authoritative, the host bytes never read) gives their host
     /// pages back on ggml_cuda (Linux) instead of writing zeros into them (DeviceGdnState's lazyHostReset): after a prompt and a
     /// reset no page of the states' host allocations holds memory of the process (pagemap: present and exclusively mapped; a page
