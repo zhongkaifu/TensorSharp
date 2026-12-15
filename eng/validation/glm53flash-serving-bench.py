@@ -63,6 +63,20 @@ PLACEMENTS = {
     "ggml_vulkan-ls4": (["--backend", "ggml_vulkan", "--layer-split", "4"], {}),
     "ggml_vulkan-tp4": (["--backend", "ggml_vulkan", "--tp", "4"], {}),
     "ggml_vulkan-tp4-fit": (["--backend", "ggml_vulkan", "--tp", "4"], FIT_TP),
+    # Host experts where they are needed (stage S8): UD-Q3_K_XL over three A40s does not fit with every routed expert in VRAM.
+    # The "-auto" variant leaves the placement to the runtime's planner (the legacy refuses it and names --n-cpu-moe).
+    "ggml_cuda-ls3-ncpumoe10": (["--backend", "ggml_cuda", "--layer-split", "3", "--n-cpu-moe", "10"], {}),
+    "ggml_cuda-ls3-auto": (["--backend", "ggml_cuda", "--layer-split", "3"], {}),
+    # Two A40s (UD-Q3_K_XL needs about 62 GiB of experts in host memory there): --tp with host experts (the legacy's combined
+    # scheduler; the runtime's per-rank graphs with one host seam a hosted layer) and the layer split with them.
+    "ggml_cuda-tp2-ncpumoe24": (["--backend", "ggml_cuda", "--tp", "2", "--n-cpu-moe", "24"], {}),
+    # Four A40s with four layers' experts on the host: --tp beside host experts at a host share a 32-core VM serves in time.
+    "ggml_cuda-tp4-ncpumoe4": (["--backend", "ggml_cuda", "--tp", "4", "--n-cpu-moe", "4"], {}),
+    "ggml_cuda-ls4-ncpumoe4": (["--backend", "ggml_cuda", "--layer-split", "4", "--n-cpu-moe", "4"], {}),
+    "ggml_cuda-ls2-ncpumoe24": (["--backend", "ggml_cuda", "--layer-split", "2", "--n-cpu-moe", "24"], {}),
+    "cuda-ls4-ncpumoe4": (["--backend", "cuda", "--layer-split", "4", "--n-cpu-moe", "4"], {}),
+    # The hybrid (two whole-layer stages of two ranks): the runtime's; the legacy refuses --tp with --layer-split.
+    "ggml_cuda-ls2-tp2": (["--backend", "ggml_cuda", "--layer-split", "2", "--tp", "2"], {}),
 }
 
 GREEDY_PROMPTS = [
@@ -84,6 +98,7 @@ CONC_LEVELS = [4]  # --concurrency: the levels run (C = 4 is the S0-VM baselines
 CONC_REPEATS = 3
 CONC_PROMPT = 512
 CONC_TOKENS = 256
+CONC8 = False   # --conc8: a C = 8 wave after the C = 4 one
 NGRAM_PROMPTS = 3
 NGRAM_BODY = 400
 NGRAM_TOKENS = 512
@@ -319,6 +334,39 @@ def shards(model):
     return sorted(glob.glob(f"{m.group(1)}-*-of-{m.group(2)}.gguf")) if m else [model]
 
 
+def cached_bytes(paths):
+    """The bytes of PATHS in the page cache (mincore over a fresh read-only mapping; None where that is not available)."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        total = 0
+        for p in paths:
+            size = os.path.getsize(p)
+            if size == 0:
+                continue
+            fd = os.open(p, os.O_RDONLY)
+            try:
+                addr = libc.mmap(None, size, 1, 1, fd, 0)
+                if addr in (None, ctypes.c_void_p(-1).value):
+                    return None
+                try:
+                    vec = (ctypes.c_ubyte * ((size + 4095) // 4096))()
+                    if libc.mincore(addr, size, vec) != 0:
+                        return None
+                    total += sum(v & 1 for v in bytes(vec)) * 4096
+                finally:
+                    libc.munmap(addr, size)
+            finally:
+                os.close(fd)
+        return total
+    except (OSError, AttributeError):
+        return None
+
+
 def evict(model):
     before = cgroup_file_bytes()
     t0 = now()
@@ -328,8 +376,9 @@ def evict(model):
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         finally:
             os.close(fd)
+    # The model's own pages left cached (another process mapping them keeps them): a cold load needs this near 0.
     return {"files": len(shards(model)), "cgroup_file_bytes_before": before, "cgroup_file_bytes_after": cgroup_file_bytes(),
-            "seconds": now() - t0}
+            "model_cached_bytes_after": cached_bytes(shards(model)), "seconds": now() - t0}
 
 
 class Recorder:
@@ -372,6 +421,8 @@ def run_plain(server, corpus, rec, results):
         results.setdefault("concurrency_by_c", {})[str(c_level)] = conc
         if c_level == CONC:
             results["concurrency"] = conc
+        if c_level == 8:
+            results["concurrency8"] = conc   # --conc8 (D57/D60's C = 8 wave), the key S8/S9's runs and summaries read
         rec.sample(f"concurrency-{c_level}")
 
     results["ngram_plain"] = run_ngram(server, corpus)
@@ -545,6 +596,7 @@ def main():
     ap.add_argument("--evict", action="store_true", help="evict the model's pages before the plain session (a cold load)")
     ap.add_argument("--port", type=int, default=5180)
     ap.add_argument("--sessions", default="plain,spec,reuse")
+    ap.add_argument("--conc8", action="store_true", help="a C = 8 wave after the C = 4 one (aggregate tok/s at C = 8)")
     ap.add_argument("--max-context", type=int, default=20480, help="MAX_CONTEXT for every session; 0 leaves it unset")
     ap.add_argument("--dotnet", default="dotnet")
     ap.add_argument("--server-dll", default="TensorSharp.Server.Host.dll",
@@ -563,6 +615,10 @@ def main():
         PREFILL_SIZES = [int(x) for x in args.prefill_sizes.split(",") if x]
     if args.concurrency:
         CONC_LEVELS = [int(x) for x in args.concurrency.split(",") if x]
+    global CONC8
+    CONC8 = args.conc8
+    if CONC8 and 8 not in CONC_LEVELS:
+        CONC_LEVELS = CONC_LEVELS + [8]
     if args.quick:
         GREEDY_PROMPTS, GREEDY_TOKENS, PREFILL_SIZES, PREFILL_REPEATS = GREEDY_PROMPTS[:2], 32, [512], 1
         CONC_REPEATS, CONC_TOKENS, NGRAM_PROMPTS, MULTITURN_QUESTIONS = 1, 32, 1, MULTITURN_QUESTIONS[:2]

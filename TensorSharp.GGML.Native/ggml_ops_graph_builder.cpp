@@ -43,6 +43,7 @@
 #include "ggml_ops_attention_precision.h"
 #include "ggml_ops_matmul_precision.h"
 #if defined(TSG_GGML_USE_CUDA)
+#include "tsg_cuda_graph_keys.h"
 #include "tsg_inkling_fused.h"
 #include "tsg_gdn_batch.h"
 #include "tsg_shared_expert_overlap.h"
@@ -921,6 +922,10 @@ namespace
         tsg::HostMoeSegment hm;
         hm.layer = nip > 0 ? static_cast<int>(ip[0]) : 0;
         hm.q8_nvfp4_activations = g->q8_nvfp4_activations;
+        // ip[6] != 0: a tensor-parallel rank's seam whose output joins the rank's partial that the ranks sum (the routed experts
+        // computed once, by the ranked runner from rank 0's inputs, rank 0 carrying them and the other ranks zeros:
+        // tsg::tp_execute_plans, HostMoeSegment::tp_reduced).
+        hm.tp_reduced = nip > 6 && ip[6] != 0 ? 1 : 0;
         auto& seam = g->seam_rows[{ n, T }];
         if (seam.first == nullptr)
         {
@@ -5608,6 +5613,33 @@ TSG_EXPORT void TSGgml_SetRowInvariantDecode(int enabled) { g_row_invariant_deco
 
 TSG_EXPORT int TSGgml_GetRowInvariantDecode() { return g_row_invariant_decode.load(); }
 
+namespace { std::atomic<std::int64_t> g_forgotten_graph_records{ 0 }; }
+
+// Diagnostics, read-only: ggml-cuda's graph table summed over the context's devices (tsg_cuda_graph_census): out[0] records
+// (ggml-cuda keeps one a run of nodes it is handed, keyed by the run's first node: a tensor-parallel rank's graph is a run a
+// segment between its exchanges),
+// out[1] their node property bytes, out[2] CUDA graph instances, out[3] enabled records. Call it while nothing runs.
+TSG_EXPORT int TSGgml_CudaGraphCensus(std::int64_t* out, int n)
+{
+    if (out == nullptr || n < 4) return 0;
+    for (int i = 0; i < 4; i++) out[i] = 0;
+#if defined(TSG_GGML_USE_CUDA)
+    if (g_backend_type != BACKEND_TYPE_CUDA) return 0;
+    const int devices = tsg::g_device_count.load(std::memory_order_acquire);
+    for (int r = 0; r < devices; r++)
+    {
+        ggml_backend_t backend = g_device_states[r].backend;
+        if (backend == nullptr) continue;
+        long long one[4] = {};
+        if (!tsg_cuda_graph_census(backend, one)) return 0;
+        for (int i = 0; i < 4; i++) out[i] += one[i];
+    }
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 TSG_EXPORT void* TSGgml_GraphCreate(int max_nodes, int replay_flags, int reorder)
 {
     try
@@ -5649,6 +5681,19 @@ TSG_EXPORT void TSGgml_GraphFree(void* handle)
     auto* g = static_cast<TsgGraph*>(handle);
     if (g == nullptr) return;
     ScopedRank scope(g->rank);
+#if defined(TSG_GGML_USE_CUDA)
+    // ggml-cuda's records of this graph's runs (keyed by each run's first node, an upstream implementation detail) go with it:
+    // left to ggml-cuda's 10 s sweep, the records and CUDA graph instances of the graphs a cache evicted stayed while new ones
+    // were made (GLM-5.3 Flash --tp 4 serving: ~3,300 instances, ~0.6 MB of host memory each, beside 32 graphs alive; D60).
+    if (g_backend_type == BACKEND_TYPE_CUDA && g->graph != nullptr && g->built && g_backend != nullptr)
+    {
+        const int nodes = ggml_graph_n_nodes(g->graph);
+        std::vector<const void*> keys(static_cast<std::size_t>(nodes));
+        for (int i = 0; i < nodes; i++) keys[static_cast<std::size_t>(i)] = ggml_graph_node(g->graph, i);
+        tsg_cuda_forget_graphs(g_backend, keys.data(), nodes);
+        g_forgotten_graph_records.fetch_add(1, std::memory_order_relaxed);
+    }
+#endif
     delete g;
 }
 
@@ -6569,19 +6614,32 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
             set_last_error("graph builder: a ranked run's graphs name devices outside the context.");
             return 0;
         }
-        // Host-expert pauses run in a ranked run of whole-layer stages only (below: each stage's graph on a thread of its own),
-        // and in one stage's graph at most: the host experts' staging and prefetch are the process's, one pass at a time.
+        // Host-expert pauses run in a ranked run of whole-layer stages (below: each stage's graph on a thread of its own), in one
+        // stage's graph at most: the host experts' staging and prefetch are the process's, one pass at a time. Or beside
+        // tensor-parallel partials, where every rank's graph pauses at the same seams, each marked as a summed partial
+        // (HostMoeSegment::tp_reduced): tsg::tp_execute_plans computes each seam once on the host from rank 0's inputs (the
+        // router and the FFN input are replicated over the ranks) and rank 0 carries the result into the sum, the other ranks
+        // zeros. No accelerator tier or read-ahead wait takes part there (each would be a rank's own).
         int host_moe_graphs = 0;
         for (int r = 0; r < nranks; r++)
             if (handles[r] != nullptr && !static_cast<TsgGraph*>(handles[r])->host_moe.empty()) host_moe_graphs++;
         const bool host_moe_stage = host_moe_graphs == 1 && nranks > 1 && g_backend_type == BACKEND_TYPE_CUDA && cross_node == nullptr;
+        bool host_moe_ranks = host_moe_graphs == nranks && nranks > 1 && cross_node == nullptr;
+        for (int r = 0; r < nranks && host_moe_ranks; r++)
+        {
+            const auto* g = static_cast<TsgGraph*>(handles[r]);
+            host_moe_ranks = g->host_moe.size() == static_cast<TsgGraph*>(handles[0])->host_moe.size() && !g->tp_partials.empty();
+            for (const tsg::HostMoeSegment& hm : g->host_moe)
+                host_moe_ranks = host_moe_ranks && hm.tp_reduced != 0 && !hm.io_wait && hm.tsm_hot == nullptr;
+        }
         for (int r = 0; r < nranks; r++)
         {
             auto* g = static_cast<TsgGraph*>(handles[r]);
-            if (g == nullptr || g->rank != base + r || (!g->host_moe.empty() && !host_moe_stage) || g->dit_regions > 0)
+            if (g == nullptr || g->rank != base + r || (!g->host_moe.empty() && !host_moe_stage && !host_moe_ranks) || g->dit_regions > 0)
             {
                 set_last_error("graph builder: a ranked run takes the graphs of consecutive devices in rank order, without DiT offload "
-                               "nodes, and host experts in one whole-layer stage's graph at most (ggml_cuda).");
+                               "nodes, and host experts in one whole-layer stage's graph at most (ggml_cuda), or at the same summed "
+                               "seams in every tensor-parallel rank's graph.");
                 return 0;
             }
 #if defined(TSG_GGML_USE_CUDA)
@@ -6644,6 +6702,8 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
             plan.graph = g->graph;
             plan.ar_tensor = g->tp_partials;
             plan.ar_layout = g->tp_layouts;
+            // Host-expert seams beside the partials: tp_plan_segments merges their cuts into the rank's schedule.
+            if (host_moe_ranks) plan.host_moe = g->host_moe;
             if (!tsg::tp_plan_segments(plan, g->tp_partials)) return 0;
             for (const Output& o : g->outputs)
                 if (o.data != nullptr && !o.kept)
@@ -6666,9 +6726,10 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
             auto* g = static_cast<TsgGraph*>(handles[r]);
             stages = plans[static_cast<std::size_t>(r)].seg_end.size() == 1 && g->tp_partials.empty();
         }
-        if (host_moe_graphs > 0 && !stages)
+        if (host_moe_graphs > 0 && !stages && !host_moe_ranks)
         {
-            set_last_error("graph builder: host experts run in a ranked run of whole-layer stages only (no tensor-parallel partials).");
+            set_last_error("graph builder: host experts run in a ranked run of whole-layer stages, or at the same summed seams in "
+                           "every tensor-parallel rank's graph.");
             return 0;
         }
         if (stages)

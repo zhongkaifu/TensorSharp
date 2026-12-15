@@ -290,6 +290,7 @@
     <ReferenceNativeSymbol Include="TSGgml_PleUvaRelease" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PrefaultHostSpans" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PreloadQuantizedWeight" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_PreloadWeightFilePieces" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PreloadWeightFiles" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoEFFNHostExpertsF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeGroupedStreamCalls" SymbolType="Function" />
@@ -302,6 +303,8 @@
     <ReferenceNativeSymbol Include="TSGgml_QwenTeTrunk" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_QwenVaeAttention" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_QwenVaeRun" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_ReadRankDeviceCopy" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_CudaGraphCensus" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RecreateBackend" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ReduceLastDimF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RegisterOffloadable" SymbolType="Function" />

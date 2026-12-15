@@ -1589,6 +1589,7 @@ namespace TensorSharp.Models
         private protected void FreeGraphMemory()
         {
             ClearGraphCache();
+            ReleaseStepRowBuffers();
             if (IsGgmlBackend) GgmlBasicOps.ReleaseKeptArenas();
             DropIdleSlotDeviceCopies();
             if (_backend == BackendType.GgmlCuda && HasDFlash)

@@ -16,7 +16,8 @@ namespace TensorSharp.Models
     /// <summary>
     /// GLM-5.3 Flash (GGUF <c>glm5next</c> / <c>glm5-next</c>) on the shared decoder runtime (docs/design/glm53flash-unified.md,
     /// stage S2): the text trunk of the legacy <see cref="GlmDsaModel"/> (its native executor <c>ggml_ops_glm_dsa.cpp</c>
-    /// <c>build_g5n</c>, the oracle until stage S11) as graph programs every executor plugin runs, on one device.
+    /// <c>build_g5n</c>, the oracle until stage S11) as graph programs every executor plugin runs: on one device, as whole-layer
+    /// stages, or as tensor-parallel ranks (stage S8, Glm5NextRuntimeModel.TensorParallel.cs).
     /// <list type="bullet">
     /// <item><b>Sinkhorn hyper-connections</b> (<see cref="StandardDecoderModel.SinkhornHyperConnections"/>, <c>hc</c> streams):
     /// every block reads its gates from the streams entering it, collapses them by its pre gate and writes back through its post
@@ -56,9 +57,39 @@ namespace TensorSharp.Models
         /// legacy's concatenation), made at load on the layer's stage.</summary>
         private readonly Dictionary<int, Tensor> _convKernels = new();
 
+        /// <summary>Under tensor parallelism, per KDA layer and local rank, the rank's q, k and v channel blocks of the constant
+        /// (Glm5NextRuntimeModel.TensorParallel.cs), on the rank's device; <see cref="_convKernels"/> stays empty.</summary>
+        private readonly Dictionary<int, Tensor[]> _convKernelRanks = new();
+
         /// <summary>Tests: KDA verify windows keep a snapshot of the state after every row (Raon's form) instead of their rows'
         /// saved inputs (the family's, D3), to hold the two forms to each other.</summary>
         private readonly bool _kdaVerifySnapshots;
+
+        /// <summary>Tests: the routed experts' SwiGLU clamp of the models constructed on this flow (null: the checkpoint's), so a
+        /// host-expert check runs with a clamp the synthetic fixture's activations reach.</summary>
+        internal static readonly System.Threading.AsyncLocal<float?> RoutedExpertClampForTests = new();
+
+        private readonly float? _routedClampForTests = RoutedExpertClampForTests.Value;
+
+        /// <summary>Tests: whether the KDA states give their host pages back on a reset (null: they do, Qwen35RuntimeModel.DeviceGdnState's
+        /// lazyHostReset), to hold the two to each other.</summary>
+        internal static readonly System.Threading.AsyncLocal<bool?> LazyHostResetForTests = new();
+
+        private readonly bool _lazyHostReset = LazyHostResetForTests.Value ?? true;
+
+        /// <summary>Tests: the active request's KDA states' host tensors (each state's conv window and backing).</summary>
+        internal IEnumerable<Tensor> KdaStateHostTensorsForTests
+        {
+            get
+            {
+                foreach (RecurrentState state in ActiveRecurrentStates())
+                    if (state is Qwen35RuntimeModel.DeviceGdnState gdn)
+                    {
+                        yield return gdn.Conv;
+                        yield return gdn.Backing;
+                    }
+            }
+        }
 
         /// <param name="speculation">The operator's speculative decoding (the host's <c>--spec</c>, <c>--spec-type</c>; the
         /// loader's <c>ModelCreateContext.Speculation</c>): the checkpoint's NextN block loads, as the draft layer, only when it
@@ -80,12 +111,6 @@ namespace TensorSharp.Models
             MetadataArchitecture = fileArch;
             Config = new ModelConfig { Architecture = FamilyId };
             ParseBaseConfig();
-            if (tpDegree > 1 || tpGroup != null)
-            {
-                Dispose();
-                throw new NotSupportedException($"{Family}: tensor parallelism is stage S8's (KDA head shards, a replicated indexer); " +
-                    "this family runs on one device or as whole-layer stages.");
-            }
 
             Glm5NextSpec p;
             try
@@ -120,6 +145,16 @@ namespace TensorSharp.Models
                 $"{LayerBits(p.IsKda)}"));
             try
             {
+                // The family's layers lower only as graphs: tensor parallelism is per-rank graphs or nothing (a load that cannot
+                // run them is refused here, not at its first request's per-op layer).
+                if (Mesh.TensorParallel > 1 && !RankGraphs)
+                    throw new NotSupportedException($"{Family} runs tensor parallelism as per-rank graphs, which this placement cannot run" +
+                        (MoeOffload.IsEnabled
+                            ? $": routed experts on the host (--n-cpu-moe / --cpu-moe) beside the ranks run on one node's GGML ranks " +
+                              $"(ggml_cuda, ggml_vulkan, the loopback ranks) or the tensor executors, without whole-layer stages " +
+                              $"({Mesh.Describe()} on {backend}). Use --tp N alone with them, or --layer-split N with --n-cpu-moe."
+                            : $" on {backend}. Use --layer-split N."));
+                MakeAbsorbedOnDevices();
                 ValidateWeights();
             }
             catch
@@ -246,7 +281,10 @@ namespace TensorSharp.Models
         /// pooled indexer and the MoE), the draft layer (<see cref="DraftLayerCount"/>); later NextN blocks are not read.
         /// </summary>
         protected override bool ShouldLoadWeight(GgufTensorInfo info)
-            => !(LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer >= Spec.Layers + DraftLayerCount) && base.ShouldLoadWeight(info);
+            => !(LayerSplitPlan.TryGetLayer(info.Name, out int layer) && layer >= Spec.Layers + DraftLayerCount)
+               // The absorbed MLA weights on the GGML backends are made on their devices from the file's rows (Glm5NextRuntimeModel.Absorbed.cs).
+               && !(AbsorbedOnDevice && IsAbsorbedName(info.Name))
+               && base.ShouldLoadWeight(info);
 
         /// <summary>
         /// A KDA layer's state: its conv window and delta state, and for a verify window the KDA commit's buffers (decision D3):
@@ -259,9 +297,11 @@ namespace TensorSharp.Models
         protected override RecurrentState CreateRecurrentState(RankScope scope, int layer)
         {
             Glm5NextSpec p = Spec;
+            // A rank's heads (all of them on one device): its share of the channels and of the delta state.
+            int heads = scope.LocalHeads, inner = heads * p.KdaDim;
             return new Qwen35RuntimeModel.DeviceGdnState(scope.Allocator, ExecutorFor(scope.Allocator), HostPointer,
-                p.ConvKernel - 1, p.KdaChannels, p.Heads, p.KdaDim, p.KdaDim,
-                replaysVerifyPrefix: !_kdaVerifySnapshots, gateFloatsPerRow: p.KdaInner);
+                p.ConvKernel - 1, 3 * inner, heads, p.KdaDim, p.KdaDim,
+                replaysVerifyPrefix: !_kdaVerifySnapshots, gateFloatsPerRow: inner, lazyHostReset: _lazyHostReset);
         }
 
         private static unsafe IntPtr HostPointer(Tensor tensor) => (IntPtr)GetFloatPtr(tensor);
@@ -273,7 +313,7 @@ namespace TensorSharp.Models
         protected override ExpertRouter MoeRouter(int layer)
             => new(GraphMoeGating.Sigmoid, LayerName(layer, "exp_probs_b.bias"), WeightScale: Spec.ExpertWeightsScale is 0f ? 1f : Spec.ExpertWeightsScale);
 
-        protected override float ExpertSwigluLimit(int layer) => Glm5NextSpec.ClampOf(Spec.ClampExp, layer);
+        protected override float ExpertSwigluLimit(int layer) => _routedClampForTests ?? Glm5NextSpec.ClampOf(Spec.ClampExp, layer);
 
         protected override float SharedExpertSwigluLimit(int layer) => Glm5NextSpec.ClampOf(Spec.ClampShared, layer);
 
@@ -320,11 +360,14 @@ namespace TensorSharp.Models
             => info.Type == GgmlTensorType.F32 && info.Shape.Length == 3 && info.Name.Contains("_exps.", StringComparison.Ordinal)
                || base.IsQuantizedLinearWeight(info);
 
-        /// <summary>The hyper-connection sites' scales on the host, and each KDA layer's conv kernels as one constant.</summary>
+        /// <summary>The hyper-connection sites' scales on the host, and each KDA layer's conv kernels as one constant (under
+        /// tensor parallelism each rank's slices of it and of the MLA layers' absorbed per-head weights instead).</summary>
         protected override void PrepareLoadedWeights()
         {
             base.PrepareLoadedWeights();
             Glm5NextSpec p = Spec;
+            bool ranks = Mesh.TensorParallel > 1;
+            if (AbsorbedOnDevice) PlanAbsorbedOnDevices();
             for (int l = 0; l < p.Layers; l++)
             {
                 if (!OwnsLayer(l)) continue;
@@ -333,7 +376,11 @@ namespace TensorSharp.Models
                     string name = LayerName(l, $"hc_{part}_scale.weight");
                     _hc.SetScales(name, HostFloats(name, 3));
                 }
-                if (!p.IsKda[l]) continue;
+                if (!p.IsKda[l])
+                {
+                    if (ranks && !AbsorbedOnDevice) SliceRankConstants(l, null);
+                    continue;
+                }
                 int inner = p.KdaInner, kernel = p.ConvKernel;
                 var values = new float[(long)3 * inner * kernel];
                 int at = 0;
@@ -344,6 +391,11 @@ namespace TensorSharp.Models
                         throw new NotSupportedException($"{Family}: layer {l}'s ssm_conv1d_{part} holds {taps.Length} values, not {inner} x {kernel}.");
                     Array.Copy(taps, 0, values, at, taps.Length);
                     at += taps.Length;
+                }
+                if (ranks)
+                {
+                    SliceRankConstants(l, values);
+                    continue;
                 }
                 var t = new Tensor(Mesh.Allocator(Mesh.StageOf(l), 0), DType.Float32, 3L * inner, kernel);
                 t.SetElementsAsFloat(values);
@@ -380,18 +432,22 @@ namespace TensorSharp.Models
                         "attn_k_b.weight", "attn_v_b.weight", "indexer.attn_q_b.weight", "indexer.attn_k.weight", "indexer.k_norm.weight",
                         "indexer.k_norm.bias", "indexer.proj.weight", "indexer_compressor_gate.weight", "indexer_compressor_ape.weight" };
                 foreach (string s in block) names.Add(LayerName(l, s));
-                if (p.IsKda[l] && !_convKernels.ContainsKey(l))
+                if (p.IsKda[l] && !_convKernels.ContainsKey(l) && !_convKernelRanks.ContainsKey(l))
                     throw new InvalidOperationException($"{Family}: KDA layer {l} has no conv kernels.");
             }
             foreach (string name in names)
-                if (!HasWeight(name)) throw new InvalidOperationException($"{Family} is missing '{name}'.");
+                if (!HasWeight(name) && !HasAbsorbed(name)) throw new InvalidOperationException($"{Family} is missing '{name}'.");
         }
 
         public override void Dispose()
         {
             DisposeVision();
+            DisposeAbsorbed();
             foreach (Tensor t in _convKernels.Values) t.Dispose();
             _convKernels.Clear();
+            foreach (Tensor[] parts in _convKernelRanks.Values)
+                foreach (Tensor t in parts) t?.Dispose();
+            _convKernelRanks.Clear();
             _deltaRule?.Clear();
             base.Dispose();
         }

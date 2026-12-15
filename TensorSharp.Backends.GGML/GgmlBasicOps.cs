@@ -1170,6 +1170,13 @@ namespace TensorSharp.GGML
                 throw new NotSupportedException("GGML GetRowsQuant requires a standard-layout result and contiguous Int32 indices.");
             }
 
+            // On the GPU that owns the result, as AddmmQuant: a direct native entry point runs on the rank the calling thread was
+            // left on, and the per-op dispatch hook leaves it on the last op's rank. The table's device copy is per rank, so a
+            // gather on another rank uploaded the whole table there (GLM-5.3 Flash --tp 4: token_embd, 642 MiB, read through the
+            // model's mapping into rank 3 by the first prompt after an op on rank 3's states). Yields to a RunPerRank pin.
+            if (result.Storage is GgmlStorage resultStorage)
+                GgmlNative.SetActiveRankIfUnpinned(resultStorage.DeviceId);
+
             GgmlNative.GetRowsQuant(resultView, weightData, ggmlType, ne0, ne1, rawBytes, indexTensor);
         }
 
@@ -1377,6 +1384,51 @@ namespace TensorSharp.GGML
         /// <summary>True if the active GGML backend device is an integrated GPU (unified-memory iGPU).</summary>
         public static bool IsActiveDeviceIntegrated() => GgmlNative.IsActiveDeviceIntegrated();
         public static void SyncHostBuffer(IntPtr ptr, long byteCount) => GgmlNative.SyncHostBuffer(ptr, byteCount);
+
+        /// <summary>Diagnostics: the process's GGML host pools: bytes held for reuse, bytes handed out, pools.</summary>
+        public static (long RetainedBytes, long OutstandingBytes, int Pools) HostPoolTotals() => GgmlMemoryPool.HostTotals();
+
+        /// <summary>Diagnostics (validation hosts): charge every GGML host-pool block handed out from now on to its caller (the
+        /// first frames outside the backend and the tensor types), for <see cref="HostPoolSites"/>. Costs a stack walk an
+        /// allocation while on.</summary>
+        public static void TraceHostPoolSites(bool on) => GgmlMemoryPool.TraceSites = on;
+
+        /// <summary>Diagnostics: each traced caller's blocks now (bytes, count, resident bytes where <paramref name="resident"/>
+        /// and Linux), and what it was handed in all; a row "(held for reuse)" gives the pools' retained blocks.</summary>
+        public static System.Collections.Generic.List<GgmlHostPoolSite> HostPoolSites(bool resident) => GgmlMemoryPool.Sites(resident);
+
+        /// <summary>Diagnostics: per device, the GGML graphs alive, the node slots their contexts were made for, the replayable
+        /// ones (a CUDA graph instance each on ggml_cuda once it replays) and the graphs built in all (rebuilds included).</summary>
+        public static (long Graphs, long NodeSlots, long Replayable, long Built)[] LiveGraphCensus() => GgmlGraph.LiveCensus();
+
+        /// <summary>Diagnostics, read-only: ggml-cuda's graph table summed over the devices (its records, keyed by a run's first
+        /// node: the bytes of their node properties, CUDA graph instances, records enabled), or null where there is none (no
+        /// ggml_cuda, a library without the export). Call it while nothing runs: the table is ggml-cuda's.</summary>
+        public static unsafe (long Records, long Bytes, long Instances, long Enabled)? CudaGraphCensus()
+        {
+            long* values = stackalloc long[4];
+            try
+            {
+                return GgmlNative.TSGgml_CudaGraphCensus(values, 4) == 0 ? null : (values[0], values[1], values[2], values[3]);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>The bytes of <paramref name="key"/>'s device copy on device slot <paramref name="rank"/> (validation: one rank's
+        /// copy in a multi-device process), or null when that rank holds none of <paramref name="length"/> bytes.</summary>
+        public static unsafe byte[] ReadRankDeviceCopy(int rank, IntPtr key, long length)
+        {
+            var bytes = new byte[length];
+            fixed (byte* p = bytes)
+            {
+                int read = GgmlNative.ReadRankDeviceCopy(rank, key, (IntPtr)p, 0, length);
+                if (read < 0) throw new InvalidOperationException($"reading device slot {rank}'s copy failed: {LastNativeError()}");
+                return read == 1 ? bytes : null;
+            }
+        }
         public static void PrefaultHostSpans(IntPtr[] ptrs, long[] lengths) => GgmlNative.PrefaultHostSpans(ptrs, lengths);
         public static void SyncHostBufferRanges(IntPtr ptr, ReadOnlySpan<long> offsets, ReadOnlySpan<long> lengths)
             => GgmlNative.SyncHostBufferRanges(ptr, offsets, lengths);

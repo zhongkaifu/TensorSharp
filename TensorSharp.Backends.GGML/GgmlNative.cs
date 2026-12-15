@@ -2280,6 +2280,16 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_ReadRankDeviceCopy(int rank, IntPtr key, IntPtr dst, long offset, long length);
+
+        /// <summary>Read <paramref name="length"/> bytes at <paramref name="offset"/> of <paramref name="key"/>'s device copy on
+        /// device slot <paramref name="rank"/> into <paramref name="dst"/> (one rank's copy in a multi-device process; validation).
+        /// 1 read, 0 no device copy of the key covering the range on that rank, -1 failure.</summary>
+        public static int ReadRankDeviceCopy(int rank, IntPtr key, IntPtr dst, long offset, long length)
+            => TSGgml_ReadRankDeviceCopy(rank, key, dst, offset, length);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_UploadHostBufferRanges(IntPtr ptr, long* offsets, long* lengths, int count);
 
         [LibraryImport(DllName)]

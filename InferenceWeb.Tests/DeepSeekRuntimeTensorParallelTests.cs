@@ -399,6 +399,39 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         => Compare($"{caseName}{(yoco ? "@yoco" : "")} tp 2 x stages 2 on ggml_cuda", caseName, f => Run(caseName, BackendType.GgmlCuda, 1, yoco: yoco, forced: f),
             f => Run(caseName, BackendType.GgmlCuda, 2, stages: 2, yoco: yoco, forced: f));
 
+    /// <summary>
+    /// A family other than GLM-5.3 Flash: the file-loader residency's rank expert stacks assembled from pieces of the model file
+    /// (the gathered layout's output rows of every expert) are byte for byte the copies the host-cut path writes, every rank's,
+    /// and the load answers the same, bit for bit.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
+    public void RankWeightsFromFilePiecesAreTheHostCutBytesOnGgmlCuda()
+    {
+        Dictionary<(string Name, int Device), string> pieced = null, hostCut = null;
+        int stacks = 0;
+        var fromPieces = Run("v41/sparse", BackendType.GgmlCuda, 2, inspect: m =>
+        {
+            pieced = RankWeightCopies.Hashes(m);
+            stacks = m.RankStacksFromFilePiecesForTests;
+        });
+        StandardDecoderModel.FilePiecesForTests.Value = false;
+        DeepSeekGoldens.Result fromHost;
+        try
+        {
+            fromHost = Run("v41/sparse", BackendType.GgmlCuda, 2, inspect: m => hostCut = RankWeightCopies.Hashes(m));
+        }
+        finally
+        {
+            StandardDecoderModel.FilePiecesForTests.Value = null;
+        }
+        Assert.True(stacks > 0, "no stacked expert weight came from file pieces");
+        RankWeightCopies.AssertEqual(hostCut, pieced, output, "DeepSeek V4.1 tp 2 on ggml_cuda: file pieces against the host cut");
+        Assert.Equal(fromHost.Outputs.Count, fromPieces.Outputs.Count);
+        for (int i = 0; i < fromHost.Outputs.Count; i++)
+            Assert.True(fromHost.Outputs[i].AsSpan().SequenceEqual(fromPieces.Outputs[i]), $"output {i} differs");
+        output.WriteLine($"{stacks} stacked expert weights from file pieces; {fromPieces.Outputs.Count} outputs bit for bit");
+    }
+
     /// <summary>Per-rank graphs whose weights cannot fit a device are refused at load, before any weight is uploaded, naming the
     /// placement and the short device (the 1017 as --layer-split 2 --tp 2 had aborted part way through its preload); with room
     /// on every device the same load is not refused. The devices' memory comes from the seam.</summary>

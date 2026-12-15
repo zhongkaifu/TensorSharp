@@ -125,7 +125,9 @@ namespace TensorSharp.Models
                 || _mesh.TensorParallel > 1 || LayerSplitGroup != null)
                 return;
             var pathIndex = new Dictionary<string, int>(StringComparer.Ordinal);
-            for (int l = 0; l < Config.NumLayers; l++)
+            // The trunk's layers and the draft layers after them (a NextN block's experts: left to the first draft step's binding,
+            // they were read through the mapping then: GLM-5.3 Flash --spec, 3.8 GiB of model pages in the process for its life).
+            for (int l = 0; l < _moeLayer.Length; l++)
             {
                 if (!_moeLayer[l] || IsExpertLayerOffloaded(l) || !TryGetLayerExperts(l, out var gate, out var up, out var down))
                     continue;

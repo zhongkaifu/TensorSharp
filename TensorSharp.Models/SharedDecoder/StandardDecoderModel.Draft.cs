@@ -276,7 +276,41 @@ namespace TensorSharp.Models
                 PopulateQuantizedRows(result, q, tokens);
                 return result;
             }
-            return Embedding(tokens);
+            return TrunkEmbeddingOnItsStage(tokens);
+        }
+
+        /// <summary>
+        /// The trunk's token embedding for a draft layer on another whole-layer stage: gathered on the first stage, whose device
+        /// holds the table (its file upload), and the rows handed to the draft's stage. Gathered on the draft's own device, the
+        /// whole table went there from the model's mapping (GLM-5.3 Flash --layer-split 4 --spec: token_embd, 642 MiB of model
+        /// pages in the process and as much of the last device's memory, from the first drafted prompt). The rows are the same.
+        /// </summary>
+        private unsafe Tensor TrunkEmbeddingOnItsStage(int[] tokens)
+        {
+            int stage = _activeStage;
+            // (One token's row is read on the host wherever the step runs.)
+            if (!IsGgmlBackend || _mesh == null || _mesh.IsSingleDevice || stage == 0 || tokens.Length == 1) return Embedding(tokens);
+            IAllocator draftAllocator = _allocator;
+            Tensor rows;
+            EnterStage(0);
+            try
+            {
+                rows = Embedding(tokens);
+            }
+            finally
+            {
+                EnterStage(stage);
+                _allocator = draftAllocator;
+            }
+            if (ReferenceEquals(rows.Storage.Allocator, draftAllocator)) return rows;
+            using (rows)
+            {
+                var moved = new Tensor(draftAllocator, DType.Float32, rows.Sizes);
+                long bytes = rows.ElementCount() * sizeof(float);
+                Buffer.MemoryCopy(GetFloatPtrForRead(rows), GetFloatPtrForOverwrite(moved), bytes, bytes);
+                HostWritten(moved);
+                return moved;
+            }
         }
 
         // ---- IDraftHead: the per-token head (DFlash blocks are in Speculative.cs)

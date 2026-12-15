@@ -61,6 +61,37 @@ namespace TensorSharp.GGML
             _handle = GgmlNative.TSGgml_GraphCreate(maxNodes, replayFlags, reorder ? 1 : 0);
             if (_handle == IntPtr.Zero)
                 throw new InvalidOperationException("ggml graph creation failed: " + GgmlBasicOps.LastNativeError());
+            _censusNodes = maxNodes;
+            _censusReplayable = replayable;
+            _censusRank = Math.Clamp(GgmlNative.GetActiveRank(), 0, CensusRanks - 1);
+            Census(+1);
+        }
+
+        // Diagnostics (GgmlBasicOps.LiveGraphCensus): the graphs alive in the process, the node slots their contexts were made
+        // for (each a ggml context of about 2 x ggml_tensor_overhead() a slot, malloc'd), the replayable ones (each a CUDA graph
+        // instance on ggml_cuda once it replays), by the device each was made on.
+        private const int CensusRanks = 16;
+        private static readonly long[] s_censusGraphs = new long[CensusRanks], s_censusNodes = new long[CensusRanks],
+            s_censusReplayable = new long[CensusRanks], s_censusBuilt = new long[CensusRanks];
+        private readonly int _censusNodes, _censusRank;
+        private readonly bool _censusReplayable;
+
+        private void Census(int sign)
+        {
+            System.Threading.Interlocked.Add(ref s_censusGraphs[_censusRank], sign);
+            System.Threading.Interlocked.Add(ref s_censusNodes[_censusRank], sign * (long)_censusNodes);
+            if (_censusReplayable) System.Threading.Interlocked.Add(ref s_censusReplayable[_censusRank], sign);
+            if (sign > 0) System.Threading.Interlocked.Increment(ref s_censusBuilt[_censusRank]);
+        }
+
+        /// <summary>Diagnostics: per device, the graphs alive, their node slots, the replayable ones and the graphs built in all.</summary>
+        internal static (long Graphs, long NodeSlots, long Replayable, long Built)[] LiveCensus()
+        {
+            var census = new (long, long, long, long)[CensusRanks];
+            for (int r = 0; r < CensusRanks; r++)
+                census[r] = (System.Threading.Interlocked.Read(ref s_censusGraphs[r]), System.Threading.Interlocked.Read(ref s_censusNodes[r]),
+                    System.Threading.Interlocked.Read(ref s_censusReplayable[r]), System.Threading.Interlocked.Read(ref s_censusBuilt[r]));
+            return census;
         }
 
         public bool IsBuilt { get; private set; }
@@ -410,6 +441,7 @@ namespace TensorSharp.GGML
             if (_handle == IntPtr.Zero) return;
             GgmlNative.TSGgml_GraphFree(_handle);
             _handle = IntPtr.Zero;
+            Census(-1);
         }
     }
 
@@ -422,6 +454,10 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial void TSGgml_GraphFree(IntPtr graph);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_CudaGraphCensus(long* output, int count);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -548,6 +584,27 @@ namespace TensorSharp.GGML
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_PreloadWeightFiles(GgmlFileWeight* items, int count, IntPtr* paths, int pathCount,
             int threads, long mappedBytes, string tag, int* resident, int* uploaded, long* uploadedBytes, int* droppedCache);
+
+        [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_PreloadWeightFilePieces(GgmlFileWeight* items, int count, GgmlFilePiece* pieces,
+            int pieceCount, IntPtr* paths, int pathCount, int threads, long mappedBytes, string tag, int* resident, int* uploaded,
+            long* uploadedBytes, int* droppedCache);
+    }
+
+    /// <summary>One piece of a weight TSGgml_PreloadWeightFilePieces assembles on its device (ggml_ops_weight_files.cpp's
+    /// TSGgmlFilePiece).</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GgmlFilePiece
+    {
+        public int Item;
+        public int Path;
+        public long FileOffset;
+        public long TensorOffset;
+        public long Length;
+        public long SourceRow;
+        public long RowBytes;
+        public long Group;
     }
 
     /// <summary>One weight of TSGgml_PreloadWeightFiles (ggml_ops_weight_files.cpp's TSGgmlFileWeight): the key of its device

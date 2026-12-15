@@ -1742,9 +1742,17 @@ namespace TensorSharp.Models
         /// a download and a wait before every prompt step. Default: on the device.</summary>
         protected virtual bool EmbedsPromptRowsOnHost => false;
 
-        protected unsafe Tensor Embedding(int[] tokens)
+        protected Tensor Embedding(int[] tokens) => EmbeddingInto(tokens, null);
+
+        /// <summary><see cref="Embedding(int[])"/> into <paramref name="into"/> ([tokens, hidden] F32, written whole) where the
+        /// rows are gathered on a GGML backend (a caller's reused buffer: returned, and the caller marks it written); else a new
+        /// tensor, as without one.</summary>
+        protected unsafe Tensor EmbeddingInto(int[] tokens, Tensor into)
         {
             int dim = Config.HiddenSize;
+            if (into != null && (into.DimensionCount != 2 || into.ElementType != DType.Float32 || into.Sizes[0] != tokens.Length
+                || into.Sizes[1] != dim || !into.IsContiguous()))
+                throw new ArgumentException("The embedding's buffer must be [tokens, hidden] F32 and contiguous.", nameof(into));
 
             if (_quantWeights.TryGetValue("token_embd.weight", out var qw))
             {
@@ -1762,8 +1770,8 @@ namespace TensorSharp.Models
                     bool hostRows = tokens.Length == 1 || _backend is BackendType.GgmlMetal or BackendType.GgmlCpu || EmbedsPromptRowsOnHost;
                     if ((hostRows || !canUseGgmlLookup || qw.DevicePreloadTooLarge) && qw.HasHostData)
                     {
-                        var result = new Tensor(_allocator, DType.Float32, tokens.Length, dim);
-                        PopulateQuantizedRows(result, qw, tokens, freshResult: EmbedsPromptRowsOnHost && tokens.Length > 1
+                        var result = into ?? new Tensor(_allocator, DType.Float32, tokens.Length, dim);
+                        PopulateQuantizedRows(result, qw, tokens, freshResult: into == null && EmbedsPromptRowsOnHost && tokens.Length > 1
                             && _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan);
                         return result;
                     }
@@ -1771,7 +1779,7 @@ namespace TensorSharp.Models
                     if (!canUseGgmlLookup)
                         throw new InvalidOperationException($"CUDA get_rows does not support GGML tensor type {(GgmlTensorType)qw.GgmlType}, and no host copy is available for CPU fallback.");
 
-                    var resultMulti = new Tensor(_allocator, DType.Float32, tokens.Length, dim);
+                    var resultMulti = into ?? new Tensor(_allocator, DType.Float32, tokens.Length, dim);
                     using var idxTensor = CreateIntTensor(tokens, tokens.Length);
                     GgmlBasicOps.GetRowsQuant(resultMulti, qw.CacheKey, qw.GgmlType, qw.Ne0, qw.Ne1, qw.RawBytes, idxTensor);
                     return resultMulti;
@@ -4023,6 +4031,7 @@ namespace TensorSharp.Models
             }
             _stackedExpertWeights.Clear();
 
+            DropDeferredRowShards();
             _gguf?.Dispose();
 
             // Dispose TP sharded weights.

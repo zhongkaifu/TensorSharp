@@ -74,6 +74,11 @@ def round_metrics(run):
             continue
         m[f"conc{level}_aggregate_tps"] = med(x["aggregate_tps"] for x in cc)
         m[f"conc{level}_aggregate_decode_tps"] = med(x["aggregate_decode_tps"] for x in cc)
+    # --conc8 runs (S8/S9) file the C = 8 wave as concurrency8 only.
+    if "conc8_aggregate_tps" not in m and plain.get("concurrency8"):
+        c8 = plain["concurrency8"]
+        m["conc8_aggregate_tps"] = med(x["aggregate_tps"] for x in c8)
+        m["conc8_aggregate_decode_tps"] = med(x["aggregate_decode_tps"] for x in c8)
     np_, ns = plain.get("ngram_plain", []), spec.get("ngram", [])
     m["ngram_plain_tps"] = med(r["decode_tps"] for r in np_)
     m["ngram_spec_tps"] = med(r["decode_tps"] for r in ns)
@@ -228,6 +233,7 @@ def main():
         rows += [(f"C={level} aggregate (tok/s)", f"conc{level}_aggregate_tps", 1, 2),
                  (f"C={level} aggregate decode (tok/s)", f"conc{level}_aggregate_decode_tps", 1, 2)]
     rows += [("C=4 aggregate (tok/s)", "conc4_aggregate_tps", 1, 2), ("C=4 aggregate decode (tok/s)", "conc4_aggregate_decode_tps", 1, 2),
+             ("C=8 aggregate (tok/s)", "conc8_aggregate_tps", 1, 2), ("C=8 aggregate decode (tok/s)", "conc8_aggregate_decode_tps", 1, 2),
              ("n-gram prompts, plain (tok/s)", "ngram_plain_tps", 1, 2), ("n-gram prompts, spec (tok/s)", "ngram_spec_tps", 1, 2),
              ("n-gram acceptance", "ngram_acceptance", 100, 1),
              ("free-text greedy, n-gram (tok/s)", "ngram_greedy_tps", 1, 2), ("free-text n-gram acceptance", "ngram_greedy_acceptance", 100, 1),

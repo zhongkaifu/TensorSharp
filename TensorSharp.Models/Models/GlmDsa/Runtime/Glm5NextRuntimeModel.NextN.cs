@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 
+using System;
 using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Models
@@ -74,7 +75,9 @@ namespace TensorSharp.Models
             "ffn_gate_inp.weight", "exp_probs_b.bias",
         };
 
-        protected override string[] DraftLayerWeights => NextNWeights;
+        /// <summary>The draft layer's weights the runtime checks are loaded: the absorbed MLA weights made on the devices
+        /// (Glm5NextRuntimeModel.Absorbed.cs) are the family's own, checked by its weight validation.</summary>
+        protected override string[] DraftLayerWeights => AbsorbedOnDevice ? Array.FindAll(NextNWeights, w => !IsAbsorbedName("." + w)) : NextNWeights;
 
         /// <summary>Tests (D25): every weight the load kept, by name, with its bytes (a host or device tensor's storage, a quantized
         /// weight's or an expert stack's raw bytes).</summary>

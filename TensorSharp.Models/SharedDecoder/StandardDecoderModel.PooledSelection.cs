@@ -181,7 +181,15 @@ namespace TensorSharp.Models
             var members = poolsAtSelection ? new int[ratio * pools] : null;   // incomplete pools read row 0
             var cells = new int[ratio * pools];           // the members a picked pool keeps (padded: out of range)
             bool structuralVisibility = !step.IsDecode && !step.RecurrentSnapshots && step.UsesStructuralCausalMask(count);
-            var visible = structuralVisibility ? null : new ushort[pools * count];
+            // A ranked prompt step's ranks share one visibility in a reused buffer (StandardDecoderModel.RankedStepMasks), filled
+            // by the first rank: a chunk's plan is never refilled (an advance is a decode step's).
+            bool sharedVisible = !structuralVisibility && step.SharedChunkMasks != null && count > SmallChunkRows && !step.IsDecode
+                && !step.RecurrentSnapshots;
+            bool visibleFilled = false;
+            ushort[] visible = structuralVisibility ? null
+                : sharedVisible ? step.SharedChunkMasks.Visible((s, ratio, keys, start, count), (long)pools * count, out visibleFilled)
+                : new ushort[pools * count];
+            bool fillVisible = !visibleFilled;
             var tail = new int[(ratio - 1) * count];      // row q's incomplete pool's cells (out of range past them)
             Array.Fill(cells, keys);
             int previousComplete = 0;
@@ -209,7 +217,7 @@ namespace TensorSharp.Models
                 for (int r = 0; r < count; r++)
                 {
                     int p = first + r, tailStart = (p + 1) / ratio * ratio;
-                    if (visible != null)
+                    if (visible != null && fillVisible)
                     {
                         int visiblePools = Math.Min(pools, (p + 1) / ratio);
                         Span<ushort> maskRow = visible.AsSpan(r * pools, pools);
@@ -225,7 +233,7 @@ namespace TensorSharp.Models
             int membersInput = members == null ? -1 : step.InputI32(members, members.Length);
             int visibleInput = structuralVisibility
                 ? step.InputF16(new CausalMaskInput(pools, start, count, floor: 0, blockSize: ratio))
-                : step.InputF16(visible, pools, count);
+                : step.InputF16Prefix(visible, (long)pools * count, pools, count);
             int cellsInput = step.InputI32(cells, cells.Length), tailInput = step.InputI32(tail, tail.Length);
             int seq = s;
             if (stridedKeys && !step.RecurrentSnapshots) step.LimitAdvance(start, start, seq);
