@@ -72,7 +72,7 @@ namespace TensorSharp.GGML
         // instance on ggml_cuda once it replays), by the device each was made on.
         private const int CensusRanks = 16;
         private static readonly long[] s_censusGraphs = new long[CensusRanks], s_censusNodes = new long[CensusRanks],
-            s_censusReplayable = new long[CensusRanks];
+            s_censusReplayable = new long[CensusRanks], s_censusBuilt = new long[CensusRanks];
         private readonly int _censusNodes, _censusRank;
         private readonly bool _censusReplayable;
 
@@ -81,15 +81,16 @@ namespace TensorSharp.GGML
             System.Threading.Interlocked.Add(ref s_censusGraphs[_censusRank], sign);
             System.Threading.Interlocked.Add(ref s_censusNodes[_censusRank], sign * (long)_censusNodes);
             if (_censusReplayable) System.Threading.Interlocked.Add(ref s_censusReplayable[_censusRank], sign);
+            if (sign > 0) System.Threading.Interlocked.Increment(ref s_censusBuilt[_censusRank]);
         }
 
-        /// <summary>Diagnostics: per device, the graphs alive, their node slots and the replayable ones.</summary>
-        internal static (long Graphs, long NodeSlots, long Replayable)[] LiveCensus()
+        /// <summary>Diagnostics: per device, the graphs alive, their node slots, the replayable ones and the graphs built in all.</summary>
+        internal static (long Graphs, long NodeSlots, long Replayable, long Built)[] LiveCensus()
         {
-            var census = new (long, long, long)[CensusRanks];
+            var census = new (long, long, long, long)[CensusRanks];
             for (int r = 0; r < CensusRanks; r++)
                 census[r] = (System.Threading.Interlocked.Read(ref s_censusGraphs[r]), System.Threading.Interlocked.Read(ref s_censusNodes[r]),
-                    System.Threading.Interlocked.Read(ref s_censusReplayable[r]));
+                    System.Threading.Interlocked.Read(ref s_censusReplayable[r]), System.Threading.Interlocked.Read(ref s_censusBuilt[r]));
             return census;
         }
 

@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using TensorSharp;
@@ -241,6 +242,63 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
         Assert.True(MuseGlimmerGoldens.Sha(Fresh(first)) == MuseGlimmerGoldens.Sha(afterLonger), "a prompt after a longer one answers otherwise");
         Assert.True(MuseGlimmerGoldens.Sha(Fresh(second)) == MuseGlimmerGoldens.Sha(afterSame), "a prompt after one of its length answers otherwise");
         output.WriteLine($"{backend} tp 2: {rowBuffers} row buffers kept, {maskBuffers} mask buffers held; both prompts bit for bit a fresh model's");
+    }
+
+    /// <summary>
+    /// A tensor-parallel mesh keeps <c>GraphCacheEntries x stages / ranks</c> ranked decode kinds for replay (D60): as many graphs
+    /// as a layer split of as many devices, where each kind on every rank is a full-depth graph that ggml-cuda keeps a record and a
+    /// CUDA graph instance for a segment (GLM-5.3 Flash --tp 4: 2,200-3,300 instances, 2.1-2.8 GiB of malloc'd memory in use).
+    /// The cache holds at its budget while more kinds rotate through it (decode steps of one, two and three sequences with a budget
+    /// of 2), and the evicted kinds' rebuilt graphs answer bit for bit as the kept ones do (the same steps with the mesh's budget).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void TheRankGraphCacheHoldsAtItsBudgetOnGgmlCpu() => RankGraphCacheBudget(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void TheRankGraphCacheHoldsAtItsBudgetOnGgmlCuda() => RankGraphCacheBudget(BackendType.GgmlCuda);
+
+    private void RankGraphCacheBudget(BackendType backend)
+    {
+        string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(Glm5NextRuntimeGoldensTests.CacheDtype(backend));
+        string[] ids = ["a", "b", "c"];
+        (List<float[]> Logits, int MostKept, int Budget) Run(int? budget)
+        {
+            using var loopback = backend == BackendType.GgmlCpu ? new GgmlTensorParallelGroup(GgmlContext.CreateLoopback(GgmlBackendType.Cpu, 2)) : null;
+            using var model = (Glm5NextRuntimeModel)GlmDsaArchitecture.CreateRuntimeModel(path, backend, 2, loopback);
+            model.RankGraphCacheEntriesForTests = budget;
+            var logits = new List<float[]>();
+            var prompts = new int[3][];
+            for (int s = 0; s < ids.Length; s++)
+            {
+                prompts[s] = Glm5NextGoldens.Tokens(24 + s, 0x3000u + (uint)s);
+                Assert.True(model.BindSequenceCache(ids[s]), "a new request gets a fresh slot");
+                var one = new float[1][];
+                Assert.True(model.TryForwardBatchedFusedPrefill([ids[s]], [prompts[s]], [0], one));
+            }
+            int[] lengths = prompts.Select(p => p.Length).ToArray();
+            int mostKept = 0;
+            for (int round = 0; round < 2; round++)
+                for (int width = 1; width <= ids.Length; width++)   // three decode kinds a round
+                {
+                    var outLogits = new float[width][];
+                    int[] tokens = Enumerable.Range(0, width).Select(s => 1 + (lengths[s] * 7 + s) % 50).ToArray();
+                    Assert.True(model.TryForwardBatchedFusedDecode(ids[..width], tokens, lengths[..width], outLogits));
+                    for (int s = 0; s < width; s++) { logits.Add((float[])outLogits[s].Clone()); lengths[s]++; }
+                    mostKept = Math.Max(mostKept, model.RankGraphCacheCountForTests);
+                }
+            return (logits, mostKept, model.RankGraphCacheBudgetForTests);
+        }
+        var capped = Run(2);
+        var mesh = Run(null);
+        Assert.Equal(16, mesh.Budget);   // GraphCacheEntries 32 x one stage / 2 ranks
+        Assert.True(capped.MostKept <= 2, $"the rank graph cache kept {capped.MostKept} kinds past its budget of 2");
+        Assert.Equal(mesh.Logits.Count, capped.Logits.Count);
+        for (int i = 0; i < mesh.Logits.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(mesh.Logits[i]) == MuseGlimmerGoldens.Sha(capped.Logits[i]),
+                $"decode output {i}: a rebuilt (evicted) kind answers otherwise than the kept one");
+        output.WriteLine($"{backend} tp 2: the mesh's budget {mesh.Budget} (kept {mesh.MostKept}); a budget of 2 kept at most {capped.MostKept} " +
+            $"over {capped.Logits.Count} decode outputs of 3 kinds, bit for bit the mesh budget's");
     }
 
     /// <summary>

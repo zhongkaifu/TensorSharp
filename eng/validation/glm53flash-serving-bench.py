@@ -97,6 +97,7 @@ CONC = 4
 CONC_REPEATS = 3
 CONC_PROMPT = 512
 CONC_TOKENS = 256
+CONC8 = False   # --conc8: a C = 8 wave after the C = 4 one
 NGRAM_PROMPTS = 3
 NGRAM_BODY = 400
 NGRAM_TOKENS = 512
@@ -414,35 +415,42 @@ def run_plain(server, corpus, rec, results):
         rec.sample(f"prefill-{size}")
     results["prefill"] = prefill
 
-    conc = []
-    for rep in range(CONC_REPEATS):
-        q = "\n\nSummarize the text above in a short paragraph."
-        prompts = [corpus.body(server, CONC_PROMPT, f"conc-{rep}-{k}", q) + q for k in range(CONC)]
-        out = [None] * CONC
-        barrier = threading.Barrier(CONC)
+    def run_concurrency(level):
+        conc = []
+        for rep in range(CONC_REPEATS):
+            q = "\n\nSummarize the text above in a short paragraph."
+            prompts = [corpus.body(server, CONC_PROMPT, (f"conc-{rep}-{k}" if level == CONC else f"conc{level}-{rep}-{k}"), q) + q for k in range(level)]
+            out = [None] * level
+            barrier = threading.Barrier(level)
 
-        def go(k):
-            barrier.wait()
-            out[k] = chat(server, [{"role": "user", "content": prompts[k]}], CONC_TOKENS)
+            def go(k):
+                barrier.wait()
+                out[k] = chat(server, [{"role": "user", "content": prompts[k]}], CONC_TOKENS)
 
-        threads = [threading.Thread(target=go, args=(k,)) for k in range(CONC)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        for r in out:
-            r.pop("thinking"); r.pop("content")
-        start, end = min(r["t_send"] for r in out), max(r["t_done"] for r in out)
-        toks = sum(r["eval_tokens"] for r in out)
-        # Decode throughput over the union of the requests' decode windows: requests served one at a time add their windows
-        # (a single stream's rate), requests decoded together share one (up to C times it).
-        decoding = union_seconds([(r["t_first"], r["t_last"]) for r in out if r["t_first"] and r["t_last"]])
-        conc.append({"repeat": rep, "requests": out, "wall_s": end - start, "eval_tokens": toks,
-                     "aggregate_tps": toks / (end - start),
-                     "aggregate_decode_tps": sum(r["eval_tokens"] - 1 for r in out) / decoding if decoding > 0 else None,
-                     "first_token_spread_s": max(r["t_first"] for r in out) - min(r["t_first"] for r in out)})
-    results["concurrency"] = conc
+            threads = [threading.Thread(target=go, args=(k,)) for k in range(level)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            for r in out:
+                r.pop("thinking"); r.pop("content")
+            start, end = min(r["t_send"] for r in out), max(r["t_done"] for r in out)
+            toks = sum(r["eval_tokens"] for r in out)
+            # Decode throughput over the union of the requests' decode windows: requests served one at a time add their windows
+            # (a single stream's rate), requests decoded together share one (up to C times it).
+            decoding = union_seconds([(r["t_first"], r["t_last"]) for r in out if r["t_first"] and r["t_last"]])
+            conc.append({"repeat": rep, "requests": out, "wall_s": end - start, "eval_tokens": toks,
+                         "aggregate_tps": toks / (end - start),
+                         "aggregate_decode_tps": sum(r["eval_tokens"] - 1 for r in out) / decoding if decoding > 0 else None,
+                         "first_token_spread_s": max(r["t_first"] for r in out) - min(r["t_first"] for r in out)})
+        return conc
+
+    results["concurrency"] = run_concurrency(CONC)
     rec.sample("concurrency")
+    # A wider wave where asked (--conc8: C = 8 requests of the same prompts; D57/D60's decode kinds).
+    if CONC8:
+        results["concurrency8"] = run_concurrency(8)
+        rec.sample("concurrency8")
 
     results["ngram_plain"] = run_ngram(server, corpus)
     rec.sample("ngram-plain")
@@ -581,6 +589,7 @@ def main():
     ap.add_argument("--evict", action="store_true", help="evict the model's pages before the plain session (a cold load)")
     ap.add_argument("--port", type=int, default=5180)
     ap.add_argument("--sessions", default="plain,spec,reuse")
+    ap.add_argument("--conc8", action="store_true", help="a C = 8 wave after the C = 4 one (aggregate tok/s at C = 8)")
     ap.add_argument("--max-context", type=int, default=20480, help="MAX_CONTEXT for every session; 0 leaves it unset")
     ap.add_argument("--dotnet", default="dotnet")
     ap.add_argument("--server-dll", default="TensorSharp.Server.Host.dll",
@@ -590,6 +599,8 @@ def main():
     ap.add_argument("--mmproj", default="", help="the vision companion GGUF (the vision session)")
     ap.add_argument("--media", default="", help="a labeled image manifest (the vision session)")
     args = ap.parse_args()
+    global CONC8
+    CONC8 = args.conc8
     if args.quick:
         global GREEDY_PROMPTS, GREEDY_TOKENS, PREFILL_SIZES, PREFILL_REPEATS, CONC_REPEATS, CONC_TOKENS, NGRAM_PROMPTS, MULTITURN_QUESTIONS
         GREEDY_PROMPTS, GREEDY_TOKENS, PREFILL_SIZES, PREFILL_REPEATS = GREEDY_PROMPTS[:2], 32, [512], 1

@@ -158,17 +158,18 @@ internal static class Attribution
     private static string Graphs()
     {
         var parts = new List<string>();
-        long graphs = 0, slots = 0, replayable = 0;
+        long graphs = 0, slots = 0, replayable = 0, built = 0;
         var census = GgmlBasicOps.LiveGraphCensus();
         for (int r = 0; r < census.Length; r++)
         {
+            built += census[r].Built;
             if (census[r].Graphs == 0) continue;
             graphs += census[r].Graphs;
             slots += census[r].NodeSlots;
             replayable += census[r].Replayable;
             parts.Add($"device {r}: {census[r].Graphs} graphs ({census[r].Replayable} replayable), {census[r].NodeSlots} slots");
         }
-        return $"[graphs] {graphs} alive ({replayable} replayable), {slots} node slots, contexts ~{Mib(slots * 2 * 368)} MiB; " +
+        return $"[graphs] {graphs} alive ({replayable} replayable), {slots} node slots, contexts ~{Mib(slots * 2 * 368)} MiB, {built} built in all; " +
                string.Join("; ", parts);
     }
 

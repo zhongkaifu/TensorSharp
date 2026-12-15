@@ -3437,6 +3437,25 @@ namespace TensorSharp.Models
         /// <summary>Allow block-scaled FP4 activation kernels in wide single-token decode batches.</summary>
         protected virtual bool UseNativeFp4BatchedDecode => false;
 
+        /// <summary>
+        /// The ranked decode kinds a mesh keeps for replay: <see cref="GraphCacheEntries"/> a whole-layer stage, divided by the
+        /// tensor-parallel ranks (D60, coordinator 2026-12-15), so a tensor-parallel mesh keeps as many graphs as a layer split of
+        /// as many devices. Every cached kind is a full-depth graph on each rank, run as one ggml-cuda run a segment between its
+        /// exchanges, and ggml-cuda keeps a record and a CUDA graph instance for every run: GLM-5.3 Flash --tp 4 serving on
+        /// glm-b held 80-104 rank graphs (~0.5 GiB of contexts), 2,200-3,300 CUDA graph instances and 2.1-2.8 GiB of malloc'd
+        /// memory in use, against 32 stage graphs, 41-59 instances and 0.8 GiB at --layer-split 4. One device and layer splits
+        /// keep <see cref="GraphCacheEntries"/> a stage.
+        /// </summary>
+        private int RankGraphCacheEntries => RankGraphCacheEntriesForTests
+            ?? (_mesh.TensorParallel > 1 ? Math.Max(1, GraphCacheEntries * _mesh.Stages / _mesh.TensorParallel) : GraphCacheEntries * _mesh.Stages);
+
+        /// <summary>Tests: another budget for <see cref="RankGraphCacheEntries"/> (null: the mesh's).</summary>
+        internal int? RankGraphCacheEntriesForTests { get; set; }
+
+        /// <summary>Tests: the mesh's budget and the ranked kinds kept now.</summary>
+        internal int RankGraphCacheBudgetForTests => RankGraphCacheEntries;
+        internal int RankGraphCacheCountForTests => _rankGraphCache.Count;
+
         /// <summary>Compiled per-rank plans by the ranks' combined signature (decode kinds replay), most recent first.</summary>
         private readonly Dictionary<(ulong, ulong), CachedGraph[]> _rankGraphCache = new();
         private readonly LinkedList<(ulong, ulong)> _rankGraphLru = new();
@@ -3804,7 +3823,7 @@ namespace TensorSharp.Models
                         var key = RankedSignature(steps);
                         _rankGraphCache[key] = plans;
                         _rankGraphLru.AddFirst(key);
-                        while (_rankGraphLru.Count > GraphCacheEntries * _mesh.Stages)
+                        while (_rankGraphLru.Count > RankGraphCacheEntries)
                         {
                             var evict = _rankGraphLru.Last.Value;
                             _rankGraphLru.RemoveLast();

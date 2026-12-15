@@ -1397,9 +1397,9 @@ namespace TensorSharp.GGML
         /// and Linux), and what it was handed in all; a row "(held for reuse)" gives the pools' retained blocks.</summary>
         public static System.Collections.Generic.List<GgmlHostPoolSite> HostPoolSites(bool resident) => GgmlMemoryPool.Sites(resident);
 
-        /// <summary>Diagnostics: per device, the GGML graphs alive, the node slots their contexts were made for and the replayable
-        /// ones (a CUDA graph instance each on ggml_cuda once it replays).</summary>
-        public static (long Graphs, long NodeSlots, long Replayable)[] LiveGraphCensus() => GgmlGraph.LiveCensus();
+        /// <summary>Diagnostics: per device, the GGML graphs alive, the node slots their contexts were made for, the replayable
+        /// ones (a CUDA graph instance each on ggml_cuda once it replays) and the graphs built in all (rebuilds included).</summary>
+        public static (long Graphs, long NodeSlots, long Replayable, long Built)[] LiveGraphCensus() => GgmlGraph.LiveCensus();
 
         /// <summary>Diagnostics, read-only: ggml-cuda's graph table summed over the devices (its records, keyed by a run's first
         /// node: the bytes of their node properties, CUDA graph instances, records enabled), or null where there is none (no
