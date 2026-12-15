@@ -419,10 +419,10 @@ namespace TensorSharp.Models
             // against 3.75-3.95 tok/s; with the whole-layer prompt conveyor its prompts are within ~20% of the tier's (text_short
             // TTFT 27 s against 25, an 8K prompt 104 s against 84). Not ggml_cuda: on the same host and model its tiered plan won
             // everything (ABBA x3: decode 9.55 against 5.30 tok/s, text_short TTFT 17.4 against 44.1 s, an 8K prompt 48 against
-            // 162 s), so the host's memory leaves its plan as it was.
+            // 162 s), so the host's memory leaves its plan as it was. TS_MOE_HOT_TIER=1 keeps the tier anyway (as on ggml_metal).
             long hostExperts = allExperts - vram;
             string why = null;
-            if (_backend == BackendType.GgmlVulkan
+            if (_backend == BackendType.GgmlVulkan && !ExpertTiersForced()
                 && !ExpertPlacementPlanner.HostCacheHoldsExperts(hostExperts, HostMemoryAvailableForTests.Value ?? MappedTableWarm.HostMemoryAvailable(),
                     out long room))
             {
@@ -776,7 +776,7 @@ namespace TensorSharp.Models
                 return;
             // A tier puts a host seam in every MoE layer; whole layers only where offloaded. With nearly every layer
             // resident the whole-layer plan wins, with most offloaded the tier (TS_MOE_HOT_TIER=1 / =0 force either).
-            bool preferLayers = Environment.GetEnvironmentVariable("TS_MOE_HOT_TIER") is not "1" && (long)onDevice * 100 >= (long)n * 85;
+            bool preferLayers = !ExpertTiersForced() && (long)onDevice * 100 >= (long)n * 85;
             if (!preferLayers && TryPlanExpertTiers(layerPlanBytes, deviceExpertBytes, unified: true))
                 return;
             // Offload the FIRST layers (llama.cpp's --n-cpu-moe order): a token ends on the accelerator.
