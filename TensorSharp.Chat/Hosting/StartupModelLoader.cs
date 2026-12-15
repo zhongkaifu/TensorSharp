@@ -76,7 +76,15 @@ namespace TensorSharp.Server.Hosting
 
             // The inference code compiles on a background thread while the weights load (TS_LOAD_PREJIT=0 turns it off).
             TensorSharp.Models.ModelLoadJit.StartWarmup(startupBackend);
-            modelService.LoadStartupModel(options.StartupModelPath, options.StartupMmProjPath, startupBackend);
+            try
+            {
+                modelService.LoadStartupModel(options.StartupModelPath, options.StartupMmProjPath, startupBackend);
+            }
+            catch
+            {
+                TensorSharp.Models.ModelLoadJit.Stop();
+                throw;
+            }
 
             // An explicit --draft-model that couldn't be activated (missing,
             // wrong architecture, an incompatible/incomplete draft) used to be
