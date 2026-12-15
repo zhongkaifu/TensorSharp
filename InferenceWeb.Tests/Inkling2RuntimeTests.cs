@@ -343,6 +343,66 @@ public sealed class Inkling2RuntimeTests : IDisposable
     public void DFlash2DrafterSpeculationMatchesPlainGreedy(bool looped)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        var (target, draft, runs) = WriteDFlash2Fixture(looped);
+        Inkling2RuntimeModel created = null;
+        SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(() =>
+            {
+                created = new Inkling2RuntimeModel(target, BackendType.Cpu, draftModelPath: draft);
+                created.GraphLoweringEnabled = true;
+                return created;
+            }, $"inkling2 dflash2 looped={looped}", prompt: Enumerable.Range(0, 21).Select(i => 3 + (i * 7) % 50).ToArray());
+        Assert.Equal(new[] { 1, runs / 2, runs - 1 }, created.DFlashSettings.TargetLayerIds);
+        Assert.Equal(0f, created.DFlashSettings.FinalLogitSoftcap);
+        Assert.Null(created.GraphBlockDraftDeclineReason);
+        Assert.True(created.GraphBlockDrafts > 0, "no block ran as a graph");
+    }
+
+    /// <summary>
+    /// The graph drafter's first block on this family drafts as the per-op drafter's: the target's token_embd_norm applies once
+    /// to the block's rows (DFlashEmbedding), not a second time in the graph program. Weighted RMSNorm is not idempotent, so a
+    /// second one moved every draft; speculation stayed lossless (the target verifies), so only the drafts themselves show it.
+    /// </summary>
+    [Fact]
+    public void DFlash2GraphDraftsMatchThePerOpDrafter()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        var (target, draft, _) = WriteDFlash2Fixture(looped: false);
+        using var graph = new Inkling2RuntimeModel(target, BackendType.Cpu, draftModelPath: draft) { GraphLoweringEnabled = true };
+        using var perOp = new Inkling2RuntimeModel(target, BackendType.Cpu, draftModelPath: draft)
+            { GraphLoweringEnabled = true, GraphBlockDraftDisabledForTests = true };
+        var trunk = (TensorSharp.Runtime.Speculative.ISpeculativeModel)graph;
+        var drafters = new TensorSharp.Runtime.Speculative.IDraftHead[] { graph, perOp };
+        int feat = trunk.SpecFeatureSize, vocab = graph.Config.VocabSize, gamma = trunk.DraftBlockSize;
+        int[] prompt = Enumerable.Range(0, 21).Select(i => 3 + (i * 7) % 50).ToArray();
+
+        // The prompt on the trunk; token k pairs with the features of the token before it (zeros before the first).
+        graph.ResetKVCache();
+        var hAll = new float[prompt.Length * feat];
+        var logits = new float[vocab];
+        trunk.SpecForward(prompt, hAll, logits, allLogitsRows: false);
+        var shifted = new float[hAll.Length];
+        Array.Copy(hAll, 0, shifted, feat, hAll.Length - feat);
+        foreach (var d in drafters) d.DraftCatchUp(prompt, shifted, 0);
+        int last = 0;
+        for (int v = 1; v < vocab; v++)
+            if (logits[v] > logits[last]) last = v;
+
+        var ids = new[] { new int[gamma], new int[gamma] };
+        var conf = new[] { new float[gamma], new float[gamma] };
+        for (int i = 0; i < 2; i++)
+            Assert.Equal(gamma, drafters[i].DraftBlock(last, hAll[^feat..], prompt.Length, ids[i], conf[i]));
+        Assert.True(graph.GraphBlockDrafts > 0, "the block did not run as a graph");
+        Assert.Equal(0, perOp.GraphBlockDrafts);
+        _output.WriteLine($"graph {string.Join(",", ids[0])} ({string.Join(",", conf[0])}); per-op {string.Join(",", ids[1])} ({string.Join(",", conf[1])})");
+        Assert.Equal(ids[1], ids[0]);
+        for (int e = 0; e < gamma; e++)
+            Assert.True(Math.Abs(conf[0][e] - conf[1][e]) <= 1e-3, $"slot {e}: graph confidence {conf[0][e]:R}, per-op {conf[1][e]:R}");
+    }
+
+    /// <summary>An Inkling-2 target and a DFlash2 drafter in Inkling-2-Mini's layout: grouped convolution, candidate selector
+    /// with its softcap after the correction, the head padded past the vocabulary, taps at runs 1, runs / 2 and runs - 1.</summary>
+    private (string Target, string Draft, int Runs) WriteDFlash2Fixture(bool looped)
+    {
         var builder = new Inkling2SyntheticModelBuilder { Looped = looped };
         string target = builder.Write(Path.Combine(_dir, $"inkling2-dflash2-{looped}.gguf"));
         int runs = builder.Slots;
@@ -355,17 +415,7 @@ public sealed class Inkling2RuntimeTests : IDisposable
                 kv.Add(new SyntheticGguf.Str { Key = "dflash.selector_softcap_mode", V = "after_correction" });
                 kv.Add(new SyntheticGguf.U32 { Key = "dflash.vocab_size", V = (uint)builder.VocabPadded });
             });
-        Inkling2RuntimeModel created = null;
-        SpeculativeRuntimeChecks.AssertBlockDraftMatchesPlainGreedy(() =>
-            {
-                created = new Inkling2RuntimeModel(target, BackendType.Cpu, draftModelPath: draft);
-                created.GraphLoweringEnabled = true;
-                return created;
-            }, $"inkling2 dflash2 looped={looped}", prompt: Enumerable.Range(0, 21).Select(i => 3 + (i * 7) % 50).ToArray());
-        Assert.Equal(new[] { 1, runs / 2, runs - 1 }, created.DFlashSettings.TargetLayerIds);
-        Assert.Equal(0f, created.DFlashSettings.FinalLogitSoftcap);
-        Assert.Null(created.GraphBlockDraftDeclineReason);
-        Assert.True(created.GraphBlockDrafts > 0, "no block ran as a graph");
+        return (target, draft, runs);
     }
 
     /// <summary>A fixture whose vocabulary holds the token ids of the shared slot, engine and checkpoint scripts    /// <summary>A fixture whose vocabulary holds the token ids of the shared slot, engine and checkpoint scripts, with conv
