@@ -74,6 +74,8 @@ namespace TensorSharp.Server.Hosting
             // restore from.
             AttachPrefixCheckpointStore(options, modelService, logger);
 
+            // The inference code compiles on a background thread while the weights load (TS_LOAD_PREJIT=0 turns it off).
+            TensorSharp.Models.ModelLoadJit.StartWarmup(startupBackend);
             modelService.LoadStartupModel(options.StartupModelPath, options.StartupMmProjPath, startupBackend);
 
             // An explicit --draft-model that couldn't be activated (missing,
