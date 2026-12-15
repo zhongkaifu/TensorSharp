@@ -1,12 +1,13 @@
 # GLM-5.3 Flash runtime host
 
 Runs `TensorSharp.Server.Host` (or, with `cli` first, `TensorSharp.Cli`) with its own arguments and code, except that a GLM-5.3
-Flash GGUF (`glm5next`) loads as the unified-runtime family (`Glm5NextRuntimeModel`) instead of the legacy `GlmDsaModel`. Until
-stage S10 of `docs/design/glm53flash-unified.md` points the descriptor at the runtime family, this is how the serving and quality
-gates of stages S3 and S4 (concurrent requests, multi-turn prefix reuse, identical resends, real-weight greedy runs) go through the
-real server, its OpenAI and Ollama routes, and the CLI. It sets the internal seam
-`GlmDsaArchitecture.FlashDescriptorBuildsTheRuntimeFamily` before the host's entry point runs; no option, switch or environment
-variable of the shipped hosts reaches it. glm-dsa GGUFs load as before. Stage S10 deletes the seam and this tool.
+Flash GGUF (`glm5next`) loads as the unified-runtime family (`Glm5NextRuntimeModel`) on **every** lane. Since stage S10 of
+`docs/design/glm53flash-unified.md` the shipped hosts build the runtime family too, except on the lanes the switch holds on the
+legacy `GlmDsaModel` until their gates close (`GlmDsaArchitecture.LegacyHolds`: ggml_vulkan, `--backend cuda`, multi-node
+ggml_cuda; section 7.11). This tool lifts those holds, so a held lane's gates (stage S6c) still go through the real server, its
+OpenAI and Ollama routes, and the CLI. It sets the internal seam `GlmDsaArchitecture.FlashDescriptorBuildsTheRuntimeFamily`
+before the host's entry point runs; no option, switch or environment variable of the shipped hosts reaches it. glm-dsa GGUFs
+load as before. Stage S11 deletes the holds, the seam and this tool.
 
 Build it into the server's output directory, which holds the Web UI, the skills and the native libraries the hosts load from
 their base directory:
@@ -28,6 +29,6 @@ dotnet build eng/TeacherForcedNll -c Release -o out/tfnll
 TENSORSHARP_LAYER_SPLIT_DEGREE=4 dotnet $H tool out/tfnll/TeacherForcedNll.dll $M ggml_cuda runs/rt corpus.txt --ctx 4608 --chunks 20
 ```
 
-The first stderr line says which family loads. The legacy arm of an A/B is the shipped host itself
-(`dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll ...`), from the same build. `eng/validation/glm5next-serving-vm.sh`
+The first stderr line says which family loads. The legacy arm of an A/B is the shipped host on a held lane, or a build of a tree
+before the switch (main 94e7ffdc) on any lane. `eng/validation/glm5next-serving-vm.sh`
 runs stage S4's VM part through both (with `eng/concurrent-parity.py` and `eng/validation/multiturn-reuse.py`).

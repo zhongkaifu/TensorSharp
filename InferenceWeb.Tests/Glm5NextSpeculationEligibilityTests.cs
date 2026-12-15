@@ -50,7 +50,7 @@ public sealed class Glm5NextSpeculationEligibilityTests : IDisposable
     public void ActualKdaCheckpoint_IsEligibleForNgram_OnTheRecurrentContract(BackendType backend)
     {
         using var env = EnvironmentForFixture();
-        using var model = ModelBase.Create(Fixture(), backend);
+        using var model = GlmDsaArchitecture.CreateLegacyModel(Fixture(), backend);
         var target = Assert.IsAssignableFrom<ISpeculativeTarget>(model);
         Assert.Equal("glm5next", model.Config.Architecture);
         // No NextN head is built for glm5next, so `auto` declines and only the
@@ -90,7 +90,7 @@ public sealed class Glm5NextSpeculationEligibilityTests : IDisposable
         // rewind is back to a restored snapshot. Anything else must be refused
         // loudly and leave the trunk exactly where it was.
         using var env = EnvironmentForFixture();
-        using var model = ModelBase.Create(Fixture(), backend);
+        using var model = GlmDsaArchitecture.CreateLegacyModel(Fixture(), backend);
         var target = Assert.IsAssignableFrom<ISpeculativeTarget>(model);
         int[] prompt = {65, 66, 65, 66, 65};
         model.ForwardRefill(prompt);
@@ -123,7 +123,7 @@ public sealed class Glm5NextSpeculationEligibilityTests : IDisposable
         string fixture = Fixture();
         async Task<(int[] tokens, string finish, SequenceState sequence)> Run(bool speculate)
         {
-            using var model = ModelBase.Create(fixture, backend);
+            using var model = GlmDsaArchitecture.CreateLegacyModel(fixture, backend);
             var config = new SchedulerConfig
             {
                 MaxNumBatchedTokens = 32, MaxNumRunningSequences = 1,

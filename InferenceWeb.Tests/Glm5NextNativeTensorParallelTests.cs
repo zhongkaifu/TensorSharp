@@ -52,8 +52,8 @@ public sealed class Glm5NextNativeTensorParallelTests : IDisposable
             Path.Combine(_dir, "aligned.gguf"), numHeads: 4, quantizeAttentionOutput: true);
 
         using NativeEnvScope env = NativeCpuTpEnvironment();
-        using ModelBase single = ModelBase.Create(path, BackendType.GgmlCpu, tpDegree: 1);
-        using ModelBase parallel = ModelBase.Create(path, BackendType.GgmlCpu, tpDegree: 2);
+        using ModelBase single = GlmDsaArchitecture.CreateLegacyModel(path, BackendType.GgmlCpu, tpDegree: 1);
+        using ModelBase parallel = GlmDsaArchitecture.CreateLegacyModel(path, BackendType.GgmlCpu, tpDegree: 2);
 
         Assert.Equal("glm5next", parallel.Config.Architecture);
         Assert.Equal(4, parallel.Config.NumHeads);
@@ -86,13 +86,13 @@ public sealed class Glm5NextNativeTensorParallelTests : IDisposable
         // Establish that the fixture itself is valid; only the two-rank split is
         // impossible. Q8_0 has 32-value blocks, while each KDA head is 16 wide,
         // so two heads form one indivisible group and cannot feed two ranks.
-        using (ModelBase single = ModelBase.Create(path, BackendType.GgmlCpu, tpDegree: 1))
+        using (ModelBase single = GlmDsaArchitecture.CreateLegacyModel(path, BackendType.GgmlCpu, tpDegree: 1))
             Assert.Equal("glm5next", single.Config.Architecture);
 
         // A refusal, carrying the native loader's own reason rather than "see stderr":
         // the hosts turn it into one error line and exit code 2.
         var error = Assert.Throws<ModelLoadRefusedException>(
-            () => ModelBase.Create(path, BackendType.GgmlCpu, tpDegree: 2));
+            () => GlmDsaArchitecture.CreateLegacyModel(path, BackendType.GgmlCpu, tpDegree: 2));
         Assert.Contains("[glm] --tp 2 cannot split 2 heads", error.Message, StringComparison.Ordinal);
         Assert.Contains("unaligned.gguf", error.Message, StringComparison.Ordinal);
     }

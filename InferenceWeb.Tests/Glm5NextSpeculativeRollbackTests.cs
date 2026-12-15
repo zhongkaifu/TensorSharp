@@ -202,7 +202,7 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
         int[] prompt;
         int[] plain;
         float[] plainNext, plainAfterProbe;
-        using (var model = ModelBase.Create(path, backend))
+        using (var model = GlmDsaArchitecture.CreateLegacyModel(path, backend))
         {
             prompt = ContradictedPrompt(model, model.Config.VocabSize, out int[] period);
             _output.WriteLine($"{backend} {label}: period=[{string.Join(",", period)}] prompt=[{string.Join(",", prompt)}]");
@@ -211,7 +211,7 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
             plainAfterProbe = (float[])model.Forward(new[] { probeToken }).Clone();
         }
 
-        using var specModel = ModelBase.Create(path, backend);
+        using var specModel = GlmDsaArchitecture.CreateLegacyModel(path, backend);
         var target = Assert.IsAssignableFrom<ISpeculativeTarget>(specModel);
         Assert.True(target.SpeculationProfitable);
         var decoder = new SpeculativeDecoder(target, drafter(target, specModel.Config.VocabSize))
@@ -284,7 +284,7 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
     public void SnapshotVerifyRestoreRewind_EqualsAPlainDecodeOfTheAcceptedPrefix(BackendType backend)
     {
         using var env = EnvironmentForFixture();
-        using var model = ModelBase.Create(Fixture(), backend);
+        using var model = GlmDsaArchitecture.CreateLegacyModel(Fixture(), backend);
         var target = Assert.IsAssignableFrom<ISpeculativeTarget>(model);
         int vocab = model.Config.VocabSize;
         int[] prompt = SeedPrompt();
@@ -368,8 +368,8 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
     {
         using var env = EnvironmentForFixture();
         string path = Fixture();
-        using var model = (GlmDsaModel)ModelBase.Create(path, backend);
-        using var cold = ModelBase.Create(path, backend);
+        using var model = (GlmDsaModel)GlmDsaArchitecture.CreateLegacyModel(path, backend);
+        using var cold = GlmDsaArchitecture.CreateLegacyModel(path, backend);
         var target = (ISpeculativeTarget)model;
         int[] a = { 65, 66, 67, 68, 69 };
         int[] b = { 71, 72 };
@@ -414,7 +414,7 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
 
         (float[] h, float[] logits) Run(BackendType backend)
         {
-            using var model = ModelBase.Create(path, backend);
+            using var model = GlmDsaArchitecture.CreateLegacyModel(path, backend);
             var target = Assert.IsAssignableFrom<ISpeculativeTarget>(model);
             model.ResetKVCache();
             model.ForwardRefill(prompt);

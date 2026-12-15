@@ -45,7 +45,7 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
 
     private static ModelBase Legacy()
     {
-        ModelBase model = ModelBase.Create(ModelPath, BackendType.GgmlCuda, layerSplitDegree: Stages);
+        ModelBase model = GlmDsaArchitecture.CreateLegacyModel(ModelPath, BackendType.GgmlCuda, layerSplitDegree: Stages);
         Assert.IsType<GlmDsaModel>(model);
         return model;
     }

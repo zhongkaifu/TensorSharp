@@ -4238,6 +4238,25 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>The descriptor <see cref="CreateWithArchitectureForTests"/> loads the next model under, in place of the
+        /// registry's for the file.</summary>
+        [ThreadStatic] private static ModelArchitectureDescriptor t_creatingArchitecture;
+
+        /// <summary>Loads <paramref name="ggufPath"/> as <see cref="Create(string, BackendType, int, ITensorParallelGroup, string, int)"/>
+        /// does, but under <paramref name="architecture"/> (its contract decides the placement, its factory builds the model)
+        /// instead of the descriptor the registry resolves for the file: the oracle seam of a family whose registered descriptor
+        /// switched to the shared runtime while its legacy model is still the tests' reference (GLM-5.3 Flash between stages S10
+        /// and S11, <c>GlmDsaArchitecture.CreateLegacyModel</c>).</summary>
+        internal static ModelBase CreateWithArchitectureForTests(ModelArchitectureDescriptor architecture, string ggufPath, BackendType backend,
+            int tpDegree = 1, int layerSplitDegree = 1)
+        {
+            ArgumentNullException.ThrowIfNull(architecture);
+            ModelArchitectureDescriptor previous = t_creatingArchitecture;
+            t_creatingArchitecture = architecture;
+            try { return Create(ggufPath, backend, tpDegree, layerSplitDegree: layerSplitDegree); }
+            finally { t_creatingArchitecture = previous; }
+        }
+
         /// <summary>Runs <paramref name="construct"/> (a model constructor) on <paramref name="session"/>, as
         /// <see cref="Create(string, BackendSession, ModelPlacementOptions, string, DiffusionLoadOptions, TensorSharp.Runtime.Speculative.SpeculationOptions)"/> does for the
         /// factory's families: a test seam for a model class built directly (a simulated device group on the managed CPU,
@@ -4256,16 +4275,18 @@ namespace TensorSharp.Models
             string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion,
             TensorSharp.Runtime.Speculative.SpeculationOptions speculation)
         {
-            if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
+            ModelArchitectureDescriptor forced = t_creatingArchitecture;
+            t_creatingArchitecture = null;   // the next model only (a companion the factory loads is resolved as usual)
+            if (forced == null && ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
                 return CreateSafetensorsSnapshot(snapshot, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion, speculation);
 
             // A safetensors model file (a diffusion family's denoiser in its original tensor names, such as
             // MiniMax-H3-Image's release) has no GGUF header: the family whose detector claims it builds it from the header
             // alone. Either file is loaded under the same one decision below.
-            ModelArchitectureDescriptor architecture = ModelArchitectureRegistry.ResolveSafetensors(ggufPath);
+            ModelArchitectureDescriptor architecture = forced == null ? ModelArchitectureRegistry.ResolveSafetensors(ggufPath) : null;
             using SafetensorsFile header = architecture != null ? new SafetensorsFile(ggufPath) : null;
             using GgufFile probe = architecture == null ? new GgufFile(ggufPath) : null;
-            architecture ??= ModelArchitectureRegistry.Resolve(probe.GetString("general.architecture"), probe);
+            architecture ??= forced ?? ModelArchitectureRegistry.Resolve(probe.GetString("general.architecture"), probe);
 
             // One decision for the load (D07): placement and expert offload, refused here or printed and kept on the model.
             ResolvedLoadPlan plan = ResolveLoadPlan(architecture, backend, tpDegree, tpGroup, layerSplitDegree,

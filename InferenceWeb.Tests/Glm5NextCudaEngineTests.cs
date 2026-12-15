@@ -65,9 +65,9 @@ public sealed class Glm5NextCudaEngineTests : IDisposable
     {
         string path = Fixture();
         float[][] native, cuda;
-        using (ModelBase model = ModelBase.Create(path, BackendType.GgmlCuda))
+        using (ModelBase model = GlmDsaArchitecture.CreateLegacyModel(path, BackendType.GgmlCuda))
             native = Run(model);
-        using (ModelBase model = ModelBase.Create(path, BackendType.Cuda))
+        using (ModelBase model = GlmDsaArchitecture.CreateLegacyModel(path, BackendType.Cuda))
             cuda = Run(model);
 
         double worst = 0;
@@ -89,9 +89,9 @@ public sealed class Glm5NextCudaEngineTests : IDisposable
     {
         string path = Fixture();
         float[][] single, split;
-        using (ModelBase model = ModelBase.Create(path, BackendType.Cuda))
+        using (ModelBase model = GlmDsaArchitecture.CreateLegacyModel(path, BackendType.Cuda))
             single = Run(model);
-        using (ModelBase model = ModelBase.Create(path, BackendType.Cuda, layerSplitDegree: 2))
+        using (ModelBase model = GlmDsaArchitecture.CreateLegacyModel(path, BackendType.Cuda, layerSplitDegree: 2))
             split = Run(model);
         for (int i = 0; i < single.Length; i++)
             Assert.True(RelativeError(split[i], single[i]) <= 1e-5, $"forward {i} differs across the split");
@@ -101,7 +101,7 @@ public sealed class Glm5NextCudaEngineTests : IDisposable
     [CudaFact]
     public void AReset_StartsAFreshSequence()
     {
-        using ModelBase model = ModelBase.Create(Fixture(), BackendType.Cuda);
+        using ModelBase model = GlmDsaArchitecture.CreateLegacyModel(Fixture(), BackendType.Cuda);
         float[][] first = Run(model);
         model.ResetKVCache();
         float[][] again = Run(model);

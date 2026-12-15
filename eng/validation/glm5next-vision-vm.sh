@@ -11,25 +11,24 @@
 #   4. in process on real weights: Glm5NextRuntimeRealWeightVisionTests (tower rows vs the legacy encoder on the real mmproj and
 #      the images; image answers of the runtime family teacher-forced on the legacy's, near-tie <= 0.05 nat; whole-layer stages
 #      over every visible GPU);
-#   5. through the real server (unless --skip-server): TensorSharp.Server.Host (the legacy) and eng/validation/Glm5NextRuntimeHost
-#      (the runtime family through the descriptor seam), --backend ggml_cuda --layer-split N --mmproj, each driven by
+#   5. through the real server (unless --skip-server): the legacy's server (--legacy-dll: a build before the stage S10 switch,
+#      main 94e7ffdc) and this tree's TensorSharp.Server.Host (the runtime family on ggml_cuda since the switch), --backend ggml_cuda --layer-split N --mmproj, each driven by
 #      eng/validation/image-answers.py (greedy, thinking off), then --compare.
 #
 # Usage: eng/validation/glm5next-vision-vm.sh --model PATH --mmproj PATH [--images DIR] [--layer-split 4] [--ctx 16384]
 #            [--port 5121] [--max-tokens 128] [--out artifacts/glm53/s7-vm] [--skip-freeze] [--skip-synthetic] [--skip-speed]
-#            [--skip-inproc] [--skip-server]
+#            [--skip-inproc] [--skip-server] [--legacy-dll PATH (required for the server part)]
 # --model is the first shard of the GGUF (D6: UD-Q3_K_XL), --mmproj the published mmproj-BF16.gguf; --images defaults to
 # InferenceWeb.Tests/Fixtures/DeepSeek41Vision. Build first (the hosts' output directory holds the native libraries):
 #   TENSORSHARP_GGML_NO_UPDATE=1 dotnet build InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release -nodeReuse:false
 #   TENSORSHARP_GGML_NO_UPDATE=1 dotnet build TensorSharp.Server.Host -c Release
-#   TENSORSHARP_GGML_NO_UPDATE=1 dotnet build eng/validation/Glm5NextRuntimeHost -c Release -o TensorSharp.Server.Host/bin
 # The freeze writes InferenceWeb.Tests/Fixtures/Glm5Next/LegacyVisionGoldens/ggml_cuda.*.json and cuda.*.json: bring them back to
 # the branch (they are the record). Logs and reports stay in the ignored --out directory. Record the ggml revision (bb877c0c),
 # the driver and the files' sha256.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-MODEL=""; MMPROJ=""; IMAGES=$ROOT/InferenceWeb.Tests/Fixtures/DeepSeek41Vision; SPLIT=4; CTX=16384; PORT=5121; MAXTOK=128
+MODEL=""; MMPROJ=""; IMAGES=$ROOT/InferenceWeb.Tests/Fixtures/DeepSeek41Vision; SPLIT=4; CTX=16384; PORT=5121; MAXTOK=128; LEGACY_DLL=""
 OUT=$ROOT/artifacts/glm53/s7-vm
 FREEZE=1; SYNTH=1; SPEED=1; INPROC=1; SERVER=1
 die() { echo "glm5next-vision-vm: $*" >&2; exit 2; }
@@ -43,6 +42,7 @@ while [[ $# -gt 0 ]]; do
     --port) PORT=$2; shift 2 ;;
     --max-tokens) MAXTOK=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
+    --legacy-dll) LEGACY_DLL=$2; shift 2 ;;
     --skip-freeze) FREEZE=0; shift ;;
     --skip-synthetic) SYNTH=0; shift ;;
     --skip-speed) SPEED=0; shift ;;
@@ -88,9 +88,10 @@ fi
 
 if (( SERVER )); then
   HOSTDIR=$ROOT/TensorSharp.Server.Host/bin
-  [[ -f "$HOSTDIR/TensorSharp.Server.Host.dll" && -f "$HOSTDIR/Glm5NextRuntimeHost.dll" ]] || die "build the server and Glm5NextRuntimeHost first (see the header)"
+  [[ -f "$HOSTDIR/TensorSharp.Server.Host.dll" ]] || die "build the server first (see the header)"
+  [[ -f "$LEGACY_DLL" ]] || die "--legacy-dll must name the legacy's TensorSharp.Server.Host.dll (a build before the switch)"
   for arm in legacy runtime; do
-    dll=$HOSTDIR/TensorSharp.Server.Host.dll; [[ $arm == runtime ]] && dll=$HOSTDIR/Glm5NextRuntimeHost.dll
+    dll=$HOSTDIR/TensorSharp.Server.Host.dll; [[ $arm == legacy ]] && dll=$LEGACY_DLL
     log=$OUT/server-$arm.log
     echo "== server $arm ($dll)"
     env MAX_CONTEXT="$CTX" CUDA_VISIBLE_DEVICES="$GPUS" TENSORSHARP_LOG_DIR="$OUT/server-$arm-logs" \

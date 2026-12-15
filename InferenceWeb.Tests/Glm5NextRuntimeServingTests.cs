@@ -874,7 +874,7 @@ public sealed class Glm5NextRuntimeServingTests(ITestOutputHelper output) : IDis
             catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
         }
         int[] reused;
-        using (ModelBase legacy = ModelBase.Create(Fixture("g5n"), backend))
+        using (ModelBase legacy = GlmDsaArchitecture.CreateLegacyModel(Fixture("g5n"), backend))
         {
             Assert.IsType<GlmDsaModel>(legacy);
             reused = (await ServeConversation(legacy, thinking, timeout.Token)).Reused;

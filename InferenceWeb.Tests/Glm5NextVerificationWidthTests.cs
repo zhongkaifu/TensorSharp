@@ -71,7 +71,7 @@ public sealed class Glm5NextVerificationWidthTests(ITestOutputHelper output) : I
         env.Set("TS_GLM_THREADS", "2");
         env.Set("TS_CPU_MOE_THREADS", "2");
 
-        using ModelBase model = ModelBase.Create(path, backend,
+        using ModelBase model = GlmDsaArchitecture.CreateLegacyModel(path, backend,
             tpDegree: tensorParallel ? degree : 1, layerSplitDegree: tensorParallel ? 1 : degree);
         var target = Assert.IsAssignableFrom<ISpeculativeTarget>(model);
         Assert.True(target.SpeculationProfitable);

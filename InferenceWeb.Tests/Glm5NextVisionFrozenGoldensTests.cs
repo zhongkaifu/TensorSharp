@@ -50,7 +50,7 @@ public sealed class Glm5NextVisionFrozenGoldensTests(ITestOutputHelper output) :
             try { TensorSharp.GGML.GgmlBasicOps.SetHostMoeThreads(0); }
             catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
         }
-        using ModelBase model = ModelBase.Create(text, backend);
+        using ModelBase model = GlmDsaArchitecture.CreateLegacyModel(text, backend);
         var legacy = Assert.IsType<GlmDsaModel>(model);
         ((IVisionCapableModel)model).LoadVisionEncoder(tower);
         Assert.NotNull(legacy.VisionEncoder);
@@ -119,7 +119,7 @@ public sealed class Glm5NextVisionFrozenGoldensTests(ITestOutputHelper output) :
     {
         var spec = Glm5NextVisionGoldens.Spec("g5n-vis-f32/image");
         var (_, _, withImage) = RunLegacy(spec, BackendType.Cpu, _dir);
-        using ModelBase model = ModelBase.Create(Glm5NextVisionGoldens.WriteText(spec.Text, _dir), BackendType.Cpu);
+        using ModelBase model = GlmDsaArchitecture.CreateLegacyModel(Glm5NextVisionGoldens.WriteText(spec.Text, _dir), BackendType.Cpu);
         Assert.IsType<GlmDsaModel>(model);
         var plain = spec.Script(new Glm5NextVisionGoldens.Arm(model, null, QueueImages: false), withImage.Tokens);
         Assert.Equal(withImage.Outputs.Count, plain.Outputs.Count);

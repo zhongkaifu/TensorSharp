@@ -121,8 +121,10 @@ public sealed class KvStateFingerprintNonEmptyTests
     [GgmlFact(BackendType.GgmlCpu)]
     public void Glm_SyntheticCheckpoints_ReportDistinctNonEmptyFingerprints()
     {
-        // End to end through the real constructors: the tiny glm-dsa and glm5next
-        // fixtures on the per-op path, and glm-dsa again on the native executor.
+        // End to end through the real constructors: the tiny glm-dsa fixture on the per-op path and
+        // on the native executor, and the glm5next one on the managed backend, where its descriptor
+        // builds the shared runtime's family (docs/design/glm53flash-unified.md stage S10), whose
+        // fingerprint is the runtime's (it starts with the architecture).
         string dir = Path.Combine(Path.GetTempPath(), "ts-fp-glm-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         using var env = new EnvScope();
@@ -144,7 +146,7 @@ public sealed class KvStateFingerprintNonEmptyTests
                 fp => Assert.False(string.IsNullOrWhiteSpace(fp)));
             Assert.Equal(3, new[] { managedDsa, managedNext, nativeDsa }.Distinct(StringComparer.Ordinal).Count());
             Assert.Contains("arch=glm-dsa", managedDsa);
-            Assert.Contains("arch=glm5next", managedNext);
+            Assert.StartsWith("glm5next|", managedNext, StringComparison.Ordinal);
             Assert.Contains("exec=native", nativeDsa);
         }
         finally

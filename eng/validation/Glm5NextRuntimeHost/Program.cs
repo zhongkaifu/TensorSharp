@@ -3,9 +3,9 @@
 //
 // Runs TensorSharp.Server.Host (or, with "cli" first, TensorSharp.Cli; with "tool PATH.dll" first, an eng/ tool built from the same
 // tree, such as eng/TeacherForcedNll) unchanged, except that a GLM-5.3 Flash (glm5next) GGUF loads as the unified-runtime family
-// (Glm5NextRuntimeModel) instead of the legacy GlmDsaModel: the serving and quality gates of the migration
-// (docs/design/glm53flash-unified.md stage S4, and S3's real-weight runs) go through the real surfaces and tools before the
-// descriptor switches (stage S10, which deletes this tool and the seam). See README.md.
+// (Glm5NextRuntimeModel) on every lane, the ones the switch holds on the legacy GlmDsaModel included (GlmDsaArchitecture.LegacyHolds,
+// docs/design/glm53flash-unified.md stage S10): a held lane's gates go through the real surfaces and tools. Stage S11 deletes this
+// tool, the holds and the seam. See README.md.
 using System.Reflection;
 using TensorSharp.Models;
 
@@ -28,7 +28,7 @@ else if (args.Length > 1 && args[0] == "tool")
 // Before anything loads a model: the descriptor's factory reads it at every load.
 GlmDsaArchitecture.FlashDescriptorBuildsTheRuntimeFamily = true;
 Console.Error.WriteLine($"[Glm5NextRuntimeHost] {surface}: a GLM-5.3 Flash (glm5next) GGUF loads as the unified-runtime family " +
-    "(Glm5NextRuntimeModel), not the legacy GlmDsaModel; glm-dsa GGUFs load as before.");
+    "(Glm5NextRuntimeModel) on every lane, the held ones included, not the legacy GlmDsaModel; glm-dsa GGUFs load as before.");
 
 // A memory probe for the validation drivers (stage S9's host-memory breakdown, as DeepSeek's host had): SIGUSR1 prints the managed
 // heap and the JIT's totals on one stderr line, beside which a driver classifies /proc/<pid>/smaps (Linux 10, macOS 30; Windows has

@@ -60,7 +60,7 @@ public sealed class Glm5NextFrozenGoldensTests(ITestOutputHelper output) : IDisp
             try { TensorSharp.GGML.GgmlBasicOps.SetHostMoeThreads(0); }
             catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
         }
-        using ModelBase model = ModelBase.Create(path, backend);
+        using ModelBase model = GlmDsaArchitecture.CreateLegacyModel(path, backend);
         Assert.IsType<GlmDsaModel>(model);
         Assert.Equal("glm5next", model.Config.Architecture);
         return (MuseGlimmerGoldens.FileSha(path), spec.Script(model));

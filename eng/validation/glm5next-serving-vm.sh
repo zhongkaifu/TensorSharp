@@ -8,22 +8,22 @@
 #      C = 4 concurrent requests == each alone (partings classified by teacher forcing, near-tie <= 0.05 nat), the legacy's own
 #      arm as context, and the multi-turn conversation (plain and with the reasoning dropped, then an identical resend) with the
 #      runtime's reuse per turn >= the legacy's and every reused turn's reply a cold run's up to a near-tie;
-#   3. through the real server (unless --skip-server): TensorSharp.Server.Host (the legacy) and eng/validation/Glm5NextRuntimeHost
-#      (the runtime family through the descriptor seam) with --backend ggml_cuda --layer-split N, each driven by
+#   3. through the real server (unless --skip-server): the legacy's server (--legacy-dll: a build before the stage S10 switch,
+#      main 94e7ffdc) and this tree's TensorSharp.Server.Host (the runtime family on ggml_cuda since the switch) with --backend ggml_cuda --layer-split N, each driven by
 #      eng/concurrent-parity.py (--n 4) and eng/validation/multiturn-reuse.py (--surface openai, thinking on and off, the same
 #      nonces on both arms), then one summary table (reuse and waste per turn, runtime vs legacy; C = 4 identical counts).
 #
 # Usage: eng/validation/glm5next-serving-vm.sh --model PATH [--layer-split 4] [--ctx 16384] [--port 5120] [--turns 5]
 #            [--max-tokens 256] [--out artifacts/glm53/s4-vm] [--skip-synthetic] [--skip-inproc] [--skip-server] [--skip-legacy]
+#            [--legacy-dll PATH (required for the legacy server arm)]
 # --model is the first shard of the GGUF (D6: UD-Q3_K_XL). Build first (the hosts' output directory holds the native libraries):
 #   TENSORSHARP_GGML_NO_UPDATE=1 dotnet build InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release -nodeReuse:false
 #   TENSORSHARP_GGML_NO_UPDATE=1 dotnet build TensorSharp.Server.Host -c Release
-#   TENSORSHARP_GGML_NO_UPDATE=1 dotnet build eng/validation/Glm5NextRuntimeHost -c Release -o TensorSharp.Server.Host/bin
 # Logs and reports stay in the ignored --out directory. Record the ggml revision (bb877c0c), the driver and the file's sha256.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-MODEL=""; SPLIT=4; CTX=16384; PORT=5120; TURNS=5; MAXTOK=256; OUT=$ROOT/artifacts/glm53/s4-vm
+MODEL=""; SPLIT=4; CTX=16384; PORT=5120; TURNS=5; MAXTOK=256; OUT=$ROOT/artifacts/glm53/s4-vm; LEGACY_DLL=""
 SYNTH=1; INPROC=1; SERVER=1; LEGACY=1
 die() { echo "glm5next-serving-vm: $*" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
@@ -35,6 +35,7 @@ while [[ $# -gt 0 ]]; do
     --turns) TURNS=$2; shift 2 ;;
     --max-tokens) MAXTOK=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
+    --legacy-dll) LEGACY_DLL=$2; shift 2 ;;
     --skip-synthetic) SYNTH=0; shift ;;
     --skip-inproc) INPROC=0; shift ;;
     --skip-server) SERVER=0; shift ;;
@@ -66,10 +67,11 @@ tests() { # name, filter, extra env
 
 if (( SERVER )); then
   HOSTDIR=$ROOT/TensorSharp.Server.Host/bin
-  [[ -f "$HOSTDIR/TensorSharp.Server.Host.dll" && -f "$HOSTDIR/Glm5NextRuntimeHost.dll" ]] || die "build the server and Glm5NextRuntimeHost first (see the header)"
+  [[ -f "$HOSTDIR/TensorSharp.Server.Host.dll" ]] || die "build the server first (see the header)"
   arms=(runtime); (( LEGACY )) && arms=(legacy runtime)
+  (( ! LEGACY )) || [[ -f "$LEGACY_DLL" ]] || die "--legacy-dll must name the legacy's TensorSharp.Server.Host.dll (a build before the switch), or pass --skip-legacy"
   for arm in "${arms[@]}"; do
-    dll=$HOSTDIR/TensorSharp.Server.Host.dll; [[ $arm == runtime ]] && dll=$HOSTDIR/Glm5NextRuntimeHost.dll
+    dll=$HOSTDIR/TensorSharp.Server.Host.dll; [[ $arm == legacy ]] && dll=$LEGACY_DLL
     log=$OUT/server-$arm.log
     echo "== server $arm ($dll)"
     env MAX_CONTEXT="$CTX" TS_SCHED_MAX_RUNNING_SEQS=4 CUDA_VISIBLE_DEVICES="$GPUS" TENSORSHARP_LOG_DIR="$OUT/server-$arm-logs" \

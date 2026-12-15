@@ -458,7 +458,7 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
         Glm5NextGoldens.Result Legacy(int t, int s)
         {
             string path = Glm5NextGoldens.WriteFixture(spec.Fixture, _dir);
-            using ModelBase model = ModelBase.Create(path, backend, tpDegree: t, layerSplitDegree: s);
+            using ModelBase model = GlmDsaArchitecture.CreateLegacyModel(path, backend, tpDegree: t, layerSplitDegree: s);
             Assert.IsType<GlmDsaModel>(model);
             return spec.Script(model);
         }
