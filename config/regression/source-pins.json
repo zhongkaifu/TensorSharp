@@ -410,6 +410,74 @@
           "role": "drafter"
         }
       ]
+    },
+    {
+      "repository": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "architecture": "deepseek41",
+      "metadata_url": "https://huggingface.co/api/models/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/revision/d84dcdef7b153330554f89c54070152486b12b8f?blobs=true",
+      "repository_url": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/d84dcdef7b153330554f89c54070152486b12b8f",
+      "metadata_sha256": "0ef8762929719951832ce78c840b71633c7323bbef6b7e99ad37f08de33c0c53",
+      "metadata_bytes": 46845,
+      "verified_utc_date": "2026-12-16",
+      "gated": false,
+      "config": "config/deepseek-v4.1-flash.json",
+      "files": [
+        {
+          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf",
+          "size_bytes": 5782365,
+          "sha256": "e26321148a0e05090dd88e49c97b002ab4eb4f1549430bdbc8f5198eb8dd4af2",
+          "role": "weights"
+        },
+        {
+          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00002-of-00007.gguf",
+          "size_bytes": 48556572320,
+          "sha256": "318e9ebce04fa2311b245caf8b9ed8ff5109bb2d391728210e3925e455d1dad5",
+          "role": "weights"
+        },
+        {
+          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00003-of-00007.gguf",
+          "size_bytes": 49676109472,
+          "sha256": "d1dc03f318e59c99fe8e914aca71167ed054ff2fcdba9640e108aa55297225d5",
+          "role": "weights"
+        },
+        {
+          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00004-of-00007.gguf",
+          "size_bytes": 49739174048,
+          "sha256": "7b39913467f8da6fa0e40c40d06bae14af3473ef0445be823fc0590becc77408",
+          "role": "weights"
+        },
+        {
+          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00005-of-00007.gguf",
+          "size_bytes": 49896202912,
+          "sha256": "56f1a7b5dba8d7eb872da03682d05229ee0e3a820c83c713857b21f90f11151a",
+          "role": "weights"
+        },
+        {
+          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00006-of-00007.gguf",
+          "size_bytes": 1747692448,
+          "sha256": "fa9f09c83bb866e6a3eb503503cbed295bdc7fd338880090bdb8deac2b6a8b89",
+          "role": "weights"
+        },
+        {
+          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00007-of-00007.gguf",
+          "size_bytes": 135172021792,
+          "sha256": "375dbff362ece43a40ff6254868857764fc7d6e496b8eab825a55649e674f1ef",
+          "role": "weights"
+        },
+        {
+          "path": "mmproj-BF16.gguf",
+          "size_bytes": 972208288,
+          "sha256": "22fac260c90f56b49f7395c53a039670e18c8add620fbc295419919d8aacf346",
+          "role": "projector"
+        },
+        {
+          "path": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+          "size_bytes": 7976914912,
+          "sha256": "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887",
+          "role": "drafter"
+        }
+      ]
     }
   ]
 }

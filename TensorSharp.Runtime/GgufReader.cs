@@ -39,6 +39,10 @@ namespace TensorSharp.Runtime
         NVFP4 = 40,
         Q1_0 = 41,
         Q2_0 = 42,
+        // One E4M3 byte a value (ggml's GGML_TYPE_F8_E4M3). A block-scaled FP8 weight X keeps its scales beside it in
+        // X.scale (Magnitude's GGUFs: an I8 grid of UE8M0 exponents or an F32 grid, one per tile); the loader widens the
+        // products exactly (ModelBase.WeightLoading.cs).
+        F8_E4M3 = 43,
         // PrismML Bonsai2 on-disk formats; transcoded by TensorSharp, never
         // passed to upstream ggml as ggml_type values.
         PQ2_0 = 142, PTQ1_0 = 143,
@@ -824,6 +828,7 @@ namespace TensorSharp.Runtime
                 case GgmlTensorType.I32:
                 case GgmlTensorType.I64:
                 case GgmlTensorType.F64:
+                case GgmlTensorType.F8_E4M3:
                     return 1;
                 case GgmlTensorType.Q4_0:
                 case GgmlTensorType.Q4_1:
@@ -883,6 +888,7 @@ namespace TensorSharp.Runtime
                 case GgmlTensorType.PQ2_0: return 2 + 128 / 4;              // 34
                 case GgmlTensorType.PTQ1_0: return 2 + 26;                  // 28
                 case GgmlTensorType.I8: return 1;
+                case GgmlTensorType.F8_E4M3: return 1;
                 case GgmlTensorType.I16: return 2;
                 case GgmlTensorType.I32: return 4;
                 case GgmlTensorType.I64: return 8;

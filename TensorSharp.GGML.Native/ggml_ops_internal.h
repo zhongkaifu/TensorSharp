@@ -1056,6 +1056,11 @@ namespace tsg
         // TensorSharp Metal (tsm/tsm_moe.h): the tier's routes computed at the seam by the grouped expert kernels,
         // into this pinned F32 [hidden, seq] input, instead of MUL_MAT_ID in the next segment. Null otherwise.
         ggml_tensor* tsm_hot = nullptr;
+        // A prompt span of a tiered layer on unified memory that the seam computes whole through Magnitude's prompt
+        // conveyor (host_moe_prompt_conveyor: the held routes from the slots, the cold experts read a group at a time into
+        // staging, all on the grouped GEMM, written into moe_out). The graph has no tier part then (hot_tier stays null),
+        // and no prefetch stages the layer. Null otherwise.
+        struct MoeHotTier* prompt_tier = nullptr;
         // The NEXT layer's router logits from this layer's FFN input (F32 [num_experts, seq], pinned), computed in
         // this segment so the seam can read the next tier's predicted misses ahead (moe_hot_tier_prefetch,
         // Strata's read-ahead). Null when the next layer has no window or TS_MOE_TIER_PREFETCH=0.
@@ -1103,6 +1108,9 @@ namespace tsg
         // expert; every few seams the hottest host-served experts take the coldest slots.
         std::vector<float> heat;
         std::uint64_t adapt_calls = 0;
+        // The prompt-width cold-route split for this tier's layer (moe_prompt_cold_mode's values), -1: the process default.
+        // Set by a test on one model's tiers (TSGgml_MoeHotTierSetPromptMode), never by a process-wide switch.
+        int prompt_mode = -1;
     };
 
     using MulMatIdFn = ggml_tensor* (*)(ggml_context*, ggml_tensor*, ggml_tensor*, ggml_tensor*);
@@ -1132,6 +1140,8 @@ namespace tsg
     ReuseBufferType* reuse_buffer_type_new(ggml_backend_buffer_type_t inner);
     ggml_backend_buffer_type_t reuse_buffer_type_get(ReuseBufferType* type);
     ggml_backend_buffer_type_t reuse_buffer_type_inner(const ReuseBufferType* type);
+    // The bytes of every reusing type's kept arena (diagnostics: TSGgml_SharedArenaBytes).
+    long long kept_arena_bytes();
     // Frees the kept buffer.
     void reuse_buffer_type_trim(ReuseBufferType* type);
     void reuse_buffer_type_release(ReuseBufferType* type);
@@ -1207,8 +1217,80 @@ namespace tsg
     // 1.1-1.4 s on a 73-76 token prompt (0.27-0.29 s at 64) and 2.2 s on 120 tokens; split up to 127 rows, 0.55-0.77 s.
     // A wider span streams the layer. Read per graph build.
     int host_moe_tier_max_rows(const MoeHotTier& tier);
+    // A prompt-width span (from moe_stream_rows_threshold) of a tiered layer on a discrete device (moe_prompt_conveyor_backend):
+    // the tier keeps its routes and the seam streams the cold ones' experts to the device once each (moe_prompt_cold_routes),
+    // instead of the span streaming the layer's whole routed set (or, where that does not fit beside the tier, every route
+    // running on the host). TS_HOST_MOE_PROMPT_COLD=0 (or a tier's test mode 0) keeps the old way. Read per graph build.
+    bool host_moe_tier_takes_prompt(const MoeHotTier& tier, const HostMoeSegment& hm);
+    // The backends the prompt conveyor serves (moe_routes_on_device: pinned host staging through the device's host buffer
+    // type, async uploads, the grouped products): discrete ggml_cuda and ggml_vulkan devices.
+    bool moe_prompt_conveyor_backend();
+    // A discrete ggml_vulkan device's free and total bytes from its VRAM heap's VK_EXT_memory_budget reading
+    // (ggml_ops_vulkan_memory.cpp); false where ggml's own report answers (another backend, an integrated device, no budget
+    // extension, TS_VULKAN_MEMORY_PROBE=0).
+    bool try_vulkan_device_memory(ggml_backend_dev_t dev, std::size_t& free_sz, std::size_t& total_sz);
+    // Whether the step's graph allocator placed `t` (its buffer and data are set): a boundary or tier-part tensor whose
+    // consumers reach no output of the step is not placed, and nothing may write it.
+    bool host_moe_tensor_placed(const ggml_tensor* t);
+    // The seam's memory guards. A host-MoE seam reads and writes the step graph's own tensors (sel_ids, moe_in, weights,
+    // moe_out, the tier part's slots and weights): one the allocator did not place has no memory, and ggml aborts the
+    // process on a read or write of it (ggml_backend_tensor_get/set: "tensor buffer not set"). The seam instead computes
+    // a layer whose tier part is missing untiered, skips one whose result nothing reads, and fails a step whose inputs or
+    // tier part it must use have no memory as a graph's compute allocation fails ("failed to allocate the graph's compute
+    // memory"), which the runtime frees memory for and retries. Counters: 0 layers computed untiered, 1 seams skipped,
+    // 2 steps failed (TSGgml_HostMoeSeamGuards).
+    void host_moe_seam_count(int which);
+    // Tests: forced faults (TSGgml_HostMoeInjectSeamFaults); each call consumes one injected fault of its kind.
+    enum HostMoeSeamFault
+    {
+        kSeamFaultTierUnplaced = 1,     // the tier part reads as not placed
+        kSeamFaultInputsUnplaced = 2,   // the seam's inputs read as not placed (moe_out placed)
+        kSeamFaultStagingAlloc = 3,     // the prompt conveyor's device staging allocation fails
+        kSeamFaultStreamAlloc = 4,      // a MoE-stream graph allocation fails (alloc_graph_moe_stream_gallocr)
+        kSeamFaultKinds = 5,
+    };
+    bool host_moe_seam_fault(int kind);
+    // The cold routes of a tiered prompt span (ids / weights / pad [cold_used, seq] from host_moe_split_hot_routes, x
+    // [hidden, seq]) into out [hidden, seq], each cold expert read once and computed on the device or the host, whichever
+    // the measured split gives it (ggml_ops_moe.cpp). False, with nothing written, where it does not apply.
+    bool moe_prompt_cold_routes(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* weights,
+                                const std::uint8_t* pad, int cold_used, float* out);
+    // Whether a whole (untiered) host layer's prompt-width span goes through the prompt conveyor as a tier with no hot part:
+    // one discrete device, experts the mapping serves from their file; by default the layers the model marked
+    // (TSGgml_MoeWholeLayerPromptStacks) on ggml_vulkan; TS_HOST_MOE_WHOLE_LAYER_PROMPT=1 every whole host layer, =0 none.
+    bool moe_whole_layer_prompt_conveyor(const HostMoeSegment& hm);
+    // The prompt conveyor's cached file sources (fd and offset of a mapped expert stack) for host bytes a release covers, or
+    // all of them: a later mapping at those addresses is another file or another base.
+    void moe_mapped_sources_forget(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans);
+    void moe_mapped_sources_forget_all();
+    // The whole host layers marked for the prompt conveyor whose gate stacks a release covers, or all of them.
+    void moe_whole_layer_stacks_forget(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans);
+    void moe_whole_layer_stacks_forget_all();
+    // TS_HOST_MOE_PROMPT_COLD: 0 off, 1 the measured split, 2 every cold expert on the host, 3 every one on the device
+    // (default: reproducible arithmetic run to run).
+    int moe_prompt_cold_mode();
+    // Frees the device staging a prompt pass's split used (end of host_moe_execute_segments); nothing when none ran.
+    void moe_prompt_cold_release_device();
     // The span width from which an offloaded MoE layer streams its routed experts to the accelerator.
     int moe_stream_rows_threshold();
+    // A prompt-width span of a tiered layer on Metal's unified memory, of separate SwiGLU gate and up stacks, that the seam
+    // computes through the prompt conveyor (HostMoeSegment::prompt_tier): a span of 128 rows or more (past
+    // TS_HOST_MOE_TIER_MAX_ROWS where that is set) whose experts Strata's grouped GEMM takes (Q2_0, tsm::moe_mm_supported).
+    // Not with TS_HOST_MOE_PROMPT_COLD=0 (or a tier's test mode 0). Read per graph build.
+    bool host_moe_tier_conveys_prompt(const MoeHotTier& tier, const HostMoeSegment& hm);
+    // The seam's half (ggml_ops_moe_hot_tier.cpp): every route of hm's span into hm.moe_out, the held ones from the tier's
+    // slots and the cold experts conveyed, queued on the accelerator ahead of the next segment. False, with nothing left
+    // queued, where it does not apply (the caller then computes the layer as an untiered one).
+    bool host_moe_prompt_conveyor(const HostMoeSegment& hm, ggml_backend_t backend);
+    // Reads ahead the cold experts `next` (a conveyed span: prompt_tier set) will likely route, on a thread, while the
+    // accelerator works up to its seam (Magnitude's cross-layer prefetch for prompt groups); its conveyor takes them.
+    // TS_HOST_MOE_STAGE_PREFETCH=0 turns it off with the layer staging it replaces.
+    void moe_prompt_conveyor_prefetch(const HostMoeSegment& next, ggml_backend_t backend);
+    // Frees the conveyor's staging and read-ahead buffer (end of a prompt pass, and with the tiers).
+    void moe_prompt_conveyor_release();
+    // Adds a conveyed span to the prompt cold-route counters (TSGgml_MoePromptColdCounters): its routes, experts and bytes
+    // read on the device's side.
+    void moe_prompt_cold_note(long long device_routes, long long device_experts, long long device_bytes);
     bool host_expert_io_active();
     void host_expert_io_on_drop(const void* ptr);
     void host_expert_io_release();
@@ -1508,6 +1590,9 @@ namespace tsg
         // buffers' hazard tracking order it): the stretches between offloaded nodes are then submitted without a wait and
         // nothing waits before run. The caller synchronizes, and waits for run's own work, when the graph is done.
         bool queued = false;
+        // A queued run's own work, waited for (null: nothing to wait for beyond the backend's synchronize); false when some
+        // of it failed on the device since the last call.
+        bool (*finish)(void* ctx) = nullptr;
     };
     // A GGML_OP_FLASH_ATTN_EXT node on cuDNN's fused SDPA (ggml_cuda with cuDNN; see
     // ggml_ops_minimax_h3.cpp): whether cuDNN can take the node (F32 Q, F16 K/V, no
@@ -1612,13 +1697,18 @@ namespace tsg
     // above. `seg_end` must come from host_moe_build_segment_ends. `backend`
     // runs the accelerator segments; null means g_backend. A graph computed on
     // a wrapper backend (the graph builder's graph_backend) passes that one, so
-    // the slices see the same kernels.
+    // the slices see the same kernels. `offload`: nodes of the graph that
+    // `backend` cannot run (TensorSharp's own graph ops on ggml_metal or
+    // ggml_vulkan), run its way inside every accelerator slice, the stretches
+    // between them as ggml views (graph_compute_offload); a queued offload's
+    // work is finished before the host reads a slice's results.
     bool host_moe_execute_segments(
         ggml_cgraph* graph,
         const std::vector<HostMoeSegment>& segments,
         const std::vector<int>& seg_end,
         const char* kernel_name,
-        ggml_backend_t backend = nullptr);
+        ggml_backend_t backend = nullptr,
+        const NodeOffload* offload = nullptr);
 
     // One seam, split so tensor parallelism can reuse it. `compute` downloads
     // the segment's inputs from the ACTIVE rank and leaves the expert result in

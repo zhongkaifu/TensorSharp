@@ -1,0 +1,499 @@
+{
+  "_comment": "TensorSharp vs Magnitude (https://github.com/magnitudedev/magnitude @61035d0b, built from source) on the same GGUFs: each model of Magnitude's catalog (inference/catalog/models.json) at one variant both engines run, at the revision Magnitude's models.lock.json pins, with its catalog drafter (`draft_method` + `mtp_draft`; the harness's --mtp on axis). One A40 (46 GB) with a 55 GB memory cgroup: models larger than the GPU exercise each engine's expert offload. Each engine keeps its own defaults (TensorSharp plans its placement and drafts with its defaults; Magnitude tunes its kernels on the first load and picks its own draft budget). Greedy, thinking off, one request at a time and four at once.",
+  "paths": {
+    "model_root": "/workspace/mag/models",
+    "results_dir": "${here}/results_magnitude",
+    "tensorsharp_server_dll": null,
+    "tensorsharp_port": 5000,
+    "llama_server_exe": "/nonexistent/llama-server",
+    "llama_port": 5001,
+    "magnitude_engine": {
+      "path": "/workspace/mag/magnitude/inference/target/release/magnitude-engine",
+      "env": "BENCH_MAGNITUDE_ENGINE"
+    },
+    "magnitude_port": 5002
+  },
+  "magnitude": {
+    "device": "cuda",
+    "context_tokens": 65536,
+    "cache_dir": "/workspace/mag/magnitude-cache",
+    "tuning_seconds": 60
+  },
+  "models": {
+    "qwen3.8-flash-next": {
+      "display": "qwen3.8-flash-next (Q2_0)",
+      "family": "qwen4exp",
+      "source": {
+        "hf_repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        "revision": "ed59f92082b1e93c0e96d60a8b11aab089b52f09"
+      },
+      "gguf": {
+        "path": "${model_root}/qwen3.8-flash-next/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf",
+        "url": "Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "large",
+      "is_moe": true,
+      "draft_method": "mtp",
+      "mtp_supported": true,
+      "_wave": 1,
+      "mtp_draft": {
+        "path": "${model_root}/qwen3.8-flash-next-draft/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+        "url": "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/084c631ac221016019d6e0a863afe92d90edd3b0/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
+      }
+    },
+    "qwen3.5-4b": {
+      "display": "qwen3.5-4b (UD-Q4_K_XL)",
+      "family": "qwen35",
+      "source": {
+        "hf_repo": "unsloth/Qwen3.5-4B-MTP-GGUF",
+        "revision": "86835bf9949e4d14d6860f7910b1340ad4f271a9"
+      },
+      "gguf": {
+        "path": "${model_root}/qwen3.5-4b/Qwen3.5-4B-UD-Q4_K_XL.gguf",
+        "url": "Qwen3.5-4B-UD-Q4_K_XL.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "small",
+      "is_moe": false,
+      "draft_method": "dflash",
+      "mtp_supported": true,
+      "_wave": 1,
+      "mtp_draft": {
+        "path": "${model_root}/qwen3.5-4b-draft/Qwen3.5-4B-DFlash-Q8_0.gguf",
+        "url": "https://huggingface.co/magnitudedev/Qwen3.5-4B-DFlash-GGUF/resolve/0094e74a88676605d53b79c7c3d26096335c9746/Qwen3.5-4B-DFlash-Q8_0.gguf"
+      }
+    },
+    "lfm3-1.7b": {
+      "display": "lfm3-1.7b (Q8_0)",
+      "family": "lfm3",
+      "source": {
+        "hf_repo": "LiquidAI/LFM3-1.7B-GGUF",
+        "revision": "b3f2ae5d73cd3c91bf40e8ba752c648aa05dffdf"
+      },
+      "gguf": {
+        "path": "${model_root}/lfm3-1.7b/LFM3-1.7B-Q8_0.gguf",
+        "url": "LFM3-1.7B-Q8_0.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "small",
+      "is_moe": false,
+      "draft_method": null,
+      "mtp_supported": false,
+      "_wave": 1
+    },
+    "gemma-4-12b-it-qat": {
+      "display": "gemma-4-12b-it-qat (UD-Q4_K_XL)",
+      "family": "gemma4",
+      "source": {
+        "hf_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
+        "revision": "980b060c40a8539ac159e0501a3e0f66a6365af3"
+      },
+      "gguf": {
+        "path": "${model_root}/gemma-4-12b-it-qat/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf",
+        "url": "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "small",
+      "is_moe": false,
+      "draft_method": "mtp",
+      "mtp_supported": true,
+      "_wave": 1,
+      "mtp_draft": {
+        "path": "${model_root}/gemma-4-12b-it-qat-draft/gemma-4-12B-it-qat-MTP-Q4_0.gguf",
+        "url": "https://huggingface.co/magnitudedev/gemma-4-12B-it-qat-MTP-GGUF/resolve/628fa4b14a6f0defce5f107f5770250e05b4e035/gemma-4-12B-it-qat-MTP-Q4_0.gguf"
+      }
+    },
+    "nemotron-3.5-bolt-e4b": {
+      "display": "nemotron-3.5-bolt-e4b (Q4_K_M)",
+      "family": "nemotron_h_moe",
+      "source": {
+        "hf_repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
+        "revision": "f42033d1f1cbbb6c01610ee05d33644e7a611f49"
+      },
+      "gguf": {
+        "path": "${model_root}/nemotron-3.5-bolt-e4b/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
+        "url": "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "small",
+      "is_moe": true,
+      "draft_method": "dflash",
+      "mtp_supported": true,
+      "_wave": 1,
+      "mtp_draft": {
+        "path": "${model_root}/nemotron-3.5-bolt-e4b-draft/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf",
+        "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash/resolve/0949a2eb7152ec6fda1a91ff9302aecbcd464fbf/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf"
+      }
+    },
+    "inkling-2-mini": {
+      "display": "inkling-2-mini (Q2_K_XL)",
+      "family": "inkling2",
+      "source": {
+        "hf_repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+        "revision": "f0da1097633dd7c2f5733e4077cff861be122245"
+      },
+      "gguf": {
+        "path": "${model_root}/inkling-2-mini/Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf",
+        "url": "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "medium",
+      "is_moe": true,
+      "draft_method": "dflash2",
+      "mtp_supported": true,
+      "_wave": 1,
+      "mtp_draft": {
+        "path": "${model_root}/inkling-2-mini-draft/Inkling-2-Mini-DFlash2-BF16.gguf",
+        "url": "https://huggingface.co/magnitudedev/Inkling-2-Mini-DFlash2-GGUF/resolve/4f46d7792b40671c19cb464f9f0aa34606371823/Inkling-2-Mini-DFlash2-BF16.gguf"
+      }
+    },
+    "muse-glimmer-30b": {
+      "display": "muse-glimmer-30b (UD-Q4_K_XL)",
+      "family": "muse-glimmer",
+      "source": {
+        "hf_repo": "unsloth/Muse-Glimmer-30B-GGUF",
+        "revision": "1afeb8e879f60116d206cf724425dbe1e1a2f7f5"
+      },
+      "gguf": {
+        "path": "${model_root}/muse-glimmer-30b/Muse-Glimmer-30B-UD-Q4_K_XL.gguf",
+        "url": "Muse-Glimmer-30B-UD-Q4_K_XL.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "medium",
+      "is_moe": true,
+      "draft_method": "dflash",
+      "mtp_supported": true,
+      "_wave": 1,
+      "mtp_draft": {
+        "path": "${model_root}/muse-glimmer-30b-draft/dflash-kquant.gguf",
+        "url": "https://huggingface.co/magnitudedev/Muse-Glimmer-30B-DFlash-GGUF/resolve/40434dabff898ca2dda99f88a02b422a03715d67/dflash-kquant.gguf"
+      }
+    },
+    "qwen3.8-27b": {
+      "display": "qwen3.8-27b (UD-Q4_K_XL)",
+      "family": "qwen35",
+      "source": {
+        "hf_repo": "unsloth/Qwen3.8-27B-GGUF",
+        "revision": "4ca720788d1e01f1bff70c033e0d0028fd02e502"
+      },
+      "gguf": {
+        "path": "${model_root}/qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+        "url": "Qwen3.8-27B-UD-Q4_K_XL.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "medium",
+      "is_moe": false,
+      "draft_method": "dflash2",
+      "mtp_supported": true,
+      "_wave": 1,
+      "mtp_draft": {
+        "path": "${model_root}/qwen3.8-27b-draft/Qwen3.8-27B-DFlash2-Q8_0.gguf",
+        "url": "https://huggingface.co/magnitudedev/Qwen3.8-27B-DFlash2-GGUF/resolve/ead2a051a43bf91e8982e00d2c060efb3b984cb5/Qwen3.8-27B-DFlash2-Q8_0.gguf"
+      }
+    },
+    "qwen3.6-35b-a3b": {
+      "display": "qwen3.6-35b-a3b (UD-Q4_K_XL)",
+      "family": "qwen35moe",
+      "source": {
+        "hf_repo": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF",
+        "revision": "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d"
+      },
+      "gguf": {
+        "path": "${model_root}/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+        "url": "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "medium",
+      "is_moe": true,
+      "draft_method": "dflash",
+      "mtp_supported": true,
+      "_wave": 1,
+      "mtp_draft": {
+        "path": "${model_root}/qwen3.6-35b-a3b-draft/Qwen3.6-35B-A3B-DFlash-Q8_0.gguf",
+        "url": "https://huggingface.co/magnitudedev/Qwen3.6-35B-A3B-DFlash-GGUF/resolve/4f5e4df8dc4520256bdc0bc8752c7010bbfb1eec/Qwen3.6-35B-A3B-DFlash-Q8_0.gguf"
+      }
+    },
+    "nemotron-3.5-bolt-74b-a9b": {
+      "display": "nemotron-3.5-bolt-74b-a9b (IQ2_XXS)",
+      "family": "nemotron_h_moe",
+      "source": {
+        "hf_repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF",
+        "revision": "e0fecb69cb3e5e4c5e8a056fa2aec98c78e91246"
+      },
+      "gguf": {
+        "path": "${model_root}/nemotron-3.5-bolt-74b-a9b/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
+        "url": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "medium",
+      "is_moe": true,
+      "draft_method": "lilicorr",
+      "mtp_supported": true,
+      "_wave": 1,
+      "mtp_draft": {
+        "path": "${model_root}/nemotron-3.5-bolt-74b-a9b-draft/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr.gguf",
+        "url": "https://huggingface.co/magnitudedev/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr-GGUF/resolve/341de320b3c2802b22c1a633c97ce78d51512bc6/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr.gguf"
+      }
+    },
+    "qwen4-35b-a3b": {
+      "display": "qwen4-35b-a3b (UD-Q6_K_XL)",
+      "family": "qwen35moe",
+      "source": {
+        "hf_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "revision": "3ef64303abd0e81681d257437fc35d1ab0d49519"
+      },
+      "gguf": {
+        "path": "${model_root}/qwen4-35b-a3b/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+        "url": "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "large",
+      "is_moe": true,
+      "draft_method": "dflash2",
+      "mtp_supported": true,
+      "_wave": 1,
+      "mtp_draft": {
+        "path": "${model_root}/qwen4-35b-a3b-draft/Qwen4-35B-A3B-DFlash2-BF16.gguf",
+        "url": "https://huggingface.co/magnitudedev/Qwen4-35B-A3B-GGUF/resolve/6205f4e2717c518d64219e7e67013b1553b12290/Qwen4-35B-A3B-DFlash2-BF16.gguf"
+      }
+    },
+    "deepseek-v4.1-flash": {
+      "display": "deepseek-v4.1-flash (IQ2_XXS)",
+      "family": "deepseek41",
+      "source": {
+        "hf_repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+        "revision": "65d53bc8be65123e255ff02f3ded958b6dbf54fd"
+      },
+      "gguf": {
+        "path": "${model_root}/deepseek-v4.1-flash/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf",
+        "url": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "large",
+      "is_moe": true,
+      "draft_method": "dspark",
+      "mtp_supported": true,
+      "_wave": 2,
+      "mtp_draft": {
+        "path": "${model_root}/deepseek-v4.1-flash-draft/DeepSeek-V4.1-Flash-1017-DSpark.gguf",
+        "url": "https://huggingface.co/magnitudedev/DeepSeek-V4.1-Flash-1017-GGUF/resolve/689503584971b7b96545821d712a9a71d8f7ac31/DeepSeek-V4.1-Flash-1017-DSpark.gguf"
+      }
+    },
+    "glm-5.3-flash": {
+      "display": "glm-5.3-flash (UD-IQ2_XXS)",
+      "family": "glm5-next",
+      "source": {
+        "hf_repo": "unsloth/GLM-5.3-Flash-GGUF",
+        "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6"
+      },
+      "gguf": {
+        "path": "${model_root}/glm-5.3-flash/UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf",
+        "url": "UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "large",
+      "is_moe": true,
+      "draft_method": "mtp",
+      "mtp_supported": true,
+      "_wave": 2
+    },
+    "inkling-2-small": {
+      "display": "inkling-2-small (UD-IQ2_XXS)",
+      "family": "inkling2",
+      "source": {
+        "hf_repo": "unsloth/Inkling-2-Small-GGUF",
+        "revision": "42593c63926d23380ea03d643ab2cde742427608"
+      },
+      "gguf": {
+        "path": "${model_root}/inkling-2-small/UD-IQ2_XXS/Inkling-2-Small-UD-IQ2_XXS-00001-of-00005.gguf",
+        "url": "UD-IQ2_XXS/Inkling-2-Small-UD-IQ2_XXS-00001-of-00005.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "large",
+      "is_moe": true,
+      "draft_method": "dspark",
+      "mtp_supported": true,
+      "_wave": 3,
+      "mtp_draft": {
+        "path": "${model_root}/inkling-2-small-draft/Inkling-2-Small-DSpark.gguf",
+        "url": "https://huggingface.co/magnitudedev/Inkling-2-Small-GGUF/resolve/659a007ec8cde73a9c3c234590a76f9175cb227e/Inkling-2-Small-DSpark.gguf"
+      }
+    },
+    "nemotron-3.5-super-vl-120b-a12b": {
+      "display": "nemotron-3.5-super-vl-120b-a12b (UD-Q2_K_XL)",
+      "family": "nemotron_h_moe",
+      "source": {
+        "hf_repo": "unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF",
+        "revision": "75a5829055f69a0359085ae6bbd0a81b60bc05c6"
+      },
+      "gguf": {
+        "path": "${model_root}/nemotron-3.5-super-vl-120b-a12b/UD-Q2_K_XL/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-UD-Q2_K_XL-00001-of-00003.gguf",
+        "url": "UD-Q2_K_XL/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-UD-Q2_K_XL-00001-of-00003.gguf"
+      },
+      "modalities": [
+        "text"
+      ],
+      "size_class": "large",
+      "is_moe": true,
+      "draft_method": "lilicorr",
+      "mtp_supported": true,
+      "_wave": 3,
+      "mtp_draft": {
+        "path": "${model_root}/nemotron-3.5-super-vl-120b-a12b-draft/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr.gguf",
+        "url": "https://huggingface.co/magnitudedev/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr-GGUF/resolve/8602acac5a96c69bf094ce83d941341944b2789d/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr.gguf"
+      }
+    }
+  },
+  "scenarios": {
+    "text_short": {
+      "kind": "text",
+      "description": "Short single-turn text prompt (~2k-token context preamble)",
+      "max_tokens": 512
+    },
+    "text_long": {
+      "kind": "text",
+      "description": "Long-context single-turn text prompt (~2k-token preamble + passage)",
+      "max_tokens": 512
+    },
+    "multi_turn": {
+      "kind": "multi_turn",
+      "description": "3-turn conversation, timed on the final turn",
+      "max_tokens": 512
+    },
+    "function_call": {
+      "kind": "function_call",
+      "description": "Tool call (get_weather) with ~2k-token preamble",
+      "max_tokens": 512
+    },
+    "json_mode": {
+      "kind": "json_mode",
+      "description": "Structured output (json_object) with ~2k-token preamble",
+      "max_tokens": 512
+    }
+  },
+  "engines": {
+    "tensorsharp": {
+      "display": "TensorSharp",
+      "transport": "server",
+      "backends": [
+        "gpu"
+      ]
+    },
+    "magnitude": {
+      "display": "Magnitude",
+      "transport": "server",
+      "backends": [
+        "gpu"
+      ]
+    }
+  },
+  "backends": {
+    "ggml_cuda": {
+      "display": "CUDA (ggml_cuda; Magnitude: its own CUDA kernels)",
+      "kind": "gpu",
+      "aliases": [
+        "gpu"
+      ],
+      "visible_devices_env": "CUDA_VISIBLE_DEVICES",
+      "tensorsharp": {
+        "backend": "ggml_cuda",
+        "env": {
+          "MAX_CONTEXT": "65536",
+          "TS_SCHED_MAX_RUNNING_SEQS": "4"
+        },
+        "extra_args": [
+          "--no-prefix-cache"
+        ]
+      },
+      "llamacpp": {
+        "ngl": 999
+      }
+    }
+  },
+  "ready_timeout_s": {
+    "small": 1200,
+    "medium": 2400,
+    "large": 7200
+  },
+  "defaults": {
+    "engines": [
+      "tensorsharp",
+      "magnitude"
+    ],
+    "models": [
+      "qwen3.8-flash-next",
+      "qwen3.5-4b",
+      "lfm3-1.7b",
+      "gemma-4-12b-it-qat",
+      "nemotron-3.5-bolt-e4b",
+      "inkling-2-mini",
+      "muse-glimmer-30b",
+      "qwen3.8-27b",
+      "qwen3.6-35b-a3b",
+      "nemotron-3.5-bolt-74b-a9b",
+      "qwen4-35b-a3b",
+      "deepseek-v4.1-flash",
+      "glm-5.3-flash",
+      "inkling-2-small",
+      "nemotron-3.5-super-vl-120b-a12b"
+    ],
+    "scenarios": [
+      "text_short",
+      "text_long",
+      "multi_turn",
+      "function_call",
+      "json_mode",
+      "prefill_8k",
+      "prefill_32k"
+    ],
+    "backends": [
+      "ggml_cuda"
+    ],
+    "thinking": false,
+    "mtp_modes": [
+      false,
+      true
+    ],
+    "tp_degrees": [
+      1
+    ],
+    "tp_devices": [],
+    "concurrency": [
+      1,
+      4
+    ],
+    "max_tokens": 512,
+    "warmup": 1,
+    "server_max_tokens": 1024
+  },
+  "_cache_note": "No prefix reuse on either engine, as Magnitude's own benchmark measures (its requests send cache_prompt false): TensorSharp runs with --no-prefix-cache (no radix reuse, no prompt persisted between launches) and the harness sends cache_prompt false to Magnitude."
+}

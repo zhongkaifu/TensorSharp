@@ -52,6 +52,8 @@ extern "C" int TSGgml_MoeOffloadCounters(long long* out, int capacity);
 #include <vector>
 #include <map>
 #include <atomic>
+#include <ctime>
+#include <unordered_set>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -60,6 +62,8 @@ extern "C" int TSGgml_MoeOffloadCounters(long long* out, int capacity);
 
 #ifdef __linux__
 #include <sched.h>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 using namespace tsg;
@@ -2132,13 +2136,13 @@ namespace
         // the down projection, then each token's weighted sum in route order into hidden_out_t.
         bool experts_on_tsm = false;
 #if defined(TSG_GGML_USE_METAL)
-        if (stream_experts && standalone_mode && activation_type == 0 && swiglu_limit <= 0.0f && up_w != nullptr && !fused_gate_up
+        if (stream_experts && standalone_mode && activation_type == 0 && up_w != nullptr && !fused_gate_up
             && !single_projection_activation && gate_bias_t == nullptr && up_bias_t == nullptr && down_bias_t == nullptr
             && post_expert_norm_t == nullptr && route_up_scale_t == nullptr && !expert_scales[0] && !expert_scales[1] && !expert_scales[2]
             && tsm::moe_mm_supported(g_backend, gate_type, up_type, down_type, hidden_dim, n_ff, num_experts, n_used))
         {
             experts_on_tsm = tsm::moe_mm_encode(g_backend, hidden_t, ids_t, weights_t, gate_w, up_w, down_w, hidden_out_t,
-                seq_len, hidden_dim, n_ff, num_experts, n_used, true);
+                seq_len, hidden_dim, n_ff, num_experts, n_used, true, swiglu_limit);
             if (!experts_on_tsm)
             {
                 static std::atomic<bool> warned{false};
@@ -2516,8 +2520,14 @@ namespace
         return 1;
     }
 
+    void moe_pinned_conveyor_release();
+
+    // Set when the prompt split staged experts on the device since the last release (moe_prompt_cold_release_device).
+    std::atomic<bool> g_prompt_cold_device_used{false};
+
     void moe_grouped_stream_release()
     {
+        moe_pinned_conveyor_release();
         for (GroupedStreamSlot& slot : g_grouped_slots)
         {
             std::lock_guard<std::mutex> lock(slot.mutex);
@@ -2527,6 +2537,876 @@ namespace
             slot.io = nullptr; slot.io_size = 0;
             slot.backend = nullptr;
         }
+    }
+
+    // ---- A tiered layer's prompt-width cold routes on a discrete device ----
+    //
+    // A prompt span of a layer whose experts a device tier partly holds: the tier's routes run on the device from its slots
+    // (host_moe_build_hot_part, in the next segment); the rest, the cold routes, are computed here, each cold expert read once
+    // for the span. By default every cold expert is streamed to the device through Magnitude's prompt conveyor
+    // (moe_routes_on_device). TS_HOST_MOE_PROMPT_COLD=split takes Magnitude's split of a step's misses between the device and
+    // the host instead (magnitudedev/magnitude, Apache-2.0, inference/engine/cost-model/src/expert_lines.rs
+    // ExpertLines::serve_decode): the experts ordered fewest routes first, the host takes the first C, the device streams
+    // the rest, and C minimises max(T_device(N - C), T_host(C)) under costs measured on this machine (an expert on the device
+    // costs its bytes, one on the host its routes); both sides run at once, the host on a worker thread with the ggml CPU
+    // backend over the mapped stacks (moe_routes_on_host). Not the default: the assignment follows timing, so a route's
+    // arithmetic, and greedy text at a near-tie, varies from run to run. Either way each route is computed once (one route a
+    // row, no padding routes) and its weighted output summed into its row in the row's route order.
+    //
+    // Before: a span wider than the tier splits (127 rows on ggml_cuda) left the tier unused and ran EVERY route on the
+    // ggml CPU backend (the whole-stack stream does not fit beside a tier); a narrower one ran its cold routes with the
+    // decode kernel in blocks of 8 rows, each block reading its experts again. DeepSeek V4.1 GSQ-RCO IQ2_XXS on an A40
+    // (40 tiered layers, 78% of routes held): see artifacts/magnitude-port/dsv41-gaps-report.md.
+    //
+    // TS_HOST_MOE_PROMPT_COLD: device (default: every cold expert streamed, reproducible arithmetic), split (the measured
+    // device/host split), host (every cold expert on the host), 0 (off: the decode kernel's blocks / the ggml CPU graph as
+    // before). Read per call.
+
+    // Wrap host memory as a ggml CPU buffer holding `t` at `data` (moe_ffn_execute_on_cpu's alignment rule: an aligned
+    // window that contains the tensor, the tensor at its true address).
+    bool wrap_host_tensor(std::vector<BufferHandle>& buffers, ggml_tensor* t, void* data, std::size_t bytes)
+    {
+        if (t == nullptr || data == nullptr || bytes == 0) return false;
+        const std::uintptr_t raw = reinterpret_cast<std::uintptr_t>(data);
+        const std::uintptr_t base = raw & ~static_cast<std::uintptr_t>(TENSOR_ALIGNMENT - 1);
+        const std::size_t lead = static_cast<std::size_t>(raw - base);
+        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(reinterpret_cast<void*>(base), bytes + lead);
+        if (buf == nullptr) return false;
+        buffers.emplace_back(buf);
+        return ggml_backend_tensor_alloc(buf, t, data) == GGML_STATUS_SUCCESS;
+    }
+
+    // One route a row on the host (the ggml CPU backend over the mapped stacks): p.seq_len routes, p.n_used 1, p.hidden_in
+    // [hidden, routes] (each route's input row), p.selected_experts / p.routing_weights one a route; p.hidden_out [hidden,
+    // routes] receives each route's weighted output. The whole-stack graph's nodes (gate and up MUL_MAT_ID, the clamps, the
+    // activation, down, the weight). 1 on success; 0 with the error set.
+    int moe_routes_on_host(const MoEFFNGraphParams& p)
+    {
+        const int R = p.seq_len, hidden = p.hidden_dim;
+        if (R <= 0 || p.n_used != 1 || p.up_data == nullptr || p.hidden_in == nullptr || p.hidden_out == nullptr)
+        {
+            set_last_error("MoE host routes: one route a row over separate gate and up stacks.");
+            return 0;
+        }
+        std::lock_guard<std::mutex> compute_lock(g_moe_cpu_compute_mutex);
+        ggml_backend_t cpu = moe_cpu_backend();
+        if (cpu == nullptr)
+        {
+            set_last_error("MoE host routes: failed to initialise the host ggml CPU backend.");
+            return 0;
+        }
+        ContextHandle context(ggml_init({ ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(64, false) + 4096, nullptr, true }));
+        ggml_context* ctx = context.value;
+        if (ctx == nullptr) { set_last_error("MoE host routes: context failed."); return 0; }
+        ggml_tensor* x_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hidden, 1, R);
+        ggml_tensor* gw = ggml_new_tensor_3d(ctx, static_cast<ggml_type>(p.gate_type), p.gate_ne0, p.gate_ne1, p.num_experts);
+        ggml_tensor* uw = ggml_new_tensor_3d(ctx, static_cast<ggml_type>(p.up_type), p.up_ne0, p.up_ne1, p.num_experts);
+        ggml_tensor* dw = ggml_new_tensor_3d(ctx, static_cast<ggml_type>(p.down_type), p.down_ne0, p.down_ne1, p.num_experts);
+        ggml_tensor* ids_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, R);
+        ggml_tensor* w_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, R);
+        ggml_tensor* out_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hidden, 1, R);
+        ggml_tensor* gate = ggml_mul_mat_id(ctx, gw, x_t, ids_t);
+        ggml_tensor* up = ggml_mul_mat_id(ctx, uw, x_t, ids_t);
+        ggml_tensor* act = nullptr;
+        switch (p.activation_type)
+        {
+            case MOE_ACT_SWIGLU_SPLIT:
+                if (p.swiglu_limit > 0.0f)
+                {
+                    gate = ggml_clamp(ctx, gate, -INFINITY, p.swiglu_limit);
+                    up = ggml_clamp(ctx, up, -p.swiglu_limit, p.swiglu_limit);
+                }
+                act = ggml_swiglu_split(ctx, gate, up);
+                break;
+            case MOE_ACT_SWIGLU_OAI: act = ggml_swiglu_oai(ctx, gate, up, p.oai_alpha, p.oai_limit); break;
+            case MOE_ACT_GEGLU_SPLIT: act = ggml_geglu_split(ctx, gate, up); break;
+            default:
+                set_last_error("MoE host routes: unsupported activation.");
+                return 0;
+        }
+        ggml_tensor* weighted = ggml_mul(ctx, ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
+        ggml_tensor* output = ggml_cpy(ctx, weighted, out_t);
+        ggml_set_output(output);
+        ggml_cgraph* graph = ggml_new_graph_custom(ctx, 64, false);
+        ggml_build_forward_expand(graph, output);
+
+        std::vector<BufferHandle> buffers;
+        const std::size_t act_bytes = static_cast<std::size_t>(hidden) * R * sizeof(float);
+        if (!wrap_host_tensor(buffers, x_t, p.hidden_in, act_bytes)
+            || !wrap_host_tensor(buffers, out_t, p.hidden_out, act_bytes)
+            || !wrap_host_tensor(buffers, gw, p.gate_data, static_cast<std::size_t>(p.gate_total_bytes))
+            || !wrap_host_tensor(buffers, uw, p.up_data, static_cast<std::size_t>(p.up_total_bytes))
+            || !wrap_host_tensor(buffers, dw, p.down_data, static_cast<std::size_t>(p.down_total_bytes)))
+        {
+            set_last_error("MoE host routes: failed to wrap a host buffer.");
+            return 0;
+        }
+        BufferHandle scratch(ggml_backend_alloc_ctx_tensors(ctx, cpu));
+        if (scratch.value == nullptr)
+        {
+            set_last_error("MoE host routes: failed to allocate the host scratch buffer.");
+            return 0;
+        }
+        ggml_backend_tensor_set(ids_t, p.selected_experts, 0, static_cast<std::size_t>(R) * sizeof(std::int32_t));
+        ggml_backend_tensor_set(w_t, p.routing_weights, 0, static_cast<std::size_t>(R) * sizeof(float));
+        if (ggml_backend_graph_compute(cpu, graph) != GGML_STATUS_SUCCESS)
+        {
+            set_last_error("MoE host routes: the host compute failed.");
+            return 0;
+        }
+        return 1;
+    }
+
+    // The device's share of the cold routes: Magnitude's prompt conveyor (inference/engine/executor/src/experts/watcher/
+    // scratch.rs: a group's cold experts each read once into host records, converted onto the device round by round,
+    // the next round read while the device works). The routed experts are packed a group at a time - as many as the
+    // grouped stream's staging holds - into one of two pinned host buffers by a pool of copy threads (the page faults of
+    // the mapping taken in parallel), copied to the device staging by DMA, and computed there (gate and up MUL_MAT_ID,
+    // the clamps and activation, down, the route weight: the grouped stream's nodes); the next group is read meanwhile.
+    // p is the route list's (n_used 1, seq_len routes, hidden_in their rows); hidden_out receives each route's weighted
+    // output. 1 on success; 0 with the error set (nothing is left queued).
+    // The file behind a mapped address (Linux, /proc/self/maps): the conveyor reads a mapped expert with pread on the
+    // file, many requests in flight (Magnitude's read workers, inference/crates/seismic-io), where faulting the mapping
+    // reads it a page at a time - the A40 VM's NVMe volume: 4 MB preads on 16 threads 11.3 GB/s cold, one thread's faults
+    // 2.5 GB/s (eng/io-read-probe.py). Files are opened once and kept for the process (a mapping's file outlives a model
+    // only if the same path is mapped again, which then reads the same bytes).
+    struct MappedSource { std::uintptr_t start = 0, end = 0; std::uint64_t file_offset = 0; int fd = -1; };
+    std::mutex g_mapped_sources_mutex;
+    std::vector<MappedSource> g_mapped_sources;
+
+    // A cached source stays valid only while the same file is mapped at the same address. A model's release drops the entries
+    // of its ranges (tsg::moe_mapped_sources_forget, from TSGgml_ReleaseHostRanges / TSGgml_ClearHostBufferCache), and a hit
+    // is checked against the bytes at the address before it is used: a later mapping placed over a released one's addresses
+    // (another model, or the same file at another base) read the old offsets - the conveyor computed a second model's experts
+    // from the wrong bytes (DeepSeek V4.1 fixture on ggml_vulkan: an untiered model then a tiered one in one process, rows
+    // 1.5 relL2 from the reference in every other run).
+    void close_mapped_source_locked(MappedSource& m)
+    {
+#if defined(__linux__)
+        if (m.fd >= 0) close(m.fd);
+#endif
+        m.fd = -1;
+    }
+
+    // fd and file offset of `p`, or fd -1 (no file mapping found, not Linux, or TS_HOST_MOE_PROMPT_COLD_READ=copy).
+    std::pair<int, std::uint64_t> mapped_source_of(const void* p)
+    {
+#if defined(__linux__)
+        static const bool s_pread = [] {
+            const char* e = std::getenv("TS_HOST_MOE_PROMPT_COLD_READ");
+            return e == nullptr || std::strcmp(e, "copy") != 0;
+        }();
+        if (!s_pread) return { -1, 0 };
+        const auto a = reinterpret_cast<std::uintptr_t>(p);
+        std::lock_guard<std::mutex> lock(g_mapped_sources_mutex);
+        for (auto it = g_mapped_sources.begin(); it != g_mapped_sources.end(); ++it)
+        {
+            if (a < it->start || a >= it->end) continue;
+            const std::uint64_t at = it->file_offset + (a - it->start);
+            unsigned char probe[64];
+            const std::size_t n = std::min<std::size_t>(sizeof(probe), it->end - a);
+            if (pread(it->fd, probe, n, static_cast<off_t>(at)) == static_cast<ssize_t>(n) && std::memcmp(probe, p, n) == 0)
+                return { it->fd, at };
+            close_mapped_source_locked(*it);   // stale: resolved again below
+            g_mapped_sources.erase(it);
+            break;
+        }
+        FILE* f = std::fopen("/proc/self/maps", "r");
+        if (f == nullptr) return { -1, 0 };
+        char line[4096];
+        MappedSource found;
+        char path[4096] = {};
+        while (std::fgets(line, sizeof(line), f) != nullptr)
+        {
+            unsigned long long start = 0, end = 0, offset = 0, inode = 0;
+            char perms[8] = {}, dev[32] = {};
+            path[0] = 0;
+            if (std::sscanf(line, "%llx-%llx %7s %llx %31s %llu %4095s", &start, &end, perms, &offset, dev, &inode, path) < 6)
+                continue;
+            if (a < start || a >= end) continue;
+            if (inode == 0 || path[0] != '/') break;   // anonymous memory: no file to read
+            found.start = static_cast<std::uintptr_t>(start);
+            found.end = static_cast<std::uintptr_t>(end);
+            found.file_offset = offset;
+            break;
+        }
+        std::fclose(f);
+        if (found.end == 0) return { -1, 0 };
+        found.fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (found.fd < 0) return { -1, 0 };
+        // Entries this mapping now covers belong to mappings that are gone.
+        for (auto it = g_mapped_sources.begin(); it != g_mapped_sources.end();)
+            if (it->start < found.end && found.start < it->end) { close_mapped_source_locked(*it); it = g_mapped_sources.erase(it); }
+            else ++it;
+        g_mapped_sources.push_back(found);
+        return { found.fd, found.file_offset + (a - found.start) };
+#else
+        (void)p;
+        return { -1, 0 };
+#endif
+    }
+
+    struct PinnedConveyor
+    {
+        std::mutex mutex;
+        ggml_backend_t backend = nullptr;
+        ggml_backend_buffer_t host[2] = {};
+        std::size_t size = 0;
+    };
+    PinnedConveyor g_pinned_conveyor[TSG_MAX_DEVICES];
+
+    void moe_pinned_conveyor_release()
+    {
+        for (PinnedConveyor& c : g_pinned_conveyor)
+        {
+            std::lock_guard<std::mutex> lock(c.mutex);
+            for (ggml_backend_buffer_t& b : c.host)
+                if (b != nullptr) { ggml_backend_buffer_free(b); b = nullptr; }
+            c.size = 0;
+            c.backend = nullptr;
+        }
+    }
+
+    // ggml-vulkan's pinned host buffers are entries of its static instance (vk_instance.host_allocations, each holding a
+    // device buffer view), and that instance's destructor runs at process exit, after the device and the driver have gone:
+    // a process that ended with the conveyor's halves still allocated segfaulted there, every time (Flash Next and DeepSeek
+    // V4.1 tiered loads on an A40, after their last request; with TS_HOST_MOE_PROMPT_COLD=0 the same runs exited 0). The
+    // halves are kept between prompt passes (reallocating pinned memory every pass costs time), so they are freed by an
+    // exit handler instead, registered after ggml-vulkan's statics were constructed and so run before their destructors.
+    // CUDA's pinned memory needs no such handler (the driver reclaims it, and freeing it after the driver's own teardown
+    // aborts), and TSGgml_Shutdown frees the halves while the backend is alive (moe_grouped_stream_release).
+    // The handler never waits: a conveyor another thread holds (a process told to exit in the middle of a prompt pass, a
+    // server stopped during a prefill) is skipped and keeps its halves, where a lock taken outright had blocked the exit
+    // until that pass ended and then freed halves the pass could take again.
+    void moe_pinned_conveyor_release_unheld()
+    {
+        for (PinnedConveyor& c : g_pinned_conveyor)
+        {
+            std::unique_lock<std::mutex> lock(c.mutex, std::try_to_lock);
+            if (!lock.owns_lock()) continue;
+            for (ggml_backend_buffer_t& b : c.host)
+                if (b != nullptr) { ggml_backend_buffer_free(b); b = nullptr; }
+            c.size = 0;
+            c.backend = nullptr;
+        }
+    }
+
+    // TS_HOST_MOE_NEED_LOG=1: what the host's decode steps need of the expert stacks it computes from (a tiered layer's cold
+    // routes, an untiered host layer's every route): the distinct experts a step routes to and their bytes, summed over the
+    // process and printed every 256 decode seams with the wall clock, to set against the bytes the process reads (a memory
+    // cgroup that cannot hold the host experts reads them again from disk). Decode only: spans of up to 4 rows.
+    void host_moe_need_note(const HostMoeSegment& hm, const std::int32_t* ids, const std::uint8_t* pad, int used, int rows)
+    {
+        static const bool s_on = [] { const char* e = std::getenv("TS_HOST_MOE_NEED_LOG"); return e != nullptr && e[0] == '1'; }();
+        if (!s_on || rows <= 0 || rows > 4 || used <= 0 || hm.num_experts <= 0) return;
+        static std::atomic<long long> s_calls{0}, s_routes{0}, s_experts{0}, s_bytes{0};
+        const long long expert_bytes = (hm.gate_bytes + hm.up_bytes + hm.down_bytes) / hm.num_experts;
+        int seen[64];
+        int distinct = 0, routes = 0;
+        for (int i = 0; i < used * rows; ++i)
+        {
+            if (pad != nullptr && pad[i] != 0) continue;
+            const int e = ids[i];
+            if (e < 0 || e >= hm.num_experts) continue;
+            ++routes;
+            bool dup = false;
+            for (int j = 0; j < distinct && !dup; ++j) dup = seen[j] == e;
+            if (!dup && distinct < 64) seen[distinct++] = e;
+        }
+        s_routes.fetch_add(routes, std::memory_order_relaxed);
+        s_experts.fetch_add(distinct, std::memory_order_relaxed);
+        const long long bytes = s_bytes.fetch_add(static_cast<long long>(distinct) * expert_bytes, std::memory_order_relaxed)
+            + static_cast<long long>(distinct) * expert_bytes;
+        const long long calls = s_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (calls % 256 == 0)
+        {
+            const std::time_t now = std::time(nullptr);
+            char stamp[16];
+            std::strftime(stamp, sizeof(stamp), "%H:%M:%S", std::localtime(&now));
+            std::fprintf(stderr, "[host-moe-need] %s decode seams %lld, routes %lld, distinct experts %lld, %.3f GB (expert %.2f MB)\n",
+                stamp, calls, s_routes.load(std::memory_order_relaxed), s_experts.load(std::memory_order_relaxed), bytes / 1e9,
+                expert_bytes / 1e6);
+        }
+    }
+
+    void moe_pinned_conveyor_free_at_exit()
+    {
+#if defined(TSG_GGML_USE_VULKAN)
+        static std::once_flag s_registered;
+        if (g_backend_type == BACKEND_TYPE_VULKAN)
+            std::call_once(s_registered, [] { std::atexit([] { moe_pinned_conveyor_release_unheld(); }); });
+#endif
+    }
+
+    int moe_routes_on_device(const MoEFFNGraphParams& p)
+    {
+        if (!ensure_backend()) return 0;
+        const int R = p.seq_len, hidden = p.hidden_dim, n_exp = p.num_experts;
+        const std::size_t gs = static_cast<std::size_t>(p.gate_total_bytes / n_exp);
+        const std::size_t us = static_cast<std::size_t>(p.up_total_bytes / n_exp);
+        const std::size_t ds = static_cast<std::size_t>(p.down_total_bytes / n_exp);
+        const std::size_t per_expert = gs + us + ds;
+        // Experts a group takes: a kGroupedStagingBytes group, fewer where the device has no room for its staging (below).
+        int epg = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>(kGroupedStagingBytes / per_expert, n_exp)));
+        ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
+        ggml_backend_buffer_type_t host_buft = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (R <= 0 || p.n_used != 1 || host_buft == nullptr)
+        {
+            set_last_error("MoE device routes: needs one route a row and a pinned host buffer type.");
+            return 0;
+        }
+
+        // The device's experts, packed: group g holds packed[g * epg ..]; a route's id is its expert's index in its group.
+        std::vector<int> packed;
+        std::vector<int> slot_of(static_cast<std::size_t>(n_exp), -1);
+        for (int r = 0; r < R; ++r)
+        {
+            const int e = p.selected_experts[r];
+            if (e < 0 || e >= n_exp) { set_last_error("MoE device routes: an expert id is outside the layer."); return 0; }
+            if (slot_of[static_cast<std::size_t>(e)] < 0)
+            {
+                slot_of[static_cast<std::size_t>(e)] = static_cast<int>(packed.size());
+                packed.push_back(e);
+            }
+        }
+        int n_groups = (static_cast<int>(packed.size()) + epg - 1) / epg;
+
+        GroupedStreamSlot& slot = g_grouped_slots[tsg::g_active_rank];
+        std::lock_guard<std::mutex> slot_lock(slot.mutex);
+        if (slot.backend != g_backend)
+        {
+            slot.staging = nullptr; slot.staging_size = 0;
+            slot.io = nullptr; slot.io_size = 0;
+            slot.backend = g_backend;
+        }
+        PinnedConveyor& conveyor = g_pinned_conveyor[tsg::g_active_rank];
+        std::lock_guard<std::mutex> conveyor_lock(conveyor.mutex);
+        if (conveyor.backend != g_backend)
+        {
+            conveyor.host[0] = conveyor.host[1] = nullptr;
+            conveyor.size = 0;
+            conveyor.backend = g_backend;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(g_backend);
+        const std::size_t align = std::max<std::size_t>(ggml_backend_buft_get_alignment(buft), 256);
+
+        ContextHandle fixed(ggml_init({ ggml_tensor_overhead() * 64 + 1024, nullptr, true }));
+        if (fixed.value == nullptr) { set_last_error("MoE device routes: context failed."); return 0; }
+        ggml_tensor* x_t = ggml_new_tensor_2d(fixed.value, GGML_TYPE_F32, hidden, R);
+        ggml_tensor* acc_t = ggml_new_tensor_2d(fixed.value, GGML_TYPE_F32, hidden, static_cast<std::int64_t>(R) + kGroupedMinRoutes);
+        const std::size_t io_acc = grouped_align(ggml_backend_buft_get_alloc_size(buft, x_t), align);
+        const std::size_t io_size = io_acc + grouped_align(ggml_backend_buft_get_alloc_size(buft, acc_t), align);
+        // The staging: a group's gate, up and down stacks, each part contiguous (packed experts). On the device each part
+        // takes its tensor's allocation size (ggml-cuda pads a quantized tensor's rows and zeroes the padding when a tensor is
+        // bound: a product's tile reads past the last expert there); in the pinned host buffers the parts are packed.
+        std::size_t st_off[3], h_off[3];
+        std::size_t st_size = 0, h_size = 0;
+        // The staging of `experts` experts a group: each part's offsets, on the device and in the pinned host buffers.
+        auto size_staging = [&](int experts) -> bool {
+            ggml_tensor* full[3] = {
+                ggml_new_tensor_3d(fixed.value, static_cast<ggml_type>(p.gate_type), p.gate_ne0, p.gate_ne1, experts),
+                ggml_new_tensor_3d(fixed.value, static_cast<ggml_type>(p.up_type), p.up_ne0, p.up_ne1, experts),
+                ggml_new_tensor_3d(fixed.value, static_cast<ggml_type>(p.down_type), p.down_ne0, p.down_ne1, experts) };
+            if (full[0] == nullptr || full[1] == nullptr || full[2] == nullptr
+                || full[0]->nb[2] != gs || full[1]->nb[2] != us || full[2]->nb[2] != ds)
+                return false;
+            st_size = h_size = 0;
+            for (int part = 0; part < 3; ++part)
+            {
+                st_off[part] = st_size;
+                st_size += grouped_align(ggml_backend_buft_get_alloc_size(buft, full[part]), align);
+                h_off[part] = h_size;
+                h_size += grouped_align(ggml_nbytes(full[part]), 64);
+            }
+            return true;
+        };
+        if (!size_staging(epg))
+        {
+            set_last_error("MoE device routes: an expert stack's stride is not its bytes per expert.");
+            return 0;
+        }
+        if (tsg::host_moe_seam_fault(tsg::kSeamFaultStagingAlloc) || !grouped_buffer(g_backend, slot.io, slot.io_size, io_size))
+        {
+            set_last_error("MoE device routes: the device could not allocate the staging buffers.");
+            return 0;
+        }
+        // A device without room for a whole group's staging (several prompts' compute beside the tier) streams smaller
+        // groups, down to one expert, rather than leaving the span's cold routes to the host.
+        while (!grouped_buffer(g_backend, slot.staging, slot.staging_size, st_size))
+        {
+            const int fewer = std::max(1, epg / 2);
+            if (epg <= 1 || !size_staging(fewer))
+            {
+                set_last_error("MoE device routes: the device could not allocate the staging buffers.");
+                return 0;
+            }
+            epg = fewer;
+            n_groups = (static_cast<int>(packed.size()) + epg - 1) / epg;
+        }
+        if (conveyor.size < h_size)
+        {
+            for (ggml_backend_buffer_t& b : conveyor.host)
+                if (b != nullptr) { ggml_backend_buffer_free(b); b = nullptr; }
+            conveyor.size = 0;
+            moe_pinned_conveyor_free_at_exit();
+            for (ggml_backend_buffer_t& b : conveyor.host)
+                if ((b = ggml_backend_buft_alloc_buffer(host_buft, h_size)) == nullptr)
+                {
+                    set_last_error("MoE device routes: the pinned host staging could not be allocated.");
+                    return 0;
+                }
+            conveyor.size = h_size;
+        }
+        auto* io_base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(slot.io));
+        auto* st_base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(slot.staging));
+        if (ggml_backend_tensor_alloc(slot.io, x_t, io_base) != GGML_STATUS_SUCCESS
+            || ggml_backend_tensor_alloc(slot.io, acc_t, io_base + io_acc) != GGML_STATUS_SUCCESS)
+        {
+            set_last_error("MoE device routes: could not bind the routes' tensors.");
+            return 0;
+        }
+        host_read_barrier();
+        ggml_backend_tensor_set(x_t, p.hidden_in, 0, static_cast<std::size_t>(hidden) * R * sizeof(float));
+
+        // Read group g's experts into pinned buffer b: every part a chunk list, the chunks read (pread on the mapping's file)
+        // or copied (from the mapping) by the pool.
+        static tsg_dsv41::engram_io_pool s_pool(16);
+        const std::uint8_t* src[3] = { static_cast<const std::uint8_t*>(p.gate_data), static_cast<const std::uint8_t*>(p.up_data),
+            static_cast<const std::uint8_t*>(p.down_data) };
+        const std::size_t stride[3] = { gs, us, ds };
+        auto read_group = [&](int g, int b) {
+            auto* dst = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(conveyor.host[b]));
+            const int first = g * epg, count = std::min(epg, static_cast<int>(packed.size()) - first);
+            constexpr std::size_t kChunk = std::size_t(4) << 20;
+            struct Chunk { const std::uint8_t* from; std::uint8_t* to; std::size_t n; int fd; std::uint64_t at; };
+            std::vector<Chunk> chunks;
+            for (int part = 0; part < 3; ++part)
+            {
+                const auto [fd, base_at] = mapped_source_of(src[part]);
+                for (int i = 0; i < count; ++i)
+                {
+                    const std::size_t rel = static_cast<std::size_t>(packed[static_cast<std::size_t>(first + i)]) * stride[part];
+                    std::uint8_t* to = dst + h_off[part] + static_cast<std::size_t>(i) * stride[part];
+                    for (std::size_t o = 0; o < stride[part]; o += kChunk)
+                        chunks.push_back({ src[part] + rel + o, to + o, std::min(kChunk, stride[part] - o), fd,
+                                           base_at + rel + o });
+                }
+            }
+            s_pool.run(chunks.size(), [&](std::size_t k) {
+                const Chunk& c = chunks[k];
+#if defined(__linux__)
+                if (c.fd >= 0)
+                {
+                    std::size_t done = 0;
+                    while (done < c.n)
+                    {
+                        const ssize_t got = pread(c.fd, c.to + done, c.n - done, static_cast<off_t>(c.at + done));
+                        if (got <= 0) break;
+                        done += static_cast<std::size_t>(got);
+                    }
+                    if (done == c.n) return;
+                    // A short or failed read: the mapping's bytes instead (a fault reports the error, as before).
+                }
+#endif
+                std::memcpy(c.to, c.from, c.n);
+            });
+        };
+
+        // Each group's routes, in route order.
+        std::vector<std::vector<int>> group_routes(static_cast<std::size_t>(n_groups));
+        for (int r = 0; r < R; ++r)
+            group_routes[static_cast<std::size_t>(slot_of[static_cast<std::size_t>(p.selected_experts[r])] / epg)].push_back(r);
+
+        std::thread reader;
+        bool read_failed = false;
+        auto start_read = [&](int g) {
+            reader = std::thread([&, g]() {
+                try { read_group(g, g % 2); } catch (...) { read_failed = true; }
+            });
+        };
+        if (n_groups > 0) start_read(0);
+        std::vector<std::int32_t> rows, dst, ids;
+        std::vector<float> weights;
+        std::size_t streamed = 0;
+        int failed = 0;
+        for (int g = 0; g < n_groups && !failed; ++g)
+        {
+            reader.join();
+            if (read_failed) { set_last_error("MoE device routes: reading a group's experts failed."); failed = 1; break; }
+            const int first = g * epg, ng = std::min(epg, static_cast<int>(packed.size()) - first);
+            // The group's stacks onto the device (queued on the backend's stream, before the group's compute).
+            auto* host = static_cast<const std::uint8_t*>(ggml_backend_buffer_get_base(conveyor.host[g % 2]));
+            PooledContextHandle context;
+            if (!context.init(ggml_tensor_overhead() * 48 + ggml_graph_overhead_custom(64, false) + 4096))
+            {
+                set_last_error("MoE device routes: graph context failed.");
+                failed = 1;
+                break;
+            }
+            ggml_context* ctx = context.value;
+            ggml_tensor* gw = ggml_new_tensor_3d(ctx, static_cast<ggml_type>(p.gate_type), p.gate_ne0, p.gate_ne1, ng);
+            ggml_tensor* uw = ggml_new_tensor_3d(ctx, static_cast<ggml_type>(p.up_type), p.up_ne0, p.up_ne1, ng);
+            ggml_tensor* dw = ggml_new_tensor_3d(ctx, static_cast<ggml_type>(p.down_type), p.down_ne0, p.down_ne1, ng);
+            if (ggml_backend_tensor_alloc(slot.staging, gw, st_base + st_off[0]) != GGML_STATUS_SUCCESS
+                || ggml_backend_tensor_alloc(slot.staging, uw, st_base + st_off[1]) != GGML_STATUS_SUCCESS
+                || ggml_backend_tensor_alloc(slot.staging, dw, st_base + st_off[2]) != GGML_STATUS_SUCCESS)
+            {
+                set_last_error("MoE device routes: could not bind a group's stacks.");
+                failed = 1;
+                break;
+            }
+            ggml_backend_tensor_set_async(g_backend, gw, host + h_off[0], 0, gs * ng);
+            ggml_backend_tensor_set_async(g_backend, uw, host + h_off[1], 0, us * ng);
+            ggml_backend_tensor_set_async(g_backend, dw, host + h_off[2], 0, ds * ng);
+            streamed += per_expert * ng;
+            // The next group's read overlaps this group's copies and products (the other pinned buffer: its last copies,
+            // group g - 1's, were complete once that group's compute returned).
+            if (g + 1 < n_groups) start_read(g + 1);
+
+            const std::vector<int>& list = group_routes[static_cast<std::size_t>(g)];
+            const int routes = static_cast<int>(list.size()), padded = std::max(routes, kGroupedMinRoutes);
+            rows.assign(static_cast<std::size_t>(padded), 0);
+            dst.resize(static_cast<std::size_t>(padded));
+            ids.assign(static_cast<std::size_t>(padded), 0);
+            weights.assign(static_cast<std::size_t>(padded), 0.0f);
+            for (int j = 0; j < routes; ++j)
+            {
+                const int r = list[static_cast<std::size_t>(j)];
+                rows[static_cast<std::size_t>(j)] = r;
+                dst[static_cast<std::size_t>(j)] = r;
+                ids[static_cast<std::size_t>(j)] = slot_of[static_cast<std::size_t>(p.selected_experts[r])] - first;
+                weights[static_cast<std::size_t>(j)] = p.routing_weights[r];
+            }
+            for (int j = routes; j < padded; ++j)
+            {
+                ids[static_cast<std::size_t>(j)] = ids[0];
+                dst[static_cast<std::size_t>(j)] = R + (j - routes);
+            }
+            ggml_tensor* rows_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, padded);
+            ggml_tensor* ids_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, padded);
+            ggml_tensor* w_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, padded);
+            ggml_tensor* dst_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, padded);
+            for (ggml_tensor* t : { rows_t, ids_t, w_t, dst_t }) { ggml_set_input(t); ggml_set_output(t); }
+            ggml_tensor* cur = ggml_reshape_3d(ctx, ggml_get_rows(ctx, x_t, rows_t), hidden, 1, padded);
+            ggml_tensor* gate = ggml_mul_mat_id(ctx, gw, cur, ids_t);
+            ggml_tensor* up = ggml_mul_mat_id(ctx, uw, cur, ids_t);
+            ggml_tensor* act = nullptr;
+            switch (p.activation_type)
+            {
+                case MOE_ACT_SWIGLU_SPLIT:
+                    if (p.swiglu_limit > 0.0f)
+                    {
+                        gate = ggml_clamp(ctx, gate, -INFINITY, p.swiglu_limit);
+                        up = ggml_clamp(ctx, up, -p.swiglu_limit, p.swiglu_limit);
+                    }
+                    act = ggml_swiglu_split(ctx, gate, up);
+                    break;
+                case MOE_ACT_SWIGLU_OAI: act = ggml_swiglu_oai(ctx, gate, up, p.oai_alpha, p.oai_limit); break;
+                default: act = ggml_geglu_split(ctx, gate, up); break;
+            }
+            ggml_tensor* weighted = ggml_mul(ctx, ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
+            ggml_tensor* written = ggml_set_rows(ctx, acc_t, ggml_reshape_2d(ctx, weighted, hidden, padded), dst_t);
+            ggml_set_output(written);
+            ggml_cgraph* graph = ggml_new_graph_custom(ctx, 64, false);
+            ggml_build_forward_expand(graph, written);
+            if (!alloc_graph_moe_stream_gallocr(graph))
+            {
+                set_last_error("MoE device routes: could not allocate a group's graph.");
+                failed = 1;
+                break;
+            }
+            ggml_backend_tensor_set(rows_t, rows.data(), 0, rows.size() * sizeof(std::int32_t));
+            ggml_backend_tensor_set(ids_t, ids.data(), 0, ids.size() * sizeof(std::int32_t));
+            ggml_backend_tensor_set(w_t, weights.data(), 0, weights.size() * sizeof(float));
+            ggml_backend_tensor_set(dst_t, dst.data(), 0, dst.size() * sizeof(std::int32_t));
+            if (tsg::compute_graph(g_backend, graph) != GGML_STATUS_SUCCESS)
+            {
+                set_last_error("MoE device routes: a group's compute failed.");
+                failed = 1;
+                break;
+            }
+        }
+        if (reader.joinable()) reader.join();
+        g_prompt_cold_device_used.store(true, std::memory_order_relaxed);
+        if (failed)
+        {
+            sync_backend(g_backend);   // nothing of this call stays queued against the buffers
+            return 0;
+        }
+        // Each route's weighted output, its rows [0, R) of the accumulator.
+        finalize_compute_with_download(acc_t, p.hidden_out, static_cast<std::size_t>(hidden) * R * sizeof(float));
+        g_grouped_calls.fetch_add(1, std::memory_order_relaxed);
+        (void)streamed;
+        return 1;
+    }
+
+    // The split's measured costs, per rank: an expert streamed to the device costs its bytes at dev_ns_per_byte (the link,
+    // the staging and the grouped products together), a route on the host host_ns_per_route (its share of reading the
+    // expert and its products). Priors until a span measured them: ~8 GB/s pageable copies; ~0.15 ms an IQ2 route of
+    // DeepSeek V4.1's experts (71 MFLOP) on a few dozen host threads.
+    struct PromptColdCosts
+    {
+        double dev_ns_per_byte = 0.125;
+        double host_ns_per_route = 150e3;
+        bool dev_measured = false, host_measured = false;
+    };
+    PromptColdCosts g_prompt_cold_costs[TSG_MAX_DEVICES];
+    std::mutex g_prompt_cold_costs_mutex;
+    // Process totals (TSGgml_MoePromptColdCounters): spans, routes on the host, routes on the device, experts on the host,
+    // experts streamed to the device, their bytes.
+    std::atomic<long long> g_prompt_cold_counters[6];
+
+}  // namespace
+
+namespace tsg
+{
+    bool moe_prompt_conveyor_backend()
+    {
+        // ggml_vulkan as ggml_cuda: its host buffer type is pinned memory the device copies from (ggml_vk_host_malloc), so
+        // ggml_backend_tensor_set_async from it records a buffer copy on the transfer queue that the group's compute waits on
+        // (ggml_vk_submit_transfer_ctx); its MUL_MAT_ID, clamps, GLUs and SET_ROWS take the grouped stream's nodes. A tier the
+        // host can write (unified memory) never comes here (host_moe_tier_takes_prompt).
+        // On ggml_vulkan the tiers' prompt spans need it: without it (TS_HOST_MOE_PROMPT_COLD=0) a tiered layer's span leaves the
+        // tier and runs the old untiered way, slower than no tier at all (A40, Flash Next Q2_0 with 16 GiB of VRAM headroom:
+        // text_short TTFT 14.8 s and prefill_8k 42.1 s with tiers and no conveyor, 8.0 / 24.8 s untiered, 3.9 / 17.9 s with
+        // both; DeepSeek V4.1 IQ2_XXS: 47.6 / 141.0 s, 48.8 / 136.3 s, 22.9 / 68.7 s).
+        return g_backend_type == BACKEND_TYPE_CUDA || g_backend_type == BACKEND_TYPE_VULKAN;
+    }
+
+    int moe_prompt_cold_mode()
+    {
+        // Default: every cold expert on the device. The measured split assigns experts by timing, so a route's arithmetic
+        // (the device's products or the host's) - and with it greedy text at a near-tie - varied from run to run; on the A40
+        // VM (8.5 CPUs) it was no faster than the device alone (text_short 17.8 s against 17.5 s). TS_HOST_MOE_PROMPT_COLD:
+        // device (default), split, host, 0 (off: the old path).
+        const char* e = std::getenv("TS_HOST_MOE_PROMPT_COLD");
+        if (e == nullptr || std::strcmp(e, "device") == 0) return 3;
+        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return 0;
+        if (std::strcmp(e, "host") == 0) return 2;
+        if (std::strcmp(e, "split") == 0) return 1;
+        return 3;
+    }
+}  // namespace tsg
+
+namespace
+{
+
+    // The cold routes of a tiered span (see above): ids / weights / pad [cold_used, T] as host_moe_split_hot_routes laid them
+    // out, x [hidden, T]; out [hidden, T] receives their sum. False (nothing written) where the layout is not one this
+    // covers; the caller then keeps its own path.
+    bool prompt_cold_routes_impl(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* w,
+                                 const std::uint8_t* pad, int cold_used, float* out)
+    {
+        const MoeHotTier* tier = moe_hot_tier_find(hm.gate_data);
+        const int mode = tier != nullptr && tier->prompt_mode >= 0 ? tier->prompt_mode : tsg::moe_prompt_cold_mode();
+        if (mode == 0 || g_backend == nullptr || !tsg::moe_prompt_conveyor_backend()) return false;
+        if (hm.up_data == nullptr || hm.gate_bias != nullptr || hm.up_bias != nullptr || hm.down_bias != nullptr
+            || hm.has_expert_scales() || hm.up_scales != nullptr || hm.q8_nvfp4_activations
+            || (hm.activation != MOE_ACT_SWIGLU_SPLIT && hm.activation != MOE_ACT_SWIGLU_OAI && hm.activation != MOE_ACT_GEGLU_SPLIT))
+            return false;
+        const int T = hm.seq_len, hidden = hm.hidden, n_exp = hm.num_experts;
+        if (T <= 0 || cold_used <= 0 || n_exp <= 0 || hm.gate_bytes % n_exp != 0 || hm.up_bytes % n_exp != 0
+            || hm.down_bytes % n_exp != 0)
+            return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::size_t expert_bytes = static_cast<std::size_t>((hm.gate_bytes + hm.up_bytes + hm.down_bytes) / n_exp);
+
+        // The routes (pads dropped), each expert's count.
+        struct Route { std::int32_t row, expert; float weight; };
+        static thread_local std::vector<Route> routes;
+        static thread_local std::vector<int> count;
+        routes.clear();
+        count.assign(static_cast<std::size_t>(n_exp), 0);
+        for (int r = 0; r < T; ++r)
+            for (int k = 0; k < cold_used; ++k)
+            {
+                const std::size_t i = static_cast<std::size_t>(r) * cold_used + k;
+                if (pad != nullptr && pad[i]) continue;
+                const int e = ids[i];
+                if (e < 0 || e >= n_exp) return false;
+                routes.push_back({ r, e, w[i] });
+                ++count[static_cast<std::size_t>(e)];
+            }
+        std::fill(out, out + static_cast<std::size_t>(hidden) * T, 0.0f);
+        if (routes.empty()) return true;
+
+        // The split: experts fewest routes first, the host taking the first C.
+        static thread_local std::vector<int> experts;
+        experts.clear();
+        for (int e = 0; e < n_exp; ++e) if (count[static_cast<std::size_t>(e)] > 0) experts.push_back(e);
+        std::stable_sort(experts.begin(), experts.end(), [&](int a, int b) { return count[a] < count[b]; });
+        const int N = static_cast<int>(experts.size());
+        PromptColdCosts costs;
+        {
+            std::lock_guard<std::mutex> lock(g_prompt_cold_costs_mutex);
+            costs = g_prompt_cold_costs[tsg::g_active_rank];
+        }
+        int C = 0;
+        if (mode == 2) C = N;
+        else if (mode == 1)
+        {
+            const double dev_expert_ns = costs.dev_ns_per_byte * static_cast<double>(expert_bytes);
+            double host_ns = 0, best = dev_expert_ns * N;
+            for (int c = 1; c <= N; ++c)
+            {
+                host_ns += costs.host_ns_per_route * count[static_cast<std::size_t>(experts[c - 1])];
+                const double makespan = std::max(host_ns, dev_expert_ns * (N - c));
+                if (makespan < best) { best = makespan; C = c; }
+            }
+        }
+        static thread_local std::vector<std::uint8_t> on_host;
+        on_host.assign(static_cast<std::size_t>(n_exp), 0);
+        for (int c = 0; c < C; ++c) on_host[static_cast<std::size_t>(experts[c])] = 1;
+
+        // Each side's routes in route order: their rows gathered, ids, weights; where each route's output lands.
+        struct Side
+        {
+            std::vector<float> x, y, weight;
+            std::vector<std::int32_t> expert;
+            std::size_t routes = 0;
+        };
+        // (Static thread-locals: the worker below reaches this thread's through the pointer, never by name.)
+        static thread_local Side sides[2];   // 0 device, 1 host
+        Side* const side = sides;
+        static thread_local std::vector<std::int32_t> slot_of_route;   // index into its side
+        slot_of_route.resize(routes.size());
+        for (Side& s : sides) { s.routes = 0; s.expert.clear(); s.weight.clear(); }
+        for (std::size_t i = 0; i < routes.size(); ++i)
+        {
+            Side& s = side[on_host[static_cast<std::size_t>(routes[i].expert)]];
+            slot_of_route[i] = static_cast<std::int32_t>(s.routes++);
+            s.expert.push_back(routes[i].expert);
+            s.weight.push_back(routes[i].weight);
+        }
+        for (Side& s : sides)
+        {
+            s.x.resize(s.routes * hidden);
+            s.y.resize(s.routes * hidden);
+        }
+        for (std::size_t i = 0; i < routes.size(); ++i)
+        {
+            Side& s = side[on_host[static_cast<std::size_t>(routes[i].expert)]];
+            std::memcpy(s.x.data() + static_cast<std::size_t>(slot_of_route[i]) * hidden,
+                x + static_cast<std::size_t>(routes[i].row) * hidden, static_cast<std::size_t>(hidden) * sizeof(float));
+        }
+
+        auto params = [&](Side& s) {
+            MoEFFNGraphParams p;
+            p.hidden_in = s.x.data();
+            p.hidden_out = s.y.data();
+            p.seq_len = static_cast<int>(s.routes);
+            p.hidden_dim = hidden;
+            p.n_ff = hm.n_ff;
+            p.num_experts = n_exp;
+            p.n_used = 1;
+            p.selected_experts = s.expert.data();
+            p.routing_weights = s.weight.data();
+            p.gate_data = hm.gate_data; p.gate_type = hm.gate_type; p.gate_ne0 = hm.gate_ne0; p.gate_ne1 = hm.gate_ne1; p.gate_total_bytes = hm.gate_bytes;
+            p.up_data = hm.up_data; p.up_type = hm.up_type; p.up_ne0 = hm.up_ne0; p.up_ne1 = hm.up_ne1; p.up_total_bytes = hm.up_bytes;
+            p.down_data = hm.down_data; p.down_type = hm.down_type; p.down_ne0 = hm.down_ne0; p.down_ne1 = hm.down_ne1; p.down_total_bytes = hm.down_bytes;
+            p.activation_type = hm.activation;
+            p.oai_alpha = hm.oai_alpha;
+            p.oai_limit = hm.oai_limit;
+            p.swiglu_limit = hm.activation == MOE_ACT_SWIGLU_SPLIT ? hm.swiglu_limit : 0.0f;
+            p.run_on_cpu = true;
+            p.allow_device_stream = true;
+            return p;
+        };
+
+        // The host's share on a worker thread (the ggml CPU backend's pool does the work), the device's here.
+        const int rank = tsg::g_active_rank;
+        int host_ok = 1;
+        std::string host_error;
+        double host_ms = 0;
+        std::thread host_thread;
+        if (side[1].routes > 0)
+        {
+            Side* const host_side = side + 1;
+            // The host's experts (the first C), each part's slice: faulted in concurrently before the products read them
+            // (prefetch_mapped_ranges), as the mapped stream does, rather than one page at a time by the compute threads.
+            std::array<std::vector<std::pair<std::size_t, std::size_t>>, 3> host_ranges;
+            const std::size_t part_stride[3] = { static_cast<std::size_t>(hm.gate_bytes / n_exp),
+                static_cast<std::size_t>(hm.up_bytes / n_exp), static_cast<std::size_t>(hm.down_bytes / n_exp) };
+            for (int part = 0; part < 3; ++part)
+                for (int c = 0; c < C; ++c)
+                    host_ranges[part].emplace_back(static_cast<std::size_t>(experts[c]) * part_stride[part], part_stride[part]);
+            // host_ranges moves into the worker: this block ends before the worker is joined.
+            host_thread = std::thread([&, rank, host_side, host_ranges = std::move(host_ranges)]() {
+                tsg::g_active_rank = rank;
+                const auto th = std::chrono::steady_clock::now();
+                const void* parts[3] = { hm.gate_data, hm.up_data, hm.down_data };
+                for (int part = 0; part < 3; ++part)
+                    prefetch_mapped_ranges_impl(static_cast<const std::uint8_t*>(parts[part]), host_ranges[part]);
+                host_ok = moe_routes_on_host(params(*host_side));
+                if (!host_ok) host_error = tsg::g_last_error;
+                host_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th).count();
+            });
+        }
+        int dev_ok = 1;
+        double dev_ms = 0;
+        std::size_t dev_experts = 0;
+        if (side[0].routes > 0)
+        {
+            const auto td = std::chrono::steady_clock::now();
+            dev_ok = moe_routes_on_device(params(side[0]));
+            dev_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
+            dev_experts = static_cast<std::size_t>(N - C);
+        }
+        if (host_thread.joinable()) host_thread.join();
+        if (!dev_ok)                            // the error is set; the caller computes the span its own way
+        {
+            static std::atomic<int> s_noted{0};
+            if (s_noted.fetch_add(1, std::memory_order_relaxed) < 8)
+                std::fprintf(stderr, "[host-moe] layer %d (%d rows): the prompt conveyor failed (%s); the span's cold routes take "
+                    "the seam's other path\n", hm.layer, T, g_last_error.c_str());
+            return false;
+        }
+        if (!host_ok) { set_last_error(host_error); return false; }
+
+        g_prompt_cold_counters[0].fetch_add(1, std::memory_order_relaxed);
+        g_prompt_cold_counters[1].fetch_add(static_cast<long long>(side[1].routes), std::memory_order_relaxed);
+        g_prompt_cold_counters[2].fetch_add(static_cast<long long>(side[0].routes), std::memory_order_relaxed);
+        g_prompt_cold_counters[3].fetch_add(C, std::memory_order_relaxed);
+        g_prompt_cold_counters[4].fetch_add(static_cast<long long>(dev_experts), std::memory_order_relaxed);
+        g_prompt_cold_counters[5].fetch_add(static_cast<long long>(dev_experts * expert_bytes), std::memory_order_relaxed);
+
+        // Each route's output into its row, in the row's route order.
+        for (std::size_t i = 0; i < routes.size(); ++i)
+        {
+            const Side& s = side[on_host[static_cast<std::size_t>(routes[i].expert)]];
+            const float* y = s.y.data() + static_cast<std::size_t>(slot_of_route[i]) * hidden;
+            float* o = out + static_cast<std::size_t>(routes[i].row) * hidden;
+            for (int j = 0; j < hidden; ++j) o[j] += y[j];
+        }
+
+        // The measured costs (an even blend with what was known: one span's noise moves the split a little).
+        {
+            std::lock_guard<std::mutex> lock(g_prompt_cold_costs_mutex);
+            PromptColdCosts& c = g_prompt_cold_costs[rank];
+            if (dev_experts > 0 && dev_ms > 0)
+            {
+                const double v = dev_ms * 1e6 / (static_cast<double>(dev_experts) * expert_bytes);
+                c.dev_ns_per_byte = c.dev_measured ? 0.5 * (c.dev_ns_per_byte + v) : v;
+                c.dev_measured = true;
+            }
+            if (side[1].routes > 0 && host_ms > 0)
+            {
+                const double v = host_ms * 1e6 / static_cast<double>(side[1].routes);
+                c.host_ns_per_route = c.host_measured ? 0.5 * (c.host_ns_per_route + v) : v;
+                c.host_measured = true;
+            }
+        }
+        static const bool s_timing = []() { const char* e = std::getenv("TS_HOST_MOE_TIMING"); return e != nullptr && e[0] != '0'; }();
+        if (s_timing)
+        {
+            std::fprintf(stderr, "[HOSTMOE-PROMPT-COLD] layer=%d rows=%d routes=%zu experts=%d | host %d experts %zu routes %.1f ms"
+                " | device %zu experts %zu routes %.1f MiB %.1f ms | total %.1f ms\n", hm.layer, T, routes.size(), N, C,
+                side[1].routes, host_ms, dev_experts, side[0].routes, dev_experts * expert_bytes / 1048576.0, dev_ms,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            std::fflush(stderr);
+        }
+        clear_last_error();
+        return true;
     }
 
     int moe_ffn_prefill_swiglu_quant_f32_impl(
@@ -2723,6 +3603,105 @@ namespace tsg
         if (const int per_group = moe_grouped_experts_per_group(p, 0, false))
             return moe_ffn_stream_grouped_impl(p, per_group) != 0;
         return moe_ffn_prefill_graph_impl(p) != 0;
+    }
+
+    bool moe_prompt_cold_routes(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* weights,
+                                const std::uint8_t* pad, int cold_used, float* out)
+    {
+        return prompt_cold_routes_impl(hm, x, ids, weights, pad, cold_used, out);
+    }
+
+    void moe_mapped_sources_forget(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans)
+    {
+        std::lock_guard<std::mutex> lock(g_mapped_sources_mutex);
+        for (auto it = g_mapped_sources.begin(); it != g_mapped_sources.end();)
+        {
+            bool overlaps = false;
+            for (const auto& s : spans) overlaps |= it->start < s.second && s.first < it->end;
+            if (overlaps) { close_mapped_source_locked(*it); it = g_mapped_sources.erase(it); }
+            else ++it;
+        }
+    }
+
+    void moe_mapped_sources_forget_all()
+    {
+        std::lock_guard<std::mutex> lock(g_mapped_sources_mutex);
+        for (MappedSource& m : g_mapped_sources) close_mapped_source_locked(m);
+        g_mapped_sources.clear();
+    }
+
+    std::atomic<int> g_whole_layer_prompt_override{ -2 };   // TSGgml_MoeWholeLayerPromptMode: -2 none, else the mode
+    std::mutex g_whole_layer_stacks_mutex;
+    std::unordered_set<const void*> g_whole_layer_stacks;  // gate stacks of the whole host layers marked for the conveyor
+
+    bool moe_whole_layer_prompt_conveyor(const HostMoeSegment& hm)
+    {
+        // By default only the layers the model marked (TSGgml_MoeWholeLayerPromptStacks: whole host layers whose experts the
+        // host's page cache cannot hold), on ggml_vulkan. Where the cache holds them the stream path's uploads from cached pages
+        // are faster: Qwen3.8 Flash Next --n-cpu-moe 18 on an A40 (16 GiB of host experts, cached), ABBA x3 with the conveyor
+        // on every whole layer: an 8K prompt 13.4 -> 20.2 s, at C=4 49.3 -> 69.9 s. Not ggml_cuda: its stream path's rows are
+        // the resident layers' exactly while the conveyor's grouped products round elsewhere (9.1e-3 from them on the V4.1
+        // fixture; on the Qwen4Exp streamed-prefill check the prompt row 2.26e-2 from F32 against the resident span's 1.46e-2,
+        // 1.55x, past its 1.25x share). TS_HOST_MOE_WHOLE_LAYER_PROMPT: 1 every whole host layer on either backend, 0 none.
+        static const int s_env = [] {
+            const char* e = std::getenv("TS_HOST_MOE_WHOLE_LAYER_PROMPT");
+            if (e == nullptr || e[0] == 0) return -1;
+            return e[0] == '0' ? 0 : 1;
+        }();
+        const int forced = g_whole_layer_prompt_override.load(std::memory_order_relaxed);
+        const int mode = forced != -2 ? forced : s_env;
+        bool on = mode > 0;
+        if (mode < 0 && g_backend_type == BACKEND_TYPE_VULKAN)
+        {
+            std::lock_guard<std::mutex> lock(g_whole_layer_stacks_mutex);
+            on = g_whole_layer_stacks.count(hm.gate_data) != 0;
+        }
+        // One device: a mesh's stages plan whole host layers without tiers, and the conveyor has not run on one.
+        if (!on || !moe_prompt_conveyor_backend() || tsg::g_device_count.load(std::memory_order_acquire) > 1)
+            return false;
+        // Only experts the mapping serves from their file, which the conveyor reads with many preads in flight: packed copies
+        // in pinned host memory already stream to the device at the bus's rate, and the conveyor would copy them once more.
+        return mapped_source_of(hm.gate_data).first >= 0 && (hm.up_data == nullptr || mapped_source_of(hm.up_data).first >= 0)
+            && mapped_source_of(hm.down_data).first >= 0;
+    }
+
+    void moe_whole_layer_stacks_forget(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans)
+    {
+        std::lock_guard<std::mutex> lock(g_whole_layer_stacks_mutex);
+        for (auto it = g_whole_layer_stacks.begin(); it != g_whole_layer_stacks.end();)
+        {
+            const auto a = reinterpret_cast<std::uintptr_t>(*it);
+            bool inside = false;
+            for (const auto& s : spans) inside |= a >= s.first && a < s.second;
+            it = inside ? g_whole_layer_stacks.erase(it) : std::next(it);
+        }
+    }
+
+    void moe_whole_layer_stacks_forget_all()
+    {
+        std::lock_guard<std::mutex> lock(g_whole_layer_stacks_mutex);
+        g_whole_layer_stacks.clear();
+    }
+
+    void moe_prompt_cold_note(long long device_routes, long long device_experts, long long device_bytes)
+    {
+        g_prompt_cold_counters[0].fetch_add(1, std::memory_order_relaxed);
+        g_prompt_cold_counters[2].fetch_add(device_routes, std::memory_order_relaxed);
+        g_prompt_cold_counters[4].fetch_add(device_experts, std::memory_order_relaxed);
+        g_prompt_cold_counters[5].fetch_add(device_bytes, std::memory_order_relaxed);
+    }
+
+    void moe_prompt_cold_release_device()
+    {
+        if (!g_prompt_cold_device_used.exchange(false, std::memory_order_relaxed)) return;
+        // The device staging and the routes' rows (the pinned host buffers stay: host memory, reused by the next pass).
+        GroupedStreamSlot& slot = g_grouped_slots[tsg::g_active_rank];
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        if (slot.backend != g_backend) return;
+        if (slot.staging != nullptr) ggml_backend_buffer_free(slot.staging);
+        if (slot.io != nullptr) ggml_backend_buffer_free(slot.io);
+        slot.staging = nullptr; slot.staging_size = 0;
+        slot.io = nullptr; slot.io_size = 0;
     }
 
     // The worker count the host expert matmul uses by default, so other
@@ -2941,12 +3920,50 @@ namespace tsg
         s_weights.resize(route_count);
         out.resize(act_count);
 
+        // The graph tensors the seam reads must have memory (host_moe_seam_count): ggml aborts the process on a read of one
+        // the step's allocator did not place. Where nothing reads the layer's result either (moe_out not placed), the seam
+        // has nothing to compute; otherwise the step fails as a graph's compute allocation does, and the runtime frees
+        // memory and retries it.
+        const bool inputs_placed = host_moe_tensor_placed(hm.sel_ids) && host_moe_tensor_placed(hm.moe_in)
+            && host_moe_tensor_placed(hm.weights) && !host_moe_seam_fault(kSeamFaultInputsUnplaced);
+        if (!inputs_placed)
+        {
+            // (A placed tier part would run on what the seam had not written: the step fails instead.)
+            const bool tier_part_placed = hm.hot_tier != nullptr && (host_moe_tensor_placed(hm.tsm_hot)
+                || host_moe_tensor_placed(hm.hot_slot) || host_moe_tensor_placed(hm.hot_weight));
+            if (!host_moe_tensor_placed(hm.moe_out) && !tier_part_placed)
+            {
+                host_moe_seam_count(1);
+                std::fill(out.begin(), out.end(), 0.0f);
+                return true;
+            }
+            host_moe_seam_count(2);
+            set_last_error(std::string(kernel_name) + ": failed to allocate the graph's compute memory (layer "
+                + std::to_string(hm.layer) + "'s host-MoE seam: its inputs have no device memory).");
+            return false;
+        }
+
         // The caller synchronized the segment that produced these, so the reads
         // see its results.
         ggml_backend_tensor_get(hm.sel_ids, s_ids.data(), 0, route_count * sizeof(std::int32_t));
         moe_routing_count(hm.gate_data, hm.num_experts, s_ids.data(), route_count);
 
-        if (hm.hot_tier != nullptr && ((hm.hot_slot != nullptr && hm.hot_weight != nullptr) || hm.tsm_hot != nullptr))
+        // A tier part the graph does not hold (its sum reaches no output the step computes, so the allocator placed none of
+        // it): nothing reads it, and its inputs have no memory to write. The layer runs as an untiered one (whose result,
+        // equally unread when moe_out is not placed, the seam does not upload: host_moe_upload_segment).
+        const bool hot_placed = (hm.tsm_hot != nullptr ? host_moe_tensor_placed(hm.tsm_hot)
+            : hm.hot_slot != nullptr && hm.hot_weight != nullptr && host_moe_tensor_placed(hm.hot_slot) && host_moe_tensor_placed(hm.hot_weight))
+            && !(hm.hot_tier != nullptr && host_moe_seam_fault(kSeamFaultTierUnplaced));
+        if (hm.hot_tier != nullptr && !hot_placed)
+        {
+            host_moe_seam_count(0);
+            static std::atomic<int> s_noted{0};
+            if (s_noted.fetch_add(1, std::memory_order_relaxed) < 4)
+                std::fprintf(stderr, "[host-moe] %s: layer %d (%d rows): the tier part is not in the step's graph (moe_out %s); "
+                    "the seam computes the layer untiered\n", kernel_name, hm.layer, hm.seq_len,
+                    host_moe_tensor_placed(hm.moe_out) ? "placed" : "not placed");
+        }
+        if (hm.hot_tier != nullptr && hot_placed)
         {
             // Tiered layer: the accelerator computes the tier's routes from its
             // compact copy (in the next segment, or - tsm_hot - by the grouped
@@ -2957,13 +3974,16 @@ namespace tsg
             static thread_local std::vector<float> s_cold_w;
             static thread_local std::vector<std::uint8_t> s_cold_pad;
             int cold_used = 0;
+            g_last_error.clear();
             const bool split_ok = host_moe_split_hot_routes(hm, s_ids.data(), s_weights.data(), s_cold_ids, s_cold_w, s_cold_pad, cold_used);
             if (!split_ok)
             {
-                set_last_error(std::string(kernel_name) + ": routed expert id outside the tiered layer.");
+                set_last_error(std::string(kernel_name) + ": "
+                    + (g_last_error.empty() ? std::string("routed expert id outside the tiered layer.") : g_last_error));
                 return false;
             }
             if (after_split != nullptr) after_split(after_split_ctx);
+            host_moe_need_note(hm, s_cold_ids.data(), s_cold_pad.data(), cold_used, hm.seq_len);
             if (cold_used == 0)
             {
                 std::fill(out.begin(), out.end(), 0.0f);
@@ -2972,6 +3992,16 @@ namespace tsg
             HostMoeSegment cold = hm;
             cold.n_used = cold_used;
             cold.hot_tier = nullptr;
+            // A prompt-width span on a discrete CUDA or Vulkan device (host_moe_tier_takes_prompt kept the tier on it): each cold
+            // expert read once and streamed to the device through the conveyor (moe_prompt_cold_routes).
+            const int prompt_from = moe_offload_stream_batch_threshold();
+            if (allow_device_stream && prompt_from > 0 && cold.seq_len >= prompt_from
+                && moe_prompt_cold_routes(cold, s_moe_in.data(), s_cold_ids.data(), s_cold_w.data(), s_cold_pad.data(),
+                                          cold_used, out.data()))
+            {
+                host_read_barrier();
+                return true;
+            }
             // A prompt-width span's overflow (the routes neither the slots nor the window took) runs on the
             // accelerator, its experts staged by explicit reads: the decode kernel's blocks of 8 rows read every
             // overflow expert again for each block, 3.2-3.7 s a 1024-token span of Strata's records prompt (6,300
@@ -3044,12 +4074,20 @@ namespace tsg
 
         ggml_backend_tensor_get(hm.moe_in, s_moe_in.data(), 0, act_count * sizeof(float));
         ggml_backend_tensor_get(hm.weights, s_weights.data(), 0, route_count * sizeof(float));
+        host_moe_need_note(hm, s_ids.data(), nullptr, hm.n_used, hm.seq_len);
         // The one-projection relu(up)^2 experts' per-route up scales: only the general host evaluation applies them (the
         // decode kernels take activations 0 and 2, so they decline these segments).
         static thread_local std::vector<float> s_up_scales;
         const float* up_scales = nullptr;
         if (hm.up_scales != nullptr)
         {
+            if (!host_moe_tensor_placed(hm.up_scales))
+            {
+                host_moe_seam_count(2);
+                set_last_error(std::string(kernel_name) + ": failed to allocate the graph's compute memory (layer "
+                    + std::to_string(hm.layer) + "'s host-MoE seam: its up scales have no device memory).");
+                return false;
+            }
             s_up_scales.resize(route_count);
             ggml_backend_tensor_get(hm.up_scales, s_up_scales.data(), 0, route_count * sizeof(float));
             up_scales = s_up_scales.data();
@@ -3060,6 +4098,22 @@ namespace tsg
             staged->moe_in = s_moe_in.data();
             staged->sel_ids = s_ids.data();
             staged->weights = s_weights.data();
+        }
+
+        // A whole host layer's prompt-width span on a discrete device: the layer as a tier with no hot part - every routed
+        // expert read once from its file (many preads in flight) and streamed to the device through the prompt conveyor
+        // (moe_prompt_cold_routes), its routes on the device's grouped products - rather than the stream path's uploads from
+        // the mapping, which faults the experts in a page at a time. DeepSeek V4.1 GSQ-RCO IQ2_XXS on an A40 whose 55 GB
+        // cgroup cannot cache the 93 GiB of host experts, 31 whole host layers on ggml_vulkan (ABBA x3): an 8K prompt 220 ->
+        // 104 s, a 1,948-token one 59.3 -> 27.4 s, decode within noise, and the paired NLL identical at every position.
+        // Declined (a layout the conveyor does not take, packed experts, no staging), the span runs below as before.
+        const int whole_from = moe_offload_stream_batch_threshold();
+        if (staged == nullptr && allow_device_stream && whole_from > 0 && hm.seq_len >= whole_from && up_scales == nullptr
+            && moe_whole_layer_prompt_conveyor(hm)
+            && moe_prompt_cold_routes(hm, s_moe_in.data(), s_ids.data(), s_weights.data(), nullptr, hm.n_used, out.data()))
+        {
+            host_read_barrier();
+            return true;
         }
 
         if (host_moe_decode_experts(hm, s_moe_in.data(), s_ids.data(), s_weights.data(), out.data(), nullptr, up_scales))
@@ -3120,7 +4174,7 @@ namespace tsg
         const int stream_from = moe_offload_stream_batch_threshold();
         if (stream_from <= 0 || hm.seq_len < stream_from) return false;
         if (hm.hot_tier != nullptr || hm.verify_gpu != nullptr || hm.tp_reduced != 0 || hm.activation != 0
-            || hm.swiglu_limit > 0.0f || hm.up_data == nullptr || hm.gate_bias != nullptr || hm.up_bias != nullptr
+            || hm.up_data == nullptr || hm.gate_bias != nullptr || hm.up_bias != nullptr
             || hm.down_bias != nullptr || hm.has_expert_scales())
             return false;
         const std::int64_t T = hm.seq_len, acts = static_cast<std::int64_t>(hm.hidden) * T;
@@ -3155,7 +4209,7 @@ namespace tsg
             && ggml_backend_tensor_alloc(buf, d, base + off[2]) == GGML_STATUS_SUCCESS;
         if (ok)
             ok = tsm::moe_mm_encode(backend, hm.moe_in, hm.sel_ids, hm.weights, g, u, d, hm.moe_out,
-                                    hm.seq_len, hm.hidden, hm.n_ff, hm.num_experts, hm.n_used, true);
+                                    hm.seq_len, hm.hidden, hm.n_ff, hm.num_experts, hm.n_used, true, hm.swiglu_limit);
         ggml_free(ctx);
         if (!ok)
         {
@@ -3186,14 +4240,45 @@ namespace tsg
         return s_on;
     }
 
+    namespace
+    {
+        std::atomic<long long> g_seam_guard_counts[3];
+        std::atomic<int> g_seam_faults[kSeamFaultKinds];
+    }
+
+    void host_moe_seam_count(int which)
+    {
+        if (which >= 0 && which < 3) g_seam_guard_counts[which].fetch_add(1, std::memory_order_relaxed);
+    }
+
+    bool host_moe_seam_fault(int kind)
+    {
+        if (kind <= 0 || kind >= kSeamFaultKinds) return false;
+        std::atomic<int>& left = g_seam_faults[kind];
+        int n = left.load(std::memory_order_relaxed);
+        while (n > 0)
+            if (left.compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) return true;
+        return false;
+    }
+
+    bool host_moe_tensor_placed(const ggml_tensor* t)
+    {
+        if (t == nullptr) return false;
+        const ggml_tensor* base = t->view_src != nullptr ? t->view_src : t;
+        return base->buffer != nullptr && t->data != nullptr;
+    }
+
     void host_moe_upload_segment(const HostMoeSegment& hm, const float* data)
     {
+        // A segment whose result no output of the step reads has no placed moe_out (see host_moe_compute_segment).
+        if (!host_moe_tensor_placed(hm.moe_out)) return;
         const std::size_t act_count = static_cast<std::size_t>(hm.hidden) * static_cast<std::size_t>(hm.seq_len);
         ggml_backend_tensor_set(hm.moe_out, data, 0, act_count * sizeof(float));
     }
 
     void host_moe_zero_segment(const HostMoeSegment& hm)
     {
+        if (!host_moe_tensor_placed(hm.moe_out)) return;   // nothing reads it (host_moe_upload_segment)
         static thread_local std::vector<float> s_zeros;
         const std::size_t act_count = static_cast<std::size_t>(hm.hidden) * static_cast<std::size_t>(hm.seq_len);
         if (s_zeros.size() < act_count)
@@ -3221,7 +4306,7 @@ namespace tsg
 
     bool host_moe_execute_seams(ggml_cgraph* graph, const std::vector<HostMoeSegment>& segments,
                                 const std::vector<int>& seg_end, const char* kernel_name, ggml_backend_t backend,
-                                double* acc_gpu, double* acc_host, double* acc_up)
+                                double* acc_gpu, double* acc_host, double* acc_up, const NodeOffload* offload)
     {
         using clock = std::chrono::steady_clock;
         auto ms_since = [](clock::time_point t) { return std::chrono::duration<double, std::milli>(clock::now() - t).count(); };
@@ -3252,8 +4337,11 @@ namespace tsg
             const int b = c == 0 ? 0 : seg_end[c - 1], e = seg_end[c];
             if (e > b)
             {
+                // A queued offload's nodes (TensorSharp's Metal kernels) go on the same queue between the chunk's stretches,
+                // without a wait: nothing may wait on the queue while the pass holds it.
                 ggml_cgraph view = ggml_graph_view(graph, b, e);
-                if (ggml_backend_graph_compute_async(backend, &view) != GGML_STATUS_SUCCESS)
+                if ((offload != nullptr ? graph_compute_offload(backend, &view, kernel_name, *offload)
+                                        : ggml_backend_graph_compute_async(backend, &view)) != GGML_STATUS_SUCCESS)
                 {
                     set_last_error(std::string(kernel_name) + ": host-MoE segment execution failed.");
                     return false;
@@ -3263,7 +4351,7 @@ namespace tsg
             {
                 const HostMoeSegment& hm = segments[c];
                 if (!tsm::seams_enqueue(c, *hm.hot_tier, hm.moe_in, hm.sel_ids, hm.weights, hm.tsm_hot, hm.hidden,
-                                        hm.n_ff, hm.seq_len, hm.n_used))
+                                        hm.n_ff, hm.seq_len, hm.n_used, hm.swiglu_limit))
                     return false;
             }
             ++enqueued;
@@ -3287,7 +4375,7 @@ namespace tsg
             if (!ok) break;
             // The accelerator runs this layer's tier routes now (the split released them): read the next tier's
             // predicted misses meanwhile (Strata's read-ahead), so its seam finds them in place.
-            if (hm.pred_next != nullptr && k + 1 < n_seams && segments[k + 1].hot_tier != nullptr)
+            if (hm.pred_next != nullptr && k + 1 < n_seams && segments[k + 1].hot_tier != nullptr && host_moe_tensor_placed(hm.pred_next))
             {
                 static thread_local std::vector<float> s_pred;
                 s_pred.resize(static_cast<std::size_t>(hm.num_experts) * hm.seq_len);
@@ -3304,6 +4392,12 @@ namespace tsg
         tsm::seams_end(!ok);
         const auto t_sync = timing ? clock::now() : clock::time_point{};
         sync_backend(backend);
+        // The offload's last kernel may still run behind ggml's own work.
+        if (offload != nullptr && offload->finish != nullptr && !offload->finish(offload->ctx) && ok)
+        {
+            set_last_error(std::string(kernel_name) + ": a node the host-MoE seams offloaded failed on the device.");
+            ok = false;
+        }
         if (timing) *acc_gpu += ms_since(t_sync);
         return ok && !g_backend_compute_failed.load(std::memory_order_acquire);
     }
@@ -3314,7 +4408,8 @@ namespace tsg
         const std::vector<HostMoeSegment>& segments,
         const std::vector<int>& seg_end,
         const char* kernel_name,
-        ggml_backend_t backend)
+        ggml_backend_t backend,
+        const NodeOffload* offload)
     {
         if (backend == nullptr)
             backend = g_backend;
@@ -3407,19 +4502,69 @@ namespace tsg
         auto prefetchable = [&](std::size_t i) {
             return i < segments.size() && !segments[i].io_wait && stream_threshold > 0
                 && segments[i].seq_len >= stream_threshold && segments[i].verify_gpu == nullptr
-                && segments[i].hot_tier == nullptr;   // a tiered layer splits: it stages nothing
+                && segments[i].hot_tier == nullptr    // a tiered layer splits: it stages nothing
+                && segments[i].prompt_tier == nullptr;   // nor does one the conveyor computes (it reads its cold experts)
         };
         const bool prefetch = moe_stage_prefetch_enabled() && !debug_this_call;
-        if (prefetch && prefetchable(next_host(0))) moe_stage_prefetch_start(segments[next_host(0)]);
+        // The next host segment's experts read ahead: a streamed layer staged whole, a conveyed span's likely cold experts.
+        auto stage_next = [&](std::size_t i) {
+            if (!prefetch || i >= segments.size()) return;
+            if (prefetchable(i)) moe_stage_prefetch_start(segments[i]);
+            else if (segments[i].prompt_tier != nullptr && !segments[i].io_wait) moe_prompt_conveyor_prefetch(segments[i], backend);
+        };
+        stage_next(next_host(0));
+
+        // An accelerator slice [a, b) of the graph. `wait`: the host reads what it wrote next, so it is complete on return,
+        // a queued offload's own work included; otherwise it is submitted without a wait where the backend allows. Under
+        // TS_GGML_NODE_PROFILE it runs profiled (synchronously). With `offload` the nodes the backend cannot run go the
+        // offload's way and the stretches between them run as ggml views (graph_compute_offload, which profiles them too).
+        auto run_slice = [&](int a, int b, bool wait) -> bool {
+            ggml_cgraph view = ggml_graph_view(graph, a, b);
+            ggml_status status;
+            if (offload != nullptr)
+            {
+                status = graph_compute_offload(backend, &view, kernel_name, *offload);
+                if (status == GGML_STATUS_SUCCESS && wait)
+                {
+                    sync_backend(backend);
+                    if (offload->finish != nullptr && !offload->finish(offload->ctx))
+                    {
+                        set_last_error(std::string(kernel_name) + ": a node the host-MoE segment offloaded failed on the device.");
+                        return false;
+                    }
+                }
+                if (status != GGML_STATUS_SUCCESS)
+                {
+                    // The offloaded node's own error (graph ops: ...) says more than a generic one: keep it.
+                    set_last_error(std::string(kernel_name) + ": host-MoE segment execution failed"
+                                   + (g_last_error.empty() ? std::string(".") : ": " + g_last_error));
+                    return false;
+                }
+                return true;
+            }
+            if (graph_node_profile_enabled())
+                status = graph_compute_profiled(backend, &view, kernel_name);
+            else
+                status = wait ? tsg::compute_graph(backend, &view) : ggml_backend_graph_compute_async(backend, &view);
+            if (status != GGML_STATUS_SUCCESS)
+            {
+                set_last_error(std::string(kernel_name) + ": host-MoE segment execution failed.");
+                return false;
+            }
+            return true;
+        };
 
         int begin = 0;
 #if defined(TSG_GGML_USE_METAL)
-        const bool seamed = host_moe_seams_eligible(segments, seg_end, backend, debug_this_call);
+        // The event seams submit their slices ahead without a wait: a graph with nodes ggml-metal cannot run (TensorSharp's
+        // own graph ops) takes them only through a queued offload, and not under the node profile, which waits per node.
+        const bool seamed = (offload == nullptr || (offload->queued && !graph_node_profile_enabled()))
+            && host_moe_seams_eligible(segments, seg_end, backend, debug_this_call);
         if (seamed)
         {
             if (!host_moe_execute_seams(graph, segments, seg_end, kernel_name, backend,
                     s_pass_timing ? &s_acc_gpu : nullptr, s_pass_timing ? &s_acc_host : nullptr,
-                    s_pass_timing ? &s_acc_up : nullptr))
+                    s_pass_timing ? &s_acc_up : nullptr, offload))
                 return false;
         }
 #else
@@ -3439,16 +4584,8 @@ namespace tsg
                 // runs profiled (synchronously) and the operation is timed on its own, so a prompt chunk's ops and
                 // the TS kernels between them are attributed instead of hidden in one asynchronous span.
                 const bool prof = graph_node_profile_enabled();
-                if (end > begin)
-                {
-                    ggml_cgraph view = ggml_graph_view(graph, begin, end);
-                    if ((prof ? graph_compute_profiled(backend, &view, kernel_name)
-                              : ggml_backend_graph_compute_async(backend, &view)) != GGML_STATUS_SUCCESS)
-                    {
-                        set_last_error(std::string(kernel_name) + ": host-MoE segment execution failed.");
-                        return false;
-                    }
-                }
+                if (end > begin && !run_slice(begin, end, /*wait*/ false))
+                    return false;
                 begin = end;
                 const auto t_op = pass_clock::now();
                 if (!segments[seg].device_op(backend))
@@ -3476,13 +4613,8 @@ namespace tsg
             if (end > begin)
             {
                 const auto t_gpu = s_pass_timing ? pass_clock::now() : pass_clock::time_point{};
-                ggml_cgraph view = ggml_graph_view(graph, begin, end);
-                if ((graph_node_profile_enabled() ? graph_compute_profiled(backend, &view, kernel_name)
-                                                  : tsg::compute_graph(backend, &view)) != GGML_STATUS_SUCCESS)
-                {
-                    set_last_error(std::string(kernel_name) + ": host-MoE segment execution failed.");
+                if (!run_slice(begin, end, /*wait*/ true))
                     return false;
-                }
                 if (s_pass_timing) s_acc_gpu += ms_since(t_gpu);
             }
             begin = end;
@@ -3515,8 +4647,8 @@ namespace tsg
             // seam has uploaded its slot ids, then computes the cold routes on the host
             // while that runs - Strata's split, where neither side waits for the other.
             // Same nodes, same order, same stream: the results are bit-identical.
-            struct HotLaunch { ggml_backend_t backend; ggml_cgraph* graph; int begin, end; bool launched; };
-            HotLaunch hot{backend, graph, end, -1, false};
+            struct HotLaunch { ggml_backend_t backend; ggml_cgraph* graph; int begin, end; bool launched; const NodeOffload* offload; };
+            HotLaunch hot{backend, graph, end, -1, false, offload};
             if (hm.hot_out != nullptr && host_moe_overlap_enabled() && hm.verify_gpu == nullptr && !debug_this_call)
             {
                 const int next_end = seg + 1 < seg_end.size() ? seg_end[seg + 1] : ggml_graph_n_nodes(graph);
@@ -3526,14 +4658,24 @@ namespace tsg
             auto launch_hot = [](void* p) {
                 auto* h = static_cast<HotLaunch*>(p);
                 ggml_cgraph view = ggml_graph_view(h->graph, h->begin, h->end);
-                h->launched = ggml_backend_graph_compute_async(h->backend, &view) == GGML_STATUS_SUCCESS;
+                // With an offload its nodes go its way (queued on ggml_metal: still no wait; the slice that follows waits).
+                h->launched = (h->offload != nullptr ? graph_compute_offload(h->backend, &view, "host-MoE hot launch", *h->offload)
+                                                     : ggml_backend_graph_compute_async(h->backend, &view)) == GGML_STATUS_SUCCESS;
             };
             const auto t_host = s_pass_timing ? pass_clock::now() : pass_clock::time_point{};
 #if defined(TSG_GGML_USE_METAL)
+            // A tiered prompt span the conveyor takes: every route computed on the accelerator into moe_out, nothing to
+            // upload. Declined (its plan or staging failed), the layer runs as an untiered one below.
+            if (!debug_this_call && hm.prompt_tier != nullptr && host_moe_prompt_conveyor(hm, backend))
+            {
+                if (s_pass_timing) s_acc_host += ms_since(t_host);
+                stage_next(next_host(seg + 1));
+                continue;
+            }
             if (!debug_this_call && hot.end <= hot.begin && host_moe_prompt_mm(hm, backend))
             {
                 if (s_pass_timing) s_acc_host += ms_since(t_host);
-                if (prefetch && prefetchable(next_host(seg + 1))) moe_stage_prefetch_start(segments[next_host(seg + 1)]);
+                stage_next(next_host(seg + 1));
                 continue;
             }
 #endif
@@ -3547,12 +4689,12 @@ namespace tsg
             if (s_pass_timing) s_acc_host += ms_since(t_host);
             if (hot.launched) begin = hot.end;   // the next slice starts after what already ran
             // This layer's experts are computed: stage the next one's while the accelerator runs on.
-            if (prefetch && prefetchable(next_host(seg + 1))) moe_stage_prefetch_start(segments[next_host(seg + 1)]);
+            stage_next(next_host(seg + 1));
 
             const std::size_t act_count = static_cast<std::size_t>(hm.hidden) * static_cast<std::size_t>(hm.seq_len);
             const std::size_t route_count = static_cast<std::size_t>(hm.n_used) * static_cast<std::size_t>(hm.seq_len);
 
-            if (hm.verify_gpu != nullptr)
+            if (hm.verify_gpu != nullptr && host_moe_tensor_placed(hm.verify_gpu))
             {
                 static thread_local std::vector<float> s_ref;
                 s_ref.resize(act_count);
@@ -3601,9 +4743,17 @@ namespace tsg
             }
         }
 #if defined(TSG_GGML_USE_METAL)
-        // A prompt pass may have run its experts on the tensor-API GEMM: its scratch goes with the pass.
-        if (pass_seq > 8) tsm::moe_mm_release();
+        // A prompt pass may have run its experts on the tensor-API GEMM: its scratch goes with the pass, and the conveyor's
+        // staging with it.
+        if (pass_seq > 8)
+        {
+            moe_prompt_conveyor_release();
+            tsm::moe_mm_release();
+        }
 #endif
+        // A prompt pass whose cold routes went to the device: its staging goes with the pass (the next step's graphs, a new
+        // request's slot, may need the memory; the next prompt pass allocates it again).
+        moe_prompt_cold_release_device();
         if (s_pass_timing)
         {
             const int seq = segments.empty() ? 0 : segments[0].seq_len;
@@ -3824,6 +4974,70 @@ extern "C"
     }
 
     // Prompt-width offloaded layers this process streamed in expert groups (moe_ffn_stream_grouped_impl).
+    // The prompt-width cold-route split's totals (prompt_cold_routes_impl): spans, host routes, device routes, host experts,
+    // device experts, device bytes. Writes min(capacity, 6); returns the count written.
+    TSG_EXPORT int TSGgml_MoePromptColdCounters(long long* out, int capacity)
+    {
+        if (out == nullptr || capacity <= 0) return 0;
+        const int n = capacity < 6 ? capacity : 6;
+        for (int i = 0; i < n; ++i) out[i] = g_prompt_cold_counters[i].load(std::memory_order_relaxed);
+        return n;
+    }
+
+    // Test seam: n bytes at p read the way the prompt conveyor reads a mapped expert (pread on the file behind the mapping, the
+    // source cached by address). 1 read, 0 when p has no file source (anonymous memory, not Linux), -1 a failed read.
+    TSG_EXPORT int TSGgml_MoeMappedSourceReadForTests(const void* p, void* out, int n)
+    {
+#if defined(__linux__)
+        if (p == nullptr || out == nullptr || n <= 0) return -1;
+        const auto [fd, at] = mapped_source_of(p);
+        if (fd < 0) return 0;
+        return pread(fd, out, static_cast<std::size_t>(n), static_cast<off_t>(at)) == n ? 1 : -1;
+#else
+        (void)p; (void)out; (void)n;
+        return 0;
+#endif
+    }
+
+    // Marks (on != 0) or unmarks the whole host layers, by their gate stacks, whose prompt-width spans take the prompt conveyor
+    // (tsg::moe_whole_layer_prompt_conveyor): a model whose host experts its host's page cache cannot hold. A release of the
+    // stacks' bytes (TSGgml_ReleaseHostRanges, TSGgml_ClearHostBufferCache) unmarks them.
+    TSG_EXPORT void TSGgml_MoeWholeLayerPromptStacks(const void* const* gates, int n, int on)
+    {
+        if (gates == nullptr || n <= 0) return;
+        std::lock_guard<std::mutex> lock(tsg::g_whole_layer_stacks_mutex);
+        for (int i = 0; i < n; ++i)
+            if (gates[i] != nullptr) { if (on) tsg::g_whole_layer_stacks.insert(gates[i]); else tsg::g_whole_layer_stacks.erase(gates[i]); }
+    }
+
+    // Test seam: whether a whole host layer's prompt-width span takes the prompt conveyor (tsg::moe_whole_layer_prompt_conveyor):
+    // 1 every whole host layer (a conveyor backend: discrete CUDA or Vulkan), 0 none, -1 back to TS_HOST_MOE_WHOLE_LAYER_PROMPT
+    // and the default (the marked layers, on ggml_vulkan).
+    TSG_EXPORT void TSGgml_MoeWholeLayerPromptMode(int mode)
+    {
+        tsg::g_whole_layer_prompt_override.store(mode < 0 ? -2 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+    }
+
+    // The host-MoE seams' memory guards (tsg::host_moe_seam_count): layers computed untiered because the step's graph held
+    // no tier part, seams skipped because nothing read their result, steps failed because a seam's tensors had no memory.
+    // Writes min(capacity, 3); returns the count written.
+    TSG_EXPORT int TSGgml_HostMoeSeamGuards(long long* out, int capacity)
+    {
+        if (out == nullptr || capacity <= 0) return 0;
+        const int n = capacity < 3 ? capacity : 3;
+        for (int i = 0; i < n; ++i) out[i] = tsg::g_seam_guard_counts[i].load(std::memory_order_relaxed);
+        return n;
+    }
+
+    // Tests: the next `count` checks of fault `kind` (tsg::HostMoeSeamFault) fail as their allocation or placement would;
+    // count 0 clears it. Returns 0, or -1 for an unknown kind.
+    TSG_EXPORT int TSGgml_HostMoeInjectSeamFaults(int kind, int count)
+    {
+        if (kind <= 0 || kind >= tsg::kSeamFaultKinds) return -1;
+        tsg::g_seam_faults[kind].store(count > 0 ? count : 0, std::memory_order_relaxed);
+        return 0;
+    }
+
     TSG_EXPORT long long TSGgml_MoeGroupedStreamCalls()
     {
         return g_grouped_calls.load(std::memory_order_relaxed);

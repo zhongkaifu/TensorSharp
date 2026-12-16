@@ -8,17 +8,17 @@ tools, including a reusable personal knowledge library. You do not need to build
 TensorSharp or install the .NET SDK to use the desktop packages. Model weights
 are downloaded separately inside the app.
 
-**[Download the signed and notarized Mac DMG](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/tensoragent-desktop-2026.12.07-osx-arm64.dmg)** · [SHA-256 checksums](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/SHA256SUMS-tensoragent-desktop-2026.12.07-osx-arm64.txt)
-**[Windows x64 downloads](https://github.com/zhongkaifu/TensorSharp/releases/latest)** · [All release assets](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07) · [Source builds and measured coverage](../TensorAgent/README.md)
+**[Download the signed and notarized Mac DMG](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.09/tensoragent-desktop-2026.12.09-osx-arm64.dmg)** · [SHA-256 checksums](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.09/SHA256SUMS-tensoragent-desktop-2026.12.09-osx-arm64.txt)
+**[Windows x64 downloads](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.09)** · [All release assets](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.09) · [Source builds and measured coverage](../TensorAgent/README.md)
 
 Choose an asset named `tensoragent-desktop-` (not the CLI or Server archive).
-The `v2026.12.07` desktop packages are self-contained .NET 10 builds. This
-guide also covers current source; some features are version-dependent.
+The desktop packages include the .NET runtime and native inference libraries.
+This guide also covers current source; some features are version-dependent.
 
 ## 1. Choose your download
 
 `<version>` below is the release tag without its leading `v`. For example, a tag
-`v2026.12.07` uses `2026.12.07` in the filenames.
+`v2026.12.09` uses `2026.12.09` in the filenames.
 
 | Your computer | File to choose | Other formats |
 |---|---|---|
@@ -63,7 +63,7 @@ shasum -a 256 "tensoragent-desktop-VERSION-osx-arm64.dmg"
 Get-FileHash ".\tensoragent-desktop-VERSION-win-x64-cpu.msi" -Algorithm SHA256
 ```
 
-The [v2026.12.07 Mac release](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07) is Developer ID signed,
+The [v2026.12.09 Mac release](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.09) is Developer ID signed,
 Apple-notarized and stapled. Older releases may differ: check the matching release
 notes and `BUILD.txt`. Windows installers remain unsigned. A matching hash checks
 the downloaded bytes but does not replace a trusted publisher signature.

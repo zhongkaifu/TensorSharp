@@ -668,12 +668,17 @@ namespace TensorSharp.Models
             for (int i = 0; i < b; i++) positions[i] = step.Starts[0] + i;
             step.SetPositions(positions);
             int ringRows = DFlashRingRowsInput(step, b);
-            int mask = DFlashBlockMaskInput(step, b);
+            // The ring's slots the block attends (DFlashRingAttentionSlots): a kept step advances only while its block stays inside them.
+            int slots = DFlashRingAttentionSlots(step.Starts[0], b);
+            if (slots < DFlashRingRows) step.LimitAdvance(step.Starts[0], slots - b, 0);
+            int[] masks = DFlashBlockMaskInputs(step, b, slots: slots);
             // The convolution's taps reach back up to taps - 1 rows; the rows before the block are zeros.
             int zeros = cfg.HasConv && cfg.ConvKernelSize > 1
                 ? step.ConstantInputF32(new float[(long)hidden * (cfg.ConvKernelSize - 1)], hidden, cfg.ConvKernelSize - 1) : -1;
             float scale = 1f / MathF.Sqrt(hd);
 
+            // The rows come from DFlashEmbedding, which already applied the target's weighted entry norm where the drafter embeds
+            // with the target's table (DFlashEntryNormWeight): a second RMSNorm here applied the weights twice.
             int x = step.HiddenInput(embedded, hidden, b);
             for (int il = 0; il < cfg.NumLayers; il++)
             {
@@ -690,9 +695,15 @@ namespace TensorSharp.Models
                 int k = EmitDFlashHeads(step, names[DfAttnK], names[DfAttnKBias], h, kvHeads, b, names[DfAttnKNorm]);
                 int v = step.Reshape(DFlashProjection(step, names[DfAttnV], names[DfAttnVBias], h), hd, kvHeads, b);
                 EmitDFlashRingWrite(step, il, k, v, b, ringRows, out int ringK, out int ringV);
+                if (slots < DFlashRingRows)
+                {
+                    long rowBytes = hd * (long)sizeof(float);
+                    ringK = step.View3(ringK, hd, slots, kvHeads, rowBytes, rowBytes * DFlashRingRows, 0);
+                    ringV = step.View3(ringV, hd, slots, kvHeads, rowBytes, rowBytes * DFlashRingRows, 0);
+                }
                 // Attention sinks (the DSpark module's): one logit per head in each query's softmax, the op's fifth operand.
                 int sinks = cfg.HasAttentionSinks ? step.Weight(names[DfAttnSinks]) : -1;
-                int fa = step.FlashAttention(step.Permute(q, 0, 2, 1, 3), ringK, ringV, mask, scale, sinks: sinks);
+                int fa = step.FlashAttention(step.Permute(q, 0, 2, 1, 3), ringK, ringV, masks[il], scale, sinks: sinks);
                 int attn = DFlashProjection(step, names[DfAttnOutput], names[DfAttnOutputBias], step.Reshape(fa, (long)heads * hd, b));
                 if (cfg.HasConv) attn = EmitDFlashConv(step, attn, attnTaps, names[DfAttnConvBase], side: 1, b, zeros);
                 x = step.Op(GraphOp.Add, attn, x);
@@ -726,19 +737,67 @@ namespace TensorSharp.Models
 
         /// <summary>The additive mask [ringRows, b] (F16) of sequence <paramref name="sequence"/>'s block attending its ring,
         /// whose slots hold the positions <paramref name="held"/> returns (the bound ring's when null), refilled when the step
-        /// advances.</summary>
-        private int DFlashBlockMaskInput(GraphStep step, int b, int sequence = 0, Func<int[]> held = null)
+        /// advances: over <paramref name="window"/> positions with the block <paramref name="causal"/> or not (the drafter's
+        /// when null, every layer's alike).</summary>
+        private int DFlashBlockMaskInput(GraphStep step, int b, int sequence = 0, Func<int[]> held = null, int? window = null, bool? causal = null,
+            int slots = 0)
         {
             held ??= BuildRingSlotPositions;
-            var mask = new ushort[(long)DFlashRingRows * b];
-            FillDFlashBlockMask(mask, held(), step.Starts[sequence], b);
-            int node = step.InputF16(mask, DFlashRingRows, b);
+            int swa = window ?? DFlashSettings.SlidingWindow;
+            bool blockCausal = causal ?? DFlashSettings.CausalBlock;
+            if (slots <= 0) slots = DFlashRingRows;
+            var mask = new ushort[(long)slots * b];
+            FillDFlashBlockMask(mask, held(), step.Starts[sequence], b, swa, blockCausal, slots);
+            int node = step.InputF16(mask, slots, b);
             step.RefillOnAdvance(node, () =>
             {
-                FillDFlashBlockMask(mask, held(), step.Starts[sequence], b);
+                FillDFlashBlockMask(mask, held(), step.Starts[sequence], b, swa, blockCausal, slots);
                 return true;
             });
             return node;
+        }
+
+        /// <summary>
+        /// The ring slots a block at <paramref name="p"/> attends: until the ring wraps, every position the ring holds and the
+        /// block's own rows sit in its first p + b slots, so the attention reads them, rounded up to whole
+        /// <see cref="DFlashRingWindowStep"/>s (the slots past them are closed in the mask anyway); once it wraps, the whole ring.
+        /// ggml-cuda converts an F32 K/V to F16 whole at every flash attention and attends every row it is given: Qwen3.5-4B's
+        /// drafter spent 2.2 ms of a 4.8 ms block (A40) on its 8224-row ring's conversion and attention at a 3K-token context.
+        /// The step's graph then changes once a window step (its kept step advances no further, LimitAdvance). On ggml_cuda,
+        /// where it was measured (tests window the other ggml backends through DFlashRingWindowStepForTests); the direct CUDA
+        /// executor's ring kernel takes only a whole, contiguous ring.
+        /// </summary>
+        private int DFlashRingAttentionSlots(int p, int b)
+        {
+            int ringRows = DFlashRingRows;
+            long end = (long)p + b;
+            if ((_backend != BackendType.GgmlCuda && DFlashRingWindowStepForTests <= 0) || end > ringRows) return ringRows;
+            return (int)Math.Min(ringRows, (end + DFlashRingWindowStep - 1) / DFlashRingWindowStep * DFlashRingWindowStep);
+        }
+
+        /// <summary>The granule of <see cref="DFlashRingAttentionSlots"/>: a draft's graph is traced again once this many positions.</summary>
+        private int DFlashRingWindowStep => DFlashRingWindowStepForTests > 0 ? DFlashRingWindowStepForTests : 1024;
+
+        /// <summary>Tests: a finer granule, so a small ring's windows change within a test's positions (on every backend).</summary>
+        internal int DFlashRingWindowStepForTests { get; set; }
+
+
+        /// <summary>Each draft layer's mask (<see cref="DFlashBlockMaskInput"/>): one per distinct window and block causality, in
+        /// layer order, so a drafter whose layers all attend alike has the one mask it always had and Qwen3.5-4B's (causal
+        /// sliding layers 0-4, a bidirectional global layer 5) has two.</summary>
+        private int[] DFlashBlockMaskInputs(GraphStep step, int b, int sequence = 0, Func<int[]> held = null, int slots = 0)
+        {
+            DFlashConfig cfg = DFlashSettings;
+            var byLayer = new int[cfg.NumLayers];
+            var made = new Dictionary<(int Window, bool Causal), int>();
+            for (int il = 0; il < cfg.NumLayers; il++)
+            {
+                var kind = (cfg.LayerWindow(il), cfg.IsCausalLayer(il));
+                if (!made.TryGetValue(kind, out int node))
+                    made[kind] = node = DFlashBlockMaskInput(step, b, sequence, held, kind.Item1, kind.Item2, slots);
+                byLayer[il] = node;
+            }
+            return byLayer;
         }
 
         /// <summary>
@@ -749,16 +808,17 @@ namespace TensorSharp.Models
         /// (<see cref="DFlashConfig.CausalBlock"/>, the DSpark module), the block's slots 0 .. s. Built from the ring's
         /// bookkeeping alone, so nothing is read back.
         /// </summary>
-        private void FillDFlashBlockMask(ushort[] mask, int[] held, int p, int b)
+        private void FillDFlashBlockMask(ushort[] mask, int[] held, int p, int b, int swa, bool causal, int slots = 0)
         {
             const ushort open = 0, closed = 0xFC00;   // F16 0 and -inf
-            int ringRows = DFlashRingRows, swa = DFlashSettings.SlidingWindow;
-            bool causal = DFlashSettings.CausalBlock, beforeAnchor = DFlashSettings.WindowBeforeAnchor;
+            int ringRows = DFlashRingRows;
+            if (slots <= 0) slots = ringRows;
+            bool beforeAnchor = DFlashSettings.WindowBeforeAnchor;
             for (int s = 0; s < b; s++)
             {
-                Span<ushort> row = mask.AsSpan(s * ringRows, ringRows);
+                Span<ushort> row = mask.AsSpan(s * slots, slots);
                 int query = p + s;
-                for (int slot = 0; slot < ringRows; slot++)
+                for (int slot = 0; slot < slots; slot++)
                 {
                     int q = held[slot];
                     // Every row sees the window's positions before the anchor ((p - 1 - swa, p - 1]), or its own window.
@@ -829,12 +889,23 @@ namespace TensorSharp.Models
             return result;
         }
 
+        /// <summary>The target head's raw logits of <paramref name="n"/> rows <paramref name="rows"/>: [vocab, n], the first
+        /// Config.VocabSize rows of a head padded past the vocabulary (Inkling 2's 201024 rows over 200058 tokens) made contiguous,
+        /// so no padding row is ever a candidate; a head of the vocabulary's rows is the product alone (the program as it was).
+        /// <paramref name="columns"/> &gt;= 0 names the product's columns (MatMul's third operand).</summary>
+        private int EmitDFlashHeadLogits(GraphStep step, int rows, int n, int columns)
+        {
+            int logits = columns >= 0 ? step.MatMul(DFlashTargetOutputWeightName, rows, columns) : step.MatMul(DFlashTargetOutputWeightName, rows);
+            long padded = DFlashTargetHeadRows();
+            return padded > Config.VocabSize ? step.Cont(step.View2(logits, Config.VocabSize, n, padded * sizeof(float), 0)) : logits;
+        }
+
         /// <summary>Plain DFlash: each row's top-1 of the target head's softmax and its probability (the head's raw logits:
         /// no logit scale, no softcap). Outputs: the ids as F32 [gamma], the confidences [gamma].</summary>
         private int[] EmitDFlashTop1(GraphStep step, int rows, int gamma, List<int> trace = null)
         {
             int vocab = Config.VocabSize;
-            int logits = step.MatMul(DFlashTargetOutputWeightName, rows);
+            int logits = EmitDFlashHeadLogits(step, rows, gamma, -1);
             trace?.Add(step.Output(logits, (long)vocab * gamma));
             int probs = step.Op(GraphOp.SoftMaxExt, stackalloc[] { logits }, default, stackalloc[] { 1f, 0f });
             int best = step.Op(GraphOp.Cont, step.Op(GraphOp.TopK, stackalloc[] { probs }, stackalloc long[] { 1 }));        // I32 [1, gamma]
@@ -854,7 +925,7 @@ namespace TensorSharp.Models
             int vocab = Config.VocabSize;
             string prefix = DFlashConfig.WeightPrefix;
             const long f = sizeof(float);
-            int logits = step.MatMul(DFlashTargetOutputWeightName, rows, drafts);                                          // [vocab, drafts]
+            int logits = EmitDFlashHeadLogits(step, rows, drafts, drafts);                                                 // [vocab, drafts]
             trace?.Add(step.Output(logits, (long)vocab * drafts));
             var anchor = new[] { _graphDraftAnchor };
             int prev = step.InputI32(anchor, 1);
@@ -910,7 +981,7 @@ namespace TensorSharp.Models
             string prefix = DFlashConfig.WeightPrefix;
             const long f = sizeof(float);
             if (lanes > 1) return EmitDFlashSelectorLanes(step, rows, gamma, lanes, anchors);
-            int logits = step.MatMul(DFlashTargetOutputWeightName, rows);                                                  // [vocab, gamma]
+            int logits = EmitDFlashHeadLogits(step, rows, gamma, -1);                                                      // [vocab, gamma]
             trace?.Add(step.Output(logits, (long)vocab * gamma));
             int cand = EmitDFlashSelectorCandidates(step, logits, vocab, gamma, k);                                         // I32 [k, gamma]
             int unary = EmitDFlashUnaryTransform(step,
@@ -990,7 +1061,7 @@ namespace TensorSharp.Models
             int vocab = Config.VocabSize, k = cfg.SelectorTopK, rank = cfg.SelectorRank, n = gamma * lanes;
             string prefix = DFlashConfig.WeightPrefix;
             const long f = sizeof(float);
-            int logits = step.MatMul(DFlashTargetOutputWeightName, rows);                                                  // [vocab, n]
+            int logits = EmitDFlashHeadLogits(step, rows, n, -1);                                                          // [vocab, n]
             int cand = EmitDFlashSelectorCandidates(step, logits, vocab, n, k);                                             // I32 [k, n]
             int unary = EmitDFlashUnaryTransform(step,
                 step.Reshape(step.Op(GraphOp.GetRows, step.Reshape(logits, 1, vocab, n), cand), k, n));

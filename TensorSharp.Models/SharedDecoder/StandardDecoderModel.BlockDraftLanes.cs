@@ -66,9 +66,13 @@ namespace TensorSharp.Models
         public int BatchDraftBlockWidth => HasDFlash ? (BatchedBlockDraftRefusal() == null ? DFlashSettings.MaxDraftTokens : 0)
             : BatchedBlockDraftDisabledForTests ? 0 : FamilyDrafter?.BatchDraftWidth ?? 0;
 
-        /// <summary>A causal drafter can omit rows beyond the longest verify window. Neither its attention,
-        /// convolution nor candidate selector reads those rows to produce the prefix.</summary>
-        public bool BatchDraftTakesNarrowBlocks => HasDFlash ? DraftBlockIsCausal : FamilyDrafter?.DraftsNarrowBatches == true;
+        /// <summary>A drafter whose block fits the verify window (<see cref="DraftBlockFitsWindow"/>) omits rows beyond the
+        /// longest one: a causal drafter's attention, convolution and candidate selector do not read them for the prefix, and a
+        /// drafter that attends both ways drafts from the window's rows, as a lone request's draft does.</summary>
+        public bool BatchDraftTakesNarrowBlocks => HasDFlash ? DraftBlockFitsWindow : FamilyDrafter?.DraftsNarrowBatches == true;
+
+        /// <summary>A DFlash block that attends both ways is as wide as the sequences' draft windows, alone or together.</summary>
+        public bool BatchDraftNarrowsToWindow => HasDFlash && DraftBlockFitsWindow && !DraftBlockIsCausal;
 
         /// <summary>The lanes of the block program being run: a kept step refills each lane's mask from its ring's map and
         /// the selector's anchors from here.</summary>
@@ -96,7 +100,7 @@ namespace TensorSharp.Models
             }
             if (m < 1 || BatchedBlockDraftRefusal() != null) return false;
             DFlashConfig cfg = DFlashSettings;
-            int gamma = DraftBlockIsCausal ? Math.Min(cfg.MaxDraftTokens, tokensOut[0].Length) : cfg.MaxDraftTokens;
+            int gamma = DraftBlockFitsWindow ? Math.Min(cfg.MaxDraftTokens, tokensOut[0].Length) : cfg.MaxDraftTokens;
             if (gamma < 1) throw new ArgumentException("A draft block must hold at least one proposal.", nameof(tokensOut));
             bool narrowed = gamma < cfg.MaxDraftTokens;
             for (int j = 0; j < m; j++)
@@ -235,19 +239,20 @@ namespace TensorSharp.Models
             }
             var carryRows = new int[m];
             var blockRows = new int[m];
-            var masks = new int[m];
+            var masks = new int[m][];
             for (int j = 0; j < m; j++)
             {
                 int lane = j;
                 carryRows[j] = carryOf[j] >= 0 ? DFlashRingRowsInput(step, 1, lane, offset: -1) : -1;
                 blockRows[j] = DFlashRingRowsInput(step, b, lane);
-                masks[j] = DFlashBlockMaskInput(step, b, lane, () => _dflashLanes[lane].SlotPositions);
+                masks[j] = DFlashBlockMaskInputs(step, b, lane, () => _dflashLanes[lane].SlotPositions);
             }
             // The convolution's taps reach back up to taps - 1 rows; the rows before each lane's block are zeros.
             int zeros = cfg.HasConv && cfg.ConvKernelSize > 1
                 ? step.ConstantInputF32(new float[(long)hidden * (cfg.ConvKernelSize - 1) * m], hidden, (long)(cfg.ConvKernelSize - 1) * m) : -1;
             float scale = 1f / MathF.Sqrt(hd);
 
+            // DFlashEmbedding's rows already carry the target's weighted entry norm (DFlashEntryNormWeight): not applied again.
             int x = step.HiddenInput(embedded, hidden, rows);
             // PASS A on the carried rows: g = rmsnorm(fc · feat, enc.output_norm), one row a carried lane.
             int g = mc == 0 ? -1 : step.RmsNorm(step.MatMul(prefix + "fc.weight", step.HiddenInput(carried, cfg.FeatureSize, mc)),
@@ -301,7 +306,7 @@ namespace TensorSharp.Models
                     attendSrcs[4 * j] = step.Permute(step.View3(q, hd, heads, b, hd * f, qRow, j * b * qRow), 0, 2, 1, 3);
                     attendSrcs[4 * j + 1] = laneRings[2 * j];
                     attendSrcs[4 * j + 2] = laneRings[2 * j + 1];
-                    attendSrcs[4 * j + 3] = masks[j];
+                    attendSrcs[4 * j + 3] = masks[j][il];
                 }
                 bool attendRegion = m > 1;
                 if (attendRegion) step.BeginFused(GraphFusion.RingAttentionLanes, attendSrcs, [m], [scale]);

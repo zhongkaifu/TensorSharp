@@ -172,6 +172,10 @@ Actively developed, and the source tree runs ahead of the published packages.
 
 Per-area detail (which architecture runs on which backend, which features each family supports, and the known limits) is in the [status matrix](docs/PROJECT_STATUS.md#status-matrix).
 
+## Sponsors
+
+[![TensorSharp × Mozhenzhen](sponsors/mozhenzhen-en-3x1-TensorSharp.png)](https://mozhenzhen.com/go/tensorsharp)
+
 ## Author
 
 Zhongkai Fu

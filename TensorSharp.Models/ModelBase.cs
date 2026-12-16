@@ -3718,7 +3718,13 @@ namespace TensorSharp.Models
                 // that needs it most.
                 var g = config?.Grammar;
                 if (g != null && !g.IsDead)
+                {
+                    // The first largest is the masked draw too when the grammar keeps it (TokenSampler.Draw).
+                    int pick = SampleGreedy(logits);
+                    if (!float.IsNaN(logits[pick]) && g.KeepsLogit(pick, logits.Length, g.IsComplete))
+                        return pick;
                     g.ApplyMask(logits, allowEos: g.IsComplete);
+                }
                 return SampleGreedy(logits);
             }
             var sampler = new TokenSampler(config);

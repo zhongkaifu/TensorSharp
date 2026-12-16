@@ -1,0 +1,25 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// Licensed under the BSD-3-Clause license in the repository root.
+using System;
+using System.Collections.Generic;
+
+namespace TensorSharp.Runtime.Scheduling
+{
+    /// <summary>
+    /// A unified step found no device memory for its compute even after the model freed what it holds for speed (its cached
+    /// graphs, kept arenas, idle slots' copies) and ran its requests in smaller pieces. <see cref="RowsRun"/> says how far
+    /// each request got: a piece that found no memory ran nothing, so a request either ran its rows, some leading rows of
+    /// its prompt chunk, or none. The executor completes what ran and takes the rest again at a later step (a decode row
+    /// keeps the token it drew), as requests that finish free their memory; only a step whose requests are every one running
+    /// and of which none ran fails them.
+    /// </summary>
+    public sealed class DeviceMemoryExhaustedException : InvalidOperationException
+    {
+        public DeviceMemoryExhaustedException(string message, Exception inner, IReadOnlyDictionary<string, int>? rowsRun = null)
+            : base(message, inner) => RowsRun = rowsRun;
+
+        /// <summary>Per request of the step, the rows of it that ran (a request it does not name ran none); null where the
+        /// model does not say.</summary>
+        public IReadOnlyDictionary<string, int>? RowsRun { get; }
+    }
+}

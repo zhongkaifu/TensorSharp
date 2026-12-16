@@ -364,11 +364,18 @@ internal static class Qwen4ExpSyntheticModelBuilder
     /// <param name="yarnFactor">&gt; 1: a YaRN-scaled rotary over <paramref name="yarnOriginalContext"/> positions.</param>
     /// <param name="targetLayers">The trunk layers the encoder reads (id = layer count: the stream leaving the stack).</param>
     /// <param name="ownEmbedding">The drafter ships its own token embedding (BF16 [hidden, vocab]), which it reads.</param>
+    /// <param name="perLayer">Magnitude's per-layer exports (Qwen3.5-4B's DFlash drafter): dflash.attention.causal as an
+    /// ARRAY&lt;BOOL&gt; (<see cref="DFlashLayout.Causal"/>), a sliding_window_pattern whose false entries are full-attention
+    /// layers, dflash.rope.dimension_sections, dflash.context_length, dflash.sample_from_anchor = false, an embedding scale;
+    /// null writes none of them (the fixtures' bytes as they were).</param>
+    /// <param name="edit">Changes the keys and tensors last (refusal fixtures).</param>
     public static string WriteDFlash(string path, int blockSize = 4, int hidden = Hidden, int layers = 1, int slidingWindow = 4096,
         bool dflash2 = false, GgmlType codebookType = GgmlType.F32, bool kQuantProjections = false, int convTaps = 2,
         bool dspark = false, float yarnFactor = 0f, int yarnOriginalContext = 0, int[] targetLayers = null, bool ownEmbedding = false,
-        bool causal = false)
+        bool causal = false, DFlashLayout perLayer = null, System.Action<List<Kv>, List<Tensor>> edit = null, int vocab = Vocab)
     {
+        // The target's head rows: the selector's codebooks and the Markov head span them, the mask token sits below its vocabulary.
+        int Vocab = vocab;
         const int heads = 4, kvHeads = 2, headDim = 64, ffn = 512;
         const int convGroup = 16, selectorRank = 32, selectorTopK = 8, markovRank = 32;
         int Hidden = hidden;
@@ -388,7 +395,7 @@ internal static class Qwen4ExpSyntheticModelBuilder
             new U32 { Key = "dflash.block_size", V = (uint)blockSize },
             new I32Arr { Key = "dflash.target_layers", V = taps },
             new U32 { Key = "dflash.attention.sliding_window", V = (uint)slidingWindow },
-            new U32 { Key = "tokenizer.ggml.mask_token_id", V = Vocab - 3 },
+            new U32 { Key = "tokenizer.ggml.mask_token_id", V = (uint)Vocab - 3 },
         };
         // A full-attention drafter carries no window key (the default layout's keys keep their order: fixtures pin its bytes).
         if (slidingWindow <= 0)
@@ -401,6 +408,15 @@ internal static class Qwen4ExpSyntheticModelBuilder
         }
         if (dspark || causal)
             kv.Add(new Bool { Key = "dflash.attention.causal", V = true });
+        if (perLayer != null)
+        {
+            if (perLayer.Causal != null) kv.Add(new BoolArr { Key = "dflash.attention.causal", V = perLayer.Causal });
+            if (perLayer.Sliding != null) kv.Add(new BoolArr { Key = "dflash.attention.sliding_window_pattern", V = perLayer.Sliding });
+            if (perLayer.RopeSections != null) kv.Add(new I32Arr { Key = "dflash.rope.dimension_sections", V = perLayer.RopeSections });
+            if (perLayer.ContextLength > 0) kv.Add(new U32 { Key = "dflash.context_length", V = (uint)perLayer.ContextLength });
+            if (perLayer.EmbeddingScale > 0f) kv.Add(new F32 { Key = "dflash.embedding_scale", V = perLayer.EmbeddingScale });
+            if (perLayer.MaskSlots) kv.Add(new Bool { Key = "dflash.sample_from_anchor", V = false });
+        }
         if (dspark)
             kv.Add(new Bool { Key = "dflash.sample_from_anchor", V = false });
         if (dflash2)
@@ -475,7 +491,37 @@ internal static class Qwen4ExpSyntheticModelBuilder
                 t.Add(codebook);
             }
         }
+        edit?.Invoke(kv, t);
         SyntheticGguf.Write(path, kv, t);
         return path;
+    }
+
+    /// <summary>The per-layer header keys of Magnitude's DFlash exports (<see cref="WriteDFlash"/>).</summary>
+    public sealed class DFlashLayout
+    {
+        /// <summary>dflash.attention.causal, one entry per draft layer.</summary>
+        public bool[] Causal { get; init; }
+        /// <summary>dflash.attention.sliding_window_pattern; false = a full-attention layer.</summary>
+        public bool[] Sliding { get; init; }
+        /// <summary>dflash.rope.dimension_sections ([head_dim / 2, 0, 0, 0] for Qwen3.5's drafters).</summary>
+        public int[] RopeSections { get; init; }
+        /// <summary>dflash.context_length (0: none).</summary>
+        public int ContextLength { get; init; }
+        /// <summary>dflash.embedding_scale (0: none).</summary>
+        public float EmbeddingScale { get; init; }
+        /// <summary>dflash.sample_from_anchor = false.</summary>
+        public bool MaskSlots { get; init; }
+
+        /// <summary>Qwen3.5-4B's DFlash drafter's shape over <paramref name="layers"/> layers: causal sliding layers and a
+        /// bidirectional global last layer, one text rotary axis over the 64-wide heads, a 40960-token training context.</summary>
+        public static DFlashLayout Qwen35(int layers)
+        {
+            var causal = new bool[layers];
+            for (int l = 0; l < layers - 1; l++) causal[l] = true;
+            return new DFlashLayout
+            {
+                Causal = causal, Sliding = (bool[])causal.Clone(), RopeSections = new[] { 32, 0, 0, 0 }, ContextLength = 40960, MaskSlots = true,
+            };
+        }
     }
 }

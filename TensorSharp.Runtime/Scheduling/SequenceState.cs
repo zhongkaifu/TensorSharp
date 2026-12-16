@@ -283,6 +283,11 @@ namespace TensorSharp.Runtime.Scheduling
         /// sequence's "current" position. Used by the next step's sampler.</summary>
         public float[]? LastLogits { get; internal set; }
 
+        /// <summary>The last output token was drawn and committed for a decode step that then found no device memory and ran
+        /// nothing (<see cref="DeviceMemoryExhaustedException"/>): the next decode step forwards it as it is, without drawing
+        /// another (its grammar already took it, and it was never streamed).</summary>
+        internal bool OutputTokenAwaitsForward { get; set; }
+
         /// <summary>Next output token sampled ON-DEVICE by the batched greedy
         /// fast path (argmax of the step's logits, which are never downloaded).
         /// Valid only while <see cref="PendingDevicePosition"/> equals
@@ -323,6 +328,11 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary><see cref="EarlyFirstToken"/> was already published to the consumer.</summary>
         internal bool EarlyFirstTokenPublished;
+
+        /// <summary>The request's reply ended when its ending token was drawn, before the step that forwards that token
+        /// (InferenceEngine.EndStreamAhead): the token is streamed and the handle's StreamCompletion set; the step's results
+        /// finish the request as before (the retained state then holds the token), streaming nothing more.</summary>
+        internal bool StreamEndedAhead;
 
         /// <summary>Reason the sequence finished, set when <see cref="Status"/>
         /// becomes one of the Finished* values.</summary>
@@ -480,6 +490,7 @@ namespace TensorSharp.Runtime.Scheduling
             NumComputedTokens = 0;
             LastLogits = null;
             PendingDeviceToken = null;
+            OutputTokenAwaitsForward = false;
             // A preempted sequence re-prefills on re-admission; any prior live-cache
             // continuation claim is stale (its blocks were freed and the model's live
             // cache has since moved on), so drop it and let admission re-decide.

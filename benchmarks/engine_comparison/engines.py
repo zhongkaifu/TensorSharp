@@ -8,7 +8,12 @@ response so they are independent of any engine-specific internal timer:
 
   * ttft_ms      - time to first streamed token (prefill latency proxy)
   * prefill_tps  - prompt_tokens / ttft
-  * decode_tps   - (completion_tokens - 1) / (t_last_token - t_first_token)
+  * decode_tps   - the engine's own decode rate when its stream reports one
+                   (`timings.predicted_per_second`), else stream_decode_tps
+  * stream_decode_tps - (completion_tokens - 1) / (t_last_token - t_first_token),
+                   the client's window over the streamed tokens
+  * server_decode_tps - `timings.predicted_per_second` from the final stream
+                   chunk, 0 when the engine sends no `timings`
   * prompt_tokens / completion_tokens come from the final `usage` block
 
 DiffusionGemma denoises a whole block at once (no per-token stream), so it is
@@ -51,6 +56,11 @@ class BenchResult:
     ttft_ms: float = 0.0
     prefill_tps: float = 0.0
     decode_tps: float = 0.0
+    # Both decode yardsticks behind decode_tps, for every engine: the client's stream
+    # window and the engine's own timer (0 when it reports none). decode_tps prefers
+    # the second, so two engines are compared on one yardstick only when both report it.
+    stream_decode_tps: float = 0.0
+    server_decode_tps: float = 0.0
     total_wall_ms: float = 0.0
     finish_reason: str = ""
     tool_call_ok: Optional[bool] = None     # function_call scenario correctness
@@ -104,6 +114,10 @@ def thinking_body(engine: str, enabled: bool) -> dict:
         return {"think": bool(enabled)}
     if engine == "llamacpp":
         return {"chat_template_kwargs": {"enable_thinking": bool(enabled)}}
+    if engine == "magnitude":
+        # Its own benchmark's request shape: thinking through the chat template, and no retained prefix reused
+        # (cache_prompt false), which the TensorSharp side matches with --no-prefix-cache in the A/B config.
+        return {"chat_template_kwargs": {"enable_thinking": bool(enabled)}, "cache_prompt": False}
     return {}
 
 
@@ -132,15 +146,17 @@ def run_openai_chat(base_url: str, model_name: str, messages: list, *,
         body["response_format"] = response_format
     if stream:
         body["stream_options"] = {"include_usage": True}
-        # Ask the server to attach its own generation timer to the stream
-        # (llama.cpp + TensorSharp both honor this). The client-side window
-        # `t_last - t_first` over a handful of tokens is NOT a reliable decode
-        # rate: some servers batch several tokens into one SSE frame and flush
-        # them in a burst, compressing the measured window and inflating the
-        # client rate (e.g. ~64 t/s reported for a true ~40 t/s at max_tokens=8).
-        # The server timer measures actual compute and is burst-immune, so we
-        # prefer it for decode_tps when present (see `_run_streaming`). Unknown
-        # to an engine that ignores it; harmless.
+        # Ask the server to attach its own generation timer to the stream's final
+        # chunk (`timings`: llama.cpp, Magnitude, and TensorSharp since 2026-12-14
+        # honor it). The client-side window `t_last - t_first` over a handful of
+        # tokens is NOT a reliable decode rate: some servers batch several tokens
+        # into one SSE frame and flush them in a burst, compressing the measured
+        # window and inflating the client rate (e.g. ~64 t/s reported for a true
+        # ~40 t/s at max_tokens=8). The server timer is burst-immune, so decode_tps
+        # prefers it when present; both are recorded (stream_decode_tps,
+        # server_decode_tps; see `_run_streaming`), so a comparison can be made on
+        # the same yardstick for every engine. Unknown to an engine that ignores
+        # it; harmless.
         body["timings_per_token"] = True
 
     if not stream:
@@ -170,6 +186,8 @@ def _run_blocking(url: str, body: dict, timeout_s: float) -> dict:
         "ttft_ms": 0.0,
         "prefill_tps": 0.0,
         "decode_tps": (completion / wall) if wall > 0 and completion else 0.0,
+        "stream_decode_tps": 0.0,
+        "server_decode_tps": 0.0,
         "total_wall_ms": wall * 1000.0,
         "finish_reason": choice.get("finish_reason", "") or "",
         "tool_calls": [_tc_name(t) for t in tool_calls],
@@ -289,7 +307,7 @@ def _run_streaming(url: str, body: dict, timeout_s: float,
     prompt = int(usage.get("prompt_tokens", 0) or 0)
     ttft_ms = ((t_first - t_start) * 1000.0) if t_first else 0.0
     decode_window = (t_last - t_first) if (t_first and t_last and t_last > t_first) else 0.0
-    decode_tps = ((completion - 1) / decode_window) if (decode_window > 0 and completion > 1) else 0.0
+    stream_decode_tps = ((completion - 1) / decode_window) if (decode_window > 0 and completion > 1) else 0.0
     prefill_tps = (prompt / (ttft_ms / 1000.0)) if (ttft_ms > 0 and prompt) else 0.0
 
     # Prefer the engine's own decode timer (burst-immune) over the streamed-chunk
@@ -298,9 +316,11 @@ def _run_streaming(url: str, body: dict, timeout_s: float,
     # wire. This removes the client-side measurement artifact that otherwise makes
     # a burst-flushing server look ~1.5-2x faster than its true compute at small
     # max_tokens. Falls back to the streamed estimate when no timer is reported.
+    # Both are kept: an engine without `timings` is otherwise timed on another
+    # yardstick than one with them.
     pps = srv_timings.get("predicted_per_second") if srv_timings else None
-    if pps and pps > 0:
-        decode_tps = float(pps)
+    server_decode_tps = float(pps) if pps and pps > 0 else 0.0
+    decode_tps = server_decode_tps if server_decode_tps > 0 else stream_decode_tps
     tool_calls = [tool_fragments[i] for i in sorted(tool_fragments)]
     assistant_message = {"role": "assistant", "content": "".join(text_parts) or None}
     if reasoning_parts:
@@ -313,6 +333,8 @@ def _run_streaming(url: str, body: dict, timeout_s: float,
         "ttft_ms": ttft_ms,
         "prefill_tps": prefill_tps,
         "decode_tps": decode_tps,
+        "stream_decode_tps": stream_decode_tps,
+        "server_decode_tps": server_decode_tps,
         "total_wall_ms": (t_end - t_start) * 1000.0,
         "finish_reason": finish_reason,
         "tool_calls": [_tc_name(tc) for tc in tool_calls],
@@ -320,7 +342,7 @@ def _run_streaming(url: str, body: dict, timeout_s: float,
         "assistant_message": assistant_message,
         "usage_present": "prompt_tokens" in usage and "completion_tokens" in usage,
         "raw_usage": usage,
-        "decode_timing_source": "server" if pps and pps > 0 else "stream_window",
+        "decode_timing_source": "server" if server_decode_tps > 0 else "stream_window",
         "server_timings": srv_timings,
         "reasoning_text": "".join(reasoning_parts),
         "output_text": "".join(text_parts) or "".join(reasoning_parts),
@@ -408,6 +430,8 @@ def _aggregate_parallel(ok: list) -> dict:
         "ttft_ms": _mean("ttft_ms"),
         "prefill_tps": _mean("prefill_tps"),
         "decode_tps": _mean("decode_tps"),
+        "stream_decode_tps": _mean("stream_decode_tps"),
+        "server_decode_tps": _mean("server_decode_tps"),
         "aggregate_decode_tps": aggregate_decode_tps,
         "total_wall_ms": total_wall_ms,
         "finish_reason": rep.get("finish_reason", "") or "",
@@ -747,12 +771,16 @@ class TensorSharpServer(ServerHandle):
         # and it adds five coordination tools and a coordination prompt to every
         # request on a tool-capable model. llama.cpp and vLLM never see those, so
         # prompt tokens, TTFT and output similarity would not be like-for-like.
+        # --no-skills: the server's agent skills are on by default too and add their
+        # catalog to every request's system prompt (~2,150 tokens on DeepSeek V4.1:
+        # a 1,948-token text_short prompt reached the model as ~4,100), which the
+        # other engines never see.
         cmd = ["dotnet", str(config.TENSORSHARP_SERVER_DLL),
                "--model", str(self.model.gguf),
                "--backend", spec.ts_backend,
                "--host", "127.0.0.1",
                "--port", str(self.port),
-               "--no-multi-agent"]
+               "--no-multi-agent", "--no-skills"]
         cmd += [str(a) for a in spec.ts_extra_args]
         cmd += ["--max-tokens", str(self.max_tokens)]
         if self.model.mmproj is not None and self.model.mmproj.exists():
@@ -845,6 +873,74 @@ class LlamaCppServer(ServerHandle):
 
 
 # ---------------------------------------------------------------------------
+# Magnitude engine (magnitude-engine, built from https://github.com/magnitudedev/magnitude)
+# ---------------------------------------------------------------------------
+class MagnitudeServer(ServerHandle):
+    """Magnitude's headless engine CLI over the same GGUF: every shard as its own `--model`, the drafter as
+    `--draft` with its kind as `--method` when the run drafts (`plain` otherwise), a fixed context, and its
+    readiness from `/health` (`ready: true` once the load, and its first-load kernel tuning, are done).
+    The backend picks no Magnitude device: `magnitude.device` does (it has no ggml backends)."""
+
+    def __init__(self, model: config.ModelSpec, backend: str, log_path: Path, mtp: bool = False):
+        super().__init__(f"http://127.0.0.1:{config.MAGNITUDE_PORT}", config.MAGNITUDE_PORT, log_path)
+        self.model = model
+        self.backend = backend
+        self.mtp = mtp
+
+    def command(self) -> list:
+        exe = config.MAGNITUDE_ENGINE
+        if exe is None:
+            raise RuntimeError("Magnitude is not configured: set paths.magnitude_engine (or BENCH_MAGNITUDE_ENGINE) "
+                               "to a magnitude-engine binary built from source.")
+        cmd = [str(exe)]
+        for shard in config.expand_shards(self.model.gguf):
+            cmd += ["--model", str(shard)]
+        if self.model.mmproj is not None and self.model.mmproj.exists():
+            cmd += ["--projector", str(self.model.mmproj)]
+        else:
+            cmd += ["--no-projector"]
+        cmd += ["--host", "127.0.0.1", "--port", str(self.port),
+                "--served-model", self.model.short_id,
+                "--context-tokens", str(config.MAGNITUDE_CONTEXT_TOKENS),
+                "--device", config.MAGNITUDE_DEVICE]
+        if config.MAGNITUDE_CACHE_DIR is not None:
+            cmd += ["--cache-dir", str(config.MAGNITUDE_CACHE_DIR)]
+        if config.MAGNITUDE_TUNING_SECONDS is not None:
+            cmd += ["--tuning-budget", str(config.MAGNITUDE_TUNING_SECONDS)]
+        if self.mtp:
+            cmd += ["--method", self.model.draft_method or "auto"]
+            if self.model.mtp_draft is not None:
+                cmd += ["--draft", str(self.model.mtp_draft)]
+        else:
+            cmd += ["--method", "plain"]
+        return cmd
+
+    def start(self):
+        if _port_open("127.0.0.1", self.port):
+            pid = _pid_listening(self.port)
+            raise RuntimeError(f"port {self.port} is already in use by PID {pid}; stop it or set BENCH_MAGNITUDE_PORT.")
+        exe = config.MAGNITUDE_ENGINE
+        self._spawn(self.command(), cwd=exe.parent if exe is not None else None, env=os.environ.copy())
+
+    def wait_ready(self, timeout_s: float) -> bool:
+        url = self.base_url.rstrip("/") + "/health"
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self.proc is not None and self.proc.poll() is not None:
+                self.ready_hint = f"process exited early with code {self.proc.returncode}. "
+                return False
+            try:
+                r = requests.get(url, timeout=3)
+                if r.status_code == 200 and r.json().get("ready") is True:
+                    self._served_name = r.json().get("model") or self.model.short_id
+                    return True
+            except (requests.RequestException, ValueError):
+                pass
+            time.sleep(1.0)
+        return False
+
+
+# ---------------------------------------------------------------------------
 # vLLM connector (never launched here; connect-only)
 # ---------------------------------------------------------------------------
 class VllmConnector(ServerHandle):
@@ -886,6 +982,8 @@ def make_server(engine: str, model: config.ModelSpec, backend: str,
         return LlamaCppServer(model, backend, log_path, tp=tp, cpu_moe=cpu_moe)
     if engine == "vllm":
         return VllmConnector(model, backend, log_path)
+    if engine == "magnitude":
+        return MagnitudeServer(model, backend, log_path, mtp=mtp)
     raise ValueError(f"unknown engine {engine}")
 
 

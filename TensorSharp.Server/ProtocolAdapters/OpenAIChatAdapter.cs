@@ -181,6 +181,9 @@ public sealed partial class OpenAIChatAdapter
         }
 
         bool stream = body.TryGetProperty("stream", out var streamProp) && streamProp.ValueKind == JsonValueKind.True;
+        // llama.cpp's and Magnitude's switch for the generation's timings on the stream: TensorSharp sends them once, on
+        // the final chunk. Absent or false leaves every chunk as it was.
+        bool timingsPerToken = body.TryGetProperty("timings_per_token", out var timingsProp) && timingsProp.ValueKind == JsonValueKind.True;
         // Absent / null / non-positive falls back to the server's
         // --max-tokens (previously a hard-coded 200 that ignored the
         // operator's configuration entirely).
@@ -488,7 +491,7 @@ public sealed partial class OpenAIChatAdapter
         {
             await StreamCompletionAsync(ctx, requestId, modelName!, inferenceMessages, maxTokens,
                 samplingConfig, effectiveTools, openaiThink, responseFormat, skillPlan, openaiLogger, toolGrammar, knowledge, lora,
-                spoken).ConfigureAwait(false);
+                spoken, timingsPerToken).ConfigureAwait(false);
         }
         else
         {
@@ -723,7 +726,8 @@ public sealed partial class OpenAIChatAdapter
         TensorSharp.Runtime.Grammar.IToolCallGrammar? toolGrammar,
         KnowledgeProtocolRequest knowledge,
         TextLoraAdapter? lora,
-        SpokenCompletion? spoken = null)
+        SpokenCompletion? spoken = null,
+        bool timingsPerToken = false)
     {
         // Only the strict json_schema path must buffer the whole response so it
         // can be schema-normalized before anything is sent to the client. Plain
@@ -902,7 +906,8 @@ public sealed partial class OpenAIChatAdapter
             if (bufferForStructured)
             {
                 if (!await FlushStructuredCompletionAsync(ctx, requestId, responseFormat,
-                        buffer!.ToString(), useStreamParser && !preParsed, openaiThink, openaiTools, update, knowledge).ConfigureAwait(false))
+                        buffer!.ToString(), useStreamParser && !preParsed, openaiThink, openaiTools, update, knowledge,
+                        timingsPerToken).ConfigureAwait(false))
                     return;
                 continue;
             }
@@ -949,9 +954,10 @@ public sealed partial class OpenAIChatAdapter
                     ctx.RequestAborted).ConfigureAwait(false);
             }
             await SseWriter.WriteEventAsync(ctx.Response,
-                knowledge.WithSources(OpenAIResponseFactory.EndChunk(requestId, _svc.LoadedModelName,
+                OpenAIResponseFactory.WithTimings(knowledge.WithSources(OpenAIResponseFactory.EndChunk(requestId, _svc.LoadedModelName,
                     FinishReasonMapper.ToOpenAIChat(update.FinishReason, sawToolCall),
                     update.PromptTokens, update.EvalTokens, update.KvCacheReusedTokens)),
+                    timingsPerToken ? update.Timings : null),
                 ctx.RequestAborted).ConfigureAwait(false);
 
             await SseWriter.WriteDoneSentinelAsync(ctx.Response, ctx.RequestAborted).ConfigureAwait(false);
@@ -977,7 +983,8 @@ public sealed partial class OpenAIChatAdapter
         bool openaiThink,
         List<ToolFunction>? openaiTools,
         ChatStreamUpdate update,
-        KnowledgeProtocolRequest knowledge)
+        KnowledgeProtocolRequest knowledge,
+        bool timingsPerToken)
     {
         if (useStreamParser)
         {
@@ -1016,9 +1023,10 @@ public sealed partial class OpenAIChatAdapter
         // normalization, so "length" is what tells the client to retry with more
         // room rather than trust a document that stops early.
         await SseWriter.WriteEventAsync(ctx.Response,
-            knowledge.WithSources(OpenAIResponseFactory.EndChunk(requestId, _svc.LoadedModelName,
+            OpenAIResponseFactory.WithTimings(knowledge.WithSources(OpenAIResponseFactory.EndChunk(requestId, _svc.LoadedModelName,
                 FinishReasonMapper.ToOpenAIChat(update.FinishReason, hasToolCalls: false),
                 update.PromptTokens, update.EvalTokens, update.KvCacheReusedTokens)),
+                timingsPerToken ? update.Timings : null),
             ctx.RequestAborted).ConfigureAwait(false);
 
         await SseWriter.WriteDoneSentinelAsync(ctx.Response, ctx.RequestAborted).ConfigureAwait(false);

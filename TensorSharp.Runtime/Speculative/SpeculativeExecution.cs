@@ -743,6 +743,7 @@ namespace TensorSharp.Runtime.Speculative
         {
             ArgumentNullException.ThrowIfNull(draftsOut);
             draftsOut.Clear();
+            (_speculator as BlockDraftSpeculator)?.ForgetLastBlock();
             kMax = Math.Min(kMax, MaxDraftTokens);
             kMax = Math.Min(kMax, _model.MaxContextLength - position - 2);
             if (kMax <= 0 || !EnsureCarry(position))
@@ -824,6 +825,7 @@ namespace TensorSharp.Runtime.Speculative
         public bool TryPrepareBatchDraft(int position, int kMax, [NotNullWhen(true)] out float[]? carry, out int maxTokens)
         {
             carry = null;
+            (_speculator as BlockDraftSpeculator)?.ForgetLastBlock();
             maxTokens = Math.Min(Math.Min(kMax, MaxDraftTokens), _model.MaxContextLength - position - 2);
             if (!SupportsBatchDraft || maxTokens <= 0 || !EnsureCarry(position))
                 return false;
@@ -855,6 +857,22 @@ namespace TensorSharp.Runtime.Speculative
             if (_speculator is not BlockDraftSpeculator block)
                 return 0;
             return block.SelectDrafts(blockTokens, blockConf, Math.Min(blockTokens.Length, blockConf.Length), maxTokens, draftsOut);
+        }
+
+        /// <summary>
+        /// Pads this step's drafts (the gated prefix of the block its drafter proposed this step) with the block's next
+        /// proposals, up to <paramref name="maxTokens"/>: the rows a verify window rounded up to its row class
+        /// (<see cref="IBatchedSpeculativeTarget.SelectBatchedVerifyWindow"/>) runs anyway take proposals that can still be
+        /// accepted instead of copies of the last token that never are, and a step whose gate kept none of a block it paid for
+        /// can verify its first proposal (<see cref="IBatchedSpeculativeTarget.BatchedSpecVerifiesSunkProposal"/>). Only a block
+        /// drafter has them; returns how many were appended.
+        /// </summary>
+        public int AppendLookahead(List<int> drafts, int maxTokens)
+        {
+            ArgumentNullException.ThrowIfNull(drafts);
+            if (_speculator is not BlockDraftSpeculator block)
+                return 0;
+            return block.AppendLookahead(drafts, Math.Min(maxTokens, MaxDraftTokens));
         }
 
         /// <summary>True when this execution's drafts can come from a per-token head's chain run for several

@@ -434,6 +434,59 @@ namespace TensorSharp.Models
             }
         }
 
+        /// <summary>
+        /// Whether the step's work is sized to its devices' room (StandardDecoderModel.Slots.cs: prompt steps to the room they
+        /// have, PromptRowsWithinRoom; the prompt arena given back to decode steps short of it; a pooled slot's verify buffers
+        /// released; a new slot admitted beside the narrowest prompt step): the slots are admitted by device memory and every
+        /// device of the step reports its room (<see cref="StepDevicesReportRoom"/>), one device being the mesh of one. Its
+        /// replayable graphs are not bounded by it: each keeps a few MB of arena (Qwen3.8 Flash Next's 20 decode, verify and draft
+        /// graphs held 42 MB), and evicting them past eight whenever the device sat under a slot's room rebuilt one every step (an
+        /// MTP request decoded at 17 tok/s against 87).
+        /// </summary>
+        private bool BoundsReplayGraphsByDeviceRoom => LayerSplitGroup == null && AdmitsSlotsByDeviceMemory && StepDevicesReportRoom;
+
+        /// <summary>Every device of a step reports its room (<see cref="DeviceReportsRoom"/>): the one device, or each (stage, rank)
+        /// of the mesh. Executor properties only: no device is read.</summary>
+        private bool StepDevicesReportRoom
+        {
+            get
+            {
+                for (int stage = 0; stage < _mesh.Stages; stage++)
+                    for (int rank = 0; rank < _mesh.TensorParallel; rank++)
+                        if (!DeviceReportsRoom(_backend, _mesh.IsSingleDevice, stage, rank)) return false;
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Whether device (<paramref name="stage"/>, <paramref name="rank"/>) of a step on <paramref name="backend"/> reports the
+        /// room its work is sized to (<see cref="StepDeviceRoom"/>): one ggml_cuda device, where the sizing was measured, and one
+        /// ggml_vulkan device, whose reading is its VRAM heap's memory budget (TSGgml_DeviceMemoryInfo, ggml_ops_vulkan_memory.cpp:
+        /// other processes counted, 0.009 ms a query), and one ggml_metal device, whose room is the unified memory's
+        /// (<see cref="DeviceRoomReading"/>). A mesh's devices answer here as their executors report a reading of their own
+        /// (<see cref="MeshDeviceMemory"/>, each device's).
+        /// </summary>
+        internal static bool DeviceReportsRoom(BackendType backend, bool singleDevice, int stage, int rank)
+            => singleDevice ? backend is BackendType.GgmlCuda or BackendType.GgmlVulkan or BackendType.GgmlMetal
+                // A mesh's devices: each ggml_cuda or ggml_vulkan rank read by its GGML rank (TSGgml_DeviceMemoryInfoOfRank, its
+                // arenas by TSGgml_SharedArenaBytesOfRank: StepRoomWithArenas), each direct-CUDA device by its allocator.
+                : backend is BackendType.GgmlCuda or BackendType.GgmlVulkan or BackendType.Cuda;
+
+        /// <summary>The room the step's work is sized to: the one device's (<see cref="DeviceMemoryProbe"/>), or the tightest of the
+        /// mesh's devices (<see cref="MeshDeviceMemory"/>: the least free); null where a device cannot say.</summary>
+        private (long Free, long Total)? StepDeviceRoom()
+        {
+            if (_mesh.IsSingleDevice) return DeviceRoomReading();
+            (long Free, long Total)? tightest = null;
+            for (int stage = 0; stage < _mesh.Stages; stage++)
+                for (int rank = 0; rank < _mesh.TensorParallel; rank++)
+                {
+                    if (MeshDeviceMemory(stage, rank) is not { } m) return null;
+                    if (tightest is not { } t || m.Free < t.Free) tightest = m;
+                }
+            return tightest;
+        }
+
         /// <summary>Whether the graph cache keeps a block drafter's graphs: a drafter is attached, or on a node of a multi-node
         /// pipeline the nodes agreed on one the driver drafts with (the node's stages step through the same verify windows, and
         /// a slot's admission releases them alike).</summary>
@@ -1609,6 +1662,7 @@ namespace TensorSharp.Models
         /// </summary>
         private void ReportRequestGraphs(string requestId)
         {
+            LogGgmlDeviceHoldings($"{requestId} ended");
             int builds = GraphBuilds - _reportedGraphBuilds, clears = GraphCacheClears - _reportedGraphClears;
             _reportedGraphBuilds = GraphBuilds;
             _reportedGraphClears = GraphCacheClears;
@@ -2956,7 +3010,7 @@ namespace TensorSharp.Models
             for (int t = 0; t < targets.Length; t++)
             {
                 if (taps[t] >= 0 || (layer < Config.NumLayers ? targets[t] != layer : targets[t] < Config.NumLayers)) continue;
-                if (row < 0) row = mixerInput ? h : EmitCaptureRow(step, h);
+                if (row < 0) row = mixerInput ? h : EmitCaptureRow(step, h, layer);
                 taps[t] = row;
                 tapped = true;
             }

@@ -61,7 +61,7 @@ namespace TensorSharp.Cuda
         private readonly Dictionary<HostedTables, int> _promptCounted = new(ReferenceEqualityComparer.Instance);
 
         private bool TryPrefetchedExperts(Tensor x, Value selected, Value weightValue, IGraphHostedExperts gate, IGraphExpertWeights up,
-            IGraphExpertWeights down, int layer, int rows, int k, CudaOaiExperts oai, out Tensor result)
+            IGraphExpertWeights down, int layer, int rows, int k, CudaOaiExperts oai, float clamp, out Tensor result)
         {
             result = null;
             var cuda = (CudaAllocator)Allocator;
@@ -94,7 +94,7 @@ namespace TensorSharp.Cuda
             using Tensor x2 = x.View(rows, hidden);
             var output = new Tensor(Allocator, DType.Float32, rows, hidden);
             Ops.Fill(output, 0f);
-            if (!TryGroupedMoe(x2, output, sel, w, t.Sets, tables, rows, k, hidden, ff, experts, oai: oai))
+            if (!TryGroupedMoe(x2, output, sel, w, t.Sets, tables, rows, k, hidden, ff, experts, oai: oai, clamp: clamp))
             {
                 output.Dispose();
                 return false;
@@ -184,18 +184,19 @@ namespace TensorSharp.Cuda
             cuda.Context.MakeCurrent();
             CudaDriverApi.cuStreamWaitEvent(_copyStream, _halfFree[h], 0).ThrowOnError();
             IntPtr half = _prefetchArena + (nint)(h * _halfBytes);
+            var copies = new List<(IntPtr Destination, IntPtr Source, long Bytes, bool Pinned)>(3 * t.HostList.Length);
             for (int j = 0; j < t.HostList.Length; j++)
             {
                 int e = t.HostList[j];
                 long offset = j * t.PerExpert;
                 for (int m = 0; m < 3; m++)
                 {
-                    int rc = CudaHostPins.CopyToDevice(half + (nint)offset, HostBytes(t, m, e), t.MemberBytes[m], _copyStream);
-                    if (rc != 0)
-                        throw new InvalidOperationException($"layer {t.Layer}: staging host expert {e} matrix {m} ahead failed (CUDA error {rc})");
+                    IntPtr packed = t.Copies?.Bytes(m, e) ?? IntPtr.Zero;
+                    copies.Add((half + (nint)offset, HostBytes(t, m, e), t.MemberBytes[m], packed != IntPtr.Zero));
                     offset += t.MemberBytes[m];
                 }
             }
+            CopyExperts(copies, t.Host, _copyStream, t.Layer);
             CudaDriverApi.cuEventRecord(_halfReady[h], _copyStream).ThrowOnError();
             _halfLayer[h] = t.Layer;
             _halfRun[h] = _runOrdinal;
@@ -384,6 +385,8 @@ namespace TensorSharp.Cuda
             _promptCounted.Clear();
             _tradedPins?.Dispose();
             _tradedPins = null;
+            _conveyor?.Dispose();
+            _conveyor = null;
         }
     }
 }

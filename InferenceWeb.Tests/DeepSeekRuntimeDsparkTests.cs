@@ -10,6 +10,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using TensorSharp;
+using TensorSharp.GGML;
 using TensorSharp.Models;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Speculative;
@@ -283,6 +284,7 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         { "v41-dflash", DeepSeekGoldens.DflashDrafter, false },
         { "v41-dflash", DeepSeekGoldens.DflashDrafter, true },
         { "v41", DeepSeekGoldens.DflashDrafterOwnNoise, true },
+        { "v41", DeepSeekGoldens.DflashDrafterFp8, true },
     };
 
     /// <summary>Prompts whose greedy continuations on the V4.1 fixtures hold no end-of-sequence id (1) for 24 tokens on
@@ -339,6 +341,58 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [CudaTheory]
     [MemberData(nameof(Drafters))]
     public void DsparkIsPlainGreedyOnCuda(string fixture, string layout, bool yoco) => Lossless(BackendType.Cuda, fixture, layout, yoco);
+
+    // ---------------------------------------------------------------- block-scaled FP8 drafter weights
+
+    /// <summary>
+    /// magnitudedev's DSpark export stores the drafter's projections as F8_E4M3 codes beside I8 grids of UE8M0 tile scales
+    /// (<see cref="DeepSeekGoldens.DflashDrafterFp8"/>); the loader widens each product exactly. The drafter then drafts what the
+    /// same products written as F16 draft, bit for bit: the same drafts, confidences and verify logits.
+    /// </summary>
+    private void Fp8DrafterIsItsProducts(BackendType backend)
+    {
+        (int[] Drafts, float[] Confidence, float[] Logits) Run(string layout)
+        {
+            using StandardDecoderModel model = Create("v41", layout, backend, _dir, true);
+            var spec = (ISpeculativeModel)model;
+            int vocab = model.Config.VocabSize, feat = spec.SpecFeatureSize;
+            var carry = new float[feat];
+            var logits = new float[vocab];
+            int[] context = Prompts[0][..^1];
+            spec.SpecForward(context, carry, logits, false);
+            var drafts = new int[spec.DraftBlockSize];
+            var conf = new float[drafts.Length];
+            spec.DraftBlock(Prompts[0][^1], carry, context.Length, drafts, conf);
+            return (drafts, conf, logits);
+        }
+        var fp8 = Run(DeepSeekGoldens.DflashDrafterFp8);
+        var f16 = Run(DeepSeekGoldens.DflashDrafterFp8AsF16);
+        output.WriteLine($"FP8 drafter on {backend}: drafts [{string.Join(",", fp8.Drafts)}], its F16 products' [{string.Join(",", f16.Drafts)}]");
+        Assert.Equal(f16.Drafts, fp8.Drafts);
+        Assert.Equal(f16.Confidence, fp8.Confidence);
+        Assert.Equal(f16.Logits, fp8.Logits);
+    }
+
+    [Fact]
+    public void Fp8DrafterIsItsProductsOnTheManagedBackend() => Fp8DrafterIsItsProducts(BackendType.Cpu);
+
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void Fp8DrafterIsItsProductsOnGgmlCpu() => Fp8DrafterIsItsProducts(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void Fp8DrafterIsItsProductsOnGgmlMetal() => Fp8DrafterIsItsProducts(BackendType.GgmlMetal);
+
+    [MlxFact]
+    public void Fp8DrafterIsItsProductsOnMlx() => Fp8DrafterIsItsProducts(BackendType.Mlx);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void Fp8DrafterIsItsProductsOnGgmlCuda() => Fp8DrafterIsItsProducts(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void Fp8DrafterIsItsProductsOnGgmlVulkan() => Fp8DrafterIsItsProducts(BackendType.GgmlVulkan);
+
+    [CudaFact]
+    public void Fp8DrafterIsItsProductsOnCuda() => Fp8DrafterIsItsProducts(BackendType.Cuda);
 
     // ---------------------------------------------------------------- several requests at once (the batched verify)
 
@@ -724,8 +778,9 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// Routed experts at host seams (--cpu-moe for the models this flow loads; the legacy measured V4.1 DSpark at --n-cpu-moe 2):
     /// DeepSeek's clamped SwiGLU computed on the host (<c>MoeHostExperts</c> activation 4) answers as the device's experts do,
     /// under a clamp that binds (0.5 on every layer: the fixtures' own 10 never does, so the clamp is shown to matter first),
-    /// and DSpark over host experts is plain greedy over them. Not on ggml_metal: V4.1's QuantRound nodes do not run between
-    /// host-expert pauses there yet (refused, named).
+    /// and DSpark over host experts is plain greedy over them. On ggml_metal and ggml_vulkan V4.1's own graph ops (QuantRound,
+    /// PoolMax1d) run inside the slices between the host-expert pauses (TensorSharp's Metal kernels queued between a slice's
+    /// stretches; the host's code on ggml_vulkan).
     /// </summary>
     [Theory]
     [InlineData("v41")]
@@ -735,16 +790,13 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [InlineData("v41")]
     public void ClampedHostExpertsMatchTheDeviceOnGgmlCpu(string fixture) => ClampedHostExperts(BackendType.GgmlCpu, fixture);
 
-    /// <summary>V4.1 over host experts on ggml_metal: refused at its first step, named (its QuantRound nodes and the pauses).</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
-    public void HostExpertsBesideQuantRoundAreRefusedOnGgmlMetal()
-    {
-        using IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
-        using StandardDecoderModel model = Create("v41", null, BackendType.GgmlMetal, _dir);
-        Exception e = Assert.ThrowsAny<Exception>(() => model.Forward(Prompts[0]));
-        output.WriteLine(e.Message);
-        Assert.Contains("host-expert pauses", e.ToString(), StringComparison.Ordinal);
-    }
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("v41")]
+    public void ClampedHostExpertsMatchTheDeviceOnGgmlMetal(string fixture) => ClampedHostExperts(BackendType.GgmlMetal, fixture);
+
+    [GgmlTheory(BackendType.GgmlVulkan)]
+    [InlineData("v41")]
+    public void ClampedHostExpertsMatchTheDeviceOnGgmlVulkan(string fixture) => ClampedHostExperts(BackendType.GgmlVulkan, fixture);
 
     [MlxTheory]
     [InlineData("v41")]
@@ -753,6 +805,69 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData("v41")]
     public void ClampedHostExpertsMatchTheDeviceOnGgmlCuda(string fixture) => ClampedHostExperts(BackendType.GgmlCuda, fixture);
+
+    /// <summary>The direct CUDA executor: the clamped experts take its own expert paths (the decode rows on the doorbell, their
+    /// routes on the MoE engine's clamped SwiGLU - the experts outside the tier read in place from their packed pinned copies,
+    /// or computed clamped by the host where they have none; the prompt streams its experts to the grouped kernels), none its
+    /// generic path, which had computed every route one expert at a time and failed on released host copies.</summary>
+    [CudaTheory]
+    [InlineData("v41")]
+    public void ClampedHostExpertsMatchTheDeviceOnCuda(string fixture) => ClampedHostExperts(BackendType.Cuda, fixture, model =>
+    {
+        var executor = (TensorSharp.Cuda.CudaGraphExecutor)model.GraphExecutorForTests;
+        output.WriteLine($"{fixture} on cuda: {executor.DoorbellCalls} doorbell calls, {executor.HostExpertFallbacks} generic-path calls, "
+            + $"{model.ExpertHostCountsForTests.HostRoutes} host routes");
+        Assert.True(executor.DoorbellCalls > 0, $"{fixture} on cuda: no doorbell call");
+        Assert.Equal(0, executor.HostExpertFallbacks);
+        // The executor's staging arenas leave the room a request's slot is admitted with (the headroom, the narrowest prompt
+        // step, the slot reserve), not only its own 1 GiB.
+        var allocator = (TensorSharp.Cuda.CudaAllocator)model.DirectAllocatorForTelemetry;
+        Assert.True(allocator.TryGetDeviceMemory(out _, out long total) && total > 0);
+        Assert.Equal(model.CudaStagingFloorBytes(total), executor.StagingFreeFloorBytes);
+        Assert.True(executor.StagingFreeFloorBytes > (1L << 30) + Math.Max(1L << 30, total / 32),
+            $"{fixture} on cuda: staging floor {executor.StagingFreeFloorBytes >> 20} MiB");
+    });
+
+    /// <summary>
+    /// The direct CUDA executor stages a prompt's host experts from where they lie when no packed copy holds them (their file
+    /// ranges, which a container may refuse to page-lock): a pageable source goes through the conveyor (read from the model's
+    /// files into page-locked halves, then DMA; CudaExpertConveyor), a locked one as it is. Either way the same bytes reach the
+    /// same kernels, so the rows equal those of each expert copied from its mapping one at a time.
+    /// </summary>
+    [CudaFact]
+    public void PromptExpertsThroughTheConveyorAnswerAsCopiedOnCuda()
+    {
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x5E1D7u);
+        int[] next = DeepSeekGoldens.Tokens(2, 0x2C7A1u);
+        DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = BindingClamp;
+        IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+        try
+        {
+            List<float[]> Rows(bool conveyor, out (long Conveyed, long Direct, long MappedFallback) counts)
+            {
+                using StandardDecoderModel model = Create("v41", null, BackendType.Cuda, _dir);
+                model.DropHostExpertCopiesForTests();
+                var executor = (TensorSharp.Cuda.CudaGraphExecutor)model.GraphExecutorForTests;
+                executor.ExpertConveyor = conveyor;
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int t in next) rows.Add((float[])model.Forward(new[] { t }).Clone());
+                counts = executor.ConveyorCountsForTests;
+                return rows;
+            }
+            List<float[]> copied = Rows(conveyor: false, out _), conveyed = Rows(conveyor: true, out var counts);
+            output.WriteLine($"v41 on cuda: the conveyor moved {counts.Conveyed} bytes through its halves ({counts.MappedFallback} of them copied "
+                + $"from the mapping where the model's files could not be read), {counts.Direct} bytes from locked ranges as they are");
+            Assert.True(counts.Conveyed + counts.Direct > 0, "v41 on cuda: the prompt staged no host expert");
+            for (int i = 0; i < copied.Count; i++)
+                Assert.True(copied[i].AsSpan().SequenceEqual(conveyed[i]), $"v41 on cuda: row {i} differs between the conveyor and the copies "
+                    + $"(relL2 {RelL2(conveyed[i], copied[i]):E3})");
+        }
+        finally
+        {
+            scope.Dispose();
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+        }
+    }
 
     [Theory]
     [InlineData("v41", DeepSeekGoldens.V41Drafter)]
@@ -767,14 +882,544 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [InlineData("v41", DeepSeekGoldens.V41Drafter)]
     public void DsparkOverHostExpertsIsPlainGreedyOnGgmlCuda(string fixture, string layout) => DsparkOverHostExperts(BackendType.GgmlCuda, fixture, layout);
 
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("v41", DeepSeekGoldens.V41Drafter)]
+    public void DsparkOverHostExpertsIsPlainGreedyOnGgmlMetal(string fixture, string layout) => DsparkOverHostExperts(BackendType.GgmlMetal, fixture, layout);
+
+    [GgmlTheory(BackendType.GgmlVulkan)]
+    [InlineData("v41", DeepSeekGoldens.V41Drafter)]
+    public void DsparkOverHostExpertsIsPlainGreedyOnGgmlVulkan(string fixture, string layout) => DsparkOverHostExperts(BackendType.GgmlVulkan, fixture, layout);
+
     [MlxTheory]
     [InlineData("v41", DeepSeekGoldens.V41Drafter)]
     public void DsparkOverHostExpertsIsPlainGreedyOnMlx(string fixture, string layout) => DsparkOverHostExperts(BackendType.Mlx, fixture, layout);
 
+    /// <summary>
+    /// Accelerator expert tiers over V4.1's clamped layers (every layer at a host seam with a tier, ggml_ops_moe_hot_tier.cpp),
+    /// under the binding clamp: with a window wide enough for every route the accelerator computes every decode route from the
+    /// tier's slots - ggml's MUL_MAT_ID with the clamps as ggml ops, and on ggml_metal Strata's tier kernels with the limit in
+    /// their arguments, on the event seams with V4.1's own graph ops queued between their chunks - and answers as the device
+    /// does; with fixed slots for half the experts and no window the host computes the rest. Before, a clamped layer took no
+    /// tier (the host computed every route).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void ClampedTiersAnswerAsTheDeviceOnGgmlMetal() => ClampedTiers(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ClampedTiersAnswerAsTheDeviceOnGgmlCuda() => ClampedTiers(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void ClampedTiersAnswerAsTheDeviceOnGgmlVulkan() => ClampedTiers(BackendType.GgmlVulkan);
+
+    private void ClampedTiers(BackendType backend)
+    {
+        // A prompt of decode-class width, so the prompt runs on the tier too: at 21 rows the device's own experts and the tier's
+        // take different ggml-metal kernels (2.6e-3 apart on an M5 Pro with or without the clamp: not the tier's arithmetic).
+        int[] prompt = DeepSeekGoldens.Tokens(6, 0x51A7u);
+        int[] next = DeepSeekGoldens.Tokens(6, 0x7A11E5u);
+        // tiers: (fixed, window) slots a layer, or null for no offload (the device's experts).
+        List<float[]> Rows((int Fixed, int Window)? tiers, float? clamp, string metalMoe)
+        {
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = clamp;
+            using var env = new NativeEnvScope();
+            env.Set("TS_METAL_MOE", metalMoe);
+            IDisposable scope = tiers != null ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+            try
+            {
+                using StandardDecoderModel model = Create("v41", null, backend, _dir);
+                if (tiers is { } t && t.Fixed + t.Window > 0)
+                    Assert.True(model.RegisterExpertTiersForTests(t.Fixed, t.Window) > 0, $"v41 on {backend}: no layer took a tier");
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+                return rows;
+            }
+            finally
+            {
+                scope?.Dispose();
+                DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+            }
+        }
+        int experts = Dsv41PrefillSplitFixture.Experts;
+        // A window needs slots the host writes in place (unified memory: ggml_metal); a discrete device's tier keeps its
+        // fixed slots only (ggml_ops_moe_hot_tier.cpp), and binds no accelerator part below the layer's routes a row (2).
+        bool unified = backend == BackendType.GgmlMetal;
+        (int Fixed, int Window) every = unified ? (experts / 4, experts) : (experts, 0);
+        List<float[]> device = Rows(null, BindingClamp, null), unclamped = Rows(null, null, null);
+        long[] before = GgmlBasicOps.MoeOffloadCounters();
+        List<float[]> wide = Rows(every, BindingClamp, "0");
+        long[] after = GgmlBasicOps.MoeOffloadCounters();
+        Assert.True(after[0] - before[0] >= next.Length, $"v41 on {backend}: the tier held {after[0] - before[0]} routes over {next.Length} decode steps");
+        List<float[]> fixedOnly = Rows((experts / 2, 0), BindingClamp, "0");
+        var failures = new List<string>();
+        void Check(string label, List<float[]> rows, List<float[]> reference, double bound, int from = 1)
+        {
+            double worst = 0, clampEffect = double.MaxValue;
+            var each = new List<string>();
+            for (int i = from; i < rows.Count; i++)
+            {
+                double rel = RelL2(rows[i], reference[i]);
+                each.Add(rel.ToString("E2"));
+                worst = Math.Max(worst, rel);
+                clampEffect = Math.Min(clampEffect, RelL2(unclamped[i], device[i]));
+            }
+            output.WriteLine($"v41 on {backend}, {label}: {worst:E3} from the reference (bound {bound:E1}; rows {string.Join(" ", each)}); "
+                + $"the clamp moves a row by {clampEffect:E3}");
+            if (!(clampEffect > 0.3)) failures.Add($"the clamp {BindingClamp} moves a row by only {clampEffect:E3}");
+            if (!(worst <= bound)) failures.Add($"{label}: {worst:E3} from the reference (bound {bound:E1})");
+        }
+        // Every route on the accelerator's products over the tier's slots, summed per route: the device's arithmetic but for the
+        // order of the experts' sums, which the fixture's gain and the binding clamp carry to 1.1e-4..3.4e-4 (M5 Pro). Fixed slots
+        // for half the experts meet the host's arithmetic, which may flip a near-tied route (5.5e-2 at one row on an M5 Pro;
+        // ClampedHostExperts' bound).
+        Check("tier, window covers every route (MUL_MAT_ID)", wide, device, 1e-3, from: 0);
+        Check("tier, fixed slots for half the experts", fixedOnly, device, 0.1);
+        // The host's own arithmetic at the same decode steps (every layer's routes on the host): the bound's measure.
+        Check("host experts, no tier", Rows((0, 0), BindingClamp, "0"), device, 0.1);
+        if (backend != BackendType.GgmlMetal)
+        {
+            Assert.True(failures.Count == 0, $"v41 on {backend}: " + string.Join("; ", failures));
+            return;
+        }
+        // Strata's tier kernels (tsm/kernels/moe.metal) with the limit, on the event seams: the same routes in another order.
+        long passes = GgmlBasicOps.TsmSeamPasses();
+        List<float[]> tsm = Rows((experts / 4, experts), BindingClamp, "1");
+        Assert.True(GgmlBasicOps.TsmSeamPasses() - passes >= next.Length, "v41 on ggml_metal: the decode steps did not run on the event seams");
+        Check("tier on tsm's kernels and the event seams vs MUL_MAT_ID", tsm, wide, 1e-4);
+        Check("tier on tsm's kernels, fixed slots for half the experts", Rows((experts / 2, 0), BindingClamp, "1"), device, 0.1);
+        Assert.True(failures.Count == 0, $"v41 on {backend}: " + string.Join("; ", failures));
+    }
+
     /// <summary>The binding clamp of the host-expert checks.</summary>
     private const float BindingClamp = 0.5f;
 
-    private void ClampedHostExperts(BackendType backend, string fixture)
+    /// <summary>
+    /// A prompt-width span (from the stream threshold, 128 rows) of tiered layers on a discrete device: the tier keeps its routes
+    /// and the cold ones are computed each expert once, on the host, streamed to the device, or split between them by measured
+    /// cost (ggml_ops_moe.cpp, prompt_cold_routes_impl; Magnitude's device/host miss split), under V4.1's binding clamp. Before,
+    /// such a span left the tier unused (the host computed every route of the layer). Each mode answers as the device's own
+    /// experts do: the device mode's prompt row with the device's products (summed per route, 1e-2), the host and split modes'
+    /// within the host arithmetic's near-tie bound (ClampedTiers'), as are the decode rows after the prompt in every mode.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PromptWidthTierSplitAnswersAsTheDeviceOnGgmlCuda() => PromptWidthTierSplit(BackendType.GgmlCuda);
+
+    /// <summary><see cref="PromptWidthTierSplitAnswersAsTheDeviceOnGgmlCuda"/> on ggml_vulkan: the conveyor's pinned host staging
+    /// is ggml-vulkan's host buffer type, its uploads the transfer queue's copies.</summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void PromptWidthTierSplitAnswersAsTheDeviceOnGgmlVulkan() => PromptWidthTierSplit(BackendType.GgmlVulkan);
+
+    private void PromptWidthTierSplit(BackendType backend)
+    {
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u);
+        int[] next = DeepSeekGoldens.Tokens(3, 0x4B7D1u);
+        int experts = Dsv41PrefillSplitFixture.Experts;
+        List<float[]> Rows(int? mode, float? clamp)
+        {
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = clamp;
+            IDisposable scope = mode != null ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+            try
+            {
+                using StandardDecoderModel model = Create("v41", null, backend, _dir);
+                if (mode is int m)
+                {
+                    Assert.True(model.RegisterExpertTiersForTests(experts / 2, 0) > 0, $"v41 on {backend}: no layer took a tier");
+                    Assert.True(model.SetExpertTierPromptModeForTests(m) > 0, $"v41 on {backend}: no tier took the prompt mode");
+                }
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+                return rows;
+            }
+            finally
+            {
+                scope?.Dispose();
+                DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+            }
+        }
+        List<float[]> device = Rows(null, BindingClamp), unclamped = Rows(null, null);
+        var failures = new List<string>();
+        // The prompt's row (its last row's logits) is where the modes differ: the device mode runs every route on the device's
+        // products (the device's arithmetic but for the order of a row's route sums), the host and split modes some on the host's.
+        // The decode rows after it take the tier's decode path in every mode (half the experts in slots, the rest on the host's
+        // decode kernel), so they carry the host arithmetic's near-tie bound (ClampedTiers').
+        foreach (var (mode, label, promptBound) in new[] { (3, "device", 1e-2), (2, "host", 0.1), (1, "split", 0.1) })
+        {
+            long[] before = GgmlBasicOps.MoePromptColdCounters();
+            List<float[]> rows = Rows(mode, BindingClamp);
+            long[] after = GgmlBasicOps.MoePromptColdCounters();
+            long spans = after[0] - before[0], hostRoutes = after[1] - before[1], deviceRoutes = after[2] - before[2];
+            double promptRow = RelL2(rows[0], device[0]), decodeRows = 0, clampEffect = double.MaxValue;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (i > 0) decodeRows = Math.Max(decodeRows, RelL2(rows[i], device[i]));
+                clampEffect = Math.Min(clampEffect, RelL2(unclamped[i], device[i]));
+            }
+            output.WriteLine($"v41 on {backend}, prompt cold routes {label}: {spans} spans, {hostRoutes} host routes, {deviceRoutes} device " +
+                $"routes; the prompt's row {promptRow:E3} from the device's experts (bound {promptBound:E1}), the decode rows {decodeRows:E3} " +
+                $"(bound 1.0E-001); the clamp moves a row by {clampEffect:E3}");
+            if (spans <= 0) failures.Add($"{label}: the prompt's spans did not take the split");
+            if (mode == 3 && (hostRoutes != 0 || deviceRoutes <= 0)) failures.Add($"device: {hostRoutes} host routes, {deviceRoutes} device routes");
+            if (mode == 2 && (deviceRoutes != 0 || hostRoutes <= 0)) failures.Add($"host: {hostRoutes} host routes, {deviceRoutes} device routes");
+            if (!(promptRow <= promptBound)) failures.Add($"{label}: the prompt's row is {promptRow:E3} from the device's experts (bound {promptBound:E1})");
+            if (!(decodeRows <= 0.1)) failures.Add($"{label}: a decode row is {decodeRows:E3} from the device's experts (bound 1.0E-001)");
+        }
+        Assert.True(failures.Count == 0, $"v41 on {backend}: " + string.Join("; ", failures));
+    }
+
+    /// <summary>
+    /// A whole host layer's prompt-width span takes the prompt conveyor as a tier with no hot part: every routed expert read
+    /// once from its file and computed on the device's grouped products (ggml_ops_moe.cpp, moe_whole_layer_prompt_conveyor).
+    /// V4.1 with every layer's experts on the host, a 200-token prompt: on, the conveyor counts the prompt's spans and the
+    /// prompt's row answers as the device's own experts do (1e-2: the device's products but for the order of a row's route
+    /// sums), the decode rows after it (the host's kernels) within the host arithmetic's near-tie bound (ClampedTiers'); off,
+    /// no span takes it and the rows are the old path's. The test seam turns it on and off for every whole host layer; by
+    /// default only the layers a model marks take it, on ggml_vulkan (<see cref="WholeHostLayersTakeTheConveyorWhereThePageCacheCannotHoldThemOnGgmlVulkan"/>).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void WholeHostLayerPromptSpansTakeTheConveyorOnGgmlCuda() => WholeHostLayerPromptConveyor(BackendType.GgmlCuda);
+
+    /// <summary><see cref="WholeHostLayerPromptSpansTakeTheConveyorOnGgmlCuda"/> on ggml_vulkan (DeepSeek V4.1's whole-layer plan on
+    /// an A40 whose host cannot cache the tiered plan's host experts).</summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void WholeHostLayerPromptSpansTakeTheConveyorOnGgmlVulkan() => WholeHostLayerPromptConveyor(BackendType.GgmlVulkan);
+
+    private void WholeHostLayerPromptConveyor(BackendType backend)
+    {
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u);
+        int[] next = DeepSeekGoldens.Tokens(3, 0x4B7D1u);
+        List<float[]> Rows(int? conveyor, out long spans)
+        {
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = BindingClamp;
+            IDisposable scope = conveyor != null ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+            try
+            {
+                using StandardDecoderModel model = Create("v41", null, backend, _dir);
+                if (conveyor is int mode) GgmlBasicOps.MoeWholeLayerPromptModeForTests(mode);
+                long before = GgmlBasicOps.MoePromptColdCounters()[0];
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+                spans = GgmlBasicOps.MoePromptColdCounters()[0] - before;
+                return rows;
+            }
+            finally
+            {
+                GgmlBasicOps.MoeWholeLayerPromptModeForTests(-1);
+                scope?.Dispose();
+                DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+            }
+        }
+        List<float[]> device = Rows(null, out _);
+        List<float[]> on = Rows(1, out long onSpans), off = Rows(0, out long offSpans);
+        double onPrompt = RelL2(on[0], device[0]), offPrompt = RelL2(off[0], device[0]), onDecode = 0, offDecode = 0;
+        for (int i = 1; i < on.Count; i++)
+        {
+            onDecode = Math.Max(onDecode, RelL2(on[i], device[i]));
+            offDecode = Math.Max(offDecode, RelL2(off[i], device[i]));
+        }
+        output.WriteLine($"v41 on {backend}, whole host layers: the conveyor took {onSpans} prompt spans on, {offSpans} off; the prompt's row "
+            + $"{onPrompt:E3} from the device's experts on (bound 1.0E-002), {offPrompt:E3} off; the decode rows {onDecode:E3} on, {offDecode:E3} off "
+            + "(bound 1.0E-001)");
+        Assert.True(onSpans > 0, $"v41 on {backend}: no whole host layer's prompt span took the conveyor");
+        Assert.True(offSpans == 0, $"v41 on {backend}: {offSpans} prompt spans took the conveyor with it off");
+        Assert.True(onPrompt <= 1e-2, $"v41 on {backend}: the conveyed prompt's row is {onPrompt:E3} from the device's experts (bound 1.0E-002)");
+        Assert.True(onDecode <= 0.1 && offDecode <= 0.1,
+            $"v41 on {backend}: a decode row is {Math.Max(onDecode, offDecode):E3} from the device's experts (bound 1.0E-001)");
+    }
+
+    /// <summary>
+    /// By default a whole host layer's prompt spans take the conveyor on a discrete ggml_vulkan device only where the host's page
+    /// cache cannot hold the host experts (the model marks those layers at load): there each routed expert's read from disk is
+    /// the cost, and the conveyor's parallel preads halved DeepSeek V4.1's prompts on an A40; where the cache holds them the
+    /// stream path's uploads from cached pages were faster (Qwen3.8 Flash Next, --n-cpu-moe 18: an 8K prompt 13.4 s against
+    /// 20.2). Never by default on ggml_cuda. V4.1 with every layer's experts on the host, a 200-token prompt; the host's memory
+    /// is a test seam.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void WholeHostLayersTakeTheConveyorWhereThePageCacheCannotHoldThemOnGgmlVulkan() => WholeLayerConveyorByHostMemory(BackendType.GgmlVulkan);
+
+    /// <summary><see cref="WholeHostLayersTakeTheConveyorWhereThePageCacheCannotHoldThemOnGgmlVulkan"/> on ggml_cuda, which keeps
+    /// the stream path (its rows are the resident layers' exactly) whatever the host's memory.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void WholeHostLayersKeepTheStreamPathOnGgmlCuda() => WholeLayerConveyorByHostMemory(BackendType.GgmlCuda);
+
+    private void WholeLayerConveyorByHostMemory(BackendType backend)
+    {
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u);
+        long Spans(long hostMemory)
+        {
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = hostMemory;
+            IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+            try
+            {
+                using StandardDecoderModel model = Create("v41", null, backend, _dir);
+                if (GgmlBasicOps.IsActiveDeviceIntegrated())
+                    return -1;   // an integrated device shares the host's memory: nothing is marked
+                long before = GgmlBasicOps.MoePromptColdCounters()[0];
+                model.Forward(prompt);
+                return GgmlBasicOps.MoePromptColdCounters()[0] - before;
+            }
+            finally
+            {
+                scope.Dispose();
+                StandardDecoderModel.HostMemoryAvailableForTests.Value = null;
+            }
+        }
+        long noRoom = Spans(1L << 20), room = Spans(1L << 50);
+        output.WriteLine($"v41 on {backend}, whole host layers: {noRoom} conveyor spans where the page cache cannot hold the host experts, "
+            + $"{room} where it can");
+        if (noRoom < 0)
+            return;
+        if (backend == BackendType.GgmlVulkan)
+            Assert.True(noRoom > 0, $"v41 on {backend}: no prompt span took the conveyor where the page cache cannot hold the host experts");
+        else
+            Assert.True(noRoom == 0, $"v41 on {backend}: {noRoom} prompt spans took the conveyor by default");
+        Assert.True(room == 0, $"v41 on {backend}: {room} prompt spans took the conveyor where the page cache holds the host experts");
+    }
+
+    /// <summary>
+    /// The prompt conveyor reads a mapped expert with pread on the file behind the mapping, its file source cached by address.
+    /// A later mapping placed over a released one's addresses is another file (or the same file at another base): the cached
+    /// source must not answer for it. Before, it did: a whole-layer V4.1 model and then a tiered one in one process on
+    /// ggml_vulkan computed the second model's experts from the first mapping's offsets (rows 1.5 relL2 from the reference in
+    /// every other run). Two files of different bytes, mapped one after the other (Linux, where the conveyor preads).
+    /// </summary>
+    [Fact]
+    public unsafe void TheConveyorsFileSourceFollowsTheMappingNowAtAnAddress()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+        Directory.CreateDirectory(_dir);
+        const int bytes = 1 << 20;
+        string a = Path.Combine(_dir, "conveyor-source-a.bin"), b = Path.Combine(_dir, "conveyor-source-b.bin");
+        File.WriteAllBytes(a, Enumerable.Range(0, bytes).Select(i => (byte)(i * 7 + 1)).ToArray());
+        File.WriteAllBytes(b, Enumerable.Range(0, bytes).Select(i => (byte)(i * 13 + 5)).ToArray());
+        var reused = 0;
+        IntPtr previous = IntPtr.Zero;
+        foreach (string path in new[] { a, b, a, b })
+        {
+            using var file = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0,
+                System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
+            using var view = file.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
+            byte* basePtr = null;
+            view.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
+            try
+            {
+                var at = (IntPtr)(basePtr + view.PointerOffset + 4096);
+                var read = new byte[256];
+                Assert.Equal(1, GgmlBasicOps.MoeMappedSourceReadForTests(at, read));
+                Assert.True(new ReadOnlySpan<byte>((void*)at, read.Length).SequenceEqual(read),
+                    $"the conveyor read {Path.GetFileName(path)}'s mapping from another file's bytes");
+                if (at == previous) reused++;
+                previous = at;
+            }
+            finally { view.SafeMemoryMappedViewHandle.ReleasePointer(); }
+        }
+        output.WriteLine($"{reused} of 3 mappings landed on the previous one's address");
+    }
+
+    /// <summary>
+    /// The automatic plan on a discrete ggml_vulkan device takes whole host layers - the trailing layers the device holds stay,
+    /// the layers an explicit <c>--n-cpu-moe</c> would name run on the host - when the host's page cache cannot hold the
+    /// experts a tiered plan would leave on the host (DeepSeek V4.1 GSQ-RCO IQ2_XXS on an A40 in a 55 GB cgroup: 93 GiB of them,
+    /// read from disk at every token), and records both byte counts; with the room it plans tiers as before; an explicit
+    /// offload is left as named. The host's memory and the device's resident layers are test seams.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void AutoPlanTakesWholeLayersWhereThePageCacheCannotHoldTheTieredExpertsOnGgmlVulkan() => AutoPlanHostMemory(BackendType.GgmlVulkan);
+
+    /// <summary><see cref="AutoPlanTakesWholeLayersWhereThePageCacheCannotHoldTheTieredExpertsOnGgmlVulkan"/>'s plan on ggml_cuda
+    /// is left to the device: its tiered plan won every measure on the same host (DeepSeek V4.1, A40, 55 GB cgroup: decode 9.55
+    /// against 5.30 tok/s, text_short TTFT 17.4 against 44.1 s), so the host's memory changes nothing there.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void AutoPlanKeepsTiersWhateverTheHostsMemoryOnGgmlCuda() => AutoPlanHostMemory(BackendType.GgmlCuda);
+
+    private void AutoPlanHostMemory(BackendType backend)
+    {
+        const int resident = 2;
+        StandardDecoderModel.PlanResidentExpertLayersForTests.Value = resident;
+        try
+        {
+            // 1 MiB available: past the process's headroom, no room for any host expert.
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = 1L << 20;
+            using (StandardDecoderModel model = Create("v41", null, backend, _dir))
+            {
+                if (backend == BackendType.GgmlVulkan && GgmlBasicOps.IsActiveDeviceIntegrated())
+                    return;   // an integrated device shares the host's memory: no discrete plan
+                var held = model.WholeLayersForHostMemory;
+                if (backend == BackendType.GgmlCuda)
+                {
+                    Assert.True(held == null, $"{backend}: the host's memory changed the plan");
+                    return;
+                }
+                bool[] onHost = model.ExpertOnHostForTests;
+                Assert.True(held is { HostExpertBytes: > 0, RoomBytes: 0 }, $"{backend}: the plan did not take whole layers for the host's memory");
+                Assert.NotNull(onHost);
+                int n = onHost.Length;
+                Assert.True(onHost.Take(n - resident).All(h => h), $"{backend}: a leading layer's experts are not on the host");
+                Assert.True(onHost.Skip(n - resident).All(h => !h), $"{backend}: a trailing layer's experts left the device");
+                output.WriteLine($"{backend}: no room: whole layers 0..{n - resident - 1} on the host ({held.Value.HostExpertBytes:N0} bytes of experts)");
+            }
+            // Room for every host expert: the tiered plan is tried as before.
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = 1L << 50;
+            using (StandardDecoderModel model = Create("v41", null, backend, _dir))
+                Assert.True(model.WholeLayersForHostMemory == null, $"{backend}: the plan took whole layers for a host with room");
+            // An explicit offload is left as named.
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = 1L << 20;
+            using (MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests())
+            using (StandardDecoderModel model = Create("v41", null, backend, _dir))
+                Assert.True(model.WholeLayersForHostMemory == null, $"{backend}: the host's memory changed an explicit offload");
+        }
+        finally
+        {
+            StandardDecoderModel.PlanResidentExpertLayersForTests.Value = null;
+            StandardDecoderModel.HostMemoryAvailableForTests.Value = null;
+        }
+    }
+
+    /// <summary>
+    /// A host-MoE seam never reads or writes a step-graph tensor without memory (ggml aborts the process there: "tensor
+    /// buffer not set"). DeepSeek V4.1 on an A40 (tiers on all 40 layers) aborted in host_moe_split_hot_routes at four
+    /// concurrent requests: a prompt piece before YOCO's replay start runs the later layers over one kept row, the step needs
+    /// no tier part there, the allocator placed none, and the seam wrote its slots. Here a 700-token prompt under YOCO runs
+    /// such a piece (rows 0-511 of a call whose replay starts at 560) with every layer tiered: the seams compute those layers
+    /// untiered, and the rows answer as the untiered model's do.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void AReplayCutPieceWithoutItsTierPartAnswersWithoutAbortOnGgmlCuda() => AReplayCutPieceWithoutItsTierPart(BackendType.GgmlCuda);
+
+    /// <summary><see cref="AReplayCutPieceWithoutItsTierPartAnswersWithoutAbortOnGgmlCuda"/> on ggml_vulkan, whose tiered prompt
+    /// spans take the same seams and conveyor.</summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void AReplayCutPieceWithoutItsTierPartAnswersWithoutAbortOnGgmlVulkan() => AReplayCutPieceWithoutItsTierPart(BackendType.GgmlVulkan);
+
+    private void AReplayCutPieceWithoutItsTierPart(BackendType backend)
+    {
+        int[] prompt = DeepSeekGoldens.Tokens(700, 0x5E1D7u);
+        int[] next = DeepSeekGoldens.Tokens(3, 0x2C4B9u);
+        List<float[]> Rows(bool tiered)
+        {
+            using IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+            using StandardDecoderModel model = Create("v41", null, backend, _dir, yoco: true);
+            if (tiered) Assert.True(model.RegisterExpertTiersForTests(Dsv41PrefillSplitFixture.Experts / 2, 0) > 0, "no layer took a tier");
+            var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+            foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+            return rows;
+        }
+        List<float[]> untiered = Rows(false);
+        long before = GgmlBasicOps.HostMoeSeamGuards()[0];
+        List<float[]> tiered = Rows(true);
+        long untieredSeams = GgmlBasicOps.HostMoeSeamGuards()[0] - before;
+        double worst = 0;
+        for (int i = 0; i < tiered.Count; i++)
+        {
+            Assert.All(tiered[i], v => Assert.True(float.IsFinite(v)));
+            worst = Math.Max(worst, RelL2(tiered[i], untiered[i]));
+        }
+        output.WriteLine($"v41 yoco on {backend}, tiered: {untieredSeams} seam(s) computed untiered for a missing tier part; rows {worst:E3} from the untiered model's");
+        Assert.True(untieredSeams > 0, "the prompt ran no seam without its tier part: the test no longer reaches the case");
+        Assert.True(worst <= 0.1, $"tiered rows {worst:E3} from the untiered model's (bound 1.0E-001)");
+    }
+
+    /// <summary>
+    /// Forced allocation and placement failures at the host-MoE seams (TSGgml_HostMoeInjectSeamFaults) of a tiered V4.1
+    /// prompt and its decode steps on ggml_cuda: a step graph without the tier part, the prompt conveyor's device staging
+    /// and the MoE-stream graphs failing to allocate each take their fallback and answer as the unhindered model does
+    /// (within the host arithmetic's near-tie bound, ClampedTiers'); a seam whose inputs have no memory fails its step with
+    /// the graph-allocation error the runtime retries ("failed to allocate the graph's compute memory"), not an abort, and
+    /// the model serves the next request.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void HostSeamAllocationFailuresFallBackOrFailCleanlyOnGgmlCuda() => HostSeamAllocationFailures(BackendType.GgmlCuda);
+
+    /// <summary><see cref="HostSeamAllocationFailuresFallBackOrFailCleanlyOnGgmlCuda"/> on ggml_vulkan: its tiered prompt spans
+    /// stage their cold experts through the same conveyor, whose staging may find no device memory.</summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void HostSeamAllocationFailuresFallBackOrFailCleanlyOnGgmlVulkan() => HostSeamAllocationFailures(BackendType.GgmlVulkan);
+
+    private void HostSeamAllocationFailures(BackendType backend)
+    {
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u);
+        int[] next = DeepSeekGoldens.Tokens(3, 0x4B7D1u);
+        StandardDecoderModel Tiered(IDisposable[] scope)
+        {
+            scope[0] = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+            StandardDecoderModel model = Create("v41", null, backend, _dir);
+            Assert.True(model.RegisterExpertTiersForTests(Dsv41PrefillSplitFixture.Experts / 2, 0) > 0, "no layer took a tier");
+            return model;
+        }
+        List<float[]> Serve(StandardDecoderModel model)
+        {
+            model.ResetKVCache();
+            var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+            foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+            return rows;
+        }
+        var scope = new IDisposable[1];
+        try
+        {
+            List<float[]> reference;
+            try
+            {
+                using StandardDecoderModel model = Tiered(scope);
+                reference = Serve(model);
+            }
+            finally { scope[0]?.Dispose(); }
+            var failures = new List<string>();
+            foreach (var fault in new[] { GgmlBasicOps.HostMoeSeamFault.TierUnplaced, GgmlBasicOps.HostMoeSeamFault.StagingAllocation,
+                         GgmlBasicOps.HostMoeSeamFault.StreamAllocation })
+            {
+                long[] guardsBefore = GgmlBasicOps.HostMoeSeamGuards();
+                List<float[]> rows;
+                try
+                {
+                    using StandardDecoderModel model = Tiered(scope);
+                    GgmlBasicOps.HostMoeInjectSeamFaults(fault, int.MaxValue);
+                    rows = Serve(model);
+                }
+                finally { GgmlBasicOps.HostMoeInjectSeamFaults(fault, 0); scope[0]?.Dispose(); }
+                long untiered = GgmlBasicOps.HostMoeSeamGuards()[0] - guardsBefore[0];
+                double worst = 0;
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    if (!rows[i].All(float.IsFinite)) failures.Add($"{fault}: row {i} is not finite");
+                    worst = Math.Max(worst, RelL2(rows[i], reference[i]));
+                }
+                output.WriteLine($"{fault}: rows {worst:E3} from the unhindered model's; {untiered} seam(s) computed untiered");
+                if (!(worst <= 0.1)) failures.Add($"{fault}: rows {worst:E3} from the unhindered model's (bound 1.0E-001)");
+                if (fault == GgmlBasicOps.HostMoeSeamFault.TierUnplaced && untiered <= 0) failures.Add("TierUnplaced: no seam computed untiered");
+            }
+
+            try
+            {
+                using StandardDecoderModel model = Tiered(scope);
+                {
+                    long failedBefore = GgmlBasicOps.HostMoeSeamGuards()[2];
+                    model.ResetKVCache();
+                    GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.InputsUnplaced, 1);
+                    InvalidOperationException error;
+                    try { error = Assert.ThrowsAny<InvalidOperationException>(() => model.Forward(prompt)); }
+                    finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.InputsUnplaced, 0); }
+                    output.WriteLine($"InputsUnplaced: {error.Message}");
+                    if (!error.Message.Contains("failed to allocate the graph's compute memory", StringComparison.Ordinal))
+                        failures.Add($"InputsUnplaced: the step failed with \"{error.Message}\", not as a graph's compute allocation");
+                    if (GgmlBasicOps.HostMoeSeamGuards()[2] <= failedBefore) failures.Add("InputsUnplaced: no seam reported the failure");
+                    List<float[]> after = Serve(model);
+                    double worst = 0;
+                    for (int i = 0; i < after.Count; i++) worst = Math.Max(worst, RelL2(after[i], reference[i]));
+                    output.WriteLine($"InputsUnplaced: the next request's rows {worst:E3} from the unhindered model's");
+                    if (!(worst <= 0.1)) failures.Add($"InputsUnplaced: the next request's rows {worst:E3} from the unhindered model's");
+                }
+            }
+            finally { scope[0]?.Dispose(); }
+            Assert.True(failures.Count == 0, $"v41 seams on {backend}: " + string.Join("; ", failures));
+        }
+        finally
+        {
+            foreach (GgmlBasicOps.HostMoeSeamFault fault in Enum.GetValues<GgmlBasicOps.HostMoeSeamFault>())
+                GgmlBasicOps.HostMoeInjectSeamFaults(fault, 0);
+        }
+    }
+
+    private void ClampedHostExperts(BackendType backend, string fixture, Action<StandardDecoderModel> onHostRun = null)
     {
         int[] prompt = Prompts[0];
         int[] next = DeepSeekGoldens.Tokens(4, 0x3C1A5Bu);
@@ -791,10 +1436,20 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
                 {
                     // The tensor executors ran host-expert ops (the managed one computes their routes where its device is, host
                     // memory; MLX's expert host computes them on the host kernel); GGML's seams count the routes they computed.
-                    bool ran = backend is BackendType.Cpu or BackendType.Mlx
+                    // The direct CUDA executor runs the op on its own paths, which the census does not count: the prompt's steps
+                    // stream their experts (the expert host counts them), and a decode row's experts outside the tier are read
+                    // in place from their packed pinned copies or computed by the host behind the doorbell.
+                    bool ran = backend == BackendType.Cuda
+                        ? model.ExpertHostCountsForTests.HostRoutes + model.ExpertHostCountsForTests.StreamedSteps > 0
+                        : backend is BackendType.Cpu or BackendType.Mlx
                         ? model.Census.Paths.HostExpertOps > 0 && (backend == BackendType.Cpu || model.ExpertHostCountsForTests.HostRoutes > 0)
                         : model.RoutingCountsForTests(model.Config.NumLayers - 1) is { } routes && routes.Any(r => r > 0);
-                    Assert.True(ran, $"{fixture} on {backend}: no route ran on the host");
+                    string detail = model.GraphExecutorForTests is TensorSharp.Cuda.CudaGraphExecutor cuda
+                        ? $" (host routes {model.ExpertHostCountsForTests.HostRoutes}, streamed steps {model.ExpertHostCountsForTests.StreamedSteps}, "
+                          + $"doorbell calls {cuda.DoorbellCalls}, generic-path calls {cuda.HostExpertFallbacks})"
+                        : "";
+                    Assert.True(ran, $"{fixture} on {backend}: no route ran on the host{detail}");
+                    onHostRun?.Invoke(model);
                 }
                 return rows;
             }
