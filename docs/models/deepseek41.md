@@ -37,9 +37,23 @@ TensorSharp removed DeepSeek V4 (`deepseek4`) support on 2026-12-04: a `deepseek
 GGUF is refused at load, and V4.1 is the DeepSeek family TensorSharp serves.
 
 
+## Run the 1214 preset
+
+Use [the DeepSeek V4.1 Flash preset](../../config/deepseek-v4.1-flash.json) from the repository root:
+
+```bash
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll \
+  --config config/deepseek-v4.1-flash.json
+```
+
+The preset pins seven `UD-Q2_K_XL` shards with Q5_K Engram, `mmproj-BF16.gguf`,
+and the matching Q8_0 DSpark drafter. The full download is about 344 GB.
+File identities, configuration expansion, and GGUF headers have been checked.
+Full-weight inference and performance for 1214 remain unverified.
+
 ## Download the repaired Q2_K/Q5_K checkpoint
 
-For new downloads, use `Q2_K-Q5/` from
+To reproduce the earlier ten-shard measurements, use `Q2_K-Q5/` from
 [smalinin/DeepSeek-V4.1-Flash-GGUF](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF/tree/d1de55c19f95172c882906cc83c0e55932d26a63/Q2_K-Q5),
 pinned to `d1de55c19f95172c882906cc83c0e55932d26a63`. Keep all ten shards
 together and give TensorSharp the first shard. The files total **335,382,014,624
@@ -342,7 +356,7 @@ that stage's balance; vision needs additional space.
 
 ## Run it
 
-Server, with the 1017 files from [above](#unsloths-deepseek-v41-flash-1017-ggufs):
+For new downloads, use [the 1214 preset](#run-the-1214-preset). The following server command reproduces the 1017 benchmark setup with the [1017 files](#unsloths-deepseek-v41-flash-1017-ggufs):
 
 ```bash
 MAX_CONTEXT=32768 \
