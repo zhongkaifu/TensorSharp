@@ -47,7 +47,7 @@ DiffusionGemma 当前不属于已注册的 TestMatrix 功能目录：还没有 d
 | 环境变量 | 适用范围 | 功能影响 | 运行时 baseline | Sweep 值 | 默认 sweep |
 |---|---|---|---|---|---|
 | `TS_PER_SEQ_FUSED` | 走按序列执行器的 fused 能力模型（原生执行器上的 GLM 5.x）。共享解码运行时上的模型（DeepSeek V4.1、Qwen 3.5 / 3.6 / 3.8、Qwen 3.8 Flash Next、Gemma 4、GPT-OSS、Nemotron-H、Mistral 3、Hunyuan Dense、LFM3、Qwen3-VL、Muse-Glimmer 等）始终在按请求 slot 上运行统一步骤，不读取它 | 并发（N>=2）序列走 per-request 融合 Forward，每个序列有自己的设备端 K/V holder；`0` 改走逐算子批处理分页路径，其 K/V 位于共享的主机块池（设备内存更少、decode 速率更低、没有保留的 holder） | 启用 | 未注册 | 否 |
-| `TS_BATCHED_FUSED_DECODE` | 按序列执行器上具备 token 批量融合 decode 的模型（原生执行器上的 GLM 5.x：`glm-dsa`，以及仅在保留于旧引擎的通道上的 GLM-5.3-Flash）；共享解码运行时的统一步骤始终批量处理各 slot，不读取它 | per-seq fused 路径内的真正 token 批量融合 decode（一张图跑全部 N 个序列）。在 GLM 5.x 上 4 个并发请求可得合计 1.81× decode（已移除的 DeepSeek V4.1 原生引擎在 Q4_K_M 上测得 2.0×；V4.1 现在运行在共享运行时上，不读取它）。批处理会改变 GEMM 形状，2 bit MoE 可能把这点差别放大成不同的专家选择；设为 `0` 可做串行路径 A/B。 | 开启 | 未注册 | 否 |
+| `TS_BATCHED_FUSED_DECODE` | 按序列执行器上具备 token 批量融合 decode 的模型（原生执行器上的 GLM 5.x：`glm-dsa`，以及仅在保留于旧引擎的多节点通道上的 GLM-5.3-Flash）；共享解码运行时的统一步骤始终批量处理各 slot，不读取它 | per-seq fused 路径内的真正 token 批量融合 decode（一张图跑全部 N 个序列）。在 GLM 5.x 上 4 个并发请求可得合计 1.81× decode（已移除的 DeepSeek V4.1 原生引擎在 Q4_K_M 上测得 2.0×；V4.1 现在运行在共享运行时上，不读取它）。批处理会改变 GEMM 形状，2 bit MoE 可能把这点差别放大成不同的专家选择；设为 `0` 可做串行路径 A/B。 | 开启 | 未注册 | 否 |
 | `TS_RETAINED_FUSED_CACHE_MAX` | 具有可保留 request-owned fused holder 的模型（Gemma 4；Qwen 3.5/3.6/3.8；Qwen 3.8 Flash Next；DeepSeek V4.1；原生执行器上的 GLM 5.x，每个会话交出一个原生 slot） | 为下一轮的精确前缀续接保留多少个已结束会话的终态（holder、原生 slot）；Qwen holder 同时包含 attention K/V 与匹配的 GatedDeltaNet 递归状态。未设置时跟随 `TS_SCHED_MAX_RUNNING_SEQS`（至少 4），使每个可以并行运行的请求都保有自己的终态；字节数由显存而不是这个数量约束。`0` 关闭保留 | 运行中请求上限（16），至少 `4` | 不适用 | 否 |
 | `TS_PREFIX_CHECKPOINTS_MAX` | GGML 后端上的 Gemma 4；共享解码运行时上的 Qwen 3.5/3.6/3.8 与 Qwen 3.8 Flash Next，只要其按请求 slot 在运行且递归状态可复制（多节点流水线除外）。需要开启 `TS_PER_SEQ_FUSED` | 在每个会话共享的提示前缀（系统提示、工具、技能）结束处对模型完整状态做检查点，新会话从其副本继续，只需重新预填自己的消息。取值是同时保留多少个不同共享前缀的检查点（每个占用一份前缀的 K/V，Qwen 还包含递归状态）；`0` 关闭检查点。它是 Radix 前缀缓存保留的公共检查点预算；一个提示在每个边界（系统指令、完整共享前缀）各发布一个检查点，因此 4 可覆盖同时预热两种思考模式的主机 | `4` | 不适用 | 否 |
 | `TS_KV_INITIAL_TOKENS` | 通过 `ModelBase.ResolveInitialCacheAllocationLength` 确定缓存大小的模型家族（Qwen 3.5/3.6、Gemma 4、GPT-OSS 等 ModelBase 家族；含 DeepSeek V4.1；不含自行确定大小的 GLM 5.x） | 缓存创建时（加载时的主缓存、每个 per-request holder）在任何请求声明预算之前分配的 K/V token 数；`0` 沿用引擎策略（显式 `MAX_CONTEXT` 时为整个窗口，否则为后端默认值）。在共享解码运行时上（Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next、Mistral 3、Hunyuan Dense、GPT-OSS）它只决定主缓存的大小：请求自己的 slot 按其预留量创建（提示、生成预算与验证窗口，取 256 单元的整数倍，至少 512 个单元，`--backend cuda` 上至少 1,024 个；在单 GPU 的 `--backend cuda` 上，设备有空间时取预留量所在的容量档，否则取放得下的最大 slot，并一次扩容一个缓存张量），超出后按需增长；在单个 `ggml_metal` 或 `ggml_cuda` 设备上，或在单 GPU 的 `--backend cuda` 上，设备放不下新 slot 时新的并发请求会等待（在 `--backend cuda` 上，独自运行而 slot 放不下的请求会在提示运行前被拒绝）。在 `--backend cuda` 上取 `0` 时，主缓存无论 `MAX_CONTEXT` 是多少都从一个新 slot 的大小（1,024 个单元）起步：每个请求都在自己的 slot 里运行，所以那里的 `MAX_CONTEXT` 只限定窗口上限。缓存仍按需增长。内存受限设备把它设小，因为每个保留的 holder 都按此大小付费，主机副本与设备镜像各一份 | `0` | 不适用 | 否 |
@@ -298,7 +298,7 @@ MiniMax-H3-Image 运行在共享扩散运行时上，其驻留计划、VAE 程�
 Qwen 3.5 家族的 DFlash / DFlash2 块级草稿器；gpt-oss-20b DFlash 草稿器；DeepSeek V4.1 的 DSpark 草稿器；
 以及无需权重的 n-gram 投机器）。投机仅对单序列（无并发）请求生效，且只在模型声明有收益时启用，这由各
 模型自己决定：Qwen 3.5/3.6/3.8 与 GLM 5.2 / GLM-5.3 在所有后端上，GLM-5.3-Flash 在所有后端上（NextN 头与
-n-gram；保留在旧引擎上的通道只有 n-gram），Gemma 4 在 ggml 后端与 `cuda` 上，Qwen 3.8 Flash Next 在其可加载的所有后端上，Muse-Glimmer 在所有后端上，DeepSeek V4.1 在所有后端上（n-gram 与 DSpark），Nemotron-H
+n-gram；保留在旧引擎上的多节点通道不投机），Gemma 4 在 ggml 后端与 `cuda` 上，Qwen 3.8 Flash Next 在其可加载的所有后端上，Muse-Glimmer 在所有后端上，DeepSeek V4.1 在所有后端上（n-gram 与 DSpark），Nemotron-H
 在所有后端上（n-gram 与 Nemotron 3.5 MTP 头），GPT OSS 在所有后端上（n-gram 与 gpt-oss-20b DFlash 草稿器）。Mistral 3 与 Hunyuan Dense 没有投机主干，连 n-gram 也不会运行。
 它们未注册在 `EnvVarMatrix.All` 中，也不在默认 TestMatrix 配置里扫描——矩阵特性目录目前
 没有投机解码特性，请用显式运行来验证这些变量。
@@ -311,7 +311,7 @@ n-gram；保留在旧引擎上的通道只有 n-gram），Gemma 4 在 ggml 后�
 
 | 环境变量 | 适用范围 | 功能影响 | 运行时 baseline | Sweep 值 | 默认 sweep |
 |---|---|---|---|---|---|
-| `TS_SPEC` | Qwen 3.5/3.6/3.8、GLM 5.2、GLM-5.3、GLM-5.3-Flash（NextN 头与 n-gram；保留通道上仅 n-gram）、Gemma 4、Qwen 3.8 Flash Next、DeepSeek V4.1、Muse-Glimmer、Muse Spark（仅 n-gram，其原生 `--tp` 下不启用）、MiniMax-M3.1（DSpark 或 n-gram，仅按层切分）（CLI + 服务端） | 为单序列启用投机解码 | 关闭（`0`） | 未注册 | 否 |
+| `TS_SPEC` | Qwen 3.5/3.6/3.8、GLM 5.2、GLM-5.3、GLM-5.3-Flash（NextN 头与 n-gram；保留的多节点通道上不投机）、Gemma 4、Qwen 3.8 Flash Next、DeepSeek V4.1、Muse-Glimmer、Muse Spark（仅 n-gram，其原生 `--tp` 下不启用）、MiniMax-M3.1（DSpark 或 n-gram，仅按层切分）（CLI + 服务端） | 为单序列启用投机解码 | 关闭（`0`） | 未注册 | 否 |
 | `TS_SPEC_TYPE` | 同上全部 | 投机算法：`auto` \| `draft-head` \| `block` \| `ngram` | `auto` | 未注册 | 否 |
 | `TS_SPEC_DRAFT` | 同上全部 | 每个投机步最多起草的 token 数（1-64） | `8` | 未注册 | 否 |
 | `TS_SPEC_PMIN` | 同上全部 | 草稿置信度门限；含义随算法而定 | 按算法（`0.15` / `0.35` / `0`） | 未注册 | 否 |
@@ -442,7 +442,7 @@ MiniMax-M3.1-Flash（`minimax-m3`）只在其原生整模型执行器上运行�
 托管逐算子路径。它们都未注册在 `EnvVarMatrix.All` 中，默认的 TestMatrix 扫描不会
 覆盖；完整清单与背景见 [GLM 卡片](models/glm_zh-cn.md#环境变量)。自 2026-12-15 起
 GLM-5.3-Flash（`glm5next`）运行在不读取它们的共享解码运行时上：下面每个 `TS_GLM_*` 变量只在保留于旧引擎的
-通道（`ggml_vulkan`、多节点 `ggml_cuda`；见 [GLM 卡片](models/glm_zh-cn.md#保留在旧引擎上的通道)）
+通道（多节点 `ggml_cuda`；见 [GLM 卡片](models/glm_zh-cn.md#保留在旧引擎上的通道)）
 上作用于 GLM-5.3-Flash，对 GLM-5.2 与 GLM-5.3（`glm-dsa`）仍然适用。在已切换的通道上，GLM-5.3-Flash 使用
 共享运行时的设置（`TS_SCHED_*`、`--cpu-moe-threads` / `TS_CPU_MOE_THREADS`、`TS_LOAD_*`、`MAX_CONTEXT`、
 `KV_CACHE_DTYPE`）。张量并行相关的两个
@@ -491,8 +491,8 @@ GLM-5.3-Flash（`glm5next`）运行在不读取它们的共享解码运行时上
 | `TS_GGML_TP_FUSED_MATMUL` | 已移除 | 原为 `1` 表示由单个线程提交两个 rank 的线性层（从不是默认值；在 Qwen 3.5 35B 上实测慢 2.3×）。现在设置它会使主机带着建议退出 | — | 已移除（硬错误） | 否 |
 | `TS_GGML_TP_DEVICE_AR_THRESHOLD` | 本地 TP，GGML 后端 | 超过该元素数量时 AllReduce 走设备集合通信，否则在主机内存中归约 | `262144` | 未注册 | 否 |
 | `TS_GGML_F32_RESIDENT` | GGML 后端 | `0` 表示每次调用重新绑定 F32 线性层权重，而不是常驻设备（诊断用） | 开启（常驻设备） | 未注册 | 否 |
-| `TS_GLM_TP_SHARD` | GGML 上 TP 下的 GLM 5.x（`glm-dsa`；GLM-5.3-Flash 仅在保留于旧引擎的 `ggml_vulkan` 上） | 切分哪一半：`1` 注意力头，`2` 路由专家，`3` 两者都切。路由专家是在每个专家内部按行切分，而不是按专家 id 分配，因为 `ggml_mul_mat_id` 要求同一 token 选中的专家 id 互不相同 | `3`（两者） | `1`, `2`, `3` | 否 |
-| `TS_GLM_TP_OVERSUBSCRIBE` | GGML 上 TP 下的 GLM 5.x（`glm-dsa`；GLM-5.3-Flash 仅在保留于旧引擎的 `ggml_vulkan` 上） | `1` 允许多个 rank 共享一张 GPU，用于在单卡机器上验证切分的正确性 | `0`（一 rank 一卡） | `0`, `1` | 否 |
+| `TS_GLM_TP_SHARD` | GGML 上 TP 下的 GLM 5.x（`glm-dsa`；GLM-5.3-Flash 仅在保留于旧引擎的多节点运行上） | 切分哪一半：`1` 注意力头，`2` 路由专家，`3` 两者都切。路由专家是在每个专家内部按行切分，而不是按专家 id 分配，因为 `ggml_mul_mat_id` 要求同一 token 选中的专家 id 互不相同 | `3`（两者） | `1`, `2`, `3` | 否 |
+| `TS_GLM_TP_OVERSUBSCRIBE` | GGML 上 TP 下的 GLM 5.x（`glm-dsa`；GLM-5.3-Flash 仅在保留于旧引擎的多节点运行上） | `1` 允许多个 rank 共享一张 GPU，用于在单卡机器上验证切分的正确性 | `0`（一 rank 一卡） | `0`, `1` | 否 |
 | `TS_Q80_PAIR_SWAP` | 直连 `cuda` 后端的 Q8_0 成对矩阵向量乘（`CudaKernels`），sm_80 及以上 | `0` 不做打包，成对矩阵向量乘保留基于 GGUF 布局的三个核。开启时，成对核处理的每个稠密 Q8_0 权重在加载时得到一份打包副本（再占一份权重大小），调优可以为其选用交换操作数的张量核，结果逐位相同：在 H100 NVL 上 8 行时比其他核快 1.1-2.0 倍。这些数字测于调用该成对核的、已移除的 Qwen 3.8 Flash Next 直连 CUDA 引擎（两块 H100 NVL 中最后一块上约 2.4 GB 打包副本）。 |
 | `TS_CUDA_PDL` | sm_90 及以上并加载 sm_90 代码时的直连 CUDA 核（`tensorsharp_kernels`、`dsv4`、`glm` 模块） | `0` 普通启动所有核。开启时使用可编程依赖启动（每个核在第一条指令处等待前一个网格完成），输出不变。两块 H100 NVL 上 Flash Next 单流快 21%，测于已移除的 Flash Next 直连 CUDA 引擎（其 `q4e` 模块已删除）。 |
 | `TS_PROMPT_ATTENTION` | `--backend cuda`（CUDA 执行器）上的 prompt 分块 | `int8`、`f16` 或 `f32acc`：prompt 分块注意力的算术，在模型加载时读取；CLI 与服务端的 `--prompt-attention` 会设置它并优先。未设置时，能运行处（`sm_120a` / `sm_121a` 构建、256 宽的注意力头、F16 缓存）默认为 `int8`，其他情况静默为 `f16`；显式的 `int8` 无法运行时警告一次并改用 `f16`。`f16` 与之前的默认内核逐位一致。`int8` 与 `f32acc` 会改变 issue #376 质量门槛中少数长代码窗口的结果。未知取值在启动时被拒绝。见 `USAGE_zh-cn.md`（`--prompt-attention`）。 |

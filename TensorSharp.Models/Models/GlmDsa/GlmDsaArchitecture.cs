@@ -80,14 +80,13 @@ namespace TensorSharp.Models
         /// <summary>
         /// The lanes the switch holds on the legacy model, in code (no option, switch or environment variable reaches it): a load
         /// on one of them builds <see cref="GlmDsaModel"/> wherever the legacy serves it (its own contract,
-        /// <see cref="LegacyFlashDescriptor"/>), and the runtime family for what only the runtime serves there (the hybrid), as there is
-        /// no legacy to keep. (<c>--backend cuda</c> was held until its cold-load gate closed, S6c D72.) A lane leaves the list when its
-        /// gates close (docs/design/glm53flash-unified.md section 7.11, D80); stage S11 deletes the list with the legacy.
+        /// <see cref="LegacyFlashDescriptor"/>), and the runtime family for what only the runtime serves there, as there is no legacy to
+        /// keep. (<c>--backend cuda</c> was held until its cold-load gate closed, S6c D72; <c>ggml_vulkan</c> until the user waived its
+        /// greedy-stream gate on 2026-12-16, D69.) A lane leaves the list when its gates close (docs/design/glm53flash-unified.md
+        /// section 7.11, D80); stage S11 deletes the list with the legacy.
         /// </summary>
         internal static readonly IReadOnlyList<LaneHold> LegacyHolds = new LaneHold[]
         {
-            new("ggml_vulkan", "greedy streams (D48, D69: router top-8 near-ties; the waiver is the user's)",
-                c => c.Backend == BackendType.GgmlVulkan),
             new("ggml_cuda multi-node", "multi-node tensor parallelism and layer split not run (D56)",
                 c => c.Backend == BackendType.GgmlCuda && c.TpGroup?.NodeCount > 1),
         };
