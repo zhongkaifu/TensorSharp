@@ -1628,7 +1628,7 @@ TSG_EXPORT void TSGgml_MoeHotTierRelease(const void* gate)
 TSG_EXPORT int TSGgml_MoeOffloadCounters(long long* out, int capacity)
 {
     if (out == nullptr || capacity <= 0) return 0;
-    long long v[9] = {};
+    long long v[12] = {};
     {
         std::lock_guard<std::mutex> lock(tsg::g_tier_mutex);
         v[0] = static_cast<long long>(tsg::g_retired_hits);
@@ -1648,7 +1648,8 @@ TSG_EXPORT int TSGgml_MoeOffloadCounters(long long* out, int capacity)
     long long io[4] = {};
     TSGgml_HostExpertIoStats(io);
     v[8] = io[2];
-    const int n = capacity < 9 ? capacity : 9;
+    tsg::host_moe_scratch_counters(&v[9], &v[10], &v[11]);
+    const int n = capacity < 12 ? capacity : 12;
     for (int i = 0; i < n; ++i) out[i] = v[i];
     return n;
 }

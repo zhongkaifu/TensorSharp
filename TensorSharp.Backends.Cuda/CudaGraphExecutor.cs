@@ -4587,26 +4587,49 @@ namespace TensorSharp.Cuda
 
         private Dsv4Kernels _moeKernels;
         private bool _moeKernelsMissing;
+        private readonly object _moeKernelsSync = new();
 
         /// <summary>The grouped MoE kernels' module (the direct engines' expert kernels) in this allocator's context, or
-        /// null (reported once) where it cannot load.</summary>
+        /// null (reported once) where it cannot load. Loaded once, by the first caller (a model's load may preload it on a
+        /// thread of its own: <see cref="PreloadKernels"/>).</summary>
         private Dsv4Kernels MoeKernels
         {
             get
             {
                 if (_moeKernels != null || _moeKernelsMissing) return _moeKernels;
-                try
+                lock (_moeKernelsSync)
                 {
-                    ((CudaAllocator)Allocator).Context.MakeCurrent();
-                    _moeKernels = Dsv4Kernels.Create();
+                    if (_moeKernels != null || _moeKernelsMissing) return _moeKernels;
+                    try
+                    {
+                        ((CudaAllocator)Allocator).Context.MakeCurrent();
+                        _moeKernels = Dsv4Kernels.Create();
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or CudaException or System.IO.IOException)
+                    {
+                        _moeKernelsMissing = true;
+                        Console.Error.WriteLine($"[cuda] the grouped MoE kernels are unavailable ({ex.Message}); prompt experts run per expert.");
+                    }
+                    return _moeKernels;
                 }
-                catch (Exception ex) when (ex is InvalidOperationException or CudaException or System.IO.IOException)
-                {
-                    _moeKernelsMissing = true;
-                    Console.Error.WriteLine($"[cuda] the grouped MoE kernels are unavailable ({ex.Message}); prompt experts run per expert.");
-                }
-                return _moeKernels;
             }
+        }
+
+        /// <summary>
+        /// The modules this executor's first steps load (its allocator's flash-prefill kernels; the grouped MoE kernels where the
+        /// model has routed experts), loaded now on the calling thread in this executor's context. A direct-CUDA layer split's
+        /// startup warm-up loaded them inside each stage's first run, one device after another: GLM-5.3 Flash over four A40s,
+        /// 153-175 ms a device; loaded beside the weight upload, its decode warm-up took 303-333 ms against 595-640.
+        /// </summary>
+        /// <summary>Whether the grouped MoE kernels' module was loaded (or refused) yet (tests).</summary>
+        internal bool MoeKernelsLoadedForTests => _moeKernels != null || _moeKernelsMissing;
+
+        public override void PreloadKernels(bool experts)
+        {
+            var cuda = (CudaAllocator)Allocator;
+            cuda.Context.MakeCurrent();
+            _ = cuda.FlashPrefillKernels;
+            if (experts) _ = MoeKernels;
         }
 
         /// <summary>

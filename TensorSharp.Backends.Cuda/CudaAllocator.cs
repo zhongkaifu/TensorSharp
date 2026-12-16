@@ -279,6 +279,9 @@ namespace TensorSharp.Cuda
 
         /// <summary>The flash prefill attention kernels for this device (tensorsharp_flash_prefill), loaded on first use;
         /// null where the module is missing or stale.</summary>
+        /// <summary>Whether the flash-prefill kernels were loaded (or refused) yet (tests).</summary>
+        internal bool FlashPrefillKernelsLoadedForTests => Volatile.Read(ref flashPrefillState) != 0;
+
         internal CudaFlashPrefillKernels FlashPrefillKernels => LoadOnce(ref flashPrefillKernels, ref flashPrefillState, ref flashPrefillRefusal,
             CudaFlashPrefillKernels.TryCreate, CudaFlashPrefillKernels.PtxFileName, CudaModuleRefusals.FlashPrefillConsequence);
 

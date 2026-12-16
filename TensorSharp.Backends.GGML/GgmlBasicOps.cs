@@ -2225,10 +2225,11 @@ namespace TensorSharp.GGML
 
         /// <summary>Process totals of MoE expert offload (TSGgml_MoeOffloadCounters): tier hits, window reads, host
         /// overflow routes, background reads, adaptive swaps, host kernel ns, host kernel calls, host-computed slots,
-        /// explicit expert I/O bytes. Monotonic; touches no backend.</summary>
+        /// explicit expert I/O bytes (monotonic); then the host scratch bytes of the last multi-row host-expert graph, its
+        /// rows, and the largest scratch so far. Touches no backend.</summary>
         public static unsafe long[] MoeOffloadCounters()
         {
-            var values = new long[9];
+            var values = new long[12];
             fixed (long* p = values)
                 GgmlNative.TSGgml_MoeOffloadCounters(p, values.Length);
             return values;

@@ -796,6 +796,7 @@ namespace TensorSharp.Models
             // reason. Process-wide; the next model's GgmlContext re-enables it.
             if (_backend == BackendType.GgmlMetal && GgmlBasicOps.GetAsyncCompute())
                 GgmlBasicOps.SetAsyncCompute(false);
+            System.Threading.Tasks.Task prefault = null, kernels = null;
             try
             {
                 BuildAttentionGeometry();
@@ -808,9 +809,14 @@ namespace TensorSharp.Models
                 if (multiDevice)
                     ApplyModelAlignedKvCacheDefaultFromMetadata();
                 var phases = System.Diagnostics.Stopwatch.StartNew();
+                // The eagerly loaded tensors' page-cache warm-up runs while the devices are made (GLM-5.3 Flash UD-Q3_K_XL,
+                // direct CUDA over four A40s, cold: 8.8 GiB read in 1.5 s beside a 0.5 s mesh, ready 0.55 s sooner).
+                prefault = StartWeightPrefault();
                 BuildMesh(executionIdentity);
                 ValidateSharedKvStages();
                 double meshSeconds = phases.Elapsed.TotalSeconds;
+                JoinWeightPrefault(prefault);
+                prefault = null;
                 LoadWeights();
                 FuseProjections();
                 DetectMoeLayers();
@@ -826,7 +832,12 @@ namespace TensorSharp.Models
                 if (!IsGgmlBackend)
                     PlanExpertPlacement();
                 double weightsSeconds = phases.Elapsed.TotalSeconds;
+                // The devices' lazily loaded kernel modules load beside the weight upload (GLM-5.3 Flash, direct CUDA over four
+                // A40s: 153-175 ms a device that the warm-up's first stage runs spent one device after another).
+                kernels = StartKernelPreload();
                 PrepareResidency();
+                JoinKernelPreload(kernels);
+                kernels = null;
                 double residencySeconds = phases.Elapsed.TotalSeconds;
 
                 int maxContext = ResolveConfiguredContextLength();
@@ -856,6 +867,8 @@ namespace TensorSharp.Models
             }
             catch
             {
+                JoinWeightPrefault(prefault, quiet: true);
+                JoinKernelPreload(kernels, quiet: true);
                 StopExpertPrefetch();
                 // A Bonsai2 load releases what it owns without virtual dispatch into a subclass whose constructor has
                 // not finished, and each object independently: a missing native reset export must neither hide the
