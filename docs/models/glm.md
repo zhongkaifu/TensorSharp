@@ -1004,19 +1004,23 @@ with |t| < 2 and |perplexity ratio − 1| <= 0.3%:
 | `cuda --layer-split 4` | 20 | 8.6009 | 8.5868 | 1.00165 | 0.97 | pass (lane held for its cold load) |
 | `ggml_vulkan --layer-split 4` | 5 | 8.1451 | 8.1506 | 0.99934 | −0.85 | pass (lane held for its greedy streams and time to first token) |
 
-Speed on `ggml_cuda --layer-split 4` (S6 record; re-measured at S10), tok/s
-unless noted:
+Speed on `ggml_cuda --layer-split 4`, re-measured at S10 through the shipped server (`glm53flash-serving-bench.py`, one round,
+the previous engine then the runtime) on a second 4x A40 box (46,068 MiB each, ECC on, the same driver and CUDA), tok/s unless
+noted; S6's ABBA x 3 on the first box gave the same picture (prefill ~512 642 against 641, decode 36.45 against 35.28):
 
-<!-- S10: re-measure -->
 | Test | Runtime | Previous engine |
 |---|---:|---:|
-| decode, short prompt | 36.45 | 35.28 |
-| prefill ~512 / 2K / 4K / 16K tokens | 642 / 1,237 / 1,524 / 1,685 | 641 / 825 / 803 / 691 |
-| decode after a 16K prompt | 24.84 | 23.34 |
-| aggregate decode, C = 1 / 2 / 4 / 8 | 36.7 / 53.1 / 74.0 / 82.3 | 35.3 / 38.4 / 40.7 / 41.7 |
-| n-gram (`--spec --spec-type ngram`), prompts that quote their input | 78.1 (98.6% accepted) | 42.0 (98.6% accepted) |
-| NextN (`--spec`), free text / prompts that quote their input | 52.5 (56.6% accepted) / 71.0 | no NextN head |
-| cold load | 28.3 s | 28.8 s |
+| decode, short prompt | 34.18 | 32.87 |
+| time to first token, short prompt | 263 ms | 261 ms |
+| prefill ~512 / 2K / 4K / 16K tokens | 591 / 1,149 / 1,441 / 1,595 | 604 / 758 / 750 / 649 |
+| time to first token ~512 / 2K / 4K / 16K | 970 / 1,835 / 2,894 / 10,279 ms | 961 / 2,736 / 5,501 / 25,263 ms |
+| decode after a 16K prompt | 23.72 | 22.03 |
+| aggregate decode, C = 4 | 65.8 | 37.5 |
+| n-gram (`--spec --spec-type ngram`), prompts that quote their input | 66.9 (98.6% accepted) | 38.6 (98.6% accepted) |
+| NextN (`--spec`), free text / prompts that quote their input | 42.5 (56.6% accepted) / 61.3 (98.0%) | no NextN head |
+| images answered correctly (of 4), time to first token | 4, 698 ms | 4, 3,040 ms |
+| multi-turn reuse, turns 2 and 3 (tokens from the cache) | 2,176 / 2,192, 2,302 / 2,319 | 2,126 / 2,142, 0 / 2,248 |
+| cold load, ready | 17.4 s | 26.8 s |
 
 Speed with tensor parallelism (S8 records), tok/s, runtime against the previous
 engine:
