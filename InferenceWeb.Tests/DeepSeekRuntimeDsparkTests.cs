@@ -1326,7 +1326,8 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// the host's routes - where each transfer had waited on a fence of its own. The same bytes move, so V4.1's prompt and
     /// decode rows with fixed slots for half the experts (the host computing the other routes, V4.1's own graph ops on the host
     /// between the slices) are bit for bit those of the synchronous transfers they fall back to without pinned memory (the
-    /// PinnedUnavailable fault), and every step queued them.
+    /// PinnedUnavailable fault), and every step queued them. The tier's slots were filled through pinned memory on the copy
+    /// engine in one run and by the synchronous writes in the other, so the rows also hold the two fills to the same bytes.
     /// </summary>
     [GgmlFact(BackendType.GgmlVulkan)]
     public void TieredSeamsQueueTheirTransfersBitForBitOnGgmlVulkan()

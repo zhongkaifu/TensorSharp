@@ -445,6 +445,97 @@ namespace tsg
 
     long long moe_tail_skipped_routes() { return g_tail_skipped.load(std::memory_order_relaxed); }
 
+    // ---- a discrete ggml_vulkan device's fixed slots filled through pinned memory ---------------------------------------
+    // ggml-vulkan's synchronous tensor_set into a ReBAR-mapped device buffer is a CPU store over the bus: on the A40 VM DeepSeek
+    // V4.1's 31.9 GB tier took 93 s to fill so (the server ready in 114 s against 18 s for the whole-layer plan). Copied a slice
+    // at a time into pinned memory and queued with ggml_backend_tensor_set_async, the device's copy engine moves it, a
+    // synchronize every staging's worth. Same bytes in the same slots.
+    namespace
+    {
+        constexpr std::size_t kTierFillStaging = std::size_t(256) << 20;
+
+        struct TierFillStaging
+        {
+            std::mutex mutex;
+            ggml_backend_buffer_t buffer = nullptr;
+        };
+        TierFillStaging g_tier_fill;
+
+        // ggml-vulkan frees its pinned allocations with its static instance at exit, after the device: free ours first.
+        void tier_fill_free_at_exit()
+        {
+            std::unique_lock<std::mutex> lock(g_tier_fill.mutex, std::try_to_lock);
+            if (!lock.owns_lock()) return;
+            if (g_tier_fill.buffer != nullptr) ggml_backend_buffer_free(g_tier_fill.buffer);
+            g_tier_fill.buffer = nullptr;
+        }
+    }
+
+    bool tier_fill_through_pinned(MoeHotTier& tier, void* const source[3], const int* experts, int count, bool release)
+    {
+        ggml_backend_t backend = tier.backend;
+        ggml_backend_dev_t dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+        ggml_backend_buffer_type_t host_buft = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (host_buft == nullptr || count <= 0) return false;
+        const std::size_t widest = std::max(tier.stride[0], std::max(tier.stride[1], tier.stride[2]));
+        std::lock_guard<std::mutex> lock(g_tier_fill.mutex);
+        if (g_tier_fill.buffer != nullptr && ggml_backend_buffer_get_size(g_tier_fill.buffer) < widest + 256)
+        {
+            ggml_backend_buffer_free(g_tier_fill.buffer);
+            g_tier_fill.buffer = nullptr;
+        }
+        if (g_tier_fill.buffer == nullptr)
+        {
+            static std::once_flag s_exit;
+            std::call_once(s_exit, [] { std::atexit(tier_fill_free_at_exit); });
+            g_tier_fill.buffer = ggml_backend_buft_alloc_buffer(host_buft, std::max(kTierFillStaging, widest + 256));
+            // ggml-vulkan falls back to an ordinary CPU buffer when it cannot pin: its copies would stage and wait.
+            if (g_tier_fill.buffer != nullptr && ggml_backend_buffer_get_type(g_tier_fill.buffer) != host_buft)
+            {
+                ggml_backend_buffer_free(g_tier_fill.buffer);
+                g_tier_fill.buffer = nullptr;
+            }
+            if (g_tier_fill.buffer == nullptr) return false;
+        }
+        auto* stage = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(g_tier_fill.buffer));
+        const std::size_t capacity = ggml_backend_buffer_get_size(g_tier_fill.buffer);
+        auto* base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(tier.buffer));
+        std::size_t used = 0;
+        std::vector<std::pair<std::size_t, std::size_t>> ranges;
+        for (int p = 0; p < 3; ++p)
+        {
+            // Fault the selected experts in on many threads first (as the synchronous fill does).
+            ranges.clear();
+            for (int s = 0; s < count; ++s)
+                ranges.emplace_back(static_cast<std::size_t>(experts[s]) * tier.stride[p], tier.stride[p]);
+            std::sort(ranges.begin(), ranges.end());
+            prefetch_mapped_ranges(static_cast<const std::uint8_t*>(source[p]), ranges);
+            ggml_tensor view{};
+            view.type = GGML_TYPE_I8;
+            view.ne[0] = static_cast<std::int64_t>(tier.stride[p]) * tier.count;
+            view.ne[1] = view.ne[2] = view.ne[3] = 1;
+            view.nb[0] = 1; view.nb[1] = view.nb[2] = view.nb[3] = static_cast<std::size_t>(view.ne[0]);
+            view.buffer = tier.buffer;
+            view.data = base + tier.offset[p];
+            for (int s = 0; s < count; ++s)
+            {
+                const std::size_t bytes = tier.stride[p];
+                if (used + bytes > capacity)
+                {
+                    sync_backend(backend);   // the queued copies have read the staging
+                    used = 0;
+                }
+                const auto* src = static_cast<const std::uint8_t*>(source[p]) + static_cast<std::size_t>(experts[s]) * bytes;
+                std::memcpy(stage + used, src, bytes);
+                ggml_backend_tensor_set_async(backend, &view, stage + used, static_cast<std::size_t>(s) * bytes, bytes);
+                used += (bytes + 255) / 256 * 256;
+                if (release) release_source_pages(src, bytes);
+            }
+        }
+        sync_backend(backend);
+        return true;
+    }
+
     std::size_t moe_hot_tier_swap_bytes(const MoeHotTier& tier)
     {
         if (tier.cpu_visible || tier.fixed <= 0 || tier.fixed >= tier.num_experts || !tier_adapt_enabled()) return 0;
@@ -1588,6 +1679,11 @@ TSG_EXPORT int TSGgml_MoeHotTierRegister(
             }
             if (release_source)
                 for (std::size_t i = 0; i < src.size(); ++i) release_source_pages(src[i], len[i]);
+        }
+        else if (vulkan_queued_transfers(g_backend) && !host_moe_seam_fault(kSeamFaultPinnedUnavailable)
+            && tier_fill_through_pinned(*tier, source, experts, count, release_source != 0))
+        {
+            // The fixed slots went up on the device's copy engine (tier_fill_through_pinned).
         }
         else
         {
