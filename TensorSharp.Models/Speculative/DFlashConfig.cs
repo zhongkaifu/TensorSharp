@@ -56,6 +56,11 @@ namespace TensorSharp.Models
     ///                the TARGET's LM head turns the result into
     ///                <see cref="BlockSize"/> rows of logits. Row 0 is the
     ///                anchor's own prediction and is discarded.
+    ///
+    /// Magnitude's exports (magnitudedev's Qwen3.5-4B / Qwen3.6-35B-A3B drafters) say per layer what C does: each layer's
+    /// block causality (<see cref="CausalLayers"/>) and window (<see cref="LayerWindow"/>; a false sliding_window_pattern entry
+    /// is a full-attention layer), read as Magnitude's dflash family reads them. A header key or tensor the drafter does not
+    /// execute is refused (<see cref="AdmitHeader"/>, <see cref="UnreadTensors"/>), never ignored.
     /// </summary>
     public sealed class DFlashConfig
     {
@@ -108,6 +113,10 @@ namespace TensorSharp.Models
         /// already shifted these by +1, so id L means "the hidden state entering
         /// 0-based target layer L" == "the output of target layer L-1".</summary>
         public int[] TargetLayerIds { get; private set; } = Array.Empty<int>();
+
+        /// <summary>The taps in TensorSharp's numbering (a file that numbers them otherwise than TensorSharp:
+        /// <see cref="TargetLayerIds"/> name the layer whose input each reads).</summary>
+        internal void UseTargetLayers(int[] layers) => TargetLayerIds = (int[])layers.Clone();
 
         /// <summary>dflash.attention.sliding_window (the drafter's own SWA span,
         /// applied against its KV ring).</summary>
@@ -230,20 +239,90 @@ namespace TensorSharp.Models
         /// block: 98 MB of F32 K/V for the Nemotron-3.5 DFlash module's six layers).</summary>
         public const int FullAttentionWindowCap = 8192;
 
-        /// <summary>A full-attention drafter (<see cref="FullAttention"/>) attends the last
-        /// min(<paramref name="contextLength"/>, <see cref="FullAttentionWindowCap"/>) positions (the cap when the
-        /// trunk's context is not known); no-op for a sliding-window drafter.</summary>
+        /// <summary>A drafter's full-attention layers (<see cref="FullLayers"/>: every layer of a drafter with no
+        /// dflash.attention.sliding_window, or the layers its sliding_window_pattern marks false) attend the last
+        /// min(<paramref name="contextLength"/>, <see cref="FullAttentionWindowCap"/>, the drafter's own trained
+        /// dflash.context_length) positions (the cap when the trunk's context is not known); <see cref="SlidingWindow"/> becomes
+        /// the widest layer's window, which sizes the ring. No-op for a drafter whose layers all slide.</summary>
         public void ServeFullAttention(int contextLength)
         {
-            if (!FullAttention) return;
-            SlidingWindow = contextLength > 0 ? Math.Min(contextLength, FullAttentionWindowCap) : FullAttentionWindowCap;
+            if (!HasFullLayers) return;
+            int window = contextLength > 0 ? Math.Min(contextLength, FullAttentionWindowCap) : FullAttentionWindowCap;
+            ResolveLayerWindows(DraftContextLength > 0 ? Math.Min(window, DraftContextLength) : window);
         }
 
-        /// <summary>dflash.attention.causal: block row i attends to block rows 0..i only.
+        /// <summary>dflash.context_length: the longest sequence the drafter was trained on (0: not recorded). A full-attention
+        /// layer never reads further back than it (Magnitude's rule).</summary>
+        public int DraftContextLength { get; private set; }
+
+        /// <summary>Per draft layer, whether it attends the whole history (bounded as <see cref="ServeFullAttention"/> says)
+        /// rather than the sliding window: dflash.attention.sliding_window_pattern's false entries (Qwen3.5-4B's DFlash drafter
+        /// keeps its last layer global), or every layer of a drafter without dflash.attention.sliding_window.</summary>
+        public bool[] FullLayers { get; private set; } = Array.Empty<bool>();
+
+        /// <summary>True when any draft layer attends the whole history.</summary>
+        public bool HasFullLayers => Array.IndexOf(FullLayers, true) >= 0;
+
+        /// <summary>The window, in positions, draft layer <paramref name="layer"/>'s block queries read: query p + s sees a
+        /// history key at q when (p + s) - q &lt; window (a strict-distance window). The sliding span, or a full layer's served
+        /// window; <see cref="SlidingWindow"/> is the widest.</summary>
+        public int LayerWindow(int layer) => _layerWindows.Length == 0 ? SlidingWindow : _layerWindows[layer];
+
+        private int[] _layerWindows = Array.Empty<int>();
+
+        /// <summary>The sliding layers' span (dflash.attention.sliding_window), kept apart from the full layers' window.</summary>
+        private int _slidingSpan;
+
+        /// <summary>Each layer's window: the sliding span, or <paramref name="fullWindow"/> for a full-attention layer;
+        /// <see cref="SlidingWindow"/> = the widest (the ring holds it and a block).</summary>
+        private void ResolveLayerWindows(int fullWindow)
+        {
+            _layerWindows = new int[NumLayers];
+            int widest = 0;
+            for (int il = 0; il < NumLayers; il++)
+            {
+                _layerWindows[il] = il < FullLayers.Length && FullLayers[il] ? fullWindow : _slidingSpan;
+                widest = Math.Max(widest, _layerWindows[il]);
+            }
+            SlidingWindow = widest;
+        }
+
+        /// <summary>dflash.attention.causal for every draft layer: block row i attends to block rows 0..i only.
         /// False (or absent) for DFlash / DFlash2, which draft non-causally inside the
         /// block; true for a DSpine drafter and for the Nemotron-3.5 DSpark module (its
-        /// llama.cpp context keeps the causal mask over the block's keys).</summary>
+        /// llama.cpp context keeps the causal mask over the block's keys). A drafter that says it per layer
+        /// (<see cref="CausalLayers"/>) is causal here only when every layer is.</summary>
         public bool CausalBlock { get; private set; }
+
+        /// <summary>dflash.attention.causal per draft layer: one BOOL broadcasts, an ARRAY&lt;BOOL&gt; names each layer
+        /// (Qwen3.5-4B's DFlash drafter: causal in layers 0-4, bidirectional in its last).</summary>
+        public bool[] CausalLayers { get; private set; } = Array.Empty<bool>();
+
+        /// <summary>Whether draft layer <paramref name="layer"/>'s block rows attend causally inside the block.</summary>
+        public bool IsCausalLayer(int layer) => CausalLayers.Length == 0 ? CausalBlock : CausalLayers[layer];
+
+        /// <summary>True when any draft layer attends causally inside the block.</summary>
+        public bool AnyCausalLayer => CausalBlock || Array.IndexOf(CausalLayers, true) >= 0;
+
+        /// <summary>True when every draft layer reads the same window with the same block causality: the drafter's attention
+        /// is one mask (every drafter before the per-layer exports).</summary>
+        public bool UniformBlockAttention
+        {
+            get
+            {
+                for (int il = 1; il < NumLayers; il++)
+                    if (LayerWindow(il) != LayerWindow(0) || IsCausalLayer(il) != IsCausalLayer(0)) return false;
+                return true;
+            }
+        }
+
+        /// <summary>dflash.embedding_scale: the factor the block's embedded rows take (the target's table rows, raw: no trunk
+        /// scale of their own). 1 = none; the Nemotron-3.5-Bolt-E4B DFlash drafter records sqrt(2560).</summary>
+        public float EmbeddingScale { get; private set; } = 1f;
+
+        /// <summary>dflash.vocab_size: the vocabulary the drafter was exported against (0: not recorded); the target's must be
+        /// the same.</summary>
+        public int VocabSize { get; private set; }
 
         /// <summary>The admitted causal DFlash2 companion reads the target's prepared mixer inputs.</summary>
         internal bool MixerInputTaps { get; private set; }
@@ -564,6 +643,9 @@ namespace TensorSharp.Models
                 throw new InvalidOperationException(
                     $"Expected a '{ArchName}' GGUF for the Muse-Glimmer DFlash drafter but got '{arch}'.");
             }
+            // Every key is one TensorSharp executes, of the type it reads (Magnitude's rule: a drafter feature outside the
+            // admitted set is refused, never ignored), before anything is read.
+            AdmitHeader(gguf);
 
             int keyLength = (int)gguf.GetUint32($"{ArchName}.attention.key_length");
             int valueLength = (int)gguf.GetUint32($"{ArchName}.attention.value_length", (uint)keyLength);
@@ -602,7 +684,9 @@ namespace TensorSharp.Models
                 SelectorTopK = (int)gguf.GetUint32($"{ArchName}.selector_top_k", 0),
                 LogitScale = gguf.GetFloat32($"{ArchName}.logit_scale", 1f),
                 FinalLogitSoftcap = gguf.GetFloat32($"{ArchName}.final_logit_softcapping", 0f),
-                CausalBlock = gguf.GetBool($"{ArchName}.attention.causal", false),
+                DraftContextLength = (int)Math.Min(gguf.GetUint32($"{ArchName}.context_length", 0), int.MaxValue),
+                EmbeddingScale = gguf.GetFloat32($"{ArchName}.embedding_scale", 1f),
+                VocabSize = (int)Math.Min(gguf.GetUint32($"{ArchName}.vocab_size", 0), int.MaxValue),
                 DSpineVersion = (int)gguf.GetUint32($"{ArchName}.dspine.version", 0),
                 DSpineCodeSize = (int)gguf.GetUint32($"{ArchName}.dspine.code_size", 0),
                 DSpineRank = (int)gguf.GetUint32($"{ArchName}.dspine.rank", 0),
@@ -617,13 +701,48 @@ namespace TensorSharp.Models
             // the probes below look at the raw file, not the merged names.
             if (gguf.Tensors.TryGetValue("markov_w1.weight", out var markovW1))
                 cfg.MarkovRank = (int)markovW1.Shape[0];
-            cfg.SampleFromAnchor = !gguf.Metadata.TryGetValue($"{ArchName}.sample_from_anchor", out object sampleAnchor) || sampleAnchor switch
+            if (gguf.Metadata.ContainsKey($"{ArchName}.markov_rank"))
+            {
+                // Magnitude's rule: a declared rank names the Markov head's, which the file must carry.
+                uint declared = gguf.GetUint32($"{ArchName}.markov_rank");
+                if (cfg.MarkovRank == 0 || declared != (uint)cfg.MarkovRank)
+                    throw new NotSupportedException(cfg.MarkovRank == 0
+                        ? $"{ArchName}.markov_rank {declared} without a Markov head (markov_w1.weight)."
+                        : $"{ArchName}.markov_rank {declared} differs from markov_w1.weight's rank {cfg.MarkovRank}.");
+            }
+            bool anchorDeclared = gguf.Metadata.TryGetValue($"{ArchName}.sample_from_anchor", out object sampleAnchor);
+            cfg.SampleFromAnchor = !anchorDeclared || sampleAnchor switch
             {
                 bool b => b,
                 string text => string.Equals(text.Trim(), "true", StringComparison.OrdinalIgnoreCase),
                 _ => true,
             };
+            // Without a Markov head a block's row 0 is the anchor's own slot (Magnitude's MaskSlots, its default for every
+            // drafter but DSpark): false says so. True would make row 0 a draft, which only the DSpark head reads.
+            if (anchorDeclared && cfg.SampleFromAnchor && cfg.MarkovRank == 0)
+                throw new NotSupportedException(
+                    $"{ArchName}.sample_from_anchor = true on a drafter without a Markov head (an anchor-first DFlash block) is not implemented.");
+            if (gguf.Metadata.ContainsKey($"{ArchName}.has_confidence_head") && cfg.MarkovRank == 0)
+                throw new NotSupportedException($"{ArchName}.has_confidence_head on a drafter without a Markov head.");
             cfg.HasAttentionSinks = gguf.Tensors.ContainsKey("blk.0.attn_sinks.weight") || gguf.Tensors.ContainsKey("blk.0.attn_sinks");
+            cfg.ReadBlockCausality(gguf);
+            cfg.ValidateRotarySections(gguf);
+            if (!(cfg.EmbeddingScale > 0f) || float.IsInfinity(cfg.EmbeddingScale))
+                throw new NotSupportedException($"{ArchName}.embedding_scale {cfg.EmbeddingScale} is not a positive finite factor.");
+            string softcapMode = gguf.GetString($"{ArchName}.selector_softcap_mode");
+            if (softcapMode != null && !cfg.HasSelector)
+                throw new NotSupportedException($"{ArchName}.selector_softcap_mode on a drafter without a candidate selector.");
+            if (softcapMode is not (null or "before_correction" or "after_correction"))
+                throw new NotSupportedException(
+                    $"{ArchName}.selector_softcap_mode '{softcapMode}' is neither before_correction nor after_correction.");
+            if (softcapMode == "after_correction")
+            {
+                // The cap goes over unary + transition (Inkling-2-Mini's DFlash2): cap * tanh(score / cap) is strictly
+                // increasing, so the walk's greedy choice, and the softmax ranking it takes its confidence from, are those of
+                // the uncapped score; Magnitude passes the uncapped logits to the walk for the same reason. (before_correction,
+                // the default, caps the unary term alone, as the selector always did.)
+                cfg.FinalLogitSoftcap = 0f;
+            }
 
             // YaRN (llama.cpp's LLM_KV_ROPE_SCALING_*; the extrapolation mix defaults to 1 for a YaRN file, as
             // llama_context's yarn_ext_factor < 0 does).
@@ -663,6 +782,15 @@ namespace TensorSharp.Models
             }
             if (cfg.SwaPattern.Length == 0)
                 cfg.SwaPattern = Enumerable.Repeat(true, cfg.NumLayers).ToArray();
+            if (cfg.SwaPattern.Length == cfg.NumLayers && cfg.NumLayers > 0)
+            {
+                // A layer the pattern marks false attends the whole history, as every layer of a drafter without a window does;
+                // it is served with the cap until ServeFullAttention narrows it to the trunk's context.
+                cfg._slidingSpan = cfg.SlidingWindow;
+                cfg.FullLayers = cfg.FullAttention ? Enumerable.Repeat(true, cfg.NumLayers).ToArray() : Array.ConvertAll(cfg.SwaPattern, s => !s);
+                if (cfg.HasFullLayers)
+                    cfg.ResolveLayerWindows(cfg.DraftContextLength > 0 ? Math.Min(FullAttentionWindowCap, cfg.DraftContextLength) : FullAttentionWindowCap);
+            }
 
             cfg.MixerInputTaps = cfg.CausalBlock && allowCausalDFlash2;
             cfg.ApplyDiagnosticOverrides();
@@ -758,23 +886,219 @@ namespace TensorSharp.Models
             if (!IsDSpine && CausalBlock && (HasConv || HasSelector) && !allowCausalDFlash2)
                 throw new NotSupportedException(
                     $"A block-causal DFlash2 drafter ({ArchName}.attention.causal = true) requires a target that supports its capture format.");
+            if (!IsDSpine && !CausalBlock && AnyCausalLayer && (HasConv || HasSelector))
+                throw new NotSupportedException(
+                    $"A DFlash2 drafter whose layers differ in block causality ({ArchName}.attention.causal per layer) is not implemented.");
             ValidateDSpine();
             if (SwaPattern.Length != NumLayers)
             {
                 throw new InvalidOperationException(
                     $"{ArchName}.attention.sliding_window_pattern has {SwaPattern.Length} entries for {NumLayers} layers.");
             }
+            // A full-attention layer (a false pattern entry) reads the ring's whole span: the ring is sized for the widest
+            // layer's window (ServeFullAttention), and each layer's mask keeps its own.
+        }
+
+        /// <summary>True when <paramref name="draft"/>'s dflash.attention.causal says every draft layer is block-causal (a BOOL
+        /// true, or an ARRAY&lt;BOOL&gt; of trues); false for any other value, which <see cref="FromGguf"/> reads or refuses.</summary>
+        public static bool DeclaresEveryLayerCausal(GgufFile draft)
+        {
+            ArgumentNullException.ThrowIfNull(draft);
+            if (!draft.Metadata.TryGetValue($"{ArchName}.attention.causal", out object value)) return false;
+            return value is true || value is bool[] { Length: > 0 } layers && Array.IndexOf(layers, false) < 0;
+        }
+
+        /// <summary>
+        /// dflash.attention.causal: absent (false), one BOOL for every layer, or an ARRAY&lt;BOOL&gt; with an entry per layer
+        /// (Magnitude's reading; Qwen3.5-4B's DFlash drafter). <see cref="CausalBlock"/> is true when every layer is causal.
+        /// Any other shape is refused, naming the key.
+        /// </summary>
+        private void ReadBlockCausality(GgufFile gguf)
+        {
+            string key = $"{ArchName}.attention.causal";
+            bool[] layers;
+            if (!gguf.Metadata.TryGetValue(key, out object value))
+                layers = new bool[NumLayers];
+            else if (value is bool scalar)
+                layers = Enumerable.Repeat(scalar, NumLayers).ToArray();
+            else if (value is bool[] perLayer && perLayer.Length == NumLayers)
+                layers = (bool[])perLayer.Clone();
+            else
+                throw new NotSupportedException(value is bool[] wrong
+                    ? $"{key} has {wrong.Length} entries for {NumLayers} draft layers."
+                    : $"{key} must be a BOOL or an ARRAY<BOOL> with one entry per draft layer.");
+            CausalLayers = layers;
+            CausalBlock = NumLayers > 0 && Array.IndexOf(layers, false) < 0;
+        }
+
+        /// <summary>What a drafter header value may be: an unsigned count, a number, a BOOL, a BOOL or an ARRAY&lt;BOOL&gt;, a
+        /// BOOL or a "true"/"false" STRING, an ARRAY of counts, an ARRAY&lt;BOOL&gt;, a STRING.</summary>
+        private enum HeaderKind { Count, Number, Flag, FlagOrFlags, FlagOrText, Counts, Flags, Text }
+
+        /// <summary>
+        /// Every dflash.* key a drafter header may carry, with its type: the keys <see cref="FromGguf"/> executes, and the ones
+        /// it validates (dflash.context_length bounds a full layer's window; dflash.rope.dimension_count and
+        /// dflash.rope.dimension_sections must describe the one rotary it runs; dflash.vocab_size must be the target's;
+        /// dflash.markov_rank and dflash.has_confidence_head need the Markov head, whose confidence projection only weighs a
+        /// draft's confidence, never its token; dflash.dspine.source_revision is provenance).
+        /// </summary>
+        private static readonly System.Collections.Generic.Dictionary<string, HeaderKind> AdmittedKeys = new(StringComparer.Ordinal)
+        {
+            ["block_count"] = HeaderKind.Count, ["context_length"] = HeaderKind.Count, ["embedding_length"] = HeaderKind.Count,
+            ["feed_forward_length"] = HeaderKind.Count, ["vocab_size"] = HeaderKind.Count, ["block_size"] = HeaderKind.Count,
+            ["attention.head_count"] = HeaderKind.Count, ["attention.head_count_kv"] = HeaderKind.Count,
+            ["attention.key_length"] = HeaderKind.Count, ["attention.value_length"] = HeaderKind.Count,
+            ["attention.layer_norm_rms_epsilon"] = HeaderKind.Number, ["attention.sliding_window"] = HeaderKind.Count,
+            ["attention.sliding_window_pattern"] = HeaderKind.Flags, ["attention.causal"] = HeaderKind.FlagOrFlags,
+            ["rope.freq_base"] = HeaderKind.Number, ["rope.dimension_count"] = HeaderKind.Count, ["rope.dimension_sections"] = HeaderKind.Counts,
+            ["rope.scaling.type"] = HeaderKind.Text, ["rope.scaling.factor"] = HeaderKind.Number,
+            ["rope.scaling.original_context_length"] = HeaderKind.Count, ["rope.scaling.yarn_ext_factor"] = HeaderKind.Number,
+            ["rope.scaling.attn_factor"] = HeaderKind.Number, ["rope.scaling.yarn_beta_fast"] = HeaderKind.Number,
+            ["rope.scaling.yarn_beta_slow"] = HeaderKind.Number,
+            ["target_layers"] = HeaderKind.Counts, ["embedding_scale"] = HeaderKind.Number,
+            ["conv_kernel_size"] = HeaderKind.Count, ["conv_group_size"] = HeaderKind.Count,
+            ["selector_rank"] = HeaderKind.Count, ["selector_top_k"] = HeaderKind.Count, ["selector_softcap_mode"] = HeaderKind.Text,
+            ["logit_scale"] = HeaderKind.Number, ["final_logit_softcapping"] = HeaderKind.Number,
+            ["sample_from_anchor"] = HeaderKind.FlagOrText, ["markov_rank"] = HeaderKind.Count, ["has_confidence_head"] = HeaderKind.Flag,
+            ["dspine.version"] = HeaderKind.Count, ["dspine.code_size"] = HeaderKind.Count, ["dspine.rank"] = HeaderKind.Count,
+            ["dspine.eps"] = HeaderKind.Number, ["dspine.head_topk"] = HeaderKind.Count, ["dspine.source_revision"] = HeaderKind.Text,
+        };
+
+        /// <summary>
+        /// Refuses (<see cref="NotSupportedException"/>, naming the key) a drafter header with a dflash.* key TensorSharp does not
+        /// execute, or a key of another type than it reads: a feature it would otherwise ignore drafts from another model than the
+        /// trained one, and a mistyped value used to escape as an InvalidCastException (a per-layer dflash.attention.causal
+        /// read as one BOOL). A LiLiCorr drafter (lilicorr.*) is named as such. tokenizer.ggml.mask_token_id must be a count.
+        /// </summary>
+        private static void AdmitHeader(GgufFile gguf)
+        {
+            string prefix = ArchName + ".";
+            var unknown = new System.Collections.Generic.List<string>();
+            bool lilicorr = false;
+            foreach (var (key, value) in gguf.Metadata)
+            {
+                if (key.StartsWith("lilicorr.", StringComparison.Ordinal))
+                {
+                    lilicorr = true;
+                    continue;
+                }
+                if (key == "tokenizer.ggml.mask_token_id")
+                {
+                    if (!IsKind(value, HeaderKind.Count)) throw MistypedKey(key, value, HeaderKind.Count);
+                    continue;
+                }
+                if (!key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                if (!AdmittedKeys.TryGetValue(key[prefix.Length..], out HeaderKind kind))
+                    unknown.Add(key);
+                else if (!IsKind(value, kind))
+                    throw MistypedKey(key, value, kind);
+            }
+            if (lilicorr)
+                throw new NotSupportedException("A LiLiCorr drafter (lilicorr.* metadata: a candidate corrector over the block's top-k " +
+                    "lattice) is not implemented.");
+            if (unknown.Count > 0)
+                throw new NotSupportedException($"The drafter's header carries {string.Join(", ", unknown)}, which TensorSharp's drafter does not implement.");
+        }
+
+        /// <summary>
+        /// The tensors of <paramref name="gguf"/> this drafter's graphs never read (null: none), named for a refusal: a learned
+        /// mask embedding, a softmax tap fusion, a recurrent Markov head, separate context projections, an own LM head, layers
+        /// past dflash.block_count (a LiLiCorr corrector's) are each another drafter than the one TensorSharp runs. Read: the
+        /// encoder (fc, enc.output_norm), output_norm, an own token_embd, each layer's attention and FFN (their biases, sinks
+        /// and DFlash2 convolutions), the selector's codebooks, the Markov head (and its confidence projection, which only weighs
+        /// confidences), and the NVFP4 <c>.scale</c> sidecar of any of them. A DSpine export is its own format (not checked).
+        /// </summary>
+        public string UnreadTensors(GgufFile gguf)
+        {
+            ArgumentNullException.ThrowIfNull(gguf);
+            if (IsDSpine || FamilyBlocks) return null;
+            var read = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+                { "fc.weight", "enc.output_norm.weight", "output_norm.weight", "token_embd.weight" };
+            if (MarkovRank > 0)
+                read.UnionWith(new[] { "markov_w1.weight", "markov_w2.weight", "markov_w2.bias", "conf_proj.weight", "conf_proj.bias" });
+            if (HasSelector)
+                read.UnionWith(new[] { "selector_hidden.weight", "selector_predecessor.weight", "selector_successor.weight" });
+            string[] layer =
+            {
+                "attn_norm.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_q_norm.weight", "attn_k_norm.weight",
+                "attn_output.weight", "ffn_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight", "attn_q.bias",
+                "attn_k.bias", "attn_v.bias", "attn_output.bias", "attn_sinks.weight", "attn_sinks",
+            };
             for (int il = 0; il < NumLayers; il++)
             {
-                if (!SwaPattern[il])
-                {
-                    // The drafter's history lives in a RingRows-row ring sized for
-                    // the SWA span; a full-attention draft layer would have to read
-                    // arbitrarily far back, which the ring cannot serve.
-                    throw new NotSupportedException(
-                        $"DFlash draft layer {il} is not a sliding-window layer; the drafter's KV ring only holds {RingRows} positions.");
-                }
+                foreach (string s in layer) read.Add($"blk.{il}.{s}");
+                if (HasConv)
+                    read.UnionWith(new[] { $"blk.{il}.attn_conv_base", $"blk.{il}.attn_conv_proj.weight", $"blk.{il}.ffn_conv_base", $"blk.{il}.ffn_conv_proj.weight" });
             }
+            var unread = new System.Collections.Generic.List<string>();
+            foreach (string name in gguf.Tensors.Keys)
+            {
+                if (read.Contains(name)) continue;
+                if (name.EndsWith(".scale", StringComparison.Ordinal) && read.Contains(name[..^".scale".Length] + ".weight")) continue;
+                unread.Add(name);
+            }
+            if (unread.Count == 0) return null;
+            unread.Sort(StringComparer.Ordinal);
+            return string.Join(", ", unread.Take(6)) + (unread.Count > 6 ? $" and {unread.Count - 6} more" : "");
+        }
+
+        private static bool IsKind(object value, HeaderKind kind) => kind switch
+        {
+            HeaderKind.Count => value is byte or ushort or uint or ulong || value is sbyte s && s >= 0 || value is short h && h >= 0
+                || value is int i && i >= 0 || value is long l && l >= 0,
+            HeaderKind.Number => value is float or double or byte or ushort or uint or ulong or sbyte or short or int or long,
+            HeaderKind.Flag => value is bool,
+            HeaderKind.FlagOrFlags => value is bool or bool[],
+            HeaderKind.FlagOrText => value is bool || value is string t && (t.Trim().Equals("true", StringComparison.OrdinalIgnoreCase)
+                || t.Trim().Equals("false", StringComparison.OrdinalIgnoreCase)),
+            HeaderKind.Counts => value is int[] or uint[],
+            HeaderKind.Flags => value is bool[],
+            HeaderKind.Text => value is string,
+            _ => false,
+        };
+
+        private static NotSupportedException MistypedKey(string key, object value, HeaderKind kind)
+            => new($"{key} is a {DescribeValue(value)}, where the drafter reads {kind switch
+            {
+                HeaderKind.Count => "an unsigned integer",
+                HeaderKind.Number => "a number",
+                HeaderKind.Flag => "a BOOL",
+                HeaderKind.FlagOrFlags => "a BOOL or an ARRAY<BOOL>",
+                HeaderKind.FlagOrText => "a BOOL (or \"true\" / \"false\")",
+                HeaderKind.Counts => "an ARRAY of integers",
+                HeaderKind.Flags => "an ARRAY<BOOL>",
+                _ => "a STRING",
+            }}.");
+
+        private static string DescribeValue(object value) => value switch
+        {
+            bool[] a => $"ARRAY<BOOL>[{a.Length}]",
+            Array a => $"ARRAY<{a.GetType().GetElementType()?.Name}>[{a.Length}]",
+            null => "null",
+            _ => $"{value.GetType().Name} ({value})",
+        };
+
+        /// <summary>
+        /// dflash.rope.dimension_count and dflash.rope.dimension_sections describe the drafter's rotary, which TensorSharp runs as
+        /// one NeoX table over the whole head: a count other than the head width (a partial rotary) is refused, and sections are
+        /// admitted only as Magnitude admits them, one text axis over the head ([head_dim / 2, 0, 0, 0]: Qwen3.5's and
+        /// Qwen3.8's drafters record their target's layout that way), never beside a rope scaling.
+        /// </summary>
+        private void ValidateRotarySections(GgufFile gguf)
+        {
+            string countKey = $"{ArchName}.rope.dimension_count";
+            if (gguf.Metadata.ContainsKey(countKey) && gguf.GetUint32(countKey) != (uint)HeadDim)
+                throw new NotSupportedException($"{countKey} {gguf.GetUint32(countKey)} differs from the head width {HeadDim} (a partial rotary is not implemented for a drafter).");
+            string sectionsKey = $"{ArchName}.rope.dimension_sections";
+            if (!gguf.Metadata.ContainsKey(sectionsKey)) return;
+            int[] sections = gguf.GetInt32Array(sectionsKey) ?? Array.Empty<int>();
+            bool oneTextAxis = sections.Length > 0 && (long)sections[0] * 2 == HeadDim;
+            for (int i = 1; i < sections.Length; i++) oneTextAxis &= sections[i] == 0;
+            if (!oneTextAxis)
+                throw new NotSupportedException($"{sectionsKey} [{string.Join(",", sections)}] is not one text axis over the {HeadDim}-wide head.");
+            string scaling = gguf.GetString($"{ArchName}.rope.scaling.type");
+            if (scaling != null && scaling != "none")
+                throw new NotSupportedException($"A drafter's rotary is either sectioned ({sectionsKey}) or scaled ({ArchName}.rope.scaling.type '{scaling}'), not both.");
         }
 
         /// <summary>
@@ -794,6 +1118,8 @@ namespace TensorSharp.Models
             }
             if (!CausalBlock)
                 throw new NotSupportedException($"A DSpine drafter must have {ArchName}.attention.causal = true.");
+            if (HasFullLayers && !FullAttention)
+                throw new NotSupportedException("A DSpine drafter's layers all slide over one window.");
             if (HasConv || HasSelector || MarkovRank > 0 || HasAttentionSinks)
             {
                 throw new NotSupportedException(
@@ -809,6 +1135,15 @@ namespace TensorSharp.Models
                 throw new InvalidOperationException($"{ArchName}.dspine.head_topk {k} must be a power of two in [2, 64].");
         }
 
+        /// <summary>The layers' windows: one span (or full attention) for every layer, else each layer's.</summary>
+        private string DescribeWindows()
+        {
+            if (FullAttention) return "full attention (window " + SlidingWindow + ")";
+            if (!HasFullLayers) return "swa=" + SlidingWindow;
+            return "swa=" + _slidingSpan + " with full attention (window " + LayerWindow(Array.IndexOf(FullLayers, true)) + ") in layers " +
+                string.Join(",", Enumerable.Range(0, NumLayers).Where(il => FullLayers[il]));
+        }
+
         public override string ToString()
             => FamilyBlocks
                 ? $"dspark/{FamilyLayout}(stages={NumLayers} of the target's blocks, hidden={HiddenSize}, heads={NumHeads}x{HeadDim}, experts " +
@@ -817,11 +1152,13 @@ namespace TensorSharp.Models
                   $"{(HasConfidenceHead ? ", confidence head" : "")})"
                 : $"{(IsDSpine ? "dspine" : MarkovRank > 0 ? "dspark" : IsDFlash2 ? "dflash2" : "dflash")}(layers={NumLayers}, hidden={HiddenSize}, " +
                $"ffn={IntermediateSize}, heads={NumHeads}/{NumKVHeads}x{HeadDim}, " +
-               $"block={BlockSize}, drafts={MaxDraftTokens}, {(FullAttention ? "full attention (window " + SlidingWindow + ")" : "swa=" + SlidingWindow)}, ring={RingRows}, " +
+               $"block={BlockSize}, drafts={MaxDraftTokens}, {DescribeWindows()}, ring={RingRows}, " +
                $"targets=[{string.Join(",", TargetLayerIds)}], feature={FeatureSize}, mask={MaskTokenId}" +
                (MarkovRank > 0 ? $", markov=r{MarkovRank}{(SampleFromAnchor ? "" : ", bonus-anchor")}" : string.Empty) +
                (HasAttentionSinks ? ", attn-sinks" : string.Empty) +
                (CausalBlock && !IsDSpine ? ", causal block" : string.Empty) +
+               (!CausalBlock && AnyCausalLayer ? $", causal block in layers {string.Concat(CausalLayers.Select(c => c ? '1' : '0'))}" : string.Empty) +
+               (EmbeddingScale != 1f ? $", embedding x{EmbeddingScale:G6}" : string.Empty) +
                (HasYarn ? $", yarn x{1f / RopeFreqScale:G4}/{RopeOriginalContext}" : string.Empty) +
                (HasConv ? $", conv={ConvKernelSize}x{ConvGroupSize}({ConvNumGroups}g)" : string.Empty) +
                (HasSelector ? $", selector=r{SelectorRank}/k{SelectorTopK}" : string.Empty) +

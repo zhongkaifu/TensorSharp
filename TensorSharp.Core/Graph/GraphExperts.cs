@@ -118,6 +118,15 @@ namespace TensorSharp.Graph
         /// <summary>Where <paramref name="layer"/>'s host experts live when they are packed in page-locked host memory the
         /// device can address (<see cref="HostExpertCopies"/>), or null: each at its place in its stack's mapping.</summary>
         HostExpertCopies? Copies(int layer) => null;
+
+        /// <summary>
+        /// Copy host experts' bytes from where their stacks' mappings hold them (<c>Source</c>, <c>Bytes</c> each) into host memory
+        /// (<c>Destination</c>) with explicit parallel reads of the model's files (pread on handles of their own), as Magnitude's
+        /// prompt conveyor reads a group's cold experts (magnitudedev/magnitude, Apache-2.0, experts/watcher/scratch.rs): a mapping
+        /// faulted in by one thread reads 4 KB at a time. False, with nothing guaranteed copied, where a source lies in no file the
+        /// model mapped (the caller copies through the mapping instead).
+        /// </summary>
+        bool ReadMapped(IReadOnlyList<(IntPtr Source, long Bytes, IntPtr Destination)> reads) => false;
     }
 
     /// <summary>

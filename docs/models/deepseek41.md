@@ -37,9 +37,23 @@ TensorSharp removed DeepSeek V4 (`deepseek4`) support on 2026-12-04: a `deepseek
 GGUF is refused at load, and V4.1 is the DeepSeek family TensorSharp serves.
 
 
+## Run the 1214 preset
+
+Use [the DeepSeek V4.1 Flash preset](../../config/deepseek-v4.1-flash.json) from the repository root:
+
+```bash
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll \
+  --config config/deepseek-v4.1-flash.json
+```
+
+The preset pins seven `UD-Q2_K_XL` shards with Q5_K Engram, `mmproj-BF16.gguf`,
+and the matching Q8_0 DSpark drafter. The full download is about 344 GB.
+File identities, configuration expansion, and GGUF headers have been checked.
+Full-weight inference and performance for 1214 remain unverified.
+
 ## Download the repaired Q2_K/Q5_K checkpoint
 
-For new downloads, use `Q2_K-Q5/` from
+To reproduce the earlier ten-shard measurements, use `Q2_K-Q5/` from
 [smalinin/DeepSeek-V4.1-Flash-GGUF](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF/tree/d1de55c19f95172c882906cc83c0e55932d26a63/Q2_K-Q5),
 pinned to `d1de55c19f95172c882906cc83c0e55932d26a63`. Keep all ten shards
 together and give TensorSharp the first shard. The files total **335,382,014,624
@@ -342,7 +356,7 @@ that stage's balance; vision needs additional space.
 
 ## Run it
 
-Server, with the 1017 files from [above](#unsloths-deepseek-v41-flash-1017-ggufs):
+For new downloads, use [the 1214 preset](#run-the-1214-preset). The following server command reproduces the 1017 benchmark setup with the [1017 files](#unsloths-deepseek-v41-flash-1017-ggufs):
 
 ```bash
 MAX_CONTEXT=32768 \
@@ -369,7 +383,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
 |---|---|
 | `ggml_cuda` | The serving path and the only backend measured with the full checkpoint. TensorSharp-owned CUDA nodes run V4.1's exact F32 attention, its row-invariant products and the wide top-k on the fused-op backend; ggml stays unchanged. Local and multi-node layer split, TP and the hybrid. |
 | `cuda` | The CUDA graph executor, on one device or a local layer split. Its loading and memory were measured with the full checkpoint on four A40s (design record, S9). Its serving speed has not been re-measured. |
-| `ggml_metal`, `ggml_vulkan` | Text and vision. These cannot run V4.1's own graph ops next to host-expert pauses, so `--n-cpu-moe` / `--cpu-moe` fail there ([Host experts](#host-experts)). The removed engines had no Vulkan vision. |
+| `ggml_metal`, `ggml_vulkan` | Text, vision and host experts. V4.1's own graph ops run between the host-expert pauses: on `ggml_metal` as TensorSharp's Metal kernels, on `ggml_vulkan` on the host ([Host experts](#host-experts)). The removed engines had no Vulkan vision. |
 | `mlx` | Text, vision, DSpark and host experts. |
 | `ggml_cpu`, `cpu` | Correctness and portability paths, not serving paths: every token reads six of 384 routed experts per layer from the mapped shards. `cpu` needs no native library. |
 
@@ -417,9 +431,26 @@ V4.1's clamped SwiGLU, as other MoE families do. `--cpu-moe-threads` /
 On `ggml_cuda` a prompt chunk streams an offloaded layer's routed experts to
 the device in expert groups, through one 512 MiB staging buffer a rank. With
 `--n-cpu-moe 2` on four A40s the runtime prefilled 400-405 tok/s at 512 tokens
-and 466-474 at 2,048. On `ggml_metal` and `ggml_vulkan` a graph that holds
-V4.1's own quantization and pooling nodes beside host-expert pauses fails at
-its first step, so V4.1 runs there with every expert on the device.
+and 466-474 at 2,048.
+
+On `ggml_metal` and `ggml_vulkan` V4.1's own graph ops (the trained cache
+rounding and the candidate filter's pooling, which ggml has no op for) run
+inside each slice between the host-expert pauses, as they do in a graph
+without pauses: queued on the Metal queue as TensorSharp's kernels, or on the
+host for `ggml_vulkan`. Before 2026-12-13 such a graph failed at its first
+step.
+
+The accelerator expert tiers serve V4.1's layers as they serve other MoE
+families: a layer's most-routed experts in device slots (fixed slots from the
+routing profile, plus a window on unified memory), the GPU computing the routes
+they hold and the host the rest. The tier clamps the gate and up products at
+the SwiGLU limit as the host kernels do: as ggml ops on every GGML backend,
+and in the arguments of Strata's tier kernels and grouped expert GEMM on
+`ggml_metal`, whose decode steps then run on the event seams. Before
+2026-12-13 a clamped layer took no tier and the host computed every route.
+The grouped expert GEMM takes Q2_0 experts only; other formats' prompt chunks
+stream through ggml's `MUL_MAT_ID`. The tiers have not been measured with V4.1
+real weights yet.
 
 ## Engram tables
 
@@ -661,7 +692,7 @@ The synthetic suites run on each backend lane the test host has:
 | `DeepSeek41RuntimeConformanceTests` | One test per mechanism V4.1's serving contract claims |
 | `DeepSeek41RuntimeGoldensTests` | Each lane's frozen outputs (text, rewinds, layer split), exact and under YOCO |
 | `DeepSeekRuntimeServingTests` | Batched slots, continuous batching, the prefix cache and checkpoint files |
-| `DeepSeekRuntimeDsparkTests` | DSpark equals plain greedy, rejections leave no trace, host experts with the clamped SwiGLU |
+| `DeepSeekRuntimeDsparkTests` | DSpark equals plain greedy, rejections leave no trace, host experts and expert tiers with the clamped SwiGLU |
 | `DeepSeekRuntimeTensorParallelTests` | TP, layer split and the hybrid against one device |
 | `DeepSeek41VisionRuntimeTests` | The vision tower's rows and image answers |
 | `DeepSeekRuntimeDecodeAdvanceTests` | Decode steps that advance a kept graph equal traced steps |
@@ -692,7 +723,8 @@ table.
 - Prefill under `--tp 4` is below the removed engine's (x0.88 at 512 tokens,
   x0.71 at 4,096). Prefill with host experts (`--n-cpu-moe 2`) is x0.74 of it at
   2,048 tokens: the experts' host-to-device rate bounds it.
-- Host experts fail on `ggml_metal` and `ggml_vulkan`.
+- Host experts and expert tiers on `ggml_metal` and `ggml_vulkan` are checked on
+  the synthetic fixture only (`DeepSeekRuntimeDsparkTests`), not with real weights.
 - DSpark is refused across multi-node TP. Multi-node runs on `ggml_cuda` only,
   and has been tested as processes on one machine.
 - Audio input is refused (the checkpoint has no audio decoder).

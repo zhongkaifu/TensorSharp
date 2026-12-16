@@ -44,9 +44,20 @@ namespace TensorSharp.Runtime.Grammar
         private readonly byte[] _childByte;
         private readonly int[] _childNode;
 
-        /// <summary>Token that ends at each node, or -1.</summary>
+        /// <summary>Token that ends at each node: its id, -1 for none, or -2 - k for the k-th entry of
+        /// <see cref="_aliasLists"/> when several ids share the node's bytes. A mask walk reads one int a node.</summary>
         private readonly int[] _nodeToken;
-        private readonly Dictionary<int, int[]> _tokenAliases;
+        private readonly int[][] _aliasLists;
+
+        /// <summary>Whether each id is in the trie (not a control token, and spelled by at least one byte).</summary>
+        private readonly bool[] _inTrie;
+
+        // The same trie as one flat pre-order sequence, the layout of llguidance's TokTrie (Magnitude's token masks):
+        // node i's incoming byte, its depth, and where its subtree ends. A mask walk is a single forward loop over
+        // these arrays that jumps past a subtree the moment its prefix dies (GrammarMaskCache.Walk).
+        private readonly byte[] _nodeByte;
+        private readonly int[] _nodeDepth;
+        private readonly int[] _subtreeEnd;
 
         private sealed class PerTokenizer
         {
@@ -65,7 +76,7 @@ namespace TensorSharp.Runtime.Grammar
 
         private GrammarTokenVocabulary(
             int[] childStart, byte[] childByte, int[] childNode, int[] nodeToken,
-            int vocabSize, IReadOnlyCollection<int> special, Dictionary<int, int[]> tokenAliases)
+            int vocabSize, IReadOnlyCollection<int> special, int[][] aliasLists, bool[] inTrie)
         {
             _childStart = childStart;
             _childByte = childByte;
@@ -73,8 +84,46 @@ namespace TensorSharp.Runtime.Grammar
             _nodeToken = nodeToken;
             VocabSize = vocabSize;
             SpecialTokenIds = special;
-            _tokenAliases = tokenAliases;
+            _aliasLists = aliasLists;
+            _inTrie = inTrie;
+
+            // Nodes are numbered in pre-order (Build): a child follows its parent, and a node's subtree ends where
+            // its last child's does.
+            int nodeCount = nodeToken.Length;
+            _nodeByte = new byte[nodeCount];
+            _nodeDepth = new int[nodeCount];
+            _subtreeEnd = new int[nodeCount];
+            for (int node = 0; node < nodeCount; node++)
+                for (int edge = childStart[node]; edge < childStart[node + 1]; edge++)
+                {
+                    int child = childNode[edge];
+                    _nodeByte[child] = childByte[edge];
+                    _nodeDepth[child] = _nodeDepth[node] + 1;
+                    MaxDepth = Math.Max(MaxDepth, _nodeDepth[child]);
+                }
+            for (int node = nodeCount - 1; node >= 0; node--)
+            {
+                int last = childStart[node + 1] - 1;
+                _subtreeEnd[node] = last >= childStart[node] ? _subtreeEnd[childNode[last]] : node + 1;
+            }
         }
+
+        /// <summary>The longest token, in bytes: the deepest node.</summary>
+        internal int MaxDepth { get; }
+
+        /// <summary>Byte on the edge into each node (pre-order; 0 for the root).</summary>
+        internal byte[] NodeBytes => _nodeByte;
+
+        /// <summary>Depth of each node (pre-order).</summary>
+        internal int[] NodeDepths => _nodeDepth;
+
+        /// <summary>One past the last node of each node's subtree (pre-order).</summary>
+        internal int[] SubtreeEnds => _subtreeEnd;
+
+        /// <summary>Token of each node: its id, -1, or -2 - k for <see cref="AliasList"/>(k).</summary>
+        internal int[] NodeTokens => _nodeToken;
+
+        internal int[] AliasList(int k) => _aliasLists[k];
 
         /// <summary>
         /// Get (building on first use) the trie for <paramref name="tokenizer"/>.
@@ -117,11 +166,12 @@ namespace TensorSharp.Runtime.Grammar
             // grammars must continue to exclude it and every other control ID.
             special.ExceptWith(allowedControlTokens);
 
-            // Mutable build representation; flattened below.
-            var childMaps = new List<Dictionary<byte, int>> { new() };
-            var tokenAt = new List<int> { -1 };
-            var aliases = new Dictionary<int, List<int>>();
-
+            // Every token's bytes, back to back.
+            var data = new List<byte>(vocabSize * 8);
+            var start = new int[vocabSize];
+            var length = new int[vocabSize];
+            var inTrie = new bool[vocabSize];
+            var members = new List<int>(vocabSize);
             var buffer = new List<byte>(64);
             for (int id = 0; id < vocabSize; id++)
             {
@@ -140,66 +190,106 @@ namespace TensorSharp.Runtime.Grammar
                     continue;
                 }
                 if (buffer.Count == 0) continue;
+                start[id] = data.Count;
+                length[id] = buffer.Count;
+                data.AddRange(buffer);
+                inTrie[id] = true;
+                members.Add(id);
+            }
 
-                int node = 0;
-                for (int k = 0; k < buffer.Count; k++)
+            // In byte order (ids with the same bytes by id), the tokens spell the trie's nodes in depth-first pre-order,
+            // children by byte: each token adds a node for every byte past the prefix it shares with the token before it.
+            // A subtree is then one contiguous run of nodes and edges, so a mask walk reads the arrays front to back.
+            byte[] all = data.ToArray();
+            int[] order = members.ToArray();
+            Array.Sort(order, new BytesThenId(all, start, length));
+
+            var parent = new List<int>(order.Length * 3) { -1 };
+            var edgeByte = new List<byte>(order.Length * 3) { 0 };
+            var tokenAt = new List<int>(order.Length * 3) { -1 };
+            var aliases = new Dictionary<int, List<int>>();
+            var path = new List<int> { 0 };          // node at each depth of the previous token
+            ReadOnlySpan<byte> previous = default;
+            foreach (int id in order)
+            {
+                var bytes = new ReadOnlySpan<byte>(all, start[id], length[id]);
+                int shared = bytes.CommonPrefixLength(previous);
+                if (shared == bytes.Length && shared == previous.Length)
                 {
-                    byte b = buffer[k];
-                    if (!childMaps[node].TryGetValue(b, out int next))
-                    {
-                        next = childMaps.Count;
-                        childMaps.Add(new Dictionary<byte, int>());
-                        tokenAt.Add(-1);
-                        childMaps[node][b] = next;
-                    }
-                    node = next;
-                }
-                // Keep every ID with identical bytes. In particular a dormant
-                // grammar must mask every alias of an invalid trigger suffix.
-                if (tokenAt[node] < 0) tokenAt[node] = id;
-                else
-                {
+                    // Keep every ID with identical bytes. In particular a dormant
+                    // grammar must mask every alias of an invalid trigger suffix.
+                    int node = path[shared];
                     if (!aliases.TryGetValue(node, out var ids))
                         aliases[node] = ids = new List<int> { tokenAt[node] };
                     ids.Add(id);
+                    continue;
                 }
+                // A token never precedes one it is a prefix of, so its last byte always makes a new node.
+                for (int k = shared; k < bytes.Length; k++)
+                {
+                    int node = parent.Count;
+                    parent.Add(path[k]);
+                    edgeByte.Add(bytes[k]);
+                    tokenAt.Add(-1);
+                    if (path.Count > k + 1) path[k + 1] = node;
+                    else path.Add(node);
+                }
+                tokenAt[path[bytes.Length]] = id;
+                previous = bytes;
             }
 
-            int nodeCount = childMaps.Count;
+            int nodeCount = parent.Count;
             var childStart = new int[nodeCount + 1];
-            int totalEdges = 0;
-            for (int i = 0; i < nodeCount; i++)
-            {
-                childStart[i] = totalEdges;
-                totalEdges += childMaps[i].Count;
-            }
-            childStart[nodeCount] = totalEdges;
-
+            for (int node = 1; node < nodeCount; node++) childStart[parent[node] + 1]++;
+            for (int node = 0; node < nodeCount; node++) childStart[node + 1] += childStart[node];
+            int totalEdges = childStart[nodeCount];
             var childByte = new byte[totalEdges];
             var childNode = new int[totalEdges];
-            var scratch = new List<byte>(256);
-            for (int i = 0; i < nodeCount; i++)
+            var fill = (int[])childStart.Clone();
+            for (int node = 1; node < nodeCount; node++)
             {
-                scratch.Clear();
-                foreach (byte b in childMaps[i].Keys) scratch.Add(b);
-                scratch.Sort();
-                int at = childStart[i];
-                foreach (byte b in scratch)
-                {
-                    childByte[at] = b;
-                    childNode[at] = childMaps[i][b];
-                    at++;
-                }
+                // Children are made in byte order, so each node's edges come out sorted.
+                int at = fill[parent[node]]++;
+                childByte[at] = edgeByte[node];
+                childNode[at] = node;
             }
 
+            int[] nodeToken = tokenAt.ToArray();
+            var aliasLists = new int[aliases.Count][];
+            int alias = 0;
+            foreach (var (aliasNode, ids) in aliases)
+            {
+                aliasLists[alias] = ids.ToArray();
+                nodeToken[aliasNode] = -2 - alias++;
+            }
             return new GrammarTokenVocabulary(
-                childStart, childByte, childNode, tokenAt.ToArray(), vocabSize, special,
-                aliases.ToDictionary(p => p.Key, p => p.Value.ToArray()));
+                childStart, childByte, childNode, nodeToken, vocabSize, special, aliasLists, inTrie);
         }
 
+        /// <summary>Orders token ids by their bytes, then by id.</summary>
+        private sealed class BytesThenId : IComparer<int>
+        {
+            private readonly byte[] _all;
+            private readonly int[] _start, _length;
+            public BytesThenId(byte[] all, int[] start, int[] length) { _all = all; _start = start; _length = length; }
+            public int Compare(int a, int b)
+            {
+                int c = new ReadOnlySpan<byte>(_all, _start[a], _length[a]).SequenceCompareTo(new ReadOnlySpan<byte>(_all, _start[b], _length[b]));
+                return c != 0 ? c : a.CompareTo(b);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal ReadOnlySpan<int> TokensAt(int node)
-            => _tokenAliases.TryGetValue(node, out var ids) ? ids
-                : _nodeToken[node] < 0 ? ReadOnlySpan<int>.Empty : _nodeToken.AsSpan(node, 1);
+        {
+            int token = _nodeToken[node];
+            return token >= 0 ? _nodeToken.AsSpan(node, 1)
+                : token == -1 ? ReadOnlySpan<int>.Empty : _aliasLists[-2 - token];
+        }
+
+        /// <summary>Whether <paramref name="tokenId"/> is in the trie: a mask can admit it only then. Control tokens
+        /// (<see cref="SpecialTokenIds"/>), ids outside the vocabulary and ids with no bytes never are.</summary>
+        internal bool InTrie(int tokenId) => (uint)tokenId < (uint)_inTrie.Length && _inTrie[tokenId];
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal int ChildStart(int node) => _childStart[node];
@@ -213,7 +303,11 @@ namespace TensorSharp.Runtime.Grammar
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal int EdgeNode(int edge) => _childNode[edge];
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal int TokenAt(int node) => _nodeToken[node];
+        /// <summary>A token that ends at <paramref name="node"/> (the first of several sharing its bytes), or -1.</summary>
+        internal int TokenAt(int node)
+        {
+            int token = _nodeToken[node];
+            return token >= -1 ? token : _aliasLists[-2 - token][0];
+        }
     }
 }

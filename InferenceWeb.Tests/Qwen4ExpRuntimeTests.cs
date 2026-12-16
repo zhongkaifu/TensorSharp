@@ -150,6 +150,120 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
             candidate.Select(row => Array.IndexOf(row, row.Max())));
     }
 
+    /// <summary>A prompt step whose learned compute per row does not fit the device's room runs in rounds of the rows that do
+    /// (the stand-in device: 300 MB free past a run's 128 MB floor, 1 MB a row, so a 600-row chunk goes in 256-row rounds), answering as the step
+    /// run whole: the prompt-step allowance from the scratch budget Magnitude derives its step rows from.</summary>
+    [Fact]
+    public void PromptStepsPastTheDevicesRoomRunInRoundsThatFit()
+    {
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Fixture(qsa: false);
+        int[] prompt = Enumerable.Range(0, 600).Select(i => 3 + (i * 37) % 240).ToArray();
+        float[][] Run(bool narrow, out int narrowed)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.Cpu);
+            if (narrow)
+            {
+                model.PromptBytesPerRowForTests = 1L << 20;
+                model.GraphCacheDeviceMemoryForTests = () => ((128L << 20) + 300L * (1L << 20), 4L << 30);
+            }
+            TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
+            unified.EnsureSequenceSlot("p", 1024);
+            var logits = new float[1][];
+            var output = new List<float[]>();
+            Assert.True(unified.TryForwardUnified(["p"], [prompt], [0], logits));
+            output.Add((float[])logits[0].Clone());
+            int position = prompt.Length;
+            foreach (int token in Decode)
+            {
+                Assert.True(unified.TryForwardUnified(["p"], [new[] { token }], [position++], logits));
+                output.Add((float[])logits[0].Clone());
+            }
+            narrowed = model.PromptStepsNarrowedForRoom;
+            return output.ToArray();
+        }
+        float[][] whole = Run(false, out int wholeNarrowed), rounds = Run(true, out int roundsNarrowed);
+        Assert.Equal(0, wholeNarrowed);
+        Assert.Equal(1, roundsNarrowed);
+        AssertClose(whole, rounds, 1e-4, "prompt rows within the device's room");
+        Assert.Equal(whole.Select(row => Array.IndexOf(row, row.Max())), rounds.Select(row => Array.IndexOf(row, row.Max())));
+    }
+
+    /// <summary>A prompt step no wider than one that ran whole (as many rows or more, over as many sequences or more) with arenas
+    /// the device still has room for runs whole, whatever a row's learned rate says; one whose widest such step's arenas no longer
+    /// fit runs in the rate's rounds. The stand-in device of <see cref="PromptStepsPastTheDevicesRoomRunInRoundsThatFit"/>: 1 MB
+    /// a row learned (as from four prompts' rounds), 300 MB past the run floor, a 600-row prompt chunk, a 1,024-row step over
+    /// four sequences noted as having run beside 400 MB (fits) or 500 MB (does not).</summary>
+    [Fact]
+    public void PromptStepsNoWiderThanOneThatRanSkipTheRateRounds()
+    {
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Fixture(qsa: false);
+        int[] prompt = Enumerable.Range(0, 600).Select(i => 3 + (i * 37) % 240).ToArray();
+        float[] Run(long? ranBesideBytes, out int narrowed)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.Cpu);
+            model.PromptBytesPerRowForTests = 1L << 20;
+            model.GraphCacheDeviceMemoryForTests = () => ((128L << 20) + 300L * (1L << 20), 4L << 30);
+            if (ranBesideBytes is long bytes) model.NotePromptStepRanWholeForTests(1024, 4, bytes);
+            TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
+            unified.EnsureSequenceSlot("p", 1024);
+            var logits = new float[1][];
+            Assert.True(unified.TryForwardUnified(["p"], [prompt], [0], logits));
+            narrowed = model.PromptStepsNarrowedForRoom;
+            return (float[])logits[0].Clone();
+        }
+        float[] rate = Run(null, out int rateNarrowed);
+        float[] fits = Run(400L << 20, out int fitsNarrowed);
+        float[] gone = Run(500L << 20, out int goneNarrowed);
+        Assert.Equal(1, rateNarrowed);
+        Assert.Equal(0, fitsNarrowed);
+        Assert.Equal(1, goneNarrowed);
+        Assert.Equal(Array.IndexOf(rate, rate.Max()), Array.IndexOf(fits, fits.Max()));
+        Assert.Equal(rate, gone);
+    }
+
+    /// <summary>Decode steps on a device inside the room a slot leaves free give the shared prompt arena back (only prompt
+    /// steps use it; the next one regrows it), once while it is held, and answer as with it kept; prompt steps keep it.</summary>
+    [Fact]
+    public void DecodeStepsShortOfRoomGiveThePromptArenaBack()
+    {
+        using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        string path = Fixture(qsa: false);
+        int[] prompt = Enumerable.Range(0, 300).Select(i => 3 + (i * 37) % 240).ToArray();
+        float[][] Run(bool shortOfRoom, out int released)
+        {
+            using var model = new Qwen4ExpRuntimeModel(path, BackendType.Cpu);
+            long arena = 1L << 30;
+            if (shortOfRoom)
+            {
+                // 100 MB free of 4 GB: inside a slot's 512 MB headroom; the arena is held until it is released.
+                model.GraphCacheDeviceMemoryForTests = () => (100L << 20, 4L << 30);
+                model.PromptArenaBytesForTests = () => arena;
+            }
+            TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
+            unified.EnsureSequenceSlot("p", 1024);
+            var logits = new float[1][];
+            var output = new List<float[]>();
+            Assert.True(unified.TryForwardUnified(["p"], [prompt], [0], logits));
+            Assert.Equal(0, model.PromptArenasReleasedForDecode);
+            output.Add((float[])logits[0].Clone());
+            int position = prompt.Length;
+            foreach (int token in Decode)
+            {
+                Assert.True(unified.TryForwardUnified(["p"], [new[] { token }], [position++], logits));
+                if (model.PromptArenasReleasedForDecode > 0) arena = 0;
+                output.Add((float[])logits[0].Clone());
+            }
+            released = model.PromptArenasReleasedForDecode;
+            return output.ToArray();
+        }
+        float[][] kept = Run(false, out int keptReleases), given = Run(true, out int givenReleases);
+        Assert.Equal(0, keptReleases);
+        Assert.Equal(1, givenReleases);
+        AssertClose(kept, given, 1e-5, "prompt arena released for decode");
+    }
+
     [GgmlFact(BackendType.GgmlCuda)]
     public void RaggedShortGdnPrefillRetainsSequenceStatesOnCuda()
         => AssertRaggedShortGdnPrefill(BackendType.GgmlCuda, expectServed: true);
@@ -791,6 +905,94 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     [InlineData(false)]
     [InlineData(true)]
     public Task MtpSpeculationOnDirectCudaMatchesPlain(bool qsa) => AssertMtpSpeculation(qsa, BackendType.Cuda);
+
+    /// <summary>An MTP head step that finds no device memory for its graph even after the model freed its cached graphs is
+    /// given up: the speculator proposes what it drafted before it (possibly nothing) and the requests' streams stay plain
+    /// greedy's, alone and three at once. It had failed the request (Qwen3.8 Flash Next on an A40, four MTP requests at once).</summary>
+    [Fact]
+    public async Task MtpDraftStepsWithoutDeviceMemoryLeaveThePlainStreams()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        (string target, string mtp) = SpecFixtures(qsa: true);
+        var options = new TensorSharp.Runtime.Speculative.SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = TensorSharp.Runtime.Speculative.SpeculatorRegistry.DraftHead, MaxDraftTokens = 3, MinDraftProb = 0,
+        };
+        var models = new List<Qwen4ExpRuntimeModel>();
+        await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(() =>
+        {
+            var model = new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draftModelPath: mtp);
+            // Every eighth draft-layer run and the retry after it find no memory: that step is lost, the next ones run.
+            int runs = 0;
+            model.DraftAllocationFailureForTests = () => ++runs % 8 is 5 or 6;
+            models.Add(model);
+            return model;
+        }, options, "qwen4exp mtp draft without memory");
+        Assert.True(models.Sum(m => m.DraftStepsLostToMemory) > 0, "no draft step was given up");
+    }
+
+    /// <summary>A step of several requests that finds no device memory for some of them even in pieces completes the rows
+    /// that ran and takes the rest again at a later step (a decode row keeps the token it drew), and where nothing of a step
+    /// of every running request ran, the later-admitted requests still in their prompts give their slots back, instead of
+    /// failing the requests with the error: every request answers its whole budget, its stream the one it gives without the
+    /// shortage.</summary>
+    [Fact]
+    public async Task StepsWithoutDeviceMemoryRunTheirRestLaterInsteadOfFailing()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string target = Fixture(qsa: true);
+        int[][] prompts =
+        {
+            Enumerable.Range(0, 24).Select(i => 40 + i % 6).ToArray(),
+            Enumerable.Range(0, 19).Select(i => 50 + (i * 5) % 9).ToArray(),
+            Enumerable.Range(0, 27).Select(i => 44 + i % 4).ToArray(),
+        };
+        const int maxNew = 12;
+        async Task<int[][]> Serve(int failures, Func<IReadOnlyList<string>, int[], bool> fail)
+        {
+            using var model = new Qwen4ExpRuntimeModel(target, BackendType.Cpu);
+            int injected = 0;
+            if (failures > 0)
+                model.ForwardAllocationFailureForTests = (ids, counts) => injected < failures && fail(ids, counts) && ++injected > 0;
+            var cfg = new TensorSharp.Runtime.Scheduling.SchedulerConfig
+            {
+                MaxNumBatchedTokens = 256, MaxNumRunningSequences = 4, MaxPrefillChunkSize = 16, NumBlocks = 64, BlockSize = 16,
+                EnablePrefixCaching = false, StopRepetition = false,
+            };
+            using var engine = new TensorSharp.Runtime.Scheduling.InferenceEngine(model, cfg,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+            var gate = new TensorSharp.Runtime.Scheduling.ComputeGate();
+            gate.Close();
+            engine.ComputeGate = gate;
+            var handles = prompts.Select((p, i) => engine.SubmitRequest(new TensorSharp.Runtime.Scheduling.SequenceState($"req{i}", p, maxNew,
+                cfg.BlockSize, SamplingConfig.Greedy))).ToList();
+            gate.Open();
+            int[][] outputs = await Task.WhenAll(handles.Select(async h =>
+            {
+                var tokens = new List<int>();
+                await foreach (int t in h.Tokens.ReadAllAsync()) tokens.Add(t);
+                await h.Completion;
+                return tokens.ToArray();
+            })).WaitAsync(TimeSpan.FromMinutes(3));
+            Assert.Equal(failures, injected);
+            return outputs;
+        }
+        int[][] plain = await Serve(0, null);
+        // Request 1's decode rows find no memory beside other requests, whole and in pieces, twelve times.
+        int[][] decodes = await Serve(12, (ids, counts) => ids.Contains("req1") && counts.All(c => c == 1));
+        // Prompt chunks that carry request 2 find none either, five times: its leading pieces run, the rest later.
+        int[][] prompted = await Serve(5, (ids, counts) => ids.Contains("req2") && counts.Any(c => c > 1));
+        // Every prompt step finds none, ten times: nothing of the first step runs, so the requests admitted after the first
+        // give their slots back and prefill again once it finishes (the earliest stays and runs).
+        int[][] yielded = await Serve(10, (ids, counts) => counts.Any(c => c > 1));
+        for (int r = 0; r < prompts.Length; r++)
+        {
+            Assert.Equal(maxNew, plain[r].Length);
+            Assert.Equal(plain[r], decodes[r]);
+            Assert.Equal(plain[r], prompted[r]);
+            Assert.Equal(plain[r], yielded[r]);
+        }
+    }
 
     /// <summary>The first decode step after a prompt drafts with the MTP head the trunk keeps in step, from the carry (the
     /// hyper-connection streams it chains) the prompt's plain steps left with it, and the speculating streams are plain

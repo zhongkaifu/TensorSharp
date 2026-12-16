@@ -839,6 +839,7 @@ namespace TensorSharp.Models
                 if (IsGgmlBackend)
                 {
                     PlanExpertPlacement();
+                    MarkWholeLayerPromptConveyor();
                     UploadDeviceWeights();
                 }
                 RefuseHostServedExpertScales();

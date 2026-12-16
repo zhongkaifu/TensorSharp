@@ -312,6 +312,7 @@ endif()
 set(TSG_GGMLOPS_SOURCES
     bonsai_quant.cpp
     ggml_ops_core.cpp
+    ggml_ops_vulkan_memory.cpp
     ggml_ops_cuda_launch_policy.cpp
     ggml_ops_graph_optimize.cpp
     ggml_ops_bonsai.cpp
@@ -620,6 +621,12 @@ endif()
 
 if (TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN)
     target_compile_definitions(GgmlOps PRIVATE TSG_GGML_USE_VULKAN=1)
+    # The Vulkan headers for ggml_ops_vulkan_memory.cpp, which opens the loader at run time (nothing more is linked). ggml's
+    # own find_package(Vulkan) is scoped to its subdirectory.
+    find_package(Vulkan QUIET)
+    if (Vulkan_INCLUDE_DIRS)
+        target_include_directories(GgmlOps PRIVATE ${Vulkan_INCLUDE_DIRS})
+    endif()
 endif()
 
 if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)

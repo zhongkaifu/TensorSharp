@@ -29,9 +29,21 @@ S11 阶段（2026-12）移除：原生整模型 ggml 计算图、Direct CUDA 引
 `deepseek4` GGUF 在加载时会被拒绝，V4.1 是 TensorSharp 提供服务的 DeepSeek 家族。
 
 
+## 运行 1214 预设
+
+从仓库根目录使用 [DeepSeek V4.1 Flash 预设](../../config/deepseek-v4.1-flash.json)：
+
+```bash
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll \
+  --config config/deepseek-v4.1-flash.json
+```
+
+预设锁定七个含 Q5_K Engram 的 `UD-Q2_K_XL` 分片、`mmproj-BF16.gguf` 和同版 Q8_0 DSpark 草稿器。
+完整下载约 344 GB。已核实文件标识、配置解析及 GGUF 文件头，1214 的完整权重推理和性能尚待验证。
+
 ## 下载修复后的 Q2_K/Q5_K 检查点
 
-新下载请使用
+如需复现早期十分片版的测量，请使用
 [smalinin/DeepSeek-V4.1-Flash-GGUF](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF/tree/d1de55c19f95172c882906cc83c0e55932d26a63/Q2_K-Q5)
 的 `Q2_K-Q5/`，固定 revision 为 `d1de55c19f95172c882906cc83c0e55932d26a63`。
 十个分片放在同一目录，并把第一个分片交给 TensorSharp。文件共 **335,382,014,624 字节
@@ -286,7 +298,7 @@ mkdir -p /workspace/models/deepseek41-dspark
 
 ## 运行
 
-服务端，使用[上文](#unsloth-的-deepseek-v41-flash-1017-gguf)的 1017 文件：
+新下载请使用 [1214 预设](#运行-1214-预设)。以下服务端命令使用 [1017 文件](#unsloth-的-deepseek-v41-flash-1017-gguf)复现当时的基准设置：
 
 ```bash
 MAX_CONTEXT=32768 \
@@ -312,7 +324,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
 |---|---|
 | `ggml_cuda` | 服务路径，也是唯一用完整检查点测量过的后端。TensorSharp 自有的 CUDA 节点在融合算子后端上运行 V4.1 的精确 F32 注意力、行不变乘积与宽 top-k；ggml 保持不变。支持本地与多节点的按层切分、TP 与混合放置。 |
 | `cuda` | CUDA 图执行器，单设备或本地按层切分。其加载与内存已在四张 A40 上用完整检查点测量（设计记录 S9），服务速度尚未重新测量。 |
-| `ggml_metal`、`ggml_vulkan` | 文本与视觉。它们无法在主机专家暂停点旁运行 V4.1 自有的图算子，因此 `--n-cpu-moe` / `--cpu-moe` 在这里会失败（见[主机专家](#主机专家)）。已移除的引擎没有 Vulkan 视觉。 |
+| `ggml_metal`、`ggml_vulkan` | 文本、视觉与主机专家。V4.1 自有的图算子在主机专家暂停点之间运行：`ggml_metal` 上为 TensorSharp 的 Metal 内核，`ggml_vulkan` 上在主机运行（见[主机专家](#主机专家)）。已移除的引擎没有 Vulkan 视觉。 |
 | `mlx` | 文本、视觉、DSpark 与主机专家。 |
 | `ggml_cpu`、`cpu` | 正确性与可移植性通道，不是服务通道：每个 token 在每层从映射的分片中读取 384 个路由专家中的 6 个。`cpu` 不需要原生库。 |
 
@@ -345,8 +357,16 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
 
 在 `ggml_cuda` 上，提示分块会把卸载层的路由专家按专家组流式传到设备，每个 rank 使用一个 512 MiB 暂存缓冲区。
 四张 A40 上 `--n-cpu-moe 2` 时，运行时在 512 token 下预填充 400-405 tok/s，2,048 token 下 466-474 tok/s。
-在 `ggml_metal` 与 `ggml_vulkan` 上，在主机专家暂停点旁含有 V4.1 自有量化与池化节点的图会在第一步失败，
-因此 V4.1 在这两个后端上需要把全部专家放在设备上。
+在 `ggml_metal` 与 `ggml_vulkan` 上，V4.1 自有的图算子（训练时的缓存舍入与候选筛选的池化，ggml 没有对应算子）
+在主机专家暂停点之间的每个切片内运行，与没有暂停点的图相同：在 Metal 队列上排队为 TensorSharp 的内核，
+`ggml_vulkan` 上则在主机运行。2026-12-13 之前，这样的图会在第一步失败。
+
+加速器专家分层（tier）对 V4.1 的层与其他 MoE 家族一样生效：每层最常被路由的专家放在设备槽位中（来自路由
+画像的固定槽位，统一内存上另有窗口），GPU 计算槽位持有的路由，其余由主机计算。分层与主机内核一样在 SwiGLU
+上限处截断 gate 与 up 乘积：在所有 GGML 后端上以 ggml 算子实现；在 `ggml_metal` 上作为 Strata 分层内核与分组
+专家 GEMM 的参数，其解码步随后在事件接缝（event seams）上运行。2026-12-13 之前，带截断的层不使用分层，
+所有路由都由主机计算。分组专家 GEMM 只接受 Q2_0 专家，其他格式的提示分块经 ggml 的 `MUL_MAT_ID` 流式计算。
+分层尚未用 V4.1 真实权重测量。
 
 ## Engram 表
 
@@ -525,7 +545,7 @@ V4.1 读取的变量与其他运行时家族相同。下面是与它相关的几
 | `DeepSeek41RuntimeConformanceTests` | V4.1 服务契约声明的每个机制各一个测试 |
 | `DeepSeek41RuntimeGoldensTests` | 每个通道冻结的输出（文本、回退、按层切分），精确与 YOCO 两种 |
 | `DeepSeekRuntimeServingTests` | 批量 slot、连续批处理、前缀缓存与检查点文件 |
-| `DeepSeekRuntimeDsparkTests` | DSpark 等于普通贪心、拒绝不留痕迹、带截断 SwiGLU 的主机专家 |
+| `DeepSeekRuntimeDsparkTests` | DSpark 等于普通贪心、拒绝不留痕迹、带截断 SwiGLU 的主机专家与专家分层 |
 | `DeepSeekRuntimeTensorParallelTests` | TP、按层切分与混合放置对照单设备 |
 | `DeepSeek41VisionRuntimeTests` | 视觉塔的行与图像回答 |
 | `DeepSeekRuntimeDecodeAdvanceTests` | 推进已保留图的 decode 步骤等于重新追踪的步骤 |
@@ -553,7 +573,8 @@ V4.1 读取的变量与其他运行时家族相同。下面是与它相关的几
 - 除 `ggml_cuda` 外，任何后端在真实权重上的速度与质量都未测量。
 - `--tp 4` 下的预填充低于已移除引擎（512 token 时为 0.88 倍，4,096 token 时为 0.71 倍）。带主机专家
   （`--n-cpu-moe 2`）时 2,048 token 的预填充为其 0.74 倍，受专家从主机到设备的传输速率限制。
-- 主机专家在 `ggml_metal` 与 `ggml_vulkan` 上会失败。
+- `ggml_metal` 与 `ggml_vulkan` 上的主机专家与专家分层只在合成夹具上验证过（`DeepSeekRuntimeDsparkTests`），
+  尚未用真实权重验证。
 - DSpark 跨多节点 TP 时会被拒绝。多节点只在 `ggml_cuda` 上运行，且只在同一台机器上的多个进程间测试过。
 - 音频输入会被拒绝（检查点没有音频解码器）。
 

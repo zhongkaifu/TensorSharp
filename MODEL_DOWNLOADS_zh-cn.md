@@ -37,7 +37,7 @@
 | Muse-Glimmer | Muse-Glimmer-30B（稠密，支持图像） | [unsloth/Muse-Glimmer-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF)，如 `Muse-Glimmer-30B-UD-Q4_K_XL.gguf` 或 `Muse-Glimmer-30B-Q8_0.gguf`；`general.architecture` 为 `muse-glimmer` / `muse_glimmer`。图像输入需同仓库的 `mmproj-Muse-Glimmer-30B-Q8_0.gguf`：传 `--image` 时 CLI 会在模型旁边找到它，服务端则需用 `--mmproj` 指定。可选提速产物：同仓库的 DFlash 分块 draft `dflash-kquant.gguf`，或更新的 DFlash2 draft [z-lab/Muse-Glimmer-30B-DFlash2-GGUF](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2-GGUF)（16 GB 显卡上优先选 `-Q4_K_M`，见 [speculative_decoding.md](docs/speculative_decoding.md#what-to-expect) 中关于 draft 大小的说明），用 `--draft-model` 加载即可无损推测解码——不要传任何采样参数，它只在纯贪心下生效 |
 | Muse Spark | Muse-Spark-Open-816B-A42B（816B-A42B MoE，支持图像） | [unsloth/Muse-Spark-Open-816B-A42B-GGUF](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF)：每个量化档一个子目录，各为一组分片：`UD-IQ3_XXS/` 为 8 个分片、317 GiB（即实测所用的量化），`UD-Q3_K_XL/` 为 10 个分片、374 GiB，`UD-Q4_K_XL/` 为 12 个分片。同一量化档的所有分片需放在同一目录，`--model` 指向其中任意一片即可；后续分片只含切分元数据，不能单独作为模型加载。`general.architecture` 为 `muse-spark` / `muse_spark`。图像输入需用 `--mmproj` 指定仓库根目录下的 `mmproj-Q8_0.gguf`（2.2 GB）；Muse-Glimmer-30B 的投影器输出宽度不同，会被拒绝。实测配置为十张 46 GB A40，全部专家都放在显存中（见下方运行示例）。没有草稿器：投机解码只能用无权重的 n-gram |
 | MiniMax-M3.1 | MiniMax-M3.1-Flash（428B-A23B MoE，支持图像，`minimax-m3`） | [unsloth/MiniMax-M3.1-Flash-GGUF](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF)：`UD-Q4_K_XL/` 为 7 个分片，共 249,402,105,310 字节（232.3 GiB）；`--model` 指向 `-00001-of-00007` 分片。该仓库标注为仍在制作中，尚未发布 mmproj 与 DSpark 草稿器：两者都需用 [unslothai/llama.cpp PR #320](https://github.com/unslothai/llama.cpp/pull/320)（`minimax-m31` @ `ef8f94cc`）的转换器从 [MiniMaxAI/MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash) 转换，只需配置 / 分词器文件、第 13 与 48 个 safetensors 分片（视觉塔）以及 `dspark/`，得到 `mmproj-MiniMax-M3.1-Flash-BF16.gguf`（1.74 GB，`--mmproj`）与 `MiniMax-M3.1-Flash-DSpark-BF16.gguf`（3.93 GB，`--draft-model`）；步骤见[模型卡片](docs/models/minimax-m3_zh-cn.md#生成视觉投影器与-dspark-草稿器)。仅在 `ggml_cuda` 上运行，并且需要显式的 `--layer-split N` 或 `--tp N`（实测配置为八张 46 GB A40） |
-| DeepSeek V4.1 | DeepSeek-V4.1-Flash（`deepseek41`，384 个路由专家） | [smalinin/DeepSeek-V4.1-Flash-GGUF](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF/tree/d1de55c19f95172c882906cc83c0e55932d26a63/Q2_K-Q5)，固定 revision `d1de55c19f95172c882906cc83c0e55932d26a63`——`Q2_K-Q5/` 下十个分片，共 335,382,014,624 字节（312.349 GiB），Engram 表为 Q5_K，并恢复 F32 mHC 与 BF16 Engram 门控张量。所有分片放在同一目录，`--model` 指向第一个分片。原七分片 vcruz Q2 存在敏感张量量化问题，不再推荐。修复版头部与十个完整文件哈希均已校验，在 S11 阶段移除的原生引擎上，双卡按层切分与路由专家 TP 下的有限普通/DSpark 文本/图像 HTTP 检查均已通过，回答以 EOS 完成，服务正常退出。另行进行的 24-token 普通/DSpark 文本/图像配对检查，在两种模式下均匹配 token ID 与 `max_tokens` 结束原因，DSpark 实际参与解码且进程正常退出；这些有限续写与 HTTP 的 EOS 检查分开记录。两个图像配对中 DSpark 都更慢。简短的重复文本预热对照也已完成：每种模式一次预热、三次计时，每对输入 69 token、输出 24 token，token ID 与结束原因完全一致，DSpark 实际参与解码且进程正常退出。小样本与大量磁盘换页限制了这些结果，不声明通用质量/性能、提速、跨节点执行或完整模型 TP 通过。每次重新下载仍须校验哈希。GGUF 已包含 Engram 权重与哈希常量，无需生成 Engram 或单独的 Engram 文件。`eng/dsv41-prepare-vision.py` 生成约 970 MB 的可选视觉伴随文件，图像与视频经 `--mmproj` 使用。V4.1 在每个后端上运行于共享解码运行时：`ggml_cuda` 是服务后端，也是唯一用完整检查点测量过的后端（unsloth 的 1017 `UD-IQ2_XXS`；这套修复版文件尚未在运行时上测量），`ggml_cpu` 与 `cpu` 是正确性与可移植性路径。视觉以及 `deepseek41-dspark` 或 1017 `dflash` 草稿模型（`--draft-model`）在每个后端上可用；V4 的草稿模型会被拒绝。完整流程与校验哈希见 [deepseek41](docs/models/deepseek41_zh-cn.md) |
+| DeepSeek V4.1 | DeepSeek-V4.1-Flash-1214（`deepseek41`，384 个路由专家） | [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/d84dcdef7b153330554f89c54070152486b12b8f/UD-Q2_K_XL)，固定修订 `d84dcdef7b153330554f89c54070152486b12b8f`。七个 `UD-Q2_K_XL` 分片内嵌 Q5_K Engram。[配置](config/deepseek-v4.1-flash.json)会下载全部分片、用于视觉的 `mmproj-BF16.gguf` 和用于推测解码的 Q8_0 DSpark 草稿模型。九个文件共 343.74 GB。[历史实测](docs/models/deepseek41_zh-cn.md#真实权重测量) |
 | GLM 5.x | GLM-5.2（744B-A40B MoE，内嵌 NextN MTP） | [unsloth/GLM-5.2-GGUF](https://huggingface.co/unsloth/GLM-5.2-GGUF)；每种量化一个子目录（`UD-Q4_K_XL/`、`UD-IQ2_XXS/` 等），均为多分片，`--model` 指向 `-00001-of-` 分片。**仅文本**——再往下两行的 GLM-5.3-Flash 才是支持图像的那个；中间那行的 GLM-5.3 同样仅文本。这些 GGUF 已带有 `--spec` 所需的 NextN 块——与 Qwen 3.6 不同，不存在需要挑选的独立 MTP 仓库 |
 | GLM 5.x | GLM-5.3（`glm-dsa`，256 个路由专家，仅文本） | [unsloth/GLM-5.3-GGUF](https://huggingface.co/unsloth/GLM-5.3-GGUF)；每种量化一个子目录（`UD-Q2_K_XL/` 等），均为多分片，`--model` 指向 `-00001-of-` 分片。`general.architecture` 为 `glm-dsa`，层结构与 GLM-5.2 一致（79 个 block —— 78 层主干加 1 个 NextN ——256 个路由专家 top-8、带 lightning indexer 的 MLA、rope base 8e6），因此直接走现有的 GLM-5.2 路径，无需额外开关。**仅文本**——与下面的 Flash 仓库不同，这个仓库完全没有发布 mmproj。它确实带着供 `--spec` 使用的 NextN 块，但 `blk.78` 没有自己的 `nextn.shared_head_head.weight`，draft 块只能借用主干的 LM head——而在 `--tp N` 下该 head 是按列切分的。加载器拒绝用某个 rank 上的词表切片来 draft，并在 stderr 上明说，所以 `--spec` 在**单设备或按层切分模式**下生效；用 `--layer-split N` 指定 N 张本地 GPU，不启用张量并行 |
 | GLM 5.x | GLM-5.3-Flash（320B，288 个路由专家，文本 + 图像） | [unsloth/GLM-5.3-Flash-GGUF](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF)；每种量化一个子目录（`UD-Q2_K_XL/` 等），均为多分片，`--model` 指向 `-00001-of-` 分片。`general.architecture` 为 `glm5next`，与 GLM-5.2 走同一个原生执行器。与 5.2 不同，它**支持图像**：同仓库的 `mmproj-BF16.gguf`（GLM-OCR ViT）启用 `--image`、多图提示与多轮图像会话。它的 NextN/MTP 块尚未接入；无需训练权重的 n-gram 推测使用 `--spec --spec-type ngram`。用 `--layer-split N` 将整层放到 N 张本地 GPU；在 GGML GPU 后端上，传入 `--tp N` 则选择仅支持本地单进程的原生张量并行 |
@@ -64,10 +64,8 @@
 ### DSpark draft 模型
 
 DSpark 是 DeepSeek 的分块推测解码 draft 模型：独立的 GGUF，用 `--draft-model` 加载；由主干逐块
-验证，贪心输出不变。DeepSeek V4.1 在每个后端上接受
-`deepseek41-dspark` draft 或 unsloth 随 1017 GGUF 发布的 `dflash` 文件
-（[deepseek41_zh-cn.md](docs/models/deepseek41_zh-cn.md#准备可选的-dspark-伴随文件)）。面向 0731 版本的
-DeepSeek V4（`mtp.*`）draft 已随 DeepSeek V4 支持一起于 2026-12-04 移除。
+验证，贪心输出不变。[DeepSeek V4.1 Flash 1214 配置](config/deepseek-v4.1-flash.json)已包含配套的 Q8_0 DSpark 草稿模型。
+历史实测见[模型卡](docs/models/deepseek41_zh-cn.md#真实权重测量)。
 
 **Gemma 4 的 DSpark draft 暂不支持。** DeepSeek 也发布了 Gemma 4 的 DSpark
 draft，社区亦有 GGUF 转换，但它们是另一种 draft 结构：5 层 Transformer + 对五个目标层做
@@ -99,45 +97,13 @@ Gemma 4 目前已有可用的推测解码路径：上表中的 `gemma4-assistant
 echo "列出三条关于月球的事实。" > prompt.txt
 ```
 
-**DeepSeek V4.1 Flash**（384 个路由专家，服务后端为 `ggml_cuda`，直接读取 GGUF 内嵌的 Engram 元数据）：
+**DeepSeek V4.1 Flash 1214**（`UD-Q2_K_XL`）
 
 ```bash
-# 修复版 Q2_K/Q5_K：十个分片共 312.349 GiB。头部与十个完整文件哈希均已校验；
-# 双卡按层切分与实验性路由专家 TP2 下的有限普通/DSpark 文本/图像 HTTP 检查已通过，
-# 回答以 EOS 完成，服务正常退出。另行进行的 24-token 文本/图像配对检查在两种模式下均
-# 匹配 token ID 与 max_tokens 结束原因，DSpark 实际参与解码且进程正常退出；这些是有限续写。
-# 两个图像配对中 DSpark 都更慢。文本预热对照已完成：每种模式一次预热、三次计时，
-# 每对输入 69 token、输出 24 token，token ID 与结束原因完全一致，DSpark 实际参与且正常退出。
-# 小样本与大量磁盘换页下不声明通用质量/性能、提速、跨节点执行或完整模型 TP 通过。
-python3 -m venv /tmp/dsv41-tools
-/tmp/dsv41-tools/bin/python -m pip install huggingface_hub
-/tmp/dsv41-tools/bin/hf download smalinin/DeepSeek-V4.1-Flash-GGUF \
-    --revision d1de55c19f95172c882906cc83c0e55932d26a63 \
-    --include "Q2_K-Q5/DeepSeek-V4.1-Flash-EngramQ5-Q2_K-*.gguf" --local-dir models/deepseek41-q2-q5
-
-# 继续之前，按 docs/models/deepseek41_zh-cn.md 中的十项 SHA-256
-# 校验全部完整文件（使用上方实际下载目录）。
-# Engram 常量已内嵌，无需另行准备。
-
-# 可选：约 970 MB 的视觉伴随文件，--mmproj 用它启用图像与视频
-/tmp/dsv41-tools/bin/python -m pip install numpy==2.0.2 gguf
-/tmp/dsv41-tools/bin/python eng/dsv41-prepare-vision.py models/deepseek41-q2-q5/Q2_K-Q5 \
-    --parent-model models/deepseek41-q2-q5/Q2_K-Q5/DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00001-of-00010.gguf \
-    --repository deepseek-ai/DeepSeek-V4.1-Flash \
-    --revision dba1be0a40aa45a94ad051997016db3960a90277
-
-dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll \
-    --model models/deepseek41-q2-q5/Q2_K-Q5/DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00001-of-00010.gguf \
-    --mmproj models/deepseek41-q2-q5/Q2_K-Q5/deepseek41.vision.gguf \
-    --backend ggml_cuda --layer-split 8 --port 5000
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/deepseek-v4.1-flash.json
 ```
 
-`--layer-split N` 选择 N 张本地 GPU 上的整层放置，`--tp N` 选择张量并行，两者同时使用即混合放置。权重与上下文放不下时加 `--n-cpu-moe N`。
-Python 用于 Hugging Face 下载 CLI 与可选的视觉准备；推理无需 Python。仅提供文本服务时，
-省略视觉准备命令与 `--mmproj`。[模型卡片](docs/models/deepseek41_zh-cn.md#准备可选的-dspark-伴随文件)另提供固定官方版本的 V4.1 DSpark 转换步骤及其验证限制。
-
-`--backend cpu` 以共享运行时的图在托管执行器上运行 V4.1（不依赖 ggml、原生库与 GPU），功能与其他后端相同；
-它与 `ggml_cpu` 一样是正确性与可移植性路径，整份 checkpoint 在它上面的吞吐、加载时间与常驻内存都未实测过。
+配置会下载七个模型分片、BF16 视觉投影器和 Q8_0 DSpark 草稿模型，并按固定的 SHA-256 校验新下载的文件。完整下载为 343.74 GB。默认后端是 `ggml_cuda`，可根据 GPU 配置选择 `--layer-split N` 或 `--tp N`。1214 的验证覆盖 GGUF 文件头与文件标识，早期检查点的真实权重实测见[模型卡](docs/models/deepseek41_zh-cn.md#真实权重测量)。
 
 **GLM 5.x**（GLM-5.3，`glm-dsa`，256 个路由专家，仅文本，内嵌 NextN 块）：
 

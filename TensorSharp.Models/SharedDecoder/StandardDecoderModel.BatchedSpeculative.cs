@@ -73,8 +73,32 @@ namespace TensorSharp.Models
 
         public virtual int BatchedSpecSuffixDraftTokens => 0;
 
+        /// <summary>
+        /// The verify window for <paramref name="requiredRows"/> rows (the anchor and the widest sequence's drafts), within
+        /// <paramref name="reservedRows"/>: where <see cref="VerifyRowClasses"/>, the next power of two (2, 4, 8, 16: Magnitude's
+        /// verify row classes), the rows past the drafts taking a block drafter's next proposals (BatchExecutor's lookahead);
+        /// else exactly the rows.
+        /// </summary>
         public virtual int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
-            => requiredRows;
+            => VerifyRowClasses && requiredRows > 1
+                ? Math.Max(requiredRows, Math.Min(reservedRows, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)requiredRows)))
+                : requiredRows;
+
+        /// <summary>
+        /// Whether verify windows take power-of-two row classes (<see cref="SelectBatchedVerifyWindow"/>). Each width a verify
+        /// takes is its own graph, traced, allocated and recorded again at every 256-key bucket of the KV window, after any slot
+        /// growth and on every graph-cache drop, and on ggml_cuda its first run is unrecorded (the recording comes on the second):
+        /// Qwen3.5-4B's DFlash drafter, its windows gated anywhere from 2 to 8 rows, built 14 graphs over an 80-token reply on an
+        /// A40, most of its verify widths' steps running cold. Three classes (2, 4, 8 rows) take the 7 widths' place, the padded
+        /// rows verifying lookahead proposals. On ggml_cuda, where it was measured; the other executors keep exact windows.
+        /// </summary>
+        protected virtual bool VerifyRowClasses => _backend == BackendType.GgmlCuda;
+
+        /// <summary>A block drafter's first proposal is verified when its gate kept none (IBatchedSpeculativeTarget
+        /// .BatchedSpecVerifiesSunkProposal) where windows take row classes: on an A40 a Qwen3.5-4B step drafted (5.2 ms) and
+        /// gated to nothing then verified its anchor alone (7.4 ms) for one token, 35% of a forced-drafting reply's steps, where
+        /// the two-row window costs 8.0 ms.</summary>
+        public bool BatchedSpecVerifiesSunkProposal => VerifyRowClasses;
 
         public virtual bool BatchedSpecCostGovernor => false;
 

@@ -215,6 +215,44 @@ public partial class GgufFile
     }
 
     /// <summary>
+    /// <see cref="TryCopyMapped"/> for many ranges at once (a group of experts): every range resolved to its file first (false,
+    /// nothing read, where one lies in no view), then all of them read in pieces of up to 4 MB by up to <paramref name="threads"/>
+    /// readers pulling the next piece, so a group of small experts keeps as many reads in flight as one large table. Throws the
+    /// read's exception when one fails (the destinations are then partly written).
+    /// </summary>
+    public unsafe bool TryCopyMappedRanges(IReadOnlyList<(IntPtr Source, long Bytes, IntPtr Destination)> ranges, int threads)
+    {
+        const long Chunk = 4L << 20;
+        var pieces = new List<(GgufFile File, long Offset, IntPtr Destination, int Bytes)>();
+        foreach (var (source, bytes, destination) in ranges)
+        {
+            if (bytes <= 0) continue;
+            if (destination == IntPtr.Zero || !TryResolveMapped(source, bytes, out GgufFile file, out long offset))
+                return false;
+            for (long at = 0; at < bytes; at += Chunk)
+                pieces.Add((file, offset + at, destination + (nint)at, (int)Math.Min(Chunk, bytes - at)));
+        }
+        if (pieces.Count == 0) return true;
+        long next = -1;
+        RunReaders((int)Math.Clamp(pieces.Count, 1, Math.Max(1, threads)), worker =>
+        {
+            for (long i; (i = Interlocked.Increment(ref next)) < pieces.Count;)
+            {
+                var (file, offset, destination, bytes) = pieces[(int)i];
+                SafeFileHandle handle = file.ReadHandles()[worker % ReadHandlePoolSize];
+                for (int at = 0; at < bytes;)
+                {
+                    int got = RandomAccess.Read(handle, new Span<byte>((void*)(destination + at), bytes - at), offset + at);
+                    if (got <= 0)
+                        throw new EndOfStreamException($"{file._path}: {bytes - at} bytes short at offset {offset + at}.");
+                    at += got;
+                }
+            }
+        });
+        return true;
+    }
+
+    /// <summary>
     /// Run <paramref name="body"/> for workers 0..<paramref name="workers"/>-1 on threads of their own (the
     /// caller runs worker 0) and return when all have; the first failure is rethrown. Storage readers block
     /// for most of their time: run as thread-pool work they hold the pool's threads, and a decode step's

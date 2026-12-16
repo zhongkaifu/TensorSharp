@@ -1,6 +1,6 @@
 # TensorSharp project status
 
-**Current release:** [v2026.12.07](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.07) ships self-contained .NET 10 CLI/server and Desktop packages, including signed and notarized Mac assets, and separate NVIDIA DGX Spark (GB10) archives. ARM64 build and package checks are not a physical GB10 inference test. **Current source:** this branch builds with .NET 11; published packages reflect their specific tags. See the [documentation index](README.md).
+**Current release:** [v2026.12.09](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.09) ships CLI/server and Desktop packages with bundled .NET and native runtimes, including signed and notarized Mac assets, and separate NVIDIA DGX Spark (GB10) archives. ARM64 build and package checks are not a physical GB10 inference test. **Current source:** this branch builds with .NET 11; published packages reflect their specific tags. See the [documentation index](README.md).
 
 **Qwen4 support note (2026-12-04):** [Qwen4-35B-A3B](models/qwen4.md) runs on the `qwen4exp` shared decoder runtime with Qwen4 tokenizer/template handling and merged-projection loading. Checksum-pinned Metal UD-Q4_K_XL and CUDA UD-IQ4_XS presets include embedded NextN MTP (`--spec`), and TensorAgent offers a 48 GB catalog entry. The card separates recorded M5 Pro / RTX A5000 and Mac-app coverage from unmeasured backends, video, multi-GPU and the declared 1M context. This documentation update did not re-run native or full-model validation; current-source support does not establish which release assets contain it.
 
@@ -85,12 +85,10 @@ These architecture families carry limits worth knowing before you plan around th
   engine's perplexity (paired NLL ratio 1.00006 at `--layer-split 4`) and decoded a
   code prompt at 36.8 tok/s with DSpark against 23.7-24.1 plain. `ggml_cpu` and `cpu`
   are correctness and portability paths. Multi-node placement runs on `ggml_cuda`
-  only, and host experts fail on `ggml_metal` and `ggml_vulkan`. The native
-  whole-model ggml engine, the direct-CUDA engine and the pure-C# executor V4.1 ran
-  on before were removed with their variables. New downloads should use unsloth's
-  1017 GGUFs or the repaired ten-shard Q2_K/Q5_K package pinned in the
-  [model card](models/deepseek41.md#download-the-repaired-q2_kq5_k-checkpoint),
-  whose Engram weights and hash constants TensorSharp reads directly from the GGUF.
+  only. The native whole-model ggml engine, the direct-CUDA engine and the pure-C#
+  executor V4.1 ran on before were removed with their variables. The current
+  [1214 preset](models/deepseek41.md#run-the-1214-preset) pins Unsloth's seven `UD-Q2_K_XL`
+  shards with Q5_K Engram, along with its vision projector and DSpark drafter.
   The quantization report, `docs/validation/deepseek41-quants/README.md`, is local
   validation evidence, not committed. What is measured, and what is explicitly
   not, is tracked in the [model card](models/deepseek41.md), the
@@ -393,9 +391,9 @@ The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse
   refuses a GGUF that lacks them ("Missing or invalid DeepSeek V4.1 GGUF
   metadata"). The `v2026.09.01` recipe used revision
   `8e0c4de3cb6519bfc11ed69dc87184b457a57bb5` plus the sidecar, so an older
-  download has to be upgraded. For new downloads, the repaired ten-shard
-  Q2_K/Q5_K checkpoint supersedes the original seven-shard Q2_K recommendation. See the
-  [V4.1 card](models/deepseek41.md).
+  download has to be upgraded. The ten-shard Q2_K/Q5_K repair later replaced the
+  original seven-shard Q2_K recommendation. The current download is the
+  [1214 preset](models/deepseek41.md#run-the-1214-preset).
 - **Qwen 3.8 Flash Next tool calls are parsed.** `qwen4exp` now returns
   structured tool calls, so it is offered skills, code tools and sub-agents
   instead of receiving selected skill bodies inline. See the
