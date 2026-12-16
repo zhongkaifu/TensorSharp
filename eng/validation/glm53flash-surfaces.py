@@ -342,8 +342,11 @@ def run_plain(args, srv, res):
                                     for k, v in s.items() if k not in ("openai", "openai_quoting", "ollama_generate")
                                     and not k.startswith("image")}
     if args.image:
-        guarded("image_openai", lambda: openai(srv, "Describe this image in one sentence.", n, image=args.image), s)
-        guarded("image_ollama", lambda: ollama_chat(srv, "Describe this image in one sentence.", n, image=args.image), s)
+        guarded("image_openai", lambda: openai(srv, args.image_question, n, image=args.image), s)
+        guarded("image_ollama", lambda: ollama_chat(srv, args.image_question, n, image=args.image), s)
+        if args.image_expect:
+            res["image_expect"] = {k: bool(re.search(args.image_expect, s[k].get("content") or "", re.I)) if "error" not in s[k] else None
+                                   for k in ("image_openai", "image_ollama")}
     url = srv.base
     res["short_reuse"] = {}
     for surface in ("openai", "ollama", "webui"):
@@ -398,7 +401,10 @@ def run_cli(args, res):
     env["HOME"] = home
     runs = {"text": ["--input", prompt]}
     if args.image and args.mmproj:
-        runs["image"] = ["--input", prompt, "--image", args.image, "--mmproj", args.mmproj]
+        iprompt = os.path.join(args.out, "cli-image-prompt.txt")
+        with open(iprompt, "w") as f:
+            f.write(args.image_question)
+        runs["image"] = ["--input", iprompt, "--image", args.image, "--mmproj", args.mmproj]
     for name, extra in runs.items():
         cmd = [args.dotnet, dll, "--model", args.model, "--max-tokens", str(args.max_tokens), "--temperature", "0", "--top-k", "1",
                "--no-skills"] + args.placement.split() + extra
@@ -416,6 +422,8 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--mmproj", default="")
     ap.add_argument("--image", default="")
+    ap.add_argument("--image-question", default="Describe this image in one sentence.")
+    ap.add_argument("--image-expect", default="", help="a regex the image answer must match (a labeled image)")
     ap.add_argument("--placement", required=True, help='server/CLI placement arguments, e.g. "--backend ggml_cuda --layer-split 4"')
     ap.add_argument("--out", required=True)
     ap.add_argument("--expect", choices=["runtime", "legacy", "any"], default="runtime")
@@ -474,6 +482,8 @@ def main():
         for k, v in (res.get("surfaces") or {}).items():
             if "error" in v:
                 verdict.append(f"{name}/{k}: ERROR {v['error']}")
+        if res.get("image_expect"):
+            verdict.append(f"{name}: image answer matches --image-expect: {res['image_expect']}")
         if res.get("surfaces_equal_openai"):
             verdict.append(f"{name}: replies equal OpenAI's: {res['surfaces_equal_openai']}")
         for surface, r in (res.get("reuse") or {}).items():
