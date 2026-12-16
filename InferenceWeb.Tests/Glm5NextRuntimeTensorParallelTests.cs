@@ -12,6 +12,10 @@ using System.Linq;
 using TensorSharp;
 using TensorSharp.GGML;
 using TensorSharp.Models;
+using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling;
+using TensorSharp.Runtime.Speculative;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -293,6 +297,55 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
     [InlineData("g5n/spec-rollback")]
     public void RanksMatchOneDeviceOnTheManagedBackend(string caseName)
         => Compare($"{caseName} tp 2", caseName, BackendType.Cpu, forced => Run(caseName, BackendType.Cpu, 2, forced: forced));
+
+    /// <summary>
+    /// The NextN draft layer reads a speculating request's prompt under per-rank graphs as it does on one device (stage S10): the
+    /// engine prefills a request whose drafter the trunk keeps in step (DraftSelfCatchUp) on the plain path and lets the trunk's
+    /// steps hand the draft layer their rows. A per-rank step did not (the draft layer belongs to no rank), so under tensor
+    /// parallelism the layer restarted after the prompt and its first windows drafted with no context: on the real model --tp 4
+    /// accepted 40% of its drafts on a prompt that quotes its input, against 93% under --layer-split 4 (glm-c, the shipped server).
+    /// Through the engine on the managed backend (F32 fixture, the head drafting whatever its confidence), tp 2 drafts as one device:
+    /// the same stream, as many drafts in as many windows, as many kept (before the fix: 57 drafts in 21 windows against 60 in 22).
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task TheNextNHeadReadsThePromptUnderTensorParallelism()
+    {
+        Directory.CreateDirectory(_dir);
+        string path = Glm5NextRuntimeSpeculationTests.WriteFixture("g5n-mtp-f32", _dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        // A prompt that repeats a phrase past the selection's budget: the head that read it predicts its continuation.
+        int[] prompt = Enumerable.Range(0, 96).Select(i => 40 + (i % 8) * 3).Select(t => t == 'Z' ? t + 1 : t).ToArray();
+        var runs = new List<(bool Follows, long Drafted, long Accepted, long Verify, List<int> Tokens)>();
+        foreach (int tp in new[] { 1, 2 })
+        {
+            using var model = (Glm5NextRuntimeModel)(tp == 1
+                ? GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.Cpu, speculation: Glm5NextRuntimeSpeculationTests.Drafting)
+                : GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.Cpu, 2, new SimulatedDeviceGroup(2), 1, Glm5NextRuntimeSpeculationTests.Drafting));
+            Assert.Equal(tp > 1, model.RunsRankGraphs);
+            var cfg = new SchedulerConfig
+            {
+                BlockSize = 16, NumBlocks = 512, MaxNumRunningSequences = 1, MaxNumBatchedTokens = 512, SoloPrefillChunkSize = 512,
+                EnablePrefixCaching = false, StopRepetition = false,
+                Speculation = new SpeculationOptions
+                {
+                    Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead, MaxDraftTokens = 3, MinDraftProb = 0, GovernorDisabledForTests = true,
+                },
+            };
+            using var engine = new InferenceEngine(model, cfg, NullLogger.Instance);
+            var request = new SequenceState($"tp{tp}", prompt.ToList(), 24, 16, SamplingConfig.Greedy);
+            await engine.SubmitRequest(request).Completion.WaitAsync(TimeSpan.FromMinutes(5));
+            await engine.WhenStepSettledAsync();
+            runs.Add((model.DraftHeadConditionsOnPrompt, request.SpecStats?.TokensDrafted ?? 0, request.SpecStats?.TokensAccepted ?? 0,
+                request.SpecStats?.VerifySteps ?? 0, request.OutputTokens.ToList()));
+            output.WriteLine($"tp {tp}: the draft layer follows the prompt {runs[^1].Follows}; drafted {runs[^1].Drafted}, accepted {runs[^1].Accepted}, " +
+                $"verify steps {runs[^1].Verify}; tokens {string.Join(",", runs[^1].Tokens)}");
+        }
+        Assert.Equal(runs[0].Tokens, runs[1].Tokens);
+        // The seeded head's drafts are rarely kept, but how many it drafts and in how many windows follows from what it read.
+        Assert.True(runs[0].Drafted > 0 && runs[0].Verify > 0, "one device drafted nothing: the check would not show a difference");
+        Assert.True(runs[1].Follows, "tp 2: the draft layer does not follow the prompt (it restarts after it)");
+        Assert.Equal((runs[0].Drafted, runs[0].Accepted, runs[0].Verify), (runs[1].Drafted, runs[1].Accepted, runs[1].Verify));
+    }
 
     /// <summary>The hybrid (2 whole-layer stages of 2 ranks) on the managed backend, by the same rules.</summary>
     [Theory]
