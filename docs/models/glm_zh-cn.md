@@ -1,6 +1,6 @@
 # GLM-5.x（`glm-dsa`、`glm5next`）
 
-> **多 GPU 模式选择：** 整层放置使用 `--layer-split N`，支持的张量并行使用 `--tp N`。未配置两种模式时默认单设备。GLM-5.3-Flash（`glm5next`）在 `ggml_cuda` 上可通过 `--tp-node-id` 和 `--tp-peers` 使用两种多节点模式，N 为每个节点的 GPU 数量。较早的 `glm-dsa` 变体仍仅支持单机。见[多节点指南](../multi-node-inference.md)；下文单机历史测量不代表多节点性能。
+> **多 GPU 模式选择：** 整层放置使用 `--layer-split N`，支持的张量并行使用 `--tp N`。未配置两种模式时默认单设备。GLM-5.3-Flash（`glm5next`）还能在共享解码运行时上同时使用两者（`--tp T --layer-split P`），并在 `ggml_cuda` 上通过 `--tp-node-id` 和 `--tp-peers` 使用两种多节点模式，N 为每个节点的 GPU 数量（多节点加载仍运行在其旧引擎上，见[保留在旧引擎上的通道](#保留在旧引擎上的通道)）。较早的 `glm-dsa` 变体仍仅支持单机。见[多节点指南](../multi-node-inference.md)；下文单机历史测量不代表多节点性能。
 
 [← 返回模型索引](README_zh-cn.md) | [English](glm.md)
 
@@ -9,7 +9,7 @@ GLM-5.2 是一个 744B 参数的 MoE 模型（256 个路由专家，top-8，外�
 再加一个 "lightning indexer"，由它决定每个 query 可以看见哪些已缓存的 token。
 官方宣称上下文：1M token。GGUF 架构 id 是 `glm-dsa`（加载器也接受 `glm_dsa`）。**GLM-5.3** 是同一套层结构的
 新版本，整页内容对它同样适用——见[下文专节](#glm-53glm-dsa)。**GLM-5.3-Flash**
-（`glm5next`）复用同一个执行器——见[下文专节](#glm-53-flashglm5next)。
+（`glm5next`）自 2026-12-15 起运行在共享解码运行时上，只有三条通道仍保留在其旧引擎（即本页描述的 `glm-dsa` 引擎）上——见[下文专节](#glm-53-flashglm5next)。
 也支持较新 GGUF 使用的 `glm5-next` 架构名；元数据按文件的实际前缀读取，
 聊天协议统一使用 GLM-5.3-Flash。
 
@@ -31,7 +31,7 @@ head 尺寸，而不是 576 宽的缓存行。
 
 ## TensorSharp 如何运行它
 
-两套实现，都复现 llama.cpp 的 `src/models/glm-dsa.cpp`：
+GLM-5.2 与 GLM-5.3（`glm-dsa`）由两套实现运行，都复现 llama.cpp 的 `src/models/glm-dsa.cpp`：
 
 - **GGML 后端**（`--backend ggml_cuda` / `ggml_vulkan` / `ggml_cpu` / `ggml_metal`）
   走**原生整模型执行器**（`TensorSharp.GGML.Native/ggml_ops_glm_dsa.cpp`）。它自己
@@ -43,10 +43,19 @@ head 尺寸，而不是 576 宽的缓存行。
 - **`--backend cpu`（100% 托管）和 `--backend cuda`** 走
   `TensorSharp.Models/Models/GlmDsa/*` 里的逐算子路径，建立在共享的 `Ops` /
   `ManagedQuantizedOps` / `CudaQuantizedOps` 之上。它同时也是原生执行器的参考
-  实现；在 GGML 后端上用 `TS_GLM_NATIVE=0` 可以切到它做 A/B 对比。GLM-5.3-Flash
-  在这条路径上也能运行，但**正确性可以，性能一般**——详见下文。
+  实现；在 GGML 后端上用 `TS_GLM_NATIVE=0` 可以切到它做 A/B 对比。
+
+2026-12-15 之前，GLM-5.3-Flash（`glm5next`）也运行在这两套实现上，`--backend cuda` 上另有一个
+直连 CUDA 引擎。现在它在所有后端（包括 `--backend cpu`）上运行于共享解码运行时，只有保留在旧引擎上的
+通道除外（见 [GLM-5.3-Flash](#glm-53-flashglm5next)）。本节其余部分直到[环境变量](#环境变量)描述的是
+`glm-dsa` 引擎；保留通道上的 GLM-5.3-Flash 运行同一个原生执行器，或在 `--backend cuda` 上运行其直连 CUDA 引擎。
 
 ### `--backend cpu` 上的 GLM-5.3-Flash
+
+> 本小节记录的是 GLM-5.3-Flash 最初在旧引擎的托管逐算子路径上运行的情况（2026-09）。现在
+> `--backend cpu` 上的 GLM-5.3-Flash 运行共享运行时系列（见 [GLM-5.3-Flash](#glm-53-flashglm5next)），
+> 它与这条路径不同，超出稀疏预算后会像其他后端一样对 indexer 做池化选择。下面的加载器修复
+> （`IQ2_XS` / `IQ4_XS` 支持与文件映射的量化权重）对所有模型生效，至今仍然适用。
 
 要把 `glm5next` 跑到纯 C# 后端上，一共修了四处问题，其中三处是静默失败或干脆跑不完，
 而不是干净地报错：
@@ -132,8 +141,9 @@ GLM-5.3-Flash GGUF 可作对照。请把托管路径当作用于 A/B 的参考�
 切分正确性的。
 
 GLM-5.2 与 GLM-5.3（`glm-dsa`）的原生张量并行仍**仅支持本地单进程**，
-会拒绝 `--tp-node-id` / `--tp-peers`。GLM-5.3-Flash（`glm5next`）则为混合
-KDA/MLA 计算图提供了独立的多节点适配器，见[多节点指南](../multi-node-inference.md)。
+会拒绝 `--tp-node-id` / `--tp-peers`。GLM-5.3-Flash（`glm5next`）的 `--tp N` 运行共享运行时的
+按 rank 计算图（见[放置方式](#放置方式)）；它的多节点模式运行在旧引擎的分布式适配器上（见
+[保留在旧引擎上的通道](#保留在旧引擎上的通道)与[多节点指南](../multi-node-inference.md)）。
 
 ### 并发请求的服务方式
 
@@ -145,7 +155,7 @@ KDA/MLA 计算图提供了独立的多节点适配器，见[多节点指南](../
 
 每个 slot 都容纳一整段上下文。未设置 `MAX_CONTEXT` 时，加载器按一个 slot
 （`TS_GLM_PLAN_SLOTS`，默认 1）确定上下文长度，其余显存留给计算图，而计算图里的 DSA
-掩码随上下文增长（GLM-5.3-Flash 在六张 A40 上：`--layer-split 6` 为 1,034,240 个 token，
+掩码随上下文增长（旧 GLM-5.3-Flash 引擎在六张 A40 上：`--layer-split 6` 为 1,034,240 个 token，
 `--tp 6` 为 143,872）。超出规划数量的 slot 只有在它落到的每张卡上都还能再放下一张与
 已缓存最大计算图一样大的图、外加 1 GiB（`TS_GLM_SLOT_HEADROOM_MB`）时才会被接纳。
 一个都接纳不了时，新请求先接管空闲的主 slot，再接管某个被保留会话的 slot，否则排在
@@ -178,9 +188,9 @@ head 时 logits 已经差到 O(1)——在 2 bit 权重上这就是肉眼可见�
 留下来，之后以相同 token 开头的请求直接接管它，而不必重新 prefill，因此 N 个并行会话各自
 为下一轮保有自己的 slot。显存按从旧到新的顺序收回保留的 slot：没有空间分配 slot 的新请求，
 或放不下的计算图（更长的上下文、更大的批），会释放一个保留 slot，而不是失败。glm-dsa
-最多可以把这样的 slot 回退 16 个 token，glm5next 则只复用完全一致的前缀，因为它的 KDA
-状态无法回退（见 [GLM-5.3-Flash](#glm-53-flashglm5next)）。`--no-prefix-cache` 会关闭
-这一切。
+最多可以把这样的 slot 回退 16 个 token；保留通道上的旧 GLM-5.3-Flash 引擎只复用完全一致的前缀，
+因为它的 KDA 状态无法回退。共享运行时上的 GLM-5.3-Flash 则通过运行时前缀缓存与提示末尾检查点
+复用提示（见[共享运行时上的服务](#共享运行时上的服务)）。`--no-prefix-cache` 会关闭这一切。
 
 ### 稀疏注意力这条路
 
@@ -424,6 +434,8 @@ offload 与张量并行可以叠加：`--n-cpu-moe 30 --tp 2` 能正常加载，
 开启 `--n-cpu-moe` / `--cpu-moe` 或没有 GPU 时改为全部可用 CPU；随后由 `--cpu-moe-threads N`
 取代（Linux 上同样生效），而在进程启动前导出的 `TS_CPU_MOE_THREADS` 仍优先于该参数——与 DeepSeek V4.1
 执行器的优先级相同。加载日志会打印结果：`[glm] CPU worker pool: threads=N, persistent=yes`。
+共享运行时上的 GLM-5.3-Flash 不读取 `TS_GLM_THREADS`：其主机专家运行在由 `--cpu-moe-threads` /
+`TS_CPU_MOE_THREADS` 决定大小的共享专家线程池上。
 
 ### 上下文长度
 
@@ -444,7 +456,7 @@ GGUF 宣称 1,048,576 token，但这并不意味着缓存放得下：78 层里�
 在 `--tp N` 下，拒绝信息只会给出在该并行度下真正能让加载放得下的办法：一个放得下的
 `MAX_CONTEXT`、能容纳你所请求上下文的 `--n-cpu-moe` 数值，或者——当所有路由专家都放到系统
 内存后，每个 rank 复制的权重仍然太大时——改为不使用 `--tp` 运行。以下是在 2x A40 上用
-GLM-5.3-Flash UD-Q2_K_XL 实测的输出（行已截短）：
+GLM-5.3-Flash UD-Q2_K_XL 在其旧引擎（与 glm-dsa 共用这个加载器）上实测的输出（行已截短）：
 
 ```
 [glm] not enough VRAM for --tp 2: 52.5 GiB per rank of weights plus 5.5 GiB of KV and graphs
@@ -460,6 +472,11 @@ GLM-5.3-Flash UD-Q2_K_XL 实测的输出（行已截短）：
 宿主随后会把原因作为 stderr 的最后一行再打印一次，并以退出码 2 退出（见 USAGE_zh-cn.md 的"退出码"）。
 
 ### 环境变量
+
+这些变量由原生整模型执行器、托管逐算子路径与直连 CUDA 引擎读取：它们适用于 GLM-5.2 与 GLM-5.3
+（`glm-dsa`），对 GLM-5.3-Flash 只在保留于旧引擎的通道上生效（见[保留在旧引擎上的通道](#保留在旧引擎上的通道)）。
+在已切换的通道上，GLM-5.3-Flash 改用共享运行时的设置：`TS_SCHED_*` 预算、运行时的提示步宽、
+`--cpu-moe-threads` / `TS_CPU_MOE_THREADS`、`TS_LOAD_*`、`MAX_CONTEXT`、`KV_CACHE_DTYPE` 以及运行时的设备内存预算。
 
 | 变量 | 默认值 | 含义 |
 |---|---|---|
@@ -583,175 +600,243 @@ UD-Q2_K_XL 量化下 checkpoint 为 7 个分片共 236.4 GiB，因此需要一�
 
 GLM-5.3-Flash 是混合架构的后继者：320B 参数、288 个路由专家（top-8、1 个共享、
 路由权重 ×2.5），46 个 block = 45 层主干 + 1 个 NextN。GGUF 架构 id 是
-`glm5next`，通过**同一个原生执行器**（`ggml_ops_glm_dsa.cpp`）和同一个
-`GlmDsaModel` 加载——MLA 注意力、MoE 与图机制全部与 GLM-5.2 共享，在其上叠加
-四处架构差异：
+`glm5next`（别名 `glm5-next`）。它沿用 GLM-5.2 的 MLA 注意力与 sigmoid 门控 MoE，
+并在其上叠加四处架构差异：
 
 | 部件 | 形状（GLM-5.3-Flash） | 说明 |
 |---|---|---|
-| KDA 线性注意力 | 45 层主干中的 34 层；64 头 × 128 | `attention.head_count_kv` 是逐层数组：0 = KDA，1 = MLA。短卷积（核 4，逐序列持久尾部）、l2 归一的 q/k、乘法下界（−5）的逐通道衰减门、fused gated-delta-net 递归、图内状态提交 |
+| KDA 线性注意力 | 45 层主干中的 34 层；64 头 × 128 | `attention.head_count_kv` 是逐层数组：0 = KDA，1 = MLA。短卷积（核 4，逐序列持久尾部）、l2 归一的 q/k、乘法下界（−5）的逐通道衰减门、gated delta rule 递归 |
 | MLA + DSA 层 | 45 层中的 11 层（第 3、7、…、43 层），**NoPE** | `rope.dimension_count` 为 0：整个文本塔没有 rope，512 宽 latent 即缓存行，softmax 缩放 1/√256 |
 | 池化 indexer | 每个 MLA 层，4 格一池，top-k 2048 | 每格缓存 key + 压缩门（`[key\|gate]`）；对门做 softmax（加逐槽位位置嵌入）压缩每池；**对"池"取 top-k 再展开成员**，query 自己的尾池始终可见。缓存低于 `top_k + kpool − 1` = 2051 个 token 时等价于稠密 |
-| Sinkhorn 超连接 | 每一层，×4 流 | DeepSeek-V4 的 mHC 配方（fused `ggml_dsv4_hc_pre/comb/post`，20 次 Sinkhorn 迭代），嵌入复制 ×4，头部是**无权重的流均值** |
+| Sinkhorn 超连接 | 每一层，×4 流 | DeepSeek-V4 的 mHC 配方（20 次 Sinkhorn 迭代），嵌入复制 ×4，头部是**无权重的流均值** |
 | SwiGLU 截断 | 所有 FFN，上限 10 | 激活前 `up ∈ [−L, L]`、`gate ∈ (−∞, L]`——稠密层、共享专家、路由专家一视同仁 |
-| 视觉 | `mmproj-BF16.gguf`（GLM-OCR ViT） | 见下文 |
+| 视觉 | `mmproj-BF16.gguf`（GLM-OCR ViT） | 见[视觉](#视觉) |
 
-KDA 递归状态（卷积尾部 + delta-net 状态，每序列约 150 MB）无法按位置回退，所以只有当
-新 prompt **恰好扩展**缓存前缀时才复用——与 Qwen 3.5 / 3.6 GDN 家族相同的契约；`Reset`
-会连同位置计数一起清空该状态。唯一精确的"回退"是投机解码的回滚：每次验证批次之前
-都会在设备上拍一份该状态的快照，窗口被部分拒绝时再拷回去（见[投机解码](#glm-53-flash-上的投机解码)）。
+自 2026-12-15（[迁移设计](../design/glm53flash-unified.md)的 S10 阶段）起，`glm5next` 描述符构建
+`Glm5NextRuntimeModel`——运行在共享解码运行时（[统一执行](../design/unified-execution.md)：图 IR 与张量执行器）
+上的模型系列，在每个后端上使用共享运行时的服务契约：`cpu`、`ggml_cpu`、`ggml_metal`、`ggml_cuda`、
+`ggml_vulkan`、`cuda`，以及该模型新增的 `mlx`。有三条通道在其剩余检查通过前保留在旧引擎上，见
+[保留在旧引擎上的通道](#保留在旧引擎上的通道)。GLM-5.2 与 GLM-5.3（`glm-dsa`）不变：仍使用
+`GlmDsaModel` 与上文描述的原生整模型执行器。
 
-原生执行器拒绝的 KV 回退（目标超过 slot 当前位置、glm5next 上除回到 0 或当前位置之外的任何回退，
-或 KDA 恢复失败的 slot），在 glm-dsa 与 glm5next 上都会作为拒绝返回给调用方：`TryTruncateKVCache`
-返回 false，引擎改为重新 prefill 而不复用；不可拒绝的 `TruncateKVCache` 会抛异常。过去它会在位置
-没有移动的情况下报告成功（`GlmTruncateRefusalTests`）。
+### 运行时系列如何运行它
 
-### 原生本地张量并行
+- **KDA** 在每个执行器上运行共享的 gated delta rule（`GatedDeltaNet`），衰减为逐通道向量：ggml 在
+  CPU、CUDA、Metal 与 Vulkan 上接受 KDA 的向量门，MLX 有自己的向量门内核。每个序列的卷积尾部与
+  delta-net 状态保存在其 slot 中。
+- **NoPE MLA** 每个 MLA 层每个 token 存一行 512 宽 latent，同时作为 K 与 V 读取（吸收形式，缩放 1/16）。
+- **池化 indexer** 是在选择时执行的共享运行时组件：4 格一池，top-k 2,048 格按 512 个池选取再展开，
+  一行可见的缓存 token 不超过 2,051 个时为稠密。
+- **Sinkhorn 超连接**（4 流、20 次迭代）是共享辅助组件；头部读取无权重的流均值。
+- **MoE** 为带截断的 sigmoid 门控：288 个专家取 top-8，所有 FFN 的 SwiGLU 上限为 10。
+- **提示**按运行时的逐后端流水分块执行（`ggml_cuda` 上：640 行以下不分块，3,072 行以内每块 512 行，
+  之后每块 1,024 行），不使用 `TS_GLM_UBATCH` micro-batch。
 
-用 `--layer-split N` 将整层分配到 N 张本地 GPU。在 GGML GPU 后端上，
-`--tp N` 则使 GLM-5.3-Flash 走原生执行器的本地单进程张量并行计划：
+### 放置方式
 
-| 部件 | 本地 TP 策略 |
-|---|---|
-| KDA | q/k/v、卷积、衰减/门控投影与递归存储均按 head 列切分；每个 rank 只持有自己的卷积尾部与 delta-net 状态，`attn_output` 按行并行 |
-| MLA + DSA | MLA head 按列切分，`attn_output` 按行并行。池化 indexer 保持复制，因此所有 rank 选到相同的池 |
-| 路由 MoE | 每个被选专家仍全局可见，其隐藏行则被切分（gate/up 列并行、down 行并行）。router 保持复制 |
-| rank 汇合 | 注意力的 rank 局部隐状态会在非线性 Sinkhorn 超连接之前归约。分段快路径先归约路由专家局部输出，再由每个 rank 在本地计算并加入其复制的共享专家，然后进入超连接 |
-| 不切分的工作 | 超连接、池化 indexer、router、norm、稠密层、共享专家与 embedding 都保持不切分。分段路径按 rank 复制这些计算；output norm 与 LM head 留在 rank 0。组合调度器回退路径则只在 rank 0 计算并加入一次共享专家 |
+- 默认**单设备**；**`--layer-split N`** 把整层阶段放到 N 张 GPU 上。
+- **`--tp N`** 运行按 rank 计算图：KDA head 按连续块切分（每个 rank 保留自己 head 的卷积与 delta-net
+  状态），MLA query head 切分，路由专家以及稠密与共享 FFN 按宽度切分；池化 indexer、超连接混合、
+  latent 行与 router 在每个 rank 上复制。它运行在 `ggml_cuda` 上，并新增支持 `--backend cuda`
+  （旧的直连 CUDA 引擎只能整层放置）。
+- **`--tp T --layer-split P`**（混合模式）在每个阶段的 T 张 GPU 上以按 rank 计算图运行该阶段的层。
+  旧引擎拒绝一切混合模式。
+- **主机专家**（`--n-cpu-moe N`、`--cpu-moe`）也可与 `--tp` 同用（由 rank 0 承担主机结果），并新增
+  支持 `--backend cuda`。其线程池由 `--cpu-moe-threads` / `TS_CPU_MOE_THREADS` 决定。
+- **加载**走共享加载器：每个 rank 的分片与专家堆栈一次调用从文件读取，嵌入从文件上传；运行用
+  NextN 头起草时，其专家与主干专家一同加载。
+- **跨节点**（`--tp-node-id` / `--tp-peers`）时 GLM-5.3-Flash 仍运行在旧引擎上（见[多节点 `ggml_cuda`](#多节点-ggml_cuda)）。
 
-GLM-5.3-Flash 在 `ggml_cuda` 上可通过 `--tp-node-id` 和 `--tp-peers` 扩展到多节点。
-路由专家切片使用全局 rank 数量，跨节点归约先于非线性超连接执行。
-分布式 TP 在每个 rank 上复制注意力及其缓存，保留完整的 head 几何，避免注意力切片中观察到的数值漂移。
-每个 rank 计算图在分配前也会像 layer split 调度器那样运行 CUDA 后端的图优化，为融合的 MoE
-加权求和、top-k router 与共享专家内核登记分配依赖。缺少这一步时分配器可能让这些缓冲区重叠，
-融合在运行时被跳过，各 rank 的算术略有不同，再被 288 选 8 的路由在 42 层中放大。在 UD-IQ3_XXS
-权重、两节点各两张 A40 上，分布式 TP 现与分布式 layer split 逐位一致：3,366 token 预填充、
-512 token 分块预填充、256 次解码及 refill 的全部 521 个全词表向量相同。`TS_GLM_TP_GRAPH_OPTIMIZE=0`
-可恢复旧的分配方式以作对比，所有节点须取相同值。
-分布式 `--layer-split N` 则传递完整 F32 超连接残差，KDA 与池化 DSA/MLA 缓存
-留在所属层。该模式当前使用单条镜像文本序列，不支持媒体、投机解码及多序列 slot。
+### 共享运行时上的服务
 
-本地 TP 中，GLM-5.3-Flash 在默认的完整切分（head 与路由专家隐藏行都切）、每张本地 GPU 一个 rank、
-不启用 CPU MoE 或 tracing、且后端具备原生超连接内核时，会构建按 rank 分段计算图并并发提交。
-路由 MoE 先完成归约，随后每个 rank 在本地计算并加入其复制的共享专家。
-启用 CPU MoE、张量 tracing、部分 `TS_GLM_TP_SHARD` 切分、rank 超额共享 GPU，或后端缺少
-原生超连接内核时，本地执行会使用组合调度器回退路径；该路径只在 rank 0 计算并加入一次共享专家。
-多节点 TP 会拒绝这些配置，因为本地回退路径无法正确执行全局切片。多节点 TP 使用
-`--n-cpu-moe 0`，不要设置 `TS_GLM_TP_SHARD`，并关闭 `TS_GLM_TRACE`。
-原生执行器支持每节点 1–8 张 GPU；路由专家维度及量化块边界限制全局并行度，本地 head 切分另受 head 数量约束。
+每个请求在运行时的统一步中拥有一个 slot：任意批宽的 decode 行在一步内完成，新提示的分块与它们
+并行。这是所有已切换后端上的连续批处理，包括 `cpu`（旧引擎在那里一次只服务一个请求）。C 个并发
+请求的回答与各自单独运行相同（GPU 通道上近似平局处除外）。内存由运行时设置约束（`TS_SCHED_*`、
+`MAX_CONTEXT`、`KV_CACHE_DTYPE`、设备内存预算）；`TS_GLM_PLAN_SLOTS` 与 `TS_GLM_SLOT_HEADROOM_MB`
+不再适用。
 
-### Direct CUDA 上的 GLM-5.3-Flash
-
-`--backend cuda` 通过 TensorSharp 自有的 `GlmCudaEngine` 运行 `glm5next`，不使用 ggml 推理，
-支持本地整层放置、序列槽位、批量解码、CUDA 图捕获与会话状态保留。这与上文 GGML 本地张量并行
-路径分开。
-
-[`Glm5NextCudaEngineTests`](../../InferenceWeb.Tests/Glm5NextCudaEngineTests.cs)
-定义了数值范围：四层合成夹具使用生产内核宽度，包含 KDA/MLA 注意力与稠密/MoE FFN；40 token
-预填充与六行强制解码结果和 `ggml_cuda` 对比，要求 argmax 一致且归一化最大误差不超过 2e-2；
-该误差等于最大绝对 logit 差除以 `max(1, max(abs(reference)))`。
-独立检查覆盖双设备按层切分、稀疏索引规则、重置、交错槽位、图捕获解码、批量解码与验证回退。
-这些针对性约束不构成完整检查点数值一致性、模型质量或提速的验证；缺少硬件时 CUDA 场景会跳过。
-
-### 目前能跑什么
-
-- **跨 N 张本地 GPU 的层切分**：传入 `--layer-split N`。历史测量中，约 99 GiB
-  的 UD-Q2_K_XL 在 2×96 GB 上热缓存约 17 秒装载；现在用 `--layer-split 2`
-  选择同样的放置方式。未配置两种并行模式时默认单设备。
-- **原生本地张量并行**：在 GGML GPU 后端上，传入 `--tp N`；整层放置改用 `--layer-split N`。
-- **`--cpu-moe` / `--n-cpu-moe N`** 专家驻留主机内存：可用（前 10 层专家在主机时
-  实测解码约 35–40 t/s）。
-- **服务化**：原生逐序列 slot，外加 fused 批量解码（见[连续批处理（glm5next）](#连续批处理glm5next)）；
-  在 `--tp` 下批量图会拒绝，并发请求改为轮询式解码。
-- **视觉**：`--image` / 多图 / 多轮图像会话，经 `GlmNextVisionEncoder`
-  （GLM-OCR ViT：RMS 归一、fused QKV、逐头 q/k RMS 归一、2D 视觉 RoPE、
-  SwiGLU-截断 MLP、2×2 卷积 merger）。24 个 block 作为一张设备驻留 GGML 图执行
-  （`TSGgml_GlmVisionEncoderF32`）；投影后的嵌入在原生执行器内覆盖
-  `<|image|>` 占位行（`TSGgml_GlmQueueVisionRows`）——文本塔是 NoPE，
-  完全不需要 MRoPE 记账。
-- **投机解码**：无权重的 n-gram 草稿器（`--spec --spec-type ngram`），原生执行器与
-  托管 `cpu` 路径都支持；见下一节。checkpoint 自带的 NextN/MTP 块**未**构建
-  （llama.cpp 同样 assert 其 glm5next MTP 图未实现），因此只传 `--spec`——`auto` /
-  `draft-head`——会打印提示并按标准解码服务。
+KDA 状态无法按位置回退，因此前缀缓存把该系列视为递归型（R 类）：radix 树保留捐出的末尾状态与
+**提示末尾检查点**（状态加提示最后一行 logits）。完全相同的重发，以及客户端丢弃了上一条回复思考内容的
+轮次，都会复用上一个提示，而不再重新 prefill；旧引擎只复用完全相同的上一个会话状态。保存的前缀缓存
+文件携带这些检查点（格式 5）。
 
 ### GLM-5.3-Flash 上的投机解码
 
-GLM-5.2 的投机路径是位置回退：MLA 行与 indexer key 都按位置存放，丢掉被拒的尾巴不花
-任何代价（`SpecVerifyPersistsAcceptedKv = true`）。glm5next 的 34 个 KDA 层各自携带一份
-递归状态，验证批次会把它整整推进一个窗口，没有任何位置运算能把它找回来。因此在这个
-架构上主干改用递归契约——与 Qwen 3.5 的 GatedDeltaNet、Qwen 3.8 的主干相同：
+两种草稿器都经由运行时的共享投机层运行：无权重的 n-gram 草稿器（`--spec --spec-type ngram`），
+以及 checkpoint 自带的 NextN（MTP）头（`--spec`，配合 `--spec-type auto` 或 `draft-head`）。旧引擎
+没有构建 NextN 头（llama.cpp 同样未实现）。
 
-1. 验证之前，执行器把每个 KDA 层的卷积尾部与 delta-net 状态（`--tp` 下每个 rank 各自的）
-   拷到它所在设备上的快照区（`TSGgml_GlmKdaStateCapture`；约 150 MB，设备内拷贝，
-   每个模型只有一块快照区，因为一步之内就完成快照与恢复），并记下位置；
-2. 验证处理 `[last, d1..dK]`，LM head 跑在每一行上
-   （`TSGgml_GlmSpecForward`）。原生验证沿用逐 token 解码的投影、专家与注意力计算方式，
-   每行使用其自身补齐后的 key 长度。带快照的窗口超过八行时拆成多个有界计算图；
-   prompt prefill 仍使用配置的 micro-batch；
-3. 部分被拒时，把快照拷回去并把 slot 回退到记录的位置（`TSGgml_GlmKdaStateRestore`），
-   运行时再重跑已接受前缀，于是状态等于对这些 token 的普通解码
-   （`SpecVerifyPersistsAcceptedKv = false`）。回退到其它任何位置都会报错拒绝，而不是
-   悄悄保留已推进的状态（`SupportsKVCacheTruncation` 仍为 false）。
+- **NextN 块只在运行用它起草时加载。** 它是一个 MLA + 288 专家层：权重内存多约 2-3%，每个 slot
+  还多出它自己的 K = V latent 与 indexer 行（每 token KV +9.1%）。投机设置不使用逐 token 头的加载会
+  跳过这些张量、不分配这些行，所以 `--spec` 要在模型加载前写在命令行上。
+- **验证与拒绝。** 主干在一个批量步中验证 `[last, d1..dK]`。窗口保留各行的 KDA 输入，部分被拒时
+  在活动状态上对保留行重新步进（保存输入的 KDA 提交），而不是给约 150 MB 的 KDA 状态拍快照：真实
+  模型上每个投机 slot 39 MiB，在 C = 4、512 到 32K token 范围内与旧引擎内存相差 0.6-2.1%。
+- **窗口**默认 3 行（运行时对带逐 token 草稿器的递归主干的规则）；`--spec-draft N` 可覆盖。
+- **精确性。** 在每条 Mac 通道（`cpu`、`ggml_cpu`、`ggml_metal`、MLX；合成夹具）上，投机贪心与
+  普通贪心逐 token 一致。在 `ggml_cuda` 上，多行验证与单行解码使用不同内核，贪心流可能在近似平局处
+  分岔；这些流以同一通道上旧引擎自身的第二套算术为准（设计决策 D33 与 D40）。
+- **前缀复用。** 投机请求同样走前缀缓存：NextN 头的行属于 slot 及其检查点，重发的提示从末尾继续。
 
-超连接流就是残差流（按 token，不是携带状态），MLA 行按位置、池化 indexer key 按格存放，
-所以回滚只需恢复 KDA 状态，其余都会在被读到之前由重跑覆盖。托管 `cpu` 路径用主机数组
-做同样的事（`GlmDsaModel.Glm5NextSpeculative.cs`）。由于每多验证一行都要跑 KDA 扫描，
-而一次拒绝要付出恢复加重跑，主干默认偏好 3 的草稿窗口（`SpecPreferredDraftWindow`，
-与 Qwen 3.8 的实测一致）；`--spec-draft N` 仍然得到它要求的值。投机主干跟随已绑定的 slot（`SpecTrunkFollowsBoundCache`），
-因此服务端按 slot 服务的请求也能投机——这同时解除了 GLM-5.2 请求此前在那里遇到的
-一次性警告拒绝。
+保留通道上的投机解码沿用旧引擎：只有 n-gram。
 
-在合成 KDA 夹具上已证明的事实（`Glm5NextSpeculativeRollbackTests`、
-`Glm5NextSpeculationEligibilityTests`，覆盖 `cpu` 与 `ggml_cpu`，
-`TS_TEST_GLM_CUDA=1` 时再加 `ggml_cuda`——保持默认的 cpu 后端 pin，因为执行器自己选择
-CUDA 设备）：n-gram 投机贪心与普通贪心逐 token
-一致，且确有草稿被提出、有窗口被部分拒绝；每个窗口末尾都必错的草稿器仍然得到普通
-解码的 token 流；回滚之后下一个 token 的 logits 在整个词表上与普通解码一致；验证各行
-等于逐 token 解码；托管与原生的 `SpecForward` 逐行一致，隐状态也一致。真实 IQ1_S
-checkpoint 暴露了另一处由验证宽度引起的舍入误差：第一次四行验证就在回滚前改变了 logits。
-修正后的原生路径在两张 RTX PRO 4000 Blackwell、29 层专家卸载到 CPU 的配置下，
-全部 72 个 teacher-forced logits 向量完全一致，其中包含四次回滚。这项针对性的数值检查
-不构成通用质量或吞吐优势的证明。生成证据保存在
-`docs/validation/model-matrix-20260927/`，不提交到 Git。
+### 视觉
 
-同一 Flash IQ1_S 检查点随后在 `--layer-split 2` 与 `--tp 2` 下通过文本及完整图像回答的
-普通/ngram 逐 token 一致性检查，且确有草稿被接受。两种放置模式各运行普通/ngram HTTP
-服务，共通过 12/12 文本请求和 6/6 图像场景（七次图像请求），四个服务均正常退出。
-匹配的原生 CLI 基准使用上下文 2048、28 层 CPU 专家、20 线程、ubatch 32，三轮
-128-token prefill / 32-token decode 的 decode 中位数为按层切分 4.14 token/s、TP 3.90。
-CPU 卸载走组合 TP 调度器，没有覆盖分段 NCCL 路径，也未显示 TP 提速。这些针对性的
-量化模型检查不代表学习型 NextN、跨节点执行或非 Flash GLM-5.3 的验证。本地证据：
-`docs/validation/model-matrix-20260927/glm53/SUMMARY.md`（不提交）。
+`--image`、多图提示与多轮图像会话把 `mmproj-BF16.gguf`（投影器类型 `glm5v`）中的 GLM-OCR ViT 作为
+Qwen-VL 图视觉塔的变体（`QwenVLVisionTower.FromGlmOcr`）在每个执行器上运行，包括 `cpu`（旧引擎的
+托管路径会丢弃图像）。投影后的行替换 `<|image|>` 占位行；文本塔是 NoPE，图像 token 不需要 MRoPE
+记账。在四张 A40 上，运行时的图像回答与旧引擎一致（4/4）。
 
-C ABI 上的失败会被隔离而不是向外传播。抛异常的捕获（arena 分配、后端拷贝）返回失败并保持
-活动状态不变。只拷贝了部分层之后才抛异常的恢复会把该 slot 标记为不可用：forward、投机 forward、
-捕获、恢复与回退都会拒绝它，直到 `TSGgml_GlmResetChecked` 成功（`TSGgml_GlmReset` 与 glm5next
-回退到 0 现在都经过它，托管侧以 `GgmlGlmNative.ResetChecked` 调用）；其它 slot 照常运行。回滚测试
-套件中的 CUDA 行是 `[GlmNativeCudaFact]`（`TS_TEST_GLM_CUDA=1`），套件还在两个后端上检查 A/B/A
-绑定 slot 回滚；`Glm5NextNativeSnapshotBoundaryTests`（`TS_TEST_GLM_NATIVE_HOOKS=1`，需要带
-测试钩子构建的原生库，其故障注入器 `TSGgml_GlmTestKdaSnapshotFault` 是 `TSG_TEST_EXPORT`，不进入
-iOS 导出列表）在 CPU 与 CUDA 上向捕获与恢复中途注入 `std::bad_alloc` 和非标准异常，并检查一次
-checked reset 能恢复完整词表的 logits。已记录的运行（单张 A40 上原始 22/22 与扩展 26/26，
-无跳过）：`docs/validation/qualification-2026-09-16/glm5next-cuda-r4/README.md`（本地验证记录，未提交到 Git）。
+### MLX
+
+`--backend mlx` 是该模型新增的通道（旧引擎拒绝它）。KDA 运行在 MLX 自有的向量门 gated delta 内核上。
+该通道只由合成夹具覆盖：没有任何已发布 checkpoint 放得进 48 GB 的 Mac（UD-Q2_K_XL 为 101 GiB）。
+M5 上 MLX 的 F32 乘积会舍入为 TF32，因此其合成门槛带有一项实测容差（设计 §6.1）。
+
+### 保留在旧引擎上的通道
+
+代码中的保留列表（`GlmDsaArchitecture.LegacyHolds`）让三条通道在共享运行时通过其剩余检查之前继续
+使用旧引擎（`GlmDsaModel`）。没有任何选项、开关或环境变量可以选择引擎。保留通道上的加载会打印一次，例如：
+
+```
+Note: GLM-5.3-Flash on --backend cuda runs on its previous engine until the shared runtime passes this lane's remaining checks (cold load 1.069x).
+```
+
+| 通道 | 旧引擎 | 未通过的检查 |
+|---|---|---|
+| `--backend ggml_vulkan` | 原生整模型执行器 | 贪心流：与旧引擎自身记录相比最宽的首次分岔为 0.5724 nat，记录为 0.4478，起因是第 19-23 层 router top-8 的近似平局（D48、D69；是否豁免由用户决定）；约 512 token 提示的首 token 时延 1.05 倍 |
+| `--backend cuda` | 直连 CUDA 引擎 `GlmCudaEngine` | 冷加载 1.069 倍 |
+| 多节点 `ggml_cuda`（`--tp-node-id` / `--tp-peers`、多节点 `--layer-split`） | 原生执行器的分布式阶段与 rank | 运行时上的多节点张量并行与层切分尚未运行（D56） |
+
+只有运行时才支持的配置在保留通道上也交给运行时，因为没有旧引擎可保留：`--backend cuda` 上的 `--tp N`
+与 `--n-cpu-moe` / `--cpu-moe`，以及 `ggml_vulkan` 与 `cuda` 上的混合模式 `--tp T --layer-split P`。保留通道上
+的其他一切都按旧引擎的行为运行：只有 n-gram 投机、只复用完全一致的前缀、读取 `TS_GLM_*`
+[环境变量](#环境变量)。通道的检查通过后即移出列表（S6c 阶段）；S11 阶段会删除旧 GLM-5.3-Flash 引擎（托管的
+Flash 分支、原生 Flash 计算图、`GlmCudaEngine` 与仅 Flash 的测试）以及保留列表。以下各小节描述该引擎。
+
+#### `ggml_vulkan` 上的原生执行器
+
+原生整模型执行器（`ggml_ops_glm_dsa.cpp`）以 GLM-5.2 的机制运行 GLM-5.3-Flash：逐序列原生 slot、
+按形状索引的图缓存、`--layer-split N`、`--n-cpu-moe`、由 `GlmNextVisionEncoder`（一张设备驻留 GGML 图，
+`TSGgml_GlmVisionEncoderF32`）生成并写入 `<|image|>` 行（`TSGgml_GlmQueueVisionRows`）的图像行，以及
+**fused 批量 decode**：一张图为 2-16 个序列各解码一个 token，KDA 递归、indexer 打分与注意力按 token
+进行，投影、超连接、router、专家与 LM head 在整批上只跑一次（用 `benchmarks/ParityHarness --batched`
+以 3 个序列验证与串行 decode 逐 token 一致）。在 `--tp` 下批量图会拒绝，并发请求轮流解码。
+
+其本地 `--tp N`（1-8 张 GPU）按列切分 KDA head（每个 rank 保留自己的卷积尾部与 delta-net 状态）与
+MLA head（`attn_output` 按行并行），切分每个路由专家的隐藏行（router 复制），超连接、池化 indexer、
+norm、稠密层、共享专家与 embedding 不切分；注意力局部结果在非线性 Sinkhorn 超连接之前归约。默认完整
+切分、每张 GPU 一个 rank、不启用 CPU MoE 或 tracing 且具备原生超连接内核时，各 rank 以并发的分段计算图
+运行（先归约路由 MoE，再由每个 rank 加上复制的共享专家）；启用 CPU MoE、`TS_GLM_TRACE`、部分
+`TS_GLM_TP_SHARD`、rank 超额共享 GPU 或缺少原生超连接内核时，使用组合调度器回退路径，只在 rank 0
+加入一次共享专家。
+
+#### 多节点 `ggml_cuda`
+
+`--tp-node-id` 与 `--tp-peers` 在 `ggml_cuda` 上把两种模式扩展到多节点。路由专家切片使用全局 rank 数量，
+跨节点归约先于非线性超连接执行。分布式 TP 在每个 rank 上复制注意力及其缓存，保留完整的 head 几何，
+避免注意力切片中观察到的数值漂移。每个 rank 计算图在分配前也会像 layer split 调度器那样运行 CUDA
+后端的图优化，为融合的 MoE 加权求和、top-k router 与共享专家内核登记分配依赖；缺少这一步时分配器
+可能让这些缓冲区重叠，融合在运行时被跳过，各 rank 的算术略有不同，再被 288 选 8 的路由在 42 层中放大。
+在 UD-IQ3_XXS 权重、两节点各两张 A40 上，分布式 TP 与分布式 layer split 逐位一致：3,366 token 预填充、
+512 token 分块预填充、256 次解码及 refill 的全部 521 个全词表向量相同。`TS_GLM_TP_GRAPH_OPTIMIZE=0`
+可恢复旧的分配方式以作对比，所有节点须取相同值。分布式 `--layer-split N` 把整层分配给各节点并在阶段间
+传递 F32 超连接残差，KDA 与池化 DSA 缓存留在所属层。分布式服务使用单条镜像文本序列，不支持媒体、
+投机解码与序列 slot。多节点 TP 拒绝组合调度器的配置：使用 `--n-cpu-moe 0`，不要设置 `TS_GLM_TP_SHARD`，
+并关闭 `TS_GLM_TRACE`；路由专家维度与量化块边界限制全局并行度。见[多节点指南](../multi-node-inference.md)。
+
+#### `--backend cuda` 上的直连 CUDA 引擎
+
+`GlmCudaEngine` 不使用 ggml 推理运行 `glm5next`：本地整层放置、序列 slot、批量解码、CUDA 图捕获与会话状态
+保留，所有路由专家留在显存中。[`Glm5NextCudaEngineTests`](../../InferenceWeb.Tests/Glm5NextCudaEngineTests.cs)
+定义其数值范围：使用生产内核宽度的四层合成夹具，40 token 预填充与六行强制解码与 `ggml_cuda` 对比，
+要求 argmax 一致且归一化最大误差不超过 2e-2。这些针对性约束不构成完整检查点一致性、质量或提速的验证。
+
+#### 旧引擎上的投机解码与回退
+
+旧引擎只用 n-gram 起草。验证之前，它把每个 KDA 层的卷积尾部与 delta-net 状态拷到设备快照区
+（`TSGgml_GlmKdaStateCapture`，约 150 MB，每个模型一块），以逐 token 的算术验证 `[last, d1..dK]`
+（`TSGgml_GlmSpecForward`；超过八行的窗口拆成有界计算图），部分被拒时恢复快照、回退 slot
+（`TSGgml_GlmKdaStateRestore`）并重跑已接受前缀。托管 `cpu` 路径用主机数组做同样的事。捕获失败不改变
+活动状态；中途失败的恢复只把该 slot 标记为不可用，直到 checked reset（`TSGgml_GlmResetChecked`）成功。
+执行器拒绝的 KV 回退（超过 slot 当前位置、glm5next 上除回到 0 或当前位置之外的任何回退，或 KDA 恢复
+失败的 slot）在 glm-dsa 与 glm5next 上都作为拒绝返回：`TryTruncateKVCache` 返回 false，引擎改为重新
+prefill（`GlmTruncateRefusalTests`）。
+
+该引擎的历史记录：合成回滚与快照边界测试（`Glm5NextSpeculativeRollbackTests`、
+`Glm5NextNativeSnapshotBoundaryTests`）在单张 A40 上先后 22/22 与 26/26 通过、无跳过，
+`docs/validation/qualification-2026-09-16/glm5next-cuda-r4/README.md`（本地验证记录，未提交到 Git）。
+在 IQ1_S checkpoint 上，修正后的验证宽度使全部 72 个 teacher-forced logits 向量一致（含四次回滚；两张
+RTX PRO 4000 Blackwell、29 层 CPU 专家），`--layer-split 2` 与 `--tp 2` 下 n-gram 与普通解码的文本与图像
+回答一致（12/12 文本请求、6/6 图像场景）；匹配的 CLI 运行解码为按层切分 4.14 tok/s、TP 3.90（上下文 2048、
+28 层 CPU 专家），`docs/validation/model-matrix-20260927/glm53/SUMMARY.md`（本地验证记录，未提交到 Git）。
+这些针对性检查不构成通用质量或吞吐优势的证明。
 
 ### 实测
 
-2× RTX PRO 6000 Blackwell（96 GB），GLM-5.3-Flash-UD-Q2_K_XL（101 GiB），层切分，
-flash attention 开启，两个引擎都用 `n_ubatch` 2048，同一会话背靠背测
-（llama.cpp build 2e0e57f / PR #27754 用 `llama-bench`；TensorSharp 用 parity
-harness 的 `--bench`）：
+**共享运行时对比旧引擎（S3-S10 阶段，2026-12）。** 4x A40（每张 49,140 MiB，ECC 关闭，驱动 595.112.07，
+CUDA 13.2），GLM-5.3-Flash UD-Q3_K_XL（137.4 GiB），ggml `bb877c0c` 未修改，两组在同一台机器上按 ABBA
+顺序运行；旧引擎为 `main` 的 94e7ffdc。
 
-| 测试 | llama.cpp | TensorSharp |
+质量为 4,608 token 分块上的成对 teacher-forced NLL；|t| < 2 且 |困惑度比 − 1| <= 0.3% 即通过：
+
+| 通道 | 分块 | 运行时 | 旧引擎 | 比值 | t | 结果 |
+|---|---:|---:|---:|---:|---:|---|
+| `ggml_cuda --layer-split 4` | 20 | 8.5798 | 8.5751 | 1.00055 | 0.39 | 通过 |
+| `ggml_cuda --tp 4` | 20 | 8.578640 | 8.588917 | 0.998804 | −1.12 | 通过 |
+| `ggml_cuda --tp 4 --n-cpu-moe 4` | 10 | 9.065288 | 9.048034 | 1.0019 | 0.68 | 通过 |
+| `cuda --layer-split 4` | 20 | 8.6009 | 8.5868 | 1.00165 | 0.97 | 通过（因冷加载保留该通道） |
+| `ggml_vulkan --layer-split 4` | 5 | 8.1451 | 8.1506 | 0.99934 | −0.85 | 通过（因贪心流与首 token 时延保留该通道） |
+
+`ggml_cuda --layer-split 4` 的速度：S10 通过随发布的服务器重新测量（`glm53flash-serving-bench.py`，一轮，先旧引擎后运行时），
+在第二台 4x A40 机器上（每张 46,068 MiB，ECC 开启，驱动与 CUDA 相同），单位 tok/s，另注明者除外；S6 在第一台机器上的
+ABBA x 3 结论相同（约 512 预填充 642 对 641，解码 36.45 对 35.28）：
+
+| 测试 | 运行时 | 旧引擎 |
+|---|---:|---:|
+| 短提示解码 | 34.18 | 32.87 |
+| 短提示首 token 延迟 | 263 ms | 261 ms |
+| 约 512 / 2K / 4K / 16K token 预填充 | 591 / 1,149 / 1,441 / 1,595 | 604 / 758 / 750 / 649 |
+| 约 512 / 2K / 4K / 16K 首 token 延迟 | 970 / 1,835 / 2,894 / 10,279 ms | 961 / 2,736 / 5,501 / 25,263 ms |
+| 16K 提示后的解码 | 23.72 | 22.03 |
+| 合计解码，C = 4 | 65.8 | 37.5 |
+| n-gram（`--spec --spec-type ngram`），复述输入的提示 | 66.9（接受率 98.6%） | 38.6（接受率 98.6%） |
+| NextN（`--spec`），自由文本 / 复述输入的提示 | 42.5（接受率 56.6%）/ 61.3（98.0%） | 无 NextN 头 |
+| 图片答对（共 4 张），首 token 延迟 | 4，698 ms | 4，3,040 ms |
+| 多轮复用，第 2、3 轮（缓存提供的 token） | 2,176 / 2,192，2,302 / 2,319 | 2,126 / 2,142，0 / 2,248 |
+| 冷加载，就绪 | 17.4 s | 26.8 s |
+
+张量并行下的速度（S8 记录），tok/s，运行时 / 旧引擎：
+
+| 测试 | `--tp 4` | `--tp 4 --n-cpu-moe 4` |
+|---|---:|---:|
+| 解码 | 57.8 / 38.8 | 43.7 / 12.3 |
+| 2K token 预填充 | 981 / 792 | 766 / 312 |
+| 16K token 预填充 | 911 / 741 | 727 / 273 |
+| 合计解码，C = 4 | 86.6 / 32.2 | 64.6 / 10.7 |
+| 合计解码，C = 8 | 115.5 / 32.0 | 未记录 |
+| 冷加载 | 28.8 s / 28.8 s | 未记录 |
+
+主机内存：`--layer-split 4` 下加载时常驻集峰值 2.60 GiB，旧引擎 2.05（在运行时 1.5 GiB 固定开销容差内），
+服务时 2.75 GiB；`--tp 4` 下服务时为 5.04 GiB，上限 5.20。未决事项：使用主机专家时服务常驻集为 14.6 GiB，
+旧引擎 7.2，尚未归因（S6c 阶段）；多节点放置与 `--tp 2 --n-cpu-moe 24` 未运行。Mac 通道（`cpu`、
+`ggml_cpu`、`ggml_metal`、MLX）只由合成夹具覆盖。
+
+**旧引擎对比 llama.cpp（2026-09 记录）。** 2× RTX PRO 6000 Blackwell（96 GB），GLM-5.3-Flash-UD-Q2_K_XL
+（101 GiB），层切分，flash attention 开启，两个引擎都用 `n_ubatch` 2048，同一会话背靠背测（llama.cpp
+build 2e0e57f / PR #27754 用 `llama-bench`；TensorSharp 原生执行器用 parity harness 的 `--bench`）。
+共享运行时尚未在这台机器上测量。
+
+| 测试 | llama.cpp | TensorSharp（旧引擎） |
 |---|---:|---:|
 | pp2048 | **2070 t/s** | 2014 t/s |
 | pp16384 | 1690 t/s | **1692 t/s** |
 | pp32768 | **1483 t/s** | 1446 t/s |
 | tg64 | 36.6 t/s | **73.5 t/s** |
 
-解码达到 **llama.cpp 的 2.0 倍**；prefill 双方相差几个百分点以内（GLM-5.2 的
-MoE tile padding 经济学同样适用，长 prompt 建议保持 `TS_GLM_UBATCH=2048`）。
-对 llama.cpp golden 的贪心重放中，2741 token 的长上下文记录——正是池化稀疏
-选择路径——**逐 token 一致**；短记录会在 Q2 量化的近平手处翻转（翻转点上
+解码为 **llama.cpp 的 2.0 倍**；prefill 双方相差几个百分点以内（GLM-5.2 的 MoE tile padding 经济学同样适用，
+因此在该引擎上长 prompt 建议保持 `TS_GLM_UBATCH=2048`）。对 llama.cpp golden 的贪心重放中，2741 token 的
+长上下文记录——正是池化稀疏选择路径——**逐 token 一致**；短记录会在 Q2 量化的近平手处翻转（翻转点上
 llama.cpp 自己的 top-2 边距也只有约 0.13 logit，候选集完全相同）。
 
 ### 对话格式
@@ -771,14 +856,6 @@ GLM-5.3-Flash 的模板始终思考。系统前缀将 `reasoning_effort: "low"` 
 工具调用与 GLM-5.2 相同的 XML 元素形式。图像渲染为
 `<|begin_of_image|><|image|><|end_of_image|>`，宿主把 `<|image|>` 展开为合并
 patch 的 token 数。
-
-### 连续批处理（glm5next）
-
-glm5next 通过与 GLM-5.2 相同的原生逐序列 slot 服务并发请求，**外加一条 fused 批量
-decode**：一张图在每步为 2-16 个序列各解码一个 token，逐 token 的 KDA 递归作用在各 slot
-自己的持久状态上，池化 indexer 打分与注意力也按 token 进行，而投影、超连接、router、
-专家与 LM head 在整批上只跑一次。串行与批量的等价性由 `benchmarks/ParityHarness --batched`
-验证：3 个并发序列，每一步都走 fused 路径，与串行 decode 逐 token 一致。
 
 ## 基准矩阵
 

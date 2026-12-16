@@ -1844,6 +1844,24 @@ namespace TensorSharp.Models
         private bool TryRunGraphStep(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
             GraphRequest request, out GraphResult result)
         {
+            // Per-rank graphs: the draft layer is no rank's, so a step it follows asks the ranks for its final rows and the layer
+            // takes them in a step of its own (StandardDecoderModel.Draft.cs FollowDraftAfterRankedStep).
+            if (_rankGraphs && request.FollowDraft != DraftFollow.None)
+            {
+                int start = starts[0], rows = counts[0];   // (before the step: it may narrow its own arrays)
+                if (!TryRunGraphStepCore(hidden, slots, first, counts, starts,
+                        request with { FollowDraft = DraftFollow.None, DraftRows = null, CaptureFinal = true }, out result))
+                    return false;
+                FollowDraftAfterRankedStep(slots[0], request.DraftRows, start, rows, request.FollowDraft, result.Final);
+                if (!request.CaptureFinal) result.Final = null;
+                return true;
+            }
+            return TryRunGraphStepCore(hidden, slots, first, counts, starts, request, out result);
+        }
+
+        private bool TryRunGraphStepCore(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
+            GraphRequest request, out GraphResult result)
+        {
             result = null;
             PrepareHeadLayout();
             MarkDrafterWeights();

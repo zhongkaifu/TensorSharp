@@ -268,7 +268,7 @@ public sealed class Glm5NextRuntimeRealWeightVisionTests(ITestOutputHelper outpu
     {
         string path = Environment.GetEnvironmentVariable(Glm5NextRuntimeRealWeightServingTests.EnvModel);
         List<Answer> legacy;
-        using (ModelBase model = ModelBase.Create(path, BackendType.GgmlCuda, layerSplitDegree: Stages))
+        using (ModelBase model = GlmDsaArchitecture.CreateLegacyModel(path, BackendType.GgmlCuda, layerSplitDegree: Stages))
         {
             Assert.IsType<GlmDsaModel>(model);
             legacy = Answers(model, null);

@@ -725,10 +725,12 @@ namespace TensorSharp.Models
         /// The trunk's own steps hand the draft layer their rows (<see cref="EmitDraftFollow"/>): a speculating request's
         /// prompt, read on the plain path, and the step that captures the carry after it leave the layer's K/V for every
         /// row, so the drafts read the prompt. Before, the layer restarted after the prompt and the first window drafted
-        /// with no context at all (the direct engines' MTP block followed the forward on its device the same way). Whole
-        /// graphs on this process only: a per-rank (tensor-parallel) or multi-node step leaves the gap restart.
+        /// with no context at all (the direct engines' MTP block followed the forward on its device the same way). Graphs on
+        /// this process: a whole graph takes the layer along in its own program (<see cref="EmitDraftFollow"/>); a per-rank
+        /// (tensor-parallel) step, none of whose ranks the draft layer belongs to, hands it the step's final rows once the
+        /// ranks ran (<see cref="FollowDraftAfterRankedStep"/>). A multi-node step leaves the gap restart.
         /// </summary>
-        private bool DraftLayerSelfCatchUp => HasDraftLayer && !HasDFlash && !_rankGraphs && !IsMultiNodePipeline && GraphUnsupportedReason() == null;
+        private bool DraftLayerSelfCatchUp => HasDraftLayer && !HasDFlash && !IsMultiNodePipeline && GraphUnsupportedReason() == null;
 
         /// <summary>The trunk keeps its drafter in step with the rows it forwards: the MTP draft layer
         /// (<see cref="DraftLayerSelfCatchUp"/>) or a DFlash drafter's ring (<see cref="DFlashSelfCatchUp"/>).</summary>
@@ -843,7 +845,8 @@ namespace TensorSharp.Models
                 try { slot.DraftCarry = new Tensor(_allocator, DType.Float32, DraftFeatureWidth); }
                 finally { EnterStage(0); }
             }
-            if (_mesh.Stages == 1 && !media && !DraftOwnEmbedding) return null;
+            // (A per-rank step's draft layer runs after the ranks, on the rows' draft embedding: FollowDraftAfterRankedStep.)
+            if (_mesh.Stages == 1 && !media && !DraftOwnEmbedding && !_rankGraphs) return null;
             using Tensor embedded = DraftEmbedding(tokens);
             return embedded.GetElementsAsFloat(tokens.Length * Config.HiddenSize);
         }
@@ -885,6 +888,51 @@ namespace TensorSharp.Models
             step.Effect(step.Op(GraphOp.Cpy, step.View2(joined, width, 1, width * f, rows * width * f), carry));
             int x = EmitDraftInput(step, n, e, previous);
             EmitAttention(step, n, EmitBlockInput(step, n, x, BlockSite.Mixer, out _));
+        }
+
+        /// <summary>
+        /// A followed step of per-rank graphs (<see cref="DraftLayerSelfCatchUp"/>): the draft layer, which no rank holds a share of
+        /// (it runs as a step of no rank, as its drafts do), takes the step's rows once the ranks ran, as a whole graph's
+        /// <see cref="EmitDraftFollow"/> takes them in its program: row p joins token p's draft embedding
+        /// (<paramref name="embeddedRows"/>, <see cref="PrepareDraftFollow"/>) with the trunk's feature row p - 1 of
+        /// <paramref name="final"/> (the slot's carry for the first row, zeros at position 0), the layer writes its K/V (its
+        /// output feeds nothing), and the last feature row becomes the carry.
+        /// </summary>
+        private void FollowDraftAfterRankedStep(Slot slot, float[] embeddedRows, int start, int rows, DraftFollow follow, float[] final)
+        {
+            int width = DraftFeatureWidth, hiddenSize = Config.HiddenSize;
+            if (embeddedRows == null || embeddedRows.LongLength < (long)rows * hiddenSize || final == null || final.LongLength < (long)rows * width)
+                throw new InvalidOperationException($"{Config.Architecture}: a followed per-rank step returned no rows for the draft layer.");
+            var features = new float[(long)rows * width];
+            if (follow == DraftFollow.FromCarry)
+                Array.Copy(slot.DraftCarry.GetElementsAsFloat(width), features, width);
+            Array.Copy(final, 0, features, width, (long)(rows - 1) * width);
+            EnterStage(StageOfLayer(Config.NumLayers));
+            Tensor embedded = null, hidden = null;
+            CachedGraph graph = null;
+            bool owned = false;
+            _forwardSw.Start();
+            try
+            {
+                embedded = CreateFloatTensor(embeddedRows.AsSpan(0, rows * hiddenSize).ToArray(), rows, hiddenSize);
+                hidden = CreateFloatTensor(features, rows, width);
+                graph = RunTraced(rows, new[] { slot }, new[] { 0 }, new[] { rows }, new[] { start },
+                    replayable: rows <= SmallChunkRows, snapshots: false, attentionFloor: follow == DraftFollow.FromStart ? 0 : slot.DraftStart,
+                    step => EmitDraftLayer(step, embedded, hidden, wantLogits: false), out _, out owned,
+                    shape: DraftShapePrefix + "rows", advanceInputs: new[] { embedded, hidden });
+                if (graph == null)
+                    throw new NotSupportedException(SpeculationRefusal ?? $"{Config.Architecture}: the draft layer cannot run as a graph.");
+                _cacheDeviceDirty = true;
+                slot.DraftCarry.SetElementsAsFloat(final.AsSpan((rows - 1) * width, width).ToArray());
+            }
+            finally
+            {
+                if (owned) graph?.Dispose();
+                embedded?.Dispose();
+                hidden?.Dispose();
+                EnterStage(0);
+                _forwardSw.Stop();
+            }
         }
 
         private void DraftLayerCatchUp(int[] tokens, float[] hRows, int startPos)

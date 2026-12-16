@@ -92,6 +92,7 @@ public sealed class PrefixCacheFamilyCoverageTests
     [InlineData(typeof(Qwen4ExpRuntimeModel))]
     [InlineData(typeof(MuseGlimmerRuntimeModel))]
     [InlineData(typeof(NemotronRuntimeModel))]
+    [InlineData(typeof(Glm5NextRuntimeModel))]
     public void HolderFamilies_UseTheHolderAdapter(Type family)
         => Assert.True(typeof(IHolderPrefixCacheModel).IsAssignableFrom(family), $"{family.Name} is not an IHolderPrefixCacheModel");
 }

@@ -73,8 +73,7 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         // its suites lap the rings on purpose.
         ["deepseek41"] = typeof(DeepSeek41RuntimeConformanceTests),
         // GLM-5.3 Flash's KDA layers rewind only to their length or to zero; its checkpoint is its own (KDA, NoPE MLA with the
-        // pooled indexer, Sinkhorn hyper-connections, the clamped sigmoid MoE). Its descriptor builds the legacy model until
-        // stage S10; the suite gains its mechanisms with the migration's stages.
+        // pooled indexer, Sinkhorn hyper-connections, the clamped sigmoid MoE).
         ["glm5next"] = typeof(Glm5NextRuntimeConformanceTests),
     };
 

@@ -86,7 +86,7 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
     public void LegacyNGramOnRealWeights()
     {
         if (Backend != BackendType.GgmlCuda) return;
-        using ModelBase model = ModelBase.Create(Environment.GetEnvironmentVariable(EnvModel), BackendType.GgmlCuda, layerSplitDegree: Stages);
+        using ModelBase model = GlmDsaArchitecture.CreateLegacyModel(Environment.GetEnvironmentVariable(EnvModel), BackendType.GgmlCuda, layerSplitDegree: Stages);
         Assert.IsType<GlmDsaModel>(model);
         Measure(model, gate: false);
     }

@@ -305,10 +305,9 @@ drafter-independent trunks and accept `--spec-type ngram` on any checkpoint,
 within each trunk's own backend gate: Gemma 4 on the ggml backends (`ggml_cpu`
 included) and on `cuda`, Qwen 3.8 Flash Next on every backend it loads on, GPT-OSS
 on every backend, and
-GLM-5.3-Flash where its recurrent-state rollback is available (for
-GLM-5.3-Flash it is the only drafter: its NextN block is not built, and its KDA
-recurrent state is snapshotted and restored the way Qwen's GDN state is - see
-[rejection on a recurrent trunk](#rejection-on-a-recurrent-trunk)). (Gemma 4 used to be gated on its
+GLM-5.3-Flash on every backend (beside its own NextN head on the shared decoder
+runtime; on the lanes held on its previous engine n-gram is its only drafter -
+see [rejection on a recurrent trunk](#rejection-on-a-recurrent-trunk)). (Gemma 4 used to be gated on its
 assistant GGUF too; the gate was an artifact — its multi-row verify is the same
 fused whole-model kernel its prefill runs, and the hidden-state capture is only
 filled when a speculator asks for it. TensorAgent ships the assistant GGUF as an
@@ -916,19 +915,29 @@ its verify costing 107 ms per step against 74 after. Window 7 keeps 4.9-5.0 toke
 verify step against 3.4 at window 3. Only this GPU was measured; `--spec-draft 3` restores
 the old window.
 
-**GLM-5.3-Flash takes the simple route.** Its 34 KDA layers are the same kind of
-recurrence (a gated delta rule with a short conv), but the whole model runs
-inside the native glm-dsa executor as one graph per pass, with the state
-committed in-graph per slot. Rather than teach that graph per-row snapshots, the
-executor keeps one device-resident arena per model and copies every layer's
-conv tail and delta-net state into it before a verify
+**GLM-5.3-Flash commits from saved inputs.** Its 34 KDA layers are the same
+kind of recurrence (a gated delta rule with a short conv, with a per-channel
+decay). Since 2026-12-15 it runs on the shared decoder runtime, where a verify
+window keeps each row's KDA inputs (q, k, v, the per-channel log decay, beta and
+the conv inputs) and, on a partial rejection, steps the kept rows again on the
+live state with the same op - no per-row snapshots and no re-forward. A
+speculating slot holds 39 MiB of verify state on the real model, against
+~570 MiB for per-row snapshots at a four-row window. Speculative greedy equals
+plain greedy on every Mac lane (synthetic fixtures); on `ggml_cuda` the 4x A40
+runs measured n-gram at 78.1 tok/s against the previous engine's 42.0 on prompts
+that quote their input, and the NextN head at 52.5 tok/s on free text. The trunk
+prefers a window of 3 for the same reason Qwen 3.8 does.
+
+On `ggml_vulkan`, which stays on its previous engine for now, the native glm-dsa
+executor drafts with n-gram only, runs the whole model as one graph per pass and
+keeps one device-resident arena per model: it copies every
+layer's conv tail and delta-net state into it before a verify
 (`TSGgml_GlmKdaStateCapture`, ~150 MB device-to-device) and back on a partial
 rejection (`TSGgml_GlmKdaStateRestore`), after which the runtime re-forwards the
-accepted prefix - the pre-optimisation Qwen contract, without the PCIe round
-trips that made it a loss there. The managed `cpu` path copies host arrays. The
-trunk prefers a window of 3 for the same reason Qwen 3.8 does. Nothing has been
-measured on the real checkpoint yet; the synthetic-fixture proofs are in
-`Glm5NextSpeculativeRollbackTests`.
+accepted prefix. Its synthetic-fixture proofs are in
+`Glm5NextSpeculativeRollbackTests`. The previous direct-CUDA engine, which still
+serves `--backend cuda`, also drafts with n-gram only, and multi-node runs (also
+held on the previous engine) do not speculate.
 
 ## Sliding-window caches and rollback
 

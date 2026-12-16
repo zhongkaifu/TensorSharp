@@ -257,7 +257,8 @@ namespace TensorSharp.Server.Host.Hosting
                     "CPU quota) - 1 thread on 2 or fewer usable CPUs, all but one on 3 to 8, and half of them, " +
                     "capped at 64, above 8, because a one-token expert matmul is memory-bound and extra " +
                     "workers only add barrier participants while the server's own threads need room. The native " +
-                    "GLM-5.x executors are the exception: with offload on (and on a GPU-less run) they use " +
+                    "GLM-5.x executors are the exception (glm-dsa, and GLM-5.3 Flash on ggml_vulkan): with offload on " +
+                    "(and on a GPU-less run) they use " +
                     "every usable CPU by default, since their offloaded layers read far more expert weight " +
                     "per token. Do not set this above the quota: " +
                     "ggml's pool spins at its barriers, so oversubscription collapses throughput rather than " +
@@ -340,8 +341,9 @@ namespace TensorSharp.Server.Host.Hosting
                     "Enable/disable speculative decoding: a drafter proposes the next few tokens and the trunk " +
                     "verifies batches of predictions. Every emitted token is sampled from a verified trunk row. " +
                     "Needed for a drafter EMBEDDED in the checkpoint (the NextN block of Qwen 3.6, Qwen 3.8 27B, " +
-                    "GLM-5.2 and GLM-5.3 non-Flash), which pages extra weights into VRAM, and for --spec-type ngram, " +
-                    "which needs no draft-head weights. GLM-5.3 Flash supports ngram; its NextN head is not implemented. A " +
+                    "GLM-5.2 and GLM-5.3, Flash included), which pages extra weights into VRAM, and for --spec-type ngram, " +
+                    "which needs no draft-head weights. GLM-5.3 Flash loads its NextN block only when it drafts with it; " +
+                    "on ggml_vulkan and --backend cuda, which still run its previous engine, it drafts with ngram only. A " +
                     "drafter named on --draft-model engages by itself. Engages for solo (non-concurrent) " +
                     "sequences. Default: off.",
                     "--spec"),

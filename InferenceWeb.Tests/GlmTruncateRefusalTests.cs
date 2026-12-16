@@ -50,7 +50,7 @@ public sealed class GlmTruncateRefusalTests : IDisposable
         ModelBase.Create(GlmDsaSyntheticModelBuilder.Write(Path.Combine(_dir, "dsa.gguf")), BackendType.GgmlCpu);
 
     private ModelBase LoadGlm5Next() =>
-        ModelBase.Create(GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture(
+        GlmDsaArchitecture.CreateLegacyModel(GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture(
             Path.Combine(_dir, "next.gguf"), numHeads: 4, quantizeAttentionOutput: false, numLayers: 2), BackendType.GgmlCpu);
 
     [GgmlFact(BackendType.GgmlCpu)]

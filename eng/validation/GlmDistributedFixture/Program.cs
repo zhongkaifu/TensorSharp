@@ -7,12 +7,34 @@ using InferenceWeb.Tests;
 if (args.Length is < 1 or > 5)
 {
     Console.Error.WriteLine("Usage: GlmDistributedFixture FRESH_DIRECTORY [all|attention|experts|q8-control|iq3-iq4|mixed|mixed-checkpoint][-dense|-kda|-kda-dense] [LAYERS] [PREFILL_TOKENS] [EXPERT_FFN]");
+    Console.Error.WriteLine("       GlmDistributedFixture FRESH_DIRECTORY serving");
     return 2;
 }
 string directory = Path.GetFullPath(args[0]);
 if (Directory.Exists(directory)) throw new ArgumentException("Fixture directory must be fresh.");
 Directory.CreateDirectory(directory);
 string profile = args.Length > 1 ? args[1] : null;
+if (profile == "serving")
+{
+    // The frozen goldens' production-width glm5next fixture (InferenceWeb.Tests' Glm5NextGoldens: 2,048-token context, indexer
+    // top-k 64, so a prompt past 67 cells selects) with the image placeholder tokens and the NextN block, and the synthetic GLM-OCR
+    // mmproj: what the real hosts load for a synthetic end-to-end run of every serving surface (text, images, n-gram and NextN
+    // speculation, multi-turn reuse, concurrent requests).
+    string text = GlmDsaSyntheticModelBuilder.WriteGlm5NextCudaFixture(Path.Combine(directory, "glm53-serving.gguf"), contextLength: 2048,
+        indexerTopK: 64, nextn: true, imageTokens: true);
+    string mmproj = QwenVLSyntheticMmprojBuilder.WriteGlmOcr(Path.Combine(directory, "mmproj-glm53-serving.gguf"),
+        new QwenVLSyntheticMmprojBuilder.GlmOcrSpec { BF16 = true });
+    File.WriteAllText(Path.Combine(directory, "fixture.json"), JsonSerializer.Serialize(new
+    {
+        synthetic = true, architecture = "glm5next", profile, nextn = true, image_tokens = true,
+        sha256 = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(text))),
+        mmproj_sha256 = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(mmproj))),
+        coverage = "Serving surfaces on seeded weights; not evidence of language quality or throughput.",
+    }, new JsonSerializerOptions { WriteIndented = true }));
+    Console.WriteLine(text);
+    Console.WriteLine(mmproj);
+    return 0;
+}
 bool denseOnly = profile?.EndsWith("-dense", StringComparison.Ordinal) == true;
 bool kdaOnly = profile?.EndsWith("-kda-dense", StringComparison.Ordinal) == true ||
     profile?.EndsWith("-kda", StringComparison.Ordinal) == true;
