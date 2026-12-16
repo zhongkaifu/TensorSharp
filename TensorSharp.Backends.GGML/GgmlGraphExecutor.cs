@@ -537,8 +537,9 @@ namespace TensorSharp.GGML
         /// <summary>ggml_cuda hands a whole-layer stage's kept rows to another device's stage without the host (TSGgml_GraphHandOff):
         /// through one reused page-locked buffer a pair (never peer to peer: the peer self-test that chose it corrupted the
         /// process's first stage on virtualized pairs), ordered on the two devices' streams; the next stage's graph copies them
-        /// into its input.</summary>
-        public bool HandsOffTo(IAllocator target) => Backend == GgmlBackendType.Cuda && target is GgmlAllocator;
+        /// into its input. ggml_vulkan (which copies between devices only through the host) reads them once into reused native
+        /// host memory that the next stage's graph uploads: no managed array, clone or fresh host tensor a boundary.</summary>
+        public bool HandsOffTo(IAllocator target) => Backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan && target is GgmlAllocator;
 
         public Tensor HandOff(Tensor rows, IAllocator target, out GraphHandOffPath path)
         {

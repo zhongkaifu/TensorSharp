@@ -102,6 +102,18 @@ public sealed class StageHandOffTests : IDisposable
     public void HandingStageRowsOverOnThreeGgmlCudaGpusIsTheHostsHandOffBitForBit(string family, bool pipelined)
         => Compare(family, 3, pipelined, BackendType.GgmlCuda);
 
+    /// <summary>On two and three ggml_vulkan GPUs: each stage's kept rows are read once into reused native host memory
+    /// (TSGgml_GraphHandOff) that the next stage's graph uploads as its input, not through managed arrays.</summary>
+    [GgmlTheory(BackendType.GgmlVulkan, Devices = 2)]
+    [MemberData(nameof(CudaCases))]
+    public void HandingStageRowsOverOnTwoGgmlVulkanGpusIsTheHostsHandOffBitForBit(string family, bool pipelined)
+        => Compare(family, 2, pipelined, BackendType.GgmlVulkan);
+
+    [GgmlTheory(BackendType.GgmlVulkan, Devices = 3)]
+    [MemberData(nameof(CudaCases))]
+    public void HandingStageRowsOverOnThreeGgmlVulkanGpusIsTheHostsHandOffBitForBit(string family, bool pipelined)
+        => Compare(family, 3, pipelined, BackendType.GgmlVulkan);
+
     /// <summary>The same through the page-locked buffer on a pair that copies peer to peer (forced; elsewhere it is the path).</summary>
     [MultiCudaTheory(2)]
     [InlineData("mistral3", true)]
@@ -147,7 +159,7 @@ public sealed class StageHandOffTests : IDisposable
             // copy; ggml-cuda deals its devices out over the GPUs in turn, so on two or more no neighbouring stages share one.
             bool oneGpu = backend == BackendType.GgmlCuda && TestGates.CudaDeviceCount == 1;
             Assert.Equal(oneGpu ? h.HostHandOffBytes : 0, d.SameDeviceHandOffBytes);
-            if (staged) Assert.Equal(h.HostHandOffBytes, d.StagedHandOffBytes);
+            if (staged || backend == BackendType.GgmlVulkan) Assert.Equal(h.HostHandOffBytes, d.StagedHandOffBytes);
             // Decode steps record per stage and replay as they did: the replays' rows went over on the devices too (the
             // mistral3 fixture's 16-value heads take no recorded attention, so its steps run as their plans). (ggml_cuda's
             // decode steps replay their captured graphs natively: no recordings.)

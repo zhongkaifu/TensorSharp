@@ -5587,6 +5587,46 @@ namespace TensorSharp.Models
             return executor;
         }
 
+        /// <summary>
+        /// Each device's tensor executor loads the kernel modules its first steps would load (<see cref="IGraphExecutor.PreloadKernels"/>)
+        /// on a thread of its own, started before the weights go resident and joined after them (<see cref="JoinKernelPreload"/>).
+        /// One node's devices only; not GGML's executor (one for every rank, nothing of its own loaded lazily). Null where there is
+        /// nothing to start.
+        /// </summary>
+        private System.Threading.Tasks.Task StartKernelPreload()
+        {
+            if (IsGgmlBackend || _mesh == null || LayerSplitGroup != null || _tpGroup?.NodeCount > 1)
+                return null;
+            var executors = new List<IGraphExecutor>();
+            for (int s = 0; s < _mesh.Stages; s++)
+                for (int r = 0; r < _mesh.TensorParallel; r++)
+                    if (ExecutorFor(_mesh.Allocator(s, r)) is { } executor && !executors.Contains(executor))
+                        executors.Add(executor);
+            if (executors.Count == 0)
+                return null;
+            bool experts = _anyMoe;
+            var loads = new System.Threading.Tasks.Task[executors.Count];
+            for (int i = 0; i < executors.Count; i++)
+            {
+                IGraphExecutor executor = executors[i];
+                loads[i] = System.Threading.Tasks.Task.Factory.StartNew(() => executor.PreloadKernels(experts), System.Threading.CancellationToken.None,
+                    System.Threading.Tasks.TaskCreationOptions.LongRunning, System.Threading.Tasks.TaskScheduler.Default);
+            }
+            return System.Threading.Tasks.Task.WhenAll(loads);
+        }
+
+        /// <summary>Each stage's first device's executor (tests).</summary>
+        internal IGraphExecutor[] StageExecutorsForTests()
+        {
+            var executors = new IGraphExecutor[_mesh?.Stages ?? 1];
+            for (int s = 0; s < executors.Length; s++) executors[s] = _mesh == null ? GraphExecutor : ExecutorFor(_mesh.Allocator(s, 0));
+            return executors;
+        }
+
+        /// <summary>Wait for <see cref="StartKernelPreload"/>'s loads: a failure is the load's, unless <paramref name="quiet"/> (the
+        /// load already failed and is unwinding).</summary>
+        private static void JoinKernelPreload(System.Threading.Tasks.Task kernels, bool quiet = false) => JoinWeightPrefault(kernels, quiet);
+
         /// <summary>Bytes of one row of <paramref name="ne0"/> elements of a ggml type.</summary>
         private protected static long RowBytes(int type, long ne0) => type switch
         {

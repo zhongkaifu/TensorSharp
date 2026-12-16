@@ -49,6 +49,11 @@ namespace TensorSharp.Models
             /// <summary>Reinitialize model metadata after the device copies and their host buffers have been cleared.</summary>
             protected internal virtual void ResetHostMetadata() { }
 
+            /// <summary>Zero reset target <paramref name="index"/>'s host bytes (one it clears, <see cref="CachedResetTarget"/>) by giving
+            /// their pages back to the system rather than writing zeros: true where it did (its device copies were zeroed where they
+            /// live, so the host bytes are never read before they are written again). Default: false (the caller writes zeros).</summary>
+            protected internal virtual bool TryGiveBackHostBytes(int index) => false;
+
             /// <summary>Host tensors holding the state, which a whole-forward graph may update on
             /// the device; synced back before any host code reads them.</summary>
             protected internal virtual System.Collections.Generic.IEnumerable<Tensor> HostTensors => Array.Empty<Tensor>();
@@ -287,20 +292,22 @@ namespace TensorSharp.Models
             }
             if (!zero(keys, lengths)) return false;
 
-            var clear = new List<int>(count);
+            var clear = new List<(int At, RecurrentState State, int Target)>(count);
             index = 0;
             foreach (RecurrentState[] layer in states)
             {
                 if (layer == null) continue;
                 RecurrentState state = layer[0];
                 for (int i = 0; i < state.CachedResetTargetCount; i++, index++)
-                    if (state.CachedResetTarget(i).ClearHost) clear.Add(index);
+                    if (state.CachedResetTarget(i).ClearHost) clear.Add((index, state, i));
             }
-            // The host values in parallel (GLM-5.3 Flash's 34 KDA layers hold ~150 MB).
+            // The host values in parallel (GLM-5.3 Flash's 34 KDA layers hold ~150 MB): given back to the system where the state
+            // resets lazily (its pages then hold no memory of the process; decision D54), else written as zeros.
             System.Threading.Tasks.Parallel.For(0, clear.Count, c =>
             {
-                int at = clear[c];
-                new Span<float>((void*)keys[at], (int)(lengths[at] / sizeof(float))).Clear();
+                (int at, RecurrentState state, int target) = clear[c];
+                if (!state.TryGiveBackHostBytes(target))
+                    new Span<float>((void*)keys[at], (int)(lengths[at] / sizeof(float))).Clear();
             });
             foreach (RecurrentState[] layer in states)
                 if (layer != null) layer[0].ResetHostMetadata();

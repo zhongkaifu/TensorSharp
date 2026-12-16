@@ -511,6 +511,10 @@ namespace TensorSharp.Models
 
             protected internal override int CachedResetTargetCount => _host ? 3 : 0;
 
+            /// <summary>With <c>lazyHostReset</c>: the conv window's and the backing's host pages given back (<see cref="GiveBackHostPages"/>).</summary>
+            protected internal override bool TryGiveBackHostBytes(int index)
+                => index switch { 0 => GiveBackHostPages(Conv), 1 => GiveBackHostPages(Backing), _ => false };
+
             protected internal override (Tensor Tensor, bool ClearHost) CachedResetTarget(int index)
                 => index switch
                 {

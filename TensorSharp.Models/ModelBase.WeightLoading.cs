@@ -44,6 +44,33 @@ namespace TensorSharp.Models
         protected virtual bool ShouldLoadWeight(GgufTensorInfo info) => true;
         protected virtual IAllocator AllocatorForWeight(string name) => _allocator;
 
+        /// <summary>
+        /// <see cref="LoadWeights"/>' page-cache warm-up started on a background thread, so the caller can make its devices
+        /// while the eagerly loaded tensors are read (LoadWeights' own warm-up then finds the file warmed and returns). The
+        /// caller waits for it (<see cref="JoinWeightPrefault"/>) before LoadWeights. Null where it does not apply: a node of a
+        /// multi-node pipeline, whose weight ownership the mesh decides.
+        /// </summary>
+        protected System.Threading.Tasks.Task StartWeightPrefault()
+        {
+            if (_gguf == null || LayerSplitGroup != null) return null;
+            return System.Threading.Tasks.Task.Run(() => _gguf.PrefaultFileCache(info => ShouldLoadWeight(info) && ShouldPrefaultWeight(info),
+                ShouldPrefaultWeightWhenConstrained, logProgress: true));
+        }
+
+        /// <summary>Wait for <see cref="StartWeightPrefault"/>'s warm-up: its failure is the load's (as LoadWeights' own warm-up's
+        /// would be), unless <paramref name="quiet"/> (the load already failed: the file must not close under the reads).</summary>
+        protected static void JoinWeightPrefault(System.Threading.Tasks.Task prefault, bool quiet = false)
+        {
+            if (prefault == null) return;
+            if (!quiet)
+            {
+                prefault.GetAwaiter().GetResult();
+                return;
+            }
+            try { prefault.Wait(); }
+            catch (Exception) { }
+        }
+
         protected void LoadWeights()
         {
             // Parallel page-cache warm-up first: everything below (serial
