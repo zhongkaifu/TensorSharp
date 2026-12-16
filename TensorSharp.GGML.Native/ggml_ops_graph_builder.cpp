@@ -115,6 +115,62 @@ namespace
         return it == g_device_rows.end() ? nullptr : it->second;
     }
 
+    // ggml_vulkan's handed rows: a stage's kept output read once from its device into host memory that is reused from one
+    // hand-off to the next, which the next stage's graph uploads as its input. ggml-vulkan copies between two devices only
+    // through the host, and before this the rows went through the plan's managed output, a clone and a fresh host tensor
+    // (GLM-5.3 Flash over four A40s: 17-26 ms a boundary for a ~512-row prompt's 34 MB, against 0.1 ms on ggml_cuda).
+    struct HostRows
+    {
+        std::unique_ptr<std::uint8_t[]> data;
+        std::size_t capacity = 0;
+        std::size_t bytes = 0;
+    };
+
+    std::mutex g_host_rows_mu;
+    std::vector<HostRows*> g_host_rows_free;   // released, kept for the next hand-offs (no page faults on reuse)
+    std::size_t g_host_rows_free_bytes = 0;
+    constexpr std::size_t kHostRowsKeepBytes = std::size_t(256) << 20;
+
+    HostRows* host_rows_take(std::size_t bytes)
+    {
+        {
+            std::lock_guard<std::mutex> lk(g_host_rows_mu);
+            auto best = g_host_rows_free.end();
+            for (auto it = g_host_rows_free.begin(); it != g_host_rows_free.end(); ++it)
+                if ((*it)->capacity >= bytes && (best == g_host_rows_free.end() || (*it)->capacity < (*best)->capacity)) best = it;
+            if (best != g_host_rows_free.end())
+            {
+                HostRows* r = *best;
+                g_host_rows_free.erase(best);
+                g_host_rows_free_bytes -= r->capacity;
+                r->bytes = bytes;
+                return r;
+            }
+        }
+        auto* r = new HostRows();
+        r->capacity = (bytes + (std::size_t(1) << 20) - 1) & ~((std::size_t(1) << 20) - 1);
+        r->data.reset(new std::uint8_t[r->capacity]);
+        r->bytes = bytes;
+        return r;
+    }
+
+    void host_rows_release(HostRows* r)
+    {
+        if (r == nullptr) return;
+        std::lock_guard<std::mutex> lk(g_host_rows_mu);
+        // Kept up to a bound: the largest go first when it is passed (a long prompt's rows are not held for short ones).
+        g_host_rows_free.push_back(r);
+        g_host_rows_free_bytes += r->capacity;
+        while (g_host_rows_free_bytes > kHostRowsKeepBytes && !g_host_rows_free.empty())
+        {
+            auto largest = std::max_element(g_host_rows_free.begin(), g_host_rows_free.end(),
+                [](const HostRows* x, const HostRows* y) { return x->capacity < y->capacity; });
+            g_host_rows_free_bytes -= (*largest)->capacity;
+            delete *largest;
+            g_host_rows_free.erase(largest);
+        }
+    }
+
 }
 
 namespace
@@ -5821,15 +5877,35 @@ TSG_EXPORT int TSGgml_GraphKeepOutputs(void* handle, const int* outputs, int n)
 }
 
 // A copy of kept output `output` of the graph's last run on device `target_rank`, ordered behind that run on the devices'
-// streams (the host waits for nothing): the handle a later run's input binds (TSGgml_DeviceRowsRegister). Null where the
-// backend has no device hand-off (ggml_cuda only) or the output is not kept. *path: how it moved (1 one device, 3 through the
-// link's page-locked buffer: GraphHandOffPath; never 2, peer to peer: the links do not enable peer access).
+// streams (the host waits for nothing): the handle a later run's input binds (TSGgml_DeviceRowsRegister). ggml_vulkan: the
+// rows read into reused host memory once, which the later run uploads (path 3). Null on other backends or where the output is
+// not kept. *path: how it moved (1 one device, 3 through the link's page-locked buffer or ggml_vulkan's host memory:
+// GraphHandOffPath; never 2, peer to peer: the links do not enable peer access).
 TSG_EXPORT void* TSGgml_GraphHandOff(void* handle, int output, int target_rank, int* path)
 {
     if (path != nullptr) *path = 0;
     auto* g = static_cast<TsgGraph*>(handle);
     try
     {
+        // ggml_vulkan: the rows read into reused host memory once (the run left them in its device's memory, kept), which the
+        // next stage's run uploads as its input; ordered by the host (ggml-vulkan's runs and copies wait for their device).
+        if (g != nullptr && g_backend_type == BACKEND_TYPE_VULKAN)
+        {
+            if (output < 0 || output >= static_cast<int>(g->outputs.size()) || !g->outputs[static_cast<std::size_t>(output)].kept
+                || g->runs == 0)
+                return nullptr;
+            (void) target_rank;
+            const ggml_tensor* rows = g->outputs[static_cast<std::size_t>(output)].tensor;
+            {
+                ScopedRank scope(g->rank);
+                if (!ensure_backend()) return nullptr;
+                sync_backend(graph_backend(g));
+            }
+            HostRows* r = host_rows_take(ggml_nbytes(rows));
+            ggml_backend_tensor_get(rows, r->data.get(), 0, r->bytes);
+            if (path != nullptr) *path = 3;
+            return r;
+        }
 #if defined(TSG_GGML_USE_CUDA)
         if (g == nullptr || g_backend_type != BACKEND_TYPE_CUDA || output < 0 || output >= static_cast<int>(g->outputs.size())
             || !g->outputs[static_cast<std::size_t>(output)].kept || g->runs == 0)
@@ -5888,6 +5964,13 @@ TSG_EXPORT void TSGgml_DeviceRowsUnregister(const void* token)
 // The rows on the host (a read of a handed tensor): waits for their copy.
 TSG_EXPORT int TSGgml_DeviceRowsDownload(void* rows, void* host, std::int64_t bytes)
 {
+    if (g_backend_type == BACKEND_TYPE_VULKAN)
+    {
+        const auto* r = static_cast<const HostRows*>(rows);
+        if (r == nullptr || host == nullptr || bytes <= 0) return 0;
+        std::memcpy(host, r->data.get(), std::min(static_cast<std::size_t>(bytes), r->bytes));
+        return 1;
+    }
 #if defined(TSG_GGML_USE_CUDA)
     if (rows == nullptr || host == nullptr || bytes <= 0) return 0;
     try { tsg_cuda_rows_download(rows, host, static_cast<std::size_t>(bytes)); return 1; }
@@ -5900,6 +5983,11 @@ TSG_EXPORT int TSGgml_DeviceRowsDownload(void* rows, void* host, std::int64_t by
 
 TSG_EXPORT void TSGgml_DeviceRowsFree(void* rows)
 {
+    if (g_backend_type == BACKEND_TYPE_VULKAN)
+    {
+        host_rows_release(static_cast<HostRows*>(rows));
+        return;
+    }
 #if defined(TSG_GGML_USE_CUDA)
     if (rows != nullptr) tsg_cuda_rows_free(rows);
 #else
@@ -6233,6 +6321,7 @@ namespace
             ggml_tensor* t = node_at(g, inputs[i]);
             const std::size_t n = std::min(static_cast<std::size_t>(input_bytes[i]), ggml_nbytes(t));
             if (input_data[i] == nullptr || n == 0 || t->buffer == nullptr) continue;
+            const void* source = input_data[i];
 #if defined(TSG_GGML_USE_CUDA)
             if (g_backend_type == BACKEND_TYPE_CUDA)
                 if (void* rows = device_rows_for(input_data[i]))
@@ -6241,8 +6330,16 @@ namespace
                     continue;
                 }
 #endif
-            if (std::uint8_t* at = stage(t)) std::memcpy(at, input_data[i], n);
-            else ggml_backend_tensor_set(t, input_data[i], 0, n);
+            // ggml_vulkan's handed rows are host memory of their own (the managed bytes naming them hold nothing).
+            std::size_t count = n;
+            if (g_backend_type == BACKEND_TYPE_VULKAN)
+                if (const auto* rows = static_cast<const HostRows*>(device_rows_for(input_data[i])))
+                {
+                    source = rows->data.get();
+                    count = std::min(n, rows->bytes);
+                }
+            if (std::uint8_t* at = stage(t)) std::memcpy(at, source, count);
+            else ggml_backend_tensor_set(t, source, 0, count);
         }
         // The segment tables served regions read on the host: this run's values (a weight's were read at build).
         for (const auto& h : g->host_segments)
