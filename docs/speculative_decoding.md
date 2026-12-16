@@ -935,9 +935,9 @@ layer's conv tail and delta-net state into it before a verify
 (`TSGgml_GlmKdaStateCapture`, ~150 MB device-to-device) and back on a partial
 rejection (`TSGgml_GlmKdaStateRestore`), after which the runtime re-forwards the
 accepted prefix. Its synthetic-fixture proofs are in
-`Glm5NextSpeculativeRollbackTests`. The previous direct-CUDA engine, which still
-serves `--backend cuda`, also drafts with n-gram only, and multi-node runs (also
-held on the previous engine) do not speculate.
+`Glm5NextSpeculativeRollbackTests`. `--backend cuda` left the previous engine in
+stage S6c and drafts with n-gram and the NextN head like the other switched lanes;
+multi-node runs (still held on the previous engine) do not speculate.
 
 ## Sliding-window caches and rollback
 

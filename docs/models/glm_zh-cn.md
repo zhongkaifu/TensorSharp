@@ -9,7 +9,7 @@ GLM-5.2 是一个 744B 参数的 MoE 模型（256 个路由专家，top-8，外�
 再加一个 "lightning indexer"，由它决定每个 query 可以看见哪些已缓存的 token。
 官方宣称上下文：1M token。GGUF 架构 id 是 `glm-dsa`（加载器也接受 `glm_dsa`）。**GLM-5.3** 是同一套层结构的
 新版本，整页内容对它同样适用——见[下文专节](#glm-53glm-dsa)。**GLM-5.3-Flash**
-（`glm5next`）自 2026-12-15 起运行在共享解码运行时上，只有三条通道仍保留在其旧引擎（即本页描述的 `glm-dsa` 引擎）上——见[下文专节](#glm-53-flashglm5next)。
+（`glm5next`）自 2026-12-15 起运行在共享解码运行时上，只有两条通道仍保留在其旧引擎（即本页描述的 `glm-dsa` 原生执行器）上——见[下文专节](#glm-53-flashglm5next)。
 也支持较新 GGUF 使用的 `glm5-next` 架构名；元数据按文件的实际前缀读取，
 聊天协议统一使用 GLM-5.3-Flash。
 
@@ -46,9 +46,9 @@ GLM-5.2 与 GLM-5.3（`glm-dsa`）由两套实现运行，都复现 llama.cpp �
   实现；在 GGML 后端上用 `TS_GLM_NATIVE=0` 可以切到它做 A/B 对比。
 
 2026-12-15 之前，GLM-5.3-Flash（`glm5next`）也运行在这两套实现上，`--backend cuda` 上另有一个
-直连 CUDA 引擎。现在它在所有后端（包括 `--backend cpu`）上运行于共享解码运行时，只有保留在旧引擎上的
+直连 CUDA 引擎（在该后端上一直沿用到 S6c 阶段）。现在它在所有后端（包括 `--backend cpu`）上运行于共享解码运行时，只有保留在旧引擎上的
 通道除外（见 [GLM-5.3-Flash](#glm-53-flashglm5next)）。本节其余部分直到[环境变量](#环境变量)描述的是
-`glm-dsa` 引擎；保留通道上的 GLM-5.3-Flash 运行同一个原生执行器，或在 `--backend cuda` 上运行其直连 CUDA 引擎。
+`glm-dsa` 引擎；保留通道上的 GLM-5.3-Flash 运行同一个原生执行器。
 
 ### `--backend cpu` 上的 GLM-5.3-Flash
 
@@ -473,7 +473,7 @@ GLM-5.3-Flash UD-Q2_K_XL 在其旧引擎（与 glm-dsa 共用这个加载器）�
 
 ### 环境变量
 
-这些变量由原生整模型执行器、托管逐算子路径与直连 CUDA 引擎读取：它们适用于 GLM-5.2 与 GLM-5.3
+这些变量由原生整模型执行器与托管逐算子路径读取：它们适用于 GLM-5.2 与 GLM-5.3
 （`glm-dsa`），对 GLM-5.3-Flash 只在保留于旧引擎的通道上生效（见[保留在旧引擎上的通道](#保留在旧引擎上的通道)）。
 在已切换的通道上，GLM-5.3-Flash 改用共享运行时的设置：`TS_SCHED_*` 预算、运行时的提示步宽、
 `--cpu-moe-threads` / `TS_CPU_MOE_THREADS`、`TS_LOAD_*`、`MAX_CONTEXT`、`KV_CACHE_DTYPE` 以及运行时的设备内存预算。
@@ -615,7 +615,7 @@ GLM-5.3-Flash 是混合架构的后继者：320B 参数、288 个路由专家（
 自 2026-12-15（[迁移设计](../design/glm53flash-unified.md)的 S10 阶段）起，`glm5next` 描述符构建
 `Glm5NextRuntimeModel`——运行在共享解码运行时（[统一执行](../design/unified-execution.md)：图 IR 与张量执行器）
 上的模型系列，在每个后端上使用共享运行时的服务契约：`cpu`、`ggml_cpu`、`ggml_metal`、`ggml_cuda`、
-`ggml_vulkan`、`cuda`，以及该模型新增的 `mlx`。有三条通道在其剩余检查通过前保留在旧引擎上，见
+`ggml_vulkan`、`cuda`，以及该模型新增的 `mlx`。有两条通道在其剩余检查通过前保留在旧引擎上，见
 [保留在旧引擎上的通道](#保留在旧引擎上的通道)。GLM-5.2 与 GLM-5.3（`glm-dsa`）不变：仍使用
 `GlmDsaModel` 与上文描述的原生整模型执行器。
 
@@ -695,21 +695,24 @@ M5 上 MLX 的 F32 乘积会舍入为 TF32，因此其合成门槛带有一项�
 
 ### 保留在旧引擎上的通道
 
-代码中的保留列表（`GlmDsaArchitecture.LegacyHolds`）让三条通道在共享运行时通过其剩余检查之前继续
+代码中的保留列表（`GlmDsaArchitecture.LegacyHolds`）让两条通道在共享运行时通过其剩余检查之前继续
 使用旧引擎（`GlmDsaModel`）。没有任何选项、开关或环境变量可以选择引擎。保留通道上的加载会打印一次，例如：
 
 ```
-Note: GLM-5.3-Flash on --backend cuda runs on its previous engine until the shared runtime passes this lane's remaining checks (cold load 1.069x).
+Note: GLM-5.3-Flash on --backend ggml_vulkan runs on its previous engine until the shared runtime passes this lane's remaining checks (greedy streams (D48, D69: router top-8 near-ties; the waiver is the user's)).
 ```
 
 | 通道 | 旧引擎 | 未通过的检查 |
 |---|---|---|
-| `--backend ggml_vulkan` | 原生整模型执行器 | 贪心流：与旧引擎自身记录相比最宽的首次分岔为 0.5724 nat，记录为 0.4478，起因是第 19-23 层 router top-8 的近似平局（D48、D69；是否豁免由用户决定）；约 512 token 提示的首 token 时延 1.05 倍 |
-| `--backend cuda` | 直连 CUDA 引擎 `GlmCudaEngine` | 冷加载 1.069 倍 |
+| `--backend ggml_vulkan` | 原生整模型执行器 | 贪心流：与旧引擎自身记录相比最宽的首次分岔为 0.5724 nat，记录为 0.4478，起因是第 19-23 层 router top-8 的近似平局（D48、D69；是否豁免由用户决定）。首 token 时延检查现已通过（约 512 token 时 0.955 倍） |
 | 多节点 `ggml_cuda`（`--tp-node-id` / `--tp-peers`、多节点 `--layer-split`） | 原生执行器的分布式阶段与 rank | 运行时上的多节点张量并行与层切分尚未运行（D56） |
 
-只有运行时才支持的配置在保留通道上也交给运行时，因为没有旧引擎可保留：`--backend cuda` 上的 `--tp N`
-与 `--n-cpu-moe` / `--cpu-moe`，以及 `ggml_vulkan` 与 `cuda` 上的混合模式 `--tp T --layer-split P`。保留通道上
+`--backend cuda` 此前也保留在旧的直连 CUDA 引擎上，直到其最后一项检查——冷加载——在 S6c 阶段通过（D72：为旧引擎的
+1.038 倍，16.63 s 对 16.02 s，在 1.05 倍范围内，首个请求也更快）。现在它在所有放置方式（单设备、`--layer-split`、`--tp`、
+主机专家、混合模式）上运行共享运行时系列，支持 NextN 与 n-gram 投机，不再打印说明。
+
+只有运行时才支持的配置在保留通道上也交给运行时，因为没有旧引擎可保留：`ggml_vulkan` 上的混合模式
+`--tp T --layer-split P`。保留通道上
 的其他一切都按旧引擎的行为运行：只有 n-gram 投机、只复用完全一致的前缀、读取 `TS_GLM_*`
 [环境变量](#环境变量)。通道的检查通过后即移出列表（S6c 阶段）；S11 阶段会删除旧 GLM-5.3-Flash 引擎（托管的
 Flash 分支、原生 Flash 计算图、`GlmCudaEngine` 与仅 Flash 的测试）以及保留列表。以下各小节描述该引擎。
@@ -745,10 +748,11 @@ norm、稠密层、共享专家与 embedding 不切分；注意力局部结果�
 投机解码与序列 slot。多节点 TP 拒绝组合调度器的配置：使用 `--n-cpu-moe 0`，不要设置 `TS_GLM_TP_SHARD`，
 并关闭 `TS_GLM_TRACE`；路由专家维度与量化块边界限制全局并行度。见[多节点指南](../multi-node-inference.md)。
 
-#### `--backend cuda` 上的直连 CUDA 引擎
+#### 旧的直连 CUDA 引擎（历史）
 
-`GlmCudaEngine` 不使用 ggml 推理运行 `glm5next`：本地整层放置、序列 slot、批量解码、CUDA 图捕获与会话状态
-保留，所有路由专家留在显存中。[`Glm5NextCudaEngineTests`](../../InferenceWeb.Tests/Glm5NextCudaEngineTests.cs)
+S6c 阶段之前，`--backend cuda` 上的 GLM-5.3-Flash 运行在 `GlmCudaEngine` 上：它不使用 ggml 推理运行 `glm5next`，
+支持本地整层放置、序列 slot、批量解码、CUDA 图捕获与会话状态保留，所有路由专家留在显存中。现在没有任何宿主加载它：
+在 S11 阶段删除之前，只能通过 oracle 测试接缝访问。[`Glm5NextCudaEngineTests`](../../InferenceWeb.Tests/Glm5NextCudaEngineTests.cs)
 定义其数值范围：使用生产内核宽度的四层合成夹具，40 token 预填充与六行强制解码与 `ggml_cuda` 对比，
 要求 argmax 一致且归一化最大误差不超过 2e-2。这些针对性约束不构成完整检查点一致性、质量或提速的验证。
 
@@ -785,8 +789,8 @@ CUDA 13.2），GLM-5.3-Flash UD-Q3_K_XL（137.4 GiB），ggml `bb877c0c` 未修�
 | `ggml_cuda --layer-split 4` | 20 | 8.5798 | 8.5751 | 1.00055 | 0.39 | 通过 |
 | `ggml_cuda --tp 4` | 20 | 8.578640 | 8.588917 | 0.998804 | −1.12 | 通过 |
 | `ggml_cuda --tp 4 --n-cpu-moe 4` | 10 | 9.065288 | 9.048034 | 1.0019 | 0.68 | 通过 |
-| `cuda --layer-split 4` | 20 | 8.6009 | 8.5868 | 1.00165 | 0.97 | 通过（因冷加载保留该通道） |
-| `ggml_vulkan --layer-split 4` | 5 | 8.1451 | 8.1506 | 0.99934 | −0.85 | 通过（因贪心流与首 token 时延保留该通道） |
+| `cuda --layer-split 4` | 20 | 8.6009 | 8.5868 | 1.00165 | 0.97 | 通过 |
+| `ggml_vulkan --layer-split 4` | 5 | 8.1451 | 8.1506 | 0.99934 | −0.85 | 通过（因贪心流保留该通道） |
 
 `ggml_cuda --layer-split 4` 的速度：S10 通过随发布的服务器重新测量（`glm53flash-serving-bench.py`，一轮，先旧引擎后运行时），
 在第二台 4x A40 机器上（每张 46,068 MiB，ECC 开启，驱动与 CUDA 相同），单位 tok/s，另注明者除外；S6 在第一台机器上的

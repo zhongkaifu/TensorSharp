@@ -10,8 +10,8 @@ weight absorption, and a "lightning indexer" that decides which cached tokens
 each query may attend to. Advertised context: 1M tokens. The GGUF architecture
 id is `glm-dsa` (the loader also accepts `glm_dsa`). **GLM-5.3** is the same block shape under a newer release and
 shares this whole page - see [its section below](#glm-53-glm-dsa). **GLM-5.3-Flash**
-(`glm5next`) runs on the shared decoder runtime since 2026-12-15, except on three
-lanes held on its previous engine (the `glm-dsa` engines this page describes) - see
+(`glm5next`) runs on the shared decoder runtime since 2026-12-15, except on two
+lanes held on its previous engine (the `glm-dsa` native executor this page describes) - see
 [its section below](#glm-53-flash-glm5next).
 The newer `glm5-next` GGUF architecture spelling is accepted and uses the same
 GLM-5.3-Flash chat protocol; metadata is read using the file's actual prefix.
@@ -54,12 +54,11 @@ llama.cpp's `src/models/glm-dsa.cpp`:
   selects it on a GGML backend for an A/B.
 
 Until 2026-12-15 GLM-5.3-Flash (`glm5next`) ran on these two implementations
-as well, plus a direct-CUDA engine on `--backend cuda`. It now runs on the shared
+as well, plus a direct-CUDA engine on `--backend cuda` (kept there until stage S6c). It now runs on the shared
 decoder runtime on every backend, `--backend cpu` included, except the lanes held
 on that previous engine (see [GLM-5.3-Flash](#glm-53-flash-glm5next)). The rest of
 this section, through [Environment knobs](#environment-knobs), describes the
-`glm-dsa` engines; a held GLM-5.3-Flash lane runs the same native executor, or on
-`--backend cuda` its direct-CUDA engine.
+`glm-dsa` engines; a held GLM-5.3-Flash lane runs the same native executor.
 
 ### GLM-5.3-Flash on `--backend cpu`
 
@@ -588,8 +587,8 @@ as its last stderr line and exits with code 2 (USAGE.md, "Exit codes").
 
 ### Environment knobs
 
-These are read by the native whole-model executor, the managed per-op path and
-the direct-CUDA engine: they apply to GLM-5.2 and GLM-5.3 (`glm-dsa`), and to
+These are read by the native whole-model executor and the managed per-op path:
+they apply to GLM-5.2 and GLM-5.3 (`glm-dsa`), and to
 GLM-5.3-Flash only on the lanes held on its previous engine (see
 [Lanes held on the previous engine](#lanes-held-on-the-previous-engine)). On the
 switched lanes GLM-5.3-Flash uses the shared runtime's settings instead: the
@@ -751,7 +750,7 @@ the `glm5next` descriptor builds `Glm5NextRuntimeModel`, a family on the shared
 decoder runtime ([unified execution](../design/unified-execution.md): the graph
 IR and the tensor executors), with the shared runtime's serving contract on every
 backend: `cpu`, `ggml_cpu`, `ggml_metal`, `ggml_cuda`, `ggml_vulkan`, `cuda` and,
-new for this model, `mlx`. Three lanes stay on the previous engine until their
+new for this model, `mlx`. Two lanes stay on the previous engine until their
 remaining checks pass; see [Lanes held on the previous engine](#lanes-held-on-the-previous-engine).
 GLM-5.2 and GLM-5.3 (`glm-dsa`) are unchanged: they keep `GlmDsaModel` and the
 native whole-model executor described above.
@@ -866,25 +865,30 @@ measured allowance (design §6.1).
 
 ### Lanes held on the previous engine
 
-A hold list in code (`GlmDsaArchitecture.LegacyHolds`) keeps three lanes on the
+A hold list in code (`GlmDsaArchitecture.LegacyHolds`) keeps two lanes on the
 previous engine (`GlmDsaModel`) until the shared runtime passes their remaining
 checks. No option, switch or environment variable selects either engine. A load
 on a held lane says so once, for example:
 
 ```
-Note: GLM-5.3-Flash on --backend cuda runs on its previous engine until the shared runtime passes this lane's remaining checks (cold load 1.069x).
+Note: GLM-5.3-Flash on --backend ggml_vulkan runs on its previous engine until the shared runtime passes this lane's remaining checks (greedy streams (D48, D69: router top-8 near-ties; the waiver is the user's)).
 ```
 
 | Lane | Previous engine | Open checks |
 |---|---|---|
-| `--backend ggml_vulkan` | native whole-model executor | greedy streams: the widest first parting from the previous engine's own record is 0.5724 nat against 0.4478, from router top-8 near-ties at layers 19-23 (D48, D69; a waiver is the user's decision); time to first token on ~512-token prompts 1.05x |
-| `--backend cuda` | direct-CUDA engine `GlmCudaEngine` | cold load 1.069x |
+| `--backend ggml_vulkan` | native whole-model executor | greedy streams: the widest first parting from the previous engine's own record is 0.5724 nat against 0.4478, from router top-8 near-ties at layers 19-23 (D48, D69; a waiver is the user's decision). Its time-to-first-token check now passes (0.955x at ~512 tokens) |
 | multi-node `ggml_cuda` (`--tp-node-id` / `--tp-peers`, multi-node `--layer-split`) | the native executor's distributed stages and ranks | multi-node tensor parallelism and layer split not run on the runtime (D56) |
 
+`--backend cuda` was held too, on the previous direct-CUDA engine, until its last
+check, the cold load, passed in stage S6c (D72: 1.038x the previous engine's,
+16.63 s against 16.02 s, within the 1.05x band, with a faster first request). It
+now runs the runtime family on every placement (one device, `--layer-split`,
+`--tp`, host experts, the hybrid) with NextN and n-gram speculation, and prints no
+note.
+
 What only the runtime serves goes to the runtime on a held lane, as there is no
-previous engine to keep: `--tp N` and `--n-cpu-moe` / `--cpu-moe` on
-`--backend cuda`, and the hybrid `--tp T --layer-split P` on `ggml_vulkan` and
-`cuda`. Everything else on a held lane runs the previous engine with its
+previous engine to keep: the hybrid `--tp T --layer-split P` on `ggml_vulkan`.
+Everything else on a held lane runs the previous engine with its
 behaviour: n-gram speculation only, exact-prefix reuse only, and the `TS_GLM_*`
 [environment knobs](#environment-knobs). A lane leaves the list when its checks
 pass (stage S6c); stage S11 deletes the previous GLM-5.3-Flash engine (its
@@ -943,12 +947,14 @@ so use `--n-cpu-moe 0`, leave `TS_GLM_TP_SHARD` unset and disable `TS_GLM_TRACE`
 the routed-expert dimensions and quantization blocks constrain the global degree.
 See the [multi-node guide](../multi-node-inference.md).
 
-#### The direct-CUDA engine on `--backend cuda`
+#### The previous direct-CUDA engine (history)
 
-`GlmCudaEngine` runs `glm5next` without ggml inference: local whole-layer
-placement, sequence slots, batched decode, CUDA graph capture and retained
-conversation state,
-with every routed expert in VRAM. [`Glm5NextCudaEngineTests`](../../InferenceWeb.Tests/Glm5NextCudaEngineTests.cs)
+Until stage S6c, `--backend cuda` ran GLM-5.3-Flash on `GlmCudaEngine`, which runs
+`glm5next` without ggml inference: local whole-layer placement, sequence slots,
+batched decode, CUDA graph capture and retained conversation state, with every
+routed expert in VRAM. No host loads it any more: it is reachable only through
+the oracle test seam until stage S11 deletes it.
+[`Glm5NextCudaEngineTests`](../../InferenceWeb.Tests/Glm5NextCudaEngineTests.cs)
 defines its numerical scope: a four-layer synthetic fixture with production
 kernel widths, a 40-token prefill and six forced decode rows compared with
 `ggml_cuda`, matching argmax and a normalized maximum error no greater than 2e-2.
@@ -1001,8 +1007,8 @@ with |t| < 2 and |perplexity ratio − 1| <= 0.3%:
 | `ggml_cuda --layer-split 4` | 20 | 8.5798 | 8.5751 | 1.00055 | 0.39 | pass |
 | `ggml_cuda --tp 4` | 20 | 8.578640 | 8.588917 | 0.998804 | −1.12 | pass |
 | `ggml_cuda --tp 4 --n-cpu-moe 4` | 10 | 9.065288 | 9.048034 | 1.0019 | 0.68 | pass |
-| `cuda --layer-split 4` | 20 | 8.6009 | 8.5868 | 1.00165 | 0.97 | pass (lane held for its cold load) |
-| `ggml_vulkan --layer-split 4` | 5 | 8.1451 | 8.1506 | 0.99934 | −0.85 | pass (lane held for its greedy streams and time to first token) |
+| `cuda --layer-split 4` | 20 | 8.6009 | 8.5868 | 1.00165 | 0.97 | pass |
+| `ggml_vulkan --layer-split 4` | 5 | 8.1451 | 8.1506 | 0.99934 | −0.85 | pass (lane held for its greedy streams) |
 
 Speed on `ggml_cuda --layer-split 4`, re-measured at S10 through the shipped server (`glm53flash-serving-bench.py`, one round,
 the previous engine then the runtime) on a second 4x A40 box (46,068 MiB each, ECC on, the same driver and CUDA), tok/s unless
