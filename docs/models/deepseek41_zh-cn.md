@@ -29,9 +29,21 @@ S11 阶段（2026-12）移除：原生整模型 ggml 计算图、Direct CUDA 引
 `deepseek4` GGUF 在加载时会被拒绝，V4.1 是 TensorSharp 提供服务的 DeepSeek 家族。
 
 
+## 运行 1214 预设
+
+从仓库根目录使用 [DeepSeek V4.1 Flash 预设](../../config/deepseek-v4.1-flash.json)：
+
+```bash
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll \
+  --config config/deepseek-v4.1-flash.json
+```
+
+预设锁定七个含 Q5_K Engram 的 `UD-Q2_K_XL` 分片、`mmproj-BF16.gguf` 和同版 Q8_0 DSpark 草稿器。
+完整下载约 344 GB。已核实文件标识、配置解析及 GGUF 文件头，1214 的完整权重推理和性能尚待验证。
+
 ## 下载修复后的 Q2_K/Q5_K 检查点
 
-新下载请使用
+如需复现早期十分片版的测量，请使用
 [smalinin/DeepSeek-V4.1-Flash-GGUF](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF/tree/d1de55c19f95172c882906cc83c0e55932d26a63/Q2_K-Q5)
 的 `Q2_K-Q5/`，固定 revision 为 `d1de55c19f95172c882906cc83c0e55932d26a63`。
 十个分片放在同一目录，并把第一个分片交给 TensorSharp。文件共 **335,382,014,624 字节
@@ -286,7 +298,7 @@ mkdir -p /workspace/models/deepseek41-dspark
 
 ## 运行
 
-服务端，使用[上文](#unsloth-的-deepseek-v41-flash-1017-gguf)的 1017 文件：
+新下载请使用 [1214 预设](#运行-1214-预设)。以下服务端命令使用 [1017 文件](#unsloth-的-deepseek-v41-flash-1017-gguf)复现当时的基准设置：
 
 ```bash
 MAX_CONTEXT=32768 \

@@ -76,7 +76,7 @@ class CatalogInventoryTests(unittest.TestCase):
         additions = ["bonsai-2-27b-ptq1", "nemotron-h-8b", "nemotron-h-47b",
                      "nemotron-3-nano-omni-30b-a3b", "nemotron-3.5-lightning-30b-a3b",
                      "mistral-small-3.1-24b", "hunyuan-hy-mt2-1.8b",
-                     "deepseek-v4.1-flash", "glm-5.2", "glm-5.3", "glm-5.3-flash", "qwen3.8-27b",
+                     "glm-5.2", "glm-5.3", "glm-5.3-flash", "qwen3.8-27b",
                      "lfm3-1.7b", "lfm3-omni-2b"]
         source = "\n".join(path.read_text(encoding="utf-8") for path in
                            (REPO / "TensorAgent/src/TensorAgent.Core/Catalog").glob("ModelCatalog*.cs"))
@@ -137,7 +137,7 @@ class CatalogInventoryTests(unittest.TestCase):
         for config, pinned in pinned_by_config.items():
             resolved = read_config(REPO / config, REPO / "models", environ={})
             self.assertEqual(pinned, {file.path.name for file in resolved.files}, config)
-        self.assertEqual({"muse-glimmer", "muse-spark", "minimax-m3", "qwen35", "qwen4exp"}, seen)
+        self.assertEqual({"deepseek41", "muse-glimmer", "muse-spark", "minimax-m3", "qwen35", "qwen4exp"}, seen)
 
     def test_flash_next_iq1m_is_a_distinct_complete_quantization(self):
         preset = self.presets["qwen3.8-flash-next-iq1_m"]

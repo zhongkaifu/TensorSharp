@@ -64,7 +64,7 @@
   "catalog.extended.hunyuan.notes": "採用 hunyuan-dense 架構的騰訊翻譯模型。僅支援文字和單裝置執行，不支援思考模式或工具呼叫。 目錄中繼資料已核實，尚未驗證 TensorAgent 中的推論執行。",
   "catalog.lfm3.notes": "Liquid 的短卷積與注意力混合模型，支援思考模式和工具呼叫，僅支援文字。 目錄中繼資料已核實，尚未驗證 TensorAgent 中的推論執行。",
   "catalog.lfm3Omni.notes": "Liquid 的全模態模型：輸入影像、影片和音訊，輸出文字，沒有思考模式。必需的投影器還包含語音生成器：開啟「朗讀回覆」即可邊生成邊收聽回覆，並可反覆回放和儲存音訊。 目錄中繼資料已核實，尚未驗證 TensorAgent 中的推論執行。",
-  "catalog.extended.deepseek41.notes": "修復版包含十個分片及內建 Engram。正式執行使用 CUDA，CPU 路徑用於可攜性驗證。視覺與 DSpark 需使用 TensorSharp 工具轉換；已發布的 clip/dflash 配套檔案不相容。 目錄中繼資料已核實，尚未驗證 TensorAgent 中的推論執行。",
+  "catalog.extended.deepseek41.notes": "七個 UD-Q2_K_XL 分片，包含 Q5_K Engram。選用的 BF16 mmproj 用於影像理解，選用的 Q8_0 DSpark 草稿模型用於推測解碼。TensorAgent 的完整權重推論尚待驗證。",
   "catalog.extended.glm.notes": "僅支援文字，必須下載全部分片。內建 NextN，無需另行下載草稿。GLM 5.3 的 NextN 需單裝置或分層執行；應用程式預設使用 n-gram 推測解碼。 目錄中繼資料已核實，尚未驗證 TensorAgent 中的推論執行。",
   "catalog.extended.glmFlash.notes": "必須下載全部分片。GLM-OCR 視覺投影器可選下載。暫不支援獨立的 NextN/MTP 模組。 目錄中繼資料已核實，尚未驗證 TensorAgent 中的推論執行。",
   "catalog.extended.diffusionGemma.notes": "透過擴散產生文字。上游的 safetensors 分片可選下載，用於提供視覺功能。不支援音訊、影片或工具呼叫。 目錄中繼資料已核實，尚未驗證 TensorAgent 中的推論執行。",

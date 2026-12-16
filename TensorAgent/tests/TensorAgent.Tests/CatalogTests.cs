@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using TensorAgent.Core.Catalog;
 using TensorSharp.Runtime;
@@ -65,7 +66,7 @@ public sealed class CatalogTests
             "nemotron-3.5-lightning-30b-a3b-mxfp4",
             "mistral-small-3.1-24b-q4km",
             "hy-mt2-1.8b-q4km",
-            "deepseek-v4.1-flash-engramq5-q2k",
+            "deepseek-v4.1-flash-1214-q2kxl",
             "glm-5.2-iq2xxs",
             "glm-5.3-q2kxl",
             "glm-5.3-flash-q2kxl",
@@ -659,6 +660,51 @@ public sealed class CatalogTests
         Assert.True(Assert.Single(qwen.Files, f => f.Role == CatalogFileRole.Draft).Optional);
     }
 
+    [Fact]
+    public void DeepSeek1214UsesTheSamePinnedArtifactsAsTheEnginePreset()
+    {
+        CatalogModel model = Assert.Single(ModelCatalog.BuiltIn, entry => entry.Family == CatalogFamily.DeepSeek41);
+        Assert.Equal("deepseek-v4.1-flash-1214-q2kxl", model.Id);
+        Assert.Equal("UD-Q2_K_XL", model.Quantization);
+        Assert.True(model.Modalities.HasFlag(CatalogModalities.Image));
+        Assert.True(model.Experimental);
+        Assert.Equal(512, model.MinDeviceMemoryGB);
+        Assert.Equal(7, model.WeightFiles.Count());
+        Assert.All(model.WeightFiles, file => Assert.False(file.Optional));
+        Assert.Equal("DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf", model.Weights.FileName);
+        Assert.True(model.Projector is { FileName: "mmproj-BF16.gguf", Optional: true });
+        CatalogFile draft = Assert.Single(model.Files, file => file.Role == CatalogFileRole.Draft);
+        Assert.Equal("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", draft.FileName);
+        Assert.True(draft.Optional);
+
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "TensorSharp.slnx")))
+            directory = directory.Parent;
+        Assert.NotNull(directory);
+        using JsonDocument receipt = JsonDocument.Parse(File.ReadAllText(
+            Path.Combine(directory.FullName, "config", "regression", "source-pins.json")));
+        JsonElement source = Assert.Single(receipt.RootElement.GetProperty("repositories").EnumerateArray(),
+            entry => entry.GetProperty("config").GetString() == "config/deepseek-v4.1-flash.json");
+        string repository = source.GetProperty("repository").GetString()!;
+        string revision = source.GetProperty("revision").GetString()!;
+        JsonElement files = source.GetProperty("files");
+        Assert.Equal(9, model.Files.Count);
+        Assert.Equal(files.GetArrayLength(), model.Files.Count);
+        foreach (JsonElement artifact in files.EnumerateArray())
+        {
+            string path = artifact.GetProperty("path").GetString()!;
+            CatalogFile file = Assert.Single(model.Files, file => file.FileName == Path.GetFileName(path));
+            Assert.Equal($"https://huggingface.co/{repository}/resolve/{revision}/{path}", file.Url);
+            Assert.Equal(artifact.GetProperty("size_bytes").GetInt64(), file.Bytes);
+            Assert.Equal(artifact.GetProperty("sha256").GetString(), file.Sha256);
+        }
+
+        const string retiredId = "deepseek-v4.1-flash-engramq5-q2k";
+        Assert.Null(ModelCatalog.Find(retiredId));
+        Assert.True(ModelCatalog.IsRetired(retiredId));
+        Assert.Equal(model.Id, ModelCatalog.Successors[retiredId]);
+    }
+
     /// <summary>
     /// A draft tuning is measured with the entry's own draft file and applied only while that
     /// file speculates, so an entry without one has nothing to apply it to. The values must
@@ -868,6 +914,7 @@ public sealed class CatalogTests
         "nemotron-3.5-lightning-30b-a3b-mxfp4",
         "mistral-small-3.1-24b-q4km",
         "hy-mt2-1.8b-q4km",
+        "deepseek-v4.1-flash-1214-q2kxl",
         "deepseek-v4.1-flash-engramq5-q2k",
         "glm-5.2-iq2xxs",
         "glm-5.3-q2kxl",
