@@ -255,6 +255,60 @@ public class HostLoadRefusalProcessTests : IDisposable
         Assert.DoesNotContain("Unhandled exception", run.Stdout + run.Stderr, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// A placement over more devices than the process sees is one refusal line and exit 2 on every multi-device path, as the
+    /// direct-CUDA layer split above. ggml_cuda's --tp (DeepSeek V4.1 Flash's preset with --tp 4 on one visible A40) and
+    /// --layer-split, and the direct-CUDA --tp group, had left through an unhandled exception: a stack trace, abort, exit 134
+    /// ("Requested 4 GPU(s) but the GGML Cuda backend sees only 1."). The child process sees one GPU (CUDA_VISIBLE_DEVICES=0).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void BothHosts_GgmlCudaTensorParallelPastTheVisibleDevices_IsOneRefusalLine()
+    {
+        string model = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-tp.gguf"));
+        var oneGpu = new Dictionary<string, string> { ["CUDA_VISIBLE_DEVICES"] = "0" };
+        string[] args = { "--backend", "ggml_cuda", "--tp", "2" };
+        foreach (HostRun run in new[] { RunCliWith(model, args, oneGpu), RunServerWith(model, args, environment: oneGpu) })
+        {
+            AssertRefused(run, "--tp 2 needs 2 ggml_cuda devices; this process sees 1 (CUDA_VISIBLE_DEVICES and TENSORSHARP_TP_DEVICES choose them)");
+            Assert.DoesNotContain("Unhandled exception", run.Stdout + run.Stderr, StringComparison.Ordinal);
+        }
+    }
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void Cli_GgmlCudaLayerSplitPastTheVisibleDevices_IsOneRefusalLine()
+    {
+        string model = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-ls.gguf"));
+        HostRun run = RunCliWith(model, new[] { "--backend", "ggml_cuda", "--layer-split", "2" },
+            new Dictionary<string, string> { ["CUDA_VISIBLE_DEVICES"] = "0" });
+
+        AssertRefused(run, "--layer-split 2 needs 2 ggml_cuda devices; this process sees 1 (CUDA_VISIBLE_DEVICES and TENSORSHARP_LAYER_SPLIT_DEVICES choose them)");
+        Assert.DoesNotContain("Unhandled exception", run.Stdout + run.Stderr, StringComparison.Ordinal);
+    }
+
+    [CudaFact]
+    public void Cli_DirectCudaTensorParallelPastTheVisibleDevices_IsOneRefusalLine()
+    {
+        string model = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-cuda-tp.gguf"));
+        HostRun run = RunCliWith(model, new[] { "--backend", "cuda", "--tp", "2" },
+            new Dictionary<string, string> { ["CUDA_VISIBLE_DEVICES"] = "0" });
+
+        AssertRefused(run, "--tp 2 needs 2 CUDA devices; this process sees 1 (CUDA_VISIBLE_DEVICES and TENSORSHARP_TP_DEVICES choose them)");
+        Assert.DoesNotContain("Unhandled exception", run.Stdout + run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>A TENSORSHARP_TP_DEVICES list naming a device past the visible ones (two visible, "0,2"): the same refusal, where an
+    /// unhandled ArgumentException had aborted the host.</summary>
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
+    public void Cli_GgmlCudaTensorParallelDeviceListPastTheVisibleDevices_IsOneRefusalLine()
+    {
+        string model = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-tp-list.gguf"));
+        HostRun run = RunCliWith(model, new[] { "--backend", "ggml_cuda", "--tp", "2" },
+            new Dictionary<string, string> { ["CUDA_VISIBLE_DEVICES"] = "0,1", ["TENSORSHARP_TP_DEVICES"] = "0,2" });
+
+        AssertRefused(run, "--tp 2 needs 3 ggml_cuda devices; this process sees 2 (CUDA_VISIBLE_DEVICES and TENSORSHARP_TP_DEVICES choose them)");
+        Assert.DoesNotContain("Unhandled exception", run.Stdout + run.Stderr, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("--tp=2")]
     [InlineData("--layer-split=2")]
