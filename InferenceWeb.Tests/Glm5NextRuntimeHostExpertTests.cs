@@ -10,6 +10,7 @@ using System.IO;
 using System.Linq;
 using TensorSharp;
 using TensorSharp.Models;
+using TensorSharp.Runtime;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -75,6 +76,41 @@ public sealed class Glm5NextRuntimeHostExpertTests(ITestOutputHelper output) : I
     [InlineData("g5n", 2)]
     public void ClampedHostExpertsBesideAStageSplitMatchTheDeviceOnGgmlCuda(string fixture, int layers)
         => ClampedHostExperts(BackendType.GgmlCuda, fixture, layers, stages: 2);
+
+    /// <summary>
+    /// A hosted layer's multi-row graph on the host (ggml_ops_moe.cpp, moe_ffn_execute_on_cpu: the CPU lanes' prompt steps, and
+    /// every prompt width under ggml_cuda's tensor parallelism) places its intermediates with a graph allocator, each over the
+    /// bytes of nodes it no longer needs: its scratch holds at most three [n_ff, n_used, T] products and one [hidden, n_used, T]
+    /// (the clamped SwiGLU's widest moments). Every intermediate in a place of its own came to five and two, plus the route
+    /// sums: GLM-5.3 Flash's hosted layer at --tp 4 --n-cpu-moe 4 took 2,752 MiB of fresh host memory a 4,096-row call, the
+    /// serving session's peak RSS (design §7.10, D77).
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData("g5n")]
+    public void AHostedLayersGraphKeepsOnlyItsLiveIntermediates(string fixture)
+    {
+        string path = Glm5NextGoldens.WriteFixture(fixture, _dir);
+        long hidden, ff, used;
+        using (var gguf = new GgufFile(path))
+        {
+            hidden = gguf.GetUint32("glm5next.embedding_length");
+            ff = gguf.GetUint32("glm5next.expert_feed_forward_length");
+            used = gguf.GetUint32("glm5next.expert_used_count");
+        }
+        using var scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(Glm5NextRuntimeGoldensTests.CacheDtype(BackendType.GgmlCpu));
+        using var model = (StandardDecoderModel)GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.GgmlCpu);
+        model.Forward(Glm5NextGoldens.Tokens(90, 0x51ED27u));
+        long[] counters = TensorSharp.GGML.GgmlBasicOps.MoeOffloadCounters();
+        long scratch = counters[9], rows = counters[10];
+        Assert.True(scratch > 0 && rows > 1, $"{fixture}: no multi-row host-expert graph ran on the host");
+        long products = ff * used * rows * sizeof(float), sums = hidden * used * rows * sizeof(float);
+        long live = 3 * products + sums + 2 * used * rows * sizeof(float) + 4096;
+        long separate = 5 * products + 2 * sums;
+        output.WriteLine($"{fixture} on GgmlCpu: a {rows}-row host-expert graph (hidden {hidden}, n_ff {ff}, top {used}) held {scratch} B of scratch; "
+            + $"its live intermediates at most {live} B, every intermediate in its own place at least {separate} B");
+        Assert.True(scratch <= live, $"{fixture}: the host-expert graph's scratch is {scratch} B, past its live intermediates' {live} B");
+    }
 
     /// <summary>Runs a prompt and four decode steps with every expert on the device, then with the experts of the first
     /// <paramref name="layers"/> layers on the host (<c>--n-cpu-moe</c>: layer 0 is the fixture's dense layer, so 2 hosts one MoE
