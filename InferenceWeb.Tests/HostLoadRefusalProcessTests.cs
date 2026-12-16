@@ -119,6 +119,24 @@ public class HostLoadRefusalProcessTests : IDisposable
         Assert.DoesNotContain("Unhandled exception", auto.Stdout + auto.Stderr, StringComparison.Ordinal);
     }
 
+    /// <summary>A drafter whose header the drafter cannot run: magnitudedev's Qwen3.5-4B DFlash drafter (a per-layer
+    /// dflash.attention.causal) crashed the server's load with an InvalidCastException; a header TensorSharp does not execute
+    /// (a LiLiCorr corrector, a mistyped key) is one refusal line on both hosts.</summary>
+    [Fact]
+    public void BothHosts_DrafterTheyCannotRun_IsRefusedAtLoad()
+    {
+        string model = new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "qwen35-tiny.gguf"));
+        string Drafter(string name, Action<List<SyntheticGguf.Kv>, List<SyntheticGguf.Tensor>> edit)
+            => Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, name + ".gguf"), blockSize: 4, hidden: Qwen35DenseSyntheticModelBuilder.Hidden,
+                slidingWindow: 16, edit: edit);
+        string lilicorr = Drafter("lilicorr", (kv, _) => kv.Add(new SyntheticGguf.U32 { Key = "lilicorr.hidden_size", V = 64 }));
+        string mistyped = Drafter("mistyped", (kv, _) => kv.Add(new SyntheticGguf.U32 { Key = "dflash.attention.causal", V = 1 }));
+
+        AssertRefused(RunCliWith(model, new[] { "--spec", "--draft-model", lilicorr }), "LiLiCorr");
+        AssertRefused(RunServerWith(model, new[] { "--spec", "--draft-model", lilicorr }), "LiLiCorr");
+        AssertRefused(RunServerWith(model, new[] { "--spec", "--draft-model", mistyped }), "dflash.attention.causal is a UInt32");
+    }
+
     public static IEnumerable<object[]> InvalidParallelismLines() => new[]
     {
         new object[] { new[] { "--layer-split" }, "--layer-split" },

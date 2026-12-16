@@ -70,7 +70,7 @@ namespace TensorSharp.Cuda
         /// layer's host experts: the plan cannot run out of slots), or a layout the grouped kernels do not take.
         /// </summary>
         private bool TryDeviceStagedExperts(Tensor x, Value selected, Value weightValue, IGraphHostedExperts gate, IGraphExpertWeights up,
-            IGraphExpertWeights down, int layer, int rows, int k, CudaOaiExperts oai, out Tensor result)
+            IGraphExpertWeights down, int layer, int rows, int k, CudaOaiExperts oai, float clamp, out Tensor result)
         {
             result = null;
             var cuda = (CudaAllocator)Allocator;
@@ -133,7 +133,7 @@ namespace TensorSharp.Cuda
             Tensor[] tables = { t.Gate, t.Up, t.Down };
             if (halves)
                 HalvesTaken();
-            bool ran = TryGroupedMoe(x2, output, sel, w, t.Sets, tables, rows, k, hidden, ff, experts, stage, stageLayer, oai);
+            bool ran = TryGroupedMoe(x2, output, sel, w, t.Sets, tables, rows, k, hidden, ff, experts, stage, stageLayer, oai, clamp);
             if (halves)
                 HalvesReleased();
             if (!ran)

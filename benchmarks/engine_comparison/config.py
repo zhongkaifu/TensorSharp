@@ -140,6 +140,18 @@ LLAMA_SERVER_EXE = (
     or Path(r"C:/Works/llama.cpp/build-cuda/bin/Release/llama-server.exe"))
 LLAMA_PORT = int(_env_or("BENCH_LLAMA_PORT", _paths.get("llama_port", 5001)))
 
+# Magnitude (https://github.com/magnitudedev/magnitude): its `magnitude-engine` CLI, built from source, serving the
+# same GGUF shards with its catalog drafter (`draft_method` + `mtp_draft` on the model). Off unless configured.
+MAGNITUDE_ENGINE = _path(_paths.get("magnitude_engine"), "BENCH_MAGNITUDE_ENGINE")
+MAGNITUDE_PORT = int(_env_or("BENCH_MAGNITUDE_PORT", _paths.get("magnitude_port", 5002)))
+_magnitude = _CFG.get("magnitude", {}) or {}
+# --device auto|metal|cuda|vulkan|cpu|SELECTOR; --context-tokens (Magnitude sizes nothing from the request);
+# --cache-dir for its kernel tuning cache; --tuning-budget seconds for its first-load search.
+MAGNITUDE_DEVICE = str(_env_or("BENCH_MAGNITUDE_DEVICE", _magnitude.get("device", "auto")))
+MAGNITUDE_CONTEXT_TOKENS = int(_env_or("BENCH_MAGNITUDE_CONTEXT", _magnitude.get("context_tokens", 32768)))
+MAGNITUDE_CACHE_DIR = _path(_magnitude.get("cache_dir"), "BENCH_MAGNITUDE_CACHE")
+MAGNITUDE_TUNING_SECONDS = _magnitude.get("tuning_seconds")
+
 # vLLM is connect-only (we never launch it): point this at a running
 # OpenAI-compatible vLLM endpoint. When unreachable, every vLLM cell is
 # recorded as skipped(engine unavailable) rather than failing the run.
@@ -242,6 +254,9 @@ class ModelSpec:
     # MTP / NextN speculative decoding (TensorSharp only).
     mtp_supported: bool = False       # model ships a draft head we can engage
     mtp_draft: Optional[Path] = None  # separate draft GGUF (Gemma 4); None = embedded (Qwen 3.6)
+    # The drafter's kind for engines that name it (Magnitude's --method: mtp | dspark | dflash | dflash2);
+    # None lets such an engine choose (`auto`).
+    draft_method: Optional[str] = None
     # Whether the model has routed experts at all, i.e. whether the MoE
     # CPU-offload axis (`--n-cpu-moe`) means anything for it. Tri-state on
     # purpose: `false` gates the model out of that axis with a reason naming the
@@ -332,6 +347,7 @@ def _build_models(cfg: dict) -> dict:
             is_moe=(bool(m["is_moe"]) if m.get("is_moe") is not None else None),
             mtp_supported=bool(m.get("mtp_supported", False)),
             mtp_draft=_path(m.get("mtp_draft")),
+            draft_method=m.get("draft_method"),
             min_tp=int(m.get("min_tp", 1) or 1),
             max_tp=int(m.get("max_tp", 0) or 0),
             source_base=base,
@@ -912,11 +928,11 @@ def applies(engine: str, backend: str, model: ModelSpec,
     if engine == "vllm" and not b.vllm:
         return False, f"vLLM endpoint is not comparable on the {b.backend_id} backend"
 
-    # MTP / NextN speculative decoding is a TensorSharp feature (Qwen 3.6's
-    # embedded NextN block, or a Gemma 4 gemma4-assistant draft GGUF). When MTP
-    # is requested, gate out engines/models that cannot engage it.
+    # MTP / NextN speculative decoding (and a model's other drafter: DSpark, DFlash) is driven on TensorSharp
+    # (Qwen 3.6's embedded NextN block, a Gemma 4 gemma4-assistant draft GGUF) and on Magnitude (its --method and
+    # --draft). When drafting is requested, gate out engines/models that cannot engage it.
     if mtp:
-        if engine != "tensorsharp":
+        if engine not in ("tensorsharp", "magnitude"):
             return False, f"{eng.display} has no MTP/NextN speculative decode path"
         if not model.mtp_supported:
             return False, f"{model.short_id} has no MTP draft head"
@@ -936,7 +952,7 @@ def applies(engine: str, backend: str, model: ModelSpec,
             return False, f"TensorSharp has no tensor-parallel path on {b.backend_id}"
         if engine == "llamacpp" and not llama_tp_supported(b):
             return False, f"llama.cpp has no tensor-parallel path on {b.backend_id}"
-        if engine == "vllm":
+        if engine in ("vllm", "magnitude"):
             return False, f"{eng.display} is not driven into tensor parallelism by this harness"
         if TP_DEVICES and len(TP_DEVICES) < tp:
             return False, (f"only {len(TP_DEVICES)} GPU(s) configured "
@@ -964,6 +980,8 @@ def applies(engine: str, backend: str, model: ModelSpec,
             return False, f"llama.cpp has no MoE CPU-offload path on {b.backend_id}"
         if engine == "vllm":
             return False, f"{eng.display} is not driven into MoE CPU offload by this harness"
+        if engine == "magnitude":
+            return False, f"{eng.display} places its experts itself (no --n-cpu-moe)"
         # A backend that already pins the offload in its own extra_args/env is
         # the pre-axis way of measuring this (one cloned backend per point).
         # Sweeping the axis on top of it would hand the engine the flag twice

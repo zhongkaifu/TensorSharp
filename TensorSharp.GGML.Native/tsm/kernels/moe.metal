@@ -1,5 +1,7 @@
-// Ported unchanged from Strata (https://github.com/Niko1221/Strata) metal/kernels/moe.metal at 146df3c4.
+// Ported from Strata (https://github.com/Niko1221/Strata) metal/kernels/moe.metal at 146df3c4.
 // MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors; see ../LICENSE-STRATA.
+// Changes from upstream (TensorSharp): MoeArgs' last word (upstream's pad) is a SwiGLU limit, the bits of a float, 0 for
+// none: DeepSeek V4.1's clamped SwiGLU, gate <= limit and up in [-limit, limit] before silu(gate) * up (swiglu() below).
 // metal/kernels/moe.metal - routed experts of one layer for a verify window of 1..8 tokens, grouped by expert:
 //
 //   moe_plan    one threadgroup: the window's top-k ids -> groups (distinct experts, by id) with their entries
@@ -41,8 +43,18 @@ struct MoeArgs {
     uint n_expert;
     uint gx_gu;      // threadgroups along the rows for moe_gu (n_ff / rows per threadgroup)
     uint gx_dn;      // ... for moe_down (n_embd / rows per threadgroup)
-    uint pad;
+    uint limit;      // the SwiGLU limit's float bits, 0: none (swiglu())
 };
+
+// silu(gate) * up; with a limit (DeepSeek V4.1's clamped SwiGLU, as the host kernels compute it) gate <= L, up in [-L, L].
+static inline float swiglu(float gv, float uv, constant MoeArgs& a) {
+    if (a.limit != 0u) {
+        const float L = as_type<float>(a.limit);
+        gv = min(gv, L);
+        uv = clamp(uv, -L, L);
+    }
+    return gv / (1.0f + exp(-gv)) * uv;
+}
 
 // The SSD-streaming arena (metal/src/engine/stream.cpp): with function constant 20 set, expert e of the layer lies in
 // an arena slot, smap[e] = (chunk << 28) | its 16 KiB page in that chunk; the chunks are W (buffer 0) and buffers 7..9
@@ -204,7 +216,7 @@ static inline void gu_body(device const uchar* g0, device const uchar* u0, devic
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NE; ++t) {
             const float gv = lane_sum<LPR>(ag[r][t]), uv = lane_sum<LPR>(au[r][t]);
-            if (li == 0) h[(c + t) * int(a.n_ff) + row0 + r] = gv / (1.0f + exp(-gv)) * uv;
+            if (li == 0) h[(c + t) * int(a.n_ff) + row0 + r] = swiglu(gv, uv, a);
         }
 }
 
@@ -380,7 +392,7 @@ static inline void gu_body16(device const uchar* g0, device const uchar* u0, dev
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NE; ++t) {
             const float gv = lane_sum<LPR>(ag[r][t]), uv = lane_sum<LPR>(au[r][t]);
-            const float hv = gv / (1.0f + exp(-gv)) * uv;
+            const float hv = swiglu(gv, uv, a);
             if (li == 0) {
                 h[(c + t) * int(a.n_ff) + row0 + r] = hv;
                 h16[(c + t) * int(a.n_ff) + row0 + r] = half(hv);

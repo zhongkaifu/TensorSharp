@@ -79,7 +79,7 @@ Mac app is shown under [On the desktop](#on-the-desktop-macos-and-windows).</sub
 
 ## Install TensorAgent Desktop
 
-Open the **[latest release](https://github.com/zhongkaifu/TensorSharp/releases/latest)**
+Open the **[stable v2026.12.09 release](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.09)**
 and expand **Assets**. The desktop filenames start with `tensoragent-desktop-`,
 followed by the release version and platform:
 
@@ -91,11 +91,10 @@ followed by the release version and platform:
 
 Desktop packages carry their .NET runtime and native engine. Windows WebView2 is
 a separate prerequisite; Python/Node are optional system tools for skills, rather
-than bundled desktop interpreters. The [v2026.12.07 Mac DMG](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.07/tensoragent-desktop-2026.12.07-osx-arm64.dmg) is Developer ID signed, Apple-notarized and
+than bundled desktop interpreters. The [v2026.12.09 Mac DMG](https://github.com/zhongkaifu/TensorSharp/releases/download/v2026.12.09/tensoragent-desktop-2026.12.09-osx-arm64.dmg) is Developer ID signed, Apple-notarized and
 stapled; older builds may be ad hoc signed and are covered in the [installation
 guide](../docs/tensoragent_desktop.md#2-install-and-open). Windows installers
-remain unsigned. Stable packages include the .NET 10 runtime; the .NET 11
-source migration is not in this release.
+remain unsigned.
 
 After opening the app, choose **☰ → Models → Download → Use**, wait for loading,
 and type your first message. Model weights are separate downloads, and catalog
@@ -347,7 +346,7 @@ See [The desktop's larger models](#the-desktops-larger-models) for the historica
 | LTX 2.5 Distilled (UD-Q4_K_XL + BF16) | text or image keyframes in; video with 48 kHz stereo audio out | five pinned files, 43,077,008,276 bytes (43.08 GB): distilled denoiser, custom Gemma 4 12B prompt encoder, video/audio VAEs and x2 latent upscaler; ungated downloads | 48 GB, experimental | `unsloth/LTX-2.5-GGUF` |
 
 Additional entries in [ModelCatalog.Extended.cs](src/TensorAgent.Core/Catalog/ModelCatalog.Extended.cs)
-cover Gemma 4 26B/31B, Qwen 3.5/3.6, GPT-OSS, DeepSeek V4.1 Flash,
+cover Gemma 4 26B/31B, Qwen 3.5/3.6, GPT-OSS, DeepSeek V4.1 Flash 1214,
 GLM 5.2/5.3/5.3 Flash, Nemotron, Mistral 3, Hunyuan translation, DiffusionGemma,
 and Wan 2.1/2.2 (including Turbo and dual-expert variants). Each includes every
 required shard and network; supported vision and speculative companions are optional.
@@ -358,10 +357,10 @@ vision tower is a safetensors shard rather than an mmproj GGUF.
 These additions are **experimental**: published file identities and catalog wiring
 have been checked, but their RAM tiers are conservative estimates, not new app/device
 benchmarks. See the [model cards](../docs/models/README.md) for supported backends and
-actual inference coverage. DeepSeek V4.1’s public `clip` projector and `dflash` DSpark
-exports do not match TensorSharp’s required formats; its catalog entry is text-only.
-Its converted vision/DSpark companions remain available through the model card’s
-CLI/server instructions. Nemotron audio likewise needs a separately converted tower.
+actual inference coverage. DeepSeek V4.1 Flash 1214 uses seven `UD-Q2_K_XL` shards
+(334.79 GB) with Q5_K Engram. Its optional `mmproj-BF16.gguf` enables image understanding,
+and its optional Q8_0 DSpark drafter enables speculative decoding. Nemotron audio needs
+a separately converted tower.
 Embedding encoders are served through TensorSharp’s embedding API/configs, not selected
 as conversation models in TensorAgent. The catalog chooses representative quantizations
 for the supported model families, rather than listing every publisher’s quantization.

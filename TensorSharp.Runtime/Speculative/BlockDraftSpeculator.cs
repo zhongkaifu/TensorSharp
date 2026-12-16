@@ -99,11 +99,12 @@ namespace TensorSharp.Runtime.Speculative
         {
             int[] tokens = _blockTokens;
             float[] conf = _blockConf;
-            // A causal block's first w rows are a w-row block (IDraftHead.DraftBlockIsCausal):
-            // draft only what this step can verify. The head sizes its block off the buffers.
-            if (_head.DraftBlockIsCausal && ctx.MaxTokens > 0 && ctx.MaxTokens < _blockTokens.Length)
+            // A head whose block fits the verify window (IDraftHead.DraftBlockFitsWindow) drafts only what a window can verify:
+            // a causal block this step's cap, one that attends both ways the window every step takes (the gate below keeps
+            // what this step can verify). The head sizes its block off the buffers.
+            int w = !_head.DraftBlockFitsWindow ? 0 : _head.DraftBlockIsCausal ? ctx.MaxTokens : MaxDraftTokens;
+            if (ctx.MaxTokens > 0 && w > 0 && w < _blockTokens.Length)
             {
-                int w = ctx.MaxTokens;
                 _narrowTokens ??= new int[_blockTokens.Length][];
                 _narrowConf ??= new float[_blockTokens.Length][];
                 tokens = _narrowTokens[w] ??= new int[w];
@@ -122,6 +123,8 @@ namespace TensorSharp.Runtime.Speculative
         /// <see cref="Propose"/> and drafts made for several sequences at once.</summary>
         public int SelectDrafts(int[] blockTokens, float[] blockConf, int n, int maxTokens, List<int> draftOut)
         {
+            _lastBlock = blockTokens;
+            _lastBlockCount = Math.Min(n, blockTokens.Length);
             double cumulative = 1.0;
             int limit = Math.Min(n, maxTokens);
             for (int i = 0; i < limit; i++)
@@ -132,6 +135,39 @@ namespace TensorSharp.Runtime.Speculative
                 draftOut.Add(blockTokens[i]);
             }
             return draftOut.Count;
+        }
+
+        // The block the gate last read (SelectDrafts): its proposals past the gate are the lookahead a verify row class pads with.
+        private int[]? _lastBlock;
+        private int _lastBlockCount;
+
+        /// <summary>Forgets the last drafted block: a step that drafts nothing (no carry, no room) has no lookahead.</summary>
+        public void ForgetLastBlock()
+        {
+            _lastBlock = null;
+            _lastBlockCount = 0;
+        }
+
+        /// <summary>
+        /// Appends the last drafted block's proposals past those in <paramref name="drafts"/> (which hold its gated prefix), up
+        /// to <paramref name="maxTokens"/> in all: the lookahead a verify window padded to its row class verifies for nothing
+        /// more (Magnitude's lookahead tail, DraftDefinition::extended_max_proposals), or, from an empty list, the block's first
+        /// proposals the gate cut. Returns how many it appended; none when <paramref name="drafts"/> is not the start of that
+        /// block or no block was drafted since <see cref="ForgetLastBlock"/>.
+        /// </summary>
+        public int AppendLookahead(List<int> drafts, int maxTokens)
+        {
+            int[]? block = _lastBlock;
+            int had = drafts.Count;
+            if (block == null || had > _lastBlockCount)
+                return 0;
+            for (int i = 0; i < had; i++)
+                if (drafts[i] != block[i])
+                    return 0;
+            int limit = Math.Min(maxTokens, _lastBlockCount);
+            for (int i = had; i < limit; i++)
+                drafts.Add(block[i]);
+            return drafts.Count - had;
         }
 
         public void Commit(int[] tokens, float[]? hRows, int startPos)

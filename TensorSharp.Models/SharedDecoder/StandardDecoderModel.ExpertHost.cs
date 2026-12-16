@@ -384,6 +384,18 @@ namespace TensorSharp.Models
 
             /// <summary>The layer's packed host experts (<see cref="StandardDecoderModel.TryPackHostExperts"/>), or null.</summary>
             public HostExpertCopies Copies(int layer) => _m._hostCopies is { } all && (uint)layer < (uint)all.Length ? all[layer] : null;
+
+            /// <summary>The model's files read with explicit parallel reads into the executor's staging (<see cref="TensorSharp.Runtime.GgufFile.TryCopyMappedRanges"/>);
+            /// false where a source is in none of its views.</summary>
+            public bool ReadMapped(IReadOnlyList<(IntPtr Source, long Bytes, IntPtr Destination)> reads)
+            {
+                try { return _m._gguf is { } gguf && gguf.TryCopyMappedRanges(reads, ConveyorReaders); }
+                catch (System.IO.IOException) { return false; }
+            }
+
+            /// <summary>Reads a conveyor keeps in flight: Magnitude's pread pool (16) and the A40 VM's NVMe knee (4 MB reads on 16
+            /// threads 11.3 GB/s cold, ioprobe in dsv41-gaps-report.md).</summary>
+            private const int ConveyorReaders = 16;
         }
 
         /// <summary>The route-tail skip's rank (0 off) and the tier share past which a layer computes every route

@@ -461,26 +461,35 @@ namespace TensorSharp.Models
             {
                 if (!TryForwardSlots(requestIds, tokens, starts, logits, null)) return false;
             }
+            catch (DeviceMemoryExhaustedException ex) when (ex.RowsRun != null)
+            {
+                // Some requests' rows ran before a piece found no memory: theirs are answered, the rest run again later.
+                for (int s = 0; s < logits.Length; s++)
+                    if (logits[s] != null && ex.RowsRun.GetValueOrDefault(requestIds[s]) == tokens[s].Length) TakeGreedyRow(s);
+                throw;
+            }
             finally
             {
                 _greedyLastRows = false;
             }
             ReplenishSpareSlot(tokens);
-            int vocab = Config.VocabSize;
-            for (int s = 0; s < logits.Length; s++)
+            for (int s = 0; s < logits.Length; s++) TakeGreedyRow(s);
+            return true;
+
+            void TakeGreedyRow(int s)
             {
                 float[] row = logits[s];
                 if (greedy != null && !greedy[s])
                 {
-                    if (row == null || row.Length != vocab)
+                    if (row == null || row.Length != Config.VocabSize)
                         throw new InvalidOperationException($"{Config.Architecture}: request {requestIds[s]} of a greedy-rows step came back without its logits.");
                     lastRowLogits[s] = row;
-                    continue;
+                    return;
                 }
                 if (row.Length == 1)
                 {
                     nextTokens[s] = (int)row[0];   // the id as its F32 value (exact below 2^24)
-                    continue;
+                    return;
                 }
                 // A step that ran off the graphs read the logits back: the first largest, as the device picks (over the
                 // suppressed tokens' -inf, as TokenSampler sets them).
@@ -492,7 +501,6 @@ namespace TensorSharp.Models
                     if (row[v] > row[best]) best = v;
                 nextTokens[s] = best;
             }
-            return true;
         }
 
         /// <summary>Set while a greedy step runs (<see cref="ForwardGreedy"/>): the graph steps' last-row heads end in a top-1.</summary>

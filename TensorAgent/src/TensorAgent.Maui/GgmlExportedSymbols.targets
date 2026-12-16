@@ -69,6 +69,7 @@
     <ReferenceNativeSymbol Include="TSGgml_DequantizeToF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DeviceCopyCacheResidentBytes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DeviceMemoryInfo" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_DeviceMemoryInfoOfRank" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DeviceRowsDownload" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DeviceRowsFree" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_DeviceRowsRegister" SymbolType="Function" />
@@ -187,6 +188,8 @@
     <ReferenceNativeSymbol Include="TSGgml_HostExpertRowsOai" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphBackendFusions" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostExpertRowsReluSquared" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostMoeInjectSeamFaults" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostMoeSeamGuards" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostReadBarrier" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostReadRows" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_IndexReductionF32" SymbolType="Function" />
@@ -237,11 +240,16 @@
     <ReferenceNativeSymbol Include="TSGgml_MoEFFNPrefillSwiGLUQuantF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeHotTierRegister" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeHotTierRelease" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoeHotTierSetPromptMode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeHotTierStats" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeHotTierTotalBytes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeTierPrefetchStats" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeMmSeamLayers" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeOffloadCounters" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoePromptColdCounters" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoeMappedSourceReadForTests" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoeWholeLayerPromptMode" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoeWholeLayerPromptStacks" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeRoutingCount" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeRoutingCounts" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeRoutingRecordDevice" SymbolType="Function" />
@@ -325,6 +333,8 @@
     <ReferenceNativeSymbol Include="TSGgml_SetOffloadableBudget" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SetRowInvariantDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SetVulkanDeviceIndex" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_SharedArenaBytes" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_SharedArenaBytesOfRank" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Shutdown" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SoftmaxF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_SoftmaxGradF32" SymbolType="Function" />

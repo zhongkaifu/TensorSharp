@@ -12,10 +12,12 @@
 // GPU time through MUL_MAT_ID (89 GB/s) and 16.2 ms in a 4-row verify window.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 struct ggml_tensor;
 struct ggml_backend;
+struct ggml_backend_buffer;
 
 namespace tsg { struct MoeHotTier; }
 
@@ -28,11 +30,13 @@ namespace tsm
     bool moe_supported(ggml_backend* backend, const tsg::MoeHotTier& tier, int hidden, int n_ff, int T, int n_used);
 
     // Encodes (and commits, without waiting) out[t] = sum over the held routes of row t, in route order, of
-    // weight * down(silu(gate x_t) * up x_t), x = moe_in [hidden, T], out = [hidden, T] F32. slots[i] is route i's tier
+    // weight * down(silu(gate x_t) * up x_t), x = moe_in [hidden, T], out = [hidden, T] F32 (with swiglu_limit > 0 DeepSeek
+    // V4.1's clamped SwiGLU: gate x_t <= limit, up x_t in [-limit, limit] before the product). slots[i] is route i's tier
     // slot, or -1 for a route the host computes. Both tensors must live in ggml-metal buffers. False with
     // set_last_error on a failure; nothing is committed then.
     bool moe_encode(ggml_backend* backend, const tsg::MoeHotTier& tier, const ggml_tensor* moe_in, ggml_tensor* out,
-                    int hidden, int n_ff, int T, int n_used, const std::int32_t* slots, const float* weights);
+                    int hidden, int n_ff, int T, int n_used, const std::int32_t* slots, const float* weights,
+                    float swiglu_limit = 0.0f);
 
     // ---- Seams on a shared event (Strata's host turns, metal/src/mtl_rt.mm run_graph_seg, over ggml's queue).
     //
@@ -56,7 +60,8 @@ namespace tsm
     bool seams_active();
     // Enqueues seam `seam`'s command buffer, right after the segment that ends at it.
     bool seams_enqueue(int seam, const tsg::MoeHotTier& tier, const ggml_tensor* moe_in, const ggml_tensor* sel_ids,
-                       const ggml_tensor* weights, ggml_tensor* out, int hidden, int n_ff, int T, int n_used);
+                       const ggml_tensor* weights, ggml_tensor* out, int hidden, int n_ff, int T, int n_used,
+                       float swiglu_limit = 0.0f);
     // Spins until the accelerator has finished the segment before `seam`, whose host turn then runs; false when a
     // command buffer failed.
     bool seams_wait(int seam);
@@ -161,11 +166,49 @@ namespace tsm
     bool moe_mm_supported(ggml_backend* backend, int gate_type, int up_type, int down_type, int hidden, int n_ff,
                           int n_expert, int n_used);
     // x / out F32 [hidden, T]; ids I32 and wts F32 [n_used, T]; gate / up [hidden, n_ff, n_expert], down [n_ff, hidden,
-    // n_expert]. wait: return only once the output is written. False with the last error set.
+    // n_expert]. wait: return only once the output is written. swiglu_limit > 0: DeepSeek V4.1's clamped SwiGLU (gate <=
+    // limit, up in [-limit, limit] before silu(gate) * up). False with the last error set.
     bool moe_mm_encode(ggml_backend* backend, const ggml_tensor* x, const ggml_tensor* ids, const ggml_tensor* wts,
                        const ggml_tensor* gate, const ggml_tensor* up, const ggml_tensor* down, ggml_tensor* out,
-                       int T, int hidden, int n_ff, int n_expert, int n_used, bool wait);
+                       int T, int hidden, int n_ff, int n_expert, int n_used, bool wait, float swiglu_limit = 0.0f);
     long long moe_mm_count();
+
+    // ---- A tiered layer's prompt span on the same grouped GEMM, its cold experts conveyed (Magnitude's prompt conveyor on
+    // unified memory; ggml_ops_moe_hot_tier.cpp host_moe_prompt_conveyor plans it). The host lays the span's (token, route)
+    // entries out as moe_mm_encode's plan would - each expert's entries in route order, padded to 16-row tiles - but with
+    // the experts in passes: first the ones the tier's slots hold, then the cold ones a group at a time, each tile naming
+    // its expert's index in the weights its pass reads (a tier slot, or a staging slot the host has just read the expert
+    // into). Each route's products are moe_mm_encode's (the same kernels on the same rows of the same expert bytes) and the
+    // combine sums every route of a row in route order once all passes ran, so the span answers bit for bit as moe_mm_encode
+    // over the layer's whole stacks. Q2_0 gate, up and down, as moe_mm_supported.
+    struct ConveyorPlan
+    {
+        const std::int32_t* tok = nullptr;     // [rows] each row's token, -1 on a padding row
+        const float* weight = nullptr;         // [rows] each row's route weight
+        const std::int32_t* pos = nullptr;     // [T * n_used] each entry's row
+        const std::int32_t* tiles = nullptr;   // [2 * n_tiles] (expert index in its pass's weights, first row)
+        int rows = 0, n_tiles = 0, T = 0, hidden = 0, n_ff = 0, n_used = 0;
+    };
+    // A pass's weights: Q2_0 gate / up / down rows in one ggml-metal buffer, expert e's at base + {gate, up, down}_off +
+    // e * {gu, gu, d}_stride. base is the host-visible address inside `buffer` the offsets count from.
+    struct ConveyorWeights
+    {
+        ggml_backend_buffer* buffer = nullptr;
+        const void* base = nullptr;
+        std::size_t bytes = 0;   // from base: the extent the pass may read
+        std::size_t gate_off = 0, up_off = 0, down_off = 0, gu_stride = 0, d_stride = 0;
+    };
+    // Writes the plan and commits the gather of x (F32 [hidden, T], a ggml-metal tensor) into the span's fp16 rows. False
+    // with the last error set (nothing is committed then).
+    bool conveyor_begin(ggml_backend* backend, const ggml_tensor* x, const ConveyorPlan& plan);
+    // Commits the gate/up and down GEMMs of tiles [tile_begin, tile_end) on `w`; returns the retained command buffer
+    // (wait_handle / release_handle), or null with the last error set.
+    void* conveyor_pass(ggml_backend* backend, const ConveyorWeights& w, int tile_begin, int tile_end, float swiglu_limit);
+    // Commits the combine into out (F32 [hidden, T], a ggml-metal tensor): each row's routes in route order. Without a wait:
+    // ggml-metal's queue runs it before the next segment, which reads out.
+    bool conveyor_end(ggml_backend* backend, ggml_tensor* out);
+    long long conveyor_count();
+
     // Drops moe_mm_encode's scratch (~0.8 GB at a 4096-row chunk of Flash Next): called once a prompt pass is done, so
     // decode does not carry it.
     void moe_mm_release();

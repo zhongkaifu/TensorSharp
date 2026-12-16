@@ -19,10 +19,12 @@ public sealed class BlockDraftCausalWidthTests
     private sealed class WidthRecordingHead : IDraftHead
     {
         public bool Causal;
+        public bool FitsWindow;
         public readonly List<int> Widths = new();
         public DraftHeadKind DraftHeadKind => DraftHeadKind.Block;
         public int DraftBlockSize => 15;
         public bool DraftBlockIsCausal => Causal;
+        public bool DraftBlockFitsWindow => Causal || FitsWindow;
         public int DraftBlock(int lastToken, float[] hPrev, int position, int[] draftOut, float[] confOut)
         {
             Widths.Add(draftOut.Length);
@@ -49,5 +51,24 @@ public sealed class BlockDraftCausalWidthTests
         // A causal (DSpine) block is drafted as wide as the step verifies; a non-causal (DFlash) block - whose rows
         // depend on the whole block - always at its trained width.
         Assert.Equal(causal ? new[] { 7, 15, 3, 7 } : new[] { 15, 15, 15, 15 }, head.Widths);
+    }
+
+    /// <summary>
+    /// A head whose block attends both ways but fits the verify window (<see cref="IDraftHead.DraftBlockFitsWindow"/>, a DFlash
+    /// drafter served as Magnitude serves it) drafts the execution's window every step - the same block whatever the step's
+    /// cap, so a request drafts alike alone and beside others - and the step takes the proposals it can verify.
+    /// </summary>
+    [Fact]
+    public void ABlockThatFitsTheWindowDraftsTheWindowEveryStep()
+    {
+        var head = new WidthRecordingHead { FitsWindow = true };
+        var spec = new BlockDraftSpeculator(head, 15, 7) { MinDraftProb = 0f };
+        foreach (int max in new[] { 7, 3, 1, 7 })
+        {
+            var drafts = new List<int>();
+            spec.Propose(new DraftContext { LastToken = 1, Position = 10, MaxTokens = max }, drafts);
+            Assert.Equal(Enumerable.Range(100, max), drafts);
+        }
+        Assert.Equal(new[] { 7, 7, 7, 7 }, head.Widths);
     }
 }

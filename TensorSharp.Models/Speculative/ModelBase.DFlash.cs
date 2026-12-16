@@ -226,6 +226,21 @@ namespace TensorSharp.Models
         /// <summary>Whether the target supports the trained mixer inputs of this causal DFlash2 companion.</summary>
         private protected virtual bool AllowsCausalDFlash2(GgufFile draft) => false;
 
+        /// <summary>The target's weighted entry RMSNorm of its token rows (Inkling 2's token_embd_norm), which a drafter's block
+        /// embedding takes too when it embeds with the target's table (Magnitude: DraftEmbedding::Target with EntryNorm::Rms), or
+        /// null. An unweighted entry norm (Muse-Glimmer's) is not a drafter's.</summary>
+        private protected virtual string DFlashEntryNormWeight => null;
+
+        /// <summary>The layers whose input each of <paramref name="draft"/>'s dflash.target_layers <paramref name="ids"/> taps, in
+        /// TensorSharp's numbering (llama.cpp's: id L is the stream entering layer L, id NumLayers the stream leaving the stack): the
+        /// ids, unless the target's family numbers its drafters' taps otherwise (Magnitude's qwen4exp and inkling2 families: id L
+        /// is the stream leaving layer L).</summary>
+        private protected virtual int[] DFlashTapLayers(GgufFile draft, int[] ids) => ids;
+
+        /// <summary>The stream leaving layer L for each id L below the trunk's layers (the input of L + 1, or the stream leaving the
+        /// stack), and an id of the trunk's layer count as it is: Magnitude's numbering, read as TensorSharp's.</summary>
+        private protected int[] TapsLeavingLayers(int[] ids) => Array.ConvertAll(ids, id => id < Config.NumLayers ? id + 1 : id);
+
         /// <summary>True when a usable DFlash drafter is attached to this model.</summary>
         public bool HasDFlash => _hasDFlash;
 
@@ -283,11 +298,39 @@ namespace TensorSharp.Models
                 return;
             }
             using var draft = draftFile;
-            var cfg = DFlashConfig.FromGguf(draft, AllowsCausalDFlash2(draft));
+            string drafterName = System.IO.Path.GetFileName(ggufPath);
+            DFlashConfig cfg;
+            try
+            {
+                cfg = DFlashConfig.FromGguf(draft, AllowsCausalDFlash2(draft));
+            }
+            catch (Exception e) when (e is InvalidOperationException or InvalidCastException or FormatException or OverflowException
+                && e is not ModelLoadRefusedException)
+            {
+                // The header is the drafter file's: whatever it lacks or misstates is the operator's to fix (a refusal, exit 2,
+                // one line), never a crash with a stack trace.
+                throw new ModelLoadRefusedException($"DFlash drafter '{drafterName}': {e.Message}", e);
+            }
+            // Tensors the drafter's graphs would never read are another drafter's (a learned mask, a recurrent Markov head, a
+            // corrector's layers): refused, not ignored.
+            if (cfg.UnreadTensors(draft) is { } unread)
+                throw new NotSupportedException($"DFlash drafter '{drafterName}' carries tensors TensorSharp's drafter does not implement: {unread}.");
+            if (DFlashTapLayers(draft, cfg.TargetLayerIds) is { } taps && !taps.AsSpan().SequenceEqual(cfg.TargetLayerIds))
+            {
+                cfg.UseTargetLayers(taps);
+                Console.WriteLine($"  DFlash: '{drafterName}' numbers its taps by the layer they leave; reading the inputs of layers " +
+                    $"[{string.Join(",", cfg.TargetLayerIds)}].");
+            }
+            // The vocabulary the drafter was exported against: the target's (Magnitude's check), or its head's padded rows.
+            if (cfg.VocabSize > 0 && cfg.VocabSize != Config.VocabSize && cfg.VocabSize != DFlashTargetHeadRows())
+                throw new NotSupportedException($"DFlash drafter '{drafterName}' records dflash.vocab_size {cfg.VocabSize}; the target's vocabulary is {Config.VocabSize}.");
             // A full-attention drafter attends the trunk's context through its ring (at most FullAttentionWindowCap rows).
             cfg.ServeFullAttention(MaxContextLength);
             if (cfg.FullAttention)
                 Console.WriteLine($"  DFlash: the drafter attends the whole history; served with a window of {cfg.SlidingWindow} positions (its ring's).");
+            else if (cfg.HasFullLayers)
+                Console.WriteLine($"  DFlash: the drafter's full-attention layers are served with a window of {cfg.SlidingWindow} positions (its ring's); " +
+                    "its sliding layers keep their own.");
 
             if (cfg.HiddenSize != Config.HiddenSize)
             {
@@ -690,6 +733,25 @@ namespace TensorSharp.Models
         /// overrides this.</summary>
         private protected virtual string DFlashTargetOutputWeightName
             => HasDFlashLinear("output.weight") ? "output.weight" : "token_embd.weight";
+
+        /// <summary>The target head's logits of <paramref name="rows"/> [n, vocab]: a head padded past the vocabulary (Inkling 2's)
+        /// gives its first Config.VocabSize columns, contiguous, so the per-op heads' row strides and scans stay the vocabulary's.</summary>
+        private Tensor DFlashHeadLogits(Tensor rows)
+        {
+            Tensor logits = LinearForward(rows, DFlashTargetOutputWeightName);
+            if (logits.DimensionCount != 2 || logits.Sizes[1] <= Config.VocabSize) return logits;
+            using (logits)
+            using (Tensor head = logits.Narrow(1, 0, Config.VocabSize))
+                return Ops.NewContiguous(head);
+        }
+
+        /// <summary>Rows of the target head the drafter reads (its padded vocabulary), or -1 when the model keeps it elsewhere.</summary>
+        private protected long DFlashTargetHeadRows()
+        {
+            string name = DFlashTargetOutputWeightName;
+            if (_quantWeights.TryGetValue(name, out QuantizedWeight q) && q != null) return q.Ne1;
+            return _weights.TryGetValue(name, out Tensor t) && t != null && t.DimensionCount == 2 ? t.Sizes[0] : -1;
+        }
 
         /// <summary>Called from the owning model's Dispose. The drafter's weights
         /// live in the shared dictionaries and are released by
@@ -1161,7 +1223,7 @@ namespace TensorSharp.Models
 
             // The TARGET's LM head, with NEITHER logit_scale NOR the tanh softcap:
             // llama.cpp's dflash graph ends at build_lora_mm(output, cur).
-            Tensor logits = LinearForward(cur, DFlashTargetOutputWeightName);
+            Tensor logits = DFlashHeadLogits(cur);
             cur.Dispose();
 
             // DSpark: every row's logits get the Markov bias chained from the
@@ -1334,8 +1396,9 @@ namespace TensorSharp.Models
             int rings = _dflashRingRows;
 
             // The FIRST query (position p) sees cached keys down to p - (n_swa - 1);
-            // later queries in the block see a strict subset, masked below.
-            int winStart = Math.Max(0, position - (cfg.SlidingWindow - 1));
+            // later queries in the block see a strict subset, masked below. Each layer reads its own window (a full-attention
+            // layer of a mixed drafter the ring's whole span).
+            int winStart = Math.Max(0, position - (cfg.LayerWindow(il) - 1));
             int w = position - winStart;
             int total = w + b;
 
@@ -1380,7 +1443,7 @@ namespace TensorSharp.Models
             qHeads.Dispose();
             gk.Dispose();
 
-            DFlashApplyWindowMask(scores, b, groupSize, kvHeads, w, total, position, winStart);
+            DFlashApplyWindowMask(scores, b, groupSize, kvHeads, w, total, position, winStart, cfg.LayerWindow(il), cfg.IsCausalLayer(il));
             if (cfg.HasAttentionSinks)
             {
                 // Sinks are extra softmax LOGITS (gpt-oss / ggml_soft_max_add_sinks),
@@ -1413,16 +1476,15 @@ namespace TensorSharp.Models
         /// (position + s) - (winStart + c) &gt;= n_swa. The block's own b columns
         /// are never masked when attention inside the block is non-causal; a
         /// block-causal drafter (<see cref="DFlashConfig.CausalBlock"/>) masks the
-        /// block columns past each query's own slot.
+        /// block columns past each query's own slot. <paramref name="swa"/> and <paramref name="causal"/> are the layer's
+        /// (<see cref="DFlashConfig.LayerWindow"/>, <see cref="DFlashConfig.IsCausalLayer"/>).
         /// </summary>
         private unsafe void DFlashApplyWindowMask(Tensor scores, int b, int groupSize, int kvHeads,
-            int w, int total, int position, int winStart)
+            int w, int total, int position, int winStart, int swa, bool causal)
         {
-            bool causal = _dflash.CausalBlock;
             if (w <= 0 && !causal)
                 return;
 
-            int swa = _dflash.SlidingWindow;
             Span<int> widths = stackalloc int[b];
             bool any = causal;
             for (int s = 0; s < b; s++)
@@ -1755,7 +1817,7 @@ namespace TensorSharp.Models
             int[] candIds = new int[gamma * k];
             float[] unary = new float[gamma * k];
             DFlashSlotTrace[] trace = DFlashTraceForTests ? new DFlashSlotTrace[gamma] : null;
-            using (Tensor logits = LinearForward(predRows, DFlashTargetOutputWeightName))
+            using (Tensor logits = DFlashHeadLogits(predRows))
             {
                 float* lp = GetFloatPtr(logits);
                 for (int e = 0; e < gamma; e++)
@@ -1959,6 +2021,8 @@ namespace TensorSharp.Models
                         ManagedQuantizedOps.DequantizeToFloat32Native(_dflashOwnEmbdType, _dflashOwnEmbd + (nint)(ids[i] * _dflashOwnEmbdRowBytes),
                             (IntPtr)(dst + (long)i * dim), dim);
                     }
+                if (_dflash is { EmbeddingScale: not 1f } scaled)
+                    for (long i = 0; i < values.LongLength; i++) values[i] *= scaled.EmbeddingScale;
                 var own = new Tensor(_allocator, DType.Float32, ids.Length, dim);
                 own.SetElementsAsFloat(values);
                 return own;
@@ -1966,6 +2030,16 @@ namespace TensorSharp.Models
             Tensor rows = Embedding(ids);
             if (_quantWeights.TryGetValue("token_embd.weight", out var weight) && weight.Scale != 1f)
                 Ops.Mul(rows, rows, weight.Scale);
+            // dflash.embedding_scale (the Nemotron-3.5-Bolt-E4B drafter's sqrt(hidden)): the block's rows times the drafter's
+            // factor, a separate product after the sidecar's so an unscaled drafter's rows are the bytes they were.
+            if (_dflash is { EmbeddingScale: not 1f } cfg)
+                Ops.Mul(rows, rows, cfg.EmbeddingScale);
+            if (DFlashEntryNormWeight is { } norm)
+            {
+                Tensor normed = RMSNormOp(rows, norm, Config.Eps);
+                rows.Dispose();
+                return normed;
+            }
             return rows;
         }
 

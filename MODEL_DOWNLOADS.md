@@ -40,7 +40,7 @@ Find GGUF downloads and compatible companion files, including multimodal project
 | Muse-Glimmer | Muse-Glimmer-30B (dense, image-capable) | [unsloth/Muse-Glimmer-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF) — e.g. `Muse-Glimmer-30B-UD-Q4_K_XL.gguf` or `Muse-Glimmer-30B-Q8_0.gguf`; `general.architecture` = `muse-glimmer` / `muse_glimmer`. Image input requires `mmproj-Muse-Glimmer-30B-Q8_0.gguf` (same repo): the CLI finds it beside the model when you pass `--image`, and the server needs it named with `--mmproj`. Optional speed artifacts: the DFlash block drafter `dflash-kquant.gguf` (same repo) or the newer DFlash2 drafter [z-lab/Muse-Glimmer-30B-DFlash2-GGUF](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2-GGUF) (prefer `-Q4_K_M` on a 16 GB card — see the note on drafter size in [speculative_decoding.md](docs/speculative_decoding.md#what-to-expect)), loaded with `--draft-model` for lossless speculative decoding — pass no sampler flags, it needs plain greedy |
 | Muse Spark | Muse-Spark-Open-816B-A42B (816B-A42B MoE, image-capable) | [unsloth/Muse-Spark-Open-816B-A42B-GGUF](https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF) — one subdirectory per quant, each a multi-shard set: `UD-IQ3_XXS/` is eight shards, 317 GiB (the measured quant), `UD-Q3_K_XL/` is ten shards, 374 GiB, and `UD-Q4_K_XL/` is twelve. Keep every shard of a quant in one directory and point `--model` at any of them; later shards hold only split metadata and are not standalone models. `general.architecture` = `muse-spark` / `muse_spark`. Image input needs `mmproj-Q8_0.gguf` (2.2 GB, repo root) named with `--mmproj`; a Muse-Glimmer-30B projector has a different output width and is rejected. The measured profile used ten 46 GB A40s with every expert in GPU memory (see the run block below). There is no drafter: speculation is the weight-free n-gram one |
 | MiniMax-M3.1 | MiniMax-M3.1-Flash (428B-A23B MoE, image-capable, `minimax-m3`) | [unsloth/MiniMax-M3.1-Flash-GGUF](https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF) — `UD-Q4_K_XL/` is seven shards, 249,402,105,310 bytes (232.3 GiB); point `--model` at the `-00001-of-00007` shard. The repository is marked work in progress and publishes no mmproj or DSpark drafter yet: convert both from [MiniMaxAI/MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash) with the converter of [unslothai/llama.cpp PR #320](https://github.com/unslothai/llama.cpp/pull/320) (`minimax-m31` @ `ef8f94cc`), which needs only the configuration/tokenizer files, safetensors shards 13 and 48 (the vision tower) and `dspark/` — `mmproj-MiniMax-M3.1-Flash-BF16.gguf` (1.74 GB, `--mmproj`) and `MiniMax-M3.1-Flash-DSpark-BF16.gguf` (3.93 GB, `--draft-model`); recipe in the [model card](docs/models/minimax-m3.md#make-the-vision-projector-and-the-dspark-drafter). Runs on `ggml_cuda` only and needs an explicit `--layer-split N` or `--tp N` (the measured setup is eight 46 GB A40s) |
-| DeepSeek V4.1 | DeepSeek-V4.1-Flash (`deepseek41`, 384 routed experts) | [smalinin/DeepSeek-V4.1-Flash-GGUF](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF/tree/d1de55c19f95172c882906cc83c0e55932d26a63/Q2_K-Q5) at revision `d1de55c19f95172c882906cc83c0e55932d26a63` — ten `Q2_K-Q5/` shards, 335,382,014,624 bytes (312.349 GiB), with Q5_K Engram tables and restored F32 mHC/BF16 Engram gates. Keep all shards together and point `--model` at the first. The original seven-shard vcruz Q2 has a known sensitive-tensor quantization issue and is not recommended. The repaired headers and all ten full-file hashes have been verified; on the native engine removed in stage S11, bounded plain/DSpark text/image HTTP probes passed on two-GPU layer split and routed-expert TP, through EOS with clean shutdown. Separate 24-token plain/DSpark text/image pairs matched token IDs and `max_tokens` finishes in both modes, with active DSpark and clean exit; these bounded continuations are separate from the HTTP EOS checks. Image DSpark was slower in both measured pairs. Short repeated warm text controls also completed: one warmup and three measured 69-prompt/24-output-token pairs per mode, with exact token IDs and finishes, active DSpark, and clean exit. The small sample and heavy paging limit these results; no broad quality/performance, speedup, multi-node execution, or full-model TP qualification is claimed. Verify hashes for each new download. Engram weights and hash constants are already embedded in the GGUF; no Engram preparation or separate Engram file is needed. `eng/dsv41-prepare-vision.py` builds the optional ~970 MB vision companion that `--mmproj` needs for images and video. V4.1 runs on the shared decoder runtime on every backend: `ggml_cuda` is the serving backend and the only one measured with a full checkpoint (unsloth's 1017 `UD-IQ2_XXS`; this repaired package has not been measured on the runtime), and `ggml_cpu` and `cpu` are correctness and portability paths. Vision and a `deepseek41-dspark` or 1017 `dflash` drafter (`--draft-model`) work on every backend; V4 drafters are rejected. Full recipe and checkpoint hashes: [deepseek41.md](docs/models/deepseek41.md) |
+| DeepSeek V4.1 | DeepSeek-V4.1-Flash-1214 (`deepseek41`, 384 routed experts) | [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/d84dcdef7b153330554f89c54070152486b12b8f/UD-Q2_K_XL) at revision `d84dcdef7b153330554f89c54070152486b12b8f`. The seven `UD-Q2_K_XL` shards contain Q5_K Engram. [The preset](config/deepseek-v4.1-flash.json) downloads the shards, `mmproj-BF16.gguf` for vision, and the Q8_0 DSpark drafter for speculative decoding. All nine files total 343.74 GB. [Historical measurements](docs/models/deepseek41.md#measured-on-real-weights) |
 | GLM 5.x | GLM-5.2 (744B-A40B MoE, embedded NextN MTP) | [unsloth/GLM-5.2-GGUF](https://huggingface.co/unsloth/GLM-5.2-GGUF) — one subdirectory per quant (`UD-Q4_K_XL/`, `UD-IQ2_XXS/`, …), each a multi-shard set; point `--model` at the `-00001-of-` shard. **Text only** — GLM-5.3-Flash, two rows down, is the one that takes images; the GLM-5.3 row in between is text-only as well. These GGUFs already carry the NextN block for `--spec` — unlike Qwen 3.6 there is no separate MTP repo to pick |
 | GLM 5.x | GLM-5.3 (`glm-dsa`, 256 routed experts, text only) | [unsloth/GLM-5.3-GGUF](https://huggingface.co/unsloth/GLM-5.3-GGUF) — one subdirectory per quant (`UD-Q2_K_XL/`, …), each a multi-shard set; point `--model` at the `-00001-of-` shard. `general.architecture` = `glm-dsa`, and the block shape matches GLM-5.2 (79 blocks — 78 trunk plus one NextN — 256 routed experts top-8, MLA with the lightning indexer, rope base 8e6), so it loads on the existing GLM-5.2 path with nothing new to enable. **Text only** — this repo publishes no mmproj at all, unlike the Flash one below. It does carry the NextN block for `--spec`, but `blk.78` ships no `nextn.shared_head_head.weight` of its own, so the draft block borrows the trunk's LM head — which is column-parallel under `--tp N`. The loader refuses to draft from one rank's strip of the vocabulary and says so on stderr, so `--spec` is engaged with **single-device or layer-split placement**; use `--layer-split N` for N local GPUs and do not enable tensor parallelism |
 | GLM 5.x | GLM-5.3-Flash (320B, 288 routed experts, text + image) | [unsloth/GLM-5.3-Flash-GGUF](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) — one subdirectory per quant (`UD-Q2_K_XL/`, …), each a multi-shard set; point `--model` at the `-00001-of-` shard. `general.architecture` = `glm5next`, and it loads through the same native executor as GLM-5.2. Unlike 5.2 it **takes images**: `mmproj-BF16.gguf` (the GLM-OCR ViT, same repo) enables `--image`, multi-image prompts and multi-turn image sessions. Its NextN/MTP block remains unavailable; weight-free n-gram speculation uses `--spec --spec-type ngram`. Use `--layer-split N` for whole-layer placement across N local GPUs; on GGML GPU backends, `--tp N` selects native local/single-process tensor parallelism. With neither mode configured, the default is one device |
@@ -68,11 +68,8 @@ Find GGUF downloads and compatible companion files, including multimodal project
 
 DSpark is DeepSeek's block speculative-decoding drafter: a separate GGUF passed with
 `--draft-model`, and greedy output is unchanged because the trunk verifies every block.
-DeepSeek V4.1 accepts a `deepseek41-dspark` drafter or the `dflash` file unsloth publishes
-with the 1017 GGUFs, on every backend
-([deepseek41.md](docs/models/deepseek41.md#prepare-the-optional-dspark-companion)). The
-DeepSeek V4 (`mtp.*`) drafters for the 0731 release went with DeepSeek V4 support, which
-was removed on 2026-12-04.
+The [DeepSeek V4.1 Flash 1214 preset](config/deepseek-v4.1-flash.json) includes the matching Q8_0 DSpark drafter.
+See the [model card](docs/models/deepseek41.md#measured-on-real-weights) for historical measurements.
 
 **DSpark drafters for Gemma 4 are NOT supported yet.** DeepSeek also released
 DSpark drafters for Gemma 4, and community GGUF conversions exist, but they are a
@@ -109,50 +106,13 @@ The `hf download` commands need the Hugging Face CLI (`pip install -U huggingfac
 echo "Give me three facts about the Moon." > prompt.txt
 ```
 
-**DeepSeek V4.1 Flash** — 384 routed experts, served on `ggml_cuda`, uses the Engram metadata embedded in the GGUF ([smalinin/DeepSeek-V4.1-Flash-GGUF](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF/tree/d1de55c19f95172c882906cc83c0e55932d26a63/Q2_K-Q5))
+**DeepSeek V4.1 Flash 1214** (`UD-Q2_K_XL`)
 
 ```bash
-# Repaired Q2_K/Q5_K: ten shards, 312.349 GiB. Headers and all ten full-file
-# hashes verified; bounded plain/DSpark text/image HTTP probes passed on layer2
-# and experimental routed-expert TP2, through EOS with clean shutdown.
-# Separate 24-token text/image pairs matched token IDs and max_tokens finishes in both
-# modes, with active DSpark and clean exit. These are bounded continuations, not EOS checks.
-# Image DSpark was slower. Warm text controls completed: one warmup and three measured
-# 69-prompt/24-output-token pairs per mode, exact IDs/finishes, active DSpark, clean exit.
-# Small sample and heavy paging; no broad quality/performance, speedup, multi-node, or full-model TP claim.
-python3 -m venv /tmp/dsv41-tools
-/tmp/dsv41-tools/bin/python -m pip install huggingface_hub
-/tmp/dsv41-tools/bin/hf download smalinin/DeepSeek-V4.1-Flash-GGUF \
-    --revision d1de55c19f95172c882906cc83c0e55932d26a63 \
-    --include "Q2_K-Q5/DeepSeek-V4.1-Flash-EngramQ5-Q2_K-*.gguf" --local-dir models/deepseek41-q2-q5
-
-# Before continuing, verify all ten complete-file SHA-256 values in
-# docs/models/deepseek41.md (use the local download directory above).
-# Engram constants are embedded; no separate Engram preparation is needed.
-
-# Optional: the ~970 MB vision companion that --mmproj needs for images and video
-/tmp/dsv41-tools/bin/python -m pip install numpy==2.0.2 gguf
-/tmp/dsv41-tools/bin/python eng/dsv41-prepare-vision.py models/deepseek41-q2-q5/Q2_K-Q5 \
-    --parent-model models/deepseek41-q2-q5/Q2_K-Q5/DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00001-of-00010.gguf \
-    --repository deepseek-ai/DeepSeek-V4.1-Flash \
-    --revision dba1be0a40aa45a94ad051997016db3960a90277
-
-dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll \
-    --model models/deepseek41-q2-q5/Q2_K-Q5/DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00001-of-00010.gguf \
-    --mmproj models/deepseek41-q2-q5/Q2_K-Q5/deepseek41.vision.gguf \
-    --backend ggml_cuda --layer-split 8 --port 5000
+dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/deepseek-v4.1-flash.json
 ```
 
-`--layer-split N` selects whole-layer placement across N local GPUs, `--tp N`
-tensor parallelism, and both together the hybrid.
-Add `--n-cpu-moe N` when the weights and context do not fit. Python is needed for
-the Hugging Face download CLI and optional vision preparation; inference needs no Python.
-For text-only serving, omit the vision commands and `--mmproj`. The [model card](docs/models/deepseek41.md#prepare-the-optional-dspark-companion) also gives the pinned official V4.1 DSpark conversion and its validation limits.
-
-`--backend cpu` runs V4.1 as the shared runtime's graphs on the managed executor (no ggml,
-no native library, no GPU), with the same features as the other backends; like `ggml_cpu`
-it is a correctness and portability path, and no throughput, load time or resident
-footprint has been measured for a full checkpoint on it.
+The preset downloads the seven model shards, the BF16 vision projector, and the Q8_0 DSpark drafter. It verifies newly downloaded files against their pinned SHA-256 hashes. The full download is 343.74 GB. The default backend is `ggml_cuda`. Choose `--layer-split N` or `--tp N` for your GPU setup. The 1214 check covered GGUF headers and file identities. Real-weight measurements for earlier checkpoints are in the [model card](docs/models/deepseek41.md#measured-on-real-weights).
 
 **GLM 5.x** — GLM-5.3 (`glm-dsa`), 256 routed experts, text only, embedded NextN block ([unsloth/GLM-5.3-GGUF](https://huggingface.co/unsloth/GLM-5.3-GGUF))
 

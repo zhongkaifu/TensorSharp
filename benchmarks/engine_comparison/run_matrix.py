@@ -210,6 +210,8 @@ def _run_cell(server, engine_id, backend, model, scenario_id, max_tokens,
     res.ttft_ms = round(m["ttft_ms"], 1)
     res.prefill_tps = round(m["prefill_tps"], 1)
     res.decode_tps = round(m["decode_tps"], 1)
+    res.stream_decode_tps = round(m.get("stream_decode_tps", 0.0) or 0.0, 1)
+    res.server_decode_tps = round(m.get("server_decode_tps", 0.0) or 0.0, 1)
     res.aggregate_decode_tps = round(m.get("aggregate_decode_tps", m["decode_tps"]), 1)
     res.requests_ok = int(m.get("requests_ok", 1))
     res.total_wall_ms = round(m["total_wall_ms"], 1)
@@ -569,6 +571,8 @@ def main():
         elif engine_id == "llamacpp" and not config.llama_server_exe_for(backend).exists():
             missing = (f"llama-server for backend '{backend}' not found: "
                        f"{config.llama_server_exe_for(backend)}")
+        elif engine_id == "magnitude" and (config.MAGNITUDE_ENGINE is None or not config.MAGNITUDE_ENGINE.exists()):
+            missing = f"magnitude-engine not found: {config.MAGNITUDE_ENGINE} (paths.magnitude_engine)"
         if missing:
             print(f"    SKIP group: {missing}")
             for c in cells:
@@ -661,7 +665,8 @@ def main():
                 agg = (f"  agg={res.aggregate_decode_tps:7.1f} t/s"
                        f"  ok={res.requests_ok}/{conc}" if conc > 1 else "")
                 print(f"    {scenario_id:14s} c={conc:<3d} {res.status:7s}  "
-                      f"prefill={res.prefill_tps:7.1f} t/s  decode={res.decode_tps:6.1f} t/s{agg}  "
+                      f"prefill={res.prefill_tps:7.1f} t/s  decode={res.decode_tps:6.1f} t/s "
+                      f"(stream {res.stream_decode_tps:6.1f}, server {res.server_decode_tps:6.1f}){agg}  "
                       f"ttft={res.ttft_ms:7.0f}ms  wall={wall:5.1f}s{extra}  {res.detail[:50]}",
                       flush=True)
 
