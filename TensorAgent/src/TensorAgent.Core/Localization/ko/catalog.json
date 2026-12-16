@@ -66,7 +66,7 @@
   "catalog.lfm3Omni.notes": "Liquid의 옴니 모델입니다. 이미지, 동영상, 오디오를 입력받아 텍스트를 출력하며 사고 모드는 없습니다. 필수 프로젝터에 음성 생성기도 들어 있습니다. '답변 읽어 주기'를 켜면 답변이 생성되는 동안 듣고, 다시 재생하고, 오디오를 저장할 수 있습니다. 카탈로그 메타데이터는 확인되었으나 TensorAgent 추론은 아직 검증되지 않았습니다.",
   "catalog.extended.deepseek41.notes": "Q5_K Engram이 포함된 UD-Q2_K_XL 분할 파일 7개로 구성됩니다. 선택 사항인 BF16 mmproj로 이미지를 이해할 수 있습니다. 선택 사항인 Q8_0 DSpark 초안 모델로 추측 디코딩을 사용할 수 있습니다. 전체 가중치를 사용한 TensorAgent 추론은 아직 검증되지 않았습니다.",
   "catalog.extended.glm.notes": "텍스트 전용이며 모든 분할 파일이 필요합니다. NextN이 내장되어 별도 초안 다운로드가 필요 없습니다. GLM 5.3 NextN에는 단일 장치나 레이어 분할이 필요하며 앱 기본값은 n-gram 추측입니다. 카탈로그 메타데이터는 확인되었으나 TensorAgent 추론은 아직 검증되지 않았습니다.",
-  "catalog.extended.glmFlash.notes": "모든 분할 파일이 필요합니다. GLM-OCR 시각 프로젝터는 선택 사항입니다. 별도의 NextN/MTP 블록은 지원되지 않습니다. 카탈로그 메타데이터는 확인되었으나 TensorAgent 추론은 아직 검증되지 않았습니다.",
+  "catalog.extended.glmFlash.notes": "모든 분할 파일이 필요합니다. GLM-OCR 시각 프로젝터는 선택 사항입니다. 카탈로그 메타데이터는 확인되었으나 TensorAgent 추론은 아직 검증되지 않았습니다.",
   "catalog.extended.diffusionGemma.notes": "확산 방식으로 텍스트를 생성합니다. 원본 저장소의 선택적 safetensors 분할 파일이 시각 기능을 제공합니다. 오디오, 비디오, 도구 호출은 지원되지 않습니다. 카탈로그 메타데이터는 확인되었으나 TensorAgent 추론은 아직 검증되지 않았습니다.",
   "catalog.extended.wanText.notes": "텍스트로 무음 비디오를 생성합니다. 필수 UMT5 텍스트 인코더와 해당 Wan 2.1 VAE가 포함됩니다. 카탈로그 메타데이터는 확인되었으나 TensorAgent 추론은 아직 검증되지 않았습니다.",
   "catalog.extended.wanBase.notes": "텍스트나 이미지로 무음 비디오를 생성하는 기본 모델입니다. 전체 생성 과정은 Turbo보다 훨씬 느립니다. 해당 Wan 2.2 VAE와 UMT5 인코더가 포함됩니다. 카탈로그 메타데이터는 확인되었으나 TensorAgent 추론은 아직 검증되지 않았습니다.",
