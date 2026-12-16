@@ -510,8 +510,12 @@ namespace TensorSharp.Models
                     throw new InvalidOperationException($"{Family}: KDA layer {l} has no conv kernels.");
             }
             foreach (string name in names)
-                if (!HasWeight(name) && !HasAbsorbed(name)) throw new InvalidOperationException($"{Family} is missing '{name}'.");
+                if (!HasWeight(name) && !HasAbsorbed(name) && LoadsHere(name)) throw new InvalidOperationException($"{Family} is missing '{name}'.");
         }
+
+        /// <summary>Whether this process loads <paramref name="name"/>: a node of a multi-node layer split loads only its own layers,
+        /// the embedding on the first stage and the head on the last (StandardDecoderModel.ShouldLoadWeight).</summary>
+        private bool LoadsHere(string name) => !_gguf.Tensors.TryGetValue(name, out GgufTensorInfo info) || ShouldLoadWeight(info);
 
         public override void Dispose()
         {

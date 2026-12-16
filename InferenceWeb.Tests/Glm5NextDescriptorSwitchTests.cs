@@ -16,8 +16,8 @@ namespace InferenceWeb.Tests;
 /// Stage S10 of docs/design/glm53flash-unified.md: the <c>glm5next</c> descriptor builds the shared runtime's family
 /// (<see cref="Glm5NextRuntimeModel"/>) with the shared runtime's serving contract, except on the lanes
 /// <see cref="GlmDsaArchitecture.LegacyHolds"/> keeps on the legacy <see cref="GlmDsaModel"/> until their gates close (section
-/// 7.11, D80): there a load the legacy serves builds the legacy, and what only the runtime serves (tensor parallelism and host
-/// experts on <c>--backend cuda</c>, the hybrid) builds the runtime. The legacy stays reachable otherwise only through the
+/// 7.11, D80): there a load the legacy serves builds the legacy, and what only the runtime serves (the hybrid) builds the
+/// runtime. The legacy stays reachable otherwise only through the
 /// oracle seam (<see cref="GlmDsaArchitecture.CreateLegacyModel"/>), which no host reaches.
 /// </summary>
 public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : IDisposable
@@ -31,7 +31,7 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
 
     /// <summary>The held lanes, as section 7.11 records them. A lane leaves when the coordinator releases it (its gates
     /// closed): delete its row here and in <see cref="GlmDsaArchitecture.LegacyHolds"/> together. A lane is never added.</summary>
-    private static readonly string[] HeldLanes = { "ggml_vulkan", "cuda (direct CUDA)", "ggml_cuda multi-node" };
+    private static readonly string[] HeldLanes = { "ggml_vulkan", "ggml_cuda multi-node" };
 
     [Fact]
     public void TheHoldListIsTheRecordedOne()
@@ -79,9 +79,9 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
     [InlineData(BackendType.GgmlVulkan, 4, 1, true)]
     [InlineData(BackendType.GgmlVulkan, 1, 4, true)]
     [InlineData(BackendType.GgmlVulkan, 2, 2, false)]
-    // --backend cuda: held on one device and under --layer-split (the direct-CUDA engine's placements); --tp has no legacy.
-    [InlineData(BackendType.Cuda, 1, 1, true)]
-    [InlineData(BackendType.Cuda, 1, 4, true)]
+    // --backend cuda: released (its cold-load gate closed, S6c D72): the runtime family whatever the placement.
+    [InlineData(BackendType.Cuda, 1, 1, false)]
+    [InlineData(BackendType.Cuda, 1, 4, false)]
     [InlineData(BackendType.Cuda, 4, 1, false)]
     [InlineData(BackendType.Cuda, 2, 2, false)]
     public void EachLaneBuildsItsModel(BackendType backend, int tp, int stages, bool legacy)
@@ -91,8 +91,8 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
         Assert.Equal(legacy, hold != null);
     }
 
-    /// <summary>Host experts: the legacy direct-CUDA engine keeps every expert in VRAM, so <c>--backend cuda --n-cpu-moe</c>
-    /// builds the runtime; ggml_vulkan's legacy serves them and stays held.</summary>
+    /// <summary>Host experts: <c>--backend cuda --n-cpu-moe</c> builds the runtime (the lane is released); ggml_vulkan's legacy
+    /// serves them and stays held.</summary>
     [Fact]
     public void HostExpertsOnAHeldLaneGoWhereTheyAreServed()
     {
@@ -164,14 +164,14 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
         Assert.IsType<Glm5NextRuntimeModel>(model);
     }
 
-    /// <summary>The direct-CUDA lane is held: <c>--backend cuda</c> on one device builds the legacy engine.</summary>
+    /// <summary>The direct-CUDA lane is released (S6c D72): <c>--backend cuda</c> builds the runtime family.</summary>
     [CudaFact]
-    public void TheHeldCudaLaneBuildsTheLegacyEngine()
+    public void TheCudaLaneBuildsTheRuntimeFamily()
     {
         Directory.CreateDirectory(_dir);
         string path = GlmDsaSyntheticModelBuilder.WriteGlm5NextCudaFixture(Path.Combine(_dir, "glm5next-cuda.gguf"));
         using ModelBase model = ModelBase.Create(path, BackendType.Cuda);
-        Assert.IsType<GlmDsaModel>(model);
+        Assert.IsType<Glm5NextRuntimeModel>(model);
     }
 
     private sealed class Group(int degree, int nodes) : ITensorParallelGroup

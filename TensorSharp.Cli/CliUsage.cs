@@ -488,7 +488,7 @@ namespace TensorSharp.Cli
                     "by itself. Engages on --input, --input-jsonl, --multi-turn-jsonl and --interactive. Not " +
                     "available under --tp N>1 on a checkpoint whose draft block borrows the trunk's LM head, " +
                     "which includes GLM-5.2 and GLM-5.3 non-Flash. GLM-5.3 Flash loads its NextN head only when it drafts " +
-                    "with it; on ggml_vulkan and --backend cuda, which still run its previous engine, use " +
+                    "with it; on ggml_vulkan, which still runs its previous engine, use " +
                     "--spec --spec-type ngram. Default: off; env TS_SPEC.",
                     "--model GLM-5.2-UD-IQ2_XXS-00001-of-00006.gguf --backend ggml_cuda --spec --chat"),
                 new OptionHelp("--spec-type <name>",

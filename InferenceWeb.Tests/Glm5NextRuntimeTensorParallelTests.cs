@@ -11,6 +11,7 @@ using System.IO;
 using System.Linq;
 using TensorSharp;
 using TensorSharp.GGML;
+using TensorSharp.Distributed;
 using TensorSharp.Models;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
@@ -345,6 +346,38 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
         Assert.True(runs[0].Drafted > 0 && runs[0].Verify > 0, "one device drafted nothing: the check would not show a difference");
         Assert.True(runs[1].Follows, "tp 2: the draft layer does not follow the prompt (it restarts after it)");
         Assert.Equal((runs[0].Drafted, runs[0].Accepted, runs[0].Verify), (runs[1].Drafted, runs[1].Accepted, runs[1].Verify));
+    }
+
+    /// <summary>
+    /// Multi-node placements of the runtime family (D81: held on the legacy until they run), two nodes in this process on the
+    /// managed backend (MultiNodeGraphPipelineTests.RunNodes: TCP between the nodes, the driver's script, the worker's loop): a
+    /// layer split of one stage a node answers as one device, bit for bit. Before S10's fix a node loaded only its own weights (the
+    /// embedding on the first stage, the head on the last) but the family's weight check asked for both on every node. (Multi-node
+    /// tensor parallelism takes at least two ranks a node on the shared runtime, four global ranks: the synthetic fixtures' two KDA
+    /// heads do not split four ways; the VM runs it on the real model.)
+    /// </summary>
+    [Theory]
+    [InlineData("g5n/sparse", "ls")]
+    [InlineData("g5n-f32/decode", "ls")]
+    public void TwoNodesMatchOneProcessOnTheManagedBackend(string caseName, string mode)
+    {
+        Glm5NextGoldens.CaseSpec spec = Spec(caseName);
+        string path = Glm5NextGoldens.WriteFixture(spec.Fixture, _dir);
+        IDisposable Settings() => KvCacheDtypeConfig.ForCurrentFlowInTests(Glm5NextRuntimeGoldensTests.CacheDtype(BackendType.Cpu));
+        Glm5NextGoldens.Result local;
+        using (Settings())
+        using (ModelBase model = GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.Cpu))
+            local = spec.Script(model);
+        using var harness = new MultiNodeGraphPipelineTests(output);
+        Glm5NextGoldens.Result nodes = harness.RunNodes(path, 2,
+            (node, endpoints) => new DistributedLayerSplitGroup(new SimulatedDeviceGroup(1), node, endpoints, 1, 0),
+            (p, group) => GlmDsaArchitecture.CreateRuntimeModel(p, BackendType.Cpu, 1, group),
+            Settings, driver => spec.Script(driver));
+        Assert.Equal(local.Outputs.Count, nodes.Outputs.Count);
+        for (int i = 0; i < local.Outputs.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(local.Outputs[i]) == MuseGlimmerGoldens.Sha(nodes.Outputs[i]),
+                $"{caseName} two nodes ({mode}) output {i}: relL2 {MuseGlimmerGoldens.Distance(local.Outputs[i], nodes.Outputs[i]).RelL2:E3} from one process");
+        output.WriteLine($"{caseName} two nodes ({mode}): {local.Outputs.Count} outputs bit-equal to one process");
     }
 
     /// <summary>The hybrid (2 whole-layer stages of 2 ranks) on the managed backend, by the same rules.</summary>

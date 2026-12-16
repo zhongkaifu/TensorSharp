@@ -343,7 +343,7 @@ namespace TensorSharp.Server.Host.Hosting
                     "Needed for a drafter EMBEDDED in the checkpoint (the NextN block of Qwen 3.6, Qwen 3.8 27B, " +
                     "GLM-5.2 and GLM-5.3, Flash included), which pages extra weights into VRAM, and for --spec-type ngram, " +
                     "which needs no draft-head weights. GLM-5.3 Flash loads its NextN block only when it drafts with it; " +
-                    "on ggml_vulkan and --backend cuda, which still run its previous engine, it drafts with ngram only. A " +
+                    "on ggml_vulkan, which still runs its previous engine, it drafts with ngram only. A " +
                     "drafter named on --draft-model engages by itself. Engages for solo (non-concurrent) " +
                     "sequences. Default: off.",
                     "--spec"),
