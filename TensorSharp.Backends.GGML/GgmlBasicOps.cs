@@ -1285,6 +1285,12 @@ namespace TensorSharp.GGML
         public static void SetDeviceCopyBudget(long bytes) => GgmlNative.SetDeviceCopyBudget(bytes);
         public static bool TryGetDeviceMemoryInfo(out long freeBytes, out long totalBytes)
             => GgmlNative.TryGetDeviceMemoryInfo(out freeBytes, out totalBytes);
+        /// <summary>The free and total bytes of the device of <paramref name="rank"/> (a mesh's tensor-parallel rank or layer-split
+        /// stage, by its GGML device slot: <c>GgmlAllocator.DeviceId</c>), without moving the calling thread's active rank: ggml_cuda's
+        /// cudaMemGetInfo, ggml_vulkan's VRAM heap budget (ggml_ops_vulkan_memory.cpp), else ggml's report. False where the rank has
+        /// no backend or the device cannot say.</summary>
+        public static bool TryGetDeviceMemoryInfo(int rank, out long freeBytes, out long totalBytes)
+            => GgmlNative.TryGetDeviceMemoryInfo(rank, out freeBytes, out totalBytes);
         public static bool TryRegisterPinnedHostBuffer(IntPtr ptr, long bytes)
             => GgmlNative.TryRegisterPinnedHostBuffer(ptr, bytes);
         public static void UnregisterPinnedHostBuffer(IntPtr ptr) => GgmlNative.UnregisterPinnedHostBuffer(ptr);
@@ -2139,6 +2145,30 @@ namespace TensorSharp.GGML
             catch (EntryPointNotFoundException) { return 0; }
         }
 
+        /// <summary>The device bytes the shared compute arenas of the active device hold now (diagnostics): the one-shot
+        /// graphs' reused allocator (a prompt step's arena), the per-op reuse buffer, the MoE-offload streaming graphs'
+        /// allocator, and the graph slots' kept arenas; zeros where the native library predates the export.</summary>
+        public static unsafe (long Prompt, long PerOp, long MoeStream, long Kept) SharedArenaBytes()
+        {
+            long* values = stackalloc long[4];
+            try
+            {
+                if (GgmlNative.TSGgml_SharedArenaBytes(values, 4) < 4) return default;
+            }
+            catch (EntryPointNotFoundException) { return default; }
+            return (values[0], values[1], values[2], values[3]);
+        }
+
+        /// <summary><see cref="SharedArenaBytes()"/> of the device of <paramref name="rank"/> (a mesh's tensor-parallel rank or
+        /// layer-split stage, by its GGML device slot), the calling thread's active rank unchanged; zeros where that rank has no
+        /// backend.</summary>
+        public static unsafe (long Prompt, long PerOp, long MoeStream, long Kept) SharedArenaBytes(int rank)
+        {
+            long* values = stackalloc long[4];
+            if (GgmlNative.TSGgml_SharedArenaBytesOfRank(rank, values, 4) < 4) return default;
+            return (values[0], values[1], values[2], values[3]);
+        }
+
         /// <summary>Process totals of MoE expert offload (TSGgml_MoeOffloadCounters): tier hits, window reads, host
         /// overflow routes, background reads, adaptive swaps, host kernel ns, host kernel calls, host-computed slots,
         /// explicit expert I/O bytes. Monotonic; touches no backend.</summary>
@@ -2149,6 +2179,71 @@ namespace TensorSharp.GGML
                 GgmlNative.TSGgml_MoeOffloadCounters(p, values.Length);
             return values;
         }
+
+        /// <summary>Process totals of the prompt-width cold-route split (TSGgml_MoePromptColdCounters): spans, routes on the
+        /// host, routes on the device, experts on the host, experts streamed to the device, their bytes. Monotonic.</summary>
+        public static unsafe long[] MoePromptColdCounters()
+        {
+            var values = new long[6];
+            fixed (long* p = values)
+                GgmlNative.TSGgml_MoePromptColdCounters(p, values.Length);
+            return values;
+        }
+
+        /// <summary>Test seam: the prompt-width cold-route split's mode for the tier of the layer whose gate stack is at
+        /// <paramref name="gate"/> (0 off, 1 split, 2 host, 3 device, -1 the default). False when it has no tier.</summary>
+        public static bool MoeHotTierSetPromptMode(IntPtr gate, int mode) => GgmlNative.TSGgml_MoeHotTierSetPromptMode(gate, mode) != 0;
+
+        /// <summary>Test seam: whether a whole host layer's prompt-width span takes the prompt conveyor (1 every whole host layer,
+        /// on a discrete CUDA or Vulkan device for experts the mapping serves from their file; 0 none; -1 the default:
+        /// TS_HOST_MOE_WHOLE_LAYER_PROMPT, else the layers marked by <see cref="MoeWholeLayerPromptStacks"/>, on ggml_vulkan).</summary>
+        public static void MoeWholeLayerPromptModeForTests(int mode) => GgmlNative.TSGgml_MoeWholeLayerPromptMode(mode);
+
+        /// <summary>Marks (or unmarks) the whole host layers, by their gate stacks, whose prompt-width spans take the prompt
+        /// conveyor on ggml_vulkan: a model whose host experts its host's page cache cannot hold. A release of the stacks' bytes
+        /// unmarks them.</summary>
+        public static unsafe void MoeWholeLayerPromptStacks(IntPtr[] gates, bool on)
+        {
+            if (gates == null || gates.Length == 0) return;
+            fixed (IntPtr* g = gates)
+                GgmlNative.TSGgml_MoeWholeLayerPromptStacks(g, gates.Length, on ? 1 : 0);
+        }
+
+        /// <summary>Test seam: <paramref name="output"/>.Length bytes at <paramref name="p"/> read the way the prompt conveyor reads a
+        /// mapped expert (pread on the file behind the mapping, its source cached by address). 1 read, 0 no file source, -1 failed.</summary>
+        public static unsafe int MoeMappedSourceReadForTests(IntPtr p, byte[] output)
+        {
+            fixed (byte* o = output)
+                return GgmlNative.TSGgml_MoeMappedSourceReadForTests(p, o, output.Length);
+        }
+
+        /// <summary>Process totals of the host-MoE seams' memory guards (TSGgml_HostMoeSeamGuards): layers computed untiered
+        /// because the step's graph held no tier part, seams skipped because nothing read their result, steps failed because a
+        /// seam's tensors had no memory. Monotonic.</summary>
+        public static unsafe long[] HostMoeSeamGuards()
+        {
+            var values = new long[3];
+            fixed (long* p = values)
+                GgmlNative.TSGgml_HostMoeSeamGuards(p, values.Length);
+            return values;
+        }
+
+        /// <summary>Host-MoE seam faults a test can force (TSGgml_HostMoeInjectSeamFaults).</summary>
+        public enum HostMoeSeamFault
+        {
+            /// <summary>The step's graph holds no tier part: the seam computes the layer untiered.</summary>
+            TierUnplaced = 1,
+            /// <summary>The seam's inputs have no memory: the step fails as a graph's compute allocation does.</summary>
+            InputsUnplaced = 2,
+            /// <summary>The prompt conveyor's device staging is not allocated: the seam takes its fallback.</summary>
+            StagingAllocation = 3,
+            /// <summary>A MoE-stream graph is not allocated: the stream takes its fallback.</summary>
+            StreamAllocation = 4,
+        }
+
+        /// <summary>Test seam: the next <paramref name="count"/> checks of <paramref name="fault"/> fail as their allocation or
+        /// placement would (0 clears it).</summary>
+        public static void HostMoeInjectSeamFaults(HostMoeSeamFault fault, int count) => GgmlNative.TSGgml_HostMoeInjectSeamFaults((int)fault, count);
 
         /// <summary>Routed experts of up to 8 independent rows on the host, from expert stacks of
         /// <paramref name="numExperts"/> experts (ggml's CPU dot products, as an offloaded layer computes them).

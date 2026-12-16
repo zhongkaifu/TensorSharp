@@ -285,6 +285,17 @@ namespace TensorSharp.Models
             return tiered;
         }
 
+        /// <summary>Test hook: the prompt-width cold-route split's mode on this model's tiers (0 off, 1 split, 2 host, 3 device,
+        /// -1 the default). Returns the number of tiers set.</summary>
+        internal int SetExpertTierPromptModeForTests(int mode)
+        {
+            int set = 0;
+            for (int l = 0; l < Config.NumLayers; l++)
+                if (TryGetLayerExperts(l, out var gate, out _, out _) && GgmlBasicOps.MoeHotTierSetPromptMode(gate.Data, mode))
+                    set++;
+            return set;
+        }
+
         /// <summary>Whether layer <paramref name="layer"/>'s routed experts run at a host seam (the
         /// family's offload plan; <c>--n-cpu-moe</c> / <c>--cpu-moe</c> by default).</summary>
         private protected virtual bool IsExpertLayerOffloaded(int layer) => MoeOffload.IsLayerOnCpu(layer);

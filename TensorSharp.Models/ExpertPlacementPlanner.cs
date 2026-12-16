@@ -22,6 +22,25 @@ namespace TensorSharp.Models
     /// </summary>
     internal static class ExpertPlacementPlanner
     {
+        /// <summary>
+        /// Whether the host's page cache can hold <paramref name="hostExpertBytes"/> of routed experts that a tiered plan
+        /// would leave on the host. Its room (<paramref name="roomBytes"/>) is the host's available memory - the memory
+        /// cgroup's limit, else MemAvailable, less what the cgroup holds that the kernel cannot reclaim
+        /// (<see cref="MappedTableWarm.HostMemoryAvailable"/>) - less what the rest of the process takes after the plan
+        /// (<see cref="MappedTableWarm.Headroom"/>). An unknown reading (<paramref name="hostAvailableBytes"/> 0 or less): they
+        /// fit, and the plan stays as it was.
+        /// </summary>
+        internal static bool HostCacheHoldsExperts(long hostExpertBytes, long hostAvailableBytes, out long roomBytes)
+        {
+            if (hostAvailableBytes <= 0)
+            {
+                roomBytes = 0;
+                return true;
+            }
+            roomBytes = Math.Max(0, hostAvailableBytes - MappedTableWarm.Headroom);
+            return hostExpertBytes <= roomBytes;
+        }
+
         /// <summary>RAM the host keeps for itself - the OS, other processes, and
         /// the PLE table's hot pages - before any wired weight is counted.</summary>
         internal const long HostReserveFloorBytes = 8L << 30;
@@ -46,11 +65,29 @@ namespace TensorSharp.Models
         {
             try
             {
-                return ModelFileLength.Of(path) + DFlashRingAllowanceBytes;
+                return ModelFileLength.Of(path) + DFlashRingAllowanceBytes + Fp8WideningBytes(path);
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
             {
                 return 0;   // the attach reports the file itself
+            }
+        }
+
+        /// <summary>What a drafter's block-scaled FP8 weights add once widened at load (ModelBase.LoadBlockScaledFp8): a byte
+        /// a value more, as F16 or BF16 (F32's three more where neither holds them exactly is not foreseen here).</summary>
+        private static long Fp8WideningBytes(string path)
+        {
+            try
+            {
+                using var file = new GgufFile(path);
+                long extra = 0;
+                foreach (var t in file.Tensors.Values)
+                    if (t.Type == GgmlTensorType.F8_E4M3) extra += t.NumElements;
+                return extra;
+            }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is NotSupportedException)
+            {
+                return 0;
             }
         }
 
@@ -131,10 +168,12 @@ namespace TensorSharp.Models
         /// cache layouts preserve whole resident layers, reserving cache quota only
         /// for offloaded layers whose selected experts can fit it.
         /// Models that fit keep the uninterrupted all-device graph.</summary>
+        /// <param name="scratchBytes">The graph scratch kept beside the experts: <see cref="DeviceScratchBytes"/> unless a caller
+        /// sized its working set itself (a whole-layer plan's reserve rides in <paramref name="headroomBytes"/>).</param>
         internal static int PlanCudaDeviceExpertLayers(long[] layerExpertBytes, long pendingBytes,
             long freeBytes, long headroomBytes, long expertCacheBytes,
             long[] layerCacheMinimumBytes = null, ulong cacheLayers = 48,
-            long[] layerCacheAllocationFloorBytes = null)
+            long[] layerCacheAllocationFloorBytes = null, long scratchBytes = DeviceScratchBytes)
         {
             ArgumentNullException.ThrowIfNull(layerExpertBytes);
             if (pendingBytes < 0 || headroomBytes < 0 || expertCacheBytes < 0)
@@ -154,7 +193,8 @@ namespace TensorSharp.Models
                     if (layerCacheAllocationFloorBytes[l] < 0 || layerCacheAllocationFloorBytes[l] > layerCacheMinimumBytes[l])
                         throw new ArgumentOutOfRangeException(nameof(layerCacheAllocationFloorBytes));
             long available = Math.Max(0, freeBytes);
-            foreach (long reserve in new[] { pendingBytes, headroomBytes, DeviceScratchBytes })
+            if (scratchBytes < 0) throw new ArgumentOutOfRangeException(nameof(scratchBytes));
+            foreach (long reserve in new[] { pendingBytes, headroomBytes, scratchBytes })
                 available = reserve >= available ? 0 : available - reserve;
             int Fit(long budget)
             {

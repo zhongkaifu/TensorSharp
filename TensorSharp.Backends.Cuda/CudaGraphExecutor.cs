@@ -4038,18 +4038,21 @@ namespace TensorSharp.Cuda
             int layer, RunState run, int activation = 0, bool fusedGateUp = false, Value upScales = default, ExpertBiases biases = null,
             float clampLimit = 0f)
         {
-            // The doorbell's and the staged paths' kernels run SwiGLU over separate gate and up stacks, or GPT-OSS's biased
-            // clamped SwiGLU on the MoE engine (CudaMoe's oai); a fused GeGLU layer (Gemma 4) takes the executor's own path: its
-            // device routes through the generic ops, the host's through the host kernel at that activation.
+            // The doorbell's and the staged paths' kernels run SwiGLU over separate gate and up stacks, DeepSeek V4.1's clamped
+            // SwiGLU (activation 4: the MoE engine's clamp, as the direct DeepSeek V4 engine ran it: the gate clamped from above,
+            // the up product on both sides, CudaMoe's clamp), or GPT-OSS's biased clamped SwiGLU on the MoE engine (CudaMoe's
+            // oai); a fused GeGLU layer (Gemma 4) takes the executor's own path: its device routes through the generic ops, the
+            // host's through the host kernel at that activation.
             CudaOaiExperts oai = activation == 1 && !fusedGateUp ? OaiExpertsOf(biases) : null;
-            if ((activation == 0 || oai != null) && !fusedGateUp && gateValue.Weight is IGraphHostedExperts gate
+            float clamp = activation == 4 && clampLimit > 0f && ClampedExpertKernels ? clampLimit : 0f;
+            if ((activation == 0 || clamp > 0f || oai != null) && !fusedGateUp && gateValue.Weight is IGraphHostedExperts gate
                 && upValue.Weight is IGraphExpertWeights up && downValue.Weight is IGraphExpertWeights down)
             {
                 // Every MoE layer the executor meets is remembered, so a long prompt chunk stages each next layer ahead.
                 if (!_moeLayers.ContainsKey(layer) && gate.Format == up.Format)
                     _moeLayers[layer] = Tables(gate, up, down, layer);
                 SizeStagingArenas(gate, up, down);
-                if (TryDoorbellExperts(x, selected, weightValue, gate, up, down, layer, oai, out Tensor result))
+                if (TryDoorbellExperts(x, selected, weightValue, gate, up, down, layer, oai, clamp, out Tensor result))
                 {
                     DoorbellCalls++;
                     return result;
@@ -4057,18 +4060,18 @@ namespace TensorSharp.Cuda
                 // The other paths stage experts through the arenas an adaptive round borrows, or read the tier by its
                 // resident copies: a round in flight finishes first.
                 FlushTrades();
-                if (TryStagedExperts(x, selected, weightValue, gate, up, down, layer, oai, out result))
+                if (TryStagedExperts(x, selected, weightValue, gate, up, down, layer, oai, clamp, out result))
                     return result;
             }
             FlushTrades();
             HostExpertFallbacks++;
-            // DeepSeek V4.1's clamped SwiGLU (activation 4): the doorbell's and the staged paths' kernels have no clamps, so its
-            // layers take the executor's own path (device routes through the generic ops, host routes on the host kernel).
-            if (activation == 4 && !_clampedHostExpertsWarned)
+            // DeepSeek V4.1's clamped SwiGLU (activation 4) where the clamped expert kernels are off (TS_CUDA_CLAMPED_HOST_EXPERTS=0):
+            // its layers take the executor's own path (device routes through the generic ops, host routes on the host kernel).
+            if (activation == 4 && clamp == 0f && !_clampedHostExpertsWarned)
             {
                 _clampedHostExpertsWarned = true;
-                Console.Error.WriteLine("[cuda] host experts with the clamped SwiGLU (DeepSeek V4.1) do not take the doorbell or the staged "
-                    + "expert paths, which have no clamps: those layers run on the executor's generic path.");
+                Console.Error.WriteLine("[cuda] host experts with the clamped SwiGLU (DeepSeek V4.1) take the executor's generic path "
+                    + "(TS_CUDA_CLAMPED_HOST_EXPERTS=0).");
             }
             return base.HostExperts(x, selected, weightValue, gateValue, upValue, downValue, layer, run, activation, fusedGateUp, upScales, biases,
                 clampLimit);
@@ -4076,6 +4079,12 @@ namespace TensorSharp.Cuda
 
         /// <summary>The executor's one warning that clamped SwiGLU host experts take its generic path.</summary>
         private bool _clampedHostExpertsWarned;
+
+        /// <summary>Whether DeepSeek V4.1's clamped host experts take the doorbell and the staged expert paths (the MoE engine's
+        /// clamped SwiGLU: CudaMoe.Experts' clamp, the host's ComputeClamped). TS_CUDA_CLAMPED_HOST_EXPERTS=0 keeps the generic
+        /// path (every route of a prompt chunk one expert at a time through the generic ops, a decode row's host routes read
+        /// back to the host while the device waits). Read per executor.</summary>
+        internal bool ClampedExpertKernels { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_CLAMPED_HOST_EXPERTS") != "0";
 
         /// <summary>GPT-OSS's expert biases as the MoE engine reads them (device F32 rows, [ff, E], [ff, E], [hidden, E]), or
         /// null: no biases, or biases the device does not hold as such (the executor's own path then runs the layer).</summary>
@@ -4110,7 +4119,7 @@ namespace TensorSharp.Cuda
         /// staged experts do not fit runs in batches. Every route is computed (the route-tail skip is for decode rows).
         /// </summary>
         private bool TryStagedExperts(Tensor x, Value selected, Value weightValue, IGraphHostedExperts gate, IGraphExpertWeights up,
-            IGraphExpertWeights down, int layer, CudaOaiExperts oai, out Tensor result)
+            IGraphExpertWeights down, int layer, CudaOaiExperts oai, float clamp, out Tensor result)
         {
             result = null;
             var cuda = (CudaAllocator)Allocator;
@@ -4125,8 +4134,8 @@ namespace TensorSharp.Cuda
                 return false;
             // A prompt's routes teach the tiers what its answer will route: a round after it (BeginDueRound).
             _afterPrompt = true;
-            if (TryPrefetchedExperts(x, selected, weightValue, gate, up, down, layer, rows, k, oai, out result)
-                || TryDeviceStagedExperts(x, selected, weightValue, gate, up, down, layer, rows, k, oai, out result))
+            if (TryPrefetchedExperts(x, selected, weightValue, gate, up, down, layer, rows, k, oai, clamp, out result)
+                || TryDeviceStagedExperts(x, selected, weightValue, gate, up, down, layer, rows, k, oai, clamp, out result))
                 return true;
             // GPT-OSS's experts run on the grouped kernels only (below; the per-row and per-expert routes run plain SwiGLU).
             if (oai != null && !GroupedTakes(new IGraphExpertWeights[] { gate, up, down }, rows, (int)gate.Ne0, (int)gate.Ne1, warp: true))
@@ -4181,6 +4190,7 @@ namespace TensorSharp.Cuda
                 IGraphExpertWeights set = sets[m];
                 return set.Data != IntPtr.Zero ? set.Data + (nint)(set.Bytes / set.Ne2 * e) : sets[m].Expert(e).Data;
             }
+            bool Packed(int m, int e) => copies?.Bytes(m, e) is { } packedAt && packedAt != IntPtr.Zero;
             foreach (int e in staged)
                 for (int m = 0; m < 3; m++)
                     if (Source(m, e) == IntPtr.Zero) return false;
@@ -4206,7 +4216,8 @@ namespace TensorSharp.Cuda
                 using var upOut = new Tensor(Allocator, DType.Float32, n, ff);
                 CudaQuantizedOps.AddmmResidentToFloat32(gateOut, xs, g, gate.Format, hidden, ff);
                 CudaQuantizedOps.AddmmResidentToFloat32(upOut, xs, u, up.Format, hidden, ff);
-                Ops.SiLUMul(gateOut, gateOut, upOut);
+                if (clamp > 0f) Ops.SiLUMulClamp(gateOut, gateOut, upOut, clamp);
+                else Ops.SiLUMul(gateOut, gateOut, upOut);
                 using var downOut = new Tensor(Allocator, DType.Float32, n, hidden);
                 CudaQuantizedOps.AddmmResidentToFloat32(downOut, gateOut, d, down.Format, ff, hidden);
                 if (!CudaFusedOps.TryMoEScatterAddWeightedRows(output, downOut, at, w))
@@ -4216,10 +4227,11 @@ namespace TensorSharp.Cuda
             // tensor-core grouped GEMMs for a long chunk, per-slot kernels for a short one) over tables of the step's expert
             // copies, else the batched per-row kernels; a handful of launches an expert only where neither takes them.
             if ((long)staged.Count * perExpert <= _stagingBytes
-                && TryStagedTables(selected, weightValue, sets, resident, staged, memberBytes, perExpert, Source, experts, layer))
+                && TryStagedTables(selected, weightValue, sets, resident, staged, memberBytes, perExpert, Source, Packed, gate.Host, experts, layer))
             {
-                if (TryGroupedMoe(x2, output, selected.Tensor, weightValue.Tensor, sets, _stepTables, rows, k, hidden, ff, experts, oai: oai)
-                    || (oai == null && rows <= StagedPerRowMaxRows
+                if (TryGroupedMoe(x2, output, selected.Tensor, weightValue.Tensor, sets, _stepTables, rows, k, hidden, ff, experts, oai: oai,
+                        clamp: clamp)
+                    || (oai == null && clamp == 0f && rows <= StagedPerRowMaxRows
                         && TryStagedPerRow(x2, output, selected, weightValue, sets, rows, k, hidden, ff, experts)))
                 {
                     result = output;
@@ -4243,21 +4255,7 @@ namespace TensorSharp.Cuda
                 for (int b = 0; b < staged.Count; b += perBatch)
                 {
                     int batch = Math.Min(perBatch, staged.Count - b);
-                    for (int j = 0; j < batch; j++)
-                    {
-                        int e = staged[b + j];
-                        long offset = (long)j * perExpert;
-                        for (int m = 0; m < 3; m++)
-                        {
-                            int rc = CudaHostPins.CopyToDevice(_stagingArena + (nint)offset, Source(m, e), memberBytes[m], cuda.Stream.Handle);
-                            if (rc != 0)
-                                throw new InvalidOperationException($"layer {layer}: staging expert {e} matrix {m} failed (CUDA error {rc}): " +
-                                    $"{memberBytes[m]} bytes from 0x{Source(m, e).ToInt64():x} (stack 0x{sets[m].Data.ToInt64():x}, {sets[m].Bytes} " +
-                                    $"bytes) to arena offset {offset} of {_stagingBytes}; {CudaHostPins.PinnedBytes} bytes page-locked");
-                            resident[3 * e + m] = _stagingArena + (nint)offset;
-                            offset += memberBytes[m];
-                        }
-                    }
+                    StageExperts(staged, b, batch, perExpert, memberBytes, Source, Packed, gate.Host, resident, cuda.Stream.Handle, layer);
                     for (int j = 0; j < batch; j++)
                     {
                         int e = staged[b + j];
@@ -4285,7 +4283,8 @@ namespace TensorSharp.Cuda
         /// (<see cref="_stepTables"/>). False, with nothing launched, where the routes are not on the device.
         /// </summary>
         private bool TryStagedTables(Value selected, Value weightValue, IGraphExpertWeights[] sets, IntPtr[] resident, List<int> staged,
-            long[] memberBytes, long perExpert, Func<int, int, IntPtr> source, int experts, int layer)
+            long[] memberBytes, long perExpert, Func<int, int, IntPtr> source, Func<int, int, bool> packed, IGraphExpertHost host, int experts,
+            int layer)
         {
             var cuda = (CudaAllocator)Allocator;
             Tensor sel = selected.Tensor, w = weightValue.Tensor;
@@ -4293,19 +4292,7 @@ namespace TensorSharp.Cuda
                 || !sel.IsContiguous() || !w.IsContiguous())
                 return false;
             cuda.Context.MakeCurrent();
-            for (int j = 0; j < staged.Count; j++)
-            {
-                int e = staged[j];
-                long offset = (long)j * perExpert;
-                for (int m = 0; m < 3; m++)
-                {
-                    int rc = CudaHostPins.CopyToDevice(_stagingArena + (nint)offset, source(m, e), memberBytes[m], cuda.Stream.Handle);
-                    if (rc != 0)
-                        throw new InvalidOperationException($"layer {layer}: staging expert {e} matrix {m} failed (CUDA error {rc})");
-                    resident[3 * e + m] = _stagingArena + (nint)offset;
-                    offset += memberBytes[m];
-                }
-            }
+            StageExperts(staged, 0, staged.Count, perExpert, memberBytes, source, packed, host, resident, cuda.Stream.Handle, layer);
             _stepTables ??= new[] { new Tensor(Allocator, DType.Int32, 2L * experts), new Tensor(Allocator, DType.Int32, 2L * experts),
                 new Tensor(Allocator, DType.Int32, 2L * experts) };
             for (int m = 0; m < 3; m++)
@@ -4327,6 +4314,69 @@ namespace TensorSharp.Cuda
             }
             return true;
         }
+
+        /// <summary>
+        /// Experts <paramref name="staged"/>[<paramref name="from"/> ..+ <paramref name="count"/>] copied into the staging arena's
+        /// slots 0.. on <paramref name="stream"/>, each slot <paramref name="perExpert"/> bytes with the three matrices in a row, and
+        /// their places written to <paramref name="resident"/>. A pageable source (a mapping the host could not page-lock, no
+        /// packed copy) goes through the conveyor (<see cref="CudaExpertConveyor"/>: read from the model's files in parallel into
+        /// page-locked halves, then DMA) where <see cref="ExpertConveyor"/> is on; page-locked ones go as they are.
+        /// </summary>
+        private void StageExperts(List<int> staged, int from, int count, long perExpert, long[] memberBytes, Func<int, int, IntPtr> source,
+            Func<int, int, bool> packed, IGraphExpertHost host, IntPtr[] resident, IntPtr stream, int layer)
+        {
+            var copies = new List<(IntPtr Destination, IntPtr Source, long Bytes, bool Pinned)>(3 * count);
+            for (int j = 0; j < count; j++)
+            {
+                int e = staged[from + j];
+                long offset = (long)j * perExpert;
+                for (int m = 0; m < 3; m++)
+                {
+                    IntPtr dst = _stagingArena + (nint)offset;
+                    copies.Add((dst, source(m, e), memberBytes[m], packed(m, e)));
+                    resident[3 * e + m] = dst;
+                    offset += memberBytes[m];
+                }
+            }
+            CopyExperts(copies, host, stream, layer);
+        }
+
+        /// <summary>Host experts' matrices copied to the device on <paramref name="stream"/>: through the conveyor where
+        /// <see cref="ExpertConveyor"/> is on, else each as it is (<see cref="CudaHostPins.CopyToDevice"/>).</summary>
+        private void CopyExperts(List<(IntPtr Destination, IntPtr Source, long Bytes, bool Pinned)> copies, IGraphExpertHost host, IntPtr stream,
+            int layer)
+        {
+            if (ExpertConveyor)
+            {
+                try
+                {
+                    (_conveyor ??= new CudaExpertConveyor((CudaAllocator)Allocator)).Stage(copies, host, stream);
+                    return;
+                }
+                catch (InvalidOperationException ex)
+                {
+                    throw new InvalidOperationException($"layer {layer}: staging host experts failed: {ex.Message}", ex);
+                }
+            }
+            foreach (var (dst, src, bytes, _) in copies)
+            {
+                int rc = CudaHostPins.CopyToDevice(dst, src, bytes, stream);
+                if (rc != 0)
+                    throw new InvalidOperationException($"layer {layer}: staging {bytes} bytes from 0x{src.ToInt64():x} failed (CUDA error {rc}); "
+                        + $"{CudaHostPins.PinnedBytes} bytes page-locked");
+            }
+        }
+
+        /// <summary>Whether host experts whose bytes are pageable are staged through <see cref="CudaExpertConveyor"/>
+        /// (TS_CUDA_EXPERT_CONVEYOR=0: each copied from its mapping as it is). Read per executor.</summary>
+        internal bool ExpertConveyor { get; set; } = Environment.GetEnvironmentVariable("TS_CUDA_EXPERT_CONVEYOR") != "0";
+
+        private CudaExpertConveyor _conveyor;
+
+        /// <summary>Bytes the conveyor moved through its halves, from locked sources as they are, and through the mapping where the
+        /// expert host could not read its files (tests).</summary>
+        internal (long Conveyed, long Direct, long MappedFallback) ConveyorCountsForTests
+            => _conveyor == null ? default : (_conveyor.ConveyedBytes, _conveyor.DirectBytes, _conveyor.MappedFallbackBytes);
 
         /// <summary>The chunk's routes through the batched per-row MoE kernels over this step's tables (one launch a
         /// projection).</summary>
@@ -4384,7 +4434,7 @@ namespace TensorSharp.Cuda
         /// </summary>
         private bool TryGroupedMoe(Tensor x2, Tensor output, Tensor sel, Tensor w, IGraphExpertWeights[] sets, Tensor[] tables, int rows,
             int k, int hidden, int ff, int experts, CudaExpertStage stage = null, CudaExpertStageLayer stageLayer = default,
-            CudaOaiExperts oai = null)
+            CudaOaiExperts oai = null, float clamp = 0f)
         {
             var cuda = (CudaAllocator)Allocator;
             Dsv4Kernels dk = MoeKernels;
@@ -4413,7 +4463,7 @@ namespace TensorSharp.Cuda
                 var down = new DeviceWeight { Type = downType, Ne0 = ff, Ne1 = hidden, RowBytes = RowBytes(sets[2]), Table = Ptr(tables[2]) };
                 foreach (Tensor t in new[] { x2, output }) ((CudaStorage)t.Storage).EnsureDeviceCurrent();
                 cuda.Context.MakeCurrent();
-                CudaMoe.Experts(dk, cuda.Kernels, scratch, gate, up, down, x2, null, output, rows, k, experts, hidden, ff, 0f,
+                CudaMoe.Experts(dk, cuda.Kernels, scratch, gate, up, down, x2, null, output, rows, k, experts, hidden, ff, clamp,
                     GroupedPerSlotMaxRows, cuda.Stream.Handle, stage: stage, stageLayer: stageLayer, oai: oai);
                 ((CudaStorage)output.Storage).MarkDeviceModified();
                 return true;
@@ -4446,8 +4496,14 @@ namespace TensorSharp.Cuda
         /// <summary>Most bytes the staging arena takes (the placement's reserve for it: one layer's experts at most).</summary>
         private const long StagingArenaCapBytes = 2L << 30;
 
-        /// <summary>Device memory the arena leaves free for the step's own buffers.</summary>
-        private const long StagingFreeFloorBytes = 1L << 30;
+        /// <summary>
+        /// Device memory the staging arenas (this one and the prompt prefetch's halves) leave free: 1 GiB for the step's own
+        /// buffers, or what the model sets, the room its requests' slots are admitted with (StandardDecoderModel: the headroom, the
+        /// narrowest prompt step and a slot's reserve). The arenas are sized at the load's warm-up, while the device is still free:
+        /// beside 1 GiB, DeepSeek V4.1's 2 GiB arena on an A40 (34.9 GB of tiered experts) left 0.17 GB past the headroom and a
+        /// prompt step, and every 8K-token prompt's slot was refused.
+        /// </summary>
+        public long StagingFreeFloorBytes { get; set; } = 1L << 30;
 
         /// <summary>A staging arena for at least one and up to <paramref name="wanted"/> experts of
         /// <paramref name="perExpert"/> bytes, within <see cref="StagingArenaCapBytes"/> and the device's free memory less
@@ -4614,7 +4670,7 @@ namespace TensorSharp.Cuda
         }
 
         private bool TryDoorbellExperts(Tensor x, Value selected, Value weightValue, IGraphHostedExperts gate, IGraphExpertWeights up,
-            IGraphExpertWeights down, int layer, CudaOaiExperts oai, out Tensor result)
+            IGraphExpertWeights down, int layer, CudaOaiExperts oai, float clamp, out Tensor result)
         {
             result = null;
             var cuda = (CudaAllocator)Allocator;
@@ -4637,7 +4693,8 @@ namespace TensorSharp.Cuda
             // GPT-OSS's experts: the device's routes on the grouped kernels with the host's at the zeroed expert, whose rows
             // then carry each route's down bias alone (the device adds it for every route; the host leaves it out).
             bool grouped = tables.Zero != 0 && GroupedTakes(tables.Sets, rows, hidden, ff, warp: oai != null);
-            if (oai != null && !grouped)
+            // DeepSeek V4.1's clamped experts as GPT-OSS's: the grouped kernels clamp (the fused decode kernels do not).
+            if ((oai != null || clamp > 0f) && !grouped)
                 return false;
             // The mailbox holds one request: the previous layer's host sum is added before this layer rings.
             FinishJoins();
@@ -4665,7 +4722,7 @@ namespace TensorSharp.Cuda
             }
             // A decode-size step run as it comes: a due round begins beside it (the run's start counted it, BeginRun).
             if (!CudaGraphCapture.IsCapturing(cuda) && BeginDueRound()) StepsBesideTrades++;
-            _doorbell.Register(layer, gate.Host, oai);
+            _doorbell.Register(layer, gate.Host, oai, clamp);
             _doorbell.Arm();
 
             bool gateUpDp4a = CudaQuantizedOps.IsMoeDp4aEnabledForType(gate.Format) && CudaFusedOps.IsMoeDp4aDimensionSupported(gate.Format, hidden);
@@ -4691,7 +4748,7 @@ namespace TensorSharp.Cuda
             // they add nothing), as the direct engines run them (UD-Q2_K_XL on an A40: 3.16 -> 2.77 ms a step's experts);
             // else on the fused kernels, the host's ids read -1. The router's weights; a decode row, or a verify window's rows.
             bool ran = grouped ? TryGroupedMoe(x2, output, sel, w, tables.Sets, new[] { tables.Gate, tables.Up, tables.Down }, rows, k, hidden, ff,
-                    experts, oai: oai)
+                    experts, oai: oai, clamp: clamp)
                 : rows == 1
                 ? CudaFusedOps.TryMoEExpertFFNDecodeSwiGLU(null, x2, output, devSel, w1, gateOut, upOut, IntPtr.Zero, Ptr(tables.Gate),
                     Ptr(tables.Up), Ptr(tables.Down), gate.Format, down.Format, experts, k, hidden, ff, null, IntPtr.Zero, inputQ8, gateQ8,

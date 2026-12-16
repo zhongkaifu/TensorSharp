@@ -106,6 +106,10 @@ internal static class DeepSeekGoldens
     /// refused. Loader checks only.</summary>
     internal const string DflashDrafterOtherNoise = "dflash-other-noise", DflashDrafterOtherRank = "dflash-other-rank";
 
+    /// <summary>The own-noise dflash drafter with its projections as magnitudedev's 1017 DSpark export stores them: F8_E4M3
+    /// codes beside I8 grids of UE8M0 scales (32 x 32 tiles); and the same products written as F16. Not frozen.</summary>
+    internal const string DflashDrafterFp8 = "dflash-fp8", DflashDrafterFp8AsF16 = "dflash-fp8-f16";
+
     internal static string WriteDrafter(string dir, string layout = V41Drafter) => layout switch
     {
         V41Drafter => Dsv41DsparkFixture.Write(dir),
@@ -115,6 +119,8 @@ internal static class DeepSeekGoldens
         DflashDrafterOtherNoise => Dsv41DflashFixture.Write(dir, ownNoiseToken: Dsv41DflashFixture.NoiseToken + 1),
         DflashDrafterOtherRank => Dsv41DflashFixture.Write(dir, ownNoiseToken: Dsv41DflashFixture.NoiseToken,
             markovRank: Dsv41DflashFixture.MarkovRank / 2),
+        DflashDrafterFp8 => Dsv41DflashFixture.Write(dir, ownNoiseToken: Dsv41DflashFixture.NoiseToken, fp8: Dsv41DflashFixture.Fp8.Codes),
+        DflashDrafterFp8AsF16 => Dsv41DflashFixture.Write(dir, ownNoiseToken: Dsv41DflashFixture.NoiseToken, fp8: Dsv41DflashFixture.Fp8.AsF16),
         RefusedV4Layout => Dsv41DsparkFixture.Write(dir, RefusedV4Layout),
         _ => throw new ArgumentOutOfRangeException(nameof(layout)),
     };

@@ -349,21 +349,43 @@ namespace TensorSharp.Models
         }
 
         private protected override bool AllowsCausalDFlash2(GgufFile draft)
-            => Config.HiddenSize == 2048 && Config.NumLayers == 40
-                && draft.GetString("general.base_model.0.repo_url") == "https://huggingface.co/Qwen/Qwen4-35B-A3B"
-                && draft.GetUint32("dflash.conv_kernel_size", 0) == 2
-                && draft.GetUint32("dflash.conv_group_size", 0) == 16
-                && draft.GetUint32("dflash.selector_rank", 0) == 256
-                && draft.GetUint32("dflash.selector_top_k", 0) == 16
-                && draft.GetInt32Array("dflash.target_layers") is { } targets
-                && targets.AsSpan().SequenceEqual(stackalloc int[] { 20, 24, 28, 32, 36 });
+            => CausalDFlash2CompanionOffset(Config.HiddenSize, Config.NumLayers, draft) >= 0;
+
+        /// <summary>Magnitude's export of the companion numbers its taps by the layer whose output they read (its qwen4exp
+        /// family's layer_entry: id L is the stream entering L + 1), one less than the llama.cpp numbering the drafter runs
+        /// with: its ids move up one.</summary>
+        private protected override int[] DFlashTapLayers(GgufFile draft, int[] ids)
+            => CausalDFlash2CompanionOffset(Config.HiddenSize, Config.NumLayers, draft) == 1 ? TapsLeavingLayers(ids) : ids;
+
+        /// <summary>
+        /// Which numbering of Qwen4-35B-A3B's causal DFlash2 companion <paramref name="draft"/> is, on a target of
+        /// <paramref name="hidden"/> x <paramref name="layers"/>: 0 for the llama.cpp export TensorSharp admitted first (foobarbif's,
+        /// its taps [20, 24, 28, 32, 36] the streams entering those layers, Qwen/Qwen4-35B-A3B its recorded base model), 1 for
+        /// magnitudedev's export of the same checkpoint (its norms bit-equal, its projections within Q8_0 of the other's) whose
+        /// [19, 23, 27, 31, 35] Magnitude reads as the streams leaving those layers, -1 for any other drafter. Reads the header
+        /// without throwing: a mistyped key is FromGguf's to refuse.
+        /// </summary>
+        internal static int CausalDFlash2CompanionOffset(int hidden, int layers, GgufFile draft)
+        {
+            if (hidden != 2048 || layers != 40) return -1;
+            uint Count(string key) => draft.Metadata.TryGetValue(key, out object v) && v is uint u ? u : 0;
+            if (Count("dflash.conv_kernel_size") != 2 || Count("dflash.conv_group_size") != 16
+                || Count("dflash.selector_rank") != 256 || Count("dflash.selector_top_k") != 16)
+                return -1;
+            int[] targets = draft.Metadata.TryGetValue("dflash.target_layers", out object t) && t is int[] or uint[] ? draft.GetInt32Array("dflash.target_layers") : null;
+            if (targets == null) return -1;
+            if (targets.AsSpan().SequenceEqual(stackalloc int[] { 20, 24, 28, 32, 36 })
+                && draft.Metadata.TryGetValue("general.base_model.0.repo_url", out object repo) && repo as string == "https://huggingface.co/Qwen/Qwen4-35B-A3B")
+                return 0;
+            return targets.AsSpan().SequenceEqual(stackalloc int[] { 19, 23, 27, 31, 35 }) ? 1 : -1;
+        }
 
         private protected override bool UsesExternalBlockDrafterOnly(string draftModelPath)
         {
             string path = DFlashDraftFiles.Resolve(draftModelPath);
             if (path == null) return false;
             using var draft = new GgufFile(path);
-            return draft.GetBool("dflash.attention.causal", false) && AllowsCausalDFlash2(draft);
+            return DFlashConfig.DeclaresEveryLayerCausal(draft) && AllowsCausalDFlash2(draft);
         }
 
         /// <summary>Keep the verify window narrow when the rows route different experts: a pair gets three rows

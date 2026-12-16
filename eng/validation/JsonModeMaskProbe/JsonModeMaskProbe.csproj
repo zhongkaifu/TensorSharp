@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="$(EngineBin)/TensorSharp*.dll" />
+  </ItemGroup>
+  <Target Name="RequireEngineBin" BeforeTargets="ResolveReferences" Condition="'$(EngineBin)' == ''">
+    <Error Text="Set -p:EngineBin to an existing TensorSharp host or test output directory." />
+  </Target>
+</Project>

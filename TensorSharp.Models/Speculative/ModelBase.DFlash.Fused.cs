@@ -147,9 +147,15 @@ namespace TensorSharp.Models
         /// </summary>
         private bool CanUseFusedDFlash =>
             _hasDFlash && !IsTensorParallel &&
-            // The fused graphs rotate without YaRN and attend the block non-causally (DSpine's are its own): a YaRN-scaled
-            // or block-causal DFlash drafter (the Nemotron-3.5 modules) runs on the graph programs or per op.
-            (_dflash.IsDSpine || (!_dflash.HasYarn && !_dflash.CausalBlock)) &&
+            // The fused graphs rotate without YaRN, embed the block unscaled and attend it non-causally over one window in
+            // every layer (DSpine's are its own): a YaRN-scaled or block-causal DFlash drafter (the Nemotron-3.5 modules), one
+            // with an embedding scale, or one whose layers differ in window or causality (Qwen3.5-4B's) runs on the graph
+            // programs or per op.
+            (_dflash.IsDSpine || (!_dflash.HasYarn && !_dflash.AnyCausalLayer && _dflash.UniformBlockAttention && _dflash.EmbeddingScale == 1f
+                // ... and scores a head of the vocabulary's rows (not Inkling 2's padded one).
+                && DFlashTargetHeadRows() is var headRows && (headRows < 0 || headRows == Config.VocabSize)
+                // ... and embeds the block with the target's raw rows (no entry norm).
+                && DFlashEntryNormWeight == null)) &&
             (_backend == BackendType.GgmlCuda || _backend == BackendType.GgmlVulkan ||
              _backend == BackendType.GgmlMetal ||
              // DSpine has no per-op draft; its inject runs fused on ggml_cpu too.

@@ -43,16 +43,66 @@ internal static class Dsv41DflashFixture
     /// drafter's own noise token (<c>tokenizer.ggml.mask_token_id</c>, as Unsloth's dflash exports do, so it loads beside a
     /// target with no <c>deepseek41.dspark.*</c> record); <paramref name="markovRank"/> sizes its Markov tables (and so the
     /// rank llama.cpp reads from <c>markov_w1</c>). The defaults write the frozen fixture, byte for byte.</summary>
-    public static string Write(string dir, bool quantized = true, int? ownNoiseToken = null, int markovRank = MarkovRank)
+    public static string Write(string dir, bool quantized = true, int? ownNoiseToken = null, int markovRank = MarkovRank,
+        Fp8 fp8 = Fp8.None)
     {
         Directory.CreateDirectory(dir);
         string name = "deepseek41-dflash-synthetic" + (quantized ? "" : "-f32") + (ownNoiseToken is { } n ? $"-noise{n}" : "")
-            + (markovRank == MarkovRank ? "" : $"-r{markovRank}") + ".gguf";
+            + (markovRank == MarkovRank ? "" : $"-r{markovRank}") + (fp8 == Fp8.None ? "" : fp8 == Fp8.Codes ? "-fp8" : "-fp8-f16") + ".gguf";
         string path = Path.Combine(dir, name);
         List<Kv> metadata = Metadata();
         if (ownNoiseToken is { } noise) metadata.Add(new U32 { Key = "tokenizer.ggml.mask_token_id", V = (uint)noise });
-        SyntheticGguf.Write(path, metadata, Tensors(quantized, markovRank));
+        SyntheticGguf.Write(path, metadata, Tensors(quantized, markovRank, fp8));
         return path;
+    }
+
+    /// <summary>The projections' format beside Q8_0: <see cref="Codes"/> as magnitudedev's 1017 DSpark export stores them
+    /// (F8_E4M3 codes <c>X.weight</c> beside an I8 grid <c>X.scale</c> of UE8M0 exponents, one per 32 x 32 tile; scale
+    /// 2^ceil(log2(amax / 448)), codes rounded to nearest), <see cref="AsF16"/> the same products written as F16 (each one an
+    /// F16 value): the two drafters hold the same weights.</summary>
+    public enum Fp8 { None, Codes, AsF16 }
+
+    private const int Fp8Tile = 32;
+
+    /// <summary><paramref name="x"/>'s values as E4M3 codes under per-tile UE8M0 scales: the codes, the grid's bytes [ne0 / 32,
+    /// ne1 / 32], and each value's product (code x scale).</summary>
+    private static (byte[] Codes, byte[] Grid, float[] Products) QuantizeFp8(Tensor x)
+    {
+        int ne0 = (int)x.Dims[0], ne1 = (int)x.Dims[1], g0 = ne0 / Fp8Tile, g1 = ne1 / Fp8Tile;
+        if (ne0 % Fp8Tile != 0 || ne1 % Fp8Tile != 0 || x.Dims.Length != 2)
+            throw new ArgumentException($"FP8 tiles need two extents that are multiples of {Fp8Tile}: '{x.Name}'.");
+        var e4m3 = new float[127];   // the positive codes 0x00..0x7E
+        for (int b = 0; b < 127; b++)
+        {
+            int exp = b >> 3, man = b & 7;
+            e4m3[b] = exp == 0 ? MathF.ScaleB(man / 8f, -6) : MathF.ScaleB(1f + man / 8f, exp - 7);
+        }
+        var codes = new byte[ne0 * ne1];
+        var grid = new byte[g0 * g1];
+        var products = new float[ne0 * ne1];
+        for (int t1 = 0; t1 < g1; t1++)
+            for (int t0 = 0; t0 < g0; t0++)
+            {
+                float amax = 0;
+                for (int r = 0; r < Fp8Tile; r++)
+                    for (int c = 0; c < Fp8Tile; c++)
+                        amax = Math.Max(amax, Math.Abs(x.Data[(t1 * Fp8Tile + r) * ne0 + t0 * Fp8Tile + c]));
+                int exponent = amax > 0 ? (int)MathF.Ceiling(MathF.Log2(amax / 448f)) : 0;
+                float scale = MathF.ScaleB(1f, exponent);
+                grid[t1 * g0 + t0] = (byte)(exponent + 127);
+                for (int r = 0; r < Fp8Tile; r++)
+                    for (int c = 0; c < Fp8Tile; c++)
+                    {
+                        int i = (t1 * Fp8Tile + r) * ne0 + t0 * Fp8Tile + c;
+                        float v = x.Data[i] / scale, a = Math.Abs(v);
+                        int best = 0;
+                        for (int b = 1; b < 127; b++)
+                            if (Math.Abs(e4m3[b] - a) < Math.Abs(e4m3[best] - a)) best = b;
+                        codes[i] = (byte)(best | (v < 0 ? 0x80 : 0));
+                        products[i] = (v < 0 ? -e4m3[best] : e4m3[best]) * scale;
+                    }
+            }
+        return (codes, grid, products);
     }
 
     private static List<Kv> Metadata()
@@ -97,7 +147,7 @@ internal static class Dsv41DflashFixture
         };
     }
 
-    private static List<Tensor> Tensors(bool quantized, int markovRank)
+    private static List<Tensor> Tensors(bool quantized, int markovRank, Fp8 fp8 = Fp8.None)
     {
         const int hidden = Dsv41PrefillSplitFixture.Hidden, head = Dsv41PrefillSplitFixture.HeadDim;
         const int heads = Dsv41PrefillSplitFixture.Heads, hc = Dsv41PrefillSplitFixture.Hc;
@@ -107,11 +157,18 @@ internal static class Dsv41DflashFixture
         int mix = (2 + hc) * hc;
         Tensor Normal(string name, float std, params int[] dims) => Gen(name, std * 1.7320508f, dims);
         Tensor Float(string name, params int[] dims) => Normal(name, 1f / MathF.Sqrt(dims[0]), dims);
+        var grids = new List<Tensor>();
         Tensor Proj(string name, params int[] dims)
         {
             Tensor t = Float(name, dims);
             t.Type = quantized ? GgmlType.Q8_0 : GgmlType.F32;
-            return t;
+            if (fp8 == Fp8.None) return t;
+            var (codes, grid, products) = QuantizeFp8(t);
+            if (fp8 == Fp8.AsF16)
+                return new Tensor { Name = name, Dims = t.Dims, Data = products, Type = GgmlType.F16 };
+            grids.Add(new Tensor { Name = name[..^".weight".Length] + ".scale", Type = GgmlType.I8, RawBlocks = grid,
+                Dims = new[] { t.Dims[0] / Fp8Tile, t.Dims[1] / Fp8Tile } });
+            return new Tensor { Name = name, Dims = t.Dims, Type = GgmlType.F8_E4M3, RawBlocks = codes };
         }
         Tensor Norm(string name, params int[] dims) => GenAround(name, 1f, 0.02f * 1.7320508f, dims);
         Tensor Brain(string name, float std, params int[] dims)
@@ -158,6 +215,7 @@ internal static class Dsv41DflashFixture
         t.Add(Brain("markov_w1.weight", 0.05f, markovRank, vocab));
         t.Add(Brain("markov_w2.weight", 0.05f, markovRank, vocab));
         t.Add(Normal("conf_proj.weight", 0.03f, hidden + markovRank, 1));
+        t.AddRange(grids);
         return t;
     }
 }

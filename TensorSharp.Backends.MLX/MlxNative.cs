@@ -2947,6 +2947,26 @@ if (simd_id == 0) {
             });
         }
 
+        /// <summary>The bytes MLX's memory limit bounds (<see cref="ConfigureMemoryLimit"/>), 0 before the device is up or where
+        /// no limit was set.</summary>
+        private static long s_memoryLimitBytes;
+
+        /// <summary>
+        /// The room MLX gives new arrays on this device: its memory limit less what its live arrays hold (the buffer cache it frees
+        /// before an allocation fails counts as free), and the limit. False where no limit is known (the device is not up). The
+        /// device-room probe of the MLX executor (MlxAllocator's <see cref="IDeviceMemoryInfo"/>).
+        /// </summary>
+        public static bool TryGetDeviceRoom(out long freeBytes, out long totalBytes)
+        {
+            freeBytes = totalBytes = 0;
+            long limit = System.Threading.Interlocked.Read(ref s_memoryLimitBytes);
+            if (limit <= 0) return false;
+            MlxMemorySnapshot snapshot = GetMemorySnapshot();
+            totalBytes = limit;
+            freeBytes = Math.Max(0, limit - (long)Math.Min(snapshot.ActiveBytes, (ulong)long.MaxValue));
+            return true;
+        }
+
         public static MlxMemorySnapshot GetMemorySnapshot()
         {
             return MlxWorker.Shared.Invoke(() =>
@@ -8067,6 +8087,7 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
                     Console.WriteLine($"  MLX memory limit ({limitMb} MB) rejected: {msg}");
                     return;
                 }
+                System.Threading.Interlocked.Exchange(ref s_memoryLimitBytes, (long)limitBytes);
 
                 Console.WriteLine(
                     $"  MLX memory limit: {limitBytes / 1024 / 1024} MB " +

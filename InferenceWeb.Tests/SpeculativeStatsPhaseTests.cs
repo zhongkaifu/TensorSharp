@@ -209,6 +209,8 @@ public partial class SpeculativeExecutionTests
         public int SoloVerifyRows { get; set; } = 5;
         public List<int> VerifyReservations { get; } = new();
         public int VerifyPadding { get; set; }
+        public bool VerifiesSunkProposal { get; set; }
+        public bool BatchedSpecVerifiesSunkProposal => VerifiesSunkProposal;
         public int FreeVerifyRows { get; set; } = 1 << 20;
         public int BatchedSpecSuffixDraftTokens { get; set; }
         public bool BatchedSpecExactWindow => ExactVerifyWindow || BatchedSpecCostGovernor || VerifyPadding > 0 || BatchedSpecSuffixDraftTokens > 0;
@@ -347,6 +349,109 @@ public partial class SpeculativeExecutionTests
         int emitted = 1 + firstAccepted + 1 + blockWidth;
         Assert.Equal(Enumerable.Range(position - 1, emitted).Select(model.ExpectedNext), seq.OutputTokens);
         Assert.Equal(position + emitted, model.Length(id));
+        Assert.Empty(model.ProtocolViolations);
+    }
+
+    /// <summary>
+    /// A block drafter's window padded past its gated drafts (a verify row class) verifies the block's next proposals there
+    /// (Magnitude's lookahead tail): the padded row is the proposal the gate cut, not a copy of the last draft, and it is kept
+    /// when it is right.
+    /// </summary>
+    [Fact]
+    public void BatchedBlockDraftPaddingVerifiesTheBlocksLookahead()
+    {
+        const int promptLen = 6;
+        const string id = "block-lookahead";
+        var model = new FakeBatchedSpeculativeModel
+        {
+            ResumesAfterGap = true, VerifyPadding = 1, BlockDraftSize = 8,
+            BlockConfidences = new[] { 1f, 1f, 0.1f, 1f, 1f, 1f, 1f, 1f },
+        };
+        var options = new SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = 4, MaxDraftTokensExplicit = true,
+            MinDraftProb = 0.5f, GovernorDisabledForTests = true,
+        };
+        var pool = new BlockPool(64, BlockSize, BlockSize * 4);
+        var scheduler = new ContinuousBatchScheduler(new SchedulerConfig { Speculation = options }, pool);
+        var executor = new BatchExecutor(model, pool, scheduler);
+        var verifies = new List<BatchedVerifyRecord>();
+        executor.SpecVerifyObserverForTests = verifies.Add;
+        var seq = new SequenceState(id, Enumerable.Range(1, promptLen).ToList(), 64, BlockSize, SamplingConfig.Greedy);
+        foreach (var block in pool.AllocateNew(8)!) seq.BlockTable.AppendBlock(block);
+        seq.AdvanceComputedTokens(promptLen);
+        seq.Status = SequenceStatus.Running;
+        seq.PendingDeviceToken = model.ExpectedNext(promptLen - 1);
+        seq.PendingDevicePosition = promptLen;
+        model.Start(id, promptLen);
+        var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        for (int i = 0; i < 2; i++)
+        {
+            var work = new List<ScheduledSequenceWork> { new(seq, 1, isNewAdmission: false, isPrefill: false) };
+            var results = new List<SequenceStepResult>();
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.Null(Assert.Single(results).Error);
+        }
+
+        BatchedVerifyRecord drafted = verifies.Last(v => v.Window > 1);
+        int at = drafted.Positions[0];
+        // The gate keeps two drafts; the padded fourth row verifies the third proposal, which is right and kept.
+        Assert.Equal(4, drafted.Window);
+        Assert.Equal(Enumerable.Range(at, 4).Select(p => p == at ? drafted.Tokens[0] : model.ExpectedNext(p - 1)), drafted.Tokens);
+        Assert.Equal(4, Assert.Single(drafted.Kept));
+        Assert.Equal(new[] { 0, 0 }, model.VerifyReservations);   // a block drafter's window reserves nothing (a draft head's does)
+        Assert.Equal(Enumerable.Range(promptLen - 1, seq.OutputTokens.Count).Select(model.ExpectedNext), seq.OutputTokens);
+        Assert.Empty(model.ProtocolViolations);
+    }
+
+    /// <summary>
+    /// A step whose block drafter's gate kept none of the block it paid for verifies the block's first proposal where the
+    /// target asks (BatchedSpecVerifiesSunkProposal): a two-row window, the proposal kept when right. Without it, the step
+    /// verifies its anchor alone, as before.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BatchedBlockDraftVerifiesTheFirstProposalItsGateCut(bool sunk)
+    {
+        const int promptLen = 6;
+        const string id = "sunk-proposal";
+        var model = new FakeBatchedSpeculativeModel
+        {
+            ResumesAfterGap = true, ExactVerifyWindow = true, BlockDraftSize = 8, VerifiesSunkProposal = sunk,
+            BlockConfidences = new[] { 0.1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f },
+        };
+        var options = new SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = 4, MaxDraftTokensExplicit = true,
+            MinDraftProb = 0.5f, GovernorDisabledForTests = true,
+        };
+        var pool = new BlockPool(64, BlockSize, BlockSize * 4);
+        var scheduler = new ContinuousBatchScheduler(new SchedulerConfig { Speculation = options }, pool);
+        var executor = new BatchExecutor(model, pool, scheduler);
+        var verifies = new List<BatchedVerifyRecord>();
+        executor.SpecVerifyObserverForTests = verifies.Add;
+        var seq = new SequenceState(id, Enumerable.Range(1, promptLen).ToList(), 64, BlockSize, SamplingConfig.Greedy);
+        foreach (var block in pool.AllocateNew(8)!) seq.BlockTable.AppendBlock(block);
+        seq.AdvanceComputedTokens(promptLen);
+        seq.Status = SequenceStatus.Running;
+        seq.PendingDeviceToken = model.ExpectedNext(promptLen - 1);
+        seq.PendingDevicePosition = promptLen;
+        model.Start(id, promptLen);
+        var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        for (int i = 0; i < 2; i++)
+        {
+            var work = new List<ScheduledSequenceWork> { new(seq, 1, isNewAdmission: false, isPrefill: false) };
+            var results = new List<SequenceStepResult>();
+            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            Assert.Null(Assert.Single(results).Error);
+        }
+
+        BatchedVerifyRecord last = verifies[^1];
+        Assert.Equal(sunk ? 2 : 1, last.Window);
+        Assert.Equal(sunk ? 2 : 1, Assert.Single(last.Kept));
+        if (sunk) Assert.Equal(model.ExpectedNext(last.Positions[0]), last.Tokens[1]);
+        Assert.Equal(Enumerable.Range(promptLen - 1, seq.OutputTokens.Count).Select(model.ExpectedNext), seq.OutputTokens);
         Assert.Empty(model.ProtocolViolations);
     }
 

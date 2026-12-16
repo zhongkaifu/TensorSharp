@@ -136,6 +136,9 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash2-q8")]
     [InlineData("dspark")]
     [InlineData("dflash-yarn")]
+    [InlineData("dflash-perlayer")]
+    [InlineData("dflash-scaled")]
+    [InlineData("dflash-wide")]
     public void GraphDraftsMatchThePerOpDrafterOnTheManagedCpu(string variant) => DraftsMatch(BackendType.Cpu, variant);
 
     [GgmlTheory(BackendType.GgmlCpu)]
@@ -144,12 +147,18 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash2-q8")]
     [InlineData("dspark")]
     [InlineData("dflash-yarn")]
+    [InlineData("dflash-perlayer")]
+    [InlineData("dflash-scaled")]
+    [InlineData("dflash-wide")]
     public void GraphDraftsMatchThePerOpDrafterOnGgmlCpu(string variant) => DraftsMatch(BackendType.GgmlCpu, variant);
 
     [GgmlTheory(BackendType.GgmlMetal)]
     [InlineData("dflash")]
     [InlineData("dflash2")]
     [InlineData("dflash2-q8")]
+    [InlineData("dflash-perlayer")]
+    [InlineData("dflash-scaled")]
+    [InlineData("dflash-wide")]
     public void GraphDraftsMatchThePerOpDrafterOnMetal(string variant) => DraftsMatch(BackendType.GgmlMetal, variant);
 
     [MlxTheory]
@@ -169,6 +178,8 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash2-q8")]
     [InlineData("dspark")]
     [InlineData("dflash-yarn")]
+    [InlineData("dflash-perlayer")]
+    [InlineData("dflash-scaled")]
     public void GraphDraftsMatchTheManagedPerOpDrafterOnDirectCuda(string variant)
         => DraftsMatch(BackendType.Cuda, variant, BackendType.Cpu, ringKernel: false);
 
@@ -432,11 +443,15 @@ public sealed class GraphBlockDraftTests : IDisposable
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData("dspark")]
     [InlineData("dflash-yarn")]
+    [InlineData("dflash-perlayer")]
+    [InlineData("dflash-scaled")]
     public void DSparkAndYarnSpeculationMatchesPlainGreedyOnGgmlCuda(string variant) => GpuSpeculationMatchesPlainGreedy(BackendType.GgmlCuda, variant);
 
     [CudaTheory]
     [InlineData("dspark")]
     [InlineData("dflash-yarn")]
+    [InlineData("dflash-perlayer")]
+    [InlineData("dflash-scaled")]
     public void DSparkAndYarnSpeculationMatchesPlainGreedyOnDirectCuda(string variant) => GpuSpeculationMatchesPlainGreedy(BackendType.Cuda, variant);
 
     /// <summary>Over two whole-layer stages, with the drafter the balance now weighs on the head's stage (stage S6: a drafter
@@ -486,6 +501,9 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("dflash2-q8")]
     [InlineData("dspark")]
     [InlineData("dflash-yarn")]
+    [InlineData("dflash-perlayer")]
+    [InlineData("dflash-scaled")]
+    [InlineData("dflash-wide")]
     public void GraphDraftsMatchTheFusedDrafterOnGgmlCuda(string variant) => DraftsMatch(BackendType.GgmlCuda, variant);
 
     /// <summary>Speculation with the graph drafter emits plain greedy decoding's stream, on the Qwen 3.5 trunk and on Qwen 3.8
@@ -496,6 +514,8 @@ public sealed class GraphBlockDraftTests : IDisposable
     [InlineData("qwen4exp", "dflash2")]
     [InlineData("qwen35", "dspark")]
     [InlineData("qwen35", "dflash-yarn")]
+    [InlineData("qwen35", "dflash-perlayer")]
+    [InlineData("qwen35", "dflash-scaled")]
     public void GraphDraftSpeculationMatchesPlainGreedyOnTheManagedCpu(string family, string variant)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
@@ -1204,6 +1224,55 @@ public sealed class GraphBlockDraftTests : IDisposable
         return (family, target, draft);
     }
 
+    /// <summary>
+    /// The per-layer keys of Magnitude's exports are executed, not read and ignored: over the same weights, the drafter with
+    /// Qwen3.5-4B's layout (causal sliding layers, a bidirectional full-attention last layer) drafts other confidences than the
+    /// same drafter read with one non-causal sliding mask, and than one whose last layer slides too (past the 16-position
+    /// window, which the 21-token prompt passes), and an embedding scale moves them as well. Each on the graph programs and per
+    /// op alike (both drafters are compared to each other by GraphDraftsMatchThePerOpDrafterOnTheManagedCpu).
+    /// </summary>
+    [Fact]
+    public void PerLayerAttentionAndTheEmbeddingScaleChangeWhatTheBlockDrafts()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string target = new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true }.Write(Path.Combine(_dir, "q35-dense.gguf"));
+        int hidden = Qwen35DenseSyntheticModelBuilder.Hidden;
+        string Draft(string name, Qwen4ExpSyntheticModelBuilder.DFlashLayout layout, int layers = 3)
+            => Qwen4ExpSyntheticModelBuilder.WriteDFlash(Path.Combine(_dir, name + ".gguf"), blockSize: 4, hidden: hidden, layers: layers,
+                slidingWindow: 16, perLayer: layout);
+        float[] FirstBlock(string draft, bool perOp)
+        {
+            using var model = new Qwen35RuntimeModel(target, BackendType.Cpu, 1, null, 1, draft) { GraphBlockDraftDisabledForTests = perOp };
+            var trunk = (ISpeculativeModel)model;
+            int feat = trunk.SpecFeatureSize, vocab = model.Config.VocabSize, gamma = trunk.DraftBlockSize;
+            int[] prompt = Enumerable.Range(0, 21).Select(i => 40 + (i * 7) % 23).ToArray();
+            model.ResetKVCache();
+            var hAll = new float[prompt.Length * feat];
+            var logits = new float[vocab];
+            trunk.SpecForward(prompt, hAll, logits, allLogitsRows: false);
+            var shifted = new float[hAll.Length];
+            Array.Copy(hAll, 0, shifted, feat, hAll.Length - feat);
+            ((IDraftHead)model).DraftCatchUp(prompt, shifted, 0);
+            var ids = new int[gamma];
+            var conf = new float[gamma];
+            Assert.Equal(gamma, ((IDraftHead)model).DraftBlock(Argmax(logits, 0, vocab), hAll[^feat..], prompt.Length, ids, conf));
+            return ids.Select(i => (float)i).Concat(conf).ToArray();
+        }
+        var qwen35 = new Qwen4ExpSyntheticModelBuilder.DFlashLayout
+            { Causal = new[] { true, true, false }, Sliding = new[] { true, true, false }, RopeSections = new[] { 32, 0, 0, 0 }, MaskSlots = true };
+        string perLayer = Draft("per-layer", qwen35);
+        string uniform = Draft("uniform", null);
+        string allSliding = Draft("all-sliding", new() { Causal = qwen35.Causal, Sliding = new[] { true, true, true } });
+        string scaled = Draft("scaled", new() { EmbeddingScale = 2.5f });
+        foreach (bool perOp in new[] { false, true })
+        {
+            float[] reference = FirstBlock(perLayer, perOp);
+            Assert.NotEqual(reference, FirstBlock(uniform, perOp));
+            Assert.NotEqual(reference, FirstBlock(allSliding, perOp));
+            Assert.NotEqual(FirstBlock(uniform, perOp), FirstBlock(scaled, perOp));
+        }
+    }
+
     /// <summary>The model, its drafter on the graph programs wherever they run (ggml_metal's DFlash2 selector too, where the
     /// fused drafter is kept for speed unless <paramref name="graphOnMetal"/> is false).</summary>
     private static StandardDecoderModel Create((string Family, string Target, string Draft) files, BackendType backend, bool graphOnMetal = true)
@@ -1233,6 +1302,22 @@ public sealed class GraphBlockDraftTests : IDisposable
                 targetLayers: new[] { 2, 5, 8 }),
             "dflash-yarn" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 0, yarnFactor: 8f,
                 yarnOriginalContext: 64, targetLayers: new[] { 2, 5, 8 }, ownEmbedding: true),
+            // Magnitude's per-layer export (Qwen3.5-4B's DFlash drafter): causal sliding layers and a bidirectional full-attention
+            // last layer (bounded by the drafter's 48-position training context, so its 64-row ring wraps too), one text rotary
+            // axis, mask slots.
+            "dflash-perlayer" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, layers: 3, slidingWindow: 16,
+                perLayer: new Qwen4ExpSyntheticModelBuilder.DFlashLayout
+                {
+                    Causal = new[] { true, true, false }, Sliding = new[] { true, true, false }, RopeSections = new[] { 32, 0, 0, 0 },
+                    ContextLength = 48, MaskSlots = true,
+                }),
+            // A 128-row ring the test's positions never wrap, its lone blocks attending only the slots written so far
+            // (StandardDecoderModel.DFlashRingAttentionSlots, with a 16-position granule: DraftsMatch), against the per-op drafter's
+            // whole ring.
+            "dflash-wide" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 96),
+            // The Nemotron-3.5-Bolt-E4B drafter's dflash.embedding_scale (its trunk's sqrt(hidden)).
+            "dflash-scaled" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 4, hidden: hidden, slidingWindow: 16,
+                perLayer: new Qwen4ExpSyntheticModelBuilder.DFlashLayout { EmbeddingScale = 2.5f }),
             // dflash2-k{taps}b{block}: DFlash2 with a convolution of that many taps over blocks of that width.
             _ when variant.StartsWith("dflash2-k", StringComparison.Ordinal) && variant.IndexOf('b', 9) is int at and > 9
                 => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: int.Parse(variant[(at + 1)..]), hidden: hidden, layers: 2,
@@ -1248,7 +1333,8 @@ public sealed class GraphBlockDraftTests : IDisposable
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         var (target, draft) = Fixtures(variant);
-        using var graph = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft) { GraphBlockDraftOnMetalForTests = true };
+        using var graph = new Qwen35RuntimeModel(target, backend, 1, null, 1, draft)
+            { GraphBlockDraftOnMetalForTests = true, DFlashRingWindowStepForTests = variant == "dflash-wide" ? 16 : 0 };
         if (!ringKernel && graph.GraphExecutorForTests is TensorSharp.Cuda.CudaGraphExecutor cuda) cuda.RingAttentionDisabledForTests = true;
         using var perOp = new Qwen35RuntimeModel(target, reference ?? backend, 1, null, 1, draft) { GraphBlockDraftDisabledForTests = true };
         // Each block's slots as the two drafters decided them, to tell a near-tie from a real difference.
@@ -1256,7 +1342,7 @@ public sealed class GraphBlockDraftTests : IDisposable
         string label = $"{backend} {variant}";
         Assert.True(graph.HasDFlash && perOp.HasDFlash, $"{label}: the drafter did not attach");
         // A full-attention drafter's ring holds the trunk's context (no wrap in these cycles); the others' 32 rows wrap.
-        Assert.Equal(graph.DFlashSettings.FullAttention ? graph.DFlashSettings.RingRows : 32, graph.DFlashRingRowsForTests);
+        Assert.Equal(graph.DFlashSettings.HasFullLayers || variant == "dflash-wide" ? graph.DFlashSettings.RingRows : 32, graph.DFlashRingRowsForTests);
 
         var trunk = (ISpeculativeModel)graph;
         var drafters = new IDraftHead[] { graph, perOp };

@@ -104,7 +104,11 @@ namespace TensorSharp.Models
         internal bool ResidentStateCommitDisabledForTests { get; set; }
         internal int ResidentStateCommitBatches { get; private set; }
 
-        protected virtual bool UsesResidentStateCommit => false;
+        /// <summary>Whether a verify's commit copies the kept rows' states in one executor call (TryCommitRecurrentBatch) where the
+        /// executor can (ggml_cuda), instead of the per-layer commit graph. The commit graph's copies are a different program at
+        /// every kept count, re-captured at each commit: Qwen3.5-4B's DFlash verifies on an A40 spent 1.3-2.2 ms a commit in it,
+        /// most of it host time with the device idle. Both take the same bytes (ResidentSnapshotCommitMatchesThePerSlotGraphs).</summary>
+        protected virtual bool UsesResidentStateCommit => true;
 
         private protected override bool TryCommitRecurrentBatch(ReadOnlySpan<Slot> slots, ReadOnlySpan<int> kept)
         {
@@ -149,11 +153,16 @@ namespace TensorSharp.Models
             finally { copies.Clear(); }
         }
 
-        protected override void OnGraphCacheCleared()
+        protected override void OnGraphCacheCleared() => DropCommitGraphs();
+
+        private void DropCommitGraphs()
         {
             foreach (IGraphPlan g in _commitGraphs.Values) g.Dispose();
             _commitGraphs.Clear();
         }
+
+        /// <summary>Tests: the commit programs kept (<see cref="RunRecurrentCommitGraph"/>).</summary>
+        internal int CommitGraphsForTests => _commitGraphs.Count;
 
         /// <summary>Set the active request's recurrent states to those after <paramref name="kept"/> rows of
         /// the last <paramref name="rows"/>-row verify, from its verify buffers (0 rows: the live state is

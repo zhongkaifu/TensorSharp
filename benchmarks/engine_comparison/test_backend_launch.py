@@ -41,6 +41,64 @@ def llama_command(cpu_moe=None, **kwargs):
     return spawn.call_args[0][0]
 
 
+def magnitude_command(mtp=False, method=None, draft=None, shards=1):
+    """The command line MagnitudeServer would spawn: every shard, the drafter only when drafting."""
+    gguf = Path("/tmp/m-00001-of-%05d.gguf" % shards) if shards > 1 else Path("/tmp/m.gguf")
+    model = SimpleNamespace(gguf=gguf, mmproj=None, short_id="flash-next", draft_method=method,
+                            mtp_draft=Path(draft) if draft else None)
+    server = engines.MagnitudeServer(model, "metal", Path("/tmp/unused.log"), mtp=mtp)
+    with patch.object(engines.config, "MAGNITUDE_ENGINE", Path("/opt/magnitude-engine")), \
+         patch.object(engines.config, "MAGNITUDE_DEVICE", "cuda"), \
+         patch.object(engines.config, "MAGNITUDE_CONTEXT_TOKENS", 65536), \
+         patch.object(engines.config, "MAGNITUDE_CACHE_DIR", None), \
+         patch.object(engines.config, "MAGNITUDE_TUNING_SECONDS", None):
+        return server.command()
+
+
+class MagnitudeLaunchTests(unittest.TestCase):
+    def test_every_shard_is_its_own_model_argument(self):
+        cmd = magnitude_command(shards=3)
+        self.assertEqual([cmd[i + 1] for i, a in enumerate(cmd) if a == "--model"],
+                         ["/tmp/m-00001-of-00003.gguf", "/tmp/m-00002-of-00003.gguf", "/tmp/m-00003-of-00003.gguf"])
+
+    def test_plain_decoding_unless_the_run_drafts(self):
+        cmd = magnitude_command(method="mtp", draft="/tmp/mtp.gguf")
+        self.assertEqual(cmd[cmd.index("--method") + 1], "plain")
+        self.assertNotIn("--draft", cmd)
+
+    def test_a_drafting_run_names_the_drafter_and_its_kind(self):
+        cmd = magnitude_command(mtp=True, method="dspark", draft="/tmp/dspark.gguf")
+        self.assertEqual(cmd[cmd.index("--method") + 1], "dspark")
+        self.assertEqual(cmd[cmd.index("--draft") + 1], "/tmp/dspark.gguf")
+
+    def test_context_device_and_served_name_are_fixed(self):
+        cmd = magnitude_command()
+        self.assertEqual(cmd[0], "/opt/magnitude-engine")
+        self.assertEqual(cmd[cmd.index("--context-tokens") + 1], "65536")
+        self.assertEqual(cmd[cmd.index("--device") + 1], "cuda")
+        self.assertEqual(cmd[cmd.index("--served-model") + 1], "flash-next")
+        self.assertIn("--no-projector", cmd)
+
+    def test_thinking_is_set_the_way_its_chat_template_reads_it(self):
+        self.assertEqual(engines.thinking_body("magnitude", False),
+                         {"chat_template_kwargs": {"enable_thinking": False}, "cache_prompt": False})
+
+    def test_the_matrix_drives_magnitude_into_drafting_but_not_offload_or_tp(self):
+        cfg = engines.config
+        backend = cfg.BackendSpec(backend_id="test_gpu", display="test", kind="gpu", ts_backend="ggml_cuda")
+        model = SimpleNamespace(short_id="m", mtp_supported=True, mtp_draft=None, modalities={"text"},
+                                is_diffusion=False, min_tp=1, max_tp=0, is_moe=True)
+        scenario = next(iter(cfg.SCENARIOS.values()))
+        engine = cfg.EngineSpec(engine_id="magnitude", display="Magnitude", transport="server", backends=())
+        with patch.object(cfg, "BACKENDS", {"test_gpu": backend}), patch.object(cfg, "ENGINES", {"magnitude": engine}):
+            drafting, why = cfg.applies("magnitude", "test_gpu", model, scenario, mtp=True)
+            split, _ = cfg.applies("magnitude", "test_gpu", model, scenario, tp=2)
+            offload, _ = cfg.applies("magnitude", "test_gpu", model, scenario, cpu_moe=cfg.CpuMoeSpec(layers=4))
+        self.assertTrue(drafting, why)
+        self.assertFalse(split)
+        self.assertFalse(offload)
+
+
 class BackendLaunchTests(unittest.TestCase):
     def test_layer_split_degree_reaches_server_without_tensor_parallel_flag(self):
         spec = engines.config.BackendSpec(

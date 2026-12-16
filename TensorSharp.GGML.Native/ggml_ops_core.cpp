@@ -1816,6 +1816,7 @@ namespace tsg
 
     bool alloc_graph_moe_stream_gallocr(ggml_cgraph* graph)
     {
+        if (host_moe_seam_fault(kSeamFaultStreamAlloc)) return false;   // tests (TSGgml_HostMoeInjectSeamFaults)
         return alloc_graph_in_gallocr_slot(graph, g_moe_stream_gallocr_slots, "moe-stream-gallocr");
     }
 
@@ -3553,6 +3554,9 @@ TSG_EXPORT void TSGgml_ClearHostBufferCache()
     // test process did exactly that). A model still loaded locks its ranges again
     // at its next streamed prefill.
     tsg::host_pin_release_all();
+    // The prompt conveyor's file sources keyed by mapped addresses (tsg::moe_mapped_sources_forget).
+    tsg::moe_mapped_sources_forget_all();
+    tsg::moe_whole_layer_stacks_forget_all();
 
     // Every rank owns its own device copies; clear all of them.
     for (int r = 0; r < tsg::g_device_count.load(std::memory_order_acquire); ++r)
@@ -3791,6 +3795,47 @@ TSG_EXPORT int TSGgml_RecreateBackend()
 // resident through the final VAE decode, competing with its im2col scratch for the
 // (19 GB) Metal working set. The pipeline calls this after the denoise loop, before
 // Vae.Decode, to hand that scratch back; the next graph re-creates the gallocr on demand.
+// The device bytes the shared compute arenas of the active rank hold now, for a caller that accounts device memory: [0] the
+// one-shot graphs' reused allocator (a prompt step's arena), [1] the per-op reuse buffer, [2] the MoE-offload streaming
+// graphs' allocator, [3] the kept arenas of the graph slots (all ranks). Returns how many entries it wrote.
+TSG_EXPORT int TSGgml_SharedArenaBytes(long long* out, int capacity)
+{
+    if (out == nullptr || capacity <= 0) return 0;
+    long long values[4] = {};
+    {
+        auto& slot = g_reuse_gallocr_slots[::tsg::g_active_rank];
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        if (slot.gallocr != nullptr && slot.backend == g_backend)
+            values[0] = static_cast<long long>(ggml_gallocr_get_buffer_size(slot.gallocr, 0));
+    }
+    {
+        auto& slot = g_reuse_compute_slots[::tsg::g_active_rank];
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        values[1] = slot.buf != nullptr ? static_cast<long long>(slot.size) : 0;
+    }
+    {
+        auto& slot = g_moe_stream_gallocr_slots[::tsg::g_active_rank];
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        if (slot.gallocr != nullptr && slot.backend == g_backend)
+            values[2] = static_cast<long long>(ggml_gallocr_get_buffer_size(slot.gallocr, 0));
+    }
+    values[3] = tsg::kept_arena_bytes();
+    const int n = capacity < 4 ? capacity : 4;
+    for (int i = 0; i < n; ++i) out[i] = values[i];
+    return n;
+}
+
+// TSGgml_SharedArenaBytes for the device of `rank` (a mesh's tensor-parallel rank or layer-split stage), the calling thread's rank
+// unchanged; 0 where that rank has no backend.
+TSG_EXPORT int TSGgml_SharedArenaBytesOfRank(int rank, long long* out, int capacity)
+{
+    if (rank < 0 || rank >= tsg::TSG_MAX_DEVICES || rank >= tsg::g_device_count.load(std::memory_order_acquire)
+        || tsg::dev(rank).backend == nullptr)
+        return 0;
+    tsg::ScopedRank scoped(rank);
+    return TSGgml_SharedArenaBytes(out, capacity);
+}
+
 TSG_EXPORT void TSGgml_ReleaseReuseComputeBuffers()
 {
     // Drain first. Under async compute the last graph's command buffer is still
@@ -4061,7 +4106,7 @@ TSG_EXPORT int TSGgml_DeviceMemoryInfo(int64_t* free_bytes, int64_t* total_bytes
     if (dev == nullptr)
         return 0;
     std::size_t free_sz = 0, total_sz = 0;
-    if (!try_discrete_cuda_memory(dev, free_sz, total_sz))
+    if (!try_discrete_cuda_memory(dev, free_sz, total_sz) && !tsg::try_vulkan_device_memory(dev, free_sz, total_sz))
         ggml_backend_dev_memory(dev, &free_sz, &total_sz);
     if (total_sz == 0)
         return 0;
@@ -4070,6 +4115,17 @@ TSG_EXPORT int TSGgml_DeviceMemoryInfo(int64_t* free_bytes, int64_t* total_bytes
     return 1;
 }
 
+
+// TSGgml_DeviceMemoryInfo for the device of `rank` (a tensor-parallel rank's or a layer-split stage's GPU), the calling thread's
+// rank unchanged. 0 where that rank has no backend yet (nothing is initialized for it here).
+TSG_EXPORT int TSGgml_DeviceMemoryInfoOfRank(int rank, int64_t* free_bytes, int64_t* total_bytes)
+{
+    if (rank < 0 || rank >= TSG_MAX_DEVICES || rank >= tsg::g_device_count.load(std::memory_order_acquire)
+        || tsg::dev(rank).backend == nullptr)
+        return 0;
+    tsg::ScopedRank scoped(rank);
+    return TSGgml_DeviceMemoryInfo(free_bytes, total_bytes);
+}
 
 TSG_EXPORT void TSGgml_InvalidateHostBuffer(void* ptr)
 {
@@ -4149,6 +4205,8 @@ TSG_EXPORT int TSGgml_ReleaseHostRanges(const void* const* bases, const std::uin
         tsg::moe_hot_tier_drop_ranges(ranges);
         for (const auto& span : ranges.spans) tsg::host_expert_io_on_drop(reinterpret_cast<const void*>(span.first));
         tsg::host_pin_release_ranges(ranges.spans);
+        tsg::moe_mapped_sources_forget(ranges.spans);
+        tsg::moe_whole_layer_stacks_forget(ranges.spans);
         clear_last_error();
         return dropped;
     }

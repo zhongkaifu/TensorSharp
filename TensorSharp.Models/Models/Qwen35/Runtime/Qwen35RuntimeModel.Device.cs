@@ -36,13 +36,21 @@ namespace TensorSharp.Models
             int capacity = step.InitialVerifySnapshotCapacity;
             if (capacity > rows && !hadBuffers)
             {
-                try { state.EnsureSpecBuffers(rows, capacity); }
+                bool allocated;
+                try { allocated = state.EnsureSpecBuffers(rows, capacity); }
                 catch (OutOfMemoryException ex) { throw new VerifySnapshotReservationException(ex); }
+                if (allocated) DropCommitGraphs();
                 return;
             }
             if (capacity == 0)
                 capacity = ResolveInitialVerifySnapshotCapacity(step.Sequences, step.Starts[sequence]);
             bool moved = capacity == 0 ? state.EnsureSpecBuffers(rows) : state.EnsureSpecBuffers(rows, capacity);
+            // A commit program is found by its first recurrent layer's verify buffer alone (RunRecurrentCommitGraph) and binds
+            // every layer's buffers and live states. Buffers allocated where a released slot's were (a retained slot gives its
+            // buffers back, ReleaseSpecBuffers, and the graph cache stays) found that slot's program: on an A40, a Qwen3.5-4B
+            // DFlash request after four had ended copied through their freed buffers (CUDA error: invalid argument,
+            // cudaMemcpy2DAsync). Any allocation drops the commit programs; they are rebuilt at the next commit.
+            if (moved) DropCommitGraphs();
             // First allocation cannot invalidate a graph's existing addresses. Keep other slots' plans, including
             // warmed verify widths, when a new slot speculates for the first time.
             if (hadBuffers && moved) NoteGraphBindingsChanged();

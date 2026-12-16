@@ -11,8 +11,9 @@
 //   mm_combine                    y[t][d] = sum_k w(t, k) * YE[pos(t, k)][d], k in order
 // Changes from upstream (TensorSharp): only these kernels are kept (the plan, gather, the v3 GEMMs and combine; not
 // mm_gu/mm_down/mm_gu2/mm_down2/mm_gu4..6/mm_scan6), only the Q2_0 decode (W4<T_Q2_0> and the generic W8) and only
-// the Q2_0 instantiations at upstream's chosen tiles (gate/up 16x32x32 on 4 simdgroups, down 16x64x32 on 2); the
-// kernel bodies are unchanged. Compiled after quant.metal (fmt, load_tab) in TensorSharp's tensor-API library.
+// the Q2_0 instantiations at upstream's chosen tiles (gate/up 16x32x32 on 4 simdgroups, down 16x64x32 on 2); MmArgs
+// carries a SwiGLU limit that mm_gu3's epilogue applies (DeepSeek V4.1's clamped SwiGLU); the kernel bodies are
+// otherwise unchanged. Compiled after quant.metal (fmt, load_tab) in TensorSharp's tensor-API library.
 
 struct MmPlanArgs {
     uint n_ent;      // T * topk
@@ -119,6 +120,8 @@ struct MmArgs {
     uint d_row;      // bytes per down row (n_ff values)
     uint n_embd;
     uint n_ff;
+    uint limit;      // the SwiGLU limit's float bits, 0: none (DeepSeek V4.1's clamped SwiGLU in mm_gu3)
+    uint pad;
 };
 
 // grid (T * n_embd / 256), 256 threads
@@ -273,8 +276,13 @@ kernel void mm_gu3(device const uchar* W [[buffer(0)]], device const half* XS [[
     }
     for (uint16_t i = 0; i < accg.get_capacity(); ++i)
         if (accg.is_valid_element(i)) {
-            const float g = accg[i];
-            accg[i] = g / (1.0f + exp(-g)) * accu[i];
+            float g = accg[i], u = accu[i];
+            if (a.limit != 0u) {   // gate <= L, up in [-L, L], as the host kernels clamp them
+                const float L = as_type<float>(a.limit);
+                g = min(g, L);
+                u = clamp(u, -L, L);
+            }
+            accg[i] = g / (1.0f + exp(-g)) * u;
         }
     tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tO(ot[sg], dextents<int32_t, 2>(TN, TM));
     accg.store(tO);
