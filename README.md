@@ -179,3 +179,7 @@ Zhongkai Fu
 ## License
 
 See [LICENSE](LICENSE) for details.
+
+## Sponsors
+
+[![TensorSharp × Mozhenzhen](sponsors/mozhenzhen-en-3x1-TensorSharp.png)](https://mozhenzhen.com/go/tensorsharp)

@@ -178,3 +178,7 @@ Zhongkai Fu
 ## 许可证
 
 详见 [LICENSE](LICENSE)。
+
+## 赞助商
+
+[![TensorSharp × 模真真](sponsors/mozhenzhen-zh-3x1-TensorSharp.png)](https://mozhenzhen.com/go/tensorsharp)
