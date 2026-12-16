@@ -1810,6 +1810,65 @@ MiniMax-H3 denoiser tests refusing ggml_vulkan). The four halves at b38b5ed2 bel
 
 <!-- S6B-STATUS -->
 
+### 7.11 S10 status: the switch
+
+Branch `wip/glm53-s10` (from 731f70ca; `feature/glm53flash-unified` 888bf68d, with main 53abac17, merged in at e4062046).
+Commits: 99abe7c0 (**DEFAULT CHANGE**: the switch, the hold list, the oracle seam, the conformance lists, the tests), 49b43956
+(`eng/validation/glm53flash-surfaces.py`, the serving fixture profile), de39bb9e (catalogs and presets), DOCS (docs, en + zh-cn),
+DESIGN (this section).
+
+**The switch (D80).** The `glm5next` descriptor builds `Glm5NextRuntimeModel` with `ServingContract.SharedRuntime(hasRoutedExperts:
+true)` on every backend, MLX included; multi-node layer split and tensor parallelism stay declared on ggml_cuda. glm-dsa keeps the
+legacy `GlmDsaModel` and its own contract. `glm5next` left `LegacyBespokeFamilies` and its seven `KnownGaps` rows
+(`ContinuousBatching@cpu`, `@cuda`, `ExpertOffload@cuda`, `HybridParallel@cuda`, `@ggml_cuda`, `@ggml_vulkan`, `TensorParallel@cuda`);
+`Glm5NextRuntimeConformanceTests` declares every mechanism (TP 2, stages 2 and 4, the hybrid, host experts, slots, concurrency,
+checkpoints, speculation). Prefix cache: the holder-adapter row and the conformance script on the synthetic fixture through the
+descriptor (`Glm5Next_SyntheticFixture_PassesTheConformanceScript_OnCpu`: capture, clones, donations, truncation refused, the
+primary conversion, batched release, export/import).
+
+**The hold list (`GlmDsaArchitecture.LegacyHolds`, in code; no option, switch or variable reaches it).** A load on a held lane
+builds the legacy wherever the legacy's own contract (`LegacyFlashDescriptor`, not registered) accepts its placement and expert
+offload, and prints one note; what only the runtime serves there (`--tp` and `--n-cpu-moe` on `--backend cuda`, the hybrid) builds
+the runtime. Held at S10:
+
+| Lane | Open gates | Owner |
+|---|---|---|
+| ggml_vulkan | greedy streams (D48, D69: router top-8 near-ties; a waiver is the user's); ~512-token TTFT 1.05x | S6c |
+| `--backend cuda` (direct CUDA) | cold load 1.069x | S6c |
+| ggml_cuda multi-node | multi-node TP and layer split not run (D56) | S10's two-local-node run (D81) |
+
+Every other lane switched: managed cpu, ggml_cpu, ggml_metal, MLX, ggml_cuda one device / layer split / tp / hybrid / host
+experts. The coordinator releases a lane by deleting its row (here and in `Glm5NextDescriptorSwitchTests.HeldLanes`).
+
+**The oracle seam (S10 to S11).** `GlmDsaArchitecture.CreateLegacyModel` loads the legacy under its own contract through
+`ModelBase.CreateWithArchitectureForTests` (the next load only); the frozen goldens' self-checks and every test that measures the
+legacy as its reference use it. `eng/validation/Glm5NextRuntimeHost` stays, its seam now lifting the holds (the held lanes' gates
+are measured through it); S11 deletes the seam, the tool and the holds.
+
+**Mac (M5 Pro, ggml bb877c0c unchanged).** The switch's classes (GLM, conformance lists, prefix-cache coverage, fingerprints,
+digests, placement gates, usage) at 49b43956: cpu 769 passed, 0 failed, 118 skipped; metal 733 / 0 / 139. Full suites at 4197a879
+(after the merge of 888bf68d; one chunked run a pin): **cpu 15,750 passed, 0 failed, 1,556 skipped; metal 15,698 passed, 0 failed,
+1,594 skipped**, no chunk aborted; TensorAgent's catalog tests 220 / 0. Synthetic end to end through the shipped hosts
+(`eng/validation/glm53flash-surfaces.py` on `GlmDistributedFixture serving`: the g5n geometry with image tokens and the NextN
+block, the synthetic GLM-OCR mmproj; `--ignore-eos`, `--spec-pmin 0`) on `--backend cpu`, `ggml_cpu` and `ggml_metal`: the load's
+line is the runtime family's on every lane, server and CLI; OpenAI (plain and streamed), Responses, Ollama (generate, chat),
+Anthropic, the Web UI's `/api/chat`, an image through OpenAI and Ollama and the CLI with an image all answer; four requests at once
+equal each alone (4/4); n-gram (13 of 13 drafts accepted on the quoting prompt) and NextN (forced drafting, 27-48 drafts with
+rollbacks) equal plain greedy on every lane. Reuse rows are recorded, not gated (D84).
+**VM (glm-c: 4x A40 46,068 MiB, ECC on, driver 595.112.07, CUDA 13.2; GLM-5.3-Flash UD-Q3_K_XL; ggml bb877c0c; the legacy is main
+94e7ffdc's tree built beside the branch's).** Through the shipped server and CLI (`glm53flash-surfaces.py`, the mmproj-F16 S7
+used, the labeled image `number-7319.png`): on ggml_cuda `--layer-split 4`, `--tp 4` and `--tp 4 --n-cpu-moe 4` the load's line is the
+runtime family's; OpenAI (plain, streamed), Responses, Ollama (chat, generate), Anthropic, the Web UI's `/api/chat` and the CLI
+answer; the image answer is 7319 through OpenAI and Ollama; multi-turn reuse (`multiturn-reuse.py`) is the whole previous turn on
+every turn through OpenAI and the Web UI (0, 719 / 746, 906 / 1,110, 1,270 / 1,290), and through Ollama but its second turn, where the
+legacy reuses nothing too (the client's echo); n-gram and NextN speculation run, their replies equal plain greedy on the quoting
+prompt (free text parts by D40). The held lanes (ggml_vulkan and cuda `--layer-split 4`) build the legacy through the server and the
+CLI, the note printed, every surface answering and the image read as 7319. NextN under `--tp 4` accepted 39-45% of its drafts against
+50% / 93% under `--layer-split 4`: fixed (D85). Vulkan-pin switch classes: 660 passed, 2 failed, 150 skipped, both failures not the
+switch's (the GLM host-expert `OnCuda` row fails in S6c's run at 731f70ca too; qwen3vl's Vulkan relL2 is main's). Pending (queued on
+glm-c): the cuda-pin classes, the serving bench (legacy vs runtime, `--layer-split 4` and `--tp 4`), NextN after D85, the two-local-node
+run (D81).
+
 ## 8. Decisions
 
 Recommendations for the coordinator (D1-D37 decided as each row says; D33-D37 from the VM runs of S3):
@@ -1886,6 +1945,12 @@ Recommendations for the coordinator (D1-D37 decided as each row says; D33-D37 fr
 | D68 | A recycled slot's recurrent states reset by zeroing their device copies where they live (`TSGgml_ZeroExistingDeviceCopies`: ggml's own `ggml_backend_tensor_memset` on each copy's buffer, any device count; ggml-cuda and ggml-vulkan), the host values cleared beside them in parallel, instead of clearing on the host and uploading every state whole (GLM-5.3 Flash's ~150 MB of KDA states: ~25 ms of each ggml_cuda layer-split prompt step, 60-88 ms on ggml_vulkan) | **S6b: adopted** (coordinator 12-15: device-side zeroing; shared code for every hybrid recurrent model; TensorSharp's native code, ggml unchanged). b38b5ed2, DEFAULT CHANGE. Every rank's cache is visited (a layer split keeps each stage's copies in its own device's cache: the first build zeroed rank 0's only, and the two-stage case caught it on both GPU pins). Bit for bit: `Qwen35RuntimeTests.ARecycledSlotsStatesZeroedOnTheirDevicesRunAsAFreshSlot` (zeroed == the host clear and upload == a fresh slot): glm-b ggml_cuda and ggml_vulkan, one stage and two, each through the device zero; the Mac (ggml_cpu, ggml_metal: no device zero, the old path, compared all the same) one stage; its two-stage case has one device there and returns without testing, not counted. The hybrid families' Mac classes passed (cpu 1,666 / 0 failed, metal 1,659 / 0) and the full Mac suites (below). First tried as an idle-time reset (pooled slots reset a layer a slice while idle): not adopted, a client that sends its next request at once leaves the engine idle a few ms, the reset never finished and the slice cost ~3 ms a request |
 | D69 | ggml_vulkan's greedy stream gate (D48): the widest first parting 0.5724 nat at greedy-0 token 81 against the record's 0.44783 | **Coordinator 12-15: FAIL stands; cause: router top-8 near-ties at layers 19-23 around positions 79-82 (smallest gap 5.2e-5), not a TS op.** The router probe (§7.9 item 3): at layer 21, row 81 both backends select the same eight (gaps 0.0110 / 0.0133); they part at row 79 layer 21 (129 / 127, gap 5.2e-5), row 81 layer 23 (37 / 45, gaps 0.0332 / 0.0015) and row 82 layer 21 (100 / 55); with layers 19-23 tapped also row 79 layer 20, row 80 layer 19 (271 / 269, gap 0.00098), row 81 layers 20 and 22 (gaps 0.00019, 0.000066); the legacy Vulkan engine has no tap seam. No rule change, no waiver; the user decides at S10 |
 | D70 | Hosts compile the inference code on a background thread while the startup model's weights load (`ModelLoadJit.StartWarmup`, TensorSharp.Core / .Runtime / .Models and the backend's assembly; not on cpu / ggml_cpu; stops on a failed load or exit; `TS_LOAD_PREJIT=0` off) | **Coordinator 12-15: approved** (8ecb3be2, 11c0e422; DEFAULT CHANGE for every host's startup; one row past S6b's D62-D69, renumber if it collides). GLM-5.3 Flash direct CUDA: the warm-up spent 781 of 1,373 ms in the JIT; ready 27.3-27.6 s against 27.8-28.6 (the legacy 26.1-26.6), the first request 561-634 ms against 848-913. Qwen3.5-9B Q8_0 on the Mac (warm loads, median of 3): ggml_metal ready 1.73-1.75 s against 1.76-1.77, the first request 203 against 285 ms; ggml_cpu (its warm-up computes on every core) 12.19 against 11.69 s, so the CPU backends do not start it. A GPU backend whose load is CPU-heavy (host experts) not measured. A failed startup load (a non-GGUF file, ggml_metal) stops it and the host exits in 0.6 s (exit 2); it is a background thread, so it never holds a process open. At the final head GLM-5.3 Flash's cold load stays **FAIL at 1.069x** (§7.9) |
+| D80 | The switch with a hold list: what a held lane builds, and the contract while lanes are held | **Built (99abe7c0, DEFAULT CHANGE)**: the descriptor declares `ServingContract.SharedRuntime(true)` (its seven `KnownGaps` rows closed) and builds the runtime family; `GlmDsaArchitecture.LegacyHolds` (code only) keeps a lane on the legacy wherever the legacy's own contract serves the load (`LegacyFlashDescriptor`, not registered), one note at load; what only the runtime serves on a held lane builds the runtime (no legacy to keep). While a lane is held the contract claims more than its held loads do (continuous batching on `cuda`: the legacy engine takes turns); the loader refuses nothing the legacy served, and S11 removes the difference. The legacy is reachable otherwise only through the oracle seam `CreateLegacyModel` (tests); `Glm5NextRuntimeHost`'s seam lifts the holds for S6c's gate runs |
+| D81 | Multi-node ggml_cuda (`--tp-node-id`/`--tp-peers`) after the switch: the runtime's multi-node path was never run on GLM (D56) | **Coordinator 2026-12-16: held** (untested is not passing); S10 runs it as two local nodes on the 4x A40 (two processes of 2 GPUs, loopback peers, both arms, layer split and TP): the greedy cases, a 5-chunk paired NLL, prefill 2K and decode (one ABBA round), clean shutdown; released if it passes, held with the cause if not. Pending (queued on glm-c) |
+| D82 | TensorAgent's K/V bytes a token for GLM-5.3 Flash (12 x (512 + 128) x 2 = 15,360, an estimate) | **Corrected** to the runtime's trunk rows 11 x (512 + 256) x 2 = 16,896 (de39bb9e; the K = V latent and the pooled indexer's key and gate on the 11 MLA layers, D25; the NextN block's own rows only when drafting); the load line on glm-c to confirm |
+| D83 | The VM drivers' legacy arm after the switch (the shipped server in the same tree now builds the runtime on ggml_cuda) | `glm5next-serving-vm.sh` / `glm5next-vision-vm.sh` take the legacy's server from a pre-switch build (`--legacy-dll`); the bench's arms name their trees |
+| D84 | The Mac synthetic end-to-end run's reuse rows | Recorded, not gated: the seeded weights emit bytes that are not UTF-8 (U+FFFD after decoding), so a client's echo of a reply re-tokenizes differently and the next turn reuses only up to it (or nothing for a recurrent stack without a checkpoint there); real-weight reuse through the same surfaces is the gate (VM) |
+| D85 | NextN under `--tp`: the draft layer restarted after the prompt (per-rank steps did not hand it their rows: DraftLayerSelfCatchUp was off under per-rank graphs, the engine prefilled plainly), so `--tp 4` accepted 39% / 40% (free text / a quoting prompt) against `--layer-split 4`'s 50% / 93% (the legacy has no Flash NextN on any lane) | **Fixed (76812d74, shared runtime code: every family with an MTP draft layer under `--tp`)**: a followed per-rank step asks the ranks for its final rows (CaptureFinal) and the draft layer takes them in a step of no rank after them (FollowDraftAfterRankedStep, a whole graph's EmitDraftFollow pairing). Test `TheNextNHeadReadsThePromptUnderTensorParallelism` (engine, managed, F32): tp 2 drafts as one device (60 drafts in 22 windows; 57 in 21 before). Mac speculation / draft / TP classes of every family: cpu 1,551 / 0 / 247, metal 1,497 / 0 / 272. Real-weight acceptance after the fix: pending (glm-c `jobN`) |
 
 ## 9. Options and settings
 
