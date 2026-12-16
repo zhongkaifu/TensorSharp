@@ -1810,6 +1810,265 @@ MiniMax-H3 denoiser tests refusing ggml_vulkan). The four halves at b38b5ed2 bel
 
 <!-- S6B-STATUS -->
 
+### 7.10 S6c status: full suites, ggml_vulkan TTFT, direct-CUDA cold load, host-expert serving RSS
+
+Branch `wip/glm53-s6c` (731f70ca, then `feature/glm53flash-unified` 888bf68d merged, which carries main 53abac17 with #488 and
+#493: 14be0168; local only), 2026-12-15/16. glm-b (`:22126` at .195) was shut down during the stage; S6c's first suites there
+(731f70ca, cuda chunks 0-8) were lost with it, and S6b's unanalysed results had been copied to the Mac first (the ignored
+`artifacts/glm53/s6c/s6b-results/`). Every new number is from the new 4x A40 glm-c (`:22126` at .206: ECC on, 46,068 MiB a GPU,
+driver 595.112.07, CUDA 13.2, ggml bb877c0c with 0 local changes in every tree; shared with three other agents through
+`eng/gpufifo`, short checks through `eng/gpufifo-prio`). Peer access stays off (`TENSORSHARP_TP_DISABLE_P2P=1
+TS_GGML_TP_AR_PROBE=0 NCCL_P2P_DISABLE=1` in every job). Trees, each synced by content from the worktree:
+- `trees/s6c-base`: the legacy arm, main 94e7ffdc's GLM code;
+- `trees/s6c`: 14be0168 (the merged head, frozen for the first suites);
+- `trees/s6cf`: the final code, 8be41be8;
+- `trees/s6cx`: the experiment tree (the head plus working changes, `TS_S6CX_*` switches and stderr probes; never committed as such);
+- `trees/s6c-b38`, `trees/s6c-731`, `trees/s6c-m488`, `trees/s6c-m493`: the bisect's trees (b38b5ed2, 731f70ca, 731f70ca + #488,
+  731f70ca + #488 + #493).
+
+Raw record: `artifacts/glm53/s6c/` (scripts in `vm2/`; the VM's results under `/workspace/ts/s6c`, copied to `vm2-results/`; the
+Mac's in `mac/`).
+
+**Commits.**
+- 14be0168: the merge (coordinator's order).
+- 6543979a (D72, DEFAULT CHANGE): the eagerly loaded tensors' page-cache prefault runs beside the device setup.
+- 9b04e4f0 (D71, DEFAULT CHANGE): ggml_vulkan stage rows go to the next stage through reused native host memory.
+- 8be41be8 (D78): a device-zero reset gives the lazily reset KDA host pages back (a regression of S6b's D68 beside S8/S9's D54).
+- 80ccbd91: `glm53flash-prefill-sweep.py --gap-ms` and each request's start-to-end time (D76's re-gate).
+- 87b9061b (D79): the direct-CUDA host-expert test asserts #488's expert paths (test only).
+- 4f0dd50c (D72, DEFAULT CHANGE): each device's tensor executor loads its lazily loaded kernel modules beside the weight upload.
+- 0ab909be (D77): a hosted MoE layer's graph on the host places its intermediates with a graph allocator (shared native code).
+
+**S6b's saved results, analysed** (b38b5ed2 unless named).
+- *Direct-CUDA cold load* (`coldload15/16`, the experiment patch `s6bx-patch-steps.py`'s phase lines; 2 loads an arm, interleaved,
+  page cache evicted):
+
+  | arm | ready (s) | first TTFT (ms) |
+  |---|---|---|
+  | legacy | 26.06 / 25.83 | 980 / 949 |
+  | runtime as built | 27.35 / 27.59 | 730 / 690 |
+  | early prefault | 26.80 / 27.04 (1.038x) | 567 / 679 |
+  | early prefault + `TS_PREFILL_WARMUP=0` | 26.59 / 26.55 (1.024x) | 738 / 739 |
+
+  The runtime's load phases:
+  - process start to the load's phases: 1.6-1.9 s;
+  - mesh: 0.47 s;
+  - the eagerly loaded tensors' page-cache prefault: 1.5 s (8.8 GiB, 32 streams);
+  - LoadWeights' reads: 0.9 s;
+  - fusions: 0.27 s;
+  - **residency: 21.2-21.3 s against the legacy's 22.6 s of streaming** (the runtime is faster there);
+  - warm-up: 0.9-1.0 s (the legacy's: 0.09 s).
+
+  The early prefault runs beside the device setup (devices 0.5 -> 1.5 s, weights 2.7 -> 1.2 s), a net -0.55 s: D72.
+- *ggml_vulkan ~512 prompt* (`vkperf15.txt`, upstream ggml-vulkan's `GGML_VK_PERF_LOGGER`, three prompts of 511 / 511 / 515 rows an
+  arm, one server each): 6,033 against 6,244 ms of op time, +70 ms a prompt. A source comparison of the two graphs (both arms' ggml
+  calls) attributes it:
+  - **(i) flash attention on F32 K/V at the exact length** (k 511 / 515). The legacy reads F16 cache views padded to 256 (k 512 /
+    768), which ggml-vulkan's aligned shader takes: +31 ms over three prompts. The runtime's prompt chunks attend the padded F16
+    window only where a family opts in on ggml-vulkan (`PadsPromptWindowsOnVulkan`, LFM3 does); GLM did not. Tried: D73.
+  - **(ii) the routed experts' weighted sum as 7 + 1 separate ADDs.** ggml-vulkan fuses that chain into MULTI_ADD when its adds are
+    consecutive. The legacy gets that order from ggml_backend_sched, which runs the backend's graph_optimize for every split; the
+    runtime allocates and runs its graphs itself and called the optimizer only on Metal and CUDA: 1,422 ADDs against 1,179 ADDs + 129
+    MULTI_ADDs. Tried: D74 (the order) and D75 (the optimizer).
+  - **(iii) attn_q_a** (q8_0 4096 -> 1536, 33 calls): 2.7x the legacy's time a call, on identical ggml calls (operands contiguous F32
+    in both). Not explained from source.
+  - MUL_MAT_ID (gate / up / down) and GATED_DELTA_NET: 2-5% a call, with operands identical in layout. Single runs, not interleaved.
+- *ggml_vulkan's prompt step outside the stage graphs* (`stepv16`; `stepc16` is ggml_cuda for contrast): each stage boundary of a
+  ~512-row prompt took **16.5-25.8 ms on ggml_vulkan, through managed arrays** (the plan's output, a clone, a fresh host tensor,
+  then the next run's upload): ~60 ms a prompt. On ggml_cuda it takes 0.1 ms, a device hand-off (`TSGgml_GraphHandOff`, CUDA only).
+  Graph builds: 1-15 ms a stage. A new slot: 9.8 ms. Fixed: D71.
+- *Suites at b38b5ed2* (glm-b, 28 chunks, four halves): cuda 17,362 passed / 7 failed / 1,061 skipped; vulkan 16,782 / 29 / 1,345.
+  New against S8/S9's main-known list: `GgmlCudaDeviceOrdinalSourceTests.ARawCudaSetDeviceTakesARuntimeOrdinal` (both pins: the
+  source check S6b's D68 code tripped; fixed by 731f70ca) and `Qwen4ExpRuntimeTests.SingleSlotGdnRegionsPreserveQwen4DecodeAndContinuation`
+  (cuda, chunk 21; it passed in S2's chunk 21 and failed in S6's: K3 found it order-dependent on main, below). Every other failure is main's: `HostPinLifetimeTests` x2, Qwen35 TradedOut /
+  DirectCudaTensorParallel, `GgmlZeroDeviceCopiesTests` (chunk order); on vulkan DiffusionGemma, GPT-OSS x2, MiniMax-H3 x18 (the
+  denoiser refuses ggml_vulkan), Qwen35 x3, Raon x3 and the qwen3vl conformance.
+
+**Gate (a), ggml_vulkan TTFT** (layer split 4; the sweep tool's ~512 bodies and short prompts, 8 decode tokens; each arm a fresh
+server; `vm2/probe.sh`).
+- *Screening, V1* (14be0168 and s6cx's switches; arms in order and reversed over two rounds, 6 ~512 bodies and 16 short prompts a
+  server; medians over both rounds; bounds legacy x 1.02 + 5 ms: ~512 2,285, short 795):
+
+  | arm | ~512 TTFT (ms) | short TTFT (ms) | short start-to-end (ms) |
+  |---|---:|---:|---:|
+  | legacy | 2,235.3 | 774.5 | 996.3 |
+  | head (host hand-off) | 2,361.5 (1.056x) | 814.2 (1.051x) | 998.9 |
+  | native hand-off (D71) | **2,233.9 (0.999x)** | 819.9 (1.059x) | 1,009.9 |
+  | + padded F16 windows (D73) | 2,282.6 (1.021x) | 820.5 | 1,011.4 |
+  | + MULTI_ADD order (D73 + D74) | 2,239.9 (1.002x) | 821.7 | 1,009.4 |
+  | + graph_optimize (D73 + D75) | 2,290.2 (1.025x) | 848.7 (1.096x) | 1,026.1 |
+
+  The hand-off closes the ~512 cell; padding and the order add nothing on GLM, the optimizer costs (D73-D75).
+- *Non-GLM check of the shared ggml_vulkan changes* (Q1: the synthetic Qwen3.5 MoE, 16 layers, 64 experts top 8, layer split 2 and
+  4, `S6cVulkanSpeedProbeTests` (experiment only, not committed), two interleaved rounds): the hand-off and the expert-sum order keep
+  the logits hashes of the host hand-off (stages 2 `A5CF3A3C`, 4 `42B9BBAC`); graph_optimize does not (`35381C1A`, `D711BF63`).
+  Prompt step / decode, medians of two rounds: layer split 2 31.7 / 21.2 -> 20.3 / 19.9 ms and 3.79 / 2.57 -> 2.69 / 2.56 ms; layer
+  split 4 38.5 / 25.5 -> 31.9 / 34.5 ms and 5.35 / 3.60 -> 3.83 / 3.44 ms (a small model: noisy). `StageHandOffTests` on the vulkan
+  pin 28 passed / 2 skipped (2- and 3-device ggml_vulkan cases new: host and device hand-off logits bit for bit, qwen35, mistral3,
+  gemma4, pipelined and not).
+- *Short TTFT after the merge* (B3, the bisect: legacy / b38b5ed2 / 731f70ca / head, in order and reversed, 32 short prompts a
+  server): the legacy 782.4 ms, b38b5ed2 785.1 (1.003x), 731f70ca 788.2 (1.007x), the head 817.7 (1.045x, bound 803.0). It came
+  with the merge of main. The server's prompt time is the same (681-700 ms at 731f70ca and the head); TTFT less the server's
+  prompt time 97-100 ms at b38b5ed2 / 731f70ca and 131-133 at the head (the legacy's 124-127), one decode step more; the 8-token
+  decode rate the client sees rose with it (23.8-25.9 -> 28.2-28.9 tok/s). Cause: main's dbaad48c (#488, "A reply ends when its
+  ending token is drawn"): the server's last chunk and `[DONE]` go out when the last token is drawn, before the step that forwards
+  it, and the request is retired after that step. A client that sends its next request the moment `[DONE]` arrives starts it one
+  step later: about one decode step of TTFT moves from the end of one request to the start of the next, and a request's
+  start-to-end time is unchanged. **Coordinator 12-16 (D76): no scheduler change; a main-level trade, not a GLM regression; the
+  short cell is re-gated with a client gap longer than a decode step (400 ms) and each request's start-to-end time.**
+- *Re-gate at the final code, G1* (8be41be8 - the later commits change neither ggml_vulkan nor a layer split's prompt path; legacy /
+  final / final / legacy x 2 rounds, 6 ~512 bodies and 32 short prompts a server, 400 ms between requests; bounds legacy x 1.02
+  + 5 ms):
+
+  | | ~512 TTFT (ms) | short TTFT (ms), per server | short start-to-end (ms) |
+  |---|---:|---|---:|
+  | legacy | 2,474.5 | 789.7 (794.0 / 785.3 / 791.9 / 789.7) | 1,018.6 |
+  | final | **2,362.4 (0.955x)** | **790.0 (1.000x)** (789.7 / 779.7 / 793.4 / 795.1) | 976.0 (0.958x) |
+
+  **PASS** on both cells (bounds 2,529 and 810.5). With a gap longer than a decode step the short-prompt TTFT is the legacy's, and a
+  request's start-to-end time is shorter than the legacy's; the ~512 cell holds D71's gain (this session's legacy ~512 ran slower
+  than V1's, 2,474 against 2,235 ms).
+
+**Gate (b), direct-CUDA cold load** (`--backend cuda --layer-split 4`; `vm2/coldload.py`: the model's pages evicted before each
+load, ready = the server answers `/api/tags`, then the first and a second request's TTFT, 8 tokens each; gate: ready <= the
+legacy's x 1.05, the first TTFT not worse than the legacy's).
+- *L1* (14be0168 and s6cx, arms interleaved x 3): the legacy 17.18 / 16.66 / 16.69 s (first TTFT 1,036 / 1,108 / 1,153 ms), the
+  head 17.65 / 17.92 / 19.32 (725 / 758 / 654), the early prefault 17.16 / 17.94 / 17.41 (722 / 726 / 710), the early prefault
+  without the prefill warm-up (`TS_PREFILL_WARMUP=0`) 17.17 / 17.18 / 16.68 (943 / 913 / 1,349). Medians 16.69, 17.92 (1.074x),
+  17.41 (1.043x), 17.17 (1.029x). The early prefault was committed (D72); skipping the prefill warm-up was not (one first TTFT
+  past every legacy one).
+- *L2* (the final code 8be41be8 against the legacy, legacy / final / final / legacy x 2): the legacy 16.79 / 16.14 / 15.89 / 15.94 s
+  (first TTFT 1,084 / 1,042 / 1,085 / 1,099 ms; second 378-379), the final code 17.89 / 17.38 / 17.43 / 17.62 (668 / 622 / 689 /
+  580; second 315-318). Medians 16.04 and 17.53: **1.093x, FAIL** (bound 16.84), every final load slower than every legacy one; the
+  legacy loaded faster in this session than in L1, the final code as fast as L1's early prefault. Load phases, final: devices
+  0.6-0.8 s, weights mapped and read 1.3-1.6, resident 11.7-12.2, caches 0.1, warm-up 1.06-1.12 s (decode 0.52-0.57, the 64-token
+  prefill 0.49-0.55); the legacy: model ready 13.8-14.0 s, warm-up 0.10 s. The load itself matches the legacy's; the gap is the
+  warm-up (~1.0 s) and ~0.3-0.5 s of process start.
+- *Where the warm-up goes* (coordinator 12-16: not skipped; made cheaper or overlapped with the upload). The experiment tree's
+  stderr probes (`vm2/s6cx-warmprobe.py`: load sub-phases, each CUDA module load, each stage's first trace, build and run, the
+  warm-up thread's own JIT and the process's, D70's background JIT finishing; cold loads, P1-P3):
+  - the warm-up took 1.00-1.41 s in the base arms; the same warm-up run a second time takes 0.30 s (decode 33 ms, the 64-token prefill 263 ms),
+    so ~0.7 s is first-time work;
+  - the decode warm-up's first stage runs took 89-133 ms each against ~4 ms warm, one device after another; inside each, the
+    executor's grouped MoE module (`tensorsharp_dsv4_kernels`, 28-44 ms) and its allocator's flash-prefill module (5-8 ms)
+    loaded on first use;
+  - lazy kernel loading is not the cost: `CUDA_MODULE_LOADING=EAGER` (a diagnostic) gave the same warm-up (1,071 against 1,107 ms);
+  - the warm-up thread's own JIT is 54-125 ms in the decode warm-up (137-225 methods) and 9-13 ms in the prefill one (D70
+    compiles the rest; both hosts run with `TieredCompilation.QuickJit=false`). D70's background JIT finished 13.7-15.3 s after
+    its start, about when the warm-up starts; the process-wide JIT during the warm-up (68-1,218 ms) is mostly that thread's;
+  - with the modules loaded on a thread a device beside the resident upload (P3, interleaved base / preload / preload / base),
+    the decode warm-up took 303-333 ms against 595-640, the warm-up 809-882 against 1,177-1,186 ms, ready 16.65 / 17.15 s against
+    17.15 / 17.78 (first TTFT 685-698 against 692-842 ms). Taken as D72's second part (4f0dd50c, DEFAULT CHANGE): each device's tensor
+    executor loads its lazily loaded modules (`IGraphExecutor.PreloadKernels`) on a thread of its own, started before the weights
+    go resident and joined after them; cuda-pin test `Glm5NextRuntimeCudaPathTests.TheLoadPreloads*`.
+- *L3* (the final code with the preload, s6cg = 4f0dd50c's code, against the legacy; legacy / final / final / legacy x 2): the legacy
+  ready 16.16 / 15.69 / 15.89 / 16.16 s (first TTFT 1,099 / 1,041 / 998 / 1,078 ms, second 378-381), the final code 16.63 / 16.63 /
+  16.90 / 16.63 (645 / 736 / 748 / 685 ms, second 316-322); the warm-up 827-911 ms. Medians 16.02 and 16.63: **1.038x, PASS**
+  (bound 16.82; one final load, 16.90, past it; every final load still slower than every legacy one), the first TTFT below the
+  legacy's in every pass.
+
+**Gate (d), host RSS at `--tp 4 --n-cpu-moe 4`** (ggml_cuda; the serving bench's plain session, MAX_CONTEXT 20480, cold load;
+VmHWM read after each phase; bound the legacy's same-session peak x 1.05 + 1.5 GiB, D57's rule).
+- *R1*: the legacy refused the placement on this box at its default 3 GiB reserve: "39.4 GiB per rank of weights plus 2.9 GiB of
+  KV and graphs ... against 41.1 GiB usable on the smallest rank" (ECC on here: the CUDA driver reports 45,204-45,217 MiB a GPU). The runtime
+  (14be0168), two sessions:
+
+  | phase | VmHWM | VmRSS | anon | file | shmem |
+  |---|---:|---:|---:|---:|---:|
+  | loaded | 3.13 / 3.13 | 2.57 / 2.56 | 1.45 / 1.44 | 0.65 / 0.65 | 0.47 / 0.47 |
+  | greedy | 5.75 / 5.79 | 5.75 / 5.79 | 1.91 / 1.95 | 3.36 / 3.37 | 0.47 / 0.47 |
+  | prefill ~512 | 6.30 / 6.36 | 5.95 / 5.99 | 2.04 / 2.08 | 3.36 / 3.37 | 0.55 / 0.55 |
+  | prefill ~2K | 7.66 / 7.72 | 6.23 / 6.27 | 2.31 / 2.36 | 3.37 / 3.37 | 0.55 / 0.55 |
+  | prefill ~4K | 9.56 / 9.62 | 6.79 / 6.86 | 2.87 / 2.95 | 3.37 / 3.37 | 0.55 / 0.55 |
+  | prefill ~16K | **10.14 / 10.22** | 7.17 / 7.21 | 3.25 / 3.28 | 3.37 / 3.37 | 0.56 / 0.56 |
+  | C = 4, n-gram, multi-turn | 10.14 / 10.22 | 7.70-8.04 | 3.78-4.12 | 3.37 | 0.55 |
+
+  (GiB.) The peak is transient, inside the ~4K and ~16K prompts (VmRSS after them 6.8-7.2); the hosted experts' file pages are
+  3.37 GiB from the first request on.
+- *R2* (one hold: the legacy with `TS_GLM_VRAM_RESERVE_MB=1024`, the runtime, the legacy again; GiB):
+
+  | phase | legacy VmHWM / VmRSS / anon / file / shmem | runtime | legacy again |
+  |---|---|---|---|
+  | loaded | 4.37 / 4.12 / 0.43 / 3.33 / 0.37 | 3.08 / 2.57 / 1.45 / 0.65 / 0.47 | 4.48 / 4.12 / 0.43 / 3.33 / 0.37 |
+  | prefill ~2K | 5.72 / 5.72 / 1.99 / 3.35 / 0.37 | 7.71 / 6.29 / 2.38 / 3.37 / 0.55 | 5.77 / 5.77 / 2.04 / 3.36 / 0.37 |
+  | prefill ~4K | 6.04 / 6.01 / 2.29 / 3.35 / 0.37 | 9.64 / 6.91 / 2.99 / 3.37 / 0.55 | 6.10 / 6.08 / 2.35 / 3.36 / 0.37 |
+  | prefill ~16K | **7.12** / 6.74 / 3.04 / 3.33 / 0.37 | **10.28** / 7.18 / 3.25 / 3.37 / 0.56 | **7.20** / 6.82 / 3.10 / 3.36 / 0.37 |
+  | C = 4, n-gram, multi-turn (end) | 7.12 / 6.71 / 3.01 / 3.33 / 0.37 | 10.28 / 7.73 / 3.81 / 3.37 / 0.55 | 7.20 / 6.65 / 2.92 / 3.36 / 0.37 |
+
+  Bound 7.20 x 1.05 + 1.5 = 9.06 GiB: the runtime **FAILS by 1.22 GiB**. The legacy maps its hosted experts' pages at load (file
+  3.33 GiB), the runtime at the first request; after each phase the two are close (at ~16K VmRSS 7.18 against 6.74-6.82). The
+  difference is a transient inside the long prompts: the runtime's VmHWM less its VmRSS after the phase is 1.4 GiB at ~2K, 2.7 at
+  ~4K and 3.1 at ~16K, the legacy's 0.00-0.38.
+- *Where the transient is* (A1: the memory probe's attribution; M1-M3: an `LD_PRELOAD` interposer for `mmap`/`munmap`/`mprotect`/
+  `madvise` and then for `malloc`/`posix_memalign` and friends, with backtraces, and `/proc/PID/smaps` at the highest VmRSS; the
+  probe's loaded + ~16K-prompt phases; `vm2/mmaplog2.c`, `malloclog.c`, `peaksmaps.py`):
+  - at the peak sample (VmRSS 10,122 MiB: anon 6,100, file 3,452, shmem 570) the GC held 473 MiB committed (the whole ~16K
+    phase allocates ~500 MiB), glibc's arenas 1,578 MiB and its mapped blocks 659, the GGML host pools 1,305 MiB resident: ~2 GiB
+    of anonymous memory none of them reported;
+  - smaps at the peak: one 2,752 MiB anonymous read-write mapping held 2,429 MiB, gone after the prompt; no PLT `mmap`/`munmap`
+    made or removed it (glibc's own mapping of one large block);
+  - its allocation: `posix_memalign` of 2,752 MiB <- `ggml_aligned_malloc` <- `ggml_backend_alloc_ctx_tensors_from_buft` <-
+    `tsg::moe_ffn_host_experts` <- `tsg::host_moe_compute_segment` <- `tsg::tp_execute_plans`: once a 4,096-row prompt chunk, freed
+    ~1.1 s later. Under `--tp` the hosted layer is computed once on the host (D50: `allow_device_stream = false`), through
+    `moe_ffn_execute_on_cpu`, which gave every intermediate of the layer's graph a place of its own: 4,096 rows x top 8 x
+    (five [2,048] products - gate, up, the two clamps, the GLU - and two [4,096] - down, weighted - plus the route sums) =
+    2,752 MiB, fresh each call. The legacy computes its host experts on its CPU lane without it.
+- *The fix* (0ab909be, shared native code; D77): `moe_ffn_execute_on_cpu` places the intermediates with a graph allocator of its
+  own (each node over the bytes of nodes it no longer needs), freed with the call; the uploaded parameters stay pinned, the wrapped
+  host buffers are not the allocator's; the old allocation stays as the fallback (Muse Spark's opt-in arena unchanged).
+  `TSGgml_MoeOffloadCounters` reports the last host graph's scratch, its rows and the largest. The DeepSeek V4.1 `--tp 4` fix
+  (PR #494) goes through the same tensor-parallel host seam and should drop the same transient (not measured here).
+- *R3* (the runtime with the fix, s6cx = 4f0dd50c + 0ab909be's code, the same plain session; R2's legacy sessions give the bound):
+  VmHWM **8.25 GiB against 9.06: PASS** (10.28 before); the transient inside the prompts (VmHWM less VmRSS after the phase) ~2K
+  1.42 -> 0.45 GiB, ~4K 2.73 -> 0.84, ~16K 3.10 -> 1.04; VmRSS after the phases as before (7.20 after ~16K, 7.90 at the end).
+  Tests: `Glm5NextRuntimeHostExpertTests.AHostedLayersGraphKeepsOnlyItsLiveIntermediates` (ggml_cpu pin: a 90-row hosted graph's
+  scratch at most three products and one sum) fails with the old allocation on the Mac (1,383,872 B against 742,816) and passes
+  with the fix (554,432 B); every family's host-expert and expert-offload tests on the cuda pin (names with HostExpert, Offload or
+  CpuMoe - GLM, DeepSeek V4.1, Qwen3.5, Qwen4Exp, GPT-OSS, Gemma 4, Nemotron, Muse Spark placement, the grouped stream, the ranks
+  beside host experts - and `DeepSeekRuntimeTensorParallelTests`): 238 passed / 0 failed / 40 skipped.
+
+**KDA host pages (D78).** The merged head failed `Glm5NextRuntimeMemoryTests.AResetGivesTheKdaStatesHostPagesBackOnGgmlCuda(lazy:
+True)` on the cuda pin (72 of 72 pages resident, 0 expected), and so does 731f70ca (K1): the merge of S6b's D68 (a device-zero
+reset writes zeros into the states' host bytes) with S8/S9's D54 (a lazy reset gives those pages back) in the feature branch,
+not main. 8be41be8 gives the pages back where the reset is lazy. Mac: Qwen35RuntimeTests, RaonRuntimeTests, Glm5NextRuntime*,
+BatchedExecutorTests cpu 398 / 0 / 124, metal 394 / 0 / 122; the cuda pin at 8be41be8 (S6): the test passes.
+
+**Suites.**
+- Mac, full, at 80ccbd91 (`mac/suites.sh`): cpu 15,722 passed / 0 failed / 1,557 skipped; metal 15,670 / 0 / 1,595. At 4f0dd50c: cpu
+  15,722 / 0 / 1,559, metal 15,670 / 0 / 1,597. At the final head 0ab909be: cpu
+  15,723 / 0 / 1,559 (the new ggml_cpu host-scratch test among them); metal 15,669 / 1 / 1,598, the one main's known flake
+  `BatchedExecutorTests.BatchExecutor_PerSeqFused_ServesConcurrentSequencesViaForwardNotForwardBatch` (S6 saw it, its class alone
+  20 / 20 then). Its class alone three times on each pin: 20 / 0 every run, cpu and metal; the merged head fcf94cb5 (S6c + S10)
+  hit it once on the cpu pin.
+- VM cuda pin at 14be0168 (S1 + S2, 29 chunks in two turns): 17,512 passed / 8 failed / 1,098 skipped. Classified (K1: each class
+  alone on the head, 731f70ca and the legacy main 94e7ffdc; chunk 8's classes in the head's order on main):
+  - main's: `HostPinLifetimeTests` x2, `Qwen35RuntimeTests.DirectCudaTensorParallelDecodeReplaysItsRecording(dense)` and
+    `.TradedOutExpertsAreLockedBeforeTheyLeaveTheTierWithoutPackedCopiesOnDirectCuda`;
+  - order-dependent on main: `GgmlZeroDeviceCopiesTests.ResidentStateCopiesValidateTheEntireBatchBeforeWriting` and
+    `GgmlCudaSharedPrefillBf16Tests.ProjectionsKeepTheirValuesWithSharedActivation(rows: 256)` (both pass alone on the head and on
+    94e7ffdc, both fail on 94e7ffdc in chunk 8's order);
+  - the feature branch's: the KDA host pages (D78, fixed);
+  - the merge's: `Glm5NextRuntimeHostExpertTests.ClampedHostExpertsMatchTheDeviceOnCuda(g5n, 0)` (D79: #488's direct-CUDA expert
+    paths; the test updated).
+- VM vulkan pin at the final code 8be41be8 (S3 + S4): 16,913 passed / 29 failed / 1,395 skipped: the 28 of S6b's b38b5ed2 run less
+  the device-ordinal source check (fixed), plus `ClampedHostExpertsMatchTheDeviceOnCuda` (a CUDA-executor test that runs on every
+  pin; D79). No chunk aborted.
+- VM cuda pin at the final code 8be41be8 (S5 + S6): chunks 0-8 4,681 passed / 2 failed / 278 skipped: `GgmlZeroDeviceCopiesTests.ResidentState...`
+  (order-dependent on main, above) and `DeepSeekRuntimeDsparkTests.WholeHostLayerPromptSpansTakeTheConveyorOnGgmlCuda` ("no whole
+  host layer's prompt span took the conveyor"; it passed in S1's chunk 4 at 14be0168). Classified (K2): order-dependent - the class
+  alone passes on s6cf, s6c and s6cx (61 / 0 / 36 each) and the test alone 3 of 3 on s6cf; it fails only after multi-device tests
+  in the same process (the native conveyor declines once ggml's device count has latched past one); main-side confirmation
+  pending (the DS tp4 agent's ticket 48). Chunks 9-28: 12,830 passed / 7 failed / 822 skipped: main's `HostPinLifetimeTests` x2 and
+  Qwen35 TradedOut / DirectCudaTensorParallel; `ClampedHostExpertsMatchTheDeviceOnCuda` (87b9061b); and two classified by K3 as
+  order-dependent on main - `PendingDeviceCopyTests.AFailedPreloadLeavesNoUnwrittenDeviceCopy` (chunk 19) and
+  `Qwen4ExpRuntimeTests.SingleSlotGdnRegionsPreserveQwen4DecodeAndContinuation` (chunk 21): each passes alone on s6cf and on main
+  94e7ffdc, fails in its chunk's class order on 94e7ffdc (the same assertion), and its chunk passed in order on s6cf that run. The KDA
+  pages test passes (D78). Cuda pin at 8be41be8 in all: 17,511 passed / 9 failed / 1,100 skipped, none new.
+- After 8be41be8 (targeted, cuda pin): 87b9061b's class (6 / 0 / 3), 4f0dd50c's `TheLoadPreloads*` (2 / 0), 0ab909be's host-expert and
+  expert-offload tests of every family (238 / 0 / 40).
+
+<!-- S6C-STATUS -->
+
 ## 8. Decisions
 
 Recommendations for the coordinator (D1-D37 decided as each row says; D33-D37 from the VM runs of S3):
@@ -1822,7 +2081,7 @@ Recommendations for the coordinator (D1-D37 decided as each row says; D33-D37 fr
 | D4 | Prompt step width (the legacy's micro-batch is `TS_GLM_UBATCH` = 1,024 on native and direct CUDA; the runtime's is 512 rows) | **Measure in S6, choose per backend** (DeepSeek D1's rule): keep the runtime's unless prefill is > 2% slower on a lane; a family hook sets it in a DEFAULT CHANGE commit S6 measured it on ggml_cuda: D42 (direct CUDA's prompt step is S6b's, D46) |
 | D5 | Pooled keys: computed at selection time from `[key | gate]` rows, or kept in the pool's last row (QSA's form) | **Coordinator 2026-12-13, after S1: pool at selection time, as the legacy does** (`ggml_ops_glm_dsa.cpp` keeps 256-value `[key | gate]` rows and re-pools every pool with `sum_rows(keys x softmax(gate + ape))` when it scores). S1 measured the last-row form at 384 values a row (+16.7% KV a token on every MLA layer), which fails §6.3 (KV <= legacy) and stores the pool key at the cache type (one rounding more than the legacy's F32 pooling). The shared pooled selection keeps QSA's kept-key form for QSA and gains the selection-time form for GLM; S6 may fuse the pool-and-score step (a TensorSharp-owned kernel) where it measures faster than the graph form |
 | D6 | Real-weight quant for the campaign: UD-Q4_K_XL (186.0 GiB, the 2026-09 campaign's) does not fit 4x A40 VRAM (4 x 45.0 GiB, each less the legacy's 3 GiB reserve and the CUDA context) without host experts, and the legacy direct-CUDA engine cannot host experts | **UD-Q3_K_XL (137.4 GiB) on the 4x A40 VM** so every legacy placement (ggml_cuda layer split 4, `--tp 4`, direct CUDA layer split 4) loads like for like; the 2026-09 6x A40 UD-Q4_K_XL numbers stay context, not gates. If the user wants Q4_K_XL gates, a 6x A40 box is needed (§11) |
-| D7 | Host experts with the clamp have no accelerator hot tier (activation 4) | **Accept for the migration** (the legacy computes host experts on the CPU too); a clamped hot tier is a follow-up for every clamped family. **2026-12-13:** the DeepSeek V4.1 host-expert branch (`feature/dsv41-metal-host-experts`, not merged) adds the clamp to the hot tier, the Metal tier kernels and the grouped expert GEMM; S8 uses it if that branch lands first, with its own host-expert-vs-accelerator gate |
+| D7 | Host experts with the clamp have no accelerator hot tier (activation 4) | **Accept for the migration** (the legacy computes host experts on the CPU too); a clamped hot tier is a follow-up for every clamped family. **2026-12-13:** the DeepSeek V4.1 host-expert branch (`feature/dsv41-metal-host-experts`, not merged) adds the clamp to the hot tier, the Metal tier kernels and the grouped expert GEMM; S8 uses it if that branch lands first, with its own host-expert-vs-accelerator gate. **S6c 2026-12-16:** that branch reached main as #488 (e5525eb75) and this branch with the merge at 14be0168. On direct CUDA a clamped layer's host experts now take the executor's own expert paths (2826c9fe1): a decode row goes to the doorbell's grouped kernels, which read the routes outside the tier in place from their packed pinned copies (the host computes, clamped, only routes that have none); a prompt chunk goes to the staged experts. They no longer go to the generic path, where the host computed every host route. `Glm5NextRuntimeHostExpertTests`' direct-CUDA case asserts that contract (D79) |
 | D8 | Vision tower: a `QwenVLVisionTower` variant (`FromGlmOcr`) or its own class | **A variant** if the GLM-OCR differences stay flags of the existing program (RMS vs LayerNorm, q/k norms, clamped biased SwiGLU, merger); else its own class on `NetworkBuilder`. The #487 author's call. **S7 outcome: a variant**, `QwenVLVisionTower.FromGlmOcr` (§7.5): the five differences stay flags of the program |
 | D9 | Multi-node: the legacy declares multi-node TP and layer split on ggml_cuda | **Port onto the DeepSeek S8b mechanisms** and declare only what the relayed real-weight smoke runs (VM-to-VM TCP does not work here: two processes on one VM) |
 | D10 | Capabilities the legacy lacked: `--tp` and `--n-cpu-moe` on `cuda`, concurrency on `cpu` and `cuda`, vision on `cpu`, MLX, any batch width | **Turn them on at S10**, each with its gate; a SharedRuntime contract cannot declare less. This closes the `KnownGaps` rows `glm5next: ContinuousBatching@cpu`, `ContinuousBatching@cuda`, `ExpertOffload@cuda`, `TensorParallel@cuda` and, if S8 serves the hybrid (TP stages inside a layer split, as DeepSeek V4.1), `HybridParallel@cuda/ggml_cuda/ggml_vulkan` |
@@ -1886,6 +2145,15 @@ Recommendations for the coordinator (D1-D37 decided as each row says; D33-D37 fr
 | D68 | A recycled slot's recurrent states reset by zeroing their device copies where they live (`TSGgml_ZeroExistingDeviceCopies`: ggml's own `ggml_backend_tensor_memset` on each copy's buffer, any device count; ggml-cuda and ggml-vulkan), the host values cleared beside them in parallel, instead of clearing on the host and uploading every state whole (GLM-5.3 Flash's ~150 MB of KDA states: ~25 ms of each ggml_cuda layer-split prompt step, 60-88 ms on ggml_vulkan) | **S6b: adopted** (coordinator 12-15: device-side zeroing; shared code for every hybrid recurrent model; TensorSharp's native code, ggml unchanged). b38b5ed2, DEFAULT CHANGE. Every rank's cache is visited (a layer split keeps each stage's copies in its own device's cache: the first build zeroed rank 0's only, and the two-stage case caught it on both GPU pins). Bit for bit: `Qwen35RuntimeTests.ARecycledSlotsStatesZeroedOnTheirDevicesRunAsAFreshSlot` (zeroed == the host clear and upload == a fresh slot): glm-b ggml_cuda and ggml_vulkan, one stage and two, each through the device zero; the Mac (ggml_cpu, ggml_metal: no device zero, the old path, compared all the same) one stage; its two-stage case has one device there and returns without testing, not counted. The hybrid families' Mac classes passed (cpu 1,666 / 0 failed, metal 1,659 / 0) and the full Mac suites (below). First tried as an idle-time reset (pooled slots reset a layer a slice while idle): not adopted, a client that sends its next request at once leaves the engine idle a few ms, the reset never finished and the slice cost ~3 ms a request |
 | D69 | ggml_vulkan's greedy stream gate (D48): the widest first parting 0.5724 nat at greedy-0 token 81 against the record's 0.44783 | **Coordinator 12-15: FAIL stands; cause: router top-8 near-ties at layers 19-23 around positions 79-82 (smallest gap 5.2e-5), not a TS op.** The router probe (§7.9 item 3): at layer 21, row 81 both backends select the same eight (gaps 0.0110 / 0.0133); they part at row 79 layer 21 (129 / 127, gap 5.2e-5), row 81 layer 23 (37 / 45, gaps 0.0332 / 0.0015) and row 82 layer 21 (100 / 55); with layers 19-23 tapped also row 79 layer 20, row 80 layer 19 (271 / 269, gap 0.00098), row 81 layers 20 and 22 (gaps 0.00019, 0.000066); the legacy Vulkan engine has no tap seam. No rule change, no waiver; the user decides at S10 |
 | D70 | Hosts compile the inference code on a background thread while the startup model's weights load (`ModelLoadJit.StartWarmup`, TensorSharp.Core / .Runtime / .Models and the backend's assembly; not on cpu / ggml_cpu; stops on a failed load or exit; `TS_LOAD_PREJIT=0` off) | **Coordinator 12-15: approved** (8ecb3be2, 11c0e422; DEFAULT CHANGE for every host's startup; one row past S6b's D62-D69, renumber if it collides). GLM-5.3 Flash direct CUDA: the warm-up spent 781 of 1,373 ms in the JIT; ready 27.3-27.6 s against 27.8-28.6 (the legacy 26.1-26.6), the first request 561-634 ms against 848-913. Qwen3.5-9B Q8_0 on the Mac (warm loads, median of 3): ggml_metal ready 1.73-1.75 s against 1.76-1.77, the first request 203 against 285 ms; ggml_cpu (its warm-up computes on every core) 12.19 against 11.69 s, so the CPU backends do not start it. A GPU backend whose load is CPU-heavy (host experts) not measured. A failed startup load (a non-GGUF file, ggml_metal) stops it and the host exits in 0.6 s (exit 2); it is a background thread, so it never holds a process open. At the final head GLM-5.3 Flash's cold load stays **FAIL at 1.069x** (§7.9) |
+| D71 | ggml_vulkan's stage boundaries: a whole-layer stage's rows reached the next stage through managed arrays (the plan's output read back, a clone, a fresh host tensor, the next run's upload: 16.5-25.8 ms a boundary of a ~512-row GLM-5.3 Flash prompt, ~60 ms a prompt; ggml_cuda's device hand-off takes 0.1 ms) | **S6c: adopted** (9b04e4f0, DEFAULT CHANGE; shared code for every family's ggml_vulkan layer split): `TSGgml_GraphHandOff` serves ggml_vulkan too. ggml-vulkan copies between two devices only through the host, so the kept output is read once into native host memory reused from one hand-off to the next (kept up to 256 MiB, largest first out) and the next stage's run uploads it as its input; ggml unchanged. ~512 TTFT 2,361.5 -> 2,233.9 ms against the legacy's 2,235.3 (1.056x -> 0.999x; V1, two rounds, 6 bodies a server); short TTFT unchanged. At the final code (G1, legacy / final / final / legacy x 2): 2,362.4 against 2,474.5 ms, 0.955x, PASS. Bit for bit: `StageHandOffTests`' new 2- and 3-device ggml_vulkan cases (vulkan pin 28 passed / 2 skipped), and the synthetic Qwen3.5 MoE's logits hashes at layer split 2 and 4 (Q1) |
+| D72 | Direct CUDA's cold load (§6.2 load <= legacy x 1.05 cold; S6b ended at 1.069x, D70): the eagerly loaded tensors' page-cache prefault ran after the device setup | **S6c: adopted** (6543979a, DEFAULT CHANGE; shared StandardDecoderModel, single node only): the prefault starts on a background thread before BuildMesh and is joined before LoadWeights (quietly on a failed load). S6b's experiment: devices 0.5 -> 1.5 s, weights 2.7 -> 1.2 s, ready 0.55 s sooner. glm-c: L1 1.074x -> 1.043x (medians 17.41 against 16.69 s); **L2 at the final code 1.093x, FAIL** (17.53 against 16.04: the legacy loaded faster in that session; every final load slower than every legacy one); the load phases match the legacy's, the gap is the warm-up (~1.0 s against 0.10) and ~0.3-0.5 s of process start. Skipping the prefill warm-up (`TS_PREFILL_WARMUP=0`, 1.029x in L1) not taken (coordinator 12-16): one first TTFT (1,349 ms) past every legacy one. **Second part, 4f0dd50c (DEFAULT CHANGE; shared StandardDecoderModel and the CUDA executor):** each device's tensor executor loads its lazily loaded kernel modules (the flash-prefill kernels; the grouped MoE kernels where the model has experts) on a thread of its own beside the weight upload (`IGraphExecutor.PreloadKernels`); the warm-up's first stage runs had loaded them one device after another (153-175 ms a device). Lazy kernel loading itself is not the cost (`CUDA_MODULE_LOADING=EAGER` gave the same warm-up). **L3: 1.038x, PASS** (ready 16.63 against 16.02 s; first TTFT 645-748 against 998-1,099 ms). Test `Glm5NextRuntimeCudaPathTests.TheLoadPreloads*` (cuda pin; fails with the preload off) |
+| D73 | ggml_vulkan prompt windows for GLM: the padded F16 window (`PadsPromptWindowsOnVulkan`, as LFM3) so ggml-vulkan's aligned flash-attention shader takes the prompt chunks (S6b's per-op profile: +31 ms over three ~512 prompts on the exact-length F32 window) | **S6c: not adopted** (experiment switch only): V1 ~512 TTFT 2,282.6 ms against the hand-off's 2,233.9 (1.021x against 0.999x), short TTFT 820.5 against 819.9: no gain on GLM |
+| D74 | The routed experts' weighted sum emitted in the order ggml-vulkan fuses into MULTI_ADD (the legacy gets it from ggml_backend_sched's graph_optimize: 1,179 ADDs + 129 MULTI_ADDs against the runtime's 1,422 ADDs) | **S6c: not adopted** (experiment switch only): bit for bit (Q1: the synthetic Qwen3.5 MoE's logits hashes unchanged at layer split 2 and 4); V1 on GLM (with D73's padding) ~512 2,239.9 ms against the hand-off's 2,233.9, short 821.7 against 819.9: no gain. The synthetic layer split 4's prompt step read 24.2 / 28.9 ms against the hand-off's 31.9 / 34.5 (one sample a round, a small model: noisy); not measured further |
+| D75 | ggml-vulkan's own graph_optimize called on the runtime's ggml_vulkan graphs (the runtime allocates and runs its graphs itself and called the backend optimizer only on Metal and CUDA) | **S6c: not adopted** (experiment switch only): slower and not bit for bit. V1 (with D73's padding) ~512 2,290.2 ms (1.025x), short 848.7 (1.096x) against the hand-off's 2,233.9 / 819.9; the synthetic Qwen3.5 MoE's logits hashes change (`35381C1A` / `D711BF63` against `A5CF3A3C` / `42B9BBAC`) |
+| D76 | ggml_vulkan short TTFT after the merge of main (1.045x at the merged head, B3: legacy 782.4, b38b5ed2 785.1, 731f70ca 788.2, head 817.7 ms; the server's prompt time unchanged, TTFT less it +33 ms, one decode step): main's dbaad48c (#488) ends a reply's stream when its last token is drawn, before the step that forwards it, so a request sent the moment `[DONE]` arrives starts a step later | **Coordinator 12-16: no scheduler change** (main's trade: a reply ends a step sooner, its last token no longer waits for a forward nothing reads); recorded as a main-level shift, not a GLM regression. The short cell is re-gated with a 400 ms client gap (longer than a decode step; `glm53flash-prefill-sweep.py --gap-ms`, 80ccbd91) and each request's start-to-end time reported. **G1 at the final code: short TTFT 790.0 against 789.7 ms (1.000x), start-to-end 976.0 against 1,018.6 (0.958x), ~512 TTFT 2,362.4 against 2,474.5 (0.955x): PASS** |
+| D77 | §6.3 host RSS at `--tp 4 --n-cpu-moe 4` (ggml_cuda, the serving bench's plain session; S8 recorded 7.2 against 14.6 GiB on glm-b, not attributed): the runtime peaked at 10.14-10.28 GiB against the legacy's 7.12 / 7.20 (R2, the legacy with `TS_GLM_VRAM_RESERVE_MB=1024` on this ECC box; bound 9.06), transient inside the ~2K / ~4K / ~16K prompts (1.4 / 2.7 / 3.1 GiB) | **S6c: fixed** (0ab909be, coordinator 12-16; shared native code): the transient was `moe_ffn_execute_on_cpu` - the host computation of a hosted layer's prompt rows, which tensor parallelism takes for every prompt width (D50's seam, `allow_device_stream = false`) - giving every intermediate of the layer's graph a place of its own, 2,752 MiB fresh each 4,096-row call (found with an allocation interposer's backtraces and smaps at the peak; the GC, glibc's reported totals and the GGML pools did not hold it). A graph allocator of the call's own now places them: **VmHWM 8.25 GiB, PASS** (transients 0.45 / 0.84 / 1.04 GiB); the arithmetic unchanged; every family's host-expert and expert-offload tests on the cuda pin 238 / 0 / 40; the new ggml_cpu test fails with the old allocation and passes with it. The DeepSeek V4.1 `--tp 4` fix (PR #494) uses the same seam (a shared win, not measured here) |
+| D78 | KDA states' host pages after a device-zero reset (S6b's D68 wrote zeros into the host bytes beside the device zero; S8/S9's D54 had given those pages back on a lazy reset): the cuda pin's `AResetGivesTheKdaStatesHostPagesBackOnGgmlCuda(lazy: True)` found 72 of 72 pages resident (0 expected), at 731f70ca as at the merged head | **S6c: fixed** (8be41be8): `RecurrentState.TryGiveBackHostBytes`; `DeviceGdnState` gives its conv window's and backing's pages back where it resets lazily (ggml_cuda on Linux), and the device-zero reset calls it before writing zeros (other states and backends unchanged). Mac classes cpu 398 / 0 / 124, metal 394 / 0 / 122; the cuda pin at 8be41be8 (S6, chunk 9): the test passes; 731f70ca fails it as the merged head did (K1), so it was the feature branch's own, not main's |
+| D79 | Suite failures at the merged head (cuda pin 17,512 / 8, vulkan pin at the final code 16,913 / 29) and `Glm5NextRuntimeHostExpertTests.ClampedHostExpertsMatchTheDeviceOnCuda(g5n, 0)` ("no route ran on the host"; passes at 731f70ca) | **S6c, classified** (each class alone on the head, 731f70ca and main 94e7ffdc; chunk 8 in the head's order on main): main's HostPinLifetime x2, Qwen35 DirectCudaTensorParallel / TradedOut, and on vulkan the 28 of S6b's run; order-dependent on main `GgmlZeroDeviceCopiesTests.ResidentState...` and `GgmlCudaSharedPrefillBf16Tests...(rows: 256)` (each passes alone on both trees, fails on main in chunk 8's order); the KDA pages (D78); at the final code 8be41be8 (S5/S6) also `DeepSeekRuntimeDsparkTests.WholeHostLayerPromptSpansTakeTheConveyorOnGgmlCuda` (K2: order-dependent - passes alone 3/3 and as a class on s6cf, s6c and s6cx; fails only after multi-device tests in the same process, the native conveyor declining once ggml's device count has latched past one; main-side confirmation pending), `PendingDeviceCopyTests.AFailedPreloadLeavesNoUnwrittenDeviceCopy` and `Qwen4ExpRuntimeTests.SingleSlotGdnRegionsPreserveQwen4DecodeAndContinuation` (K3: order-dependent on main - each passes alone, fails in its chunk's class order on 94e7ffdc). None new. The host-expert test: **the merge's**, main's 2826c9fe1 (#488's branch, "DeepSeek V4.1's clamped host experts on the doorbell, staged and grouped expert paths"): direct CUDA no longer sends a clamped layer to its generic path (the host computing every host route), so the GLM test's census (host routes > 0, D7's old contract) no longer held. **Coordinator 12-16: a test-only change** (87b9061b): the census asserts #488's contract as DeepSeek V4.1's own test does (doorbell calls > 0, no generic-path call, a host-expert op), the row bounds unchanged. The cuda pin (the class alone, s6cx): 6 passed / 3 skipped; the direct-CUDA case ran 6 doorbell calls, 0 generic-path calls, 0 host routes and 3 device-staged layers, its hosted rows bit for bit the device's on all five rows, the binding clamp moving each by 7.6e-2..1.14e-1; Mac cpu 5 / 0 / 4, metal 4 / 0 / 4 |
 
 ## 9. Options and settings
 
