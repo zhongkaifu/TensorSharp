@@ -402,7 +402,12 @@ above is a supported runtime lane.
   head. The grouped output projection splits by whole groups, so a degree that
   does not divide the groups is refused. The routed experts use a gathered
   layout that answers as one device would. The Engram tables split by rows over
-  the ranks where they are gathered on the devices.
+  the ranks where they are gathered on the devices. When the devices cannot hold
+  every routed expert, the first layers keep their experts on the host, planned
+  from the device with the least room (rank 0 also holds the DSpark drafter).
+  Each such layer runs once on the host, and rank 0 carries the result into the
+  ranks' sum. `--n-cpu-moe N` overrides the plan. The 1214 preset with `--tp 4`
+  on four A40s keeps 18 of 40 layers on the host.
 - **Hybrid** (`--layer-split S --tp R`). Stages of tensor-parallel groups.
 - **Multi-node** (`--tp-node-id` / `--tp-peers`, on `ggml_cuda` only).
   - Layer split, TP and the hybrid all span nodes; every node runs the same
