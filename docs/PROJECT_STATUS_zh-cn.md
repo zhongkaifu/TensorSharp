@@ -75,8 +75,8 @@ BM25 检索不需要嵌入模型。可选 GGUF 嵌入增加语义检索；聊天
   四张 A40 上的 1017 `UD-IQ2_XXS` 困惑度与已移除引擎一致（`--layer-split 4` 成对 NLL 比值 1.00006），DSpark 下代码提示
   解码 36.8 tok/s，普通解码 23.7-24.1 tok/s。`ggml_cpu` 与 `cpu` 是正确性与可移植性路径。多节点放置只在 `ggml_cuda` 上
   运行。V4.1 以前运行的原生整模型 ggml 引擎、Direct CUDA 引擎与纯 C#
-  执行器已连同其变量一起移除。新下载请使用 unsloth 的 1017 GGUF，或[模型卡片](models/deepseek41_zh-cn.md#下载修复后的-q2_kq5_k-检查点)
-  中固定的十分片修复版 Q2_K/Q5_K，TensorSharp 直接从 GGUF 读取其 Engram 权重与哈希常量。量化报告
+  执行器已连同其变量一起移除。当前的 [1214 预设](models/deepseek41_zh-cn.md#运行-1214-预设)固定了 Unsloth 的七个
+  `UD-Q2_K_XL` 分片及其中的 Q5_K Engram，并配有视觉投影器和 DSpark 草稿器。量化报告
   `docs/validation/deepseek41-quants/README.md` 为本地验证记录，未提交到 Git。哪些已测量、哪些明确未测量，记录在
   [模型卡片](models/deepseek41_zh-cn.md)、[设计记录](design/deepseek-unified.md)（英文）与带日期的
   [验证报告](deepseek41_validation.md)中。
@@ -298,8 +298,8 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
   `eng/dsv41-prepare.py`，均已移除。TensorSharp 读取 vcruz305 发布版（revision
   `58d8ac86298fdf85a2440defee08b1abcad32e45`）中内嵌的 Engram 哈希常量，缺少这些常量的 GGUF 会在加载时被拒绝
   （"Missing or invalid DeepSeek V4.1 GGUF metadata"）。`v2026.09.01` 的流程使用 revision
-  `8e0c4de3cb6519bfc11ed69dc87184b457a57bb5` 加旁挂文件，因此旧的下载需要升级。新下载推荐的十个分片 Q2_K/Q5_K 修复版已替代原先七分片 Q2_K 的推荐。见
-  [V4.1 卡片](models/deepseek41_zh-cn.md)。
+  `8e0c4de3cb6519bfc11ed69dc87184b457a57bb5` 加旁挂文件，因此旧的下载需要升级。十分片 Q2_K/Q5_K 修复版随后替代了早期七分片 Q2_K。
+  当前下载使用 [1214 预设](models/deepseek41_zh-cn.md#运行-1214-预设)。
 - **Qwen 3.8 Flash Next 的工具调用可以解析了。** `qwen4exp` 现在返回结构化工具调用，因此会拿到技能、代码工具与
   子智能体，而不再只是内联收到选中的技能正文。见
   [Qwen 3.8 Flash Next 卡片](models/qwen38-flash-next_zh-cn.md#工具调用与-agent-工作流)。

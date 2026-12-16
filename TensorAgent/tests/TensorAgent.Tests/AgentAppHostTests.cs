@@ -247,6 +247,7 @@ public sealed class AgentAppHostTests : IDisposable
     [Theory]
     [InlineData("gemma-4-12b-iq3xxs")]
     [InlineData("gemma-4-12b-iq2m")]
+    [InlineData("deepseek-v4.1-flash-engramq5-q2k")]
     public void StartupReclaimsRetiredModelsAndKeepsAnUnknownIdsFiles(string retired)
     {
         AgentPaths paths = Paths;

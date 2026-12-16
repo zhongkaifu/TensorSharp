@@ -806,7 +806,7 @@
         "video"
       ],
       "layout": "moe",
-      "notes": "On the shared decoder runtime on every backend; real weights measured on ggml_cuda only. Vision requires the prepared companion. Engram and complete ten-shard checkpoint needed.",
+      "notes": "On the shared decoder runtime on every backend. The 1214 preset bundles Engram in its seven model shards and uses the publisher's vision companion. Real-weight measurements on ggml_cuda cover earlier checkpoints.",
       "source_evidence": [
         "TensorSharp.Models/Models/DeepSeek4/DeepSeek41Architecture.cs",
         "docs/models/deepseek41.md",
@@ -1379,7 +1379,8 @@
       "kind": "text",
       "family": "deepseek41",
       "modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "backends": [
         "cpu",
@@ -1406,22 +1407,21 @@
       ],
       "source_evidence": [
         "config/deepseek-v4.1-flash.json",
+        "config/regression/source-pins.json",
         "TensorSharp.Models/Models/DeepSeek4/DeepSeek41Architecture.cs",
-        "docs/models/deepseek41.md",
-        "TensorAgent/src/TensorAgent.Core/Catalog/ModelCatalog.Extended.cs"
+        "docs/models/deepseek41.md"
       ],
       "layout": "moe",
       "file_sizes": {
-        "DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00001-of-00010.gguf": 31006920384,
-        "DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00002-of-00010.gguf": 31461213696,
-        "DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00003-of-00010.gguf": 31001150976,
-        "DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00004-of-00010.gguf": 31001150976,
-        "DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00005-of-00010.gguf": 31461213696,
-        "DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00006-of-00010.gguf": 31001150976,
-        "DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00007-of-00010.gguf": 9838264896,
-        "DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00008-of-00010.gguf": 67585085760,
-        "DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00009-of-00010.gguf": 67586936224,
-        "DeepSeek-V4.1-Flash-EngramQ5-Q2_K-00010-of-00010.gguf": 3438927040
+        "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf": 5782365,
+        "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00002-of-00007.gguf": 48556572320,
+        "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00003-of-00007.gguf": 49676109472,
+        "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00004-of-00007.gguf": 49739174048,
+        "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00005-of-00007.gguf": 49896202912,
+        "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00006-of-00007.gguf": 1747692448,
+        "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00007-of-00007.gguf": 135172021792,
+        "mmproj-BF16.gguf": 972208288,
+        "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf": 7976914912
       },
       "status": "configured"
     },

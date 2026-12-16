@@ -860,6 +860,8 @@ public static partial class ModelCatalog
         // Re-pointed at config/qwen3.8-27b-metal-dflash2.json's UD-IQ3_XXS + DFlash2 Q4_K_M
         // on 2026-11-05 (see Successors).
         "qwen3.8-27b-q4kxl",
+        // Replaced by DeepSeek V4.1 Flash 1214 (see Successors).
+        "deepseek-v4.1-flash-engramq5-q2k",
     };
 
     /// <summary>
@@ -878,6 +880,7 @@ public static partial class ModelCatalog
             ["qwen-image-2.1-turbo-q8"] = "qwen-image-2.1-turbo-q8-0",
             ["minimax-h3-ref2va-q4k"] = "minimax-h3-fl2va-q4k",
             ["qwen3.8-27b-q4kxl"] = "qwen3.8-27b-iq3xxs",
+            ["deepseek-v4.1-flash-engramq5-q2k"] = "deepseek-v4.1-flash-1214-q2kxl",
         };
 
     /// <summary>Whether <paramref name="id"/> is one of the <see cref="Retired"/> ids.</summary>
