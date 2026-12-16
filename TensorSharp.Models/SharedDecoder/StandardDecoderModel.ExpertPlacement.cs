@@ -40,6 +40,9 @@ namespace TensorSharp.Models
                && (_expertOnHost == null ? MoeOffload.IsLayerOnCpu(layer)
                    : layer >= 0 && layer < _expertOnHost.Length && _expertOnHost[layer]);
 
+        /// <summary>Tests: whether <paramref name="layer"/>'s routed experts run at a host seam.</summary>
+        internal bool IsExpertLayerOffloadedForTests(int layer) => IsExpertLayerOffloaded(layer);
+
         /// <summary>Whether a host-only table the process can hold beside 6 GB more is copied into process memory on Linux
         /// (<see cref="StartHostWarm"/>: Flash Next's PLE table, whose warmed pages a memory cgroup's page cache dropped for the
         /// model's other files). A family whose tables are most of the host's memory keeps them mapped and warmed instead:
@@ -372,6 +375,123 @@ namespace TensorSharp.Models
                 PlanCuda(n);
             else if (_backend == BackendType.GgmlMetal)
                 PlanMetal(n);
+        }
+
+        /// <summary>
+        /// Tensor parallelism on discrete devices (ggml_cuda, a discrete ggml_vulkan device; one stage of per-rank graphs that
+        /// serve host experts, <see cref="RankedHostExpertsServe"/>) whose memory cannot hold every routed expert: whole trailing
+        /// layers keep their experts split over the ranks (a share of each on every device) and the first layers run at a host
+        /// seam, once, rank 0 carrying the result into the block's sum. Planned before the weights are sharded, since a host-served
+        /// layer's stacks stay whole and its experts take the default layout. Every rank holds the same share of a resident layer,
+        /// so the device with the least room beside its other weights (rank 0 also takes a drafter: it runs whole there) sizes
+        /// the plan, with <see cref="PlanCuda"/>'s headroom and scratch. Without a plan every expert stayed on the devices:
+        /// DeepSeek V4.1 Flash 1214 UD-Q2_K_XL (178 GiB of routed experts) at <c>--tp 4</c> on four 46 GB A40s needed 44.5 GiB
+        /// of experts on each, and its load could not succeed. Explicit <c>--n-cpu-moe N</c> / <c>--cpu-moe</c> always win; a
+        /// model that fits keeps every expert on the devices.
+        /// </summary>
+        private void PlanTensorParallelExpertPlacement()
+        {
+            if (!_anyMoe || _mesh.TensorParallel < 2 || _mesh.Stages != 1 || LayerSplitGroup != null || !_rankGraphs
+                || !RankedHostExpertsServe || MoeOffload.IsExplicitlySet || !(_backend == BackendType.GgmlCuda || DiscreteGgmlVulkan))
+                return;
+            int n = Config.NumLayers, ranks = _mesh.TensorParallel;
+            // A resident layer's routed experts on each rank: its share of every expert (the stacks split by rows or by
+            // whole quantization blocks of the input, the same bytes on every rank).
+            var share = new long[n];
+            long allShares = 0;
+            for (int l = 0; l < n; l++)
+                allShares += share[l] = _moeLayer[l] ? (LayerExpertBytes(l) + ranks - 1) / ranks : 0;
+            int resident;
+            string detail;
+            if (PlanResidentExpertLayersForTests.Value is int forced)
+            {
+                resident = forced;
+                detail = "resident layers forced by a test";
+            }
+            else
+            {
+                long[] other = TensorParallelRankWeightBytes();
+                int tightest = -1;
+                long room = long.MaxValue, tightestFree = 0, tightestPending = 0, tightestHeadroom = 0;
+                bool fits = true;
+                var report = new List<string>();
+                for (int r = 0; r < ranks; r++)
+                {
+                    if (!TryGetRankDeviceMemory(r, out long free, out long total) || total <= 0)
+                        return;   // unknown: the uploads decide (RefuseRankGraphWeightsThatCannotFit)
+                    long pending = checked(other[r] + (r == 0 ? _pendingDraftBytes : 0));
+                    long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total);
+                    fits &= allShares + pending + headroom <= free;
+                    long left = free - pending - headroom - DeviceScratchBytes;
+                    report.Add($"rank {r} free {Gb(free)}, other weights {Gb(pending)}");
+                    if (left < room)
+                        (room, tightest, tightestFree, tightestPending, tightestHeadroom) = (left, r, free, pending, headroom);
+                }
+                if (fits)
+                    return;
+                resident = PlanCudaDeviceExpertLayers(share, tightestPending, tightestFree, tightestHeadroom, 0);
+                detail = $"tensor parallel over {ranks} devices, each resident layer's experts split over them ({string.Join("; ", report)}); "
+                    + $"rank {tightest} sizes the plan, reserved scratch {Gb(DeviceScratchBytes)} each";
+            }
+            if (resident >= n)
+                return;
+            _expertOnHost = new bool[n];
+            for (int l = 0; l < n - Math.Max(0, resident); l++) _expertOnHost[l] = _moeLayer[l];
+            ReportExpertPlacement("planned", detail + "; the host computes each offloaded layer once, rank 0 carrying it; --n-cpu-moe N overrides");
+        }
+
+        /// <summary>Device <paramref name="rank"/>'s (free, total) memory (<see cref="DeviceMemoryForTests"/> in tests).</summary>
+        private static bool TryGetRankDeviceMemory(int rank, out long free, out long total)
+        {
+            if (DeviceMemoryForTests.Value is { } given)
+            {
+                (free, total) = given(rank);
+                return true;
+            }
+            GgmlBasicOps.SetActiveRank(rank);
+            try { return GgmlBasicOps.TryGetDeviceMemoryInfo(out free, out total); }
+            finally { GgmlBasicOps.SetActiveRank(0); }
+        }
+
+        /// <summary>
+        /// What each rank of a one-stage tensor-parallel placement will hold besides the trunk's routed experts, before the
+        /// weights are sharded (<see cref="PrepareRankGraphResidency"/>'s placement): a sharded projection's share, a whole weight
+        /// on every rank that reads it, the head's vocabulary slices (and the whole head on rank 0 beside a drafter), the embedding
+        /// on rank 0, the float weights on every rank. Host-only tables are not counted.
+        /// </summary>
+        private long[] TensorParallelRankWeightBytes()
+        {
+            int ranks = _mesh.TensorParallel;
+            var bytes = new long[ranks];
+            var sharded = new HashSet<string>(StringComparer.Ordinal);
+            foreach (WeightShardSpec spec in DescribeStageWeights(0))
+                if (spec.Storage is WeightStorage.Matrix or WeightStorage.Vector) sharded.Add(spec.Name);
+            bool drafter = DraftLayerCount > 0 || _pendingDraftBytes > 0;
+            foreach (var (name, q) in _quantWeights)
+            {
+                if (IsExpertMember(name) || MoeCpuOffloadConfig.IsRoutedExpertWeightName(name) || IsHostOnlyWeight(name)) continue;
+                if (name == "token_embd.weight")
+                {
+                    bytes[0] += q.RawBytes;
+                    continue;
+                }
+                if (sharded.Contains(name) || name == "output.weight")
+                {
+                    for (int r = 0; r < ranks; r++) bytes[r] += (q.RawBytes + ranks - 1) / ranks;
+                    if (name == "output.weight" && drafter) bytes[0] += q.RawBytes;
+                    continue;
+                }
+                int reader = RankReadingWeight(name);
+                for (int r = 0; r < ranks; r++)
+                    if (reader < 0 || r == reader) bytes[r] += q.RawBytes;
+            }
+            foreach (var (name, t) in _weights)
+            {
+                if (IsHostOnlyWeight(name)) continue;
+                long b = t.Storage.ByteLength;
+                for (int r = 0; r < ranks; r++) bytes[r] += sharded.Contains(name) ? (b + ranks - 1) / ranks : b;
+            }
+            return bytes;
         }
 
         /// <summary>A discrete ggml_vulkan device: planned as discrete ggml_cuda VRAM is (<see cref="PlanCuda"/>). Without a plan it
