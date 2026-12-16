@@ -472,6 +472,27 @@ public sealed class Gemma4RuntimeTests : IDisposable
     [CudaFact]
     public void HostExpertsOnDirectCudaMatchDeviceExperts() => AssertHostExpertsMatchDevice(BackendType.Cuda, 1);
 
+    /// <summary>Gemma 4 emits its own feed-forward, whose host seam is not marked as a ranked sum, so --tp beside --cpu-moe keeps
+    /// the placement it had before per-rank graphs served host experts (StandardDecoderModel.RankedHostExpertsServe): no per-rank
+    /// graphs. A ranked run of its unmarked seams would be refused at the first step.</summary>
+    [Fact]
+    public void TensorParallelBesideHostExpertsKeepsTheFamilysPlacement()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture("moe-kv2");
+        MoeCpuOffloadConfig.SetAllLayers();
+        try
+        {
+            using Gemma4RuntimeModel model = Create(path, BackendType.Cpu, 2);
+            Assert.Equal(2, model.Mesh.TensorParallel);
+            Assert.False(model.RunsRankGraphs);
+        }
+        finally
+        {
+            MoeCpuOffloadConfig.Reset();
+        }
+    }
+
     private void AssertHostExpertsMatchDevice(BackendType backend, int stages)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
