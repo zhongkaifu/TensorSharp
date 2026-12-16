@@ -171,6 +171,10 @@ TensorAgent 当前目录包含 44 个条目，按可搜索的模型家族分组�
 
 逐项细节（哪个架构跑在哪个后端上、各家族分别支持哪些特性，以及已知限制）见[状态矩阵](docs/PROJECT_STATUS_zh-cn.md#状态矩阵)。
 
+## 赞助商
+
+[![TensorSharp × 模真真](sponsors/mozhenzhen-zh-3x1-TensorSharp.png)](https://mozhenzhen.com/go/tensorsharp)
+
 ## 作者
 
 Zhongkai Fu
@@ -178,7 +182,3 @@ Zhongkai Fu
 ## 许可证
 
 详见 [LICENSE](LICENSE)。
-
-## 赞助商
-
-[![TensorSharp × 模真真](sponsors/mozhenzhen-zh-3x1-TensorSharp.png)](https://mozhenzhen.com/go/tensorsharp)
