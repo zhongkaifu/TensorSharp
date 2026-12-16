@@ -204,6 +204,11 @@ namespace TensorSharp.Graph
         /// loads lazily) is loaded before a request's step runs it. False where the executor does nothing.</summary>
         bool WarmProducts(IGraphWeight weight, IReadOnlyList<int> rows) => false;
 
+        /// <summary>Load, on the calling thread, the kernel code this executor's first steps would otherwise load on their way
+        /// (modules it loads at first use): a model's load runs it on a thread of each device's own while its weights go resident.
+        /// <paramref name="experts"/>: the model has routed experts. Nothing where the executor loads nothing lazily.</summary>
+        void PreloadKernels(bool experts) { }
+
         /// <summary>Minimum retained state-leaf size for a draft chain with an exact device embedding lookup.
         /// Zero when the executor cannot retain the chain between plans or match the host lookup.</summary>
         int DraftChainStateMinimumBytes(int embeddingFormat, long embeddingWidth) => 0;

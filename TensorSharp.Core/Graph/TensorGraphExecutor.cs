@@ -148,6 +148,9 @@ namespace TensorSharp.Graph
         /// <inheritdoc cref="IGraphExecutor.WarmProducts"/>
         public virtual bool WarmProducts(IGraphWeight weight, IReadOnlyList<int> rows) => false;
 
+        /// <inheritdoc cref="IGraphExecutor.PreloadKernels"/>
+        public virtual void PreloadKernels(bool experts) { }
+
         /// <inheritdoc cref="IGraphExecutor.RunWhileNextRecordedStepRuns"/>
         public virtual bool RunWhileNextRecordedStepRuns(Action work) => false;
 

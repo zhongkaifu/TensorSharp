@@ -47,6 +47,41 @@ public sealed class Glm5NextRuntimeCudaPathTests(ITestOutputHelper output) : IDi
     public void DirectCudaThreeStagesRunEveryStepOnTheDeviceAndReplayTheirDecodeSteps(string fixture) => AssertDevicePaths(fixture, stages: 3);
 
     /// <summary>
+    /// The load preloads each device's lazily loaded kernel modules beside the weight upload (StandardDecoderModel's
+    /// StartKernelPreload): before the first step every stage's executor holds the grouped MoE kernels (the fixture has routed
+    /// experts) and its allocator the flash-prefill kernels, which the first stage runs otherwise loaded one device after another.
+    /// </summary>
+    [CudaTheory]
+    [InlineData(1)]
+    public void TheLoadPreloadsEveryDevicesKernelModules(int stages) => AssertKernelModulesPreloaded(stages);
+
+    /// <summary><see cref="TheLoadPreloadsEveryDevicesKernelModules"/> over two whole-layer stages on two devices.</summary>
+    [MultiCudaTheory(2)]
+    [InlineData(2)]
+    public void TheLoadPreloadsEachStageDevicesKernelModules(int stages) => AssertKernelModulesPreloaded(stages);
+
+    private void AssertKernelModulesPreloaded(int stages)
+    {
+        string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(Glm5NextRuntimeGoldensTests.CacheDtype(BackendType.Cuda));
+        using var model = (StandardDecoderModel)GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.Cuda, layerSplitDegree: stages);
+        IGraphExecutor[] executors = model.StageExecutorsForTests();
+        Assert.Equal(stages, executors.Length);
+        for (int s = 0; s < stages; s++)
+        {
+            var executor = Assert.IsType<CudaGraphExecutor>(executors[s]);
+            var allocator = Assert.IsType<CudaAllocator>(executor.Allocator);
+            output.WriteLine($"stage {s} (device {allocator.DeviceId}) before the first step: grouped MoE kernels loaded {executor.MoeKernelsLoadedForTests}, "
+                + $"flash-prefill kernels loaded {allocator.FlashPrefillKernelsLoadedForTests}");
+            Assert.True(executor.MoeKernelsLoadedForTests, $"stage {s}: the grouped MoE kernels were not preloaded");
+            Assert.True(allocator.FlashPrefillKernelsLoadedForTests, $"stage {s}: the flash-prefill kernels were not preloaded");
+        }
+        Assert.Equal(0, model.GraphRuns);
+        float[] logits = model.Forward(Glm5NextGoldens.Tokens(24, 0x5EED5u));
+        Assert.All(logits, v => Assert.True(float.IsFinite(v)));
+    }
+
+    /// <summary>
     /// The pool keys of every selecting step on direct CUDA as one kernel (GraphFusion.SoftmaxGatedPoolKeys, stage S6b), every
     /// L2 norm (the KDA layers' q and k) as one kernel and every KDA decay as one (GraphFusion.KdaDecay), against their ops on the same executor (the hyper-connection reads, which
     /// keep the legacy engine's arithmetic instead, run as their ops in both): the kernels keep the ops' arithmetic on this
