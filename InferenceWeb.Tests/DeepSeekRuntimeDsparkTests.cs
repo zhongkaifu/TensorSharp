@@ -1217,20 +1217,19 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>
-    /// The automatic plan on a discrete ggml_vulkan device takes whole host layers - the trailing layers the device holds stay,
-    /// the layers an explicit <c>--n-cpu-moe</c> would name run on the host - when the host's page cache cannot hold the
-    /// experts a tiered plan would leave on the host (DeepSeek V4.1 GSQ-RCO IQ2_XXS on an A40 in a 55 GB cgroup: 93 GiB of them,
-    /// read from disk at every token), and records both byte counts; with the room it plans tiers as before; an explicit
-    /// offload is left as named. The host's memory and the device's resident layers are test seams.
+    /// The automatic plan is the same whatever the host's page cache can hold, on a discrete ggml_vulkan device as on ggml_cuda.
+    /// From 9e420d1d a Vulkan host that could not cache the experts a tier leaves it took whole layers instead; once the tier's
+    /// adaptive swaps took only resident experts and copied them on the device's copy engine, the tier won there too (DeepSeek
+    /// V4.1 GSQ-RCO IQ2_XXS on an A40 in a 55 GB cgroup, ABBA x3: decode 5.85 against 4.05 tok/s, an 8K prompt 76.6 against
+    /// 102.0 s), so the check was retired. The host's memory and the device's resident layers are test seams; an explicit
+    /// offload is left as named.
     /// </summary>
     [GgmlFact(BackendType.GgmlVulkan)]
-    public void AutoPlanTakesWholeLayersWhereThePageCacheCannotHoldTheTieredExpertsOnGgmlVulkan() => AutoPlanHostMemory(BackendType.GgmlVulkan);
+    public void AutoPlanIsTheSameWhateverTheHostsMemoryOnGgmlVulkan() => AutoPlanHostMemory(BackendType.GgmlVulkan);
 
-    /// <summary><see cref="AutoPlanTakesWholeLayersWhereThePageCacheCannotHoldTheTieredExpertsOnGgmlVulkan"/>'s plan on ggml_cuda
-    /// is left to the device: its tiered plan won every measure on the same host (DeepSeek V4.1, A40, 55 GB cgroup: decode 9.55
-    /// against 5.30 tok/s, text_short TTFT 17.4 against 44.1 s), so the host's memory changes nothing there.</summary>
+    /// <summary><see cref="AutoPlanIsTheSameWhateverTheHostsMemoryOnGgmlVulkan"/> on ggml_cuda, whose plan never read it.</summary>
     [GgmlFact(BackendType.GgmlCuda)]
-    public void AutoPlanKeepsTiersWhateverTheHostsMemoryOnGgmlCuda() => AutoPlanHostMemory(BackendType.GgmlCuda);
+    public void AutoPlanIsTheSameWhateverTheHostsMemoryOnGgmlCuda() => AutoPlanHostMemory(BackendType.GgmlCuda);
 
     private void AutoPlanHostMemory(BackendType backend)
     {
@@ -1238,35 +1237,20 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         StandardDecoderModel.PlanResidentExpertLayersForTests.Value = resident;
         try
         {
-            // 1 MiB available: past the process's headroom, no room for any host expert.
-            StandardDecoderModel.HostMemoryAvailableForTests.Value = 1L << 20;
-            using (StandardDecoderModel model = Create("v41", null, backend, _dir))
+            bool[] Plan(long hostMemory, bool explicitOffload)
             {
-                if (backend == BackendType.GgmlVulkan && GgmlBasicOps.IsActiveDeviceIntegrated())
-                    return;   // an integrated device shares the host's memory: no discrete plan
-                var held = model.WholeLayersForHostMemory;
-                if (backend == BackendType.GgmlCuda)
-                {
-                    Assert.True(held == null, $"{backend}: the host's memory changed the plan");
-                    return;
-                }
-                bool[] onHost = model.ExpertOnHostForTests;
-                Assert.True(held is { HostExpertBytes: > 0, RoomBytes: 0 }, $"{backend}: the plan did not take whole layers for the host's memory");
-                Assert.NotNull(onHost);
-                int n = onHost.Length;
-                Assert.True(onHost.Take(n - resident).All(h => h), $"{backend}: a leading layer's experts are not on the host");
-                Assert.True(onHost.Skip(n - resident).All(h => !h), $"{backend}: a trailing layer's experts left the device");
-                output.WriteLine($"{backend}: no room: whole layers 0..{n - resident - 1} on the host ({held.Value.HostExpertBytes:N0} bytes of experts)");
+                StandardDecoderModel.HostMemoryAvailableForTests.Value = hostMemory;
+                using IDisposable scope = explicitOffload ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+                using StandardDecoderModel model = Create("v41", null, backend, _dir);
+                return model.ExpertOnHostForTests?.ToArray();
             }
-            // Room for every host expert: the tiered plan is tried as before.
-            StandardDecoderModel.HostMemoryAvailableForTests.Value = 1L << 50;
-            using (StandardDecoderModel model = Create("v41", null, backend, _dir))
-                Assert.True(model.WholeLayersForHostMemory == null, $"{backend}: the plan took whole layers for a host with room");
-            // An explicit offload is left as named.
-            StandardDecoderModel.HostMemoryAvailableForTests.Value = 1L << 20;
-            using (MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests())
-            using (StandardDecoderModel model = Create("v41", null, backend, _dir))
-                Assert.True(model.WholeLayersForHostMemory == null, $"{backend}: the host's memory changed an explicit offload");
+            // 1 MiB available: past the process's headroom, no room for any host expert; then room for every one.
+            bool[] noRoom = Plan(1L << 20, false), room = Plan(1L << 50, false);
+            Assert.NotNull(noRoom);
+            Assert.True(noRoom.SequenceEqual(room), $"{backend}: the host's memory changed the automatic plan");
+            output.WriteLine($"{backend}: experts on the host by layer, either way: {string.Join("", noRoom.Select(h => h ? '1' : '0'))}");
+            // An explicit offload is left as named: no automatic plan is made.
+            Assert.True(Plan(1L << 20, true) == null, $"{backend}: the automatic plan changed an explicit offload");
         }
         finally
         {
