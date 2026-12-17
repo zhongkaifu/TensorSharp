@@ -11,6 +11,7 @@ using System.Linq;
 using TensorSharp;
 using TensorSharp.GGML;
 using TensorSharp.Models;
+using TensorSharp.Runtime.Scheduling;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -387,6 +388,69 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
         {
             Glm5NextRuntimeModel.LazyHostResetForTests.Value = null;
         }
+    }
+
+    /// <summary>
+    /// A slot's growth leaves its recurrent states where they are: a new request takes a finished request's pooled slot (its KDA
+    /// states reset on the device, their host pages given back) and reserves past its cells, so the empty slot grows through the
+    /// host. Its cache rows come to the host for the copy; the KDA states stay on the device, no page of their host allocations
+    /// resident, where bringing them down too (the sync before, kept as the reference run) made every page resident (GLM-5.3
+    /// Flash: 136 MiB a slot; 471 MiB at the serving bench's C = 4 peak on four A40s). Both runs answer bit for bit alike: the
+    /// request in the grown slot, a growth of its own rows after the prompt, and the decode rows after it.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ASlotsGrowthLeavesTheKdaStatesOnTheDeviceOnGgmlCuda()
+    {
+        Assert.True(OperatingSystem.IsLinux(), "the pages are given back on Linux only");
+        string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        (List<float[]> rows, long resident, long pages, int pooled) reference = GrowRun(path, syncStates: true);
+        (List<float[]> rows, long resident, long pages, int pooled) kept = GrowRun(path, syncStates: false);
+        Assert.Equal(reference.rows.Count, kept.rows.Count);
+        for (int i = 0; i < reference.rows.Count; i++)
+            Assert.True(MuseGlimmerGoldens.Sha(reference.rows[i]) == MuseGlimmerGoldens.Sha(kept.rows[i]), $"row {i} differs from the reference run's");
+        output.WriteLine($"after an empty pooled slot of {kept.pooled} cells grew: {kept.resident} of the KDA states' {kept.pages} host pages " +
+            $"resident (the states brought down too: {reference.resident}); {kept.rows.Count} rows bit for bit the reference's");
+        Assert.True(kept.pages > 0, "the slot has no KDA state host pages to measure");
+        Assert.True(reference.resident > 0, "bringing the states down made no page resident: the measure sees nothing");
+        Assert.Equal(0, kept.resident);
+    }
+
+    /// <summary>Request a's prompt and decode rows in a slot that goes back to the pool; request b in that pooled slot reserved
+    /// past its cells (an empty slot's growth), its prompt, a growth of its rows past the cells it then holds, its decode rows.</summary>
+    private static (List<float[]> Rows, long Resident, long Pages, int Pooled) GrowRun(string path, bool syncStates)
+    {
+        using var model = (Glm5NextRuntimeModel)GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.GgmlCuda);
+        model.GrowthSyncsRecurrentStatesForTests = syncStates;
+        var unified = (IUnifiedBatchModel)model;
+        int[] prompt = Glm5NextGoldens.Tokens(48, 0x9E3779B9u);
+        int[] tail = Glm5NextGoldens.Tokens(6, 0x7F4A7C15u);
+        var logits = new float[1][];
+        var rows = new List<float[]>();
+        unified.EnsureSequenceSlot("a", 64);
+        Assert.True(unified.TryForwardUnified(new[] { "a" }, new[] { prompt }, new[] { 0 }, logits));
+        rows.Add((float[])logits[0].Clone());
+        for (int i = 0; i < tail.Length; i++)
+        {
+            Assert.True(unified.TryForwardUnified(new[] { "a" }, new[] { new[] { tail[i] } }, new[] { prompt.Length + i }, logits));
+            rows.Add((float[])logits[0].Clone());
+        }
+        model.ReleaseSequenceState("a");
+        int pooled = Assert.Single(model.PooledCapacitiesForTests);
+
+        unified.EnsureSequenceSlot("b", pooled + 1);
+        Assert.True(model.SlotCapacityForTests("b") > pooled, $"the pooled slot of {pooled} cells did not grow");
+        (long resident, long pages) = ResidentPages(model.SlotRecurrentHostTensorsForTests("b"));
+        Assert.True(unified.TryForwardUnified(new[] { "b" }, new[] { prompt }, new[] { 0 }, logits));
+        rows.Add((float[])logits[0].Clone());
+        int held = model.SlotCapacityForTests("b")!.Value;
+        Assert.Equal(prompt.Length, unified.EnsureSequenceSlot("b", held + 1));
+        for (int i = 0; i < tail.Length; i++)
+        {
+            Assert.True(unified.TryForwardUnified(new[] { "b" }, new[] { new[] { tail[i] } }, new[] { prompt.Length + i }, logits));
+            rows.Add((float[])logits[0].Clone());
+        }
+        return (rows, resident, pages, pooled);
     }
 
     /// <summary>The tensors' host pages that hold memory of their own: present and mapped by this process alone

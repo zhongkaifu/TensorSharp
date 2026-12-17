@@ -288,6 +288,25 @@ namespace TensorSharp.Models
         /// <summary>Tests: the capacities of the pooled slots.</summary>
         internal int[] PooledCapacitiesForTests => _slotPool?.Select(p => p.Capacity).ToArray() ?? Array.Empty<int>();
 
+        /// <summary>Tests: a request's slot's recurrent states, each host allocation once (the whole tensors, not their views).</summary>
+        internal IEnumerable<Tensor> SlotRecurrentHostTensorsForTests(string requestId)
+        {
+            if (!TryGetSlot(requestId, out Slot slot) || slot.Recurrent == null) yield break;
+            var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+            foreach (RecurrentState[] layer in slot.Recurrent)
+                if (layer != null)
+                    foreach (RecurrentState state in layer)
+                        if (state != null)
+                            foreach (Tensor t in state.HostTensors)
+                                if (t != null && t.StorageOffset == 0 && t.ElementCount() * t.ElementType.Size() == t.Storage.ByteLength
+                                    && seen.Add(t.Storage))
+                                    yield return t;
+        }
+
+        /// <summary>Tests: a slot's growth brings its recurrent states to the host too, as it did before
+        /// <see cref="SyncGrowingSlotToHost"/> (the reference the states-stay-put path is held to).</summary>
+        internal bool GrowthSyncsRecurrentStatesForTests { get; set; }
+
         /// <summary>Tests: how many cache tensors a rolling growth allocates before the next allocation fails (null: none fails).</summary>
         internal int? RollingGrowthFailAfterForTests { get; set; }
 
@@ -394,6 +413,27 @@ namespace TensorSharp.Models
                             if (state != null)
                                 foreach (Tensor t in state.HostTensors) SyncStateTensor(t);
             slot.DeviceDirty = false;
+        }
+
+        /// <summary>
+        /// A growth's sync: the cache rows it copies into the grown caches come to the host. The slot's recurrent states stay where
+        /// they are (a growth neither reads nor replaces them) on an executor whose device copies are its own, kept by host address
+        /// (GGML's CUDA and Vulkan, as <see cref="TryGrowSlotOnDevice"/> keeps them), so their host pages are not written: an empty
+        /// pooled slot a new request took and grew to its reservation brought its zeroed states down, every page of them resident
+        /// until the slot's next reset (GLM-5.3 Flash over four A40s: 136 MiB of KDA state a slot, 471 MiB resident at the serving
+        /// bench's C = 4 peak). The slot stays device-dirty then: its states may still be newer on the device.
+        /// </summary>
+        private void SyncGrowingSlotToHost(Slot slot)
+        {
+            if (slot == null || !slot.DeviceDirty) return;
+            if (slot.Recurrent == null || GrowthSyncsRecurrentStatesForTests
+                || GraphExecutor is not { Capabilities: { BindsHostPointers: true, SeparateDeviceCopies: true } })
+            {
+                SyncToHost(slot);
+                return;
+            }
+            foreach (Tensor t in AllCacheTensors(slot.K)) SyncTensorHostCache(t);
+            foreach (Tensor t in AllCacheTensors(slot.V)) SyncTensorHostCache(t);
         }
 
         /// <summary>Sync a state tensor (possibly a view) through its own pointer: device copies are
@@ -1040,7 +1080,7 @@ namespace TensorSharp.Models
             _slotMutationDepth++;
             try
             {
-                SyncToHost(slot);
+                SyncGrowingSlotToHost(slot);
                 (Tensor[][] k, Tensor[][] v) = AllocateCaches(capacity);
                 // Only this slot's graphs bound the caches it gives up: every other request's steps and recordings stay. Clearing
                 // the whole cache when a pooled 512-cell slot grew for a 4K prompt had every slot's decode trace and record again
@@ -1088,7 +1128,7 @@ namespace TensorSharp.Models
             int made = 0;
             try
             {
-                SyncToHost(slot);
+                SyncGrowingSlotToHost(slot);
                 // Only this slot's graphs bound the caches it gives up, and they go now: a recording keeps the tensors it
                 // writes alive (CudaGraphCapture's KeepAlive), so disposed later, beside the next recorded step
                 // (ForgetGraphsOfGrowing), every old tensor stayed allocated through the growth, which then needed a second
