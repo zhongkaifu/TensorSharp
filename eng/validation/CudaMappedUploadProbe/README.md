@@ -58,5 +58,6 @@ python3 eng/validation/nfs_mmap_open_probe.py /path/to/model.gguf \
 
 The API distinction follows the [NVIDIA synchronization documentation](https://docs.nvidia.com/cuda/cuda-driver-api/api-sync-behavior.html):
 pageable H2D can synchronize and stage internally, while pinned async H2D permits
-explicit bounded staging. The existing TensorSharp-owned `CudaWeightArena`
-already uses positional reads and pinned-buffer events for whole-model loading.
+explicit bounded staging. TensorSharp's former `CudaWeightArena` (the direct-CUDA engines' uploader, deleted
+with the last of them in GLM-5.3-Flash's stage S11) used positional reads and
+pinned-buffer events for whole-model loading.

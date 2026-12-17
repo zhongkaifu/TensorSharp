@@ -21,8 +21,9 @@ namespace InferenceWeb.Tests;
 /// The legacy GLM-5.3-Flash model's outputs on the synthetic fixtures, frozen per lane in stage S0 of the unified-runtime
 /// migration (<see cref="Glm5NextGoldens"/>, docs/design/glm53flash-unified.md section 5). The runtime family is held to these
 /// files once the legacy is deleted; this class holds the files themselves (every frozen lane holds every case from the fixture
-/// bytes the generator writes today, each output's bytes match its recorded SHA-256, the tokens follow from the outputs) and,
-/// while the legacy exists, re-runs it against them. Nothing here skips for a missing file: the fixtures are written in process.
+/// bytes the generator writes today, each output's bytes match its recorded SHA-256, the tokens follow from the outputs). The
+/// legacy model, its re-runs against the files and the writer that froze them were deleted at stage S11: the files are the
+/// record. Nothing here skips for a missing file: the fixtures are written in process.
 /// </summary>
 public sealed class Glm5NextFrozenGoldensTests(ITestOutputHelper output) : IDisposable
 {
@@ -41,91 +42,6 @@ public sealed class Glm5NextFrozenGoldensTests(ITestOutputHelper output) : IDisp
     }
 
     private static Glm5NextGoldens.CaseSpec Spec(string name) => Glm5NextGoldens.Cases.Single(c => c.Name == name);
-
-    // ---------------------------------------------------------------- the legacy model (deleted with it)
-
-    /// <summary>Runs one case on the legacy model (the class the <c>glm5next</c> descriptor builds today) and returns its
-    /// fixture's SHA-256 and its result.</summary>
-    internal static (string FixtureSha, Glm5NextGoldens.Result Result) RunLegacy(Glm5NextGoldens.CaseSpec spec, BackendType backend, string dir)
-    {
-        string path = Glm5NextGoldens.WriteFixture(spec.Fixture, dir);
-        // The native executor sizes its CPU worker pool at load from the process-wide host-expert thread override (when set),
-        // and its ggml_cpu arithmetic follows the pool's size: the frozen outputs are the default's (no override: every core).
-        // A model in this process that runs host experts on MLX or CUDA sets that override for good
-        // (MoeCpuOffloadConfig.SizeTeamForDoorbell, 15 threads of 18 here), and a self-check loaded after it left the frozen
-        // Q8_0 bytes (g5n/decode 5.2e-3, the same with TS_CPU_MOE_THREADS=15 alone). Back to the default before the load: a later
-        // host-expert model sets its team again when it builds its expert host.
-        if (backend != BackendType.Cpu)
-        {
-            try { TensorSharp.GGML.GgmlBasicOps.SetHostMoeThreads(0); }
-            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
-        }
-        using ModelBase model = GlmDsaArchitecture.CreateLegacyModel(path, backend);
-        Assert.IsType<GlmDsaModel>(model);
-        Assert.Equal("glm5next", model.Config.Architecture);
-        return (MuseGlimmerGoldens.FileSha(path), spec.Script(model));
-    }
-
-    private void Verify(BackendType backend, Glm5NextGoldens.CaseSpec spec)
-    {
-        string lane = Glm5NextGoldens.LaneKey(backend);
-        var (sha, result) = RunLegacy(spec, backend, _dir);
-        Glm5NextGoldens.Case frozen = Glm5NextGoldens.Find(spec.Name, lane);
-        bool bytes = frozen != null && frozen.Lane == lane;
-        output.WriteLine(Glm5NextGoldens.Check(frozen, spec.Name, sha, result, bytes, CrossDeviceBound));
-    }
-
-    public static TheoryData<string> CasesOn(string backendName)
-    {
-        BackendType backend = Glm5NextGoldens.BackendTypeOf(backendName);
-        var data = new TheoryData<string>();
-        foreach (var c in Glm5NextGoldens.Cases.Where(c => c.RunsOn(backend))) data.Add(c.Name);
-        return data;
-    }
-
-    /// <summary>The managed per-op legacy (<c>--backend cpu</c>) reproduces its frozen outputs byte for byte (a second process
-    /// after the writer's). A Bench test, run by eng/validation/freeze-glm5next-goldens.sh and on demand: on a host whose lane
-    /// was never frozen (CI's linux-x64) it would hold another device's lane to <see cref="CrossDeviceBound"/>, and a sparse
-    /// selection that flips on another CPU's rounding moves an output past it - a spread nobody has measured. Goes with the
-    /// legacy.</summary>
-    [Trait("Category", "Bench")]
-    [Theory]
-    [MemberData(nameof(CasesOn), "cpu")]
-    public void LegacyOnTheManagedBackendReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.Cpu, Spec(caseName));
-
-    /// <summary>The native executor on ggml_cpu (Bench, as the managed one). Goes with the legacy.</summary>
-    [Trait("Category", "Bench")]
-    [GgmlTheory(BackendType.GgmlCpu)]
-    [MemberData(nameof(CasesOn), "ggml_cpu")]
-    public void LegacyOnGgmlCpuReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.GgmlCpu, Spec(caseName));
-
-    /// <summary>The native executor on ggml_metal (the lane that pins Metal; Bench, as the managed one). Goes with the
-    /// legacy.</summary>
-    [Trait("Category", "Bench")]
-    [GgmlTheory(BackendType.GgmlMetal)]
-    [MemberData(nameof(CasesOn), "ggml_metal")]
-    public void LegacyOnGgmlMetalReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.GgmlMetal, Spec(caseName));
-
-    /// <summary>The native executor on ggml_cuda (the lane that pins CUDA; Bench, as the managed one). Frozen on the A40 VM
-    /// (S0-VM). Goes with the legacy.</summary>
-    [Trait("Category", "Bench")]
-    [GgmlTheory(BackendType.GgmlCuda)]
-    [MemberData(nameof(CasesOn), "ggml_cuda")]
-    public void LegacyOnGgmlCudaReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.GgmlCuda, Spec(caseName));
-
-    /// <summary>The native executor on ggml_vulkan (the lane that pins Vulkan; Bench, as the managed one). Frozen on the A40 VM
-    /// (S0-VM). Goes with the legacy.</summary>
-    [Trait("Category", "Bench")]
-    [GgmlTheory(BackendType.GgmlVulkan)]
-    [MemberData(nameof(CasesOn), "ggml_vulkan")]
-    public void LegacyOnGgmlVulkanReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.GgmlVulkan, Spec(caseName));
-
-    /// <summary>The direct-CUDA engine (<c>GlmCudaEngine</c>, <c>--backend cuda</c>; Bench, as the managed one). Frozen on the
-    /// A40 VM (S0-VM). Goes with the legacy.</summary>
-    [Trait("Category", "Bench")]
-    [CudaTheory]
-    [MemberData(nameof(CasesOn), "cuda")]
-    public void LegacyOnDirectCudaReproducesItsFrozenOutputs(string caseName) => Verify(BackendType.Cuda, Spec(caseName));
 
     // ---------------------------------------------------------------- the files
 
@@ -306,109 +222,5 @@ public sealed class Glm5NextFrozenGoldensTests(ITestOutputHelper output) : IDisp
     {
         var sorted = values.OrderBy(v => v).ToArray();
         return sorted.Length == 0 ? 0 : sorted.Length % 2 == 1 ? sorted[sorted.Length / 2] : (sorted[sorted.Length / 2 - 1] + sorted[sorted.Length / 2]) / 2;
-    }
-}
-
-/// <summary>Skips unless <paramref name="envVar"/> names an existing directory: the freeze writer runs only when asked.</summary>
-[AttributeUsage(AttributeTargets.Method)]
-public sealed class Glm5NextFreezeFactAttribute : FactAttribute
-{
-    public Glm5NextFreezeFactAttribute(string envVar)
-    {
-        string dir = Environment.GetEnvironmentVariable(envVar);
-        Skip = string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)
-            ? $"A freeze writer: runs only when {envVar} names the directory to write into."
-            : null;
-    }
-}
-
-/// <summary>
-/// Writes <see cref="Glm5NextGoldens"/>' files: every case on the legacy model on each lane this process can run
-/// (TS_TEST_FREEZE_GLM5NEXT_BACKENDS, a comma list, else the managed backend and the pinned GGML backend), twice each (the two
-/// runs must agree byte for byte), merged into the lane's file in the directory TS_TEST_FREEZE_GLM5NEXT_GOLDENS names
-/// (Fixtures/Glm5Next/LegacyGoldens). The legacy's defaults are frozen: the writer refuses to run with any TS_GLM_* variable or
-/// MAX_CONTEXT set. TS_TEST_FREEZE_PROVENANCE, when set, is recorded as the build the outputs came from. Driven by
-/// eng/validation/freeze-glm5next-goldens.sh; goes with the legacy code.
-/// </summary>
-[Trait("Category", "Bench")]
-public sealed class Glm5NextGoldenWriterTests(ITestOutputHelper output)
-{
-    private const string OutEnv = "TS_TEST_FREEZE_GLM5NEXT_GOLDENS";
-
-    [Glm5NextFreezeFact(OutEnv)]
-    public void FreezeTheLegacyOutputs()
-    {
-        var set = Environment.GetEnvironmentVariables().Keys.Cast<string>()
-            .Where(k => k.StartsWith("TS_GLM_", StringComparison.Ordinal) || k is "MAX_CONTEXT" or "TS_PREFILL_CHUNK" or "TS_CPU_MOE_THREADS")
-            .ToArray();
-        Assert.True(set.Length == 0, $"the freeze records the legacy's defaults; unset {string.Join(", ", set)}");
-        string outDir = Environment.GetEnvironmentVariable(OutEnv);
-        string scratch = Path.Combine(Path.GetTempPath(), "ts-glm5next-freeze-" + Guid.NewGuid().ToString("N"));
-        try
-        {
-            foreach (BackendType backend in WriterBackends())
-            {
-                string lane = Glm5NextGoldens.LaneKey(backend);
-                string path = Path.Combine(outDir, MuseGlimmerGoldens.FileName(lane));
-                JsonObject cases = File.Exists(path)
-                    ? (JsonObject)JsonNode.Parse(File.ReadAllText(path))!["cases"]!.DeepClone()
-                    : new JsonObject();
-                int written = 0;
-                foreach (var spec in Glm5NextGoldens.Cases.Where(c => c.RunsOn(backend)))
-                {
-                    var watch = System.Diagnostics.Stopwatch.StartNew();
-                    var (sha, first) = Glm5NextFrozenGoldensTests.RunLegacy(spec, backend, scratch);
-                    var (again, second) = Glm5NextFrozenGoldensTests.RunLegacy(spec, backend, scratch);
-                    Assert.Equal(sha, again);
-                    Assert.Equal(first.Outputs.Count, second.Outputs.Count);
-                    for (int i = 0; i < first.Outputs.Count; i++)
-                        Assert.True(MuseGlimmerGoldens.Sha(first.Outputs[i]) == MuseGlimmerGoldens.Sha(second.Outputs[i]),
-                            $"{lane} {spec.Name} output {i}: two legacy runs differ (relL2 {MuseGlimmerGoldens.Distance(first.Outputs[i], second.Outputs[i]).RelL2:E3}), so the lane cannot be frozen byte for byte");
-                    Assert.Equal(first.Tokens, second.Tokens);
-                    cases[spec.Name] = Glm5NextGoldens.CaseJson(sha, Glm5NextGoldens.CacheRows(backend), first);
-                    written++;
-                    output.WriteLine($"{lane} {spec.Name}: {first.Outputs.Count} outputs, repeatable, {watch.Elapsed.TotalSeconds:F1} s for both runs" +
-                        (first.Tokens == null ? "" : $"; tokens {string.Join(",", first.Tokens)}"));
-                }
-                if (written == 0) continue;
-                var file = new JsonObject
-                {
-                    ["lane"] = lane,
-                    ["about"] = "The legacy GLM-5.3-Flash (glm5next) model's outputs on the synthetic fixtures, frozen on this lane in stage S0 of " +
-                        "the unified-runtime migration (InferenceWeb.Tests/Glm5NextGoldens.cs reads them; docs/design/glm53flash-unified.md).",
-                    ["producer"] = "GlmDsaModel (legacy): " + backend switch
-                    {
-                        BackendType.Cpu => "the managed per-op path",
-                        BackendType.Cuda => "the direct-CUDA engine GlmCudaEngine",
-                        _ => "the native executor ggml_ops_glm_dsa.cpp",
-                    },
-                    ["provenance"] = Environment.GetEnvironmentVariable("TS_TEST_FREEZE_PROVENANCE") ?? "",
-                    ["frozenUtc"] = DateTime.UtcNow.ToString("O"),
-                    ["cases"] = SortedCases(cases),
-                };
-                File.WriteAllText(path, file.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n");
-                output.WriteLine($"wrote {written} cases into {path}");
-            }
-        }
-        finally
-        {
-            try { Directory.Delete(scratch, recursive: true); } catch (IOException) { }
-        }
-    }
-
-    private static IEnumerable<BackendType> WriterBackends()
-    {
-        string list = Environment.GetEnvironmentVariable("TS_TEST_FREEZE_GLM5NEXT_BACKENDS");
-        return string.IsNullOrWhiteSpace(list)
-            ? new[] { BackendType.Cpu, TestGates.PinnedGgmlBackend }
-            : list.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Glm5NextGoldens.BackendTypeOf);
-    }
-
-    private static JsonObject SortedCases(JsonObject cases)
-    {
-        var sorted = new JsonObject();
-        foreach (var (key, value) in cases.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToList())
-            sorted[key] = value!.DeepClone();
-        return sorted;
     }
 }

@@ -115,8 +115,7 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
                 try
                 {
                     using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
-                    // The runtime family is built directly (the glm5next descriptor builds it on every lane since 2026-12-17; its
-                    // hold list, GlmDsaArchitecture.LegacyHolds, is empty until stage S11 deletes it).
+                    // The runtime family is built directly (the glm5next descriptor builds it on every lane).
                     using ModelBase model = family.StartsWith("glm5next", StringComparison.Ordinal)
                         ? GlmDsaArchitecture.CreateRuntimeModel(path, backend)
                         : ModelBase.Create(path, backend);

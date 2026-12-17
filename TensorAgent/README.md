@@ -372,9 +372,9 @@ legacy `contextLength` still means the load default). Decoders with growable cac
 default to the checkpoint's window: **1,048,576** tokens for Qwen4-35B-A3B,
 **262,144** for Qwen3.8 Flash Next, and **131,072** for Gemma 4 E2B/E4B. These
 limits are not eager allocations: a large-window load starts with at most **2,048**
-KV cells and grows on demand. GLM and DeepSeek native executors still size resident
-storage from the requested context; TensorAgent retains device limits for those
-executors instead of attempting to reserve their full window on a smaller system.
+KV cells and grows on demand. The GLM 5.x and DeepSeek V4.1 entries keep their device
+limits instead: TensorAgent does not try to reserve their full window on a smaller
+system (the `glm-dsa` native executor sizes resident storage from the requested context).
 
 On macOS an advanced override is `contextLength` in
 `~/Library/Application Support/TensorAgent/settings.json` (0 = use the default;

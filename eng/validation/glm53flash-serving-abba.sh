@@ -8,8 +8,8 @@
 # Usage: MODEL=shard1.gguf CORPUS=text.txt [LOCK=gpu.lock | RUNNER=fifo-wrapper] [FIRST_ROUND=1] [PORT=5180] [DOTNET=dotnet] [SESSIONS=plain,spec,reuse] \
 #        eng/validation/glm53flash-serving-abba.sh OUT ROUNDS "base=/path/tree [cand=/path/tree@Host.dll^sessions]" placement...
 # Placements: ggml_cuda-ls4 ggml_cuda-tp4 cuda-ls4 (glm53flash-serving-bench.py PLACEMENTS). An arm is LABEL=TREE, optionally
-# @DLL (the host in TREE/TensorSharp.Server.Host/bin; Glm5NextRuntimeHost.dll serves the runtime family on every lane, the
-# lanes the stage S10 switch holds on the legacy included) and ^SESSIONS (that arm's sessions, e.g. plain,spec,reuse,nextn; default $SESSIONS or the bench's).
+# @DLL (the host in TREE/TensorSharp.Server.Host/bin; default the shipped server: the legacy in a tree before the stage S10
+# switch, the runtime family since) and ^SESSIONS (that arm's sessions, e.g. plain,spec,reuse,nextn; default $SESSIONS or the bench's).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="$1"; ROUNDS="$2"; read -r -a ARMS <<< "$3"; shift 3; PLACEMENTS=("$@")

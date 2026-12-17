@@ -17,7 +17,7 @@ tokens together), c4long (4 x --long-tokens prompts together: admitted, queued o
 server's answer; the process must still be serving afterwards).
 
 Usage: glm53flash-memory-probe.py --tree TREE --model SHARD1.gguf --corpus TEXT --placement ggml_cuda-ls4 --out DIR
-       [--server-dll Glm5NextRuntimeHost.dll] [--max-context 40960] [--spec] [--phases loaded,short,p512,p16k,p32k,c4,c4long]
+       [--server-dll TensorSharp.Server.Host.dll] [--max-context 40960] [--spec] [--phases loaded,short,p512,p16k,p32k,c4,c4long]
        [--long-tokens 16384] [--evict] [--port 5186] [--gcinfo]
 """
 import argparse

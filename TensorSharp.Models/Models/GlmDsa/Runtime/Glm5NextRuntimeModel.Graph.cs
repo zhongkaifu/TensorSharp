@@ -85,7 +85,7 @@ namespace TensorSharp.Models
         // ---------------------------------------------------------------- KDA
 
         /// <summary>
-        /// One KDA layer over every sequence of the step (the legacy's build_kda): <c>attn_q</c>, <c>attn_k</c>, <c>attn_v</c> as the
+        /// One KDA layer over every sequence of the step (the deleted native executor's KDA layer): <c>attn_q</c>, <c>attn_k</c>, <c>attn_v</c> as the
         /// conv's [q | k | v] channels; the per-channel log decay <c>lb · sigmoid(-(f_b · f_a · x + dt) · ssm_a)</c> (ssm_a holds
         /// -exp(A_log)); beta = sigmoid(<c>ssm_beta</c> · x); per sequence the short conv and SiLU over its window, L2-normed q
         /// and k (eps 1e-6, the reference's) and the gated delta rule on its state; then the per-head RMS norm (<c>ssm_norm</c>)
@@ -259,7 +259,7 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Direct CUDA: an MLA layer's attention asks for exact F32 (<see cref="GraphAttentionPrecision.ExactF32"/>): the CUDA executor
-        /// runs a selection's decode rows and verify windows on the legacy direct engine's arithmetic (GlmCudaEngine.Mla's
+        /// runs a selection's decode rows and verify windows on the deleted direct-CUDA engine's arithmetic (its MLA's
         /// ts_dsv4_attention_f32: every product in F32, one block a head and row over the keys the row keeps, so a verify row is the
         /// decode row at its position; CudaGraphExecutor.TryLatentAttention), where the one 512-wide K = V head, wider than its flash
         /// kernels' heads, had sent them to the generic attention's host products. Causal decode rows and verify windows keep the

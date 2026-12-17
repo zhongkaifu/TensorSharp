@@ -806,7 +806,7 @@ public sealed class Glm5NextRuntimeServingTests(ITestOutputHelper output) : IDis
 
     /// <summary>
     /// Multi-turn reuse >= the legacy's: the conversations above reuse at least what the legacy model reused on the same lane, per
-    /// turn (<see cref="LegacyTurnReuse"/>, measured by <see cref="TheLegacyReusesWhatItsRecordSays"/> while the legacy exists),
+    /// turn (its record, <see cref="LegacyTurnReuse"/>, measured while the legacy existed),
     /// and at least the conversation's own floor (plain: the whole previous turn; the identical resend: the whole prompt); every
     /// reply is a cold run's up to a near-tie.
     /// </summary>
@@ -846,8 +846,8 @@ public sealed class Glm5NextRuntimeServingTests(ITestOutputHelper output) : IDis
 
     /// <summary>
     /// The legacy model's reuse per turn of <see cref="ServeConversation"/> (turns 0-3, then the identical resend), measured on the
-    /// Mac's cpu, ggml_cpu and ggml_metal lanes on 2026-12-13 at 10117c4d by <see cref="TheLegacyReusesWhatItsRecordSays"/> (the
-    /// same on every lane; the record after the legacy's deletion). The legacy keeps each conversation's exact state and nothing
+    /// Mac's cpu, ggml_cpu and ggml_metal lanes on 2026-12-13 at 10117c4d by a test that ran the legacy model's own conversations
+    /// (the same on every lane; deleted with the legacy at stage S11, this is the record). The legacy keeps each conversation's exact state and nothing
     /// else (prefix-cache class N, no truncation for glm5next, no checkpoints): its native executor donates each request's slot to
     /// the next turn, its managed path continues its one resident cache. So a plain turn reuses the whole previous turn, its prompt
     /// and its reply (41 + 40, 112 + 40, 183 + 40), and neither a thinking turn (the history leaves the state at the previous
@@ -856,33 +856,6 @@ public sealed class Glm5NextRuntimeServingTests(ITestOutputHelper output) : IDis
     /// </summary>
     internal static int[] LegacyTurnReuse(BackendType backend, bool thinking)
         => thinking ? new[] { 0, 0, 0, 0, 0 } : new[] { 0, 81, 152, 223, 0 };
-
-    /// <summary>The legacy model's reuse per turn of the conversations (its record, <see cref="LegacyTurnReuse"/>). Goes with the
-    /// legacy (stage S11).</summary>
-    [Theory]
-    [InlineData("managed", false)]
-    [InlineData("managed", true)]
-    [InlineData("ggml", false)]
-    [InlineData("ggml", true)]
-    public async Task TheLegacyReusesWhatItsRecordSays(string executor, bool thinking)
-    {
-        BackendType backend = BackendOf(executor);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-        if (backend != BackendType.Cpu)
-        {
-            try { TensorSharp.GGML.GgmlBasicOps.SetHostMoeThreads(0); }
-            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
-        }
-        int[] reused;
-        using (ModelBase legacy = GlmDsaArchitecture.CreateLegacyModel(Fixture("g5n"), backend))
-        {
-            Assert.IsType<GlmDsaModel>(legacy);
-            reused = (await ServeConversation(legacy, thinking, timeout.Token)).Reused;
-        }
-        output.WriteLine($"legacy g5n {backend} {(thinking ? "thinking" : "plain")}: reused per turn {string.Join(",", reused)} " +
-            $"(record {string.Join(",", LegacyTurnReuse(backend, thinking))})");
-        Assert.Equal(LegacyTurnReuse(backend, thinking), reused);
-    }
 
     // ---------------------------------------------------------------- helpers
 

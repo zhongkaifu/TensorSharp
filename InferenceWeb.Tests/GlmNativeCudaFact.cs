@@ -24,33 +24,6 @@ public sealed class GlmNativeCudaFactAttribute : FactAttribute, ITraitAttribute
 }
 
 [TraitDiscoverer("InferenceWeb.Tests.RequiresTraitDiscoverer", "InferenceWeb.Tests")]
-public sealed class GlmSnapshotBoundaryTheoryAttribute : TheoryAttribute, ITraitAttribute
-{
-    public string RequiresValue => "NativeTestHooks";
-
-    public GlmSnapshotBoundaryTheoryAttribute()
-    {
-        if (Environment.GetEnvironmentVariable("TS_TEST_GLM_NATIVE_HOOKS") != "1")
-            Skip = "Requires TS_TEST_GLM_NATIVE_HOOKS=1 and a native library built with test hooks.";
-    }
-}
-
-[TraitDiscoverer("InferenceWeb.Tests.RequiresTraitDiscoverer", "InferenceWeb.Tests")]
-public sealed class GlmSnapshotBoundaryCudaTheoryAttribute : TheoryAttribute, ITraitAttribute
-{
-    public string RequiresValue => "Cuda";
-
-    public GlmSnapshotBoundaryCudaTheoryAttribute()
-    {
-        Skip = Environment.GetEnvironmentVariable("TS_TEST_GLM_NATIVE_HOOKS") != "1"
-            ? "Requires TS_TEST_GLM_NATIVE_HOOKS=1 and a native library built with test hooks."
-            : Environment.GetEnvironmentVariable("TS_TEST_GLM_CUDA") != "1"
-                ? "Requires TS_TEST_GLM_CUDA=1 for the native GLM CUDA fixture."
-                : TestGates.CudaSkip;
-    }
-}
-
-[TraitDiscoverer("InferenceWeb.Tests.RequiresTraitDiscoverer", "InferenceWeb.Tests")]
 public sealed class GlmNativeHooksFactAttribute : FactAttribute, ITraitAttribute
 {
     public string RequiresValue => "NativeTestHooks";
@@ -73,4 +46,14 @@ public sealed class GlmNativeHooksCudaFactAttribute : FactAttribute, ITraitAttri
             ? "Requires TS_TEST_GLM_NATIVE_HOOKS=1 and a native library built with test hooks."
             : new GlmNativeCudaFactAttribute(minimumGpuCount).Skip;
     }
+}
+
+/// <summary>
+/// The KDA head width of the GLM-5.3 Flash tensor-parallel synthetic fixtures (GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture) a
+/// lane's tests write: 16 (two heads to a Q8_0 block), and 32 in the lane that pins ggml_metal, whose gated delta-net takes heads of a
+/// multiple of 32 (ggml bb877c0c): the runtime refuses narrower ones there at load (Glm5NextDescriptorSwitchTests).
+/// </summary>
+internal static class Glm5NextTpFixtureLane
+{
+    internal static int KdaHeadDim => TestGates.PinnedGgmlBackend == TensorSharp.Runtime.BackendType.GgmlMetal ? 32 : 16;
 }

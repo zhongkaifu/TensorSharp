@@ -2,12 +2,14 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 //
 // Whether GLM-5.3-Flash (glm5next) is ELIGIBLE for speculation, and what the
-// engine does with a request that asks for it. The rollback itself - the KDA
-// recurrent-state snapshot a partially rejected window needs - is proven in
-// Glm5NextSpeculativeRollbackTests; this file pins the contract the executor
-// plans against: the trunk is profitable, its verify does NOT persist the
-// accepted prefix (so the executor restores and re-forwards), and a served
-// request produces exactly the plain stream with speculation actually armed.
+// engine does with a request that asks for it, on the shared decoder runtime's
+// family (Glm5NextRuntimeModel; ported from the legacy GlmDsaModel at stage S11
+// of docs/design/glm53flash-unified.md). The rollback itself - the KDA verify
+// window committing its kept rows' saved inputs (decision D3) - is proven in
+// Glm5NextSpeculativeRollbackTests and Glm5NextRuntimeSpeculationTests; this file
+// pins the contract the executor plans against: the trunk is profitable, its
+// verify persists the accepted prefix, and a served request produces exactly the
+// plain stream with speculation actually armed.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -30,27 +32,33 @@ public sealed class Glm5NextSpeculationEligibilityTests : IDisposable
     public void Dispose() { try { Directory.Delete(_directory, true); } catch (IOException) { } }
 
     private string Fixture() => GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture(
-        Path.Combine(_directory, "kda.gguf"), numHeads: 4, quantizeAttentionOutput: false);
+        Path.Combine(_directory, "kda.gguf"), numHeads: 4, quantizeAttentionOutput: false,
+        kdaHeadDim: Glm5NextTpFixtureLane.KdaHeadDim);
 
     private static EnvScope EnvironmentForFixture()
     {
         var env = new EnvScope();
         env.ClearSpeculationVars();
         env.Set("MAX_CONTEXT", "256");
-        env.Set("TS_GLM_NATIVE", null);
         return env;
     }
 
-    // Each check runs on the managed per-op path (a plain [Theory] row, every lane)
-    // and on the native executor (the _GgmlCpu fact). The native one constructs
-    // ggml-cpu, and a process holds one GGML backend, so it runs in the lane that
-    // pins ggml-cpu and skips visibly in the others.
+    private static BackendType BackendOf(string executor) => executor switch
+    {
+        "managed" => BackendType.Cpu,
+        "ggml" => TestGates.PinnedGgmlBackend,
+        _ => throw new ArgumentOutOfRangeException(nameof(executor)),
+    };
+
+    [Fact]
+    public void ActualKdaCheckpoint_IsEligibleForNgram_OnTheRecurrentContract_PinnedGgml() => ActualKdaCheckpoint_IsEligibleForNgram_OnTheRecurrentContract("ggml");
+
     [Theory]
-    [InlineData(BackendType.Cpu)]
-    public void ActualKdaCheckpoint_IsEligibleForNgram_OnTheRecurrentContract(BackendType backend)
+    [InlineData("managed")]
+    public void ActualKdaCheckpoint_IsEligibleForNgram_OnTheRecurrentContract(string executor)
     {
         using var env = EnvironmentForFixture();
-        using var model = GlmDsaArchitecture.CreateLegacyModel(Fixture(), backend);
+        using var model = GlmDsaArchitecture.CreateRuntimeModel(Fixture(), BackendOf(executor));
         var target = Assert.IsAssignableFrom<ISpeculativeTarget>(model);
         Assert.Equal("glm5next", model.Config.Architecture);
         // No NextN head is built for glm5next, so `auto` declines and only the
@@ -64,66 +72,34 @@ public sealed class Glm5NextSpeculationEligibilityTests : IDisposable
         Assert.NotNull(algorithm);
         Assert.Null(decline);
 
-        // The recurrent contract: profitable, but the verify's writes are NOT the
-        // accepted prefix's final state - the executor must restore the snapshot
-        // and re-forward (the Qwen 3.5 / Qwen 3.8 route), never just rewind.
+        // The recurrent contract on the runtime: profitable, and the verify's writes
+        // ARE the accepted prefix's (each KDA layer commits its kept rows' saved
+        // inputs, decision D3), so the executor keeps them instead of re-forwarding.
         Assert.True(target.SpeculationProfitable);
-        Assert.False(target.SpecVerifyPersistsAcceptedKv);
-        Assert.Equal(3, target.SpecPreferredDraftWindow);
+        Assert.True(target.SpecVerifyPersistsAcceptedKv);
+        Assert.Equal(3, target.SpecPreferredDraftWindow);   // a hybrid stack without a block drafter
 
         var caps = ExecutionCapabilities.FromModel(model);
         var plan = ExecutionPlanner.PlanStep(caps, ExecutionOptions.Default,
             new SchedulerConfig { Speculation = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.NGram } },
             new ExecutionStepFeatures { SequenceCount = 1 });
-        Assert.Contains(ExecutionPathKind.SpeculativePerSequence, plan.Candidates);
+        // The runtime plans speculation inside its unified step (each verify window a request's rows of the step).
+        Assert.Contains(ExecutionPathKind.Unified, plan.Candidates);
     }
 
-    [GgmlFact(BackendType.GgmlCpu)]
-    public void ActualKdaCheckpoint_IsEligibleForNgram_OnTheRecurrentContract_GgmlCpu()
-        => ActualKdaCheckpoint_IsEligibleForNgram_OnTheRecurrentContract(BackendType.GgmlCpu);
+    [Fact]
+    public Task SchedulerRequestedNgram_ArmsAndPreservesThePlainStream_PinnedGgml() => SchedulerRequestedNgram_ArmsAndPreservesThePlainStream("ggml");
 
     [Theory]
-    [InlineData(BackendType.Cpu)]
-    public void ArbitraryRewind_IsRefusedWithoutMutatingTheContinuation(BackendType backend)
+    [InlineData("managed")]
+    public async Task SchedulerRequestedNgram_ArmsAndPreservesThePlainStream(string executor)
     {
-        // A KDA state cannot be rewound to an arbitrary position: the only exact
-        // rewind is back to a restored snapshot. Anything else must be refused
-        // loudly and leave the trunk exactly where it was.
-        using var env = EnvironmentForFixture();
-        using var model = GlmDsaArchitecture.CreateLegacyModel(Fixture(), backend);
-        var target = Assert.IsAssignableFrom<ISpeculativeTarget>(model);
-        int[] prompt = {65, 66, 65, 66, 65};
-        model.ForwardRefill(prompt);
-        float[] expected = (float[])model.Forward(new[] {67}).Clone();
-        model.ResetKVCache();
-        model.ForwardRefill(prompt);
-
-        var refused = Assert.Throws<NotSupportedException>(() => target.SpecRewindCache(prompt.Length - 1));
-        Assert.Contains("cannot be rewound", refused.Message);
-        Assert.Equal(prompt.Length, target.CacheSeqLen);
-        // A rewind to where the trunk already is drops nothing and is allowed.
-        target.SpecRewindCache(prompt.Length);
-        Assert.Equal(prompt.Length, target.CacheSeqLen);
-        // A restore with no snapshot behind it is a protocol error, not a silent no-op.
-        Assert.Throws<InvalidOperationException>(() => target.SpecRestoreRecurrentState());
-
-        float[] actual = model.Forward(new[] {67});
-        Assert.Equal(expected, actual); // Entire vocabulary, not only argmax.
-    }
-
-    [GgmlFact(BackendType.GgmlCpu)]
-    public void ArbitraryRewind_IsRefusedWithoutMutatingTheContinuation_GgmlCpu()
-        => ArbitraryRewind_IsRefusedWithoutMutatingTheContinuation(BackendType.GgmlCpu);
-
-    [Theory]
-    [InlineData(BackendType.Cpu)]
-    public async Task SchedulerRequestedNgram_ArmsAndPreservesThePlainStream(BackendType backend)
-    {
+        BackendType backend = BackendOf(executor);
         using var env = EnvironmentForFixture();
         string fixture = Fixture();
         async Task<(int[] tokens, string finish, SequenceState sequence)> Run(bool speculate)
         {
-            using var model = GlmDsaArchitecture.CreateLegacyModel(fixture, backend);
+            using var model = GlmDsaArchitecture.CreateRuntimeModel(fixture, backend);
             var config = new SchedulerConfig
             {
                 MaxNumBatchedTokens = 32, MaxNumRunningSequences = 1,
@@ -154,10 +130,6 @@ public sealed class Glm5NextSpeculationEligibilityTests : IDisposable
         // declined outright on this architecture).
         Assert.NotNull(requested.sequence.SpecStats);
     }
-
-    [GgmlFact(BackendType.GgmlCpu)]
-    public Task SchedulerRequestedNgram_ArmsAndPreservesThePlainStream_GgmlCpu()
-        => SchedulerRequestedNgram_ArmsAndPreservesThePlainStream(BackendType.GgmlCpu);
 
     [Fact]
     public void OrdinaryGlmDsa_RetainsItsSpeculativeTrunk()

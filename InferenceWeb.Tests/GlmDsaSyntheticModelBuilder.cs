@@ -73,6 +73,19 @@ internal static class GlmDsaSyntheticModelBuilder
         return path;
     }
 
+    /// <summary>The <see cref="Write"/> fixture with <c>rope.dimension_count</c> 0 in its metadata (its tensors unchanged): a
+    /// NoPE-only MLA, which glm-dsa's loaders refuse before reading any weight.</summary>
+    public static string WriteWithoutRope(string path)
+    {
+        var tensors = BuildTensors();
+        var kv = BuildMetadata(null);
+        foreach (KvEntry e in kv)
+            if (e is KvU32 u && e.Key.EndsWith(".rope.dimension_count", StringComparison.Ordinal)) u.V = 0;
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write);
+        WriteGguf(fs, kv, tensors);
+        return path;
+    }
+
     /// <summary>
     /// Write a small glm5next KDA model for native tensor-parallel loader
     /// tests and the speculative rollback tests. The dimensions are deliberately
@@ -86,11 +99,15 @@ internal static class GlmDsaSyntheticModelBuilder
         string path, int numHeads, bool quantizeAttentionOutput, int numLayers = 1,
         bool mixedAttention = false, bool routedExperts = false, bool quantizeExperts = false,
         int contextLength = 256, int indexerTopK = 4, int expertFfn = 64,
-        string architecture = "glm5next", bool tiedOutput = false)
+        string architecture = "glm5next", bool tiedOutput = false, int kdaHeadDim = 16)
     {
         const int hidden = 64;
         const int ffn = 64;
-        const int headDim = 16;
+        // KDA head width: 16 by default (two heads to a Q8_0 block, the tensor-parallel split checks); 32 for ggml_metal, whose
+        // gated delta-net takes heads of a multiple of 32 (the runtime refuses narrower ones there at load).
+        int headDim = kdaHeadDim;
+        if (headDim <= 0 || headDim % 16 != 0)
+            throw new ArgumentOutOfRangeException(nameof(kdaHeadDim));
         const int lowRank = 32;
         const int conv = 4;
         const int hc = 4;
@@ -252,7 +269,7 @@ internal static class GlmDsaSyntheticModelBuilder
             new KvU32  { Key = $"{a}.attention.indexer.top_k", V = (uint)indexerTopK },
             new KvU32  { Key = $"{a}.attention.indexer.kpool", V = 4 },
 
-            new KvU32  { Key = $"{a}.kda.head_dim", V = headDim },
+            new KvU32  { Key = $"{a}.kda.head_dim", V = (uint)headDim },
             new KvU32  { Key = $"{a}.ssm.conv_kernel", V = conv },
             new KvF32  { Key = $"{a}.kda.gate_lower_bound", V = -5.0f },
             new KvU32  { Key = $"{a}.hyper_connection.count", V = hc },

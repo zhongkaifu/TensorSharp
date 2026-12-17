@@ -10,7 +10,8 @@
 // greedy decoding against the n-gram drafter and the checkpoint's NextN head, in process, ABBA rounds on one load: each arm's
 // decode tok/s, acceptance (accepted / drafted), tokens a verify step, and its stream against plain decoding's (partings classified
 // by teacher forcing on the plain stream and held to D33's rule, Glm5NextSecondArithmetic). Then the same through the engine at
-// C = 1 and C = 4 (batched verify over the requests' slots). The legacy's own n-gram arm on the same lane is context (the legacy has no NextN head).
+// C = 1 and C = 4 (batched verify over the requests' slots). The legacy's own n-gram arm on the same lane was context until stage
+// S11 deleted the legacy (its numbers are design section 7.6's record).
 // Gated on TS_TEST_GLM53_GGUF (the GGUF's first shard) and the ggml_cuda pin; TS_TEST_GLM53_SPEC_BACKEND=cuda runs the CUDA
 // graph executor (BackendType.Cuda) instead of ggml_cuda. eng/validation/glm5next-spec-vm.sh runs it; nothing here sets the
 // environment.
@@ -77,18 +78,6 @@ public sealed class Glm5NextRuntimeRealWeightSpeculationTests(ITestOutputHelper 
     {
         using StandardDecoderModel model = Runtime();
         Measure(model, gate: true);
-    }
-
-    /// <summary>The legacy model's plain and n-gram arms on the same lane and prompts (context: §6.2's n-gram band and acceptance
-    /// within 2 points are read against it; only errors fail). The legacy builds no NextN head. ggml_cuda only (its direct-CUDA
-    /// engine is the descriptor's on --backend cuda).</summary>
-    [ModelFact(EnvModel, GgmlBackend = BackendType.GgmlCuda)]
-    public void LegacyNGramOnRealWeights()
-    {
-        if (Backend != BackendType.GgmlCuda) return;
-        using ModelBase model = GlmDsaArchitecture.CreateLegacyModel(Environment.GetEnvironmentVariable(EnvModel), BackendType.GgmlCuda, layerSplitDegree: Stages);
-        Assert.IsType<GlmDsaModel>(model);
-        Measure(model, gate: false);
     }
 
     private void Measure(ModelBase model, bool gate)

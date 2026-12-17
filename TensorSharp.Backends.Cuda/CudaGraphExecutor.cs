@@ -2015,7 +2015,7 @@ namespace TensorSharp.Cuda
 
         /// <summary>
         /// A Sinkhorn hyper-connection site's read whose block takes its own pre gate (<see cref="GraphFusion.SinkhornHcRead"/>,
-        /// GLM-5.3 Flash) on the legacy direct engine's two kernels (GlmCudaEngine.HcPre: ts_dsv4_hc_mix_partials_f32, each mix's
+        /// GLM-5.3 Flash) on the two kernels the deleted direct-CUDA GLM engine ran for it (ts_dsv4_hc_mix_partials_f32, each mix's
         /// partial products with the site's fn - Q8_0 blocks or F32, dequantized against the F32 streams - and the streams'
         /// partial sum of squares a 512-value slice; ts_dsv4_hc_pre_finish_f32, per row the mixes from the partials in slice
         /// order times the streams' inverse RMS, the gates and the Sinkhorn mix, the streams collapsed by the pre gate and RMS

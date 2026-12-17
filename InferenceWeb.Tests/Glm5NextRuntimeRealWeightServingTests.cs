@@ -7,10 +7,9 @@
 //
 // GLM-5.3 Flash serving on real weights (the VM part of stage S4 of docs/design/glm53flash-unified.md), in process: the runtime
 // family (Glm5NextRuntimeModel) on ggml_cuda over every visible device as whole-layer stages (the campaign's 4x A40 VM:
-// --layer-split 4), held to the legacy model (GlmDsaModel, the descriptor's until S10) on the same lane. Gated on the ggml_cuda
-// pin and TS_TEST_GLM53_GGUF (the first shard of a GLM-5.3 Flash GGUF; decision D6: UD-Q3_K_XL); no checkpoint fits the Mac.
-// eng/validation/glm5next-serving-vm.sh runs it with MAX_CONTEXT set for both models. Goes with the legacy arms at S11 (the
-// runtime arms stay, held to the recorded legacy numbers).
+// --layer-split 4), held to the legacy model's recorded numbers on the same lane (its arms ran here until stage S11 deleted the
+// legacy). Gated on the ggml_cuda pin and TS_TEST_GLM53_GGUF (the first shard of a GLM-5.3 Flash GGUF; decision D6: UD-Q3_K_XL);
+// no checkpoint fits the Mac. eng/validation/glm5next-serving-vm.sh runs it with MAX_CONTEXT set.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -40,13 +39,6 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
     {
         var model = (StandardDecoderModel)GlmDsaArchitecture.CreateRuntimeModel(ModelPath, BackendType.GgmlCuda, layerSplitDegree: Stages);
         Assert.IsType<Glm5NextRuntimeModel>(model);
-        return model;
-    }
-
-    private static ModelBase Legacy()
-    {
-        ModelBase model = GlmDsaArchitecture.CreateLegacyModel(ModelPath, BackendType.GgmlCuda, layerSplitDegree: Stages);
-        Assert.IsType<GlmDsaModel>(model);
         return model;
     }
 
@@ -89,10 +81,6 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
     /// </summary>
     [ModelFact(EnvModel, GgmlBackend = BackendType.GgmlCuda)]
     public Task ConcurrentRequestsMatchSequentialOnesOnRealWeights() => AssertConcurrentMatchesSequential(Runtime, gate: true);
-
-    /// <summary>The legacy model's own arm of the same requests (context for the runtime's: printed, only errors fail).</summary>
-    [ModelFact(EnvModel, GgmlBackend = BackendType.GgmlCuda)]
-    public Task LegacyConcurrentRequestsAgainstSequentialOnesOnRealWeights() => AssertConcurrentMatchesSequential(Legacy, gate: false);
 
     private async Task AssertConcurrentMatchesSequential(Func<ModelBase> create, bool gate)
     {
@@ -176,7 +164,7 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
     /// The synthetic suite's conversation (<see cref="Glm5NextRuntimeServingTests.ServeConversation"/>: four turns and an
     /// identical resend, plain and with the reasoning dropped) on real weights: a first prompt of about 2,000 tokens, so every
     /// later turn's prompt is past the 2,051-cell dense budget, 64-token replies (16 of reasoning), 100-token user messages. The
-    /// runtime reuses at least the legacy's per turn (both measured here, on the same lane) and at least the conversation's own
+    /// runtime reuses at least the legacy's per turn (its record, <see cref="LegacyTurnReuse"/>) and at least the conversation's own
     /// floor; each runtime reply is a cold run's of the same prompt or parts from it no more often and no wider than the legacy's
     /// second arithmetic parts from its own greedy streams on the lane (D33, <see cref="Glm5NextSecondArithmetic"/>).
     /// </summary>
@@ -195,7 +183,7 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
                 => model.Tokenizer.Encode($"<|user|>{Document(4, 100 + turn)} Which of these entries matter most, and why?<|assistant|>", addSpecial: false);
             return Glm5NextRuntimeServingTests.ServeConversation(model, first, User, think, endThink, reply, reasoning, thinking, timeout.Token);
         }
-        (int[] Reused, List<(List<int> Prompt, List<int> Reply)> Served) runtime, legacy;
+        (int[] Reused, List<(List<int> Prompt, List<int> Reply)> Served) runtime;
         var colds = new List<string>();
         var gaps = new List<(string, double)>();
         using (StandardDecoderModel model = Runtime())
@@ -217,19 +205,30 @@ public sealed class Glm5NextRuntimeRealWeightServingTests(ITestOutputHelper outp
                 gaps.Add(($"turn {turn} at {at}", gap));
             }
         }
-        using (ModelBase model = Legacy())
-            legacy = await Conversation(model);
+        int[] legacy = LegacyTurnReuse(runtime.Served, thinking);
         string label = $"GLM-5.3 Flash ggml_cuda over {Stages} stages, {(thinking ? "reasoning dropped" : "plain")}";
-        output.WriteLine($"{label}: prompts {string.Join(",", runtime.Served.Select(s => s.Prompt.Count))} (legacy " +
-            $"{string.Join(",", legacy.Served.Select(s => s.Prompt.Count))}); reused per turn (last: the identical resend) runtime " +
-            $"{string.Join(",", runtime.Reused)}, legacy {string.Join(",", legacy.Reused)}; runtime replies vs cold: {string.Join("; ", colds)}");
+        output.WriteLine($"{label}: prompts {string.Join(",", runtime.Served.Select(s => s.Prompt.Count))}; reused per turn (last: the " +
+            $"identical resend) runtime {string.Join(",", runtime.Reused)}, legacy (record) {string.Join(",", legacy)}; runtime replies vs " +
+            $"cold: {string.Join("; ", colds)}");
         for (int turn = 0; turn < runtime.Reused.Length; turn++)
         {
             int floor = Glm5NextRuntimeServingTests.ReuseFloor(runtime.Served, turn, thinking);
             Assert.True(runtime.Reused[turn] >= floor, $"{label} turn {turn}: the runtime reused {runtime.Reused[turn]}, expected at least {floor}");
-            // Fixed-length replies: both arms' prompts have the same lengths turn by turn.
-            Assert.True(runtime.Reused[turn] >= legacy.Reused[turn], $"{label} turn {turn}: the runtime reused {runtime.Reused[turn]}, the legacy {legacy.Reused[turn]}");
+            Assert.True(runtime.Reused[turn] >= legacy[turn], $"{label} turn {turn}: the runtime reused {runtime.Reused[turn]}, the legacy {legacy[turn]}");
         }
         Glm5NextSecondArithmetic.AssertFirstPartings(BackendType.GgmlCuda, $"{label}, reused turns against cold runs", runtime.Served.Count, gaps, output);
     }
+
+    /// <summary>
+    /// The legacy model's reuse per turn of this conversation, as it measured on the lane (stage S3, the 4x A40, ggml_cuda over four
+    /// stages, design section 7.6: plain 0, 1,968, 2,124, 2,279, then 0 on the identical resend; reasoning dropped 0 every turn) and
+    /// as its design fixes it: it kept each conversation's exact state and nothing else, so a plain turn reused the whole previous
+    /// turn (its prompt and its fixed-length reply) and neither a reasoning-dropped turn nor the identical resend reused anything.
+    /// The rule over <paramref name="served"/>'s turns (fixed-length replies: the legacy's prompts had the same lengths). Its own
+    /// arm ran here until the legacy was deleted (stage S11).
+    /// </summary>
+    internal static int[] LegacyTurnReuse(List<(List<int> Prompt, List<int> Reply)> served, bool thinking)
+        => Enumerable.Range(0, served.Count)
+            .Select(turn => thinking || turn == 0 || turn == served.Count - 1 ? 0 : served[turn - 1].Prompt.Count + served[turn - 1].Reply.Count)
+            .ToArray();
 }

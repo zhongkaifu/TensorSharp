@@ -1,5 +1,7 @@
 # GLM-5.3 Flash (`glm5next`) fixtures
 
+> **Frozen record.** The code that produced these files was deleted at stage S11 (managed Flash path and legacy vision encoder 668b0a788, the native executor's Flash code 917298bca, the direct-CUDA engine 505e7d988); the files are frozen and no writer remains.
+
 ## Frozen legacy outputs (`LegacyGoldens/<lane>.json`)
 
 Stage S0 of the unified-runtime migration (`docs/design/glm53flash-unified.md`) froze the legacy model's outputs

@@ -206,18 +206,19 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
 
     /// <summary>
     /// The legacy's own placement spread on the Q8_0 fixture, per lane: the median relL2 of its native executor at --tp 2 and at
-    /// --layer-split 2 against itself on one device, over the cases <see cref="LegacyPlacementSpreadOnGgmlCuda"/> measures (the
-    /// widest case median); a lane absent here has no measured legacy placement (the managed legacy has no tensor parallelism).
+    /// --layer-split 2 against itself on one device, over the Q8_0 cases (the widest case median), measured by Bench tests that
+    /// ran the legacy while it existed (deleted with it at stage S11; these are the record); a lane absent here has no measured
+    /// legacy placement (the managed legacy had no tensor parallelism).
     /// </summary>
     private static readonly Dictionary<string, double> LegacyQ8PlacementSpread = new()
     {
-        // LegacyPlacementSpreadOnGgmlCpuLoopback (M5 Pro, TS_GLM_TP_OVERSUBSCRIBE=1, 2026-12-14): --tp 2 against one device on
+        // Loopback ranks on ggml_cpu (M5 Pro, TS_GLM_TP_OVERSUBSCRIBE=1, 2026-12-14): --tp 2 against one device on
         // g5n/decode and g5n/sparse bit for bit, g5n/spec-rollback median 3.86e-3 (worst 5.72e-3); g5n-f32/sparse 1.5e-6.
         ["ggml_cpu"] = 3.86e-3,
-        // LegacyPlacementSpreadOnGgmlCuda (glm-b, 2 x A40, 2026-12-14): --tp 2 against one device on g5n/sparse 7.70e-3, g5n/greedy
+        // ggml_cuda (glm-b, 2 x A40, 2026-12-14): --tp 2 against one device on g5n/sparse 7.70e-3, g5n/greedy
         // 7.01e-3, g5n/spec-rollback 6.17e-3 (none bit-equal); --layer-split 2 on g5n/spec-rollback bit for bit; F32 1.0e-4.
         ["ggml_cuda"] = 7.70e-3,
-        // LegacyPlacementSpreadOnGgmlVulkan (glm-b, 2 x A40, 2026-12-14): --tp 2 against one device on g5n/sparse 3.92e-4, g5n/decode
+        // ggml_vulkan (glm-b, 2 x A40, 2026-12-14): --tp 2 against one device on g5n/sparse 3.92e-4, g5n/decode
         // 1.91e-4, g5n/greedy 1.56e-4, g5n/spec-rollback 1.51e-4 (none bit-equal); --layer-split 2 bit for bit; F32 1.1e-4.
         ["ggml_vulkan"] = 3.92e-4,
     };
@@ -556,73 +557,6 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
     [InlineData("g5n/sparse")]
     public void HybridMatchesOneDeviceOnGgmlCuda(string caseName)
         => Compare($"{caseName} 2 stages x tp 2", caseName, BackendType.GgmlCuda, forced => Run(caseName, BackendType.GgmlCuda, 2, stages: 2, forced: forced));
-
-    /// <summary>The legacy's own placement spread on ggml_cuda's devices (Bench; run on the VM to record it, goes with the legacy):
-    /// its native executor at --tp 2 and --layer-split 2 against itself on one device, by the same measures.</summary>
-    [Trait("Category", "Bench")]
-    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
-    [InlineData("g5n-f32/sparse", 2, 1)]
-    [InlineData("g5n-f32/decode", 2, 1)]
-    [InlineData("g5n/sparse", 2, 1)]
-    [InlineData("g5n/greedy", 2, 1)]
-    [InlineData("g5n/spec-rollback", 2, 1)]
-    [InlineData("g5n-f32/sparse", 1, 2)]
-    [InlineData("g5n/sparse", 1, 2)]
-    [InlineData("g5n/spec-rollback", 1, 2)]
-    public void LegacyPlacementSpreadOnGgmlCuda(string caseName, int tp, int stages) => LegacyPlacementSpread(BackendType.GgmlCuda, caseName, tp, stages);
-
-    /// <summary>The legacy's placement spread on ggml_vulkan's devices (Bench; the lane's entry of
-    /// <see cref="LegacyQ8PlacementSpread"/>).</summary>
-    [Trait("Category", "Bench")]
-    [GgmlTheory(BackendType.GgmlVulkan, Devices = 2)]
-    [InlineData("g5n/decode", 2, 1)]
-    [InlineData("g5n/sparse", 2, 1)]
-    [InlineData("g5n/greedy", 2, 1)]
-    [InlineData("g5n/spec-rollback", 2, 1)]
-    [InlineData("g5n-f32/sparse", 2, 1)]
-    [InlineData("g5n/spec-rollback", 1, 2)]
-    public void LegacyPlacementSpreadOnGgmlVulkan(string caseName, int tp, int stages) => LegacyPlacementSpread(BackendType.GgmlVulkan, caseName, tp, stages);
-
-    /// <summary>The legacy's loopback tensor parallelism on ggml_cpu against itself on one device (Bench): its native executor
-    /// takes ranks on one CPU device only with TS_GLM_TP_OVERSUBSCRIBE=1 in the process environment, which the operator sets for
-    /// this run (a test never does); without it the legacy refuses and the case says so.</summary>
-    [Trait("Category", "Bench")]
-    [GgmlTheory(BackendType.GgmlCpu)]
-    [InlineData("g5n/decode", 2, 1)]
-    [InlineData("g5n/sparse", 2, 1)]
-    [InlineData("g5n/spec-rollback", 2, 1)]
-    [InlineData("g5n-f32/sparse", 2, 1)]
-    public void LegacyPlacementSpreadOnGgmlCpuLoopback(string caseName, int tp, int stages)
-    {
-        if (Environment.GetEnvironmentVariable("TS_GLM_TP_OVERSUBSCRIBE") != "1")
-        {
-            output.WriteLine($"{caseName}: not run (the legacy runs ggml_cpu loopback ranks only with TS_GLM_TP_OVERSUBSCRIBE=1 in the process environment)");
-            return;
-        }
-        LegacyPlacementSpread(BackendType.GgmlCpu, caseName, tp, stages);
-    }
-
-    private void LegacyPlacementSpread(BackendType backend, string caseName, int tp, int stages)
-    {
-        Glm5NextGoldens.CaseSpec spec = Spec(caseName);
-        Glm5NextGoldens.Result Legacy(int t, int s)
-        {
-            string path = Glm5NextGoldens.WriteFixture(spec.Fixture, _dir);
-            using ModelBase model = GlmDsaArchitecture.CreateLegacyModel(path, backend, tpDegree: t, layerSplitDegree: s);
-            Assert.IsType<GlmDsaModel>(model);
-            return spec.Script(model);
-        }
-        Glm5NextGoldens.Result one = Legacy(1, 1), placed = Legacy(tp, stages);
-        int count = Math.Min(one.Outputs.Count, placed.Outputs.Count);
-        var d = Enumerable.Range(0, count).Select(i => MuseGlimmerGoldens.Distance(one.Outputs[i], placed.Outputs[i])).ToArray();
-        int bitEqual = Enumerable.Range(0, count).Count(i => MuseGlimmerGoldens.Sha(one.Outputs[i]) == MuseGlimmerGoldens.Sha(placed.Outputs[i]));
-        double[] sorted = d.Select(x => x.RelL2).OrderBy(x => x).ToArray();
-        output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"legacy {caseName} tp {tp} x {stages} stages vs one device ({backend}): {count} outputs ({one.Outputs.Count} / {placed.Outputs.Count}), " +
-            $"{bitEqual} bit-equal, median relL2 {sorted[sorted.Length / 2]:E2}, worst {sorted[^1]:E2}, largest difference {d.Max(x => x.RelMax):E2}; " +
-            $"tokens {(one.Tokens == null ? "-" : one.Tokens.SequenceEqual(placed.Tokens) ? "equal" : "differ")} " +
-            $"[{string.Join(" ", d.Select(x => x.RelL2.ToString("E1", CultureInfo.InvariantCulture)))}]"));
-    }
 
     /// <summary>The weights each rank holds: its heads' rows of every per-head KDA weight and constant and of the MLA query and
     /// absorbed weights, its input columns of both output projections; the indexer, the hyper-connection mixes, the low-rank

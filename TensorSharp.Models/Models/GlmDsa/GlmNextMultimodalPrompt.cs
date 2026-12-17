@@ -13,24 +13,13 @@ using TensorSharp.Runtime;
 namespace TensorSharp.Models
 {
     /// <summary>GLM-5.3-Flash's prompt expansion over the injector's shared machinery
-    /// (<see cref="IMultimodalPromptContext"/>): <c>&lt;|image|&gt;</c> runs over the GLM-Next tower (the legacy
-    /// <see cref="GlmNextVisionEncoder"/> or the graph tower, <see cref="QwenVLVisionTower.FromGlmOcr(string, IAllocator, BackendType)"/>).</summary>
+    /// (<see cref="IMultimodalPromptContext"/>): <c>&lt;|image|&gt;</c> runs over the GLM-Next graph tower
+    /// (<see cref="QwenVLVisionTower.FromGlmOcr(string, IAllocator, BackendType)"/>).</summary>
     internal static class GlmNextMultimodalPrompt
     {
         /// <summary>The image placeholder GLM-5.3 Flash's template renders (inside <c>&lt;|begin_of_image|&gt;</c> /
         /// <c>&lt;|end_of_image|&gt;</c>), expanded to the image's merged-patch rows.</summary>
         internal const string ImageToken = "<|image|>";
-
-        /// <summary>The legacy model's expansion (<see cref="GlmDsaModel"/> and its managed encoder).</summary>
-        internal static List<int> ProcessGlmNextHistory(IMultimodalPromptContext context, GlmDsaModel model,
-            List<ChatMessage> history, List<int> inputTokens)
-        {
-            var encoder = model.VisionEncoder;
-            if (encoder == null)
-                return inputTokens;
-            return Expand(context, model.Tokenizer, new GlmNextImageProcessor(encoder.PatchSize, encoder.SpatialMergeSize),
-                encoder.Encode, history, inputTokens);
-        }
 
         /// <summary>
         /// The runtime family's expansion over the graph tower: the tower's media preparation brackets the encodes (it yields its

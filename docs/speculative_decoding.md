@@ -928,17 +928,17 @@ runs measured n-gram at 78.1 tok/s against the previous engine's 42.0 on prompts
 that quote their input, and the NextN head at 52.5 tok/s on free text. The trunk
 prefers a window of 3 for the same reason Qwen 3.8 does.
 
-On `ggml_vulkan`, until the lane moved to the shared runtime on 2026-12-16, the
-native glm-dsa executor drafted with n-gram only, ran the whole model as one graph
-per pass and kept one device-resident arena per model: it copied every
-layer's conv tail and delta-net state into it before a verify
-(`TSGgml_GlmKdaStateCapture`, ~150 MB device-to-device) and back on a partial
-rejection (`TSGgml_GlmKdaStateRestore`), after which the runtime re-forwarded the
-accepted prefix. Its synthetic-fixture proofs are in
-`Glm5NextSpeculativeRollbackTests`. `--backend cuda` left the previous engine in
-stage S6c and drafts with n-gram and the NextN head like the other switched lanes;
-so do `ggml_vulkan` and multi-node runs since 2026-12-16 (across nodes the driver,
-which runs the last stage, drafts).
+Until 2026-12-16 on `ggml_vulkan` (and 2026-12-17 across nodes), GLM-5.3-Flash
+ran on its previous engine, the Flash code of the native glm-dsa executor. It
+drafted with n-gram only, ran the whole model as one graph per pass and kept one
+device-resident arena per model: it copied every layer's conv tail and delta-net
+state into it before a verify (~150 MB device-to-device) and back on a partial
+rejection, after which the runtime re-forwarded the accepted prefix. Stage S11
+(2026-12-17) deleted that engine, its snapshot exports
+(`TSGgml_GlmKdaStateCapture` / `TSGgml_GlmKdaStateRestore`) included;
+`Glm5NextSpeculativeRollbackTests` now checks the runtime's verify protocol.
+Every lane drafts with n-gram and the NextN head on the shared runtime (across
+nodes the driver, which runs the last stage, drafts).
 
 ## Sliding-window caches and rollback
 
@@ -1209,7 +1209,7 @@ stream, is measured in [What greedy parity delivers](#what-greedy-parity-deliver
 
 A holder can only be speculated on by a trunk that forwards on the BOUND cache
 (`ISpeculativeTarget.SpecTrunkFollowsBoundCache`; Gemma 4, the Qwen 3.5 family,
-Qwen 3.8 Flash Next and GLM 5.x on its native executor declare it, the default is
+Qwen 3.8 Flash Next and GLM-5.2 / GLM-5.3 (`glm-dsa`) on the native executor declare it, the default is
 false and the executor warns once for a model that does not). Qwen 3.5 used to
 lose the request at position 0 when tried: not because its state went to the
 wrong cache - every field the speculative trunk

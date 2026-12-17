@@ -106,16 +106,11 @@ public sealed class KvStateFingerprintNonEmptyTests
         Assert.Contains("dtype=f32", dsa);
         Assert.Equal(dsa, GlmFingerprint("glm-dsa", trunkLayers: 4, native: false));
         Assert.NotEqual(dsa, GlmFingerprint("glm-dsa", trunkLayers: 6, native: false));
-        Assert.NotEqual(dsa, GlmFingerprint("glm5next", trunkLayers: 4, native: false));
 
         string nativeDsa = GlmFingerprint("glm-dsa", trunkLayers: 4, native: true);
         Assert.Contains("dtype=f16", nativeDsa);
+        Assert.Contains("exec=native", nativeDsa);
         Assert.NotEqual(dsa, nativeDsa);
-
-        // The direct-CUDA engine holds F16 rows too, but its own layout: the executor is named.
-        string cudaNext = GlmFingerprint("glm5next", trunkLayers: 4, native: true, executorKind: "cuda");
-        Assert.Contains("exec=cuda", cudaNext);
-        Assert.NotEqual(GlmFingerprint("glm5next", trunkLayers: 4, native: true), cudaNext);
     }
 
     [GgmlFact(BackendType.GgmlCpu)]
@@ -205,7 +200,7 @@ public sealed class KvStateFingerprintNonEmptyTests
         return model.KVStateFingerprint;
     }
 
-    private static string GlmFingerprint(string arch, int trunkLayers, bool native, string executorKind = "native")
+    private static string GlmFingerprint(string arch, int trunkLayers, bool native)
     {
         var model = (GlmDsaModel)RuntimeHelpers.GetUninitializedObject(typeof(GlmDsaModel));
         SetField(typeof(ModelBase), model, "<Config>k__BackingField", new ModelConfig
@@ -218,7 +213,7 @@ public sealed class KvStateFingerprintNonEmptyTests
         SetField(typeof(GlmDsaModel), model, "_numNextnLayers", 1);
         SetField(typeof(GlmDsaModel), model, "_mtpLayer", -1);
         // Only the fingerprint reads the executor (its kind), and the instance is never disposed.
-        SetField(typeof(GlmDsaModel), model, "_exec", native ? new KindOnlyExecutor(executorKind) : null);
+        SetField(typeof(GlmDsaModel), model, "_exec", native ? new KindOnlyExecutor("native") : null);
         try
         {
             return model.KVStateFingerprint;
@@ -247,13 +242,9 @@ public sealed class KvStateFingerprintNonEmptyTests
         public bool SetReclaimableSlots(int[] slots) => throw new NotSupportedException();
         public int TakeReclaimedSlots(int[] buffer) => throw new NotSupportedException();
         public bool ForwardBatchedDecode(int[] slots, int[] tokens, int[] positions, float[] logits) => throw new NotSupportedException();
-        public bool QueueVisionRows(float[] rows, int nRows, int index) => throw new NotSupportedException();
-        public void ClearVisionRows() => throw new NotSupportedException();
         public bool SpecForward(int[] tokens, float[] hOut, float[] logitsOut, bool allLogitsRows) => throw new NotSupportedException();
         public bool DraftStep(int token, float[] hPrev, int pos, float[] logitsOut, float[] hOut) => throw new NotSupportedException();
         public bool DraftCatchUp(int[] tokens, float[] hRows, int startPos) => throw new NotSupportedException();
-        public bool KdaStateCapture() => throw new NotSupportedException();
-        public int KdaStateRestore() => throw new NotSupportedException();
         public void Dispose() { }
     }
 

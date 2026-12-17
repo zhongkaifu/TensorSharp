@@ -28,9 +28,11 @@ namespace InferenceWeb.Tests;
 /// speculative case chose. The fixtures are written in process (<see cref="GlmDsaSyntheticModelBuilder.WriteGlm5NextCudaFixture"/>)
 /// and held to the SHA-256 the outputs were frozen from, so a missing or changed fixture fails instead of skipping.
 ///
-/// <para>The legacy is <see cref="GlmDsaModel"/>: the managed per-op path on <c>--backend cpu</c> and the native whole-model
-/// executor (<c>ggml_ops_glm_dsa.cpp</c>) on the GGML backends. Lanes are never held to each other: each backend rounds its own
-/// way, and the legacy's managed path is a different algorithm past the sparse budget (section 5.1 of the design).</para>
+/// <para>The legacy was the GlmDsaModel class: the managed per-op path on <c>--backend cpu</c>, the native whole-model executor
+/// (<c>ggml_ops_glm_dsa.cpp</c>'s GLM-5.3 Flash graph) on the GGML backends and the direct-CUDA engine on <c>--backend cuda</c>; its
+/// GLM-5.3 Flash code was deleted at stage S11, so the files are the record. Lanes are never held to each other: each backend
+/// rounds its own way, and the legacy's managed path was a different algorithm past the sparse budget (section 5.1 of the
+/// design).</para>
 /// </summary>
 internal static class Glm5NextGoldens
 {
@@ -271,7 +273,7 @@ internal static class Glm5NextGoldens
     // ---------------------------------------------------------------- the store
 
     /// <summary>The cache rows the legacy keeps on <paramref name="backend"/>: F16 in the native executor, F32 on the managed
-    /// path (<c>GlmDsaModel.CacheRowDtype</c>; neither reads KV_CACHE_DTYPE).</summary>
+    /// path (neither read KV_CACHE_DTYPE).</summary>
     internal static string CacheRows(BackendType backend) => backend == BackendType.Cpu ? "F32" : "F16";
 
     /// <summary>A frozen case on one lane: the fixture it ran on, the legacy's cache rows, its outputs and tokens.</summary>
