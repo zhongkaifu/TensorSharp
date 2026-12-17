@@ -4138,7 +4138,7 @@ TSG_EXPORT void TSGgml_InvalidateHostBuffer(void* ptr)
     }
 
     tsg::moe_hot_tier_on_drop(ptr);
-    tsg::host_expert_io_on_drop(ptr);
+    tsg::host_expert_io_on_release(reinterpret_cast<std::uintptr_t>(ptr), reinterpret_cast<std::uintptr_t>(ptr));
 }
 
 
@@ -4203,7 +4203,7 @@ TSG_EXPORT int TSGgml_ReleaseHostRanges(const void* const* bases, const std::uin
 
         tsg::cpu_repack_forget_ranges(ranges.spans);
         tsg::moe_hot_tier_drop_ranges(ranges);
-        for (const auto& span : ranges.spans) tsg::host_expert_io_on_drop(reinterpret_cast<const void*>(span.first));
+        for (const auto& span : ranges.spans) tsg::host_expert_io_on_release(span.first, span.second);
         tsg::host_pin_release_ranges(ranges.spans);
         tsg::moe_mapped_sources_forget(ranges.spans);
         tsg::moe_whole_layer_stacks_forget(ranges.spans);
