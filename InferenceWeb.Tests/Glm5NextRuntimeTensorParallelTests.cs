@@ -381,6 +381,48 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// A prompt step over two nodes of one stage each (the managed backend): the node that receives the hyper-connection streams
+    /// traces and builds its first stage's graph before the hand-off arrives and receives it just before the run (S10c, D96;
+    /// before, it traced and built after the hand-off arrived, on the step's critical path), and the outputs are bit for bit
+    /// those of receiving first (the order before) and of one process.
+    /// </summary>
+    [Theory]
+    [InlineData("g5n-f32/decode")]
+    [InlineData("g5n/sparse")]
+    public void AReceivingNodeBuildsItsFirstStageBeforeItsHandOffArrives(string caseName)
+    {
+        Glm5NextGoldens.CaseSpec spec = Spec(caseName);
+        string path = Glm5NextGoldens.WriteFixture(spec.Fixture, _dir);
+        IDisposable Settings() => KvCacheDtypeConfig.ForCurrentFlowInTests(Glm5NextRuntimeGoldensTests.CacheDtype(BackendType.Cpu));
+        Glm5NextGoldens.Result local;
+        using (Settings())
+        using (ModelBase model = GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.Cpu))
+            local = spec.Script(model);
+        foreach (bool receiveFirst in new[] { false, true })
+        {
+            int built = -1;
+            using var harness = new MultiNodeGraphPipelineTests(output);
+            Glm5NextGoldens.Result nodes = harness.RunNodes(path, 2,
+                (node, endpoints) => new DistributedLayerSplitGroup(new SimulatedDeviceGroup(1), node, endpoints, 1, 0),
+                (p, group) =>
+                {
+                    ModelBase m = GlmDsaArchitecture.CreateRuntimeModel(p, BackendType.Cpu, 1, group);
+                    ((StandardDecoderModel)m).ReceiveNodeStageFirstForTests = receiveFirst;
+                    return m;
+                },
+                Settings, driver => spec.Script(driver), models => built = models.Sum(m => m.NodeStagesBuiltBeforeHandOffForTests));
+            string label = $"{caseName} two nodes, {(receiveFirst ? "received first" : "built first")}";
+            if (receiveFirst) Assert.Equal(0, built);
+            else Assert.True(built > 0, $"{label}: no prompt step's first stage on the receiving node was built before its hand-off");
+            Assert.Equal(local.Outputs.Count, nodes.Outputs.Count);
+            for (int i = 0; i < local.Outputs.Count; i++)
+                Assert.True(MuseGlimmerGoldens.Sha(local.Outputs[i]) == MuseGlimmerGoldens.Sha(nodes.Outputs[i]),
+                    $"{label} output {i}: relL2 {MuseGlimmerGoldens.Distance(local.Outputs[i], nodes.Outputs[i]).RelL2:E3} from one process");
+            output.WriteLine($"{label}: {built} first stage(s) built before the hand-off; {local.Outputs.Count} outputs bit-equal to one process");
+        }
+    }
+
+    /// <summary>
     /// A long prompt over the nodes of a multi-node layer split pipelines over every node's stages (S10b, D90: each node's own
     /// wavefronts, a chunk crossing to the next node as it leaves the node's last stage; before, the prompt ran through the nodes
     /// one after another, the other nodes idle) and answers as one device taking the same chunks one after another, bit for bit:
