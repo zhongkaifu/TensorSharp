@@ -431,9 +431,7 @@ MiniMax-M3.1-Flash（`minimax-m3`）只在其原生整模型执行器上运行�
 | 变量 | 适用范围 | 作用 | 基线 | 是否在矩阵中 |
 |---|---|---|---|---|
 | `TS_DSV41_YOCO_KEEP` | V4.1 的提示调用，每个后端 | YOCO 有界回放，参照 DeepInfer 的 YOCO prefill 截断。从第一个 ratio-1 层（40 层中的第 20 层）起，提示调用只计算最后 N 个位置，因此预填充是**近似**的；`0` 让每层计算所有位置。带图像的调用、验证窗口与单行步骤始终计算所有行；目标层在回放层或之前的 DSpark 草稿器会关闭它；回退到调用跳过的位置会重新预填充。四张 A40 上的 1017 UD-IQ2_XXS，成对 wikitext-2 NLL：相对精确预填充困惑度 +0.60% | `140`（开启） | 否 |
-| `TS_LOAD_THREADS` | 直连 CUDA 权重上传器 `CudaWeightArena`。S11 阶段删除了它最后的使用者 GLM-5.3-Flash 直连 CUDA 引擎，此后没有代码构造它，因此这三个变量目前不起作用（CUDA 图执行器通过共享加载器上传） | 填充 arena 的并行文件读取线程数。网络文件系统在几十个读取者以上会急剧变慢（MooseFS/FUSE：16 线程 2.4 GB/s，96 线程 1.0 GB/s），因此设了上限。取代 `TS_DSV4_LOAD_THREADS` | `16` | 否 |
-| `TS_LOAD_CHUNK_MB` | 同上 | 每个读取任务读取的字节数，单位 MiB（至少 1）。取代 `TS_DSV4_LOAD_CHUNK_MB` | `16` | 否 |
-| `TS_LOAD_STATS` | 同上 | `1` 打印上传器的读取与复制时间。取代 `TS_DSV4_LOAD_STATS` | 关闭 | 否 |
+| `TS_LOAD_THREADS`、`TS_LOAD_CHUNK_MB`、`TS_LOAD_STATS` | 已移除（GLM-5.3-Flash S11 阶段） | 原为 Direct CUDA 引擎权重上传器 `CudaWeightArena` 的读取线程数、读取大小与计时输出（曾取代 `TS_DSV4_LOAD_*`），S11 阶段随其最后的使用者（GLM-5.3-Flash 直连 CUDA 引擎）删除。现在设置它们会使主机带着建议停止：每个模型族都由共享解码运行时的加载器自行决定读取方式 | - | 否 |
 
 ## 矩阵外的 GLM 5.x（`glm-dsa`）开关
 

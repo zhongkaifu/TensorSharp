@@ -488,9 +488,7 @@ with "renamed to" and the name below. None are registered in `EnvVarMatrix.All`.
 | Variable | Applies to | Effect | Baseline | In matrix |
 |---|---|---|---|---|
 | `TS_DSV41_YOCO_KEEP` | V4.1 prompt calls, every backend | YOCO bounded replay, after DeepInfer's YOCO prefill truncation. From the first ratio-1 layer on (layer 20 of 40) a prompt call computes only its last N positions, so prefill is **approximate**; `0` runs every layer over every position. Calls that carry an image, verify windows and one-row steps always run every row; a DSpark drafter whose target layers come at or before the replay layer turns it off; a rewind into a call's skipped positions re-prefills. The 1017 UD-IQ2_XXS on four A40s, paired wikitext-2 NLL: +0.60% perplexity against exact prefill | `140` (on) | no |
-| `TS_LOAD_THREADS` | `CudaWeightArena`, the direct-CUDA weight uploader. Nothing constructs it since stage S11 deleted its last user, the GLM-5.3-Flash direct-CUDA engine, so these three currently have no effect (the CUDA graph executor uploads through the shared loader) | Parallel file readers filling the arena. Bounded because network filesystems fall off past a few dozen readers (MooseFS/FUSE: 2.4 GB/s at 16 threads, 1.0 GB/s at 96). Replaces `TS_DSV4_LOAD_THREADS` | `16` | no |
-| `TS_LOAD_CHUNK_MB` | as above | Bytes a reader job reads, in MiB (at least 1). Replaces `TS_DSV4_LOAD_CHUNK_MB` | `16` | no |
-| `TS_LOAD_STATS` | as above | `1` prints the uploader's read and copy times. Replaces `TS_DSV4_LOAD_STATS` | off | no |
+| `TS_LOAD_THREADS`, `TS_LOAD_CHUNK_MB`, `TS_LOAD_STATS` | removed (GLM-5.3-Flash stage S11) | Were the reader threads, read size and timing printout of `CudaWeightArena`, the direct-CUDA engines' weight uploader, deleted in S11 with its last user (the GLM-5.3-Flash direct-CUDA engine); they had replaced `TS_DSV4_LOAD_*`. Setting one now stops the host with advice: every family loads on the shared decoder runtime, whose loader sizes its own reads | - | no |
 
 ## Out-of-Matrix GLM 5.x (`glm-dsa`) Knobs
 

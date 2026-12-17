@@ -405,7 +405,6 @@ def main():
                                                "TENSORSHARP_TP_OPERATION_TIMEOUT_SECONDS", "TENSORSHARP_TP_SOCKET_BUFFER_BYTES",
                                                "TS_PREFILL_WARMUP",
                                                "TS_GLM_NATIVE", "TS_GLM_TP_SHARD",
-                                               "TS_LOAD_THREADS", "TS_LOAD_CHUNK_MB",
                                                "TS_SCHED_MAX_BATCHED_TOKENS", "TS_SCHED_SOLO_PREFILL_CHUNK", "TS_SCHED_PREFIX_CACHE",
                                                "TS_CPU_MOE_THREADS", "TS_HOST_MOE_PIN", "TS_N_CPU_MOE", "TS_CPU_MOE",
                                                "TS_SPEC", "TS_SPEC_TYPE", "TS_SPEC_DRAFT", "TS_SPEC_PMIN", "TS_SPEC_DRAFT_MODEL",

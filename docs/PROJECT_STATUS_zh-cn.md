@@ -304,7 +304,7 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
   （`ggml_ops_deepseek4.cpp` 与 `TSGgml_Dsv4*` 导出）、Direct CUDA 引擎与纯 C# 执行器。它们的变量现在会让服务端或 CLI
   在启动时带着建议停止（`TS_DSV4_UBATCH`、`TS_DSV4_THREADS`、`TS_DSV41_ENGRAM_*`、`TS_DSV41_SPARSE_FA`、
   `TS_DSV41_HOST_LANE` 以及 [V4.1 卡片](models/deepseek41_zh-cn.md#环境变量)列出的其他变量）；`TS_DSV4_LOAD_THREADS`、
-  `TS_DSV4_LOAD_CHUNK_MB` 与 `TS_DSV4_LOAD_STATS` 已改名为 `TS_LOAD_THREADS`、`TS_LOAD_CHUNK_MB` 与 `TS_LOAD_STATS`。
+  `TS_DSV4_LOAD_CHUNK_MB` 与 `TS_DSV4_LOAD_STATS` 已改名为 `TS_LOAD_THREADS`、`TS_LOAD_CHUNK_MB` 与 `TS_LOAD_STATS`（后者也已在 GLM-5.3-Flash 的 S11 阶段随 Direct CUDA 权重上传器移除）。
   `TS_DSV41_YOCO_KEEP` 保留。多节点的 `--backend cuda --layer-split N` 路径随 Direct CUDA 引擎移除；多节点 V4.1 运行在
   `ggml_cuda` 上。eng 工具的 `--runtime`、`--deepseek-runtime` 与 `--family` 选项会以退出码 2 拒绝。
 - **DeepSeek V4.1：Engram 改为从 GGUF 读取。** 按分词器生成的 `deepseek41.engram.bin` 旁挂文件，以及生成它的

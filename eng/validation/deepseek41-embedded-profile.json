@@ -18,9 +18,7 @@
     "TS_SCHED_MAX_BATCHED_TOKENS": "4096",
     "TS_SCHED_PREFILL_CHUNK": "512",
     "TS_SCHED_SOLO_PREFILL_CHUNK": "8192",
-    "KV_CACHE_DTYPE": "f16",
-    "TS_LOAD_THREADS": "3",
-    "TS_LOAD_CHUNK_MB": "1"
+    "KV_CACHE_DTYPE": "f16"
   },
   "suites": [
     [

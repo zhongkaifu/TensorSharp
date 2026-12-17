@@ -403,7 +403,8 @@ The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse
   `TS_DSV4_THREADS`, `TS_DSV41_ENGRAM_*`, `TS_DSV41_SPARSE_FA`, `TS_DSV41_HOST_LANE`
   and the others the [V4.1 card](models/deepseek41.md#environment-variables) lists);
   `TS_DSV4_LOAD_THREADS`, `TS_DSV4_LOAD_CHUNK_MB` and `TS_DSV4_LOAD_STATS` were renamed
-  `TS_LOAD_THREADS`, `TS_LOAD_CHUNK_MB` and `TS_LOAD_STATS`. `TS_DSV41_YOCO_KEEP`
+  `TS_LOAD_THREADS`, `TS_LOAD_CHUNK_MB` and `TS_LOAD_STATS` (removed too in GLM-5.3-Flash's stage S11 with the
+  direct-CUDA weight uploader). `TS_DSV41_YOCO_KEEP`
   stays. The multi-node `--backend cuda --layer-split N` path went with the
   direct-CUDA engine; multi-node V4.1 runs on `ggml_cuda`. The eng tools' `--runtime`,
   `--deepseek-runtime` and `--family` options are refused with exit 2.

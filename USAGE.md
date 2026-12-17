@@ -2355,7 +2355,7 @@ V4.1 runs on the shared decoder runtime; the full picture is in the
 | Host experts | none | `TS_N_CPU_MOE`, `TS_CPU_MOE`, `TS_CPU_MOE_THREADS` | `--n-cpu-moe N`, `--cpu-moe`, `--cpu-moe-threads N` (not on `ggml_metal` / `ggml_vulkan`) |
 | Speculation | OFF | `TS_SPEC`, `TS_SPEC_TYPE` | `--draft-model` (a `deepseek41-dspark` file or the 1017 `dflash` export, every backend); `--spec --spec-type ngram` without a drafter |
 | Vision | OFF without a companion | — | `--mmproj` (a prepared `deepseek41_vision` companion or llama.cpp's `mmproj`), every backend |
-| Removed variables | — | `TS_DSV4_*` and `TS_DSV41_*` other than `TS_DSV41_YOCO_KEEP` stop the host at startup (the card lists them); `TS_DSV4_LOAD_THREADS` / `_CHUNK_MB` / `_STATS` were renamed `TS_LOAD_THREADS` / `TS_LOAD_CHUNK_MB` / `TS_LOAD_STATS` | — |
+| Removed variables | — | `TS_DSV4_*` and `TS_DSV41_*` other than `TS_DSV41_YOCO_KEEP` stop the host at startup (the card lists them); `TS_DSV4_LOAD_THREADS` / `_CHUNK_MB` / `_STATS` and their later names `TS_LOAD_THREADS` / `TS_LOAD_CHUNK_MB` / `TS_LOAD_STATS` were removed with the direct-CUDA weight uploader (GLM-5.3-Flash stage S11) | — |
 | Multi-turn KV prefix reuse and per-sequence slots on `--backend cpu` | neither: every diverging turn re-prefills and concurrent requests serialize | — | — |
 
 #### MiniMax-M3.1-Flash (`minimax-m3`)

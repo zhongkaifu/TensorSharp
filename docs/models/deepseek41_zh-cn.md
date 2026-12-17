@@ -507,15 +507,10 @@ V4.1 读取的变量与其他运行时家族相同。下面是与它相关的几
 
 `TS_BATCHED_FUSED_DECODE` 已不适用于 V4.1：运行时的统一步总是对其 slot 做批处理。
 
-**已改名。** 旧名称会在启动时以 “renamed to ...” 停止主机。新名称由 Direct CUDA 权重上传器
-`CudaWeightArena` 读取。GLM-5.3-Flash 迁移的 S11 阶段删除了它最后的使用者——GLM 直连 CUDA 引擎——此后没有代码再构造它
-（CUDA 图执行器通过共享加载器上传），因此这三个名称目前不起作用。
-
-| 已移除的名称 | 新名称 |
-|---|---|
-| `TS_DSV4_LOAD_THREADS` | `TS_LOAD_THREADS` |
-| `TS_DSV4_LOAD_CHUNK_MB` | `TS_LOAD_CHUNK_MB` |
-| `TS_DSV4_LOAD_STATS` | `TS_LOAD_STATS` |
+**随 Direct CUDA 上传器一并移除。** `TS_DSV4_LOAD_THREADS`、`TS_DSV4_LOAD_CHUNK_MB` 与 `TS_DSV4_LOAD_STATS` 曾改名为
+`TS_LOAD_THREADS`、`TS_LOAD_CHUNK_MB` 与 `TS_LOAD_STATS`，即 Direct CUDA 引擎权重上传器（`CudaWeightArena`）的设置。
+GLM-5.3-Flash 迁移的 S11 阶段删除了该上传器及其最后的使用者 GLM 直连 CUDA 引擎，因此这六个名称现在都会在启动时停止主机：
+共享解码运行时的加载器自行决定读取方式。
 
 **已移除。** 这些变量随已移除的引擎一起删除。设置其中任何一个都会让服务端或 CLI 在启动时以
 `<NAME> was removed: <advice> Unset it.` 停止（`TensorSharp.Runtime/RemovedCliFlags.cs` 中的

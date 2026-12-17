@@ -2048,7 +2048,7 @@ V4.1 运行于共享解码运行时；完整情况见
 | 主机专家 | 无 | `TS_N_CPU_MOE`、`TS_CPU_MOE`、`TS_CPU_MOE_THREADS` | `--n-cpu-moe N`、`--cpu-moe`、`--cpu-moe-threads N`（`ggml_metal` / `ggml_vulkan` 上不可用） |
 | 投机解码 | 关闭 | `TS_SPEC`、`TS_SPEC_TYPE` | `--draft-model`（`deepseek41-dspark` 文件或 1017 的 `dflash` 导出，每个后端）；不加载草稿器时 `--spec --spec-type ngram` |
 | 视觉 | 没有伴随文件时关闭 | — | `--mmproj`（准备好的 `deepseek41_vision` 伴随文件或 llama.cpp 的 `mmproj`），每个后端 |
-| 已移除的变量 | — | 除 `TS_DSV41_YOCO_KEEP` 外的 `TS_DSV4_*` 与 `TS_DSV41_*` 会在启动时停止主机（卡片中有完整列表）；`TS_DSV4_LOAD_THREADS` / `_CHUNK_MB` / `_STATS` 已改名为 `TS_LOAD_THREADS` / `TS_LOAD_CHUNK_MB` / `TS_LOAD_STATS` | — |
+| 已移除的变量 | — | 除 `TS_DSV41_YOCO_KEEP` 外的 `TS_DSV4_*` 与 `TS_DSV41_*` 会在启动时停止主机（卡片中有完整列表）；`TS_DSV4_LOAD_THREADS` / `_CHUNK_MB` / `_STATS` 及其后来的名称 `TS_LOAD_THREADS` / `TS_LOAD_CHUNK_MB` / `TS_LOAD_STATS` 已随 Direct CUDA 权重上传器移除（GLM-5.3-Flash S11 阶段） | — |
 
 #### MiniMax-M3.1-Flash（`minimax-m3`）
 
