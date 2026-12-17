@@ -172,7 +172,14 @@ public sealed class EndStreamAheadTests : IDisposable
             };
             using var engine = new InferenceEngine(model, cfg, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
             engine.SubmissionPublishedForTests = h => published[h.RequestId] = h;
+            // Both requests are admitted at one step, so they end at one step and request 0's rows run beside request 1's failed
+            // ending forward (the step is deferred, not failed). Submitted one after another, request 0 could take a step alone
+            // first, finish a step ahead, and leave request 1's ending forward alone in a step of every running request, which fails.
+            var gate = new ComputeGate();
+            gate.Close();
+            engine.ComputeGate = gate;
             var handles = seqs.Select(s => engine.SubmitRequest(s)).ToList();
+            gate.Open();
             int[][] streams = await Task.WhenAll(handles.Select(async h =>
             {
                 var tokens = new List<int>();
