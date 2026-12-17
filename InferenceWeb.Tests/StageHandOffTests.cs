@@ -151,6 +151,76 @@ public sealed class StageHandOffTests : IDisposable
         Compare(family, 2, pipelined, BackendType.Cuda, staged: true);
     }
 
+    public static TheoryData<string, int> FreeCases => new() { { "mistral3", 3 }, { "qwen35", 2 }, { "gemma4", 2 } };
+
+    /// <summary>A staged prompt step frees its one-shot stage graphs once its last stage ran, not each right after its own run
+    /// (on ggml_cuda a graph's free waits for the device, so the host waited for each stage's device work before it traced the
+    /// next stage; D95): none freed before the last stage where the old order freed every earlier stage's, and the prompt's and
+    /// the decode steps' logits the same bit for bit.</summary>
+    [Theory]
+    [MemberData(nameof(FreeCases))]
+    public void AStagedPromptStepFreesItsStageGraphsAfterItsLastStageBitForBit(string family, int stages)
+        => CompareFrees(family, stages, BackendType.Cpu);
+
+    /// <summary>The same on two ggml_cuda GPUs, where a stage that keeps its rows on its device returns with its work queued.</summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
+    [MemberData(nameof(FreeCases))]
+    public void AStagedPromptStepFreesItsStageGraphsAfterItsLastStageOnTwoGgmlCudaGpusBitForBit(string family, int stages)
+        => CompareFrees(family, Math.Min(stages, 2), BackendType.GgmlCuda);
+
+    /// <summary>The same over three ggml_cuda stages.</summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 3)]
+    [MemberData(nameof(FreeCases))]
+    public void AStagedPromptStepFreesItsStageGraphsAfterItsLastStageOnThreeGgmlCudaGpusBitForBit(string family, int stages)
+    {
+        _ = stages;
+        CompareFrees(family, 3, BackendType.GgmlCuda);
+    }
+
+    private void CompareFrees(string family, int stages, BackendType backend)
+    {
+        string path = Fixture(family);
+        var rng = new Random(37);
+        int[] prompt = Enumerable.Range(0, 40).Select(_ => rng.Next(10, 250)).ToArray();
+        (List<float[]> atOnce, int freedAtOnce) = RunWholePrompt(family, path, stages, prompt, backend, freeAtOnce: true);
+        (List<float[]> atEnd, int freedAtEnd) = RunWholePrompt(family, path, stages, prompt, backend, freeAtOnce: false);
+        Assert.Equal(stages - 1, freedAtOnce);
+        Assert.Equal(0, freedAtEnd);
+        Assert.Equal(atOnce.Count, atEnd.Count);
+        for (int i = 0; i < atOnce.Count; i++)
+            Assert.True(atOnce[i].AsSpan().SequenceEqual(atEnd[i]), $"{family} over {stages} stages on {backend}: logits {i} differ (max |d| " +
+                $"{atOnce[i].Zip(atEnd[i], (a, b) => Math.Abs(a - b)).Max():E2})");
+        _output.WriteLine($"{family} over {stages} stages on {backend}: {atOnce.Count} logit rows bit for bit; stage graphs freed before the " +
+            $"last stage: {freedAtOnce} (at once) -> {freedAtEnd}");
+    }
+
+    /// <summary>A request's 40-token prompt as one staged step (no pipelining), then four greedy decode steps: their logits, and
+    /// how many one-shot stage graphs the prompt step freed before its last stage ran.</summary>
+    private static (List<float[]> Logits, int FreedEarly) RunWholePrompt(string family, string path, int stages, int[] prompt,
+        BackendType backend, bool freeAtOnce)
+    {
+        using ModelBase model = Open(family, path, backend, stages);
+        var sdm = Assert.IsAssignableFrom<StandardDecoderModel>(model);
+        Assert.Equal(stages, sdm.Mesh.Stages);
+        sdm.FreeStageGraphsAtOnceForTests = freeAtOnce;
+        sdm.PromptChunkTokensForTests = 64;
+        sdm.PipelinedPromptDisabledForTests = true;
+        string[] ids = { "r" };
+        sdm.EnsureSequenceSlot("r", 128);
+        var logits = new float[1][];
+        Assert.True(sdm.TryForwardUnified(ids, new[] { prompt }, new[] { 0 }, logits));
+        int freed = sdm.StageGraphsFreedBeforeLastStageForTests;
+        var rows = new List<float[]> { (float[])logits[0].Clone() };
+        for (int i = 0; i < 4; i++)
+        {
+            float[] row = rows[^1];
+            int next = Array.IndexOf(row, row.Max());
+            Assert.True(sdm.TryForwardUnified(ids, new[] { new[] { next } }, new[] { prompt.Length + i }, logits));
+            rows.Add((float[])logits[0].Clone());
+        }
+        return (rows, freed);
+    }
+
     private void Compare(string family, int stages, bool pipelined, BackendType backend, bool staged = false)
     {
         string path = Fixture(family);
