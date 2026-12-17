@@ -39,7 +39,7 @@ EmbeddingGemma 2 加载投影器后，两个嵌入端点也接受有序媒体 co
 
 **DeepSeek V4.1 Flash（`deepseek41`）在上表的每个后端上都运行于共享解码运行时**（`ggml_cuda`、`ggml_metal`、`ggml_vulkan`、`ggml_cpu`、`mlx`、`cuda` 与 `cpu`），支持视觉、DSpark 与 n-gram 投机解码、`--layer-split N`、`--tp N`、混合放置与主机专家。`ggml_cuda` 是它的服务路径，也是唯一用完整检查点测量过的后端；`ggml_cpu` 与 `cpu` 是正确性与可移植性路径。多节点放置只在 `ggml_cuda` 上运行。它以前运行的专属引擎（原生整模型 ggml 计算图、Direct CUDA 引擎与纯 C# 执行器）及其变量已在 S11 阶段（2026-12）移除。详见 [DeepSeek V4.1 卡片](docs/models/deepseek41_zh-cn.md#后端)。DeepSeek V4（`deepseek4`）支持已于 2026-12-04 移除，其 GGUF 在加载时会被拒绝。
 
-**GLM 5.x（`glm-dsa`）是另一个例外。** 它那套 744B-A40B 的 MLA + 稀疏注意力 MoE 在 `--backend ggml_cuda` / `ggml_vulkan` / `ggml_cpu` / `ggml_metal` 上走原生整模型 ggml 执行器，在 `--backend cpu`（100% 托管，无原生依赖）与 `--backend cuda` 上走托管逐算子路径；在 GGML 后端上设 `TS_GLM_NATIVE=0` 可切到托管路径做 A/B 对照。**GLM-5.3（非 Flash）与 GLM-5.2 是同一套 `glm-dsa` 块结构**——79 个 block（78 层主干 + 一个 NextN）、256 个路由专家 top-8 外加一个共享专家、带 lightning indexer 的 MLA、rope base 8e6——因此它就走 GLM-5.2 那条路径、同样这几个后端，不需要新代码也不需要新参数；它是**仅文本**，而且是两重意义上的仅文本：仓库在任何量化档都没有发布 mmproj，而在 `glm-dsa` 上给出 `--mmproj` 只会收到一条警告并被忽略，而不是让这次运行失败。分片 GGUF 由 `GgufFile` 自己处理——`--model` 指向该量化目录里 `-00001-of-` 那一片即可（GLM-5.2 是 6 分片，GLM-5.3 的 UD-Q2_K_XL 是 7 分片、236.4 GiB）。MLX 跑不了它。详见 [GLM 卡片](docs/models/glm_zh-cn.md)，两者的差别见其中的 [GLM-5.3 专节](docs/models/glm_zh-cn.md#glm-53glm-dsa)。GLM-5.3-Flash（`glm5next`）自 2026-12-15 起不再属于这个例外：它在每个后端（包括 `mlx`）上运行于共享解码运行时，只有 `ggml_vulkan` 与多节点 `ggml_cuda` 在剩余检查通过前仍使用其旧引擎（上述原生执行器）；见 [GLM-5.3-Flash](docs/models/glm_zh-cn.md#glm-53-flashglm5next)。
+**GLM 5.x（`glm-dsa`）是另一个例外。** 它那套 744B-A40B 的 MLA + 稀疏注意力 MoE 在 `--backend ggml_cuda` / `ggml_vulkan` / `ggml_cpu` / `ggml_metal` 上走原生整模型 ggml 执行器，在 `--backend cpu`（100% 托管，无原生依赖）与 `--backend cuda` 上走托管逐算子路径；在 GGML 后端上设 `TS_GLM_NATIVE=0` 可切到托管路径做 A/B 对照。**GLM-5.3（非 Flash）与 GLM-5.2 是同一套 `glm-dsa` 块结构**——79 个 block（78 层主干 + 一个 NextN）、256 个路由专家 top-8 外加一个共享专家、带 lightning indexer 的 MLA、rope base 8e6——因此它就走 GLM-5.2 那条路径、同样这几个后端，不需要新代码也不需要新参数；它是**仅文本**，而且是两重意义上的仅文本：仓库在任何量化档都没有发布 mmproj，而在 `glm-dsa` 上给出 `--mmproj` 会被忽略（它没有可加载的视觉塔），而不是让这次运行失败。分片 GGUF 由 `GgufFile` 自己处理——`--model` 指向该量化目录里 `-00001-of-` 那一片即可（GLM-5.2 是 6 分片，GLM-5.3 的 UD-Q2_K_XL 是 7 分片、236.4 GiB）。MLX 跑不了它。详见 [GLM 卡片](docs/models/glm_zh-cn.md)，两者的差别见其中的 [GLM-5.3 专节](docs/models/glm_zh-cn.md#glm-53glm-dsa)。GLM-5.3-Flash（`glm5next`）不属于这个例外：它只运行于共享解码运行时（`Glm5NextRuntimeModel`），覆盖每个后端（包括 `mlx`）与放置方式，包括多节点 `ggml_cuda`。其旧引擎（上述执行器中的 Flash 代码以及一个直连 CUDA 引擎）已在 S11 阶段（2026-12-17）删除；原生执行器与 `GlmDsaModel` 现在只服务 `glm-dsa`，并拒绝 `glm5next` GGUF。见 [GLM-5.3-Flash](docs/models/glm_zh-cn.md#glm-53-flashglm5next)。
 
 **Muse Spark（`muse-spark`）同样有自己的原生整模型执行器。** 这个 816B-A42B 的 Unsloth 发布在 `--backend ggml_cuda` / `ggml_vulkan` 上由 TensorSharp 自有的执行器运行：每个微批提交一张横跨全部 GPU 与 CPU 的 GGML 图，所用 ggml 为未修改的上游版本。`--layer-split N` 把 62 层分到 N 张本地 GPU（最多 16 张），并在两张及以上、专家全部在显存中的 CUDA GPU 上把每个 prompt 的微批在各 GPU 间流水化（`TS_MUSE_SPARK_PIPELINE`）。`ggml_cuda` 上的 `--tp N` 用同一个执行器，通过上游 ggml 的 meta 后端（即 llama.cpp `-sm tensor` 背后的机制）把每一层切分到前 N 张 CUDA GPU 上（用 `CUDA_VISIBLE_DEVICES` 选择），所有专家都留在显存中。`TS_MUSE_SPARK_CPU_MOE=auto` 为按层切分逐个放置专家栈，让留在主机上的字节尽可能少；既没有它也没有 `--n-cpu-moe N` 时，放不下的 checkpoint 会被拒绝加载，错误信息会指明该选项。并发请求在按序列的 F16 KV slot 上共享批处理 decode 与 prefill 计算图。`TS_MUSE_SPARK_NATIVE=0` 选回较早的托管逐算子路径，`ggml_vulkan` 上的 `--tp N` 也走这条路径；`TS_MUSE_SPARK_NATIVE=1` 让 `ggml_cpu` 也使用该执行器。当前的完整模型测量在 `ggml_cuda`（十块 A40 GPU，UD-IQ3_XXS）上完成：与 llama.cpp 相比，`--layer-split 10` 的 4K token prompt prefill 快 2.07 倍、decode 持平（0.99 倍），`--tp 10` 的 decode 是 `-sm tensor` 的 1.40 倍。Vulkan 没有测量记录。与所有分片 GGUF 一样，`--model` 可以指向任意一片：TensorSharp 从第 1 片读取元数据，从所有分片读取张量。详见 [Muse Spark 卡片](docs/models/muse-spark_zh-cn.md)与 [llama.cpp 对比报告](docs/perf/muse-spark-vs-llama-cpp.md)（英文）。
 
@@ -815,7 +815,7 @@ Unix IPC 并非完整隔离边界：macOS 为兼容性保留共享临时目录�
 | `--prompt-attention <path>` | `--backend cuda` 上 prompt 分块注意力的算术：`int8`（能运行处的默认；其他情况为 `f16`）、`f16`（之前默认的内核，逐位一致）或 `f32acc`（各自运行什么、在哪里可用，见上文 CLI 参数表）。`int8` 会改变 issue #376 质量门槛中少数长代码窗口的结果；`--prompt-attention f16` 保持之前的数值。decode、验证与草稿行保持 16 位内核。未知取值在启动时被拒绝。环境变量：`TS_PROMPT_ATTENTION`（命令行参数优先）。 |
 | `--diffusion-products <p>` | `--backend ggml_cuda` 与 `ggml_metal`（需 M5 级 GPU）上扩散模型（MiniMax-H3-Image、MiniMax-H3 视频、Qwen-Image 2.1）宽权重矩阵乘的算术：`bf16`（默认：按原样，BF16 与 Q4_K 走 cuBLAS BF16）、`int8`（DiT 的投影在 int8 Tensor Core 上运行，Metal 上则走 GPU 的张量 API，每行权重与每个 token 舍入为 8 位：更快，但会改变图像）或 `int8-all`（`int8` 再加上 VAE 解码器的 F16 投影，仅 `ggml_cuda`）。其他后端按原样运行（会给出警告）。配置键 `diffusion-products`；设置 `TS_DIFFUSION_PRODUCTS`。取代 `TS_H3_INT8_MATMUL`（`1` 即 `int8`，`all` 即 `int8-all`），两个主机现在都会拒绝该旧变量。 |
 | `--nvfp4-prompt-activations <a>` | NVFP4 模型 prompt 行权重矩阵乘的激活量化方式：`fp4`（默认，与 llama.cpp 相同：在 FP4 Tensor Core 上以 W4A4 运行）或 `q8`（W4A8：8 位激活，与默认 decode 精度相同）。在 CC 12.x GPU 上配合 `--backend cuda`（每个模型族）与 `--backend ggml_cuda`（共享解码运行时上的模型族）生效；其他情况下 `q8` 会在加载时打印一行说明它不起作用。各路径见上文 CLI 参数表。配置键 `nvfp4-prompt-activations`；没有环境变量。 |
-| `--continuous-batching` / `--no-continuous-batching` | 启用（默认）或关闭迭代级分页批处理。启用时服务会在批内动态加入 / 抢占序列，并在实现了 `IBatchedPagedModel` 的模型上将多个序列打包到一次前向中执行。`--no-continuous-batching` 会让具备按序列路径的模型（按序列执行器上的 GLM 5.x、MiniMax-M3、Muse Spark）回退到按序列 KV 交换；共享解码运行时上的模型始终让每个请求在自己的 slot 上于同一批量步骤中运行，并忽略该选项。原先的第二种拼写 `--paged-batching` / `--no-paged-batching` 已移除，两个宿主都会在启动时拒绝（作为配置键也一样）。 |
+| `--continuous-batching` / `--no-continuous-batching` | 启用（默认）或关闭迭代级分页批处理。启用时服务会在批内动态加入 / 抢占序列，并在实现了 `IBatchedPagedModel` 的模型上将多个序列打包到一次前向中执行。`--no-continuous-batching` 会让具备按序列路径的模型（按序列执行器上的 GLM 5.x（`glm-dsa`）、MiniMax-M3、Muse Spark）回退到按序列 KV 交换；共享解码运行时上的模型始终让每个请求在自己的 slot 上于同一批量步骤中运行，并忽略该选项。原先的第二种拼写 `--paged-batching` / `--no-paged-batching` 已移除，两个宿主都会在启动时拒绝（作为配置键也一样）。 |
 | `--no-webui` | 不提供内置 Web UI；`GET /` 改为返回纯文本存活探测。所有 HTTP API 端点（含 `/uploads`）照常可用。环境变量：`TS_NO_WEBUI` |
 | `--upload-max-mb <N>` | 客户端写入的单文件上限：multipart `/api/upload` 文件，以及从聊天或 Jev 请求中解码出的 base64 附件（默认：`500`）。`POST /api/upload` 的请求体上限跟随该值且不低于 500 MB，因此调大上限就能让更大的文件进来：先上传到那里，再按路径引用。其他路由保持 500 MB 的请求体上限；base64 编码后文件在线路上约增大三分之一，所以 JSON 请求中的附件无论上限多大，最多约 375 MB。环境变量：`TS_UPLOAD_MAX_MB`。 |
 | `--upload-quota-mb <N>` | 上传目录的总预算——客户端上传、解码出的附件与生成的产物（编辑后的图像、视频）。会超出预算的请求在任何模型计算之前就被拒绝。默认：关闭。环境变量：`TS_UPLOAD_QUOTA_MB`。 |
@@ -1639,7 +1639,7 @@ token）——注意卸载配置离这张卡的 16 GB 有多远，以及 GPT-OSS
   `TS_HOST_MOE_VERIFY=1` 在单 GPU 上报告的那约 1–5% 的相对差异。纯 C# 的 `cuda`
   后端没有主机 MoE 接缝，因此在那里使用 `--tp N --cpu-moe` 会打印
   `[moe-offload] WARNING` 并让专家保持常驻。
-* **GLM 5.x 的卸载专家直接从映射里取。** 原生 glm-dsa 执行器把留在主机上的路由专家
+* **GLM-5.2 / GLM-5.3（`glm-dsa`）的卸载专家直接从映射里取。** 原生 glm-dsa 执行器把留在主机上的路由专家
   保持在 GGUF 的 mmap 里就地做乘法，而不是先拷进一块私有缓冲
   （`TS_GLM_MOE_MMAP=0` 则改为拷贝），正是这一点让「卸载一个 744B 模型的 30 层」
   在加载时几乎不花时间，而不是一次 100 GB 的 memcpy。它也能与 `--tp` 叠加：被卸载
@@ -1715,9 +1715,10 @@ Qwen 3.8 Flash Next（`qwen4exp`）在 `ggml_cuda`、`ggml_vulkan` 与 `cuda` �
 支持整层放置，并在 `cuda` 与 `ggml_cuda` 上以共享运行时的按 rank 计算图支持张量并行；两者是独立模式。
 运行时取代 `Qwen4ExpModel` 以来两者都未在 GPU 上测量；见[支持的架构](#支持的架构)。
 DeepSeek V4.1 以共享运行时的图在多设备后端上运行按层切分、张量并行及其混合放置，跨节点只在 `ggml_cuda` 上运行。
-GLM 5.x 同样通过 `--layer-split N` 指定本地卡数。未配置两种模式时
-默认单设备。GLM 5.x 还支持 GGML GPU 后端上的
-`--tp N` 原生本地张量并行，但不支持跨节点 TP。
+GLM-5.2 / GLM-5.3（`glm-dsa`）同样通过 `--layer-split N` 指定本地卡数。未配置两种模式时
+默认单设备。它们还支持 GGML GPU 后端上的
+`--tp N` 原生本地张量并行，但不支持跨节点 TP。GLM-5.3-Flash 以共享运行时的图运行按层切分、
+张量并行及其混合放置，并在 `ggml_cuda` 上跨节点运行这两种模式。
 
 ```bash
 # Qwen 3.8 Flash Next：完整层分配到两张本地 GPU
@@ -2015,8 +2016,10 @@ CLI 的普通生成使用共享调度器，其报告的 prefill 时间是首 tok
 
 #### GLM 5.x（`glm-dsa`）
 
-完整列表（含调试与 A/B 开关）见 [GLM 卡片](docs/models/glm_zh-cn.md#环境变量)。这些设置适用于 GLM-5.2 与 GLM-5.3；
-GLM-5.3-Flash 运行于共享解码运行时，使用其设置（[GLM-5.3-Flash](docs/models/glm_zh-cn.md#glm-53-flashglm5next)）。
+完整列表（含调试与 A/B 开关）见 [GLM 卡片](docs/models/glm_zh-cn.md#环境变量)。这些设置只适用于 GLM-5.2 与 GLM-5.3（`glm-dsa`）。
+GLM-5.3-Flash 运行于共享解码运行时，忽略所有 `TS_GLM_*` 变量，使用运行时的设置（[GLM-5.3-Flash](docs/models/glm_zh-cn.md#glm-53-flashglm5next)）。
+`TS_GLM_PERF`、`TS_GLM_GRAPHS`、`TS_KDA_SCAN_R4` 与 `TS_GLM_TP_GRAPH_OPTIMIZE` 只由 GLM-5.3-Flash 已删除的旧引擎读取，
+已在 S11 阶段移除：现在设置其中任何一个，CLI 或服务器都会在启动时带着建议停止（`TensorSharp.Runtime/RemovedCliFlags.cs`）。
 
 | 特性 | 默认 | 环境变量 | 对应 CLI |
 |---|---|---|---|
@@ -2026,7 +2029,6 @@ GLM-5.3-Flash 运行于共享解码运行时，使用其设置（[GLM-5.3-Flash]
 | 每张卡为计算缓冲预留的余量 | `3072` MB | `TS_GLM_VRAM_RESERVE_MB=N` | — |
 | 上下文窗口 | 自报长度只作**上界**，加载后按实际空闲显存重新定档 | `MAX_CONTEXT=N` 把它变成硬上限 | —（仅环境变量） |
 | 张量并行切哪一半 | `3`（头 + 路由专家） | `TS_GLM_TP_SHARD`（1 头、2 专家、3 两者都切）、`TS_GLM_TP_OVERSUBSCRIBE=1` 允许多个 rank 挤在一张卡上做测试 | `--tp N` |
-| 旧引擎（2026-12-16 之前的 `ggml_vulkan` 与 2026-12-17 之前的多节点 `ggml_cuda`；此后没有宿主加载它）上的 GLM-5.3-Flash TP 执行方式 | 完整本地 GPU 配置满足条件时并发提交按 rank 分段计算图 | CPU MoE、tracing、部分切分、超额 rank 或缺少原生超连接内核时自动选择组合调度器回退 | — |
 | 主机端专家从 GGUF 映射直接读取 | 开启 | `TS_GLM_MOE_MMAP=0` 改为拷进私有缓冲 | 由 `--n-cpu-moe N` 决定哪些层 |
 | 跨序列的批处理融合解码 | 开启 | **`TS_BATCHED_FUSED_DECODE=0`** 可关闭 | — |
 | 缓存的已构建+已分配计算图数量 | `8` | `TS_GLM_GRAPH_CACHE=N` | — |

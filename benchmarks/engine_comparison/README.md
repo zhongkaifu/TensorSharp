@@ -383,14 +383,12 @@ matmul. `0` (the default) sends no thread count at all and leaves each engine's
 own default alone. For TensorSharp's shared host-MoE path that default is half
 the CPU parallelism the process can actually use, capped at 64 threads (all but
 one on hosts with at most 8), because sizing that pool near the CPU quota is a
-cliff rather than a slope. The native DeepSeek V4.1 and GLM-5.x whole-model
-executors instead use every CPU the process can use once `--n-cpu-moe` is set.
-The DeepSeek executor honours `--cpu-moe-threads`. The GLM-5.x executor reads
-only a `TS_CPU_MOE_THREADS` inherited from the environment the server was
-launched with, so on GLM models the `--cpu-moe-threads` axis does not change the
-thread count and its cells differ only in their labels. To size that pool,
-export `TS_CPU_MOE_THREADS` in the backend's `tensorsharp.env` and leave the
-axis at `0`.
+cliff rather than a slope. DeepSeek V4.1 and GLM-5.3-Flash run on the shared
+decoder runtime and take that default. The native GLM-5.2 / GLM-5.3 (`glm-dsa`)
+whole-model executor instead uses every CPU the process can use once
+`--n-cpu-moe` is set; `--cpu-moe-threads` replaces that count, and a
+`TS_CPU_MOE_THREADS` inherited from the environment the server was launched with
+still wins over the flag.
 
 `off` is the only word for the baseline point (`0` also works because the engine
 flag itself takes it); anything else — `none`, a typo — is an error rather than a

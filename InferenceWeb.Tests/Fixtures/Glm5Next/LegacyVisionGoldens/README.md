@@ -1,5 +1,7 @@
 # GLM-5.3 Flash (`glm5next`) legacy image-path goldens
 
+> **Frozen record.** The code that produced these files was deleted at stage S11 (managed Flash path and legacy vision encoder 668b0a788, the native executor's Flash code 917298bca, the direct-CUDA engine 505e7d988); the files are frozen and no writer remains.
+
 Stage S7 of the unified-runtime migration (`docs/design/glm53flash-unified.md` §7.4) froze the legacy image path's outputs on
 synthetic fixtures before the runtime family took images, so the graph tower and the runtime's media path can be held to them
 after the legacy code is deleted. `Glm5NextVisionGoldens.cs` reads them, `Glm5NextVisionFrozenGoldensTests` checks them,

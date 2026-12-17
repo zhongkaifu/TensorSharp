@@ -358,7 +358,7 @@ TensorSharp/
 │   │   ├── DeepSeek41Architecture.cs       # 描述符：GGUF 检查、加载拒绝、聊天协议
 │   │   ├── Dsv41EngramData.cs              # 从 GGUF 读取的 Engram 元数据与 n-gram 哈希
 │   │   └── Runtime/                        # DeepSeek4RuntimeModel（超连接、压缩器、注意力、TP、DSpark 家族块）与 DeepSeek41RuntimeModel（V4.1 的门控、量化舍入、Engram、stage，以及经 DeepSeek41VisionTower 的视觉）
-│   ├── Models/GlmDsa/           # GLM 5.x：原生执行器驱动、MLA + DSA indexer 逐算子参考实现、序列 slot、NextN/MTP 草稿头
+│   ├── Models/GlmDsa/           # GLM 5.x：glm-dsa 的原生执行器驱动、MLA + DSA indexer 逐算子参考实现、序列 slot、NextN/MTP 草稿头；Runtime/ 是共享解码运行时上的 GLM-5.3-Flash（Glm5NextRuntimeModel）
 │   ├── Models/MuseGlimmer/      # Muse-Glimmer：共享解码运行时上的 MuseGlimmerRuntimeModel 与其图视觉塔（Muse Spark 也使用）
 │   ├── Models/Nemotron/         # Nemotron-H：共享解码运行时上的 NemotronRuntimeModel.cs（块与权重）、.Graph.cs（Mamba-2 混合器与专家）、.State.cs（递归状态）、.Multimodal.cs；RADIO 视觉编码器与图像处理器、Parakeet 音频预处理器与编码器
 │   ├── Models/MuseSpark/        # Muse Spark：原生整模型执行器（按层切分与 `--tp`）的托管驱动（MuseSparkModel.Native.cs）、带注意力/专家张量并行与整层放置的逐算子参考前向（`TS_MUSE_SPARK_NATIVE=0`、Vulkan 上的 `--tp`）、视觉、前缀缓存
@@ -384,7 +384,7 @@ TensorSharp/
 │   ├── ggml_ops_transformer_common.h      # 共享的 Transformer 辅助函数与 C# 层描述符结构体
 │   ├── ggml_ops_qwen35_gdn_tp.cpp         # Qwen 3.5/3.6 按 rank 的打包 GatedDeltaNet 内核（张量并行）
 │   ├── ggml_ops_dsv4_fused.{h,cu}, ggml_ops_dsv4_fused_cpu.cpp # V4.1 运行时计算图使用的 TensorSharp 自有节点（精确 F32 注意力、行不变乘积、宽 top-k、stage 交接）及其 CPU 参照
-│   ├── ggml_ops_glm_dsa.cpp               # GLM 5.x 原生整模型执行器（MLA + DSA indexer、张量并行、序列 slot、NextN/MTP verify + 草稿图）
+│   ├── ggml_ops_glm_dsa.cpp               # GLM-5.2 / GLM-5.3（glm-dsa）原生整模型执行器（MLA + DSA indexer、张量并行、序列 slot、NextN/MTP verify + 草稿图）
 │   ├── ggml_ops_dflash.cpp                # DFlash 块级草稿器，每个投机步融合为一张图（草稿块 + 借用主干的 LM head）
 │   ├── ggml_ops_muse_spark_exec.cpp       # Muse Spark 原生整模型执行器：分片 GGUF 加载、最多 16 张 GPU 的整层与按专家栈放置、NUMA 本地主机专家、按 slot 的 F16 KV 与滑动窗口环、每个微批一张图、按层切分的流水线 prefill、批处理 decode/prefill、slot 检查点、基于 ggml meta 后端的张量并行
 │   ├── ggml_ops_muse_spark_tp.cpp         # Muse Spark 原生张量并行切分方案：注意力按 KV 组、路由专家沿 n_ff、输出头按词表行（ctest `muse-spark-tp-split-plan`）
@@ -653,7 +653,7 @@ span 记账、前缀裁剪、截断、切片——并且不再出现任何模型
 - **Direct CUDA 内核**：`cuda` 后端加速 fill/copy、unary ops、融合激活、RMSNorm、softmax、index select、因果掩码、RoPE/RoPEEx、cuBLAS GEMM，以及受支持的量化 matmul/get-rows；未覆盖算子会安全回退。
 - **批量 GPU MoE**：`MoEExpertsSwiGLUResidual`（Qwen 3.5/3.6-family）将每个 MoE 层中所有被选中的专家——以及可选的 shared expert 与残差加法——合并为一次 GGML 计算图调度。Nemotron-H 在共享解码运行时上以 `ggml_mul_mat_id` 乘积的形式在每一步的图中运行路由专家。
 - **整前向步计算图**（共享解码运行时：Gemma 4、GPT OSS、Qwen 3.5/3.6、Nemotron-H、Mistral 3 以及其他 `StandardDecoderModel` 家族）：一步的全部计算——每一层、MoE 路由与专家、最终 norm 与 LM head——是一个图程序，GGML 图构建器把它作为**一次** GGML 计算图提交，而不是每层一次。decode 步按索引写入 K/V（`set_rows`），并在掩码下读取按桶补齐的注意力窗口，因此同一个桶内的每个 token 都有相同的图签名并重放缓存的图，这正是 ggml-cuda 能把它捕获成 CUDA 图的前提（见 [docs/design/unified-execution.md](docs/design/unified-execution.md)）。补齐的注意力窗口必须清零，而不能保留未初始化内容——以 F16 读出的残留显存会产生 NaN，且 `-inf` 掩码也消除不了。
-- **GLM 5.x 整模型执行器**：`glm-dsa` 是同样的形态。原生 ggml 执行器（`ggml_ops_glm_dsa.cpp`）自行加载分片 GGUF（GLM-5.2 为六个分片，GLM-5.3 的 UD-Q2_K_XL 为七个），并持有 MLA 缓存（每层每 token 一行 576 宽，逐 head 的 K/V 解压被折进 query 和输出）以及 DSA lightning indexer 缓存——78 层里只有 21 层会刷新它。它既可以按层切分到各张可见 GPU，也可以在 `--tp N` 下让每一层跑在每个 rank 上：注意力 head 按列/行并行，路由专家则在**每个专家内部**按行切开，因为 `ggml_mul_mat_id` 要求同一个 token 选中的专家 id 互不相同。并发靠原生序列 slot 而不是分页 KV，在其之上默认启用批量融合 decode（`TS_BATCHED_FUSED_DECODE=0` 可关闭）。`TensorSharp.Models/Models/GlmDsa/` 里是原生路径用来对照的托管逐算子参考实现。末尾的 NextN 块（`blk.78`）在 `--spec` 下驱动 [MTP 投机解码](docs/models/glm_zh-cn.md#nextn--mtp-投机解码)：主干图多输出一个 `h_nextn`，第二张图运行草稿块；该块只在请求了投机时才加载，因为它是一整层额外的解码层，会与 KV 缓存争用显存。
+- **GLM 5.x 整模型执行器**：`glm-dsa` 是同样的形态。原生 ggml 执行器（`ggml_ops_glm_dsa.cpp`）自行加载分片 GGUF（GLM-5.2 为六个分片，GLM-5.3 的 UD-Q2_K_XL 为七个），并持有 MLA 缓存（每层每 token 一行 576 宽，逐 head 的 K/V 解压被折进 query 和输出）以及 DSA lightning indexer 缓存——78 层里只有 21 层会刷新它。它既可以按层切分到各张可见 GPU，也可以在 `--tp N` 下让每一层跑在每个 rank 上：注意力 head 按列/行并行，路由专家则在**每个专家内部**按行切开，因为 `ggml_mul_mat_id` 要求同一个 token 选中的专家 id 互不相同。并发靠原生序列 slot 而不是分页 KV，在其之上默认启用批量融合 decode（`TS_BATCHED_FUSED_DECODE=0` 可关闭）。`TensorSharp.Models/Models/GlmDsa/` 里是原生路径用来对照的托管逐算子参考实现。末尾的 NextN 块（`blk.78`）在 `--spec` 下驱动 [MTP 投机解码](docs/models/glm_zh-cn.md#nextn--mtp-投机解码)：主干图多输出一个 `h_nextn`，第二张图运行草稿块；该块只在请求了投机时才加载，因为它是一整层额外的解码层，会与 KV 缓存争用显存。GLM-5.3-Flash（`glm5next`）不在这个执行器上：它运行于共享解码运行时（`Glm5NextRuntimeModel`，`TensorSharp.Models/Models/GlmDsa/Runtime/`）。其旧引擎（本执行器与托管路径中的 Flash 代码，以及一个直连 CUDA 引擎）已在 S11 阶段（2026-12-17）删除，执行器会拒绝 `glm5next` GGUF。
 - **运行于共享解码运行时的 DeepSeek V4.1**：`deepseek41` 以 `DeepSeek41RuntimeModel` 运行，在每个执行器（GGML 后端、MLX、CUDA 图执行器与托管执行器）上每步一个图程序，使用共享的 slot、统一步、基数前缀缓存、按层切分、张量并行、混合与多节点放置。家族代码声明超连接、压缩器及其状态环、lightning indexer 与候选过滤、训练后的缓存量化（`QuantRound`）、Engram 与 YOCO（作为运行时的行回放）；TensorSharp 自有的图节点（`ggml_ops_dsv4_fused.cu`）在不修改 ggml 的前提下为 `ggml_cuda` 提供精确 F32 注意力与行不变乘积。它以前运行的原生整模型 ggml 执行器、直连 CUDA 引擎与纯 C# 执行器已在 S11 阶段移除（设计记录：`docs/design/deepseek-unified.md`）。
 - **DSpark 块级投机解码**（DeepSeek V4.1，每个后端）：独立的草稿 GGUF（`--draft-model`：`deepseek41-dspark` 文件或 1017 的 `dflash` 导出）每步提议一整块 token，主干用一次批量前向验证整块。草稿器作为共享块草稿器运行，其 stage 就是目标家族自己的块（`StandardDecoderModel.FamilyBlockDraft.cs`），位于输出头所在的 stage。
 - **基于 GEMM 的视觉 patch embedding**（Qwen 3.5/3.6-family）：将 patch embedding 重构为并行 im2col + 矩阵乘法，把单线程标量五重嵌套循环替换为可在 GPU 上加速的 matmul。

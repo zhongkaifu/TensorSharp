@@ -645,8 +645,10 @@ describes each one.
 always batches its slots.
 
 **Renamed.** The old names stop the host at startup with "renamed to ...".
-`CudaWeightArena`, the direct-CUDA weight uploader, reads the new names; the
-GLM engine and the CUDA graph executor's arenas use it.
+`CudaWeightArena`, the direct-CUDA weight uploader, reads the new names. Nothing
+constructs it since stage S11 of the GLM-5.3-Flash migration deleted the GLM
+direct-CUDA engine, its last user (the CUDA graph executor uploads through the
+shared loader), so the three names currently have no effect.
 
 | Removed name | New name |
 |---|---|

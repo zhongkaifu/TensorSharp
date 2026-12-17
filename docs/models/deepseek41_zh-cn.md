@@ -508,7 +508,8 @@ V4.1 读取的变量与其他运行时家族相同。下面是与它相关的几
 `TS_BATCHED_FUSED_DECODE` 已不适用于 V4.1：运行时的统一步总是对其 slot 做批处理。
 
 **已改名。** 旧名称会在启动时以 “renamed to ...” 停止主机。新名称由 Direct CUDA 权重上传器
-`CudaWeightArena` 读取，GLM 引擎与 CUDA 图执行器的 arena 使用它。
+`CudaWeightArena` 读取。GLM-5.3-Flash 迁移的 S11 阶段删除了它最后的使用者——GLM 直连 CUDA 引擎——此后没有代码再构造它
+（CUDA 图执行器通过共享加载器上传），因此这三个名称目前不起作用。
 
 | 已移除的名称 | 新名称 |
 |---|---|
