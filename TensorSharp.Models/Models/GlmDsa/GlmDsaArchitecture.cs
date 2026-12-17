@@ -82,12 +82,13 @@ namespace TensorSharp.Models
         /// on one of them builds <see cref="GlmDsaModel"/> wherever the legacy serves it (its own contract,
         /// <see cref="LegacyFlashDescriptor"/>), and the runtime family for what only the runtime serves there, as there is no legacy to
         /// keep. (<c>--backend cuda</c> was held until its cold-load gate closed, S6c D72; <c>ggml_vulkan</c> until the user waived its
-        /// greedy-stream gate on 2026-12-16, D69.) A lane leaves the list when its gates close (docs/design/glm53flash-unified.md
-        /// section 7.11, D80); stage S11 deletes the list with the legacy.
+        /// greedy-stream gate on 2026-12-16, D69.) Multi-node ggml_cuda ran on the runtime in S10b and passed its speed, quality and
+        /// stream gates; its time to the first token over the nodes did not (D94). A lane leaves the list when its gates close
+        /// (docs/design/glm53flash-unified.md section 7.11, D80); stage S11 deletes the list with the legacy.
         /// </summary>
         internal static readonly IReadOnlyList<LaneHold> LegacyHolds = new LaneHold[]
         {
-            new("ggml_cuda multi-node", "multi-node tensor parallelism and layer split not run (D56)",
+            new("ggml_cuda multi-node", "the time to the first token over the nodes (D94)",
                 c => c.Backend == BackendType.GgmlCuda && c.TpGroup?.NodeCount > 1),
         };
 

@@ -871,12 +871,12 @@ checks. No option, switch or environment variable selects either engine. A load
 on the held lane says so once:
 
 ```
-Note: GLM-5.3-Flash on --backend ggml_cuda runs on its previous engine until the shared runtime passes this lane's remaining checks (multi-node tensor parallelism and layer split not run (D56)).
+Note: GLM-5.3-Flash on --backend ggml_cuda runs on its previous engine until the shared runtime passes this lane's remaining checks (the time to the first token over the nodes (D94)).
 ```
 
 | Lane | Previous engine | Open checks |
 |---|---|---|
-| multi-node `ggml_cuda` (`--tp-node-id` / `--tp-peers`, multi-node `--layer-split`) | the native executor's distributed stages and ranks | multi-node tensor parallelism and layer split not run on the runtime (D56) |
+| multi-node `ggml_cuda` (`--tp-node-id` / `--tp-peers`, multi-node `--layer-split`) | the native executor's distributed stages and ranks | the time to the first token over the nodes (D94): over two nodes of two A40s each, 1.03x the previous engine's for ~512-token prompts and 1.10x for short ones, against a bound of 1.02x + 5 ms; prefill, decode, quality and greedy streams passed (stage S10b) |
 
 `--backend ggml_vulkan` was held too, on the native whole-model executor, for its
 greedy streams: the widest first parting from the previous engine's own record

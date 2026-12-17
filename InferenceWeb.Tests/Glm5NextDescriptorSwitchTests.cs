@@ -106,8 +106,8 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
         }
     }
 
-    /// <summary>Multi-node placements on ggml_cuda (the legacy's native stages and ranks) are held until they are run on the
-    /// runtime (D56); a local group of one node is not.</summary>
+    /// <summary>Multi-node placements on ggml_cuda (the legacy's native stages and ranks) are held until their time to the first
+    /// token passes (D94; S10b ran them on the runtime); a local group of one node is not.</summary>
     [Fact]
     public void MultiNodePlacementsOnGgmlCudaAreHeld()
     {
