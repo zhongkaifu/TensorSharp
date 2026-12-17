@@ -31,10 +31,9 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// GLM-5.3 Flash (<c>glm5next</c>): the family on the shared decoder runtime (<see cref="Glm5NextRuntimeModel"/>,
-        /// docs/design/glm53flash-unified.md stage S10) with the shared runtime's serving contract on every backend, except the
-        /// lanes <see cref="LegacyHolds"/> keeps on the legacy <see cref="GlmDsaModel"/> until their gates close. Multi-node
-        /// placements stay declared on ggml_cuda, where the legacy served them (and where <see cref="LegacyHolds"/> keeps them on
-        /// it).
+        /// docs/design/glm53flash-unified.md stage S10) with the shared runtime's serving contract on every backend and placement,
+        /// multi-node layer split and tensor parallelism on ggml_cuda included (released 2026-12-17, D81): no lane is held on the
+        /// legacy <see cref="GlmDsaModel"/> any more (<see cref="LegacyHolds"/> is empty until stage S11 deletes it).
         /// </summary>
         public static ModelArchitectureDescriptor FlashDescriptor { get; } = new()
         {
@@ -81,16 +80,12 @@ namespace TensorSharp.Models
         /// The lanes the switch holds on the legacy model, in code (no option, switch or environment variable reaches it): a load
         /// on one of them builds <see cref="GlmDsaModel"/> wherever the legacy serves it (its own contract,
         /// <see cref="LegacyFlashDescriptor"/>), and the runtime family for what only the runtime serves there, as there is no legacy to
-        /// keep. (<c>--backend cuda</c> was held until its cold-load gate closed, S6c D72; <c>ggml_vulkan</c> until the user waived its
-        /// greedy-stream gate on 2026-12-16, D69.) Multi-node ggml_cuda ran on the runtime in S10b and passed its speed, quality and
-        /// stream gates; its time to the first token over the nodes did not (D94). A lane leaves the list when its gates close
-        /// (docs/design/glm53flash-unified.md section 7.11, D80); stage S11 deletes the list with the legacy.
+        /// keep. A lane leaves the list when its gates close (docs/design/glm53flash-unified.md section 7.11, D80): <c>--backend
+        /// cuda</c> when its cold-load gate closed (S6c D72), <c>ggml_vulkan</c> when the user waived its greedy-stream gate on
+        /// 2026-12-16 (D69), multi-node ggml_cuda when its time to the first token over the nodes closed on 2026-12-17 (S10c, D81,
+        /// D94). None is held now; stage S11 deletes the list with the legacy.
         /// </summary>
-        internal static readonly IReadOnlyList<LaneHold> LegacyHolds = new LaneHold[]
-        {
-            new("ggml_cuda multi-node", "the time to the first token over the nodes (D94)",
-                c => c.Backend == BackendType.GgmlCuda && c.TpGroup?.NodeCount > 1),
-        };
+        internal static readonly IReadOnlyList<LaneHold> LegacyHolds = Array.Empty<LaneHold>();
 
         /// <summary>The hold <paramref name="context"/>'s load is on and the legacy serves, or null: the runtime family serves
         /// it.</summary>

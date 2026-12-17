@@ -596,7 +596,7 @@ namespace TensorSharp.Cli
                     "1 with 2 or fewer, all but one with 3 to 8, and half above that, capped at 64, leaving the " +
                     "rest of the process (accelerator submission, the scheduler) room to run; a one-token decode " +
                     "matmul gains nothing past a few dozen workers. GLM-5.x on its " +
-                    "native ggml executor (glm-dsa, and GLM-5.3 Flash over several nodes) instead uses every usable CPU once --n-cpu-moe or --cpu-moe is on " +
+                    "native ggml executor (glm-dsa) instead uses every usable CPU once --n-cpu-moe or --cpu-moe is on " +
                     "(and on a GPU-less run), because its offloaded layers read several times more " +
                     "expert bytes per token. Do not set this above the usable " +
                     "CPUs: extra workers only wait at the pool's barriers (TS_CPU_MOE_THREADS env var overrides).",

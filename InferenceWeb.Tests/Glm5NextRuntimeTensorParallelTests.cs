@@ -349,7 +349,7 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// Multi-node placements of the runtime family (D81: held on the legacy until they run), two nodes in this process on the
+    /// Multi-node placements of the runtime family (D81: held on the legacy until S10c released them), two nodes in this process on the
     /// managed backend (MultiNodeGraphPipelineTests.RunNodes: TCP between the nodes, the driver's script, the worker's loop): a
     /// layer split of one stage a node answers as one device, bit for bit. Before S10's fix a node loaded only its own weights (the
     /// embedding on the first stage, the head on the last) but the family's weight check asked for both on every node. (Multi-node
