@@ -457,6 +457,128 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
         finally { StandardDecoderModel.DeviceMemoryForTests.Value = null; }
     }
 
+    // ---------------------------------------------------------------- tensor parallelism beside host experts
+
+    /// <summary>
+    /// --tp 2 with V4.1's routed experts at host seams (--cpu-moe; --n-cpu-moe 2) answers as one device with the same host
+    /// experts, by the rules above: each hosted layer's experts run once on the host over the whole stacks from the replicated FFN
+    /// input, rank 0 carrying them into the block's sum and the other rank zeros (feature/glm53flash-unified 3e222315, shared
+    /// with GLM-5.3 Flash); the shared expert and the rest split as without host experts. Before it the ranks could not serve host
+    /// experts at all: V4.1 runs only as graphs, and per-rank graphs refused them ("runs only as graphs on the shared runtime,
+    /// which this step cannot use (tensor-parallel placement)").
+    /// </summary>
+    [Theory]
+    [InlineData("v41/decode", 0)]
+    [InlineData("v41-f32/decode", 2)]
+    [InlineData("v41/greedy", 2)]
+    public void RanksBesideHostExpertsMatchOneDeviceOnTheManagedBackend(string caseName, int layers)
+        => RanksBesideHostExperts(BackendType.Cpu, caseName, layers);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData("v41/decode", 0)]
+    [InlineData("v41-f32/decode", 2)]
+    public void RanksBesideHostExpertsMatchOneDeviceOnGgmlCpuLoopbackRanks(string caseName, int layers)
+        => RanksBesideHostExperts(BackendType.GgmlCpu, caseName, layers);
+
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
+    [InlineData("v41/decode", 0)]
+    [InlineData("v41-f32/decode", 2)]
+    [InlineData("v41/greedy", 2)]
+    public void RanksBesideHostExpertsMatchOneDeviceOnGgmlCuda(string caseName, int layers)
+        => RanksBesideHostExperts(BackendType.GgmlCuda, caseName, layers);
+
+    private void RanksBesideHostExperts(BackendType backend, string caseName, int layers)
+    {
+        using IDisposable hosted = layers == 0 ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : MoeCpuOffloadConfig.LayersForCurrentFlowInTests(layers);
+        int offloaded = 0;
+        long hostRoutes = 0;
+        Compare($"{caseName} tp 2 beside host experts ({(layers == 0 ? "--cpu-moe" : $"--n-cpu-moe {layers}")}) on {backend}", caseName,
+            f => Run(caseName, backend, 1, forced: f),
+            f => Run(caseName, backend, 2, forced: f, inspect: m =>
+            {
+                offloaded = Enumerable.Range(0, m.Config.NumLayers).Count(m.IsExpertLayerOffloadedForTests);
+                hostRoutes = HostRoutes(m, backend);
+            }));
+        Assert.True(offloaded > 0, $"{caseName} on {backend}: no layer's experts on the host beside the ranks");
+        Assert.True(hostRoutes > 0, $"{caseName} on {backend}: no route ran on the host beside the ranks");
+        output.WriteLine($"{caseName} on {backend}: {offloaded} hosted layer(s), {hostRoutes} host-expert ops / routes beside the ranks");
+    }
+
+    /// <summary>The routes the host computed: the managed executor's host-expert ops, else the native seams' routing counters of
+    /// the hosted layers.</summary>
+    private static long HostRoutes(StandardDecoderModel m, BackendType backend)
+        => backend == BackendType.Cpu ? m.Census.Paths.HostExpertOps
+            : Enumerable.Range(0, m.Config.NumLayers).Where(m.IsExpertLayerOffloadedForTests)
+                .Sum(l => m.RoutingCountsForTests(l)?.Sum(r => (long)r) ?? 0);
+
+    /// <summary>
+    /// --tp on devices that cannot hold every routed expert plans host experts by itself, as one device does: the user's DeepSeek
+    /// V4.1 Flash 1214 UD-Q2_K_XL preset (178 GiB of routed experts) at --tp 4 on four 46 GB A40s was refused at load (every
+    /// expert stayed on the devices: "does not fit"). Here each device reports one byte less free memory than the ranks' weights
+    /// take with every expert resident: the plan keeps the first layers' experts on the host (explicit flags still win), the load
+    /// is not refused, its devices hold less than they have free, and the ranks answer as one device with every expert resident,
+    /// by the rules above.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
+    [InlineData("v41/decode")]
+    [InlineData("v41/greedy")]
+    public void RanksPlanHostExpertsWhereTheDevicesCannotHoldThemOnGgmlCuda(string caseName)
+    {
+        const long GiB = 1L << 30;
+        long[] need = null, placedNeed = null;
+        bool[] planned = null;
+        long hostRoutes = 0;
+        try
+        {
+            StandardDecoderModel.DeviceMemoryForTests.Value = _ => (40 * GiB, 48 * GiB);
+            Run(caseName, BackendType.GgmlCuda, 2, inspect: m =>
+            {
+                Assert.Null(m.ExpertOnHostForTests);   // room for every expert: nothing planned
+                need = m.RankGraphWeightNeedForTests;
+            });
+            Assert.True(need is { Length: 2 } && need.All(b => b > 0), $"{caseName}: the ranks' weights were not counted");
+            StandardDecoderModel.DeviceMemoryForTests.Value = d => (need[d] - 1, GiB);
+            Compare($"{caseName} tp 2 planned beside host experts (devices {string.Join(", ", need.Select(b => $"{(b - 1) >> 10} KiB"))} free) on ggml_cuda", caseName,
+                f => Run(caseName, BackendType.GgmlCuda, 1, forced: f),
+                f => Run(caseName, BackendType.GgmlCuda, 2, forced: f, inspect: m =>
+                {
+                    planned = m.ExpertOnHostForTests;
+                    placedNeed = m.RankGraphWeightNeedForTests;
+                    hostRoutes = HostRoutes(m, BackendType.GgmlCuda);
+                }));
+        }
+        finally { StandardDecoderModel.DeviceMemoryForTests.Value = null; }
+        Assert.True(planned != null && planned.Any(x => x), $"{caseName}: no layer's experts planned on the host");
+        for (int d = 0; d < need.Length; d++)
+            Assert.True(placedNeed[d] < need[d], $"{caseName}: device {d} holds {placedNeed[d]} bytes of weights, {need[d] - 1} free");
+        Assert.True(hostRoutes > 0, $"{caseName}: no route ran on the host beside the ranks");
+        output.WriteLine($"{caseName}: {planned.Count(x => x)} of {planned.Length} layers planned on the host, the devices' weights " +
+            $"{string.Join(", ", placedNeed)} of {string.Join(", ", need)} bytes, {hostRoutes} host routes");
+    }
+
+    /// <summary>Explicit --n-cpu-moe wins over the tensor-parallel plan: with the devices as short as above, the flag's layers
+    /// (and no others) keep their experts on the host, as on one device.</summary>
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
+    public void ExplicitHostExpertsWinOverTheTensorParallelPlanOnGgmlCuda()
+    {
+        const long GiB = 1L << 30;
+        long[] need = null;
+        try
+        {
+            StandardDecoderModel.DeviceMemoryForTests.Value = _ => (40 * GiB, 48 * GiB);
+            Run("v41/decode", BackendType.GgmlCuda, 2, inspect: m => need = m.RankGraphWeightNeedForTests);
+            using IDisposable hosted = MoeCpuOffloadConfig.LayersForCurrentFlowInTests(1);
+            StandardDecoderModel.DeviceMemoryForTests.Value = d => (need[d] - 1, GiB);
+            Run("v41/decode", BackendType.GgmlCuda, 2, inspect: m =>
+            {
+                Assert.Null(m.ExpertOnHostForTests);
+                Assert.True(m.IsExpertLayerOffloadedForTests(0));
+                Assert.All(Enumerable.Range(1, m.Config.NumLayers - 1), l => Assert.False(m.IsExpertLayerOffloadedForTests(l)));
+            });
+        }
+        finally { StandardDecoderModel.DeviceMemoryForTests.Value = null; }
+    }
+
     /// <summary>The cut inside the spans a later stage reads (<see cref="ACutInsideTheSpansALaterStageReadsMatchesOneDevice"/>)
     /// on ggml_cuda: the hybrid over four GPUs and the layer split alone over two, against one GPU by the rules above.</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
