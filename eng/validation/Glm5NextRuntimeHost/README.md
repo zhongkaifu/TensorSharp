@@ -3,8 +3,8 @@
 Runs `TensorSharp.Server.Host` (or, with `cli` first, `TensorSharp.Cli`) with its own arguments and code, except that a GLM-5.3
 Flash GGUF (`glm5next`) loads as the unified-runtime family (`Glm5NextRuntimeModel`) on **every** lane. Since stage S10 of
 `docs/design/glm53flash-unified.md` the shipped hosts build the runtime family too, except on the lanes the switch holds on the
-legacy `GlmDsaModel` until their gates close (`GlmDsaArchitecture.LegacyHolds`, section 7.11; empty since 2026-12-16, when
-the last, multi-node ggml_cuda, was released). This tool lifts any hold, so a held lane's gates (stage S6c) still go through the real server, its
+legacy `GlmDsaModel` until their gates close (`GlmDsaArchitecture.LegacyHolds`: multi-node ggml_cuda; section
+7.11). This tool lifts those holds, so a held lane's gates (stage S6c) still go through the real server, its
 OpenAI and Ollama routes, and the CLI. It sets the internal seam `GlmDsaArchitecture.FlashDescriptorBuildsTheRuntimeFamily`
 before the host's entry point runs; no option, switch or environment variable of the shipped hosts reaches it. glm-dsa GGUFs
 load as before. Stage S11 deletes the holds, the seam and this tool.

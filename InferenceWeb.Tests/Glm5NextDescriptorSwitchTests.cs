@@ -14,10 +14,10 @@ namespace InferenceWeb.Tests;
 
 /// <summary>
 /// Stage S10 of docs/design/glm53flash-unified.md: the <c>glm5next</c> descriptor builds the shared runtime's family
-/// (<see cref="Glm5NextRuntimeModel"/>) with the shared runtime's serving contract on every lane: the lanes
-/// <see cref="GlmDsaArchitecture.LegacyHolds"/> kept on the legacy <see cref="GlmDsaModel"/> until their gates closed (section
-/// 7.11, D80) are all released (--backend cuda by S6c D72, ggml_vulkan by the user's waiver D69, multi-node ggml_cuda by S10b
-/// D81). The legacy stays reachable only through the
+/// (<see cref="Glm5NextRuntimeModel"/>) with the shared runtime's serving contract, except on the lanes
+/// <see cref="GlmDsaArchitecture.LegacyHolds"/> keeps on the legacy <see cref="GlmDsaModel"/> until their gates close (section
+/// 7.11, D80): there a load the legacy serves builds the legacy, and what only the runtime serves (the hybrid) builds the
+/// runtime. The legacy stays reachable otherwise only through the
 /// oracle seam (<see cref="GlmDsaArchitecture.CreateLegacyModel"/>), which no host reaches.
 /// </summary>
 public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : IDisposable
@@ -29,8 +29,9 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 
-    /// <summary>The held lanes, as section 7.11 records them: none since 2026-12-16 (S10b). A lane is never added.</summary>
-    private static readonly string[] HeldLanes = Array.Empty<string>();
+    /// <summary>The held lanes, as section 7.11 records them. A lane leaves when the coordinator releases it (its gates
+    /// closed): delete its row here and in <see cref="GlmDsaArchitecture.LegacyHolds"/> together. A lane is never added.</summary>
+    private static readonly string[] HeldLanes = { "ggml_cuda multi-node" };
 
     [Fact]
     public void TheHoldListIsTheRecordedOne()
@@ -105,14 +106,14 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
         }
     }
 
-    /// <summary>Multi-node placements on ggml_cuda (tensor parallelism and layer split over <c>--tp-node-id</c> /
-    /// <c>--tp-peers</c>) build the runtime family since their gates closed (S10b, D81: the prompt pipelines over the nodes'
-    /// stages, each node uploads its experts at load); a local group of one node did already.</summary>
+    /// <summary>Multi-node placements on ggml_cuda (the legacy's native stages and ranks) are held until they are run on the
+    /// runtime (D56); a local group of one node is not.</summary>
     [Fact]
-    public void MultiNodePlacementsOnGgmlCudaBuildTheRuntime()
+    public void MultiNodePlacementsOnGgmlCudaAreHeld()
     {
-        Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlCuda, tp: 2, group: new Group(2, nodes: 2))));
-        Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlCuda, stages: 2, group: new Stages(2, nodes: 2))));
+        Assert.NotNull(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlCuda, tp: 2, group: new Group(2, nodes: 2))));
+        Assert.Equal("ggml_cuda multi-node", GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlCuda, tp: 2, group: new Group(2, nodes: 2))).Lane);
+        Assert.NotNull(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlCuda, stages: 2, group: new Stages(2, nodes: 2))));
         Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlCuda, tp: 2, group: new Group(2, nodes: 1))));
     }
 
