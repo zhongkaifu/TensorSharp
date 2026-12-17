@@ -2254,6 +2254,16 @@ namespace TensorSharp.GGML
         /// TS_HOST_MOE_WHOLE_LAYER_PROMPT, else the layers marked by <see cref="MoeWholeLayerPromptStacks"/>, on ggml_vulkan).</summary>
         public static void MoeWholeLayerPromptModeForTests(int mode) => GgmlNative.TSGgml_MoeWholeLayerPromptMode(mode);
 
+        /// <summary>Test seam: the page-locked bytes a ggml_cuda stage link keeps at most (a wider hand-off crosses in slices
+        /// through the buffer's halves); 0 restores the default. Every link's buffer is given back, so the next hand-off sizes it
+        /// anew. Returns the bound before (-1 without CUDA).</summary>
+        public static long StageStagingCapForTests(long bytes) => GgmlNative.TSGgml_TestStageStagingCap(bytes);
+
+        /// <summary>Test seam: the page-locked bytes ggml_cuda's stage links hold now, the most one link holds, and the
+        /// hand-offs that crossed in slices so far (null without CUDA).</summary>
+        public static (long Held, long Most, long Sliced)? StageStagingCensusForTests()
+            => GgmlNative.TSGgml_TestStageStagingCensus(out long held, out long most, out long sliced) != 0 ? (held, most, sliced) : null;
+
         /// <summary>Marks (or unmarks) the whole host layers, by their gate stacks, whose prompt-width spans take the prompt
         /// conveyor on ggml_vulkan: a model whose host experts its host's page cache cannot hold. A release of the stacks' bytes
         /// unmarks them.</summary>

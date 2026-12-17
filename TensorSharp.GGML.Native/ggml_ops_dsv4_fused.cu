@@ -1062,10 +1062,33 @@ struct tsg_cuda_link
     void * staging = nullptr;
     size_t staging_bytes = 0;
     bool consumed_recorded = false;
+    // A hand-off wider than the bounded buffer goes in slices through its two halves: on `from` a half's staged slice is ready,
+    // on `to` the copy out of that half is done (the half may be written again).
+    cudaEvent_t half_produced[2] = {};
+    cudaEvent_t half_consumed[2] = {};
 };
 
 static std::mutex tsg_cuda_links_mu;
 static std::vector<tsg_cuda_link *> tsg_cuda_links;
+
+// The most page-locked memory a link keeps. Sized to a hand-off's rows (and twice them, below), a link kept the widest step's:
+// GLM-5.3 Flash over four A40s (UD-Q3_K_XL, --layer-split 4; 64 KiB a row: four hyper-connection streams of 4,096) held 3 x 64 MiB
+// after its 512-row warm-up chunks and 3 x 256 MiB once four ~512-token requests had shared one 2,048-row step, page-locked for
+// the process's life (host RSS 4.33 GiB against the legacy's 2.05). A wider hand-off now crosses in slices through the buffer's
+// two halves, the copies still ordered on the devices' streams (no host wait); 64 MiB keeps a 1,024-row pipelined chunk of that
+// model in one copy. TSGgml_TestStageStagingCap sets it for tests.
+static constexpr size_t tsg_cuda_link_staging_cap_default = size_t(64) << 20;
+static size_t tsg_cuda_link_staging_cap = tsg_cuda_link_staging_cap_default;
+static std::atomic<long long> tsg_cuda_link_sliced_hand_offs{0};
+
+static void tsg_cuda_link_release_staging(tsg_cuda_link * l)
+{
+    if (l->staging == nullptr) return;
+    if (l->consumed_recorded) { CUDA_CHECK(tsg_cuda_set_device(l->to)); CUDA_CHECK(cudaEventSynchronize(l->consumed)); }
+    CUDA_CHECK(cudaFreeHost(l->staging));
+    l->staging = nullptr;
+    l->staging_bytes = 0;
+}
 
 static tsg_cuda_link * tsg_cuda_link_for(int from, int to)
 {
@@ -1109,32 +1132,66 @@ void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * sr
     }
     r->data = ggml_backend_buffer_get_base(r->buffer);
     const bool staged = !l->peer;
-    if (staged && l->staging_bytes < bytes)
+    const size_t cap = tsg_cuda_link_staging_cap;
+    // What the buffer must hold: the rows, or (wider than the cap) the cap, which they cross in slices.
+    const size_t need = std::min(bytes, cap);
+    if (staged && l->staging_bytes < need)
     {
         const size_t had = l->staging_bytes;
-        if (l->staging != nullptr)
-        {
-            if (l->consumed_recorded) { CUDA_CHECK(tsg_cuda_set_device(dst_device)); CUDA_CHECK(cudaEventSynchronize(l->consumed)); }
-            CUDA_CHECK(cudaFreeHost(l->staging));
-            l->staging = nullptr;
-            l->staging_bytes = 0;
-        }
-        // Twice the rows and at least doubled: a page-locked free waits for every device, and a prompt's growing rows otherwise
-        // paid it often. Sized to the rows alone, the first buffer (a 512-row pipelined chunk's) made the next 515-row prompt
-        // free and allocate again on every link (GLM-5.3 Flash over four A40s: its step 920 ms against 811 at 511 rows).
-        const size_t want = std::max(2 * bytes, 2 * had);
-        const size_t size = (want + (size_t(1) << 20) - 1) & ~((size_t(1) << 20) - 1);
+        tsg_cuda_link_release_staging(l);
+        // Twice the rows and at least doubled, up to the cap: a page-locked free waits for every device, and a prompt's growing
+        // rows otherwise paid it often. Sized to the rows alone, the first buffer (a 512-row pipelined chunk's) made the next
+        // 515-row prompt free and allocate again on every link (GLM-5.3 Flash over four A40s: its step 920 ms against 811 at 511
+        // rows).
+        const size_t want = (std::max(2 * bytes, 2 * had) + (size_t(1) << 20) - 1) & ~((size_t(1) << 20) - 1);
+        const size_t size = std::max(need, std::min(want, cap));
         CUDA_CHECK(tsg_cuda_set_device(src_device));
         CUDA_CHECK(cudaHostAlloc(&l->staging, size, cudaHostAllocPortable));
         l->staging_bytes = size;
     }
-    CUDA_CHECK(tsg_cuda_set_device(src_device));
-    if (staged) CUDA_CHECK(cudaMemcpyAsync(l->staging, src->data, bytes, cudaMemcpyDeviceToHost, src_stream));
-    CUDA_CHECK(cudaEventRecord(l->produced, src_stream));
-    CUDA_CHECK(tsg_cuda_set_device(dst_device));
-    CUDA_CHECK(cudaStreamWaitEvent(dst_stream, l->produced, 0));
-    if (staged) CUDA_CHECK(cudaMemcpyAsync(r->data, l->staging, bytes, cudaMemcpyHostToDevice, dst_stream));
-    else CUDA_CHECK(cudaMemcpyAsync(r->data, src->data, bytes, cudaMemcpyDeviceToDevice, dst_stream));
+    if (staged && bytes > l->staging_bytes)
+    {
+        // Wider than the buffer: slices of half of it, alternating halves. A slice's copy down into a half waits (on the source's
+        // stream) for the copy up out of that half two slices before; the first two follow the last hand-off's copy up out of
+        // the buffer, which the source's stream already waits for (below).
+        const size_t half = l->staging_bytes / 2;
+        auto * halves = static_cast<std::uint8_t *>(l->staging);
+        for (int h = 0; h < 2; h++)
+            if (l->half_produced[h] == nullptr)
+            {
+                CUDA_CHECK(tsg_cuda_set_device(src_device));
+                CUDA_CHECK(cudaEventCreateWithFlags(&l->half_produced[h], cudaEventDisableTiming));
+                CUDA_CHECK(tsg_cuda_set_device(dst_device));
+                CUDA_CHECK(cudaEventCreateWithFlags(&l->half_consumed[h], cudaEventDisableTiming));
+            }
+        size_t slice = 0;
+        for (size_t off = 0; off < bytes; off += half, slice++)
+        {
+            const size_t n = std::min(half, bytes - off);
+            const int h = int(slice & 1);
+            std::uint8_t * buffer = halves + size_t(h) * half;
+            CUDA_CHECK(tsg_cuda_set_device(src_device));
+            if (slice >= 2) CUDA_CHECK(cudaStreamWaitEvent(src_stream, l->half_consumed[h], 0));
+            CUDA_CHECK(cudaMemcpyAsync(buffer, static_cast<const std::uint8_t *>(src->data) + off, n, cudaMemcpyDeviceToHost, src_stream));
+            CUDA_CHECK(cudaEventRecord(l->half_produced[h], src_stream));
+            CUDA_CHECK(tsg_cuda_set_device(dst_device));
+            CUDA_CHECK(cudaStreamWaitEvent(dst_stream, l->half_produced[h], 0));
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t *>(r->data) + off, buffer, n, cudaMemcpyHostToDevice, dst_stream));
+            CUDA_CHECK(cudaEventRecord(l->half_consumed[h], dst_stream));
+        }
+        tsg_cuda_link_sliced_hand_offs++;
+    }
+    else
+    {
+        CUDA_CHECK(tsg_cuda_set_device(src_device));
+        if (staged) CUDA_CHECK(cudaMemcpyAsync(l->staging, src->data, bytes, cudaMemcpyDeviceToHost, src_stream));
+        CUDA_CHECK(cudaEventRecord(l->produced, src_stream));
+        CUDA_CHECK(tsg_cuda_set_device(dst_device));
+        CUDA_CHECK(cudaStreamWaitEvent(dst_stream, l->produced, 0));
+        if (staged) CUDA_CHECK(cudaMemcpyAsync(r->data, l->staging, bytes, cudaMemcpyHostToDevice, dst_stream));
+        else CUDA_CHECK(cudaMemcpyAsync(r->data, src->data, bytes, cudaMemcpyDeviceToDevice, dst_stream));
+    }
+    // (dst_device is current: the copy up, whole or the last slice, was the last work queued on its stream.)
     CUDA_CHECK(cudaEventRecord(l->consumed, dst_stream));
     l->consumed_recorded = true;
     CUDA_CHECK(cudaEventCreateWithFlags(&r->written, cudaEventDisableTiming));
@@ -1144,6 +1201,32 @@ void * tsg_cuda_rows_hand_off(ggml_backend_t src_backend, const ggml_tensor * sr
     CUDA_CHECK(cudaStreamWaitEvent(src_stream, l->consumed, 0));
     if (path != nullptr) *path = l->peer ? 1 : 3;
     return r;
+}
+
+// Tests (TSGgml_TestStageStagingCap): the links' page-locked bound (0: the default; at least 1 KiB), every link's buffer given
+// back so the next hand-off sizes it anew. Returns the bound before.
+size_t tsg_cuda_stage_staging_cap_for_tests(size_t bytes)
+{
+    std::lock_guard<std::mutex> lk(tsg_cuda_links_mu);
+    const size_t had = tsg_cuda_link_staging_cap;
+    tsg_cuda_link_staging_cap = bytes == 0 ? tsg_cuda_link_staging_cap_default : std::max(bytes, size_t(1024));
+    for (tsg_cuda_link * l : tsg_cuda_links) tsg_cuda_link_release_staging(l);
+    return had;
+}
+
+// The page-locked bytes the links hold now, the most one link holds, and the hand-offs that crossed in slices so far.
+void tsg_cuda_stage_staging_census(long long * held, long long * most, long long * sliced)
+{
+    std::lock_guard<std::mutex> lk(tsg_cuda_links_mu);
+    long long total = 0, largest = 0;
+    for (const tsg_cuda_link * l : tsg_cuda_links)
+    {
+        total += (long long) l->staging_bytes;
+        largest = std::max(largest, (long long) l->staging_bytes);
+    }
+    if (held != nullptr) *held = total;
+    if (most != nullptr) *most = largest;
+    if (sliced != nullptr) *sliced = tsg_cuda_link_sliced_hand_offs.load();
 }
 
 bool tsg_cuda_rows_bind(void * rows, ggml_backend_t dst_backend, ggml_tensor * leaf)

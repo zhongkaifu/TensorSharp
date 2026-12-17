@@ -10,6 +10,7 @@ using System.IO;
 using System.Linq;
 using TensorSharp;
 using TensorSharp.Cuda;
+using TensorSharp.GGML;
 using TensorSharp.Models;
 using Xunit;
 using Xunit.Abstractions;
@@ -101,6 +102,32 @@ public sealed class StageHandOffTests : IDisposable
     [MemberData(nameof(CudaCases))]
     public void HandingStageRowsOverOnThreeGgmlCudaGpusIsTheHostsHandOffBitForBit(string family, bool pipelined)
         => Compare(family, 3, pipelined, BackendType.GgmlCuda);
+
+    /// <summary>ggml_cuda's links keep a bounded page-locked buffer: a hand-off wider than it crosses in slices through the
+    /// buffer's two halves, ordered on the devices' streams. Here the bound is 1 KiB, so a prompt step's rows (mistral3's 16-row
+    /// steps are 4 KiB) cross in slices and its decode rows (256 B) whole: bit for bit the host's hand-off, and no link holds more
+    /// than the bound (at the default 64 MiB, GLM-5.3 Flash's links held 3 x 256 MiB after a 2,048-row step).</summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
+    [MemberData(nameof(CudaCases))]
+    public void HandingStageRowsInSlicesThroughABoundedStagingBufferIsTheHostsHandOffBitForBit(string family, bool pipelined)
+    {
+        const long bound = 1024;
+        long before = GgmlBasicOps.StageStagingCapForTests(bound);
+        Assert.True(before > 0, "no ggml_cuda stage links in this build");
+        try
+        {
+            long slicedBefore = GgmlBasicOps.StageStagingCensusForTests()!.Value.Sliced;
+            Compare(family, 2, pipelined, BackendType.GgmlCuda);
+            var census = GgmlBasicOps.StageStagingCensusForTests()!.Value;
+            _output.WriteLine($"staging: {census.Held} B held, at most {census.Most} B a link, {census.Sliced - slicedBefore} hand-offs in slices");
+            Assert.True(census.Most <= bound, $"a link holds {census.Most} B of page-locked memory against the {bound} B bound");
+            Assert.True(census.Sliced > slicedBefore, "no hand-off crossed in slices");
+        }
+        finally
+        {
+            GgmlBasicOps.StageStagingCapForTests(0);
+        }
+    }
 
     /// <summary>On two and three ggml_vulkan GPUs: each stage's kept rows are read once into reused native host memory
     /// (TSGgml_GraphHandOff) that the next stage's graph uploads as its input, not through managed arrays.</summary>

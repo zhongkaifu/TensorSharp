@@ -359,6 +359,27 @@ namespace TensorSharp.Models
         // 426.6; 512 232.1 (2,435) / 359.2 / 499.8 / 587.8; 1,024 239.9 (2,295) / 340.3 / 528.2 / 678.3; 2,048 237.4 (2,302) /
         // 347.6 / 441.5 / 669.7.
 
+        /// <summary>
+        /// ggml_cuda over pipelined whole-layer stages: the startup warm-up runs the widest prompt that still runs as one step, one
+        /// row short of <see cref="GgmlCudaPipelineFromRows"/>. Its default 2,048 tokens pipeline in 512-row chunks
+        /// (<see cref="PipelinedPromptChunkRows"/>), which sized the shared compute arenas for 512 rows, so the first prompt of
+        /// 513-639 rows, one step through the stages, grew them on every device inside its step (GLM-5.3 Flash UD-Q3_K_XL over
+        /// four A40s: "a 515-row step grew the shared arenas to 258 MiB"; the serving bench's 515-token body, each session's first
+        /// such step, at 0.94-0.95x the legacy's prompt rate in every round of an ABBA x 3, where its 511-token bodies were at
+        /// 0.93-0.99x, and a later 515-row step at the legacy's). The one-step warm-up covers every narrower step and every
+        /// pipelined chunk. Host-served experts keep their short warm-up.
+        /// </summary>
+        protected override int GgmlPrefillChunkWarmupLength
+        {
+            get
+            {
+                int width = base.GgmlPrefillChunkWarmupLength;
+                if (width >= 2 || _backend != BackendType.GgmlCuda) return width;
+                const int widestStep = GgmlCudaPipelineFromRows - 1;
+                return PromptPipelines(2048) && !PromptPipelines(widestStep) ? widestStep : width;
+            }
+        }
+
         /// <summary>ggml_vulkan: the fewest pipelined prompt rows that pipeline (in 512-row chunks): 1.25 chunks.</summary>
         internal const int VulkanPipelineFromRows = 640;
 
