@@ -7,7 +7,8 @@
 [English](README.md) | [中文](README_zh-cn.md)
 
 <p align="center">
-  <a href="https://www.infistar.cc/register?aff=TENSORSHARP&amp;ref_source=link"><img src="sponsors/infistar-zh-TensorSharp.svg" width="760" alt="付费赞助：TensorSharp × Infistar 无限星河 AI"></a>
+  <a href="https://www.infistar.cc/register?aff=TENSORSHARP&amp;ref_source=link"><img src="sponsors/infistar-zh-compact-TensorSharp.png" width="760" alt="付费赞助：TensorSharp × Infistar 无限星河 AI"></a><br>
+  <sub>付费赞助</sub>
 </p>
 
 **TensorSharp 是在本地运行 GGUF 模型及受支持的 Safetensors 检查点的 .NET 11 推理引擎。** 在 Windows、macOS 或 Linux 上，通过 CLI、浏览器聊天或兼容 Ollama/OpenAI/Anthropic 的 API 使用，也可直接集成到自己的 .NET 应用中。可选择纯托管 C# CPU 内核或原生 CUDA、Metal、Vulkan 后端，具体支持取决于模型。
