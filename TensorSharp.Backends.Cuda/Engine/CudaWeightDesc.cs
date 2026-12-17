@@ -6,8 +6,8 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
 // The direct-CUDA weight descriptors (a weight's bytes, shape and source) and the resident-weight record the CUDA expert and
-// matmul kernels read. The arena that streamed whole-model engines' weights into one block a device (and read TS_LOAD_THREADS,
-// TS_LOAD_CHUNK_MB and TS_LOAD_STATS) was deleted with the last such engine, GLM-5.3 Flash's (docs/design/glm53flash-unified.md
+// matmul kernels read. The arena that streamed whole-model engines' weights into one block a device was deleted with the last
+// such engine, GLM-5.3 Flash's, and its three loader settings joined the removed-names registry (docs/design/glm53flash-unified.md
 // stage S11, D103).
 using System;
 
