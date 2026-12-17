@@ -172,6 +172,28 @@ namespace TensorSharp.Models
         private (Tensor Input, Tensor Carry, float[] Extra) ReceiveNodeStage((int[] Starts, int[] Keep)? replay, ref int rows,
             ref int[] first, ref int[] counts, ref int[] starts)
         {
+            CutNodeRows(replay, ref rows, ref first, ref counts, ref starts);
+            return ReceiveNodeRows(rows);
+        }
+
+        /// <summary>Whether a hand-off to this node is the stream alone (no family carry, no stage extra): its first stage's input
+        /// can be made, and its graph traced and built, before the hand-off arrives (<see cref="PrepareNodeStage"/>).</summary>
+        private bool PrebuildsNodeStage => StageCarryWidth == 0 && !HandsStageExtra;
+
+        /// <summary>
+        /// The tensor the previous node's stream hand-off of this step will land in (<see cref="ReceiveNodeRows(int, Tensor)"/>),
+        /// before it arrives, on the active stage's device; the step's rows cut as <see cref="ReceiveNodeStage"/> cuts them.
+        /// </summary>
+        private Tensor PrepareNodeStage((int[] Starts, int[] Keep)? replay, ref int rows, ref int[] first, ref int[] counts, ref int[] starts)
+        {
+            CutNodeRows(replay, ref rows, ref first, ref counts, ref starts);
+            return NodeRowsLanding(rows, StreamWidth) ?? new Tensor(_allocator, DType.Float32, rows, StreamWidth);
+        }
+
+        /// <summary>A row replay whose layer an earlier node holds cut the rows there: the step's rows, first rows, counts and
+        /// starts become the kept ones.</summary>
+        private void CutNodeRows((int[] Starts, int[] Keep)? replay, ref int rows, ref int[] first, ref int[] counts, ref int[] starts)
+        {
             if (replay is { } plan && RowReplay.Active && LayerPlacement.FirstLayer > RowReplay.Layer)
             {
                 var keptFirst = new int[counts.Length];
@@ -185,7 +207,6 @@ namespace TensorSharp.Models
                 }
                 (rows, first, counts, starts) = (at, keptFirst, (int[])plan.Keep.Clone(), keptStarts);
             }
-            return ReceiveNodeRows(rows);
         }
 
         /// <summary>
@@ -196,7 +217,9 @@ namespace TensorSharp.Models
         /// copy into the tensor, a ~512-row prompt's 32 MB stream took 21-71 ms on the receiving node, on the critical path of
         /// every hand-off (GLM-5.3 Flash over two nodes of two A40s; the sender's write 5-8 ms; S10b).
         /// </summary>
-        private (Tensor Input, Tensor Carry, float[] Extra) ReceiveNodeRows(int rows)
+        /// <param name="into">The stream's tensor, made before the hand-off arrived (<see cref="PrepareNodeStage"/>; the caller's), or
+        /// null: one is made here. A hand-off into it must be the stream alone.</param>
+        private (Tensor Input, Tensor Carry, float[] Extra) ReceiveNodeRows(int rows, Tensor into = null)
         {
             var header = new float[NodeStageHeaderWords];
             int source = LayerPlacement.PreviousNode;
@@ -209,10 +232,13 @@ namespace TensorSharp.Models
                     $"extra {extraFloats}).");
             long streamFloats = (long)rows * width, carryFloats = (long)rows * carryWidth;
             long total = checked(streamFloats + carryFloats + Math.Max(0, extraFloats));
+            if (into != null && total != streamFloats)
+                throw new InvalidOperationException($"{Config.Architecture}: node {LayerPlacement.NodeId} traced its first stage for the stream alone, " +
+                    $"and node {source} sent a carry of {carryWidth} or an extra of {extraFloats} beside it.");
             Tensor input = null, carry = null;
             try
             {
-                input = total == streamFloats ? NodeRowsLanding(rows, width) : null;
+                input = into ?? (total == streamFloats ? NodeRowsLanding(rows, width) : null);
                 input ??= new Tensor(_allocator, DType.Float32, rows, width);
                 float[] extra = null;
                 if (total == streamFloats && total > 0 && HostAddressable(input))
@@ -244,7 +270,7 @@ namespace TensorSharp.Models
             }
             catch
             {
-                input?.Dispose();
+                if (into == null) input?.Dispose();
                 carry?.Dispose();
                 throw;
             }

@@ -688,6 +688,11 @@ namespace TensorSharp.Graph
         /// moe_weighted_reduction) runs as one kernel at every width. A family opts in where it measured it.</summary>
         public bool BackendFusions { get; }
 
+        /// <summary>The outputs every run of the program leaves on the device for the next stage (a whole-layer stage's rows,
+        /// <see cref="IGraphStageOutputs.DeviceOutputs"/>; <see cref="GraphProgramBuilder.MarkDeviceOutputs"/>), or null: an
+        /// executor that keeps them there needs no host memory for them. Part of the signature.</summary>
+        public int[] DeviceOutputs { get; init; }
+
         /// <summary>The tuning a <see cref="WideTokenProducts"/> program's family measured for it, as a backend-neutral key
         /// (<see cref="GraphWideTokenProfile"/>; part of the signature), or null: each backend's defaults. What it means on a
         /// backend is that backend's lowering policy, not the IR's.</summary>
@@ -706,6 +711,7 @@ namespace TensorSharp.Graph
         private ulong _s1 = 14695981039346656037UL, _s2 = 0x9E3779B97F4A7C15UL;
         private bool _signatureOnly;
         private bool _wideTokenProducts;
+        private int[] _deviceOutputs;
         private bool _q8Nvfp4Activations;
         private bool _backendFusions;
 
@@ -897,6 +903,15 @@ namespace TensorSharp.Graph
             return _outputs.Count - 1;
         }
 
+        /// <summary>Outputs <paramref name="outputs"/> stay on the device at every run of the program (<see cref="GraphProgram.DeviceOutputs"/>).
+        /// Part of the signature.</summary>
+        public void MarkDeviceOutputs(int[] outputs)
+        {
+            ArgumentNullException.ThrowIfNull(outputs);
+            Mix(13); Mix(outputs);
+            _deviceOutputs = (int[])outputs.Clone();
+        }
+
         /// <summary>The program's block-format products keep their activations in F32 (<see cref="GraphProgram.FloatProducts"/>).
         /// Set it before the first entry: it is part of the signature.</summary>
         public bool FloatProducts
@@ -920,6 +935,7 @@ namespace TensorSharp.Graph
                 backendFusions: _backendFusions)
             {
                 WideTokenProfile = _profile,
+                DeviceOutputs = _deviceOutputs,
             };
         }
     }

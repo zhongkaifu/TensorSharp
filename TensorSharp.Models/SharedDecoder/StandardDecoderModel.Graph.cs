@@ -1958,6 +1958,9 @@ namespace TensorSharp.Models
             result = null;
             int rows = (int)hidden.Sizes[0], stages = _mesh.Stages, hiddenSize = Config.HiddenSize;
             float[][] captures = request.CaptureLayers.Length > 0 ? new float[request.CaptureLayers.Length][] : null;
+            // The step's one-shot stage graphs, freed when the step ends (see the stage's finally below).
+            CachedGraph[] spent = null;
+            int freedEarly = 0;
             Tensor input = hidden, carry = null, extraDevice = null;
             float[] extra = null;
             object extraLayout = null;
@@ -1969,10 +1972,26 @@ namespace TensorSharp.Models
             {
                 // A node of a multi-node pipeline that does not embed: its first stage takes the previous node's hand-off
                 // (NodePipeline), and the node that does not run the head hands its last stage's output to the next node.
+                Action receive = null;
                 if (ReceivesNodeStage)
                 {
                     EnterStage(0);
-                    (input, carry, extra) = ReceiveNodeStage(replay, ref rows, ref first, ref counts, ref starts);
+                    if (!replayable && !_rankGraphs && PrebuildsNodeStage && !ReceiveNodeStageFirstForTests)
+                    {
+                        // A prompt step's hand-off of the stream alone lands in a tensor known before it arrives: the first stage's
+                        // one-shot graph is traced and built while the previous node computes, and the rows are received just before
+                        // its run (on two nodes of two A40s the receiving node traced and built after the hand-off arrived, on the
+                        // critical path; D96).
+                        input = PrepareNodeStage(replay, ref rows, ref first, ref counts, ref starts);
+                        Tensor landing = input;
+                        int handed = rows;
+                        receive = () =>
+                        {
+                            ReceiveNodeRows(handed, landing);
+                            NodeStagesBuiltBeforeHandOffForTests++;
+                        };
+                    }
+                    else (input, carry, extra) = ReceiveNodeStage(replay, ref rows, ref first, ref counts, ref starts);
                 }
                 for (int s = 0; s < stages; s++)
                 {
@@ -2081,7 +2100,7 @@ namespace TensorSharp.Models
                             shape: $"{request.Shape}|stage{s}" + (stageExtraDevice != null ? $"|x{stageExtraDevice.ElementCount()}" : ""),
                             advanceHidden: request.PositionTable == null ? stageInput : null,
                             advanceInputs: request.PositionTable == null && advancing.Count > 1 ? advancing.ToArray() : null,
-                            followDFlash: request.FollowDFlash);
+                            followDFlash: request.FollowDFlash, beforeRun: s == 0 ? receive : null);
                         outputs = stageOutputs;
                         owned = stageOwned;
                     }
@@ -2181,7 +2200,20 @@ namespace TensorSharp.Models
                     }
                     finally
                     {
-                        if (owned) graph.Dispose();
+                        // A one-shot stage graph is freed once the step's last stage ran, not after its own run: on ggml_cuda a
+                        // graph's free releases its packed inputs' device and page-locked buffers, which waits for the device, so
+                        // the host waited for each stage's device work before it traced and launched the next stage (GLM-5.3
+                        // Flash --layer-split 4 on four A40s: 30-41 ms a stage of a short prompt, 194-208 ms of a ~512-row one,
+                        // three times a step; D95).
+                        if (owned)
+                        {
+                            if (FreeStageGraphsAtOnceForTests)
+                            {
+                                graph.Dispose();
+                                if (s < stages - 1) freedEarly++;
+                            }
+                            else (spent ??= new CachedGraph[stages])[s] = graph;
+                        }
                     }
                 }
                 return true;
@@ -2192,6 +2224,9 @@ namespace TensorSharp.Models
                 carry?.Dispose();
                 extraDevice?.Dispose();
                 ReleaseHandedRows();
+                if (spent != null)
+                    foreach (CachedGraph stageGraph in spent) stageGraph?.Dispose();
+                StageGraphsFreedBeforeLastStageForTests = freedEarly;
                 _stageReplay = null;
                 EnterStage(0);
             }
@@ -2202,6 +2237,33 @@ namespace TensorSharp.Models
         /// <summary>Tests: a stage's rows pass to the next stage through the host (read back, managed arrays), as before the
         /// executors handed them over on the devices.</summary>
         internal bool StageHandOffOnHostForTests { get; set; }
+
+        /// <summary>Tests: a staged step frees each one-shot stage graph right after the graph's own run, as before D95 (the
+        /// host then waited for that stage's device work), not after the step's last stage ran.</summary>
+        internal bool FreeStageGraphsAtOnceForTests { get; set; }
+
+        /// <summary>Tests: the F32 values of compiled outputs the GGML executors of this model's devices kept no host array for
+        /// (they stay on the device at every run: a stage's rows for the next stage; D97).</summary>
+        internal long HostOutputFloatsSkippedForTests
+        {
+            get
+            {
+                long sum = 0;
+                var seen = new HashSet<IGraphExecutor>(ReferenceEqualityComparer.Instance);
+                foreach (IGraphExecutor e in _graphExecutors.Values)
+                    if (e is GgmlGraphExecutor ggml && seen.Add(e)) sum += ggml.HostOutputFloatsSkipped;
+                return sum;
+            }
+        }
+
+        /// <summary>Tests: how many one-shot stage graphs the last staged step freed before its last stage ran.</summary>
+        internal int StageGraphsFreedBeforeLastStageForTests { get; private set; }
+
+        /// <summary>Tests: a node receives its hand-off before it traces its first stage, as before D96.</summary>
+        internal bool ReceiveNodeStageFirstForTests { get; set; }
+
+        /// <summary>Tests: the prompt steps whose first stage this node traced and built before its hand-off arrived.</summary>
+        internal int NodeStagesBuiltBeforeHandOffForTests { get; private set; }
 
         /// <summary>The rows (and the family's carry) each stage's last run kept on its device for the next stage, by stage
         /// (<see cref="GraphStep.HandOffOutputs"/>): taken by whoever hands them over (<see cref="HandOffStage"/>).</summary>
@@ -2349,6 +2411,10 @@ namespace TensorSharp.Models
             return -1;
         }
 
+        /// <summary>Whether <see cref="EmitStageExtra"/> may emit values (a family that overrides it says so): a node then receives
+        /// the previous node's hand-off before it traces its first stage, whose trace reads them.</summary>
+        protected virtual bool HandsStageExtra => false;
+
         /// <summary>The previous stage's <see cref="EmitStageExtra"/> values for the step of the stage starting at layer
         /// <paramref name="from"/>. Default: none expected. A decode step run again a position on (an advance) traces nothing:
         /// the family's inputs made from these values read the new ones from <see cref="StageExtraOfRun"/> in their refills.</summary>
@@ -2402,7 +2468,7 @@ namespace TensorSharp.Models
         private protected CachedGraph RunTraced(int rows, Slot[] slots, int[] first, int[] counts, int[] starts, bool replayable,
             bool snapshots, int attentionFloor, Func<GraphStep, StepOutputs> emit, out StepOutputs outputs, out bool owned,
             bool deviceOutputs = false, string shape = null, Tensor advanceHidden = null, Tensor[] advanceInputs = null,
-            int[] attentionFloors = null, DFlashFollowPlan followDFlash = null, bool batchedTokenDecode = false)
+            int[] attentionFloors = null, DFlashFollowPlan followDFlash = null, bool batchedTokenDecode = false, Action beforeRun = null)
         {
             // The rows from each start on are written: the checkpoints sharing them past it go first (StandardDecoderModel.RowShares.cs).
             PrepareWrites(slots, starts);
@@ -2412,13 +2478,22 @@ namespace TensorSharp.Models
                        Drafting: shape != null && shape.StartsWith(DraftShapePrefix, StringComparison.Ordinal), StepSequences: counts.Length)
                    { BatchedTokenDecode = batchedTokenDecode }))
                 return RunTracedAs(rows, slots, first, counts, starts, replayable, snapshots, attentionFloor, emit, out outputs, out owned,
-                    deviceOutputs, shape, advanceHidden, advanceInputs, attentionFloors, followDFlash);
+                    deviceOutputs, shape, advanceHidden, advanceInputs, attentionFloors, followDFlash, beforeRun);
         }
 
+        /// <param name="beforeRun">Called once before anything of the step runs (after its trace and build where those come
+        /// first): what makes the step's inputs' values (a node's hand-off received into its first stage's input).</param>
         private CachedGraph RunTracedAs(int rows, Slot[] slots, int[] first, int[] counts, int[] starts, bool replayable,
             bool snapshots, int attentionFloor, Func<GraphStep, StepOutputs> emit, out StepOutputs outputs, out bool owned,
-            bool deviceOutputs, string shape, Tensor advanceHidden, Tensor[] advanceInputs, int[] attentionFloors, DFlashFollowPlan followDFlash)
+            bool deviceOutputs, string shape, Tensor advanceHidden, Tensor[] advanceInputs, int[] attentionFloors, DFlashFollowPlan followDFlash,
+            Action beforeRun = null)
         {
+            void Ready()
+            {
+                Action ready = beforeRun;
+                beforeRun = null;
+                ready?.Invoke();
+            }
             GraphStep step = null;
             CachedGraph graph = null;
             owned = false;
@@ -2433,9 +2508,12 @@ namespace TensorSharp.Models
                 && counts[0] <= MaxAdvancedWindowRows && Array.TrueForAll(counts, c => c == counts[0]) && (counts[0] > 1 || !snapshots);
             string replayShape = advance && (counts[0] > 1 || snapshots) ? $"{shape}|w{counts[0]}|{(snapshots ? "s" : "")}" : shape;
             if (StepAdapter != null) replayShape += StepLoraKey;
-            if (advance && TryAdvanceDecode(slots, starts, attentionFloor, attentionFloors, replayShape, advancing, followDFlash,
-                    out graph, out outputs))
-                return graph;
+            if (advance)
+            {
+                Ready();
+                if (TryAdvanceDecode(slots, starts, attentionFloor, attentionFloors, replayShape, advancing, followDFlash, out graph, out outputs))
+                    return graph;
+            }
             try
             {
                 // An executor whose plans do not replay records every step once (no signature pass); a
@@ -2464,6 +2542,7 @@ namespace TensorSharp.Models
                             { AttentionFloor = attentionFloor, AttentionFloors = attentionFloors, Sink = stream };
                         StepOutputs emitted = default;
                         GraphStep streamed = step;
+                        Ready();
                         bool ok = stream.Execute(() =>
                         {
                             emitted = emit(streamed);
@@ -2516,6 +2595,7 @@ namespace TensorSharp.Models
                     }
                 }
 
+                Ready();
                 // A decode step whose plan an earlier request recorded over this slot replays that recording.
                 if (advance && !owned && step.Advanceable && (_parkedRecordings.Count > 0 || _decodeReplays.ContainsKey(replayShape ?? ""))
                     && TryRunParked(step, graph, outputs, slots, starts, attentionFloor, replayShape, followDFlash))
@@ -6908,7 +6988,19 @@ namespace TensorSharp.Models
             /// its rows, then the family's carry where it has one; null where the step hands nothing over that way (the last
             /// stage, a backend whose rows pass through the host). Set by the emission (<see cref="EmitStep(GraphStep, Tensor,
             /// GraphRequest, int, int, bool, Tensor)"/>).</summary>
-            internal int[] HandOffOutputs { get; set; }
+            internal int[] HandOffOutputs
+            {
+                get => _handOffOutputs;
+                set
+                {
+                    _handOffOutputs = value;
+                    // Kept on the device at every run (GraphStep.Run): the program says so, and an executor keeps no host memory
+                    // for them (a ~512-row GLM-5.3 Flash stage's streams are a 33.5 MB array a stage a step otherwise; D97).
+                    if (value != null) _b.MarkDeviceOutputs(KeptOutputs(value));
+                }
+            }
+
+            private int[] _handOffOutputs;
 
             /// <summary>The family's description of this step's stage extra (<see cref="StageExtraOnDevice"/>), handed on with it.</summary>
             internal object StageExtraLayout { get; set; }

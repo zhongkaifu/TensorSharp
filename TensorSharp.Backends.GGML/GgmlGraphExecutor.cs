@@ -257,6 +257,12 @@ namespace TensorSharp.GGML
         /// <summary>Compiled cache-store regions served by the batched kernel.</summary>
         public long BatchedDecodeKvStoresServed => Interlocked.Read(ref _batchedDecodeKvStoresServed);
 
+        private long _hostOutputFloatsSkipped;
+
+        /// <summary>F32 values of compiled outputs that stay on the device at every run (<see cref="GraphProgram.DeviceOutputs"/>), for
+        /// which no host array was made.</summary>
+        public long HostOutputFloatsSkipped => Interlocked.Read(ref _hostOutputFloatsSkipped);
+
         private long _deltaNetDecodeRegionsServed;
         private long _packedDeltaNetDecodeRegionsServed;
         private long _deltaNetPrefillRegionsServed;
@@ -392,6 +398,16 @@ namespace TensorSharp.GGML
                             break;
                         case GraphNodeKind.FusedEnd: g.FusedEnd(n.Srcs); break;
                         case GraphNodeKind.Output:
+                            if (program.DeviceOutputs is { } device && Array.IndexOf(device, outputs.Count) >= 0)
+                            {
+                                // Kept on the device at every run for the next stage: no host memory (the native graph reads nothing
+                                // back into it). A ~512-row GLM-5.3 Flash stage's streams were a fresh 33.5 MB array a stage a step,
+                                // zeroed, and about one gen2 collection a stage (D97).
+                                outputs.Add(Array.Empty<float>());
+                                g.Output(n.Node, IntPtr.Zero, 0);
+                                Interlocked.Add(ref _hostOutputFloatsSkipped, n.Bytes);
+                                break;
+                            }
                             var values = new float[n.Bytes];
                             GCHandle pin = GCHandle.Alloc(values, GCHandleType.Pinned);
                             outputs.Add(values);
@@ -400,7 +416,7 @@ namespace TensorSharp.GGML
                             break;
                     }
                 }
-                return new Plan(g, outputs.ToArray(), pins.ToArray(), served, lowered);
+                return new Plan(g, outputs.ToArray(), pins.ToArray(), served, lowered, program.OutputFloats, program.DeviceOutputs);
             }
             catch
             {
@@ -570,11 +586,18 @@ namespace TensorSharp.GGML
             private readonly GgmlGraph _graph;
             private readonly GCHandle[] _pins;
 
-            public Plan(GgmlGraph graph, float[][] outputs, GCHandle[] pins, int servedRegions, int loweredRegions)
+            /// <summary>Each output's F32 values (an output kept on the device has no host array), and the outputs every run keeps.</summary>
+            private readonly long[] _outputFloats;
+            private readonly int[] _deviceOnly;
+
+            public Plan(GgmlGraph graph, float[][] outputs, GCHandle[] pins, int servedRegions, int loweredRegions, long[] outputFloats,
+                int[] deviceOnly)
             {
                 _graph = graph;
                 Outputs = outputs;
                 _pins = pins;
+                _outputFloats = outputFloats;
+                _deviceOnly = deviceOnly;
                 ServedRegions = servedRegions;
                 LoweredRegions = loweredRegions;
             }
@@ -593,6 +616,10 @@ namespace TensorSharp.GGML
             internal void PrepareRun()
             {
                 int[] kept = _deviceOutputs ?? Array.Empty<int>();
+                if (_deviceOnly != null)
+                    foreach (int o in _deviceOnly)
+                        if (Array.IndexOf(kept, o) < 0)
+                            throw new InvalidOperationException($"ggml plan output {o} was compiled to stay on the device, and this run reads it back.");
                 if (!kept.AsSpan().SequenceEqual(_nativeKept))
                 {
                     _graph.KeepOutputs(kept);
@@ -628,7 +655,7 @@ namespace TensorSharp.GGML
             {
                 if (_lastKept == null || Array.IndexOf(_lastKept, index) < 0)
                     throw new InvalidOperationException($"ggml plan output {index} was read back to the host, not kept on the device.");
-                long count = Outputs[index].LongLength;
+                long count = _outputFloats[index];
                 var storage = new GgmlKeptOutputStorage(null, _graph, index, count);
                 try { return new Tensor(new[] { count }, new[] { 1L }, storage, 0); }
                 finally { storage.Release(); }

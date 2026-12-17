@@ -285,6 +285,8 @@ namespace TensorSharp.Models
             => StageExtraLayoutOfRun is List<ExtraGroup> run && index < run.Count && run[index] is var g && g.Source == traced.Source
                && g.Sequence == traced.Sequence && g.Records == traced.Records && g.Offset == traced.Offset ? g : null;
 
+        protected override bool HandsStageExtra => true;
+
         protected override int EmitStageExtra(GraphStep step, out long floats)
         {
             floats = 0;
