@@ -29,4 +29,13 @@ public interface ILayerSplitGroup : ITensorParallelGroup
 
     /// <summary>Receive exactly <paramref name="count"/> lossless 32-bit words.</summary>
     void Receive(float[] buffer, int count, int source);
+
+    /// <summary>Receive exactly <paramref name="destination"/>'s length of lossless 32-bit words into it (a host tensor's own
+    /// memory: a transport that can writes them there, with no array between; by default through one).</summary>
+    void Receive(Span<float> destination, int source)
+    {
+        var values = new float[destination.Length];
+        Receive(values, values.Length, source);
+        values.CopyTo(destination);
+    }
 }

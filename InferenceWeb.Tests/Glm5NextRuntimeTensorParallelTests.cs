@@ -380,6 +380,28 @@ public sealed class Glm5NextRuntimeTensorParallelTests(ITestOutputHelper output)
         output.WriteLine($"{caseName} two nodes ({mode}): {local.Outputs.Count} outputs bit-equal to one process");
     }
 
+    /// <summary>
+    /// A long prompt over the nodes of a multi-node layer split pipelines over every node's stages (S10b, D90: each node's own
+    /// wavefronts, a chunk crossing to the next node as it leaves the node's last stage; before, the prompt ran through the nodes
+    /// one after another, the other nodes idle) and answers as one device taking the same chunks one after another, bit for bit:
+    /// the hyper-connection streams cross the nodes chunk by chunk, through the slot API (the engine's lone prompt step) and
+    /// through Forward (a refill on every node).
+    /// </summary>
+    [Theory]
+    [InlineData("g5n", "1x1,1x1", true)]
+    [InlineData("g5n", "2x1,2x1", false)]
+    [InlineData("g5n-f32", "1x1,2x1", true)]
+    public void APipelinedPromptOverNodesIsOneDeviceChunkAfterChunk(string fixture, string shapes, bool slots)
+    {
+        string path = Glm5NextGoldens.WriteFixture(fixture, _dir);
+        IDisposable Settings() => KvCacheDtypeConfig.ForCurrentFlowInTests(Glm5NextRuntimeGoldensTests.CacheDtype(BackendType.Cpu));
+        using var harness = new MultiNodeGraphPipelineTests(output);
+        harness.AssertPipelinedPromptOverNodes($"{fixture} {(slots ? "slot" : "forward")} route", path, shapes,
+            p => GlmDsaArchitecture.CreateRuntimeModel(p, BackendType.Cpu),
+            (p, group) => GlmDsaArchitecture.CreateRuntimeModel(p, BackendType.Cpu, 1, group),
+            Settings, Glm5NextGoldens.Tokens(100, 0x7F4A7C15u), slots);
+    }
+
     /// <summary>The hybrid (2 whole-layer stages of 2 ranks) on the managed backend, by the same rules.</summary>
     [Theory]
     [InlineData("g5n-f32/sparse")]

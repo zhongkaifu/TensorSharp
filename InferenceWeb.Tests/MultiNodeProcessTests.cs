@@ -88,6 +88,56 @@ public sealed class MultiNodeProcessTests(ITestOutputHelper output) : IDisposabl
     // ---------------------------------------------------------------- ggml_cuda processes (S10b)
 
     /// <summary>
+    /// A prompt over two ggml_cuda processes of one stage each pipelines over the nodes (S10b, D90: each process its own
+    /// wavefronts, a 16-row chunk crossing to the next process as it leaves the first's stage; before, the prompt ran whole
+    /// through one process and then the other) and answers as one device taking the same chunks one after another, bit for
+    /// bit: the refill route (a prompt in one Forward call), then three greedy steps; with YOCO the node holding the replay
+    /// layer cuts each chunk's rows.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APipelinedPromptOverProcessesIsOneDeviceChunkAfterChunkOnGgmlCuda(bool yoco)
+    {
+        int chunk = MultiNodeGraphPipelineTests.PipelinedChunk;
+        MultiNodeHarness.Spec nodes = LayerSplit("v41/decode", BackendType.GgmlCuda, yoco) with { PromptChunk = chunk };
+        int[] prompt = DeepSeekGoldens.Tokens(100, 0x7F4A7C15u);
+        List<float[]> one;
+        using (MultiNodeHarness.Settings(nodes))
+        {
+            try
+            {
+                using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(nodes.Model, nodes.Backend);
+                ((StandardDecoderModel)model).PromptChunkTokensForTests = chunk;
+                one = MultiNodeGraphPipelineTests.PipelinedPromptScript(model, prompt, slots: false, whole: false);
+            }
+            finally { Reset(); }
+        }
+        int wavefronts = -1;
+        List<float[]> placed;
+        string log;
+        try
+        {
+            placed = MultiNodeHarness.RunWithWorkerProcesses(nodes, _dir, driver =>
+            {
+                List<float[]> rows = MultiNodeGraphPipelineTests.PipelinedPromptScript(driver, prompt, slots: false, whole: true);
+                wavefronts = ((StandardDecoderModel)driver).PipelinedWavefronts;
+                return rows;
+            }, out log);
+        }
+        finally { Reset(); }
+        output.WriteLine(log);
+        // The driver's one stage runs a wavefront a chunk.
+        Assert.Equal((prompt.Length - 1 + chunk - 1) / chunk, wavefronts);
+        Assert.Equal(one.Count, placed.Count);
+        for (int i = 0; i < one.Count; i++)
+            Assert.True(one[i].AsSpan().SequenceEqual(placed[i]),
+                $"v41{(yoco ? "@yoco" : "")} on ggml_cuda: logits {i} differ (max |d| {one[i].Zip(placed[i], (a, b) => Math.Abs(a - b)).Max():E2})");
+        output.WriteLine($"v41{(yoco ? "@yoco" : "")} on ggml_cuda over 2 processes: a {prompt.Length}-token prompt in {wavefronts} wavefronts, " +
+            $"{one.Count} logit rows bit-equal to one device's chunks one after another");
+    }
+
+    /// <summary>
     /// Each ggml_cuda process of a multi-node layer split uploads the routed experts of its own layers at load, read from the
     /// model files (S10b, D91): before any step every MoE layer the driver owns holds its stacks on the device, and it holds
     /// none of the other node's layers. Before, a node's experts were bound by the first step that read them, copied out of

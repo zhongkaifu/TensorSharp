@@ -102,6 +102,8 @@ public sealed class DistributedLayerSplitGroup : ILayerSplitGroup, INestedTensor
         ValidateBuffer(buffer, count);
         _tcp.ReceiveTensor(buffer.AsSpan(0, count), source);
     }
+    /// <summary>Straight into <paramref name="destination"/> (a stage hand-off into its tensor's host memory).</summary>
+    public void Receive(Span<float> destination, int source) => _tcp.ReceiveTensor(destination, source);
     private static void ValidateBuffer(float[] buffer, int count)
     {
         ArgumentNullException.ThrowIfNull(buffer);

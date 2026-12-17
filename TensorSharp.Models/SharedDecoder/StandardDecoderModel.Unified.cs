@@ -125,7 +125,9 @@ namespace TensorSharp.Models
         private int PipelinedSoloStep(int remaining, int own)
         {
             _pipelinedSoloFallbackRows = 0;
-            if (remaining <= 0 || _promptsFollowed || _backend == BackendType.Mlx) return own;
+            // A multi-node pipeline keeps the scheduler's steps (each pipelined over the nodes' stages): the fallback below is the
+            // driver's alone (the engine asks it), where every node must run the steps the driver runs.
+            if (remaining <= 0 || _promptsFollowed || _backend == BackendType.Mlx || IsMultiNodePipeline) return own;
             if (_backend == BackendType.Cuda)
             {
                 if (own <= 0) return own;   // the remainder fits one step of its own
