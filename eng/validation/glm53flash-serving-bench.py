@@ -601,8 +601,7 @@ def main():
     ap.add_argument("--dotnet", default="dotnet")
     ap.add_argument("--server-dll", default="TensorSharp.Server.Host.dll",
                     help="the host in TREE/TensorSharp.Server.Host/bin: the shipped server (a tree before the switch, main "
-                         "94e7ffdc: the legacy; since stage S10: the runtime family except on the held lanes), or "
-                         "Glm5NextRuntimeHost.dll (the runtime family on every lane, the held ones included)")
+                         "94e7ffdc: the legacy; since stage S10: the runtime family)")
     ap.add_argument("--quick", action="store_true", help="a smoke run of every phase at a fraction of its size")
     ap.add_argument("--mmproj", default="", help="the vision companion GGUF (the vision session)")
     ap.add_argument("--media", default="", help="a labeled image manifest (the vision session)")

@@ -92,7 +92,6 @@ namespace TensorSharp.Models
         internal static LaneHold HoldFor(ModelCreateContext context)
         {
             ArgumentNullException.ThrowIfNull(context);
-            if (FlashDescriptorBuildsTheRuntimeFamily) return null;
             LaneHold hold = LegacyHolds.FirstOrDefault(h => h.Covers(context));
             return hold != null && LegacyServes(context) ? hold : null;
         }
@@ -180,21 +179,6 @@ namespace TensorSharp.Models
         internal static ModelBase CreateRuntimeModel(ModelCreateContext context)
             => CreateRuntimeModel(context.GgufPath, context.Backend, context.TpDegree, context.TpGroup, context.LayerSplitDegree,
                 context.Speculation);
-
-        /// <summary>
-        /// The oracle seam between the switch (stage S10) and the legacy's deletion (S11): the legacy GLM-5.3 Flash model
-        /// (<see cref="GlmDsaModel"/>) loaded as the loader loaded it before the switch, under its own contract
-        /// (<see cref="LegacyFlashDescriptor"/>: placement checks, expert offload, the ggml_cpu loopback ranks), for the frozen
-        /// goldens' self-checks and the tests that measure the legacy as their reference. No host reaches it.
-        /// </summary>
-        internal static ModelBase CreateLegacyModel(string ggufPath, BackendType backend, int tpDegree = 1, int layerSplitDegree = 1)
-            => ModelBase.CreateWithArchitectureForTests(LegacyFlashDescriptor, ggufPath, backend, tpDegree, layerSplitDegree);
-
-        /// <summary>A validation tool's seam (eng/validation/Glm5NextRuntimeHost): set, the <c>glm5next</c> descriptor builds the
-        /// runtime family on every lane, the held ones included (<see cref="LegacyHolds"/>), so a held lane's gates can be measured
-        /// through the real hosts. No option, switch or environment variable of the shipped hosts reaches it; stage S11 deletes
-        /// it with the holds.</summary>
-        internal static volatile bool FlashDescriptorBuildsTheRuntimeFamily;
 
         private static ModelBase Create(ModelCreateContext context)
         {

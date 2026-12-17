@@ -12,13 +12,17 @@
 // TSGgml_GlmRewind's result, so ModelBase.TryTruncateKVCache - the form every
 // caller with a re-prefill fallback uses - answered true while the native head
 // stayed where it was. The caller then decoded the rest of the turn at positions
-// it believed it had dropped. The native side refuses a target past the head, any
-// glm5next rewind other than to 0 or to the head (the KDA recurrence cannot go
-// back), and any rewind on a slot whose KDA restore failed.
+// it believed it had dropped. The native side refuses a target past the head.
 //
-// These use the synthetic checkpoints from GlmDsaSyntheticModelBuilder on the ggml
-// CPU backend, which is the native executor (TS_GLM_NATIVE unset), so they need no
-// model download.
+// GLM-5.3 Flash (glm5next) runs on the shared decoder runtime (Glm5NextRuntimeModel,
+// docs/design/glm53flash-unified.md; its rows here were rewritten for it at stage
+// S11): its KDA states truncate only to the cache's length or to zero, a refusal
+// changes nothing, and the void form throws instead of returning with a stale head
+// (prefix reuse rewinds it by checkpoint, above this API).
+//
+// These use the synthetic checkpoints from GlmDsaSyntheticModelBuilder (glm-dsa on
+// the ggml CPU backend, which is the native executor with TS_GLM_NATIVE unset), so
+// they need no model download.
 using TensorSharp;
 using TensorSharp.Models;
 using TensorSharp.Runtime;
@@ -49,9 +53,10 @@ public sealed class GlmTruncateRefusalTests : IDisposable
     private ModelBase LoadGlmDsa() =>
         ModelBase.Create(GlmDsaSyntheticModelBuilder.Write(Path.Combine(_dir, "dsa.gguf")), BackendType.GgmlCpu);
 
-    private ModelBase LoadGlm5Next() =>
-        GlmDsaArchitecture.CreateLegacyModel(GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture(
-            Path.Combine(_dir, "next.gguf"), numHeads: 4, quantizeAttentionOutput: false, numLayers: 2), BackendType.GgmlCpu);
+    private ModelBase LoadGlm5Next(string executor) =>
+        GlmDsaArchitecture.CreateRuntimeModel(GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture(
+            Path.Combine(_dir, "next.gguf"), numHeads: 4, quantizeAttentionOutput: false, numLayers: 2),
+            executor == "managed" ? BackendType.Cpu : TestGates.PinnedGgmlBackend);
 
     [GgmlFact(BackendType.GgmlCpu)]
     public void GlmDsa_NativeRefusal_IsReportedAndLeavesTheHead()
@@ -86,10 +91,14 @@ public sealed class GlmTruncateRefusalTests : IDisposable
         Assert.Equal(cold, resumed);
     }
 
-    [GgmlFact(BackendType.GgmlCpu)]
-    public void Glm5Next_NativeRefusesAMidSequenceRewind_AndTheTrunkIsUntouched()
+    [PinnedGgmlNarrowKdaFact]
+    public void Glm5Next_AMidSequenceRewindIsRefused_AndTheTrunkIsUntouched_PinnedGgml() => Glm5Next_AMidSequenceRewindIsRefused_AndTheTrunkIsUntouched("ggml");
+
+    [Theory]
+    [InlineData("managed")]
+    public void Glm5Next_AMidSequenceRewindIsRefused_AndTheTrunkIsUntouched(string executor)
     {
-        using var model = LoadGlm5Next();
+        using var model = LoadGlm5Next(executor);
         Assert.Equal("glm5next", model.Config.Architecture);
         model.ResetKVCache();
         model.ForwardRefill(Prompt);
@@ -97,6 +106,7 @@ public sealed class GlmTruncateRefusalTests : IDisposable
 
         model.ResetKVCache();
         model.ForwardRefill(Prompt);
+        Assert.False(model.CanTruncateKVCache(Prompt.Length, Prompt.Length - 3));
         Assert.False(model.TryTruncateKVCache(Prompt.Length - 3));
         Assert.Equal(Prompt.Length, model.CacheSeqLen);
 
@@ -104,26 +114,36 @@ public sealed class GlmTruncateRefusalTests : IDisposable
         Assert.Equal(expected, model.Forward(new[] { 70 }));
     }
 
-    [GgmlFact(BackendType.GgmlCpu)]
-    public void Glm5Next_RewindToTheHeadOrToZero_IsStillAccepted()
+    [PinnedGgmlNarrowKdaFact]
+    public void Glm5Next_RewindToTheHeadOrToZero_IsStillAccepted_PinnedGgml() => Glm5Next_RewindToTheHeadOrToZero_IsStillAccepted("ggml");
+
+    [Theory]
+    [InlineData("managed")]
+    public void Glm5Next_RewindToTheHeadOrToZero_IsStillAccepted(string executor)
     {
-        using var model = LoadGlm5Next();
+        using var model = LoadGlm5Next(executor);
         model.ResetKVCache();
-        model.ForwardRefill(Prompt);
+        float[] cold = (float[])model.ForwardRefill(Prompt).Clone();
         Assert.True(model.TryTruncateKVCache(Prompt.Length));
         Assert.Equal(Prompt.Length, model.CacheSeqLen);
         Assert.True(model.TryTruncateKVCache(0));
         Assert.Equal(0, model.CacheSeqLen);
+        // From zero the KDA states start over: the prompt answers as it did cold.
+        Assert.Equal(cold, model.ForwardRefill(Prompt));
     }
 
-    [GgmlFact(BackendType.GgmlCpu)]
-    public void Glm_VoidTruncate_ThrowsOnARefusal_InsteadOfReturningWithAStaleHead()
+    [PinnedGgmlNarrowKdaFact]
+    public void Glm5Next_VoidTruncate_ThrowsOnARefusal_InsteadOfReturningWithAStaleHead_PinnedGgml() => Glm5Next_VoidTruncate_ThrowsOnARefusal_InsteadOfReturningWithAStaleHead("ggml");
+
+    [Theory]
+    [InlineData("managed")]
+    public void Glm5Next_VoidTruncate_ThrowsOnARefusal_InsteadOfReturningWithAStaleHead(string executor)
     {
-        using var model = LoadGlm5Next();
+        using var model = LoadGlm5Next(executor);
         model.ResetKVCache();
         model.ForwardRefill(Prompt);
-        var refused = Assert.Throws<InvalidOperationException>(() => model.TruncateKVCache(Prompt.Length - 3));
-        Assert.Contains("TryTruncateKVCache", refused.Message);
+        var refused = Assert.Throws<NotSupportedException>(() => model.TruncateKVCache(Prompt.Length - 3));
+        Assert.Contains("truncates only to its length or to zero", refused.Message);
         Assert.Equal(Prompt.Length, model.CacheSeqLen);
     }
 }

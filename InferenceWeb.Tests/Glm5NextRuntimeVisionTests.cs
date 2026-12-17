@@ -43,6 +43,40 @@ namespace InferenceWeb.Tests;
 /// </summary>
 public sealed class Glm5NextRuntimeVisionTests(ITestOutputHelper output) : IDisposable
 {
+    /// <summary>The tower's precision policy candidates by name: the shipped default for the backend and its variants.</summary>
+    internal static QwenVLVisionTower.GlmOcrPolicy PolicyOf(string name, BackendType backend)
+    {
+        var d = QwenVLVisionTower.GlmOcrPolicy.For(backend);
+        return name switch
+        {
+            "default" => d,
+            "halfkv" => d with { HalfKv = true },
+            "f32kv" => d with { HalfKv = false },
+            "file" => d with { F32Weights = false },
+            "f32" => d with { F32Weights = true },
+            "file-halfkv" => d with { F32Weights = false, HalfKv = true },
+            "f32-operands" => d with { ProductAccumulation = NetworkBuilder.PrecisionF32Value, ProductOperands = NetworkBuilder.PrecisionF32Value },
+            // ggml_cuda: the legacy's arithmetic (ggml's own F32 products, the attention as F32-accumulated products); the shipped
+            // default there since D27.
+            "legacy" => new QwenVLVisionTower.GlmOcrPolicy { AttentionByProducts = true },
+            // ggml_cuda: every product and the attention's two products exact F32 (Gemma 4's; the default until D27).
+            "exact" => new QwenVLVisionTower.GlmOcrPolicy
+            {
+                AttentionByProducts = true, AttentionProductOperands = GraphProductPrecision.F32Operands,
+                ProductAccumulation = NetworkBuilder.PrecisionF32Value, ProductOperands = NetworkBuilder.PrecisionF32Value,
+            },
+            // ggml_cuda: the Qwen-VL towers' (F16 operands, F32 sums; TensorSharp's tensor-core attention; BF16 as F16).
+            "tensor-cores" => new QwenVLVisionTower.GlmOcrPolicy
+            {
+                F32Weights = false, BFloat16AsF16 = true, AttentionPrecision = GraphAttentionPrecision.TensorCores,
+                ProductAccumulation = NetworkBuilder.PrecisionF32Value, ProductOperands = NetworkBuilder.PrecisionF16Value,
+            },
+            // MLX: F32 weights as they are (no nearest-TF32 rounding).
+            "plain" => d with { NearestTf32 = false },
+            _ => throw new ArgumentOutOfRangeException(nameof(name), name, "an unknown policy candidate"),
+        };
+    }
+
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ts-glm5next-vision-" + Guid.NewGuid().ToString("N"));
 
     public void Dispose()
@@ -173,9 +207,9 @@ public sealed class Glm5NextRuntimeVisionTests(ITestOutputHelper output) : IDisp
     public void TowerOnDirectCudaMatchesFrozenLegacy(string caseName) => VerifyTower(output, BackendType.Cuda, caseName, _dir);
 
     /// <summary>
-    /// The tower's precision candidates (<see cref="Glm5NextVisionSpeedTests.PolicyOf"/>) against the frozen legacy rows, printed
-    /// with the gate's verdict and never asserted (Bench): the accuracy half of choosing a backend's policy, the encode-time
-    /// benches the other.
+    /// The tower's precision candidates (<see cref="PolicyOf"/>) against the frozen legacy rows, printed
+    /// with the gate's verdict and never asserted (Bench): the accuracy half of choosing a backend's policy (the encode-time half
+    /// was an ABBA against the legacy encoder, deleted with it at stage S11).
     /// </summary>
     [Trait("Category", "Bench")]
     [GgmlTheory(BackendType.GgmlCpu)]
@@ -203,7 +237,7 @@ public sealed class Glm5NextRuntimeVisionTests(ITestOutputHelper output) : IDisp
     {
         foreach (string caseName in Glm5NextVisionGoldens.Cases.Where(c => !c.IsTower).Select(c => c.Name))
         {
-            try { VerifyAnswers(output, BackendType.GgmlMetal, caseName, _dir, Glm5NextVisionSpeedTests.PolicyOf(policy, BackendType.GgmlMetal)); }
+            try { VerifyAnswers(output, BackendType.GgmlMetal, caseName, _dir, PolicyOf(policy, BackendType.GgmlMetal)); }
             catch (Exception e) when (e is Xunit.Sdk.XunitException) { output.WriteLine($"  -> the gate would FAIL: {e.Message.Split('\n')[0]}"); }
         }
     }
@@ -212,7 +246,7 @@ public sealed class Glm5NextRuntimeVisionTests(ITestOutputHelper output) : IDisp
     {
         foreach (string caseName in Glm5NextVisionGoldens.Cases.Where(c => c.IsTower).Select(c => c.Name))
         {
-            try { VerifyTower(output, backend, caseName, _dir, Glm5NextVisionSpeedTests.PolicyOf(policy, backend)); }
+            try { VerifyTower(output, backend, caseName, _dir, PolicyOf(policy, backend)); }
             catch (Exception e) when (e is Xunit.Sdk.XunitException) { output.WriteLine($"  -> the gate would FAIL: {e.Message.Split('\n')[0]}"); }
         }
     }

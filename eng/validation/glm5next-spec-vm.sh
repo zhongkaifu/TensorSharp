@@ -9,13 +9,13 @@
 #      KDA commit against snapshots, the NextN step against its float64 reference - minutes, no weights;
 #   2. in process on real weights, ggml_cuda (whole-layer stages over every visible GPU):
 #      Glm5NextRuntimeRealWeightSpeculationTests - plain vs n-gram vs NextN greedy, ABBA x 3 on one load (decode tok/s,
-#      acceptance, tokens a verify step, streams lossless up to a 0.05-nat near-tie), the engine at C = 1 and C = 4, and the
-#      legacy's own plain and n-gram arms on the same prompts (§6.2's n-gram band and acceptance within 2 points);
+#      acceptance, tokens a verify step, streams lossless up to a 0.05-nat near-tie), the engine at C = 1 and C = 4 (the legacy's
+#      own in-process arm was deleted with the legacy at stage S11; its numbers are section 7.6's record);
 #   3. the same on the CUDA graph executor (--backend cuda; TS_TEST_GLM53_SPEC_BACKEND=cuda), unless --skip-cuda;
-#   4. through the real server (unless --skip-server): eng/validation/Glm5NextRuntimeHost (the runtime family through the
-#      descriptor seam) with --spec --spec-type ngram and --spec --spec-type draft-head, and TensorSharp.Server.Host (the legacy)
-#      with --spec --spec-type ngram, each driven by eng/concurrent-spec-bench.py at C = 1, 2, 4 (decode tok/s summed, wave tok/s,
-#      the server's speculative stats).
+#   4. through the real server (unless --skip-server): this tree's TensorSharp.Server.Host (the runtime family: the glm5next
+#      descriptor builds it since stage S10) with --spec --spec-type ngram and --spec --spec-type draft-head, and the legacy's
+#      server (--legacy-dll: a build before the switch, main 94e7ffdc) with --spec --spec-type ngram, each driven by
+#      eng/concurrent-spec-bench.py at C = 1, 2, 4 (decode tok/s summed, wave tok/s, the server's speculative stats).
 #
 # Magnitude's MTP on the same GGUF (decision D13's context, not a gate): Magnitude reads GGUF too; the Magnitude A/B harness of
 # the magnitude-port campaign (its eng/queue.sh on the VM, /workspace/mag) runs its MTP arm on this file with the same four
@@ -23,16 +23,16 @@
 #
 # Usage: eng/validation/glm5next-spec-vm.sh --model PATH [--layer-split 4] [--ctx 16384] [--port 5121] [--max-tokens 256]
 #            [--out artifacts/glm53/s5-vm] [--skip-synthetic] [--skip-inproc] [--skip-cuda] [--skip-server] [--skip-legacy]
+#            [--legacy-dll PATH (the legacy server arm; without it the arm is skipped)]
 # --model is the first shard of the GGUF (D6: UD-Q3_K_XL). Build first (the hosts' output directory holds the native libraries):
 #   TENSORSHARP_GGML_NO_UPDATE=1 dotnet build InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release -nodeReuse:false
 #   TENSORSHARP_GGML_NO_UPDATE=1 dotnet build TensorSharp.Server.Host -c Release
-#   TENSORSHARP_GGML_NO_UPDATE=1 dotnet build eng/validation/Glm5NextRuntimeHost -c Release -o TensorSharp.Server.Host/bin
 # Logs and reports stay in the ignored --out directory. Record the ggml revision (bb877c0c), the driver and the file's sha256.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 MODEL=""; SPLIT=4; CTX=16384; PORT=5121; MAXTOK=256; OUT=$ROOT/artifacts/glm53/s5-vm
-SYNTH=1; INPROC=1; CUDA=1; SERVER=1; LEGACY=1
+SYNTH=1; INPROC=1; CUDA=1; SERVER=1; LEGACY=1; LEGACYDLL=""
 die() { echo "glm5next-spec-vm: $*" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -47,7 +47,8 @@ while [[ $# -gt 0 ]]; do
     --skip-cuda) CUDA=0; shift ;;
     --skip-server) SERVER=0; shift ;;
     --skip-legacy) LEGACY=0; shift ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    --legacy-dll) LEGACYDLL=$2; shift 2 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) die "unknown option $1" ;;
   esac
 done
@@ -73,16 +74,20 @@ tests() { # name, filter, extra env
   "FullyQualifiedName~Glm5NextRuntimeSpeculationTests|FullyQualifiedName~Glm5NextRuntimeConformanceTests|FullyQualifiedName~Glm5NextRuntimeGoldensTests"
 (( INPROC )) && tests realweights-ggml-cuda "FullyQualifiedName~Glm5NextRuntimeRealWeightSpeculationTests" \
   TS_TEST_GLM53_GGUF="$MODEL" MAX_CONTEXT="$CTX"
-(( CUDA )) && tests realweights-cuda "FullyQualifiedName~Glm5NextRuntimeRealWeightSpeculationTests&FullyQualifiedName!~Legacy" \
+(( CUDA )) && tests realweights-cuda "FullyQualifiedName~Glm5NextRuntimeRealWeightSpeculationTests" \
   TS_TEST_GLM53_GGUF="$MODEL" MAX_CONTEXT="$CTX" TS_TEST_GLM53_SPEC_BACKEND=cuda
 
 if (( SERVER )); then
   HOSTDIR=$ROOT/TensorSharp.Server.Host/bin
-  [[ -f "$HOSTDIR/TensorSharp.Server.Host.dll" && -f "$HOSTDIR/Glm5NextRuntimeHost.dll" ]] || die "build the server and Glm5NextRuntimeHost first (see the header)"
-  arms=("runtime ngram" "runtime draft-head"); (( LEGACY )) && arms=("legacy ngram" "${arms[@]}")
+  [[ -f "$HOSTDIR/TensorSharp.Server.Host.dll" ]] || die "build the server first (see the header)"
+  arms=("runtime ngram" "runtime draft-head")
+  if (( LEGACY )) && [[ -n "$LEGACYDLL" ]]; then
+    [[ -f "$LEGACYDLL" ]] || die "--legacy-dll names no file: $LEGACYDLL"
+    arms=("legacy ngram" "${arms[@]}")
+  fi
   for entry in "${arms[@]}"; do
     read -r arm kind <<< "$entry"
-    dll=$HOSTDIR/TensorSharp.Server.Host.dll; [[ $arm == runtime ]] && dll=$HOSTDIR/Glm5NextRuntimeHost.dll
+    dll=$HOSTDIR/TensorSharp.Server.Host.dll; [[ $arm == legacy ]] && dll=$LEGACYDLL
     log=$OUT/server-$arm-$kind.log
     echo "== server $arm --spec-type $kind ($dll)"
     env MAX_CONTEXT="$CTX" TS_SCHED_MAX_RUNNING_SEQS=4 CUDA_VISIBLE_DEVICES="$GPUS" TENSORSHARP_LOG_DIR="$OUT/server-$arm-$kind-logs" \

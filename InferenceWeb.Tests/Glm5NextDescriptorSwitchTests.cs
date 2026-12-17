@@ -14,11 +14,8 @@ namespace InferenceWeb.Tests;
 
 /// <summary>
 /// Stage S10 of docs/design/glm53flash-unified.md: the <c>glm5next</c> descriptor builds the shared runtime's family
-/// (<see cref="Glm5NextRuntimeModel"/>) with the shared runtime's serving contract on every lane: the lanes
-/// <see cref="GlmDsaArchitecture.LegacyHolds"/> kept on the legacy <see cref="GlmDsaModel"/> until their gates closed (section
-/// 7.11, D80) are all released (--backend cuda by S6c D72, ggml_vulkan by the user's waiver D69, multi-node ggml_cuda by S10b and S10c
-/// D81). The legacy stays reachable only through the
-/// oracle seam (<see cref="GlmDsaArchitecture.CreateLegacyModel"/>), which no host reaches.
+/// (<see cref="Glm5NextRuntimeModel"/>) with the shared runtime's serving contract on every lane. The legacy model, its hold
+/// list and its oracle seam were deleted at stage S11; glm-dsa keeps its own model and contract.
 /// </summary>
 public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : IDisposable
 {
@@ -27,18 +24,6 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
     public void Dispose()
     {
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-    }
-
-    /// <summary>The held lanes, as section 7.11 records them: none since 2026-12-17 (S10c). A lane is never added.</summary>
-    private static readonly string[] HeldLanes = Array.Empty<string>();
-
-    [Fact]
-    public void TheHoldListIsTheRecordedOne()
-    {
-        foreach (GlmDsaArchitecture.LaneHold hold in GlmDsaArchitecture.LegacyHolds)
-            output.WriteLine($"held: {hold.Lane} ({hold.OpenGates})");
-        Assert.Equal(HeldLanes, GlmDsaArchitecture.LegacyHolds.Select(h => h.Lane).ToArray());
-        Assert.All(GlmDsaArchitecture.LegacyHolds, h => Assert.False(string.IsNullOrWhiteSpace(h.OpenGates)));
     }
 
     [Fact]
@@ -54,90 +39,27 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
         // glm-dsa keeps the legacy model and its own contract.
         Assert.True(ModelArchitectureRegistry.TryGet("glm-dsa", out var older));
         Assert.Equal(ServingImplementation.Bespoke, older.Serving.Implementation);
-        // The oracle's descriptor is the legacy contract and is not what the registry resolves.
-        Assert.Equal(ServingImplementation.Bespoke, GlmDsaArchitecture.LegacyFlashDescriptor.Serving.Implementation);
-        Assert.NotSame(GlmDsaArchitecture.LegacyFlashDescriptor, flash);
+        Assert.DoesNotContain("glm5next", older.Aliases);
+        // Multi-node layer split and tensor parallelism stay declared on ggml_cuda.
+        Assert.True(flash.SupportsDistributedLayerSplit);
+        Assert.Equal(new[] { BackendType.GgmlCuda }, flash.DistributedLayerSplitBackends);
+        Assert.True(flash.SupportsDistributedTensorParallel);
+        Assert.Equal(new[] { BackendType.GgmlCuda }, flash.DistributedTensorParallelBackends);
     }
 
-    private static ModelCreateContext Context(BackendType backend, int tp = 1, int stages = 1, ITensorParallelGroup group = null)
-        => new("glm5next.gguf", backend, probe: null, tpDegree: tp, tpGroup: group, layerSplitDegree: stages);
-
-    /// <summary>Which model a load builds, lane by lane (the factory's decision, no weights read).</summary>
-    [Theory]
-    // Switched lanes: the runtime family whatever the placement.
-    [InlineData(BackendType.Cpu, 1, 1, false)]
-    [InlineData(BackendType.GgmlCpu, 1, 1, false)]
-    [InlineData(BackendType.GgmlMetal, 1, 1, false)]
-    [InlineData(BackendType.Mlx, 1, 1, false)]
-    [InlineData(BackendType.GgmlCuda, 1, 1, false)]
-    [InlineData(BackendType.GgmlCuda, 4, 1, false)]
-    [InlineData(BackendType.GgmlCuda, 1, 4, false)]
-    [InlineData(BackendType.GgmlCuda, 2, 2, false)]
-    // ggml_vulkan: released (the user waived its greedy-stream gate on 2026-12-16, D69): the runtime family whatever the placement.
-    [InlineData(BackendType.GgmlVulkan, 1, 1, false)]
-    [InlineData(BackendType.GgmlVulkan, 4, 1, false)]
-    [InlineData(BackendType.GgmlVulkan, 1, 4, false)]
-    [InlineData(BackendType.GgmlVulkan, 2, 2, false)]
-    // --backend cuda: released (its cold-load gate closed, S6c D72): the runtime family whatever the placement.
-    [InlineData(BackendType.Cuda, 1, 1, false)]
-    [InlineData(BackendType.Cuda, 1, 4, false)]
-    [InlineData(BackendType.Cuda, 4, 1, false)]
-    [InlineData(BackendType.Cuda, 2, 2, false)]
-    public void EachLaneBuildsItsModel(BackendType backend, int tp, int stages, bool legacy)
-    {
-        GlmDsaArchitecture.LaneHold hold = GlmDsaArchitecture.HoldFor(Context(backend, tp, stages));
-        output.WriteLine($"{BackendNames.OptionName(backend)} tp {tp} x {stages} stage(s): {(hold == null ? "runtime" : "legacy, held: " + hold.Lane)}");
-        Assert.Equal(legacy, hold != null);
-    }
-
-    /// <summary>Host experts: <c>--backend cuda --n-cpu-moe</c> and <c>--backend ggml_vulkan --n-cpu-moe</c> build the runtime
-    /// (both lanes are released); one node of ggml_cuda too.</summary>
+    /// <summary>Through the loader on the managed backend: the descriptor builds the runtime family.</summary>
     [Fact]
-    public void HostExpertsOnTheReleasedLanesBuildTheRuntime()
-    {
-        using (MoeCpuOffloadConfig.LayersForCurrentFlowInTests(4))
-        {
-            Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.Cuda)));
-            Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.Cuda, stages: 4)));
-            Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlVulkan)));
-            Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlVulkan, tp: 4)));
-            Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlCuda, tp: 4)));
-        }
-    }
-
-    /// <summary>Multi-node placements on ggml_cuda (tensor parallelism and layer split over <c>--tp-node-id</c> /
-    /// <c>--tp-peers</c>) build the runtime family since their gates closed (S10b and S10c, D81, D94: the prompt pipelines over
-    /// the nodes' stages, each node uploads its experts at load, a step's host work is off its critical path); a local group of
-    /// one node did already.</summary>
-    [Fact]
-    public void MultiNodePlacementsOnGgmlCudaBuildTheRuntime()
-    {
-        Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlCuda, tp: 2, group: new Group(2, nodes: 2))));
-        Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlCuda, stages: 2, group: new Stages(2, nodes: 2))));
-        Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlCuda, tp: 2, group: new Group(2, nodes: 1))));
-    }
-
-    /// <summary>Through the loader on the managed backend: the descriptor builds the runtime family; the oracle seam builds the
-    /// legacy under its own contract.</summary>
-    [Fact]
-    public void TheLoaderBuildsTheRuntimeAndTheOracleSeamTheLegacy()
+    public void TheLoaderBuildsTheRuntimeOnTheManagedBackend()
     {
         Directory.CreateDirectory(_dir);
         string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
-        using (ModelBase model = ModelBase.Create(path, BackendType.Cpu))
-        {
-            Assert.IsType<Glm5NextRuntimeModel>(model);
-            Assert.Equal("glm5next", model.Config.Architecture);
-        }
-        using (ModelBase legacy = GlmDsaArchitecture.CreateLegacyModel(path, BackendType.Cpu))
-            Assert.IsType<GlmDsaModel>(legacy);
-        // The seam is for the next load only: the one after it resolves through the registry again.
-        using (ModelBase again = ModelBase.Create(path, BackendType.Cpu))
-            Assert.IsType<Glm5NextRuntimeModel>(again);
+        using ModelBase model = ModelBase.Create(path, BackendType.Cpu);
+        Assert.IsType<Glm5NextRuntimeModel>(model);
+        Assert.Equal("glm5next", model.Config.Architecture);
     }
 
     /// <summary>The pinned GGML backend's lane through the loader: the runtime family on ggml_cpu, ggml_metal, ggml_cuda and
-    /// ggml_vulkan (released 2026-12-16, D69); a held lane would build the legacy.</summary>
+    /// ggml_vulkan.</summary>
     [Fact]
     public void ThePinnedGgmlLaneBuildsItsModel()
     {
@@ -150,10 +72,8 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
         Directory.CreateDirectory(_dir);
         string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
         using ModelBase model = ModelBase.Create(path, backend);
-        bool held = GlmDsaArchitecture.LegacyHolds.Any(h => h.Covers(Context(backend)));
-        output.WriteLine($"{BackendNames.OptionName(backend)}: {model.GetType().Name}{(held ? " (held lane)" : "")}");
-        if (held) Assert.IsType<GlmDsaModel>(model);
-        else Assert.IsType<Glm5NextRuntimeModel>(model);
+        output.WriteLine($"{BackendNames.OptionName(backend)}: {model.GetType().Name}");
+        Assert.IsType<Glm5NextRuntimeModel>(model);
     }
 
     [MlxFact]
@@ -164,7 +84,7 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
         Assert.IsType<Glm5NextRuntimeModel>(model);
     }
 
-    /// <summary>The direct-CUDA lane is released (S6c D72): <c>--backend cuda</c> builds the runtime family.</summary>
+    /// <summary><c>--backend cuda</c> builds the runtime family (the CUDA graph executor).</summary>
     [CudaFact]
     public void TheCudaLaneBuildsTheRuntimeFamily()
     {
@@ -172,43 +92,5 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
         string path = GlmDsaSyntheticModelBuilder.WriteGlm5NextCudaFixture(Path.Combine(_dir, "glm5next-cuda.gguf"));
         using ModelBase model = ModelBase.Create(path, BackendType.Cuda);
         Assert.IsType<Glm5NextRuntimeModel>(model);
-    }
-
-    private sealed class Group(int degree, int nodes) : ITensorParallelGroup
-    {
-        public int Degree => degree;
-        public int GlobalDegree => degree * nodes;
-        public int GlobalRankOffset => 0;
-        public int NodeCount => nodes;
-        public int NodeId => 0;
-        public bool IsActive => false;
-        public IAllocator GetAllocator(int rank) => throw new NotSupportedException();
-        public void AllReduce(Tensor[] tensors) => throw new NotSupportedException();
-        public void Synchronize() => throw new NotSupportedException();
-        public void Barrier() => throw new NotSupportedException();
-        public void BroadcastControl(int op, int[] payload) => throw new NotSupportedException();
-        public (int op, int[] payload) ReceiveControl() => throw new NotSupportedException();
-        public void Send(float[] values, int count, int destination) => throw new NotSupportedException();
-        public void Receive(float[] values, int count, int source) => throw new NotSupportedException();
-        public void Dispose() { }
-    }
-
-    private sealed class Stages(int local, int nodes) : ILayerSplitGroup
-    {
-        public int Degree => local;
-        public int GlobalDegree => local * nodes;
-        public int GlobalRankOffset => 0;
-        public int NodeCount => nodes;
-        public int NodeId => 0;
-        public bool IsActive => false;
-        public IAllocator GetAllocator(int rank) => throw new NotSupportedException();
-        public void AllReduce(Tensor[] tensors) => throw new NotSupportedException();
-        public void Synchronize() => throw new NotSupportedException();
-        public void Barrier() => throw new NotSupportedException();
-        public void BroadcastControl(int op, int[] payload) => throw new NotSupportedException();
-        public (int op, int[] payload) ReceiveControl() => throw new NotSupportedException();
-        public void Send(float[] values, int count, int destination) => throw new NotSupportedException();
-        public void Receive(float[] values, int count, int source) => throw new NotSupportedException();
-        public void Dispose() { }
     }
 }
