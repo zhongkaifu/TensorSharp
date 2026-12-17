@@ -287,6 +287,8 @@ public sealed class StageHandOffTests : IDisposable
         var sdm = Assert.IsAssignableFrom<StandardDecoderModel>(model);
         Assert.Equal(stages, sdm.Mesh.Stages);
         sdm.StageHandOffOnHostForTests = onHost;
+        // (GGML's executor is the process's: its count runs on over every model and test before this one.)
+        long skippedBefore = sdm.HostOutputFloatsSkippedForTests;
         sdm.PromptChunkTokensForTests = 16;
         sdm.PipelinedPromptForTests = pipelined && backend == BackendType.Cpu;
         sdm.PipelinedPromptDisabledForTests = !pipelined;
@@ -314,6 +316,6 @@ public sealed class StageHandOffTests : IDisposable
             Assert.True(sdm.TryForwardUnified(ids, new[] { new[] { next } }, new[] { prompt.Length + i }, logits));
             rows.Add((float[])logits[0].Clone());
         }
-        return new Run(rows, sdm.Census.Clone(), sdm.RecordedDecodeReplays, sdm.HostOutputFloatsSkippedForTests);
+        return new Run(rows, sdm.Census.Clone(), sdm.RecordedDecodeReplays, sdm.HostOutputFloatsSkippedForTests - skippedBefore);
     }
 }
