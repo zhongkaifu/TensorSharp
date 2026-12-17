@@ -422,12 +422,15 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     /// arenas; the default 2,048-token warm-up pipelined in 512-row chunks and left them sized for those (GLM-5.3 Flash over four
     /// A40s: "a 515-row step grew the shared arenas to 258 MiB" in each serving session's first 515-token prompt, its prompt rate
     /// 0.94-0.95x the legacy's). With <c>TS_PREFILL_WARMUP_LEN=2048</c> (an operator's explicit length: the old warm-up) this
-    /// fails. The prompt goes the way the warm-up's does (a refill of the model's own cache).
+    /// fails. The prompt goes the way the warm-up's does (a refill of the model's own cache); the fixture's context lets the
+    /// old warm-up run its whole 2,048 tokens.
     /// </summary>
     [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
     public void TheWarmupLeavesTheArenasSizedForTheWidestOneStepPromptOverCudaStages()
     {
-        string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
+        // A context of 8,192: the warm-up is at most a quarter of it (ResolvePrefillWarmupInputLength), so the old 2,048 runs whole.
+        Directory.CreateDirectory(_dir);
+        string path = GlmDsaSyntheticModelBuilder.WriteGlm5NextCudaFixture(Path.Combine(_dir, "g5n-8k.gguf"), 8192, Glm5NextGoldens.IndexerTopK);
         using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
         using var model = (Glm5NextRuntimeModel)GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.GgmlCuda, layerSplitDegree: 2);
         Assert.Equal(2, model.Mesh.Stages);
