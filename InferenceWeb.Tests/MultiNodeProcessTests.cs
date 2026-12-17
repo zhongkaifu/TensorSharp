@@ -5,8 +5,11 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using TensorSharp;
+using TensorSharp.GGML;
 using TensorSharp.Models;
 using Xunit;
 using Xunit.Abstractions;
@@ -80,6 +83,50 @@ public sealed class MultiNodeProcessTests(ITestOutputHelper output) : IDisposabl
         Array.Fill(ones, 1);
         return new MultiNodeHarness.Spec(path, backend, "ls", ones, (int[])ones.Clone(), MultiNodeHarness.LoopbackPeers(nodes),
             DeepSeekGoldens.CaseKvDtype, yoco);
+    }
+
+    // ---------------------------------------------------------------- ggml_cuda processes (S10b)
+
+    /// <summary>
+    /// Each ggml_cuda process of a multi-node layer split uploads the routed experts of its own layers at load, read from the
+    /// model files (S10b, D91): before any step every MoE layer the driver owns holds its stacks on the device, and it holds
+    /// none of the other node's layers. Before, a node's experts were bound by the first step that read them, copied out of
+    /// the mapping (GLM-5.3 Flash over two nodes of two A40s: 46-80 s of the warm-up's first step, 65 GB of mapped pages
+    /// resident for the process's life).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void EachProcessUploadsItsOwnLayersExpertsAtLoadOnGgmlCuda()
+    {
+        MultiNodeHarness.Spec nodes = LayerSplit("v41/decode", BackendType.GgmlCuda, yoco: false);
+        int owned = 0, resident = 0, foreign = 0;
+        string log;
+        try
+        {
+            MultiNodeHarness.RunWithWorkerProcesses(nodes, _dir, driver =>
+            {
+                var family = (StandardDecoderModel)driver;
+                LayerSplitPlan plan = family.LayerPlanForTests;
+                for (int layer = 0; layer < driver.Config.NumLayers; layer++)
+                {
+                    (IntPtr Data, long Bytes)[] stacks = family.LayerExpertStacksForTests(layer);
+                    if (!plan.Owns(layer))
+                    {
+                        if (stacks.Length > 0) foreign++;
+                        continue;
+                    }
+                    if (stacks.Length == 0) continue;   // a dense layer
+                    owned++;
+                    if (stacks.All(s => GgmlBasicOps.HasResidentDeviceCopy(s.Data, s.Bytes))) resident++;
+                }
+                return 0;
+            }, out log);
+        }
+        finally { Reset(); }
+        output.WriteLine(log);
+        output.WriteLine($"driver node: {owned} MoE layers of its own, {resident} with their experts resident at load; {foreign} of the other node's loaded");
+        Assert.True(owned > 0, "the driver owns no MoE layer: the check would not show anything");
+        Assert.Equal(owned, resident);
+        Assert.Equal(0, foreign);
     }
 
     /// <summary>A multi-node layer split of single-stage nodes, each node its own process, on ggml-cpu: the GGML executor's stage
