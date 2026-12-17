@@ -98,6 +98,8 @@ void tsg_cuda_fence_wait(void* fence);
 void tsg_cuda_fence_free(void* fence);
 void tsg_cuda_oneshot_mark(ggml_backend_t backend);
 void tsg_cuda_oneshot_wait(ggml_backend_t backend);
+size_t tsg_cuda_stage_staging_cap_for_tests(size_t bytes);
+void tsg_cuda_stage_staging_census(long long* held, long long* most, long long* sliced);
 #endif
 
 namespace
@@ -5992,6 +5994,36 @@ TSG_EXPORT void TSGgml_DeviceRowsFree(void* rows)
     if (rows != nullptr) tsg_cuda_rows_free(rows);
 #else
     (void) rows;
+#endif
+}
+
+// Tests: ggml_cuda's stage links' page-locked bound (bytes; 0 the default), every link's buffer given back. Returns the bound
+// before, or -1 without CUDA.
+TSG_EXPORT std::int64_t TSGgml_TestStageStagingCap(std::int64_t bytes)
+{
+#if defined(TSG_GGML_USE_CUDA)
+    try { return static_cast<std::int64_t>(tsg_cuda_stage_staging_cap_for_tests(static_cast<size_t>(std::max<std::int64_t>(0, bytes)))); }
+    catch (const std::exception& ex) { set_last_error(ex.what()); return -1; }
+#else
+    (void) bytes;
+    return -1;
+#endif
+}
+
+// Tests: the page-locked bytes ggml_cuda's stage links hold, the most one holds, and the hand-offs that crossed in slices. 0
+// without CUDA.
+TSG_EXPORT int TSGgml_TestStageStagingCensus(std::int64_t* held, std::int64_t* most, std::int64_t* sliced)
+{
+#if defined(TSG_GGML_USE_CUDA)
+    long long h = 0, m = 0, s = 0;
+    tsg_cuda_stage_staging_census(&h, &m, &s);
+    if (held != nullptr) *held = h;
+    if (most != nullptr) *most = m;
+    if (sliced != nullptr) *sliced = s;
+    return 1;
+#else
+    (void) held; (void) most; (void) sliced;
+    return 0;
 #endif
 }
 

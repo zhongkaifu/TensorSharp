@@ -354,6 +354,8 @@
     <ReferenceNativeSymbol Include="TSGgml_TensorParallelInitLoopback" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TensorParallelMatmul" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TensorParallelSetGlobalGeometry" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_TestStageStagingCap" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_TestStageStagingCensus" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TranscodeBonsaiToQ2_0" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_UnaryF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_UnregisterPinnedHostBuffer" SymbolType="Function" />
