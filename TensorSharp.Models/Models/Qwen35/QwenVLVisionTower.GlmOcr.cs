@@ -29,7 +29,7 @@ namespace TensorSharp.Models
     /// clamped SwiGLU (<c>mm.gate</c> / <c>mm.up</c> / <c>mm.down</c>, no biases) to rows of the text model's width.</item>
     /// </list>
     /// The patch embedding (two summed conv slices), the block order, the 2-D rotary, the attention and the encode machinery are
-    /// the Qwen-VL tower's. The legacy <c>GlmNextVisionEncoder</c> is the oracle (stage S7's frozen rows).
+    /// the Qwen-VL tower's. The legacy encoder (deleted at stage S11) is the oracle: stage S7's frozen rows.
     /// </summary>
     public sealed partial class QwenVLVisionTower
     {

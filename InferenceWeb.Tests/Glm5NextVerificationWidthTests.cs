@@ -32,7 +32,7 @@ public sealed class Glm5NextVerificationWidthTests(ITestOutputHelper output) : I
     public void Managed_MixedAttention_AllVerifyRowsMatchSequential(bool quantized, bool sparse)
         => Check(BackendType.Cpu, tensorParallel: false, degree: 1, quantized, sparse);
 
-    [PinnedGgmlNarrowKdaTheory]
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
@@ -54,7 +54,7 @@ public sealed class Glm5NextVerificationWidthTests(ITestOutputHelper output) : I
         string path = GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture(
             Path.Combine(_directory, "mixed.gguf"), numHeads: 4, quantizeAttentionOutput: quantized,
             numLayers: 2, mixedAttention: true, routedExperts: true, quantizeExperts: quantized,
-            contextLength: 512, indexerTopK: sparse ? 4 : 1024);
+            contextLength: 512, indexerTopK: sparse ? 4 : 1024, kdaHeadDim: Glm5NextTpFixtureLane.KdaHeadDim);
         using var env = new EnvScope();
         foreach (string name in new[]
         {

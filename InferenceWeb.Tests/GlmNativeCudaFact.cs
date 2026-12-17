@@ -49,33 +49,11 @@ public sealed class GlmNativeHooksCudaFactAttribute : FactAttribute, ITraitAttri
 }
 
 /// <summary>
-/// [Fact] that runs GLM-5.3 Flash's 16-wide-KDA-head synthetic fixtures (GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture) on
-/// the pinned GGML backend: skips on ggml_metal, whose GATED_DELTA_NET kernel takes heads of a multiple of 32 (ggml bb877c0c,
-/// ggml-metal-device.m), and in a lane whose pinned backend is not usable (<see cref="TestGates.GgmlPinSkip"/>). ggml_cpu,
-/// ggml_cuda and ggml_vulkan run them.
+/// The KDA head width of the GLM-5.3 Flash tensor-parallel synthetic fixtures (GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture) a
+/// lane's tests write: 16 (two heads to a Q8_0 block), and 32 in the lane that pins ggml_metal, whose gated delta-net takes heads of a
+/// multiple of 32 (ggml bb877c0c): the runtime refuses narrower ones there at load (Glm5NextDescriptorSwitchTests).
 /// </summary>
-[AttributeUsage(AttributeTargets.Method)]
-public sealed class PinnedGgmlNarrowKdaFactAttribute : FactAttribute
+internal static class Glm5NextTpFixtureLane
 {
-    public PinnedGgmlNarrowKdaFactAttribute()
-    {
-        Skip = PinnedGgmlNarrowKda.Skip;
-    }
-}
-
-/// <summary>[Theory] variant of <see cref="PinnedGgmlNarrowKdaFactAttribute"/>.</summary>
-[AttributeUsage(AttributeTargets.Method)]
-public sealed class PinnedGgmlNarrowKdaTheoryAttribute : TheoryAttribute
-{
-    public PinnedGgmlNarrowKdaTheoryAttribute()
-    {
-        Skip = PinnedGgmlNarrowKda.Skip;
-    }
-}
-
-internal static class PinnedGgmlNarrowKda
-{
-    internal static string Skip => TestGates.PinnedGgmlBackend == TensorSharp.Runtime.BackendType.GgmlMetal
-        ? "ggml-metal's GATED_DELTA_NET takes KDA heads of a multiple of 32; this fixture's are 16 wide (ggml_cpu, ggml_cuda and ggml_vulkan run it)."
-        : TestGates.GgmlPinSkip(TestGates.PinnedGgmlBackend);
+    internal static int KdaHeadDim => TestGates.PinnedGgmlBackend == TensorSharp.Runtime.BackendType.GgmlMetal ? 32 : 16;
 }

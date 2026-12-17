@@ -50,7 +50,8 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
     public void Dispose() { try { Directory.Delete(_directory, true); } catch (IOException) { } }
 
     private string Fixture() => GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture(
-        Path.Combine(_directory, "kda2.gguf"), numHeads: 4, quantizeAttentionOutput: false, numLayers: 2);
+        Path.Combine(_directory, "kda2.gguf"), numHeads: 4, quantizeAttentionOutput: false, numLayers: 2,
+        kdaHeadDim: Glm5NextTpFixtureLane.KdaHeadDim);
 
     private static EnvScope EnvironmentForFixture()
     {
@@ -256,7 +257,7 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
         AssertClose(plainAfterProbe, specAfterProbe, 1e-3, "continuation logits after a probe token");
     }
 
-    [PinnedGgmlNarrowKdaFact]
+    [Fact]
     public void NGramSpeculativeGreedy_MatchesPlainGreedy_AndRollsBack_PinnedGgml() => NGramSpeculativeGreedy_MatchesPlainGreedy_AndRollsBack("ggml");
 
     [Theory]
@@ -266,7 +267,7 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
         RunAndCheck(BackendOf(executor), (t, _) => NGram(t, maxDraft: 4), requireRollback: true, "ngram");
     }
 
-    [PinnedGgmlNarrowKdaFact]
+    [Fact]
     public void EveryWindowPartiallyRejected_StillMatchesPlainGreedy_PinnedGgml() => EveryWindowPartiallyRejected_StillMatchesPlainGreedy("ggml");
 
     [Theory]
@@ -277,7 +278,7 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
                     requireRollback: true, "wrong-tail");
     }
 
-    [PinnedGgmlNarrowKdaFact]
+    [Fact]
     public void SnapshotVerifyRestoreRewind_EqualsAPlainDecodeOfTheAcceptedPrefix_PinnedGgml() => SnapshotVerifyRestoreRewind_EqualsAPlainDecodeOfTheAcceptedPrefix("ggml");
 
     [Theory]
@@ -342,7 +343,7 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
         AssertClose(sequential[2], next2, 1e-3, "continuation after the second rollback");
     }
 
-    [PinnedGgmlNarrowKdaFact]
+    [Fact]
     public void BoundSlots_AbaRollbackPreservesEachContinuation_PinnedGgml() => BoundSlots_AbaRollbackPreservesEachContinuation("ggml");
 
     [Theory]

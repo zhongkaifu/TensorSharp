@@ -32,7 +32,8 @@ public sealed class Glm5NextSpeculationEligibilityTests : IDisposable
     public void Dispose() { try { Directory.Delete(_directory, true); } catch (IOException) { } }
 
     private string Fixture() => GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture(
-        Path.Combine(_directory, "kda.gguf"), numHeads: 4, quantizeAttentionOutput: false);
+        Path.Combine(_directory, "kda.gguf"), numHeads: 4, quantizeAttentionOutput: false,
+        kdaHeadDim: Glm5NextTpFixtureLane.KdaHeadDim);
 
     private static EnvScope EnvironmentForFixture()
     {
@@ -49,7 +50,7 @@ public sealed class Glm5NextSpeculationEligibilityTests : IDisposable
         _ => throw new ArgumentOutOfRangeException(nameof(executor)),
     };
 
-    [PinnedGgmlNarrowKdaFact]
+    [Fact]
     public void ActualKdaCheckpoint_IsEligibleForNgram_OnTheRecurrentContract_PinnedGgml() => ActualKdaCheckpoint_IsEligibleForNgram_OnTheRecurrentContract("ggml");
 
     [Theory]
@@ -86,7 +87,7 @@ public sealed class Glm5NextSpeculationEligibilityTests : IDisposable
         Assert.Contains(ExecutionPathKind.Unified, plan.Candidates);
     }
 
-    [PinnedGgmlNarrowKdaFact]
+    [Fact]
     public Task SchedulerRequestedNgram_ArmsAndPreservesThePlainStream_PinnedGgml() => SchedulerRequestedNgram_ArmsAndPreservesThePlainStream("ggml");
 
     [Theory]

@@ -29,7 +29,7 @@ namespace InferenceWeb.Tests;
 /// and held to the SHA-256 the outputs were frozen from, so a missing or changed fixture fails instead of skipping.
 ///
 /// <para>The legacy was the GlmDsaModel class: the managed per-op path on <c>--backend cpu</c>, the native whole-model executor
-/// (<c>ggml_ops_glm_dsa.cpp</c>'s <c>build_g5n</c>) on the GGML backends and the direct-CUDA engine on <c>--backend cuda</c>; its
+/// (<c>ggml_ops_glm_dsa.cpp</c>'s GLM-5.3 Flash graph) on the GGML backends and the direct-CUDA engine on <c>--backend cuda</c>; its
 /// GLM-5.3 Flash code was deleted at stage S11, so the files are the record. Lanes are never held to each other: each backend
 /// rounds its own way, and the legacy's managed path was a different algorithm past the sparse budget (section 5.1 of the
 /// design).</para>

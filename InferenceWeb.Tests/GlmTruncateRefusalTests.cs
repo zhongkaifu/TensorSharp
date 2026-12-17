@@ -55,7 +55,8 @@ public sealed class GlmTruncateRefusalTests : IDisposable
 
     private ModelBase LoadGlm5Next(string executor) =>
         GlmDsaArchitecture.CreateRuntimeModel(GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture(
-            Path.Combine(_dir, "next.gguf"), numHeads: 4, quantizeAttentionOutput: false, numLayers: 2),
+            Path.Combine(_dir, "next.gguf"), numHeads: 4, quantizeAttentionOutput: false, numLayers: 2,
+            kdaHeadDim: Glm5NextTpFixtureLane.KdaHeadDim),
             executor == "managed" ? BackendType.Cpu : TestGates.PinnedGgmlBackend);
 
     [GgmlFact(BackendType.GgmlCpu)]
@@ -91,7 +92,7 @@ public sealed class GlmTruncateRefusalTests : IDisposable
         Assert.Equal(cold, resumed);
     }
 
-    [PinnedGgmlNarrowKdaFact]
+    [Fact]
     public void Glm5Next_AMidSequenceRewindIsRefused_AndTheTrunkIsUntouched_PinnedGgml() => Glm5Next_AMidSequenceRewindIsRefused_AndTheTrunkIsUntouched("ggml");
 
     [Theory]
@@ -114,7 +115,7 @@ public sealed class GlmTruncateRefusalTests : IDisposable
         Assert.Equal(expected, model.Forward(new[] { 70 }));
     }
 
-    [PinnedGgmlNarrowKdaFact]
+    [Fact]
     public void Glm5Next_RewindToTheHeadOrToZero_IsStillAccepted_PinnedGgml() => Glm5Next_RewindToTheHeadOrToZero_IsStillAccepted("ggml");
 
     [Theory]
@@ -132,7 +133,7 @@ public sealed class GlmTruncateRefusalTests : IDisposable
         Assert.Equal(cold, model.ForwardRefill(Prompt));
     }
 
-    [PinnedGgmlNarrowKdaFact]
+    [Fact]
     public void Glm5Next_VoidTruncate_ThrowsOnARefusal_InsteadOfReturningWithAStaleHead_PinnedGgml() => Glm5Next_VoidTruncate_ThrowsOnARefusal_InsteadOfReturningWithAStaleHead("ggml");
 
     [Theory]

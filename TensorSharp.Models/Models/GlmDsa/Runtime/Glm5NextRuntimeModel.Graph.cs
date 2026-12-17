@@ -85,7 +85,7 @@ namespace TensorSharp.Models
         // ---------------------------------------------------------------- KDA
 
         /// <summary>
-        /// One KDA layer over every sequence of the step (the legacy's build_kda): <c>attn_q</c>, <c>attn_k</c>, <c>attn_v</c> as the
+        /// One KDA layer over every sequence of the step (the deleted native executor's KDA layer): <c>attn_q</c>, <c>attn_k</c>, <c>attn_v</c> as the
         /// conv's [q | k | v] channels; the per-channel log decay <c>lb · sigmoid(-(f_b · f_a · x + dt) · ssm_a)</c> (ssm_a holds
         /// -exp(A_log)); beta = sigmoid(<c>ssm_beta</c> · x); per sequence the short conv and SiLU over its window, L2-normed q
         /// and k (eps 1e-6, the reference's) and the gated delta rule on its state; then the per-head RMS norm (<c>ssm_norm</c>)

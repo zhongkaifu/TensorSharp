@@ -15,7 +15,7 @@ namespace TensorSharp.Models
 {
     /// <summary>
     /// GLM-5.3 Flash (GGUF <c>glm5next</c> / <c>glm5-next</c>) on the shared decoder runtime (docs/design/glm53flash-unified.md,
-    /// stage S2): the text trunk of the deleted legacy engine (the native executor's <c>build_g5n</c>, the oracle its frozen
+    /// stage S2): the text trunk of the deleted legacy engine (the native executor's GLM-5.3 Flash graph, the oracle its frozen
     /// goldens keep) as graph programs every executor plugin runs: on one device, as whole-layer stages, or as tensor-parallel
     /// ranks (stage S8, Glm5NextRuntimeModel.TensorParallel.cs).
     /// <list type="bullet">
@@ -120,6 +120,15 @@ namespace TensorSharp.Models
             {
                 Dispose();
                 throw;
+            }
+            // ggml-metal's GATED_DELTA_NET takes heads of a multiple of 32 (ggml bb877c0c, ggml-metal-device.m) and aborts the process on
+            // others at the first graph: refuse such a checkpoint at load instead (the published model's KDA heads are 128 wide).
+            if (backend == BackendType.GgmlMetal && p.IsKda.Any(k => k) && p.KdaDim % 32 != 0)
+            {
+                Dispose();
+                throw new NotSupportedException(
+                    $"{Family}: its KDA heads are {p.KdaDim.ToString(CultureInfo.InvariantCulture)} wide, and ggml-metal's gated " +
+                    "delta-net takes heads of a multiple of 32. Use --backend cpu or ggml_cpu for this checkpoint.");
             }
             Config.NumLayers = p.Layers;
             Config.NumHeads = p.Heads;
