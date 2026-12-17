@@ -158,18 +158,9 @@ namespace TensorSharp.Models
 
         public GlmDsaModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
             int layerSplitDegree = 1)
-            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, directCuda: false)
-        {
-        }
-
-        /// <param name="directCuda">Load on the direct-CUDA whole-model engine (GLM-5.3-Flash on
-        /// <c>--backend cuda</c>; see <see cref="DirectCudaApplies"/>).</param>
-        internal GlmDsaModel(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
-            int layerSplitDegree, bool directCuda)
             : base(ggufPath,
-                directCuda ? ValidateDirectCuda(tpDegree, tpGroup, layerSplitDegree)
-                    : ValidateParallelism(backend, tpDegree, tpGroup, layerSplitDegree),
-                NativeRequested(backend) || directCuda ? 1 : tpDegree, directCuda ? null : tpGroup)
+                ValidateParallelism(backend, tpDegree, tpGroup, layerSplitDegree),
+                NativeRequested(backend) ? 1 : tpDegree, tpGroup)
         {
             try
             {
@@ -194,12 +185,6 @@ namespace TensorSharp.Models
                 // Preserve the GGUF's raw metadata prefix during parsing, then expose
                 // the canonical family id to chat protocols and runtime capability checks.
                 if (IsFlashArchitecture(arch)) Config.Architecture = "glm5next";
-
-                if (directCuda)
-                {
-                    InitCudaExecutor(ggufPath, layerSplitDegree, maxContextLength);
-                    return;
-                }
 
                 if (NativeRequested(backend))
                 {
@@ -728,7 +713,7 @@ namespace TensorSharp.Models
             if (tokens == null || tokens.Length <= 1)
                 return ForwardCore(tokens);
 
-            // The whole-model executors (native and direct-CUDA) chunk the prompt into ubatches themselves.
+            // The whole-model native executor chunks the prompt into ubatches itself.
             if (UsesNativeExecutor)
                 return ForwardNative(tokens);
 

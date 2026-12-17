@@ -162,7 +162,7 @@ namespace TensorSharp.Models
 
         private static ModelBase CreateLegacyFlash(ModelCreateContext context)
             => new GlmDsaModel(context.GgufPath, context.Backend, context.TpDegree, context.TpGroup,
-                context.LayerSplitDegree, GlmDsaModel.DirectCudaApplies(context.Backend, context.Probe));
+                context.LayerSplitDegree);
 
         /// <summary>
         /// GLM-5.3 Flash on the shared decoder runtime (<see cref="Glm5NextRuntimeModel"/>, docs/design/glm53flash-unified.md): the
@@ -194,7 +194,7 @@ namespace TensorSharp.Models
             }
 
             return new GlmDsaModel(context.GgufPath, context.Backend, context.TpDegree, null,
-                context.LayerSplitDegree, GlmDsaModel.DirectCudaApplies(context.Backend, context.Probe));
+                context.LayerSplitDegree);
         }
     }
 }

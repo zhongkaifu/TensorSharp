@@ -259,7 +259,7 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Direct CUDA: an MLA layer's attention asks for exact F32 (<see cref="GraphAttentionPrecision.ExactF32"/>): the CUDA executor
-        /// runs a selection's decode rows and verify windows on the legacy direct engine's arithmetic (GlmCudaEngine.Mla's
+        /// runs a selection's decode rows and verify windows on the deleted direct-CUDA engine's arithmetic (its MLA's
         /// ts_dsv4_attention_f32: every product in F32, one block a head and row over the keys the row keeps, so a verify row is the
         /// decode row at its position; CudaGraphExecutor.TryLatentAttention), where the one 512-wide K = V head, wider than its flash
         /// kernels' heads, had sent them to the generic attention's host products. Causal decode rows and verify windows keep the

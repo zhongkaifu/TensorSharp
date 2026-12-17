@@ -552,7 +552,7 @@ public sealed class Glm5NextRuntimeGoldensTests(ITestOutputHelper output) : IDis
     }
 
     // The VM lanes S0-VM froze, each held to its own legacy as the Mac lanes are (the same rules and allowances): ggml_cuda and
-    // ggml_vulkan through the GGML executor, direct CUDA through the CUDA graph executor (the legacy's GlmCudaEngine on the Q8_0
+    // ggml_vulkan through the GGML executor, direct CUDA through the CUDA graph executor (the legacy's direct-CUDA engine on the Q8_0
     // fixture: its MLA rows on the engine's own F32 attention arithmetic, CudaGraphExecutor.TryLatentAttention).
 
     [GgmlTheory(BackendType.GgmlCuda)]
