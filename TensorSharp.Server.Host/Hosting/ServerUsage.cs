@@ -257,7 +257,7 @@ namespace TensorSharp.Server.Host.Hosting
                     "CPU quota) - 1 thread on 2 or fewer usable CPUs, all but one on 3 to 8, and half of them, " +
                     "capped at 64, above 8, because a one-token expert matmul is memory-bound and extra " +
                     "workers only add barrier participants while the server's own threads need room. The native " +
-                    "GLM-5.x executors are the exception (glm-dsa, and GLM-5.3 Flash over several nodes): with offload on " +
+                    "GLM-5.x executors are the exception (glm-dsa): with offload on " +
                     "(and on a GPU-less run) they use " +
                     "every usable CPU by default, since their offloaded layers read far more expert weight " +
                     "per token. Do not set this above the quota: " +

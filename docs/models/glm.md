@@ -1,6 +1,6 @@
 # GLM-5.x (`glm-dsa`, `glm5next` / `glm5-next`)
 
-> **Multi-GPU selection:** use `--layer-split N` for whole-layer placement or a supported `--tp N` tensor-parallel mode. With neither mode configured, the default is one device. GLM-5.3-Flash (`glm5next`) also runs the two together (`--tp T --layer-split P`) on the shared decoder runtime, and both modes across nodes on `ggml_cuda`: add `--tp-node-id` and `--tp-peers`, with N GPUs per node (multi-node loads still run on its previous engine; see [Lanes held on the previous engine](#lanes-held-on-the-previous-engine)). Older `glm-dsa` variants retain local execution. See the [multi-node guide](../multi-node-inference.md). Historical local measurements below do not qualify distributed performance.
+> **Multi-GPU selection:** use `--layer-split N` for whole-layer placement or a supported `--tp N` tensor-parallel mode. With neither mode configured, the default is one device. GLM-5.3-Flash (`glm5next`) also runs the two together (`--tp T --layer-split P`) on the shared decoder runtime, and both modes across nodes on `ggml_cuda`: add `--tp-node-id` and `--tp-peers`, with N GPUs per node (multi-node loads run on the shared decoder runtime too since 2026-12-16; see [Across nodes](#across-nodes)). Older `glm-dsa` variants retain local execution. See the [multi-node guide](../multi-node-inference.md). Historical local measurements below do not qualify distributed performance.
 
 [← back to model index](README.md) | [中文](glm_zh-cn.md)
 
@@ -10,8 +10,8 @@ weight absorption, and a "lightning indexer" that decides which cached tokens
 each query may attend to. Advertised context: 1M tokens. The GGUF architecture
 id is `glm-dsa` (the loader also accepts `glm_dsa`). **GLM-5.3** is the same block shape under a newer release and
 shares this whole page - see [its section below](#glm-53-glm-dsa). **GLM-5.3-Flash**
-(`glm5next`) runs on the shared decoder runtime since 2026-12-15, except on one
-lane held on its previous engine (multi-node `ggml_cuda`, on the `glm-dsa` native executor this page describes) - see
+(`glm5next`) runs on the shared decoder runtime since 2026-12-15, on every lane since 2026-12-16 (its
+previous engine is the `glm-dsa` native executor this page describes) - see
 [its section below](#glm-53-flash-glm5next).
 The newer `glm5-next` GGUF architecture spelling is accepted and uses the same
 GLM-5.3-Flash chat protocol; metadata is read using the file's actual prefix.
@@ -55,10 +55,10 @@ llama.cpp's `src/models/glm-dsa.cpp`:
 
 Until 2026-12-15 GLM-5.3-Flash (`glm5next`) ran on these two implementations
 as well, plus a direct-CUDA engine on `--backend cuda` (kept there until stage S6c). It now runs on the shared
-decoder runtime on every backend, `--backend cpu` and `ggml_vulkan` included, except
-the multi-node lane held on that previous engine (see [GLM-5.3-Flash](#glm-53-flash-glm5next)). The rest of
+decoder runtime on every backend and placement, `--backend cpu`, `ggml_vulkan` and
+multi-node `ggml_cuda` included (see [GLM-5.3-Flash](#glm-53-flash-glm5next)). The rest of
 this section, through [Environment knobs](#environment-knobs), describes the
-`glm-dsa` engines; the held GLM-5.3-Flash lane runs the same native executor.
+`glm-dsa` engines.
 
 ### GLM-5.3-Flash on `--backend cpu`
 
@@ -173,8 +173,8 @@ which is how the split is checked for correctness on a single-GPU machine.
 GLM-5.2 and GLM-5.3 (`glm-dsa`) retain a **local, single-process** native TP
 executor and reject `--tp-node-id` / `--tp-peers`. GLM-5.3-Flash (`glm5next`)
 runs `--tp N` as the shared runtime's per-rank graphs (see
-[Placements](#placements)); its multi-node modes run on its previous engine's
-distributed adapter (see [Lanes held on the previous engine](#lanes-held-on-the-previous-engine)).
+[Placements](#placements)), and both modes across nodes on the same runtime (see
+[Across nodes](#across-nodes)).
 
 ### Serving concurrent requests
 
@@ -238,9 +238,7 @@ later request that starts with the same tokens adopts instead of re-prefilling, 
 each of N parallel conversations keeps its own for its next turn. Memory takes
 retained slots back oldest first: a new request with no room for a slot, or a
 graph that does not fit (a longer context, a larger batch), frees one instead of
-failing. glm-dsa may rewind such a slot by up to 16 tokens, while the previous
-GLM-5.3-Flash engine (on the held multi-node lane) reuses only an exact prefix, because its
-KDA state cannot be rewound. GLM-5.3-Flash on the shared runtime reuses prompts
+failing. glm-dsa may rewind such a slot by up to 16 tokens. GLM-5.3-Flash on the shared runtime reuses prompts
 through the runtime's prefix cache with prompt-end checkpoints instead (see
 [Serving on the shared runtime](#serving-on-the-shared-runtime)).
 `--no-prefix-cache` turns all of it off.
@@ -588,10 +586,10 @@ as its last stderr line and exits with code 2 (USAGE.md, "Exit codes").
 ### Environment knobs
 
 These are read by the native whole-model executor and the managed per-op path:
-they apply to GLM-5.2 and GLM-5.3 (`glm-dsa`), and to
-GLM-5.3-Flash only on the lane held on its previous engine (multi-node `ggml_cuda`; see
-[Lanes held on the previous engine](#lanes-held-on-the-previous-engine)). On the
-switched lanes GLM-5.3-Flash uses the shared runtime's settings instead: the
+they apply to GLM-5.2 and GLM-5.3 (`glm-dsa`), and to no GLM-5.3-Flash load (no lane is
+held on its previous engine since 2026-12-16; see
+[Lanes held on the previous engine](#lanes-held-on-the-previous-engine)). GLM-5.3-Flash uses
+the shared runtime's settings instead: the
 `TS_SCHED_*` budgets, the runtime's prompt step width, `--cpu-moe-threads` /
 `TS_CPU_MOE_THREADS`, `TS_LOAD_*`, `MAX_CONTEXT`, `KV_CACHE_DTYPE` and the
 runtime's device-memory budget.
@@ -750,8 +748,9 @@ the `glm5next` descriptor builds `Glm5NextRuntimeModel`, a family on the shared
 decoder runtime ([unified execution](../design/unified-execution.md): the graph
 IR and the tensor executors), with the shared runtime's serving contract on every
 backend: `cpu`, `ggml_cpu`, `ggml_metal`, `ggml_cuda`, `ggml_vulkan`, `cuda` and,
-new for this model, `mlx`. One lane, multi-node `ggml_cuda`, stays on the previous
-engine until its remaining checks pass; see [Lanes held on the previous engine](#lanes-held-on-the-previous-engine).
+new for this model, `mlx`, and across nodes on `ggml_cuda`. The lanes held on the
+previous engine at the switch were all released by 2026-12-16; see
+[Lanes held on the previous engine](#lanes-held-on-the-previous-engine).
 GLM-5.2 and GLM-5.3 (`glm-dsa`) are unchanged: they keep `GlmDsaModel` and the
 native whole-model executor described above.
 
@@ -793,8 +792,45 @@ native whole-model executor described above.
   stacks are read from the files in one call and the embedding is uploaded from
   the file; when the run drafts with the NextN head, its experts load with the
   trunk's.
-- **Across nodes** (`--tp-node-id` / `--tp-peers`) GLM-5.3-Flash still runs on its
-  previous engine (see [Multi-node `ggml_cuda`](#multi-node-ggml_cuda)).
+- **Across nodes** (`--tp-node-id` / `--tp-peers`) on `ggml_cuda`: see
+  [Across nodes](#across-nodes).
+
+### Across nodes
+
+Since 2026-12-16 (stage S10b) multi-node layer split and tensor parallelism run on
+the shared runtime ([multi-node guide](../multi-node-inference.md)); before, they
+ran on the previous engine's distributed adapter
+([history](#multi-node-ggml_cuda)).
+
+- **Layer split** (`--layer-split P` on every node): each node runs the whole-layer
+  stages of its own layers as graphs, its first stage taking the previous node's
+  hand-off (every hyper-connection stream, F32) and its last stage handing its rows
+  to the next. A long prompt pipelines over every node's stages in chunks (the
+  same chunks one process takes: 512 rows up to 3,072-row prompts, 1,024 above):
+  each node works on its own chunk while the next node works on the one before,
+  where a prompt step used to run through one node and then the other. Each node
+  uploads the routed experts of its own layers at load, read straight from the
+  model files.
+- **Tensor parallelism** (`--tp T` on every node, `T x nodes` global ranks): each
+  node's ranks run their shards as per-rank graphs, every partial summed over the
+  node's ranks and then the nodes.
+- **Serving** goes through the shared runtime's multi-node slot API: the driver
+  mirrors each request's slot, steps and release to every node, and the nodes
+  vote on the slots they hold after each change.
+
+Two local nodes of two A40s each on one host (loopback peers; UD-Q3_K_XL; the
+server; two ABBA rounds for the layer split, one for TP), against the
+previous engine:
+
+| Placement | Prefill ~512 | Prefill ~2K | Decode | Probe NLL ratio | Notes |
+|---|---:|---:|---:|---:|---|
+| `--layer-split 2` a node | 541 vs 550 tok/s (0.985x) | 1,140 vs 970 (1.18x) | 33.4 vs 32.3 (1.03x) | 1.0016 | greedy streams equal one process's `--layer-split 4`; ready in 13 s against 18; peak RSS 1.85 against 1.83 GB |
+| `--tp 2` a node | 347 vs 170 (2.04x) | 394 vs 180 (2.18x) | 40.6 vs 19.8 (2.04x) | 0.986 | at `MAX_CONTEXT=4096`: the previous engine refuses `--tp` over these nodes at 20,480 (40.1 GiB of weights a rank) |
+
+The time to the first token of a ~512-token prompt over the layer split is
+1.12x the previous engine's (1,139 against 1,019 ms): each request's slot is set
+up on every node before its prompt step, and the driver waits for the slower
+node (25-200 ms a request).
 
 ### Serving on the shared runtime
 
@@ -843,8 +879,6 @@ built no NextN head (llama.cpp leaves it unimplemented too).
   head's rows are part of the slot and its checkpoints, so a resent prompt resumes
   at its end.
 
-On the held multi-node lane the previous engine does not speculate.
-
 ### Vision
 
 `--image`, multi-image prompts and multi-turn image sessions run the GLM-OCR ViT
@@ -865,18 +899,17 @@ measured allowance (design §6.1).
 
 ### Lanes held on the previous engine
 
-A hold list in code (`GlmDsaArchitecture.LegacyHolds`) keeps one lane on the
-previous engine (`GlmDsaModel`) until the shared runtime passes its remaining
-checks. No option, switch or environment variable selects either engine. A load
-on the held lane says so once:
+None since 2026-12-16. A hold list in code (`GlmDsaArchitecture.LegacyHolds`, no
+option, switch or environment variable) kept three lanes on the previous engine
+(`GlmDsaModel`) at the switch until the shared runtime passed their remaining
+checks; it is empty now, and stage S11 deletes it with the previous engine.
 
-```
-Note: GLM-5.3-Flash on --backend ggml_cuda runs on its previous engine until the shared runtime passes this lane's remaining checks (multi-node tensor parallelism and layer split not run (D56)).
-```
-
-| Lane | Previous engine | Open checks |
-|---|---|---|
-| multi-node `ggml_cuda` (`--tp-node-id` / `--tp-peers`, multi-node `--layer-split`) | the native executor's distributed stages and ranks | multi-node tensor parallelism and layer split not run on the runtime (D56) |
+Multi-node `ggml_cuda` (`--tp-node-id` / `--tp-peers`, layer split and tensor
+parallelism) was held until it had run on the runtime (design D56, D81). Its
+first run left the layer split's prompts 0.78-0.90x the previous engine's: a
+prompt step ran through one node and then the other. The prompt now pipelines
+over the nodes' stages, and each node uploads its experts at load; its checks
+passed on 2026-12-16 (stage S10b; see [Across nodes](#across-nodes)).
 
 `--backend ggml_vulkan` was held too, on the native whole-model executor, for its
 greedy streams: the widest first parting from the previous engine's own record
@@ -895,12 +928,9 @@ now runs the runtime family on every placement (one device, `--layer-split`,
 `--tp`, host experts, the hybrid) with NextN and n-gram speculation, and prints no
 note.
 
-The held lane runs the previous engine with its behaviour: one mirrored text
-sequence, no speculation, and the `TS_GLM_*` [environment knobs](#environment-knobs).
-A lane leaves the list when its checks pass; stage S11 deletes the previous
-GLM-5.3-Flash engine (its managed Flash branches, the native Flash graphs,
-`GlmCudaEngine` and the Flash-only tests) together with the holds. The
-subsections below describe that engine.
+Stage S11 deletes the previous GLM-5.3-Flash engine (its managed Flash branches,
+the native Flash graphs, `GlmCudaEngine` and the Flash-only tests) together with
+the empty hold list. The subsections below describe that engine.
 
 #### The previous native executor on `ggml_vulkan` (history)
 
@@ -931,7 +961,9 @@ combined scheduler fallback, which adds the shared expert once on rank 0.
 
 #### Multi-node `ggml_cuda`
 
-`--tp-node-id` and `--tp-peers` extend either mode across nodes on `ggml_cuda`.
+Until 2026-12-16 GLM-5.3-Flash's multi-node loads ran on the previous engine (now
+[across nodes](#across-nodes) on the shared runtime); glm-dsa never ran across
+nodes. On that engine `--tp-node-id` and `--tp-peers` extended either mode across nodes on `ggml_cuda`.
 Routed-expert shards use the global rank count, and cross-node reductions
 complete before nonlinear hyper-connection operations. Distributed TP replicates
 attention and its caches to preserve the complete head geometry and avoid the

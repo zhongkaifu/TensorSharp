@@ -115,8 +115,8 @@ public sealed class RuntimeFamilyDigestTests(ITestOutputHelper output) : IDispos
                 try
                 {
                     using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
-                    // The glm5next descriptor holds some lanes on the legacy model until stage S11 (GlmDsaArchitecture.LegacyHolds):
-                    // the runtime family is built directly.
+                    // The runtime family is built directly (the glm5next descriptor builds it on every lane since 2026-12-16; its
+                    // hold list, GlmDsaArchitecture.LegacyHolds, is empty until stage S11 deletes it).
                     using ModelBase model = family.StartsWith("glm5next", StringComparison.Ordinal)
                         ? GlmDsaArchitecture.CreateRuntimeModel(path, backend)
                         : ModelBase.Create(path, backend);

@@ -80,7 +80,7 @@ Tensor-parallel stages reduce within their node; only the activation crosses the
 network, as in any layer pipeline. Every stage's `--tp` must divide the model's
 attention, KV and recurrent head counts and FFN width.
 
-Other stage executors (GLM, Qwen 3.8 Flash Next) need the same
+Other stage executors (Qwen 3.8 Flash Next) need the same
 `--layer-split` and no `--tp` on every node, and refuse other shapes at load.
 
 ## Launch tensor parallelism
@@ -102,12 +102,12 @@ commands with its first shard, on `ggml_cuda`; see the [DeepSeek settings](model
 
 Use the same explicit `--kv-cache-dtype f16 --n-cpu-moe 0` on both nodes for a
 matched GPU comparison. Sparse host-mapped tables such as Qwen PLE and DeepSeek
-Engram remain host-backed with zero CPU expert offload. GLM distributed TP
-requires GPU-resident routed experts and native hyper-connection kernels;
-leave `TS_GLM_TP_SHARD` unset and disable tracing. Distributed GLM replicates
-attention to preserve its full head geometry, shards routed-expert intermediate
-rows across the global ranks and reduces their outputs before hyper-connections.
-Attention weights and caches therefore require space on every rank.
+Engram remain host-backed with zero CPU expert offload. GLM-5.3-Flash's
+distributed TP (on the shared decoder runtime since 2026-12-16) runs each node's
+ranks as per-rank graphs, its shards those of the global rank count, every
+partial summed over the node's ranks and then over the nodes. Its previous engine
+replicated attention on every rank, so with `UD-Q3_K_XL` it refused `--tp 2` on
+each of two 46 GB A40 nodes at a 20,480-token context, where the runtime loads.
 Qwen distributed TP retains attention and recurrence on each rank and shards
 the FFN output rows. It exchanges larger exact F32 activation gathers to retain
 the local arithmetic, so network costs can dominate decode.
@@ -118,7 +118,7 @@ the local arithmetic, so network costs can dominate decode.
 | --- | --- | --- |
 | DeepSeek V4.1 Flash, including 1017 | `ggml_cuda` | The shared decoder runtime (`DeepSeek41RuntimeModel`), each node's stages as whole-forward graphs ([graph families](#graph-families-on-the-shared-decoder-runtime)): stages transfer every hyper-connection stream, the delayed gate, a crossing index group's queries and the newly written rows of shared KV sources. Layer split, tensor parallelism and the hybrid; YOCO, vision and DSpark work across a layer split, and DSpark is refused across multi-node tensor parallelism ([card](models/deepseek41.md#multi-gpu-and-multi-node)). |
 | Qwen3.8 Flash Next (`qwen4exp`) | `ggml_cuda` | The shared decoder runtime (`Qwen4ExpRuntimeModel`), each node's stages as whole-forward graphs ([graph families](#graph-families-on-the-shared-decoder-runtime)): stages transfer the complete hyper-connection residual (every stream). GDN recurrence, convolution, PLE and QSA state stay with their owning layers. The same `--layer-split` on every node and no `--tp` within a stage (the local hybrid is `--tp T --layer-split P` on one machine). Its MTP head is refused across nodes ([graph families](#graph-families-on-the-shared-decoder-runtime)). |
-| GLM-5.3-Flash (`glm5next` / `glm5-next`) | `ggml_cuda` | Multi-node loads stay on GLM-5.3-Flash's previous engine (its local placements moved to the shared decoder runtime on 2026-12-15; see [the GLM card](models/glm.md#lanes-held-on-the-previous-engine)). Native stages transfer the complete hyper-connection residual. KDA recurrence and pooled DSA/MLA caches stay with their owning layers. Text forwards only; older `glm-dsa` variants remain local. |
+| GLM-5.3-Flash (`glm5next` / `glm5-next`) | `ggml_cuda` | The shared decoder runtime (`Glm5NextRuntimeModel`, since 2026-12-16; before, the previous engine's native stages), each node's stages as whole-forward graphs ([graph families](#graph-families-on-the-shared-decoder-runtime)): stages transfer every hyper-connection stream; KDA recurrence and pooled DSA/MLA caches stay with their owning layers. A long prompt pipelines over every node's stages in chunks, and each node uploads its own layers' routed experts at load. Layer split and tensor parallelism; older `glm-dsa` variants remain local ([card](models/glm.md#across-nodes)). |
 | Mistral 3 dense text tower | `ggml_cuda`, `ggml_vulkan` | Shared dense pipeline transfers F32 hidden activations. Each node loads only its layer weights/KV state; the first stage embeds and the last stage computes logits. Nodes may differ in GPU count and `--tp`. |
 | Qwen 3.5 / 3.6 (`qwen35`, `qwen35moe`) | `cuda`, `ggml_cuda`, `ggml_vulkan` | The shared decoder runtime: F32 hidden activations cross nodes; GDN recurrent and convolution state and the KV cache stay with their owning layers. Nodes may differ in GPU count and `--tp`. Requests run one at a time (no batched forward across nodes). Speculative decoding (the checkpoint's MTP head, a `--draft-model` DFlash/DFlash2 drafter, n-gram) drafts on node 0; see [speculative decoding across nodes](#speculative-decoding-across-nodes). |
 

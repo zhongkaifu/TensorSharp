@@ -306,7 +306,7 @@ within each trunk's own backend gate: Gemma 4 on the ggml backends (`ggml_cpu`
 included) and on `cuda`, Qwen 3.8 Flash Next on every backend it loads on, GPT-OSS
 on every backend, and
 GLM-5.3-Flash on every backend (beside its own NextN head on the shared decoder
-runtime; its multi-node lane, held on its previous engine, does not speculate -
+runtime; across nodes it drafts on the driver, which runs the last stage -
 see [rejection on a recurrent trunk](#rejection-on-a-recurrent-trunk)). (Gemma 4 used to be gated on its
 assistant GGUF too; the gate was an artifact — its multi-row verify is the same
 fused whole-model kernel its prefill runs, and the hidden-state capture is only
@@ -937,8 +937,8 @@ rejection (`TSGgml_GlmKdaStateRestore`), after which the runtime re-forwarded th
 accepted prefix. Its synthetic-fixture proofs are in
 `Glm5NextSpeculativeRollbackTests`. `--backend cuda` left the previous engine in
 stage S6c and drafts with n-gram and the NextN head like the other switched lanes;
-so does `ggml_vulkan` since 2026-12-16; multi-node runs (still held on the
-previous engine) do not speculate.
+so do `ggml_vulkan` and multi-node runs since 2026-12-16 (across nodes the driver,
+which runs the last stage, drafts).
 
 ## Sliding-window caches and rollback
 
