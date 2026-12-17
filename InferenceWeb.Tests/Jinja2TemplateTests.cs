@@ -145,6 +145,71 @@ public class Jinja2TemplateTests
     }
 
     [Theory]
+    [InlineData("{% for x in l %}{% if loop.index0 == l|length - 1 %}L{% else %}.{% endif %}{% endfor %}", "..L")]
+    [InlineData("{% for x in l %}{% if loop.index0 + 1 < l|length %}M{% else %}E{% endif %}{% endfor %}", "MME")]
+    [InlineData("{% if l|length - 1 > 1 %}Y{% else %}N{% endif %}", "Y")]
+    [InlineData("{{ 10 - 3 - l|length }}", "4")]
+    [InlineData("{{ l|length - 1 + 5 - 2 }}", "5")]
+    [InlineData("{{ 1 - 4 + 10 }}", "7")]
+    [InlineData("{{ 5 + -2 }}", "3")]
+    public void ArithmeticInComparisonsAndChains(string template, string expected)
+    {
+        // Mistral/Llama-style templates compare loop.index0 with `messages|length - 1`
+        // to find the last turn. The offset was dropped (the filter took the whole
+        // text), so the comparison never matched; `a - b - c` and `a - b + c` were
+        // also split at the first operator and lost the later terms.
+        var ctx = new Dictionary<string, object> { ["l"] = new List<object> { 1, 2, 3 } };
+        Assert.Equal(expected, Render(template, ctx));
+    }
+
+    [Fact]
+    public void RoleAlternationCheck_DoesNotRaiseOnAlternatingConversation()
+    {
+        // The role check shipped in the Mistral-7B-Instruct-v0.1/v0.2, Llama-2 and Gemma
+        // templates. `loop.index0 % 2` evaluated to `loop.index0`, so every turn after
+        // the first was reported as breaking the alternation and the host warned that
+        // part of the conversation was missing from the prompt.
+        const string tmpl =
+            "{% for message in messages %}" +
+            "{% if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}" +
+            "{{ raise_exception('Conversation roles must alternate user/assistant/user/assistant/...') }}" +
+            "{% endif %}{{ message['content'] }};{% endfor %}";
+        List<object> Turns(params string[] roles)
+        {
+            var list = new List<object>();
+            for (int i = 0; i < roles.Length; i++)
+                list.Add(new Dictionary<string, object> { ["role"] = roles[i], ["content"] = i.ToString() });
+            return list;
+        }
+
+        string rendered = new Jinja2Template(tmpl).Render(
+            new Dictionary<string, object> { ["messages"] = Turns("user", "assistant", "user", "assistant", "user") },
+            out IReadOnlyList<string> raised);
+        Assert.Equal("0;1;2;3;4;", rendered);
+        Assert.Empty(raised);
+
+        // A genuine violation is still reported.
+        new Jinja2Template(tmpl).Render(
+            new Dictionary<string, object> { ["messages"] = Turns("user", "user") },
+            out IReadOnlyList<string> raisedForRepeat);
+        Assert.Single(raisedForRepeat);
+    }
+
+    [Theory]
+    [InlineData("{{ 7 % 3 }}", "1")]
+    [InlineData("{{ -7 % 3 }}", "2")]
+    [InlineData("{{ 7 // 2 }}", "3")]
+    [InlineData("{{ -7 // 2 }}", "-4")]
+    [InlineData("{{ 3 * 4 }}", "12")]
+    [InlineData("{{ 2 + 3 * 4 }}", "14")]
+    [InlineData("{{ (2 + 3) * 4 }}", "20")]
+    [InlineData("{{ '-' * 3 }}", "---")]
+    [InlineData("{{ 'ab' ~ 1 + 1 ~ 'c' }}", "ab11c")]
+    [InlineData("{{ 5 // 0 }}", "")]
+    public void MultiplicativeOperators_FollowPythonSemantics(string template, string expected)
+        => Assert.Equal(expected, Render(template, new Dictionary<string, object>()));
+
+    [Theory]
     [InlineData("{{ '<|eot|><image>' | string | replace('<|', '< |') | replace('<image>', '< image>') }}", "< |eot|>< image>")]
     [InlineData("{{ 'aaab' | replace('a', 'z', 2) }}", "zzab")]
     [InlineData("{{ 'aaab' | replace('a', 'z', -1) }}", "zzzb")]
