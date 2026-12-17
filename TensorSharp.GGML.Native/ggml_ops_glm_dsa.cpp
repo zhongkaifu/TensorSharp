@@ -15,6 +15,10 @@
 // A per-op managed forward would spend more time in host round trips than in
 // arithmetic.
 //
+// It serves the glm-dsa architecture only (GLM-5.2 and the non-Flash GLM-5.3).
+// GLM-5.3 Flash (glm5next) runs on the shared decoder runtime on every backend,
+// and the loader refuses its GGUFs.
+//
 // The graph is a port of llama.cpp's `src/models/glm-dsa.cpp`:
 //   * MLA with the absorption optimisation. The cache holds ONE compressed row
 //     per token (kv_lora_rank + n_rot = 576 halfs), and the per-head K/V
@@ -47,16 +51,9 @@
 #include "ggml_ops_cuda_launch_policy.h"
 #include "ggml_ops_internal.h"
 #include "dsv4_file_warm.h"
-#include "ggml_ops_precision_policy.h"
-#include "ggml_ops_matmul_precision.h"
-#include "ggml_ops_dsv4_fused.h"
-#ifdef TSG_GGML_USE_CUDA
-#include "ggml-cuda.h"
-#endif
 #include "glm_file_strip.h"
 
 #include "gguf.h"
-#include "ggml-impl.h" // ggml_graph_view for segmented TP execution
 
 #include <cinttypes>
 #include <cmath>
@@ -68,16 +65,12 @@
 #include <algorithm>
 #include <atomic>
 #include <list>
-#include <deque>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <string>
 #include <thread>
 #include <vector>
-#include "ggml_ops_layer_pipeline.h"
-#include "ggml_ops_graph_optimize.h"
-#include "layer_partition.h"
 
 #if !defined(_WIN32)
 #include <sys/mman.h>
@@ -147,23 +140,6 @@ struct glm_hparams
     int32_t indexer_head_size = 0;
     int32_t indexer_top_k = 0;
     std::vector<uint8_t> indexer_full;   // per trunk layer
-
-    // --- GLM-5.3-Flash (glm5next) ------------------------------------------
-    // The hybrid successor: 34 of 45 trunk layers are KDA linear attention, the
-    // MLA+DSA layers are NoPE (n_rot 0), the indexer scores 4-cell pools, and
-    // every residual crossing goes through Sinkhorn-constrained hyper-connections.
-    bool    g5n = false;
-    int32_t kda_head_dim = 0;            // 128
-    int32_t kda_n_head = 0;              // n_head on KDA layers (64)
-    float   kda_gate_lb = -5.0f;         // multiplicative gate lower bound
-    int32_t d_conv = 0;                  // short conv kernel (4)
-    int32_t indexer_kpool = 0;           // cells per pool (4); 0 = unpooled (5.2)
-    int32_t hc_mult = 0;                 // hyper-connection stream count (4)
-    int32_t hc_sinkhorn = 20;
-    float   hc_eps = 1e-6f;
-    float   swiglu_clamp = 0.0f;         // 0 = no clamp
-    float   norm_eps = 0.0f;             // indexer k_norm LayerNorm eps (1e-6; 0 for glm-dsa)
-    std::vector<uint8_t> is_recr;        // per trunk layer: KDA (1) vs MLA+DSA (0)
     float   rms_eps = 1e-5f;
     float   rope_freq_base = 10000.0f;
     int32_t n_ctx_train = 0;
@@ -207,35 +183,6 @@ struct glm_layer_weights
     ggml_tensor * idx_k_norm_b = nullptr;
     ggml_tensor * idx_proj = nullptr;
 
-    // --- glm5next: KDA linear attention ----------------------------------
-    ggml_tensor * kda_wq = nullptr;      // [n_embd, d_inner]
-    ggml_tensor * kda_wk = nullptr;
-    ggml_tensor * kda_wv = nullptr;
-    ggml_tensor * kda_wo = nullptr;      // [d_inner, n_embd]
-    ggml_tensor * kda_conv_q = nullptr;  // [d_conv, 1, d_inner]
-    ggml_tensor * kda_conv_k = nullptr;
-    ggml_tensor * kda_conv_v = nullptr;
-    ggml_tensor * kda_f_a = nullptr;     // [n_embd, 128]
-    ggml_tensor * kda_f_b = nullptr;     // [128, d_inner]
-    ggml_tensor * kda_dt_b = nullptr;    // [d_inner]
-    ggml_tensor * kda_a = nullptr;       // [n_head] (-exp(A_log))
-    ggml_tensor * kda_beta = nullptr;    // [n_embd, n_head]
-    ggml_tensor * kda_g_a = nullptr;     // [n_embd, 128]
-    ggml_tensor * kda_g_b = nullptr;     // [128, d_inner]
-    ggml_tensor * kda_o_norm = nullptr;  // [head_dim]
-
-    // --- glm5next: Sinkhorn hyper-connections ----------------------------
-    ggml_tensor * hc_attn_fn = nullptr;    // [hc*n_embd, (2+hc)*hc]
-    ggml_tensor * hc_attn_scale = nullptr; // [3]
-    ggml_tensor * hc_attn_base = nullptr;  // [(2+hc)*hc]
-    ggml_tensor * hc_ffn_fn = nullptr;
-    ggml_tensor * hc_ffn_scale = nullptr;
-    ggml_tensor * hc_ffn_base = nullptr;
-
-    // --- glm5next: pooled indexer compressor -----------------------------
-    ggml_tensor * idx_comp_gate = nullptr; // [n_embd, d_idx]
-    ggml_tensor * idx_comp_ape = nullptr;  // [d_idx, kpool]
-
     // NextN/MTP wiring. Only the trailing draft block carries these; the eh_proj
     // is replicated on every rank (it runs before the head split) and the two
     // optional tensors are absent from GLM-5.2, which shares the trunk's
@@ -256,7 +203,6 @@ struct glm_layer
     bool cpu_moe = false;     // routed experts live in host RAM
     bool indexer_full = false;
     bool is_moe = false;
-    bool recurrent = false;   // glm5next: KDA linear attention instead of MLA
 
     // Shard boundaries under tensor parallelism (rank r owns [first[r], first[r+1])).
     int head_first[MAX_GPUS + 1] = {};
@@ -299,8 +245,6 @@ static int shard_first_rot(int total, int n, int r, int rot)
 // only on layers that compute a fresh top-k.
 struct glm_slot
 {
-    // A partial recurrent-state restore cannot be reused until a successful reset.
-    bool kda_restore_failed = false;
     int id = 0;
     int64_t n_past = 0;
     // [rank][layer]. Under tensor parallelism every rank keeps its own copy of
@@ -308,12 +252,6 @@ struct glm_slot
     // across the split and no collective is needed to share them.
     std::vector<ggml_tensor *> kv_k[MAX_GPUS];    // [n_kv_row, n_ctx] F16
     std::vector<ggml_tensor *> idx_k[MAX_GPUS];   // [indexer_head_size, n_ctx] F16 (or null)
-                                                  // glm5next: [d_idx, 2, n_ctx] key|gate pairs
-
-    // glm5next KDA recurrent state, F32, updated in place by the graph:
-    //   conv: [d_conv-1, 3*d_inner]   ssm: [head_dim, head_dim, n_head]
-    std::vector<ggml_tensor *> kda_conv[MAX_GPUS];
-    std::vector<ggml_tensor *> kda_ssm[MAX_GPUS];
 };
 
 struct tensor_source
@@ -337,18 +275,6 @@ struct graph_inputs
     ggml_tensor * kq_mask[MAX_GPUS + 1] = {};  // F16/F32 [n_kv, nt]
     ggml_tensor * lid_mask[MAX_GPUS + 1] = {}; // F16 [n_kv, nt] (sparse layers only)
     ggml_tensor * kv_idxs[MAX_GPUS + 1] = {};  // I64 [nt] destination cache rows
-    // glm5next pooled indexer (sparse graphs only): the pool->cell map, the
-    // per-query pool visibility bias, and the always-attended trailing cells of
-    // each query's own (incomplete) pool with their write values (0 for a real
-    // tail cell, -inf for an unused lane - a no-op write on the -inf canvas).
-    ggml_tensor * pool_cells[MAX_GPUS + 1] = {};   // I32 [kpool * n_pools]
-    ggml_tensor * pool_bias[MAX_GPUS + 1] = {};    // F16 (fused) / F32 [n_pools, nt]
-    ggml_tensor * trail_cells[MAX_GPUS + 1] = {};  // I32 [kpool, nt]
-    ggml_tensor * trail_vals[MAX_GPUS + 1] = {};   // F32 [1, kpool, nt]
-    // glm5next vision: embedding rows that replace the token embeddings of
-    // image-placeholder positions (embedding device only).
-    ggml_tensor * embd_rows = nullptr;             // F32 [n_embd, n_ovr]
-    ggml_tensor * embd_idx = nullptr;              // I64 [n_ovr]
     ggml_tensor * out_ids = nullptr;           // I32 [n_out]
     /// NextN/MTP only: the trunk hidden state of the token preceding each row,
     /// F32 [n_embd, nt]. Lives on the embedding device like inp.tokens.
@@ -362,49 +288,6 @@ struct trace_entry
 {
     std::string name;
     ggml_tensor * t;
-};
-
-/// GLM owns its backend instances instead of using the process-wide GGML TP
-/// singleton, so its segmented executor owns a communicator for those exact
-/// instances as well.  The ABI is the same one used by ggml's meta backend and
-/// TensorSharp's fused Gemma/Qwen paths (NCCL on CUDA, with the backend's other
-/// transports behind the same entry point).
-struct glm_tp_comm
-{
-    using init_fn_t = void * (*)(ggml_backend_t *, size_t);
-    using free_fn_t = void (*)(void *);
-    using allreduce_fn_t = bool (*)(void *, ggml_tensor **);
-
-    void * ctx = nullptr;
-    free_fn_t free_fn = nullptr;
-    allreduce_fn_t allreduce_fn = nullptr;
-
-    ~glm_tp_comm()
-    {
-        if (ctx && free_fn) free_fn(ctx);
-    }
-
-    bool init(ggml_backend_t * backends, int n)
-    {
-        if (!backends || n < 2 || !backends[0]) return false;
-        ggml_backend_dev_t dev = ggml_backend_get_device(backends[0]);
-        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        if (!reg) return false;
-        auto init_fn = reinterpret_cast<init_fn_t>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_init"));
-        free_fn = reinterpret_cast<free_fn_t>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_free"));
-        allreduce_fn = reinterpret_cast<allreduce_fn_t>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor"));
-        if (!init_fn || !allreduce_fn) return false;
-        ctx = init_fn(backends, (size_t) n);
-        return ctx != nullptr;
-    }
-
-    bool allreduce(ggml_tensor ** tensors) const
-    {
-        return ctx && allreduce_fn && allreduce_fn(ctx, tensors);
-    }
 };
 
 /// One token of a batched decode step: which sequence slot it belongs to, where
@@ -422,32 +305,21 @@ struct bd_token
     ggml_tensor * kv_idx[MAX_GPUS + 1] = {};    // I64 [1]  destination cache row
     ggml_tensor * kq_mask[MAX_GPUS + 1] = {};   // F16 [n_kv, 1]
     ggml_tensor * lid_mask[MAX_GPUS + 1] = {};  // F16 [n_kv, 1]
-    // glm5next pooled indexer (sparse tokens only): this token's pool map,
-    // pool-visibility bias and always-attended trailing-pool lanes.
-    ggml_tensor * pool_cells[MAX_GPUS + 1] = {};  // I32 [n_kv]
-    ggml_tensor * pool_bias[MAX_GPUS + 1] = {};   // F16 (fused) / F32 [n_pools, 1]
-    ggml_tensor * trail_cells[MAX_GPUS + 1] = {}; // I32 [kpool, 1]
-    ggml_tensor * trail_vals[MAX_GPUS + 1] = {};  // F32 [1, kpool, 1]
 };
 
 struct graph_build_result
 {
-    int64_t n_ovr = 0;   // glm5next vision-override rows this graph expects
-
     ggml_context * ctx = nullptr;
     ggml_cgraph * gf = nullptr;
     ggml_backend_sched_t sched = nullptr;
     graph_inputs inp;
     ggml_tensor * logits = nullptr;
-    ggml_tensor * pipeline_input = nullptr;
-    ggml_tensor * pipeline_output = nullptr;
     /// Post-final-norm hidden state, one row per token, when want_h. This is
     /// llama.cpp's `h_nextn`: what the trunk hands the draft head, and what the
     /// draft head hands its own next step.
     ggml_tensor * h_nextn = nullptr;
     int64_t nt = 0;
     int64_t n_kv = 0;
-    std::vector<int64_t> decode_row_kv;
     int64_t n_out = 0;
     bool sparse = false;
     bool want_logits = true;
@@ -460,29 +332,8 @@ struct graph_build_result
     std::vector<bd_token> bd;
     std::vector<trace_entry> traces;
 
-    // Fast glm5next TP: one independently allocated graph per rank, cut at its
-    // collective boundaries. Distributed FFNs gather disjoint activation and
-    // final FFN rows; local legacy TP reduces partial dots. Rank 0 is this object and
-    // the other ranks live in tp_peers; keeping them under the same cache entry
-    // makes graph-shape eviction atomic across the group.
-    bool tp_fused = false;
-    int tp_rank = -1;
-    ggml_gallocr_t galloc = nullptr;
-    ggml_backend_t precise_backend = nullptr;
-    std::deque<tsg_dsv4_fused_desc> tp_matmuls;
-    tsg::TpRankPlan tp_plan;
-    std::vector<ggml_tensor *> tp_boundary;
-    std::vector<std::unique_ptr<graph_build_result>> tp_peers;
-
     ~graph_build_result()
     {
-        tp_peers.clear();
-        if (precise_backend)
-        {
-            ggml_backend_synchronize(precise_backend);
-            ggml_backend_free(precise_backend);
-        }
-        if (galloc) ggml_gallocr_free(galloc);
         if (sched) ggml_backend_sched_free(sched);
         if (ctx) ggml_free(ctx);
     }
@@ -490,10 +341,6 @@ struct graph_build_result
 
 struct glm_model
 {
-    struct expert_row_slice { int64_t first = 0, count = 0; };
-    // Physical output rows, including complete MMQ tiles when necessary.
-    // Small unsupported strip geometries retain a full projection and crop it.
-    std::map<std::string, std::vector<expert_row_slice>> exact_expert_rows;
     glm_hparams hp;
 
     ggml_backend_t backends[MAX_GPUS + 1] = {};
@@ -516,10 +363,6 @@ struct glm_model
     size_t mmap_weight_bytes = 0;
 
     ggml_tensor * tok_embd = nullptr;
-    // Rank-local copies used by the segmented TP path. tok_embd_rank[0] aliases
-    // tok_embd; the remaining entries are separately loaded onto their rank's
-    // GPU so every graph starts from a wholly local residual stream.
-    ggml_tensor * tok_embd_rank[MAX_GPUS] = {};
     ggml_tensor * output_norm = nullptr;
     ggml_tensor * output = nullptr;
 
@@ -544,39 +387,18 @@ struct glm_model
     /// matrices, and the two row-parallel outputs per layer are summed across
     /// ranks.
     int tp = 1;
-    // Local rank storage remains bounded by MAX_GPUS. Weight slices use the
-    // global rank count/offset, independently of the local device ordinals.
-    int global_tp = 1, rank_offset = 0;
-    using cross_reduce = bool (*)(void *, float *, int);
-    cross_reduce cross_node = nullptr;
-    void * cross_node_user = nullptr;
-    tsg_layer_pipeline::channel pipeline;
-    int layer_begin = 0, layer_end = 0;
-    bool terminal_failure = false;
-    bool parallel() const { return global_tp > 1; }
-    bool distributed() const { return cross_node || pipeline.active(); }
-    bool owns_layer(int layer) const { return !pipeline.active() || (layer >= layer_begin && layer < layer_end); }
-    void abort_distributed() {
-        terminal_failure = true;
-        if (cross_node) cross_node(cross_node_user, nullptr, -1);
-        if (pipeline.exchange) pipeline.exchange(pipeline.user, -1, -1, nullptr, -1);
-    }
+    bool parallel() const { return tp > 1; }
 
     /// Which tensors the tensor-parallel mode actually shards, as a bitmask
     /// (1 = attention heads, 2 = routed experts). Both by default;
     /// TS_GLM_TP_SHARD exists so either half can be turned off to attribute a
     /// regression or measure what each contributes.
     int tp_shard = 3;
-    // Cross-node GLM keeps attention's full head geometry. Quantized MLA
-    // projections and attention kernels need not round identically when the
-    // head grid changes; tiny local fixtures do not bound that accumulated
-    // error on a full checkpoint. Routed experts remain sharded below.
-    bool replicated_tp_attention() const { return hp.g5n && cross_node != nullptr; }
-    bool tp_heads() const { return (tp_shard & 1) != 0 && !replicated_tp_attention(); }
+    bool tp_heads() const { return (tp_shard & 1) != 0; }
     /// Number of adjacent attention heads that must stay together so every
     /// row-parallel output-projection slice starts and ends on a quantization
-    /// block boundary. GLM-5.3's 128-wide heads and K-quantized output weights
-    /// make this 2; GLM-5.2's 256-wide heads leave it at 1.
+    /// block boundary: more than 1 only when a value head is narrower than the
+    /// output weights' quantization block. GLM-5.2's 256-wide heads leave it at 1.
     int tp_head_group = 1;
     /// Cleared when the routed experts' rows do not split on a quantization
     /// block boundary; the experts then stay whole on every rank.
@@ -596,49 +418,8 @@ struct glm_model
     glm_slot * active_slot = nullptr;
     int next_slot_id = 0;
 
-    /// glm5next speculative decoding: a device-resident copy of ONE slot's KDA
-    /// recurrent state (conv tail + delta-net state, every rank and layer),
-    /// taken right before a verify batch and copied back when part of that
-    /// batch is rejected. One arena serves every slot - a speculative step
-    /// snapshots and restores within the same step, so two slots never need a
-    /// live copy at once, and every slot's state tensors have identical shapes
-    /// (TSGgml_GlmKdaStateCapture / TSGgml_GlmKdaStateRestore).
-    struct kda_snapshot
-    {
-        int slot_id = -1;
-        int64_t n_past = 0;
-        bool valid = false;
-        std::vector<ggml_tensor *> conv[MAX_GPUS];   // [rank][layer], mirrors glm_slot::kda_conv
-        std::vector<ggml_tensor *> ssm[MAX_GPUS];    // [rank][layer], mirrors glm_slot::kda_ssm
-        std::vector<ggml_context *> ctxs;            // one per buffer type the mirrors live in
-        std::vector<ggml_backend_buffer_t> bufs;
-
-        void release()
-        {
-            for (auto b : bufs) if (b) ggml_backend_buffer_free(b);
-            for (auto c : ctxs) if (c) ggml_free(c);
-            bufs.clear();
-            ctxs.clear();
-            for (int r = 0; r < MAX_GPUS; r++) { conv[r].clear(); ssm[r].clear(); }
-            valid = false;
-            slot_id = -1;
-        }
-    } kda_snap;
-
     bool flash_attn = false;
     bool fused_lid = false;      // ggml_lightning_indexer has a kernel here
-
-    // ggml_dsv4_hc_pre/post have a kernel on this backend (glm5next only).
-    // Probed at load; when false the graph builds the equivalent batched
-    // mul_mat instead of bouncing the residual stream through the CPU backend.
-    bool hc_native = true;
-
-    // The high-throughput glm5next TP executor. Unsupported configurations keep
-    // using the existing combined multi-backend scheduler graph.
-    bool tp_fused = false;
-    std::unique_ptr<glm_tp_comm> tp_comm;
-    bool tp_comm_reported = false;
-    std::vector<float> tp_host_stage[MAX_GPUS];
 
     // ggml_backend_sched's "a higher-priority backend wants this op" heuristic.
     // It is a win when a host-resident tensor is small enough to stream, and a
@@ -671,14 +452,6 @@ struct glm_model
 
     std::vector<float> logits;
 
-    // glm5next vision: embedding rows queued by the managed side to OVERRIDE the
-    // token embeddings of image-placeholder positions in the NEXT prompt
-    // forward. `index` is the row's position within that forward call's token
-    // array; the chunking wrapper slices per ubatch. Consumed (cleared) by the
-    // wrapper after the prompt completes.
-    struct embd_override { int64_t index; std::vector<float> rows; };
-    std::vector<embd_override> embd_ovr;
-
     // host scratch, refilled per ubatch
     std::vector<int32_t> h_tokens;
     std::vector<int32_t> h_pos;
@@ -697,7 +470,6 @@ struct glm_model
             if (sc.ctx) ggml_free(sc.ctx);
         }
         slot_ctxs.clear();
-        kda_snap.release();
         for (int i = 0; i <= MAX_GPUS; i++)
         {
             if (c_buf[i]) ggml_backend_buffer_free(c_buf[i]);
@@ -714,86 +486,11 @@ struct glm_model
                 if (mmap_addrs[i]) munmap(mmap_addrs[i], mmap_sizes[i]);
 #endif
         }
-        // A backend communicator refers to the backend instances, so release it
-        // before the loop below destroys those instances.
-        tp_comm.reset();
         for (int i = 0; i < n_backends; i++)
             if (backends[i]) ggml_backend_free(backends[i]);
         if (cpu_threadpool) ggml_threadpool_free(cpu_threadpool);
     }
 };
-
-static void glm_setenv_default(const char * name, const char * value)
-{
-    if (getenv(name) != nullptr) return;
-#if defined(_WIN32)
-    _putenv_s(name, value);
-#else
-    setenv(name, value, 0);
-#endif
-}
-
-/// Initialise the communicator against the backend objects owned by this GLM
-/// model. This deliberately does not touch tsg::g_device_states: the managed
-/// GLM wrapper keeps a lightweight GGML CPU context alive alongside the native
-/// executor, and replacing that process-wide singleton would invalidate it.
-static bool init_glm_tp_comm(glm_model & m)
-{
-    if (m.tp < 2 || m.tp > m.n_gpu) return false;
-    if (const char * ar = getenv("GGML_CUDA_ALLREDUCE"))
-        if (strcmp(ar, "none") == 0) return false;
-
-    ggml_backend_reg_t reg0 = nullptr;
-    for (int r = 0; r < m.tp; r++)
-    {
-        ggml_backend_dev_t dev = ggml_backend_get_device(m.backends[m.rank_device(r)]);
-        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        if (!reg || (reg0 && reg != reg0)) return false;
-        reg0 = reg;
-    }
-
-    // Keep decode-size residual reductions in F32 when the CUDA backend selects
-    // its internal two-rank transport. That transport may use BF16 for large
-    // prefill payloads, where halving transfer bytes is useful; its historical
-    // 1-byte threshold unnecessarily rounded every 16-KiB decode reduction.
-    // NCCL owns its separate datatype policy inside ggml-cuda.
-    glm_setenv_default("GGML_CUDA_AR_BF16_THRESHOLD", "1048576");
-
-#ifdef TSG_GGML_USE_CUDA
-    const char * reg_name = reg0 ? ggml_backend_reg_name(reg0) : nullptr;
-    const bool choose_allreduce = getenv("GGML_CUDA_ALLREDUCE") == nullptr;
-    if (reg_name && strcmp(reg_name, "CUDA") == 0)
-    {
-        // The native loader takes the first N devices of the requested backend,
-        // so its rank order is the CUDA ordinal order seen by this process.
-        int devices[MAX_GPUS];
-        for (int r = 0; r < m.tp; r++) devices[r] = r;
-
-        if (choose_allreduce && getenv("NCCL_P2P_DISABLE") == nullptr &&
-            tsg::tp_probe_cuda_peer_access(devices, m.tp) == 0)
-        {
-            glm_setenv_default("NCCL_P2P_DISABLE", "1");
-            fprintf(stderr, "[glm] TP peer access is non-functional; NCCL will use shared-memory transport\n");
-        }
-        // Also when the operator chose NCCL: correctness, not transport.
-        tsg::tp_cuda_respect_vmm_peer_limit(devices, m.tp);
-        if (choose_allreduce && tsg::tp_probe_cuda_collective(devices, m.tp) == 0)
-        {
-            // The backend's pinned-host device pipeline is a good two-rank
-            // fallback and still avoids 90 explicit tensor downloads/uploads.
-            glm_setenv_default("GGML_CUDA_ALLREDUCE", m.tp == 2 ? "internal" : "none");
-            fprintf(stderr, m.tp == 2
-                ? "[glm] NCCL probe failed; using the CUDA backend's internal two-rank AllReduce\n"
-                : "[glm] NCCL probe failed; segmented TP will use host-staged reductions\n");
-        }
-    }
-#endif
-
-    std::unique_ptr<glm_tp_comm> comm(new glm_tp_comm());
-    if (!comm->init(m.backends, m.tp)) return false;
-    m.tp_comm = std::move(comm);
-    return true;
-}
 
 // ---------------------------------------------------------------------------
 // GGUF helpers
@@ -826,41 +523,6 @@ static bool kv_bool(gguf_context * g, const char * key, bool * out)
     int64_t id = gguf_find_key(g, key);
     if (id < 0 || gguf_get_kv_type(g, id) != GGUF_TYPE_BOOL) return false;
     *out = gguf_get_val_bool(g, id);
-    return true;
-}
-
-static bool kv_arr_u32_as_u8(gguf_context * g, const char * key, std::vector<uint8_t> & out)
-{
-    const int64_t i = gguf_find_key(g, key);
-    if (i < 0 || gguf_get_kv_type(g, i) != GGUF_TYPE_ARRAY) return false;
-    const gguf_type et = gguf_get_arr_type(g, i);
-    const size_t n = gguf_get_arr_n(g, i);
-    out.resize(n);
-    const void * data = gguf_get_arr_data(g, i);
-    for (size_t j = 0; j < n; j++)
-    {
-        int64_t v = 0;
-        switch (et)
-        {
-            case GGUF_TYPE_UINT8:  v = ((const uint8_t  *) data)[j]; break;
-            case GGUF_TYPE_INT8:   v = ((const int8_t   *) data)[j]; break;
-            case GGUF_TYPE_UINT16: v = ((const uint16_t *) data)[j]; break;
-            case GGUF_TYPE_INT16:  v = ((const int16_t  *) data)[j]; break;
-            case GGUF_TYPE_UINT32: v = ((const uint32_t *) data)[j]; break;
-            case GGUF_TYPE_INT32:  v = ((const int32_t  *) data)[j]; break;
-            default: return false;
-        }
-        out[j] = v != 0 ? 1 : 0;
-    }
-    return true;
-}
-
-static bool kv_arr_f32_first(gguf_context * g, const char * key, float * out)
-{
-    const int64_t i = gguf_find_key(g, key);
-    if (i < 0 || gguf_get_kv_type(g, i) != GGUF_TYPE_ARRAY) return false;
-    if (gguf_get_arr_type(g, i) != GGUF_TYPE_FLOAT32 || gguf_get_arr_n(g, i) == 0) return false;
-    *out = ((const float *) gguf_get_arr_data(g, i))[0];
     return true;
 }
 
@@ -1312,11 +974,6 @@ static void glm_cached_graph_bytes(glm_model & m, int d, size_t & total, size_t 
     for (const auto & entry : m.graph_cache)
     {
         if (entry->sched) add(ggml_backend_sched_get_buffer_size(entry->sched, m.backends[d]));
-        if (entry->galloc && m.rank_device(std::max(0, entry->tp_rank)) == d)
-            add(ggml_gallocr_get_buffer_size(entry->galloc, 0));
-        for (const auto & peer : entry->tp_peers)
-            if (peer->galloc && m.rank_device(peer->tp_rank) == d)
-                add(ggml_gallocr_get_buffer_size(peer->galloc, 0));
     }
 }
 
@@ -1324,11 +981,12 @@ static void glm_cached_graph_bytes(glm_model & m, int d, size_t & total, size_t 
 // each holds a whole context of cache rows, taken from the memory the compute
 // graphs grow into. Admit one only while every device it lands on keeps room
 // for another graph as large as the largest cached one, plus the reserve.
-// GLM-5.3-Flash on a 6x A40 layer split admitted a third extra slot that left
-// device 0 116 MiB short of the new request's own first prefill graph, so the
-// request failed instead of waiting. This is admission, not a promise: a
-// sequence whose context grows toward n_ctx needs graphs this rule does not
-// hold back (TS_GLM_PLAN_SLOTS sizes the context for that many slots).
+// GLM-5.3-Flash (when this executor still served it) on a 6x A40 layer split
+// admitted a third extra slot that left device 0 116 MiB short of the new
+// request's own first prefill graph, so the request failed instead of waiting.
+// This is admission, not a promise: a sequence whose context grows toward
+// n_ctx needs graphs this rule does not hold back (TS_GLM_PLAN_SLOTS sizes the
+// context for that many slots).
 static bool glm_slot_fits(glm_model & m, const std::vector<ggml_context *> & ctxs)
 {
     const size_t reserve = glm_driver_reserve_bytes();
@@ -1373,8 +1031,6 @@ static glm_slot * slot_alloc(glm_model & m, bool admit = false)
     {
         slot->kv_k[r].assign((size_t) n_cache_layers, nullptr);
         slot->idx_k[r].assign((size_t) n_cache_layers, nullptr);
-        slot->kda_conv[r].assign((size_t) n_cache_layers, nullptr);
-        slot->kda_ssm[r].assign((size_t) n_cache_layers, nullptr);
     }
 
     // Cache tensors live on the device that reads them, so attention never
@@ -1388,40 +1044,14 @@ static glm_slot * slot_alloc(glm_model & m, bool admit = false)
 
     for (int il = 0; il < n_cache_layers; il++)
     {
-        if (!m.owns_layer(il)) continue;
-        const bool recr = il < m.hp.n_layer && m.layers[il].recurrent;
         for (int r = 0; r < m.tp; r++)
         {
             const int d = m.parallel() ? m.rank_device(r) : m.layers[il].device;
-            if (recr)
-            {
-                // KDA linear attention keeps a fixed-size recurrent state per
-                // sequence instead of KV rows: the short-conv tail and the
-                // per-head delta-net state, both updated in place by the graph.
-                // Local head-sharded TP keeps this rank's heads. Distributed
-                // TP replicates attention and its complete recurrent state.
-                const int64_t n_head = m.parallel() && m.tp_heads()
-                    ? m.layers[(size_t) il].head_first[r + 1] - m.layers[(size_t) il].head_first[r]
-                    : m.hp.kda_n_head;
-                const int64_t d_inner = (int64_t) m.hp.kda_head_dim * n_head;
-                slot->kda_conv[r][il] = ggml_new_tensor_2d(ctxs[d], GGML_TYPE_F32,
-                        m.hp.d_conv - 1, 3 * d_inner);
-                slot->kda_ssm[r][il] = ggml_new_tensor_3d(ctxs[d], GGML_TYPE_F32,
-                        m.hp.kda_head_dim, m.hp.kda_head_dim, n_head);
-                ggml_format_name(slot->kda_conv[r][il], "slot%d_kconv.%d.%d", slot->id, r, il);
-                ggml_format_name(slot->kda_ssm[r][il], "slot%d_kssm.%d.%d", slot->id, r, il);
-                continue;
-            }
             slot->kv_k[r][il] = ggml_new_tensor_2d(ctxs[d], GGML_TYPE_F16, m.hp.n_kv_row, m.n_ctx);
             ggml_format_name(slot->kv_k[r][il], "slot%d_kv.%d.%d", slot->id, r, il);
             if (il < m.hp.n_layer && m.layers[il].indexer_full)
             {
-                // glm5next caches an indexer key AND a compressor gate per cell,
-                // packed [key | gate] into one row so a pool's members are
-                // gathered once.
-                const int64_t idx_row = m.hp.indexer_kpool > 0 ? 2 * m.hp.indexer_head_size
-                                                               : m.hp.indexer_head_size;
-                slot->idx_k[r][il] = ggml_new_tensor_2d(ctxs[d], GGML_TYPE_F16, idx_row, m.n_ctx);
+                slot->idx_k[r][il] = ggml_new_tensor_2d(ctxs[d], GGML_TYPE_F16, m.hp.indexer_head_size, m.n_ctx);
                 ggml_format_name(slot->idx_k[r][il], "slot%d_idx.%d.%d", slot->id, r, il);
             }
         }
@@ -1465,25 +1095,6 @@ static glm_slot * slot_alloc(glm_model & m, bool admit = false)
     return raw;
 }
 
-/// Zero a slot's KDA recurrent state (glm5next): a new conversation must not
-/// inherit the previous one's conv tail or delta-net state. The MLA rows need
-/// no such wipe - they are rewritten before anything reads them.
-static void slot_clear_recurrent(glm_model & m, glm_slot & slot)
-{
-    std::vector<uint8_t> zeros;
-    auto wipe = [&](ggml_tensor * t) {
-        if (!t) return;
-        const size_t nb = ggml_nbytes(t);
-        if (zeros.size() < nb) zeros.assign(nb, 0);
-        ggml_backend_tensor_set(t, zeros.data(), 0, nb);
-    };
-    for (int r = 0; r < m.tp; r++)
-    {
-        for (size_t il = 0; il < slot.kda_conv[r].size(); il++) wipe(slot.kda_conv[r][il]);
-        for (size_t il = 0; il < slot.kda_ssm[r].size(); il++) wipe(slot.kda_ssm[r][il]);
-    }
-}
-
 static void slot_free(glm_model & m, int slot_id)
 {
     // Graphs bake this slot's cache addresses into their nodes; drop them first.
@@ -1500,9 +1111,6 @@ static void slot_free(glm_model & m, int slot_id)
 
     m.slots.erase(slot_id);
     m.reclaimable.erase(std::remove(m.reclaimable.begin(), m.reclaimable.end(), slot_id), m.reclaimable.end());
-    // A snapshot of this slot's KDA state describes caches that no longer
-    // exist; slot ids are reused, so it must not survive to match a new one.
-    if (m.kda_snap.slot_id == slot_id) m.kda_snap.valid = false;
     for (auto it = m.slot_ctxs.begin(); it != m.slot_ctxs.end(); )
     {
         if (it->slot_id != slot_id) { ++it; continue; }
@@ -1523,22 +1131,6 @@ TSG_TEST_EXPORT void TSGgml_GlmTestFailGraphAllocs(int n)
     glm_test_graph_alloc_failures = n;
 }
 #endif
-// TP rank graphs bypass ggml_backend_sched, which calls the backend's
-// graph_optimize before allocating. ggml-cuda uses that call to register
-// allocation dependencies for its fused MoE weighted-reduction, top-k router
-// and shared-expert kernels; without them gallocr may alias those inputs, the
-// fusion is skipped at run time, and a rank computes different (unfused)
-// arithmetic from the layer-split and single-device graphs. Default on;
-// TS_GLM_TP_GRAPH_OPTIMIZE=0 restores the previous allocation for comparison.
-static bool glm_tp_graph_optimize()
-{
-    static const bool enabled = [] {
-        const char * value = std::getenv("TS_GLM_TP_GRAPH_OPTIMIZE");
-        return !(value && value[0] == '0' && value[1] == '\0');
-    }();
-    return enabled;
-}
-
 static bool glm_test_graph_alloc_fault()
 {
 #if defined(TSG_GGML_TEST_HOOKS)
@@ -1597,24 +1189,10 @@ static std::string akey(const char * arch, const char * suffix)
 
 static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, int n_ubatch,
                             int n_threads, int n_cpu_moe_req, const char * backend_name, int tp_req,
-                            bool ctx_is_hard_limit, bool load_mtp, int global_tp = 0, int rank_offset = 0,
-                            glm_model::cross_reduce cross_node = nullptr, void * cross_user = nullptr,
-                            int pipeline_node = 0, int pipeline_nodes = 1,
-                            tsg_layer_pipeline::transfer exchange = nullptr, void * exchange_user = nullptr)
+                            bool ctx_is_hard_limit, bool load_mtp)
 {
     auto t_start = std::chrono::steady_clock::now();
     std::unique_ptr<glm_model> m(new glm_model());
-
-    if ((cross_node && exchange) || (cross_node && (tp_req < 1 || global_tp <= tp_req || rank_offset < 0 ||
-        rank_offset > global_tp - tp_req || global_tp % tp_req != 0 || rank_offset % tp_req != 0)) ||
-        (exchange && (tp_req != 1 || pipeline_nodes < 2 || pipeline_node < 0 || pipeline_node >= pipeline_nodes)) ||
-        ((cross_node || exchange) && (load_mtp || n_cpu_moe_req < 0 || n_gpu_req < 1 || n_gpu_req > MAX_GPUS)))
-        throw std::invalid_argument("Invalid GLM distributed topology, automatic offload or speculative draft request");
-    m->global_tp = cross_node ? global_tp : std::max(tp_req, 1);
-    m->rank_offset = rank_offset;
-    m->cross_node = cross_node;
-    m->cross_node_user = cross_user;
-    m->pipeline = { pipeline_node, pipeline_nodes, exchange, exchange_user, {} };
 
     // --- backends ---------------------------------------------------------
     // "CPU" is an explicit request for a host-only run (--backend ggml_cpu):
@@ -1642,13 +1220,11 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
             fprintf(stderr, "[glm] no %s GPU devices found; falling back to any available GPU backend\n", backend_name);
     }
     m->n_gpu = n_gpu;
-    if (m->distributed() && !cpu_only && n_gpu != n_gpu_req)
-        throw std::invalid_argument("Distributed GLM requires exactly the requested local GPU count; device capping or oversubscription is not supported");
 
     // Tensor parallelism uses exactly `tp` devices, each running every layer on
     // its own slice of the head- and expert-sharded matrices. Anything else is
     // the layer split, where each layer lives on one device.
-    if (tp_req > 1 || cross_node)
+    if (tp_req > 1)
     {
         if (tp_req > MAX_GPUS)
         {
@@ -1728,19 +1304,24 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
     shard_files shards = resolve_shards(gguf_path, split_count);
 
     glm_hparams & hp = m->hp;
-    // GLM-5.3-Flash ("glm5next") loads through this same executor: it keeps the
-    // MLA+DSA+MoE core and adds KDA layers, pooled indexing and Sinkhorn
-    // hyper-connections on top.
-    const char * AP = "glm-dsa";
+    // GLM-5.3 Flash keeps this MLA+DSA+MoE core but adds KDA layers, pooled
+    // indexing and hyper-connections; it runs on the shared decoder runtime.
     {
         const int64_t ai = gguf_find_key(g0, "general.architecture");
         if (ai >= 0 && gguf_get_kv_type(g0, ai) == GGUF_TYPE_STRING)
         {
             const char * arch = gguf_get_val_str(g0, ai);
-            hp.g5n = strcmp(arch, "glm5next") == 0 || strcmp(arch, "glm5-next") == 0;
-            if (hp.g5n) AP = arch;
+            if (strcmp(arch, "glm5next") == 0 || strcmp(arch, "glm5-next") == 0)
+            {
+                gguf_free(g0);
+                if (meta0) ggml_free(meta0);
+                tsg::report_load_refusal("[glm] GLM-5.3 Flash (glm5next) runs on the shared decoder runtime, "
+                                         "not this executor\n");
+                return nullptr;
+            }
         }
     }
+    const char * AP = "glm-dsa";
     bool ok = true;
     ok &= kv_u32(g0, akey(AP, "block_count").c_str(), &hp.n_layer_all);
     ok &= kv_u32(g0, akey(AP, "embedding_length").c_str(), &hp.n_embd);
@@ -1783,37 +1364,6 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
     hp.n_kv_row = hp.kv_lora_rank + hp.n_rot;
     if (hp.expert_gating_func == 0) hp.expert_gating_func = 2;
 
-    if (hp.g5n)
-    {
-        ok &= kv_u32(g0, akey(AP, "kda.head_dim").c_str(), &hp.kda_head_dim);
-        ok &= kv_u32(g0, akey(AP, "ssm.conv_kernel").c_str(), &hp.d_conv);
-        ok &= kv_u32(g0, akey(AP, "attention.indexer.kpool").c_str(), &hp.indexer_kpool);
-        ok &= kv_u32(g0, akey(AP, "hyper_connection.count").c_str(), &hp.hc_mult);
-        kv_f32(g0, akey(AP, "kda.gate_lower_bound").c_str(), &hp.kda_gate_lb);
-        kv_u32(g0, akey(AP, "hyper_connection.sinkhorn_iterations").c_str(), &hp.hc_sinkhorn);
-        kv_f32(g0, akey(AP, "hyper_connection.epsilon").c_str(), &hp.hc_eps);
-        kv_arr_f32_first(g0, akey(AP, "swiglu_clamp_exp").c_str(), &hp.swiglu_clamp);
-        kv_f32(g0, akey(AP, "attention.layer_norm_epsilon").c_str(), &hp.norm_eps);
-
-        // per-layer type: attention.head_count_kv is 0 on KDA layers, 1 on MLA
-        std::vector<uint8_t> kvh;
-        if (kv_arr_u32_as_u8(g0, akey(AP, "attention.head_count_kv").c_str(), kvh))
-        {
-            hp.is_recr.assign((size_t) hp.n_layer, 0);
-            for (int il = 0; il < hp.n_layer && il < (int) kvh.size(); il++)
-                hp.is_recr[(size_t) il] = kvh[(size_t) il] == 0 ? 1 : 0;
-        }
-        else
-        {
-            ok = false;
-        }
-        hp.kda_n_head = hp.n_head;
-        if (hp.kda_head_dim <= 0 || hp.d_conv <= 1 || hp.indexer_kpool <= 0 || hp.hc_mult <= 0)
-            ok = false;
-        if (hp.indexer_top_k % (hp.indexer_kpool > 0 ? hp.indexer_kpool : 1) != 0)
-            ok = false;
-    }
-
     resolve_indexer_types(hp, g0);
     gguf_free(g0);
     if (meta0) { ggml_free(meta0); meta0 = nullptr; }
@@ -1823,29 +1373,23 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
         tsg::report_load_refusal( "[glm] missing or invalid glm-dsa metadata\n");
         return nullptr;
     }
+    if (hp.n_rot <= 0)
+    {
+        // Every MLA head here splits into a NoPE and a RoPE part; a NoPE-only
+        // MLA is GLM-5.3 Flash's, which runs on the shared decoder runtime.
+        tsg::report_load_refusal("[glm] glm-dsa needs rope.dimension_count > 0 (a NoPE-only MLA is not supported here)\n");
+        return nullptr;
+    }
     if (expert_groups > 1 && expert_groups_used != expert_groups)
     {
         tsg::report_load_refusal( "[glm] %d expert groups (top-%d) are not supported\n", expert_groups, expert_groups_used);
         return nullptr;
     }
-    if (hp.g5n)
-    {
-        // glm5next: the indexer is full on every MLA layer and absent on KDA ones.
-        hp.indexer_full.assign((size_t) hp.n_layer, 0);
-        for (int il = 0; il < hp.n_layer; il++)
-            hp.indexer_full[(size_t) il] = hp.is_recr[(size_t) il] ? 0 : 1;
-    }
-    else if (hp.indexer_full.empty() || hp.indexer_full[0] == 0)
+    if (hp.indexer_full.empty() || hp.indexer_full[0] == 0)
     {
         tsg::report_load_refusal( "[glm] layer 0 must carry a full DSA indexer\n");
         return nullptr;
     }
-
-    if (m->distributed() && !hp.g5n)
-        throw std::invalid_argument("Distributed GLM native execution requires glm5next (GLM-5.3-Flash)");
-    if (cross_node && (n_cpu_moe_req != 0 || m->tp_shard != 3))
-        throw std::invalid_argument("Distributed GLM TP requires the standard routed-expert sharding policy (TS_GLM_TP_SHARD=3) and no CPU expert offload; attention is replicated for numerical stability");
-    m->layer_end = hp.n_layer;
 
     // --- tensor sources across shards -------------------------------------
     std::map<std::string, tensor_source> sources;
@@ -1913,10 +1457,6 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
         embd_bytes = it->second.size;
     }
     size_t head_bytes = root_bytes > embd_bytes ? root_bytes - embd_bytes : 0;
-    // A pipeline's final stage loads its own embedding matrix when the output
-    // projection is tied, even though only stage zero embeds input tokens.
-    if (exchange && sources.find("output.weight") == sources.end())
-        head_bytes += embd_bytes;
 
     // --- NextN/MTP draft block -------------------------------------------
     // Loading it costs a whole extra decoder layer (~3 GiB of GLM-5.2 at
@@ -1925,14 +1465,7 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
     // before the model loads, and the managed side forwards that as
     // `load_mtp`. A checkpoint that declares nextn_predict_layers but ships no
     // MTP tensors (a trunk-only re-quantization) loads normally without one.
-    if (load_mtp && hp.g5n)
-    {
-        // The glm5next NextN block is a full DSA decoder layer wrapped in its
-        // own hyper-connections; llama.cpp asserts its graph unimplemented and
-        // this executor does not build it yet either.
-        fprintf(stderr, "[glm] glm5next NextN/MTP draft heads are not implemented; ngram speculation remains available\n");
-    }
-    if (load_mtp && !hp.g5n)
+    if (load_mtp)
     {
         auto has_src = [&](const char * suffix) {
             char nm[256];
@@ -1994,7 +1527,6 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
     {
         m->layers[il].indexer_full = hp.indexer_full[il] != 0;
         m->layers[il].is_moe = il >= hp.n_dense_lead;
-        m->layers[il].recurrent = hp.g5n && hp.is_recr[(size_t) il] != 0;
     }
     if (m->has_mtp)
     {
@@ -2005,10 +1537,10 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
 
     // A row-parallel output projection is sliced along ne0, so each head shard
     // must begin and end on a whole quantization block. This is automatic for
-    // GLM-5.2's 256-wide value heads. GLM-5.3's KDA heads are 128-wide while
-    // its K-quantized output matrices use 256-element blocks, so those heads
-    // travel in pairs. Compute the requirement from the file instead of baking
-    // either model's current dimensions into the executor.
+    // GLM-5.2's 256-wide value heads; a head narrower than the output matrices'
+    // quantization block makes heads travel in groups. Compute the requirement
+    // from the file instead of baking a model's current dimensions into the
+    // executor.
     if (m->parallel() && m->tp_heads())
     {
         int group = 1;
@@ -2019,108 +1551,36 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
             snprintf(name, sizeof(name), "blk.%d.attn_output.weight", il);
             auto it = sources.find(name);
             if (it == sources.end()) continue; // the ordinary required-weight check reports this later
-            const int head_width = m->layers[(size_t) il].recurrent ? hp.kda_head_dim : hp.n_embd_head_v;
+            const int head_width = hp.n_embd_head_v;
             const int block = (int) ggml_blck_size(it->second.type);
             const int need = block / std::gcd(block, head_width);
             group = std::lcm(group, need);
         }
-        if (hp.n_head % group != 0 || hp.n_head / group < m->global_tp)
+        if (hp.n_head % group != 0 || hp.n_head / group < m->tp)
         {
             tsg::report_load_refusal(
                     "[glm] --tp %d cannot split %d heads in the %d-head groups required by the "
                     "output weights' quantization blocks\n",
-                    m->global_tp, hp.n_head, group);
+                    m->tp, hp.n_head, group);
             return nullptr;
         }
         m->tp_head_group = group;
     }
 
     int moe_ff_blck = 1;
-    for (int il = 0; il < hp.n_layer && m->parallel() && m->tp_experts() && !m->replicated_tp_attention(); il++)
+    for (int il = 0; il < hp.n_layer && m->parallel() && m->tp_experts(); il++)
     {
         char nm[256];
         snprintf(nm, sizeof(nm), "blk.%d.ffn_down_exps.weight", il);
         auto it = sources.find(nm);
         if (it == sources.end()) continue;
         moe_ff_blck = std::max(moe_ff_blck, (int) ggml_blck_size(it->second.type));
-        if (hp.n_ff_exp % moe_ff_blck != 0 || hp.n_ff_exp / moe_ff_blck < m->global_tp)
+        if (hp.n_ff_exp % moe_ff_blck != 0 || hp.n_ff_exp / moe_ff_blck < m->tp)
         {
             m->tp_moe_rows = false;
             fprintf(stderr, "[glm] %d expert rows cannot feed %d ranks in whole %d-element blocks\n",
-                    hp.n_ff_exp, m->global_tp, moe_ff_blck);
+                    hp.n_ff_exp, m->tp, moe_ff_blck);
         }
-    }
-
-    // Decide physical row ownership before allocating or uploading weights.
-    // Preserve the original MMQ row grid for qualified CUDA strips. Other
-    // Small fixtures can retain a full projection and crop after computing it.
-    // Large unsupported layouts are refused rather than silently replicating
-    // production expert weights or approximating sliced MMQ arithmetic.
-    if (m->replicated_tp_attention())
-    {
-        if (!m->tp_experts() || hp.n_embd < m->global_tp || hp.n_ff_exp < m->global_tp)
-            throw std::invalid_argument("Distributed GLM TP cannot assign nonempty routed-expert channels and output rows to every rank");
-        ggml_init_params ip = { 64 * ggml_tensor_overhead() + 4096, nullptr, true };
-        int replicated = 0;
-        size_t replicated_bytes = 0;
-        for (int il = hp.n_dense_lead; il < hp.n_layer; ++il)
-        for (const char * kind : { "gate", "up", "down" })
-        {
-            char name[256];
-            snprintf(name, sizeof(name), "blk.%d.ffn_%s_exps.weight", il, kind);
-            auto source = sources.find(name);
-            if (source == sources.end())
-                throw std::invalid_argument(std::string("Missing distributed GLM expert tensor: ") + name);
-            const tensor_source & s = source->second;
-            const bool down = strcmp(kind, "down") == 0;
-            const int64_t full_rows = down ? hp.n_embd : hp.n_ff_exp;
-            const int64_t input = down ? hp.n_ff_exp : hp.n_embd;
-            if (s.ne[0] != input || s.ne[1] != full_rows || s.ne[2] != hp.n_expert || s.ne[3] != 1
-                || input % ggml_blck_size(s.type) != 0)
-                throw std::invalid_argument(std::string("Invalid distributed GLM expert shape: ") + name);
-            auto & plans = m->exact_expert_rows[name];
-            for (int r = 0; r < m->tp; ++r)
-            {
-                const int global = m->rank_offset + r;
-                const int64_t first = down ? shard_first(hp.n_embd, m->global_tp, global)
-                    : shard_first_rot(hp.n_ff_exp / moe_ff_blck, m->global_tp, global, il) * moe_ff_blck;
-                const int64_t end = down ? shard_first(hp.n_embd, m->global_tp, global + 1)
-                    : shard_first_rot(hp.n_ff_exp / moe_ff_blck, m->global_tp, global + 1, il) * moe_ff_blck;
-                int64_t stored_first = 0, stored_count = full_rows;
-                ggml_context * probe = ggml_init(ip);
-                if (!probe) throw std::bad_alloc();
-                std::unique_ptr<ggml_context, decltype(&ggml_free)> owned_probe(probe, ggml_free);
-                ggml_backend_t backend = m->backends[m->rank_device(r)];
-#ifdef TSG_GGML_USE_CUDA
-                if (ggml_backend_is_cuda(backend) && tsg_matmul_id_quant_strip_type_supported(s.type)
-                    && full_rows % 128 == 0)
-                {
-                    const int64_t begin_tile = first / 128 * 128;
-                    const int64_t tile_count = std::min(full_rows, ((end + 127) / 128) * 128) - begin_tile;
-                    ggml_tensor * w = ggml_new_tensor_3d(probe, s.type, input, tile_count, hp.n_expert);
-                    if (tsg_matmul_id_quant_strip_supported(backend, w,
-                            std::max<int64_t>(m->n_ubatch, TSG_PRECISION_DECODE_COLUMNS + 1), full_rows, begin_tile))
-                    {
-                        stored_first = begin_tile;
-                        stored_count = tile_count;
-                    }
-                }
-#endif
-                const size_t full_bytes = ggml_row_size(s.type, input) * (size_t) full_rows * (size_t) hp.n_expert;
-                if (stored_count == full_rows && full_bytes > 64 * 1024 * 1024)
-                    throw std::invalid_argument(std::string("Distributed GLM expert projection has no exact physically sharded kernel for this shape/type/device: ") + name);
-                // The CPU fixture path can also use a full projection. This
-                // matches its reference arithmetic without CUDA assumptions.
-                ggml_tensor * w = ggml_new_tensor_3d(probe, s.type, input, stored_count, hp.n_expert);
-                ggml_tensor * x = ggml_new_tensor_3d(probe, GGML_TYPE_F32, input, down ? hp.n_expert_used : 1, 1);
-                ggml_tensor * ids = ggml_new_tensor_2d(probe, GGML_TYPE_I32, hp.n_expert_used, 1);
-                if (!ggml_backend_supports_op(backend, ggml_mul_mat_id(probe, w, x, ids)))
-                    throw std::invalid_argument(std::string("Backend cannot execute distributed GLM expert projection: ") + name);
-                plans.push_back({ stored_first, stored_count });
-                if (stored_count == full_rows) { ++replicated; replicated_bytes += full_bytes; }
-            }
-        }
-        fprintf(stderr, "[glm] exact distributed expert projections: full-row MMQ geometry; %d full-weight/crop fallbacks, %.2f MiB across local ranks (at most 64 MiB per tensor, charged in placement)\n", replicated, replicated_bytes / 1048576.0);
     }
 
     // What one layer's caches cost the device that hosts it. Priced into the
@@ -2128,41 +1588,11 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
     // slot allocation instead of at load.
     auto layer_cache_bytes = [&](int il) -> size_t
     {
-        if (!m->owns_layer(il)) return 0;
-        // A glm5next KDA layer keeps a fixed-size recurrent state instead of
-        // per-position rows; an MLA layer's indexer cache holds [key | gate]
-        // pairs when the indexer is pooled.
-        if (hp.g5n && il < hp.n_layer && hp.is_recr[(size_t) il])
-            return (size_t) (hp.d_conv - 1) * 3 * hp.kda_head_dim * hp.kda_n_head * 4
-                 + (size_t) hp.kda_head_dim * hp.kda_head_dim * hp.kda_n_head * 4 + 4 * 256;
         size_t b = (size_t) hp.n_kv_row * m->n_ctx * 2;
         if (hp.indexer_full[il])
-            b += (size_t) (hp.indexer_kpool > 0 ? 2 : 1) * hp.indexer_head_size * m->n_ctx * 2;
+            b += (size_t) hp.indexer_head_size * m->n_ctx * 2;
         return b + 4 * 256;
     };
-
-    if (m->pipeline.active())
-    {
-        std::vector<size_t> resident(layer_bytes), fixed((size_t) pipeline_nodes, 0);
-        fixed.front() = embd_bytes;
-        fixed.back() = head_bytes;
-        for (int il = 0; il < hp.n_layer; ++il)
-        {
-            if (il < n_cpu_moe_req) resident[il] -= layer_exps_bytes[il];
-            resident[il] = tsg_layer_partition::checked_add(resident[il], layer_cache_bytes(il));
-        }
-        const auto plan = tsg_layer_partition::balance(resident, fixed, std::max(1, n_gpu_req));
-        m->layer_begin = plan.boundaries[pipeline_node];
-        m->layer_end = plan.boundaries[pipeline_node + 1];
-        for (int il = 0; il < hp.n_layer; ++il)
-            if (!m->owns_layer(il)) layer_bytes[il] = layer_exps_bytes[il] = 0;
-        if (pipeline_node != 0) embd_bytes = 0;
-        if (pipeline_node + 1 != pipeline_nodes) head_bytes = 0;
-        root_bytes = embd_bytes + head_bytes;
-        fprintf(stderr, "[glm] distributed layer stage %d/%d owns layers %d..%d; planned resident %.3f GiB\n",
-                pipeline_node, pipeline_nodes, m->layer_begin, m->layer_end - 1,
-                plan.resident[pipeline_node] / 1073741824.0);
-    }
 
     // --- per-device budget + layer split ----------------------------------
     std::vector<size_t> dev_budget((size_t) std::max(n_gpu, 1), 0);
@@ -2187,24 +1617,11 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
     // 1M context, which at 78 layers is ~93 GiB of cache — a whole card's worth
     // on top of the weights — so the advertised number is a ceiling to fit
     // under, not a promise.
-    // Row widths must match slot_alloc exactly: the indexer packs [key | gate]
-    // when the cells are pooled, and KDA layers keep a fixed-size recurrent
-    // state instead of per-token rows.
-    const size_t idx_row_bytes = (hp.indexer_kpool > 0 ? 2 * (size_t) hp.indexer_head_size
-                                                       : (size_t) hp.indexer_head_size) * 2;
-    const int max_kda_heads_per_rank = hp.g5n && m->parallel() && m->tp_heads()
-        ? shard_first(hp.kda_n_head / m->tp_head_group, m->global_tp, 1) * m->tp_head_group
-        : hp.kda_n_head;
-    const size_t kda_state_bytes = hp.g5n
-        ? ((size_t) (hp.d_conv - 1) * 3 * hp.kda_head_dim * max_kda_heads_per_rank
-           + (size_t) hp.kda_head_dim * hp.kda_head_dim * max_kda_heads_per_rank) * 4
-        : 0;
+    // Row widths must match slot_alloc exactly.
+    const size_t idx_row_bytes = (size_t) hp.indexer_head_size * 2;
     size_t kv_bytes_per_token = 0;
-    size_t kv_bytes_fixed = 0;
     for (int il = 0; il < hp.n_layer; il++)
     {
-        if (!m->owns_layer(il)) continue;
-        if (hp.g5n && hp.is_recr[(size_t) il] != 0) { kv_bytes_fixed += kda_state_bytes; continue; }
         kv_bytes_per_token += (size_t) hp.n_kv_row * 2;
         if (hp.indexer_full[il]) kv_bytes_per_token += idx_row_bytes;
     }
@@ -2217,16 +1634,10 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
     // Counted twice over because the graph cache keeps several built graphs
     // alive, each holding its own allocation.
     int n_full_indexer = 0;
-    for (int il = m->layer_begin; il < m->layer_end; ++il) n_full_indexer += hp.indexer_full[il] != 0;
+    for (int il = 0; il < hp.n_layer; ++il) n_full_indexer += hp.indexer_full[il] != 0;
     const size_t graph_bytes_per_token = 2 * (size_t) n_full_indexer * (size_t) m->n_ubatch * 2;
-    // The exact distributed path also materializes complete routed activations
-    // and expert outputs at its two seams. Their lifetimes end at the next
-    // projection/sum, so the allocator reuses this storage across layers.
-    const size_t expert_gather_floats = m->replicated_tp_attention()
-        ? (size_t) hp.n_expert_used * ((size_t) hp.n_ff_exp + (size_t) hp.n_embd) : 0;
     const size_t graph_bytes_fixed =
-        2 * (size_t) m->n_ubatch * ((size_t) hp.n_vocab + 16 * (size_t) hp.n_embd + expert_gather_floats) * 4
-        + kv_bytes_fixed;
+        2 * (size_t) m->n_ubatch * ((size_t) hp.n_vocab + 16 * (size_t) hp.n_embd) * 4;
 
     /// Largest context whose caches AND graphs still fit in `avail`, in whole
     /// 256-token steps because that is the granularity the graphs are keyed on.
@@ -2268,30 +1679,7 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
             {
                 const size_t e = layer_exps_bytes[il];
                 b += layer_bytes[il] - e;                    // dense half: replicated (upper bound)
-                if (il >= n_cpu)
-                {
-                    if (m->replicated_tp_attention())
-                    {
-                        size_t largest_rank = 0;
-                        for (int rank = 0; rank < m->tp; ++rank)
-                        {
-                            size_t owned = 0;
-                            for (const char * kind : { "gate", "up", "down" })
-                            {
-                                char name[256];
-                                snprintf(name, sizeof(name), "blk.%d.ffn_%s_exps.weight", il, kind);
-                                auto plan = m->exact_expert_rows.find(name);
-                                if (plan == m->exact_expert_rows.end()) continue; // dense layer
-                                const tensor_source & source = sources.at(name);
-                                owned += ggml_row_size(source.type, source.ne[0])
-                                    * (size_t) plan->second[(size_t) rank].count * (size_t) source.ne[2];
-                            }
-                            largest_rank = std::max(largest_rank, owned);
-                        }
-                        b += largest_rank; // includes tile overlap and full-weight fallbacks
-                    }
-                    else b += (e + (size_t) m->global_tp - 1) / (size_t) m->global_tp;
-                }
+                if (il >= n_cpu) b += (e + (size_t) m->tp - 1) / (size_t) m->tp;
             }
             return b;
         };
@@ -2406,7 +1794,6 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
 
         auto layer_cost = [&](int il, int n_cpu) -> size_t
         {
-            if (!m->owns_layer(il)) return 0;
             size_t w = layer_bytes[il];
             if (il < n_cpu) w -= layer_exps_bytes[il];
             return w + layer_cache_bytes(il);
@@ -2417,32 +1804,19 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
         auto pack = [&](double frac, int n_cpu, std::vector<int> * out) -> bool
         {
             int dev = 0;
-            int layers_on_device = 0;
             size_t used = fixed_bytes[0];
-            for (int il = m->layer_begin; il < m->layer_end; il++)
+            for (int il = 0; il < hp.n_layer; il++)
             {
                 const size_t cost = layer_cost(il, n_cpu);
-                // A distributed stage reserves at least one layer per selected
-                // local GPU. Leave enough layers for the remaining devices and
-                // never skip a device because its fixed endpoint cost is high.
-                if (m->pipeline.active() && layers_on_device > 0 &&
-                    m->layer_end - il == n_gpu - dev - 1)
-                {
-                    used = fixed_bytes[++dev];
-                    layers_on_device = 0;
-                }
                 while (used + cost > (size_t) (dev_budget[dev] * frac))
                 {
-                    if (m->pipeline.active() && layers_on_device == 0) return false;
                     if (dev + 1 >= n_gpu) return false;
                     used = fixed_bytes[++dev];
-                    layers_on_device = 0;
                 }
                 used += cost;
-                ++layers_on_device;
                 if (out) (*out)[il] = dev;
             }
-            return !m->pipeline.active() || dev + 1 == n_gpu;
+            return true;
         };
 
         // An advertised context that does not fit is capped, not refused — the
@@ -2515,11 +1889,6 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
         }
         else
         {
-            if (m->pipeline.active())
-            {
-                tsg::report_load_refusal("[glm] distributed stage cannot fit at least one contiguous layer per selected local GPU\n");
-                return nullptr;
-            }
             size_t acc = 0;
             for (int il = 0; il < hp.n_layer; il++)
             {
@@ -2567,35 +1936,19 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
         m->c_ctx[d] = ggml_init(cp);
     }
 
-    // The LM head remains on rank 0. The segmented glm5next TP path gives every
-    // rank its own embedding table so the independent graphs can construct the
-    // initial residual locally; the scheduler fallback still reads rank 0's
-    // copy exactly as before.
-    const int dev_first = m->parallel() ? 0 : m->layers[m->layer_begin].device;
-    const int dev_last = m->parallel() ? 0 : m->layers[(size_t) m->layer_end - 1].device;
+    // The embedding table and the LM head stay on rank 0 under tensor
+    // parallelism.
+    const int dev_first = m->parallel() ? 0 : m->layers[0].device;
+    const int dev_last = m->parallel() ? 0 : m->layers[(size_t) hp.n_layer - 1].device;
 
     weight_loader WL(*m, sources);
 
-    if (!m->pipeline.active() || pipeline_node == 0)
-        m->tok_embd = WL.full(dev_first, true, "token_embd.weight");
-    m->tok_embd_rank[0] = m->tok_embd;
-    const bool load_rank_embeddings = hp.g5n && m->parallel() && (m->tp <= n_gpu || (cross_node && cpu_only)) && m->tp_shard == 3 &&
-        n_cpu_moe == 0 && !(getenv("TS_GLM_TRACE") && *getenv("TS_GLM_TRACE"));
-    if (load_rank_embeddings)
-    {
-        for (int r = 1; r < m->tp; r++)
-            m->tok_embd_rank[r] = WL.full(m->rank_device(r), true, "token_embd.weight");
-    }
-    if (!m->pipeline.active() || pipeline_node + 1 == pipeline_nodes)
-    {
-        m->output_norm = WL.full(dev_last, true, "output_norm.weight");
-        m->output = WL.full(dev_last, false, "output.weight");
-        if (!m->output) m->output = WL.full(dev_last, true, "token_embd.weight");
-        if (!m->output_norm || !m->output) return nullptr;
-    }
-    if ((!m->pipeline.active() || pipeline_node == 0) && !m->tok_embd) return nullptr;
-    if (load_rank_embeddings)
-        for (int r = 0; r < m->tp; r++) if (!m->tok_embd_rank[r]) return nullptr;
+    m->tok_embd = WL.full(dev_first, true, "token_embd.weight");
+    m->output_norm = WL.full(dev_last, true, "output_norm.weight");
+    m->output = WL.full(dev_last, false, "output.weight");
+    if (!m->output) m->output = WL.full(dev_last, true, "token_embd.weight");
+    if (!m->output_norm || !m->output) return nullptr;
+    if (!m->tok_embd) return nullptr;
 
     const int n_rank = m->tp;
     // The draft block is an ordinary glm-dsa decoder block, so it loads through
@@ -2605,7 +1958,6 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
     const int n_load_layers = hp.n_layer + (m->has_mtp ? 1 : 0);
     for (int il = 0; il < n_load_layers; il++)
     {
-        if (!m->owns_layer(il)) continue;
         glm_layer & L = m->layers[il];
 
         for (int r = 0; r <= n_rank; r++)
@@ -2613,9 +1965,9 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
             const bool sh = m->parallel() && m->tp_heads();
             const bool se = m->parallel() && m->tp_experts();
             L.head_first[r] = sh
-                ? shard_first(hp.n_head / m->tp_head_group, m->global_tp, m->rank_offset + r) * m->tp_head_group
+                ? shard_first(hp.n_head / m->tp_head_group, m->tp, r) * m->tp_head_group
                 : (r == 0 ? 0 : hp.n_head);
-            L.moe_ff_first[r] = se ? shard_first_rot(hp.n_ff_exp / moe_ff_blck, m->global_tp, m->rank_offset + r, il) * moe_ff_blck
+            L.moe_ff_first[r] = se ? shard_first_rot(hp.n_ff_exp / moe_ff_blck, m->tp, r, il) * moe_ff_blck
                                    : (r == 0 ? 0 : hp.n_ff_exp);
         }
 
@@ -2633,66 +1985,6 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
             // collective.
             W.attn_norm = WL.full(d, true, "blk.%d.attn_norm.weight", il);
             W.ffn_norm  = WL.full(d, true, "blk.%d.ffn_norm.weight", il);
-
-            if (hp.g5n)
-            {
-                // Every glm5next layer crosses the residual through Sinkhorn
-                // hyper-connections, twice.
-                W.hc_attn_fn    = WL.full(d, true, "blk.%d.hc_attn_fn.weight", il);
-                W.hc_attn_scale = WL.full(d, true, "blk.%d.hc_attn_scale.weight", il);
-                W.hc_attn_base  = WL.full(d, true, "blk.%d.hc_attn_base.weight", il);
-                W.hc_ffn_fn     = WL.full(d, true, "blk.%d.hc_ffn_fn.weight", il);
-                W.hc_ffn_scale  = WL.full(d, true, "blk.%d.hc_ffn_scale.weight", il);
-                W.hc_ffn_base   = WL.full(d, true, "blk.%d.hc_ffn_base.weight", il);
-            }
-
-            if (L.recurrent)
-            {
-                // KDA is head-separable through the output projection. q/k/v,
-                // the short convolution, decay/gate projections and recurrent
-                // state are column-parallel by head; attn_output is row-parallel
-                // and its rank partials are reduced before the hyper-connection.
-                const int64_t c0 = h0 * hp.kda_head_dim;
-                const int64_t cn = hn * hp.kda_head_dim;
-                if (m->parallel() && m->tp_heads())
-                {
-                    W.kda_wq     = WL.slice_hi(d, 1, c0, cn, true, "blk.%d.attn_q.weight", il);
-                    W.kda_wk     = WL.slice_hi(d, 1, c0, cn, true, "blk.%d.attn_k.weight", il);
-                    W.kda_wv     = WL.slice_hi(d, 1, c0, cn, true, "blk.%d.attn_v.weight", il);
-                    W.kda_wo     = WL.slice_lo(d, c0, cn, true, "blk.%d.attn_output.weight", il);
-                    W.kda_conv_q = WL.slice_hi(d, 2, c0, cn, true, "blk.%d.ssm_conv1d_q.weight", il);
-                    W.kda_conv_k = WL.slice_hi(d, 2, c0, cn, true, "blk.%d.ssm_conv1d_k.weight", il);
-                    W.kda_conv_v = WL.slice_hi(d, 2, c0, cn, true, "blk.%d.ssm_conv1d_v.weight", il);
-                    W.kda_f_a    = WL.full(d, true, "blk.%d.ssm_f_a.weight", il);
-                    W.kda_f_b    = WL.slice_hi(d, 1, c0, cn, true, "blk.%d.ssm_f_b.weight", il);
-                    W.kda_dt_b   = WL.slice_lo(d, c0, cn, true, "blk.%d.ssm_dt.bias", il);
-                    W.kda_a      = WL.slice_lo(d, h0, hn, true, "blk.%d.ssm_a", il);
-                    W.kda_beta   = WL.slice_hi(d, 1, h0, hn, true, "blk.%d.ssm_beta.weight", il);
-                    W.kda_g_a    = WL.full(d, true, "blk.%d.ssm_g_a.weight", il);
-                    W.kda_g_b    = WL.slice_hi(d, 1, c0, cn, true, "blk.%d.ssm_g_b.weight", il);
-                    W.kda_o_norm = WL.full(d, true, "blk.%d.ssm_norm.weight", il);
-                }
-                else
-                {
-                    W.kda_wq     = WL.full(d, true, "blk.%d.attn_q.weight", il);
-                    W.kda_wk     = WL.full(d, true, "blk.%d.attn_k.weight", il);
-                    W.kda_wv     = WL.full(d, true, "blk.%d.attn_v.weight", il);
-                    W.kda_wo     = WL.full(d, true, "blk.%d.attn_output.weight", il);
-                    W.kda_conv_q = WL.full(d, true, "blk.%d.ssm_conv1d_q.weight", il);
-                    W.kda_conv_k = WL.full(d, true, "blk.%d.ssm_conv1d_k.weight", il);
-                    W.kda_conv_v = WL.full(d, true, "blk.%d.ssm_conv1d_v.weight", il);
-                    W.kda_f_a    = WL.full(d, true, "blk.%d.ssm_f_a.weight", il);
-                    W.kda_f_b    = WL.full(d, true, "blk.%d.ssm_f_b.weight", il);
-                    W.kda_dt_b   = WL.full(d, true, "blk.%d.ssm_dt.bias", il);
-                    W.kda_a      = WL.full(d, true, "blk.%d.ssm_a", il);
-                    W.kda_beta   = WL.full(d, true, "blk.%d.ssm_beta.weight", il);
-                    W.kda_g_a    = WL.full(d, true, "blk.%d.ssm_g_a.weight", il);
-                    W.kda_g_b    = WL.full(d, true, "blk.%d.ssm_g_b.weight", il);
-                    W.kda_o_norm = WL.full(d, true, "blk.%d.ssm_norm.weight", il);
-                }
-            }
-            else
-            {
             W.wq_a      = WL.full(d, true, "blk.%d.attn_q_a.weight", il);
             W.q_a_norm  = WL.full(d, true, "blk.%d.attn_q_a_norm.weight", il);
             W.wkv_a_mqa = WL.full(d, true, "blk.%d.attn_kv_a_mqa.weight", il);
@@ -2705,11 +1997,6 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
                 W.idx_k_norm_w = WL.full(d, true, "blk.%d.indexer.k_norm.weight", il);
                 W.idx_k_norm_b = WL.full(d, true, "blk.%d.indexer.k_norm.bias", il);
                 W.idx_proj     = WL.full(d, true, "blk.%d.indexer.proj.weight", il);
-                if (hp.indexer_kpool > 0)
-                {
-                    W.idx_comp_gate = WL.full(d, true, "blk.%d.indexer_compressor_gate.weight", il);
-                    W.idx_comp_ape  = WL.full(d, true, "blk.%d.indexer_compressor_ape.weight", il);
-                }
             }
 
             // --- attention, sharded by head ------------------------------------
@@ -2732,7 +2019,6 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
                 W.wv_b = WL.full(d, true, "blk.%d.attn_v_b.weight", il);
                 W.wo   = WL.full(d, true, "blk.%d.attn_output.weight", il);
             }
-            }   // !L.recurrent
 
             // --- FFN ------------------------------------------------------------
             if (!L.is_moe)
@@ -2763,27 +2049,9 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
                 // 200+ GiB of anonymous memory. Rank 0 evaluates these layers.
                 if (m->parallel() && m->tp_experts() && !L.cpu_moe)
                 {
-                    // Distributed projections own output rows of all three
-                    // matrices. Local legacy TP retains input-sliced down dots.
-                    if (m->replicated_tp_attention())
-                    {
-                        auto load_rows = [&](const char * kind)
-                        {
-                            char name[256];
-                            snprintf(name, sizeof(name), "blk.%d.ffn_%s_exps.weight", il, kind);
-                            const auto & rows = m->exact_expert_rows.at(name)[(size_t) r];
-                            return WL.slice_mid(de, rows.first, rows.count, true, "%s", name);
-                        };
-                        W.ffn_gate_exps = load_rows("gate");
-                        W.ffn_up_exps = load_rows("up");
-                        W.ffn_down_exps = load_rows("down");
-                    }
-                    else
-                    {
-                        W.ffn_gate_exps = WL.slice_mid(de, f0, fn, true, "blk.%d.ffn_gate_exps.weight", il);
-                        W.ffn_up_exps   = WL.slice_mid(de, f0, fn, true, "blk.%d.ffn_up_exps.weight", il);
-                        W.ffn_down_exps = WL.slice_lo(de, f0, fn, true, "blk.%d.ffn_down_exps.weight", il);
-                    }
+                    W.ffn_gate_exps = WL.slice_mid(de, f0, fn, true, "blk.%d.ffn_gate_exps.weight", il);
+                    W.ffn_up_exps   = WL.slice_mid(de, f0, fn, true, "blk.%d.ffn_up_exps.weight", il);
+                    W.ffn_down_exps = WL.slice_lo(de, f0, fn, true, "blk.%d.ffn_down_exps.weight", il);
                 }
                 else
                 {
@@ -2822,17 +2090,8 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
                 }
             }
 
-            bool complete = W.attn_norm && W.ffn_norm;
-            if (L.recurrent)
-                complete = complete && W.kda_wq && W.kda_wk && W.kda_wv && W.kda_wo
-                        && W.kda_conv_q && W.kda_conv_k && W.kda_conv_v
-                        && W.kda_f_a && W.kda_f_b && W.kda_dt_b && W.kda_a && W.kda_beta
-                        && W.kda_g_a && W.kda_g_b && W.kda_o_norm;
-            else
-                complete = complete && W.wq_a && W.wq_b && W.wkv_a_mqa && W.wk_b && W.wv_b && W.wo;
-            if (hp.g5n && il < hp.n_layer)
-                complete = complete && W.hc_attn_fn && W.hc_attn_scale && W.hc_attn_base
-                        && W.hc_ffn_fn && W.hc_ffn_scale && W.hc_ffn_base;
+            const bool complete = W.attn_norm && W.ffn_norm && W.wq_a && W.wq_b && W.wkv_a_mqa
+                               && W.wk_b && W.wv_b && W.wo;
             if (!complete)
             {
                 tsg::report_load_refusal( "[glm] layer %d rank %d is incomplete\n", il, r);
@@ -3007,8 +2266,6 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
         }
     }
 
-    // --- tensor-parallel expert lookup tables ------------------------------
-
     // --- indexer rotation constant ----------------------------------------
     if (is_pow2(hp.indexer_head_size))
     {
@@ -3016,7 +2273,6 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
         std::vector<uint8_t> dev_needs((size_t) n_gpu + 1, 0);
         for (int il = 0; il < hp.n_layer; il++)
         {
-            if (!m->owns_layer(il)) continue;
             if (!hp.indexer_full[il]) continue;
             if (m->parallel()) { for (int r = 0; r < m->tp; r++) dev_needs[(size_t) m->rank_device(r)] = 1; }
             else dev_needs[(size_t) m->layers[il].device] = 1;
@@ -3074,64 +2330,14 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
             ggml_init_params pp = { 16 * ggml_tensor_overhead() + 4096, nullptr, true };
             ggml_context * pctx = ggml_init(pp);
             ggml_tensor * q = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, hp.indexer_head_size, hp.indexer_n_head, 1, 1);
-            // glm5next scores POOLS whose keys come out of ggml_get_rows in
-            // F32; glm-dsa scores the F16 cache directly.
-            ggml_tensor * k = ggml_new_tensor_4d(pctx, hp.g5n ? GGML_TYPE_F32 : GGML_TYPE_F16,
-                                                 hp.indexer_head_size, 1, 256, 1);
+            // The indexer scores the F16 key cache directly.
+            ggml_tensor * k = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, hp.indexer_head_size, 1, 256, 1);
             ggml_tensor * w = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, hp.indexer_n_head, 1, 1, 1);
             ggml_tensor * mask = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, 256, 1, 1, 1);
             ggml_tensor * li = ggml_lightning_indexer(pctx, q, k, w, mask);
             m->fused_lid = ggml_backend_supports_op(m->backends[0], li);
             ggml_free(pctx);
         }
-    }
-
-    if (hp.g5n)
-    {
-        ggml_init_params pp = { 16 * ggml_tensor_overhead() + 4096, nullptr, true };
-        ggml_context * pctx = ggml_init(pp);
-        const int64_t hcn = hp.hc_mult;
-        ggml_tensor * x = ggml_new_tensor_3d(pctx, GGML_TYPE_F32, hp.n_embd, hcn, 1);
-        ggml_tensor * w = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, hcn, 1);
-        ggml_tensor * c = ggml_new_tensor_3d(pctx, GGML_TYPE_F32, hcn, hcn, 1);
-        ggml_tensor * xf = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, hp.n_embd, 1);
-        ggml_tensor * hpre = ggml_dsv4_hc_pre(pctx, x, w);
-        ggml_tensor * hpost = ggml_dsv4_hc_post(pctx, xf, x, w, c);
-        m->hc_native = ggml_backend_supports_op(m->backends[0], hpre)
-                    && ggml_backend_supports_op(m->backends[0], hpost);
-        ggml_free(pctx);
-        fprintf(stderr, "[glm] hyper-connection ops: %s\n",
-                m->hc_native ? "native" : "decomposed (backend has no fused kernel)");
-    }
-
-    if (hp.g5n && m->parallel())
-    {
-        const char * why = nullptr;
-        if (m->tp > n_gpu && !(cross_node && cpu_only)) why = "ranks are oversubscribed on the visible GPUs";
-        else if (m->tp_shard != 3 || !m->tp_experts()) why = cross_node
-            ? "the standard routed-expert sharding policy is unavailable"
-            : "heads and routed-expert rows are not both sharded";
-        else if (n_cpu_moe != 0) why = "CPU MoE offload is active";
-        else if (!m->hc_native) why = "the backend lacks native hyper-connection kernels";
-        else if (getenv("TS_GLM_TRACE") && *getenv("TS_GLM_TRACE")) why = "tensor tracing is active";
-        else
-        {
-            m->tp_fused = true;
-            const bool device_comm = init_glm_tp_comm(*m);
-            fprintf(stderr,
-                    "[glm] TP executor: segmented rank-local graphs, concurrent submission, AllReduce=%s\n",
-                    device_comm ? "backend collective (verified on first use)" : "host staging fallback");
-            if (m->replicated_tp_attention())
-                fprintf(stderr, "[glm] distributed TP placement: full attention replicated; routed experts sharded across %d global ranks (%d local)\n",
-                        m->global_tp, m->tp);
-        }
-        if (why && cross_node)
-        {
-            tsg::report_load_refusal("[glm] distributed TP requires segmented rank-local graphs: %s\n", why);
-            return nullptr;
-        }
-        if (why)
-            fprintf(stderr, "[glm] TP executor: combined scheduler fallback (%s)\n", why);
     }
 
     m->op_offload = (n_cpu_moe == 0);
@@ -3163,8 +2369,8 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
                 free_min = std::min(free_min, free_b);
             }
             // The LM-head graph and the DSA masks exist once per rank, not per
-            // slot; only the cache rows and KDA state scale with plan_slots.
-            const size_t fixed = reserve + graph_bytes_fixed + (plan_slots - 1) * kv_bytes_fixed;
+            // slot; only the cache rows scale with plan_slots.
+            const size_t fixed = reserve + graph_bytes_fixed;
             const size_t per_tok = plan_slots * kv_bytes_per_token + graph_bytes_per_token;
             const size_t avail = free_min > fixed ? free_min - fixed : 0;
             size_t t = per_tok > 0 ? avail / per_tok : 0;
@@ -3180,18 +2386,11 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
             // this way and then failed its very first slot allocation.
             const int n_cache_layers = hp.n_layer + (m->has_mtp ? 1 : 0);
             std::vector<size_t> tok_b((size_t) n_gpu, 0);      // per-slot, per-token
-            std::vector<size_t> fix_slot_b((size_t) n_gpu, 0); // per-slot, fixed
             std::vector<size_t> gtok_b((size_t) n_gpu, 0);     // shared graph, per-token
             for (int il = 0; il < n_cache_layers; il++)
             {
-                if (!m->owns_layer(il)) continue;
                 const int d = m->layers[(size_t) il].device;
                 if (d < 0 || d >= n_gpu) continue;
-                if (il < hp.n_layer && m->layers[(size_t) il].recurrent)
-                {
-                    fix_slot_b[(size_t) d] += kda_state_bytes;
-                    continue;
-                }
                 tok_b[(size_t) d] += (size_t) hp.n_kv_row * 2;
                 if (il < hp.n_layer && hp.indexer_full[(size_t) il])
                 {
@@ -3203,19 +2402,14 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
             }
             // The LM-head output buffer dominates graph_bytes_fixed and is
             // allocated where the head runs - the last trunk layer's device
-            // (the MTP block follows it there). The KDA state share of that
-            // constant is per-slot and already charged via fix_slot_b, so
-            // subtract it back out.
-            const int dev_head = m->layers[(size_t) m->layer_end - 1].device;
-            const size_t graph_fixed_head = graph_bytes_fixed > kv_bytes_fixed
-                                          ? graph_bytes_fixed - kv_bytes_fixed : 0;
+            // (the MTP block follows it there).
+            const int dev_head = m->layers[(size_t) hp.n_layer - 1].device;
             fit = ctx_requested;
             for (int d = 0; d < n_gpu; d++)
             {
                 const size_t per_tok = plan_slots * tok_b[(size_t) d] + gtok_b[(size_t) d];
-                const size_t fixed = reserve + (d == dev_head ? graph_fixed_head : 0)
-                                   + plan_slots * fix_slot_b[(size_t) d];
-                if (per_tok == 0 && fix_slot_b[(size_t) d] == 0 && d != dev_head)
+                const size_t fixed = reserve + (d == dev_head ? graph_bytes_fixed : 0);
+                if (per_tok == 0 && d != dev_head)
                     continue;   // no caches, no graphs: this device does not constrain
                 size_t free_b = 0, total_b = 0;
                 ggml_backend_dev_memory(ggml_backend_get_device(m->backends[d]), &free_b, &total_b);
@@ -3229,9 +2423,8 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
                 }
                 else
                 {
-                    // Only fixed-size state lives here (all-KDA device, or just
-                    // the head graph): the context is unconstrained as long as
-                    // that state actually fits.
+                    // Only the head graph lives here: the context is
+                    // unconstrained as long as that graph actually fits.
                     dev_fit = avail > 0 || fixed <= free_b ? ctx_requested : 0;
                 }
                 fit = std::min(fit, dev_fit);
@@ -3272,13 +2465,11 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
         // requested, and "(+1 MTP)" on a run with no draft head is exactly the
         // kind of log line that costs an hour.
         const char * mtp_state = m->has_mtp ? " +1 NextN/MTP draft block"
-                               : (hp.n_layer_nextn > 0 ? (hp.g5n ? " (NextN block present; glm5next draft heads are not implemented)"
-                                                               : " (NextN block present but not loaded; --spec loads it)")
-                                                       : "");
-        fprintf(stderr, "[glm] %s: %d trunk layers%s, n_embd=%d, %d heads, MLA(q_lora=%d, kv_lora=%d, "
+                               : (hp.n_layer_nextn > 0 ? " (NextN block present but not loaded; --spec loads it)" : "");
+        fprintf(stderr, "[glm] glm-dsa: %d trunk layers%s, n_embd=%d, %d heads, MLA(q_lora=%d, kv_lora=%d, "
                 "head_k=%d, head_v=%d, rope=%d), %d experts top-%d (ff=%d), dense_lead=%d, indexer %dx%d top-%d on "
                 "%d/%d layers, vocab=%d\n",
-                hp.g5n ? "glm5next" : "glm-dsa", hp.n_layer, mtp_state, hp.n_embd, hp.n_head, hp.q_lora_rank, hp.kv_lora_rank,
+                hp.n_layer, mtp_state, hp.n_embd, hp.n_head, hp.q_lora_rank, hp.kv_lora_rank,
                 hp.n_embd_head_k, hp.n_embd_head_v, hp.n_rot, hp.n_expert, hp.n_expert_used, hp.n_ff_exp,
                 hp.n_dense_lead, hp.indexer_n_head, hp.indexer_head_size, hp.indexer_top_k,
                 (int) std::count(hp.indexer_full.begin(), hp.indexer_full.end(), (uint8_t) 1), hp.n_layer, hp.n_vocab);
@@ -3289,19 +2480,17 @@ static glm_model * glm_load(const char * gguf_path, int n_gpu_req, int n_ctx, in
                 m->n_ctx, m->n_ubatch, m->flash_attn ? "on" : "off", m->fused_lid ? "on" : "off");
         if (m->parallel())
         {
-            // The remainder rotates by layer, so quote the per-rank average
-            // rather than one layer's slice. Local legacy TP uses whole input
-            // blocks; distributed TP owns logical output rows inside MMQ tiles.
+            // The expert rows are split in whole quantization blocks and the
+            // remainder rotates by layer, so quote the per-rank average rather
+            // than one layer's slice.
             int rows0 = 0;
             for (int il = 0; il < hp.n_layer; il++)
                 if (m->layers[il].is_moe) rows0 += m->layers[il].moe_ff_first[1] - m->layers[il].moe_ff_first[0];
             const int moe_layers = std::max(1, hp.n_layer - hp.n_dense_lead);
-            fprintf(stderr, "[glm] tensor parallel across %d global rank(s), %d local at offset %d: every layer on every rank, "
-                    "heads %d/%d and ~%d/%d expert rows per rank; %s\n",
-                    m->global_tp, m->tp, m->rank_offset,
-                    m->layers[0].head_first[1] - m->layers[0].head_first[0], hp.n_head, rows0 / moe_layers, hp.n_ff_exp,
-                    m->replicated_tp_attention() ? "attention replicated, two exact row gathers per routed-expert layer"
-                                                : "attention and routed-expert reductions");
+            fprintf(stderr, "[glm] tensor parallel across %d rank(s): every layer on every rank, "
+                    "heads %d/%d and ~%d/%d expert rows per rank; attention and routed-expert reductions\n",
+                    m->tp, m->layers[0].head_first[1] - m->layers[0].head_first[0], hp.n_head, rows0 / moe_layers,
+                    hp.n_ff_exp);
         }
         for (int d = 0; d < n_gpu; d++)
         {
@@ -3354,70 +2543,6 @@ struct graph_builder
     /// parallelism, the layer's home device under a layer split.
     int device_of(int il, int r) const { return m.parallel() ? m.rank_device(r) : m.layers[il].device; }
 
-    // A verify window must commit the same arithmetic as single-token decode.
-    // On the real IQ1_S glm5next model the first four-row verify changed logits
-    // by 0.56 before any rollback, and accepted rows carried that error forward.
-    // Keep narrow projections on one-column reductions (broadcast channels for
-    // ordinary weights), and routed experts on the one-token expert kernel.
-    // Wider prefill graphs keep their throughput kernels.
-    bool decode_rows() const { return hp.g5n && nt > 1 && nt <= TSG_PRECISION_DECODE_COLUMNS; }
-
-    ggml_tensor * decode_mul_mat(ggml_context * c, ggml_tensor * w, ggml_tensor * x)
-    {
-        if (!decode_rows() || x->ne[1] != nt || x->ne[3] != 1)
-            return ggml_mul_mat(c, w, x);
-        // Computed hyper-connection matrices use dimension 1 for streams,
-        // not tokens. Do not confuse an equal stream count with a verify width.
-        const ggml_tensor * base = w;
-        while (base->view_src) base = base->view_src;
-        if (base->op != GGML_OP_NONE) return ggml_mul_mat(c, w, x);
-        if (!ggml_is_contiguous(x)) x = ggml_cont(c, x);
-        const bool fp = w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16;
-        if (x->ne[2] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
-            ((fp && w->ne[0] % 2 == 0) || ggml_is_quantized(w->type)))
-        {
-            ggml_tensor * y = ggml_mul_mat(c, w, ggml_reshape_3d(c, x, x->ne[0], 1, nt));
-            return ggml_reshape_2d(c, y, y->ne[0], nt);
-        }
-        ggml_tensor * result = nullptr;
-        for (int64_t r = 0; r < nt; ++r)
-        {
-            ggml_tensor * row = ggml_cont(c, ggml_view_3d(c, x, x->ne[0], 1, x->ne[2],
-                x->nb[1], x->nb[2], (size_t) r * x->nb[1]));
-            row = ggml_mul_mat(c, w, row);
-            result = result ? ggml_concat(c, result, row, 1) : row;
-        }
-        return result;
-    }
-
-    ggml_tensor * decode_mul_mat_id(ggml_context * c, ggml_tensor * w, ggml_tensor * x, ggml_tensor * ids)
-    {
-        if (!decode_rows() || x->ne[2] != nt || x->ne[3] != 1 || ids->ne[1] != nt)
-            return ggml_mul_mat_id(c, w, x, ids);
-        ggml_tensor * result = nullptr;
-        for (int64_t r = 0; r < nt; ++r)
-        {
-            ggml_tensor * row = ggml_cont(c, ggml_view_3d(c, x, x->ne[0], x->ne[1], 1,
-                x->nb[1], x->nb[2], (size_t) r * x->nb[2]));
-            ggml_tensor * selected = ggml_view_2d(c, ids, ids->ne[0], 1, ids->nb[1], (size_t) r * ids->nb[1]);
-            row = ggml_mul_mat_id(c, w, row, selected);
-            result = result ? ggml_concat(c, result, row, 2) : row;
-        }
-        return result;
-    }
-
-    // Precision belongs on the actual matmuls, below the layout-only wrappers.
-    static void decode_prec_set_acc(ggml_tensor * t, ggml_prec precision)
-    {
-        while (t->view_src) t = t->view_src;
-        if (t->op == GGML_OP_CONCAT)
-        {
-            decode_prec_set_acc(t->src[0], precision);
-            decode_prec_set_acc(t->src[1], precision);
-        }
-        else ggml_prec_set_acc(t, precision);
-    }
-
     /// Sum of one partial per rank. With a single rank this is the identity, so
     /// the layer-split path pays nothing for it.
     ggml_tensor * reduce_ranks(ggml_tensor ** parts, int n)
@@ -3466,13 +2591,13 @@ struct graph_builder
         const int64_t H = hp.indexer_n_head;
         const int64_t N = nt;
 
-        ggml_tensor * k = decode_mul_mat(ctx, LW.idx_attn_k, cur);           // [D, N]
+        ggml_tensor * k = ggml_mul_mat(ctx, LW.idx_attn_k, cur);           // [D, N]
         k = ggml_norm(ctx, k, 0.0f);
         k = ggml_mul(ctx, k, LW.idx_k_norm_w);
         k = ggml_add(ctx, k, LW.idx_k_norm_b);
         k = ggml_reshape_3d(ctx, k, D, 1, N);
         k = rope(k, pos);
-        if (m.hadamard[dev]) k = decode_mul_mat(ctx, m.hadamard[dev], k);
+        if (m.hadamard[dev]) k = ggml_mul_mat(ctx, m.hadamard[dev], k);
         k = ggml_cont(ctx, k);
 
         for (int64_t i = 0; i < N; i++)
@@ -3485,13 +2610,13 @@ struct graph_builder
 
         if (!score_now) return;
 
-        ggml_tensor * q = decode_mul_mat(ctx, LW.idx_attn_q_b, qr);          // [D*H, N]
+        ggml_tensor * q = ggml_mul_mat(ctx, LW.idx_attn_q_b, qr);          // [D*H, N]
         q = ggml_reshape_3d(ctx, q, D, H, N);
         q = rope(q, pos);
-        if (m.hadamard[dev]) q = decode_mul_mat(ctx, m.hadamard[dev], q);
+        if (m.hadamard[dev]) q = ggml_mul_mat(ctx, m.hadamard[dev], q);
         q = ggml_cont(ctx, q);
 
-        ggml_tensor * w = decode_mul_mat(ctx, LW.idx_proj, cur);             // [H, N]
+        ggml_tensor * w = ggml_mul_mat(ctx, LW.idx_proj, cur);             // [H, N]
         w = ggml_scale(ctx, w, 1.0f / sqrtf((float) (D * H)));
 
         for (int64_t i = 0; i < N; i++)
@@ -3515,8 +2640,8 @@ struct graph_builder
             {
                 ggml_tensor * qp = ggml_permute(ctx, qi, 0, 2, 1, 3);      // [D, 1, H]
                 ggml_tensor * kp = ggml_permute(ctx, k_all, 0, 2, 1, 3);   // [D, n_kv, 1]
-                ggml_tensor * kq = decode_mul_mat(ctx, kp, qp);              // [n_kv, 1, H]
-                decode_prec_set_acc(kq, GGML_PREC_F32);
+                ggml_tensor * kq = ggml_mul_mat(ctx, kp, qp);              // [n_kv, 1, H]
+                ggml_prec_set_acc(kq, GGML_PREC_F32);
                 kq = ggml_cont(ctx, ggml_permute(ctx, kq, 2, 1, 0, 3));    // [H, 1, n_kv]
                 ggml_tensor * sc = ggml_relu(ctx, kq);
                 sc = ggml_mul(ctx, sc, wi);
@@ -3541,23 +2666,9 @@ struct graph_builder
         const int64_t n_head = hp.n_head;
         const int64_t N = nt;
 
-        ggml_tensor * q = decode_mul_mat(ctx, LW.wq_b, qr);
-        ggml_tensor * kv_pe = decode_mul_mat(ctx, LW.wkv_a_mqa, cur);
+        ggml_tensor * q = ggml_mul_mat(ctx, LW.wq_b, qr);
+        ggml_tensor * kv_pe = ggml_mul_mat(ctx, LW.wkv_a_mqa, cur);
 
-        ggml_tensor * Qcur = nullptr;
-        ggml_tensor * Kcur = nullptr;
-        if (hp.n_rot == 0)
-        {
-            // glm5next: nope-only, the latent IS the cache row.
-            ggml_tensor * kv_cmpr = rms(kv_pe, LW.kv_a_norm);
-            ggml_tensor * q3 = ggml_reshape_3d(ctx, q, hp.n_embd_head_k, n_head, N);
-            ggml_tensor * q_nope_p = ggml_permute(ctx, q3, 0, 2, 1, 3);
-            ggml_tensor * q_abs = decode_mul_mat(ctx, LW.wk_b, q_nope_p);          // [kv_lora, N, n_head]
-            Qcur = ggml_cont(ctx, ggml_permute(ctx, q_abs, 0, 2, 1, 3));         // [kv_lora, n_head, N]
-            Kcur = ggml_cont(ctx, ggml_reshape_3d(ctx, kv_cmpr, hp.kv_lora_rank, 1, N));
-        }
-        else
-        {
         ggml_tensor * q_nope = ggml_view_3d(ctx, q, hp.n_nope, n_head, N,
                                             ggml_row_size(q->type, hp.n_embd_head_k),
                                             ggml_row_size(q->type, hp.n_embd_head_k) * n_head, 0);
@@ -3576,13 +2687,12 @@ struct graph_builder
         kv_cmpr = rms(kv_cmpr, LW.kv_a_norm);
 
         ggml_tensor * q_nope_p = ggml_permute(ctx, q_nope, 0, 2, 1, 3);
-        ggml_tensor * q_abs = decode_mul_mat(ctx, LW.wk_b, q_nope_p);              // [kv_lora, N, n_head]
+        ggml_tensor * q_abs = ggml_mul_mat(ctx, LW.wk_b, q_nope_p);              // [kv_lora, N, n_head]
         q_abs = ggml_permute(ctx, q_abs, 0, 2, 1, 3);                           // [kv_lora, n_head, N]
 
-        Qcur = ggml_cont(ctx, ggml_concat(ctx, q_abs, q_pe, 0));                // [n_kv_row, n_head, N]
-        Kcur = ggml_cont(ctx, ggml_concat(ctx,
+        ggml_tensor * Qcur = ggml_cont(ctx, ggml_concat(ctx, q_abs, q_pe, 0));  // [n_kv_row, n_head, N]
+        ggml_tensor * Kcur = ggml_cont(ctx, ggml_concat(ctx,
                 ggml_reshape_3d(ctx, kv_cmpr, hp.kv_lora_rank, 1, N), k_pe, 0)); // [n_kv_row, 1, N]
-        }
 
         ggml_tensor * cat = nullptr;
         for (int64_t i = 0; i < N; i++)
@@ -3609,372 +2719,22 @@ struct graph_builder
             else
             {
                 ggml_tensor * qp = ggml_permute(ctx, Qi, 0, 2, 1, 3);
-                ggml_tensor * kq = decode_mul_mat(ctx, K, qp);                    // [n_kv, 1, n_head]
-                decode_prec_set_acc(kq, GGML_PREC_F32);
+                ggml_tensor * kq = ggml_mul_mat(ctx, K, qp);                    // [n_kv, 1, n_head]
+                ggml_prec_set_acc(kq, GGML_PREC_F32);
                 kq = ggml_soft_max_ext(ctx, kq, masks[(size_t) i], hp.kq_scale(), 0.0f);
                 ggml_tensor * vp = ggml_cont(ctx, ggml_transpose(ctx, V));
-                out = decode_mul_mat(ctx, vp, kq);                                // [kv_lora, 1, n_head]
-                decode_prec_set_acc(out, GGML_PREC_F32);
+                out = ggml_mul_mat(ctx, vp, kq);                                // [kv_lora, 1, n_head]
+                ggml_prec_set_acc(out, GGML_PREC_F32);
             }
             out = ggml_cont(ctx, out);
             cat = cat ? ggml_concat(ctx, cat, out, 1) : out;                    // grow along the token axis
         }
 
         // One V decompression and one output projection for the whole batch.
-        ggml_tensor * kqv = decode_mul_mat(ctx, LW.wv_b, cat);                    // [head_v, N, n_head]
+        ggml_tensor * kqv = ggml_mul_mat(ctx, LW.wv_b, cat);                    // [head_v, N, n_head]
         kqv = ggml_permute(ctx, kqv, 0, 2, 1, 3);                               // [head_v, n_head, N]
         ggml_tensor * flat = ggml_cont_2d(ctx, kqv, (int64_t) hp.n_embd_head_v * n_head, N);
-        return decode_mul_mat(ctx, LW.wo, flat);
-    }
-
-
-    // =====================================================================
-    // glm5next batched decode: one graph, N tokens, N sequences. The shared
-    // parts (projections, hyper-connections, router, experts, LM head) run
-    // once over the batch; the per-token parts (KDA recurrence against each
-    // slot's own state, cache writes, pooled scoring, attention) are built per
-    // token because each token sees a different slot's history.
-    // =====================================================================
-
-    /// KDA for a batch of single tokens: the six projections run over the whole
-    /// batch, then each token runs its own conv/delta-net step against its
-    /// slot's persistent state.
-    ggml_tensor * build_kda_bd(int il, ggml_tensor * cur)
-    {
-        const glm_layer_weights & LW = m.layers[il].w[0];
-        const int64_t hd = hp.kda_head_dim;
-        const int64_t H = hp.kda_n_head;
-        const int64_t d_inner = hd * H;
-        const int64_t dc = hp.d_conv;
-        const int64_t N = nt;
-
-        ggml_tensor * qp = decode_mul_mat(ctx, LW.kda_wq, cur);
-        ggml_tensor * kp = decode_mul_mat(ctx, LW.kda_wk, cur);
-        ggml_tensor * vp = decode_mul_mat(ctx, LW.kda_wv, cur);
-        ggml_tensor * qkv = ggml_concat(ctx, ggml_concat(ctx, qp, kp, 0), vp, 0);   // [3*d_inner, N]
-
-        ggml_tensor * conv_w = ggml_concat(ctx,
-                ggml_concat(ctx,
-                    ggml_reshape_2d(ctx, LW.kda_conv_q, dc, d_inner),
-                    ggml_reshape_2d(ctx, LW.kda_conv_k, dc, d_inner), 1),
-                ggml_reshape_2d(ctx, LW.kda_conv_v, dc, d_inner), 1);               // [dc, 3*d_inner]
-
-        ggml_tensor * g_pre = decode_mul_mat(ctx, LW.kda_f_b, decode_mul_mat(ctx, LW.kda_f_a, cur));
-        g_pre = ggml_add(ctx, g_pre, LW.kda_dt_b);                                  // [d_inner, N]
-        ggml_tensor * beta_all = ggml_sigmoid(ctx, decode_mul_mat(ctx, LW.kda_beta, cur));   // [H, N]
-        ggml_tensor * gate_all = decode_mul_mat(ctx, LW.kda_g_b, decode_mul_mat(ctx, LW.kda_g_a, cur)); // [d_inner, N]
-
-        ggml_tensor * cat = nullptr;
-        for (int64_t i = 0; i < N; i++)
-        {
-            bd_token & B = res.bd[(size_t) i];
-            glm_slot & sl = *m.slots.at(B.slot_id);
-            ggml_tensor * conv_state = sl.kda_conv[0][(size_t) il];                  // [dc-1, 3*d_inner]
-            ggml_tensor * ssm_state = sl.kda_ssm[0][(size_t) il];                    // [hd, hd, H]
-
-            ggml_tensor * col = ggml_cont(ctx, ggml_view_2d(ctx, qkv, 3 * d_inner, 1,
-                    qkv->nb[1], (size_t) i * qkv->nb[1]));
-            ggml_tensor * col_t = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, col)),
-                    1, 3 * d_inner, 1);
-            ggml_tensor * conv_in = ggml_concat(ctx,
-                    ggml_reshape_3d(ctx, conv_state, dc - 1, 3 * d_inner, 1), col_t, 0);  // [dc, 3*d_inner, 1]
-            ggml_tensor * conv_out = ggml_silu(ctx, tsg::ssm_conv_any(ctx, conv_in, conv_w)); // [3*d_inner, 1]
-
-            ggml_tensor * tail = ggml_view_3d(ctx, conv_in, dc - 1, 3 * d_inner, 1,
-                    conv_in->nb[1], conv_in->nb[2], conv_in->nb[0]);
-            ggml_build_forward_expand(gf, ggml_cpy(ctx, tail, conv_state));
-
-            const size_t rs_hd = ggml_row_size(conv_out->type, hd);
-            ggml_tensor * qc = ggml_view_3d(ctx, conv_out, hd, H, 1, rs_hd, conv_out->nb[1], 0);
-            ggml_tensor * kc = ggml_view_3d(ctx, conv_out, hd, H, 1, rs_hd, conv_out->nb[1],
-                    ggml_row_size(conv_out->type, d_inner));
-            ggml_tensor * vc = ggml_view_3d(ctx, conv_out, hd, H, 1, rs_hd, conv_out->nb[1],
-                    ggml_row_size(conv_out->type, 2 * d_inner));
-
-            qc = ggml_reshape_4d(ctx, ggml_l2_norm(ctx, ggml_cont(ctx, qc), 1e-6f), hd, H, 1, 1);
-            kc = ggml_reshape_4d(ctx, ggml_l2_norm(ctx, ggml_cont(ctx, kc), 1e-6f), hd, H, 1, 1);
-            vc = ggml_reshape_4d(ctx, ggml_cont(ctx, vc), hd, H, 1, 1);
-
-            ggml_tensor * g = ggml_cont(ctx, ggml_view_2d(ctx, g_pre, d_inner, 1,
-                    g_pre->nb[1], (size_t) i * g_pre->nb[1]));
-            g = ggml_reshape_3d(ctx, g, hd, H, 1);
-            g = ggml_mul(ctx, g, ggml_reshape_3d(ctx, LW.kda_a, 1, H, 1));
-            g = ggml_sigmoid(ctx, ggml_scale(ctx, g, -1.0f));
-            g = ggml_scale(ctx, g, hp.kda_gate_lb);
-            ggml_tensor * g4 = ggml_reshape_4d(ctx, g, hd, H, 1, 1);
-
-            ggml_tensor * b4 = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_view_2d(ctx, beta_all, H, 1,
-                    beta_all->nb[1], (size_t) i * beta_all->nb[1])), 1, H, 1, 1);
-
-            ggml_tensor * s4 = ggml_reshape_4d(ctx, ssm_state, hd, hd, H, 1);
-            ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, qc, kc, vc, g4, b4, s4, nullptr, nullptr, nullptr, nullptr, false);
-
-            ggml_tensor * core = ggml_view_3d(ctx, gdn, hd, H, 1,
-                    ggml_row_size(gdn->type, hd), ggml_row_size(gdn->type, hd * H), 0);
-            ggml_tensor * new_state = ggml_view_3d(ctx, gdn, hd, hd, H,
-                    ggml_row_size(gdn->type, hd), ggml_row_size(gdn->type, hd * hd),
-                    ggml_row_size(gdn->type, hd * H));
-            ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, ssm_state));
-
-            ggml_tensor * gate = ggml_cont(ctx, ggml_view_2d(ctx, gate_all, d_inner, 1,
-                    gate_all->nb[1], (size_t) i * gate_all->nb[1]));
-            gate = ggml_reshape_3d(ctx, gate, hd, H, 1);
-            ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_cont(ctx, core), hp.rms_eps),
-                                            LW.kda_o_norm);
-            ggml_tensor * gated = ggml_mul(ctx, normed, ggml_sigmoid(ctx, gate));
-            ggml_tensor * out_i = ggml_reshape_2d(ctx, ggml_cont(ctx, gated), d_inner, 1);
-
-            cat = cat ? ggml_concat(ctx, cat, out_i, 1) : out_i;                    // [d_inner, N]
-        }
-
-        return decode_mul_mat(ctx, LW.kda_wo, cat);                                   // [n_embd, N]
-    }
-
-    /// Pooled indexer for a batch of single tokens: shared projections, then a
-    /// per-token cache write and (when past the dense limit) per-token pooled
-    /// scoring against that token's own slot.
-    void build_indexer_g5n_bd(int il, ggml_tensor * cur, ggml_tensor * qr,
-                              std::vector<ggml_tensor *> & top_k)
-    {
-        const glm_layer & L = m.layers[il];
-        const glm_layer_weights & LW = L.w[0];
-        const int dev = device_of(il, 0);
-        const int64_t D = hp.indexer_head_size;
-        const int64_t H = hp.indexer_n_head;
-        const int64_t r = hp.indexer_kpool;
-        const int64_t N = nt;
-
-        ggml_tensor * ik = decode_mul_mat(ctx, LW.idx_attn_k, cur);                   // [D, N]
-        ik = ggml_norm(ctx, ik, hp.norm_eps);
-        ik = ggml_mul(ctx, ik, LW.idx_k_norm_w);
-        ik = ggml_add(ctx, ik, LW.idx_k_norm_b);
-        ggml_tensor * gate = decode_mul_mat(ctx, LW.idx_comp_gate, cur);              // [D, N]
-        ggml_tensor * packed = ggml_concat(ctx,
-                ggml_reshape_3d(ctx, ik, D, 1, N),
-                ggml_reshape_3d(ctx, gate, D, 1, N), 1);                            // [D, 2, N]
-        packed = ggml_cont(ctx, packed);
-
-        ggml_tensor * iq = decode_mul_mat(ctx, LW.idx_attn_q_b, qr);                  // [D*H, N]
-        iq = ggml_reshape_3d(ctx, iq, D, H, N);
-        ggml_tensor * w = decode_mul_mat(ctx, LW.idx_proj, cur);                      // [H, N]
-        decode_prec_set_acc(w, GGML_PREC_F32);
-        w = ggml_scale(ctx, w, 1.0f / sqrtf((float) (D * H)));
-
-        ggml_tensor * ape = ggml_cont(ctx, ggml_transpose(ctx, LW.idx_comp_ape));   // [r, D]
-
-        for (int64_t i = 0; i < N; i++)
-        {
-            bd_token & B = res.bd[(size_t) i];
-            glm_slot & sl = *m.slots.at(B.slot_id);
-            ggml_tensor * cache = sl.idx_k[0][(size_t) il];                          // [2D, n_ctx]
-
-            ggml_tensor * pk = ggml_cont(ctx, ggml_view_2d(ctx, packed, 2 * D, 1,
-                    (size_t) 2 * D * packed->nb[0], (size_t) i * packed->nb[2]));
-            ggml_build_forward_expand(gf, ggml_set_rows(ctx, cache, pk, B.kv_idx[dev]));
-
-            if (!B.sparse) { top_k[(size_t) i] = nullptr; continue; }
-
-            const int64_t n_pools = B.n_kv / r;
-            ggml_tensor * kg = ggml_view_2d(ctx, cache, 2 * D, B.n_kv, cache->nb[1], 0);
-            ggml_tensor * members = ggml_get_rows(ctx, kg, B.pool_cells[dev]);       // [2D, n_kv] F32
-
-            const size_t nb_mem = members->nb[1];
-            ggml_tensor * mem_k = ggml_view_3d(ctx, members, D, r, n_pools, nb_mem, nb_mem * r, 0);
-            ggml_tensor * mem_g = ggml_view_3d(ctx, members, D, r, n_pools, nb_mem, nb_mem * r,
-                                               (size_t) D * members->nb[0]);
-            ggml_tensor * keys_t = ggml_cont(ctx, ggml_permute(ctx, mem_k, 1, 0, 2, 3));
-            ggml_tensor * gate_t = ggml_cont(ctx, ggml_permute(ctx, mem_g, 1, 0, 2, 3));
-            gate_t = ggml_add(ctx, gate_t, ggml_reshape_3d(ctx, ape, r, D, 1));
-            ggml_tensor * probs = ggml_soft_max(ctx, gate_t);
-            ggml_tensor * pool_k = ggml_sum_rows(ctx, ggml_mul(ctx, keys_t, probs)); // [1, D, n_pools]
-            pool_k = ggml_reshape_2d(ctx, ggml_cont(ctx, pool_k), D, n_pools);
-
-            ggml_tensor * qi = ggml_cont(ctx, ggml_view_3d(ctx, iq, D, H, 1,
-                    iq->nb[1], iq->nb[2], (size_t) i * iq->nb[2]));
-            ggml_tensor * wi = ggml_cont(ctx, ggml_view_2d(ctx, w, H, 1,
-                    w->nb[1], (size_t) i * w->nb[1]));
-
-            ggml_tensor * score = nullptr;
-            if (m.fused_lid)
-            {
-                ggml_tensor * pool_kf = ggml_reshape_3d(ctx, pool_k, D, 1, n_pools);
-                score = ggml_lightning_indexer(ctx, qi, pool_kf, wi, B.pool_bias[dev]);   // [n_pools, 1]
-            }
-            else
-            {
-                ggml_tensor * qp2 = ggml_permute(ctx, qi, 0, 2, 1, 3);              // [D, 1, H]
-                ggml_tensor * kq = decode_mul_mat(ctx, pool_k, qp2);                  // [n_pools, 1, H]
-                kq = ggml_cont(ctx, ggml_permute(ctx, kq, 2, 1, 0, 3));             // [H, 1, n_pools]
-                ggml_tensor * sc = ggml_relu(ctx, kq);
-                sc = ggml_mul(ctx, sc, wi);
-                sc = ggml_sum_rows(ctx, sc);                                        // [1, 1, n_pools]
-                sc = ggml_cont(ctx, ggml_permute(ctx, sc, 2, 1, 0, 3));             // [n_pools, 1, 1]
-                score = ggml_add(ctx, sc, B.pool_bias[dev]);
-            }
-
-            const int64_t select_k = std::min<int64_t>(n_pools, hp.indexer_top_k / r);
-            ggml_tensor * sel = ggml_cont(ctx, ggml_top_k(ctx, score, (int) select_k));
-            ggml_tensor * pc2 = ggml_reshape_2d(ctx, B.pool_cells[dev], r, n_pools);
-            ggml_tensor * sel_flat = ggml_reshape_1d(ctx, sel, select_k);
-            ggml_tensor * cells = ggml_get_rows(ctx, pc2, sel_flat);                // I32 [r, select_k]
-            top_k[(size_t) i] = ggml_reshape_2d(ctx, cells, r * select_k, 1);
-        }
-    }
-
-    /// Single-token variant of build_topk_mask_g5n.
-    ggml_tensor * build_topk_mask_g5n_1(int dev, ggml_tensor * kq_mask, ggml_tensor * top_k,
-                                        ggml_tensor * trail_cells, ggml_tensor * trail_vals, int64_t nkv)
-    {
-        const int64_t n_top_k = top_k->ne[0];
-        const int64_t r = trail_cells->ne[0];
-
-        ggml_tensor * base = ggml_fill(ctx, kq_mask, -INFINITY);                     // [nkv, 1]
-        ggml_set_output(base);
-        ggml_tensor * all = ggml_view_3d(ctx, base, 1, nkv, 1, base->nb[0], base->nb[1], 0);
-
-        ggml_tensor * t_idx = ggml_view_3d(ctx, trail_cells, r, 1, 1,
-                                           trail_cells->nb[1], trail_cells->nb[1], 0);
-        ggml_tensor * with_tail = ggml_set_rows(ctx, all, trail_vals, t_idx);
-
-        ggml_tensor * idx = ggml_view_3d(ctx, top_k, n_top_k, 1, 1, top_k->nb[1], top_k->nb[1], 0);
-        ggml_tensor * zeros = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_top_k, 1), 0.0f);
-        ggml_tensor * unmasked = ggml_set_rows(ctx, with_tail, zeros, idx);
-
-        ggml_tensor * masked = ggml_view_2d(ctx, unmasked, nkv, 1, unmasked->nb[2], 0);
-        ggml_tensor * out = ggml_add(ctx, masked, kq_mask);
-        pin(base, dev);
-        pin(zeros, dev);
-        pin(with_tail, dev);
-        pin(unmasked, dev);
-        pin(out, dev);
-        return out;
-    }
-
-    /// Whole graph for one glm5next batched decode step.
-    void build_batched_g5n()
-    {
-        graph_inputs & inp = res.inp;
-        const int64_t N = nt;
-        const int64_t hcm = hp.hc_mult;
-        const int64_t r = hp.indexer_kpool;
-
-        bool dev_used[MAX_GPUS + 1] = {};
-        bool dev_mla[MAX_GPUS + 1] = {};
-        for (int il = 0; il < hp.n_layer; il++)
-        {
-            dev_used[m.layers[il].device] = true;
-            if (!m.layers[il].recurrent) dev_mla[m.layers[il].device] = true;
-        }
-
-        for (int d = 0; d <= m.n_gpu; d++)
-        {
-            if (!dev_used[d]) continue;
-            char nb[64];
-            snprintf(nb, sizeof(nb), "inp_tokens.%d", d);
-            inp.tokens[d] = new_input(GGML_TYPE_I32, N, 0, nb, d);
-            if (!dev_mla[d]) continue;
-            for (int64_t i = 0; i < N; i++)
-            {
-                bd_token & B = res.bd[(size_t) i];
-                snprintf(nb, sizeof(nb), "bd%lld_kv_idx.%d", (long long) i, d);
-                B.kv_idx[d] = new_input(GGML_TYPE_I64, 1, 0, nb, d);
-                snprintf(nb, sizeof(nb), "bd%lld_kq_mask.%d", (long long) i, d);
-                B.kq_mask[d] = new_input(m.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, B.n_kv, 1, nb, d);
-                if (B.sparse)
-                {
-                    snprintf(nb, sizeof(nb), "bd%lld_pool_cells.%d", (long long) i, d);
-                    B.pool_cells[d] = new_input(GGML_TYPE_I32, B.n_kv, 0, nb, d);
-                    snprintf(nb, sizeof(nb), "bd%lld_pool_bias.%d", (long long) i, d);
-                    B.pool_bias[d] = new_input(m.fused_lid ? GGML_TYPE_F16 : GGML_TYPE_F32,
-                                               B.n_kv / r, 1, nb, d);
-                    snprintf(nb, sizeof(nb), "bd%lld_trail_cells.%d", (long long) i, d);
-                    B.trail_cells[d] = new_input(GGML_TYPE_I32, r, 1, nb, d);
-                    snprintf(nb, sizeof(nb), "bd%lld_trail_vals.%d", (long long) i, d);
-                    B.trail_vals[d] = new_input_3d(GGML_TYPE_F32, 1, r, 1, nb, d);
-                }
-            }
-        }
-
-        ggml_tensor * emb = ggml_get_rows(ctx, m.tok_embd, inp.tokens[m.layers[0].device]);
-        ggml_tensor * inpL = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, emb, hp.n_embd, 1, N),
-                                            hp.n_embd, hcm, N, 1);
-
-        std::vector<ggml_tensor *> top_k((size_t) N, nullptr);
-        std::vector<ggml_tensor *> masks((size_t) N, nullptr);
-
-        for (int il = 0; il < hp.n_layer; il++)
-        {
-            const glm_layer & L = m.layers[il];
-            const glm_layer_weights & LW = L.w[0];
-            const int dev = L.device;
-
-            if (il > 0 && dev != m.layers[il - 1].device)
-                pin(inpL, dev);
-
-            ggml_tensor * residual = inpL;
-            ggml_tensor * post = nullptr;
-            ggml_tensor * comb = nullptr;
-            ggml_tensor * cur = build_hc_pre(inpL, LW.hc_attn_fn, LW.hc_attn_scale, LW.hc_attn_base,
-                                             &post, &comb);
-            ggml_build_forward_expand(gf, residual);
-            ggml_build_forward_expand(gf, post);
-            ggml_build_forward_expand(gf, comb);
-            cur = rms(cur, LW.attn_norm);
-
-            ggml_tensor * attn = nullptr;
-            if (L.recurrent)
-            {
-                attn = build_kda_bd(il, cur);
-            }
-            else
-            {
-                ggml_tensor * qr = rms(decode_mul_mat(ctx, LW.wq_a, cur), LW.q_a_norm);
-                build_indexer_g5n_bd(il, cur, qr, top_k);
-                for (int64_t i = 0; i < N; i++)
-                {
-                    bd_token & B = res.bd[(size_t) i];
-                    masks[(size_t) i] = (B.sparse && top_k[(size_t) i])
-                        ? build_topk_mask_g5n_1(dev, B.kq_mask[dev], top_k[(size_t) i],
-                                                B.trail_cells[dev], B.trail_vals[dev], B.n_kv)
-                        : B.kq_mask[dev];
-                }
-                attn = build_attention_bd(il, cur, qr, nullptr, masks);
-            }
-
-            inpL = build_hc_post(attn, residual, post, comb);
-
-            residual = inpL;
-            cur = build_hc_pre(inpL, LW.hc_ffn_fn, LW.hc_ffn_scale, LW.hc_ffn_base, &post, &comb);
-            ggml_build_forward_expand(gf, residual);
-            ggml_build_forward_expand(gf, post);
-            ggml_build_forward_expand(gf, comb);
-            cur = rms(cur, LW.ffn_norm);
-
-            ggml_tensor * ffn = nullptr;
-            if (!L.is_moe)
-            {
-                ffn = build_dense_ffn(il, 0, cur);
-            }
-            else
-            {
-                ffn = build_moe(il, 0, cur);
-                ggml_tensor * sh = build_shexp(il, 0, cur);
-                if (sh) ffn = ggml_add(ctx, ffn, sh);
-            }
-            inpL = build_hc_post(ffn, residual, post, comb);
-        }
-
-        // every token's logits
-        ggml_tensor * flat = ggml_reshape_2d(ctx, inpL, hcm * hp.n_embd, N);
-        ggml_tensor * x3 = ggml_reshape_3d(ctx, flat, hp.n_embd, hcm, N);
-        ggml_tensor * cur = hc_mean(x3);
-        cur = rms(cur, m.output_norm);
-        cur = decode_mul_mat(ctx, m.output, cur);                                      // [vocab, N]
-        ggml_set_output(cur);
-        ggml_set_name(cur, "logits");
-        res.logits = cur;
-        ggml_build_forward_expand(gf, cur);
-        bd_log("g5n built, %d nodes\n", ggml_graph_n_nodes(gf));
+        return ggml_mul_mat(ctx, LW.wo, flat);
     }
 
     /// Whole graph for one batched decode step.
@@ -4026,7 +2786,7 @@ struct graph_builder
 
             ggml_tensor * residual = inpL;
             ggml_tensor * cur = rms(inpL, L.w[0].attn_norm);
-            ggml_tensor * qr = rms(decode_mul_mat(ctx, L.w[0].wq_a, cur), L.w[0].q_a_norm);
+            ggml_tensor * qr = rms(ggml_mul_mat(ctx, L.w[0].wq_a, cur), L.w[0].q_a_norm);
 
             if (L.indexer_full)
             {
@@ -4068,7 +2828,7 @@ struct graph_builder
         }
 
         ggml_tensor * cur = rms(inpL, m.output_norm);
-        cur = decode_mul_mat(ctx, m.output, cur);                                 // [vocab, N]
+        cur = ggml_mul_mat(ctx, m.output, cur);                                 // [vocab, N]
         ggml_set_output(cur);
         ggml_set_name(cur, "logits");
         res.logits = cur;
@@ -4120,21 +2880,9 @@ struct graph_builder
     // nothing to execute and are always safe to pin.
     void pin(ggml_tensor * t, int dev)
     {
-        // A segmented TP graph is allocated directly on its one rank backend;
-        // it has no multi-backend scheduler to pin through.
-        if (res.tp_fused) return;
         if (dev < 0 || dev >= m.n_gpu) return;
         if (t->op != GGML_OP_NONE && !ggml_backend_supports_op(m.backends[dev], t)) return;
         ggml_backend_sched_set_tensor_backend(res.sched, t, m.backends[dev]);
-    }
-
-    ggml_tensor * new_input_3d(ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, const char * name, int dev)
-    {
-        ggml_tensor * t = ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2);
-        ggml_set_input(t);
-        ggml_set_name(t, name);
-        pin(t, dev);
-        return t;
     }
 
     ggml_tensor * new_input(ggml_type type, int64_t ne0, int64_t ne1, const char * name, int dev)
@@ -4172,13 +2920,13 @@ struct graph_builder
         const int64_t D = hp.indexer_head_size;
         const int64_t H = hp.indexer_n_head;
 
-        ggml_tensor * k = decode_mul_mat(ctx, LW.idx_attn_k, cur);           // [D, nt]
+        ggml_tensor * k = ggml_mul_mat(ctx, LW.idx_attn_k, cur);           // [D, nt]
         k = ggml_norm(ctx, k, 0.0f);                                       // f_norm_eps is 0 for glm-dsa
         k = ggml_mul(ctx, k, LW.idx_k_norm_w);
         k = ggml_add(ctx, k, LW.idx_k_norm_b);
         k = ggml_reshape_3d(ctx, k, D, 1, nt);
         k = rope(k, pos);
-        if (m.hadamard[dev]) k = decode_mul_mat(ctx, m.hadamard[dev], k);
+        if (m.hadamard[dev]) k = ggml_mul_mat(ctx, m.hadamard[dev], k);
 
         // Append this ubatch's indexer keys. The destination rows arrive as a
         // graph INPUT rather than a baked view offset, so one cached graph
@@ -4189,15 +2937,15 @@ struct graph_builder
         if (!score_now)
             return nullptr;
 
-        ggml_tensor * q = decode_mul_mat(ctx, LW.idx_attn_q_b, qr);          // [D*H, nt]
+        ggml_tensor * q = ggml_mul_mat(ctx, LW.idx_attn_q_b, qr);          // [D*H, nt]
         q = ggml_reshape_3d(ctx, q, D, H, nt);
         q = rope(q, pos);
-        if (m.hadamard[dev]) q = decode_mul_mat(ctx, m.hadamard[dev], q);
+        if (m.hadamard[dev]) q = ggml_mul_mat(ctx, m.hadamard[dev], q);
 
         ggml_tensor * k_all = ggml_view_3d(ctx, slot.idx_k[rank][il], D, 1, n_kv,
                                            slot.idx_k[rank][il]->nb[1], slot.idx_k[rank][il]->nb[1], 0);
 
-        ggml_tensor * w = decode_mul_mat(ctx, LW.idx_proj, cur);             // [H, nt]
+        ggml_tensor * w = ggml_mul_mat(ctx, LW.idx_proj, cur);             // [H, nt]
         // Pre-scaled so the scale never touches the big [n_kv, nt] score tensor.
         w = ggml_scale(ctx, w, 1.0f / sqrtf((float) (D * H)));
 
@@ -4210,12 +2958,12 @@ struct graph_builder
         {
             ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3);           // [D, nt, H]
             ggml_tensor * kp = ggml_permute(ctx, k_all, 0, 2, 1, 3);       // [D, n_kv, 1]
-            ggml_tensor * kq = decode_mul_mat(ctx, kp, qp);                  // [n_kv, nt, H]
+            ggml_tensor * kq = ggml_mul_mat(ctx, kp, qp);                  // [n_kv, nt, H]
             // F32 accumulation: the cache is F16, and without this ggml would
             // convert the query to F16 and dot in half precision. The fused
             // kernel converts the KEY up to F32 instead, and matching it is what
             // keeps the top-k selection identical at long context.
-            decode_prec_set_acc(kq, GGML_PREC_F32);
+            ggml_prec_set_acc(kq, GGML_PREC_F32);
             kq = ggml_cont(ctx, ggml_permute(ctx, kq, 2, 1, 0, 3));        // [H, nt, n_kv]
             ggml_tensor * s = ggml_relu(ctx, kq);
             s = ggml_mul(ctx, s, w);                                       // broadcast over n_kv
@@ -4286,25 +3034,9 @@ struct graph_builder
         const int64_t n_head = (m.parallel() && m.tp_heads()) ? (L.head_first[rank + 1] - L.head_first[rank])
                                                           : hp.n_head;
 
-        ggml_tensor * q = decode_mul_mat(ctx, LW.wq_b, qr);                       // [n_head*head_k, nt]
-        ggml_tensor * kv_pe = decode_mul_mat(ctx, LW.wkv_a_mqa, cur);              // [kv_lora + rope, nt]
+        ggml_tensor * q = ggml_mul_mat(ctx, LW.wq_b, qr);                       // [n_head*head_k, nt]
+        ggml_tensor * kv_pe = ggml_mul_mat(ctx, LW.wkv_a_mqa, cur);              // [kv_lora + rope, nt]
 
-        ggml_tensor * Qcur = nullptr;
-        ggml_tensor * Kcur = nullptr;
-        if (hp.n_rot == 0)
-        {
-            // glm5next MLA is nope-only: no rope half anywhere, so the latent IS
-            // the whole cache row and the absorbed query needs no concat - but
-            // it does need the cont deepseek-style graphs get from theirs.
-            ggml_tensor * kv_cmpr = rms(kv_pe, LW.kv_a_norm);
-            ggml_tensor * q3 = ggml_reshape_3d(ctx, q, hp.n_embd_head_k, n_head, nt);
-            ggml_tensor * q_nope_p = ggml_permute(ctx, q3, 0, 2, 1, 3);          // [head_k, nt, n_head]
-            ggml_tensor * q_abs = decode_mul_mat(ctx, LW.wk_b, q_nope_p);          // [kv_lora, nt, n_head]
-            Qcur = ggml_cont(ctx, ggml_permute(ctx, q_abs, 0, 2, 1, 3));         // [kv_lora, n_head, nt]
-            Kcur = ggml_reshape_3d(ctx, kv_cmpr, hp.kv_lora_rank, 1, nt);
-        }
-        else
-        {
         ggml_tensor * q_nope = ggml_view_3d(ctx, q, hp.n_nope, n_head, nt,
                                             ggml_row_size(q->type, hp.n_embd_head_k),
                                             ggml_row_size(q->type, hp.n_embd_head_k) * n_head, 0);
@@ -4325,15 +3057,14 @@ struct graph_builder
         // q_absorbed[h] = wk_b[h]^T q_nope[h] : the per-head K decompression,
         // folded into the query so 64 heads share one 576-wide key head.
         ggml_tensor * q_nope_p = ggml_permute(ctx, q_nope, 0, 2, 1, 3);         // [nope, nt, n_head]
-        ggml_tensor * q_abs = decode_mul_mat(ctx, LW.wk_b, q_nope_p);              // [kv_lora, nt, n_head]
+        ggml_tensor * q_abs = ggml_mul_mat(ctx, LW.wk_b, q_nope_p);              // [kv_lora, nt, n_head]
         q_abs = ggml_permute(ctx, q_abs, 0, 2, 1, 3);                           // [kv_lora, n_head, nt]
 
         // rope goes last so an in-place context shift stays possible
-        Qcur = ggml_concat(ctx, q_abs, q_pe, 0);                                // [n_kv_row, n_head, nt]
+        ggml_tensor * Qcur = ggml_concat(ctx, q_abs, q_pe, 0);                  // [n_kv_row, n_head, nt]
 
-        Kcur = ggml_concat(ctx, ggml_reshape_3d(ctx, kv_cmpr, hp.kv_lora_rank, 1, nt),
-                           k_pe, 0);                                            // [n_kv_row, 1, nt]
-        }
+        ggml_tensor * Kcur = ggml_concat(ctx, ggml_reshape_3d(ctx, kv_cmpr, hp.kv_lora_rank, 1, nt),
+                                         k_pe, 0);                              // [n_kv_row, 1, nt]
 
         ggml_build_forward_expand(gf,
             ggml_set_rows(ctx, slot.kv_k[rank][il], ggml_reshape_2d(ctx, Kcur, hp.n_kv_row, nt), kv_idxs));
@@ -4344,43 +3075,7 @@ struct graph_builder
         ggml_tensor * V = ggml_view_3d(ctx, kv, hp.kv_lora_rank, n_kv, 1, kv->nb[1], kv->nb[1] * n_kv, 0);
 
         ggml_tensor * cur_attn = nullptr;
-        if (decode_rows())
-        {
-            // Every row sees the same padded key extent as an ordinary decode
-            // at its own position. The extents participate in the graph key.
-            for (int64_t r = 0; r < nt; ++r)
-            {
-                const int64_t nk = std::min<int64_t>(pad_to(p0 + r + 1, 256), m.n_ctx);
-                ggml_tensor * kr = ggml_view_3d(ctx, kv, hp.n_kv_row, nk, 1, kv->nb[1], kv->nb[1] * nk, 0);
-                ggml_tensor * vr = ggml_view_3d(ctx, kv, hp.kv_lora_rank, nk, 1, kv->nb[1], kv->nb[1] * nk, 0);
-                ggml_tensor * qr = ggml_cont(ctx, ggml_view_3d(ctx, Qcur, hp.n_kv_row, n_head, 1,
-                    Qcur->nb[1], Qcur->nb[2], (size_t) r * Qcur->nb[2]));
-                ggml_tensor * mr = ggml_cont(ctx, ggml_view_2d(ctx, mask, nk, 1, mask->nb[1], (size_t) r * mask->nb[1]));
-                ggml_tensor * out;
-                if (m.flash_attn)
-                {
-                    ggml_tensor * qf = ggml_permute(ctx, qr, 0, 2, 1, 3);
-                    out = tsg_flash_attn_ext_guarded(ctx, m.backends[device_of(il, rank)], "GLM decode-row verify",
-                        qf, kr, vr, mr, hp.kq_scale(), 0.0f, 0.0f, nullptr, GGML_PREC_F32);
-                    out = ggml_permute(ctx, out, 0, 2, 1, 3);
-                }
-                else
-                {
-                    ggml_tensor * qp = ggml_permute(ctx, qr, 0, 2, 1, 3);
-                    ggml_tensor * kq = ggml_mul_mat(ctx, kr, qp);
-                    ggml_prec_set_acc(kq, GGML_PREC_F32);
-                    kq = ggml_soft_max_ext(ctx, kq, mr, hp.kq_scale(), 0.0f);
-                    ggml_tensor * vp = ggml_cont(ctx, ggml_transpose(ctx, vr));
-                    out = ggml_mul_mat(ctx, vp, kq);
-                    ggml_prec_set_acc(out, GGML_PREC_F32);
-                }
-                out = ggml_mul_mat(ctx, LW.wv_b, out);
-                out = ggml_cont(ctx, ggml_permute(ctx, out, 0, 2, 1, 3));
-                out = ggml_reshape_2d(ctx, out, (int64_t) hp.n_embd_head_v * n_head, 1);
-                cur_attn = cur_attn ? ggml_concat(ctx, cur_attn, out, 1) : out;
-            }
-        }
-        else if (m.flash_attn)
+        if (m.flash_attn)
         {
             ggml_tensor * qf = ggml_permute(ctx, Qcur, 0, 2, 1, 3);             // [n_kv_row, nt, n_head]
             ggml_tensor * fa = tsg_flash_attn_ext_guarded(ctx, m.backends[device_of(il, rank)], "GLM-DSA forward", qf, K, V, mask, hp.kq_scale(), 0.0f, 0.0f,
@@ -4388,7 +3083,7 @@ struct graph_builder
             // [kv_lora, n_head, nt] -> [kv_lora, nt, n_head] so wv_b's per-head
             // matmul runs as a matrix-matrix product with nt in dimension 1.
             fa = ggml_permute(ctx, fa, 0, 2, 1, 3);
-            fa = decode_mul_mat(ctx, LW.wv_b, fa);                                 // [head_v, nt, n_head]
+            fa = ggml_mul_mat(ctx, LW.wv_b, fa);                                 // [head_v, nt, n_head]
             fa = ggml_cont(ctx, ggml_permute(ctx, fa, 0, 2, 1, 3));             // [head_v, n_head, nt]
             cur_attn = ggml_reshape_2d(ctx, fa, (int64_t) hp.n_embd_head_v * n_head, nt);
         }
@@ -4397,118 +3092,53 @@ struct graph_builder
             // K and V already come out of the cache in the layout mul_mat wants
             // ([n_embd, n_kv, n_head_kv]); only the query needs permuting.
             ggml_tensor * qp = ggml_permute(ctx, Qcur, 0, 2, 1, 3);             // [n_kv_row, nt, n_head]
-            ggml_tensor * kq = decode_mul_mat(ctx, K, qp);                        // [n_kv, nt, n_head]
-            decode_prec_set_acc(kq, GGML_PREC_F32);
+            ggml_tensor * kq = ggml_mul_mat(ctx, K, qp);                        // [n_kv, nt, n_head]
+            ggml_prec_set_acc(kq, GGML_PREC_F32);
             kq = ggml_soft_max_ext(ctx, kq, mask, hp.kq_scale(), 0.0f);
 
             ggml_tensor * vp = ggml_cont(ctx, ggml_transpose(ctx, V));          // [n_kv, kv_lora, 1]
-            ggml_tensor * kqv = decode_mul_mat(ctx, vp, kq);                      // [kv_lora, nt, n_head]
+            ggml_tensor * kqv = ggml_mul_mat(ctx, vp, kq);                      // [kv_lora, nt, n_head]
             // V is F16; without this the F32 softmax weights would be rounded to
             // half before the context product.
-            decode_prec_set_acc(kqv, GGML_PREC_F32);
-            kqv = decode_mul_mat(ctx, LW.wv_b, kqv);                               // [head_v, nt, n_head]
+            ggml_prec_set_acc(kqv, GGML_PREC_F32);
+            kqv = ggml_mul_mat(ctx, LW.wv_b, kqv);                               // [head_v, nt, n_head]
             kqv = ggml_permute(ctx, kqv, 0, 2, 1, 3);                           // [head_v, n_head, nt]
             cur_attn = ggml_cont_2d(ctx, kqv, (int64_t) hp.n_embd_head_v * n_head, nt);
         }
 
-        return decode_mul_mat(ctx, LW.wo, cur_attn);
+        return ggml_mul_mat(ctx, LW.wo, cur_attn);
     }
 
     // ---- FFN --------------------------------------------------------------
 
-    /// silu(gate) * up, with glm5next's clamp: up into [-L, L], gate into
-    /// (-inf, L], BEFORE the activation - the reference routes the dense
-    /// layers, the shared expert and the routed experts all through it.
+    /// silu(gate) * up: the dense layers, the shared expert and the routed
+    /// experts all go through it.
     ggml_tensor * swiglu(ggml_tensor * gate, ggml_tensor * up)
     {
-        if (hp.swiglu_clamp > 0.0f)
-        {
-            up = ggml_clamp(ctx, up, -hp.swiglu_clamp, hp.swiglu_clamp);
-            gate = ggml_clamp(ctx, gate, -INFINITY, hp.swiglu_clamp);
-        }
         return ggml_mul(ctx, ggml_silu(ctx, gate), up);
     }
 
     ggml_tensor * build_dense_ffn(int il, int rank, ggml_tensor * cur)
     {
         const glm_layer_weights & LW = m.layers[il].w[rank];
-        ggml_tensor * gate = decode_mul_mat(ctx, LW.ffn_gate, cur);
-        ggml_tensor * up = decode_mul_mat(ctx, LW.ffn_up, cur);
+        ggml_tensor * gate = ggml_mul_mat(ctx, LW.ffn_gate, cur);
+        ggml_tensor * up = ggml_mul_mat(ctx, LW.ffn_up, cur);
         ggml_tensor * h = swiglu(gate, up);
-        return decode_mul_mat(ctx, LW.ffn_down, h);
+        return ggml_mul_mat(ctx, LW.ffn_down, h);
     }
 
     ggml_tensor * build_shexp(int il, int rank, ggml_tensor * cur)
     {
         const glm_layer_weights & LW = m.layers[il].w[rank];
         if (!LW.ffn_gate_shexp) return nullptr;
-        ggml_tensor * gate = decode_mul_mat(ctx, LW.ffn_gate_shexp, cur);
-        ggml_tensor * up = decode_mul_mat(ctx, LW.ffn_up_shexp, cur);
+        ggml_tensor * gate = ggml_mul_mat(ctx, LW.ffn_gate_shexp, cur);
+        ggml_tensor * up = ggml_mul_mat(ctx, LW.ffn_up_shexp, cur);
         ggml_tensor * h = swiglu(gate, up);
-        return decode_mul_mat(ctx, LW.ffn_down_shexp, h);
+        return ggml_mul_mat(ctx, LW.ffn_down_shexp, h);
     }
 
-    // Preserve the unsharded indexed matmul's output-row grid and stream-K
-    // reduction. Physical rows can overlap at a tile boundary; only the
-    // disjoint logical rows enter a collective. A full-weight fixture fallback
-    // computes the original projection before cropping, never a sliced MMQ.
-    ggml_tensor * exact_expert_projection(int il, int rank, const char * kind,
-            ggml_tensor * weight, ggml_tensor * input, ggml_tensor * ids,
-            int64_t full_rows, int64_t first, int64_t count)
-    {
-        char name[256];
-        snprintf(name, sizeof(name), "blk.%d.ffn_%s_exps.weight", il, kind);
-        const auto & stored = m.exact_expert_rows.at(name).at((size_t) rank);
-        const int64_t crop = first - stored.first;
-        if (count <= 0 || crop < 0 || crop + count > stored.count || weight->ne[1] != stored.count)
-            throw std::runtime_error("Distributed GLM expert row plan does not cover its logical slice");
-        ggml_tensor * result = nullptr;
-        if (stored.first == 0 && stored.count == full_rows)
-            result = decode_mul_mat_id(ctx, weight, input, ids);
-        else if (nt > TSG_PRECISION_DECODE_COLUMNS)
-        {
-#ifdef TSG_GGML_USE_CUDA
-            ggml_backend_t backend = m.backends[m.rank_device(rank)];
-            if (!res.precise_backend || !tsg_matmul_id_quant_strip_supported(backend, weight, nt, full_rows, stored.first))
-                throw std::runtime_error("Distributed GLM expert projection has no exact MMQ output-strip kernel for this token shape");
-            res.tp_matmuls.emplace_back();
-            auto * desc = &res.tp_matmuls.back();
-            desc->kind = TSG_MATMUL_ID_QUANT_STRIP;
-            desc->i0 = full_rows;
-            desc->i1 = stored.first;
-            result = tsg_matmul_id_quant_strip(ctx, weight, input, ids, desc);
-#else
-            throw std::runtime_error("Distributed GLM output-strip projection requires the CUDA backend");
-#endif
-        }
-        else
-        {
-            // Decode/verify retains the established per-token MMVQ dot. The
-            // expert stride still spans its stored, possibly overlapping tile.
-            if (crop || weight->ne[1] != count)
-                weight = ggml_view_3d(ctx, weight, weight->ne[0], count, weight->ne[2],
-                        weight->nb[1], weight->nb[2], (size_t) crop * weight->nb[1]);
-            return decode_mul_mat_id(ctx, weight, input, ids);
-        }
-        if (crop || result->ne[0] != count)
-            result = ggml_cont(ctx, ggml_view_3d(ctx, result, count, result->ne[1], result->ne[2],
-                    result->nb[1], result->nb[2], (size_t) crop * sizeof(float)));
-        return result;
-    }
-
-    ggml_tensor * gather_expert_rows(ggml_tensor * rows, int64_t first, int64_t full_rows)
-    {
-        ggml_tensor * padded = ggml_pad_ext(ctx, rows, (int) first,
-                (int) (full_rows - first - rows->ne[0]), 0, 0, 0, 0, 0, 0);
-        ggml_build_forward_expand(gf, padded);
-        res.tp_plan.ar_tensor.push_back(padded);
-        res.tp_boundary.push_back(padded);
-        return padded;
-    }
-
-    /// Local legacy TP returns a partial sum. Distributed TP gathers complete
-    /// activations, computes full-input down dots and retains the original
-    /// full-shape weighted reduction before gathering disjoint final rows.
+    /// Under tensor parallelism each rank returns a partial sum over its strip
+    /// of every expert's rows.
     ggml_tensor * build_moe(int il, int rank, ggml_tensor * cur)
     {
         const glm_layer & L = m.layers[il];
@@ -4518,8 +3148,8 @@ struct graph_builder
 
         // Routing is replicated: every rank sees the same logits and picks the
         // same global top-k, so no collective is needed to agree on it.
-        ggml_tensor * logits = decode_mul_mat(ctx, LW.ffn_gate_inp, cur);    // [n_expert, nt]
-        decode_prec_set_acc(logits, GGML_PREC_F32);
+        ggml_tensor * logits = ggml_mul_mat(ctx, LW.ffn_gate_inp, cur);    // [n_expert, nt]
+        ggml_prec_set_acc(logits, GGML_PREC_F32);
 
         ggml_tensor * probs = hp.expert_gating_func == 2
             ? ggml_sigmoid(ctx, logits)
@@ -4553,34 +3183,10 @@ struct graph_builder
 
         ggml_tensor * cur3 = ggml_reshape_3d(ctx, cur, hp.n_embd, 1, nt);
 
-        const bool exact = m.replicated_tp_attention();
-        const int64_t ff_first = exact ? L.moe_ff_first[rank] : 0;
-        const int64_t ff_count = exact ? L.moe_ff_first[rank + 1] - ff_first : 0;
-        ggml_tensor * up = exact
-            ? exact_expert_projection(il, rank, "up", LW.ffn_up_exps, cur3, selected, hp.n_ff_exp, ff_first, ff_count)
-            : decode_mul_mat_id(ctx, LW.ffn_up_exps, cur3, selected);
-        ggml_tensor * gate = exact
-            ? exact_expert_projection(il, rank, "gate", LW.ffn_gate_exps, cur3, selected, hp.n_ff_exp, ff_first, ff_count)
-            : decode_mul_mat_id(ctx, LW.ffn_gate_exps, cur3, selected);
+        ggml_tensor * up = ggml_mul_mat_id(ctx, LW.ffn_up_exps, cur3, selected);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, LW.ffn_gate_exps, cur3, selected);
         ggml_tensor * h = swiglu(gate, up);
-        ggml_tensor * experts = nullptr;
-        if (exact)
-        {
-            h = gather_expert_rows(h, ff_first, hp.n_ff_exp);
-            const int global = m.rank_offset + rank;
-            const int64_t first = shard_first(hp.n_embd, m.global_tp, global);
-            const int64_t count = shard_first(hp.n_embd, m.global_tp, global + 1) - first;
-            experts = exact_expert_projection(il, rank, "down", LW.ffn_down_exps, h, selected, hp.n_embd, first, count);
-            // Keep the original full expert-output shape and weighted sum.
-            // Unowned rows remain zero; only the final disjoint hidden rows
-            // need communication after that unchanged per-row reduction.
-            experts = ggml_pad_ext(ctx, experts, (int) first,
-                    (int) (hp.n_embd - first - count), 0, 0, 0, 0, 0, 0);
-        }
-        else
-            experts = decode_mul_mat_id(ctx, LW.ffn_down_exps, h, selected);
-        if (hp.g5n && nt <= TSG_PRECISION_DECODE_COLUMNS)
-            ggml_set_output(experts); // keep the weighted-reduction fusion's input from aliasing its output
+        ggml_tensor * experts = ggml_mul_mat_id(ctx, LW.ffn_down_exps, h, selected);
 
         trace("moe_sel", il, rank, selected);
         trace("moe_probs", il, rank, probs);
@@ -4598,795 +3204,11 @@ struct graph_builder
             moe_out = moe_out ? ggml_add(ctx, moe_out, v) : v;
         }
         if (n_used == 1) moe_out = ggml_cont(ctx, moe_out);
-        if (exact)
-        {
-            ggml_build_forward_expand(gf, moe_out);
-            res.tp_plan.ar_tensor.push_back(moe_out);
-            res.tp_boundary.push_back(moe_out);
-        }
         return moe_out;
-    }
-
-
-    // =====================================================================
-    // glm5next (GLM-5.3-Flash): KDA linear attention, pooled DSA indexing and
-    // Sinkhorn hyper-connections around every residual crossing. The MLA
-    // attention, the MoE and the graph plumbing are shared with glm-dsa above.
-    // =====================================================================
-
-    // ---- hyper-connections ----
-    // The residual stream is [n_embd, hc, nt]. Each crossing computes, from an
-    // RMS-normed flattening of the stream, hc pre-weights (which stream mix the
-    // sublayer consumes), hc post-weights (how the sublayer output is written
-    // back per stream) and an [hc, hc] Sinkhorn-normalized mixing matrix.
-    std::map<ggml_tensor *, ggml_tensor *> hc_t_cache;
-
-    ggml_tensor * hc_affine(ggml_tensor * x, ggml_tensor * scale, ggml_tensor * base)
-    {
-        return ggml_add(ctx, ggml_mul(ctx, x, scale), base);
-    }
-
-    ggml_tensor * view_row_1d(ggml_tensor * t, int64_t ne0, int64_t i0)
-    {
-        return ggml_view_1d(ctx, t, ne0, ggml_row_size(t->type, i0));
-    }
-
-    ggml_tensor * view_row_2d(ggml_tensor * t, int64_t ne0, int64_t ne1, int64_t i0)
-    {
-        return ggml_view_2d(ctx, t, ne0, ne1, t->nb[1], ggml_row_size(t->type, i0));
-    }
-
-    /// The residual stream with the stream axis moved into dim 0, for the
-    /// decomposed mul_mat forms. Memoized: hc_post takes the same `residual`
-    /// its hc_pre took as `x`, so a layer pays for the transpose once.
-    ggml_tensor * hc_streams_first(ggml_tensor * x)
-    {
-        auto it = hc_t_cache.find(x);
-        if (it != hc_t_cache.end()) return it->second;
-        ggml_tensor * t = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));   // [hc, n_embd, nt]
-        hc_t_cache[x] = t;
-        return t;
-    }
-
-    ggml_tensor * build_hc_pre_op(ggml_tensor * x, ggml_tensor * w)
-    {
-        if (m.hc_native)
-            return ggml_dsv4_hc_pre(ctx, x, w);
-        const int64_t hcm = x->ne[1];
-        const int64_t n = x->ne[2];
-        ggml_tensor * xt = hc_streams_first(x);                       // [hc, n_embd, n]
-        ggml_tensor * w3 = ggml_reshape_3d(ctx, w, hcm, 1, n);        // [hc, 1, n]
-        ggml_tensor * out = decode_mul_mat(ctx, xt, w3);                // [n_embd, 1, n]
-        return ggml_reshape_2d(ctx, out, x->ne[0], n);
-    }
-
-    ggml_tensor * build_hc_pre(ggml_tensor * x, ggml_tensor * fn, ggml_tensor * hc_scale, ggml_tensor * hc_base,
-                               ggml_tensor ** post, ggml_tensor ** comb)
-    {
-        const int64_t hcm = hp.hc_mult;
-        const int64_t hc_dim = hcm * hp.n_embd;
-        const int64_t n = x->ne[2];
-
-        ggml_tensor * flat = ggml_reshape_2d(ctx, x, hc_dim, n);
-        ggml_tensor * flat_norm = ggml_rms_norm(ctx, flat, hp.rms_eps);
-        ggml_tensor * mixes = decode_mul_mat(ctx, fn, flat_norm);       // [(2+hc)*hc, n]
-
-        ggml_tensor * scale_pre = view_row_1d(hc_scale, 1, 0);
-        ggml_tensor * scale_post = view_row_1d(hc_scale, 1, 1);
-        ggml_tensor * base_pre = view_row_1d(hc_base, hcm, 0);
-        ggml_tensor * base_post = view_row_1d(hc_base, hcm, hcm);
-
-        ggml_tensor * pre = view_row_2d(mixes, hcm, n, 0);
-        pre = hc_affine(pre, scale_pre, base_pre);
-        pre = ggml_sigmoid(ctx, pre);
-        pre = ggml_scale_bias(ctx, pre, 1.0f, hp.hc_eps);
-
-        *post = view_row_2d(mixes, hcm, n, hcm);
-        *post = hc_affine(*post, scale_post, base_post);
-        *post = ggml_sigmoid(ctx, *post);
-        *post = ggml_scale(ctx, *post, 2.0f);
-
-        *comb = ggml_dsv4_hc_comb(ctx, mixes, hc_scale, hc_base, hp.hc_eps, hp.hc_sinkhorn);
-
-        return build_hc_pre_op(x, pre);
-    }
-
-    ggml_tensor * build_hc_post(ggml_tensor * x, ggml_tensor * residual, ggml_tensor * post, ggml_tensor * comb)
-    {
-        if (m.hc_native)
-            return ggml_dsv4_hc_post(ctx, x, residual, post, comb);
-
-        const int64_t n_embd = x->ne[0];
-        const int64_t n = x->ne[1];
-        const int64_t hcm = residual->ne[1];
-
-        // rank-1 term: an outer product per token, expressed as a mul_mat whose
-        // contracted dimension is 1.
-        ggml_tensor * x1 = ggml_reshape_3d(ctx, x, 1, n_embd, n);
-        ggml_tensor * p1 = ggml_reshape_3d(ctx, post, 1, hcm, n);
-        ggml_tensor * outer = decode_mul_mat(ctx, x1, p1);              // [n_embd, hc, n]
-
-        ggml_tensor * rt = hc_streams_first(residual);                // [hc(src), n_embd, n]
-        ggml_tensor * ct = ggml_cont(ctx, ggml_permute(ctx, comb, 1, 0, 2, 3));   // [hc(src), hc(dst), n]
-        ggml_tensor * mixed = decode_mul_mat(ctx, rt, ct);              // [n_embd, hc(dst), n]
-
-        return ggml_add(ctx, outer, mixed);
-    }
-
-    /// Mean over the hyper-connection streams: [n_embd, hc, n] -> [n_embd, n].
-    /// glm5next's head is this unweighted mean, not DSV4's learned gated one.
-    ggml_tensor * hc_mean(ggml_tensor * x)
-    {
-        const int64_t hcm = x->ne[1];
-        const int64_t n = x->ne[2];
-        ggml_tensor * acc = nullptr;
-        for (int64_t c = 0; c < hcm; c++)
-        {
-            ggml_tensor * v = ggml_cont(ctx, ggml_view_2d(ctx, x, hp.n_embd, n, x->nb[2], (size_t) c * x->nb[1]));
-            acc = acc ? ggml_add(ctx, acc, v) : v;
-        }
-        return ggml_scale(ctx, acc, 1.0f / (float) hcm);
-    }
-
-    // ---- KDA linear attention ----
-    // Short conv over concatenated q/k/v with a persistent (d_conv-1)-column
-    // tail, l2-normed q/k, a per-CHANNEL decay gate bounded below
-    // multiplicatively, and the fused gated-delta-net recurrence whose state
-    // lives in the slot and is committed in-graph. f, g and beta read the layer
-    // input, not the convolved q/k/v.
-    ggml_tensor * build_kda(int il, int rank, ggml_tensor * cur)
-    {
-        const glm_layer & L = m.layers[il];
-        const glm_layer_weights & LW = L.w[rank];
-        const int64_t hd = hp.kda_head_dim;
-        const int64_t H = m.parallel() && m.tp_heads()
-            ? L.head_first[rank + 1] - L.head_first[rank]
-            : hp.kda_n_head;
-        const int64_t d_inner = hd * H;
-        const int64_t dc = hp.d_conv;
-
-        ggml_tensor * qp = decode_mul_mat(ctx, LW.kda_wq, cur);
-        ggml_tensor * kp = decode_mul_mat(ctx, LW.kda_wk, cur);
-        ggml_tensor * vp = decode_mul_mat(ctx, LW.kda_wv, cur);
-        ggml_tensor * qkv = ggml_concat(ctx, ggml_concat(ctx, qp, kp, 0), vp, 0);   // [3*d_inner, nt]
-        trace("kda_qkv", il, rank, qkv);
-
-        // stored separately in the file, stacked back into one kernel
-        ggml_tensor * conv_w = ggml_concat(ctx,
-                ggml_concat(ctx,
-                    ggml_reshape_2d(ctx, LW.kda_conv_q, dc, d_inner),
-                    ggml_reshape_2d(ctx, LW.kda_conv_k, dc, d_inner), 1),
-                ggml_reshape_2d(ctx, LW.kda_conv_v, dc, d_inner), 1);               // [dc, 3*d_inner]
-
-        ggml_tensor * conv_state = slot.kda_conv[rank][(size_t) il];                 // [dc-1, 3*d_inner]
-        ggml_tensor * qkv_t = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, qkv)), nt, 3 * d_inner, 1);
-        ggml_tensor * conv_in = ggml_concat(ctx, ggml_reshape_3d(ctx, conv_state, dc - 1, 3 * d_inner, 1),
-                                            qkv_t, 0);                               // [dc-1+nt, 3*d_inner, 1]
-        // SiLU on the conv output, not on the projections
-        ggml_tensor * conv_out = ggml_silu(ctx, tsg::ssm_conv_any(ctx, conv_in, conv_w));   // [3*d_inner, nt]
-        trace("kda_conv", il, rank, conv_out);
-
-        // keep the last dc-1 columns for the next ubatch. The concat above has
-        // materialized conv_in, so overwriting the state here cannot disturb it.
-        ggml_tensor * tail = ggml_view_3d(ctx, conv_in, dc - 1, 3 * d_inner, 1,
-                conv_in->nb[1], conv_in->nb[2], (size_t) nt * conv_in->nb[0]);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx, tail, conv_state));
-
-        const size_t rs_hd = ggml_row_size(conv_out->type, hd);
-        ggml_tensor * qc = ggml_view_3d(ctx, conv_out, hd, H, nt, rs_hd, conv_out->nb[1], 0);
-        ggml_tensor * kc = ggml_view_3d(ctx, conv_out, hd, H, nt, rs_hd, conv_out->nb[1],
-                ggml_row_size(conv_out->type, d_inner));
-        ggml_tensor * vc = ggml_view_3d(ctx, conv_out, hd, H, nt, rs_hd, conv_out->nb[1],
-                ggml_row_size(conv_out->type, 2 * d_inner));
-
-        // 1e-6 is the reference's own constant, not the model's norm eps. The
-        // 1/sqrt(hd) query scale is applied inside the fused op.
-        qc = ggml_l2_norm(ctx, ggml_cont(ctx, qc), 1e-6f);
-        kc = ggml_l2_norm(ctx, ggml_cont(ctx, kc), 1e-6f);
-        qc = ggml_reshape_4d(ctx, qc, hd, H, nt, 1);
-        kc = ggml_reshape_4d(ctx, kc, hd, H, nt, 1);
-        vc = ggml_reshape_4d(ctx, ggml_cont(ctx, vc), hd, H, nt, 1);
-
-        // forget gate: g = lower_bound * sigmoid(exp(A_log) * (f_b(f_a(x)) + dt_bias)),
-        // per channel; ssm_a holds -exp(A_log), so exp(A_log)*y == -(y * ssm_a).
-        ggml_tensor * g = decode_mul_mat(ctx, LW.kda_f_b, decode_mul_mat(ctx, LW.kda_f_a, cur));
-        g = ggml_add(ctx, g, LW.kda_dt_b);
-        g = ggml_reshape_3d(ctx, g, hd, H, nt);
-        g = ggml_mul(ctx, g, ggml_reshape_3d(ctx, LW.kda_a, 1, H, 1));
-        g = ggml_sigmoid(ctx, ggml_scale(ctx, g, -1.0f));
-        g = ggml_scale(ctx, g, hp.kda_gate_lb);
-        ggml_tensor * g4 = ggml_reshape_4d(ctx, g, hd, H, nt, 1);
-        trace("kda_gate", il, rank, g4);
-
-        ggml_tensor * beta = ggml_sigmoid(ctx, decode_mul_mat(ctx, LW.kda_beta, cur));
-        ggml_tensor * b4 = ggml_reshape_4d(ctx, beta, 1, H, nt, 1);
-
-        ggml_tensor * state = slot.kda_ssm[rank][(size_t) il];                       // [hd, hd, H]
-        ggml_tensor * s4 = ggml_reshape_4d(ctx, state, hd, hd, H, 1);
-
-        ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, qc, kc, vc, g4, b4, s4, nullptr, nullptr, nullptr, nullptr, false);
-
-        const int64_t attn_elems = hd * H * nt;
-        ggml_tensor * core = ggml_view_3d(ctx, gdn, hd, H, nt,
-                ggml_row_size(gdn->type, hd), ggml_row_size(gdn->type, hd * H), 0);
-        ggml_tensor * new_state = ggml_view_3d(ctx, gdn, hd, hd, H,
-                ggml_row_size(gdn->type, hd), ggml_row_size(gdn->type, hd * hd),
-                ggml_row_size(gdn->type, attn_elems));
-        ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, state));
-        trace("kda_scan_out", il, rank, core);
-
-        // low-rank output gate; RMS over hd with one weight shared by every
-        // head, then a plain sigmoid gate (not FusedRMSNormGated's SiLU).
-        ggml_tensor * gate = decode_mul_mat(ctx, LW.kda_g_b, decode_mul_mat(ctx, LW.kda_g_a, cur));
-        gate = ggml_reshape_3d(ctx, gate, hd, H, nt);
-        ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_cont(ctx, core), hp.rms_eps), LW.kda_o_norm);
-        ggml_tensor * gated = ggml_mul(ctx, normed, ggml_sigmoid(ctx, gate));
-        trace("kda_normed", il, rank, gated);
-
-        ggml_tensor * out2 = ggml_reshape_2d(ctx, ggml_cont(ctx, gated), d_inner, nt);
-        ggml_tensor * proj = decode_mul_mat(ctx, LW.kda_wo, out2);
-        trace("kda_out", il, rank, proj);
-        return proj;
-    }
-
-    // ---- pooled lightning indexer ----
-    // Caches this layer's indexer key AND compressor gate ([key | gate] in one
-    // cell row - stored unconditionally, exactly like glm-dsa's keys), then,
-    // when scoring, compresses each kpool-cell pool with a softmax over the
-    // cached gates (plus a per-slot additive position embedding), scores the
-    // POOLS, takes the top-k over pools and expands the winners back to their
-    // member cells. Cell-level top-k is NOT equivalent: ReLU drives most pool
-    // scores to exactly 0, tie groups span pools, and an unordered top-k then
-    // truncates a pool mid-way.
-    //
-    // No rope (the tower is nope-only) and no Hadamard: the rotation exists to
-    // help fp8 kernels, scoring in F32 here it would only cost accuracy.
-    ggml_tensor * build_indexer_g5n(int il, int rank, ggml_tensor * cur, ggml_tensor * qr, bool score_now)
-    {
-        const glm_layer & L = m.layers[il];
-        const glm_layer_weights & LW = L.w[rank];
-        const int dev = device_of(il, rank);
-        const int64_t D = hp.indexer_head_size;
-        const int64_t H = hp.indexer_n_head;
-        const int64_t r = hp.indexer_kpool;
-
-        // a genuine LayerNorm: weight AND bias, at eps 1e-6 (from the GGUF).
-        ggml_tensor * ik = decode_mul_mat(ctx, LW.idx_attn_k, cur);          // [D, nt]
-        ik = ggml_norm(ctx, ik, hp.norm_eps);
-        ik = ggml_mul(ctx, ik, LW.idx_k_norm_w);
-        ik = ggml_add(ctx, ik, LW.idx_k_norm_b);
-        trace("indexer_k", il, rank, ik);
-
-        // the pooling gate is a SECOND, INDEPENDENT projection of the hidden
-        // state; it must be cached beside the key because a pool is only built
-        // once its members have left the batch.
-        ggml_tensor * gate = decode_mul_mat(ctx, LW.idx_comp_gate, cur);     // [D, nt]
-
-        ggml_tensor * packed = ggml_concat(ctx,
-                ggml_reshape_3d(ctx, ik, D, 1, nt),
-                ggml_reshape_3d(ctx, gate, D, 1, nt), 1);                  // [D, 2, nt]
-        ggml_build_forward_expand(gf,
-            ggml_set_rows(ctx, slot.idx_k[rank][il], ggml_reshape_2d(ctx, packed, 2 * D, nt),
-                          res.inp.kv_idxs[dev]));
-
-        if (!score_now)
-            return nullptr;
-
-        ggml_tensor * kbuf = slot.idx_k[rank][il];                          // [2D, n_ctx] F16
-        const int64_t n_pools = n_kv / r;
-
-        // gather each pool's members: one row per cell, key and gate adjacent,
-        // so the members are fetched once. ggml_get_rows yields F32, so the
-        // compression runs in F32 even though the cache is F16.
-        ggml_tensor * kg = ggml_view_2d(ctx, kbuf, 2 * D, n_kv, kbuf->nb[1], 0);
-        ggml_tensor * members = ggml_get_rows(ctx, kg, res.inp.pool_cells[dev]);   // [2D, r*n_pools]
-
-        const size_t nb_mem = members->nb[1];
-        ggml_tensor * mem_k = ggml_view_3d(ctx, members, D, r, n_pools, nb_mem, nb_mem * r, 0);
-        ggml_tensor * mem_g = ggml_view_3d(ctx, members, D, r, n_pools, nb_mem, nb_mem * r,
-                                           (size_t) D * members->nb[0]);
-
-        // D independent r-way softmaxes over the SLOT axis; ape is added
-        // pre-softmax and is indexed by logical slot (position % kpool), which
-        // pool_cells' position order matches by construction.
-        ggml_tensor * keys_t = ggml_cont(ctx, ggml_permute(ctx, mem_k, 1, 0, 2, 3));   // [r, D, n_pools]
-        ggml_tensor * gate_t = ggml_cont(ctx, ggml_permute(ctx, mem_g, 1, 0, 2, 3));
-        ggml_tensor * ape = ggml_cont(ctx, ggml_transpose(ctx, LW.idx_comp_ape));      // [r, D]
-        gate_t = ggml_add(ctx, gate_t, ggml_reshape_3d(ctx, ape, r, D, 1));
-        ggml_tensor * probs = ggml_soft_max(ctx, gate_t);
-
-        // per-channel weighted average over the pool members -> [D, n_pools]
-        ggml_tensor * pool_k = ggml_sum_rows(ctx, ggml_mul(ctx, keys_t, probs));       // [1, D, n_pools]
-        pool_k = ggml_reshape_2d(ctx, ggml_cont(ctx, pool_k), D, n_pools);
-        trace("indexer_pool_k", il, rank, pool_k);
-
-        ggml_tensor * q = decode_mul_mat(ctx, LW.idx_attn_q_b, qr);           // [D*H, nt]
-        q = ggml_reshape_3d(ctx, q, D, H, nt);
-
-        // sign-unconstrained head weights, both scale constants folded in on
-        // the small tensor. F32 is not cosmetic: a bf16 head gate moves logits
-        // by ~1e-2, enough to swap near-tied pools under a hard top-k cut.
-        ggml_tensor * w = decode_mul_mat(ctx, LW.idx_proj, cur);              // [H, nt]
-        decode_prec_set_acc(w, GGML_PREC_F32);
-        w = ggml_scale(ctx, w, 1.0f / sqrtf((float) (D * H)));
-
-        ggml_tensor * score = nullptr;
-        if (m.fused_lid)
-        {
-            // pool_k stays F32 so the kernel takes its F32 vector path; the
-            // pool-visibility bias rides in as the mask.
-            ggml_tensor * pool_kf = ggml_reshape_3d(ctx, pool_k, D, 1, n_pools);
-            score = ggml_lightning_indexer(ctx, q, pool_kf, w, res.inp.pool_bias[dev]);   // [n_pools, nt]
-        }
-        else
-        {
-            ggml_tensor * qp2 = ggml_permute(ctx, q, 0, 2, 1, 3);           // [D, nt, H]
-            ggml_tensor * kq = decode_mul_mat(ctx, pool_k, qp2);              // [n_pools, nt, H]
-            // the ReLU sits BETWEEN the per-head dot product and the head
-            // weighting; the weights are sign-free, so moving it is a
-            // different function.
-            kq = ggml_cont(ctx, ggml_permute(ctx, kq, 2, 1, 0, 3));         // [H, nt, n_pools]
-            ggml_tensor * sc = ggml_relu(ctx, kq);
-            sc = ggml_mul(ctx, sc, w);
-            sc = ggml_sum_rows(ctx, sc);                                    // [1, nt, n_pools]
-            sc = ggml_cont(ctx, ggml_permute(ctx, sc, 2, 1, 0, 3));         // [n_pools, nt, 1]
-            score = ggml_add(ctx, sc, res.inp.pool_bias[dev]);
-        }
-        trace("indexer_pool_score", il, rank, score);
-
-        // top-k over POOLS, then expand each winner to its member cells.
-        const int64_t select_k = std::min<int64_t>(n_pools, hp.indexer_top_k / r);
-        ggml_tensor * sel = ggml_cont(ctx, ggml_top_k(ctx, score, (int) select_k));    // I32 [select_k, nt]
-        ggml_tensor * pc2 = ggml_reshape_2d(ctx, res.inp.pool_cells[dev], r, n_pools);
-        ggml_tensor * sel_flat = ggml_reshape_1d(ctx, sel, select_k * nt);
-        ggml_tensor * cells = ggml_get_rows(ctx, pc2, sel_flat);            // I32 [r, select_k*nt]
-        ggml_tensor * out = ggml_reshape_2d(ctx, cells, r * select_k, nt);
-        trace("indexer_top_k", il, rank, out);
-        return out;
-    }
-
-    /// build_topk_mask plus the always-attended trailing cells of each query's
-    /// own incomplete pool: -inf canvas, write the trail lane values (0 for a
-    /// real tail cell, -inf for an unused lane - a no-op on the canvas), then
-    /// unmask the selected pools' cells, then add the causal mask back so a
-    /// selected-but-future cell stays masked. The trail write runs FIRST so a
-    /// pool scatter landing on the same cell wins.
-    ggml_tensor * build_topk_mask_g5n(int dev, ggml_tensor * kq_mask, ggml_tensor * top_k,
-                                      ggml_tensor * trail_cells, ggml_tensor * trail_vals)
-    {
-        const int64_t n_top_k = top_k->ne[0];
-        const int64_t r = trail_cells->ne[0];
-        trace("topk", trace_il, trace_rank, top_k);
-
-        ggml_tensor * base = ggml_fill(ctx, kq_mask, -INFINITY);               // [n_kv, nt]
-        ggml_set_output(base);
-        ggml_tensor * all = ggml_view_3d(ctx, base, 1, n_kv, nt, base->nb[0], base->nb[1], 0);
-
-        ggml_tensor * t_idx = ggml_view_3d(ctx, trail_cells, r, nt, 1,
-                                           trail_cells->nb[1], trail_cells->nb[2], 0);
-        ggml_tensor * with_tail = ggml_set_rows(ctx, all, trail_vals, t_idx);   // [1, n_kv, nt]
-
-        ggml_tensor * idx = ggml_view_3d(ctx, top_k, n_top_k, nt, 1,
-                                         top_k->nb[1], top_k->nb[2], 0);
-        ggml_tensor * zeros = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_top_k, nt), 0.0f);
-        ggml_tensor * unmasked = ggml_set_rows(ctx, with_tail, zeros, idx);
-
-        ggml_tensor * masked = ggml_view_2d(ctx, unmasked, n_kv, nt, unmasked->nb[2], 0);
-        ggml_tensor * out = ggml_add(ctx, masked, kq_mask);
-
-        pin(base, dev);
-        pin(zeros, dev);
-        pin(with_tail, dev);
-        pin(unmasked, dev);
-        pin(out, dev);
-        return out;
-    }
-
-    // ---- the glm5next trunk ----
-
-    /// One wholly rank-local copy of the glm5next trunk. Every nonlinear and
-    /// hyper-connection operation is replicated. Local head-sharded TP stops
-    /// at attention projections; distributed TP replicates attention and only
-    /// the routed-expert down projection stops the graph.
-    /// The segmented driver AllReduces those F32 partials in place before it
-    /// resumes the following hyper-connection segment on every rank.
-    void build_g5n_rank(int rank)
-    {
-        graph_inputs & inp = res.inp;
-        const int dev = m.rank_device(rank);
-        const int64_t hcm = hp.hc_mult;
-        const int64_t pool = hp.indexer_kpool;
-        const int64_t n_pools = n_kv / pool;
-
-        bool has_mla = false;
-        for (int il = 0; il < hp.n_layer; il++) has_mla = has_mla || !m.layers[il].recurrent;
-        if (has_mla)
-        {
-            const ggml_type mask_type = m.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
-            char nb[64];
-            snprintf(nb, sizeof(nb), "kq_mask.%d", dev);
-            inp.kq_mask[dev] = new_input(mask_type, n_kv, nt, nb, dev);
-            snprintf(nb, sizeof(nb), "kv_idxs.%d", dev);
-            inp.kv_idxs[dev] = new_input(GGML_TYPE_I64, nt, 0, nb, dev);
-            if (sparse)
-            {
-                snprintf(nb, sizeof(nb), "pool_cells.%d", dev);
-                inp.pool_cells[dev] = new_input(GGML_TYPE_I32, pool * n_pools, 0, nb, dev);
-                snprintf(nb, sizeof(nb), "pool_bias.%d", dev);
-                inp.pool_bias[dev] = new_input(m.fused_lid ? GGML_TYPE_F16 : GGML_TYPE_F32,
-                                               n_pools, nt, nb, dev);
-                snprintf(nb, sizeof(nb), "trail_cells.%d", dev);
-                inp.trail_cells[dev] = new_input(GGML_TYPE_I32, pool, nt, nb, dev);
-                snprintf(nb, sizeof(nb), "trail_vals.%d", dev);
-                inp.trail_vals[dev] = new_input_3d(GGML_TYPE_F32, 1, pool, nt, nb, dev);
-            }
-        }
-
-        {
-            char nb[64];
-            snprintf(nb, sizeof(nb), "inp_tokens.%d", dev);
-            inp.tokens[dev] = new_input(GGML_TYPE_I32, nt, 0, nb, dev);
-            snprintf(nb, sizeof(nb), "inp_pos.%d", dev);
-            inp.pos[dev] = new_input(GGML_TYPE_I32, nt, 0, nb, dev);
-        }
-        if (rank == 0 && res.want_logits)
-            inp.out_ids = new_input(GGML_TYPE_I32, res.n_out, 0, "inp_out_ids", dev);
-
-        ggml_tensor * emb = ggml_get_rows(ctx, m.tok_embd_rank[rank], inp.tokens[dev]);
-        if (res.n_ovr > 0)
-        {
-            inp.embd_rows = new_input(GGML_TYPE_F32, hp.n_embd, res.n_ovr, "embd_rows", dev);
-            inp.embd_idx = new_input(GGML_TYPE_I64, res.n_ovr, 0, "embd_idx", dev);
-            emb = ggml_set_rows(ctx, emb, inp.embd_rows, inp.embd_idx);
-        }
-        ggml_tensor * inpL = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, emb, hp.n_embd, 1, nt),
-                                            hp.n_embd, hcm, nt, 1);
-
-        for (int il = 0; il < hp.n_layer; il++)
-        {
-            const glm_layer & L = m.layers[il];
-            const glm_layer_weights & W = L.w[rank];
-
-            // ---- attention crossing -------------------------------------
-            ggml_tensor * residual = inpL;
-            ggml_tensor * post = nullptr;
-            ggml_tensor * comb = nullptr;
-            ggml_tensor * hc_cur = build_hc_pre(inpL, W.hc_attn_fn, W.hc_attn_scale, W.hc_attn_base,
-                                                &post, &comb);
-            ggml_build_forward_expand(gf, residual);
-            ggml_build_forward_expand(gf, post);
-            ggml_build_forward_expand(gf, comb);
-
-            ggml_tensor * cur = rms(hc_cur, W.attn_norm);
-            ggml_tensor * partial = nullptr;
-            if (L.recurrent)
-            {
-                partial = build_kda(il, rank, cur);
-            }
-            else
-            {
-                ggml_tensor * qr = rms(decode_mul_mat(ctx, W.wq_a, cur), W.q_a_norm);
-                ggml_tensor * mask = inp.kq_mask[dev];
-                if (L.indexer_full)
-                {
-                    ggml_tensor * tk = build_indexer_g5n(il, rank, cur, qr, sparse);
-                    if (sparse && tk)
-                        mask = build_topk_mask_g5n(dev, inp.kq_mask[dev], tk,
-                                                   inp.trail_cells[dev], inp.trail_vals[dev]);
-                }
-                partial = build_attention(il, rank, cur, qr, inp.pos[dev], mask, inp.kv_idxs[dev]);
-            }
-            if (m.tp_heads())
-            {
-                res.tp_plan.ar_tensor.push_back(partial);
-                res.tp_boundary.push_back(partial);
-            }
-            inpL = build_hc_post(partial, residual, post, comb);
-
-            // ---- FFN crossing -------------------------------------------
-            residual = inpL;
-            hc_cur = build_hc_pre(inpL, W.hc_ffn_fn, W.hc_ffn_scale, W.hc_ffn_base, &post, &comb);
-            ggml_build_forward_expand(gf, residual);
-            ggml_build_forward_expand(gf, post);
-            ggml_build_forward_expand(gf, comb);
-
-            ggml_tensor * ffn = nullptr;
-            cur = rms(hc_cur, W.ffn_norm);
-            if (!L.is_moe)
-            {
-                // Dense layers are deliberately replicated. They see the same
-                // residual on every rank after the preceding collective.
-                ffn = build_dense_ffn(il, rank, cur);
-            }
-            else
-            {
-                ffn = build_moe(il, rank, cur);
-                // Legacy local TP reduces its routed partial here. Distributed
-                // TP already gathered final rows inside build_moe after the
-                // original full-shape weighted sum, before adding shared.
-                if (!m.replicated_tp_attention())
-                {
-                    ggml_build_forward_expand(gf, ffn);
-                    res.tp_plan.ar_tensor.push_back(ffn);
-                    res.tp_boundary.push_back(ffn);
-                }
-                ggml_tensor * shared = build_shexp(il, rank, cur);
-                if (shared) ffn = ggml_add(ctx, ffn, shared);
-            }
-            inpL = build_hc_post(ffn, residual, post, comb);
-        }
-
-        if (rank != 0 || !res.want_logits)
-        {
-            // Non-root ranks still need their final HC post to finish so their
-            // replicated residual is ready for a cached graph's next replay.
-            ggml_build_forward_expand(gf, inpL);
-            return;
-        }
-
-        ggml_tensor * flat = ggml_reshape_2d(ctx, inpL, hcm * hp.n_embd, nt);
-        ggml_tensor * selr = ggml_get_rows(ctx, flat, inp.out_ids);
-        ggml_tensor * x3 = ggml_reshape_3d(ctx, selr, hp.n_embd, hcm, res.n_out);
-        ggml_tensor * out = hc_mean(x3);
-        out = rms(out, m.output_norm);
-        out = decode_mul_mat(ctx, m.output, out);
-        ggml_set_output(out);
-        ggml_set_name(out, "logits");
-        res.logits = out;
-        ggml_build_forward_expand(gf, out);
-    }
-
-    void build_g5n()
-    {
-        if (res.tp_fused)
-        {
-            build_g5n_rank(res.tp_rank);
-            return;
-        }
-        graph_inputs & inp = res.inp;
-        const int64_t hcm = hp.hc_mult;
-        const int64_t r = hp.indexer_kpool;
-        const int64_t n_pools = n_kv / r;
-
-        std::vector<uint8_t> used_dev((size_t) m.n_gpu + 1, 0);
-        if (m.parallel())
-            for (int rank = 0; rank < m.tp; rank++) used_dev[(size_t) m.rank_device(rank)] = 1;
-        else
-            for (int il = m.layer_begin; il < m.layer_end; il++) used_dev[(size_t) m.layers[il].device] = 1;
-
-        // Only MLA layers read the mask, the cache indices and the pool inputs;
-        // a KDA-only device gets none (an input no node reads is never
-        // allocated, and writing to it would fault).
-        const ggml_type mask_type = m.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        std::vector<uint8_t> dev_mla((size_t) m.n_gpu + 1, 0);
-        for (int il = m.layer_begin; il < m.layer_end; il++)
-        {
-            if (m.layers[il].recurrent) continue;
-            if (m.parallel() && m.tp_heads())
-                for (int rank = 0; rank < m.tp; rank++) dev_mla[(size_t) m.rank_device(rank)] = 1;
-            else
-                dev_mla[(size_t) (m.parallel() ? m.rank_device(0) : m.layers[il].device)] = 1;
-        }
-
-        for (int d = 0; d <= m.n_gpu; d++)
-        {
-            if (!used_dev[(size_t) d] || !dev_mla[(size_t) d]) continue;
-            char nb[64];
-            snprintf(nb, sizeof(nb), "kq_mask.%d", d);
-            inp.kq_mask[d] = new_input(mask_type, n_kv, nt, nb, d);
-            snprintf(nb, sizeof(nb), "kv_idxs.%d", d);
-            inp.kv_idxs[d] = new_input(GGML_TYPE_I64, nt, 0, nb, d);
-            if (sparse)
-            {
-                snprintf(nb, sizeof(nb), "pool_cells.%d", d);
-                inp.pool_cells[d] = new_input(GGML_TYPE_I32, r * n_pools, 0, nb, d);
-                snprintf(nb, sizeof(nb), "pool_bias.%d", d);
-                inp.pool_bias[d] = new_input(m.fused_lid ? GGML_TYPE_F16 : GGML_TYPE_F32, n_pools, nt, nb, d);
-                snprintf(nb, sizeof(nb), "trail_cells.%d", d);
-                inp.trail_cells[d] = new_input(GGML_TYPE_I32, r, nt, nb, d);
-                snprintf(nb, sizeof(nb), "trail_vals.%d", d);
-                inp.trail_vals[d] = new_input_3d(GGML_TYPE_F32, 1, r, nt, nb, d);
-            }
-        }
-
-        const int dev_embd = m.parallel() ? m.rank_device(0) : m.layers[m.layer_begin].device;
-        {
-            char nb[64];
-            snprintf(nb, sizeof(nb), "inp_tokens.%d", dev_embd);
-            inp.tokens[dev_embd] = new_input(GGML_TYPE_I32, nt, 0, nb, dev_embd);
-        }
-        const int dev_last = m.parallel() ? m.rank_device(0) : m.layers[(size_t) m.layer_end - 1].device;
-        if (res.want_logits && (!m.pipeline.active() || m.pipeline.node + 1 == m.pipeline.nodes))
-            inp.out_ids = new_input(GGML_TYPE_I32, res.n_out, 0, "inp_out_ids", dev_last);
-
-        ggml_tensor * inpL = nullptr;
-        if (m.pipeline.active() && m.pipeline.node != 0)
-        {
-            res.pipeline_input = new_input_3d(GGML_TYPE_F32, hp.n_embd, hcm, nt,
-                                              "pipeline_hidden", dev_embd);
-            inpL = res.pipeline_input;
-        }
-        else
-        {
-        // hc_mult exact copies of the embedding: no scaling, no one-hot.
-        ggml_tensor * emb = ggml_get_rows(ctx, m.tok_embd, inp.tokens[dev_embd]);
-        if (res.n_ovr > 0)
-        {
-            // Vision rows: the projected image embeddings replace the token
-            // embeddings of the placeholder positions before the stream fans
-            // out. get_rows leaves `emb` contiguous, so set_rows may write
-            // straight through it.
-            inp.embd_rows = new_input(GGML_TYPE_F32, hp.n_embd, res.n_ovr, "embd_rows", dev_embd);
-            inp.embd_idx = new_input(GGML_TYPE_I64, res.n_ovr, 0, "embd_idx", dev_embd);
-            emb = ggml_set_rows(ctx, emb, inp.embd_rows, inp.embd_idx);
-        }
-        inpL = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, emb, hp.n_embd, 1, nt),
-                                            hp.n_embd, hcm, nt, 1);
-
-        }
-
-        ggml_tensor * part[MAX_GPUS] = {};
-        ggml_tensor * shexp[MAX_GPUS] = {};
-        const int n_attn = m.parallel() && m.tp_heads() ? m.tp : 1;
-        const int n_moe = m.parallel() && m.tp_experts() ? m.tp : 1;
-
-        for (int il = m.layer_begin; il < m.layer_end; il++)
-        {
-            const glm_layer & L = m.layers[il];
-            const glm_layer_weights & LW = L.w[0];
-            const int dev = device_of(il, 0);
-
-            if (!m.parallel() && il > m.layer_begin && dev != m.layers[il - 1].device)
-                pin(inpL, dev);
-
-            // ---- attention crossing ----
-            ggml_tensor * residual = inpL;
-            ggml_tensor * post = nullptr;
-            ggml_tensor * comb = nullptr;
-            ggml_tensor * hc_cur = build_hc_pre(inpL, LW.hc_attn_fn, LW.hc_attn_scale, LW.hc_attn_base,
-                                                &post, &comb);
-            ggml_build_forward_expand(gf, residual);
-            ggml_build_forward_expand(gf, post);
-            ggml_build_forward_expand(gf, comb);
-            trace("hc_attn_pre", il, 0, hc_cur);
-
-            for (int rank = 0; rank < n_attn; rank++)
-            {
-                const glm_layer_weights & RW = L.w[rank];
-                const int rank_dev = device_of(il, rank);
-                ggml_tensor * cur = rms(hc_cur, RW.attn_norm);
-                trace("attn_norm", il, rank, cur);
-
-                if (L.recurrent)
-                {
-                    part[rank] = build_kda(il, rank, cur);
-                }
-                else
-                {
-                    ggml_tensor * qr = rms(decode_mul_mat(ctx, RW.wq_a, cur), RW.q_a_norm);
-                    trace("qr", il, rank, qr);
-                    ggml_tensor * mask = inp.kq_mask[rank_dev];
-                    if (L.indexer_full)
-                    {
-                        ggml_tensor * tk = build_indexer_g5n(il, rank, cur, qr, sparse);
-                        trace_il = il; trace_rank = rank;
-                        if (sparse && tk)
-                            mask = build_topk_mask_g5n(rank_dev, inp.kq_mask[rank_dev], tk,
-                                                       inp.trail_cells[rank_dev], inp.trail_vals[rank_dev]);
-                    }
-                    part[rank] = build_attention(il, rank, cur, qr, inp.pos[rank_dev], mask,
-                                                 inp.kv_idxs[rank_dev]);
-                }
-                trace("attn_out", il, rank, part[rank]);
-            }
-
-            // Both MLA and KDA end in a row-parallel output projection. Reduce
-            // the partial hidden vectors before the nonlinear hyper-connection.
-            ggml_tensor * attn = reduce_ranks(part, n_attn);
-            inpL = build_hc_post(attn, residual, post, comb);
-            trace("hc_attn_post", il, 0, inpL);
-
-            // ---- FFN crossing ----
-            residual = inpL;
-            hc_cur = build_hc_pre(inpL, LW.hc_ffn_fn, LW.hc_ffn_scale, LW.hc_ffn_base, &post, &comb);
-            // expand before the sublayer so op offload cannot pull the mHC
-            // state onto the expert weights' backend
-            ggml_build_forward_expand(gf, residual);
-            ggml_build_forward_expand(gf, post);
-            ggml_build_forward_expand(gf, comb);
-
-            ggml_tensor * ffn = nullptr;
-            if (!L.is_moe)
-            {
-                ggml_tensor * cur = rms(hc_cur, LW.ffn_norm);
-                trace("ffn_norm", il, 0, cur);
-                ffn = build_dense_ffn(il, 0, cur);
-            }
-            else
-            {
-                // CPU-offloaded experts stay whole and run once. Otherwise each
-                // rank evaluates its row slice; the shared expert is replicated
-                // and is therefore added exactly once after the reduction.
-                const int n_moe_l = L.cpu_moe ? 1 : n_moe;
-                for (int rank = 0; rank < n_moe_l; rank++)
-                {
-                    ggml_tensor * cur = rms(hc_cur, L.w[rank].ffn_norm);
-                    part[rank] = build_moe(il, rank, cur);
-                    shexp[rank] = rank == 0 ? build_shexp(il, 0, cur) : nullptr;
-                    trace("ffn_norm", il, rank, cur);
-                    trace("moe_out", il, rank, part[rank]);
-                }
-                ffn = reduce_ranks(part, n_moe_l);
-                if (shexp[0]) ffn = ggml_add(ctx, ffn, shexp[0]);
-            }
-            trace("ffn_out", il, 0, ffn);
-
-            inpL = build_hc_post(ffn, residual, post, comb);
-            trace("l_out", il, 0, inpL);
-        }
-
-        if (m.pipeline.active() && m.pipeline.node + 1 < m.pipeline.nodes)
-        {
-            res.pipeline_output = ggml_cont(ctx, inpL);
-            ggml_set_output(res.pipeline_output);
-            ggml_set_name(res.pipeline_output, "pipeline_hidden_out");
-            ggml_build_forward_expand(gf, res.pipeline_output);
-            return;
-        }
-
-        if (!res.want_logits && !res.want_h)
-        {
-            // A non-final prefill chunk only has to leave its caches and
-            // recurrent state behind.
-            ggml_build_forward_expand(gf, inpL);
-            return;
-        }
-
-        if (res.want_h)
-        {
-            // Speculation wants one post-final-norm hidden state per token
-            // (llama.cpp's h_nextn), so the stream mean and the norm run over
-            // EVERY row and the LM head selects from the normed rows. Both are
-            // row-wise, so the rows the head reads are bit-identical to the
-            // select-first branch below; only rows nobody reads are extra, and
-            // at a speculative window that is a handful.
-            ggml_tensor * x3all = ggml_reshape_3d(ctx, inpL, hp.n_embd, hcm, nt);
-            ggml_tensor * hn = rms(hc_mean(x3all), m.output_norm);
-            ggml_set_output(hn);
-            ggml_set_name(hn, "h_nextn");
-            res.h_nextn = hn;
-            ggml_build_forward_expand(gf, hn);
-            if (!res.want_logits)
-                return;
-            ggml_tensor * hsel = ggml_get_rows(ctx, hn, inp.out_ids);
-            hsel = decode_mul_mat(ctx, m.output, hsel);
-            ggml_set_output(hsel);
-            ggml_set_name(hsel, "logits");
-            res.logits = hsel;
-            ggml_build_forward_expand(gf, hsel);
-            return;
-        }
-
-        // select the output rows BEFORE the mean: one token's streams are one
-        // contiguous row of the flattened stream tensor.
-        ggml_tensor * flat = ggml_reshape_2d(ctx, inpL, hcm * hp.n_embd, nt);
-        ggml_tensor * selr = ggml_get_rows(ctx, flat, inp.out_ids);
-        ggml_tensor * x3 = ggml_reshape_3d(ctx, selr, hp.n_embd, hcm, res.n_out);
-
-        // unweighted mean over the streams, then the ordinary norm + head.
-        ggml_tensor * cur = hc_mean(x3);
-        cur = rms(cur, m.output_norm);
-        cur = decode_mul_mat(ctx, m.output, cur);
-        ggml_set_output(cur);
-        ggml_set_name(cur, "logits");
-        res.logits = cur;
-        ggml_build_forward_expand(gf, cur);
     }
 
     void build()
     {
-        if (hp.g5n) { build_g5n(); return; }
-
         graph_inputs & inp = res.inp;
 
         // Per-token inputs are duplicated per participating device so the
@@ -5476,7 +3298,7 @@ struct graph_builder
             {
                 const int dev = device_of(il, r);
                 ggml_tensor * cur = rms(inpL, L.w[r].attn_norm);
-                ggml_tensor * qr = rms(decode_mul_mat(ctx, L.w[r].wq_a, cur), L.w[r].q_a_norm);
+                ggml_tensor * qr = rms(ggml_mul_mat(ctx, L.w[r].wq_a, cur), L.w[r].q_a_norm);
 
                 trace("attn_norm", il, r, cur);
                 trace("qr", il, r, qr);
@@ -5554,7 +3376,7 @@ struct graph_builder
         {
             ggml_tensor * cur = ggml_get_rows(ctx, inpL, inp.out_ids);
             cur = rms(cur, m.output_norm);
-            cur = decode_mul_mat(ctx, m.output, cur);
+            cur = ggml_mul_mat(ctx, m.output, cur);
             ggml_set_output(cur);
             ggml_set_name(cur, "logits");
             res.logits = cur;
@@ -5574,7 +3396,7 @@ struct graph_builder
         ggml_build_forward_expand(gf, hn);
 
         ggml_tensor * cur = ggml_get_rows(ctx, hn, inp.out_ids);
-        cur = decode_mul_mat(ctx, m.output, cur);
+        cur = ggml_mul_mat(ctx, m.output, cur);
         ggml_set_output(cur);
         ggml_set_name(cur, "logits");
         res.logits = cur;
@@ -5628,7 +3450,7 @@ struct graph_builder
         ggml_tensor * e_norm = rms(tok, W0.nextn_enorm);
         ggml_tensor * h_norm = rms(inp.h_in[dev0], W0.nextn_hnorm);
         ggml_tensor * cat = ggml_concat(ctx, e_norm, h_norm, 0);        // [2*n_embd, nt]
-        ggml_tensor * inpSA = decode_mul_mat(ctx, W0.nextn_eh_proj, cat); // [n_embd, nt]
+        ggml_tensor * inpSA = ggml_mul_mat(ctx, W0.nextn_eh_proj, cat); // [n_embd, nt]
 
         // ---- attention: every rank runs its own heads ---------------------
         ggml_tensor * part[MAX_GPUS] = {};
@@ -5637,7 +3459,7 @@ struct graph_builder
         {
             const int dev = device_of(il, r);
             ggml_tensor * cur = rms(inpSA, L.w[r].attn_norm);
-            ggml_tensor * qr = rms(decode_mul_mat(ctx, L.w[r].wq_a, cur), L.w[r].q_a_norm);
+            ggml_tensor * qr = rms(ggml_mul_mat(ctx, L.w[r].wq_a, cur), L.w[r].q_a_norm);
             part[r] = build_attention(il, r, cur, qr, inp.pos[dev], inp.kq_mask[dev], inp.kv_idxs[dev]);
         }
         ggml_tensor * ffn_inp = ggml_add(ctx, inpSA, reduce_ranks(part, n_attn));
@@ -5677,7 +3499,7 @@ struct graph_builder
         {
             ggml_tensor * head_w = W0.nextn_head ? W0.nextn_head : m.output;
             ggml_tensor * sel = ggml_get_rows(ctx, hn, inp.out_ids);
-            ggml_tensor * logits = decode_mul_mat(ctx, head_w, sel);
+            ggml_tensor * logits = ggml_mul_mat(ctx, head_w, sel);
             ggml_set_output(logits);
             ggml_set_name(logits, "logits");
             res.logits = logits;
@@ -5762,10 +3584,7 @@ static graph_build_result * acquire_batched_graph(glm_model & m, int n, const in
         B.slot_id = slot_ids[i];
         B.p = positions[i];
         B.n_kv = plan_n_kv(m, B.p + 1);
-        const int64_t n_select = m.hp.indexer_kpool > 0
-            ? (int64_t) m.hp.indexer_top_k + m.hp.indexer_kpool - 1
-            : (int64_t) m.hp.indexer_top_k;
-        B.sparse = (B.p + 1) > n_select;
+        B.sparse = (B.p + 1) > (int64_t) m.hp.indexer_top_k;
         if (B.p + 1 > m.n_ctx) return nullptr;
     }
 
@@ -5814,8 +3633,7 @@ static graph_build_result * acquire_batched_graph(glm_model & m, int n, const in
 
         glm_slot & any = *m.slots.at(slot_ids[0]);
         graph_builder gb(m, *entry, any, n, 0, 0, false);
-        if (m.hp.g5n) gb.build_batched_g5n();
-        else          gb.build_batched();
+        gb.build_batched();
 
         if (!glm_test_graph_alloc_fault() && ggml_backend_sched_alloc_graph(entry->sched, entry->gf))
         {
@@ -5871,7 +3689,7 @@ static bool forward_batched_decode(glm_model & m, int n, const int32_t * slot_id
     // positions: skipping a device whose token input was pruned left its
     // positions uninitialised, so on a multi-GPU layer split every layer past
     // the first device rotated q/k by garbage and concurrent GLM-5.2 streams
-    // degenerated (glm5next is NoPE, which is why it never showed).
+    // degenerated.
     for (int d = 0; d <= m.n_gpu; d++)
     {
         if (live(gr->inp.tokens[d]))
@@ -5922,44 +3740,6 @@ static bool forward_batched_decode(glm_model & m, int n, const int32_t * slot_id
                 }
                 ggml_backend_tensor_set(B.lid_mask[d], m16.data(), 0, (size_t) B.n_kv * 2);
             }
-            if (live(B.pool_cells[d]))
-            {
-                const int64_t r = m.hp.indexer_kpool;
-                const int64_t n_pools = B.n_kv / r;
-                std::vector<int32_t> pc((size_t) B.n_kv);
-                for (int64_t j = 0; j < B.n_kv; j++) pc[(size_t) j] = (int32_t) j;
-                ggml_backend_tensor_set(B.pool_cells[d], pc.data(), 0, pc.size() * sizeof(int32_t));
-
-                const int64_t bo_vis = std::min<int64_t>((p + 1) / r, n_pools);
-                if (B.pool_bias[d] && B.pool_bias[d]->buffer)
-                {
-                    if (B.pool_bias[d]->type == GGML_TYPE_F16)
-                    {
-                        std::vector<uint16_t> pb((size_t) n_pools, 0xFC00);
-                        for (int64_t b = 0; b < bo_vis; b++) pb[(size_t) b] = 0;
-                        ggml_backend_tensor_set(B.pool_bias[d], pb.data(), 0, pb.size() * 2);
-                    }
-                    else
-                    {
-                        std::vector<float> pb((size_t) n_pools, -INFINITY);
-                        for (int64_t b = 0; b < bo_vis; b++) pb[(size_t) b] = 0.0f;
-                        ggml_backend_tensor_set(B.pool_bias[d], pb.data(), 0, pb.size() * 4);
-                    }
-                }
-                const int64_t ts = (p + 1) / r * r;
-                const int64_t n_tail = p + 1 - ts;
-                std::vector<int32_t> tc((size_t) r);
-                std::vector<float> tv((size_t) r);
-                for (int64_t j = 0; j < r; j++)
-                {
-                    tc[(size_t) j] = (int32_t) std::min<int64_t>(ts + j, B.n_kv - 1);
-                    tv[(size_t) j] = j < n_tail ? 0.0f : -INFINITY;
-                }
-                if (live(B.trail_cells[d]))
-                    ggml_backend_tensor_set(B.trail_cells[d], tc.data(), 0, tc.size() * sizeof(int32_t));
-                if (live(B.trail_vals[d]))
-                    ggml_backend_tensor_set(B.trail_vals[d], tv.data(), 0, tv.size() * sizeof(float));
-            }
         }
     }
 
@@ -5982,27 +3762,18 @@ static bool forward_batched_decode(glm_model & m, int n, const int32_t * slot_id
 
 static graph_build_result * acquire_graph(glm_model & m, glm_slot & slot, int64_t nt, int64_t p0,
                                           int64_t n_out, bool want_logits, bool * out_reused,
-                                          bool want_h = false, int kind = 0, int64_t n_ovr = 0)
+                                          bool want_h = false, int kind = 0)
 {
     const int64_t n_kv = plan_n_kv(m, p0 + nt);
-    std::vector<int64_t> decode_row_kv;
-    if (m.hp.g5n && nt > 1 && nt <= TSG_PRECISION_DECODE_COLUMNS)
-        for (int64_t r = 0; r < nt; ++r) decode_row_kv.push_back(plan_n_kv(m, p0 + r + 1));
     // The draft block attends densely, so the indexer's sparsity never applies
     // to it and must not enter its cache key.
-    // glm5next selects whole pools plus the query's own trailing pool; below
-    // top_k + kpool - 1 resident positions the selection cannot drop anything.
-    const int64_t n_select = m.hp.indexer_kpool > 0
-        ? (int64_t) m.hp.indexer_top_k + m.hp.indexer_kpool - 1
-        : (int64_t) m.hp.indexer_top_k;
-    const bool sparse = kind == 0 && (p0 + nt) > n_select;
+    const bool sparse = kind == 0 && (p0 + nt) > (int64_t) m.hp.indexer_top_k;
 
     for (auto it = m.graph_cache.begin(); it != m.graph_cache.end(); ++it)
     {
         graph_build_result * e = it->get();
         if (e->nt == nt && e->n_kv == n_kv && e->n_out == n_out && e->want_logits == want_logits &&
-            e->sparse == sparse && e->slot_id == slot.id && e->want_h == want_h && e->kind == kind &&
-            e->n_ovr == n_ovr && e->decode_row_kv == decode_row_kv)
+            e->sparse == sparse && e->slot_id == slot.id && e->want_h == want_h && e->kind == kind)
         {
             auto entry = std::move(*it);
             m.graph_cache.erase(it);
@@ -6018,14 +3789,12 @@ static graph_build_result * acquire_graph(glm_model & m, glm_slot & slot, int64_
         auto p = std::unique_ptr<graph_build_result>(new graph_build_result());
         p->nt = nt;
         p->n_kv = n_kv;
-        p->decode_row_kv = decode_row_kv;
         p->n_out = n_out;
         p->sparse = sparse;
         p->want_logits = want_logits;
         p->want_h = want_h;
         p->kind = kind;
         p->slot_id = slot.id;
-        p->n_ovr = n_ovr;
         return p;
     };
     auto entry = make_entry();
@@ -6035,138 +3804,10 @@ static graph_build_result * acquire_graph(glm_model & m, glm_slot & slot, int64_
     // room for the scheduler's own copies without making the hash set
     // pointlessly large.
     size_t nodes_per_layer = 256;
-    if (m.hp.g5n && nt > 1 && nt <= TSG_PRECISION_DECODE_COLUMNS)
-        nodes_per_layer *= (size_t) nt;
     if (const char * e = getenv("TS_GLM_NODES_PER_LAYER")) { int v = atoi(e); if (v > 0) nodes_per_layer = (size_t) v; }
     // The draft block is one layer; give it the same per-layer budget plus the
     // fixed 1024 so its (much smaller) graph never has to share the trunk's.
     const size_t graph_layers = kind == 0 ? (size_t) m.hp.n_layer : 1;
-
-    // The fast path is intentionally narrow. Other graph kinds/configurations
-    // continue below through the mature multi-backend scheduler implementation.
-    const bool use_fused_tp = m.tp_fused && kind == 0 && !want_h;
-    if (use_fused_tp)
-    {
-        const size_t rank_nodes = graph_layers * nodes_per_layer + 1024;
-        bool rank_out_of_memory = false;
-
-        auto build_rank = [&](graph_build_result & rg, int rank) -> bool
-        {
-            rg.nt = nt;
-            rg.n_kv = n_kv;
-            rg.n_out = n_out;
-            rg.sparse = sparse;
-            rg.want_logits = rank == 0 && want_logits;
-            rg.want_h = false;
-            rg.kind = kind;
-            rg.slot_id = slot.id;
-            rg.n_ovr = n_ovr;
-            rg.tp_fused = true;
-            rg.tp_rank = rank;
-            ggml_backend_t native_backend = m.backends[m.rank_device(rank)];
-#ifdef TSG_GGML_USE_CUDA
-            if (m.replicated_tp_attention() && ggml_backend_is_cuda(native_backend))
-            {
-                rg.precise_backend = tsg_dsv4_fused_backend_init(native_backend);
-                if (!rg.precise_backend) return false;
-            }
-#endif
-
-            ggml_init_params rp = {
-                ggml_tensor_overhead() * rank_nodes + ggml_graph_overhead_custom(rank_nodes, false),
-                nullptr, true
-            };
-            rg.ctx = ggml_init(rp);
-            if (!rg.ctx) return false;
-            rg.gf = ggml_new_graph_custom(rg.ctx, rank_nodes, false);
-            if (!rg.gf) return false;
-
-            graph_builder gb(m, rg, slot, nt, p0, n_kv, sparse);
-            gb.build();
-#ifdef TSG_GGML_USE_CUDA
-            // CUDA only: other backends keep their established node order.
-            if (glm_tp_graph_optimize() && ggml_backend_is_cuda(native_backend))
-                tsg_optimize_graph_with_alloc_dependencies(native_backend, rg.ctx, rg.gf);
-#endif
-
-            rg.tp_plan.graph = rg.gf;
-            if (!tsg::tp_plan_segments(rg.tp_plan, rg.tp_boundary))
-            {
-                fprintf(stderr, "[glm] failed to segment rank %d TP graph\n", rank);
-                return false;
-            }
-
-            ggml_backend_t backend = rg.precise_backend ? rg.precise_backend : native_backend;
-            const int nn = ggml_graph_n_nodes(rg.gf);
-            for (int i = 0; i < nn; i++)
-            {
-                if (!ggml_backend_supports_op(backend, rg.gf->nodes[i]))
-                {
-                    fprintf(stderr, "[glm] rank %d backend cannot execute TP graph node %s (%s)\n",
-                            rank, rg.gf->nodes[i]->name, ggml_op_name(rg.gf->nodes[i]->op));
-                    return false;
-                }
-            }
-
-            rg.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-            if (!rg.galloc || glm_test_graph_alloc_fault() || !ggml_gallocr_alloc_graph(rg.galloc, rg.gf))
-            {
-                fprintf(stderr, "[glm] failed to allocate rank %d TP graph for nt=%" PRId64
-                                " n_kv=%" PRId64 "\n", rank, nt, n_kv);
-                rank_out_of_memory = rg.galloc != nullptr;
-                return false;
-            }
-            return true;
-        };
-
-        for (;;)
-        {
-            rank_out_of_memory = false;
-            bool built = build_rank(*entry, 0);
-            for (int rank = 1; built && rank < m.tp; rank++)
-            {
-                auto peer = std::unique_ptr<graph_build_result>(new graph_build_result());
-                built = build_rank(*peer, rank);
-                entry->tp_peers.push_back(std::move(peer));
-            }
-            if (built)
-            {
-                const size_t n_seg = entry->tp_plan.seg_end.size();
-                for (const auto & peer : entry->tp_peers)
-                    if (peer->tp_plan.seg_end.size() != n_seg) built = false;
-            }
-
-            if (built)
-            {
-                graph_build_result * raw = entry.get();
-                m.graph_cache.push_front(std::move(entry));
-                while ((int) m.graph_cache.size() > m.graph_cache_cap) m.graph_cache.pop_back();
-                if (out_reused) *out_reused = false;
-                return raw;
-            }
-            // Memory, not a capability: free a retained slot and build the
-            // ranks again. With none left, fall through as before.
-            if (!rank_out_of_memory) break;
-            entry = make_entry();   // the partial ranks' buffers go back first
-            const int32_t reads[1] = { slot.id };
-            if (!glm_reclaim_for_graph(m, reads, 1)) break;
-        }
-
-        // A backend capability can differ from the load-time probes. Fall back
-        // once for the model instead of failing the request or rebuilding the
-        // same unusable rank graphs for every cache shape.
-        if (m.cross_node)
-        {
-            m.abort_distributed();
-            fprintf(stderr, "[glm] distributed TP graph unavailable; session aborted instead of executing incomplete local shards\n");
-            return nullptr;
-        }
-        fprintf(stderr, "[glm] segmented TP graph is unavailable; switching to combined scheduler fallback\n");
-        m.tp_fused = false;
-        m.tp_comm.reset();
-        m.graph_cache.clear();
-        entry = make_entry();
-    }
 
     const size_t n_nodes = graph_layers * nodes_per_layer * (size_t) std::max(1, m.tp) + 1024;
     ggml_init_params gp = { ggml_tensor_overhead() * n_nodes + ggml_graph_overhead_custom(n_nodes, false),
@@ -6208,166 +3849,6 @@ static graph_build_result * acquire_graph(glm_model & m, glm_slot & slot, int64_
     }
 }
 
-static graph_build_result * fused_rank_graph(graph_build_result & root, int rank)
-{
-    return rank == 0 ? &root : root.tp_peers[(size_t) rank - 1].get();
-}
-
-static bool glm_tp_host_reduce(glm_model & m, ggml_tensor ** tensors)
-{
-    const int ranks = m.tp;
-    const int64_t count = ggml_nelements(tensors[0]);
-    if (count <= 0) return true;
-    const size_t bytes = (size_t) count * sizeof(float);
-    std::vector<float *> ptrs((size_t) ranks, nullptr);
-    for (int r = 0; r < ranks; r++)
-    {
-        m.tp_host_stage[r].resize((size_t) count);
-        ptrs[(size_t) r] = m.tp_host_stage[r].data();
-    }
-
-    auto download = [&](int rank)
-    {
-        ggml_backend_t backend = m.backends[m.rank_device(rank)];
-        ggml_backend_synchronize(backend);
-        ggml_backend_tensor_get(tensors[rank], ptrs[(size_t) rank], 0, bytes);
-    };
-    // Overlap the per-GPU copies only for prefill-sized payloads. A decode
-    // reduction is tens of KiB; creating and joining a thread per rank on
-    // every collective cost more than the copies themselves.
-    constexpr size_t parallel_copy_bytes = 1u << 20;
-    const bool parallel_copies = bytes >= parallel_copy_bytes;
-    std::vector<std::thread> workers;
-    workers.reserve((size_t) ranks - 1);
-    if (parallel_copies)
-    {
-        for (int r = 1; r < ranks; r++) workers.emplace_back(download, r);
-        download(0);
-        for (auto & worker : workers) worker.join();
-    }
-    else
-        for (int r = 0; r < ranks; r++) download(r);
-
-    tsg::tp_host_allreduce_mt(ptrs.data(), ranks, count);
-    if (m.cross_node)
-    {
-        if (count > INT32_MAX || !m.cross_node(m.cross_node_user, ptrs[0], (int) count))
-        {
-            m.abort_distributed();
-            return false;
-        }
-        for (int r = 1; r < ranks; ++r) std::copy(ptrs[0], ptrs[0] + count, ptrs[r]);
-    }
-
-    workers.clear();
-    auto upload = [&](int rank)
-    {
-        ggml_backend_tensor_set(tensors[rank], ptrs[(size_t) rank], 0, bytes);
-    };
-    if (parallel_copies)
-    {
-        for (int r = 1; r < ranks; r++) workers.emplace_back(upload, r);
-        upload(0);
-        for (auto & worker : workers) worker.join();
-    }
-    else
-        for (int r = 0; r < ranks; r++) upload(r);
-    return true;
-}
-
-/// Submit each rank's next local segment before waiting on any of them. The
-/// backend collective consumes the resulting partial tensors in place; after
-/// it completes, every rank resumes from the same reduced residual stream.
-static bool execute_fused_tp(glm_model & m, graph_build_result & root)
-{
-    if (!root.tp_fused || !m.parallel() || root.tp_peers.size() + 1 != (size_t) m.tp) return false;
-    const size_t n_seg = root.tp_plan.seg_end.size();
-    std::vector<int> begin((size_t) m.tp, 0);
-    std::vector<ggml_tensor *> partial((size_t) m.tp, nullptr);
-
-    for (size_t s = 0; s < n_seg; s++)
-    {
-        for (int rank = 0; rank < m.tp; rank++)
-        {
-            graph_build_result * rg = fused_rank_graph(root, rank);
-            if (!rg || rg->tp_plan.seg_end.size() != n_seg) return false;
-            const int end = rg->tp_plan.seg_end[s];
-            const int start = begin[(size_t) rank];
-            begin[(size_t) rank] = end;
-            if (end <= start) continue;
-            ggml_cgraph view = ggml_graph_view(rg->gf, start, end);
-            ggml_backend_t backend = rg->precise_backend ? rg->precise_backend : m.backends[m.rank_device(rank)];
-            if (ggml_backend_graph_compute_async(backend, &view) != GGML_STATUS_SUCCESS)
-            {
-                fprintf(stderr, "[glm] rank %d TP segment %zu compute failed\n", rank, s);
-                return false;
-            }
-        }
-
-        if (s + 1 == n_seg) continue;
-        for (int rank = 0; rank < m.tp; rank++)
-        {
-            graph_build_result * rg = fused_rank_graph(root, rank);
-            if (s >= rg->tp_plan.ar_tensor.size()) return false;
-            partial[(size_t) rank] = rg->tp_plan.ar_tensor[s];
-            if (!partial[(size_t) rank] || partial[(size_t) rank]->type != GGML_TYPE_F32 ||
-                ggml_nelements(partial[(size_t) rank]) != ggml_nelements(partial[0]))
-            {
-                fprintf(stderr, "[glm] invalid rank %d TP reduction tensor at segment %zu\n", rank, s);
-                return false;
-            }
-        }
-
-        bool device = !m.cross_node && m.tp_comm && m.tp_comm->allreduce(partial.data());
-        if (!device)
-        {
-            // A communicator can decline an unsupported payload. Stop probing
-            // it after the first refusal and use the correct host path for the
-            // remainder of this model's lifetime.
-            m.tp_comm.reset();
-            if (!glm_tp_host_reduce(m, partial.data())) return false;
-        }
-        if (!m.tp_comm_reported)
-        {
-            fprintf(stderr, "[glm] segmented TP reductions active via %s\n",
-                    device ? "backend device collective" : "host staging");
-            m.tp_comm_reported = true;
-        }
-    }
-
-    for (int rank = 0; rank < m.tp; rank++)
-        ggml_backend_synchronize(m.backends[m.rank_device(rank)]);
-    return true;
-}
-
-// Each boundary carries all hyperconnection streams exactly as F32 bytes.
-// KDA recurrence and pooled indexer/MLA histories stay with their owning layer.
-// Metadata binds the payload to the mirrored call and rejects divergent cache
-// positions or token schedules before a remote activation can enter a graph.
-static void glm_pipeline_hidden(glm_model & m, graph_build_result & graph,
-                                const int32_t * tokens, int64_t nt, int64_t past, bool send)
-{
-    ggml_tensor * tensor = send ? graph.pipeline_output : graph.pipeline_input;
-    if (!tensor) throw std::runtime_error("GLM distributed stage boundary tensor is missing");
-    if (tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor))
-        throw std::runtime_error("GLM distributed stage boundary must be contiguous F32");
-    const size_t bytes = ggml_nbytes(tensor);
-    uint64_t hash = UINT64_C(14695981039346656037);
-    for (int64_t i = 0; i < nt; ++i) { hash ^= (uint32_t) tokens[i]; hash *= UINT64_C(1099511628211); }
-    const uint64_t expected[] = { UINT64_C(0x474c4d5049504501), (uint64_t) past, (uint64_t) nt,
-        (uint64_t) graph.n_out, (uint64_t) m.hp.n_embd, (uint64_t) m.hp.hc_mult, (uint64_t) bytes, hash };
-    uint64_t header[8];
-    std::memcpy(header, expected, sizeof(header));
-    const int peer = m.pipeline.node + (send ? 1 : -1);
-    m.pipeline.move(peer, send, header, sizeof(header));
-    if (std::memcmp(header, expected, sizeof(header)) != 0)
-        throw std::runtime_error("GLM distributed stage call/cache metadata mismatch");
-    m.pipeline.staging.resize(bytes);
-    if (send) ggml_backend_tensor_get(tensor, m.pipeline.staging.data(), 0, bytes);
-    m.pipeline.move(peer, send, m.pipeline.staging.data(), bytes);
-    if (!send) ggml_backend_tensor_set(tensor, m.pipeline.staging.data(), 0, bytes);
-}
-
 /// One trunk ubatch.
 ///
 /// `h_out`, when non-null, additionally receives the post-final-norm hidden
@@ -6376,8 +3857,7 @@ static void glm_pipeline_hidden(glm_model & m, graph_build_result & graph,
 /// row instead of only the last, which is what makes one verify pass over a
 /// speculative window cost one trunk forward instead of K+1 of them.
 static bool forward_ubatch(glm_model & m, const int32_t * tokens, int64_t nt, bool want_logits, float * logits_out,
-                           float * h_out = nullptr, bool all_logits_rows = false,
-                           const float * ovr_rows = nullptr, const int64_t * ovr_idx = nullptr, int64_t n_ovr = 0)
+                           float * h_out = nullptr, bool all_logits_rows = false)
 {
     glm_slot & slot = *m.active_slot;
     const int64_t p0 = slot.n_past;
@@ -6390,14 +3870,10 @@ static bool forward_ubatch(glm_model & m, const int32_t * tokens, int64_t nt, bo
     const bool want_h = h_out != nullptr;
     const int64_t n_out = (want_logits && all_logits_rows) ? nt : 1;
     bool reused = false;
-    graph_build_result * gr = acquire_graph(m, slot, nt, p0, n_out, want_logits, &reused, want_h, /*kind=*/0, n_ovr);
+    graph_build_result * gr = acquire_graph(m, slot, nt, p0, n_out, want_logits, &reused, want_h, /*kind=*/0);
     if (!gr) return false;
 
     const int64_t n_kv = gr->n_kv;
-    std::vector<graph_build_result *> exec_graphs;
-    exec_graphs.push_back(gr);
-    if (gr->tp_fused)
-        for (auto & peer : gr->tp_peers) exec_graphs.push_back(peer.get());
 
     m.h_tokens.assign(tokens, tokens + nt);
     m.h_pos.resize((size_t) nt);
@@ -6426,23 +3902,22 @@ static bool forward_ubatch(glm_model & m, const int32_t * tokens, int64_t nt, bo
         }
     }
 
-    for (graph_build_result * xgr : exec_graphs)
     for (int d = 0; d <= m.n_gpu; d++)
     {
-        set_input_i32(xgr->inp.tokens[d], m.h_tokens.data(), (size_t) nt);
-        set_input_i32(xgr->inp.pos[d], m.h_pos.data(), (size_t) nt);
-        if (xgr->inp.kv_idxs[d])
-            if (live(xgr->inp.kv_idxs[d]))
-                ggml_backend_tensor_set(xgr->inp.kv_idxs[d], m.h_kv_idxs.data(), 0, (size_t) nt * sizeof(int64_t));
-        if (xgr->inp.kq_mask[d])
+        set_input_i32(gr->inp.tokens[d], m.h_tokens.data(), (size_t) nt);
+        set_input_i32(gr->inp.pos[d], m.h_pos.data(), (size_t) nt);
+        if (gr->inp.kv_idxs[d])
+            if (live(gr->inp.kv_idxs[d]))
+                ggml_backend_tensor_set(gr->inp.kv_idxs[d], m.h_kv_idxs.data(), 0, (size_t) nt * sizeof(int64_t));
+        if (gr->inp.kq_mask[d])
         {
-            if (live(xgr->inp.kq_mask[d]))
+            if (live(gr->inp.kq_mask[d]))
             {
-                if (f16_mask) ggml_backend_tensor_set(xgr->inp.kq_mask[d], m.h_mask_f16.data(), 0, m.h_mask_f16.size() * 2);
-                else          ggml_backend_tensor_set(xgr->inp.kq_mask[d], m.h_mask_f32.data(), 0, m.h_mask_f32.size() * 4);
+                if (f16_mask) ggml_backend_tensor_set(gr->inp.kq_mask[d], m.h_mask_f16.data(), 0, m.h_mask_f16.size() * 2);
+                else          ggml_backend_tensor_set(gr->inp.kq_mask[d], m.h_mask_f32.data(), 0, m.h_mask_f32.size() * 4);
             }
         }
-        if (xgr->inp.lid_mask[d])
+        if (gr->inp.lid_mask[d])
         {
             // The indexer always wants an F16 mask, whatever the attention uses.
             if (!f16_mask)
@@ -6451,123 +3926,28 @@ static bool forward_ubatch(glm_model & m, const int32_t * tokens, int64_t nt, bo
                 for (size_t i = 0; i < m.h_mask_f16.size(); i++)
                     m.h_mask_f16[i] = m.h_mask_f32[i] == 0.0f ? 0 : 0xFC00;
             }
-            if (live(xgr->inp.lid_mask[d]))
-                ggml_backend_tensor_set(xgr->inp.lid_mask[d], m.h_mask_f16.data(), 0, m.h_mask_f16.size() * 2);
+            if (live(gr->inp.lid_mask[d]))
+                ggml_backend_tensor_set(gr->inp.lid_mask[d], m.h_mask_f16.data(), 0, m.h_mask_f16.size() * 2);
         }
     }
-    for (graph_build_result * xgr : exec_graphs)
-        set_input_i32(xgr->inp.out_ids, m.h_out_ids.data(), (size_t) n_out);
-
-    if (n_ovr > 0)
-    {
-        for (graph_build_result * xgr : exec_graphs)
-        {
-            if (live(xgr->inp.embd_rows))
-                ggml_backend_tensor_set(xgr->inp.embd_rows, ovr_rows, 0,
-                                        (size_t) n_ovr * m.hp.n_embd * sizeof(float));
-            if (live(xgr->inp.embd_idx))
-                ggml_backend_tensor_set(xgr->inp.embd_idx, ovr_idx, 0, (size_t) n_ovr * sizeof(int64_t));
-        }
-    }
-
-    // glm5next pooled-indexer inputs. Pools are position-aligned windows of
-    // kpool cells over the padded cache window (256 % kpool == 0, so the map is
-    // the identity); a pool is scoreable for a query only when its LAST member
-    // is visible, which also drops the query's own trailing pool - those cells
-    // ride in through trail_cells/trail_vals instead, unconditionally.
-    if (m.hp.g5n && gr->sparse)
-    {
-        const int64_t r = m.hp.indexer_kpool;
-        const int64_t n_pools = n_kv / r;
-        std::vector<int32_t> pcells((size_t) (r * n_pools));
-        for (int64_t j = 0; j < r * n_pools; j++) pcells[(size_t) j] = (int32_t) j;
-
-        std::vector<float> pbias_f32;
-        std::vector<uint16_t> pbias_f16;
-        bool want_f16 = false, want_f32 = false;
-        for (graph_build_result * xgr : exec_graphs)
-            for (int d = 0; d <= m.n_gpu; d++)
-                if (live(xgr->inp.pool_bias[d]))
-                    (xgr->inp.pool_bias[d]->type == GGML_TYPE_F16 ? want_f16 : want_f32) = true;
-        if (want_f16) pbias_f16.assign((size_t) (n_pools * nt), 0xFC00);
-        if (want_f32) pbias_f32.assign((size_t) (n_pools * nt), -INFINITY);
-        for (int64_t t = 0; t < nt; t++)
-        {
-            const int64_t bo_vis = std::min<int64_t>((p0 + t + 1) / r, n_pools);
-            if (want_f16) for (int64_t b = 0; b < bo_vis; b++) pbias_f16[(size_t) (t * n_pools + b)] = 0;
-            if (want_f32) for (int64_t b = 0; b < bo_vis; b++) pbias_f32[(size_t) (t * n_pools + b)] = 0.0f;
-        }
-
-        std::vector<int32_t> tcells((size_t) (r * nt));
-        std::vector<float> tvals((size_t) (r * nt));
-        for (int64_t t = 0; t < nt; t++)
-        {
-            const int64_t q = p0 + t;
-            const int64_t ts = (q + 1) / r * r;
-            const int64_t n_tail = q + 1 - ts;
-            for (int64_t j = 0; j < r; j++)
-            {
-                tcells[(size_t) (t * r + j)] = (int32_t) std::min<int64_t>(ts + j, n_kv - 1);
-                tvals[(size_t) (t * r + j)] = j < n_tail ? 0.0f : -INFINITY;
-            }
-        }
-
-        for (graph_build_result * xgr : exec_graphs)
-        for (int d = 0; d <= m.n_gpu; d++)
-        {
-            if (live(xgr->inp.pool_cells[d]))
-                ggml_backend_tensor_set(xgr->inp.pool_cells[d], pcells.data(), 0, pcells.size() * sizeof(int32_t));
-            if (live(xgr->inp.pool_bias[d]))
-            {
-                if (xgr->inp.pool_bias[d]->type == GGML_TYPE_F16)
-                    ggml_backend_tensor_set(xgr->inp.pool_bias[d], pbias_f16.data(), 0, pbias_f16.size() * 2);
-                else
-                    ggml_backend_tensor_set(xgr->inp.pool_bias[d], pbias_f32.data(), 0, pbias_f32.size() * 4);
-            }
-            if (live(xgr->inp.trail_cells[d]))
-                ggml_backend_tensor_set(xgr->inp.trail_cells[d], tcells.data(), 0, tcells.size() * sizeof(int32_t));
-            if (live(xgr->inp.trail_vals[d]))
-                ggml_backend_tensor_set(xgr->inp.trail_vals[d], tvals.data(), 0, tvals.size() * sizeof(float));
-        }
-    }
+    set_input_i32(gr->inp.out_ids, m.h_out_ids.data(), (size_t) n_out);
 
     // _async, not the synchronous entry point: the graph is already allocated
     // above (which the synchronous one asserts against), and the explicit
     // synchronize below is where the logits read waits.
-    if (m.pipeline.active() && m.pipeline.node > 0)
-        glm_pipeline_hidden(m, *gr, tokens, nt, p0, false);
-    if (gr->tp_fused)
-    {
-        if (!execute_fused_tp(m, *gr))
-        {
-            fprintf(stderr, "[glm] segmented TP graph compute failed\n");
-            return false;
-        }
-    }
-    else if (ggml_backend_sched_graph_compute_async(gr->sched, gr->gf) != GGML_STATUS_SUCCESS)
+    if (ggml_backend_sched_graph_compute_async(gr->sched, gr->gf) != GGML_STATUS_SUCCESS)
     {
         fprintf(stderr, "[glm] graph compute failed\n");
         return false;
     }
-    if (!gr->tp_fused) ggml_backend_sched_synchronize(gr->sched);
+    ggml_backend_sched_synchronize(gr->sched);
 
     print_traces(gr);
 
     slot.n_past += nt;
 
-    if (m.pipeline.active() && m.pipeline.node + 1 < m.pipeline.nodes)
-        glm_pipeline_hidden(m, *gr, tokens, nt, p0, true);
     if (want_logits && logits_out && gr->logits)
         ggml_backend_tensor_get(gr->logits, logits_out, 0, (size_t) n_out * m.hp.n_vocab * sizeof(float));
-    if (m.pipeline.active() && want_logits && logits_out)
-    {
-        const size_t bytes = (size_t) n_out * m.hp.n_vocab * sizeof(float);
-        if (m.pipeline.node + 1 == m.pipeline.nodes)
-        {
-            if (m.pipeline.driver != m.pipeline.node) m.pipeline.move(m.pipeline.driver, true, logits_out, bytes);
-        }
-        else if (m.pipeline.node == m.pipeline.driver) m.pipeline.move(m.pipeline.nodes - 1, false, logits_out, bytes);
-    }
     if (h_out && gr->h_nextn)
         ggml_backend_tensor_get(gr->h_nextn, h_out, 0, (size_t) nt * m.hp.n_embd * sizeof(float));
     return true;
@@ -6687,48 +4067,6 @@ TSG_EXPORT void * TSGgml_GlmLoadModel(const char * gguf_path, int n_gpu, int n_c
     }
 }
 
-TSG_EXPORT void * TSGgml_GlmLoadModelDistributed(const char * path, int local_ranks, int global_ranks,
-    int rank_offset, int n_ctx, int n_ubatch, int n_threads, const char * backend,
-    glm_model::cross_reduce reduce, void * user)
-{
-    tsg::clear_last_error();
-    try
-    {
-        if (!reduce) throw std::invalid_argument("GLM distributed TP requires a reduction callback");
-        auto * model = glm_load(path, local_ranks, n_ctx, n_ubatch, n_threads, 0, backend, local_ranks,
-                        true, false, global_ranks, rank_offset, reduce, user);
-        if (!model) reduce(user, nullptr, -1);
-        return model;
-    }
-    catch (const std::exception & error)
-    {
-        if (reduce) reduce(user, nullptr, -1);
-        tsg::report_load_refusal("[glm] distributed TP load failed: %s\n", error.what());
-        return nullptr;
-    }
-}
-
-TSG_EXPORT void * TSGgml_GlmLoadModelLayerPipeline(const char * path, int local_devices, int node, int nodes,
-    int n_ctx, int n_ubatch, int n_threads, int n_cpu_moe, const char * backend,
-    tsg_layer_pipeline::transfer transfer, void * user)
-{
-    tsg::clear_last_error();
-    try
-    {
-        if (!transfer) throw std::invalid_argument("GLM layer pipeline requires a transfer callback");
-        auto * model = glm_load(path, local_devices, n_ctx, n_ubatch, n_threads, n_cpu_moe, backend, 1,
-                        true, false, 0, 0, nullptr, nullptr, node, nodes, transfer, user);
-        if (!model) transfer(user, -1, -1, nullptr, -1);
-        return model;
-    }
-    catch (const std::exception & error)
-    {
-        if (transfer) transfer(user, -1, -1, nullptr, -1);
-        tsg::report_load_refusal("[glm] layer pipeline load failed: %s\n", error.what());
-        return nullptr;
-    }
-}
-
 TSG_EXPORT int TSGgml_GlmVocabSize(void * handle)
 {
     glm_model * m = (glm_model *) handle;
@@ -6752,89 +4090,26 @@ TSG_EXPORT int TSGgml_GlmNPast(void * handle)
 TSG_EXPORT int TSGgml_GlmForward(void * handle, const int32_t * tokens, int n_tokens, float * logits_out)
 {
     glm_model * m = (glm_model *) handle;
-    if (!m || m->terminal_failure || !m->active_slot || m->active_slot->kda_restore_failed || n_tokens <= 0) return 0;
+    if (!m || !m->active_slot || n_tokens <= 0) return 0;
     try
     {
-
-    const int ub = m->n_ubatch > 0 ? m->n_ubatch : 512;
-    int done = 0;
-    // Per-ubatch slice of the queued vision-override rows. Row indices are
-    // relative to THIS call's token array; inside a ubatch they become
-    // row-in-ubatch offsets for the graph's set_rows.
-    std::vector<float> ovr_rows;
-    std::vector<int64_t> ovr_idx;
-    while (done < n_tokens)
-    {
-        const int take = std::min(ub, n_tokens - done);
-        const bool last = (done + take) == n_tokens;
-        ovr_rows.clear();
-        ovr_idx.clear();
-        if (!m->embd_ovr.empty())
+        const int ub = m->n_ubatch > 0 ? m->n_ubatch : 512;
+        int done = 0;
+        while (done < n_tokens)
         {
-            const int64_t ne = m->hp.n_embd;
-            for (const auto & span : m->embd_ovr)
-            {
-                const int64_t rows = (int64_t) (span.rows.size() / (size_t) ne);
-                for (int64_t r = 0; r < rows; r++)
-                {
-                    const int64_t gi = span.index + r;
-                    if (gi < done || gi >= done + take) continue;
-                    ovr_idx.push_back(gi - done);
-                    ovr_rows.insert(ovr_rows.end(),
-                                    span.rows.begin() + (size_t) (r * ne),
-                                    span.rows.begin() + (size_t) ((r + 1) * ne));
-                }
-            }
+            const int take = std::min(ub, n_tokens - done);
+            const bool last = (done + take) == n_tokens;
+            if (!forward_ubatch(*m, tokens + done, take, last && logits_out != nullptr, logits_out))
+                return 0;
+            done += take;
         }
-        if (!forward_ubatch(*m, tokens + done, take, last && logits_out != nullptr, logits_out,
-                            nullptr, false,
-                            ovr_rows.empty() ? nullptr : ovr_rows.data(),
-                            ovr_idx.empty() ? nullptr : ovr_idx.data(),
-                            (int64_t) ovr_idx.size()))
-        {
-            m->embd_ovr.clear();
-            if (m->distributed()) m->abort_distributed();
-            return 0;
-        }
-        done += take;
-    }
-    m->embd_ovr.clear();
-    return 1;
+        return 1;
     }
     catch (const std::exception & error)
     {
-        m->embd_ovr.clear();
-        if (m->distributed()) m->abort_distributed();
         fprintf(stderr, "[glm] native forward failed: %s\n", error.what());
         return 0;
     }
-}
-
-/// Queue projected vision-embedding rows to override the token embeddings of
-/// image-placeholder positions in the NEXT TSGgml_GlmForward call. `index` is
-/// the first placeholder's position within that call's token array. Cleared
-/// after the forward (successful or not).
-TSG_EXPORT int TSGgml_GlmQueueVisionRows(void * handle, const float * rows, int n_rows, int index)
-{
-    glm_model * m = (glm_model *) handle;
-    if (!m || m->distributed() || !rows || n_rows <= 0 || index < 0) return 0;
-    if (!m->hp.g5n)
-    {
-        fprintf(stderr, "[glm] vision embedding rows are only supported for glm5next\n");
-        return 0;
-    }
-    glm_model::embd_override span;
-    span.index = index;
-    span.rows.assign(rows, rows + (size_t) n_rows * m->hp.n_embd);
-    m->embd_ovr.push_back(std::move(span));
-    return 1;
-}
-
-/// Drop queued vision rows (a cancelled or re-planned prompt).
-TSG_EXPORT void TSGgml_GlmClearVisionRows(void * handle)
-{
-    glm_model * m = (glm_model *) handle;
-    if (m) m->embd_ovr.clear();
 }
 
 /// One decode step for `n` sequences at once (one token each). Declines — by
@@ -6845,13 +4120,10 @@ TSG_EXPORT int TSGgml_GlmForwardBatchedDecode(void * handle, int n, const int32_
                                               float * logits_out)
 {
     glm_model * m = (glm_model *) handle;
-    if (!m || m->distributed() || n < 2 || !slot_ids || !tokens || !positions || !logits_out) return 0;
+    if (!m || n < 2 || !slot_ids || !tokens || !positions || !logits_out) return 0;
     if (n > MAX_BATCHED_DECODE) return 0;
     for (int i = 0; i < n; ++i)
-    {
-        auto it = m->slots.find(slot_ids[i]);
-        if (it == m->slots.end() || it->second->kda_restore_failed) return 0;
-    }
+        if (m->slots.find(slot_ids[i]) == m->slots.end()) return 0;
     // Tensor parallelism splits the batch's work across ranks a second time; the
     // per-sequence path already handles that case correctly, so the batched
     // graph stays single-rank rather than duplicating the reduction plumbing.
@@ -6870,26 +4142,9 @@ TSG_EXPORT int TSGgml_GlmForwardBatchedDecode(void * handle, int n, const int32_
 TSG_EXPORT int TSGgml_GlmResetChecked(void * handle)
 {
     glm_model * m = (glm_model *) handle;
-    if (!m || m->terminal_failure || !m->active_slot) return 0;
-    auto & slot = *m->active_slot;
-    slot.kda_restore_failed = true;
-    if (m->kda_snap.slot_id == slot.id) m->kda_snap.valid = false;
-    try
-    {
-        if (m->hp.g5n) slot_clear_recurrent(*m, slot);
-        slot.n_past = 0;
-        slot.kda_restore_failed = false;
-        return 1;
-    }
-    catch (const std::exception & error)
-    {
-        fprintf(stderr, "[glm] reset failed; slot remains unusable: %s\n", error.what());
-    }
-    catch (...)
-    {
-        fprintf(stderr, "[glm] reset failed with an unknown exception; slot remains unusable\n");
-    }
-    return 0;
+    if (!m || !m->active_slot) return 0;
+    m->active_slot->n_past = 0;
+    return 1;
 }
 
 TSG_EXPORT void TSGgml_GlmReset(void * handle)
@@ -6900,15 +4155,7 @@ TSG_EXPORT void TSGgml_GlmReset(void * handle)
 TSG_EXPORT int TSGgml_GlmRewind(void * handle, int n_past)
 {
     glm_model * m = (glm_model *) handle;
-    if (!m || m->terminal_failure || !m->active_slot || m->active_slot->kda_restore_failed || n_past < 0 || n_past > m->active_slot->n_past) return 0;
-    // The KDA recurrence cannot be rewound to an earlier position: a cached
-    // prefix is reusable only when the new prompt EXTENDS it (no rewind), and
-    // anything else must restart from zero with a cleared state.
-    if (m->hp.g5n && n_past != m->active_slot->n_past && n_past != 0) return 0;
-    if (m->hp.g5n && n_past == 0)
-    {
-        return TSGgml_GlmResetChecked(handle);
-    }
+    if (!m || !m->active_slot || n_past < 0 || n_past > m->active_slot->n_past) return 0;
     m->active_slot->n_past = n_past;
     return 1;
 }
@@ -6916,7 +4163,7 @@ TSG_EXPORT int TSGgml_GlmRewind(void * handle, int n_past)
 TSG_EXPORT int TSGgml_GlmSlotAlloc(void * handle)
 {
     glm_model * m = (glm_model *) handle;
-    if (!m || m->distributed()) return -1;
+    if (!m) return -1;
     glm_slot * s = slot_alloc(*m, /*admit=*/ true);
     return s ? s->id : -1;
 }
@@ -6924,7 +4171,7 @@ TSG_EXPORT int TSGgml_GlmSlotAlloc(void * handle)
 TSG_EXPORT int TSGgml_GlmSetActiveSlot(void * handle, int slot_id)
 {
     glm_model * m = (glm_model *) handle;
-    if (!m || m->distributed()) return 0;
+    if (!m) return 0;
     auto it = m->slots.find(slot_id);
     if (it == m->slots.end()) return 0;
     m->active_slot = it->second.get();
@@ -6934,7 +4181,7 @@ TSG_EXPORT int TSGgml_GlmSetActiveSlot(void * handle, int slot_id)
 TSG_EXPORT int TSGgml_GlmSlotFree(void * handle, int slot_id)
 {
     glm_model * m = (glm_model *) handle;
-    if (!m || m->distributed()) return 0;
+    if (!m) return 0;
     auto it = m->slots.find(slot_id);
     if (it == m->slots.end()) return 0;
     if (m->active_slot == it->second.get())
@@ -6997,17 +4244,9 @@ TSG_EXPORT int TSGgml_GlmSpecForward(void * handle, const int32_t * tokens, int 
                                      float * h_out, float * logits_out, int all_logits_rows)
 {
     glm_model * m = (glm_model *) handle;
-    if (!m || m->distributed() || !m->active_slot || m->active_slot->kda_restore_failed || n_tokens <= 0) return 0;
+    if (!m || !m->active_slot || n_tokens <= 0) return 0;
 
-    int ub = m->n_ubatch > 0 ? m->n_ubatch : 512;
-    // A fresh recurrent snapshot identifies a verification (or the accepted
-    // prefix replay after restore). Explicit --spec-draft values may exceed
-    // the decode arithmetic width. Split those windows into bounded graphs,
-    // retaining every hidden/logit row and the original rollback snapshot.
-    // Prefill has no snapshot at its current position and keeps its ubatch.
-    if (m->hp.g5n && m->kda_snap.valid && m->kda_snap.slot_id == m->active_slot->id &&
-        m->kda_snap.n_past == m->active_slot->n_past)
-        ub = std::min(ub, (int) TSG_PRECISION_DECODE_COLUMNS);
+    const int ub = m->n_ubatch > 0 ? m->n_ubatch : 512;
     const int64_t n_embd = m->hp.n_embd;
     const int64_t n_vocab = m->hp.n_vocab;
     int done = 0;
@@ -7065,272 +4304,7 @@ TSG_EXPORT int TSGgml_GlmMtpCatchUp(void * handle, const int32_t * tokens, int n
     return 1;
 }
 
-// ---------------------------------------------------------------------------
-// glm5next: KDA recurrent-state snapshot / restore for speculative decoding
-// ---------------------------------------------------------------------------
-//
-// A verify batch over a speculative window advances every KDA layer's conv
-// tail and delta-net state by the whole window, and unlike an MLA row that
-// state cannot be rewound by position: after a partial rejection the only way
-// back to "the accepted prefix, and nothing else" is a copy of the state from
-// before the verify. The managed side takes that copy (capture) right before
-// each verify, and on a partial rejection restores it, rewinds to the captured
-// position and re-forwards the accepted prefix - the same contract Qwen 3.5's
-// GatedDeltaNet and Qwen 3.8's trunk honour (SpecVerifyPersistsAcceptedKv=false).
-//
-// The copies are device-to-device on the device that owns each layer's state;
-// nothing crosses the host. On GLM-5.3-Flash that is ~150 MB per capture.
-
-#if defined(TSG_GGML_TEST_HOOKS)
-static thread_local int glm_test_kda_stage = 0, glm_test_kda_kind = 0;
-// Keep fixture-only entry points separate from the production iOS export list.
-#ifndef TSG_TEST_EXPORT
-#define TSG_TEST_EXPORT TSG_EXPORT
-#endif
-TSG_TEST_EXPORT void TSGgml_GlmTestKdaSnapshotFault(int stage, int kind)
-{
-    glm_test_kda_stage = stage;
-    glm_test_kda_kind = kind;
-}
-#endif
-static void glm_test_kda_fault(int stage)
-{
-#if defined(TSG_GGML_TEST_HOOKS)
-    if (glm_test_kda_stage == stage)
-    {
-        glm_test_kda_stage = 0;
-        if (glm_test_kda_kind == 1) throw std::bad_alloc();
-        throw 17;
-    }
-#else
-    (void) stage;
-#endif
-}
-
-/// Make sure the snapshot arena mirrors the active slot's state tensors (same
-/// shapes, same buffer types). All slots share one arena because their state
-/// tensors are allocated identically; a shape mismatch (defensive) rebuilds it.
-static bool kda_snapshot_ensure(glm_model & m, glm_slot & slot)
-{
-    glm_model::kda_snapshot & snap = m.kda_snap;
-    bool fits = !snap.ctxs.empty();
-    for (int r = 0; r < m.tp && fits; r++)
-    {
-        if (snap.conv[r].size() != slot.kda_conv[r].size() || snap.ssm[r].size() != slot.kda_ssm[r].size())
-        { fits = false; break; }
-        for (size_t il = 0; il < slot.kda_conv[r].size() && fits; il++)
-        {
-            ggml_tensor * a = slot.kda_conv[r][il], * b = snap.conv[r][il];
-            ggml_tensor * c = slot.kda_ssm[r][il],  * d = snap.ssm[r][il];
-            if ((a == nullptr) != (b == nullptr) || (c == nullptr) != (d == nullptr)) { fits = false; break; }
-            if (a && (!ggml_are_same_shape(a, b) || a->type != b->type
-                      || ggml_backend_buffer_get_type(a->buffer) != ggml_backend_buffer_get_type(b->buffer)))
-            { fits = false; break; }
-            if (c && (!ggml_are_same_shape(c, d) || c->type != d->type
-                      || ggml_backend_buffer_get_type(c->buffer) != ggml_backend_buffer_get_type(d->buffer)))
-            { fits = false; break; }
-        }
-    }
-    if (fits) return true;
-    snap.release();
-
-    // Group the mirrors by buffer type (one context + one buffer each), so a
-    // layer-split model gets one arena per device and TP one per rank.
-    std::vector<ggml_backend_buffer_type_t> bufts;
-    std::vector<size_t> counts;
-    auto group_of = [&](ggml_tensor * t) -> size_t
-    {
-        ggml_backend_buffer_type_t bt = ggml_backend_buffer_get_type(t->buffer);
-        for (size_t i = 0; i < bufts.size(); i++) if (bufts[i] == bt) return i;
-        bufts.push_back(bt);
-        counts.push_back(0);
-        return bufts.size() - 1;
-    };
-    for (int r = 0; r < m.tp; r++)
-    {
-        for (ggml_tensor * t : slot.kda_conv[r]) if (t) counts[group_of(t)]++;
-        for (ggml_tensor * t : slot.kda_ssm[r])  if (t) counts[group_of(t)]++;
-    }
-    if (bufts.empty())
-        return true;                         // nothing recurrent to mirror
-
-    snap.ctxs.assign(bufts.size(), nullptr);
-    snap.bufs.assign(bufts.size(), nullptr);
-    for (size_t g = 0; g < bufts.size(); g++)
-    {
-        ggml_init_params ip = { (counts[g] + 4) * ggml_tensor_overhead(), nullptr, true };
-        snap.ctxs[g] = ggml_init(ip);
-        if (!snap.ctxs[g]) { snap.release(); return false; }
-    }
-    for (int r = 0; r < m.tp; r++)
-    {
-        snap.conv[r].assign(slot.kda_conv[r].size(), nullptr);
-        snap.ssm[r].assign(slot.kda_ssm[r].size(), nullptr);
-        for (size_t il = 0; il < slot.kda_conv[r].size(); il++)
-        {
-            if (ggml_tensor * t = slot.kda_conv[r][il])
-            {
-                snap.conv[r][il] = ggml_dup_tensor(snap.ctxs[group_of(t)], t);
-                ggml_format_name(snap.conv[r][il], "snap_kconv.%d.%d", r, (int) il);
-            }
-            if (ggml_tensor * t = slot.kda_ssm[r][il])
-            {
-                snap.ssm[r][il] = ggml_dup_tensor(snap.ctxs[group_of(t)], t);
-                ggml_format_name(snap.ssm[r][il], "snap_kssm.%d.%d", r, (int) il);
-            }
-        }
-    }
-    for (size_t g = 0; g < bufts.size(); g++)
-    {
-        snap.bufs[g] = ggml_backend_alloc_ctx_tensors_from_buft(snap.ctxs[g], bufts[g]);
-        if (!snap.bufs[g])
-        {
-            fprintf(stderr, "[glm] KDA snapshot arena allocation failed (%s)\n", ggml_backend_buft_name(bufts[g]));
-            snap.release();
-            return false;
-        }
-    }
-    return true;
-}
-
-/// Wait for every backend so a device-to-device state copy neither races the
-/// graph that produced the state nor the graph that will consume it.
-static void kda_snapshot_sync(glm_model & m)
-{
-    for (int i = 0; i < m.n_backends; i++)
-        if (m.backends[i]) ggml_backend_synchronize(m.backends[i]);
-}
-
-/// Copy the active slot's KDA recurrent state into the snapshot arena and
-/// record the slot's position. Returns 1 on success. On glm-dsa proper (no
-/// recurrent state) only the position is recorded, so a restore is a rewind.
-static int glm_kda_state_capture(void * handle)
-{
-    glm_model * m = (glm_model *) handle;
-    if (!m || !m->active_slot) return 0;
-    glm_slot & slot = *m->active_slot;
-    glm_model::kda_snapshot & snap = m->kda_snap;
-    snap.valid = false;
-    glm_test_kda_fault(1);
-    if (m->hp.g5n)
-    {
-        if (!kda_snapshot_ensure(*m, slot)) return 0;
-        kda_snapshot_sync(*m);
-        for (int r = 0; r < m->tp; r++)
-        {
-            for (size_t il = 0; il < slot.kda_conv[r].size(); il++)
-            {
-                if (slot.kda_conv[r][il]) ggml_backend_tensor_copy(slot.kda_conv[r][il], snap.conv[r][il]);
-                if (slot.kda_ssm[r][il])  ggml_backend_tensor_copy(slot.kda_ssm[r][il],  snap.ssm[r][il]);
-            }
-        }
-        kda_snapshot_sync(*m);
-    }
-    snap.slot_id = slot.id;
-    snap.n_past = slot.n_past;
-    snap.valid = true;
-    return 1;
-}
-
-/// Copy the snapshot back into the active slot and rewind the slot to the
-/// captured position. Returns that position (>= 0), or -1 when there is no
-/// usable snapshot for the active slot (never taken, taken of another slot,
-/// invalidated by a reset/free, or the slot is already behind it).
-static int glm_kda_state_restore(void * handle)
-{
-    glm_model * m = (glm_model *) handle;
-    if (!m || !m->active_slot) return -1;
-    glm_slot & slot = *m->active_slot;
-    glm_model::kda_snapshot & snap = m->kda_snap;
-    if (!snap.valid || snap.slot_id != slot.id || snap.n_past > slot.n_past)
-    {
-        fprintf(stderr, "[glm] KDA state restore refused: no snapshot for slot %d at or before position %" PRId64 "\n",
-                slot.id, slot.n_past);
-        return -1;
-    }
-    if (m->hp.g5n)
-    {
-        // The arena was built against THIS slot's shapes (or an identical
-        // slot's). A mismatch means the slot was reallocated underneath the
-        // snapshot; a rebuilt arena would hold nothing, so refuse rather than
-        // restore zeros.
-        for (int r = 0; r < m->tp; r++)
-        {
-            if (snap.conv[r].size() != slot.kda_conv[r].size() ||
-                snap.ssm[r].size() != slot.kda_ssm[r].size() ||
-                slot.kda_ssm[r].size() != slot.kda_conv[r].size()) return -1;
-            for (size_t il = 0; il < slot.kda_conv[r].size(); il++)
-            {
-                ggml_tensor * a = slot.kda_conv[r][il], * b = snap.conv[r][il];
-                ggml_tensor * c = slot.kda_ssm[r][il],  * d = snap.ssm[r][il];
-                if ((a == nullptr) != (b == nullptr) || (c == nullptr) != (d == nullptr)) return -1;
-                if (a && !ggml_are_same_shape(a, b)) return -1;
-                if (c && !ggml_are_same_shape(c, d)) return -1;
-            }
-        }
-        kda_snapshot_sync(*m);
-        for (int r = 0; r < m->tp; r++)
-        {
-            for (size_t il = 0; il < slot.kda_conv[r].size(); il++)
-            {
-                if (slot.kda_conv[r][il])
-                {
-                    ggml_backend_tensor_copy(snap.conv[r][il], slot.kda_conv[r][il]);
-                    glm_test_kda_fault(2);
-                }
-                if (slot.kda_ssm[r][il])  ggml_backend_tensor_copy(snap.ssm[r][il],  slot.kda_ssm[r][il]);
-            }
-        }
-        kda_snapshot_sync(*m);
-    }
-    slot.n_past = snap.n_past;
-    return (int) snap.n_past;
-}
-
-// C ABI callers must receive a failure status even when arena allocation or
-// a backend state copy throws. A failed capture leaves live state untouched;
-// a failed restore may have copied only some layers and therefore poisons only
-// that slot until ResetChecked succeeds.
-TSG_EXPORT int TSGgml_GlmKdaStateCapture(void * handle)
-{
-    auto * m = (glm_model *) handle;
-    if (!m || m->distributed() || !m->active_slot || m->active_slot->kda_restore_failed) return 0;
-    try { return glm_kda_state_capture(handle); }
-    catch (const std::exception & error)
-    {
-        fprintf(stderr, "[glm] KDA capture failed: %s\n", error.what());
-    }
-    catch (...) { fprintf(stderr, "[glm] KDA capture failed with an unknown exception\n"); }
-    m->kda_snap.valid = false;
-    return 0;
-}
-
-TSG_EXPORT int TSGgml_GlmKdaStateRestore(void * handle)
-{
-    auto * m = (glm_model *) handle;
-    if (!m || m->distributed() || !m->active_slot || m->active_slot->kda_restore_failed) return -1;
-    try { return glm_kda_state_restore(handle); }
-    catch (const std::exception & error)
-    {
-        fprintf(stderr, "[glm] KDA restore failed; reset required: %s\n", error.what());
-    }
-    catch (...) { fprintf(stderr, "[glm] KDA restore failed with an unknown exception; reset required\n"); }
-    m->kda_snap.valid = false;
-    m->active_slot->kda_restore_failed = true;
-    return -1;
-}
-
 TSG_EXPORT void TSGgml_GlmFree(void * handle)
 {
     delete (glm_model *) handle;
-}
-
-// Stage whose host samples (default 0). Set before the first forward; every
-// node must pass the same value. Returns 1 on success, 0 when not a pipeline.
-TSG_EXPORT int TSGgml_GlmSetPipelineDriver(void * handle, int driver)
-{
-    auto * m = (glm_model *) handle;
-    if (!m || !m->pipeline.active() || driver < 0 || driver >= m->pipeline.nodes) return 0;
-    m->pipeline.driver = driver;
-    return 1;
 }
