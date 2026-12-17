@@ -861,6 +861,8 @@ namespace TensorSharp.Models
                 double expertsSeconds = phases.Elapsed.TotalSeconds;
                 StartHostWarm();
                 PreReplicateNormWeights();
+                // A multi-node pipeline's nodes agree whether its prompts pipeline over them (PipelinedPrompt.cs).
+                AgreeOnNodePipelinedPrompts();
                 Console.WriteLine($"  Placement: {_mesh.Describe()} (shared decoder runtime).");
                 Console.WriteLine($"  Load phases: devices {meshSeconds:F1}s, weights mapped and read {weightsSeconds - meshSeconds:F1}s, " +
                     $"resident {residencySeconds - weightsSeconds:F1}s, caches {cachesSeconds - residencySeconds:F1}s" +
@@ -2229,6 +2231,8 @@ namespace TensorSharp.Models
             ReleaseGraphBlockDraft();
             DisposeRecurrentStates();
             DropPendingMedia();
+            _nodeRowsLanding?.Dispose();
+            _nodeRowsLanding = null;
             // The executors' own resources (a CUDA executor's doorbell, staging arena, page-locked ranges of the mappings and
             // its last route counts) go before the routing profile is saved and the tiers and mappings are released.
             foreach (TensorSharp.Graph.IGraphExecutor executor in _graphExecutors.Values)

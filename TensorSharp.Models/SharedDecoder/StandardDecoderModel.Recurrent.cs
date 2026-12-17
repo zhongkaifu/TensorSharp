@@ -331,7 +331,10 @@ namespace TensorSharp.Models
             // Each device's copies zeroed where they live (a layer split's stages too: the backend's own memset), the host values
             // cleared beside them: nothing uploaded. A ggml layer split had cleared and uploaded every state whole for each new
             // request, ~25 ms of GLM-5.3 Flash's prompt step on ggml_cuda over four A40s and 60-88 ms on ggml_vulkan (design §7.9).
-            if (!DeviceStateZeroDisabledForTests && LayerSplitGroup == null && GraphExecutor is IHostStateGraphExecutor zeroing
+            // A node of a multi-node pipeline as graphs keeps its local stages' copies in its own process's caches as a local
+            // layer split does: its states too (S10b D94: GLM-5.3 Flash over two nodes of two A40s, 24-60 ms of every request's
+            // slot on each node, the driver waiting for the slower).
+            if (!DeviceStateZeroDisabledForTests && (LayerSplitGroup == null || RunsNodeGraphs) && GraphExecutor is IHostStateGraphExecutor zeroing
                 && TryResetCachedHostStates(states, zeroing.TryZeroDeviceCopies))
             {
                 DeviceStateZeroResets++;

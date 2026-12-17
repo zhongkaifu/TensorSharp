@@ -89,7 +89,10 @@ namespace TensorSharp.Models
         /// The experts were bound by the first step that read them, copied out of the mapping one stack after another: 31.5 s
         /// of V4's warm-up's first decode step (2.7 GiB/s), and the process kept those 86 GiB of mapped pages resident for its
         /// life (the legacy: 2.2 GiB resident). A stack no file holds as it is (a converted copy) is written from its host
-        /// bytes; a layer on the host, an expert tier, tensor parallelism and a distributed layer split keep their own residency.
+        /// bytes; a layer on the host, an expert tier and tensor parallelism keep their own residency. A node of a multi-node layer
+        /// split uploads the experts of its own layers to its own devices so too (S10b, D91): bound by the first step instead,
+        /// GLM-5.3 Flash UD-Q3_K_XL over two nodes of two A40s took 46-80 s of the warm-up's first decode step and kept 65 GB of
+        /// the model's mapped pages resident on every node for its life (the legacy's node: 1.9 GB peak).
         /// </summary>
         private void UploadDeviceWeights()
         {
@@ -118,11 +121,12 @@ namespace TensorSharp.Models
 
         /// <summary>The routed-expert stacks the discrete GGML devices keep whole, each on the device that runs its layer: none
         /// for a layer the plan or <c>--n-cpu-moe</c> leaves on the host, an expert tier (<see cref="_tierExperts"/>: its
-        /// slots hold the device's share), tensor parallelism or a distributed layer split.</summary>
+        /// slots hold the device's share) or tensor parallelism. A node of a multi-node layer split holds only its own layers'
+        /// experts (the others' are not loaded), each on its local stage's device (PreloadRankForWeight).</summary>
         private void CollectDeviceExperts(List<GgmlWeightFile> weights, List<string> paths)
         {
             if (_backend is not (BackendType.GgmlCuda or BackendType.GgmlVulkan) || !_anyMoe || _gguf == null || _tierExperts != null
-                || _mesh.TensorParallel > 1 || LayerSplitGroup != null)
+                || _mesh.TensorParallel > 1)
                 return;
             var pathIndex = new Dictionary<string, int>(StringComparer.Ordinal);
             // The trunk's layers and the draft layers after them (a NextN block's experts: left to the first draft step's binding,

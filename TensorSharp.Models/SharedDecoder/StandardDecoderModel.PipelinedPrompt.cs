@@ -37,25 +37,64 @@ namespace TensorSharp.Models
         /// one stage at most and on ggml_cuda only (its ranked run of whole-layer stages runs that stage's host-expert pauses on
         /// the stage's own thread while the other devices work: DeepSeek V4.1 over four A40s with <c>--n-cpu-moe 2</c>, a 4K
         /// prompt in 6.5 s one stage after another and 5.4 s pipelined, against the legacy engine's 5.7 s), and two chunks at
-        /// least. Direct CUDA's stages pipeline too (its tensor executor's runs return with their device work queued).
+        /// least. Direct CUDA's stages pipeline too (its tensor executor's runs return with their device work queued). A node of
+        /// a multi-node pipeline as graphs pipelines over every node's stages where every node can (<see cref="_nodesPipelinePrompts"/>).
         /// </summary>
         private bool PipelinesPrompt(int count)
         {
-            if (!PipelinedPromptEnabled || PipelinedPromptDisabledForTests || _mesh == null || _mesh.Stages < 2 || _rankGraphs || _mesh.TensorParallel > 1) return false;
-            if (LayerSplitGroup?.NodeCount > 1 || HasPendingMedia || _pendingPositionTable != null || _followPlainPrompt) return false;
+            if (!PipelinedPromptEnabled || PipelinedPromptDisabledForTests || _mesh == null || _rankGraphs || _mesh.TensorParallel > 1) return false;
+            // A node of a multi-node pipeline: what only a node knows (its executor, its host experts) was voted at load, so every
+            // node decides alike from what the driver mirrors to them all (the step's rows, media, adapter).
+            if (IsMultiNodePipeline ? !_nodesPipelinePrompts : _mesh.Stages < 2) return false;
+            if (HasPendingMedia || _pendingPositionTable != null || _followPlainPrompt) return false;
             if (StepAdapter != null) return false;
-            if (AnyExpertLayerOffloaded() && (_backend != BackendType.GgmlCuda || StagesWithOffloadedExperts() > 1)) return false;
+            if (!IsMultiNodePipeline && !StagesPipelineHostExperts()) return false;
             int chunk = PipelinedChunkRows(count);
             if (count <= chunk || chunk > _maxSequenceStepRows) return false;
             if (GraphExecutor is not { } executor || GraphUnsupportedReason() != null) return false;
             bool ggml = executor is IRankedGraphExecutor && _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan;
-            bool cuda = _backend == BackendType.Cuda && executor is TensorGraphExecutor;
+            bool cuda = _backend == BackendType.Cuda && executor is TensorGraphExecutor && !IsMultiNodePipeline;
             return ggml || cuda || (PipelinedPromptForTests && executor is TensorGraphExecutor);
         }
 
         /// <summary>Whether a plain prompt of <paramref name="rows"/> rows would run pipelined over this model's whole-layer stages
         /// (a family's warm-up sized to the steps its prompts take).</summary>
         private protected bool PromptPipelines(int rows) => PipelinesPrompt(rows);
+
+        /// <summary>Whether this process's stages run a prompt's chunks pipelined with their host experts: none, or on ggml_cuda
+        /// in one stage at most (<see cref="PipelinesPrompt"/>).</summary>
+        private bool StagesPipelineHostExperts()
+            => !AnyExpertLayerOffloaded() || (_backend == BackendType.GgmlCuda && StagesWithOffloadedExperts() <= 1);
+
+        /// <summary>
+        /// Whether every node of this multi-node pipeline as graphs runs long plain prompts pipelined over all the nodes' stages
+        /// (<see cref="RunPipelinedChunks"/>: each node its own stages' wavefronts, the chunks crossing the network as they leave
+        /// its last stage), voted at load (<see cref="AgreeOnNodePipelinedPrompts"/>): a node whose stages could not, and nodes
+        /// that disagree on <c>TS_PIPELINED_PROMPT</c> / <c>TS_PIPELINED_CHUNK</c>, run every prompt step whole through the
+        /// nodes, as before. The nodes must take the same chunks, or they wait on hand-offs of other sizes.
+        /// </summary>
+        private bool _nodesPipelinePrompts;
+
+        /// <summary>
+        /// Once, at load, on every node of a multi-node pipeline (each node constructs its model): what only a node knows of
+        /// whether it can pipeline a prompt - its stages run as graphs on one device each, on a GGML executor that runs a
+        /// wavefront's stages together (or the managed executor, where a test asks: <see cref="PipelinedPromptForTests"/>), with
+        /// their host experts in one stage at most - and its pipelining switches, voted over the nodes. Direct CUDA's chunks
+        /// follow each process's device room (CudaPipelinedChunkRows), so its nodes keep whole steps.
+        /// </summary>
+        private void AgreeOnNodePipelinedPrompts()
+        {
+            _nodesPipelinePrompts = false;
+            if (!IsMultiNodePipeline || LayerSplitGroup is not INestedTensorParallelGroup nested) return;
+            IGraphExecutor executor = GraphExecutor;
+            bool here = PipelinedPromptEnabled && _mesh != null && !_rankGraphs && _mesh.TensorParallel == 1 && RunsNodeGraphs
+                && StagesPipelineHostExperts()
+                && ((executor is IRankedGraphExecutor && _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan)
+                    || (executor is TensorGraphExecutor && _backend != BackendType.Cuda));
+            bool agreed = NodesAgree(nested, LayerSplitGroup.NodeCount,
+                $"pipelined prompts|{here}|{PipelinedChunkChosen}|{PipelinedChunkTokensDefault}", withModel: false);
+            _nodesPipelinePrompts = here && agreed;
+        }
 
         /// <summary>The whole-layer stages holding a layer whose routed experts run on the host.</summary>
         private int StagesWithOffloadedExperts()
@@ -202,12 +241,21 @@ namespace TensorSharp.Models
         /// request's slot (its own delta), capacity ensured by the caller, which sets the lengths and the device-written flags once
         /// every wavefront ran. Each prompt is pieces of <see cref="PipelinedChunkRows"/> (of all the prompts' rows) rows from its start, the prompts' pieces
         /// one after another a pipeline (a stage takes them in that order, so each prompt's pieces in theirs).
+        /// <para>On a node of a multi-node pipeline the stages are this node's, in its own wavefronts: its first stage takes each
+        /// chunk from the previous node (unless it embeds), its last stage hands each chunk on to the next node as the wavefront
+        /// that ran it ends (unless it runs the head), the chunks in order. The previous node hands chunk k on as its wavefront
+        /// k + (its stages - 1) ends and this node takes it in its wavefront k, so every node's stages work on their chunks at once,
+        /// as one process's do, the network between two nodes' stages a hand-off at each wavefront's end (NodePipeline's protocol,
+        /// a chunk's rows a hand-off). A chunk's steps are the ones the chunk after chunk would take on one process.</para>
         /// </summary>
         private void RunPipelinedChunks(IReadOnlyList<PipelinedPrompt> prompts)
         {
             int total = 0;
             foreach (PipelinedPrompt prompt in prompts) total += prompt.Count;
             int chunk = PipelinedChunkRows(total), stages = _mesh.Stages;
+            // A node of a multi-node pipeline (NodePipeline): its first stage's chunks come from the previous node, and its last
+            // stage's go to the next one, where another node runs the head.
+            bool receives = ReceivesNodeStage, sends = SendsNodeStage;
             var pieceOf = new List<(int Prompt, int From)>();
             for (int p = 0; p < prompts.Count; p++)
                 for (int from = 0; from < prompts[p].Count; from += chunk) pieceOf.Add((p, from));
@@ -215,7 +263,9 @@ namespace TensorSharp.Models
             if (!_pipelinedNoted)
             {
                 _pipelinedNoted = true;
-                Console.WriteLine($"  {Config.Architecture}: long prompts pipeline over the {stages} whole-layer stages in chunks ({chunk} rows for this one; TS_PIPELINED_CHUNK sets them; TS_PIPELINED_PROMPT=0 runs them one after another).");
+                Console.WriteLine($"  {Config.Architecture}: long prompts pipeline over the {stages} whole-layer stages" +
+                    (IsMultiNodePipeline ? $" of this node and the other nodes' stages" : "") +
+                    $" in chunks ({chunk} rows for this one; TS_PIPELINED_CHUNK sets them; TS_PIPELINED_PROMPT=0 runs them one after another).");
             }
             PrepareHeadLayout();
             MarkDrafterWeights();
@@ -257,6 +307,7 @@ namespace TensorSharp.Models
                             (int p, int from0) = pieceOf[t - s];
                             (int[] tokens, int count, int baseStart, Slot bound) = prompts[p];
                             int rows = Math.Min(chunk, count - from0), start = baseStart + from0;
+                            int chunkRows = rows, chunkStart = start;
                             int[] chunkTokens = tokens.AsSpan(from0, rows).ToArray();
                             Slot slot = bound ?? SnapshotActiveFields();
                             var slots = new[] { slot };
@@ -286,12 +337,23 @@ namespace TensorSharp.Models
                                     _stageReplay = (plan.Starts, null);
                             }
                             EnterStage(s);
+                            float[] receivedExtra = null;
                             if (s == 0)
                             {
-                                if (bound == null) BeginRotaryPositions(start, rows);
-                                long t0 = Stopwatch.GetTimestamp();
-                                inputs[i] = EmbedStep(chunkTokens);
-                                _embTicks += Stopwatch.GetTimestamp() - t0;
+                                // (The chunk's own rows: a node after the replay layer runs the kept rows of them.)
+                                if (bound == null) BeginRotaryPositions(chunkStart, chunkRows);
+                                if (receives)
+                                {
+                                    // The previous node's hand-off of this chunk (its last stage ran it in an earlier wavefront).
+                                    StepTokens = chunkTokens;
+                                    (inputs[i], carries[i], receivedExtra) = ReceiveNodeRows(rows);
+                                }
+                                else
+                                {
+                                    long t0 = Stopwatch.GetTimestamp();
+                                    inputs[i] = EmbedStep(chunkTokens);
+                                    _embTicks += Stopwatch.GetTimestamp() - t0;
+                                }
                             }
                             else if (onDevice[s - 1] != null)
                             {
@@ -317,8 +379,8 @@ namespace TensorSharp.Models
                             var request = new GraphRequest { LastRowLogits = false, PromptChunks = MarksPromptChunks(true, counts[i]) };
                             PrepareWrites(slots, starts[i]);
                             steps[i] = new GraphStep(this, rows, slots, new[] { 0 }, counts[i], starts[i], false, false, record: true);
-                            outputs[i] = EmitStep(steps[i], inputs[i], request, from, to, s == stages - 1, carries[i],
-                                s > 0 && extras[i] == null ? handedExtra[s - 1] : null, extras[i], s > 0 ? extraLayouts[s - 1] : null);
+                            outputs[i] = EmitStep(steps[i], inputs[i], request, from, to, s == stages - 1 && !sends, carries[i],
+                                s > 0 && extras[i] == null ? handedExtra[s - 1] : receivedExtra, extras[i], s > 0 ? extraLayouts[s - 1] : null);
                             _stageReplay = null;
                             plans[i] = steps[i].Build(replayable: false, reorder: false);
                             GraphBuilds++;
@@ -340,7 +402,14 @@ namespace TensorSharp.Models
                         {
                             int s = first + i;
                             EnterStage(s);
-                            if (s == stages - 1) continue;
+                            if (s == stages - 1)
+                            {
+                                // This node's last stage hands its chunk on to the next node (it does not run the head).
+                                if (sends)
+                                    SendNodeStage(plans[i].Outputs[outputs[i].Hidden], outputs[i].CarryAt > 0 ? plans[i].Outputs[outputs[i].CarryAt - 1] : null,
+                                        outputs[i].ExtraAt > 0 ? plans[i].Outputs[outputs[i].ExtraAt - 1] : null, handedRows[i]);
+                                continue;
+                            }
                             bool extraKept = _handed != null && s < _handed.Length && _handed[s].Extra != null;
                             handedExtra[s] = outputs[i].ExtraAt > 0 && !extraKept ? (float[])plans[i].Outputs[outputs[i].ExtraAt - 1].Clone() : null;
                             (onDevice[s], onDeviceCarry[s], onDeviceExtra[s], extraLayouts[s]) = HandOffStageAll(s, handedRows[i]);

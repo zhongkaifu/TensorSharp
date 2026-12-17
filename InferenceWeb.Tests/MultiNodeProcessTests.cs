@@ -5,9 +5,13 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using TensorSharp;
+using TensorSharp.GGML;
 using TensorSharp.Models;
+using TensorSharp.Runtime.Scheduling;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -80,6 +84,156 @@ public sealed class MultiNodeProcessTests(ITestOutputHelper output) : IDisposabl
         Array.Fill(ones, 1);
         return new MultiNodeHarness.Spec(path, backend, "ls", ones, (int[])ones.Clone(), MultiNodeHarness.LoopbackPeers(nodes),
             DeepSeekGoldens.CaseKvDtype, yoco);
+    }
+
+    // ---------------------------------------------------------------- ggml_cuda processes (S10b)
+
+    /// <summary>
+    /// A prompt over two ggml_cuda processes of one stage each pipelines over the nodes (S10b, D90: each process its own
+    /// wavefronts, a 16-row chunk crossing to the next process as it leaves the first's stage; before, the prompt ran whole
+    /// through one process and then the other) and answers as one device taking the same chunks one after another, bit for
+    /// bit: the refill route (a prompt in one Forward call), then three greedy steps; with YOCO the node holding the replay
+    /// layer cuts each chunk's rows.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APipelinedPromptOverProcessesIsOneDeviceChunkAfterChunkOnGgmlCuda(bool yoco)
+    {
+        int chunk = MultiNodeGraphPipelineTests.PipelinedChunk;
+        MultiNodeHarness.Spec nodes = LayerSplit("v41/decode", BackendType.GgmlCuda, yoco) with { PromptChunk = chunk };
+        int[] prompt = DeepSeekGoldens.Tokens(100, 0x7F4A7C15u);
+        List<float[]> one;
+        using (MultiNodeHarness.Settings(nodes))
+        {
+            try
+            {
+                using ModelBase model = DeepSeek41Architecture.CreateRuntimeModel(nodes.Model, nodes.Backend);
+                ((StandardDecoderModel)model).PromptChunkTokensForTests = chunk;
+                one = MultiNodeGraphPipelineTests.PipelinedPromptScript(model, prompt, slots: false, whole: false);
+            }
+            finally { Reset(); }
+        }
+        int wavefronts = -1;
+        List<float[]> placed;
+        string log;
+        try
+        {
+            placed = MultiNodeHarness.RunWithWorkerProcesses(nodes, _dir, driver =>
+            {
+                List<float[]> rows = MultiNodeGraphPipelineTests.PipelinedPromptScript(driver, prompt, slots: false, whole: true);
+                wavefronts = ((StandardDecoderModel)driver).PipelinedWavefronts;
+                return rows;
+            }, out log);
+        }
+        finally { Reset(); }
+        output.WriteLine(log);
+        // The driver's one stage runs a wavefront a chunk.
+        Assert.Equal((prompt.Length - 1 + chunk - 1) / chunk, wavefronts);
+        Assert.Equal(one.Count, placed.Count);
+        for (int i = 0; i < one.Count; i++)
+            Assert.True(one[i].AsSpan().SequenceEqual(placed[i]),
+                $"v41{(yoco ? "@yoco" : "")} on ggml_cuda: logits {i} differ (max |d| {one[i].Zip(placed[i], (a, b) => Math.Abs(a - b)).Max():E2})");
+        output.WriteLine($"v41{(yoco ? "@yoco" : "")} on ggml_cuda over 2 processes: a {prompt.Length}-token prompt in {wavefronts} wavefronts, " +
+            $"{one.Count} logit rows bit-equal to one device's chunks one after another");
+    }
+
+    /// <summary>
+    /// Each ggml_cuda process of a multi-node layer split uploads the routed experts of its own layers at load, read from the
+    /// model files (S10b, D91): before any step every MoE layer the driver owns holds its stacks on the device, and it holds
+    /// none of the other node's layers. Before, a node's experts were bound by the first step that read them, copied out of
+    /// the mapping (GLM-5.3 Flash over two nodes of two A40s: 46-80 s of the warm-up's first step, 65 GB of mapped pages
+    /// resident for the process's life).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void EachProcessUploadsItsOwnLayersExpertsAtLoadOnGgmlCuda()
+    {
+        MultiNodeHarness.Spec nodes = LayerSplit("v41/decode", BackendType.GgmlCuda, yoco: false);
+        int owned = 0, resident = 0, foreign = 0;
+        string log;
+        try
+        {
+            MultiNodeHarness.RunWithWorkerProcesses(nodes, _dir, driver =>
+            {
+                var family = (StandardDecoderModel)driver;
+                LayerSplitPlan plan = family.LayerPlanForTests;
+                for (int layer = 0; layer < driver.Config.NumLayers; layer++)
+                {
+                    (IntPtr Data, long Bytes)[] stacks = family.LayerExpertStacksForTests(layer);
+                    if (!plan.Owns(layer))
+                    {
+                        if (stacks.Length > 0) foreign++;
+                        continue;
+                    }
+                    if (stacks.Length == 0) continue;   // a dense layer
+                    owned++;
+                    if (stacks.All(s => GgmlBasicOps.HasResidentDeviceCopy(s.Data, s.Bytes))) resident++;
+                }
+                return 0;
+            }, out log);
+        }
+        finally { Reset(); }
+        output.WriteLine(log);
+        output.WriteLine($"driver node: {owned} MoE layers of its own, {resident} with their experts resident at load; {foreign} of the other node's loaded");
+        Assert.True(owned > 0, "the driver owns no MoE layer: the check would not show anything");
+        Assert.Equal(owned, resident);
+        Assert.Equal(0, foreign);
+    }
+
+    /// <summary>
+    /// A request on a recycled slot over two ggml_cuda processes (GLM-5.3 Flash's runtime family, one stage a process) has its
+    /// KDA states zeroed on each process's devices, as one process's layer split does (S10b, D94), and answers as the request
+    /// on the fresh slot before it, bit for bit. Before, a node cleared its states on the host and rewrote every device copy for
+    /// each new request: GLM-5.3 Flash over two nodes of two A40s, 24-60 ms of every request's slot on each node.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ARecycledSlotsStatesAreZeroedOnEachProcesssDevicesOnGgmlCuda()
+    {
+        Directory.CreateDirectory(_dir);
+        string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
+        var nodes = new MultiNodeHarness.Spec(path, BackendType.GgmlCuda, "ls", new[] { 1, 1 }, new[] { 1, 1 },
+            MultiNodeHarness.LoopbackPeers(2), Glm5NextRuntimeGoldensTests.CacheDtype(BackendType.GgmlCuda), Yoco: false, Glm: true);
+        int[] prompt = Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray();
+        int zeroed = -1, pooled = -1;
+        List<float[]> first, second;
+        string log;
+        try
+        {
+            (first, second) = MultiNodeHarness.RunWithWorkerProcesses(nodes, _dir, driver =>
+            {
+                var family = (StandardDecoderModel)driver;
+                var unified = (IUnifiedBatchModel)driver;
+                List<float[]> Request(string id)
+                {
+                    unified.EnsureSequenceSlot(id, 64);
+                    var logits = new float[1][];
+                    Assert.True(unified.TryForwardUnified(new[] { id }, new[] { prompt }, new[] { 0 }, logits));
+                    var trace = new List<float[]> { (float[])logits[0].Clone() };
+                    int length = prompt.Length;
+                    for (int t = 0; t < 4; t++)
+                    {
+                        int next = Array.IndexOf(logits[0], logits[0].Max());
+                        Assert.True(unified.TryForwardUnified(new[] { id }, new[] { new[] { next } }, new[] { length++ }, logits));
+                        trace.Add((float[])logits[0].Clone());
+                    }
+                    family.OnSequenceReleased(id);
+                    return trace;
+                }
+                List<float[]> a = Request("a");
+                pooled = family.SlotPoolForTests.Pooled;
+                List<float[]> b = Request("b");
+                zeroed = family.DeviceStateZeroResets;
+                return (a, b);
+            }, out log);
+        }
+        finally { Reset(); }
+        output.WriteLine(log);
+        output.WriteLine($"g5n on ggml_cuda over 2 processes: {pooled} slot(s) pooled after the first request, {zeroed} reset(s) zeroed on the driver's devices");
+        Assert.Equal(1, pooled);
+        Assert.True(zeroed >= 1, "the recycled slot's states were not zeroed on the driver process's devices");
+        Assert.Equal(first.Count, second.Count);
+        for (int i = 0; i < first.Count; i++)
+            Assert.True(first[i].AsSpan().SequenceEqual(second[i]), $"row {i} of the request on the recycled slot differs from the first request's");
     }
 
     /// <summary>A multi-node layer split of single-stage nodes, each node its own process, on ggml-cpu: the GGML executor's stage

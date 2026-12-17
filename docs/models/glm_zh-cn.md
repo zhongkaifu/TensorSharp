@@ -699,12 +699,12 @@ M5 上 MLX 的 F32 乘积会舍入为 TF32，因此其合成门槛带有一项�
 使用旧引擎（`GlmDsaModel`）。没有任何选项、开关或环境变量可以选择引擎。保留通道上的加载会打印一次：
 
 ```
-Note: GLM-5.3-Flash on --backend ggml_cuda runs on its previous engine until the shared runtime passes this lane's remaining checks (multi-node tensor parallelism and layer split not run (D56)).
+Note: GLM-5.3-Flash on --backend ggml_cuda runs on its previous engine until the shared runtime passes this lane's remaining checks (the time to the first token over the nodes (D94)).
 ```
 
 | 通道 | 旧引擎 | 未通过的检查 |
 |---|---|---|
-| 多节点 `ggml_cuda`（`--tp-node-id` / `--tp-peers`、多节点 `--layer-split`） | 原生执行器的分布式阶段与 rank | 运行时上的多节点张量并行与层切分尚未运行（D56） |
+| 多节点 `ggml_cuda`（`--tp-node-id` / `--tp-peers`、多节点 `--layer-split`） | 原生执行器的分布式阶段与 rank | 跨节点的首 token 时延（D94）：在两个各带两张 A40 的节点上，约 512 token 提示为旧引擎的 1.03 倍，短提示为 1.10 倍，界限为 1.02 倍 + 5 ms；prefill、decode、质量与贪心流均已通过（S10b 阶段） |
 
 `--backend ggml_vulkan` 此前也因贪心流保留在原生整模型执行器上：与旧引擎自身记录相比，最宽的首次分岔为 0.5724 nat，
 记录为 0.448，起因是第 19-23 层 router top-8 的近似平局（间隔低至 5e-5；设计 D48、D69）。2026-12-16 用户豁免了这一差异，
