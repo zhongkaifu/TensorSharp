@@ -10,7 +10,7 @@
 // GLM-5.2 is 226 GiB of weights, so on the GGML backends the trunk, the draft
 // block and both KV caches live inside ggml_ops_glm_dsa.cpp and the managed
 // side is a marshalling layer. The three entry points below mirror the per-op
-// implementations in GlmDsaModel.Mtp.cs exactly; what differs is that the
+// implementations in GlmDsaModel.Speculative.cs exactly; what differs is that the
 // native side keeps everything device-resident, so a verify batch is ONE graph
 // over the whole speculative window and drafting never round-trips the hidden
 // state through host memory except at the interface boundary the shared
@@ -44,8 +44,7 @@ namespace TensorSharp.Models
             var options = SpeculationOptions.FromEnvironment();
             // N-gram drafting uses the trunk's verify/rollback path and no
             // learned weights. Loading NextN would consume VRAM for a block
-            // that the selected algorithm cannot call (or print a misleading
-            // standard-decode fallback notice on glm5next).
+            // that the selected algorithm cannot call.
             return options.Enabled && !string.Equals(options.SpeculatorName,
                 SpeculatorRegistry.NGram, StringComparison.OrdinalIgnoreCase);
         }

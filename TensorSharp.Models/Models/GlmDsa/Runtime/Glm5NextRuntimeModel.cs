@@ -15,9 +15,9 @@ namespace TensorSharp.Models
 {
     /// <summary>
     /// GLM-5.3 Flash (GGUF <c>glm5next</c> / <c>glm5-next</c>) on the shared decoder runtime (docs/design/glm53flash-unified.md,
-    /// stage S2): the text trunk of the legacy <see cref="GlmDsaModel"/> (its native executor <c>ggml_ops_glm_dsa.cpp</c>
-    /// <c>build_g5n</c>, the oracle until stage S11) as graph programs every executor plugin runs: on one device, as whole-layer
-    /// stages, or as tensor-parallel ranks (stage S8, Glm5NextRuntimeModel.TensorParallel.cs).
+    /// stage S2): the text trunk of the deleted legacy engine (the native executor's <c>build_g5n</c>, the oracle its frozen
+    /// goldens keep) as graph programs every executor plugin runs: on one device, as whole-layer stages, or as tensor-parallel
+    /// ranks (stage S8, Glm5NextRuntimeModel.TensorParallel.cs).
     /// <list type="bullet">
     /// <item><b>Sinkhorn hyper-connections</b> (<see cref="StandardDecoderModel.SinkhornHyperConnections"/>, <c>hc</c> streams):
     /// every block reads its gates from the streams entering it, collapses them by its pre gate and writes back through its post
@@ -39,8 +39,7 @@ namespace TensorSharp.Models
     /// (stage S5, design §3.8, Glm5NextRuntimeModel.NextN.cs): the shared NextN head (StandardDecoderModel.Draft.cs) drafts with
     /// it, one plain-residual MLA + pooled-DSA + MoE layer whose K = V rows and indexer rows live in the request's slot. It loads
     /// only when the operator's speculation drafts with a per-token head (decision D25); otherwise the model is the trunk alone.
-    /// The <c>glm5next</c> descriptor still builds the legacy model; this family is built through
-    /// <see cref="GlmDsaArchitecture.CreateRuntimeModel"/> (tests) until stage S10 switches the descriptor.
+    /// The <c>glm5next</c> descriptor (<see cref="GlmDsaArchitecture.FlashDescriptor"/>) builds this family.
     /// </summary>
     internal sealed partial class Glm5NextRuntimeModel : StandardDecoderModel
     {
@@ -103,7 +102,7 @@ namespace TensorSharp.Models
             _draftsWithNextN = (speculation ?? SpeculationOptions.Disabled).DraftsWith(DraftHeadKind.PerToken);
             _kdaVerifySnapshots = kdaVerifySnapshotsForTests;
             string fileArch = _gguf.GetString("general.architecture") ?? FamilyId;
-            if (!GlmDsaModel.IsFlashArchitecture(fileArch))
+            if (!GlmDsaArchitecture.IsFlashArchitecture(fileArch))
             {
                 Dispose();
                 throw new NotSupportedException($"{Family} serves glm5next checkpoints, not '{fileArch}'.");

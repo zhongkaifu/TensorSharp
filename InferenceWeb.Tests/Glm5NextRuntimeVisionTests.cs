@@ -589,48 +589,6 @@ public sealed class Glm5NextRuntimeVisionTests(ITestOutputHelper output) : IDisp
         Assert.Equal(coldB1, b1.Output);
     }
 
-    /// <summary>
-    /// A tower loaded on ggml_metal after the legacy encoder was loaded and disposed gives the rows the same tower gave before
-    /// (bit for bit). The legacy encoder leaves its native device-copy cache entries behind (its tensors freed without their
-    /// wrapped buffers released); bound by address and size alone, a later weight allocated at a freed address read the freed
-    /// pages (the tower's rows 0.6 relative L2 off at the production widths, before NetworkWeights dropped stale copies at load).
-    /// Tensors of a few MB (the medium tower here: blocks of 1024) are page-aligned and wrapped, as the real tower's are. The
-    /// legacy's own drift on reload is printed (its defect; it is not fixed, D12).
-    /// </summary>
-    [GgmlFact(BackendType.GgmlMetal)]
-    public void ATowerLoadedAfterTheLegacyEncoderWasFreedKeepsItsRows()
-    {
-        string path = QwenVLSyntheticMmprojBuilder.WriteGlmOcr(Path.Combine(_dir, "medium.gguf"), new QwenVLSyntheticMmprojBuilder.GlmOcrSpec
-        {
-            Hidden = 1024, Heads = 16, Intermediate = 4096, Blocks = 2, ProjectionDim = 1024, MergerIntermediate = 1024, GateUpStd = 1f,
-        });
-        var allocator = new TensorSharp.GGML.GgmlAllocator(new TensorSharp.GGML.GgmlContext([0], TensorSharp.GGML.GgmlBackendType.Metal), 0);
-        float[] pixels = Glm5NextVisionGoldens.Wide.Pixels();
-        int h = Glm5NextVisionGoldens.Wide.Height, w = Glm5NextVisionGoldens.Wide.Width;
-        float[] Tower()
-        {
-            using var tower = QwenVLVisionTower.FromGlmOcr(path, allocator, BackendType.GgmlMetal);
-            using Tensor rows = tower.Encode(pixels, h, w);
-            return rows.GetElementsAsFloat(checked((int)rows.ElementCount()));
-        }
-        float[] Legacy()
-        {
-            using var legacy = new GlmNextVisionEncoder(path, allocator);
-            using Tensor rows = legacy.Encode(pixels, h, w);
-            return rows.GetElementsAsFloat(checked((int)rows.ElementCount()));
-        }
-        float[] t0 = Tower(), l1 = Legacy(), t1 = Tower(), l2 = Legacy(), t2 = Tower();
-        var first = Glm5NextVisionGoldens.TowerDistance(new[] { l1 }, new[] { t0 }, 1024);
-        var legacyAgain = Glm5NextVisionGoldens.TowerDistance(new[] { l1 }, new[] { l2 }, 1024);
-        output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"tower vs the legacy's first load: summed 1-cos {first.Summed:E3}, relL2 {first.WorstRelL2:E3}; the legacy reloaded vs its first load: " +
-            $"summed 1-cos {legacyAgain.Summed:E3}, relL2 {legacyAgain.WorstRelL2:E3}; the tower after each legacy load: relL2 " +
-            $"{MuseGlimmerGoldens.Distance(t0, t1).RelL2:E3}, {MuseGlimmerGoldens.Distance(t0, t2).RelL2:E3} from its first load"));
-        Assert.True(MuseGlimmerGoldens.Sha(t0) == MuseGlimmerGoldens.Sha(t1) && MuseGlimmerGoldens.Sha(t0) == MuseGlimmerGoldens.Sha(t2),
-            "a tower loaded after the legacy encoder was freed gave other rows than its first load");
-        Assert.True(first.MinCos >= F32RowCosine, $"the tower's rows are {first.MinCos:F9} (cosine) from the legacy's first load");
-    }
-
     /// <summary>An mmproj that is not GLM-5.3 Flash's (another projector type, or rows of another width) is refused at load,
     /// naming the mismatch; the model keeps no tower.</summary>
     [Fact]

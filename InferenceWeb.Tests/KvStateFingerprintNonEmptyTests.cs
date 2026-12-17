@@ -242,13 +242,9 @@ public sealed class KvStateFingerprintNonEmptyTests
         public bool SetReclaimableSlots(int[] slots) => throw new NotSupportedException();
         public int TakeReclaimedSlots(int[] buffer) => throw new NotSupportedException();
         public bool ForwardBatchedDecode(int[] slots, int[] tokens, int[] positions, float[] logits) => throw new NotSupportedException();
-        public bool QueueVisionRows(float[] rows, int nRows, int index) => throw new NotSupportedException();
-        public void ClearVisionRows() => throw new NotSupportedException();
         public bool SpecForward(int[] tokens, float[] hOut, float[] logitsOut, bool allLogitsRows) => throw new NotSupportedException();
         public bool DraftStep(int token, float[] hPrev, int pos, float[] logitsOut, float[] hOut) => throw new NotSupportedException();
         public bool DraftCatchUp(int[] tokens, float[] hRows, int startPos) => throw new NotSupportedException();
-        public bool KdaStateCapture() => throw new NotSupportedException();
-        public int KdaStateRestore() => throw new NotSupportedException();
         public void Dispose() { }
     }
 
