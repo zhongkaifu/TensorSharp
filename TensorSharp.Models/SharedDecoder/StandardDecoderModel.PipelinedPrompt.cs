@@ -53,6 +53,10 @@ namespace TensorSharp.Models
             return ggml || cuda || (PipelinedPromptForTests && executor is TensorGraphExecutor);
         }
 
+        /// <summary>Whether a plain prompt of <paramref name="rows"/> rows would run pipelined over this model's whole-layer stages
+        /// (a family's warm-up sized to the steps its prompts take).</summary>
+        private protected bool PromptPipelines(int rows) => PipelinesPrompt(rows);
+
         /// <summary>The whole-layer stages holding a layer whose routed experts run on the host.</summary>
         private int StagesWithOffloadedExperts()
         {

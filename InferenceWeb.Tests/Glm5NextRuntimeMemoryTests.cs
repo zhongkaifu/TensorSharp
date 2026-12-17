@@ -416,6 +416,39 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
         Assert.Equal(0, kept.resident);
     }
 
+    /// <summary>
+    /// The startup warm-up over ggml_cuda whole-layer stages runs the widest prompt that is still one step (one row short of
+    /// <see cref="Glm5NextRuntimeModel.GgmlCudaPipelineFromRows"/>), so such a prompt after it grows no device's shared compute
+    /// arenas; the default 2,048-token warm-up pipelined in 512-row chunks and left them sized for those (GLM-5.3 Flash over four
+    /// A40s: "a 515-row step grew the shared arenas to 258 MiB" in each serving session's first 515-token prompt, its prompt rate
+    /// 0.94-0.95x the legacy's). With <c>TS_PREFILL_WARMUP_LEN=2048</c> (an operator's explicit length: the old warm-up) this
+    /// fails. The prompt goes the way the warm-up's does (a refill of the model's own cache).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
+    public void TheWarmupLeavesTheArenasSizedForTheWidestOneStepPromptOverCudaStages()
+    {
+        string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        using var model = (Glm5NextRuntimeModel)GlmDsaArchitecture.CreateRuntimeModel(path, BackendType.GgmlCuda, layerSplitDegree: 2);
+        Assert.Equal(2, model.Mesh.Stages);
+        model.WarmUpKernels();
+        long[] warmed = Arenas();
+        int[] prompt = Glm5NextGoldens.Tokens(Glm5NextRuntimeModel.GgmlCudaPipelineFromRows - 1, 0x2545F491u);
+        model.ForwardRefill(prompt);
+        model.ResetKVCache();
+        long[] after = Arenas();
+        output.WriteLine($"shared arenas (prompt + MoE stream) by device after the warm-up {string.Join(" / ", warmed.Select(b => b >> 10))} KiB, " +
+            $"after a {prompt.Length}-row prompt {string.Join(" / ", after.Select(b => b >> 10))} KiB");
+        Assert.True(warmed.All(b => b > 0), "the warm-up grew no arena: the measure sees nothing");
+        Assert.Equal(warmed, after);
+
+        static long[] Arenas() => new[] { 0, 1 }.Select(rank =>
+        {
+            var a = GgmlBasicOps.SharedArenaBytes(rank);
+            return a.Prompt + a.MoeStream;
+        }).ToArray();
+    }
+
     /// <summary>Request a's prompt and decode rows in a slot that goes back to the pool; request b in that pooled slot reserved
     /// past its cells (an empty slot's growth), its prompt, a growth of its rows past the cells it then holds, its decode rows.</summary>
     private static (List<float[]> Rows, long Resident, long Pages, int Pooled) GrowRun(string path, bool syncStates)
