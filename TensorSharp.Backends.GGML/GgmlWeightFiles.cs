@@ -15,9 +15,23 @@ namespace TensorSharp.GGML
     /// <paramref name="Host"/> and their count, the ggml type and extents (<paramref name="Ne2"/> 1 for a matrix), the device
     /// slot (<paramref name="Rank"/>) that holds it, and where its bytes are in the model files: <paramref name="Path"/> indexes
     /// the upload's paths (-1: written from <paramref name="Host"/> itself), <paramref name="Offset"/> is the byte offset in
-    /// that file.</summary>
+    /// that file; <see cref="Pieced"/>: assembled on the device from <see cref="GgmlWeightFilePiece"/>s, <paramref name="Host"/>
+    /// then only the bytes the key stands for, never read).</summary>
     public readonly record struct GgmlWeightFile(IntPtr Key, IntPtr Host, long Bytes, int Type, long Ne0, long Ne1, long Ne2,
-        int Rank, int Path, long Offset);
+        int Rank, int Path, long Offset)
+    {
+        /// <summary>The <see cref="Path"/> of a weight assembled from pieces of the model files.</summary>
+        public const int Pieced = -2;
+    }
+
+    /// <summary>One piece of a <see cref="GgmlWeightFile.Pieced"/> weight: <paramref name="Length"/> bytes landing at
+    /// <paramref name="TensorOffset"/> of weight <paramref name="Item"/>'s device copy, read from file <paramref name="Path"/> at
+    /// <paramref name="FileOffset"/>: contiguous (<paramref name="SourceRow"/> 0), or rows of <paramref name="RowBytes"/> each
+    /// <paramref name="SourceRow"/> bytes apart in the file (a column slice of a row-major weight). The pieces of one
+    /// <paramref name="Group"/> are served by one read of the file range they span (every tensor-parallel rank's slice of one
+    /// expert: its bytes read once and cut for each rank); a group spans at most 256 MiB of one file.</summary>
+    public readonly record struct GgmlWeightFilePiece(int Item, int Path, long FileOffset, long TensorOffset, long Length,
+        long SourceRow, long RowBytes, long Group);
 
     /// <summary>What <see cref="GgmlWeightFiles.Upload"/> did: per weight whether its device holds it now (one its device cache
     /// does not take - a buffer past the device's limit, a device-copy budget - is left to the graphs that bind it), the
@@ -37,10 +51,18 @@ namespace TensorSharp.GGML
         /// <paramref name="mappedBytes"/> is what the model keeps reading through its mappings afterwards (host-only tables,
         /// host experts), which the page-cache rule leaves room for. Throws with the native error when an upload fails (every
         /// copy it made is dropped again).</summary>
-        public static unsafe GgmlWeightFilesResult Upload(IReadOnlyList<GgmlWeightFile> weights, IReadOnlyList<string> paths,
+        public static GgmlWeightFilesResult Upload(IReadOnlyList<GgmlWeightFile> weights, IReadOnlyList<string> paths,
             int readers, long mappedBytes, string tag)
+            => Upload(weights, Array.Empty<GgmlWeightFilePiece>(), paths, readers, mappedBytes, tag);
+
+        /// <summary>As <see cref="Upload(IReadOnlyList{GgmlWeightFile}, IReadOnlyList{string}, int, long, string)"/>, where a
+        /// <see cref="GgmlWeightFile.Pieced"/> weight is assembled on its device from <paramref name="pieces"/>, straight from the
+        /// files (a tensor-parallel rank's slice of a weight the files hold whole: no host copy of it is made).</summary>
+        public static unsafe GgmlWeightFilesResult Upload(IReadOnlyList<GgmlWeightFile> weights, IReadOnlyList<GgmlWeightFilePiece> pieces,
+            IReadOnlyList<string> paths, int readers, long mappedBytes, string tag)
         {
             ArgumentNullException.ThrowIfNull(weights);
+            ArgumentNullException.ThrowIfNull(pieces);
             ArgumentNullException.ThrowIfNull(paths);
             var items = new GgmlFileWeight[weights.Count];
             for (int i = 0; i < items.Length; i++)
@@ -48,7 +70,7 @@ namespace TensorSharp.GGML
                 GgmlWeightFile w = weights[i];
                 if (w.Key == IntPtr.Zero || w.Host == IntPtr.Zero || w.Bytes <= 0)
                     throw new ArgumentException($"weight {i} has no host bytes", nameof(weights));
-                if (w.Path < -1 || w.Path >= paths.Count)
+                if (w.Path < GgmlWeightFile.Pieced || w.Path >= paths.Count)
                     throw new ArgumentException($"weight {i} names file {w.Path} of {paths.Count}", nameof(weights));
                 items[i].Key = w.Key;
                 items[i].Host = w.Host;
@@ -63,6 +85,20 @@ namespace TensorSharp.GGML
                 items[i].Path = w.Path;
                 items[i].Offset = w.Offset;
             }
+            var parts = new GgmlFilePiece[pieces.Count];
+            for (int k = 0; k < parts.Length; k++)
+            {
+                GgmlWeightFilePiece p = pieces[k];
+                if (p.Item < 0 || p.Item >= items.Length || weights[p.Item].Path != GgmlWeightFile.Pieced)
+                    throw new ArgumentException($"piece {k} names weight {p.Item}, which is not pieced", nameof(pieces));
+                if (p.Path < 0 || p.Path >= paths.Count)
+                    throw new ArgumentException($"piece {k} names file {p.Path} of {paths.Count}", nameof(pieces));
+                parts[k] = new GgmlFilePiece
+                {
+                    Item = p.Item, Path = p.Path, FileOffset = p.FileOffset, TensorOffset = p.TensorOffset, Length = p.Length,
+                    SourceRow = p.SourceRow, RowBytes = p.RowBytes, Group = p.Group,
+                };
+            }
             var names = new IntPtr[paths.Count];
             try
             {
@@ -72,11 +108,16 @@ namespace TensorSharp.GGML
                 long bytes = 0;
                 var resident = new int[items.Length];
                 fixed (GgmlFileWeight* p = items)
+                fixed (GgmlFilePiece* q = parts)
                 fixed (IntPtr* n = names)
                 fixed (int* r = resident)
                 {
-                    if (GgmlNative.TSGgml_PreloadWeightFiles(p, items.Length, n, names.Length, readers, mappedBytes, tag, r,
-                            &uploaded, &bytes, &dropped) == 0)
+                    int ok = parts.Length == 0
+                        ? GgmlNative.TSGgml_PreloadWeightFiles(p, items.Length, n, names.Length, readers, mappedBytes, tag, r,
+                            &uploaded, &bytes, &dropped)
+                        : GgmlNative.TSGgml_PreloadWeightFilePieces(p, items.Length, q, parts.Length, n, names.Length, readers,
+                            mappedBytes, tag, r, &uploaded, &bytes, &dropped);
+                    if (ok == 0)
                         throw new InvalidOperationException($"{tag}: the weights could not be made resident from the model files: " +
                             GgmlBasicOps.LastNativeError());
                 }

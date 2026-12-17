@@ -481,20 +481,21 @@ namespace TensorSharp.Cli
                     "Enable/disable speculative decoding: a drafter proposes the next few tokens and the trunk " +
                     "verifies batches of predictions. Every emitted token is sampled from a verified trunk row. Needed " +
                     "for a drafter EMBEDDED in the checkpoint (the NextN head of Qwen 3.6, Qwen 3.8 27B, GLM-5.2 " +
-                    "and GLM-5.3 non-Flash) " +
+                    "and GLM-5.3, Flash included) " +
                     "and for --spec-type ngram. Pass it BEFORE the model loads: selecting an embedded " +
                     "glm-dsa head pages its ~3 GiB NextN layer into VRAM, leaving less context room; " +
                     "ngram needs no draft-head weights. A drafter named on --draft-model engages " +
                     "by itself. Engages on --input, --input-jsonl, --multi-turn-jsonl and --interactive. Not " +
                     "available under --tp N>1 on a checkpoint whose draft block borrows the trunk's LM head, " +
-                    "which includes GLM-5.2 and GLM-5.3 non-Flash. GLM-5.3 Flash's native NextN/MTP head is not implemented; " +
-                    "use --spec --spec-type ngram for its supported speculation path. Default: off; env TS_SPEC.",
+                    "which includes GLM-5.2 and GLM-5.3 non-Flash. GLM-5.3 Flash loads its NextN head only when it drafts " +
+                    "with it; on ggml_vulkan, which still runs its previous engine, use " +
+                    "--spec --spec-type ngram. Default: off; env TS_SPEC.",
                     "--model GLM-5.2-UD-IQ2_XXS-00001-of-00006.gguf --backend ggml_cuda --spec --chat"),
                 new OptionHelp("--spec-type <name>",
                     "Which speculation ALGORITHM to draft with. It only chooses the algorithm - it does not turn " +
                     "speculation on, so pair it with --spec. 'auto' (default) uses whatever drafter the " +
                     "checkpoint carries: a per-token NextN/MTP head (embedded in Qwen 3.6, Qwen 3.8 27B, GLM-5.2 " +
-                    "and GLM-5.3 non-Flash; " +
+                    "and GLM-5.3; " +
                     "Gemma 4's separate assistant GGUF; Qwen 3.8 Flash Next's shared MTP GGUF) or a " +
                     "block drafter (DeepSeek V4.1 DSpark, DFlash / DFlash2 on Muse-Glimmer and Qwen 3.8). " +
                     "'draft-head' and 'block' pin one of those explicitly. 'ngram' needs NO trained weights at " +
@@ -533,7 +534,7 @@ namespace TensorSharp.Cli
                     "how it loads (a block drafter is fused before the layer split, a per-token head attaches " +
                     "after) - never its file name, and never a second flag. Naming the file IS the request: " +
                     "speculation turns on with it, no --spec needed, and an explicit --no-spec vetoes it. " +
-                    "Qwen 3.6, Qwen 3.8 27B, GLM-5.2 and GLM-5.3 non-Flash embed their supported NextN drafter in the trunk and use " +
+                    "Qwen 3.6, Qwen 3.8 27B, GLM-5.2 and GLM-5.3 embed their supported NextN drafter in the trunk and use " +
                     "--spec instead. Every " +
                     "emitted token is still drawn from a trunk row - with argmax under a greedy config, with " +
                     "your sampler otherwise - so output is unchanged either way. Default: none; env " +
@@ -595,7 +596,7 @@ namespace TensorSharp.Cli
                     "1 with 2 or fewer, all but one with 3 to 8, and half above that, capped at 64, leaving the " +
                     "rest of the process (accelerator submission, the scheduler) room to run; a one-token decode " +
                     "matmul gains nothing past a few dozen workers. GLM-5.x on its " +
-                    "native ggml executor instead uses every usable CPU once --n-cpu-moe or --cpu-moe is on " +
+                    "native ggml executor (glm-dsa) instead uses every usable CPU once --n-cpu-moe or --cpu-moe is on " +
                     "(and on a GPU-less run), because its offloaded layers read several times more " +
                     "expert bytes per token. Do not set this above the usable " +
                     "CPUs: extra workers only wait at the pool's barriers (TS_CPU_MOE_THREADS env var overrides).",

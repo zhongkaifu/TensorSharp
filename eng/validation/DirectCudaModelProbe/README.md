@@ -52,7 +52,7 @@ The switch is read once per process; start a new process for each arm.
 
 Direct CUDA fusion covers the quantized expert SwiGLU paths in the shared
 whole-model MoE code and generic Qwen decode/batched execution. Scratch
-reuse applies only to `CudaMoeScratch`, used by the GLM engine and `CudaGraphExecutor`'s MoE ops:
+reuse applies only to `CudaMoeScratch`, used by `CudaGraphExecutor`'s MoE ops (the GLM direct-CUDA engine that also used it was deleted in stage S11):
 gate/up and down activation buffers share capacity because their lifetimes do
 not overlap, and the interleaved/split layouts are mutually exclusive. Generic
 Qwen3.5/3.6 scratch is unchanged. The direct CUDA MMA prefill path retains its

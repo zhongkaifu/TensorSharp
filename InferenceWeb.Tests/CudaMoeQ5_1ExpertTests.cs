@@ -434,39 +434,6 @@ public sealed class CudaMoeQ5_1ExpertTests
         Assert.True(dk.DecodesQ5_1Experts);
     }
 
-    /// <summary>
-    /// The GLM direct-CUDA engine refuses such a layer from the loader's descriptors, before it creates a
-    /// device context: on a machine with no GPU at all the constructor still answers with the refusal.
-    /// (In the per-device upload, two devices refusing at once was an AggregateException that aborted
-    /// <c>--layer-split 2</c>.)
-    /// </summary>
-    [Fact]
-    public void TheEngine_RefusesTheLayerBeforeTouchingADevice()
-    {
-        CudaWeightDesc Desc(int type, string name) => new CudaWeightDesc
-        {
-            GgmlType = type, Name = name, Ne0 = 256, Ne1 = 128, Ne2 = 4, RowBytes = 256, Source = new NoBytes(),
-        };
-        var glm = new GlmCudaEngine.ModelDesc
-        {
-            NLayer = 2, NEmbd = 256, KdaHeadDim = 128, KvLoraRank = 512, NExpert = 4, NExpertUsed = 2,
-            Layers = new[] { 0, 1 }.Select(il => new GlmCudaEngine.LayerDesc
-            {
-                Moe = il == 1,
-                GateExps = Desc((int)GgmlTensorType.IQ4_XS, $"blk.{il}.ffn_gate_exps.weight"),
-                UpExps = Desc((int)GgmlTensorType.IQ4_XS, $"blk.{il}.ffn_up_exps.weight"),
-                DownExps = Desc((int)GgmlTensorType.Q4_0, $"blk.{il}.ffn_down_exps.weight"),
-            }).ToArray(),
-        };
-        var ex = Assert.Throws<NotSupportedException>(() => new GlmCudaEngine(glm, 2));
-        Assert.StartsWith("[glm-cuda] blk.1.ffn_down_exps.weight is Q4_0", ex.Message);
-    }
-
-    private sealed class NoBytes : ICudaWeightSource
-    {
-        public void Read(long offset, IntPtr dst, long bytes) => throw new InvalidOperationException("nothing may be read");
-    }
-
     // ---------------------------------------------------------------- helpers
 
     /// <summary>Every token takes expert 1 (40 members: two passes of 32) and one of 0, 2, 4; expert 3 is

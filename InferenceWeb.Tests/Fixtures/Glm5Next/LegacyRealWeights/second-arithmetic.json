@@ -1,0 +1,717 @@
+{
+ "rule": "D33",
+ "lanes": {
+  "ggml_cuda": {
+   "reference": "the legacy's native ggml_cuda executor (GlmDsaModel, ggml_ops_glm_dsa.cpp), --layer-split 4: its 8 greedy streams of glm53flash-greedy-cases.py (think:false, up to 256 tokens; S0-VM eval/greedy/ggml_cuda-ls4)",
+   "second": "the legacy's direct-CUDA engine (GlmCudaEngine), --layer-split 4, teacher-forced on those tokens (eng/TeacherForcedNll --cases; S3 eval/base-cuda-cases-on-ls4)",
+   "recorded": "2026-12-14, the campaign's 4x A40 (driver 595.112.07, CUDA 13.2), unsloth/GLM-5.3-Flash-GGUF a38483c8 UD-Q3_K_XL, legacy = main 94e7ffdc, ggml bb877c0c unchanged, MAX_CONTEXT 20480",
+   "tie_nats": 0.05,
+   "positions": 1237,
+   "argmax_forced": 1207,
+   "near_tie": 9,
+   "hard": 21,
+   "streams": 8,
+   "streams_identical": 1,
+   "first_near_tie": 3,
+   "first_hard": 4,
+   "widest_first_nats": 1.03919,
+   "cases": [
+    {
+     "name": "greedy-0",
+     "tokens": 256,
+     "argmax_forced": 249,
+     "first": {
+      "pos": 37,
+      "gap": 0.10628,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [
+      104,
+      154,
+      186
+     ],
+     "hard": [
+      {
+       "pos": 37,
+       "gap": 0.10628
+      },
+      {
+       "pos": 38,
+       "gap": 0.98059
+      },
+      {
+       "pos": 157,
+       "gap": 0.08358
+      },
+      {
+       "pos": 160,
+       "gap": 0.3158
+      }
+     ]
+    },
+    {
+     "name": "greedy-1",
+     "tokens": 138,
+     "argmax_forced": 136,
+     "first": {
+      "pos": 54,
+      "gap": 0.30309,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [],
+     "hard": [
+      {
+       "pos": 54,
+       "gap": 0.30309
+      },
+      {
+       "pos": 73,
+       "gap": 0.17428
+      }
+     ]
+    },
+    {
+     "name": "greedy-2",
+     "tokens": 256,
+     "argmax_forced": 253,
+     "first": {
+      "pos": 26,
+      "gap": 0.01005,
+      "rank": 2,
+      "near_tie": true
+     },
+     "near_tie": [
+      26
+     ],
+     "hard": [
+      {
+       "pos": 133,
+       "gap": 0.17221
+      },
+      {
+       "pos": 228,
+       "gap": 0.17626
+      }
+     ]
+    },
+    {
+     "name": "greedy-3",
+     "tokens": 64,
+     "argmax_forced": 62,
+     "first": {
+      "pos": 3,
+      "gap": 1.03919,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [
+      24
+     ],
+     "hard": [
+      {
+       "pos": 3,
+       "gap": 1.03919
+      }
+     ]
+    },
+    {
+     "name": "greedy-4",
+     "tokens": 256,
+     "argmax_forced": 247,
+     "first": {
+      "pos": 22,
+      "gap": 0.04553,
+      "rank": 2,
+      "near_tie": true
+     },
+     "near_tie": [
+      22,
+      162
+     ],
+     "hard": [
+      {
+       "pos": 70,
+       "gap": 0.43282
+      },
+      {
+       "pos": 106,
+       "gap": 0.08187
+      },
+      {
+       "pos": 121,
+       "gap": 0.40123
+      },
+      {
+       "pos": 186,
+       "gap": 0.21757
+      },
+      {
+       "pos": 199,
+       "gap": 0.28288
+      },
+      {
+       "pos": 205,
+       "gap": 0.38153
+      },
+      {
+       "pos": 253,
+       "gap": 0.19694
+      }
+     ]
+    },
+    {
+     "name": "greedy-5",
+     "tokens": 19,
+     "argmax_forced": 19,
+     "first": null,
+     "near_tie": [],
+     "hard": []
+    },
+    {
+     "name": "greedy-6",
+     "tokens": 109,
+     "argmax_forced": 103,
+     "first": {
+      "pos": 5,
+      "gap": 0.50493,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [
+      89
+     ],
+     "hard": [
+      {
+       "pos": 5,
+       "gap": 0.50493
+      },
+      {
+       "pos": 42,
+       "gap": 0.50454
+      },
+      {
+       "pos": 96,
+       "gap": 0.39886
+      },
+      {
+       "pos": 97,
+       "gap": 0.74704
+      },
+      {
+       "pos": 105,
+       "gap": 0.20855
+      }
+     ]
+    },
+    {
+     "name": "greedy-7",
+     "tokens": 139,
+     "argmax_forced": 138,
+     "first": {
+      "pos": 20,
+      "gap": 0.0006,
+      "rank": 2,
+      "near_tie": true
+     },
+     "near_tie": [
+      20
+     ],
+     "hard": []
+    }
+   ]
+  },
+  "cuda": {
+   "reference": "the legacy's direct-CUDA engine (GlmCudaEngine), --layer-split 4: its 8 greedy streams of glm53flash-greedy-cases.py (think:false, up to 256 tokens; S0-VM eval/greedy/cuda-ls4)",
+   "second": "the legacy's native ggml_cuda executor (GlmDsaModel, ggml_ops_glm_dsa.cpp), --layer-split 4, teacher-forced on those tokens (eng/TeacherForcedNll --cases; S6 glm-b eval/greedy/ggml_cuda-on-cuda-ls4)",
+   "recorded": "2026-12-14, glm-b, the campaign's second 4x A40 (driver 595.112.07, CUDA 13.2, ECC off), unsloth/GLM-5.3-Flash-GGUF a38483c8 UD-Q3_K_XL, legacy = main 94e7ffdc, ggml bb877c0c unchanged, MAX_CONTEXT 20480; the reference re-forced there (S6 eval/greedy/cuda-ls4)",
+   "tie_nats": 0.05,
+   "positions": 1285,
+   "argmax_forced": 1250,
+   "near_tie": 2,
+   "hard": 33,
+   "streams": 8,
+   "streams_identical": 1,
+   "first_near_tie": 0,
+   "first_hard": 7,
+   "widest_first_nats": 0.80974,
+   "cases": [
+    {
+     "name": "greedy-0",
+     "tokens": 256,
+     "argmax_forced": 247,
+     "first": {
+      "pos": 37,
+      "gap": 0.07873,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [
+      104
+     ],
+     "hard": [
+      {
+       "pos": 37,
+       "gap": 0.07873
+      },
+      {
+       "pos": 42,
+       "gap": 0.16333
+      },
+      {
+       "pos": 58,
+       "gap": 0.52291
+      },
+      {
+       "pos": 67,
+       "gap": 0.65377
+      },
+      {
+       "pos": 158,
+       "gap": null
+      },
+      {
+       "pos": 197,
+       "gap": 1.10479
+      },
+      {
+       "pos": 200,
+       "gap": 0.26703
+      },
+      {
+       "pos": 207,
+       "gap": 1.40003
+      }
+     ]
+    },
+    {
+     "name": "greedy-1",
+     "tokens": 140,
+     "argmax_forced": 138,
+     "first": {
+      "pos": 54,
+      "gap": 0.05301,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [],
+     "hard": [
+      {
+       "pos": 54,
+       "gap": 0.05301
+      },
+      {
+       "pos": 55,
+       "gap": 0.11924
+      }
+     ]
+    },
+    {
+     "name": "greedy-2",
+     "tokens": 256,
+     "argmax_forced": 251,
+     "first": {
+      "pos": 26,
+      "gap": 0.09228,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [],
+     "hard": [
+      {
+       "pos": 26,
+       "gap": 0.09228
+      },
+      {
+       "pos": 113,
+       "gap": 0.08346
+      },
+      {
+       "pos": 195,
+       "gap": 0.10209
+      },
+      {
+       "pos": 212,
+       "gap": 0.6536
+      },
+      {
+       "pos": 227,
+       "gap": 0.5405
+      }
+     ]
+    },
+    {
+     "name": "greedy-3",
+     "tokens": 102,
+     "argmax_forced": 99,
+     "first": {
+      "pos": 3,
+      "gap": 0.35421,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [],
+     "hard": [
+      {
+       "pos": 3,
+       "gap": 0.35421
+      },
+      {
+       "pos": 19,
+       "gap": 0.1455
+      },
+      {
+       "pos": 55,
+       "gap": 0.6012
+      }
+     ]
+    },
+    {
+     "name": "greedy-4",
+     "tokens": 256,
+     "argmax_forced": 249,
+     "first": {
+      "pos": 22,
+      "gap": 0.80974,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [],
+     "hard": [
+      {
+       "pos": 22,
+       "gap": 0.80974
+      },
+      {
+       "pos": 25,
+       "gap": 0.1023
+      },
+      {
+       "pos": 77,
+       "gap": 0.23529
+      },
+      {
+       "pos": 167,
+       "gap": 0.31449
+      },
+      {
+       "pos": 205,
+       "gap": 0.20101
+      },
+      {
+       "pos": 210,
+       "gap": 0.17873
+      },
+      {
+       "pos": 221,
+       "gap": 0.66376
+      }
+     ]
+    },
+    {
+     "name": "greedy-5",
+     "tokens": 19,
+     "argmax_forced": 19,
+     "first": null,
+     "near_tie": [],
+     "hard": []
+    },
+    {
+     "name": "greedy-6",
+     "tokens": 121,
+     "argmax_forced": 113,
+     "first": {
+      "pos": 5,
+      "gap": 0.45709,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [
+      52
+     ],
+     "hard": [
+      {
+       "pos": 5,
+       "gap": 0.45709
+      },
+      {
+       "pos": 28,
+       "gap": 0.29631
+      },
+      {
+       "pos": 32,
+       "gap": 0.16234
+      },
+      {
+       "pos": 49,
+       "gap": 0.61736
+      },
+      {
+       "pos": 55,
+       "gap": 0.07411
+      },
+      {
+       "pos": 70,
+       "gap": 0.09358
+      },
+      {
+       "pos": 97,
+       "gap": 0.94535
+      }
+     ]
+    },
+    {
+     "name": "greedy-7",
+     "tokens": 135,
+     "argmax_forced": 134,
+     "first": {
+      "pos": 20,
+      "gap": 0.1473,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [],
+     "hard": [
+      {
+       "pos": 20,
+       "gap": 0.1473
+      }
+     ]
+    }
+   ]
+  },
+  "ggml_vulkan": {
+   "reference": "the legacy's native ggml_vulkan executor (GlmDsaModel), --layer-split 4: its 8 greedy streams of glm53flash-greedy-cases.py (think:false, up to 256 tokens; S0-VM eval/greedy/ggml_vulkan-ls4)",
+   "second": "the legacy's native ggml_cuda executor (GlmDsaModel, ggml_ops_glm_dsa.cpp), --layer-split 4, teacher-forced on those tokens (eng/TeacherForcedNll --cases; S6 glm-b eval/greedy/ggml_cuda-on-ggml_vulkan-ls4)",
+   "recorded": "2026-12-14, glm-b, the campaign's second 4x A40 (driver 595.112.07, CUDA 13.2, ECC off), unsloth/GLM-5.3-Flash-GGUF a38483c8 UD-Q3_K_XL, legacy = main 94e7ffdc, ggml bb877c0c unchanged, MAX_CONTEXT 20480; the reference re-forced there (S6 eval/greedy/ggml_vulkan-ls4)",
+   "tie_nats": 0.05,
+   "positions": 1236,
+   "argmax_forced": 1206,
+   "near_tie": 5,
+   "hard": 25,
+   "streams": 8,
+   "streams_identical": 1,
+   "first_near_tie": 1,
+   "first_hard": 6,
+   "widest_first_nats": 0.44783,
+   "cases": [
+    {
+     "name": "greedy-0",
+     "tokens": 256,
+     "argmax_forced": 250,
+     "first": {
+      "pos": 38,
+      "gap": 0.32181,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [
+      111,
+      132
+     ],
+     "hard": [
+      {
+       "pos": 38,
+       "gap": 0.32181
+      },
+      {
+       "pos": 62,
+       "gap": 0.22942
+      },
+      {
+       "pos": 63,
+       "gap": 0.0837
+      },
+      {
+       "pos": 137,
+       "gap": 0.34713
+      }
+     ]
+    },
+    {
+     "name": "greedy-1",
+     "tokens": 214,
+     "argmax_forced": 212,
+     "first": {
+      "pos": 21,
+      "gap": 0.00977,
+      "rank": 2,
+      "near_tie": true
+     },
+     "near_tie": [
+      21
+     ],
+     "hard": [
+      {
+       "pos": 153,
+       "gap": 0.40155
+      }
+     ]
+    },
+    {
+     "name": "greedy-2",
+     "tokens": 256,
+     "argmax_forced": 252,
+     "first": {
+      "pos": 26,
+      "gap": 0.24622,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [],
+     "hard": [
+      {
+       "pos": 26,
+       "gap": 0.24622
+      },
+      {
+       "pos": 97,
+       "gap": 0.63198
+      },
+      {
+       "pos": 227,
+       "gap": 0.36188
+      },
+      {
+       "pos": 253,
+       "gap": 0.13135
+      }
+     ]
+    },
+    {
+     "name": "greedy-3",
+     "tokens": 65,
+     "argmax_forced": 64,
+     "first": {
+      "pos": 24,
+      "gap": 0.08183,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [],
+     "hard": [
+      {
+       "pos": 24,
+       "gap": 0.08183
+      }
+     ]
+    },
+    {
+     "name": "greedy-4",
+     "tokens": 189,
+     "argmax_forced": 185,
+     "first": {
+      "pos": 22,
+      "gap": 0.44783,
+      "rank": 3,
+      "near_tie": false
+     },
+     "near_tie": [
+      31
+     ],
+     "hard": [
+      {
+       "pos": 22,
+       "gap": 0.44783
+      },
+      {
+       "pos": 89,
+       "gap": 0.15609
+      },
+      {
+       "pos": 178,
+       "gap": 0.19418
+      }
+     ]
+    },
+    {
+     "name": "greedy-5",
+     "tokens": 19,
+     "argmax_forced": 19,
+     "first": null,
+     "near_tie": [],
+     "hard": []
+    },
+    {
+     "name": "greedy-6",
+     "tokens": 99,
+     "argmax_forced": 89,
+     "first": {
+      "pos": 5,
+      "gap": 0.24607,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [],
+     "hard": [
+      {
+       "pos": 5,
+       "gap": 0.24607
+      },
+      {
+       "pos": 14,
+       "gap": 0.07312
+      },
+      {
+       "pos": 27,
+       "gap": 0.51578
+      },
+      {
+       "pos": 29,
+       "gap": 0.59481
+      },
+      {
+       "pos": 45,
+       "gap": 0.63457
+      },
+      {
+       "pos": 59,
+       "gap": 0.37042
+      },
+      {
+       "pos": 64,
+       "gap": 0.65488
+      },
+      {
+       "pos": 75,
+       "gap": 0.27959
+      },
+      {
+       "pos": 88,
+       "gap": 0.21605
+      },
+      {
+       "pos": 90,
+       "gap": 1.3524
+      }
+     ]
+    },
+    {
+     "name": "greedy-7",
+     "tokens": 138,
+     "argmax_forced": 135,
+     "first": {
+      "pos": 20,
+      "gap": 0.07541,
+      "rank": 2,
+      "near_tie": false
+     },
+     "near_tie": [
+      41
+     ],
+     "hard": [
+      {
+       "pos": 20,
+       "gap": 0.07541
+      },
+      {
+       "pos": 61,
+       "gap": 0.22877
+      }
+     ]
+    }
+   ]
+  }
+ }
+}

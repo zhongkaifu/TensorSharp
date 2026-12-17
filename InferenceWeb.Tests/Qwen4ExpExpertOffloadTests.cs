@@ -788,7 +788,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             evictedCounts = GgmlBasicOps.MoeOffloadCounters();
         }
         long swaps = resident[4] - before[4], swapsEvicted = evictedCounts[4] - resident[4];
-        long leftOut = evictedCounts[9] - resident[9];
+        long leftOut = evictedCounts[12] - resident[12];
         _output.WriteLine($"{backend}: sources in memory {swaps} swaps; sources evicted {swapsEvicted} swaps, {leftOut} left out");
         Assert.True(swaps > 0, "the steps made no swap with their sources in memory: the test no longer reaches the case");
         if (waited != null)

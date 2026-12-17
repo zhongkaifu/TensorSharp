@@ -66,7 +66,7 @@
   "catalog.lfm3Omni.notes": "Liquid 的全模态模型：输入图像、视频和音频，输出文本，没有思考模式。必需的投影器还包含语音生成器：打开“朗读回复”即可边生成边收听回复，并可反复回放和保存音频。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
   "catalog.extended.deepseek41.notes": "七个 UD-Q2_K_XL 分片，包含 Q5_K Engram。可选的 BF16 mmproj 用于图像理解，可选的 Q8_0 DSpark 草稿模型用于推测解码。TensorAgent 的完整权重推理尚待验证。",
   "catalog.extended.glm.notes": "仅支持文本，必须下载全部分片。内置 NextN，无需另行下载草稿。GLM 5.3 的 NextN 需单设备或分层运行；应用默认使用 n-gram 推测解码。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
-  "catalog.extended.glmFlash.notes": "必须下载全部分片。GLM-OCR 视觉投影器可选下载。暂不支持单独的 NextN/MTP 模块。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
+  "catalog.extended.glmFlash.notes": "必须下载全部分片。GLM-OCR 视觉投影器可选下载。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
   "catalog.extended.diffusionGemma.notes": "通过扩散生成文本。上游的 safetensors 分片可选下载，用于提供视觉功能。不支持音频、视频或工具调用。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
   "catalog.extended.wanText.notes": "根据文本生成无声视频。包含必需的 UMT5 文本编码器和匹配的 Wan 2.1 VAE。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",
   "catalog.extended.wanBase.notes": "文本或图像生成无声视频的基础模型，完整采样过程明显慢于 Turbo。包含匹配的 Wan 2.2 VAE 和 UMT5 编码器。 目录元数据已核实，尚未验证 TensorAgent 中的推理运行。",

@@ -58,7 +58,7 @@ def compare(reference_path, candidate_path, *, max_absolute_error, max_rmse,
             cand, cand_hash = vector(candidate_path, right)
             row = logits.compare(ref, cand, max_absolute_error, max_rmse, min_cosine,
                                  require_same_argmax, max_relative_l2)
-            # Match Glm5NextCudaEngineTests.RelativeError: normalize the maximum
+            # The relative error the GLM direct-CUDA engine tests used: normalize the maximum
             # absolute error by the reference's largest magnitude, with a unit
             # floor. This is distinct from the relative-L2 gate above.
             scale = max(1.0, max(abs(value) for value in ref))

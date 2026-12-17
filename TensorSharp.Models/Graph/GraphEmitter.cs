@@ -218,6 +218,17 @@ namespace TensorSharp.Models.Graph
             return node;
         }
 
+        /// <summary>An F16 input [ne...] read from the first <paramref name="elements"/> of <paramref name="values"/> every run (a
+        /// reused buffer, which may be longer).</summary>
+        public int InputF16Prefix(ushort[] values, long elements, params long[] ne)
+        {
+            if (elements < 0 || elements > values.LongLength)
+                throw new ArgumentOutOfRangeException(nameof(elements), elements, "the input's values must lie inside the buffer");
+            int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, ne, IntPtr.Zero, 0);
+            RecordInput(node, Pin(values), elements * sizeof(ushort), null, values);
+            return node;
+        }
+
         /// <summary>An F16 input mask described by its causal pattern, with no host array.</summary>
         internal int InputF16(CausalMaskInput mask)
         {

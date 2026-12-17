@@ -4567,6 +4567,86 @@ TSG_EXPORT int TSGgml_ZeroCachedCudaCopies(void* const* keys, const std::int64_t
 #endif
 }
 
+// Zero the existing device copies of host buffers (a recycled slot's recurrent states) on their own devices, through each owning
+// buffer's memset (ggml_backend_tensor_memset; ggml-cuda and ggml-vulkan implement it, a buffer without one is written zeros through
+// set_tensor, ggml's own fallback), so a reset uploads nothing. Every rank's cache is visited (a layer split keeps each stage's
+// copies in its own device's cache). Keys without a device copy are skipped: their next bind uploads the host bytes, which the
+// caller zeroes. 1 when every listed copy on every rank was zeroed; 0 when a key's entry is not a device copy of at least that
+// size, on any rank, in which case some ranks' copies may already be zeroed and the caller's ordinary reset rewrites all of them.
+TSG_EXPORT int TSGgml_ZeroExistingDeviceCopies(void* const* keys, const std::int64_t* lengths, int count)
+{
+    if (keys == nullptr || lengths == nullptr || count <= 0)
+        return 0;
+    for (int i = 0; i < count; ++i)
+        if (keys[i] == nullptr || lengths[i] <= 0)
+            return 0;
+#if defined(TSG_GGML_USE_CUDA) && defined(GGML_USE_CUDA)
+    // ggml-cuda's memset selects the copy's device and leaves it selected: restore the caller's.
+    int previous_device = -1;
+    if (cudaGetDevice(&previous_device) != cudaSuccess)
+        previous_device = -1;
+#endif
+    int result = 1;
+    try
+    {
+        tsg::host_read_barrier();
+        struct Range { ggml_backend_buffer_t buffer; char* address; std::size_t bytes; };
+        std::vector<Range> ranges;
+        ranges.reserve(static_cast<std::size_t>(count));
+        for (int r = 0; r < tsg::g_device_count.load(std::memory_order_acquire) && result == 1; ++r)
+        {
+            tsg::ScopedRank rank(r);
+            std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+            ranges.clear();
+            for (int i = 0; i < count; ++i)
+            {
+                auto it = g_host_buffer_cache.find(keys[i]);
+                if (it == g_host_buffer_cache.end())
+                    continue;
+                const auto& entry = it->second;
+                const auto bytes = static_cast<std::uint64_t>(lengths[i]);
+                char* address = static_cast<char*>(tsg::cached_buffer_addr(entry));
+                if (entry.mode != tsg::CachedBufferMode::DeviceCopy || entry.buffer == nullptr || bytes > entry.bytes
+                    || address == nullptr)
+                {
+                    result = 0;
+                    break;
+                }
+                char* base = static_cast<char*>(ggml_backend_buffer_get_base(entry.buffer));
+                const std::size_t size = ggml_backend_buffer_get_size(entry.buffer);
+                if (address < base || static_cast<std::size_t>(address - base) > size
+                    || bytes > size - static_cast<std::size_t>(address - base))
+                {
+                    result = 0;
+                    break;
+                }
+                ranges.push_back({ entry.buffer, address, static_cast<std::size_t>(bytes) });
+            }
+            if (result != 1)
+                break;
+            for (const Range& range : ranges)
+            {
+                // A byte tensor over the range, bound to the buffer that owns it (the backend memsets it on its own device).
+                ggml_tensor view{};
+                view.type = GGML_TYPE_I8;
+                view.ne[0] = static_cast<std::int64_t>(range.bytes);
+                view.ne[1] = view.ne[2] = view.ne[3] = 1;
+                view.nb[0] = 1;
+                view.nb[1] = view.nb[2] = view.nb[3] = range.bytes;
+                view.buffer = range.buffer;
+                view.data = range.address;
+                ggml_backend_tensor_memset(&view, 0, 0, range.bytes);
+            }
+        }
+    }
+    catch (...) { result = 0; }
+#if defined(TSG_GGML_USE_CUDA) && defined(GGML_USE_CUDA)
+    if (previous_device >= 0)
+        cudaSetDevice(previous_device);
+#endif
+    return result;
+}
+
 // Apply a list of state slices to mirrors already held by the CUDA cache. A decline (0)
 // leaves every destination alone, so the caller can run its original commit program.
 // Once any launch is attempted, a failure (-1) is fatal to that commit.

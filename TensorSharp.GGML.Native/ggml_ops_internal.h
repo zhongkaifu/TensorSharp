@@ -1768,6 +1768,10 @@ namespace tsg
     // Monotonic totals of the host expert kernel (host_moe_decode_experts_rows): time in ns,
     // calls, and expert slots it computed. For telemetry.
     void host_moe_decode_counters(long long* ns, long long* calls, long long* slots);
+
+    // The host scratch of the last multi-row host-expert graph (moe_ffn_execute_on_cpu) in bytes, its rows, and the largest
+    // scratch so far.
+    void host_moe_scratch_counters(long long* last, long long* rows, long long* largest);
     void host_moe_upload_segment(const HostMoeSegment& hm, const float* data);
     void host_moe_zero_segment(const HostMoeSegment& hm);
     // A discrete ggml_vulkan device alone (pinned memory belongs to device 0): the host's round trips between graph slices

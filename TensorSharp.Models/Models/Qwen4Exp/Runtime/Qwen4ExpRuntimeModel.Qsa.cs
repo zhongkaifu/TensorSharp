@@ -92,11 +92,7 @@ namespace TensorSharp.Models
 
         /// <summary>The cache of <paramref name="layer"/> for sequence <paramref name="s"/>, [2d, capacity]: the step's
         /// rank's copy (every rank keeps the whole indexer cache and selects the same blocks).</summary>
-        private int QsaCache(GraphStep step, int layer, int s)
-        {
-            Slot slot = step.Slots[s];
-            return step.State(ExtraKeyCache(slot.K, layer, Math.Max(step.Rank, 0)), KvCacheGraphType, 2 * Qsa.Dim, slot.Capacity, 1);
-        }
+        private int QsaCache(GraphStep step, int layer, int s) => PooledKeyCache(step, layer, s);
 
         private static readonly bool BatchedQsaKeysEnabled
             = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_QSA_KEYS") == "1";
@@ -216,34 +212,25 @@ namespace TensorSharp.Models
                         stackalloc[] { Config.Eps, 1f / ratio, rope.FreqBase, rope.FreqScale, rope.ExtFactor, rope.AttnFactor, rope.BetaFast, rope.BetaSlow });
                 }
 
-                // [raw | 0]: a row's pooled half is written once its block is complete (llama.cpp's packed rows).
-                int packed = step.Op(GraphOp.Concat, stackalloc[] { step.Cont(rows), step.Op(GraphOp.Scale, stackalloc[] { step.Cont(rows) }, default, stackalloc[] { 0f }) },
-                    stackalloc long[] { 0 });
-                int rawWrite = step.Op(GraphOp.SetRows, cache, step.Reshape(packed, 2 * d, count, 1), writeRows);
-                step.Effect(rawWrite);
-                if (n <= 0) return rawWrite;
-
-                // The members' raw keys (the cache's raw half, rows of 2d), read after this step's write.
-                int rawHalf = step.View2(cache, d, capacity, RowBytes(kvType, 2 * d), 0);
-                int gathered = step.Op(GraphOp.GetRows, rawHalf, membersInput);   // [d, ratio * n]
-                int sum = -1;
-                for (int i = 0; i < ratio; i++)
-                {
-                    int member = step.View2(gathered, d, n, ratio * d * f, i * d * f);
-                    sum = sum < 0 ? step.Cont(member) : step.Op(GraphOp.Add, sum, member);
-                }
-                int pooled = step.Op(GraphOp.Scale, stackalloc[] { sum }, default, stackalloc[] { 1f / ratio });
-                pooled = step.RmsNorm(pooled, norm);
-                pooled = multi
-                    ? step.RopeMultiAt(step.Reshape(pooled, d, 1, n), GraphRotary, tableInput)
-                    : step.RopeAt(step.Reshape(pooled, d, 1, n), GraphRotary, tableInput);
-                // [the last member's raw key | the pooled key] into the last member's row.
-                int lastRaw = step.Cont(step.View2(gathered, d, n, ratio * d * f, (ratio - 1) * d * f));
-                int row = step.Op(GraphOp.Concat, stackalloc[] { lastRaw, step.Reshape(pooled, d, n) }, stackalloc long[] { 0 });
-                int poolWrite = step.Op(GraphOp.SetRows, cache, step.Reshape(row, 2 * d, n, 1), lastInput);
-                if (effect) step.Effect(poolWrite);
-                if (region) step.EndFused(stackalloc[] { poolWrite });
-                return poolWrite;
+                // [raw | 0] rows, then the blocks the step completes: the mean of their members' raw keys (read back from the
+                // cache after the write), RMS-normed and rotated to the block's first cell, into their last members' rows.
+                int write = EmitPooledRowsWrite(step, cache, kvType, capacity, rows, d, d, count, writeRows, membersInput, lastInput, n, ratio,
+                    gathered =>
+                    {
+                        int sum = -1;
+                        for (int i = 0; i < ratio; i++)
+                        {
+                            int member = step.View2(gathered, d, n, ratio * d * f, i * d * f);
+                            sum = sum < 0 ? step.Cont(member) : step.Op(GraphOp.Add, sum, member);
+                        }
+                        int pooled = step.Op(GraphOp.Scale, stackalloc[] { sum }, default, stackalloc[] { 1f / ratio });
+                        pooled = step.RmsNorm(pooled, norm);
+                        return multi
+                            ? step.RopeMultiAt(step.Reshape(pooled, d, 1, n), GraphRotary, tableInput)
+                            : step.RopeAt(step.Reshape(pooled, d, 1, n), GraphRotary, tableInput);
+                    }, effect);
+                if (region) step.EndFused(stackalloc[] { write });
+                return write;
             }
         }
 
@@ -305,30 +292,18 @@ namespace TensorSharp.Models
         protected override bool AttentionReadsQueriesAlone(GraphStep step, int layer)
             => !(QsaRatio(layer) > 0 && step.Starts[0] + step.Counts[0] > Ple.QsaBudget);
 
-        /// <summary>The blocks sequence <paramref name="s"/>'s step pools at a QSA layer of <paramref name="ratio"/>:
-        /// those it completes; a decode or verify step pools its last ceil(count / ratio) complete blocks.</summary>
-        private static (int First, int Count) PoolSpan(GraphStep step, int s, int ratio)
-        {
-            int count = step.Counts[s], start = step.Starts[s];
-            int end = (start + count) / ratio;
-            int first = Math.Max(count <= SmallChunkRows ? end - (count + ratio - 1) / ratio : (start + ratio) / ratio - 1, 0);
-            return (first, Math.Max(end - first, 0));
-        }
-
         /// <summary>The <paramref name="n"/> blocks from <paramref name="first"/>: their members, last rows and an
         /// axis-major [T | H | W | 0] table of their first cells' rotary positions (a block's pooled key turns there:
         /// media cells and the text after them do not sit at their KV index). True when a position is not text.</summary>
         private bool FillPoolBlocks(GraphStep step, int s, int ratio, int first, int n, int[] members, int[] lastRows, int[] table)
         {
             bool multi = false;
+            FillPoolMembers(ratio, first, n, members, lastRows);
             for (int b = 0; b < n; b++)
             {
-                int block = first + b;
-                (int t, int h, int w) = CellPosition(step, s, block * ratio);
+                (int t, int h, int w) = CellPosition(step, s, (first + b) * ratio);
                 table[b] = t; table[n + b] = h; table[2 * n + b] = w;
                 multi |= h != t || w != t;
-                lastRows[b] = block * ratio + ratio - 1;
-                for (int i = 0; i < ratio; i++) members[b * ratio + i] = block * ratio + i;
             }
             return multi;
         }
@@ -445,105 +420,32 @@ namespace TensorSharp.Models
                 && !step.IsDecode && !step.RecurrentSnapshots && count > SmallChunkRows
                 && keys == start + count && keys % ratio == 0 && keys <= slot.Capacity;
             bool stridedKeys = stridedVerify || stridedPrefill;
-            QsaPlanInputs plan = QsaPlanFor(step, s, ratio, keys, count, heads, d, stridedKeys);
+            PooledSelectionPlan plan = QsaPlanFor(step, s, ratio, keys, count, heads, d, stridedKeys);
 
             // Each block's pooled key, from its last member's row (the cache's pooled half).
             int cache = QsaCache(step, layer, s);
             long halfRow = RowBytes(kvType, d), stride = RowBytes(kvType, 2 * d);
             int pooled = stridedKeys
                 ? step.View3(cache, d, 1, pools, halfRow, stride * ratio, stride * (ratio - 1) + halfRow)
-                : step.Reshape(step.Op(GraphOp.GetRows, step.View2(cache, d, slot.Capacity, stride, halfRow), plan.PooledRows), d, 1, pools);
+                : PooledKeysOfPlan(step, cache, kvType, slot.Capacity, 2 * d, d, d, plan, pools);
 
             // The rows' indexer queries (a QsaAttention region's, emitted before it opened), scored against every block.
             int query = _regionQuery is { } open && ReferenceEquals(open.Step, step) && open.Layer == layer && open.Sequence == s
                 ? open.Query
                 : EmitIndexerQuery(step, layer, x, s);
             _regionQuery = null;
-            int score = step.Op(GraphOp.LightningIndexer, stackalloc[] { query, pooled, plan.Weights, plan.Visible });   // [pools, count]
-            int picks = step.Op(GraphOp.TopK, stackalloc[] { score }, stackalloc long[] { Math.Min(pools, q.TopK / ratio) });
-            return step.Op(GraphOp.TopKMask, stackalloc[]
-            {
-                mask, picks, score, step.Reshape(plan.Cells, ratio, pools), step.Reshape(plan.Tail, ratio - 1, count),
-            }, stackalloc long[] { 1, 1, 1 });
+            // The heads' weights are the plan's (the reference's unweighted head sum, scaled).
+            return EmitPooledSelection(step, mask, query, pooled, plan.FamilyInput, plan, ratio, pools, q.TopK, count, out _, out _);
         }
 
-        /// <summary>A step's selection plan for one sequence, as graph inputs: every QSA layer of the step with the same ratio
-        /// and window reads the same ones (as llama.cpp shares them across layers). Each layer had built and refilled its own
-        /// on the host at every step: four inputs and their uploads per layer and token, ~80 copies a token at 16K.</summary>
-        private sealed record QsaPlanInputs(int PooledRows, int Cells, int Visible, int Tail, int Weights);
-
-        private object _qsaPlanStep;
-        private readonly Dictionary<(int Sequence, int Ratio, int Keys, bool StridedKeys), QsaPlanInputs> _qsaPlans = new();
-
-        private QsaPlanInputs QsaPlanFor(GraphStep step, int s, int ratio, int keys, int count, int heads, int d, bool stridedKeys)
-        {
-            if (!ReferenceEquals(_qsaPlanStep, step))
+        /// <summary>A step's selection plan for one sequence (the shared runtime's <see cref="PooledSelectionPlanFor"/>), its
+        /// family input the heads' weights [heads, rows]: every one 1 / sqrt(d), the reference's unweighted head sum, scaled.</summary>
+        private PooledSelectionPlan QsaPlanFor(GraphStep step, int s, int ratio, int keys, int count, int heads, int d, bool stridedKeys)
+            => PooledSelectionPlanFor(step, s, ratio, keys, count, stridedKeys, () =>
             {
-                _qsaPlanStep = step;
-                _qsaPlans.Clear();
-            }
-            var key = (s, ratio, keys, stridedKeys);
-            if (_qsaPlans.TryGetValue(key, out QsaPlanInputs shared)) return shared;
-            int start = step.Starts[s];
-            // The plan: blocks over the window, complete ones holding cells, the rest padded and invisible. It follows the
-            // rows' positions: run again one position on, a decode step refills it in place (the same graph: the window,
-            // and so the blocks, unchanged).
-            int pools = (keys + ratio - 1) / ratio;
-            var pooledRows = stridedKeys ? null : new int[pools];  // padded blocks read row 0
-            var cells = new int[ratio * pools];           // the members a picked block keeps (padded: out of range)
-            bool structuralVisibility = !step.IsDecode && !step.RecurrentSnapshots && step.UsesStructuralCausalMask(count);
-            var visible = structuralVisibility ? null : new ushort[pools * count];
-            var tail = new int[(ratio - 1) * count];      // row q's incomplete block's cells (out of range past them)
-            Array.Fill(cells, keys);
-            int previousComplete = 0;
-            void Plan(int first)
-            {
-                int complete = Math.Min(pools, (first + count) / ratio);
-                // Most decode steps only change the tail. Update the range that became complete or was rewound.
-                if (complete < previousComplete)
-                {
-                    if (pooledRows != null) Array.Clear(pooledRows, complete, previousComplete - complete);
-                    Array.Fill(cells, keys, complete * ratio, (previousComplete - complete) * ratio);
-                }
-                for (int b = previousComplete; b < complete; b++)
-                {
-                    int firstCell = b * ratio;
-                    if (pooledRows != null) pooledRows[b] = firstCell + ratio - 1;
-                    for (int i = 0; i < ratio; i++)
-                        cells[firstCell + i] = firstCell + i;
-                }
-                previousComplete = complete;
-                for (int r = 0; r < count; r++)
-                {
-                    int p = first + r, tailStart = (p + 1) / ratio * ratio;
-                    if (visible != null)
-                    {
-                        int visibleBlocks = Math.Min(pools, (p + 1) / ratio);
-                        Span<ushort> maskRow = visible.AsSpan(r * pools, pools);
-                        maskRow[..visibleBlocks].Clear();
-                        maskRow[visibleBlocks..].Fill(0xFC00);
-                    }
-                    for (int t = 0; t < ratio - 1; t++)
-                        tail[r * (ratio - 1) + t] = tailStart + t <= p ? tailStart + t : keys;
-                }
-            }
-            Plan(start);
-            int pooledInput = stridedKeys ? -1 : step.InputI32(pooledRows, pools);
-            var weights = new float[heads * count];
-            Array.Fill(weights, 1f / MathF.Sqrt(d));   // the reference's unweighted head sum, scaled
-            int visibleInput = structuralVisibility
-                ? step.InputF16(new CausalMaskInput(pools, start, count, floor: 0, blockSize: ratio))
-                : step.InputF16(visible, pools, count);
-            int cellsInput = step.InputI32(cells, cells.Length), tailInput = step.InputI32(tail, tail.Length);
-            int seq = s;
-            if (stridedKeys && !step.RecurrentSnapshots) step.LimitAdvance(start, start, seq);
-            step.RefillOnAdvance(stridedKeys ? tailInput : pooledInput, () => { Plan(step.Starts[seq]); return true; });
-            if (!structuralVisibility) step.RefillOnAdvance(visibleInput, () => true);
-            step.RefillOnAdvance(cellsInput, () => true);
-            if (!stridedKeys) step.RefillOnAdvance(tailInput, () => true);
-            var plan = new QsaPlanInputs(pooledInput, cellsInput, visibleInput, tailInput, step.ConstantInputF32(weights, heads, count));
-            _qsaPlans[key] = plan;
-            return plan;
-        }
+                var weights = new float[heads * count];
+                Array.Fill(weights, 1f / MathF.Sqrt(d));
+                return step.ConstantInputF32(weights, heads, count);
+            });
     }
 }

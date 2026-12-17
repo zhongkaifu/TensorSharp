@@ -37,8 +37,8 @@
 //
 // This file is the per-op (managed) implementation, which is the reference and
 // what the synthetic-model tests exercise. GLM-5.2 itself runs through the
-// native whole-model executor; GlmDsaModel.MtpNative.cs routes these same
-// entry points there.
+// native whole-model executor; GlmDsaModel.SpeculativeNative.cs routes these
+// same entry points there.
 using System;
 using TensorSharp.Core;
 using TensorSharp.Runtime.Scheduling;
@@ -154,13 +154,8 @@ namespace TensorSharp.Models
         /// the whole trunk over the window. That holds on every backend GLM runs on;
         /// the runtime cost governor in SpeculativeExecution still measures it and
         /// parks drafting if a particular prompt/context makes it a loss.
-        ///
-        /// glm5next has no draft head of its own (its NextN block is not built),
-        /// so what arms there is the weight-free n-gram speculator; its verify is
-        /// the same one-graph trunk pass, and a rejected window is undone through
-        /// the KDA recurrent-state snapshot (GlmDsaModel.Glm5NextSpeculative.cs).
         /// </summary>
-        public bool SpeculationProfitable => !IsDistributedGlm;
+        public bool SpeculationProfitable => true;
 
         /// <summary>
         /// The verify batch writes MLA rows (and, on the trunk, indexer keys) for
@@ -168,25 +163,11 @@ namespace TensorSharp.Models
         /// partially-accepted window keeps the accepted prefix's KV and only needs
         /// the position rewound. On a long context that removes the dominant
         /// rollback cost — a whole extra trunk forward.
-        ///
-        /// glm5next's KDA layers DO carry recurrent state that the verify advanced
-        /// over the whole window, so there the executor must restore the snapshot
-        /// and re-forward the accepted prefix (the Qwen 3.5 / Qwen 3.8 contract).
         /// </summary>
-        public bool SpecVerifyPersistsAcceptedKv => !IsGlm5NextArch;
+        public bool SpecVerifyPersistsAcceptedKv => true;
 
         /// <summary>
-        /// On a recurrent trunk every extra verify row is dearer than on a dense
-        /// one (the KDA scan runs over the window, and a partial rejection pays a
-        /// state restore plus a re-forward of the kept prefix), so glm5next
-        /// prefers the narrow default Qwen 3.8 measured best. It narrows the
-        /// default only; <c>--spec-draft</c> still gets exactly what it asks for.
-        /// glm-dsa proper keeps the shared default.
-        /// </summary>
-        public int SpecPreferredDraftWindow => IsGlm5NextArch ? 3 : 0;
-
-        /// <summary>
-        /// The native executor's SpecForward, snapshot and rewind all act on the
+        /// The native executor's SpecForward and rewind both act on the
         /// ACTIVE slot - the one <see cref="BindSequenceCache"/> selected for the
         /// request being served - so a request served from its own slot (every
         /// request the engine serves on the native executor) can speculate on
@@ -223,33 +204,20 @@ namespace TensorSharp.Models
         }
 
         /// <summary>glm-dsa has no recurrent state: MLA rows and indexer keys are
-        /// per-position and a rewind is exact. glm5next snapshots its KDA state
-        /// (see GlmDsaModel.Glm5NextSpeculative.cs).</summary>
+        /// per-position and a rewind is exact, so there is nothing to snapshot.</summary>
         public void SpecSnapshotRecurrentState()
         {
-            RefuseUnmirroredGlmOperation("speculative recurrent-state snapshots");
-            if (IsGlm5NextArch)
-                Glm5NextSnapshotRecurrentState();
         }
 
         /// <summary>See <see cref="SpecSnapshotRecurrentState"/>.</summary>
         public void SpecRestoreRecurrentState()
         {
-            RefuseUnmirroredGlmOperation("speculative recurrent-state restore");
-            if (IsGlm5NextArch)
-                Glm5NextRestoreRecurrentState();
         }
 
         public void SpecRewindCache(int length)
         {
-            RefuseUnmirroredGlmOperation("speculative cache rewind");
             if (length < 0)
                 throw new ArgumentOutOfRangeException(nameof(length));
-            if (IsGlm5NextArch)
-            {
-                Glm5NextRewindCache(length);
-                return;
-            }
             if (UsesNativeExecutor)
             {
                 RewindNative(length);
@@ -266,7 +234,6 @@ namespace TensorSharp.Models
         /// </summary>
         public void SpecForward(int[] tokens, float[] hAllOut, float[] logitsOut, bool allLogitsRows)
         {
-            RefuseUnmirroredGlmOperation("speculative forwards");
             ArgumentNullException.ThrowIfNull(tokens);
             if (tokens.Length == 0)
                 throw new ArgumentException("At least one token is required.", nameof(tokens));
@@ -274,11 +241,6 @@ namespace TensorSharp.Models
             if (UsesNativeExecutor)
             {
                 SpecForwardNative(tokens, hAllOut, logitsOut, allLogitsRows);
-                return;
-            }
-            if (IsGlm5Next)
-            {
-                SpecForwardGlm5Next(tokens, hAllOut, logitsOut, allLogitsRows);
                 return;
             }
 

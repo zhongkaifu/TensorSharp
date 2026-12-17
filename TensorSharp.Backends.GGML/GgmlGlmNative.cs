@@ -20,47 +20,6 @@ namespace TensorSharp.GGML
         private const string DllName = "GgmlOps";
         private const CallingConvention Conv = CallingConvention.Cdecl;
 
-        [UnmanagedFunctionPointer(Conv)]
-        [return: MarshalAs(UnmanagedType.I1)]
-        public delegate bool CrossNodeAllReduce(IntPtr user, IntPtr data, int count);
-
-        [UnmanagedFunctionPointer(Conv)]
-        [return: MarshalAs(UnmanagedType.I1)]
-        public delegate bool LayerTransfer(IntPtr user, int peer, int send, IntPtr data, int bytes);
-
-        [DllImport(DllName, CallingConvention = Conv)]
-        private static extern IntPtr TSGgml_GlmLoadModelDistributed(
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int localRanks, int globalRanks, int rankOffset,
-            int nCtx, int nUbatch, int nThreads, [MarshalAs(UnmanagedType.LPUTF8Str)] string backend,
-            CrossNodeAllReduce reduce, IntPtr user);
-
-        [DllImport(DllName, CallingConvention = Conv)]
-        private static extern IntPtr TSGgml_GlmLoadModelLayerPipeline(
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int localDevices, int node, int nodes,
-            int nCtx, int nUbatch, int nThreads, int nCpuMoe,
-            [MarshalAs(UnmanagedType.LPUTF8Str)] string backend, LayerTransfer transfer, IntPtr user);
-
-        public static IntPtr LoadModelDistributed(string path, int localRanks, int globalRanks, int rankOffset,
-            int nCtx, int nUbatch, int nThreads, string backend, CrossNodeAllReduce reduce)
-            => TSGgml_GlmLoadModelDistributed(path, localRanks, globalRanks, rankOffset,
-                nCtx, nUbatch, nThreads, backend, reduce, IntPtr.Zero);
-
-        [DllImport(DllName, CallingConvention = Conv)]
-        private static extern int TSGgml_GlmSetPipelineDriver(IntPtr handle, int driver);
-
-        /// <summary>Set the pipeline stage whose host samples; its logits are not
-        /// sent when it is the last stage. Every node must pass the same stage.</summary>
-        public static void SetPipelineDriver(IntPtr handle, int driverStage)
-        {
-            if (TSGgml_GlmSetPipelineDriver(handle, driverStage) != 1)
-                throw new InvalidOperationException("The native GLM executor rejected the pipeline driver stage.");
-        }
-
-        public static IntPtr LoadModelLayerPipeline(string path, int localDevices, int node, int nodes,
-            int nCtx, int nUbatch, int nThreads, int nCpuMoe, string backend, LayerTransfer transfer)
-            => TSGgml_GlmLoadModelLayerPipeline(path, localDevices, node, nodes, nCtx, nUbatch, nThreads,
-                nCpuMoe, backend, transfer, IntPtr.Zero);
-
         /// <summary>No routed-expert CPU offload (the default).</summary>
         public const int CpuMoeNone = 0;
         /// <summary>Offload only as many leading layers as the VRAM actually needs.</summary>
@@ -118,12 +77,6 @@ namespace TensorSharp.GGML
         [DllImport(DllName, CallingConvention = Conv)]
         private static extern void TSGgml_GlmFree(IntPtr handle);
 
-        [DllImport(DllName, CallingConvention = Conv)]
-        private static extern unsafe int TSGgml_GlmQueueVisionRows(IntPtr handle, float* rows, int nRows, int index);
-
-        [DllImport(DllName, CallingConvention = Conv)]
-        private static extern void TSGgml_GlmClearVisionRows(IntPtr handle);
-
         // ---- NextN/MTP speculative decoding -------------------------------
 
         [DllImport(DllName, CallingConvention = Conv)]
@@ -143,14 +96,6 @@ namespace TensorSharp.GGML
         [DllImport(DllName, CallingConvention = Conv)]
         private static extern unsafe int TSGgml_GlmMtpCatchUp(IntPtr handle, int* tokens, int nTokens,
             float* hRows, int startPos);
-
-        // ---- glm5next KDA recurrent-state snapshot (speculative rollback) ----
-
-        [DllImport(DllName, CallingConvention = Conv)]
-        private static extern int TSGgml_GlmKdaStateCapture(IntPtr handle);
-
-        [DllImport(DllName, CallingConvention = Conv)]
-        private static extern int TSGgml_GlmKdaStateRestore(IntPtr handle);
 
         [DllImport(DllName, CallingConvention = Conv)]
         private static extern int TSGgml_GlmResetChecked(IntPtr handle);
@@ -194,21 +139,6 @@ namespace TensorSharp.GGML
         }
 
         public static void Reset(IntPtr handle) => TSGgml_GlmReset(handle);
-
-        /// <summary>Queue projected vision-embedding rows (glm5next) to override the
-        /// token embeddings of image-placeholder positions in the NEXT Forward call.
-        /// <paramref name="index"/> is the first placeholder's position within that
-        /// call's token array. The queue is consumed by the forward.</summary>
-        public static unsafe bool QueueVisionRows(IntPtr handle, float[] rows, int nRows, int index)
-        {
-            fixed (float* r = rows)
-            {
-                return TSGgml_GlmQueueVisionRows(handle, r, nRows, index) != 0;
-            }
-        }
-
-        /// <summary>Drop queued vision rows (a cancelled or re-planned prompt).</summary>
-        public static void ClearVisionRows(IntPtr handle) => TSGgml_GlmClearVisionRows(handle);
 
         /// <summary>Drop the KV of the tokens after <paramref name="nPast"/>.</summary>
         public static bool Rewind(IntPtr handle, int nPast) => TSGgml_GlmRewind(handle, nPast) != 0;
@@ -288,19 +218,6 @@ namespace TensorSharp.GGML
                 return TSGgml_GlmMtpCatchUp(handle, t, tokens.Length, h, startPos) != 0;
             }
         }
-
-        // ---- glm5next KDA recurrent-state snapshot (speculative rollback) ----
-
-        /// <summary>Copy the active slot's KDA recurrent state (every rank and
-        /// layer, device-to-device) into the executor's snapshot arena and record
-        /// the slot's position. Taken right before a speculative verify batch.</summary>
-        public static bool KdaStateCapture(IntPtr handle) => TSGgml_GlmKdaStateCapture(handle) != 0;
-
-        /// <summary>Copy the snapshot back into the active slot and rewind it to the
-        /// captured position. Returns that position, or -1 when no usable snapshot
-        /// exists for the active slot (never taken, taken of another slot, or
-        /// invalidated by a reset / free).</summary>
-        public static int KdaStateRestore(IntPtr handle) => TSGgml_GlmKdaStateRestore(handle);
 
         public static bool ResetChecked(IntPtr handle) => TSGgml_GlmResetChecked(handle) != 0;
     }

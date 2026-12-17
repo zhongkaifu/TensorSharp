@@ -148,6 +148,9 @@ namespace TensorSharp.Graph
         /// <inheritdoc cref="IGraphExecutor.WarmProducts"/>
         public virtual bool WarmProducts(IGraphWeight weight, IReadOnlyList<int> rows) => false;
 
+        /// <inheritdoc cref="IGraphExecutor.PreloadKernels"/>
+        public virtual void PreloadKernels(bool experts) { }
+
         /// <inheritdoc cref="IGraphExecutor.RunWhileNextRecordedStepRuns"/>
         public virtual bool RunWhileNextRecordedStepRuns(Action work) => false;
 
@@ -2559,7 +2562,10 @@ namespace TensorSharp.Graph
                         if (nx[0] != a.Weight.Ne0 || nx[2] != groups[2] || nx[3] != 1)
                             throw new NotSupportedException($"product of a weight in {groups[2]} groups of [{a.Weight.Ne0}, {groups[1]}] with [{string.Join(",", nx)}]");
                         _paths.Products++;
-                        return new Value { Tensor = run.Keep(GroupedWeightProduct(a.Weight, groups[1], groups[2], T(1), run, exactRows)) };
+                        // The program's operand request holds for the groups' products too (an executor with a kernel that keeps them F32).
+                        ProductOperandsF32Requested = Ip(GraphOpParams.MulMat.Ip.SrcPrecision, 0) == GraphProductPrecision.F32Operands;
+                        try { return new Value { Tensor = run.Keep(GroupedWeightProduct(a.Weight, groups[1], groups[2], T(1), run, exactRows)) }; }
+                        finally { ProductOperandsF32Requested = false; }
                     }
                     // A product the program asks to reduce each column in one order whatever the columns beside it
                     // (GraphProductPrecision.ExactRows), where the executor has such a kernel; else its usual product.
@@ -2872,17 +2878,27 @@ namespace TensorSharp.Graph
         /// with eps^2 / n gave x / sqrt(|x|^2 + eps^2), the same only where eps is negligible: Inkling 2's clip runs it with
         /// eps = 22.6.
         /// </summary>
+        /// <remarks>Built from the overridable pieces (<see cref="SumRows"/>, <see cref="Sqrt"/>, <see cref="TryBinaryBroadcast"/>),
+        /// which here are the same ops as before (Ops.Sum over the rows, Ops.Pow 0.5, the division by the expanded norms), so an
+        /// executor with kernels for them runs it on the device: the CUDA executor has no pow, and its host-side reductions and
+        /// broadcasts would copy every KDA layer's q and k to the host (GLM-5.3 Flash's L2 norms).</remarks>
         protected virtual Tensor L2Norm(Tensor x, float eps)
         {
             long cols = x.Sizes[^1];
             using Tensor rows = x.View(x.ElementCount() / cols, cols);
             using Tensor squares = Ops.Mul(null, rows, rows);
-            using Tensor norm = Ops.Sum(null, squares, 1);                                                      // [rows, 1]
-            Ops.Pow(norm, norm, 0.5f);
+            using Tensor sums = SumRows(squares);                                                              // [rows, 1]
+            using Tensor norm = Sqrt(sums);
             Ops.Clamp(norm, norm, eps, float.MaxValue);
-            using Tensor spread = norm.Expand(rows.Sizes);
-            using Tensor y = Ops.Div(null, rows, spread);
-            return y.View(x.Sizes);
+            var y = new Tensor(Allocator, DType.Float32, rows.Sizes);
+            if (!TryBinaryBroadcast(GraphOp.Div, y, rows, norm, Ne(rows), Ne(norm)))
+            {
+                y.Dispose();
+                using Tensor spread = norm.Expand(rows.Sizes);
+                y = Ops.Div(null, rows, spread);
+            }
+            using (y)
+                return y.View(x.Sizes);
         }
 
         /// <summary>

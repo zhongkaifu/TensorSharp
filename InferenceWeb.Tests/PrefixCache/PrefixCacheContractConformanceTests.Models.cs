@@ -169,6 +169,50 @@ public sealed partial class PrefixCacheContractConformanceTests
         }
     }
 
+    /// <summary>The script on GLM-5.3 Flash's frozen synthetic fixture (<see cref="Glm5NextGoldens"/>, written in process) loaded
+    /// through its descriptor, which builds the shared decoder runtime's family on the managed backend (stage S10): slots, clones,
+    /// donations, the primary conversion and checkpoint files of a model whose KDA states, K = V latent rows and pooled indexer
+    /// rows ride beside the cache. The shared prefix (80 tokens) is past the pooled selection's dense budget (67 cells), so every
+    /// continuation selects; a recurrent stack refuses an in-range rewind (truncation None).</summary>
+    [Trait("Category", "PrefixCacheModel")]
+    [Fact]
+    public void Glm5Next_SyntheticFixture_PassesTheConformanceScript_OnCpu()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "ts-glm5next-prefix-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Glm5NextGoldens.WriteFixture("g5n", dir);
+            using var model = Assert.IsType<Glm5NextRuntimeModel>(ModelBase.Create(path, BackendType.Cpu));
+            var sink = new RecordingPayloadSink();
+            model.AttachPrefixCache(sink);
+            ConformanceReport report = PrefixCacheConformanceScript.Run(new ConformanceSubject
+            {
+                Name = "glm5next-synthetic",
+                Model = model,
+                SharedPrefix = Glm5NextGoldens.Tokens(80, 0x5EED80u),
+                Suffix = Glm5NextGoldens.Tokens(8, 0x5EED08u),
+                DecodeTokens = 8,
+                DonateAfter = 3,
+                RewindTokens = 4,
+                Log = _output.WriteLine,
+            });
+
+            Assert.Contains("capture", report.Ran);
+            Assert.Contains("clone x2", report.Ran);
+            Assert.Contains("donate/return/donate", report.Ran);
+            Assert.Contains("truncate refused (Truncation=None)", report.Ran);
+            Assert.Contains("primary conversion", report.Ran);
+            Assert.Contains(report.Ran, r => r.StartsWith("batched release", StringComparison.Ordinal));
+            Assert.Contains(report.Ran, r => r.StartsWith("export/import", StringComparison.Ordinal));
+            _output.WriteLine($"reclaims reported through the sink: {sink.Reports.Count}");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+        }
+    }
+
     /// <summary>The same script on the full DeepSeek V4.1 Flash checkpoint, on the shared decoder runtime; gated on its own
     /// variable so no lane loads it by accident.</summary>
     [Trait("Category", "PrefixCacheModel")]

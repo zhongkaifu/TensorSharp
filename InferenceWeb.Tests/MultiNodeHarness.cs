@@ -35,9 +35,13 @@ internal static class MultiNodeHarness
     /// <summary>One placement over the nodes. <see cref="Mode"/>: "ls" (a multi-node layer split, <see cref="Stages"/> x
     /// <see cref="Tp"/> per node) or "tp" (multi-node tensor parallelism, <see cref="Tp"/> ranks per node).
     /// <see cref="Draft"/>: a drafter (<c>--draft-model</c>) the driver attaches; the workers are given none (the nodes agree
-    /// on its targets before the layer plan).</summary>
+    /// on its targets before the layer plan). <see cref="PromptChunk"/>: every node's prompt chunk rows (PromptChunkTokensForTests;
+    /// 0: the family's), so a short prompt pipelines over the nodes in chunks. <see cref="Glm"/>: the GLM-5.3 Flash runtime family
+    /// (<see cref="GlmDsaArchitecture"/>'s runtime model) instead of
+    /// DeepSeek V4.1's.</summary>
     internal sealed record Spec(string Model, BackendType Backend, string Mode, int[] Stages, int[] Tp, string[] Peers,
-        KvCacheDtype KvDtype, bool Yoco, bool ExactRows = false, bool? EngramOnHost = null, string Draft = null);
+        KvCacheDtype KvDtype, bool Yoco, bool ExactRows = false, bool? EngramOnHost = null, string Draft = null, int PromptChunk = 0,
+        bool Glm = false);
 
     /// <summary>The flow's settings of a node (and of the one-device reference): KV dtype, YOCO, Engram placement, exact rows.</summary>
     public static IDisposable Settings(Spec spec)
@@ -62,8 +66,12 @@ internal static class MultiNodeHarness
         };
         try
         {
-            return DeepSeek41Architecture.CreateRuntimeModel(spec.Model, spec.Backend, spec.Mode == "tp" ? spec.Tp[node] : 1, group,
-                draftModelPath: node == 0 ? spec.Draft : null);
+            ModelBase model = spec.Glm
+                ? GlmDsaArchitecture.CreateRuntimeModel(spec.Model, spec.Backend, spec.Mode == "tp" ? spec.Tp[node] : 1, group)
+                : DeepSeek41Architecture.CreateRuntimeModel(spec.Model, spec.Backend, spec.Mode == "tp" ? spec.Tp[node] : 1, group,
+                    draftModelPath: node == 0 ? spec.Draft : null);
+            if (spec.PromptChunk > 0) ((StandardDecoderModel)model).PromptChunkTokensForTests = spec.PromptChunk;
+            return model;
         }
         catch
         {
@@ -72,11 +80,13 @@ internal static class MultiNodeHarness
         }
     }
 
-    /// <summary>A layer-split node's devices: simulated host devices on the managed backend, ggml-cpu's one device.</summary>
+    /// <summary>A layer-split node's devices: simulated host devices on the managed backend, ggml-cpu's one device, a node's
+    /// first ggml-cuda GPUs (one a stage; every process of a test sees the same GPUs, so its nodes share them).</summary>
     private static ITensorParallelGroup LocalStageDevices(BackendType backend, int stages, int tp) => backend switch
     {
         BackendType.Cpu => new SimulatedDeviceGroup(stages * tp),
         BackendType.GgmlCpu when stages * tp == 1 => ModelBase.CreateGgmlLocalLayerSplitGroup(BackendType.GgmlCpu, 1),
+        BackendType.GgmlCuda when tp == 1 => ModelBase.CreateGgmlLocalLayerSplitGroup(BackendType.GgmlCuda, stages),
         _ => throw new NotSupportedException($"The harness has no {stages} x {tp} node devices on {backend}."),
     };
 

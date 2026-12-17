@@ -53,6 +53,21 @@ public class TranscriptSemanticPreservationTests
     public void OmittedReasoning_StillReplaysTheRecordedTurn()
         => new Replay("answer", "answer", originalThinking: "a b", clientThinking: null).AssertAccepted();
 
+    /// <summary>The reasoning sent back inside the reply in the template's tags (a client keeping a streamed reply as one
+    /// text) is the recorded turn when the tags hold its reasoning and the rest its content; anything else differs.</summary>
+    [Theory]
+    [InlineData("<think>a b</think>answer", true)]
+    [InlineData("<think>\na b\n</think>answer", true)]
+    [InlineData("<think>a c</think>answer", false)]
+    [InlineData("<think>a b</think>answer!", false)]
+    [InlineData("<think>a b</think> answer", false)]
+    [InlineData("<think>a banswer", false)]
+    public void ReasoningSentBackInsideItsTags_ReplaysOnlyTheRecordedTurn(string client, bool accepts)
+    {
+        var replay = new Replay("answer", client, originalThinking: "a b", clientThinking: null);
+        if (accepts) replay.AssertAccepted(); else replay.AssertRejected();
+    }
+
     [Fact]
     public void ToolArgumentObjectOrderAndCallId_StillMatchExactValues()
         => new Replay("", "",

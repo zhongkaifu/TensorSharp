@@ -5,6 +5,7 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
+using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO;
@@ -118,7 +119,26 @@ namespace TensorSharp.Runtime.Speculative
             RejectRemoved(args);
             SpeculationEnvVars.RejectRemoved();
 
-            bool changed = false;
+            IReadOnlyList<(string Variable, string Value)> variables = Parse(args);
+            foreach ((string variable, string value) in variables)
+                Environment.SetEnvironmentVariable(variable, value);
+            return variables.Count > 0;
+        }
+
+        /// <summary>
+        /// The <c>TS_SPEC_*</c> variables the speculative flags in <paramref name="args"/> stand for, in the order
+        /// <see cref="Apply"/> publishes them (a later one wins), validated as <see cref="Apply"/> validates them, without
+        /// touching the process environment; empty when no flag is present. <see cref="SpeculationOptions.FromVariables"/>
+        /// over them (and whatever the environment already held) is what the line resolves to.
+        /// </summary>
+        /// <exception cref="ArgumentException">A flag carried a missing or unusable value, or a removed spelling was used.</exception>
+        public static IReadOnlyList<(string Variable, string Value)> Parse(string[] args)
+        {
+            var variables = new List<(string Variable, string Value)>();
+            if (args == null || args.Length == 0)
+                return variables;
+
+            RejectRemoved(args);
             bool explicitOnOff = false;
             bool draftModelNamed = false;
             for (int i = 0; i < args.Length; i++)
@@ -126,16 +146,14 @@ namespace TensorSharp.Runtime.Speculative
                 string a = args[i];
                 if (IsFlag(a, "--spec"))
                 {
-                    Environment.SetEnvironmentVariable(SpeculationEnvVars.Enabled, "1");
+                    variables.Add((SpeculationEnvVars.Enabled, "1"));
                     explicitOnOff = true;
-                    changed = true;
                     continue;
                 }
                 if (IsFlag(a, "--no-spec"))
                 {
-                    Environment.SetEnvironmentVariable(SpeculationEnvVars.Enabled, "0");
+                    variables.Add((SpeculationEnvVars.Enabled, "0"));
                     explicitOnOff = true;
-                    changed = true;
                     continue;
                 }
                 if (TryReadOption(args, ref i, "--spec-type", out string? typeOpt))
@@ -146,8 +164,7 @@ namespace TensorSharp.Runtime.Speculative
                             $"Invalid value for --spec-type: '{typeOpt}'. Expected one of: "
                             + $"{SpeculatorRegistry.Auto}, {string.Join(", ", SpeculatorRegistry.Names)}.");
                     }
-                    Environment.SetEnvironmentVariable(SpeculationEnvVars.Type, typeOpt.Trim());
-                    changed = true;
+                    variables.Add((SpeculationEnvVars.Type, typeOpt.Trim()));
                     continue;
                 }
                 if (TryReadOption(args, ref i, "--spec-draft", out string? draftOpt))
@@ -158,8 +175,7 @@ namespace TensorSharp.Runtime.Speculative
                         throw new ArgumentException(
                             $"Invalid value for --spec-draft: '{draftOpt}'. Expected an integer in [1, {MaxDraftTokens}].");
                     }
-                    Environment.SetEnvironmentVariable(SpeculationEnvVars.Draft, draft.ToString(CultureInfo.InvariantCulture));
-                    changed = true;
+                    variables.Add((SpeculationEnvVars.Draft, draft.ToString(CultureInfo.InvariantCulture)));
                     continue;
                 }
                 if (TryReadOption(args, ref i, "--spec-pmin", out string? pminOpt))
@@ -172,8 +188,7 @@ namespace TensorSharp.Runtime.Speculative
                             $"Invalid value for --spec-pmin: '{pminOpt}'. Expected a probability in [0, 1] "
                             + "(0 disables the confidence gate).");
                     }
-                    Environment.SetEnvironmentVariable(SpeculationEnvVars.PMin, pmin.ToString(CultureInfo.InvariantCulture));
-                    changed = true;
+                    variables.Add((SpeculationEnvVars.PMin, pmin.ToString(CultureInfo.InvariantCulture)));
                     continue;
                 }
                 // Path to a drafter that ships as its own GGUF: DeepSeek V4's
@@ -189,9 +204,8 @@ namespace TensorSharp.Runtime.Speculative
                 {
                     if (string.IsNullOrWhiteSpace(draftModelOpt) || !File.Exists(draftModelOpt))
                         throw new ArgumentException($"--draft-model file not found: '{draftModelOpt}'.");
-                    Environment.SetEnvironmentVariable(SpeculationEnvVars.DraftModel, draftModelOpt);
+                    variables.Add((SpeculationEnvVars.DraftModel, draftModelOpt));
                     draftModelNamed = true;
-                    changed = true;
                     continue;
                 }
             }
@@ -202,9 +216,9 @@ namespace TensorSharp.Runtime.Speculative
             // server silently did not). An explicit --spec/--no-spec anywhere on
             // the line still wins - the operator said so in words.
             if (draftModelNamed && !explicitOnOff)
-                Environment.SetEnvironmentVariable(SpeculationEnvVars.Enabled, "1");
+                variables.Add((SpeculationEnvVars.Enabled, "1"));
 
-            return changed;
+            return variables;
         }
 
         /// <summary>

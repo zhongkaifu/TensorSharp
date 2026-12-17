@@ -91,8 +91,35 @@ namespace TensorSharp.GGML
         {
         }
 
+        // Every pool of the process, for a diagnostic total of its host memory (HostTotals); weak, so a closed context's pool goes.
+        private static readonly List<WeakReference<GgmlMemoryPool>> s_pools = new();
+
+        /// <summary>Diagnostics: the host memory of every live pool of the process: its blocks held for reuse (retained, free), its
+        /// blocks handed out (outstanding: tensors' host buffers), and the pools counted.</summary>
+        internal static (long RetainedBytes, long OutstandingBytes, int Pools) HostTotals()
+        {
+            long retained = 0, outstanding = 0;
+            int pools = 0;
+            lock (s_pools)
+            {
+                s_pools.RemoveAll(w => !w.TryGetTarget(out _));
+                foreach (WeakReference<GgmlMemoryPool> w in s_pools)
+                {
+                    if (!w.TryGetTarget(out GgmlMemoryPool pool)) continue;
+                    pools++;
+                    lock (pool._lock)
+                    {
+                        retained += pool._retainedBytes;
+                        foreach (PoolBlock block in pool._outstanding.Values) outstanding += (long)block.Size;
+                    }
+                }
+            }
+            return (retained, outstanding, pools);
+        }
+
         internal GgmlMemoryPool(GgmlBackendType backendType, string hugePagesSetting, long retainBudgetBytes)
         {
+            lock (s_pools) s_pools.Add(new WeakReference<GgmlMemoryPool>(this));
             _backendType = backendType;
             _retainBudgetBytes = Math.Max(0, retainBudgetBytes);
             _hostHugePageAdviceEnabled = ShouldAdviseHostHugePages(
@@ -180,6 +207,19 @@ namespace TensorSharp.GGML
         /// <param name="zeroed">True when the block is a fresh anonymous mapping, which the OS
         /// hands out zero-filled; a reused pooled block and the heap fallback may hold old bytes.</param>
         public IntPtr AllocateReportingZero(long byteLength, out bool zeroed)
+        {
+            IntPtr ptr = AllocateCore(byteLength, out zeroed);
+            if (s_traceSites)
+            {
+                long size = byteLength;
+                lock (_lock)
+                    if (_outstanding.TryGetValue(ptr, out PoolBlock block)) size = (long)block.Size;   // a pooled block may be larger
+                ChargeSite(ptr, size);
+            }
+            return ptr;
+        }
+
+        private IntPtr AllocateCore(long byteLength, out bool zeroed)
         {
             zeroed = false;
             nuint size = (nuint)byteLength;
@@ -272,6 +312,7 @@ namespace TensorSharp.GGML
         public void Free(IntPtr ptr, long byteLength)
         {
             if (ptr == IntPtr.Zero) return;
+            if (s_traceSites) ReleaseSite(ptr);
 
             PoolBlock block;
             List<PoolBlock> evicted = null;

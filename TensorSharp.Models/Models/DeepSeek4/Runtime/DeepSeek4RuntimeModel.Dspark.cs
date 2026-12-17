@@ -68,27 +68,14 @@ namespace TensorSharp.Models
                 foreach (string part in new[] { "attn", "ffn" })
                 {
                     string name = LayerName(l, $"hc_{part}_scale.weight");
-                    _hcScales[name] = HostFloats(name, 3);
+                    _sinkhorn.SetScales(name, HostFloats(name, 3));
                 }
             }
         }
 
         /// <summary>The mean of the hyper-connection streams of a captured row [hc·n, rows]: [n, rows] (the legacy's hc_mean:
         /// the streams added in order, then scaled by 1/hc).</summary>
-        protected override int EmitCaptureRow(GraphStep step, int stream)
-        {
-            int rows = step.Rows;
-            long n = Config.HiddenSize;
-            const long f = sizeof(float);
-            int flat = step.Cont(stream);
-            int sum = -1;
-            for (int c = 0; c < _hc; c++)
-            {
-                int part = step.Cont(step.View2(flat, n, rows, _hc * n * f, c * n * f));
-                sum = sum < 0 ? part : step.Op(GraphOp.Add, sum, part);
-            }
-            return step.Op(GraphOp.Scale, stackalloc[] { sum }, default, stackalloc[] { 1f / _hc });
-        }
+        protected override int EmitCaptureRow(GraphStep step, int stream) => _sinkhorn.Mean(step, stream);
 
         protected override int EmitFamilyDraftKey(GraphStep step, int layer, int encoded, int rows, int positions)
         {
@@ -107,15 +94,13 @@ namespace TensorSharp.Models
         /// the weighted sum of the streams [n, rows].</summary>
         private protected int HeadCollapse(GraphStep step, int stream, string fn, string baseW, float[] scale)
         {
-            int rows = step.Rows;
-            long n = Config.HiddenSize;
             if (scale.Length >= _hc)
                 throw new NotSupportedException($"{Family}: a per-stream head scale ({scale.Length} values) is not supported.");
-            int mixes = HcMixes(step, stream, fn);                                                           // [hc, rows]
+            int mixes = _sinkhorn.Mixes(step, stream, fn);                                                   // [hc, rows]
             int pre = step.Op(GraphOp.Scale, stackalloc[] { mixes }, default, stackalloc[] { scale[0] });
             pre = step.Op(GraphOp.Add, pre, step.Weight(baseW));
             pre = step.Op(GraphOp.ScaleBias, stackalloc[] { step.Op(GraphOp.Sigmoid, pre) }, default, stackalloc[] { 1f, _hcEps });
-            return HcPre(step, step.Reshape(step.Cont(stream), n, _hc, rows), pre);
+            return _sinkhorn.Collapse(step, stream, pre);
         }
 
         /// <summary>The drafter's stages are raw layers past the stack: their SwiGLU clamps are the last layer's (the legacy

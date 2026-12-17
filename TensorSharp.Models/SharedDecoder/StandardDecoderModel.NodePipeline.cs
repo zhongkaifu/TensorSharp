@@ -172,6 +172,28 @@ namespace TensorSharp.Models
         private (Tensor Input, Tensor Carry, float[] Extra) ReceiveNodeStage((int[] Starts, int[] Keep)? replay, ref int rows,
             ref int[] first, ref int[] counts, ref int[] starts)
         {
+            CutNodeRows(replay, ref rows, ref first, ref counts, ref starts);
+            return ReceiveNodeRows(rows);
+        }
+
+        /// <summary>Whether a hand-off to this node is the stream alone (no family carry, no stage extra): its first stage's input
+        /// can be made, and its graph traced and built, before the hand-off arrives (<see cref="PrepareNodeStage"/>).</summary>
+        private bool PrebuildsNodeStage => StageCarryWidth == 0 && !HandsStageExtra;
+
+        /// <summary>
+        /// The tensor the previous node's stream hand-off of this step will land in (<see cref="ReceiveNodeRows(int, Tensor)"/>),
+        /// before it arrives, on the active stage's device; the step's rows cut as <see cref="ReceiveNodeStage"/> cuts them.
+        /// </summary>
+        private Tensor PrepareNodeStage((int[] Starts, int[] Keep)? replay, ref int rows, ref int[] first, ref int[] counts, ref int[] starts)
+        {
+            CutNodeRows(replay, ref rows, ref first, ref counts, ref starts);
+            return NodeRowsLanding(rows, StreamWidth) ?? new Tensor(_allocator, DType.Float32, rows, StreamWidth);
+        }
+
+        /// <summary>A row replay whose layer an earlier node holds cut the rows there: the step's rows, first rows, counts and
+        /// starts become the kept ones.</summary>
+        private void CutNodeRows((int[] Starts, int[] Keep)? replay, ref int rows, ref int[] first, ref int[] counts, ref int[] starts)
+        {
             if (replay is { } plan && RowReplay.Active && LayerPlacement.FirstLayer > RowReplay.Layer)
             {
                 var keptFirst = new int[counts.Length];
@@ -185,6 +207,20 @@ namespace TensorSharp.Models
                 }
                 (rows, first, counts, starts) = (at, keptFirst, (int[])plan.Keep.Clone(), keptStarts);
             }
+        }
+
+        /// <summary>
+        /// The previous node's hand-off of <paramref name="rows"/> rows (a step's, or a pipelined prompt's chunk's: as the
+        /// sender's last stage handed them on): the stream and the family's carry as tensors on the active stage's device, and
+        /// its stage extra. The stream alone (no carry, no extra: GLM-5.3 Flash's hyper-connection streams) is received straight
+        /// into its tensor's host memory where the tensor has one (GGML's, the managed backend's): through a fresh array, then a
+        /// copy into the tensor, a ~512-row prompt's 32 MB stream took 21-71 ms on the receiving node, on the critical path of
+        /// every hand-off (GLM-5.3 Flash over two nodes of two A40s; the sender's write 5-8 ms; S10b).
+        /// </summary>
+        /// <param name="into">The stream's tensor, made before the hand-off arrived (<see cref="PrepareNodeStage"/>; the caller's), or
+        /// null: one is made here. A hand-off into it must be the stream alone.</param>
+        private (Tensor Input, Tensor Carry, float[] Extra) ReceiveNodeRows(int rows, Tensor into = null)
+        {
             var header = new float[NodeStageHeaderWords];
             int source = LayerPlacement.PreviousNode;
             LayerSplitGroup.Receive(header, header.Length, source);
@@ -196,29 +232,100 @@ namespace TensorSharp.Models
                     $"extra {extraFloats}).");
             long streamFloats = (long)rows * width, carryFloats = (long)rows * carryWidth;
             long total = checked(streamFloats + carryFloats + Math.Max(0, extraFloats));
-            var body = new float[checked((int)total)];
-            if (total > 0) LayerSplitGroup.Receive(body, body.Length, source);
+            if (into != null && total != streamFloats)
+                throw new InvalidOperationException($"{Config.Architecture}: node {LayerPlacement.NodeId} traced its first stage for the stream alone, " +
+                    $"and node {source} sent a carry of {carryWidth} or an extra of {extraFloats} beside it.");
             Tensor input = null, carry = null;
             try
             {
-                input = CreateFloatTensor(body.AsSpan(0, (int)streamFloats).ToArray(), rows, width);
-                HostWritten(input);
-                if (carryWidth > 0)
+                input = into ?? (total == streamFloats ? NodeRowsLanding(rows, width) : null);
+                input ??= new Tensor(_allocator, DType.Float32, rows, width);
+                float[] extra = null;
+                if (total == streamFloats && total > 0 && HostAddressable(input))
                 {
-                    carry = CreateFloatTensor(body.AsSpan((int)streamFloats, (int)carryFloats).ToArray(), rows, carryWidth);
-                    HostWritten(carry);
+                    input.Storage.EnsureHostReadable();
+                    unsafe
+                    {
+                        LayerSplitGroup.Receive(new Span<float>((float*)TensorComputePrimitives.GetStoragePointer(input), checked((int)total)),
+                            source);
+                    }
                 }
-                float[] extra = extraFloats < 0 ? null : body.AsSpan((int)(streamFloats + carryFloats), extraFloats).ToArray();
+                else
+                {
+                    var body = new float[checked((int)total)];
+                    if (total > 0) LayerSplitGroup.Receive(body, body.Length, source);
+                    CopyIntoTensor(input, body, 0, streamFloats);
+                    if (carryWidth > 0)
+                    {
+                        carry = new Tensor(_allocator, DType.Float32, rows, carryWidth);
+                        CopyIntoTensor(carry, body, streamFloats, carryFloats);
+                        HostWritten(carry);
+                    }
+                    if (extraFloats >= 0) extra = body.AsSpan((int)(streamFloats + carryFloats), extraFloats).ToArray();
+                }
+                HostWritten(input);
                 Census.NodeHandOffs++;
                 Census.NodeHandOffBytes += total * sizeof(float);
                 return (input, carry, extra);
             }
             catch
             {
-                input?.Dispose();
+                if (into == null) input?.Dispose();
                 carry?.Dispose();
                 throw;
             }
+        }
+
+        /// <summary>A prompt's stream hand-offs of up to this many rows land in <see cref="_nodeRowsLanding"/> (a 1,024-row
+        /// pipelined chunk of GLM-5.3 Flash's four 4,096-wide streams is 64 MB); longer ones, and a step's few rows, in a tensor
+        /// of their own.</summary>
+        private const int NodeRowsLandingRows = 1024;
+
+        /// <summary>
+        /// The tensor a prompt's stream hand-offs land in, on this node's first local stage, kept across them (each hand-off a
+        /// view of its first rows): GGML's host pool hands buffers past 8 MB back to the system on CUDA, so a ~512-row hand-off's
+        /// 32 MB tensor of its own was a fresh mapping every time, each of its pages faulted in by the receive (on glm-c a 32 MB
+        /// loopback receive took 22-24 ms into fresh pages against 9-11 into warm ones). Its rows are read by the stage's run
+        /// before the next hand-off lands (each run uploads its inputs; a wavefront's runs end before the next is built).
+        /// </summary>
+        private Tensor _nodeRowsLanding;
+
+        /// <summary>[<paramref name="rows"/>, <paramref name="width"/>] of <see cref="_nodeRowsLanding"/> (made on the active
+        /// stage's device the first time), or null where a hand-off takes a tensor of its own.</summary>
+        private Tensor NodeRowsLanding(int rows, int width)
+        {
+            if (rows <= SmallChunkRows || rows > NodeRowsLandingRows || _nodeRowsLandingRefused) return null;
+            if (_nodeRowsLanding is not { } landing || !ReferenceEquals(landing.Allocator, _allocator) || landing.Sizes[1] != width)
+            {
+                _nodeRowsLanding?.Dispose();
+                _nodeRowsLanding = null;
+                landing = new Tensor(_allocator, DType.Float32, NodeRowsLandingRows, width);
+                if (!HostAddressable(landing))
+                {
+                    // (A device's own memory, which the transport cannot write: every hand-off takes a tensor of its own.)
+                    landing.Dispose();
+                    _nodeRowsLandingRefused = true;
+                    return null;
+                }
+                _nodeRowsLanding = landing;
+            }
+            return landing.Narrow(0, 0, rows);
+        }
+
+        private bool _nodeRowsLandingRefused;
+
+        /// <summary>Whether <paramref name="tensor"/>'s storage is host memory the transport may write (GGML's tensors are
+        /// host buffers the devices mirror; the managed backend's are host arrays).</summary>
+        private static bool HostAddressable(Tensor tensor)
+            => tensor.Storage is TensorSharp.GGML.GgmlStorage or TensorSharp.Cpu.CpuStorage;
+
+        /// <summary>Values [<paramref name="offset"/>, +<paramref name="count"/>) of <paramref name="source"/> into
+        /// <paramref name="tensor"/> (whatever its storage).</summary>
+        private static unsafe void CopyIntoTensor(Tensor tensor, float[] source, long offset, long count)
+        {
+            if (count <= 0) return;
+            fixed (float* values = &source[offset])
+                tensor.Storage.CopyToStorage(tensor.StorageOffset, (IntPtr)values, count * sizeof(float));
         }
 
         /// <summary>This node's last local stage's output to the next node: <paramref name="rows"/> rows of the stream, the
@@ -238,12 +345,17 @@ namespace TensorSharp.Models
             };
             int next = LayerPlacement.NextNode;
             long total = checked(streamFloats + carryFloats + Math.Max(0, extraFloats));
-            var body = new float[checked((int)total)];
-            Array.Copy(hidden, 0, body, 0, streamFloats);
-            if (carryFloats > 0) Array.Copy(carry, 0, body, streamFloats, carryFloats);
-            if (extraFloats > 0) Array.Copy(extra, 0, body, streamFloats + carryFloats, extraFloats);
+            // The stream alone goes from the stage's output as it is; otherwise one body of the three, as the receiver takes it.
+            float[] body = hidden;
+            if (total != streamFloats)
+            {
+                body = new float[checked((int)total)];
+                Array.Copy(hidden, 0, body, 0, streamFloats);
+                if (carryFloats > 0) Array.Copy(carry, 0, body, streamFloats, carryFloats);
+                if (extraFloats > 0) Array.Copy(extra, 0, body, streamFloats + carryFloats, extraFloats);
+            }
             LayerSplitGroup.Send(header, header.Length, next);
-            if (total > 0) LayerSplitGroup.Send(body, body.Length, next);
+            if (total > 0) LayerSplitGroup.Send(body, checked((int)total), next);
             Census.NodeHandOffs++;
             Census.NodeHandOffBytes += total * sizeof(float);
         }

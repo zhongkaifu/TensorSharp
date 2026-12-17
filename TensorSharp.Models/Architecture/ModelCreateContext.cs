@@ -7,6 +7,7 @@
 using System;
 
 using TensorSharp.Runtime;
+using TensorSharp.Runtime.Speculative;
 
 namespace TensorSharp.Models.Architecture
 {
@@ -72,12 +73,31 @@ namespace TensorSharp.Models.Architecture
         /// Other families ignore it.</summary>
         public DiffusionLoadOptions Diffusion { get; init; }
 
+        private SpeculationOptions _speculation;
+
+        /// <summary>
+        /// The operator's speculative decoding for this load, as its host resolved it (the server's and the CLI's
+        /// <c>--spec</c> / <c>--spec-type</c> / <c>--draft-model</c>, a library caller's own): a family whose checkpoint carries
+        /// its own drafter (a NextN / MTP block) loads it only when <see cref="SpeculationOptions.DraftsWith"/> holds for it, so a
+        /// run that never drafts with it pays neither its weights nor its rows in every slot (docs/design/glm53flash-unified.md
+        /// D25). Not given (null when the context was made): the <c>TS_SPEC_*</c> environment
+        /// (<see cref="SpeculationOptions.FromEnvironment"/>), read when a family first asks; a family with no drafter of its
+        /// own never does.
+        /// </summary>
+        public SpeculationOptions Speculation
+        {
+            get => _speculation ??= SpeculationOptions.FromEnvironment();
+            init => _speculation = value;
+        }
+
         /// <summary>Rebuild with a different tensor-parallel / layer-split resolution.</summary>
         public ModelCreateContext With(int tpDegree, ITensorParallelGroup tpGroup, int layerSplitDegree)
             => new(GgufPath, Backend, Probe, tpDegree, tpGroup, DraftModelPath, layerSplitDegree)
             {
                 SafetensorsProbe = SafetensorsProbe,
                 Diffusion = Diffusion,
+                // Not read here: an unresolved speculation stays the environment's, read when a family asks.
+                Speculation = _speculation,
             };
     }
 }

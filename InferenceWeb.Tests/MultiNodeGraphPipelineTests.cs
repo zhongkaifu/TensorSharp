@@ -237,6 +237,128 @@ public sealed class MultiNodeGraphPipelineTests(ITestOutputHelper output) : IDis
         AssertBitEqual($"{caseName} over five single-layer nodes", one, nodes);
     }
 
+    // ---------------------------------------------------------------- pipelined prompts over the nodes
+
+    /// <summary>The chunk rows of the pipelined-prompt checks (every node's and the reference's).</summary>
+    internal const int PipelinedChunk = 16;
+
+    /// <summary>
+    /// A prompt and three greedy steps after it (each step's input the last logits' argmax). <paramref name="whole"/>: the prompt
+    /// in one call, which a node of a multi-node pipeline pipelines over every node's stages; else one device's reference, the
+    /// same chunks one call after another. Through the slot API (<paramref name="slots"/>: the engine's lone prompt step,
+    /// mirrored to every node; the reference's chunks are steps of their own, its last row one more) or through Forward (the
+    /// driver's prompt, which every node runs as a refill; the reference's is a refill, chunk after chunk in one call).
+    /// </summary>
+    internal static List<float[]> PipelinedPromptScript(ModelBase model, int[] prompt, bool slots, bool whole)
+    {
+        static int ArgMax(float[] row) => Array.IndexOf(row, row.Max());
+        var rows = new List<float[]>();
+        if (!slots)
+        {
+            model.ResetKVCache();
+            rows.Add((float[])(whole ? model.Forward(prompt) : model.ForwardRefill(prompt)).Clone());
+            for (int i = 0; i < 3; i++) rows.Add((float[])model.Forward(new[] { ArgMax(rows[^1]) }).Clone());
+            return rows;
+        }
+        var sdm = (StandardDecoderModel)model;
+        string[] ids = { "r" };
+        sdm.EnsureSequenceSlot("r", prompt.Length + 8);
+        var logits = new float[1][];
+        int last = prompt.Length - 1;
+        if (whole) Assert.True(sdm.TryForwardUnified(ids, new[] { prompt }, new[] { 0 }, logits));
+        else
+        {
+            for (int from = 0; from < last; from += PipelinedChunk)
+                Assert.True(sdm.TryForwardUnified(ids, new[] { prompt[from..Math.Min(last, from + PipelinedChunk)] }, new[] { from }, logits));
+            Assert.True(sdm.TryForwardUnified(ids, new[] { new[] { prompt[last] } }, new[] { last }, logits));
+        }
+        rows.Add((float[])logits[0].Clone());
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.True(sdm.TryForwardUnified(ids, new[] { new[] { ArgMax(rows[^1]) } }, new[] { prompt.Length + i }, logits));
+            rows.Add((float[])logits[0].Clone());
+        }
+        return rows;
+    }
+
+    /// <summary>
+    /// <see cref="PipelinedPromptScript"/> over a multi-node layer split of <paramref name="shapes"/> ("stages x 1" a node, node 0
+    /// the driver), every node pipelining the prompt over the nodes' stages in <see cref="PipelinedChunk"/>-row chunks, held bit
+    /// for bit to one device's chunks one after another (<paramref name="one"/>); each node ran its own wavefronts (the chunks
+    /// and its stages less one) and the chunks crossed the nodes.
+    /// </summary>
+    internal void AssertPipelinedPromptOverNodes(string label, string path, string shapes, Func<string, ModelBase> one,
+        Func<string, ITensorParallelGroup, ModelBase> create, Func<IDisposable> settings, int[] prompt, bool slots)
+    {
+        List<float[]> reference;
+        using (settings())
+        using (ModelBase model = one(path))
+        {
+            ((StandardDecoderModel)model).PromptChunkTokensForTests = PipelinedChunk;
+            reference = PipelinedPromptScript(model, prompt, slots, whole: false);
+            Assert.Equal(0, ((StandardDecoderModel)model).PipelinedWavefronts);
+        }
+        int[][] nodeShapes = shapes.Split(',').Select(s => s.Split('x').Select(int.Parse).ToArray()).ToArray();
+        int chunks = (prompt.Length - 1 + PipelinedChunk - 1) / PipelinedChunk;
+        long handOffs = 0;
+        List<float[]> nodes = RunNodes(path, nodeShapes.Length,
+            (node, endpoints) => new DistributedLayerSplitGroup(new SimulatedDeviceGroup(nodeShapes[node][0]), node, endpoints, 1, 0),
+            (p, group) =>
+            {
+                ModelBase model = create(p, group);
+                var family = (StandardDecoderModel)model;
+                family.PromptChunkTokensForTests = PipelinedChunk;
+                family.PipelinedPromptForTests = true;
+                return model;
+            },
+            settings, driver => PipelinedPromptScript(driver, prompt, slots, whole: true),
+            models =>
+            {
+                handOffs = models.Sum(m => m.Census.NodeHandOffs);
+                foreach (StandardDecoderModel m in models)
+                    Assert.Equal(chunks + m.Mesh.Stages - 1, m.PipelinedWavefronts);
+            });
+        Assert.True(handOffs > 0, "no stage crossed a node");
+        Assert.Equal(reference.Count, nodes.Count);
+        for (int i = 0; i < reference.Count; i++)
+            Assert.True(reference[i].AsSpan().SequenceEqual(nodes[i]),
+                $"{label}: logits {i} differ (max |d| {reference[i].Zip(nodes[i], (a, b) => Math.Abs(a - b)).Max():E2})");
+        output.WriteLine($"{label}: a {prompt.Length}-token prompt pipelined over nodes {shapes} in {chunks} chunks ({handOffs} node " +
+            $"hand-offs), {reference.Count} logit rows bit-equal to one device's chunks one after another");
+    }
+
+    /// <summary>
+    /// DeepSeek V4.1 over two and three nodes of one and two stages: its stage carry (the hyper-connection stream, delayed gates,
+    /// crossing index groups' queries) and stage extra (KV-source rows) cross the nodes chunk by chunk, and with YOCO the node
+    /// holding the replay layer cuts each chunk's rows (one refill call: the reference's chunks share its replay call).
+    /// </summary>
+    [Theory]
+    [InlineData("1x1,1x1", false, false)]
+    [InlineData("1x1,1x1", false, true)]
+    [InlineData("2x1,1x1", true, false)]
+    [InlineData("1x1,2x1,1x1", true, false)]
+    [InlineData("2x1,2x1", false, true)]
+    public void APipelinedPromptOverNodesIsOneDeviceChunkAfterChunk(string shapes, bool yoco, bool slots)
+    {
+        DeepSeekGoldens.CaseSpec spec = DeepSeek4RuntimeGoldensTests.Spec("v41/decode");
+        string path = Fixture(spec, 2);
+        AssertPipelinedPromptOverNodes($"v41{(yoco ? "@yoco" : "")} {(slots ? "slot" : "forward")} route", path, shapes,
+            p => DeepSeek41Architecture.CreateRuntimeModel(p, BackendType.Cpu),
+            (p, group) => DeepSeek41Architecture.CreateRuntimeModel(p, BackendType.Cpu, 1, group),
+            () => new FlowReset(Settings(yoco, null)), DeepSeekGoldens.Tokens(100, 0x7F4A7C15u), slots);
+    }
+
+    /// <summary>The flow settings of <see cref="Settings"/>, reset with them (the reference's scope ends before the nodes').</summary>
+    private sealed class FlowReset(IDisposable flow) : IDisposable
+    {
+        public void Dispose()
+        {
+            flow.Dispose();
+            DeepSeek41RuntimeModel.YocoKeepForTests.Value = null;
+            DeepSeek41RuntimeModel.EngramOnHostForTests.Value = null;
+        }
+    }
+
     /// <summary>
     /// One vision request over a multi-node layer split: the driver (the last stage) encodes and queues the image span; every node
     /// takes its place and length (its prompt chunks, the image rows' visual router bias and Engram mask on its layers), the node

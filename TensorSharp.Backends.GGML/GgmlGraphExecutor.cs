@@ -209,6 +209,11 @@ namespace TensorSharp.GGML
         public bool TryZeroCachedHostState(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
             => Backend == GgmlBackendType.Cuda && GgmlBasicOps.TryZeroCachedCudaCopies(keys, lengths);
 
+        /// <summary>ggml-cuda and ggml-vulkan memset a device copy on its own device (ggml_backend_tensor_memset), however many
+        /// devices the model spans (a layer split's stages).</summary>
+        public bool TryZeroDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
+            => Backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan && GgmlBasicOps.TryZeroExistingDeviceCopies(keys, lengths);
+
         public bool TryZeroOwnedHostStorage(Storage storage, bool enabledForModel)
             => (_lazyRecurrentState || enabledForModel) && Backend == GgmlBackendType.Cuda
                 && storage is GgmlStorage ggml && ggml.TryZeroHostPages();
@@ -251,6 +256,12 @@ namespace TensorSharp.GGML
 
         /// <summary>Compiled cache-store regions served by the batched kernel.</summary>
         public long BatchedDecodeKvStoresServed => Interlocked.Read(ref _batchedDecodeKvStoresServed);
+
+        private long _hostOutputFloatsSkipped;
+
+        /// <summary>F32 values of compiled outputs that stay on the device at every run (<see cref="GraphProgram.DeviceOutputs"/>), for
+        /// which no host array was made.</summary>
+        public long HostOutputFloatsSkipped => Interlocked.Read(ref _hostOutputFloatsSkipped);
 
         private long _deltaNetDecodeRegionsServed;
         private long _packedDeltaNetDecodeRegionsServed;
@@ -387,6 +398,16 @@ namespace TensorSharp.GGML
                             break;
                         case GraphNodeKind.FusedEnd: g.FusedEnd(n.Srcs); break;
                         case GraphNodeKind.Output:
+                            if (program.DeviceOutputs is { } device && Array.IndexOf(device, outputs.Count) >= 0)
+                            {
+                                // Kept on the device at every run for the next stage: no host memory (the native graph reads nothing
+                                // back into it). A ~512-row GLM-5.3 Flash stage's streams were a fresh 33.5 MB array a stage a step,
+                                // zeroed, and about one gen2 collection a stage (D97).
+                                outputs.Add(Array.Empty<float>());
+                                g.Output(n.Node, IntPtr.Zero, 0);
+                                Interlocked.Add(ref _hostOutputFloatsSkipped, n.Bytes);
+                                break;
+                            }
                             var values = new float[n.Bytes];
                             GCHandle pin = GCHandle.Alloc(values, GCHandleType.Pinned);
                             outputs.Add(values);
@@ -395,7 +416,7 @@ namespace TensorSharp.GGML
                             break;
                     }
                 }
-                return new Plan(g, outputs.ToArray(), pins.ToArray(), served, lowered);
+                return new Plan(g, outputs.ToArray(), pins.ToArray(), served, lowered, program.OutputFloats, program.DeviceOutputs);
             }
             catch
             {
@@ -532,8 +553,9 @@ namespace TensorSharp.GGML
         /// <summary>ggml_cuda hands a whole-layer stage's kept rows to another device's stage without the host (TSGgml_GraphHandOff):
         /// through one reused page-locked buffer a pair (never peer to peer: the peer self-test that chose it corrupted the
         /// process's first stage on virtualized pairs), ordered on the two devices' streams; the next stage's graph copies them
-        /// into its input.</summary>
-        public bool HandsOffTo(IAllocator target) => Backend == GgmlBackendType.Cuda && target is GgmlAllocator;
+        /// into its input. ggml_vulkan (which copies between devices only through the host) reads them once into reused native
+        /// host memory that the next stage's graph uploads: no managed array, clone or fresh host tensor a boundary.</summary>
+        public bool HandsOffTo(IAllocator target) => Backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan && target is GgmlAllocator;
 
         public Tensor HandOff(Tensor rows, IAllocator target, out GraphHandOffPath path)
         {
@@ -564,11 +586,18 @@ namespace TensorSharp.GGML
             private readonly GgmlGraph _graph;
             private readonly GCHandle[] _pins;
 
-            public Plan(GgmlGraph graph, float[][] outputs, GCHandle[] pins, int servedRegions, int loweredRegions)
+            /// <summary>Each output's F32 values (an output kept on the device has no host array), and the outputs every run keeps.</summary>
+            private readonly long[] _outputFloats;
+            private readonly int[] _deviceOnly;
+
+            public Plan(GgmlGraph graph, float[][] outputs, GCHandle[] pins, int servedRegions, int loweredRegions, long[] outputFloats,
+                int[] deviceOnly)
             {
                 _graph = graph;
                 Outputs = outputs;
                 _pins = pins;
+                _outputFloats = outputFloats;
+                _deviceOnly = deviceOnly;
                 ServedRegions = servedRegions;
                 LoweredRegions = loweredRegions;
             }
@@ -587,6 +616,10 @@ namespace TensorSharp.GGML
             internal void PrepareRun()
             {
                 int[] kept = _deviceOutputs ?? Array.Empty<int>();
+                if (_deviceOnly != null)
+                    foreach (int o in _deviceOnly)
+                        if (Array.IndexOf(kept, o) < 0)
+                            throw new InvalidOperationException($"ggml plan output {o} was compiled to stay on the device, and this run reads it back.");
                 if (!kept.AsSpan().SequenceEqual(_nativeKept))
                 {
                     _graph.KeepOutputs(kept);
@@ -622,7 +655,7 @@ namespace TensorSharp.GGML
             {
                 if (_lastKept == null || Array.IndexOf(_lastKept, index) < 0)
                     throw new InvalidOperationException($"ggml plan output {index} was read back to the host, not kept on the device.");
-                long count = Outputs[index].LongLength;
+                long count = _outputFloats[index];
                 var storage = new GgmlKeptOutputStorage(null, _graph, index, count);
                 try { return new Tensor(new[] { count }, new[] { 1L }, storage, 0); }
                 finally { storage.Release(); }

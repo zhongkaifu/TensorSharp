@@ -594,10 +594,12 @@ public static partial class ModelCatalog
             MinDeviceMemoryGB = 192,
             ContextLength = 8192,
             DeclaredContextLength = 1_048_576,
-            // glm5-next: 12 of its 46 layers keep a 512-wide MLA row (no rope) and a
-            // 128-wide indexer key, the rest a fixed KDA state: 12 x (512 + 128) x 2 bytes.
-            // Desktop window 32,768.
-            KvBytesPerToken = 12 * (512 + 128) * 2,
+            // glm5-next on the shared decoder runtime: 11 of its 45 trunk layers keep a 512-wide
+            // K = V latent row (no rope) and the pooled indexer's 128-wide key and 128-wide
+            // compressor gate per token, the rest a fixed KDA state: 11 x (512 + 256) x 2 bytes
+            // (docs/design/glm53flash-unified.md D25; the NextN block's own rows are added only
+            // when a request drafts with it). Desktop window 32,768.
+            KvBytesPerToken = 11 * (512 + 256) * 2,
             KvCacheDtype = "f16",
             LeanCaches = true,
             Sampling = new CatalogSampling(0.7f, 40, 0.95f, 0.0f),

@@ -47,6 +47,9 @@ namespace TensorSharp.Cuda
     internal static class CudaKernelOps
     {
         private const int DecodeAttentionPartitionSize = 512;
+
+        /// <summary>The widest F32 rows a strided copy of one group copies one thread an element (TryCopyStridedBytes).</summary>
+        private const long NarrowRowBytes = 512;
         // The group4 kernels map one WARP to a key row (vs the generic partition
         // kernel's one THREAD per key), so they stay fully populated at much
         // smaller partitions. Smaller partitions matter because Gemma-class
@@ -298,6 +301,16 @@ namespace TensorSharp.Cuda
                 long srcRowPitch = ElementOffsetToBytes(srcStrides[rowDim], dtype);
                 long dstRowPitch = ElementOffsetToBytes(resultStrides[rowDim], dtype);
                 int groupDims = rowDim; // host-looped dims are [0, rowDim)
+
+                // One group of F32 rows of a few elements (a recurrent conv window's columns of every channel) one thread an
+                // element: the pitched-copy kernel gives each row a block (CudaStorage.TryCopyDeviceFromNarrowRowsF32).
+                long groups = 1;
+                for (int d = 0; d < groupDims; d++) groups *= resultSizes[d];
+                if (dtype == DType.Float32 && groups == 1 && innerBytes <= NarrowRowBytes
+                    && resultStorage.TryCopyDeviceFromNarrowRowsF32(srcStorage,
+                        ElementOffsetToBytes(result.StorageOffset, dtype), ElementOffsetToBytes(src.StorageOffset, dtype),
+                        rowCount, innerBytes, dstRowPitch, srcRowPitch))
+                    return true;
 
                 // Up to two group dimensions go into the same launch (a 3D/4D view of a prompt chunk had been a
                 // launch per row: ~90K launches in one Qwen3.5-9B 3.6K-token prefill on direct CUDA).

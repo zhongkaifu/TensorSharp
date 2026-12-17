@@ -1182,16 +1182,23 @@ namespace TensorSharp.MLX
             => ((MlxStorage)t.Storage).CreateArrayView(new[] { 1, (int)t.Sizes[0], (int)t.Sizes[1], (int)t.Sizes[2] },
                 new[] { t.Strides[0] * t.Sizes[0], t.Strides[0], t.Strides[1], t.Strides[2] }, t.StorageOffset);
 
+        /// <summary>Tests: this executor runs the gated delta rule with a per-channel decay (KDA) on the host loop it ran before
+        /// its Metal kernels (<see cref="TensorGraphExecutor"/>'s ggml-cpu loop), so a test or a benchmark can hold the kernels to
+        /// it in one process (an instance switch: the runs execute on the MLX worker thread, where no async-local flows).</summary>
+        internal bool KdaOnHostForTests { get; set; }
+
         /// <summary>
-        /// ggml's gated delta rule on MLX's Metal kernels (the T=1 decode kernel, the blocked prompt
-        /// kernel, or the per-row kernel that keeps every row's state for a verify window). The kernels
-        /// take the decay factor exp(g) and no output scale, so q carries ggml's 1/sqrt(S).
+        /// ggml's gated delta rule on MLX's Metal kernels. A scalar decay: the T=1 decode kernel, the blocked prompt kernel, or
+        /// the per-row kernel that keeps every row's state for a verify window (they take the decay factor exp(g) and no output
+        /// scale, so q carries ggml's 1/sqrt(S)). A per-channel decay (KDA, g [S, H, T, B]): TensorSharp's KDA kernels
+        /// (<see cref="MlxNative.GatedDeltaKda"/>), which take ggml's operands as they are. Other shapes: the host loop.
         /// </summary>
         protected override Tensor GatedDeltaNet(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, Tensor state, int snapshots)
         {
             long[] nq = Ne(q), nv = Ne(v), ng = Ne(g);
             int sv = (int)nv[0], h = (int)nv[1], nt = (int)nv[2], ns = (int)nv[3], hk = (int)nq[1];
             int slots = Math.Max(1, snapshots);
+            if (ng[0] == sv && sv > 1) return KdaGatedDeltaNet(q, k, v, g, beta, state, snapshots);
             if (ng[0] != 1 || nq[0] != sv || sv % 32 != 0 || h % hk != 0 || (slots != 1 && slots != nt)
                 || !(q.Storage is MlxStorage))
                 return base.GatedDeltaNet(q, k, v, g, beta, state, snapshots);
@@ -1201,50 +1208,99 @@ namespace TensorSharp.MLX
             using Tensor qs = decode ? null : Ops.Mul(null, q, 1f / MathF.Sqrt(sv));
             using Tensor decay = decode ? null : Ops.Exp(null, g);
             MlxNative.MlxArray qa = default, ka = default, va = default, ga = default, ba = default, sa = default;
-            MlxNative.MlxArray y = default, next = default, rows = default, order = default, picked = default;
-            MlxNative.MlxArray yFlat = default, sFlat = default;
+            MlxNative.MlxArray y = default, next = default, rows = default;
             try
             {
                 qa = View(qs ?? q); ka = View(k); va = View(v); ga = View(decay ?? g); ba = View(beta); sa = View(state);
                 if (decode)
-                {
                     (y, next) = MlxNative.GatedDeltaDecode(qa, ka, va, ga, ba, sa, ns, hk, h, sv, sv);
-                    sFlat = MlxNative.Reshape(next, new[] { ns * h * sv * sv });
-                }
                 else if (slots == 1)
-                {
                     MlxNative.GatedDelta(qa, ka, va, ga, ba, sa, ns, nt, hk, h, sv, sv, out y, out next);
-                    sFlat = MlxNative.Reshape(next, new[] { ns * h * sv * sv });
-                }
                 else
-                {
-                    // Every row's state [T, B, Hv, Dv, Dk]: ggml's snapshot slots are newest first, so the
-                    // result holds each row's state as its own part in that order (slices, no gather).
                     MlxNative.GatedDeltaRows(qa, ka, va, ga, ba, sa, ns, nt, hk, h, sv, sv, out y, out next, out rows);
-                    yFlat = MlxNative.Reshape(y, new[] { ns * nt * h * sv });
-                    int per = ns * h * sv * sv;
-                    picked = MlxNative.Reshape(rows, new[] { nt * per });
-                    var parts = new MlxNative.MlxArray[1 + nt];
-                    parts[0] = yFlat;
-                    for (int t = 0; t < nt; t++)
-                        parts[1 + t] = MlxNative.Slice(picked, new[] { (nt - 1 - t) * per }, new[] { (nt - t) * per }, new[] { 1 });
-                    var rowsResult = new Tensor(Allocator, DType.Float32, (long)ns * nt * h * sv + (long)nt * per);
-                    ((MlxStorage)rowsResult.Storage).ReplaceDeviceParts(parts);
-                    yFlat = default;
-                    return rowsResult;
-                }
-                yFlat = MlxNative.Reshape(y, new[] { ns * nt * h * sv });
-                long total = (long)ns * nt * h * sv + (long)slots * ns * h * sv * sv;
-                var result = new Tensor(Allocator, DType.Float32, total);
-                // ggml's [outputs | states] as two parts: the views of either read it without a concat.
-                ((MlxStorage)result.Storage).ReplaceDeviceParts(yFlat, sFlat);
-                yFlat = sFlat = default;
-                return result;
+                return GatedDeltaResult(y, next, rows, ns, nt, h, sv, slots);
             }
             finally
             {
-                foreach (var a in new[] { qa, ka, va, ga, ba, sa, y, next, rows, order, picked, yFlat, sFlat })
+                foreach (var a in new[] { qa, ka, va, ga, ba, sa, y, next, rows })
                     MlxNative.FreeArray(a);
+            }
+        }
+
+        /// <summary>
+        /// The gated delta rule with a per-channel decay (KDA: GLM-5.3 Flash's and Raon-1 nano's recurrent layers) on
+        /// <see cref="MlxNative.GatedDeltaKda"/>: a prompt chunk on the blocked kernel, decode rows and a verify window that keeps
+        /// every row's state (snapshots = the rows) on the per-row kernel. q and k [S, Hk, T, B], v [S, H, T, B], g [S, H, T, B]
+        /// and beta [1, H, T, B] contiguous, as ggml asks; other snapshot counts, geometries or storages take the host loop.
+        /// </summary>
+        private Tensor KdaGatedDeltaNet(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, Tensor state, int snapshots)
+        {
+            long[] nq = Ne(q), nk = Ne(k), nv = Ne(v), ng = Ne(g), nb = Ne(beta), nst = Ne(state);
+            int sv = (int)nv[0], h = (int)nv[1], nt = (int)nv[2], ns = (int)nv[3], hk = (int)nq[1];
+            int slots = Math.Max(1, snapshots);
+            bool fits = !KdaOnHostForTests
+                && nq[0] == sv && sv % 32 == 0 && hk > 0 && h % hk == 0 && nq[2] == nt && nq[3] == ns
+                && nk[0] == nq[0] && nk[1] == nq[1] && nk[2] == nt && nk[3] == ns
+                && ng[1] == h && ng[2] == nt && ng[3] == ns && nb[0] == 1 && nb[1] == h && nb[2] == nt && nb[3] == ns
+                && nst[0] * nst[1] * nst[2] * nst[3] == (long)sv * sv * h * ns
+                && (slots == 1 || slots == nt);
+            foreach (Tensor t in new[] { q, k, v, g, beta, state })
+                fits &= t.Storage is MlxStorage && t.ElementType == DType.Float32;
+            if (!fits) return base.GatedDeltaNet(q, k, v, g, beta, state, snapshots);
+
+            bool keepRows = slots > 1;
+            MlxNative.MlxArray qa = default, ka = default, va = default, ga = default, ba = default, sa = default;
+            MlxNative.MlxArray y = default, next = default, rows = default;
+            try
+            {
+                qa = View(q); ka = View(k); va = View(v); ga = View(g); ba = View(beta); sa = View(state);
+                (y, next, rows) = MlxNative.GatedDeltaKda(qa, ka, va, ga, ba, sa, ns, nt, hk, h, sv, sv, keepRows);
+                return GatedDeltaResult(y, next, rows, ns, nt, h, sv, slots);
+            }
+            finally
+            {
+                foreach (var a in new[] { qa, ka, va, ga, ba, sa, y, next, rows })
+                    MlxNative.FreeArray(a);
+            }
+        }
+
+        /// <summary>ggml's result of the gated delta rule from a kernel's arrays (the caller keeps and frees them): the outputs
+        /// <paramref name="y"/> [ns, nt, h, sv], then the state after the last row <paramref name="next"/> (one slot), or with
+        /// <paramref name="slots"/> = nt every row's state from <paramref name="rows"/> [nt, ns, h, sv, sv], newest first (ggml's
+        /// slot order). Device parts: the views of either half read it without a concat.</summary>
+        private Tensor GatedDeltaResult(MlxNative.MlxArray y, MlxNative.MlxArray next, MlxNative.MlxArray rows, int ns, int nt, int h,
+            int sv, int slots)
+        {
+            MlxNative.MlxArray yFlat = default, sFlat = default, picked = default;
+            try
+            {
+                yFlat = MlxNative.Reshape(y, new[] { ns * nt * h * sv });
+                int per = ns * h * sv * sv;
+                if (slots == 1)
+                {
+                    sFlat = MlxNative.Reshape(next, new[] { per });
+                    var result = new Tensor(Allocator, DType.Float32, (long)ns * nt * h * sv + per);
+                    ((MlxStorage)result.Storage).ReplaceDeviceParts(yFlat, sFlat);
+                    yFlat = sFlat = default;
+                    return result;
+                }
+                // Every row's state [T, B, Hv, Dv, Dk]: ggml's snapshot slots are newest first, so the result holds each row's
+                // state as its own part in that order (slices, no gather).
+                picked = MlxNative.Reshape(rows, new[] { nt * per });
+                var parts = new MlxNative.MlxArray[1 + nt];
+                parts[0] = yFlat;
+                for (int t = 0; t < nt; t++)
+                    parts[1 + t] = MlxNative.Slice(picked, new[] { (nt - 1 - t) * per }, new[] { (nt - t) * per }, new[] { 1 });
+                var rowsResult = new Tensor(Allocator, DType.Float32, (long)ns * nt * h * sv + (long)nt * per);
+                ((MlxStorage)rowsResult.Storage).ReplaceDeviceParts(parts);
+                yFlat = default;
+                return rowsResult;
+            }
+            finally
+            {
+                MlxNative.FreeArray(yFlat);
+                MlxNative.FreeArray(sFlat);
+                MlxNative.FreeArray(picked);
             }
         }
 

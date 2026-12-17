@@ -152,6 +152,117 @@ internal static class QwenVLSyntheticMmprojBuilder
         return path;
     }
 
+    /// <summary>
+    /// A GLM-OCR tower's shape (GLM-5.3 Flash's <c>glm5next</c> mmproj): <see cref="Hidden"/> wide blocks of
+    /// <see cref="Heads"/> heads, a <see cref="Intermediate"/>-wide clamped SwiGLU, and a merger to rows of
+    /// <see cref="ProjectionDim"/> (the text model's width) through a <see cref="MergerIntermediate"/>-wide SwiGLU. The defaults
+    /// are a wiring and arithmetic fixture at the real tower's head width (64) with a clamp the activations reach;
+    /// <see cref="Production"/> is the published tower's geometry (24 blocks of 1024, 16 heads, FFN 4096, projection and merger
+    /// 6144) for encode-time benches. <see cref="BF16"/> stores every matrix and kernel BF16 (the published mmproj-BF16), the
+    /// vectors F32.
+    /// </summary>
+    internal sealed record GlmOcrSpec
+    {
+        public int PatchSize { get; init; } = 14;
+        public int Hidden { get; init; } = 256;
+        public int Intermediate { get; init; } = 512;
+        public int Heads { get; init; } = 4;
+        public int Blocks { get; init; } = 2;
+        public int ProjectionDim { get; init; } = 256;
+        public int MergerIntermediate { get; init; } = 512;
+        public float SwigluLimit { get; init; } = 3f;
+        public bool BF16 { get; init; }
+        public string Name { get; init; } = "tiny-glm-ocr";
+
+        /// <summary>The standard deviation the gate and up products give unit inputs: 2 puts a tenth of them past the
+        /// fixture's clamp of 3, so the clamp is exercised. The other products give order-one activations, the merger rows of the
+        /// text embeddings' order.</summary>
+        public float GateUpStd { get; init; } = 2f;
+
+        /// <summary>The published GLM-5.3 Flash mmproj's geometry (its projection and merger width inferred from the file's
+        /// size: 1,164,010,080 bytes of BF16 matrices with F32 vectors), clamp 10.</summary>
+        public static GlmOcrSpec Production(bool bf16 = true) => new()
+        {
+            Hidden = 1024, Intermediate = 4096, Heads = 16, Blocks = 24, ProjectionDim = 6144, MergerIntermediate = 6144,
+            SwigluLimit = 10f, BF16 = bf16, Name = "glm-ocr-production-widths", GateUpStd = 1f,
+        };
+    }
+
+    /// <summary>
+    /// Writes a GLM-OCR mmproj (<c>clip.projector_type</c> <c>glm5next</c>) in llama.cpp's layout: the two patch-kernel slices,
+    /// per block RMS <c>ln1</c>/<c>ln2</c>, the fused biased qkv, per-head <c>attn_q_norm</c>/<c>attn_k_norm</c>, the biased
+    /// output and the biased gate / up / down, then <c>v.post_ln</c> and the merger (<c>mm.patch_merger</c> conv kernel
+    /// [2, 2, hidden, proj] and bias, <c>mm.model.fc</c>, <c>mm.post_norm</c> weight and bias, <c>mm.gate</c> / <c>mm.up</c> /
+    /// <c>mm.down</c>). Values are deterministic per tensor name.
+    /// </summary>
+    internal static string WriteGlmOcr(string path, GlmOcrSpec spec)
+    {
+        int c = spec.Hidden, ff = spec.Intermediate, p = spec.PatchSize, proj = spec.ProjectionDim, mff = spec.MergerIntermediate;
+        int head = c / spec.Heads;
+        float Scale(int inputs, float target) => target * 1.7320508f / MathF.Sqrt(inputs);   // uniform values of that output std
+        var tensors = new List<TensorSpec>
+        {
+            Gen("v.patch_embd.weight", Scale(3 * p * p, 0.7f), p, p, 3, c),
+            Gen("v.patch_embd.weight.1", Scale(3 * p * p, 0.7f), p, p, 3, c),
+            Gen("v.patch_embd.bias", 0.05f, c),
+            Gen("v.post_ln.weight", 0.1f, c, offset: 1f),
+            Gen("mm.patch_merger.weight", Scale(4 * c, 1f), 2, 2, c, proj),
+            Gen("mm.patch_merger.bias", 0.05f, proj),
+            Gen("mm.model.fc.weight", Scale(proj, 1f), proj, proj),
+            Gen("mm.post_norm.weight", 0.1f, proj, offset: 1f),
+            Gen("mm.post_norm.bias", 0.05f, proj),
+            Gen("mm.gate.weight", Scale(proj, spec.GateUpStd), proj, mff),
+            Gen("mm.up.weight", Scale(proj, spec.GateUpStd), proj, mff),
+            Gen("mm.down.weight", Scale(mff, 0.3f), mff, proj),
+        };
+        for (int b = 0; b < spec.Blocks; b++)
+        {
+            string n = $"v.blk.{b}.";
+            tensors.Add(Gen(n + "ln1.weight", 0.1f, c, offset: 1f));
+            tensors.Add(Gen(n + "attn_qkv.weight", Scale(c, 1f), c, 3 * c));
+            tensors.Add(Gen(n + "attn_qkv.bias", 0.05f, 3 * c));
+            tensors.Add(Gen(n + "attn_q_norm.weight", 0.2f, head, offset: 1f));
+            tensors.Add(Gen(n + "attn_k_norm.weight", 0.2f, head, offset: 1f));
+            tensors.Add(Gen(n + "attn_out.weight", Scale(c, 0.5f), c, c));
+            tensors.Add(Gen(n + "attn_out.bias", 0.05f, c));
+            tensors.Add(Gen(n + "ln2.weight", 0.1f, c, offset: 1f));
+            tensors.Add(Gen(n + "ffn_gate.weight", Scale(c, spec.GateUpStd), c, ff));
+            tensors.Add(Gen(n + "ffn_gate.bias", 0.05f, ff));
+            tensors.Add(Gen(n + "ffn_up.weight", Scale(c, spec.GateUpStd), c, ff));
+            tensors.Add(Gen(n + "ffn_up.bias", 0.05f, ff));
+            tensors.Add(Gen(n + "ffn_down.weight", Scale(ff, 0.3f), ff, c));
+            tensors.Add(Gen(n + "ffn_down.bias", 0.05f, c));
+        }
+        if (spec.BF16)
+            foreach (TensorSpec t in tensors)
+                if (t.Dims.Length >= 2) t.BFloat = true;
+        var kv = new List<KvEntry>
+        {
+            new KvStr { Key = "general.architecture", V = "clip" },
+            new KvStr { Key = "general.type", V = "mmproj" },
+            new KvStr { Key = "general.name", V = spec.Name },
+            new KvBool { Key = "clip.has_vision_encoder", V = true },
+            new KvStr { Key = "clip.projector_type", V = "glm5next" },
+            new KvU32 { Key = "clip.vision.image_size", V = 448 },
+            new KvU32 { Key = "clip.vision.patch_size", V = (uint)p },
+            new KvU32 { Key = "clip.vision.embedding_length", V = (uint)c },
+            new KvU32 { Key = "clip.vision.feed_forward_length", V = (uint)ff },
+            new KvU32 { Key = "clip.vision.attention.head_count", V = (uint)spec.Heads },
+            new KvU32 { Key = "clip.vision.block_count", V = (uint)spec.Blocks },
+            new KvU32 { Key = "clip.vision.projection_dim", V = (uint)proj },
+            new KvU32 { Key = "clip.vision.spatial_merge_size", V = MergeSize },
+            new KvF32 { Key = "clip.vision.attention.layer_norm_epsilon", V = 1e-5f },
+            new KvF32 { Key = "clip.vision.rope.freq_base", V = 10000f },
+            new KvF32 { Key = "clip.vision.swiglu_limit", V = spec.SwigluLimit },
+            new KvU32 { Key = "general.file_type", V = spec.BF16 ? 32u : 0u },
+            new KvU32 { Key = "general.quantization_version", V = 2 },
+        };
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write);
+        WriteGguf(fs, kv, tensors);
+        return path;
+    }
+
     private static List<TensorSpec> Build(Spec spec)
     {
         int hidden = spec.Hidden, ff = spec.Intermediate, patch = spec.PatchSize;

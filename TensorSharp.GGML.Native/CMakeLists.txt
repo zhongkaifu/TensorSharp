@@ -1075,11 +1075,6 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
     add_test(NAME flash-attn-unsupported-shape-fallback COMMAND GgmlOpsFlashAttnGuardTest)
     set_tests_properties(flash-attn-unsupported-shape-fallback PROPERTIES TIMEOUT 120)
 
-    add_executable(GgmlOpsLayerPartitionTest tests/layer_partition_test.cpp)
-    target_include_directories(GgmlOpsLayerPartitionTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME distributed-layer-byte-partition COMMAND GgmlOpsLayerPartitionTest)
-    set_tests_properties(distributed-layer-byte-partition PROPERTIES TIMEOUT 60)
-
     # host_read_barrier's drain gate with a sync the test blocks: a caller that
     # arrives while another thread drains waits for that drain. Header-only.
     add_executable(GgmlOpsHostReadGateTest tests/host_read_gate_test.cpp)

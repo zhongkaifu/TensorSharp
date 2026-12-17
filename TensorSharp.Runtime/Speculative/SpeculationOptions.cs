@@ -90,6 +90,32 @@ namespace TensorSharp.Runtime.Speculative
         public static SpeculationOptions Disabled => new();
 
         /// <summary>
+        /// Whether this speculation drafts with a learned drafter of <paramref name="kind"/>: it is on, and its algorithm runs
+        /// on such a drafter (<see cref="SpeculatorRegistry.Auto"/> on whatever the checkpoint carries,
+        /// <see cref="SpeculatorRegistry.DraftHead"/> on a per-token head, <see cref="SpeculatorRegistry.Block"/> on a block
+        /// drafter, a registered algorithm that needs learned weights on either); weight-free n-gram drafts with none.
+        /// <para>
+        /// The load-time question (docs/design/glm53flash-unified.md D25): a family whose checkpoint carries its own drafter (a
+        /// NextN / MTP block) loads it, its weights and its rows in every slot, only when this holds, so a run that never drafts
+        /// with it does not pay for it. The hosts hand the operator's speculation to the loader
+        /// (<c>ModelCreateContext.Speculation</c>); a family reads it there.
+        /// </para>
+        /// </summary>
+        public bool DraftsWith(DraftHeadKind kind)
+        {
+            if (!Enabled || kind == DraftHeadKind.None)
+                return false;
+            string name = string.IsNullOrWhiteSpace(SpeculatorName) ? SpeculatorRegistry.Auto : SpeculatorName.Trim();
+            if (string.Equals(name, SpeculatorRegistry.Auto, StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (string.Equals(name, SpeculatorRegistry.DraftHead, StringComparison.OrdinalIgnoreCase))
+                return kind == DraftHeadKind.PerToken;
+            if (string.Equals(name, SpeculatorRegistry.Block, StringComparison.OrdinalIgnoreCase))
+                return kind == DraftHeadKind.Block;
+            return SpeculatorRegistry.RequiresDraftHead(name);
+        }
+
+        /// <summary>
         /// Read the <c>TS_SPEC_*</c> environment (the glm-dsa native loader reads
         /// <c>TS_SPEC_DRAFT</c> from C++ as well, to size its graph cache).
         /// </summary>
@@ -98,24 +124,35 @@ namespace TensorSharp.Runtime.Speculative
         public static SpeculationOptions FromEnvironment()
         {
             SpeculationEnvVars.RejectRemoved();
-            string? enabledRaw = ReadString(SpeculationEnvVars.Enabled);
-            int maxDraftTokens = ReadDraftTokens(SpeculationEnvVars.Draft, out bool maxDraftTokensExplicit);
+            return FromVariables(Environment.GetEnvironmentVariable);
+        }
+
+        /// <summary>
+        /// The options the <c>TS_SPEC_*</c> variables stand for, each read through <paramref name="read"/> (null: unset), by
+        /// <see cref="FromEnvironment"/>'s rules; removed names are not checked. With
+        /// <see cref="SpeculativeCliFlags.Parse"/>, what a command line resolves to without the process environment.
+        /// </summary>
+        public static SpeculationOptions FromVariables(Func<string, string?> read)
+        {
+            ArgumentNullException.ThrowIfNull(read);
+            string? enabledRaw = ReadString(read, SpeculationEnvVars.Enabled);
+            int maxDraftTokens = ReadDraftTokens(read, SpeculationEnvVars.Draft, out bool maxDraftTokensExplicit);
             return new SpeculationOptions
             {
                 Enabled = ReadBool(enabledRaw, false),
                 ExplicitlyDisabled = enabledRaw != null && !ReadBool(enabledRaw, false),
-                SpeculatorName = ReadString(SpeculationEnvVars.Type) ?? SpeculatorRegistry.Auto,
+                SpeculatorName = ReadString(read, SpeculationEnvVars.Type) ?? SpeculatorRegistry.Auto,
                 MaxDraftTokens = maxDraftTokens,
                 // An invalid env value is ignored rather than becoming an
                 // explicit request for the fallback window.
                 MaxDraftTokensExplicit = maxDraftTokensExplicit,
-                MinDraftProb = ReadFloatOrNull(SpeculationEnvVars.PMin),
+                MinDraftProb = ReadFloatOrNull(read, SpeculationEnvVars.PMin),
             };
         }
 
-        private static string? ReadString(string name)
+        private static string? ReadString(Func<string, string?> read, string name)
         {
-            string? raw = Environment.GetEnvironmentVariable(name);
+            string? raw = read(name);
             return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
         }
 
@@ -126,9 +163,9 @@ namespace TensorSharp.Runtime.Speculative
             return raw is "1" or "true" or "TRUE" or "True" or "yes" or "on";
         }
 
-        private static int ReadDraftTokens(string name, out bool explicitlyConfigured)
+        private static int ReadDraftTokens(Func<string, string?> read, string name, out bool explicitlyConfigured)
         {
-            string? raw = ReadString(name);
+            string? raw = ReadString(read, name);
             if (raw != null
                 && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v)
                 && v >= 1
@@ -142,12 +179,12 @@ namespace TensorSharp.Runtime.Speculative
             return DefaultMaxDraftTokens;
         }
 
-        private static float? ReadFloatOrNull(string name)
+        private static float? ReadFloatOrNull(Func<string, string?> read, string name)
         {
             // Zero is a real value, not "unset": --spec-pmin 0 means "never gate a
             // draft on confidence", which the removed --spec-draft-conf-min spelling
             // could express and its survivor must keep expressing.
-            string? raw = ReadString(name);
+            string? raw = ReadString(read, name);
             return raw != null
                    && float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out float v)
                    && float.IsFinite(v)

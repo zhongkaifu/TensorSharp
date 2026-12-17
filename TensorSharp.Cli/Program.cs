@@ -1236,9 +1236,11 @@ namespace TensorSharp.Cli
                     tpDegree = parallelism.IsDistributedPipeline ? 1 : localDegree;
                 }
 
+                // The speculation the engine will run (--spec, --spec-type, --draft-model, then the environment), handed to the
+                // loader too: a checkpoint's own drafter (a NextN / MTP block) loads only when it drafts with it (D25).
                 createdModel = ModelBase.Create(modelPath, backend,
                     parallelism.Placement with { TpDegree = tpDegree, LayerSplitDegree = parallelism.LayerSplitDegree },
-                    tpGroup, draftModelPath, diffusionOptions);
+                    tpGroup, draftModelPath, diffusionOptions, SpeculativeDecodingOptions.Resolve(specDraftMax, specDraftConfMin));
             }
             catch (Exception ex) when (ModelLoadRefusal.TryDescribe(ex, out string loadRefusal))
             {

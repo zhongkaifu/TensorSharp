@@ -197,6 +197,20 @@ namespace TensorSharp.Models.Graph
             return Emit(GraphOp.SwigluSplit, Packed(gate), Packed(up), gate.Ne0, gate.Ne1, gate.Ne2, gate.Ne3);
         }
 
+        /// <summary>Each value of <paramref name="x"/> clamped to [<paramref name="min"/>, <paramref name="max"/>] (either bound may
+        /// be infinite: ggml_clamp).</summary>
+        public NetValue Clamp(NetValue x, float min, float max)
+        {
+            if (!(min <= max)) throw new ArgumentException($"clamp to [{min}, {max}]");
+            return Emit(GraphOp.Clamp, Packed(x), x.Ne0, x.Ne1, x.Ne2, x.Ne3, default, stackalloc[] { min, max });
+        }
+
+        /// <summary>The clamped SwiGLU of GLM-5.3 Flash's FFNs (the text trunk's and the GLM-OCR vision tower's):
+        /// silu(min(gate, <paramref name="limit"/>)) * clamp(up, -<paramref name="limit"/>, <paramref name="limit"/>); a limit of
+        /// 0 or less is the plain <see cref="SwiGlu"/>.</summary>
+        public NetValue ClampedSwiGlu(NetValue gate, NetValue up, float limit)
+            => limit > 0f ? SwiGlu(Clamp(gate, float.NegativeInfinity, limit), Clamp(up, -limit, limit)) : SwiGlu(gate, up);
+
         private NetValue Unary(GraphOp op, NetValue x) => Emit(op, Packed(x), x.Ne0, x.Ne1, x.Ne2, x.Ne3);
 
         /// <summary><paramref name="x"/> as the executor's norms and unary kernels read it: a strided view stays one where they

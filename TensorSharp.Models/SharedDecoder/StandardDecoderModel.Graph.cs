@@ -47,8 +47,11 @@ namespace TensorSharp.Models
         /// the family has none the graph can express (the step then runs per op).</summary>
         protected virtual RotarySpec GraphRotary => null;
 
-        /// <summary>The family's attention carries no positional encoding (Nemotron-H: the recurrent layers carry position), so
-        /// it lowers with no <see cref="GraphRotary"/> and the default <see cref="EmitQueryKey"/> leaves Q and K as projected.</summary>
+        /// <summary>The family's attention carries no positional encoding (NoPE: Nemotron-H's attention layers, GLM-5.3 Flash's
+        /// MLA layers; their recurrent layers carry position), so it lowers with no <see cref="GraphRotary"/> and the default
+        /// <see cref="EmitQueryKey"/> leaves Q and K as projected. This is how a family says NoPE: a <see cref="RotarySpec"/>
+        /// rotates at least two dimensions (it has no zero-width form), and a family whose layers mix rotated and NoPE attention
+        /// rotates in its own <see cref="EmitQueryKey"/>.</summary>
         protected virtual bool AttentionIsPositionless => false;
 
         /// <summary>
@@ -1823,7 +1826,7 @@ namespace TensorSharp.Models
                     return true;
                 }
                 // Every pending row belongs to its sequence, including a singleton. A ranked
-                // step joins vocabulary shards into the model-wide _vocabLogits buffer, and
+                // step joins vocabulary shards into a model-wide buffer (_vocabLogits), and
                 // compiled plans may reuse their output arrays. A mixed scheduler step runs
                 // new prompts before existing decoders; returning that shared array for a
                 // singleton lets another request overwrite a decoder's LastLogits before
@@ -1839,6 +1842,24 @@ namespace TensorSharp.Models
         }
 
         private bool TryRunGraphStep(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
+            GraphRequest request, out GraphResult result)
+        {
+            // Per-rank graphs: the draft layer is no rank's, so a step it follows asks the ranks for its final rows and the layer
+            // takes them in a step of its own (StandardDecoderModel.Draft.cs FollowDraftAfterRankedStep).
+            if (_rankGraphs && request.FollowDraft != DraftFollow.None)
+            {
+                int start = starts[0], rows = counts[0];   // (before the step: it may narrow its own arrays)
+                if (!TryRunGraphStepCore(hidden, slots, first, counts, starts,
+                        request with { FollowDraft = DraftFollow.None, DraftRows = null, CaptureFinal = true }, out result))
+                    return false;
+                FollowDraftAfterRankedStep(slots[0], request.DraftRows, start, rows, request.FollowDraft, result.Final);
+                if (!request.CaptureFinal) result.Final = null;
+                return true;
+            }
+            return TryRunGraphStepCore(hidden, slots, first, counts, starts, request, out result);
+        }
+
+        private bool TryRunGraphStepCore(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
             GraphRequest request, out GraphResult result)
         {
             result = null;
@@ -1937,6 +1958,9 @@ namespace TensorSharp.Models
             result = null;
             int rows = (int)hidden.Sizes[0], stages = _mesh.Stages, hiddenSize = Config.HiddenSize;
             float[][] captures = request.CaptureLayers.Length > 0 ? new float[request.CaptureLayers.Length][] : null;
+            // The step's one-shot stage graphs, freed when the step ends (see the stage's finally below).
+            CachedGraph[] spent = null;
+            int freedEarly = 0;
             Tensor input = hidden, carry = null, extraDevice = null;
             float[] extra = null;
             object extraLayout = null;
@@ -1948,10 +1972,26 @@ namespace TensorSharp.Models
             {
                 // A node of a multi-node pipeline that does not embed: its first stage takes the previous node's hand-off
                 // (NodePipeline), and the node that does not run the head hands its last stage's output to the next node.
+                Action receive = null;
                 if (ReceivesNodeStage)
                 {
                     EnterStage(0);
-                    (input, carry, extra) = ReceiveNodeStage(replay, ref rows, ref first, ref counts, ref starts);
+                    if (!replayable && !_rankGraphs && PrebuildsNodeStage && !ReceiveNodeStageFirstForTests)
+                    {
+                        // A prompt step's hand-off of the stream alone lands in a tensor known before it arrives: the first stage's
+                        // one-shot graph is traced and built while the previous node computes, and the rows are received just before
+                        // its run (on two nodes of two A40s the receiving node traced and built after the hand-off arrived, on the
+                        // critical path; D96).
+                        input = PrepareNodeStage(replay, ref rows, ref first, ref counts, ref starts);
+                        Tensor landing = input;
+                        int handed = rows;
+                        receive = () =>
+                        {
+                            ReceiveNodeRows(handed, landing);
+                            NodeStagesBuiltBeforeHandOffForTests++;
+                        };
+                    }
+                    else (input, carry, extra) = ReceiveNodeStage(replay, ref rows, ref first, ref counts, ref starts);
                 }
                 for (int s = 0; s < stages; s++)
                 {
@@ -2060,7 +2100,7 @@ namespace TensorSharp.Models
                             shape: $"{request.Shape}|stage{s}" + (stageExtraDevice != null ? $"|x{stageExtraDevice.ElementCount()}" : ""),
                             advanceHidden: request.PositionTable == null ? stageInput : null,
                             advanceInputs: request.PositionTable == null && advancing.Count > 1 ? advancing.ToArray() : null,
-                            followDFlash: request.FollowDFlash);
+                            followDFlash: request.FollowDFlash, beforeRun: s == 0 ? receive : null);
                         outputs = stageOutputs;
                         owned = stageOwned;
                     }
@@ -2083,6 +2123,16 @@ namespace TensorSharp.Models
                         if (outputs.Captures != null)
                             for (int c = 0; c < outputs.Captures.Length; c++)
                                 if (outputs.Captures[c] >= 0) captures[c] = (float[])graph.Outputs[outputs.Captures[c]].Clone();
+                        // Tests: every stage's product taps, the step's first row of each (as a single device reads them).
+                        if (CaptureLayersForTests != null)
+                        {
+                            var products = s == 0 || ProductCapturesForTests == null
+                                ? new Dictionary<string, float[]>(StringComparer.Ordinal)
+                                : new Dictionary<string, float[]>(ProductCapturesForTests, StringComparer.Ordinal);
+                            if (_productTaps != null)
+                                foreach (var (name, tap) in _productTaps) products[name] = (float[])graph.Outputs[tap].Clone();
+                            ProductCapturesForTests = products;
+                        }
                         if (!last)
                         {
                             // An extra the run kept on the device goes on beside the rows (its host array was not written).
@@ -2128,11 +2178,14 @@ namespace TensorSharp.Models
                                 continue;
                             }
                             nextExtra?.Dispose();
-                            input = CreateFloatTensor((float[])graph.Outputs[outputs.Hidden].Clone(), rows, StreamWidth);
+                            // CreateFloatTensor copies the plan's output into the new tensor: no managed copy first (a prompt's
+                            // rows are hidden x hyper-connection streams wide: 50 MB a stage boundary for GLM-5.3 Flash's ~512-row
+                            // prompt on ggml_vulkan, a large-object allocation and copy each).
+                            input = CreateFloatTensor(graph.Outputs[outputs.Hidden], rows, StreamWidth);
                             CountHostHandOff(input);
                             if (outputs.CarryAt > 0)
                             {
-                                carry = CreateFloatTensor((float[])graph.Outputs[outputs.CarryAt - 1].Clone(), rows, StageCarryWidth);
+                                carry = CreateFloatTensor(graph.Outputs[outputs.CarryAt - 1], rows, StageCarryWidth);
                                 CountHostHandOff(carry);
                             }
                             continue;
@@ -2147,7 +2200,20 @@ namespace TensorSharp.Models
                     }
                     finally
                     {
-                        if (owned) graph.Dispose();
+                        // A one-shot stage graph is freed once the step's last stage ran, not after its own run: on ggml_cuda a
+                        // graph's free releases its packed inputs' device and page-locked buffers, which waits for the device, so
+                        // the host waited for each stage's device work before it traced and launched the next stage (GLM-5.3
+                        // Flash --layer-split 4 on four A40s: 30-41 ms a stage of a short prompt, 194-208 ms of a ~512-row one,
+                        // three times a step; D95).
+                        if (owned)
+                        {
+                            if (FreeStageGraphsAtOnceForTests)
+                            {
+                                graph.Dispose();
+                                if (s < stages - 1) freedEarly++;
+                            }
+                            else (spent ??= new CachedGraph[stages])[s] = graph;
+                        }
                     }
                 }
                 return true;
@@ -2158,6 +2224,9 @@ namespace TensorSharp.Models
                 carry?.Dispose();
                 extraDevice?.Dispose();
                 ReleaseHandedRows();
+                if (spent != null)
+                    foreach (CachedGraph stageGraph in spent) stageGraph?.Dispose();
+                StageGraphsFreedBeforeLastStageForTests = freedEarly;
                 _stageReplay = null;
                 EnterStage(0);
             }
@@ -2168,6 +2237,33 @@ namespace TensorSharp.Models
         /// <summary>Tests: a stage's rows pass to the next stage through the host (read back, managed arrays), as before the
         /// executors handed them over on the devices.</summary>
         internal bool StageHandOffOnHostForTests { get; set; }
+
+        /// <summary>Tests: a staged step frees each one-shot stage graph right after the graph's own run, as before D95 (the
+        /// host then waited for that stage's device work), not after the step's last stage ran.</summary>
+        internal bool FreeStageGraphsAtOnceForTests { get; set; }
+
+        /// <summary>Tests: the F32 values of compiled outputs the GGML executors of this model's devices kept no host array for
+        /// (they stay on the device at every run: a stage's rows for the next stage; D97).</summary>
+        internal long HostOutputFloatsSkippedForTests
+        {
+            get
+            {
+                long sum = 0;
+                var seen = new HashSet<IGraphExecutor>(ReferenceEqualityComparer.Instance);
+                foreach (IGraphExecutor e in _graphExecutors.Values)
+                    if (e is GgmlGraphExecutor ggml && seen.Add(e)) sum += ggml.HostOutputFloatsSkipped;
+                return sum;
+            }
+        }
+
+        /// <summary>Tests: how many one-shot stage graphs the last staged step freed before its last stage ran.</summary>
+        internal int StageGraphsFreedBeforeLastStageForTests { get; private set; }
+
+        /// <summary>Tests: a node receives its hand-off before it traces its first stage, as before D96.</summary>
+        internal bool ReceiveNodeStageFirstForTests { get; set; }
+
+        /// <summary>Tests: the prompt steps whose first stage this node traced and built before its hand-off arrived.</summary>
+        internal int NodeStagesBuiltBeforeHandOffForTests { get; private set; }
 
         /// <summary>The rows (and the family's carry) each stage's last run kept on its device for the next stage, by stage
         /// (<see cref="GraphStep.HandOffOutputs"/>): taken by whoever hands them over (<see cref="HandOffStage"/>).</summary>
@@ -2315,6 +2411,10 @@ namespace TensorSharp.Models
             return -1;
         }
 
+        /// <summary>Whether <see cref="EmitStageExtra"/> may emit values (a family that overrides it says so): a node then receives
+        /// the previous node's hand-off before it traces its first stage, whose trace reads them.</summary>
+        protected virtual bool HandsStageExtra => false;
+
         /// <summary>The previous stage's <see cref="EmitStageExtra"/> values for the step of the stage starting at layer
         /// <paramref name="from"/>. Default: none expected. A decode step run again a position on (an advance) traces nothing:
         /// the family's inputs made from these values read the new ones from <see cref="StageExtraOfRun"/> in their refills.</summary>
@@ -2368,7 +2468,7 @@ namespace TensorSharp.Models
         private protected CachedGraph RunTraced(int rows, Slot[] slots, int[] first, int[] counts, int[] starts, bool replayable,
             bool snapshots, int attentionFloor, Func<GraphStep, StepOutputs> emit, out StepOutputs outputs, out bool owned,
             bool deviceOutputs = false, string shape = null, Tensor advanceHidden = null, Tensor[] advanceInputs = null,
-            int[] attentionFloors = null, DFlashFollowPlan followDFlash = null, bool batchedTokenDecode = false)
+            int[] attentionFloors = null, DFlashFollowPlan followDFlash = null, bool batchedTokenDecode = false, Action beforeRun = null)
         {
             // The rows from each start on are written: the checkpoints sharing them past it go first (StandardDecoderModel.RowShares.cs).
             PrepareWrites(slots, starts);
@@ -2378,13 +2478,22 @@ namespace TensorSharp.Models
                        Drafting: shape != null && shape.StartsWith(DraftShapePrefix, StringComparison.Ordinal), StepSequences: counts.Length)
                    { BatchedTokenDecode = batchedTokenDecode }))
                 return RunTracedAs(rows, slots, first, counts, starts, replayable, snapshots, attentionFloor, emit, out outputs, out owned,
-                    deviceOutputs, shape, advanceHidden, advanceInputs, attentionFloors, followDFlash);
+                    deviceOutputs, shape, advanceHidden, advanceInputs, attentionFloors, followDFlash, beforeRun);
         }
 
+        /// <param name="beforeRun">Called once before anything of the step runs (after its trace and build where those come
+        /// first): what makes the step's inputs' values (a node's hand-off received into its first stage's input).</param>
         private CachedGraph RunTracedAs(int rows, Slot[] slots, int[] first, int[] counts, int[] starts, bool replayable,
             bool snapshots, int attentionFloor, Func<GraphStep, StepOutputs> emit, out StepOutputs outputs, out bool owned,
-            bool deviceOutputs, string shape, Tensor advanceHidden, Tensor[] advanceInputs, int[] attentionFloors, DFlashFollowPlan followDFlash)
+            bool deviceOutputs, string shape, Tensor advanceHidden, Tensor[] advanceInputs, int[] attentionFloors, DFlashFollowPlan followDFlash,
+            Action beforeRun = null)
         {
+            void Ready()
+            {
+                Action ready = beforeRun;
+                beforeRun = null;
+                ready?.Invoke();
+            }
             GraphStep step = null;
             CachedGraph graph = null;
             owned = false;
@@ -2399,9 +2508,12 @@ namespace TensorSharp.Models
                 && counts[0] <= MaxAdvancedWindowRows && Array.TrueForAll(counts, c => c == counts[0]) && (counts[0] > 1 || !snapshots);
             string replayShape = advance && (counts[0] > 1 || snapshots) ? $"{shape}|w{counts[0]}|{(snapshots ? "s" : "")}" : shape;
             if (StepAdapter != null) replayShape += StepLoraKey;
-            if (advance && TryAdvanceDecode(slots, starts, attentionFloor, attentionFloors, replayShape, advancing, followDFlash,
-                    out graph, out outputs))
-                return graph;
+            if (advance)
+            {
+                Ready();
+                if (TryAdvanceDecode(slots, starts, attentionFloor, attentionFloors, replayShape, advancing, followDFlash, out graph, out outputs))
+                    return graph;
+            }
             try
             {
                 // An executor whose plans do not replay records every step once (no signature pass); a
@@ -2430,6 +2542,7 @@ namespace TensorSharp.Models
                             { AttentionFloor = attentionFloor, AttentionFloors = attentionFloors, Sink = stream };
                         StepOutputs emitted = default;
                         GraphStep streamed = step;
+                        Ready();
                         bool ok = stream.Execute(() =>
                         {
                             emitted = emit(streamed);
@@ -2482,6 +2595,7 @@ namespace TensorSharp.Models
                     }
                 }
 
+                Ready();
                 // A decode step whose plan an earlier request recorded over this slot replays that recording.
                 if (advance && !owned && step.Advanceable && (_parkedRecordings.Count > 0 || _decodeReplays.ContainsKey(replayShape ?? ""))
                     && TryRunParked(step, graph, outputs, slots, starts, attentionFloor, replayShape, followDFlash))
@@ -2613,8 +2727,13 @@ namespace TensorSharp.Models
         /// run into <see cref="ProductCapturesForTests"/>. Not inside a fused region, whose ops' results are not read.</summary>
         private Dictionary<string, int> _productTaps;
 
-        /// <summary>The last single-device step's product taps, by weight name (see <see cref="_productTaps"/>).</summary>
+        /// <summary>The last step's product taps, by weight name (see <see cref="_productTaps"/>): a single device's, or every
+        /// whole-layer stage's of a layer split.</summary>
         internal Dictionary<string, float[]> ProductCapturesForTests { get; private set; }
+
+        /// <summary>Tests: a loaded F32 weight's values, read back (null where the model holds no F32 weight of that name).</summary>
+        internal float[] WeightValuesForTests(string name)
+            => _weights.TryGetValue(name, out Tensor t) && t.ElementType == DType.Float32 ? t.GetElementsAsFloat(checked((int)t.ElementCount())) : null;
 
         /// <summary>Tests: the names <see cref="_productTaps"/> takes, by prefix (null: every one; empty: none). A tap reads an
         /// intermediate, so it keeps a backend from fusing that node with the next: tapping a part of a step narrows down
@@ -3237,19 +3356,24 @@ namespace TensorSharp.Models
         {
             int vocab = Config.VocabSize;
             long size = (long)vocab * n;
-            if (_vocabLogits == null || _vocabLogits.LongLength != size) _vocabLogits = new float[size];
+            // One buffer a sequence count up to JoinedLogitCounts, as a plan keeps its outputs (the counts a serving session's
+            // batches move between; at most 36 vocabularies): one buffer resized whenever a step's count changed put n
+            // vocabularies on the large-object heap at every such step. Wider steps share one buffer, as before.
+            int key = n <= JoinedLogitCounts ? n : 0;
+            if (!_vocabLogits.TryGetValue(key, out float[] joined) || joined.LongLength != size) _vocabLogits[key] = joined = new float[size];
             int offset = 0;
             for (int r = 0; r < rankLogits.Length; r++)
             {
                 float[] part = output(r, rankLogits[r]);
                 int rows = _vocabHeadRows[r];
-                for (int s = 0; s < n; s++) Array.Copy(part, (long)s * rows, _vocabLogits, (long)s * vocab + offset, rows);
+                for (int s = 0; s < n; s++) Array.Copy(part, (long)s * rows, joined, (long)s * vocab + offset, rows);
                 offset += rows;
             }
-            return _vocabLogits;
+            return joined;
         }
 
-        private float[] _vocabLogits;
+        private readonly Dictionary<int, float[]> _vocabLogits = new();
+        private const int JoinedLogitCounts = 8;
 
         /// <summary>A per-rank step's results from its ranks' outputs (<paramref name="output"/>: rank, output index): rank 0's
         /// but the vocabulary slices, which every rank scores.</summary>
@@ -3419,6 +3543,7 @@ namespace TensorSharp.Models
             Tensor[] inputs = RankInputs(hidden, span.Stage), carries = carry == null ? null : RankInputs(carry, span.Stage);
             var steps = new GraphStep[ranks];
             var streams = new IGraphStream[ranks];
+            var masks = new RankedStepMasks(_stepMasks);
             try
             {
                 GraphProgram[] templates = null;
@@ -3446,6 +3571,7 @@ namespace TensorSharp.Models
                     steps[r] = new GraphStep(this, rows, slots, first, counts, starts, false, request.RecurrentSnapshots, record: false)
                         { Rank = r, Sink = streams[r] };
                 }
+                ShareChunkMasks(steps, masks);
                 StepOutputs outputs = default;
                 bool ok = streams[0].Execute(() =>
                 {
@@ -3468,6 +3594,7 @@ namespace TensorSharp.Models
             {
                 foreach (GraphStep step in steps) step?.Dispose();
                 foreach (IGraphStream stream in streams) stream?.Dispose();
+                masks.Release();
                 DisposeRankInputs(inputs, hidden);
                 DisposeRankInputs(carries, carry);
             }
@@ -3479,6 +3606,25 @@ namespace TensorSharp.Models
 
         /// <summary>Allow block-scaled FP4 activation kernels in wide single-token decode batches.</summary>
         protected virtual bool UseNativeFp4BatchedDecode => false;
+
+        /// <summary>
+        /// The ranked decode kinds a mesh keeps for replay: <see cref="GraphCacheEntries"/> a whole-layer stage, divided by the
+        /// tensor-parallel ranks (D60, coordinator 2026-12-15), so a tensor-parallel mesh keeps as many graphs as a layer split of
+        /// as many devices. Every cached kind is a full-depth graph on each rank, run as one ggml-cuda run a segment between its
+        /// exchanges, and ggml-cuda keeps a record and a CUDA graph instance for every run: GLM-5.3 Flash --tp 4 serving on
+        /// glm-b held 80-104 rank graphs (~0.5 GiB of contexts), 2,200-3,300 CUDA graph instances and 2.1-2.8 GiB of malloc'd
+        /// memory in use, against 32 stage graphs, 41-59 instances and 0.8 GiB at --layer-split 4. One device and layer splits
+        /// keep <see cref="GraphCacheEntries"/> a stage.
+        /// </summary>
+        private int RankGraphCacheEntries => RankGraphCacheEntriesForTests
+            ?? (_mesh.TensorParallel > 1 ? Math.Max(1, GraphCacheEntries * _mesh.Stages / _mesh.TensorParallel) : GraphCacheEntries * _mesh.Stages);
+
+        /// <summary>Tests: another budget for <see cref="RankGraphCacheEntries"/> (null: the mesh's).</summary>
+        internal int? RankGraphCacheEntriesForTests { get; set; }
+
+        /// <summary>Tests: the mesh's budget and the ranked kinds kept now.</summary>
+        internal int RankGraphCacheBudgetForTests => RankGraphCacheEntries;
+        internal int RankGraphCacheCountForTests => _rankGraphCache.Count;
 
         /// <summary>Compiled per-rank plans by the ranks' combined signature (decode kinds replay), most recent first.</summary>
         private readonly Dictionary<(ulong, ulong), CachedGraph[]> _rankGraphCache = new();
@@ -3789,6 +3935,7 @@ namespace TensorSharp.Models
                     : request.PositionTable != null ? "a position table" : request.RecurrentSnapshots ? "recurrent snapshots" : "advancing is off");
             Tensor[] inputs = RankInputs(hidden, span.Stage), carries = carry == null ? null : RankInputs(carry, span.Stage);
             var steps = new GraphStep[ranks];
+            var masks = new RankedStepMasks(_stepMasks);
             CachedGraph[] plans = null;
             bool owned = false, replayed = false;
             StepOutputs outputs = default;
@@ -3808,6 +3955,7 @@ namespace TensorSharp.Models
                 {
                     for (int r = 0; r < ranks; r++)
                         steps[r] = new GraphStep(this, rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, record: false) { Rank = r };
+                    ShareChunkMasks(steps, masks);
                     outputs = EmitRankedStep(steps, inputs, carries, request, span);
                     var key = RankedSignature(steps);
                     if (_rankGraphCache.TryGetValue(key, out plans))
@@ -3827,6 +3975,7 @@ namespace TensorSharp.Models
                 {
                     for (int r = 0; r < ranks; r++)
                         steps[r] = new GraphStep(this, rows, slots, first, counts, starts, replayable, request.RecurrentSnapshots, record: true) { Rank = r };
+                    ShareChunkMasks(steps, masks);
                     outputs = EmitRankedStep(steps, inputs, carries, request, span);
                     plans = new CachedGraph[ranks];
                     try
@@ -3844,7 +3993,7 @@ namespace TensorSharp.Models
                         var key = RankedSignature(steps);
                         _rankGraphCache[key] = plans;
                         _rankGraphLru.AddFirst(key);
-                        while (_rankGraphLru.Count > GraphCacheEntries * _mesh.Stages)
+                        while (_rankGraphLru.Count > RankGraphCacheEntries)
                         {
                             var evict = _rankGraphLru.Last.Value;
                             _rankGraphLru.RemoveLast();
@@ -3893,15 +4042,150 @@ namespace TensorSharp.Models
                     foreach (GraphStep step in steps) step?.Dispose();
                 if (owned)
                     foreach (CachedGraph plan in plans) plan?.Dispose();
+                masks.Release();   // (a step that keeps its plans, a replayable one, made no shared mask)
                 DisposeRankInputs(inputs, hidden);
                 DisposeRankInputs(carries, carry);
+            }
+        }
+
+        /// <summary>The ranks of one ranked step make each prompt chunk's masks once, in reused buffers (<see cref="RankedStepMasks"/>):
+        /// each rank's step had filled its own copy of the same values into a new array at every prompt step (GLM-5.3 Flash
+        /// --tp 4 serving on glm-b: 16.6 GB of F16 masks a session on the large-object heap, up to 128 MiB each, the GC heap
+        /// committed to 2 GB against 0.4 at --layer-split 4, whose 256-row chunks' masks are at most 8 MiB).</summary>
+        private static void ShareChunkMasks(GraphStep[] steps, RankedStepMasks masks)
+        {
+            foreach (GraphStep step in steps)
+                if (step != null) step.SharedChunkMasks = masks;
+        }
+
+        /// <summary>What a step-sized row buffer holds (<see cref="StepRowBuffer"/>).</summary>
+        private enum StepRows { Embedded, RankCopy }
+
+        /// <summary>The step-sized row buffers by (purpose, allocator, width): each as long as the widest step it served.</summary>
+        private readonly Dictionary<(StepRows, IAllocator, long), Tensor> _stepRowBuffers = new();
+
+        /// <summary>
+        /// A step-sized host tensor of a tensor-parallel prompt step (the embedded rows, a rank's copy of them): the first
+        /// <paramref name="rows"/> rows of a buffer kept by (purpose, allocator, width) and grown to the widest step it served,
+        /// handed out as a view (the caller disposes its view, the buffer stays). Allocated and freed at every step, each had
+        /// stayed in the GGML host pool's byte budget once freed (GLM-5.3 Flash --tp 4 on glm-b: 64 MiB a copy at the
+        /// scheduler's 4,096-row steps; the pool's blocks held for reuse 1.2-1.4 GiB resident in a serving session), and buffers
+        /// kept by exact shape were evicted as often by the varied rows of mixed steps (0.75 GiB held). The caller writes the
+        /// view's rows and marks them (<see cref="HostWritten"/>).
+        /// </summary>
+        private Tensor StepRowBuffer(StepRows purpose, IAllocator allocator, long rows, long width)
+        {
+            var key = (purpose, allocator, width);
+            if (!_stepRowBuffers.TryGetValue(key, out Tensor buffer) || buffer.Sizes[0] < rows)
+            {
+                buffer?.Dispose();   // (a view a caller still holds keeps its storage until it is disposed)
+                _stepRowBuffers[key] = buffer = new Tensor(allocator, DType.Float32, rows, width);
+            }
+            return buffer.Narrow(0, 0, rows);
+        }
+
+        /// <summary>Gives the step-sized row buffers back (<see cref="StepRowBuffer"/>).</summary>
+        private void ReleaseStepRowBuffers()
+        {
+            foreach (Tensor buffer in _stepRowBuffers.Values) buffer.Dispose();
+            _stepRowBuffers.Clear();
+        }
+
+        /// <summary>Tests: the step-sized row buffers kept, and the mask buffers held free between steps.</summary>
+        internal int StepRowBuffersForTests => _stepRowBuffers.Count;
+        internal int StepMaskBuffersHeldForTests => _stepMasks.HeldForTests;
+
+
+        /// <summary>The reused mask buffers of tensor-parallel prompt steps (<see cref="StepMaskBuffers"/>).</summary>
+        private readonly StepMaskBuffers _stepMasks = new();
+
+        /// <summary>
+        /// Host buffers for the large masks of tensor-parallel prompt steps, reused from step to step: pinned arrays (the pinned
+        /// object heap: no copy, no compaction), each rented by a step at least as long as its mask and given back when the step
+        /// has run. The buffers held free stay within <see cref="HeldBytes"/> or the two largest, so their memory is that of a
+        /// step's masks, not of every step's.
+        /// </summary>
+        internal sealed class StepMaskBuffers
+        {
+            private const long HeldBytes = 256L << 20;
+            private readonly List<ushort[]> _free = new();
+
+            public ushort[] Rent(long values)
+            {
+                int best = -1;
+                for (int i = 0; i < _free.Count; i++)
+                    if (_free[i].LongLength >= values && (best < 0 || _free[i].LongLength < _free[best].LongLength)) best = i;
+                if (best < 0) return GC.AllocateUninitializedArray<ushort>(checked((int)values), pinned: true);
+                ushort[] buffer = _free[best];
+                _free.RemoveAt(best);
+                return buffer;
+            }
+
+            public void Return(ushort[] buffer)
+            {
+                _free.Add(buffer);
+                _free.Sort((a, b) => b.LongLength.CompareTo(a.LongLength));
+                long held = 0;
+                for (int i = 0; i < _free.Count; i++)
+                {
+                    held += _free[i].LongLength * sizeof(ushort);
+                    if (i >= 2 && held > HeldBytes)
+                    {
+                        _free.RemoveRange(i, _free.Count - i);
+                        break;
+                    }
+                }
+            }
+
+            /// <summary>Tests: the buffers held free.</summary>
+            internal int HeldForTests => _free.Count;
+        }
+
+        /// <summary>One ranked step's shared prompt-chunk masks: the causal masks by (window, start, count, sequence) and the
+        /// pooled selections' visibility by (sequence, ratio, keys, start, count), each filled once by the first rank that asks,
+        /// in a buffer rented from the model's <see cref="StepMaskBuffers"/> and given back when the step has run
+        /// (<see cref="Release"/>).</summary>
+        internal sealed class RankedStepMasks
+        {
+            private readonly StepMaskBuffers _buffers;
+            private readonly Dictionary<(int Window, int Start, int Count, int Sequence), ushort[]> _causal = new();
+            private readonly Dictionary<(int Sequence, int Ratio, int Keys, int Start, int Count), ushort[]> _visible = new();
+            private readonly List<ushort[]> _rented = new();
+
+            public RankedStepMasks(StepMaskBuffers buffers) => _buffers = buffers;
+
+            public bool TryGetCausal((int, int, int, int) key, out ushort[] mask) => _causal.TryGetValue(key, out mask);
+
+            public ushort[] RentCausal((int, int, int, int) key, long values) => _causal[key] = Rent(values);
+
+            /// <summary>A pooled selection's visibility [pools, count]; <paramref name="filled"/>: another rank filled it.</summary>
+            public ushort[] Visible((int, int, int, int, int) key, long values, out bool filled)
+            {
+                filled = _visible.TryGetValue(key, out ushort[] mask);
+                return filled ? mask : _visible[key] = Rent(values);
+            }
+
+            private ushort[] Rent(long values)
+            {
+                ushort[] buffer = _buffers.Rent(values);
+                _rented.Add(buffer);
+                return buffer;
+            }
+
+            /// <summary>The step has run: its buffers go back for the next.</summary>
+            public void Release()
+            {
+                foreach (ushort[] buffer in _rented) _buffers.Return(buffer);
+                _rented.Clear();
+                _causal.Clear();
+                _visible.Clear();
             }
         }
 
         /// <summary>The step's rows on every rank's allocator of <paramref name="stage"/>. Rank 0 copies them too unless they are
         /// its allocator's: another allocator of the same GPU (the model's) works on another stream, which the rank's kernels do
         /// not wait for.</summary>
-        private Tensor[] RankInputs(Tensor hidden, int stage)
+        private unsafe Tensor[] RankInputs(Tensor hidden, int stage)
         {
             var inputs = new Tensor[_mesh.TensorParallel];
             float[] values = null;
@@ -3913,9 +4197,24 @@ namespace TensorSharp.Models
                     inputs[r] = hidden;
                     continue;
                 }
-                values ??= TensorToFloatArray(hidden);
-                inputs[r] = new Tensor(alloc, DType.Float32, hidden.Sizes);
-                inputs[r].SetElementsAsFloat(values);
+                inputs[r] = hidden.DimensionCount == 2 && hidden.Sizes[0] > SmallChunkRows
+                    ? StepRowBuffer(StepRows.RankCopy, alloc, hidden.Sizes[0], hidden.Sizes[1])
+                    : new Tensor(alloc, DType.Float32, hidden.Sizes);
+                if (hidden.ElementType == DType.Float32 && hidden.IsContiguous())
+                {
+                    // Host to host: through a managed array, every tensor-parallel prompt step put its rows x hidden floats on
+                    // the large-object heap (2 MiB a 128-row step of a 4,096-wide model), garbage only a full collection frees.
+                    long bytes = hidden.ElementCount() * sizeof(float);
+                    // (A step row buffer's view: its rows are written whole, the buffer's other rows are not this step's.)
+                    float* into = inputs[r].ElementCount() == inputs[r].Storage.ElementCount
+                        ? GetFloatPtrForOverwrite(inputs[r]) : (float*)TensorComputePrimitives.GetStoragePointer(inputs[r]);
+                    Buffer.MemoryCopy(GetFloatPtrForRead(hidden), into, bytes, bytes);
+                }
+                else
+                {
+                    values ??= TensorToFloatArray(hidden);
+                    inputs[r].SetElementsAsFloat(values);
+                }
                 HostWritten(inputs[r]);
             }
             return inputs;
@@ -4745,22 +5044,48 @@ namespace TensorSharp.Models
             bool fused = _gateUpFused[layer];
             string gate = LayerName(layer, fused ? "ffn_gate_up.weight" : "ffn_gate.weight"), up = LayerName(layer, "ffn_up.weight");
             string down = LayerName(layer, "ffn_down.weight");
+            float limit = DenseSwigluLimit(layer);
             // Quantized weights without per-tensor scales form a region a backend may run as one feed-forward. Not while the
             // step's text LoRA adapter adapts one of them: the region's kernel reads the weights itself and would leave out the
-            // delta GraphStep.MatMul adds, so the products run as their ops.
-            bool region = UnscaledQuantized(gate) && UnscaledQuantized(down) && (fused || UnscaledQuantized(up))
+            // delta GraphStep.MatMul adds, so the products run as their ops. Not with a clamp either: the region's kernels
+            // compute a plain SwiGLU.
+            bool region = limit <= 0f && UnscaledQuantized(gate) && UnscaledQuantized(down) && (fused || UnscaledQuantized(up))
                 && !(AppliesTextLoraInGraphs && (StepLoraAdapts(gate) || StepLoraAdapts(down) || (!fused && StepLoraAdapts(up))));
             if (region)
             {
                 if (fused) step.BeginFused(GraphFusion.SwigluFfn, stackalloc[] { x, step.Weight(gate), step.Weight(down) });
                 else step.BeginFused(GraphFusion.SwigluFfn, stackalloc[] { x, step.Weight(gate), step.Weight(up), step.Weight(down) }, stackalloc long[] { 1 });
             }
-            int act = fused
-                ? step.Op(GraphOp.Swiglu, step.MatMul(gate, x))
-                : step.Op(GraphOp.SwigluSplit, step.MatMul(gate, x), step.MatMul(up, x));
+            int act;
+            if (limit > 0f && fused)
+            {
+                // [gate | up] rows of one product (a rank's [gate_r | up_r] under tensor parallelism): the halves clamped apart.
+                int gu = step.MatMul(gate, x);
+                long half = FusedGateUpRows(gate, step.Rank) / 2, rows = step.Rows;
+                const long f = sizeof(float);
+                act = ClampedSwiglu(step, step.Cont(step.View2(gu, half, rows, 2 * half * f, 0)),
+                    step.Cont(step.View2(gu, half, rows, 2 * half * f, half * f)), limit);
+            }
+            else if (limit > 0f)
+                act = ClampedSwiglu(step, step.MatMul(gate, x), step.MatMul(up, x), limit);
+            else
+                act = fused
+                    ? step.Op(GraphOp.Swiglu, step.MatMul(gate, x))
+                    : step.Op(GraphOp.SwigluSplit, step.MatMul(gate, x), step.MatMul(up, x));
             int y = step.MatMul(down, act);
             if (region) step.EndFused(stackalloc[] { y });
             return y;
+        }
+
+        /// <summary>The output rows of a fused <c>ffn_gate_up</c> weight [gate | up] as <paramref name="rank"/>'s step reads it
+        /// (its shard under tensor parallelism, -1 the whole weight).</summary>
+        private long FusedGateUpRows(string name, int rank)
+        {
+            if (rank >= 0 && _tpQuantWeights.TryGetValue(name, out QuantizedWeight[] shards)) return shards[rank].Ne1;
+            if (rank >= 0 && _tpWeights.TryGetValue(name, out Tensor[] tensors)) return tensors[rank].Sizes[0];
+            if (_quantWeights.TryGetValue(name, out QuantizedWeight q)) return q.Ne1;
+            if (_weights.TryGetValue(name, out Tensor t)) return t.Sizes[0];
+            throw new NotSupportedException($"{Config.Architecture}: {name} is missing.");
         }
 
         private bool UnscaledQuantized(string name) => _quantWeights.TryGetValue(name, out QuantizedWeight q) && q.Scale == 1.0f;
@@ -4874,6 +5199,12 @@ namespace TensorSharp.Models
 
         /// <summary>The same clamp for the layer's shared expert (<c>swiglu_clamp_shexp</c>); 0 (the default) for none.</summary>
         protected virtual float SharedExpertSwigluLimit(int layer) => 0f;
+
+        /// <summary>The same clamp for a dense (non-routed) layer's feed-forward (GLM-5.3 Flash clamps every FFN, its leading dense
+        /// layers included); 0 (the default) for none. A clamped layer's FFN runs as its ops (Clamp, SwigluSplit), never as a
+        /// <see cref="GraphFusion.SwigluFfn"/> region, whose kernels compute a plain SwiGLU; graph paths only (a family that
+        /// declares one must declare <see cref="RequiresGraphs"/>).</summary>
+        protected virtual float DenseSwigluLimit(int layer) => 0f;
 
         /// <summary>silu(gate) * up, after the clamp of <paramref name="limit"/> when it is positive (llama.cpp's
         /// <c>swiglu_clamped</c>).</summary>
@@ -5336,6 +5667,46 @@ namespace TensorSharp.Models
             return executor;
         }
 
+        /// <summary>
+        /// Each device's tensor executor loads the kernel modules its first steps would load (<see cref="IGraphExecutor.PreloadKernels"/>)
+        /// on a thread of its own, started before the weights go resident and joined after them (<see cref="JoinKernelPreload"/>).
+        /// One node's devices only; not GGML's executor (one for every rank, nothing of its own loaded lazily). Null where there is
+        /// nothing to start.
+        /// </summary>
+        private System.Threading.Tasks.Task StartKernelPreload()
+        {
+            if (IsGgmlBackend || _mesh == null || LayerSplitGroup != null || _tpGroup?.NodeCount > 1)
+                return null;
+            var executors = new List<IGraphExecutor>();
+            for (int s = 0; s < _mesh.Stages; s++)
+                for (int r = 0; r < _mesh.TensorParallel; r++)
+                    if (ExecutorFor(_mesh.Allocator(s, r)) is { } executor && !executors.Contains(executor))
+                        executors.Add(executor);
+            if (executors.Count == 0)
+                return null;
+            bool experts = _anyMoe;
+            var loads = new System.Threading.Tasks.Task[executors.Count];
+            for (int i = 0; i < executors.Count; i++)
+            {
+                IGraphExecutor executor = executors[i];
+                loads[i] = System.Threading.Tasks.Task.Factory.StartNew(() => executor.PreloadKernels(experts), System.Threading.CancellationToken.None,
+                    System.Threading.Tasks.TaskCreationOptions.LongRunning, System.Threading.Tasks.TaskScheduler.Default);
+            }
+            return System.Threading.Tasks.Task.WhenAll(loads);
+        }
+
+        /// <summary>Each stage's first device's executor (tests).</summary>
+        internal IGraphExecutor[] StageExecutorsForTests()
+        {
+            var executors = new IGraphExecutor[_mesh?.Stages ?? 1];
+            for (int s = 0; s < executors.Length; s++) executors[s] = _mesh == null ? GraphExecutor : ExecutorFor(_mesh.Allocator(s, 0));
+            return executors;
+        }
+
+        /// <summary>Wait for <see cref="StartKernelPreload"/>'s loads: a failure is the load's, unless <paramref name="quiet"/> (the
+        /// load already failed and is unwinding).</summary>
+        private static void JoinKernelPreload(System.Threading.Tasks.Task kernels, bool quiet = false) => JoinWeightPrefault(kernels, quiet);
+
         /// <summary>Bytes of one row of <paramref name="ne0"/> elements of a ggml type.</summary>
         private protected static long RowBytes(int type, long ne0) => type switch
         {
@@ -5472,6 +5843,11 @@ namespace TensorSharp.Models
 
             /// <summary>The rank's index into per-rank arrays (0 without a rank).</summary>
             internal int RankIndex => Rank < 0 ? 0 : Rank;
+
+            /// <summary>A prompt chunk's masks shared by the ranks of one ranked step, in reused buffers
+            /// (<see cref="RankedStepMasks"/>): every rank's mask has the same values and a chunk's never change (never replayed,
+            /// advanced or recorded). Null: the step makes its own.</summary>
+            internal RankedStepMasks SharedChunkMasks { get; set; }
 
             /// <summary>The attention returns what its output projection reads (the rank's share, before the projection): the
             /// block's walk gathers the shares over the ranks and projects the rank's output rows (the gathered layout).</summary>
@@ -5941,10 +6317,16 @@ namespace TensorSharp.Models
                     return CacheMask(_chunkMasks, key, structural);
                 }
                 int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { window, count }, IntPtr.Zero, 0);
-                var mask = GC.AllocateUninitializedArray<ushort>(checked((int)pattern.Values));   // the fill writes every cell
-                pattern.FillF16(mask);
-                OpenMediaCells(mask, window, start, count, sequence, p => p, fullAttention: true);
-                AddInput(node, Pin(mask), mask.LongLength * sizeof(ushort), kind: InputKind.DecodeMask, values: mask,
+                bool shared = SharedChunkMasks != null && count > SmallChunkRows;
+                if (!shared || !SharedChunkMasks.TryGetCausal(key, out ushort[] mask))
+                {
+                    // (A shared mask's buffer is the ranked step's, reused across steps, and may be longer than the mask.)
+                    mask = shared ? SharedChunkMasks.RentCausal(key, pattern.Values)
+                        : GC.AllocateUninitializedArray<ushort>(checked((int)pattern.Values));   // the fill writes every cell
+                    pattern.FillF16(mask);
+                    OpenMediaCells(mask, window, start, count, sequence, p => p, fullAttention: true);
+                }
+                AddInput(node, Pin(mask), pattern.Values * sizeof(ushort), kind: InputKind.DecodeMask, values: mask,
                     window: window, start: start, count: count, sequence: sequence);
                 return CacheMask(_chunkMasks, key, KeepMaskValues(node, mask));
             }
@@ -6115,11 +6497,19 @@ namespace TensorSharp.Models
                 var key = (start, count, floor);
                 if (_causalMasks.TryGetValue(key, out int cached)) return cached;
                 int kv = start + count;
-                var mask = GC.AllocateUninitializedArray<ushort>(checked(kv * count));
-                new CausalMaskInput(kv, start, count, floor).FillF16(mask);
-                OpenMediaCells(mask, kv, start, count, sequence < 0 ? 0 : sequence, p => p, fullAttention: true);
+                long values = (long)kv * count;
+                // A ranked prompt step's ranks share the mask, in a buffer rented from the model (RankedStepMasks): the same
+                // pattern as ChunkMask's of a window of kv keys.
+                bool shared = SharedChunkMasks != null && count > SmallChunkRows;
+                var sharedKey = (kv, start, count, sequence);
+                if (!shared || !SharedChunkMasks.TryGetCausal(sharedKey, out ushort[] mask))
+                {
+                    mask = shared ? SharedChunkMasks.RentCausal(sharedKey, values) : GC.AllocateUninitializedArray<ushort>(checked(kv * count));
+                    new CausalMaskInput(kv, start, count, floor).FillF16(mask);
+                    OpenMediaCells(mask, kv, start, count, sequence < 0 ? 0 : sequence, p => p, fullAttention: true);
+                }
                 int node = Leaf(GraphLeafRole.Input, GraphFormat.F16, stackalloc long[] { kv, count }, IntPtr.Zero, 0);
-                AddInput(node, Pin(mask), mask.LongLength * sizeof(ushort));
+                AddInput(node, Pin(mask), values * sizeof(ushort));
                 return CacheMask(_causalMasks, key, KeepMaskValues(node, mask));
             }
 
@@ -6598,7 +6988,19 @@ namespace TensorSharp.Models
             /// its rows, then the family's carry where it has one; null where the step hands nothing over that way (the last
             /// stage, a backend whose rows pass through the host). Set by the emission (<see cref="EmitStep(GraphStep, Tensor,
             /// GraphRequest, int, int, bool, Tensor)"/>).</summary>
-            internal int[] HandOffOutputs { get; set; }
+            internal int[] HandOffOutputs
+            {
+                get => _handOffOutputs;
+                set
+                {
+                    _handOffOutputs = value;
+                    // Kept on the device at every run (GraphStep.Run): the program says so, and an executor keeps no host memory
+                    // for them (a ~512-row GLM-5.3 Flash stage's streams are a 33.5 MB array a stage a step otherwise; D97).
+                    if (value != null) _b.MarkDeviceOutputs(KeptOutputs(value));
+                }
+            }
+
+            private int[] _handOffOutputs;
 
             /// <summary>The family's description of this step's stage extra (<see cref="StageExtraOnDevice"/>), handed on with it.</summary>
             internal object StageExtraLayout { get; set; }

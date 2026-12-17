@@ -854,15 +854,17 @@
         "cpu",
         "ggml_cpu",
         "ggml_cuda",
+        "ggml_metal",
         "ggml_vulkan",
-        "cuda"
+        "cuda",
+        "mlx"
       ],
       "modalities": [
         "text",
         "image"
       ],
       "layout": "moe",
-      "notes": "5.3 Flash only; image companion required; distributed paths require separate profiles.",
+      "notes": "5.3 Flash only; image companion required; distributed paths require separate profiles. On the shared decoder runtime (Glm5NextRuntimeModel) on every backend and placement, multi-node ggml_cuda included (no lane held on the previous engine since 2026-12-17).",
       "source_evidence": [
         "TensorSharp.Models/Models/GlmDsa/GlmDsaArchitecture.cs",
         "docs/models/glm.md"
