@@ -9,7 +9,7 @@ GLM-5.2 是一个 744B 参数的 MoE 模型（256 个路由专家，top-8，外�
 再加一个 "lightning indexer"，由它决定每个 query 可以看见哪些已缓存的 token。
 官方宣称上下文：1M token。GGUF 架构 id 是 `glm-dsa`（加载器也接受 `glm_dsa`）。**GLM-5.3** 是同一套层结构的
 新版本，整页内容对它同样适用——见[下文专节](#glm-53glm-dsa)。**GLM-5.3-Flash**
-（`glm5next`）自 2026-12-15 起运行在共享解码运行时上，只有两条通道仍保留在其旧引擎（即本页描述的 `glm-dsa` 原生执行器）上——见[下文专节](#glm-53-flashglm5next)。
+（`glm5next`）自 2026-12-15 起运行在共享解码运行时上，只有一条通道（多节点 `ggml_cuda`）仍保留在其旧引擎（即本页描述的 `glm-dsa` 原生执行器）上——见[下文专节](#glm-53-flashglm5next)。
 也支持较新 GGUF 使用的 `glm5-next` 架构名；元数据按文件的实际前缀读取，
 聊天协议统一使用 GLM-5.3-Flash。
 
@@ -46,8 +46,8 @@ GLM-5.2 与 GLM-5.3（`glm-dsa`）由两套实现运行，都复现 llama.cpp �
   实现；在 GGML 后端上用 `TS_GLM_NATIVE=0` 可以切到它做 A/B 对比。
 
 2026-12-15 之前，GLM-5.3-Flash（`glm5next`）也运行在这两套实现上，`--backend cuda` 上另有一个
-直连 CUDA 引擎（在该后端上一直沿用到 S6c 阶段）。现在它在所有后端（包括 `--backend cpu`）上运行于共享解码运行时，只有保留在旧引擎上的
-通道除外（见 [GLM-5.3-Flash](#glm-53-flashglm5next)）。本节其余部分直到[环境变量](#环境变量)描述的是
+直连 CUDA 引擎（在该后端上一直沿用到 S6c 阶段）。现在它在所有后端（包括 `--backend cpu` 与 `ggml_vulkan`）上运行于共享解码运行时，只有保留在旧引擎上的
+多节点通道除外（见 [GLM-5.3-Flash](#glm-53-flashglm5next)）。本节其余部分直到[环境变量](#环境变量)描述的是
 `glm-dsa` 引擎；保留通道上的 GLM-5.3-Flash 运行同一个原生执行器。
 
 ### `--backend cpu` 上的 GLM-5.3-Flash
@@ -188,7 +188,7 @@ head 时 logits 已经差到 O(1)——在 2 bit 权重上这就是肉眼可见�
 留下来，之后以相同 token 开头的请求直接接管它，而不必重新 prefill，因此 N 个并行会话各自
 为下一轮保有自己的 slot。显存按从旧到新的顺序收回保留的 slot：没有空间分配 slot 的新请求，
 或放不下的计算图（更长的上下文、更大的批），会释放一个保留 slot，而不是失败。glm-dsa
-最多可以把这样的 slot 回退 16 个 token；保留通道上的旧 GLM-5.3-Flash 引擎只复用完全一致的前缀，
+最多可以把这样的 slot 回退 16 个 token；保留的多节点通道上的旧 GLM-5.3-Flash 引擎只复用完全一致的前缀，
 因为它的 KDA 状态无法回退。共享运行时上的 GLM-5.3-Flash 则通过运行时前缀缓存与提示末尾检查点
 复用提示（见[共享运行时上的服务](#共享运行时上的服务)）。`--no-prefix-cache` 会关闭这一切。
 
@@ -474,7 +474,7 @@ GLM-5.3-Flash UD-Q2_K_XL 在其旧引擎（与 glm-dsa 共用这个加载器）�
 ### 环境变量
 
 这些变量由原生整模型执行器与托管逐算子路径读取：它们适用于 GLM-5.2 与 GLM-5.3
-（`glm-dsa`），对 GLM-5.3-Flash 只在保留于旧引擎的通道上生效（见[保留在旧引擎上的通道](#保留在旧引擎上的通道)）。
+（`glm-dsa`），对 GLM-5.3-Flash 只在保留于旧引擎的通道（多节点 `ggml_cuda`）上生效（见[保留在旧引擎上的通道](#保留在旧引擎上的通道)）。
 在已切换的通道上，GLM-5.3-Flash 改用共享运行时的设置：`TS_SCHED_*` 预算、运行时的提示步宽、
 `--cpu-moe-threads` / `TS_CPU_MOE_THREADS`、`TS_LOAD_*`、`MAX_CONTEXT`、`KV_CACHE_DTYPE` 以及运行时的设备内存预算。
 
@@ -615,7 +615,7 @@ GLM-5.3-Flash 是混合架构的后继者：320B 参数、288 个路由专家（
 自 2026-12-15（[迁移设计](../design/glm53flash-unified.md)的 S10 阶段）起，`glm5next` 描述符构建
 `Glm5NextRuntimeModel`——运行在共享解码运行时（[统一执行](../design/unified-execution.md)：图 IR 与张量执行器）
 上的模型系列，在每个后端上使用共享运行时的服务契约：`cpu`、`ggml_cpu`、`ggml_metal`、`ggml_cuda`、
-`ggml_vulkan`、`cuda`，以及该模型新增的 `mlx`。有两条通道在其剩余检查通过前保留在旧引擎上，见
+`ggml_vulkan`、`cuda`，以及该模型新增的 `mlx`。只有多节点 `ggml_cuda` 一条通道在其剩余检查通过前保留在旧引擎上，见
 [保留在旧引擎上的通道](#保留在旧引擎上的通道)。GLM-5.2 与 GLM-5.3（`glm-dsa`）不变：仍使用
 `GlmDsaModel` 与上文描述的原生整模型执行器。
 
@@ -678,7 +678,7 @@ KDA 状态无法按位置回退，因此前缀缓存把该系列视为递归型�
   分岔；这些流以同一通道上旧引擎自身的第二套算术为准（设计决策 D33 与 D40）。
 - **前缀复用。** 投机请求同样走前缀缓存：NextN 头的行属于 slot 及其检查点，重发的提示从末尾继续。
 
-保留通道上的投机解码沿用旧引擎：只有 n-gram。
+保留的多节点通道上，旧引擎不做投机解码。
 
 ### 视觉
 
@@ -695,30 +695,34 @@ M5 上 MLX 的 F32 乘积会舍入为 TF32，因此其合成门槛带有一项�
 
 ### 保留在旧引擎上的通道
 
-代码中的保留列表（`GlmDsaArchitecture.LegacyHolds`）让两条通道在共享运行时通过其剩余检查之前继续
-使用旧引擎（`GlmDsaModel`）。没有任何选项、开关或环境变量可以选择引擎。保留通道上的加载会打印一次，例如：
+代码中的保留列表（`GlmDsaArchitecture.LegacyHolds`）让一条通道在共享运行时通过其剩余检查之前继续
+使用旧引擎（`GlmDsaModel`）。没有任何选项、开关或环境变量可以选择引擎。保留通道上的加载会打印一次：
 
 ```
-Note: GLM-5.3-Flash on --backend ggml_vulkan runs on its previous engine until the shared runtime passes this lane's remaining checks (greedy streams (D48, D69: router top-8 near-ties; the waiver is the user's)).
+Note: GLM-5.3-Flash on --backend ggml_cuda runs on its previous engine until the shared runtime passes this lane's remaining checks (multi-node tensor parallelism and layer split not run (D56)).
 ```
 
 | 通道 | 旧引擎 | 未通过的检查 |
 |---|---|---|
-| `--backend ggml_vulkan` | 原生整模型执行器 | 贪心流：与旧引擎自身记录相比最宽的首次分岔为 0.5724 nat，记录为 0.4478，起因是第 19-23 层 router top-8 的近似平局（D48、D69；是否豁免由用户决定）。首 token 时延检查现已通过（约 512 token 时 0.955 倍） |
 | 多节点 `ggml_cuda`（`--tp-node-id` / `--tp-peers`、多节点 `--layer-split`） | 原生执行器的分布式阶段与 rank | 运行时上的多节点张量并行与层切分尚未运行（D56） |
+
+`--backend ggml_vulkan` 此前也因贪心流保留在原生整模型执行器上：与旧引擎自身记录相比，最宽的首次分岔为 0.5724 nat，
+记录为 0.448，起因是第 19-23 层 router top-8 的近似平局（间隔低至 5e-5；设计 D48、D69）。2026-12-16 用户豁免了这一差异，
+该通道解除保留。它的其他检查此前都已通过：质量（NLL 比值 0.99934）、decode、2K 与 8K 的 prefill、四个并发请求、加载时间与
+显存，以及首 token 时延（约 512 token 时为旧引擎的 0.955 倍，短提示 1.000 倍）。现在它在所有放置方式（单设备、
+`--layer-split`、`--tp`、主机专家、混合模式）上运行共享运行时系列，不再打印说明。
 
 `--backend cuda` 此前也保留在旧的直连 CUDA 引擎上，直到其最后一项检查——冷加载——在 S6c 阶段通过（D72：为旧引擎的
 1.038 倍，16.63 s 对 16.02 s，在 1.05 倍范围内，首个请求也更快）。现在它在所有放置方式（单设备、`--layer-split`、`--tp`、
 主机专家、混合模式）上运行共享运行时系列，支持 NextN 与 n-gram 投机，不再打印说明。
 
-只有运行时才支持的配置在保留通道上也交给运行时，因为没有旧引擎可保留：`ggml_vulkan` 上的混合模式
-`--tp T --layer-split P`。保留通道上
-的其他一切都按旧引擎的行为运行：只有 n-gram 投机、只复用完全一致的前缀、读取 `TS_GLM_*`
-[环境变量](#环境变量)。通道的检查通过后即移出列表（S6c 阶段）；S11 阶段会删除旧 GLM-5.3-Flash 引擎（托管的
+保留通道按旧引擎的行为运行：一个镜像的文本序列、不做投机解码、读取 `TS_GLM_*`
+[环境变量](#环境变量)。通道的检查通过后即移出列表；S11 阶段会删除旧 GLM-5.3-Flash 引擎（托管的
 Flash 分支、原生 Flash 计算图、`GlmCudaEngine` 与仅 Flash 的测试）以及保留列表。以下各小节描述该引擎。
 
-#### `ggml_vulkan` 上的原生执行器
+#### `ggml_vulkan` 上旧的原生执行器（历史）
 
+2026-12-16 之前，`--backend ggml_vulkan` 上的 GLM-5.3-Flash 运行在原生整模型执行器上；glm-dsa 仍在每个 GGML 后端上运行它。
 原生整模型执行器（`ggml_ops_glm_dsa.cpp`）以 GLM-5.2 的机制运行 GLM-5.3-Flash：逐序列原生 slot、
 按形状索引的图缓存、`--layer-split N`、`--n-cpu-moe`、由 `GlmNextVisionEncoder`（一张设备驻留 GGML 图，
 `TSGgml_GlmVisionEncoderF32`）生成并写入 `<|image|>` 行（`TSGgml_GlmQueueVisionRows`）的图像行，以及
@@ -790,7 +794,7 @@ CUDA 13.2），GLM-5.3-Flash UD-Q3_K_XL（137.4 GiB），ggml `bb877c0c` 未修�
 | `ggml_cuda --tp 4` | 20 | 8.578640 | 8.588917 | 0.998804 | −1.12 | 通过 |
 | `ggml_cuda --tp 4 --n-cpu-moe 4` | 10 | 9.065288 | 9.048034 | 1.0019 | 0.68 | 通过 |
 | `cuda --layer-split 4` | 20 | 8.6009 | 8.5868 | 1.00165 | 0.97 | 通过 |
-| `ggml_vulkan --layer-split 4` | 5 | 8.1451 | 8.1506 | 0.99934 | −0.85 | 通过（因贪心流保留该通道） |
+| `ggml_vulkan --layer-split 4` | 5 | 8.1451 | 8.1506 | 0.99934 | −0.85 | 通过（该通道的贪心流差异已由用户于 2026-12-16 豁免） |
 
 `ggml_cuda --layer-split 4` 的速度：S10 通过随发布的服务器重新测量（`glm53flash-serving-bench.py`，一轮，先旧引擎后运行时），
 在第二台 4x A40 机器上（每张 46,068 MiB，ECC 开启，驱动与 CUDA 相同），单位 tok/s，另注明者除外；S6 在第一台机器上的

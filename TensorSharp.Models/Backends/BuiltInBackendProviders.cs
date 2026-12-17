@@ -106,10 +106,16 @@ namespace TensorSharp.Models.Backends
         public BackendSession Create(BackendSessionRequest request)
         {
             bool madeGroup = request.TensorParallelGroup == null && request.TpDegree > 1 && request.LayerSplitGroup == null;
-            ITensorParallelGroup? group = request.TensorParallelGroup
-                ?? (madeGroup
-                    ? new TensorSharp.Cuda.TensorParallelGroup((request.Placement ?? ModelPlacementOptions.Default).DeviceIds(request.TpDegree, collectives: true))
-                    : null);
+            ITensorParallelGroup? group = null;
+            if (madeGroup)
+            {
+                int[] devices = (request.Placement ?? ModelPlacementOptions.Default).DeviceIds(request.TpDegree, collectives: true);
+                // More devices than the process sees: refused (exit 2, one line), not the group's unhandled exception.
+                ModelBase.RefuseDevicesPastTheVisible("--tp", request.TpDegree, devices, TensorSharp.Cuda.CudaDevice.GetDeviceCount(), "CUDA",
+                    "CUDA_VISIBLE_DEVICES", ModelPlacementOptions.TpDevicesVariable);
+                group = new TensorSharp.Cuda.TensorParallelGroup(devices);
+            }
+            group ??= request.TensorParallelGroup;
             ITensorParallelGroup? control = (ITensorParallelGroup?)request.LayerSplitGroup ?? group;
             IAllocator allocator;
             try

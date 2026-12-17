@@ -184,13 +184,23 @@ public abstract partial class ModelBase
     /// had refused the load.
     /// </summary>
     private void RefuseLayerSplitPastTheCudaDevices()
+        => RefuseDevicesPastTheVisible("--layer-split", LayerSplitDegree, Placement.DeviceIds(LayerSplitDegree, collectives: false),
+            TensorSharp.Cuda.CudaDevice.GetDeviceCount(), "CUDA", "CUDA_VISIBLE_DEVICES", ModelPlacementOptions.LayerSplitDevicesVariable);
+
+    /// <summary>
+    /// A placement (<paramref name="flag"/> <paramref name="degree"/>) whose device ordinals (<paramref name="devices"/>: 0..n-1,
+    /// or the list <paramref name="listVariable"/> names) reach past the <paramref name="visible"/> devices the process sees is
+    /// refused before any device context is made: one line, exit 2. Every multi-device placement asks this alike (the GGML
+    /// tensor-parallel and whole-layer contexts, the direct-CUDA tensor-parallel group and layer split); the GGML ones and the
+    /// direct-CUDA group had thrown unhandled exceptions (exit 134 after a stack trace).
+    /// </summary>
+    internal static void RefuseDevicesPastTheVisible(string flag, int degree, int[] devices, int visible, string backend,
+        string visibleVariable, string listVariable)
     {
-        int[] devices = Placement.DeviceIds(LayerSplitDegree, collectives: false);
-        int visible = TensorSharp.Cuda.CudaDevice.GetDeviceCount();
-        if (devices.Max() >= visible)
-            throw new ModelLoadRefusedException(
-                $"--layer-split {LayerSplitDegree} needs {devices.Max() + 1} CUDA devices; this process sees {visible} " +
-                "(CUDA_VISIBLE_DEVICES and TENSORSHARP_LAYER_SPLIT_DEVICES choose them).");
+        int needed = devices.Length == 0 ? 0 : devices.Max() + 1;
+        if (needed <= visible) return;
+        throw new ModelLoadRefusedException(
+            $"{flag} {degree} needs {needed} {backend} devices; this process sees {visible} ({visibleVariable} and {listVariable} choose them).");
     }
 
     /// <summary>The allocator for local device <paramref name="rank"/> of a whole-layer split, from the model's backend session

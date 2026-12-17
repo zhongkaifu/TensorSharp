@@ -306,7 +306,7 @@ within each trunk's own backend gate: Gemma 4 on the ggml backends (`ggml_cpu`
 included) and on `cuda`, Qwen 3.8 Flash Next on every backend it loads on, GPT-OSS
 on every backend, and
 GLM-5.3-Flash on every backend (beside its own NextN head on the shared decoder
-runtime; on the lanes held on its previous engine n-gram is its only drafter -
+runtime; its multi-node lane, held on its previous engine, does not speculate -
 see [rejection on a recurrent trunk](#rejection-on-a-recurrent-trunk)). (Gemma 4 used to be gated on its
 assistant GGUF too; the gate was an artifact — its multi-row verify is the same
 fused whole-model kernel its prefill runs, and the hidden-state capture is only
@@ -928,16 +928,17 @@ runs measured n-gram at 78.1 tok/s against the previous engine's 42.0 on prompts
 that quote their input, and the NextN head at 52.5 tok/s on free text. The trunk
 prefers a window of 3 for the same reason Qwen 3.8 does.
 
-On `ggml_vulkan`, which stays on its previous engine for now, the native glm-dsa
-executor drafts with n-gram only, runs the whole model as one graph per pass and
-keeps one device-resident arena per model: it copies every
+On `ggml_vulkan`, until the lane moved to the shared runtime on 2026-12-16, the
+native glm-dsa executor drafted with n-gram only, ran the whole model as one graph
+per pass and kept one device-resident arena per model: it copied every
 layer's conv tail and delta-net state into it before a verify
 (`TSGgml_GlmKdaStateCapture`, ~150 MB device-to-device) and back on a partial
-rejection (`TSGgml_GlmKdaStateRestore`), after which the runtime re-forwards the
+rejection (`TSGgml_GlmKdaStateRestore`), after which the runtime re-forwarded the
 accepted prefix. Its synthetic-fixture proofs are in
 `Glm5NextSpeculativeRollbackTests`. `--backend cuda` left the previous engine in
 stage S6c and drafts with n-gram and the NextN head like the other switched lanes;
-multi-node runs (still held on the previous engine) do not speculate.
+so does `ggml_vulkan` since 2026-12-16; multi-node runs (still held on the
+previous engine) do not speculate.
 
 ## Sliding-window caches and rollback
 

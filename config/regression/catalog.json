@@ -864,7 +864,7 @@
         "image"
       ],
       "layout": "moe",
-      "notes": "5.3 Flash only; image companion required; distributed paths require separate profiles. On the shared decoder runtime (Glm5NextRuntimeModel) on every backend except the lanes held on the previous engine (GlmDsaArchitecture.LegacyHolds: ggml_vulkan, multi-node ggml_cuda) until stage S11.",
+      "notes": "5.3 Flash only; image companion required; distributed paths require separate profiles. On the shared decoder runtime (Glm5NextRuntimeModel) on every backend except the lane held on the previous engine (GlmDsaArchitecture.LegacyHolds: multi-node ggml_cuda) until stage S11.",
       "source_evidence": [
         "TensorSharp.Models/Models/GlmDsa/GlmDsaArchitecture.cs",
         "docs/models/glm.md"

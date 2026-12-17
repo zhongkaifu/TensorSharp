@@ -31,7 +31,7 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
 
     /// <summary>The held lanes, as section 7.11 records them. A lane leaves when the coordinator releases it (its gates
     /// closed): delete its row here and in <see cref="GlmDsaArchitecture.LegacyHolds"/> together. A lane is never added.</summary>
-    private static readonly string[] HeldLanes = { "ggml_vulkan", "ggml_cuda multi-node" };
+    private static readonly string[] HeldLanes = { "ggml_cuda multi-node" };
 
     [Fact]
     public void TheHoldListIsTheRecordedOne()
@@ -74,10 +74,10 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
     [InlineData(BackendType.GgmlCuda, 4, 1, false)]
     [InlineData(BackendType.GgmlCuda, 1, 4, false)]
     [InlineData(BackendType.GgmlCuda, 2, 2, false)]
-    // ggml_vulkan: held wherever the legacy serves (one device, --tp, --layer-split); the hybrid has no legacy.
-    [InlineData(BackendType.GgmlVulkan, 1, 1, true)]
-    [InlineData(BackendType.GgmlVulkan, 4, 1, true)]
-    [InlineData(BackendType.GgmlVulkan, 1, 4, true)]
+    // ggml_vulkan: released (the user waived its greedy-stream gate on 2026-12-16, D69): the runtime family whatever the placement.
+    [InlineData(BackendType.GgmlVulkan, 1, 1, false)]
+    [InlineData(BackendType.GgmlVulkan, 4, 1, false)]
+    [InlineData(BackendType.GgmlVulkan, 1, 4, false)]
     [InlineData(BackendType.GgmlVulkan, 2, 2, false)]
     // --backend cuda: released (its cold-load gate closed, S6c D72): the runtime family whatever the placement.
     [InlineData(BackendType.Cuda, 1, 1, false)]
@@ -91,17 +91,17 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
         Assert.Equal(legacy, hold != null);
     }
 
-    /// <summary>Host experts: <c>--backend cuda --n-cpu-moe</c> builds the runtime (the lane is released); ggml_vulkan's legacy
-    /// serves them and stays held.</summary>
+    /// <summary>Host experts: <c>--backend cuda --n-cpu-moe</c> and <c>--backend ggml_vulkan --n-cpu-moe</c> build the runtime
+    /// (both lanes are released); one node of ggml_cuda too.</summary>
     [Fact]
-    public void HostExpertsOnAHeldLaneGoWhereTheyAreServed()
+    public void HostExpertsOnTheReleasedLanesBuildTheRuntime()
     {
         using (MoeCpuOffloadConfig.LayersForCurrentFlowInTests(4))
         {
             Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.Cuda)));
             Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.Cuda, stages: 4)));
-            Assert.NotNull(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlVulkan)));
-            Assert.NotNull(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlVulkan, tp: 4)));
+            Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlVulkan)));
+            Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlVulkan, tp: 4)));
             Assert.Null(GlmDsaArchitecture.HoldFor(Context(BackendType.GgmlCuda, tp: 4)));
         }
     }
@@ -136,8 +136,8 @@ public sealed class Glm5NextDescriptorSwitchTests(ITestOutputHelper output) : ID
             Assert.IsType<Glm5NextRuntimeModel>(again);
     }
 
-    /// <summary>The pinned GGML backend's lane through the loader: the runtime family on ggml_cpu, ggml_metal and ggml_cuda,
-    /// the legacy on the held ggml_vulkan.</summary>
+    /// <summary>The pinned GGML backend's lane through the loader: the runtime family on ggml_cpu, ggml_metal, ggml_cuda and
+    /// ggml_vulkan (released 2026-12-16, D69); a held lane would build the legacy.</summary>
     [Fact]
     public void ThePinnedGgmlLaneBuildsItsModel()
     {
