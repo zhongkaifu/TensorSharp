@@ -808,7 +808,11 @@ namespace TensorSharp.Models
                 if (!multiDevice)
                     ApplyModelAlignedKvCacheDefault(_quantWeights);
                 if (_mesh.TensorParallel > 1)
+                {
+                    // Which layers' experts the host serves beside the ranks, before the sharding keeps their stacks whole.
+                    PlanTensorParallelExpertPlacement();
                     ShardForMesh();
+                }
                 // A tensor executor's residency uploads every expert member the plan does not leave on the host.
                 if (!IsGgmlBackend)
                     PlanExpertPlacement();
@@ -2173,7 +2177,7 @@ namespace TensorSharp.Models
         {
             UnregisterDeviceRoomReclaimer();
             StopHostWarm();
-            foreach (RankExpertStack stack in _rankStacks.Values) stack.Stack.Dispose();
+            foreach (RankExpertStack stack in _rankStacks.Values) stack.Dispose();
             _rankStacks.Clear();
             foreach (Tensor t in AllCacheTensors(_cacheK)) t.Dispose();
             foreach (Tensor t in AllCacheTensors(_cacheV)) t.Dispose();

@@ -2588,6 +2588,15 @@ namespace TensorSharp.Graph
                 }
                 case GraphOp.MulMatId: return V(MatMulId(values[n.Srcs[0]], T(1), values[n.Srcs[2]], run, mayReduceSorted));
                 case GraphOp.MoeHostExperts:
+                    // A tensor-parallel rank other than the first whose seam joins the ranks' sum (ip[6] 2): the first rank carries the
+                    // experts' output, this rank zeros (the ranks' FFN inputs are the same rows).
+                    if (Ip(6, 0) == 2)
+                    {
+                        Tensor rows = T(0);
+                        var zeros = new Tensor(rows.Allocator, DType.Float32, rows.Sizes);
+                        Ops.Fill(zeros, 0f);
+                        return V(zeros);
+                    }
                     // The placement keeps these experts in host memory: counted apart from fallbacks (GraphPathCounts).
                     _paths.HostExpertOps++;
                     _paths.HostExpertRows += T(0).DimensionCount > 0 ? T(0).Sizes[0] : 0;

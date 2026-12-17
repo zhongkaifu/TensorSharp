@@ -921,6 +921,10 @@ namespace
         tsg::HostMoeSegment hm;
         hm.layer = nip > 0 ? static_cast<int>(ip[0]) : 0;
         hm.q8_nvfp4_activations = g->q8_nvfp4_activations;
+        // ip[6] != 0: a tensor-parallel rank's seam whose output joins the rank's partial that the ranks sum (the routed experts
+        // computed once, by the ranked runner from rank 0's inputs, rank 0 carrying them and the other ranks zeros:
+        // tsg::tp_execute_plans, HostMoeSegment::tp_reduced).
+        hm.tp_reduced = nip > 6 && ip[6] != 0 ? 1 : 0;
         auto& seam = g->seam_rows[{ n, T }];
         if (seam.first == nullptr)
         {
@@ -6716,19 +6720,32 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
             set_last_error("graph builder: a ranked run's graphs name devices outside the context.");
             return 0;
         }
-        // Host-expert pauses run in a ranked run of whole-layer stages only (below: each stage's graph on a thread of its own),
-        // and in one stage's graph at most: the host experts' staging and prefetch are the process's, one pass at a time.
+        // Host-expert pauses run in a ranked run of whole-layer stages (below: each stage's graph on a thread of its own), in one
+        // stage's graph at most: the host experts' staging and prefetch are the process's, one pass at a time. Or beside
+        // tensor-parallel partials, where every rank's graph pauses at the same seams, each marked as a summed partial
+        // (HostMoeSegment::tp_reduced): tsg::tp_execute_plans computes each seam once on the host from rank 0's inputs (the
+        // router and the FFN input are replicated over the ranks) and rank 0 carries the result into the sum, the other ranks
+        // zeros. No accelerator tier or read-ahead wait takes part there (each would be a rank's own).
         int host_moe_graphs = 0;
         for (int r = 0; r < nranks; r++)
             if (handles[r] != nullptr && !static_cast<TsgGraph*>(handles[r])->host_moe.empty()) host_moe_graphs++;
         const bool host_moe_stage = host_moe_graphs == 1 && nranks > 1 && g_backend_type == BACKEND_TYPE_CUDA && cross_node == nullptr;
+        bool host_moe_ranks = host_moe_graphs == nranks && nranks > 1 && cross_node == nullptr;
+        for (int r = 0; r < nranks && host_moe_ranks; r++)
+        {
+            const auto* g = static_cast<TsgGraph*>(handles[r]);
+            host_moe_ranks = g->host_moe.size() == static_cast<TsgGraph*>(handles[0])->host_moe.size() && !g->tp_partials.empty();
+            for (const tsg::HostMoeSegment& hm : g->host_moe)
+                host_moe_ranks = host_moe_ranks && hm.tp_reduced != 0 && !hm.io_wait && hm.tsm_hot == nullptr;
+        }
         for (int r = 0; r < nranks; r++)
         {
             auto* g = static_cast<TsgGraph*>(handles[r]);
-            if (g == nullptr || g->rank != base + r || (!g->host_moe.empty() && !host_moe_stage) || g->dit_regions > 0)
+            if (g == nullptr || g->rank != base + r || (!g->host_moe.empty() && !host_moe_stage && !host_moe_ranks) || g->dit_regions > 0)
             {
                 set_last_error("graph builder: a ranked run takes the graphs of consecutive devices in rank order, without DiT offload "
-                               "nodes, and host experts in one whole-layer stage's graph at most (ggml_cuda).");
+                               "nodes, and host experts in one whole-layer stage's graph at most (ggml_cuda), or at the same summed "
+                               "seams in every tensor-parallel rank's graph.");
                 return 0;
             }
 #if defined(TSG_GGML_USE_CUDA)
@@ -6791,6 +6808,8 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
             plan.graph = g->graph;
             plan.ar_tensor = g->tp_partials;
             plan.ar_layout = g->tp_layouts;
+            // Host-expert seams beside the partials: tp_plan_segments merges their cuts into the rank's schedule.
+            if (host_moe_ranks) plan.host_moe = g->host_moe;
             if (!tsg::tp_plan_segments(plan, g->tp_partials)) return 0;
             for (const Output& o : g->outputs)
                 if (o.data != nullptr && !o.kept)
@@ -6813,9 +6832,10 @@ static int graph_run_ranked(void* const* handles, int nranks, const int* const* 
             auto* g = static_cast<TsgGraph*>(handles[r]);
             stages = plans[static_cast<std::size_t>(r)].seg_end.size() == 1 && g->tp_partials.empty();
         }
-        if (host_moe_graphs > 0 && !stages)
+        if (host_moe_graphs > 0 && !stages && !host_moe_ranks)
         {
-            set_last_error("graph builder: host experts run in a ranked run of whole-layer stages only (no tensor-parallel partials).");
+            set_last_error("graph builder: host experts run in a ranked run of whole-layer stages, or at the same summed seams in "
+                           "every tensor-parallel rank's graph.");
             return 0;
         }
         if (stages)

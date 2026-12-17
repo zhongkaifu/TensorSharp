@@ -163,7 +163,7 @@ namespace TensorSharp.Models
         /// the host, and the executor runs ranks of <paramref name="tp"/> devices over the mesh's stages. The group is this
         /// process's own devices, or this node's ranks of a distributed group (<see cref="DistributedRanksServe"/>).</summary>
         private bool RankGraphsServe(int tp)
-            => GraphLoweringEnabled && AttentionLowers && RanksLower && !MoeOffload.IsEnabled
+            => GraphLoweringEnabled && AttentionLowers && RanksLower && (!MoeOffload.IsEnabled || RankedHostExpertsServe)
                && StepAdapter == null
                && (OwnsTheMeshRanks
                    ? ExecutorFor(_mesh.Allocator(0, 0)) switch
@@ -173,6 +173,29 @@ namespace TensorSharp.Models
                        _ => false,
                    }
                    : DistributedRanksServe());
+
+        /// <summary>
+        /// Whether per-rank graphs serve host-offloaded experts (<c>--n-cpu-moe</c> / <c>--cpu-moe</c> beside <c>--tp</c>): each
+        /// rank's graph pauses at the same seams (<see cref="GraphOp.MoeHostExperts"/> marked as a summed partial), the routed
+        /// experts of a hosted layer are computed once on the host from the replicated FFN input over the whole stacks (not
+        /// sharded), rank 0 carrying them into the block's sum and every other rank zeros; the shared expert and everything else
+        /// split as without host experts. GGML's ranked runner on one node (tsg::tp_execute_plans' host seam: ggml_cuda's and
+        /// ggml_vulkan's devices and the loopback ranks) and the tensor executors' lockstep ranks (the managed executor, the CUDA
+        /// executor). Not across nodes, and not where a family's step adapter or a hybrid's stages run them (the stage threads
+        /// run a stage's seams). Only where the runtime emits the feed-forwards (<see cref="RuntimeEmitsFeedForward"/>): a family
+        /// with its own (Gemma 4, GPT-OSS, Nemotron-H, Inkling 2, Raon) emits its seams unmarked, which a ranked run refuses, so
+        /// it keeps the placement it had beside host experts.
+        /// </summary>
+        private bool RankedHostExpertsServe
+            => LayerSplitGroup == null && _mesh.Stages == 1 && !(_tpGroup?.NodeCount > 1) && RuntimeEmitsFeedForward()
+               && ExecutorFor(_mesh.Allocator(0, 0)) is TensorGraphExecutor
+                   or GgmlGraphExecutor { Backend: GgmlBackendType.Cuda or GgmlBackendType.Vulkan or GgmlBackendType.Cpu or GgmlBackendType.Metal };
+
+        /// <summary>Whether <paramref name="name"/> is a routed-expert stack of a layer whose experts the host serves: named by
+        /// <c>--n-cpu-moe</c> / <c>--cpu-moe</c>, or planned (<see cref="PlanTensorParallelExpertPlacement"/>).</summary>
+        private bool HostServedLayerWeight(string name)
+            => (MoeOffload.IsEnabled || _expertOnHost != null) && LayerSplitPlan.TryGetLayer(name, out int layer) && layer < Config.NumLayers
+               && IsExpertLayerOffloaded(layer);
 
         /// <summary>Whether the mesh's ranks are this process's whole group: a local group's (its global degree is the mesh's,
         /// from offset 0), or a pipeline node's local devices (each stage's ranks reducing within the node).</summary>
@@ -386,6 +409,7 @@ namespace TensorSharp.Models
         {
             // Which MoE layers' experts take the gathered layout (StandardDecoderModel.GatheredExperts.cs), before the specs.
             PlanGatheredExperts();
+            _rankStacksDeferred = RankStacksPreload;
             var plan = new WeightShardPlan();
             for (int stage = 0; stage < _mesh.Stages; stage++)
             {
@@ -465,6 +489,9 @@ namespace TensorSharp.Models
                 }
                 Matrix(p + "ffn_down.weight", WeightRole.FeedForwardDown, l, WeightShardAxis.InputColumns);
                 if (!(_rankGraphs && _moeLayer[l])) continue;
+                // A host-served layer's routed experts stay whole (one host seam computes them, RankedHostExpertsServe); its
+                // shared expert splits as a resident layer's.
+                bool hostServed = IsExpertLayerOffloaded(l);
                 // Each routed expert and the shared expert split by their width, like a dense feed-forward: every rank runs
                 // every selected expert's slice. GGML's mul_mat_id reads one stacked tensor, so there each rank gets its own
                 // stack; other executors take the members one at a time. A fused [gate | up] stack (Gemma 4's
@@ -480,7 +507,8 @@ namespace TensorSharp.Models
                     foreach (string member in _stackedExpertMemberNames.Where(n => n.StartsWith(prefix, StringComparison.Ordinal)))
                         specs.Add(new WeightShardSpec(member, role, l, axis, WeightStorage.ExpertMember, Halves: halves));
                 }
-                if (IsGgmlBackend)
+                if (hostServed) { }
+                else if (IsGgmlBackend)
                 {
                     if (fusedExperts)
                         Stack(p + "ffn_gate_up_exps.weight", WeightRole.ExpertGateUp, WeightShardAxis.OutputRows, halves: true);
@@ -512,6 +540,7 @@ namespace TensorSharp.Models
                 Matrix(p + "ffn_down_shexp.weight", WeightRole.SharedExpertDown, l, downAxis);
                 // Per-expert biases of the gate and up rows (GPT-OSS's ffn_{gate,up}_exps.bias, [E, ff]): each rank's slice of
                 // every expert's width, as its stacks'. The down bias stays whole: a family adds it on rank 0 only.
+                if (hostServed) continue;
                 specs.Add(new WeightShardSpec(p + "ffn_gate_exps.bias", WeightRole.ExpertBias, l, WeightShardAxis.OutputRows, WeightStorage.ExpertBias));
                 specs.Add(new WeightShardSpec(p + "ffn_up_exps.bias", WeightRole.ExpertBias, l, WeightShardAxis.OutputRows, WeightStorage.ExpertBias));
             }
@@ -693,6 +722,25 @@ namespace TensorSharp.Models
         /// <summary>Each rank's slice of a stacked expert weight, as its own contiguous stack (GGML per-rank graphs).</summary>
         private readonly Dictionary<(string Name, int Rank), RankExpertStack> _rankStacks = new();
 
+        /// <summary>Whether the per-rank graphs' residency uploads the ranks' expert stacks to their devices and releases their host
+        /// bytes (<see cref="PrepareRankGraphResidency"/>): ggml_cuda's and ggml_vulkan's ranks, ggml-metal's loopback ranks.
+        /// ggml-cpu's loopback ranks read the stacks' host bytes in place.</summary>
+        private bool RankStacksPreload => _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan
+            || (_backend == BackendType.GgmlMetal && FindGgmlContext(_tpGroup) is { IsLoopback: true });
+
+        /// <summary>
+        /// Whether this load's rank expert stacks are cut when the residency uploads them, one stack at a time (each built in host
+        /// memory, uploaded to its rank's device and released before the next is built), instead of every rank's stacks of every
+        /// layer at once while the weights are sharded: those were the whole routed experts in anonymous host memory before the
+        /// first upload (GLM-5.3 Flash UD-Q3_K_XL at --tp 4: 125 GiB, where the legacy's --tp 4 peaks at 3.4 GiB of RSS).
+        /// The device-fit refusal still counts every stack before any upload. Set by <see cref="ShardForMesh"/>.
+        /// </summary>
+        private bool _rankStacksDeferred;
+
+        /// <summary>Tests: the most rank expert stacks that held host bytes at once while a deferred stack was built (1: built,
+        /// uploaded and released one at a time; 0: none was deferred).</summary>
+        internal int RankStacksHeldForTests { get; private set; }
+
         /// <summary>
         /// Cut <paramref name="name"/>'s stacked experts [ne0, ne1, E] into one stack per rank of
         /// <paramref name="stage"/>: each expert's output rows [r·ne1/T, (r+1)·ne1/T) (<paramref name="columns"/>, gate and
@@ -715,53 +763,115 @@ namespace TensorSharp.Models
             long shardNe0 = columns ? ne0 : ne0 / degree, shardNe1 = columns ? ne1 / degree : ne1;
             long shardRowBytes = columns ? rowBytes : (ne0 / blockSize / degree) * typeSize;
             long shardBytes = checked(shardRowBytes * shardNe1 * experts);
-            byte* src = (byte*)w.Data;
+            IntPtr source = w.Data;
+            int format = w.GgmlType;
             for (int r = 0; r < ranks; r++)
             {
-                IntPtr buffer = QuantizedWeight.AllocateBuffer(shardBytes);
-                byte* dst = (byte*)buffer;
                 int rank = offset + r;
-                System.Threading.Tasks.Parallel.For(0, experts, e =>
+                // The rank's slice of every expert, contiguous: built now, or when the residency uploads it (_rankStacksDeferred).
+                QuantizedWeight Build()
                 {
-                    byte* from = src + e * perExpert;
-                    byte* to = dst + e * shardRowBytes * shardNe1;
-                    if (columns && halves)
+                    IntPtr buffer = QuantizedWeight.AllocateBuffer(shardBytes);
+                    byte* src = (byte*)source, dst = (byte*)buffer;
+                    System.Threading.Tasks.Parallel.For(0, experts, e =>
                     {
-                        long half = ne1 / 2, slice = shardNe1 / 2;
-                        Buffer.MemoryCopy(from + rank * slice * rowBytes, to, slice * rowBytes, slice * rowBytes);
-                        Buffer.MemoryCopy(from + (half + rank * slice) * rowBytes, to + slice * rowBytes, slice * rowBytes, slice * rowBytes);
-                    }
-                    else if (columns)
-                        Buffer.MemoryCopy(from + rank * shardNe1 * rowBytes, to, shardRowBytes * shardNe1, shardRowBytes * shardNe1);
-                    else
-                        for (long j = 0; j < ne1; j++)
-                            Buffer.MemoryCopy(from + j * rowBytes + rank * shardRowBytes, to + j * shardRowBytes, shardRowBytes, shardRowBytes);
-                });
-                var stack = new QuantizedWeight(buffer, shardBytes, w.GgmlType, shardNe0, shardNe1 * experts);
-                _rankStacks[(name, _mesh.GlobalDevice(stage, r))] = new RankExpertStack(stack, shardNe0, shardNe1, experts);
+                        byte* from = src + e * perExpert;
+                        byte* to = dst + e * shardRowBytes * shardNe1;
+                        if (columns && halves)
+                        {
+                            long half = ne1 / 2, slice = shardNe1 / 2;
+                            Buffer.MemoryCopy(from + rank * slice * rowBytes, to, slice * rowBytes, slice * rowBytes);
+                            Buffer.MemoryCopy(from + (half + rank * slice) * rowBytes, to + slice * rowBytes, slice * rowBytes, slice * rowBytes);
+                        }
+                        else if (columns)
+                            Buffer.MemoryCopy(from + rank * shardNe1 * rowBytes, to, shardRowBytes * shardNe1, shardRowBytes * shardNe1);
+                        else
+                            for (long j = 0; j < ne1; j++)
+                                Buffer.MemoryCopy(from + j * rowBytes + rank * shardRowBytes, to + j * shardRowBytes, shardRowBytes, shardRowBytes);
+                    });
+                    return new QuantizedWeight(buffer, shardBytes, format, shardNe0, shardNe1 * experts);
+                }
+                _rankStacks[(name, _mesh.GlobalDevice(stage, r))] = _rankStacksDeferred
+                    ? new RankExpertStack(Build, shardBytes, shardNe0, shardNe1, experts)
+                    : new RankExpertStack(Build(), shardNe0, shardNe1, experts);
             }
         }
 
-        /// <summary>One rank's stacked expert slices [ne0, ne1, E] (contiguous), read whole by mul_mat_id.</summary>
+        /// <summary>One rank's stacked expert slices [ne0, ne1, E] (contiguous), read whole by mul_mat_id: built at once, or
+        /// deferred (a builder and the stack's bytes) until <see cref="Materialize"/> (the residency's upload, or a first read).</summary>
         private sealed class RankExpertStack : IGraphExpertWeights
         {
+            private Func<QuantizedWeight> _build;
+            private readonly long _bytes;
+            private QuantizedWeight _stack;
+            private IntPtr _cacheKey;
+
             public RankExpertStack(QuantizedWeight stack, long ne0, long ne1, int experts)
+                : this(ne0, ne1, experts)
             {
-                Stack = stack;
+                _stack = stack;
+                _bytes = stack.RawBytes;
+                _cacheKey = stack.EnsureDeviceCacheKey();
+            }
+
+            public RankExpertStack(Func<QuantizedWeight> build, long bytes, long ne0, long ne1, int experts)
+                : this(ne0, ne1, experts)
+            {
+                _build = build;
+                _bytes = bytes;
+            }
+
+            private RankExpertStack(long ne0, long ne1, int experts)
+            {
                 Ne0 = ne0;
                 Ne1 = ne1;
                 Ne2 = experts;
-                CacheKey = stack.EnsureDeviceCacheKey();
             }
 
-            public QuantizedWeight Stack { get; }
+            /// <summary>Not built yet (its host bytes are made when it is uploaded or first read).</summary>
+            public bool Pending => _stack == null;
+
+            /// <summary>Build a deferred stack's host bytes (no-op once built).</summary>
+            public void Materialize()
+            {
+                if (_stack != null) return;
+                _stack = _build();
+                _build = null;
+                _cacheKey = _stack.EnsureDeviceCacheKey();
+            }
+
+            /// <summary>The stack's weight (built on first use); null once disposed before it was ever built.</summary>
+            public QuantizedWeight Stack
+            {
+                get
+                {
+                    Materialize();
+                    return _stack;
+                }
+            }
+
+            /// <summary>Releases the stack's memory; a deferred stack never built holds none.</summary>
+            public void Dispose()
+            {
+                _build = null;
+                _stack?.Dispose();
+            }
+
             public int Format => Stack.GgmlType;
             public long Ne0 { get; }
             public long Ne1 { get; }
             public long Ne2 { get; }
             public IntPtr Data => Stack.Data;
-            public IntPtr CacheKey { get; }
-            public long Bytes => Stack.RawBytes;
+            public IntPtr CacheKey
+            {
+                get
+                {
+                    Materialize();
+                    return _cacheKey;
+                }
+            }
+
+            public long Bytes => _bytes;
             public IGraphWeight Expert(int index)
                 => throw new NotSupportedException("a rank's stacked expert slices are read whole (mul_mat_id)");
         }
@@ -858,8 +968,7 @@ namespace TensorSharp.Models
             // ggml-metal's loopback ranks (one device's backend instances) make their copies as a multi-device backend's ranks
             // do: their graphs read the rank stacks by device-cache key, which only a preload registers. ggml-cpu's read the
             // host bytes in place (GraphStep.Experts).
-            bool ggml = _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan
-                        || (_backend == BackendType.GgmlMetal && FindGgmlContext(_tpGroup) is { IsLoopback: true });
+            bool ggml = RankStacksPreload;
             if (_backend != BackendType.Cuda && !ggml) return;   // host-memory devices (simulated groups): nothing to upload
             if (ggml) EnsureQuantBackendAvailable();
             if (ggml && _backend != BackendType.GgmlMetal) RefuseRankGraphWeightsThatCannotFit();
@@ -891,13 +1000,20 @@ namespace TensorSharp.Models
                         int device = _mesh.GlobalDevice(s, r);
                         GgmlBasicOps.SetActiveRank(device);
                         PreloadShards(s, r);
-                        // The rank's expert stacks (each its own copy, read whole by its graph's mul_mat_id).
+                        // The rank's expert stacks (each its own copy, read whole by its graph's mul_mat_id), one at a time: a deferred
+                        // stack's host bytes are built here, uploaded and released before the next is built.
                         foreach (var ((_, holder), stack) in _rankStacks)
-                            if (holder == device && stack.Stack.HasHostData && Preload(stack.Stack, null, ggml: true))
+                        {
+                            if (holder != device) continue;
+                            bool built = stack.Pending;
+                            stack.Materialize();
+                            if (built) RankStacksHeldForTests = Math.Max(RankStacksHeldForTests, 1 + _rankStacks.Values.Count(x => !x.Pending && x != stack && x.Stack.HasHostData));
+                            if (stack.Stack.HasHostData && Preload(stack.Stack, null, ggml: true))
                             {
                                 bytes[device] += stack.Bytes;
                                 stack.Stack.ReleaseHostData();
                             }
+                        }
                     }
                 else
                     _mesh.RunPerRank(s, r => PreloadShards(s, r));
@@ -941,6 +1057,9 @@ namespace TensorSharp.Models
         /// <summary>Tests: each mesh device's (free, total) memory in this flow, in place of the device's answer.</summary>
         internal static readonly System.Threading.AsyncLocal<Func<int, (long Free, long Total)>> DeviceMemoryForTests = new();
 
+        /// <summary>Tests: what <see cref="RefuseRankGraphWeightsThatCannotFit"/> counted on each mesh device (null before it ran).</summary>
+        internal long[] RankGraphWeightNeedForTests { get; private set; }
+
         private void RefuseRankGraphWeightsThatCannotFit()
         {
             int ranks = _mesh.TensorParallel, devices = _mesh.DeviceCount;
@@ -953,7 +1072,7 @@ namespace TensorSharp.Models
                     if (kv.Value[r].HasHostData) need[_mesh.GlobalDevice(stage, r)] += kv.Value[r].RawBytes;
             }
             foreach (var ((_, holder), stack) in _rankStacks)
-                if (holder >= 0 && holder < devices && stack.Stack.HasHostData) need[holder] += stack.Bytes;
+                if (holder >= 0 && holder < devices && (stack.Pending || stack.Stack.HasHostData)) need[holder] += stack.Bytes;
             bool wholeHeadOnHost = WholeHeadStaysOnHost;
             foreach (var kv in _quantWeights)
             {
@@ -980,6 +1099,7 @@ namespace TensorSharp.Models
                 if (need[d] > free) shortfalls.Add($"{where} needs {need[d] >> 20} MiB and has {free >> 20} MiB free of {total >> 20} MiB");
             }
             GgmlBasicOps.SetActiveRank(0);
+            RankGraphWeightNeedForTests = need;
             Console.WriteLine($"  Per-rank graph weights: {string.Join("; ", report)}.");
             if (shortfalls.Count == 0) return;
             string placement = _mesh.Stages > 1 ? $"--layer-split {_mesh.Stages} --tp {ranks}" : $"--tp {ranks}";

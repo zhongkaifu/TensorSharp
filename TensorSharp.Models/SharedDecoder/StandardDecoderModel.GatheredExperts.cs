@@ -96,7 +96,8 @@ namespace TensorSharp.Models
             bool any = false;
             for (int l = 0; l < Config.NumLayers; l++)
             {
-                if (!_moeLayer[l] || !OwnsLayer(l)) continue;
+                // A host-served layer's routed experts are one host seam, not shares (RankedHostExpertsServe).
+                if (!_moeLayer[l] || !OwnsLayer(l) || IsExpertLayerOffloaded(l)) continue;
                 string p = LayerName(l, "");
                 // The fused [gate | up] stacks keep the default (their halves split by rows either way; no checkpoint here has
                 // both them and an indivisible down).
