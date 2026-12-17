@@ -2242,6 +2242,20 @@ namespace TensorSharp.Models
         /// host then waited for that stage's device work), not after the step's last stage ran.</summary>
         internal bool FreeStageGraphsAtOnceForTests { get; set; }
 
+        /// <summary>Tests: the F32 values of compiled outputs the GGML executors of this model's devices kept no host array for
+        /// (they stay on the device at every run: a stage's rows for the next stage; D97).</summary>
+        internal long HostOutputFloatsSkippedForTests
+        {
+            get
+            {
+                long sum = 0;
+                var seen = new HashSet<IGraphExecutor>(ReferenceEqualityComparer.Instance);
+                foreach (IGraphExecutor e in _graphExecutors.Values)
+                    if (e is GgmlGraphExecutor ggml && seen.Add(e)) sum += ggml.HostOutputFloatsSkipped;
+                return sum;
+            }
+        }
+
         /// <summary>Tests: how many one-shot stage graphs the last staged step freed before its last stage ran.</summary>
         internal int StageGraphsFreedBeforeLastStageForTests { get; private set; }
 
@@ -6974,7 +6988,19 @@ namespace TensorSharp.Models
             /// its rows, then the family's carry where it has one; null where the step hands nothing over that way (the last
             /// stage, a backend whose rows pass through the host). Set by the emission (<see cref="EmitStep(GraphStep, Tensor,
             /// GraphRequest, int, int, bool, Tensor)"/>).</summary>
-            internal int[] HandOffOutputs { get; set; }
+            internal int[] HandOffOutputs
+            {
+                get => _handOffOutputs;
+                set
+                {
+                    _handOffOutputs = value;
+                    // Kept on the device at every run (GraphStep.Run): the program says so, and an executor keeps no host memory
+                    // for them (a ~512-row GLM-5.3 Flash stage's streams are a 33.5 MB array a stage a step otherwise; D97).
+                    if (value != null) _b.MarkDeviceOutputs(KeptOutputs(value));
+                }
+            }
+
+            private int[] _handOffOutputs;
 
             /// <summary>The family's description of this step's stage extra (<see cref="StageExtraOnDevice"/>), handed on with it.</summary>
             internal object StageExtraLayout { get; set; }

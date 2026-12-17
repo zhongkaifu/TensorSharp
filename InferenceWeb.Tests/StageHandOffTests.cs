@@ -265,13 +265,19 @@ public sealed class StageHandOffTests : IDisposable
         }
         // Nothing ran on the host that the placement did not ask for.
         Assert.False(d.Paths.AnyFallback, d.Paths.LastFallback);
+        // On GGML the rows a stage keeps on its device have no host array (D97); through the host every stage's rows have one.
+        if (backend is BackendType.GgmlCuda or BackendType.GgmlVulkan)
+        {
+            Assert.Equal(0, host.SkippedOutputFloats);
+            Assert.True(device.SkippedOutputFloats > 0, "every stage's kept rows still had a host array");
+        }
         _output.WriteLine($"{family} over {stages} stages on {backend}{(pipelined ? " (pipelined prompt)" : "")}: {host.Logits.Count} logit rows " +
             $"bit for bit; host {h.HostHandOffs} boundaries {h.HostHandOffBytes} B; device {d.DeviceHandOffs} (same {d.SameDeviceHandOffBytes} B, " +
             $"peer {d.PeerHandOffBytes} B, staged {d.StagedHandOffBytes} B); output reads {h.OutputBytes} -> {d.OutputBytes} B; " +
-            $"recorded replays {device.RecordedReplays}");
+            $"recorded replays {device.RecordedReplays}; kept rows without a host array {host.SkippedOutputFloats} -> {device.SkippedOutputFloats} floats");
     }
 
-    private sealed record Run(List<float[]> Logits, StandardDecoderModel.StepCensus Census, int RecordedReplays);
+    private sealed record Run(List<float[]> Logits, StandardDecoderModel.StepCensus Census, int RecordedReplays, long SkippedOutputFloats);
 
     /// <summary>A request's slot: its prompt as one step (pipelined over the stages) or as 16-row steps and its last row,
     /// then six greedy decode steps.</summary>
@@ -308,6 +314,6 @@ public sealed class StageHandOffTests : IDisposable
             Assert.True(sdm.TryForwardUnified(ids, new[] { new[] { next } }, new[] { prompt.Length + i }, logits));
             rows.Add((float[])logits[0].Clone());
         }
-        return new Run(rows, sdm.Census.Clone(), sdm.RecordedDecodeReplays);
+        return new Run(rows, sdm.Census.Clone(), sdm.RecordedDecodeReplays, sdm.HostOutputFloatsSkippedForTests);
     }
 }
