@@ -182,16 +182,19 @@ namespace TensorSharp.Models
         /// split as without host experts. GGML's ranked runner on one node (tsg::tp_execute_plans' host seam: ggml_cuda's and
         /// ggml_vulkan's devices and the loopback ranks) and the tensor executors' lockstep ranks (the managed executor, the CUDA
         /// executor). Not across nodes, and not where a family's step adapter or a hybrid's stages run them (the stage threads
-        /// run a stage's seams).
+        /// run a stage's seams). Only where the runtime emits the feed-forwards (<see cref="RuntimeEmitsFeedForward"/>): a family
+        /// with its own (Gemma 4, GPT-OSS, Nemotron-H, Inkling 2, Raon) emits its seams unmarked, which a ranked run refuses, so
+        /// it keeps the placement it had beside host experts.
         /// </summary>
         private bool RankedHostExpertsServe
-            => LayerSplitGroup == null && _mesh.Stages == 1 && !(_tpGroup?.NodeCount > 1)
+            => LayerSplitGroup == null && _mesh.Stages == 1 && !(_tpGroup?.NodeCount > 1) && RuntimeEmitsFeedForward()
                && ExecutorFor(_mesh.Allocator(0, 0)) is TensorGraphExecutor
                    or GgmlGraphExecutor { Backend: GgmlBackendType.Cuda or GgmlBackendType.Vulkan or GgmlBackendType.Cpu or GgmlBackendType.Metal };
 
-        /// <summary>Whether <paramref name="name"/> is a routed-expert stack of a layer whose experts the host serves.</summary>
+        /// <summary>Whether <paramref name="name"/> is a routed-expert stack of a layer whose experts the host serves: named by
+        /// <c>--n-cpu-moe</c> / <c>--cpu-moe</c>, or planned (<see cref="PlanTensorParallelExpertPlacement"/>).</summary>
         private bool HostServedLayerWeight(string name)
-            => MoeOffload.IsEnabled && LayerSplitPlan.TryGetLayer(name, out int layer) && layer < Config.NumLayers
+            => (MoeOffload.IsEnabled || _expertOnHost != null) && LayerSplitPlan.TryGetLayer(name, out int layer) && layer < Config.NumLayers
                && IsExpertLayerOffloaded(layer);
 
         /// <summary>Whether the mesh's ranks are this process's whole group: a local group's (its global degree is the mesh's,
@@ -1662,6 +1665,9 @@ namespace TensorSharp.Models
         /// <summary>Tests: each mesh device's (free, total) memory in this flow, in place of the device's answer.</summary>
         internal static readonly System.Threading.AsyncLocal<Func<int, (long Free, long Total)>> DeviceMemoryForTests = new();
 
+        /// <summary>Tests: what <see cref="RefuseRankGraphWeightsThatCannotFit"/> counted on each mesh device (null before it ran).</summary>
+        internal long[] RankGraphWeightNeedForTests { get; private set; }
+
         private void RefuseRankGraphWeightsThatCannotFit()
         {
             int ranks = _mesh.TensorParallel, devices = _mesh.DeviceCount;
@@ -1701,6 +1707,7 @@ namespace TensorSharp.Models
                 if (need[d] > free) shortfalls.Add($"{where} needs {need[d] >> 20} MiB and has {free >> 20} MiB free of {total >> 20} MiB");
             }
             GgmlBasicOps.SetActiveRank(0);
+            RankGraphWeightNeedForTests = need;
             Console.WriteLine($"  Per-rank graph weights: {string.Join("; ", report)}.");
             if (shortfalls.Count == 0) return;
             string placement = _mesh.Stages > 1 ? $"--layer-split {_mesh.Stages} --tp {ranks}" : $"--tp {ranks}";

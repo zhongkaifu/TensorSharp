@@ -578,14 +578,13 @@ namespace TensorSharp.Models
                 return new GgmlContext(new[] { 0 }, backendType);
 
             int[] devices = (placement ?? ModelPlacementOptions.FromEnvironment()).DeviceIds(tpDegree, enableCollectives);
-            int available = GgmlBasicOps.GetGpuDeviceCount(backendType);
-            if (available < tpDegree)
-            {
-                throw new InvalidOperationException(
-                    $"Requested {tpDegree} GPU(s) but the GGML {backendType} backend sees only {available}.");
-            }
-            if (devices.Any(device => device >= available))
-                throw new ArgumentException($"A selected device is outside the GGML {backendType} device range 0..{available - 1}.");
+            // More devices than the process sees: refused before any device context is made (exit 2, one line). It had left
+            // the load through an unhandled exception (a stack trace and abort, exit 134): DeepSeek V4.1 Flash's preset with
+            // --tp 4 on one visible A40.
+            RefuseDevicesPastTheVisible(enableCollectives ? "--tp" : "--layer-split", tpDegree, devices,
+                GgmlBasicOps.GetGpuDeviceCount(backendType), backendType == GgmlBackendType.Vulkan ? "ggml_vulkan" : "ggml_cuda",
+                backendType == GgmlBackendType.Vulkan ? "GGML_VK_VISIBLE_DEVICES" : "CUDA_VISIBLE_DEVICES",
+                enableCollectives ? ModelPlacementOptions.TpDevicesVariable : ModelPlacementOptions.LayerSplitDevicesVariable);
             return new GgmlContext(devices, backendType, enableCollectives);
         }
 
