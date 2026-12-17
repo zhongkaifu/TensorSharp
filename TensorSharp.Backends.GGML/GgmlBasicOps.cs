@@ -1024,74 +1024,6 @@ namespace TensorSharp.GGML
                 halfDim);
         }
 
-        /// <summary>
-        /// Whole Qwen3.5/3.6-VL vision encoder: runs ALL transformer blocks as a single
-        /// device-resident GGML graph (one sync; residual stays on-device across blocks)
-        /// instead of the per-block fused ops (2 synchronous PCIe-round-tripping dispatches
-        /// each). Weight arrays are indexed by block; all blocks share identical shapes.
-        /// Returns false on any failure so the caller falls back to the per-block path.
-        /// </summary>
-        /// <summary>
-        /// Whole GLM-5.3-Flash vision encoder (24 GLM-OCR ViT blocks) as one
-        /// device-resident GGML graph: RMS norms, fused qkv + per-head q/k RMS
-        /// norms, 2D vision RoPE, SDPA, and the SwiGLU-clamp MLP per block.
-        /// Weights are cached device-resident across encodes.
-        /// </summary>
-        public static unsafe bool GlmVisionEncoder(
-            Tensor hidden, float eps, float attnScale, float swigluLimit,
-            int numPatches, int numHeads, int headDim, int halfDim,
-            float[] cosTable, float[] sinTable,
-            Tensor[] ln1W, Tensor[] qkvW, Tensor[] qkvB,
-            Tensor[] qnW, Tensor[] knW,
-            Tensor[] outW, Tensor[] outB, Tensor[] ln2W,
-            Tensor[] gateW, Tensor[] gateB,
-            Tensor[] upW, Tensor[] upB, Tensor[] downW, Tensor[] downB)
-        {
-            if (!HasNativeBufferStorage(hidden))
-                return false;
-            if (!TryCreateStandardView(hidden, out GgmlTensorView2D hiddenView))
-                return false;
-
-            int blockCount = ln1W.Length;
-            if (blockCount == 0)
-                return false;
-
-            int lnDim = (int)ln1W[0].ElementCount();
-            int qkvNe0 = (int)qkvW[0].Sizes[qkvW[0].DimensionCount - 1];
-            int qkvNe1 = (int)qkvW[0].Sizes[0];
-            long qkvBytes = qkvW[0].ElementCount() * sizeof(float);
-            int outNe0 = (int)outW[0].Sizes[outW[0].DimensionCount - 1];
-            int outNe1 = (int)outW[0].Sizes[0];
-            long outBytes = outW[0].ElementCount() * sizeof(float);
-            int ffnNe0 = (int)upW[0].Sizes[upW[0].DimensionCount - 1];
-            int ffnNe1 = (int)upW[0].Sizes[0];
-            long ffnUpBytes = upW[0].ElementCount() * sizeof(float);
-            long ffnDownBytes = downW[0].ElementCount() * sizeof(float);
-
-            IntPtr[] Ptrs(Tensor[] ws)
-            {
-                var a = new IntPtr[blockCount];
-                for (int i = 0; i < blockCount; i++)
-                    a[i] = GetBufferStart(ws[i]);
-                return a;
-            }
-
-            fixed (float* cosPtr = cosTable, sinPtr = sinTable)
-            {
-                return GgmlNative.GlmVisionEncoder(hiddenView,
-                    blockCount, eps, attnScale, swigluLimit,
-                    numPatches, numHeads, headDim, halfDim,
-                    (IntPtr)cosPtr, (IntPtr)sinPtr,
-                    Ptrs(ln1W), Ptrs(qkvW), Ptrs(qkvB), Ptrs(qnW), Ptrs(knW),
-                    Ptrs(outW), Ptrs(outB), Ptrs(ln2W),
-                    Ptrs(gateW), Ptrs(gateB), Ptrs(upW), Ptrs(upB), Ptrs(downW), Ptrs(downB),
-                    lnDim,
-                    qkvNe0, qkvNe1, qkvBytes,
-                    outNe0, outNe1, outBytes,
-                    ffnNe0, ffnNe1, ffnUpBytes, ffnDownBytes);
-            }
-        }
-
         /// <summary>MiniMax M3's Qwen-style ViT, every block as one GGML graph (<see cref="GgmlNative.QwenStyleVisionEncoder"/>):
         /// LayerNorm with bias, cos/sin-table RoPE, exact GELU MLP, F32 weights. False where the graph could not run.</summary>
         public static unsafe bool QwenStyleVisionEncoder(
@@ -1169,6 +1101,13 @@ namespace TensorSharp.GGML
             {
                 throw new NotSupportedException("GGML GetRowsQuant requires a standard-layout result and contiguous Int32 indices.");
             }
+
+            // On the GPU that owns the result, as AddmmQuant: a direct native entry point runs on the rank the calling thread was
+            // left on, and the per-op dispatch hook leaves it on the last op's rank. The table's device copy is per rank, so a
+            // gather on another rank uploaded the whole table there (GLM-5.3 Flash --tp 4: token_embd, 642 MiB, read through the
+            // model's mapping into rank 3 by the first prompt after an op on rank 3's states). Yields to a RunPerRank pin.
+            if (result.Storage is GgmlStorage resultStorage)
+                GgmlNative.SetActiveRankIfUnpinned(resultStorage.DeviceId);
 
             GgmlNative.GetRowsQuant(resultView, weightData, ggmlType, ne0, ne1, rawBytes, indexTensor);
         }
@@ -1383,6 +1322,51 @@ namespace TensorSharp.GGML
         /// <summary>True if the active GGML backend device is an integrated GPU (unified-memory iGPU).</summary>
         public static bool IsActiveDeviceIntegrated() => GgmlNative.IsActiveDeviceIntegrated();
         public static void SyncHostBuffer(IntPtr ptr, long byteCount) => GgmlNative.SyncHostBuffer(ptr, byteCount);
+
+        /// <summary>Diagnostics: the process's GGML host pools: bytes held for reuse, bytes handed out, pools.</summary>
+        public static (long RetainedBytes, long OutstandingBytes, int Pools) HostPoolTotals() => GgmlMemoryPool.HostTotals();
+
+        /// <summary>Diagnostics (validation hosts): charge every GGML host-pool block handed out from now on to its caller (the
+        /// first frames outside the backend and the tensor types), for <see cref="HostPoolSites"/>. Costs a stack walk an
+        /// allocation while on.</summary>
+        public static void TraceHostPoolSites(bool on) => GgmlMemoryPool.TraceSites = on;
+
+        /// <summary>Diagnostics: each traced caller's blocks now (bytes, count, resident bytes where <paramref name="resident"/>
+        /// and Linux), and what it was handed in all; a row "(held for reuse)" gives the pools' retained blocks.</summary>
+        public static System.Collections.Generic.List<GgmlHostPoolSite> HostPoolSites(bool resident) => GgmlMemoryPool.Sites(resident);
+
+        /// <summary>Diagnostics: per device, the GGML graphs alive, the node slots their contexts were made for, the replayable
+        /// ones (a CUDA graph instance each on ggml_cuda once it replays) and the graphs built in all (rebuilds included).</summary>
+        public static (long Graphs, long NodeSlots, long Replayable, long Built)[] LiveGraphCensus() => GgmlGraph.LiveCensus();
+
+        /// <summary>Diagnostics, read-only: ggml-cuda's graph table summed over the devices (its records, keyed by a run's first
+        /// node: the bytes of their node properties, CUDA graph instances, records enabled), or null where there is none (no
+        /// ggml_cuda, a library without the export). Call it while nothing runs: the table is ggml-cuda's.</summary>
+        public static unsafe (long Records, long Bytes, long Instances, long Enabled)? CudaGraphCensus()
+        {
+            long* values = stackalloc long[4];
+            try
+            {
+                return GgmlNative.TSGgml_CudaGraphCensus(values, 4) == 0 ? null : (values[0], values[1], values[2], values[3]);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>The bytes of <paramref name="key"/>'s device copy on device slot <paramref name="rank"/> (validation: one rank's
+        /// copy in a multi-device process), or null when that rank holds none of <paramref name="length"/> bytes.</summary>
+        public static unsafe byte[] ReadRankDeviceCopy(int rank, IntPtr key, long length)
+        {
+            var bytes = new byte[length];
+            fixed (byte* p = bytes)
+            {
+                int read = GgmlNative.ReadRankDeviceCopy(rank, key, (IntPtr)p, 0, length);
+                if (read < 0) throw new InvalidOperationException($"reading device slot {rank}'s copy failed: {LastNativeError()}");
+                return read == 1 ? bytes : null;
+            }
+        }
         public static void PrefaultHostSpans(IntPtr[] ptrs, long[] lengths) => GgmlNative.PrefaultHostSpans(ptrs, lengths);
         public static void SyncHostBufferRanges(IntPtr ptr, ReadOnlySpan<long> offsets, ReadOnlySpan<long> lengths)
             => GgmlNative.SyncHostBufferRanges(ptr, offsets, lengths);
@@ -1397,6 +1381,8 @@ namespace TensorSharp.GGML
         /// <summary>Clears existing single-device CUDA mirrors in place, without allocating mirrors for absent keys.</summary>
         public static bool TryZeroCachedCudaCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
             => GgmlNative.TryZeroCachedCudaCopies(keys, lengths);
+        public static bool TryZeroExistingDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
+            => GgmlNative.TryZeroExistingDeviceCopies(keys, lengths);
         public static bool CopyDeviceCopyRanges(IntPtr srcKey, long srcBytes, IntPtr dstKey, long dstBytes,
             ReadOnlySpan<long> srcOffsets, ReadOnlySpan<long> dstOffsets, ReadOnlySpan<long> lengths, bool zeroDestination)
             => GgmlNative.CopyDeviceCopyRanges(srcKey, srcBytes, dstKey, dstBytes, srcOffsets, dstOffsets, lengths, zeroDestination);
@@ -2171,10 +2157,11 @@ namespace TensorSharp.GGML
 
         /// <summary>Process totals of MoE expert offload (TSGgml_MoeOffloadCounters): tier hits, window reads, host
         /// overflow routes, background reads, adaptive swaps, host kernel ns, host kernel calls, host-computed slots,
-        /// explicit expert I/O bytes. Monotonic; touches no backend.</summary>
+        /// explicit expert I/O bytes (monotonic); then the host scratch bytes of the last multi-row host-expert graph, its
+        /// rows, and the largest scratch so far. Touches no backend.</summary>
         public static unsafe long[] MoeOffloadCounters()
         {
-            var values = new long[9];
+            var values = new long[12];
             fixed (long* p = values)
                 GgmlNative.TSGgml_MoeOffloadCounters(p, values.Length);
             return values;
@@ -2198,6 +2185,16 @@ namespace TensorSharp.GGML
         /// on a discrete CUDA or Vulkan device for experts the mapping serves from their file; 0 none; -1 the default:
         /// TS_HOST_MOE_WHOLE_LAYER_PROMPT, else the layers marked by <see cref="MoeWholeLayerPromptStacks"/>, on ggml_vulkan).</summary>
         public static void MoeWholeLayerPromptModeForTests(int mode) => GgmlNative.TSGgml_MoeWholeLayerPromptMode(mode);
+
+        /// <summary>Test seam: the page-locked bytes a ggml_cuda stage link keeps at most (a wider hand-off crosses in slices
+        /// through the buffer's halves); 0 restores the default. Every link's buffer is given back, so the next hand-off sizes it
+        /// anew. Returns the bound before (-1 without CUDA).</summary>
+        public static long StageStagingCapForTests(long bytes) => GgmlNative.TSGgml_TestStageStagingCap(bytes);
+
+        /// <summary>Test seam: the page-locked bytes ggml_cuda's stage links hold now, the most one link holds, and the
+        /// hand-offs that crossed in slices so far (null without CUDA).</summary>
+        public static (long Held, long Most, long Sliced)? StageStagingCensusForTests()
+            => GgmlNative.TSGgml_TestStageStagingCensus(out long held, out long most, out long sliced) != 0 ? (held, most, sliced) : null;
 
         /// <summary>Marks (or unmarks) the whole host layers, by their gate stacks, whose prompt-width spans take the prompt
         /// conveyor on ggml_vulkan: a model whose host experts its host's page cache cannot hold. A release of the stacks' bytes

@@ -2,16 +2,13 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 //
 // The KDA recurrent-state rollback that speculative decoding needs on
-// GLM-5.3-Flash (glm5next), on a synthetic two-layer KDA fixture.
+// GLM-5.3-Flash (glm5next), on a synthetic two-layer KDA fixture, through the
+// shared decoder runtime's family (Glm5NextRuntimeModel; ported from the legacy
+// GlmDsaModel at stage S11 of docs/design/glm53flash-unified.md).
 //
-// What is proven, for the managed per-op path (`cpu`), the native executor on
-// the CPU backend (`ggml_cpu`) and - when TS_TEST_GLM_CUDA=1 - the native
-// executor on CUDA (`ggml_cuda`):
+// What is proven, on the managed backend (`cpu`) and on the lane's pinned GGML
+// backend (ggml_cpu, ggml_metal, ggml_cuda or ggml_vulkan by the test pin):
 //
-//   0. The `ggml_cuda` rows are opt-in: TS_TEST_GLM_CUDA=1 and
-//      TS_TEST_GGML_BACKEND=cuda, in a separate process from the ggml_cpu rows.
-//      The public model factory also creates a managed allocator for vision,
-//      so its process-wide backend pin must agree with the requested backend.
 //   1. the speculative loop with the weight-free n-gram drafter emits exactly
 //      the plain greedy stream, with drafts proposed and windows partially
 //      rejected, so the rollback actually ran (the prompt is built from the
@@ -26,9 +23,8 @@
 //      the state equal to a plain decode of the accepted prefix, and the verify
 //      rows themselves equal the sequential decode's logits (the multi-token
 //      KDA scan is the single-token update, K+1 times);
-//   5. the managed and the native SpecForward agree row for row, hidden states
-//      included, so the two implementations of the same verify can stand in for
-//      each other as a reference.
+//   5. a rollback on one bound sequence slot leaves the other slot's
+//      continuation alone (A-B-A binding).
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -54,16 +50,25 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
     public void Dispose() { try { Directory.Delete(_directory, true); } catch (IOException) { } }
 
     private string Fixture() => GlmDsaSyntheticModelBuilder.WriteGlm5NextTpFixture(
-        Path.Combine(_directory, "kda2.gguf"), numHeads: 4, quantizeAttentionOutput: false, numLayers: 2);
+        Path.Combine(_directory, "kda2.gguf"), numHeads: 4, quantizeAttentionOutput: false, numLayers: 2,
+        kdaHeadDim: Glm5NextTpFixtureLane.KdaHeadDim);
 
     private static EnvScope EnvironmentForFixture()
     {
         var env = new EnvScope();
         env.ClearSpeculationVars();
         env.Set("MAX_CONTEXT", "256");
-        env.Set("TS_GLM_NATIVE", null);
         return env;
     }
+
+    private static BackendType BackendOf(string executor) => executor switch
+    {
+        "managed" => BackendType.Cpu,
+        "ggml" => TestGates.PinnedGgmlBackend,
+        _ => throw new ArgumentOutOfRangeException(nameof(executor)),
+    };
+
+    private static ModelBase Create(string path, BackendType backend) => GlmDsaArchitecture.CreateRuntimeModel(path, backend);
 
     private static int[] SeedPrompt()
     {
@@ -202,7 +207,7 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
         int[] prompt;
         int[] plain;
         float[] plainNext, plainAfterProbe;
-        using (var model = ModelBase.Create(path, backend))
+        using (var model = Create(path, backend))
         {
             prompt = ContradictedPrompt(model, model.Config.VocabSize, out int[] period);
             _output.WriteLine($"{backend} {label}: period=[{string.Join(",", period)}] prompt=[{string.Join(",", prompt)}]");
@@ -211,7 +216,7 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
             plainAfterProbe = (float[])model.Forward(new[] { probeToken }).Clone();
         }
 
-        using var specModel = ModelBase.Create(path, backend);
+        using var specModel = Create(path, backend);
         var target = Assert.IsAssignableFrom<ISpeculativeTarget>(specModel);
         Assert.True(target.SpeculationProfitable);
         var decoder = new SpeculativeDecoder(target, drafter(target, specModel.Config.VocabSize))
@@ -252,39 +257,37 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
         AssertClose(plainAfterProbe, specAfterProbe, 1e-3, "continuation logits after a probe token");
     }
 
-    // Each check runs on the managed per-op path (a plain [Theory] row, every lane)
-    // and on the native executor (the _GgmlCpu facts). The native ones construct
-    // ggml-cpu, and a process holds one GGML backend, so they run in the lane that
-    // pins ggml-cpu and skip visibly in the others.
+    [Fact]
+    public void NGramSpeculativeGreedy_MatchesPlainGreedy_AndRollsBack_PinnedGgml() => NGramSpeculativeGreedy_MatchesPlainGreedy_AndRollsBack("ggml");
+
     [Theory]
-    [InlineData(BackendType.Cpu)]
-    public void NGramSpeculativeGreedy_MatchesPlainGreedy_AndRollsBack(BackendType backend)
+    [InlineData("managed")]
+    public void NGramSpeculativeGreedy_MatchesPlainGreedy_AndRollsBack(string executor)
     {
-        RunAndCheck(backend, (t, _) => NGram(t, maxDraft: 4), requireRollback: true, "ngram");
+        RunAndCheck(BackendOf(executor), (t, _) => NGram(t, maxDraft: 4), requireRollback: true, "ngram");
     }
 
-    [GgmlFact(BackendType.GgmlCpu)]
-    public void NGramSpeculativeGreedy_MatchesPlainGreedy_AndRollsBack_GgmlCpu()
-        => NGramSpeculativeGreedy_MatchesPlainGreedy_AndRollsBack(BackendType.GgmlCpu);
+    [Fact]
+    public void EveryWindowPartiallyRejected_StillMatchesPlainGreedy_PinnedGgml() => EveryWindowPartiallyRejected_StillMatchesPlainGreedy("ggml");
 
     [Theory]
-    [InlineData(BackendType.Cpu)]
-    public void EveryWindowPartiallyRejected_StillMatchesPlainGreedy(BackendType backend)
+    [InlineData("managed")]
+    public void EveryWindowPartiallyRejected_StillMatchesPlainGreedy(string executor)
     {
-        RunAndCheck(backend, (t, vocab) => new PartiallyWrongDrafter(NGram(t, maxDraft: 4), vocab),
+        RunAndCheck(BackendOf(executor), (t, vocab) => new PartiallyWrongDrafter(NGram(t, maxDraft: 4), vocab),
                     requireRollback: true, "wrong-tail");
     }
 
-    [GgmlFact(BackendType.GgmlCpu)]
-    public void EveryWindowPartiallyRejected_StillMatchesPlainGreedy_GgmlCpu()
-        => EveryWindowPartiallyRejected_StillMatchesPlainGreedy(BackendType.GgmlCpu);
+    [Fact]
+    public void SnapshotVerifyRestoreRewind_EqualsAPlainDecodeOfTheAcceptedPrefix_PinnedGgml() => SnapshotVerifyRestoreRewind_EqualsAPlainDecodeOfTheAcceptedPrefix("ggml");
 
     [Theory]
-    [InlineData(BackendType.Cpu)]
-    public void SnapshotVerifyRestoreRewind_EqualsAPlainDecodeOfTheAcceptedPrefix(BackendType backend)
+    [InlineData("managed")]
+    public void SnapshotVerifyRestoreRewind_EqualsAPlainDecodeOfTheAcceptedPrefix(string executor)
     {
+        BackendType backend = BackendOf(executor);
         using var env = EnvironmentForFixture();
-        using var model = ModelBase.Create(Fixture(), backend);
+        using var model = Create(Fixture(), backend);
         var target = Assert.IsAssignableFrom<ISpeculativeTarget>(model);
         int vocab = model.Config.VocabSize;
         int[] prompt = SeedPrompt();
@@ -340,36 +343,20 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
         AssertClose(sequential[2], next2, 1e-3, "continuation after the second rollback");
     }
 
-    [GgmlFact(BackendType.GgmlCpu)]
-    public void SnapshotVerifyRestoreRewind_EqualsAPlainDecodeOfTheAcceptedPrefix_GgmlCpu()
-        => SnapshotVerifyRestoreRewind_EqualsAPlainDecodeOfTheAcceptedPrefix(BackendType.GgmlCpu);
+    [Fact]
+    public void BoundSlots_AbaRollbackPreservesEachContinuation_PinnedGgml() => BoundSlots_AbaRollbackPreservesEachContinuation("ggml");
 
-    [GlmNativeCudaFact]
-    public void CudaNgramRollback()
-        => NGramSpeculativeGreedy_MatchesPlainGreedy_AndRollsBack(BackendType.GgmlCuda);
-
-    [GlmNativeCudaFact]
-    public void CudaEveryWindowPartiallyRejected()
-        => EveryWindowPartiallyRejected_StillMatchesPlainGreedy(BackendType.GgmlCuda);
-
-    [GlmNativeCudaFact]
-    public void CudaSnapshotVerifyRestoreRewind()
-        => SnapshotVerifyRestoreRewind_EqualsAPlainDecodeOfTheAcceptedPrefix(BackendType.GgmlCuda);
-
-    [GgmlFact(BackendType.GgmlCpu)]
-    public void BoundSlots_AbaRollbackPreservesEachContinuation()
-        => CheckBoundSlotsAbaRollback(BackendType.GgmlCpu);
-
-    [GlmNativeCudaFact]
-    public void CudaBoundSlots_AbaRollbackPreservesEachContinuation()
-        => CheckBoundSlotsAbaRollback(BackendType.GgmlCuda);
+    [Theory]
+    [InlineData("managed")]
+    public void BoundSlots_AbaRollbackPreservesEachContinuation(string executor)
+        => CheckBoundSlotsAbaRollback(BackendOf(executor));
 
     private void CheckBoundSlotsAbaRollback(BackendType backend)
     {
         using var env = EnvironmentForFixture();
         string path = Fixture();
-        using var model = (GlmDsaModel)ModelBase.Create(path, backend);
-        using var cold = ModelBase.Create(path, backend);
+        using var model = (StandardDecoderModel)Create(path, backend);
+        using var cold = Create(path, backend);
         var target = (ISpeculativeTarget)model;
         int[] a = { 65, 66, 67, 68, 69 };
         int[] b = { 71, 72 };
@@ -402,35 +389,5 @@ public sealed class Glm5NextSpeculativeRollbackTests : IDisposable
         Assert.Equal(a.Length, target.CacheSeqLen);
         model.OnSequenceReleased("A");
         model.OnSequenceReleased("B");
-    }
-
-    [GgmlFact(BackendType.GgmlCpu)]
-    public void ManagedAndNativeSpecForward_AgreeRowForRow()
-    {
-        using var env = EnvironmentForFixture();
-        string path = Fixture();
-        int[] prompt = SeedPrompt();
-        int[] window = { 70, 71, 72, 73 };
-
-        (float[] h, float[] logits) Run(BackendType backend)
-        {
-            using var model = ModelBase.Create(path, backend);
-            var target = Assert.IsAssignableFrom<ISpeculativeTarget>(model);
-            model.ResetKVCache();
-            model.ForwardRefill(prompt);
-            var h = new float[window.Length * target.SpecFeatureSize];
-            var logits = new float[window.Length * model.Config.VocabSize];
-            Array.Fill(h, float.NaN);
-            Array.Fill(logits, float.NaN);
-            target.SpecSnapshotRecurrentState();
-            target.SpecForward(window, h, logits, allLogitsRows: true);
-            return (h, logits);
-        }
-
-        var managed = Run(BackendType.Cpu);
-        var native = Run(BackendType.GgmlCpu);
-        Assert.All(native.h, v => Assert.False(float.IsNaN(v), "the native verify left a hidden-state row unwritten"));
-        AssertClose(managed.h, native.h, 2e-3, "post-norm hidden states");
-        AssertClose(managed.logits, native.logits, 2e-3, "all-rows logits");
     }
 }

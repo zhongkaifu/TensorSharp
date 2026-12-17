@@ -74,7 +74,7 @@ public sealed class PrefixCacheFamilyCoverageTests
             Assert.True(typeof(IPrefixCacheModelDiagnostics).IsAssignableFrom(family), $"{family.Name} does not implement IPrefixCacheModelDiagnostics");
         }
         Assert.Equal(
-            new[] { "DeepSeek41RuntimeModel", "DeepSeek4RuntimeModel", "DiffusionGemmaModel", "Gemma4RuntimeModel", "GlmDsaModel", "GptOssRuntimeModel", "HunyuanDenseModel",
+            new[] { "DeepSeek41RuntimeModel", "DeepSeek4RuntimeModel", "DiffusionGemmaModel", "Gemma4RuntimeModel", "Glm5NextRuntimeModel", "GlmDsaModel", "GptOssRuntimeModel", "HunyuanDenseModel",
                     "Inkling2RuntimeModel", "Lfm3RuntimeModel", "MiniMaxM3Model", "Mistral3Model", "MuseGlimmerRuntimeModel",
                     "MuseSparkModel", "NemotronRuntimeModel", "Qwen35RuntimeModel", "Qwen3VLModel", "Qwen4ExpRuntimeModel", "RaonRuntimeModel" },
             engineServed.Select(t => t.Name).ToArray());
@@ -92,6 +92,7 @@ public sealed class PrefixCacheFamilyCoverageTests
     [InlineData(typeof(Qwen4ExpRuntimeModel))]
     [InlineData(typeof(MuseGlimmerRuntimeModel))]
     [InlineData(typeof(NemotronRuntimeModel))]
+    [InlineData(typeof(Glm5NextRuntimeModel))]
     public void HolderFamilies_UseTheHolderAdapter(Type family)
         => Assert.True(typeof(IHolderPrefixCacheModel).IsAssignableFrom(family), $"{family.Name} is not an IHolderPrefixCacheModel");
 }

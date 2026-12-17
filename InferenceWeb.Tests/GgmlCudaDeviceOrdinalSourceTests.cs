@@ -21,6 +21,7 @@ public sealed class GgmlCudaDeviceOrdinalSourceTests
         ("tsg_cuda_device.cuh", "tsg_cuda_ordinal(device)", "the mapping itself"),
         ("ggml_ops_core.cpp", "ordinal", "resolved from the device's PCI bus id"),
         ("ggml_ops_core.cpp", "attributes.device", "cudaPointerGetAttributes' device"),
+        ("ggml_ops_core.cpp", "previous_device", "restores what cudaGetDevice returned (TSGgml_ZeroExistingDeviceCopies)"),
         ("ggml_ops_cuda_vmm_peer_guard.cpp", "device", "mapped by cuda_device_ordinal"),
         ("ggml_ops_tp_probe.cu", "dev_ids[r]", "the probes' GPUs (distinct_gpus)"),
         ("ggml_ops_tp_probe.cu", "dev_ids[i]", "the probes' GPUs (distinct_gpus)"),

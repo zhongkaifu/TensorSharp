@@ -39,9 +39,10 @@ namespace TensorSharp.Models
     /// </list>
     /// Several same-sized video pairs run as one program (their rows stacked; attention stays within a pair). A large image
     /// runs as several programs over consecutive block ranges when the caller can yield between them. Calls are serialized
-    /// per instance.
+    /// per instance. GLM-5.3 Flash's GLM-OCR tower is this program with its differences as flags
+    /// (<see cref="FromGlmOcr(string, IAllocator, BackendType)"/>, QwenVLVisionTower.GlmOcr.cs).
     /// </summary>
-    public sealed class QwenVLVisionTower : IDisposable
+    public sealed partial class QwenVLVisionTower : IDisposable
     {
         private const string PatchKernel = "v.patch_embd.weight";
         private const string PatchKernel1 = "v.patch_embd.weight.1";
@@ -105,7 +106,7 @@ namespace TensorSharp.Models
         /// registered for the allocator).</summary>
         internal QwenVLVisionTower(string mmProjPath, IAllocator allocator, BackendType backend, bool mergerGeluErf, bool blockGeluErf,
             bool qwenImage21Companion, IGraphExecutor executor)
-            : this(OpenMmproj(mmProjPath), ownsFile: true, miniMaxH3: false, allocator, backend, mergerGeluErf, blockGeluErf,
+            : this(OpenMmproj(mmProjPath), ownsFile: true, miniMaxH3: false, glmOcr: null, allocator, backend, mergerGeluErf, blockGeluErf,
                 qwenImage21Companion, executor)
         {
         }
@@ -122,7 +123,7 @@ namespace TensorSharp.Models
         internal static QwenVLVisionTower FromMiniMaxH3(GgufFile gguf, IAllocator allocator, BackendType backend, IGraphExecutor executor)
         {
             ArgumentNullException.ThrowIfNull(gguf);
-            return new QwenVLVisionTower(gguf, ownsFile: false, miniMaxH3: true, allocator, backend, mergerGeluErf: true,
+            return new QwenVLVisionTower(gguf, ownsFile: false, miniMaxH3: true, glmOcr: null, allocator, backend, mergerGeluErf: true,
                 blockGeluErf: false, qwenImage21Companion: false, executor);
         }
 
@@ -132,18 +133,22 @@ namespace TensorSharp.Models
             return new GgufFile(mmProjPath);
         }
 
-        private QwenVLVisionTower(GgufFile gguf, bool ownsFile, bool miniMaxH3, IAllocator allocator, BackendType backend,
+        private QwenVLVisionTower(GgufFile gguf, bool ownsFile, bool miniMaxH3, GlmOcrPolicy glmOcr, IAllocator allocator, BackendType backend,
             bool mergerGeluErf, bool blockGeluErf, bool qwenImage21Companion, IGraphExecutor executor)
         {
             _blockGeluErf = blockGeluErf;
             _mergerGeluErf = mergerGeluErf;
+            _glmOcr = glmOcr != null;
+            _glmOcrPolicy = glmOcr;
             try
             {
                 ArgumentNullException.ThrowIfNull(allocator);
                 if (qwenImage21Companion) QwenImage.QwenImage21CompanionValidation.ValidateVision(gguf);
-                if (miniMaxH3) ReadMiniMaxH3Hyperparameters(gguf);
+                if (_glmOcr) ReadGlmOcrHyperparameters(gguf);
+                else if (miniMaxH3) ReadMiniMaxH3Hyperparameters(gguf);
                 else ReadHyperparameters(gguf);
-                _positionTable = ReadPositionTable(gguf, miniMaxH3 ? MiniMaxH3Prefix + "pos_embed.weight" : PositionTable);
+                // GLM-OCR has no learned position grid (its patches are placed by the 2-D rotary alone).
+                _positionTable = _glmOcr ? null : ReadPositionTable(gguf, miniMaxH3 ? MiniMaxH3Prefix + "pos_embed.weight" : PositionTable);
                 IGraphExecutor runs = executor ?? GraphExecutors.For(allocator);
                 // F32 weights where the executor multiplies them faster or nearer F32 than their F16 / BF16 file format, as the
                 // per-op tower held them on every backend: the managed CPU executor's packed GEMM (1,198 ms where its F16 kernel
@@ -183,11 +188,13 @@ namespace TensorSharp.Models
                     Weights.FloatProductsAsF32 = backend is BackendType.GgmlCpu or BackendType.GgmlVulkan;
                     _waitsPerBlock = true;
                 }
+                if (_glmOcr) ApplyGlmOcrWeightPolicy(backend);
                 if (miniMaxH3) LoadMiniMaxH3Weights(gguf);
+                else if (_glmOcr) LoadGlmOcrWeights(gguf);
                 else
                     Weights.LoadGguf(gguf, n => (n.StartsWith("v.", StringComparison.Ordinal) && n != PositionTable)
                         || n.StartsWith("mm.", StringComparison.Ordinal));
-                _deepStackBlocks = ValidateWeights(out _hasPatchBias);
+                _deepStackBlocks = _glmOcr ? ValidateGlmOcrWeights(out _hasPatchBias) : ValidateWeights(out _hasPatchBias);
                 AddPatchKernels();
                 // Layer norms in one pass on the tensor executors (their norm kernel with the weight and bias): composed, they
                 // were five passes over the rows each, twice a block.
@@ -218,7 +225,8 @@ namespace TensorSharp.Models
                 //    has only an F16-accumulating flash attention for 72-wide heads.
                 //  - ggml_vulkan: the per-op tower's arithmetic, F32 weights and the attention as F32 products around the softmax.
                 //  - ggml_cpu: F32 weights and keys (see above).
-                switch (backend)
+                if (_glmOcr) ApplyGlmOcrGraphPolicy(backend, ref _productAccumulation, ref _productOperands, ref _patchOperands);
+                else switch (backend)
                 {
                     case BackendType.GgmlMetal:
                         Graph.AttentionHalfKv = true;
@@ -281,7 +289,7 @@ namespace TensorSharp.Models
             {
                 if (ownsFile) gguf?.Dispose();
             }
-            Console.WriteLine($"Qwen-VL vision tower{(miniMaxH3 ? " (MiniMax-H3)" : "")}: patch {PatchSize}, width {EmbeddingLength}, ff {FeedForwardLength}, {HeadCount} heads, " +
+            Console.WriteLine($"Qwen-VL vision tower{(miniMaxH3 ? " (MiniMax-H3)" : _glmOcr ? $" (GLM-OCR; {_glmOcrPolicy})" : "")}: patch {PatchSize}, width {EmbeddingLength}, ff {FeedForwardLength}, {HeadCount} heads, " +
                 $"{BlockCount} blocks, projection {ProjectionDim}, merge {SpatialMergeSize}, grid {GridPerSide}, rope base {RopeTheta}, " +
                 $"{_deepStackBlocks.Length} DeepStack mergers, on {Graph.Executor.GetType().Name}");
         }
@@ -1077,11 +1085,11 @@ namespace TensorSharp.Models
                     _geometryOrder.AddFirst(key);
                     while (_geometryOrder.Count > MaxCachedGeometries)
                     {
-                        if (_geometries.Remove(_geometryOrder.Last.Value, out Geometry old)) Weights.Remove(old.PositionWeight);
+                        if (_geometries.Remove(_geometryOrder.Last.Value, out Geometry old) && old.PositionWeight != null) Weights.Remove(old.PositionWeight);
                         _geometryOrder.RemoveLast();
                     }
                 }
-                else
+                else if (g.PositionWeight != null)
                 {
                     Weights.Remove(g.PositionWeight);   // another caller made this geometry first
                 }
@@ -1118,7 +1126,7 @@ namespace TensorSharp.Models
                 Order = order,
                 Rows = rows,
                 Columns = columns,
-                PositionWeight = AddPositionWeight(gw, gh, order),
+                PositionWeight = _positionTable == null ? null : AddPositionWeight(gw, gh, order),
             };
         }
 
@@ -1187,8 +1195,11 @@ namespace TensorSharp.Models
                 x = b.MatMul(b.Weight(pair ? PairKernel : StillKernel, values, c), input, _patchOperands == 0 ? 0 : _productAccumulation,
                     _patchOperands);
                 if (_hasPatchBias) x = b.Add(x, b.Vector(PatchBias, c));
-                NetValue positions = b.Weight(geo.PositionWeight);
-                x = images == 1 ? b.Add(x, positions) : b.Reshape(b.Add(b.Reshape(x, c, n, images), b.Reshape(positions, c, n, 1)), c, rows);
+                if (geo.PositionWeight != null)
+                {
+                    NetValue positions = b.Weight(geo.PositionWeight);
+                    x = images == 1 ? b.Add(x, positions) : b.Reshape(b.Add(b.Reshape(x, c, n, images), b.Reshape(positions, c, n, 1)), c, rows);
+                }
             }
             var taps = new List<NetValue>();
             if (priorTaps != null)
@@ -1198,20 +1209,18 @@ namespace TensorSharp.Models
             for (int l = firstBlock; l < lastBlock; l++)
             {
                 string p = $"v.blk.{l}.";
-                NetValue h = b.LayerNorm(x, p + "ln1.weight", p + "ln1.bias", NormEps);
+                NetValue h = BlockNorm(b, x, p + "ln1");
                 NetValue qkv = Linear(b, h, p + "attn_qkv.weight", p + "attn_qkv.bias");                       // [3c, rows]
                 if (!table.Valid) table = b.InputI32(geo.RotaryTable(images));
                 // q and k rotate from the projection's strided views (every executor's rotary packs what it turns); v is read
-                // as it lies on GGML, packed for the tensor executors' attention.
-                NetValue q = b.Rope2D(Head(b, qkv, 0, rows, pack: false), table, RopeTheta);
-                NetValue k = b.Rope2D(Head(b, qkv, 1, rows, pack: false), table, RopeTheta);
+                // as it lies on GGML, packed for the tensor executors' attention. GLM-OCR norms each head of q and k first.
+                NetValue q = b.Rope2D(HeadNorm(b, Head(b, qkv, 0, rows, pack: false), p + "attn_q_norm.weight"), table, RopeTheta);
+                NetValue k = b.Rope2D(HeadNorm(b, Head(b, qkv, 1, rows, pack: false), p + "attn_k_norm.weight"), table, RopeTheta);
                 NetValue v = Head(b, qkv, 2, rows, pack: _packsViews);
                 NetValue attended = Attend(b, q, k, v, images, n, scale);                                  // [c, rows]
                 x = b.Add(x, Linear(b, attended, p + "attn_out.weight", p + "attn_out.bias"));
-                h = b.LayerNorm(x, p + "ln2.weight", p + "ln2.bias", NormEps);
-                NetValue up = Linear(b, h, p + "ffn_up.weight", p + "ffn_up.bias");
-                up = _blockGeluErf ? b.GeluErf(up) : b.Gelu(up);
-                x = b.Add(x, Linear(b, up, p + "ffn_down.weight", p + "ffn_down.bias"));
+                h = BlockNorm(b, x, p + "ln2");
+                x = b.Add(x, _glmOcr ? GlmOcrFeedForward(b, h, p) : GeluFeedForward(b, h, p));
                 // MiniMax-H3's tower block by block on MLX (the other executors ignore it): built ahead, its blocks' temporaries
                 // held 0.4-1.5 GB more at the same speed (1,584 to 9,408 patches, M5 Pro).
                 if (_waitsPerBlock) b.Boundary(x, wait: true);
@@ -1226,8 +1235,9 @@ namespace TensorSharp.Models
                 result.AddRange(taps.GetRange(priorTaps?.Length ?? 0, taps.Count - (priorTaps?.Length ?? 0)));
                 return result;
             }
-            x = b.LayerNorm(x, "v.post_ln.weight", "v.post_ln.bias", NormEps);
-            NetValue main = Merger(b, MergeBlocks(b, x, rows), null, null, "mm.0.weight", "mm.0.bias", "mm.2.weight", "mm.2.bias");
+            x = BlockNorm(b, x, "v.post_ln");
+            NetValue main = _glmOcr ? GlmOcrMerger(b, MergeBlocks(b, x, rows))
+                : Merger(b, MergeBlocks(b, x, rows), null, null, "mm.0.weight", "mm.0.bias", "mm.2.weight", "mm.2.bias");
             if (!withTaps || taps.Count == 0)
             {
                 result.Add(main);
@@ -1245,6 +1255,24 @@ namespace TensorSharp.Models
             foreach (NetValue t in taps) all = b.Concat(all, t, 0);
             result.Add(all);
             return result;
+        }
+
+        /// <summary>A block's norm (<paramref name="prefix"/>.weight / .bias): LayerNorm with its bias, RMS norm (no bias) on
+        /// GLM-OCR.</summary>
+        private NetValue BlockNorm(NetworkBuilder b, NetValue x, string prefix)
+            => _glmOcr ? b.RmsNorm(x, prefix + ".weight", NormEps) : b.LayerNorm(x, prefix + ".weight", prefix + ".bias", NormEps);
+
+        /// <summary>q or k as [d, heads, rows]: GLM-OCR's per-head RMS norm (one [d] weight shared by every head), before the
+        /// rotary; as it is elsewhere.</summary>
+        private NetValue HeadNorm(NetworkBuilder b, NetValue x, string weight)
+            => _glmOcr ? b.RmsNorm(x, weight, NormEps) : x;
+
+        /// <summary>The Qwen-VL blocks' MLP: up, GELU (tanh form; erf on the Qwen-Image companion), down.</summary>
+        private NetValue GeluFeedForward(NetworkBuilder b, NetValue h, string p)
+        {
+            NetValue up = Linear(b, h, p + "ffn_up.weight", p + "ffn_up.bias");
+            up = _blockGeluErf ? b.GeluErf(up) : b.Gelu(up);
+            return Linear(b, up, p + "ffn_down.weight", p + "ffn_down.bias");
         }
 
         /// <summary>A biased linear with the backend's precision requests (see the constructor).</summary>

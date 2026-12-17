@@ -63,13 +63,14 @@ namespace TensorSharp.Models
         private static readonly bool PipelinedChunkChosen = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TS_PIPELINED_CHUNK"));
 
         /// <summary>The rows of the chunks a pipelined prompt of <paramref name="rows"/> rows takes (all of a step's pipelined
-        /// prompts together): the family's choice (<see cref="PipelinedPromptChunkRows"/>), else on direct CUDA its lone prompt
+        /// prompts together): the family's choice (<see cref="PipelinedPromptChunkRows"/>; on direct CUDA at most its lone prompt
+        /// step, the rows the device's room holds), else on direct CUDA its lone prompt
         /// step (the activations the device's room holds, at most 2,048 rows: its products of prompt rows cost about the same at
         /// any rows, so 256-row chunks were slower than no pipeline, Qwen3.8-27B UD-IQ3_XXS 17.4 s against 11.5 s), elsewhere
         /// <c>TS_PIPELINED_CHUNK</c> (256), which overrides both.</summary>
         private int PipelinedChunkRows(int rows) => PromptChunkTokensForTests
             ?? (PipelinedChunkChosen ? PipelinedChunkTokensDefault
-                : PipelinedPromptChunkRows(rows) is > 0 and int family ? family
+                : PipelinedPromptChunkRows(rows) is > 0 and int family ? (_backend == BackendType.Cuda ? Math.Min(family, CudaPipelinedChunkRows) : family)
                 : _backend == BackendType.Cuda ? CudaPipelinedChunkRows : PipelinedChunkTokensDefault);
 
         /// <summary>A family's rows of the chunks a pipelined prompt of <paramref name="rows"/> rows takes on its placement (0: the
@@ -297,7 +298,7 @@ namespace TensorSharp.Models
 
         private bool[] _valueIsKey = Array.Empty<bool>();
 
-        /// <summary>Whether <paramref name="layer"/>'s values are its keys (<see cref="ValueIsKey"/>; draft layers: no).</summary>
+        /// <summary>Whether <paramref name="layer"/>'s values are its keys (<see cref="ValueIsKey"/>, draft layers included).</summary>
         private protected bool ValueIsKeyOf(int layer) => (uint)layer < (uint)_valueIsKey.Length && _valueIsKey[layer];
 
         /// <summary>Whether some layer's attention geometry differs from the default or shares another layer's cache.</summary>
@@ -340,8 +341,10 @@ namespace TensorSharp.Models
                 _heterogeneousAttention = true;
             }
             MarkKvSharers();
+            // Draft layers too (GLM-5.3 Flash's NextN block attends its own K = V latent rows); no other family's draft layer
+            // declares it.
             _valueIsKey = new bool[layers];
-            for (int l = 0; l < Config.NumLayers; l++)
+            for (int l = 0; l < layers; l++)
             {
                 if (!ValueIsKey(l)) continue;
                 if (_layerKeyDim[l] != _layerValueDim[l])
@@ -360,6 +363,10 @@ namespace TensorSharp.Models
                 throw new NotSupportedException(
                     $"{Config.Architecture}: layers of different attention geometry or shared K/V caches run only as graphs; " +
                     "the family must declare RequiresGraphs.");
+            for (int l = 0; l < Config.NumLayers; l++)
+                if (DenseSwigluLimit(l) > 0f && !RequiresGraphs)
+                    throw new NotSupportedException(
+                        $"{Config.Architecture}: a clamped dense feed-forward runs only as graphs; the family must declare RequiresGraphs.");
         }
 
         // ---------------------------------------------------------------- extra caches
@@ -514,7 +521,9 @@ namespace TensorSharp.Models
         private void InitExtraCaches()
         {
             var caches = new System.Collections.Generic.List<(int, int, ExtraCache)>();
-            for (int l = 0; l < Config.NumLayers; l++)
+            // Draft layers too (GLM-5.3 Flash's NextN block keeps its own pooled indexer rows); no other family's draft layer
+            // has one.
+            for (int l = 0; l < TotalLayers; l++)
             {
                 ExtraCache[] specs = ExtraCaches(l) ?? Array.Empty<ExtraCache>();
                 for (int i = 0; i < specs.Length; i++)
@@ -678,6 +687,10 @@ namespace TensorSharp.Models
         /// <summary>The per-tensor output scale of a loaded quantized weight (an NVFP4 .scale sidecar; 1 without one).</summary>
         internal float QuantizedWeightScaleForTests(string name) => _quantWeights.TryGetValue(name, out QuantizedWeight w) ? w.Scale : float.NaN;
 
+        /// <summary>The key a loaded quantized weight's device copies are found by, and its bytes (zero: not a quantized weight).</summary>
+        internal (IntPtr Key, long Bytes) QuantizedWeightKeyForTests(string name)
+            => _quantWeights.TryGetValue(name, out QuantizedWeight w) ? (w.CacheKey, w.RawBytes) : (IntPtr.Zero, 0);
+
         /// <summary>Placement summary, e.g. "2 whole-layer stages x tensor parallel 2 = 4 devices".</summary>
         public string PlacementDescription => _mesh?.Describe() ?? "not initialized";
 
@@ -783,6 +796,7 @@ namespace TensorSharp.Models
             // reason. Process-wide; the next model's GgmlContext re-enables it.
             if (_backend == BackendType.GgmlMetal && GgmlBasicOps.GetAsyncCompute())
                 GgmlBasicOps.SetAsyncCompute(false);
+            System.Threading.Tasks.Task prefault = null, kernels = null;
             try
             {
                 BuildAttentionGeometry();
@@ -795,9 +809,14 @@ namespace TensorSharp.Models
                 if (multiDevice)
                     ApplyModelAlignedKvCacheDefaultFromMetadata();
                 var phases = System.Diagnostics.Stopwatch.StartNew();
+                // The eagerly loaded tensors' page-cache warm-up runs while the devices are made (GLM-5.3 Flash UD-Q3_K_XL,
+                // direct CUDA over four A40s, cold: 8.8 GiB read in 1.5 s beside a 0.5 s mesh, ready 0.55 s sooner).
+                prefault = StartWeightPrefault();
                 BuildMesh(executionIdentity);
                 ValidateSharedKvStages();
                 double meshSeconds = phases.Elapsed.TotalSeconds;
+                JoinWeightPrefault(prefault);
+                prefault = null;
                 LoadWeights();
                 FuseProjections();
                 DetectMoeLayers();
@@ -817,7 +836,12 @@ namespace TensorSharp.Models
                 if (!IsGgmlBackend)
                     PlanExpertPlacement();
                 double weightsSeconds = phases.Elapsed.TotalSeconds;
+                // The devices' lazily loaded kernel modules load beside the weight upload (GLM-5.3 Flash, direct CUDA over four
+                // A40s: 153-175 ms a device that the warm-up's first stage runs spent one device after another).
+                kernels = StartKernelPreload();
                 PrepareResidency();
+                JoinKernelPreload(kernels);
+                kernels = null;
                 double residencySeconds = phases.Elapsed.TotalSeconds;
 
                 int maxContext = ResolveConfiguredContextLength();
@@ -837,6 +861,8 @@ namespace TensorSharp.Models
                 double expertsSeconds = phases.Elapsed.TotalSeconds;
                 StartHostWarm();
                 PreReplicateNormWeights();
+                // A multi-node pipeline's nodes agree whether its prompts pipeline over them (PipelinedPrompt.cs).
+                AgreeOnNodePipelinedPrompts();
                 Console.WriteLine($"  Placement: {_mesh.Describe()} (shared decoder runtime).");
                 Console.WriteLine($"  Load phases: devices {meshSeconds:F1}s, weights mapped and read {weightsSeconds - meshSeconds:F1}s, " +
                     $"resident {residencySeconds - weightsSeconds:F1}s, caches {cachesSeconds - residencySeconds:F1}s" +
@@ -847,6 +873,8 @@ namespace TensorSharp.Models
             }
             catch
             {
+                JoinWeightPrefault(prefault, quiet: true);
+                JoinKernelPreload(kernels, quiet: true);
                 StopExpertPrefetch();
                 // A Bonsai2 load releases what it owns without virtual dispatch into a subclass whose constructor has
                 // not finished, and each object independently: a missing native reset export must neither hide the
@@ -891,7 +919,13 @@ namespace TensorSharp.Models
         private Tensor EmbedStep(int[] tokens)
         {
             BeginEmbeddingStep(tokens);
-            return Embedding(tokens);
+            // A tensor-parallel prompt step's rows go into a step-sized buffer kept from step to step (StepRowBuffer).
+            if (!_rankGraphs || !IsGgmlBackend || tokens.Length <= SmallChunkRows) return Embedding(tokens);
+            Tensor into = StepRowBuffer(StepRows.Embedded, _allocator, tokens.Length, Config.HiddenSize);
+            Tensor rows = EmbeddingInto(tokens, into);
+            if (ReferenceEquals(rows, into)) HostWritten(rows);
+            else into.Dispose();
+            return rows;
         }
 
         private void BeginEmbeddingStep(int[] tokens)
@@ -1157,12 +1191,14 @@ namespace TensorSharp.Models
             => AllCacheTensors(caches?.Take(Config.NumLayers).ToArray()).ToArray();
 
         /// <summary>The decoder layers' value caches in transfer order, a layer whose values are its keys (<see cref="ValueIsKey"/>)
-        /// giving its K tensor: the transfer moves each storage once.</summary>
+        /// giving its K tensor: the transfer moves each storage once. (A slot's entry of such a layer holds a rank array of no
+        /// tensors, <see cref="AllocateCacheEntry"/>, not null: read as the values, it left the value list shorter than the key
+        /// list, and a checkpoint file of a family without rings, GLM-5.3 Flash's, was refused.)</summary>
         private Tensor[] FlatValueCaches(Tensor[][] k, Tensor[][] v)
         {
             if (v == null) return Array.Empty<Tensor>();
             var layers = new Tensor[Math.Min(Config.NumLayers, v.Length)][];
-            for (int l = 0; l < layers.Length; l++) layers[l] = v[l] ?? (ValueIsKeyOf(l) ? k?[l] : null);
+            for (int l = 0; l < layers.Length; l++) layers[l] = ValueIsKeyOf(l) ? k?[l] : v[l];
             return AllCacheTensors(layers).ToArray();
         }
 
@@ -2176,6 +2212,7 @@ namespace TensorSharp.Models
         private void ReleaseDecoderResources()
         {
             UnregisterDeviceRoomReclaimer();
+            ReleaseStepRowBuffers();
             StopHostWarm();
             foreach (RankExpertStack stack in _rankStacks.Values) stack.Dispose();
             _rankStacks.Clear();
@@ -2194,6 +2231,8 @@ namespace TensorSharp.Models
             ReleaseGraphBlockDraft();
             DisposeRecurrentStates();
             DropPendingMedia();
+            _nodeRowsLanding?.Dispose();
+            _nodeRowsLanding = null;
             // The executors' own resources (a CUDA executor's doorbell, staging arena, page-locked ranges of the mappings and
             // its last route counts) go before the routing profile is saved and the tiers and mappings are released.
             foreach (TensorSharp.Graph.IGraphExecutor executor in _graphExecutors.Values)

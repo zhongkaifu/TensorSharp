@@ -132,7 +132,7 @@ public sealed class CudaKernelAvailabilityTests
         Assert.Equal(
             new[]
             {
-                "tensorsharp_dsv4_kernels", "tensorsharp_flash_prefill", "tensorsharp_glm_kernels", "tensorsharp_graph_kernels",
+                "tensorsharp_dsv4_kernels", "tensorsharp_flash_prefill", "tensorsharp_graph_kernels",
                 "tensorsharp_kernels", "tensorsharp_ltx25", "tensorsharp_moe_prefill", "tensorsharp_ssm_prefill",
             },
             CommittedModuleNames());
@@ -141,7 +141,7 @@ public sealed class CudaKernelAvailabilityTests
     /// <summary>
     /// Every committed baseline JIT-compiles on this machine's driver, and each of its entries
     /// resolves and reports compute_75. The header theory above only implies that a CUDA 13
-    /// driver accepts them; the glm and ltx25 modules load only for their own models, so
+    /// driver accepts them; the ltx25 module loads only for its own model, so
     /// nothing else proves it for them. Run with CUDA_CACHE_DISABLE=1 so the driver compiles
     /// instead of reusing a cached image.
     /// </summary>

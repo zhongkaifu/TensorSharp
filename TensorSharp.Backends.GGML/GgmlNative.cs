@@ -1205,26 +1205,6 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_GlmVisionEncoderF32(
-            GgmlTensorView2D hidden,
-            int blockCount, float eps, float attnScale, float swigluLimit,
-            int numPatches, int numHeads, int headDim, int halfDim,
-            IntPtr cosTable, IntPtr sinTable,
-            IntPtr[] ln1W,
-            IntPtr[] qkvW, IntPtr[] qkvB,
-            IntPtr[] qnW, IntPtr[] knW,
-            IntPtr[] outW, IntPtr[] outB,
-            IntPtr[] ln2W,
-            IntPtr[] gateW, IntPtr[] gateB,
-            IntPtr[] upW, IntPtr[] upB,
-            IntPtr[] downW, IntPtr[] downB,
-            int lnDim,
-            int qkvNe0, int qkvNe1, long qkvBytes,
-            int outNe0, int outNe1, long outBytes,
-            int ffnNe0, int ffnNe1, long ffnUpBytes, long ffnDownBytes);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_GetRowsQuantF32(
             GgmlTensorView2D result,
             IntPtr srcData,
@@ -2300,11 +2280,25 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_ReadRankDeviceCopy(int rank, IntPtr key, IntPtr dst, long offset, long length);
+
+        /// <summary>Read <paramref name="length"/> bytes at <paramref name="offset"/> of <paramref name="key"/>'s device copy on
+        /// device slot <paramref name="rank"/> into <paramref name="dst"/> (one rank's copy in a multi-device process; validation).
+        /// 1 read, 0 no device copy of the key covering the range on that rank, -1 failure.</summary>
+        public static int ReadRankDeviceCopy(int rank, IntPtr key, IntPtr dst, long offset, long length)
+            => TSGgml_ReadRankDeviceCopy(rank, key, dst, offset, length);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_UploadHostBufferRanges(IntPtr ptr, long* offsets, long* lengths, int count);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_ZeroCachedCudaCopies(IntPtr* keys, long* lengths, int count);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_ZeroExistingDeviceCopies(IntPtr* keys, long* lengths, int count);
 
         [StructLayout(LayoutKind.Sequential)]
         internal readonly record struct ResidentF32Copy(IntPtr Source, IntPtr Target, long SourceOffset, long TargetOffset,
@@ -2949,37 +2943,6 @@ internal enum GgmlIndexReductionOp
                 upNe0, upNe1, upBytes, upBDim,
                 downNe0, downNe1, downBytes, downBDim) != 0;
 
-        public static bool GlmVisionEncoder(
-            GgmlTensorView2D hidden,
-            int blockCount, float eps, float attnScale, float swigluLimit,
-            int numPatches, int numHeads, int headDim, int halfDim,
-            IntPtr cosTable, IntPtr sinTable,
-            IntPtr[] ln1W,
-            IntPtr[] qkvW, IntPtr[] qkvB,
-            IntPtr[] qnW, IntPtr[] knW,
-            IntPtr[] outW, IntPtr[] outB,
-            IntPtr[] ln2W,
-            IntPtr[] gateW, IntPtr[] gateB,
-            IntPtr[] upW, IntPtr[] upB,
-            IntPtr[] downW, IntPtr[] downB,
-            int lnDim,
-            int qkvNe0, int qkvNe1, long qkvBytes,
-            int outNe0, int outNe1, long outBytes,
-            int ffnNe0, int ffnNe1, long ffnUpBytes, long ffnDownBytes)
-        {
-            int rc = TSGgml_GlmVisionEncoderF32(hidden,
-                blockCount, eps, attnScale, swigluLimit,
-                numPatches, numHeads, headDim, halfDim,
-                cosTable, sinTable,
-                ln1W, qkvW, qkvB, qnW, knW, outW, outB, ln2W,
-                gateW, gateB, upW, upB, downW, downB,
-                lnDim,
-                qkvNe0, qkvNe1, qkvBytes,
-                outNe0, outNe1, outBytes,
-                ffnNe0, ffnNe1, ffnUpBytes, ffnDownBytes);
-            return rc != 0;
-        }
-
         public static void GetRowsQuant(GgmlTensorView2D result, IntPtr srcData, int srcGgmlType, long srcNe0, long srcNe1, long srcRawBytes, GgmlContiguousTensor indices)
         {
             CheckResult(TSGgml_GetRowsQuantF32(result, srcData, srcGgmlType, srcNe0, srcNe1, srcRawBytes, indices), "get_rows_quant");
@@ -3571,6 +3534,25 @@ internal enum GgmlIndexReductionOp
             fixed (long* o = offsets)
             fixed (long* l = lengths)
                 CheckResult(TSGgml_UploadHostBufferRanges(ptr, o, l, offsets.Length), "upload_host_buffer_ranges");
+        }
+
+        /// <summary>Zero the existing device copies of <paramref name="keys"/> (host buffers of <paramref name="lengths"/> bytes) on
+        /// their own devices, any device count (TSGgml_ZeroExistingDeviceCopies); keys without a copy are skipped. False: nothing zeroed
+        /// (an older bridge, a key that is not a whole device copy, a buffer without memset).</summary>
+        public static unsafe bool TryZeroExistingDeviceCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)
+        {
+            if (keys.Length != lengths.Length)
+                throw new ArgumentException("keys and lengths must have the same length.");
+            try
+            {
+                fixed (IntPtr* k = keys)
+                fixed (long* l = lengths)
+                    return TSGgml_ZeroExistingDeviceCopies(k, l, keys.Length) == 1;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return false;
+            }
         }
 
         public static unsafe bool TryZeroCachedCudaCopies(ReadOnlySpan<IntPtr> keys, ReadOnlySpan<long> lengths)

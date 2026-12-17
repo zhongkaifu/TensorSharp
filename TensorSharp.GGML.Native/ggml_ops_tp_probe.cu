@@ -1187,6 +1187,11 @@ constexpr size_t kRingExchangeBytes = size_t(1) << 20;   // an exchange this sma
 constexpr size_t kRingBytes = size_t(64) << 20;          // the ring's pinned budget
 constexpr size_t kRingSets = 1024;
 constexpr size_t kPeerUploadBytes = size_t(1) << 20;     // a gather this large uploads the peers' blocks alone
+// A sum past this goes through the pair's two sets in chunks of at most this many bytes a rank, each set rewritten once every
+// rank finished reading it, so the pinned blocks (and each rank's device scratch) stay this size instead of growing to the
+// largest step's partial: GLM-5.3 Flash --tp 4 sums every prompt step's F32 partials here, and its pair sets had grown to
+// 0.6 GiB of pinned host memory (the process's shared resident memory) by a 4K-token prompt; the legacy's stayed flat.
+constexpr size_t kPinnedSumChunkBytes = size_t(8) << 20;
 
 struct PinnedExchange
 {
@@ -1370,6 +1375,77 @@ int tp_pinned_exchange(ggml_backend_t* backends, ggml_tensor** nodes, int count,
         if (restore) cudaSetDevice(previous);
         return -1;
     };
+
+    // A large sum in bounded chunks (kPinnedSumChunkBytes): both pair sets, their events and every rank's scratch are made
+    // first, so nothing is queued unless every chunk can be (a refusal here leaves the partials untouched for the caller's
+    // other transport). Each chunk is the pair path below over its range: the downloads wait for the peers' reads of the set's
+    // previous chunk, the uploads for the peers' downloads, the sum in rank order on each device (the same bits as one pass).
+    if (!gather && root < 0 && bytes > kPinnedSumChunkBytes)
+    {
+        const int64_t chunk = static_cast<int64_t>(kPinnedSumChunkBytes / sizeof(float));
+        const size_t chunk_bytes = static_cast<size_t>(chunk) * sizeof(float);
+        for (PinnedSet& pair : s.pair)
+            for (int r = 0; r < count; ++r)
+                if (!pinned_grow(s, pair.slot[r], pair.slot_bytes[r], chunk_bytes, true)) { if (restore) cudaSetDevice(previous); return 0; }
+        for (int r = 0; r < count; ++r)
+        {
+            if (tsg_cuda_set_device(devices[r]) != cudaSuccess) return fail("device");
+            for (PinnedSet& pair : s.pair)
+                if ((!pair.ready[r] && cudaEventCreateWithFlags(&pair.ready[r], cudaEventDisableTiming) != cudaSuccess)
+                    || (!pair.read[r] && cudaEventCreateWithFlags(&pair.read[r], cudaEventDisableTiming) != cudaSuccess))
+                    return fail("event");
+            if (s.scratch_bytes[r] < chunk_bytes * static_cast<size_t>(count - 1))
+            {
+                cudaStreamSynchronize(streams[r]);
+                if (s.scratch[r]) cudaFree(s.scratch[r]);
+                s.scratch[r] = nullptr;
+                s.scratch_bytes[r] = 0;
+                if (cudaMalloc(reinterpret_cast<void**>(&s.scratch[r]), chunk_bytes * static_cast<size_t>(count - 1)) != cudaSuccess)
+                    return fail("scratch");
+                s.scratch_bytes[r] = chunk_bytes * static_cast<size_t>(count - 1);
+            }
+        }
+        for (int64_t at = 0; at < n; at += chunk)
+        {
+            const int64_t m = std::min(chunk, n - at);
+            const size_t piece = static_cast<size_t>(m) * sizeof(float);
+            PinnedSet& set = s.pair[s.parity & 1u];
+            s.parity++;
+            for (int r = 0; r < count; ++r)
+            {
+                if (tsg_cuda_set_device(devices[r]) != cudaSuccess) return fail("device");
+                for (int k = 0; k < count; ++k)
+                    if (k != r && cudaStreamWaitEvent(streams[r], set.read[k], 0) != cudaSuccess) return fail("wait read");
+                if (cudaMemcpyAsync(set.slot[r], static_cast<const float*>(nodes[r]->data) + at, piece, cudaMemcpyDeviceToHost, streams[r])
+                        != cudaSuccess)
+                    return fail("download");
+                if (cudaEventRecord(set.ready[r], streams[r]) != cudaSuccess) return fail("ready");
+            }
+            for (int r = 0; r < count; ++r)
+            {
+                if (tsg_cuda_set_device(devices[r]) != cudaSuccess) return fail("device");
+                float* own = static_cast<float*>(nodes[r]->data) + at;
+                P2pSources src = {};
+                int k_slot = 0;
+                for (int k = 0; k < count; ++k)
+                {
+                    if (k == r) { src.p[k] = own; continue; }
+                    float* dst = s.scratch[r] + static_cast<size_t>(k_slot++) * static_cast<size_t>(m);
+                    if (cudaStreamWaitEvent(streams[r], set.ready[k], 0) != cudaSuccess
+                        || cudaMemcpyAsync(dst, set.slot[k], piece, cudaMemcpyHostToDevice, streams[r]) != cudaSuccess)
+                        return fail("sum upload");
+                    src.p[k] = dst;
+                }
+                const int threads = 256;
+                const int grid = static_cast<int>(std::min<int64_t>((m + threads - 1) / threads, 4096));
+                tp_pinned_sum_kernel<<<grid, threads, 0, streams[r]>>>(own, src, count, m);
+                if (cudaGetLastError() != cudaSuccess) return fail("sum");
+                if (cudaEventRecord(set.read[r], streams[r]) != cudaSuccess) return fail("read");
+            }
+        }
+        if (restore) cudaSetDevice(previous);
+        return 1;
+    }
     // Every block and event before anything is queued (a failure leaves nothing half done): a ring set where the exchange
     // is small (nothing pending on it: no read waits), else the pair's next set.
     const bool whole = gather || root >= 0;

@@ -215,6 +215,7 @@ bool redisFlagsApplied, continuousBatchingFlagApplied, specFlagsApplied, qwenIma
     promptAttentionFlagApplied, diffusionProductsFlagApplied;
 TensorSharp.Distributed.ModelParallelismOptions parallelism;
 TensorSharp.Models.DiffusionLoadOptions diffusionOptions;
+TensorSharp.Runtime.Speculative.SpeculationOptions speculationOptions;
 try
 {
     ServerOptionsBuilder.ApplyPrefixCacheCliFlag(args);
@@ -228,6 +229,10 @@ try
     // Translate --spec / --spec-draft / --spec-pmin / --draft-model into the env vars
     // read by SchedulerConfig.FromEnvironment when the engine is constructed.
     specFlagsApplied = ServerOptionsBuilder.ApplySpeculativeCliFlags(args);
+    // ... and, resolved once from them (with the environment beneath), handed to every model load: a checkpoint's own drafter
+    // (a NextN / MTP block) loads only when this speculation drafts with it (D25), so a server that never drafts with it does
+    // not pay for its weights and its rows in every slot. The engine reads the same variables when it is built.
+    speculationOptions = TensorSharp.Runtime.Speculative.SpeculationOptions.FromEnvironment();
     // Resolve the diffusion load options once (D04: model-instance scope, like the placement below): the Qwen-Image-2.1
     // companions (--qwen-image-vae / --qwen-image-vl / --qwen-image-mmproj), --qwen-image-variant, the video companions,
     // the image default size (--width / --height) and --lora / --lora-scale / --lora-config, after the LoRA preflight has
@@ -402,6 +407,8 @@ builder.Services.AddSingleton(sp => new ModelService(sp.GetRequiredService<ILogg
     Placement = parallelism.Placement,
     // The diffusion load options resolved above, handed to every load (the model's snapshot).
     Diffusion = diffusionOptions,
+    // The speculation resolved above: a checkpoint's own draft head loads only when it is drafted with.
+    Speculation = speculationOptions,
     TensorParallelGroupFactory = backend => DistributedTensorParallel.CreateGroup(backend, parallelism),
     // Inline Jev image input lands in the same governed upload directory as chat
     // attachments, so --upload-max-mb, --upload-quota-mb and --upload-ttl-hours cover it.

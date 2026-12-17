@@ -1088,6 +1088,28 @@ namespace
                 ggml_backend_tensor_set(tensors[i], p.expert_scales[i], 0, ggml_nbytes(tensors[i]));
     }
 
+    // The host scratch of moe_ffn_execute_on_cpu's last graph, that graph's rows and the largest scratch
+    // (tsg::host_moe_scratch_counters).
+    std::atomic<long long> g_host_moe_scratch_last{ 0 }, g_host_moe_scratch_rows{ 0 }, g_host_moe_scratch_largest{ 0 };
+
+    void note_host_moe_scratch(std::size_t bytes, int rows)
+    {
+        const long long b = static_cast<long long>(bytes);
+        g_host_moe_scratch_last.store(b, std::memory_order_relaxed);
+        g_host_moe_scratch_rows.store(rows, std::memory_order_relaxed);
+        long long seen = g_host_moe_scratch_largest.load(std::memory_order_relaxed);
+        while (b > seen && !g_host_moe_scratch_largest.compare_exchange_weak(seen, b, std::memory_order_relaxed)) { }
+    }
+
+    struct GallocrHandle
+    {
+        ggml_gallocr_t value = nullptr;
+        explicit GallocrHandle(ggml_gallocr_t g) : value(g) {}
+        ~GallocrHandle() { if (value != nullptr) ggml_gallocr_free(value); }
+        GallocrHandle(const GallocrHandle&) = delete;
+        GallocrHandle& operator=(const GallocrHandle&) = delete;
+    };
+
     int moe_ffn_execute_on_cpu(
         ggml_context* ctx,
         ggml_cgraph* graph,
@@ -1171,14 +1193,31 @@ namespace
             ggml_set_output(b.hidden_out_t);
             reused_scratch = alloc_spark_cpu_moe_scratch(cpu, graph);
         }
-        // Legacy/non-Spark calls keep their exact fresh-allocation path. The
-        // Spark arena is optional; allocation failure also uses this fallback.
-        BufferHandle scratch(reused_scratch ? nullptr : ggml_backend_alloc_ctx_tensors(ctx, cpu));
-        if (!reused_scratch && scratch.value == nullptr)
+        // Other calls place the graph's intermediates with a graph allocator of their own, freed with the call: each
+        // node over the bytes of nodes it no longer needs, not every tensor in a place of its own
+        // (ggml_backend_alloc_ctx_tensors, the fallback). The uploaded parameters are flagged input and output by the
+        // graph's builder (never freed or overwritten); the wrapped host buffers above are not the allocator's. GLM-5.3
+        // Flash's hosted layer at --tp 4 --n-cpu-moe 4 (4,096 rows, 2,048-wide experts, top 8, the clamped SwiGLU)
+        // took 2,752 MiB of fresh host memory a call the old way: the serving session's peak RSS.
+        GallocrHandle placed(nullptr);
+        if (!reused_scratch)
+        {
+            placed.value = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
+            if (placed.value != nullptr && !ggml_gallocr_alloc_graph(placed.value, graph))
+            {
+                ggml_gallocr_free(placed.value);
+                placed.value = nullptr;
+            }
+        }
+        BufferHandle scratch(reused_scratch || placed.value != nullptr ? nullptr : ggml_backend_alloc_ctx_tensors(ctx, cpu));
+        if (!reused_scratch && placed.value == nullptr && scratch.value == nullptr)
         {
             set_last_error("MoE CPU offload: failed to allocate the host scratch buffer.");
             return 0;
         }
+        note_host_moe_scratch(reused_scratch ? ggml_gallocr_get_buffer_size(g_spark_cpu_moe_gallocr, 0)
+            : placed.value != nullptr ? ggml_gallocr_get_buffer_size(placed.value, 0)
+            : ggml_backend_buffer_get_size(scratch.value), p.seq_len);
 
         ggml_backend_tensor_set(b.ids_t, p.selected_experts, 0,
             static_cast<std::size_t>(p.seq_len) *
@@ -3160,6 +3199,13 @@ namespace
 
 namespace tsg
 {
+    void host_moe_scratch_counters(long long* last, long long* rows, long long* largest)
+    {
+        if (last) *last = g_host_moe_scratch_last.load(std::memory_order_relaxed);
+        if (rows) *rows = g_host_moe_scratch_rows.load(std::memory_order_relaxed);
+        if (largest) *largest = g_host_moe_scratch_largest.load(std::memory_order_relaxed);
+    }
+
     bool moe_prompt_conveyor_backend()
     {
         // ggml_vulkan as ggml_cuda: its host buffer type is pinned memory the device copies from (ggml_vk_host_malloc), so

@@ -2,6 +2,11 @@
 
 These tools diagnose numerical differences between an unsplit GLM executor and
 distributed execution. They do not measure trained-model quality or performance.
+They were written for GLM-5.3-Flash's previous native executor, whose Flash code
+stage S11 deleted (2026-12-17); the fixtures now load on the shared decoder
+runtime (`Glm5NextRuntimeModel`). The runner still exports `TS_GLM_UBATCH`,
+`TS_GLM_THREADS` and `TS_GLM_TP_OVERSUBSCRIBE`, which the runtime ignores, and the
+notes below on native graphs and expert fallbacks describe that executor.
 Four loopback processes can share one GPU; that tests global rank arithmetic,
 not four physical GPUs.
 
@@ -76,8 +81,10 @@ one native graph. Main lifecycle runs use `--chunk 64 --ubatch 128`; both paths
 include single-token decode, reset, refill and repeated prefill. Keep these
 synthetic results separate from full-checkpoint qualification and benchmarks.
 
-For the wide routed profiles, add `--require-no-expert-fallback` to require each
+For the wide routed profiles, `--require-no-expert-fallback` required each
 TP node's startup diagnostics to confirm zero full-weight projection fallbacks.
+That startup line was printed by the deleted native Flash executor, so on the
+shared runtime the option cannot pass.
 This prevents a small synthetic fixture from passing only through a replication
 path that a larger checkpoint cannot afford. Keep original tiny-fixture fallback
 coverage separate.

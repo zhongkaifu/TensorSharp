@@ -68,10 +68,9 @@ namespace TensorSharp.Models
         /// token id.</summary>
         private readonly Dictionary<int, int[]> _tokenExperts = new();
 
-        /// <summary>The hyper-connection scales (<c>hc_*_scale</c>, three each) on the host: they are ops' scalars.</summary>
-        private protected readonly Dictionary<string, float[]> _hcScales = new();
-        // A block's pre and post gate scales a column ([hc] of scale[0], [hc] of scale[1]), made once.
-        private readonly Dictionary<string, float[]> _hcGateScales = new();
+        /// <summary>The Sinkhorn hyper-connections (the shared runtime's: their scales on the host, the sites' gates, the
+        /// collapse and the write-back).</summary>
+        private protected readonly SinkhornHyperConnections _sinkhorn;
 
         /// <summary>
         /// What V4 and V4.1 read alike: the architecture, the hyper-connections, the one K=V head, the low-rank query and
@@ -121,6 +120,7 @@ namespace TensorSharp.Models
                 : _window <= 0 ? "no sliding window"
                 : _ratios.Length < layers ? $"{_ratios.Length} compress ratios for {layers} layers"
                 : null);
+            _sinkhorn = new SinkhornHyperConnections(this, _hc, _sinkhornIters, _hcEps);
 
             // NORM (GPT-J pair) rotary of the last rope.dimension_count dims; the compressed layers' set carries YaRN, its
             // magnitude cancelled (dsv4_rope_attn_factor: attn_factor 1 / (1 + 0.1 ln(1 / freq_scale)), which rope_yarn
@@ -255,7 +255,7 @@ namespace TensorSharp.Models
                 foreach (string part in new[] { "attn", "ffn" })
                 {
                     string name = LayerName(l, $"hc_{part}_scale.weight");
-                    _hcScales[name] = HostFloats(name, 3);
+                    _sinkhorn.SetScales(name, HostFloats(name, 3));
                 }
                 if (l < _hashLayers) _tokenExperts[l] = ReadTokenExperts(l);
             }
@@ -362,48 +362,25 @@ namespace TensorSharp.Models
         // ---------------------------------------------------------------- hyper-connections
 
         /// <summary>The embedding's hc copies, stream c at elements [c·n, (c+1)·n) of a row.</summary>
-        protected override int EmitStreamInput(GraphStep step, int embedded)
-        {
-            int stream = embedded;
-            for (int c = 1; c < _hc; c++)
-                stream = step.Op(GraphOp.Concat, stackalloc[] { stream, embedded }, stackalloc long[] { 0 });
-            return stream;
-        }
+        protected override int EmitStreamInput(GraphStep step, int embedded) => _sinkhorn.Replicate(step, embedded);
 
         protected override int EmitBlockInput(GraphStep step, int layer, int stream, BlockSite site, out int context)
         {
             int pre = HcGates(step, layer, stream, site, out context);
-            int collapsed = HcPre(step, step.Reshape(step.Cont(stream), Config.HiddenSize, _hc, step.Rows), pre);   // [n, rows]
+            int collapsed = _sinkhorn.Collapse(step, stream, pre);   // [n, rows]
             return step.RmsNorm(collapsed, LayerName(layer, $"{(site == BlockSite.Mixer ? "attn" : "ffn")}_norm.weight"));
         }
 
         /// <summary>
-        /// A block's gates from the streams entering it: returns its pre gate [hc, rows] (sigmoid(mixes[0..hc) s0 + b) + eps)
-        /// and keeps its post gate and Sinkhorn stream mix for <see cref="EmitBlockOutput"/> under <paramref name="context"/>.
+        /// A block's gates from the streams entering it (<see cref="SinkhornHyperConnections.Gates"/> over the site's
+        /// <c>hc_{attn|ffn}_*</c> weights): returns its pre gate [hc, rows] and keeps its post gate and Sinkhorn stream mix for
+        /// <see cref="EmitBlockOutput"/> under <paramref name="context"/>.
         /// </summary>
         private protected int HcGates(GraphStep step, int layer, int stream, BlockSite site, out int context)
         {
             string part = site == BlockSite.Mixer ? "attn" : "ffn";
-            int rows = step.Rows, hc = _hc;
-            int mixes = HcMixes(step, stream, LayerName(layer, $"hc_{part}_fn.weight"));                   // [(2 + hc) hc, rows]
-            string scaleName = LayerName(layer, $"hc_{part}_scale.weight");
-            int baseW = step.Weight(LayerName(layer, $"hc_{part}_base.weight"));
-            const long f = sizeof(float);
-            long width = (2 + hc) * hc;
-            // The pre and post gates' logits (mixes [0, hc) and [hc, 2 hc)) together: each column times its gate's scale (the
-            // same product as scaling each gate alone), its base added, one sigmoid; then pre = sigmoid + eps, post = 2 sigmoid.
-            if (!_hcGateScales.TryGetValue(scaleName, out float[] gateScales))
-            {
-                float[] scale = _hcScales[scaleName];
-                gateScales = new float[2 * hc];
-                for (int i = 0; i < hc; i++) { gateScales[i] = scale[0]; gateScales[hc + i] = scale[1]; }
-                _hcGateScales[scaleName] = gateScales;
-            }
-            int gates = step.Op(GraphOp.Mul, step.View2(mixes, 2 * hc, rows, width * f, 0), step.ConstantInputF32(gateScales, 2 * hc, 1));
-            gates = step.Op(GraphOp.Sigmoid, step.Op(GraphOp.Add, gates, step.View2(baseW, 2 * hc, 1, 2 * hc * f, 0)));   // [2 hc, rows]
-            int pre = step.Op(GraphOp.ScaleBias, stackalloc[] { step.View2(gates, hc, rows, 2 * hc * f, 0) }, default, stackalloc[] { 1f, _hcEps });
-            int post = step.Op(GraphOp.Scale, stackalloc[] { step.View2(gates, hc, rows, 2 * hc * f, hc * f) }, default, stackalloc[] { 2f });
-            int comb = HcComb(step, mixes, step.Weight(LayerName(layer, $"hc_{part}_scale.weight")), baseW);   // [hc, hc, rows]
+            (int pre, int post, int comb) = _sinkhorn.Gates(step, stream, LayerName(layer, $"hc_{part}_fn.weight"),
+                LayerName(layer, $"hc_{part}_scale.weight"), LayerName(layer, $"hc_{part}_base.weight"));
             // The post gate and stream mix this block's input made, for its output (the context the runtime passes back).
             context = comb;
             FrameOf(step).HcContexts[comb] = (post, comb);
@@ -415,23 +392,13 @@ namespace TensorSharp.Models
         {
             if (!FrameOf(step).HcContexts.TryGetValue(context, out var gates))
                 throw new InvalidOperationException($"{Family} layer {layer}: no hyper-connection gates for the block's output.");
-            int rows = step.Rows;
-            long n = Config.HiddenSize;
-            int mixed = HcPost(step, step.Cont(output), step.Reshape(step.Cont(stream), n, _hc, rows), gates.Post, gates.Comb);
-            return step.Reshape(mixed, _hc * n, rows);
+            return _sinkhorn.Write(step, stream, output, gates.Post, gates.Comb);
         }
 
         /// <summary>The head's mixer: pre = sigmoid(output_hc_fn · rms(streams) · s + b) + eps, the streams collapsed by it, then
         /// the output norm.</summary>
         protected override int EmitStreamOutput(GraphStep step, int stream)
             => step.RmsNorm(HeadCollapse(step, stream, "output_hc_fn.weight", "output_hc_base.weight", _headScale), "output_norm.weight");
-
-        /// <summary><paramref name="fn"/> · rms(streams) (a weightless RMS norm over the whole [hc·n] row).</summary>
-        private protected int HcMixes(GraphStep step, int stream, string fn)
-        {
-            int flat = step.Op(GraphOp.RmsNorm, stackalloc[] { step.Cont(stream) }, default, stackalloc[] { Config.Eps });
-            return step.MatMul(fn, flat);
-        }
 
         // ---------------------------------------------------------------- MoE
 

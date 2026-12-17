@@ -193,22 +193,22 @@ namespace TensorSharp.Models
         protected int _maxContextLength;
 
         /// <summary>This model's placement (D04: model-instance scope, fixed at load): its degrees and the GPUs each rank and
-        /// stage uses. Taken from what <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>
+        /// stage uses. Taken from what <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions, TensorSharp.Runtime.Speculative.SpeculationOptions)"/>
         /// resolved, never read from the environment after construction.</summary>
         public ModelPlacementOptions Placement { get; }
 
         /// <summary>What this diffusion model was loaded with besides its weights and placement (D04: model-instance scope, fixed
         /// at load): its companions, LoRA plug-ins and request defaults, as the host resolved them
-        /// (<see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>)
+        /// (<see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions, TensorSharp.Runtime.Speculative.SpeculationOptions)"/>)
         /// or, for a model constructed without them, as the environment said when it was constructed. Null for a family that
         /// takes none.</summary>
         public DiffusionLoadOptions DiffusionOptions { get; protected init; }
 
         /// <summary>The resolved load plan this model was made under (D07), or null for a model constructed without
-        /// <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>.</summary>
+        /// <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions, TensorSharp.Runtime.Speculative.SpeculationOptions)"/>.</summary>
         public ResolvedLoadPlan LoadPlan { get; private set; }
 
-        /// <summary>The placement <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions)"/>
+        /// <summary>The placement <see cref="Create(string, BackendType, ModelPlacementOptions, ITensorParallelGroup, string, DiffusionLoadOptions, TensorSharp.Runtime.Speculative.SpeculationOptions)"/>
         /// is constructing a model with (its factory's constructor takes it as its snapshot).</summary>
         [ThreadStatic] private static ModelPlacementOptions t_creatingPlacement;
 
@@ -1741,9 +1741,17 @@ namespace TensorSharp.Models
         /// a download and a wait before every prompt step. Default: on the device.</summary>
         protected virtual bool EmbedsPromptRowsOnHost => false;
 
-        protected unsafe Tensor Embedding(int[] tokens)
+        protected Tensor Embedding(int[] tokens) => EmbeddingInto(tokens, null);
+
+        /// <summary><see cref="Embedding(int[])"/> into <paramref name="into"/> ([tokens, hidden] F32, written whole) where the
+        /// rows are gathered on a GGML backend (a caller's reused buffer: returned, and the caller marks it written); else a new
+        /// tensor, as without one.</summary>
+        protected unsafe Tensor EmbeddingInto(int[] tokens, Tensor into)
         {
             int dim = Config.HiddenSize;
+            if (into != null && (into.DimensionCount != 2 || into.ElementType != DType.Float32 || into.Sizes[0] != tokens.Length
+                || into.Sizes[1] != dim || !into.IsContiguous()))
+                throw new ArgumentException("The embedding's buffer must be [tokens, hidden] F32 and contiguous.", nameof(into));
 
             if (_quantWeights.TryGetValue("token_embd.weight", out var qw))
             {
@@ -1761,8 +1769,8 @@ namespace TensorSharp.Models
                     bool hostRows = tokens.Length == 1 || _backend is BackendType.GgmlMetal or BackendType.GgmlCpu || EmbedsPromptRowsOnHost;
                     if ((hostRows || !canUseGgmlLookup || qw.DevicePreloadTooLarge) && qw.HasHostData)
                     {
-                        var result = new Tensor(_allocator, DType.Float32, tokens.Length, dim);
-                        PopulateQuantizedRows(result, qw, tokens, freshResult: EmbedsPromptRowsOnHost && tokens.Length > 1
+                        var result = into ?? new Tensor(_allocator, DType.Float32, tokens.Length, dim);
+                        PopulateQuantizedRows(result, qw, tokens, freshResult: into == null && EmbedsPromptRowsOnHost && tokens.Length > 1
                             && _backend is BackendType.GgmlCuda or BackendType.GgmlVulkan);
                         return result;
                     }
@@ -1770,7 +1778,7 @@ namespace TensorSharp.Models
                     if (!canUseGgmlLookup)
                         throw new InvalidOperationException($"CUDA get_rows does not support GGML tensor type {(GgmlTensorType)qw.GgmlType}, and no host copy is available for CPU fallback.");
 
-                    var resultMulti = new Tensor(_allocator, DType.Float32, tokens.Length, dim);
+                    var resultMulti = into ?? new Tensor(_allocator, DType.Float32, tokens.Length, dim);
                     using var idxTensor = CreateIntTensor(tokens, tokens.Length);
                     GgmlBasicOps.GetRowsQuant(resultMulti, qw.CacheKey, qw.GgmlType, qw.Ne0, qw.Ne1, qw.RawBytes, idxTensor);
                     return resultMulti;
@@ -4028,6 +4036,7 @@ namespace TensorSharp.Models
             }
             _stackedExpertWeights.Clear();
 
+            DropDeferredRowShards();
             _gguf?.Dispose();
 
             // Dispose TP sharded weights.
@@ -4176,9 +4185,13 @@ namespace TensorSharp.Models
         /// environment. <paramref name="tpGroup"/>, when given, is the group the placement's ranks run in (a multi-node
         /// group, or a local one the host built). <paramref name="diffusion"/> is what a diffusion family is loaded with
         /// (<see cref="DiffusionOptions"/>); null: the environment, read once by the model as it is constructed.
+        /// <paramref name="speculation"/> is the operator's speculative decoding (<see cref="ModelCreateContext.Speculation"/>:
+        /// a checkpoint's own drafter loads only when it drafts with it); null: the <c>TS_SPEC_*</c> environment, read when a
+        /// family asks.
         /// </summary>
         public static ModelBase Create(string ggufPath, BackendType backend, ModelPlacementOptions placement, ITensorParallelGroup tpGroup = null,
-            string draftModelPath = null, DiffusionLoadOptions diffusion = null)
+            string draftModelPath = null, DiffusionLoadOptions diffusion = null,
+            TensorSharp.Runtime.Speculative.SpeculationOptions speculation = null)
         {
             ArgumentNullException.ThrowIfNull(placement);
             int tpDegree = placement.TpDegree, layerSplitDegree = placement.LayerSplitDegree;
@@ -4193,7 +4206,7 @@ namespace TensorSharp.Models
             t_creatingPlacement = placement;
             try
             {
-                return CreateCore(ggufPath, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion);
+                return CreateCore(ggufPath, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion, speculation);
             }
             finally
             {
@@ -4208,7 +4221,7 @@ namespace TensorSharp.Models
         /// reference back. The placement defaults to the session's.
         /// </summary>
         public static ModelBase Create(string ggufPath, BackendSession session, ModelPlacementOptions placement = null, string draftModelPath = null,
-            DiffusionLoadOptions diffusion = null)
+            DiffusionLoadOptions diffusion = null, TensorSharp.Runtime.Speculative.SpeculationOptions speculation = null)
         {
             ArgumentNullException.ThrowIfNull(session);
             if (session.IsRetired) throw new ObjectDisposedException(nameof(BackendSession), "The backend session was retired.");
@@ -4222,7 +4235,7 @@ namespace TensorSharp.Models
                         TpDegree = session.Request.TpDegree,
                         LayerSplitDegree = session.Request.LayerSplitDegree,
                     },
-                    session.Request.TensorParallelGroup ?? session.Request.LayerSplitGroup, draftModelPath, diffusion);
+                    session.Request.TensorParallelGroup ?? session.Request.LayerSplitGroup, draftModelPath, diffusion, speculation);
             }
             finally
             {
@@ -4231,7 +4244,7 @@ namespace TensorSharp.Models
         }
 
         /// <summary>Runs <paramref name="construct"/> (a model constructor) on <paramref name="session"/>, as
-        /// <see cref="Create(string, BackendSession, ModelPlacementOptions, string, DiffusionLoadOptions)"/> does for the
+        /// <see cref="Create(string, BackendSession, ModelPlacementOptions, string, DiffusionLoadOptions, TensorSharp.Runtime.Speculative.SpeculationOptions)"/> does for the
         /// factory's families: a test seam for a model class built directly (a simulated device group on the managed CPU,
         /// which the factory's placement check refuses).</summary>
         internal static T ConstructOnSessionForTests<T>(BackendSession session, Func<T> construct) where T : ModelBase
@@ -4245,10 +4258,11 @@ namespace TensorSharp.Models
         }
 
         private static ModelBase CreateCore(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
-            string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion)
+            string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion,
+            TensorSharp.Runtime.Speculative.SpeculationOptions speculation)
         {
             if (ModelArchitectureRegistry.ResolveSafetensorsSnapshot(ggufPath) is { } snapshot)
-                return CreateSafetensorsSnapshot(snapshot, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion);
+                return CreateSafetensorsSnapshot(snapshot, backend, tpDegree, tpGroup, draftModelPath, layerSplitDegree, diffusion, speculation);
 
             // A safetensors model file (a diffusion family's denoiser in its original tensor names, such as
             // MiniMax-H3-Image's release) has no GGUF header: the family whose detector claims it builds it from the header
@@ -4266,7 +4280,7 @@ namespace TensorSharp.Models
             // Direct executors enumerate physical shards themselves and need the
             // canonical first path just as the metadata probe does.
             var context = new ModelCreateContext(probe?.FilePaths[0] ?? ggufPath, backend, probe, plan.TpDegree, tpGroup, draftModelPath,
-                plan.LayerSplitDegree) { SafetensorsProbe = header, Diffusion = diffusion };
+                plan.LayerSplitDegree) { SafetensorsProbe = header, Diffusion = diffusion, Speculation = speculation };
             architecture.ApplyNativeTunables?.Invoke(context);
             ModelBase model = architecture.Factory(context);
             model.LoadPlan = plan.Placement == LoadPlacementMode.SingleDevice ? plan : plan.WithEvidence(model.DeviceEvidence(plan));
@@ -4275,7 +4289,8 @@ namespace TensorSharp.Models
         }
 
         private static ModelBase CreateSafetensorsSnapshot(SafetensorsSnapshot snapshot, BackendType backend, int tpDegree,
-            ITensorParallelGroup tpGroup, string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion)
+            ITensorParallelGroup tpGroup, string draftModelPath, int layerSplitDegree, DiffusionLoadOptions diffusion,
+            TensorSharp.Runtime.Speculative.SpeculationOptions speculation)
         {
             var adapter = snapshot.Adapter;
             var architecture = snapshot.Architecture;
@@ -4287,7 +4302,7 @@ namespace TensorSharp.Models
                 foreach (string note in plan.Notes) Console.WriteLine(note);
                 if (plan.ExpertOffloadNote != null) Console.Error.WriteLine(plan.ExpertOffloadNote);
                 var context = new ModelCreateContext(snapshot.Source, backend, checkpoint, plan.TpDegree, tpGroup,
-                    draftModelPath, plan.LayerSplitDegree) { Diffusion = diffusion };
+                    draftModelPath, plan.LayerSplitDegree) { Diffusion = diffusion, Speculation = speculation };
                 architecture.ApplyNativeTunables?.Invoke(context);
                 ModelBase model = adapter.CreateModel(context, checkpoint);
                 checkpoint = null; // the runtime keeps the physical tensor mappings for its lifetime

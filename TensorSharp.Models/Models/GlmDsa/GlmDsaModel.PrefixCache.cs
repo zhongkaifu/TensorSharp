@@ -5,8 +5,8 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
-// GLM's radix prefix cache: donate-only native sequence slots. GLM-DSA can
-// rewind where the model permits it; GLM5Next keeps exact recurrent states.
+// GLM's radix prefix cache: donate-only native sequence slots, which glm-dsa
+// rewinds exactly (its MLA rows and indexer keys are per position).
 // The ownership moves are SlotRetention's, tested without weights.
 using System;
 using System.Collections.Generic;
@@ -61,7 +61,7 @@ namespace TensorSharp.Models
 
         public PrefixCacheCapabilities GetPrefixCacheCapabilities()
         {
-            bool slots = UsesNativeExecutor && !IsDistributedGlm;
+            bool slots = UsesNativeExecutor;
             return new PrefixCacheCapabilities
             {
                 Class = FamilyClass.N,
@@ -71,7 +71,7 @@ namespace TensorSharp.Models
                 AdoptPrimaryOnDisplacement = slots,
                 PrimaryResident = true,
                 MinRetainTokens = 32,
-                // glm-dsa rewinds rows exactly (own scope, capped at 16 until measured); glm5next's KDA cannot.
+                // glm-dsa rewinds rows exactly (own scope, capped at 16 until measured).
                 Truncation = SupportsKVCacheTruncation ? TruncationKind.Any : TruncationKind.None,
                 TruncationGranularity = Math.Max(1, KVCacheTruncationGranularity),
                 RewindCapTokens = 16,
@@ -108,7 +108,7 @@ namespace TensorSharp.Models
             footprint = default;
             lock (_nativeSync)
             {
-                if (IsDistributedGlm || !UsesNativeExecutor || _slotByRequest == null) return false;
+                if (!UsesNativeExecutor || _slotByRequest == null) return false;
                 _retainedSlots ??= new OrderedDictionary<string, SlotRetention.RetainedSlot>(StringComparer.Ordinal);
                 if (!SlotRetention.RetainSlot(_slotByRequest, _retainedSlots, requestId, payloadKey, length, SupportsKVCacheTruncation,
                         ref _primarySlot, ref _activeSlotKey, new ExecutorGlmSlotStore(_exec)))
@@ -124,7 +124,7 @@ namespace TensorSharp.Models
             footprint = default;
             lock (_nativeSync)
             {
-                if (IsDistributedGlm || !UsesNativeExecutor) return false;
+                if (!UsesNativeExecutor) return false;
                 _retainedSlots ??= new OrderedDictionary<string, SlotRetention.RetainedSlot>(StringComparer.Ordinal);
                 if (!SlotRetention.ConvertPrimarySlot(_retainedSlots, payloadKey, length, ref _primarySlot, ref _activeSlotKey, new ExecutorGlmSlotStore(_exec)))
                     return false;
@@ -139,7 +139,7 @@ namespace TensorSharp.Models
             if (request.Op != MaterializeOp.Donate) return false;   // slots are moved, never copied
             lock (_nativeSync)
             {
-                if (IsDistributedGlm || !UsesNativeExecutor || !SlotRetention.CanDonate(_retainedSlots, request.PayloadKey, request.PayloadTokens, request.TargetTokens, SupportsKVCacheTruncation))
+                if (!UsesNativeExecutor || !SlotRetention.CanDonate(_retainedSlots, request.PayloadKey, request.PayloadTokens, request.TargetTokens, SupportsKVCacheTruncation))
                     return false;
                 _slotByRequest ??= new Dictionary<string, int>(StringComparer.Ordinal);
                 return SlotRetention.DonateSlot(_slotByRequest, _retainedSlots, request.PayloadKey, request.TargetRequestId, out _);
@@ -150,7 +150,7 @@ namespace TensorSharp.Models
         {
             lock (_nativeSync)
             {
-                if (IsDistributedGlm || !UsesNativeExecutor || _slotByRequest == null) return false;
+                if (!UsesNativeExecutor || _slotByRequest == null) return false;
                 _retainedSlots ??= new OrderedDictionary<string, SlotRetention.RetainedSlot>(StringComparer.Ordinal);
                 return SlotRetention.ReturnSlot(_slotByRequest, _retainedSlots, requestId, payloadKey, ref _primarySlot, ref _activeSlotKey,
                     new ExecutorGlmSlotStore(_exec));
@@ -160,7 +160,7 @@ namespace TensorSharp.Models
         public bool CanMaterialize(string payloadKey, int payloadTokens, int targetTokens)
         {
             lock (_nativeSync)
-                return !IsDistributedGlm && UsesNativeExecutor && SlotRetention.CanDonate(_retainedSlots, payloadKey, payloadTokens, targetTokens, SupportsKVCacheTruncation);
+                return UsesNativeExecutor && SlotRetention.CanDonate(_retainedSlots, payloadKey, payloadTokens, targetTokens, SupportsKVCacheTruncation);
         }
 
         public void ReleasePayloads(ReadOnlySpan<string> payloadKeys, ReleaseReason reason)

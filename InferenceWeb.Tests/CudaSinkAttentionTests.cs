@@ -6,6 +6,8 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Runtime.InteropServices;
+using Tensor = TensorSharp.Tensor;
+using DType = TensorSharp.DType;
 using TensorSharp.Cuda;
 using TensorSharp.Graph;
 using Xunit;
@@ -105,6 +107,78 @@ public sealed class CudaSinkAttentionTests
                     Assert.True(Math.Abs(actual - o) <= 1e-5 + 1e-4 * Math.Abs(o), $"row {r} head {h} element {i}: {actual:R}, the reference {o:R}");
                 }
             }
+    }
+
+    /// <summary>
+    /// A row whose kept mask values are all zero (+0 or -0: a selection's, a causal mask's) lists its cells with the count's sign
+    /// bit set (ts_graph_mask_cells_zero) and the listed attention reads no mask value for it: the same bits as reading them,
+    /// beside rows that keep a nonzero bias (read as before) and a row that keeps none.
+    /// </summary>
+    [CudaTheory]
+    [InlineData(4, 2051, 64, 512, true)]
+    [InlineData(3, 700, 8, 512, false)]
+    public void ZeroMaskRowsSkipTheirMaskReadsBitForBit(int rows, int keys, int heads, int d, bool halfKeys)
+    {
+        var rng = new Random(rows * 31 + keys);
+        float scale = 1f / MathF.Sqrt(d);
+        float[] q = Random(rng, rows * heads * d), k = Random(rng, keys * d), sinks = new float[heads];
+        Array.Fill(sinks, float.NegativeInfinity);
+        var kHalf = new ushort[k.Length];
+        for (int i = 0; i < k.Length; i++) kHalf[i] = BitConverter.HalfToUInt16Bits((Half)k[i]);
+        // Row 0: zeros (some -0); row 1: zeros and one bias; row 2: keeps none; the rest: zeros.
+        var mask = new float[rows * keys];
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < keys; c++)
+            {
+                bool open = r != 2 && rng.Next(4) != 0;
+                mask[r * keys + c] = !open ? float.NegativeInfinity : (r == 0 && c % 7 == 0) ? -0f : 0f;
+            }
+        if (rows > 1) mask[keys + Array.FindIndex(mask, keys, keys, v => v == 0f) - keys] = 0.25f;
+
+        using var allocator = new CudaAllocator();
+        allocator.Context.MakeCurrent();
+        Assert.True(CudaGraphKernels.TryCreate(out CudaGraphKernels kernels, out string reason), reason);
+        using CudaGraphKernels owned = kernels;
+        Assert.True(kernels.TakesMaskCellsZero && kernels.TakesSinkAttentionListed);
+        using var qt = new Tensor(allocator, DType.Float32, rows, heads, d);
+        using var kt = halfKeys ? new Tensor(allocator, DType.Float16, keys, d) : new Tensor(allocator, DType.Float32, keys, d);
+        using var mt = new Tensor(allocator, DType.Float32, rows, keys);
+        using var st = new Tensor(allocator, DType.Float32, heads);
+        using var cells = new Tensor(allocator, DType.Int32, (long)rows * keys);
+        using var count = new Tensor(allocator, DType.Int32, rows);
+        using var flagged = new Tensor(allocator, DType.Int32, rows);
+        using var read = new Tensor(allocator, DType.Float32, rows, heads, d);
+        using var skipped = new Tensor(allocator, DType.Float32, rows, heads, d);
+        qt.CopyFrom(q);
+        if (halfKeys) Fill(kt, kHalf); else kt.CopyFrom(k);
+        mt.CopyFrom(mask);
+        st.CopyFrom(sinks);
+        foreach (Tensor t in new[] { qt, kt, mt, st }) ((CudaStorage)t.Storage).EnsureDeviceCurrent();
+        IntPtr stream = allocator.Stream.Handle;
+        static IntPtr P(Tensor t) => ((CudaStorage)t.Storage).DevicePtrAtElement(t.StorageOffset);
+        kernels.LaunchMaskCells(P(mt), P(cells), P(count), rows, keys, stream);
+        kernels.LaunchSinkAttentionListed(P(qt), P(kt), P(kt), P(mt), P(cells), P(count), P(st), P(read), rows, heads, d, keys,
+            (long)heads * d, d, d, d, scale, halfKeys, stream);
+        kernels.LaunchMaskCellsZero(P(mt), P(cells), P(flagged), rows, keys, stream);
+        kernels.LaunchSinkAttentionListed(P(qt), P(kt), P(kt), P(mt), P(cells), P(flagged), P(st), P(skipped), rows, heads, d, keys,
+            (long)heads * d, d, d, d, scale, halfKeys, stream);
+        foreach (Tensor t in new[] { count, flagged, read, skipped }) ((CudaStorage)t.Storage).MarkDeviceModified();
+        int[] plain = count.GetElementsAsInt(rows), marked = flagged.GetElementsAsInt(rows);
+        for (int r = 0; r < rows; r++)
+        {
+            Assert.Equal(plain[r], marked[r] & 0x7fffffff);
+            Assert.Equal(r != 1, marked[r] < 0);
+        }
+        float[] a = read.GetElementsAsFloat(rows * heads * d), b = skipped.GetElementsAsFloat(rows * heads * d);
+        for (int i = 0; i < a.Length; i++)
+            Assert.True(BitConverter.SingleToInt32Bits(a[i]) == BitConverter.SingleToInt32Bits(b[i]), $"element {i}: {a[i]:R} read, {b[i]:R} skipped");
+    }
+
+    private static void Fill(Tensor t, ushort[] bits)
+    {
+        GCHandle pin = GCHandle.Alloc(bits, GCHandleType.Pinned);
+        try { t.Storage.CopyToStorage(t.StorageOffset, pin.AddrOfPinnedObject(), Buffer.ByteLength(bits)); }
+        finally { pin.Free(); }
     }
 
     private static float[] Random(Random rng, int n)

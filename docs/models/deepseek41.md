@@ -644,15 +644,12 @@ describes each one.
 `TS_BATCHED_FUSED_DECODE` no longer applies to V4.1: the runtime's unified step
 always batches its slots.
 
-**Renamed.** The old names stop the host at startup with "renamed to ...".
-`CudaWeightArena`, the direct-CUDA weight uploader, reads the new names; the
-GLM engine and the CUDA graph executor's arenas use it.
-
-| Removed name | New name |
-|---|---|
-| `TS_DSV4_LOAD_THREADS` | `TS_LOAD_THREADS` |
-| `TS_DSV4_LOAD_CHUNK_MB` | `TS_LOAD_CHUNK_MB` |
-| `TS_DSV4_LOAD_STATS` | `TS_LOAD_STATS` |
+**Removed with the direct-CUDA uploader.** `TS_DSV4_LOAD_THREADS`, `TS_DSV4_LOAD_CHUNK_MB`
+and `TS_DSV4_LOAD_STATS` were first renamed `TS_LOAD_THREADS`, `TS_LOAD_CHUNK_MB` and
+`TS_LOAD_STATS`, the settings of the direct-CUDA engines' weight uploader
+(`CudaWeightArena`). Stage S11 of the GLM-5.3-Flash migration deleted that uploader with
+its last user, the GLM direct-CUDA engine, so all six names now stop the host at startup:
+the shared decoder runtime's loader sizes its own reads.
 
 **Removed.** These went with the removed engines. Setting one stops the server
 or CLI at startup with `<NAME> was removed: <advice> Unset it.`

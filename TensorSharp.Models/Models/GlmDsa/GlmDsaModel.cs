@@ -158,22 +158,17 @@ namespace TensorSharp.Models
 
         public GlmDsaModel(string ggufPath, BackendType backend, int tpDegree = 1, ITensorParallelGroup tpGroup = null,
             int layerSplitDegree = 1)
-            : this(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree, directCuda: false)
-        {
-        }
-
-        /// <param name="directCuda">Load on the direct-CUDA whole-model engine (GLM-5.3-Flash on
-        /// <c>--backend cuda</c>; see <see cref="DirectCudaApplies"/>).</param>
-        internal GlmDsaModel(string ggufPath, BackendType backend, int tpDegree, ITensorParallelGroup tpGroup,
-            int layerSplitDegree, bool directCuda)
             : base(ggufPath,
-                directCuda ? ValidateDirectCuda(tpDegree, tpGroup, layerSplitDegree)
-                    : ValidateParallelism(backend, tpDegree, tpGroup, layerSplitDegree),
-                NativeRequested(backend) || directCuda ? 1 : tpDegree, directCuda ? null : tpGroup)
+                ValidateParallelism(backend, tpDegree, tpGroup, layerSplitDegree),
+                NativeRequested(backend) ? 1 : tpDegree, tpGroup)
         {
             try
             {
                 string arch = _gguf.GetString("general.architecture") ?? "glm-dsa";
+                // Its descriptor builds the runtime family; only a direct construction can bring one here.
+                if (GlmDsaArchitecture.IsFlashArchitecture(arch))
+                    throw new NotSupportedException(
+                        "GLM-5.3 Flash (glm5next) runs on the shared decoder runtime (Glm5NextRuntimeModel), not GlmDsaModel.");
                 Config = new ModelConfig { Architecture = arch };
                 ParseBaseConfig();
                 ParseGlmDsaConfig(arch);
@@ -191,15 +186,6 @@ namespace TensorSharp.Models
                 Console.WriteLine($"RoPE base={Config.RopeBase}, scale={Config.RopeScale}, eps={Config.Eps}");
 
                 int maxContextLength = ResolveConfiguredContextLength();
-                // Preserve the GGUF's raw metadata prefix during parsing, then expose
-                // the canonical family id to chat protocols and runtime capability checks.
-                if (IsFlashArchitecture(arch)) Config.Architecture = "glm5next";
-
-                if (directCuda)
-                {
-                    InitCudaExecutor(ggufPath, layerSplitDegree, maxContextLength);
-                    return;
-                }
 
                 if (NativeRequested(backend))
                 {
@@ -209,10 +195,10 @@ namespace TensorSharp.Models
                     return;
                 }
 
-                // glm5next now has a managed per-op path (GlmDsaModel.Glm5Next.cs): KDA
-                // linear attention and Sinkhorn hyper-connections both run in C#, so the
-                // pure-C# `cpu` backend serves this family too.
-                ParseGlm5NextConfig(arch, _numTrunkLayers);
+                // Every head splits into a NoPE and a RoPE part (the native executor
+                // refuses rope.dimension_count = 0 the same way).
+                if (_ropeDim <= 0)
+                    throw new InvalidDataException_GlmDsa("rope.dimension_count must be positive (a NoPE-only MLA is not supported).");
 
                 LoadWeights();
                 BuildLayerNames();
@@ -236,20 +222,12 @@ namespace TensorSharp.Models
                 InitCaches(initialCacheLength, maxContextLength);
                 AllocateScratch();
             }
-            catch (Exception error)
+            catch
             {
-                CleanupFailedConstruction(error);
+                CleanupFailedConstruction();
                 throw;
             }
         }
-
-        /// <summary>
-        /// glm5next's KDA recurrence cannot be rewound to an earlier position, so a
-        /// cached prefix is only reusable when the new prompt EXTENDS it exactly
-        /// (same contract as the retained Qwen hybrid GDN models). glm-dsa proper has no
-        /// recurrent state and keeps the base behaviour.
-        /// </summary>
-        public override bool SupportsKVCacheTruncation => !IsGlm5NextArch;
 
         /// <summary>
         /// The dtype a slot's MLA and indexer rows are actually allocated in: F16 in the
@@ -259,17 +237,17 @@ namespace TensorSharp.Models
         private KvCacheDtype CacheRowDtype => UsesNativeExecutor ? KvCacheDtype.F16 : KvCacheDtype.F32;
 
         /// <summary>
-        /// glm-dsa (MLA + DSA indexer) and glm5next (KDA + NoPE MLA + pooled indexer)
-        /// keep different state per position, so the architecture string leads. The MLA
-        /// row geometry, the indexer, the NextN cache layer, the KDA recurrence (glm5next,
-        /// per-op path only; the native executor parses it itself) and which executor
-        /// holds the rows all go in. Construction-time values only.
+        /// The architecture string leads; the MLA row geometry, the indexer, the NextN
+        /// cache layer and which executor holds the rows all go in. Construction-time
+        /// values only.
         /// </summary>
         public override string KVStateFingerprint =>
             $"glm|arch={Config.Architecture}|L={_numTrunkLayers}|nextn={_numNextnLayers}|mtp={_mtpLayer}|H={Config.NumHeads}" +
             $"|kvLora={_kvLoraRank}|rope={_ropeDim}|hk={_headDimK}|hv={_headDimV}" +
             $"|idx={_indexerHeads}x{_indexerHeadDim}k{_indexerTopK}:{KvStateFingerprints.Layout(_indexerFull)}" +
-            $"|kda={KvStateFingerprints.Layout(_layerIsRecurrent)}:h{_kdaHeads}d{_kdaHeadDim}c{_dConv}|hc={_hcMult}" +
+            // Once GLM-5.3 Flash's KDA and hyper-connection geometry (that family now runs on the shared runtime); kept
+            // as glm-dsa's literal values because persisted KV snapshots and prefix-cache exports are keyed by this string.
+            "|kda=-:h0d0c0|hc=0" +
             $"|exec={_exec?.Kind ?? "managed"}|dtype={CacheRowDtype.ToShortString()}";
 
         private int CountIndexerFull()
@@ -367,22 +345,6 @@ namespace TensorSharp.Models
         {
             var full = new bool[_numTrunkLayers];
 
-            if (IsFlashArchitecture(arch))
-            {
-                // GLM-5.3-Flash: attention.head_count_kv is a per-layer array,
-                // 0 on KDA (linear-attention) layers and 1 on MLA+DSA layers.
-                // Every MLA layer carries a full pooled indexer; KDA layers have
-                // none and never share a selection.
-                var kvh = _gguf.GetInt32Array($"{arch}.attention.head_count_kv")
-                          ?? ToInt32(_gguf.GetUint32Array($"{arch}.attention.head_count_kv"));
-                if (kvh != null)
-                {
-                    for (int i = 0; i < full.Length && i < kvh.Length; i++)
-                        full[i] = kvh[i] != 0;
-                    return full;
-                }
-            }
-
             int trainCtx = (int)_gguf.GetUint32($"{arch}.context_length", 0);
             bool pre52 = trainCtx > 0 && trainCtx < 1048576;
 
@@ -471,16 +433,6 @@ namespace TensorSharp.Models
 
             for (int l = 0; l < _numTrunkLayers; l++)
             {
-                // glm5next is KDA-recurrent on most of its trunk and only its
-                // full-attention layers carry MLA at all, so the absorbed tensors
-                // exist on roughly a quarter of them (GLM-5.3-Flash: 12 of 45,
-                // starting at layer 3). Demanding them everywhere is right for
-                // GLM-5.2, where every layer is MLA, but rejects a perfectly good
-                // 5.3 checkpoint at layer 0. _layerIsRecurrent is null for the
-                // non-glm5next families, which keeps their behaviour unchanged.
-                if (_layerIsRecurrent != null && l < _layerIsRecurrent.Length && _layerIsRecurrent[l])
-                    continue;
-
                 if (_wkB[l] == null || _wvB[l] == null)
                     throw new InvalidDataException_GlmDsa(
                         $"layer {l} is missing attn_k_b / attn_v_b. This build requires the MLA-absorbed " +
@@ -553,13 +505,8 @@ namespace TensorSharp.Models
             {
                 _kvCache[l] = new Tensor(_allocator, DType.Float32, initialSeqLen, _kvLoraRank);
                 InitializeCacheTensor(_kvCache[l]);
-                // NoPE MLA (glm5next) has no rope half, so there is no pe row to
-                // cache -- allocating it would be a zero-width tensor.
-                if (_ropeDim > 0)
-                {
-                    _kPeCache[l] = new Tensor(_allocator, DType.Float32, initialSeqLen, _ropeDim);
-                    InitializeCacheTensor(_kPeCache[l]);
-                }
+                _kPeCache[l] = new Tensor(_allocator, DType.Float32, initialSeqLen, _ropeDim);
+                InitializeCacheTensor(_kPeCache[l]);
                 if (l < _numTrunkLayers && _indexerFull[l])
                 {
                     _indexerCache[l] = new Tensor(_allocator, DType.Float32, initialSeqLen, _indexerHeadDim);
@@ -584,8 +531,7 @@ namespace TensorSharp.Models
             for (int l = 0; l < NumCacheLayers; l++)
             {
                 GrowCache(ref _kvCache[l], newCapacity, _kvLoraRank);
-                if (_kPeCache[l] != null)
-                    GrowCache(ref _kPeCache[l], newCapacity, _ropeDim);
+                GrowCache(ref _kPeCache[l], newCapacity, _ropeDim);
                 if (_indexerCache[l] != null)
                     GrowCache(ref _indexerCache[l], newCapacity, _indexerHeadDim);
             }
@@ -636,15 +582,8 @@ namespace TensorSharp.Models
             if (UsesNativeExecutor)
             {
                 ResetNative();
-                Glm5NextInvalidateSnapshot();
                 return;
             }
-
-            // glm5next carries recurrent KDA state alongside the attention cache;
-            // leaving it behind would silently condition the next sequence on this
-            // one, which no amount of KV clearing would show up as.
-            ResetKdaState();
-            Glm5NextInvalidateSnapshot();
 
             _cacheSeqLen = 0;
             _sharedTopKCount = 0;
@@ -668,8 +607,6 @@ namespace TensorSharp.Models
         {
             if (UsesNativeExecutor)
                 return ForwardNative(tokens);
-            if (IsGlm5Next)
-                return ForwardCoreGlm5Next(tokens);
 
             _forwardSw.Start();
             int seqLen = tokens.Length;
@@ -728,7 +665,7 @@ namespace TensorSharp.Models
             if (tokens == null || tokens.Length <= 1)
                 return ForwardCore(tokens);
 
-            // The whole-model executors (native and direct-CUDA) chunk the prompt into ubatches themselves.
+            // The whole-model native executor chunks the prompt into ubatches itself.
             if (UsesNativeExecutor)
                 return ForwardNative(tokens);
 
@@ -759,16 +696,6 @@ namespace TensorSharp.Models
         {
             if (tokens == null || tokens.Length == 0)
                 return;
-
-            if (IsGlm5Next)
-            {
-                // The glm5next block is hyper-connected and its attention may be
-                // KDA; DecoderBlock below is GLM-5.2's plain residual block.
-                _forwardSw.Start();
-                SpecForwardGlm5Next(tokens, null, null, allLogitsRows: false);
-                _forwardSw.Stop();
-                return;
-            }
 
             _forwardSw.Start();
             int seqLen = tokens.Length;

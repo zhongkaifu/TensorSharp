@@ -13,8 +13,8 @@
 // GGUF itself, spreads the layers across every visible GPU, keeps the MLA and
 // indexer caches device-resident, and submits ONE graph per ubatch. The
 // managed per-op path stays the reference implementation (and the only path
-// for the pure-C# `cpu` and direct-CUDA `cuda` backends), and
-// TS_GLM_NATIVE=0 selects it on a GGML backend for an A/B.
+// for the pure-C# `cpu` backend), and TS_GLM_NATIVE=0 selects it on a GGML
+// backend for an A/B.
 using System;
 using TensorSharp.GGML;
 using TensorSharp.Runtime;
@@ -23,12 +23,11 @@ namespace TensorSharp.Models
 {
     public partial class GlmDsaModel
     {
-        /// <summary>The whole-model executor (native ggml, or the direct-CUDA engine); null on the
-        /// managed per-op path.</summary>
+        /// <summary>The native ggml whole-model executor; null on the managed per-op path.</summary>
         private IGlmExecutor _exec;
         private readonly object _nativeSync = new object();
 
-        /// <summary>True when a whole-model executor drives this instance.</summary>
+        /// <summary>True when the native whole-model executor drives this instance.</summary>
         private bool UsesNativeExecutor => _exec != null;
         protected override bool ShardsWeightsInComponents => UsesNativeExecutor;
 
@@ -41,7 +40,8 @@ namespace TensorSharp.Models
         /// Keep the requested backend: the process-wide GGML backend may already be
         /// pinned by host startup or test discovery, and initializing CPU after CUDA
         /// is an error. The native executor owns multi-GPU placement; the managed
-        /// base never creates a second TP group or loads the native executor's weights.
+        /// base never creates a second TP group or loads the native executor's weights,
+        /// and no execution group (multi-node --tp-node-id/--tp-peers) is accepted.
         /// </summary>
         private static BackendType ValidateParallelism(BackendType backend, int tpDegree,
             ITensorParallelGroup tpGroup, int layerSplitDegree)
@@ -61,17 +61,15 @@ namespace TensorSharp.Models
         {
             if (tpDegree < 1) throw new ArgumentOutOfRangeException(nameof(tpDegree));
             if (layerSplitDegree < 1) throw new ArgumentOutOfRangeException(nameof(layerSplitDegree));
-            if (tpGroup is ILayerSplitGroup && layerSplitDegree != 1 && layerSplitDegree != tpGroup.Degree)
-                throw new ArgumentException("The explicit GLM layer-split degree disagrees with its execution group.");
-            if (layerSplitDegree > 1 && (tpDegree > 1 || (tpGroup != null && tpGroup is not ILayerSplitGroup)))
-                throw new ArgumentException("--layer-split and --tp cannot be combined.");
-            bool fixtureCpu = backend == BackendType.GgmlCpu && tpGroup is ILayerSplitGroup &&
-                Environment.GetEnvironmentVariable("TS_GLM_TP_OVERSUBSCRIBE") == "1";
-            if (layerSplitDegree > 1 && (!NativeRequested(backend) ||
-                (backend is not (BackendType.GgmlCuda or BackendType.GgmlVulkan) && !fixtureCpu)))
-                throw new NotSupportedException("GLM --layer-split requires the native ggml_cuda or ggml_vulkan executor; remove TS_GLM_NATIVE=0.");
             if (tpGroup != null)
-                ValidateNativeDistributedGroup(backend, tpDegree, tpGroup);
+                throw new NotSupportedException(
+                    "glm-dsa runs --tp and --layer-split inside its native executor on one host; it takes no execution group " +
+                    "(--tp-node-id/--tp-peers).");
+            if (layerSplitDegree > 1 && tpDegree > 1)
+                throw new ArgumentException("--layer-split and --tp cannot be combined.");
+            if (layerSplitDegree > 1 && (!NativeRequested(backend) ||
+                backend is not (BackendType.GgmlCuda or BackendType.GgmlVulkan)))
+                throw new NotSupportedException("GLM --layer-split requires the native ggml_cuda or ggml_vulkan executor; remove TS_GLM_NATIVE=0.");
             string shardOverride = Environment.GetEnvironmentVariable("TS_GLM_TP_SHARD");
             if (NativeRequested(backend) && tpDegree > 1 && shardOverride != null &&
                 (!int.TryParse(shardOverride, out int shards) || (shards & 3) == 0))
@@ -140,7 +138,7 @@ namespace TensorSharp.Models
             // --tp shards weights; --layer-split only changes whole-layer placement.
             int tp = tpDegree > 1 ? tpDegree : 1;
             _nativeTp = tp;
-            int nGpu = IsDistributedGlm ? GlmDistributedGroup.Degree : ResolveNativeGpuCount(tpDegree, layerSplitDegree);
+            int nGpu = ResolveNativeGpuCount(tpDegree, layerSplitDegree);
             int requested = nGpu;
             if (requested > 1 && backend is BackendType.GgmlCuda or BackendType.GgmlVulkan)
             {
@@ -167,11 +165,9 @@ namespace TensorSharp.Models
             // to allocate the first sequence slot.
             bool ctxIsHardLimit = ReadConfiguredContextOverride().HasValue;
 
-            IntPtr handle = IsDistributedGlm
-                ? LoadDistributedNative(ggufPath, backend, maxContext, nUbatch, nThreads)
-                : GgmlGlmNative.LoadModel(ggufPath, nGpu, maxContext, nUbatch, nThreads,
-                    ResolveCpuMoeLayers(), BackendRegistryName(backend), tp, ctxIsHardLimit,
-                    NativeMtpRequested());
+            IntPtr handle = GgmlGlmNative.LoadModel(ggufPath, nGpu, maxContext, nUbatch, nThreads,
+                ResolveCpuMoeLayers(), BackendRegistryName(backend), tp, ctxIsHardLimit,
+                NativeMtpRequested());
             if (handle == IntPtr.Zero)
                 throw NativeLoadRefused("glm", ggufPath,
                     "TS_GLM_NATIVE=0 selects the per-op path instead of the native executor.");
@@ -194,7 +190,6 @@ namespace TensorSharp.Models
         {
             lock (_nativeSync)
             {
-                _distributedNative?.ThrowIfAborted();
                 if (_logitsBuffer == null || _logitsBuffer.Length != Config.VocabSize)
                     _logitsBuffer = new float[Config.VocabSize];
                 BeforeGraphCall();
@@ -202,11 +197,7 @@ namespace TensorSharp.Models
                 try { ok = _exec.Forward(tokens, _logitsBuffer); }
                 finally { AfterGraphCall(); }
                 if (!ok)
-                {
-                    var error = new InvalidOperationException("glm-dsa native forward failed (see stderr).", _distributedNative?.Failure);
-                    _distributedNative?.Abort(error);
-                    throw error;
-                }
+                    throw new InvalidOperationException("glm-dsa native forward failed (see stderr).");
                 _cacheSeqLen = _exec.NPast;
                 return _logitsBuffer;
             }
@@ -225,10 +216,8 @@ namespace TensorSharp.Models
         /// <summary>
         /// The native executor rewinds by position only — the MLA and indexer
         /// caches are plain per-position rows, so dropping the tail is exact — but
-        /// it can still REFUSE: a target past the slot's head, any rewind on
-        /// glm5next other than to 0 or to the head (its KDA recurrence cannot go
-        /// back), or a slot whose KDA restore failed. The refusal is reported, never
-        /// swallowed. This used to be a void override, so the base
+        /// it can still REFUSE (a target past the slot's head). The refusal is
+        /// reported, never swallowed. This used to be a void override, so the base
         /// <see cref="ModelBase.TryTruncateKVCache"/> answered true with the head
         /// where it was, and the caller decoded the rest of the turn against
         /// positions it believed it had dropped.
@@ -275,36 +264,45 @@ namespace TensorSharp.Models
             }
             // One tiny forward allocates the scheduler's compute buffers so the
             // first real request does not pay for them mid-prompt.
-            Exception failure = null;
             try
             {
-                GlmDistributedGroup?.Barrier();
                 int bos = Tokenizer?.BosTokenId ?? 0;
                 ForwardNative(new[] { bos });
             }
             catch (Exception ex)
             {
-                failure = ex;
-                if (IsDistributedGlm) { _distributedNative?.Abort(ex); throw; }
                 Console.Error.WriteLine($"[glm] warmup forward failed: {ex.Message}");
             }
             finally
             {
-                if (!IsDistributedGlm || failure == null)
-                    try { ResetNative(); }
-                    catch (Exception error) { _distributedNative?.Abort(error); throw; }
+                ResetNative();
+            }
+        }
+
+        /// <summary>A constructor failure after the base class opened the GGUF: release what was built, keeping the
+        /// original error.</summary>
+        private void CleanupFailedConstruction()
+        {
+            try { Dispose(); }
+            catch
+            {
+                try { _exec?.Dispose(); } catch { }
+                try { base.Dispose(); } catch { }
+            }
+            finally
+            {
+                // A partially initialized derived resource must not keep the GGUF
+                // mapping alive if another cleanup step throws.
+                try { _gguf?.Dispose(); } catch { }
             }
         }
 
         public override void Dispose()
         {
-            VisionEncoder?.Dispose();
             lock (_nativeSync)
             {
                 _exec?.Dispose();
                 _exec = null;
-                GC.KeepAlive(_distributedReduce);
-                GC.KeepAlive(_distributedTransfer);
             }
 
             // The per-op path's caches are this model's own tensors; the base

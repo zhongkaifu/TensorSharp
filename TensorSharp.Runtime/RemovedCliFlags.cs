@@ -836,10 +836,32 @@ namespace TensorSharp.Runtime
             ("TS_DSV4_LOAD_DROP_CACHE", DeepSeekLoaderRemoved),
             ("TS_DSV4_WARM_PREAD", DeepSeekLoaderRemoved),
             ("TS_DSV4_MOE_MMAP", DeepSeekLoaderRemoved),
-            ("TS_DSV4_LOAD_THREADS", "it was renamed TS_LOAD_THREADS (one name for every family's weight uploader)."),
-            ("TS_DSV4_LOAD_CHUNK_MB", "it was renamed TS_LOAD_CHUNK_MB (one name for every family's weight uploader)."),
-            ("TS_DSV4_LOAD_STATS", "it was renamed TS_LOAD_STATS (one name for every family's weight uploader)."),
+            ("TS_DSV4_LOAD_THREADS", DirectCudaUploaderRemoved),
+            ("TS_DSV4_LOAD_CHUNK_MB", DirectCudaUploaderRemoved),
+            ("TS_DSV4_LOAD_STATS", DirectCudaUploaderRemoved),
+            // GLM-5.3 Flash's legacy engines (the managed per-op path, the native whole-model graph's g5n code, the direct-CUDA
+            // engine), replaced by the shared decoder runtime (docs/design/glm53flash-unified.md §9). The other TS_GLM_*
+            // variables stay: glm-dsa's native executor still reads them (GLM-5.3 Flash ignores them).
+            ("TS_GLM_PERF",
+                "the direct-CUDA GLM-5.3 Flash engine that timed its stages was removed; GLM-5.3 Flash runs on the shared "
+                + "decoder runtime (--backend cuda on its CUDA graph executor: TS_CUDA_PROFILE; GGML backends: TS_GGML_NODE_PROFILE)."),
+            ("TS_GLM_GRAPHS",
+                "the direct-CUDA GLM-5.3 Flash engine that captured its decode steps was removed; GLM-5.3 Flash runs on the "
+                + "shared decoder runtime, whose executors capture and cache their own graphs."),
+            ("TS_KDA_SCAN_R4",
+                "the direct-CUDA GLM-5.3 Flash engine whose KDA scan it selected was removed; GLM-5.3 Flash runs on the shared "
+                + "decoder runtime, whose executors run the KDA scan they measured fastest on the device."),
+            ("TS_LOAD_THREADS", DirectCudaUploaderRemoved),
+            ("TS_LOAD_CHUNK_MB", DirectCudaUploaderRemoved),
+            ("TS_LOAD_STATS", DirectCudaUploaderRemoved),
+            ("TS_GLM_TP_GRAPH_OPTIMIZE",
+                "it tuned GLM-5.3 Flash's segmented tensor-parallel graphs in the native GLM executor, which were removed; "
+                + "GLM-5.3 Flash's --tp runs on the shared decoder runtime, and glm-dsa's --tp never used those graphs."),
         };
+
+        private const string DirectCudaUploaderRemoved =
+            "the direct-CUDA engines' weight uploader (CudaWeightArena) that read it was removed with the last of them, GLM-5.3 "
+            + "Flash's; every family loads on the shared decoder runtime, whose loader sizes its own reads.";
 
         private const string DeepSeekLegacyRemoved =
             "DeepSeek V4 / V4.1 run on the shared decoder runtime on every backend; the legacy DeepSeek engines that read "

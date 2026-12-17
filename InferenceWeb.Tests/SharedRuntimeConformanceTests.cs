@@ -72,11 +72,14 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         // DeepSeek V4.1's sliding-window and compressor rings, sparse attention, hyper-connections and Engram bound its rewinds;
         // its suites lap the rings on purpose.
         ["deepseek41"] = typeof(DeepSeek41RuntimeConformanceTests),
+        // GLM-5.3 Flash's KDA layers rewind only to their length or to zero; its checkpoint is its own (KDA, NoPE MLA with the
+        // pooled indexer, Sinkhorn hyper-connections, the clamped sigmoid MoE).
+        ["glm5next"] = typeof(Glm5NextRuntimeConformanceTests),
     };
 
     /// <summary>Shared-runtime families that run whole-forward graphs only (StandardDecoderModel.RequiresGraphs): their
     /// dedicated suite has no per-op path to compare the graphs with. A family leaves the list when it gains one.</summary>
-    public static readonly IReadOnlySet<string> GraphOnlyFamilies = new HashSet<string>(StringComparer.Ordinal) { "inkling2", "raon1nano", "gemma4", "diffusion-gemma", "nemotron_h", "gptoss", "qwen4exp", "deepseek41" };
+    public static readonly IReadOnlySet<string> GraphOnlyFamilies = new HashSet<string>(StringComparer.Ordinal) { "inkling2", "raon1nano", "gemma4", "diffusion-gemma", "nemotron_h", "gptoss", "qwen4exp", "deepseek41", "glm5next" };
 
     /// <summary>The mechanism test of routed experts on the host, which a dedicated suite of a dense family (no routed experts)
     /// does not declare.</summary>

@@ -118,33 +118,25 @@
     <ReferenceNativeSymbol Include="TSGgml_GetTensorParallelDegree" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetVulkanDeviceCount" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetVulkanDeviceDescription" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GlmClearVisionRows" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmCtxSize" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmForward" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmForwardBatchedDecode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmFree" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmHasMtp" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmHiddenSize" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GlmKdaStateCapture" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GlmKdaStateRestore" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmLoadModel" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GlmLoadModelDistributed" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GlmLoadModelLayerPipeline" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmMtpCatchUp" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmMtpDraftStep" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmNPast" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GlmQueueVisionRows" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmReset" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmResetChecked" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmRewind" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmSetActiveSlot" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GlmSetPipelineDriver" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmSetReclaimableSlots" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmSlotAlloc" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmSlotFree" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmSpecForward" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmTakeReclaimedSlots" SymbolType="Function" />
-    <ReferenceNativeSymbol Include="TSGgml_GlmVisionEncoderF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmVocabSize" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphAlias" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphCausalMasks" SymbolType="Function" />
@@ -298,6 +290,7 @@
     <ReferenceNativeSymbol Include="TSGgml_PleUvaRelease" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PrefaultHostSpans" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PreloadQuantizedWeight" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_PreloadWeightFilePieces" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PreloadWeightFiles" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoEFFNHostExpertsF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeGroupedStreamCalls" SymbolType="Function" />
@@ -310,6 +303,8 @@
     <ReferenceNativeSymbol Include="TSGgml_QwenTeTrunk" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_QwenVaeAttention" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_QwenVaeRun" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_ReadRankDeviceCopy" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_CudaGraphCensus" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RecreateBackend" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ReduceLastDimF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RegisterOffloadable" SymbolType="Function" />
@@ -351,6 +346,8 @@
     <ReferenceNativeSymbol Include="TSGgml_TensorParallelInitLoopback" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TensorParallelMatmul" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TensorParallelSetGlobalGeometry" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_TestStageStagingCap" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_TestStageStagingCensus" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TranscodeBonsaiToQ2_0" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_UnaryF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_UnregisterPinnedHostBuffer" SymbolType="Function" />
@@ -361,5 +358,6 @@
     <ReferenceNativeSymbol Include="TSGgml_WanVaeEncode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ZeroDeviceCopies" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ZeroCachedCudaCopies" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_ZeroExistingDeviceCopies" SymbolType="Function" />
   </ItemGroup>
 </Project>

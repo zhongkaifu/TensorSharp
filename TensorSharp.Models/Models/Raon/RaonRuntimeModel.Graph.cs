@@ -239,19 +239,18 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- RDA (Raon Delta Attention)
 
-        private bool InPlaceRecurrentState => GraphExecutor?.Capabilities.InPlaceStateAlias == true;
-
         /// <summary>
         /// One RDA layer over every sequence of the step: <c>attn_qkv · x</c> = q|k|v|g; the causal conv and SiLU over q|k|v
         /// (the window the state's raw rows), L2-normed q and k; the per-channel log decay
         /// <c>bound · sigmoid(ssm_f_b · f_a + dt)</c>; the erase gate beta = sigmoid(b) and the write gate folded into the
-        /// values (<c>v · sigmoid(w) / sigmoid(b)</c>, in log space); the gated delta rule; then
-        /// <c>RMSNorm_head(out) · sigmoid(g)</c> through <c>attn_output</c>.
+        /// values (<c>v · sigmoid(w) / sigmoid(b)</c>, in log space); the gated delta rule (the shared
+        /// <see cref="StandardDecoderModel.DeltaRuleSnapshots"/>); then <c>RMSNorm_head(out) · sigmoid(g)</c> through
+        /// <c>attn_output</c>.
         /// </summary>
         protected override int EmitRecurrentMixer(GraphStep step, int layer, int normed)
         {
             RaonSpec p = Spec;
-            int heads = p.RdaHeads, d = p.RdaDim, rows = step.Rows, rank = p.DecayRank, convRows = p.ConvKernel - 1;
+            int heads = p.RdaHeads, d = p.RdaDim, rows = step.Rows, rank = p.DecayRank;
             long inner = p.RdaInner, channels = p.RdaChannels;
             string qkvName = LayerName(layer, "attn_qkv.weight"), fName = LayerName(layer, "ssm_f_a.weight");
             int qkvAll = step.MatMulRows(qkvName, 0, channels, normed);                                       // [channels, rows]
@@ -267,77 +266,27 @@ namespace TensorSharp.Models
                 step.Op(GraphOp.Softplus, step.Op(GraphOp.Neg, erase)), step.Op(GraphOp.Softplus, step.Op(GraphOp.Neg, write))));
             int convW = step.Weight(LayerName(layer, "ssm_conv1d.weight"));                                  // [kernel, channels]
             int ssmNorm = step.Weight(LayerName(layer, "ssm_norm.weight"));
-            long stateFloats = (long)d * d * heads;
-            bool viaBacking = InPlaceRecurrentState;
 
             int output = -1;
             for (int s = 0; s < step.Sequences; s++)
             {
                 int count = step.Counts[s];
                 long first = step.First[s];
-                var state = (Qwen35RuntimeModel.DeviceGdnState)step.SequenceState(s, layer);
                 int Rows(int all, long width) => step.Sequences == 1 ? all : step.Cont(step.View2(all, width, count, width * F, first * width * F));
                 int qkv = Rows(qkvAll, channels), gate = Rows(gateAll, inner);
-                int window = step.State(state.Conv, GraphFormat.F32, convRows, channels);
-                // A verify window leaves the live state and conv window alone: the commit sets them from its buffers.
-                bool keep = step.RecurrentSnapshots && count > 1;
-
-                int convIn = step.Op(GraphOp.Concat, [window, step.Transpose(qkv)], [0]);   // [convRows + count, channels]
-                int conv = step.Op(GraphOp.Silu, step.Op(GraphOp.SsmConv, convIn, convW));                               // [channels, count]
-                long token = channels * F, all = channels * count * F;
-                int q4 = step.Cont(step.View4(conv, d, heads, count, 1, d * F, token, all, 0));
-                int k4 = step.Cont(step.View4(conv, d, heads, count, 1, d * F, token, all, inner * F));
-                int v4 = step.Cont(step.View4(conv, d, heads, count, 1, d * F, token, all, 2 * inner * F));
-                q4 = step.L2Norm(q4, d, L2Eps);
-                k4 = step.L2Norm(k4, d, L2Eps);
-                v4 = step.Op(GraphOp.Mul, v4, step.Reshape(Rows(ratioAll, heads), 1, heads, count, 1));
-                int g4 = step.Reshape(Rows(logDecay, inner), d, heads, count, 1);
-                int b4 = step.Reshape(Rows(betaAll, heads), 1, heads, count, 1);
-
-                int backing = -1, s4;
-                if (viaBacking)
+                int y = _deltaRule.Emit(step, s, layer, qkv, convW, heads, d, conv =>
                 {
-                    backing = step.State(state.Backing, GraphFormat.F32, state.StateOffset + stateFloats);
-                    s4 = step.View4(backing, d, d, heads, 1, d * F, (long)d * d * F, stateFloats * F, state.StateOffset * F);
-                }
-                else
-                {
-                    s4 = step.Reshape(step.State(state.Ssm, GraphFormat.F32, d, d, heads), d, d, heads, 1);
-                }
-
-                int verify = -1;
-                if (keep)
-                {
-                    if (state.EnsureSpecBuffers(count)) NoteGraphBindingsChanged();
-                    verify = step.State(state.Verify, GraphFormat.F32, state.SnapshotCapacity * (state.RowFloats + stateFloats));
-                }
-                else
-                {
-                    step.Effect(step.Op(GraphOp.Cpy, step.View2(convIn, convRows, channels, (convRows + count) * F, count * F), window));
-                }
-                int gdn = step.Op(GraphOp.GatedDeltaNet, [q4, k4, v4, g4, b4, s4], [keep ? count : 1]);
-                if (keep)
-                {
-                    // [rows' outputs | state after the last row | state a row before | ...] into the verify buffer, and the
-                    // window's conv inputs into the history the commit reads.
-                    long total = inner * count + stateFloats * count;
-                    int fallback = step.Op(GraphOp.Cpy, step.View2(gdn, total, 1, total * F, 0), step.View2(verify, total, 1, total * F, 0));
-                    step.Alias(gdn, verify, 0, fallback);
-                    int history = step.State(state.ConvHistory, GraphFormat.F32, convRows + state.SnapshotCapacity, channels);
-                    step.Effect(step.Op(GraphOp.Cpy, convIn, step.View2(history, convRows + count, channels, (convRows + count) * F, 0)));
-                }
-                else
-                {
-                    int newState = step.Op(GraphOp.View, stackalloc[] { gdn },
-                        [4, d, d, heads, 1, d * F, (long)d * d * F, stateFloats * F, inner * count * F]);
-                    int copy = step.Op(GraphOp.Cpy, newState, s4);
-                    if (viaBacking && count == 1)
-                        step.Alias(gdn, backing, (state.BackingRows - 1) * state.RowFloats * F, copy);
-                    else
-                        step.Effect(copy);
-                }
-
-                int y = step.Reshape(step.Cont(step.View2(gdn, inner, count, inner * F, 0)), d, heads, count);
+                    long token = channels * F, all = channels * count * F;
+                    int q4 = step.Cont(step.View4(conv, d, heads, count, 1, d * F, token, all, 0));
+                    int k4 = step.Cont(step.View4(conv, d, heads, count, 1, d * F, token, all, inner * F));
+                    int v4 = step.Cont(step.View4(conv, d, heads, count, 1, d * F, token, all, 2 * inner * F));
+                    q4 = step.L2Norm(q4, d, L2Eps);
+                    k4 = step.L2Norm(k4, d, L2Eps);
+                    v4 = step.Op(GraphOp.Mul, v4, step.Reshape(Rows(ratioAll, heads), 1, heads, count, 1));
+                    int g4 = step.Reshape(Rows(logDecay, inner), d, heads, count, 1);
+                    int b4 = step.Reshape(Rows(betaAll, heads), 1, heads, count, 1);
+                    return (q4, k4, v4, g4, b4);
+                });
                 int gated = step.Op(GraphOp.Mul, step.RmsNorm(y, ssmNorm, Config.Eps),
                     step.Op(GraphOp.Sigmoid, step.Reshape(gate, d, heads, count)));
                 int part = step.Reshape(gated, inner, count);
@@ -348,64 +297,10 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- verify windows
 
-        protected override void OnGraphCacheCleared()
-        {
-            foreach (IGraphPlan g in _commitGraphs.Values) g.Dispose();
-            _commitGraphs.Clear();
-        }
+        protected override void OnGraphCacheCleared() => _deltaRule?.Clear();
 
         /// <summary>The active request's RDA states after <paramref name="kept"/> rows of the last <paramref name="rows"/>-row
         /// verify, copied from its verify buffers (0 rows: the live states are still the ones before the window).</summary>
-        protected override void CommitRecurrentPrefix(int kept, int rows)
-        {
-            if (kept == 0) return;
-            IntPtr key = IntPtr.Zero;
-            for (int layer = 0; layer < Config.NumLayers && key == IntPtr.Zero; layer++)
-                if (Spec.IsRda[layer] && ActiveRecurrentState(layer) is Qwen35RuntimeModel.DeviceGdnState first && first.Verify != null)
-                    key = StateIdentity(first.Verify);
-            if (key == IntPtr.Zero) return;
-            if (!_commitGraphs.TryGetValue((key, kept, rows), out IGraphPlan plan))
-            {
-                plan = CompileForDevice(BuildCommitProgram(kept, rows), 0, 0);
-                _commitGraphs[(key, kept, rows)] = plan;
-            }
-            if (!plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty))
-                throw new InvalidOperationException($"{Config.Architecture} recurrent-state commit failed: {plan.LastError}");
-        }
-
-        /// <summary>Per RDA layer: the state after the kept rows from the verify buffer, and the conv window after them from
-        /// the window's history.</summary>
-        private GraphProgram BuildCommitProgram(int kept, int rows)
-        {
-            var g = new GraphProgramBuilder(record: true);
-            RaonSpec p = Spec;
-            int d = p.RdaDim;
-            for (int layer = 0; layer < Config.NumLayers; layer++)
-            {
-                if (!Spec.IsRda[layer] || ActiveRecurrentState(layer) is not Qwen35RuntimeModel.DeviceGdnState state || state.Verify == null) continue;
-                long stateFloats = state.StateFloats, stateBytes = stateFloats * F;
-                int cap = state.SnapshotCapacity, convRows = state.ConvRows, channels = state.Channels;
-                int verify = Leaf(g, state.Verify, cap * (state.RowFloats + stateFloats));
-                long from = state.RowFloats * rows + (rows - kept) * stateFloats;
-                int source = g.Op(GraphOp.View, [verify], [1, stateFloats, 1, 1, 1, stateBytes, 0, 0, from * F]);
-                int target = InPlaceRecurrentState
-                    ? g.Op(GraphOp.View, stackalloc[] { Leaf(g, state.Backing, state.StateOffset + stateFloats) },
-                        [1, stateFloats, 1, 1, 1, stateBytes, 0, 0, state.StateOffset * F])
-                    : g.Op(GraphOp.Reshape, [Leaf(g, state.Ssm, d, d, state.Ssm.Sizes[0])], [stateFloats]);
-                g.Effect(g.Op(GraphOp.Cpy, source, target));
-                int history = Leaf(g, state.ConvHistory, convRows + cap, channels);
-                long pitch = convRows + rows;   // the window wrote its conv inputs at its own pitch
-                int window = g.Op(GraphOp.View, [history], [2, convRows, channels, 1, 1, pitch * F, 0, 0, kept * F]);
-                g.Effect(g.Op(GraphOp.Cpy, window, Leaf(g, state.Conv, convRows, channels)));
-            }
-            return g.ToProgram(replayable: true, reorder: false);
-        }
-
-        private int Leaf(GraphProgramBuilder g, Tensor t, params long[] ne)
-            => g.Leaf(GraphLeafRole.State, GraphFormat.F32, ne, StateIdentity(t), t.Storage.ByteLength, handle: t);
-
-        private IntPtr StateIdentity(Tensor t) => GraphExecutor.Capabilities.BindsHostPointers
-            ? TensorComputePrimitives.GetStoragePointer(t)
-            : GraphIdentity.Of(t.Storage, t.StorageOffset);
+        protected override void CommitRecurrentPrefix(int kept, int rows) => _deltaRule.Commit(kept, rows);
     }
 }

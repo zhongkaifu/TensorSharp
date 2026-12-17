@@ -28,7 +28,7 @@ public sealed class ServingContractConformanceTests
     internal static readonly HashSet<string> LegacyBespokeFamilies = new(StringComparer.Ordinal)
     {
         "muse-spark",
-        "glm-dsa", "glm5next", "minimax-m3",
+        "glm-dsa", "minimax-m3",
         // Audio pipelines (speech recognition, speech synthesis, music): like the image and video
         // families they generate media rather than decode steps, so the decoder runtime does not apply.
         "whisper", "kokoro", "ace-step-1.5",
@@ -56,13 +56,6 @@ public sealed class ServingContractConformanceTests
         "glm-dsa: ContinuousBatching@cpu",
         "glm-dsa: HybridParallel@ggml_cuda",
         "glm-dsa: HybridParallel@ggml_vulkan",
-        "glm5next: ContinuousBatching@cpu",
-        "glm5next: ContinuousBatching@cuda",
-        "glm5next: ExpertOffload@cuda",
-        "glm5next: HybridParallel@cuda",
-        "glm5next: HybridParallel@ggml_cuda",
-        "glm5next: HybridParallel@ggml_vulkan",
-        "glm5next: TensorParallel@cuda",
         // Inkling 2 (milestone 1) runs on one device with its experts resident: its loop, depth-mixed stream and own expert
         // path have no placement or host-expert route yet (docs/design/inkling2-on-shared-runtime.md).
         "inkling2: ExpertOffload@ggml_cuda",

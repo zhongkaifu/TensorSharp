@@ -310,6 +310,57 @@ public class CudaBackendTests
         Assert.Equal(expected, actual);
     }
 
+    /// <summary>Strided F32 copies of one group of narrow rows (a recurrent conv window's columns of every channel: rows of 3 of
+    /// 4 floats, either way, and odd pitches and offsets) copy one thread an element (CudaStorage.TryCopyDeviceFromNarrowRowsF32),
+    /// bit for bit the host copy's.</summary>
+    [CudaTheory]
+    [InlineData(24576, 4, 0, 3, true)]
+    [InlineData(24576, 4, 1, 3, true)]
+    [InlineData(24576, 4, 0, 3, false)]
+    [InlineData(301, 7, 2, 5, true)]
+    [InlineData(301, 7, 2, 5, false)]
+    [InlineData(64, 130, 3, 127, true)]
+    public void CudaStridedCopy_NarrowF32Rows_MatchHostReference(int rows, int pitch, int offset, int inner, bool gather)
+    {
+        using var allocator = new CudaAllocator();
+        var source = new float[rows * pitch];
+        // Distinct finite bit patterns (the exponent never all ones).
+        for (int i = 0; i < source.Length; i++) source[i] = BitConverter.Int32BitsToSingle((int)((uint)i * 2654435761u & 0x7f7fffffu));
+        using var wide = new Tensor(allocator, DType.Float32, rows, pitch);
+        wide.SetElementsAsFloat(source);
+        var expected = new float[rows * inner];
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < inner; c++) expected[r * inner + c] = source[r * pitch + offset + c];
+        float[] got;
+        if (gather)
+        {
+            using Tensor view = wide.Narrow(1, offset, inner);
+            using Tensor dense = Ops.NewContiguous(view);
+            got = dense.GetElementsAsFloat(rows * inner);
+        }
+        else
+        {
+            // Dense rows written into the strided columns of a second wide tensor; the columns outside them keep their values.
+            using var dense = new Tensor(allocator, DType.Float32, rows, inner);
+            dense.SetElementsAsFloat(expected);
+            using var target = new Tensor(allocator, DType.Float32, rows, pitch);
+            target.SetElementsAsFloat(source);
+            using (Tensor columns = target.Narrow(1, offset, inner))
+                Ops.Copy(columns, dense);
+            float[] all = target.GetElementsAsFloat(rows * pitch);
+            got = new float[rows * inner];
+            for (int r = 0; r < rows; r++)
+            {
+                for (int c = 0; c < pitch; c++)
+                    if (c < offset || c >= offset + inner)
+                        Assert.Equal(BitConverter.SingleToInt32Bits(source[r * pitch + c]), BitConverter.SingleToInt32Bits(all[r * pitch + c]));
+                Array.Copy(all, r * pitch + offset, got, r * inner, inner);
+            }
+        }
+        for (int i = 0; i < expected.Length; i++)
+            Assert.True(BitConverter.SingleToInt32Bits(expected[i]) == BitConverter.SingleToInt32Bits(got[i]), $"element {i}");
+    }
+
     /// <summary>An Int32 broadcast (rotary positions repeated per head: a zero source stride) copies on the device. It had
     /// fallen to the element-by-element host copy on every attention layer of every direct-CUDA decode step, and inside a
     /// recorded decode step that host copy replayed the recording's positions.</summary>

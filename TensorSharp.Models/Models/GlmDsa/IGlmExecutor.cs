@@ -10,15 +10,14 @@ using TensorSharp.GGML;
 namespace TensorSharp.Models
 {
     /// <summary>
-    /// A GLM whole-model executor: the native ggml executor (<c>--backend ggml_cuda</c>,
-    /// <c>ggml_vulkan</c>, ...) or the direct-CUDA engine (GLM-5.3-Flash on <c>--backend cuda</c>).
-    /// Both keep every weight and cache themselves and share one contract, so the model's slot,
-    /// prefix-cache and batched-decode logic runs unchanged on either. Forward, reset, rewind and
+    /// The glm-dsa whole-model executor: the native ggml executor (<c>--backend ggml_cuda</c>,
+    /// <c>ggml_vulkan</c>, ...), which keeps every weight and cache itself; the model's slot,
+    /// prefix-cache and batched-decode logic runs over this contract. Forward, reset, rewind and
     /// the head act on the ACTIVE slot.
     /// </summary>
     internal interface IGlmExecutor : IDisposable
     {
-        /// <summary>"native" or "cuda", for the KV-state fingerprint and diagnostics.</summary>
+        /// <summary>"native", for the KV-state fingerprint and diagnostics.</summary>
         string Kind { get; }
         int VocabSize { get; }
         int ContextSize { get; }
@@ -31,8 +30,7 @@ namespace TensorSharp.Models
         bool Forward(int[] tokens, float[] logitsOut);
         /// <summary>Empty the active slot; true when it is usable at position 0.</summary>
         bool ResetChecked();
-        /// <summary>Move the active slot's head back; false when refused (glm5next reaches only its
-        /// head or 0).</summary>
+        /// <summary>Move the active slot's head back; false when refused (a target past the head).</summary>
         bool Rewind(int nPast);
 
         /// <summary>A new, empty slot, not made active; -1 when the devices are full.</summary>
@@ -47,18 +45,10 @@ namespace TensorSharp.Models
         /// <summary>One token for each of several slots at their heads; false when declined.</summary>
         bool ForwardBatchedDecode(int[] slots, int[] tokens, int[] positions, float[] logits);
 
-        /// <summary>Projected vision rows overriding the embeddings of the next Forward's tokens from
-        /// <paramref name="index"/> on.</summary>
-        bool QueueVisionRows(float[] rows, int nRows, int index);
-        void ClearVisionRows();
-
         // ---- NextN/MTP speculative decoding (executors without a draft block decline) ----
         bool SpecForward(int[] tokens, float[] hOut, float[] logitsOut, bool allLogitsRows);
         bool DraftStep(int token, float[] hPrev, int pos, float[] logitsOut, float[] hOut);
         bool DraftCatchUp(int[] tokens, float[] hRows, int startPos);
-        bool KdaStateCapture();
-        /// <summary>Restore the snapshot into the active slot; its position, or -1.</summary>
-        int KdaStateRestore();
     }
 
     /// <summary>The native ggml executor behind <see cref="IGlmExecutor"/>.</summary>
@@ -84,15 +74,11 @@ namespace TensorSharp.Models
         public int TakeReclaimedSlots(int[] buffer) => GgmlGlmNative.TakeReclaimedSlots(_handle, buffer);
         public bool ForwardBatchedDecode(int[] slots, int[] tokens, int[] positions, float[] logits)
             => GgmlGlmNative.ForwardBatchedDecode(_handle, slots, tokens, positions, logits);
-        public bool QueueVisionRows(float[] rows, int nRows, int index) => GgmlGlmNative.QueueVisionRows(_handle, rows, nRows, index);
-        public void ClearVisionRows() => GgmlGlmNative.ClearVisionRows(_handle);
         public bool SpecForward(int[] tokens, float[] hOut, float[] logitsOut, bool allLogitsRows)
             => GgmlGlmNative.SpecForward(_handle, tokens, hOut, logitsOut, allLogitsRows);
         public bool DraftStep(int token, float[] hPrev, int pos, float[] logitsOut, float[] hOut)
             => GgmlGlmNative.DraftStep(_handle, token, hPrev, pos, logitsOut, hOut);
         public bool DraftCatchUp(int[] tokens, float[] hRows, int startPos) => GgmlGlmNative.DraftCatchUp(_handle, tokens, hRows, startPos);
-        public bool KdaStateCapture() => GgmlGlmNative.KdaStateCapture(_handle);
-        public int KdaStateRestore() => GgmlGlmNative.KdaStateRestore(_handle);
 
         public void Dispose()
         {

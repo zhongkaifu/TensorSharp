@@ -66,7 +66,7 @@
   "catalog.lfm3Omni.notes": "Liquid のオムニモデルです。画像・動画・音声を入力し、テキストを出力します。思考モードはありません。必須のプロジェクターには音声生成器も含まれます。「返答を読み上げ」をオンにすると、返答を生成しながら聞き、繰り返し再生し、音声を保存できます。 カタログのメタデータは確認済みです。TensorAgent での推論は未検証です。",
   "catalog.extended.deepseek41.notes": "UD-Q2_K_XL の 7 分割モデルで、Q5_K Engram を内蔵しています。オプションの BF16 mmproj で画像を理解できます。オプションの Q8_0 DSpark ドラフトモデルで投機的デコーディングを利用できます。完全な重みを使った TensorAgent での推論は未検証です。",
   "catalog.extended.glm.notes": "テキスト専用で、全分割ファイルが必要です。NextN は内蔵され、追加ダウンロードは不要です。GLM 5.3 の NextN は単一デバイスまたは層分割が必要です。アプリの既定値は n-gram 推測です。 カタログのメタデータは確認済みです。TensorAgent での推論は未検証です。",
-  "catalog.extended.glmFlash.notes": "全分割ファイルが必要です。GLM-OCR 視覚プロジェクターは任意です。別体の NextN/MTP ブロックには対応していません。 カタログのメタデータは確認済みです。TensorAgent での推論は未検証です。",
+  "catalog.extended.glmFlash.notes": "全分割ファイルが必要です。GLM-OCR 視覚プロジェクターは任意です。 カタログのメタデータは確認済みです。TensorAgent での推論は未検証です。",
   "catalog.extended.diffusionGemma.notes": "拡散によってテキストを生成します。公開元の任意の safetensors 分割ファイルで視覚機能を追加できます。音声、動画、ツール呼び出しには対応していません。 カタログのメタデータは確認済みです。TensorAgent での推論は未検証です。",
   "catalog.extended.wanText.notes": "テキストから音声なしの動画を生成します。必要な UMT5 テキストエンコーダーと対応する Wan 2.1 VAE を含みます。 カタログのメタデータは確認済みです。TensorAgent での推論は未検証です。",
   "catalog.extended.wanBase.notes": "テキストや画像から音声なしの動画を生成する基本モデルです。完全な生成スケジュールは Turbo より大幅に遅くなります。Wan 2.2 VAE と UMT5 を含みます。 カタログのメタデータは確認済みです。TensorAgent での推論は未検証です。",

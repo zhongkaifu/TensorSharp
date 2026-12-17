@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../../InferenceWeb.Tests/GlmDsaSyntheticModelBuilder.cs" Link="GlmDsaSyntheticModelBuilder.cs" />
+    <Compile Include="../../../InferenceWeb.Tests/QwenVLSyntheticMmprojBuilder.cs" Link="QwenVLSyntheticMmprojBuilder.cs" />
   </ItemGroup>
 </Project>

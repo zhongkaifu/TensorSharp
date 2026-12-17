@@ -167,7 +167,7 @@ namespace TensorSharp.Models
         {
             int gate = DelayedGate(step);
             if (gate < 0) throw new InvalidOperationException($"{Family}: the drafter's head has no gate from its last block.");
-            return HcPre(step, step.Reshape(step.Cont(stream), Config.HiddenSize, _hc, step.Rows), gate);
+            return _sinkhorn.Collapse(step, stream, gate);
         }
 
         /// <summary>
@@ -328,7 +328,7 @@ namespace TensorSharp.Models
             int pre = HcGates(step, layer, stream, site, out context);
             int rows = step.Rows;
             int weights = previous >= 0 ? previous : MeanGate(step, rows);
-            int collapsed = HcPre(step, step.Reshape(step.Cont(stream), Config.HiddenSize, _hc, rows), weights);   // [n, rows]
+            int collapsed = _sinkhorn.Collapse(step, stream, weights);   // [n, rows]
             frame.DelayedGate = pre;
             frame.LastContext = context;
             return step.RmsNorm(collapsed, LayerName(layer, $"{(site == BlockSite.Mixer ? "attn" : "ffn")}_norm.weight"));
@@ -347,7 +347,7 @@ namespace TensorSharp.Models
         {
             int gate = DelayedGate(step);
             if (gate < 0) throw new InvalidOperationException($"{Family}: the head has no gate from the last block.");
-            int collapsed = HcPre(step, step.Reshape(step.Cont(stream), Config.HiddenSize, _hc, step.Rows), gate);
+            int collapsed = _sinkhorn.Collapse(step, stream, gate);
             return step.RmsNorm(collapsed, "output_norm.weight");
         }
 
