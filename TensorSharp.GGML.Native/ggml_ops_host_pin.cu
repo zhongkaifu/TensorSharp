@@ -33,8 +33,20 @@
 //   * every failure is non-fatal — the caller just gets the pageable copy.
 //
 // TS_HOST_MOE_PIN=0 disables it, TS_HOST_MOE_PIN_MAX_MB overrides the budget.
+//
+// Some drivers refuse to register a mapping the process cannot write (NVIDIA
+// 595.112.07 on Linux 6.8: cudaErrorNotSupported for every read-only file
+// mapping, even with cudaHostRegisterReadOnly). There the GGUF mapping is
+// remapped in place as a writable private mapping of the same file
+// (tsg::host_mapping_make_registrable), which registers read-only - and the
+// kernel copies every page it locks into anonymous memory (a long-term pin of
+// a private mapping's page-cache page unshares it). The copies are the locked
+// bytes the budget counts, and they go with their locks
+// (tsg::host_mapping_drop_copies): unregistered alone they would stay until the
+// mapping goes.
 
 #include "ggml_ops_internal.h"
+#include "tsg_host_mapping.h"
 
 #include <cuda_runtime.h>
 
@@ -44,6 +56,15 @@
 #include <algorithm>
 #include <map>
 #include <mutex>
+#include <string>
+#include <vector>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace
 {
@@ -144,6 +165,184 @@ namespace
         return 0;
     }
 
+#ifdef __linux__
+    // One mapping of /proc/self/maps.
+    struct Mapping
+    {
+        std::uintptr_t start = 0, end = 0;
+        unsigned long long offset = 0, inode = 0;
+        bool writable = false, shared = false;
+        std::string path;
+    };
+
+    // The mappings overlapping [base, end), in address order.
+    std::vector<Mapping> mappings_over(std::uintptr_t base, std::uintptr_t end)
+    {
+        std::vector<Mapping> found;
+        FILE* f = std::fopen("/proc/self/maps", "re");
+        if (f == nullptr)
+            return found;
+        char* line = nullptr;
+        std::size_t cap = 0;
+        while (getline(&line, &cap, f) > 0)
+        {
+            unsigned long s = 0, e = 0;
+            unsigned long long offset = 0, inode = 0;
+            unsigned major = 0, minor = 0;
+            char perms[8] = { 0 };
+            int consumed = 0;
+            if (std::sscanf(line, "%lx-%lx %7s %llx %x:%x %llu %n", &s, &e, perms, &offset, &major, &minor, &inode, &consumed) < 7)
+                continue;
+            if (e <= base)
+                continue;
+            if (s >= end)
+                break;
+            Mapping m;
+            m.start = s;
+            m.end = e;
+            m.offset = offset;
+            m.inode = inode;
+            m.writable = perms[1] == 'w';
+            m.shared = perms[3] == 's';
+            m.path = line + consumed;
+            while (!m.path.empty() && (m.path.back() == '\n' || m.path.back() == ' '))
+                m.path.pop_back();
+            found.push_back(std::move(m));
+        }
+        std::free(line);
+        std::fclose(f);
+        return found;
+    }
+
+    // The VmFlags of the mapping that starts at `start` (/proc/self/smaps), with a space before and after each; empty when
+    // not found.
+    std::string vm_flags_of(std::uintptr_t start)
+    {
+        std::string flags;
+        FILE* f = std::fopen("/proc/self/smaps", "re");
+        if (f == nullptr)
+            return flags;
+        char* line = nullptr;
+        std::size_t cap = 0;
+        bool in = false;
+        while (getline(&line, &cap, f) > 0)
+        {
+            unsigned long s = 0, e = 0;
+            if (std::sscanf(line, "%lx-%lx ", &s, &e) == 2)
+            {
+                in = s == start;
+                continue;
+            }
+            if (in && std::strncmp(line, "VmFlags:", 8) == 0)
+            {
+                flags = std::string(line + 8);
+                for (char& c : flags)
+                    if (c == '\n') c = ' ';
+                flags += ' ';
+                break;
+            }
+        }
+        std::free(line);
+        std::fclose(f);
+        return flags;
+    }
+
+    bool has_flag(const std::string& flags, const char* flag)
+    {
+        return flags.find(std::string(" ") + flag + " ") != std::string::npos;
+    }
+
+    // vm.overcommit_memory = 2 (strict, or not readable): MAP_NORESERVE is ignored there, so a remap would charge the whole
+    // mapping, and a MAP_FIXED that fails to may already have unmapped what it replaces.
+    bool overcommit_strict()
+    {
+        static const bool s_strict = []() {
+            FILE* f = std::fopen("/proc/sys/vm/overcommit_memory", "re");
+            if (f == nullptr)
+                return true;
+            int mode = 2;
+            if (std::fscanf(f, "%d", &mode) != 1)
+                mode = 2;
+            std::fclose(f);
+            return mode == 2;
+        }();
+        return s_strict;
+    }
+
+    std::mutex g_remap_mutex;
+
+    // The mappings remapped (remap_writable), each [start, end) with its file's inode, under g_remap_mutex: only their
+    // pages are copies host_mapping_drop_copies may drop.
+    struct Remapped
+    {
+        std::uintptr_t start, end;
+        unsigned long long inode;
+    };
+    std::vector<Remapped> g_remapped;
+
+    // A read-only file mapping remapped in place as a writable private mapping of the same file (see
+    // tsg::host_mapping_make_registrable); false, with nothing changed, where it is not that file's or cannot be.
+    bool remap_writable(const Mapping& m)
+    {
+        if (m.inode == 0 || m.path.empty() || m.path[0] != '/')
+            return false;
+        static const std::string deleted = " (deleted)";
+        if (m.path.size() > deleted.size() && m.path.compare(m.path.size() - deleted.size(), deleted.size(), deleted) == 0)
+            return false;
+        // Locked, I/O or special mappings keep what they are; the advice a mapping carries is given to its replacement.
+        const std::string flags = vm_flags_of(m.start);
+        if (flags.empty() || has_flag(flags, "lo") || has_flag(flags, "io") || has_flag(flags, "pf") || has_flag(flags, "um")
+            || has_flag(flags, "uw"))
+            return false;
+        const std::size_t len = static_cast<std::size_t>(m.end - m.start);
+        const int fd = open(m.path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            return false;
+        // The same file: its inode (an overlay's device number differs between the mapping and the path), its size, and the
+        // bytes of the mapping's first and last pages.
+        struct stat st {};
+        bool same = fstat(fd, &st) == 0 && static_cast<unsigned long long>(st.st_ino) == m.inode
+            && static_cast<unsigned long long>(st.st_size) > m.offset;
+        const long page = sysconf(_SC_PAGESIZE);
+        std::vector<char> bytes(static_cast<std::size_t>(page));
+        for (int k = 0; same && k < 2; k++)
+        {
+            const std::size_t at = k == 0 ? 0 : len - static_cast<std::size_t>(page);
+            const unsigned long long file_at = m.offset + at;
+            if (file_at >= static_cast<unsigned long long>(st.st_size))
+                continue;
+            const std::size_t n = static_cast<std::size_t>(std::min<unsigned long long>(page, st.st_size - file_at));
+            same = pread(fd, bytes.data(), n, static_cast<off_t>(file_at)) == static_cast<ssize_t>(n)
+                && std::memcmp(bytes.data(), reinterpret_cast<const void*>(m.start + at), n) == 0;
+        }
+        void* p = MAP_FAILED;
+        if (same)
+            p = mmap(reinterpret_cast<void*>(m.start), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, fd,
+                static_cast<off_t>(m.offset));
+        close(fd);
+        if (p != reinterpret_cast<void*>(m.start))
+            return false;
+        const struct { const char* flag; int advice; } advices[] = {
+            { "rr", MADV_RANDOM }, { "sr", MADV_SEQUENTIAL }, { "hg", MADV_HUGEPAGE }, { "nh", MADV_NOHUGEPAGE },
+            { "dd", MADV_DONTDUMP }, { "dc", MADV_DONTFORK },
+        };
+        for (const auto& a : advices)
+            if (has_flag(flags, a.flag))
+                (void)madvise(p, len, a.advice);
+        g_remapped.push_back({ m.start, m.end, m.inode });
+        static bool s_logged = false;
+        if (!s_logged)
+        {
+            s_logged = true;
+            std::fprintf(stderr, "[host-pin] the driver page-locks no read-only mapping: %s (%.1f GiB) remapped as a private "
+                "writable mapping of the same file, which it locks read-only; each locked page is copied into anonymous "
+                "memory (counted as locked bytes, freed with its lock).\n", m.path.c_str(), len / 1073741824.0);
+            std::fflush(stderr);
+        }
+        return true;
+    }
+#endif
+
     // Register [base, end) after the caller has established it overlaps nothing
     // already registered. Read-only + portable when the driver takes it (it
     // lets the driver skip write-tracking for a mapping the device only reads);
@@ -162,6 +361,13 @@ namespace
             cudaGetLastError();
             g_pinned.emplace(base, end);
             return true;
+        }
+        if (err == cudaErrorNotSupported)
+        {
+            // A driver that locks no read-only mapping: the file's mapping made writable (private), then locked read-only.
+            cudaGetLastError();
+            if (tsg::host_mapping_make_registrable(p, len))
+                err = cudaHostRegister(p, len, cudaHostRegisterReadOnly | cudaHostRegisterPortable);
         }
         if (err != cudaSuccess)
         {
@@ -190,6 +396,79 @@ namespace
 
 namespace tsg
 {
+    bool host_mapping_make_registrable(const void* ptr, std::size_t bytes)
+    {
+#ifdef __linux__
+        if (ptr == nullptr || bytes == 0 || overcommit_strict())
+            return false;
+        const std::uintptr_t page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+        const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(ptr) & ~(page - 1);
+        const std::uintptr_t end = (reinterpret_cast<std::uintptr_t>(ptr) + bytes + page - 1) & ~(page - 1);
+        std::lock_guard<std::mutex> lock(g_remap_mutex);
+        std::uintptr_t at = base;
+        for (const Mapping& m : mappings_over(base, end))
+        {
+            if (m.start > at)
+                return false;   // a hole in the range
+            at = m.end;
+            if (!m.writable && !remap_writable(m))
+                return false;
+        }
+        return at >= end;
+#else
+        (void)ptr;
+        (void)bytes;
+        return false;
+#endif
+    }
+
+    void host_mapping_drop_copies(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& ranges)
+    {
+#ifdef __linux__
+        if (ranges.empty())
+            return;
+        std::lock_guard<std::mutex> lock(g_remap_mutex);
+        if (g_remapped.empty())
+            return;
+        std::uintptr_t lo = ranges.front().first, hi = ranges.front().second;
+        for (const auto& r : ranges)
+        {
+            lo = std::min(lo, r.first);
+            hi = std::max(hi, r.second);
+        }
+        // What is mapped there now: a remapped mapping may have gone (and its addresses been reused, by anonymous memory
+        // that MADV_DONTNEED would zero), so a range is dropped only where it still lies in a writable private mapping of the
+        // file this module remapped there.
+        const std::vector<Mapping> now = mappings_over(lo, hi);
+        for (const auto& r : ranges)
+        {
+            const Remapped* owner = nullptr;
+            for (const Remapped& m : g_remapped)
+                if (m.start <= r.first && r.second <= m.end) { owner = &m; break; }
+            if (owner == nullptr)
+                continue;
+            std::uintptr_t at = r.first;
+            for (const Mapping& m : now)
+            {
+                if (m.end <= at || m.start >= r.second) continue;
+                if (m.start > at || !m.writable || m.shared || m.inode != owner->inode) break;
+                at = m.end;
+            }
+            if (at >= r.second)
+                (void)madvise(reinterpret_cast<void*>(r.first), r.second - r.first, MADV_DONTNEED);
+        }
+        // Remapped mappings no longer there (nothing of the file privately mapped in their place) are forgotten.
+        const std::vector<Mapping> all = mappings_over(0, ~std::uintptr_t(0));
+        g_remapped.erase(std::remove_if(g_remapped.begin(), g_remapped.end(), [&](const Remapped& r) {
+            for (const Mapping& m : all)
+                if (m.start < r.end && r.start < m.end && m.inode == r.inode && m.writable && !m.shared) return false;
+            return true;
+        }), g_remapped.end());
+#else
+        (void)ranges;
+#endif
+    }
+
     bool host_pin_range(const void* ptr, std::size_t bytes)
     {
         if (ptr == nullptr || bytes == 0 || !pin_enabled())
@@ -302,6 +581,7 @@ namespace tsg
             return s != ranges.begin() && std::prev(s)->second > a;
         };
         bool freed = false;
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> unlocked;
         for (auto it = g_pinned.begin(); it != g_pinned.end();)
         {
             if (!overlaps(it->first, it->second)) { ++it; continue; }
@@ -312,11 +592,14 @@ namespace tsg
                 cudaHostUnregister(reinterpret_cast<void*>(owned->first));
                 cudaGetLastError();
                 g_pinned_bytes -= std::min<std::size_t>(g_pinned_bytes, static_cast<std::size_t>(owned->second - owned->first));
+                unlocked.emplace_back(owned->first, owned->second);
                 g_owned.erase(owned);
                 freed = true;
             }
             it = g_pinned.erase(it);
         }
+        // A lock in a remapped mapping held a copy of its pages: it goes with the lock.
+        host_mapping_drop_copies(unlocked);
         // A budget stop (host_pin_range) was the whole process's; once bytes come back, the live models may pin again.
         if (freed)
             g_pin_disabled = false;
@@ -325,11 +608,13 @@ namespace tsg
     void host_pin_release_all()
     {
         std::lock_guard<std::mutex> lock(g_pin_mutex);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> unlocked(g_owned.begin(), g_owned.end());
         for (const auto& kv : g_owned)
         {
             cudaHostUnregister(reinterpret_cast<void*>(kv.first));
             cudaGetLastError();
         }
+        host_mapping_drop_copies(unlocked);
         g_owned.clear();
         g_pinned.clear();
         g_pinned_bytes = 0;

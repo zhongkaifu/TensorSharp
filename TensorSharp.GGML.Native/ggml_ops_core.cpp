@@ -8,6 +8,7 @@
 // TensorSharp is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 #include "ggml_ops_internal.h"
+#include "tsg_host_mapping.h"
 #include "ggml_ops_cpu_graph.h"
 #include "ggml_ops_attention_alloc.h"
 #include "ggml_ops_graph_alloc.h"
@@ -3937,7 +3938,15 @@ TSG_EXPORT int TSGgml_RegisterPinnedHostBuffer(void* ptr, int64_t bytes)
         // NOTE: ggml registers with cudaHostRegisterReadOnly, so this is for
         // host->device upload sources (streamed weights) only — do not use it
         // for buffers the device writes back to.
-        return ggml_backend_cuda_register_host_buffer(ptr, static_cast<std::size_t>(bytes)) ? 1 : 0;
+        if (ggml_backend_cuda_register_host_buffer(ptr, static_cast<std::size_t>(bytes)))
+            return 1;
+#if defined(TSG_GGML_USE_CUDA)
+        // A driver that locks no read-only mapping refuses a model file's: its mapping made writable (private), then
+        // registered again (ggml registers read-only).
+        if (tsg::host_mapping_make_registrable(ptr, static_cast<std::size_t>(bytes)))
+            return ggml_backend_cuda_register_host_buffer(ptr, static_cast<std::size_t>(bytes)) ? 1 : 0;
+#endif
+        return 0;
     }
 #else
     (void)ptr; (void)bytes;
