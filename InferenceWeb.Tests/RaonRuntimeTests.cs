@@ -214,7 +214,8 @@ public sealed class RaonRuntimeTests : IDisposable
     }
 
     /// <summary>Products of rows that are not normalized (the hc streams' mix, the summed streams' per-layer gate and its
-    /// projection) take them at unit RMS where an executor's products of several rows may read F32 operands as F16
+    /// projection) take a row past an L2 norm of 4096 scaled down to it where an executor's products of several rows may read
+    /// F32 operands as F16
     /// (<see cref="TensorSharp.Graph.GraphCapabilities.HalfOperandProducts"/>, ggml-vulkan: this fixture's summed streams reach
     /// 1.0e5 by its fifth layer, which became infinite there and every later logit NaN). The managed executor told so runs the
     /// scaled products and answers as it does plainly, within F32 rounding that six random layers amplify (at the 13-row chunk
