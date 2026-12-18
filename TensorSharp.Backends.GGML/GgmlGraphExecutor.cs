@@ -365,7 +365,7 @@ namespace TensorSharp.GGML
                 // The program's width is its own; the routes at that width are this backend's policy for its profile (D07).
                 if (GgmlWideTokenLowering.Lower(program) is { } routes) g.MarkWideTokenRoutes(routes);
                 else if (program.WideTokenProducts) g.MarkWideTokenProducts();
-                if (program.Q8Nvfp4Activations) g.MarkQ8Nvfp4Activations();
+                g.MarkQ8Fp4Activations(program.Q8Nvfp4Activations, program.Q8Mxfp4Activations);
                 if (program.BackendFusions) g.MarkBackendFusions();
                 foreach (GraphNode n in program.Entries)
                 {

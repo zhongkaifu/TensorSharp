@@ -633,7 +633,7 @@ namespace TensorSharp.Graph
     {
         internal GraphProgram(GraphNode[] entries, int nodeCount, long[] outputFloats, bool replayable, bool reorder,
             (ulong, ulong) signature, bool floatProducts = false, bool wideTokenProducts = false,
-            bool q8Nvfp4Activations = false, bool backendFusions = false)
+            bool q8Nvfp4Activations = false, bool backendFusions = false, bool q8Mxfp4Activations = false)
         {
             BackendFusions = backendFusions;
             Entries = entries;
@@ -645,6 +645,7 @@ namespace TensorSharp.Graph
             FloatProducts = floatProducts;
             WideTokenProducts = wideTokenProducts;
             Q8Nvfp4Activations = q8Nvfp4Activations;
+            Q8Mxfp4Activations = q8Mxfp4Activations;
         }
 
         public IReadOnlyList<GraphNode> Entries { get; }
@@ -680,6 +681,12 @@ namespace TensorSharp.Graph
         /// product kernels honour on Blackwell instead of their native NVFP4 activations; on every other route the
         /// activations are 8-bit already.</summary>
         public bool Q8Nvfp4Activations { get; }
+        /// <summary>The program's MXFP4 products quantize their activation rows to 8 bits, as
+        /// <see cref="Q8Nvfp4Activations"/> does its NVFP4 products' (the model's <see cref="Nvfp4PromptActivations.Q8"/>, which
+        /// asks it for both FP4 types; <see cref="GraphProgramBuilder.MarkQ8Mxfp4Activations"/>). ggml-cuda runs an MXFP4 product
+        /// of more rows than its matvec takes on MXFP4 activations (W4A4) on Blackwell unless asked otherwise; every other route
+        /// quantizes them to 8 bits already.</summary>
+        public bool Q8Mxfp4Activations { get; }
 
         /// <summary>The backend's own fusions of this program's chains get the allocation dependencies they ask for
         /// (<see cref="GraphProgramBuilder.MarkBackendFusions"/>): the GGML executor on ggml-cuda runs the backend's graph optimizer
@@ -713,6 +720,7 @@ namespace TensorSharp.Graph
         private bool _wideTokenProducts;
         private int[] _deviceOutputs;
         private bool _q8Nvfp4Activations;
+        private bool _q8Mxfp4Activations;
         private bool _backendFusions;
 
         public GraphProgramBuilder(bool record) => _entries = record ? new List<GraphNode>() : null;
@@ -763,6 +771,20 @@ namespace TensorSharp.Graph
 
         /// <summary>Whether <see cref="MarkQ8Nvfp4Activations"/> was called.</summary>
         public bool Q8Nvfp4Activations => _q8Nvfp4Activations;
+
+        /// <summary>The program will carry <see cref="GraphProgram.Q8Mxfp4Activations"/>. Part of the signature; before any
+        /// entry, as <see cref="MarkWideTokenProducts"/>.</summary>
+        public void MarkQ8Mxfp4Activations()
+        {
+            if (NodeCount != 0 || _outputs.Count != 0)
+                throw new InvalidOperationException("Q8Mxfp4Activations is a program attribute: mark it before the first entry.");
+            if (_q8Mxfp4Activations) return;
+            _q8Mxfp4Activations = true;
+            Mix(14);
+        }
+
+        /// <summary>Whether <see cref="MarkQ8Mxfp4Activations"/> was called.</summary>
+        public bool Q8Mxfp4Activations => _q8Mxfp4Activations;
 
         /// <summary>The program will carry <see cref="GraphProgram.BackendFusions"/>. Part of the signature; before any entry, as
         /// <see cref="MarkWideTokenProducts"/>.</summary>
@@ -932,7 +954,7 @@ namespace TensorSharp.Graph
             if (_entries == null) throw new InvalidOperationException("A hash-only trace has no program.");
             return new GraphProgram(_entries.ToArray(), NodeCount, _outputs.ToArray(), replayable, reorder, Signature,
                 floatProducts: _floatProducts, wideTokenProducts: _wideTokenProducts, q8Nvfp4Activations: _q8Nvfp4Activations,
-                backendFusions: _backendFusions)
+                backendFusions: _backendFusions, q8Mxfp4Activations: _q8Mxfp4Activations)
             {
                 WideTokenProfile = _profile,
                 DeviceOutputs = _deviceOutputs,

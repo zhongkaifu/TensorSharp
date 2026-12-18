@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.IO;
+using System.Linq;
 using TensorSharp;
 using TensorSharp.Graph;
 using TensorSharp.Models;
@@ -70,22 +71,26 @@ public sealed class Nvfp4PromptActivationsTests : IDisposable
     [Fact]
     public void TheAttributeIsPartOfTheProgramAndItsSignature()
     {
-        GraphProgram Program(bool q8)
+        GraphProgram Program(bool nvfp4, bool mxfp4)
         {
             var g = new GraphProgramBuilder(record: true);
-            if (q8) g.MarkQ8Nvfp4Activations();
+            if (nvfp4) g.MarkQ8Nvfp4Activations();
+            if (mxfp4) g.MarkQ8Mxfp4Activations();
             int x = g.Leaf(GraphLeafRole.Input, GraphFormat.F32, new long[] { 4, 2 }, IntPtr.Zero, 32);
             g.Output(g.Op(GraphOp.Scale, stackalloc[] { x }, default, stackalloc[] { 2f }), 8);
             return g.ToProgram(replayable: true, reorder: false);
         }
-        GraphProgram plain = Program(false), q8 = Program(true);
-        Assert.False(plain.Q8Nvfp4Activations);
-        Assert.True(q8.Q8Nvfp4Activations);
-        Assert.NotEqual(plain.Signature, q8.Signature);
+        GraphProgram plain = Program(false, false), q8 = Program(true, false), mx = Program(false, true), both = Program(true, true);
+        Assert.False(plain.Q8Nvfp4Activations || plain.Q8Mxfp4Activations);
+        Assert.True(q8.Q8Nvfp4Activations && !q8.Q8Mxfp4Activations);
+        Assert.True(!mx.Q8Nvfp4Activations && mx.Q8Mxfp4Activations);
+        Assert.True(both.Q8Nvfp4Activations && both.Q8Mxfp4Activations);
+        Assert.Equal(4, new[] { plain.Signature, q8.Signature, mx.Signature, both.Signature }.Distinct().Count());
 
         var late = new GraphProgramBuilder(record: true);
         late.Leaf(GraphLeafRole.Input, GraphFormat.F32, new long[] { 4 }, IntPtr.Zero, 16);
         Assert.Throws<InvalidOperationException>(late.MarkQ8Nvfp4Activations);
+        Assert.Throws<InvalidOperationException>(late.MarkQ8Mxfp4Activations);
     }
 
     [Fact]

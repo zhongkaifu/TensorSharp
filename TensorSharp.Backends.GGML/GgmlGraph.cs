@@ -125,12 +125,13 @@ namespace TensorSharp.GGML
         /// wide alone or not at all.</summary>
         public GgmlWideTokenRoutes WideTokenRoutes { get; private set; }
 
-        /// <summary>The program's NVFP4 products quantize their activation rows to 8 bits
-        /// (<see cref="TensorSharp.Graph.GraphProgram.Q8Nvfp4Activations"/>): every such product asks ggml for q8 activations.
-        /// Before the first node.</summary>
-        public void MarkQ8Nvfp4Activations()
+        /// <summary>The program's products of these FP4 types quantize their activation rows to 8 bits
+        /// (<see cref="TensorSharp.Graph.GraphProgram.Q8Nvfp4Activations"/>, <see cref="TensorSharp.Graph.GraphProgram.Q8Mxfp4Activations"/>):
+        /// every such product asks ggml for q8 activations. Before the first node.</summary>
+        public void MarkQ8Fp4Activations(bool nvfp4, bool mxfp4)
         {
-            if (GgmlNative.TSGgml_GraphQ8Nvfp4Activations(Handle, 1) == 0)
+            int types = (nvfp4 ? 1 : 0) | (mxfp4 ? 2 : 0);
+            if (types != 0 && GgmlNative.TSGgml_GraphQ8Nvfp4Activations(Handle, types) == 0)
                 throw new InvalidOperationException("ggml graph Q8Nvfp4Activations failed: " + GgmlBasicOps.LastNativeError());
         }
 
@@ -580,7 +581,7 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        internal static partial int TSGgml_GraphQ8Nvfp4Activations(IntPtr graph, int on);
+        internal static partial int TSGgml_GraphQ8Nvfp4Activations(IntPtr graph, int types);
         [LibraryImport(DllName)]
         internal static partial int TSGgml_GraphBackendFusions(IntPtr graph, int on);
 

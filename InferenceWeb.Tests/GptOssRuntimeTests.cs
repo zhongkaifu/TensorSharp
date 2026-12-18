@@ -66,6 +66,17 @@ public sealed class GptOssRuntimeTests : IDisposable
     /// mean NLL by -0.0004 on ggml_cuda (384 tokens) and +0.008 on ggml_cpu (160 tokens).</summary>
     private const double QuantizedKvTolerance = 0.18;
 
+    /// <summary>
+    /// 8-bit activations for every product of the MXFP4 experts (<c>--nvfp4-prompt-activations q8</c>, which on ggml_cuda reaches
+    /// MXFP4 products as well as NVFP4 ones), for the checks below that hold the pinned GGML backend's prompt rows to a reference
+    /// computed with 8-bit activations. On GPUs with FP4 tensor cores (CC 12.x) ggml-cuda runs an MXFP4 product of more than 8
+    /// rows on MXFP4 activations by default (W4A4, its fast route, as for NVFP4: the option's default), and these fixtures turn
+    /// that 4-bit rounding into 0.44 to 0.54 relative L2 at the prompt row (RTX PRO 4000 Blackwell; 3.2e-2 and 4.6e-2 on the
+    /// 8-bit route), as far as a wrong recipe part moves them. Every other GPU and backend runs the 8-bit route either way.
+    /// </summary>
+    private static IDisposable EightBitFp4Activations()
+        => Nvfp4PromptActivationsConfig.ForCurrentFlowInTests(Nvfp4PromptActivations.Q8);
+
     // ---------------------------------------------------------------- the forward
 
     [Fact]
@@ -113,6 +124,7 @@ public sealed class GptOssRuntimeTests : IDisposable
     public void PinnedGgmlBackendMatchesTheManagedBackend(string name)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        using var eightBit = EightBitFp4Activations();
         string path = Fixture(name);
         GptOssLegacySynthetic.Case c = GptOssLegacySynthetic.Get(name);
         List<float[]> managed, ggml;
@@ -163,6 +175,9 @@ public sealed class GptOssRuntimeTests : IDisposable
     public void ChunkedPrefillMatchesOneChunk(string name, string executor)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        // A chunk of up to 8 rows takes ggml-cuda's 8-bit matvec and a longer one its 4-bit route by default (CC 12.x), so a
+        // prompt in pieces and in one chunk compare on the 8-bit route.
+        using var eightBit = EightBitFp4Activations();
         BackendType backend = executor == "ggml" ? TestGates.PinnedGgmlBackend : BackendType.Cpu;
         using var model = Create(Fixture(name), backend);
         int[] prompt = GptOssLegacySynthetic.Get(name).Prompt;
@@ -174,7 +189,12 @@ public sealed class GptOssRuntimeTests : IDisposable
             pieces = model.Forward(chunk);
         // ggml-cpu's quantized products round apart by the rows of a chunk: the legacy model's chunks of the "long" fixture parted
         // from its whole prompt by the same 5.8e-3 (its first chunk of 27 rows and of 40 alike; 0 with a first chunk of 10).
-        double tolerance = backend is BackendType.Cpu ? 1e-5 : backend == BackendType.GgmlCpu ? 1e-2 : 3e-2;
+        // The GPU kernels pick their routes by a product's rows (matvec, tile and tensor-core products, flash-attention
+        // kernels), so a chunk's rows round as another chunk's do not. Cuts at 8, 16, 20, a third and the last row: ggml_metal
+        // 2.4e-3 to 1.0e-2 (M5 Pro); ggml_cuda on the 8-bit route 1.1e-2 to 3.35e-2 on these fixtures and 1.1e-2 to 1.4e-2 on the
+        // Q8_0 experts' (RTX PRO 4000 Blackwell, where the 3e-2 measured on the A40 did not hold), about the 3.2e-2 its prompt
+        // row sits from the managed one; a broken ring or a dropped sink moves these logits by 0.1 to 1.
+        double tolerance = backend is BackendType.Cpu ? 1e-5 : backend == BackendType.GgmlCpu ? 1e-2 : 5e-2;
         Assert.True(RelL2(pieces, whole) <= tolerance, $"{name} {backend} chunked: relL2 {RelL2(pieces, whole):E3}");
     }
 
@@ -359,6 +379,7 @@ public sealed class GptOssRuntimeTests : IDisposable
     public void MixedProjectionTypesFuseLayerByLayerWithTheirBiases()
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        using var eightBit = EightBitFp4Activations();
         string path = Path.Combine(Path.GetTempPath(), $"ts-gptoss-mixedqkv-{Guid.NewGuid():N}.gguf");
         new GptOssSyntheticModelBuilder { SinkCenter = 2f, SinkSpread = 1f, F32Values = l => l % 2 == 1 }.Write(path);
         try
@@ -419,6 +440,9 @@ public sealed class GptOssRuntimeTests : IDisposable
     [InlineData("ggml")]
     public void BlockQuantizedKvRequestsKeepWhatTheFamilyReads(string executor)
     {
+        // Both caches' rows on the 8-bit route: on ggml-cuda's 4-bit one (CC 12.x) the cache's rounding moves the MXFP4 codes
+        // of the activations and the fixture turns that into 0.41 at the prompt row.
+        using var eightBit = EightBitFp4Activations();
         BackendType backend = executor == "ggml" ? TestGates.PinnedGgmlBackend : BackendType.Cpu;
         string path = Fixture("mxfp4");
         GptOssLegacySynthetic.Case c = GptOssLegacySynthetic.Get("mxfp4");
@@ -456,10 +480,12 @@ public sealed class GptOssRuntimeTests : IDisposable
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         BackendType backend = executor == "ggml" ? TestGates.PinnedGgmlBackend : BackendType.Cpu;
         string path = Fixture(name);
-        // ggml_cuda's verify rows take its multi-row products, decode rows its matvec ones: a near tie (2.3e-2 relative on the
-        // MXFP4 fixture, A40) may part them.
+        // ggml_cuda's verify rows take its multi-row products and attention kernels, decode rows its one-row ones: a near tie may
+        // part them (2.3e-2 relative on the MXFP4 fixture, A40). On the RTX PRO 4000 Blackwell the 5-row windows' rows sat 1.7e-2
+        // to 4.7e-2 (relative L2) from the decode rows of the same positions (the experts on 8-bit activations in both: up to 8
+        // rows take ggml-cuda's matvec), and the streams parted where plain decoding's top two were 6.7e-2 apart.
         SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(() => Create(path, backend), $"gpt-oss {name} {backend}",
-            tieTolerance: backend == BackendType.Cpu ? 0 : backend == BackendType.GgmlCuda ? 3e-2 : 1e-2);
+            tieTolerance: backend == BackendType.Cpu ? 0 : backend == BackendType.GgmlCuda ? 0.1 : 1e-2);
     }
 
     /// <summary>Routed experts kept in host memory (--cpu-moe) answer as the device's: on the managed backend (where host memory
@@ -474,6 +500,8 @@ public sealed class GptOssRuntimeTests : IDisposable
     public void HostExpertsMatchDeviceExperts(string name, string executor, int stages)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        // The device's experts on the 8-bit route the host's take (ggml-cuda's 4-bit route on CC 12.x parts from them by 0.54).
+        using var eightBit = EightBitFp4Activations();
         BackendType backend = executor == "ggml" ? TestGates.PinnedGgmlBackend : BackendType.Cpu;
         string path = Fixture(name);
         GptOssLegacySynthetic.Case c = GptOssLegacySynthetic.Get(name);

@@ -229,8 +229,8 @@ namespace TensorSharp.Models
         /// </summary>
         protected KvCacheDtype _kvCacheDtype = KvCacheDtypeConfig.Current;
 
-        /// <summary>How this model's NVFP4 products quantize their prompt rows' activations: captured at construction from
-        /// <see cref="Nvfp4PromptActivationsConfig.Current"/> (<c>--nvfp4-prompt-activations</c>).</summary>
+        /// <summary>How this model's FP4 (NVFP4 and MXFP4) products quantize their prompt rows' activations: captured at
+        /// construction from <see cref="Nvfp4PromptActivationsConfig.Current"/> (<c>--nvfp4-prompt-activations</c>).</summary>
         public Nvfp4PromptActivations Nvfp4PromptActivations { get; } = Nvfp4PromptActivationsConfig.Current;
 
         /// <summary>Whether this family's forward on a GGML backend applies <see cref="Nvfp4PromptActivations"/> to all of
@@ -239,8 +239,8 @@ namespace TensorSharp.Models
         /// products (CudaAllocator).</summary>
         protected virtual bool AppliesNvfp4PromptActivationsOnGgml => false;
 
-        /// <summary>The GGML per-op NVFP4 products ask for 8-bit activations (<see cref="Nvfp4PromptActivations"/>, where this
-        /// family applies it).</summary>
+        /// <summary>The GGML per-op FP4 (NVFP4 and MXFP4) products ask for 8-bit activations (<see cref="Nvfp4PromptActivations"/>,
+        /// where this family applies it).</summary>
         private protected bool Q8Nvfp4ActivationsOnGgml
             => Nvfp4PromptActivations == Nvfp4PromptActivations.Q8 && AppliesNvfp4PromptActivationsOnGgml;
 
@@ -258,9 +258,9 @@ namespace TensorSharp.Models
             {
                 BackendType.Cuda => "applied by the direct CUDA NVFP4 products on GPUs with FP4 tensor cores (CC 12.x); " +
                     "elsewhere they use 8-bit activations already",
-                BackendType.GgmlCuda when AppliesNvfp4PromptActivationsOnGgml => "applied by ggml-cuda's NVFP4 products on GPUs " +
-                    "with FP4 tensor cores (CC 12.x); elsewhere they use 8-bit activations already",
-                BackendType.GgmlCuda => "no effect: this family's ggml_cuda forward keeps ggml's default NVFP4 activations",
+                BackendType.GgmlCuda when AppliesNvfp4PromptActivationsOnGgml => "applied by ggml-cuda's NVFP4 and MXFP4 products " +
+                    "on GPUs with FP4 tensor cores (CC 12.x); elsewhere they use 8-bit activations already",
+                BackendType.GgmlCuda => "no effect: this family's ggml_cuda forward keeps ggml's default FP4 activations",
                 _ => "no effect: this backend has no 4-bit activation route, its NVFP4 products use 8-bit activations already",
             };
             Console.WriteLine($"{Nvfp4PromptActivationsConfig.OptionName} q8: {effect}.");

@@ -498,9 +498,10 @@ namespace
         // The routes the program's family measured for its wide products and attentions (the GGML backend's lowering of
         // the program's GraphProgram.WideTokenProfile, GgmlWideTokenLowering); min_rows 0: MiniMax-H3's.
         tsg::DitWideRoutes wide_routes;
-        // The program's NVFP4 products quantize their activations to 8 bits (GraphProgram.Q8Nvfp4Activations): build()
-        // requests GGML_PREC_Q8 for src1 of every MUL_MAT and MUL_MAT_ID on an NVFP4 matrix. Set before the first node.
-        bool q8_nvfp4_activations = false;
+        // The FP4 types (TSG_Q8_ACTIVATIONS_* bits) whose products quantize their activations to 8 bits
+        // (GraphProgram.Q8Nvfp4Activations, GraphProgram.Q8Mxfp4Activations): build() requests GGML_PREC_Q8 for src1 of every
+        // MUL_MAT and MUL_MAT_ID on a matrix of those types. Set before the first node.
+        int q8_fp4_activations = 0;
         int dit_regions = 0;                                     // regions served as DiT offload nodes
         // CONV_2D nodes the platform's convolution library executes (MPSGraph on Metal, cuDNN on CUDA) between ggml views of
         // the rest of the graph (tsg::graph_compute_fast_conv): GraphOp.Conv2d where tsg::fast_conv_enabled.
@@ -979,7 +980,7 @@ namespace
         };
         tsg::HostMoeSegment hm;
         hm.layer = nip > 0 ? static_cast<int>(ip[0]) : 0;
-        hm.q8_nvfp4_activations = g->q8_nvfp4_activations;
+        hm.q8_fp4_activations = g->q8_fp4_activations;
         // ip[6] != 0: a tensor-parallel rank's seam whose output joins the rank's partial that the ranks sum (the routed experts
         // computed once, by the ranked runner from rank 0's inputs, rank 0 carrying them and the other ranks zeros:
         // tsg::tp_execute_plans, HostMoeSegment::tp_reduced).
@@ -5496,17 +5497,19 @@ namespace
         // head never reads its last block's sum, yet the other ranks' reduce needs its partial (and the ranks must cut
         // their graphs at the same boundaries).
         for (ggml_tensor* t : g->tp_partials) ggml_build_forward_expand(g->graph, t);
-        // 8-bit activations for the NVFP4 products (the model's --nvfp4-prompt-activations q8): ggml's per-op request, which
-        // ggml-cuda's product kernels honour on Blackwell instead of their native NVFP4 activations (mmq.cu,
-        // ggml_cuda_mmq_get_prec_src1, and the fused gate/up product reads it from both of its products). Every other route
-        // quantizes them to 8 bits anyway. A view of a weight keeps its type, so a row block of one is found too.
-        if (g->q8_nvfp4_activations)
+        // 8-bit activations for the products of the FP4 types the program names (the model's --nvfp4-prompt-activations q8:
+        // NVFP4 and MXFP4; decode-size steps: NVFP4): ggml's per-op request, which ggml-cuda's product kernels honour on
+        // Blackwell instead of their native NVFP4 or MXFP4 activations (mmq.cu, ggml_cuda_mmq_get_prec_src1, and the fused
+        // gate/up product reads it from both of its products). Every other route quantizes them to 8 bits anyway. A view of
+        // a weight keeps its type, so a row block of one is found too.
+        if (g->q8_fp4_activations != 0)
             for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
             {
                 ggml_tensor* node = ggml_graph_node(g->graph, i);
                 if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0] != nullptr
-                    && node->src[0]->type == GGML_TYPE_NVFP4 && !ggml_prec_set_src(node, GGML_PREC_Q8, 1))
-                    throw std::runtime_error("graph builder: an NVFP4 product refused the q8 activation precision");
+                    && (g->q8_fp4_activations & fp4_activation_bit(node->src[0]->type)) != 0
+                    && !ggml_prec_set_src(node, GGML_PREC_Q8, 1))
+                    throw std::runtime_error("graph builder: an FP4 product refused the q8 activation precision");
             }
         // Row-invariant decode: a decode-size graph runs no ggml-cuda fusion. Whether ggml-cuda fuses a chain depends on
         // the graph around it, not on the row: its mat-vec fusions (a gate and up product with their GLU, a product with
@@ -6184,9 +6187,10 @@ TSG_EXPORT int TSGgml_GraphBackendFusions(void* handle, int on)
     return 1;
 }
 
-// The program's NVFP4 products quantize their activations to 8 bits (GraphProgram.Q8Nvfp4Activations), set before its first
-// node: build() asks ggml for GGML_PREC_Q8 activations on every product of an NVFP4 matrix.
-TSG_EXPORT int TSGgml_GraphQ8Nvfp4Activations(void* handle, int on)
+// The FP4 types whose products quantize their activations to 8 bits (GraphProgram.Q8Nvfp4Activations: bit 1, NVFP4;
+// GraphProgram.Q8Mxfp4Activations: bit 2, MXFP4), set before the graph's first node: build() asks ggml for GGML_PREC_Q8
+// activations on every product of a matrix of those types. 0 asks for none.
+TSG_EXPORT int TSGgml_GraphQ8Nvfp4Activations(void* handle, int types)
 {
     auto* g = static_cast<TsgGraph*>(handle);
     if (g == nullptr || g->built || !g->nodes.empty())
@@ -6194,7 +6198,12 @@ TSG_EXPORT int TSGgml_GraphQ8Nvfp4Activations(void* handle, int on)
         set_last_error("graph builder: Q8Nvfp4Activations is set on a graph before its first node.");
         return 0;
     }
-    g->q8_nvfp4_activations = on != 0;
+    if ((types & ~TSG_Q8_ACTIVATIONS_FP4) != 0)
+    {
+        set_last_error("graph builder: Q8Nvfp4Activations takes the FP4 type bits 1 (NVFP4) and 2 (MXFP4).");
+        return 0;
+    }
+    g->q8_fp4_activations = types;
     return 1;
 }
 

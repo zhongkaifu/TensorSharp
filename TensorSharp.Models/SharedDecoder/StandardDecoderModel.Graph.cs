@@ -717,6 +717,11 @@ namespace TensorSharp.Models
         /// tokens were drawn from W4A8 logits alone and from W4A4 ones beside a neighbour. These rows are few, so the 8-bit
         /// MMQ reads the weights as the 4-bit one does; the option keeps the prompt chunks' choice.
         /// </para>
+        /// <para>
+        /// The rule asks for the NVFP4 products' only. ggml-cuda runs an MXFP4 product of more rows than its matvec takes on
+        /// MXFP4 activations the same way, which only <c>--nvfp4-prompt-activations q8</c> turns off here: such a step's rows
+        /// (9 or more decode rows, a verify window past 8 rows) part from the rows of its one-row steps.
+        /// </para>
         /// </summary>
         internal static bool DecodeRowsTakeQ8Nvfp4Activations(BackendType backend, int[] counts)
             => backend == BackendType.GgmlCuda && counts is { Length: > 0 } && Array.TrueForAll(counts, c => c <= SmallChunkRows);
@@ -5819,12 +5824,17 @@ namespace TensorSharp.Models
                 bool decode, bool snapshots, bool record)
                 : base(record, model.FloatProductsForTests)
             {
-                // An explicit precision choice applies to every step. The batched FP4 route needs one token per lane
-                // and no verification states. ggml chooses W4A4 where the device supports it.
+                // An explicit precision choice applies to every step, and to both FP4 types (NVFP4 and MXFP4: ggml runs
+                // both W4A4 on Blackwell). The batched FP4 route needs one token per lane and no verification states.
+                // ggml chooses W4A4 where the device supports it.
                 bool nativeFp4Batch = model.UseNativeFp4BatchedDecode && !model._rankGraphs && model._mesh.Stages == 1 &&
                     decode && !snapshots && rows == counts.Length && rows is >= 9 and <= 16;
-                if (model.Q8Nvfp4ActivationsOnGgml
-                    || (!nativeFp4Batch && model.AppliesNvfp4PromptActivationsOnGgml && DecodeRowsTakeQ8Nvfp4Activations(model._backend, counts)))
+                if (model.Q8Nvfp4ActivationsOnGgml)
+                {
+                    MarkQ8Nvfp4Activations();
+                    MarkQ8Mxfp4Activations();
+                }
+                else if (!nativeFp4Batch && model.AppliesNvfp4PromptActivationsOnGgml && DecodeRowsTakeQ8Nvfp4Activations(model._backend, counts))
                     MarkQ8Nvfp4Activations();
                 // A family's opt-in to ggml-cuda's fusions' allocation dependencies (GgmlCudaBackendFusions).
                 if (model._backend == BackendType.GgmlCuda && model.GgmlCudaBackendFusions) MarkBackendFusions();

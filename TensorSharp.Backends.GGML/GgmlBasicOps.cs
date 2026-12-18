@@ -617,8 +617,8 @@ namespace TensorSharp.GGML
         /// The quantized weight data is stored in native GGUF format with GGML type.
         /// ne0 = inDim (shared dimension), ne1 = outDim.
         /// </summary>
-        /// <param name="q8Nvfp4Activations">An NVFP4 product quantizes its activation rows to 8 bits (the model's
-        /// <see cref="Nvfp4PromptActivations.Q8"/>): ggml is asked for it per product, as for a program's.</param>
+        /// <param name="q8Nvfp4Activations">An FP4 (NVFP4 or MXFP4) product quantizes its activation rows to 8 bits (the
+        /// model's <see cref="Nvfp4PromptActivations.Q8"/>): ggml is asked for it per product, as for a program's.</param>
         public static void AddmmQuant(Tensor result, Tensor m1, IntPtr weightData, int ggmlType, long ne0, long ne1, long rawBytes,
             bool q8Nvfp4Activations = false)
         {
