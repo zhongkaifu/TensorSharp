@@ -125,7 +125,12 @@ public sealed class MuseSparkQKPrepTests
                 }
             }
         }
-        finally { GgmlBasicOps.RestoreRankPin(oldPin, oldRank); }
+        finally
+        {
+            GgmlBasicOps.RestoreRankPin(oldPin, oldRank);
+            // Retires the devices' configuration, which keeps the single-device paths off for every later test while live.
+            context.ReleasePoolForDisposal();
+        }
     }
 
     private static float[] Scalar(float[] packed, int stride, int rows, int heads, int hd, int offset,

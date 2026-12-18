@@ -3001,7 +3001,7 @@ namespace
             return true;
         }
 
-        if (count != 4 || tsg::g_device_count.load(std::memory_order_relaxed) != 1 || inkling_backend() == nullptr) return false;
+        if (count != 4 || tsg::multi_device_live() || inkling_backend() == nullptr) return false;
         ggml_tensor *x = node_at(g, src[0]), *gate = node_at(g, src[1]), *up = node_at(g, src[2]), *down = node_at(g, src[3]);
         constexpr std::int64_t hidden = 2048, ff = 512;
         if (!f32_contiguous(x) || x->ne[0] != hidden || x->ne[2] != 1 || x->ne[3] != 1 || gate == nullptr) return false;
@@ -3058,7 +3058,7 @@ namespace
         const bool exact = allow_exact && hidden == 2048 && rows == 1 && x->view_offs % (2 * sizeof(float)) == 0
             && leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && !row_invariant_decode()
             && g->backend_fusions && !g->wide_token_products && g->host_moe.empty() && g->tp_partials.empty()
-            && tsg::g_device_count.load(std::memory_order_relaxed) == 1 && tsg_shared_expert_gate_exact_c1_supported(graph_backend(g));
+            && !tsg::multi_device_live() && tsg_shared_expert_gate_exact_c1_supported(graph_backend(g));
         if (!exact && !allow_legacy) return false;
         results = { inkling_node(g, TSG_SHARED_EXPERT_GATE, GGML_TYPE_F32, hidden, rows, 1, 1,
             { routed, shared, x, weight }, exact ? 1 : 0) };
@@ -3378,7 +3378,7 @@ namespace
             const char* option = std::getenv("TS_GGML_CUDA_HC_DECODE_SCATTER_NORM");
             if (option == nullptr || std::strcmp(option, "1") != 0 || !g->replayable || g->wide_token_products
                 || row_invariant_decode() || !g->host_moe.empty() || !g->tp_partials.empty()
-                || tsg::g_device_count.load(std::memory_order_relaxed) != 1
+                || tsg::multi_device_live()
                 || !thin_q6_up_supported(graph_backend(g))) return false;
         }
         else if (!prefill_enabled || rows < min_prefill_rows || rows > max_prefill_rows) return false;
@@ -3405,7 +3405,7 @@ namespace
     {
         if (kind != FUSED_SHARED_GDN_DECODE_PROJECTIONS || ns != 3 || nip != 0 || nfp != 0 ||
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant_decode() ||
-            tsg::g_device_count.load(std::memory_order_relaxed) != 1 || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
+            tsg::multi_device_live() || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         const char* enabled = std::getenv("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION");
         const char* q5_matvec = std::getenv("TS_Q4E_CUDA_GDN_Q5_MATVEC");
         const bool use_q5_matvec = q5_matvec != nullptr && std::strcmp(q5_matvec, "1") == 0;
@@ -3439,7 +3439,7 @@ namespace
         constexpr int hidden = 2048, vocabulary = 248320, screened_kind = 127;
         if (kind != FUSED_Q6_SCREENED_GREEDY || ns != 2 || nip != 0 || nfp != 0 || g_backend_type != BACKEND_TYPE_CUDA
             || !g->replayable || g->wide_token_products || row_invariant_decode() || !g->host_moe.empty() || !g->tp_partials.empty()
-            || tsg::g_device_count.load(std::memory_order_relaxed) != 1 || inkling_backend() == nullptr
+            || tsg::multi_device_live() || inkling_backend() == nullptr
             || !tsg_cuda_q6_greedy_screen_supported(graph_backend(g))) return false;
         const char* enabled = std::getenv("TS_GGML_CUDA_Q6_GREEDY_SCREEN");
         if (enabled == nullptr || std::strcmp(enabled, "1") != 0) return false;
@@ -3476,7 +3476,7 @@ namespace
     {
         if (kind != FUSED_HC_THIN_Q6_UP || ns != 2 || nip != 0 || nfp != 0 ||
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant_decode() ||
-            tsg::g_device_count.load(std::memory_order_relaxed) != 1 || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
+            tsg::multi_device_live() || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         using namespace tsg_hc_read;
         auto* input = node_at(g, s[0]);
         if (!f32_contiguous(input) || input->ne[0] != rank || input->ne[2] != 1 || input->ne[3] != 1) return false;
@@ -3591,7 +3591,7 @@ namespace
         using namespace tsg_hc_read;
         // Segmented graphs execute on ggml directly. Decide once all segments have been recorded.
         if (g->hc_up_gemvs.empty() || !g->host_moe.empty() || !g->tp_partials.empty() || g->dit_regions > 0 ||
-            g->wide_token_products || tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            g->wide_token_products || tsg::multi_device_live() ||
             !tsg_hc_read::supported(graph_backend(g)) || inkling_backend() == nullptr)
             return;
         for (const auto& [mixed, norm, weights, lo] : g->hc_up_gemvs)
@@ -3731,7 +3731,7 @@ namespace
     {
         if (kind != FUSED_DFLASH_SELECTOR_TOP16 || ns != 1 || nip != 0 || nfp != 0 ||
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products ||
-            tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            tsg::multi_device_live() ||
             !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         const char* enabled = std::getenv("TS_GGML_CUDA_DFLASH_SELECTOR_TOP16");
         if (enabled == nullptr || std::strcmp(enabled, "1") != 0) return false;
@@ -3751,7 +3751,7 @@ namespace
     {
         if (kind != FUSED_MOE_WEIGHTED_REDUCE || ns != 2 || nip != 1 || (ip[0] != 1 && ip[0] != 2) || nfp != 0 ||
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || !g->backend_fusions || g->wide_token_products ||
-            row_invariant_decode() || tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            row_invariant_decode() || tsg::multi_device_live() ||
             !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         const bool verify = ip[0] == 2;
         const char* enabled = std::getenv(verify ? "TS_GGML_CUDA_FUSED_VERIFY_EXPERT_DOWN" : "TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN");
@@ -4004,7 +4004,7 @@ namespace
         const char* c1_option = std::getenv("TS_Q4E_CUDA_GDN_C1_BATCH");
         const int min_sequences = c1_option != nullptr && std::strcmp(c1_option, "1") == 0 && g->replayable
             && !g->wide_token_products && !row_invariant_decode() && g->host_moe.empty() && g->tp_partials.empty()
-            && tsg::g_device_count.load(std::memory_order_relaxed) == 1 ? 1 : 2;
+            && !tsg::multi_device_live() ? 1 : 2;
         const bool single = min_sequences == 1 && ns == (activated ? 3 : 6);
         if ((activated || packed) && !single && !gdn_packed_decode_enabled()) return false;
         std::vector<ggml_tensor*> in(static_cast<std::size_t>(ns));
@@ -5394,7 +5394,7 @@ namespace
     {
         const char* option = std::getenv("TS_GGML_CUDA_SHARE_PREFILL_BF16_CAST");
         if (option == nullptr || std::strcmp(option, "1") != 0 || g->replayable || g->wide_token_products ||
-            !g->host_moe.empty() || !g->tp_partials.empty() || tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            !g->host_moe.empty() || !g->tp_partials.empty() || tsg::multi_device_live() ||
             std::getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") != nullptr || !tsg_dsv4_cuda_supports_native_bf16(graph_backend(g)))
             return;
 
@@ -6566,7 +6566,7 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
 #if defined(TSG_GGML_USE_CUDA)
         static const bool capture_whole = []() { const char* e = std::getenv("TS_INKLING_CAPTURE"); return e == nullptr || std::strcmp(e, "0") != 0; }();
         const bool prefer_whole_decode = g->prefer_whole_cuda_replay && capture_whole && g->replayable
-            && g_backend_type == BACKEND_TYPE_CUDA && tsg::g_device_count.load(std::memory_order_relaxed) == 1
+            && g_backend_type == BACKEND_TYPE_CUDA && !tsg::multi_device_live()
             && g->tp_partials.empty() && !g->wide_token_products && g->fast_convs == 0 && !graph_node_profile_enabled();
 #endif
         if (!g->host_moe.empty() && g->dit_regions > 0)
@@ -7006,7 +7006,7 @@ extern "C" void TSGgml_GraphReleaseDeviceIo()
 TSG_EXPORT std::int64_t TSGgml_Q6GreedyScreenBytes()
 {
 #if defined(TSG_GGML_USE_CUDA)
-    if (g_backend_type == BACKEND_TYPE_CUDA && tsg::g_device_count.load(std::memory_order_relaxed) == 1
+    if (g_backend_type == BACKEND_TYPE_CUDA && !tsg::multi_device_live()
         && ensure_backend() && tsg_cuda_q6_greedy_screen_supported(g_backend))
         return static_cast<std::int64_t>(tsg_cuda_q6_greedy_screen_bytes());
 #endif

@@ -671,17 +671,22 @@ public sealed class MiniMaxH3DenoiserTests(ITestOutputHelper output)
             compiles = one.Compiles;
         }
         var context = new GgmlContext(new[] { 0, 1 }, GgmlBackendType.Cuda, enableCollectives: false);   // as a layer-split model makes it
-        var devices = new IAllocator[] { new GgmlAllocator(context, 0), new GgmlAllocator(context, 1) };
-        using var staged = new MiniMaxH3Denoiser(fx.DitPath, BackendType.GgmlCuda, devices: devices);
-        Assert.Equal(new[] { 0, 1 }, staged.Stages.Devices);
-        Assert.True(staged.Preload() > 0);
-        AssertStepsClose(want, Steps(staged, c, null), name + " on two ggml_cuda GPUs");
-        if (c.Lora)
+        try
         {
-            using MiniMaxH3LoraSet stagedSet = LoadLora(manifest, staged, BackendType.GgmlCuda);
-            AssertStepsClose(wantLora, Steps(staged, c, stagedSet), name + " on two ggml_cuda GPUs with the LoRA plug-in");
+            var devices = new IAllocator[] { new GgmlAllocator(context, 0), new GgmlAllocator(context, 1) };
+            using var staged = new MiniMaxH3Denoiser(fx.DitPath, BackendType.GgmlCuda, devices: devices);
+            Assert.Equal(new[] { 0, 1 }, staged.Stages.Devices);
+            Assert.True(staged.Preload() > 0);
+            AssertStepsClose(want, Steps(staged, c, null), name + " on two ggml_cuda GPUs");
+            if (c.Lora)
+            {
+                using MiniMaxH3LoraSet stagedSet = LoadLora(manifest, staged, BackendType.GgmlCuda);
+                AssertStepsClose(wantLora, Steps(staged, c, stagedSet), name + " on two ggml_cuda GPUs with the LoRA plug-in");
+            }
+            Assert.Equal(2 * compiles, staged.Compiles);   // one program a stage wherever one device compiles one
         }
-        Assert.Equal(2 * compiles, staged.Compiles);   // one program a stage wherever one device compiles one
+        // As the model's session does when it retires: the devices' configuration ends with the denoiser.
+        finally { context.ReleasePoolForDisposal(); }
     }
 
     // ================================================================ tensor parallelism (--tp N)

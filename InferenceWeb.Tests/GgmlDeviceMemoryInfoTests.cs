@@ -53,13 +53,9 @@ public sealed class GgmlDeviceMemoryInfoTests
         Assert.NotEqual(IntPtr.Zero, host);
         try
         {
-            // The copy is made on one device only: a process whose GGML device count a multi-GPU context latched (an earlier
-            // mesh test in the run) makes none, and the reading's part above is what this run checks.
-            if (!GgmlBasicOps.EnsureDeviceCopyFromHost(host, Bytes))
-            {
-                _output.WriteLine($"{type}: no device copy made (more than one GGML device in this process); the allocation check did not run");
-                return;
-            }
+            // The copy is made on one device only, which this context is: an earlier mesh test in the run retired its devices
+            // (its device count had refused the copy for the rest of the process).
+            Assert.True(GgmlBasicOps.EnsureDeviceCopyFromHost(host, Bytes), $"{type}: no device copy made in a one-device context");
             Assert.True(GgmlBasicOps.TryGetDeviceMemoryInfo(out long free1, out _));
             GgmlBasicOps.InvalidateHostBuffer(host);
             Assert.True(GgmlBasicOps.TryGetDeviceMemoryInfo(out long free2, out _));
