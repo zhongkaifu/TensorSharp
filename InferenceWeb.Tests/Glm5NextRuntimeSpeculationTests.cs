@@ -439,8 +439,10 @@ public sealed class Glm5NextRuntimeSpeculationTests(ITestOutputHelper output) : 
     /// near-tie: the lane's batched-rows bound (<see cref="Glm5NextRuntimeServingTests.BatchedBound"/>) of the largest logit.
     /// Measured on the A40 VM (S3): batched rows against each request alone up to 4.0e-2 relative L2 on the Q8_0 fixture and
     /// 1.4e-3 on the F32 one (bounds 5.1e-2 and 5.5e-3), and one C = 4 NextN stream on the Q8_0 fixture parting where the two
-    /// tokens' logits are 3.1e-3 of the largest apart. Elsewhere twice the widest Mac batched-rows distance (S4: 9.5e-4 F32 on
-    /// MLX).</summary>
+    /// tokens' logits are 3.1e-3 of the largest apart. On ggml_vulkan since ggml 1.3 the same (a window's quantized products
+    /// read q8_1 activations, a decode step's one row F32 ones; BatchedBound's ggml_vulkan item): on the A40 the n-gram and
+    /// NextN streams of prompt 54 part at token 20, where the two tokens' logits are 3.6e-2 of the largest apart (5.1e-2 the
+    /// bound). Elsewhere twice the widest Mac batched-rows distance (S4: 9.5e-4 F32 on MLX).</summary>
     private static double EngineNearTie(string fixture, BackendType backend)
         => backend is BackendType.Cpu or BackendType.GgmlCpu or BackendType.GgmlMetal or BackendType.Mlx ? 0
             // The -mtp fixtures are the frozen fixtures' trunk plus the NextN block: the trunk's frozen spreads are theirs.
@@ -486,7 +488,8 @@ public sealed class Glm5NextRuntimeSpeculationTests(ITestOutputHelper output) : 
     /// Through the engine with the prefix cache and the NextN head drafting: a prompt sent again resumes at its end from the
     /// checkpoint its first run left (the trunk's and the head's rows in it) and both replies are a plain cold run's; so does a
     /// second conversation sharing a 64-token prefix (the head restarts above the reused rows, as after any gap). Prompts of 60
-    /// (decode crossing the budget) and 300 tokens.
+    /// (decode crossing the budget) and 300 tokens. On the GGML GPU lanes a reply may part from the cold run only at a near tie
+    /// (<see cref="EngineNearTie"/>: a verify window's rows round otherwise than a decode step's one row there).
     /// </summary>
     [Theory]
     [InlineData("g5n-mtp", "managed")]
@@ -522,8 +525,8 @@ public sealed class Glm5NextRuntimeSpeculationTests(ITestOutputHelper output) : 
                 $"{first.SpecStats?.TokensDrafted}/{again.SpecStats?.TokensDrafted}, verify steps {first.SpecStats?.VerifySteps}/{again.SpecStats?.VerifySteps}");
             Assert.Equal(prompt.Count, againDone.PrefixCacheReusedTokens);
             Assert.True(first.SpecStats?.VerifySteps > 0, "the first request must speculate");
-            Assert.Equal(cold, first.OutputTokens.ToList());
-            Assert.Equal(cold, again.OutputTokens.ToList());
+            AssertColdStream(prompt, cold, first.OutputTokens.ToList(), $"{length}-token prompt, first");
+            AssertColdStream(prompt, cold, again.OutputTokens.ToList(), $"{length}-token prompt, sent again");
         }
         const int shared = 64;
         List<int> system = Glm5NextGoldens.Tokens(shared, 0xBB67AE85u).Select(Plain).ToList();
@@ -537,8 +540,12 @@ public sealed class Glm5NextRuntimeSpeculationTests(ITestOutputHelper output) : 
                 cold = PlainGreedy(reference, prompt.ToArray(), maxNew);
             output.WriteLine($"{fixture} {backend}: conversation {scope} reused {done.PrefixCacheReusedTokens}, drafted {request.SpecStats?.TokensDrafted}");
             Assert.Equal(scope == "chatA" ? 0 : shared, done.PrefixCacheReusedTokens);
-            Assert.Equal(cold, request.OutputTokens.ToList());
+            AssertColdStream(prompt, cold, request.OutputTokens.ToList(), $"conversation {scope}");
         }
+
+        void AssertColdStream(List<int> prompt, List<int> cold, List<int> got, string what)
+            => SpeculativeRuntimeChecks.AssertPartsOnlyAtANearTie(() => Create(fixture, backend), prompt.ToArray(), cold, got, maxNew,
+                EngineNearTie(fixture, backend), $"{fixture} {backend} {what}", output.WriteLine);
 
         static async Task<InferenceCompletion> Run(InferenceEngine engine, SequenceState request)
         {
