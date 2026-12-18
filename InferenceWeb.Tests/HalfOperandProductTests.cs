@@ -8,6 +8,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using TensorSharp;
+using TensorSharp.GGML;
 using TensorSharp.Models;
 using TensorSharp.Models.Graph;
 using TensorSharp.Runtime;
@@ -118,6 +121,89 @@ public sealed class HalfOperandProductTests : IDisposable
         {
             double rel = RelL2(scaled[i], plain[i]);
             Assert.True(rel <= 1e-5, $"{kind} step {i}: relL2 {rel:E2}");
+        }
+    }
+
+    /// <summary>The native builders' form (tsg::unnormalized_mul_mat_id, here the per-op fused MoE, MoEFFNPrefill) on the pinned
+    /// GGML backend: 16 tokens through 2 of 4 F32 experts whose gate and up are scaled by <see cref="Boost"/>, so the SwiGLU into
+    /// the down projection passes 65504 (F32 experts: the other GGML backends keep F32 operands for them). Each token's row is
+    /// the host's, within the lane's operand rounding; on ggml-vulkan the activations enter the down projection through
+    /// tsg::half_safe_rows.</summary>
+    [Fact]
+    public void PerOpExpertsPastHalfRangeMatchTheHost()
+    {
+        const int hidden = 64, ff = 32, experts = 4, used = 2, tokens = 16;
+        var rng = new Random(7);
+        float[] Rand(int n, float scale) => Enumerable.Range(0, n).Select(_ => (float)(rng.NextDouble() * 2 - 1) * scale).ToArray();
+        float[] gate = Rand(experts * ff * hidden, 0.08f * Boost), up = Rand(experts * ff * hidden, 0.08f * Boost);
+        float[] down = Rand(experts * hidden * ff, 0.08f), x = Rand(tokens * hidden, 1f);
+        int[] ids = new int[tokens * used];
+        float[] weights = new float[tokens * used];
+        for (int t = 0; t < tokens; t++)
+        {
+            ids[t * used] = t % experts; ids[t * used + 1] = (t + 1) % experts;
+            weights[t * used] = 0.6f; weights[t * used + 1] = 0.4f;
+        }
+        // The host: out[t] = sum_k w_k down_e (silu(gate_e x) * up_e x), each stack [in, out, expert] row-major per expert.
+        var expected = new float[tokens * hidden];
+        double largest = 0;
+        for (int t = 0; t < tokens; t++)
+            for (int k = 0; k < used; k++)
+            {
+                int e = ids[t * used + k];
+                var act = new double[ff];
+                for (int o = 0; o < ff; o++)
+                {
+                    double g = 0, u = 0;
+                    for (int i = 0; i < hidden; i++)
+                    {
+                        g += gate[(e * ff + o) * hidden + i] * (double)x[t * hidden + i];
+                        u += up[(e * ff + o) * hidden + i] * (double)x[t * hidden + i];
+                    }
+                    act[o] = g / (1 + Math.Exp(-g)) * u;
+                    largest = Math.Max(largest, Math.Abs(act[o]));
+                }
+                for (int o = 0; o < hidden; o++)
+                {
+                    double y = 0;
+                    for (int i = 0; i < ff; i++) y += down[(e * hidden + o) * ff + i] * act[i];
+                    expected[t * hidden + o] += (float)(weights[t * used + k] * y);
+                }
+            }
+        Assert.True(largest > 65504, $"the fixture's SwiGLU peaks at {largest:G4}, inside F16's range");
+
+        GgmlBackendType type = TestGates.PinnedGgmlBackendType;
+        var allocator = new GgmlAllocator(new GgmlContext([0], type), 0);
+        IntPtr Native(float[] values)
+        {
+            IntPtr p = Marshal.AllocHGlobal(values.Length * sizeof(float));
+            Marshal.Copy(values, 0, p, values.Length);
+            return p;
+        }
+        IntPtr g0 = Native(gate), u0 = Native(up), d0 = Native(down);
+        try
+        {
+            using var input = new Tensor(allocator, DType.Float32, tokens, hidden);
+            using var output = new Tensor(allocator, DType.Float32, tokens, hidden);
+            input.SetElementsAsFloat(x);
+            GgmlBasicOps.MoEFFNPrefill(input, output, tokens, hidden, ff, experts, used, ids, weights,
+                g0, 0, hidden, ff, (long)gate.Length * 4, u0, 0, hidden, ff, (long)up.Length * 4, d0, 0, ff, hidden, (long)down.Length * 4,
+                null, null, null, GgmlBasicOps.MoEActivation.SwiGLUSplit);
+            float[] actual = output.GetElementsAsFloat(tokens * hidden);
+            double tolerance = type == GgmlBackendType.Cpu ? 1e-4 : 2e-2;
+            for (int t = 0; t < tokens; t++)
+            {
+                float[] e = expected.AsSpan(t * hidden, hidden).ToArray(), a = actual.AsSpan(t * hidden, hidden).ToArray();
+                Assert.True(a.All(float.IsFinite), $"{type} token {t}: not finite");
+                double rel = RelL2(a, e);
+                Assert.True(rel <= tolerance, $"{type} token {t}: relL2 {rel:E2} > {tolerance:E0}");
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(g0); Marshal.FreeHGlobal(u0); Marshal.FreeHGlobal(d0);
+            GgmlBasicOps.ReleaseReuseComputeBuffers();
+            GgmlBasicOps.ClearHostBufferCache();
         }
     }
 

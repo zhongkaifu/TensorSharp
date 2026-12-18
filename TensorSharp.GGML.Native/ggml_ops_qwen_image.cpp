@@ -731,7 +731,9 @@ TSG_EXPORT int TSGgml_QwenTeTrunk(const TSGgmlQwenTeTrunkDesc* d)
             ggml_tensor* g = mm(gw, n2, gb);
             ggml_tensor* u = mm(uw, n2, ub);
             ggml_tensor* ff = ggml_mul(ctx, ggml_silu(ctx, g), u);
-            auto down = mm(dw, ff, db);
+            // The SwiGLU is not normalized: tsg::half_safe_rows where products of several rows read F16 operands (ggml_vulkan).
+            ggml_tensor* down = tsg::unnormalized_mul_mat(ctx, dw, ff);
+            if (db) down = ggml_add(ctx, down, db);
             h = ggml_add(ctx, h, down);
             if (d->deepstack && l < d->deepstack_count)
             {

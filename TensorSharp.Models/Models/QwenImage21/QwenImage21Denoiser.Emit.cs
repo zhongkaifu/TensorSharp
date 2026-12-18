@@ -354,7 +354,15 @@ namespace TensorSharp.Models.QwenImage21
                         int up = Linear(upW, x, rows, l.Up, gu[1]);
                         activated = b.Op(GraphOp.SwigluSplit, gate, up);
                     }
-                    return Linear(blk.Down, activated, rows, l.Down);
+                    // The SwiGLU is not normalized: where products of several rows read F16 operands (ggml-vulkan) a row past an L2
+                    // norm of 4096 enters the down projection divided by s = |row| / 4096 and the projection's row (its LoRA delta's
+                    // too) is multiplied back by s: the same values in exact arithmetic, the same bits for the rows within that norm
+                    // (s = 1), and no value past 4096 (StandardDecoderModel.HalfSafeRows).
+                    if (!_executor.Capabilities.HalfOperandProducts || rows <= 1) return Linear(blk.Down, activated, rows, l.Down);
+                    const float norm = 4096f;
+                    int normOver = Unary(GraphOp.Sqrt, ScaleBias(b.Op(GraphOp.SumRows, Unary(GraphOp.Sqr, activated)), 1f / (norm * norm), 0f));
+                    int scale = b.Op(GraphOp.Clamp, stackalloc[] { normOver }, default, stackalloc[] { 1f, float.PositiveInfinity });
+                    return b.Op(GraphOp.Mul, Linear(blk.Down, b.Op(GraphOp.Div, activated, scale), rows, l.Down), scale);
                 }
                 if (managed && seq > ManagedMlpRows)
                 {

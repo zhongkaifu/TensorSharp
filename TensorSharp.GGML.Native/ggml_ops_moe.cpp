@@ -1704,7 +1704,8 @@ namespace
         }
 
         // Down projection: [hidden_dim, n_used, seq_len]
-        ggml_tensor* down_proj = ggml_mul_mat_id(ctx, down_w, activated, ids_t);
+        ggml_tensor* down_proj = tsg::activation_may_pass_half(activation_type == MOE_ACT_SWIGLU_OAI, swiglu_limit)
+            ? tsg::unnormalized_mul_mat_id(ctx, down_w, activated, ids_t) : ggml_mul_mat_id(ctx, down_w, activated, ids_t);
         if (down_proj == nullptr)
         {
             set_last_error("MoE prefill: ggml_mul_mat_id(down) failed.");
@@ -2479,7 +2480,8 @@ namespace
                 case MOE_ACT_SWIGLU_OAI: act = ggml_swiglu_oai(ctx, gate, up, p.oai_alpha, p.oai_limit); break;
                 default: act = ggml_geglu_split(ctx, gate, up); break;
             }
-            ggml_tensor* weighted = ggml_mul(ctx, ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
+            ggml_tensor* weighted = ggml_mul(ctx, tsg::activation_may_pass_half(p.activation_type == MOE_ACT_SWIGLU_OAI, p.swiglu_limit)
+                ? tsg::unnormalized_mul_mat_id(ctx, dw, act, ids_t) : ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
             ggml_tensor* written = ggml_set_rows(ctx, acc_t, ggml_reshape_2d(ctx, weighted, hidden, padded), dst_t);
             if (written == nullptr)
             {
@@ -3143,7 +3145,8 @@ namespace
                 case MOE_ACT_SWIGLU_OAI: act = ggml_swiglu_oai(ctx, gate, up, p.oai_alpha, p.oai_limit); break;
                 default: act = ggml_geglu_split(ctx, gate, up); break;
             }
-            ggml_tensor* weighted = ggml_mul(ctx, ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
+            ggml_tensor* weighted = ggml_mul(ctx, tsg::activation_may_pass_half(p.activation_type == MOE_ACT_SWIGLU_OAI, p.swiglu_limit)
+                ? tsg::unnormalized_mul_mat_id(ctx, dw, act, ids_t) : ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
             ggml_tensor* written = ggml_set_rows(ctx, acc_t, ggml_reshape_2d(ctx, weighted, hidden, padded), dst_t);
             ggml_set_output(written);
             ggml_cgraph* graph = ggml_new_graph_custom(ctx, 64, false);

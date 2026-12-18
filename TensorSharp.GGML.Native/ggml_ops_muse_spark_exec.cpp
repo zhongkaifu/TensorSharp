@@ -1467,11 +1467,13 @@ struct builder
 
     /// One expert stack applied to `a`: ggml_mul_mat_id, or host_moe_matmul for a
     /// small batch on a host stack in ggml's plain layout (not CPU_REPACK).
-    ggml_tensor * expert_matmul(ggml_tensor * w, bool on_host, ggml_tensor * a, ggml_tensor * ids, int64_t n, quantized & aq)
+    /// `unnormalized`: `a` is not normalized (the SwiGLU into the down stack), tsg::unnormalized_mul_mat_id on the device.
+    ggml_tensor * expert_matmul(ggml_tensor * w, bool on_host, ggml_tensor * a, ggml_tensor * ids, int64_t n, quantized & aq,
+                                bool unnormalized = false)
     {
         if (!on_host || n < 2 || n > m.host_moe_max_tokens || ids->ne[0] * n > HOST_MOE_MAX_PICKS
             || !w->buffer || !ggml_backend_buffer_is_host(w->buffer) || w->buffer == m.repack_buf)
-            return ggml_mul_mat_id(ctx, w, a, ids);
+            return unnormalized ? tsg::unnormalized_mul_mat_id(ctx, w, a, ids) : ggml_mul_mat_id(ctx, w, a, ids);
         const ggml_type vdt = ggml_get_type_traits_cpu(w->type)->vec_dot_type;
         if (aq.type != vdt)
         {
@@ -1518,7 +1520,7 @@ struct builder
         ggml_tensor * gt = expert_matmul(L.gate_exps, L.cpu_stack[0], x, selected, n, xq);
         ggml_tensor * h = ggml_swiglu_split(ctx, gt, up);
         quantized hq;
-        ggml_tensor * experts = expert_matmul(L.down_exps, L.cpu_stack[2], h, selected, n, hq);  // [latent, n_used, n]
+        ggml_tensor * experts = expert_matmul(L.down_exps, L.cpu_stack[2], h, selected, n, hq, true);  // [latent, n_used, n]
 
         // Normalize every expert's output BEFORE its routing weight applies.
         experts = ggml_mul(ctx, experts, L.post_exp_norm);

@@ -545,6 +545,54 @@ namespace tsg
         return bonsai_mul_mat(ctx, w, x, key);
     }
 
+    // ggml-vulkan's products of several rows (a MUL_MAT of more than 8 rows, a MUL_MAT_ID of more than 8 tokens) read F32
+    // operands as F16 on a device with F16 arithmetic, where a value past 65504 is infinite (its F32 shaders are built only
+    // for devices without F16, and supports_op refuses an F32 operand request). A product of rows that are not normalized (a
+    // gated MLP's intermediate, a residual stream) takes each row divided by s = max(1, |row| / 4096) there and multiplies the
+    // product's row by s: the same values in exact arithmetic, the same bits for a row within that norm (s is exactly 1), and
+    // for one beyond it no value past 4096 nor 32-value block sum (a q8_1 quantization's F16 sum) past 23170 (the graph IR's
+    // GraphCapabilities.HalfOperandProducts with StandardDecoderModel.HalfSafeRows). Elsewhere, and for one row, the product as
+    // it is. TS_GGML_VULKAN_HALF_SAFE_ROWS=0 (an A/B switch, also read by GgmlGraphExecutor) leaves the rows as they are.
+    inline bool half_operand_rows(std::int64_t rows)
+    {
+        static const bool off = [] { const char* e = std::getenv("TS_GGML_VULKAN_HALF_SAFE_ROWS"); return e != nullptr && std::strcmp(e, "0") == 0; }();
+        return g_backend_type == BACKEND_TYPE_VULKAN && rows > 1 && !off;
+    }
+
+    // Rows x divided by their scale s = max(1, |row| / 4096), and s [1, ne1, ne2, ne3].
+    inline std::pair<ggml_tensor*, ggml_tensor*> half_safe_rows(ggml_context* ctx, ggml_tensor* x)
+    {
+        if (!ggml_is_contiguous(x)) x = ggml_cont(ctx, x);
+        constexpr float norm = 4096.0f;
+        ggml_tensor* norm_over = ggml_sqrt(ctx, ggml_scale(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, x)), 1.0f / (norm * norm)));
+        ggml_tensor* scale = ggml_clamp(ctx, norm_over, 1.0f, std::numeric_limits<float>::max());
+        return { ggml_div(ctx, x, scale), scale };
+    }
+
+    // w · x over rows x that are not normalized (half_operand_rows).
+    inline ggml_tensor* unnormalized_mul_mat(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x)
+    {
+        if (!half_operand_rows(x->ne[1] * x->ne[2] * x->ne[3])) return ggml_mul_mat(ctx, w, x);
+        auto [rows, scale] = half_safe_rows(ctx, x);
+        return ggml_mul(ctx, ggml_mul_mat(ctx, w, rows), scale);
+    }
+
+    // Whether a gated activation can pass F16's 65504: not a SwiGLU clamped below 255 (|silu(min(g, L)) * clamp(u, -L, L)| <=
+    // L^2 < 65504: DeepSeek V4.1, GLM-5.3 Flash), nor GPT-OSS's SwiGLU-OAI (clamped likewise); the graph IR's SwigluMayPassHalf.
+    inline bool activation_may_pass_half(bool oai, float swiglu_limit)
+    {
+        return !oai && !(swiglu_limit > 0.0f && static_cast<double>(swiglu_limit) * swiglu_limit < 65504.0);
+    }
+
+    // The experts w (MUL_MAT_ID by ids [K, tokens]) over activations x [ff, K, tokens] that are not normalized: each route's
+    // row through half_safe_rows, the route's output [n, K, tokens] times its scale (half_operand_rows).
+    inline ggml_tensor* unnormalized_mul_mat_id(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* ids)
+    {
+        if (!half_operand_rows(ids->ne[1])) return ggml_mul_mat_id(ctx, w, x, ids);
+        auto [rows, scale] = half_safe_rows(ctx, x);
+        return ggml_mul(ctx, ggml_mul_mat_id(ctx, w, rows, ids), scale);
+    }
+
     // Same, for the paths that submit asynchronously and drain separately.
     inline void sync_backend(ggml_backend_t backend)
     {

@@ -514,8 +514,8 @@ static int df_inject_one(
         ggml_tensor* fc_t = ggml_new_tensor_2d(ctx, static_cast<ggml_type>(fc_type), fc_ne0, fc_ne1);
         ggml_tensor* enc_norm_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden_size);
 
-        // g = rmsnorm(fc @ feat) * enc_output_norm
-        ggml_tensor* g = ggml_mul(ctx, ggml_rms_norm(ctx, df_scaled(ctx, ggml_mul_mat(ctx, fc_t, feat), scales, 0), eps), enc_norm_t);
+        // g = rmsnorm(fc @ feat) * enc_output_norm; the features are the target's residual stream, not normalized
+        ggml_tensor* g = ggml_mul(ctx, ggml_rms_norm(ctx, df_scaled(ctx, tsg::unnormalized_mul_mat(ctx, fc_t, feat), scales, 0), eps), enc_norm_t);
 
         std::vector<DfLayer> layers(num_layers);
         for (int l = 0; l < num_layers; l++)
@@ -1095,7 +1095,7 @@ static int df_draft_block(
             ggml_tensor* gate = df_scaled(ctx, ggml_mul_mat(ctx, lt.gate_w, fh), scales, 6 + 9 * l + 4);
             ggml_tensor* up   = df_scaled(ctx, ggml_mul_mat(ctx, lt.up_w, fh), scales, 6 + 9 * l + 5);
             ggml_tensor* act  = ggml_mul(ctx, ggml_silu(ctx, gate), up);
-            ggml_tensor* down = df_scaled(ctx, ggml_mul_mat(ctx, lt.down_w, act), scales, 6 + 9 * l + 6);
+            ggml_tensor* down = df_scaled(ctx, tsg::unnormalized_mul_mat(ctx, lt.down_w, act), scales, 6 + 9 * l + 6);
             if (use_conv)
             {
                 down = conv_all_taps
