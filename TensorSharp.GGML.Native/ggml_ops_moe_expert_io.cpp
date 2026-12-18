@@ -643,6 +643,25 @@ namespace tsg
 #endif
     }
 
+#if !defined(_WIN32)
+    namespace
+    {
+        // Under g_mutex: the mapping is going away. Its cached experts must not outlive it, since a later model can be
+        // mapped at the same address.
+        void drop_file_locked(std::vector<MappedFile>::iterator it)
+        {
+            for (auto s = g_lru.begin(); s != g_lru.end();)
+            {
+                Slot* slot = *s++;
+                const auto* k = static_cast<const std::uint8_t*>(slot->key);
+                if (k >= it->base && k < it->base + it->length) free_slot(slot);
+            }
+            close(it->fd);
+            g_files.erase(it);
+        }
+    }
+#endif
+
     void host_expert_io_on_drop(const void* ptr)
     {
 #if !defined(_WIN32)
@@ -654,20 +673,40 @@ namespace tsg
         {
             const auto* q = static_cast<const std::uint8_t*>(ptr);
             if (q < it->base || q >= it->base + it->length) continue;
-            // The mapping is going away: its cached experts must not outlive it,
-            // since a later model can be mapped at the same address.
-            for (auto s = g_lru.begin(); s != g_lru.end();)
-            {
-                Slot* slot = *s++;
-                const auto* k = static_cast<const std::uint8_t*>(slot->key);
-                if (k >= it->base && k < it->base + it->length) free_slot(slot);
-            }
-            close(it->fd);
-            g_files.erase(it);
+            drop_file_locked(it);
             return;
         }
 #else
         (void)ptr;
+#endif
+    }
+
+    // A release names host bytes whose backend copies go; the mapping goes only when the release is all of it (a model's
+    // owner release at Dispose) or names its start. Every release inside a mapping had unregistered the whole file: GLM-5.3
+    // Flash drops its absorbed MLA rows' device copies at load (22 weight ranges inside two of its three shards), and every
+    // later window miss of those shards was then copied from the mapping on the seam's thread, a page fault at a time (~345
+    // MB/s on an M5 Pro 48 GB, where the preads in flight read 3.7-3.9 GB/s): UD-IQ1_S decoded 0.67 tok/s against 7.96, and a
+    // 23-token prompt took 41.5 s against 2.4.
+    void host_expert_io_on_release(std::uintptr_t begin, std::uintptr_t end)
+    {
+#if !defined(_WIN32)
+        if (begin == 0) return;
+        auto covered = [&](const MappedFile& f) {
+            const auto base = reinterpret_cast<std::uintptr_t>(f.base);
+            return end == begin ? begin == base : begin <= base && base + f.length <= end;
+        };
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (std::none_of(g_files.begin(), g_files.end(), covered)) return;
+        }
+        host_expert_io_wait_async();   // a batch in flight still reads these files
+        std::lock_guard<std::mutex> lock(g_mutex);
+        prefetch_settle_locked();      // and a read-ahead one writes into slots
+        for (auto it = g_files.begin(); it != g_files.end();)
+            if (covered(*it)) { drop_file_locked(it); it = g_files.begin(); }
+            else ++it;
+#else
+        (void)begin; (void)end;
 #endif
     }
 

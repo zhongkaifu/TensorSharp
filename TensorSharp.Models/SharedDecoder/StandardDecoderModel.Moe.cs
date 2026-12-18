@@ -49,6 +49,9 @@ namespace TensorSharp.Models
         /// with a host expert cache of <paramref name="budgetBytes"/>.</summary>
         internal bool EnableHostExpertIoForTests(long budgetBytes) => EnableHostExpertIo(budgetBytes);
 
+        /// <summary>Tests: the model file's mappings (each shard's), as <see cref="EnableHostExpertIo"/> registers them.</summary>
+        internal IReadOnlyList<(IntPtr Base, long Length, string Path)> MappedRegionsForTests => _gguf.MappedRegions();
+
         /// <summary>Whether the selected experts' softmax weights are renormalized to sum to 1
         /// (Mixtral / Qwen-MoE <c>norm_topk_prob</c>). Families may override; the default reads
         /// <c>{arch}.expert_weights_norm</c> and falls back to true.</summary>
