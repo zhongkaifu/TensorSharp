@@ -175,8 +175,8 @@ public sealed class GptOssRuntimeTests : IDisposable
     public void ChunkedPrefillMatchesOneChunk(string name, string executor)
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
-        // A chunk of up to 8 rows takes ggml-cuda's 8-bit matvec and a longer one its 4-bit route by default (CC 12.x), so a
-        // prompt in pieces and in one chunk compare on the 8-bit route.
+        // A chunk of up to 16 rows takes 8-bit activations (ggml-cuda's matvec up to 8, the decode-row rule up to 16) and a
+        // longer one its 4-bit route by default (CC 12.x), so a prompt in pieces and in one chunk compare on the 8-bit route.
         using var eightBit = EightBitFp4Activations();
         BackendType backend = executor == "ggml" ? TestGates.PinnedGgmlBackend : BackendType.Cpu;
         using var model = Create(Fixture(name), backend);

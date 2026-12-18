@@ -706,24 +706,26 @@ namespace TensorSharp.Models
         internal const int SmallChunkRows = 16;
 
         /// <summary>
-        /// Whether a step of <paramref name="counts"/> rows a sequence asks ggml for 8-bit activations on its NVFP4 products
-        /// whatever <c>--nvfp4-prompt-activations</c> says: on ggml_cuda, a step whose every sequence has at most
-        /// <see cref="SmallChunkRows"/> rows (decode rows, verify windows up to a block drafter's 16, a prompt's short last
+        /// Whether a step of <paramref name="counts"/> rows a sequence asks ggml for 8-bit activations on its FP4 (NVFP4 and
+        /// MXFP4) products whatever <c>--nvfp4-prompt-activations</c> says: on ggml_cuda, a step whose every sequence has at
+        /// most <see cref="SmallChunkRows"/> rows (decode rows, verify windows up to a block drafter's 16, a prompt's short last
         /// chunk).
         /// <para>
         /// ggml-cuda quantizes a product of up to 8 rows to 8 bits (its matvec, MMVQ) and, on GPUs with FP4 tensor cores, one
-        /// of more rows to NVFP4 (its MMQ) unless asked otherwise. A decode or verify step crosses 8 rows when several
-        /// requests run together (two DFlash2 windows of 8 make 16) or a window is wider than 7 drafts, so the same request's
-        /// tokens were drawn from W4A8 logits alone and from W4A4 ones beside a neighbour. These rows are few, so the 8-bit
-        /// MMQ reads the weights as the 4-bit one does; the option keeps the prompt chunks' choice.
+        /// of more rows to the weight's own FP4 format (its MMQ: NVFP4, or MXFP4 for gpt-oss's experts) unless asked otherwise.
+        /// A decode or verify step crosses 8 rows when several requests run together (two DFlash2 windows of 8 make 16) or a
+        /// window is wider than 7 drafts, so the same request's tokens were drawn from W4A8 logits alone and from W4A4 ones
+        /// beside a neighbour, and a verify window's rows were not the decode rows of their positions: speculation was not
+        /// lossless. These rows are few, so the 8-bit MMQ reads the weights as the 4-bit one does; the option keeps the prompt
+        /// chunks' choice.
         /// </para>
         /// <para>
-        /// The rule asks for the NVFP4 products' only. ggml-cuda runs an MXFP4 product of more rows than its matvec takes on
-        /// MXFP4 activations the same way, which only <c>--nvfp4-prompt-activations q8</c> turns off here: such a step's rows
-        /// (9 or more decode rows, a verify window past 8 rows) part from the rows of its one-row steps.
+        /// The cost, gpt-oss-20b MXFP4 on an RTX PRO 4000 Blackwell (4 interleaved runs an arm): decoding 9 to 32 concurrent
+        /// requests 6.5% to 12% slower (12 requests: 599 to 526 tokens/s), 1 to 8 requests and 512- or 2048-token prompts
+        /// unchanged (within 1%).
         /// </para>
         /// </summary>
-        internal static bool DecodeRowsTakeQ8Nvfp4Activations(BackendType backend, int[] counts)
+        internal static bool DecodeRowsTakeQ8Fp4Activations(BackendType backend, int[] counts)
             => backend == BackendType.GgmlCuda && counts is { Length: > 0 } && Array.TrueForAll(counts, c => c <= SmallChunkRows);
 
         /// <summary>Drop replayable graphs: a bound cache or state was reallocated, freed, or
@@ -5752,17 +5754,18 @@ namespace TensorSharp.Models
                 : base(record, model.FloatProductsForTests)
             {
                 // An explicit precision choice applies to every step, and to both FP4 types (NVFP4 and MXFP4: ggml runs
-                // both W4A4 on Blackwell). The batched FP4 route needs one token per lane and no verification states.
-                // ggml chooses W4A4 where the device supports it.
+                // both W4A4 on Blackwell); without one, decode-size steps take 8-bit activations on both
+                // (DecodeRowsTakeQ8Fp4Activations) and prompt chunks ggml's W4A4 where the device supports it. A family's
+                // native FP4 batched decode (UseNativeFp4BatchedDecode: one token per lane, no verification states) keeps
+                // the block-scaled FP4 activations it opted into.
                 bool nativeFp4Batch = model.UseNativeFp4BatchedDecode && !model._rankGraphs && model._mesh.Stages == 1 &&
                     decode && !snapshots && rows == counts.Length && rows is >= 9 and <= 16;
-                if (model.Q8Nvfp4ActivationsOnGgml)
+                if (model.Q8Fp4ActivationsOnGgml || (!nativeFp4Batch && model.AppliesNvfp4PromptActivationsOnGgml &&
+                    DecodeRowsTakeQ8Fp4Activations(model._backend, counts)))
                 {
                     MarkQ8Nvfp4Activations();
                     MarkQ8Mxfp4Activations();
                 }
-                else if (!nativeFp4Batch && model.AppliesNvfp4PromptActivationsOnGgml && DecodeRowsTakeQ8Nvfp4Activations(model._backend, counts))
-                    MarkQ8Nvfp4Activations();
                 // A family's opt-in to ggml-cuda's fusions' allocation dependencies (GgmlCudaBackendFusions).
                 if (model._backend == BackendType.GgmlCuda && model.GgmlCudaBackendFusions) MarkBackendFusions();
                 RecurrentSnapshots = snapshots;

@@ -234,14 +234,15 @@ namespace TensorSharp.Models
         public Nvfp4PromptActivations Nvfp4PromptActivations { get; } = Nvfp4PromptActivationsConfig.Current;
 
         /// <summary>Whether this family's forward on a GGML backend applies <see cref="Nvfp4PromptActivations"/> to all of
-        /// its NVFP4 products: the shared decoder runtime's graphs and per-op products do (StandardDecoderModel); a family
-        /// with a native forward of its own keeps ggml's default activations there. Direct CUDA applies it to every family's
-        /// products (CudaAllocator).</summary>
+        /// its FP4 (NVFP4 and MXFP4) products: the shared decoder runtime's graphs and per-op products do, and on ggml_cuda its
+        /// decode rows and verify windows take 8-bit activations whatever the option says
+        /// (StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations); a family with a native forward of its own keeps ggml's
+        /// default activations there. Direct CUDA applies it to every family's NVFP4 products (CudaAllocator).</summary>
         protected virtual bool AppliesNvfp4PromptActivationsOnGgml => false;
 
         /// <summary>The GGML per-op FP4 (NVFP4 and MXFP4) products ask for 8-bit activations (<see cref="Nvfp4PromptActivations"/>,
         /// where this family applies it).</summary>
-        private protected bool Q8Nvfp4ActivationsOnGgml
+        private protected bool Q8Fp4ActivationsOnGgml
             => Nvfp4PromptActivations == Nvfp4PromptActivations.Q8 && AppliesNvfp4PromptActivationsOnGgml;
 
         /// <summary>A CUDA allocator this model computes on runs its NVFP4 prompt products with the model's activations.</summary>
@@ -2219,7 +2220,7 @@ namespace TensorSharp.Models
                 int outDim = (int)qw.Ne1;
                 result = new Tensor(_allocator, DType.Float32, seqLen, outDim);
                 if (IsGgmlBackend)
-                    GgmlBasicOps.AddmmQuant(result, input, qw.CacheKey, qw.GgmlType, qw.Ne0, qw.Ne1, qw.RawBytes, Q8Nvfp4ActivationsOnGgml);
+                    GgmlBasicOps.AddmmQuant(result, input, qw.CacheKey, qw.GgmlType, qw.Ne0, qw.Ne1, qw.RawBytes, Q8Fp4ActivationsOnGgml);
                 else
                     AddmmQuantManaged(result, input, qw);
                 // NVFP4 scale2 sidecar ("<base>.scale"): the true weight is
@@ -2458,7 +2459,7 @@ namespace TensorSharp.Models
                 // pointer. Passing Data would miss the resident copy and re-upload
                 // the weight on every call.
                 GgmlBasicOps.AddmmQuant(result, input, weight.CacheKey, weight.GgmlType, weight.Ne0, weight.Ne1, weight.RawBytes,
-                    Q8Nvfp4ActivationsOnGgml);
+                    Q8Fp4ActivationsOnGgml);
                 return;
             }
 

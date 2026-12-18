@@ -682,8 +682,9 @@ namespace TensorSharp.Graph
         /// activations are 8-bit already.</summary>
         public bool Q8Nvfp4Activations { get; }
         /// <summary>The program's MXFP4 products quantize their activation rows to 8 bits, as
-        /// <see cref="Q8Nvfp4Activations"/> does its NVFP4 products' (the model's <see cref="Nvfp4PromptActivations.Q8"/>, which
-        /// asks it for both FP4 types; <see cref="GraphProgramBuilder.MarkQ8Mxfp4Activations"/>). ggml-cuda runs an MXFP4 product
+        /// <see cref="Q8Nvfp4Activations"/> does its NVFP4 products' (the model's <see cref="Nvfp4PromptActivations.Q8"/>, and the
+        /// shared decoder's decode rows and verify windows on ggml_cuda, which ask it for both FP4 types;
+        /// <see cref="GraphProgramBuilder.MarkQ8Mxfp4Activations"/>). ggml-cuda runs an MXFP4 product
         /// of more rows than its matvec takes on MXFP4 activations (W4A4) on Blackwell unless asked otherwise; every other route
         /// quantizes them to 8 bits already.</summary>
         public bool Q8Mxfp4Activations { get; }
