@@ -1238,7 +1238,7 @@ namespace tsg
     // a layer whose tier part is missing untiered, skips one whose result nothing reads, and fails a step whose inputs or
     // tier part it must use have no memory as a graph's compute allocation fails ("failed to allocate the graph's compute
     // memory"), which the runtime frees memory for and retries. Counters: 0 layers computed untiered, 1 seams skipped,
-    // 2 steps failed (TSGgml_HostMoeSeamGuards).
+    // 2 steps failed, 3 MoE-stream graph allocations the device refused (TSGgml_HostMoeSeamGuards).
     void host_moe_seam_count(int which);
     // Tests: forced faults (TSGgml_HostMoeInjectSeamFaults); each call consumes one injected fault of its kind.
     enum HostMoeSeamFault
@@ -1249,7 +1249,8 @@ namespace tsg
         kSeamFaultStreamAlloc = 4,      // a MoE-stream graph allocation fails (alloc_graph_moe_stream_gallocr)
         kSeamFaultSwapSourceEvicted = 5,   // a tier swap's source pages read as not in memory (tier_adapt skips the swap)
         kSeamFaultPinnedUnavailable = 6,   // discrete Vulkan's pinned transfer memory is unavailable (the transfers wait)
-        kSeamFaultKinds = 7,
+        kSeamFaultStreamNoRoom = 7,     // a MoE-stream graph's memory plan finds no room (plan_moe_stream_memory)
+        kSeamFaultKinds = 8,
     };
     bool host_moe_seam_fault(int kind);
     // The cold routes of a tiered prompt span (ids / weights / pad [cold_used, seq] from host_moe_split_hot_routes, x

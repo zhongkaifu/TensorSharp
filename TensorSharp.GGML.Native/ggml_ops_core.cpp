@@ -1816,8 +1816,13 @@ namespace tsg
 
     bool alloc_graph_moe_stream_gallocr(ggml_cgraph* graph)
     {
-        if (host_moe_seam_fault(kSeamFaultStreamAlloc)) return false;   // tests (TSGgml_HostMoeInjectSeamFaults)
-        return alloc_graph_in_gallocr_slot(graph, g_moe_stream_gallocr_slots, "moe-stream-gallocr");
+        // A refusal is counted (TSGgml_HostMoeSeamGuards [3]): the device's, or a test's (TSGgml_HostMoeInjectSeamFaults).
+        if (host_moe_seam_fault(kSeamFaultStreamAlloc) || !alloc_graph_in_gallocr_slot(graph, g_moe_stream_gallocr_slots, "moe-stream-gallocr"))
+        {
+            host_moe_seam_count(3);
+            return false;
+        }
+        return true;
     }
 
     bool plan_moe_stream_memory(ggml_cgraph* graph, MoeStreamMemoryPlan& plan)
@@ -1850,7 +1855,8 @@ namespace tsg
         // The measured graph includes complete expert stacks even when only
         // selected experts will be uploaded. ggml releases the old allocation
         // before growing it, so only the growth must fit currently free VRAM.
-        const bool fits = moe_stream_memory_fits(plan.required, plan.free, plan.reusable);
+        // (Tests: a plan that finds no room, TSGgml_HostMoeInjectSeamFaults.)
+        const bool fits = moe_stream_memory_fits(plan.required, plan.free, plan.reusable) && !host_moe_seam_fault(kSeamFaultStreamNoRoom);
         plan.reason = fits ? "fits" : "insufficient-headroom";
         return fits;
     }

@@ -2217,10 +2217,11 @@ namespace TensorSharp.GGML
 
         /// <summary>Process totals of the host-MoE seams' memory guards (TSGgml_HostMoeSeamGuards): layers computed untiered
         /// because the step's graph held no tier part, seams skipped because nothing read their result, steps failed because a
-        /// seam's tensors had no memory. Monotonic.</summary>
+        /// seam's tensors had no memory, MoE-stream graph allocations the device refused (-1 from a library that counts only
+        /// the first three). Monotonic.</summary>
         public static unsafe long[] HostMoeSeamGuards()
         {
-            var values = new long[3];
+            var values = new long[] { 0, 0, 0, -1 };
             fixed (long* p = values)
                 GgmlNative.TSGgml_HostMoeSeamGuards(p, values.Length);
             return values;
@@ -2250,6 +2251,9 @@ namespace TensorSharp.GGML
             /// <summary>A discrete ggml_vulkan device's pinned transfer memory is unavailable: host-MoE seams and owned nodes
             /// transfer synchronously.</summary>
             PinnedUnavailable = 6,
+            /// <summary>A MoE-stream graph's memory plan finds no room: a span of up to 512 rows runs on the host, a wider one
+            /// streams in smaller batches, without asking the device.</summary>
+            StreamNoRoom = 7,
         }
 
         /// <summary>Test seam: the next <paramref name="count"/> checks of <paramref name="fault"/> fail as their allocation or

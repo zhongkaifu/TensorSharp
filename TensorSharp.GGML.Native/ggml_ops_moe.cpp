@@ -1835,34 +1835,64 @@ namespace
             seq_len >= stream_threshold &&
             dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
 
-        // The host takes a few hundred rows in about the time the stream would. On a wider step, first try streaming
-        // smaller batches of this layer's expert work when the full batch does not fit.
+        // The host takes a few hundred rows in about the time the stream would. On a wider step, stream smaller batches of
+        // this layer's expert work when the full batch does not fit.
         constexpr int kHostFallbackRows = 512;
         const bool host_fallback = p.run_on_cpu && seq_len <= kHostFallbackRows;
-        if (stream_experts && (p.post_expert_norm != nullptr || host_fallback))
+        // The preceding segment has already written KV and recurrent state. Shrink only this layer's token-independent
+        // expert work, reusing the input and routes the segment already produced: batches of a quarter of the rows (at
+        // least kHostFallbackRows), each planned again, so a batch of up to kHostFallbackRows rows that still does not fit
+        // runs on the host.
+        auto stream_in_batches = [&]() -> int
         {
-            // A complete expert stack plus scratch must fit even though uploads
-            // are filtered to the experts routed in this batch; where it does
-            // not, the layer's rows run on the host. (Spark evaluates an
-            // offloaded layer once on the pinned device, rank 0 under TP.) Every
-            // family's short step is checked: Qwen4-35B-A3B UD-Q4_K_XL with
-            // 17 GB of resident experts on a 24 GB A5000 found no 480 MB for a
-            // 132-row step of four new requests, and the step failed them all.
+            const int batch = std::max(kHostFallbackRows, seq_len / 4);
+            for (int row = 0; row < seq_len; row += batch)
+            {
+                MoEFFNGraphParams part = p;
+                const std::size_t values = static_cast<std::size_t>(row) * hidden_dim;
+                const std::size_t routes = static_cast<std::size_t>(row) * n_used;
+                part.seq_len = std::min(batch, seq_len - row);
+                part.hidden_in += values;
+                if (residual_mode) part.residual_in_out += values;
+                else part.hidden_out += values;
+                part.selected_experts += routes;
+                part.routing_weights += routes;
+                if (p.route_up_scales != nullptr) part.route_up_scales += routes;
+                if (!moe_ffn_prefill_graph_impl(part)) return 0;
+                host_read_barrier();
+            }
+            return 1;
+        };
+        if (stream_experts)
+        {
+            // A complete expert stack plus scratch must fit even though uploads are filtered to the experts routed in this
+            // batch; where it does not, the layer's rows run on the host (a batch of up to kHostFallbackRows rows, and Spark,
+            // which evaluates an offloaded layer once on the pinned device, rank 0 under TP) or in smaller batches (a wider
+            // one). Every family's short step is checked: Qwen4-35B-A3B UD-Q4_K_XL with 17 GB of resident experts on a 24 GB
+            // A5000 found no 480 MB for a 132-row step of four new requests, and the step failed them all. A wider batch is
+            // checked too: it had allocated first and fallen back after the device refused, and DeepSeek V4.1 1214 tiered on
+            // an A40 (four 8K prompts at once) asked ggml-vulkan for its last layer's whole stacks, 5.0 GiB, for each 560-row
+            // replay span, 7 refused allocations a run (two driver errors each), before computing the rows on the host.
             MoeStreamMemoryPlan plan;
-            stream_experts = plan_moe_stream_memory(graph, plan);
+            const bool fits = plan_moe_stream_memory(graph, plan);
+            const bool no_room = !fits && std::strcmp(plan.reason, "insufficient-headroom") == 0;
+            const bool batches = !host_fallback && p.post_expert_norm == nullptr && no_room;
+            // A wider batch whose plan could not be made (no reading) is still tried whole, as before.
+            if (p.post_expert_norm != nullptr || host_fallback) stream_experts = fits;
             struct LastDecision { const char* reason = nullptr; std::size_t required = 0, reusable = 0; };
             static thread_local LastDecision last[TSG_MAX_DEVICES];
             auto& previous = last[tsg::g_active_rank];
-            // Spark's every decision (its benchmark parses them); another family's only when its rows stay on the host.
-            const bool report = p.post_expert_norm != nullptr || !stream_experts;
+            // Spark's every decision (its benchmark parses them); another family's only when its rows do not stream whole.
+            const bool report = p.post_expert_norm != nullptr || !stream_experts || batches;
             if (report && (previous.reason != plan.reason || previous.required != plan.required || previous.reusable != plan.reusable))
             {
                 std::fprintf(stderr, "[%s] rank=%d rows=%d decision=%s reason=%s required=%zu free=%zu reusable=%zu\n",
-                    p.post_expert_norm != nullptr ? "muse-spark-stream" : "moe-stream", tsg::g_active_rank, seq_len, stream_experts ? "stream" : "cpu", plan.reason,
-                    plan.required, plan.free, plan.reusable);
+                    p.post_expert_norm != nullptr ? "muse-spark-stream" : "moe-stream", tsg::g_active_rank, seq_len,
+                    batches ? "batches" : stream_experts ? "stream" : "cpu", plan.reason, plan.required, plan.free, plan.reusable);
                 std::fflush(stderr);
                 previous = { plan.reason, plan.required, plan.reusable };
             }
+            if (batches) return stream_in_batches();
         }
 
         if (p.run_on_cpu && !stream_experts)
@@ -2038,25 +2068,8 @@ namespace
                         on_host.allow_device_stream = false;
                         return moe_ffn_prefill_graph_impl(on_host);
                     }
-                    // The preceding segment has already written KV and recurrent state. Shrink only this layer's
-                    // token-independent expert work, reusing the input and routes the segment already produced.
-                    const int batch = std::max(kHostFallbackRows, seq_len / 4);
-                    for (int row = 0; row < seq_len; row += batch)
-                    {
-                        MoEFFNGraphParams part = p;
-                        const std::size_t values = static_cast<std::size_t>(row) * hidden_dim;
-                        const std::size_t routes = static_cast<std::size_t>(row) * n_used;
-                        part.seq_len = std::min(batch, seq_len - row);
-                        part.hidden_in += values;
-                        if (residual_mode) part.residual_in_out += values;
-                        else part.hidden_out += values;
-                        part.selected_experts += routes;
-                        part.routing_weights += routes;
-                        if (p.route_up_scales != nullptr) part.route_up_scales += routes;
-                        if (!moe_ffn_prefill_graph_impl(part)) return 0;
-                        host_read_barrier();
-                    }
-                    return 1;
+                    // The plan found room (or had no reading) and the device still refused.
+                    return stream_in_batches();
                 }
                 set_last_error("MoE prefill: failed to allocate backend buffer for graph tensors.");
                 return 0;
@@ -4500,13 +4513,13 @@ namespace tsg
 
     namespace
     {
-        std::atomic<long long> g_seam_guard_counts[3];
+        std::atomic<long long> g_seam_guard_counts[4];
         std::atomic<int> g_seam_faults[kSeamFaultKinds];
     }
 
     void host_moe_seam_count(int which)
     {
-        if (which >= 0 && which < 3) g_seam_guard_counts[which].fetch_add(1, std::memory_order_relaxed);
+        if (which >= 0 && which < 4) g_seam_guard_counts[which].fetch_add(1, std::memory_order_relaxed);
     }
 
     bool host_moe_seam_fault(int kind)
@@ -5323,12 +5336,13 @@ extern "C"
     }
 
     // The host-MoE seams' memory guards (tsg::host_moe_seam_count): layers computed untiered because the step's graph held
-    // no tier part, seams skipped because nothing read their result, steps failed because a seam's tensors had no memory.
-    // Writes min(capacity, 3); returns the count written.
+    // no tier part, seams skipped because nothing read their result, steps failed because a seam's tensors had no memory,
+    // MoE-stream graph allocations the device refused (alloc_graph_moe_stream_gallocr). Writes min(capacity, 4); returns the
+    // count written.
     TSG_EXPORT int TSGgml_HostMoeSeamGuards(long long* out, int capacity)
     {
         if (out == nullptr || capacity <= 0) return 0;
-        const int n = capacity < 3 ? capacity : 3;
+        const int n = capacity < 4 ? capacity : 4;
         for (int i = 0; i < n; ++i) out[i] = tsg::g_seam_guard_counts[i].load(std::memory_order_relaxed);
         return n;
     }
