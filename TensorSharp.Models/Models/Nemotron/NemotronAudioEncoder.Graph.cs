@@ -146,7 +146,7 @@ public sealed partial class NemotronAudioEncoder
         x = b.Linear(x, "sound_projection.linear1.weight", Bias("sound_projection.linear1"));
         x = b.Relu(x);
         x = b.Mul(x, x);
-        return b.Linear(x, "sound_projection.linear2.weight", Bias("sound_projection.linear2"));
+        return b.UnnormalizedLinear(x, "sound_projection.linear2.weight", Bias("sound_projection.linear2"));   // a square: not normalized
     }
 
     private static void Halve(ref int time, ref int frequency, ref int valid)
