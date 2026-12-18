@@ -366,8 +366,11 @@ public sealed class GptOssRuntimeTests : IDisposable
             GptOssLegacySynthetic.Case c = GptOssLegacySynthetic.Get("mxfp4");
             // ggml_metal keeps in F32 the activations the managed kernels round to 8 bits (F16 in a prompt's matrix kernel),
             // so it answers as the model's exact arithmetic instead: within 1.0e-2 at the prompt row and 1.4e-3 at decode rows,
-            // where the managed rows sit 2.5e-2 to 0.17 from it and ggml_cpu's 2.4e-2 to 0.16 (M5 Pro, 2026-12-02).
-            bool exactReference = TestGates.PinnedGgmlBackend == BackendType.GgmlMetal;
+            // where the managed rows sit 2.5e-2 to 0.17 from it and ggml_cpu's 2.4e-2 to 0.16 (M5 Pro, 2026-12-02). So does
+            // ggml_vulkan where its products take no q8_1 activations (shaders built without GL_EXT_integer_dot_product, as
+            // shaderc 2023.8's glslc builds them): within 6.4e-3 of the exact arithmetic at every row, the managed rows 2.5e-2
+            // to 0.16 from it (A40, 2026-12-18).
+            bool exactReference = TestGates.PinnedGgmlBackend is BackendType.GgmlMetal or BackendType.GgmlVulkan;
             List<float[]> managed;
             if (exactReference) managed = ExactScript(path, c);
             else using (var model = Create(path, BackendType.Cpu)) managed = Script(model, c);
@@ -478,10 +481,11 @@ public sealed class GptOssRuntimeTests : IDisposable
         MoeCpuOffloadConfig.Reset();
         using (var device = Create(path, backend)) reference = Script(device, c);
         // GGML's host segment rounds the expert activations to 8 bits, as ggml_cuda's device products and the managed backend's
-        // kernels do. ggml_metal's device products keep them in F32, so there the host rows also part from the device ones by
-        // that rounding, which these fixtures amplify. The managed backend's distance from the model's exact arithmetic
-        // (FloatProductsForTests: dequantized weights times F32 rows) measures what the rounding makes of each row.
-        double[] roundingFloor = backend == BackendType.GgmlMetal ? EightBitRoundingFloor(path, c) : null;
+        // kernels do. ggml_metal's device products keep them in F32, and so do ggml_vulkan's where its shaders have no q8_1
+        // products, so there the host rows also part from the device ones by that rounding, which these fixtures amplify. The
+        // managed backend's distance from the model's exact arithmetic (FloatProductsForTests: dequantized weights times F32
+        // rows) measures what the rounding makes of each row.
+        double[] roundingFloor = backend is BackendType.GgmlMetal or BackendType.GgmlVulkan ? EightBitRoundingFloor(path, c) : null;
         MoeCpuOffloadConfig.SetAllLayers();
         try
         {
@@ -496,10 +500,12 @@ public sealed class GptOssRuntimeTests : IDisposable
                 ulong[] routes = offloaded.RoutingCountsForTests(0);
                 Assert.True(routes != null && routes.Any(r => r > 0), $"{name} {backend}: no route ran on the host");
             }
-            // GGML's host segment quantizes the activations its device products may keep in F32. Where they do (ggml_metal), a
-            // row may part by 1.5 times the 8-bit rounding floor: the host rows sat at most 1.13 times it on "mxfp4" (2.2e-2 to
-            // 0.18 from the device rows, which are within 1.1e-2 of the exact arithmetic at the prompt row and 1.4e-3 at decode
-            // rows) and 1.39 times it on "q8-experts" (M5 Pro, 2026-12-02).
+            // GGML's host segment quantizes the activations its device products may keep in F32. Where they do (ggml_metal,
+            // ggml_vulkan), a row may part by 1.5 times the 8-bit rounding floor: the host rows sat at most 1.13 times it on
+            // "mxfp4" (2.2e-2 to 0.18 from the device rows, which are within 1.1e-2 of the exact arithmetic at the prompt row and
+            // 1.4e-3 at decode rows) and 1.39 times it on "q8-experts" (M5 Pro, 2026-12-02); on ggml_vulkan at most 1.26 times it
+            // on "mxfp4" (2.2e-2 to 0.157, the device rows within 5.5e-3 of the exact arithmetic) and 1.1 times on "q8-experts"
+            // (A40, 2026-12-18).
             for (int i = 0; i < reference.Count; i++)
             {
                 double tolerance = backend is BackendType.Cpu or BackendType.GgmlCpu ? NoiseTolerance
