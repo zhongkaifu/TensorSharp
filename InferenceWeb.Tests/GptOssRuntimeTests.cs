@@ -529,15 +529,19 @@ public sealed class GptOssRuntimeTests : IDisposable
                 Assert.True(routes != null && routes.Any(r => r > 0), $"{name} {backend}: no route ran on the host");
             }
             // GGML's host segment quantizes the activations its device products may keep in F32. Where they do (ggml_metal,
-            // ggml_vulkan), a row may part by 1.5 times the 8-bit rounding floor: the host rows sat at most 1.13 times it on
-            // "mxfp4" (2.2e-2 to 0.18 from the device rows, which are within 1.1e-2 of the exact arithmetic at the prompt row and
-            // 1.4e-3 at decode rows) and 1.39 times it on "q8-experts" (M5 Pro, 2026-12-02); on ggml_vulkan at most 1.26 times it
+            // ggml_vulkan), a row may part by twice the 8-bit rounding floor. The host rows are one 8-bit realization (ggml-cpu's
+            // kernels for the host's ISA, the experts' activations only) and the floor another (the managed kernels', every
+            // product's), so their ratio wanders row by row with the host: on "mxfp4" the host rows sat at most 1.13 times the
+            // floor (2.2e-2 to 0.18 from the device rows, which are within 1.1e-2 of the exact arithmetic at the prompt row and
+            // 1.4e-3 at decode rows) and 1.39 times on "q8-experts" (M5 Pro, ARM64, 2026-12-02); on ggml_vulkan at most 1.26 times
             // on "mxfp4" (2.2e-2 to 0.157, the device rows within 5.5e-3 of the exact arithmetic) and 1.1 times on "q8-experts"
-            // (A40, 2026-12-18).
+            // (A40, Xeon with AVX-512, 2026-12-18), and 1.72 times on "mxfp4" at row 6 (0.58 to 1.05 at the others) and 1.05 times
+            // on "q8-experts" (RTX PRO 4000 Blackwell, EPYC 7352 with AVX2, 2026-12-18: the same floor, the device rows within
+            // 5.7e-3 of the exact arithmetic, the host rows 6.45e-2 from it at row 6 where the AVX-512 host's sat 4.74e-2).
             for (int i = 0; i < reference.Count; i++)
             {
                 double tolerance = backend is BackendType.Cpu or BackendType.GgmlCpu ? NoiseTolerance
-                    : Math.Max(2 * NoiseTolerance, roundingFloor == null ? 0 : 1.5 * roundingFloor[i]);
+                    : Math.Max(2 * NoiseTolerance, roundingFloor == null ? 0 : 2 * roundingFloor[i]);
                 double rel = RelL2(actual[i], reference[i]);
                 _output.WriteLine($"--cpu-moe {name} {backend} {stages} stage(s) row {i}: relL2 {rel:E3} (bound {tolerance:E2})");
                 Assert.True(rel <= tolerance, $"--cpu-moe {name} {backend}, {stages} stage(s), row {i}: relL2 {rel:E3} > {tolerance:E2}");
