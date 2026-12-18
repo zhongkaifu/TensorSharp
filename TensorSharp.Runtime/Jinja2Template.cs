@@ -1451,10 +1451,46 @@ namespace TensorSharp.Runtime
             }
             if (obj is string s && key is int si)
             {
+                if (HasSurrogatePair(s))
+                {
+                    var points = CodePoints(s);
+                    if (si < 0) si += points.Count;
+                    return (si >= 0 && si < points.Count) ? points[si] : null;
+                }
                 if (si < 0) si += s.Length;
                 return (si >= 0 && si < s.Length) ? s[si].ToString() : null;
             }
             return null;
+        }
+
+        // Jinja2 indexes, slices and measures strings by code point, as Python does.
+        // An astral character such as an emoji is two UTF-16 chars here but one item.
+        private static bool HasSurrogatePair(string s)
+        {
+            for (int i = 0; i + 1 < s.Length; i++)
+            {
+                if (char.IsHighSurrogate(s[i]) && char.IsLowSurrogate(s[i + 1]))
+                    return true;
+            }
+            return false;
+        }
+
+        private static List<string> CodePoints(string s)
+        {
+            var points = new List<string>(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+                {
+                    points.Add(s.Substring(i, 2));
+                    i++;
+                }
+                else
+                {
+                    points.Add(s[i].ToString());
+                }
+            }
+            return points;
         }
 
         private static object? SliceCollection(object? obj, string sliceExpr, Context ctx)
@@ -1489,6 +1525,24 @@ namespace TensorSharp.Runtime
 
             if (obj is string str)
             {
+                if (HasSurrogatePair(str))
+                {
+                    var points = CodePoints(str);
+                    if (step == -1 && startStr.Length == 0 && endStr.Length == 0)
+                    {
+                        points.Reverse();
+                        return string.Concat(points);
+                    }
+                    int pointCount = points.Count;
+                    int ps = startStr.Length > 0 ? (int)ToNumber(EvalExpr(startStr, ctx)) : 0;
+                    int pe = endStr.Length > 0 ? (int)ToNumber(EvalExpr(endStr, ctx)) : pointCount;
+                    if (ps < 0) ps += pointCount;
+                    if (pe < 0) pe += pointCount;
+                    ps = Math.Max(0, Math.Min(ps, pointCount));
+                    pe = Math.Max(ps, Math.Min(pe, pointCount));
+                    return string.Concat(points.GetRange(ps, pe - ps));
+                }
+
                 int len = str.Length;
                 if (step == -1 && startStr.Length == 0 && endStr.Length == 0)
                 {
@@ -1597,7 +1651,7 @@ namespace TensorSharp.Runtime
                 case "trim" or "strip":
                     return val is string s ? s.Trim() : val;
                 case "length":
-                    if (val is string sl) return sl.Length;
+                    if (val is string sl) return HasSurrogatePair(sl) ? CodePoints(sl).Count : sl.Length;
                     if (val is IList<object> list) return list.Count;
                     if (val is IDictionary<string, object> dict) return dict.Count;
                     return 0;
