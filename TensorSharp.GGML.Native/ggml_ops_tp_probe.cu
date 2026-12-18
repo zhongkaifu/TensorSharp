@@ -53,7 +53,7 @@
 //   TS_GGML_TP_AR_PROBE_MS=N    collective completion deadline (default 10000)
 
 // CUDA quant declarations must precede ggml_ops_internal.h's CPU declarations.
-#include "ggml-cuda/common.cuh"
+#include "tsg_cuda_ggml_common.cuh"
 #include "tsg_cuda_device.cuh"
 #include "ggml_ops_internal.h"
 #include "ggml_ops_tp_collective.h"

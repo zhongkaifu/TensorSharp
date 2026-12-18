@@ -22,7 +22,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
-#include "ggml-cuda/common.cuh"   // ggml_backend_cuda_context (device, stream), warp_reduce_sum
+#include "tsg_cuda_ggml_common.cuh"   // ggml_backend_cuda_context (device, stream), warp_reduce_sum
 #include "tsg_cuda_device.cuh"
 #include "ggml-cuda/unary.cuh"
 

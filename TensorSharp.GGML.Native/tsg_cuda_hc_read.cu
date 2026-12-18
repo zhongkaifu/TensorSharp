@@ -13,7 +13,7 @@
 
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
-#include "ggml-cuda/common.cuh"
+#include "tsg_cuda_ggml_common.cuh"
 #include "tsg_cuda_device.cuh"
 #include "ggml-cuda/quantize.cuh"
 #include "ggml-cuda/unary.cuh"
@@ -490,7 +490,7 @@ void tsg_hc_read::compute(ggml_tensor* dst, ggml_backend_t backend)
         if (d->i1 != 0)
             hc_thin_q6_prepare<<<1, rank, 0, stream>>>(f32(input), quantized);
         else
-            quantize_row_q8_1_cuda(f32(input), quantized, rank,
+            quantize_row_q8_1_cuda(f32(input), GGML_TYPE_F32, quantized, rank,
                 input->nb[1] / sizeof(float), input->nb[2] / sizeof(float), input->nb[3] / sizeof(float),
                 thin_q6_padded_rank, tokens, 1, 1, stream);
         const auto* weights = static_cast<const block_q6_K*>(dst->src[1]->data);

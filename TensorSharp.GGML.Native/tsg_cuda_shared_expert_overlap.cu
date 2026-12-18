@@ -6,7 +6,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
-#include "ggml-cuda/common.cuh"
+#include "tsg_cuda_ggml_common.cuh"
 #include "ggml_ops_dsv4_fused.h"
 #include "ggml_ops_scaled_products.h"
 #include "tsg_cuda_graph_keys.h"
