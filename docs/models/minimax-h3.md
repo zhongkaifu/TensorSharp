@@ -46,6 +46,17 @@ validation case.
 
 ## Current validation
 
+### Denoiser on ggml_vulkan (2026-12-18)
+
+`MiniMaxH3Denoiser` runs on `ggml_vulkan` too: the GGML graph executor takes the step's diffusion-transformer regions as
+their ops there (nothing serves them on Vulkan). Measured on an NVIDIA A40 (driver 595.112.07) against unchanged upstream
+ggml `bb877c0c`, with `MiniMaxH3DenoiserTests` and `MiniMaxH3LoraParityTests` pinned to `ggml_vulkan`: the synthetic
+fixture's eight steps lie within 5.0e-4 to 1.4e-3 of the largest value from the frozen `ggml_cpu` steps on BF16 and 4.2e-3
+to 6.7e-3 on Q8_0 and Q4_K, where `ggml_metal` (M5 Pro) lies within 4.9e-4 to 2.1e-3 and 4.3e-3 to 7.4e-3; with a LoRA
+set the step is 4.7e-4 from the managed executor's at most (1.9e-4 without one), update cosine 0.9999985 or higher. The
+model's serving contract does not list `ggml_vulkan` (`--backend ggml_vulkan` is refused at load): no whole clip has been
+validated there.
+
 ### Diffusion-runtime migration (2026-11-25)
 
 The clip moved to the diffusion runtime's video pipeline and the denoiser to one graph program a step

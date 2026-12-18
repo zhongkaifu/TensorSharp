@@ -893,6 +893,20 @@ public sealed class MiniMaxH3DenoiserTests(ITestOutputHelper output)
         Assert.Null(MiniMaxH3Denoiser.TensorParallelRefusal(release, 1, RowParallel(MiniMaxH3ImageFixture.Q4_K)));
     }
 
+    /// <summary>ggml_vulkan runs the denoiser (the steps above, in that lane) but is not in the serving contract: no whole clip
+    /// has been validated there, so a host's load refuses it before its companions are resolved, naming the backends the model
+    /// runs on. (A model made directly still loads, as the LoRA host tests make one on the pinned backend.)</summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void AHostsLoadRefusesGgmlVulkan()
+    {
+        Assert.DoesNotContain(BackendType.GgmlVulkan,
+            ModelArchitectureRegistry.All.Single(a => a.Id == MiniMaxH3Model.ArchitectureId).Serving.Backends);
+        using var fx = new MiniMaxH3VideoFixture(MiniMaxH3ImageFixture.BF16);
+        var e = Assert.Throws<ModelLoadRefusedException>(() => ModelBase.Create(fx.DitPath, BackendType.GgmlVulkan));
+        Assert.Contains("--backend ggml_cuda", e.Message, StringComparison.Ordinal);
+        Assert.Contains("not --backend ggml_vulkan:", e.Message, StringComparison.Ordinal);
+    }
+
     /// <summary>The model refuses --tp off the direct CUDA backend at load, before its companions are resolved, naming the
     /// backend: a supplied group on cpu does not reach a denoiser.</summary>
     [Fact]
