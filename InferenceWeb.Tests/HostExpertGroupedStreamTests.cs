@@ -17,10 +17,15 @@ namespace InferenceWeb.Tests;
 /// bounded staging) computes what the whole-stack graph computes: each route's product from the same rows and expert
 /// bytes, written to the route's row, and the routes summed in the whole-stack graph's own order (route 0 + route 1, then
 /// + route 2, ...). The products round differently, not the sums: ggml-cuda's MMQ sizes its tiles by the columns an
-/// expert gets on average (routes / experts in the launch), and its stream-k split of K follows the tile count, so a
-/// launch over fewer experts, or over one route a column instead of a token's routes, adds the same products in another
-/// order. Each grouping is the same bits run to run, and every grouping is the whole-stack graph's result within F32
-/// rounding (relative L2 ~5e-8 on an A40; the host's own evaluation of the layer is 2e-3 to 2e-2 away).
+/// expert gets on average (routes / experts in the launch), and its stream-k split of K follows the tile count and the
+/// device's SM count, so a launch over fewer experts, or over one route a column instead of a token's routes, adds the same
+/// products in another order. The down product quantizes its input, the SwiGLU of those products, to 8 bits (q8_1), so
+/// where a gate or up product's last bit differs, an activation at a rounding boundary moves one 8-bit step: that, not
+/// the products' own rounding, sets the distance. On an A40 (84 SMs) the groupings land 5e-8 to 1e-7 from the
+/// whole-stack graph; on an RTX PRO 4000 Blackwell (70 SMs) groups of 1, 2, 3, 4 and 8 all land 6.4e-5 from it
+/// (IQ2_XXS) and one group, the whole stack's launch shape, 4.8e-8: the distance follows the launches' shape, not which
+/// experts share a group. One ulp on half of the whole-stack graph's inputs alone moves it 4.2e-5 there. Each grouping
+/// is the same bits run to run; the host's own evaluation of the layer is 2e-3 to 2e-2 away.
 /// </summary>
 public sealed class HostExpertGroupedStreamTests
 {
@@ -29,8 +34,9 @@ public sealed class HostExpertGroupedStreamTests
 
     internal const int Hidden = 512, Ff = 256, Experts = 16, Used = 4, Rows = 192;
 
-    // F32 rounding of the products' order, far below what a misrouted, missing or misweighted route moves (see the guard).
-    private const double RoundingBound = 1e-5;
+    // The products' order, through the down product's 8-bit rounding of its input (see above), far below what a
+    // misrouted, missing or misweighted route moves (see the guard: a dropped route moves the output 2.2e-2 to 2.5e-2).
+    private const double RoundingBound = 5e-4;
 
     private readonly Xunit.Abstractions.ITestOutputHelper _output;
 
@@ -175,6 +181,6 @@ public sealed class HostExpertGroupedStreamTests
         dropped[0] = 0f;
         double moved = RelL2(Run(type, gate, up, down, x, ids, dropped, limit, perExpert * 4), whole);
         _output.WriteLine($"type {type}, limit {limit}, route 0 dropped: relL2 {moved:E2}");
-        Assert.True(moved > 100 * RoundingBound, $"dropping a route moved the output by relL2 {moved:E2} only");
+        Assert.True(moved > 20 * RoundingBound, $"dropping a route moved the output by relL2 {moved:E2} only");
     }
 }
