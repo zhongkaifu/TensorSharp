@@ -80,8 +80,8 @@ namespace TensorSharp.Graph
         public bool Replays { get; init; } = true;
         /// <summary>Its products of several rows may take their F32 operands in F16, where a value past 65504 is infinite
         /// (ggml-vulkan's matrix-matrix kernels on a device with F16 arithmetic; an F32 operand request is refused there). A
-        /// family's product of rows that are not normalized (a residual stream, a sum of streams) then takes them at unit RMS
-        /// and scales the result back (StandardDecoderModel.HalfSafeRows).</summary>
+        /// family's product of rows that are not normalized (a residual stream, a sum of streams, a gated MLP's intermediate)
+        /// then takes a row past an L2 norm of 4096 scaled down to it and scales the result back (StandardDecoderModel.HalfSafeRows).</summary>
         public bool HalfOperandProducts { get; init; }
         /// <summary>Leaves are bound by their host bytes (GGML's device caches are keyed by host
         /// address); otherwise by the leaf's object (<see cref="GraphNode.Handle"/>), and a leaf's

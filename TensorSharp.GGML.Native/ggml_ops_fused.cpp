@@ -8,6 +8,7 @@
 // TensorSharp is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 #include "ggml_ops_internal.h"
+#include <tuple>
 #include "ggml_ops_attention_precision.h"
 #include "ggml_ops_matmul_precision.h"
 #include "ggml_ops_dsv4_fused.h"
@@ -528,7 +529,12 @@ static int fused_ffn_swiglu_quant_f32_slab(
         ? ggml_reshape_2d(context.value, swiglu, half_dim, 1)
         : swiglu;
 
-    ggml_tensor* down_mm = tsg::weight_mul_mat(context.value, down_binding_w.tensor, swiglu_2d, down_quant.data);
+    // The SwiGLU is not normalized: tsg::half_safe_rows where products of several rows read F16 operands (tsg::half_operand_rows).
+    ggml_tensor* down_rows = swiglu_2d;
+    ggml_tensor* down_rms = nullptr;
+    if (tsg::half_operand_rows(rows)) std::tie(down_rows, down_rms) = tsg::half_safe_rows(context.value, swiglu_2d);
+    ggml_tensor* down_mm = tsg::weight_mul_mat(context.value, down_binding_w.tensor, down_rows, down_quant.data);
+    if (down_rms != nullptr) down_mm = ggml_mul(context.value, down_mm, down_rms);
 
     ggml_tensor* down_flat = ggml_reshape_1d(context.value, down_mm, static_cast<int64_t>(rows) * hidden);
     ggml_tensor* res_flat = ggml_reshape_1d(context.value, contiguous_residual, static_cast<int64_t>(rows) * hidden);
@@ -943,7 +949,12 @@ int fused_ffn_act_project_quant_f32_impl(
         ? ggml_reshape_2d(context.value, glu, half_dim, 1)
         : glu;
 
-    ggml_tensor* down_mm = tsg::weight_mul_mat(context.value, down_binding_w.tensor, glu_2d, down_quant.data);
+    // The GLU is not normalized: tsg::half_safe_rows where products of several rows read F16 operands (tsg::half_operand_rows).
+    ggml_tensor* down_rows = glu_2d;
+    ggml_tensor* down_rms = nullptr;
+    if (tsg::half_operand_rows(rows)) std::tie(down_rows, down_rms) = tsg::half_safe_rows(context.value, glu_2d);
+    ggml_tensor* down_mm = tsg::weight_mul_mat(context.value, down_binding_w.tensor, down_rows, down_quant.data);
+    if (down_rms != nullptr) down_mm = ggml_mul(context.value, down_mm, down_rms);
 
     ggml_tensor* down_flat = ggml_reshape_1d(context.value, down_mm, static_cast<int64_t>(rows) * hidden);
     ggml_tensor* output_node = ggml_cpy(context.value, down_flat, output_binding.tensor);

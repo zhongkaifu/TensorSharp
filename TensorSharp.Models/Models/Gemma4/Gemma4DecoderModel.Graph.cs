@@ -239,7 +239,8 @@ namespace TensorSharp.Models
             int act = HasWeight(gateUp)
                 ? step.Op(GraphOp.Geglu, step.MatMul(gateUp, x))
                 : step.Op(GraphOp.GegluSplit, step.MatMul(LayerName(layer, "ffn_gate.weight"), x), step.MatMul(LayerName(layer, "ffn_up.weight"), x));
-            return step.MatMul(LayerName(layer, "ffn_down.weight"), act);
+            // A GeGLU of two products is not normalized (UnnormalizedRowsProduct).
+            return UnnormalizedRowsProduct(step, LayerName(layer, "ffn_down.weight"), act);
         }
 
         /// <summary>
@@ -267,7 +268,10 @@ namespace TensorSharp.Models
             bool host = IsExpertLayerOffloaded(layer) && GraphExecutor.Capabilities.HostExperts && HasExperts(fused);
             // The selection and the experts as one region an executor may run as its own kernels (direct CUDA's Gemma MoE
             // decode kernels); tests that force or read the routes take them from the ops.
-            bool region = !host && HasExperts(fused) && ForcedRoutesForTests == null && DeviceRoutesForTests == null;
+            // The experts' GeGLU is not normalized: where products of several rows read F16 operands each route's row enters the
+            // down projection through HalfSafeRows (UnnormalizedExpertsProduct), as ops.
+            bool guarded = !host && GuardsUnnormalizedRows(step, downName);
+            bool region = !host && !guarded && HasExperts(fused) && ForcedRoutesForTests == null && DeviceRoutesForTests == null;
             if (region)
             {
                 if (scaled)
@@ -312,7 +316,8 @@ namespace TensorSharp.Models
                 int up = step.Op(GraphOp.MulMatId, step.Experts(LayerName(layer, "ffn_up_exps.weight")), input, selected);
                 act = step.Op(GraphOp.GegluSplit, gate, up);
             }
-            int down = step.Op(GraphOp.MulMatId, step.Experts(downName), act, selected);                          // [n, K, rows]
+            int down = UnnormalizedExpertsProduct(step, downName, act, selected, out int scale);                   // [n, K, rows]
+            if (scale >= 0) weights = step.Op(GraphOp.Mul, weights, scale);
             down = step.Op(GraphOp.Mul, down, weights);
             long rowBytes = hidden * F;
             int output = -1;
@@ -355,15 +360,16 @@ namespace TensorSharp.Models
         /// (DiffusionGemma scales a prompt's rows by its encoder scalar instead).</summary>
         private protected virtual float LayerOutputScale(GraphStep step, int layer) => _layerScale[layer];
 
-        /// <summary>h + RMSNorm(proj(gelu(inp_gate h) * ple_l)) by <c>post_norm</c>.</summary>
+        /// <summary>h + RMSNorm(proj(gelu(inp_gate h) * ple_l)) by <c>post_norm</c>. Neither product reads normalized rows (h is
+        /// the residual stream): <see cref="StandardDecoderModel.UnnormalizedRowsProduct"/>.</summary>
         private int EmitPerLayerEmbedding(GraphStep step, int layer, int h)
         {
             int rows = step.Rows;
             int ple = PerLayerInputs(step);
             int slice = step.Cont(step.View2(ple, _pleDim, rows, (long)_pleDim * Config.NumLayers * F, (long)layer * _pleDim * F));
-            int gate = step.MatMul(LayerName(layer, "inp_gate.weight"), h);                                      // [ple, rows]
+            int gate = UnnormalizedRowsProduct(step, LayerName(layer, "inp_gate.weight"), h);                     // [ple, rows]
             int gated = step.Op(GraphOp.Mul, step.Op(GraphOp.Gelu, gate), slice);
-            int proj = step.MatMul(LayerName(layer, "proj.weight"), gated);                                       // [n_embd, rows]
+            int proj = UnnormalizedRowsProduct(step, LayerName(layer, "proj.weight"), gated);                     // [n_embd, rows]
             return step.Op(GraphOp.Add, h, step.RmsNorm(proj, LayerName(layer, "post_norm.weight")));
         }
     }

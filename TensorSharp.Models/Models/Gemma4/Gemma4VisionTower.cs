@@ -405,7 +405,7 @@ namespace TensorSharp.Models
                 NetValue h2 = b.RmsNorm(x, $"{p}.ln2.weight", Eps);
                 NetValue gate = ClampedLinear(b, h2, p, "ffn_gate", clampedInputs);
                 NetValue up = ClampedLinear(b, h2, p, "ffn_up", clampedInputs);
-                NetValue down = ClampedLinear(b, b.Mul(b.Gelu(gate, exact: true), up), p, "ffn_down");
+                NetValue down = ClampedLinear(b, b.Mul(b.Gelu(gate, exact: true), up), p, "ffn_down", unnormalized: true);
                 x = b.Add(x, b.RmsNorm(down, $"{p}.ffn_post_norm.weight", Eps));
                 if (_outScale[i]) x = b.Mul(x, b.Vector($"{p}.out_scale.weight", HiddenSize));
             }
@@ -445,8 +445,11 @@ namespace TensorSharp.Models
         }
 
         /// <summary>A block linear with its activation clamps (the QAT range scalars), where the projector carries them.</summary>
+        /// <summary>The block's <paramref name="linear"/> with its QAT clamps where the projector carries them. Rows that are not
+        /// normalized (<paramref name="unnormalized"/>: the GeGLU into ffn_down) and no input clamp within F16's range enter the
+        /// product through <see cref="NetworkBuilder.HalfSafeRows"/> where products of several rows read F16 operands.</summary>
         private NetValue ClampedLinear(NetworkBuilder b, NetValue x, string block, string linear,
-            Dictionary<(int, float, float), NetValue> clampedInputs = null)
+            Dictionary<(int, float, float), NetValue> clampedInputs = null, bool unnormalized = false)
         {
             string key = $"{block}.{linear}";
             bool clamped = _clamps.TryGetValue(key, out var c);
@@ -460,7 +463,10 @@ namespace TensorSharp.Models
                     x = shared;
                 }
             }
+            NetValue scale = default;
+            if (unnormalized && !(clamped && Math.Max(Math.Abs(c.InMin), Math.Abs(c.InMax)) < 65504f)) (x, scale) = b.HalfSafeRows(x);
             NetValue y = Product(b, key + ".weight", x);
+            if (scale.Valid) y = b.Mul(y, scale);
             return clamped ? Clamp(b, y, c.OutMin, c.OutMax) : y;
         }
 

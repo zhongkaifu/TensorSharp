@@ -147,7 +147,9 @@ namespace TensorSharp.GGML
                 // F32 shaders are built for devices without it) and refuse an F32 operand request (supports_op); its
                 // matrix-vector kernels, which take a one-row step's products, keep F32. A Raon-1 nano fixture's summed
                 // streams (1.0e5 at its fifth layer) became infinite there in every product of a prompt chunk (A40).
-                HalfOperandProducts = backend == GgmlBackendType.Vulkan,
+                // TS_GGML_VULKAN_HALF_SAFE_ROWS=0 (an A/B switch, also read by the native builders' guard) leaves the rows as
+                // they are.
+                HalfOperandProducts = backend == GgmlBackendType.Vulkan && Environment.GetEnvironmentVariable("TS_GGML_VULKAN_HALF_SAFE_ROWS") != "0",
                 DeviceByteLookup = backend == GgmlBackendType.Cuda,
                 DeviceIq4NlLookup = metal || backend == GgmlBackendType.Cuda,
                 QuantizedKvCache = true,

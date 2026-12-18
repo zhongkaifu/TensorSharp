@@ -399,12 +399,12 @@ namespace TensorSharp.Models
         }
 
         /// <summary>The self-conditioning signal [hidden, rows] from the soft embedding rows: down(gelu(gate(n)) * up(n)) with
-        /// n = rms_norm(soft) by <c>self_cond_pre_norm</c>.</summary>
-        private static int EmitSelfConditioning(GraphStep step, int soft)
+        /// n = rms_norm(soft) by <c>self_cond_pre_norm</c>; the GeGLU is not normalized (<see cref="StandardDecoderModel.UnnormalizedRowsProduct"/>).</summary>
+        private int EmitSelfConditioning(GraphStep step, int soft)
         {
             int n = step.RmsNorm(soft, "self_cond_pre_norm.weight");
             int act = step.Op(GraphOp.GegluSplit, step.MatMul("self_cond_gate.weight", n), step.MatMul("self_cond_up.weight", n));
-            return step.MatMul("self_cond_down.weight", act);
+            return UnnormalizedRowsProduct(step, "self_cond_down.weight", act);
         }
 
         /// <summary>

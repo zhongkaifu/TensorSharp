@@ -213,7 +213,11 @@ namespace tsg
             }
             ggml_tensor* activation = hm.hot_scales != nullptr ? ggml_swiglu_split(ctx, gate, up)
                 : ggml_mul(ctx, ggml_silu(ctx, gate), up);
-            ggml_tensor* down = mul_mat_id(ctx, w[2], activation, slot);   // [hidden, n, T]
+            // The activation is not normalized: tsg::half_safe_rows where products of several rows read F16 operands, unless a
+            // clamp bounds it (tsg::unnormalized_mul_mat_id; the graph IR's routed experts take the same rows).
+            const bool guarded = mul_mat_id == ggml_mul_mat_id && tsg::activation_may_pass_half(false, hm.swiglu_limit);
+            ggml_tensor* down = guarded ? tsg::unnormalized_mul_mat_id(ctx, w[2], activation, slot)
+                : mul_mat_id(ctx, w[2], activation, slot);   // [hidden, n, T]
             down = apply_moe_expert_scale(ctx, down, scales[2], slot);
             down = ggml_mul(ctx, down, weight);
             ggml_tensor* sum = ggml_view_2d(ctx, down, hm.hidden, T, down->nb[2], 0);
