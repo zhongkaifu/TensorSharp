@@ -71,8 +71,7 @@ public sealed class GgmlCudaSharedExpertGateTests
         const string flag = "TS_GGML_CUDA_C1_SHARED_EXPERT_GATE";
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
         CudaDevice device = CudaDevice.GetDevice(0);
-        bool admitted = c1Region && rows == 1 && CudaDevice.GetDeviceCount() == 1
-            && device.ComputeCapabilityMajor == 12 && device.ComputeCapabilityMinor == 0;
+        bool admitted = c1Region && rows == 1 && device.ComputeCapabilityMajor == 12 && device.ComputeCapabilityMinor == 0;
         using var env = new NativeEnvScope();
         env.Set("TS_GGML_CUDA_SHARED_EXPERT_GATE", "0");
         var random = new Random(4479);
