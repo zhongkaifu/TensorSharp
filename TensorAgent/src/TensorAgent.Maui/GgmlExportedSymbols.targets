@@ -249,6 +249,7 @@
     <ReferenceNativeSymbol Include="TSGgml_MoeStagePrefetchHits" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeStageBorrows" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MulMatIdF32" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MultiDeviceConfiguration" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MultiDeviceInit" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MuseSparkAttentionF16KV2D" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MuseSparkClearVisionRows" SymbolType="Function" />
@@ -310,6 +311,7 @@
     <ReferenceNativeSymbol Include="TSGgml_RegisterOffloadable" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RegisterPinnedHostBuffer" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ReleaseFusedFfnTpGraphs" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_ReleaseMultiDevice" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ReleaseReuseComputeBuffers" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RoPEExF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RoPEExFreqFactorsF32" SymbolType="Function" />
