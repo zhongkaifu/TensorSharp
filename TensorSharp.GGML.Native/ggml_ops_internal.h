@@ -1728,6 +1728,14 @@ namespace tsg
     // A single-image F32 VAE can prefer CUDA offload when cuDNN is available.
     // The environment override still wins; other callers remain opt-in on CUDA.
     bool fast_conv_enabled(bool prefer_cuda = false);
+    // The CONV_2D geometry the vendor dispatch takes (equal X/Y stride and
+    // padding, no dilation). graph_compute_fast_conv leaves any other CONV_2D
+    // node to ggml's own kernel, which is no F32 path on ggml_metal or
+    // ggml_cuda: a caller that needs F32 must not emit one there.
+    constexpr bool fast_conv_geometry(int s0, int s1, int p0, int p1, int d0, int d1)
+    {
+        return s0 > 0 && s0 == s1 && p0 >= 0 && p0 == p1 && d0 == 1 && d1 == 1;
+    }
     // Upstream CONV_2D uses op_params[0..6]. TensorSharp's vendor dispatch
     // reserves the next word to prohibit reduced-precision conversion.
     constexpr int k_conv_full_precision_param = 7;

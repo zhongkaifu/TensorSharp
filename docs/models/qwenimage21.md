@@ -1652,11 +1652,14 @@ before the final VAE decode. The DiT measurements and checks in this section
 belong to the retired native graph; the runtime's checks are in
 [Implementation and validation](#implementation-and-validation).
 
-The Metal VAE uses F32 MPS convolutions, with direct F32 ggml convolution for
-unsupported vendor shapes. This preserves activations above the FP16 range:
-upstream Metal matrix multiplication can narrow F32 operands internally even
-when accumulation is F32. `TS_VAE_MPS_CONV=0` selects the direct convolution
-baseline. TensorSharp releases its MPS graphs and staging buffers on explicit
+The Metal VAE uses F32 MPS convolutions. A shape MPS does not take (unequal X/Y
+stride or padding), and every convolution with `TS_VAE_MPS_CONV=0`, runs as F32
+im2col times the kernel rows, the product asking for F32 operands as well as F32
+accumulation. This preserves activations above the FP16 range: upstream Metal
+matrix multiplication narrows F32 operands to F16 unless the product asks for
+F32 operands, and since upstream ggml c6f5196b (in v1.1.1) ggml's own Metal
+CONV_2D stages both F32 operands in F16 as well, so it is never used for the
+VAE. TensorSharp releases its MPS graphs and staging buffers on explicit
 scratch release and backend shutdown. Upstream ggml sources remain unchanged.
 
 The retired graph's Metal reuse passed **159 native forwards** in its removed native
