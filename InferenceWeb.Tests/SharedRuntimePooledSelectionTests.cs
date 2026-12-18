@@ -236,7 +236,19 @@ public sealed class SharedRuntimePooledSelectionTests(ITestOutputHelper output) 
         string path = Fixture();
         var (managed, _) = Run(path, BackendType.Cpu, recompute: false, KvCacheDtype.F32);
         var (other, _) = Run(path, backend, recompute: false, KvCacheDtype.F32);
-        double bound = backend switch { BackendType.Mlx => 5e-3, BackendType.GgmlMetal => 2.5e-3, _ => 1e-3 };
+        // SharedRuntimeConformanceTests' bounds against the managed reference on the same Mistral 3 fixture. ggml_cuda's is
+        // theirs too (2.5e-3): it multiplies these F32 weights at TF32, in its mmf kernels for 4 to 16 rows (the 7- and
+        // 6-token prompt steps, rows 10-12: 7.1e-4, 9.9e-4 and 7.2e-4, the same bits on an A40 and an RTX PRO 4000
+        // Blackwell, with or without NVIDIA_TF32_OVERRIDE=0) and in cuBLAS's tensor-op kernels where its heuristics take
+        // them (rows 0-9 behind the 23-token prompt: 1.0e-4 to 1.8e-4 on the A40, 1.9e-4 to 3.5e-4 on the Blackwell, 3e-7
+        // with cuBLAS held to F32). The pooled selection itself departs dense attention by 0.3-0.7 and the wrong-key
+        // control moves the logits 0.88. ggml_cpu reads 3e-7 on every row, ggml_vulkan 6.1e-4 (A40), ggml_metal 5.6e-4.
+        double bound = backend switch
+        {
+            BackendType.Mlx => 5e-3,
+            BackendType.GgmlCuda or BackendType.GgmlMetal => 2.5e-3,
+            _ => 1e-3,
+        };
         for (int i = 0; i < managed.Count; i++)
         {
             double rel = RelL2(other[i], managed[i]);

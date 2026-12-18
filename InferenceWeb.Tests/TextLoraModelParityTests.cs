@@ -88,17 +88,18 @@ public sealed class TextLoraModelParityTests : IDisposable
     private void RunParity(string arch, BackendType backend, int? halfLayer, float tolerance)
     {
         var fixture = Fixture.Write(_dir, arch, halfLayer);
-        AssertMatchesTwin(fixture.BasePath, fixture.TwinPath, fixture.Adapter, backend, tolerance, arch, promptLength: 12,
+        AssertMatchesTwin(fixture.BasePath, fixture.TwinPath, fixture.Adapter, backend, tolerance, tolerance, arch, promptLength: 12,
             "blk.0.attn_qkv.weight", "blk.1.ffn_gate_up.weight");
     }
 
     /// <summary>
     /// Prefill and six decode tokens with <paramref name="adapter"/> selected equal the merged
-    /// twin's logits within <paramref name="tolerance"/>, the adapter moves them well past it, and
-    /// the base model is bit-identical before binding, while bound but not selected, and after.
+    /// twin's logits within <paramref name="tolerance"/> (the prefill's within <paramref name="promptTolerance"/>), the
+    /// adapter moves them well past it, and the base model is bit-identical before binding, while bound but not selected,
+    /// and after.
     /// </summary>
     private static void AssertMatchesTwin(string basePath, string twinPath, TextLoraAdapter adapter,
-        BackendType backend, float tolerance, string label, int promptLength, params string[] appliedWeights)
+        BackendType backend, float tolerance, float promptTolerance, string label, int promptLength, params string[] appliedWeights)
     {
         int[] prompt = Enumerable.Range(0, promptLength).Select(i => 65 + (i * 7) % 50).ToArray();
 
@@ -142,8 +143,9 @@ public sealed class TextLoraModelParityTests : IDisposable
             float moved = MaxAbsDiff(baseBefore, actual[0]);
             Assert.True(moved > 20 * tolerance, $"the adapter must move the logits well past the tolerance (moved {moved})");
             float[] diffs = expected.Select((e, i) => MaxAbsDiff(e, actual[i])).ToArray();
-            Assert.True(diffs.Max() <= tolerance,
-                $"{label} on {backend}: max |lora - merged| per forward = [{string.Join(", ", diffs)}], adapter moved {moved}");
+            Assert.True(diffs[0] <= promptTolerance && diffs.Skip(1).Max() <= tolerance,
+                $"{label} on {backend}: max |lora - merged| per forward = [{string.Join(", ", diffs)}] (prefill within " +
+                $"{promptTolerance}, decode within {tolerance}), adapter moved {moved}");
         }
         finally
         {
@@ -308,7 +310,7 @@ public sealed class TextLoraModelParityTests : IDisposable
             applied.Add("blk.2.ffn_down_shexp.weight");
         if (kind == "moe-latent")
             applied.Add("blk.2.ffn_latent_up.weight");   // the GGUF name the runtime keeps
-        AssertMatchesTwin(fixture.BasePath, fixture.TwinPath, fixture.Adapter, backend, tolerance, "nemotron " + kind,
+        AssertMatchesTwin(fixture.BasePath, fixture.TwinPath, fixture.Adapter, backend, tolerance, tolerance, "nemotron " + kind,
             NemotronPromptLength, applied.ToArray());
     }
 
@@ -365,18 +367,27 @@ public sealed class TextLoraModelParityTests : IDisposable
     // Direct cuda: F32 projections compare the adapter's arithmetic alone. BF16 ones are stored as the checkpoint's own
     // compressed weights, so a base step runs each dense FFN as one SwigluFfn kernel, which an adapted step must not open:
     // with the region opened the FFN deltas were dropped (LoRA-vs-merged 3.4..5.0, the adapter's whole effect). With it
-    // unopened, LoRA-vs-merged measured 1.5e-5, where with no adapter the base and an F32 copy of its BF16 weights differ by
-    // 1.7e-5; the adapter moves the logits by 3.4.
+    // unopened, LoRA-vs-merged measured 1.5e-5 at this prompt on an A40, where with no adapter the base and an F32 copy of
+    // its BF16 weights differ by 1.7e-5; the adapter moves the logits by 2.9 to 4.3. The decode steps hold to 1e-4: eight
+    // prompts (this one with its tokens shifted 0..7) read 8e-7 to 5.3e-6 on an RTX PRO 4000 Blackwell, F32 and BF16 alike.
+    // The prefill step's logits read 1.3e-5 to 2.2e-4 (BF16) and 2.2e-5 to 2.7e-4 (F32, pedantic F32 products) there, the
+    // same bits run to run: the adapted step adds the products B (A x) to W x where the twin multiplies W + B A, equal
+    // values whose last bits differ, and the prompt step's 16-bit stages round some of them to the other side (its flash
+    // attention, for one, multiplies F16 queries and probabilities, which no cached row keeps), while the rows the decode
+    // steps read back agree. The prefill holds to 1e-3: still 2,900 times below what the adapter moves.
     [CudaTheory]
-    [InlineData("F32", 1e-4f)]
-    [InlineData("BF16", 1e-4f)]
-    public void Qwen35_LoraEqualsMergedTwin_Cuda(string weightType, float tolerance)
-        => RunQwen35Parity(BackendType.Cuda, Enum.Parse<SyntheticGguf.GgmlType>(weightType), tolerance);
+    [InlineData("F32", 1e-4f, 1e-3f)]
+    [InlineData("BF16", 1e-4f, 1e-3f)]
+    public void Qwen35_LoraEqualsMergedTwin_Cuda(string weightType, float tolerance, float promptTolerance)
+        => RunQwen35Parity(BackendType.Cuda, Enum.Parse<SyntheticGguf.GgmlType>(weightType), tolerance, promptTolerance);
 
     private void RunQwen35Parity(BackendType backend, SyntheticGguf.GgmlType weightType, float tolerance)
+        => RunQwen35Parity(backend, weightType, tolerance, tolerance);
+
+    private void RunQwen35Parity(BackendType backend, SyntheticGguf.GgmlType weightType, float tolerance, float promptTolerance)
     {
         var fixture = Qwen35Fixture.Write(_dir, weightType);
-        AssertMatchesTwin(fixture.BasePath, fixture.TwinPath, fixture.Adapter, backend, tolerance, $"qwen35 {weightType}",
+        AssertMatchesTwin(fixture.BasePath, fixture.TwinPath, fixture.Adapter, backend, tolerance, promptTolerance, $"qwen35 {weightType}",
             promptLength: 12, "blk.3.attn_output.weight", "blk.0.ffn_down.weight", "blk.3.ffn_down.weight", "output.weight");
     }
 

@@ -19,15 +19,14 @@ namespace InferenceWeb.Tests;
 [Collection(Glm5NextRuntimeTensorParallelTests.Serial)]
 public sealed class GgmlRankedExactSumTests(ITestOutputHelper output)
 {
-    [GgmlTheory(BackendType.GgmlCuda)]
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
     [InlineData(4_096)]           // one exchange (a decode step's size)
     [InlineData(2_097_152)]       // exactly one 8 MiB chunk a rank
     [InlineData(5_000_003)]       // two chunks and a tail of an odd length
     public unsafe void ALargeExactSumIsTheRankOrderSumOnEveryRankOnGgmlCuda(int count)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
-        int ranks = Math.Min(4, GgmlBasicOps.GetGpuDeviceCount(GgmlBackendType.Cuda));
-        Assert.True(ranks >= 2, "the ranked sums need two CUDA devices");
+        int ranks = Math.Min(4, GgmlBasicOps.GetGpuDeviceCount(GgmlBackendType.Cuda));   // two at least (Devices)
         var context = new GgmlContext(Enumerable.Range(0, ranks).ToArray(), GgmlBackendType.Cuda);
         using var group = new GgmlTensorParallelGroup(context);
         try

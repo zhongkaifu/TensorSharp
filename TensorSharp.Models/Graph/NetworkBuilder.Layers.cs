@@ -407,8 +407,11 @@ namespace TensorSharp.Models.Graph
         /// [KW * KH * Cin (tap-major), Cout] F32 (weight "name#im2col"). Returns [Cout, OW, OH]. For few input channels
         /// (an audio front end's first conv) or small maps; a depthwise conv takes <see cref="DepthwiseConv2d(NetValue, NetValue,
         /// int, int, int, int, int, int)"/>, a pointwise one <see cref="Linear(NetValue, NetValue, NetValue)"/>.
+        /// <paramref name="accPrecision"/> / <paramref name="srcPrecision"/>: the product's precision requests
+        /// (<see cref="MatMul(NetValue, NetValue, int, int)"/>; 0: the backend's own).
         /// </summary>
-        public NetValue Conv2d(NetValue x, string weight, string bias, int strideW, int strideH, int padW, int padH)
+        public NetValue Conv2d(NetValue x, string weight, string bias, int strideW, int strideH, int padW, int padH,
+            int accPrecision = 0, int srcPrecision = 0)
         {
             NetworkWeight w = Weights.Get(weight);
             if (w.Ne.Length != 4 && w.Ne.Length != 3) throw new ArgumentException($"conv2d weight '{weight}' [{string.Join(", ", w.Ne)}]: [KW, KH, Cin, Cout]");
@@ -439,7 +442,7 @@ namespace TensorSharp.Models.Graph
                                 dst[co * taps * cin + (ky * kw + kx) * cin + ci] = src[kx + kw * (ky + kh * (ci + cin * co))];
                 return set.AddF32(weight + "#im2col", dst, taps * cin, cout);
             });
-            NetValue y = MatMul(Weight(laid.Name), Reshape(columns, kw * kh * cin, ow * oh));
+            NetValue y = MatMul(Weight(laid.Name), Reshape(columns, kw * kh * cin, ow * oh), accPrecision, srcPrecision);
             if (bias != null) y = Add(y, Vector(bias, cout));
             return Reshape(y, cout, ow, oh);
         }
