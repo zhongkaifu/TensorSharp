@@ -77,6 +77,9 @@ PLACEMENTS = {
     "cuda-ls4-ncpumoe4": (["--backend", "cuda", "--layer-split", "4", "--n-cpu-moe", "4"], {}),
     # The hybrid (two whole-layer stages of two ranks): the runtime's; the legacy refuses --tp with --layer-split.
     "ggml_cuda-ls2-tp2": (["--backend", "ggml_cuda", "--layer-split", "2", "--tp", "2"], {}),
+    # One device of a multi-GPU box (a model that fits one GPU; e.g. a ggml upgrade's A/B on other models than GLM-5.3 Flash).
+    "ggml_cuda-1": (["--backend", "ggml_cuda"], {"CUDA_VISIBLE_DEVICES": "0"}),
+    "ggml_vulkan-1": (["--backend", "ggml_vulkan"], {"GGML_VK_VISIBLE_DEVICES": "0"}),
 }
 
 GREEDY_PROMPTS = [
