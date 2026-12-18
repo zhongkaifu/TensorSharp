@@ -586,7 +586,17 @@ public sealed class Glm5NextRuntimeSpeculationTests(ITestOutputHelper output) : 
         Assert.Equal(snapshots.Tokens, saved.Tokens);
         Assert.Equal(snapshots.Outputs.Count, saved.Outputs.Count);
         for (int i = 0; i < saved.Outputs.Count; i++)
-            Assert.True(snapshots.Outputs[i].AsSpan().SequenceEqual(saved.Outputs[i]), $"{fixture} {backend}: output {i} differs between the commit forms");
+        {
+            if (snapshots.Outputs[i].AsSpan().SequenceEqual(saved.Outputs[i])) continue;
+            // Where they part: how far (relative L2 and the largest difference) and how many values differ.
+            float[] a = saved.Outputs[i], b = snapshots.Outputs[i];
+            int differing = 0;
+            double largest = 0;
+            for (int k = 0; k < a.Length; k++)
+                if (a[k] != b[k]) { differing++; largest = Math.Max(largest, Math.Abs((double)a[k] - b[k])); }
+            Assert.Fail($"{fixture} {backend}: output {i} differs between the commit forms: {differing} of {a.Length} values, " +
+                $"relL2 {MuseGlimmerGoldens.Distance(a, b).RelL2:E2}, largest difference {largest:E2}");
+        }
         output.WriteLine($"{fixture} {backend}: spec-rollback {saved.Outputs.Count} outputs bit for bit; rounds accepted " +
             $"{string.Join(",", Enumerable.Range(0, Glm5NextGoldens.SpecRounds).Select(r => saved.Tokens[r * (Glm5NextGoldens.SpecDrafts + 2) + Glm5NextGoldens.SpecDrafts + 1]))}; " +
             $"verify buffers: saved inputs {savedBytes.Verify:N0} B, snapshots {snapshotBytes.Verify:N0} B over {savedBytes.Layers} KDA layers");
