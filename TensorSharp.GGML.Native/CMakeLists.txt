@@ -256,6 +256,80 @@ endif()
 # inner binary dir exceeds ~137 characters ("CL.exe could not be run:
 # DirectoryNotFoundException ... cmTC_*.tlog"). Every character saved here buys
 # headroom for repos cloned into deeper paths.
+# The ggml release this tree compiles. eng/fetch-ggml.{sh,ps1} takes ggml's newest
+# release unless TENSORSHARP_GGML_GIT_REF pins one, so the build records what it
+# compiled (a configure message and tsg_ggml_revision.h, which GgmlOps reports at
+# run time through TSGgml_GgmlRevision) and refuses sources older than the release
+# TensorSharp's native code is written for: ggml >= 1.2 builds a product of an
+# NVFP4 or F8_E4M3 matrix through ggml_mul_mat_ext (ggml_ops_scaled_products.h)
+# and names the attention sinks ggml_flash_attn_ext_set_sinks, and 1.3.0 is the
+# release that code was validated on.
+set(TSG_GGML_MIN_VERSION 1.3.0)
+set(TSG_GGML_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml")
+file(STRINGS "${TSG_GGML_SOURCE_DIR}/CMakeLists.txt" _tsg_ggml_version_lines
+    REGEX "^set\\(GGML_VERSION_(MAJOR|MINOR|PATCH) [0-9]+\\)")
+set(TSG_GGML_VERSION "")
+foreach (_part MAJOR MINOR PATCH)
+    set(_value "")
+    foreach (_line IN LISTS _tsg_ggml_version_lines)
+        if (_line MATCHES "^set\\(GGML_VERSION_${_part} ([0-9]+)\\)")
+            set(_value "${CMAKE_MATCH_1}")
+        endif()
+    endforeach()
+    if (_value STREQUAL "")
+        set(TSG_GGML_VERSION "unknown")
+        break()
+    endif()
+    if (TSG_GGML_VERSION STREQUAL "")
+        set(TSG_GGML_VERSION "${_value}")
+    else()
+        string(APPEND TSG_GGML_VERSION ".${_value}")
+    endif()
+endforeach()
+set(_tsg_ggml_fix "unset TENSORSHARP_GGML_NO_UPDATE so the build fetches ggml's newest release, or set TENSORSHARP_GGML_GIT_REF to v${TSG_GGML_MIN_VERSION} or a later release (eng/fetch-ggml.sh / eng/fetch-ggml.ps1)")
+if (TSG_GGML_VERSION STREQUAL "unknown")
+    message(FATAL_ERROR "TensorSharp: ${TSG_GGML_SOURCE_DIR}/CMakeLists.txt does not state a ggml version (GGML_VERSION_MAJOR/MINOR/PATCH); TensorSharp needs ggml ${TSG_GGML_MIN_VERSION} or later: ${_tsg_ggml_fix}.")
+elseif (TSG_GGML_VERSION VERSION_LESS TSG_GGML_MIN_VERSION)
+    message(FATAL_ERROR "TensorSharp: ExternalProjects/ggml is ggml ${TSG_GGML_VERSION}; TensorSharp's native code needs ggml ${TSG_GGML_MIN_VERSION} or later: ${_tsg_ggml_fix}.")
+endif()
+set(TSG_GGML_COMMIT "unknown")
+set(TSG_GGML_DESCRIBE "")
+find_package(Git QUIET)
+if (GIT_FOUND AND EXISTS "${TSG_GGML_SOURCE_DIR}/.git")
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${TSG_GGML_SOURCE_DIR}" rev-parse HEAD
+        OUTPUT_VARIABLE _tsg_out RESULT_VARIABLE _tsg_rc OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if (_tsg_rc EQUAL 0 AND NOT _tsg_out STREQUAL "")
+        set(TSG_GGML_COMMIT "${_tsg_out}")
+    endif()
+    # The release tag when the checkout sits on one (a clone of a tag keeps it; an
+    # update of an existing checkout to a tag fetches only its commit, so it may not).
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${TSG_GGML_SOURCE_DIR}" describe --tags --exact-match HEAD
+        OUTPUT_VARIABLE _tsg_out RESULT_VARIABLE _tsg_rc OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if (_tsg_rc EQUAL 0)
+        set(TSG_GGML_DESCRIBE "${_tsg_out}")
+    endif()
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${TSG_GGML_SOURCE_DIR}" diff-index --quiet HEAD --
+        RESULT_VARIABLE _tsg_rc ERROR_QUIET)
+    if (_tsg_rc EQUAL 1)
+        set(TSG_GGML_COMMIT "${TSG_GGML_COMMIT}-modified")
+    endif()
+    # A fetch that moves the checkout reconfigures, so the recorded commit follows it.
+    if (IS_DIRECTORY "${TSG_GGML_SOURCE_DIR}/.git")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${TSG_GGML_SOURCE_DIR}/.git/HEAD")
+        file(READ "${TSG_GGML_SOURCE_DIR}/.git/HEAD" _tsg_head)
+        if (_tsg_head MATCHES "^ref: ([^\n]+)" AND EXISTS "${TSG_GGML_SOURCE_DIR}/.git/${CMAKE_MATCH_1}")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${TSG_GGML_SOURCE_DIR}/.git/${CMAKE_MATCH_1}")
+        endif()
+    endif()
+endif()
+if (TSG_GGML_DESCRIBE STREQUAL "")
+    set(TSG_GGML_REVISION "ggml ${TSG_GGML_VERSION} (${TSG_GGML_COMMIT})")
+else()
+    set(TSG_GGML_REVISION "ggml ${TSG_GGML_VERSION} (${TSG_GGML_DESCRIBE}, ${TSG_GGML_COMMIT})")
+endif()
+message(STATUS "TensorSharp: building against ${TSG_GGML_REVISION}, unchanged upstream sources at ${TSG_GGML_SOURCE_DIR}")
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/tsg_ggml_revision.h.in" "${CMAKE_CURRENT_BINARY_DIR}/tsg_ggml_revision.h" @ONLY)
+
 # Consume upstream sources unchanged. Architecture-specific kernels and
 # precision requirements belong to TensorSharp's own native implementation.
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml" g)

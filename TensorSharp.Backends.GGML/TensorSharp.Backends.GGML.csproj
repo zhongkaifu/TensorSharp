@@ -76,6 +76,7 @@
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/tsm/kernels/*.metal" />
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/../TensorSharp.Backends.Cuda/native/kernels/tensorsharp_graph_qsa_attention.cuh" />
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/CMakeLists.txt" />
+    <GgmlNativeSource Include="$(GgmlNativeSourceDir)/*.in" />
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/../ExternalProjects/ggml/CMakeLists.txt" />
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/*.cmake" />
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/$(GgmlNativeBuildScript)" Condition="'$(GgmlNativeBuildScript)' != ''" />

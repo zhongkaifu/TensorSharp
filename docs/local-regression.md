@@ -90,7 +90,14 @@ does not invent its fixtures or turn missing profiles into passes.
 
 Use a separate checkout and its own `bin`/`obj` outputs. Read
 [DEVELOPMENT.md](../DEVELOPMENT.md) for the actual native prerequisites of the
-chosen backend. The orchestrator does not install a toolkit, build hosts, or
+chosen backend. Every build fetches upstream ggml's newest stable release (the
+highest `vX.Y.Z` tag), so the same TensorSharp commit can give different results
+after an upstream release. The build prints the release and commit it used (the
+fetch, the CMake configure step and the `Native: ggml ...` line a model logs when
+it loads); record it in the report. Pin it with `TENSORSHARP_GGML_GIT_REF` to
+reproduce a run, and use `TENSORSHARP_GGML_NO_UPDATE=1` for an offline rebuild of
+an existing checkout. Never edit the ggml sources to get past a failure: the fix
+goes into TensorSharp's own code. The orchestrator does not install a toolkit, build hosts, or
 modify another checkout implicitly. On a machine whose build resources are available:
 
 ```sh
