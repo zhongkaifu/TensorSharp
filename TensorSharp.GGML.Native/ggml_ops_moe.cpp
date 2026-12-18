@@ -3546,7 +3546,10 @@ namespace tsg
         ggml_tensor* scales, ggml_tensor* ids)
     {
         if (scales == nullptr) return product;
-        // Keep the reshape, repeat and gather adjacent to the product for ggml CUDA's scaled NVFP4 fusion.
+        // Each route's product times its expert's scale, as graph ops. ggml-cuda before 1.2.0 fused this reshape, repeat,
+        // gather and multiply into its NVFP4 products (ggml_cuda_get_mul_mat_id_scale); 1.2.0 replaced that fusion with the
+        // per-expert weight-scale operand of ggml_mul_mat_id_ext, which these products leave unset
+        // (ggml_ops_scaled_products.h), so on ggml-cuda the four ops now run on their own.
         const auto experts = ggml_nelements(scales);
         ggml_tensor* table = ggml_reshape_3d(ctx, scales, 1, experts, 1);
         ggml_tensor* rows = ggml_repeat_4d(ctx, table, 1, experts, ids->ne[1], 1);
