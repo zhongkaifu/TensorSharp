@@ -4,19 +4,31 @@
 // This file is part of TensorSharp.
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
 using TensorSharp.Models.Architecture;
+using TensorSharp.Runtime;
 
 namespace TensorSharp.Models.MiniMaxH3
 {
     /// <summary>MiniMax-H3 architecture plug-in (video/image generation).</summary>
     internal static class MiniMaxH3Architecture
     {
+        /// <summary>The backends a whole clip runs on (the serving contract's). ggml_vulkan runs the denoiser
+        /// (MiniMaxH3DenoiserTests) but no whole clip has been validated there.</summary>
+        private static readonly BackendType[] Backends =
+            { BackendType.Cpu, BackendType.Cuda, BackendType.Mlx, BackendType.GgmlCpu, BackendType.GgmlMetal, BackendType.GgmlCuda };
+
         public static ModelArchitectureDescriptor Descriptor { get; } = new()
         {
             Id = MiniMaxH3Model.ArchitectureId,
             DisplayName = "MiniMax-H3",
             Aliases = new[] { MiniMaxH3Model.ArchitectureId, "minimax_h3" },
-            Factory = c => new MiniMaxH3Model(c.GgufPath, c.Backend, c.LayerSplitDegree, c.TpDegree, c.TpGroup, c.Diffusion),
+            // A host's load refuses a backend outside the contract here, before anything is read: the denoiser runs on
+            // ggml_vulkan, so a clip there would otherwise run end to end on a path no clip has been validated on.
+            Factory = c => Array.IndexOf(Backends, c.Backend) >= 0
+                ? new MiniMaxH3Model(c.GgufPath, c.Backend, c.LayerSplitDegree, c.TpDegree, c.TpGroup, c.Diffusion)
+                : throw new ModelLoadRefusedException($"MiniMax-H3 runs on {BackendNames.Describe(Backends)}, not --backend " +
+                    $"{BackendNames.OptionName(c.Backend)}: no whole clip has been validated there."),
 
             // MiniMax-H3's published GGUFs carry ZERO metadata - no architecture string at
             // all - so they have to be recognised by their tensors. Without this detector,
@@ -31,8 +43,7 @@ namespace TensorSharp.Models.MiniMaxH3
             // both degrees on, and the text encoder, vision tower and VAEs stay on the first GPU. On ggml_cuda tensor
             // parallelism is a gap (GGML's ranked graph runner refuses graphs with DiT regions, which every block of the step
             // is made of), as is the hybrid (tensor-parallel stages); a distributed group never reaches the model.
-            Serving = ServingContract.SharedDiffusionRuntime(
-                new[] { BackendType.Cpu, BackendType.Cuda, BackendType.Mlx, BackendType.GgmlCpu, BackendType.GgmlMetal, BackendType.GgmlCuda },
+            Serving = ServingContract.SharedDiffusionRuntime(Backends,
                 tensorParallelBackends: new[] { BackendType.Cuda },
                 tensorParallelGap: "minimax-h3 shards its denoiser over the GPUs of cuda only: GGML's ranked graph runner refuses " +
                     "graphs with the DiT regions every block of its step is made of; --layer-split N places the denoiser's blocks " +
