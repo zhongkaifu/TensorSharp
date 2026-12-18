@@ -36,12 +36,17 @@ public sealed partial class NemotronAudioEncoder
     private NetworkGraph _graph;
 
     /// <summary>
-    /// The accumulation and operand precision the program's float products ask for (0: the executor's own). ggml-cuda
-    /// multiplies F32 values at TF32 wherever cuBLAS (its handles run CUBLAS_TF32_TENSOR_OP_MATH) or its mmf kernels take the
-    /// tensor cores, which an F32-compute companion held to the official F32 reference cannot take: which shapes do is the
-    /// GPU's cuBLAS heuristics' choice (an A40 took FFMA kernels for this encoder's products and matched the reference to
-    /// 3e-7; an RTX PRO 4000 Blackwell took TF32 ones, 1.3e-4 off). On ggml_cuda every float product therefore asks for F32
-    /// operands and sums (the graph builder's exact F32 product, cuBLAS in pedantic F32), as Gemma 4's vision tower does.
+    /// The accumulation and operand precision the program's products ask for (0: the executor's own). ggml-cuda multiplies
+    /// F32 values at TF32 wherever cuBLAS (its handles run CUBLAS_TF32_TENSOR_OP_MATH) or its mmf kernels take the tensor
+    /// cores, and which shapes do is the GPU's cuBLAS heuristics' choice (an A40 took FFMA kernels for this encoder's products
+    /// and matched the official F32 reference to 3e-7; an RTX PRO 4000 Blackwell took TF32 ones, 1.3e-4 off). A companion
+    /// whose product matrices are all stored in F32 therefore computes every product in F32 on ggml_cuda (its matrices, the
+    /// subsampling conv's kernel and the attention's products of activations): the graph builder's exact F32 product, cuBLAS
+    /// in pedantic F32, as Gemma 4's vision tower does. A companion with BF16 or F16 matrices (prepare_f32.py's keeps the
+    /// checkpoint's BF16) takes ggml-cuda's own products throughout, as llama.cpp does: the faster kernels, whose BF16 matrix
+    /// products round their activations to BF16 anyway. Measured at the real dimensions (BF16 matrices, 10.44 s and 60 s
+    /// clips, interleaved A/B on an A40 and the Blackwell): exact products of every matrix took 1.6x to 3x the encoder's time;
+    /// of the F32 values only (the attention's products and the conv) 1.08x to 1.21x; of the conv alone 1.05x to 1.07x (A40).
     /// </summary>
     private int _productPrecision;
 
@@ -72,7 +77,7 @@ public sealed partial class NemotronAudioEncoder
     private void LoadGraphWeights(GgufFile gguf, IAllocator allocator, BackendType backend, IGraphExecutor executor)
     {
         _graphWeights = new NetworkWeights(allocator, backend);
-        _productPrecision = backend == BackendType.GgmlCuda ? NetworkBuilder.PrecisionF32Value : 0;
+        bool f32Matrices = true;
         foreach (GgufTensorInfo info in gguf.Tensors.Values)
         {
             if (!_shapes.TryGetValue(info.Name, out int[] shape)) continue;
@@ -82,6 +87,7 @@ public sealed partial class NemotronAudioEncoder
                 (shape.Length == 2 || (shape.Length > 2 && shape.Skip(2).All(n => n == 1)));
             if (matrix)
             {
+                f32Matrices &= info.Type == GgmlTensorType.F32;
                 _graphWeights.LoadTensor(gguf, info.Name);
                 continue;
             }
@@ -107,6 +113,7 @@ public sealed partial class NemotronAudioEncoder
             _graphWeights.AddF32(p + "#scale", scale, _hidden);
             _graphWeights.AddF32(p + "#shift", shift, _hidden);
         }
+        _productPrecision = backend == BackendType.GgmlCuda && f32Matrices ? NetworkBuilder.PrecisionF32Value : 0;
         _graph = new NetworkGraph(_graphWeights, executor, "nemotron audio encoder");
     }
 
@@ -161,10 +168,10 @@ public sealed partial class NemotronAudioEncoder
         return Linear(b, x, "sound_projection.linear2.weight", Bias("sound_projection.linear2"));
     }
 
-    /// <summary>weight · x at <see cref="_productPrecision"/> where the weight is a float value (a block format keeps the
-    /// executor's own product).</summary>
+    /// <summary>weight · x (a matrix or an activation) at <see cref="_productPrecision"/>; the exact product takes F32 values
+    /// only, so a matrix in any other format keeps the executor's own product.</summary>
     private NetValue Product(NetworkBuilder b, NetValue weight, NetValue x)
-        => _productPrecision != 0 && weight.Format is GraphFormat.F32 or GraphFormat.F16 or GraphFormat.BF16
+        => _productPrecision != 0 && weight.Format == GraphFormat.F32
             ? b.MatMul(weight, x, _productPrecision, _productPrecision)
             : b.MatMul(weight, x);
 
