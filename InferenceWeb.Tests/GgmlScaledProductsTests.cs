@@ -30,7 +30,10 @@ public sealed class GgmlScaledProductsTests
     // ggml-cpu rounds a NVFP4 product's activations to Q8_0 (its vec_dot type), so its products sit 3.3e-3 to 5.1e-3 (relative
     // L2, measured on the M5 Pro with ggml 1.3.0) from the double-precision product of the dequantized weights; ggml-metal
     // keeps F32 activations (about 1e-7) and stages F16 operands past 16 rows (3.6e-4 at 40). A weight scale wrongly applied or
-    // read moves a product by that scale: far outside the bound.
+    // read moves a product by that scale: far outside the bound. ggml-cuda on Blackwell (CC 12) codes a prompt product's
+    // activations as NVFP4 by default (W4A4, ggml_cuda_mmq_get_prec_src1): those products are compared with the product of
+    // the activations as ggml-cuda codes them (Nvfp4ActivationQuantizer), the double-precision product of the plain
+    // activations being 8.8e-2 away at 40 rows (RTX PRO 4000 Blackwell, ggml 1.3.0), the coding's own rounding.
     private const double Bound = 2e-2;
 
     private readonly ITestOutputHelper _output;
@@ -127,12 +130,23 @@ public sealed class GgmlScaledProductsTests
         return (float[])plan.Outputs[0].Clone();
     }
 
-    /// <summary>y [M, n] = w [K, M] · x [K, n]: one row (the matrix-vector kernels), a few rows and a prompt's worth.</summary>
+    /// <summary>Whether ggml-cuda codes the activations of an NVFP4 product of <paramref name="n"/> rows as NVFP4 (its W4A4
+    /// route): on Blackwell (CC 12) past 16 rows, unless the program asks for q8 activations.</summary>
+    private static bool W4A4Activations(int n, bool q8Activations)
+    {
+        if (q8Activations || n <= 16 || NetworkGraphTests.PinnedGgmlLane != NetworkGraphTests.Lane.GgmlCuda) return false;
+        try { return TensorSharp.Cuda.CudaDevice.GetDevice(0).ComputeCapabilityMajor == 12; }
+        catch (Exception) { return false; }
+    }
+
+    /// <summary>y [M, n] = w [K, M] · x [K, n]: one row (the matrix-vector kernels), a few rows and a prompt's worth, the last
+    /// also with the program's request for q8 activations (GraphProgram.Q8Nvfp4Activations, --nvfp4-prompt-activations q8).</summary>
     [Theory]
-    [InlineData(1)]
-    [InlineData(3)]
-    [InlineData(40)]
-    public void Nvfp4ProductIsTheBlockProduct(int n)
+    [InlineData(1, false)]
+    [InlineData(3, false)]
+    [InlineData(40, false)]
+    [InlineData(40, true)]
+    public void Nvfp4ProductIsTheBlockProduct(int n, bool q8Activations)
     {
         using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
         using var host = new HostBlocks();
@@ -141,17 +155,27 @@ public sealed class GgmlScaledProductsTests
         float[] x = Activations(K * n, rng);
 
         var b = new GraphProgramBuilder(record: true);
+        if (q8Activations) b.MarkQ8Nvfp4Activations();
         int wl = b.Leaf(GraphLeafRole.Weight, Nvfp4, stackalloc long[] { K, M }, host.Copy(w), w.Length);
         int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, stackalloc long[] { K, n }, host.Copy(x), (long)x.Length * sizeof(float));
         b.Output(b.Op(GraphOp.MulMat, wl, xl), (long)M * n);
         float[] actual = Run(b);
 
         float[] wf = Dequantize(w, M);
+        bool w4a4 = W4A4Activations(n, q8Activations);
+        float[] coded = (float[])x.Clone();
+        if (w4a4) Nvfp4ActivationQuantizer.RoundRows(coded, n, K);
         var expected = new double[M * n];
+        var plain = new double[M * n];
         for (int j = 0; j < n; j++)
-            for (int m = 0; m < M; m++) expected[j * M + m] = Dot(wf, m, x, j);
+            for (int m = 0; m < M; m++)
+            {
+                expected[j * M + m] = Dot(wf, m, coded, j);
+                plain[j * M + m] = Dot(wf, m, x, j);
+            }
         double err = RelL2(actual, expected);
-        _output.WriteLine($"{lane.Lane}: NVFP4 [{K}, {M}] x [{K}, {n}] relative L2 {err:E2}");
+        _output.WriteLine($"{lane.Lane}: NVFP4 [{K}, {M}] x [{K}, {n}]{(q8Activations ? " (q8 activations)" : "")} relative L2 {err:E2}" +
+            (w4a4 ? $" from the product of the NVFP4-coded activations, {RelL2(actual, plain):E2} from the plain activations'" : ""));
         Assert.True(err < Bound, $"relative L2 {err:E2} >= {Bound:E0}");
     }
 
