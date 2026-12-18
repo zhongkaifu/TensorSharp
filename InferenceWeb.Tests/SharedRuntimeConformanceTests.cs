@@ -255,10 +255,17 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         // 9.0e-4 (mistral3), 9.1e-4 (hunyuan-dense) and 1.05e-3 (qwen3vl) from the managed reference
         // (M5 Pro, 2026-12-02, the same with ggml cd6d2b75 to v1.1.1). Fed in chunks of 8 tokens,
         // which ggml-metal multiplies in F32, the same script stays within 6e-7 on every row.
+        // ggml-vulkan runs its products and its attention in cooperative-matrix kernels that read
+        // both operands as F16 (F32 weights included): on an A40 (ggml bb877c0, KHR cooperative
+        // matrices, 2026-12-18) the prompt rows sit 6.7e-4 (mistral3), 8.9e-4 (hunyuan-dense) and
+        // 1.31e-3 (qwen3vl) from the managed reference, every other row 2.6e-4 to 1.1e-3. Asking F32
+        // accumulation moves qwen3vl's prompt row to 1.21e-3 only; with its F16 arithmetic and its
+        // cooperative matrices off (GGML_VK_DISABLE_F16, GGML_VK_DISABLE_COOPMAT) every row of every
+        // family is within 7.2e-7, as ggml_cpu is.
         double tolerance = backend switch
         {
             BackendType.Mlx => 5e-3,
-            BackendType.GgmlCuda or BackendType.GgmlMetal => 2.5e-3,
+            BackendType.GgmlCuda or BackendType.GgmlMetal or BackendType.GgmlVulkan => 2.5e-3,
             _ => 1e-3,
         };
         for (int i = 0; i < reference.Count; i++)
