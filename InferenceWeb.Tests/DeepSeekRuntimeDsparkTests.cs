@@ -830,9 +830,14 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
 
     /// <summary>
     /// The direct CUDA executor stages a prompt's host experts from where they lie when no packed copy holds them (their file
-    /// ranges, which a container may refuse to page-lock): a pageable source goes through the conveyor (read from the model's
-    /// files into page-locked halves, then DMA; CudaExpertConveyor), a locked one as it is. Either way the same bytes reach the
-    /// same kernels, so the rows equal those of each expert copied from its mapping one at a time.
+    /// ranges). Where a chunk's routes come back to the host (the host-planned staging), a pageable source goes through the
+    /// conveyor (read from the model's files into page-locked halves, then DMA; CudaExpertConveyor), a locked one as it is:
+    /// the same bytes reach the same kernels, so the rows equal those of each expert copied from its mapping one at a time.
+    /// That staging is pinned here: where the load locked the file ranges and mapped them into the device's address space, a
+    /// chunk keeps its routes on the device instead (TryDeviceStagedExperts: its copy kernels read the mapped pages), and
+    /// takes the host-planned staging only where a host expert is not mapped (a driver that page-locks no read-only mapping
+    /// and no remap: the containers this was written on). The chunk's own choice is checked last: the route the mapping
+    /// state calls for, and the same rows.
     /// </summary>
     [CudaFact]
     public void PromptExpertsThroughTheConveyorAnswerAsCopiedOnCuda()
@@ -843,24 +848,39 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
         try
         {
-            List<float[]> Rows(bool conveyor, out (long Conveyed, long Direct, long MappedFallback) counts)
+            List<float[]> Rows(bool conveyor, bool hostPlanned, out (long Conveyed, long Direct, long MappedFallback) counts,
+                out (long DeviceStaged, long HostPlanned, int Unmapped) route)
             {
                 using StandardDecoderModel model = Create("v41", null, BackendType.Cuda, _dir);
                 model.DropHostExpertCopiesForTests();
                 var executor = (TensorSharp.Cuda.CudaGraphExecutor)model.GraphExecutorForTests;
                 executor.ExpertConveyor = conveyor;
+                executor.HostPlannedStagingForTests = hostPlanned;
                 var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
                 foreach (int t in next) rows.Add((float[])model.Forward(new[] { t }).Clone());
                 counts = executor.ConveyorCountsForTests;
+                route = (executor.DeviceStagedLayers, executor.HostPlannedLayers, executor.UnmappedHostExpertsForTests());
                 return rows;
             }
-            List<float[]> copied = Rows(conveyor: false, out _), conveyed = Rows(conveyor: true, out var counts);
+            List<float[]> copied = Rows(conveyor: false, hostPlanned: true, out _, out _),
+                conveyed = Rows(conveyor: true, hostPlanned: true, out var counts, out _);
             output.WriteLine($"v41 on cuda: the conveyor moved {counts.Conveyed} bytes through its halves ({counts.MappedFallback} of them copied "
                 + $"from the mapping where the model's files could not be read), {counts.Direct} bytes from locked ranges as they are");
             Assert.True(counts.Conveyed + counts.Direct > 0, "v41 on cuda: the prompt staged no host expert");
             for (int i = 0; i < copied.Count; i++)
                 Assert.True(copied[i].AsSpan().SequenceEqual(conveyed[i]), $"v41 on cuda: row {i} differs between the conveyor and the copies "
                     + $"(relL2 {RelL2(conveyed[i], copied[i]):E3})");
+
+            List<float[]> chosen = Rows(conveyor: true, hostPlanned: false, out _, out var route);
+            output.WriteLine($"v41 on cuda, the chunk's own route: {route.DeviceStaged} layers staged on the device, {route.HostPlanned} "
+                + $"host-planned; {route.Unmapped} host experts not mapped");
+            if (route.Unmapped == 0)
+                Assert.True(route.DeviceStaged > 0 && route.HostPlanned == 0, "v41 on cuda: mapped host experts, yet the routes came back to the host");
+            else
+                Assert.True(route.HostPlanned > 0, "v41 on cuda: unmapped host experts, yet no layer took the host-planned staging");
+            for (int i = 0; i < copied.Count; i++)
+                Assert.True(copied[i].AsSpan().SequenceEqual(chosen[i]), $"v41 on cuda: row {i} differs between the chunk's own route and the copies "
+                    + $"(relL2 {RelL2(chosen[i], copied[i]):E3})");
         }
         finally
         {
