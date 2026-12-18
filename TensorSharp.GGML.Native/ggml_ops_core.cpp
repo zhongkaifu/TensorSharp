@@ -156,6 +156,7 @@ namespace tsg
 
     DeviceState g_device_states[TSG_MAX_DEVICES];
     std::atomic<int> g_device_count{1};
+    std::atomic<std::int64_t> g_multi_device_live{0};
     thread_local int g_active_rank = 0;
     // Vulkan device index requested via TSGgml_SetVulkanDeviceIndex. Must be set
     // before the first backend init (create_backend_instance runs once under
@@ -3719,6 +3720,7 @@ TSG_EXPORT void TSGgml_Shutdown()
         ggml_threadpool_free(pool);
     tsg::g_cpu_pools.clear();
     tsg::g_device_count.store(1, std::memory_order_release);
+    tsg::g_multi_device_live.store(0, std::memory_order_release);
     // Every backend was synchronized before it was freed above.
     g_pending_gpu_work.reset();
 }
@@ -4372,7 +4374,7 @@ TSG_EXPORT int TSGgml_SyncIdleHostBufferRanges(void* ptr, const std::int64_t* of
     {
         if (ptr == nullptr || count <= 0 || offsets == nullptr || lengths == nullptr)
             return 0;
-        if (tsg::g_device_count.load(std::memory_order_acquire) > 1)
+        if (tsg::multi_device_live())
             return -1;
         ggml_backend_buffer_t buffer = nullptr;
         std::size_t buffer_offset = 0;
@@ -4434,7 +4436,7 @@ TSG_EXPORT int TSGgml_DownloadDeviceCopyRanges(const void* src_key, void* dst,
         if (src_key == nullptr || dst == nullptr || count <= 0 ||
             src_offsets == nullptr || dst_offsets == nullptr || lengths == nullptr)
             return 0;
-        if (tsg::g_device_count.load(std::memory_order_acquire) > 1)
+        if (tsg::multi_device_live())
             return -1;
         ggml_backend_buffer_t buffer = nullptr;
         std::size_t buffer_offset = 0;
@@ -4505,7 +4507,7 @@ TSG_EXPORT int TSGgml_ZeroCachedCudaCopies(void* const* keys, const std::int64_t
 {
 #if defined(TSG_GGML_USE_CUDA) && defined(GGML_USE_CUDA)
     if (keys == nullptr || lengths == nullptr || count <= 0 || g_backend == nullptr
-        || tsg::g_device_count.load(std::memory_order_acquire) != 1 || !ggml_backend_is_cuda(g_backend))
+        || tsg::multi_device_live() || !ggml_backend_is_cuda(g_backend))
         return 0;
     try
     {
@@ -4656,7 +4658,7 @@ TSG_EXPORT int TSGgml_CopyResidentF32State(const TsgResidentF32Copy* copies, int
     constexpr int MaxCopies = 512;
     ggml_backend_t backend = g_backend;
     if (copies == nullptr || count <= 0 || count > MaxCopies || backend == nullptr
-        || tsg::g_device_count.load(std::memory_order_acquire) != 1 || !ggml_backend_is_cuda(backend))
+        || tsg::multi_device_live() || !ggml_backend_is_cuda(backend))
         return 0;
     bool attempted = false;
     try
@@ -4780,7 +4782,7 @@ static int copy_ranges_into_device_copy(
     if (src == nullptr || dst_key == nullptr || src == dst_key || src_bytes <= 0 || dst_bytes <= 0 ||
         count < 0 || (count > 0 && (src_offsets == nullptr || dst_offsets == nullptr || lengths == nullptr)))
         return error("invalid arguments.");
-    if (!ensure_backend() || g_backend == nullptr || tsg::g_device_count.load(std::memory_order_acquire) > 1)
+    if (!ensure_backend() || g_backend == nullptr || tsg::multi_device_live())
         return error("requires a single initialized device backend.");
     ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
     if (dev == nullptr || !prefers_device_local_cache(dev))
@@ -5078,7 +5080,7 @@ TSG_EXPORT int TSGgml_EnsureDeviceCopyFromHost(void* key, std::int64_t bytes)
 {
     if (key == nullptr || bytes <= 0)
         return 0;
-    if (!ensure_backend() || g_backend == nullptr || tsg::g_device_count.load(std::memory_order_acquire) > 1)
+    if (!ensure_backend() || g_backend == nullptr || tsg::multi_device_live())
         return 0;
     ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
     if (dev == nullptr || !prefers_device_local_cache(dev))

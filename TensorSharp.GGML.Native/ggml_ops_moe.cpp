@@ -3521,7 +3521,7 @@ namespace
         // seam), and leaving it host-only cost gpt-oss-20b
         // 4-10x against llama.cpp on every offloaded prefill.
         p.allow_device_stream =
-            tsg::g_device_count.load(std::memory_order_acquire) <= 1;
+            !tsg::multi_device_live();
         if (post_expert_norm != nullptr)
         {
             // Only the dedicated Muse Spark ABI supplies this weight. Its
@@ -3703,7 +3703,7 @@ namespace tsg
             on = g_whole_layer_stacks.count(hm.gate_data) != 0;
         }
         // One device: a mesh's stages plan whole host layers without tiers, and the conveyor has not run on one.
-        if (!on || !moe_prompt_conveyor_backend() || tsg::g_device_count.load(std::memory_order_acquire) > 1)
+        if (!on || !moe_prompt_conveyor_backend() || tsg::multi_device_live())
             return false;
         // Only experts the mapping serves from their file, which the conveyor reads with many preads in flight: packed copies
         // in pinned host memory already stream to the device at the bus's rate, and the conveyor would copy them once more.

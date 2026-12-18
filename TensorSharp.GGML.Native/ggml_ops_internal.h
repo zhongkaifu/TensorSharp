@@ -304,8 +304,24 @@ namespace tsg
     };
 
     extern DeviceState g_device_states[TSG_MAX_DEVICES];
-    // Number of initialized device slots. 1 for the classic single-device path.
+    // Number of initialized device slots. 1 for the classic single-device path. The slots (and their backends) stay
+    // until TSGgml_Shutdown, so the loops over every rank's caches and the rank checks read this; whether ranks past 0 are
+    // in use is multi_device_live().
     extern std::atomic<int> g_device_count;
+    // The multi-device configuration in force: the serial of the last multi-device init over two or more ranks
+    // (TSGgml_TensorParallelInit, TSGgml_MultiDeviceInit, TSGgml_TensorParallelInitLoopback), until the owner of its context
+    // retires it (TSGgml_ReleaseMultiDevice, GgmlContext.ReleasePoolForDisposal) or a teardown; 0 when none is. A later
+    // init replaces the configuration (it rebuilds the rank backends), so it takes a new serial and a release of the old one
+    // changes nothing.
+    extern std::atomic<std::int64_t> g_multi_device_live;
+    // Whether the process runs a configuration over several device slots now. The single-device paths (fused kernels, the
+    // prompt conveyor, the device-copy shortcuts that address one device's copy of a key) gate on its absence. They had
+    // gated on g_device_count, which stays at its peak until TSGgml_Shutdown: one multi-device context turned them off for
+    // the rest of the process, every later single-device model and test included.
+    inline bool multi_device_live()
+    {
+        return g_multi_device_live.load(std::memory_order_acquire) != 0 && g_device_count.load(std::memory_order_acquire) > 1;
+    }
     // Active rank for the calling thread. Per-thread so a rank worker pool can
     // drive several GPUs concurrently without stepping on each other.
     extern thread_local int g_active_rank;

@@ -10,6 +10,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading;
 
 namespace TensorSharp.GGML
 {
@@ -48,8 +49,32 @@ namespace TensorSharp.GGML
         /// blocks and stop pooling (see <see cref="GgmlMemoryPool.Close"/>). Only the owner
         /// may call this, after its tensors are freed and no Metal buffer wraps them any
         /// longer (ClearHostBufferCache).
+        /// <para>A context over several devices (tensor parallelism, a layer split, loopback ranks) also retires its
+        /// multi-device configuration here (<see cref="GgmlNative.ReleaseMultiDevice"/>): the native single-device paths
+        /// (fused kernels, the prompt conveyor, the device-copy shortcuts) stay off while one is live, and had stayed off
+        /// for the rest of the process after the first, every later one-device model included.</para>
         /// </summary>
-        public long ReleasePoolForDisposal() => MemoryPool.Close();
+        public long ReleasePoolForDisposal()
+        {
+            ReleaseDevices();
+            return MemoryPool.Close();
+        }
+
+        /// <summary>
+        /// The owner is done with this context's devices (its models are disposed): a context over several devices retires
+        /// its multi-device configuration (<see cref="GgmlNative.ReleaseMultiDevice"/>), so the native single-device paths
+        /// serve the next one-device context. Once; nothing for one device. The tensor-parallel group over the context
+        /// calls it when it is disposed, as <see cref="ReleasePoolForDisposal"/> does.
+        /// </summary>
+        internal void ReleaseDevices()
+        {
+            long configuration = Interlocked.Exchange(ref _multiDeviceConfiguration, 0);
+            if (configuration != 0) GgmlNative.ReleaseMultiDevice(configuration);
+        }
+
+        // The native multi-device configuration this context brought up (GgmlNative.MultiDeviceConfiguration), until
+        // ReleaseDevices retires it; 0 for one device.
+        private long _multiDeviceConfiguration;
 
         public GgmlContext(int[] deviceIds, GgmlBackendType backendType)
             : this(deviceIds, backendType, enableCollectives: true)
@@ -103,6 +128,7 @@ namespace TensorSharp.GGML
                     GgmlNative.MultiDeviceInit(backendType, DeviceIds);
                     HasDeviceAllReduce = false;
                 }
+                _multiDeviceConfiguration = GgmlNative.MultiDeviceConfiguration();
             }
             FinishInitialization(backendType);
         }
@@ -118,6 +144,7 @@ namespace TensorSharp.GGML
             MemoryPool.EnsureInitialBlocks();
             GgmlNative.EnsureAvailable(backendType);
             GgmlNative.TensorParallelInitLoopback(backendType, loopbackRanks);
+            _multiDeviceConfiguration = GgmlNative.MultiDeviceConfiguration();
             HasDeviceAllReduce = false;
             FinishInitialization(backendType);
         }

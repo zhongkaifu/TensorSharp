@@ -41,6 +41,14 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial long TSGgml_MultiDeviceConfiguration();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_ReleaseMultiDevice(long serial);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_SetActiveDevice(int rank);
 
         [LibraryImport(DllName)]
@@ -187,6 +195,28 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException(GetLastErrorMessage(
                     $"Failed to initialize a {count}-rank loopback tensor-parallel group."));
             s_cachedRankValid = false;
+        }
+
+        /// <summary>
+        /// The serial of the live multi-device configuration: the one the last multi-device init (tensor parallelism, a
+        /// layer split, loopback ranks) brought up, until its owner retires it (<see cref="ReleaseMultiDevice"/>); 0 when
+        /// none is. While one is live the native single-device paths (fused kernels, the prompt conveyor, the device-copy
+        /// shortcuts) stay off.
+        /// </summary>
+        public static long MultiDeviceConfiguration() => TSGgml_MultiDeviceConfiguration();
+
+        /// <summary>
+        /// The owner of multi-device configuration <paramref name="serial"/> is done with it: the single-device paths serve
+        /// the next single-device context again, and the calling thread goes back to rank 0. A serial a later init replaced
+        /// changes nothing. True when it ended the live configuration.
+        /// </summary>
+        public static bool ReleaseMultiDevice(long serial)
+        {
+            if (serial == 0 || TSGgml_ReleaseMultiDevice(serial) == 0) return false;
+            // The native release put this thread back on rank 0.
+            s_cachedRank = 0;
+            s_cachedRankValid = true;
+            return true;
         }
 
         /// <summary>Number of ranks the native bridge currently has initialized.</summary>
