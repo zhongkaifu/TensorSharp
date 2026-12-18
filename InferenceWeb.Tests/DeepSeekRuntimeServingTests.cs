@@ -269,8 +269,10 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             double worst = Enumerable.Range(0, alone.Count).Max(i => RelL2(batched[i], alone[i]));
             int bitEqual = Enumerable.Range(0, alone.Count).Count(i => batched[i].AsSpan().SequenceEqual(alone[i]));
             output.WriteLine($"{fixture} {backend}: {width} requests a step vs alone: worst relL2 {worst:E3} over {alone.Count} outputs, " +
-                $"{bitEqual} bit-equal (bound {bound:E2})");
-            Assert.True(worst <= bound, $"{fixture} {backend}: {width} requests a step answer {worst:E3} from the request alone (bound {bound:E2})");
+                $"{bitEqual} bit-equal (bound {bound:E2}); per output " +
+                string.Join(" ", Enumerable.Range(0, alone.Count).Select(i => RelL2(batched[i], alone[i]).ToString("E1", System.Globalization.CultureInfo.InvariantCulture))));
+            AssertWithinBoundOrFlips(Enumerable.Range(0, alone.Count).Select(i => RelL2(batched[i], alone[i])).ToArray(), bound,
+                RoundsByStepShape(backend), $"{fixture} {backend}: {width} requests a step answer from the request alone");
         }
     }
 
@@ -343,7 +345,8 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
         output.WriteLine($"{fixture} {backend}: a decoding request beside another's 300-token prompt chunk (then both decoding) vs alone: " +
             $"per step relL2 {string.Join(" ", Enumerable.Range(0, alone.Count).Select(i => RelL2(mixed[i], alone[i]).ToString("E1")))}, " +
             $"{Enumerable.Range(0, alone.Count).Count(i => mixed[i].AsSpan().SequenceEqual(alone[i]))} of {alone.Count} bit-equal ({(cpu ? "bit for bit required" : $"sanity bound {bound:E2}")})");
-        Assert.True(worstMixed <= bound, $"{fixture} {backend}: beside a prompt chunk {worstMixed:E3} from the request alone (bound {bound:E2})");
+        AssertWithinBoundOrFlips(Enumerable.Range(0, alone.Count).Select(i => RelL2(mixed[i], alone[i])).ToArray(), bound, !cpu,
+            $"{fixture} {backend}: beside a prompt chunk from the request alone");
 
         int[][] prompts = Enumerable.Range(0, 8).Select(r => Tokens(shortPrompt, 0x1F83D9ABu + (uint)r * 977u)).ToArray();
         List<float[]> Short(int width)
@@ -373,7 +376,8 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
                 $"{RelL2(batched[0], shortAlone[0]):E1}, worst {worst:E3} over {shortAlone.Count} outputs, " +
                 $"{Enumerable.Range(0, shortAlone.Count).Count(i => batched[i].AsSpan().SequenceEqual(shortAlone[i]))} bit-equal " +
                 $"({(shortBits ? "bit for bit required" : tinyBlasBf16 ? $"x86 BF16 tinyBLAS: chunking bound {shortBound:E2}" : $"sanity bound {shortBound:E2}")})");
-            Assert.True(worst <= shortBound, $"{fixture} {backend}: {width} short prompts a step {worst:E3} from the request alone (bound {shortBound:E2})");
+            AssertWithinBoundOrFlips(Enumerable.Range(0, shortAlone.Count).Select(i => RelL2(batched[i], shortAlone[i])).ToArray(), shortBound,
+                !cpu, $"{fixture} {backend}: {width} short prompts a step from the request alone");
         }
     }
 
@@ -386,7 +390,14 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// (x64, AVX2) and 2.5e-3 (ARM64) from the request alone, with 2 and 4 rows bit for bit and a row beside other requests
     /// bit for bit with itself beside copies (<see cref="ABatchedRowIsTheSameBesideOtherRequestsAsBesideCopiesOfItself"/>):
     /// the step's row count, not another request, moves it. There the managed lane takes the fixture's widest frozen CPU
-    /// spread, ggml_cpu's (2.8e-2 Q8_0, 2.6e-5 F32).</para></summary>
+    /// spread, ggml_cpu's (2.8e-2 Q8_0, 2.6e-5 F32).</para>
+    /// <para>ggml_vulkan's quantized fixtures take at least the frozen ggml_cuda lane's spread (2.8e-2): since ggml 1.3 builds
+    /// its shaders with the integer dot product, ggml-vulkan gives a quantized product of 2-8 columns q8_1 activations (MMVQ)
+    /// while one column keeps F32 ones on NVIDIA, so a step's rows round by their count as ggml-cuda's kernels make them (the
+    /// frozen Vulkan legacy, built without integer dot, rounded one way: 1.9e-2). Measured with ggml 1.3 at 2 requests a step:
+    /// A40 1.5e-2..1.8e-2 per output but one near-tie flip (<see cref="AssertWithinBoundOrFlips"/>), RTX PRO 4000 Blackwell
+    /// 1.6e-2..2.0e-2; with GGML_VK_DISABLE_MMVQ=1 at most 4.2e-3 (A40) and 6.9e-3 (Blackwell). The products themselves are
+    /// each column's own and within q8 rounding (GgmlFewColumnProductsTests).</para></summary>
     private static double ChunkingBound(string fixture, BackendType backend)
     {
         if (fixture == "v41-bf16") fixture = "v41";   // the same network with BF16 sparse-path weights: the Q8_0 lane's spread
@@ -394,8 +405,34 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
         double spread = DeepSeekGoldens.Find($"{fixture}/sparse", lane) == null ? 0 : DeepSeek4RuntimeGoldensTests.LegacyChunkingSpread(lane, fixture);
         if (backend == BackendType.Cpu && !DeepSeekGoldens.FrozenOnThisHost(backend))
             spread = Math.Max(spread, DeepSeek4RuntimeGoldensTests.LegacyChunkingSpread(DeepSeekGoldens.LaneKey(BackendType.GgmlCpu), fixture));
-        return fixture.EndsWith("-f32", StringComparison.Ordinal) ? Math.Max(10 * spread, 1e-4) : Math.Max(spread, 1e-3);
+        bool f32 = fixture.EndsWith("-f32", StringComparison.Ordinal);
+        if (backend == BackendType.GgmlVulkan && !f32)
+            spread = Math.Max(spread, DeepSeekGoldens.Lanes.Where(l => l.StartsWith("ggml_cuda|", StringComparison.Ordinal))
+                .Select(l => DeepSeek4RuntimeGoldensTests.LegacyChunkingSpread(l, fixture)).DefaultIfEmpty(0).Max());
+        return f32 ? Math.Max(10 * spread, 1e-4) : Math.Max(spread, 1e-3);
     }
+
+    /// <summary>
+    /// Past a GPU lane's bound, S2's allowance Q2 (GLM-5 Next's batched rows hold the same): at most two outputs or a tenth of
+    /// them, none past 0.6, where a router or indexer selection at a near-tie flips with the row's rounding. Measured on
+    /// ggml_vulkan with ggml 1.3 (A40, v41 and v41-bf16, 2 requests a step against alone): the row read q8_1 activations
+    /// beside another (MMVQ) and F32 ones alone, layers 1-2 sat 7e-3..1e-2 apart, and at decode step 7 layer 2's router
+    /// logits sat 3.5e-2 from alone and its top 2 took another expert where the second and third scores were 4.9e-3 apart:
+    /// that step's logits moved 0.41 (the top token 252 -> 33), every other step's 1.5e-2..1.8e-2. With GGML_VK_DISABLE_MMVQ=1
+    /// the routers' logits moved at most 3.3e-4, no expert flipped, every step stayed within 4.2e-3.
+    /// </summary>
+    private static void AssertWithinBoundOrFlips(IReadOnlyList<double> distances, double bound, bool flipsAllowed, string what)
+    {
+        int[] past = Enumerable.Range(0, distances.Count).Where(i => distances[i] > bound).ToArray();
+        int allowed = flipsAllowed ? Math.Max(2, (int)Math.Ceiling(0.1 * distances.Count)) : 0;
+        string pastText = string.Join(", ", past.Select(i => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"output {i} {distances[i]:E2}")));
+        Assert.True(past.Length <= allowed && past.All(i => distances[i] <= 0.6),
+            $"{what}: {distances.Max():E3} at worst, past the bound {bound:E2} at {(past.Length == 0 ? "none" : pastText)} " +
+            $"(at most {allowed} near-tie flips, none past 0.6)");
+    }
+
+    /// <summary>The GPU lanes, whose kernels a step's shape picks (a flip at a near-tie is possible there).</summary>
+    private static bool RoundsByStepShape(BackendType backend) => backend is not (BackendType.Cpu or BackendType.GgmlCpu);
 
     /// <summary>
     /// A row's arithmetic does not depend on its slot's capacity: the primary grown from 256 cells (inside a prompt, on a decode
@@ -540,7 +577,7 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             Assert.True(at >= 0, $"{fixture} {backend}: request {r} ends otherwise than its sequential stream");
             (double margin, int rank) = GreedyMargin(Create(fixture, backend, yoco, stages), prompts[r], sequential[r], at, concurrent[r][at]);
             partings.Add($"request {r} at token {at} (top-two gap {margin:E2}, rank {rank})");
-            Assert.True(AcceptedParting(fixture, margin, rank),
+            Assert.True(AcceptedParting(fixture, backend, margin, rank),
                 $"{fixture} {backend}: request {r} parts from its sequential stream at token {at} (top-two gap {margin:E2}, the concurrent token's rank {rank})");
         }
         output.WriteLine($"{fixture} {backend}{(stages > 1 ? $" on {stages} stages" : "")}{(pipelined ? $" (pipelined: {together.PipelinedMultiPromptSteps} steps of several prompts, {together.PipelinedSlotPrompts} chunks)" : "")}, {concurrency} concurrent requests: {identical}/{concurrency} streams identical to the sequential ones" +
@@ -557,10 +594,16 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
     /// fixture, at a choice that flipped inside the network (S2 allowance 3: a router or indexer selection that flips moves one
     /// output's logits by 0.2-0.33 in relative L2 on every pair of the legacy's own lanes; the managed executor's Q8 products
     /// depend on the step's rows, ggml-cuda's kernels on its shape): the other token one of the reference's top 4, within
-    /// <see cref="Q8FlipGap"/> of its best.
+    /// <see cref="Q8FlipGap"/> of its best. On ggml_vulkan since ggml 1.3 a flip moves one token's logit by more than the legacy
+    /// lanes' flips did (a row read q8_1 activations in a several-row step and F32 ones alone; <see cref="AssertWithinBoundOrFlips"/>:
+    /// on the A40 an expert flip at a 4.9e-3 score gap moved the step's logits 0.41 in relative L2, token 33 by +0.27 to the top
+    /// and token 180 by about +0.6 into the top 3), so there the other token is any within Q8FlipGap of the best (A40: the
+    /// streams of 2, 4 and 8 concurrent requests parted at token 20 for the 13th token, 0.175 below the best; with
+    /// GGML_VK_DISABLE_MMVQ=1 the concurrent streams met the rule above).
     /// </summary>
-    private static bool AcceptedParting(string fixture, double margin, int rank)
-        => margin <= NearTie(fixture) || (!fixture.EndsWith("-f32", StringComparison.Ordinal) && rank <= 4 && margin <= Q8FlipGap);
+    private static bool AcceptedParting(string fixture, BackendType backend, double margin, int rank)
+        => margin <= NearTie(fixture) || (!fixture.EndsWith("-f32", StringComparison.Ordinal)
+            && (rank <= 4 || backend == BackendType.GgmlVulkan) && margin <= Q8FlipGap);
 
     /// <summary>The relative top-two gap a flip inside the network moves (S2 allowance 3's 0.2-0.33 relative L2, the low end).</summary>
     private const double Q8FlipGap = 0.2;
@@ -1127,7 +1170,7 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
         Assert.True(at >= 0, $"{label}: the reply differs from a cold run's ({served.Count} vs {cold.Count} tokens)");
         (double margin, int rank) = GreedyMargin(Create(fixture, backend, yoco), prompt.ToArray(), cold.ToArray(), at, served[at]);
         output.WriteLine($"{label}: parts from the cold reply at token {at} (top-two gap {margin:E2}, the served token's rank {rank})");
-        Assert.True(AcceptedParting(fixture, margin, rank),
+        Assert.True(AcceptedParting(fixture, backend, margin, rank),
             $"{label}: the reply leaves a cold run's at token {at}, where its top-two gap is {margin:E2} (the served token's rank {rank})");
     }
 }
