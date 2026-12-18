@@ -816,65 +816,176 @@ namespace TensorSharp.Runtime
             {
                 int idx = FindTopLevelOp(expr, op);
                 if (idx < 0) continue;
-                var lhs = EvalPrimary(expr.Substring(0, idx).Trim(), ctx);
-                var rhs = EvalPrimary(expr.Substring(idx + op.Length).Trim(), ctx);
+                // Operands are arithmetic expressions: `loop.index0 == messages|length - 1`
+                // must compare against the difference, not against `messages|length`.
+                var lhs = EvalAdditive(expr.Substring(0, idx).Trim(), ctx);
+                var rhs = EvalAdditive(expr.Substring(idx + op.Length).Trim(), ctx);
                 return Compare(lhs, rhs, op);
             }
 
-            // Handle ~ (Jinja2 string concatenation)
-            int tildeIdx = FindTopLevelOp(expr, "~");
-            if (tildeIdx > 0)
-            {
-                var lhs = EvalPrimary(expr.Substring(0, tildeIdx).Trim(), ctx);
-                var rhs = EvalComparison(expr.Substring(tildeIdx + 1).Trim(), ctx);
-                return Stringify(lhs) + Stringify(rhs);
-            }
+            return EvalAdditive(expr, ctx);
+        }
 
-            // Handle + (list concatenation / string concatenation / addition)
-            int plusIdx = FindTopLevelOp(expr, "+");
-            if (plusIdx > 0)
+        /// <summary>
+        /// Jinja2's operator levels below a comparison, loosest first: <c>+ -</c>, then
+        /// <c>~</c>, then <c>* / // %</c>; each level is left-associative. The chain used to
+        /// be split at the FIRST <c>~</c>/<c>+</c>/<c>-</c> and each side read as a bare
+        /// primary, so <c>10 - 1 - n</c> was <c>10 - (1)</c>, <c>a - b + c</c> dropped the
+        /// subtraction, and a comparison operand such as the <c>messages|length - 1</c> of
+        /// <c>loop.index0 == messages|length - 1</c> lost its offset (the filter took the
+        /// whole text and ignored the rest). <c>* // % /</c> were not parsed at all, so
+        /// <c>loop.index0 % 2</c> evaluated to <c>loop.index0</c>.
+        /// </summary>
+        private static object? EvalAdditive(string expr, Context ctx)
+        {
+            expr = expr.Trim();
+            int at = FindLastBinaryOp(expr, "+", "-");
+            if (at > 0)
             {
-                var lhs = EvalPrimary(expr.Substring(0, plusIdx).Trim(), ctx);
-                var rhs = EvalComparison(expr.Substring(plusIdx + 1).Trim(), ctx);
-                // list + list => concatenation (Python/Jinja2 semantics). Without
-                // this the accumulator idiom every "build a list in a loop"
-                // template uses --
-                //     {%- set ns.items = ns.items + [x] -%}
-                // -- fell through to Stringify() and turned the namespace member
-                // into the literal text "System.Collections.Generic.List`1[
-                // System.Object]", which then leaked into the rendered prompt
-                // (Muse-Glimmer's "# Valid recipients:" system line) and into any
-                // later `| join` on it.
-                if (lhs is IList<object> llist && rhs is IList<object> rlist)
-                {
-                    var sum = new List<object>(llist.Count + rlist.Count);
-                    sum.AddRange(llist);
-                    sum.AddRange(rlist);
-                    return sum;
-                }
-                if (lhs is string ls) return ls + Stringify(rhs);
-                if (lhs is int li && rhs is int ri) return li + ri;
-                // Numeric addition that is not int+int (a float on either side)
-                // must stay numeric rather than degrade to text concatenation.
-                if (IsNumber(lhs) && IsNumber(rhs)) return ToNumber(lhs) + ToNumber(rhs);
-                return Stringify(lhs) + Stringify(rhs);
+                var lhs = EvalAdditive(expr.Substring(0, at), ctx);
+                var rhs = EvalConcat(expr.Substring(at + 1), ctx);
+                return expr[at] == '+' ? Add(lhs, rhs) : Subtract(lhs, rhs);
             }
+            return EvalConcat(expr, ctx);
+        }
 
-            // Handle - (subtraction)
-            int minusIdx = FindTopLevelOp(expr, "-");
-            if (minusIdx > 0)
+        private static object? EvalConcat(string expr, Context ctx)
+        {
+            expr = expr.Trim();
+            int at = FindLastBinaryOp(expr, "~");
+            if (at > 0)
+                return Stringify(EvalConcat(expr.Substring(0, at), ctx))
+                    + Stringify(EvalMultiplicative(expr.Substring(at + 1), ctx));
+            return EvalMultiplicative(expr, ctx);
+        }
+
+        private static object? EvalMultiplicative(string expr, Context ctx)
+        {
+            expr = expr.Trim();
+            int at = FindLastBinaryOp(expr, "//", "*", "/", "%");
+            if (at > 0)
             {
-                string leftStr = expr.Substring(0, minusIdx).Trim();
-                if (leftStr.Length > 0)
-                {
-                    var lhs = EvalPrimary(leftStr, ctx);
-                    var rhs = EvalPrimary(expr.Substring(minusIdx + 1).Trim(), ctx);
-                    return (int)(ToNumber(lhs) - ToNumber(rhs));
-                }
+                string op = expr.Substring(at, expr[at] == '/' && expr[at + 1] == '/' ? 2 : 1);
+                var lhs = EvalMultiplicative(expr.Substring(0, at), ctx);
+                var rhs = EvalPrimary(expr.Substring(at + op.Length), ctx);
+                return Multiply(lhs, rhs, op);
             }
-
+            // Unary minus on a variable (`-n`); a numeric literal is read by EvalPrimary.
+            if (expr.Length > 1 && expr[0] == '-' && !char.IsDigit(expr[1]) && expr[1] != '.')
+            {
+                var operand = EvalPrimary(expr.Substring(1), ctx);
+                if (operand is int oi) return -oi;
+                if (operand is double od) return -od;
+            }
             return EvalPrimary(expr, ctx);
         }
+
+        private static object? Add(object? lhs, object? rhs)
+        {
+            // list + list => concatenation (Python/Jinja2 semantics). Without
+            // this the accumulator idiom every "build a list in a loop"
+            // template uses --
+            //     {%- set ns.items = ns.items + [x] -%}
+            // -- fell through to Stringify() and turned the namespace member
+            // into the literal text "System.Collections.Generic.List`1[
+            // System.Object]", which then leaked into the rendered prompt
+            // (Muse-Glimmer's "# Valid recipients:" system line) and into any
+            // later `| join` on it.
+            if (lhs is IList<object> llist && rhs is IList<object> rlist)
+            {
+                var sum = new List<object>(llist.Count + rlist.Count);
+                sum.AddRange(llist);
+                sum.AddRange(rlist);
+                return sum;
+            }
+            if (lhs is string ls) return ls + Stringify(rhs);
+            if (lhs is int li && rhs is int ri) return li + ri;
+            // Numeric addition that is not int+int (a float on either side)
+            // must stay numeric rather than degrade to text concatenation.
+            if (IsNumber(lhs) && IsNumber(rhs)) return ToNumber(lhs) + ToNumber(rhs);
+            return Stringify(lhs) + Stringify(rhs);
+        }
+
+        private static object? Subtract(object? lhs, object? rhs)
+        {
+            if (lhs is int li && rhs is int ri) return li - ri;
+            double d = ToNumber(lhs) - ToNumber(rhs);
+            return lhs is double || rhs is double ? d : (int)d;
+        }
+
+        /// <summary>Python semantics: <c>//</c> and <c>%</c> floor toward negative infinity,
+        /// <c>/</c> is true division, <c>text * n</c> repeats. A zero divisor renders as
+        /// nothing, the way every other expression the engine cannot evaluate does.</summary>
+        private static object? Multiply(object? lhs, object? rhs, string op)
+        {
+            if (op == "*" && lhs is string text && rhs is int times)
+                return times > 0 ? string.Concat(Enumerable.Repeat(text, times)) : string.Empty;
+            if (op == "*" && lhs is IList<object> items && rhs is int count)
+            {
+                var repeated = new List<object>();
+                for (int n = 0; n < count; n++) repeated.AddRange(items);
+                return repeated;
+            }
+            if (lhs is int a && rhs is int b && op != "/")
+            {
+                if (op == "*") return a * b;
+                if (b == 0) return null;
+                int q = a / b, r = a % b;
+                if (r != 0 && (r < 0) != (b < 0)) { q--; r += b; }
+                return op == "//" ? q : r;
+            }
+            double x = ToNumber(lhs), y = ToNumber(rhs);
+            if (op == "*") return x * y;
+            if (y == 0) return null;
+            return op switch
+            {
+                "/" => x / y,
+                "//" => Math.Floor(x / y),
+                _ => x - y * Math.Floor(x / y),
+            };
+        }
+
+        /// <summary>
+        /// Index of the LAST top-level binary operator among <paramref name="ops"/> (the
+        /// last one, so that splitting there reads a chain left to right). Operators
+        /// inside quotes or brackets are skipped; so is a sign with no operand before it
+        /// (<c>a - -1</c>, <c>-a</c>), and the halves of <c>**</c>.
+        /// </summary>
+        private static int FindLastBinaryOp(string s, params string[] ops)
+        {
+            int depth = 0, found = -1;
+            bool inSingle = false, inDouble = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\\' && (inSingle || inDouble)) { i++; continue; }
+                if (c == '\'' && !inDouble) { inSingle = !inSingle; continue; }
+                if (c == '"' && !inSingle) { inDouble = !inDouble; continue; }
+                if (inSingle || inDouble) continue;
+                if (c == '(' || c == '[' || c == '{') { depth++; continue; }
+                if (c == ')' || c == ']' || c == '}') { depth--; continue; }
+                if (depth > 0) continue;
+                foreach (string op in ops)
+                {
+                    if (string.CompareOrdinal(s, i, op, 0, op.Length) != 0) continue;
+                    // `a // b`: the second `/` is part of the operator, not another one.
+                    if (op == "/" && ((i + 1 < s.Length && s[i + 1] == '/') || (i > 0 && s[i - 1] == '/'))) break;
+                    if (op == "*" && ((i + 1 < s.Length && s[i + 1] == '*') || (i > 0 && s[i - 1] == '*'))) break;
+                    int p = i - 1;
+                    while (p >= 0 && s[p] == ' ') p--;
+                    if (p < 0) break;
+                    char prev = s[p];
+                    // An operand ends in a name, a number, a quote or a closing bracket.
+                    if (!(char.IsLetterOrDigit(prev) || prev == '_' || prev == ')' || prev == ']'
+                          || prev == '}' || prev == '\'' || prev == '"')) break;
+                    found = i;
+                    i += op.Length - 1;
+                    break;
+                }
+            }
+            return found;
+        }
+
 
         private static object? EvalPrimary(string expr, Context ctx)
         {
