@@ -464,6 +464,8 @@ namespace
         std::uint8_t* result_stage = nullptr;   // small CUDA replay results, owned by ephemeral
         std::vector<ggml_tensor*> effects;
         std::vector<BufferHandle> ephemeral;
+        // The backend optimizer's scheduler scratch that did not fit ctx (ggml_ops_graph_optimize.h): as long as the graph.
+        tsg_graph_optimize_storage optimizer_storage;
         struct Alias { ggml_tensor* node; ggml_tensor* base; std::size_t offset; ggml_tensor* fallback; };
         std::vector<Alias> aliases;
         // Host-expert pauses (OP_MOE_HOST, tsg::HostMoeSegment) and the node each segment ends after.
@@ -5532,10 +5534,12 @@ namespace
         // ggml-cuda's fusions (the routed experts' weighted sum, its top-k MoE and GLU products) on a family's request
         // (GraphProgram.BackendFusions): the backend's optimizer hook asks for the allocation dependencies that keep a fused
         // kernel's inputs apart from its output; without them a prompt step's allocator reused the route weights' memory for
-        // the sum and the fusion declined (its memory-range check). It reorders nothing unless GGML_CUDA_GRAPH_OPT=1.
+        // the sum and the fusion declined (its memory-range check). It reorders nothing unless GGML_CUDA_GRAPH_OPT=1. Since
+        // ggml 1.3 it also asks for scheduler scratch: a fused RMS_NORM -> MUL writes its rows as q8_1 there for the
+        // decode-size quantized products that read them, which then skip their own quantization.
         else if (g->backend_fusions && g_backend_type == BACKEND_TYPE_CUDA && g->host_moe.empty()
                  && graph_backend(g) != nullptr)
-            tsg_optimize_graph_with_alloc_dependencies(graph_backend(g), g->ctx, g->graph);
+            tsg_optimize_graph_with_alloc_dependencies(graph_backend(g), g->ctx, g->graph, &g->optimizer_storage);
         // Otherwise ggml-metal still fuses the graph's chains when it encodes them, and runs independent neighbours
         // concurrently: without the fusions' allocation dependencies the allocator hands a fused kernel's input to a
         // concurrent node (Qwen3.6-35B-A3B decoded two different texts in alternate runs on an M5 Pro).
