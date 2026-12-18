@@ -21,11 +21,12 @@ namespace InferenceWeb.Tests;
 /// device's SM count, so a launch over fewer experts, or over one route a column instead of a token's routes, adds the same
 /// products in another order. The down product quantizes its input, the SwiGLU of those products, to 8 bits (q8_1), so
 /// where a gate or up product's last bit differs, an activation at a rounding boundary moves one 8-bit step: that, not
-/// the products' own rounding, sets the distance. On an A40 (84 SMs) the groupings land 5e-8 to 1e-7 from the
-/// whole-stack graph; on an RTX PRO 4000 Blackwell (70 SMs) groups of 1, 2, 3, 4 and 8 all land 6.4e-5 from it
-/// (IQ2_XXS) and one group, the whole stack's launch shape, 4.8e-8: the distance follows the launches' shape, not which
-/// experts share a group. One ulp on half of the whole-stack graph's inputs alone moves it 4.2e-5 there. Each grouping
-/// is the same bits run to run; the host's own evaluation of the layer is 2e-3 to 2e-2 away.
+/// the products' own rounding, sets the distance. On an A40 (84 SMs) groups of 1, 2, 3, 4 and 8 land 8.6e-8 to 9.6e-8
+/// from the whole-stack graph; on an RTX PRO 4000 Blackwell (70 SMs) they all land 6.4e-5 from it (IQ2_XXS) and one
+/// group, the whole stack's launch shape, 4.8e-8 on both: the distance follows the launches' shape, not which experts
+/// share a group. One ulp on half of the whole-stack graph's inputs alone moves it 6.3e-5 to 6.6e-5 on the A40 and up to
+/// 4.2e-5 on the Blackwell (IQ2_XXS). Each grouping is the same bits run to run; the host's own evaluation of the layer
+/// is 2e-3 to 2e-2 away.
 /// </summary>
 public sealed class HostExpertGroupedStreamTests
 {
