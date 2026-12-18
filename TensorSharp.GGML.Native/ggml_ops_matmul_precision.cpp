@@ -2,10 +2,8 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 #include "ggml_ops_matmul_precision.h"
 #include "ggml_ops_dsv4_fused.h"
-#include "ggml-cpu.h"
 #include <climits>
 #include <cstring>
-#include <vector>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #elif defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
@@ -85,13 +83,7 @@ void compute_cpu(ggml_tensor * dst, int ith, int nth, void * userdata) {
     const auto * desc = static_cast<const tsg_dsv4_fused_desc *>(userdata);
     const auto * a = dst->src[0];
     const auto * b = dst->src[1];
-    const bool paired = desc->kind == TSG_MATMUL_ID_QUANT_PAIR;
-    const bool quantized = desc->kind == TSG_MATMUL_ID_QUANT_STRIP || paired;
-    const bool indexed = desc->kind == TSG_MATMUL_ID_F32 || quantized;
-    const auto * quant_traits = quantized ? ggml_get_type_traits_cpu(a->type) : nullptr;
-    const auto * activation_traits = quantized ? ggml_get_type_traits_cpu(quant_traits->vec_dot_type) : nullptr;
-    std::vector<char> quant_input(quantized ? ggml_row_size(quant_traits->vec_dot_type, a->ne[0]) : 0);
-    size_t last_input = SIZE_MAX;
+    const bool indexed = desc->kind == TSG_MATMUL_ID_F32;
     const int64_t count = ggml_nelements(dst);
     const bool vector_dot = a->type == GGML_TYPE_F32 && a->nb[0] == sizeof(float)
         && b->nb[0] == sizeof(float) && a->ne[0] <= INT_MAX;
@@ -103,7 +95,6 @@ void compute_cpu(ggml_tensor * dst, int ith, int nth, void * userdata) {
         const int64_t row = rest % dst->ne[0]; rest /= dst->ne[0];
         const int64_t column = rest % dst->ne[1]; rest /= dst->ne[1];
         const int64_t i2 = rest % dst->ne[2], i3 = rest / dst->ne[2];
-        if (paired) a = dst->src[i3 ? 3 : 0];
         size_t ao, bo;
         if (indexed) {
             const auto * ids = dst->src[2];
@@ -118,15 +109,7 @@ void compute_cpu(ggml_tensor * dst, int ith, int nth, void * userdata) {
             bo = column * b->nb[1] + i2 * b->nb[2] + i3 * b->nb[3];
         }
         float value;
-        if (quantized) {
-            if (bo != last_input) {
-                activation_traits->from_float(reinterpret_cast<const float *>(static_cast<const char *>(b->data) + bo),
-                    quant_input.data(), a->ne[0]);
-                last_input = bo;
-            }
-            quant_traits->vec_dot(int(a->ne[0]), &value, 0, static_cast<const char *>(a->data) + ao, 0,
-                quant_input.data(), 0, 1);
-        } else if (vector_dot) {
+        if (vector_dot) {
             value = paired_f32_dot(reinterpret_cast<const float *>(static_cast<const char *>(a->data) + ao),
                 reinterpret_cast<const float *>(static_cast<const char *>(b->data) + bo), int(a->ne[0]));
         } else {
@@ -175,37 +158,4 @@ extern "C" void tsg_matmul_require_f32(ggml_context * ctx, ggml_tensor * node) {
     // Obtain the callback parameter representation from ggml's public custom
     // constructor instead of writing private precision slots in op_params.
     std::memcpy(node->op_params, custom->op_params, sizeof(node->op_params));
-}
-
-ggml_tensor * tsg_matmul_id_quant_strip(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b,
-        ggml_tensor * ids, tsg_dsv4_fused_desc * desc) {
-    GGML_ASSERT(desc && desc->kind == TSG_MATMUL_ID_QUANT_STRIP);
-    GGML_ASSERT(a && b && ids && tsg_matmul_id_quant_strip_type_supported(a->type));
-    GGML_ASSERT(b->type == GGML_TYPE_F32 && b->ne[0] == a->ne[0] &&
-                (b->ne[1] == 1 || b->ne[1] == ids->ne[0]));
-    GGML_ASSERT(a->ne[3] == 1 && b->ne[3] == 1 && b->nb[0] == sizeof(float));
-    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[1] == b->ne[2] && ids->ne[2] == 1 && ids->ne[3] == 1);
-    GGML_ASSERT(desc->i0 > 0 && desc->i1 >= 0 && int64_t(desc->i1) + a->ne[1] <= desc->i0);
-    GGML_ASSERT(a->ne[0] <= INT_MAX);
-    ggml_tensor * args[] = {a, b, ids};
-    return ggml_custom_4d(ctx, GGML_TYPE_F32, a->ne[1], ids->ne[0], b->ne[2], 1,
-        args, 3, compute_cpu, GGML_N_TASKS_MAX, desc);
-}
-
-ggml_tensor * tsg_matmul_id_quant_pair(ggml_context * ctx, ggml_tensor * gate, ggml_tensor * up,
-        ggml_tensor * input, ggml_tensor * ids, tsg_dsv4_fused_desc * desc) {
-    GGML_ASSERT(desc && desc->kind == TSG_MATMUL_ID_QUANT_PAIR);
-    GGML_ASSERT(gate && up && input && ids);
-    GGML_ASSERT(gate->type == up->type && ggml_are_same_shape(gate, up));
-    GGML_ASSERT(tsg_matmul_id_quant_strip_type_supported(gate->type));
-    GGML_ASSERT(ggml_is_contiguous(gate) && ggml_is_contiguous(up));
-    GGML_ASSERT(input->type == GGML_TYPE_F32 && input->ne[0] == gate->ne[0] && input->ne[1] == 1);
-    GGML_ASSERT(gate->ne[3] == 1 && input->ne[3] == 1 && input->nb[0] == sizeof(float));
-    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t));
-    GGML_ASSERT(ids->ne[1] == input->ne[2] && ids->ne[2] == 1 && ids->ne[3] == 1);
-    GGML_ASSERT(desc->i0 > 0 && desc->i1 >= 0 && int64_t(desc->i1) + gate->ne[1] <= desc->i0);
-    GGML_ASSERT(gate->ne[0] <= INT_MAX);
-    ggml_tensor * args[] = {gate,input,ids,up};
-    return ggml_custom_4d(ctx,GGML_TYPE_F32,gate->ne[1],ids->ne[0],input->ne[2],2,
-        args,4,compute_cpu,GGML_N_TASKS_MAX,desc);
 }
