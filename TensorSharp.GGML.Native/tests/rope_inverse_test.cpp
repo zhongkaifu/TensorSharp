@@ -6,7 +6,12 @@
 // last 64 dims of 512-wide heads (a strided view) and over contiguous rows, NORMAL and NEOX pairs, the raw layers' parameters
 // (no YaRN) and the compressed layers' (YaRN with the attention factor that cancels ggml's magnitude scaling), positions from
 // 0 to 2^20. Reports the largest difference and fails unless the two are equal bit for bit (or the backend has no kernel for
-// one of them, reported as not run, exit 77 when nothing ran).
+// one of them, reported as not run, exit 77 when nothing ran). On CUDA the two may part by the rounding of one product:
+// ggml-cuda compiles with -use_fast_math (--fmad=true), and in rope.cu's backward instance (sin_theta *= -1) nvcc may
+// contract x0*cos - x1*sin into an FMA around the other product than in the forward one. sinf/cosf are odd/even there
+// (probed: no asymmetric angle among the test's), and a replica of rope_norm's arithmetic built with --fmad=false is
+// bit for bit; with --fmad=true 378 of 2560 values part, by up to 5.7e-8 of the peak (sm_120). The two then differ by at
+// most an F32 rounding of x0*cos or x1*sin plus one of the result: on CUDA they are held to 2^-21 of the peak.
 //
 //   GgmlOpsRopeInverseTest cpu|metal|cuda|vulkan
 #include "ggml.h"
@@ -43,8 +48,8 @@ namespace
         return { 160000.0f, s, 1.0f, 1.0f / (1.0f + 0.1f * std::log(1.0f / s)), 32.0f, 1.0f, 65536 };
     }
 
-    // ok: 1 equal, 0 differ, -1 not supported.
-    int check(ggml_backend_t backend, int mode, const Params& p, bool view, double& worst)
+    // ok: 1 equal, 2 within `allowance` of the peak, 0 differ, -1 not supported.
+    int check(ggml_backend_t backend, int mode, const Params& p, bool view, double allowance, double& worst)
     {
         const int head = 512, d = 64, heads = 4;
         const std::vector<int32_t> pos = { 0, 1, 2, 7, 15, 4095, 65535, 65536, 300001, 1048575 };
@@ -96,7 +101,7 @@ namespace
             if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) equal = false;
         }
         if (peak > 0) worst /= peak;
-        return equal ? 1 : 0;
+        return equal ? 1 : worst <= allowance ? 2 : 0;
     }
 }
 
@@ -119,17 +124,20 @@ int main(int argc, char** argv)
         std::printf("rope-inverse %s: backend unavailable (not run)\n", which.c_str());
         return 77;
     }
+    // CUDA: one product's FMA rounding (header). Everywhere else bit for bit.
+    const double allowance = which == "cuda" ? std::ldexp(1.0, -21) : 0.0;
     int ran = 0, failed = 0;
     for (int mode : { 0, 2 })
         for (bool y : { false, true })
             for (bool view : { false, true })
             {
                 double worst = 0;
-                const int r = check(backend, mode, y ? yarn() : raw(), view, worst);
+                const int r = check(backend, mode, y ? yarn() : raw(), view, allowance, worst);
                 std::printf("rope-inverse %s mode %d %s %s: %s", ggml_backend_name(backend), mode, y ? "yarn" : "raw",
                             view ? "tail view" : "contiguous",
-                            r < 0 ? "not run (no kernel)\n" : r > 0 ? "rope_ext(-p) == rope_ext_back(p) bit for bit\n" : "DIFFER");
-                if (r == 0) std::printf(", largest difference %.3g of the peak\n", worst);
+                            r < 0 ? "not run (no kernel)\n" : r == 1 ? "rope_ext(-p) == rope_ext_back(p) bit for bit\n"
+                            : r == 2 ? "within one FMA rounding" : "DIFFER");
+                if (r == 0 || r == 2) std::printf(", largest difference %.3g of the peak (allowed %.3g)\n", worst, allowance);
                 if (r >= 0) ran++;
                 if (r == 0) failed++;
             }
