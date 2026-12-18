@@ -3261,11 +3261,16 @@ public sealed class Qwen35RuntimeTests : IDisposable
     /// <summary>The routed experts' scale sidecars apply to host experts too: every layer's experts offloaded (or tiered)
     /// answers as the same model with its experts on the device. The 160-token prompt passes the stream threshold (128 rows,
     /// ggml_ops_moe.cpp), so its offloaded experts run on the device as well; the decode rows run them on the host.
-    /// <para>The decode rows are held to 2e-2, except NVFP4 experts on ggml_metal: ggml-metal's NVFP4 mat-vec reads the
-    /// row in F32, while the host product (ggml-cpu's ggml_vec_dot_nvfp4_q8_0) reads it as Q8_0. On the M5 Pro the
-    /// offloaded decode rows are 2.19e-2 and 2.66e-2 from the resident ones, as far as ggml_metal's resident rows are from
-    /// ggml_cpu's (2.86e-2, 2.07e-2), and the prompt row 3.4e-6. The model without its sidecars answers 1.22 and 1.28 from
-    /// it, so 5e-2 still fails a sidecar the host leaves unapplied.</para></summary>
+    /// <para>The decode rows are held to 2e-2, except NVFP4 experts on ggml_metal and ggml_vulkan: their NVFP4 mat-vecs read
+    /// the row in F32 (ggml-vulkan has no NVFP4 x Q8_1 mat-vec), while the host product (ggml-cpu's ggml_vec_dot_nvfp4_q8_0)
+    /// reads it as Q8_0. On the M5 Pro the offloaded decode rows are 2.19e-2 and 2.66e-2 from the resident ones, as far as
+    /// ggml_metal's resident rows are from ggml_cpu's (2.86e-2, 2.07e-2), and the prompt row 3.4e-6. On an A40 (2026-12-18)
+    /// ggml_vulkan's are 3.04e-2 and 2.23e-2 (the prompt row 1.9e-5), as far as its resident rows are from ggml_cpu's
+    /// (2.20e-2, 2.25e-2) and from ggml_cuda's (2.81e-2, 2.39e-2; ggml_cuda's NVFP4 products read Q8 rows, 5.9e-7 and
+    /// 1.4e-4 from its own offloaded ones), while its resident rows are 3.6e-3 and 2.0e-3 from ggml_metal's; with its F16
+    /// arithmetic and cooperative matrices off they stay 3.03e-2 and 2.27e-2 from the offloaded ones. The model without its
+    /// sidecars answers 1.18 to 1.28 from it on every backend, so 5e-2 still fails a sidecar the host leaves
+    /// unapplied.</para></summary>
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -3305,7 +3310,7 @@ public sealed class Qwen35RuntimeTests : IDisposable
         List<float[]> actual = Run(offloaded);
         if (tiered)
             Assert.True(TensorSharp.GGML.GgmlBasicOps.MoeOffloadCounters()[0] > hotBefore);
-        double bound = nvfp4 && backend == BackendType.GgmlMetal ? 5e-2 : 2e-2;
+        double bound = nvfp4 && backend is BackendType.GgmlMetal or BackendType.GgmlVulkan ? 5e-2 : 2e-2;
         for (int i = 0; i < actual.Count; i++)
         {
             double error = RelL2(actual[i], resident[i]);
