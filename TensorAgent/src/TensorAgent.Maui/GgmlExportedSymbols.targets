@@ -118,6 +118,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GetTensorParallelDegree" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetVulkanDeviceCount" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GetVulkanDeviceDescription" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GgmlRevision" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmCtxSize" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmForward" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GlmForwardBatchedDecode" SymbolType="Function" />
