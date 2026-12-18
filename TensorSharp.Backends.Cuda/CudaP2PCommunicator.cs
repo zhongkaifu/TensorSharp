@@ -8,15 +8,20 @@ namespace TensorSharp.Cuda
     /// Multi-GPU collective operations using CUDA peer-to-peer memory access.
     /// Works on any platform with CUDA (Windows, Linux) without requiring NCCL.
     ///
-    /// AllReduce where every pair of GPUs reads the other's memory from kernels (the self-test below verifies it): ordered
-    /// on the devices, without the host waiting for any of them. Each rank's stream records that its partial is ready and
-    /// waits for its peers'; every rank then sums all the partials, read in place over the peer mappings, in rank order
-    /// ((p0 + p1) + p2 ...: the same additions on every rank, so every rank holds the same bits, the ones the
+    /// AllReduce where every rank has the kernels: ordered on the devices, without the host waiting for any of them. Each
+    /// rank's stream records that its partial is ready and waits for its peers'; every rank then sums all the partials in
+    /// rank order ((p0 + p1) + p2 ...: the same additions on every rank, so every rank holds the same bits, the ones the
     /// reduce-to-zero below makes) into its own scratch; once every rank has read the others' partials (a second event a
-    /// rank), each copies its sum over its partial. The host only enqueues: a tensor-parallel step's ops keep flowing to the
-    /// devices across its reductions, where the reduce-to-zero waited for every device three times a reduction.
+    /// rank), each copies its sum over its partial. A rank reads a peer's partial in place over the peer mapping where the
+    /// pair passed the self-test below (a peer copy and a kernel reading the peer's memory); a pair without verified peer
+    /// access (no peer hardware, a peer self-test that failed, TENSORSHARP_TP_DISABLE_P2P=1) stages through pinned host
+    /// memory on the devices' streams instead: the owner copies its partial into its pinned host buffer before it records
+    /// that the partial is ready, and the reader copies that into device memory before it adds it. The host only enqueues
+    /// either way: a tensor-parallel step's ops keep flowing to the devices across its reductions, and a decode step that
+    /// reduces can be recorded as one CUDA graph over the ranks (RankedDecodeCapture) with or without peer access, where
+    /// the reduce-to-zero waited for every device three times a reduction and no recording could hold it.
     ///
-    /// Otherwise (a pair without verified peer access, no kernels) reduce-to-zero + broadcast:
+    /// Otherwise (no kernels, or a test asking for it) reduce-to-zero + broadcast:
     ///   1. Each non-zero GPU copies its partial to GPU 0's staging buffer
     ///   2. GPU 0 accumulates: buffer[0] += staging (via elementwise-add kernel)
     ///   3. GPU 0 broadcasts the reduced result to all other GPUs
@@ -37,11 +42,30 @@ namespace TensorSharp.Cuda
         private readonly IntPtr[] _ready, _summed, _scratch;
         private readonly long[] _scratchBytes;
 
+        // The device-ordered AllReduce's pairs without peer reads: each rank's partial in pinned host memory (written on its
+        // own stream), and the device buffer a rank copies a peer's partial into before adding it.
+        private readonly IntPtr[] _hostPartial, _landing;
+        private readonly long[] _hostPartialBytes, _landingBytes;
+
         /// <summary>Tests: reduce through the host-synchronized reduce-to-zero even where peers read each other.</summary>
         internal bool HostSynchronizedForTests { get; set; }
 
-        /// <summary>Whether AllReduce runs ordered on the devices (every pair's kernels read the peer's memory).</summary>
+        /// <summary>Whether AllReduce runs ordered on the devices (every rank has the kernels; a pair without peer reads
+        /// stages through pinned host memory on the devices' streams).</summary>
         internal bool DeviceOrdered => _deviceOrdered && !HostSynchronizedForTests;
+
+        /// <summary>Whether every pair of ranks reads the other's partial in place over a verified peer mapping (nothing staged
+        /// in host memory on the device-ordered path).</summary>
+        internal bool ReadsPeersInPlace
+        {
+            get
+            {
+                for (int i = 0; i < _worldSize; i++)
+                    for (int j = 0; j < _worldSize; j++)
+                        if (!ReadsInPlace(i, j)) return false;
+                return true;
+            }
+        }
 
         // Where each AllReduce's path and traffic are counted (the owning group's counters; null counts nothing).
         private readonly CollectiveCounters _counters;
@@ -71,13 +95,14 @@ namespace TensorSharp.Cuda
             _counters = counters;
             _p2pEnabled = p2pEnabled;
             _deviceOrdered = Array.TrueForAll(allocators, a => a.Kernels != null);
-            for (int i = 0; i < _worldSize; i++)
-                for (int j = 0; j < _worldSize; j++)
-                    _deviceOrdered &= i == j || _p2pEnabled[i * _worldSize + j];
             _ready = new IntPtr[_worldSize];
             _summed = new IntPtr[_worldSize];
             _scratch = new IntPtr[_worldSize];
             _scratchBytes = new long[_worldSize];
+            _hostPartial = new IntPtr[_worldSize];
+            _landing = new IntPtr[_worldSize];
+            _hostPartialBytes = new long[_worldSize];
+            _landingBytes = new long[_worldSize];
             if (!_deviceOrdered) return;
             const uint disableTiming = 0x2;   // CU_EVENT_DISABLE_TIMING
             for (int r = 0; r < _worldSize; r++)
@@ -87,16 +112,19 @@ namespace TensorSharp.Cuda
                 CudaDriverApi.cuEventCreate(out _summed[r], disableTiming).ThrowOnError();
             }
             if (!subset)
-                Console.WriteLine($"  TP: AllReduce ordered on the {_worldSize} devices (peer reads, no host synchronization).");
+                Console.WriteLine($"  TP: AllReduce ordered on the {_worldSize} devices ("
+                    + (ReadsPeersInPlace ? "peer reads" : "pairs without peer access staged through pinned host memory")
+                    + ", no host synchronization).");
         }
 
         /// <summary>
         /// A communicator over this one's ranks [<paramref name="firstRank"/>, <paramref name="firstRank"/> +
         /// <paramref name="degree"/>), for a pipeline stage's subgroup. It shares the allocators (it never disposes them)
         /// and copies the stage's pairs out of this communicator's peer table. Peer access was enabled and self-tested for
-        /// every pair when this communicator was built, and a demoted pair stays demoted here. The subset then reduces in
-        /// device order when every pair inside it has verified peer reads, whether or not pairs that span stages do. It
-        /// owns its own events and scratch buffers, so two stages' reductions never share or wait for each other's.
+        /// every pair when this communicator was built, and a demoted pair stays demoted here. The subset reduces in device
+        /// order as the group does, its pairs with verified peer reads reading in place and the others staging through
+        /// pinned host memory. It owns its own events, scratch and staging buffers, so two stages' reductions never share or
+        /// wait for each other's.
         /// </summary>
         public CudaP2PCommunicator CreateSubset(int firstRank, int degree, CollectiveCounters counters)
         {
@@ -317,6 +345,19 @@ namespace TensorSharp.Cuda
         /// </summary>
         private bool CanAccessPeer(int from, int to) => _p2pEnabled[from * _worldSize + to];
 
+        /// <summary>Whether rank <paramref name="reader"/>'s kernels read rank <paramref name="owner"/>'s partial where it lies
+        /// (its own, or a peer's over a pair verified both ways); otherwise the device-ordered sum stages it through pinned
+        /// host memory.</summary>
+        private bool ReadsInPlace(int reader, int owner) => reader == owner || (CanAccessPeer(owner, reader) && CanAccessPeer(reader, owner));
+
+        /// <summary>Whether some rank reads rank <paramref name="owner"/>'s partial through pinned host memory.</summary>
+        private bool StagedThroughHost(int owner)
+        {
+            for (int r = 0; r < _worldSize; r++)
+                if (!ReadsInPlace(r, owner)) return true;
+            return false;
+        }
+
         private void EnsureStagingBuffer(long requiredBytes)
         {
             if (_stagingBufferBytes >= requiredBytes)
@@ -358,10 +399,9 @@ namespace TensorSharp.Cuda
 
             if (DeviceOrdered)
             {
+                // Counted there (the upload of a partial written on the host, EnsureDeviceCurrent above, is not: it belongs to
+                // whatever wrote the partial).
                 AllReduceOnDevices(tensors, byteCount, elementCount);
-                // The upload of a partial written on the host (EnsureDeviceCurrent above) is not counted: it belongs to
-                // whatever wrote the partial, and the reduction itself moves nothing through the host.
-                _counters?.RecordOnDevices(byteCount, synchronizations: 0);
                 return;
             }
 
@@ -456,7 +496,8 @@ namespace TensorSharp.Cuda
         }
 
         /// <summary>The device-ordered AllReduce (see the class summary): event waits between the ranks' streams, every rank
-        /// summing every partial in rank order into its scratch, then over its partial once its peers have read it.</summary>
+        /// summing every partial in rank order into its scratch (a peer's read in place, or copied in from the pinned host
+        /// buffer its owner staged it in), then over its partial once its peers have read it.</summary>
         private void AllReduceOnDevices(Tensor[] tensors, long byteCount, int elementCount)
         {
             var pointers = new IntPtr[_worldSize];
@@ -466,11 +507,19 @@ namespace TensorSharp.Cuda
                     throw new ArgumentException($"AllReduce partials differ in size: rank {r} has {tensors[r].Storage.ByteLength} bytes, rank 0 {byteCount}.");
                 pointers[r] = DevicePtr(tensors[r]);
             }
-            // Every partial is ready on its own stream.
+            var bytes = new UIntPtr((ulong)byteCount);
+            long hostBytes = 0;
+            // Every partial is ready on its own stream: copied into its pinned host buffer first where a rank reads it from there.
             for (int r = 0; r < _worldSize; r++)
             {
-                _allocators[r].Context.MakeCurrent();
-                CudaDriverApi.cuEventRecord(_ready[r], _allocators[r].Stream.Handle).ThrowOnError();
+                CudaAllocator a = _allocators[r];
+                a.Context.MakeCurrent();
+                if (StagedThroughHost(r))
+                {
+                    CudaDriverApi.cuMemcpyDtoHAsync(HostPartial(r, byteCount), pointers[r], bytes, a.Stream.Handle).ThrowOnError();
+                    hostBytes += byteCount;
+                }
+                CudaDriverApi.cuEventRecord(_ready[r], a.Stream.Handle).ThrowOnError();
             }
             // Each rank waits for its peers' partials and sums them all, in rank order, into its scratch.
             for (int r = 0; r < _worldSize; r++)
@@ -481,12 +530,25 @@ namespace TensorSharp.Cuda
                 for (int k = 0; k < _worldSize; k++)
                     if (k != r) CudaDriverApi.cuStreamWaitEvent(stream, _ready[k], 0).ThrowOnError();
                 IntPtr scratch = Scratch(r, byteCount);
-                a.Kernels.LaunchBinaryF32(pointers[0], pointers[1], scratch, elementCount, 0, stream);   // op 0: add
+                // A partial this rank cannot read in place is copied in from its owner's host buffer: the first one into the
+                // scratch the sum then accumulates in, every later one into the landing buffer (each copy queued after the
+                // addition that read the one before it).
+                IntPtr Operand(int k, IntPtr into)
+                {
+                    if (ReadsInPlace(r, k)) return pointers[k];
+                    CudaDriverApi.cuMemcpyHtoDAsync(into, _hostPartial[k], bytes, stream).ThrowOnError();
+                    hostBytes += byteCount;
+                    return into;
+                }
+                IntPtr first = Operand(0, scratch);
+                IntPtr landing = NeedsLanding(r) ? Landing(r, byteCount) : IntPtr.Zero;
+                a.Kernels.LaunchBinaryF32(first, Operand(1, landing), scratch, elementCount, 0, stream);   // op 0: add
                 for (int k = 2; k < _worldSize; k++)
-                    a.Kernels.LaunchBinaryF32(scratch, pointers[k], scratch, elementCount, 0, stream);
+                    a.Kernels.LaunchBinaryF32(scratch, Operand(k, landing), scratch, elementCount, 0, stream);
                 CudaDriverApi.cuEventRecord(_summed[r], stream).ThrowOnError();
             }
-            // Once every rank has read the others' partials, each writes its sum over its own.
+            // Once every rank has read the others' partials, each writes its sum over its own (and its host buffer is free for
+            // the next reduction, which its stream copies into only after this wait).
             for (int r = 0; r < _worldSize; r++)
             {
                 CudaAllocator a = _allocators[r];
@@ -494,12 +556,59 @@ namespace TensorSharp.Cuda
                 IntPtr stream = a.Stream.Handle;
                 for (int k = 0; k < _worldSize; k++)
                     if (k != r) CudaDriverApi.cuStreamWaitEvent(stream, _summed[k], 0).ThrowOnError();
-                CudaDriverApi.cuMemcpyDtoDAsync(pointers[r], _scratch[r], new UIntPtr((ulong)byteCount), stream).ThrowOnError();
+                CudaDriverApi.cuMemcpyDtoDAsync(pointers[r], _scratch[r], bytes, stream).ThrowOnError();
             }
             // The device buffers were written through raw pointers (see the host-synchronized path's note).
             for (int r = 0; r < _worldSize; r++)
                 ((CudaStorage)tensors[r].Storage).MarkDeviceModified();
+            if (hostBytes == 0)
+                _counters?.RecordOnDevices(byteCount, synchronizations: 0);
+            else
+                _counters?.RecordThroughHost(byteCount, hostBytes, synchronizations: 0);
         }
+
+        /// <summary>Whether rank <paramref name="rank"/> copies a partial other than rank 0's in from the host (rank 0's goes
+        /// straight into its scratch).</summary>
+        private bool NeedsLanding(int rank)
+        {
+            for (int k = 1; k < _worldSize; k++)
+                if (!ReadsInPlace(rank, k)) return true;
+            return false;
+        }
+
+        /// <summary>Rounded up to a MiB and at least twice <paramref name="current"/>, so a prompt chunk's growing partials do
+        /// not reallocate every step and the retired buffers hold less than the live one.</summary>
+        private static long Grown(long bytes, long current) => (Math.Max(bytes, 2 * current) + (1L << 20) - 1) & ~((1L << 20) - 1);
+
+        /// <summary>Rank <paramref name="rank"/>'s pinned host buffer of at least <paramref name="bytes"/>, its partial's copy
+        /// for the ranks that cannot read it in place. A smaller one is retired, not freed (a recording keeps the buffers it
+        /// was recorded with, as <see cref="Scratch"/>). Portable, so every rank's context copies from it at the DMA rate
+        /// (and a recording may hold the copies: a pageable host copy cannot be recorded).</summary>
+        private IntPtr HostPartial(int rank, long bytes)
+        {
+            if (_hostPartialBytes[rank] >= bytes) return _hostPartial[rank];
+            if (_hostPartial[rank] != IntPtr.Zero) _retiredHost.Add(_hostPartial[rank]);
+            long size = Grown(bytes, _hostPartialBytes[rank]);
+            CudaDriverApi.cuMemHostAlloc(out _hostPartial[rank], new UIntPtr((ulong)size), CudaDriverApi.CU_MEMHOSTALLOC_PORTABLE).ThrowOnError();
+            _hostPartialBytes[rank] = size;
+            return _hostPartial[rank];
+        }
+
+        /// <summary>Rank <paramref name="rank"/>'s device buffer for a peer's partial copied in from the host, retired as
+        /// <see cref="Scratch"/> when it grows.</summary>
+        private IntPtr Landing(int rank, long bytes)
+        {
+            if (_landingBytes[rank] >= bytes) return _landing[rank];
+            _allocators[rank].Context.MakeCurrent();
+            if (_landing[rank] != IntPtr.Zero) _retiredScratch.Add((rank, _landing[rank]));
+            long size = Grown(bytes, _landingBytes[rank]);
+            CudaDriverApi.cuMemAlloc(out _landing[rank], new UIntPtr((ulong)size)).ThrowOnError();
+            _landingBytes[rank] = size;
+            return _landing[rank];
+        }
+
+        /// <summary>Pinned host buffers a larger one replaced (<see cref="HostPartial"/>).</summary>
+        private readonly List<IntPtr> _retiredHost = new();
 
         /// <summary>Rank <paramref name="rank"/>'s scratch of at least <paramref name="bytes"/>. A smaller one is retired, not
         /// freed: a recorded decode step (one graph over every rank, RankedDecodeCapture) keeps reading the scratch it was
@@ -511,8 +620,7 @@ namespace TensorSharp.Cuda
             CudaAllocator a = _allocators[rank];
             a.Context.MakeCurrent();
             if (_scratch[rank] != IntPtr.Zero) _retiredScratch.Add((rank, _scratch[rank]));
-            // Rounded up to a MiB so a prompt chunk's growing partials do not reallocate every step.
-            long size = (Math.Max(bytes, 2 * _scratchBytes[rank]) + (1L << 20) - 1) & ~((1L << 20) - 1);
+            long size = Grown(bytes, _scratchBytes[rank]);
             CudaDriverApi.cuMemAlloc(out _scratch[rank], new UIntPtr((ulong)size)).ThrowOnError();
             _scratchBytes[rank] = size;
             return _scratch[rank];
@@ -596,14 +704,26 @@ namespace TensorSharp.Cuda
             _retiredScratch.Clear();
             for (int r = 0; r < _worldSize; r++)
             {
-                if (_ready[r] == IntPtr.Zero && _scratch[r] == IntPtr.Zero) continue;
+                if (_ready[r] == IntPtr.Zero && _scratch[r] == IntPtr.Zero && _landing[r] == IntPtr.Zero) continue;
                 _allocators[r].Context.MakeCurrent();
                 _allocators[r].Stream.Synchronize();
                 if (_scratch[r] != IntPtr.Zero) CudaDriverApi.cuMemFree(_scratch[r]);
+                if (_landing[r] != IntPtr.Zero) CudaDriverApi.cuMemFree(_landing[r]);
                 if (_ready[r] != IntPtr.Zero) CudaDriverApi.cuEventDestroy(_ready[r]);
                 if (_summed[r] != IntPtr.Zero) CudaDriverApi.cuEventDestroy(_summed[r]);
-                _scratch[r] = _ready[r] = _summed[r] = IntPtr.Zero;
+                _scratch[r] = _landing[r] = _ready[r] = _summed[r] = IntPtr.Zero;
+                _landingBytes[r] = 0;
                 _scratchBytes[r] = 0;
+            }
+            // Every rank's stream is done (above): no copy reads the pinned host buffers any more.
+            foreach (IntPtr host in _retiredHost) CudaDriverApi.cuMemFreeHost(host);
+            _retiredHost.Clear();
+            for (int r = 0; r < _worldSize; r++)
+            {
+                if (_hostPartial[r] == IntPtr.Zero) continue;
+                CudaDriverApi.cuMemFreeHost(_hostPartial[r]);
+                _hostPartial[r] = IntPtr.Zero;
+                _hostPartialBytes[r] = 0;
             }
         }
     }

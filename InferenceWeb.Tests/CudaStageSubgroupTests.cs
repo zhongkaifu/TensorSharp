@@ -73,8 +73,12 @@ public sealed class CudaStageSubgroupTests
             CollectiveCounts counts = subgroup.Collectives.Snapshot();
             Assert.Equal(1, counts.AllReduces);
             Assert.Equal((long)n * sizeof(float), counts.PayloadBytes);
+            // Device-ordered: nothing through the host over peer reads; without them each rank's partial goes down to its
+            // pinned host buffer and up into the other rank's device (four copies of a partial), and the host waits for none.
             if (subgroup.Communicator.DeviceOrdered)
-                Assert.Equal(new CollectiveCounts(1, 1, 0, n * sizeof(float), 0, 0), counts);
+                Assert.Equal(subgroup.Communicator.ReadsPeersInPlace
+                    ? new CollectiveCounts(1, 1, 0, n * sizeof(float), 0, 0)
+                    : new CollectiveCounts(1, 0, 1, n * sizeof(float), 4L * n * sizeof(float), 0), counts);
             Assert.Equal(default(CollectiveCounts), group.Collectives.Snapshot());
 
             // Both partials on device 0: the subgroup's rank 1 is device 1.

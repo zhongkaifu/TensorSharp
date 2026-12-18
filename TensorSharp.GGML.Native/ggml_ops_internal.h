@@ -1478,7 +1478,10 @@ namespace tsg
     // Page-locks the host range holding an offloaded expert stack so the H2D
     // stream DMAs instead of trickling through the driver's staging buffer:
     // measured 9.3 -> 55.6 GB/s on PCIe 5.0 x16 with the GGUF mmap. Costs no
-    // extra host memory (the mmap's own pages are locked) and ~65 ms/GiB once.
+    // extra host memory (the mmap's own pages are locked) and ~65 ms/GiB once -
+    // except where the driver locks no read-only mapping: there the mapping is
+    // made private and each locked page is copied, its locked bytes in anonymous
+    // memory (0.49 s/GiB on an A40 VM), freed with the lock (tsg_host_mapping.h).
     // Returns false when pinning is disabled, over budget, or unsupported, in
     // which case the caller simply gets the slower pageable copy.
     //

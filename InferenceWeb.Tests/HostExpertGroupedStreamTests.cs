@@ -101,6 +101,10 @@ public sealed class HostExpertGroupedStreamTests
     internal sealed unsafe class NativeStack : IDisposable
     {
         private void* _block;
+        private readonly string _path;
+        private readonly System.IO.MemoryMappedFiles.MemoryMappedFile _file;
+        private readonly System.IO.MemoryMappedFiles.MemoryMappedViewAccessor _view;
+        private bool _disposed;
 
         public NativeStack(byte[] bytes, int offset = 0)
         {
@@ -110,15 +114,43 @@ public sealed class HostExpertGroupedStreamTests
             Marshal.Copy(bytes, 0, Data, bytes.Length);
         }
 
+        /// <summary>The stack in a read-only mapping of the file <paramref name="path"/> (written here), as a model's experts lie
+        /// in its GGUF's mapping, <paramref name="offset"/> bytes into it.</summary>
+        public NativeStack(byte[] bytes, string path, int offset)
+        {
+            _path = path;
+            using (var f = System.IO.File.Create(path))
+            {
+                f.Write(new byte[offset]);
+                f.Write(bytes);
+            }
+            _file = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(path, System.IO.FileMode.Open, null, 0,
+                System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
+            _view = _file.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
+            byte* p = null;
+            _view.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
+            Data = (IntPtr)(p + _view.PointerOffset + offset);
+            Length = bytes.Length;
+        }
+
         public IntPtr Data { get; }
         public int Length { get; }
 
         public void Dispose()
         {
-            if (_block == null) return;
+            if (_disposed) return;
+            _disposed = true;
             GgmlBasicOps.ReleaseHostRanges(new[] { (Data, (long)Length) }, Array.Empty<IntPtr>());
-            NativeMemory.AlignedFree(_block);
-            _block = null;
+            if (_block != null)
+            {
+                NativeMemory.AlignedFree(_block);
+                _block = null;
+                return;
+            }
+            _view.SafeMemoryMappedViewHandle.ReleasePointer();
+            _view.Dispose();
+            _file.Dispose();
+            try { System.IO.File.Delete(_path); } catch (System.IO.IOException) { }
         }
     }
 
