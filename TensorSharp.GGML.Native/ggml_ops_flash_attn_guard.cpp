@@ -148,7 +148,7 @@ ggml_tensor* tsg_flash_attn_ext_guarded(
     if (prec != GGML_PREC_UNDEFINED)
         ggml_prec_set_acc(fa, prec);
     if (sinks != nullptr)
-        ggml_flash_attn_ext_add_sinks(fa, sinks);
+        ggml_flash_attn_ext_set_sinks(fa, sinks);
     if (backend == nullptr || ggml_backend_supports_op(backend, fa))
         return fa;
 
