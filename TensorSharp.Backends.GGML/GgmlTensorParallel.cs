@@ -45,7 +45,7 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_ReleaseMultiDevice(long serial);
+        private static partial int TSGgml_ReleaseMultiDevice(long token);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -198,21 +198,21 @@ namespace TensorSharp.GGML
         }
 
         /// <summary>
-        /// The serial of the live multi-device configuration: the one the last multi-device init (tensor parallelism, a
-        /// layer split, loopback ranks) brought up, until its owner retires it (<see cref="ReleaseMultiDevice"/>); 0 when
-        /// none is. While one is live the native single-device paths (fused kernels, the prompt conveyor, the device-copy
-        /// shortcuts) stay off.
+        /// Nonzero while a multi-device context (tensor parallelism, a layer split, loopback ranks) is live, from its init
+        /// until its owner retires it (<see cref="ReleaseMultiDevice"/>): the token that context hands back. While any is
+        /// live the native single-device paths (fused kernels, the prompt conveyor, the device-copy shortcuts) stay off.
         /// </summary>
         public static long MultiDeviceConfiguration() => TSGgml_MultiDeviceConfiguration();
 
         /// <summary>
-        /// The owner of multi-device configuration <paramref name="serial"/> is done with it: the single-device paths serve
-        /// the next single-device context again, and the calling thread goes back to rank 0. A serial a later init replaced
-        /// changes nothing. True when it ended the live configuration.
+        /// The owner of a multi-device context is done with it (<paramref name="token"/>: what
+        /// <see cref="MultiDeviceConfiguration"/> said right after its init): once no other is live the single-device
+        /// paths serve the next single-device context again, and the calling thread goes back to rank 0. A token from
+        /// before a teardown changes nothing. True when a live context was given back.
         /// </summary>
-        public static bool ReleaseMultiDevice(long serial)
+        public static bool ReleaseMultiDevice(long token)
         {
-            if (serial == 0 || TSGgml_ReleaseMultiDevice(serial) == 0) return false;
+            if (token == 0 || TSGgml_ReleaseMultiDevice(token) == 0) return false;
             // The native release put this thread back on rank 0.
             s_cachedRank = 0;
             s_cachedRankValid = true;

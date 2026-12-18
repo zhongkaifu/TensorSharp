@@ -156,7 +156,8 @@ namespace tsg
 
     DeviceState g_device_states[TSG_MAX_DEVICES];
     std::atomic<int> g_device_count{1};
-    std::atomic<std::int64_t> g_multi_device_live{0};
+    std::atomic<int> g_live_multi_device_contexts{0};
+    std::atomic<std::int64_t> g_device_epoch{1};
     thread_local int g_active_rank = 0;
     // Vulkan device index requested via TSGgml_SetVulkanDeviceIndex. Must be set
     // before the first backend init (create_backend_instance runs once under
@@ -3720,7 +3721,8 @@ TSG_EXPORT void TSGgml_Shutdown()
         ggml_threadpool_free(pool);
     tsg::g_cpu_pools.clear();
     tsg::g_device_count.store(1, std::memory_order_release);
-    tsg::g_multi_device_live.store(0, std::memory_order_release);
+    tsg::g_live_multi_device_contexts.store(0, std::memory_order_release);
+    tsg::g_device_epoch.fetch_add(1, std::memory_order_acq_rel);
     // Every backend was synchronized before it was freed above.
     g_pending_gpu_work.reset();
 }

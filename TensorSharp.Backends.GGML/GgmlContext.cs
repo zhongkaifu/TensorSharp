@@ -49,10 +49,10 @@ namespace TensorSharp.GGML
         /// blocks and stop pooling (see <see cref="GgmlMemoryPool.Close"/>). Only the owner
         /// may call this, after its tensors are freed and no Metal buffer wraps them any
         /// longer (ClearHostBufferCache).
-        /// <para>A context over several devices (tensor parallelism, a layer split, loopback ranks) also retires its
-        /// multi-device configuration here (<see cref="GgmlNative.ReleaseMultiDevice"/>): the native single-device paths
-        /// (fused kernels, the prompt conveyor, the device-copy shortcuts) stay off while one is live, and had stayed off
-        /// for the rest of the process after the first, every later one-device model included.</para>
+        /// <para>A context over several devices (tensor parallelism, a layer split, loopback ranks) is also retired here
+        /// (<see cref="GgmlNative.ReleaseMultiDevice"/>): the native single-device paths (fused kernels, the prompt conveyor,
+        /// the device-copy shortcuts) stay off while any is live, and had stayed off for the rest of the process after the
+        /// first, every later one-device model included.</para>
         /// </summary>
         public long ReleasePoolForDisposal()
         {
@@ -61,8 +61,8 @@ namespace TensorSharp.GGML
         }
 
         /// <summary>
-        /// The owner is done with this context's devices (its models are disposed): a context over several devices retires
-        /// its multi-device configuration (<see cref="GgmlNative.ReleaseMultiDevice"/>), so the native single-device paths
+        /// The owner is done with this context's devices (its models are disposed): a context over several devices is no
+        /// longer live (<see cref="GgmlNative.ReleaseMultiDevice"/>), so once no other is, the native single-device paths
         /// serve the next one-device context. Once; nothing for one device. The tensor-parallel group over the context
         /// calls it when it is disposed, as <see cref="ReleasePoolForDisposal"/> does.
         /// </summary>
@@ -72,8 +72,8 @@ namespace TensorSharp.GGML
             if (configuration != 0) GgmlNative.ReleaseMultiDevice(configuration);
         }
 
-        // The native multi-device configuration this context brought up (GgmlNative.MultiDeviceConfiguration), until
-        // ReleaseDevices retires it; 0 for one device.
+        // The token of the native multi-device context this one is (GgmlNative.MultiDeviceConfiguration right after its
+        // init), until ReleaseDevices gives it back; 0 for one device.
         private long _multiDeviceConfiguration;
 
         public GgmlContext(int[] deviceIds, GgmlBackendType backendType)
