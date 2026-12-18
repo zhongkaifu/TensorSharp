@@ -2756,6 +2756,33 @@ namespace TensorSharp.Models
             _productTaps[name] = step.Output(step.Cont(step.View2(node, rowFloats, 1, rowFloats * sizeof(float), 0)), rowFloats);
         }
 
+        /// <summary>
+        /// Rows <paramref name="x"/> [<paramref name="width"/>, rows] that are not normalized (a residual stream, a sum of streams),
+        /// for a product that reads them: on an executor whose products of several rows may take F32 operands in F16
+        /// (<see cref="GraphCapabilities.HalfOperandProducts"/>: ggml-vulkan), a step of more than one row gets each row at unit
+        /// RMS and its RMS [1, rows], by which the caller multiplies the product's row (the same values in exact arithmetic; a
+        /// row past 65504 was infinite in F16). Elsewhere, and on a one-row step, <paramref name="x"/> itself and -1.
+        /// </summary>
+        private protected (int Rows, int Rms) HalfSafeRows(GraphStep step, int x, long width)
+        {
+            if (step.Rows == 1 || GraphExecutor?.Capabilities.HalfOperandProducts != true) return (x, -1);
+            // The rows' own RMS, not a regularizer: an all-zero row stays zero.
+            const float eps = 1e-30f;
+            int unit = step.Op(GraphOp.RmsNorm, stackalloc[] { x }, default, stackalloc[] { eps });
+            int meanSquare = step.Op(GraphOp.ScaleBias, stackalloc[] { step.Op(GraphOp.SumRows, step.Op(GraphOp.Sqr, x)) }, default,
+                stackalloc[] { 1f / width, eps });
+            return (unit, step.Op(GraphOp.Sqrt, meanSquare));
+        }
+
+        /// <summary><paramref name="weight"/> · <paramref name="x"/> [<paramref name="width"/>, rows] for rows that are not
+        /// normalized, safe from F16 operands (<see cref="HalfSafeRows"/>).</summary>
+        private protected int UnnormalizedRowsProduct(GraphStep step, string weight, int x, long width)
+        {
+            (int rows, int rms) = HalfSafeRows(step, x, width);
+            int y = step.MatMul(weight, rows);
+            return rms < 0 ? y : step.Op(GraphOp.Mul, y, rms);
+        }
+
         /// <summary>Trace layers [<paramref name="from"/>, <paramref name="to"/>) (one pipeline stage), then
         /// the head when <paramref name="head"/>, else the stage's output rows for the next stage.</summary>
         private StepOutputs EmitStep(GraphStep step, Tensor hidden, GraphRequest request, int from, int to, bool head, Tensor carry = null,

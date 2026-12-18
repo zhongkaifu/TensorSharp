@@ -143,6 +143,11 @@ namespace TensorSharp.GGML
                 PaddedCacheAttention = metal || backend == GgmlBackendType.Cuda,
                 BindsHostPointers = true,
                 SeparateDeviceCopies = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
+                // ggml-vulkan's matrix-matrix kernels read F32 operands as F16 on every device with F16 arithmetic (their
+                // F32 shaders are built for devices without it) and refuse an F32 operand request (supports_op); its
+                // matrix-vector kernels, which take a one-row step's products, keep F32. A Raon-1 nano fixture's summed
+                // streams (1.0e5 at its fifth layer) became infinite there in every product of a prompt chunk (A40).
+                HalfOperandProducts = backend == GgmlBackendType.Vulkan,
                 DeviceByteLookup = backend == GgmlBackendType.Cuda,
                 DeviceIq4NlLookup = metal || backend == GgmlBackendType.Cuda,
                 QuantizedKvCache = true,

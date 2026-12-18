@@ -78,7 +78,8 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// A site's write-back: <c>stream[dst] = post[dst] · out + Σ_src comb[dst, src] · stream[src]</c>; after the feed-forward
-        /// the layer's per-layer embedding joins every stream.
+        /// the layer's per-layer embedding joins every stream. The streams are not normalized: where products may take F16
+        /// operands they enter the mix at unit RMS a row (<see cref="StandardDecoderModel.HalfSafeRows"/>).
         /// </summary>
         protected override int EmitBlockOutput(GraphStep step, int layer, int stream, BlockSite site, int context, int output)
         {
@@ -87,10 +88,12 @@ namespace TensorSharp.Models
             long n = p.Hidden, width = p.StreamFloats, ctx = hc + cells;
             int post = step.Cont(step.View2(context, hc, rows, ctx * F, 0));
             int comb = step.Cont(step.View2(context, cells, rows, ctx * F, hc * F));
+            (int flat, int rms) = HalfSafeRows(step, step.Cont(stream), width);
             // [src, n, rows] x [src, dst, rows] -> [n, dst, rows]
-            int streams = step.Cont(step.Permute(step.Reshape(step.Cont(stream), n, hc, rows), 1, 0, 2, 3));
+            int streams = step.Cont(step.Permute(step.Reshape(flat, n, hc, rows), 1, 0, 2, 3));
             int mixT = step.Cont(step.Permute(step.Reshape(comb, hc, hc, rows), 1, 0, 2, 3));
             int mixed = step.Op(GraphOp.MulMat, streams, mixT);
+            if (rms >= 0) mixed = step.Op(GraphOp.Mul, mixed, step.Reshape(rms, 1, 1, rows));
             // post ⊗ out as one-term products: [1, n, rows] x [1, hc, rows] -> [n, hc, rows]
             int written = step.Op(GraphOp.MulMat, step.Reshape(step.Cont(output), 1, n, rows), step.Reshape(post, 1, hc, rows));
             int result = step.Reshape(step.Op(GraphOp.Add, mixed, written), width, rows);
@@ -98,17 +101,18 @@ namespace TensorSharp.Models
         }
 
         /// <summary>The per-layer embedding of <paramref name="layer"/>: <c>g = gelu_tanh(inp_gate · Σ streams) ⊙ ple_l</c>
-        /// (the converter folded the streams' mean into inp_gate), then <c>RMSNorm(proj · g)</c> added to every stream.</summary>
+        /// (the converter folded the streams' mean into inp_gate), then <c>RMSNorm(proj · g)</c> added to every stream. Neither
+        /// product reads normalized rows (<see cref="StandardDecoderModel.UnnormalizedRowsProduct"/>).</summary>
         private int EmitPerLayerInput(GraphStep step, int layer, int stream)
         {
             RaonSpec p = Spec;
             int rows = step.Rows;
             long n = p.Hidden;
             int sum = SumStreams(step, step.Reshape(stream, n, p.Hc, rows), rows);
-            int gate = GeluTanh(step, step.MatMul(LayerName(layer, "inp_gate.weight"), sum));                 // [d, rows]
+            int gate = GeluTanh(step, UnnormalizedRowsProduct(step, LayerName(layer, "inp_gate.weight"), sum, n));   // [d, rows]
             int ple = step.Cont(step.View2(PleRows(step), p.PleDim, rows, p.PleWidth * F, (long)layer * p.PleDim * F));
             int g = step.Op(GraphOp.Mul, gate, ple);
-            int delta = step.RmsNorm(step.MatMul(LayerName(layer, "proj.weight"), g), LayerName(layer, "post_norm.weight"));
+            int delta = step.RmsNorm(UnnormalizedRowsProduct(step, LayerName(layer, "proj.weight"), g, p.PleDim), LayerName(layer, "post_norm.weight"));
             int added = step.Op(GraphOp.Add, step.Reshape(stream, n, p.Hc, rows), step.Reshape(delta, n, 1, rows));
             return step.Reshape(added, p.StreamFloats, rows);
         }
