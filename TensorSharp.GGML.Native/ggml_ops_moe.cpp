@@ -1576,7 +1576,7 @@ namespace
 
         if (single_projection_activation)
         {
-            gate_proj = ggml_mul_mat_id(ctx, gate_w, cur_3d, ids_t);
+            gate_proj = tsg_mul_mat_id(ctx, gate_w, cur_3d, ids_t);
             if (gate_proj == nullptr)
             {
                 set_last_error("MoE prefill: ggml_mul_mat_id(up) failed.");
@@ -1606,7 +1606,7 @@ namespace
         {
             // gate_w shape: [hidden_dim, 2*n_ff, num_experts]
             // result shape: [2*n_ff, n_used, seq_len]
-            ggml_tensor* gate_up = ggml_mul_mat_id(ctx, gate_w, cur_3d, ids_t);
+            ggml_tensor* gate_up = tsg_mul_mat_id(ctx, gate_w, cur_3d, ids_t);
             if (gate_up == nullptr)
             {
                 set_last_error("MoE prefill: ggml_mul_mat_id(gate_up) failed.");
@@ -1640,8 +1640,8 @@ namespace
         }
         else
         {
-            gate_proj = ggml_mul_mat_id(ctx, gate_w, cur_3d, ids_t);
-            up_proj = ggml_mul_mat_id(ctx, up_w, cur_3d, ids_t);
+            gate_proj = tsg_mul_mat_id(ctx, gate_w, cur_3d, ids_t);
+            up_proj = tsg_mul_mat_id(ctx, up_w, cur_3d, ids_t);
             if (gate_proj == nullptr || up_proj == nullptr)
             {
                 set_last_error("MoE prefill: failed to build gate/up projections.");
@@ -1706,7 +1706,7 @@ namespace
 
         // Down projection: [hidden_dim, n_used, seq_len]
         ggml_tensor* down_proj = tsg::activation_may_pass_half(activation_type == MOE_ACT_SWIGLU_OAI, swiglu_limit)
-            ? tsg::unnormalized_mul_mat_id(ctx, down_w, activated, ids_t) : ggml_mul_mat_id(ctx, down_w, activated, ids_t);
+            ? tsg::unnormalized_mul_mat_id(ctx, down_w, activated, ids_t) : tsg_mul_mat_id(ctx, down_w, activated, ids_t);
         if (down_proj == nullptr)
         {
             set_last_error("MoE prefill: ggml_mul_mat_id(down) failed.");
@@ -2465,8 +2465,8 @@ namespace
 
             // The whole-stack graph's nodes, a route a row: [hidden, 1, routes] in, [hidden, 1, routes] weighted out.
             ggml_tensor* cur = ggml_reshape_3d(ctx, ggml_get_rows(ctx, x_t, rows_t), hidden, 1, padded);
-            ggml_tensor* gate = ggml_mul_mat_id(ctx, gw, cur, ids_t);
-            ggml_tensor* up = ggml_mul_mat_id(ctx, uw, cur, ids_t);
+            ggml_tensor* gate = tsg_mul_mat_id(ctx, gw, cur, ids_t);
+            ggml_tensor* up = tsg_mul_mat_id(ctx, uw, cur, ids_t);
             ggml_tensor* act = nullptr;
             switch (p.activation_type)
             {
@@ -2482,7 +2482,7 @@ namespace
                 default: act = ggml_geglu_split(ctx, gate, up); break;
             }
             ggml_tensor* weighted = ggml_mul(ctx, tsg::activation_may_pass_half(p.activation_type == MOE_ACT_SWIGLU_OAI, p.swiglu_limit)
-                ? tsg::unnormalized_mul_mat_id(ctx, dw, act, ids_t) : ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
+                ? tsg::unnormalized_mul_mat_id(ctx, dw, act, ids_t) : tsg_mul_mat_id(ctx, dw, act, ids_t), w_t);
             ggml_tensor* written = ggml_set_rows(ctx, acc_t, ggml_reshape_2d(ctx, weighted, hidden, padded), dst_t);
             if (written == nullptr)
             {
@@ -2647,8 +2647,8 @@ namespace
         ggml_tensor* ids_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, R);
         ggml_tensor* w_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, R);
         ggml_tensor* out_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hidden, 1, R);
-        ggml_tensor* gate = ggml_mul_mat_id(ctx, gw, x_t, ids_t);
-        ggml_tensor* up = ggml_mul_mat_id(ctx, uw, x_t, ids_t);
+        ggml_tensor* gate = tsg_mul_mat_id(ctx, gw, x_t, ids_t);
+        ggml_tensor* up = tsg_mul_mat_id(ctx, uw, x_t, ids_t);
         ggml_tensor* act = nullptr;
         switch (p.activation_type)
         {
@@ -2666,7 +2666,7 @@ namespace
                 set_last_error("MoE host routes: unsupported activation.");
                 return 0;
         }
-        ggml_tensor* weighted = ggml_mul(ctx, ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
+        ggml_tensor* weighted = ggml_mul(ctx, tsg_mul_mat_id(ctx, dw, act, ids_t), w_t);
         ggml_tensor* output = ggml_cpy(ctx, weighted, out_t);
         ggml_set_output(output);
         ggml_cgraph* graph = ggml_new_graph_custom(ctx, 64, false);
@@ -3130,8 +3130,8 @@ namespace
             ggml_tensor* dst_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, padded);
             for (ggml_tensor* t : { rows_t, ids_t, w_t, dst_t }) { ggml_set_input(t); ggml_set_output(t); }
             ggml_tensor* cur = ggml_reshape_3d(ctx, ggml_get_rows(ctx, x_t, rows_t), hidden, 1, padded);
-            ggml_tensor* gate = ggml_mul_mat_id(ctx, gw, cur, ids_t);
-            ggml_tensor* up = ggml_mul_mat_id(ctx, uw, cur, ids_t);
+            ggml_tensor* gate = tsg_mul_mat_id(ctx, gw, cur, ids_t);
+            ggml_tensor* up = tsg_mul_mat_id(ctx, uw, cur, ids_t);
             ggml_tensor* act = nullptr;
             switch (p.activation_type)
             {
@@ -3147,7 +3147,7 @@ namespace
                 default: act = ggml_geglu_split(ctx, gate, up); break;
             }
             ggml_tensor* weighted = ggml_mul(ctx, tsg::activation_may_pass_half(p.activation_type == MOE_ACT_SWIGLU_OAI, p.swiglu_limit)
-                ? tsg::unnormalized_mul_mat_id(ctx, dw, act, ids_t) : ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
+                ? tsg::unnormalized_mul_mat_id(ctx, dw, act, ids_t) : tsg_mul_mat_id(ctx, dw, act, ids_t), w_t);
             ggml_tensor* written = ggml_set_rows(ctx, acc_t, ggml_reshape_2d(ctx, weighted, hidden, padded), dst_t);
             ggml_set_output(written);
             ggml_cgraph* graph = ggml_new_graph_custom(ctx, 64, false);

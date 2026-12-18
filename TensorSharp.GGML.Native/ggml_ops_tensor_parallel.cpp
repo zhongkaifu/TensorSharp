@@ -1397,7 +1397,7 @@ namespace tsg
                 }
             }
 
-            ggml_tensor* mm = ggml_mul_mat(ctx, w_tensor, input_binding.tensor);
+            ggml_tensor* mm = tsg_mul_mat(ctx, w_tensor, input_binding.tensor);
             if (mm == nullptr)
             {
                 set_last_error("Failed to create the multi-rank matmul node.");

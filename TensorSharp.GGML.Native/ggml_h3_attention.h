@@ -22,6 +22,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml_ops_metal_flash_pad.h"
+#include "ggml_ops_scaled_products.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -220,10 +221,10 @@ inline ggml_tensor* h3_attend(ggml_context* ctx, ggml_backend_t backend,
         }
     }
 
-    ggml_tensor* kq = ggml_mul_mat(ctx, kp, qp);
+    ggml_tensor* kq = tsg_mul_mat(ctx, kp, qp);
     ggml_tensor* probs = ggml_soft_max_ext(ctx, kq, nullptr, scale, 0.0f);
     ggml_tensor* vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
-    ggml_tensor* kqv = ggml_mul_mat(ctx, vt, probs);
+    ggml_tensor* kqv = tsg_mul_mat(ctx, vt, probs);
     return ggml_reshape_2d(ctx,
         ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3)), hd * heads, seq);
 }

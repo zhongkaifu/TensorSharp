@@ -115,7 +115,7 @@ namespace tsg
             if (ctx == nullptr) return false;
             ggml_tensor* w = ggml_new_tensor_2d(ctx, leaf->type, leaf->ne[0], leaf->ne[1]);
             ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, leaf->ne[0], 1);
-            ggml_tensor* y = ggml_mul_mat(ctx, w, x);
+            ggml_tensor* y = tsg_mul_mat(ctx, w, x);
             const bool ok = supported_with_probe(dev, y, w);
             ggml_free(ctx);
             std::lock_guard<std::mutex> lock(mu);

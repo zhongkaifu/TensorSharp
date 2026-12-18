@@ -36,6 +36,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml_ops_scaled_products.h"
 #include "ggml-alloc.h"
 #include "ggml_ops_head_norm.h"
 #if defined(TSG_GGML_USE_METAL)
@@ -605,9 +606,9 @@ namespace tsg
     // w · x over rows x that are not normalized (half_operand_rows).
     inline ggml_tensor* unnormalized_mul_mat(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x)
     {
-        if (!half_operand_rows(x->ne[1] * x->ne[2] * x->ne[3])) return ggml_mul_mat(ctx, w, x);
+        if (!half_operand_rows(x->ne[1] * x->ne[2] * x->ne[3])) return tsg_mul_mat(ctx, w, x);
         auto [rows, scale] = half_safe_rows(ctx, x);
-        return ggml_mul(ctx, ggml_mul_mat(ctx, w, rows), scale);
+        return ggml_mul(ctx, tsg_mul_mat(ctx, w, rows), scale);
     }
 
     // Whether a gated activation can pass F16's 65504: not a SwiGLU clamped below 255 (|silu(min(g, L)) * clamp(u, -L, L)| <=
@@ -621,9 +622,9 @@ namespace tsg
     // row through half_safe_rows, the route's output [n, K, tokens] times its scale (half_operand_rows).
     inline ggml_tensor* unnormalized_mul_mat_id(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* ids)
     {
-        if (!half_operand_rows(ids->ne[1])) return ggml_mul_mat_id(ctx, w, x, ids);
+        if (!half_operand_rows(ids->ne[1])) return tsg_mul_mat_id(ctx, w, x, ids);
         auto [rows, scale] = half_safe_rows(ctx, x);
-        return ggml_mul(ctx, ggml_mul_mat_id(ctx, w, rows, ids), scale);
+        return ggml_mul(ctx, tsg_mul_mat_id(ctx, w, rows, ids), scale);
     }
 
     // Same, for the paths that submit asynchronously and drain separately.

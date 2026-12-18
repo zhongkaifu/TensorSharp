@@ -8,6 +8,7 @@
 #include "ggml-cuda.h"
 #include "ggml-cuda/common.cuh"
 #include "ggml_ops_dsv4_fused.h"
+#include "ggml_ops_scaled_products.h"
 #include "tsg_cuda_graph_keys.h"
 
 #include <array>
@@ -86,10 +87,10 @@ void* tsg_shared_expert_overlap_add(TsgSharedExpertOverlap* overlap, ggml_tensor
         branch->inputs[i] = ggml_new_tensor_2d(branch->context, source[i]->type, source[i]->ne[0], source[i]->ne[1]);
     const auto& in = branch->inputs;
     auto& out = branch->outputs;
-    out[0] = ggml_mul_mat(branch->context, in[1], in[0]);
-    out[1] = ggml_mul_mat(branch->context, in[2], in[0]);
+    out[0] = tsg_mul_mat(branch->context, in[1], in[0]);
+    out[1] = tsg_mul_mat(branch->context, in[2], in[0]);
     out[2] = ggml_swiglu_split(branch->context, out[0], out[1]);
-    out[3] = ggml_mul_mat(branch->context, in[3], out[2]);
+    out[3] = tsg_mul_mat(branch->context, in[3], out[2]);
     branch->graph = ggml_new_graph_custom(branch->context, graph_slots, false);
     ggml_build_forward_expand(branch->graph, out[3]);
     const void* key = ggml_graph_node(branch->graph, 0);

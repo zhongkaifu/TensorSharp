@@ -1462,7 +1462,7 @@ namespace {
                 return 0;
             }
 
-            ggml_tensor* scores = ggml_mul_mat(context.value, key_perm, query_perm);
+            ggml_tensor* scores = tsg_mul_mat(context.value, key_perm, query_perm);
             if (scores == nullptr)
             {
                 set_last_error("Failed to create ggml attention score node.");
@@ -1478,7 +1478,7 @@ namespace {
                 return 0;
             }
 
-            output_value = ggml_mul_mat(context.value, value_perm, probs);
+            output_value = tsg_mul_mat(context.value, value_perm, probs);
             output_value = output_value == nullptr ? nullptr
                 : ggml_permute(context.value, output_value, 0, 2, 1, 3);
             output_value = output_value == nullptr ? nullptr
@@ -2432,11 +2432,11 @@ namespace
         }
 
         // scores = mul_mat(K, Q) with GQA broadcast; F32 accumulation.
-        ggml_tensor* scores = ggml_mul_mat(s.ctx, s.k_in, s.q_in);
+        ggml_tensor* scores = tsg_mul_mat(s.ctx, s.k_in, s.q_in);
         ggml_prec_set_acc(scores, GGML_PREC_F32);
         ggml_tensor* probs = ggml_soft_max_ext(s.ctx, scores, s.mask, scale, 0.0f);
         ggml_tensor* v_perm = ggml_cont(s.ctx, ggml_permute(s.ctx, s.v_in, 1, 0, 2, 3));
-        ggml_tensor* attn_out = ggml_mul_mat(s.ctx, v_perm, probs);
+        ggml_tensor* attn_out = tsg_mul_mat(s.ctx, v_perm, probs);
         ggml_tensor* attn_perm = ggml_permute(s.ctx, attn_out, 0, 2, 1, 3);
         ggml_tensor* attn_cont = ggml_cont(s.ctx, attn_perm);
         ggml_tensor* attn_flat = ggml_reshape_2d(s.ctx, attn_cont, num_heads * head_dim, num_q);
@@ -2891,7 +2891,7 @@ TSG_EXPORT int TSGgml_FusedPrefillAttentionF32(
 
         // mul_mat(K, Q): K=[headDim, kvLen, numKVHeads], Q=[headDim, seqLen, numHeads]
         // GQA broadcast: numHeads must be a multiple of numKVHeads.
-        ggml_tensor* scores = ggml_mul_mat(ctx, k_attn, q_attn);
+        ggml_tensor* scores = tsg_mul_mat(ctx, k_attn, q_attn);
         if (scores == nullptr)
         {
             set_last_error("Failed to create Q*K^T matmul node.");
@@ -2912,7 +2912,7 @@ TSG_EXPORT int TSGgml_FusedPrefillAttentionF32(
         v_perm = ggml_cont(ctx, v_perm);
 
         // attn = probs * V_perm → [headDim, seqLen, numHeads]
-        ggml_tensor* attn_out = ggml_mul_mat(ctx, v_perm, probs);
+        ggml_tensor* attn_out = tsg_mul_mat(ctx, v_perm, probs);
         if (attn_out == nullptr)
         {
             set_last_error("Failed to create scores*V matmul node.");
@@ -3078,7 +3078,7 @@ static int fused_prefill_attention_f16_impl(
         }
 
         // scores = mul_mat(K_f16, Q_f32); GQA broadcast over heads. F32 accumulation.
-        ggml_tensor* scores = ggml_mul_mat(ctx, k_in, q_in);
+        ggml_tensor* scores = tsg_mul_mat(ctx, k_in, q_in);
         if (scores == nullptr) { set_last_error("Failed Q*K^T (F16 KV)."); return 0; }
         ggml_prec_set_acc(scores, GGML_PREC_F32);
 
@@ -3087,7 +3087,7 @@ static int fused_prefill_attention_f16_impl(
 
         // V permute [headDim, kvLen, numKVHeads] -> [kvLen, headDim, numKVHeads] (stays F16).
         ggml_tensor* v_perm = ggml_cont(ctx, ggml_permute(ctx, v_in, 1, 0, 2, 3));
-        ggml_tensor* attn_out = ggml_mul_mat(ctx, v_perm, probs);
+        ggml_tensor* attn_out = tsg_mul_mat(ctx, v_perm, probs);
         if (attn_out == nullptr) { set_last_error("Failed scores*V (F16 KV)."); return 0; }
 
         // [headDim, seqLen, numHeads] -> flat [headDim*numHeads, seqLen].

@@ -262,9 +262,9 @@ constexpr float WAN_MM_SCALE = 1024.0f;
 
 ggml_tensor* wan_mm(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, bool prescale)
 {
-    if (!prescale) return ggml_mul_mat(ctx, w, x);
+    if (!prescale) return tsg_mul_mat(ctx, w, x);
     ggml_tensor* xs = ggml_scale(ctx, x, 1.0f / WAN_MM_SCALE);
-    return ggml_scale(ctx, ggml_mul_mat(ctx, w, xs), WAN_MM_SCALE);
+    return ggml_scale(ctx, tsg_mul_mat(ctx, w, xs), WAN_MM_SCALE);
 }
 
 ggml_tensor* wan_lin(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* b, bool prescale = false)
@@ -366,12 +366,12 @@ bool wan_t5_build_and_run(const TSGgmlWanT5Desc* d)
         ggml_tensor* v = wan_mm(ctx, vw, h, true);
         ggml_tensor* q3 = wan_heads_seq(ctx, ggml_reshape_3d(ctx, q, hd, heads, n));  // [hd, n, heads]
         ggml_tensor* k3 = wan_heads_seq(ctx, ggml_reshape_3d(ctx, k, hd, heads, n));
-        ggml_tensor* kq = ggml_mul_mat(ctx, k3, q3);                 // [n_k, n_q, heads]
+        ggml_tensor* kq = tsg_mul_mat(ctx, k3, q3);                 // [n_k, n_q, heads]
         kq = ggml_add(ctx, kq, bias);
         kq = ggml_soft_max(ctx, kq);
         ggml_tensor* v3 = ggml_reshape_3d(ctx, v, hd, heads, n);
         ggml_tensor* vt = ggml_cont(ctx, ggml_permute(ctx, v3, 1, 2, 0, 3));  // [n, hd, heads]
-        ggml_tensor* kqv = ggml_mul_mat(ctx, vt, kq);                // [hd, n_q, heads]
+        ggml_tensor* kqv = tsg_mul_mat(ctx, vt, kq);                // [hd, n_q, heads]
         ggml_tensor* merged = ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3));
         merged = ggml_reshape_2d(ctx, merged, dim, n);
         x = ggml_add(ctx, x, wan_mm(ctx, ow, merged, true));
@@ -692,7 +692,7 @@ ggml_tensor* wan_vae_conv2d_taps(WanVaeBuild& b, ggml_tensor** wts, int nTaps,
                 : ggml_view_4d(ctx, im, im->ne[0], im->ne[1], im->ne[2], T,
                                im->nb[1], im->nb[2], im->nb[3],
                                static_cast<std::size_t>(j) * im->nb[3]);
-            ggml_tensor* r = ggml_mul_mat(
+            ggml_tensor* r = tsg_mul_mat(
                 ctx,
                 ggml_reshape_2d(ctx, imv, imv->ne[0], imv->ne[1] * imv->ne[2] * imv->ne[3]),
                 ggml_reshape_2d(ctx, wf16[static_cast<std::size_t>(j)], KW * KH * IC, OC));
@@ -869,7 +869,7 @@ ggml_tensor* wan_vae_attn(WanVaeBuild& b, const TSGWanVaeAttnW& a, ggml_tensor* 
 
     ggml_tensor* n = ggml_mul(ctx, ggml_rms_norm(ctx, xt, 1e-12f),
                               b.wb->f32v(a.norm.gamma, C));
-    ggml_tensor* qkv = ggml_add(ctx, ggml_mul_mat(ctx, qkvW, n),
+    ggml_tensor* qkv = ggml_add(ctx, tsg_mul_mat(ctx, qkvW, n),
                                 ggml_reshape_3d(ctx, qkvB, 3 * C, 1, 1)); // [3C, WH, T]
 
     // q/k/v are ne0 slices of the fused [3C, WH, T] projection.
@@ -877,12 +877,12 @@ ggml_tensor* wan_vae_attn(WanVaeBuild& b, const TSGWanVaeAttnW& a, ggml_tensor* 
     ggml_tensor* k = ggml_cont(ctx, ggml_view_3d(ctx, qkv, C, WH, T, qkv->nb[1], qkv->nb[2], C * sizeof(float)));
     ggml_tensor* v = ggml_cont(ctx, ggml_view_3d(ctx, qkv, C, WH, T, qkv->nb[1], qkv->nb[2], 2 * C * sizeof(float)));
 
-    ggml_tensor* kq = ggml_mul_mat(ctx, k, q);                            // [WH_k, WH_q, T]
+    ggml_tensor* kq = tsg_mul_mat(ctx, k, q);                            // [WH_k, WH_q, T]
     kq = ggml_scale(ctx, kq, 1.0f / std::sqrt(static_cast<float>(C)));
     kq = ggml_soft_max(ctx, kq);
     ggml_tensor* vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 0, 2, 3));   // [WH, C, T]
-    ggml_tensor* kqv = ggml_mul_mat(ctx, vt, kq);                         // [C, WH_q, T]
-    ggml_tensor* o = ggml_add(ctx, ggml_mul_mat(ctx, projW, kqv),
+    ggml_tensor* kqv = tsg_mul_mat(ctx, vt, kq);                         // [C, WH_q, T]
+    ggml_tensor* o = ggml_add(ctx, tsg_mul_mat(ctx, projW, kqv),
                               ggml_reshape_3d(ctx, projB, C, 1, 1));
     o = ggml_add(ctx, o, identity);
 
