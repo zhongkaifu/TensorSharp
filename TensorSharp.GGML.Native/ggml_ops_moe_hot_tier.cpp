@@ -894,7 +894,7 @@ namespace tsg
         const int from = moe_stream_rows_threshold();
         if (mode == 0 || from <= 0 || hm.seq_len < from) return false;
         if (hm.up_data == nullptr || hm.activation != 0 || hm.has_expert_scales() || hm.up_scales != nullptr
-            || hm.gate_bias != nullptr || hm.up_bias != nullptr || hm.down_bias != nullptr || hm.q8_nvfp4_activations)
+            || hm.gate_bias != nullptr || hm.up_bias != nullptr || hm.down_bias != nullptr || hm.q8_fp4_activations != 0)
             return false;
         if (hm.gate_ne0 != hm.hidden || hm.gate_ne1 != hm.n_ff || hm.up_ne0 != hm.hidden || hm.up_ne1 != hm.n_ff
             || hm.down_ne0 != hm.n_ff || hm.down_ne1 != hm.hidden)

@@ -467,6 +467,20 @@ namespace tsg
     // Process-wide, like the queue it stands for; see ggml_ops_host_read_gate.h.
     extern HostReadGate g_pending_gpu_work;
 
+    // The matrix types whose products ggml-cuda may run with 4-bit activations: on GPUs with block-scaled FP4 tensor cores
+    // (CC 12.x) its MMQ quantizes the activation rows of an NVFP4 or MXFP4 product to that format (W4A4) unless the op asks
+    // for GGML_PREC_Q8 on src[1] (mmq.cu, ggml_cuda_mmq_get_prec_src1, at bb877c0c), while its matvec (MMVQ, up to 8 rows)
+    // quantizes them to 8 bits. An 8-bit activation request (a graph's, the MoE prefill's) names the FP4 types it covers
+    // as a mask of these bits; fp4_activation_bit gives a matrix type's (0 for every other type).
+    constexpr int TSG_Q8_ACTIVATIONS_NVFP4 = 1;
+    constexpr int TSG_Q8_ACTIVATIONS_MXFP4 = 2;
+    constexpr int TSG_Q8_ACTIVATIONS_FP4 = TSG_Q8_ACTIVATIONS_NVFP4 | TSG_Q8_ACTIVATIONS_MXFP4;
+
+    inline int fp4_activation_bit(ggml_type type)
+    {
+        return type == GGML_TYPE_NVFP4 ? TSG_Q8_ACTIVATIONS_NVFP4 : type == GGML_TYPE_MXFP4 ? TSG_Q8_ACTIVATIONS_MXFP4 : 0;
+    }
+
     // True iff we're allowed to defer the sync after this op:
     //   - async mode is on,
     //   - the result was bound zero-copy (host memory directly mapped to a Metal
@@ -1001,7 +1015,8 @@ namespace tsg
         int n_used = 0;
         int seq_len = 1;             // 1 for autoregressive decode, C for DiffusionGemma blocks
         bool independent_decode_rows = false; // preserve scalar expert arithmetic in a decode batch
-        bool q8_nvfp4_activations = false;
+        // The FP4 types (TSG_Q8_ACTIVATIONS_* bits) whose expert products keep 8-bit activations: the graph's request.
+        int q8_fp4_activations = 0;
         int hidden = 0;
         int n_ff = 0;
 
@@ -1448,7 +1463,7 @@ namespace tsg
         // activation 3 only: each route's scale of its up product before the
         // square, F32 [seq_len, n_used] as routing_weights; null for none.
         const float* route_up_scales = nullptr,
-        const std::array<const float*, 3>& expert_scales = {}, bool q8_nvfp4_activations = false,
+        const std::array<const float*, 3>& expert_scales = {}, int q8_fp4_activations = 0,
         // activation 0 only: > 0 clamps the gate to (-inf, limit] and the up
         // product to [-limit, limit] first (HostMoeSegment::swiglu_limit).
         float swiglu_limit = 0.0f);

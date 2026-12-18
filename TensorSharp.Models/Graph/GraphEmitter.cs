@@ -396,6 +396,10 @@ namespace TensorSharp.Models.Graph
         /// (<see cref="GraphProgramBuilder.MarkQ8Nvfp4Activations"/>). Call it before the first entry.</summary>
         public void MarkQ8Nvfp4Activations() => _b.MarkQ8Nvfp4Activations();
 
+        /// <summary>The program's MXFP4 products quantize their activation rows to 8 bits
+        /// (<see cref="GraphProgramBuilder.MarkQ8Mxfp4Activations"/>). Call it before the first entry.</summary>
+        public void MarkQ8Mxfp4Activations() => _b.MarkQ8Mxfp4Activations();
+
         /// <summary>The program carries <see cref="GraphProgram.BackendFusions"/>; before the first entry.</summary>
         public void MarkBackendFusions() => _b.MarkBackendFusions();
 
