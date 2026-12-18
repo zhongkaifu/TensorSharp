@@ -119,7 +119,7 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     /// (GLM-5.3 Flash --tp 4 on glm-b: token_embd, 642 MiB of model pages in the process and as much of rank 3's memory, after the
     /// first prompt that followed an op on rank 3's tensors). The rows are the same either way.
     /// </summary>
-    [GgmlFact(BackendType.GgmlCuda)]
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
     public void APromptsEmbeddingIsGatheredOnRankZeroOnGgmlCuda()
     {
         string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
@@ -157,7 +157,7 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     /// of model pages in the process and as much of the last device's memory, from the first drafted prompt). The draft layer
     /// answers as on one device, bit for bit.
     /// </summary>
-    [GgmlFact(BackendType.GgmlCuda)]
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
     public void TheDraftLayersEmbeddingIsGatheredOnTheFirstStageOnGgmlCuda()
     {
         string path = Glm5NextRuntimeSpeculationTests.WriteFixture("g5n-mtp", _dir);
@@ -199,7 +199,7 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     [GgmlFact(BackendType.GgmlCpu)]
     public void ReusedPromptStepBuffersAnswerAsFreshOnesOnGgmlCpu() => ReusedPromptStepBuffers(BackendType.GgmlCpu);
 
-    [GgmlFact(BackendType.GgmlCuda)]
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
     public void ReusedPromptStepBuffersAnswerAsFreshOnesOnGgmlCuda() => ReusedPromptStepBuffers(BackendType.GgmlCuda);
 
     private void ReusedPromptStepBuffers(BackendType backend)
@@ -255,7 +255,7 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     [GgmlFact(BackendType.GgmlCpu)]
     public void TheRankGraphCacheHoldsAtItsBudgetOnGgmlCpu() => RankGraphCacheBudget(BackendType.GgmlCpu);
 
-    [GgmlFact(BackendType.GgmlCuda)]
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
     public void TheRankGraphCacheHoldsAtItsBudgetOnGgmlCuda() => RankGraphCacheBudget(BackendType.GgmlCuda);
 
     private void RankGraphCacheBudget(BackendType backend)
@@ -309,7 +309,7 @@ public sealed class Glm5NextRuntimeMemoryTests(ITestOutputHelper output) : IDisp
     /// eviction a step), ggml-cuda's records do not outgrow the live graphs, and once the model is gone none of its records is left.
     /// Fails loudly if ggml-cuda keys its records otherwise.
     /// </summary>
-    [GgmlFact(BackendType.GgmlCuda)]
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
     public void FreedGraphsTakeTheirCudaGraphRecordsOnGgmlCuda()
     {
         string path = Glm5NextGoldens.WriteFixture("g5n", _dir);
