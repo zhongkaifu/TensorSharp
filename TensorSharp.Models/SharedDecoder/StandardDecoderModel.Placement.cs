@@ -1097,6 +1097,10 @@ namespace TensorSharp.Models
             /// <summary>Not built yet (its host bytes are made when it is uploaded or first read).</summary>
             public bool Pending => _stack == null;
 
+            /// <summary>The key a device copy of the stack is kept under (its weight's cache key, a GCHandle), or zero while it has
+            /// none: never builds the stack.</summary>
+            public IntPtr KeyIfMade => _cacheKey;
+
             /// <summary>Build a deferred stack's host bytes, with every other rank's of its group (no-op once built).</summary>
             public void Materialize()
             {

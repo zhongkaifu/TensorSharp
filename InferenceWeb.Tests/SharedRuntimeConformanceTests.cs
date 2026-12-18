@@ -17,6 +17,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 
 using TensorSharp;
+using TensorSharp.GGML;
 using TensorSharp.Runtime.Scheduling;
 
 namespace InferenceWeb.Tests;
@@ -177,6 +178,41 @@ public sealed class SharedRuntimeConformanceTests : IDisposable
         Assert.True(sdm.HeadSplitByVocabulary && sdm.WholeHeadStaysOnHost, $"{family}: the head is not split by vocabulary with the whole head on the host");
         SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(() => CreateGgmlTensorParallel(family, path, backend), $"{family} tp2 rank graphs on {backend}",
             tieTolerance: 1e-2);
+    }
+
+    /// <summary>
+    /// A rank-graph model disposed while another is live takes the device copies of its rank stacks (each rank's slice of
+    /// a stacked expert weight) with it. They are kept under their weights' cache keys, GCHandles the runtime hands out
+    /// again: left behind, a later model's stacks found them as already held under recycled keys and ran on the disposed
+    /// model's slices of other weights (<see cref="RankGraphsOnGgmlMatchOneDevice"/>, qwen3vl, whose speculative check makes
+    /// a second and a third TP2 model beside the first, failed about one class run in eight on a 4x A40).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
+    public void RankStacksOfAModelDisposedBesideALiveOneLeaveItsDevicesOnGgmlCuda() => AssertRankStacksLeaveWithTheirModel(BackendType.GgmlCuda);
+
+    /// <summary>The same over two ggml_vulkan GPUs.</summary>
+    [GgmlFact(BackendType.GgmlVulkan, Devices = 2)]
+    public void RankStacksOfAModelDisposedBesideALiveOneLeaveItsDevicesOnGgmlVulkan() => AssertRankStacksLeaveWithTheirModel(BackendType.GgmlVulkan);
+
+    private void AssertRankStacksLeaveWithTheirModel(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture("qwen3vl", keyLength: 64);
+        using ModelBase live = CreateGgmlTensorParallel("qwen3vl", path, backend);
+        List<(string Name, int Device, IntPtr Key, long Bytes)> copies;
+        using (ModelBase second = CreateGgmlTensorParallel("qwen3vl", path, backend))
+        {
+            var sdm = Assert.IsAssignableFrom<StandardDecoderModel>(second);
+            Assert.True(sdm.RankStacksFromFilePiecesForTests > 0, "qwen3vl tp2: no rank stack was cut");
+            copies = sdm.RankWeightCopiesForTests().ToList();
+            Assert.NotEmpty(copies);
+            foreach (var (name, device, key, bytes) in copies)
+                Assert.True(GgmlBasicOps.ReadRankDeviceCopy(device, key, bytes) != null, $"{name}: device {device} holds no copy");
+        }
+        foreach (var (name, device, key, bytes) in copies)
+            Assert.True(GgmlBasicOps.ReadRankDeviceCopy(device, key, bytes) == null,
+                $"{name}: device {device} still holds a copy under its key after its model was disposed beside a live one");
+        Assert.True(Script(live).Count > 0);
     }
 
     /// <summary>Speculation on per-rank graphs matches plain greedy decoding: over two simulated devices, and over the

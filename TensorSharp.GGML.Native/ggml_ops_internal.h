@@ -308,19 +308,22 @@ namespace tsg
     // until TSGgml_Shutdown, so the loops over every rank's caches and the rank checks read this; whether ranks past 0 are
     // in use is multi_device_live().
     extern std::atomic<int> g_device_count;
-    // The multi-device configuration in force: the serial of the last multi-device init over two or more ranks
-    // (TSGgml_TensorParallelInit, TSGgml_MultiDeviceInit, TSGgml_TensorParallelInitLoopback), until the owner of its context
-    // retires it (TSGgml_ReleaseMultiDevice, GgmlContext.ReleasePoolForDisposal) or a teardown; 0 when none is. A later
-    // init replaces the configuration (it rebuilds the rank backends), so it takes a new serial and a release of the old one
-    // changes nothing.
-    extern std::atomic<std::int64_t> g_multi_device_live;
-    // Whether the process runs a configuration over several device slots now. The single-device paths (fused kernels, the
-    // prompt conveyor, the device-copy shortcuts that address one device's copy of a key) gate on its absence. They had
-    // gated on g_device_count, which stays at its peak until TSGgml_Shutdown: one multi-device context turned them off for
-    // the rest of the process, every later single-device model and test included.
+    // The multi-device contexts not retired yet: every multi-device init over two or more ranks (TSGgml_TensorParallelInit,
+    // TSGgml_MultiDeviceInit, TSGgml_TensorParallelInitLoopback) adds one, the owner of its context gives it back
+    // (TSGgml_ReleaseMultiDevice: GgmlContext.ReleasePoolForDisposal, the disposal of its tensor-parallel group), and a
+    // teardown (TSGgml_Shutdown) clears them and starts a new epoch, so a context from before it gives back nothing.
+    extern std::atomic<int> g_live_multi_device_contexts;
+    extern std::atomic<std::int64_t> g_device_epoch;
+    // Whether a context over several device slots may still run. The single-device paths (fused kernels, the prompt
+    // conveyor, the device-copy shortcuts that address one device's copy of a key) gate on its absence. They had gated on
+    // g_device_count, which stays at its peak until TSGgml_Shutdown: one multi-device context turned them off for the rest
+    // of the process, every later single-device model and test included. A count, not the last init's identity: one
+    // multi-device context retired while another is still live (a second tensor-parallel model made beside the first, then
+    // disposed) leaves them off until the other is retired too.
     inline bool multi_device_live()
     {
-        return g_multi_device_live.load(std::memory_order_acquire) != 0 && g_device_count.load(std::memory_order_acquire) > 1;
+        return g_live_multi_device_contexts.load(std::memory_order_acquire) > 0
+            && g_device_count.load(std::memory_order_acquire) > 1;
     }
     // Active rank for the calling thread. Per-thread so a rank worker pool can
     // drive several GPUs concurrently without stepping on each other.

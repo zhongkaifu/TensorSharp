@@ -1709,14 +1709,10 @@ TSG_EXPORT int TSGgml_SetNativeEnvironmentVariable(const char* name, const char*
 #endif
 }
 
-// The configuration an init just brought up: over two or more ranks, the live multi-device one (tsg::g_multi_device_live)
-// under a new serial; over one, none. Either way it replaces the one before, whose rank backends the init rebuilt.
-static std::atomic<std::int64_t> g_multi_device_serial{0};
-
+// A context an init just brought up over two or more ranks is live until its owner retires it (tsg::multi_device_live).
 static void tsg_begin_device_configuration(int count)
 {
-    tsg::g_multi_device_live.store(count > 1 ? g_multi_device_serial.fetch_add(1, std::memory_order_acq_rel) + 1 : 0,
-                                   std::memory_order_release);
+    if (count > 1) tsg::g_live_multi_device_contexts.fetch_add(1, std::memory_order_acq_rel);
 }
 
 // Bring up `count` backends on the given physical device indices. Rank 0 reuses
@@ -1965,23 +1961,26 @@ TSG_EXPORT int TSGgml_TensorParallelInitLoopback(int backendType, int count)
     }
 }
 
-// The serial of the live multi-device configuration (tsg::g_multi_device_live), 0 when none is. A GgmlContext over several
-// devices reads it right after its init and hands it back to TSGgml_ReleaseMultiDevice when its owner retires it.
+// While a multi-device context is live (tsg::multi_device_live): the device epoch, the token a GgmlContext over several
+// devices reads right after its init and hands back to TSGgml_ReleaseMultiDevice when its owner retires it; 0 when none is.
 TSG_EXPORT std::int64_t TSGgml_MultiDeviceConfiguration()
 {
-    return tsg::g_multi_device_live.load(std::memory_order_acquire);
+    return tsg::multi_device_live() ? tsg::g_device_epoch.load(std::memory_order_acquire) : 0;
 }
 
-// The owner of the multi-device configuration `serial` is done with it (its models are disposed, their device copies
-// released): the single-device paths serve the next single-device context again. The rank backends stay (TSGgml_Shutdown
-// frees them; the next multi-device init rebuilds them), and the calling thread goes back to rank 0, where a one-device
-// context runs (the per-op dispatch of the group may have left it on another). A serial that is no longer the live one (a
-// later init replaced it, or a teardown ended it) changes nothing. 1 when it ended the live configuration.
-TSG_EXPORT int TSGgml_ReleaseMultiDevice(std::int64_t serial)
+// The owner of a multi-device context is done with it (its models are disposed, their device copies released); `epoch` is
+// the token it read after its init. When it was the last live one, the single-device paths serve the next single-device
+// context again. The rank backends stay (TSGgml_Shutdown frees them; the next multi-device init rebuilds them), and the
+// calling thread goes back to rank 0, where a one-device context runs (the per-op dispatch of the group may have left it
+// on another). A token from before a teardown changes nothing. 1 when a live context was given back.
+TSG_EXPORT int TSGgml_ReleaseMultiDevice(std::int64_t epoch)
 {
-    if (serial == 0) return 0;
-    std::int64_t expected = serial;
-    if (!tsg::g_multi_device_live.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) return 0;
+    if (epoch == 0 || epoch != tsg::g_device_epoch.load(std::memory_order_acquire)) return 0;
+    int live = tsg::g_live_multi_device_contexts.load(std::memory_order_acquire);
+    do
+    {
+        if (live <= 0) return 0;
+    } while (!tsg::g_live_multi_device_contexts.compare_exchange_weak(live, live - 1, std::memory_order_acq_rel));
     tsg::g_active_rank = 0;
     return 1;
 }

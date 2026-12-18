@@ -668,8 +668,8 @@ namespace TensorSharp.GGML
         /// <summary>The GPU rank subsequent GGML ops on this thread run on.</summary>
         public static int GetActiveRank() => GgmlNative.GetActiveRank();
 
-        /// <summary>The serial of the live multi-device configuration (a <see cref="GgmlContext"/> over several devices, until
-        /// its owner retires it), 0 when none is: while one is live the native single-device paths stay off.</summary>
+        /// <summary>Nonzero while a <see cref="GgmlContext"/> over several devices is live (until its owner retires it), 0
+        /// when none is: while one is live the native single-device paths stay off.</summary>
         public static long MultiDeviceConfiguration() => GgmlNative.MultiDeviceConfiguration();
 
         /// <summary>Keep per-op dispatch on a whole-layer placement rank until restored.</summary>

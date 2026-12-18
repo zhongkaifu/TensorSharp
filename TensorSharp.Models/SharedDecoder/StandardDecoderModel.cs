@@ -2209,11 +2209,32 @@ namespace TensorSharp.Models
         /// <summary>Release family resources held by compiled graphs while model files are still mapped.</summary>
         protected virtual void ReleaseFamilyGraphResources() { }
 
+        /// <summary>
+        /// Frees the device copies of the rank stacks (every rank's slice of a stacked expert weight under tensor parallelism)
+        /// before their weights go. They are kept under the weights' cache keys, GCHandles, which the runtime hands out again to
+        /// the next weights made, and the owner release (<see cref="ModelBase"/>'s, while another model is live) does not list
+        /// them: a model that releases its device memory to run on keeps them, their host bytes gone once uploaded. Left
+        /// behind, a later model's stacks found them as already held under their recycled keys and ran on this model's slices
+        /// of other weights: SharedRuntimeConformanceTests.RankGraphsOnGgmlMatchOneDevice (qwen3vl, a second and a third TP2
+        /// model made beside the first) failed about one class run in eight on a 4x A40, its third model binding 25 to 29 of
+        /// its 36 rank stacks and its tokens off plain greedy's.
+        /// </summary>
+        private void ReleaseRankStackCopies()
+        {
+            if (!IsGgmlBackend || _rankStacks.Count == 0) return;
+            var keys = new System.Collections.Generic.List<IntPtr>();
+            foreach (RankExpertStack stack in _rankStacks.Values)
+                if (stack.KeyIfMade != IntPtr.Zero) keys.Add(stack.KeyIfMade);
+            if (keys.Count > 0)
+                RunWhileOtherGgmlModelsAreIdle(() => GgmlBasicOps.ReleaseHostRanges(Array.Empty<(IntPtr, long)>(), keys));
+        }
+
         private void ReleaseDecoderResources()
         {
             UnregisterDeviceRoomReclaimer();
             ReleaseStepRowBuffers();
             StopHostWarm();
+            ReleaseRankStackCopies();
             foreach (RankExpertStack stack in _rankStacks.Values) stack.Dispose();
             _rankStacks.Clear();
             foreach (Tensor t in AllCacheTensors(_cacheK)) t.Dispose();
