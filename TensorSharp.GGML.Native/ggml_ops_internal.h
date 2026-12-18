@@ -1294,7 +1294,13 @@ namespace tsg
     // read on the device's side.
     void moe_prompt_cold_note(long long device_routes, long long device_experts, long long device_bytes);
     bool host_expert_io_active();
+    // Unregisters the mapping that holds `ptr` (TSGgml_HostExpertIoUnregister: its owner names it).
     void host_expert_io_on_drop(const void* ptr);
+    // Host bytes [begin, end) released by their owner (TSGgml_ReleaseHostRanges; TSGgml_InvalidateHostBuffer names one buffer
+    // by its start, end == begin): a registered mapping goes only where the range is all of it - the mapping itself released.
+    // A range inside a mapping that stays (a weight's device copies dropped, its bytes still mapped) leaves the registration,
+    // whose file and cached experts are still those bytes.
+    void host_expert_io_on_release(std::uintptr_t begin, std::uintptr_t end);
     void host_expert_io_release();
 
     // How a segment boundary's partials are laid out (GraphOp.AllReduce's optional parameters), so the exchange may move less

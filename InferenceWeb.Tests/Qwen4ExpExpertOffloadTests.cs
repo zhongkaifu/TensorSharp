@@ -612,6 +612,59 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             Assert.True(explicitRows[i].AsSpan().SequenceEqual(mapping[i]), $"row {i}: explicitly read PLE rows changed the logits");
     }
 
+    /// <summary>A model that releases what the backend keeps for some of its file's bytes while it serves (GLM-5.3 Flash
+    /// drops its absorbed MLA rows' device copies at load) keeps the file registered for explicit reads: the tier's window
+    /// misses are still read with preads in flight, not copied from the mapping on one thread, and answer as before. The
+    /// release had dropped the whole file's registration (HostExpertIoRegistrationTests). Disposed and loaded again, the model
+    /// leaves no descriptor open on its file.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void TieredExperts_ReleasingBytesInsideTheFile_KeepsWindowReadsExplicit_Metal()
+    {
+        string fixture = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "qwen4exp-release.gguf"), 16);
+        int idle = HostExpertIoRegistrationTests.OpenDescriptorsOf(fixture);
+        float[][] Answer(bool release, out long readBytes)
+        {
+            long before = GgmlBasicOps.HostExpertIoStats().ReadBytes;
+            IntPtr mapping = IntPtr.Zero;
+            float[][] rows = Run(BackendType.GgmlMetal, MoeCpuOffloadConfig.SetAllLayers, Prompt, Steps, model =>
+            {
+                var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
+                Assert.True(q.EnableHostExpertIoForTests(256L << 20), "the mapping could not be registered for explicit reads");
+                // A few fixed slots and a window, so the prompt and the decode steps read window misses.
+                Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 8, q.ExpertCountForTests / 2));
+                mapping = q.MappedRegionsForTests[0].Base;
+                if (release)
+                {
+                    // Bytes inside the file's header: no weight's copy is keyed there, and nothing of the model changes.
+                    GgmlBasicOps.ReleaseHostRanges(new[] { (mapping + 8, 1L) }, Array.Empty<IntPtr>());
+                    GgmlBasicOps.InvalidateHostBuffer(mapping + 16);
+                }
+            }, _ => AssertStillRegistered(mapping, release), fixture);
+            readBytes = GgmlBasicOps.HostExpertIoStats().ReadBytes - before;
+            Assert.Equal(idle, HostExpertIoRegistrationTests.OpenDescriptorsOf(fixture));
+            return rows;
+        }
+        float[][] kept = Answer(false, out long keptBytes);
+        float[][] released = Answer(true, out long releasedBytes);
+        _output.WriteLine($"explicit reads: {keptBytes} bytes, {releasedBytes} after the release");
+        Assert.True(keptBytes > 0, "the tier's window read nothing explicitly");
+        // The counter is the process's (another class's explicit reads may land in it): the release's own run read about as much.
+        Assert.True(releasedBytes * 2 >= keptBytes,
+            $"after a range inside the file was released, {releasedBytes} bytes were read explicitly against {keptBytes} without it");
+        for (int i = 0; i < released.Length; i++)
+            Assert.True(released[i].AsSpan().SequenceEqual(kept[i]), $"row {i}: the release changed the logits");
+    }
+
+    /// <summary>The model file is still registered for explicit reads once the steps ran (TSGgml_HostReadRows reads nothing
+    /// from a mapping that is not).</summary>
+    private static unsafe void AssertStillRegistered(IntPtr mapping, bool released)
+    {
+        var row = new byte[64];
+        fixed (byte* dst = row)
+            Assert.True(GgmlBasicOps.HostReadRows(mapping, row.Length, new[] { 0 }, (IntPtr)dst),
+                $"the model file is no longer registered for explicit reads{(released ? " after a range inside it was released" : "")}");
+    }
+
     /// <summary>A batched verify-width span (here a 4-token prefill) reads up to two window misses a
     /// row in the background while the accelerator computes the routes its slots already hold, then
     /// computes those after a second cut (host_moe_build_hot_part's overlap group). Only the
