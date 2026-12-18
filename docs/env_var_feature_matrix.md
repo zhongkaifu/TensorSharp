@@ -291,7 +291,8 @@ the server or CLI at startup in the same way:
 - `TS_QWEN_VAE_CONV_TILE_BYTES`: a device convolution is split into horizontal bands once
   its im2col estimate passes a fixed 1 GiB.
 - `TS_QWEN_VAE_FUSED_IM2COL_BUDGET`: the whole-VAE graph lowers a convolution to im2col up
-  to a fixed 2 GiB of scratch, and to a direct convolution above that.
+  to a fixed 2 GiB of scratch, and above that to input-channel groups whose im2col fits it
+  (ggml's direct convolution stages F16 on `ggml_metal` and `ggml_cuda`).
 - `TS_QWEN_TE_FUSED`: the text encoder runs its whole trunk as one graph on every GGML
   backend (per operation only when that graph cannot be built), and per operation on `cpu`.
 - `TS_QWEN_TE_CPU_MATMUL`: on `cpu` the text encoder's projections quantize their

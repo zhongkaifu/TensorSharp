@@ -345,15 +345,28 @@ int main(int argc, char** argv)
 
     // F32 fallback must preserve values outside F16's range. CUDA's default
     // multi-query value matmul may narrow both operands before accumulation.
+    // Narrowed to F16, a 70000 value is inf (or clipped to 65504). Not narrowed,
+    // ggml-cuda may still take the product through cuBLAS, whose handle ggml
+    // keeps at CUBLAS_TF32_TENSOR_OP_MATH on Ampere and later: TF32 operands keep
+    // F32's range and 10 explicit mantissa bits, so 70000 may arrive as 70016
+    // (the RTX PRO 4000 Blackwell VM: max|diff| 16; the A40's cuBLAS picks an
+    // F32 kernel for this shape: < 0.05). On CUDA the bound is that rounding of
+    // both operands, 2^-10 of the value; elsewhere the product keeps F32.
     {
         attention_case c; c.name = "explicit F32 value range"; c.kv_type = GGML_TYPE_F32;
         case_data d = make_data(c, rng);
         std::fill(d.q.begin(), d.q.end(), 0.0f);
         std::fill(d.v.begin(), d.v.end(), 70000.0f);
         const run_result r = run_case(gpu, c, d, 0, build_mode::explicit_only);
-        const double diff = max_abs_diff(r.out, reference(c, d, 0));
-        std::printf("gpu  %-42s max|diff| %.3g\n", c.name, diff);
-        check(diff < 0.05, "explicit F32 attention narrowed large values to F16");
+        const std::vector<float> expected = reference(c, d, 0);
+        const double diff = max_abs_diff(r.out, expected);
+        const double bound = is_cuda ? 70000.0 * std::ldexp(1.0, -10) : 0.05;
+        bool beyond_f16 = r.out.size() == expected.size();
+        for (std::size_t i = 0; beyond_f16 && i < r.out.size(); ++i)
+            beyond_f16 = std::isfinite(r.out[i]) && (expected[i] <= 65504.0f || r.out[i] > 65504.0f);
+        std::printf("gpu  %-42s max|diff| %.3g (bound %.3g)\n", c.name, diff, bound);
+        check(beyond_f16, "explicit F32 attention narrowed large values to F16");
+        check(diff < bound, "explicit F32 attention lost precision on large values");
     }
 
     struct gpu_case { attention_case c; bool cuda_has_kernel; };

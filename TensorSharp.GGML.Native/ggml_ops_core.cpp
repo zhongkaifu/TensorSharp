@@ -3215,7 +3215,7 @@ namespace tsg
 
         const int32_t* op = (const int32_t*) node->op_params;
         const int s0 = op[0], s1 = op[1], p0 = op[2], p1 = op[3], d0 = op[4], d1 = op[5];
-        if (s0 != s1 || p0 != p1 || d0 != 1 || d1 != 1) return false;   // square stride/pad only
+        if (!fast_conv_geometry(s0, s1, p0, p1, d0, d1)) return false;   // square stride/pad only
 
         const int kw = (int) kern->ne[0], kh = (int) kern->ne[1];
         const int ic = (int) kern->ne[2], oc = (int) kern->ne[3];
@@ -3305,8 +3305,8 @@ namespace tsg
                 // run_conv_fast's shapes: F16/F32 kernel, F32 activation and result, all contiguous, square stride and pad.
                 const bool takes = kern != nullptr && act != nullptr && (kern->type == GGML_TYPE_F16 || kern->type == GGML_TYPE_F32)
                     && act->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && ggml_is_contiguous(kern)
-                    && ggml_is_contiguous(act) && ggml_is_contiguous(node) && op[0] == op[1] && op[2] == op[3] && op[4] == 1
-                    && op[5] == 1 && act->ne[2] == kern->ne[2] && node->ne[2] == kern->ne[3] && node->ne[3] == act->ne[3];
+                    && ggml_is_contiguous(act) && ggml_is_contiguous(node) && fast_conv_geometry(op[0], op[1], op[2], op[3], op[4], op[5])
+                    && act->ne[2] == kern->ne[2] && node->ne[2] == kern->ne[3] && node->ne[3] == act->ne[3];
                 if (!takes || !tsg_mps_conv2d_tensors_queued(g_backend, node->src[0], node->src[1], node, op[0], op[2]))
                 {
                     // Not one the queued path takes: synchronize and run it as the synchronous loop does.

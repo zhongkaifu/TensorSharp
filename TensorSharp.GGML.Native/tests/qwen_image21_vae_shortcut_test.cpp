@@ -45,6 +45,7 @@ const char* TSGgml_GetLastError();
 void TSGgml_ReleaseReuseComputeBuffers();
 void TSGgml_Shutdown();
 int TSGgml_RecreateBackend();
+long long TSGgml_QwenVaeIm2colBudgetForTests(long long bytes);
 }
 
 namespace {
@@ -109,11 +110,13 @@ TSGgmlQwenVaeDesc descriptor(Feature& input, std::vector<float>& output, const s
     desc.struct_bytes = sizeof(desc);
     return desc;
 }
-// Relative bound on the largest error. CPU and Metal's direct convolution keep F32
-// end to end (2e-6). Upstream ggml-cuda runs F32 GEMMs through cuBLAS with
-// CUBLAS_TF32_TENSOR_OP_MATH (and TF32 MMA for small batches) on Ampere and later,
-// and NVIDIA Vulkan multiplies through F16 cooperative-matrix operands after the
-// native power-of-two rescale; both keep F32's exponent range but round operands to
+// Relative bound on the largest error. CPU and Metal keep F32 end to end (2e-6):
+// MPS F32 where it takes the geometry, otherwise F32 patches times the kernel
+// rows with F32 operands (ggml's own CONV_2D stages F16 on Metal). Upstream
+// ggml-cuda runs F32 GEMMs through cuBLAS with CUBLAS_TF32_TENSOR_OP_MATH
+// (and TF32 MMA for small batches) on Ampere and later, and NVIDIA Vulkan
+// multiplies through F16 cooperative-matrix operands after the native
+// power-of-two rescale; both keep F32's exponent range but round operands to
 // 10-11 mantissa bits (~1e-4 relative here). The bound below still fails an F16
 // clip by several orders of magnitude, and the explicit >65504 checks stay exact.
 double g_relative_tolerance = 2e-6;
@@ -443,12 +446,19 @@ int main(int argc, char** argv) {
         require(TSGgml_RecreateBackend() != 0, "backend recreation failed");
         if (!metal) high_range_convolution_cases(); // recreate vendor handle after teardown
         high_range_matrix_convolution_cases();
+        // A convolution whose F32 patches pass the im2col budget (2 GiB: large images
+        // only) takes its input channels in groups and sums their products. A budget
+        // of one byte takes every channel as its own group at these sizes.
+        const long long budget = TSGgml_QwenVaeIm2colBudgetForTests(1);
+        if (!metal) high_range_convolution_cases();
+        high_range_matrix_convolution_cases();
+        TSGgml_QwenVaeIm2colBudgetForTests(budget);
         TSGgml_Shutdown();
         if (g_fused_high_range_skipped)
             std::printf("SKIP %s: %d fused whole-VAE high-range case(s); TensorSharp runs the per-convolution path on this "
                 "backend (not counted as coverage)\n", backend_name, g_fused_high_range_skipped);
-        std::printf("PASS %s: VAE2.1 shortcuts, %sF32 convolution above the F16 range, scratch release and backend recreation\n",
-            backend_name, metal ? "" : "shape/reuse recovery and ");
+        std::printf("PASS %s: VAE2.1 shortcuts, %sF32 convolution above the F16 range (whole and in input-channel groups), "
+            "scratch release and backend recreation\n", backend_name, metal ? "" : "shape/reuse recovery and ");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

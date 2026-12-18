@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -65,6 +66,8 @@ double median(std::vector<double> values) {
     std::sort(values.begin(), values.end());
     return values[values.size() / 2];
 }
+
+int sparse_kernel_cases = 0;   // cases where ggml-cuda ran the bounded (n_kv_max) kernel
 
 bool check(ggml_backend_t backend, int nt, int nkv, int iterations) {
     // The dimensions, MQA ratio, F16 shared K/V and attention sinks match the
@@ -196,16 +199,23 @@ bool check(ggml_backend_t backend, int nt, int nkv, int iterations) {
         dense_reference.merge(dense_errors[worker]);
         sparse_reference.merge(sparse_errors[worker]);
     }
+    // n_kv_max permits the bounded kernel; it does not select it. ggml-cuda (fattn.cu, ggml v1.1.1) takes it only
+    // where gathering pays off, nkv >= max(4096, 2 x the gathered keys of a tile) on NVIDIA: for nt=256 and 17 that is
+    // past 8192 keys. Elsewhere the hinted node runs the dense kernel and returns the dense graph's output bit for bit,
+    // so it is held to the dense envelope; the tighter one applies where the bounded kernel ran.
+    const bool sparse_kernel = std::memcmp(dense_result.data(), sparse_result.data(),
+                                           dense_result.size() * sizeof(float)) != 0;
+    sparse_kernel_cases += sparse_kernel ? 1 : 0;
     const bool correct = difference.close && difference.relative() < 3e-3 &&
         dense_reference.close && dense_reference.relative() < 3e-3 &&
-        sparse_reference.close && sparse_reference.relative() < 1.5e-3;
-    std::printf("head=%d heads=%d nt=%d nkv=%d bound=%d elements=%zu reference_elements=%zu "
+        (!sparse_kernel || (sparse_reference.close && sparse_reference.relative() < 1.5e-3));
+    std::printf("head=%d heads=%d nt=%d nkv=%d bound=%d elements=%zu reference_elements=%zu kernel=%s "
                 "dense_sparse_max_abs=%.8g dense_sparse_rel_l2=%.8g "
                 "dense_reference_max_abs=%.8g dense_reference_rel_l2=%.8g "
                 "sparse_reference_max_abs=%.8g sparse_reference_rel_l2=%.8g correctness=%s\n",
                 head, heads, nt, nkv, finite_bound, difference.count, dense_reference.count,
-                difference.maximum, difference.relative(), dense_reference.maximum, dense_reference.relative(),
-                sparse_reference.maximum, sparse_reference.relative(), correct ? "pass" : "fail");
+                sparse_kernel ? "bounded" : "dense", difference.maximum, difference.relative(), dense_reference.maximum,
+                dense_reference.relative(), sparse_reference.maximum, sparse_reference.relative(), correct ? "pass" : "fail");
     std::fflush(stdout);
 
     if (iterations > 0) {
@@ -258,5 +268,10 @@ int main(int argc, char ** argv) {
         correct = check(backend, nt, nkv, iterations) && correct;
     }
     ggml_backend_free(backend);
+    // The full run includes nt=1, which takes the bounded kernel at every nkv: a run where it never ran tested nothing.
+    if (sparse_kernel_cases == 0) {
+        std::fprintf(stderr, "%s: the bounded (n_kv_max) kernel never ran\n", only_tokens || only_kv ? "note" : "FAIL");
+        if (!only_tokens && !only_kv) return 1;
+    }
     return correct ? 0 : 1;
 }
