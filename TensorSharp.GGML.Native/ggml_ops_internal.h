@@ -486,6 +486,16 @@ namespace tsg
         g_pending_gpu_work.mark_pending();
     }
 
+    // TS_GGML_PRODUCT_RANGE (a diagnostic, off unless set): every graph runs one node at a time (the node profiler's path,
+    // graph_node_profile_enabled) and, before each MUL_MAT / MUL_MAT_ID, the magnitude of its F32 operands is read back:
+    // the largest |x| of the rows (src1) and of an F32 activation src0, the elements past F16's 65504 and the largest
+    // |sum| of a 32-element block (what a q8_1 quantization of the rows stores in F16), by the step's width as ggml-vulkan
+    // picks its kernel (one row, 2..8 rows: matrix-vector; more: matrix-matrix, F16 operands). Sites are keyed by the
+    // product, its weight's type and shape and what made its rows (through layout ops; "norm" for a normalization's output,
+    // with or without its weight and bias). "1" prints the table to stderr; any other value is a file it rewrites.
+    bool product_range_enabled();
+    ggml_status product_range_compute(ggml_backend_t backend, ggml_cgraph* graph);
+
     // Bumped once per GGML_LOG_LEVEL_ERROR line ggml emits (see
     // filtered_ggml_log), and latched when one of those lines shows up while we
     // are draining an op's GPU work.
@@ -512,6 +522,7 @@ namespace tsg
     // TSGgml_RecreateBackend exists for, and it is the only thing that clears this.
     inline ggml_status compute_graph(ggml_backend_t backend, ggml_cgraph* graph)
     {
+        if (product_range_enabled()) return product_range_compute(backend, graph);
         // ggml-cpu: a compute outside the graph runtime runs on the thread pool for its products' width.
         if (g_backend_type == BACKEND_TYPE_CPU) cpu_pools_select_for(backend, graph);
         const std::uint64_t before = g_ggml_error_count.load(std::memory_order_acquire);
