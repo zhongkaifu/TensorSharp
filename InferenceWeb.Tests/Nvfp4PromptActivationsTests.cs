@@ -97,16 +97,16 @@ public sealed class Nvfp4PromptActivationsTests : IDisposable
     public void DecodeRowsAndVerifyWindowsOnGgmlCudaTakeQ8Activations()
     {
         // Decode rows of one request and of several, and verify windows up to a block drafter's 16 rows: ggml-cuda would run
-        // several requests' windows past 8 rows (two DFlash2 windows of 8 make 16) on its NVFP4 activations.
+        // several requests' windows past 8 rows (two DFlash2 windows of 8 make 16) on the weights' own FP4 activations.
         foreach (int[] counts in new[] { new[] { 1 }, new[] { 1, 1, 1 }, new[] { 8 }, new[] { 8, 8 }, new[] { 8, 8, 8 }, new[] { 16 }, new[] { 1, 16 } })
-            Assert.True(StandardDecoderModel.DecodeRowsTakeQ8Nvfp4Activations(BackendType.GgmlCuda, counts));
+            Assert.True(StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations(BackendType.GgmlCuda, counts));
         // A prompt chunk, alone or beside other requests' decode rows, keeps --nvfp4-prompt-activations.
         foreach (int[] counts in new[] { new[] { 17 }, new[] { 512 }, new[] { 1, 2048 }, new[] { 8, 64 } })
-            Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Nvfp4Activations(BackendType.GgmlCuda, counts));
-        Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Nvfp4Activations(BackendType.GgmlCuda, Array.Empty<int>()));
+            Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations(BackendType.GgmlCuda, counts));
+        Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations(BackendType.GgmlCuda, Array.Empty<int>()));
         // Direct CUDA keeps its own rule (CudaAllocator.Nvfp4MatvecRows); the other backends have no 4-bit activation route.
         foreach (BackendType other in new[] { BackendType.Cuda, BackendType.GgmlMetal, BackendType.GgmlVulkan, BackendType.GgmlCpu, BackendType.Cpu })
-            Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Nvfp4Activations(other, new[] { 8, 8 }));
+            Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations(other, new[] { 8, 8 }));
     }
 
     [Fact]

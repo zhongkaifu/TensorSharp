@@ -5497,11 +5497,11 @@ namespace
         // head never reads its last block's sum, yet the other ranks' reduce needs its partial (and the ranks must cut
         // their graphs at the same boundaries).
         for (ggml_tensor* t : g->tp_partials) ggml_build_forward_expand(g->graph, t);
-        // 8-bit activations for the products of the FP4 types the program names (the model's --nvfp4-prompt-activations q8:
-        // NVFP4 and MXFP4; decode-size steps: NVFP4): ggml's per-op request, which ggml-cuda's product kernels honour on
-        // Blackwell instead of their native NVFP4 or MXFP4 activations (mmq.cu, ggml_cuda_mmq_get_prec_src1, and the fused
-        // gate/up product reads it from both of its products). Every other route quantizes them to 8 bits anyway. A view of
-        // a weight keeps its type, so a row block of one is found too.
+        // 8-bit activations for the products of the FP4 types the program names (NVFP4 and MXFP4 for the model's
+        // --nvfp4-prompt-activations q8 and for the shared decoder's decode-size steps): ggml's per-op request, which
+        // ggml-cuda's product kernels honour on Blackwell instead of their native NVFP4 or MXFP4 activations (mmq.cu,
+        // ggml_cuda_mmq_get_prec_src1, and the fused gate/up product reads it from both of its products). Every other route
+        // quantizes them to 8 bits anyway. A view of a weight keeps its type, so a row block of one is found too.
         if (g->q8_fp4_activations != 0)
             for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
             {

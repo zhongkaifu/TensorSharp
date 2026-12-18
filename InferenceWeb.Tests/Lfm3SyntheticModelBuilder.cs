@@ -31,6 +31,9 @@ internal sealed class Lfm3SyntheticModelBuilder
     /// <summary>The FFN projections as NVFP4 with per-tensor .scale (and unused .input_scale) sidecars, as LiquidAI's NVFP4
     /// checkpoint ships them.</summary>
     public bool Nvfp4Ffn { get; init; }
+    /// <summary>The FFN projections as MXFP4 blocks of their values (<see cref="Mxfp4"/>; gpt-oss's expert format, no
+    /// sidecars).</summary>
+    public bool Mxfp4Ffn { get; init; }
     /// <summary>An untied output.weight (the real checkpoints tie the head to token_embd).</summary>
     public bool UntiedOutput { get; init; }
     /// <summary>Rotated pairs of the full layers (rope_freqs ones; the rest 1e30).</summary>
@@ -135,6 +138,11 @@ internal sealed class Lfm3SyntheticModelBuilder
                 tensors.Add(new Tensor { Name = stem + ".input_scale", Dims = new ulong[] { 1 }, Data = new[] { 0.125f } });
                 continue;
             }
+            if (Mxfp4Ffn && ffn)
+            {
+                tensors.Add(Mxfp4(x));
+                continue;
+            }
             x.Type = WeightType;
             tensors.Add(x);
         }
@@ -173,6 +181,38 @@ internal sealed class Lfm3SyntheticModelBuilder
                 }
             }
         return new Tensor { Name = x.Name, Dims = x.Dims, Type = (GgmlType)40, RawBlocks = raw };
+    }
+
+    /// <summary>
+    /// <paramref name="x"/> as MXFP4 blocks (32 values: an E8M0 exponent byte e, then 16 bytes of E2M1 codes; ggml's
+    /// dequantize_row_mxfp4 reads value = kvalues_mxfp4[code] * 2^(e - 128), value j of a block the low nibble of byte j for
+    /// j &lt; 16 and the high nibble of byte j - 16), each code the nearest to its value at the smallest exponent whose largest
+    /// code (12) reaches the block's largest magnitude.
+    /// </summary>
+    public static Tensor Mxfp4(Tensor x)
+    {
+        const int block = 32, bytes = 17;
+        int[] kvalues = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+        if (x.Data.Length % block != 0)
+            throw new ArgumentException($"MXFP4 rows need a multiple of {block} values: '{x.Name}'.");
+        var raw = new byte[x.Data.Length / block * bytes];
+        for (int b = 0; b < x.Data.Length / block; b++)
+        {
+            float max = 0;
+            for (int j = 0; j < block; j++) max = Math.Max(max, Math.Abs(x.Data[b * block + j]));
+            int e = max == 0 ? 1 : Math.Clamp(128 + (int)MathF.Ceiling(MathF.Log2(max / 12f)), 1, 254);
+            raw[b * bytes] = (byte)e;
+            float scale = MathF.ScaleB(1f, e - 128);
+            for (int j = 0; j < block; j++)
+            {
+                float v = x.Data[b * block + j] / scale;
+                int best = 0;
+                for (int c = 1; c < 16; c++)
+                    if (Math.Abs(kvalues[c] - v) < Math.Abs(kvalues[best] - v)) best = c;
+                raw[b * bytes + 1 + j % (block / 2)] |= (byte)(j < block / 2 ? best : best << 4);
+            }
+        }
+        return new Tensor { Name = x.Name, Dims = x.Dims, Type = GgmlType.MXFP4, RawBlocks = raw };
     }
 
     /// <summary>ggml_ue4m3_to_fp32 without its final halving: (1 + m / 8) * 2^(e - 7), or m * 2^-9 at e = 0.</summary>
