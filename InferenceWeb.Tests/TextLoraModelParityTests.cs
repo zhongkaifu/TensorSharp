@@ -369,12 +369,14 @@ public sealed class TextLoraModelParityTests : IDisposable
     // with the region opened the FFN deltas were dropped (LoRA-vs-merged 3.4..5.0, the adapter's whole effect). With it
     // unopened, LoRA-vs-merged measured 1.5e-5 at this prompt on an A40, where with no adapter the base and an F32 copy of
     // its BF16 weights differ by 1.7e-5; the adapter moves the logits by 2.9 to 4.3. The decode steps hold to 1e-4: eight
-    // prompts (this one with its tokens shifted 0..7) read 8e-7 to 5.3e-6 on an RTX PRO 4000 Blackwell, F32 and BF16 alike.
-    // The prefill step's logits read 1.3e-5 to 2.2e-4 (BF16) and 2.2e-5 to 2.7e-4 (F32, pedantic F32 products) there, the
+    // prompts (this one with its tokens shifted 0..7) read 8e-7 to 5.3e-6 on an RTX PRO 4000 Blackwell and an A40, F32 and
+    // BF16 alike. The prefill step's logits read 1.3e-5 to 2.2e-4 (BF16) and 2.2e-5 to 2.7e-4 (F32, pedantic F32 products)
+    // on the Blackwell, 2.8e-5 to 3.4e-4 and 2.2e-5 to 3.7e-4 on the A40 (two of eight prompts past 1e-4 on each), the
     // same bits run to run: the adapted step adds the products B (A x) to W x where the twin multiplies W + B A, equal
     // values whose last bits differ, and the prompt step's 16-bit stages round some of them to the other side (its flash
     // attention, for one, multiplies F16 queries and probabilities, which no cached row keeps), while the rows the decode
-    // steps read back agree. The prefill holds to 1e-3: still 2,900 times below what the adapter moves.
+    // steps read back agree. The prefill holds to 1e-3 (2.7 times the worst of those 32), still 2,900 times below what the
+    // adapter moves.
     [CudaTheory]
     [InlineData("F32", 1e-4f, 1e-3f)]
     [InlineData("BF16", 1e-4f, 1e-3f)]
