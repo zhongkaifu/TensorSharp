@@ -8,17 +8,27 @@
 #include <vector>
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#define TSG_PAIRED_DOT_SSE2 1
 #endif
 
 namespace {
-#if defined(__aarch64__)
 float paired_f32_dot(const float * a, const float * b, int count) {
     // Keep neighboring products in the same accumulator, as the owned CUDA
     // kernel does. Separating alternating signs into SIMD lanes can build
     // large same-sign partials and discard small F32 source residuals before
     // the final cancellation (e.g. [3 + 2^-16, -3] repeated 2048 times).
-    float32x4_t sums[4] = {vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)};
+    // ggml's own F32 dot (vec_dot_f32) does separate them on x86: on AVX2
+    // (four accumulators of eight lanes) a 4096-value [3 + 2^-16, -3] row
+    // gives each lane 128 same-sign products, partials near 384 whose F32
+    // spacing (2^-15) drops the 2^-16 residuals. Every architecture takes the same
+    // pairing: lane l of accumulator j adds products 8j+2l and 8j+2l+1 of
+    // each 32-value block, and the four accumulators and their lanes are
+    // summed in the same order.
     int i = 0;
+#if defined(__aarch64__)
+    float32x4_t sums[4] = {vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)};
     for (; i + 31 < count; i += 32) {
         for (int j = 0; j < 4; ++j) {
             const auto x = vmulq_f32(vld1q_f32(a + i + 8*j), vld1q_f32(b + i + 8*j));
@@ -27,10 +37,39 @@ float paired_f32_dot(const float * a, const float * b, int count) {
         }
     }
     double total = vaddvq_f32(vaddq_f32(vaddq_f32(sums[0], sums[1]), vaddq_f32(sums[2], sums[3])));
+#elif defined(TSG_PAIRED_DOT_SSE2)
+    __m128 sums[4] = {_mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps()};
+    for (; i + 31 < count; i += 32) {
+        for (int j = 0; j < 4; ++j) {
+            const __m128 x = _mm_mul_ps(_mm_loadu_ps(a + i + 8*j), _mm_loadu_ps(b + i + 8*j));
+            const __m128 y = _mm_mul_ps(_mm_loadu_ps(a + i + 8*j + 4), _mm_loadu_ps(b + i + 8*j + 4));
+            // (x0+x1, x2+x3, y0+y1, y2+y3), NEON's vpaddq_f32 in SSE2.
+            const __m128 pairs = _mm_add_ps(_mm_shuffle_ps(x, y, _MM_SHUFFLE(2, 0, 2, 0)),
+                                            _mm_shuffle_ps(x, y, _MM_SHUFFLE(3, 1, 3, 1)));
+            sums[j] = _mm_add_ps(sums[j], pairs);
+        }
+    }
+    float lanes[4];
+    _mm_storeu_ps(lanes, _mm_add_ps(_mm_add_ps(sums[0], sums[1]), _mm_add_ps(sums[2], sums[3])));
+    double total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+#else
+    float sums[4][4] = {};
+    for (; i + 31 < count; i += 32) {
+        for (int j = 0; j < 4; ++j) {
+            for (int l = 0; l < 4; ++l) {
+                const int k = i + 8*j + 2*l;
+                const float first = a[k] * b[k], second = a[k + 1] * b[k + 1];
+                sums[j][l] += first + second;
+            }
+        }
+    }
+    float lanes[4];
+    for (int l = 0; l < 4; ++l) lanes[l] = (sums[0][l] + sums[1][l]) + (sums[2][l] + sums[3][l]);
+    double total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+#endif
     for (; i < count; ++i) total += double(a[i]) * b[i];
     return float(total);
 }
-#endif
 
 float read_weight(const ggml_tensor * t, size_t offset) {
     const auto * p = static_cast<const char *>(t->data) + offset;
@@ -56,9 +95,6 @@ void compute_cpu(ggml_tensor * dst, int ith, int nth, void * userdata) {
     const int64_t count = ggml_nelements(dst);
     const bool vector_dot = a->type == GGML_TYPE_F32 && a->nb[0] == sizeof(float)
         && b->nb[0] == sizeof(float) && a->ne[0] <= INT_MAX;
-#if !defined(__aarch64__)
-    const auto dot = ggml_get_type_traits_cpu(GGML_TYPE_F32)->vec_dot;
-#endif
     // Keep each worker's rows adjacent. Interleaving individual outputs makes
     // workers repeatedly invalidate one another's output cache lines.
     const int64_t first = count * ith / nth, end = count * (ith + 1) / nth;
@@ -91,15 +127,8 @@ void compute_cpu(ggml_tensor * dst, int ith, int nth, void * userdata) {
             quant_traits->vec_dot(int(a->ne[0]), &value, 0, static_cast<const char *>(a->data) + ao, 0,
                 quant_input.data(), 0, 1);
         } else if (vector_dot) {
-#if defined(__aarch64__)
             value = paired_f32_dot(reinterpret_cast<const float *>(static_cast<const char *>(a->data) + ao),
                 reinterpret_cast<const float *>(static_cast<const char *>(b->data) + bo), int(a->ne[0]));
-#else
-            // Reuse ggml's public CPU SIMD dot primitive without narrowing
-            // either source. Its architecture dispatch stays upstream-owned.
-            dot(int(a->ne[0]), &value, 0, static_cast<const char *>(a->data) + ao, 0,
-                static_cast<const char *>(b->data) + bo, 0, 1);
-#endif
         } else {
             // Unusual strides and mixed weight formats use the portable
             // reference path with an extended accumulator.
