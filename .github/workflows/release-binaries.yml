@@ -809,12 +809,16 @@ jobs:
           V: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
+          # ggml's newest release, resolved here so the image's native layer rebuilds when a new one appears.
+          bash eng/fetch-ggml.sh
+          ggml_commit="$(git -C ExternalProjects/ggml rev-parse HEAD)"
           docker buildx build --builder "${{ steps.gb10-builder.outputs.name }}" \
             --progress=plain --platform linux/arm64 \
             -f eng/Dockerfile.gb10 \
             --build-arg SOURCE_REVISION="$GITHUB_SHA" \
             --build-arg RELEASE_VERSION="$V" \
             --build-arg GGML_BUILD_JOBS=2 \
+            --build-arg GGML_REF="$ggml_commit" \
             --target artifacts --output type=local,dest=artifacts/gb10 .
 
       - name: Verify and name GB10 release assets

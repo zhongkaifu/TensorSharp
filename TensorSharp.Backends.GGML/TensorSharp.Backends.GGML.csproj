@@ -57,8 +57,10 @@
   </ItemGroup>
   <!-- Native sources whose change should trigger a native rebuild. The globs are
        single-level so they do not descend into the build*/ output dirs, the tests/
-       subdir, or the upstream ggml checkout (ExternalProjects/ggml). Changing the
-       pinned ggml ref is a deliberate action; clean the build dir to pick it up. -->
+       subdir, or the upstream ggml checkout (ExternalProjects/ggml). The checkout is
+       represented by its root CMakeLists.txt, which states the ggml version: every
+       release changes it, so the release FetchGgmlSources moves the checkout to
+       rebuilds the library (git rewrites only the files a fetch changes). -->
   <ItemGroup>
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/*.cpp" />
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/*.h" />
@@ -74,6 +76,7 @@
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/tsm/kernels/*.metal" />
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/../TensorSharp.Backends.Cuda/native/kernels/tensorsharp_graph_qsa_attention.cuh" />
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/CMakeLists.txt" />
+    <GgmlNativeSource Include="$(GgmlNativeSourceDir)/../ExternalProjects/ggml/CMakeLists.txt" />
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/*.cmake" />
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/$(GgmlNativeBuildScript)" Condition="'$(GgmlNativeBuildScript)' != ''" />
     <!-- The build script defers to these helper scripts (VS discovery, ggml
@@ -95,7 +98,17 @@
        incremental check. A changed config bumps it past the binary, forcing a
        rebuild — this is what makes toggling CUDA on/off rebuild a binary whose
        sources are otherwise unchanged. -->
-  <Target Name="_PrepareGgmlNativeIncremental" Condition="'$(GgmlNativeBuildScript)' != ''">
+  <!-- Builds take ggml's newest release (eng/fetch-ggml.{sh,ps1}; TENSORSHARP_GGML_GIT_REF pins one), so the fetch runs on
+       every build, before the incremental check below: an unchanged checkout leaves the native build skipped, a new
+       release rebuilds it. TENSORSHARP_GGML_NO_UPDATE=1 keeps the checkout on disk (offline and A/B builds). -->
+  <Target Name="FetchGgmlSources"
+          Condition="'$(GgmlNativeBuildScript)' != '' And '$(TensorSharpSkipGgmlNative)' != 'true' And '$(TENSORSHARP_GGML_NATIVE_SKIP)' != 'true' And '$(TargetPlatformIdentifier)' != 'ios' And '$(TENSORSHARP_GGML_NO_UPDATE)' != '1' And '$(TENSORSHARP_GGML_NO_UPDATE)' != 'ON' And '$(TENSORSHARP_GGML_NO_UPDATE)' != 'on' And '$(TENSORSHARP_GGML_NO_UPDATE)' != 'On' And '$(TENSORSHARP_GGML_NO_UPDATE)' != 'true' And '$(TENSORSHARP_GGML_NO_UPDATE)' != 'TRUE' And '$(TENSORSHARP_GGML_NO_UPDATE)' != 'True' And '$(TENSORSHARP_GGML_NO_UPDATE)' != 'yes' And '$(TENSORSHARP_GGML_NO_UPDATE)' != 'YES' And '$(TENSORSHARP_GGML_NO_UPDATE)' != 'Yes'">
+    <Exec Condition="$([MSBuild]::IsOSPlatform('Windows'))"
+          Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(GgmlNativeSourceDir)/../eng/fetch-ggml.ps1&quot;" />
+    <Exec Condition="!$([MSBuild]::IsOSPlatform('Windows'))"
+          Command="bash &quot;$(GgmlNativeSourceDir)/../eng/fetch-ggml.sh&quot;" />
+  </Target>
+  <Target Name="_PrepareGgmlNativeIncremental" DependsOnTargets="FetchGgmlSources" Condition="'$(GgmlNativeBuildScript)' != ''">
     <PropertyGroup>
       <_GgmlNativeConfigKey>cuda=$(TENSORSHARP_GGML_NATIVE_ENABLE_CUDA);vulkan=$(TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN);cudacxx=$(CUDACXX);cudapath=$(CUDA_PATH);cudahome=$(CUDA_HOME);archs=$(TENSORSHARP_GGML_NATIVE_CUDA_ARCHITECTURES)</_GgmlNativeConfigKey>
       <_GgmlNativeConfigStamp>$(IntermediateOutputPath)$(GgmlNativeConfigStampName)</_GgmlNativeConfigStamp>
