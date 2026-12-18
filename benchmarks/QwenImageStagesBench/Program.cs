@@ -27,6 +27,8 @@ static void Usage()
     Console.Error.WriteLine("vision <mmproj.gguf> <cpu|ggml_cpu> <outPrefix> [--image png] [--size WxH] [--reps N]");
     Console.Error.WriteLine("compare <reference.f32> <actual.f32> [--image]              cosine, relL2, max error (PSNR for [0,1] images)");
     Console.Error.WriteLine("vattn [patches=4096] [reps=3] [avx512|avx2|portable|all]     vision attention kernel (16 heads x 72) alone");
+    Console.Error.WriteLine("vae-synth <ggml_metal|ggml_cuda|ggml_vulkan|ggml_cpu> <W> <H> [--reps N]   QwenImage21Vae decode on seeded");
+    Console.Error.WriteLine("     synthetic weights at the real 2.1 shapes (no checkpoint); rep 0 is warm-up, the rest are timed");
 }
 
 static string Opt(string[] a, string name, string fallback)
@@ -180,6 +182,46 @@ switch (args[0])
             timings, peakWorkingSetMb = PeakMb(), peakPrivateMb = PeakPrivateMb(), pool = VaeFeaturePool.Enabled, output = prefix });
         Console.WriteLine(json);
         if (ggml) { GgmlBasicOps.ReleaseReuseComputeBuffers(); GgmlBasicOps.ClearHostBufferCache(); GgmlBasicOps.Shutdown(); }
+        return 0;
+    }
+    case "vae-synth":
+    {
+        // The production decode (QwenImage21Vae: the whole-VAE graph on ggml_cuda/ggml_metal, per convolution on
+        // ggml_cpu/ggml_vulkan) at the real 2.1 shapes, weights seeded instead of read from a checkpoint. Timing and the
+        // convolution route only: the values are not a real image. TS_VAE_MPS_CONV / TS_VAE_CUDNN_CONV pick the route
+        // as in production; TS_GGML_NODE_PROFILE=1 counts vendor convolutions and ggml fallbacks.
+        var backendType = args[1] switch
+        {
+            "ggml_metal" => BackendType.GgmlMetal,
+            "ggml_cuda" => BackendType.GgmlCuda,
+            "ggml_vulkan" => BackendType.GgmlVulkan,
+            "ggml_cpu" => BackendType.GgmlCpu,
+            _ => throw new ArgumentException("backend: ggml_metal|ggml_cuda|ggml_vulkan|ggml_cpu"),
+        };
+        int width = int.Parse(args[2]), height = int.Parse(args[3]);
+        int reps = int.Parse(Opt(args, "--reps", "4"));
+        var store = new SyntheticVae21Store(20261218);
+        using var vae = new QwenImage21Vae(store, backendType);
+        var latent = new VaeLatent(64, height / 16, width / 16, PhiloxNoise.Draw(checked(width / 16 * (height / 16) * 64), 42));
+        var seconds = new List<double>();
+        for (int rep = 0; rep < reps; rep++)
+        {
+            var watch = Stopwatch.StartNew();
+            RgbImage decoded = vae.Decode(latent);
+            double elapsed = watch.Elapsed.TotalSeconds;
+            float[] rgba = Rgba(decoded);
+            int nonFinite = rgba.Count(v => !float.IsFinite(v));
+            byte[] bytes = new byte[rgba.Length * sizeof(float)];
+            Buffer.BlockCopy(rgba, 0, bytes, 0, bytes.Length);
+            string md5 = Convert.ToHexString(System.Security.Cryptography.MD5.HashData(bytes))[..12];
+            if (rep > 0) seconds.Add(elapsed);
+            Console.WriteLine(JsonSerializer.Serialize(new { rep, warm = rep == 0, decodeSeconds = elapsed, nonFinite, md5 }));
+        }
+        seconds.Sort();
+        json = JsonSerializer.Serialize(new { scenario = "vae-synth", backend = args[1], width, height, timed = seconds.Count,
+            medianSeconds = seconds.Count > 0 ? seconds[seconds.Count / 2] : double.NaN, peakWorkingSetMb = PeakMb() });
+        Console.WriteLine(json);
+        GgmlBasicOps.ReleaseReuseComputeBuffers(); GgmlBasicOps.ClearHostBufferCache(); GgmlBasicOps.Shutdown();
         return 0;
     }
     case "text":
@@ -497,5 +539,87 @@ static class ConvBench
                 for (int ox = 0; ox < y.W; ox++)
                     y.D[(c * y.H + oy) * y.W + ox] = x.D[(c * x.H + oy / 2) * x.W + ox / 2];
         return y;
+    }
+}
+
+// The Qwen-Image-2.1 RGBA VAE's tensors at their real shapes (QwenImage21CompanionValidation.ValidateVae and the
+// decoder/encoder topology QwenImageVaeGraph builds), seeded uniform values: convolutions scaled by 1.5/sqrt(fan-in),
+// norm gammas near 1. Timing only; the decoded values mean nothing.
+sealed class SyntheticVae21Store : IFloatTensorStore
+{
+    private static readonly int[] DecoderIn = { 1152, 1152, 1152, 576, 288 }, DecoderOut = { 1152, 1152, 576, 288, 144 };
+    private static readonly int[] EncoderIn = { 96, 96, 192, 384, 768 }, EncoderOut = { 96, 192, 384, 768, 768 };
+    private readonly Dictionary<string, (long[] Shape, int Seed, float Scale, float Offset)> _tensors = new();
+    private int _next;
+
+    public SyntheticVae21Store(int seed)
+    {
+        _next = seed;
+        Conv("conv2", 64, 64, 1, causal: true);
+        Conv("decoder.conv1", DecoderIn[0], 64, 3, causal: true);
+        Middle("decoder", DecoderIn[0]);
+        for (int s = 0; s < 5; s++)
+        {
+            string p = $"decoder.upsamples.{s}.upsamples";
+            Residual(p + ".0", DecoderIn[s], DecoderOut[s]);
+            Residual(p + ".1", DecoderOut[s], DecoderOut[s]);
+            Residual(p + ".2", DecoderOut[s], DecoderOut[s]);
+            if (s < 4) Conv(p + ".3.resample.1", DecoderOut[s], DecoderOut[s], 3, causal: false);
+        }
+        Gamma("decoder.head.0.gamma", DecoderOut[4], 4);
+        Conv("decoder.head.2", 4, DecoderOut[4], 3, causal: true);
+        Conv("encoder.conv1", EncoderIn[0], 4, 3, causal: true);
+        for (int s = 0; s < 5; s++)
+        {
+            string p = $"encoder.downsamples.{s}.downsamples";
+            Residual(p + ".0", EncoderIn[s], EncoderOut[s]);
+            Residual(p + ".1", EncoderOut[s], EncoderOut[s]);
+            if (s < 4) Conv(p + ".2.resample.1", EncoderOut[s], EncoderOut[s], 3, causal: false);
+        }
+        Middle("encoder", EncoderOut[4]);
+        Gamma("encoder.head.0.gamma", EncoderOut[4], 4);
+        Conv("encoder.head.2", 128, EncoderOut[4], 3, causal: true);
+        Conv("conv1", 128, 128, 1, causal: true);
+    }
+
+    private void Add(string name, long[] shape, float scale, float offset = 0f) => _tensors[name] = (shape, _next++, scale, offset);
+
+    private void Conv(string prefix, int oc, int ic, int k, bool causal)
+    {
+        Add(prefix + ".weight", causal ? new long[] { oc, ic, 1, k, k } : new long[] { oc, ic, k, k }, 1.5f / MathF.Sqrt(ic * k * k));
+        Add(prefix + ".bias", new long[] { oc }, 0.1f);
+    }
+
+    private void Gamma(string name, int c, int rank) => Add(name, rank == 4 ? new long[] { c, 1, 1, 1 } : new long[] { c, 1, 1 }, 0.2f, 1f);
+
+    private void Residual(string prefix, int ic, int oc)
+    {
+        Gamma(prefix + ".residual.0.gamma", ic, 4);
+        Conv(prefix + ".residual.2", oc, ic, 3, causal: true);
+        Gamma(prefix + ".residual.3.gamma", oc, 4);
+        Conv(prefix + ".residual.6", oc, oc, 3, causal: true);
+        if (ic != oc) Conv(prefix + ".shortcut", oc, ic, 1, causal: true);
+    }
+
+    private void Middle(string side, int c)
+    {
+        Residual(side + ".middle.0", c, c);
+        Gamma(side + ".middle.1.norm.gamma", c, 3);
+        Conv(side + ".middle.1.to_qkv", 3 * c, c, 1, causal: false);
+        Conv(side + ".middle.1.proj", c, c, 1, causal: false);
+        Residual(side + ".middle.2", c, c);
+    }
+
+    public bool HasTensor(string name) => _tensors.ContainsKey(name);
+    public long[] TensorShape(string name) => _tensors.TryGetValue(name, out var t) ? t.Shape : Array.Empty<long>();
+    public float[] ReadFloat32(string name)
+    {
+        var t = _tensors[name];
+        long n = 1;
+        foreach (long d in t.Shape) n *= d;
+        var rng = new Random(t.Seed);
+        var v = new float[n];
+        for (long i = 0; i < n; i++) v[i] = t.Offset + (float)(rng.NextDouble() * 2 - 1) * t.Scale;
+        return v;
     }
 }
