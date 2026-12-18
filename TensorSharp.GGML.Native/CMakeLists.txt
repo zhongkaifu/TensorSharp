@@ -569,7 +569,9 @@ endif()
 # ggml-cuda archive too; a NO_VMM build never calls it. Windows builds have no
 # NCCL, so there the file only supplies the no-op NCCL policy.
 function(tsg_add_cuda_vmm_peer_guard target)
-    target_sources(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ggml_ops_cuda_vmm_peer_guard.cpp")
+    # The guard maps ggml device indices to GPUs with tsg::cuda_device_ordinal (tsg_cuda_device_ordinal.cu).
+    target_sources(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ggml_ops_cuda_vmm_peer_guard.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsg_cuda_device_ordinal.cu")
     target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src")

@@ -736,11 +736,6 @@ namespace
 #endif // !defined(_WIN32)
 } // namespace
 
-int cuda_device_ordinal(int device)
-{
-    return tsg_cuda_ordinal(device);
-}
-
 // Behavioural pre-flight of CUDA peer copies on the given devices. Returns 1
 // when every pair that advertises P2P actually delivers the bytes, 0 when the
 // advertisement is a lie (caller should disable P2P for NCCL before any
