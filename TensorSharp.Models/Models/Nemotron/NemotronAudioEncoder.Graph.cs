@@ -165,8 +165,9 @@ public sealed partial class NemotronAudioEncoder
         x = Linear(b, x, "sound_projection.linear1.weight", Bias("sound_projection.linear1"));
         x = b.Relu(x);
         x = b.Mul(x, x);
-        // A square: not normalized. ggml_cuda takes it as an exact F32 product (_productPrecision); an executor whose products of
-        // several rows read F32 operands as F16 (ggml-vulkan) takes it through HalfSafeRows. The two never apply together.
+        // A square: not normalized. An all-F32 companion on ggml_cuda takes it as an exact F32 product (_productPrecision); an
+        // executor whose products of several rows read F32 operands as F16 (ggml-vulkan) takes it through HalfSafeRows. The two
+        // never apply together.
         return _productPrecision != 0
             ? Linear(b, x, "sound_projection.linear2.weight", Bias("sound_projection.linear2"))
             : b.UnnormalizedLinear(x, "sound_projection.linear2.weight", Bias("sound_projection.linear2"));
