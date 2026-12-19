@@ -195,10 +195,12 @@ DIFFUSION_STEPS=48 DIFFUSION_MAX_BATCH=2 \
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ~/work/model/diffusiongemma-26B-A4B-it-Q4_K_M.gguf \
     --mmproj ~/work/model/model-00011-of-00011.safetensors --backend ggml_metal
 
-# Override the default token budget (default 20000). It applies to every
-# endpoint — Web UI, Ollama and OpenAI — whenever a request omits max_tokens /
-# num_predict. Once set with --max-tokens (or MAX_TOKENS) it also caps requests
-# that ask for more; the built-in 20000 default does not.
+# Set a default token budget. Without --max-tokens (or MAX_TOKENS) there is none:
+# a request that omits max_tokens / num_predict runs until the model ends it or
+# the context window is full, with no thinking budget, and reserves its KV as it
+# generates. With --max-tokens it applies to every endpoint — Web UI, Ollama,
+# OpenAI and Anthropic — whenever a request omits a limit, and also caps
+# requests that ask for more.
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ~/work/model/Qwen3.5-9B-Q8_0.gguf --backend ggml_metal --max-tokens 4096
 ```
 
@@ -2654,7 +2656,7 @@ process-wide lock.
 
 | Parameter          | Type    | Default | Description                            |
 | ------------------ | ------- | ------- | -------------------------------------- |
-| `num_predict`      | int     | `--max-tokens` (20000) | Maximum tokens to generate |
+| `num_predict`      | int     | `--max-tokens`, else none (the context window) | Maximum tokens to generate |
 | `temperature`      | float   | 0.8     | Sampling temperature (0 = greedy)      |
 | `top_k`            | int     | 40      | Top-K filtering (0 = disabled)         |
 | `top_p`            | float   | 0.9     | Nucleus sampling threshold             |
@@ -2682,7 +2684,7 @@ the request.
 
 | Parameter           | Type        | Default | Description                        |
 | ------------------- | ----------- | ------- | ---------------------------------- |
-| `max_tokens`        | int         | `--max-tokens` (20000) | Maximum tokens to generate; `max_completion_tokens` also accepted; capped by `--max-tokens` only when that flag or `MAX_TOKENS` was set |
+| `max_tokens`        | int         | `--max-tokens`, else none (the context window) | Maximum tokens to generate; `max_completion_tokens` also accepted; capped by `--max-tokens` only when that flag or `MAX_TOKENS` was set |
 | `temperature`       | float       | 0.8     | Sampling temperature               |
 | `top_p`             | float       | 0.9     | Nucleus sampling threshold         |
 | `top_k`             | int         | 40      | Non-standard: Top-K filtering (0 = disabled) |

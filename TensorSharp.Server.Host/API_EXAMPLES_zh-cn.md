@@ -161,10 +161,11 @@ DIFFUSION_STEPS=48 DIFFUSION_MAX_BATCH=2 \
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ~/work/model/diffusiongemma-26B-A4B-it-Q4_K_M.gguf \
     --mmproj ~/work/model/model-00011-of-00011.safetensors --backend ggml_metal
 
-# 覆盖默认 token 预算（默认 20000）。它对每个端点都生效 —— Web UI、Ollama
-# 与 OpenAI —— 只要请求省略了 max_tokens / num_predict 就采用该值。一旦通过
-# --max-tokens（或 MAX_TOKENS）设置，它还会把要得更多的请求钳制到该值；
-# 内置的 20000 默认值不会钳制。
+# 设置默认 token 预算。不传 --max-tokens（或 MAX_TOKENS）时没有默认上限：
+# 省略 max_tokens / num_predict 的请求会一直生成，直到模型自己结束或上下文
+# 窗口写满，也不设思考预算，并随生成逐步预留 KV。传了 --max-tokens 后，
+# 它对每个端点（Web UI、Ollama、OpenAI 与 Anthropic）中省略上限的请求生效，
+# 并把要得更多的请求钳制到该值。
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ~/work/model/Qwen3.5-9B-Q8_0.gguf --backend ggml_metal --max-tokens 4096
 ```
 
@@ -2304,7 +2305,7 @@ camelCase 和 snake_case 两种拼写（两者同时出现时以 camelCase 为�
 
 | 参数               | 类型    | 默认值  | 描述                                   |
 | ------------------ | ------- | ------- | -------------------------------------- |
-| `num_predict`      | int     | `--max-tokens`（20000） | 生成的最大 token 数 |
+| `num_predict`      | int     | `--max-tokens`，未设置则无上限（上下文窗口） | 生成的最大 token 数 |
 | `temperature`      | float   | 0.8     | 采样温度（0 = 贪心）                   |
 | `top_k`            | int     | 40      | Top-K 过滤（0 = 关闭）                 |
 | `top_p`            | float   | 0.9     | 核采样阈值                             |
@@ -2328,7 +2329,7 @@ camelCase 和 snake_case 两种拼写（两者同时出现时以 camelCase 为�
 
 | 参数                | 类型        | 默认值  | 描述                                |
 | ------------------- | ----------- | ------- | ----------------------------------- |
-| `max_tokens`        | int         | `--max-tokens`（20000） | 生成的最大 token 数；同时接受 `max_completion_tokens`；只有设置了 `--max-tokens` 或 `MAX_TOKENS` 时才会被其钳制 |
+| `max_tokens`        | int         | `--max-tokens`，未设置则无上限（上下文窗口） | 生成的最大 token 数；同时接受 `max_completion_tokens`；只有设置了 `--max-tokens` 或 `MAX_TOKENS` 时才会被其钳制 |
 | `temperature`       | float       | 0.8     | 采样温度                            |
 | `top_p`             | float       | 0.9     | 核采样阈值                          |
 | `top_k`             | int         | 40      | 非标准：Top-K 过滤（0 = 关闭）      |

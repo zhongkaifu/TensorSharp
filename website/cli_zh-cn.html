@@ -295,7 +295,7 @@ dotnet run --project TensorSharp.Cli/TensorSharp.Cli.csproj -- \
   <table>
     <thead><tr><th>选项</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>最大生成 token 数（默认：100）。</td></tr>
+      <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>最大生成 token 数（默认：无上限：生成直到模型结束或上下文窗口写满，不设思考预算；<code>--test</code>、<code>--bench-kvcache</code>、<code>--multi-turn-test</code> 与 DiffusionGemma 的块数仍用 100）。</td></tr>
       <tr><td><code>--backend &lt;type&gt;</code></td><td>计算后端：<code>cpu</code>、<code>cuda</code>、<code>mlx</code>、<code>ggml_cpu</code>、<code>ggml_metal</code>、<code>ggml_cuda</code>、<code>ggml_vulkan</code>（默认：<code>ggml_cpu</code>）。</td></tr>
       <tr><td><code>--gpu-device &lt;N&gt;</code></td><td><code>ggml_vulkan</code> 后端在多 GPU 主机上使用的 Vulkan 设备索引（默认：0；环境变量 <code>TS_GGML_VULKAN_DEVICE</code>）。</td></tr>
       <tr><td><code>--list-gpus</code></td><td>列出 ggml-vulkan 可见的 Vulkan 设备（索引 + 显卡名称）后退出。</td></tr>
