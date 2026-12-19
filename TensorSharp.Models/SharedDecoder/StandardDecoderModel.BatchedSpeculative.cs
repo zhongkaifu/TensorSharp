@@ -307,6 +307,7 @@ namespace TensorSharp.Models
                 CaptureFinal = !HasBlockFeatures && featuresOut != null,
                 RecurrentSnapshots = VerifyKeepsStateWindows && window > 1,
                 InitialVerifySnapshotCapacity = capacity,
+                RowSteps = RowInvariantSteps,
                 FollowDraft = follow,
                 DraftRows = follow != DraftFollow.None ? PrepareDraftFollow(slots[0], flat, media: false) : null,
             };
@@ -385,6 +386,7 @@ namespace TensorSharp.Models
                 CaptureTail = tail,
                 // A unified step: prompt chunks and decode tokens, as the plain unified step marks them.
                 PromptChunks = MarksPromptChunks(true, counts),
+                RowSteps = RowStepOf(counts, prompt: true),
                 PackedEmbedding = packed,
             };
             if (!TryRunGraphStep(hidden, slots, first, counts, (int[])starts.Clone(), request, out GraphResult result))

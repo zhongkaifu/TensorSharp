@@ -701,6 +701,13 @@ namespace TensorSharp.Graph
         /// executor that keeps them there needs no host memory for them. Part of the signature.</summary>
         public int[] DeviceOutputs { get; init; }
 
+        /// <summary>The program is a decode step or a verify window of a decoder (every sequence's rows are its decode rows or a
+        /// window of drafted tokens, no prompt rows; <see cref="GraphProgramBuilder.MarkRowSteps"/>): with the row-invariant
+        /// steps on (TS_GGML_ROW_INVARIANT_DECODE), the GGML executor on ggml_cuda computes each of its rows as the one-row
+        /// step computes it. Prompt chunks, drafters' steps and every other network's programs keep ggml's kernels. Part of
+        /// the signature.</summary>
+        public bool RowSteps { get; init; }
+
         /// <summary>The tuning a <see cref="WideTokenProducts"/> program's family measured for it, as a backend-neutral key
         /// (<see cref="GraphWideTokenProfile"/>; part of the signature), or null: each backend's defaults. What it means on a
         /// backend is that backend's lowering policy, not the IR's.</summary>
@@ -723,6 +730,7 @@ namespace TensorSharp.Graph
         private bool _q8Nvfp4Activations;
         private bool _q8Mxfp4Activations;
         private bool _backendFusions;
+        private bool _rowSteps;
 
         public GraphProgramBuilder(bool record) => _entries = record ? new List<GraphNode>() : null;
 
@@ -800,6 +808,20 @@ namespace TensorSharp.Graph
 
         /// <summary>Whether <see cref="MarkBackendFusions"/> was called.</summary>
         public bool BackendFusions => _backendFusions;
+
+        /// <summary>The program will carry <see cref="GraphProgram.RowSteps"/>. Part of the signature; before any entry, as
+        /// <see cref="MarkWideTokenProducts"/>.</summary>
+        public void MarkRowSteps()
+        {
+            if (NodeCount != 0 || _outputs.Count != 0)
+                throw new InvalidOperationException("RowSteps is a program attribute: mark it before the first entry.");
+            if (_rowSteps) return;
+            _rowSteps = true;
+            Mix(15);
+        }
+
+        /// <summary>Whether <see cref="MarkRowSteps"/> was called.</summary>
+        public bool RowSteps => _rowSteps;
 
         public bool Recording => _entries != null;
 
@@ -959,6 +981,7 @@ namespace TensorSharp.Graph
             {
                 WideTokenProfile = _profile,
                 DeviceOutputs = _deviceOutputs,
+                RowSteps = _rowSteps,
             };
         }
     }

@@ -57,6 +57,15 @@ namespace TensorSharp.Runtime.Scheduling
         /// </summary>
         bool LendsLoneLogits { get => false; set { } }
 
+        /// <summary>
+        /// Above 0, a request's prompt is computed alone, in chunks of this many tokens whatever else is running: the engine
+        /// forwards each prompt chunk in a step of its own (the step's decode tokens in another) and the scheduler cuts every
+        /// prompt, a lone request's too, into chunks of this size (its canonical chunk). A prompt then rounds as it does when
+        /// its request runs alone, so concurrent greedy requests answer as their lone runs where the decode steps do too (the
+        /// GGML row-invariant steps, TS_GGML_ROW_INVARIANT_DECODE on ggml_cuda). 0 (default): prompts share steps.
+        /// </summary>
+        int PromptStepsAloneChunk => 0;
+
         /// <summary>Whether <see cref="TryForwardUnifiedGreedy"/> picks the tokens on the device (else it is not offered).</summary>
         bool SupportsUnifiedGreedyIds => false;
 

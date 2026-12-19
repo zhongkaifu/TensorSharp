@@ -3683,19 +3683,38 @@ internal enum GgmlIndexReductionOp
         }
 
         /// <summary>
-        /// Decode-size steps (2-8 rows) on ggml-cuda compute every row as its one-row step does: float matrices with each row
-        /// on the broadcast axis, products of experts one row at a time (the shared runtime's graph builder). A batched
-        /// greedy request then decodes what it decodes in these steps alone, at the price of reading float matrices once a row:
-        /// Qwen3.8 Flash Next's four-request decode on an A40 ran at 111 tok/s against 139 (BF16 hyper-connection matrices), 130
-        /// against 143 (their Q8_0 copies), one request at 61.9 against 62.6. Quantized matrices keep ggml's products, and a
-        /// family's other kernels theirs: Flash Next's logits still part from the one-row step's beside another sequence, though
-        /// its four greedy requests decoded their solo streams. Off by default; <c>TS_GGML_ROW_INVARIANT_DECODE=1</c> turns it on
-        /// at context creation.
+        /// Steps of 2 to 64 rows on ggml-cuda (a speculative verify window, a batched decode step) compute every row as the
+        /// one-row decode step at its position does, bit for bit, so greedy speculative and batched decoding answer as plain
+        /// greedy decoding. Only a decoder's decode steps and verify windows (GraphProgram.RowSteps) change: products, experts,
+        /// attention and the norm fusions in the shared runtime's graph builder; prompt chunks, a drafter's steps and every
+        /// other network keep ggml's kernels. The one-row step runs about as fast as before; a verify window past a matrix's
+        /// one-layout width (3 to 5 columns) computes its products on mat-vec arithmetic where ggml takes tensor cores, which
+        /// costs (Qwen4-35B-A3B UD-Q4_K_XL on an A40: 2 / 4 / 8 / 16 rows in 13.7 / 18.2 / 33.1 / 62.2 ms against 12.7 / 16.1 /
+        /// 22.0 / 28.2). Off by default; <c>TS_GGML_ROW_INVARIANT_DECODE=1</c> turns it on (the process's setting, applied once
+        /// at the first context or read of the switch); a call here overrides it from then on.
         /// </summary>
-        public static void SetRowInvariantDecode(bool enabled) => TSGgml_SetRowInvariantDecode(enabled ? 1 : 0);
+        public static void SetRowInvariantDecode(bool enabled)
+        {
+            Volatile.Write(ref s_rowInvariantSettled, 1);
+            TSGgml_SetRowInvariantDecode(enabled ? 1 : 0);
+        }
 
-        /// <summary>Whether <see cref="SetRowInvariantDecode"/> is on.</summary>
-        public static bool GetRowInvariantDecode() => TSGgml_GetRowInvariantDecode() != 0;
+        /// <summary>Whether <see cref="SetRowInvariantDecode"/> is on (the process's setting applied first).</summary>
+        public static bool GetRowInvariantDecode()
+        {
+            ApplyRowInvariantDecodeEnvironment();
+            return TSGgml_GetRowInvariantDecode() != 0;
+        }
+
+        /// <summary>TS_GGML_ROW_INVARIANT_DECODE, once a process, unless a caller set the switch first.</summary>
+        internal static void ApplyRowInvariantDecodeEnvironment()
+        {
+            if (Interlocked.Exchange(ref s_rowInvariantSettled, 1) == 0
+                && Environment.GetEnvironmentVariable("TS_GGML_ROW_INVARIANT_DECODE") is "1" or "true")
+                TSGgml_SetRowInvariantDecode(1);
+        }
+
+        private static int s_rowInvariantSettled;
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

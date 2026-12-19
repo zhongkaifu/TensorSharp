@@ -42,6 +42,7 @@
 #include "ggml_ops_dsv4_fused.h"
 #include "ggml_ops_attention_precision.h"
 #include "ggml_ops_matmul_precision.h"
+#include "tsg_rowinv.h"
 #if defined(TSG_GGML_USE_CUDA)
 #include "tsg_cuda_graph_keys.h"
 #include "tsg_inkling_fused.h"
@@ -450,6 +451,9 @@ namespace
         bool reorder = false;      // let the backend reorder for concurrency (Metal), opted in per family
         bool backend_fusions = false;   // ggml-cuda's fusion allocation dependencies (GraphProgram.BackendFusions)
         std::int64_t widest_product_rows = 0;  // the widest weight-leaf or expert product's rows as built (row_invariant_decode)
+        bool drafting = false;   // a drafter's step (IGraphExecutor.Drafting): its rows need not be row-invariant (TSGgml_GraphDrafting)
+        bool row_steps = false;  // a decoder's decode step or verify window (GraphProgram.RowSteps, TSGgml_GraphRowSteps)
+        std::deque<tsg_rowinv_attention::rows> rowinv_attentions;   // row-invariant attentions' nodes (OP_FLASH_ATTN_EXT)
         int runs = 0;
         std::vector<ggml_tensor*> nodes;
         std::vector<Leaf> leaves;
@@ -670,30 +674,52 @@ namespace
         return nullptr;
     }
 
-    /// Decode-size steps on ggml-cuda compute every row as its one-row step does, where the host asks for it
-    /// (TSGgml_SetRowInvariantDecode; TS_GGML_ROW_INVARIANT_DECODE=1 through GgmlContext). ggml-cuda chooses a product's kernel by its activation columns: one column on mul_mat_vec_f, a few on
-    /// tensor-core or cuBLAS paths whose sums differ and which round a BF16 matrix's activations to half; a product of
-    /// experts of several tokens takes its multi-token kernels. A decode step of several sequences then computed each
-    /// sequence's row unlike the same row alone: Qwen3.8 Flash Next's logits moved by 0.24-1.35 beside another sequence (A40),
-    /// and of four greedy requests whose prompts differed in length one stopped at 55 tokens where it decoded 96 alone.
-    /// Up to TSG_PRECISION_DECODE_COLUMNS rows (decode steps of up to that many sequences, short verify windows), float
-    /// matrices take each row on the broadcast axis (one mul_mat_vec_f column a row) and experts one row at a time, GLM 5.3
-    /// Flash's span-graph rule (ggml_ops_precision_policy.h); the price is reading each float matrix once a row and the
-    /// experts' launches a row. With the fusions off and the grouped quantized products below, Qwen3.8 Flash Next's row
-    /// beside one or three other sequences is its row alone (A40), and its four-request decode ran at 113.6 tok/s against
-    /// 143.3 without the mode (Q8_0 hyper-connection matrices; one request 61.7 against 67.4), so it is off unless asked
-    /// for. Quantized dense matrices keep ggml's mat-vec, past its one-layout width in products of that width
-    /// (mat_vec_columns); a one-column launch over a row its block covers in one pass takes mul_mat_vec_q's small-K layout
-    /// (K < 128 vdr qk / qi values: 4096 for Q2_K, Q3_K, IQ4_XS and Q2_0 at bb877c0), whose rows Flash Next's measured
-    /// products matched. The mode also runs a decode-size graph (1 to TSG_PRECISION_DECODE_COLUMNS rows, the one-row step
-    /// too) without ggml-cuda's fusions (see build()).
-    /// Running a one-row product beside a zero row puts it on the 2-4 column layout, but cost one request 13% (Flash Next,
-    /// Q8_0 hyper-connections) and changed none of its measured rows, so it is not done.
+    /// Row-invariant steps on ggml-cuda (TSGgml_SetRowInvariantDecode; TS_GGML_ROW_INVARIANT_DECODE=1 through GgmlContext):
+    /// a step of 2 to kRowInvariantRows rows - a speculative verify window, a batched decode step of several sequences -
+    /// computes every row as the one-row decode step at that row's position computes it, bit for bit, so greedy speculative
+    /// decoding and batched greedy decoding answer as plain greedy decoding does. ggml-cuda picks its kernels by a step's rows
+    /// and each rounds its own way (A40, ggml v1.3.0, GgmlCudaRowInvariantOpsTests):
+    /// - a quantized product's columns: the one-column mat-vec (four warps), the same bits up to four columns, two warps from
+    ///   five (apart where a row takes several loop trips), few-row MMQ from 3 to 6 columns over rows of 2,048 values or more,
+    ///   MMQ from nine;
+    /// - a float product's: the one-column mat-vec, then other mat-vec layouts, tensor-core MMF (TF32 for F32) or cuBLAS;
+    /// - a token's experts: the one-token mat-vec (four warps a route) alone, a warp a token beside other tokens, MMQ past eight;
+    /// - an attention's query rows: its tiles and key splits follow the rows (ncols1, stream-k), apart from 3 to 5 rows on;
+    /// - a norm's fusion with its weight and the residual add or rotation, taken by graph topology (build()).
+    /// The one-row step keeps its kernels and fusions but two: a float matrix's one-column fused product and the norm's
+    /// fusion past its weight (build()); nothing it runs costs more (A40, synthetic Qwen3.5 of 16 Q4_K layers: 1.58 against
+    /// 1.60 ms a step). A step of several rows computes each row with the one-row step's arithmetic: a quantized matrix's
+    /// rows in ggml's own product up to its one-layout width (mat_vec_columns), past it in one pass with the one-column
+    /// mat-vec's arithmetic (tsg_rowinv.h); a float matrix's rows on the broadcast axis; each token's experts as one-token
+    /// routes in one product (experts_product); each attention row as ggml's one-row flash attention over the step's window
+    /// (tsg_rowinv.h; a row over a wider window, the keys past its own bucket masked, is the same bits). That costs a verify
+    /// window more past the one-layout width, where ggml takes tensor-core kernels: the same model's windows of 2 / 4 / 8 /
+    /// 16 rows ran in 1.80 / 2.63 / 4.38 / 9.8 ms against 1.75 / 1.96 / 2.16 / 3.2. Only a decoder's decode steps and verify
+    /// windows take this (TSGgml_GraphRowSteps, row_invariant): prompt chunks, diffusion and vision networks, speech heads and
+    /// every other graph keep ggml's kernels and fusions with the switch on, and so do a drafter's steps
+    /// (TSGgml_GraphDrafting): their proposals are verified.
     std::atomic<int> g_row_invariant_decode{0};
 
     bool row_invariant_decode() { return g_row_invariant_decode.load(std::memory_order_relaxed) != 0 && g_backend_type == BACKEND_TYPE_CUDA; }
 
-    bool decode_size(std::int64_t rows) { return rows >= 2 && rows <= TSG_PRECISION_DECODE_COLUMNS; }
+    /// The most rows a row-invariant step computes as one-row steps (a verify window of a few sequences, a batched decode).
+    constexpr std::int64_t kRowInvariantRows = 64;
+
+    /// A graph the row-invariant steps apply to: a decoder's decode step or verify window (TSGgml_GraphRowSteps), not a
+    /// drafter's (TSGgml_GraphDrafting). Prompt chunks, diffusion and vision networks, speech heads and every graph built
+    /// for something else keep ggml's kernels and fusions with the switch on.
+    bool row_invariant(const TsgGraph* g) { return row_invariant_decode() && g->row_steps && !g->drafting; }
+
+    // GraphAttentionRows.PromptChunk (an attention's ip rows kind): one sequence's prompt chunk, whose rows a row-invariant
+    // step need not compute as one-row steps (a plain and a speculating request prefill the same chunks).
+    constexpr std::int64_t kPromptChunkRows = 1;
+
+    /// A multiple of every rows-per-block ggml-cuda's one-token mat-vec takes (4 on NVIDIA, 8 on RDNA4): experts_product merges
+    /// a step's tokens into one token only for experts of a multiple of these rows.
+    constexpr std::int64_t kExpertRowsPerBlock = 8;
+
+    /// Rows of a step the row-invariant products compute as one-row steps (one row is already its own step).
+    bool decode_size(std::int64_t rows) { return rows >= 2 && rows <= kRowInvariantRows; }
 
     ggml_tensor* weight_product_as_ggml(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
 
@@ -732,6 +758,9 @@ namespace
     /// precise_matmul). ExactRows (prec = kExactRowsProduct) takes exact_rows_product.
 #if defined(TSG_GGML_USE_CUDA)
     ggml_backend_t inkling_backend();
+    ggml_tensor* inkling_node(TsgGraph* g, int kind, ggml_type type, std::int64_t ne0, std::int64_t ne1, std::int64_t ne2, std::int64_t ne3,
+                              std::initializer_list<ggml_tensor*> args, int i0 = 0, int i1 = 0, int i2 = 0, int i3 = 0, float f0 = 0.0f,
+                              float f1 = 0.0f);
 #endif
     // GraphOp.Gelu with Exact on ggml-cpu: 0.5 x (1 + tanh(sqrt(2 / pi) x (1 + 0.044715 x^2))) in F32 over the rows' disjoint
     // spans (upstream's CPU GELU rounds through a half table). Saturates where tanh does: 0 below -10, x above 10.
@@ -793,15 +822,18 @@ namespace
             return r;
         }
         // The step's rows, as its weight products read them (a product of two activations, as Qwen4Exp's hyper-connection
-        // outer product of [1, n, rows] by [1, hc, rows], reads hc columns a row).
-        if (row_invariant_decode())
+        // outer product of [1, n, rows] by [1, hc, rows], reads hc columns a row): row-invariant steps keep ggml-cuda's fusions
+        // that round apart from their unfused chains off at decode size (build()).
         {
             const ggml_tensor* base = w;
             while (base->view_src != nullptr) base = base->view_src;
             if (Leaf* leaf = leaf_of(g, base); leaf != nullptr && leaf->role == LEAF_WEIGHT)
                 g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1] * x->ne[2] * x->ne[3]);
         }
-        if (row_invariant_decode() && decode_size(x->ne[1]) && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1
+        // Row-invariant steps (row_invariant): each row of a float matrix's product a one-column product on the broadcast
+        // axis, a quantized matrix's rows in one pass with ggml-cuda's one-column arithmetic (tsg_rowinv.h), else in
+        // products of its one-layout width (mat_vec_columns).
+        if (row_invariant(g) && decode_size(x->ne[1]) && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1
             && (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && !tsg::bonsai_any_transform())
         {
             ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x);
@@ -809,8 +841,25 @@ namespace
             if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
             return ggml_reshape_2d(g->ctx, r, r->ne[0], x->ne[1]);
         }
+#if defined(TSG_GGML_USE_CUDA)
+        // A quantized matrix's rows of a row-invariant step in one pass over the matrix, each column as ggml-cuda's
+        // one-column mat-vec computes it (tsg_rowinv.h).
+        if (row_invariant(g) && decode_size(x->ne[1]) && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1
+            && ggml_is_quantized(w->type) && x->ne[1] > mat_vec_columns(w) && !tsg::bonsai_any_transform() && w->nb[0] == ggml_type_size(w->type)
+            && w->ne[0] % ggml_blck_size(w->type) == 0 && (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16)
+            && x->nb[0] == ggml_type_size(x->type) && inkling_backend() != nullptr
+            && tsg_rowinv_mmvq::supported(graph_backend(g), w->type))
+        {
+            ggml_tensor* q8 = inkling_node(g, tsg_rowinv_mmvq::quantize_kind, GGML_TYPE_I8,
+                                           static_cast<std::int64_t>(tsg_rowinv_mmvq::quantized_bytes(x->ne[0], x->ne[1])), 1, 1, 1, { x });
+            g->inkling_descs.back().cuda_compute = tsg_rowinv_mmvq::quantize;
+            ggml_tensor* r = inkling_node(g, tsg_rowinv_mmvq::product_kind, GGML_TYPE_F32, w->ne[1], x->ne[1], 1, 1, { w, q8 });
+            g->inkling_descs.back().cuda_compute = tsg_rowinv_mmvq::product;
+            return r;
+        }
+#endif
         // Decode rows of a quantized matrix past its mat-vec width (mat_vec_columns) in products of at most that many.
-        if (row_invariant_decode() && decode_size(x->ne[1]) && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1
+        if (row_invariant(g) && decode_size(x->ne[1]) && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1
             && ggml_is_quantized(w->type) && x->ne[1] > mat_vec_columns(w) && !tsg::bonsai_any_transform())
         {
             const std::int64_t width = mat_vec_columns(w);
@@ -827,7 +876,7 @@ namespace
         }
         // The same for a batch of quantized weight matrices (a weight leaf viewed [ne0, rows, batch], each batch its own
         // columns: DeepSeek's grouped output LoRA): each matrix's decode rows in products of at most its mat-vec width.
-        if (row_invariant_decode() && decode_size(x->ne[1]) && w->ne[2] > 1 && x->ne[2] == w->ne[2] && x->ne[3] == 1 && w->ne[3] == 1
+        if (row_invariant(g) && decode_size(x->ne[1]) && w->ne[2] > 1 && x->ne[2] == w->ne[2] && x->ne[3] == 1 && w->ne[3] == 1
             && ggml_is_quantized(w->type) && x->ne[1] > mat_vec_columns(w) && !tsg::bonsai_any_transform())
         {
             const ggml_tensor* base = w;
@@ -905,19 +954,25 @@ namespace
         ggml_context* ctx = g->ctx;
         const std::int64_t routes = ids->ne[0], rows = ids->ne[1];
         g->widest_product_rows = std::max(g->widest_product_rows, rows * ids->ne[2] * ids->ne[3]);
-        // Decode-size rows on ggml-cuda one at a time: each row's product is its one-row step's (row_invariant_decode).
-        if (row_invariant_decode() && decode_size(rows) && (b->ne[1] == 1 || b->ne[1] == routes) && b->ne[2] == rows && b->ne[3] == 1
+        // A row-invariant step's tokens (row_invariant): one product of a single token whose routes are every (route, row) of
+        // the step, each with its own input row (a shared input repeated for its routes), ids [routes x rows, 1] and the
+        // result [ne1, routes x rows, 1] read as [ne1, routes, rows]. ggml-cuda runs a token's routes as the one-token
+        // mat-vec (a block of its four warps a route and row block), so every route is computed as it is when its token
+        // decodes alone, in one launch (one a row had cost a launch per row and product). Only for an expert of a multiple of
+        // kExpertRowsPerBlock rows: ggml-cuda's one-token mat-vec over several routes bounds a block's rows by the token's
+        // stride (rows x routes), not by the expert's rows, so the last block of an expert whose rows its rows-per-block
+        // (up to 4 on NVIDIA: 2 for some types, its warps at a short K) does not divide writes rows past the expert into the
+        // next route's result (ggml v1.3.0 mmvq.cu, the ncols_dst == 1 write-back). A decoder's experts have such rows; LFM3's
+        // depthformer head (2,017 codes, one table a codebook) does not, and its codebooks' logits came back wrong.
+        if (row_invariant(g) && decode_size(rows) && as->ne[1] % kExpertRowsPerBlock == 0
+            && (b->ne[1] == 1 || b->ne[1] == routes) && b->ne[2] == rows && b->ne[3] == 1
             && ids->ne[2] == 1 && ids->ne[3] == 1)
         {
-            ggml_tensor* out = nullptr;
-            for (std::int64_t r = 0; r < rows; ++r)
-            {
-                ggml_tensor* ids_r = ggml_view_2d(ctx, ids, routes, 1, ids->nb[1], static_cast<std::size_t>(r) * ids->nb[1]);
-                ggml_tensor* b_r = ggml_view_3d(ctx, b, b->ne[0], b->ne[1], 1, b->nb[1], b->nb[2], static_cast<std::size_t>(r) * b->nb[2]);
-                ggml_tensor* y = tsg_mul_mat_id(ctx, as, b_r, ids_r);
-                out = out == nullptr ? y : ggml_concat(ctx, out, y, 2);
-            }
-            return out;
+            ggml_tensor* flat_ids = ggml_reshape_2d(ctx, ggml_is_contiguous(ids) ? ids : ggml_cont(ctx, ids), routes * rows, 1);
+            ggml_tensor* inputs = b->ne[1] == 1 ? ggml_repeat_4d(ctx, b, b->ne[0], routes, rows, 1)
+                : ggml_is_contiguous(b) ? b : ggml_cont(ctx, b);
+            ggml_tensor* r = tsg_mul_mat_id(ctx, as, ggml_reshape_3d(ctx, inputs, b->ne[0], routes * rows, 1), flat_ids);
+            return ggml_reshape_3d(ctx, r, r->ne[0], routes, rows);
         }
         if (g_backend_type != BACKEND_TYPE_METAL || metal_mul_mm_id_routes(routes) || !metal_mul_mm_id_path(as, ids)
             || (b->ne[1] != 1 && b->ne[1] != routes))
@@ -2227,41 +2282,89 @@ namespace
                     if (ggml_tensor* exact = try_exact_f32_attention(g, q, k, v, mask, sinks, scale, width))
                         return exact;
             }
-#if defined(TSG_GGML_USE_CUDA)
-            // Upstream v1.1.1 selects stride-aware MMA for masked GQA at d=256 and ratio >4
-            // even below 8192 keys. Drop the provisional KV copies only once the actual attention
-            // operands establish the dispatcher conditions, including alignment of the views.
-            static const bool force_kv_copy = [] {
-                const char* option = std::getenv("TS_KV_FATTN_COPY");
-                return option != nullptr && std::strcmp(option, "force") == 0;
-            }();
-            const auto kv_view = [](ggml_tensor* tensor) {
-                return tensor->op == GGML_OP_CONT && std::strcmp(ggml_get_name(tensor), "tsg_kv_window_copy") == 0
-                    ? tensor->src[0] : tensor;
-            };
-            if (g_backend_type == BACKEND_TYPE_CUDA && !force_kv_copy && width <= 0 &&
-                max_bias == 0.0f && q->ne[0] == 256 && q->ne[1] == 1 && q->ne[3] == 1 &&
-                k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && k->ne[0] == 256 && v->ne[0] == 256 &&
-                k->ne[1] == v->ne[1] && k->ne[1] % kFlashAttnKvStride == 0 && k->ne[2] == v->ne[2] &&
-                q->ne[2] > 4 * k->ne[2] && mask != nullptr && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1)
+            // One attention of queries qr under mask mr (ggml's, with the operands a one-row step reads).
+            const auto attend = [&](ggml_tensor* qr, ggml_tensor* mr)
             {
-                ggml_tensor* raw_k = kv_view(k);
-                ggml_tensor* raw_v = kv_view(v);
-                const auto aligned = [](const ggml_tensor* tensor) {
-                    return tensor->nb[1] % 16 == 0 && tensor->nb[2] % 16 == 0 && tensor->nb[3] % 16 == 0;
+                ggml_tensor* kr = k;
+                ggml_tensor* vr = v;
+#if defined(TSG_GGML_USE_CUDA)
+                // Upstream v1.1.1 selects stride-aware MMA for masked GQA at d=256 and ratio >4
+                // even below 8192 keys. Drop the provisional KV copies only once the actual attention
+                // operands establish the dispatcher conditions, including alignment of the views.
+                static const bool force_kv_copy = [] {
+                    const char* option = std::getenv("TS_KV_FATTN_COPY");
+                    return option != nullptr && std::strcmp(option, "force") == 0;
+                }();
+                const auto kv_view = [](ggml_tensor* tensor) {
+                    return tensor->op == GGML_OP_CONT && std::strcmp(ggml_get_name(tensor), "tsg_kv_window_copy") == 0
+                        ? tensor->src[0] : tensor;
                 };
-                if ((raw_k != k || raw_v != v) && aligned(q) && aligned(raw_k) && aligned(raw_v) && aligned(mask))
+                if (g_backend_type == BACKEND_TYPE_CUDA && !force_kv_copy && width <= 0 &&
+                    max_bias == 0.0f && qr->ne[0] == 256 && qr->ne[1] == 1 && qr->ne[3] == 1 &&
+                    k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && k->ne[0] == 256 && v->ne[0] == 256 &&
+                    k->ne[1] == v->ne[1] && k->ne[1] % kFlashAttnKvStride == 0 && k->ne[2] == v->ne[2] &&
+                    qr->ne[2] > 4 * k->ne[2] && mr != nullptr && mr->type == GGML_TYPE_F16 && mr->ne[2] == 1)
                 {
-                    k = raw_k;
-                    v = raw_v;
+                    ggml_tensor* raw_k = kv_view(kr);
+                    ggml_tensor* raw_v = kv_view(vr);
+                    const auto aligned = [](const ggml_tensor* tensor) {
+                        return tensor->nb[1] % 16 == 0 && tensor->nb[2] % 16 == 0 && tensor->nb[3] % 16 == 0;
+                    };
+                    if ((raw_k != kr || raw_v != vr) && aligned(qr) && aligned(raw_k) && aligned(raw_v) && aligned(mr))
+                    {
+                        kr = raw_k;
+                        vr = raw_v;
+                    }
                 }
-            }
 #endif
-            ggml_tensor* fa = flash_attn_ext_guarded(ctx, "graph builder", q, k, v, mask,
-                                                     scale, max_bias, softcap, sinks, precision);
-            if (width > 0 && fa->op == GGML_OP_FLASH_ATTN_EXT)
-                ggml_flash_attn_ext_set_n_kv_max(fa, static_cast<std::int32_t>(width));
-            return fa;
+                ggml_tensor* fa = flash_attn_ext_guarded(ctx, "graph builder", qr, kr, vr, mr,
+                                                         scale, max_bias, softcap, sinks, precision);
+                if (width > 0 && fa->op == GGML_OP_FLASH_ATTN_EXT)
+                    ggml_flash_attn_ext_set_n_kv_max(fa, static_cast<std::int32_t>(width));
+                return fa;
+            };
+            // A row-invariant step's query rows (row_invariant): each row its own one-row attention over the step's window,
+            // as the one-row step at its position attends (keys past its own bucket are masked, which leaves its bits as
+            // they are); ggml-cuda's tiles and key splits follow the query rows. The rows [dv, heads, 1] joined in order.
+            if (row_invariant(g) && decode_size(q->ne[1]) && q->ne[3] == 1 && mask != nullptr && mask->ne[1] >= q->ne[1]
+                && mask->ne[2] == 1 && mask->ne[3] == 1 && ipar(a::IP_ROWS_KIND, a::IP_ROWS_KIND_DEFAULT) != kPromptChunkRows)
+            {
+                ggml_tensor* q0 = ggml_view_4d(ctx, q, q->ne[0], 1, q->ne[2], q->ne[3], q->nb[1], q->nb[2], q->nb[3], 0);
+                ggml_tensor* m0 = ggml_view_4d(ctx, mask, mask->ne[0], 1, 1, 1, mask->nb[1], mask->nb[2], mask->nb[3], 0);
+#if defined(TSG_GGML_USE_CUDA)
+                // One node that runs the rows' one-row attentions (tsg_rowinv.h): the one-row attention over row 0 is its
+                // prototype, never built.
+                if (ggml_tensor* proto = attend(q0, m0); inkling_backend() != nullptr && proto->type == GGML_TYPE_F32
+                    && tsg_rowinv_attention::supported(graph_backend(g), proto))
+                {
+                    g->rowinv_attentions.push_back({ proto, q->ne[1] });
+                    const std::int64_t row_floats = proto->ne[0] * proto->ne[1];
+                    const std::int64_t extra_rows = static_cast<std::int64_t>(
+                        (tsg_rowinv_attention::extra_bytes(graph_backend(g), proto) + row_floats * sizeof(float) - 1) / (row_floats * sizeof(float)));
+                    ggml_tensor* node = inkling_node(g, tsg_rowinv_attention::kind, GGML_TYPE_F32, proto->ne[0], proto->ne[1],
+                                                     q->ne[1] + extra_rows, 1, { q, proto->src[1], proto->src[2], mask, proto->src[4] });
+                    g->inkling_descs.back().cuda_compute = tsg_rowinv_attention::compute;
+                    g->inkling_descs.back().object = &g->rowinv_attentions.back();
+                    return ggml_view_3d(ctx, node, proto->ne[0], proto->ne[1], q->ne[1], node->nb[1], node->nb[2], 0);
+                }
+#endif
+                // Otherwise (an attention ggml-cuda runs explicitly) each row its own attention node, where the graph has
+                // room for them.
+                if (ggml_get_mem_size(ctx) - ggml_used_mem(ctx) < static_cast<std::size_t>(q->ne[1]) * 24 * ggml_tensor_overhead())
+                    return attend(q, mask);
+                ggml_tensor* out = nullptr;
+                for (std::int64_t r = 0; r < q->ne[1]; ++r)
+                {
+                    ggml_tensor* qr = ggml_view_4d(ctx, q, q->ne[0], 1, q->ne[2], q->ne[3], q->nb[1], q->nb[2], q->nb[3],
+                                                   static_cast<std::size_t>(r) * q->nb[1]);
+                    ggml_tensor* mr = ggml_view_4d(ctx, mask, mask->ne[0], 1, 1, 1, mask->nb[1], mask->nb[2], mask->nb[3],
+                                                   static_cast<std::size_t>(r) * mask->nb[1]);
+                    ggml_tensor* fa = attend(qr, mr);
+                    out = out == nullptr ? fa : ggml_concat(ctx, out, fa, 2);
+                }
+                return out;
+            }
+            return attend(q, mask);
         }
         case OP_SOFT_MAX_EXT:
         {
@@ -2488,10 +2591,14 @@ namespace
         {
             need(1);
             namespace k = slots::kv_window;   // the schema requires the first six slots
+            // A row-invariant step's attention reads the window a row at a time, as a one-row step does (OP_FLASH_ATTN_EXT):
+            // the window it gets is the one-row step's.
+            std::int64_t query_rows = ipar(k::IP_QUERY_ROWS, k::IP_QUERY_ROWS_DEFAULT);
+            if (row_invariant(g) && decode_size(query_rows)) query_rows = 1;
             ggml_tensor* w = view_kv_cache_window(ctx, src(0), static_cast<int>(ip[k::IP_HEAD_DIM]), static_cast<int>(ip[k::IP_CACHE_SIZE]),
                                                   static_cast<int>(ip[k::IP_KV_HEADS]), static_cast<int>(ip[k::IP_START]),
                                                   static_cast<int>(ip[k::IP_LENGTH]), static_cast<int>(ip[k::IP_KV_TYPE]),
-                                                  static_cast<int>(ipar(k::IP_QUERY_ROWS, k::IP_QUERY_ROWS_DEFAULT)),
+                                                  static_cast<int>(query_rows),
                                                   static_cast<int>(ipar(k::IP_GQA_RATIO, k::IP_GQA_RATIO_DEFAULT)));
             if (w == nullptr) throw std::runtime_error("graph builder: kv window view failed");
             if (w->op == GGML_OP_CONT) ggml_set_name(w, "tsg_kv_window_copy");
@@ -2888,8 +2995,7 @@ namespace
     bool f32_contiguous(const ggml_tensor* t) { return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); }
 
     ggml_tensor* inkling_node(TsgGraph* g, int kind, ggml_type type, std::int64_t ne0, std::int64_t ne1, std::int64_t ne2, std::int64_t ne3,
-                              std::initializer_list<ggml_tensor*> args, int i0 = 0, int i1 = 0, int i2 = 0, int i3 = 0, float f0 = 0.0f,
-                              float f1 = 0.0f)
+                              std::initializer_list<ggml_tensor*> args, int i0, int i1, int i2, int i3, float f0, float f1)
     {
         g->inkling_descs.emplace_back();
         tsg_dsv4_fused_desc& d = g->inkling_descs.back();
@@ -3180,7 +3286,7 @@ namespace
             return false;
         const Leaf* leaf = allow_exact ? leaf_of(g, weight) : nullptr;
         const bool exact = allow_exact && hidden == 2048 && rows == 1 && x->view_offs % (2 * sizeof(float)) == 0
-            && leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && !row_invariant_decode()
+            && leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && !row_invariant(g)
             && g->backend_fusions && !g->wide_token_products && g->host_moe.empty() && g->tp_partials.empty()
             && !tsg::multi_device_live() && tsg_shared_expert_gate_exact_c1_supported(graph_backend(g));
         if (!exact && !allow_legacy) return false;
@@ -3501,7 +3607,7 @@ namespace
         {
             const char* option = std::getenv("TS_GGML_CUDA_HC_DECODE_SCATTER_NORM");
             if (option == nullptr || std::strcmp(option, "1") != 0 || !g->replayable || g->wide_token_products
-                || row_invariant_decode() || !g->host_moe.empty() || !g->tp_partials.empty()
+                || row_invariant(g) || !g->host_moe.empty() || !g->tp_partials.empty()
                 || tsg::multi_device_live()
                 || !thin_q6_up_supported(graph_backend(g))) return false;
         }
@@ -3528,7 +3634,7 @@ namespace
                                          std::vector<ggml_tensor*>& results)
     {
         if (kind != FUSED_SHARED_GDN_DECODE_PROJECTIONS || ns != 3 || nip != 0 || nfp != 0 ||
-            g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant_decode() ||
+            g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant(g) ||
             tsg::multi_device_live() || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         const char* enabled = std::getenv("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION");
         const char* q5_matvec = std::getenv("TS_Q4E_CUDA_GDN_Q5_MATVEC");
@@ -3562,7 +3668,7 @@ namespace
     {
         constexpr int hidden = 2048, vocabulary = 248320, screened_kind = 127;
         if (kind != FUSED_Q6_SCREENED_GREEDY || ns != 2 || nip != 0 || nfp != 0 || g_backend_type != BACKEND_TYPE_CUDA
-            || !g->replayable || g->wide_token_products || row_invariant_decode() || !g->host_moe.empty() || !g->tp_partials.empty()
+            || !g->replayable || g->wide_token_products || row_invariant(g) || !g->host_moe.empty() || !g->tp_partials.empty()
             || tsg::multi_device_live() || inkling_backend() == nullptr
             || !tsg_cuda_q6_greedy_screen_supported(graph_backend(g))) return false;
         const char* enabled = std::getenv("TS_GGML_CUDA_Q6_GREEDY_SCREEN");
@@ -3599,7 +3705,7 @@ namespace
                                  std::vector<ggml_tensor*>& results)
     {
         if (kind != FUSED_HC_THIN_Q6_UP || ns != 2 || nip != 0 || nfp != 0 ||
-            g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant_decode() ||
+            g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant(g) ||
             tsg::multi_device_live() || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         using namespace tsg_hc_read;
         auto* input = node_at(g, s[0]);
@@ -3875,7 +3981,7 @@ namespace
     {
         if (kind != FUSED_MOE_WEIGHTED_REDUCE || ns != 2 || nip != 1 || (ip[0] != 1 && ip[0] != 2) || nfp != 0 ||
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || !g->backend_fusions || g->wide_token_products ||
-            row_invariant_decode() || tsg::multi_device_live() ||
+            row_invariant(g) || tsg::multi_device_live() ||
             !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         const bool verify = ip[0] == 2;
         const char* enabled = std::getenv(verify ? "TS_GGML_CUDA_FUSED_VERIFY_EXPERT_DOWN" : "TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN");
@@ -4127,7 +4233,7 @@ namespace
         if (g_backend_type != BACKEND_TYPE_CUDA || !gdn_decode_batch_enabled() || inkling_backend() == nullptr) return false;
         const char* c1_option = std::getenv("TS_Q4E_CUDA_GDN_C1_BATCH");
         const int min_sequences = c1_option != nullptr && std::strcmp(c1_option, "1") == 0 && g->replayable
-            && !g->wide_token_products && !row_invariant_decode() && g->host_moe.empty() && g->tp_partials.empty()
+            && !g->wide_token_products && !row_invariant(g) && g->host_moe.empty() && g->tp_partials.empty()
             && !tsg::multi_device_live() ? 1 : 2;
         const bool single = min_sequences == 1 && ns == (activated ? 3 : 6);
         if ((activated || packed) && !single && !gdn_packed_decode_enabled()) return false;
@@ -5746,20 +5852,36 @@ namespace
                     && !ggml_prec_set_src(node, GGML_PREC_Q8, 1))
                     throw std::runtime_error("graph builder: an FP4 product refused the q8 activation precision");
             }
-        // Row-invariant decode: a decode-size graph runs no ggml-cuda fusion. Whether ggml-cuda fuses a chain depends on
-        // the graph around it, not on the row: its mat-vec fusions (a gate and up product with their GLU, a product with
-        // its bias) take one column only, and every fusion declines when the allocator placed its output over one of its
-        // inputs (ggml_cuda_check_fusion_memory_ranges), which the rest of the graph decides. Qwen3.8 Flash Next's layer-15
-        // attention parted a row beside another sequence from the row alone this way (A40), and an output read elsewhere
-        // in the step moved it. A node flagged as an output is fused with nothing (ggml_can_fuse_ext /
-        // ggml_can_fuse_subgraph_ext at bb877c0) and keeps its own memory, so a decode-size step of one row and one of
-        // several run the same kernels on each row. The price is the fusions' launches and a compute buffer without reuse.
-        // (A four-row step's hyper-connection outer products read 16 columns: counted as rows, they had kept its fusions.)
-        if (row_invariant_decode() && g->widest_product_rows > 0 && g->widest_product_rows <= TSG_PRECISION_DECODE_COLUMNS)
+        // Row-invariant steps of decode size (row_invariant; the one-row step included): ggml-cuda fuses a norm's RMS_NORM, its
+        // weight's MUL and the next ADD (a residual) or ROPE into one kernel, which rounds a row unlike the unfused chain, and
+        // whether it fuses follows the graph around the chain (which nodes sit between, the allocator's placements), not the
+        // row: a one-row step and a verify window rounded the same row's norm apart, and its logits by up to 2e-2 (Gemma 4,
+        // Qwen3.5 MoE, Qwen4Exp synthetic models, A40; GgmlVerifyWindowRowInvarianceTests). The norm's MUL is an output, which
+        // ggml-cuda fuses with nothing after it: the norm and its weight still fuse (two multiplies, the unfused chain's bits),
+        // the ADD and the ROPE run on their own in every such step. (The mode had run these graphs with no fusion at all.)
+        if (row_invariant(g) && g->widest_product_rows <= kRowInvariantRows)
             for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
             {
                 ggml_tensor* node = ggml_graph_node(g->graph, i);
-                if (node->view_src == nullptr && node->op != GGML_OP_NONE) ggml_set_output(node);
+                if (node->op == GGML_OP_MUL && ((node->src[0] != nullptr && node->src[0]->op == GGML_OP_RMS_NORM)
+                                                || (node->src[1] != nullptr && node->src[1]->op == GGML_OP_RMS_NORM)))
+                    ggml_set_output(node);
+            }
+        // Row-invariant steps (row_invariant): a float matrix's one-column product that ggml-cuda would fuse with its gate
+        // product and activation (or its bias) in one mat-vec rounds apart from the unfused chain a step of several rows
+        // computes (F16 weights and float experts, GgmlCudaRowInvariantOpsTests), where a quantized matrix's fused product
+        // is the unfused chain's bits. Such a product is an output, which ggml-cuda fuses with nothing.
+        if (row_invariant(g))
+            for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
+            {
+                ggml_tensor* node = ggml_graph_node(g->graph, i);
+                const bool one_column = (node->op == GGML_OP_MUL_MAT && node->ne[1] == 1 && node->ne[2] == 1 && node->ne[3] == 1)
+                    || (node->op == GGML_OP_MUL_MAT_ID && node->ne[2] == 1);
+                const ggml_tensor* w = node->src[0];
+                if (!one_column || w == nullptr || (w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16))
+                    continue;
+                while (w->view_src != nullptr) w = w->view_src;
+                if (const Leaf* leaf = leaf_of(g, w); leaf != nullptr && leaf->role == LEAF_WEIGHT) ggml_set_output(node);
             }
         // Before allocation: reordering after lifetime planning would invalidate the alias plan (and a
         // reorder would move nodes across a pause).
@@ -5968,6 +6090,8 @@ TSG_EXPORT void* TSGgml_GraphCreate(int max_nodes, int replay_flags, int reorder
     {
         if (!ensure_backend()) return nullptr;
         if (max_nodes < 16) max_nodes = 16;
+        // Row-invariant steps lower some ops into a few nodes more (row_invariant): room for them.
+        if (row_invariant_decode()) max_nodes = max_nodes + max_nodes / 2 + 256;
         auto* g = new TsgGraph();
         g->rank = g_active_rank;
         g->max_nodes = max_nodes;
@@ -6421,6 +6545,35 @@ TSG_EXPORT int TSGgml_GraphBackendFusions(void* handle, int on)
         return 0;
     }
     g->backend_fusions = on != 0;
+    return 1;
+}
+
+/// A decoder's decode step or verify window (GraphProgram.RowSteps): with the row-invariant steps on
+/// (TSGgml_SetRowInvariantDecode) each of its rows is computed as the one-row step computes it. Every graph not marked keeps
+/// ggml's kernels and fusions. Set before the graph's first node.
+TSG_EXPORT int TSGgml_GraphRowSteps(void* handle, int on)
+{
+    auto* g = static_cast<TsgGraph*>(handle);
+    if (g == nullptr || g->built || !g->nodes.empty())
+    {
+        set_last_error("graph builder: RowSteps is set on a graph before its first node.");
+        return 0;
+    }
+    g->row_steps = on != 0;
+    return 1;
+}
+
+/// A drafter's step (IGraphExecutor.Drafting): its proposals are verified, so its steps of several rows keep ggml's own
+/// kernels where row-invariant steps (TSGgml_SetRowInvariantDecode) would compute each row as a one-row step.
+TSG_EXPORT int TSGgml_GraphDrafting(void* handle, int on)
+{
+    auto* g = static_cast<TsgGraph*>(handle);
+    if (g == nullptr || g->built || !g->nodes.empty())
+    {
+        set_last_error("graph builder: Drafting is set on a graph before its first node.");
+        return 0;
+    }
+    g->drafting = on != 0;
     return 1;
 }
 
