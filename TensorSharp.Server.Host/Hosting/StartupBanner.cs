@@ -167,6 +167,32 @@ namespace TensorSharp.Server.Host.Hosting
         }
 
         /// <summary>
+        /// Say, once at startup, which backend this server runs and why: the one <c>--backend</c> (or <c>BACKEND</c>, or a
+        /// <c>--config</c> file) named, or the automatic choice (<see cref="TensorSharp.Models.AutomaticBackend"/>) with its
+        /// reason - "ggml_cuda (auto: CUDA device found: NVIDIA RTX A5000; --backend overrides)". A GPU that was found but
+        /// could not be used is a warning naming what was given up and what runs instead, never a quiet CPU run; a Vulkan
+        /// device that is not chosen automatically is a hint. An explicit backend is reported as it is, not second-guessed.
+        /// </summary>
+        public static void EmitBackendChoice(ILogger logger, string? requestedBackendInput,
+            TensorSharp.Models.AutomaticBackendChoice automatic)
+        {
+            if (logger == null) throw new ArgumentNullException(nameof(logger));
+            if (!string.IsNullOrWhiteSpace(requestedBackendInput))
+            {
+                logger.LogInformation(LogEventIds.HostConfiguration,
+                    "Backend: {Backend} (requested by --backend, BACKEND or a --config file)",
+                    BackendCatalog.Canonicalize(requestedBackendInput) ?? requestedBackendInput);
+                return;
+            }
+            if (automatic == null) throw new ArgumentNullException(nameof(automatic));
+            logger.LogInformation(LogEventIds.HostConfiguration, "Backend: {Backend}", automatic.Describe());
+            if (automatic.Warning != null)
+                logger.LogWarning(LogEventIds.BackendUnavailable, "{Warning}", automatic.Warning);
+            if (automatic.Hint != null)
+                logger.LogInformation(LogEventIds.HostConfiguration, "{Hint}", automatic.Hint);
+        }
+
+        /// <summary>
         /// Say, once and before the startup load, when the backend this server will use is
         /// not the one that was asked for - and what happens as a result, which depends on
         /// who asked.

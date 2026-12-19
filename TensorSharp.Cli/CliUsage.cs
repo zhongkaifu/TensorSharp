@@ -384,7 +384,9 @@ namespace TensorSharp.Cli
             {
                 new OptionHelp("--backend <type>",
                     "Compute backend: cpu, cuda (direct CUDA), mlx (Apple), ggml_cpu, ggml_metal, ggml_cuda, or " +
-                    "ggml_vulkan. Default: ggml_cpu.",
+                    "ggml_vulkan. Default: auto, as the server: ggml_metal on macOS; elsewhere ggml_cuda when this build " +
+                    "has CUDA and the driver reports a usable CUDA device, else ggml_cpu (the startup log names the choice and " +
+                    "its reason).",
                     "--backend ggml_cuda"),
                 new OptionHelp("--gpu-device <N>",
                     "Vulkan device index for the ggml_vulkan backend on multi-GPU hosts (e.g. an integrated Intel " +

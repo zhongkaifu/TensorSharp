@@ -293,7 +293,8 @@ namespace TensorSharp.Cli
         /// <summary>
         /// Whether the exit path calls <see cref="TensorSharp.GGML.GgmlBasicOps.Shutdown"/>. Always
         /// for a GGML backend - a <c>ggml_*</c> / <c>ggml-*</c> spelling, or no <c>--backend</c> at
-        /// all, since the CLI defaults to ggml_cpu - so their teardown is exactly what it was. For
+        /// all, since the CLI's automatic choice is always a GGML backend (ggml_metal, ggml_cuda or
+        /// ggml_cpu: TensorSharp.Models.AutomaticBackend) - so their teardown is exactly what it was. For
         /// <c>cpu</c>, <c>cuda</c> and <c>mlx</c> only when this process already bound the native
         /// library (a host fallback such as the native dequantizer can): the teardown is a
         /// P/Invoke, and on a run that never touched GGML it would load GgmlOps only to find
@@ -465,7 +466,7 @@ namespace TensorSharp.Cli
             string mmProjPath = null;
             int maxTokens = 100;
             bool runTest = false;
-            string backendStr = "ggml_cpu";
+            string backendStr = null;   // no --backend: AutomaticBackend decides, after the arguments are read
             string testTemplatesDir = null;
             string inputJsonl = null;
             string multiTurnJsonl = null;
@@ -789,6 +790,21 @@ namespace TensorSharp.Cli
                         TryParseSamplingFlag(args, ref i, samplingConfig, ref pinnedSampling);
                         break;
                 }
+            }
+
+            // No --backend: the server's rule (AutomaticBackend) - ggml_metal on macOS, ggml_cuda where this build has CUDA and
+            // the driver reports a usable device, else ggml_cpu. Said through the CLI's log (the console's stderr and the log
+            // file), with the warning when a GPU was found but cannot be used, and the hint when a Vulkan device is not chosen
+            // automatically.
+            if (backendStr == null && !listGpus)
+            {
+                TensorSharp.Models.AutomaticBackendChoice automatic = TensorSharp.Models.AutomaticBackend.ForThisMachine;
+                backendStr = automatic.Backend;
+                _log.LogInformation(LogEventIds.HostConfiguration, "Backend: {Backend}", automatic.Describe());
+                if (automatic.Warning != null)
+                    _log.LogWarning(LogEventIds.HostConfiguration, "{Warning}", automatic.Warning);
+                if (automatic.Hint != null)
+                    _log.LogInformation(LogEventIds.HostConfiguration, "{Hint}", automatic.Hint);
             }
 
             // The placement is resolved once (flags, then the environment, then the defaults) and handed to the loader

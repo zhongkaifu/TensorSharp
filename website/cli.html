@@ -298,7 +298,7 @@ dotnet run --project TensorSharp.Cli/TensorSharp.Cli.csproj -- \
     <thead><tr><th>Option</th><th>Description</th></tr></thead>
     <tbody>
       <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>Maximum tokens to generate (default: 100).</td></tr>
-      <tr><td><code>--backend &lt;type&gt;</code></td><td>Compute backend: <code>cpu</code>, <code>cuda</code>, <code>mlx</code>, <code>ggml_cpu</code>, <code>ggml_metal</code>, <code>ggml_cuda</code>, <code>ggml_vulkan</code> (default: <code>ggml_cpu</code>).</td></tr>
+      <tr><td><code>--backend &lt;type&gt;</code></td><td>Compute backend: <code>cpu</code>, <code>cuda</code>, <code>mlx</code>, <code>ggml_cpu</code>, <code>ggml_metal</code>, <code>ggml_cuda</code>, <code>ggml_vulkan</code>. Default: auto, as the server: <code>ggml_metal</code> on macOS; elsewhere <code>ggml_cuda</code> when the build has CUDA and the driver reports a usable CUDA device, else <code>ggml_cpu</code>. The startup log names the choice and its reason.</td></tr>
       <tr><td><code>--gpu-device &lt;N&gt;</code></td><td>Vulkan device index for the <code>ggml_vulkan</code> backend on multi-GPU hosts (default: 0; env <code>TS_GGML_VULKAN_DEVICE</code>).</td></tr>
       <tr><td><code>--list-gpus</code></td><td>List the Vulkan devices ggml-vulkan can see (index + adapter name) and exit.</td></tr>
       <tr><td><code>--help</code></td><td>Print the full parameter reference (description, default, range, and an example per option) and exit; also shown when the CLI is started with no arguments.</td></tr>

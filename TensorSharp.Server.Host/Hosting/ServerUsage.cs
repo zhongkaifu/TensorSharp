@@ -150,7 +150,9 @@ namespace TensorSharp.Server.Host.Hosting
             {
                 new OptionHelp("--backend <type>",
                     "Compute backend: cpu, cuda, mlx, ggml_cpu, ggml_metal, ggml_cuda, or ggml_vulkan. " +
-                    "Default: ggml_metal on macOS, ggml_cpu elsewhere (BACKEND env var overrides).",
+                    "Default: auto - ggml_metal on macOS; elsewhere ggml_cuda when this build has CUDA and the driver " +
+                    "reports a usable CUDA device, else ggml_cpu. The startup log names the choice and why (BACKEND env " +
+                    "var overrides).",
                     "--backend ggml_vulkan"),
                 new OptionHelp("--gpu-device <N>",
                     "Vulkan device index for the ggml_vulkan backend on multi-GPU hosts (e.g. an integrated Intel GPU " +
