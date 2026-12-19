@@ -2291,6 +2291,7 @@ namespace
         };
         GroupedStreamSlot g_grouped_slots[TSG_MAX_DEVICES];
         std::atomic<long long> g_grouped_calls{0};
+        std::atomic<long long> g_grouped_shrunk{0};   // grouped streams that took smaller groups than they wanted
 
         bool grouped_buffer(ggml_backend_t backend, ggml_backend_buffer_t& buf, std::size_t& size, std::size_t want)
         {
@@ -2341,7 +2342,7 @@ namespace
     {
         if (!ensure_backend()) return 0;
         const int seq = p.seq_len, hidden = p.hidden_dim, n_used = p.n_used, n_exp = p.num_experts;
-        const int epg = std::max(1, std::min(experts_per_group, n_exp));
+        int epg = std::max(1, std::min(experts_per_group, n_exp));
         const std::size_t gs = static_cast<std::size_t>(p.gate_total_bytes / n_exp);
         const std::size_t us = static_cast<std::size_t>(p.up_total_bytes / n_exp);
         const std::size_t ds = static_cast<std::size_t>(p.down_total_bytes / n_exp);
@@ -2380,15 +2381,58 @@ namespace
             0 };
         const std::size_t io_acc_end = io_off[1] + grouped_align(ggml_backend_buft_get_alloc_size(buft, acc_t), align);
         const std::size_t io_size = io_acc_end + grouped_align(ggml_backend_buft_get_alloc_size(buft, out_t), align);
-        const std::size_t st_off[3] = { 0, grouped_align(ggml_backend_buft_get_alloc_size(buft, gate_w), align),
-            0 };
-        const std::size_t st_up_end = st_off[1] + grouped_align(ggml_backend_buft_get_alloc_size(buft, up_w), align);
-        const std::size_t st_size = st_up_end + grouped_align(ggml_backend_buft_get_alloc_size(buft, down_w), align);
-        if (!grouped_buffer(g_backend, slot.io, slot.io_size, io_size)
-            || !grouped_buffer(g_backend, slot.staging, slot.staging_size, st_size))
+        // One group's stacks of `k` experts: gate, then up, then down (the bytes a buffer type allocates for each, which on
+        // ggml-cuda pads a quantized stack's last row).
+        std::size_t st_off[3] = { 0, 0, 0 }, st_up_end = 0, st_size = 0;
+        auto size_staging = [&](int k) -> bool
+        {
+            ContextHandle sizing(ggml_init({ ggml_tensor_overhead() * 4 + 256, nullptr, true }));
+            if (sizing.value == nullptr) return false;
+            ggml_tensor* g = ggml_new_tensor_3d(sizing.value, static_cast<ggml_type>(p.gate_type), p.gate_ne0, p.gate_ne1, k);
+            ggml_tensor* u = ggml_new_tensor_3d(sizing.value, static_cast<ggml_type>(p.up_type), p.up_ne0, p.up_ne1, k);
+            ggml_tensor* d = ggml_new_tensor_3d(sizing.value, static_cast<ggml_type>(p.down_type), p.down_ne0, p.down_ne1, k);
+            st_off[1] = grouped_align(ggml_backend_buft_get_alloc_size(buft, g), align);
+            st_up_end = st_off[1] + grouped_align(ggml_backend_buft_get_alloc_size(buft, u), align);
+            st_size = st_up_end + grouped_align(ggml_backend_buft_get_alloc_size(buft, d), align);
+            return true;
+        };
+        if (!size_staging(epg))
+        {
+            set_last_error("MoE grouped stream: context failed.");
+            return 0;
+        }
+        if (!grouped_buffer(g_backend, slot.io, slot.io_size, io_size))
         {
             set_last_error("MoE grouped stream: the device could not allocate the staging buffers.");
             return 0;
+        }
+        // A device without room for a whole group's staging streams smaller groups, down to one expert, as the tiered
+        // layers' cold routes do (moe_ffn_device_routes_impl): the same routes and bytes in more, smaller uploads. A prompt
+        // step of Qwen4-35B-A3B UD-Q4_K_M at MAX_CONTEXT=262144 with 12.4 GB of an A5000 free (every routed expert on the
+        // host) had no room for the 512 MiB group and failed its request with HTTP 500; v2026.12.07 aborted the server there.
+        const int wanted = epg;
+        while (tsg::host_moe_seam_fault(tsg::kSeamFaultGroupedStagingAlloc)
+               || !grouped_buffer(g_backend, slot.staging, slot.staging_size, st_size))
+        {
+            const int fewer = std::max(1, epg / 2);
+            if (epg <= 1 || !size_staging(fewer))
+            {
+                set_last_error("MoE grouped stream: the device could not allocate the staging buffers.");
+                return 0;
+            }
+            epg = fewer;
+        }
+        if (epg < wanted)
+        {
+            static std::atomic<bool> s_warned{false};
+            if (!s_warned.exchange(true))
+            {
+                std::fprintf(stderr, "[moe-offload] a prompt step's streamed experts found no device room for a group of %d "
+                    "experts; they stream in groups of %d (%.1f MiB of staging) instead, which uploads the same bytes in more, "
+                    "smaller copies. Said once per process.\n", wanted, epg, st_size / 1048576.0);
+                std::fflush(stderr);
+            }
+            g_grouped_shrunk.fetch_add(1, std::memory_order_relaxed);
         }
         auto* io_base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(slot.io));
         auto* st_base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(slot.staging));
@@ -5366,6 +5410,12 @@ extern "C"
     TSG_EXPORT long long TSGgml_MoeGroupedStreamCalls()
     {
         return g_grouped_calls.load(std::memory_order_relaxed);
+    }
+
+    // Grouped streams that found no device room for their group's staging and streamed smaller groups.
+    TSG_EXPORT long long TSGgml_MoeGroupedStreamShrunk()
+    {
+        return g_grouped_shrunk.load(std::memory_order_relaxed);
     }
 
     // Separate ABI keeps every existing model's entry point unchanged.
