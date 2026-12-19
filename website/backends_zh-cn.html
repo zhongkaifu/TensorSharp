@@ -25,9 +25,9 @@
   <table>
     <thead><tr><th>你的硬件</th><th>推荐</th><th>参数</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td><strong>Apple Silicon（Mac）</strong></td><td>GGML Metal</td><td><code>ggml_metal</code></td><td>服务器在 macOS 上的默认后端（CLI 在所有系统上都默认 <code>ggml_cpu</code>，因此 CLI 需显式传 <code>--backend ggml_metal</code>）。<code>mlx</code> 是另一条 Apple Silicon GPU 路径。</td></tr>
+      <tr><td><strong>Apple Silicon（Mac）</strong></td><td>GGML Metal</td><td><code>ggml_metal</code></td><td>macOS 上服务端与 CLI 的默认后端。<code>mlx</code> 是另一条 Apple Silicon GPU 路径。</td></tr>
       <tr><td><strong>iPhone / iPad</strong></td><td>TensorAgent 的 GGML Metal</td><td><code>ggml_metal</code></td><td>原生 iOS 目标；使用 <code>TensorSharpAppleTargets=true</code> 构建 <code>TensorAgent</code>。要求 iOS 17.0 或更高版本，支持 arm64 的 iPhone 与 iPad（应用、分享扩展与原生 <code>.xcframework</code> 的部署目标都是 17.0）；应用声明了链接 iOS 27 SDK 时所需的单窗口 scene 生命周期。不使用 ASP.NET Core host，也不启动子进程。</td></tr>
-      <tr><td><strong>Windows / Linux + NVIDIA</strong></td><td>GGML CUDA</td><td><code>ggml_cuda</code></td><td>测试最充分的 NVIDIA 路径。<code>cuda</code> 是用于实验的直接 PTX/cuBLAS 后端。<a href="distributed_zh-cn.html">多 GPU 张量并行</a>可运行在 <code>ggml_cuda</code>、<code>ggml_vulkan</code> 与 <code>cuda</code> 上。</td></tr>
+      <tr><td><strong>Windows / Linux + NVIDIA</strong></td><td>GGML CUDA</td><td><code>ggml_cuda</code></td><td>测试最充分的 NVIDIA 路径；在 Linux 与 Windows 上，构建带 CUDA 且驱动报告可用的 CUDA 设备时是服务端与 CLI 的默认后端，启动日志会说明原因（<code>Backend: ggml_cuda (auto: CUDA device found: …)</code>）。<code>cuda</code> 是用于实验的直接 PTX/cuBLAS 后端。<a href="distributed_zh-cn.html">多 GPU 张量并行</a>可运行在 <code>ggml_cuda</code>、<code>ggml_vulkan</code> 与 <code>cuda</code> 上。</td></tr>
       <tr><td><strong>Windows / Linux + AMD / Intel / NVIDIA</strong></td><td>GGML Vulkan</td><td><code>ggml_vulkan</code></td><td>与厂商无关的 GPU 路径（ggml-vulkan，驱动支持时启用 cooperative-matrix 加速）。当主机存在 Vulkan 运行时时会在原生构建时自动启用；用 <code>--no-vulkan</code> 退出。</td></tr>
       <tr><td><strong>无 GPU / 可移植 / 调试</strong></td><td>纯 C# CPU</td><td><code>cpu</code></td><td>无原生依赖，且托管 matmul 现在跑在多核工作线程池上。请按实际负载对比 <code>ggml_cpu</code>（原生内核）。</td></tr>
     </tbody>

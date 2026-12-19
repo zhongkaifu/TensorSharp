@@ -29,11 +29,22 @@ EmbeddingGemma 2 加载投影器后，两个嵌入端点也接受有序媒体 co
 |---|---|---|---|
 | Direct CUDA/cuBLAS | `--backend cuda` | NVIDIA 推理与实验 | 通过 CUDA Driver API、cuBLAS GEMM、常用 Float32 PTX 内核（fill、unary、binary、ternary、activations、RMSNorm、softmax、RoPE/RoPEEx、SDPA、GQA prefill/decode、causal mask、gather/concat），以及受支持 GGUF 量化类型的原生量化 matmul/get-rows 加速推理；未实现的算子会回退到 CPU，同时保持张量语义。 |
 | MLX Metal | `--backend mlx` | Apple Silicon（GGML Metal 之外的另一选择） | 基于 [mlx-c](https://github.com/ml-explore/mlx-c) 的 GPU 加速路径。实现了原生量化算子（Q4_K_M、Q8_0、Q5_K、Q6_K、IQ2_XXS、IQ4_XS、IQ4_NL、MXFP4 等无需反量化到 FP32）、融合 decode / prefill Metal kernel（融合 gate+up+SiLUMul MoE、融合多维 KV 写入）、编译图 kernel、定期 `async_eval` 让 GPU/CPU 工作重叠的异步 worker 派发、用堆叠权重 slab 的批处理 MoE 解码、MoE 专家 offload、通过 `mlock(2)` 把 GGUF mmap 钉在物理内存、按宿主机派生的分配器上限（`TS_MLX_MEMORY_LIMIT_MB` / `TS_MLX_CACHE_LIMIT_MB` / `TS_MLX_WIRED_LIMIT_MB`），并对未实现的算子提供 CPU 回退。依赖 `libmlxc`（可通过 `TensorSharp.Backends.MLX/build-native-macos.sh` 在本地编译，或用 `TENSORSHARP_MLX_LIBRARY` / `TENSORSHARP_MLX_LIBRARY_DIR` 指定路径）。 |
-| GGML Metal | `--backend ggml_metal` | Apple Silicon（macOS 上服务端的默认后端；CLI 在所有平台上默认 `ggml_cpu`） | 通过 Apple Metal 进行 GPU 加速。量化权重通过 host 指针缓冲区从 GGUF 文件零拷贝映射到 Metal command buffer，常驻内存接近模型在磁盘上的大小。 |
-| GGML CUDA | `--backend ggml_cuda` | 通过 ggml 使用 NVIDIA 推理 | 通过 GGML CUDA 在 Windows 或 Linux + NVIDIA GPU 上进行加速。量化权重在加载时一次性上传到设备显存，之后释放主机端拷贝。 |
+| GGML Metal | `--backend ggml_metal` | Apple Silicon（macOS 上服务端与 CLI 的默认后端） | 通过 Apple Metal 进行 GPU 加速。量化权重通过 host 指针缓冲区从 GGUF 文件零拷贝映射到 Metal command buffer，常驻内存接近模型在磁盘上的大小。 |
+| GGML CUDA | `--backend ggml_cuda` | 通过 ggml 使用 NVIDIA 推理（Linux 与 Windows 上，构建带 CUDA 且驱动报告可用的 CUDA 设备时，服务端与 CLI 的默认后端） | 通过 GGML CUDA 在 Windows 或 Linux + NVIDIA GPU 上进行加速。量化权重在加载时一次性上传到设备显存，之后释放主机端拷贝。 |
 | GGML Vulkan | `--backend ggml_vulkan` | 通过 ggml 的厂商无关 GPU 推理 | 通过 GGML Vulkan 在 Windows 或 Linux 上加速——支持带 Vulkan 1.3 驱动的 AMD、Intel 与 NVIDIA GPU，驱动支持时使用 cooperative-matrix（KHR coopmat / NV coopmat2）着色器。权重与 GGML CUDA 一样常驻显存，并复用同样的融合整模型 decode/prefill 图。机器有 Vulkan 运行时（已安装 loader）时原生构建会自动启用；未安装 Vulkan SDK 或发行版开发包时，构建会通过 `eng/fetch-vulkan-toolchain.ps1` / `eng/fetch-vulkan-toolchain.sh` 自动下载便携工具链（headers、glslc、SPIRV-Headers，Windows 上还有 loader 导入库）。用 `--no-vulkan`（或 `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=OFF`）退出。 |
 | GGML CPU | `--backend ggml_cpu` | 原生 CPU 内核 | 使用原生 GGML 与优化内核进行 CPU 推理。量化权重以零拷贝方式从 GGUF 文件映射；ARM64 例外：只被矩阵乘法读取的量化权重会被复制一次到 ggml-cpu 的重排布局（常驻内存约等于这些权重的大小，提示速度约翻倍）。`TS_GGML_CPU_REPACK=0` 让它们保持零拷贝（见[环境变量矩阵](docs/env_var_feature_matrix_zh-cn.md#矩阵外的-ggml-cpu-后端开关)）。 |
 | 纯 C# CPU | `--backend cpu` | 可移植性与调试 | 可移植的 CPU 推理：模型计算不加载任何原生库（桌面平台上的图像文件读写仍经由 Magick.NET，服务端启动时也会探测 GGML / CUDA 后端）。托管矩阵乘跑在一个常驻的"自旋后挂起"工作线程池上，默认宽度是可用核心数的一半，Apple 芯片上取全部核心（`TS_CPU_THREADS` 及下文其余 `TS_CPU_*` 开关）；在 direct 视频网络（Wan、MiniMax-H3）上，量化权重直接以 GGUF 存储类型参与乘法，而不再在加载时展开成 F32。DeepSeek V4.1 Flash 在这里运行于共享运行时的托管执行器，是正确性与可移植性路径，而非服务路径。 |
+
+### 自动选择后端
+
+未传 `--backend`（也没有 `BACKEND` 或 `--config` 文件中的 `backend`）时，`TensorSharp.Server.Host` 与 `TensorSharp.Cli` 按同一规则选择：
+
+- **macOS：** `ggml_metal`。
+- **Linux 与 Windows：** 原生库带 CUDA 编译，**且** CUDA 驱动报告一个 TensorSharp 能运行的设备（CUDA 13 驱动、计算能力 7.5 及以上）时为 `ggml_cuda`；否则为 `ggml_cpu`。2026-12 之前在所有 Linux 与 Windows 机器上都是 `ggml_cpu`，所以在 NVIDIA 机器上不带 `--backend` 启动的服务端会在 CPU 上运行。
+- **为什么是 `ggml_cuda` 而不是 `cuda`：** 每个模型家族都能以其快速执行器在 `ggml_cuda` 上加载；直接 `cuda` 后端拒绝 MiniMax-M3.1，并让 GLM 5.x（`glm-dsa`）和 Muse Spark 走较慢的托管逐算子路径。若 `--backend cuda` 对你的模型更快，请显式指定。
+- **会说明，从不静默：** 服务端日志写 `Backend: ggml_cuda (auto: CUDA device found: NVIDIA RTX A5000; --backend overrides)`（显式指定时为 `Backend: cuda (requested by --backend, BACKEND or a --config file)`）；CLI 在启动日志中写同样一行。找到 CUDA 设备但无法使用（驱动过旧、GPU 过旧、仅 CPU 的构建、驱动探测失败）时会给出警告，写明放弃了什么、改为运行 `ggml_cpu`。
+- **不会自动选择 Vulkan**（发布包不带 Vulkan 构建，集成显卡也可能比 CPU 慢）。带 Vulkan 的构建在看到 Vulkan 设备且没有可用 CUDA 设备时，会提示 `--backend ggml_vulkan` 可能更快。
+- 显式的 `--backend` 始终优先，不会被自动选择替换。
 
 **嵌入编码器使用独立执行器。** `cpu` 路径持有紧凑的量化数组与模型专属线程池，通过 `--embedding-threads` 配置（默认四个线程）；原生嵌入后端可能复制或重排权重。该路径的存储与线程策略见[嵌入执行](docs/embeddings_zh-cn.md#c-api-与实现)。
 
@@ -344,7 +355,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --backend cu
 | `--mmproj <path\|none>` | 多模态投影器路径：mmproj GGUF；对 Gemma 4 家族也可以是保存视觉塔的 HuggingFace `.safetensors` 分片，用于没有发布 mmproj 的检查点（DiffusionGemma 的 `model-00011-of-00011.safetensors`）。safetensors 分片只提供图像输入。`none`（不区分大小写）不加载投影器，也跳过下面的查找，与服务端一致。未传 `--mmproj` 时，CLI 只在给出 `--image`、`--audio` 或 `--video` 时才到模型旁边查找配套投影器（视频既需要视觉投影器，也需要音频投影器），按各架构自己的文件名：Gemma 4 为 `gemma-4-mmproj-F16.gguf`；Qwen 3.5 系列为 `Qwen3.5-mmproj-F16.gguf`，Bonsai2 为 `Ternary-Bonsai-2-27B-mmproj-BF16.gguf` / `Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf`；Muse-Glimmer 为 `*mmproj*Muse*Glimmer*.gguf`；GLM-5.x 与 Qwen 3.8 Flash Next 为 `*mmproj*.gguf`；Mistral 3 为 `mistral3-mmproj.gguf` 或 `*mmproj*istral*.gguf`；Nemotron-H 为 `*Nemotron*mmproj*.gguf` 或 `*mmproj*Nemotron*.gguf`；DeepSeek V4.1 为 `deepseek41.vision.gguf`。Gemma 4 的 `.safetensors` 视觉分片从不自动识别。 |
 | `--chat-template-file <path>` | 用 Jinja 聊天模板替换 GGUF 的 `tokenizer.chat_template`，与 llama.cpp 的 `--chat-template-file` 相同：用于模型仓库里修正过的 `chat_template.jinja`，或没有模板的 GGUF。在模型加载前读取并解析；文件不存在、为空或无法解析属于配置错误（退出码 1）。对 TensorSharp 平时用自带渲染器的模型族（GPT-OSS、DeepSeek V4.1、MiniMax-M3、GLM-5.2/5.3、Nemotron-H、Hunyuan Dense、Mistral 3）同样生效。只有模板文本改变：输出解析器、工具调用格式和 BOS 处理仍沿用该模型族的。 |
 | `--max-tokens <N>` | 最大生成 token 数（默认：100） |
-| `--backend <type>` | 计算后端：`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan`（默认：`ggml_cpu`，在包括 macOS 在内的所有平台上都是如此） |
+| `--backend <type>` | 计算后端：`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan`。默认：**自动**，与服务端规则相同（[自动选择后端](#自动选择后端)）：macOS 上为 `ggml_metal`；其他平台在构建带 CUDA 且驱动报告可用的 CUDA 设备时为 `ggml_cuda`，否则为 `ggml_cpu`。启动日志写明所选后端及原因（`Backend: ggml_cuda (auto: CUDA device found: NVIDIA RTX A5000; --backend overrides)`）。 |
 | `--gpu-device <N>` | `ggml_vulkan` 后端使用的 Vulkan 设备索引，用于多 GPU 主机（例如同时装有 Intel 集成显卡和 NVIDIA 独立显卡的机器）。默认使用设备 0；可用 `--list-gpus` 查看索引。也可通过环境变量 `TS_GGML_VULKAN_DEVICE` 设置。 |
 | `--list-gpus` | 列出 ggml-vulkan 可见的 Vulkan 设备（索引 + 显卡名称）后退出 |
 | `--n-cpu-moe <N>` / `-ncmoe <N>` | 把前 N 层的路由 MoE 权重留在系统内存里并在 CPU 上做乘法；注意力、norm、路由器与始终活跃的共享专家仍留在加速器上（等价于 llama.cpp 的 `--n-cpu-moe`）。正是它让 35B-A3B 这类 MoE 能与长上下文 KV 缓存一起塞进 12–16 GB 的显卡。传 `all` 表示所有层。默认：所有架构（含 DeepSeek V4.1 与 GLM 5.x）都是 0 —— 装不下的模型会在加载时被拒绝并告知需要卸载多少层，而不会被悄悄卸载（环境变量 `TS_N_CPU_MOE`）。详见[混合专家 CPU 卸载](#混合专家-cpu-卸载--n-cpu-moe)。 |
@@ -714,7 +725,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/s
 | `--embedding-threads <N>` / `--embedding-context-size <N>` | 编码器的 CPU 线程数（默认由后端决定），以及每条输入的 token 上限（默认即模型上下文长度，且不能超过它）。只接受正整数。需要 `--embeddings`。 |
 | `--port <N>` / `--host <address>` | 监听端口与绑定网卡（默认：`5000`、`0.0.0.0`——即所有网卡）。macOS 上 5000 端口被隔空播放接收器占用，请换一个端口或关闭该功能。环境变量：`PORT` / `HOST`。 |
 | `--urls <urls>` | 完整监听 URL（分号分隔），用于 `--port`/`--host` 表达不了的情形（HTTPS、同时绑定多个端点）。两者都给时以 `--port`/`--host` 为准；三者都不给时依次回退到 `PORT`/`HOST` 与 `ASPNETCORE_URLS`。 |
-| `--backend <type>` | 默认计算后端（macOS 上默认 `ggml_metal`，其他平台默认 `ggml_cpu`；省略且本机具备平台默认后端时不打印任何警告；平台默认后端缺失时，启动会警告 `The platform default backend 'X' is unavailable on this machine (available: …). Using 'Y' instead`；显式指定本机没有的后端会拒绝启动模型的加载（退出码 2），不带模型的服务端则警告并回退到可用后端）：`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan` |
+| `--backend <type>` | 默认计算后端（默认：**自动**——macOS 上为 `ggml_metal`；其他平台在构建带 CUDA 且驱动报告可用的 CUDA 设备时为 `ggml_cuda`，否则为 `ggml_cpu`，见[自动选择后端](#自动选择后端)；启动日志写明所用后端及原因，如 `Backend: ggml_cuda (auto: CUDA device found: …; --backend overrides)` 或 `Backend: cuda (requested by --backend, BACKEND or a --config file)`；自动选择的后端在本机缺失时，启动会警告 `The platform default backend 'X' is unavailable on this machine (available: …). Using 'Y' instead`；显式指定本机没有的后端会拒绝启动模型的加载（退出码 2），不带模型的服务端则警告并回退到可用后端）：`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan` |
 | `--tp <N>` | 张量并行度，仅切分层内权重；默认 `1`。需要架构与 GPU 后端支持。与 `--layer-split P` 一起使用时，在声明支持的架构上选择混合放置（P 个整层阶段，每个阶段 N 张 GPU，仅限单进程）；不支持的请求在启动时失败。环境变量：`TENSORSHARP_TP_DEGREE`。 |
 | `--layer-split <N>` | 按层切分使用的本地 GPU 数；完整层放在不同设备。支持的架构可配合 `--tp-node-id`、`--tp-peers` 跨节点运行；与大于 1 的 `--tp T` 一起使用时选择混合放置（仅限单进程）。详见[多节点推理](docs/multi-node-inference.md)。环境变量：`TENSORSHARP_LAYER_SPLIT_DEGREE`。 |
 | `--tp-node-id <N>` | 多节点（分布式）张量并行中本节点的 0 起始编号。服务端只能是节点 `0`（对外提供 HTTP 的 driver）；其余节点请用 `TensorSharp.Cli` 启动。必须与 `--tp-peers` 一起使用。环境变量：`TENSORSHARP_TP_NODE_ID`。 |
@@ -872,7 +883,7 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 
 | 变量 | 说明 |
 |---|---|
-| `BACKEND` | 未传 `--backend` 时使用的默认计算后端（`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan`；默认：macOS 为 `ggml_metal`，其他平台为 `ggml_cpu`） |
+| `BACKEND` | 未传 `--backend` 时使用的默认计算后端（`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan`；默认：**自动**，见[自动选择后端](#自动选择后端)） |
 | `MAX_TOKENS` | 未传 `--max-tokens` 时的最大生成长度：请求未携带上限时用它填充，请求要求更多时按它截断（默认：`20000`，该默认值只填充、不截断） |
 | `MAX_CONTEXT` | 要分配的上下文窗口，覆盖 GGUF 自报的长度。设了它就是**硬上限**：缓存加一整个 `n_ubatch` 的计算图装得下就照办，装不下就带着具体数字拒绝加载。不设时，自报长度只是**上界**——权重加载完之后运行时会去问各设备实际还剩多少显存，按能装下的大小定上下文，并把选中的值打印出来。GLM-5.2 自报 1,048,576 token（约 93 GiB 的 KV）；在 3x RTX PRO 6000 上按层切分选到 342,272，`--tp 3` 选到 91,136，`--n-cpu-moe 30` 选到 646,400。在 `--backend cuda` 上，共享解码运行时（其上的每个模型族：Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next、Mistral 3、Hunyuan Dense）加载时不分配窗口：每个请求都在按它自己大小创建的 slot 里运行，所以 `MAX_CONTEXT` 是单个请求能达到的最长上下文；主缓存从 1,024 个单元起步（`TS_KV_INITIAL_TOKENS` 只能让它更小，不能更大） |
 | `TENSORSHARP_CUDA_DEVICE_BUDGET_MB` | `--backend cuda`：容量检查与分配器可使用的显存（MB）。未设置时读取独占显存：NVML（存在时才加载）约束 cuMemGetInfo——在 Windows（WDDM）上后者的总量包含共享系统内存，空闲量只计本进程；在 Windows 上，会超出独占显存的分配会先交还缓存块和已结束的会话，而不是溢出到共享内存。在 Linux 上，除非设置了该值，这一保护不启用。缺少 NVML 或 GPU 与其他进程共用时，可设为略低于独占显存。详见[环境变量矩阵](docs/env_var_feature_matrix_zh-cn.md)。 |
@@ -2126,7 +2137,7 @@ Transformer（原生整图与纯 C# 实现）的开关——`TS_QWEN21_FLASH`、
 
 | 功能 | 默认 | 环境变量 | CLI 等价参数 |
 |---|---|---|---|
-| 默认计算后端 | 服务端：macOS 为 `ggml_metal`，其他平台为 `ggml_cpu`；CLI：所有平台均为 `ggml_cpu` | `BACKEND`（仅服务端） | `--backend` |
+| 默认计算后端 | 自动，服务端与 CLI 相同：macOS 为 `ggml_metal`；构建带 CUDA 且有可用 CUDA 设备时为 `ggml_cuda`；否则 `ggml_cpu`（[自动选择后端](#自动选择后端)） | `BACKEND`（仅服务端） | `--backend` |
 | 首个生成 token 的 logits 导出（后端 A/B） | 关闭 | `TS_DUMP_LOGITS=<路径>` 以原始 float32 一次性写出**决定第一个生成 token 的 logits**：整个提示词处理完之后的最后一行，不论提示词怎么跑的（一次前向或分多块、逐序列 / fused / 批量 prefill、`--tp`、`--layer-split`、`--benchmark` 的 `Forward` 或 `ForwardRefill`）。绝不会是预热前向、decode 前向或预热请求（`--warmup-runs`、服务端前缀缓存预热、benchmark 预热轮）。旁边的 `<路径>.json` 记录向量的 SHA-256、提示词长度与指纹、每一次 prefill 前向及其所属的计划路径、以及第一个 token，因此 `eng/validation/compare-parallel-logits.py` 能拒绝来自不同提示词的向量和过期的 sidecar。多个请求并发时，导出的是最先采样的那个请求这样就能用 logit 向量而不是生成文本来比较两个后端——贪心解码会把一次几乎打平的比分变成一句明显不同的话 | — |
 | MLX 后端库查找 | 优先探测应用目录 | `TENSORSHARP_MLX_LIBRARY`（`libmlxc` 完整路径）、`TENSORSHARP_MLX_LIBRARY_DIR`（目录） | — |
 | MLX 流水化贪心 decode（仅 CLI `--benchmark`） | 满足条件时启用 | — | — |
