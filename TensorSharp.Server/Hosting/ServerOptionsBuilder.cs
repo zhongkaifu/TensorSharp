@@ -455,12 +455,18 @@ public static class ServerOptionsBuilder
     }
 
     /// <summary>
-    /// The backend asked for when neither <c>--backend</c> nor <c>BACKEND</c> names one:
-    /// ggml_metal on macOS, ggml_cpu elsewhere. <see cref="Build"/> still falls back from it
-    /// to a backend this machine actually has; the startup banner compares against it to
-    /// say so.
+    /// The backend asked for when neither <c>--backend</c> nor <c>BACKEND</c> (nor a <c>--config</c> file) names one:
+    /// <see cref="TensorSharp.Models.AutomaticBackend"/>'s choice, shared with the CLI - ggml_metal on macOS; elsewhere
+    /// ggml_cuda when the native library has CUDA and the driver reports a usable CUDA device, else ggml_cpu. It used to be
+    /// ggml_cpu on every Linux and Windows machine, so a server started without <c>--backend</c> on a CUDA box ran a
+    /// 35B MoE on the CPU. <see cref="Build"/> still falls back from it to a backend this machine actually has; the
+    /// startup banner says which was chosen and why (<c>StartupBanner.EmitBackendChoice</c>).
     /// </summary>
-    public static string PlatformDefaultBackend => OperatingSystem.IsMacOS() ? "ggml_metal" : "ggml_cpu";
+    public static string PlatformDefaultBackend => AutomaticBackendChoice.Backend;
+
+    /// <summary>This machine's automatic backend and the reason for it, probed once per process.</summary>
+    public static TensorSharp.Models.AutomaticBackendChoice AutomaticBackendChoice
+        => TensorSharp.Models.AutomaticBackend.ForThisMachine;
 
     /// <summary>Backend originally requested via <c>--backend</c> / <c>BACKEND</c> (without the OS-default fallback).</summary>
     public static string? ReadConfiguredBackendInput(string[] args)
