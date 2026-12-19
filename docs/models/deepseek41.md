@@ -454,8 +454,15 @@ and in the arguments of Strata's tier kernels and grouped expert GEMM on
 `ggml_metal`, whose decode steps then run on the event seams. Before
 2026-12-13 a clamped layer took no tier and the host computed every route.
 The grouped expert GEMM takes Q2_0 experts only; other formats' prompt chunks
-stream through ggml's `MUL_MAT_ID`. The tiers have not been measured with V4.1
-real weights yet.
+stream through ggml's `MUL_MAT_ID`.
+
+A discrete GPU keeps the layer plan until the routing profile covers the model,
+and records every layer's routing meanwhile. The YOCO layers 20-39 prefill only
+the last 140 positions of a prompt call, so they record far fewer routes than
+layers 0-19 (3,636 against 58,734 a load of the engine benchmark's text_short and
+prefill_8k on the 1214 UD-Q2_K_XL). Once the profile's busiest layer has 20,000
+routes, each other layer needs 8 routes a routed expert, so the second load
+takes the tier, where six loads had kept the layer plan first.
 
 ## Engram tables
 
