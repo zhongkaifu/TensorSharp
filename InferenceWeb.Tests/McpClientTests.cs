@@ -253,7 +253,7 @@ public sealed class McpClientTests : IDisposable
     // ---------------------------------------------------------------- Streamable HTTP
 
     /// <summary>A Streamable HTTP MCP server in the test process.</summary>
-    private sealed class HttpServer : HttpMessageHandler
+    internal sealed class HttpServer : HttpMessageHandler
     {
         public int Initializations;
         public bool ExpireOnNextCall;
@@ -350,6 +350,30 @@ public sealed class McpClientTests : IDisposable
         """{ "mcpServers": { "dict": { "url": "http://localhost:9/mcp", "headers": { "Authorization": "Bearer secret" } } } }""",
         "test.json");
 
+    /// <summary>
+    /// Two servers, <c>dict</c> and <c>thesaurus</c>, each its own <see cref="HttpServer"/> (its own session) behind one
+    /// handler that routes by path; each offers a <c>lookup</c> tool, so the host declares <c>mcp__dict__lookup</c> and
+    /// <c>mcp__thesaurus__lookup</c>.
+    /// </summary>
+    internal static Task<McpToolHost> StartTwoServersAsync() => McpToolHost.StartAsync(McpConfig.Parse(
+        """
+        { "mcpServers": {
+            "dict": { "url": "http://localhost:9/dict/mcp", "headers": { "Authorization": "Bearer secret" } },
+            "thesaurus": { "url": "http://localhost:9/thesaurus/mcp", "headers": { "Authorization": "Bearer secret" } } } }
+        """, "two.json"), httpHandler: new RoutingHandler());
+
+    private sealed class RoutingHandler : HttpMessageHandler
+    {
+        private readonly Dictionary<string, HttpMessageInvoker> _servers = new(StringComparer.Ordinal)
+        {
+            ["/dict/mcp"] = new HttpMessageInvoker(new HttpServer()),
+            ["/thesaurus/mcp"] = new HttpMessageInvoker(new HttpServer()),
+        };
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            _servers[request.RequestUri!.AbsolutePath].SendAsync(request, cancellationToken);
+    }
+
     [Fact]
     public async Task AStreamableHttpServerKeepsItsSessionAndStartsANewOneWhenItIsForgotten()
     {
@@ -418,5 +442,38 @@ public sealed class McpClientTests : IDisposable
         SkillRequestPlan? noTools = SkillRequestPlan.Create(
             null!, null, null, null, "qwen35", 32768, options, out _, allowTools: false);
         Assert.True(noTools == null || noTools.Tools.All(tool => !tool.Name.StartsWith(McpToolHost.NamePrefix, StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    /// An API request's <c>mcp_servers</c> opts in to exactly the servers it lists: one listed server's tools and none of
+    /// the other's, both when it lists both, nothing for a name the host does not have, nothing without the field - with
+    /// or without tools of its own. The Web UI (not on request only) gets every server's without the field.
+    /// </summary>
+    [Fact]
+    public async Task AnApiRequestGetsOnlyTheMcpServersItLists()
+    {
+        await using McpToolHost host = await StartTwoServersAsync();
+        Assert.Equal(new[] { "mcp__dict__lookup", "mcp__thesaurus__lookup" }, host.Declarations.Select(t => t.Name).OrderBy(n => n));
+        ServerHostingOptions options = ServerOptionsBuilder.Build(new[] { "--no-skills", "--no-multi-agent" }, _root);
+        options.AttachMcp(host);
+        var clientTools = new List<ToolFunction> { new() { Name = "read", Description = "Read a file." } };
+
+        string[] Mcp(List<ToolFunction>? own, IReadOnlyList<string>? listed, bool onRequestOnly = true) =>
+            SkillRequestPlan.Create(null!, null, null, own, "qwen35", 32768, options, out _,
+                    hostToolsOnRequestOnly: onRequestOnly, mcpServers: listed)?.Tools
+                .Select(t => t.Name).Where(n => n.StartsWith(McpToolHost.NamePrefix, StringComparison.Ordinal))
+                .OrderBy(n => n, StringComparer.Ordinal).ToArray() ?? Array.Empty<string>();
+
+        foreach (List<ToolFunction>? own in new[] { null, clientTools })
+        {
+            Assert.Equal(new[] { "mcp__dict__lookup" }, Mcp(own, new[] { "dict" }));
+            Assert.Equal(new[] { "mcp__thesaurus__lookup" }, Mcp(own, new[] { "thesaurus" }));
+            Assert.Equal(new[] { "mcp__dict__lookup", "mcp__thesaurus__lookup" }, Mcp(own, new[] { "dict", "thesaurus" }));
+            Assert.Empty(Mcp(own, new[] { "nope" }));
+            Assert.Equal(new[] { "mcp__dict__lookup" }, Mcp(own, new[] { "dict", "nope" }));
+            Assert.Empty(Mcp(own, Array.Empty<string>()));
+            Assert.Empty(Mcp(own, null));
+        }
+        Assert.Equal(new[] { "mcp__dict__lookup", "mcp__thesaurus__lookup" }, Mcp(null, null, onRequestOnly: false));
     }
 }

@@ -14,6 +14,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp;
 using TensorSharp.AgentHost.Agents;
+using TensorSharp.AgentHost.Mcp;
 using TensorSharp.AgentHost.Skills;
 using TensorSharp.Models;
 using TensorSharp.Models.Lora;
@@ -106,6 +107,33 @@ public sealed class ApiRequestHostToolsTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// With two MCP servers attached (<c>dict</c>, <c>thesaurus</c>), <c>mcp_servers</c> opts an API request in to exactly
+    /// the servers it lists: one listed server's tools and none of the other's, both when both are listed, nothing for a
+    /// name the host does not have, and nothing without the field - with or without tools of its own.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Endpoints))]
+    public async Task ARequestGetsOnlyTheMcpServersItLists(string endpoint)
+    {
+        await using McpToolHost host = await McpClientTests.StartTwoServersAsync();
+
+        foreach (bool own in new[] { false, true })
+        {
+            async Task<string[]> Mcp(string? listed) =>
+                (await Send(endpoint, own, listed == null ? null : "\"mcp_servers\":" + listed, host)).ToolNames
+                    .Where(n => n.StartsWith(McpToolHost.NamePrefix, StringComparison.Ordinal))
+                    .OrderBy(n => n, StringComparer.Ordinal).ToArray();
+
+            Assert.Empty(await Mcp(null));
+            Assert.Empty(await Mcp("[]"));
+            Assert.Equal(new[] { "mcp__dict__lookup" }, await Mcp("[\"dict\"]"));
+            Assert.Equal(new[] { "mcp__thesaurus__lookup" }, await Mcp("[\"thesaurus\"]"));
+            Assert.Equal(new[] { "mcp__dict__lookup", "mcp__thesaurus__lookup" }, await Mcp("[\"dict\",\"thesaurus\"]"));
+            Assert.Empty(await Mcp("[\"nope\"]"));
+        }
+    }
+
     [Fact]
     public async Task TheWebUi_KeepsTheHostsTools()
     {
@@ -132,10 +160,12 @@ public sealed class ApiRequestHostToolsTests : IDisposable
 
     // ---------------------------------------------------------------- requests
 
-    private async Task<Turn> Send(string endpoint, bool clientTools, string? extra)
+    private async Task<Turn> Send(string endpoint, bool clientTools, string? extra, McpToolHost? mcp = null)
     {
         using var service = new RecordingService();
         ServerHostingOptions options = Options();
+        if (mcp != null)
+            options.AttachMcp(mcp);
         service.LoadModel(_model, null, options.DefaultBackend);
         var context = new DefaultHttpContext();
         context.Request.ContentType = "application/json";

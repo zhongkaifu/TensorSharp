@@ -1282,7 +1282,7 @@ discovery default, and it gets no code-execution, sub-agent or MCP tools: only
 `"skills": [...]` (the named skills; the catalog is advertised only with
 `"skills_discovery": true` as well) or `"skills_discovery": true` offers skills, and
 either brings the code tools with `--code-exec`; `"multi_agent": true` offers
-delegation and `"mcp_servers": [...]` the named MCP servers. The Web UI is
+delegation and `"mcp_servers": [...]` the tools of only the MCP servers it lists. The Web UI is
 unchanged. With the catalog and host tools merged in, a pi turn carried 3,045 more
 prompt tokens, and a 4B model called `skills_list` eight times instead of the client's
 `read` (issue #285); a plain completion with no tools at all was reported at about

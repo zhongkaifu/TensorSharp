@@ -420,7 +420,7 @@ DiffusionGemma、LTX 2.5、Wan 2.1/2.2 与 MiniMax-H3 仅支持单设备。
 
 在 HTTP API 上，工具调用以各协议自己的形状返回：`tool_calls`（Chat Completions、Ollama）、`function_call` 输出项（Responses；每个调用配一条 `function_call_output` 发回），以及由 `tool_result` 块回答的 `tool_use` 块（Anthropic Messages）。
 
-API 端点（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama`）上的请求，无论是否自带工具，都按客户端发送的原样交给模型：除非请求要求（`skills`、`skills_discovery`、`multi_agent`、`mcp_servers`），服务端不加入技能、代码、子智能体或 MCP 工具（Web UI 保留它们）。自带工具的请求按客户端自己的智能体循环（pi、Codex、opencode）处理：在没有 developer 角色的模板上把 `developer` 消息按 system 消息渲染；并把 `chat_template_kwargs.enable_thinking` 当作 `think` 开关。`--chat-template-file`（服务端与 CLI）用 Jinja 文件替换 GGUF 的聊天模板 → [自带工具的智能体客户端](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#自带工具的智能体客户端picodexopencode)
+API 端点（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama`）上的请求，无论是否自带工具，都按客户端发送的原样交给模型：除非请求要求（`skills`、`skills_discovery`、`multi_agent`，以及只带来所列服务器工具的 `mcp_servers`），服务端不加入技能、代码、子智能体或 MCP 工具（Web UI 保留它们）。自带工具的请求按客户端自己的智能体循环（pi、Codex、opencode）处理：在没有 developer 角色的模板上把 `developer` 消息按 system 消息渲染；并把 `chat_template_kwargs.enable_thinking` 当作 `think` 开关。`--chat-template-file`（服务端与 CLI）用 Jinja 文件替换 GGUF 的聊天模板 → [自带工具的智能体客户端](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md#自带工具的智能体客户端picodexopencode)
 
 ## Agent Skills（智能体技能）
 

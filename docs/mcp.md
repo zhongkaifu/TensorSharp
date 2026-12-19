@@ -99,8 +99,9 @@ By task: **web analysis** `chrome-devtools`, `fetch`, `playwright`, `exa`, `mark
   turns servers on and off while the server runs (`POST /api/mcp/{id}` with `{"enabled": true}`; refused from other
   machines and other origins, like Studio's controls); what it turns on is saved and starts again with the server. Each
   chat can leave out servers that are on, and sends the ones it wants as `mcp_servers`.
-- **An API request** on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/api/chat/ollama` is offered only
-  the servers it names: `"mcp_servers": ["fetch", "time"]`. Without the field (or with `[]`) it gets no MCP tools, as it
+- **An API request** on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/api/chat/ollama` opts in with
+  `"mcp_servers": ["fetch", "time"]` and is offered the tools of only the servers it lists, and of no other server that is
+  on; a listed name the host does not have adds nothing. Without the field (or with `[]`) it gets no MCP tools, as it
   gets none of the host's other tools unless it asks. The Web UI's chat sends the field to narrow the servers that are
   on (`[]` for none).
 - **CLI.** `--mcp` and `--mcp-config` apply to a one-shot run and to `--chat`. In chat, `/mcp` lists the servers,
@@ -226,7 +227,7 @@ answers it with what was wrong, and the model writes it again.
 
 The Web UI's chat gets the tools of every server that is on (or of the ones its `mcp_servers` names). An API request
 on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/api/chat/ollama`, with or without tools of its own, gets
-the tools of the servers it names in `mcp_servers` and of no other: the host's tools, the servers restored from
+the tools of only the servers it lists in `mcp_servers` (a name the host does not have adds nothing) and of no other: the host's tools, the servers restored from
 `~/.tensorsharp/mcp-servers.json` included, reach an API request only when it asks for them (PC Watch's engine
 comparison of 2026-12-14 found a plain completion reported at about 5,270 prompt tokens where other engines counted
 about 1,900, the rest being the host's tool declarations and instructions). A structured-output request (`response_format`) gets no tools at all. A tool the request declares under the same
