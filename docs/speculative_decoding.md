@@ -805,9 +805,16 @@ four and two of four prompts parted. The exceptions:
   parted in both modes, because its windows ran over freed device copies. With it,
   both matched plain greedy text on four of four prompts, forced and governed, at
   -4 to -10% (MTP) and -3 to -14% (DFlash2) speculative tokens per second.
-- Prompt steps are not covered. Prompts prefilled together in one step round apart
-  from prompts prefilled alone, so requests admitted in the same step can still part
-  from their lone runs; their decode steps no longer make them part.
+- Prompts are computed alone, in chunks of 2,048 tokens in steps of their own (a lone
+  request's too). Prompts prefilled together, or beside other requests' decode rows,
+  rounded apart from a lone run's, and four concurrent Qwen4-35B-A3B requests parted
+  from their lone runs (3 or 4 of 4). Alone, all four answer as their lone runs. The
+  cost falls on the first tokens of requests admitted together: the last of four
+  short prompts took 228 to 276 ms against 137 to 249 ms, and the four requests
+  1 to 5% longer in total.
+- A synthetic Qwen3.5 MoE's four-request decode still parted from its lone runs at
+  one request. `GGML_CUDA_DISABLE_FUSION=1` holds it, so one of ggml-cuda's fusions
+  rounds a row by the step's sequences. Qwen4-35B-A3B's decode did not part.
 - The mode's one-row step keeps the norm's weight multiply unfused, so its greedy
   text can differ from the default one-row step's.
 

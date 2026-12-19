@@ -31,7 +31,8 @@ namespace InferenceWeb.Tests;
 /// with them off and once on. TS_ROWINV_REAL_DRAFT: a drafter loaded beside the model; TS_ROWINV_REAL_SPEC: the speculator
 /// (draft-head, block, ngram; default auto); TS_ROWINV_REAL_DRAFTS: an explicit draft count (default: the model's);
 /// TS_ROWINV_REAL_TOKENS: tokens a request (default 160, end of text ignored); TS_ROWINV_REAL_GOVERNED=0 / TS_ROWINV_REAL_FORCED=0:
-/// skip the governed / forced runs; TS_ROWINV_REAL_PROMPTS: prompt indices (default 0,1,2,3); TS_ROWINV_REAL_REPLAY=1: a
+/// skip the governed / forced runs; TS_ROWINV_REAL_PROMPTS: prompt indices (default 0,1,2,3); TS_ROWINV_REAL_PROMPT_REPEAT:
+/// each prompt's text repeated (longer prompts); TS_ROWINV_REAL_REPLAY=1: a
 /// speculative stream that parts is replayed without its drafter (where it parts then). MAX_CONTEXT bounds the slots. TS_ROWINV_REAL_TRACE: a file the progress is appended to.
 /// </summary>
 public sealed class GgmlRowInvariantRealGreedyTests(ITestOutputHelper output)
@@ -64,7 +65,9 @@ public sealed class GgmlRowInvariantRealGreedyTests(ITestOutputHelper output)
         // TS_ROWINV_REAL_PROMPTS: the prompts to serve, by index (default all).
         int[] chosen = Environment.GetEnvironmentVariable("TS_ROWINV_REAL_PROMPTS") is { Length: > 0 } pick
             ? pick.Split(',').Select(int.Parse).ToArray() : Enumerable.Range(0, Prompts.Length).ToArray();
-        int[][] prompts = chosen.Select(i => model.Tokenizer.Encode(Prompts[i], addSpecial: true).ToArray()).ToArray();
+        // TS_ROWINV_REAL_PROMPT_REPEAT: each prompt's text this many times (longer prompts, default 1).
+        int repeat = int.TryParse(Environment.GetEnvironmentVariable("TS_ROWINV_REAL_PROMPT_REPEAT"), out int rp) && rp > 1 ? rp : 1;
+        int[][] prompts = chosen.Select(i => model.Tokenizer.Encode(string.Concat(Enumerable.Repeat(Prompts[i] + "\n", repeat)), addSpecial: true).ToArray()).ToArray();
         string tag = $"rowinv-real {Path.GetFileName(path)}{(draft != null ? "+" + Path.GetFileName(draft) : "")} spec={speculator}" +
             $"{(drafts > 0 ? "x" + drafts : "")} mode={mode}";
         var lines = new List<string>();
@@ -108,7 +111,8 @@ public sealed class GgmlRowInvariantRealGreedyTests(ITestOutputHelper output)
         Trace($"{tag} C=4");
         Served[] together = await Serve(model, prompts, null, tokens);
         double aggregate = together.Sum(r => r.Tokens.Length - 1) / together.Max(r => r.Last - together.Min(x => x.First));
-        Emit($"{tag} C=4 plain: {aggregate:F1} tok/s aggregate; " +
+        Emit($"{tag} C=4 plain: {aggregate:F1} tok/s aggregate, first tokens {together.Min(r => r.First) * 1000:F0} to {together.Max(r => r.First) * 1000:F0} ms, " +
+            $"all done {together.Max(r => r.Last) * 1000:F0} ms; " +
             string.Join(", ", together.Select((r, i) => $"p{i} {Compare(plain[i], r)}")));
         Emit($"{tag} C=1 plain decode: {string.Join(" / ", plain.Select(p => p.Rate.ToString("F1")))} tok/s");
         if (model is IUnifiedBatchModel unified)
