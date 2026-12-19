@@ -793,21 +793,18 @@ namespace TensorSharp.Cli
             }
 
             // No --backend: the server's rule (AutomaticBackend) - ggml_metal on macOS, ggml_cuda where this build has CUDA and
-            // the driver reports a usable device, else ggml_cpu. Said on stderr (stdout carries the reply), with the warning
-            // when a GPU was found but cannot be used, and the hint when a Vulkan device is not chosen automatically.
+            // the driver reports a usable device, else ggml_cpu. Said through the CLI's log (the console's stderr and the log
+            // file), with the warning when a GPU was found but cannot be used, and the hint when a Vulkan device is not chosen
+            // automatically.
             if (backendStr == null && !listGpus)
             {
                 TensorSharp.Models.AutomaticBackendChoice automatic = TensorSharp.Models.AutomaticBackend.ForThisMachine;
                 backendStr = automatic.Backend;
-                Console.Error.WriteLine("Backend: " + automatic.Describe());
                 _log.LogInformation(LogEventIds.HostConfiguration, "Backend: {Backend}", automatic.Describe());
                 if (automatic.Warning != null)
-                {
-                    Console.Error.WriteLine("Warning: " + automatic.Warning);
                     _log.LogWarning(LogEventIds.HostConfiguration, "{Warning}", automatic.Warning);
-                }
                 if (automatic.Hint != null)
-                    Console.Error.WriteLine(automatic.Hint);
+                    _log.LogInformation(LogEventIds.HostConfiguration, "{Hint}", automatic.Hint);
             }
 
             // The placement is resolved once (flags, then the environment, then the defaults) and handed to the loader
