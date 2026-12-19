@@ -160,9 +160,9 @@ constexpr float kH3MmScale = 1024.0f;
 
 ggml_tensor* h3_mm(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, bool guard)
 {
-    if (!guard || !ggml_is_quantized(w->type)) return ggml_mul_mat(ctx, w, x);
+    if (!guard || !ggml_is_quantized(w->type)) return tsg_mul_mat(ctx, w, x);
     ggml_tensor* xs = ggml_scale(ctx, x, 1.0f / kH3MmScale);
-    return ggml_scale(ctx, ggml_mul_mat(ctx, w, xs), kH3MmScale);
+    return ggml_scale(ctx, tsg_mul_mat(ctx, w, xs), kH3MmScale);
 }
 
 } // namespace
@@ -251,7 +251,7 @@ static int h3_vit_decode(const TSGgmlMiniMaxH3VideoVaeDecodeDesc* d, int batch)
             return t;
         };
         auto lin = [&](ggml_tensor* w, ggml_tensor* x, ggml_tensor* b) {
-            ggml_tensor* o = ggml_mul_mat(ctx, w, x);
+            ggml_tensor* o = tsg_mul_mat(ctx, w, x);
             return b ? ggml_add(ctx, o, b) : o;
         };
 
@@ -856,9 +856,9 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
                         : ggml_cont(ctx, ggml_view_3d(ctx, kp, hd, m.keys, kvh, kp->nb[1], kp->nb[2], 0));
                     ggml_tensor* vc = m.keys == total ? vt
                         : ggml_cont(ctx, ggml_view_3d(ctx, vt, m.keys, hd, kvh, vt->nb[1], vt->nb[2], 0));
-                    ggml_tensor* kq = ggml_mul_mat(ctx, kc, qc);                         // [keys, rows, heads]
+                    ggml_tensor* kq = tsg_mul_mat(ctx, kc, qc);                         // [keys, rows, heads]
                     ggml_tensor* probs = ggml_soft_max_ext(ctx, kq, m.mask, scale, 0.0f);
-                    ggml_tensor* kqv = ggml_mul_mat(ctx, vc, probs);                     // [hd, rows, heads]
+                    ggml_tensor* kqv = tsg_mul_mat(ctx, vc, probs);                     // [hd, rows, heads]
                     parts.push_back(ggml_reshape_2d(ctx,
                         ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3)), heads * hd, m.rows));
                 }
@@ -876,10 +876,10 @@ TSG_EXPORT int TSGgml_MiniMaxH3TextEncode(const TSGgmlMiniMaxH3TextEncodeDesc* d
             else
             {
                 ggml_tensor* kp = ggml_cont(ctx, ggml_permute(ctx, kAll, 0, 2, 1, 3));
-                ggml_tensor* kq = ggml_mul_mat(ctx, kp, qp);              // GQA broadcasts kv heads
+                ggml_tensor* kq = tsg_mul_mat(ctx, kp, qp);              // GQA broadcasts kv heads
                 ggml_tensor* probs = ggml_soft_max_ext(ctx, kq, causalMask, scale, 0.0f);
                 ggml_tensor* vt = ggml_cont(ctx, ggml_permute(ctx, vAll, 1, 2, 0, 3));
-                ggml_tensor* kqv = ggml_mul_mat(ctx, vt, probs);
+                ggml_tensor* kqv = tsg_mul_mat(ctx, vt, probs);
                 merged = ggml_reshape_2d(ctx,
                     ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3)), heads * hd, seq);
             }
@@ -1816,10 +1816,10 @@ TSG_EXPORT int TSGgml_MiniMaxH3AudioVaeEncode(const TSGgmlMiniMaxH3AudioVaeEncod
 
         ggml_tensor* qp = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
         ggml_tensor* kp = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));
-        ggml_tensor* kq = ggml_mul_mat(ctx, kp, qp);
+        ggml_tensor* kq = tsg_mul_mat(ctx, kp, qp);
         ggml_tensor* probs = ggml_soft_max_ext(ctx, kq, mask, scale, 0.0f);
         ggml_tensor* vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
-        ggml_tensor* kqv = ggml_mul_mat(ctx, vt, probs);           // [hd, T, heads]
+        ggml_tensor* kqv = tsg_mul_mat(ctx, vt, probs);           // [hd, T, heads]
 
         // The projection to the latent width is a pair of averages, not a linear:
         // first over the attention heads, then adaptively over the head dimension.

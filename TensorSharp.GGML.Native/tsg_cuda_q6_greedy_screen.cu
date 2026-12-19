@@ -311,7 +311,7 @@ bool tsg_cuda_q6_greedy_screen_supported(ggml_backend_t backend)
 bool tsg_cuda_q6_greedy_screen_supported(ggml_backend_t backend, const ggml_tensor* weights, const ggml_tensor* input)
 {
     return tsg_cuda_q6_greedy_screen_supported(backend) &&
-        !ggml_cuda_should_use_mmq_few(weights, input, nullptr, GGML_CUDA_CC_BLACKWELL);
+        !ggml_cuda_should_use_mmq_few(weights, input, nullptr, tsg_cuda_product_without_precision_request(), GGML_CUDA_CC_BLACKWELL);
 }
 
 void tsg_cuda_q6_greedy_screen_compute(ggml_tensor* dst, ggml_backend_t backend)
@@ -324,7 +324,7 @@ void tsg_cuda_q6_greedy_screen_compute(ggml_tensor* dst, ggml_backend_t backend)
     const auto* packed = static_cast<const uint8_t*>(dst->src[2]->data);
     auto* scratch = static_cast<Scratch*>(dst->data);
 
-    quantize_row_q8_1_cuda(input, scratch->quant, hidden, hidden, hidden, hidden, hidden, 1, 1, 1, stream);
+    quantize_row_q8_1_cuda(input, GGML_TYPE_F32, scratch->quant, hidden, hidden, hidden, hidden, hidden, 1, 1, 1, stream);
     input_norm<<<1, threads, 0, stream>>>(input, scratch);
     screen<<<(vocab + 3) / 4, 128, 0, stream>>>(packed, reinterpret_cast<const int8_t*>(packed + scales_offset),
         reinterpret_cast<const half*>(packed + delta_offset), reinterpret_cast<const float*>(packed + bounds_offset), scratch);

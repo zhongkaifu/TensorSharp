@@ -120,7 +120,7 @@ static ggml_tensor* vae_conv_2d_f32(ggml_context* ctx, ggml_tensor* kernel, ggml
             if (!ggml_is_contiguous(x)) x = ggml_cont(ctx, x);
         }
         columns = ggml_im2col(ctx, k, x, sw, sh, pw, ph, 1, 1, true, GGML_TYPE_F32);   // [n KH KW, OW, OH, N]
-        auto product = ggml_mul_mat(ctx,
+        auto product = tsg_mul_mat(ctx,
             ggml_reshape_2d(ctx, columns, columns->ne[0], columns->ne[1] * columns->ne[2] * columns->ne[3]),
             ggml_reshape_2d(ctx, k, KW * KH * n, OC));
         ggml_prec_set_acc(product, GGML_PREC_F32);
@@ -292,10 +292,10 @@ TSG_EXPORT int TSGgml_QwenVaeAttention(const float* qkv, float* output, int chan
         for (int start = 0; start < sequence; start += tile) {
             int count = std::min(tile, sequence - start);
             auto queries = ggml_view_2d(ctx, q, channels, count, q->nb[1], start * q->nb[1]);
-            auto scores = ggml_mul_mat(ctx, k, queries);
+            auto scores = tsg_mul_mat(ctx, k, queries);
             ggml_prec_set_acc(scores, GGML_PREC_F32);
             auto probs = ggml_soft_max_ext(ctx, scores, nullptr, 1.f / std::sqrt(static_cast<float>(channels)), 0.f);
-            auto values = ggml_mul_mat(ctx, probs, v);
+            auto values = tsg_mul_mat(ctx, probs, v);
             ggml_prec_set_acc(values, GGML_PREC_F32);
             auto destination = ggml_view_2d(ctx, result, count, channels, result->nb[1], start * sizeof(float));
             // Expanding each copy in order lets gallocr recycle a tile's scores
@@ -562,10 +562,10 @@ TSG_EXPORT int TSGgml_QwenVaeRun(const TSGgmlQwenVaeDesc* d)
                     ggml_tensor* kT = ggml_cont(ctx, ggml_transpose(ctx, part(C)));      // [C, hw]
                     ggml_tensor* v = ggml_cont(ctx, part(2 * C));                        // [hw, C]
                     // scores[i,j] = q[:,i]·k[:,j] / sqrt(C); softmax over j; out[c,i] = sum_j P[i,j] v[j,c]
-                    ggml_tensor* S = ggml_mul_mat(ctx, kT, qT);                          // [hw(j), hw(i)]
+                    ggml_tensor* S = tsg_mul_mat(ctx, kT, qT);                          // [hw(j), hw(i)]
                     S = ggml_scale(ctx, S, 1.0f / std::sqrt(static_cast<float>(C)));
                     ggml_tensor* P = ggml_soft_max(ctx, S);
-                    ggml_tensor* o2 = ggml_mul_mat(ctx, P, v);                           // [hw(i), C]
+                    ggml_tensor* o2 = tsg_mul_mat(ctx, P, v);                           // [hw(i), C]
                     slots[op.dst] = ggml_reshape_3d(ctx, o2, W, H, C);
                     break;
                 }
@@ -761,7 +761,7 @@ TSG_EXPORT int TSGgml_QwenTeTrunk(const TSGgmlQwenTeTrunkDesc* d)
             // The per-op projection math: no activation pre-scaling (dividing small
             // normalized activations by 1024 can underflow CUDA's F16 q8_1 scales).
             auto mm = [&](ggml_tensor* w, ggml_tensor* xx, ggml_tensor* bias) {
-                ggml_tensor* o = ggml_mul_mat(ctx, w, xx);
+                ggml_tensor* o = tsg_mul_mat(ctx, w, xx);
                 return bias ? ggml_add(ctx, o, bias) : o;
             };
             ggml_tensor *qw, *qb, *kw, *kb, *vw, *vb, *ow, *ob, *gw, *gb, *uw, *ub, *dw, *db;
@@ -790,10 +790,10 @@ TSG_EXPORT int TSGgml_QwenTeTrunk(const TSGgmlQwenTeTrunkDesc* d)
 
             ggml_tensor* qp = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));   // [hd, seq, heads]
             ggml_tensor* kp = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));   // [hd, seq, kvh]
-            ggml_tensor* kq = ggml_mul_mat(ctx, kp, qp);                          // [kv, q, heads] (GQA broadcast)
+            ggml_tensor* kq = tsg_mul_mat(ctx, kp, qp);                          // [kv, q, heads] (GQA broadcast)
             ggml_tensor* probs = ggml_soft_max_ext(ctx, kq, causalMask, scale, 0.0f);
             ggml_tensor* vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));   // [kv, hd, kvh]
-            ggml_tensor* kqv = ggml_mul_mat(ctx, vt, probs);                      // [hd, q, heads]
+            ggml_tensor* kqv = tsg_mul_mat(ctx, vt, probs);                      // [hd, q, heads]
             ggml_tensor* merged = ggml_reshape_2d(ctx,
                 ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3)), hidden, seq); // [hidden, seq]
             auto attn_out = mm(ow, merged, ob);

@@ -1,15 +1,20 @@
 # Clone (or update) the upstream ggml-org/ggml repository into ExternalProjects/ggml.
 #
-# TensorSharp builds ggml from source: both the GGML native ops library
-# (TensorSharp.GGML.Native/CMakeLists.txt) and the CUDA PTX kernels
-# (TensorSharp.Backends.Cuda/native/kernels/tensorsharp_kernels.cu) consume the
-# sources at ExternalProjects/ggml. The directory is not committed; it is fetched
-# here at build time from the upstream release TensorSharp's native code targets.
+# TensorSharp builds ggml from source: the GGML native ops library
+# (TensorSharp.GGML.Native/CMakeLists.txt) consumes the sources at
+# ExternalProjects/ggml. The directory is not committed; it is fetched here at
+# build time. By default every build takes ggml's newest stable release (the
+# highest vX.Y.Z tag at the URL), so a new upstream release can change a build's
+# results: TensorSharp adapts its own code to it and never patches ggml. The
+# native build records the release and commit it compiled
+# (TensorSharp.GGML.Native/CMakeLists.txt) and refuses a checkout older than the
+# minimum release TensorSharp's native code is written for.
 #
 # Environment overrides:
 #   TENSORSHARP_GGML_GIT_URL   git URL                (default: ggml-org/ggml)
-#   TENSORSHARP_GGML_GIT_REF   branch/tag/commit (default: v1.1.1), or latest-release
-#                              to select the highest stable vX.Y.Z tag at the URL
+#   TENSORSHARP_GGML_GIT_REF   branch/tag/commit to pin, e.g. v1.3.0 to reproduce
+#                              a build (default: latest-release, the highest
+#                              stable vX.Y.Z tag at the URL)
 #   TENSORSHARP_GGML_NO_UPDATE if set to 1/ON/true and a checkout or complete
 #                              source copy exists, use what is on disk.
 # Fetching and building leave upstream sources unchanged. Model-specific
@@ -22,8 +27,7 @@ $ExternalProjectsDir = Join-Path $RepoRoot "ExternalProjects"
 $GgmlDir = Join-Path $ExternalProjectsDir "ggml"
 
 $GitUrl = if ([string]::IsNullOrWhiteSpace($env:TENSORSHARP_GGML_GIT_URL)) { "https://github.com/ggml-org/ggml.git" } else { $env:TENSORSHARP_GGML_GIT_URL }
-# v1.2.0 changes the NVFP4 matmul API to require explicit scale operands.
-$GitRef = if ([string]::IsNullOrWhiteSpace($env:TENSORSHARP_GGML_GIT_REF)) { "v1.1.1" } else { $env:TENSORSHARP_GGML_GIT_REF }
+$GitRef = if ([string]::IsNullOrWhiteSpace($env:TENSORSHARP_GGML_GIT_REF)) { "latest-release" } else { $env:TENSORSHARP_GGML_GIT_REF }
 
 New-Item -ItemType Directory -Force -Path $ExternalProjectsDir | Out-Null
 $Sha256 = [System.Security.Cryptography.SHA256]::Create()
@@ -43,6 +47,13 @@ try {
         throw "Timed out waiting for ggml fetch lock."
     }
 
+# The full commit of the checkout, or 'unknown commit' (git's stderr is not redirected: see below).
+function Get-CheckoutCommit {
+    $sha = git -C $GgmlDir rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sha)) { return "unknown commit" }
+    return "$sha".Trim()
+}
+
 function Test-Truthy([string] $Value) {
     return $Value -match '^(1|ON|on|On|TRUE|true|True|YES|yes|Yes)$'
 }
@@ -59,7 +70,7 @@ if ((Test-Truthy $env:TENSORSHARP_GGML_NO_UPDATE) -and
 
 $HasCheckout = Test-Path (Join-Path $GgmlDir ".git")
 if ($HasCheckout -and (Test-Truthy $env:TENSORSHARP_GGML_NO_UPDATE)) {
-    Write-Host "ggml: TENSORSHARP_GGML_NO_UPDATE set; using existing checkout at $GgmlDir"
+    Write-Host "ggml: TENSORSHARP_GGML_NO_UPDATE set; using existing checkout at $GgmlDir ($(Get-CheckoutCommit))"
     exit 0
 }
 
@@ -87,7 +98,7 @@ if ($GitRef -eq "latest-release") {
         $GitRef = $Release
     }
     elseif ($HasCheckout) {
-        Write-Warning "ggml: could not list the releases at $GitUrl (offline?); using existing checkout"
+        Write-Warning "ggml: could not list the releases at $GitUrl (offline?); using existing checkout ($(Get-CheckoutCommit))"
         exit 0
     }
     else {
@@ -109,11 +120,10 @@ if ($HasCheckout) {
     if ($LASTEXITCODE -eq 0) {
         git -C $GgmlDir reset --hard FETCH_HEAD
         if ($LASTEXITCODE -ne 0) { throw "git reset failed" }
-        $sha = (git -C $GgmlDir rev-parse --short HEAD).Trim()
-        Write-Host "ggml: now at $sha"
+        Write-Host "ggml: now at $GitRef ($(Get-CheckoutCommit))"
     }
     else {
-        Write-Warning "ggml: could not fetch $GitRef (offline?); using existing checkout"
+        Write-Warning "ggml: could not fetch $GitRef (offline?); using existing checkout ($(Get-CheckoutCommit))"
     }
     exit 0
 }
@@ -139,8 +149,7 @@ if ($LASTEXITCODE -ne 0) {
     git -C $GgmlDir checkout -q FETCH_HEAD
     if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
 }
-$sha = (git -C $GgmlDir rev-parse --short HEAD).Trim()
-Write-Host "ggml: cloned at $sha"
+Write-Host "ggml: cloned $GitRef ($(Get-CheckoutCommit))"
 }
 finally {
     if ($HasFetchMutex) {

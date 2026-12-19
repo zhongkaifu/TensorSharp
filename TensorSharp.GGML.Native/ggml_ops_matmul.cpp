@@ -265,7 +265,7 @@ namespace {
             return 0;
         }
 
-        ggml_tensor* mm_tensor = ggml_mul_mat(context.value, m2_binding.tensor, m1_binding.tensor);
+        ggml_tensor* mm_tensor = tsg_mul_mat(context.value, m2_binding.tensor, m1_binding.tensor);
         if (mm_tensor == nullptr)
         {
             set_last_error("Failed to create ggml matmul node.");
@@ -1024,7 +1024,7 @@ namespace {
             return 0;
         }
 
-        ggml_tensor* mm_tensor = ggml_mul_mat(context.value, m2_binding.tensor, m1_binding.tensor);
+        ggml_tensor* mm_tensor = tsg_mul_mat(context.value, m2_binding.tensor, m1_binding.tensor);
         if (mm_tensor == nullptr)
         {
             set_last_error("Failed to create ggml batched matmul node.");
@@ -1225,7 +1225,7 @@ namespace {
             return 0;
         }
 
-        ggml_tensor* value_tensor = ggml_mul_mat_id(context.value, expert_binding.tensor, input_binding.tensor, ids_tensor);
+        ggml_tensor* value_tensor = tsg_mul_mat_id(context.value, expert_binding.tensor, input_binding.tensor, ids_tensor);
         if (value_tensor == nullptr)
         {
             set_last_error("Failed to create ggml mul_mat_id node.");

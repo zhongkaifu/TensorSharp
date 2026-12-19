@@ -79,7 +79,7 @@ static void check(ggml_backend_t allocator, ggml_backend_t backend, const attent
     {
         baseline = ggml_flash_attn_ext(ctx, q.tensor, k.tensor, values.tensor,
             c.mask ? mask.tensor : nullptr, scale, 0.0f, 0.0f);
-        if (c.sink) ggml_flash_attn_ext_add_sinks(baseline, sink.tensor);
+        if (c.sink) ggml_flash_attn_ext_set_sinks(baseline, sink.tensor);
         require(ggml_prec_set_acc(baseline, GGML_PREC_F32), "Cannot set baseline attention accumulator");
         if (ggml_backend_supports_op(allocator, baseline))
         {

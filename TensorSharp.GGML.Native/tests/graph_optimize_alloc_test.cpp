@@ -96,6 +96,147 @@ void grouped_dependencies_test(ggml_backend_t backend) {
         require((kept->flags & GGML_TENSOR_FLAG_OUTPUT) != 0, "out-of-graph dependency did not keep its tensor to the end");
     ggml_free(ctx);
 }
+
+// Scheduler scratch (ggml >= 1.3, add_scratch): ggml-cuda's fused RMS_NORM -> MUL writes q8_1 rows there that later
+// products read. Here a custom op at `first` writes 5 * x into the scratch and one at `last` adds it, three nodes later,
+// with the intermediates in between allocated while the scratch must stay intact. Like ggml-cuda, the ops use the scratch
+// only when it holds the rows (a scratch given no memory is ignored).
+constexpr int64_t scratch_count = 1024;
+struct scratch_request { ggml_tensor * first; ggml_tensor * last; ggml_tensor * granted; };
+scratch_request * scratch_active = nullptr;
+void scratch_optimizer(ggml_backend_t, ggml_cgraph *, ggml_backend_graph_optimize_params * params) {
+    scratch_active->granted = params->add_scratch(params->user_data, scratch_count * sizeof(float), scratch_active->first,
+                                                  scratch_active->last);
+}
+bool scratch_usable(const ggml_tensor * scratch) {
+    return scratch && scratch->data && ggml_nbytes(scratch) >= size_t(scratch_count) * sizeof(float);
+}
+void scratch_write(ggml_tensor * dst, const ggml_tensor * src, int ith, int nth, void * data) {
+    const auto * request = static_cast<const scratch_request *>(data);
+    const auto * x = static_cast<const float *>(src->data);
+    auto * y = static_cast<float *>(dst->data);
+    auto * keep = scratch_usable(request->granted) ? static_cast<float *>(request->granted->data) : nullptr;
+    for (int64_t i = ith; i < ggml_nelements(dst); i += nth) {
+        y[i] = x[i];
+        if (keep) keep[i] = 5 * x[i];
+    }
+}
+void scratch_read(ggml_tensor * dst, const ggml_tensor * src, int ith, int nth, void * data) {
+    const auto * request = static_cast<const scratch_request *>(data);
+    const auto * x = static_cast<const float *>(src->data);
+    auto * y = static_cast<float *>(dst->data);
+    const auto * keep = scratch_usable(request->granted) ? static_cast<const float *>(request->granted->data) : nullptr;
+    for (int64_t i = ith; i < ggml_nelements(dst); i += nth) y[i] = x[i] + (keep ? keep[i] : 0.0f);
+}
+// A scale the allocator cannot run in place (MAP_CUSTOM1), so each intermediate takes memory of its own: freed scratch
+// memory would be handed to one.
+void scale_apart(ggml_tensor * dst, const ggml_tensor * src, int ith, int nth, void * data) {
+    const float factor = *static_cast<const float *>(data);
+    const auto * x = static_cast<const float *>(src->data);
+    auto * y = static_cast<float *>(dst->data);
+    for (int64_t i = ith; i < ggml_nelements(dst); i += nth) y[i] = factor * x[i];
+}
+bool overlaps(const ggml_tensor * a, const ggml_tensor * b) {
+    const auto * a0 = static_cast<const char *>(a->data);
+    const auto * b0 = static_cast<const char *>(b->data);
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+int index_of(const ggml_cgraph * graph, const ggml_tensor * node) {
+    for (int i = 0; i < graph->n_nodes; ++i) if (graph->nodes[i] == node) return i;
+    return -1;
+}
+
+// placement: 0 first..last in order, 1 no slot in the graph, 2 `first` not a node, 3 `last` before `first`, 4 `last` null.
+// home: 0 the graph's context, 1 a full context and a storage, 2 a full context and no storage (refused).
+void scratch_test(ggml_backend_t backend, int placement, int home) {
+    auto * ctx = ggml_init({1024 * 1024, nullptr, true});
+    auto * full = ggml_init({0, nullptr, true});
+    auto * input = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scratch_count);
+    auto * a = ggml_sqr(ctx, input);
+    scratch_request request{};
+    auto * first = ggml_map_custom1(ctx, a, scratch_write, 1, &request);
+    static float factors[3] = {2.0f, 3.0f, 0.5f};
+    auto * b = ggml_map_custom1(ctx, first, scale_apart, 1, &factors[0]);
+    auto * c = ggml_map_custom1(ctx, b, scale_apart, 1, &factors[1]);
+    auto * d = ggml_map_custom1(ctx, c, scale_apart, 1, &factors[2]);
+    auto * last = ggml_map_custom1(ctx, d, scratch_read, 1, &request);
+    auto * output = ggml_scale(ctx, last, 1.0f);
+    ggml_set_output(output);
+    auto * graph = ggml_new_graph_custom(ctx, 64, false);
+    ggml_build_forward_expand(graph, output);
+    const int original_count = graph->n_nodes;
+    request.first = placement == 2 ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : placement == 3 ? last : first;
+    request.last = placement == 3 ? first : placement == 4 ? nullptr : last;
+    scratch_active = &request;
+    tsg_graph_optimize_storage storage;
+    const int original_size = graph->size;
+    if (placement == 1) graph->size = graph->n_nodes;
+    try {
+        tsg_optimize_graph_with_alloc_dependencies(backend, home == 0 ? ctx : full, graph, home == 1 ? &storage : nullptr);
+    } catch (const std::runtime_error &) {
+        require(home == 2, "scratch refused with room for it");
+        graph->size = original_size;
+        ggml_free(full);
+        ggml_free(ctx);
+        return;
+    }
+    require(home != 2, "scratch granted from a full context without a storage");
+    graph->size = original_size;
+    auto * scratch = request.granted;
+    require(scratch && scratch->type == GGML_TYPE_I8 && scratch->op == GGML_OP_NONE, "scratch is not a 1-d I8 tensor");
+    const bool placed = placement == 0 || placement == 4;
+    if (placed) {
+        require(ggml_nbytes(scratch) == scratch_count * sizeof(float), "scratch lost its size");
+        require(graph->n_nodes == original_count + 1 + (placement == 0), "scratch or its release not inserted");
+        require(index_of(graph, scratch) == index_of(graph, first) - 1, "scratch is not right before its first node");
+        if (placement == 0) {
+            auto * release = graph->nodes[index_of(graph, last) + 1];
+            require(release->op == GGML_OP_NONE && release->src[0] == scratch, "scratch is not released after its last node");
+            require((scratch->flags & GGML_TENSOR_FLAG_OUTPUT) == 0, "scratch kept to the end");
+        } else {
+            require((scratch->flags & GGML_TENSOR_FLAG_OUTPUT) != 0, "scratch until past the end not kept to the end");
+        }
+    } else {
+        require(ggml_nbytes(scratch) == 0, "unplaceable scratch kept memory");
+        require(graph->n_nodes == original_count && index_of(graph, scratch) < 0, "unplaceable scratch inserted");
+    }
+    auto allocator = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    require(ggml_gallocr_alloc_graph(allocator, graph), "graph allocation");
+    if (placed) {
+        require(scratch->data != nullptr, "scratch not allocated");
+        for (auto * live : {first, b, c, d, last})
+            require(!overlaps(scratch, live), "scratch shares memory with a node it must outlive");
+    }
+    std::vector<float> values(scratch_count), actual(scratch_count);
+    for (int64_t i = 0; i < scratch_count; ++i) values[i] = float(i % 29 - 14) / 8.0f;
+    ggml_backend_tensor_set(input, values.data(), 0, values.size() * sizeof(float));
+    require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "compute with scratch");
+    ggml_backend_tensor_get(output, actual.data(), 0, actual.size() * sizeof(float));
+    // 3x from the scales, 5x from the scratch where the graph has it.
+    const float factor = placed ? 8.0f : 3.0f;
+    for (int64_t i = 0; i < scratch_count; ++i)
+        require(std::abs(actual[i] - factor * values[i] * values[i]) < 1e-5f, "scratch read observed overwritten memory");
+    ggml_gallocr_free(allocator);
+    ggml_free(full);
+    ggml_free(ctx);
+}
+
+// The Metal embedding path's collector has no context to make scratch in: refused by name.
+void scratch_refused_by_collector_test(ggml_backend_t backend) {
+    auto * ctx = ggml_init({1024 * 1024, nullptr, true});
+    auto * input = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+    auto * output = ggml_sqr(ctx, input);
+    auto * graph = ggml_new_graph_custom(ctx, 16, false);
+    ggml_build_forward_expand(graph, output);
+    scratch_request request{output, output, nullptr};
+    scratch_active = &request;
+    tsg_alloc_dependencies dependencies;
+    bool refused = false;
+    try { tsg_collect_graph_optimize_dependencies(backend, graph, dependencies); }
+    catch (const std::runtime_error &) { refused = true; }
+    require(refused, "collector granted scratch it cannot place");
+    ggml_free(ctx);
+}
 } // namespace
 
 int main() {
@@ -107,7 +248,11 @@ int main() {
     for (int mode = 0; mode < 3; ++mode)
         for (bool view : {false, true}) lifetime_test(backend, mode, view);
     grouped_dependencies_test(backend);
+    backend->iface.graph_optimize = scratch_optimizer;
+    for (int placement = 0; placement < 5; ++placement)
+        for (int home = 0; home < 3; ++home) scratch_test(backend, placement, home);
+    scratch_refused_by_collector_test(backend);
     backend->iface.graph_optimize = original;
     ggml_backend_free(backend);
-    std::puts("PASS: direct graph optimizer retains fused inputs and views, including metadata-capacity fallback");
+    std::puts("PASS: direct graph optimizer retains fused inputs and views and places scheduler scratch, including the fallbacks");
 }

@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
+#include <cstdint>
 #include <vector>
 
 #if defined(TSG_GGML_USE_METAL)
@@ -26,44 +26,115 @@ namespace {
         if (std::find(keep.begin(), keep.end(), tensor) == keep.end()) keep.push_back(tensor);
     }
 
-    void insert_dependencies(ggml_context * ctx, ggml_cgraph * graph, const Dependencies & dependencies);
+    // One scheduler scratch a backend asked for: allocated before `first` runs, released once `last` has run.
+    struct Scratch { ggml_tensor * tensor; ggml_tensor * first; ggml_tensor * last; };
+
+    // What tsg_optimize_graph_with_alloc_dependencies collects from the backend's optimizer.
+    struct Requests {
+        Dependencies dependencies;               // add_alloc_dep's, and each scratch's release at its `last`
+        std::vector<Scratch> scratch;            // add_scratch's, in request order
+        ggml_context * ctx = nullptr;            // where scratch is made while it has room
+        tsg_graph_optimize_storage * storage = nullptr;   // where it is made once ctx is full
+    };
+
+    void add_request_dependency(void * data, ggml_tensor * tensor, ggml_tensor * until) {
+        add_dependency(&static_cast<Requests *>(data)->dependencies, tensor, until);
+    }
+
+    bool has_room_for_tensor(ggml_context * ctx) {
+        return ctx && ggml_used_mem(ctx) <= ggml_get_mem_size(ctx) &&
+               ggml_get_mem_size(ctx) - ggml_used_mem(ctx) >= ggml_tensor_overhead();
+    }
+
+    // Where a tensor the optimizer's requests need is made: the graph's context while it has room, then the storage.
+    ggml_context * home(ggml_context * ctx, tsg_graph_optimize_storage * storage) {
+        return has_room_for_tensor(ctx) ? ctx : storage ? storage->context() : nullptr;
+    }
+
+    // The scheduler's add_scratch (ggml-backend.cpp, ggml_backend_sched_split_graph): a 1-d I8 tensor of nbytes that is no
+    // node of the graph yet; insert_requests places it before `first` and releases it after `last`. ggml-cuda keeps
+    // pointers to it (the producer's extra) for as long as it runs the graph, so it lives as long as the graph's context.
+    ggml_tensor * grant_scratch(void * data, size_t nbytes, ggml_tensor * first, ggml_tensor * last) {
+        auto & requests = *static_cast<Requests *>(data);
+        if (nbytes == 0 || nbytes > size_t(INT64_MAX) || !first)
+            throw std::runtime_error("Backend optimizer requested " + std::to_string(nbytes) +
+                                     " bytes of scheduler scratch without a size or a first node");
+        ggml_context * where = home(requests.ctx, requests.storage);
+        if (!where)
+            throw std::runtime_error("Backend optimizer requested " + std::to_string(nbytes) +
+                                     " bytes of scheduler scratch, and the graph's context has no room for it");
+        ggml_tensor * scratch = ggml_new_tensor_1d(where, GGML_TYPE_I8, int64_t(nbytes));
+        ggml_format_name(scratch, "tsg.scratch-%zu (%s)", requests.scratch.size(), first->name);
+        requests.scratch.push_back({scratch, first, last});
+        // The scratch has no other user: the dependency at `last` is what releases it.
+        add_dependency(&requests.dependencies, scratch, last);
+        return scratch;
+    }
 
     // Upstream ggml added add_scratch to the optimize parameters (between add_alloc_dep and user_data): a backend may ask
-    // the scheduler's allocator for shared scratch. TensorSharp allocates its graphs itself and keeps no such reservations,
-    // so a backend that asks is refused by name rather than handed a null pointer. No backend asks yet.
+    // the scheduler's allocator for shared scratch. A caller with no context to make it in refuses it by name rather than
+    // handing back a null pointer.
     ggml_tensor * refuse_scratch(void *, size_t nbytes, ggml_tensor *, ggml_tensor *) {
         throw std::runtime_error("Backend optimizer requested " + std::to_string(nbytes) +
-                                 " bytes of scheduler scratch, which TensorSharp's graph allocation does not provide");
+                                 " bytes of scheduler scratch, which this graph allocation does not provide");
     }
 
     // Set add_scratch where the ggml revision has it; older revisions have no such field.
     template <typename Params>
-    auto set_scratch(Params & params, int) -> decltype(params.add_scratch = refuse_scratch, void()) {
-        params.add_scratch = refuse_scratch;
+    auto set_scratch(Params & params, ggml_tensor * (*handler)(void *, size_t, ggml_tensor *, ggml_tensor *), int)
+        -> decltype(params.add_scratch = handler, void()) {
+        params.add_scratch = handler;
     }
     template <typename Params>
-    void set_scratch(Params &, long) {}
+    void set_scratch(Params &, ggml_tensor * (*)(void *, size_t, ggml_tensor *, ggml_tensor *), long) {}
+
+    // By field, not position: the struct's layout differs between ggml revisions. A backend may name the node after a
+    // fused chain as the end of its inputs' lifetimes, nodes[n_nodes] for a chain that closes the graph: that slot is
+    // cleared, so the request reads null (to the end) rather than a stale pointer, which could name another node of this
+    // graph.
+    void run_optimizer(ggml_backend_t backend, ggml_cgraph * graph,
+                       void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
+                       ggml_tensor * (*add_scratch)(void *, size_t, ggml_tensor *, ggml_tensor *), void * user_data) {
+        ggml_backend_graph_optimize_params params{};
+        params.add_alloc_dep = add_alloc_dep;
+        params.user_data = user_data;
+        set_scratch(params, add_scratch, 0);
+        if (graph->n_nodes < graph->size) graph->nodes[graph->n_nodes] = nullptr;
+        backend->iface.graph_optimize(backend, graph, &params);
+    }
+
+    void insert_dependencies(ggml_context * ctx, ggml_cgraph * graph, const Dependencies & dependencies);
+    void insert_requests(ggml_context * ctx, tsg_graph_optimize_storage * storage, ggml_cgraph * graph,
+                         Dependencies & dependencies, std::vector<Scratch> & scratch);
+}
+
+tsg_graph_optimize_storage::~tsg_graph_optimize_storage() {
+    for (auto * ctx : contexts_) ggml_free(ctx);
+}
+
+ggml_context * tsg_graph_optimize_storage::context() {
+    if (contexts_.empty() || !has_room_for_tensor(contexts_.back())) {
+        constexpr size_t tensors = 64;
+        ggml_context * ctx = ggml_init({tensors * ggml_tensor_overhead(), nullptr, true});
+        if (!ctx) throw std::runtime_error("graph optimize: cannot make a context for the backend's scratch");
+        contexts_.push_back(ctx);
+    }
+    return contexts_.back();
 }
 
 void tsg_collect_graph_optimize_dependencies(ggml_backend_t backend, ggml_cgraph * graph, tsg_alloc_dependencies & dependencies) {
     if (!backend || !graph || !backend->iface.graph_optimize) return;
-    // By field, not position: the struct's layout differs between ggml revisions.
-    ggml_backend_graph_optimize_params params{};
-    params.add_alloc_dep = add_dependency;
-    params.user_data = &dependencies;
-    set_scratch(params, 0);
-    // A backend may name the node after a fused chain as the end of its inputs' lifetimes, nodes[n_nodes] for a chain that
-    // closes the graph: that slot is cleared, so the request reads null (to the end) rather than a stale pointer, which could
-    // name another node of this graph.
-    if (graph->n_nodes < graph->size) graph->nodes[graph->n_nodes] = nullptr;
-    backend->iface.graph_optimize(backend, graph, &params);
+    run_optimizer(backend, graph, add_dependency, refuse_scratch, &dependencies);
 }
 
-void tsg_optimize_graph_with_alloc_dependencies(ggml_backend_t backend, ggml_context * ctx, ggml_cgraph * graph) {
+void tsg_optimize_graph_with_alloc_dependencies(ggml_backend_t backend, ggml_context * ctx, ggml_cgraph * graph,
+                                                tsg_graph_optimize_storage * storage) {
     if (!backend || !graph || !backend->iface.graph_optimize) return;
-    Dependencies dependencies;
-    tsg_collect_graph_optimize_dependencies(backend, graph, dependencies);
-    insert_dependencies(ctx, graph, dependencies);
+    Requests requests;
+    requests.ctx = ctx;
+    requests.storage = storage;
+    run_optimizer(backend, graph, add_request_dependency, grant_scratch, &requests);
+    insert_requests(ctx, storage, graph, requests.dependencies, requests.scratch);
 }
 
 void tsg_add_metal_fusion_alloc_dependencies(ggml_context * ctx, ggml_cgraph * graph) {
@@ -116,28 +187,69 @@ int tsg_refuse_metal_self_reading_fusions(ggml_cgraph * graph) {
 }
 
 namespace {
-void insert_dependencies(ggml_context * ctx, ggml_cgraph * graph, const Dependencies & dependencies) {
-    if (dependencies.empty()) return;
+// Gallocr never reuses an OUTPUT tensor's storage: the base is retained as well as its view (pinning a view alone does
+// not keep the underlying allocation from reuse by another alias).
+void keep_to_end(const std::vector<ggml_tensor *> & keep) {
+    for (auto * tensor : keep)
+        for (auto * storage = tensor; storage; storage = storage->view_src)
+            ggml_set_output(storage);
+}
 
-    std::unordered_set<ggml_tensor *> nodes(graph->nodes, graph->nodes + graph->n_nodes);
-    // Gallocr never reuses an OUTPUT tensor's storage: the base is retained as well as its view (pinning a view alone does
-    // not keep the underlying allocation from reuse by another alias).
-    auto keep_to_end = [](const std::vector<ggml_tensor *> & keep) {
-        for (auto * tensor : keep)
-            for (auto * storage = tensor; storage; storage = storage->view_src)
-                ggml_set_output(storage);
-    };
+// A scratch the graph cannot place gets no memory: 0 bytes, which ggml-cuda's producer never writes (its rows do not fit)
+// and its readers never find written, so the products quantize their inputs themselves. It is no node of the graph and its
+// release is dropped, so the allocator never sees it.
+void give_no_memory(Dependencies & dependencies, const Scratch & scratch) {
+    scratch.tensor->ne[0] = 0;
+    for (auto & entry : dependencies) {
+        auto & keep = entry.second;
+        keep.erase(std::remove(keep.begin(), keep.end(), scratch.tensor), keep.end());
+    }
+}
+
+void say_once_scratch_without_memory(size_t count, const char * why) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "[graph optimize] %zu scheduler scratch request(s) of the backend got no memory (%s); the graph runs "
+                             "without them\n", count, why);
+}
+
+void insert_requests(ggml_context * ctx, tsg_graph_optimize_storage * storage, ggml_cgraph * graph,
+                     Dependencies & dependencies, std::vector<Scratch> & scratch) {
+    if (dependencies.empty() && scratch.empty()) return;
+
+    std::unordered_map<ggml_tensor *, int> position;
+    for (int i = 0; i < graph->n_nodes; ++i) position.emplace(graph->nodes[i], i);
+
+    // A scratch is placed before its `first`, a node of the graph, and released after its `last`, which must not run
+    // before it (the scheduler asserts both). One whose `last` is past the graph's end (null or not a node) is kept to the
+    // end like any such dependency.
+    std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> placed;
+    size_t misplaced = 0;
+    for (const auto & request : scratch) {
+        const auto first = position.find(request.first);
+        const auto last = request.last ? position.find(request.last) : position.end();
+        if (first == position.end() || (last != position.end() && last->second < first->second)) {
+            give_no_memory(dependencies, request);
+            ++misplaced;
+            continue;
+        }
+        placed[request.first].push_back(request.tensor);
+    }
+    if (misplaced) say_once_scratch_without_memory(misplaced, "its first node is not in the graph or runs after its last");
+    size_t scratch_nodes = 0;
+    for (const auto & entry : placed) scratch_nodes += entry.second.size();
+
     size_t count = 0;
     for (const auto & entry : dependencies) {
         // A dependency until a node past the graph's end: ggml-cuda's top-k MoE fusion (at bb877c0) keeps its chain's inputs
         // until the node after the chain, nodes[i + chain], which for a chain closing the graph is nodes[n_nodes] (the slot
         // tsg_collect_graph_optimize_dependencies cleared; a leaf if the node array is full). Kept to the end instead: a
         // V4.1 prompt chunk whose last layer's experts were dead (its route weights an effect) ended on that chain and failed.
-        if (!nodes.count(entry.first)) continue;
+        if (!position.count(entry.first)) continue;
         count += (entry.second.size() + GGML_MAX_SRC - 1) / GGML_MAX_SRC;
     }
     for (const auto & entry : dependencies) {
-        if (nodes.count(entry.first)) continue;
+        if (position.count(entry.first) || entry.second.empty()) continue;
         keep_to_end(entry.second);
         // Said once (the ops kept, the graph's last node): which chain closed a graph.
         static std::atomic<bool> said{false};
@@ -150,11 +262,15 @@ void insert_dependencies(ggml_context * ctx, ggml_cgraph * graph, const Dependen
                          graph->n_nodes > 0 ? ggml_op_desc(graph->nodes[graph->n_nodes - 1]) : "none");
         }
     }
+    // The views need ctx (or the storage); the scratch tensors exist already, but every one needs a slot in the graph.
     const size_t tensor_overhead = ggml_tensor_overhead();
-    const bool graph_room = count <= size_t(graph->size - graph->n_nodes);
-    const bool context_room = ctx && ggml_used_mem(ctx) <= ggml_get_mem_size(ctx) &&
-        count <= (ggml_get_mem_size(ctx) - ggml_used_mem(ctx)) / tensor_overhead;
+    const bool graph_room = count + scratch_nodes <= size_t(graph->size - graph->n_nodes);
+    const bool context_room = count == 0 || storage || (ctx && ggml_used_mem(ctx) <= ggml_get_mem_size(ctx) &&
+        count <= (ggml_get_mem_size(ctx) - ggml_used_mem(ctx)) / tensor_overhead);
     if (!graph_room || !context_room) {
+        for (const auto & entry : placed)
+            for (auto * tensor : entry.second) give_no_memory(dependencies, {tensor, entry.first, nullptr});
+        if (scratch_nodes) say_once_scratch_without_memory(scratch_nodes, "no room in the graph or its context");
         for (const auto & entry : dependencies) keep_to_end(entry.second);
         return;
     }
@@ -162,6 +278,10 @@ void insert_dependencies(ggml_context * ctx, ggml_cgraph * graph, const Dependen
     std::vector<ggml_tensor *> original(graph->nodes, graph->nodes + graph->n_nodes);
     graph->n_nodes = 0;
     for (auto * node : original) {
+        // Before the node: the allocator gives a scratch its memory here, as the scheduler puts it right before its first
+        // user. Its only other edge is its release, below at its `last`.
+        if (const auto first = placed.find(node); first != placed.end())
+            for (auto * tensor : first->second) graph->nodes[graph->n_nodes++] = tensor;
         graph->nodes[graph->n_nodes++] = node;
         const auto found = dependencies.find(node);
         if (found == dependencies.end()) continue;
@@ -170,12 +290,18 @@ void insert_dependencies(ggml_context * ctx, ggml_cgraph * graph, const Dependen
             // ggml_view_tensor is an OP_NONE metadata view. Its source edges
             // extend allocator lifetimes without adding computation, just as
             // in upstream ggml_backend_sched's allocation graph.
-            auto * dep = ggml_view_tensor(ctx, keep[k]);
+            auto * dep = ggml_view_tensor(home(ctx, storage), keep[k]);
             for (size_t s = 0; s < GGML_MAX_SRC && k + s < keep.size(); ++s)
                 dep->src[s] = keep[k + s];
             ggml_set_name(dep, "tsg.optimizer_allocation_dependency");
             graph->nodes[graph->n_nodes++] = dep;
         }
     }
+}
+
+void insert_dependencies(ggml_context * ctx, ggml_cgraph * graph, const Dependencies & dependencies) {
+    Dependencies copy = dependencies;
+    std::vector<Scratch> none;
+    insert_requests(ctx, nullptr, graph, copy, none);
 }
 }

@@ -146,13 +146,13 @@ namespace
         ggml_set_input(x);
 
         // Bias adds broadcast the [n] vector over every row.
-        ggml_tensor* z = ggml_add(ctx, ggml_mul_mat(ctx, w1, x), b1);          // [proj_hidden, patches]
+        ggml_tensor* z = ggml_add(ctx, tsg_mul_mat(ctx, w1, x), b1);          // [proj_hidden, patches]
         z = ggml_gelu_erf_inplace(ctx, z);
-        z = ggml_add(ctx, ggml_mul_mat(ctx, w2, z), b2);                       // [text_hidden, patches]
+        z = ggml_add(ctx, tsg_mul_mat(ctx, w2, z), b2);                       // [text_hidden, patches]
         z = ggml_reshape_2d(ctx, z, merged, tokens);                           // 2x2 block concat
-        z = ggml_add(ctx, ggml_mul_mat(ctx, wf1, z), bf1);                     // [merge_hidden, tokens]
+        z = ggml_add(ctx, tsg_mul_mat(ctx, wf1, z), bf1);                     // [merge_hidden, tokens]
         z = ggml_gelu_erf_inplace(ctx, z);
-        ggml_tensor* out = ggml_add(ctx, ggml_mul_mat(ctx, wf2, z), bf2);      // [text_hidden, tokens]
+        ggml_tensor* out = ggml_add(ctx, tsg_mul_mat(ctx, wf2, z), bf2);      // [text_hidden, tokens]
         if (out == nullptr)
         {
             set_last_error("MiniMax-M3 vision head: graph build failed.");

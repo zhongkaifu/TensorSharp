@@ -161,8 +161,8 @@ for ref in fixture-v1 "${FIRST_COMMIT}"; do
     assert_clean_checkout "${FRESH_WORKSPACE}" "${FIRST_COMMIT}" "fresh custom ref ${ref} stays clean"
 done
 
-# Builds use the supported release even when a newer tag exists. The explicit
-# latest-release override compares stable vX.Y.Z tags numerically.
+# Builds take ggml's newest stable release by default: stable vX.Y.Z tags compare
+# numerically, a pre-release tag is never chosen, and an explicit ref pins a build.
 git -C "${UPSTREAM}" tag v1.1.1 "${FIRST_COMMIT}"
 git -C "${UPSTREAM}" tag v1.2.0 "${FIRST_COMMIT}"
 git -C "${UPSTREAM}" tag v1.10.0 "${SECOND_COMMIT}"
@@ -171,34 +171,40 @@ RELEASE_WORKSPACE="${TEST_ROOT}/release"
 mkdir -p "${RELEASE_WORKSPACE}/eng"
 cp "${FETCH_SCRIPT}" "${RELEASE_WORKSPACE}/eng/${FETCH_NAME}"
 run_fetch "${RELEASE_WORKSPACE}" ''
-assert_clean_checkout "${RELEASE_WORKSPACE}" "${FIRST_COMMIT}" 'default ref clones the supported v1.1.1 release'
-[[ "$(cat "${TEST_ROOT}/fetch.log")" == *'cloning'*'v1.1.1'* ]] \
-    || fail 'the pinned release was not reported'
+assert_clean_checkout "${RELEASE_WORKSPACE}" "${SECOND_COMMIT}" 'default ref clones the newest release v1.10.0'
+[[ "$(cat "${TEST_ROOT}/fetch.log")" == *'latest release'*'v1.10.0'*'cloning'*'v1.10.0'* ]] \
+    || fail 'the default ref did not report the release it resolved'
+[[ "$(cat "${TEST_ROOT}/fetch.log")" == *"v1.10.0 (${SECOND_COMMIT})"* ]] \
+    || fail 'the fetch did not report the release and its full commit'
 run_fetch "${RELEASE_WORKSPACE}" master
 assert_clean_checkout "${RELEASE_WORKSPACE}" "${SECOND_COMMIT}" 'master still follows the default branch'
 run_fetch "${RELEASE_WORKSPACE}" v1.2.0
-assert_clean_checkout "${RELEASE_WORKSPACE}" "${FIRST_COMMIT}" 'an explicit release tag stays selectable'
+assert_clean_checkout "${RELEASE_WORKSPACE}" "${FIRST_COMMIT}" 'an explicit release tag pins the build'
+[[ "$(cat "${TEST_ROOT}/fetch.log")" == *"now at v1.2.0 (${FIRST_COMMIT})"* ]] \
+    || fail 'the pinned update did not report its ref and full commit'
 run_fetch "${RELEASE_WORKSPACE}" latest-release
-assert_clean_checkout "${RELEASE_WORKSPACE}" "${SECOND_COMMIT}" 'latest-release updates to v1.10.0'
-[[ "$(cat "${TEST_ROOT}/fetch.log")" == *'latest release'*'v1.10.0'* ]] \
-    || fail 'the latest release was not reported'
+assert_clean_checkout "${RELEASE_WORKSPACE}" "${SECOND_COMMIT}" 'latest-release spelled out updates to v1.10.0'
+# A newer release is taken by the next default build, by version number (not by commit date).
+git -C "${UPSTREAM}" tag v1.11.0 "${FIRST_COMMIT}"
 run_fetch "${RELEASE_WORKSPACE}" ''
-assert_clean_checkout "${RELEASE_WORKSPACE}" "${FIRST_COMMIT}" 'default ref restores the supported release'
+assert_clean_checkout "${RELEASE_WORKSPACE}" "${FIRST_COMMIT}" 'the next default build takes the new release v1.11.0'
+[[ "$(cat "${TEST_ROOT}/fetch.log")" == *'latest release'*'v1.11.0'* ]] \
+    || fail 'the new release was not reported'
 # Offline: an existing checkout stays; without one the fetch fails and says how to pin.
-run_fetch "${RELEASE_WORKSPACE}" latest-release '' "${TEST_ROOT}/missing-origin"
-assert_clean_checkout "${RELEASE_WORKSPACE}" "${FIRST_COMMIT}" 'offline latest-release keeps the existing checkout'
+run_fetch "${RELEASE_WORKSPACE}" '' '' "${TEST_ROOT}/missing-origin"
+assert_clean_checkout "${RELEASE_WORKSPACE}" "${FIRST_COMMIT}" 'offline default build keeps the existing checkout'
 [[ "$(cat "${TEST_ROOT}/fetch.log")" == *'could not list the releases'* ]] \
-    || fail 'offline latest-release did not report the failed lookup'
+    || fail 'offline default build did not report the failed lookup'
 OFFLINE_WORKSPACE="${TEST_ROOT}/offline-fresh"
 mkdir -p "${OFFLINE_WORKSPACE}/eng"
 cp "${FETCH_SCRIPT}" "${OFFLINE_WORKSPACE}/eng/${FETCH_NAME}"
-if TENSORSHARP_GGML_GIT_URL="${TEST_ROOT}/missing-origin" TENSORSHARP_GGML_GIT_REF=latest-release \
+if env -u TENSORSHARP_GGML_GIT_REF TENSORSHARP_GGML_GIT_URL="${TEST_ROOT}/missing-origin" \
      "${FETCH_RUNNER[@]}" "${OFFLINE_WORKSPACE}/eng/${FETCH_NAME}" > "${TEST_ROOT}/fetch.log" 2>&1; then
-    fail 'offline latest-release without a checkout succeeded'
+    fail 'offline default build without a checkout succeeded'
 fi
 [[ "$(cat "${TEST_ROOT}/fetch.log")" == *'TENSORSHARP_GGML_GIT_REF'* ]] \
-    || fail 'offline latest-release without a checkout did not say how to pin a ref'
-echo 'PASS: offline latest-release without a checkout fails with advice'
+    || fail 'offline default build without a checkout did not say how to pin a ref'
+echo 'PASS: offline default build without a checkout fails with advice'
 
 [[ -z "$(git -C "${UPSTREAM}" status --porcelain --untracked-files=all)" ]] \
     || fail 'fixture upstream was modified'

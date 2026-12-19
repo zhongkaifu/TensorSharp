@@ -81,7 +81,7 @@ bool check(ggml_backend_t backend, int nt, int nkv, int iterations) {
     auto * dense = ggml_flash_attn_ext(ctx, q, k, k, mask, scale, 0.0f, 0.0f);
     auto * sparse = ggml_flash_attn_ext(ctx, q, k, k, mask, scale, 0.0f, 0.0f);
     for (auto * node : {dense, sparse}) {
-        ggml_flash_attn_ext_add_sinks(node, sinks);
+        ggml_flash_attn_ext_set_sinks(node, sinks);
         ggml_prec_set_acc(node, GGML_PREC_F32);
         require(ggml_backend_supports_op(backend, node), "CUDA does not support model-shaped attention");
     }

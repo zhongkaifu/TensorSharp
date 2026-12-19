@@ -119,14 +119,14 @@ namespace tsg_q4_expert_down
         const auto* context = static_cast<const ggml_backend_cuda_context*>(backend->context);
         const int cc = ggml_cuda_info().devices[context->device].cc;
         return cc == GGML_CUDA_CC_BLACKWELL && input->ne[2] <= get_mmvq_mmid_max_batch(experts->type, cc)
-            && !ggml_cuda_should_use_mmq_few(experts, input, ids, cc);
+            && !ggml_cuda_should_use_mmq_few(experts, input, ids, tsg_cuda_product_without_precision_request(), cc);
     }
 
     void quantize(ggml_tensor* dst, ggml_backend_t backend)
     {
         static_assert(inner % MATRIX_ROW_PADDING == 0 && hidden % MATRIX_ROW_PADDING == 0);
         const ggml_tensor* input = dst->src[0];
-        quantize_row_q8_1_cuda(static_cast<const float*>(input->data), dst->data, input->ne[0],
+        quantize_row_q8_1_cuda(input->data, GGML_TYPE_F32, dst->data, input->ne[0],
             input->nb[1] / sizeof(float), input->nb[2] / sizeof(float), input->nb[3] / sizeof(float),
             input->ne[0], input->ne[1], input->ne[2], input->ne[3], stream_for(backend));
         CUDA_CHECK(cudaGetLastError());

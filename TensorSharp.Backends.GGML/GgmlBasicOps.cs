@@ -1448,6 +1448,9 @@ namespace TensorSharp.GGML
         public static void HostReadBarrier() => GgmlNative.HostReadBarrier();
         public static bool CanInitializeBackend(GgmlBackendType backendType) => GgmlNative.CanInitialize(backendType);
 
+        /// <summary>The upstream ggml release and commit the native library was built from (TSGgml_GgmlRevision).</summary>
+        public static string GgmlRevision() => GgmlNative.GgmlRevision();
+
         /// <summary>The graph op schema the native bridge was built from (TSGgml_GraphSchemaHash / Version): it must equal
         /// TensorSharp.Graph.GraphOpSchema's, which <see cref="EnsureBackendAvailable"/> checks.</summary>
         public static (string Hash, int Version) NativeGraphSchema() => GgmlNative.NativeGraphSchema();

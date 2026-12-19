@@ -1527,7 +1527,7 @@ delivers](#what-greedy-parity-delivers)).
 
 The DFlash and DSpark drafters run as the runtime's block-draft graph programs on every executor:
 - **DSpark.** Its Markov head is chained on the device. Its attention sinks are the attention op's fifth operand
-  (`ggml_flash_attn_ext_add_sinks` on GGML; a sink column of the softmax on the tensor executors). Its block is causal,
+  (`ggml_flash_attn_ext_set_sinks` on GGML; a sink column of the softmax on the tensor executors). Its block is causal,
   and its bonus anchor leaves 7 drafts in an 8-row block.
 - **DFlash.** It attends the whole history, which is served with a window of the trunk's context (at most 8,192
   positions), and its rotary is YaRN-scaled.

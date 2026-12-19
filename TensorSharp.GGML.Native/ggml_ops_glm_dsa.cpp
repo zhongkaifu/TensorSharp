@@ -2591,13 +2591,13 @@ struct graph_builder
         const int64_t H = hp.indexer_n_head;
         const int64_t N = nt;
 
-        ggml_tensor * k = ggml_mul_mat(ctx, LW.idx_attn_k, cur);           // [D, N]
+        ggml_tensor * k = tsg_mul_mat(ctx, LW.idx_attn_k, cur);           // [D, N]
         k = ggml_norm(ctx, k, 0.0f);
         k = ggml_mul(ctx, k, LW.idx_k_norm_w);
         k = ggml_add(ctx, k, LW.idx_k_norm_b);
         k = ggml_reshape_3d(ctx, k, D, 1, N);
         k = rope(k, pos);
-        if (m.hadamard[dev]) k = ggml_mul_mat(ctx, m.hadamard[dev], k);
+        if (m.hadamard[dev]) k = tsg_mul_mat(ctx, m.hadamard[dev], k);
         k = ggml_cont(ctx, k);
 
         for (int64_t i = 0; i < N; i++)
@@ -2610,13 +2610,13 @@ struct graph_builder
 
         if (!score_now) return;
 
-        ggml_tensor * q = ggml_mul_mat(ctx, LW.idx_attn_q_b, qr);          // [D*H, N]
+        ggml_tensor * q = tsg_mul_mat(ctx, LW.idx_attn_q_b, qr);          // [D*H, N]
         q = ggml_reshape_3d(ctx, q, D, H, N);
         q = rope(q, pos);
-        if (m.hadamard[dev]) q = ggml_mul_mat(ctx, m.hadamard[dev], q);
+        if (m.hadamard[dev]) q = tsg_mul_mat(ctx, m.hadamard[dev], q);
         q = ggml_cont(ctx, q);
 
-        ggml_tensor * w = ggml_mul_mat(ctx, LW.idx_proj, cur);             // [H, N]
+        ggml_tensor * w = tsg_mul_mat(ctx, LW.idx_proj, cur);             // [H, N]
         w = ggml_scale(ctx, w, 1.0f / sqrtf((float) (D * H)));
 
         for (int64_t i = 0; i < N; i++)
@@ -2640,7 +2640,7 @@ struct graph_builder
             {
                 ggml_tensor * qp = ggml_permute(ctx, qi, 0, 2, 1, 3);      // [D, 1, H]
                 ggml_tensor * kp = ggml_permute(ctx, k_all, 0, 2, 1, 3);   // [D, n_kv, 1]
-                ggml_tensor * kq = ggml_mul_mat(ctx, kp, qp);              // [n_kv, 1, H]
+                ggml_tensor * kq = tsg_mul_mat(ctx, kp, qp);              // [n_kv, 1, H]
                 ggml_prec_set_acc(kq, GGML_PREC_F32);
                 kq = ggml_cont(ctx, ggml_permute(ctx, kq, 2, 1, 0, 3));    // [H, 1, n_kv]
                 ggml_tensor * sc = ggml_relu(ctx, kq);
@@ -2666,8 +2666,8 @@ struct graph_builder
         const int64_t n_head = hp.n_head;
         const int64_t N = nt;
 
-        ggml_tensor * q = ggml_mul_mat(ctx, LW.wq_b, qr);
-        ggml_tensor * kv_pe = ggml_mul_mat(ctx, LW.wkv_a_mqa, cur);
+        ggml_tensor * q = tsg_mul_mat(ctx, LW.wq_b, qr);
+        ggml_tensor * kv_pe = tsg_mul_mat(ctx, LW.wkv_a_mqa, cur);
 
         ggml_tensor * q_nope = ggml_view_3d(ctx, q, hp.n_nope, n_head, N,
                                             ggml_row_size(q->type, hp.n_embd_head_k),
@@ -2687,7 +2687,7 @@ struct graph_builder
         kv_cmpr = rms(kv_cmpr, LW.kv_a_norm);
 
         ggml_tensor * q_nope_p = ggml_permute(ctx, q_nope, 0, 2, 1, 3);
-        ggml_tensor * q_abs = ggml_mul_mat(ctx, LW.wk_b, q_nope_p);              // [kv_lora, N, n_head]
+        ggml_tensor * q_abs = tsg_mul_mat(ctx, LW.wk_b, q_nope_p);              // [kv_lora, N, n_head]
         q_abs = ggml_permute(ctx, q_abs, 0, 2, 1, 3);                           // [kv_lora, n_head, N]
 
         ggml_tensor * Qcur = ggml_cont(ctx, ggml_concat(ctx, q_abs, q_pe, 0));  // [n_kv_row, n_head, N]
@@ -2719,11 +2719,11 @@ struct graph_builder
             else
             {
                 ggml_tensor * qp = ggml_permute(ctx, Qi, 0, 2, 1, 3);
-                ggml_tensor * kq = ggml_mul_mat(ctx, K, qp);                    // [n_kv, 1, n_head]
+                ggml_tensor * kq = tsg_mul_mat(ctx, K, qp);                    // [n_kv, 1, n_head]
                 ggml_prec_set_acc(kq, GGML_PREC_F32);
                 kq = ggml_soft_max_ext(ctx, kq, masks[(size_t) i], hp.kq_scale(), 0.0f);
                 ggml_tensor * vp = ggml_cont(ctx, ggml_transpose(ctx, V));
-                out = ggml_mul_mat(ctx, vp, kq);                                // [kv_lora, 1, n_head]
+                out = tsg_mul_mat(ctx, vp, kq);                                // [kv_lora, 1, n_head]
                 ggml_prec_set_acc(out, GGML_PREC_F32);
             }
             out = ggml_cont(ctx, out);
@@ -2731,10 +2731,10 @@ struct graph_builder
         }
 
         // One V decompression and one output projection for the whole batch.
-        ggml_tensor * kqv = ggml_mul_mat(ctx, LW.wv_b, cat);                    // [head_v, N, n_head]
+        ggml_tensor * kqv = tsg_mul_mat(ctx, LW.wv_b, cat);                    // [head_v, N, n_head]
         kqv = ggml_permute(ctx, kqv, 0, 2, 1, 3);                               // [head_v, n_head, N]
         ggml_tensor * flat = ggml_cont_2d(ctx, kqv, (int64_t) hp.n_embd_head_v * n_head, N);
-        return ggml_mul_mat(ctx, LW.wo, flat);
+        return tsg_mul_mat(ctx, LW.wo, flat);
     }
 
     /// Whole graph for one batched decode step.
@@ -2786,7 +2786,7 @@ struct graph_builder
 
             ggml_tensor * residual = inpL;
             ggml_tensor * cur = rms(inpL, L.w[0].attn_norm);
-            ggml_tensor * qr = rms(ggml_mul_mat(ctx, L.w[0].wq_a, cur), L.w[0].q_a_norm);
+            ggml_tensor * qr = rms(tsg_mul_mat(ctx, L.w[0].wq_a, cur), L.w[0].q_a_norm);
 
             if (L.indexer_full)
             {
@@ -2828,7 +2828,7 @@ struct graph_builder
         }
 
         ggml_tensor * cur = rms(inpL, m.output_norm);
-        cur = ggml_mul_mat(ctx, m.output, cur);                                 // [vocab, N]
+        cur = tsg_mul_mat(ctx, m.output, cur);                                 // [vocab, N]
         ggml_set_output(cur);
         ggml_set_name(cur, "logits");
         res.logits = cur;
@@ -2920,13 +2920,13 @@ struct graph_builder
         const int64_t D = hp.indexer_head_size;
         const int64_t H = hp.indexer_n_head;
 
-        ggml_tensor * k = ggml_mul_mat(ctx, LW.idx_attn_k, cur);           // [D, nt]
+        ggml_tensor * k = tsg_mul_mat(ctx, LW.idx_attn_k, cur);           // [D, nt]
         k = ggml_norm(ctx, k, 0.0f);                                       // f_norm_eps is 0 for glm-dsa
         k = ggml_mul(ctx, k, LW.idx_k_norm_w);
         k = ggml_add(ctx, k, LW.idx_k_norm_b);
         k = ggml_reshape_3d(ctx, k, D, 1, nt);
         k = rope(k, pos);
-        if (m.hadamard[dev]) k = ggml_mul_mat(ctx, m.hadamard[dev], k);
+        if (m.hadamard[dev]) k = tsg_mul_mat(ctx, m.hadamard[dev], k);
 
         // Append this ubatch's indexer keys. The destination rows arrive as a
         // graph INPUT rather than a baked view offset, so one cached graph
@@ -2937,15 +2937,15 @@ struct graph_builder
         if (!score_now)
             return nullptr;
 
-        ggml_tensor * q = ggml_mul_mat(ctx, LW.idx_attn_q_b, qr);          // [D*H, nt]
+        ggml_tensor * q = tsg_mul_mat(ctx, LW.idx_attn_q_b, qr);          // [D*H, nt]
         q = ggml_reshape_3d(ctx, q, D, H, nt);
         q = rope(q, pos);
-        if (m.hadamard[dev]) q = ggml_mul_mat(ctx, m.hadamard[dev], q);
+        if (m.hadamard[dev]) q = tsg_mul_mat(ctx, m.hadamard[dev], q);
 
         ggml_tensor * k_all = ggml_view_3d(ctx, slot.idx_k[rank][il], D, 1, n_kv,
                                            slot.idx_k[rank][il]->nb[1], slot.idx_k[rank][il]->nb[1], 0);
 
-        ggml_tensor * w = ggml_mul_mat(ctx, LW.idx_proj, cur);             // [H, nt]
+        ggml_tensor * w = tsg_mul_mat(ctx, LW.idx_proj, cur);             // [H, nt]
         // Pre-scaled so the scale never touches the big [n_kv, nt] score tensor.
         w = ggml_scale(ctx, w, 1.0f / sqrtf((float) (D * H)));
 
@@ -2958,7 +2958,7 @@ struct graph_builder
         {
             ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3);           // [D, nt, H]
             ggml_tensor * kp = ggml_permute(ctx, k_all, 0, 2, 1, 3);       // [D, n_kv, 1]
-            ggml_tensor * kq = ggml_mul_mat(ctx, kp, qp);                  // [n_kv, nt, H]
+            ggml_tensor * kq = tsg_mul_mat(ctx, kp, qp);                  // [n_kv, nt, H]
             // F32 accumulation: the cache is F16, and without this ggml would
             // convert the query to F16 and dot in half precision. The fused
             // kernel converts the KEY up to F32 instead, and matching it is what
@@ -3034,8 +3034,8 @@ struct graph_builder
         const int64_t n_head = (m.parallel() && m.tp_heads()) ? (L.head_first[rank + 1] - L.head_first[rank])
                                                           : hp.n_head;
 
-        ggml_tensor * q = ggml_mul_mat(ctx, LW.wq_b, qr);                       // [n_head*head_k, nt]
-        ggml_tensor * kv_pe = ggml_mul_mat(ctx, LW.wkv_a_mqa, cur);              // [kv_lora + rope, nt]
+        ggml_tensor * q = tsg_mul_mat(ctx, LW.wq_b, qr);                       // [n_head*head_k, nt]
+        ggml_tensor * kv_pe = tsg_mul_mat(ctx, LW.wkv_a_mqa, cur);              // [kv_lora + rope, nt]
 
         ggml_tensor * q_nope = ggml_view_3d(ctx, q, hp.n_nope, n_head, nt,
                                             ggml_row_size(q->type, hp.n_embd_head_k),
@@ -3057,7 +3057,7 @@ struct graph_builder
         // q_absorbed[h] = wk_b[h]^T q_nope[h] : the per-head K decompression,
         // folded into the query so 64 heads share one 576-wide key head.
         ggml_tensor * q_nope_p = ggml_permute(ctx, q_nope, 0, 2, 1, 3);         // [nope, nt, n_head]
-        ggml_tensor * q_abs = ggml_mul_mat(ctx, LW.wk_b, q_nope_p);              // [kv_lora, nt, n_head]
+        ggml_tensor * q_abs = tsg_mul_mat(ctx, LW.wk_b, q_nope_p);              // [kv_lora, nt, n_head]
         q_abs = ggml_permute(ctx, q_abs, 0, 2, 1, 3);                           // [kv_lora, n_head, nt]
 
         // rope goes last so an in-place context shift stays possible
@@ -3083,7 +3083,7 @@ struct graph_builder
             // [kv_lora, n_head, nt] -> [kv_lora, nt, n_head] so wv_b's per-head
             // matmul runs as a matrix-matrix product with nt in dimension 1.
             fa = ggml_permute(ctx, fa, 0, 2, 1, 3);
-            fa = ggml_mul_mat(ctx, LW.wv_b, fa);                                 // [head_v, nt, n_head]
+            fa = tsg_mul_mat(ctx, LW.wv_b, fa);                                 // [head_v, nt, n_head]
             fa = ggml_cont(ctx, ggml_permute(ctx, fa, 0, 2, 1, 3));             // [head_v, n_head, nt]
             cur_attn = ggml_reshape_2d(ctx, fa, (int64_t) hp.n_embd_head_v * n_head, nt);
         }
@@ -3092,21 +3092,21 @@ struct graph_builder
             // K and V already come out of the cache in the layout mul_mat wants
             // ([n_embd, n_kv, n_head_kv]); only the query needs permuting.
             ggml_tensor * qp = ggml_permute(ctx, Qcur, 0, 2, 1, 3);             // [n_kv_row, nt, n_head]
-            ggml_tensor * kq = ggml_mul_mat(ctx, K, qp);                        // [n_kv, nt, n_head]
+            ggml_tensor * kq = tsg_mul_mat(ctx, K, qp);                        // [n_kv, nt, n_head]
             ggml_prec_set_acc(kq, GGML_PREC_F32);
             kq = ggml_soft_max_ext(ctx, kq, mask, hp.kq_scale(), 0.0f);
 
             ggml_tensor * vp = ggml_cont(ctx, ggml_transpose(ctx, V));          // [n_kv, kv_lora, 1]
-            ggml_tensor * kqv = ggml_mul_mat(ctx, vp, kq);                      // [kv_lora, nt, n_head]
+            ggml_tensor * kqv = tsg_mul_mat(ctx, vp, kq);                      // [kv_lora, nt, n_head]
             // V is F16; without this the F32 softmax weights would be rounded to
             // half before the context product.
             ggml_prec_set_acc(kqv, GGML_PREC_F32);
-            kqv = ggml_mul_mat(ctx, LW.wv_b, kqv);                               // [head_v, nt, n_head]
+            kqv = tsg_mul_mat(ctx, LW.wv_b, kqv);                               // [head_v, nt, n_head]
             kqv = ggml_permute(ctx, kqv, 0, 2, 1, 3);                           // [head_v, n_head, nt]
             cur_attn = ggml_cont_2d(ctx, kqv, (int64_t) hp.n_embd_head_v * n_head, nt);
         }
 
-        return ggml_mul_mat(ctx, LW.wo, cur_attn);
+        return tsg_mul_mat(ctx, LW.wo, cur_attn);
     }
 
     // ---- FFN --------------------------------------------------------------
@@ -3121,8 +3121,8 @@ struct graph_builder
     ggml_tensor * build_dense_ffn(int il, int rank, ggml_tensor * cur)
     {
         const glm_layer_weights & LW = m.layers[il].w[rank];
-        ggml_tensor * gate = ggml_mul_mat(ctx, LW.ffn_gate, cur);
-        ggml_tensor * up = ggml_mul_mat(ctx, LW.ffn_up, cur);
+        ggml_tensor * gate = tsg_mul_mat(ctx, LW.ffn_gate, cur);
+        ggml_tensor * up = tsg_mul_mat(ctx, LW.ffn_up, cur);
         ggml_tensor * h = swiglu(gate, up);
         return tsg::unnormalized_mul_mat(ctx, LW.ffn_down, h);
     }
@@ -3131,8 +3131,8 @@ struct graph_builder
     {
         const glm_layer_weights & LW = m.layers[il].w[rank];
         if (!LW.ffn_gate_shexp) return nullptr;
-        ggml_tensor * gate = ggml_mul_mat(ctx, LW.ffn_gate_shexp, cur);
-        ggml_tensor * up = ggml_mul_mat(ctx, LW.ffn_up_shexp, cur);
+        ggml_tensor * gate = tsg_mul_mat(ctx, LW.ffn_gate_shexp, cur);
+        ggml_tensor * up = tsg_mul_mat(ctx, LW.ffn_up_shexp, cur);
         ggml_tensor * h = swiglu(gate, up);
         return tsg::unnormalized_mul_mat(ctx, LW.ffn_down_shexp, h);
     }
@@ -3148,7 +3148,7 @@ struct graph_builder
 
         // Routing is replicated: every rank sees the same logits and picks the
         // same global top-k, so no collective is needed to agree on it.
-        ggml_tensor * logits = ggml_mul_mat(ctx, LW.ffn_gate_inp, cur);    // [n_expert, nt]
+        ggml_tensor * logits = tsg_mul_mat(ctx, LW.ffn_gate_inp, cur);    // [n_expert, nt]
         ggml_prec_set_acc(logits, GGML_PREC_F32);
 
         ggml_tensor * probs = hp.expert_gating_func == 2
@@ -3183,8 +3183,8 @@ struct graph_builder
 
         ggml_tensor * cur3 = ggml_reshape_3d(ctx, cur, hp.n_embd, 1, nt);
 
-        ggml_tensor * up = ggml_mul_mat_id(ctx, LW.ffn_up_exps, cur3, selected);
-        ggml_tensor * gate = ggml_mul_mat_id(ctx, LW.ffn_gate_exps, cur3, selected);
+        ggml_tensor * up = tsg_mul_mat_id(ctx, LW.ffn_up_exps, cur3, selected);
+        ggml_tensor * gate = tsg_mul_mat_id(ctx, LW.ffn_gate_exps, cur3, selected);
         ggml_tensor * h = swiglu(gate, up);
         ggml_tensor * experts = tsg::unnormalized_mul_mat_id(ctx, LW.ffn_down_exps, h, selected);
 
@@ -3298,7 +3298,7 @@ struct graph_builder
             {
                 const int dev = device_of(il, r);
                 ggml_tensor * cur = rms(inpL, L.w[r].attn_norm);
-                ggml_tensor * qr = rms(ggml_mul_mat(ctx, L.w[r].wq_a, cur), L.w[r].q_a_norm);
+                ggml_tensor * qr = rms(tsg_mul_mat(ctx, L.w[r].wq_a, cur), L.w[r].q_a_norm);
 
                 trace("attn_norm", il, r, cur);
                 trace("qr", il, r, qr);
@@ -3376,7 +3376,7 @@ struct graph_builder
         {
             ggml_tensor * cur = ggml_get_rows(ctx, inpL, inp.out_ids);
             cur = rms(cur, m.output_norm);
-            cur = ggml_mul_mat(ctx, m.output, cur);
+            cur = tsg_mul_mat(ctx, m.output, cur);
             ggml_set_output(cur);
             ggml_set_name(cur, "logits");
             res.logits = cur;
@@ -3396,7 +3396,7 @@ struct graph_builder
         ggml_build_forward_expand(gf, hn);
 
         ggml_tensor * cur = ggml_get_rows(ctx, hn, inp.out_ids);
-        cur = ggml_mul_mat(ctx, m.output, cur);
+        cur = tsg_mul_mat(ctx, m.output, cur);
         ggml_set_output(cur);
         ggml_set_name(cur, "logits");
         res.logits = cur;
@@ -3450,7 +3450,7 @@ struct graph_builder
         ggml_tensor * e_norm = rms(tok, W0.nextn_enorm);
         ggml_tensor * h_norm = rms(inp.h_in[dev0], W0.nextn_hnorm);
         ggml_tensor * cat = ggml_concat(ctx, e_norm, h_norm, 0);        // [2*n_embd, nt]
-        ggml_tensor * inpSA = ggml_mul_mat(ctx, W0.nextn_eh_proj, cat); // [n_embd, nt]
+        ggml_tensor * inpSA = tsg_mul_mat(ctx, W0.nextn_eh_proj, cat); // [n_embd, nt]
 
         // ---- attention: every rank runs its own heads ---------------------
         ggml_tensor * part[MAX_GPUS] = {};
@@ -3459,7 +3459,7 @@ struct graph_builder
         {
             const int dev = device_of(il, r);
             ggml_tensor * cur = rms(inpSA, L.w[r].attn_norm);
-            ggml_tensor * qr = rms(ggml_mul_mat(ctx, L.w[r].wq_a, cur), L.w[r].q_a_norm);
+            ggml_tensor * qr = rms(tsg_mul_mat(ctx, L.w[r].wq_a, cur), L.w[r].q_a_norm);
             part[r] = build_attention(il, r, cur, qr, inp.pos[dev], inp.kq_mask[dev], inp.kv_idxs[dev]);
         }
         ggml_tensor * ffn_inp = ggml_add(ctx, inpSA, reduce_ranks(part, n_attn));
@@ -3499,7 +3499,7 @@ struct graph_builder
         {
             ggml_tensor * head_w = W0.nextn_head ? W0.nextn_head : m.output;
             ggml_tensor * sel = ggml_get_rows(ctx, hn, inp.out_ids);
-            ggml_tensor * logits = ggml_mul_mat(ctx, head_w, sel);
+            ggml_tensor * logits = tsg_mul_mat(ctx, head_w, sel);
             ggml_set_output(logits);
             ggml_set_name(logits, "logits");
             res.logits = logits;

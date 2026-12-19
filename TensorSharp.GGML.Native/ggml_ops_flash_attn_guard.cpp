@@ -8,6 +8,7 @@
 // See ggml_ops_flash_attn_guard.h for why this exists and what it guarantees.
 
 #include "ggml_ops_flash_attn_guard.h"
+#include "ggml_ops_scaled_products.h"
 
 #include <algorithm>
 #include <atomic>
@@ -42,7 +43,7 @@ namespace
         float scale, float max_bias, float logit_softcap, ggml_tensor* sinks)
     {
         // [S, N, H, B]: K heads/batches broadcast over Q's.
-        ggml_tensor* scores = ggml_mul_mat(ctx, k32, q32);
+        ggml_tensor* scores = tsg_mul_mat(ctx, k32, q32);
         ggml_prec_set_acc(scores, GGML_PREC_F32);
 
         float softmax_scale = scale;
@@ -61,7 +62,7 @@ namespace
         if (sinks != nullptr)
             ggml_soft_max_add_sinks(probs, sinks);
 
-        ggml_tensor* out = ggml_mul_mat(ctx, v_rows, probs);          // [Dv, N, H, B]
+        ggml_tensor* out = tsg_mul_mat(ctx, v_rows, probs);          // [Dv, N, H, B]
         return ggml_cont(ctx, ggml_permute(ctx, out, 0, 2, 1, 3));    // [Dv, H, N, B]
     }
 
@@ -147,7 +148,7 @@ ggml_tensor* tsg_flash_attn_ext_guarded(
     if (prec != GGML_PREC_UNDEFINED)
         ggml_prec_set_acc(fa, prec);
     if (sinks != nullptr)
-        ggml_flash_attn_ext_add_sinks(fa, sinks);
+        ggml_flash_attn_ext_set_sinks(fa, sinks);
     if (backend == nullptr || ggml_backend_supports_op(backend, fa))
         return fa;
 

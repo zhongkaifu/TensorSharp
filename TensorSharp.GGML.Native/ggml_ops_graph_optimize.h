@@ -11,16 +11,42 @@
 using tsg_alloc_dependencies = std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>>;
 
 // Runs the backend's graph optimizer (reorders and fusions) on graph and collects the allocation dependencies it asks
-// for into dependencies, filling ggml's optimize parameters by field (their layout differs between ggml revisions:
-// upstream added add_scratch after add_alloc_dep). A backend asking for scheduler scratch is refused. No-op without an
-// optimizer.
+// for into dependencies, filling ggml's optimize parameters by field. A backend asking for scheduler scratch is refused
+// here (no context to make it in): only ggml-cuda asks (ggml >= 1.3), and this is the Metal embedding path's. No-op
+// without an optimizer.
 void tsg_collect_graph_optimize_dependencies(ggml_backend_t backend, ggml_cgraph * graph, tsg_alloc_dependencies & dependencies);
 
-// Direct-compute equivalent of the scheduler's allocation-dependency sink.
-// Call before allocation. Dependency views belong to ctx and remain valid for
-// exactly the same lifetime as the graph. A tight metadata budget falls back
-// to retaining the affected storage through the end of the graph.
-void tsg_optimize_graph_with_alloc_dependencies(ggml_backend_t backend, ggml_context * ctx, ggml_cgraph * graph);
+// The tensors a backend's optimizer had TensorSharp make that did not fit the graph's context (scheduler scratch, see
+// tsg_optimize_graph_with_alloc_dependencies): a backend keeps pointers to them for as long as it runs the graph, so the
+// graph's owner keeps this beside the graph and drops both together. Empty (no allocation) unless the context was full.
+class tsg_graph_optimize_storage {
+public:
+    tsg_graph_optimize_storage() = default;
+    tsg_graph_optimize_storage(const tsg_graph_optimize_storage &) = delete;
+    tsg_graph_optimize_storage & operator=(const tsg_graph_optimize_storage &) = delete;
+    ~tsg_graph_optimize_storage();
+    // A context with room for one more tensor's metadata (no data).
+    ggml_context * context();
+private:
+    std::vector<ggml_context *> contexts_;
+};
+
+// Direct-compute equivalent of the ggml scheduler's handling of a backend's graph optimizer (ggml_backend_sched_split_graph).
+// Call before allocation. What the optimizer asks for is put in graph as OP_NONE nodes the allocator reads and the
+// backends skip:
+// - an allocation dependency (add_alloc_dep: keep a tensor until a node has run): a view after that node whose sources
+//   are the kept tensors;
+// - scheduler scratch (add_scratch, ggml >= 1.3: nbytes of the backend's compute memory from before `first` runs until
+//   `last` has run; ggml-cuda's fused RMS_NORM -> MUL also writes its rows as q8_1 there for the quantized products that
+//   read them): a 1-d I8 tensor made in ctx (in storage when ctx is full), put before `first` and released by a dependency
+//   at `last`, as the scheduler does.
+// Views and scratch belong to ctx, or to storage once ctx is full, and stay valid as long as the graph. A graph without
+// the node slots for them (or a full ctx and no storage) keeps the dependencies' tensors to the end of the graph instead
+// and gives the scratch no memory (0 bytes, which the backend takes as no scratch: ggml-cuda's products then quantize
+// their inputs themselves, as without it), as does a request whose `first` is not a node of the graph or whose `last`
+// runs before it. Scratch requested with a full ctx and no storage is refused (std::runtime_error).
+void tsg_optimize_graph_with_alloc_dependencies(ggml_backend_t backend, ggml_context * ctx, ggml_cgraph * graph,
+                                                tsg_graph_optimize_storage * storage = nullptr);
 
 // The allocation dependencies of ggml-metal's fusions alone, without the backend's reorder: ggml-metal fuses a
 // graph's chains when it encodes them whatever order they are in, and a fused kernel reads inputs the allocator

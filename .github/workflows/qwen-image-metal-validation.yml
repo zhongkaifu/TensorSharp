@@ -5,7 +5,9 @@ name: Qwen-Image-2.1 Metal validation
 # every frozen lane and the shared diffusion and graph suites, pinned to Metal. A run that aborts, prints no summary or
 # skips the Qwen-Image tests fails. GitHub's hosted macOS runners cannot do it: their GPU is the Apple Paravirtual device
 # (MTLGPUFamilyApple5, no simdgroup reduction), on which upstream ggml-metal aborts encoding RMS_NORM (run 45517155047);
-# run it by hand on a self-hosted Apple Silicon runner (the `runner` input).
+# run it by hand on a self-hosted Apple Silicon runner (the `runner` input). Both builds take ggml's newest release, as
+# every build does (eng/fetch-ggml.sh): the migration commit predates the latest-release resolver, so the head's fetch
+# resolves the release and the migration build is given its commit.
 on:
   workflow_dispatch:
     inputs:
@@ -37,10 +39,15 @@ jobs:
             echo "::error::This runner's GPU is the Apple Paravirtual device; ggml-metal needs a real Apple Silicon GPU."; exit 1
           fi
 
+      - name: ggml's newest release
+        run: |
+          bash eng/fetch-ggml.sh
+          echo "GGML_RELEASE_COMMIT=$(git -C ExternalProjects/ggml rev-parse HEAD)" >> "$GITHUB_ENV"
+
       - name: Migration commit (runtime and retired graph) on Metal
         env:
           TS_TEST_GGML_BACKEND: metal
-          TENSORSHARP_GGML_GIT_REF: d9fe7bff3d2bf4d077e25c654486d02c321734aa
+          TENSORSHARP_GGML_GIT_REF: ${{ env.GGML_RELEASE_COMMIT }}
         run: |
           git worktree add --detach ../migration f981cb6
           cd ../migration
@@ -55,7 +62,7 @@ jobs:
       - name: Head on Metal
         env:
           TS_TEST_GGML_BACKEND: metal
-          TENSORSHARP_GGML_GIT_REF: d9fe7bff3d2bf4d077e25c654486d02c321734aa
+          TENSORSHARP_GGML_GIT_REF: ${{ env.GGML_RELEASE_COMMIT }}
         run: |
           dotnet build InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release 2>&1 | tail -3
           dotnet test InferenceWeb.Tests/InferenceWeb.Tests.csproj -c Release --no-build \

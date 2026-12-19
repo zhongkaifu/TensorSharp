@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # Clone (or update) the upstream ggml-org/ggml repository into ExternalProjects/ggml.
 #
-# TensorSharp builds ggml from source: both the GGML native ops library
-# (TensorSharp.GGML.Native/CMakeLists.txt) and the CUDA PTX kernels
-# (TensorSharp.Backends.Cuda/native/kernels/tensorsharp_kernels.cu) consume the
-# sources at ExternalProjects/ggml. The directory is not committed; it is fetched
-# here at build time from the upstream release TensorSharp's native code targets.
+# TensorSharp builds ggml from source: the GGML native ops library
+# (TensorSharp.GGML.Native/CMakeLists.txt) consumes the sources at
+# ExternalProjects/ggml. The directory is not committed; it is fetched here at
+# build time. By default every build takes ggml's newest stable release (the
+# highest vX.Y.Z tag at the URL), so a new upstream release can change a build's
+# results: TensorSharp adapts its own code to it and never patches ggml. The
+# native build records the release and commit it compiled
+# (TensorSharp.GGML.Native/CMakeLists.txt) and refuses a checkout older than the
+# minimum release TensorSharp's native code is written for.
 #
 # Environment overrides:
 #   TENSORSHARP_GGML_GIT_URL   git URL                (default: ggml-org/ggml)
-#   TENSORSHARP_GGML_GIT_REF   branch/tag/commit (default: v1.1.1), or latest-release
-#                              to select the highest stable vX.Y.Z tag at the URL
+#   TENSORSHARP_GGML_GIT_REF   branch/tag/commit to pin, e.g. v1.3.0 to reproduce
+#                              a build (default: latest-release, the highest
+#                              stable vX.Y.Z tag at the URL)
 #   TENSORSHARP_GGML_NO_UPDATE if set to 1/ON/true and a checkout or complete
 #                              source copy exists, use what is on disk.
 #
@@ -25,8 +30,7 @@ GGML_DIR="${REPO_ROOT}/ExternalProjects/ggml"
 LOCK_FILE="${EXTERNAL_PROJECTS_DIR}/.ggml-fetch.lock"
 
 GIT_URL="${TENSORSHARP_GGML_GIT_URL:-https://github.com/ggml-org/ggml.git}"
-# v1.2.0 changes the NVFP4 matmul API to require explicit scale operands.
-GIT_REF="${TENSORSHARP_GGML_GIT_REF:-v1.1.1}"
+GIT_REF="${TENSORSHARP_GGML_GIT_REF:-latest-release}"
 NO_UPDATE_RAW="${TENSORSHARP_GGML_NO_UPDATE:-}"
 
 mkdir -p "${EXTERNAL_PROJECTS_DIR}"
@@ -62,7 +66,7 @@ if is_truthy "${NO_UPDATE_RAW}" &&
 fi
 
 if [[ -d "${GGML_DIR}/.git" ]] && is_truthy "${NO_UPDATE_RAW}"; then
-    echo "ggml: TENSORSHARP_GGML_NO_UPDATE set; using existing checkout at ${GGML_DIR}"
+    echo "ggml: TENSORSHARP_GGML_NO_UPDATE set; using existing checkout at ${GGML_DIR} ($(git -C "${GGML_DIR}" rev-parse HEAD 2>/dev/null || echo 'unknown commit'))"
     exit 0
 fi
 
@@ -82,7 +86,7 @@ if [[ "${GIT_REF}" == latest-release ]]; then
         echo "ggml: latest release at ${GIT_URL} is ${RELEASE}"
         GIT_REF="${RELEASE}"
     elif [[ -d "${GGML_DIR}/.git" ]]; then
-        echo "ggml: WARNING - could not list the releases at ${GIT_URL} (offline?); using existing checkout" >&2
+        echo "ggml: WARNING - could not list the releases at ${GIT_URL} (offline?); using existing checkout ($(git -C "${GGML_DIR}" rev-parse HEAD 2>/dev/null || echo 'unknown commit'))" >&2
         exit 0
     else
         echo "ggml: could not list the releases at ${GIT_URL} (offline?); set TENSORSHARP_GGML_GIT_REF to a tag, branch or commit" >&2
@@ -95,9 +99,9 @@ if [[ -d "${GGML_DIR}/.git" ]]; then
     git -C "${GGML_DIR}" remote set-url origin "${GIT_URL}" 2>/dev/null || true
     if git -C "${GGML_DIR}" fetch --depth 1 origin "${GIT_REF}" 2>/dev/null; then
         git -C "${GGML_DIR}" reset --hard FETCH_HEAD
-        git -C "${GGML_DIR}" rev-parse --short HEAD | sed 's/^/ggml: now at /'
+        echo "ggml: now at ${GIT_REF} ($(git -C "${GGML_DIR}" rev-parse HEAD))"
     else
-        echo "ggml: WARNING - could not fetch ${GIT_REF} (offline?); using existing checkout" >&2
+        echo "ggml: WARNING - could not fetch ${GIT_REF} (offline?); using existing checkout ($(git -C "${GGML_DIR}" rev-parse HEAD 2>/dev/null || echo 'unknown commit'))" >&2
     fi
     exit 0
 fi
@@ -120,4 +124,4 @@ else
     git -C "${GGML_DIR}" fetch --depth 1 origin "${GIT_REF}"
     git -C "${GGML_DIR}" checkout -q FETCH_HEAD
 fi
-git -C "${GGML_DIR}" rev-parse --short HEAD | sed 's/^/ggml: cloned at /'
+echo "ggml: cloned ${GIT_REF} ($(git -C "${GGML_DIR}" rev-parse HEAD))"

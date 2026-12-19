@@ -1526,8 +1526,13 @@ public sealed class Qwen35RuntimeTests : IDisposable
         string path = Fixture(variant);
         // ggml_cuda's verify kernels round differently than its one-row kernels: the moe fixture's
         // token 7 is a 0.36% tie there (RTX PRO 6000, 2026-11-10) and the verify takes the runner-up.
+        // It is a three-way tie: on the A40 one row at a time gives 225, 170 (0.49% below) and 91
+        // (1.5% below), and the same position as the last row of a several-row step sits 2.2e-2
+        // (relative L2) from it on ggml_cuda (2 rows, 91 on top) and, since ggml 1.3, on
+        // ggml_vulkan (5 rows on its cooperative-matrix kernels, 91 on top; within 2e-4 with
+        // GGML_VK_DISABLE_COOPMAT=1): the tolerance is the class's graph-vs-per-op one, 2.5e-2.
         SpeculativeRuntimeChecks.AssertMatchesPlainGreedy(() => Create(path, backend: TestGates.PinnedGgmlBackend), $"qwen35 {variant}",
-            tieTolerance: RoundsActivations(TestGates.PinnedGgmlBackend) ? 1e-2 : 0);
+            tieTolerance: RoundsActivations(TestGates.PinnedGgmlBackend) ? PerOpTolerance(variant) : 0);
     }
 
     /// <summary>A decode step that repeats the last one a position on runs again without a trace: every logit is the

@@ -197,7 +197,7 @@ namespace tsg
             ggml_new_tensor_3d(ctx, static_cast<ggml_type>(tier.type[2]), hm.n_ff, hm.hidden, tier.count),
         };
         for (int p = 0; p < 3; ++p) moe_hot_tier_bind(tier, p, w[p]);
-        if (mul_mat_id == nullptr) mul_mat_id = ggml_mul_mat_id;
+        if (mul_mat_id == nullptr) mul_mat_id = tsg_mul_mat_id;
 
         ggml_tensor* x = ggml_reshape_3d(ctx, moe_in, hm.hidden, 1, T);
         auto routes = [&](ggml_tensor* slot, ggml_tensor* weight, int n) {
@@ -215,7 +215,7 @@ namespace tsg
                 : ggml_mul(ctx, ggml_silu(ctx, gate), up);
             // The activation is not normalized: tsg::half_safe_rows where products of several rows read F16 operands, unless a
             // clamp bounds it (tsg::unnormalized_mul_mat_id; the graph IR's routed experts take the same rows).
-            const bool guarded = mul_mat_id == ggml_mul_mat_id && tsg::activation_may_pass_half(false, hm.swiglu_limit);
+            const bool guarded = mul_mat_id == tsg_mul_mat_id && tsg::activation_may_pass_half(false, hm.swiglu_limit);
             ggml_tensor* down = guarded ? tsg::unnormalized_mul_mat_id(ctx, w[2], activation, slot)
                 : mul_mat_id(ctx, w[2], activation, slot);   // [hidden, n, T]
             down = apply_moe_expert_scale(ctx, down, scales[2], slot);

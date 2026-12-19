@@ -279,7 +279,7 @@ TSG_EXPORT int TSGgml_Qwen35GdnLayerTP(
             ggml_tensor* normed = ggml_mul(ctx, ggml_rms_norm(ctx, hidden_t, eps), attn_norm_w);
 
             // Packed in-projection: [Q | K | V | Z | beta | alpha] for this rank's heads.
-            ggml_tensor* packed = ggml_mul_mat(ctx, inproj_w, normed);   // [packed_dim, N]
+            ggml_tensor* packed = tsg_mul_mat(ctx, inproj_w, normed);   // [packed_dim, N]
             const std::size_t f32 = sizeof(float);
 
             ggml_tensor* qkv_v = ggml_view_2d(ctx, packed, qkv_dim, N, packed->nb[1], 0);

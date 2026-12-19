@@ -1112,10 +1112,10 @@ ggml_tensor* build_vision_attention(
         if (len != rows)
             q_c = ggml_cont(ctx, q_c);
 
-        ggml_tensor* scores = ggml_mul_mat(ctx, k_cont, q_c); // [rows(kv), len, heads]
+        ggml_tensor* scores = tsg_mul_mat(ctx, k_cont, q_c); // [rows(kv), len, heads]
         ggml_prec_set_acc(scores, GGML_PREC_F32);
         ggml_tensor* probs = ggml_soft_max_ext(ctx, scores, nullptr, attn_scale, 0.0f);
-        ggml_tensor* out_c = ggml_mul_mat(ctx, vt, probs);    // [hd, len, heads]
+        ggml_tensor* out_c = tsg_mul_mat(ctx, vt, probs);    // [hd, len, heads]
         if (ordered_writes)
             out = ggml_set_inplace(ctx, out, out_c, out->nb[1], out->nb[2], out->nb[3],
                 static_cast<std::size_t>(start) * out->nb[1]);
@@ -1142,7 +1142,7 @@ static ggml_tensor* vision_add_bias(ggml_context* ctx, ggml_tensor* x, ggml_tens
 static ggml_tensor* vision_linear_bias(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* bias, int width,
     ggml_tensor* residual = nullptr)
 {
-    ggml_tensor* y = vision_add_bias(ctx, ggml_mul_mat(ctx, w, x), bias, width);
+    ggml_tensor* y = vision_add_bias(ctx, tsg_mul_mat(ctx, w, x), bias, width);
     return residual != nullptr ? ggml_add(ctx, residual, y) : y;
 }
 
@@ -1535,7 +1535,7 @@ int fused_outproj_norm_router_quant_f32_impl(
 
     // Phase 3: Router projection
     ggml_tensor* scaled_2d = (rows == 1) ? ggml_reshape_2d(ctx, scaled, hidden, 1) : scaled;
-    ggml_tensor* router_logits = ggml_mul_mat(ctx, router_w, scaled_2d);
+    ggml_tensor* router_logits = tsg_mul_mat(ctx, router_w, scaled_2d);
 
     // Outputs: residual, normed, router_logits
     ggml_tensor* out_res = ggml_cpy(ctx, res_updated, residual_binding.tensor);
@@ -2060,14 +2060,14 @@ int fused_ple_block_quant_f32_impl(
     ggml_tensor* res_2d = (rows == 1)
         ? ggml_reshape_2d(context.value, contiguous_residual, hidden, 1)
         : contiguous_residual;
-    ggml_tensor* gate = ggml_mul_mat(context.value, inp_gate_binding.tensor, res_2d); // [ple_dim, rows]
+    ggml_tensor* gate = tsg_mul_mat(context.value, inp_gate_binding.tensor, res_2d); // [ple_dim, rows]
     ggml_prec_set_acc(gate, GGML_PREC_F32);
     ggml_tensor* gate_gelu = ggml_gelu(context.value, gate);
     ggml_tensor* glu = ggml_mul(context.value, gate_gelu, pli_binding.tensor);        // [ple_dim, rows]
     ggml_tensor* glu_2d = (rows == 1)
         ? ggml_reshape_2d(context.value, glu, ple_dim, 1)
         : glu;
-    ggml_tensor* ple_proj = ggml_mul_mat(context.value, proj_binding.tensor, glu_2d); // [hidden, rows]
+    ggml_tensor* ple_proj = tsg_mul_mat(context.value, proj_binding.tensor, glu_2d); // [hidden, rows]
     ggml_prec_set_acc(ple_proj, GGML_PREC_F32);
     ggml_tensor* normed = ggml_rms_norm(context.value, ple_proj, eps);
     ggml_tensor* scaled = ggml_mul(context.value, normed, post_norm_tensor);
@@ -2534,11 +2534,11 @@ TSG_EXPORT int TSGgml_MoEExpertsSwiGLUForwardF32(
         ggml_tensor* accum = nullptr;
         for (int e = 0; e < num_experts; e++)
         {
-            ggml_tensor* gate_out = ggml_mul_mat(context.value, gate_w[e].t, inp_bind.tensor);
-            ggml_tensor* up_out   = ggml_mul_mat(context.value, up_w[e].t,   inp_bind.tensor);
+            ggml_tensor* gate_out = tsg_mul_mat(context.value, gate_w[e].t, inp_bind.tensor);
+            ggml_tensor* up_out   = tsg_mul_mat(context.value, up_w[e].t,   inp_bind.tensor);
             ggml_tensor* silu_out = ggml_silu(context.value, gate_out);
             ggml_tensor* prod     = ggml_mul(context.value, silu_out, up_out);
-            ggml_tensor* dn_out   = ggml_mul_mat(context.value, dn_w[e].t, prod);
+            ggml_tensor* dn_out   = tsg_mul_mat(context.value, dn_w[e].t, prod);
             ggml_tensor* scaled   = ggml_scale(context.value, dn_out, route_weights[e]);
             accum = (accum == nullptr) ? scaled : ggml_add(context.value, accum, scaled);
         }
@@ -2750,22 +2750,22 @@ TSG_EXPORT int TSGgml_MoEExpertsSwiGLUResidualF32(
         ggml_tensor* accum = nullptr;
         for (int e = 0; e < num_experts; e++)
         {
-            ggml_tensor* gate_out = ggml_mul_mat(context.value, gate_w[e].t, inp_bind.tensor);
-            ggml_tensor* up_out   = ggml_mul_mat(context.value, up_w[e].t,   inp_bind.tensor);
+            ggml_tensor* gate_out = tsg_mul_mat(context.value, gate_w[e].t, inp_bind.tensor);
+            ggml_tensor* up_out   = tsg_mul_mat(context.value, up_w[e].t,   inp_bind.tensor);
             ggml_tensor* silu_out = ggml_silu(context.value, gate_out);
             ggml_tensor* prod     = ggml_mul(context.value, silu_out, up_out);
-            ggml_tensor* dn_out   = ggml_mul_mat(context.value, dn_w[e].t, prod);
+            ggml_tensor* dn_out   = tsg_mul_mat(context.value, dn_w[e].t, prod);
             ggml_tensor* scaled   = ggml_scale(context.value, dn_out, route_weights[e]);
             accum = (accum == nullptr) ? scaled : ggml_add(context.value, accum, scaled);
         }
 
         if (has_shared)
         {
-            ggml_tensor* sg_out = ggml_mul_mat(context.value, sh_g.t, inp_bind.tensor);
-            ggml_tensor* su_out = ggml_mul_mat(context.value, sh_u.t, inp_bind.tensor);
+            ggml_tensor* sg_out = tsg_mul_mat(context.value, sh_g.t, inp_bind.tensor);
+            ggml_tensor* su_out = tsg_mul_mat(context.value, sh_u.t, inp_bind.tensor);
             ggml_tensor* ssilu  = ggml_silu(context.value, sg_out);
             ggml_tensor* sprod  = ggml_mul(context.value, ssilu, su_out);
-            ggml_tensor* sdn    = ggml_mul_mat(context.value, sh_d.t, sprod);
+            ggml_tensor* sdn    = tsg_mul_mat(context.value, sh_d.t, sprod);
             ggml_tensor* sscaled = ggml_scale(context.value, sdn, shared_scalar);
             accum = (accum == nullptr) ? sscaled : ggml_add(context.value, accum, sscaled);
         }
