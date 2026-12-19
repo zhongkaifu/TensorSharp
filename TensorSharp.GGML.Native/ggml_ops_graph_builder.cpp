@@ -713,6 +713,10 @@ namespace
     // step need not compute as one-row steps (a plain and a speculating request prefill the same chunks).
     constexpr std::int64_t kPromptChunkRows = 1;
 
+    /// A multiple of every rows-per-block ggml-cuda's one-token mat-vec takes (4 on NVIDIA, 8 on RDNA4): experts_product merges
+    /// a step's tokens into one token only for experts of a multiple of these rows.
+    constexpr std::int64_t kExpertRowsPerBlock = 8;
+
     /// Rows of a step the row-invariant products compute as one-row steps (one row is already its own step).
     bool decode_size(std::int64_t rows) { return rows >= 2 && rows <= kRowInvariantRows; }
 
@@ -953,8 +957,14 @@ namespace
         // the step, each with its own input row (a shared input repeated for its routes), ids [routes x rows, 1] and the
         // result [ne1, routes x rows, 1] read as [ne1, routes, rows]. ggml-cuda runs a token's routes as the one-token
         // mat-vec (a block of its four warps a route and row block), so every route is computed as it is when its token
-        // decodes alone, in one launch (one a row had cost a launch per row and product).
-        if (row_invariant(g) && decode_size(rows) && (b->ne[1] == 1 || b->ne[1] == routes) && b->ne[2] == rows && b->ne[3] == 1
+        // decodes alone, in one launch (one a row had cost a launch per row and product). Only for an expert of a multiple of
+        // kExpertRowsPerBlock rows: ggml-cuda's one-token mat-vec over several routes bounds a block's rows by the token's
+        // stride (rows x routes), not by the expert's rows, so the last block of an expert whose rows its rows-per-block
+        // (up to 4 on NVIDIA: 2 for some types, its warps at a short K) does not divide writes rows past the expert into the
+        // next route's result (ggml v1.3.0 mmvq.cu, the ncols_dst == 1 write-back). A decoder's experts have such rows; LFM3's
+        // depthformer head (2,017 codes, one table a codebook) does not, and its codebooks' logits came back wrong.
+        if (row_invariant(g) && decode_size(rows) && as->ne[1] % kExpertRowsPerBlock == 0
+            && (b->ne[1] == 1 || b->ne[1] == routes) && b->ne[2] == rows && b->ne[3] == 1
             && ids->ne[2] == 1 && ids->ne[3] == 1)
         {
             ggml_tensor* flat_ids = ggml_reshape_2d(ctx, ggml_is_contiguous(ids) ? ids : ggml_cont(ctx, ids), routes * rows, 1);

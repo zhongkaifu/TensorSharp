@@ -156,7 +156,8 @@ public sealed class GgmlCudaRowInvariantOpsTests
 
     private const int Experts = 16, Used = 4;
 
-    private static float[] ExpertProduct(int type, byte[] w, int k, float[] x, bool perRoute, int[] ids, int n)
+    private static float[] ExpertProduct(int type, byte[] w, int k, float[] x, bool perRoute, int[] ids, int n, int used = Used,
+        int expertRows = M, bool rowSteps = true)
     {
         IntPtr wp = Marshal.AllocHGlobal(w.Length), xp = Marshal.AllocHGlobal(x.Length * sizeof(float)),
             ip = Marshal.AllocHGlobal(ids.Length * sizeof(int));
@@ -166,11 +167,11 @@ public sealed class GgmlCudaRowInvariantOpsTests
             Marshal.Copy(x, 0, xp, x.Length);
             Marshal.Copy(ids, 0, ip, ids.Length);
             var b = new GraphProgramBuilder(record: true);
-            b.MarkRowSteps();   // a decode step's or verify window's program (GraphProgram.RowSteps)
-            int wl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, M, Experts }, wp, w.Length);
-            int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, stackalloc long[] { k, perRoute ? Used : 1, n }, xp, (long)x.Length * sizeof(float));
-            int il = b.Leaf(GraphLeafRole.Weight, GraphFormat.I32, stackalloc long[] { Used, n }, ip, (long)ids.Length * sizeof(int));
-            b.Output(b.Op(GraphOp.MulMatId, [wl, xl, il]), (long)M * Used * n);
+            if (rowSteps) b.MarkRowSteps();   // a decode step's or verify window's program (GraphProgram.RowSteps)
+            int wl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, expertRows, Experts }, wp, w.Length);
+            int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, stackalloc long[] { k, perRoute ? used : 1, n }, xp, (long)x.Length * sizeof(float));
+            int il = b.Leaf(GraphLeafRole.Weight, GraphFormat.I32, stackalloc long[] { used, n }, ip, (long)ids.Length * sizeof(int));
+            b.Output(b.Op(GraphOp.MulMatId, [wl, xl, il]), (long)expertRows * used * n);
             using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Cuda).Compile(b.ToProgram(replayable: false, reorder: false));
             Assert.True(plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty), plan.LastError);
             return (float[])plan.Outputs[0].Clone();
@@ -194,40 +195,71 @@ public sealed class GgmlCudaRowInvariantOpsTests
         using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
         using IDisposable invariant = RowInvariantGgmlCuda.On();
         var failures = new List<string>();
-        foreach (int k in new[] { 1024, 2048 })
-            foreach (bool perRoute in new[] { false, true })
+        // One route a token too (LFM3's depthformer head picks one codebook table a row), and 64-value rows where the type's
+        // blocks allow them (its q8_1 activation rows are padded to 512 values).
+        foreach (int k in blockValues == 256 ? new[] { 1024, 2048 } : new[] { 64, 1024, 2048 })
+        foreach (int used in new[] { 1, Used })
+            foreach (bool perRoute in used == 1 ? new[] { false } : new[] { false, true })
             {
-                var rng = new Random(7300 + type * 7 + k + (perRoute ? 1 : 0));
+                var rng = new Random(7300 + type * 7 + k + (perRoute ? 1 : 0) + used * 13);
                 byte[] w = Weights(type, blockValues, blockBytes, scaleOffsets, rng, (long)k * M * Experts);
-                int inputs = perRoute ? Used : 1, tokens = Widths[^1];
+                int inputs = perRoute ? used : 1, tokens = Widths[^1];
                 float[] x = Activations(rng, k * inputs * tokens);
-                var ids = new int[Used * tokens];
+                var ids = new int[used * tokens];
                 for (int t = 0; t < tokens; t++)
-                    for (int r = 0; r < Used; r++)
-                        ids[t * Used + r] = (t * 5 + r * 3 + rng.Next(2)) % Experts;
+                    for (int r = 0; r < used; r++)
+                        ids[t * used + r] = (t * 5 + r * 3 + rng.Next(2)) % Experts;
                 var alone = new float[tokens][];
                 for (int t = 0; t < tokens; t++)
-                    alone[t] = ExpertProduct(type, w, k, x.AsSpan(t * k * inputs, k * inputs).ToArray(), perRoute, ids.AsSpan(t * Used, Used).ToArray(), 1);
+                    alone[t] = ExpertProduct(type, w, k, x.AsSpan(t * k * inputs, k * inputs).ToArray(), perRoute, ids.AsSpan(t * used, used).ToArray(), 1, used);
                 var apart = new List<string>();
                 foreach (int n in Widths)
                 {
-                    float[] wide = ExpertProduct(type, w, k, x.AsSpan(0, k * inputs * n).ToArray(), perRoute, ids.AsSpan(0, Used * n).ToArray(), n);
+                    float[] wide = ExpertProduct(type, w, k, x.AsSpan(0, k * inputs * n).ToArray(), perRoute, ids.AsSpan(0, used * n).ToArray(), n, used);
                     int differ = 0;
                     double worst = 0;
                     for (int t = 0; t < n; t++)
                     {
-                        if (wide.AsSpan(t * Used * M, Used * M).SequenceEqual(alone[t])) continue;
+                        if (wide.AsSpan(t * used * M, used * M).SequenceEqual(alone[t])) continue;
                         differ++;
-                        for (int m = 0; m < Used * M; m++) worst = Math.Max(worst, Math.Abs(wide[t * Used * M + m] - alone[t][m]));
+                        for (int m = 0; m < used * M; m++) worst = Math.Max(worst, Math.Abs(wide[t * used * M + m] - alone[t][m]));
                     }
                     if (differ > 0) apart.Add($"{n} ({differ} tok, {worst:E1})");
                 }
-                string line = $"{name} experts K={k}{(perRoute ? " per-route input" : "")}: " +
+                string line = $"{name} experts K={k} routes={used}{(perRoute ? " per-route input" : "")}: " +
                     (apart.Count == 0 ? "every width the one-token bits" : "apart at " + string.Join(", ", apart));
                 _output.WriteLine(line);
                 if (apart.Count > 0) failures.Add(line);
             }
         Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
+    /// <summary>Experts of a row count ggml-cuda's one-token mat-vec does not tile (LFM3's depthformer head: 2,017 codes a
+    /// codebook table, one table a row, 64-value rows) keep the values the step computes with the switch off. Merged into one
+    /// token, the mat-vec's last block of each expert wrote rows past it into the next route's result (its row bound is the
+    /// token's stride), and the head's codebooks came back wrong (max |error| 2.5 against 0.06).</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("Q8_0", 8, 32, 34, 64)]
+    [InlineData("Q4_0", 2, 32, 18, 64)]
+    [InlineData("Q8_0", 8, 32, 34, 1024)]
+    public void ExpertsOfAnUntiledRowCountKeepTheirValues(string name, int type, int blockValues, int blockBytes, int k)
+    {
+        using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
+        const int rows = 2017, tokens = 4;
+        var rng = new Random(4100 + type + k);
+        byte[] w = Weights(type, blockValues, blockBytes, new[] { 0 }, rng, (long)k * rows * Experts);
+        float[] x = Activations(rng, k * tokens);
+        int[] ids = { 3, 11, 0, 7 };
+        float[] reference;
+        using (RowInvariantGgmlCuda.Off())
+            reference = ExpertProduct(type, w, k, x, perRoute: false, ids, tokens, used: 1, expertRows: rows, rowSteps: false);
+        float[] actual;
+        using (RowInvariantGgmlCuda.On())
+            actual = ExpertProduct(type, w, k, x, perRoute: false, ids, tokens, used: 1, expertRows: rows);
+        double worst = 0;
+        for (int i = 0; i < reference.Length; i++) worst = Math.Max(worst, Math.Abs(actual[i] - reference[i]));
+        _output.WriteLine($"{name} K={k}: {rows} expert rows, {tokens} tokens of one route: max |difference| {worst:E2}");
+        Assert.True(worst <= 1e-4 * Math.Max(1.0, reference.Max(Math.Abs)), $"{name} K={k}: max |difference| {worst:E2} from the switch-off product");
     }
 
     /// <summary>silu(gate · x) * (up · x) of one column as ggml-cuda fuses it (one mat-vec launch computing both products and
