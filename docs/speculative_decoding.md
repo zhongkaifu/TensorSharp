@@ -800,9 +800,11 @@ In return, every verify row on both models matched its one-row step bit for bit
 text on every prompt with DFlash2 and with n-gram drafts, where without it three of
 four and two of four prompts parted. The exceptions:
 
-- With Qwen4-35B-A3B's MTP head one prompt of three still parted at the same token
-  in both modes, at the first row of a verify window. Teacher-forced verify windows
-  of two to four rows, kept whole or in part, do not reproduce it.
+- Qwen4-35B-A3B's MTP head and DFlash2 at three drafts need verify buffers given back
+  to drop the plans traced over them (#507). Without that, one MTP prompt in three
+  parted in both modes, because its windows ran over freed device copies. With it,
+  both matched plain greedy text on four of four prompts, forced and governed, at
+  -4 to -10% (MTP) and -3 to -14% (DFlash2) speculative tokens per second.
 - Prompt steps are not covered. Prompts prefilled together in one step round apart
   from prompts prefilled alone, so requests admitted in the same step can still part
   from their lone runs; their decode steps no longer make them part.
