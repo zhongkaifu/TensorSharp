@@ -151,7 +151,7 @@ namespace TensorSharp.Models
             NetValue merged = b.Reshape(b.Cont(b.Permute(grid, 0, 2, 1, 3)), (long)h * s * s, (long)outX * outY);
             NetValue y = b.RmsNorm(merged, 1e-5f, b.Vector("mm.model.mlp.0.weight", (long)h * s * s));
             y = b.Relu(b.Linear(y, "mm.model.mlp.1.weight"));
-            return b.Linear(b.Mul(y, y), "mm.model.mlp.3.weight");
+            return b.UnnormalizedLinear(b.Mul(y, y), "mm.model.mlp.3.weight");   // a square of a product: not normalized
         }
 
         private NetValue Attention(NetworkBuilder b, NetValue x, string prefix, int tokens)

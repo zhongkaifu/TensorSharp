@@ -507,7 +507,7 @@ namespace TensorSharp.Models
                     int fn = step.RmsNorm(x, step.Weight(pre + "ffn_norm"), _eps);
                     int gu = step.MatMul(pre + "ffn_gate_up", fn);                                              // [2 ffn, b]
                     int act = step.Op(GraphOp.Swiglu, gu);
-                    x = step.Op(GraphOp.Add, step.MatMul(pre + "ffn_down", act), x);
+                    x = step.Op(GraphOp.Add, _m.UnnormalizedRowsProduct(step, pre + "ffn_down", act), x);   // a SwiGLU: not normalized
                 }
                 int final = step.RmsNorm(x, step.Weight(Prefix + "output_norm"), _eps);
                 int gamma = b - 1;
@@ -743,7 +743,7 @@ namespace TensorSharp.Models
                     int fn = step.RmsNorm(x, step.Weight(pre + "ffn_norm"), _eps);
                     int gu = step.MatMul(pre + "ffn_gate_up", fn);
                     int act = step.Op(GraphOp.Swiglu, gu);
-                    x = step.Op(GraphOp.Add, step.MatMul(pre + "ffn_down", act), x);
+                    x = step.Op(GraphOp.Add, _m.UnnormalizedRowsProduct(step, pre + "ffn_down", act), x);   // a SwiGLU: not normalized
                 }
                 int final = step.RmsNorm(x, step.Weight(Prefix + "output_norm"), _eps);
                 // Each lane's mask rows, lane-major: row j gamma + i is lane j's mask i.

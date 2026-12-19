@@ -17,10 +17,16 @@ namespace InferenceWeb.Tests;
 /// bounded staging) computes what the whole-stack graph computes: each route's product from the same rows and expert
 /// bytes, written to the route's row, and the routes summed in the whole-stack graph's own order (route 0 + route 1, then
 /// + route 2, ...). The products round differently, not the sums: ggml-cuda's MMQ sizes its tiles by the columns an
-/// expert gets on average (routes / experts in the launch), and its stream-k split of K follows the tile count, so a
-/// launch over fewer experts, or over one route a column instead of a token's routes, adds the same products in another
-/// order. Each grouping is the same bits run to run, and every grouping is the whole-stack graph's result within F32
-/// rounding (relative L2 ~5e-8 on an A40; the host's own evaluation of the layer is 2e-3 to 2e-2 away).
+/// expert gets on average (routes / experts in the launch), and its stream-k split of K follows the tile count and the
+/// device's SM count, so a launch over fewer experts, or over one route a column instead of a token's routes, adds the same
+/// products in another order. The down product quantizes its input, the SwiGLU of those products, to 8 bits (q8_1), so
+/// where a gate or up product's last bit differs, an activation at a rounding boundary moves one 8-bit step: that, not
+/// the products' own rounding, sets the distance. On an A40 (84 SMs) groups of 1, 2, 3, 4 and 8 land 8.6e-8 to 9.6e-8
+/// from the whole-stack graph; on an RTX PRO 4000 Blackwell (70 SMs) they all land 6.4e-5 from it (IQ2_XXS) and one
+/// group, the whole stack's launch shape, 4.8e-8 on both: the distance follows the launches' shape, not which experts
+/// share a group. One ulp on half of the whole-stack graph's inputs alone moves it 6.3e-5 to 6.6e-5 on the A40 and up to
+/// 4.2e-5 on the Blackwell (IQ2_XXS). Each grouping is the same bits run to run; the host's own evaluation of the layer
+/// is 2e-3 to 2e-2 away.
 /// </summary>
 public sealed class HostExpertGroupedStreamTests
 {
@@ -29,8 +35,9 @@ public sealed class HostExpertGroupedStreamTests
 
     internal const int Hidden = 512, Ff = 256, Experts = 16, Used = 4, Rows = 192;
 
-    // F32 rounding of the products' order, far below what a misrouted, missing or misweighted route moves (see the guard).
-    private const double RoundingBound = 1e-5;
+    // The products' order, through the down product's 8-bit rounding of its input (see above), far below what a
+    // misrouted, missing or misweighted route moves (see the guard: a dropped route moves the output 2.2e-2 to 2.5e-2).
+    private const double RoundingBound = 5e-4;
 
     private readonly Xunit.Abstractions.ITestOutputHelper _output;
 
@@ -101,6 +108,10 @@ public sealed class HostExpertGroupedStreamTests
     internal sealed unsafe class NativeStack : IDisposable
     {
         private void* _block;
+        private readonly string _path;
+        private readonly System.IO.MemoryMappedFiles.MemoryMappedFile _file;
+        private readonly System.IO.MemoryMappedFiles.MemoryMappedViewAccessor _view;
+        private bool _disposed;
 
         public NativeStack(byte[] bytes, int offset = 0)
         {
@@ -110,15 +121,43 @@ public sealed class HostExpertGroupedStreamTests
             Marshal.Copy(bytes, 0, Data, bytes.Length);
         }
 
+        /// <summary>The stack in a read-only mapping of the file <paramref name="path"/> (written here), as a model's experts lie
+        /// in its GGUF's mapping, <paramref name="offset"/> bytes into it.</summary>
+        public NativeStack(byte[] bytes, string path, int offset)
+        {
+            _path = path;
+            using (var f = System.IO.File.Create(path))
+            {
+                f.Write(new byte[offset]);
+                f.Write(bytes);
+            }
+            _file = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(path, System.IO.FileMode.Open, null, 0,
+                System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
+            _view = _file.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
+            byte* p = null;
+            _view.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
+            Data = (IntPtr)(p + _view.PointerOffset + offset);
+            Length = bytes.Length;
+        }
+
         public IntPtr Data { get; }
         public int Length { get; }
 
         public void Dispose()
         {
-            if (_block == null) return;
+            if (_disposed) return;
+            _disposed = true;
             GgmlBasicOps.ReleaseHostRanges(new[] { (Data, (long)Length) }, Array.Empty<IntPtr>());
-            NativeMemory.AlignedFree(_block);
-            _block = null;
+            if (_block != null)
+            {
+                NativeMemory.AlignedFree(_block);
+                _block = null;
+                return;
+            }
+            _view.SafeMemoryMappedViewHandle.ReleasePointer();
+            _view.Dispose();
+            _file.Dispose();
+            try { System.IO.File.Delete(_path); } catch (System.IO.IOException) { }
         }
     }
 
@@ -175,6 +214,6 @@ public sealed class HostExpertGroupedStreamTests
         dropped[0] = 0f;
         double moved = RelL2(Run(type, gate, up, down, x, ids, dropped, limit, perExpert * 4), whole);
         _output.WriteLine($"type {type}, limit {limit}, route 0 dropped: relL2 {moved:E2}");
-        Assert.True(moved > 100 * RoundingBound, $"dropping a route moved the output by relL2 {moved:E2} only");
+        Assert.True(moved > 20 * RoundingBound, $"dropping a route moved the output by relL2 {moved:E2} only");
     }
 }

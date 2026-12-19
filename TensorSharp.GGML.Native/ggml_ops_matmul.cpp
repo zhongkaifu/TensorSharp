@@ -601,12 +601,12 @@ namespace {
             set_last_error("Failed to create ggml matmul node for addmm_quant.");
             return 0;
         }
-        // 8-bit activations for an NVFP4 product (the model's --nvfp4-prompt-activations q8), as the graph builder asks for
-        // its programs' (GraphProgram.Q8Nvfp4Activations).
-        if (q8_nvfp4_activations && qtype == GGML_TYPE_NVFP4 && mm_tensor->op == GGML_OP_MUL_MAT
+        // 8-bit activations for an FP4 (NVFP4 or MXFP4) product (the model's --nvfp4-prompt-activations q8), as the graph
+        // builder asks for its programs' (GraphProgram.Q8Nvfp4Activations).
+        if (q8_nvfp4_activations && fp4_activation_bit(qtype) != 0 && mm_tensor->op == GGML_OP_MUL_MAT
             && !ggml_prec_set_src(mm_tensor, GGML_PREC_Q8, 1))
         {
-            set_last_error("addmm_quant: the NVFP4 product refused the q8 activation precision.");
+            set_last_error("addmm_quant: the FP4 product refused the q8 activation precision.");
             return 0;
         }
 

@@ -8,9 +8,10 @@
 // MiniMax-H3's audio-video denoiser on the diffusion runtime: one step is one GraphProgram (the token refiner, the packed
 // [text | conditions | audio | video] sequence through the 50 blocks, and the final layer's video and audio heads), emitted
 // through GraphEmitter with the diffusion-transformer regions (GraphDitRegions) and run by the backend's executor: the GGML
-// graph executor on ggml_cuda, ggml_metal and ggml_cpu, and the tensor executors on cpu (managed), cuda and mlx. The program
-// is the graph of the retired native forward (TSGgml_MiniMaxH3DitForward) node for node, so a backend that lowers it as that
-// graph did computes the same velocities; MiniMax-H3-Image's denoiser is the same transformer without its audio stream.
+// graph executor on ggml_cuda, ggml_metal, ggml_vulkan and ggml_cpu, and the tensor executors on cpu (managed), cuda and
+// mlx. The program is the graph of the retired native forward (TSGgml_MiniMaxH3DitForward) node for node, so a backend that
+// lowers it as that graph did computes the same velocities; MiniMax-H3-Image's denoiser is the same transformer without its
+// audio stream.
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -351,6 +352,10 @@ namespace TensorSharp.Models.MiniMaxH3
             {
                 case BackendType.GgmlCuda: return (GgmlGraphExecutor.For(GgmlBackendType.Cuda), null, false);
                 case BackendType.GgmlMetal: return (GgmlGraphExecutor.For(GgmlBackendType.Metal), null, false);
+                // ggml_vulkan runs the step's regions as their ops (nothing serves them there), as Wan's and Qwen-Image's
+                // denoisers run theirs; its steps on the synthetic fixtures lie as far from the frozen legacy steps as
+                // ggml_metal's (MiniMaxH3DenoiserTests). The model's serving contract does not list it: no whole clip has run there.
+                case BackendType.GgmlVulkan: return (GgmlGraphExecutor.For(GgmlBackendType.Vulkan), null, false);
                 case BackendType.GgmlCpu: return (GgmlGraphExecutor.For(GgmlBackendType.Cpu), null, false);
                 case BackendType.Cpu:
                 {
@@ -361,7 +366,7 @@ namespace TensorSharp.Models.MiniMaxH3
                 {
                     IGraphExecutor executor = GraphExecutors.For(allocator)
                         ?? throw new NotSupportedException(
-                            $"MiniMax-H3's denoiser runs on ggml_cuda, ggml_metal, ggml_cpu, cpu, cuda or mlx, not {Architecture.BackendNames.OptionName(backend)}.");
+                            $"MiniMax-H3's denoiser runs on ggml_cuda, ggml_metal, ggml_vulkan, ggml_cpu, cpu, cuda or mlx, not {Architecture.BackendNames.OptionName(backend)}.");
                     return (executor, allocator, false);
                 }
             }

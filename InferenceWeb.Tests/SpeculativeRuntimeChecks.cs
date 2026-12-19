@@ -102,7 +102,7 @@ internal static class SpeculativeRuntimeChecks
     /// verify window's rows, plain decoding's batched rows and a prompt's rows each take other products, which round apart
     /// in the last bits, and a synthetic checkpoint's near-tied logits then pick either token.</param>
     public static async Task AssertEngineSpeculationMatchesPlain(Func<ModelBase> create, SpeculationOptions speculation,
-        string label, int maxNew = 20, int[][] prompts = null, double nearTie = 0)
+        string label, int maxNew = 20, int[][] prompts = null, double nearTie = 0, Action<string> log = null)
     {
         prompts ??= EnginePrompts;
         foreach (int concurrent in new[] { 1, prompts.Length })
@@ -112,22 +112,49 @@ internal static class SpeculativeRuntimeChecks
             int verified = 0;
             int[][] drafted = await ServeAsync(create, chosen, speculation, maxNew, steps => verified = steps);
             for (int r = 0; r < chosen.Length; r++)
-            {
-                if (plain[r].SequenceEqual(drafted[r])) continue;
-                string streams = $"{label} x{concurrent}: request {r} gave [{string.Join(",", drafted[r])}], plain [{string.Join(",", plain[r])}]";
-                Assert.True(nearTie > 0, streams);
-                int d = 0;
-                while (d < plain[r].Length && d < drafted[r].Length && plain[r][d] == drafted[r][d]) d++;
-                Assert.True(d < plain[r].Length && d < drafted[r].Length, streams);
-                using ModelBase reference = create();
-                float[] logits = reference.ForwardPrompt(chosen[r].Concat(plain[r].Take(d)).ToArray());
-                float largest = logits.Max(Math.Abs);
-                float apart = Math.Abs(logits[plain[r][d]] - logits[drafted[r][d]]);
-                Assert.True(apart <= nearTie * largest,
-                    $"{streams}: they part at token {d}, whose logits are {apart:E2} apart ({apart / largest:E2} of the largest)");
-            }
+                AssertPartsOnlyAtANearTie(create, chosen[r], plain[r], drafted[r], maxNew, nearTie,
+                    $"{label} x{concurrent}: request {r}", log);
             Assert.True(verified > 0, $"{label} x{concurrent}: no batched verify ran");
         }
+    }
+
+    /// <summary>
+    /// <paramref name="drafted"/> is plain decoding's stream <paramref name="plain"/> (both greedy from <paramref name="prompt"/>,
+    /// at most <paramref name="maxNew"/> tokens), or parts from it once, at a near tie: where the two tokens' logits are within
+    /// <paramref name="nearTie"/> of the largest logit's magnitude, the context's logits recomputed by one prompt forward over
+    /// the tokens both streams agree on (0: the streams are equal). Past the parting the streams continue different contexts,
+    /// so nothing after it is compared. A stream shorter than <paramref name="maxNew"/> that ends where the other goes on drew
+    /// an end-of-sequence token there, which the streams leave out: its token at the parting is the model's end-of-sequence
+    /// id that the recomputed logits rank highest.
+    /// </summary>
+    public static void AssertPartsOnlyAtANearTie(Func<ModelBase> create, int[] prompt, IReadOnlyList<int> plain,
+        IReadOnlyList<int> drafted, int maxNew, double nearTie, string label, Action<string> log = null)
+    {
+        if (plain.SequenceEqual(drafted)) return;
+        string streams = $"{label} gave [{string.Join(",", drafted)}], plain [{string.Join(",", plain)}]";
+        Assert.True(nearTie > 0, streams);
+        int d = 0;
+        while (d < plain.Count && d < drafted.Count && plain[d] == drafted[d]) d++;
+        // One stream holds every token the other does and more: the shorter one stopped at d (an end-of-sequence draw).
+        bool plainStopped = d == plain.Count, draftedStopped = d == drafted.Count;
+        Assert.True(!(plainStopped && draftedStopped), streams);
+        Assert.True((!plainStopped || plain.Count < maxNew) && (!draftedStopped || drafted.Count < maxNew),
+            $"{streams}: a stream shorter than the other ended without stopping");
+        using ModelBase reference = create();
+        float[] logits = reference.ForwardPrompt(prompt.Concat(plain.Take(d)).ToArray());
+        int StopToken()
+        {
+            int[] eos = reference.Tokenizer?.EosTokenIds ?? Array.Empty<int>();
+            Assert.True(eos.Length > 0, $"{streams}: a stream stopped, and the model has no end-of-sequence token");
+            return eos.OrderByDescending(e => logits[e]).First();
+        }
+        int a = plainStopped ? StopToken() : plain[d], b = draftedStopped ? StopToken() : drafted[d];
+        float largest = logits.Max(Math.Abs);
+        float apart = Math.Abs(logits[a] - logits[b]);
+        string parting = $"{streams}: they part at token {d} ({a} against {b}), whose logits are {apart:E2} apart " +
+            $"({apart / largest:E2} of the largest; the bound {nearTie:E2})";
+        log?.Invoke(parting);
+        Assert.True(apart <= nearTie * largest, parting);
     }
 
     public static async Task AssertCanonicalGreedySpeculationMatchesPlain(Func<ModelBase> create, SpeculationOptions speculation)

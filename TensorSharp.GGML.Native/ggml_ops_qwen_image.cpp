@@ -17,6 +17,7 @@
 #include "ggml_ops_internal.h"
 #include "ggml-alloc.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -61,22 +62,97 @@ static_assert(sizeof(void*) != 8 || sizeof(TSGgmlConv2dDesc) == 112, "TSGgmlConv
 // normalization. Upstream ggml_conv_2d uses an F16 im2col for F32 weights, so
 // requesting only F32 GEMM accumulation cannot preserve those activations.
 // Keep this alternative lowering in TensorSharp and retain F32 throughout.
+//
+// It is the F32 patches (im2col) times the kernel rows on every backend, the
+// product asked for F32 accumulation (and on Metal F32 operands). ggml's own
+// CONV_2D (ggml_conv_2d_direct) is no F32 path: since ggml c6f5196b
+// (llama/28069, in v1.1.1) ggml-metal runs it as an implicit GEMM that stages
+// both F32 operands in F16 on every GPU with simdgroup matrices (the F32
+// direct kernel is left to images past 4 GiB), and ggml-cuda's (conv2d.cu)
+// converts the input and an F32 kernel to F16 as well, so an activation above
+// 65504 becomes inf. Metal's MUL_MAT keeps both F32 operands in F32 when the
+// product asks for it (ggml_prec_set_src; its _prec_f32 kernels, 9dd6d948);
+// its mat-vec and few-row kernels read F32 anyway. Only Metal is asked:
+// ggml-cuda refuses the request on Ampere and later (supports_op), where its
+// F32 products run on TF32, which keeps F32's exponent range; CPU and Vulkan
+// ignore it.
+//
+// The patches are 9x a 3x3 convolution's input. Where they would pass
+// kVaeIm2colBudget the input channels are taken in groups whose patches fit
+// (gallocr recycles one group's patches for the next) and the groups'
+// products are summed in F32.
+static constexpr long long kVaeIm2colBudget = 2LL * 1024 * 1024 * 1024;
+// The budget in force: kVaeIm2colBudget, or a smaller one a native test sets
+// (TSGgml_QwenVaeIm2colBudgetForTests) to take the groups at its sizes.
+static std::atomic<long long> g_vae_im2col_budget{kVaeIm2colBudget};
+
+// The input-channel groups vae_conv_2d_f32 takes: one unless the patches pass the budget.
+static long long vae_conv_2d_f32_groups(const ggml_tensor* kernel, const ggml_tensor* input, int sw, int sh, int pw, int ph)
+{
+    const long long ow = (input->ne[0] + 2LL * pw - kernel->ne[0]) / sw + 1;
+    const long long oh = (input->ne[1] + 2LL * ph - kernel->ne[1]) / sh + 1;
+    const long long channel_bytes = std::max(1LL, kernel->ne[0] * kernel->ne[1] * ow * oh * input->ne[3]
+        * static_cast<long long>(sizeof(float)));
+    const long long budget = g_vae_im2col_budget.load(std::memory_order_relaxed);
+    const long long per_group = std::clamp(budget / channel_bytes, 1LL, static_cast<long long>(kernel->ne[2]));
+    return (kernel->ne[2] + per_group - 1) / per_group;
+}
+
 static ggml_tensor* vae_conv_2d_f32(ggml_context* ctx, ggml_tensor* kernel, ggml_tensor* input,
                                    int sw, int sh, int pw, int ph)
 {
-    // Metal's F32/F32 matrix-matrix kernel still stages its operands in F16.
-    // The direct convolution reads and accumulates F32, including when MPS is
-    // disabled or cannot accept this node's stride/padding. A precision flag on
-    // MUL_MAT only controls accumulation and cannot prevent that conversion.
-    if (g_backend_type == BACKEND_TYPE_METAL)
-        return ggml_conv_2d_direct(ctx, kernel, input, sw, sh, pw, ph, 1, 1);
-    auto columns = ggml_im2col(ctx, kernel, input, sw, sh, pw, ph, 1, 1, true, GGML_TYPE_F32);
-    auto result = ggml_mul_mat(ctx,
-        ggml_reshape_2d(ctx, columns, columns->ne[0], columns->ne[1] * columns->ne[2] * columns->ne[3]),
-        ggml_reshape_2d(ctx, kernel, kernel->ne[0] * kernel->ne[1] * kernel->ne[2], kernel->ne[3]));
-    ggml_prec_set_acc(result, GGML_PREC_F32);
-    result = ggml_reshape_4d(ctx, result, columns->ne[1], columns->ne[2], columns->ne[3], kernel->ne[3]);
+    const std::int64_t KW = kernel->ne[0], KH = kernel->ne[1], IC = kernel->ne[2], OC = kernel->ne[3];
+    const long long groups = vae_conv_2d_f32_groups(kernel, input, sw, sh, pw, ph);
+    const std::int64_t per_group = (IC + groups - 1) / groups;
+    ggml_tensor* sum = nullptr;
+    ggml_tensor* columns = nullptr;
+    for (std::int64_t c0 = 0; c0 < IC; c0 += per_group)
+    {
+        const std::int64_t n = std::min(per_group, IC - c0);
+        ggml_tensor* k = kernel;
+        ggml_tensor* x = input;
+        if (n != IC)
+        {
+            k = ggml_cont(ctx, ggml_view_4d(ctx, kernel, KW, KH, n, OC, kernel->nb[1], kernel->nb[2], kernel->nb[3],
+                                            static_cast<std::size_t>(c0) * kernel->nb[2]));
+            x = ggml_view_4d(ctx, input, input->ne[0], input->ne[1], n, input->ne[3], input->nb[1], input->nb[2],
+                             input->nb[3], static_cast<std::size_t>(c0) * input->nb[2]);
+            if (!ggml_is_contiguous(x)) x = ggml_cont(ctx, x);
+        }
+        columns = ggml_im2col(ctx, k, x, sw, sh, pw, ph, 1, 1, true, GGML_TYPE_F32);   // [n KH KW, OW, OH, N]
+        auto product = ggml_mul_mat(ctx,
+            ggml_reshape_2d(ctx, columns, columns->ne[0], columns->ne[1] * columns->ne[2] * columns->ne[3]),
+            ggml_reshape_2d(ctx, k, KW * KH * n, OC));
+        ggml_prec_set_acc(product, GGML_PREC_F32);
+        if (g_backend_type == BACKEND_TYPE_METAL && !ggml_prec_set_src(product, GGML_PREC_F32, 1))
+            throw std::runtime_error("Qwen VAE convolution product refused F32 operand precision.");
+        sum = sum == nullptr ? product : ggml_add(ctx, sum, product);
+    }
+    auto result = ggml_reshape_4d(ctx, sum, columns->ne[1], columns->ne[2], columns->ne[3], OC);
     return ggml_cont(ctx, ggml_permute(ctx, result, 0, 1, 3, 2));
+}
+
+// A full-precision convolution as one CONV_2D node for the platform's library
+// (MPSGraph on Metal, cuDNN on CUDA; tsg::graph_compute_fast_conv) when it is
+// on and takes the node's geometry, otherwise vae_conv_2d_f32: a CONV_2D node
+// the library refuses runs on ggml's own kernel, which stages F16.
+static ggml_tensor* vae_conv_2d_full_precision(ggml_context* ctx, ggml_tensor* kernel, ggml_tensor* input,
+                                              int sw, int sh, int pw, int ph, bool use_fast_conv)
+{
+    if (!use_fast_conv || !tsg::fast_conv_geometry(sw, sh, pw, ph, 1, 1))
+        return vae_conv_2d_f32(ctx, kernel, input, sw, sh, pw, ph);
+    ggml_tensor* conv = ggml_conv_2d_direct(ctx, kernel, ggml_is_contiguous(input) ? input : ggml_cont(ctx, input),
+                                            sw, sh, pw, ph, 1, 1);
+    conv->op_params[tsg::k_conv_full_precision_param] = 1;
+    return conv;
+}
+
+// Nodes in `ctx` so far: a graph over them needs no more.
+static std::size_t vae_context_tensors(ggml_context* ctx)
+{
+    std::size_t n = 0;
+    for (ggml_tensor* t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) ++n;
+    return n;
 }
 
 static int vae_run_conv2d(const TSGgmlConv2dDesc* d)
@@ -126,9 +202,7 @@ static int vae_run_conv2d(const TSGgmlConv2dDesc* d)
             x = ggml_pad(ctx, x, d->padR - d->padL, d->padB - d->padT, 0, 0);
             p0 = 0; p1 = 0;
         }
-        ggml_tensor* conv = vae_conv_2d_f32(ctx, ker, x, sW, sH, p0, p1);  // [OW,OH,OC,1]
-        if (conv->op == GGML_OP_CONV_2D)
-            conv->op_params[k_conv_full_precision_param] = 1;
+        ggml_tensor* conv = vae_conv_2d_full_precision(ctx, ker, x, sW, sH, p0, p1, use_fast_conv);  // [OW,OH,OC,1]
         if (input_scale != 1.f) conv = ggml_scale(ctx, conv, 1.f / input_scale);
         if (bias) conv = ggml_add(ctx, conv, ggml_reshape_4d(ctx, bias, 1, 1, OC, 1));
 
@@ -137,7 +211,7 @@ static int vae_run_conv2d(const TSGgmlConv2dDesc* d)
         ggml_tensor* output = ggml_cpy(ctx, conv, out);
         ggml_set_output(output);
 
-        ggml_cgraph* graph = ggml_new_graph_custom(ctx, 256, false);
+        ggml_cgraph* graph = ggml_new_graph_custom(ctx, std::max<std::size_t>(256, vae_context_tensors(ctx) + 8), false);
         ggml_build_forward_expand(graph, output);
 
         // VAE conv weights are managed float[] with unstable addresses (no benefit from
@@ -150,8 +224,8 @@ static int vae_run_conv2d(const TSGgmlConv2dDesc* d)
         ggml_backend_tensor_set(inp, d->input, 0, static_cast<std::size_t>(W) * H * C * sizeof(float));
         if (bias) ggml_backend_tensor_set(bias, d->bias, 0, static_cast<std::size_t>(OC) * sizeof(float));
 
-        // The Metal path uses MPS F32 convolution when possible;
-        // its direct ggml fallback also preserves inputs beyond the F16 range.
+        // On Metal, MPS convolves in F32 where it takes the geometry; every other
+        // convolution is vae_conv_2d_f32's F32 lowering (never ggml's CONV_2D).
         const auto status = use_fast_conv
             ? graph_compute_fast_conv(graph, "qwen-vae-conv-f32")
             : tsg::compute_graph(g_backend, graph);
@@ -176,6 +250,15 @@ static int vae_run_conv2d(const TSGgmlConv2dDesc* d)
 }
 
 TSG_EXPORT int TSGgml_Conv2dF32(const TSGgmlConv2dDesc* d) { return vae_run_conv2d(d); }
+
+#if defined(TSG_GGML_TEST_DIAGNOSTICS)
+// Tests: the im2col budget (bytes) vae_conv_2d_f32 holds one convolution's
+// patches to; <= 0 restores the 2 GiB default. Returns the previous budget.
+TSG_EXPORT long long TSGgml_QwenVaeIm2colBudgetForTests(long long bytes)
+{
+    return g_vae_im2col_budget.exchange(bytes > 0 ? bytes : kVaeIm2colBudget, std::memory_order_acq_rel);
+}
+#endif
 
 // Spatial VAE attention with query tiling. Q/K/V are channel-planar [3,C,H*W].
 // Each query still attends to every key: tiling bounds scratch without changing
@@ -365,23 +448,13 @@ TSG_EXPORT int TSGgml_QwenVaeRun(const TSGgmlQwenVaeDesc* d)
                     }
                     ggml_tensor* ker = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, op.kw, op.kh, op.ic, op.oc);
                     if (!bindW(ker, op.w)) { set_last_error("QwenVaeRun: bad conv weight."); return 0; }
-                    // Prefer the im2col+GEMM conv (tensor cores; ~3x the direct kernel) while
-                    // its transient F32 im2col fits a budget — the gallocr reuses that scratch
-                    // across the graph, so the peak is ONE conv's im2col, not the sum. Above
-                    // the budget fall back to ggml_conv_2d_direct (no materialization).
-                    constexpr long long kIm2colBudget = 2LL * 1024 * 1024 * 1024;
-                    const long long oh = (x->ne[1] + 2LL * p1 - op.kh) / op.sh + 1;
-                    const long long ow = (x->ne[0] + 2LL * p0 - op.kw) / op.sw + 1;
-                    const long long im2col = static_cast<long long>(op.ic) * op.kh * op.kw * oh * ow * 4;
-                    // With MPSGraph/cuDNN available the convolution is executed
-                    // whole, so emit the un-lowered node and skip im2col entirely.
-                    ggml_tensor* y = use_fast_conv
-                        ? ggml_conv_2d_direct(ctx, ker, x, op.sw, op.sh, p0, p1, 1, 1)
-                        : (im2col <= kIm2colBudget
-                            ? vae_conv_2d_f32(ctx, ker, x, op.sw, op.sh, p0, p1)
-                            : ggml_conv_2d_direct(ctx, ker, x, op.sw, op.sh, p0, p1, 1, 1));
-                    if (y->op == GGML_OP_CONV_2D)
-                        y->op_params[tsg::k_conv_full_precision_param] = 1;
+                    // With MPSGraph/cuDNN available a geometry the library takes is executed
+                    // whole (an un-lowered node, no im2col). Otherwise the im2col+GEMM conv
+                    // (tensor cores), its transient F32 im2col held to kVaeIm2colBudget by
+                    // input-channel groups; the gallocr reuses that scratch across the graph,
+                    // so the peak is ONE group's im2col, not the sum. Not ggml_conv_2d_direct:
+                    // ggml-metal's and ggml-cuda's CONV_2D stage F16 (vae_conv_2d_f32).
+                    ggml_tensor* y = vae_conv_2d_full_precision(ctx, ker, x, op.sw, op.sh, p0, p1, use_fast_conv);
                     if (op.b >= 0)
                     {
                         ggml_tensor* bt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, op.oc);
@@ -509,7 +582,7 @@ TSG_EXPORT int TSGgml_QwenVaeRun(const TSGgmlQwenVaeDesc* d)
         ggml_tensor* copied = ggml_cpy(ctx, fin, out);
         ggml_set_output(copied);
 
-        ggml_cgraph* graph = ggml_new_graph_custom(ctx, 8192, false);
+        ggml_cgraph* graph = ggml_new_graph_custom(ctx, std::max<std::size_t>(8192, vae_context_tensors(ctx) + 8), false);
         ggml_build_forward_expand(graph, copied);
 
         // Bail out (so the C# per-conv fallback runs) if the backend can't execute any
@@ -731,7 +804,9 @@ TSG_EXPORT int TSGgml_QwenTeTrunk(const TSGgmlQwenTeTrunkDesc* d)
             ggml_tensor* g = mm(gw, n2, gb);
             ggml_tensor* u = mm(uw, n2, ub);
             ggml_tensor* ff = ggml_mul(ctx, ggml_silu(ctx, g), u);
-            auto down = mm(dw, ff, db);
+            // The SwiGLU is not normalized: tsg::half_safe_rows where products of several rows read F16 operands (ggml_vulkan).
+            ggml_tensor* down = tsg::unnormalized_mul_mat(ctx, dw, ff);
+            if (db) down = ggml_add(ctx, down, db);
             h = ggml_add(ctx, h, down);
             if (d->deepstack && l < d->deepstack_count)
             {

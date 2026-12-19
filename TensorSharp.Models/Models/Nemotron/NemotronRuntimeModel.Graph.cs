@@ -208,9 +208,9 @@ namespace TensorSharp.Models
         protected override int EmitFeedForward(GraphStep step, int layer, int x)
             => _layerExperts[layer] > 0 ? EmitExperts(step, layer, x) : EmitReluSquaredFfn(step, layer, x, "ffn_up.weight", "ffn_down.weight");
 
-        /// <summary>down(relu(up x)^2).</summary>
+        /// <summary>down(relu(up x)^2): the square of a product, not normalized (<see cref="StandardDecoderModel.UnnormalizedRowsProduct"/>).</summary>
         private int EmitReluSquaredFfn(GraphStep step, int layer, int x, string up, string down)
-            => step.MatMul(LayerName(layer, down), ReluSquared(step, step.MatMul(LayerName(layer, up), x)));
+            => UnnormalizedRowsProduct(step, LayerName(layer, down), ReluSquared(step, step.MatMul(LayerName(layer, up), x)));
 
         private static int ReluSquared(GraphStep step, int x) => step.Op(GraphOp.Sqr, step.Op(GraphOp.Relu, x));
 
@@ -276,7 +276,10 @@ namespace TensorSharp.Models
                 int up = step.Op(GraphOp.MulMatId, upStack, step.Reshape(input, width, 1, rows), selected);              // [ff, K, rows]
                 if (upScale >= 0) up = step.Op(GraphOp.Mul, up, upScale);
                 int act = ReluSquared(step, up);
-                int down = step.Op(GraphOp.MulMatId, downStack, act, selected);                                        // [width, K, rows]
+                // The square of a product is not normalized: each route's row through HalfSafeRows where products may read F16
+                // operands, its scale joining the route's weight.
+                int down = UnnormalizedExpertsProduct(step, LayerName(layer, "ffn_down_exps.weight"), act, selected, out int scale); // [width, K, rows]
+                if (scale >= 0) weights = step.Op(GraphOp.Mul, weights, scale);
                 down = step.Op(GraphOp.Mul, down, weights);
                 long rowBytes = width * F;
                 output = -1;

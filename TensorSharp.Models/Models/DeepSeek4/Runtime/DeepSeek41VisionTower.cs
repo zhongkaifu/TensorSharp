@@ -572,11 +572,17 @@ namespace TensorSharp.Models
             return (NetworkBuilder.PrecisionF32Value, operands ? NetworkBuilder.PrecisionF32Value : 0);
         }
 
-        private NetValue Linear(NetworkBuilder b, NetValue x, string prefix, bool bias)
+        /// <summary>prefix.weight · x (+ its bias) with the tower's precision requests. Rows that are not normalized
+        /// (<paramref name="unnormalized"/>: the SwiGLU into mlp.w2) enter through <see cref="NetworkBuilder.HalfSafeRows"/> where
+        /// products of several rows read F16 operands, the product's row times their scale.</summary>
+        private NetValue Linear(NetworkBuilder b, NetValue x, string prefix, bool bias, bool unnormalized = false)
         {
             NetValue w = b.Weight(prefix + ".weight");
             var (acc, src) = Precision(Weights.Get(prefix + ".weight").SourceFormat == GraphFormat.BF16);
+            NetValue scale = default;
+            if (unnormalized) (x, scale) = b.HalfSafeRows(x);
             NetValue y = b.MatMul(w, x, acc, src);
+            if (scale.Valid) y = b.Mul(y, scale);
             if (bias) y = b.Add(y, b.Vector(prefix + ".bias", w.Ne1));
             return Round(b, y);
         }
@@ -616,7 +622,7 @@ namespace TensorSharp.Models
                 NetValue up = b.View(upGate, new long[] { Intermediate, n }, new long[] { 2L * Intermediate * 4 }, (long)Intermediate * 4);
                 if (_packsRotaryViews) up = b.Cont(up);
                 NetValue hidden = Round(b, b.Mul(Round(b, b.Silu(gate)), up));
-                x = Round(b, b.Add(residual, Linear(b, hidden, p + ".mlp.w2", bias: false)));
+                x = Round(b, b.Add(residual, Linear(b, hidden, p + ".mlp.w2", bias: false, unnormalized: true)));
             }
             if (blocksOnly >= 0) return x;
             x = Norm(b, x, "vision.norm.weight");

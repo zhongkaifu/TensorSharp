@@ -54,7 +54,7 @@ public sealed class GgmlCudaSharedPrefillBf16Tests
         }
     }
 
-    private static unsafe (float[] A, float[] B, long Nodes) Run(nint input, nint a, nint b, int rows, int inner, int outputWidth)
+    internal static unsafe (float[] A, float[] B, long Nodes) Run(nint input, nint a, nint b, int rows, int inner, int outputWidth)
     {
         var outputA = new float[rows * outputWidth];
         var outputB = new float[outputA.Length];

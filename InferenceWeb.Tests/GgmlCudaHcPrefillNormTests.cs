@@ -33,7 +33,7 @@ public sealed class GgmlCudaHcPrefillNormTests
         environment.Set(DecodeFlag, decode ? "1" : "0");
         CudaDevice device = CudaDevice.GetDevice(0);
         bool expectScatter = device.ComputeCapabilityMajor == 12
-            && (rows == 1 ? decode && device.ComputeCapabilityMinor == 0 && CudaDevice.GetDeviceCount() == 1
+            && (rows == 1 ? decode && device.ComputeCapabilityMinor == 0
                 : rows >= 128 && Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_PREFILL_NORM") != "0")
             && Environment.GetEnvironmentVariable("TS_GGML_HC_OPS")?.StartsWith('0') != true;
         int injectionWidth = rows == 1 ? InjectionStart + Groups : Groups;

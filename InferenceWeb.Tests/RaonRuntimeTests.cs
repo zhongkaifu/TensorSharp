@@ -11,6 +11,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
 using TensorSharp.Models;
+using TensorSharp.Models.Graph;
 using TensorSharp.Runtime;
 using TensorSharp.Runtime.Scheduling;
 using Xunit;
@@ -210,6 +211,35 @@ public sealed class RaonRuntimeTests : IDisposable
         string path = Fixture();
         CheckpointChecks.AssertCheckpointsContinueExactly(() => Create(path, backend), backend == BackendType.GgmlCuda ? 1e-2 : 1e-5,
             $"raon1nano {backend}", deviceCopies: executor == "ggml");
+    }
+
+    /// <summary>Products of rows that are not normalized (the hc streams' mix, the summed streams' per-layer gate and its
+    /// projection) take a row past an L2 norm of 4096 scaled down to it where an executor's products of several rows may read
+    /// F32 operands as F16
+    /// (<see cref="TensorSharp.Graph.GraphCapabilities.HalfOperandProducts"/>, ggml-vulkan: this fixture's summed streams reach
+    /// 1.0e5 by its fifth layer, which became infinite there and every later logit NaN). The managed executor told so runs the
+    /// scaled products and answers as it does plainly, within F32 rounding that six random layers amplify (at the 13-row chunk
+    /// 5.0e-5 on an M5 Pro, 2.8e-5 on x64; held to this class's F32 summation-order bound, ggml_cpu's from the managed
+    /// backend).</summary>
+    [Fact]
+    public void RowScaledProductsAnswerAsThePlainOnes()
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        string path = Fixture();
+        List<float[]> Run(bool scaled)
+        {
+            using var model = Create(path);
+            var executor = Assert.IsType<ManagedGraphExecutor>(model.GraphExecutorForTests);
+            executor.HalfOperandProductsForTests = scaled;
+            Assert.Equal(scaled, executor.Capabilities.HalfOperandProducts);
+            var logits = new List<float[]>();
+            foreach (int[] chunk in new[] { Prompt(19)[..5], Prompt(19)[5..6], Prompt(19)[6..], new[] { 9 } })
+                logits.Add((float[])model.Forward(chunk).Clone());
+            return logits;
+        }
+        List<float[]> plain = Run(false), scaled = Run(true);
+        Assert.False(plain.Zip(scaled).All(p => p.First.AsSpan().SequenceEqual(p.Second)), "no step took the scaled products");
+        for (int i = 0; i < plain.Count; i++) AssertClose(plain[i], scaled[i], 5e-4, $"step {i}");
     }
 
     private static void AssertClose(float[] expected, float[] actual, double relL2, string what = null)

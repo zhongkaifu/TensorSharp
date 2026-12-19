@@ -9,7 +9,11 @@
 // LM head). At its widths those products take the GPU executors' BF16 kernels; each backend must follow the managed
 // backend's F32 trajectory over BF16 projections. Direct CUDA keeps a product's activations F32 (its BF16 decode kernels,
 // and the prompt steps' F32 products): within 2e-2. ggml-cuda rounds a multi-row BF16 product's activations to BF16 for its
-// GEMM (llama.cpp's arithmetic): up to 0.038 in a logit of the prompt steps here.
+// GEMM (llama.cpp's arithmetic): up to 0.038 in a logit of the prompt steps here. The fixtures' 16-wide heads have no
+// ggml-cuda flash-attention kernel: their attention runs as the explicit fallback's two F32 products, which ggml-cuda's
+// cuBLAS handles may take at TF32 (an RTX PRO 4000 Blackwell's heuristics do here, an A40's did not). The top token may
+// therefore be the reference's runner-up where the reference's top two are a near tie (NemotronExpertScaleTests.NearTie,
+// as its other GGML trajectories allow).
 using System;
 using System.IO;
 using TensorSharp;
@@ -88,7 +92,8 @@ public sealed class NemotronBf16ProjectionTests : IDisposable
         try
         {
             using var model = new NemotronRuntimeModel(path, backend);
-            NemotronExpertScaleTests.AssertSameTrajectory(reference, model, tolerance);
+            NemotronExpertScaleTests.AssertSameTrajectory(reference, model, tolerance,
+                backend == BackendType.Cuda ? 0 : NemotronExpertScaleTests.NearTie);
         }
         finally
         {

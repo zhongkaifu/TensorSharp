@@ -255,8 +255,7 @@ namespace TensorSharp.Models
             // DFlashEmbedding's rows already carry the target's weighted entry norm (DFlashEntryNormWeight): not applied again.
             int x = step.HiddenInput(embedded, hidden, rows);
             // PASS A on the carried rows: g = rmsnorm(fc · feat, enc.output_norm), one row a carried lane.
-            int g = mc == 0 ? -1 : step.RmsNorm(step.MatMul(prefix + "fc.weight", step.HiddenInput(carried, cfg.FeatureSize, mc)),
-                step.Weight(prefix + "enc.output_norm.weight"), cfg.Eps);
+            int g = mc == 0 ? -1 : step.RmsNorm(DFlashFeatureProduct(step, step.HiddenInput(carried, cfg.FeatureSize, mc), step.Rows), step.Weight(prefix + "enc.output_norm.weight"), cfg.Eps);
             int fa = -1;
             for (int il = 0; il < cfg.NumLayers; il++)
             {
@@ -328,7 +327,7 @@ namespace TensorSharp.Models
                     ffnTaps = step.MatMul(names[DfFfnConvProj], fh);
                     fh = EmitDFlashConv(step, fh, ffnTaps, names[DfFfnConvBase], side: 0, b, zeros, m);
                 }
-                fh = step.MatMul(names[DfFfnDown], step.Op(GraphOp.SwigluSplit, step.MatMul(names[DfFfnGate], fh), step.MatMul(names[DfFfnUp], fh)));
+                fh = UnnormalizedRowsProduct(step, names[DfFfnDown], step.Op(GraphOp.SwigluSplit, step.MatMul(names[DfFfnGate], fh), step.MatMul(names[DfFfnUp], fh)));
                 if (cfg.HasConv) fh = EmitDFlashConv(step, fh, ffnTaps, names[DfFfnConvBase], side: 1, b, zeros, m);
                 x = step.Op(GraphOp.Add, fh, x);
             }
@@ -481,7 +480,7 @@ namespace TensorSharp.Models
                 });
                 slotsAt[j] = node;
             }
-            int g = step.RmsNorm(step.MatMul(prefix + "fc.weight", step.HiddenInput(features, cfg.FeatureSize, rows)),
+            int g = step.RmsNorm(DFlashFeatureProduct(step, step.HiddenInput(features, cfg.FeatureSize, rows), step.Rows),
                 step.Weight(prefix + "enc.output_norm.weight"), cfg.Eps);
             for (int il = 0; il < cfg.NumLayers; il++)
             {

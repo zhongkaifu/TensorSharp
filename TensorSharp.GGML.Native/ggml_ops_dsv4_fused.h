@@ -40,9 +40,8 @@ enum tsg_dsv4_fused_kind : int32_t
     TSG_ATTN_F32_SOFTMAX        = 19,
     TSG_ATTN_MASK_COMPACT       = 20,
     TSG_MATMUL_Q8_F32           = 21,
-    // Indexed Q2_K/Q4_K gate/up strip; i0=unsplit rows, i1=first row.
-    TSG_MATMUL_ID_QUANT_STRIP   = 22,
-    TSG_MATMUL_ID_QUANT_PAIR    = 23,
+    // 22-23: retired (the quantized expert row strips, TSG_MATMUL_ID_QUANT_STRIP and _PAIR, which tensor-parallel
+    // shards of the removed Qwen4Exp engine and GLM-5.3 Flash native executor used); the numbers are not reused.
     // Unmasked F32 vision attention. Inputs [D,N,H,B], output [D,H,N,B].
     // Cooperatively stage K/V tiles across queries; softmax stays F32.
     TSG_ATTN_VISION_F32         = 24,

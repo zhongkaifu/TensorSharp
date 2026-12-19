@@ -617,8 +617,8 @@ namespace TensorSharp.GGML
         /// The quantized weight data is stored in native GGUF format with GGML type.
         /// ne0 = inDim (shared dimension), ne1 = outDim.
         /// </summary>
-        /// <param name="q8Nvfp4Activations">An NVFP4 product quantizes its activation rows to 8 bits (the model's
-        /// <see cref="Nvfp4PromptActivations.Q8"/>): ggml is asked for it per product, as for a program's.</param>
+        /// <param name="q8Nvfp4Activations">An FP4 (NVFP4 or MXFP4) product quantizes its activation rows to 8 bits (the
+        /// model's <see cref="Nvfp4PromptActivations.Q8"/>): ggml is asked for it per product, as for a program's.</param>
         public static void AddmmQuant(Tensor result, Tensor m1, IntPtr weightData, int ggmlType, long ne0, long ne1, long rawBytes,
             bool q8Nvfp4Activations = false)
         {
@@ -667,6 +667,10 @@ namespace TensorSharp.GGML
 
         /// <summary>The GPU rank subsequent GGML ops on this thread run on.</summary>
         public static int GetActiveRank() => GgmlNative.GetActiveRank();
+
+        /// <summary>Nonzero while a <see cref="GgmlContext"/> over several devices is live (until its owner retires it), 0
+        /// when none is: while one is live the native single-device paths stay off.</summary>
+        public static long MultiDeviceConfiguration() => GgmlNative.MultiDeviceConfiguration();
 
         /// <summary>Keep per-op dispatch on a whole-layer placement rank until restored.</summary>
         public static bool PinRank(int rank) => GgmlNative.PinRank(rank);

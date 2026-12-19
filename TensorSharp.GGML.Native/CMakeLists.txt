@@ -569,7 +569,9 @@ endif()
 # ggml-cuda archive too; a NO_VMM build never calls it. Windows builds have no
 # NCCL, so there the file only supplies the no-op NCCL policy.
 function(tsg_add_cuda_vmm_peer_guard target)
-    target_sources(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ggml_ops_cuda_vmm_peer_guard.cpp")
+    # The guard maps ggml device indices to GPUs with tsg::cuda_device_ordinal (tsg_cuda_device_ordinal.cu).
+    target_sources(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ggml_ops_cuda_vmm_peer_guard.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsg_cuda_device_ordinal.cu")
     target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src")
@@ -964,7 +966,6 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
     target_include_directories(GgmlOpsMatmulPrecisionCpuTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(GgmlOpsMatmulPrecisionCpuTest PRIVATE ggml-cpu ggml-base)
     add_test(NAME cpu-explicit-f32-matmul COMMAND GgmlOpsMatmulPrecisionCpuTest)
-    add_test(NAME cpu-quantized-ffn-strip COMMAND GgmlOpsMatmulPrecisionCpuTest --quant-strip-only)
     add_executable(GgmlOpsAttentionPrecisionCpuTest tests/attention_precision_test.cpp
         ggml_ops_attention_precision.cpp ggml_ops_matmul_precision.cpp)
     target_include_directories(GgmlOpsAttentionPrecisionCpuTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -995,11 +996,7 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src")
         target_link_libraries(GgmlOpsCudaMatmulPrecisionTest PRIVATE ggml-cuda ggml-cpu ggml-base CUDA::cublas)
         add_test(NAME cuda-explicit-f32-matmul COMMAND GgmlOpsCudaMatmulPrecisionTest)
-        add_test(NAME cuda-quantized-ffn-strip COMMAND GgmlOpsCudaMatmulPrecisionTest --quant-strip-only --inner 2560)
-        add_test(NAME cuda-quantized-ffn-wide-scratch COMMAND GgmlOpsCudaMatmulPrecisionTest --quant-strip-wide-only)
         set_tests_properties(cuda-explicit-f32-matmul PROPERTIES SKIP_RETURN_CODE 77)
-        set_tests_properties(cuda-quantized-ffn-strip PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
-        set_tests_properties(cuda-quantized-ffn-wide-scratch PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
         add_executable(GgmlOpsCudaAttentionPrecisionTest tests/attention_precision_test.cpp
             ggml_ops_attention_precision.cpp ggml_ops_attention_precision.cu
             ggml_ops_matmul_precision.cpp ggml_ops_matmul_precision.cu ggml_ops_dsv4_fused.cu

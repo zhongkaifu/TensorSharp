@@ -49,7 +49,11 @@ bool configure_cuda_launch_policy() {
         const auto result = apply_cuda_pdl_default(affected);
         success = result != CudaPdlDefaultResult::Error;
         if (result == CudaPdlDefaultResult::Disabled) {
-            std::fprintf(stderr, "[CUDA] SM12 graph compatibility: default GGML_CUDA_PDL=0; CUDA graphs remain enabled.\n");
+            // A notice, not a diagnostic: stdout, beside the hosts' other load notices (ModelBase's "Backend: ..."). On
+            // stderr it broke the documented refusal contract on every SM12 host (exit 2 and exactly one stderr line, which
+            // only ggml's own device list may precede: USAGE.md "Exit codes").
+            std::fprintf(stdout, "[CUDA] SM12 graph compatibility: default GGML_CUDA_PDL=0; CUDA graphs remain enabled.\n");
+            std::fflush(stdout);
         }
     });
     return success;

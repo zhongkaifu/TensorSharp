@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.IO;
+using System.Linq;
 using TensorSharp;
 using TensorSharp.Graph;
 using TensorSharp.Models;
@@ -70,38 +71,42 @@ public sealed class Nvfp4PromptActivationsTests : IDisposable
     [Fact]
     public void TheAttributeIsPartOfTheProgramAndItsSignature()
     {
-        GraphProgram Program(bool q8)
+        GraphProgram Program(bool nvfp4, bool mxfp4)
         {
             var g = new GraphProgramBuilder(record: true);
-            if (q8) g.MarkQ8Nvfp4Activations();
+            if (nvfp4) g.MarkQ8Nvfp4Activations();
+            if (mxfp4) g.MarkQ8Mxfp4Activations();
             int x = g.Leaf(GraphLeafRole.Input, GraphFormat.F32, new long[] { 4, 2 }, IntPtr.Zero, 32);
             g.Output(g.Op(GraphOp.Scale, stackalloc[] { x }, default, stackalloc[] { 2f }), 8);
             return g.ToProgram(replayable: true, reorder: false);
         }
-        GraphProgram plain = Program(false), q8 = Program(true);
-        Assert.False(plain.Q8Nvfp4Activations);
-        Assert.True(q8.Q8Nvfp4Activations);
-        Assert.NotEqual(plain.Signature, q8.Signature);
+        GraphProgram plain = Program(false, false), q8 = Program(true, false), mx = Program(false, true), both = Program(true, true);
+        Assert.False(plain.Q8Nvfp4Activations || plain.Q8Mxfp4Activations);
+        Assert.True(q8.Q8Nvfp4Activations && !q8.Q8Mxfp4Activations);
+        Assert.True(!mx.Q8Nvfp4Activations && mx.Q8Mxfp4Activations);
+        Assert.True(both.Q8Nvfp4Activations && both.Q8Mxfp4Activations);
+        Assert.Equal(4, new[] { plain.Signature, q8.Signature, mx.Signature, both.Signature }.Distinct().Count());
 
         var late = new GraphProgramBuilder(record: true);
         late.Leaf(GraphLeafRole.Input, GraphFormat.F32, new long[] { 4 }, IntPtr.Zero, 16);
         Assert.Throws<InvalidOperationException>(late.MarkQ8Nvfp4Activations);
+        Assert.Throws<InvalidOperationException>(late.MarkQ8Mxfp4Activations);
     }
 
     [Fact]
     public void DecodeRowsAndVerifyWindowsOnGgmlCudaTakeQ8Activations()
     {
         // Decode rows of one request and of several, and verify windows up to a block drafter's 16 rows: ggml-cuda would run
-        // several requests' windows past 8 rows (two DFlash2 windows of 8 make 16) on its NVFP4 activations.
+        // several requests' windows past 8 rows (two DFlash2 windows of 8 make 16) on the weights' own FP4 activations.
         foreach (int[] counts in new[] { new[] { 1 }, new[] { 1, 1, 1 }, new[] { 8 }, new[] { 8, 8 }, new[] { 8, 8, 8 }, new[] { 16 }, new[] { 1, 16 } })
-            Assert.True(StandardDecoderModel.DecodeRowsTakeQ8Nvfp4Activations(BackendType.GgmlCuda, counts));
+            Assert.True(StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations(BackendType.GgmlCuda, counts));
         // A prompt chunk, alone or beside other requests' decode rows, keeps --nvfp4-prompt-activations.
         foreach (int[] counts in new[] { new[] { 17 }, new[] { 512 }, new[] { 1, 2048 }, new[] { 8, 64 } })
-            Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Nvfp4Activations(BackendType.GgmlCuda, counts));
-        Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Nvfp4Activations(BackendType.GgmlCuda, Array.Empty<int>()));
+            Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations(BackendType.GgmlCuda, counts));
+        Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations(BackendType.GgmlCuda, Array.Empty<int>()));
         // Direct CUDA keeps its own rule (CudaAllocator.Nvfp4MatvecRows); the other backends have no 4-bit activation route.
         foreach (BackendType other in new[] { BackendType.Cuda, BackendType.GgmlMetal, BackendType.GgmlVulkan, BackendType.GgmlCpu, BackendType.Cpu })
-            Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Nvfp4Activations(other, new[] { 8, 8 }));
+            Assert.False(StandardDecoderModel.DecodeRowsTakeQ8Fp4Activations(other, new[] { 8, 8 }));
     }
 
     [Fact]

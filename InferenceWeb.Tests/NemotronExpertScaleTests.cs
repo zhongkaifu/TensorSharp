@@ -180,8 +180,8 @@ public sealed class NemotronExpertScaleTests : IDisposable
     /// Runs the long prompt plus six greedy decode steps, then - after a reset - the short prompt plus six more, feeding
     /// both models the reference's greedy tokens and comparing every step's logits.
     /// </summary>
-    internal static void AssertSameTrajectory(ModelBase reference, ModelBase model, float tolerance)
-        => AssertFollows(Trajectory(reference), model, tolerance);
+    internal static void AssertSameTrajectory(ModelBase reference, ModelBase model, float tolerance, double nearTie = 0)
+        => AssertFollows(Trajectory(reference), model, tolerance, nearTie);
 
     /// <summary>One step of the trajectory: its input tokens and the reference's logits.</summary>
     private sealed record Step(int PromptLength, int Index, int[] Tokens, float[] Logits);
@@ -207,7 +207,7 @@ public sealed class NemotronExpertScaleTests : IDisposable
 
     /// <summary>SpeculativeRuntimeChecks' near tie: the reference's top two logits within this share of the top one's
     /// magnitude. A backend whose products round otherwise than the reference's may pick the runner-up there.</summary>
-    private const double NearTie = 1e-2;
+    internal const double NearTie = 1e-2;
 
     /// <param name="nearTie">0: every step's top token is the reference's. Otherwise a step may take the reference's
     /// runner-up where the reference's top two logits are within this relative margin (the trajectory feeds both models the

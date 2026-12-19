@@ -96,17 +96,16 @@ public sealed class GgmlZeroDeviceCopiesTests
             AssertBytes(keys[3], sizes[3], _ => 0, "key 3 beside an upload");
 
             // The per-key device-side zero fill of key 1 (already primed: a slice) clears that slice only. That path serves
-            // one-device processes; one that set up several devices (a tensor-parallel test before this) refuses it.
-            if (PerKeyFillServed())
-            {
-                Assert.True(GgmlBasicOps.ZeroDeviceCopies(new[] { keys[1] }, new[] { sizes[1] }));
-                for (int i = 0; i < keys.Length; i++) Fill(keys[i], sizes[i], 0xEE);
-                GgmlBasicOps.SyncHostBufferRanges(keys[1], new[] { 0L }, new[] { sizes[1] });
-                GgmlBasicOps.SyncHostBufferRanges(keys[2], new[] { 0L }, new[] { sizes[2] });
-                AssertBytes(keys[1], sizes[1], _ => 0, "key 1 zero-filled again");
-                AssertBytes(keys[2], sizes[2], _ => 0x5A, "key 2 beside a zero fill");
-                if (backend == GgmlBackendType.Cuda) VerifyCachedCudaReset(keys, sizes);
-            }
+            // whenever no context over several devices is live: a tensor-parallel test before this one retired its devices
+            // (it had refused the fill for the rest of the process once any test had set up several devices).
+            Assert.True(PerKeyFillServed(), "the per-key device-side zero fill was refused in a one-device context");
+            Assert.True(GgmlBasicOps.ZeroDeviceCopies(new[] { keys[1] }, new[] { sizes[1] }));
+            for (int i = 0; i < keys.Length; i++) Fill(keys[i], sizes[i], 0xEE);
+            GgmlBasicOps.SyncHostBufferRanges(keys[1], new[] { 0L }, new[] { sizes[1] });
+            GgmlBasicOps.SyncHostBufferRanges(keys[2], new[] { 0L }, new[] { sizes[2] });
+            AssertBytes(keys[1], sizes[1], _ => 0, "key 1 zero-filled again");
+            AssertBytes(keys[2], sizes[2], _ => 0x5A, "key 2 beside a zero fill");
+            if (backend == GgmlBackendType.Cuda) VerifyCachedCudaReset(keys, sizes);
 
             // Released one at a time, the other slices stay readable until their own release.
             GgmlBasicOps.InvalidateHostBuffer(keys[0]);

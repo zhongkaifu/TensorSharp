@@ -199,18 +199,23 @@ public sealed class MiniMaxH3ImageLoraDenoiserTests(ITestOutputHelper output) : 
             wantLora = Steps(family, one, set.AdapterSet, wide);
         }
         var context = new GgmlContext(new[] { 0, 1 }, GgmlBackendType.Cuda, enableCollectives: false);   // as a layer-split model makes it
-        var devices = new IAllocator[] { new GgmlAllocator(context, 0), new GgmlAllocator(context, 1) };
-        using var staged = new MiniMaxH3ImageDenoiser(fx.DitPath, BackendType.GgmlCuda, devices);
-        Assert.True(staged.Preload() > 0);
-        using var stagedSet = MiniMaxH3ImageLoraSet.Load(LoraCliFlags.Resolve(specs), staged.Config, BackendType.GgmlCuda);
-        List<float[]> got = Steps(family, staged, AdapterSet.Empty, wide), gotLora = Steps(family, staged, stagedSet.AdapterSet, wide);
-        for (int i = 0; i < want.Count; i++)
+        try
         {
-            var (rel, relL2) = Compare(want[i], got[i]);
-            var (relLora, relL2Lora) = Compare(wantLora[i], gotLora[i]);
-            output.WriteLine($"step {i + 1}{(wide ? " wide" : "")}: stages vs one GPU max {rel:E3} (L2 {relL2:E3}); with LoRA max {relLora:E3} (L2 {relL2Lora:E3})");
-            Assert.True(rel <= 1e-5 && relLora <= 1e-5, $"step {i + 1}: {rel:E3} / {relLora:E3}");
+            var devices = new IAllocator[] { new GgmlAllocator(context, 0), new GgmlAllocator(context, 1) };
+            using var staged = new MiniMaxH3ImageDenoiser(fx.DitPath, BackendType.GgmlCuda, devices);
+            Assert.True(staged.Preload() > 0);
+            using var stagedSet = MiniMaxH3ImageLoraSet.Load(LoraCliFlags.Resolve(specs), staged.Config, BackendType.GgmlCuda);
+            List<float[]> got = Steps(family, staged, AdapterSet.Empty, wide), gotLora = Steps(family, staged, stagedSet.AdapterSet, wide);
+            for (int i = 0; i < want.Count; i++)
+            {
+                var (rel, relL2) = Compare(want[i], got[i]);
+                var (relLora, relL2Lora) = Compare(wantLora[i], gotLora[i]);
+                output.WriteLine($"step {i + 1}{(wide ? " wide" : "")}: stages vs one GPU max {rel:E3} (L2 {relL2:E3}); with LoRA max {relLora:E3} (L2 {relL2Lora:E3})");
+                Assert.True(rel <= 1e-5 && relLora <= 1e-5, $"step {i + 1}: {rel:E3} / {relLora:E3}");
+            }
         }
+        // As the model's session does when it retires: the devices' configuration ends with the denoiser.
+        finally { context.ReleasePoolForDisposal(); }
     }
 
     // Bounds: the largest relative error measured on each lane (max |err| / max |v|), with headroom. The managed executor

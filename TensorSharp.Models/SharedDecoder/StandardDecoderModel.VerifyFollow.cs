@@ -117,7 +117,7 @@ namespace TensorSharp.Models
             int x = -1;
             foreach (int tap in taps)
                 x = x < 0 ? tap : step.Op(GraphOp.Concat, [x, tap], [0]);   // [feature, rows]
-            int g = step.RmsNorm(step.MatMul(prefix + "fc.weight", x), step.Weight(prefix + "enc.output_norm.weight"), cfg.Eps);
+            int g = step.RmsNorm(DFlashFeatureProduct(step, x, step.Rows), step.Weight(prefix + "enc.output_norm.weight"), cfg.Eps);
             var positions = new int[rows];
             void Fill()
             {

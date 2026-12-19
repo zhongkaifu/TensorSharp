@@ -69,7 +69,12 @@ public sealed class MuseSparkNormScratchTests
                 Assert.Equal(rank, GgmlBasicOps.GetActiveRank());
             }
         }
-        finally { GgmlBasicOps.RestoreRankPin(oldPin, oldRank); }
+        finally
+        {
+            GgmlBasicOps.RestoreRankPin(oldPin, oldRank);
+            // Retires the devices' configuration, which keeps the single-device paths off for every later test while live.
+            context.ReleasePoolForDisposal();
+        }
     }
 
     private static void ModelCheck(BackendType backend, int split)

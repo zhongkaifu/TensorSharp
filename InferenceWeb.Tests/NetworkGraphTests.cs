@@ -163,6 +163,7 @@ public sealed class NetworkGraphTests
         ["linear_q8_0"] = c => Linear(c, GraphFormat.Q8_0, 96, 40, bias: true, 2e-2),
         ["linear_q4_0"] = c => Linear(c, GraphFormat.Q4_0, 96, 40, bias: false, 3e-2),
         ["linear_q4_k"] = c => Linear(c, (int)GgmlTensorType.Q4_K, 256, 24, bias: true, 3e-2),
+        ["linear_rows_past_half"] = LinearRowsPastHalf,
         ["rmsnorm"] = RmsNorm,
         ["layernorm"] = LayerNorm,
         ["gelu_erf"] = GeluErf,
@@ -249,6 +250,29 @@ public sealed class NetworkGraphTests
         float[] expected = MatMulRef(wv, inWidth, outRows, x, rows);
         if (bias) for (int r = 0; r < rows; r++) for (int o = 0; o < outRows; o++) expected[r * outRows + o] += b[o];
         AssertClose(expected, actual, tol, $"linear {format}");
+    }
+
+    /// <summary>NetworkBuilder.UnnormalizedLinear over 16 rows (more than ggml-vulkan's matrix-vector products take) of which
+    /// two pass F16's 65504 (one value of 2e5; a row of +-1e5), F32 weight and bias: each row as the host computes it, within
+    /// the lane's operand rounding of that row. ggml-vulkan reads a product's F32 operands as F16 (those rows were infinite and
+    /// NaN): a row past an L2 norm of 4096 enters divided by its scale and the product's row is multiplied back by it.</summary>
+    private static void LinearRowsPastHalf(LaneContext c)
+    {
+        var rng = new Random(29);
+        int inWidth = 64, outRows = 48, rows = 16;
+        MakeProductWeight(c.Weights, "w", GraphFormat.F32, inWidth, outRows, rng);
+        float[] wv = c.Weights.ReadF32("w");
+        float[] b = Rand(rng, outRows);
+        c.Weights.AddF32("b", b, outRows);
+        float[] x = Rand(rng, inWidth * rows);
+        x[3 * inWidth + 5] = 2e5f;
+        for (int i = 0; i < inWidth; i++) x[9 * inWidth + i] = (i % 2 == 0 ? 1e5f : -1e5f) * (0.5f + 0.5f * x[9 * inWidth + i] * x[9 * inWidth + i]);
+        float[] actual = c.Run(n => n.UnnormalizedLinear(n.Input(x, inWidth, rows), "w", "b"));
+        float[] expected = MatMulRef(wv, inWidth, outRows, x, rows);
+        for (int r = 0; r < rows; r++) for (int o = 0; o < outRows; o++) expected[r * outRows + o] += b[o];
+        double tol = c.Lane is Lane.Managed or Lane.Reference or Lane.GgmlCpu ? 1e-5 : 4e-3;
+        for (int r = 0; r < rows; r++)
+            AssertClose(expected.AsSpan(r * outRows, outRows).ToArray(), actual.AsSpan(r * outRows, outRows).ToArray(), tol, $"row {r}");
     }
 
     private static void RmsNorm(LaneContext c)

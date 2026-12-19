@@ -706,19 +706,26 @@ namespace TensorSharp.Models
         internal const int SmallChunkRows = 16;
 
         /// <summary>
-        /// Whether a step of <paramref name="counts"/> rows a sequence asks ggml for 8-bit activations on its NVFP4 products
-        /// whatever <c>--nvfp4-prompt-activations</c> says: on ggml_cuda, a step whose every sequence has at most
-        /// <see cref="SmallChunkRows"/> rows (decode rows, verify windows up to a block drafter's 16, a prompt's short last
+        /// Whether a step of <paramref name="counts"/> rows a sequence asks ggml for 8-bit activations on its FP4 (NVFP4 and
+        /// MXFP4) products whatever <c>--nvfp4-prompt-activations</c> says: on ggml_cuda, a step whose every sequence has at
+        /// most <see cref="SmallChunkRows"/> rows (decode rows, verify windows up to a block drafter's 16, a prompt's short last
         /// chunk).
         /// <para>
         /// ggml-cuda quantizes a product of up to 8 rows to 8 bits (its matvec, MMVQ) and, on GPUs with FP4 tensor cores, one
-        /// of more rows to NVFP4 (its MMQ) unless asked otherwise. A decode or verify step crosses 8 rows when several
-        /// requests run together (two DFlash2 windows of 8 make 16) or a window is wider than 7 drafts, so the same request's
-        /// tokens were drawn from W4A8 logits alone and from W4A4 ones beside a neighbour. These rows are few, so the 8-bit
-        /// MMQ reads the weights as the 4-bit one does; the option keeps the prompt chunks' choice.
+        /// of more rows to the weight's own FP4 format (its MMQ: NVFP4, or MXFP4 for gpt-oss's experts) unless asked otherwise.
+        /// A decode or verify step crosses 8 rows when several requests run together (two DFlash2 windows of 8 make 16) or a
+        /// window is wider than 7 drafts, so the same request's tokens were drawn from W4A8 logits alone and from W4A4 ones
+        /// beside a neighbour, and a verify window's rows were not the decode rows of their positions: speculation was not
+        /// lossless. These rows are few, so the 8-bit MMQ reads the weights as the 4-bit one does; the option keeps the prompt
+        /// chunks' choice.
+        /// </para>
+        /// <para>
+        /// The cost, gpt-oss-20b MXFP4 on an RTX PRO 4000 Blackwell (4 interleaved runs an arm): decoding 9 to 32 concurrent
+        /// requests 6.5% to 12% slower (12 requests: 599 to 526 tokens/s), 1 to 8 requests and 512- or 2048-token prompts
+        /// unchanged (within 1%).
         /// </para>
         /// </summary>
-        internal static bool DecodeRowsTakeQ8Nvfp4Activations(BackendType backend, int[] counts)
+        internal static bool DecodeRowsTakeQ8Fp4Activations(BackendType backend, int[] counts)
             => backend == BackendType.GgmlCuda && counts is { Length: > 0 } && Array.TrueForAll(counts, c => c <= SmallChunkRows);
 
         /// <summary>Drop replayable graphs: a bound cache or state was reallocated, freed, or
@@ -2754,6 +2761,66 @@ namespace TensorSharp.Models
             if (_productTaps == null || step.InFusedRegion || rowFloats <= 0 || _productTaps.ContainsKey(name)) return;
             if (ProductTapPrefixesForTests is { } prefixes && !Array.Exists(prefixes, f => name.StartsWith(f, StringComparison.Ordinal))) return;
             _productTaps[name] = step.Output(step.Cont(step.View2(node, rowFloats, 1, rowFloats * sizeof(float), 0)), rowFloats);
+        }
+
+        /// <summary>The L2 norm a row of a product's F32 operand may have on an executor that reads it as F16
+        /// (<see cref="GraphCapabilities.HalfOperandProducts"/>): within it no value passes 4096 and no 32-value block sums past
+        /// sqrt(32) x 4096 = 23170 (what a q8_1 quantization of the rows holds in F16), both well inside F16's 65504.</summary>
+        internal const float HalfSafeRowNorm = 4096f;
+
+        /// <summary>
+        /// Rows <paramref name="x"/> [width, rows...] that are not normalized (a residual stream, a sum of streams, a gated MLP's
+        /// intermediate), for a product that reads them: on an executor whose products of several rows may take F32 operands
+        /// in F16 (<see cref="GraphCapabilities.HalfOperandProducts"/>: ggml-vulkan, where a value past 65504 is infinite), a
+        /// step of more than <paramref name="columns"/> = 1 rows gets each row divided by its scale s = max(1, |row| /
+        /// <see cref="HalfSafeRowNorm"/>) [1, rows...], by which the caller multiplies the product's row: the same values in
+        /// exact arithmetic, and the same bits for every row within the norm (s is exactly 1 there: x / 1 and y * 1 are x and y),
+        /// which real checkpoints' rows are (their largest product inputs on ggml-vulkan: 100 at most, VMFIX-F). Elsewhere, and on a
+        /// one-row step, <paramref name="x"/> itself and -1.
+        /// </summary>
+        private protected (int Rows, int Scale) HalfSafeRows(GraphStep step, int x, int columns = -1)
+        {
+            if ((columns < 0 ? step.Rows : columns) <= 1 || GraphExecutor?.Capabilities.HalfOperandProducts != true) return (x, -1);
+            const float inverseSquare = 1f / (HalfSafeRowNorm * HalfSafeRowNorm);
+            int normOver = step.Op(GraphOp.Sqrt, step.Op(GraphOp.Scale, stackalloc[] { step.Op(GraphOp.SumRows, step.Op(GraphOp.Sqr, x)) },
+                default, stackalloc[] { inverseSquare }));
+            int scale = step.Op(GraphOp.Clamp, stackalloc[] { normOver }, default, stackalloc[] { 1f, float.PositiveInfinity });
+            return (step.Op(GraphOp.Div, x, scale), scale);
+        }
+
+        /// <summary><paramref name="weight"/> · <paramref name="x"/> over <paramref name="columns"/> rows (-1: the step's) that are
+        /// not normalized, safe from F16 operands (<see cref="HalfSafeRows"/>). The product's sidecar scale and LoRA delta are linear
+        /// in the rows, so the row's scale multiplies them back with it; a float weight whose columns take their own matrix-vector
+        /// products (<see cref="ExactFloatRowProducts"/>) reads its F32 rows as they are.</summary>
+        private protected int UnnormalizedRowsProduct(GraphStep step, string weight, int x, int columns = -1)
+        {
+            if (columns < 0) columns = step.Rows;
+            if (!GuardsUnnormalizedRows(step, weight, columns)) return step.MatMul(weight, x, columns);
+            (int rows, int scale) = HalfSafeRows(step, x, columns);
+            int y = step.MatMul(weight, rows, columns);
+            return scale < 0 ? y : step.Op(GraphOp.Mul, y, scale);
+        }
+
+        /// <summary>Whether <paramref name="step"/>'s product of <paramref name="weight"/> over rows that are not normalized takes
+        /// them through <see cref="HalfSafeRows"/> (<see cref="UnnormalizedRowsProduct"/>): a step of several rows on an executor
+        /// whose products of several rows may read F32 operands as F16, unless the weight's columns take their own matrix-vector
+        /// products.</summary>
+        private protected bool GuardsUnnormalizedRows(GraphStep step, string weight, int columns = -1)
+            => (columns < 0 ? step.Rows : columns) > 1 && GraphExecutor?.Capabilities.HalfOperandProducts == true
+                && !(ExactFloatProductsHere && ExactFloatRowProducts(weight) && TryFloatMatrix(weight, out _, out _, step.Rank));
+
+        /// <summary>Whether a SwiGLU under <paramref name="limit"/> (<see cref="ClampedSwiglu"/>; 0: none) can pass F16's 65504:
+        /// silu(min(g, L)) * clamp(u, -L, L) stays within L^2, so a clamp below 255 bounds it.</summary>
+        private protected static bool SwigluMayPassHalf(float limit) => !(limit > 0f && (double)limit * limit < 65504.0);
+
+        /// <summary>The routed experts' <paramref name="stack"/> (a down projection) over activations <paramref name="act"/>
+        /// [ff, K, rows] that are not normalized (a gated MLP's intermediate), by <paramref name="ids"/>: [n, K, rows], and in
+        /// <paramref name="scale"/> each (route, row)'s scale [1, K, rows] to multiply the route's output by (with its routing
+        /// weight), or -1 where the activations are read as they are (<see cref="HalfSafeRows"/>).</summary>
+        private protected int UnnormalizedExpertsProduct(GraphStep step, string stack, int act, int ids, out int scale)
+        {
+            (int rows, scale) = HalfSafeRows(step, act);
+            return step.Op(GraphOp.MulMatId, step.Experts(stack), rows, ids);
         }
 
         /// <summary>Trace layers [<paramref name="from"/>, <paramref name="to"/>) (one pipeline stage), then
@@ -5049,7 +5116,10 @@ namespace TensorSharp.Models
             // step's text LoRA adapter adapts one of them: the region's kernel reads the weights itself and would leave out the
             // delta GraphStep.MatMul adds, so the products run as their ops. Not with a clamp either: the region's kernels
             // compute a plain SwiGLU.
-            bool region = limit <= 0f && UnscaledQuantized(gate) && UnscaledQuantized(down) && (fused || UnscaledQuantized(up))
+            // The down projection's input, a SwiGLU of two products, is not normalized: where products of several rows read F16
+            // operands it takes it through HalfSafeRows (UnnormalizedRowsProduct), as ops (no executor serves that region there).
+            bool guarded = SwigluMayPassHalf(limit) && GuardsUnnormalizedRows(step, down);
+            bool region = !guarded && limit <= 0f && UnscaledQuantized(gate) && UnscaledQuantized(down) && (fused || UnscaledQuantized(up))
                 && !(AppliesTextLoraInGraphs && (StepLoraAdapts(gate) || StepLoraAdapts(down) || (!fused && StepLoraAdapts(up))));
             if (region)
             {
@@ -5072,7 +5142,7 @@ namespace TensorSharp.Models
                 act = fused
                     ? step.Op(GraphOp.Swiglu, step.MatMul(gate, x))
                     : step.Op(GraphOp.SwigluSplit, step.MatMul(gate, x), step.MatMul(up, x));
-            int y = step.MatMul(down, act);
+            int y = guarded ? UnnormalizedRowsProduct(step, down, act) : step.MatMul(down, act);
             if (region) step.EndFused(stackalloc[] { y });
             return y;
         }
@@ -5310,7 +5380,7 @@ namespace TensorSharp.Models
                 else if (beside)
                     step.BeginFused(GraphFusion.ConcurrentBranch, stackalloc[] { x });
                 int sa = ClampedSwiglu(step, step.MatMul(gateWeight, x), step.MatMul(upWeight, x), sharedLimit);
-                shared = step.MatMul(downWeight, sa);
+                shared = SwigluMayPassHalf(sharedLimit) ? UnnormalizedRowsProduct(step, downWeight, sa) : step.MatMul(downWeight, sa);
                 if (beside) step.EndFused(stackalloc[] { shared });
                 // An effect expands the fork before the routed work in the GGML graph's device submission order.
                 if (cudaOverlap) step.Effect(shared);
@@ -5324,7 +5394,11 @@ namespace TensorSharp.Models
             int bias = router.SelectionBias != null ? EmitSelectionBias(step, layer, router) : -1;
             // Experts on the device: routing and experts are one region an executor may run with its own MoE kernels
             // (MLX keeps the top-K on the device instead of reading the logits back every layer).
-            bool region = !hosted && !scaled;
+            // The down projection's input, a SwiGLU of two expert products, is not normalized: where products of several rows read
+            // F16 operands each route's row enters it through HalfSafeRows (UnnormalizedExpertsProduct), as ops.
+            bool guardedDown = !hosted && SwigluMayPassHalf(limit) && step.Rows > 1 && GraphExecutor.Capabilities.HalfOperandProducts
+                && !ExactFloatExperts(step, p);
+            bool region = !hosted && !scaled && !guardedDown;
             if (region)
             {
                 var inputs = new List<int>(7)
@@ -5413,7 +5487,13 @@ namespace TensorSharp.Models
                     int up = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_up_exps.weight"), input, selected);
                     if (scaled) up = ScaleRoutedExperts(step, up, p + "ffn_up_exps.scale", selected, k, rows, logits);
                     int act = ClampedSwiglu(step, gate, up, limit);                                              // [ff, K, rows]
-                    down = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_down_exps.weight"), act, selected);   // [hidden, K, rows]
+                    if (guardedDown)
+                    {
+                        down = UnnormalizedExpertsProduct(step, p + "ffn_down_exps.weight", act, selected, out int scale); // [hidden, K, rows]
+                        if (scale >= 0) weights = step.Op(GraphOp.Mul, weights, scale);                              // [1, K, rows]
+                    }
+                    else
+                        down = step.Op(GraphOp.MulMatId, step.Experts(p + "ffn_down_exps.weight"), act, selected);   // [hidden, K, rows]
                     scales = scaled ? GetRoutedExpertScales(step, p + "ffn_down_exps.scale", selected, k, rows, logits) : -1;
                 }
                 // A resident CUDA executor can fuse an MMVQ expert projection with the ordered sum
@@ -5746,13 +5826,19 @@ namespace TensorSharp.Models
                 bool decode, bool snapshots, bool record)
                 : base(record, model.FloatProductsForTests)
             {
-                // An explicit precision choice applies to every step. The batched FP4 route needs one token per lane
-                // and no verification states. ggml chooses W4A4 where the device supports it.
+                // An explicit precision choice applies to every step, and to both FP4 types (NVFP4 and MXFP4: ggml runs
+                // both W4A4 on Blackwell); without one, decode-size steps take 8-bit activations on both
+                // (DecodeRowsTakeQ8Fp4Activations) and prompt chunks ggml's W4A4 where the device supports it. A family's
+                // native FP4 batched decode (UseNativeFp4BatchedDecode: one token per lane, no verification states) keeps
+                // the block-scaled FP4 activations it opted into.
                 bool nativeFp4Batch = model.UseNativeFp4BatchedDecode && !model._rankGraphs && model._mesh.Stages == 1 &&
                     decode && !snapshots && rows == counts.Length && rows is >= 9 and <= 16;
-                if (model.Q8Nvfp4ActivationsOnGgml
-                    || (!nativeFp4Batch && model.AppliesNvfp4PromptActivationsOnGgml && DecodeRowsTakeQ8Nvfp4Activations(model._backend, counts)))
+                if (model.Q8Fp4ActivationsOnGgml || (!nativeFp4Batch && model.AppliesNvfp4PromptActivationsOnGgml &&
+                    DecodeRowsTakeQ8Fp4Activations(model._backend, counts)))
+                {
                     MarkQ8Nvfp4Activations();
+                    MarkQ8Mxfp4Activations();
+                }
                 // A family's opt-in to ggml-cuda's fusions' allocation dependencies (GgmlCudaBackendFusions).
                 if (model._backend == BackendType.GgmlCuda && model.GgmlCudaBackendFusions) MarkBackendFusions();
                 RecurrentSnapshots = snapshots;

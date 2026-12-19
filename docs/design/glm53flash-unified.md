@@ -134,13 +134,13 @@ short conv `tsg::ssm_conv_any` (wraps `ggml_ssm_conv`, shared helper) + `ggml_si
 with a pool-bias mask) + `ggml_top_k`, pooling composed (`get_rows`, softmax over gate + ape, `sum_rows`, top-k over pools,
 `get_rows` expand); the top-k mask composed from `ggml_fill`/`set_rows` (upstream `ggml_top_k_mask` is not used);
 `ggml_argsort_top_k` (routing), `ggml_mul_mat_id`, `ggml_l2_norm`, `ggml_clamp`. TensorSharp-owned: `tsg_flash_attn_ext_guarded`,
-`tsg_matmul_id_quant_strip` (exact expert strips), `tsg_dsv4_fused_backend_init` / `tsg_dsv4_fused_desc` TP matmuls,
+`tsg_matmul_id_quant_strip` (exact expert strips; retired 2026-12-18 with its tests, no caller left), `tsg_dsv4_fused_backend_init` / `tsg_dsv4_fused_desc` TP matmuls,
 `tsg_optimize_graph_with_alloc_dependencies`, `tsg_dsv4::warm_file_ranges`, `tsg_layer_pipeline::channel`.
 
 Other native: the vision tower graph `ggml_ops_fused.cpp:2335-2625` (`TSGgml_GlmVisionEncoderF32`, **Flash-only**);
 `glm_file_strip.h` + `tests/glm_file_strip_test.cpp` (shared); `CMakeLists.txt:351, 802, 863-864` (shared); the iOS export list
 `TensorAgent/src/TensorAgent.Maui/GgmlExportedSymbols.targets:120-147` (28 `TSGgml_Glm*`; Flash-only entries go);
-`tests/cuda_matmul_precision_test.cpp` `--quant-strip-glm-only` (288-expert geometry; stays, it tests the quant strip).
+`tests/cuda_matmul_precision_test.cpp` `--quant-strip-glm-only` (288-expert geometry; retired 2026-12-18 with the quant strip).
 
 ### 2.3 Bindings (`TensorSharp.Backends.GGML/GgmlGlmNative.cs`, 307 lines)
 

@@ -308,6 +308,17 @@ Measured on one A40 (`ggml_cuda`, greedy, 5 prompts of 79-96 tokens, 128 generat
 - **Parity:** a speculative stream follows plain greedy decoding until a verify window's kernels flip a close pick
   (`SpeculativeDecodingMatchesPlainGreedy` covers the synthetic files).
 
+**8-bit activations on Blackwell.** On a GPU with FP4 tensor cores (CC 12.x), ggml-cuda multiplies MXFP4 weights by
+MXFP4-rounded activations (W4A4) once a product has more than 8 rows, and by 8-bit ones (its matvec) up to 8. On
+`ggml_cuda` the runtime asks for 8-bit activations in every step of up to 16 rows a sequence, as it does for NVFP4 weights:
+decode steps however many requests share them, and verify windows up to a block drafter's 16 rows. A request's tokens then
+do not depend on its neighbours, and a verify window's rows are the decode rows of their positions, so speculation stays
+lossless (`Fp4VerifyWindowTests.AVerifyWindowPastTheMatvecRowsGivesTheDecodeRowsOfItsPositions`; on W4A4 a 13-row
+window of the synthetic file sat 0.40-1.0 relative L2 from the decode rows and accepted 1 of 12 correct drafts). Prompt
+chunks keep W4A4 unless `--nvfp4-prompt-activations q8`. Measured on gpt-oss-20b-MXFP4, RTX PRO 4000 Blackwell
+(4 interleaved runs an arm): decoding 9-32 concurrent requests is 6.5-12 % slower (12 requests: 599 -> 526 tokens/s;
+32: 882 -> 814), while 1-8 requests and 512- or 2048-token prompts are unchanged (within 1 %).
+
 The speculation cost governor (`SpeculationCostGovernor`) measures drafting against plain steps and parks it where it
 loses; the runs above went through it. TensorAgent, whose speculation
 setting defaults to n-gram drafts, now speculates on GPT-OSS too (its catalog lists gpt-oss-20b as experimental).

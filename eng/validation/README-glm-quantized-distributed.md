@@ -95,7 +95,11 @@ same bytes as a previously qualified run. The saved operation/token schedule
 must also match. This requirement is stronger than the numeric tolerance gates;
 all original reference files remain unchanged.
 
-The native `GgmlOpsCudaMatmulPrecisionTest --quant-strip-glm-only` mode tests
+Retired 2026-12-18: the quantized expert row strips (`tsg_matmul_id_quant_strip`/`_pair`, fused kinds 22/23) and
+this test mode were removed. Their last caller, the GLM-5.3 Flash native executor, was deleted in 917298bca, and the
+owned CUDA strip had stopped reproducing ggml v1.1.1's `MUL_MAT_ID`. The paragraph below describes the mode as it was.
+
+The native `GgmlOpsCudaMatmulPrecisionTest --quant-strip-glm-only` mode tested
 full GLM projection geometry against unchanged upstream `MUL_MAT_ID`: 288
 experts, top8, 128 tokens, four output-row shards, gate/up4096→2048 and
 down2048→4096. It covers IQ2_S/IQ3_S and exceptional IQ3_S/IQ4_XS formats,

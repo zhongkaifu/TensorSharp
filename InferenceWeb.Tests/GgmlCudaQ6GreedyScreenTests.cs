@@ -22,8 +22,8 @@ public sealed class GgmlCudaQ6GreedyScreenTests
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
         CudaDevice device = CudaDevice.GetDevice(0);
         long bytes = GgmlBasicOps.Q6GreedyScreenBytes();
-        bool supported = device.ComputeCapabilityMajor == 12 && device.ComputeCapabilityMinor == 0
-            && CudaDevice.GetDeviceCount() == 1;
+        // One-device contexts on any machine: the native gate is a live multi-device configuration, not the GPU count.
+        bool supported = device.ComputeCapabilityMajor == 12 && device.ComputeCapabilityMinor == 0;
         if (!supported)
         {
             Assert.Equal(0, bytes);

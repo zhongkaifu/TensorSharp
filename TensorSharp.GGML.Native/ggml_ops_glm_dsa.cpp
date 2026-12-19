@@ -3124,7 +3124,7 @@ struct graph_builder
         ggml_tensor * gate = ggml_mul_mat(ctx, LW.ffn_gate, cur);
         ggml_tensor * up = ggml_mul_mat(ctx, LW.ffn_up, cur);
         ggml_tensor * h = swiglu(gate, up);
-        return ggml_mul_mat(ctx, LW.ffn_down, h);
+        return tsg::unnormalized_mul_mat(ctx, LW.ffn_down, h);
     }
 
     ggml_tensor * build_shexp(int il, int rank, ggml_tensor * cur)
@@ -3134,7 +3134,7 @@ struct graph_builder
         ggml_tensor * gate = ggml_mul_mat(ctx, LW.ffn_gate_shexp, cur);
         ggml_tensor * up = ggml_mul_mat(ctx, LW.ffn_up_shexp, cur);
         ggml_tensor * h = swiglu(gate, up);
-        return ggml_mul_mat(ctx, LW.ffn_down_shexp, h);
+        return tsg::unnormalized_mul_mat(ctx, LW.ffn_down_shexp, h);
     }
 
     /// Under tensor parallelism each rank returns a partial sum over its strip
@@ -3186,7 +3186,7 @@ struct graph_builder
         ggml_tensor * up = ggml_mul_mat_id(ctx, LW.ffn_up_exps, cur3, selected);
         ggml_tensor * gate = ggml_mul_mat_id(ctx, LW.ffn_gate_exps, cur3, selected);
         ggml_tensor * h = swiglu(gate, up);
-        ggml_tensor * experts = ggml_mul_mat_id(ctx, LW.ffn_down_exps, h, selected);
+        ggml_tensor * experts = tsg::unnormalized_mul_mat_id(ctx, LW.ffn_down_exps, h, selected);
 
         trace("moe_sel", il, rank, selected);
         trace("moe_probs", il, rank, probs);
