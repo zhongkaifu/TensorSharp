@@ -3,7 +3,7 @@
 
 #include "tsg_dflash_top16.h"
 #include "ggml-backend-impl.h"
-#include "ggml-cuda/common.cuh"
+#include "tsg_cuda_ggml_common.cuh"
 #include "tsg_cuda_device.cuh"
 
 #include <cub/block/block_radix_sort.cuh>

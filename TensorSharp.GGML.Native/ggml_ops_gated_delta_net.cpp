@@ -389,7 +389,7 @@ TSG_EXPORT int TSGgml_GatedDeltaNetChunkedF32(
             decay_mask = ggml_mul(ctx, decay_mask, diag_mask);
 
             // attn_init = -(k @ k_beta^T) * decay_mask  with strict lower mask applied.
-            ggml_tensor* k_kbeta   = ggml_mul_mat(ctx, k_chunked, k_beta_chunked); // (cS, cS, nC, H)
+            ggml_tensor* k_kbeta   = tsg_mul_mat(ctx, k_chunked, k_beta_chunked); // (cS, cS, nC, H)
             ggml_tensor* k_decay   = ggml_mul(ctx, k_kbeta, decay_mask);
             ggml_tensor* attn_init = ggml_mul(ctx, ggml_neg(ctx, k_decay), causal_mask);
 
@@ -402,7 +402,7 @@ TSG_EXPORT int TSGgml_GatedDeltaNetChunkedF32(
 
             // v_new = mulmat(v_beta^T, attn) -> (D, cS, nC, H) (D=headVDim under D == K).
             ggml_tensor* vBetaT = ggml_cont(ctx, ggml_permute(ctx, v_beta_chunked, 1, 0, 2, 3));
-            ggml_tensor* v_new  = ggml_mul_mat(ctx, vBetaT, attn);                          // (D, cS, nC, H)
+            ggml_tensor* v_new  = tsg_mul_mat(ctx, vBetaT, attn);                          // (D, cS, nC, H)
 
             // gExp = exp(g_cumsum_T) where g_cumsum_T is (1, cS, nC, H).
             ggml_tensor* gCumsumT = ggml_cont(ctx, ggml_permute(ctx, g_cumsum, 1, 0, 2, 3));
@@ -411,11 +411,11 @@ TSG_EXPORT int TSGgml_GatedDeltaNetChunkedF32(
             // kBetaGExp = k_beta * gExp (broadcast on D).
             ggml_tensor* kBetaGExp  = ggml_mul(ctx, k_beta_chunked, gExp);
             ggml_tensor* kBetaGExpT = ggml_cont(ctx, ggml_permute(ctx, kBetaGExp, 1, 0, 2, 3));
-            ggml_tensor* kCumdecay  = ggml_mul_mat(ctx, attn, kBetaGExpT);                  // (cS, D, nC, H)
+            ggml_tensor* kCumdecay  = tsg_mul_mat(ctx, attn, kBetaGExpT);                  // (cS, D, nC, H)
             kCumdecay = ggml_cont(ctx, ggml_permute(ctx, kCumdecay, 1, 0, 2, 3));            // (D, cS, nC, H)
 
             // attn_kq = (k @ q) * decay * diag.
-            ggml_tensor* attn_kq = ggml_mul_mat(ctx, k_chunked, q_chunked);                  // (cS, cS, nC, H)
+            ggml_tensor* attn_kq = tsg_mul_mat(ctx, k_chunked, q_chunked);                  // (cS, cS, nC, H)
             attn_kq = ggml_mul(ctx, attn_kq, decay_mask);
             attn_kq = ggml_mul(ctx, attn_kq, diag_mask);
 
@@ -466,23 +466,23 @@ TSG_EXPORT int TSGgml_GatedDeltaNetChunkedF32(
                 ggml_tensor* attnChunk      = chunk_view(attn_kq,     c);  // (cS, cS, 1, H)
 
                 // v'_t = mulmat(kCumdecay, stateT) -> (cS, D, 1, H)
-                ggml_tensor* vTPrime = ggml_mul_mat(ctx, kCumdecayChunk, stateT);
+                ggml_tensor* vTPrime = tsg_mul_mat(ctx, kCumdecayChunk, stateT);
 
                 // v_t_new = vT - v'_t
                 ggml_tensor* vTNew = ggml_sub(ctx, vTChunk, vTPrime);
 
                 // attnInter = mulmat(stateT, qGExp) -> (D, cS, 1, H).
-                ggml_tensor* attnInter = ggml_mul_mat(ctx, stateT, qGExpChunk);
+                ggml_tensor* attnInter = tsg_mul_mat(ctx, stateT, qGExpChunk);
 
                 // vAttn = mulmat(vTNew, attnChunk) -> (D, cS, 1, H)
-                ggml_tensor* vAttn = ggml_mul_mat(ctx, vTNew, attnChunk);
+                ggml_tensor* vAttn = tsg_mul_mat(ctx, vTNew, attnChunk);
 
                 chunk_outputs[c] = ggml_add(ctx, attnInter, vAttn);
 
                 // State update.
                 ggml_tensor* gExpLastChunk = chunk_view(gLastExp,  c);  // (1, 1, 1, H)
                 ggml_tensor* kGDiffChunkT  = chunk_view(keyGDiffT, c);  // (cS, D, 1, H)
-                ggml_tensor* kgdMulVNew    = ggml_mul_mat(ctx, kGDiffChunkT, vTNew); // (D, D, 1, H)
+                ggml_tensor* kgdMulVNew    = tsg_mul_mat(ctx, kGDiffChunkT, vTNew); // (D, D, 1, H)
                 stateT = ggml_mul(ctx, stateT, gExpLastChunk);
                 stateT = ggml_add(ctx, stateT, kgdMulVNew);
             }

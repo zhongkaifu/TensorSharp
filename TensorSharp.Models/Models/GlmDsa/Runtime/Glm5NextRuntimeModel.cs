@@ -321,6 +321,14 @@ namespace TensorSharp.Models
         protected override ExpertRouter MoeRouter(int layer)
             => new(GraphMoeGating.Sigmoid, LayerName(layer, "exp_probs_b.bias"), WeightScale: Spec.ExpertWeightsScale is 0f ? 1f : Spec.ExpertWeightsScale);
 
+        /// <summary>ggml_cuda: ggml-cuda's fusions (its top-k MoE kernel over the sigmoid router, the experts' weighted sum, the GLU
+        /// products) get the allocation dependencies they need (<see cref="GraphProgram.BackendFusions"/>), so whether a step fuses
+        /// them follows from its own nodes, not from where the allocator placed the rest of its graph: ggml-cuda declines such a
+        /// fusion when an output landed on one of its inputs (ggml_cuda_check_fusion_memory_ranges), and the fused kernel rounds
+        /// apart from the separate ops. Since ggml 1.3 that parted the two KDA commit forms in their first verify window (their
+        /// graphs differ only by the saved-input copies, which move the allocator's placements).</summary>
+        protected override bool GgmlCudaBackendFusions => _backend == BackendType.GgmlCuda;
+
         protected override float ExpertSwigluLimit(int layer) => _routedClampForTests ?? Glm5NextSpec.ClampOf(Spec.ClampExp, layer);
 
         protected override float SharedExpertSwigluLimit(int layer) => Glm5NextSpec.ClampOf(Spec.ClampShared, layer);

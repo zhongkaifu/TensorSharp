@@ -776,7 +776,12 @@ internal static class SpeculativeRuntimeChecks
         return outputs;
     }
 
-    private readonly record struct Greedy(int Token, int RunnerUp, double RelativeMargin);
+    /// <summary>A plain greedy step: its token, the runner-up, their relative margin, and the step's logits.</summary>
+    private readonly record struct Greedy(int Token, int RunnerUp, double RelativeMargin, float[] Logits)
+    {
+        /// <summary>How far <paramref name="token"/>'s logit sits below the chosen one's, relative to the chosen one's magnitude.</summary>
+        public double MarginOf(int token) => (Logits[Token] - Logits[token]) / Math.Max(Math.Abs(Logits[Token]), 1e-6);
+    }
 
     private static List<Greedy> PlainGreedy(Func<ModelBase> create, int[] prompt, int maxNew)
     {
@@ -788,21 +793,24 @@ internal static class SpeculativeRuntimeChecks
             int best = ArgMax(logits), second = -1;
             for (int v = 0; v < logits.Length; v++)
                 if (v != best && (second < 0 || logits[v] > logits[second])) second = v;
-            plain.Add(new Greedy(best, second, (logits[best] - logits[second]) / Math.Max(Math.Abs(logits[best]), 1e-6)));
+            plain.Add(new Greedy(best, second, (logits[best] - logits[second]) / Math.Max(Math.Abs(logits[best]), 1e-6), (float[])logits.Clone()));
             logits = model.Forward(new[] { best });
         }
         return plain;
     }
 
-    /// <summary>Equal streams, or (with a tie tolerance) equal up to a near-tie of plain greedy where the
-    /// speculative stream took the runner-up; after that the two continue from different tokens.</summary>
+    /// <summary>Equal streams, or (with a tie tolerance) equal up to a near-tie of plain greedy: the speculative stream's token
+    /// there within the tolerance of plain greedy's (relative to its logit's magnitude; the runner-up, or a third token as close
+    /// where several tie); after that the two continue from different tokens.</summary>
     private static void AssertSameStream(List<Greedy> plain, List<int> drafted, double tieTolerance, string label)
     {
         for (int i = 0; i < Math.Min(plain.Count, drafted.Count); i++)
         {
             if (plain[i].Token == drafted[i]) continue;
-            Assert.True(tieTolerance > 0 && plain[i].RelativeMargin <= tieTolerance && drafted[i] == plain[i].RunnerUp,
-                $"{label}: token {i} is {drafted[i]}, plain greedy {plain[i].Token} (runner-up {plain[i].RunnerUp}, relative margin {plain[i].RelativeMargin:E2})");
+            double margin = plain[i].MarginOf(drafted[i]);
+            Assert.True(tieTolerance > 0 && margin <= tieTolerance,
+                $"{label}: token {i} is {drafted[i]}, plain greedy {plain[i].Token} (runner-up {plain[i].RunnerUp}, relative margin {plain[i].RelativeMargin:E2}; " +
+                $"{drafted[i]}'s {margin:E2}, the tolerance {tieTolerance:E2})");
             return;
         }
     }

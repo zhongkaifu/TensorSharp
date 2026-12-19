@@ -463,7 +463,7 @@ static void dspark_commit(builder & b)
         feat = feat ? ggml_concat(ctx, feat, t, 0) : t;   // [n_taps * n_embd, T]
         if (feat != t) b.pin(feat, dev);
     }
-    ggml_tensor * gx = dspark_rms(ctx, ds, ggml_mul_mat(ctx, ds.fc, feat), ds.enc_norm);   // [n_embd, T]
+    ggml_tensor * gx = dspark_rms(ctx, ds, tsg_mul_mat(ctx, ds.fc, feat), ds.enc_norm);   // [n_embd, T]
 #if defined(TSG_GGML_TEST_HOOKS)
     // Test hook: a slow drafter stage. Large F32 products of one commit value
     // ([16384, 4096] with itself, ~0.55 TFLOP in a few kernels each), on the
@@ -476,7 +476,7 @@ static void dspark_commit(builder & b)
         b.pin(big, dev);
         for (int i = 0; i < n; i++)
         {
-            ggml_tensor * p = ggml_mul_mat(ctx, big, big);
+            ggml_tensor * p = tsg_mul_mat(ctx, big, big);
             b.pin(p, dev);
             ggml_build_forward_expand(b.gf, p);
         }
@@ -496,10 +496,10 @@ static void dspark_commit(builder & b)
     for (int il = 0; il < ds.n_layer; il++)
     {
         const dspark_layer & L = ds.layers[(size_t) il];
-        ggml_tensor * k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wk, gx), ds.head_dim, ds.n_head_kv, T);
+        ggml_tensor * k = ggml_reshape_3d(ctx, tsg_mul_mat(ctx, L.wk, gx), ds.head_dim, ds.n_head_kv, T);
         k = dspark_rope(ctx, ds, dspark_rms(ctx, ds, k, L.k_norm), pos);
         ggml_tensor * k2 = ggml_reshape_2d(ctx, k, KV, T);
-        ggml_tensor * v2 = ggml_mul_mat(ctx, L.wv, gx);                                       // [KV, T]
+        ggml_tensor * v2 = tsg_mul_mat(ctx, L.wv, gx);                                       // [KV, T]
         int64_t row = 0;
         for (const bd_token & seg : b.g.bd)
         {
@@ -587,9 +587,9 @@ static dspark_graph * dspark_acquire_graph(model & m, int slot_id)
     {
         const dspark_layer & L = ds.layers[(size_t) il];
         ggml_tensor * h = dspark_rms(ctx, ds, x, L.attn_norm);
-        ggml_tensor * q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wq, h), HD, ds.n_head, B);
-        ggml_tensor * k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wk, h), HD, ds.n_head_kv, B);
-        ggml_tensor * v = ggml_mul_mat(ctx, L.wv, h);                                          // [KV, B]
+        ggml_tensor * q = ggml_reshape_3d(ctx, tsg_mul_mat(ctx, L.wq, h), HD, ds.n_head, B);
+        ggml_tensor * k = ggml_reshape_3d(ctx, tsg_mul_mat(ctx, L.wk, h), HD, ds.n_head_kv, B);
+        ggml_tensor * v = tsg_mul_mat(ctx, L.wv, h);                                          // [KV, B]
         q = dspark_rope(ctx, ds, dspark_rms(ctx, ds, q, L.q_norm), g->pos);
         k = dspark_rope(ctx, ds, dspark_rms(ctx, ds, k, L.k_norm), g->pos);
         // The block's own K/V go into the ring at its positions, and attention
@@ -603,16 +603,16 @@ static dspark_graph * dspark_acquire_graph(model & m, int slot_id)
         ggml_tensor * vp = ggml_permute(ctx, vc, 0, 2, 1, 3);
         ggml_tensor * fa = ggml_flash_attn_ext(ctx, qp, kp, vp, g->mask, 1.0f / sqrtf((float) HD), 0.0f, 0.0f);
         ggml_prec_set_acc(fa, GGML_PREC_F32);                                                   // [HD, n_head, B]
-        ggml_tensor * o = ggml_mul_mat(ctx, L.wo, ggml_reshape_2d(ctx, fa, HD * ds.n_head, B));
+        ggml_tensor * o = tsg_mul_mat(ctx, L.wo, ggml_reshape_2d(ctx, fa, HD * ds.n_head, B));
         x = ggml_add(ctx, x, o);
         ggml_tensor * y = dspark_rms(ctx, ds, x, L.ffn_norm);
-        ggml_tensor * up = ggml_mul_mat(ctx, L.ffn_up, y);
-        ggml_tensor * gate = ggml_mul_mat(ctx, L.ffn_gate, y);
-        ggml_tensor * f = ggml_mul_mat(ctx, L.ffn_down, ggml_swiglu_oai(ctx, gate, up, SWIGLU_ALPHA, SWIGLU_LIMIT));
+        ggml_tensor * up = tsg_mul_mat(ctx, L.ffn_up, y);
+        ggml_tensor * gate = tsg_mul_mat(ctx, L.ffn_gate, y);
+        ggml_tensor * f = tsg_mul_mat(ctx, L.ffn_down, ggml_swiglu_oai(ctx, gate, up, SWIGLU_ALPHA, SWIGLU_LIMIT));
         x = ggml_add(ctx, x, f);
     }
     ggml_tensor * hn = dspark_rms(ctx, ds, x, ds.out_norm);                                    // [E, B]
-    ggml_tensor * base = ggml_mul_mat(ctx, m.output, hn);                                     // [V, B]
+    ggml_tensor * base = tsg_mul_mat(ctx, m.output, hn);                                     // [V, B]
     ggml_prec_set_acc(base, GGML_PREC_F32);
 
     ggml_tensor * prev = g->anchor;
@@ -621,7 +621,7 @@ static dspark_graph * dspark_acquire_graph(model & m, int slot_id)
     for (int64_t i = 0; i < B; i++)
     {
         ggml_tensor * e = ggml_get_rows(ctx, ds.markov_w1, prev);                              // [rank, 1]
-        ggml_tensor * bias = ggml_mul_mat(ctx, ds.markov_w2, e);                               // [V, 1]
+        ggml_tensor * bias = tsg_mul_mat(ctx, ds.markov_w2, e);                               // [V, 1]
         ggml_prec_set_acc(bias, GGML_PREC_F32);
         ggml_tensor * col = ggml_add(ctx, ggml_view_2d(ctx, base, V, 1, base->nb[1], (size_t) i * base->nb[1]), bias);
         ggml_tensor * tok = ggml_argmax(ctx, col);                                             // I32 [1]
@@ -631,7 +631,7 @@ static dspark_graph * dspark_acquire_graph(model & m, int slot_id)
         if (ds.conf_w)
         {
             ggml_tensor * hi = ggml_cont(ctx, ggml_view_2d(ctx, hn, E, 1, hn->nb[1], (size_t) i * hn->nb[1]));
-            ggml_tensor * c = ggml_mul_mat(ctx, ds.conf_w, ggml_concat(ctx, hi, e, 0));         // [1, 1]
+            ggml_tensor * c = tsg_mul_mat(ctx, ds.conf_w, ggml_concat(ctx, hi, e, 0));         // [1, 1]
             if (ds.conf_b) c = ggml_add(ctx, c, ds.conf_b);
             c = ggml_sigmoid(ctx, c);
             conf = conf ? ggml_concat(ctx, conf, c, 0) : c;

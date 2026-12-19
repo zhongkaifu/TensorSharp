@@ -75,8 +75,8 @@ namespace tsg_gdn_shared_projection
         const auto* context = static_cast<const ggml_backend_cuda_context*>(backend->context);
         const int cc = ggml_cuda_info().devices[context->device].cc;
         return cc == GGML_CUDA_CC_BLACKWELL && ggml_cuda_should_use_mmvq(qkv->type, cc, 1) &&
-            ggml_cuda_should_use_mmvq(beta->type, cc, 1) && !ggml_cuda_should_use_mmq_few(qkv, input, nullptr, cc) &&
-            !ggml_cuda_should_use_mmq_few(beta, input, nullptr, cc);
+            ggml_cuda_should_use_mmvq(beta->type, cc, 1) && !ggml_cuda_should_use_mmq_few(qkv, input, nullptr, tsg_cuda_product_without_precision_request(), cc) &&
+            !ggml_cuda_should_use_mmq_few(beta, input, nullptr, tsg_cuda_product_without_precision_request(), cc);
     }
 
     void compute(ggml_tensor* dst, ggml_backend_t backend)
@@ -91,7 +91,7 @@ namespace tsg_gdn_shared_projection
         auto* output = static_cast<float*>(dst->data);
         auto* quantized = reinterpret_cast<char*>(output + product_floats);
         // The tail is graph-owned workspace and stays private to this captured projection.
-        quantize_row_q8_1_cuda(static_cast<const float*>(input->data), quantized, hidden,
+        quantize_row_q8_1_cuda(input->data, GGML_TYPE_F32, quantized, hidden,
             input->nb[1] / sizeof(float), input->nb[2] / sizeof(float), input->nb[3] / sizeof(float), hidden, 1, 1, 1, stream);
 
         if (desc->i1 != 0)

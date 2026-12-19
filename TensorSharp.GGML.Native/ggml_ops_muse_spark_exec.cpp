@@ -1387,7 +1387,7 @@ struct builder
         const int64_t nq = hp.n_q(), nkv = hp.n_kv();
         if (L.wqkvg)
         {
-            ggml_tensor * all = ggml_mul_mat(ctx, L.wqkvg, cur);      // [nq + 2 nkv + nq, n]
+            ggml_tensor * all = tsg_mul_mat(ctx, L.wqkvg, cur);      // [nq + 2 nkv + nq, n]
             const size_t es = ggml_element_size(all);
             *q = ggml_view_3d(ctx, all, hp.head_dim, hp.n_head, n, hp.head_dim * es, all->nb[1], 0);
             *k = ggml_view_3d(ctx, all, hp.head_dim, hp.n_head_kv, n, hp.head_dim * es, all->nb[1], (size_t) nq * es);
@@ -1396,10 +1396,10 @@ struct builder
         }
         else
         {
-            *q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wq, cur), hp.head_dim, hp.n_head, n);
-            *k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wk, cur), hp.head_dim, hp.n_head_kv, n);
-            *v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wv, cur), hp.head_dim, hp.n_head_kv, n);
-            *gate = ggml_mul_mat(ctx, L.wg, cur);
+            *q = ggml_reshape_3d(ctx, tsg_mul_mat(ctx, L.wq, cur), hp.head_dim, hp.n_head, n);
+            *k = ggml_reshape_3d(ctx, tsg_mul_mat(ctx, L.wk, cur), hp.head_dim, hp.n_head_kv, n);
+            *v = ggml_reshape_3d(ctx, tsg_mul_mat(ctx, L.wv, cur), hp.head_dim, hp.n_head_kv, n);
+            *gate = tsg_mul_mat(ctx, L.wg, cur);
         }
     }
 
@@ -1458,7 +1458,7 @@ struct builder
         out = ggml_reshape_2d(ctx, out, hp.n_q(), n);
         if (!ggml_is_contiguous(gate)) gate = ggml_cont(ctx, gate);
         out = ggml_mul(ctx, out, ggml_sigmoid(ctx, gate));
-        out = ggml_mul_mat(ctx, L.wo, out);
+        out = tsg_mul_mat(ctx, L.wo, out);
         return ggml_rms_norm(ctx, out, hp.post_eps);
     }
 
@@ -1473,7 +1473,7 @@ struct builder
     {
         if (!on_host || n < 2 || n > m.host_moe_max_tokens || ids->ne[0] * n > HOST_MOE_MAX_PICKS
             || !w->buffer || !ggml_backend_buffer_is_host(w->buffer) || w->buffer == m.repack_buf)
-            return unnormalized ? tsg::unnormalized_mul_mat_id(ctx, w, a, ids) : ggml_mul_mat_id(ctx, w, a, ids);
+            return unnormalized ? tsg::unnormalized_mul_mat_id(ctx, w, a, ids) : tsg_mul_mat_id(ctx, w, a, ids);
         const ggml_type vdt = ggml_get_type_traits_cpu(w->type)->vec_dot_type;
         if (aq.type != vdt)
         {
@@ -1493,10 +1493,10 @@ struct builder
         const int64_t n_expert = hp.n_expert;
         const int64_t n_used = hp.n_expert_used;
 
-        ggml_tensor * moe_in = ggml_mul_mat(ctx, L.lat_down, cur);                 // [latent, n]
+        ggml_tensor * moe_in = tsg_mul_mat(ctx, L.lat_down, cur);                 // [latent, n]
         moe_in = rms(moe_in, L.pre_exp_norm, hp.rms_eps);
 
-        ggml_tensor * logits = ggml_mul_mat(ctx, L.gate_inp, cur);                 // [n_expert, n]
+        ggml_tensor * logits = tsg_mul_mat(ctx, L.gate_inp, cur);                 // [n_expert, n]
         ggml_tensor * probs = ggml_sigmoid(ctx, logits);
         ggml_tensor * selection = L.exp_probs_b ? ggml_add(ctx, probs, L.exp_probs_b) : probs;
         ggml_tensor * selected = ggml_argsort_top_k(ctx, selection, (int) n_used);  // I32 [n_used, n]
@@ -1537,7 +1537,7 @@ struct builder
         }
         if (n_used == 1) out = ggml_cont(ctx, out);
 
-        out = ggml_mul_mat(ctx, L.lat_up, out);                                    // [n_embd, n]
+        out = tsg_mul_mat(ctx, L.lat_up, out);                                    // [n_embd, n]
         out = ggml_mul(ctx, out, L.post_ffw_norm);
         return ggml_rms_norm(ctx, out, hp.post_eps);
     }
@@ -1575,7 +1575,7 @@ struct builder
     ggml_tensor * head(ggml_tensor * x /*[n_embd, rows]*/)
     {
         x = rms(x, m.output_norm, hp.rms_eps);
-        ggml_tensor * logits = ggml_mul_mat(ctx, m.output, x);
+        ggml_tensor * logits = tsg_mul_mat(ctx, m.output, x);
         logits = ggml_scale(ctx, logits, hp.logit_scale);
         if (hp.softcap > 0.0f)
         {
@@ -3492,7 +3492,7 @@ static model * load(const char * gguf_path, int n_gpu_req, int n_ctx, int n_ubat
         ggml_tensor * w = ggml_new_tensor_3d(c, s->type, s->ne[0], s->ne[1], s->ne[2]);
         ggml_tensor * x = ggml_new_tensor_3d(c, GGML_TYPE_F32, s->ne[0], 1, 1);
         ggml_tensor * ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, 1, 1);
-        ggml_tensor * op = ggml_mul_mat_id(c, w, x, ids);
+        ggml_tensor * op = tsg_mul_mat_id(c, w, x, ids);
         ggml_backend_buffer_t dummy = ggml_backend_buft_alloc_buffer(repack_buft, 0);
         w->buffer = dummy;
         const bool ok = dummy && ggml_backend_dev_supports_op(ggml_backend_get_device(m->backends[n_gpu]), op);

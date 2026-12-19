@@ -3,7 +3,7 @@
 #include "ggml_ops_q8_precision.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
-#include "ggml-cuda/common.cuh"
+#include "tsg_cuda_ggml_common.cuh"
 #include "tsg_cuda_device.cuh"
 #include <cstdint>
 

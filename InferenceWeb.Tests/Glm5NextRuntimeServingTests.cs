@@ -436,6 +436,13 @@ public sealed class Glm5NextRuntimeServingTests(ITestOutputHelper output) : IDis
     /// turns into the S2-measured 5e-3..1e-2 from a 1e-7);</item>
     /// <item>MLX (no legacy): F32 the S2 allowance M (1.97e-3; its F32 products are TF32 tiles whose shape follows the rows),
     /// Q8_0 ggml_cpu's spread (the cross-backend rule MLX is held to).</item>
+    /// <item>ggml_vulkan's Q8_0 at least the frozen ggml_cuda lane's spread: since ggml 1.3 builds its shaders with the integer
+    /// dot product, ggml-vulkan gives a quantized product of 2-8 columns q8_1 activations (MMVQ) while one column keeps F32
+    /// ones on NVIDIA, so a step's rows round by their count as ggml-cuda's kernels make them (the frozen Vulkan legacy, built
+    /// without integer dot, rounded one way: 4.7e-4). Measured with ggml 1.3: batched rows against each request alone 3.6e-2 on
+    /// the A40 and on the RTX PRO 4000 Blackwell (5.1e-2 the bound); with GGML_VK_DISABLE_MMVQ=1 within the Vulkan legacy's
+    /// own bound on the A40; the products themselves are each column's own and within q8 rounding
+    /// (GgmlFewColumnProductsTests).</item>
     /// </list>
     /// Off the host these were measured on, at least the runtime's widest recorded chunking spread. Past the bound, S2's Q2/M2 rule:
     /// at most two outputs or a tenth of them, none past 0.6 (a pool or an expert at a near-tie that the rounding flips), each
@@ -452,6 +459,7 @@ public sealed class Glm5NextRuntimeServingTests(ITestOutputHelper output) : IDis
         {
             double spread = LaneSpread(backend, fixture);
             if (backend == BackendType.Cpu && !f32) spread = Math.Max(spread, LaneSpread(BackendType.GgmlCpu, fixture));
+            if (backend == BackendType.GgmlVulkan && !f32) spread = Math.Max(spread, FrozenSpread("ggml_cuda", fixture));
             unit = f32 ? Math.Max(10 * spread, 1e-4) : Math.Max(spread, 1e-3);
         }
         // Off the host these were measured on, the runtime's own widest recorded chunking spread (S2: Q8_0 4.1e-2 on ggml_cpu;
@@ -471,6 +479,12 @@ public sealed class Glm5NextRuntimeServingTests(ITestOutputHelper output) : IDis
         return frozen != null ? Glm5NextRuntimeGoldensTests.LegacyChunkingSpread(frozen.Lane, fixture)
             : Glm5NextGoldens.Lanes.Max(lane => Glm5NextRuntimeGoldensTests.LegacyChunkingSpread(lane, fixture));
     }
+
+    /// <summary>The widest frozen legacy uneven-chunking spread of a backend's lanes (named, not queried: no device of that
+    /// backend is opened).</summary>
+    private static double FrozenSpread(string backendName, string fixture)
+        => Glm5NextGoldens.Lanes.Where(lane => Glm5NextGoldens.BackendOf(lane) == backendName)
+            .Select(lane => Glm5NextRuntimeGoldensTests.LegacyChunkingSpread(lane, fixture)).DefaultIfEmpty(0).Max();
 
     /// <summary>Whether the bounds here were measured on this host's lane: its frozen legacy lane is this device's (the M5 Pro's
     /// cpu, ggml_cpu and ggml_metal lanes), or MLX (no legacy lane; measured on the M5 Pro, the only Apple silicon here).</summary>

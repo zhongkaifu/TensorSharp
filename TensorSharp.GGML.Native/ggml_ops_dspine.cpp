@@ -392,7 +392,7 @@ namespace
     {
         if (w->type == GGML_TYPE_BF16)
             x = ggml_cast(ctx, ggml_cast(ctx, ggml_cont(ctx, x), GGML_TYPE_BF16), GGML_TYPE_F32);
-        return ggml_mul_mat(ctx, w, x);
+        return tsg_mul_mat(ctx, w, x);
     }
 
     // The next layer's (or the final) norm of a written row: bf16(bf16(rms_norm(x)) * w) at the BF16 points.
@@ -524,7 +524,7 @@ namespace
         // base[e][c] / rms_e
         ggml_tensor* hr = ggml_reshape_3d(ctx, ggml_get_rows(ctx, head, cand_flat), H, K, gm);         // [H, K, g]
         ggml_tensor* u = ggml_reshape_3d(ctx, ggml_mul(ctx, last_r1, out_norm), H, 1, gm);              // [H, 1, g]
-        ggml_tensor* base = ggml_mul_mat(ctx, hr, u);                                                   // [K, 1, g]
+        ggml_tensor* base = tsg_mul_mat(ctx, hr, u);                                                   // [K, 1, g]
         if (probe)
         {
             ggml_set_output(base);
@@ -542,7 +542,7 @@ namespace
         ggml_tensor* q0 = ggml_view_2d(ctx, last_packed, R, 1, last_packed->nb[1], 0);
         ggml_tensor* m0 = ggml_mul(ctx, ggml_sigmoid(ctx, ggml_add(ctx, ggml_add(ctx, q0, tvg_a), gate_bias)), tvv_a);
         ggml_tensor* tg0 = ggml_view_2d(ctx, tgc, R, K, tgc->nb[1], 0);
-        g.s0 = ggml_add(ctx, ggml_mul_mat(ctx, tg0, m0), ggml_view_2d(ctx, base_s, K, 1, base_s->nb[1], 0));   // [K, 1]
+        g.s0 = ggml_add(ctx, tsg_mul_mat(ctx, tg0, m0), ggml_view_2d(ctx, base_s, K, 1, base_s->nb[1], 0));   // [K, 1]
         ggml_set_output(g.s0);
 
         if (gm > 1)
@@ -555,7 +555,7 @@ namespace
                                                last_packed->nb[1]);
             ggml_tensor* m = ggml_mul(ctx, ggml_sigmoid(ctx, ggml_add(ctx, ggml_add(ctx, tvg, q_rest), gate_bias)), tvv);
             ggml_tensor* tg_rest = ggml_view_3d(ctx, tgc, R, K, gm - 1, tgc->nb[1], tgc->nb[2], tgc->nb[2]);
-            ggml_tensor* sc = ggml_mul_mat(ctx, tg_rest, m);                                            // [K(c), K(p), g-1]
+            ggml_tensor* sc = tsg_mul_mat(ctx, tg_rest, m);                                            // [K(c), K(p), g-1]
             ggml_tensor* base_rest = ggml_view_3d(ctx, base_s, K, 1, gm - 1, base_s->nb[1], base_s->nb[2], base_s->nb[2]);
             g.scores = ggml_add(ctx, sc, base_rest);
             ggml_set_output(g.scores);
@@ -686,11 +686,11 @@ TSG_EXPORT void* TSGgml_DSpineTablesCreate(const TsgDsParams* p, const TsgDsWeig
         // TG chunk = (head rows * norm) @ write: write is [R, H] (ne0 = R), so contract over its transpose.
         ggml_tensor* write_t = ggml_cont(ctx, ggml_transpose(ctx, ggml_cast(ctx, write, GGML_TYPE_F32)));     // [H, R]
         ggml_tensor* u = ggml_mul(ctx, ggml_get_rows(ctx, head, ids32), norm);                               // [H, chunk]
-        ggml_tensor* tg_chunk = ggml_mul_mat(ctx, write_t, u);                                               // [R, chunk]
+        ggml_tensor* tg_chunk = tsg_mul_mat(ctx, write_t, u);                                               // [R, chunk]
         // TSV chunk = (sqrt(C) * codebook rows) @ [predecessor_gate; prev]^T.
         ggml_tensor* pv = ggml_view_2d(ctx, bridge, C, 2 * R, bridge->nb[1], static_cast<std::size_t>(R) * bridge->nb[1]);
         ggml_tensor* codes = ggml_scale(ctx, ggml_get_rows(ctx, codebook, ids32), std::sqrt(static_cast<float>(C)));
-        ggml_tensor* tsv_chunk = ggml_mul_mat(ctx, pv, codes);                                               // [2R, chunk]
+        ggml_tensor* tsv_chunk = tsg_mul_mat(ctx, pv, codes);                                               // [2R, chunk]
         ggml_tensor* w1 = ggml_set_rows(ctx, tables->tg, tg_chunk, ids64);
         ggml_tensor* w2 = ggml_set_rows(ctx, tables->tsv, tsv_chunk, ids64);
         ggml_cgraph* graph = ggml_new_graph_custom(ctx, 64, false);

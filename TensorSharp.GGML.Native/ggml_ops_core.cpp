@@ -17,6 +17,7 @@
 #include "ggml_ops_graph_optimize.h"
 #include "ggml_ops_cuda_launch_policy.h"
 #include "tsg_cuda_resident_copy.h"
+#include "tsg_ggml_revision.h"
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
 #endif
@@ -3667,6 +3668,13 @@ TSG_EXPORT const char* TSGgml_GetBackendFailureText()
 TSG_EXPORT int64_t TSGgml_FlashAttnFallbackCount()
 {
     return static_cast<int64_t>(tsg_flash_attn_fallback_count());
+}
+
+// The upstream ggml this library was compiled against ("ggml 1.3.0 (v1.3.0, <commit>)", CMakeLists.txt): builds fetch
+// ggml's newest release by default, so a run reports which one it carries.
+TSG_EXPORT const char* TSGgml_GgmlRevision()
+{
+    return TSG_GGML_REVISION;
 }
 
 TSG_EXPORT int TSGgml_IsMetalAvailable()

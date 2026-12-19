@@ -6,7 +6,7 @@
 #include "ggml_ops_dsv4_fused.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
-#include "ggml-cuda/common.cuh"
+#include "tsg_cuda_ggml_common.cuh"
 #include "tsg_cuda_device.cuh"
 #include "tsg_host_mapping.h"
 

@@ -977,6 +977,24 @@ internal enum GgmlIndexReductionOp
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_GraphSchemaVersion();
 
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial IntPtr TSGgml_GgmlRevision();
+
+        /// <summary>The upstream ggml the native bridge was compiled against, e.g. "ggml 1.3.0 (v1.3.0, &lt;commit&gt;)": builds
+        /// fetch ggml's newest release unless TENSORSHARP_GGML_GIT_REF pins one (eng/fetch-ggml.sh), so runs report it.</summary>
+        internal static string GgmlRevision()
+        {
+            try
+            {
+                return Marshal.PtrToStringAnsi(TSGgml_GgmlRevision()) ?? "ggml (unknown)";
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return "ggml (unknown: the native library predates TSGgml_GgmlRevision)";
+            }
+        }
+
         private static volatile bool s_graphSchemaChecked;
 
         internal static (string Hash, int Version) NativeGraphSchema()

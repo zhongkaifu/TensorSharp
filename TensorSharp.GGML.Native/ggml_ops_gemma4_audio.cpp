@@ -198,7 +198,7 @@ ggml_tensor * pad_time(audio_graph& graph, ggml_tensor * input, int channels, in
 ggml_tensor * full_precision_mul(ggml_context * ctx, ggml_tensor * left, ggml_tensor * right, bool require_float32_precision = false) {
     if (cuda_pedantic_enabled(require_float32_precision) || (cuda_f32_products_enabled() && !ggml_is_quantized(left->type)))
         return tsg_matmul_f32(ctx, left, right);
-    auto * result = ggml_mul_mat(ctx, left, right);
+    auto * result = tsg_mul_mat(ctx, left, right);
     ggml_prec_set_acc(result, GGML_PREC_F32);
     return result;
 }

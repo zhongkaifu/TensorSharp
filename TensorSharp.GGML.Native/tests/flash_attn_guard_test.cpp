@@ -202,7 +202,7 @@ namespace
         run_result r;
         {
             ggml_tensor* probe = ggml_flash_attn_ext(ctx, q, k, v, mask, scale, c.max_bias, c.softcap);
-            if (sinks != nullptr) ggml_flash_attn_ext_add_sinks(probe, sinks);
+            if (sinks != nullptr) ggml_flash_attn_ext_set_sinks(probe, sinks);
             r.bare_supported = ggml_backend_supports_op(backend, probe);
         }
 
@@ -219,7 +219,7 @@ namespace
                 break;
             case build_mode::bare:
                 out = ggml_flash_attn_ext(ctx, q, k, v, mask, scale, c.max_bias, c.softcap);
-                if (sinks != nullptr) ggml_flash_attn_ext_add_sinks(out, sinks);
+                if (sinks != nullptr) ggml_flash_attn_ext_set_sinks(out, sinks);
                 break;
         }
         r.fallbacks = tsg_flash_attn_fallback_count() - before;

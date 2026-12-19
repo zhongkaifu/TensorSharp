@@ -2,7 +2,7 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 
 #include "ggml-backend-impl.h"
-#include "ggml-cuda/common.cuh"
+#include "tsg_cuda_ggml_common.cuh"
 #include "tsg_cuda_device.cuh"
 
 namespace

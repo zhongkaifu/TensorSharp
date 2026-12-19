@@ -1744,7 +1744,7 @@ struct builder
         const int64_t nq = hp.n_q(), nkv = hp.n_kv();
         if (L.wqkv)
         {
-            ggml_tensor * all = ggml_mul_mat(ctx, L.wqkv, cur);       // [nq + 2 nkv, n]
+            ggml_tensor * all = tsg_mul_mat(ctx, L.wqkv, cur);       // [nq + 2 nkv, n]
             const size_t es = ggml_element_size(all);
             *q = ggml_view_3d(ctx, all, hp.head_dim, hp.n_head, n, hp.head_dim * es, all->nb[1], 0);
             *k = ggml_view_3d(ctx, all, hp.head_dim, hp.n_head_kv, n, hp.head_dim * es, all->nb[1], (size_t) nq * es);
@@ -1752,9 +1752,9 @@ struct builder
         }
         else
         {
-            *q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wq, cur), hp.head_dim, hp.n_head, n);
-            *k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wk, cur), hp.head_dim, hp.n_head_kv, n);
-            *v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.wv, cur), hp.head_dim, hp.n_head_kv, n);
+            *q = ggml_reshape_3d(ctx, tsg_mul_mat(ctx, L.wq, cur), hp.head_dim, hp.n_head, n);
+            *k = ggml_reshape_3d(ctx, tsg_mul_mat(ctx, L.wk, cur), hp.head_dim, hp.n_head_kv, n);
+            *v = ggml_reshape_3d(ctx, tsg_mul_mat(ctx, L.wv, cur), hp.head_dim, hp.n_head_kv, n);
         }
     }
 
@@ -1773,7 +1773,7 @@ struct builder
         ggml_tensor *q, *k;
         if (wqk)
         {
-            ggml_tensor * all = ggml_mul_mat(ctx, wqk, cur);    // [d * nh + d, n]
+            ggml_tensor * all = tsg_mul_mat(ctx, wqk, cur);    // [d * nh + d, n]
             ggml_prec_set_acc(all, GGML_PREC_F32);
             const size_t es = ggml_element_size(all);
             q = ggml_view_3d(ctx, all, d, nh, n, d * es, all->nb[1], 0);
@@ -1781,8 +1781,8 @@ struct builder
         }
         else
         {
-            ggml_tensor * qm = ggml_mul_mat(ctx, wq, cur);
-            ggml_tensor * km = ggml_mul_mat(ctx, wk, cur);
+            ggml_tensor * qm = tsg_mul_mat(ctx, wq, cur);
+            ggml_tensor * km = tsg_mul_mat(ctx, wk, cur);
             ggml_prec_set_acc(qm, GGML_PREC_F32);
             ggml_prec_set_acc(km, GGML_PREC_F32);
             q = ggml_reshape_3d(ctx, qm, d, nh, n);
@@ -1869,7 +1869,7 @@ struct builder
         const int64_t K = std::min<int64_t>(hp.idx_topk, nblk);
         ggml_tensor * ikp = index_keys(s, il, dev, n_kv);                                   // [idx_dim, n_kv]
         ggml_tensor * pm = ggml_cast(ctx, mask, GGML_TYPE_F32);                             // [n_kv, 1]: 0 / -inf
-        ggml_tensor * sc = ggml_mul_mat(ctx, ikp, ggml_reshape_2d(ctx, iq, hp.idx_dim, Hd)); // [n_kv, Hd]
+        ggml_tensor * sc = tsg_mul_mat(ctx, ikp, ggml_reshape_2d(ctx, iq, hp.idx_dim, Hd)); // [n_kv, Hd]
         ggml_prec_set_acc(sc, GGML_PREC_F32);
         // future rows come out -inf, so they never rank into a block's max
         sc = ggml_add_inplace(ctx, sc, pm);
@@ -1943,7 +1943,7 @@ struct builder
             ggml_tensor * bias_c = ggml_view_3d(ctx, bias, nblk, 1, nt, bias->nb[1], bias->nb[1], (size_t) c0 * bias->nb[1]);
 
             // block scores, unscaled: only the top-k ordering matters
-            ggml_tensor * sc = ggml_mul_mat(ctx, ikp, iq_c);                                // [n_kv, Hd * nt]
+            ggml_tensor * sc = tsg_mul_mat(ctx, ikp, iq_c);                                // [n_kv, Hd * nt]
             ggml_prec_set_acc(sc, GGML_PREC_F32);
             sc = ggml_reshape_3d(ctx, sc, n_kv, Hd, nt);
             sc = ggml_add_inplace(ctx, sc, ggml_reshape_3d(ctx, pm_c, n_kv, 1, nt));
@@ -2032,7 +2032,7 @@ struct builder
         if (!on_host || n < 2 || n > m.host_moe_max_tokens || ids->ne[0] * n > HOST_MOE_MAX_PICKS
             || !w->buffer || !ggml_backend_buffer_is_host(w->buffer) || w->buffer == m.repack_buf)
         {
-            ggml_tensor * r = ggml_mul_mat_id(ctx, w, a, ids);
+            ggml_tensor * r = tsg_mul_mat_id(ctx, w, a, ids);
             // llama.cpp's build_lora_mm_id; only the cuBLAS fallback reads it.
             if (w->type == GGML_TYPE_NVFP4) ggml_prec_set_acc(r, GGML_PREC_BF16);
             return r;
@@ -2065,10 +2065,10 @@ struct builder
     /// llama.cpp's build_ffn(PAR, SWIGLU_OAI_MOE): down(swiglu_oai(gate(x), up(x))).
     ggml_tensor * ffn_swiglu_oai(ggml_tensor * cur, ggml_tensor * w_gate, ggml_tensor * w_up, ggml_tensor * w_down)
     {
-        ggml_tensor * up = ggml_mul_mat(ctx, w_up, cur);
-        ggml_tensor * gate = ggml_mul_mat(ctx, w_gate, cur);
+        ggml_tensor * up = tsg_mul_mat(ctx, w_up, cur);
+        ggml_tensor * gate = tsg_mul_mat(ctx, w_gate, cur);
         ggml_tensor * h = ggml_swiglu_oai(ctx, gate, up, SWIGLU_ALPHA, SWIGLU_LIMIT);
-        return ggml_mul_mat(ctx, w_down, h);
+        return tsg_mul_mat(ctx, w_down, h);
     }
 
     /// Routed experts + shared expert for the ffn-normed `cur` [n_embd, n], in
@@ -2081,7 +2081,7 @@ struct builder
 
         // Router in F32 end to end: exp_probs_b is ~16..37 while the sigmoid is
         // in (0, 1), so F16 or BF16 would scramble the selection.
-        ggml_tensor * logits = ggml_mul_mat(ctx, L.gate_inp, cur);                 // [n_expert, n]
+        ggml_tensor * logits = tsg_mul_mat(ctx, L.gate_inp, cur);                 // [n_expert, n]
         ggml_tensor * probs = ggml_sigmoid(ctx, logits);
         ggml_tensor * selection = L.exp_probs_b ? ggml_add(ctx, probs, L.exp_probs_b) : probs;
         ggml_tensor * selected = ggml_argsort_top_k(ctx, selection, (int) n_used);  // I32 [n_used, n]
@@ -2154,7 +2154,7 @@ struct builder
     ggml_tensor * head(ggml_tensor * x /*[n_embd, rows]*/)
     {
         x = rms(x, m.output_norm);
-        return ggml_mul_mat(ctx, m.output, x);
+        return tsg_mul_mat(ctx, m.output, x);
     }
 
     // ---- segments of one or several slots ----------------------------------
@@ -2239,7 +2239,7 @@ struct builder
                 if (seg_needs_mask(m, B)) off_m += B.n_kv * B.len;
                 if (seg_needs_bias(m, B)) off_b += (B.n_kv / hp.idx_blk) * B.len;
             }
-            ggml_tensor * attn = ggml_mul_mat(ctx, L.wo, ggml_reshape_2d(ctx, cat, hp.n_q(), T));
+            ggml_tensor * attn = tsg_mul_mat(ctx, L.wo, ggml_reshape_2d(ctx, cat, hp.n_q(), T));
             ggml_tensor * res = x;
             int64_t rows = T;
             // A DSpark drafter that taps the final stream needs the last layer on every row.
@@ -4273,7 +4273,7 @@ static model * load(const char * gguf_path, int n_gpu_req, int n_ctx, int n_ubat
         ggml_tensor * w = ggml_new_tensor_3d(c, s->type, s->ne[0], s->ne[1], s->ne[2]);
         ggml_tensor * x = ggml_new_tensor_3d(c, GGML_TYPE_F32, s->ne[0], 1, 1);
         ggml_tensor * ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, 1, 1);
-        ggml_tensor * op = ggml_mul_mat_id(c, w, x, ids);
+        ggml_tensor * op = tsg_mul_mat_id(c, w, x, ids);
         ggml_backend_buffer_t dummy = ggml_backend_buft_alloc_buffer(repack_buft, 0);
         w->buffer = dummy;
         const bool ok = dummy && ggml_backend_dev_supports_op(ggml_backend_get_device(m->backends[n_gpu]), op);

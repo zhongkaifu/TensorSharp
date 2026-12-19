@@ -464,6 +464,8 @@ namespace
         std::uint8_t* result_stage = nullptr;   // small CUDA replay results, owned by ephemeral
         std::vector<ggml_tensor*> effects;
         std::vector<BufferHandle> ephemeral;
+        // The backend optimizer's scheduler scratch that did not fit ctx (ggml_ops_graph_optimize.h): as long as the graph.
+        tsg_graph_optimize_storage optimizer_storage;
         struct Alias { ggml_tensor* node; ggml_tensor* base; std::size_t offset; ggml_tensor* fallback; };
         std::vector<Alias> aliases;
         // Host-expert pauses (OP_MOE_HOST, tsg::HostMoeSegment) and the node each segment ends after.
@@ -767,7 +769,7 @@ namespace
         {
             // The product exactly as ggml runs it, with both precisions on it (a TensorSharp product, a mat-vec split or a
             // CPU weight product would not carry the request).
-            ggml_tensor* r = ggml_mul_mat(g->ctx, w, x);
+            ggml_tensor* r = tsg_mul_mat(g->ctx, w, x);
             if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
 #if defined(TSG_GGML_USE_CUDA)
             if (g_backend_type == BACKEND_TYPE_CUDA && srcPrec == GGML_PREC_F32)
@@ -802,7 +804,7 @@ namespace
             && (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && !tsg::bonsai_any_transform())
         {
             ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x);
-            ggml_tensor* r = ggml_mul_mat(g->ctx, w, ggml_reshape_3d(g->ctx, xc, x->ne[0], 1, x->ne[1]));
+            ggml_tensor* r = tsg_mul_mat(g->ctx, w, ggml_reshape_3d(g->ctx, xc, x->ne[0], 1, x->ne[1]));
             if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
             return ggml_reshape_2d(g->ctx, r, r->ne[0], x->ne[1]);
         }
@@ -816,7 +818,7 @@ namespace
             for (std::int64_t c = 0; c < x->ne[1]; c += width)
             {
                 const std::int64_t n = std::min(width, x->ne[1] - c);
-                ggml_tensor* part = ggml_mul_mat(g->ctx, w, ggml_view_2d(g->ctx, xc, x->ne[0], n, xc->nb[1], static_cast<std::size_t>(c) * xc->nb[1]));
+                ggml_tensor* part = tsg_mul_mat(g->ctx, w, ggml_view_2d(g->ctx, xc, x->ne[0], n, xc->nb[1], static_cast<std::size_t>(c) * xc->nb[1]));
                 if (prec != 0) ggml_prec_set_acc(part, static_cast<ggml_prec>(prec));
                 out = out == nullptr ? part : ggml_concat(g->ctx, out, part, 1);
             }
@@ -837,7 +839,7 @@ namespace
                 for (std::int64_t c = 0; c < x->ne[1]; c += width)
                 {
                     const std::int64_t n = std::min(width, x->ne[1] - c);
-                    ggml_tensor* part = ggml_mul_mat(g->ctx, w, ggml_view_3d(g->ctx, xc, x->ne[0], n, x->ne[2], xc->nb[1], xc->nb[2],
+                    ggml_tensor* part = tsg_mul_mat(g->ctx, w, ggml_view_3d(g->ctx, xc, x->ne[0], n, x->ne[2], xc->nb[1], xc->nb[2],
                                                                              static_cast<std::size_t>(c) * xc->nb[1]));
                     if (prec != 0) ggml_prec_set_acc(part, static_cast<ggml_prec>(prec));
                     out = out == nullptr ? part : ggml_concat(g->ctx, out, part, 1);
@@ -867,7 +869,7 @@ namespace
             if (Leaf* leaf = leaf_of(g, base); leaf != nullptr && leaf->role == LEAF_WEIGHT)
                 if (ggml_tensor* r = tsg::cpu_weight_product(g->ctx, w, x)) return r;
         }
-        return ggml_mul_mat(g->ctx, w, x);
+        return tsg_mul_mat(g->ctx, w, x);
     }
 
     // The routes a row picks that ggml-metal's matrix-matrix expert product has a kernel for: kernel_mul_mm_id_map0_ne20_N
@@ -911,18 +913,18 @@ namespace
             {
                 ggml_tensor* ids_r = ggml_view_2d(ctx, ids, routes, 1, ids->nb[1], static_cast<std::size_t>(r) * ids->nb[1]);
                 ggml_tensor* b_r = ggml_view_3d(ctx, b, b->ne[0], b->ne[1], 1, b->nb[1], b->nb[2], static_cast<std::size_t>(r) * b->nb[2]);
-                ggml_tensor* y = ggml_mul_mat_id(ctx, as, b_r, ids_r);
+                ggml_tensor* y = tsg_mul_mat_id(ctx, as, b_r, ids_r);
                 out = out == nullptr ? y : ggml_concat(ctx, out, y, 2);
             }
             return out;
         }
         if (g_backend_type != BACKEND_TYPE_METAL || metal_mul_mm_id_routes(routes) || !metal_mul_mm_id_path(as, ids)
             || (b->ne[1] != 1 && b->ne[1] != routes))
-            return ggml_mul_mat_id(ctx, as, b, ids);
+            return tsg_mul_mat_id(ctx, as, b, ids);
         ggml_tensor* flat_ids = ggml_reshape_2d(ctx, ggml_is_contiguous(ids) ? ids : ggml_cont(ctx, ids), 1, routes * rows);
         ggml_tensor* inputs = b->ne[1] == 1 ? ggml_repeat_4d(ctx, b, b->ne[0], routes, rows, 1)
             : ggml_is_contiguous(b) ? b : ggml_cont(ctx, b);
-        ggml_tensor* r = ggml_mul_mat_id(ctx, as, ggml_reshape_3d(ctx, inputs, b->ne[0], 1, routes * rows), flat_ids);
+        ggml_tensor* r = tsg_mul_mat_id(ctx, as, ggml_reshape_3d(ctx, inputs, b->ne[0], 1, routes * rows), flat_ids);
         return ggml_reshape_3d(ctx, r, r->ne[0], routes, rows);
     }
 
@@ -1115,7 +1117,7 @@ namespace
             else if ((T <= tsg::host_moe_tier_max_rows(*tier) || tsg::host_moe_tier_takes_prompt(*tier, hm))
                 && tier->num_experts == hm.num_experts && tier->count >= hm.n_used
                 && tier->type[0] == hm.gate_type && tier->type[1] == hm.up_type && tier->type[2] == hm.down_type)
-                hot = tsg::host_moe_build_hot_part(ctx, hm, hm.moe_in, *tier, ggml_mul_mat_id,
+                hot = tsg::host_moe_build_hot_part(ctx, hm, hm.moe_in, *tier, tsg_mul_mat_id,
                     T >= 2 && T <= TSG_PRECISION_DECODE_COLUMNS ? overlap_routes : 0, nullptr, &overlap_wait);
         }
         // Strata's read-ahead (srcs 6 and 7: the next offloaded layer's router and gate stack): that router applied
@@ -1132,7 +1134,7 @@ namespace
             if (hm.tsm_hot != nullptr && tsg::moe_tier_prefetch_k() > 0)
                 if (tsg::MoeHotTier* next_tier = tsg::moe_hot_tier_find(next_gate->data))
                     if (next_tier->cpu_visible && next_tier->count > next_tier->fixed && next_tier->num_experts == hm.num_experts)
-                        hm.pred_next = boundary(ggml_mul_mat(ctx, next_router->tensor, hm.moe_in));   // [experts, T]
+                        hm.pred_next = boundary(tsg_mul_mat(ctx, next_router->tensor, hm.moe_in));   // [experts, T]
         }
         g->host_moe.push_back(hm);
         g->host_moe_holds.emplace_back(keep_logits, hold_ids);
@@ -1206,10 +1208,10 @@ namespace
         if (!ggml_is_contiguous(keys))
             keys = k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16 ? ggml_cont(ctx, keys) : ggml_cast(ctx, keys, GGML_TYPE_F32);
         ggml_tensor* queries = ggml_reshape_3d(ctx, ggml_is_contiguous(q) ? q : ggml_cont(ctx, q), E, H * T, S);
-        ggml_tensor* scores = ggml_relu(ctx, ggml_mul_mat(ctx, keys, queries));                             // [KV, H*T, S]
+        ggml_tensor* scores = ggml_relu(ctx, tsg_mul_mat(ctx, keys, queries));                             // [KV, H*T, S]
         scores = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, scores, KV, H, T, S), 1, 0, 2, 3));  // [H, KV, T, S]
         ggml_tensor* weights = ggml_reshape_4d(ctx, ggml_is_contiguous(w) ? w : ggml_cont(ctx, w), H, 1, T, S);
-        ggml_tensor* summed = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, scores, weights), KV, T, 1, S);        // [KV, T, 1, S]
+        ggml_tensor* summed = ggml_reshape_4d(ctx, tsg_mul_mat(ctx, scores, weights), KV, T, 1, S);        // [KV, T, 1, S]
         return ggml_add(ctx, summed, ggml_cast(ctx, mask, GGML_TYPE_F32));
     }
 
@@ -1313,7 +1315,7 @@ namespace
         warn_once(said, "HcPre with hc = " + std::to_string(hc) + " runs as a batched product over the streams (a transposed copy "
                   "of x): this backend has no ggml_dsv4_hc_pre kernel for the operands");
         ggml_tensor* xt = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));                     // [hc, n_embd, n]
-        ggml_tensor* out = ggml_mul_mat(ctx, xt, ggml_reshape_3d(ctx, ggml_is_contiguous(w) ? w : ggml_cont(ctx, w), hc, 1, n));
+        ggml_tensor* out = tsg_mul_mat(ctx, xt, ggml_reshape_3d(ctx, ggml_is_contiguous(w) ? w : ggml_cont(ctx, w), hc, 1, n));
         return ggml_reshape_2d(ctx, out, e, n);
     }
 
@@ -1351,7 +1353,7 @@ namespace
         if (comb == nullptr) return ggml_add(ctx, outer, residual);
         ggml_tensor* rt = ggml_cont(ctx, ggml_permute(ctx, residual, 1, 0, 2, 3));              // [hc (src), e, n]
         ggml_tensor* ct = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, comb, 1, 0, 2, 3)), hc, 1, hc * n);   // [src, 1, dst + hc t]
-        ggml_tensor* mixed = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, rt, ct), e, hc, n);         // [e, 1, dst + hc t] -> [e, hc, n]
+        ggml_tensor* mixed = ggml_reshape_3d(ctx, tsg_mul_mat(ctx, rt, ct), e, hc, n);         // [e, 1, dst + hc t] -> [e, hc, n]
         return ggml_add(ctx, outer, mixed);
     }
 
@@ -1596,7 +1598,7 @@ namespace
             ggml_tensor* x = xs->src[0];
             if (!tsg::metal_wide_int8_enabled(graph_backend(g)) || !tsg::metal_wide_int8_takes(w, x, g->wide_routes.min_rows))
                 return nullptr;
-            return ggml_mul_mat(g->ctx, w, x);
+            return tsg_mul_mat(g->ctx, w, x);
         }
 #endif
 #if defined(TSG_GGML_USE_CUDA)
@@ -1612,7 +1614,7 @@ namespace
         if (params[1] != 0.0f || params[0] * s != 1.0f) return nullptr;
         ggml_tensor* x = xs->src[0];
         if (!tsg::h3_q4k_gemm_takes(w, x) || !ggml_is_contiguous(w) || x->nb[0] != sizeof(float)) return nullptr;
-        return ggml_mul_mat(g->ctx, w, x);
+        return tsg_mul_mat(g->ctx, w, x);
 #else
         (void) g; (void) product; (void) s;
         return nullptr;
@@ -2311,7 +2313,7 @@ namespace
                                             static_cast<int>(ipar(2, 0)), static_cast<int>(ipar(3, 0)), static_cast<int>(ipar(4, 1)),
                                             static_cast<int>(ipar(5, 1)), true,
                                             kernel->type == GGML_TYPE_F16 ? GGML_TYPE_F16 : GGML_TYPE_F32);   // [IC KH KW, OW, OH, N]
-            ggml_tensor* y = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, cols, cols->ne[0], cols->ne[3] * cols->ne[2] * cols->ne[1]),
+            ggml_tensor* y = tsg_mul_mat(ctx, ggml_reshape_2d(ctx, cols, cols->ne[0], cols->ne[3] * cols->ne[2] * cols->ne[1]),
                                           ggml_reshape_2d(ctx, kernel, kernel->ne[0] * kernel->ne[1] * kernel->ne[2], kernel->ne[3]));
             y = ggml_reshape_4d(ctx, y, cols->ne[1], cols->ne[2], cols->ne[3], kernel->ne[3]);   // [OW, OH, N, OC]
             return ggml_cont(ctx, ggml_permute(ctx, y, 0, 1, 3, 2));                             // [OW, OH, OC, N]
@@ -2428,7 +2430,7 @@ namespace
         ggml_context* ctx = g->ctx;
         ggml_tensor* kf = ggml_cast(ctx, k, GGML_TYPE_F32);                                  // [D, N, Hk, B]
         ggml_tensor* vt = ggml_cont(ctx, ggml_transpose(ctx, ggml_cast(ctx, v, GGML_TYPE_F32)));   // [N, Dv, Hv, B]
-        ggml_tensor* scores = ggml_mul_mat(ctx, kf, ggml_is_contiguous(q) ? q : ggml_cont(ctx, q));   // [N, T, H, B]
+        ggml_tensor* scores = tsg_mul_mat(ctx, kf, ggml_is_contiguous(q) ? q : ggml_cont(ctx, q));   // [N, T, H, B]
         ggml_tensor* m = mask;
         if (m != nullptr && m->ne[0] != k->ne[1])
             m = ggml_cont(ctx, ggml_view_4d(ctx, m, k->ne[1], m->ne[1], m->ne[2], m->ne[3], m->nb[1], m->nb[2], m->nb[3], 0));
@@ -2436,7 +2438,7 @@ namespace
             m = ggml_cont(ctx, m);
         ggml_tensor* probs = ggml_soft_max_ext(ctx, scores, m, scale, 0.0f);
         if (sinks != nullptr) ggml_soft_max_add_sinks(probs, sinks);
-        ggml_tensor* out = ggml_mul_mat(ctx, vt, probs);                                     // [Dv, T, H, B]
+        ggml_tensor* out = tsg_mul_mat(ctx, vt, probs);                                     // [Dv, T, H, B]
         return ggml_cont(ctx, ggml_permute(ctx, out, 0, 2, 1, 3));                           // [Dv, H, T, B]: flash attention's layout
     }
 
@@ -4549,7 +4551,7 @@ namespace
             if (blocked(gu) && blocked(down))
             {
                 if (!tsg::h3_int8_swiglu_ffn_takes(gu, down, x)) return false;
-                ggml_tensor* gv = ggml_mul_mat(ctx, gu, x);
+                ggml_tensor* gv = tsg_mul_mat(ctx, gu, x);
                 if (b1 != nullptr) gv = ggml_add(ctx, gv, b1);
                 mm = tsg::h3_fused_node(ctx, down->ne[1], gv->ne[1], { down, gv, nullptr }, narrow);
                 if (b2 != nullptr) mm = ggml_add(ctx, mm, b2);
@@ -4564,7 +4566,7 @@ namespace
                 if (g->modulations_unserved || !tsg::h3_cublas_matmul_enabled() || tsg::h3_f32_products_enabled()
                     || x->ne[1] < tsg::h3_cublas_min_rows())
                     return false;
-                ggml_tensor* gv = ggml_mul_mat(ctx, gu, x);
+                ggml_tensor* gv = tsg_mul_mat(ctx, gu, x);
                 if (b1 != nullptr) gv = ggml_add(ctx, gv, b1);
                 mm = tsg::h3_fused_node(ctx, down->ne[1], gv->ne[1], { down, gv, nullptr }, narrow);
             }
@@ -4885,9 +4887,9 @@ namespace
             U = U == nullptr ? u : ggml_concat(ctx, U, u, 1);
         }
         if (w->type != GGML_TYPE_F32) U = ggml_cpy(ctx, U, ggml_new_tensor_2d(ctx, w->type, R, N));
-        ggml_tensor* shrunk = ggml_mul_mat(ctx, D, x);   // [R, T]
+        ggml_tensor* shrunk = tsg_mul_mat(ctx, D, x);   // [R, T]
         ggml_prec_set_acc(shrunk, GGML_PREC_F32);
-        ggml_tensor* y = ggml_mul_mat(ctx, ggml_concat(ctx, w, U, 0), ggml_concat(ctx, x, shrunk, 0));
+        ggml_tensor* y = tsg_mul_mat(ctx, ggml_concat(ctx, w, U, 0), ggml_concat(ctx, x, shrunk, 0));
         results = { y };
         return true;
 #else
@@ -5532,10 +5534,12 @@ namespace
         // ggml-cuda's fusions (the routed experts' weighted sum, its top-k MoE and GLU products) on a family's request
         // (GraphProgram.BackendFusions): the backend's optimizer hook asks for the allocation dependencies that keep a fused
         // kernel's inputs apart from its output; without them a prompt step's allocator reused the route weights' memory for
-        // the sum and the fusion declined (its memory-range check). It reorders nothing unless GGML_CUDA_GRAPH_OPT=1.
+        // the sum and the fusion declined (its memory-range check). It reorders nothing unless GGML_CUDA_GRAPH_OPT=1. Since
+        // ggml 1.3 it also asks for scheduler scratch: a fused RMS_NORM -> MUL writes its rows as q8_1 there for the
+        // decode-size quantized products that read them, which then skip their own quantization.
         else if (g->backend_fusions && g_backend_type == BACKEND_TYPE_CUDA && g->host_moe.empty()
                  && graph_backend(g) != nullptr)
-            tsg_optimize_graph_with_alloc_dependencies(graph_backend(g), g->ctx, g->graph);
+            tsg_optimize_graph_with_alloc_dependencies(graph_backend(g), g->ctx, g->graph, &g->optimizer_storage);
         // Otherwise ggml-metal still fuses the graph's chains when it encodes them, and runs independent neighbours
         // concurrently: without the fusions' allocation dependencies the allocator hands a fused kernel's input to a
         // concurrent node (Qwen3.6-35B-A3B decoded two different texts in alternate runs on an M5 Pro).

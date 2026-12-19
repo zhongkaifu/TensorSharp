@@ -59,9 +59,10 @@ fi
 printf '%s\n' "${cuda_version}"
 CHECK_GB10_CUDA
 
-# Keep the unmodified upstream pin on the precision-aware MMQ API used by our Q8 kernels.
-# ggml v1.1.1 (bb877c0c), the release the other release builds fetch by default;
-# the native sources need its ggml_top_k_mask.
+# Unmodified upstream ggml at its newest release, as every build takes it (eng/fetch-ggml.sh). The release
+# workflow resolves the release on the runner and passes its commit as GGML_REF, so a new release also
+# invalidates the native layer below and the build is held to that commit; a tag or commit pins another one.
+ARG GGML_REF=latest-release
 ENV DOTNET_ROOT=/usr/share/dotnet \
     DOTNET_RUNNING_IN_CONTAINER=true \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 \
@@ -72,7 +73,7 @@ ENV DOTNET_ROOT=/usr/share/dotnet \
     TENSORSHARP_GGML_NATIVE_CUDA_ARCHITECTURES=121a-real \
     TENSORSHARP_CUDA_ARCH=compute_121 \
     TENSORSHARP_CUDNN=OFF \
-    TENSORSHARP_GGML_GIT_REF=bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4 \
+    TENSORSHARP_GGML_GIT_REF=${GGML_REF} \
     TENSORSHARP_GGML_NO_UPDATE=1
 
 ARG GGML_BUILD_JOBS=2
@@ -87,7 +88,9 @@ COPY --from=source /eng/fetch-ggml.sh /eng/fetch-cudnn.sh /eng/fetch-vulkan-tool
 RUN bash TensorSharp.GGML.Native/build-linux.sh --cuda --no-vulkan -DGGML_NATIVE=OFF \
         -DTENSORSHARP_GGML_NATIVE_ENABLE_NCCL=OFF \
         -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
-    && test "$(git -C ExternalProjects/ggml rev-parse HEAD)" = "${TENSORSHARP_GGML_GIT_REF}" \
+    && { [[ ! "${TENSORSHARP_GGML_GIT_REF}" =~ ^[0-9a-f]{40}$ ]] \
+         || test "$(git -C ExternalProjects/ggml rev-parse HEAD)" = "${TENSORSHARP_GGML_GIT_REF}"; } \
+    && git -C ExternalProjects/ggml rev-parse HEAD > ExternalProjects/ggml.commit \
     && test -z "$(git -C ExternalProjects/ggml status --porcelain)" \
     && test -s TensorSharp.GGML.Native/build/libGgmlOps.so
 
@@ -97,7 +100,7 @@ LABEL org.opencontainers.image.title="TensorSharp GB10 build environment" \
     org.opencontainers.image.revision=${SOURCE_REVISION}
 RUN : "${SOURCE_REVISION:?Pass --build-arg SOURCE_REVISION with the checkout revision (and -dirty for local edits).}" \
     && printf 'TensorSharp source: %s\nGGML source: %s\nGPU targets: %s / %s\n' \
-        "${SOURCE_REVISION}" "${TENSORSHARP_GGML_GIT_REF}" \
+        "${SOURCE_REVISION}" "$(cat ExternalProjects/ggml.commit) (${TENSORSHARP_GGML_GIT_REF})" \
         "${TENSORSHARP_GGML_NATIVE_CUDA_ARCHITECTURES}" "${TENSORSHARP_CUDA_ARCH}" \
     && dotnet --version
 

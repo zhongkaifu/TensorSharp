@@ -527,8 +527,8 @@ static int df_inject_one(
             lt.ring_k = ggml_new_tensor_3d(ctx, static_cast<ggml_type>(ring_dtype), head_dim, ring_rows, num_kv_heads);
             lt.ring_v = ggml_new_tensor_3d(ctx, static_cast<ggml_type>(ring_dtype), head_dim, ring_rows, num_kv_heads);
 
-            ggml_tensor* k = df_scaled(ctx, ggml_mul_mat(ctx, lt.k_w, g), scales, 6 + 9 * l + 1);                 // [kv_dim, n]
-            ggml_tensor* v = df_scaled(ctx, ggml_mul_mat(ctx, lt.v_w, g), scales, 6 + 9 * l + 2);
+            ggml_tensor* k = df_scaled(ctx, tsg_mul_mat(ctx, lt.k_w, g), scales, 6 + 9 * l + 1);                 // [kv_dim, n]
+            ggml_tensor* v = df_scaled(ctx, tsg_mul_mat(ctx, lt.v_w, g), scales, 6 + 9 * l + 2);
             ggml_tensor* k3 = ggml_reshape_3d(ctx, k, head_dim, num_kv_heads, n_rows);
             ggml_tensor* v3 = ggml_reshape_3d(ctx, v, head_dim, num_kv_heads, n_rows);
             k3 = ggml_mul(ctx, ggml_rms_norm(ctx, k3, eps), lt.k_norm_w);
@@ -1021,7 +1021,7 @@ static int df_draft_block(
             ggml_tensor* attn_conv_coef = nullptr;
             if (use_conv)
             {
-                attn_conv_coef = df_scaled(ctx, ggml_mul_mat(ctx, lt.attn_conv_proj, h), scales, 6 + 9 * l + 7);   // [2*taps*G, b]
+                attn_conv_coef = df_scaled(ctx, tsg_mul_mat(ctx, lt.attn_conv_proj, h), scales, 6 + 9 * l + 7);   // [2*taps*G, b]
                 h = conv_all_taps
                     ? df_grouped_conv_views(ctx, h, attn_conv_coef, lt.attn_conv_base, 0, conv_taps, conv_num_groups,
                                             conv_group_size, hidden_size, b)
@@ -1030,9 +1030,9 @@ static int df_draft_block(
                                     conv_shift.data(), conv_mask.data());
             }
 
-            ggml_tensor* q = df_scaled(ctx, ggml_mul_mat(ctx, lt.q_w, h), scales, 6 + 9 * l + 0);
-            ggml_tensor* k = df_scaled(ctx, ggml_mul_mat(ctx, lt.k_w, h), scales, 6 + 9 * l + 1);
-            ggml_tensor* v = df_scaled(ctx, ggml_mul_mat(ctx, lt.v_w, h), scales, 6 + 9 * l + 2);
+            ggml_tensor* q = df_scaled(ctx, tsg_mul_mat(ctx, lt.q_w, h), scales, 6 + 9 * l + 0);
+            ggml_tensor* k = df_scaled(ctx, tsg_mul_mat(ctx, lt.k_w, h), scales, 6 + 9 * l + 1);
+            ggml_tensor* v = df_scaled(ctx, tsg_mul_mat(ctx, lt.v_w, h), scales, 6 + 9 * l + 2);
 
             ggml_tensor* q3 = ggml_reshape_3d(ctx, q, head_dim, num_heads, b);
             ggml_tensor* k3 = ggml_reshape_3d(ctx, k, head_dim, num_kv_heads, b);
@@ -1068,7 +1068,7 @@ static int df_draft_block(
                 kq_scale, 0.0f, 0.0f, nullptr, GGML_PREC_F32);
             attn_flat = ggml_reshape_2d(ctx, fa, q_dim, b);
 
-            ggml_tensor* attn_out = df_scaled(ctx, ggml_mul_mat(ctx, lt.o_w, attn_flat), scales, 6 + 9 * l + 3);
+            ggml_tensor* attn_out = df_scaled(ctx, tsg_mul_mat(ctx, lt.o_w, attn_flat), scales, 6 + 9 * l + 3);
             if (use_conv)
             {
                 attn_out = conv_all_taps
@@ -1084,7 +1084,7 @@ static int df_draft_block(
             ggml_tensor* ffn_conv_coef = nullptr;
             if (use_conv)
             {
-                ffn_conv_coef = df_scaled(ctx, ggml_mul_mat(ctx, lt.ffn_conv_proj, fh), scales, 6 + 9 * l + 8);
+                ffn_conv_coef = df_scaled(ctx, tsg_mul_mat(ctx, lt.ffn_conv_proj, fh), scales, 6 + 9 * l + 8);
                 fh = conv_all_taps
                     ? df_grouped_conv_views(ctx, fh, ffn_conv_coef, lt.ffn_conv_base, 0, conv_taps, conv_num_groups,
                                             conv_group_size, hidden_size, b)
@@ -1092,8 +1092,8 @@ static int df_draft_block(
                                      conv_taps, conv_num_groups, conv_group_size, hidden_size, b,
                                      conv_shift.data(), conv_mask.data());
             }
-            ggml_tensor* gate = df_scaled(ctx, ggml_mul_mat(ctx, lt.gate_w, fh), scales, 6 + 9 * l + 4);
-            ggml_tensor* up   = df_scaled(ctx, ggml_mul_mat(ctx, lt.up_w, fh), scales, 6 + 9 * l + 5);
+            ggml_tensor* gate = df_scaled(ctx, tsg_mul_mat(ctx, lt.gate_w, fh), scales, 6 + 9 * l + 4);
+            ggml_tensor* up   = df_scaled(ctx, tsg_mul_mat(ctx, lt.up_w, fh), scales, 6 + 9 * l + 5);
             ggml_tensor* act  = ggml_mul(ctx, ggml_silu(ctx, gate), up);
             ggml_tensor* down = df_scaled(ctx, tsg::unnormalized_mul_mat(ctx, lt.down_w, act), scales, 6 + 9 * l + 6);
             if (use_conv)
@@ -1119,7 +1119,7 @@ static int df_draft_block(
         {
             // The graph ends at the final rows and the selector's hidden projection; tsm::df_tail_run reads them.
             ggml_tensor* pred_h = ggml_view_2d(ctx, cur, hidden_size, gamma, cur->nb[1], cur->nb[1]);
-            tail_ph = df_scaled(ctx, ggml_mul_mat(ctx, sel_hidden_t, pred_h), scales, 3);   // [r, gamma]
+            tail_ph = df_scaled(ctx, tsg_mul_mat(ctx, sel_hidden_t, pred_h), scales, 3);   // [r, gamma]
             tail_h = cur;
             ggml_set_output(tail_h);
             ggml_set_output(tail_ph);
@@ -1129,7 +1129,7 @@ static int df_draft_block(
             // Only the gamma PROPOSAL rows reach the head; row 0 is the anchor's
             // own prediction, which the selector never consumes.
             ggml_tensor* pred_h = ggml_view_2d(ctx, cur, hidden_size, gamma, cur->nb[1], cur->nb[1]);
-            ggml_tensor* sel_logits = df_scaled(ctx, ggml_mul_mat(ctx, lm_head_t, pred_h), scales, 2);        // [vocab, gamma]
+            ggml_tensor* sel_logits = df_scaled(ctx, tsg_mul_mat(ctx, lm_head_t, pred_h), scales, 2);        // [vocab, gamma]
             sel_cand = ggml_top_k(ctx, sel_logits, sel_top_k);                     // [k, gamma] I32
             if (!backend_supports_op(sel_cand))
             {
@@ -1157,7 +1157,7 @@ static int df_draft_block(
                     sel_logit_softcap);
             }
 
-            ggml_tensor* ph = df_scaled(ctx, ggml_mul_mat(ctx, sel_hidden_t, pred_h), scales, 3);             // [r, gamma]
+            ggml_tensor* ph = df_scaled(ctx, tsg_mul_mat(ctx, sel_hidden_t, pred_h), scales, 3);             // [r, gamma]
             ggml_tensor* cand_flat = ggml_reshape_1d(ctx, sel_cand, static_cast<std::int64_t>(sel_top_k) * gamma);
             ggml_tensor* keys = df_scaled(ctx, ggml_get_rows(ctx, sel_succ_t, cand_flat), scales, 5);         // [r, k*gamma]
             ggml_tensor* keys3 = ggml_reshape_3d(ctx, keys, sel_rank, sel_top_k, gamma);
@@ -1169,7 +1169,7 @@ static int df_draft_block(
             ggml_tensor* ph0 = ggml_view_2d(ctx, ph, sel_rank, 1, ph->nb[1], 0);
             ggml_tensor* m0 = ggml_mul(ctx, a0, ph0);                              // [r, 1]
             ggml_tensor* keys0 = ggml_view_2d(ctx, keys3, sel_rank, sel_top_k, keys3->nb[1], 0);
-            sel_s0 = ggml_add(ctx, ggml_mul_mat(ctx, keys0, m0),
+            sel_s0 = ggml_add(ctx, tsg_mul_mat(ctx, keys0, m0),
                               ggml_view_2d(ctx, unary_kg, sel_top_k, 1, unary_kg->nb[1], 0));
             ggml_set_output(sel_s0);                                               // [k, 1]
 
@@ -1188,7 +1188,7 @@ static int df_draft_block(
                                                       keys3->nb[1], keys3->nb[2], keys3->nb[2]);
                 // [k(candidate), k(predecessor), gamma-1] -- candidate fastest, which
                 // is the row the host walk scans.
-                sel_scores = ggml_mul_mat(ctx, keys_rest, m);
+                sel_scores = tsg_mul_mat(ctx, keys_rest, m);
                 ggml_tensor* u_rest = ggml_view_3d(ctx, unary_kg, sel_top_k, 1, gamma - 1,
                                                    unary_kg->nb[1], unary_kg->nb[2], unary_kg->nb[2]);
                 sel_scores = ggml_add(ctx, sel_scores, u_rest);
@@ -1198,7 +1198,7 @@ static int df_draft_block(
 
         // The TARGET's LM head, with NEITHER logit_scale NOR the tanh softcap:
         // llama.cpp's dflash graph ends at build_lora_mm(output, cur).
-        ggml_tensor* logits = use_selector ? nullptr : df_scaled(ctx, ggml_mul_mat(ctx, lm_head_t, cur), scales, 2);        // [vocab, b]
+        ggml_tensor* logits = use_selector ? nullptr : df_scaled(ctx, tsg_mul_mat(ctx, lm_head_t, cur), scales, 2);        // [vocab, b]
         // Softmax on device: argmax is invariant under it, and the winning
         // probability IS the confidence the executor multiplies cumulatively.
         ggml_tensor* probs = use_selector ? nullptr : ggml_soft_max(ctx, logits);

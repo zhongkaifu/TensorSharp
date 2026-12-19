@@ -3,6 +3,7 @@
 #include "ggml_ops_matmul_precision.h"
 #include "ggml_ops_precision_policy.h"
 #include "ggml_ops_dsv4_fused.h"
+#include "ggml_ops_scaled_products.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #ifdef TSG_GGML_USE_CUDA
@@ -51,7 +52,7 @@ static void check(ggml_backend_t allocator, ggml_backend_t backend, const test_c
     ggml_tensor * output;
     if (!c.precise || c.convert)
     {
-        output = c.indexed ? ggml_mul_mat_id(ctx, a.tensor, activation, ids.tensor) : ggml_mul_mat(ctx, a.tensor, activation);
+        output = c.indexed ? tsg_mul_mat_id(ctx, a.tensor, activation, ids.tensor) : tsg_mul_mat(ctx, a.tensor, activation);
         if (c.precise) tsg_matmul_require_f32(ctx, output);
     }
     else output = c.indexed ? tsg_matmul_id_f32(ctx, a.tensor, activation, ids.tensor) : tsg_matmul_f32(ctx, a.tensor, activation);

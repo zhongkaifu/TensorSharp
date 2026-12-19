@@ -168,7 +168,7 @@ struct encoder {
             (w->ne[1] < 8192 || x->ne[1] <= 256);
         auto * blas = x->ne[1] >= 32 && !tiled ? cpu_blas.get() : nullptr;
         auto * y = gemma2 && ggml_backend_is_cpu(backend) && cpu_float_linears ? cpu_matmul(ctx, w, x, 1, blas) : nullptr;
-        if (!y) y = ggml_mul_mat(ctx, w, x);
+        if (!y) y = tsg_mul_mat(ctx, w, x);
         if (auto * bias = find(name + ".bias")) y = ggml_add(ctx, y, bias);
         return y;
     }
@@ -270,12 +270,12 @@ struct encoder {
         auto * fa = ggml_flash_attn_ext(ctx, q, kh, vh, mask, scale, 0.0f, 0.0f);
         ggml_prec_set_acc(fa, GGML_PREC_F32);
         if (ggml_backend_supports_op(backend, fa)) return ggml_reshape_2d(ctx, fa, attention_dim, length * batch);
-        auto * scores = ggml_mul_mat(ctx, k, q);
+        auto * scores = tsg_mul_mat(ctx, k, q);
         g.attention_profile_nodes.insert(scores);
         auto * mask_f32 = mask ? ggml_cast(ctx, mask, GGML_TYPE_F32) : nullptr;
         scores = ggml_soft_max_ext(ctx, scores, mask_f32, scale, 0.0f);
         g.attention_profile_nodes.insert(scores);
-        auto * out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, v)), scores);
+        auto * out = tsg_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, v)), scores);
         g.attention_profile_nodes.insert(out);
         return ggml_cont_2d(ctx, ggml_permute(ctx, out, 0, 2, 1, 3), attention_dim, length * batch);
     }
@@ -498,7 +498,7 @@ struct encoder {
                 ggml_new_tensor_3d(ctx, GGML_TYPE_F32, length, 1, batch);
             ggml_set_input(g->mean_weights);
             auto * rows = packed ? x : ggml_reshape_3d(ctx, x, dim, length, batch);
-            x = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, rows)), g->mean_weights), dim, sequences);
+            x = ggml_reshape_2d(ctx, tsg_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, rows)), g->mean_weights), dim, sequences);
         }
         // The final linear projection commutes with mean pooling. Projecting
         // one sentence vector avoids the per-token 512 x 768 multiplication.
@@ -958,7 +958,7 @@ std::unique_ptr<encoder> load(const char * path, const char * backend_name, int 
                 auto * probe_weight = ggml_dup_tensor(probe_ctx, tensor);
                 probe_weight->buffer = probe_buffer;
                 auto * input = ggml_new_tensor_2d(probe_ctx, GGML_TYPE_F32, tensor->ne[0], 16);
-                auto * op = ggml_mul_mat(probe_ctx, probe_weight, input);
+                auto * op = tsg_mul_mat(probe_ctx, probe_weight, input);
                 const bool supported = ggml_backend_dev_supports_op(device, op);
                 ggml_backend_buffer_free(probe_buffer); ggml_free(probe_ctx);
                 if (!supported) continue;

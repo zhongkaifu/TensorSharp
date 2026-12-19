@@ -8,7 +8,7 @@
 // aborted the process). An ordinal the runtime itself returned (cudaGetDevice, cudaPointerGetAttributes) is already a
 // GPU's and is used as it is.
 
-#include "ggml-cuda/common.cuh"
+#include "tsg_cuda_ggml_common.cuh"
 
 // The CUDA runtime ordinal of the GPU behind ggml-cuda device `device`. An index ggml does not know is returned as it is,
 // so the runtime call it reaches reports it.

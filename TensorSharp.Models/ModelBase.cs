@@ -531,7 +531,11 @@ namespace TensorSharp.Models
             _ownsGgmlContext = session.OwnsNativeContext;
             if (LayerSplitGroup == null) _tpGroup = session.TensorParallelGroup ?? _tpGroup;
             Console.WriteLine($"Backend: {backend}");
-            if (IsGgmlBackend) EnterLiveGgmlModels();
+            if (IsGgmlBackend)
+            {
+                Console.WriteLine($"Native: {GgmlBasicOps.GgmlRevision()}");
+                EnterLiveGgmlModels();
+            }
             ApplyNvfp4PromptActivations(_allocator);
             if (backend == BackendType.Cuda && DistributedControlGroup is { } cudaGroup)
                 for (int r = 1; r < cudaGroup.Degree; r++)
