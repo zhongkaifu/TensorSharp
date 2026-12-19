@@ -778,19 +778,38 @@ The pass/fail verdicts are the same in every arm.
 **Exact greedy text on `ggml_cuda`.** `TS_GGML_ROW_INVARIANT_DECODE=1` makes every
 row of a verify window (and of a batched decode step) the one-row decode step's
 row, bit for bit, so greedy speculative text is plain greedy text whatever the
-drafts (see the [variable's row](env_var_feature_matrix.md) for what it changes).
-ggml-cuda picks a product's, a token's experts' and an attention's kernels by the
-step's rows, and each rounds its own way: a quantized product's columns take the
-one-column mat-vec, a two-warp mat-vec from five columns, few-row MMQ from 3 to 6
-columns over rows of 2,048 values or more and MMQ from nine; a token's experts take
-the one-token mat-vec alone and a warp a token beside others; an attention's tiles
-and key splits follow its query rows from 3 to 5 rows on. The mode computes a
-window's rows with the one-row step's arithmetic and leaves the one-row step as
-fast as it was. Past a matrix's one-layout width that arithmetic is a mat-vec where
-ggml takes tensor cores, so it costs the verify: a synthetic 16-layer Q4_K Qwen3.5
-on an A40 verified 2 / 4 / 8 / 16 rows in 1.80 / 2.63 / 4.38 / 9.8 ms against
-1.75 / 1.96 / 2.16 / 3.2 (the one-row step 1.60 against 1.58 ms). It is off by
-default.
+drafts, with the exceptions below (see the [variable's row](env_var_feature_matrix.md)
+for what it changes). ggml-cuda picks a product's, a token's experts' and an
+attention's kernels by the step's rows, and each rounds its own way: a quantized
+product's columns take the one-column mat-vec, a two-warp mat-vec from five
+columns, few-row MMQ from 3 to 6 columns over rows of 2,048 values or more and MMQ
+from nine; a token's experts take the one-token mat-vec alone and a warp a token
+beside others; an attention's tiles and key splits follow its query rows from 3 to
+5 rows on. The mode computes a window's rows with the one-row step's arithmetic and
+leaves the one-row step about as fast as it was. Past a matrix's one-layout width
+that arithmetic is a mat-vec where ggml takes tensor cores, so it costs the verify:
+on an A40, Qwen4-35B-A3B UD-Q4_K_XL verified 2 / 4 / 8 / 16 rows in 13.7 / 18.2 /
+33.1 / 62.2 ms against 12.7 / 16.1 / 22.0 / 28.2 ms (the one-row step 10.5 ms in
+both modes), and Gemma 4 E4B Q8_0 in 12.6 / 14.3 / 29.2 / 62.2 ms against 11.9 /
+12.8 / 14.7 / 18.7 ms (the one-row step 11.5 against 11.3 ms). Speculative decoding
+paid for it with 13% fewer tokens per second for Qwen4-35B-A3B with DFlash2 (four
+drafts), 9 to 19% for Gemma 4 with eight n-gram drafts, and 1 to 4% with three.
+
+In return, every verify row on both models matched its one-row step bit for bit
+(without the mode no row of 96 did), and 160-token greedy text matched plain greedy
+text on every prompt with DFlash2 and with n-gram drafts, where without it three of
+four and two of four prompts parted. The exceptions:
+
+- With Qwen4-35B-A3B's MTP head one prompt of three still parted at the same token
+  in both modes, at the first row of a verify window. Teacher-forced verify windows
+  of two to four rows, kept whole or in part, do not reproduce it.
+- Prompt steps are not covered. Prompts prefilled together in one step round apart
+  from prompts prefilled alone, so requests admitted in the same step can still part
+  from their lone runs; their decode steps no longer make them part.
+- The mode's one-row step keeps the norm's weight multiply unfused, so its greedy
+  text can differ from the default one-row step's.
+
+It is off by default.
 
 ## Rejection on a recurrent trunk
 
