@@ -46,6 +46,11 @@ namespace TensorSharp.Models
         internal static bool ExpertTiersEnabled()
             => Environment.GetEnvironmentVariable("TS_MOE_HOT_TIER") is not "0";
 
+        /// <summary><c>TS_MOE_HOT_TIER=1</c>: the automatic plan keeps the tier where it would otherwise take whole layers
+        /// (ggml_metal when most layers fit whole).</summary>
+        internal static bool ExpertTiersForced()
+            => Environment.GetEnvironmentVariable("TS_MOE_HOT_TIER") is "1";
+
         internal static long? ExpertTierBudgetOverride(string value)
             => double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double gb)
                && gb >= 0 && gb < 1e6 ? (long)(gb * 1e9) : null;

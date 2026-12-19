@@ -1525,6 +1525,114 @@ namespace
         }
     }
 
+    // The same on a discrete ggml_vulkan device (tsg::vulkan_queued_transfers), its transfers queued on the backend's own
+    // command buffer through pinned memory (the device's host buffer type): the operands read behind the stretch before the
+    // node and waited for with it, the result written in front of the stretch after it (ggml_backend_vk_graph_compute opens
+    // every graph with a full barrier). One wait a node where there were four: the stretch's, an idle synchronize, and the
+    // synchronous read and write on fences of their own. The same bytes and CPU code, so the same results. DeepSeek V4.1
+    // rounds every layer's key (QuantRound) on the host at each step. A layout ggml-vulkan's asynchronous copies do not take
+    // runs the synchronous way.
+    namespace
+    {
+        struct OwnedNodeIo
+        {
+            std::mutex mutex;
+            ggml_backend_t backend = nullptr;
+            ggml_backend_buffer_t buffer = nullptr;
+            std::size_t size = 0;
+        };
+        OwnedNodeIo g_owned_node_io;
+
+        // ggml-vulkan frees its pinned allocations with its static instance at exit, after the device: free ours first.
+        void owned_node_io_free_at_exit()
+        {
+            std::unique_lock<std::mutex> lock(g_owned_node_io.mutex, std::try_to_lock);
+            if (!lock.owns_lock()) return;
+            if (g_owned_node_io.buffer != nullptr) ggml_backend_buffer_free(g_owned_node_io.buffer);
+            g_owned_node_io.buffer = nullptr;
+            g_owned_node_io.size = 0;
+            g_owned_node_io.backend = nullptr;
+        }
+
+        std::size_t owned_io_round(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+    }
+
+    bool owned_node_host_run_queued(ggml_tensor* node, void* ctx)
+    {
+        auto* backend = static_cast<ggml_backend_t>(ctx);
+        ggml_backend_buffer_type_t device_buft = ggml_backend_get_default_buffer_type(backend);
+        auto takes = [device_buft](const ggml_tensor* t) {
+            const ggml_tensor* b = t->view_src != nullptr ? t->view_src : t;
+            return b->buffer != nullptr && t->data != nullptr && ggml_backend_buffer_get_type(b->buffer) == device_buft;
+        };
+        bool queued = takes(node);
+        std::size_t need = owned_io_round(ggml_nbytes(node));
+        for (int i = 0; i < GGML_MAX_SRC && node->src[i] != nullptr; i++)
+        {
+            queued = queued && takes(node->src[i]) && ggml_is_contiguous(node->src[i]);
+            need += owned_io_round(ggml_nbytes(node->src[i]));
+        }
+        // Not queued: the stretch before it was submitted without a wait (the offload is queued), so wait for it first.
+        auto synchronous = [&] { tsg::sync_backend(backend); return owned_node_host_run(node, nullptr); };
+        if (!queued || tsg::host_moe_seam_fault(tsg::kSeamFaultPinnedUnavailable)) return synchronous();
+        try
+        {
+            std::lock_guard<std::mutex> lock(g_owned_node_io.mutex);
+            OwnedNodeIo& io = g_owned_node_io;
+            if (io.buffer == nullptr || io.size < need || io.backend != backend)
+            {
+                // Nothing queued may still read the arena: the last node's result copy waits in front of a stretch.
+                if (io.backend != nullptr) tsg::sync_backend(io.backend);
+                if (io.buffer != nullptr) ggml_backend_buffer_free(io.buffer);
+                io.buffer = nullptr;
+                io.size = 0;
+                io.backend = nullptr;
+                ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+                if (host_buft == nullptr) return synchronous();
+                static std::once_flag s_exit;
+                std::call_once(s_exit, [] { std::atexit(owned_node_io_free_at_exit); });
+                io.buffer = ggml_backend_buft_alloc_buffer(host_buft, std::max<std::size_t>(need, 1u << 20));
+                // ggml-vulkan falls back to an ordinary CPU buffer when it cannot pin: its copies would stage and wait.
+                if (io.buffer != nullptr && ggml_backend_buffer_get_type(io.buffer) != host_buft)
+                {
+                    ggml_backend_buffer_free(io.buffer);
+                    io.buffer = nullptr;
+                }
+                if (io.buffer == nullptr) return synchronous();
+                io.size = ggml_backend_buffer_get_size(io.buffer);
+                io.backend = backend;
+            }
+            auto* base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(io.buffer));
+            const auto* p = reinterpret_cast<const ggml_custom_op_params*>(node->op_params);
+            ggml_init_params params{ (GGML_MAX_SRC + 1) * ggml_tensor_overhead() + 256, nullptr, true };
+            ggml_context* host = ggml_init(params);
+            if (host == nullptr) throw std::runtime_error("no host memory for the node's copies");
+            struct Free { ggml_context* c; ~Free() { ggml_free(c); } } free_host{ host };
+            ggml_tensor* dst = ggml_new_tensor(host, node->type, GGML_MAX_DIMS, node->ne);
+            std::size_t offset = 0;
+            dst->data = base + offset;
+            offset += owned_io_round(ggml_nbytes(node));
+            for (int i = 0; i < GGML_MAX_SRC && node->src[i] != nullptr; i++)
+            {
+                const ggml_tensor* src = node->src[i];
+                ggml_tensor* copy = ggml_new_tensor(host, src->type, GGML_MAX_DIMS, src->ne);
+                copy->data = base + offset;
+                offset += owned_io_round(ggml_nbytes(src));
+                ggml_backend_tensor_get_async(backend, src, copy->data, 0, ggml_nbytes(src));
+                dst->src[i] = copy;
+            }
+            tsg::sync_backend(backend);   // the stretch before the node and the operands' reads
+            tsg_dsv4_fused_cpu(dst, 0, 1, p->userdata);
+            ggml_backend_tensor_set_async(backend, node, dst->data, 0, ggml_nbytes(node));
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            set_last_error(std::string("graph builder: an owned node on the host failed: ") + e.what());
+            return false;
+        }
+    }
+
 #if defined(TSG_GGML_USE_METAL)
     bool owned_node_metal_run(ggml_tensor* node, void* backend)
     {
@@ -1540,7 +1648,8 @@ namespace
 
     // The owned nodes of a graph on ggml_metal or ggml_vulkan, as a NodeOffload: ggml runs the stretches between them;
     // ggml_metal queues each node's kernel behind the stretch before it (no wait; `finish` waits for the last one),
-    // ggml_vulkan waits and runs the node on the host. Also the host-MoE segments' offload (host_moe_execute_segments).
+    // ggml_vulkan runs the node on the host: on a discrete device behind the stretch before it, with its transfers queued
+    // (owned_node_host_run_queued), else after waiting. Also the host-MoE segments' offload (host_moe_execute_segments).
     tsg::NodeOffload owned_offload(ggml_backend_t backend)
     {
         tsg::NodeOffload offload;
@@ -1555,7 +1664,13 @@ namespace
             return offload;
         }
 #endif
-        (void) backend;
+        if (tsg::vulkan_queued_transfers(backend))
+        {
+            offload.run = owned_node_host_run_queued;
+            offload.ctx = backend;
+            offload.queued = true;
+            return offload;
+        }
         offload.run = owned_node_host_run;
         offload.queued = false;
         return offload;

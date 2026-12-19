@@ -34,18 +34,18 @@ public sealed class Qwen4ExpCudaPlacementTests
     }
 
     [Fact]
-    public void Plan_HostCacheHoldsTieredExpertsOnlyWithinTheRoomPastTheHeadroom()
+    public void Plan_HostCacheHoldsHostExpertsOnlyWithinTheRoomPastTheHeadroom()
     {
         // 55 GiB available (a 55 GB cgroup): 47 GiB of room past the 8 GiB the rest of the process takes.
         Assert.True(ExpertPlacementPlanner.HostCacheHoldsExperts(16 * GiB, 55 * GiB, out long room));
         Assert.Equal(47 * GiB, room);
         Assert.True(ExpertPlacementPlanner.HostCacheHoldsExperts(47 * GiB, 55 * GiB, out _));
-        // DeepSeek V4.1 GSQ-RCO IQ2_XXS's tiered plan on an A40 leaves 93 GiB of experts on the host.
+        // DeepSeek V4.1 GSQ-RCO IQ2_XXS's 31 whole host layers on an A40: 93 GiB of experts.
         Assert.False(ExpertPlacementPlanner.HostCacheHoldsExperts(93 * GiB, 55 * GiB, out room));
         Assert.Equal(47 * GiB, room);
         Assert.False(ExpertPlacementPlanner.HostCacheHoldsExperts(1, 4 * GiB, out room));
         Assert.Equal(0, room);
-        // An unknown reading leaves the plan as it was.
+        // An unknown reading: they fit.
         Assert.True(ExpertPlacementPlanner.HostCacheHoldsExperts(93 * GiB, 0, out room));
         Assert.Equal(0, room);
     }

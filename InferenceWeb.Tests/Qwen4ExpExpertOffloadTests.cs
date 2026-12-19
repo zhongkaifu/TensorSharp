@@ -784,6 +784,79 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             allowExplainedTies: true);
     }
 
+    /// <summary>An adaptive swap copies its incoming expert from the source on the seam's critical path, so it takes only an
+    /// expert whose source pages are all in memory: one the page cache dropped would be read from disk there (DeepSeek V4.1's
+    /// 9.1 MB experts at 25 ms a swap on a SATA disk). With every source reading as evicted (the SwapSourceEvicted fault) the
+    /// same 96 steps make no swap, count each one left out, and answer bit for bit as fixed slots do; with the sources in
+    /// memory they swap (AdaptiveSlots_FollowTheRoutesAndStillAnswerAsTheAccelerator_Cuda).</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void AdaptiveSwapsLeaveOutExpertsWhoseSourceIsNotInMemory_Cuda() => AdaptiveSwapsNeedResidentSources(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void AdaptiveSwapsLeaveOutExpertsWhoseSourceIsNotInMemory_Vulkan() => AdaptiveSwapsNeedResidentSources(BackendType.GgmlVulkan);
+
+    private void AdaptiveSwapsNeedResidentSources(BackendType backend)
+    {
+        int[] steps = Enumerable.Range(0, 96).Select(i => 40 + (i * 7) % 5).ToArray();
+        void Register(ModelBase model)
+        {
+            var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
+            Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 4, 0));
+        }
+        float[][] fixedRows = Run(backend, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, Register, null);
+        long[] before = GgmlBasicOps.MoeOffloadCounters(), resident, evictedCounts;
+        float[][] adaptive, evicted, waited = null;
+        long waitedSwaps = 0;
+        using (var env = new NativeEnvScope())
+        {
+            env.Set("TS_MOE_TIER_ADAPT", "1");
+            adaptive = Run(backend, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, Register, null);
+            resident = GgmlBasicOps.MoeOffloadCounters();
+            if (backend == BackendType.GgmlVulkan)
+            {
+                // A discrete Vulkan device queues the swaps' copies through pinned memory (host_moe_seam_set); without it
+                // they are synchronous writes. The same swaps, the same bytes.
+                GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.PinnedUnavailable, int.MaxValue);
+                try
+                {
+                    waited = Run(backend, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, Register, null);
+                }
+                finally
+                {
+                    GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.PinnedUnavailable, 0);
+                }
+                long[] afterWaited = GgmlBasicOps.MoeOffloadCounters();
+                waitedSwaps = afterWaited[4] - resident[4];
+                resident = afterWaited;
+            }
+            GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.SwapSourceEvicted, int.MaxValue);
+            try
+            {
+                evicted = Run(backend, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, Register, null);
+            }
+            finally
+            {
+                GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.SwapSourceEvicted, 0);
+            }
+            evictedCounts = GgmlBasicOps.MoeOffloadCounters();
+        }
+        long swaps = resident[4] - before[4], swapsEvicted = evictedCounts[4] - resident[4];
+        long leftOut = evictedCounts[12] - resident[12];
+        _output.WriteLine($"{backend}: sources in memory {swaps} swaps; sources evicted {swapsEvicted} swaps, {leftOut} left out");
+        Assert.True(swaps > 0, "the steps made no swap with their sources in memory: the test no longer reaches the case");
+        if (waited != null)
+        {
+            _output.WriteLine($"{backend}: synchronous swap copies {waitedSwaps} swaps");
+            Assert.Equal(swaps - waitedSwaps, waitedSwaps);
+            for (int i = 0; i < adaptive.Length; i++)
+                Assert.True(adaptive[i].AsSpan().SequenceEqual(waited[i]), $"row {i}: queued and synchronous swap copies differ");
+        }
+        Assert.Equal(0, swapsEvicted);
+        Assert.True(leftOut > 0, "no swap was counted as left out");
+        for (int i = 0; i < fixedRows.Length; i++)
+            Assert.True(fixedRows[i].AsSpan().SequenceEqual(evicted[i]), $"row {i}: the run whose swaps were all left out differs from fixed slots");
+    }
+
     /// <summary>A discrete-VRAM layer plan has no host seam on its resident layers, so a profile built
     /// from the seams alone never covers the model and the next load could never tier it. While
     /// recording, the resident layers' graphs hand their router ids to the same counters: every MoE

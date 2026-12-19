@@ -532,39 +532,29 @@ namespace TensorSharp.Models
                 return;
             long vram = 0;
             for (int l = n - resident; l < n; l++) vram += layerBytes[l];
-            // Discrete ggml_vulkan: a tier keeps every layer's most-routed experts and leaves the host the rest, which a host whose
-            // page cache cannot hold them reads from disk at every token; whole layers leave the host the most-routed experts of
-            // theirs too, which stay cached. DeepSeek V4.1 GSQ-RCO IQ2_XXS on an A40 in a 55 GB cgroup (93 GiB of host experts
-            // either way): the tiered plan read 180-660 MB a decode token from disk against 86-115 MB and decoded 3.0-3.1
-            // against 3.75-3.95 tok/s; with the whole-layer prompt conveyor its prompts are within ~20% of the tier's (text_short
-            // TTFT 27 s against 25, an 8K prompt 104 s against 84). Not ggml_cuda: on the same host and model its tiered plan won
-            // everything (ABBA x3: decode 9.55 against 5.30 tok/s, text_short TTFT 17.4 against 44.1 s, an 8K prompt 48 against
-            // 162 s), so the host's memory leaves its plan as it was.
-            long hostExperts = allExperts - vram;
-            string why = null;
-            if (_backend == BackendType.GgmlVulkan
-                && !ExpertPlacementPlanner.HostCacheHoldsExperts(hostExperts, HostMemoryAvailableForTests.Value ?? MappedTableWarm.HostMemoryAvailable(),
-                    out long room))
-            {
-                WholeLayersForHostMemory = (hostExperts, room);
-                why = $"a tiered plan would leave {Gb(hostExperts)} of experts on the host, past the {Gb(room)} its page cache can "
-                    + "hold, so whole layers run there";
-                // Whole layers keep beside their experts what a serving step holds, not the tier plan's fixed graph scratch
-                // and 1/16 headroom (WholeLayerReserveBytes).
-                if (!forcedResident)
-                {
-                    long reserve = WholeLayerReserveBytes(total);
-                    resident = PlanCudaDeviceExpertLayers(layerBytes, pending, free, reserve, 0, scratchBytes: 0);
-                    why += $" ({resident} layers stay on the device beside {Gb(pending)} of other weights and caches and a "
-                        + $"{Gb(reserve)} reserve)";
-                    if (resident >= n)
-                        return;
-                }
-                // An explicit offload records the routing; so does this one (the profile a larger host's tiers rank by).
-                AttachRoutingProfile(Config.Architecture, _numExperts);
-            }
-            else if (TryPlanExpertTiers(vram, long.MaxValue, unified: false))
+            // A tier of the resident layers' bytes, on a discrete ggml_vulkan device as on ggml_cuda, whatever the host's page cache
+            // holds. A tier leaves the host the long tail of every layer's routes, which a host that cannot cache its experts
+            // reads from disk, so from 9e420d1d to 6498b856 that host took whole layers on Vulkan; once the tier's adaptive swaps
+            // took only resident experts and copied them on the device's copy engine (6498b856), the tier won there too: DeepSeek
+            // V4.1 GSQ-RCO IQ2_XXS on an A40 in a 55 GB cgroup (100 GB of host experts either way), ABBA x3, tiered against
+            // whole layers: decode 5.85 against 4.05 tok/s median (five tiered passes of six above every whole-layer pass),
+            // text_short TTFT 22.9 against 27.1 s, an 8K prompt 76.6 against 102.0 s, four 8K prompts at once 165-170 against
+            // 225 s (8.2-8.5 against 6.0-6.2 tok/s aggregate, 4 of 4 served).
+            if (TryPlanExpertTiers(vram, long.MaxValue, unified: false))
                 return;
+            // Whole layers (tiers off, or no routing profile yet: this load records one) on a discrete ggml_vulkan device keep
+            // beside their experts what a serving step holds, not the tier plan's fixed graph scratch and 1/16 headroom
+            // (WholeLayerReserveBytes).
+            string why = null;
+            if (DiscreteGgmlVulkan && !forcedResident)
+            {
+                long reserve = WholeLayerReserveBytes(total);
+                resident = PlanCudaDeviceExpertLayers(layerBytes, pending, free, reserve, 0, scratchBytes: 0);
+                why = $"{Math.Min(resident, n)} layers stay on the device beside {Gb(pending)} of other weights and caches and a "
+                    + $"{Gb(reserve)} reserve";
+                if (resident >= n)
+                    return;
+            }
             _expertOnHost = new bool[n];
             for (int l = 0; l < n - resident; l++) _expertOnHost[l] = _moeLayer[l];
             ReportExpertPlacement("planned", $"{(_backend == BackendType.GgmlVulkan ? "Vulkan" : "CUDA")} free {Gb(free)}"
@@ -572,8 +562,8 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
-        /// Whole host layers (no tiers) whose routed experts the host's page cache cannot hold - the automatic plan's whole
-        /// layers for the host's memory, or an explicit <c>--n-cpu-moe</c> - on a discrete ggml_vulkan device: their prompt-width
+        /// Whole host layers (no tiers) whose routed experts the host's page cache cannot hold - an explicit <c>--n-cpu-moe</c>,
+        /// or the automatic plan's whole layers where it takes no tier - on a discrete ggml_vulkan device: their prompt-width
         /// spans stream each routed expert to the device once through the prompt conveyor, read with many preads in flight
         /// (GgmlBasicOps.MoeWholeLayerPromptStacks). DeepSeek V4.1 GSQ-RCO IQ2_XXS on an A40 in a 55 GB cgroup, 31 whole host
         /// layers (100.2 GB of experts), ABBA x3: an 8K prompt 220 -> 104 s, a 1,948-token one 59.3 -> 27.4 s. Where the cache
@@ -625,10 +615,6 @@ namespace TensorSharp.Models
         /// <summary>Tests: the trailing MoE layers whose experts the device holds, in place of the plan's sizing to the device's
         /// free memory (<see cref="PlanCuda"/>).</summary>
         internal static readonly System.Threading.AsyncLocal<int?> PlanResidentExpertLayersForTests = new();
-
-        /// <summary>Set when <see cref="PlanCuda"/> took whole host layers on a discrete ggml_vulkan device because the host's page
-        /// cache cannot hold the experts a tiered plan would leave there: those bytes and the cache's room.</summary>
-        internal (long HostExpertBytes, long RoomBytes)? WholeLayersForHostMemory { get; private set; }
 
         /// <summary>Tests: whether each layer's routed experts run on the host (null: no plan offloaded any).</summary>
         internal bool[] ExpertOnHostForTests => _expertOnHost;
@@ -896,7 +882,7 @@ namespace TensorSharp.Models
                 return;
             // A tier puts a host seam in every MoE layer; whole layers only where offloaded. With nearly every layer
             // resident the whole-layer plan wins, with most offloaded the tier (TS_MOE_HOT_TIER=1 / =0 force either).
-            bool preferLayers = Environment.GetEnvironmentVariable("TS_MOE_HOT_TIER") is not "1" && (long)onDevice * 100 >= (long)n * 85;
+            bool preferLayers = !ExpertTiersForced() && (long)onDevice * 100 >= (long)n * 85;
             if (!preferLayers && TryPlanExpertTiers(layerPlanBytes, deviceExpertBytes, unified: true))
                 return;
             // Offload the FIRST layers (llama.cpp's --n-cpu-moe order): a token ends on the accelerator.
@@ -938,7 +924,8 @@ namespace TensorSharp.Models
                 _recordingDeviceRoutes = true;
                 Console.WriteLine($"[moe-offload] {Config.Architecture} (profiling): no routing profile covers this model yet " +
                     $"({_routingProfilePath}); this load keeps the layer plan and records every layer's routing, so a later load " +
-                    $"keeps each layer's most-routed experts in VRAM once {MoeRoutingProfile.MinimumRoutesPerLayer:N0} routes a layer are recorded.");
+                    $"keeps each layer's most-routed experts in VRAM once the busiest layer has {MoeRoutingProfile.MinimumRoutesPerLayer:N0} routes " +
+                    $"and every layer {MoeRoutingProfile.MinimumRoutesPerExpert} a routed expert.");
                 return false;
             }
             if (!profiled)
