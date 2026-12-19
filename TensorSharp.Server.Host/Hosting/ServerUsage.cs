@@ -274,6 +274,12 @@ namespace TensorSharp.Server.Host.Hosting
             }),
             ("Context window", new[]
             {
+                new OptionHelp(TensorSharp.Models.ContextWindowOption.Flag + " <N>",
+                    "Context window to allocate, in tokens, overriding the length the GGUF advertises (llama.cpp's --ctx-size). " +
+                    "Set, it is a hard limit: honoured when the caches plus one prompt step fit, refused at load with the " +
+                    "numbers when they do not. Default: the advertised length as a ceiling, capped to what the devices hold " +
+                    "after the weights load. Wins over the MAX_CONTEXT env var, which means the same.",
+                    TensorSharp.Models.ContextWindowOption.Flag + " 262144"),
                 new OptionHelp(ContextCompactionOptions.Flag + " <" + ContextCompactionOptions.Values + ">",
                     "What happens when a conversation no longer fits the model's context window. 'summarize' " +
                     "(default) has the model write a handoff summary of the oldest part, as Codex's compaction does, " +

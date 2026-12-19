@@ -1153,8 +1153,9 @@ namespace TensorSharp.Models
 
         // Native loaders use the same predicate as the resolver when deciding
         // whether the operator explicitly opted out of a device-safe default.
+        // MAX_CONTEXT, or --max-context, which the hosts publish as MAX_CONTEXT (ContextWindowOption).
         internal static int? ReadConfiguredContextOverride() =>
-            int.TryParse(Environment.GetEnvironmentVariable("MAX_CONTEXT"), out int context) && context > 0
+            int.TryParse(Environment.GetEnvironmentVariable(ContextWindowOption.EnvironmentVariable), out int context) && context > 0
                 ? context : null;
 
         internal static int ResolveConfiguredContextLength(
