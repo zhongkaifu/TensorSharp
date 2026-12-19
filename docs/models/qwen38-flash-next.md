@@ -227,8 +227,9 @@ See [Agent Skills](../agent_skills.md) for execution and sandbox configuration.
 
 Because the family renders tool declarations and has this parser, it is also
 eligible, on the server, for [sub-agent delegation](../multi_agent.md), which is
-on by default on the chat paths and does not depend on skills or `--code-exec`.
-`--no-multi-agent` (or `multi_agent: false` in a request) turns it off; the CLI
+on by default in the Web UI's chat (an API request asks for it with `multi_agent: true`)
+and does not depend on skills or `--code-exec`. `--no-multi-agent` (or
+`multi_agent: false` in a Web UI request) turns it off; the CLI
 has no sub-agents. No delegation results are published for this family.
 
 Reusable checks:

@@ -133,8 +133,8 @@ XML 参数按工具声明的 schema 解析：字符串 `123`、`true` 与 JSON �
 执行与沙箱配置见 [Agent Skills](../agent_skills.md)。
 
 由于该系列会渲染工具声明并带有这个解析器，它在服务端也可以使用
-[子智能体委派](../multi_agent.md)（在对话路径上默认开启，与 skills 和 `--code-exec` 无关）。
-`--no-multi-agent`（或请求中的 `multi_agent: false`）可将其关闭；CLI 没有子智能体。
+[子智能体委派](../multi_agent.md)（在 Web UI 对话中默认开启，API 请求用 `multi_agent: true` 要求；与 skills 和 `--code-exec` 无关）。
+`--no-multi-agent`（或 Web UI 请求中的 `multi_agent: false`）可将其关闭；CLI 没有子智能体。
 该系列没有发布任何委派相关的实测结果。
 
 可复用验证脚本：`eng/validation/validate-qwen38-tool-calls.py` 检查通用 API 的

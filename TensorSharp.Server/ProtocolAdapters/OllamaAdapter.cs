@@ -408,13 +408,12 @@ public sealed class OllamaAdapter
             return;
         }
 
-        // A client with tools of its own runs the tool loop; this host adds its own
-        // tools to such a request only when it asks for them.
-        bool clientRunsToolLoop = SkillRequestPlan.ClientRunsToolLoop(ollamaTools, messages);
+        // An API request gets this host's own tools (skills, the shell, sub-agents, MCP servers) only when
+        // it asks for them, with or without tools of its own (SkillRequestPlan.Create's hostToolsOnRequestOnly).
         bool? requestedDiscovery = SkillSelectionParser.ParseDiscovery(body);
         using RequestWorkspaceLease? workspaceLease = RequestWorkspaceLease.Acquire(
             _workspaces, _codeRunner, _svc.Architecture, allowTools: !toolsDisabled
-                && (!clientRunsToolLoop || SkillRequestPlan.ClientRequestsSkills(requestedSkills, requestedDiscovery)));
+                && SkillRequestPlan.ClientRequestsSkills(requestedSkills, requestedDiscovery));
 
         var skillPlan = SkillRequestPlan.Create(
             _skills, requestedSkills, requestedDiscovery, ollamaTools,
@@ -422,7 +421,7 @@ public sealed class OllamaAdapter
             workspace: workspaceLease?.Workspace, logger: ollamaLogger,
             multiAgent: SkillSelectionParser.ParseMultiAgent(body),
             mcpServers: SkillSelectionParser.ParseMcpServers(body), knowledge: knowledge.Scope,
-            clientRunsToolLoop: clientRunsToolLoop);
+            hostToolsOnRequestOnly: true);
         // An append-only stream: the loop's parsers stream as the adapter's own parser does. A whole
         // reply: a round cut short reads as its stream would, as the adapter's own parse does.
         if (skillPlan != null)

@@ -408,24 +408,6 @@ public sealed class ClientToolLoopCompatibilityTests : IDisposable
 
     // ---- the host's tools and a client's tool loop ------------------------
 
-    [Fact]
-    public void ClientRunsToolLoop_IsDeclaredToolsOrToolHistory()
-    {
-        var plain = new List<ChatMessage> { new() { Role = "user", Content = "hi" } };
-        var history = new List<ChatMessage>
-        {
-            new() { Role = "user", Content = "read it" },
-            new() { Role = "assistant", ToolCalls = new List<ToolCall> { new() { Name = "read" } } },
-            new() { Role = "tool", Content = "contents" },
-        };
-
-        Assert.True(SkillRequestPlan.ClientRunsToolLoop(ReadTool, plain));
-        Assert.True(SkillRequestPlan.ClientRunsToolLoop(null, history));
-        Assert.True(SkillRequestPlan.ClientRunsToolLoop(new List<ToolFunction>(), history));
-        Assert.False(SkillRequestPlan.ClientRunsToolLoop(null, plain));
-        Assert.False(SkillRequestPlan.ClientRunsToolLoop(new List<ToolFunction>(), plain));
-    }
-
     private (SkillRegistry Registry, ServerHostingOptions Options) SkillsHost(params string[] extraArgs)
     {
         string skills = Path.Combine(_root, "skills");
@@ -441,60 +423,71 @@ public sealed class ClientToolLoopCompatibilityTests : IDisposable
         return (registry, options);
     }
 
-    private static SkillRequestPlan Plan(SkillRegistry registry, ServerHostingOptions options, bool clientLoop,
-        IReadOnlyList<string> skills = null, bool? discovery = null, bool? multiAgent = null)
+    // An API request (hostToolsOnRequestOnly) is planned the same with or without tools of its own: the
+    // client-loop rule of issue #285 became the rule for every API request (PC Watch, 2026-12-14). The Web UI
+    // (hostToolsOnRequestOnly false) keeps the host's tools.
+    private static SkillRequestPlan Plan(SkillRegistry registry, ServerHostingOptions options, bool onRequestOnly,
+        IReadOnlyList<string> skills = null, bool? discovery = null, bool? multiAgent = null, bool clientTools = true)
     {
-        SkillRequestPlan plan = SkillRequestPlan.Create(registry, skills, discovery, ReadTool, "qwen35", 32768, options,
-            out IReadOnlyList<string> unknown, multiAgent: multiAgent, clientRunsToolLoop: clientLoop);
+        SkillRequestPlan plan = SkillRequestPlan.Create(registry, skills, discovery, clientTools ? ReadTool : null, "qwen35",
+            32768, options, out IReadOnlyList<string> unknown, multiAgent: multiAgent, hostToolsOnRequestOnly: onRequestOnly);
         Assert.Empty(unknown);
         return plan;
     }
 
-    [Fact]
-    public void AClientToolLoop_GetsNoneOfTheHostsTools()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnApiRequest_GetsNoneOfTheHostsTools(bool clientTools)
     {
         var (registry, options) = SkillsHost();
 
-        Assert.Null(Plan(registry, options, clientLoop: true));
+        Assert.Null(Plan(registry, options, onRequestOnly: true, clientTools: clientTools));
     }
 
-    [Fact]
-    public void AClientToolLoop_DoesNotInheritTheOperatorsSkillSelection()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnApiRequest_DoesNotInheritTheOperatorsSkillSelection(bool clientTools)
     {
         var (registry, options) = SkillsHost("--skill", "acme");
 
-        Assert.Null(Plan(registry, options, clientLoop: true));
-        Assert.Contains(Plan(registry, options, clientLoop: false).Selected, s => s.Id == "acme");
+        Assert.Null(Plan(registry, options, onRequestOnly: true, clientTools: clientTools));
+        Assert.Contains(Plan(registry, options, onRequestOnly: false, clientTools: clientTools).Selected, s => s.Id == "acme");
     }
 
-    [Fact]
-    public void AClientToolLoop_GetsWhatItAsksFor()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnApiRequest_GetsWhatItAsksFor(bool clientTools)
     {
         var (registry, options) = SkillsHost();
 
-        SkillRequestPlan discovered = Plan(registry, options, clientLoop: true, discovery: true);
+        SkillRequestPlan discovered = Plan(registry, options, onRequestOnly: true, discovery: true, clientTools: clientTools);
         Assert.Contains(discovered.Tools, t => SkillTools.IsSkillTool(t.Name));
-        Assert.Contains(discovered.Tools, t => t.Name == "read");
+        Assert.Equal(clientTools, discovered.Tools.Any(t => t.Name == "read"));
         Assert.DoesNotContain(discovered.Tools, t => MultiAgentTools.IsTool(t.Name));
 
-        SkillRequestPlan named = Plan(registry, options, clientLoop: true, skills: new[] { "acme" });
+        SkillRequestPlan named = Plan(registry, options, onRequestOnly: true, skills: new[] { "acme" }, clientTools: clientTools);
         Assert.Contains(named.Selected, s => s.Id == "acme");
         Assert.Empty(named.Prompt.Catalog);
 
-        SkillRequestPlan delegated = Plan(registry, options, clientLoop: true, multiAgent: true);
+        SkillRequestPlan delegated = Plan(registry, options, onRequestOnly: true, multiAgent: true, clientTools: clientTools);
         Assert.Contains(delegated.Tools, t => MultiAgentTools.IsTool(t.Name));
         Assert.DoesNotContain(delegated.Tools, t => SkillTools.IsSkillTool(t.Name));
     }
 
-    [Fact]
-    public void WithoutAClientToolLoop_TheHostsToolsAreMergedAsBefore()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheWebUi_GetsTheHostsToolsAsBefore(bool clientTools)
     {
         var (registry, options) = SkillsHost();
 
-        SkillRequestPlan plan = Plan(registry, options, clientLoop: false);
+        SkillRequestPlan plan = Plan(registry, options, onRequestOnly: false, clientTools: clientTools);
         Assert.Contains(plan.Tools, t => SkillTools.IsSkillTool(t.Name));
         Assert.Contains(plan.Tools, t => MultiAgentTools.IsTool(t.Name));
-        Assert.Contains(plan.Tools, t => t.Name == "read");
+        Assert.Equal(clientTools, plan.Tools.Any(t => t.Name == "read"));
     }
 
     // ---- warm-up log lines -------------------------------------------------
