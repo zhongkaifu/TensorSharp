@@ -1073,7 +1073,17 @@ namespace TensorSharp.Models
                 // reservation grew by a few dozen tokens became 32K cells, twice the memory and the upload.
                 capacity = AlignedSlotCapacity(Math.Min(capacity, (long)required + SlotGrowthHeadroomTokens));
             }
-            if (TryGrowSlotOnDevice(slot, capacity)) return;
+            bool grown;
+            try { grown = TryGrowSlotOnDevice(slot, capacity); }
+            catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+            {
+                // The copy's graph found no device memory (nothing changed: the grown caches were disposed). The cached graphs
+                // and kept arenas are what a step can do without: freed, the growth is tried once more, and a second failure is
+                // the caller's (a request that has run nothing waits, EnsureSequenceSlotHere).
+                FreeGraphMemory();
+                grown = TryGrowSlotOnDevice(slot, capacity);
+            }
+            if (grown) return;
             // On a device this model manages the grown caches' room is made first, or the growth fails with what holds the
             // device: running out part way left a request failed with CUDA error 2 (issue #376).
             if (DeviceRoomManaged) EnsureRoomToGrow(slot, capacity);
@@ -1286,6 +1296,7 @@ namespace TensorSharp.Models
             }
             _slots.Remove(requestId);
             _fittedReservations?.Remove(requestId);
+            _slotsPrepared?.Remove(requestId);
             _memoryPromptStepCaps?.Remove(requestId);
             RecycleSlot(slot);
             LogDeviceHoldings($"{requestId} released");
@@ -1319,6 +1330,7 @@ namespace TensorSharp.Models
             _retainedSlots.Add(key, Retained(slot));
             _slots.Remove(requestId);
             _fittedReservations?.Remove(requestId);
+            _slotsPrepared?.Remove(requestId);
             _memoryPromptStepCaps?.Remove(requestId);
             return true;
         }
@@ -1397,6 +1409,7 @@ namespace TensorSharp.Models
             _spareBuild = null;
             _slots = _retainedSlots = null;
             _fittedReservations = null;
+            _slotsPrepared = null;
             _memoryPromptStepCaps = null;
             ClearGraphCache();
             _slotPool = null;
