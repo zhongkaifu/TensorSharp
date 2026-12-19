@@ -218,8 +218,9 @@ switch (args[0])
             Console.WriteLine(JsonSerializer.Serialize(new { rep, warm = rep == 0, decodeSeconds = elapsed, nonFinite, md5 }));
         }
         seconds.Sort();
+        // Rep 0 is the untimed warm-up, so --reps 1 times nothing: the median is null (System.Text.Json refuses NaN).
         json = JsonSerializer.Serialize(new { scenario = "vae-synth", backend = args[1], width, height, timed = seconds.Count,
-            medianSeconds = seconds.Count > 0 ? seconds[seconds.Count / 2] : double.NaN, peakWorkingSetMb = PeakMb() });
+            medianSeconds = seconds.Count > 0 ? seconds[seconds.Count / 2] : (double?)null, peakWorkingSetMb = PeakMb() });
         Console.WriteLine(json);
         GgmlBasicOps.ReleaseReuseComputeBuffers(); GgmlBasicOps.ClearHostBufferCache(); GgmlBasicOps.Shutdown();
         return 0;
