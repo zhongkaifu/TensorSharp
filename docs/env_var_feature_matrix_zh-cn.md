@@ -356,6 +356,7 @@ ggml_cuda 延迟注入读取它。批处理投机步在草稿模型以图程序�
 | `TS_SPEC_ADAPTIVE` | 投机解码（所有草稿器） | `0` 关闭成本调节器，于是起草不再与普通 baseline 做对比、也永远不会被暂停。用于 A/B 测量：调节器每一轮的 baseline 步骤都是普通 decode，它们并不免费 | 开 | 未注册 | 否 |
 | `TS_SPEC_TURNS` | 并发解码、目标模型没有批量验证时的投机解码 | `0` 从不轮流投机，`1` 在目标模型支持时总是轮流。轮流：一个序列在自己的 holder 上做单序列投机步（最多 64 步），其他序列等待，然后由最久未被服务的序列接手，而不是每个序列在批量步中各解一个 token。未设置时：由目标模型决定（`ISpeculativeTarget.SpecTurnsPreferred`；目前没有模型偏好轮流——`ggml_metal` 上的 Qwen 3.8 Flash Next 在其 arena 把注意力半层按槽位批量运行之前偏好轮流：M5 Pro、ISTA `Q2_0`，parallel_2 批量 38.4 tok/s，轮流 37.0-37.9；parallel_4 批量 44.7-44.9，轮流 38.1-39.7） | 关闭（由模型决定） | 未注册 | 否 |
 | `TS_GGML_LOG_DEBUG` | GGML 后端 | `1` 把 ggml 的 DEBUG 日志通道透传出来而不是丢弃。它承载 CUDA 后端的 "CUDA graph warmup complete" / "reset" 这两行，而这是唯一能看出一张图是否真的被 CUDA graph 捕获的途径 | 关 | 未注册 | 否 |
+| `TS_GGML_ROW_INVARIANT_DECODE` | 推测解码的 verify 窗口与批量 decode，`ggml_cuda` | `1` 让 2 到 64 行的一步（verify 窗口、多个序列的 decode 行）中的每一行都按该位置的单行 decode 步逐位相同地计算，使 greedy 推测解码与批量 greedy 解码的输出与普通 greedy 解码完全一致：量化矩阵的乘积超过其单一布局宽度时用 ggml-cuda 单列 mat-vec 的算术一次读完矩阵，浮点乘积逐行，每个 token 的专家作为单 token 的路由，注意力逐行调用 ggml-cuda 的单行 flash attention，decode 规模的步中 norm 与权重之后的 add / rope 不融合；drafter 的步保留 ggml 的 kernel。不开启时 verify 行与 decode 行的舍入不同（合成模型 logits 相差 1e-5 到 1e0，A40），greedy 推测文本可能在近似平局处与普通 greedy 文本分叉。代价：单行 decode 步在噪声内（合成 16 层 Q4_K Qwen3.5，A40：1.58 对 1.60 ms）；2 / 4 / 8 / 16 行的 verify 窗口关闭时 1.75 / 1.96 / 2.16 / 3.2 ms，开启时 1.80 / 2.63 / 4.38 / 9.8 ms（ggml 在这些宽度用 tensor core，本模式用 mat-vec 算术） | 关 | 未注册 | 否 |
 
 ## 矩阵外的 Muse Spark 开关
 

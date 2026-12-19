@@ -775,6 +775,23 @@ Elsewhere a near-tie can flip, because the multi-row verify is not row-invariant
 
 The pass/fail verdicts are the same in every arm.
 
+**Exact greedy text on `ggml_cuda`.** `TS_GGML_ROW_INVARIANT_DECODE=1` makes every
+row of a verify window (and of a batched decode step) the one-row decode step's
+row, bit for bit, so greedy speculative text is plain greedy text whatever the
+drafts (see the [variable's row](env_var_feature_matrix.md) for what it changes).
+ggml-cuda picks a product's, a token's experts' and an attention's kernels by the
+step's rows, and each rounds its own way: a quantized product's columns take the
+one-column mat-vec, a two-warp mat-vec from five columns, few-row MMQ from 3 to 6
+columns over rows of 2,048 values or more and MMQ from nine; a token's experts take
+the one-token mat-vec alone and a warp a token beside others; an attention's tiles
+and key splits follow its query rows from 3 to 5 rows on. The mode computes a
+window's rows with the one-row step's arithmetic and leaves the one-row step as
+fast as it was. Past a matrix's one-layout width that arithmetic is a mat-vec where
+ggml takes tensor cores, so it costs the verify: a synthetic 16-layer Q4_K Qwen3.5
+on an A40 verified 2 / 4 / 8 / 16 rows in 1.80 / 2.63 / 4.38 / 9.8 ms against
+1.75 / 1.96 / 2.16 / 3.2 (the one-row step 1.60 against 1.58 ms). It is off by
+default.
+
 ## Rejection on a recurrent trunk
 
 > **History.** The kernels and the caller this section describes (`ggml_ops_qwen35_verify.cpp`,
