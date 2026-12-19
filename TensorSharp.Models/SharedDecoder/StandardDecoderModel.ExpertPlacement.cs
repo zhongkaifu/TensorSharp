@@ -924,7 +924,8 @@ namespace TensorSharp.Models
                 _recordingDeviceRoutes = true;
                 Console.WriteLine($"[moe-offload] {Config.Architecture} (profiling): no routing profile covers this model yet " +
                     $"({_routingProfilePath}); this load keeps the layer plan and records every layer's routing, so a later load " +
-                    $"keeps each layer's most-routed experts in VRAM once {MoeRoutingProfile.MinimumRoutesPerLayer:N0} routes a layer are recorded.");
+                    $"keeps each layer's most-routed experts in VRAM once the busiest layer has {MoeRoutingProfile.MinimumRoutesPerLayer:N0} routes " +
+                    $"and every layer {MoeRoutingProfile.MinimumRoutesPerExpert} a routed expert.");
                 return false;
             }
             if (!profiled)
