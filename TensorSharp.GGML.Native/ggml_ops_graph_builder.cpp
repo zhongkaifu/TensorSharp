@@ -74,6 +74,7 @@ void tsg_cuda_byte_lookup(ggml_tensor* dst, ggml_backend_t backend);
 #include <thread>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(TSG_GGML_USE_METAL)
@@ -1136,6 +1137,10 @@ namespace
                     if (next_tier->cpu_visible && next_tier->count > next_tier->fixed && next_tier->num_experts == hm.num_experts)
                         hm.pred_next = boundary(tsg_mul_mat(ctx, next_router->tensor, hm.moe_in));   // [experts, T]
         }
+        // The program reads the layer's result through a tensor of this pause's own (moe_out is the shape's shared rows), so
+        // build() can tell a pause whose result nothing reads (drop_unread_host_moe). The view is a leaf over the same
+        // memory: the graph's nodes are those the shared rows had.
+        hm.result = hot != nullptr ? ggml_add(ctx, hm.moe_out, hot) : ggml_view_tensor(ctx, hm.moe_out);
         g->host_moe.push_back(hm);
         g->host_moe_holds.emplace_back(keep_logits, hold_ids);
         g->order.emplace_back(1, static_cast<int>(g->host_moe.size()) - 1);
@@ -1145,7 +1150,7 @@ namespace
             g->host_moe_holds.emplace_back(nullptr, nullptr);
             g->order.emplace_back(1, static_cast<int>(g->host_moe.size()) - 1);
         }
-        return hot != nullptr ? ggml_add(ctx, hm.moe_out, hot) : hm.moe_out;
+        return hm.result;
     }
 
     ggml_tensor* try_selected_attention(TsgGraph* g, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* mask,
@@ -2720,6 +2725,7 @@ namespace
             seg.device_inputs.push_back(hold);
         }
         seg.device_outputs = { idx, cnt, out };
+        seg.device_pure = true;   // the selection and the attention's output only
         seg.device_op = [qc, k, v, mask, mask_in, idx, cnt, out, t, n_cells, w, n_head, n_head_kv, scale, compact_picks]
             (ggml_backend_t backend)
         {
@@ -5304,6 +5310,8 @@ namespace
             g->skipped[static_cast<std::size_t>(results[i])] = 0;
         }
         seg.device_outputs = r.results;
+        // The hyper-connection kinds write their results only; the delta net also writes the layer's states.
+        seg.device_pure = r.kind != FUSED_DELTA_NET_PROMPT;
         g->host_moe.push_back(std::move(seg));
         g->host_moe_holds.emplace_back(nullptr, nullptr);
         g->order.emplace_back(1, static_cast<int>(g->host_moe.size()) - 1);
@@ -5550,8 +5558,118 @@ namespace
     }
 #endif
 
+    // Host-expert pauses whose result nothing reads: a step's last MoE layer when no output reads the stream past it (a prompt
+    // piece that is not its request's last, whose head the program leaves out; a piece before a row replay's start, which runs
+    // the later layers over one kept row for their caches). ggml leaves the device nodes only such a layer's result reaches out
+    // of the graph, but build() expanded every pause's boundary tensors in program order, so the seam ran anyway: every route
+    // on the host (its tier part, unreached, was not in the graph: "the tier part is not in the step's graph"), uploaded into
+    // rows no node read, after the device nodes that feed the pause alone (the layer's router, the stream into its FFN).
+    // Qwen3.8 Flash Next's layer 47 did so over the first 4,096 rows of every longer prompt, DeepSeek V4.1's layer 39 over
+    // YOCO's cut pieces; on ggml_metal a piece of up to 8 rows failed its step, its event seams enqueuing the unplaced tier
+    // part for tsm ("tsm: an unbound tensor"). Such pauses are dropped here, and so are the device operations (ggml_metal's
+    // prompt-width hyper-connection and selected-attention operations) that write nothing but outputs no one reads: on a
+    // hyper-connection model the last layer's scatter reads its FFN result, and it ran in the same pieces for nothing. Going
+    // backwards over the entries, an entry stays when an output, an effect, a state alias or an entry that stays reaches its
+    // result (what the expansions below reach), a pause with its overlap cut; a device operation that writes a state always
+    // stays. Not under tensor parallelism (every rank's seam is a summed partial, reduced whether read or not), nor where no
+    // entry would remain (the run keeps the graph's segmented path, which a ranked run decided before the build). Returns the
+    // pauses dropped (tsg::host_moe_seam_count(1) counts them too).
+    int drop_unread_host_moe(TsgGraph* g)
+    {
+        if (g->host_moe.empty() || !g->tp_partials.empty()) return 0;
+        std::unordered_set<const ggml_tensor*> reached;
+        std::vector<const ggml_tensor*> stack;
+        auto reach = [&](const ggml_tensor* t) {
+            if (t == nullptr || !reached.insert(t).second) return;
+            stack.push_back(t);
+            while (!stack.empty())
+            {
+                const ggml_tensor* node = stack.back();
+                stack.pop_back();
+                for (const ggml_tensor* src : node->src)
+                    if (src != nullptr && reached.insert(src).second) stack.push_back(src);
+                if (node->view_src != nullptr && reached.insert(node->view_src).second) stack.push_back(node->view_src);
+            }
+        };
+#if defined(TSG_GGML_USE_CUDA)
+        for (const auto& batch : g->gdn_batches)
+            for (int s = 0; s < batch.n; s++) reach(batch.leaf[s]);
+#endif
+        for (ggml_tensor* t : g->effects) reach(t);
+        for (const Output& o : g->outputs) reach(o.tensor);
+        for (const GreedyHead& h : g->greedy) { reach(h.values); reach(h.sums); }
+        for (const auto& a : g->aliases) { reach(a.node); reach(a.fallback); }
+        const std::size_t n = g->host_moe.size();
+        std::vector<char> keep(n, 1);
+        int dropped = 0, dropped_ops = 0;
+        for (std::size_t k = n; k-- > 0;)
+        {
+            const tsg::HostMoeSegment& hm = g->host_moe[k];
+            if (hm.io_wait) continue;   // an overlap cut goes with its pause
+            if (hm.device_op)
+            {
+                // A device operation that writes a state always runs; one that writes its outputs only, where they are read.
+                const bool read = !hm.device_pure || std::any_of(hm.device_outputs.begin(), hm.device_outputs.end(),
+                    [&](const ggml_tensor* t) { return reached.count(t) != 0; });
+                if (!read)
+                {
+                    keep[k] = 0;
+                    ++dropped_ops;
+                    continue;
+                }
+                for (const ggml_tensor* t : hm.device_inputs) reach(t);
+                continue;
+            }
+            const bool read = hm.result == nullptr || reached.count(hm.result) != 0;
+            if (k + 1 < n && g->host_moe[k + 1].io_wait) keep[k + 1] = read;
+            if (!read)
+            {
+                keep[k] = 0;
+                ++dropped;
+                continue;
+            }
+            const auto& [keep_logits, hold_ids] = g->host_moe_holds[k];
+            for (const ggml_tensor* t : { hm.moe_in, hm.weights, hm.up_scales, keep_logits, hm.sel_ids, hold_ids,
+                                          hm.pred_next, hm.verify_gpu })
+                reach(t);
+            for (const ggml_tensor* view : hm.hot_scale_views) reach(view);
+        }
+        if (dropped + dropped_ops == 0 || std::count(keep.begin(), keep.end(), 1) == 0) return 0;
+        std::vector<int> index(n, -1);
+        std::vector<tsg::HostMoeSegment> kept_moe;
+        std::vector<std::pair<ggml_tensor*, ggml_tensor*>> kept_holds;
+        for (std::size_t k = 0; k < n; ++k)
+        {
+            if (!keep[k])
+            {
+                static std::atomic<bool> s_noted{false};
+                const tsg::HostMoeSegment& hm = g->host_moe[k];
+                if (!hm.io_wait && !hm.device_op && !s_noted.exchange(true, std::memory_order_relaxed))
+                    std::fprintf(stderr, "[host-moe] graph builder: layer %d (%d rows): nothing reads the layer's result; "
+                        "its host-expert pause is dropped (noted once)\n", hm.layer, hm.seq_len);
+                continue;
+            }
+            // The read-ahead guesses the next pause's misses: none to read for one dropped.
+            if (k + 1 < n && !keep[k + 1]) g->host_moe[k].pred_next = nullptr;
+            index[k] = static_cast<int>(kept_moe.size());
+            kept_moe.push_back(std::move(g->host_moe[k]));
+            kept_holds.push_back(g->host_moe_holds[k]);
+        }
+        g->host_moe = std::move(kept_moe);
+        g->host_moe_holds = std::move(kept_holds);
+        std::vector<std::pair<int, int>> order;
+        order.reserve(g->order.size());
+        for (const auto& [kind, i] : g->order)
+            if (kind != 1) order.emplace_back(kind, i);
+            else if (index[static_cast<std::size_t>(i)] >= 0) order.emplace_back(kind, index[static_cast<std::size_t>(i)]);
+        g->order = std::move(order);
+        for (int i = 0; i < dropped; ++i) tsg::host_moe_seam_count(1);
+        return dropped;
+    }
+
     bool build(TsgGraph* g)
     {
+        drop_unread_host_moe(g);
 #if defined(TSG_GGML_USE_CUDA)
         if (g->uses_cuda_byte_lookup && (!g->host_moe.empty() || !g->tp_partials.empty()
                 || g->dit_regions != 0 || g->wide_token_products || g->fast_convs != 0))

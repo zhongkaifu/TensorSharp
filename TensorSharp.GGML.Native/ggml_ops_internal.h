@@ -1065,6 +1065,10 @@ namespace tsg
         ggml_tensor* moe_out = nullptr;    // F32 [hidden, seq]
         // Optional on-GPU reference chain (TS_HOST_MOE_VERIFY=1).
         ggml_tensor* verify_gpu = nullptr;
+        // The tensor the step's graph reads as the layer's output: a view of moe_out of its own (the graph builder's pauses
+        // share their moe_out rows), or moe_out's sum with the tier part. The graph builder drops a pause whose result no
+        // output, effect or later pause reads (drop_unread_host_moe). Null: the pause is always kept.
+        ggml_tensor* result = nullptr;
 
         // --- host expert weights (never uploaded) ---
         void* gate_data = nullptr;  int gate_type = 0;  std::int64_t gate_ne0 = 0, gate_ne1 = 0, gate_bytes = 0;
@@ -1171,6 +1175,9 @@ namespace tsg
         // What it writes (tensors bound outside the allocator): no node before the cut may read them, which
         // host_moe_build_segment_ends checks - a node order that put a reader first would read stale values.
         std::vector<ggml_tensor*> device_outputs;
+        // It writes nothing but device_outputs (no state): the graph builder drops it where nothing reads them, as it drops a
+        // pause whose result nothing reads (drop_unread_host_moe). False: it always runs.
+        bool device_pure = false;
     };
 
     // One layer's accelerator expert slots: `fixed` slots hold the layer's
