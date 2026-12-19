@@ -1096,7 +1096,11 @@ expert weights are the program's, the products are the host's. An executor with
 `tsg::HostMoeSegment` the fused model graphs already use: the graph builder records the pauses and the
 effects in program order (a pause's boundary tensors must precede every node that reads its result, since
 `moe_out` has no producer), runs the graph with `host_moe_execute_segments`, and never binds the expert stacks
-to the device. An accelerator tier registered for the gate stack (`MoeHotTierRegister`) runs the routes it
+to the device. A pause whose result nothing reads (a step's last MoE layer in a prompt chunk that runs no head, or in
+a piece before a row replay's start) is dropped before the graph is expanded (`drop_unread_host_moe`), and so is a
+ggml_metal prompt-width device operation that writes nothing but outputs no one reads: ggml leaves that layer's
+device nodes out by itself, but every pause had been expanded, so the host computed the layer for nothing. An
+accelerator tier registered for the gate stack (`MoeHotTierRegister`) runs the routes it
 holds in the next segment, as in the fused graphs. Qwen 3.5 MoE (`Qwen35RuntimeTests`): the host experts
 answer as the accelerator's (BF16 within 1e-2) and keep the runtime as close to `Qwen35Model`'s offloaded
 run as the accelerator's keep it to `Qwen35Model`'s (ggml_cpu, ggml_metal).

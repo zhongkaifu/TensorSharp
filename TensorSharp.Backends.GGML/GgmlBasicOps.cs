@@ -2165,10 +2165,11 @@ namespace TensorSharp.GGML
         /// <summary>Process totals of MoE expert offload (TSGgml_MoeOffloadCounters): tier hits, window reads, host
         /// overflow routes, background reads, adaptive swaps, host kernel ns, host kernel calls, host-computed slots,
         /// explicit expert I/O bytes (monotonic); then the host scratch bytes of the last multi-row host-expert graph, its
-        /// rows, and the largest scratch so far. Touches no backend.</summary>
+        /// rows, and the largest scratch so far; then the adaptive swaps left out because their source was not in memory
+        /// (monotonic). Touches no backend.</summary>
         public static unsafe long[] MoeOffloadCounters()
         {
-            var values = new long[12];
+            var values = new long[13];
             fixed (long* p = values)
                 GgmlNative.TSGgml_MoeOffloadCounters(p, values.Length);
             return values;
@@ -2223,13 +2224,22 @@ namespace TensorSharp.GGML
 
         /// <summary>Process totals of the host-MoE seams' memory guards (TSGgml_HostMoeSeamGuards): layers computed untiered
         /// because the step's graph held no tier part, seams skipped because nothing read their result, steps failed because a
-        /// seam's tensors had no memory. Monotonic.</summary>
+        /// seam's tensors had no memory, MoE-stream graph allocations the device refused (-1 from a library that counts only
+        /// the first three). Monotonic.</summary>
         public static unsafe long[] HostMoeSeamGuards()
         {
-            var values = new long[3];
+            var values = new long[] { 0, 0, 0, -1 };
             fixed (long* p = values)
                 GgmlNative.TSGgml_HostMoeSeamGuards(p, values.Length);
             return values;
+        }
+
+        /// <summary>Passes whose host-MoE seams queued their transfers through pinned memory instead of waiting on each (a discrete
+        /// ggml_vulkan device; TSGgml_HostMoeSeamIoPasses), process total. -1 where the native library lacks the export.</summary>
+        public static long HostMoeSeamIoPasses()
+        {
+            try { return GgmlNative.TSGgml_HostMoeSeamIoPasses(); }
+            catch (EntryPointNotFoundException) { return -1; }
         }
 
         /// <summary>Host-MoE seam faults a test can force (TSGgml_HostMoeInjectSeamFaults).</summary>
@@ -2243,6 +2253,14 @@ namespace TensorSharp.GGML
             StagingAllocation = 3,
             /// <summary>A MoE-stream graph is not allocated: the stream takes its fallback.</summary>
             StreamAllocation = 4,
+            /// <summary>An adaptive tier swap's source pages read as not in memory: the swap is left out.</summary>
+            SwapSourceEvicted = 5,
+            /// <summary>A discrete ggml_vulkan device's pinned transfer memory is unavailable: host-MoE seams and owned nodes
+            /// transfer synchronously.</summary>
+            PinnedUnavailable = 6,
+            /// <summary>A MoE-stream graph's memory plan finds no room: a span of up to 512 rows runs on the host, a wider one
+            /// streams in smaller batches, without asking the device.</summary>
+            StreamNoRoom = 7,
         }
 
         /// <summary>Test seam: the next <paramref name="count"/> checks of <paramref name="fault"/> fail as their allocation or

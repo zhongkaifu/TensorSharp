@@ -23,12 +23,12 @@ namespace TensorSharp.Models
     internal static class ExpertPlacementPlanner
     {
         /// <summary>
-        /// Whether the host's page cache can hold <paramref name="hostExpertBytes"/> of routed experts that a tiered plan
-        /// would leave on the host. Its room (<paramref name="roomBytes"/>) is the host's available memory - the memory
+        /// Whether the host's page cache can hold <paramref name="hostExpertBytes"/> of routed experts the host serves (the
+        /// whole host layers whose prompt spans take the conveyor on a discrete ggml_vulkan device). Its room (<paramref name="roomBytes"/>) is the host's available memory - the memory
         /// cgroup's limit, else MemAvailable, less what the cgroup holds that the kernel cannot reclaim
         /// (<see cref="MappedTableWarm.HostMemoryAvailable"/>) - less what the rest of the process takes after the plan
         /// (<see cref="MappedTableWarm.Headroom"/>). An unknown reading (<paramref name="hostAvailableBytes"/> 0 or less): they
-        /// fit, and the plan stays as it was.
+        /// fit.
         /// </summary>
         internal static bool HostCacheHoldsExperts(long hostExpertBytes, long hostAvailableBytes, out long roomBytes)
         {

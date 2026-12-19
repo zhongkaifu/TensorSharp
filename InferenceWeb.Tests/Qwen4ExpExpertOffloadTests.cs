@@ -115,9 +115,11 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// introduced by the decode kernel. The host-prefill comparisons on ggml-cuda take 2.5e-2; streamed
     /// prefill on ggml-cuda is judged against an F32 reference instead (<see cref="StreamedPrefill"/>).
     /// Compare that kernel against the host graph separately at 1e-6 via
-    /// eng/validation/qwen4exp-offload-parity.py, retaining argmax equality in both checks.</summary>
+    /// eng/validation/qwen4exp-offload-parity.py, retaining argmax equality in both checks. On ggml_cpu a tier's held
+    /// routes run on ggml-cpu's MUL_MAT_ID beside the host kernel's: measured 6.2e-3 over 64-row prompt chunks on an M5 Pro,
+    /// 7.5e-3 on x64 (Xeon Gold 6342, ggml's x86-64-v3 baseline, with and without AVX-512).</summary>
     private static double Bound(BackendType backend)
-        => backend == BackendType.GgmlCuda ? 2.5e-2 : 5e-3;
+        => backend == BackendType.GgmlCuda ? 2.5e-2 : backend == BackendType.GgmlCpu ? 1e-2 : 5e-3;
 
     /// <summary>Accelerator expert tiers on every offloaded layer (ggml_ops_moe_hot_tier.cpp). With a
     /// window wide enough for every route, the accelerator computes every expert from the compact
@@ -749,6 +751,72 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         AssertClose("tier, fixed slots only, 100-row prompt split (CUDA)", tiered, device, Bound(BackendType.GgmlCuda));
     }
 
+    /// <summary>
+    /// A chunked prompt's chunks read nothing past the last layer: the prompt's last token runs alone and reads the head
+    /// (StandardDecoderModel.Forward). The last MoE layer's host seam has nothing to compute in them, so its pause leaves
+    /// those steps, as ggml leaves that layer's device nodes out. It had run anyway, every route of the chunk on the host,
+    /// the tier part being unreached too ("the tier part is not in the step's graph": Qwen3.8 Flash Next's layer 47 over
+    /// the first 4,096 rows of a longer prompt); on ggml_metal a chunk of 8 rows or fewer, whose tier routes tsm computes at
+    /// the seam, failed its step ("tsm: an unbound tensor": the seam enqueued the unplaced tier part), and in wider chunks the
+    /// last layer's hyper-connection scatter, a device operation there, kept the seam it reads. A 134-token prompt in
+    /// 64-row chunks (the last of 5 rows) with every layer at a host seam, tiered and not: the last layer's seams route the
+    /// prompt's last token and the decode steps only, the first layer's every token; no layer is computed untiered; and the
+    /// answers are the accelerator's within the host bound.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void ChunkedPrompt_RunsNoSeamItsChunksDoNotRead_Cpu() => ChunkedPromptRunsNoUnreadSeam(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void ChunkedPrompt_RunsNoSeamItsChunksDoNotRead_Metal() => ChunkedPromptRunsNoUnreadSeam(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ChunkedPrompt_RunsNoSeamItsChunksDoNotRead_Cuda() => ChunkedPromptRunsNoUnreadSeam(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void ChunkedPrompt_RunsNoSeamItsChunksDoNotRead_Vulkan() => ChunkedPromptRunsNoUnreadSeam(BackendType.GgmlVulkan);
+
+    private void ChunkedPromptRunsNoUnreadSeam(BackendType backend)
+    {
+        // Two 64-row chunks (ggml_metal serves their hyper-connections as device operations, the last layer's scatter reading
+        // its FFN result) and a 5-row one (tsm's seam width), then the last token.
+        const int chunk = 64;
+        int[] prompt = LongPrompt[..(2 * chunk + 6)];
+        static void Chunked(ModelBase model) => ((StandardDecoderModel)model).PromptChunkTokensForTests = chunk;
+        static long[] Routes(ModelBase model) => Enumerable.Range(0, model.Config.NumLayers)
+            .Select(l => model.RoutingCountsForTests(l) is ulong[] counts ? (long)counts.Aggregate(0UL, (a, c) => a + c) : 0).ToArray();
+        float[][] device = Run(backend, () => { }, prompt, Chunked);
+        long used = Qwen4ExpSyntheticModelBuilder.ExpertsUsed;
+        var failures = new List<string>();
+        foreach (bool tiered in new[] { false, true })
+        {
+            long[] before = null, routes = null;
+            long[] guards = GgmlBasicOps.HostMoeSeamGuards();
+            float[][] rows = Run(backend, MoeCpuOffloadConfig.SetAllLayers, prompt, model =>
+            {
+                Chunked(model);
+                var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
+                if (tiered) Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 2, 0));
+                before = Routes(model);
+            }, model => routes = Routes(model).Zip(before, (after, at) => after - at).ToArray());
+            long untiered = GgmlBasicOps.HostMoeSeamGuards()[0] - guards[0], dropped = GgmlBasicOps.HostMoeSeamGuards()[1] - guards[1];
+            int last = routes.Length - 1;
+            string run = tiered ? "tiered" : "untiered";
+            _output.WriteLine($"{run} on {backend}: routes by layer {string.Join(", ", routes)}; {dropped} pause(s) dropped, " +
+                $"{untiered} seam(s) computed untiered");
+            // Every layer but the last routes every token (no pause whose result a later layer reads is dropped); the last, the
+            // prompt's last token and the steps.
+            for (int l = 0; l < last; l++)
+                if (routes[l] != used * (prompt.Length + Steps.Length))
+                    failures.Add($"{run}: layer {l} routed {routes[l]}, not {used * (prompt.Length + Steps.Length)}");
+            if (routes[last] != used * (1 + Steps.Length))
+                failures.Add($"{run}: layer {last} routed {routes[last]}, not {used * (1 + Steps.Length)} (the last token and the steps)");
+            if (dropped <= 0) failures.Add($"{run}: no pause was dropped");
+            if (untiered != 0) failures.Add($"{run}: {untiered} seam(s) computed a layer untiered");
+            if (failures.Count == 0) AssertClose($"{run}, chunked prompt", rows, device, Bound(backend));
+        }
+        Assert.True(failures.Count == 0, $"qwen4exp on {backend}: " + string.Join("; ", failures));
+    }
+
     /// <summary>Adaptive fixed slots (<c>TS_MOE_TIER_ADAPT=1</c>, discrete VRAM): 96 decode steps over a
     /// few repeating tokens concentrate the routing on experts the initial slots (ids 0..n/4-1) mostly
     /// do not hold. Every 32 seams the hottest of them are copied into the coldest slots, so more
@@ -782,6 +850,79 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             allowExplainedTies: true);
         AssertClose("tier, adaptive slots", adaptive, device, Bound(BackendType.GgmlCuda),
             allowExplainedTies: true);
+    }
+
+    /// <summary>An adaptive swap copies its incoming expert from the source on the seam's critical path, so it takes only an
+    /// expert whose source pages are all in memory: one the page cache dropped would be read from disk there (DeepSeek V4.1's
+    /// 9.1 MB experts at 25 ms a swap on a SATA disk). With every source reading as evicted (the SwapSourceEvicted fault) the
+    /// same 96 steps make no swap, count each one left out, and answer bit for bit as fixed slots do; with the sources in
+    /// memory they swap (AdaptiveSlots_FollowTheRoutesAndStillAnswerAsTheAccelerator_Cuda).</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void AdaptiveSwapsLeaveOutExpertsWhoseSourceIsNotInMemory_Cuda() => AdaptiveSwapsNeedResidentSources(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void AdaptiveSwapsLeaveOutExpertsWhoseSourceIsNotInMemory_Vulkan() => AdaptiveSwapsNeedResidentSources(BackendType.GgmlVulkan);
+
+    private void AdaptiveSwapsNeedResidentSources(BackendType backend)
+    {
+        int[] steps = Enumerable.Range(0, 96).Select(i => 40 + (i * 7) % 5).ToArray();
+        void Register(ModelBase model)
+        {
+            var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
+            Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 4, 0));
+        }
+        float[][] fixedRows = Run(backend, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, Register, null);
+        long[] before = GgmlBasicOps.MoeOffloadCounters(), resident, evictedCounts;
+        float[][] adaptive, evicted, waited = null;
+        long waitedSwaps = 0;
+        using (var env = new NativeEnvScope())
+        {
+            env.Set("TS_MOE_TIER_ADAPT", "1");
+            adaptive = Run(backend, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, Register, null);
+            resident = GgmlBasicOps.MoeOffloadCounters();
+            if (backend == BackendType.GgmlVulkan)
+            {
+                // A discrete Vulkan device queues the swaps' copies through pinned memory (host_moe_seam_set); without it
+                // they are synchronous writes. The same swaps, the same bytes.
+                GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.PinnedUnavailable, int.MaxValue);
+                try
+                {
+                    waited = Run(backend, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, Register, null);
+                }
+                finally
+                {
+                    GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.PinnedUnavailable, 0);
+                }
+                long[] afterWaited = GgmlBasicOps.MoeOffloadCounters();
+                waitedSwaps = afterWaited[4] - resident[4];
+                resident = afterWaited;
+            }
+            GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.SwapSourceEvicted, int.MaxValue);
+            try
+            {
+                evicted = Run(backend, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, Register, null);
+            }
+            finally
+            {
+                GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.SwapSourceEvicted, 0);
+            }
+            evictedCounts = GgmlBasicOps.MoeOffloadCounters();
+        }
+        long swaps = resident[4] - before[4], swapsEvicted = evictedCounts[4] - resident[4];
+        long leftOut = evictedCounts[12] - resident[12];
+        _output.WriteLine($"{backend}: sources in memory {swaps} swaps; sources evicted {swapsEvicted} swaps, {leftOut} left out");
+        Assert.True(swaps > 0, "the steps made no swap with their sources in memory: the test no longer reaches the case");
+        if (waited != null)
+        {
+            _output.WriteLine($"{backend}: synchronous swap copies {waitedSwaps} swaps");
+            Assert.Equal(swaps - waitedSwaps, waitedSwaps);
+            for (int i = 0; i < adaptive.Length; i++)
+                Assert.True(adaptive[i].AsSpan().SequenceEqual(waited[i]), $"row {i}: queued and synchronous swap copies differ");
+        }
+        Assert.Equal(0, swapsEvicted);
+        Assert.True(leftOut > 0, "no swap was counted as left out");
+        for (int i = 0; i < fixedRows.Length; i++)
+            Assert.True(fixedRows[i].AsSpan().SequenceEqual(evicted[i]), $"row {i}: the run whose swaps were all left out differs from fixed slots");
     }
 
     /// <summary>A discrete-VRAM layer plan has no host seam on its resident layers, so a profile built

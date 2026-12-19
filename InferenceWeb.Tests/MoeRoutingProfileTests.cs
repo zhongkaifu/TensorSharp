@@ -98,6 +98,59 @@ public sealed class MoeRoutingProfileTests : IDisposable
         Assert.True(p.CoversLayers(new[] { 0, 1 }));
     }
 
+    /// <summary>One load of the benchmark workload on DeepSeek V4.1 Flash 1214 (40 layers of 384 experts, top-6): layers
+    /// 0-19 recorded 58,734 routes each, the YOCO layers 20-39 (which prefill only a prompt call's last 140 positions)
+    /// 3,636. Held to the busiest layer's bar they stayed uncovered for six loads; once the busiest layer has the bar, each
+    /// other layer needs 8 routes a routed expert.</summary>
+    [Fact]
+    public void CoversLayers_ALayerThatComputesFewerRowsNeedsEightRoutesAnExpert()
+    {
+        MoeRoutingProfile Yoco(ulong full, ulong replay)
+        {
+            var p = new MoeRoutingProfile("m|1|deepseek41|40x384", 40, 384);
+            for (int l = 0; l < 40; l++) p.Add(l, Spread(l < 20 ? full : replay, 384));
+            return p;
+        }
+        int[] all = Enumerable.Range(0, 40).ToArray();
+        Assert.Equal(8L, MoeRoutingProfile.MinimumRoutesPerExpert);
+
+        // One load: covered (the old per-layer bar of 20,000 refused it until the sixth).
+        MoeRoutingProfile one = Yoco(58_734, 3_636);
+        Assert.Equal(8UL * 384, one.LayerRoutesFloor);
+        Assert.True(one.CoversLayers(all));
+        Assert.True(one.CoversLayers(new[] { 30 }));
+
+        // Under the floor: not yet, whatever the busiest layer has.
+        Assert.False(Yoco(58_734, 8 * 384 - 1).CoversLayers(all));
+        Assert.True(Yoco(58_734, 8 * 384).CoversLayers(all));
+        // The busiest layer under the bar: nothing is trusted, as before.
+        Assert.False(Yoco(19_999, 19_999).CoversLayers(all));
+        Assert.False(Yoco(19_999, 8 * 384).CoversLayers(new[] { 30 }));
+        // Every layer computing every row: each has the busiest layer's routes, so the bar applies to each, as before.
+        Assert.True(Yoco(20_000, 20_000).CoversLayers(all));
+        // Nothing recorded yet.
+        Assert.False(new MoeRoutingProfile("m|1|t|2", 2, 2).CoversLayers(new[] { 0, 1 }));
+    }
+
+    /// <summary>A layer of many experts: its floor never exceeds the bar (8 x 4,000 experts would).</summary>
+    [Fact]
+    public void LayerRoutesFloor_NeverPassesTheBar()
+    {
+        var p = new MoeRoutingProfile("m|1|t|2x4000", 2, 4000);
+        p.Add(0, Spread(40_000, 4000));
+        p.Add(1, Spread(19_999, 4000));
+        Assert.Equal((ulong)MoeRoutingProfile.MinimumRoutesPerLayer, p.LayerRoutesFloor);
+        Assert.False(p.CoversLayers(new[] { 0, 1 }));
+        Assert.True(p.CoversLayers(new[] { 0 }));
+    }
+
+    private static ulong[] Spread(ulong routes, int experts)
+    {
+        var c = new ulong[experts];
+        for (int e = 0; e < experts; e++) c[e] = routes / (ulong)experts + (e < (int)(routes % (ulong)experts) ? 1UL : 0UL);
+        return c;
+    }
+
     [Fact]
     public void SaveAndLoad_RoundTripsAndMergesAcrossLoads()
     {

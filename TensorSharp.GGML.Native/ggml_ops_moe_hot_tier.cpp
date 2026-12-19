@@ -56,7 +56,7 @@ TSG_EXPORT void TSGgml_HostExpertIoStats(long long* stats4);
 #include <thread>
 #include <cmath>
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -261,7 +261,15 @@ namespace tsg
     // the coldest slots, copied from the (warm) mapping between segments. The slots' bytes
     // change, their addresses do not, so built graphs stay valid. A route's numerics follow
     // its placement (slot: the accelerator's kernels; host: the decode kernel), so with this
-    // on, greedy text depends on what was generated before. TS_MOE_TIER_ADAPT=1 turns it on.
+    // on, greedy text depends on what was generated before. TS_MOE_TIER_ADAPT=0 turns it off.
+    // A swap copies the incoming expert from its source on the seam's critical path, so it takes only an expert whose
+    // source pages are all in memory (source_resident): one the page cache dropped would be read from disk there. On a
+    // discrete ggml_vulkan device the copy goes through pinned memory on the device's copy engine (tier_set_from_host).
+    // DeepSeek V4.1 GSQ-RCO IQ2_XXS (9.1 MB experts) tiered on ggml_vulkan, A40 in a 55 GB cgroup that cannot cache the host
+    // experts: a swap took 25-40 ms (63-107 ms a decode pass) as ggml-vulkan's CPU write into the ReBAR-mapped tier, its
+    // sources resident; through pinned memory 1.5 ms, with 1.2-1.8 swaps a pass left out for a source not in memory (the
+    // checks 0.05 ms a pass). ABBA x3: decode 5.70 tok/s median against 5.70 with adaptation off and 4.35 with the
+    // synchronous swaps; TTFT within noise. ggml_cuda: 0.8-1.3 swaps a pass left out, its swaps 2.5 ms a pass against 4-5.
     namespace
     {
         constexpr int kAdaptEvery = 32;        // seam calls of a layer between rounds
@@ -274,6 +282,43 @@ namespace tsg
         // their mapping is dropped, before the model reports.
         std::atomic<std::uint64_t> g_adapt_swaps{0};
         std::atomic<std::uint64_t> g_adapt_swaps_total{0};   // never reset (telemetry)
+        std::atomic<std::uint64_t> g_adapt_skipped_total{0};  // swaps left out: their source was not in memory (telemetry)
+
+        // Whether every page of [p, p + bytes) is in memory (mincore: the page cache for a file mapping). Unknown (an error,
+        // no mincore) reads as in memory, as before the check.
+        bool source_resident(const void* p, std::size_t bytes)
+        {
+            if (host_moe_seam_fault(kSeamFaultSwapSourceEvicted)) return false;
+#if defined(__APPLE__) || defined(__linux__)
+            static const long page = sysconf(_SC_PAGESIZE);
+            if (page <= 0 || p == nullptr || bytes == 0) return true;
+            const auto begin = reinterpret_cast<std::uintptr_t>(p) / page * page;
+            const auto end = reinterpret_cast<std::uintptr_t>(p) + bytes;
+            const std::size_t pages = (end - begin + page - 1) / page;
+#if defined(__APPLE__)
+            static thread_local std::vector<char> s_vec;
+#else
+            static thread_local std::vector<unsigned char> s_vec;
+#endif
+            s_vec.resize(pages);
+            if (mincore(reinterpret_cast<void*>(begin), end - begin, s_vec.data()) != 0) return true;
+            for (std::size_t i = 0; i < pages; ++i)
+                if ((s_vec[i] & 1) == 0) return false;
+            return true;
+#else
+            (void)p; (void)bytes;
+            return true;
+#endif
+        }
+
+        bool expert_source_resident(const MoeHotTier& tier, int expert)
+        {
+            for (int part = 0; part < 3; ++part)
+                if (!source_resident(static_cast<const std::uint8_t*>(tier.source[part]) + static_cast<std::size_t>(expert) * tier.stride[part],
+                        tier.stride[part]))
+                    return false;
+            return true;
+        }
 
         // On unless TS_MOE_TIER_ADAPT=0. Read per call (one getenv a layer a step), so a test
         // process can toggle it.
@@ -286,13 +331,16 @@ namespace tsg
         // A slot's bytes from the host mapping, one copy per page-locked registration piece (host_pin_split): a source
         // that spans two registrations is rejected by cudaMemcpy (invalid argument), and ggml-cuda aborts the process.
         // A prompt's streamed experts pin parts of the same mapping: a tier swap after a 16K-token prompt of
-        // Qwen4-35B-A3B UD-Q4_K_XL (tiered on a 24 GB A5000) aborted so.
+        // Qwen4-35B-A3B UD-Q4_K_XL (tiered on a 24 GB A5000) aborted so. A seam whose transfers are queued (discrete
+        // ggml_vulkan, host_moe_seam_set) copies them through pinned memory on the device's copy engine, in front of the tier
+        // part: ggml-vulkan's synchronous write into ReBAR-mapped VRAM is the CPU's, and on the A40 VM it ran at the bus's
+        // uncached store rate (40 ms a 9.1 MB DeepSeek V4.1 expert whose pages were all in memory, against 2 ms on ggml_cuda).
         void tier_set_from_host(ggml_tensor* view, const std::uint8_t* src, std::size_t offset, std::size_t bytes)
         {
             static thread_local std::vector<std::pair<std::size_t, std::size_t>> s_pieces;
             host_pin_split(src, bytes, s_pieces);
             for (const auto& piece : s_pieces)
-                ggml_backend_tensor_set(view, src + piece.first, offset + piece.first, piece.second);
+                host_moe_seam_set(view, src + piece.first, piece.second, offset + piece.first);
         }
 
         void tier_copy_expert(MoeHotTier& tier, int expert, int slot)
@@ -355,6 +403,11 @@ namespace tsg
                 const int slot = out[k], incoming = in[k], outgoing = tier.expert_of[slot];
                 if (tier.heat[incoming] < kAdaptMinHeat || tier.heat[incoming] <= kAdaptMargin * tier.heat[outgoing] + 1.0f)
                     break;
+                if (!expert_source_resident(tier, incoming))
+                {
+                    g_adapt_skipped_total.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 tier_copy_expert(tier, incoming, slot);
                 tier.slot_of[outgoing] = -1;
                 tier.slot_of[incoming] = slot;
@@ -395,6 +448,103 @@ namespace tsg
     }
 
     long long moe_tail_skipped_routes() { return g_tail_skipped.load(std::memory_order_relaxed); }
+
+    // ---- a discrete ggml_vulkan device's fixed slots filled through pinned memory ---------------------------------------
+    // ggml-vulkan's synchronous tensor_set into a ReBAR-mapped device buffer is a CPU store over the bus: on the A40 VM DeepSeek
+    // V4.1's 31.9 GB tier took 93 s to fill so (the server ready in 114 s against 18 s for the whole-layer plan). Copied a slice
+    // at a time into pinned memory and queued with ggml_backend_tensor_set_async, the device's copy engine moves it, a
+    // synchronize every staging's worth. Same bytes in the same slots.
+    namespace
+    {
+        constexpr std::size_t kTierFillStaging = std::size_t(256) << 20;
+
+        struct TierFillStaging
+        {
+            std::mutex mutex;
+            ggml_backend_buffer_t buffer = nullptr;
+        };
+        TierFillStaging g_tier_fill;
+
+        // ggml-vulkan frees its pinned allocations with its static instance at exit, after the device: free ours first.
+        void tier_fill_free_at_exit()
+        {
+            std::unique_lock<std::mutex> lock(g_tier_fill.mutex, std::try_to_lock);
+            if (!lock.owns_lock()) return;
+            if (g_tier_fill.buffer != nullptr) ggml_backend_buffer_free(g_tier_fill.buffer);
+            g_tier_fill.buffer = nullptr;
+        }
+    }
+
+    bool tier_fill_through_pinned(MoeHotTier& tier, void* const source[3], const int* experts, int count, bool release)
+    {
+        ggml_backend_t backend = tier.backend;
+        ggml_backend_dev_t dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+        ggml_backend_buffer_type_t host_buft = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (host_buft == nullptr || count <= 0) return false;
+        const std::size_t widest = std::max(tier.stride[0], std::max(tier.stride[1], tier.stride[2]));
+        std::lock_guard<std::mutex> lock(g_tier_fill.mutex);
+        if (g_tier_fill.buffer != nullptr && ggml_backend_buffer_get_size(g_tier_fill.buffer) < widest + 256)
+        {
+            ggml_backend_buffer_free(g_tier_fill.buffer);
+            g_tier_fill.buffer = nullptr;
+        }
+        if (g_tier_fill.buffer == nullptr)
+        {
+            static std::once_flag s_exit;
+            std::call_once(s_exit, [] { std::atexit(tier_fill_free_at_exit); });
+            g_tier_fill.buffer = ggml_backend_buft_alloc_buffer(host_buft, std::max(kTierFillStaging, widest + 256));
+            // ggml-vulkan falls back to an ordinary CPU buffer when it cannot pin: its copies would stage and wait.
+            if (g_tier_fill.buffer != nullptr && ggml_backend_buffer_get_type(g_tier_fill.buffer) != host_buft)
+            {
+                ggml_backend_buffer_free(g_tier_fill.buffer);
+                g_tier_fill.buffer = nullptr;
+            }
+            if (g_tier_fill.buffer == nullptr) return false;
+        }
+        auto* stage = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(g_tier_fill.buffer));
+        const std::size_t capacity = ggml_backend_buffer_get_size(g_tier_fill.buffer);
+        auto* base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(tier.buffer));
+        std::size_t used = 0;
+        std::vector<std::pair<std::size_t, std::size_t>> ranges;
+        for (int p = 0; p < 3; ++p)
+        {
+            // Fault the selected experts in on many threads first (as the synchronous fill does).
+            ranges.clear();
+            for (int s = 0; s < count; ++s)
+                ranges.emplace_back(static_cast<std::size_t>(experts[s]) * tier.stride[p], tier.stride[p]);
+            std::sort(ranges.begin(), ranges.end());
+            prefetch_mapped_ranges(static_cast<const std::uint8_t*>(source[p]), ranges);
+            ggml_tensor view{};
+            view.type = GGML_TYPE_I8;
+            view.ne[0] = static_cast<std::int64_t>(tier.stride[p]) * tier.count;
+            view.ne[1] = view.ne[2] = view.ne[3] = 1;
+            view.nb[0] = 1; view.nb[1] = view.nb[2] = view.nb[3] = static_cast<std::size_t>(view.ne[0]);
+            view.buffer = tier.buffer;
+            view.data = base + tier.offset[p];
+            for (int s = 0; s < count; ++s)
+            {
+                const std::size_t bytes = tier.stride[p];
+                if (used + bytes > capacity)
+                {
+                    sync_backend(backend);   // the queued copies have read the staging
+                    used = 0;
+                }
+                const auto* src = static_cast<const std::uint8_t*>(source[p]) + static_cast<std::size_t>(experts[s]) * bytes;
+                std::memcpy(stage + used, src, bytes);
+                ggml_backend_tensor_set_async(backend, &view, stage + used, static_cast<std::size_t>(s) * bytes, bytes);
+                used += (bytes + 255) / 256 * 256;
+                if (release) release_source_pages(src, bytes);
+            }
+        }
+        sync_backend(backend);
+        return true;
+    }
+
+    std::size_t moe_hot_tier_swap_bytes(const MoeHotTier& tier)
+    {
+        if (tier.cpu_visible || tier.fixed <= 0 || tier.fixed >= tier.num_experts || !tier_adapt_enabled()) return 0;
+        return static_cast<std::size_t>(kAdaptSwaps) * (tier.stride[0] + tier.stride[1] + tier.stride[2]);
+    }
 
     // ---- read-ahead (Strata's ExpertStream::ahead) ------------------------------------------------------------
     // Strata guesses the next layer's routing from this layer's FFN input (the next layer's router applied to it, on
@@ -759,8 +909,8 @@ namespace tsg
         else
 #endif
         {
-        ggml_backend_tensor_set(hm.hot_slot, s_slots.data(), 0, routes * sizeof(std::int32_t));
-        ggml_backend_tensor_set(hm.hot_weight, s_hot_w.data(), 0, routes * sizeof(float));
+        host_moe_seam_set(hm.hot_slot, s_slots.data(), routes * sizeof(std::int32_t));
+        host_moe_seam_set(hm.hot_weight, s_hot_w.data(), routes * sizeof(float));
         if (hm.hot_scales != nullptr)
         {
             static thread_local std::vector<float> slot_scales;
@@ -777,13 +927,13 @@ namespace tsg
                         values[slot] = expert >= 0 ? hm.expert_scales[i][expert] : 1.0f;
                     }
             }
-            ggml_backend_tensor_set(hm.hot_scales, slot_scales.data(), 0, ggml_nbytes(hm.hot_scales));
+            host_moe_seam_set(hm.hot_scales, slot_scales.data(), ggml_nbytes(hm.hot_scales));
         }
         }
         if (hm.hot_b > 0)
         {
-            ggml_backend_tensor_set(hm.hot_slot_b, s_slots_b.data(), 0, routes_b * sizeof(std::int32_t));
-            ggml_backend_tensor_set(hm.hot_weight_b, s_hot_w_b.data(), 0, routes_b * sizeof(float));
+            host_moe_seam_set(hm.hot_slot_b, s_slots_b.data(), routes_b * sizeof(std::int32_t));
+            host_moe_seam_set(hm.hot_weight_b, s_hot_w_b.data(), routes_b * sizeof(float));
         }
 
         cold_ids.clear();
@@ -1534,6 +1684,11 @@ TSG_EXPORT int TSGgml_MoeHotTierRegister(
             if (release_source)
                 for (std::size_t i = 0; i < src.size(); ++i) release_source_pages(src[i], len[i]);
         }
+        else if (vulkan_queued_transfers(g_backend) && !host_moe_seam_fault(kSeamFaultPinnedUnavailable)
+            && tier_fill_through_pinned(*tier, source, experts, count, release_source != 0))
+        {
+            // The fixed slots went up on the device's copy engine (tier_fill_through_pinned).
+        }
         else
         {
             // Fault the selected experts in on many threads first: a page fault per
@@ -1632,7 +1787,7 @@ TSG_EXPORT void TSGgml_MoeHotTierRelease(const void* gate)
 TSG_EXPORT int TSGgml_MoeOffloadCounters(long long* out, int capacity)
 {
     if (out == nullptr || capacity <= 0) return 0;
-    long long v[12] = {};
+    long long v[13] = {};
     {
         std::lock_guard<std::mutex> lock(tsg::g_tier_mutex);
         v[0] = static_cast<long long>(tsg::g_retired_hits);
@@ -1653,7 +1808,8 @@ TSG_EXPORT int TSGgml_MoeOffloadCounters(long long* out, int capacity)
     TSGgml_HostExpertIoStats(io);
     v[8] = io[2];
     tsg::host_moe_scratch_counters(&v[9], &v[10], &v[11]);
-    const int n = capacity < 12 ? capacity : 12;
+    v[12] = static_cast<long long>(tsg::g_adapt_skipped_total.load(std::memory_order_relaxed));
+    const int n = capacity < 13 ? capacity : 13;
     for (int i = 0; i < n; ++i) out[i] = v[i];
     return n;
 }

@@ -34,9 +34,22 @@ namespace TensorSharp.Models
     {
         public const int FormatVersion = 1;
 
-        /// <summary>Selections a layer needs before its ranking is trusted: about
+        /// <summary>Selections the profile's busiest layer needs before any ranking is trusted: about
         /// 40 per expert of a 512-expert layer at top-10.</summary>
         public const long MinimumRoutesPerLayer = 20_000;
+
+        /// <summary>
+        /// Selections a layer needs on its own, per routed expert, once the busiest layer has
+        /// <see cref="MinimumRoutesPerLayer"/>. A layer that computes fewer rows than the busiest one records fewer routes
+        /// in every load: DeepSeek V4.1's YOCO layers (20-39) prefill only the last 140 positions of a prompt call, and
+        /// recorded 3,636 routes a load of the benchmark workload against layers 0-19's 58,734 (1214 UD-Q2_K_XL). Held to the
+        /// busiest layer's bar, they kept the layer plan for six loads, and the tier those loads then ranked was the first
+        /// load's: a deterministic workload repeats its counts exactly (3,636 / 7,272 / 14,544 after one, two and four
+        /// loads). A 64-expert tier ranked from 8 routes an expert drawn from the 1214's fully recorded profile (856,596 /
+        /// 118,176 routes a layer) covers 1.0 points less of that profile's routes than its own top 64 (p95 1.7), from 52 an
+        /// expert (20,000) 0.2; Qwen3.8 Flash Next's 512 experts, a 60% tier: 1.3 and 0.3.
+        /// </summary>
+        public const long MinimumRoutesPerExpert = 8;
 
         public string Identity { get; }
         public int Layers { get; }
@@ -64,10 +77,26 @@ namespace TensorSharp.Models
             return total;
         }
 
-        /// <summary>True when every MoE layer in <paramref name="layers"/> has enough
-        /// selections to rank its experts.</summary>
+        /// <summary>The most selections any layer of the profile recorded.</summary>
+        public ulong BusiestLayerRoutes()
+        {
+            ulong most = 0;
+            for (int l = 0; l < Layers; l++) most = Math.Max(most, Routes(l));
+            return most;
+        }
+
+        /// <summary>The selections every layer needs on its own once the busiest layer has <see cref="MinimumRoutesPerLayer"/>:
+        /// <see cref="MinimumRoutesPerExpert"/> a routed expert, never more than <see cref="MinimumRoutesPerLayer"/>. Layers
+        /// that all compute every row record the same routes, so each of them reaches the busiest layer's bar with it.</summary>
+        public ulong LayerRoutesFloor => Math.Min((ulong)MinimumRoutesPerLayer, (ulong)MinimumRoutesPerExpert * (ulong)Experts);
+
+        /// <summary>True when the busiest layer of the profile has <see cref="MinimumRoutesPerLayer"/> selections and every MoE
+        /// layer in <paramref name="layers"/> has <see cref="LayerRoutesFloor"/>: a layer that computes fewer rows is not held
+        /// to the full-prompt bar, and none ranks its experts on fewer than <see cref="MinimumRoutesPerExpert"/> a routed
+        /// expert.</summary>
         public bool CoversLayers(IEnumerable<int> layers)
-            => layers.All(l => l >= 0 && l < Layers && Routes(l) >= MinimumRoutesPerLayer);
+            => BusiestLayerRoutes() >= (ulong)MinimumRoutesPerLayer
+               && layers.All(l => l >= 0 && l < Layers && Routes(l) >= LayerRoutesFloor);
 
         public void Add(int layer, ReadOnlySpan<ulong> counts)
         {
