@@ -66,7 +66,11 @@ public sealed class GgmlRowInvariantCostBench : IDisposable
         const int prompt = 512, decodeSteps = 48, verifies = 24;
         int[] widths = { 2, 4, 8, 16 };
         var results = new Dictionary<string, List<double>>();
-        foreach (bool on in new[] { false, true, true, false })
+        // TS_ROWINV_BENCH_ARMS: the arms in order (default off,on,on,off); one arm a process where a second load of the model
+        // does not fit beside the first's leftovers.
+        bool[] arms = (Environment.GetEnvironmentVariable("TS_ROWINV_BENCH_ARMS") is { Length: > 0 } list ? list : "off,on,on,off")
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(a => a == "on").ToArray();
+        foreach (bool on in arms)
         {
             using IDisposable mode = on ? RowInvariantGgmlCuda.On() : null;
             using ModelBase loaded = ModelBase.Create(path, BackendType.GgmlCuda);
@@ -156,7 +160,11 @@ public sealed class GgmlRowInvariantCostBench : IDisposable
                     IntPtr xp = Marshal.AllocHGlobal(x.Length * sizeof(float));
                     Marshal.Copy(x, 0, xp, x.Length);
                     var line = new List<string>();
-                    foreach (bool on in new[] { false, true, true, false })
+                    // TS_ROWINV_BENCH_ARMS: the arms in order (default off,on,on,off); one arm a process where a second load of the model
+        // does not fit beside the first's leftovers.
+        bool[] arms = (Environment.GetEnvironmentVariable("TS_ROWINV_BENCH_ARMS") is { Length: > 0 } list ? list : "off,on,on,off")
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(a => a == "on").ToArray();
+        foreach (bool on in arms)
                     {
                         using IDisposable mode = on ? RowInvariantGgmlCuda.On() : null;
                         var b = new GraphProgramBuilder(record: true);

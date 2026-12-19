@@ -30,7 +30,9 @@ namespace InferenceWeb.Tests;
 ///
 /// TS_VERIFY_ROWS_MODEL: the GGUF (skips without it); TS_VERIFY_ROWS_DRAFT: a drafter loaded beside it (its verify windows
 /// then keep the drafter's rings in their own program, the serving path); TS_VERIFY_ROWS_PROMPT_FILE: the prompt text;
-/// TS_VERIFY_ROWS_TOKENS: decode steps (default 96); TS_VERIFY_ROWS_WIDTHS: widths (default 2,4,8). The backend is the
+/// TS_VERIFY_ROWS_TOKENS: decode steps (default 96); TS_VERIFY_ROWS_WIDTHS: widths (default 2,4,8); TS_VERIFY_ROWS_RESERVED:
+/// rows reserved for the widest window, passed with each verify as the engine does (default none); TS_VERIFY_ROWS_KEEP: rows
+/// each verify keeps, the rest rejected (default all). The backend is the
 /// process's GGML pin (TS_TEST_GGML_BACKEND).
 /// </summary>
 public sealed class VerifyRowNumericsTests(ITestOutputHelper output)
@@ -51,6 +53,12 @@ public sealed class VerifyRowNumericsTests(ITestOutputHelper output)
         int tokens = int.TryParse(Environment.GetEnvironmentVariable("TS_VERIFY_ROWS_TOKENS"), out int t) && t > 0 ? t : 96;
         int[] widths = (Environment.GetEnvironmentVariable("TS_VERIFY_ROWS_WIDTHS") ?? "2,4,8")
             .Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
+        // TS_VERIFY_ROWS_RESERVED: the rows the engine reserves for its widest window, passed with each verify (what lets a
+        // model hold its verify snapshots on one allocation, Qwen4-35B-A3B's MTP head among them); 0, the default, none.
+        int reserved = int.TryParse(Environment.GetEnvironmentVariable("TS_VERIFY_ROWS_RESERVED"), out int rv) && rv > 0 ? rv : 0;
+        // TS_VERIFY_ROWS_KEEP: rows each verify keeps (its window's first rows; the next window starts after them), as a
+        // verify that rejected the rest of its drafts does; 0, the default, keeps the whole window.
+        int keep = int.TryParse(Environment.GetEnvironmentVariable("TS_VERIFY_ROWS_KEEP"), out int kv) && kv > 0 ? kv : 0;
 
         BackendType backend = TestGates.PinnedGgmlBackend;
         using ModelBase loaded = ModelBase.Create(path, backend, draftModelPath: draft);
@@ -79,7 +87,7 @@ public sealed class VerifyRowNumericsTests(ITestOutputHelper output)
 
         var report = new StringBuilder();
         report.AppendLine($"verify-rows model={Path.GetFileName(path)} draft={(draft == null ? "none" : Path.GetFileName(draft))} backend={backend} " +
-            $"prompt={p} tokens={tokens}");
+            $"prompt={p} tokens={tokens}{(reserved > 0 ? $" reserved={reserved}" : "")}{(keep > 0 ? $" keep={keep}" : "")}");
         foreach (int width in widths)
         {
             string id = $"w{width}";
@@ -100,12 +108,21 @@ public sealed class VerifyRowNumericsTests(ITestOutputHelper output)
                         continue;
                     }
                     float[] features = batched.BatchedSpecVerifyKeepsDrafter ? null : new float[(long)n * model.SpecFeatureSize];
-                    Assert.True(batched.TryBatchedSpecVerifyLogits(new[] { id }, new[] { pos }, n, trace[pos..(pos + n)], all, features),
-                        $"{id}: verify at {pos}");
-                    for (int r = 0; r < n; r++)
+                    if (reserved > 0)
+                    {
+                        float[] scratch = null;
+                        Assert.True(batched.TryBatchedSpecVerifyLogits(new[] { id }, new[] { pos }, n, trace[pos..(pos + n)], features,
+                            ref scratch, (long)n * vocab, out float[] held, Math.Max(reserved, n)), $"{id}: verify at {pos}");
+                        Array.Copy(held, all, (long)n * vocab);
+                    }
+                    else
+                        Assert.True(batched.TryBatchedSpecVerifyLogits(new[] { id }, new[] { pos }, n, trace[pos..(pos + n)], all, features),
+                            $"{id}: verify at {pos}");
+                    int kept = keep > 0 ? Math.Min(keep, n) : n;
+                    for (int r = 0; r < kept; r++)
                         rows[pos + r] = all.AsSpan(r * vocab, vocab).ToArray();
-                    batched.CommitBatchedSpecVerify(new[] { id }, new[] { pos }, new[] { n });
-                    pos += n;
+                    batched.CommitBatchedSpecVerify(new[] { id }, new[] { pos }, new[] { kept });
+                    pos += kept;
                 }
             }
             model.ReleaseDraftState(id);
