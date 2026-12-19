@@ -113,9 +113,9 @@ imports, collection rename, filters and safe previews.
 | Image generation and editing | Qwen-Image-2.1 (`qwen_image`) and MiniMax-H3-Image (`minimax-h3-image`) are served through `/api/image-generate`, `/api/image-edit`, their `/stream` variants and the OpenAI-shaped `/v1/images/generations` and `/v1/images/edits`, not the chat endpoints |
 | Video generation | Any video-generation model — MiniMax-H3 (`minimax-h3`), Wan 2.1 / 2.2 (`wan`) — is served through `/api/video-generate`, `/api/video-generate/stream` and `/v1/videos/generations`; MiniMax-H3 returns a 32 kHz stereo `.wav` sidecar alongside the MP4, and `/api/models` advertises what conditioning the loaded checkpoint takes |
 | Agent Skills | Skill directories: the `skills` folder beside the binary (where skills uploaded through `POST /api/skills` are installed; scanned first, so its skills win a name clash), then `--skills-dir` (by default, every existing `.agents/skills` from the working directory up to the Git root, nearest first), listed at `/v1/skills` and `/api/skills` and installable as a `.zip` through `POST /api/skills`. Selected per request with `"skills": [...]` on every chat endpoint. On families with both declaration and output-parser support, including Qwen 3.8 Flash Next (`qwen4exp`), the model's own skill calls are answered inside the server, so clients receive a finished completion. Families without usable tool support receive selected skill instructions inline instead. `skills_run` is off unless the server starts with `--skills-allow-exec`. |
-| Agentic code execution | `--code-exec` adds the in-process `shell`, `read_file`, `write_file`, and `apply_patch` tools on tool-capable model families. Web UI keeps one workspace per chat session; each OpenAI/Ollama HTTP request gets a private workspace across its internal rounds and the server deletes it after the response. Network and package installation are separate, off-by-default permissions. |
-| Sub-agents | On by default on `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat/ollama` and Web UI `/api/chat` for families that render tool declarations and have a tool parser (not Mistral 3, Hunyuan Dense or DiffusionGemma). The model may call `spawn_agent`, `wait_agent`, `send_input`, `close_agent` and `list_agents`; the server runs the children in process on the same loaded model; `explorer` and `reviewer` children are read-only, and a `worker` gets the parent's mutable tools only when the server starts with `--agents-allow-worker-tools`. `--no-multi-agent` disables delegation for the server and `"multi_agent": false` for one request. See [Sub-agents](#sub-agents-multi_agent). |
-| Agent clients with their own tools | A request that declares `tools`, or whose messages already hold tool calls and tool results, belongs to a client that runs its own tool loop (pi, Codex, opencode). It gets none of the server's tools (skills catalog, skill tools, code-execution tools, sub-agent tools) unless it asks: `"skills": [...]` or `"skills_discovery": true` for skills (and, with `--code-exec`, the code tools), `"multi_agent": true` for delegation. Knowledge collections the request names still apply. The Web UI is unchanged. See [Agent clients that run their own tools](#agent-clients-that-run-their-own-tools-pi-codex-opencode). |
+| Agentic code execution | `--code-exec` adds the in-process `shell`, `read_file`, `write_file`, and `apply_patch` tools on tool-capable model families. Web UI keeps one workspace per chat session; an OpenAI, Anthropic or Ollama HTTP request gets the tools only when it asks for skills (`"skills"` or `"skills_discovery": true`, see the next rows), then a private workspace across its internal rounds that the server deletes after the response. Network and package installation are separate, off-by-default permissions. |
+| Sub-agents | On by default on the Web UI's `/api/chat`, and offered to a request on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/api/chat/ollama` that sends `"multi_agent": true`, for families that render tool declarations and have a tool parser (not Mistral 3, Hunyuan Dense or DiffusionGemma). The model may call `spawn_agent`, `wait_agent`, `send_input`, `close_agent` and `list_agents`; the server runs the children in process on the same loaded model; `explorer` and `reviewer` children are read-only, and a `worker` gets the parent's mutable tools only when the server starts with `--agents-allow-worker-tools`. `--no-multi-agent` disables delegation for the server and `"multi_agent": false` for one Web UI request. See [Sub-agents](#sub-agents-multi_agent). |
+| The server's own tools on the API | A request on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/api/chat/ollama`, with or without `tools` of its own, gets none of the server's tools (skills catalog, skill tools, code-execution tools, sub-agent tools, MCP tools, including the servers the Web UI left on) unless it asks: `"skills": [...]` or `"skills_discovery": true` for skills (and, with `--code-exec`, the code tools), `"multi_agent": true` for delegation, `"mcp_servers": ["fetch"]` for those MCP servers. The operator's `--skill` selection applies only to a request that asks for skills. Knowledge collections the request names still apply. The Web UI's `/api/chat` keeps the server's tools. See [Agent clients that run their own tools](#agent-clients-that-run-their-own-tools-pi-codex-opencode). |
 | Text-LoRA adapters | Loaded from `--loras-dir` only (every top-level adapter at startup, more through `POST /v1/loras`; 403 without the directory), at most 32 at once, and chosen per request with `"lora"` on `/v1/chat/completions` and `/v1/responses` (`nemotron_h`, `mistral3`, `hunyuan-dense`, `qwen35` / `qwen35moe` on one device; anything else is a 400). See [Text-model LoRA adapters](#text-model-lora-adapters-lora-v1loras). |
 | Anthropic Messages API | `/v1/messages` (with Anthropic's event stream), `/v1/messages/count_tokens`, and Anthropic-shaped `/v1/models` for requests that send `anthropic-version`. Custom tools only; a final assistant message (prefill) is a 400. See [Anthropic-compatible API](#3-anthropic-compatible-api-v1messages). |
 | Structured outputs | OpenAI `response_format` supports `text`, `json_object`, and `json_schema`, which `/v1/chat/completions` enforces with a JSON grammar during decoding; `response_format` (`json_object` / `json_schema`) cannot be combined with `tools`, and combines with `think` only on families that declare where reasoning ends (GPT-OSS, DeepSeek V4.1, Qwen 3.8 Flash Next, GLM-5.3-Flash, Gemma 4, Nemotron-H, Muse-Glimmer, Muse Spark) |
@@ -561,10 +561,14 @@ declaration and output-parser support. Qwen 3.8 Flash Next (`qwen4exp`) parses
 Qwen XML-style calls into structured tool calls and supports this loop. Its
 code-execution tools are available when `--code-exec` is enabled.
 
-`skills_discovery` is optional and defaults to `true` — the model is also shown
-the names and descriptions of the skills the request did *not* select, so it can
-pick up one you did not think to name. Set it to `false` to restrict the request
-to exactly the skills it listed.
+On the Web UI's `/api/chat`, `skills_discovery` is optional and defaults to
+`true` — the model is also shown the names and descriptions of the skills the
+request did *not* select, so it can pick up one you did not think to name. Set it
+to `false` to restrict the request to exactly the skills it listed. A request on
+the API endpoints (`/api/chat/ollama`, `/v1/chat/completions`, `/v1/responses`,
+`/v1/messages`) gets exactly the skills it names, and the rest of the catalog
+only with `"skills_discovery": true`; one that sends neither field gets no skills
+at all (see [Agent clients that run their own tools](#agent-clients-that-run-their-own-tools-pi-codex-opencode)).
 
 ```bash
 curl -X POST http://localhost:5000/api/chat/ollama \
@@ -589,7 +593,8 @@ tools comes back to you as usual — with whatever the model read from a skill
 already folded into the conversation.
 
 When the server starts with `--code-exec`, the same in-process loop may also use
-`shell`, `read_file`, `write_file`, and `apply_patch`. Those built-in
+`shell`, `read_file`, `write_file`, and `apply_patch` (on the API endpoints, for a
+request that asks for skills). Those built-in
 calls stay inside TensorSharp; see [Server-side agentic code execution](#server-side-agentic-code-execution)
 for workspace, sandbox, network, install, and artifact behavior.
 
@@ -973,19 +978,26 @@ Append the assistant `tool_calls` plus a follow-up `{"role": "tool", "tool_call_
 ### Agent clients that run their own tools (pi, Codex, opencode)
 
 A coding agent such as [pi](https://pi.dev) sends its own tools (`read`, `bash`,
-`edit`, `write`) and executes them itself. The server treats a request as part of
-such a loop when it declares `tools`, or when its messages already hold tool calls
-and tool results. Such a request is rendered with the client's tools only:
+`edit`, `write`) and executes them itself. Such a request, like every request on
+`/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/api/chat/ollama` with
+or without tools of its own, is rendered with the client's messages and tools only:
 
 - **No server tools unless asked for.** The skills catalog, the skill tools, the
-  `--code-exec` tools and the sub-agent tools are not added. `"skills": ["pdf"]`
-  offers the named skills (the rest of the catalog is not advertised),
-  `"skills_discovery": true` offers the catalog, and either one brings the code tools
-  when the server runs with `--code-exec`. `"multi_agent": true` offers delegation on
-  a server that allows it. Without this rule a pi turn carried the server's catalog
-  and seven extra tools: its "hello" prompt grew from 3,798 to 6,843 tokens, and a 4B
-  model asked to read a file called `skills_list` eight times before answering that
-  it could not see the file (issue #285).
+  `--code-exec` tools, the sub-agent tools and the MCP tools (`--mcp`, `--mcp-config`
+  and the servers the Web UI turned on) are not added, and the operator's `--skill`
+  selection is not applied. `"skills": ["pdf"]` offers the named skills (the rest of
+  the catalog is not advertised), `"skills_discovery": true` offers the catalog, and
+  either one brings the code tools when the server runs with `--code-exec`.
+  `"multi_agent": true` offers delegation on a server that allows it, and
+  `"mcp_servers": ["fetch"]` the tools of the MCP servers it names. Without this rule
+  a pi turn carried the server's catalog and seven extra tools: its "hello" prompt grew
+  from 3,798 to 6,843 tokens, and a 4B model asked to read a file called `skills_list`
+  eight times before answering that it could not see the file (issue #285). A plain
+  completion without tools had the same problem: PC Watch's five-engine comparison
+  (2026-12-14) found TensorSharp reporting about 5,270 prompt tokens for a prompt the
+  other engines counted at about 1,900, the difference being the server's skills
+  catalog, instructions and tool declarations. The Web UI's `/api/chat` keeps the
+  server's tools.
 - **`developer` is `system`.** pi sends its instructions as a `developer` message
   for every model configured with `"reasoning": true`. Templates that know only
   `system`, such as Qwen 3.5's, used to drop that message without an error. It now
@@ -1051,7 +1063,7 @@ not client requests.
 ### Chat with Agent Skills
 
 The same `skills` / `skills_discovery` fields work on the OpenAI surface, and on
-`/v1/responses`:
+`/v1/responses`; a request that sends neither gets no skills:
 
 ```bash
 curl -X POST http://localhost:5000/v1/chat/completions \
@@ -1285,11 +1297,11 @@ runs every one of these paths against a server and reports what each received.
 ### Sub-agents (`multi_agent`)
 
 On a family that renders tool declarations and has a tool parser (every chat
-family except Mistral 3, Hunyuan Dense and DiffusionGemma), requests to
-`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat/ollama` and the Web UI's
-`/api/chat` are offered five coordination tools — `spawn_agent`, `wait_agent`,
-`send_input`, `close_agent` and `list_agents` — whether or not skills or
-`--code-exec` are enabled. The model decides whether to delegate. Like the skill
+family except Mistral 3, Hunyuan Dense and DiffusionGemma), the Web UI's `/api/chat`
+requests, and requests to `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and
+`/api/chat/ollama` that send `"multi_agent": true`, are offered five coordination
+tools — `spawn_agent`, `wait_agent`, `send_input`, `close_agent` and `list_agents` —
+whether or not skills or `--code-exec` are enabled. The model decides whether to delegate. Like the skill
 tools, these calls are executed inside the server, so the client still receives
 one ordinary completion; usage totals include the children's tokens.
 
@@ -1307,20 +1319,24 @@ use file tools; the parent runs commands because current sandbox profiles do not
 guarantee private-workspace read confinement for child shells. See
 [task graphs and permissions](../docs/multi_agent.md) for the spawn fields and limits.
 
-Send `"multi_agent": false` to keep one request single-agent:
+On the API endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`,
+`/api/chat/ollama`) a request is single-agent unless it sends `"multi_agent": true`;
+on the Web UI's `/api/chat`, delegation is on unless the request sends
+`"multi_agent": false`:
 
 ```bash
 curl -X POST http://localhost:5000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "Qwen3.5-9B-Q8_0.gguf",
-    "messages": [{"role": "user", "content": "Summarize these release notes in five bullets."}],
-    "multi_agent": false,
+    "messages": [{"role": "user", "content": "Split this review across the three modules and summarize the findings."}],
+    "multi_agent": true,
     "max_tokens": 400
   }'
 ```
 
-`true`, an omitted field or a non-boolean value follows the server policy. A
+On the Web UI, `true`, an omitted field or a non-boolean value follows the server
+policy; on the API endpoints only `true` asks for delegation. A
 request cannot enable delegation on a server started with `--no-multi-agent` (or
 `TS_NO_MULTI_AGENT`), raise its limits, or enable worker tools. Requests with a
 `json_object` / `json_schema` `response_format` (or `text.format`), and
@@ -1585,8 +1601,9 @@ Response:
 | `stop_sequences` | Strings that end the reply; the one that matched is returned in `stop_sequence`. |
 | `temperature`, `top_p`, `top_k` | Sampling, as on the other routes. TensorSharp's own fields (`min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, ...) are read too. |
 | `stream` | Anthropic's event stream (below). |
-| `skills`, `skills_discovery`, `multi_agent`, `lora` | TensorSharp extensions, as on `/v1/chat/completions`. A request that declares `tools` or carries tool results is a client running its own tool loop and gets none of the server's tools unless it asks (see [Agent clients that run their own tools](#agent-clients-that-run-their-own-tools-pi-codex-opencode)). |
-| `metadata`, `service_tier`, `container`, `mcp_servers`, ... | Ignored. |
+| `skills`, `skills_discovery`, `multi_agent`, `lora` | TensorSharp extensions, as on `/v1/chat/completions`. A request gets none of the server's tools unless it asks, with or without `tools` of its own (see [Agent clients that run their own tools](#agent-clients-that-run-their-own-tools-pi-codex-opencode)). |
+| `mcp_servers` | The names of this server's MCP servers whose tools the request wants, as on `/v1/chat/completions`. Anthropic's server objects (`{"type": "url", ...}`) are ignored. |
+| `metadata`, `service_tier`, `container`, ... | Ignored. |
 
 Not supported: a final assistant message used as a prefill (the chat templates close every assistant turn
 they render, so the model would start a new reply; the request is a 400 rather than an answer to a
@@ -1683,8 +1700,9 @@ curl http://localhost:5000/v1/models -H "anthropic-version: 2023-06-01"
 ```
 
 `count_tokens` renders the request (system, messages, tools, thinking) through the hosted model's chat
-template and counts it. It counts what the client sent: when a request declares no `tools`, `/v1/messages`
-may add the server's own tool declarations (sub-agents, skills), which the count leaves out. `GET /v1/models` and `GET /v1/models/{id}` answer in Anthropic's shape when the request carries
+template and counts it. It counts what the client sent, which is what `/v1/messages` renders unless the
+request asks for the server's own tools (`skills`, `skills_discovery`, `multi_agent`, `mcp_servers`): their
+declarations and instructions are left out of the count. `GET /v1/models` and `GET /v1/models/{id}` answer in Anthropic's shape when the request carries
 an `anthropic-version` header (the Anthropic SDKs always send it) and in OpenAI's otherwise; `created_at`
 is the model file's modification time.
 

@@ -99,8 +99,10 @@ By task: **web analysis** `chrome-devtools`, `fetch`, `playwright`, `exa`, `mark
   turns servers on and off while the server runs (`POST /api/mcp/{id}` with `{"enabled": true}`; refused from other
   machines and other origins, like Studio's controls); what it turns on is saved and starts again with the server. Each
   chat can leave out servers that are on, and sends the ones it wants as `mcp_servers`.
-- **Any API request** can narrow the servers it is offered with `"mcp_servers": ["fetch", "time"]` (`[]` for none) on
-  `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat` and the Web UI's chat.
+- **An API request** on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/api/chat/ollama` is offered only
+  the servers it names: `"mcp_servers": ["fetch", "time"]`. Without the field (or with `[]`) it gets no MCP tools, as it
+  gets none of the host's other tools unless it asks. The Web UI's chat sends the field to narrow the servers that are
+  on (`[]` for none).
 - **CLI.** `--mcp` and `--mcp-config` apply to a one-shot run and to `--chat`. In chat, `/mcp` lists the servers,
   `/mcp on <id>` starts one and `/mcp off <id>` stops it. The tool list in the system prompt changes, so the KV prefix
   is rebuilt, as `/skill` does.
@@ -222,10 +224,12 @@ answers it with what was wrong, and the model writes it again.
 
 ## Which requests get the tools
 
-Every request that offers host tools gets the MCP tools: the Web UI, and API requests on `/v1/chat/completions`,
-`/v1/responses`, `/v1/messages` and `/api/chat` that carry no tools of their own. A client that runs its own tool loop
-(it sends `tools`, or its history already holds tool calls) gets only its own tools, as it does for the host's other
-tools. A structured-output request (`response_format`) gets no tools at all. A tool the request declares under the same
+The Web UI's chat gets the tools of every server that is on (or of the ones its `mcp_servers` names). An API request
+on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/api/chat/ollama`, with or without tools of its own, gets
+the tools of the servers it names in `mcp_servers` and of no other: the host's tools, the servers restored from
+`~/.tensorsharp/mcp-servers.json` included, reach an API request only when it asks for them (PC Watch's engine
+comparison of 2026-12-14 found a plain completion reported at about 5,270 prompt tokens where other engines counted
+about 1,900, the rest being the host's tool declarations and instructions). A structured-output request (`response_format`) gets no tools at all. A tool the request declares under the same
 name as an MCP tool wins, with a warning in the log.
 
 ## Security
