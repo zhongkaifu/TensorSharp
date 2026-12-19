@@ -211,7 +211,9 @@ def run_compaction(args):
 
         def turn(text, max_tokens):
             messages.append({"role": "user", "content": text})
-            content, usage, elapsed, finish = chat(server, model, messages, max_tokens)
+            # An API request gets the host's skills only when it asks (skills_discovery), as the Web UI gets them.
+            content, usage, elapsed, finish = chat(server, model, messages, max_tokens,
+                                                   extra={"skills_discovery": True} if args.skills else None)
             messages.append({"role": "assistant", "content": content})
             entry = {"user": text[:80], "prompt_tokens": usage.get("prompt_tokens"),
                      "completion_tokens": usage.get("completion_tokens"), "seconds": round(elapsed, 2),
@@ -376,6 +378,14 @@ def run_mcp(args):
         server_args = ["--mcp", args.mcp] if args.mcp else []
     else:
         server_args = ["--mcp-config", config_path]
+    # An API request is offered only the MCP servers it names (mcp_servers): a case that names none asks for every
+    # server this run configured (the config file's, the --mcp catalog ids, and the ones a case turned on).
+    configured = []
+    if config_path:
+        with open(config_path, encoding="utf-8") as f:
+            configured = list(json.load(f).get("mcpServers", {}).keys())
+    elif args.mcp:
+        configured = [s.strip() for s in args.mcp.split(",") if s.strip()]
     server = Server(args, server_args + ["--no-skills"], env)
     result = {"scenario": "mcp", "model": os.path.basename(args.model), "backend": args.backend,
               "config": config_path, "catalog": args.mcp, "cases": []}
@@ -386,8 +396,10 @@ def run_mcp(args):
                 row = switch_mcp(server, server_id, True)
                 print(f"  switched on {server_id}: connected={row.get('connected')} tools={row.get('tools')} "
                       f"error={row.get('error')}", flush=True)
+                if server_id not in configured:
+                    configured.append(server_id)
             before = len(log_lines(args.log, r"mcp\.tool"))
-            extra = {"mcp_servers": case["mcp_servers"]} if "mcp_servers" in case else None
+            extra = {"mcp_servers": case["mcp_servers"] if "mcp_servers" in case else list(configured)}
             content, usage, elapsed, finish = chat(server, model, [{"role": "user", "content": case["prompt"]}],
                                                    case.get("max_tokens", args.max_tokens), extra=extra)
             time.sleep(0.5)   # the server's log line for the last call can trail the reply
@@ -435,7 +447,7 @@ def main():
     p.add_argument("--server-env", action="append", default=[], metavar="KEY=VALUE",
                    help="mcp: a variable set in the server's environment (repeatable)")
     p.add_argument("--skills", action="store_true",
-                   help="compaction: leave the host's skills on (their tools and system prompt), as a default server runs")
+                   help="compaction: leave the host's skills on and ask for them (skills_discovery), as the Web UI gets them")
     p.add_argument("--guard-wired-gb", type=float, default=40.0)
     p.add_argument("--out", required=True, help="result JSON")
     p.add_argument("--log", required=True, help="server output")

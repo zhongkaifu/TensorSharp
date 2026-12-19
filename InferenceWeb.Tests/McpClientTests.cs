@@ -377,7 +377,7 @@ public sealed class McpClientTests : IDisposable
     // ---------------------------------------------------------------- the request's tool plan
 
     [Fact]
-    public async Task ARequestOffersTheServersToolsUnlessItsClientRunsTheToolLoop()
+    public async Task TheWebUiIsOfferedTheServersTools_AnApiRequestOnlyTheServersItNames()
     {
         var server = new HttpServer();
         await using McpToolHost host = await McpToolHost.StartAsync(HttpConfig(), httpHandler: server);
@@ -397,11 +397,22 @@ public sealed class McpClientTests : IDisposable
         Assert.Empty(unknown);
         Assert.Equal("owl: a definition", SkillTools.Execute(call, plan.ToolContext).Content);
 
-        // A client with tools of its own runs the loop, and gets only its own tools.
+        // An API request (with or without tools of its own) gets this host's tools only on request: no MCP tool
+        // unless it names the server in mcp_servers (an empty list names none).
         var clientTools = new List<ToolFunction> { new() { Name = "read", Description = "Read a file." } };
-        SkillRequestPlan? clientPlan = SkillRequestPlan.Create(
-            null!, null, null, clientTools, "qwen35", 32768, options, out _, clientRunsToolLoop: true);
-        Assert.True(clientPlan == null || clientPlan.Tools.All(tool => !tool.Name.StartsWith(McpToolHost.NamePrefix, StringComparison.Ordinal)));
+        foreach (List<ToolFunction>? own in new[] { clientTools, null })
+        {
+            foreach (IReadOnlyList<string>? named in new IReadOnlyList<string>?[] { null, Array.Empty<string>() })
+            {
+                SkillRequestPlan? apiPlan = SkillRequestPlan.Create(
+                    null!, null, null, own, "qwen35", 32768, options, out _, hostToolsOnRequestOnly: true, mcpServers: named);
+                Assert.True(apiPlan == null || apiPlan.Tools.All(tool => !tool.Name.StartsWith(McpToolHost.NamePrefix, StringComparison.Ordinal)));
+            }
+            SkillRequestPlan optedIn = Assert.IsType<SkillRequestPlan>(SkillRequestPlan.Create(
+                null!, null, null, own, "qwen35", 32768, options, out _, hostToolsOnRequestOnly: true, mcpServers: new[] { "dict" }));
+            Assert.Contains(optedIn.Tools, tool => tool.Name == "mcp__dict__lookup");
+            Assert.Equal(own != null, optedIn.Tools.Any(tool => tool.Name == "read"));
+        }
 
         // A request that takes no tools (structured output) gets none.
         SkillRequestPlan? noTools = SkillRequestPlan.Create(

@@ -355,19 +355,19 @@ public sealed class AnthropicMessagesAdapter
         string requestId = AnthropicResponseFactory.NewMessageId();
         ServerSpan.SetResponseId(ctx, requestId);
 
-        // Agent Skills (a TensorSharp extension, as on the OpenAI routes): a client that runs its own
-        // tool loop (Claude Code, ...) gets none of this host's tools unless it asks for them.
+        // Agent Skills (a TensorSharp extension, as on the OpenAI routes): a request gets none of this
+        // host's tools (skills, the shell, sub-agents, MCP servers) unless it asks for them, with or
+        // without tools of its own (SkillRequestPlan.Create's hostToolsOnRequestOnly).
         IReadOnlyList<string>? requestedSkills = SkillSelectionParser.Parse(body);
         if (requestedSkills is { Count: > 0 } && !_options.SkillsEnabled)
         {
             await WriteErrorAsync(ctx, 400, "Agent skills are disabled on this server (--no-skills).").ConfigureAwait(false);
             return;
         }
-        bool clientRunsToolLoop = SkillRequestPlan.ClientRunsToolLoop(request.Tools, request.Messages);
         bool? requestedDiscovery = SkillSelectionParser.ParseDiscovery(body);
         using RequestWorkspaceLease? workspaceLease = RequestWorkspaceLease.Acquire(
             _workspaces, _codeRunner, _svc.Architecture, allowTools: !request.ToolsDisabled
-                && (!clientRunsToolLoop || SkillRequestPlan.ClientRequestsSkills(requestedSkills, requestedDiscovery)));
+                && SkillRequestPlan.ClientRequestsSkills(requestedSkills, requestedDiscovery));
         SkillRequestPlan? skillPlan = SkillRequestPlan.Create(
             _skills, requestedSkills, requestedDiscovery, request.Tools,
             _svc.Architecture, _svc.ContextTokens, _options, out IReadOnlyList<string> unknownSkills,
@@ -375,7 +375,7 @@ public sealed class AnthropicMessagesAdapter
             workspace: workspaceLease?.Workspace, logger: logger,
             multiAgent: SkillSelectionParser.ParseMultiAgent(body),
             mcpServers: SkillSelectionParser.ParseMcpServers(body),
-            clientRunsToolLoop: clientRunsToolLoop);
+            hostToolsOnRequestOnly: true);
         if (unknownSkills.Count > 0)
         {
             await WriteErrorAsync(ctx, 400,

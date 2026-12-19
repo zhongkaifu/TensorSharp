@@ -55,9 +55,10 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
 
     // ---------------------------------------------------------------- stray reasoning, every surface
 
-    // Every API surface twice: as a request is served by default, through the sub-agent
-    // root loop, which parses the reply and hands the adapter separated pieces; and with
-    // "multi_agent": false, where the adapter's own parser reads the raw stream.
+    // Every API surface twice: through the sub-agent root loop a request asks for with
+    // "multi_agent": true, which parses the reply and hands the adapter separated pieces; and
+    // with "multi_agent": false (an API request's default), where the adapter's own parser
+    // reads the raw stream.
 
     [Theory]
     [InlineData(true)]
@@ -159,8 +160,8 @@ public sealed class NemotronHThinkOffServingTests : IDisposable
         Assert.Equal(Answer, text.ToString().Trim());
     }
 
-    /// <summary>The request field that keeps an API request off the sub-agent loop.</summary>
-    private static string LoopField(bool loop) => loop ? string.Empty : ",\"multi_agent\":false";
+    /// <summary>The request field that puts an API request on the sub-agent loop, or keeps it off.</summary>
+    private static string LoopField(bool loop) => loop ? ",\"multi_agent\":true" : ",\"multi_agent\":false";
 
     /// <summary>
     /// The page can take text back, so it is shown the undecided reply at once and then,

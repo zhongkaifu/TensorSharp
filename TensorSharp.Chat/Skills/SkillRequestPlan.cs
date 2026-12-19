@@ -254,31 +254,10 @@ namespace TensorSharp.Server.Skills
             Selected.Count == 0 ? "(none)" : string.Join(",", Selected.Select(s => s.Id));
 
         /// <summary>
-        /// True when the CLIENT runs the tool loop: the request declares tools of its own,
-        /// or its history already holds tool calls and tool results, which only a client
-        /// that executes tools sends back (a turn whose tools are all off, as pi sends
-        /// with <c>"tools": []</c>, is still part of that loop).
-        ///
-        /// <para>
-        /// Such a request gets none of this host's tools unless it asks for them (see the
-        /// <c>clientRunsToolLoop</c> parameter of <see cref="Create"/>). Measured with pi
-        /// (issue #285): the merged skills catalog and host tools doubled every turn's
-        /// prompt (3,798 to 6,843 tokens for "hello") and a 4B model asked to read a file called
-        /// <c>skills_list</c> eight times on the host before answering that it could not
-        /// see the file.
-        /// </para>
-        /// </summary>
-        internal static bool ClientRunsToolLoop(
-            IReadOnlyCollection<ToolFunction>? clientTools, IReadOnlyList<ChatMessage>? messages) =>
-            clientTools is { Count: > 0 }
-            || (messages != null && messages.Any(m => m != null
-                && (m.Role == "tool" || m.ToolCalls is { Count: > 0 })));
-
-        /// <summary>
-        /// True when a request that runs its own tool loop still asks for skills: it names
-        /// skills, or sets <c>skills_discovery: true</c>. The operator's <c>--skill</c>
-        /// selection and the discovery default do not count; they are defaults, and a
-        /// client with its own tools did not ask for them.
+        /// True when a request that gets this host's tools only on request asks for skills: it
+        /// names skills, or sets <c>skills_discovery: true</c>. The operator's <c>--skill</c>
+        /// selection and the discovery default do not count; they are defaults, and the
+        /// request did not ask for them.
         /// </summary>
         internal static bool ClientRequestsSkills(IReadOnlyList<string>? requestedSkills, bool? discovery) =>
             requestedSkills is { Count: > 0 } || discovery == true;
@@ -331,12 +310,26 @@ namespace TensorSharp.Server.Skills
         /// How files a skill script produced become user-downloadable. Only used
         /// together with <paramref name="workspace"/>.
         /// </param>
-        /// <param name="clientRunsToolLoop">
-        /// True when the client executes tools itself (<see cref="ClientRunsToolLoop"/>).
-        /// The request then gets this host's skills catalog, skill tools and shell only
-        /// when it asks for skills (<see cref="ClientRequestsSkills"/>), and sub-agent tools
-        /// only with <c>multi_agent: true</c>. Knowledge collections the request names
-        /// still apply. The Web UI never sets this: its tools are this host's.
+        /// <param name="hostToolsOnRequestOnly">
+        /// True for a request that gets this host's own tools only when it asks for them: every
+        /// request on the OpenAI-, Anthropic- and Ollama-compatible endpoints, with or without
+        /// tools of its own. Such a request gets the skills catalog, the skill tools and the
+        /// shell only when it asks for skills (<see cref="ClientRequestsSkills"/>), the sub-agent
+        /// tools only with <c>multi_agent: true</c>, and MCP tools only from the servers it names
+        /// in a non-empty <c>mcp_servers</c>; the operator's <c>--skill</c> selection is not
+        /// inherited unless it asks for skills. Knowledge collections the request names still
+        /// apply. The Web UI never sets this: its tools are this host's.
+        ///
+        /// <para>
+        /// Two measurements set the rule. A client that runs its own tool loop (pi, issue #285):
+        /// the merged skills catalog and host tools doubled every turn's prompt (3,798 to 6,843
+        /// tokens for "hello") and a 4B model asked the host to read a file called
+        /// <c>skills_list</c> eight times before answering that it could not see the file. A
+        /// plain completion without tools (PC Watch's five-engine comparison, 2026-12-14):
+        /// TensorSharp reported about 5,270 prompt tokens for a prompt the other engines counted
+        /// at about 1,900: about 3,350 tokens of host instructions and tool declarations the
+        /// caller never asked for.
+        /// </para>
         /// </param>
         public static SkillRequestPlan Create(
             SkillRegistry registry,
@@ -356,10 +349,10 @@ namespace TensorSharp.Server.Skills
             bool? multiAgent = null,
             KnowledgeToolScope? knowledge = null,
             StudioToolScope? studio = null,
-            bool clientRunsToolLoop = false,
+            bool hostToolsOnRequestOnly = false,
             IReadOnlyList<string>? mcpServers = null)
         {
-            if (clientRunsToolLoop)
+            if (hostToolsOnRequestOnly)
             {
                 if (!ClientRequestsSkills(requestedSkills, discovery))
                 {
@@ -402,11 +395,12 @@ namespace TensorSharp.Server.Skills
                 plan = new SkillRequestPlan(plan.Prompt with { Instructions = plan.Prompt.Instructions + StudioTools.WorkflowInstructions }, plan.Selected, plan.ToolContext,
                     StudioTools.Merge(plan.Tools), plan.LoopOptions, toolsOffered: true, plan.ClientTools);
             }
-            // The host's MCP servers (--mcp, --mcp-config, the Web UI's list): their tools ride beside
-            // the host's own, answered by calling the server - every server's, or only those the request
-            // names in mcp_servers. Like every host tool they stay out of a request whose client runs its
-            // own tool loop.
-            if (unknown.Count == 0 && allowTools && !clientRunsToolLoop
+            // The host's MCP servers (--mcp, --mcp-config, the Web UI's list, the ones restored from
+            // ~/.tensorsharp/mcp-servers.json): their tools ride beside the host's own, answered by calling
+            // the server - every server's, or only those the request names in mcp_servers. Like every host
+            // tool they reach a request that gets host tools only on request just from the servers it names.
+            if (unknown.Count == 0 && allowTools
+                && (!hostToolsOnRequestOnly || mcpServers is { Count: > 0 })
                 && options?.Mcp is { } host
                 && (mcpServers == null ? host : host.Only(mcpServers)) is { HasTools: true } mcp
                 && SkillCapabilities.For(architecture).ToolsRendered)
