@@ -241,4 +241,22 @@ public class Jinja2TemplateTests
             "{\"name\": \"search\", \"description\": \"Search \\\"docs\\\" — <b>A & B</b> 'x'+y\\n\\ttab\\\\ 搜索 🌍\\u0001\"}",
             Render("{{ tool | tojson }}", ctx));
     }
+
+    /// <summary>
+    /// Jinja2 (Python) indexes, slices and measures strings by code point. An emoji is two
+    /// UTF-16 chars, so cutting by char left a lone surrogate in a truncated tool result
+    /// (<c>{{ content[:N] }}</c>), which UTF-8 encodes as U+FFFD in the prompt.
+    /// </summary>
+    [Theory]
+    [InlineData("{{ s|length }}", "a😀b", "3")]
+    [InlineData("{{ s[1] }}", "a😀b", "😀")]
+    [InlineData("{{ s[-2] }}", "a😀b", "😀")]
+    [InlineData("{{ s[:2] }}", "a😀b", "a😀")]
+    [InlineData("{{ s[1:] }}", "a😀b", "😀b")]
+    [InlineData("{{ s[-1:] }}", "b😀", "😀")]
+    [InlineData("{{ s[:-1] }}", "😀😀", "😀")]
+    [InlineData("{{ s[::-1] }}", "a😀b", "b😀a")]
+    [InlineData("{{ s[3] }}", "a😀b", "")]
+    public void StringsAreIndexedByCodePoint(string template, string value, string expected)
+        => Assert.Equal(expected, Render(template, new Dictionary<string, object> { ["s"] = value }));
 }

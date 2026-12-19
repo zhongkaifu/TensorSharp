@@ -10,7 +10,9 @@ namespace TensorSharp
     /// <summary>
     /// How an NVFP4 weight's products quantize their activation rows when there are more rows than the 8-bit matvec takes
     /// (prompt rows; --nvfp4-prompt-activations). Decode rows use 8-bit activations either way. Only GPUs with
-    /// block-scaled FP4 tensor cores (CC 12.x) have a 4-bit route, so elsewhere both values compute the same.
+    /// block-scaled FP4 tensor cores (CC 12.x) have a 4-bit route, so elsewhere both values compute the same. On ggml_cuda
+    /// the choice also covers MXFP4 weights (gpt-oss), whose prompt products ggml runs on the same 4-bit route (W4A4, with
+    /// MXFP4 activations) unless asked for 8-bit ones.
     /// </summary>
     public enum Nvfp4PromptActivations
     {

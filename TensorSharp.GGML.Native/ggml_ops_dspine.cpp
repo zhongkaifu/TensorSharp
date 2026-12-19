@@ -381,6 +381,20 @@ namespace
         return ds_bf16_points() ? ggml_cast(ctx, ggml_cast(ctx, ggml_cont(ctx, x), GGML_TYPE_BF16), GGML_TYPE_F32) : x;
     }
 
+    // A draft product. With a BF16 weight its activations are rounded to BF16 first, on every backend, so that a row's
+    // result does not depend on how many rows the block has: the block is causal (a narrower block is the first rows of
+    // a wider one, and BlockDraftSpeculator drafts only the rows a step verifies), but ggml-cuda multiplies a BF16 weight
+    // by F32 activations in its few-column kernel (MMVF: up to 8 columns, fewer by device and shape) and by BF16-rounded
+    // ones in its tensor-core (MMF) and cuBLAS products, and ggml-metal by F32 ones in mat-vec and by bfloat-staged ones
+    // in mul_mm. ggml-cpu rounds a BF16 product's activations to BF16 at every width already (its vec_dot type), as the
+    // reference rounds its rows; there the rounding is a no-op.
+    ggml_tensor* ds_mul_mat(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x)
+    {
+        if (w->type == GGML_TYPE_BF16)
+            x = ggml_cast(ctx, ggml_cast(ctx, ggml_cont(ctx, x), GGML_TYPE_BF16), GGML_TYPE_F32);
+        return ggml_mul_mat(ctx, w, x);
+    }
+
     // The next layer's (or the final) norm of a written row: bf16(bf16(rms_norm(x)) * w) at the BF16 points.
     ggml_tensor* ds_next_norm(ggml_context* ctx, ggml_tensor* x, ggml_tensor* w, float eps, bool written)
     {
@@ -442,9 +456,9 @@ namespace
             // Layer 0 norms its embedding rows; later layers get the previous bridge's next_norm(out).
             ggml_tensor* h = ds_next_norm(ctx, inpL, attn_norm, p->eps, l > 0);
 
-            ggml_tensor* q3 = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, q_w, h), HD, NH, b);
-            ggml_tensor* k3 = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, k_w, h), HD, NKV, b);
-            ggml_tensor* v3 = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, v_w, h), HD, NKV, b);
+            ggml_tensor* q3 = ggml_reshape_3d(ctx, ds_mul_mat(ctx, q_w, h), HD, NH, b);
+            ggml_tensor* k3 = ggml_reshape_3d(ctx, ds_mul_mat(ctx, k_w, h), HD, NKV, b);
+            ggml_tensor* v3 = ggml_reshape_3d(ctx, ds_mul_mat(ctx, v_w, h), HD, NKV, b);
             q3 = ggml_mul(ctx, ggml_rms_norm(ctx, q3, p->eps), q_norm);
             k3 = ggml_mul(ctx, ggml_rms_norm(ctx, k3, p->eps), k_norm);
             q3 = ggml_rope_ext(ctx, q3, g.pos, nullptr, HD, /*NeoX=*/2, 0, p->rope_base, p->rope_freq_scale,
@@ -457,11 +471,11 @@ namespace
             ggml_tensor* vcat = ggml_set_rows(ctx, rv, ggml_permute(ctx, v3, 0, 2, 1, 3), g.slots);
             ggml_tensor* fa = flash_attn_ext_guarded(ctx, "DSpine draft", ggml_permute(ctx, q3, 0, 2, 1, 3), kcat, vcat,
                                                      g.mask, p->kq_scale, 0.0f, 0.0f, nullptr, GGML_PREC_F32);
-            ggml_tensor* attn_out = ggml_mul_mat(ctx, o_w, ggml_reshape_2d(ctx, fa, NH * HD, b));
+            ggml_tensor* attn_out = ds_mul_mat(ctx, o_w, ggml_reshape_2d(ctx, fa, NH * HD, b));
             ggml_tensor* ffn_inp = ggml_add(ctx, attn_out, inpL);
             ggml_tensor* fh = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, p->eps), ffn_norm);
-            ggml_tensor* act = ggml_mul(ctx, ggml_silu(ctx, ggml_mul_mat(ctx, gate_w, fh)), ggml_mul_mat(ctx, up_w, fh));
-            ggml_tensor* raw = ds_bf16(ctx, ggml_add(ctx, ggml_mul_mat(ctx, down_w, act), ffn_inp));    // [H, b]
+            ggml_tensor* act = ggml_mul(ctx, ggml_silu(ctx, ds_mul_mat(ctx, gate_w, fh)), ds_mul_mat(ctx, up_w, fh));
+            ggml_tensor* raw = ds_bf16(ctx, ggml_add(ctx, ds_mul_mat(ctx, down_w, act), ffn_inp));    // [H, b]
 
             // ---- the code bridge, on rows 1..b-1 ----
             ggml_tensor* r1 = ggml_view_2d(ctx, raw, H, gm, raw->nb[1], raw->nb[1]);                    // [H, g]
@@ -469,11 +483,11 @@ namespace
                                                          std::numeric_limits<float>::min(),
                                                          std::numeric_limits<float>::max()));         // [1, g]
             ggml_tensor* nrm = ds_bf16(ctx, ggml_div(ctx, r1, ggml_scale_bias(ctx, rms, 1.0f, p->bridge_eps)));
-            ggml_tensor* proj = ds_bf16(ctx, ggml_mul_mat(ctx, read_w, nrm));                          // [C, g]
+            ggml_tensor* proj = ds_bf16(ctx, ds_mul_mat(ctx, read_w, nrm));                          // [C, g]
             ggml_tensor* pn = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, proj)));                  // [1, g]
             ggml_tensor* codes = ds_bf16(ctx, ggml_div(ctx, ggml_scale(ctx, proj, sqrt_c),
                                                        ggml_scale_bias(ctx, pn, 1.0f, p->bridge_eps)));
-            ggml_tensor* packed = ds_bf16(ctx, ggml_mul_mat(ctx, bridge, codes));                      // [3R, g]
+            ggml_tensor* packed = ds_bf16(ctx, ds_mul_mat(ctx, bridge, codes));                      // [3R, g]
             ggml_tensor* sv_prev = tsv_anchor;                                                          // [2R, g]
             if (gm > 1)
                 sv_prev = ggml_concat(ctx, tsv_anchor,
@@ -483,7 +497,7 @@ namespace
             ggml_tensor* v_prev = ggml_view_2d(ctx, sv_prev, R, gm, sv_prev->nb[1], R * f32);
             ggml_tensor* msg = ds_bf16(ctx, ggml_mul(ctx, ggml_sigmoid(ctx,
                 ggml_add(ctx, ggml_add(ctx, qv, s_prev), gate_bias)), v_prev));
-            ggml_tensor* delta = ds_bf16(ctx, ggml_mul_mat(ctx, write_w, msg));                        // [H, g]
+            ggml_tensor* delta = ds_bf16(ctx, ds_mul_mat(ctx, write_w, msg));                        // [H, g]
             ggml_tensor* upd = ds_bf16(ctx, ggml_add(ctx, r1, ggml_mul(ctx, delta, rms)));
             ggml_tensor* out = ggml_concat(ctx, ggml_view_2d(ctx, raw, H, 1, raw->nb[1], 0), upd, 1);   // [H, b]
             if (probe)
@@ -500,7 +514,7 @@ namespace
         // ---- the proposal ----
         ggml_tensor* cur = ds_next_norm(ctx, inpL, out_norm, p->eps, true);                              // [H, b]
         ggml_tensor* pred = ggml_view_2d(ctx, cur, H, gm, cur->nb[1], cur->nb[1]);
-        ggml_tensor* logits = ggml_mul_mat(ctx, head, pred);                                            // [V, g]
+        ggml_tensor* logits = ds_mul_mat(ctx, head, pred);                                            // [V, g]
         g.cand = ggml_top_k(ctx, logits, K);                                                            // [K, g]
         if (!backend_supports_op(g.cand))
             return ds_fail("DSpine draft: this backend has no top-k over the vocabulary.");

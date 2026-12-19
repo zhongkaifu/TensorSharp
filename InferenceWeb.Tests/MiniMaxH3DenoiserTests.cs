@@ -671,17 +671,22 @@ public sealed class MiniMaxH3DenoiserTests(ITestOutputHelper output)
             compiles = one.Compiles;
         }
         var context = new GgmlContext(new[] { 0, 1 }, GgmlBackendType.Cuda, enableCollectives: false);   // as a layer-split model makes it
-        var devices = new IAllocator[] { new GgmlAllocator(context, 0), new GgmlAllocator(context, 1) };
-        using var staged = new MiniMaxH3Denoiser(fx.DitPath, BackendType.GgmlCuda, devices: devices);
-        Assert.Equal(new[] { 0, 1 }, staged.Stages.Devices);
-        Assert.True(staged.Preload() > 0);
-        AssertStepsClose(want, Steps(staged, c, null), name + " on two ggml_cuda GPUs");
-        if (c.Lora)
+        try
         {
-            using MiniMaxH3LoraSet stagedSet = LoadLora(manifest, staged, BackendType.GgmlCuda);
-            AssertStepsClose(wantLora, Steps(staged, c, stagedSet), name + " on two ggml_cuda GPUs with the LoRA plug-in");
+            var devices = new IAllocator[] { new GgmlAllocator(context, 0), new GgmlAllocator(context, 1) };
+            using var staged = new MiniMaxH3Denoiser(fx.DitPath, BackendType.GgmlCuda, devices: devices);
+            Assert.Equal(new[] { 0, 1 }, staged.Stages.Devices);
+            Assert.True(staged.Preload() > 0);
+            AssertStepsClose(want, Steps(staged, c, null), name + " on two ggml_cuda GPUs");
+            if (c.Lora)
+            {
+                using MiniMaxH3LoraSet stagedSet = LoadLora(manifest, staged, BackendType.GgmlCuda);
+                AssertStepsClose(wantLora, Steps(staged, c, stagedSet), name + " on two ggml_cuda GPUs with the LoRA plug-in");
+            }
+            Assert.Equal(2 * compiles, staged.Compiles);   // one program a stage wherever one device compiles one
         }
-        Assert.Equal(2 * compiles, staged.Compiles);   // one program a stage wherever one device compiles one
+        // As the model's session does when it retires: the devices' configuration ends with the denoiser.
+        finally { context.ReleasePoolForDisposal(); }
     }
 
     // ================================================================ tensor parallelism (--tp N)
@@ -891,6 +896,20 @@ public sealed class MiniMaxH3DenoiserTests(ITestOutputHelper output)
         Assert.Contains("56 heads", MiniMaxH3Denoiser.TensorParallelRefusal(release, 3, RowParallel(MiniMaxH3ImageFixture.BF16)),
             StringComparison.Ordinal);
         Assert.Null(MiniMaxH3Denoiser.TensorParallelRefusal(release, 1, RowParallel(MiniMaxH3ImageFixture.Q4_K)));
+    }
+
+    /// <summary>ggml_vulkan runs the denoiser (the steps above, in that lane) but is not in the serving contract: no whole clip
+    /// has been validated there, so a host's load refuses it before its companions are resolved, naming the backends the model
+    /// runs on. (A model made directly still loads, as the LoRA host tests make one on the pinned backend.)</summary>
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void AHostsLoadRefusesGgmlVulkan()
+    {
+        Assert.DoesNotContain(BackendType.GgmlVulkan,
+            ModelArchitectureRegistry.All.Single(a => a.Id == MiniMaxH3Model.ArchitectureId).Serving.Backends);
+        using var fx = new MiniMaxH3VideoFixture(MiniMaxH3ImageFixture.BF16);
+        var e = Assert.Throws<ModelLoadRefusedException>(() => ModelBase.Create(fx.DitPath, BackendType.GgmlVulkan));
+        Assert.Contains("--backend ggml_cuda", e.Message, StringComparison.Ordinal);
+        Assert.Contains("not --backend ggml_vulkan:", e.Message, StringComparison.Ordinal);
     }
 
     /// <summary>The model refuses --tp off the direct CUDA backend at load, before its companions are resolved, naming the

@@ -250,7 +250,7 @@ namespace TensorSharp.Models
             step.SetPositions(positions);
             int ringRows = DFlashRingRowsInput(step, n);
             int x = step.HiddenInput(features, cfg.FeatureSize, n);
-            int g = step.RmsNorm(step.MatMul(prefix + "fc.weight", x), step.Weight(prefix + "enc.output_norm.weight"), cfg.Eps);
+            int g = step.RmsNorm(DFlashFeatureProduct(step, x, step.Rows), step.Weight(prefix + "enc.output_norm.weight"), cfg.Eps);
             for (int il = 0; il < cfg.NumLayers; il++)
             {
                 (int k, int v) = EmitDFlashContextKv(step, il, g, n, -1);
@@ -530,7 +530,7 @@ namespace TensorSharp.Models
                         int rows = step.View2(tap, hidden, nb, hidden * f, (long)(firstRow + b0) * hidden * f);
                         x = x < 0 ? rows : step.Op(GraphOp.Concat, [x, rows], [0]);
                     }
-                    int part = step.MatMul(prefix + "fc.weight", x, nb);   // (its columns: a family's exact float rows take them)
+                    int part = DFlashFeatureProduct(step, x, nb);   // (its columns: a family's exact float rows take them)
                     g = g < 0 ? part : step.Op(GraphOp.Concat, [g, part], [1]);
                     (lastBlock, lastRows) = (x, nb);
                 }
@@ -716,7 +716,7 @@ namespace TensorSharp.Models
                     f = EmitDFlashConv(step, f, ffnTaps, names[DfFfnConvBase], side: 0, b, zeros);
                 }
                 // The drafter ships gate and up apart (the trunk's gate/up fusion covers blk.N. names only).
-                f = step.MatMul(names[DfFfnDown], step.Op(GraphOp.SwigluSplit, step.MatMul(names[DfFfnGate], f), step.MatMul(names[DfFfnUp], f)));
+                f = UnnormalizedRowsProduct(step, names[DfFfnDown], step.Op(GraphOp.SwigluSplit, step.MatMul(names[DfFfnGate], f), step.MatMul(names[DfFfnUp], f)));
                 if (cfg.HasConv) f = EmitDFlashConv(step, f, ffnTaps, names[DfFfnConvBase], side: 1, b, zeros);
                 x = step.Op(GraphOp.Add, f, x);
             }
@@ -1091,6 +1091,13 @@ namespace TensorSharp.Models
             }
             return outputs;
         }
+
+        /// <summary>The drafter's <c>fc</c> over the target's taps <paramref name="x"/> [feature, <paramref name="columns"/>]: its residual
+        /// stream (a hyper-connection family's streams' mean), which is not normalized (<see cref="UnnormalizedRowsProduct"/>), unless
+        /// the drafter taps the mixers' normed inputs (<see cref="DFlashConfig.MixerInputTaps"/>).</summary>
+        private int DFlashFeatureProduct(GraphStep step, int x, int columns)
+            => DFlashSettings is { MixerInputTaps: true } ? step.MatMul(DFlashConfig.WeightPrefix + "fc.weight", x, columns)
+                : UnnormalizedRowsProduct(step, DFlashConfig.WeightPrefix + "fc.weight", x, columns: columns);
 
         /// <summary>Rows <paramref name="ids"/> of a [vocab, rank] selector codebook as [rank, ids], with a quantized table's
         /// per-tensor scale (as the per-op gather applies it).</summary>

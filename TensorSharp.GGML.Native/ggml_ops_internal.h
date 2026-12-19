@@ -304,8 +304,27 @@ namespace tsg
     };
 
     extern DeviceState g_device_states[TSG_MAX_DEVICES];
-    // Number of initialized device slots. 1 for the classic single-device path.
+    // Number of initialized device slots. 1 for the classic single-device path. The slots (and their backends) stay
+    // until TSGgml_Shutdown, so the loops over every rank's caches and the rank checks read this; whether ranks past 0 are
+    // in use is multi_device_live().
     extern std::atomic<int> g_device_count;
+    // The multi-device contexts not retired yet: every multi-device init over two or more ranks (TSGgml_TensorParallelInit,
+    // TSGgml_MultiDeviceInit, TSGgml_TensorParallelInitLoopback) adds one, the owner of its context gives it back
+    // (TSGgml_ReleaseMultiDevice: GgmlContext.ReleasePoolForDisposal, the disposal of its tensor-parallel group), and a
+    // teardown (TSGgml_Shutdown) clears them and starts a new epoch, so a context from before it gives back nothing.
+    extern std::atomic<int> g_live_multi_device_contexts;
+    extern std::atomic<std::int64_t> g_device_epoch;
+    // Whether a context over several device slots may still run. The single-device paths (fused kernels, the prompt
+    // conveyor, the device-copy shortcuts that address one device's copy of a key) gate on its absence. They had gated on
+    // g_device_count, which stays at its peak until TSGgml_Shutdown: one multi-device context turned them off for the rest
+    // of the process, every later single-device model and test included. A count, not the last init's identity: one
+    // multi-device context retired while another is still live (a second tensor-parallel model made beside the first, then
+    // disposed) leaves them off until the other is retired too.
+    inline bool multi_device_live()
+    {
+        return g_live_multi_device_contexts.load(std::memory_order_acquire) > 0
+            && g_device_count.load(std::memory_order_acquire) > 1;
+    }
     // Active rank for the calling thread. Per-thread so a rank worker pool can
     // drive several GPUs concurrently without stepping on each other.
     extern thread_local int g_active_rank;
@@ -467,6 +486,20 @@ namespace tsg
     // Process-wide, like the queue it stands for; see ggml_ops_host_read_gate.h.
     extern HostReadGate g_pending_gpu_work;
 
+    // The matrix types whose products ggml-cuda may run with 4-bit activations: on GPUs with block-scaled FP4 tensor cores
+    // (CC 12.x) its MMQ quantizes the activation rows of an NVFP4 or MXFP4 product to that format (W4A4) unless the op asks
+    // for GGML_PREC_Q8 on src[1] (mmq.cu, ggml_cuda_mmq_get_prec_src1, at bb877c0c), while its matvec (MMVQ, up to 8 rows)
+    // quantizes them to 8 bits. An 8-bit activation request (a graph's, the MoE prefill's) names the FP4 types it covers
+    // as a mask of these bits; fp4_activation_bit gives a matrix type's (0 for every other type).
+    constexpr int TSG_Q8_ACTIVATIONS_NVFP4 = 1;
+    constexpr int TSG_Q8_ACTIVATIONS_MXFP4 = 2;
+    constexpr int TSG_Q8_ACTIVATIONS_FP4 = TSG_Q8_ACTIVATIONS_NVFP4 | TSG_Q8_ACTIVATIONS_MXFP4;
+
+    inline int fp4_activation_bit(ggml_type type)
+    {
+        return type == GGML_TYPE_NVFP4 ? TSG_Q8_ACTIVATIONS_NVFP4 : type == GGML_TYPE_MXFP4 ? TSG_Q8_ACTIVATIONS_MXFP4 : 0;
+    }
+
     // True iff we're allowed to defer the sync after this op:
     //   - async mode is on,
     //   - the result was bound zero-copy (host memory directly mapped to a Metal
@@ -485,6 +518,16 @@ namespace tsg
     {
         g_pending_gpu_work.mark_pending();
     }
+
+    // TS_GGML_PRODUCT_RANGE (a diagnostic, off unless set): every graph runs one node at a time (the node profiler's path,
+    // graph_node_profile_enabled) and, before each MUL_MAT / MUL_MAT_ID, the magnitude of its F32 operands is read back:
+    // the largest |x| of the rows (src1) and of an F32 activation src0, the elements past F16's 65504 and the largest
+    // |sum| of a 32-element block (what a q8_1 quantization of the rows stores in F16), by the step's width as ggml-vulkan
+    // picks its kernel (one row, 2..8 rows: matrix-vector; more: matrix-matrix, F16 operands). Sites are keyed by the
+    // product, its weight's type and shape and what made its rows (through layout ops; "norm" for a normalization's output,
+    // with or without its weight and bias). "1" prints the table to stderr; any other value is a file it rewrites.
+    bool product_range_enabled();
+    ggml_status product_range_compute(ggml_backend_t backend, ggml_cgraph* graph);
 
     // Bumped once per GGML_LOG_LEVEL_ERROR line ggml emits (see
     // filtered_ggml_log), and latched when one of those lines shows up while we
@@ -512,6 +555,7 @@ namespace tsg
     // TSGgml_RecreateBackend exists for, and it is the only thing that clears this.
     inline ggml_status compute_graph(ggml_backend_t backend, ggml_cgraph* graph)
     {
+        if (product_range_enabled()) return product_range_compute(backend, graph);
         // ggml-cpu: a compute outside the graph runtime runs on the thread pool for its products' width.
         if (g_backend_type == BACKEND_TYPE_CPU) cpu_pools_select_for(backend, graph);
         const std::uint64_t before = g_ggml_error_count.load(std::memory_order_acquire);
@@ -532,6 +576,54 @@ namespace tsg
         if (g_backend_type == BACKEND_TYPE_CPU && !(bonsai_any_transform() && bonsai_weight_has_transform(key)))
             if (ggml_tensor* r = cpu_weight_product(ctx, w, x)) return r;
         return bonsai_mul_mat(ctx, w, x, key);
+    }
+
+    // ggml-vulkan's products of several rows (a MUL_MAT of more than 8 rows, a MUL_MAT_ID of more than 8 tokens) read F32
+    // operands as F16 on a device with F16 arithmetic, where a value past 65504 is infinite (its F32 shaders are built only
+    // for devices without F16, and supports_op refuses an F32 operand request). A product of rows that are not normalized (a
+    // gated MLP's intermediate, a residual stream) takes each row divided by s = max(1, |row| / 4096) there and multiplies the
+    // product's row by s: the same values in exact arithmetic, the same bits for a row within that norm (s is exactly 1), and
+    // for one beyond it no value past 4096 nor 32-value block sum (a q8_1 quantization's F16 sum) past 23170 (the graph IR's
+    // GraphCapabilities.HalfOperandProducts with StandardDecoderModel.HalfSafeRows). Elsewhere, and for one row, the product as
+    // it is. TS_GGML_VULKAN_HALF_SAFE_ROWS=0 (an A/B switch, also read by GgmlGraphExecutor) leaves the rows as they are.
+    inline bool half_operand_rows(std::int64_t rows)
+    {
+        static const bool off = [] { const char* e = std::getenv("TS_GGML_VULKAN_HALF_SAFE_ROWS"); return e != nullptr && std::strcmp(e, "0") == 0; }();
+        return g_backend_type == BACKEND_TYPE_VULKAN && rows > 1 && !off;
+    }
+
+    // Rows x divided by their scale s = max(1, |row| / 4096), and s [1, ne1, ne2, ne3].
+    inline std::pair<ggml_tensor*, ggml_tensor*> half_safe_rows(ggml_context* ctx, ggml_tensor* x)
+    {
+        if (!ggml_is_contiguous(x)) x = ggml_cont(ctx, x);
+        constexpr float norm = 4096.0f;
+        ggml_tensor* norm_over = ggml_sqrt(ctx, ggml_scale(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, x)), 1.0f / (norm * norm)));
+        ggml_tensor* scale = ggml_clamp(ctx, norm_over, 1.0f, std::numeric_limits<float>::max());
+        return { ggml_div(ctx, x, scale), scale };
+    }
+
+    // w · x over rows x that are not normalized (half_operand_rows).
+    inline ggml_tensor* unnormalized_mul_mat(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x)
+    {
+        if (!half_operand_rows(x->ne[1] * x->ne[2] * x->ne[3])) return ggml_mul_mat(ctx, w, x);
+        auto [rows, scale] = half_safe_rows(ctx, x);
+        return ggml_mul(ctx, ggml_mul_mat(ctx, w, rows), scale);
+    }
+
+    // Whether a gated activation can pass F16's 65504: not a SwiGLU clamped below 255 (|silu(min(g, L)) * clamp(u, -L, L)| <=
+    // L^2 < 65504: DeepSeek V4.1, GLM-5.3 Flash), nor GPT-OSS's SwiGLU-OAI (clamped likewise); the graph IR's SwigluMayPassHalf.
+    inline bool activation_may_pass_half(bool oai, float swiglu_limit)
+    {
+        return !oai && !(swiglu_limit > 0.0f && static_cast<double>(swiglu_limit) * swiglu_limit < 65504.0);
+    }
+
+    // The experts w (MUL_MAT_ID by ids [K, tokens]) over activations x [ff, K, tokens] that are not normalized: each route's
+    // row through half_safe_rows, the route's output [n, K, tokens] times its scale (half_operand_rows).
+    inline ggml_tensor* unnormalized_mul_mat_id(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* ids)
+    {
+        if (!half_operand_rows(ids->ne[1])) return ggml_mul_mat_id(ctx, w, x, ids);
+        auto [rows, scale] = half_safe_rows(ctx, x);
+        return ggml_mul(ctx, ggml_mul_mat_id(ctx, w, rows, ids), scale);
     }
 
     // Same, for the paths that submit asynchronously and drain separately.
@@ -1001,7 +1093,8 @@ namespace tsg
         int n_used = 0;
         int seq_len = 1;             // 1 for autoregressive decode, C for DiffusionGemma blocks
         bool independent_decode_rows = false; // preserve scalar expert arithmetic in a decode batch
-        bool q8_nvfp4_activations = false;
+        // The FP4 types (TSG_Q8_ACTIVATIONS_* bits) whose expert products keep 8-bit activations: the graph's request.
+        int q8_fp4_activations = 0;
         int hidden = 0;
         int n_ff = 0;
 
@@ -1451,7 +1544,7 @@ namespace tsg
         // activation 3 only: each route's scale of its up product before the
         // square, F32 [seq_len, n_used] as routing_weights; null for none.
         const float* route_up_scales = nullptr,
-        const std::array<const float*, 3>& expert_scales = {}, bool q8_nvfp4_activations = false,
+        const std::array<const float*, 3>& expert_scales = {}, int q8_fp4_activations = 0,
         // activation 0 only: > 0 clamps the gate to (-inf, limit] and the up
         // product to [-limit, limit] first (HostMoeSegment::swiglu_limit).
         float swiglu_limit = 0.0f);
@@ -1465,7 +1558,10 @@ namespace tsg
     // Page-locks the host range holding an offloaded expert stack so the H2D
     // stream DMAs instead of trickling through the driver's staging buffer:
     // measured 9.3 -> 55.6 GB/s on PCIe 5.0 x16 with the GGUF mmap. Costs no
-    // extra host memory (the mmap's own pages are locked) and ~65 ms/GiB once.
+    // extra host memory (the mmap's own pages are locked) and ~65 ms/GiB once -
+    // except where the driver locks no read-only mapping: there the mapping is
+    // made private and each locked page is copied, its locked bytes in anonymous
+    // memory (0.49 s/GiB on an A40 VM), freed with the lock (tsg_host_mapping.h).
     // Returns false when pinning is disabled, over budget, or unsupported, in
     // which case the caller simply gets the slower pageable copy.
     //
@@ -1635,6 +1731,14 @@ namespace tsg
     // A single-image F32 VAE can prefer CUDA offload when cuDNN is available.
     // The environment override still wins; other callers remain opt-in on CUDA.
     bool fast_conv_enabled(bool prefer_cuda = false);
+    // The CONV_2D geometry the vendor dispatch takes (equal X/Y stride and
+    // padding, no dilation). graph_compute_fast_conv leaves any other CONV_2D
+    // node to ggml's own kernel, which is no F32 path on ggml_metal or
+    // ggml_cuda: a caller that needs F32 must not emit one there.
+    constexpr bool fast_conv_geometry(int s0, int s1, int p0, int p1, int d0, int d1)
+    {
+        return s0 > 0 && s0 == s1 && p0 >= 0 && p0 == p1 && d0 == 1 && d1 == 1;
+    }
     // Upstream CONV_2D uses op_params[0..6]. TensorSharp's vendor dispatch
     // reserves the next word to prohibit reduced-precision conversion.
     constexpr int k_conv_full_precision_param = 7;

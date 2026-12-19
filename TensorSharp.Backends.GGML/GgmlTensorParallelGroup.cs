@@ -269,6 +269,9 @@ namespace TensorSharp.GGML
             _workers?.Dispose();
             if (Degree > 1)
                 OpRegistry.PreInvokeHook = null;
+            // The group's devices are done with (its models went first): the native single-device paths serve the next
+            // one-device context again, as when a layer split's devices are disposed (GgmlLayerSplitDevices).
+            _context.ReleaseDevices();
         }
 
         // --- Per-op device routing -----------------------------------------

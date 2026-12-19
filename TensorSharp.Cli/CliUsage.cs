@@ -615,8 +615,8 @@ namespace TensorSharp.Cli
                 new OptionHelp(TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName + " <a>",
                     "Activations of an NVFP4 model's prompt-row products: fp4 (the default, as llama.cpp: W4A4 on the FP4 " +
                     "tensor cores of CC 12.x GPUs) or q8 (W4A8: 8-bit activations, the default decode precision, with lower perplexity and " +
-                    "slower prompts). Takes effect on CC 12.x GPUs with --backend cuda and ggml_cuda; elsewhere prompt rows " +
-                    "use 8-bit activations either way. Default: fp4.",
+                    "slower prompts). Takes effect on CC 12.x GPUs with --backend cuda and ggml_cuda (there also on MXFP4 models' " +
+                    "products, such as gpt-oss's experts); elsewhere prompt rows use 8-bit activations either way. Default: fp4.",
                     TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName + " q8"),
             }),
             ("Prompt attention (--backend cuda)", new[]

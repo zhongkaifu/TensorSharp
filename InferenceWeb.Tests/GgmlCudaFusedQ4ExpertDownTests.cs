@@ -45,8 +45,9 @@ public sealed class GgmlCudaFusedQ4ExpertDownTests
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
         CudaDevice device = CudaDevice.GetDevice(0);
         bool supportedWidth = verify ? rows is >= 2 and <= 8 : rows <= 2;
-        bool expectFusion = supportedWidth && CudaDevice.GetDeviceCount() == 1 && device.ComputeCapabilityMajor == 12
-            && device.ComputeCapabilityMinor == 0;
+        // The fused kernel serves a one-device context on any machine (the native gate is a live multi-device configuration,
+        // not the GPUs the machine has).
+        bool expectFusion = supportedWidth && device.ComputeCapabilityMajor == 12 && device.ComputeCapabilityMinor == 0;
         string flag = verify ? VerifyFlag : Flag;
         using var env = new NativeEnvScope();
         var rng = new Random(1407);
@@ -105,8 +106,7 @@ public sealed class GgmlCudaFusedQ4ExpertDownTests
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
         CudaDevice device = CudaDevice.GetDevice(0);
-        bool expectFusion = CudaDevice.GetDeviceCount() == 1 && device.ComputeCapabilityMajor == 12
-            && device.ComputeCapabilityMinor == 0;
+        bool expectFusion = device.ComputeCapabilityMajor == 12 && device.ComputeCapabilityMinor == 0;
         using var env = new NativeEnvScope();
         var rng = new Random(3269);
         const int iq4BlockBytes = 136, idsPitch = Experts;

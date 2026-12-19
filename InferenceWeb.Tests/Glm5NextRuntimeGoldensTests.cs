@@ -435,10 +435,31 @@ public sealed class Glm5NextRuntimeGoldensTests(ITestOutputHelper output) : IDis
             // DeepSeek's S2 rule): at most two outputs or a tenth of them past it, none past 0.6.
             var spikes = Enumerable.Range(0, n).Where(i => distances[i].L2 > 4 * units[i]).ToArray();
             int allowedSpikes = Math.Max(2, (int)Math.Ceiling(0.1 * n));
+            // A spike where the frozen output is the one that left the model's exact arithmetic (its lane's rounding took the other
+            // side of a near tie in a pool or an expert) is the reference's flip, not the runtime's, and does not count: the
+            // runtime's output within 4x its unit of the exact one, the frozen output past it, and another frozen legacy lane's
+            // output within 4x the unit of the runtime's (the legacy took the runtime's side there itself, so a runtime that
+            // computes something else, exact arithmetic included, still counts). A lane frozen on one device and run on another
+            // meets them: on ggml_vulkan the frozen A40 outputs 5, 6 and 8 of the long prompt sit 3.8e-2 to 4.1e-2 from the exact
+            // arithmetic, where the RTX PRO 4000 Blackwell's runtime, the frozen ggml_metal lane and the exact arithmetic agree
+            // within 1e-3.
+            var fromExact = Enumerable.Range(0, n).Select(i => (Runtime: MuseGlimmerGoldens.Distance(exact.Outputs[i], result.Outputs[i]).RelL2,
+                Frozen: MuseGlimmerGoldens.Distance(exact.Outputs[i], refs[i].Case.Outputs[i].Values).RelL2)).ToArray();
+            var frozenLanes = Glm5NextGoldens.Lanes.Select(l => Glm5NextGoldens.CasesOf(l).TryGetValue(caseName, out var c) ? c : null)
+                .Where(c => c != null && c.Outputs.Length == n).ToArray();
+            bool LegacySides(int i) => frozenLanes.Any(c => c.Lane != refs[i].Case.Lane && (c.Tokens == null || refs[i].Case.Tokens == null
+                    || TokensAgreeBefore(caseName, c.Tokens, refs[i].Case.Tokens, i))
+                && MuseGlimmerGoldens.Distance(c.Outputs[i].Values, result.Outputs[i]).RelL2 <= 4 * units[i]);
+            bool FrozenFlip(int i) => fromExact[i].Runtime <= 4 * units[i] && fromExact[i].Frozen > 4 * units[i] && LegacySides(i);
             foreach (int i in spikes)
+            {
+                string verdict = FrozenFlip(i) ? " -> the frozen output's flip, not counted" : "";
                 output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                    $"  output {i}: relL2 {distances[i].L2:E3} above 4 x {units[i]:E2} (the frozen legacy lanes disagree there by {sensitivity[i]:E3})"));
-            Assert.True(spikes.Length <= allowedSpikes, $"{caseName} on {lane}: {spikes.Length} outputs above 4x their unit (at most {allowedSpikes})");
+                    $"  output {i}: relL2 {distances[i].L2:E3} above 4 x {units[i]:E2} (the frozen legacy lanes disagree there by {sensitivity[i]:E3}; from the exact arithmetic: runtime {fromExact[i].Runtime:E3}, frozen {fromExact[i].Frozen:E3}{verdict})"));
+            }
+            int counted = spikes.Count(i => !FrozenFlip(i));
+            Assert.True(counted <= allowedSpikes,
+                $"{caseName} on {lane}: {counted} outputs above 4x their unit (at most {allowedSpikes}; {spikes.Length - counted} more are the frozen outputs' own flips)");
             Assert.True(distances.All(d => d.L2 <= 0.6), $"{caseName} on {lane}: an output {distances.Max(d => d.L2):E3} from the frozen one");
             // The argmax wherever the frozen top-2 margin is above the near-tie bound (and the output is no allowed spike).
             int checkedRows = 0, nearTies = 0;

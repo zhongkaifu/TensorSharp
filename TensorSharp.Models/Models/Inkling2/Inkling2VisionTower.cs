@@ -503,7 +503,8 @@ namespace TensorSharp.Models
             // [4c, tokens] is patch-outer, out[s * c + ch].
             int group = MergeSize * MergeSize;
             NetValue merged = b.Reshape(b.GetRows(x, b.InputI32(geo.MergeGather)), (long)c * group, geo.Tokens);
-            NetValue a = b.GeluErf(b.Linear(merged, "mm.1.weight", Weights.Contains("mm.1.bias") ? "mm.1.bias" : null));
+            // The gathered rows are the residual stream (the tower has no post-norm): b.UnnormalizedLinear.
+            NetValue a = b.GeluErf(b.UnnormalizedLinear(merged, "mm.1.weight", Weights.Contains("mm.1.bias") ? "mm.1.bias" : null));
             return b.Linear(a, "mm.2.weight", Weights.Contains("mm.2.bias") ? "mm.2.bias" : null);
         }
 

@@ -309,9 +309,39 @@ namespace TensorSharp.Models.Graph
             return bias.Valid ? Add(y, bias) : y;
         }
 
-        /// <summary>A SwiGLU feed-forward: down · (silu(gate · x) * (up · x)).</summary>
+        /// <summary>
+        /// Rows <paramref name="x"/> that are not normalized (a residual stream, a gated MLP's intermediate), for a product that
+        /// reads them: on an executor whose products of several rows may take F32 operands in F16
+        /// (<see cref="GraphCapabilities.HalfOperandProducts"/>: ggml-vulkan, where a value past 65504 is infinite), a value of
+        /// more than one row gets each row divided by its scale s = max(1, |row| / 4096) [1, ne1, ne2, ne3], by which the caller
+        /// multiplies the product's row: the same values in exact arithmetic, the same bits for a row within that norm (s is
+        /// exactly 1), and no value past 4096 nor 32-value block sum past 23170 for one beyond it (StandardDecoderModel's
+        /// HalfSafeRows). Elsewhere, and for one row, <paramref name="x"/> itself and no scale.
+        /// </summary>
+        public (NetValue Rows, NetValue Scale) HalfSafeRows(NetValue x)
+        {
+            if (!Capabilities.HalfOperandProducts || x.Ne1 * x.Ne2 * x.Ne3 <= 1) return (x, default);
+            const float norm = 4096f;
+            NetValue normOver = Unary(GraphOp.Sqrt, Scale(SumRows(Unary(GraphOp.Sqr, x)), 1f / (norm * norm)));
+            NetValue scale = Clamp(normOver, 1f, float.PositiveInfinity);
+            return (Div(x, scale), scale);
+        }
+
+        /// <summary>A linear layer (<see cref="Linear(NetValue, string, string)"/>) over rows that are not normalized, safe from F16
+        /// operands (<see cref="HalfSafeRows"/>): the product's row times the input row's scale, then the bias.</summary>
+        public NetValue UnnormalizedLinear(NetValue x, string weight, string bias = null)
+        {
+            (NetValue rows, NetValue scale) = HalfSafeRows(x);
+            if (!scale.Valid) return Linear(x, weight, bias);
+            NetValue w = Weight(weight);
+            NetValue y = Mul(Scale(MatMul(w, rows), WeightScale(weight)), scale);
+            return bias == null ? y : Add(y, Vector(bias, w.Ne1));
+        }
+
+        /// <summary>A SwiGLU feed-forward: down · (silu(gate · x) * (up · x)), whose down projection reads rows that are not
+        /// normalized (<see cref="UnnormalizedLinear"/>).</summary>
         public NetValue FeedForward(NetValue x, string gate, string up, string down)
-            => Linear(SwiGlu(Linear(x, gate), Linear(x, up)), down);
+            => UnnormalizedLinear(SwiGlu(Linear(x, gate), Linear(x, up)), down);
 
         /// <summary>A GELU MLP: fc2 · gelu_erf(fc1 · x + b1) + b2 (biases optional).</summary>
         public NetValue GeluMlp(NetValue x, string fc1, string bias1, string fc2, string bias2)
@@ -377,8 +407,11 @@ namespace TensorSharp.Models.Graph
         /// [KW * KH * Cin (tap-major), Cout] F32 (weight "name#im2col"). Returns [Cout, OW, OH]. For few input channels
         /// (an audio front end's first conv) or small maps; a depthwise conv takes <see cref="DepthwiseConv2d(NetValue, NetValue,
         /// int, int, int, int, int, int)"/>, a pointwise one <see cref="Linear(NetValue, NetValue, NetValue)"/>.
+        /// <paramref name="accPrecision"/> / <paramref name="srcPrecision"/>: the product's precision requests
+        /// (<see cref="MatMul(NetValue, NetValue, int, int)"/>; 0: the backend's own).
         /// </summary>
-        public NetValue Conv2d(NetValue x, string weight, string bias, int strideW, int strideH, int padW, int padH)
+        public NetValue Conv2d(NetValue x, string weight, string bias, int strideW, int strideH, int padW, int padH,
+            int accPrecision = 0, int srcPrecision = 0)
         {
             NetworkWeight w = Weights.Get(weight);
             if (w.Ne.Length != 4 && w.Ne.Length != 3) throw new ArgumentException($"conv2d weight '{weight}' [{string.Join(", ", w.Ne)}]: [KW, KH, Cin, Cout]");
@@ -409,7 +442,7 @@ namespace TensorSharp.Models.Graph
                                 dst[co * taps * cin + (ky * kw + kx) * cin + ci] = src[kx + kw * (ky + kh * (ci + cin * co))];
                 return set.AddF32(weight + "#im2col", dst, taps * cin, cout);
             });
-            NetValue y = MatMul(Weight(laid.Name), Reshape(columns, kw * kh * cin, ow * oh));
+            NetValue y = MatMul(Weight(laid.Name), Reshape(columns, kw * kh * cin, ow * oh), accPrecision, srcPrecision);
             if (bias != null) y = Add(y, Vector(bias, cout));
             return Reshape(y, cout, ow, oh);
         }

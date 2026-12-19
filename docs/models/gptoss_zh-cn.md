@@ -287,6 +287,16 @@ dotnet run --project TensorSharp.Cli -c Release -- --model models/gpt-oss-20b-MX
 - **一致性：** 投机流会一直跟随普通贪心解码，直到 verify 窗口的内核翻转一个接近的选择
   （`SpeculativeDecodingMatchesPlainGreedy` 覆盖合成文件）。
 
+**Blackwell 上的 8 位激活。** 在具备 FP4 Tensor Core 的 GPU（CC 12.x）上，ggml-cuda 在矩阵乘超过 8 行时以 MXFP4 舍入的激活
+（W4A4）乘 MXFP4 权重，8 行以内（其 matvec）使用 8 位激活。在 `ggml_cuda` 上，运行时对每个序列不超过 16 行的步请求 8 位激活，
+与 NVFP4 权重相同：无论多少请求共享的 decode 步，以及最多为块草稿器 16 行的 verify 窗口。这样一个请求的 token 不再取决于
+同一步中的其他请求，verify 窗口的各行就是相应位置的 decode 行，投机保持无损
+（`Fp4VerifyWindowTests.AVerifyWindowPastTheMatvecRowsGivesTheDecodeRowsOfItsPositions`；在 W4A4 下，合成文件 13 行
+窗口与 decode 行的相对 L2 距离为 0.40-1.0，12 个正确草稿只接受 1 个）。prompt 块仍使用 W4A4，除非指定
+`--nvfp4-prompt-activations q8`。在 RTX PRO 4000 Blackwell 上以 gpt-oss-20b-MXFP4 实测
+（每组交替运行 4 次）：9-32 个并发请求的解码慢 6.5-12 %（12 个请求：599 -> 526 token/s；32 个：882 -> 814），1-8 个请求的解码
+以及 512 或 2048 token 的 prompt 不变（差异在 1 % 以内）。
+
 投机代价调节器（`SpeculationCostGovernor`）把起草与普通步对比测量，在起草不划算的地方把它停下；上面的运行都经过了它。
 TensorAgent 的投机设置默认使用 n-gram 草稿，现在也会在 GPT-OSS 上投机（它的目录把 gpt-oss-20b 列为实验性）。
 

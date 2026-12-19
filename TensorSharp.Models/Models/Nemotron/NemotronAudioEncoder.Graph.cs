@@ -35,6 +35,21 @@ public sealed partial class NemotronAudioEncoder
     private NetworkWeights _graphWeights;
     private NetworkGraph _graph;
 
+    /// <summary>
+    /// The accumulation and operand precision the program's products ask for (0: the executor's own). ggml-cuda multiplies
+    /// F32 values at TF32 wherever cuBLAS (its handles run CUBLAS_TF32_TENSOR_OP_MATH) or its mmf kernels take the tensor
+    /// cores, and which shapes do is the GPU's cuBLAS heuristics' choice (an A40 took FFMA kernels for this encoder's products
+    /// and matched the official F32 reference to 3e-7; an RTX PRO 4000 Blackwell took TF32 ones, 1.3e-4 off). A companion
+    /// whose product matrices are all stored in F32 therefore computes every product in F32 on ggml_cuda (its matrices, the
+    /// subsampling conv's kernel and the attention's products of activations): the graph builder's exact F32 product, cuBLAS
+    /// in pedantic F32, as Gemma 4's vision tower does. A companion with BF16 or F16 matrices (prepare_f32.py's keeps the
+    /// checkpoint's BF16) takes ggml-cuda's own products throughout, as llama.cpp does: the faster kernels, whose BF16 matrix
+    /// products round their activations to BF16 anyway. Measured at the real dimensions (BF16 matrices, 10.44 s and 60 s
+    /// clips, interleaved A/B on an A40 and the Blackwell): exact products of every matrix took 1.6x to 3x the encoder's time;
+    /// of the F32 values only (the attention's products and the conv) 1.08x to 1.21x; of the conv alone 1.05x to 1.07x (A40).
+    /// </summary>
+    private int _productPrecision;
+
     /// <summary>Where the graph path's embeddings are handed back (the model's tower allocator: host memory on direct CUDA,
     /// as the managed path's were); null: the weights' allocator.</summary>
     private IAllocator _outputAllocator;
@@ -62,6 +77,7 @@ public sealed partial class NemotronAudioEncoder
     private void LoadGraphWeights(GgufFile gguf, IAllocator allocator, BackendType backend, IGraphExecutor executor)
     {
         _graphWeights = new NetworkWeights(allocator, backend);
+        bool f32Matrices = true;
         foreach (GgufTensorInfo info in gguf.Tensors.Values)
         {
             if (!_shapes.TryGetValue(info.Name, out int[] shape)) continue;
@@ -71,6 +87,7 @@ public sealed partial class NemotronAudioEncoder
                 (shape.Length == 2 || (shape.Length > 2 && shape.Skip(2).All(n => n == 1)));
             if (matrix)
             {
+                f32Matrices &= info.Type == GgmlTensorType.F32;
                 _graphWeights.LoadTensor(gguf, info.Name);
                 continue;
             }
@@ -96,6 +113,7 @@ public sealed partial class NemotronAudioEncoder
             _graphWeights.AddF32(p + "#scale", scale, _hidden);
             _graphWeights.AddF32(p + "#shift", shift, _hidden);
         }
+        _productPrecision = backend == BackendType.GgmlCuda && f32Matrices ? NetworkBuilder.PrecisionF32Value : 0;
         _graph = new NetworkGraph(_graphWeights, executor, "nemotron audio encoder");
     }
 
@@ -118,7 +136,8 @@ public sealed partial class NemotronAudioEncoder
         NetValue x = b.Input(mel, 1, MelBins, frames);                                          // [1, mel, time]
 
         // Subsampling: each conv stage halves mel and time; the rows past the valid frames are zeros after every conv.
-        x = b.Conv2d(x, Encoder + "subsampling.layers.0.weight", Encoder + "subsampling.layers.0.bias", 2, 2, 1, 1);
+        x = b.Conv2d(x, Encoder + "subsampling.layers.0.weight", Encoder + "subsampling.layers.0.bias", 2, 2, 1, 1,
+            _productPrecision, _productPrecision);
         Halve(ref time, ref frequency, ref valid);
         x = b.Relu(MaskTime(b, x, time, valid));
         x = DepthwiseStage(b, x, 2, ref time, ref frequency, ref valid);
@@ -126,7 +145,7 @@ public sealed partial class NemotronAudioEncoder
         x = DepthwiseStage(b, x, 5, ref time, ref frequency, ref valid);
         x = Pointwise(b, x, 6, time, valid);
         // Channel-major features per time row (c * mel + f), as HF flattens [channels, frequency].
-        x = b.Linear(b.Reshape(b.Cont(b.Permute(x, 1, 0, 2, 3)), (long)c * frequency, time),
+        x = Linear(b, b.Reshape(b.Cont(b.Permute(x, 1, 0, 2, 3)), (long)c * frequency, time),
             Encoder + "subsampling.linear.weight", Bias(Encoder + "subsampling.linear"));
 
         NetValue positions = b.Input(RelativePositions(time), _hidden, 2 * time - 1);
@@ -143,10 +162,37 @@ public sealed partial class NemotronAudioEncoder
         }
         x = b.RmsNorm(x, 1e-5f, b.Vector("sound_projection.norm.weight", _hidden));
         if (Bias("sound_projection.norm") is { } normBias) x = b.Add(x, b.Vector(normBias, _hidden));
-        x = b.Linear(x, "sound_projection.linear1.weight", Bias("sound_projection.linear1"));
+        x = Linear(b, x, "sound_projection.linear1.weight", Bias("sound_projection.linear1"));
         x = b.Relu(x);
         x = b.Mul(x, x);
-        return b.Linear(x, "sound_projection.linear2.weight", Bias("sound_projection.linear2"));
+        // A square: not normalized. An all-F32 companion on ggml_cuda takes it as an exact F32 product (_productPrecision); an
+        // executor whose products of several rows read F32 operands as F16 (ggml-vulkan) takes it through HalfSafeRows. The two
+        // never apply together.
+        return _productPrecision != 0
+            ? Linear(b, x, "sound_projection.linear2.weight", Bias("sound_projection.linear2"))
+            : b.UnnormalizedLinear(x, "sound_projection.linear2.weight", Bias("sound_projection.linear2"));
+    }
+
+    /// <summary>weight · x (a matrix or an activation) at <see cref="_productPrecision"/>; the exact product takes F32 values
+    /// only, so a matrix in any other format keeps the executor's own product.</summary>
+    private NetValue Product(NetworkBuilder b, NetValue weight, NetValue x)
+        => _productPrecision != 0 && weight.Format == GraphFormat.F32
+            ? b.MatMul(weight, x, _productPrecision, _productPrecision)
+            : b.MatMul(weight, x);
+
+    /// <summary><see cref="NetworkBuilder.Linear(NetValue, string, string)"/> with <see cref="Product"/>.</summary>
+    private NetValue Linear(NetworkBuilder b, NetValue x, string weight, string bias)
+    {
+        NetValue w = b.Weight(weight);
+        NetValue y = b.Scale(Product(b, w, x), b.WeightScale(weight));
+        return bias == null ? y : b.Add(y, b.Vector(bias, w.Ne1));
+    }
+
+    /// <summary><see cref="NetworkBuilder.Linear(NetValue, NetValue, NetValue)"/> with <see cref="Product"/>.</summary>
+    private NetValue Linear(NetworkBuilder b, NetValue x, NetValue weight, NetValue bias)
+    {
+        NetValue y = Product(b, weight, x);
+        return bias.Valid ? b.Add(y, bias) : y;
     }
 
     private static void Halve(ref int time, ref int frequency, ref int valid)
@@ -170,7 +216,7 @@ public sealed partial class NemotronAudioEncoder
     {
         string p = Encoder + $"subsampling.layers.{layer}";
         long c = x.Ne0, mels = x.Ne1, n = x.Ne2;
-        NetValue y = b.Linear(b.Reshape(x, c, mels * n), b.Weight(p + ".weight", c, _channels), b.Vector(p + ".bias", _channels));
+        NetValue y = Linear(b, b.Reshape(x, c, mels * n), b.Weight(p + ".weight", c, _channels), b.Vector(p + ".bias", _channels));
         return b.Relu(MaskTime(b, b.Reshape(y, _channels, mels, n), time, valid));
     }
 
@@ -182,21 +228,21 @@ public sealed partial class NemotronAudioEncoder
         => b.LayerNorm(x, 1e-5f, b.Vector(prefix + ".weight", _hidden), Bias(prefix) is { } bias ? b.Vector(bias, _hidden) : default);
 
     private NetValue FeedForward(NetworkBuilder b, NetValue x, string prefix)
-        => b.Linear(b.Silu(b.Linear(x, prefix + ".linear1.weight", Bias(prefix + ".linear1"))), prefix + ".linear2.weight", Bias(prefix + ".linear2"));
+        => Linear(b, b.Silu(Linear(b, x, prefix + ".linear1.weight", Bias(prefix + ".linear1"))), prefix + ".linear2.weight", Bias(prefix + ".linear2"));
 
     private NetValue Attention(NetworkBuilder b, NetValue x, NetValue positions, NetValue rowMask, NetValue keyMask, int time, string prefix)
     {
         int width = _hidden / _heads;
         NetValue Heads(NetValue v, long rows) => b.Reshape(v, width, _heads, rows);
-        NetValue q = Heads(b.Linear(x, prefix + ".q_proj.weight", Bias(prefix + ".q_proj")), time);
-        NetValue k = Heads(b.Linear(x, prefix + ".k_proj.weight", Bias(prefix + ".k_proj")), time);
-        NetValue v = Heads(b.Linear(x, prefix + ".v_proj.weight", Bias(prefix + ".v_proj")), time);
-        NetValue r = Heads(b.Linear(positions, prefix + ".relative_k_proj.weight", Bias(prefix + ".relative_k_proj")), 2L * time - 1);
+        NetValue q = Heads(Linear(b, x, prefix + ".q_proj.weight", Bias(prefix + ".q_proj")), time);
+        NetValue k = Heads(Linear(b, x, prefix + ".k_proj.weight", Bias(prefix + ".k_proj")), time);
+        NetValue v = Heads(Linear(b, x, prefix + ".v_proj.weight", Bias(prefix + ".v_proj")), time);
+        NetValue r = Heads(Linear(b, positions, prefix + ".relative_k_proj.weight", Bias(prefix + ".relative_k_proj")), 2L * time - 1);
         NetValue qu = b.Add(q, b.Weight(prefix + ".bias_u", width, _heads, 1));
         NetValue qv = b.Add(q, b.Weight(prefix + ".bias_v", width, _heads, 1));
         NetValue ByHead(NetValue t) => b.Cont(b.Permute(t, 0, 2, 1, 3));                          // [width, rows, heads]
-        NetValue content = b.MatMul(ByHead(k), ByHead(qu));                                      // [keys, queries, heads]
-        NetValue relative = b.MatMul(ByHead(r), ByHead(qv));                                     // [2T - 1, queries, heads]
+        NetValue content = Product(b, ByHead(k), ByHead(qu));                                    // [keys, queries, heads]
+        NetValue relative = Product(b, ByHead(r), ByHead(qv));                                   // [2T - 1, queries, heads]
         // Query t, key s reads relative row T - 1 - t + s: element (s, t) of a view whose query rows step 2T - 2.
         long f = sizeof(float);
         NetValue shifted = b.Cont(b.View(relative, new long[] { time, time, _heads },
@@ -205,15 +251,15 @@ public sealed partial class NemotronAudioEncoder
         NetValue probabilities = b.Op(GraphOp.SoftMaxExt, stackalloc[] { scores, keyMask }, stackalloc long[] { time, time, _heads },
             default, stackalloc[] { 1f / MathF.Sqrt(width), 0f });
         NetValue values = b.Cont(b.Permute(v, 1, 2, 0, 3));                                      // [keys, width, heads]
-        NetValue attended = b.MatMul(values, probabilities);                                     // [width, queries, heads]
+        NetValue attended = Product(b, values, probabilities);                                   // [width, queries, heads]
         NetValue context = b.Reshape(b.Cont(b.Permute(attended, 0, 2, 1, 3)), _hidden, time);
         // Query rows past the valid frames attend nothing (the managed path leaves their context zero).
-        return b.Linear(b.Mul(context, rowMask), prefix + ".o_proj.weight", Bias(prefix + ".o_proj"));
+        return Linear(b, b.Mul(context, rowMask), prefix + ".o_proj.weight", Bias(prefix + ".o_proj"));
     }
 
     private NetValue ConvModule(NetworkBuilder b, NetValue x, NetValue rowMask, int time, string prefix)
     {
-        NetValue up = b.Linear(x, b.Weight(prefix + ".pointwise_conv1.weight", _hidden, 2L * _hidden),
+        NetValue up = Linear(b, x, b.Weight(prefix + ".pointwise_conv1.weight", _hidden, 2L * _hidden),
             Bias(prefix + ".pointwise_conv1") is { } upBias ? b.Vector(upBias, 2L * _hidden) : default);
         NetValue gated = b.Mul(b.Mul(b.Columns(up, 0, _hidden), b.Sigmoid(b.Columns(up, _hidden, _hidden))), rowMask);
         // 'same' zero padding of an odd kernel K: a causal conv over the rows with K / 2 zeros behind them, read K / 2 rows on.
@@ -223,7 +269,7 @@ public sealed partial class NemotronAudioEncoder
         conv = b.Slice(conv, 1, half, time);
         if (Bias(prefix + ".depthwise_conv") is { } convBias) conv = b.Add(conv, b.Vector(convBias, _hidden));
         NetValue normed = b.Add(b.Mul(conv, b.Vector(prefix + ".norm.#scale", _hidden)), b.Vector(prefix + ".norm.#shift", _hidden));
-        return b.Linear(b.Silu(normed), b.Weight(prefix + ".pointwise_conv2.weight", _hidden, _hidden),
+        return Linear(b, b.Silu(normed), b.Weight(prefix + ".pointwise_conv2.weight", _hidden, _hidden),
             Bias(prefix + ".pointwise_conv2") is { } downBias ? b.Vector(downBias, _hidden) : default);
     }
 

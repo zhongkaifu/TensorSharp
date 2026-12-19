@@ -710,8 +710,7 @@ static enum ggml_status tsg_dsv4_backend_graph_compute(ggml_backend_t backend, g
             CUDA_CHECK(cudaStreamSynchronize(stream));
             return status;
         }
-        if (d->kind == TSG_MATMUL_F32 || d->kind == TSG_MATMUL_ID_F32 ||
-            d->kind == TSG_MATMUL_ID_QUANT_STRIP || d->kind == TSG_MATMUL_ID_QUANT_PAIR)
+        if (d->kind == TSG_MATMUL_F32 || d->kind == TSG_MATMUL_ID_F32)
             tsg_matmul_cuda_compute(c->matmul, node);
         else if (d->kind == TSG_MATMUL_Q8_F32)
             tsg_matmul_q8_cuda_compute(node, c->cuda_backend);

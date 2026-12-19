@@ -37,6 +37,15 @@ TensorSharp.Cli --config config/minimax-h3-fl2va.json --backend ggml_metal \
 
 ## 当前验证范围
 
+### ggml_vulkan 上的去噪器（2026-12-18）
+
+`MiniMaxH3Denoiser` 也可在 `ggml_vulkan` 上运行：GGML 图执行器在那里按算子运行每步的扩散 Transformer 区域（Vulkan 上没有融合实现）。
+在 NVIDIA A40（驱动 595.112.07）上以未修改的上游 ggml `bb877c0c` 测得，`MiniMaxH3DenoiserTests` 与 `MiniMaxH3LoraParityTests`
+固定在 `ggml_vulkan`：合成夹具的八个步骤相对冻结的 `ggml_cpu` 步骤，BF16 上在最大值的 5.0e-4 至 1.4e-3 以内，Q8_0 与 Q4_K 上在
+4.2e-3 至 6.7e-3 以内；`ggml_metal`（M5 Pro）分别为 4.9e-4 至 2.1e-3 与 4.3e-3 至 7.4e-3。带 LoRA 时与托管执行器最多相差 4.7e-4
+（不带时 1.9e-4），更新余弦不低于 0.9999985。模型的服务契约不包含 `ggml_vulkan`（`--backend ggml_vulkan` 在加载时被拒绝）：
+尚未在该后端上验证完整片段。
+
 ### 扩散运行时迁移（2026-11-25）
 
 片段迁到扩散运行时的视频管线，去噪器每步是一个图程序（见上文）。验证主机为 NVIDIA A40（46 GB，驱动 595.112.07，CUDA 13.2）、

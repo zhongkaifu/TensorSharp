@@ -1709,6 +1709,12 @@ TSG_EXPORT int TSGgml_SetNativeEnvironmentVariable(const char* name, const char*
 #endif
 }
 
+// A context an init just brought up over two or more ranks is live until its owner retires it (tsg::multi_device_live).
+static void tsg_begin_device_configuration(int count)
+{
+    if (count > 1) tsg::g_live_multi_device_contexts.fetch_add(1, std::memory_order_acq_rel);
+}
+
 // Bring up `count` backends on the given physical device indices. Rank 0 reuses
 // the already-initialized singleton when its device matches, so a TP run does
 // not pay for a second context on the main GPU. Returns 1 on success.
@@ -1859,6 +1865,7 @@ static int tsg_multi_device_init(int backendType, const int* deviceIndices, int 
         }
 
         tsg::g_device_count.store(count, std::memory_order_release);
+        tsg_begin_device_configuration(count);
         // Resolve the collective backend eagerly so an NCCL/P2P init failure is
         // reported at startup rather than mid-decode. A LAYER SPLIT skips this:
         // it never reduces across devices, and bringing NCCL up anyway would
@@ -1942,6 +1949,7 @@ TSG_EXPORT int TSGgml_TensorParallelInitLoopback(int backendType, int count)
             tsg::dev(r).device_index = 0;
         }
         tsg::g_device_count.store(count, std::memory_order_release);
+        tsg_begin_device_configuration(count);
         std::fprintf(stderr, "[TP] loopback tensor parallelism: %d ranks on one device, AllReduce=host\n", count);
         std::fflush(stderr);
         return 1;
@@ -1951,6 +1959,30 @@ TSG_EXPORT int TSGgml_TensorParallelInitLoopback(int backendType, int count)
         tsg::set_last_error(ex.what());
         return 0;
     }
+}
+
+// While a multi-device context is live (tsg::multi_device_live): the device epoch, the token a GgmlContext over several
+// devices reads right after its init and hands back to TSGgml_ReleaseMultiDevice when its owner retires it; 0 when none is.
+TSG_EXPORT std::int64_t TSGgml_MultiDeviceConfiguration()
+{
+    return tsg::multi_device_live() ? tsg::g_device_epoch.load(std::memory_order_acquire) : 0;
+}
+
+// The owner of a multi-device context is done with it (its models are disposed, their device copies released); `epoch` is
+// the token it read after its init. When it was the last live one, the single-device paths serve the next single-device
+// context again. The rank backends stay (TSGgml_Shutdown frees them; the next multi-device init rebuilds them), and the
+// calling thread goes back to rank 0, where a one-device context runs (the per-op dispatch of the group may have left it
+// on another). A token from before a teardown changes nothing. 1 when a live context was given back.
+TSG_EXPORT int TSGgml_ReleaseMultiDevice(std::int64_t epoch)
+{
+    if (epoch == 0 || epoch != tsg::g_device_epoch.load(std::memory_order_acquire)) return 0;
+    int live = tsg::g_live_multi_device_contexts.load(std::memory_order_acquire);
+    do
+    {
+        if (live <= 0) return 0;
+    } while (!tsg::g_live_multi_device_contexts.compare_exchange_weak(live, live - 1, std::memory_order_acq_rel));
+    tsg::g_active_rank = 0;
+    return 1;
 }
 
 // 1 when the fused tensor-parallel path can run (several ranks spanning every

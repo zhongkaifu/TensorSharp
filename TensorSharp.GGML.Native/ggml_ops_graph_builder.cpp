@@ -498,9 +498,10 @@ namespace
         // The routes the program's family measured for its wide products and attentions (the GGML backend's lowering of
         // the program's GraphProgram.WideTokenProfile, GgmlWideTokenLowering); min_rows 0: MiniMax-H3's.
         tsg::DitWideRoutes wide_routes;
-        // The program's NVFP4 products quantize their activations to 8 bits (GraphProgram.Q8Nvfp4Activations): build()
-        // requests GGML_PREC_Q8 for src1 of every MUL_MAT and MUL_MAT_ID on an NVFP4 matrix. Set before the first node.
-        bool q8_nvfp4_activations = false;
+        // The FP4 types (TSG_Q8_ACTIVATIONS_* bits) whose products quantize their activations to 8 bits
+        // (GraphProgram.Q8Nvfp4Activations, GraphProgram.Q8Mxfp4Activations): build() requests GGML_PREC_Q8 for src1 of every
+        // MUL_MAT and MUL_MAT_ID on a matrix of those types. Set before the first node.
+        int q8_fp4_activations = 0;
         int dit_regions = 0;                                     // regions served as DiT offload nodes
         // CONV_2D nodes the platform's convolution library executes (MPSGraph on Metal, cuDNN on CUDA) between ggml views of
         // the rest of the graph (tsg::graph_compute_fast_conv): GraphOp.Conv2d where tsg::fast_conv_enabled.
@@ -979,7 +980,7 @@ namespace
         };
         tsg::HostMoeSegment hm;
         hm.layer = nip > 0 ? static_cast<int>(ip[0]) : 0;
-        hm.q8_nvfp4_activations = g->q8_nvfp4_activations;
+        hm.q8_fp4_activations = g->q8_fp4_activations;
         // ip[6] != 0: a tensor-parallel rank's seam whose output joins the rank's partial that the ranks sum (the routed experts
         // computed once, by the ranked runner from rank 0's inputs, rank 0 carrying them and the other ranks zeros:
         // tsg::tp_execute_plans, HostMoeSegment::tp_reduced).
@@ -3116,7 +3117,7 @@ namespace
             return true;
         }
 
-        if (count != 4 || tsg::g_device_count.load(std::memory_order_relaxed) != 1 || inkling_backend() == nullptr) return false;
+        if (count != 4 || tsg::multi_device_live() || inkling_backend() == nullptr) return false;
         ggml_tensor *x = node_at(g, src[0]), *gate = node_at(g, src[1]), *up = node_at(g, src[2]), *down = node_at(g, src[3]);
         constexpr std::int64_t hidden = 2048, ff = 512;
         if (!f32_contiguous(x) || x->ne[0] != hidden || x->ne[2] != 1 || x->ne[3] != 1 || gate == nullptr) return false;
@@ -3173,7 +3174,7 @@ namespace
         const bool exact = allow_exact && hidden == 2048 && rows == 1 && x->view_offs % (2 * sizeof(float)) == 0
             && leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && !row_invariant_decode()
             && g->backend_fusions && !g->wide_token_products && g->host_moe.empty() && g->tp_partials.empty()
-            && tsg::g_device_count.load(std::memory_order_relaxed) == 1 && tsg_shared_expert_gate_exact_c1_supported(graph_backend(g));
+            && !tsg::multi_device_live() && tsg_shared_expert_gate_exact_c1_supported(graph_backend(g));
         if (!exact && !allow_legacy) return false;
         results = { inkling_node(g, TSG_SHARED_EXPERT_GATE, GGML_TYPE_F32, hidden, rows, 1, 1,
             { routed, shared, x, weight }, exact ? 1 : 0) };
@@ -3493,7 +3494,7 @@ namespace
             const char* option = std::getenv("TS_GGML_CUDA_HC_DECODE_SCATTER_NORM");
             if (option == nullptr || std::strcmp(option, "1") != 0 || !g->replayable || g->wide_token_products
                 || row_invariant_decode() || !g->host_moe.empty() || !g->tp_partials.empty()
-                || tsg::g_device_count.load(std::memory_order_relaxed) != 1
+                || tsg::multi_device_live()
                 || !thin_q6_up_supported(graph_backend(g))) return false;
         }
         else if (!prefill_enabled || rows < min_prefill_rows || rows > max_prefill_rows) return false;
@@ -3520,7 +3521,7 @@ namespace
     {
         if (kind != FUSED_SHARED_GDN_DECODE_PROJECTIONS || ns != 3 || nip != 0 || nfp != 0 ||
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant_decode() ||
-            tsg::g_device_count.load(std::memory_order_relaxed) != 1 || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
+            tsg::multi_device_live() || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         const char* enabled = std::getenv("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION");
         const char* q5_matvec = std::getenv("TS_Q4E_CUDA_GDN_Q5_MATVEC");
         const bool use_q5_matvec = q5_matvec != nullptr && std::strcmp(q5_matvec, "1") == 0;
@@ -3554,7 +3555,7 @@ namespace
         constexpr int hidden = 2048, vocabulary = 248320, screened_kind = 127;
         if (kind != FUSED_Q6_SCREENED_GREEDY || ns != 2 || nip != 0 || nfp != 0 || g_backend_type != BACKEND_TYPE_CUDA
             || !g->replayable || g->wide_token_products || row_invariant_decode() || !g->host_moe.empty() || !g->tp_partials.empty()
-            || tsg::g_device_count.load(std::memory_order_relaxed) != 1 || inkling_backend() == nullptr
+            || tsg::multi_device_live() || inkling_backend() == nullptr
             || !tsg_cuda_q6_greedy_screen_supported(graph_backend(g))) return false;
         const char* enabled = std::getenv("TS_GGML_CUDA_Q6_GREEDY_SCREEN");
         if (enabled == nullptr || std::strcmp(enabled, "1") != 0) return false;
@@ -3591,7 +3592,7 @@ namespace
     {
         if (kind != FUSED_HC_THIN_Q6_UP || ns != 2 || nip != 0 || nfp != 0 ||
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant_decode() ||
-            tsg::g_device_count.load(std::memory_order_relaxed) != 1 || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
+            tsg::multi_device_live() || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         using namespace tsg_hc_read;
         auto* input = node_at(g, s[0]);
         if (!f32_contiguous(input) || input->ne[0] != rank || input->ne[2] != 1 || input->ne[3] != 1) return false;
@@ -3706,7 +3707,7 @@ namespace
         using namespace tsg_hc_read;
         // Segmented graphs execute on ggml directly. Decide once all segments have been recorded.
         if (g->hc_up_gemvs.empty() || !g->host_moe.empty() || !g->tp_partials.empty() || g->dit_regions > 0 ||
-            g->wide_token_products || tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            g->wide_token_products || tsg::multi_device_live() ||
             !tsg_hc_read::supported(graph_backend(g)) || inkling_backend() == nullptr)
             return;
         for (const auto& [mixed, norm, weights, lo] : g->hc_up_gemvs)
@@ -3846,7 +3847,7 @@ namespace
     {
         if (kind != FUSED_DFLASH_SELECTOR_TOP16 || ns != 1 || nip != 0 || nfp != 0 ||
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products ||
-            tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            tsg::multi_device_live() ||
             !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         const char* enabled = std::getenv("TS_GGML_CUDA_DFLASH_SELECTOR_TOP16");
         if (enabled == nullptr || std::strcmp(enabled, "1") != 0) return false;
@@ -3866,7 +3867,7 @@ namespace
     {
         if (kind != FUSED_MOE_WEIGHTED_REDUCE || ns != 2 || nip != 1 || (ip[0] != 1 && ip[0] != 2) || nfp != 0 ||
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || !g->backend_fusions || g->wide_token_products ||
-            row_invariant_decode() || tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            row_invariant_decode() || tsg::multi_device_live() ||
             !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         const bool verify = ip[0] == 2;
         const char* enabled = std::getenv(verify ? "TS_GGML_CUDA_FUSED_VERIFY_EXPERT_DOWN" : "TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN");
@@ -4119,7 +4120,7 @@ namespace
         const char* c1_option = std::getenv("TS_Q4E_CUDA_GDN_C1_BATCH");
         const int min_sequences = c1_option != nullptr && std::strcmp(c1_option, "1") == 0 && g->replayable
             && !g->wide_token_products && !row_invariant_decode() && g->host_moe.empty() && g->tp_partials.empty()
-            && tsg::g_device_count.load(std::memory_order_relaxed) == 1 ? 1 : 2;
+            && !tsg::multi_device_live() ? 1 : 2;
         const bool single = min_sequences == 1 && ns == (activated ? 3 : 6);
         if ((activated || packed) && !single && !gdn_packed_decode_enabled()) return false;
         std::vector<ggml_tensor*> in(static_cast<std::size_t>(ns));
@@ -5509,7 +5510,7 @@ namespace
     {
         const char* option = std::getenv("TS_GGML_CUDA_SHARE_PREFILL_BF16_CAST");
         if (option == nullptr || std::strcmp(option, "1") != 0 || g->replayable || g->wide_token_products ||
-            !g->host_moe.empty() || !g->tp_partials.empty() || tsg::g_device_count.load(std::memory_order_relaxed) != 1 ||
+            !g->host_moe.empty() || !g->tp_partials.empty() || tsg::multi_device_live() ||
             std::getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") != nullptr || !tsg_dsv4_cuda_supports_native_bf16(graph_backend(g)))
             return;
 
@@ -5611,17 +5612,19 @@ namespace
         // head never reads its last block's sum, yet the other ranks' reduce needs its partial (and the ranks must cut
         // their graphs at the same boundaries).
         for (ggml_tensor* t : g->tp_partials) ggml_build_forward_expand(g->graph, t);
-        // 8-bit activations for the NVFP4 products (the model's --nvfp4-prompt-activations q8): ggml's per-op request, which
-        // ggml-cuda's product kernels honour on Blackwell instead of their native NVFP4 activations (mmq.cu,
+        // 8-bit activations for the products of the FP4 types the program names (NVFP4 and MXFP4 for the model's
+        // --nvfp4-prompt-activations q8 and for the shared decoder's decode-size steps): ggml's per-op request, which
+        // ggml-cuda's product kernels honour on Blackwell instead of their native NVFP4 or MXFP4 activations (mmq.cu,
         // ggml_cuda_mmq_get_prec_src1, and the fused gate/up product reads it from both of its products). Every other route
         // quantizes them to 8 bits anyway. A view of a weight keeps its type, so a row block of one is found too.
-        if (g->q8_nvfp4_activations)
+        if (g->q8_fp4_activations != 0)
             for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
             {
                 ggml_tensor* node = ggml_graph_node(g->graph, i);
                 if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0] != nullptr
-                    && node->src[0]->type == GGML_TYPE_NVFP4 && !ggml_prec_set_src(node, GGML_PREC_Q8, 1))
-                    throw std::runtime_error("graph builder: an NVFP4 product refused the q8 activation precision");
+                    && (g->q8_fp4_activations & fp4_activation_bit(node->src[0]->type)) != 0
+                    && !ggml_prec_set_src(node, GGML_PREC_Q8, 1))
+                    throw std::runtime_error("graph builder: an FP4 product refused the q8 activation precision");
             }
         // Row-invariant decode: a decode-size graph runs no ggml-cuda fusion. Whether ggml-cuda fuses a chain depends on
         // the graph around it, not on the row: its mat-vec fusions (a gate and up product with their GLU, a product with
@@ -6299,9 +6302,10 @@ TSG_EXPORT int TSGgml_GraphBackendFusions(void* handle, int on)
     return 1;
 }
 
-// The program's NVFP4 products quantize their activations to 8 bits (GraphProgram.Q8Nvfp4Activations), set before its first
-// node: build() asks ggml for GGML_PREC_Q8 activations on every product of an NVFP4 matrix.
-TSG_EXPORT int TSGgml_GraphQ8Nvfp4Activations(void* handle, int on)
+// The FP4 types whose products quantize their activations to 8 bits (GraphProgram.Q8Nvfp4Activations: bit 1, NVFP4;
+// GraphProgram.Q8Mxfp4Activations: bit 2, MXFP4), set before the graph's first node: build() asks ggml for GGML_PREC_Q8
+// activations on every product of a matrix of those types. 0 asks for none.
+TSG_EXPORT int TSGgml_GraphQ8Nvfp4Activations(void* handle, int types)
 {
     auto* g = static_cast<TsgGraph*>(handle);
     if (g == nullptr || g->built || !g->nodes.empty())
@@ -6309,7 +6313,12 @@ TSG_EXPORT int TSGgml_GraphQ8Nvfp4Activations(void* handle, int on)
         set_last_error("graph builder: Q8Nvfp4Activations is set on a graph before its first node.");
         return 0;
     }
-    g->q8_nvfp4_activations = on != 0;
+    if ((types & ~TSG_Q8_ACTIVATIONS_FP4) != 0)
+    {
+        set_last_error("graph builder: Q8Nvfp4Activations takes the FP4 type bits 1 (NVFP4) and 2 (MXFP4).");
+        return 0;
+    }
+    g->q8_fp4_activations = types;
     return 1;
 }
 
@@ -6681,7 +6690,7 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
 #if defined(TSG_GGML_USE_CUDA)
         static const bool capture_whole = []() { const char* e = std::getenv("TS_INKLING_CAPTURE"); return e == nullptr || std::strcmp(e, "0") != 0; }();
         const bool prefer_whole_decode = g->prefer_whole_cuda_replay && capture_whole && g->replayable
-            && g_backend_type == BACKEND_TYPE_CUDA && tsg::g_device_count.load(std::memory_order_relaxed) == 1
+            && g_backend_type == BACKEND_TYPE_CUDA && !tsg::multi_device_live()
             && g->tp_partials.empty() && !g->wide_token_products && g->fast_convs == 0 && !graph_node_profile_enabled();
 #endif
         if (!g->host_moe.empty() && g->dit_regions > 0)
@@ -7121,7 +7130,7 @@ extern "C" void TSGgml_GraphReleaseDeviceIo()
 TSG_EXPORT std::int64_t TSGgml_Q6GreedyScreenBytes()
 {
 #if defined(TSG_GGML_USE_CUDA)
-    if (g_backend_type == BACKEND_TYPE_CUDA && tsg::g_device_count.load(std::memory_order_relaxed) == 1
+    if (g_backend_type == BACKEND_TYPE_CUDA && !tsg::multi_device_live()
         && ensure_backend() && tsg_cuda_q6_greedy_screen_supported(g_backend))
         return static_cast<std::int64_t>(tsg_cuda_q6_greedy_screen_bytes());
 #endif

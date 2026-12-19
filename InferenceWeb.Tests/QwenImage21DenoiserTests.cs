@@ -686,21 +686,26 @@ public sealed class QwenImage21DenoiserTests : IDisposable
             wantLora = CfgTrajectory(one, branches, request.References, request.Target, set).Velocities;
         }
         var context = new GgmlContext(new[] { 0, 1 }, GgmlBackendType.Cuda, enableCollectives: false);   // as a layer-split model makes it
-        var devices = new IAllocator[] { new GgmlAllocator(context, 0), new GgmlAllocator(context, 1) };
-        using var staged = new QwenImage21Denoiser(dit, BackendType.GgmlCuda, devices) { FreeMemory = () => -1 };
-        Assert.Equal(new[] { 0, 1 }, staged.Stages.Devices);
-        Assert.True(staged.Preload() > 0);
-        using var stagedSet = QwenImage21LoraSet.Load(new[] { new LoraSpec(loraPath, 0.8f) }, staged.Weights.Gguf, "", BackendType.GgmlCuda, 1);
-        var (got, modes) = CfgTrajectory(staged, branches, request.References, request.Target, null);
-        Assert.Equal(QwenImage21Denoiser.Mode.Cached, modes[^1]);
-        List<float[]> gotLora = CfgTrajectory(staged, branches, request.References, request.Target, stagedSet).Velocities;
-        for (int i = 0; i < want.Count; i++)
+        try
         {
-            var (rel, relL2) = Compare(want[i], got[i]);
-            var (relLora, relL2Lora) = Compare(wantLora[i], gotLora[i]);
-            _output.WriteLine($"{(wide ? "wide" : "small")} step {i / 2 + 1} branch {i % 2}: stages vs one GPU max {rel:E3} (L2 {relL2:E3}); " +
-                              $"with LoRA max {relLora:E3} (L2 {relL2Lora:E3})");
-            Assert.True(rel <= 1e-5 && relLora <= 1e-5, $"prediction {i + 1}: {rel:E3} / {relLora:E3}");
+            var devices = new IAllocator[] { new GgmlAllocator(context, 0), new GgmlAllocator(context, 1) };
+            using var staged = new QwenImage21Denoiser(dit, BackendType.GgmlCuda, devices) { FreeMemory = () => -1 };
+            Assert.Equal(new[] { 0, 1 }, staged.Stages.Devices);
+            Assert.True(staged.Preload() > 0);
+            using var stagedSet = QwenImage21LoraSet.Load(new[] { new LoraSpec(loraPath, 0.8f) }, staged.Weights.Gguf, "", BackendType.GgmlCuda, 1);
+            var (got, modes) = CfgTrajectory(staged, branches, request.References, request.Target, null);
+            Assert.Equal(QwenImage21Denoiser.Mode.Cached, modes[^1]);
+            List<float[]> gotLora = CfgTrajectory(staged, branches, request.References, request.Target, stagedSet).Velocities;
+            for (int i = 0; i < want.Count; i++)
+            {
+                var (rel, relL2) = Compare(want[i], got[i]);
+                var (relLora, relL2Lora) = Compare(wantLora[i], gotLora[i]);
+                _output.WriteLine($"{(wide ? "wide" : "small")} step {i / 2 + 1} branch {i % 2}: stages vs one GPU max {rel:E3} (L2 {relL2:E3}); " +
+                                  $"with LoRA max {relLora:E3} (L2 {relL2Lora:E3})");
+                Assert.True(rel <= 1e-5 && relLora <= 1e-5, $"prediction {i + 1}: {rel:E3} / {relLora:E3}");
+            }
         }
+        // As the model's session does when it retires: the devices' configuration ends with the denoiser.
+        finally { context.ReleasePoolForDisposal(); }
     }
 }

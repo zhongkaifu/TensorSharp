@@ -330,7 +330,14 @@ public sealed class Glm5NextRuntimeSpeculationTests(ITestOutputHelper output) : 
             string label = $"{fixture} {backend} {(headDrafts ? "nextn" : "n-gram")} prompt {prompt.Length}";
             output.WriteLine($"{label}: drafted {decoder.TokensDrafted}, accepted {decoder.TokensAccepted}, verify steps {decoder.VerifySteps}, " +
                 $"rollbacks {decoder.RollbackSteps}, plain steps {decoder.PlainSteps}");
-            Assert.True(plain.SequenceEqual(drafted), $"{label}: gave [{string.Join(",", drafted)}], plain [{string.Join(",", plain)}]");
+            // Exact on the Mac lanes. On the GGML GPU lanes a verify window's rows take other products than a decode step's one
+            // row (ggml-cuda picks its kernels by the rows a product has), so the stream may part at a near tie, as the engine's
+            // streams below may (EngineNearTie). On the RTX PRO 4000 Blackwell the windows' rows sat 3.5e-3 to 8.5e-3 (relative
+            // L2) from the decode rows of the same positions on g5n and 2.0e-4 to 3.0e-4 on g5n-f32, and prompt 100's streams
+            // parted at token 5, where plain decoding's top two (61, 237) were 1.1e-3 of the top logit apart; the F32 twin's plain
+            // and drafted streams both take 237 there.
+            SpeculativeRuntimeChecks.AssertPartsOnlyAtANearTie(() => Create(fixture, backend), prompt, plain, drafted, DecoderNew,
+                EngineNearTie(fixture, backend), label, output.WriteLine);
             Assert.True(decoder.VerifySteps > 0 && decoder.TokensDrafted > decoder.TokensAccepted, $"{label}: no window rolled back");
             if (speculator is ScriptedDrafts scripted)
             {
@@ -423,7 +430,7 @@ public sealed class Glm5NextRuntimeSpeculationTests(ITestOutputHelper output) : 
         using var _ = Kv(backend);
         var options = new SpeculationOptions { Enabled = true, SpeculatorName = speculator, MaxDraftTokens = 3, MinDraftProb = 0 };
         await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(() => Create(fixture, backend), options,
-            $"glm5next {fixture} {backend} {speculator}", EngineNew, EnginePrompts, EngineNearTie(fixture, backend));
+            $"glm5next {fixture} {backend} {speculator}", EngineNew, EnginePrompts, EngineNearTie(fixture, backend), output.WriteLine);
     }
 
     /// <summary>0 on the Mac lanes: every stream is plain decoding's, token for token (measured on the managed CPU, ggml_cpu,

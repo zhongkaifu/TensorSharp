@@ -512,12 +512,19 @@ public class BatchedExecutorTests
         // keeps the GPU saturated on models whose fused single-graph decode is
         // far faster than the batched op-by-op kernel.
         //
-        // A single-sequence step takes the per-sequence route too (the model's
-        // fused Forward), so ForwardBatch must NEVER be called regardless of how
-        // the scheduler interleaves admission.
+        // The four requests are admitted together (the compute gate holds the
+        // engine until all are submitted): a step of 2+ sequences takes the
+        // per-sequence fused route, and the last request left running alone
+        // stays on it because it lives in its own fused cache. A lone request
+        // that was never fused plans like a concurrent one and takes the
+        // batched route when the model has one (ExecutionPlanner.PlanStep), so
+        // without the gate a step run between two submits would call
+        // ForwardBatch once.
         var model = new PerSeqFusedStubModel("fp-fused");
         // Long-ish generations so multiple sequences overlap for many steps.
-        using var engine = new InferenceEngine(model, SmallConfig(), NullLogger.Instance);
+        var gate = new ComputeGate();
+        gate.Close();
+        using var engine = new InferenceEngine(model, SmallConfig(), NullLogger.Instance) { ComputeGate = gate };
 
         var handles = new List<(InferenceRequestHandle handle, string id)>();
         for (int i = 0; i < 4; i++)
@@ -526,6 +533,7 @@ public class BatchedExecutorTests
                 maxNewTokens: 20, BlockSize, SamplingConfig.Default);
             handles.Add((engine.SubmitRequest(seq), $"r{i}"));
         }
+        gate.Open();
 
         foreach (var (h, _) in handles)
         {

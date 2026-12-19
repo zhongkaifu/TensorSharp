@@ -143,6 +143,13 @@ namespace TensorSharp.GGML
                 PaddedCacheAttention = metal || backend == GgmlBackendType.Cuda,
                 BindsHostPointers = true,
                 SeparateDeviceCopies = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
+                // ggml-vulkan's matrix-matrix kernels read F32 operands as F16 on every device with F16 arithmetic (their
+                // F32 shaders are built for devices without it) and refuse an F32 operand request (supports_op); its
+                // matrix-vector kernels, which take a one-row step's products, keep F32. A Raon-1 nano fixture's summed
+                // streams (1.0e5 at its fifth layer) became infinite there in every product of a prompt chunk (A40).
+                // TS_GGML_VULKAN_HALF_SAFE_ROWS=0 (an A/B switch, also read by the native builders' guard) leaves the rows as
+                // they are.
+                HalfOperandProducts = backend == GgmlBackendType.Vulkan && Environment.GetEnvironmentVariable("TS_GGML_VULKAN_HALF_SAFE_ROWS") != "0",
                 DeviceByteLookup = backend == GgmlBackendType.Cuda,
                 DeviceIq4NlLookup = metal || backend == GgmlBackendType.Cuda,
                 QuantizedKvCache = true,
@@ -358,7 +365,7 @@ namespace TensorSharp.GGML
                 // The program's width is its own; the routes at that width are this backend's policy for its profile (D07).
                 if (GgmlWideTokenLowering.Lower(program) is { } routes) g.MarkWideTokenRoutes(routes);
                 else if (program.WideTokenProducts) g.MarkWideTokenProducts();
-                if (program.Q8Nvfp4Activations) g.MarkQ8Nvfp4Activations();
+                g.MarkQ8Fp4Activations(program.Q8Nvfp4Activations, program.Q8Mxfp4Activations);
                 if (program.BackendFusions) g.MarkBackendFusions();
                 foreach (GraphNode n in program.Entries)
                 {

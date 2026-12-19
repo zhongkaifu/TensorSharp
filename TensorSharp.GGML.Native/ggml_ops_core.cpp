@@ -8,6 +8,7 @@
 // TensorSharp is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 #include "ggml_ops_internal.h"
+#include "tsg_host_mapping.h"
 #include "ggml_ops_cpu_graph.h"
 #include "ggml_ops_attention_alloc.h"
 #include "ggml_ops_graph_alloc.h"
@@ -156,6 +157,8 @@ namespace tsg
 
     DeviceState g_device_states[TSG_MAX_DEVICES];
     std::atomic<int> g_device_count{1};
+    std::atomic<int> g_live_multi_device_contexts{0};
+    std::atomic<std::int64_t> g_device_epoch{1};
     thread_local int g_active_rank = 0;
     // Vulkan device index requested via TSGgml_SetVulkanDeviceIndex. Must be set
     // before the first backend init (create_backend_instance runs once under
@@ -2759,13 +2762,291 @@ namespace tsg
     // ------------------------------------------------------------------
     // Whole-model graph profiler (TS_GGML_NODE_PROFILE) — see the header.
     // ------------------------------------------------------------------
-    bool graph_node_profile_enabled()
+    // The node profile's own switch; graph_node_profile_enabled also holds under TS_GGML_PRODUCT_RANGE, whose probe needs
+    // the same one-node-at-a-time runs (but not the profile's tables).
+    static bool node_profile_requested()
     {
         static const bool on = []{
             const char* e = std::getenv("TS_GGML_NODE_PROFILE");
             return e != nullptr && e[0] != '0';
         }();
         return on;
+    }
+
+    bool graph_node_profile_enabled()
+    {
+        return node_profile_requested() || product_range_enabled();
+    }
+
+    // ------------------------------------------------------------------
+    // Product operand magnitudes (TS_GGML_PRODUCT_RANGE) - see the header.
+    // ------------------------------------------------------------------
+    bool product_range_enabled()
+    {
+        static const bool on = []{
+            const char* e = std::getenv("TS_GGML_PRODUCT_RANGE");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        return on;
+    }
+
+    namespace
+    {
+        // One width class's magnitudes: the largest |x|, the elements past F16's 65504, the non-finite ones and the
+        // largest |sum| of a 32-element block along a row.
+        struct RangeWidth
+        {
+            double max = 0.0, block_sum = 0.0;
+            long long products = 0, over = 0, nonfinite = 0;
+        };
+
+        struct RangeSite
+        {
+            RangeWidth width[3];          // one row, 2..8 rows (matrix-vector), more (matrix-matrix)
+            double src0_max = 0.0;        // an F32 activation src0 (also read as F16 by a matrix-matrix kernel)
+            std::unordered_map<const void*, int> weights;   // a weight's ordinal (first seen first): a layer proxy
+            int worst_ordinal = -1;       // the weight whose rows held the largest matrix-matrix |x|
+            long long worst_rows = 0;
+        };
+
+        struct RangeState
+        {
+            std::mutex mu;
+            std::map<std::string, RangeSite> sites;
+            long long probed = 0;
+            std::chrono::steady_clock::time_point written{};
+        };
+
+        RangeState& range_state()
+        {
+            static RangeState s;
+            return s;
+        }
+
+        bool layout_op(ggml_op op)
+        {
+            return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE
+                || op == GGML_OP_CONT || op == GGML_OP_CPY || op == GGML_OP_DUP;
+        }
+
+        const ggml_tensor* through_layout(const ggml_tensor* t)
+        {
+            while (t != nullptr && layout_op(t->op) && t->src[0] != nullptr) t = t->src[0];
+            return t;
+        }
+
+        bool norm_op(const ggml_tensor* t)
+        {
+            return t != nullptr && (t->op == GGML_OP_RMS_NORM || t->op == GGML_OP_NORM || t->op == GGML_OP_L2_NORM
+                                    || t->op == GGML_OP_GROUP_NORM);
+        }
+
+        std::string op_label(const ggml_tensor* t)
+        {
+            if (t == nullptr) return "-";
+            if (t->op == GGML_OP_NONE) return "input";
+            if (t->op == GGML_OP_UNARY) return std::string("UNARY:") + ggml_unary_op_name(ggml_get_unary_op(t));
+            if (t->op == GGML_OP_GLU) return std::string("GLU:") + ggml_glu_op_name(ggml_get_glu_op(t));
+            if (t->op == GGML_OP_CUSTOM && t->name[0] != '\0') return std::string("CUSTOM:") + t->name;
+            return ggml_op_name(t->op);
+        }
+
+        // What made a product's rows: "norm" for a normalization's output (also times its weight, plus its bias), else
+        // the op and its operands' ops, through layout ops.
+        std::string producer_label(const ggml_tensor* x)
+        {
+            const ggml_tensor* p = through_layout(x);
+            if (p == nullptr) return "-";
+            if (norm_op(p)) return "norm";
+            auto normed = [](const ggml_tensor* t) {
+                t = through_layout(t);
+                if (norm_op(t)) return true;
+                if (t != nullptr && t->op == GGML_OP_MUL)
+                    return norm_op(through_layout(t->src[0])) || norm_op(through_layout(t->src[1]));
+                return false;
+            };
+            if ((p->op == GGML_OP_MUL || p->op == GGML_OP_ADD) && (normed(p->src[0]) || normed(p->src[1]))) return "norm";
+            std::string label = op_label(p);
+            if (p->op != GGML_OP_NONE)
+            {
+                label += "(" + op_label(through_layout(p->src[0]));
+                if (p->src[1] != nullptr) label += "," + op_label(through_layout(p->src[1]));
+                label += ")";
+            }
+            return label;
+        }
+
+        // The F32 elements of `t` (any strides) as the device holds them; false when they cannot be read.
+        bool read_f32(const ggml_tensor* t, std::vector<float>& out)
+        {
+            if (t == nullptr || t->type != GGML_TYPE_F32 || t->data == nullptr) return false;
+            const ggml_backend_buffer_t buf = t->view_src != nullptr ? t->view_src->buffer : t->buffer;
+            if (buf == nullptr) return false;
+            const std::size_t bytes = ggml_nbytes(t);
+            std::vector<char> raw(bytes);
+            ggml_backend_tensor_get(const_cast<ggml_tensor*>(t), raw.data(), 0, bytes);
+            out.resize(static_cast<std::size_t>(ggml_nelements(t)));
+            std::size_t k = 0;
+            for (std::int64_t i3 = 0; i3 < t->ne[3]; i3++)
+                for (std::int64_t i2 = 0; i2 < t->ne[2]; i2++)
+                    for (std::int64_t i1 = 0; i1 < t->ne[1]; i1++)
+                    {
+                        const char* row = raw.data() + i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3];
+                        for (std::int64_t i0 = 0; i0 < t->ne[0]; i0++)
+                        {
+                            float v;
+                            std::memcpy(&v, row + i0 * t->nb[0], sizeof(float));
+                            out[k++] = v;
+                        }
+                    }
+            return true;
+        }
+
+        void range_write(RangeState& s)
+        {
+            static const char* target = std::getenv("TS_GGML_PRODUCT_RANGE");
+            const bool to_stderr = target == nullptr || std::strcmp(target, "1") == 0;
+            std::string path = to_stderr ? std::string() : std::string(target);
+            FILE* f = to_stderr ? stderr : std::fopen((path + ".tmp").c_str(), "w");
+            if (f == nullptr) return;
+            std::vector<std::pair<std::string, const RangeSite*>> rows;
+            for (const auto& kv : s.sites) rows.emplace_back(kv.first, &kv.second);
+            std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+                const double am = std::max(a.second->width[2].max, a.second->width[1].max);
+                const double bm = std::max(b.second->width[2].max, b.second->width[1].max);
+                return am != bm ? am > bm : a.second->width[0].max > b.second->width[0].max;
+            });
+            std::fprintf(f, "[product-range] %lld products probed, %zu sites; per width (1 row | 2-8 rows | >8 rows): max |x| "
+                            "(products, elements > 65504, non-finite), max |32-block sum|; src0 F32 activation max; the worst "
+                            ">8-row weight's ordinal / weights (rows)\n", s.probed, rows.size());
+            for (const auto& [key, site] : rows)
+            {
+                std::fprintf(f, "%s\n", key.c_str());
+                for (int w = 0; w < 3; w++)
+                {
+                    const RangeWidth& r = site->width[w];
+                    if (r.products == 0) continue;
+                    std::fprintf(f, "    %-6s max %.4g (%lld, over %lld, nonfinite %lld) bsum %.4g\n", w == 0 ? "1" : w == 1 ? "2-8" : ">8",
+                                 r.max, r.products, r.over, r.nonfinite, r.block_sum);
+                }
+                if (site->src0_max > 0.0) std::fprintf(f, "    src0 F32 max %.4g\n", site->src0_max);
+                if (site->worst_ordinal >= 0)
+                    std::fprintf(f, "    worst weight #%d of %zu (%lld rows)\n", site->worst_ordinal, site->weights.size(), site->worst_rows);
+            }
+            std::fflush(f);
+            if (!to_stderr)
+            {
+                std::fclose(f);
+                std::rename((path + ".tmp").c_str(), path.c_str());
+            }
+        }
+
+        void range_flush_at_exit()
+        {
+            RangeState& s = range_state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            range_write(s);
+        }
+
+        void range_probe(const ggml_tensor* node)
+        {
+            if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) return;
+            const ggml_tensor* w = node->src[0];
+            const ggml_tensor* x = node->src[1];
+            if (w == nullptr || x == nullptr || x->type != GGML_TYPE_F32) return;
+            static std::vector<float> values;
+            if (!read_f32(x, values)) return;
+            // ggml-vulkan's matrix-vector kernels: a MUL_MAT of up to 8 rows (one batch), a MUL_MAT_ID of up to 8 tokens.
+            const std::int64_t rows = node->op == GGML_OP_MUL_MAT_ID ? node->src[2]->ne[1] : x->ne[1];
+            const bool batched = node->op == GGML_OP_MUL_MAT && x->ne[2] * x->ne[3] > 1;
+            const int width = rows == 1 ? 0 : (rows <= 8 && !batched) || (node->op == GGML_OP_MUL_MAT_ID && rows <= 8) ? 1 : 2;
+            RangeWidth r;
+            r.products = 1;
+            const std::int64_t n0 = x->ne[0];
+            for (std::size_t i = 0; i < values.size(); i++)
+            {
+                const float v = values[i];
+                if (!std::isfinite(v)) { r.nonfinite++; continue; }
+                const double a = std::fabs(static_cast<double>(v));
+                if (a > r.max) r.max = a;
+                if (a > 65504.0) r.over++;
+            }
+            for (std::size_t row = 0; row * n0 < values.size(); row++)
+                for (std::int64_t b = 0; b < n0; b += 32)
+                {
+                    double sum = 0.0;
+                    for (std::int64_t i = b; i < std::min<std::int64_t>(b + 32, n0); i++)
+                    {
+                        const float v = values[row * n0 + i];
+                        if (std::isfinite(v)) sum += v;
+                    }
+                    r.block_sum = std::max(r.block_sum, std::fabs(sum));
+                }
+            double src0_max = 0.0;
+            if (w->type == GGML_TYPE_F32 && through_layout(w) != nullptr && through_layout(w)->op != GGML_OP_NONE)
+            {
+                static std::vector<float> a;
+                if (read_f32(w, a))
+                    for (float v : a)
+                        if (std::isfinite(v)) src0_max = std::max(src0_max, std::fabs(static_cast<double>(v)));
+            }
+            char shape[96];
+            std::snprintf(shape, sizeof(shape), "[%lld,%lld,%lld]", static_cast<long long>(w->ne[0]),
+                          static_cast<long long>(w->ne[1]), static_cast<long long>(w->ne[2]));
+            const bool weight = through_layout(w) != nullptr && through_layout(w)->op == GGML_OP_NONE;
+            const std::string key = std::string(ggml_op_name(node->op)) + " " + (weight ? "w=" : "a=") + ggml_type_name(w->type)
+                + shape + " <- " + producer_label(x);
+
+            RangeState& s = range_state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            RangeSite& site = s.sites[key];
+            RangeWidth& into = site.width[width];
+            into.products++;
+            into.over += r.over;
+            into.nonfinite += r.nonfinite;
+            into.block_sum = std::max(into.block_sum, r.block_sum);
+            int ordinal = -1;
+            if (weight)
+            {
+                const void* id = through_layout(w)->data;
+                auto it = site.weights.find(id);
+                ordinal = it != site.weights.end() ? it->second : (site.weights[id] = static_cast<int>(site.weights.size()));
+            }
+            if (r.max > into.max)
+            {
+                into.max = r.max;
+                if (width == 2) { site.worst_ordinal = ordinal; site.worst_rows = rows; }
+            }
+            site.src0_max = std::max(site.src0_max, src0_max);
+            s.probed++;
+            static bool registered = (std::atexit(range_flush_at_exit), true);
+            (void) registered;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - s.written > std::chrono::seconds(5))
+            {
+                s.written = now;
+                range_write(s);
+            }
+        }
+    }
+
+    ggml_status product_range_compute(ggml_backend_t backend, ggml_cgraph* graph)
+    {
+        const int n = ggml_graph_n_nodes(graph);
+        for (int i = 0; i < n; i++)
+        {
+            ggml_tensor* node = ggml_graph_node(graph, i);
+            ggml_backend_synchronize(backend);
+            range_probe(node);
+            ggml_cgraph view = ggml_graph_view(graph, i, i + 1);
+            if (g_backend_type == BACKEND_TYPE_CPU) cpu_pools_select_for(backend, &view);
+            const std::uint64_t before = g_ggml_error_count.load(std::memory_order_acquire);
+            const ggml_status status = ggml_backend_graph_compute(backend, &view);
+            if (g_ggml_error_count.load(std::memory_order_acquire) != before)
+                g_backend_compute_failed.store(true, std::memory_order_release);
+            if (status != GGML_STATUS_SUCCESS) return status;
+        }
+        return GGML_STATUS_SUCCESS;
     }
 
     namespace
@@ -2940,7 +3221,7 @@ namespace tsg
 
         const int32_t* op = (const int32_t*) node->op_params;
         const int s0 = op[0], s1 = op[1], p0 = op[2], p1 = op[3], d0 = op[4], d1 = op[5];
-        if (s0 != s1 || p0 != p1 || d0 != 1 || d1 != 1) return false;   // square stride/pad only
+        if (!fast_conv_geometry(s0, s1, p0, p1, d0, d1)) return false;   // square stride/pad only
 
         const int kw = (int) kern->ne[0], kh = (int) kern->ne[1];
         const int ic = (int) kern->ne[2], oc = (int) kern->ne[3];
@@ -3030,8 +3311,8 @@ namespace tsg
                 // run_conv_fast's shapes: F16/F32 kernel, F32 activation and result, all contiguous, square stride and pad.
                 const bool takes = kern != nullptr && act != nullptr && (kern->type == GGML_TYPE_F16 || kern->type == GGML_TYPE_F32)
                     && act->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && ggml_is_contiguous(kern)
-                    && ggml_is_contiguous(act) && ggml_is_contiguous(node) && op[0] == op[1] && op[2] == op[3] && op[4] == 1
-                    && op[5] == 1 && act->ne[2] == kern->ne[2] && node->ne[2] == kern->ne[3] && node->ne[3] == act->ne[3];
+                    && ggml_is_contiguous(act) && ggml_is_contiguous(node) && fast_conv_geometry(op[0], op[1], op[2], op[3], op[4], op[5])
+                    && act->ne[2] == kern->ne[2] && node->ne[2] == kern->ne[3] && node->ne[3] == act->ne[3];
                 if (!takes || !tsg_mps_conv2d_tensors_queued(g_backend, node->src[0], node->src[1], node, op[0], op[2]))
                 {
                     // Not one the queued path takes: synchronize and run it as the synchronous loop does.
@@ -3246,7 +3527,7 @@ namespace tsg
         s.graphs++;
         s.nodes = n;
 
-        if (s.graphs % node_profile_every() == 0)
+        if (node_profile_requested() && s.graphs % node_profile_every() == 0)
         {
             std::vector<std::pair<std::string, NodeProfileBucket>> sorted(s.buckets.begin(), s.buckets.end());
             std::sort(sorted.begin(), sorted.end(),
@@ -3725,6 +4006,8 @@ TSG_EXPORT void TSGgml_Shutdown()
         ggml_threadpool_free(pool);
     tsg::g_cpu_pools.clear();
     tsg::g_device_count.store(1, std::memory_order_release);
+    tsg::g_live_multi_device_contexts.store(0, std::memory_order_release);
+    tsg::g_device_epoch.fetch_add(1, std::memory_order_acq_rel);
     // Every backend was synchronized before it was freed above.
     g_pending_gpu_work.reset();
 }
@@ -3943,7 +4226,15 @@ TSG_EXPORT int TSGgml_RegisterPinnedHostBuffer(void* ptr, int64_t bytes)
         // NOTE: ggml registers with cudaHostRegisterReadOnly, so this is for
         // host->device upload sources (streamed weights) only — do not use it
         // for buffers the device writes back to.
-        return ggml_backend_cuda_register_host_buffer(ptr, static_cast<std::size_t>(bytes)) ? 1 : 0;
+        if (ggml_backend_cuda_register_host_buffer(ptr, static_cast<std::size_t>(bytes)))
+            return 1;
+#if defined(TSG_GGML_USE_CUDA)
+        // A driver that locks no read-only mapping refuses a model file's: its mapping made writable (private), then
+        // registered again (ggml registers read-only).
+        if (tsg::host_mapping_make_registrable(ptr, static_cast<std::size_t>(bytes)))
+            return ggml_backend_cuda_register_host_buffer(ptr, static_cast<std::size_t>(bytes)) ? 1 : 0;
+#endif
+        return 0;
     }
 #else
     (void)ptr; (void)bytes;
@@ -4378,7 +4669,7 @@ TSG_EXPORT int TSGgml_SyncIdleHostBufferRanges(void* ptr, const std::int64_t* of
     {
         if (ptr == nullptr || count <= 0 || offsets == nullptr || lengths == nullptr)
             return 0;
-        if (tsg::g_device_count.load(std::memory_order_acquire) > 1)
+        if (tsg::multi_device_live())
             return -1;
         ggml_backend_buffer_t buffer = nullptr;
         std::size_t buffer_offset = 0;
@@ -4440,7 +4731,7 @@ TSG_EXPORT int TSGgml_DownloadDeviceCopyRanges(const void* src_key, void* dst,
         if (src_key == nullptr || dst == nullptr || count <= 0 ||
             src_offsets == nullptr || dst_offsets == nullptr || lengths == nullptr)
             return 0;
-        if (tsg::g_device_count.load(std::memory_order_acquire) > 1)
+        if (tsg::multi_device_live())
             return -1;
         ggml_backend_buffer_t buffer = nullptr;
         std::size_t buffer_offset = 0;
@@ -4511,7 +4802,7 @@ TSG_EXPORT int TSGgml_ZeroCachedCudaCopies(void* const* keys, const std::int64_t
 {
 #if defined(TSG_GGML_USE_CUDA) && defined(GGML_USE_CUDA)
     if (keys == nullptr || lengths == nullptr || count <= 0 || g_backend == nullptr
-        || tsg::g_device_count.load(std::memory_order_acquire) != 1 || !ggml_backend_is_cuda(g_backend))
+        || tsg::multi_device_live() || !ggml_backend_is_cuda(g_backend))
         return 0;
     try
     {
@@ -4662,7 +4953,7 @@ TSG_EXPORT int TSGgml_CopyResidentF32State(const TsgResidentF32Copy* copies, int
     constexpr int MaxCopies = 512;
     ggml_backend_t backend = g_backend;
     if (copies == nullptr || count <= 0 || count > MaxCopies || backend == nullptr
-        || tsg::g_device_count.load(std::memory_order_acquire) != 1 || !ggml_backend_is_cuda(backend))
+        || tsg::multi_device_live() || !ggml_backend_is_cuda(backend))
         return 0;
     bool attempted = false;
     try
@@ -4786,7 +5077,7 @@ static int copy_ranges_into_device_copy(
     if (src == nullptr || dst_key == nullptr || src == dst_key || src_bytes <= 0 || dst_bytes <= 0 ||
         count < 0 || (count > 0 && (src_offsets == nullptr || dst_offsets == nullptr || lengths == nullptr)))
         return error("invalid arguments.");
-    if (!ensure_backend() || g_backend == nullptr || tsg::g_device_count.load(std::memory_order_acquire) > 1)
+    if (!ensure_backend() || g_backend == nullptr || tsg::multi_device_live())
         return error("requires a single initialized device backend.");
     ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
     if (dev == nullptr || !prefers_device_local_cache(dev))
@@ -5084,7 +5375,7 @@ TSG_EXPORT int TSGgml_EnsureDeviceCopyFromHost(void* key, std::int64_t bytes)
 {
     if (key == nullptr || bytes <= 0)
         return 0;
-    if (!ensure_backend() || g_backend == nullptr || tsg::g_device_count.load(std::memory_order_acquire) > 1)
+    if (!ensure_backend() || g_backend == nullptr || tsg::multi_device_live())
         return 0;
     ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
     if (dev == nullptr || !prefers_device_local_cache(dev))

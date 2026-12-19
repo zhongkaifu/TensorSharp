@@ -497,6 +497,11 @@ being served. Only then does `IsAudioEncoderLoaded` lift the §4.6 refusal, and
     BatchNorm folded into a scale and a shift.
 
   The matrices keep their BF16 encoding where the backend has kernels for it, and the vectors and conv kernels are F32.
+  On `ggml_cuda` a companion whose matrices are all stored in F32 computes every product in F32 (its matrices, the
+  subsampling conv's kernel and the attention's products of activations) as TensorSharp's exact F32 product (cuBLAS in
+  pedantic F32): ggml-cuda's own product of F32 values takes TF32 wherever its cuBLAS heuristics choose tensor-op kernels,
+  which differs by GPU. A companion with BF16 or F16 matrices (`prepare_f32.py`'s) takes ggml-cuda's own, faster products
+  throughout, as llama.cpp does; its matrix products round their activations to BF16 / F16.
   The embeddings come back on the tower allocator (host memory on direct CUDA, as before).
 - **BF16-emulating companion** (`prepare.py`'s file). It keeps the managed path, which rounds every intermediate as the
   official BF16 encoder does.

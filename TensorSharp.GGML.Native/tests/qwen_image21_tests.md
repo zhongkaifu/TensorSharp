@@ -17,14 +17,22 @@ they do not establish real-model image quality or performance parity.
 
 Metal F32 convolution tests run in separate processes with MPS enabled and with
 `TS_VAE_MPS_CONV=0`. Full-precision convolutions use MPS F32 when its shape is
-supported and ggml's direct F32 convolution otherwise. F32 im2col plus F32
-accumulation is insufficient on Metal because its matrix-matrix kernel stages
-F32 operands in F16. The scalar oracle includes 32-output-channel projections
-that exercise that matrix path, values above 65504 in both signs, changed inputs,
-right/bottom asymmetric padding with stride two, and unequal X/Y stride or
-padding that require the direct fallback. Both standalone and fused VAE calls
-are checked. `TS_GGML_NODE_PROFILE=1` reports vendor calls and direct fallbacks;
-unavailable vendor offload must not be counted as MPS coverage.
+supported (equal X/Y stride and padding) and, otherwise, F32 im2col times the
+kernel rows with the product asking for F32 operands (`ggml_prec_set_src`, which
+selects ggml-metal's `_prec_f32` matrix kernels) as well as F32 accumulation.
+Neither ggml's own CONV_2D nor a plain F32 product is an F32 path on Metal: since
+upstream ggml c6f5196b (in v1.1.1) CONV_2D is an implicit GEMM that stages both
+F32 operands in F16, and the default matrix-matrix kernel stages them in F16 too.
+The scalar oracle includes 32-output-channel projections that exercise that
+matrix path, values above 65504 in both signs, changed inputs, right/bottom
+asymmetric padding with stride two, and unequal X/Y stride or padding that MPS
+does not take. Both standalone and fused VAE calls are checked.
+`TS_GGML_NODE_PROFILE=1` reports vendor calls; unavailable vendor offload must not
+be counted as MPS coverage.
+A convolution whose F32 patches pass the 2 GiB im2col budget takes its input
+channels in groups whose patches fit and sums their products in F32. Every
+backend runs the wide-range cases a last time with a one-byte budget (a test-only
+export), so each input channel is its own group.
 The wide-range cases run again after explicit scratch release and after backend
 shutdown/recreation. Those operations retire the MPS graph/staging cache; the
 TensorSharp MPS bridge uses ARC so replacing buffers or clearing cache entries

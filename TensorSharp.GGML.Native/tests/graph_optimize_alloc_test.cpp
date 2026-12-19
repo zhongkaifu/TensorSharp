@@ -87,11 +87,13 @@ void grouped_dependencies_test(ggml_backend_t backend) {
     require(graph->n_nodes == 3, "dependencies exceeding source capacity were not split");
     for (int i = 0; i < GGML_MAX_SRC + 3; ++i)
         require(graph->nodes[1 + i / GGML_MAX_SRC]->src[i % GGML_MAX_SRC] == req.keep[i], "lost dependency source");
+    // A dependency until a tensor that is no node of the graph (ggml-cuda's top-k MoE fusion names nodes[n_nodes] for a
+    // chain closing the graph) keeps its tensors to the end: output-flagged, no node added.
     req.until = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-    bool rejected = false;
-    try { tsg_optimize_graph_with_alloc_dependencies(backend, ctx, graph); }
-    catch (const std::runtime_error &) { rejected = true; }
-    require(rejected, "out-of-graph dependency silently ignored");
+    tsg_optimize_graph_with_alloc_dependencies(backend, ctx, graph);
+    require(graph->n_nodes == 3, "out-of-graph dependency added a node");
+    for (auto * kept : req.keep)
+        require((kept->flags & GGML_TENSOR_FLAG_OUTPUT) != 0, "out-of-graph dependency did not keep its tensor to the end");
     ggml_free(ctx);
 }
 } // namespace

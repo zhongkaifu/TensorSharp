@@ -195,7 +195,16 @@ public sealed class DiffusionGemmaRuntimeTests : IDisposable
     }
 
     /// <summary>The pinned GGML backend's canvas logits (with self-conditioning from the step before) are the managed
-    /// backend's within summation-order noise.</summary>
+    /// backend's within summation-order noise.
+    /// <para>At least 14 of the 16 canvas rows sit 3e-3 to 1.25e-2 from the managed rows on every backend, the median row
+    /// 4.5e-3 to 6.3e-3: the median is held to half the noise tolerance. A row whose route (or self-conditioning top-K) is
+    /// near-tied moves 2e-2 to 1e-1 where a backend's rounding resolves the tie the other way, which lifts the whole canvas
+    /// by up to 2e-2: step 1's row 1 on every backend and its row 5 on ggml_cpu, ggml_metal and ggml_vulkan (7.0e-2; 1.9e-2
+    /// to 2.0e-2 the canvas), step 0's row 2 on ggml_cuda (5.0e-2; 1.4e-2 the canvas) and on ggml_vulkan (9.7e-2, with row 8
+    /// at 2.0e-2: 2.57e-2 the canvas; A40, 2026-12-18). ggml-vulkan's cooperative-matrix products read these activations
+    /// as F16 and accumulate in F16 unless the product asks otherwise: asked F32 accumulation, or run in F32 throughout, its
+    /// row 2 stays at 7e-3 and the canvas at 7.7e-3, ggml_metal's. The GPU backends' canvases take twice the tolerance, as
+    /// Gemma4RuntimeTests' pinned comparison on the same backbone does; a wrong recipe part moves them by 0.1 to 1.</para></summary>
     [Fact]
     public void GgmlMatchesManaged()
     {
@@ -209,11 +218,18 @@ public sealed class DiffusionGemmaRuntimeTests : IDisposable
             return new List<float[]> { a, b };
         }
         List<float[]> managed = Run(BackendType.Cpu), ggml = Run(TestGates.PinnedGgmlBackend);
+        double tolerance = TestGates.PinnedGgmlBackend == BackendType.GgmlCpu ? NoiseTolerance : 2 * NoiseTolerance;
         for (int i = 0; i < managed.Count; i++)
         {
             double rel = RelL2(ggml[i], managed[i]);
-            _output.WriteLine($"{TestGates.PinnedGgmlBackend} step {i}: relL2 {rel:E3}");
-            Assert.True(rel <= NoiseTolerance, $"step {i}: relL2 {rel:E2}");
+            int vocab = managed[i].Length / C;
+            double[] rows = Enumerable.Range(0, C)
+                .Select(r => RelL2(ggml[i].AsSpan(r * vocab, vocab).ToArray(), managed[i].AsSpan(r * vocab, vocab).ToArray()))
+                .Order().ToArray();
+            double median = (rows[C / 2 - 1] + rows[C / 2]) / 2;
+            _output.WriteLine($"{TestGates.PinnedGgmlBackend} step {i}: relL2 {rel:E3}, median row {median:E3}, worst row {rows[^1]:E3}");
+            Assert.True(rel <= tolerance, $"step {i}: relL2 {rel:E2} > {tolerance:E1}");
+            Assert.True(median <= NoiseTolerance / 2, $"step {i}: median row relL2 {median:E2} > {NoiseTolerance / 2:E2}");
         }
     }
 

@@ -41,6 +41,14 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial long TSGgml_MultiDeviceConfiguration();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static partial int TSGgml_ReleaseMultiDevice(long token);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_SetActiveDevice(int rank);
 
         [LibraryImport(DllName)]
@@ -187,6 +195,28 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException(GetLastErrorMessage(
                     $"Failed to initialize a {count}-rank loopback tensor-parallel group."));
             s_cachedRankValid = false;
+        }
+
+        /// <summary>
+        /// Nonzero while a multi-device context (tensor parallelism, a layer split, loopback ranks) is live, from its init
+        /// until its owner retires it (<see cref="ReleaseMultiDevice"/>): the token that context hands back. While any is
+        /// live the native single-device paths (fused kernels, the prompt conveyor, the device-copy shortcuts) stay off.
+        /// </summary>
+        public static long MultiDeviceConfiguration() => TSGgml_MultiDeviceConfiguration();
+
+        /// <summary>
+        /// The owner of a multi-device context is done with it (<paramref name="token"/>: what
+        /// <see cref="MultiDeviceConfiguration"/> said right after its init): once no other is live the single-device
+        /// paths serve the next single-device context again, and the calling thread goes back to rank 0. A token from
+        /// before a teardown changes nothing. True when a live context was given back.
+        /// </summary>
+        public static bool ReleaseMultiDevice(long token)
+        {
+            if (token == 0 || TSGgml_ReleaseMultiDevice(token) == 0) return false;
+            // The native release put this thread back on rank 0.
+            s_cachedRank = 0;
+            s_cachedRankValid = true;
+            return true;
         }
 
         /// <summary>Number of ranks the native bridge currently has initialized.</summary>

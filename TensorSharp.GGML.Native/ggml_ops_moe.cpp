@@ -511,7 +511,8 @@ namespace
         // over the UNSHARDED expert stack and the ranks differ only in where
         // the single result lands (HostMoeSegment::tp_reduced).
         bool allow_device_stream = true;
-        bool q8_nvfp4_activations = false;
+        // The FP4 types (TSG_Q8_ACTIVATIONS_* bits) whose expert products keep 8-bit activations.
+        int q8_fp4_activations = 0;
     };
 
     // MoE CPU offload: the batch size at or above which an offloaded layer is
@@ -1704,7 +1705,8 @@ namespace
         }
 
         // Down projection: [hidden_dim, n_used, seq_len]
-        ggml_tensor* down_proj = ggml_mul_mat_id(ctx, down_w, activated, ids_t);
+        ggml_tensor* down_proj = tsg::activation_may_pass_half(activation_type == MOE_ACT_SWIGLU_OAI, swiglu_limit)
+            ? tsg::unnormalized_mul_mat_id(ctx, down_w, activated, ids_t) : ggml_mul_mat_id(ctx, down_w, activated, ids_t);
         if (down_proj == nullptr)
         {
             set_last_error("MoE prefill: ggml_mul_mat_id(down) failed.");
@@ -1808,14 +1810,14 @@ namespace
         }
         ggml_build_forward_expand(graph, output);
 
-        if (p.q8_nvfp4_activations)
+        if (p.q8_fp4_activations != 0)
             for (int i = 0; i < ggml_graph_n_nodes(graph); ++i)
             {
                 ggml_tensor* node = ggml_graph_node(graph, i);
-                if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->type == GGML_TYPE_NVFP4
+                if (node->op == GGML_OP_MUL_MAT_ID && (p.q8_fp4_activations & fp4_activation_bit(node->src[0]->type)) != 0
                     && !ggml_prec_set_src(node, GGML_PREC_Q8, 1))
                 {
-                    set_last_error("MoE prefill: an NVFP4 product refused the q8 activation precision.");
+                    set_last_error("MoE prefill: an FP4 product refused the q8 activation precision.");
                     return 0;
                 }
             }
@@ -2317,7 +2319,7 @@ namespace
             return 0;
         if (p.up_data == nullptr || p.gate_bias != nullptr || p.up_bias != nullptr || p.down_bias != nullptr
             || p.route_up_scales != nullptr || p.post_expert_norm != nullptr
-            || p.expert_scales[0] != nullptr || p.expert_scales[1] != nullptr || p.expert_scales[2] != nullptr || p.q8_nvfp4_activations)
+            || p.expert_scales[0] != nullptr || p.expert_scales[1] != nullptr || p.expert_scales[2] != nullptr || p.q8_fp4_activations != 0)
             return 0;
         ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
         if (dev == nullptr || !prefers_device_local_cache(dev) || moe_hot_tier_find(p.gate_data) != nullptr)
@@ -2492,7 +2494,8 @@ namespace
                 case MOE_ACT_SWIGLU_OAI: act = ggml_swiglu_oai(ctx, gate, up, p.oai_alpha, p.oai_limit); break;
                 default: act = ggml_geglu_split(ctx, gate, up); break;
             }
-            ggml_tensor* weighted = ggml_mul(ctx, ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
+            ggml_tensor* weighted = ggml_mul(ctx, tsg::activation_may_pass_half(p.activation_type == MOE_ACT_SWIGLU_OAI, p.swiglu_limit)
+                ? tsg::unnormalized_mul_mat_id(ctx, dw, act, ids_t) : ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
             ggml_tensor* written = ggml_set_rows(ctx, acc_t, ggml_reshape_2d(ctx, weighted, hidden, padded), dst_t);
             if (written == nullptr)
             {
@@ -3156,7 +3159,8 @@ namespace
                 case MOE_ACT_SWIGLU_OAI: act = ggml_swiglu_oai(ctx, gate, up, p.oai_alpha, p.oai_limit); break;
                 default: act = ggml_geglu_split(ctx, gate, up); break;
             }
-            ggml_tensor* weighted = ggml_mul(ctx, ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
+            ggml_tensor* weighted = ggml_mul(ctx, tsg::activation_may_pass_half(p.activation_type == MOE_ACT_SWIGLU_OAI, p.swiglu_limit)
+                ? tsg::unnormalized_mul_mat_id(ctx, dw, act, ids_t) : ggml_mul_mat_id(ctx, dw, act, ids_t), w_t);
             ggml_tensor* written = ggml_set_rows(ctx, acc_t, ggml_reshape_2d(ctx, weighted, hidden, padded), dst_t);
             ggml_set_output(written);
             ggml_cgraph* graph = ggml_new_graph_custom(ctx, 64, false);
@@ -3260,7 +3264,7 @@ namespace
         const int mode = tier != nullptr && tier->prompt_mode >= 0 ? tier->prompt_mode : tsg::moe_prompt_cold_mode();
         if (mode == 0 || g_backend == nullptr || !tsg::moe_prompt_conveyor_backend()) return false;
         if (hm.up_data == nullptr || hm.gate_bias != nullptr || hm.up_bias != nullptr || hm.down_bias != nullptr
-            || hm.has_expert_scales() || hm.up_scales != nullptr || hm.q8_nvfp4_activations
+            || hm.has_expert_scales() || hm.up_scales != nullptr || hm.q8_fp4_activations != 0
             || (hm.activation != MOE_ACT_SWIGLU_SPLIT && hm.activation != MOE_ACT_SWIGLU_OAI && hm.activation != MOE_ACT_GEGLU_SPLIT))
             return false;
         const int T = hm.seq_len, hidden = hm.hidden, n_exp = hm.num_experts;
@@ -3534,7 +3538,7 @@ namespace
         // seam), and leaving it host-only cost gpt-oss-20b
         // 4-10x against llama.cpp on every offloaded prefill.
         p.allow_device_stream =
-            tsg::g_device_count.load(std::memory_order_acquire) <= 1;
+            !tsg::multi_device_live();
         if (post_expert_norm != nullptr)
         {
             // Only the dedicated Muse Spark ABI supplies this weight. Its
@@ -3615,7 +3619,7 @@ namespace tsg
         int activation_type, float oai_alpha, float oai_limit,
         bool allow_device_stream,
         const float* route_up_scales,
-        const std::array<const float*, 3>& expert_scales, bool q8_nvfp4_activations,
+        const std::array<const float*, 3>& expert_scales, int q8_fp4_activations,
         float swiglu_limit)
     {
         MoEFFNGraphParams p;
@@ -3656,7 +3660,7 @@ namespace tsg
         p.allow_device_stream = allow_device_stream;
         p.route_up_scales = route_up_scales;
         p.expert_scales = expert_scales;
-        p.q8_nvfp4_activations = q8_nvfp4_activations;
+        p.q8_fp4_activations = q8_fp4_activations;
         p.swiglu_limit = activation_type == 0 ? swiglu_limit : 0.0f;
         // A prompt-width layer whose stacks exceed the staging bound streams them a group of experts at a time.
         if (const int per_group = moe_grouped_experts_per_group(p, 0, false))
@@ -3716,7 +3720,7 @@ namespace tsg
             on = g_whole_layer_stacks.count(hm.gate_data) != 0;
         }
         // One device: a mesh's stages plan whole host layers without tiers, and the conveyor has not run on one.
-        if (!on || !moe_prompt_conveyor_backend() || tsg::g_device_count.load(std::memory_order_acquire) > 1)
+        if (!on || !moe_prompt_conveyor_backend() || tsg::multi_device_live())
             return false;
         // Only experts the mapping serves from their file, which the conveyor reads with many preads in flight: packed copies
         // in pinned host memory already stream to the device at the bus's rate, and the conveyor would copy them once more.
@@ -4338,7 +4342,7 @@ namespace tsg
                 cold.down_data, cold.down_type, cold.down_ne0, cold.down_ne1, cold.down_bytes,
                 cold.gate_bias, cold.up_bias, cold.down_bias,
                 cold.activation, cold.oai_alpha, cold.oai_limit, allow_device_stream, nullptr, cold.expert_scales,
-                cold.q8_nvfp4_activations, cold.swiglu_limit);
+                cold.q8_fp4_activations, cold.swiglu_limit);
             if (ok) host_read_barrier();
             return ok;
         }
@@ -4418,7 +4422,7 @@ namespace tsg
             hm.down_data, hm.down_type, hm.down_ne0, hm.down_ne1, hm.down_bytes,
             hm.gate_bias, hm.up_bias, hm.down_bias,
             hm.activation, hm.oai_alpha, hm.oai_limit,
-            allow_device_stream, up_scales, hm.expert_scales, hm.q8_nvfp4_activations, hm.swiglu_limit);
+            allow_device_stream, up_scales, hm.expert_scales, hm.q8_fp4_activations, hm.swiglu_limit);
         // A batch that took the device stream publishes its result through
         // finalize_compute_with_download, which on Metal with async compute only
         // QUEUES a blit into `out`. The seam reads `out` as soon as this returns
@@ -5248,7 +5252,7 @@ extern "C"
                     gate_data, gate_type, gate_ne0, gate_ne1, gate_total_bytes,
                     up_data, up_type, up_ne0, up_ne1, up_total_bytes,
                     down_data, down_type, down_ne0, down_ne1, down_total_bytes,
-                    nullptr, nullptr, nullptr, MOE_ACT_SWIGLU_SPLIT, 1.702f, 7.0f, true, nullptr, {}, false, swiglu_limit) ? 1 : 0;
+                    nullptr, nullptr, nullptr, MOE_ACT_SWIGLU_SPLIT, 1.702f, 7.0f, true, nullptr, {}, 0, swiglu_limit) ? 1 : 0;
             MoEFFNGraphParams p;
             p.hidden_in = const_cast<float*>(hidden_in);
             p.hidden_out = hidden_out;

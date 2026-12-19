@@ -14,9 +14,11 @@ namespace TensorSharp.Cuda
     /// Page-locked ranges of a model file's mapping that the CUDA executor stages experts from (a prompt chunk's experts the
     /// device tier does not hold). A copy from pageable memory goes through the driver's small bounce buffer at a fraction
     /// of the link's speed (9.3 against 55.6 GB/s on PCIe 5, ggml_ops_host_pin.cu); registering the pages the experts
-    /// already occupy gives the DMA rate without a second copy of them. Pinned pages cannot be evicted, so the registered
-    /// total stays within a budget (60% of the machine's memory); past it, or where the driver refuses a range, the copies
-    /// stay pageable.
+    /// already occupy gives the DMA rate without a second copy of them - except where the driver locks no read-only mapping:
+    /// there the mapping is made private and each locked page is copied into anonymous memory, the locked bytes, freed with
+    /// the lock (<see cref="RegistrableMappings"/>). Pinned pages cannot be evicted, so the registered total stays within a
+    /// budget (60% of the machine's memory, or the host memory a planner measured free); past it, or where the driver refuses
+    /// a range, the copies stay pageable.
     ///
     /// Registrations are process-wide and page-aligned, kept disjoint (the driver refuses one overlapping another), so
     /// adjacent stacks that share a page split there - and the driver refuses a copy whose source spans two registrations,
@@ -82,17 +84,7 @@ namespace TensorSharp.Cuda
                 foreach ((long s, long e) in gaps)
                 {
                     if (_pinned + _reserved + (e - s) > Limit) { all = false; continue; }
-                    // Mapped into the device's address space as well, so a kernel can read an expert where it lies (DevicePointer);
-                    // a driver that refuses the mapping still locks the pages for copies.
-                    bool mapped = true;
-                    int rc = CudaDriverApi.cuMemHostRegister(new IntPtr(s), new UIntPtr((ulong)(e - s)),
-                        CudaDriverApi.CU_MEMHOSTREGISTER_PORTABLE | CudaDriverApi.CU_MEMHOSTREGISTER_READ_ONLY | CudaDriverApi.CU_MEMHOSTREGISTER_DEVICEMAP);
-                    if (rc != 0)
-                    {
-                        mapped = false;
-                        rc = CudaDriverApi.cuMemHostRegister(new IntPtr(s), new UIntPtr((ulong)(e - s)),
-                            CudaDriverApi.CU_MEMHOSTREGISTER_PORTABLE | CudaDriverApi.CU_MEMHOSTREGISTER_READ_ONLY);
-                    }
+                    int rc = Register(s, e, out bool mapped);
                     if (rc != 0)
                     {
                         // A platform or driver that will not register mapped file pages: stay pageable from now on.
@@ -109,9 +101,22 @@ namespace TensorSharp.Cuda
             }
         }
 
+        /// <summary>CUDA_ERROR_NOT_SUPPORTED.</summary>
+        private const int NotSupported = 801;
+
         /// <summary>Register [<paramref name="s"/>, <paramref name="e"/>) mapped into the device's address space where the
-        /// driver allows, else locked for copies only (<see cref="Pin"/>'s flags); the CUDA error, or 0.</summary>
+        /// driver allows (so a kernel can read an expert where it lies, <see cref="DevicePointer"/>), else locked for copies only;
+        /// the CUDA error, or 0. A driver that page-locks no read-only mapping refuses a model file's view: its mapping is made
+        /// writable (private, the same file's pages: <see cref="RegistrableMappings"/>) and registered read-only again.</summary>
         private static int Register(long s, long e, out bool mapped)
+        {
+            int rc = RegisterOnce(s, e, out mapped);
+            if (rc == NotSupported && RegistrableMappings.MakeRegistrable(s, e))
+                rc = RegisterOnce(s, e, out mapped);
+            return rc;
+        }
+
+        private static int RegisterOnce(long s, long e, out bool mapped)
         {
             mapped = true;
             int rc = CudaDriverApi.cuMemHostRegister(new IntPtr(s), new UIntPtr((ulong)(e - s)),
@@ -209,6 +214,17 @@ namespace TensorSharp.Cuda
                 _pinned -= end - start;
                 r.Owner.OwnBytes -= end - start;
             }
+            // The pages not kept go back to the page cache (a copy a remapped mapping made for the lock goes with it).
+            var dropped = new List<(long Start, long End)>();
+            long at = start;
+            foreach ((long s, long e) in keep)
+            {
+                if (s < start || e > end || s >= e) continue;
+                if (s > at) dropped.Add((at, s));
+                at = Math.Max(at, e);
+            }
+            if (at < end) dropped.Add((at, end));
+            RegistrableMappings.DropCopies(dropped);
             var pieces = new List<(long Start, long End)>();
             lock (Sync)
                 foreach ((long s, long e) in keep)
@@ -318,6 +334,7 @@ namespace TensorSharp.Cuda
 
         public void Dispose()
         {
+            var released = new List<(long Start, long End)>();
             lock (Sync)
             {
                 var mine = new List<long>();
@@ -328,9 +345,12 @@ namespace TensorSharp.Cuda
                 {
                     CudaDriverApi.cuMemHostUnregister(new IntPtr(s));
                     _pinned -= Ranges[s].End - s;
+                    released.Add((s, Ranges[s].End));
                     Ranges.Remove(s);
                 }
             }
+            // A copy a remapped mapping made for a lock goes with it.
+            RegistrableMappings.DropCopies(released);
         }
     }
 }

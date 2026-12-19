@@ -14,7 +14,6 @@
 #include <stdexcept>
 #include <cstdlib>
 #include <string>
-#include "ggml_ops_matmul_quant_strip.cuh"
 
 namespace {
 struct tensor_layout {
@@ -218,122 +217,7 @@ void reserve_scratch(tsg_matmul_cuda_state * state, size_t needed, const ggml_te
     state->capacity = needed;
 }
 
-void compute_quant_strip(tsg_matmul_cuda_state * state, ggml_tensor * dst) {
-    ggml_custom_op_params params;
-    std::memcpy(&params, dst->op_params, sizeof(params));
-    const auto * desc = static_cast<const tsg_dsv4_fused_desc *>(params.userdata);
-    const auto * w = dst->src[0], * x = dst->src[1], * ids = dst->src[2];
-    const int tokens = int(x->ne[2]), used = int(ids->ne[0]), selected_rows = tokens * used;
-    const int width = quant_strip_width(w->type, tokens, state->device);
-    const int cc = ggml_cuda_info().devices[state->device].cc;
-    const auto config = ggml_cuda_mmq_get_config(w->type, width, false, cc, GGML_PREC_Q8);
-    const int padded = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING);
-    const auto align = [](size_t n) { return (n + 255) / 256 * 256; };
-    const size_t input_offset = 0;
-    const size_t output_offset = align(size_t(selected_rows) * sizeof(int32_t));
-    const size_t bounds_offset = output_offset * 2;
-    // ggml's ids helper writes MMQ tile specs (one per J columns, plus one per expert); the strips read the bounds instead.
-    const size_t tile_spec_offset = bounds_offset + align(size_t(w->ne[2] + 1) * sizeof(int32_t));
-    const size_t tile_specs = size_t((selected_rows + width - 1) / width) + size_t(w->ne[2]);
-    const size_t quant_offset = tile_spec_offset + align(tile_specs * sizeof(ggml_cuda_mm_id_tile_spec));
-    // MMQ loads a complete J tile even when the final sorted expert slice
-    // has fewer columns. Reserve upstream's tail padding outside the fixup
-    // scratch so these loads neither overrun nor race with partial writes.
-    const size_t load_chunk = size_t(config.nthreads) * sizeof(int);
-    const size_t quant_padding = ((size_t(width) * sizeof(block_q8_1_mmq) + load_chunk - 1) / load_chunk)
-        * load_chunk;
-    const size_t quant_bytes = size_t(selected_rows) * padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ
-        + quant_padding;
-    const size_t partial_offset = quant_offset + align(quant_bytes);
-    quant_strip_args a{static_cast<const char *>(w->data), nullptr, nullptr, nullptr,
-        static_cast<float *>(dst->data), nullptr, desc->i0, desc->i1, int(w->ne[1]),
-        int(w->nb[1] / ggml_type_size(w->type)), int(w->nb[2] / ggml_type_size(w->type)),
-        selected_rows, tokens, int(w->ne[2]), init_fastdiv_values(w->ne[0] / ggml_blck_size(w->type)),
-        init_fastdiv_values((tokens + width - 1) / width)};
-    const int blocks = quant_strip_active_blocks(a, config, state->device);
-    const int matrices = dst->src[3] ? 2 : 1;
-    // At high tile occupancy the launch assigns complete tiles to blocks.
-    // Neither the main kernel nor the fixup then touches partial storage.
-    // Allocating it unconditionally scales as tokens * ALL experts * rows,
-    // costing gigabytes for a 512-expert image prefill despite sparse routing.
-    // Match the launcher's fixup condition (and unchanged upstream MMQ).
-    const int tiles = (a.full_rows / config.I) * a.ntx.z * a.experts;
-    const bool needs_partial = tiles % a.virtual_blocks != 0;
-    const size_t partial_bytes = needs_partial ? size_t(blocks) * width * config.I * sizeof(float) : 0;
-    reserve_scratch(state, partial_offset + matrices * partial_bytes, dst);
-    auto * scratch = reinterpret_cast<char *>(state->scratch);
-    auto * input_ids = reinterpret_cast<int32_t *>(scratch + input_offset);
-    auto * output_ids = reinterpret_cast<int32_t *>(scratch + output_offset);
-    auto * bounds = reinterpret_cast<int32_t *>(scratch + bounds_offset);
-    const bool dedup = x->ne[1] == 1 && used > 1;
-    auto * tile_spec = reinterpret_cast<ggml_cuda_mm_id_tile_spec *>(scratch + tile_spec_offset);
-    ggml_cuda_launch_mm_ids_helper(static_cast<const int32_t *>(ids->data), input_ids, output_ids, tile_spec,
-        w->ne[2], tokens, used, x->ne[1], width, ids->nb[1] / sizeof(int32_t), x->nb[2] / x->nb[1], dedup, state->stream);
-    CUDA_CHECK(cudaGetLastError());
-    quant_strip_expert_bounds<<<1, 256, size_t(w->ne[2]) * sizeof(int), state->stream>>>(static_cast<const int32_t *>(ids->data),
-        bounds, int(w->ne[2]), tokens, used, int(ids->nb[1] / sizeof(int32_t)));
-    CUDA_CHECK(cudaGetLastError());
-    if (dedup)
-        quantize_scatter_mmq_q8_1_cuda(static_cast<const float *>(x->data), input_ids, scratch + quant_offset,
-            w->type, x->ne[0], x->nb[2] / sizeof(float), padded, tokens, selected_rows, used, state->stream);
-    else
-        quantize_mmq_q8_1_cuda(static_cast<const float *>(x->data), input_ids, scratch + quant_offset,
-            w->type, x->ne[0], x->nb[1] / sizeof(float), x->nb[2] / sizeof(float), x->nb[3] / sizeof(float),
-            padded, selected_rows, 1, 1, state->stream);
-    CUDA_CHECK(cudaGetLastError());
-    a.input = reinterpret_cast<const int *>(scratch + quant_offset);
-    a.ids = output_ids;
-    a.bounds = bounds;
-    a.partial = needs_partial ? reinterpret_cast<float *>(scratch + partial_offset) : nullptr;
-    if (matrices == 2) {
-        a.weights2 = static_cast<const char *>(dst->src[3]->data);
-        a.out2 = reinterpret_cast<float *>(static_cast<char *>(dst->data)+dst->nb[3]);
-        a.partial2 = needs_partial ? reinterpret_cast<float *>(scratch + partial_offset + partial_bytes) : nullptr;
-    }
-    switch (w->type) {
-#define TSG_STRIP_TYPE(TYPE) case TYPE: dispatch_quant_strip<TYPE>(state->device, state->stream, width, a); break;
-        TSG_STRIP_TYPE(GGML_TYPE_Q5_1)
-        TSG_STRIP_TYPE(GGML_TYPE_Q2_K)
-        TSG_STRIP_TYPE(GGML_TYPE_Q3_K)
-        TSG_STRIP_TYPE(GGML_TYPE_Q4_K)
-        TSG_STRIP_TYPE(GGML_TYPE_Q5_K)
-        TSG_STRIP_TYPE(GGML_TYPE_Q6_K)
-        TSG_STRIP_TYPE(GGML_TYPE_IQ1_S)
-        TSG_STRIP_TYPE(GGML_TYPE_IQ2_XXS)
-        TSG_STRIP_TYPE(GGML_TYPE_IQ2_XS)
-        TSG_STRIP_TYPE(GGML_TYPE_IQ2_S)
-        TSG_STRIP_TYPE(GGML_TYPE_IQ3_XXS)
-        TSG_STRIP_TYPE(GGML_TYPE_IQ3_S)
-        TSG_STRIP_TYPE(GGML_TYPE_IQ4_XS)
-        TSG_STRIP_TYPE(GGML_TYPE_IQ4_NL)
-        TSG_STRIP_TYPE(GGML_TYPE_Q8_0)
-#undef TSG_STRIP_TYPE
-        default: GGML_ABORT("Unsupported TensorSharp quantized output strip type");
-    }
-}
 } // namespace
-
-bool tsg_matmul_id_quant_strip_supported(ggml_backend_t backend, const ggml_tensor * w,
-        int64_t tokens, int64_t full_rows, int64_t first_row) {
-    if (!ggml_backend_is_cuda(backend) || !tsg_matmul_id_quant_strip_type_supported(w->type) ||
-        !ggml_is_contiguous(w) || tokens <= 0 || tokens > INT_MAX || w->ne[0] > INT_MAX ||
-        full_rows <= 0 || full_rows > INT_MAX || first_row < 0 || first_row + w->ne[1] > full_rows ||
-        w->ne[2] > INT_MAX / tokens || w->ne[0] > INT_MAX - MATRIX_ROW_PADDING ||
-        w->nb[2] / ggml_type_size(w->type) > INT_MAX) return false;
-    const int device = static_cast<ggml_backend_cuda_context *>(backend->context)->device;
-    const int cc = ggml_cuda_info().devices[device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || tokens <= get_mmvq_mmid_max_batch(w->type, cc) ||
-        !ggml_cuda_should_use_mmq(w->type, cc, tokens, w->ne[2])) return false;
-    const int width = quant_strip_width(w->type, int(tokens), device);
-    if (!width) return false;
-    const auto config = ggml_cuda_mmq_get_config(w->type, width, false, cc, GGML_PREC_Q8);
-    const int64_t tiles = (full_rows / config.I) * ((tokens + width - 1) / width) * w->ne[2];
-    // Nonaligned layouts and non-stream-K architectures remain on the
-    // existing upstream route; those configurations need separate qualification.
-    return config.stream_k && tiles <= INT_MAX / (w->ne[0] / ggml_blck_size(w->type)) &&
-        full_rows % config.I == 0 && first_row % config.I == 0 &&
-        w->ne[1] % config.I == 0 && w->ne[1] % 128 == 0 && full_rows % 128 == 0;
-}
 
 tsg_matmul_cuda_state * tsg_matmul_cuda_init(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_cuda(backend));
@@ -387,10 +271,6 @@ void tsg_matmul_cuda_compute(tsg_matmul_cuda_state * state, ggml_tensor * dst) {
     const auto * b = dst->src[1];
     GGML_ASSERT(ggml_is_contiguous(dst));
     CUDA_CHECK(tsg_cuda_set_device(state->device));
-    if (tsg_matmul_id_quant_strip_type_supported(a->type)) {
-        compute_quant_strip(state, dst);
-        return;
-    }
     if (dst->src[2]) {
         const int64_t count = ggml_nelements(dst);
         const unsigned blocks = unsigned(std::min<int64_t>((count + 3) / 4, 65535));

@@ -8,6 +8,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cuda/common.cuh"
 #include "tsg_cuda_device.cuh"
+#include "tsg_host_mapping.h"
 
 #include <algorithm>
 #include <atomic>
@@ -166,7 +167,15 @@ std::int64_t tsg_ple_uva_create(ggml_backend_t backend, const void* const* shard
     for (const Range& range : merged)
     {
         void* start = reinterpret_cast<void*>(range.start);
-        checked(cudaHostRegister(start, range.end - range.start, cudaHostRegisterMapped | cudaHostRegisterReadOnly));
+        cudaError_t locked = cudaHostRegister(start, range.end - range.start, cudaHostRegisterMapped | cudaHostRegisterReadOnly);
+        if (locked == cudaErrorNotSupported)
+        {
+            // A driver that locks no read-only mapping: the file's mapping made writable (private), then locked read-only.
+            (void)cudaGetLastError();
+            if (tsg::host_mapping_make_registrable(start, range.end - range.start))
+                locked = cudaHostRegister(start, range.end - range.start, cudaHostRegisterMapped | cudaHostRegisterReadOnly);
+        }
+        checked(locked);
         table->registered.push_back(start);
         void* alias = nullptr;
         checked(cudaHostGetDevicePointer(&alias, start, 0));

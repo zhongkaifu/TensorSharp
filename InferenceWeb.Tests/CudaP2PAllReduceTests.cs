@@ -59,7 +59,8 @@ public sealed class CudaP2PAllReduceTests
     /// The device-ordered reduction (event waits between the ranks' streams, no host synchronization) leaves every rank the
     /// bits the host-synchronized reduce-to-zero leaves, through a chain like a decode step's: each round every rank scales
     /// its copy of the stream, adds its own term and reduces, with no host read in between, so a reduction ordered wrongly
-    /// on the devices would read a partial before its rank wrote it, or overwrite one a peer still reads.
+    /// on the devices would read a partial before its rank wrote it, or overwrite one a peer still reads (in place over a
+    /// peer mapping, or in its pinned host copy where the pair has no peer access).
     /// </summary>
     [CudaFact]
     public void DeviceOrderedAllReduceMatchesTheHostSynchronizedOne()
@@ -68,7 +69,7 @@ public sealed class CudaP2PAllReduceTests
             return;
         using var group = new TensorParallelGroup(2);
         if (!group.Communicator.DeviceOrdered)
-            return;   // a pair without verified peer reads keeps the host-synchronized reduction
+            return;   // a rank without the kernels keeps the host-synchronized reduction
         foreach (int n in new[] { 1024, 4096, 1024 * 37, 4096 * 512 })
         {
             float[][] device = Chain(group, n, hostSynchronized: false), host = Chain(group, n, hostSynchronized: true);
