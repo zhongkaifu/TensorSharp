@@ -211,7 +211,7 @@ if (SkillHostOptions.Parse(args).ListOnly)
 LogLevel resolvedLogLevel = LoggingSetup.ResolveMinimumLevel();
 string? configuredBackendInput = ServerOptionsBuilder.ReadConfiguredBackendInput(args);
 bool redisFlagsApplied, continuousBatchingFlagApplied, specFlagsApplied, qwenImageFlagsApplied,
-    kvCacheDtypeFlagApplied, moeCpuOffloadFlagsApplied, gpuDeviceFlagApplied, tensorParallelFlagsApplied,
+    kvCacheDtypeFlagApplied, maxContextFlagApplied, moeCpuOffloadFlagsApplied, gpuDeviceFlagApplied, tensorParallelFlagsApplied,
     promptAttentionFlagApplied, diffusionProductsFlagApplied;
 TensorSharp.Distributed.ModelParallelismOptions parallelism;
 TensorSharp.Models.DiffusionLoadOptions diffusionOptions;
@@ -251,6 +251,9 @@ try
     kvCacheDtypeFlagApplied = ServerOptionsBuilder.ApplyKvCacheDtypeCliFlag(args);
     // --nvfp4-prompt-activations: captured by every model made from here on.
     ServerOptionsBuilder.ApplyNvfp4PromptActivationsCliFlag(args);
+    // Translate --max-context into MAX_CONTEXT, the context window every model loader reads (the flag wins over an
+    // inherited value). Must run before the startup model is loaded.
+    maxContextFlagApplied = ServerOptionsBuilder.ApplyMaxContextCliFlag(args);
     // Translate --n-cpu-moe / --cpu-moe into MoeCpuOffloadConfig (or honor the
     // TS_N_CPU_MOE / TS_CPU_MOE env vars). Must run before the startup model is
     // loaded: weight residency is decided while preparing the quantized weights.
@@ -566,6 +569,15 @@ if (specFlagsApplied)
     // CLI logs the same warning from the same helper.
     if (TensorSharp.Runtime.Speculative.SpeculativeCliFlags.DescribeInertTuning(specFlagsApplied, schedCfg.Speculation) is { } inertSpeculation)
         startupLogger.LogWarning(LogEventIds.HostConfiguration, "{Warning}", inertSpeculation);
+}
+
+if (maxContextFlagApplied)
+{
+    startupLogger.LogInformation(LogEventIds.HostConfiguration,
+        "Context window configured via CLI: {Flag} {Tokens} (published as {Variable}; a hard limit, refused at load when the caches do not fit)",
+        TensorSharp.Models.ContextWindowOption.Flag,
+        Environment.GetEnvironmentVariable(TensorSharp.Models.ContextWindowOption.EnvironmentVariable),
+        TensorSharp.Models.ContextWindowOption.EnvironmentVariable);
 }
 
 if (gpuDeviceFlagApplied)

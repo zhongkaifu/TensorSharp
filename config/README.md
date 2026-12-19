@@ -177,6 +177,9 @@ The reserved `environment` object maps environment-variable names to **strings**
 }
 ```
 
+The context window also has an option of its own: `"max-context": 40960` is the
+`--max-context 40960` flag, which wins over a `MAX_CONTEXT` set anywhere.
+
 Existing process environment values win over file defaults. If multiple config
 files set a default, the later file wins. Values use the same variable expansion
 as option strings. All maps are validated before preflight/downloads, and no
@@ -734,8 +737,9 @@ Notes (the files repeat most of these as comments):
   only while it still sits at that built-in 0.8. The same applies to
   `"repeat-penalty"`, pinned to 1.0 here so every turn on both hosts matches.
 - **`--max-tokens` is the generation cap, never the context window**, and it also
-  sizes the up-front KV reservation. The window is environment-only: export
-  `MAX_CONTEXT` before launching. Overshooting on Metal is not a slowdown — past
+  sizes the up-front KV reservation. The window is `"max-context"` (the
+  `--max-context` flag; `MAX_CONTEXT` in the `"environment"` block or the shell means
+  the same, and the flag wins). Overshooting on Metal is not a slowdown — past
   the working set, ggml latches a sticky error and every later graph fails.
 - **The agent works in its own workspace, not in your checkout.** Writes are
   confined to the session workspace and the whole home directory is unreadable, so
