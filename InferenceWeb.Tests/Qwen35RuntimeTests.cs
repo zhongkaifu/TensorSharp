@@ -3110,6 +3110,57 @@ public sealed class Qwen35RuntimeTests : IDisposable
         Assert.Equal(1, model.AdoptedGrowthWaits);
     }
 
+    /// <summary>A running request's slot growing to a larger reservation (a request without an output limit reserves a share at
+    /// a time and grows it as it generates, BatchExecutor.StepReservation) must fit beside the other requests' slots, as a new
+    /// or adopted slot must: on a full device it waits (SequenceSlotUnavailableException, which the executor turns into taking
+    /// a younger request's room or waiting) with its rows untouched, instead of failing with the growth's allocation error;
+    /// with room it grows; alone it grows whatever the device reads.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(BackendType.GgmlMetal)]
+    public void ARunningSlotWaitsForRoomToGrowOnMetal(BackendType backend) => AssertRunningSlotWaitsForRoomToGrow(backend);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(BackendType.GgmlCuda)]
+    public void ARunningSlotWaitsForRoomToGrowOnCuda(BackendType backend) => AssertRunningSlotWaitsForRoomToGrow(backend);
+
+    private void AssertRunningSlotWaitsForRoomToGrow(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        using var model = Create(Fixture("dense"), backend: backend);
+        const long gb = 1L << 30;
+        (long Free, long Total)? memory = (64 * gb, 64 * gb);
+        model.DeviceMemoryProbe = () => memory;
+        model.PooledSlotMoveDisabledForTests = true;
+        var unified = (IUnifiedBatchModel)model;
+        int[] prompt = Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray();
+        Assert.Equal(0, unified.EnsureSequenceSlot("older", 64));
+        Assert.True(unified.TryForwardUnified(new[] { "older" }, new[] { new[] { 5, 6, 7 } }, new[] { 0 }, new float[1][]));
+        Assert.Equal(0, unified.EnsureSequenceSlot("growing", 64));
+        Assert.True(unified.TryForwardUnified(new[] { "growing" }, new[] { prompt }, new[] { 0 }, new float[1][]));
+        int held = model.SlotCapacityForTests("growing")!.Value;
+        Assert.True(held < 2048, $"the slot holds {held} cells");
+
+        // The device reads full: its growth to a larger share waits, the slot and its rows untouched.
+        memory = (1, 64 * gb);
+        Assert.Throws<TensorSharp.Runtime.Scheduling.SequenceSlotUnavailableException>(() => unified.EnsureSequenceSlot("growing", 2048));
+        Assert.Equal(1, model.RunningGrowthWaits);
+        Assert.Equal(held, model.SlotCapacityForTests("growing")!.Value);
+        Assert.True(unified.TryForwardUnified(new[] { "older" }, new[] { new[] { 8 } }, new[] { 3 }, new float[1][]),
+            "the other request is untouched by the wait");
+
+        // With room it grows, its rows kept.
+        memory = (64 * gb, 64 * gb);
+        Assert.Equal(prompt.Length, unified.EnsureSequenceSlot("growing", 2048));
+        Assert.True(model.SlotCapacityForTests("growing") >= 2048);
+
+        // Alone, a running slot grows whatever the device reads.
+        model.OnSequenceReleased("older");
+        memory = (1, 64 * gb);
+        Assert.Equal(prompt.Length, unified.EnsureSequenceSlot("growing", 4096));
+        Assert.True(model.SlotCapacityForTests("growing") >= 4096);
+        Assert.Equal(1, model.RunningGrowthWaits);
+    }
+
     /// <summary>Memory claimed on the GGML device (<see cref="GpuMemoryBudget.Reserve"/>: a loaded vision tower's weights before
     /// the first image uploads them, and its largest image's compute) counts as taken: a second request's slot that fits the
     /// free memory beside the headroom only with the claim counted as free waits, and the prefix cache is asked for the

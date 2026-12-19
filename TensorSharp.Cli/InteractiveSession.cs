@@ -184,7 +184,7 @@ namespace TensorSharp.Cli
             if (initialSkills != null)
                 _activeSkills.AddRange(initialSkills);
             _enableThinking = enableThinking;
-            _maxTokens = maxTokens > 0 ? maxTokens : 512;
+            _maxTokens = maxTokens > 0 ? maxTokens : CliInferenceSession.UnboundedMaxTokens;
             _log = log;
             _specSettings = SpeculativeDecodingOptions.Resolve(specDraftMax, specDraftConfMin);
             RebuildSkillContext();
@@ -300,7 +300,7 @@ namespace TensorSharp.Cli
             Console.WriteLine($"Context length: {_model.MaxContextLength} tokens");
             if (!string.IsNullOrEmpty(_mmProjPath))
                 Console.WriteLine($"Multimodal projector: {Path.GetFileName(_mmProjPath)}");
-            Console.WriteLine($"Max tokens per reply: {_maxTokens}");
+            Console.WriteLine($"Max tokens per reply: {DescribeMaxTokens()}");
             Console.WriteLine($"Thinking: {(_enableThinking ? "on" : "off")}");
             Console.WriteLine($"Reasoning effort: {DescribeEffort()}");
             PrintSampling(prefix: "Sampling: ");
@@ -657,6 +657,9 @@ namespace TensorSharp.Cli
             if (ReasoningEffortSupport.For(_model).Control == ReasoningEffortControl.None)
                 Console.WriteLine("This model's prompt does not read a level and it has no trained way to end its reasoning early, so the level changes nothing.");
         }
+
+        private string DescribeMaxTokens() => _maxTokens >= CliInferenceSession.UnboundedMaxTokens
+            ? "none (the context window)" : _maxTokens.ToString(CultureInfo.InvariantCulture);
 
         private void SetMaxTokens(string arg)
         {
@@ -1762,8 +1765,10 @@ namespace TensorSharp.Cli
             int replyAllowance = TensorSharp.Server.ChatGenerationPipeline.ClampGenerationReserve(
                 _maxTokens, promptTokenCount, _model.MaxContextLength);
             bool budgetThinking = TensorSharp.Server.ChatGenerationPipeline.ReasonsWhetherAsked(arch, _enableThinking);
+            // A chat with no --max-tokens is open-ended, as a server request without max_tokens: no thinking budget.
             int thinkingBudget = budgetThinking
-                ? TensorSharp.Server.ChatGenerationPipeline.ThinkingBudgetFor(replyAllowance, enableThinking: true)
+                ? TensorSharp.Server.ChatGenerationPipeline.ThinkingBudgetFor(replyAllowance, enableThinking: true,
+                    openEnded: _maxTokens >= CliInferenceSession.UnboundedMaxTokens)
                 : TensorSharp.Server.ChatGenerationPipeline.UnrequestedThinkingBudgetFor(replyAllowance);
             // A level on a model whose prompt does not read it caps the reasoning, as on the server.
             if (_enableThinking && _reasoningEffort != null)

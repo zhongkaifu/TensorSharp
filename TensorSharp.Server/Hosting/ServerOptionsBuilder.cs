@@ -32,7 +32,10 @@ namespace TensorSharp.Server.Hosting;
 /// </summary>
 public static class ServerOptionsBuilder
 {
-    private const int DefaultMaxTokensFallback = 20000;
+    /// <summary>The default generation limit without <c>--max-tokens</c> / <c>MAX_TOKENS</c>: none (0; a request without
+    /// its own limit runs until it ends or reaches the context window, <see cref="ServerHostingOptions.UnboundedMaxTokens"/>).
+    /// It was 20,000 tokens, and three quarters of it (15,000) capped a reasoning model's thinking.</summary>
+    private const int DefaultMaxTokensFallback = 0;
 
     public static ServerHostingOptions Build(string[] args, string baseDirectory)
     {

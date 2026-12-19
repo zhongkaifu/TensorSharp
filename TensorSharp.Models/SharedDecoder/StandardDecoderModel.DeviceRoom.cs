@@ -729,7 +729,7 @@ namespace TensorSharp.Models
         /// <summary>A running request's growth that found no room even with every finished conversation released: what holds
         /// the device. <paramref name="bytes"/>: what the growth needs (default: the added cells and one tensor, as a slot
         /// grown a tensor at a time does, <see cref="GrowSlotRolling"/>).</summary>
-        private InvalidOperationException GrowthExhausted(Slot slot, int capacity, Slot[] keep, long bytes = -1)
+        private SlotGrowthExhaustedException GrowthExhausted(Slot slot, int capacity, Slot[] keep, long bytes = -1)
         {
             if (bytes < 0) bytes = SlotTargetBytes(capacity, slot.Capacity);
             long held = 0;
@@ -737,7 +737,7 @@ namespace TensorSharp.Models
             foreach (Slot running in keep)
                 if (running?.K != null && seen.Add(running.K)) held += SlotStorageBytes(running);
             var (free, total) = DeviceMemory(fresh: true);
-            return new InvalidOperationException(string.Create(CultureInfo.InvariantCulture,
+            return new SlotGrowthExhaustedException(string.Create(CultureInfo.InvariantCulture,
                 $"{Config.Architecture}: device memory exhausted by running requests: {seen.Count} slots hold {held / 1e9:F2} GB, and " +
                 $"growing a slot from {slot.Capacity:N0} to {capacity:N0} cells needs {bytes / 1e9:F2} GB beside the " +
                 $"{DeviceHeadroom(total) / 1e9:F2} GB headroom and a prompt step, where {Math.Max(0, free) / 1e9:F2} GB are free."));
@@ -1016,5 +1016,13 @@ namespace TensorSharp.Models
             }
             ForgetProgramsKeyedOtherwise();
         }
+    }
+
+    /// <summary>A running request's slot found no device room to grow, even with every finished conversation released
+    /// (<see cref="StandardDecoderModel"/>'s GrowthExhausted): beside other requests' slots the request then waits
+    /// (<see cref="TensorSharp.Runtime.Scheduling.SequenceSlotUnavailableException"/>) rather than failing.</summary>
+    public sealed class SlotGrowthExhaustedException : InvalidOperationException
+    {
+        public SlotGrowthExhaustedException(string message) : base(message) { }
     }
 }

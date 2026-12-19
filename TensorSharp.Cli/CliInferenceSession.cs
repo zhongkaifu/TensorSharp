@@ -46,6 +46,10 @@ internal sealed class CliInferenceSession : IDisposable
     /// <summary>Tokens computed by the last request; not the radix tree's total retained size.</summary>
     public int CachedTokens { get; private set; }
 
+    /// <summary>A limit of "the context window": a run without --max-tokens (and a chat that names none) is open-ended, as a
+    /// server request without max_tokens is (<see cref="SequenceState.OpenEndedGeneration"/>).</summary>
+    public const int UnboundedMaxTokens = int.MaxValue;
+
     public Result Generate(IReadOnlyList<int> prompt, int maxTokens, SamplingConfig sampling,
         Func<int, bool> onToken = null, CancellationToken cancellationToken = default,
         string requestId = null, IReadOnlyList<PromptMediaSpan> mediaSpans = null,
@@ -68,7 +72,7 @@ internal sealed class CliInferenceSession : IDisposable
         if (context > 0 && prompt.Count < context && context - prompt.Count < replyLimit)
         {
             replyLimit = context - prompt.Count;
-            if (maxTokens > 0)
+            if (maxTokens > 0 && maxTokens < UnboundedMaxTokens)
                 _logger?.LogInformation(
                     "cli.inference reply limited to {Room} of {Requested} tokens: the prompt is {PromptTokens} tokens of a " +
                     "{Context}-token context window (MAX_CONTEXT)", replyLimit, maxTokens, prompt.Count, context);
@@ -84,6 +88,8 @@ internal sealed class CliInferenceSession : IDisposable
             PromptTailCheckpointOptional = promptTailCheckpointOptional,
             // A spoken reply's slots (text tokens and speech frames) are its driver's.
             StepDriver = stepDriver,
+            // No --max-tokens: bounded by the window only, its K/V reserved as it generates.
+            OpenEndedGeneration = maxTokens >= UnboundedMaxTokens,
         };
 
         // One chat span and the request metrics per call, recorded the way the server's

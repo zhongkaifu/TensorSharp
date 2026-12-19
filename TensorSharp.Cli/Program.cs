@@ -463,7 +463,10 @@ namespace TensorSharp.Cli
             string audioPath = null;
             string videoPath = null;
             string mmProjPath = null;
-            int maxTokens = 100;
+            // -1: not given. Generation (one-shot, chat, JSONL rows) then runs until it ends or reaches the context window, as
+            // the server's requests do; the diagnostic modes (--test, --bench-kvcache, --multi-turn-test, DiffusionGemma's block
+            // count) keep their 100.
+            int maxTokens = -1;
             bool runTest = false;
             string backendStr = "ggml_cpu";
             string testTemplatesDir = null;
@@ -1465,9 +1468,11 @@ namespace TensorSharp.Cli
                 return;
             }
 
+            int generationMaxTokens = GenerationMaxTokens(maxTokens);
+            int diagnosticMaxTokens = maxTokens >= 0 ? maxTokens : DiagnosticDefaultMaxTokens;
             if (runTest)
             {
-                RunTests(model, maxTokens, outputFile);
+                RunTests(model, diagnosticMaxTokens, outputFile);
                 return;
             }
 
@@ -1487,20 +1492,20 @@ namespace TensorSharp.Cli
 
             if (runKvCacheBenchmark)
             {
-                RunKvCacheBenchmark(model, kvCacheBenchTurns, maxTokens, samplingConfig, enableThinking);
+                RunKvCacheBenchmark(model, kvCacheBenchTurns, diagnosticMaxTokens, samplingConfig, enableThinking);
                 return;
             }
 
             if (multiTurnJsonl != null)
             {
-                RunMultiTurnTest(model, multiTurnJsonl, maxTokens, samplingConfig, enableThinking,
+                RunMultiTurnTest(model, multiTurnJsonl, diagnosticMaxTokens, samplingConfig, enableThinking,
                     specDraftMax, specDraftConfMin);
                 return;
             }
 
             if (inputJsonl != null)
             {
-                RunJsonlBatch(model, inputJsonl, outputFile, maxTokens, samplingConfig, enableThinking,
+                RunJsonlBatch(model, inputJsonl, outputFile, generationMaxTokens, samplingConfig, enableThinking,
                     specDraftMax, specDraftConfMin);
                 return;
             }
@@ -1547,7 +1552,7 @@ namespace TensorSharp.Cli
                     samplingConfig,
                     tools,
                     enableThinking,
-                    maxTokens > 0 ? maxTokens : 512,
+                    maxTokens > 0 ? maxTokens : CliInferenceSession.UnboundedMaxTokens,
                     _log,
                     specDraftMax,
                     specDraftConfMin,
@@ -1732,7 +1737,7 @@ namespace TensorSharp.Cli
                     }
                 }
 
-                RunDiffusion(diffusionModel, rawText, systemPrompt, maxTokens, outputFile,
+                RunDiffusion(diffusionModel, rawText, systemPrompt, diagnosticMaxTokens, outputFile,
                     diffusionSteps, diffusionSeed, diffusionBlocks, diffusionImages);
                 return;
             }
@@ -1982,7 +1987,7 @@ namespace TensorSharp.Cli
 
             _log.LogInformation(LogEventIds.ChatStarted,
                 "cli.inference.start tokensRequested={MaxTokens} thinking={Thinking} tools={ToolCount} input=\"{Input}\" images={ImageCount} audio={AudioCount} video={Video} uploads={Uploads} warmupRuns={WarmupRuns}",
-                maxTokens, enableThinking, tools?.Count ?? 0,
+                generationMaxTokens, enableThinking, tools?.Count ?? 0,
                 LogContent.Of(LoggingExtensions.SanitizeForLog(rawText)), imagePaths?.Count ?? 0,
                 audioPaths?.Count ?? 0, videoPath != null, LogContent.Of(cliTurnUploads), warmupInferenceRuns);
 
@@ -1998,7 +2003,7 @@ namespace TensorSharp.Cli
                     SpeculativeDecodingOptions.Resolve(specDraftMax, specDraftConfMin)), _log);
             // The clip itself beside its extracted frames (ChatMessage.VideoFilePaths).
             List<string> videoFilePaths = videoPath != null ? new List<string> { videoPath } : null;
-            RunWarmupPasses(model, inference, warmupInferenceRuns, maxTokens,
+            RunWarmupPasses(model, inference, warmupInferenceRuns, generationMaxTokens,
                 warmupDecodeTokens => _ = RunInference(model, rawText, imagePaths, warmupDecodeTokens, audioPaths,
                     isVideo: videoPath != null, samplingConfig: samplingConfig,
                     enableThinking: enableThinking, tools: tools, silent: true,
@@ -2014,7 +2019,7 @@ namespace TensorSharp.Cli
             if (skillToolContext != null)
             {
                 result = RunInferenceWithSkills(
-                    model, rawText, imagePaths, maxTokens, audioPaths, videoPath != null,
+                    model, rawText, imagePaths, generationMaxTokens, audioPaths, videoPath != null,
                     samplingConfig, enableThinking, tools, pdfPath != null,
                     specDraftMax, specDraftConfMin, systemPrompt,
                     skillToolContext, skillOptions.RoundsFor(skillToolContext.CodeRunner is { CanRun: true }),
@@ -2023,7 +2028,7 @@ namespace TensorSharp.Cli
             }
             else
             {
-                result = RunInference(model, rawText, imagePaths, maxTokens, audioPaths,
+                result = RunInference(model, rawText, imagePaths, generationMaxTokens, audioPaths,
                     isVideo: videoPath != null, samplingConfig: samplingConfig,
                     enableThinking: enableThinking, tools: tools,
                     preserveAllInput: pdfPath != null,
@@ -3338,7 +3343,7 @@ namespace TensorSharp.Cli
                     _log.LogWarning(LogEventIds.HostConfiguration, "This model has no audio path; the audio input will be ignored.");
                 inputTokens = model.MultimodalInjector.ProcessPromptTokens(messages, inputTokens, requestId);
                 if (preserveAllInput && model.MaxContextLength > 0
-                    && (long)inputTokens.Count + maxTokens > model.MaxContextLength)
+                    && (long)inputTokens.Count + (maxTokens >= CliInferenceSession.UnboundedMaxTokens ? 1 : maxTokens) > model.MaxContextLength)
                     throw new ContextLengthExceededException(inputTokens.Count, model.MaxContextLength,
                         $"The complete PDF requires {inputTokens.Count} prompt tokens plus a " +
                         $"{maxTokens}-token generation reserve, but the loaded model supports " +
@@ -3512,6 +3517,15 @@ namespace TensorSharp.Cli
         /// tokens with the family's hand-over, as the server does. A single prompt has no thinking budget otherwise,
         /// so every other run is unchanged.
         /// </summary>
+        /// <summary>The diagnostic modes' generation length when --max-tokens is not given (--test, --bench-kvcache,
+        /// --multi-turn-test, DiffusionGemma's block count).</summary>
+        internal const int DiagnosticDefaultMaxTokens = 100;
+
+        /// <summary>The generation limit of a one-shot run, a chat or a JSONL row when --max-tokens is <paramref name="given"/>
+        /// (-1: not given): as given, else none but the context window (<see cref="CliInferenceSession.UnboundedMaxTokens"/>),
+        /// as a server request without max_tokens has. It was 100.</summary>
+        internal static int GenerationMaxTokens(int given) => given >= 0 ? given : CliInferenceSession.UnboundedMaxTokens;
+
         internal static SamplingConfig WithReasoningEffortCap(ModelBase model, SamplingConfig sampling, int maxTokens,
             bool enableThinking, IReadOnlyList<int> promptTokens)
         {

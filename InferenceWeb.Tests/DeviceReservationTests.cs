@@ -87,7 +87,8 @@ public sealed class DeviceReservationTests : IDisposable
             Assert.Throws<SequenceSlotUnavailableException>(() => unified.EnsureSequenceSlot("second", 2048));
             Assert.False(model.HasFusedSequenceCache("second"));
 
-            var exhausted = Assert.Throws<InvalidOperationException>(() => unified.EnsureSequenceSlot("run", 4 * capacity, 4 * capacity));
+            // Alone, the growth still fails with what holds the device (beside other requests' slots it would wait instead).
+            var exhausted = Assert.Throws<SlotGrowthExhaustedException>(() => unified.EnsureSequenceSlot("run", 4 * capacity, 4 * capacity));
             Assert.Contains("device memory exhausted", exhausted.Message);
             Assert.Equal(capacity, model.SlotCapacityForTests("run"));
         }

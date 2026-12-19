@@ -93,6 +93,24 @@ public class ThinkingBudgetTests
         });
     }
 
+    /// <summary>A turn without an output limit (none from the request or the host: the context window bounds it) has no
+    /// thinking budget; a request's own budget (an Anthropic <c>thinking.budget_tokens</c>) and TS_THINKING_BUDGET still apply.
+    /// Three quarters of the old 20,000-token default had capped Qwen4-35B-A3B's thinking at 15,000 tokens.</summary>
+    [Fact]
+    public void AnOpenEndedTurnHasNoThinkingBudget()
+    {
+        WithEnv(null, () =>
+        {
+            Assert.Equal(0, ChatGenerationPipeline.ThinkingBudgetFor(1_046_000, true, openEnded: true));
+            Assert.Equal(0, ChatGenerationPipeline.ThinkingBudgetFor(20_000, true, openEnded: true));
+            Assert.Equal(512, ChatGenerationPipeline.ThinkingBudgetFor(1_046_000, true, turnLimit: 512, openEnded: true));
+            // A request's own limit keeps the three-quarter rule, so its answer still fits in it.
+            Assert.Equal(15_000, ChatGenerationPipeline.ThinkingBudgetFor(20_000, true));
+        });
+        WithEnv("1200", () =>
+            Assert.Equal(1200, ChatGenerationPipeline.ThinkingBudgetFor(1_046_000, true, openEnded: true)));
+    }
+
     [Fact]
     public void TheEnvironmentVariableOverridesTheDefault()
     {

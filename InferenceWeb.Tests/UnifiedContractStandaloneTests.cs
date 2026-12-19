@@ -38,9 +38,9 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
     }
 
-    private static SchedulerConfig Configuration(bool prefixCache = true, bool speculationEnabled = false) => new()
+    private static SchedulerConfig Configuration(bool prefixCache = true, bool speculationEnabled = false, int numBlocks = 256) => new()
     {
-        BlockSize = 8, NumBlocks = 256, MaxNumBatchedTokens = 64, MaxNumRunningSequences = 4,
+        BlockSize = 8, NumBlocks = numBlocks, MaxNumBatchedTokens = 64, MaxNumRunningSequences = 4,
         MaxPrefillChunkSize = 16, SoloPrefillChunkSize = 64, EnablePrefixCaching = prefixCache, StopRepetition = false,
         Speculation = new SpeculationOptions { Enabled = speculationEnabled },
     };
@@ -337,6 +337,112 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
         Assert.Empty(model.LiveSlots);
     }
 
+    /// <summary>A request without an output limit (open-ended: no max_tokens from it or its host, so its limit is the window)
+    /// reserves its prompt and a share of generation, and the share grows as it generates; a request with a limit reserves its
+    /// whole budget up front, as before. Reserved whole, every open-ended request would hold a whole context, and requests
+    /// could not run side by side (five 20,000-token reservations on a 24 GB A5000 ran one at a time).</summary>
+    [Fact]
+    public async Task AnOpenEndedRequestReservesAShareAndGrowsItAsItGenerates()
+    {
+        var model = new UnifiedOnlyOracle { ContextLength = 65_536 };
+        using var engine = new InferenceEngine(model, Configuration(prefixCache: false, numBlocks: 65_536 / 8));
+        var open = new SequenceState("open", Tokens(24), 12_000, 8, SamplingConfig.Greedy) { OpenEndedGeneration = true };
+        var bounded = new SequenceState("bounded", Tokens(24, 500), 12_000, 8, SamplingConfig.Greedy);
+        await Run(engine, open);
+        await Run(engine, bounded);
+
+        Assert.Null(open.Error);
+        Assert.Equal(Expected(open.PromptTokens, 12_000), open.OutputTokens);
+        int[] openReserves = model.Reservations.Where(r => r.Id == "open").Select(r => r.Reserve).Distinct().ToArray();
+        int[] boundedReserves = model.Reservations.Where(r => r.Id == "bounded").Select(r => r.Reserve).Distinct().ToArray();
+        // The prompt and a share (snapped to the 2,048-token step), then larger shares as the generation nears each.
+        Assert.Equal(6_144, openReserves[0]);
+        Assert.True(openReserves.Length >= 3, $"reservations {string.Join(",", openReserves)}");
+        Assert.True(openReserves.Zip(openReserves.Skip(1)).All(p => p.First < p.Second), string.Join(",", openReserves));
+        Assert.True(openReserves[^1] >= 24 + 12_000, string.Join(",", openReserves));
+        Assert.True(openReserves.Length < 12, $"the slot grew {openReserves.Length} times: {string.Join(",", openReserves)}");
+        Assert.Equal(new[] { 24 + 12_000 }, boundedReserves);
+        Assert.Equal(Expected(bounded.PromptTokens, 12_000), bounded.OutputTokens);
+    }
+
+    /// <summary>A running open-ended request whose slot finds no room to grow beside another waits in place: it keeps its slot
+    /// and rows, skips the step, grows once there is room, and finishes with exactly the tokens a lone run gives. It had failed
+    /// with the growth's allocation error (HTTP 500 mid-reply). Neither request is preempted: a preempted decoding request
+    /// would come back re-prefilling only its prompt.</summary>
+    [Fact]
+    public async Task ARunningRequestThatCannotGrowWaitsInPlace()
+    {
+        var model = new UnifiedOnlyOracle { ContextLength = 65_536 };
+        using var engine = new InferenceEngine(model, Configuration(prefixCache: false, numBlocks: 65_536 / 8));
+        var older = new SequenceState("older", Tokens(24), 12_000, 8, SamplingConfig.Greedy) { OpenEndedGeneration = true };
+        var younger = new SequenceState("younger", Tokens(24, 700), 12_000, 8, SamplingConfig.Greedy) { OpenEndedGeneration = true };
+        // The older request's first growth finds no room while the younger holds a slot, for three steps.
+        int refusals = 0;
+        model.RunningGrowthWaits = id => id == "older" && refusals < 3 && model.LiveSlots.Contains("younger") && ++refusals > 0;
+        var olderHandle = engine.SubmitRequest(older);
+        var youngerHandle = engine.SubmitRequest(younger);
+        await Task.WhenAll(olderHandle.Completion, youngerHandle.Completion).WaitAsync(TimeSpan.FromSeconds(60));
+        await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.Equal(3, model.RunningWaits);
+        Assert.Null(older.Error);
+        Assert.Null(younger.Error);
+        Assert.Equal(0, older.PreemptionCount);
+        Assert.Equal(0, younger.PreemptionCount);
+        Assert.Equal(Expected(older.PromptTokens, 12_000), older.OutputTokens);
+        Assert.Equal(Expected(younger.PromptTokens, 12_000), younger.OutputTokens);
+        Assert.Empty(model.LiveSlots);
+    }
+
+    /// <summary>The younger of two running requests that finds no room to grow waits in place for as long as the older one
+    /// runs, then grows and finishes exactly.</summary>
+    [Fact]
+    public async Task ARunningRequestWaitsToGrowUntilAnotherFinishes()
+    {
+        var model = new UnifiedOnlyOracle { ContextLength = 65_536 };
+        using var engine = new InferenceEngine(model, Configuration(prefixCache: false, numBlocks: 65_536 / 8));
+        var older = new SequenceState("older", Tokens(24), 12_000, 8, SamplingConfig.Greedy) { OpenEndedGeneration = true };
+        var younger = new SequenceState("younger", Tokens(24, 700), 12_000, 8, SamplingConfig.Greedy) { OpenEndedGeneration = true };
+        model.RunningGrowthWaits = id => id == "younger" && model.LiveSlots.Contains("older");
+        var olderHandle = engine.SubmitRequest(older);
+        var youngerHandle = engine.SubmitRequest(younger);
+        await Task.WhenAll(olderHandle.Completion, youngerHandle.Completion).WaitAsync(TimeSpan.FromSeconds(60));
+        await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.True(model.RunningWaits >= 1, "the younger request never had to grow beside the older one");
+        Assert.Null(older.Error);
+        Assert.Null(younger.Error);
+        Assert.Equal(0, older.PreemptionCount);
+        Assert.Equal(0, younger.PreemptionCount);
+        Assert.Equal(Expected(older.PromptTokens, 12_000), older.OutputTokens);
+        Assert.Equal(Expected(younger.PromptTokens, 12_000), younger.OutputTokens);
+        Assert.Empty(model.LiveSlots);
+    }
+
+    /// <summary>Where every running request waits to grow (none can run, so none will finish and give room back), the youngest
+    /// fails with the shortage after a few steps and the older one goes on and finishes exactly.</summary>
+    [Fact]
+    public async Task WhenEveryRunningRequestWaitsToGrowTheYoungestFails()
+    {
+        var model = new UnifiedOnlyOracle { ContextLength = 65_536 };
+        using var engine = new InferenceEngine(model, Configuration(prefixCache: false, numBlocks: 65_536 / 8));
+        var older = new SequenceState("older", Tokens(24), 12_000, 8, SamplingConfig.Greedy) { OpenEndedGeneration = true };
+        var younger = new SequenceState("younger", Tokens(24, 700), 12_000, 8, SamplingConfig.Greedy) { OpenEndedGeneration = true };
+        // Each grows only alone; both reach their first growth together.
+        model.RunningGrowthWaits = id => model.LiveSlots.Any(other => other != id);
+        var olderHandle = engine.SubmitRequest(older);
+        var youngerHandle = engine.SubmitRequest(younger);
+        await Assert.ThrowsAnyAsync<Exception>(() => youngerHandle.Completion.WaitAsync(TimeSpan.FromSeconds(60)));
+        await olderHandle.Completion.WaitAsync(TimeSpan.FromSeconds(60));
+        await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.NotNull(younger.Error);
+        Assert.Contains("the youngest, ends here", younger.Error!.Message);
+        Assert.Null(older.Error);
+        Assert.Equal(Expected(older.PromptTokens, 12_000), older.OutputTokens);
+        Assert.Empty(model.LiveSlots);
+    }
+
     [Fact]
     public async Task ACancelledRequestReleasesItsState()
     {
@@ -497,7 +603,9 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     public ITokenizer Tokenizer { get; }
     public IMultimodalInjector MultimodalInjector => null!;
     public IBackendExecutionPlan ExecutionPlan => null!;
-    public int MaxContextLength => 4096;
+    public int MaxContextLength => ContextLength;
+    /// <summary>The window (<see cref="MaxContextLength"/>); tests of open-ended requests need more than the default.</summary>
+    internal int ContextLength = 4096;
     public string KVStateFingerprint => "unified-only-oracle|v1";
     public bool SupportsKVCacheTruncation => true;
 
@@ -518,18 +626,40 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
 
     public int EnsureSequenceSlot(string requestId, int reserveTokens)
     {
+        Reservations.Add((requestId, reserveTokens));
         if (!_slots.TryGetValue(requestId, out OracleCache? slot))
             _slots[requestId] = slot = new OracleCache();
         else if (!_prepared.Contains(requestId) && AdoptedSlotWaits?.Invoke(requestId) == true)
         {
             // A slot adopted at admission whose growth to the request's reservation finds no room: the request waits, as
-            // StandardDecoderModel.EnsureRoomForAdoptedGrowth makes it.
+            // StandardDecoderModel.EnsureRoomForGrowth makes it.
             AdoptedWaits++;
             throw new SequenceSlotUnavailableException($"no room to grow {requestId}'s adopted slot (fixture)");
         }
+        else if (_prepared.Contains(requestId) && _granted.TryGetValue(requestId, out int held) && reserveTokens > held
+                 && RunningGrowthWaits?.Invoke(requestId) == true)
+        {
+            // A running request's slot growing to a larger reservation finds no room beside the others: it waits (or takes a
+            // younger request's room), as StandardDecoderModel.EnsureRoomForGrowth makes it.
+            RunningWaits++;
+            throw new SequenceSlotUnavailableException($"no room to grow {requestId}'s slot to {reserveTokens} (fixture)");
+        }
+        _granted[requestId] = Math.Max(reserveTokens, _granted.GetValueOrDefault(requestId));
         _prepared.Add(requestId);
         return slot.Length;
     }
+
+    /// <summary>Every reservation a step asked for, in order (request, reserve tokens).</summary>
+    internal List<(string Id, int Reserve)> Reservations { get; } = new();
+
+    /// <summary>The largest reservation each request's slot holds.</summary>
+    private readonly Dictionary<string, int> _granted = new(StringComparer.Ordinal);
+
+    /// <summary>Whether a running request's slot has no room to grow past what it holds (asked when it would grow).</summary>
+    internal Func<string, bool>? RunningGrowthWaits;
+
+    /// <summary>Running requests' growths that found no room (<see cref="RunningGrowthWaits"/>).</summary>
+    internal int RunningWaits;
 
     private readonly HashSet<string> _prepared = new(StringComparer.Ordinal);
 
@@ -552,6 +682,7 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     {
         Released.Add(requestId);
         _prepared.Remove(requestId);
+        _granted.Remove(requestId);
         _slots.Remove(requestId);
         AfterRelease?.Invoke(requestId);
     }

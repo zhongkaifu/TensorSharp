@@ -2152,6 +2152,8 @@ namespace TensorSharp.Runtime.Scheduling
             var results = new List<SequenceStepResult>(output.ScheduledWork.Count);
             var prepared = new List<ScheduledSequenceWork>(output.ScheduledWork.Count);
             int kvReserveMax = StepOptions.KvGenerationReserveMax;
+            // Running open-ended requests whose slot found no room to grow (ResolveGrowthShortages).
+            List<SequenceState>? growthBlocked = null;
             // A verify writes its whole padded window past the committed rows: room for it, so no slot grows mid-stream.
             int verifySlack = _model is IBatchedSpeculativeTarget verifier
                 && (SpeculationEnabledThisStep || verifier.CanonicalGreedyPrefillChunk > 0) ? verifier.BatchedSpecWindow(1) : 0;
@@ -2167,15 +2169,23 @@ namespace TensorSharp.Runtime.Scheduling
                     // A state adopted past this prompt rewinds and a revoked live-cache claim is dropped, through the model's
                     // state store (or, for a model on the legacy holder protocol, its adapter: UnifiedStateBinding).
                     if (!UnifiedState.Prepare(model, seq, results)) continue;
-                    int reserve = ResolvePrefillReservation(seq.PromptTokens.Count, seq.MaxNewTokens, _model.MaxContextLength, kvReserveMax);
-                    reserve = (int)Math.Min(_model.MaxContextLength, (long)reserve + verifySlack);
                     // What this step needs: the prompt and its first token (a request too long for the device is refused before
                     // any of it runs), or past it the rows this step writes, with the verify window's slack.
                     long needed = Math.Max((long)seq.PromptTokens.Count + 1, (long)seq.NumComputedTokens + work.NumScheduledTokens) + verifySlack;
+                    int reserve = StepReservation(seq, needed, _model.MaxContextLength, kvReserveMax);
+                    reserve = (int)Math.Min(_model.MaxContextLength, (long)reserve + verifySlack);
                     int required = (int)Math.Min(reserve, Math.Min(_model.MaxContextLength, needed));
                     int held = model.EnsureSequenceSlot(seq.RequestId, reserve, required);
                     UnifiedState.Reconcile(model, seq, held);
                     prepared.Add(work);
+                }
+                catch (SequenceSlotUnavailableException ex) when (!HasRunNothingOfItsOwn(seq))
+                {
+                    // A running request found no room to grow its slot beside the others (one without an output limit reserves
+                    // its K/V a share at a time as it generates, StepReservation): it is not failed but waits in place, its
+                    // slot and rows kept, and asks again next step (ResolveGrowthShortages, once every request is prepared).
+                    LogSlotUnavailable(seq.RequestId, ex);
+                    (growthBlocked ??= new List<SequenceState>()).Add(seq);
                 }
                 catch (SequenceSlotUnavailableException ex) when (HasRunNothingOfItsOwn(seq))
                 {
@@ -2191,6 +2201,9 @@ namespace TensorSharp.Runtime.Scheduling
                     FailUnified(seq, ex, results);
                 }
             }
+
+            if (growthBlocked != null)
+                ResolveGrowthShortages(growthBlocked, prepared, results);
 
             HashSet<string>? handled = null;
             List<ScheduledSequenceWork>? speculating = UnifiedSpeculativeDecodes(prepared);
@@ -4819,7 +4832,7 @@ namespace TensorSharp.Runtime.Scheduling
                     seq.PromptTokens.Count,
                     seq.MaxNewTokens,
                     _model.MaxContextLength,
-                    StepOptions.KvGenerationReserveMax));
+                    GenerationReserveCap(seq, StepOptions.KvGenerationReserveMax)));
             }
 
             int[] chunk = PrefillTokens(seq, work);
@@ -4888,6 +4901,127 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>Granularity of a capped reservation; see <see cref="ResolvePrefillReservation"/>.</summary>
         internal const int CappedReservationStep = 2048;
+
+        /// <summary>
+        /// The generation share an open-ended request (<see cref="SequenceState.OpenEndedGeneration"/>: no output limit from
+        /// it or its host) reserves before its first step: its limit is the whole window, and reserved whole every such
+        /// request would hold a whole context's K/V (with the old 20,000-token default, five concurrent Qwen4-35B-A3B
+        /// requests on a 24 GB A5000 reserved 20K cells each and ran one at a time). It grows as it generates
+        /// (<see cref="OpenEndedGenerationReserve"/>).
+        /// </summary>
+        internal const int OpenEndedGenerationReserveTokens = 4096;
+
+        /// <summary>Most an open-ended reservation grows by at once (<see cref="OpenEndedGenerationReserve"/>).</summary>
+        internal const int OpenEndedGenerationGrowthMaxTokens = 32768;
+
+        /// <summary>The cap <see cref="ResolvePrefillReservation"/> takes for <paramref name="seq"/>: the operator's
+        /// <see cref="ExecutionOptions.KvGenerationReserveMax"/>, and for an open-ended request no more than
+        /// <see cref="OpenEndedGenerationReserveTokens"/>.</summary>
+        internal static int GenerationReserveCap(SequenceState seq, int generationReserveMax)
+            => seq?.OpenEndedGeneration == true
+                ? (generationReserveMax > 0 ? Math.Min(generationReserveMax, OpenEndedGenerationReserveTokens) : OpenEndedGenerationReserveTokens)
+                : generationReserveMax;
+
+        /// <summary>
+        /// The generation share an open-ended request holds once it has generated <paramref name="generated"/> tokens:
+        /// <see cref="OpenEndedGenerationReserveTokens"/> (or the operator's smaller cap), doubled each time the generation
+        /// comes within 512 tokens of it, by at most <see cref="OpenEndedGenerationGrowthMaxTokens"/> a time. A step function
+        /// of the generated length, so the slot grows a logarithmic number of times (each a copy of its caches), not every
+        /// step, and holds at most about twice what it has written.
+        /// </summary>
+        internal static long OpenEndedGenerationReserve(long generated, int firstReserve)
+        {
+            long share = Math.Max(1, firstReserve);
+            while (generated + 512 > share)
+                share += Math.Min(share, OpenEndedGenerationGrowthMaxTokens);
+            return share;
+        }
+
+        /// <summary>
+        /// The K/V a unified step reserves for <paramref name="seq"/>: the prompt plus its generation budget
+        /// (<see cref="ResolvePrefillReservation"/>), which for an open-ended request is a share that grows as it generates
+        /// (<see cref="OpenEndedGenerationReserve"/>) up to the window, so a request without a limit takes its slot's room a
+        /// step at a time rather than the whole window before its first token.
+        /// </summary>
+        internal static int StepReservation(SequenceState seq, long needed, int maxContext, int generationReserveMax)
+        {
+            int cap = GenerationReserveCap(seq, generationReserveMax);
+            int reserve = ResolvePrefillReservation(seq.PromptTokens.Count, seq.MaxNewTokens, maxContext, cap);
+            if (!seq.OpenEndedGeneration || needed <= reserve)
+                return reserve;
+            long prompt = Math.Max(0, seq.PromptTokens.Count);
+            long grown = prompt + OpenEndedGenerationReserve(Math.Max(0, needed - prompt), cap);
+            grown = (grown + CappedReservationStep - 1) / CappedReservationStep * CappedReservationStep;
+            if (maxContext > 0) grown = Math.Min(grown, maxContext);
+            return (int)Math.Min(Math.Max(grown, reserve), int.MaxValue);
+        }
+
+        /// <summary>
+        /// Running requests whose slot found no device room to grow (<see cref="SequenceSlotUnavailableException"/> from a request
+        /// that has run: one without an output limit grows its reservation as it generates, <see cref="StepReservation"/>). Each
+        /// waits in place: it keeps its slot and rows and skips this step (as a decode row the step had no memory for does,
+        /// <see cref="DefersForDeviceMemory"/>), and asks again next step, when a finished request or a released conversation
+        /// may have given room back. It is not preempted: a preempted request comes back re-prefilling its prompt only, and a
+        /// decoding request's output would then restart from the prompt's end (the recompute of prompt + output that would make
+        /// that correct does not exist on this path). Where no request of the step could run for
+        /// <see cref="GrowthStallStepsBeforeFailure"/> steps in a row - every running request waiting to grow, so none will
+        /// finish and give room back - the youngest waiting request fails with the shortage, as every growth without room did
+        /// before, and the older ones go on.
+        /// </summary>
+        private void ResolveGrowthShortages(List<SequenceState> blocked, List<ScheduledSequenceWork> prepared, List<SequenceStepResult> results)
+        {
+            if (prepared.Count > 0)
+            {
+                _growthStallSteps = 0;
+                foreach (SequenceState seq in blocked)
+                {
+                    SlotGrowthWaitsForTests++;
+                    results.Add(SequenceStepResult.NoOp(seq));
+                }
+                return;
+            }
+            static long Rank(SequenceState s) => -(long)s.Priority * (1L << 40) + s.Sn;
+            SequenceState youngest = blocked[0];
+            foreach (SequenceState seq in blocked)
+                if (Rank(seq) > Rank(youngest)) youngest = seq;
+            if (++_growthStallSteps < GrowthStallStepsBeforeFailure)
+            {
+                foreach (SequenceState seq in blocked)
+                {
+                    SlotGrowthWaitsForTests++;
+                    results.Add(SequenceStepResult.NoOp(seq));
+                }
+                return;
+            }
+            _growthStallSteps = 0;
+            SlotGrowthFailuresForTests++;
+            foreach (SequenceState seq in blocked)
+            {
+                if (ReferenceEquals(seq, youngest))
+                    FailUnified(seq, new InvalidOperationException(
+                        $"Device memory is short for every running request's growing slot ({blocked.Count} waiting, none able to " +
+                        $"run): {seq.RequestId}, the youngest, ends here after {seq.OutputTokens.Count} output tokens so the others " +
+                        "can go on. Give each request an output limit (max_tokens), lower --max-context, or serve fewer at once."),
+                        results);
+                else
+                {
+                    SlotGrowthWaitsForTests++;
+                    results.Add(SequenceStepResult.NoOp(seq));
+                }
+            }
+        }
+
+        /// <summary>Steps in a row in which every scheduled request waited to grow before the youngest fails
+        /// (<see cref="ResolveGrowthShortages"/>).</summary>
+        internal const int GrowthStallStepsBeforeFailure = 3;
+
+        private int _growthStallSteps;
+
+        /// <summary>Waiting requests that failed because every running request waited to grow (tests).</summary>
+        internal int SlotGrowthFailuresForTests { get; private set; }
+
+        /// <summary>Steps a running request waited in place for room to grow its slot (tests).</summary>
+        internal int SlotGrowthWaitsForTests { get; private set; }
 
         /// <summary>
         /// Give memory back while it is still ours to give: the prefix cache evicts what

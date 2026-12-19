@@ -113,7 +113,9 @@ namespace TensorSharp.Server.Host.Hosting
                 "Server configuration: hostedModel={HostedModel} hostedMmProj={HostedMmProj} defaultMaxTokens={DefaultMaxTokens}{MaxTokensPinned} videoFrames={VideoFrames} videoFps={VideoFps} videoSize={VideoSize} videoSteps={VideoSteps} videoMode={VideoMode} videoSampleFps={VideoSampleFps} videoMaxFrames={VideoMaxFrames} jevMaxBodyBytes={JevMaxBodyBytes} listen={ListenAddress}",
                 options.StartupModelPath ?? "(none)",
                 options.StartupMmProjPath ?? "(none)",
-                options.DefaultMaxTokens,
+                options.DefaultMaxTokens > 0
+                    ? options.DefaultMaxTokens.ToString(CultureInfo.InvariantCulture)
+                    : "none (the context window)",
                 options.MaxTokensPinned ? " (server cap)" : string.Empty,
                 options.DefaultVideoFrames > 0
                     ? options.DefaultVideoFrames.ToString(CultureInfo.InvariantCulture)
