@@ -1296,47 +1296,93 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>
-    /// A host-MoE seam never reads or writes a step-graph tensor without memory (ggml aborts the process there: "tensor
-    /// buffer not set"). DeepSeek V4.1 on an A40 (tiers on all 40 layers) aborted in host_moe_split_hot_routes at four
-    /// concurrent requests: a prompt piece before YOCO's replay start runs the later layers over one kept row, the step needs
-    /// no tier part there, the allocator placed none, and the seam wrote its slots. Here a 700-token prompt under YOCO runs
-    /// such a piece (rows 0-511 of a call whose replay starts at 560) with every layer tiered: the seams compute those layers
-    /// untiered, and the rows answer as the untiered model's do.
+    /// A host-expert pause runs only where its step reads the layer's result. A step that reads nothing past the last layer
+    /// leaves that layer's output unread: a prompt piece before its request's last (it runs no head), or a piece before YOCO's
+    /// replay start, which runs the later layers over one kept row for their caches. ggml leaves such a layer's device nodes
+    /// out of the step, but the graph builder expanded every pause regardless, so the host computed the last MoE layer for
+    /// nothing: every route, its tier part being unreached too ("the tier part is not in the step's graph; the seam computes
+    /// the layer untiered" - DeepSeek V4.1's layer 39 on its YOCO pieces, Qwen3.8 Flash Next's layer 47 on the first 4,096
+    /// rows of a longer prompt), and before the seams checked their tensors' memory it wrote slots the allocator had not
+    /// placed (DeepSeek V4.1 aborted the server on an A40 at four concurrent requests). Here every layer runs at a host seam,
+    /// tiered and untiered, and a 700-token prompt runs as two pieces (512 and 188 rows), or under YOCO as a cut piece and
+    /// its replay: the pieces drop the last layer's pause where nothing reads it, so its seams route the final piece's rows
+    /// only (YOCO: the replay's, not the cut piece's kept row) while every other layer routes all of its rows, every decode
+    /// step routes on every layer, no layer is computed untiered, and the answers stay the device-resident model's.
     /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void AnUnreadLastLayerRunsNoHostSeamOnGgmlCpu() => AnUnreadLastLayerRunsNoHostSeam(BackendType.GgmlCpu);
+
+    /// <summary><see cref="AnUnreadLastLayerRunsNoHostSeamOnGgmlCpu"/> on ggml_metal, whose decode-width tiers compute their
+    /// held routes at the seam (tsm).</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void AnUnreadLastLayerRunsNoHostSeamOnGgmlMetal() => AnUnreadLastLayerRunsNoHostSeam(BackendType.GgmlMetal);
+
+    /// <summary><see cref="AnUnreadLastLayerRunsNoHostSeamOnGgmlCpu"/> on ggml_cuda, whose tiers take prompt spans too.</summary>
     [GgmlFact(BackendType.GgmlCuda)]
-    public void AReplayCutPieceWithoutItsTierPartAnswersWithoutAbortOnGgmlCuda() => AReplayCutPieceWithoutItsTierPart(BackendType.GgmlCuda);
+    public void AnUnreadLastLayerRunsNoHostSeamOnGgmlCuda() => AnUnreadLastLayerRunsNoHostSeam(BackendType.GgmlCuda);
 
-    /// <summary><see cref="AReplayCutPieceWithoutItsTierPartAnswersWithoutAbortOnGgmlCuda"/> on ggml_vulkan, whose tiered prompt
-    /// spans take the same seams and conveyor.</summary>
+    /// <summary><see cref="AnUnreadLastLayerRunsNoHostSeamOnGgmlCpu"/> on ggml_vulkan, whose tiered prompt spans take the same
+    /// seams and conveyor as ggml_cuda's.</summary>
     [GgmlFact(BackendType.GgmlVulkan)]
-    public void AReplayCutPieceWithoutItsTierPartAnswersWithoutAbortOnGgmlVulkan() => AReplayCutPieceWithoutItsTierPart(BackendType.GgmlVulkan);
+    public void AnUnreadLastLayerRunsNoHostSeamOnGgmlVulkan() => AnUnreadLastLayerRunsNoHostSeam(BackendType.GgmlVulkan);
 
-    private void AReplayCutPieceWithoutItsTierPart(BackendType backend)
+    private void AnUnreadLastLayerRunsNoHostSeam(BackendType backend)
     {
         int[] prompt = DeepSeekGoldens.Tokens(700, 0x5E1D7u);
         int[] next = DeepSeekGoldens.Tokens(3, 0x2C4B9u);
-        List<float[]> Rows(bool tiered)
+        const int last = Dsv41PrefillSplitFixture.Layers - 1;
+        const long used = Dsv41PrefillSplitFixture.ExpertsUsed;
+        var failures = new List<string>();
+        foreach (bool yoco in new[] { false, true })
         {
-            using IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
-            using StandardDecoderModel model = Create("v41", null, backend, _dir, yoco: true);
-            if (tiered) Assert.True(model.RegisterExpertTiersForTests(Dsv41PrefillSplitFixture.Experts / 2, 0) > 0, "no layer took a tier");
-            var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
-            foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
-            return rows;
+            // Rows of the prompt and each decode step; each layer's host routes over the prompt and over the steps.
+            List<float[]> Rows(bool hosted, bool tiered, out long[] promptRoutes, out long[] stepRoutes, out int pieceRows)
+            {
+                using IDisposable scope = hosted ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+                using StandardDecoderModel model = Create("v41", null, backend, _dir, yoco);
+                if (tiered) Assert.True(model.RegisterExpertTiersForTests(Dsv41PrefillSplitFixture.Experts / 2, 0) > 0, "no layer took a tier");
+                long[] Routes() => Enumerable.Range(0, last + 1).Select(l => model.RoutingCountsForTests(l) is { } counts
+                    ? (long)counts.Aggregate(0UL, (a, b) => a + b) : 0).ToArray();
+                pieceRows = model.MaxSequenceStepRows;
+                long[] start = Routes();
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                long[] afterPrompt = Routes();
+                foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+                long[] end = Routes();
+                promptRoutes = afterPrompt.Zip(start, (x, y) => x - y).ToArray();
+                stepRoutes = end.Zip(afterPrompt, (x, y) => x - y).ToArray();
+                return rows;
+            }
+            List<float[]> device = Rows(hosted: false, tiered: false, out _, out _, out _);
+            foreach (bool tiered in new[] { false, true })
+            {
+                long[] guards = GgmlBasicOps.HostMoeSeamGuards();
+                List<float[]> rows = Rows(hosted: true, tiered, out long[] routes, out long[] steps, out int pieceRows);
+                long untiered = GgmlBasicOps.HostMoeSeamGuards()[0] - guards[0], dropped = GgmlBasicOps.HostMoeSeamGuards()[1] - guards[1];
+                double worst = 0;
+                for (int i = 0; i < rows.Count; i++)
+                    worst = rows[i].All(float.IsFinite) ? Math.Max(worst, RelL2(rows[i], device[i])) : double.PositiveInfinity;
+                string run = $"{(yoco ? "yoco" : "pieces")}, {(tiered ? "tiered" : "untiered")}";
+                output.WriteLine($"v41 {run} on {backend}: prompt routes by layer {string.Join(", ", routes)}; decode {string.Join(", ", steps)}; " +
+                    $"{dropped} pause(s) dropped, {untiered} seam(s) computed untiered; rows {worst:E3} from the device-resident model's");
+                if (dropped <= 0) failures.Add($"{run}: no pause was dropped (the test no longer reaches an unread last layer)");
+                if (untiered != 0) failures.Add($"{run}: {untiered} seam(s) computed a layer untiered");
+                // The pieces: every layer but the last routes every prompt row (no pause a later layer reads is dropped), the last
+                // only the final piece's. YOCO: the layers before its replay route every row; the replay layers the replay's rows
+                // and, in the cut piece, one kept row - which the last layer, whose result that piece does not read, leaves out.
+                long final = prompt.Length - (prompt.Length - 1) / pieceRows * pieceRows;
+                for (int l = 0; l < (yoco ? last - 1 : last); l++)
+                    if (routes[l] != used * prompt.Length) failures.Add($"{run}: layer {l} took {routes[l]} prompt routes, not {used * prompt.Length}");
+                if (!yoco && routes[last] != used * final)
+                    failures.Add($"{run}: the last layer took {routes[last]} prompt routes, not the final piece's {used * final}");
+                if (yoco && !(routes[last] > 0 && routes[last] < routes[last - 1]))
+                    failures.Add($"{run}: the last layer took {routes[last]} prompt routes, the replay layer before it {routes[last - 1]}");
+                if (steps.Any(r => r != used * next.Length))
+                    failures.Add($"{run}: decode routes {string.Join(", ", steps)}, not {used * next.Length} on every layer");
+                if (!(worst <= 0.1)) failures.Add($"{run}: rows {worst:E3} from the device-resident model's (bound 1.0E-001)");
+            }
         }
-        List<float[]> untiered = Rows(false);
-        long before = GgmlBasicOps.HostMoeSeamGuards()[0];
-        List<float[]> tiered = Rows(true);
-        long untieredSeams = GgmlBasicOps.HostMoeSeamGuards()[0] - before;
-        double worst = 0;
-        for (int i = 0; i < tiered.Count; i++)
-        {
-            Assert.All(tiered[i], v => Assert.True(float.IsFinite(v)));
-            worst = Math.Max(worst, RelL2(tiered[i], untiered[i]));
-        }
-        output.WriteLine($"v41 yoco on {backend}, tiered: {untieredSeams} seam(s) computed untiered for a missing tier part; rows {worst:E3} from the untiered model's");
-        Assert.True(untieredSeams > 0, "the prompt ran no seam without its tier part: the test no longer reaches the case");
-        Assert.True(worst <= 0.1, $"tiered rows {worst:E3} from the untiered model's (bound 1.0E-001)");
+        Assert.True(failures.Count == 0, $"v41 on {backend}: " + string.Join("; ", failures));
     }
 
     /// <summary>

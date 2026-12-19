@@ -115,9 +115,11 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// introduced by the decode kernel. The host-prefill comparisons on ggml-cuda take 2.5e-2; streamed
     /// prefill on ggml-cuda is judged against an F32 reference instead (<see cref="StreamedPrefill"/>).
     /// Compare that kernel against the host graph separately at 1e-6 via
-    /// eng/validation/qwen4exp-offload-parity.py, retaining argmax equality in both checks.</summary>
+    /// eng/validation/qwen4exp-offload-parity.py, retaining argmax equality in both checks. On ggml_cpu a tier's held
+    /// routes run on ggml-cpu's MUL_MAT_ID beside the host kernel's: measured 6.2e-3 over 64-row prompt chunks on an M5 Pro,
+    /// 7.5e-3 on x64 (Xeon Gold 6342, ggml's x86-64-v3 baseline, with and without AVX-512).</summary>
     private static double Bound(BackendType backend)
-        => backend == BackendType.GgmlCuda ? 2.5e-2 : 5e-3;
+        => backend == BackendType.GgmlCuda ? 2.5e-2 : backend == BackendType.GgmlCpu ? 1e-2 : 5e-3;
 
     /// <summary>Accelerator expert tiers on every offloaded layer (ggml_ops_moe_hot_tier.cpp). With a
     /// window wide enough for every route, the accelerator computes every expert from the compact
@@ -747,6 +749,72 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 2, 0));
         });
         AssertClose("tier, fixed slots only, 100-row prompt split (CUDA)", tiered, device, Bound(BackendType.GgmlCuda));
+    }
+
+    /// <summary>
+    /// A chunked prompt's chunks read nothing past the last layer: the prompt's last token runs alone and reads the head
+    /// (StandardDecoderModel.Forward). The last MoE layer's host seam has nothing to compute in them, so its pause leaves
+    /// those steps, as ggml leaves that layer's device nodes out. It had run anyway, every route of the chunk on the host,
+    /// the tier part being unreached too ("the tier part is not in the step's graph": Qwen3.8 Flash Next's layer 47 over
+    /// the first 4,096 rows of a longer prompt); on ggml_metal a chunk of 8 rows or fewer, whose tier routes tsm computes at
+    /// the seam, failed its step ("tsm: an unbound tensor": the seam enqueued the unplaced tier part), and in wider chunks the
+    /// last layer's hyper-connection scatter, a device operation there, kept the seam it reads. A 134-token prompt in
+    /// 64-row chunks (the last of 5 rows) with every layer at a host seam, tiered and not: the last layer's seams route the
+    /// prompt's last token and the decode steps only, the first layer's every token; no layer is computed untiered; and the
+    /// answers are the accelerator's within the host bound.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCpu)]
+    public void ChunkedPrompt_RunsNoSeamItsChunksDoNotRead_Cpu() => ChunkedPromptRunsNoUnreadSeam(BackendType.GgmlCpu);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void ChunkedPrompt_RunsNoSeamItsChunksDoNotRead_Metal() => ChunkedPromptRunsNoUnreadSeam(BackendType.GgmlMetal);
+
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void ChunkedPrompt_RunsNoSeamItsChunksDoNotRead_Cuda() => ChunkedPromptRunsNoUnreadSeam(BackendType.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void ChunkedPrompt_RunsNoSeamItsChunksDoNotRead_Vulkan() => ChunkedPromptRunsNoUnreadSeam(BackendType.GgmlVulkan);
+
+    private void ChunkedPromptRunsNoUnreadSeam(BackendType backend)
+    {
+        // Two 64-row chunks (ggml_metal serves their hyper-connections as device operations, the last layer's scatter reading
+        // its FFN result) and a 5-row one (tsm's seam width), then the last token.
+        const int chunk = 64;
+        int[] prompt = LongPrompt[..(2 * chunk + 6)];
+        static void Chunked(ModelBase model) => ((StandardDecoderModel)model).PromptChunkTokensForTests = chunk;
+        static long[] Routes(ModelBase model) => Enumerable.Range(0, model.Config.NumLayers)
+            .Select(l => model.RoutingCountsForTests(l) is ulong[] counts ? (long)counts.Aggregate(0UL, (a, c) => a + c) : 0).ToArray();
+        float[][] device = Run(backend, () => { }, prompt, Chunked);
+        long used = Qwen4ExpSyntheticModelBuilder.ExpertsUsed;
+        var failures = new List<string>();
+        foreach (bool tiered in new[] { false, true })
+        {
+            long[] before = null, routes = null;
+            long[] guards = GgmlBasicOps.HostMoeSeamGuards();
+            float[][] rows = Run(backend, MoeCpuOffloadConfig.SetAllLayers, prompt, model =>
+            {
+                Chunked(model);
+                var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
+                if (tiered) Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 2, 0));
+                before = Routes(model);
+            }, model => routes = Routes(model).Zip(before, (after, at) => after - at).ToArray());
+            long untiered = GgmlBasicOps.HostMoeSeamGuards()[0] - guards[0], dropped = GgmlBasicOps.HostMoeSeamGuards()[1] - guards[1];
+            int last = routes.Length - 1;
+            string run = tiered ? "tiered" : "untiered";
+            _output.WriteLine($"{run} on {backend}: routes by layer {string.Join(", ", routes)}; {dropped} pause(s) dropped, " +
+                $"{untiered} seam(s) computed untiered");
+            // Every layer but the last routes every token (no pause whose result a later layer reads is dropped); the last, the
+            // prompt's last token and the steps.
+            for (int l = 0; l < last; l++)
+                if (routes[l] != used * (prompt.Length + Steps.Length))
+                    failures.Add($"{run}: layer {l} routed {routes[l]}, not {used * (prompt.Length + Steps.Length)}");
+            if (routes[last] != used * (1 + Steps.Length))
+                failures.Add($"{run}: layer {last} routed {routes[last]}, not {used * (1 + Steps.Length)} (the last token and the steps)");
+            if (dropped <= 0) failures.Add($"{run}: no pause was dropped");
+            if (untiered != 0) failures.Add($"{run}: {untiered} seam(s) computed a layer untiered");
+            if (failures.Count == 0) AssertClose($"{run}, chunked prompt", rows, device, Bound(backend));
+        }
+        Assert.True(failures.Count == 0, $"qwen4exp on {backend}: " + string.Join("; ", failures));
     }
 
     /// <summary>Adaptive fixed slots (<c>TS_MOE_TIER_ADAPT=1</c>, discrete VRAM): 96 decode steps over a
