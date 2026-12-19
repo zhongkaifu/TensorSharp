@@ -127,8 +127,11 @@ public sealed class GgmlFewColumnProductsTests
     }
 
     /// <summary>The same for the experts' product (MUL_MAT_ID) of 2 to 8 tokens, two routes a token: the first token's routes
-    /// beside other tokens and beside copies of itself are the same bits, and every route is its expert's dequantized
-    /// product.</summary>
+    /// beside other tokens and beside copies of itself, each token routed as before, are the same bits, and every route is
+    /// its expert's dequantized product. With every token routed to the first token's two experts, those experts compute
+    /// all the rows: every route is still its expert's dequantized product, and its bits against the first run are reported,
+    /// not held. An expert's rows pick its kernel: on x86 ggml-cpu takes its tiled K- and i-quant kernel from 8 rows
+    /// (DEVELOPMENT.md, "Rounding by row count").</summary>
     [Theory]
     [MemberData(nameof(Types))]
     public void ATokensExpertProductsAreItsOwnBesideOtherTokens(string name, int type, int blockValues, int blockBytes, int[] scaleOffsets)
@@ -149,41 +152,55 @@ public sealed class GgmlFewColumnProductsTests
                 ids[t * Used + 1] = (ids[t * Used] + 1 + rng.Next(Experts - 1)) % Experts;
             }
             float[] mixed = RunExperts(type, w, x, ids, n);
+            // Every other token replaced by a copy of token 0, each routed as before: every expert computes as many rows.
             var copies = new float[K * n];
-            var copyIds = new int[Used * n];
+            for (int t = 0; t < n; t++) Array.Copy(x, 0, copies, t * K, K);
+            float[] same = RunExperts(type, w, copies, ids, n);
+            // The copies all routed to token 0's two experts, which then compute n rows each.
+            var stackedIds = new int[Used * n];
             for (int t = 0; t < n; t++)
             {
-                Array.Copy(x, 0, copies, t * K, K);
-                copyIds[t * Used] = ids[0];
-                copyIds[t * Used + 1] = ids[1];
+                stackedIds[t * Used] = ids[0];
+                stackedIds[t * Used + 1] = ids[1];
             }
-            float[] same = RunExperts(type, w, copies, copyIds, n);
+            float[] stacked = RunExperts(type, w, copies, stackedIds, n);
 
-            double worst = 0;
-            for (int t = 0; t < n; t++)
-                for (int r = 0; r < Used; r++)
-                {
-                    double num = 0, den = 0;
-                    for (int m = 0; m < M; m++)
-                    {
-                        double e = 0;
-                        long row = ((long)ids[t * Used + r] * M + m) * K;
-                        for (int k = 0; k < K; k++) e += (double)wf[row + k] * x[t * K + k];
-                        double d = mixed[(t * Used + r) * M + m] - e;
-                        num += d * d;
-                        den += e * e;
-                    }
-                    worst = Math.Max(worst, Math.Sqrt(num / Math.Max(den, 1e-30)));
-                }
+            double worst = WorstRoute(wf, x, ids, mixed, n), worstStacked = WorstRoute(wf, copies, stackedIds, stacked, n);
             bool firstTokenSame = mixed.AsSpan(0, Used * M).SequenceEqual(same.AsSpan(0, Used * M));
+            bool stackedSame = mixed.AsSpan(0, Used * M).SequenceEqual(stacked.AsSpan(0, Used * M));
             // Alone the token may take another kernel (one column): reported, not held to the bits.
             float[] alone = RunExperts(type, w, x.AsSpan(0, K).ToArray(), ids.AsSpan(0, Used).ToArray(), 1);
-            _output.WriteLine($"{lane.Lane} {name} experts x {n} tokens: worst route relL2 {worst:E2} from the dequantized product; " +
-                $"token 0 beside copies of itself {(firstTokenSame ? "the same bits" : "DIFFERS")}; " +
+            _output.WriteLine($"{lane.Lane} {name} experts x {n} tokens: worst route relL2 {worst:E2} from the dequantized product " +
+                $"({worstStacked:E2} on two experts); token 0 beside copies of itself {(firstTokenSame ? "the same bits" : "DIFFERS")}; " +
+                $"on two experts {(stackedSame ? "the same bits" : $"{RelL2(stacked.AsSpan(0, Used * M), mixed.AsSpan(0, Used * M).ToArray()):E2} apart")}; " +
                 $"{RelL2(mixed.AsSpan(0, Used * M), alone):E2} from token 0 alone");
             Assert.True(worst < Bound, $"{name} experts, {n} tokens: a route is {worst:E2} from the dequantized product (bound {Bound:E0})");
+            Assert.True(worstStacked < Bound,
+                $"{name} experts, {n} tokens on two experts: a route is {worstStacked:E2} from the dequantized product (bound {Bound:E0})");
             Assert.True(firstTokenSame, $"{name} experts, {n} tokens: token 0 differs beside copies of itself");
         }
+    }
+
+    /// <summary>The worst route's relative L2 distance from the double-precision product of its expert's dequantized weights.</summary>
+    private static double WorstRoute(float[] wf, float[] x, int[] ids, float[] result, int n)
+    {
+        double worst = 0;
+        for (int t = 0; t < n; t++)
+            for (int r = 0; r < Used; r++)
+            {
+                double num = 0, den = 0;
+                for (int m = 0; m < M; m++)
+                {
+                    double e = 0;
+                    long row = ((long)ids[t * Used + r] * M + m) * K;
+                    for (int k = 0; k < K; k++) e += (double)wf[row + k] * x[t * K + k];
+                    double d = result[(t * Used + r) * M + m] - e;
+                    num += d * d;
+                    den += e * e;
+                }
+                worst = Math.Max(worst, Math.Sqrt(num / Math.Max(den, 1e-30)));
+            }
+        return worst;
     }
 
     /// <summary>Columns 2 to 8: the first column beside other columns and beside copies of itself is the same bits, and every
