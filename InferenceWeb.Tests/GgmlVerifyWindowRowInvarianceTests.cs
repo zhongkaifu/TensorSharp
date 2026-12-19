@@ -166,13 +166,19 @@ public sealed class GgmlVerifyWindowRowInvarianceTests : IDisposable
 }
 
 /// <summary>ggml_cuda's row-invariant steps (<see cref="TensorSharp.GGML.GgmlBasicOps.SetRowInvariantDecode"/>,
-/// TS_GGML_ROW_INVARIANT_DECODE=1) on for a test, as it was before when disposed.</summary>
+/// TS_GGML_ROW_INVARIANT_DECODE=1) on (or off) for a test, as they were before when disposed.</summary>
 internal static class RowInvariantGgmlCuda
 {
-    public static IDisposable On()
+    public static IDisposable On() => Set(true);
+
+    /// <summary>Off: a test of the default arithmetic in a suite run with the switch on (the row-invariant steps keep a
+    /// decode row off kernels and fusions its verify window does not take).</summary>
+    public static IDisposable Off() => Set(false);
+
+    private static IDisposable Set(bool on)
     {
         bool before = TensorSharp.GGML.GgmlBasicOps.GetRowInvariantDecode();
-        TensorSharp.GGML.GgmlBasicOps.SetRowInvariantDecode(true);
+        TensorSharp.GGML.GgmlBasicOps.SetRowInvariantDecode(on);
         return new Restore(() => TensorSharp.GGML.GgmlBasicOps.SetRowInvariantDecode(before));
     }
 

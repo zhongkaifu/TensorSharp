@@ -99,6 +99,7 @@ public sealed class GgmlCudaRowInvariantOpsTests
             Marshal.Copy(w, 0, wp, w.Length);
             Marshal.Copy(x, 0, xp, x.Length);
             var b = new GraphProgramBuilder(record: true);
+            b.MarkRowSteps();   // a decode step's or verify window's program (GraphProgram.RowSteps)
             int wl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, M }, wp, w.Length);
             int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, stackalloc long[] { k, n }, xp, (long)x.Length * sizeof(float));
             b.Output(b.Op(GraphOp.MulMat, wl, xl), (long)M * n);
@@ -165,6 +166,7 @@ public sealed class GgmlCudaRowInvariantOpsTests
             Marshal.Copy(x, 0, xp, x.Length);
             Marshal.Copy(ids, 0, ip, ids.Length);
             var b = new GraphProgramBuilder(record: true);
+            b.MarkRowSteps();   // a decode step's or verify window's program (GraphProgram.RowSteps)
             int wl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, M, Experts }, wp, w.Length);
             int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, stackalloc long[] { k, perRoute ? Used : 1, n }, xp, (long)x.Length * sizeof(float));
             int il = b.Leaf(GraphLeafRole.Weight, GraphFormat.I32, stackalloc long[] { Used, n }, ip, (long)ids.Length * sizeof(int));
@@ -272,6 +274,7 @@ public sealed class GgmlCudaRowInvariantOpsTests
                 byte[] ib = new byte[Used * n * sizeof(int)];
                 Buffer.BlockCopy(ids, 0, ib, 0, ib.Length);
                 var b = new GraphProgramBuilder(record: true);
+                b.MarkRowSteps();   // a decode step's or verify window's program (GraphProgram.RowSteps)
                 int g, u;
                 int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, experts ? new long[] { k, 1, n } : new long[] { k, n }, Pin(xb), xb.Length);
                 if (experts)
@@ -312,6 +315,85 @@ public sealed class GgmlCudaRowInvariantOpsTests
     }
 
     private const int Capacity = 1024, Bucket = 256;
+
+    /// <summary>With the switch on, a graph that is not a decoder's decode step or verify window (no
+    /// <see cref="GraphProgram.RowSteps"/>: a diffusion step, a prompt chunk, a speech head) is the graph the switch-off build
+    /// makes: an 8-row attention and an 8-row Q4_K product, the same nodes and kernels and the same bits. The switch had
+    /// reached every graph: a diffusion transformer's step on two GPUs ran its rows' attention as TensorSharp's CUSTOM node,
+    /// which the meta backend's ggml_backend_graph_compute does not take ("op not supported node_7 (CUSTOM)", an abort), and
+    /// LFM3's depthformer head came back wrong. Marked, the same graph does take the row-invariant kernels.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public unsafe void GraphsThatAreNotDecodeStepsKeepGgmlsKernels()
+    {
+        using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
+        const int headDim = 128, heads = 8, kvHeads = 2, rows = 8, window = 256, start = 100, k = 2048, outRows = 512;
+        var rng = new Random(5150);
+        float[] q = Activations(rng, headDim * heads * rows);
+        Half[] kCache = Activations(rng, headDim * window * kvHeads).Select(v => (Half)v).ToArray();
+        Half[] vCache = Activations(rng, headDim * window * kvHeads).Select(v => (Half)v).ToArray();
+        var mask = new Half[window * rows];
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < window; c++)
+                mask[r * window + c] = c <= start + r ? (Half)0f : Half.NegativeInfinity;
+        byte[] w = Weights(12, 256, 144, new[] { 0, 2 }, rng, (long)k * outRows);
+        float[] x = Activations(rng, k * rows);
+        float scale = 1f / MathF.Sqrt(headDim);
+
+        (float[] Attention, float[] Product, long Nodes, long Kernels) Run(bool rowSteps)
+        {
+            var attention = new float[headDim * heads * rows];
+            var product = new float[outRows * rows];
+            using var graph = new GgmlGraph(64, replayable: true);
+            if (rowSteps) graph.MarkRowSteps();
+            int Input(int type, long bytes, params long[] shape) => graph.Leaf(GgmlLeafRole.Input, type, shape, nint.Zero, bytes);
+            fixed (byte* wd = w)
+            {
+                int qi = Input(GgmlType.F32, q.LongLength * sizeof(float), headDim, heads, rows, 1);
+                int ki = Input(GgmlType.F16, kCache.LongLength * sizeof(ushort), headDim, window, kvHeads, 1);
+                int vi = Input(GgmlType.F16, vCache.LongLength * sizeof(ushort), headDim, window, kvHeads, 1);
+                int mi = Input(GgmlType.F16, mask.LongLength * sizeof(ushort), window, rows, 1, 1);
+                int xi = Input(GgmlType.F32, x.LongLength * sizeof(float), k, rows, 1, 1);
+                int wl = graph.Leaf(GgmlLeafRole.Weight, 12, new long[] { k, outRows, 1, 1 }, (nint)wd, w.LongLength);
+                int qp = graph.Op(GgmlGraphOp.Permute, stackalloc[] { qi }, stackalloc long[] { 0, 2, 1, 3 });
+                int kw = graph.Op(GgmlGraphOp.KvWindow, stackalloc[] { ki },
+                    stackalloc long[] { headDim, window, kvHeads, 0, window, GgmlType.F16, rows, heads / kvHeads });
+                int vw = graph.Op(GgmlGraphOp.KvWindow, stackalloc[] { vi },
+                    stackalloc long[] { headDim, window, kvHeads, 0, window, GgmlType.F16, rows, heads / kvHeads });
+                int fa = graph.Op(GgmlGraphOp.FlashAttnExt, stackalloc[] { qp, kw, vw, mi }, stackalloc long[] { 10 }, stackalloc[] { scale });
+                int mm = graph.Op(GgmlGraphOp.MulMat, wl, xi);
+                fixed (float* qd = q, xd = x, ad = attention, pd = product)
+                fixed (Half* kd = kCache, vd = vCache, md = mask)
+                {
+                    graph.Output(fa, (nint)ad, attention.LongLength * sizeof(float));
+                    graph.Output(mm, (nint)pd, product.LongLength * sizeof(float));
+                    Assert.True(graph.Run(new[] { qi, ki, vi, mi, xi }, new nint[] { (nint)qd, (nint)kd, (nint)vd, (nint)md, (nint)xd },
+                        new[] { q.LongLength * sizeof(float), kCache.LongLength * sizeof(ushort), vCache.LongLength * sizeof(ushort),
+                                mask.LongLength * sizeof(ushort), x.LongLength * sizeof(float) }),
+                        GgmlBasicOps.LastNativeError());
+                }
+                GgmlBasicOps.InvalidateHostBuffer((nint)wd);
+            }
+            long[] census = graph.Census();
+            return (attention, product, census[0], census[1]);
+        }
+
+        var off = default((float[] Attention, float[] Product, long Nodes, long Kernels));
+        var unmarked = off;
+        var marked = off;
+        using (RowInvariantGgmlCuda.Off()) off = Run(rowSteps: false);
+        using (RowInvariantGgmlCuda.On())
+        {
+            unmarked = Run(rowSteps: false);
+            marked = Run(rowSteps: true);
+        }
+        _output.WriteLine($"switch off: {off.Nodes} nodes, {off.Kernels} kernels; on, unmarked: {unmarked.Nodes} / {unmarked.Kernels}; " +
+            $"on, a decode step: {marked.Nodes} / {marked.Kernels}");
+        Assert.Equal(off.Nodes, unmarked.Nodes);
+        Assert.Equal(off.Kernels, unmarked.Kernels);
+        Assert.True(off.Attention.AsSpan().SequenceEqual(unmarked.Attention), "the unmarked graph's attention is not the switch-off bits");
+        Assert.True(off.Product.AsSpan().SequenceEqual(unmarked.Product), "the unmarked graph's product is not the switch-off bits");
+        Assert.NotEqual(off.Kernels, marked.Kernels);
+    }
 
     /// <summary>A verify window's attention rows (its queries over the cache window of its last row's bucket, a causal mask)
     /// are the decode rows' (one query over its own bucket's window), bit for bit: windows of 2 to 16 rows at positions inside
@@ -375,6 +457,7 @@ public sealed class GgmlCudaRowInvariantOpsTests
                     mask[r * window + c] = c <= start + r ? (Half)0f : Half.NegativeInfinity;
             var output = new float[headDim * heads * rows];
             using var graph = new GgmlGraph(64, replayable: true);
+            graph.MarkRowSteps();
             int Input(int type, long bytes, params long[] shape) => graph.Leaf(GgmlLeafRole.Input, type, shape, nint.Zero, bytes);
             int qi = Input(GgmlType.F32, q.LongLength * sizeof(float), headDim, heads, rows, 1);
             int ki = Input(GgmlType.F16, kCache.LongLength * sizeof(ushort), headDim, Capacity, kvHeads, 1);

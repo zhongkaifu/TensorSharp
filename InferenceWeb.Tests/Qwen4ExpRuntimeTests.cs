@@ -115,6 +115,9 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     public void SingleSlotGdnRegionsPreserveQwen4DecodeAndContinuation()
     {
         const string option = "TS_Q4E_CUDA_GDN_C1_BATCH";
+        // The default arithmetic: with the row-invariant steps on (TS_GGML_ROW_INVARIANT_DECODE=1) a decode step takes the
+        // GatedDeltaNet kernels its verify windows take, never the fused C1 region, so that region serves nothing to test.
+        using IDisposable defaults = RowInvariantGgmlCuda.Off();
         using var env = new NativeEnvScope();
         using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
         string path = Fixture();

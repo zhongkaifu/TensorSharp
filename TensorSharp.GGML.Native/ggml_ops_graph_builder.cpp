@@ -451,6 +451,7 @@ namespace
         bool backend_fusions = false;   // ggml-cuda's fusion allocation dependencies (GraphProgram.BackendFusions)
         std::int64_t widest_product_rows = 0;  // the widest weight-leaf or expert product's rows as built (row_invariant_decode)
         bool drafting = false;   // a drafter's step (IGraphExecutor.Drafting): its rows need not be row-invariant (TSGgml_GraphDrafting)
+        bool row_steps = false;  // a decoder's decode step or verify window (GraphProgram.RowSteps, TSGgml_GraphRowSteps)
         std::deque<tsg_rowinv_attention::rows> rowinv_attentions;   // row-invariant attentions' nodes (OP_FLASH_ATTN_EXT)
         int runs = 0;
         std::vector<ggml_tensor*> nodes;
@@ -692,8 +693,10 @@ namespace
     /// routes in one product (experts_product); each attention row as ggml's one-row flash attention over the step's window
     /// (tsg_rowinv.h; a row over a wider window, the keys past its own bucket masked, is the same bits). That costs a verify
     /// window more past the one-layout width, where ggml takes tensor-core kernels: the same model's windows of 2 / 4 / 8 /
-    /// 16 rows ran in 1.80 / 2.63 / 4.38 / 9.8 ms against 1.75 / 1.96 / 2.16 / 3.2. A drafter's steps (TSGgml_GraphDrafting)
-    /// keep ggml's kernels: their proposals are verified.
+    /// 16 rows ran in 1.80 / 2.63 / 4.38 / 9.8 ms against 1.75 / 1.96 / 2.16 / 3.2. Only a decoder's decode steps and verify
+    /// windows take this (TSGgml_GraphRowSteps, row_invariant): prompt chunks, diffusion and vision networks, speech heads and
+    /// every other graph keep ggml's kernels and fusions with the switch on, and so do a drafter's steps
+    /// (TSGgml_GraphDrafting): their proposals are verified.
     std::atomic<int> g_row_invariant_decode{0};
 
     bool row_invariant_decode() { return g_row_invariant_decode.load(std::memory_order_relaxed) != 0 && g_backend_type == BACKEND_TYPE_CUDA; }
@@ -701,7 +704,10 @@ namespace
     /// The most rows a row-invariant step computes as one-row steps (a verify window of a few sequences, a batched decode).
     constexpr std::int64_t kRowInvariantRows = 64;
 
-    bool row_invariant(const TsgGraph* g) { return row_invariant_decode() && !g->drafting; }
+    /// A graph the row-invariant steps apply to: a decoder's decode step or verify window (TSGgml_GraphRowSteps), not a
+    /// drafter's (TSGgml_GraphDrafting). Prompt chunks, diffusion and vision networks, speech heads and every graph built
+    /// for something else keep ggml's kernels and fusions with the switch on.
+    bool row_invariant(const TsgGraph* g) { return row_invariant_decode() && g->row_steps && !g->drafting; }
 
     // GraphAttentionRows.PromptChunk (an attention's ip rows kind): one sequence's prompt chunk, whose rows a row-invariant
     // step need not compute as one-row steps (a plain and a speculating request prefill the same chunks).
@@ -3149,7 +3155,7 @@ namespace
             return false;
         const Leaf* leaf = allow_exact ? leaf_of(g, weight) : nullptr;
         const bool exact = allow_exact && hidden == 2048 && rows == 1 && x->view_offs % (2 * sizeof(float)) == 0
-            && leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && !row_invariant_decode()
+            && leaf != nullptr && leaf->role == LEAF_WEIGHT && !leaf->host_only && !row_invariant(g)
             && g->backend_fusions && !g->wide_token_products && g->host_moe.empty() && g->tp_partials.empty()
             && !tsg::multi_device_live() && tsg_shared_expert_gate_exact_c1_supported(graph_backend(g));
         if (!exact && !allow_legacy) return false;
@@ -3470,7 +3476,7 @@ namespace
         {
             const char* option = std::getenv("TS_GGML_CUDA_HC_DECODE_SCATTER_NORM");
             if (option == nullptr || std::strcmp(option, "1") != 0 || !g->replayable || g->wide_token_products
-                || row_invariant_decode() || !g->host_moe.empty() || !g->tp_partials.empty()
+                || row_invariant(g) || !g->host_moe.empty() || !g->tp_partials.empty()
                 || tsg::multi_device_live()
                 || !thin_q6_up_supported(graph_backend(g))) return false;
         }
@@ -3497,7 +3503,7 @@ namespace
                                          std::vector<ggml_tensor*>& results)
     {
         if (kind != FUSED_SHARED_GDN_DECODE_PROJECTIONS || ns != 3 || nip != 0 || nfp != 0 ||
-            g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant_decode() ||
+            g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant(g) ||
             tsg::multi_device_live() || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         const char* enabled = std::getenv("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION");
         const char* q5_matvec = std::getenv("TS_Q4E_CUDA_GDN_Q5_MATVEC");
@@ -3531,7 +3537,7 @@ namespace
     {
         constexpr int hidden = 2048, vocabulary = 248320, screened_kind = 127;
         if (kind != FUSED_Q6_SCREENED_GREEDY || ns != 2 || nip != 0 || nfp != 0 || g_backend_type != BACKEND_TYPE_CUDA
-            || !g->replayable || g->wide_token_products || row_invariant_decode() || !g->host_moe.empty() || !g->tp_partials.empty()
+            || !g->replayable || g->wide_token_products || row_invariant(g) || !g->host_moe.empty() || !g->tp_partials.empty()
             || tsg::multi_device_live() || inkling_backend() == nullptr
             || !tsg_cuda_q6_greedy_screen_supported(graph_backend(g))) return false;
         const char* enabled = std::getenv("TS_GGML_CUDA_Q6_GREEDY_SCREEN");
@@ -3568,7 +3574,7 @@ namespace
                                  std::vector<ggml_tensor*>& results)
     {
         if (kind != FUSED_HC_THIN_Q6_UP || ns != 2 || nip != 0 || nfp != 0 ||
-            g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant_decode() ||
+            g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant(g) ||
             tsg::multi_device_live() || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         using namespace tsg_hc_read;
         auto* input = node_at(g, s[0]);
@@ -3844,7 +3850,7 @@ namespace
     {
         if (kind != FUSED_MOE_WEIGHTED_REDUCE || ns != 2 || nip != 1 || (ip[0] != 1 && ip[0] != 2) || nfp != 0 ||
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || !g->backend_fusions || g->wide_token_products ||
-            row_invariant_decode() || tsg::multi_device_live() ||
+            row_invariant(g) || tsg::multi_device_live() ||
             !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         const bool verify = ip[0] == 2;
         const char* enabled = std::getenv(verify ? "TS_GGML_CUDA_FUSED_VERIFY_EXPERT_DOWN" : "TS_GGML_CUDA_FUSED_Q4_EXPERT_DOWN");
@@ -4096,7 +4102,7 @@ namespace
         if (g_backend_type != BACKEND_TYPE_CUDA || !gdn_decode_batch_enabled() || inkling_backend() == nullptr) return false;
         const char* c1_option = std::getenv("TS_Q4E_CUDA_GDN_C1_BATCH");
         const int min_sequences = c1_option != nullptr && std::strcmp(c1_option, "1") == 0 && g->replayable
-            && !g->wide_token_products && !row_invariant_decode() && g->host_moe.empty() && g->tp_partials.empty()
+            && !g->wide_token_products && !row_invariant(g) && g->host_moe.empty() && g->tp_partials.empty()
             && !tsg::multi_device_live() ? 1 : 2;
         const bool single = min_sequences == 1 && ns == (activated ? 3 : 6);
         if ((activated || packed) && !single && !gdn_packed_decode_enabled()) return false;
@@ -6296,6 +6302,21 @@ TSG_EXPORT int TSGgml_GraphBackendFusions(void* handle, int on)
         return 0;
     }
     g->backend_fusions = on != 0;
+    return 1;
+}
+
+/// A decoder's decode step or verify window (GraphProgram.RowSteps): with the row-invariant steps on
+/// (TSGgml_SetRowInvariantDecode) each of its rows is computed as the one-row step computes it. Every graph not marked keeps
+/// ggml's kernels and fusions. Set before the graph's first node.
+TSG_EXPORT int TSGgml_GraphRowSteps(void* handle, int on)
+{
+    auto* g = static_cast<TsgGraph*>(handle);
+    if (g == nullptr || g->built || !g->nodes.empty())
+    {
+        set_last_error("graph builder: RowSteps is set on a graph before its first node.");
+        return 0;
+    }
+    g->row_steps = on != 0;
     return 1;
 }
 

@@ -152,6 +152,15 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException("ggml graph Drafting failed: " + GgmlBasicOps.LastNativeError());
         }
 
+        /// <summary>The program is a decoder's decode step or verify window (<see cref="TensorSharp.Graph.GraphProgram.RowSteps"/>):
+        /// with the row-invariant steps on (<see cref="GgmlNative.SetRowInvariantDecode"/>) each of its rows is computed as the
+        /// one-row step computes it; every other graph keeps ggml's kernels. Before the first node.</summary>
+        public void MarkRowSteps()
+        {
+            if (GgmlNative.TSGgml_GraphRowSteps(Handle, 1) == 0)
+                throw new InvalidOperationException("ggml graph RowSteps failed: " + GgmlBasicOps.LastNativeError());
+        }
+
         /// <summary>Nodes emitted so far.</summary>
         public int NodeCount { get; private set; }
 
@@ -596,6 +605,10 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GraphDrafting(IntPtr graph, int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphRowSteps(IntPtr graph, int on);
 
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

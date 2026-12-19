@@ -373,6 +373,7 @@ namespace TensorSharp.GGML
                 g.MarkQ8Fp4Activations(program.Q8Nvfp4Activations, program.Q8Mxfp4Activations);
                 if (program.BackendFusions) g.MarkBackendFusions();
                 if (Drafting) g.MarkDrafting();
+                if (program.RowSteps) g.MarkRowSteps();
                 foreach (GraphNode n in program.Entries)
                 {
                     switch (n.Kind)

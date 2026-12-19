@@ -188,9 +188,9 @@ namespace TensorSharp.GGML
                                !string.Equals(disableAsync, "0", StringComparison.Ordinal);
             GgmlNative.SetAsyncCompute(enableAsync);
             // Verify-window and batched decode rows as their one-row steps compute them (GgmlNative.SetRowInvariantDecode):
-            // opt-in, it costs verify throughput. Set only when asked, so a test that turned it on keeps it.
-            if (Environment.GetEnvironmentVariable("TS_GGML_ROW_INVARIANT_DECODE") is "1" or "true")
-                GgmlNative.SetRowInvariantDecode(true);
+            // opt-in, it costs verify throughput. The process's setting, applied once: a caller that set the switch itself
+            // (a test of the default arithmetic, or of the mode) keeps what it set.
+            GgmlNative.ApplyRowInvariantDecodeEnvironment();
         }
 
         /// <summary>Physical device index backing rank 0.</summary>

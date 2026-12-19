@@ -3683,16 +3683,36 @@ internal enum GgmlIndexReductionOp
         /// <summary>
         /// Steps of 2 to 64 rows on ggml-cuda (a speculative verify window, a batched decode step) compute every row as the
         /// one-row decode step at its position does, bit for bit, so greedy speculative and batched decoding answer as plain
-        /// greedy decoding (the shared runtime's graph builder: products, experts, attention and the norm fusions; a drafter's
-        /// steps keep ggml's kernels). The one-row step runs as fast as before; a verify window past a matrix's one-layout
-        /// width (3 to 5 columns) computes its products on mat-vec arithmetic where ggml takes tensor cores, which costs: a
-        /// synthetic 16-layer Q4_K Qwen3.5 on an A40 verified 2 / 4 / 8 / 16 rows in 1.80 / 2.63 / 4.38 / 9.8 ms against
-        /// 1.75 / 1.96 / 2.16 / 3.2. Off by default; <c>TS_GGML_ROW_INVARIANT_DECODE=1</c> turns it on at context creation.
+        /// greedy decoding. Only a decoder's decode steps and verify windows (GraphProgram.RowSteps) change: products, experts,
+        /// attention and the norm fusions in the shared runtime's graph builder; prompt chunks, a drafter's steps and every
+        /// other network keep ggml's kernels. The one-row step runs about as fast as before; a verify window past a matrix's
+        /// one-layout width (3 to 5 columns) computes its products on mat-vec arithmetic where ggml takes tensor cores, which
+        /// costs (Qwen4-35B-A3B UD-Q4_K_XL on an A40: 2 / 4 / 8 / 16 rows in 13.7 / 18.2 / 33.1 / 62.2 ms against 12.7 / 16.1 /
+        /// 22.0 / 28.2). Off by default; <c>TS_GGML_ROW_INVARIANT_DECODE=1</c> turns it on (the process's setting, applied once
+        /// at the first context or read of the switch); a call here overrides it from then on.
         /// </summary>
-        public static void SetRowInvariantDecode(bool enabled) => TSGgml_SetRowInvariantDecode(enabled ? 1 : 0);
+        public static void SetRowInvariantDecode(bool enabled)
+        {
+            Volatile.Write(ref s_rowInvariantSettled, 1);
+            TSGgml_SetRowInvariantDecode(enabled ? 1 : 0);
+        }
 
-        /// <summary>Whether <see cref="SetRowInvariantDecode"/> is on.</summary>
-        public static bool GetRowInvariantDecode() => TSGgml_GetRowInvariantDecode() != 0;
+        /// <summary>Whether <see cref="SetRowInvariantDecode"/> is on (the process's setting applied first).</summary>
+        public static bool GetRowInvariantDecode()
+        {
+            ApplyRowInvariantDecodeEnvironment();
+            return TSGgml_GetRowInvariantDecode() != 0;
+        }
+
+        /// <summary>TS_GGML_ROW_INVARIANT_DECODE, once a process, unless a caller set the switch first.</summary>
+        internal static void ApplyRowInvariantDecodeEnvironment()
+        {
+            if (Interlocked.Exchange(ref s_rowInvariantSettled, 1) == 0
+                && Environment.GetEnvironmentVariable("TS_GGML_ROW_INVARIANT_DECODE") is "1" or "true")
+                TSGgml_SetRowInvariantDecode(1);
+        }
+
+        private static int s_rowInvariantSettled;
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

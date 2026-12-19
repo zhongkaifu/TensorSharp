@@ -274,6 +274,7 @@ namespace TensorSharp.Models
                 CaptureFinal = !dflash && hAllOut != null,
                 RecurrentSnapshots = VerifyKeepsStateWindows && rows > 1 && rows <= SmallChunkRows,
                 PromptChunks = prompt,
+                RowSteps = RowStepOf(new[] { rows }, prompt: _promptScope && !allLogitsRows),
                 PackedEmbedding = packed,
             };
             if (graphUnsupported != null)

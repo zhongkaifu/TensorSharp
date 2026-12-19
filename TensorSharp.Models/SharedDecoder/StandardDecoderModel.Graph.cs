@@ -643,6 +643,10 @@ namespace TensorSharp.Models
             public bool PromptChunks { get; init; }
             public bool BatchedTokenDecode { get; init; }
             public PackedPromptEmbedding PackedEmbedding { get; init; }
+            /// <summary>A decode step or a verify window under the row-invariant steps (<see cref="RowInvariantSteps"/>): every
+            /// sequence's rows are decode rows or drafted tokens, none a prompt's. Its program carries
+            /// <see cref="GraphProgram.RowSteps"/>.</summary>
+            public bool RowSteps { get; init; }
 
             /// <summary>What the request changes in the emitted program (a streamed step's template key).</summary>
             public string Shape =>
@@ -652,7 +656,8 @@ namespace TensorSharp.Models
                 + (FollowDraft == DraftFollow.None ? "" : $":f{(int)FollowDraft}{(DraftRows != null ? "e" : "")}")
                 + (FollowDFlash == null ? "" : $":df{FollowDFlash.Key}")
                 + (PromptChunks ? ":p" : "")
-                + (PackedEmbedding != null ? ":e" : "");
+                + (PackedEmbedding != null ? ":e" : "")
+                + (RowSteps ? ":r" : "");
 
             /// <summary>This request with the DFlash rings' follow <paramref name="plan"/> (null: none).</summary>
             public GraphRequest WithDFlashFollow(DFlashFollowPlan plan) => this with { FollowDFlash = plan };
@@ -663,6 +668,23 @@ namespace TensorSharp.Models
         /// <see cref="SmallChunkRows"/> rows. A decode step's and a short prompt tail's programs then stay as they were (their
         /// shape, signature and advance).</summary>
         private static bool PromptStep(int[] counts) => Array.Exists(counts, c => c > SmallChunkRows);
+
+        /// <summary>The row-invariant steps are on for this model's graphs (TS_GGML_ROW_INVARIANT_DECODE on ggml_cuda): a decode
+        /// step's and a verify window's programs carry <see cref="GraphProgram.RowSteps"/>, and the GGML executor computes each of
+        /// their rows as the one-row step computes it. Prompt chunks, draft steps and other networks keep ggml's kernels.</summary>
+        private bool RowInvariantSteps => _backend == BackendType.GgmlCuda && GgmlBasicOps.GetRowInvariantDecode();
+
+        /// <summary>Whether a step of these per-sequence row <paramref name="counts"/> is a decode step under the row-invariant
+        /// steps: one row a sequence, or, when it forwards no prompt tokens (<paramref name="prompt"/>), up to
+        /// <see cref="SmallChunkRows"/> generated rows a sequence (a re-forward). A unified step's prompt tails of more than one
+        /// row and every prompt chunk keep ggml's kernels.</summary>
+        private bool RowStepOf(int[] counts, bool prompt)
+            => RowInvariantSteps && counts.Length > 0
+               && (Array.TrueForAll(counts, static c => c == 1) || (!prompt && Array.TrueForAll(counts, static c => c >= 1 && c <= SmallChunkRows)));
+
+        /// <summary>The program being traced is a decode step or verify window (<see cref="GraphRequest.RowSteps"/>), for
+        /// <see cref="GraphStep"/>'s constructor: set by <see cref="TryRunGraphStepCore"/> around its step.</summary>
+        private bool _tracingRowSteps;
 
         /// <summary>Tests: no step marks its attention as a prompt chunk's (the programs as they were before the mark).</summary>
         internal bool PromptChunkMarksDisabledForTests { get; set; }
@@ -1778,6 +1800,7 @@ namespace TensorSharp.Models
                 LastRowLogits = wantLogits, GreedyIds = greedy, Suppression = greedy ? _greedySuppressed : null, LogitRows = logitRows,
                 PositionTable = positionTable, FollowDraft = follow, DraftRows = draftRows,
                 FollowDFlash = dflash, LastRowHidden = wantHidden, PromptChunks = MarksPromptChunks(prompt, counts),
+                RowSteps = RowStepOf(counts, prompt),
                 // The slot forward also serves prompt tails, which use the same decode-shaped graph for one row.
                 BatchedTokenDecode = wantLogits && follow == DraftFollow.None && dflash == null && positionTable == null
                     && counts.Length >= 2 && Array.TrueForAll(counts, static count => count == 1)
@@ -1867,6 +1890,15 @@ namespace TensorSharp.Models
         }
 
         private bool TryRunGraphStepCore(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
+            GraphRequest request, out GraphResult result)
+        {
+            bool outer = _tracingRowSteps;
+            _tracingRowSteps = request.RowSteps;
+            try { return TryRunGraphStepTraced(hidden, slots, first, counts, starts, request, out result); }
+            finally { _tracingRowSteps = outer; }
+        }
+
+        private bool TryRunGraphStepTraced(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
             GraphRequest request, out GraphResult result)
         {
             result = null;
@@ -5841,6 +5873,8 @@ namespace TensorSharp.Models
                 }
                 // A family's opt-in to ggml-cuda's fusions' allocation dependencies (GgmlCudaBackendFusions).
                 if (model._backend == BackendType.GgmlCuda && model.GgmlCudaBackendFusions) MarkBackendFusions();
+                // A decode step or verify window under the row-invariant steps (GraphRequest.RowSteps).
+                if (model._tracingRowSteps) MarkRowSteps();
                 RecurrentSnapshots = snapshots;
                 _m = model;
                 _record = record;
