@@ -1427,8 +1427,8 @@ namespace TensorSharp.GGML
         public static long CachedBufferBytes(IntPtr key) => GgmlNative.CachedBufferBytes(key);
         public static void SetAsyncCompute(bool enabled) => GgmlNative.SetAsyncCompute(enabled);
 
-        /// <summary>Decode-size ggml-cuda steps compute every row as its one-row step does (opt-in, it costs throughput:
-        /// <see cref="GgmlNative.SetRowInvariantDecode"/>).</summary>
+        /// <summary>Verify windows and batched decode steps on ggml-cuda compute every row as its one-row step does (opt-in, it
+        /// costs verify throughput: <see cref="GgmlNative.SetRowInvariantDecode"/>).</summary>
         public static void SetRowInvariantDecode(bool enabled) => GgmlNative.SetRowInvariantDecode(enabled);
 
         /// <summary>Whether <see cref="SetRowInvariantDecode"/> is on.</summary>

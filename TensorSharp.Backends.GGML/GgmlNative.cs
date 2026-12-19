@@ -3681,14 +3681,13 @@ internal enum GgmlIndexReductionOp
         }
 
         /// <summary>
-        /// Decode-size steps (2-8 rows) on ggml-cuda compute every row as its one-row step does: float matrices with each row
-        /// on the broadcast axis, products of experts one row at a time (the shared runtime's graph builder). A batched
-        /// greedy request then decodes what it decodes in these steps alone, at the price of reading float matrices once a row:
-        /// Qwen3.8 Flash Next's four-request decode on an A40 ran at 111 tok/s against 139 (BF16 hyper-connection matrices), 130
-        /// against 143 (their Q8_0 copies), one request at 61.9 against 62.6. Quantized matrices keep ggml's products, and a
-        /// family's other kernels theirs: Flash Next's logits still part from the one-row step's beside another sequence, though
-        /// its four greedy requests decoded their solo streams. Off by default; <c>TS_GGML_ROW_INVARIANT_DECODE=1</c> turns it on
-        /// at context creation.
+        /// Steps of 2 to 64 rows on ggml-cuda (a speculative verify window, a batched decode step) compute every row as the
+        /// one-row decode step at its position does, bit for bit, so greedy speculative and batched decoding answer as plain
+        /// greedy decoding (the shared runtime's graph builder: products, experts, attention and the norm fusions; a drafter's
+        /// steps keep ggml's kernels). The one-row step runs as fast as before; a verify window past a matrix's one-layout
+        /// width (3 to 5 columns) computes its products on mat-vec arithmetic where ggml takes tensor cores, which costs: a
+        /// synthetic 16-layer Q4_K Qwen3.5 on an A40 verified 2 / 4 / 8 / 16 rows in 1.80 / 2.63 / 4.38 / 9.8 ms against
+        /// 1.75 / 1.96 / 2.16 / 3.2. Off by default; <c>TS_GGML_ROW_INVARIANT_DECODE=1</c> turns it on at context creation.
         /// </summary>
         public static void SetRowInvariantDecode(bool enabled) => TSGgml_SetRowInvariantDecode(enabled ? 1 : 0);
 

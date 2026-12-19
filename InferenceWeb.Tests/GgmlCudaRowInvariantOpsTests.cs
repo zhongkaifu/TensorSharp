@@ -1,0 +1,400 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// https://github.com/zhongkaifu/TensorSharp
+//
+// This file is part of TensorSharp.
+//
+// TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using TensorSharp;
+using TensorSharp.GGML;
+using TensorSharp.Graph;
+using Xunit;
+using Xunit.Abstractions;
+using Half = System.Half;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// With ggml_cuda's row-invariant steps on (TS_GGML_ROW_INVARIANT_DECODE=1), the ops of a verify window compute each of its
+/// rows as the one-row decode step at that position computes it, bit for bit: a weight product's column beside 1 to 15 others (every block format and float weights, rows of 1,024 to
+/// 4,096 values), a token's routed experts beside other tokens, and a window row's attention against the decode row's (its own
+/// 256-key bucket, its own causal mask), across a bucket edge. ggml-cuda picks a product's kernel by its columns (one-column
+/// mat-vec; a mat-vec of two warps from five columns; few-row MMQ from three to six columns of 2,048-value rows; MMQ or cuBLAS
+/// past eight), a token's experts by the tokens (the one-token mat-vec, a warp a token beside others) and an attention's tiles
+/// and key splits by its query rows, and each rounds its sums its own way; a float weight's one-column product fused with
+/// its gate and activation rounds unlike the unfused chain. (A40, ggml v1.3.0: every type parted at some width before.)
+/// </summary>
+public sealed class GgmlCudaRowInvariantOpsTests
+{
+    private const int M = 256;
+    private readonly ITestOutputHelper _output;
+
+    public GgmlCudaRowInvariantOpsTests(ITestOutputHelper output) => _output = output;
+
+    private static readonly int[] Widths = { 2, 3, 4, 5, 6, 7, 8, 9, 12, 16 };
+
+    /// <summary>ggml type, block values, block bytes, and where its fp16 scales sit in a block (each set to a small value);
+    /// float types have no blocks (0).</summary>
+    public static IEnumerable<object[]> Types() => new[]
+    {
+        new object[] { "F32", 0, 1, 4, Array.Empty<int>() },
+        new object[] { "F16", 1, 1, 2, Array.Empty<int>() },
+        new object[] { "BF16", 30, 1, 2, Array.Empty<int>() },
+        new object[] { "Q4_0", 2, 32, 18, new[] { 0 } },
+        new object[] { "Q5_0", 6, 32, 22, new[] { 0 } },
+        new object[] { "Q8_0", 8, 32, 34, new[] { 0 } },
+        new object[] { "Q2_K", 10, 256, 84, new[] { 80, 82 } },
+        new object[] { "Q3_K", 11, 256, 110, new[] { 108 } },
+        new object[] { "Q4_K", 12, 256, 144, new[] { 0, 2 } },
+        new object[] { "Q5_K", 13, 256, 176, new[] { 0, 2 } },
+        new object[] { "Q6_K", 14, 256, 210, new[] { 208 } },
+        new object[] { "IQ4_NL", 20, 32, 18, new[] { 0 } },
+        new object[] { "IQ3_S", 21, 256, 110, new[] { 0 } },
+        new object[] { "IQ4_XS", 23, 256, 136, new[] { 0 } },
+    };
+
+    private static byte[] Weights(int type, int blockValues, int blockBytes, int[] scaleOffsets, Random rng, long values)
+    {
+        if (type is 0 or 1 or 30)
+        {
+            var raw = new byte[values * blockBytes];
+            for (long i = 0; i < values; i++)
+            {
+                float v = (float)((rng.NextDouble() * 2 - 1) * 0.05);
+                switch (type)
+                {
+                    case 0: BitConverter.TryWriteBytes(raw.AsSpan((int)(i * 4)), v); break;
+                    case 1: BitConverter.TryWriteBytes(raw.AsSpan((int)(i * 2)), BitConverter.HalfToUInt16Bits((Half)v)); break;
+                    default: BitConverter.TryWriteBytes(raw.AsSpan((int)(i * 2)), (ushort)(BitConverter.SingleToUInt32Bits(v) >> 16)); break;
+                }
+            }
+            return raw;
+        }
+        var w = new byte[values / blockValues * blockBytes];
+        rng.NextBytes(w);
+        for (long b = 0; b < w.Length / blockBytes; b++)
+            foreach (int o in scaleOffsets)
+            {
+                ushort bits = BitConverter.HalfToUInt16Bits((Half)(0.002 + 0.004 * rng.NextDouble()));
+                w[b * blockBytes + o] = (byte)bits;
+                w[b * blockBytes + o + 1] = (byte)(bits >> 8);
+            }
+        return w;
+    }
+
+    private static float[] Activations(Random rng, int count)
+    {
+        var x = new float[count];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+        return x;
+    }
+
+    private static float[] Product(int type, byte[] w, int k, float[] x, int n)
+    {
+        IntPtr wp = Marshal.AllocHGlobal(w.Length), xp = Marshal.AllocHGlobal(x.Length * sizeof(float));
+        try
+        {
+            Marshal.Copy(w, 0, wp, w.Length);
+            Marshal.Copy(x, 0, xp, x.Length);
+            var b = new GraphProgramBuilder(record: true);
+            int wl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, M }, wp, w.Length);
+            int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, stackalloc long[] { k, n }, xp, (long)x.Length * sizeof(float));
+            b.Output(b.Op(GraphOp.MulMat, wl, xl), (long)M * n);
+            using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Cuda).Compile(b.ToProgram(replayable: false, reorder: false));
+            Assert.True(plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty), plan.LastError);
+            return (float[])plan.Outputs[0].Clone();
+        }
+        finally
+        {
+            foreach (IntPtr p in new[] { wp, xp })
+            {
+                GgmlBasicOps.InvalidateHostBuffer(p);
+                Marshal.FreeHGlobal(p);
+            }
+        }
+    }
+
+    /// <summary>Column j of a product of 2 to 16 columns is the product of column j alone, bit for bit, for rows of 1,024,
+    /// 2,048 and 4,096 values.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [MemberData(nameof(Types))]
+    public void ProductColumnsAreTheirOneColumnProducts(string name, int type, int blockValues, int blockBytes, int[] scaleOffsets)
+    {
+        using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
+        using IDisposable invariant = RowInvariantGgmlCuda.On();
+        var failures = new List<string>();
+        foreach (int k in new[] { 1024, 2048, 4096 })
+        {
+            var rng = new Random(9100 + type * 7 + k);
+            byte[] w = Weights(type, blockValues, blockBytes, scaleOffsets, rng, (long)k * M);
+            float[] x = Activations(rng, k * Widths[^1]);
+            var alone = new float[Widths[^1]][];
+            for (int j = 0; j < alone.Length; j++) alone[j] = Product(type, w, k, x.AsSpan(j * k, k).ToArray(), 1);
+            var apart = new List<string>();
+            foreach (int n in Widths)
+            {
+                float[] wide = Product(type, w, k, x.AsSpan(0, k * n).ToArray(), n);
+                int differ = 0;
+                double worst = 0;
+                for (int j = 0; j < n; j++)
+                {
+                    if (wide.AsSpan(j * M, M).SequenceEqual(alone[j])) continue;
+                    differ++;
+                    for (int m = 0; m < M; m++) worst = Math.Max(worst, Math.Abs(wide[j * M + m] - alone[j][m]));
+                }
+                if (differ > 0) apart.Add($"{n} ({differ} col, {worst:E1})");
+            }
+            string line = $"{name} K={k}: " + (apart.Count == 0 ? "every width the one-column bits" : "apart at " + string.Join(", ", apart));
+            _output.WriteLine(line);
+            if (apart.Count > 0) failures.Add(line);
+        }
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
+    private const int Experts = 16, Used = 4;
+
+    private static float[] ExpertProduct(int type, byte[] w, int k, float[] x, bool perRoute, int[] ids, int n)
+    {
+        IntPtr wp = Marshal.AllocHGlobal(w.Length), xp = Marshal.AllocHGlobal(x.Length * sizeof(float)),
+            ip = Marshal.AllocHGlobal(ids.Length * sizeof(int));
+        try
+        {
+            Marshal.Copy(w, 0, wp, w.Length);
+            Marshal.Copy(x, 0, xp, x.Length);
+            Marshal.Copy(ids, 0, ip, ids.Length);
+            var b = new GraphProgramBuilder(record: true);
+            int wl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, M, Experts }, wp, w.Length);
+            int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, stackalloc long[] { k, perRoute ? Used : 1, n }, xp, (long)x.Length * sizeof(float));
+            int il = b.Leaf(GraphLeafRole.Weight, GraphFormat.I32, stackalloc long[] { Used, n }, ip, (long)ids.Length * sizeof(int));
+            b.Output(b.Op(GraphOp.MulMatId, [wl, xl, il]), (long)M * Used * n);
+            using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Cuda).Compile(b.ToProgram(replayable: false, reorder: false));
+            Assert.True(plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty), plan.LastError);
+            return (float[])plan.Outputs[0].Clone();
+        }
+        finally
+        {
+            foreach (IntPtr p in new[] { wp, xp, ip })
+            {
+                GgmlBasicOps.InvalidateHostBuffer(p);
+                Marshal.FreeHGlobal(p);
+            }
+        }
+    }
+
+    /// <summary>A token's routed experts (four of sixteen; one input a token, as gate and up read, or one a route, as down
+    /// reads) beside 1 to 15 other tokens are its experts alone, bit for bit.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [MemberData(nameof(Types))]
+    public void ExpertRowsAreTheirOneRowProducts(string name, int type, int blockValues, int blockBytes, int[] scaleOffsets)
+    {
+        using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
+        using IDisposable invariant = RowInvariantGgmlCuda.On();
+        var failures = new List<string>();
+        foreach (int k in new[] { 1024, 2048 })
+            foreach (bool perRoute in new[] { false, true })
+            {
+                var rng = new Random(7300 + type * 7 + k + (perRoute ? 1 : 0));
+                byte[] w = Weights(type, blockValues, blockBytes, scaleOffsets, rng, (long)k * M * Experts);
+                int inputs = perRoute ? Used : 1, tokens = Widths[^1];
+                float[] x = Activations(rng, k * inputs * tokens);
+                var ids = new int[Used * tokens];
+                for (int t = 0; t < tokens; t++)
+                    for (int r = 0; r < Used; r++)
+                        ids[t * Used + r] = (t * 5 + r * 3 + rng.Next(2)) % Experts;
+                var alone = new float[tokens][];
+                for (int t = 0; t < tokens; t++)
+                    alone[t] = ExpertProduct(type, w, k, x.AsSpan(t * k * inputs, k * inputs).ToArray(), perRoute, ids.AsSpan(t * Used, Used).ToArray(), 1);
+                var apart = new List<string>();
+                foreach (int n in Widths)
+                {
+                    float[] wide = ExpertProduct(type, w, k, x.AsSpan(0, k * inputs * n).ToArray(), perRoute, ids.AsSpan(0, Used * n).ToArray(), n);
+                    int differ = 0;
+                    double worst = 0;
+                    for (int t = 0; t < n; t++)
+                    {
+                        if (wide.AsSpan(t * Used * M, Used * M).SequenceEqual(alone[t])) continue;
+                        differ++;
+                        for (int m = 0; m < Used * M; m++) worst = Math.Max(worst, Math.Abs(wide[t * Used * M + m] - alone[t][m]));
+                    }
+                    if (differ > 0) apart.Add($"{n} ({differ} tok, {worst:E1})");
+                }
+                string line = $"{name} experts K={k}{(perRoute ? " per-route input" : "")}: " +
+                    (apart.Count == 0 ? "every width the one-token bits" : "apart at " + string.Join(", ", apart));
+                _output.WriteLine(line);
+                if (apart.Count > 0) failures.Add(line);
+            }
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
+    /// <summary>silu(gate · x) * (up · x) of one column as ggml-cuda fuses it (one mat-vec launch computing both products and
+    /// the activation) is the unfused chain's (the two products' outputs kept, so nothing fuses), and the first column of a
+    /// four-column chain, bit for bit; the same for one token's routed experts.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [MemberData(nameof(Types))]
+    public void FusedGateUpActivationIsTheUnfusedChain(string name, int type, int blockValues, int blockBytes, int[] scaleOffsets)
+    {
+        using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
+        using IDisposable invariant = RowInvariantGgmlCuda.On();
+        const int k = 2048;
+        var rng = new Random(5100 + type);
+        byte[] gate = Weights(type, blockValues, blockBytes, scaleOffsets, rng, (long)k * M * Experts);
+        byte[] up = Weights(type, blockValues, blockBytes, scaleOffsets, rng, (long)k * M * Experts);
+        float[] x = Activations(rng, k * 4);
+        int[] ids = { 3, 7, 11, 14, 1, 5, 9, 12, 0, 2, 4, 6, 8, 10, 13, 15 };
+        var lines = new List<string>();
+        foreach (bool experts in new[] { false, true })
+        {
+            float[] fused = Chain(experts, 1, keepProducts: false), unfused = Chain(experts, 1, keepProducts: true), wide = Chain(experts, 4, keepProducts: false);
+            int width = experts ? Used * M : M;
+            bool sameUnfused = fused.AsSpan(0, width).SequenceEqual(unfused.AsSpan(0, width));
+            bool sameWide = fused.AsSpan(0, width).SequenceEqual(wide.AsSpan(0, width));
+            lines.Add($"{name}{(experts ? " experts" : "")}: fused one column {(sameUnfused ? "=" : "!=")} unfused, {(sameWide ? "=" : "!=")} column 0 of four");
+        }
+        _output.WriteLine(string.Join("; ", lines));
+        Assert.DoesNotContain(lines, l => l.Contains("!="));
+
+        float[] Chain(bool experts, int n, bool keepProducts)
+        {
+            var handles = new List<IntPtr>();
+            IntPtr Pin(byte[] bytes)
+            {
+                IntPtr p = Marshal.AllocHGlobal(bytes.Length);
+                Marshal.Copy(bytes, 0, p, bytes.Length);
+                handles.Add(p);
+                return p;
+            }
+            try
+            {
+                byte[] xb = new byte[k * n * sizeof(float)];
+                Buffer.BlockCopy(x, 0, xb, 0, xb.Length);
+                byte[] ib = new byte[Used * n * sizeof(int)];
+                Buffer.BlockCopy(ids, 0, ib, 0, ib.Length);
+                var b = new GraphProgramBuilder(record: true);
+                int g, u;
+                int xl = b.Leaf(GraphLeafRole.Weight, GraphFormat.F32, experts ? new long[] { k, 1, n } : new long[] { k, n }, Pin(xb), xb.Length);
+                if (experts)
+                {
+                    int il = b.Leaf(GraphLeafRole.Weight, GraphFormat.I32, stackalloc long[] { Used, n }, Pin(ib), ib.Length);
+                    int gl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, M, Experts }, Pin(gate), gate.Length);
+                    int ul = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, M, Experts }, Pin(up), up.Length);
+                    g = b.Op(GraphOp.MulMatId, [gl, xl, il]);
+                    u = b.Op(GraphOp.MulMatId, [ul, xl, il]);
+                }
+                else
+                {
+                    int gl = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, M }, Pin(gate), (long)k * M / Math.Max(1, blockValues) * blockBytes);
+                    int ul = b.Leaf(GraphLeafRole.Weight, type, stackalloc long[] { k, M }, Pin(up), (long)k * M / Math.Max(1, blockValues) * blockBytes);
+                    g = b.Op(GraphOp.MulMat, gl, xl);
+                    u = b.Op(GraphOp.MulMat, ul, xl);
+                }
+                long count = (long)M * (experts ? Used : 1) * n;
+                b.Output(b.Op(GraphOp.SwigluSplit, g, u), count);
+                if (keepProducts)
+                {
+                    b.Output(g, count);
+                    b.Output(u, count);
+                }
+                using IGraphPlan plan = GgmlGraphExecutor.For(GgmlBackendType.Cuda).Compile(b.ToProgram(replayable: false, reorder: false));
+                Assert.True(plan.Run(ReadOnlySpan<int>.Empty, ReadOnlySpan<IntPtr>.Empty, ReadOnlySpan<long>.Empty), plan.LastError);
+                return (float[])plan.Outputs[0].Clone();
+            }
+            finally
+            {
+                foreach (IntPtr p in handles)
+                {
+                    GgmlBasicOps.InvalidateHostBuffer(p);
+                    Marshal.FreeHGlobal(p);
+                }
+            }
+        }
+    }
+
+    private const int Capacity = 1024, Bucket = 256;
+
+    /// <summary>A verify window's attention rows (its queries over the cache window of its last row's bucket, a causal mask)
+    /// are the decode rows' (one query over its own bucket's window), bit for bit: windows of 2 to 16 rows at positions inside
+    /// a bucket and across its edge, head dims 128, 256 and 512, GQA groups 2 to 8, F16 caches.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(256, 8, 2)]
+    [InlineData(256, 16, 2)]
+    [InlineData(128, 16, 2)]
+    [InlineData(128, 8, 4)]
+    [InlineData(512, 8, 2)]
+    public unsafe void AttentionWindowRowsAreTheirDecodeRows(int headDim, int heads, int kvHeads)
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        using IDisposable invariant = RowInvariantGgmlCuda.On();
+        var rng = new Random(headDim * 31 + heads);
+        var kCache = new Half[kvHeads * Capacity * headDim];
+        var vCache = new Half[kCache.Length];
+        for (int i = 0; i < kCache.Length; i++)
+        {
+            kCache[i] = (Half)(2 * rng.NextSingle() - 1);
+            vCache[i] = (Half)(2 * rng.NextSingle() - 1);
+        }
+        float scale = 1f / MathF.Sqrt(headDim);
+        var failures = new List<string>();
+        foreach (int start in new[] { 100, 250, 509 })
+            foreach (int n in new[] { 2, 3, 4, 5, 8, 9, 16 })
+            {
+                float[] q = Activations(rng, headDim * heads * n);
+                int window = (start + n + Bucket - 1) / Bucket * Bucket;
+                float[] wide = Attend(q, n, start, window);
+                int differ = 0;
+                double worst = 0;
+                for (int r = 0; r < n; r++)
+                {
+                    int own = (start + r + 1 + Bucket - 1) / Bucket * Bucket;
+                    float[] row = Attend(q.AsSpan(r * headDim * heads, headDim * heads).ToArray(), 1, start + r, own);
+                    if (wide.AsSpan(r * headDim * heads, headDim * heads).SequenceEqual(row)) continue;
+                    differ++;
+                    for (int i = 0; i < row.Length; i++) worst = Math.Max(worst, Math.Abs(wide[r * headDim * heads + i] - row[i]));
+                }
+                if (differ > 0) failures.Add($"d{headDim} h{heads}/{kvHeads} {n} rows at {start}: {differ} rows apart (largest {worst:E1})");
+            }
+        // One row over a wider window than its own bucket (the keys past it masked): the same bits as over its own?
+        foreach (int position in new[] { 255, 300, 511 })
+        {
+            float[] q = Activations(rng, headDim * heads);
+            int own = (position + 1 + Bucket - 1) / Bucket * Bucket;
+            float[] alone = Attend(q, 1, position, own), wider = Attend(q, 1, position, own + Bucket);
+            _output.WriteLine($"d{headDim} h{heads}/{kvHeads} one row at {position}: window {own + Bucket} " +
+                (alone.AsSpan().SequenceEqual(wider) ? "the same bits as" : "rounds apart from") + $" its own {own}");
+        }
+        _output.WriteLine($"d{headDim} h{heads}/{kvHeads}: " + (failures.Count == 0 ? "every window row the decode row's bits" : string.Join("; ", failures)));
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+
+        // Rows [start, start + rows) of one sequence: queries [headDim, heads, rows] over the cache window [0, window).
+        float[] Attend(float[] q, int rows, int start, int window)
+        {
+            var mask = new Half[window * rows];
+            for (int r = 0; r < rows; r++)
+                for (int c = 0; c < window; c++)
+                    mask[r * window + c] = c <= start + r ? (Half)0f : Half.NegativeInfinity;
+            var output = new float[headDim * heads * rows];
+            using var graph = new GgmlGraph(64, replayable: true);
+            int Input(int type, long bytes, params long[] shape) => graph.Leaf(GgmlLeafRole.Input, type, shape, nint.Zero, bytes);
+            int qi = Input(GgmlType.F32, q.LongLength * sizeof(float), headDim, heads, rows, 1);
+            int ki = Input(GgmlType.F16, kCache.LongLength * sizeof(ushort), headDim, Capacity, kvHeads, 1);
+            int vi = Input(GgmlType.F16, vCache.LongLength * sizeof(ushort), headDim, Capacity, kvHeads, 1);
+            int mi = Input(GgmlType.F16, mask.LongLength * sizeof(ushort), window, rows, 1, 1);
+            int qp = graph.Op(GgmlGraphOp.Permute, stackalloc[] { qi }, stackalloc long[] { 0, 2, 1, 3 });
+            int kw = graph.Op(GgmlGraphOp.KvWindow, stackalloc[] { ki },
+                stackalloc long[] { headDim, Capacity, kvHeads, 0, window, GgmlType.F16, rows, heads / kvHeads });
+            int vw = graph.Op(GgmlGraphOp.KvWindow, stackalloc[] { vi },
+                stackalloc long[] { headDim, Capacity, kvHeads, 0, window, GgmlType.F16, rows, heads / kvHeads });
+            int fa = graph.Op(GgmlGraphOp.FlashAttnExt, stackalloc[] { qp, kw, vw, mi }, stackalloc long[] { 10 }, stackalloc[] { scale });
+            fixed (float* qd = q, od = output)
+            fixed (Half* kd = kCache, vd = vCache, md = mask)
+            {
+                graph.Output(fa, (nint)od, output.LongLength * sizeof(float));
+                Assert.True(graph.Run(new[] { qi, ki, vi, mi }, new nint[] { (nint)qd, (nint)kd, (nint)vd, (nint)md },
+                    new[] { q.LongLength * sizeof(float), kCache.LongLength * sizeof(ushort), vCache.LongLength * sizeof(ushort), mask.LongLength * sizeof(ushort) }),
+                    GgmlBasicOps.LastNativeError());
+            }
+            return output;
+        }
+    }
+}

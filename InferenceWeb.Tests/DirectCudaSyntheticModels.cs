@@ -485,6 +485,10 @@ internal sealed class Qwen35DenseSyntheticModelBuilder
     {
         x.Type = GateProjectionType is { } gate && (x.Name.EndsWith("ssm_alpha.weight", StringComparison.Ordinal)
             || x.Name.EndsWith("ssm_beta.weight", StringComparison.Ordinal)) ? gate : WeightType;
+        // Block formats the writer does not quantize itself (K-quants, IQ4_XS): ggml's quantizer, rows of whole blocks.
+        if (x.Type is not (GgmlType.F32 or GgmlType.F16 or GgmlType.BF16 or GgmlType.Q8_0) && x.Data != null)
+            return new Tensor { Name = x.Name, Dims = x.Dims, Type = x.Type,
+                RawBlocks = Dsv41SyntheticModelBuilder.Encode((int)x.Type, x.Data, (int)x.Dims[0]) };
         return x;
     }
 }
