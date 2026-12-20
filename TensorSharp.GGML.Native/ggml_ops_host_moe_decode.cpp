@@ -333,6 +333,27 @@ namespace tsg
             return s_on;
         }
 
+        // How long a decode team worker spins for the next layer before it sleeps. TS_HOST_MOE_SPIN_US overrides (0: sleep at
+        // once). Default: 0 on Apple (the cores and the GPU share the package's power; see worker_loop), 2 ms elsewhere - past
+        // the accelerator segment between two host layers of a decode step (about 0.5 ms on an RTX A5000), so a team stays
+        // hot through a token's host layers and sleeps once a step ends.
+        std::int64_t host_moe_decode_spin_ns()
+        {
+            static const std::int64_t s_ns = []() -> std::int64_t {
+                if (const char* e = std::getenv("TS_HOST_MOE_SPIN_US"))
+                {
+                    const long long us = std::atoll(e);
+                    return us > 0 ? static_cast<std::int64_t>(us) * 1000 : 0;
+                }
+#if defined(__APPLE__)
+                return 0;
+#else
+                return 2'000'000;
+#endif
+            }();
+            return s_ns;
+        }
+
         void run_job(DecodeJob& j, bool worker)
         {
             if (worker && kernel_timing())
@@ -448,12 +469,33 @@ namespace tsg
                         continue;
                     }
 
+                    // Where the accelerator does not share the package's power with these cores (a discrete GPU), wait
+                    // for the next layer spinning for a while before sleeping (host_moe_decode_spin_ns). A team that slept
+                    // through the accelerator segment between two host layers ran its next layer at about twice the time:
+                    // Qwen4-35B-A3B on a Xeon Gold 6342 (7 threads), one layer's 8 routes took 346 us back to back and 634 us
+                    // with 500 us of sleep between calls - the gap a decode step's GPU segment leaves - and 755 us a layer in
+                    // the server, so 17 host layers decoded at 41 tok/s where llama.cpp's spinning OpenMP team ran 59.
+                    if (spin_ns_ > 0)
+                    {
+                        const std::int64_t until = now_ns() + spin_ns_;
+                        bool next = false;
+                        do
+                        {
+                            for (int i = 0; i < 32 && !next; ++i)
+                            {
+                                next = stop_.load(std::memory_order_acquire) || gen_.load(std::memory_order_acquire) != seen;
+                                if (!next) spin_pause();
+                            }
+                        } while (!next && now_ns() < until);
+                        if (next) continue;
+                    }
+
                     // Sleep until the next layer. Parked threads - spinning, or
                     // even idling in WFE - cost the accelerator its clock: on an
                     // M5 Pro either one took the segments between layers from
                     // 38.6 to 59-62 ms a token, far more than the ~80 us wake-up
-                    // saves. So the team sleeps, and late wakers just take fewer
-                    // chunks (see run_phase).
+                    // saves. So the team sleeps there (no spin by default on
+                    // Apple), and late wakers just take fewer chunks (see run_phase).
                     std::unique_lock<std::mutex> lock(mu_);
                     sleepers_.fetch_add(1, std::memory_order_seq_cst);
                     cv_.wait(lock, [&] {
@@ -465,6 +507,7 @@ namespace tsg
             }
 
             std::vector<std::thread> threads_;
+            const std::int64_t spin_ns_ = host_moe_decode_spin_ns();
             std::mutex mu_;
             std::condition_variable cv_;
             alignas(128) std::atomic<std::uint64_t> gen_{0};
