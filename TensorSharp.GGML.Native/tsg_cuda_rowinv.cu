@@ -206,6 +206,76 @@ namespace tsg_rowinv_mmvq
 
 namespace tsg_rowinv_attention
 {
+    namespace
+    {
+        // The window's rows that may read view v: the views ending below the window's last bucket are read by every row but
+        // the last (whose one-row step's window ends where the window does), the views starting past the window's first
+        // band bucket by every row but the first (whose one-row step's window starts where the window does).
+        __host__ __device__ inline bool may_read(const view& v, std::int64_t keys, std::int64_t row, std::int64_t count)
+        {
+            return (v.end == keys || row < count - 1) && (v.start == 0 || row > 0);
+        }
+
+        // Row r's view (its index in views[]): its last finite key (its position, relative to the window's first cell) c picks
+        // the end, its one-row step's bucket, and with a band the start, the bucket at or below c - band. A row whose view
+        // is not one it was computed over (none finite, a mask of another rule) keeps the window's view.
+        __global__ void pick_views(const half* __restrict__ mask, const std::int64_t mask_row, float* __restrict__ dst,
+                                   const std::int64_t row_floats, const std::int64_t count, const std::int64_t keys,
+                                   const std::int64_t bucket, const std::int64_t band, const view v1, const view v2,
+                                   const view v3, const int nviews)
+        {
+            const std::int64_t r = blockIdx.x;
+            const auto* m = reinterpret_cast<const unsigned short*>(mask + r * mask_row);
+            int last = -1;
+            for (std::int64_t c = threadIdx.x; c < keys; c += blockDim.x)
+                if (m[c] != 0xFC00u) last = static_cast<int>(c);   // finite (F16 -inf is 0xFC00)
+            __shared__ int best;
+            if (threadIdx.x == 0) best = -1;
+            __syncthreads();
+            atomicMax(&best, last);
+            __syncthreads();
+            const std::int64_t c = best;
+            if (c < 0) return;
+            const view all[kMaxViews] = { { 0, keys }, v1, v2, v3 };
+            std::int64_t low_end = keys, high_start = 0;
+            for (int v = 1; v < nviews; ++v)
+            {
+                if (all[v].end < keys) low_end = all[v].end;
+                if (all[v].start > 0) high_start = all[v].start;
+            }
+            const view own = { high_start > 0 && c - band >= bucket ? high_start : 0, low_end < keys && c + 1 <= low_end ? low_end : keys };
+            int pick = 0;
+            for (int v = 1; v < nviews; ++v)
+                if (all[v].start == own.start && all[v].end == own.end && may_read(all[v], keys, r, count)) pick = v;
+            if (pick == 0) return;
+            const float* from = dst + (pick * count + r) * row_floats;
+            float* to = dst + r * row_floats;
+            for (std::int64_t i = threadIdx.x; i < row_floats; i += blockDim.x) to[i] = from[i];
+        }
+    }
+
+    int views(const rows& r, std::int64_t keys, view (&out)[kMaxViews])
+    {
+        int n = 0;
+        out[n++] = { 0, keys };
+        const std::int64_t s = r.bucket;
+        // The window's first cell is a multiple of the bucket, so its rows' one-row windows end at a multiple of it (or the
+        // window's end) and start at one; a window of more rows than a bucket would reach past the next one.
+        if (s <= 0 || r.count < 2 || r.count > s || keys <= 0) return n;
+        const std::int64_t low_end = (keys - 1) / s * s;
+        const std::int64_t high_start = r.band > 0 && s < keys ? s : 0;
+        if (low_end > 0) out[n++] = { 0, low_end };
+        if (high_start > 0) out[n++] = { high_start, keys };
+        if (high_start > 0 && low_end > high_start) out[n++] = { high_start, low_end };
+        return n;
+    }
+
+    std::int64_t result_rows(const rows& r, std::int64_t keys)
+    {
+        view v[kMaxViews];
+        return r.count * views(r, keys, v);
+    }
+
     std::size_t extra_bytes(ggml_backend_t backend, const ggml_tensor* proto)
     {
         const auto* context = static_cast<const ggml_backend_cuda_context*>(backend->context);
@@ -230,27 +300,53 @@ namespace tsg_rowinv_attention
         const auto* d = static_cast<const tsg_dsv4_fused_desc*>(params.userdata);
         const auto* a = static_cast<const rows*>(d->object);
         ggml_tensor* q = dst->src[0];
+        ggml_tensor* k = dst->src[1];
+        ggml_tensor* v = dst->src[2];
         ggml_tensor* mask = dst->src[3];
+        const std::int64_t keys = k->ne[1];
+        view all[kMaxViews];
+        const int nviews = views(*a, keys, all);
         const std::size_t row_bytes = ggml_nbytes(a->proto);
-        for (std::int64_t r = 0; r < a->count; ++r)
+        // Every view a row may read, in order (view 0 for every row first): an attention's F16 copies of K and V go past its
+        // own result, over results computed after it.
+        for (int w = 0; w < nviews; ++w)
+            for (std::int64_t r = 0; r < a->count; ++r)
+            {
+                if (!may_read(all[w], keys, r, a->count)) continue;
+                const view& kv = all[w];
+                ggml_tensor qr = *q;
+                qr.ne[1] = 1;
+                qr.data = static_cast<char*>(q->data) + r * q->nb[1];
+                ggml_tensor mr = *mask;
+                if (kv.start != 0 || kv.end != keys) mr.ne[0] = kv.end - kv.start;   // the one-row step's mask is its keys wide
+                mr.ne[1] = 1;
+                mr.data = static_cast<char*>(mask->data) + r * mask->nb[1] + kv.start * mask->nb[0];
+                ggml_tensor kr = *k;
+                kr.ne[1] = kv.end - kv.start;
+                kr.data = static_cast<char*>(k->data) + kv.start * k->nb[1];
+                ggml_tensor vr = *v;
+                vr.ne[1] = kv.end - kv.start;
+                vr.data = static_cast<char*>(v->data) + kv.start * v->nb[1];
+                ggml_tensor fa = *a->proto;
+                fa.src[0] = &qr;
+                fa.src[1] = kv.start == 0 && kv.end == keys ? k : &kr;
+                fa.src[2] = kv.start == 0 && kv.end == keys ? v : &vr;
+                fa.src[3] = &mr;
+                fa.src[4] = dst->src[4];
+                fa.data = static_cast<char*>(dst->data) + (w * a->count + r) * row_bytes;
+                fa.buffer = dst->buffer;
+                fa.view_src = nullptr;
+                fa.view_offs = 0;
+                ggml_cuda_flash_attn_ext(*context, &fa);
+            }
+        if (nviews > 1)
         {
-            ggml_tensor qr = *q;
-            qr.ne[1] = 1;
-            qr.data = static_cast<char*>(q->data) + r * q->nb[1];
-            ggml_tensor mr = *mask;
-            mr.ne[1] = 1;
-            mr.data = static_cast<char*>(mask->data) + r * mask->nb[1];
-            ggml_tensor fa = *a->proto;
-            fa.src[0] = &qr;
-            fa.src[1] = dst->src[1];
-            fa.src[2] = dst->src[2];
-            fa.src[3] = &mr;
-            fa.src[4] = dst->src[4];
-            fa.data = static_cast<char*>(dst->data) + r * row_bytes;
-            fa.buffer = dst->buffer;
-            fa.view_src = nullptr;
-            fa.view_offs = 0;
-            ggml_cuda_flash_attn_ext(*context, &fa);
+            const std::int64_t row_floats = static_cast<std::int64_t>(row_bytes / sizeof(float));
+            const view none{};
+            pick_views<<<static_cast<unsigned>(a->count), 256, 0, context->stream()>>>(
+                static_cast<const half*>(mask->data), static_cast<std::int64_t>(mask->nb[1] / sizeof(half)),
+                static_cast<float*>(dst->data), row_floats, a->count, keys, a->bucket, a->band,
+                nviews > 1 ? all[1] : none, nviews > 2 ? all[2] : none, nviews > 3 ? all[3] : none, nviews);
         }
         CUDA_CHECK(cudaGetLastError());
     }

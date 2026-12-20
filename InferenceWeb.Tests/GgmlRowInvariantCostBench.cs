@@ -27,8 +27,10 @@ namespace InferenceWeb.Tests;
 /// <summary>
 /// A measurement, not a gate (Category=Bench; runs only with TS_ROWINV_BENCH=1): the time of a one-row decode step and of
 /// verify windows of 2 to 16 rows on ggml_cuda with ggml_cuda's row-invariant steps off and on, on a synthetic dense
-/// Qwen3.5 of realistic widths (Q4_K, 2,048 wide, 16 layers), or a real GGUF (TS_ROWINV_BENCH_MODEL). Arms alternate (off,
-/// on, on, off), each a fresh model. TS_ROWINV_BENCH_LAYERS / _WIDTH / _FF / _TYPE (Q4_K, Q8_0, BF16) size the synthetic one.
+/// Qwen3.5 of realistic widths (Q4_K, 2,048 wide, 16 layers), or a real GGUF (TS_ROWINV_BENCH_MODEL), after a prompt of
+/// TS_ROWINV_BENCH_PROMPT tokens (512), windows of TS_ROWINV_BENCH_WIDTHS rows (2,4,8,16). Arms alternate (off, on, on, off),
+/// each a fresh model. TS_ROWINV_BENCH_LAYERS / _WIDTH
+/// / _FF / _TYPE (Q4_K, Q8_0, BF16) size the synthetic one.
 /// </summary>
 public sealed class GgmlRowInvariantCostBench : IDisposable
 {
@@ -63,8 +65,12 @@ public sealed class GgmlRowInvariantCostBench : IDisposable
                 Layers = layers, UntiedOutput = true, Width = width, Ff = ff, WeightType = type, SsmVHeads = 16,
                 GateProjectionType = type == GgmlType.BF16 ? null : GgmlType.Q8_0,
             }.Write(Path.Combine(_dir, "bench.gguf"));
-        const int prompt = 512, decodeSteps = 48, verifies = 24;
-        int[] widths = { 2, 4, 8, 16 };
+        // TS_ROWINV_BENCH_PROMPT: the prompt the steps follow (default 512; a long one weighs the attention's keys).
+        int prompt = Env("TS_ROWINV_BENCH_PROMPT", 512);
+        const int decodeSteps = 48, verifies = 24;
+        // TS_ROWINV_BENCH_WIDTHS: the verify widths (default 2,4,8,16).
+        int[] widths = (Environment.GetEnvironmentVariable("TS_ROWINV_BENCH_WIDTHS") is { Length: > 0 } ws ? ws : "2,4,8,16")
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(int.Parse).ToArray();
         var results = new Dictionary<string, List<double>>();
         // TS_ROWINV_BENCH_ARMS: the arms in order (default off,on,on,off); one arm a process where a second load of the model
         // does not fit beside the first's leftovers.

@@ -691,8 +691,8 @@ namespace
     /// 1.60 ms a step). A step of several rows computes each row with the one-row step's arithmetic: a quantized matrix's
     /// rows in ggml's own product up to its one-layout width (mat_vec_columns), past it in one pass with the one-column
     /// mat-vec's arithmetic (tsg_rowinv.h); a float matrix's rows on the broadcast axis; each token's experts as one-token
-    /// routes in one product (experts_product); each attention row as ggml's one-row flash attention over the step's window
-    /// (tsg_rowinv.h; a row over a wider window, the keys past its own bucket masked, is the same bits). That costs a verify
+    /// routes in one product (experts_product); each attention row as ggml's one-row flash attention over the keys its
+    /// one-row step reads (tsg_rowinv.h: ggml-cuda splits a row's keys by the keys it is given). That costs a verify
     /// window more past the one-layout width, where ggml takes tensor-core kernels: the same model's windows of 2 / 4 / 8 /
     /// 16 rows ran in 1.80 / 2.63 / 4.38 / 9.8 ms against 1.75 / 1.96 / 2.16 / 3.2. Only a decoder's decode steps and verify
     /// windows take this (TSGgml_GraphRowSteps, row_invariant): prompt chunks, diffusion and vision networks, speech heads and
@@ -2323,9 +2323,9 @@ namespace
                     ggml_flash_attn_ext_set_n_kv_max(fa, static_cast<std::int32_t>(width));
                 return fa;
             };
-            // A row-invariant step's query rows (row_invariant): each row its own one-row attention over the step's window,
-            // as the one-row step at its position attends (keys past its own bucket are masked, which leaves its bits as
-            // they are); ggml-cuda's tiles and key splits follow the query rows. The rows [dv, heads, 1] joined in order.
+            // A row-invariant step's query rows (row_invariant): each row its own one-row attention over the keys the one-row
+            // step at its position reads (the op's RowBucket and RowBand say which: AttentionRowViews), as that step attends;
+            // ggml-cuda's tiles and key splits follow the query rows and the keys. The rows [dv, heads, 1] joined in order.
             if (row_invariant(g) && decode_size(q->ne[1]) && q->ne[3] == 1 && mask != nullptr && mask->ne[1] >= q->ne[1]
                 && mask->ne[2] == 1 && mask->ne[3] == 1 && ipar(a::IP_ROWS_KIND, a::IP_ROWS_KIND_DEFAULT) != kPromptChunkRows)
             {
@@ -2337,12 +2337,15 @@ namespace
                 if (ggml_tensor* proto = attend(q0, m0); inkling_backend() != nullptr && proto->type == GGML_TYPE_F32
                     && tsg_rowinv_attention::supported(graph_backend(g), proto))
                 {
-                    g->rowinv_attentions.push_back({ proto, q->ne[1] });
+                    // How the rows' one-row steps read their keys (GraphOp FlashAttnExt RowBucket, RowBand: AttentionRowViews).
+                    g->rowinv_attentions.push_back({ proto, q->ne[1], std::max<std::int64_t>(ipar(a::IP_ROW_BUCKET, a::IP_ROW_BUCKET_DEFAULT), 0),
+                                                     std::max<std::int64_t>(ipar(a::IP_ROW_BAND, a::IP_ROW_BAND_DEFAULT), 0) });
                     const std::int64_t row_floats = proto->ne[0] * proto->ne[1];
                     const std::int64_t extra_rows = static_cast<std::int64_t>(
                         (tsg_rowinv_attention::extra_bytes(graph_backend(g), proto) + row_floats * sizeof(float) - 1) / (row_floats * sizeof(float)));
+                    const std::int64_t result_rows = tsg_rowinv_attention::result_rows(g->rowinv_attentions.back(), proto->src[1]->ne[1]);
                     ggml_tensor* node = inkling_node(g, tsg_rowinv_attention::kind, GGML_TYPE_F32, proto->ne[0], proto->ne[1],
-                                                     q->ne[1] + extra_rows, 1, { q, proto->src[1], proto->src[2], mask, proto->src[4] });
+                                                     result_rows + extra_rows, 1, { q, proto->src[1], proto->src[2], mask, proto->src[4] });
                     g->inkling_descs.back().cuda_compute = tsg_rowinv_attention::compute;
                     g->inkling_descs.back().object = &g->rowinv_attentions.back();
                     return ggml_view_3d(ctx, node, proto->ne[0], proto->ne[1], q->ne[1], node->nb[1], node->nb[2], 0);

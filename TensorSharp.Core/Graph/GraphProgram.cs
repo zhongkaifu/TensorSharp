@@ -144,6 +144,17 @@ namespace TensorSharp.Graph
         public const long PromptChunk = 1;
     }
 
+    /// <summary>
+    /// How the one-row steps of a row-invariant step's window (<see cref="GraphProgram.RowSteps"/>) read their keys
+    /// (FlashAttnExt's RowBucket and RowBand ip): the window attends cache cells [first, end) for all of its rows, where a
+    /// one-row step at position p attends [first(p), end(p)): end(p) the bucket of <see cref="Bucket"/> cells at or above
+    /// p + 1 (the window's end where that is lower), first(p) 0, or with a sliding window of <see cref="Band"/> cells the bucket
+    /// at or below p - band (0 while p &lt;= band); first is a multiple of <see cref="Bucket"/>. An executor whose attention
+    /// arithmetic follows the keys it reads (ggml-cuda's key splits) attends each row over its one-row step's keys, which a
+    /// row finds from its mask (its last finite key is p). Default (0, 0): every row's one-row step reads the window's keys.
+    /// </summary>
+    public readonly record struct AttentionRowViews(int Bucket, int Band);
+
     /// <summary>A weight held in a quantized block layout (GGUF's formats): what a backend needs to
     /// run a product with it (its resident copy is found by <see cref="CacheKey"/>).</summary>
     public interface IGraphWeight
