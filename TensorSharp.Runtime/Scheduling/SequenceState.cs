@@ -279,6 +279,20 @@ namespace TensorSharp.Runtime.Scheduling
         /// (prefill + any not-yet-decoded generation).</summary>
         public int NumUncomputedTokens => NumTotalTokens - NumComputedTokens;
 
+        /// <summary>Output tokens a preemption took the state of: generated before it, and computed again as prompt rows
+        /// when the sequence is re-admitted (<see cref="PrefillTarget"/>). Zero for a sequence never preempted while it
+        /// decoded.</summary>
+        public int RecomputedOutputTokens { get; private set; }
+
+        /// <summary>
+        /// Where this sequence's prefill ends and its decode begins: its prompt, and after a preemption the output it had
+        /// generated (<see cref="RecomputedOutputTokens"/>). The scheduler prefills up to here; the next token is drawn from
+        /// the logits of the last row. Prefilling only the prompt again had a request preempted while it decoded draw its
+        /// first token again from the prompt's last logits: it started its answer over after the tokens it had streamed,
+        /// over a state that no longer held them.
+        /// </summary>
+        public int PrefillTarget => PromptTokens.Count + RecomputedOutputTokens;
+
         /// <summary>The logits produced by the most recent forward at the
         /// sequence's "current" position. Used by the next step's sampler.</summary>
         public float[]? LastLogits { get; internal set; }
@@ -484,9 +498,13 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>Reset computed-token counter to 0. Called when the
         /// sequence is preempted - its blocks were freed, the next admission
-        /// re-prefills from scratch (with the help of the prefix cache).</summary>
+        /// re-prefills from scratch (with the help of the prefix cache): its prompt
+        /// and the output it had generated (<see cref="PrefillTarget"/>).</summary>
         internal void ResetForPreemption()
         {
+            // Every token it generated is known (streamed or not): re-admission computes them with the prompt, and the next
+            // draw comes from the last one's logits, as it would have without the preemption.
+            RecomputedOutputTokens = OutputTokens.Count;
             NumComputedTokens = 0;
             LastLogits = null;
             PendingDeviceToken = null;

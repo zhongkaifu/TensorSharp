@@ -395,7 +395,7 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 if (!_running.ContainsKey(seq.RequestId)) continue;
                 int promptUncomputed = Math.Max(
-                    0, seq.PromptTokens.Count - seq.NumComputedTokens);
+                    0, seq.PrefillTarget - seq.NumComputedTokens);
                 if (promptUncomputed == 0)
                     decodeSnapshot.Add(seq);
                 else
@@ -453,7 +453,7 @@ namespace TensorSharp.Runtime.Scheduling
                 }
 
                 int promptUncomputed = Math.Max(
-                    0, seq.PromptTokens.Count - seq.NumComputedTokens);
+                    0, seq.PrefillTarget - seq.NumComputedTokens);
                 int cap = GetPrefillCap(
                     noContention, hasActiveDecode, tokenBudget,
                     prefillCandidatesRemaining, soloPrefillCap);
@@ -578,7 +578,7 @@ namespace TensorSharp.Runtime.Scheduling
                         why == null ? string.Empty : $" ({why})");
                 }
 
-                int promptUncomputed = Math.Max(0, seq.PromptTokens.Count - seq.NumComputedTokens);
+                int promptUncomputed = Math.Max(0, seq.PrefillTarget - seq.NumComputedTokens);
                 // Resumed at the prompt's end from a checkpoint that kept the prompt's last logits:
                 // nothing is left to prefill, so its first step is the decode that draws the first
                 // token from those logits and forwards it.
@@ -694,7 +694,7 @@ namespace TensorSharp.Runtime.Scheduling
         private string MixedPrefillResumePoint(SequenceState next, SequenceState? served, int servedTokens, int mixedPrefillLeft)
         {
             if (mixedPrefillLeft <= 0 && _cfg.MixedStepPrefillFirstComeFirstServed && served != null
-                && served.NumComputedTokens + servedTokens < served.PromptTokens.Count)
+                && served.NumComputedTokens + servedTokens < served.PrefillTarget)
                 return served.RequestId;
             return next.RequestId;
         }
@@ -975,10 +975,10 @@ namespace TensorSharp.Runtime.Scheduling
             long outstanding = 0;
             foreach (var running in _runningOrder)
             {
-                int missing = BlocksFor(running.PromptTokens.Count, _cfg.BlockSize) - running.BlockTable.NumBlocks;
+                int missing = BlocksFor(running.PrefillTarget, _cfg.BlockSize) - running.BlockTable.NumBlocks;
                 if (missing > 0) outstanding += missing;
             }
-            int need = BlocksFor(candidate.PromptTokens.Count, _cfg.BlockSize) - candidate.BlockTable.NumBlocks;
+            int need = BlocksFor(candidate.PrefillTarget, _cfg.BlockSize) - candidate.BlockTable.NumBlocks;
             // Blocks of a cached prefix a running request already holds through its own clone of it
             // are shared, not allocated (PrefixCacheCoordinator.SharedClones). Admission only runs
             // this check beside running requests, so the primary cache is not on offer.
