@@ -1145,6 +1145,8 @@ namespace TensorSharp.Runtime.Scheduling
                                 new ContextLengthExceededException(promptTokens, _contextLimit));
                         // A larger metadata pool accounts for independent native
                         // slots; it must not enlarge any individual slot's context.
+                        // A request without an output limit is bounded by the slot, not refused by it.
+                        if (_nativeSlotContextLimit > 0) cmdSequence.ClampOpenEndedGeneration(_nativeSlotContextLimit);
                         long requested = (long)promptTokens + cmdSequence.MaxNewTokens;
                         if (_nativeSlotContextLimit > 0 && requested > _nativeSlotContextLimit)
                             throw RefuseForContext(cmdSequence, new ContextLengthExceededException(

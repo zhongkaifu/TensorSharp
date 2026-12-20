@@ -1627,7 +1627,8 @@ let skillsInstallable = false;
 let pendingSkillSelection = null;
 let needsCacheReset = false;
 let shouldAutoScroll = true;
-let serverDefaultMaxTokens = 20000;
+// The server's --max-tokens, or null where it has none: the request then carries no limit (the context window bounds it).
+let serverDefaultMaxTokens = null;
 // Each chat has a dedicated session on the server. The session owns its KV cache;
 // starting a new chat disposes the server-side session so its KV state is freed.
 const DEFAULT_SESSION_ID = '__default__';
@@ -1763,7 +1764,7 @@ async function fetchServerState() {
   try {
     const res = await fetch('/api/models');
     const data = await res.json();
-    serverDefaultMaxTokens = data.defaultMaxTokens || 20000;
+    serverDefaultMaxTokens = data.defaultMaxTokens > 0 ? data.defaultMaxTokens : null;
     updateStatusBadge(data);
     // Nullable on purpose: a server without the feature omits the block entirely.
     currentSkillsCaps = (data && typeof data.skills === 'object' && data.skills) ? data.skills : null;

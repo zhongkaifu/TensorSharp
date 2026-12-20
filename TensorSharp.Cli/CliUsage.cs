@@ -293,7 +293,9 @@ namespace TensorSharp.Cli
                     "--reasoning-effort low"),
                 new OptionHelp("--max-tokens <N>",
                     "Maximum number of tokens to generate. Range: >= 0; zero prefills without output in " +
-                    "non-interactive generation. Interactive chat requires a positive limit. Default: 100.",
+                    "non-interactive generation. Interactive chat requires a positive limit. Default: none: generation " +
+                    "runs until the model ends it or the context window is full, with no thinking budget (--test, " +
+                    "--bench-kvcache, --multi-turn-test and DiffusionGemma's block count use 100).",
                     "--max-tokens 1024"),
                 new OptionHelp("--output <file>",
                     "Write the generated text to a file instead of stdout (for Qwen-Image-2.1: the output image, " +

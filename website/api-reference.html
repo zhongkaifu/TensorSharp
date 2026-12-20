@@ -47,7 +47,7 @@
       <tr><td><code>--pdf &lt;path&gt;</code></td><td>PDF document input (one-shot): born-digital PDFs are inlined as text; scanned PDFs become page images for a vision model (page cap: <code>TS_PDF_MAX_PAGES</code>).</td></tr>
       <tr><td><code>--mmproj &lt;path|none&gt;</code></td><td>Multimodal projector: an mmproj GGUF or, for the Gemma 4 family (DiffusionGemma included), a Hugging Face <code>.safetensors</code> shard holding the vision tower. Pass it explicitly; when it is omitted and an image, audio or video is given, the CLI looks beside the model only for the architecture's known projector file names (a <code>.safetensors</code> shard is never auto-detected). <code>none</code> (any case) loads no projector and skips that lookup, as on the server.</td></tr>
       <tr><td><code>--chat-template-file &lt;path&gt;</code></td><td>Jinja chat template that replaces the GGUF's <code>tokenizer.chat_template</code>, as llama.cpp's option of the same name does. Parsed before the model loads; an unreadable or unparsable file is a configuration error. Used even for families TensorSharp normally renders with its own renderer; the output parser, tool-call format and BOS handling stay the family's.</td></tr>
-      <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>Maximum tokens to generate (default 100).</td></tr>
+      <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>Maximum tokens to generate (default: none: until the model ends it or the context window is full; the diagnostic modes use 100).</td></tr>
       <tr><td><code>--backend &lt;type&gt;</code></td><td><code>cpu</code>, <code>cuda</code>, <code>mlx</code>, <code>ggml_cpu</code>, <code>ggml_metal</code>, <code>ggml_cuda</code>, <code>ggml_vulkan</code>. Default: auto (<code>ggml_metal</code> on macOS; <code>ggml_cuda</code> with a CUDA build and a usable CUDA device; else <code>ggml_cpu</code>).</td></tr>
       <tr><td><code>--gpu-device &lt;N&gt;</code></td><td>Vulkan device index for <code>ggml_vulkan</code> on multi-GPU hosts (default 0; env <code>TS_GGML_VULKAN_DEVICE</code>).</td></tr>
       <tr><td><code>--list-gpus</code></td><td>List visible Vulkan devices (index + adapter name) and exit.</td></tr>
@@ -138,7 +138,7 @@
       <tr><td><code>--tp &lt;N&gt;</code> · <code>--tp-node-id &lt;N&gt;</code> · <code>--tp-peers &lt;list&gt;</code></td><td>Tensor parallelism, same semantics as the CLI. Env <code>TENSORSHARP_TP_DEGREE</code> / <code>TENSORSHARP_TP_NODE_ID</code> / <code>TENSORSHARP_TP_PEERS</code>.</td></tr>
       <tr><td><code>--help</code></td><td>Print the parameter reference and exit (also shown when started with no arguments). An unknown option is refused at startup, with a did-you-mean suggestion when a known flag is close.</td></tr>
       <tr><td><code>--config &lt;path&gt;</code></td><td>Read options from a JSON file, as on the CLI (repeatable).</td></tr>
-      <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>Generation limit for every endpoint: fills in when a request omits it and caps a larger request (default 20000, which only fills in).</td></tr>
+      <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>Generation limit for every endpoint: fills in when a request omits it and caps a larger request (default: none: a request without a limit runs until the model ends it or the context window is full, with no thinking budget, and reserves its KV as it generates).</td></tr>
       <tr><td><code>--temperature / --top-k / --top-p / --min-p</code></td><td>Default sampling values.</td></tr>
       <tr><td><code>--repeat-penalty / --presence-penalty / --frequency-penalty / --seed</code></td><td>Default penalties and seed.</td></tr>
       <tr><td><code>--repeat-last-n &lt;N&gt;</code></td><td>Default penalty window (64 tokens); env <code>TENSORSHARP_REPEAT_LAST_N</code>. The CLI uses the same spelling; the former CLI-only <code>--penalty-last-n</code> is removed and refused on both hosts.</td></tr>
@@ -190,7 +190,7 @@
       <tr><td><code>TS_KNOWLEDGE_EMBEDDING_MODEL / TS_KNOWLEDGE_EMBEDDING_BACKEND / TS_KNOWLEDGE_QUERY_PREFIX / TS_KNOWLEDGE_DOCUMENT_PREFIX</code></td><td>Optional local GGUF encoder, backend and query/document prefixes; changing its identity needs reindexing for semantic search.</td></tr>
       <tr><td><code>TS_KNOWLEDGE_RERANK</code></td><td><code>0</code> disables chat hosts' bounded model relevance pass; fallback retains the original retrieval order.</td></tr>
       <tr><td><code>BACKEND</code></td><td>Default backend (default: auto, as <code>--backend</code>).</td></tr>
-      <tr><td><code>MAX_TOKENS</code></td><td>Default max generation length (20000).</td></tr>
+      <tr><td><code>MAX_TOKENS</code></td><td>Default max generation length (default: none, the context window).</td></tr>
       <tr><td><code>TS_PDF_MAX_PAGES</code></td><td>Cap on PDF pages read (upload and CLI <code>--pdf</code>); 0 = all pages (default).</td></tr>
       <tr><td><code>VIDEO_SAMPLE_FPS / VIDEO_MAX_FRAMES</code></td><td>Video frame sampling rate / cap.</td></tr>
       <tr><td><code>TENSORSHARP_TEMPERATURE / _TOP_K / _TOP_P / _MIN_P</code></td><td>Default sampling values.</td></tr>
@@ -295,7 +295,7 @@
   <table class="ref-table">
     <thead><tr><th>Ollama (<code>options</code>)</th><th>OpenAI (top-level)</th><th>Default</th><th>Meaning</th></tr></thead>
     <tbody>
-      <tr><td><code>num_predict</code></td><td><code>max_tokens</code></td><td><code>--max-tokens</code> / 20000</td><td>Maximum tokens to generate; the server default applies to every endpoint when omitted. OpenAI's <code>max_completion_tokens</code> is accepted too.</td></tr>
+      <tr><td><code>num_predict</code></td><td><code>max_tokens</code></td><td><code>--max-tokens</code> / none (the context window)</td><td>Maximum tokens to generate; the server default applies to every endpoint when omitted. OpenAI's <code>max_completion_tokens</code> is accepted too.</td></tr>
       <tr><td><code>temperature</code></td><td><code>temperature</code></td><td>0.8</td><td>Sampling temperature (0 = greedy).</td></tr>
       <tr><td><code>top_k</code></td><td><code>top_k</code></td><td>40</td><td>Top-K filtering (0 = disabled).</td></tr>
       <tr><td><code>top_p</code></td><td><code>top_p</code></td><td>0.9</td><td>Nucleus sampling threshold (1.0 = disabled).</td></tr>

@@ -302,16 +302,28 @@ namespace TensorSharp.Models
             {
                 if (reserve > slot.Capacity && !TryMoveToPooledSlot(requestId, ref slot, reserve))
                 {
-                    if (firstStep) EnsureRoomForAdoptedGrowth(requestId, slot, reserve);
+                    // An adopted slot growing to its reservation before the request's first step, or a running request's slot
+                    // growing as it generates (a request without an output limit reserves a share at a time,
+                    // BatchExecutor.StepReservation): beside other requests' slots its growth must fit, or the request waits
+                    // (or, running, takes a younger request's room: BatchExecutor.ResolveGrowthShortages) instead of failing.
+                    EnsureRoomForGrowth(requestId, slot, reserve, firstStep);
                     try { EnsureSlotCapacity(slot, reserve, reservation: true); }
-                    catch (InvalidOperationException ex) when (firstStep && IsGraphAllocationFailure(ex) && OtherRequestsHoldSlots(requestId))
+                    catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && OtherRequestsHoldSlots(requestId))
                     {
                         // Its growth found no device memory even after the graph memory was freed (EnsureSlotCapacity): the
-                        // request has run nothing, its adopted slot is untouched, and a running request will give room back.
-                        AdoptedGrowthWaits++;
+                        // slot is untouched, and another request will give room back.
+                        if (firstStep) AdoptedGrowthWaits++;
+                        else RunningGrowthWaits++;
                         throw new SequenceSlotUnavailableException(
-                            $"{Config.Architecture}: no device memory to grow {requestId}'s adopted slot to its reservation " +
-                            $"({slot.Capacity:N0} -> {reserve:N0} cells): {ex.Message}; it waits for a running request to finish.");
+                            $"{Config.Architecture}: no device memory to grow {requestId}'s {(firstStep ? "adopted " : "")}slot to its " +
+                            $"reservation ({slot.Capacity:N0} -> {reserve:N0} cells): {ex.Message}; it waits for room.");
+                    }
+                    catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+                    {
+                        // Alone on the device, its growth found no memory: no other request can give it room.
+                        throw new SlotGrowthExhaustedException(
+                            $"{Config.Architecture}: no device memory to grow {requestId}'s slot from {slot.Capacity:N0} to " +
+                            $"{reserve:N0} cells with no other request holding a slot: {ex.Message}", ex);
                     }
                 }
                 (_slotsPrepared ??= new HashSet<string>(StringComparer.Ordinal)).Add(requestId);
@@ -321,13 +333,24 @@ namespace TensorSharp.Models
             // yet is fitted once; later steps ask again only when they need more than the slot holds.
             _fittedReservations ??= new Dictionary<string, int>(StringComparer.Ordinal);
             bool asked = _fittedReservations.TryGetValue(requestId, out int tried) && tried >= reserve;
-            if (!asked && reserve > slot.Capacity && !TryMoveToPooledSlot(requestId, ref slot, reserve))
+            try
             {
-                int target = RoomySlotTarget(required, reserve, RunningSlots(slot), "a request's reservation", slot.Capacity);
-                if (target > slot.Capacity) GrowSlotRolling(slot, target);
+                if (!asked && reserve > slot.Capacity && !TryMoveToPooledSlot(requestId, ref slot, reserve))
+                {
+                    int target = RoomySlotTarget(required, reserve, RunningSlots(slot), "a request's reservation", slot.Capacity);
+                    if (target > slot.Capacity) GrowSlotRolling(slot, target);
+                }
+                _fittedReservations[requestId] = Math.Max(tried, reserve);
+                if (required > slot.Capacity) EnsureSlotCapacity(slot, required, wanted: reserve);
             }
-            _fittedReservations[requestId] = Math.Max(tried, reserve);
-            if (required > slot.Capacity) EnsureSlotCapacity(slot, required, wanted: reserve);
+            catch (SlotGrowthExhaustedException ex) when (OtherRequestsHoldSlots(requestId))
+            {
+                // No room for the growth beside the other requests' slots even with every finished conversation released: the
+                // request waits (or, running, takes a younger request's room) instead of failing.
+                if (firstStep) AdoptedGrowthWaits++;
+                else RunningGrowthWaits++;
+                throw new SequenceSlotUnavailableException(ex.Message + $" {requestId} waits for room.");
+            }
             (_slotsPrepared ??= new HashSet<string>(StringComparer.Ordinal)).Add(requestId);
             return slot.Length;
         }
@@ -339,13 +362,17 @@ namespace TensorSharp.Models
         /// <summary>Adopted slots whose growth to the request's reservation waited for device memory (tests check the route).</summary>
         internal int AdoptedGrowthWaits { get; private set; }
 
+        /// <summary>Running requests' slots whose growth found no device room beside the other requests' (tests check the route).</summary>
+        internal int RunningGrowthWaits { get; private set; }
+
         /// <summary>Whether a request other than <paramref name="requestId"/> holds a slot.</summary>
         private bool OtherRequestsHoldSlots(string requestId)
             => _slots != null && _slots.Keys.Any(id => !string.Equals(id, requestId, StringComparison.Ordinal));
 
         /// <summary>
-        /// A request that adopted a slot at admission (a clone of a cached prefix, its conversation's finished slot) and grows it
-        /// to its reservation before its first step: where device memory admits slots (<see cref="AdmitsSlotsByDeviceMemory"/>)
+        /// A request's slot growing to its reservation (one it adopted at admission - a clone of a cached prefix, its
+        /// conversation's finished slot - before its first step, or a running request's as it generates without an output
+        /// limit): where device memory admits slots (<see cref="AdmitsSlotsByDeviceMemory"/>)
         /// and other requests hold slots, the grown caches must fit beside them as a new slot's must
         /// (<see cref="EnsureDeviceRoomForSlot"/>), or the request waits (<see cref="SequenceSlotUnavailableException"/>, which
         /// the scheduler re-queues). A lone request grows as before. Unchecked, the growth was made on a full device: five
@@ -353,7 +380,7 @@ namespace TensorSharp.Models
         /// 3,357-token shared prompt and grew it to 20K cells, the copies found no memory ("slot copy failed: graph builder:
         /// failed to allocate the graph's compute memory"), and all five failed with HTTP 500.
         /// </summary>
-        private void EnsureRoomForAdoptedGrowth(string requestId, Slot slot, int reserve)
+        private void EnsureRoomForGrowth(string requestId, Slot slot, int reserve, bool adopted)
         {
             if (!AdmitsSlotsByDeviceMemory || DeviceRoomManaged || !OtherRequestsHoldSlots(requestId)) return;
             int capacity = (int)Math.Min(_maxContextLength, (reserve + (long)ReservationStepTokens - 1) / ReservationStepTokens * ReservationStepTokens);
@@ -361,13 +388,15 @@ namespace TensorSharp.Models
             long deficit = _mesh.IsSingleDevice
                 ? (_slotStateBytes < 0 ? 0 : DeviceDeficit(_slotBytesPerToken * capacity + SlotMarginBytes + SpeculatingSlotExtraBytes()))
                 : SlotDeficit(capacity);
-            LogGgmlDeviceHoldings($"{requestId}'s adopted slot growth to {capacity:N0} cells ({deficit >> 20} MiB short)");
+            string what = adopted ? "adopted slot" : "slot";
+            LogGgmlDeviceHoldings($"{requestId}'s {what} growth to {capacity:N0} cells ({deficit >> 20} MiB short)");
             if (deficit <= 0) return;
-            AdoptedGrowthWaits++;
+            if (adopted) AdoptedGrowthWaits++;
+            else RunningGrowthWaits++;
             throw new SequenceSlotUnavailableException(string.Create(CultureInfo.InvariantCulture,
-                $"{Config.Architecture}: no device memory to grow {requestId}'s adopted slot to its reservation ({slot.Capacity:N0} -> " +
+                $"{Config.Architecture}: no device memory to grow {requestId}'s {what} to its reservation ({slot.Capacity:N0} -> " +
                 $"{capacity:N0} cells, {deficit / 1048576.0:F0} MB short beside the headroom" +
-                $"{(_slotDeficitDetail != null ? ": " + _slotDeficitDetail : "")}); {requestId} waits for a running request to finish."));
+                $"{(_slotDeficitDetail != null ? ": " + _slotDeficitDetail : "")}); {requestId} waits for room."));
         }
 
         /// <summary>Reservations fitted to the device (tests: a request's later steps do not ask again).</summary>

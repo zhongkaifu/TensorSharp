@@ -302,11 +302,25 @@ namespace TensorSharp.Server.Hosting
 
         /// <summary>
         /// Default generation budget applied by every endpoint (Web UI, Ollama,
-        /// OpenAI chat + responses) when the request does not carry its own
-        /// limit. Resolved from <c>--max-tokens</c> / <c>MAX_TOKENS</c>, falling
-        /// back to 20000.
+        /// OpenAI chat + responses, Anthropic messages) when the request does not carry its own
+        /// limit. Resolved from <c>--max-tokens</c> / <c>MAX_TOKENS</c>; 0 when neither is set, which
+        /// means no default limit: such a request runs until it ends or reaches the context window
+        /// (<see cref="UnboundedMaxTokens"/>, clamped to the room the prompt leaves). The fallback was
+        /// 20,000 tokens, which, with the thinking budget of three quarters of it, cut a reasoning model's
+        /// thinking at 15,000 tokens where llama.cpp and the other servers have no default limit.
         /// </summary>
         public int DefaultMaxTokens { get; private set; }
+
+        /// <summary>
+        /// The generation limit of a request with no limit of its own on a server with no <c>--max-tokens</c>: as many
+        /// tokens as the context window leaves (the pipeline clamps it to the room the prompt leaves, and the scheduler to
+        /// the KV block pool). Such a request is open-ended: it reserves its K/V a step at a time as it generates rather
+        /// than its whole budget up front, and no thinking budget is derived from it.
+        /// </summary>
+        public const int UnboundedMaxTokens = int.MaxValue;
+
+        /// <summary>Whether a resolved limit means "no limit but the context window" (<see cref="UnboundedMaxTokens"/>).</summary>
+        public static bool IsUnbounded(int maxTokens) => maxTokens >= UnboundedMaxTokens;
 
         /// <summary>
         /// True when <see cref="DefaultMaxTokens"/> came from <c>--max-tokens</c>
@@ -598,7 +612,7 @@ namespace TensorSharp.Server.Hosting
         /// <summary>
         /// Resolve the generation budget for one request. An absent (or
         /// non-positive, e.g. Ollama's <c>num_predict: -1</c>) request value
-        /// takes the server default. A request that asks for more than a pinned
+        /// takes the server default, or <see cref="UnboundedMaxTokens"/> where the server has none. A request that asks for more than a pinned
         /// <c>--max-tokens</c> is clamped to it — the flag names a *maximum*, and
         /// an operator who sized it against their KV cache should not have a
         /// client talk them out of it. A request asking for less is always
@@ -607,8 +621,8 @@ namespace TensorSharp.Server.Hosting
         public int ResolveMaxTokens(int? requestedMaxTokens)
         {
             if (!requestedMaxTokens.HasValue || requestedMaxTokens.Value <= 0)
-                return DefaultMaxTokens;
-            return MaxTokensPinned
+                return DefaultMaxTokens > 0 ? DefaultMaxTokens : UnboundedMaxTokens;
+            return MaxTokensPinned && DefaultMaxTokens > 0
                 ? Math.Min(requestedMaxTokens.Value, DefaultMaxTokens)
                 : requestedMaxTokens.Value;
         }

@@ -38,6 +38,25 @@ public sealed class RepetitionGuardEngineTests
         Assert.Equal(Enumerable.Range(0, expected).Select(Looping), output);
     }
 
+    /// <summary>Without an output limit (an open-ended request: none from it or its host, so its limit is only the window, here
+    /// past the KV pool, which bounds it rather than refusing it) the repetition guard is what ends a looping generation.</summary>
+    [Fact]
+    public async Task AnOpenEndedLoop_IsStoppedByTheGuardWithoutAnyLimit()
+    {
+        using var model = new CycleModel(Looping);
+        using var engine = Engine(model);
+        var seq = new SequenceState("open-loop", new[] { 1, 1 }, 1_000_000, 8, SamplingConfig.Greedy) { OpenEndedGeneration = true };
+        InferenceRequestHandle handle = engine.SubmitRequest(seq);
+
+        int[] output = await Collect(handle);
+        InferenceCompletion completion = await handle.Completion;
+        int expected = RoundUp(LeadIn + RepetitionGuard.MinBlockSpan, RepetitionGuard.BlockCheckInterval);
+        Assert.Equal(SequenceStatus.FinishedStopped, completion.Status);
+        Assert.Equal(RepetitionGuard.FinishReason, completion.FinishReason);
+        Assert.Equal(expected, output.Length);
+        Assert.Equal(4096 * 8 - 2, seq.MaxNewTokens);   // bounded by the pool (4,096 blocks of 8), not refused
+    }
+
     [Fact]
     public async Task ABlockThatChangesATokenInEveryCopy_RunsToTheLimit()
     {

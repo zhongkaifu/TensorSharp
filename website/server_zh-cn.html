@@ -258,7 +258,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --host 127.0.0.1 
       <tr><td><code>--no-webui</code></td><td>不提供内置 Web UI；<code>GET /</code> 返回存活响应。所有 API 端点（包括 <code>/uploads</code>）照常可用。环境变量：<code>TS_NO_WEBUI</code>（非 <code>0</code> 即开启）。</td></tr>
       <tr><td><code>--help</code></td><td>打印完整参数说明后退出；不带任何参数时也会显示。推理始终需要启动参数 <code>--model</code>。</td></tr>
       <tr><td><code>--config &lt;path&gt;</code></td><td>从 JSON <a href="#config">配置文件</a>读取参数（命令行参数会覆盖它）。支持 <code>${变量}</code> 与通过 <code>{ "path": ..., "urls": [...] }</code> 自动下载模型。可重复。</td></tr>
-      <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>所有端点（Web UI、Ollama、OpenAI）的生成上限：请求未指定时用它填充，请求要求更多时按它截断（默认：<code>20000</code>，该默认值只填充、不截断）。</td></tr>
+      <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>所有端点（Web UI、Ollama、OpenAI）的生成上限：请求未指定时用它填充，请求要求更多时按它截断（默认：无上限：未携带上限的请求一直生成到模型结束或上下文窗口写满，不设思考预算，并随生成逐步预留 KV）。</td></tr>
       <tr><td><code>--temperature / --top-k / --top-p / --min-p</code></td><td>采样值（默认 <code>0.8</code> / <code>40</code> / <code>0.9</code> / <code>0</code>）。</td></tr>
       <tr><td><code>--repeat-penalty / --presence-penalty / --frequency-penalty / --seed</code></td><td>惩罚与随机种子（默认 <code>1.1</code> / <code>0</code> / <code>0</code> / <code>-1</code>）。</td></tr>
       <tr><td><code>--repeat-last-n &lt;N&gt;</code></td><td>惩罚考虑最近多少个 token（默认 <code>64</code>；<code>0</code> 关闭，<code>-1</code> 使用全部；环境变量 <code>TENSORSHARP_REPEAT_LAST_N</code>）。请求中写作 <code>repeat_last_n</code>。CLI 使用同样的拼写；原先 CLI 独有的 <code>--penalty-last-n</code> 已移除，两个宿主都会拒绝它。</td></tr>
@@ -318,7 +318,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --host 127.0.0.1 
     <thead><tr><th>变量</th><th>说明</th></tr></thead>
     <tbody>
       <tr><td><code>BACKEND</code></td><td>未传 <code>--backend</code> 时的默认后端（默认：自动，同上面的 <code>--backend</code>）。</td></tr>
-      <tr><td><code>MAX_TOKENS</code></td><td>默认最大生成长度（默认：<code>20000</code>）。</td></tr>
+      <tr><td><code>MAX_TOKENS</code></td><td>默认最大生成长度（默认：无上限，即上下文窗口）。</td></tr>
       <tr><td><code>MAX_CONTEXT</code></td><td>硬性的上下文上限。不设时，自报的上下文只是<em>上界</em>：权重加载完之后引擎会去问各设备实际还剩多少显存，按「缓存加一整个 <code>n_ubatch</code> 计算图」能装下的大小定上下文，并打印它的选择（GLM-5.2 在 3× RTX PRO 6000 上：按层切分 342,272 token，<code>--tp 3</code> 91,136，<code>--n-cpu-moe 30</code> 646,400）。设了它，放得下就照办，放不下会带着数字直接报错，而不会被悄悄缩小。命令行写法是 <code>--max-context N</code>，同时给出时以参数为准。</td></tr>
       <tr><td><code>TS_PDF_MAX_PAGES</code></td><td>上传 PDF 时读取的页数上限，文本提取与页面图像渲染均遵循（默认：<code>0</code> = 全部页面；CLI <code>--pdf</code> 同样遵循）。</td></tr>
       <tr><td><code>VIDEO_SAMPLE_FPS</code> / <code>VIDEO_MAX_FRAMES</code></td><td>每秒视频采样的帧数 / 可选的抽帧上限。</td></tr>

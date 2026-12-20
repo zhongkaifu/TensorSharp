@@ -857,7 +857,10 @@ namespace TensorSharp.Server
             var cfg = samplingConfig ?? SamplingConfig.Default;
             // A family whose prompt opens the block with thinking off too is budgeted as if asked.
             bool budgetThinking = ReasonsWhetherAsked(arch, enableThinking);
-            int thinkingBudget = ThinkingBudgetFor(effectiveMaxTokens, budgetThinking, turnContext.ThinkingTokenLimit);
+            // A request with no output limit (none of its own, none on the host) has no thinking budget either: its limit is
+            // the context window, and a budget of three quarters of that is no budget a turn should be held to.
+            bool openEnded = TensorSharp.Server.Hosting.ServerHostingOptions.IsUnbounded(maxTokens);
+            int thinkingBudget = ThinkingBudgetFor(effectiveMaxTokens, budgetThinking, turnContext.ThinkingTokenLimit, openEnded);
             // A named level on a model whose prompt does not read it caps the reasoning instead
             // (ReasoningEffortControl.Budget). Only a request that asked to think: an explicit
             // think:false is given low (ReasoningEffort.ForRequest) for GPT-OSS's sake, which
@@ -902,6 +905,8 @@ namespace TensorSharp.Server
                 // Without reasoning the reply is rendered back verbatim, so the next turn
                 // resumes from this request's end state rather than its prompt tail.
                 PromptTailCheckpointOptional = !budgetThinking,
+                // No limit of its own and none on the host: its K/V is reserved as it generates.
+                OpenEndedGeneration = openEnded,
             };
             RecordPromptRender(requestTelemetry, renderStartUtc, seq.SubmittedAt, mediaPreparation);
             // Lets the engine link its optional per-step spans to this request. Never a parent
@@ -3615,8 +3620,15 @@ namespace TensorSharp.Server
         /// TS_THINKING_BUDGET overrides: a token count, or 0 to disable the cap entirely
         /// for a deployment that would rather have long reasoning than a guaranteed answer.
         /// </para>
+        /// <para>
+        /// An <paramref name="openEnded"/> turn (no output limit from the request or the host: the context window bounds it)
+        /// has no such budget, only <paramref name="turnLimit"/> where the request names one (an Anthropic
+        /// <c>thinking.budget_tokens</c>) and TS_THINKING_BUDGET. Three quarters of the old 20,000-token default capped
+        /// Qwen4-35B-A3B's thinking at 15,000 tokens where llama.cpp has no limit; the repetition guard and the reasoning loop
+        /// detector still end a reasoning block that loops.
+        /// </para>
         /// </summary>
-        internal static int ThinkingBudgetFor(int maxTokens, bool enableThinking, int? turnLimit = null)
+        internal static int ThinkingBudgetFor(int maxTokens, bool enableThinking, int? turnLimit = null, bool openEnded = false)
         {
             if (!enableThinking || maxTokens <= 0)
                 return 0;
@@ -3627,6 +3639,9 @@ namespace TensorSharp.Server
             {
                 return explicitBudget > 0 ? explicitBudget : 0;
             }
+
+            if (openEnded)
+                return turnLimit is > 0 ? turnLimit.Value : 0;
 
             // Small allowances are left alone: capping a 200-token turn at 150 would fire
             // on ordinary short reasoning.
