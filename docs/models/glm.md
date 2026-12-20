@@ -658,8 +658,9 @@ one XML element per argument (values that were rendered with `tojson` are parsed
 back into numbers / arrays / objects). Because the family renders tool
 declarations and has this parser, GLM 5.x (GLM-5.3-Flash included) is eligible
 for skills, the code tools (`--code-exec`) and, on the server, [sub-agent
-delegation](../multi_agent.md), which is on by default on the chat paths. No
-delegation results are published for this family.
+delegation](../multi_agent.md), which is on by default in the Web UI's chat (an API
+request asks for it with `multi_agent: true`). No delegation results are published for
+this family.
 
 Generation also stops on `<|observation|>` (the GGUF's
 `tokenizer.ggml.eom_token_id`, which llama.cpp folds into its end-of-generation

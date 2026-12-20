@@ -861,6 +861,16 @@ if (!hostingOptions.EmbeddingsEnabled)
         startupLogger.LogInformation(LogEventIds.HostConfiguration,
             "MCP servers: {Connected} of {Configured} connected, {Tools} tools offered",
             mcpHost.ToolCounts.Count, mcpHost.Servers.Count, mcpHost.Declarations.Count);
+
+    // Where the host's own tools apply, said once: an API request gets none of them unless it asks
+    // (SkillRequestPlan.Create's hostToolsOnRequestOnly), so an operator who turned them on is not left
+    // wondering why an OpenAI client never sees a skill.
+    if ((hostingOptions.SkillsEnabled && skillRegistry.Skills.Count > 0) || codeExecOptions.Enabled
+        || hostingOptions.MultiAgent.Enabled || mcpHost.Servers.Count > 0 || userMcp.On.Count > 0)
+        startupLogger.LogInformation(LogEventIds.HostConfiguration,
+            "Host tools (skills, code execution, sub-agents, MCP servers): offered to the Web UI's chat; " +
+            "requests on /v1/chat/completions, /v1/responses, /v1/messages and /api/chat/ollama get them only when they " +
+            "ask (\"skills\", \"skills_discovery\": true, \"multi_agent\": true, \"mcp_servers\")");
 }
 
 // Prepare the prompt Web UI conversations share after the container is live, before

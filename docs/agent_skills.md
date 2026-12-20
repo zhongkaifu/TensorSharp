@@ -18,7 +18,8 @@ Everything described here lives in `TensorSharp.AgentHost/Skills/` and
 tool loop. Supported server chat paths also provide [multiple agents](multi_agent.md):
 the model can delegate independent tasks to children with separate conversations,
 bounded lifecycle tools, and read-only access by default. Delegation is on by
-default for tool-capable families and does not depend on this page's features: a
+default for tool-capable families in the Web UI's chat (an API request asks for it
+with `"multi_agent": true`) and does not depend on this page's features: such a
 request still carries the five coordination tools with `--no-skills` and without
 `--code-exec`. The operator grants
 execution surfaces at startup; there is no interactive per-command approval queue.
@@ -1269,21 +1270,24 @@ Every chat surface takes the same two optional fields:
 "skills_discovery": true
 ```
 
-`skills_discovery` defaults to `true`; `false` restricts the request to exactly
-the skills it named. The same requests also accept `"multi_agent": false`, which
-turns off [sub-agent delegation](multi_agent.md) for that request only.
+On the Web UI's `/api/chat`, `skills_discovery` defaults to `true`; `false`
+restricts the request to exactly the skills it named. The same requests also accept
+`"multi_agent": false`, which turns off [sub-agent delegation](multi_agent.md) for
+that request only.
 
-**A client that runs its own tool loop gets skills only when it asks.** On
-`/v1/chat/completions`, `/v1/responses` and `/api/chat/ollama`, a request that
-declares `tools`, or whose messages already hold tool calls and tool results, is
-treated as part of a client's own agent loop (pi, Codex, opencode). It inherits
-neither the operator's `--skill` selection nor the discovery default, and it gets
-no code-execution tools: only `"skills": [...]` (the named skills; the catalog is
-advertised only with `"skills_discovery": true` as well) or `"skills_discovery": true`
-offers skills, and either brings the code tools with `--code-exec`. The Web UI is
+**An API request gets skills only when it asks.** On `/v1/chat/completions`,
+`/v1/responses`, `/v1/messages` and `/api/chat/ollama`, a request, with or without
+`tools` of its own, inherits neither the operator's `--skill` selection nor the
+discovery default, and it gets no code-execution, sub-agent or MCP tools: only
+`"skills": [...]` (the named skills; the catalog is advertised only with
+`"skills_discovery": true` as well) or `"skills_discovery": true` offers skills, and
+either brings the code tools with `--code-exec`; `"multi_agent": true` offers
+delegation and `"mcp_servers": [...]` the tools of only the MCP servers it lists. The Web UI is
 unchanged. With the catalog and host tools merged in, a pi turn carried 3,045 more
 prompt tokens, and a 4B model called `skills_list` eight times instead of the client's
-`read` (issue #285). See
+`read` (issue #285); a plain completion with no tools at all was reported at about
+5,270 prompt tokens where other engines counted the same prompt at about 1,900 (PC
+Watch's engine comparison, 2026-12-14). See
 [Agent clients that run their own tools](../TensorSharp.Server.Host/API_EXAMPLES.md#agent-clients-that-run-their-own-tools-pi-codex-opencode).
 
 ```bash
@@ -1485,7 +1489,9 @@ servers reject request fields they do not recognise.
 Local delivery also delegates by default. `SkillsChatClientOptions.MultiAgent`
 is an enabled `MultiAgentOptions`, and each child runs as its own HTTP
 conversation. `SkillsChatRequest.MultiAgent = false` turns delegation off for one
-request; under server delivery it is forwarded as `"multi_agent": false`. Against
+request; under server delivery it is forwarded as `"multi_agent": false` (`true`
+asks a TensorSharp server for its delegation tools, which an API request otherwise
+does not get). Against
 a TensorSharp server, local delivery also sends `"multi_agent": false`, so only one
 side runs the coordination tools. `SkillToolInvocation.AgentId` names the agent
 that made each call (`/root` for the parent), and callbacks from children may run

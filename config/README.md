@@ -753,8 +753,9 @@ Notes (the files repeat most of these as comments):
   repeated flag whose parse is last-one-wins, so only the final entry survives.
 
 One more behaviour the files do not mention: **on the server these models can also
-delegate to sub-agents.** Delegation is on by default on the server's chat endpoints
-for every family that renders tool declarations, which includes all four models here.
+delegate to sub-agents.** Delegation is on by default in the Web UI's chat, and for an
+API request that sends `"multi_agent": true`, for every family that renders tool
+declarations, which includes all four models here.
 The model decides whether to spawn a helper, and helpers are read-only (only a
 `worker` helper gets write tools, and only with `--agents-allow-worker-tools`); add
 `"no-multi-agent": true` to turn delegation off. The CLI has no sub-agents, and no

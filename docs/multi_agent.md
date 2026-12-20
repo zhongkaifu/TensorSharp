@@ -6,7 +6,9 @@ subagents, collect their results, and synthesize one answer. Delegation runs in
 [skill and code-execution loop](agent_skills.md), and uses the host's loaded
 model and generation backend.
 
-Automatic delegation is enabled by default on supported server chat paths.
+Automatic delegation is enabled by default on the Web UI's chat (`/api/chat`) and
+in TensorAgent, and offered to a request on the API endpoints (`/v1/chat/completions`,
+`/v1/responses`, `/v1/messages`, `/api/chat/ollama`) that sends `"multi_agent": true`.
 The model decides whether to delegate and which task to assign. Enabling the
 feature does not force a fixed number of agents or guarantee a faster or more
 accurate answer. No latency, answer-quality or delegation-rate results are
@@ -267,13 +269,13 @@ every request, and an embedding host can switch delegation on or off on a runnin
 host with `ServerHostingOptions.RepointMultiAgent(bool enabled)`, which flips
 `MultiAgentOptions.Enabled` and keeps every limit (TensorAgent's Sub-agents switch
 uses it; the desktop server never calls it). Existing server JSON configuration expands to these
-flags. A request can set the top-level boolean `"multi_agent": false` to use a
-single agent. `true` or an omitted field follows the host policy and cannot
-enable delegation when the host has disabled it. Requests cannot raise host
-limits or enable worker tools. A request that runs its own tool loop (it declares
-`tools`, or its messages hold tool calls and tool results, as pi's and Codex's do) is
-the exception: an omitted field means off for it, and only `"multi_agent": true`
-offers the coordination tools. See
+flags. A Web UI request can set the top-level boolean `"multi_agent": false` to
+use a single agent; `true` or an omitted field follows the host policy. A request
+on the API endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`,
+`/api/chat/ollama`), with or without tools of its own, is single-agent unless it
+sends `"multi_agent": true`, as it gets none of the host's other tools unless it
+asks. No request can enable delegation when the host has disabled it, raise host
+limits or enable worker tools. See
 [Agent clients that run their own tools](../TensorSharp.Server.Host/API_EXAMPLES.md#agent-clients-that-run-their-own-tools-pi-codex-opencode).
 
 | Flag | Default | Allowed range or meaning |
@@ -298,8 +300,9 @@ starts when its turn is registered, so time in the capacity queue or waiting for
 prerequisites counts toward it.
 
 The integrated server paths are OpenAI-compatible chat completions and
-Responses (`/v1/chat/completions`, `/v1/responses`), Ollama chat
-(`/api/chat/ollama`), and the Web UI/TensorAgent chat path (`/api/chat`).
+Responses (`/v1/chat/completions`, `/v1/responses`), Anthropic Messages
+(`/v1/messages`) and Ollama chat (`/api/chat/ollama`), each for a request that sends
+`"multi_agent": true`, and the Web UI/TensorAgent chat path (`/api/chat`).
 Ollama `/api/generate` is not integrated. TensorAgent keeps the default limits
 and has one switch, Settings > Sandbox > "Sub-agents" (`multiAgentEnabled` in its
 settings, on by default): off stops the five coordination tools and the

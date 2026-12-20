@@ -557,7 +557,7 @@ namespace TensorSharp.Server.Host.Hosting
             }),
             ("Subagents (automatic bounded delegation on tool-capable models)", new[]
             {
-                new OptionHelp("--no-multi-agent", "Disable model-selected delegation (or TS_NO_MULTI_AGENT=1). Requests may also send multi_agent:false.", "--no-multi-agent"),
+                new OptionHelp("--no-multi-agent", "Disable model-selected delegation (or TS_NO_MULTI_AGENT=1). It is on for the Web UI's chat (a request may send multi_agent:false) and for an API request that sends multi_agent:true.", "--no-multi-agent"),
                 new OptionHelp("--agents-max-concurrent <N>", "Maximum active child agents across a request's tree. Default: 3.", "--agents-max-concurrent 2"),
                 new OptionHelp("--agents-max-count <N>", "Maximum child agents created per request. Default: 8.", "--agents-max-count 4"),
                 new OptionHelp("--agents-max-depth <N>", "Maximum delegation depth. Default: 2.", "--agents-max-depth 1"),
@@ -585,9 +585,10 @@ namespace TensorSharp.Server.Host.Hosting
                     "upload otherwise. Personal skill directories are not loaded automatically.",
                     "--skills-dir ./skills"),
                 new OptionHelp("--skill <name>",
-                    "Give EVERY request this skill, instead of waiting for a client to name it in the request's " +
-                    "\"skills\" array. Repeat the flag for several. A request that names its own skills replaces " +
-                    "this selection rather than adding to it, so a client can always narrow it. Default: none.",
+                    "Give every Web UI request this skill, instead of waiting for a client to name it in the request's " +
+                    "\"skills\" array; an API request gets it only when it asks for skills (\"skills_discovery\": true). " +
+                    "Repeat the flag for several. A request that names its own skills replaces this selection rather " +
+                    "than adding to it, so a client can always narrow it. Default: none.",
                     "--skill pdf --skill xlsx"),
                 new OptionHelp("--list-skills",
                     "Print the skill registry and exit, without loading a model: what was found, where it came " +
@@ -602,7 +603,8 @@ namespace TensorSharp.Server.Host.Hosting
                 new OptionHelp("--skills-no-discovery",
                     "Show a request only the skills it named, instead of also advertising the rest of the " +
                     "registry so the model can pick up one the caller did not think of. A request can override " +
-                    "this per call with \"skills_discovery\". Default: discovery on.",
+                    "this per call with \"skills_discovery\". Default: discovery on for the Web UI; an API request " +
+                    "gets the host's tools only when it asks (\"skills\", \"skills_discovery\": true).",
                     "--skills-no-discovery"),
                 new OptionHelp("--skills-allow-exec",
                     "Let the model RUN a skill's bundled scripts on this host. This is arbitrary code execution " +

@@ -117,7 +117,7 @@ public sealed class OpenAIToolChoiceValidationTests : IDisposable
     [InlineData(true, "auto")]
     public async Task InternalTools_RemainAvailableWithoutClientDeclarations(bool stream, string? choice)
     {
-        var (context, service, runner) = await Invoke("qwen35", stream, choice == null ? null : JsonSerializer.Serialize(choice), "", codeEnabled: true);
+        var (context, service, runner) = await Invoke("qwen35", stream, choice == null ? null : JsonSerializer.Serialize(choice), AsksForHostTools, codeEnabled: true);
         using (service)
         {
             Assert.Null(service.Model);
@@ -135,7 +135,7 @@ public sealed class OpenAIToolChoiceValidationTests : IDisposable
     [InlineData(true, "{\"type\":\"function\",\"function\":{\"name\":\"shell\"}}")]
     public async Task InternalToolCannotSilentlySatisfyExplicitClientContract(bool stream, string choice)
     {
-        var (context, service, runner) = await Invoke("qwen35", stream, choice, "", codeEnabled: true);
+        var (context, service, runner) = await Invoke("qwen35", stream, choice, AsksForHostTools, codeEnabled: true);
         using (service)
         {
             Assert.Null(service.Model);
@@ -146,6 +146,8 @@ public sealed class OpenAIToolChoiceValidationTests : IDisposable
         }
     }
 
+    /// <summary>An API request gets the host's code tools only when it asks for them (skills_discovery, as for skills).</summary>
+    private const string AsksForHostTools = ",\"skills_discovery\":true";
     private const string WeatherTools = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]";
     private async Task<(DefaultHttpContext, UnloadedService, RecordingRunner)> Invoke(
         string architecture, bool stream, string? choice, string tools, bool codeEnabled = false)

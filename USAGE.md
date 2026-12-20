@@ -459,8 +459,9 @@ with `read_file`, creates one with `write_file` (create-only) and changes an exi
 one only with `apply_patch`; then it runs the code, reads its own traceback and
 fixes it — which is why `--skills-max-rounds` rises from 8 to 24 when this is on.
 Web/CLI keeps one filesystem workspace for
-the whole chat session; each OpenAI Chat, OpenAI Responses, or Ollama HTTP
-request gets a private workspace across its internal tool rounds and deletes it
+the whole chat session; each OpenAI Chat, OpenAI Responses, Anthropic Messages or
+Ollama HTTP request that asks for skills (the only way such a request gets the code
+tools) gets a private workspace across its internal tool rounds and deletes it
 after the response. Skill scripts share that workspace when code execution is
 enabled, so files and host-installed packages remain available for the applicable
 session or request. Every shell call is nevertheless a fresh confined process;
@@ -803,17 +804,17 @@ Running `TensorSharp.Server.Host` (`dotnet TensorSharp.Server.Host/bin/TensorSha
 | `--help` | Print the parameter reference (also shown when the server is started with no arguments) and exit |
 | `--max-tokens <N>` | Maximum tokens to generate: fills in when a request omits its own limit, and caps a request that asks for more. Applies to every endpoint (Web UI `/api/chat`, Ollama `/api/chat/ollama` and `/api/generate`, `/v1/chat/completions`, `/v1/responses`). Default: `20000`, which is a plain default and does not cap. Env: `MAX_TOKENS`. |
 | `--skills-dir <path>` | Directory to scan for Agent Skills. Repeatable; scanned in the order given, up to three levels deep; an earlier root wins a name clash. Without it, every existing `.agents/skills` directory from the working directory up to its Git repository root is used (nearest first; outside a repository only the working directory is checked), followed by a `skills` directory beside the binary, which is created if missing. That `skills` directory beside the binary is also where `POST /api/skills` uploads land, and the server always scans it first, even when `--skills-dir` is given, so a skill there wins a name clash with any other root. Explicit roots replace only the `.agents/skills` defaults, and personal/global skill directories are never loaded automatically. A path that does not exist is a startup error. Env: `TS_SKILLS_DIR` (a path-separator-separated list). |
-| `--skill <name>` | Make a skill active for every request that does not name its own. Repeatable. A request's `skills` array overrides it. |
+| `--skill <name>` | Make a skill active for every Web UI request that does not name its own, and for every API request that asks for skills (`"skills_discovery": true`) without naming its own. Repeatable. A request's `skills` array overrides it. |
 | `--list-skills` | Print the skill registry — names, descriptions, files, warnings and load errors — and exit. |
 | `--no-skills` | Turn Agent Skills off: no skill is offered to the model, the `/v1/skills` and `/api/skills` routes are not mapped at all, and an OpenAI, Responses or Ollama chat request that names `skills` is rejected with HTTP 400 (`Agent skills are disabled on this server (--no-skills).`) rather than silently ignored. Env: `TS_NO_SKILLS` (anything but `0` counts as on). Beside `--skills-dir`, `--skill`, `--skills-allow-exec` or `--skills-allow-network` it is refused at startup; against a `--config` file's entries the command line's side wins, so `--skills-dir` turns skills on for a preset that turns them off (see `config/README.md`). |
-| `--skills-no-discovery` | Do not advertise unselected skills to the model, so each request sees exactly the skills it named. Per request, `"skills_discovery": false` does the same. |
+| `--skills-no-discovery` | Do not advertise unselected skills to the model, so each Web UI request sees exactly the skills it named. Per request, `"skills_discovery": false` does the same. A request on the API endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat/ollama`) sees only the skills it names unless it sends `"skills_discovery": true`. |
 | `--skills-allow-exec` | Allow `skills_run`. **Off by default. On a shared server this is a remote code execution primitive** — a skill is content somebody uploaded, and the decision to run one of its scripts is made by a model reading that same person's Markdown. Scripts use only known interpreters without a shell, run from the current Web session or private OpenAI/Ollama request workspace (or per-call scratch without code execution), and see the skill itself read-only. The default required sandbox refuses execution when safe OS confinement is unavailable. Env: `TS_SKILLS_ALLOW_EXEC` (anything but `0` counts as on). |
 | `--skills-max-rounds <n>` | How many times the model may fetch skill content - or run, read and fix code - before it must answer, 1-64 (default: `8`, or `24` when `--code-exec` is on; a value set here is used as given). Each round is a full generation. Env: `TS_SKILLS_MAX_ROUNDS`. |
 | `--skills-sandbox <off\|preferred\|required>` | How hard to insist on OS isolation for a skill's scripts. `required` (the default) refuses to run them on a host with no safe sandbox rather than running them unconfined; `preferred` explicitly accepts weaker isolation; `off` keeps only the runner's interpreter, environment, time and output limits. macOS uses `sandbox-exec`; Linux requires `bwrap` 0.12.0 or newer. Windows Job Objects bound only the process tree, so `required` refuses there and `preferred` is the explicit weaker-isolation opt-in. Env: `TS_SKILLS_SANDBOX`. |
 | `--skills-allow-network` | Let a sandboxed skill script reach the network. When `find-skills` is reachable, also enables native `skills_search` / `skills_inspect` and `skills_install` for a writable registry; discovery does not need script execution. Denied by default. Env: `TS_SKILLS_ALLOW_NETWORK`. |
-| `--mcp <id[,id...]>` | Start servers from the built-in [MCP catalog](docs/mcp.md#the-built-in-catalog) at startup: `filesystem`, `git`, `fetch`, `playwright`, `memory`, `time`, `wikipedia`, `arxiv`, `exa`, `context7`, `microsoft-learn`, `deepwiki`, `huggingface`, `grep-app`, `chrome-devtools`, `markitdown`, `youtube-transcript`, `excel`, `word`, `powerpoint`, `duckdb`, `chart`, `mermaid`, `yfinance`, `akshare`, `coingecko`, `image-generation`, `image-editing`, `ffmpeg`, `calculator`, `weather`, `sequential-thinking`. Repeatable; combines with `--mcp-config` (a name both use is an error). The Web UI's **MCP** button lists the catalog and your own servers and, for a browser on this machine, turns them on and off while the server runs (`GET /api/mcp`, `POST /api/mcp/{id}`) and adds, edits, deletes, restores and imports servers (`PUT`/`DELETE /api/mcp/servers/{id}`, `POST /api/mcp/servers/{id}/restore`, `POST /api/mcp/servers`); what it turns on, and the servers it adds, are kept in `~/.tensorsharp/mcp-servers.json` and start again with the host. A request can narrow the servers it is offered with `"mcp_servers": ["fetch"]`. Env: `TS_MCP`. |
+| `--mcp <id[,id...]>` | Start servers from the built-in [MCP catalog](docs/mcp.md#the-built-in-catalog) at startup: `filesystem`, `git`, `fetch`, `playwright`, `memory`, `time`, `wikipedia`, `arxiv`, `exa`, `context7`, `microsoft-learn`, `deepwiki`, `huggingface`, `grep-app`, `chrome-devtools`, `markitdown`, `youtube-transcript`, `excel`, `word`, `powerpoint`, `duckdb`, `chart`, `mermaid`, `yfinance`, `akshare`, `coingecko`, `image-generation`, `image-editing`, `ffmpeg`, `calculator`, `weather`, `sequential-thinking`. Repeatable; combines with `--mcp-config` (a name both use is an error). The Web UI's **MCP** button lists the catalog and your own servers and, for a browser on this machine, turns them on and off while the server runs (`GET /api/mcp`, `POST /api/mcp/{id}`) and adds, edits, deletes, restores and imports servers (`PUT`/`DELETE /api/mcp/servers/{id}`, `POST /api/mcp/servers/{id}/restore`, `POST /api/mcp/servers`); what it turns on, and the servers it adds, are kept in `~/.tensorsharp/mcp-servers.json` and start again with the host. A Web UI request can narrow the servers it is offered with `"mcp_servers": ["fetch"]`; a request on the API endpoints gets MCP tools only by listing servers that way, and then the tools of only the servers it lists. Env: `TS_MCP`. |
 | `--mcp-config <file>` | Connect to the MCP servers a JSON file lists and offer their tools to the model, beside the host's own (as Codex does): the `mcpServers` shape Claude Desktop, Cursor and MCP server READMEs use, `{"mcpServers": {"playwright": {"command": "npx", "args": ["@playwright/mcp@latest", "--headless"]}}}` for a local (stdio) server or `{"url": "https://…/mcp", "headers": {…}}` for a remote (Streamable HTTP) one, plus `env`, `cwd`, `enabledTools`, `disabledTools`, `startupTimeoutSec` (default 30), `toolTimeoutSec` (default 300) and `disabled`; `${env:NAME}` in a value reads that variable. Tools are named `mcp__<server>__<tool>`. This is how a browser (Playwright MCP), a desktop (a computer-use server) or any service with an MCP server becomes a tool. The servers are the operator's: they run with the host's permissions, outside the code sandbox, and every tool they list is offered to every request that offers host tools (never to a client that runs its own tool loop) unless the filters leave it out. A malformed file stops startup; a server that does not start is a warning and offers no tools. See [docs/mcp.md](docs/mcp.md). Env: `TS_MCP_CONFIG`. |
-| `--code-exec` | Offer the model the `shell`, `read_file`, `write_file` and `apply_patch` tools. `shell` runs a real command line and returns its exit code plus merged stdout/stderr; use `write_file` to create new files and `apply_patch` for every modification to one or multiple existing files. Web UI keeps one workspace per chat session. Every OpenAI Chat, OpenAI Responses, and Ollama HTTP request gets a private workspace across its internal tool rounds and that workspace is deleted after the response. Commands run in a required OS sandbox on macOS/Linux, and the server refuses to run them if confinement is unavailable unless the operator explicitly sets `--code-exec-unconfined`; Windows always needs that escape hatch. Network is denied independently by default and enabled only by `--code-exec-allow-network`. All built-in tools are answered in process rather than returned to the API client. Off by default. Env: `TS_CODE_EXEC` (anything but `0` counts as on). |
+| `--code-exec` | Offer the model the `shell`, `read_file`, `write_file` and `apply_patch` tools. `shell` runs a real command line and returns its exit code plus merged stdout/stderr; use `write_file` to create new files and `apply_patch` for every modification to one or multiple existing files. Web UI keeps one workspace per chat session. An OpenAI Chat, OpenAI Responses, Anthropic Messages or Ollama HTTP request gets the tools only when it asks for skills (`"skills"` or `"skills_discovery": true`), then a private workspace across its internal tool rounds that is deleted after the response. Commands run in a required OS sandbox on macOS/Linux, and the server refuses to run them if confinement is unavailable unless the operator explicitly sets `--code-exec-unconfined`; Windows always needs that escape hatch. Network is denied independently by default and enabled only by `--code-exec-allow-network`. All built-in tools are answered in process rather than returned to the API client. Off by default. Env: `TS_CODE_EXEC` (anything but `0` counts as on). |
 | `--code-exec-allow-install` | Let the model install pip/npm packages into the active Web-session or HTTP-request workspace; requires `--code-exec`. This permission does **not** give model-authored commands a socket. TensorSharp reads recognised install commands, validates package names, performs installs with a host-built argument vector (prebuilt wheels and no install scripts; on macOS also sandboxed pure-Python source builds), and substitutes `true` or `false` back into the command line. Later generated code remains offline unless `--code-exec-allow-network` is separately set. Env: `TS_CODE_EXEC_ALLOW_INSTALL`. |
 | `--code-exec-allow-network` | Give every model-authored command unrestricted host IP-network access: generated code can resolve DNS, fetch URLs, follow redirects, call remote APIs, reach LAN/loopback services and open IP listening sockets. **Off by default** and requires `--code-exec`. Write and home-read confinement remain active on macOS and Linux. Linux additionally bounds descendants with a PID namespace. On macOS, children inherit Seatbelt and ordinary process groups are stopped, but a deliberately detached child can outlive the request; every result reports that gap. macOS denies common `/private/tmp/com.apple.launchd*` pathname sockets while permitting runtime-required Mach lookup and the exact mDNSResponder pathname socket required for DNS, and Linux hides common `/run` endpoints, but this is not a complete local Unix-IPC boundary: macOS retains shared-temporary-directory Unix IPC for compatibility, and Linux's host network namespace may expose abstract sockets and pathname sockets outside `/run`. Other host-readable files and IP services may therefore be reached and exfiltrated; remote prompt injection and untrusted downloads are additional risks. Credential-free host HTTP/SOCKS proxy settings are passed only in this mode. Configured custom-CA bundles up to 16 MiB are read once; only validated public certificates are copied into a read-only per-session snapshot, so the host source path and adjacent data are not exposed. Authenticated proxies need a credential-free host-side forwarder. Package/install-domain allow-lists constrain only the recognised host installer; unrestricted generated code can fetch or execute artifacts directly. This is independent of `--code-exec-allow-install` and `--skills-allow-network`. On Windows, `--code-exec-unconfined` is still required. Env: `TS_CODE_EXEC_ALLOW_NETWORK` (anything but `0` counts as on). |
 | `--code-exec-packages <list>` | Restrict installs to these package names, comma-separated; anything else is refused and the model is told which names are allowed (default: empty, meaning any package — and at most 16 packages in one install either way). Matching is on the bare name, so a version the model pins (`numpy==2.1.0`) still matches the entry `numpy`. It was retired when the tool surface became a shell, because a model typing its own `pip install` could spell the request in ways a name list could not see; it is back because the **host** performs every install again — it reads the names out of the model's command rather than running that command, and builds the installer's argument vector itself, so the list applies to recognised requests however they were spelled (`pip`, `pip3`, `python -m pip`, a requirements file). Only meaningful with `--code-exec-allow-install`. With `--code-exec-allow-network`, this list is not a security boundary: generated code can fetch or execute artifacts without using the host installer. |
@@ -830,8 +831,10 @@ searches files and checks results; the model reads a file with `read_file`,
 creates one with `write_file` (create-only) and changes an existing one only with
 `apply_patch`, then runs the code, reads the traceback and fixes it — which is why
 `--skills-max-rounds` rises from 8 to 24 when this is on. Web UI keeps one filesystem workspace per chat session. Each OpenAI
-Chat, OpenAI Responses, or Ollama HTTP request instead gets a private workspace
-across its internal tool rounds, and the server deletes it after the response.
+Chat, OpenAI Responses, Anthropic Messages or Ollama HTTP request that asks for
+skills (`"skills"` or `"skills_discovery": true`; without that it gets no code tools)
+instead gets a private workspace across its internal tool rounds, and the server
+deletes it after the response.
 Files and host-installed packages remain available within that lifetime, but
 each shell call is a fresh confined process; do not rely on virtualenv activation,
 PATH changes, or a resident shell surviving between calls. The network rule
@@ -935,12 +938,14 @@ for the inverse (clients always win), which is what versions before this flag
 did unconditionally.
 
 **Sub-agents (multi-agent delegation).** On the server's chat paths —
-`/v1/chat/completions`, `/v1/responses`, Ollama `/api/chat/ollama` and the Web
-UI's `/api/chat` — a model can hand independent parts of a request to bounded
-child agents through five built-in tools (`spawn_agent`, `wait_agent`,
+`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, Ollama `/api/chat/ollama`
+and the Web UI's `/api/chat` — a model can hand independent parts of a request to
+bounded child agents through five built-in tools (`spawn_agent`, `wait_agent`,
 `send_input`, `close_agent`, `list_agents`) and then combine their reports into one
-answer. It is on by default and the model decides whether to delegate; nothing
-forces a spawn. It does not depend on `--code-exec` or Agent Skills. Every family
+answer. It is on by default for the Web UI's chat, and offered to a request on the
+API endpoints only when it sends `"multi_agent": true` (as are the host's skills,
+code and MCP tools, which an API request gets only when it asks); the model decides
+whether to delegate, and nothing forces a spawn. It does not depend on `--code-exec` or Agent Skills. Every family
 that renders tool declarations and has a tool parser takes part — not Mistral 3,
 Hunyuan Dense or DiffusionGemma — and there is no model-size gate. A child runs on
 the same model and sampling as its parent with its own copy of the KV state; the
@@ -948,9 +953,9 @@ parent's shared prompt prefix is checkpointed so siblings restore it instead of
 prefilling it again. `explorer` and `reviewer` children are always read-only, a
 `worker` is read-only unless `--agents-allow-worker-tools` is set, host tool calls
 across one request's tree run one at a time, and client-supplied tools are never
-passed to a child. A request can send `"multi_agent": false` to opt out; it cannot
-turn delegation on where the host turned it off, raise a limit, or enable worker
-tools. TensorAgent enables delegation the same way; the CLI has no sub-agents. No
+passed to a child. A Web UI request can send `"multi_agent": false` to opt out; no
+request can turn delegation on where the host turned it off, raise a limit, or
+enable worker tools. TensorAgent enables delegation the same way; the CLI has no sub-agents. No
 latency, quality or delegation-rate measurements are published. Full design:
 [Multiple agents](docs/multi_agent.md).
 
@@ -2510,8 +2515,8 @@ time or resident footprint measured for a V4.1 full checkpoint. See
 |---|---|---|---|
 | Agent Skills | ON | `TS_NO_SKILLS=1` disables the feature | `--no-skills` |
 | Skill directories to scan | every existing `.agents/skills` from the working directory up to the Git repository root (nearest first), then `<binDir>/skills` (created if missing); the server also scans `<binDir>/skills` first as its upload directory, even with `--skills-dir` | `TS_SKILLS_DIR` (path-separator-separated list; replaces the defaults) | `--skills-dir <path>` (repeatable; replaces the defaults) |
-| Skills active up front | none | — | `--skill <name>` (repeatable); per request, `"skills": [...]` |
-| Advertising unselected skills to the model | ON | — | `--skills-no-discovery`; per request, `"skills_discovery": false` |
+| Skills active up front | none (an API request: none unless it asks for skills) | — | `--skill <name>` (repeatable); per request, `"skills": [...]` |
+| Advertising unselected skills to the model | ON for the Web UI; OFF for API requests (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat/ollama`) | — | `--skills-no-discovery`; per request, `"skills_discovery": false` / `true` |
 | `skills_run` (executing a skill's scripts) | **OFF** | **`TS_SKILLS_ALLOW_EXEC=1`** | `--skills-allow-exec` |
 | Skill-script OS sandbox | `required` (refuse when safe confinement is unavailable) | `TS_SKILLS_SANDBOX` | `--skills-sandbox off\|preferred\|required` |
 | Skill-script network access | **OFF** | `TS_SKILLS_ALLOW_NETWORK=1` | `--skills-allow-network` |
@@ -2561,7 +2566,7 @@ script gets that error instead of watching a setting be ignored.
 
 | Feature | Default | Env vars | CLI equivalent |
 |---|---|---|---|
-| Model-selected delegation on the chat endpoints (tool-capable families) | ON | `TS_NO_MULTI_AGENT` (any non-empty value other than `0`) disables it | `--no-multi-agent`; per request, `"multi_agent": false` |
+| Model-selected delegation on the chat endpoints (tool-capable families) | ON for the Web UI's `/api/chat`; on API requests only with `"multi_agent": true` | `TS_NO_MULTI_AGENT` (any non-empty value other than `0`) disables it | `--no-multi-agent`; per request, `"multi_agent": false` / `true` |
 | Delegation limits: concurrent / total children, depth, rounds per child, shared generations, child timeout, report size | `3` / `8`, `2`, `8`, `48`, `180` s, `8000` chars | — | `--agents-max-concurrent`, `--agents-max-count`, `--agents-max-depth`, `--agents-max-rounds`, `--agents-max-generations`, `--agents-timeout`, `--agents-max-result-chars` |
 | Mutable tools for `worker` children | **OFF** (every child read-only) | — | `--agents-allow-worker-tools` |
 
@@ -3278,8 +3283,8 @@ spoken from its text, so its prompt is the text turn's (no speech line in the sy
 replies** on or off in a conversation keeps reusing the cached prefix. On `/v1/chat/completions` a request whose
 text completion would be a plain English reply (no reasoning, no tool of the client's or the host's, no skill, no
 knowledge) is still one driven generation that interleaves text and speech (its first audio in tens of
-milliseconds); a host's skills catalog, `--code-exec` and sub-agents (on by default) give every completion tools, so
-there it is spoken from its text too.
+milliseconds); a request that asks for the host's skills, code tools or sub-agents has tools, so there it is spoken
+from its text too.
 
 Text replies of LFM3-Omni never sample the media placeholders, and a text-only reply never opens speech
 (`<|audio_start|>`, `<|mixed_start|>` are banned), as the model card's `generate` does. A spoken assistant turn
@@ -3333,7 +3338,8 @@ curl -X POST http://localhost:5000/api/chat/ollama \
 # /api/chat). On a server started with --no-skills the OpenAI, Responses and Ollama
 # routes answer such a request with 400, while the Web UI's /api/chat ignores the
 # field. Optional "skills_discovery": false restricts the request to exactly the
-# skills it names.
+# skills it names. A request on these API routes that sends neither "skills" nor
+# "skills_discovery": true gets no skills, nor any other host tool.
 # The model's skills_read calls are answered inside the server, so the response is
 # an ordinary completion rather than a tool call the client has to service.
 curl -X POST http://localhost:5000/api/chat/ollama \
@@ -3358,11 +3364,12 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 # request carries an anthropic-version header); GET /v1/models/{id} returns it or a 404.
 curl http://localhost:5000/v1/models/gemma-4-E4B-it-Q8_0
 
-# Opt one request out of sub-agent delegation, which is on by default for
-# tool-capable models. "multi_agent": false can only turn it off, never on.
+# Ask for sub-agent delegation on one request: an API request gets the delegation
+# tools (like every host tool) only when it asks. "multi_agent": true cannot turn
+# it on where the server was started with --no-multi-agent.
 curl -X POST http://localhost:5000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model": "gemma-4-E4B-it-Q8_0.gguf", "messages": [{"role": "user", "content": "Compare these two designs."}], "multi_agent": false}'
+  -d '{"model": "gemma-4-E4B-it-Q8_0.gguf", "messages": [{"role": "user", "content": "Compare these two designs."}], "multi_agent": true}'
 
 # Responses API. "input" is a string or an item array, "instructions" the system
 # text, "max_output_tokens" the limit; the completed response is stored (unless
