@@ -339,9 +339,11 @@ namespace TensorSharp.Models
 
         /// <summary>What the load-time locking of the tiered layers' expert stacks did
         /// (<see cref="LockTieredStacksForPromptStreaming"/>): tiered layers it looked at, layers locked, layers whose stream
-        /// does not fit the device, layers the pin budget (or the driver) left unlocked, the bytes locked, the seconds taken.</summary>
+        /// does not fit the room the serving allocations leave, layers the pin budget (or the driver) left unlocked, the bytes
+        /// locked, the seconds taken; the largest stream plan's required bytes, the least free bytes a plan read, and the
+        /// reserve taken from them.</summary>
         internal readonly record struct TierStreamLockSummary(int Tiered, int Locked, int DoesNotFit, int NotLocked, long Bytes,
-            double Seconds);
+            double Seconds, long Required, long Free, long Reserve);
 
         /// <summary>The load's <see cref="TierStreamLockSummary"/> (null where the load locked nothing: no tiers, another
         /// backend, the choice forced off).</summary>
@@ -349,31 +351,35 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Page-lock the tiered layers' expert stacks at load, before the model serves, where their prompt spans' whole-stack
-        /// stream fits the device (TSGgml_MoeTierStreamPrelock: the per-span choice's own memory plan, for a span of
-        /// <paramref name="rows"/> rows, against the device's room now). The stream copies a span's routed experts from
-        /// page-locked host memory; locked on the stream's first span instead, the first request after a launch paid it on
-        /// its critical path: Qwen4-35B-A3B UD-Q4_K_M with the 16 GB tiered plan on an RTX A5000 (driver 595.112.07, which
-        /// copies the locked pages of the read-only mapping, ~0.5 s/GiB), 17.7 GiB of stacks, 200-660 ms a layer: the first
-        /// 1,885-token request's TTFT 11.1-13.3 s against 5.0-5.5 s with the conveyor. Only on ggml_cuda with the choice on
-        /// (TS_HOST_MOE_PROMPT_COLD unset), one device. A stack that does not fit is not locked (DeepSeek V4.1's 3.0-3.7 GB
-        /// layers beside an A40's tier), and the pin budget's rails hold: once it stops pinning, the remaining layers' spans take
-        /// the conveyor. Synchronous: no thread outlives the load.
+        /// stream fits the room the serving allocations will leave (TSGgml_MoeTierStreamPrelock: the per-span choice's own memory
+        /// plan, for a span of <paramref name="rows"/> rows, against the device's free bytes now less
+        /// <paramref name="reserveBytes"/> - what the runtime still allocates beside the stream: its step graphs and the caches'
+        /// growth). The stream's own buffer does not exist yet; it is part of what must fit. The stream copies a span's routed
+        /// experts from page-locked host memory; locked on the stream's first span instead, the first request after a launch
+        /// paid it on its critical path: Qwen4-35B-A3B UD-Q4_K_M with the 16 GB tiered plan on an RTX A5000 (driver
+        /// 595.112.07, which copies the locked pages of the read-only mapping, ~0.5 s/GiB), 17.7 GiB of stacks, 200-660 ms a
+        /// layer: the first 1,885-token request's TTFT 11.1-13.3 s against 5.0-5.5 s with the conveyor. Planned against the
+        /// room the load saw, DeepSeek V4.1 on an A40 locked 9 layers (27.1 GiB, the pin budget) whose stream then found no
+        /// room once the caches and graphs existed (3,485 MiB required against 309 free and 3,165 reusable). Only on ggml_cuda
+        /// with the choice on (TS_HOST_MOE_PROMPT_COLD unset), one device. The pin budget's rails hold: once it stops pinning,
+        /// the remaining layers stay unlocked. Synchronous: no thread outlives the load.
         /// </summary>
-        private protected void LockTieredStacksForPromptStreaming(string family, int rows, int expertsUsed)
+        private protected void LockTieredStacksForPromptStreaming(string family, int rows, int expertsUsed, long reserveBytes)
         {
             TierStreamLockForTests = null;
-            if (_backend != BackendType.GgmlCuda || _tierExperts == null || _stackedExpertWeights == null || rows <= 0 || expertsUsed <= 0)
+            if (_backend != BackendType.GgmlCuda || _tierExperts == null || _stackedExpertWeights == null || rows <= 0
+                || expertsUsed <= 0 || reserveBytes < 0)
                 return;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             int tiered = 0, locked = 0, noFit = 0, notLocked = 0;
-            long bytes = 0, required = 0, free = 0;
+            long bytes = 0, required = 0, free = long.MaxValue;
             for (int l = 0; l < _tierExperts.Length; l++)
             {
                 if (_tierExperts[l] == null || !TryGetLayerExperts(l, out var gate, out var up, out var down))
                     continue;
                 var r = GgmlBasicOps.MoeTierStreamPrelock(gate.Data, up.Data, down.Data, gate.GgmlType, up.GgmlType, down.GgmlType,
                     gate.PerExpertNe0, gate.PerExpertNe1, gate.TotalRawBytes, up.TotalRawBytes, down.TotalRawBytes, gate.NumExperts,
-                    Math.Min(expertsUsed, gate.NumExperts), rows);
+                    Math.Min(expertsUsed, gate.NumExperts), rows, reserveBytes);
                 switch (r.Result)
                 {
                     case GgmlBasicOps.MoeTierStreamPrelockResult.NotApplicable:
@@ -389,8 +395,6 @@ namespace TensorSharp.Models
                         break;
                     case GgmlBasicOps.MoeTierStreamPrelockResult.DoesNotFit:
                         noFit++;
-                        required = Math.Max(required, r.Required);
-                        free = r.Free;
                         break;
                     default:
                         notLocked++;
@@ -398,21 +402,26 @@ namespace TensorSharp.Models
                 }
                 tiered++;
                 bytes += r.LockedBytes;
+                if (r.Required > 0) required = Math.Max(required, r.Required);
+                if (r.Free > 0) free = Math.Min(free, r.Free);
             }
             if (tiered == 0)
                 return;
+            if (free == long.MaxValue) free = 0;
             double seconds = sw.Elapsed.TotalSeconds;
-            TierStreamLockForTests = new TierStreamLockSummary(tiered, locked, noFit, notLocked, bytes, seconds);
+            TierStreamLockForTests = new TierStreamLockSummary(tiered, locked, noFit, notLocked, bytes, seconds, required, free, reserveBytes);
             if (locked > 0)
                 Console.WriteLine($"[moe-offload] {family}: page-locked {bytes / (double)(1L << 30):F1} GiB of {locked} of {tiered} " +
                     $"tiered layers' expert stacks for prompt streaming in {seconds:F1} s (TS_HOST_MOE_PROMPT_COLD=device turns the " +
                     "stream off)");
             if (noFit + notLocked > 0)
                 Console.WriteLine($"[moe-offload] {family}: {noFit + notLocked} of {tiered} tiered layers' expert stacks were not " +
-                    "page-locked, so their prompt spans take the conveyor: " +
-                    (noFit > 0 ? $"{noFit} do not fit the device's stream plan ({TierGb(required)} required, {TierGb(free)} free)" : "") +
+                    "page-locked at load: " +
+                    (noFit > 0 ? $"{noFit} do not fit the room the serving allocations leave ({TierGb(required)} required, " +
+                        $"{TierGb(free)} free less a {TierGb(reserveBytes)} reserve for the step graphs and the caches' growth)" : "") +
                     (noFit > 0 && notLocked > 0 ? ", " : "") +
-                    (notLocked > 0 ? $"{notLocked} past the host pinning budget or refused by the driver" : "") + ".");
+                    (notLocked > 0 ? $"{notLocked} past the host pinning budget or refused by the driver" : "") +
+                    "; their prompt spans take the conveyor unless a span finds room to stream.");
         }
     }
 }

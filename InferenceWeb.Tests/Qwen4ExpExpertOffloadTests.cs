@@ -1066,7 +1066,8 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// stream (ModelBase.LockTieredStacksForPromptStreaming). <paramref name="rates"/> (stream, conveyor ns per byte) are held
     /// through the run; (0, 0) leaves them to be measured from scratch.
     /// </summary>
-    private TieredPlanRun RunTieredPlan(string? cold, (double Stream, double Cold) rates, Action? beforeLoad = null)
+    private TieredPlanRun RunTieredPlan(string? cold, (double Stream, double Cold) rates, Action? beforeLoad = null,
+        long? reserve = null, Action? afterLoad = null)
     {
         string profile = Path.Combine(_dir, "tiered-plan-profile.json");
         if (!File.Exists(profile))
@@ -1078,6 +1079,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         }
         _env.Set("TENSORSHARP_MOE_PROFILE", profile);
         StandardDecoderModel.PlanResidentExpertLayersForTests.Value = Qwen4ExpSyntheticModelBuilder.Layers / 2;
+        StandardDecoderModel.TierStreamLockReserveForTests.Value = reserve;
         using var env = new NativeEnvScope();
         env.Set("TS_HOST_MOE_PROMPT_COLD", cold);
         GgmlBasicOps.MoePromptStreamRatesForTests(rates.Stream, rates.Cold);
@@ -1091,6 +1093,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             {
                 Assert.NotNull(((StandardDecoderModel)model).ExpertOnHostForTests);   // the automatic plan put every layer at a seam
                 locked = model.TierStreamLockForTests;
+                afterLoad?.Invoke();
             });
             long[] choice = GgmlBasicOps.MoePromptStreamChoiceCounters().Zip(choiceBefore, (a, b) => a - b).ToArray();
             return new TieredPlanRun(rows, locked, choice, GgmlBasicOps.MoePromptColdCounters()[0] - conveyedBefore,
@@ -1100,12 +1103,14 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         {
             GgmlBasicOps.MoePromptStreamRatesForTests(0, 0);
             StandardDecoderModel.PlanResidentExpertLayersForTests.Value = null;
+            StandardDecoderModel.TierStreamLockReserveForTests.Value = null;
             _env.Set("TENSORSHARP_MOE_PROFILE", null);
         }
     }
 
     private static string Describe(TieredPlanRun r) =>
-        $"locked {(r.Lock is { } l ? $"{l.Locked} of {l.Tiered} layers ({l.Bytes} bytes; {l.DoesNotFit} do not fit, {l.NotLocked} not locked)" : "nothing")}; " +
+        $"locked {(r.Lock is { } l ? $"{l.Locked} of {l.Tiered} layers ({l.Bytes} bytes; {l.DoesNotFit} do not fit, {l.NotLocked} not locked; " +
+            $"{l.Required} bytes required, {l.Free} free less a {l.Reserve} reserve)" : "nothing")}; " +
         $"{r.Choice[0]} spans chosen: {r.Choice[1]} streamed, {r.Choice[2]} conveyed, {r.Choice[3]} no room, {r.Choice[4]} unlocked, " +
         $"{r.Choice[5]} bytes locked inside spans; {r.Conveyed} conveyor spans; first span {r.FirstPath switch { 1 => "streamed", 2 => "conveyed", _ => "none" }}";
 
@@ -1154,7 +1159,12 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// layers' spans stream and the others' take the conveyor (declined as unlocked);</item>
     /// <item>a budget below one stack: nothing locked, every span conveyed, bit for bit as <c>TS_HOST_MOE_PROMPT_COLD=device</c>;</item>
     /// <item>a stream plan that finds no room (the StreamNoRoom fault, as DeepSeek V4.1's 3.0-3.7 GB stacks beside an A40's tier):
-    /// nothing locked, every span conveyed, bit for bit as <c>=device</c> under the same fault.</item>
+    /// nothing locked, every span conveyed, bit for bit as <c>=device</c> under the same fault;</item>
+    /// <item>a stream that fits the room the load sees but not what the runtime's own allocations leave (a reserve 64 MiB past the
+    /// free bytes, the step graphs' and caches' stand-in; the stream then finds no room at run time, the fault injected after the
+    /// load): nothing locked, every span conveyed, bit for bit as <c>=device</c> under the same fault - where the load had
+    /// planned against the free bytes alone, as DeepSeek V4.1 on an A40 did (9 layers locked, 27.1 GiB, then 3,485 MiB required
+    /// against 309 free and 3,165 reusable at run time); with the reserve 64 MiB short of the free bytes, every layer locks.</item>
     /// </list>
     /// One of the fixture's eight layers takes no choice: layer 2's experts are larger (IQ4_XS and Q8_0), so the profile's budget
     /// gives it a tier smaller than a row's routes, the step graph builds no tier part for its prompt span, and the span streams
@@ -1180,8 +1190,22 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, 0); }
         }
         TieredPlanRun noRoom = NoRoom(null), noRoomDevice = NoRoom("device");
+        // The runtime's allocations leave no room for the stream: the load's reserve past the free bytes, the fault at run time.
+        long free = full.Lock.Value.Free, margin = 64L << 20;
+        TieredPlanRun RunTimeNoRoom(string? cold, long reserve)
+        {
+            try
+            {
+                return RunTieredPlan(cold, streamFaster, reserve: reserve,
+                    afterLoad: () => GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, int.MaxValue));
+            }
+            finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, 0); }
+        }
+        TieredPlanRun reserved = RunTimeNoRoom(null, free + margin), reservedDevice = RunTimeNoRoom("device", free + margin);
+        TieredPlanRun roomy = RunTieredPlan(null, streamFaster, reserve: Math.Max(0, free - margin));
         foreach (var (label, r) in new[] { ("unconstrained", full), ("half budget", half), ("no budget", none), ("no room", noRoom),
-                     ("=device", device), ("=device, no room", noRoomDevice) })
+                     ("=device", device), ("=device, no room", noRoomDevice), ("reserve past the free bytes", reserved),
+                     ("=device, no room at run time", reservedDevice), ("reserve short of the free bytes", roomy) })
             _output.WriteLine($"{label}: {Describe(r)}");
         var failures = new List<string>();
         // Every span the choice saw either streamed (a locked layer) or was declined as unlocked and conveyed: none had no room
@@ -1199,10 +1223,18 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             failures.Add($"no room: {Describe(noRoom)} (want nothing locked and every span conveyed)");
         if (!(noRoomDevice.Lock == null && noRoomDevice.Choice[0] == 0 && noRoomDevice.Conveyed == noRoom.Conveyed))
             failures.Add($"=device, no room: {Describe(noRoomDevice)}");
+        if (!(reserved.Lock is { } rs && rs.Locked == 0 && rs.DoesNotFit == rs.Tiered && rs.Bytes == 0 && rs.Required <= rs.Free && rs.Required > rs.Free - rs.Reserve
+              && reserved.Choice[0] > 0 && reserved.Choice[1] == 0 && reserved.Choice[3] == reserved.Choice[0] && reserved.Choice[6] == 0
+              && reserved.Conveyed == reserved.Choice[0]))
+            failures.Add($"reserve past the free bytes: {Describe(reserved)} (want nothing locked, every span conveyed, none declined while locked)");
+        if (!(roomy.Lock is { } ry && ry.Locked == ry.Tiered && ry.Bytes > 0 && roomy.Choice[5] == 0))
+            failures.Add($"reserve short of the free bytes: {Describe(roomy)} (want every layer locked)");
         for (int i = 0; i < device.Rows.Length; i++)
         {
             if (!none.Rows[i].AsSpan().SequenceEqual(device.Rows[i])) failures.Add($"no budget: row {i} differs from =device");
             if (!noRoom.Rows[i].AsSpan().SequenceEqual(noRoomDevice.Rows[i])) failures.Add($"no room: row {i} differs from =device under the same fault");
+            if (!reserved.Rows[i].AsSpan().SequenceEqual(reservedDevice.Rows[i]))
+                failures.Add($"reserve past the free bytes: row {i} differs from =device under the same fault");
         }
         Assert.True(failures.Count == 0, string.Join("; ", failures));
         AssertClose("tiered load, half the stacks locked", half.Rows, device.Rows, Bound(BackendType.GgmlCuda));

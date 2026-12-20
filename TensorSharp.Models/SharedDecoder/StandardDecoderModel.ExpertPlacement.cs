@@ -616,6 +616,10 @@ namespace TensorSharp.Models
         /// free memory (<see cref="PlanCuda"/>).</summary>
         internal static readonly System.Threading.AsyncLocal<int?> PlanResidentExpertLayersForTests = new();
 
+        /// <summary>Tests: the device bytes the load-time locking of the tiered stacks reserves for the runtime's own allocations
+        /// (default <see cref="ExpertPlacementPlanner.DeviceScratchBytes"/>).</summary>
+        internal static readonly System.Threading.AsyncLocal<long?> TierStreamLockReserveForTests = new();
+
         /// <summary>Tests: whether each layer's routed experts run on the host (null: no plan offloaded any).</summary>
         internal bool[] ExpertOnHostForTests => _expertOnHost;
 

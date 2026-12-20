@@ -32,6 +32,7 @@
 // cost — the C# layer simply passes the base pointer of expert 0.
 
 #include "ggml_ops_internal.h"
+#include "ggml_ops_moe_stream_memory.h"
 #include "dsv41_engram_io.h"
 #if defined(TSG_GGML_USE_METAL)
 #include "tsm/tsm_moe.h"
@@ -525,6 +526,10 @@ namespace
         // With stream_declined: once the plan fits and the stacks are locked, return 1 with nothing uploaded or computed (the
         // load-time locking, TSGgml_MoeTierStreamPrelock).
         bool stream_lock_only = false;
+        // With stream_declined: device bytes the runtime will still allocate beside the stream (the step graphs, the caches'
+        // growth), taken from the free bytes the plan reads before it fits: the load-time locking plans against the room the
+        // serving allocations leave, not the room the load sees.
+        std::size_t stream_reserve = 0;
     };
 
     // Why a stream offered a tiered prompt span's cold routes did not take them (MoEFFNGraphParams::stream_declined).
@@ -1905,7 +1910,9 @@ namespace
                 // the host's pages): otherwise the seam's cold path takes them, never the host or smaller batches. Locked here,
                 // once the plan fits, so a layer that cannot stream locks nothing.
                 if (p.stream_plan != nullptr) *p.stream_plan = plan;
-                if (!fits)
+                const bool fits_after = fits && (p.stream_reserve == 0 || (plan.free >= p.stream_reserve
+                    && moe_stream_memory_fits(plan.required, plan.free - p.stream_reserve, plan.reusable)));
+                if (!fits_after)
                 {
                     *p.stream_declined = kStreamDeclinedNoRoom;
                     return 0;
@@ -3620,8 +3627,9 @@ namespace
     std::mutex g_prompt_choice_mutex;
     // Process totals (TSGgml_MoePromptStreamChoiceCounters): spans the choice saw, spans the stream computed, spans the
     // conveyor computed, stream choices its memory plan found no room for, stream choices whose stacks did not lock, bytes the
-    // streamed spans page-locked themselves (none where the load locked the stacks).
-    std::atomic<long long> g_prompt_choice_counters[6];
+    // streamed spans page-locked themselves (none where the load locked the stacks), stream choices that found no room though
+    // their stacks were page-locked (at load, or by an earlier span).
+    std::atomic<long long> g_prompt_choice_counters[7];
 
     void prompt_choice_first(int path)
     {
@@ -3744,9 +3752,31 @@ namespace
                 clear_last_error();
                 return true;
             }
+            if (s_timing && declined != 0)
+            {
+                // Every declined span, for counting (the lines below are warn-once): locked=1 where the stacks were locked.
+                const bool was_locked = host_pin_covers(hm.gate_data, static_cast<std::size_t>(hm.gate_bytes))
+                    && host_pin_covers(hm.up_data, static_cast<std::size_t>(hm.up_bytes))
+                    && host_pin_covers(hm.down_data, static_cast<std::size_t>(hm.down_bytes));
+                std::fprintf(stderr, "[HOSTMOE-PROMPT-STREAM] layer=%d rows=%d declined=%s locked=%d required=%.1f MiB free=%.1f MiB "
+                    "reusable=%.1f MiB\n", hm.layer, T, declined == kStreamDeclinedNoRoom ? "no-room"
+                    : declined == kStreamDeclinedNotPinned ? "not-locked" : "not-streamed", was_locked ? 1 : 0,
+                    plan.required / 1048576.0, plan.free / 1048576.0, plan.reusable / 1048576.0);
+            }
             if (declined == kStreamDeclinedNoRoom)
             {
                 g_prompt_choice_counters[3].fetch_add(1, std::memory_order_relaxed);
+                if (host_pin_covers(hm.gate_data, static_cast<std::size_t>(hm.gate_bytes))
+                    && host_pin_covers(hm.up_data, static_cast<std::size_t>(hm.up_bytes))
+                    && host_pin_covers(hm.down_data, static_cast<std::size_t>(hm.down_bytes)))
+                {
+                    g_prompt_choice_counters[6].fetch_add(1, std::memory_order_relaxed);
+                    static std::atomic<bool> s_locked_noted{false};
+                    if (!s_locked_noted.exchange(true))
+                        std::fprintf(stderr, "[host-moe] layer %d (%d rows): its expert stacks are page-locked but the whole-stack "
+                            "stream does not fit now (%.1f MiB required, %.1f MiB free, %.1f MiB reusable); the cold path takes the "
+                            "span\n", hm.layer, T, plan.required / 1048576.0, plan.free / 1048576.0, plan.reusable / 1048576.0);
+                }
                 static std::atomic<bool> s_noted{false};
                 if (!s_noted.exchange(true))
                     std::fprintf(stderr, "[host-moe] layer %d (%d rows): the whole-stack stream does not fit now (%s: %.1f MiB "
@@ -5616,11 +5646,12 @@ extern "C"
 
     // Process totals of the tiered prompt spans' choice (prompt_cold_span_impl): spans the choice saw, spans the whole-stack
     // stream computed, spans the conveyor computed, stream choices whose memory plan found no room, stream choices whose stacks
-    // did not lock, bytes the streamed spans page-locked themselves. Monotonic.
+    // did not lock, bytes the streamed spans page-locked themselves, stream choices that found no room though their stacks
+    // were page-locked. Monotonic.
     TSG_EXPORT int TSGgml_MoePromptStreamChoiceCounters(long long* out, int capacity)
     {
         if (out == nullptr || capacity <= 0) return 0;
-        const int n = capacity < 6 ? capacity : 6;
+        const int n = capacity < 7 ? capacity : 7;
         for (int i = 0; i < n; ++i) out[i] = g_prompt_choice_counters[i].load(std::memory_order_relaxed);
         return n;
     }
@@ -5646,15 +5677,18 @@ extern "C"
     // Load-time page-locking for the tiered prompt spans' whole-stack stream (ModelBase.LockTieredStacksForPromptStreaming, after
     // the tier plan and the device uploads, before the model serves). For the tiered layer whose gate stack is at `gate`, on
     // ggml_cuda with the choice on (TS_HOST_MOE_PROMPT_COLD unset, a tier's mode -1 or 4), one device: the stream graph a prompt
-    // span of `rows` rows (at least the stream threshold) builds over the layer's stacks is planned against the device's room
-    // now - the per-span choice's own test (plan_moe_stream_memory) - and where it fits the stacks are page-locked under the
+    // span of `rows` rows (at least the stream threshold) builds over the layer's stacks is planned with the per-span choice's
+    // own test (plan_moe_stream_memory, moe_stream_memory_fits) against the room the serving allocations will leave: the
+    // device's free bytes now less `reserve` (what the runtime still allocates beside the stream: its step graphs and the
+    // caches' growth); the stream's own buffer does not exist at load and is part of the plan's required bytes, so it counts
+    // only what is reusable then (nothing, unless a stream ran before). Where it fits the stacks are page-locked under the
     // usual rails (the pin budget, half of MemAvailable a range). Nothing is uploaded or computed; the experts' activation does
     // not change the plan's buffers (SwiGLU is planned). out[4]: bytes newly locked, then the plan's required, free and reusable
     // bytes. Returns 1 locked, 2 the stream does not fit now, 3 not locked (budget or refused), 0 not applicable (no tier,
     // another backend, the choice forced off, a mesh), -1 an error (TSGgml_GetLastError).
     TSG_EXPORT int TSGgml_MoeTierStreamPrelock(void* gate, void* up, void* down, int gate_type, int up_type, int down_type,
         long long hidden, long long n_ff, long long gate_bytes, long long up_bytes, long long down_bytes, int num_experts,
-        int n_used, int rows, long long* out, int capacity)
+        int n_used, int rows, long long reserve, long long* out, int capacity)
     {
         if (out != nullptr)
             for (int i = 0; i < capacity; ++i) out[i] = 0;
@@ -5669,7 +5703,7 @@ extern "C"
             if (mode != kPromptColdAuto)
                 return 0;
             if (up == nullptr || down == nullptr || hidden <= 0 || n_ff <= 0 || num_experts <= 0 || n_used <= 0
-                || n_used > num_experts || rows <= 0 || gate_bytes <= 0 || up_bytes <= 0 || down_bytes <= 0)
+                || n_used > num_experts || rows <= 0 || gate_bytes <= 0 || up_bytes <= 0 || down_bytes <= 0 || reserve < 0)
             {
                 set_last_error("MoE stream prelock: invalid layer.");
                 return -1;
@@ -5703,6 +5737,7 @@ extern "C"
             p.stream_declined = &declined;
             p.stream_plan = &plan;
             p.stream_lock_only = true;
+            p.stream_reserve = static_cast<std::size_t>(reserve);
             const std::size_t before = host_pinned_bytes();
             g_last_error.clear();
             const int ok = moe_ffn_prefill_graph_impl(p);

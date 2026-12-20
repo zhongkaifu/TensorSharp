@@ -2196,10 +2196,11 @@ namespace TensorSharp.GGML
         /// <summary>Process totals of the tiered prompt spans' choice between the whole-stack stream and the prompt conveyor
         /// (TSGgml_MoePromptStreamChoiceCounters; TS_HOST_MOE_PROMPT_COLD unset, ggml_cuda): spans the choice saw, spans the
         /// stream computed, spans the conveyor computed, stream choices whose memory plan found no room, stream choices whose
-        /// stacks could not be page-locked, bytes the streamed spans page-locked themselves. Monotonic.</summary>
+        /// stacks could not be page-locked, bytes the streamed spans page-locked themselves, stream choices that found no room
+        /// though their stacks were page-locked. Monotonic.</summary>
         public static unsafe long[] MoePromptStreamChoiceCounters()
         {
-            var values = new long[6];
+            var values = new long[7];
             fixed (long* p = values)
                 GgmlNative.TSGgml_MoePromptStreamChoiceCounters(p, values.Length);
             return values;
@@ -2231,16 +2232,17 @@ namespace TensorSharp.GGML
         }
 
         /// <summary>Load-time page-locking for a tiered layer's prompt-span stream (TSGgml_MoeTierStreamPrelock): plans the
-        /// stream graph a span of <paramref name="rows"/> rows builds over the layer's stacks against the device's room now, and
-        /// where it fits locks the stacks. Returns the result with the bytes newly locked and the plan's required, free and
+        /// stream graph a span of <paramref name="rows"/> rows builds over the layer's stacks against the device's free bytes
+        /// now less <paramref name="reserveBytes"/> (what the runtime still allocates beside the stream), and where it fits locks
+        /// the stacks. Returns the result with the bytes newly locked and the plan's required, free (before the reserve) and
         /// reusable bytes.</summary>
         public static unsafe (MoeTierStreamPrelockResult Result, long LockedBytes, long Required, long Free, long Reusable) MoeTierStreamPrelock(
             IntPtr gate, IntPtr up, IntPtr down, int gateType, int upType, int downType, long hidden, long nFf,
-            long gateBytes, long upBytes, long downBytes, int numExperts, int nUsed, int rows)
+            long gateBytes, long upBytes, long downBytes, int numExperts, int nUsed, int rows, long reserveBytes)
         {
             long* values = stackalloc long[4];
             int result = GgmlNative.TSGgml_MoeTierStreamPrelock(gate, up, down, gateType, upType, downType, hidden, nFf,
-                gateBytes, upBytes, downBytes, numExperts, nUsed, rows, values, 4);
+                gateBytes, upBytes, downBytes, numExperts, nUsed, rows, reserveBytes, values, 4);
             return ((MoeTierStreamPrelockResult)result, values[0], values[1], values[2], values[3]);
         }
 
