@@ -795,8 +795,13 @@ product's columns take the one-column mat-vec, a two-warp mat-vec from five
 columns, few-row MMQ from 3 to 6 columns over rows of 2,048 values or more and MMQ
 from nine; a token's experts take the one-token mat-vec alone and a warp a token
 beside others; an attention's tiles and key splits follow its query rows from 3 to
-5 rows on. The mode computes a window's rows with the one-row step's arithmetic and
-leaves the one-row step about as fast as it was. Past a matrix's one-layout width
+5 rows on, and a row's key split follows the keys it reads. The mode computes a
+window's rows with the one-row step's arithmetic and leaves the one-row step about as
+fast as it was. Its attention gives each window row the keys its one-row step reads:
+a window reads its last row's 256-key bucket (from its first row's band bucket with a
+sliding window), so a row below that bucket, or past the band's, reads fewer keys
+alone. Such rows attend each view of the window's keys they may read and keep their
+own, which a row finds from its mask on the device. Past a matrix's one-layout width
 that arithmetic is a mat-vec where ggml takes tensor cores, so it costs the verify:
 on an A40, Qwen4-35B-A3B UD-Q4_K_XL verified 2 / 4 / 8 / 16 rows in 13.7 / 18.2 /
 33.1 / 62.2 ms against 12.7 / 16.1 / 22.0 / 28.2 ms (the one-row step 10.5 ms in
@@ -822,11 +827,31 @@ four and two of four prompts parted. The exceptions:
   cost falls on the first tokens of requests admitted together: the last of four
   short prompts took 228 to 276 ms against 137 to 249 ms, and the four requests
   1 to 5% longer in total.
-- A synthetic Qwen3.5 MoE's four-request decode still parted from its lone runs at
-  one request. `GGML_CUDA_DISABLE_FUSION=1` holds it, so one of ggml-cuda's fusions
-  rounds a row by the step's sequences. Qwen4-35B-A3B's decode did not part.
-- The mode's one-row step keeps the norm's weight multiply unfused, so its greedy
-  text can differ from the default one-row step's.
+- ggml-cuda sums a token's weighted routed experts in one kernel where its allocator
+  placed the step's tensors apart, so whether it did followed the step, not the row.
+  The mode's steps sum them unfused. A synthetic Qwen3.5 MoE's four-request decode had
+  parted from its lone runs at one request on an A40 (`GGML_CUDA_DISABLE_FUSION=1`
+  held it); its 2- to 4-row verify windows parted on an RTX 4090.
+- The mode's one-row step keeps the norm's weight multiply and the experts' weighted
+  sum unfused, so its greedy text can differ from the default one-row step's.
+
+On an RTX 4090 (sm_89) the mode had held only some synthetic families' windows,
+because ggml-cuda takes other kernels there. A one-row attention over an F16 cache
+takes its vector kernel, whose parallel blocks follow the key tiles. So a window row
+over its window's wider keys parted from 512 keys on, where a window crossed a 256-key
+bucket. At 4K keys and more every head layout parted on the A40 and the 4090 alike,
+because the MMA kernel's stream-k ranges follow the key tiles too. A QSA indexer's
+products took a mat-vec, MMF (TF32) or cuBLAS with split K by the step's rows, which
+picked another block at a near tie. With the fixes, all seven synthetic families'
+windows of 2 to 16 rows match their one-row steps bit for bit on both GPUs. The key
+views cost a verify window more attention: a synthetic Qwen3.5 of 16 Q4_K layers (4 of
+them attention) verified 2 / 4 / 8 / 16 rows on the 4090 in 1.23 / 1.49 / 2.35 / 4.48 ms
+against 1.19 / 1.41 / 2.18 / 4.10 ms at 512 keys, and in 1.28 / 1.60 / 2.59 / 4.90 ms
+against 1.23 / 1.47 / 2.28 / 4.19 ms at 3.6K keys. Its one-row step stayed at 1.05 to
+1.08 ms. Qwen4-35B-A3B UD-Q4_K_M verified 2 / 4 / 8 rows in 8.75 / 10.47 / 16.70 ms
+against 8.64 / 10.28 to 10.90 / 16.24 to 16.31 ms at 512 keys, its one-row step 7.0 to
+7.15 ms in both. On the 24 GB card its 16-row window had left 129 MiB free (a run keeps
+128 MiB); it now takes a little more there, and the runtime refuses that width.
 
 It is off by default.
 
