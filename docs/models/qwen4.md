@@ -413,16 +413,36 @@ media. The CLI accepts `--image`; the HTTP APIs accept image content parts and
 `video_url` sampled into frames. This model has no audio input or image/video
 generation path.
 
-These startup options optimize ordinary GGUF decode on the tested Blackwell CUDA
-configuration. `TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` runs the Q8_0 shared expert
-alongside routed expert work in single-row decode with resident experts on one GPU.
-`TS_Q4E_CUDA_PACKED_HC_DECODE=1` keeps adjacent Q8_0
-hyper-connection down and injection rows in the same weight binding and reads
-them with one product in ordinary single-row decode.
-`TS_Q4E_CUDA_PACKED_GDN_DECODE=1` also combines the adjacent Gated DeltaNet
-Q5_K QKV/gate rows and Q8_0 beta/alpha rows into two products for single-row
-decode. Both packing options keep the original quantized bytes. Other step
-shapes compute the separate products from the same weight binding.
+Four single-row decode layouts are on by default on `ggml_cuda` with one GPU.
+Set any of them to `0` to turn it off; no other backend and no other model
+family changes.
+
+- `TS_Q4E_CUDA_PACKED_HC_DECODE` keeps adjacent Q8_0 hyper-connection down and
+  injection rows in the same weight binding and reads them with one product in
+  single-row decode. Unsloth's UD GGUFs store each pair together: UD-Q4_K_M binds
+  80 pairs.
+- `TS_Q4E_CUDA_PACKED_GDN_DECODE` combines the adjacent Gated DeltaNet Q5_K
+  QKV/gate rows and Q8_0 beta/alpha rows into two products. It applies only where
+  a file stores each pair in that order. The UD GGUFs order their tensors
+  alphabetically, so it binds none of them.
+- `TS_Q4E_CUDA_GDN_Q5_MATVEC` lets those two packed products share one Q8_1
+  activation. The kernel serves SM120 only; elsewhere the two products run as
+  before.
+- `TS_Q4E_CUDA_GDN_C1_BATCH` runs a lone request's Gated DeltaNet decode
+  convolutions and scans as one dispatch each, as several requests' steps already
+  do. With `TS_GGML_ROW_INVARIANT_DECODE=1` a decode row keeps the verify
+  windows' kernels instead, and the option has no effect.
+
+Both packing options keep the original quantized bytes. Other step shapes
+compute the separate products from the same weight binding. On an RTX A5000
+(SM86) with UD-Q4_K_M and every expert resident, the four together raised decode
+from 96.2–98.1 to 105.7 tok/s. Prefill, a 14,475-token prompt's TTFT, serving
+VRAM (+6 MiB) and the greedy text of six 512-token answers were unchanged.
+
+`TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` runs the Q8_0 shared expert alongside
+routed expert work in single-row decode with resident experts on one GPU. It
+and the options below stay opt-in: they were measured on a Blackwell CUDA
+configuration, and several of their kernels serve SM120 only.
 
 `TS_Q4E_CUDA_THIN_Q6_HC_UP=1` lets the GGML CUDA executor process two output
 rows per warp in each qualifying single-row Q6_K hyper-connection up projection
@@ -434,9 +454,11 @@ routed-expert down projection with its ordered reduction on SM120 for one or two
 decode rows. It preserves the original MMVQ quantization and expert sum order.
 
 `TS_Q4E_CUDA_SHARE_GDN_ACTIVATION=1` lets a compatible packed Q5_K QKV/gate
-projection and packed Q8_0 beta/alpha projection share one Q8_1 activation.
-It requires packed recurrent projections and one decode row on SM120. The
-shared activation is an independent option for measuring this projection shape.
+projection and packed Q8_0 beta/alpha projection share one Q8_1 activation
+without the specialized Q5_K matvec that `TS_Q4E_CUDA_GDN_Q5_MATVEC` (on by
+default) adds. It requires packed recurrent projections and one decode row on
+SM120. The shared activation is an independent option for measuring this
+projection shape.
 `TS_GGML_CUDA_CAPTURE_BATCHED_DECODE=1` requests whole-forward capture for
 eligible one-token-per-request CUDA batches. Capture uses the warmed plan's
 actual KV and recurrent-state bindings. It is independent of the decode overlay.
@@ -446,8 +468,8 @@ hyper-connection options on and off
 in both orders increased single-stream decode by 5.4–5.7% at 87 input tokens
 and 4.9% at 4,119. The fixed output prefixes matched in all 12 pairs. The
 [ordinary decode overlay](../../config/local/qwen4-35b-a3b-cuda-plain-decode.json)
-enables the packed projections, shared-expert overlap and shape-specific kernels
-for GGUF inference. The earlier single-row kernels and packing changes raised
+enables the shared-expert overlap and shape-specific kernels for GGUF inference;
+the packed projections it used to set are now the default. The earlier single-row kernels and packing changes raised
 decode from 105.9 to 116.3 tok/s at 4K input and from 102.3 to 110.4 tok/s at
 64K input in paired F16 KV runs with 512 output tokens. Each pair produced
 identical output bytes.

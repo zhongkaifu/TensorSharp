@@ -10,6 +10,9 @@ public partial class Qwen35RuntimeModel
 {
     protected virtual bool UseCudaPackedRecurrentDecode => false;
 
+    /// <summary>Adjacent GGUF projection pairs <see cref="PackCudaRecurrentDecodePairs"/> bound as one (0: none packed).</summary>
+    internal int PackedRecurrentDecodePairsForTests { get; private set; }
+
     private string QkvGateName(int layer) => LayerName(layer, "attn_qkv_gate.weight");
     private string BetaAlphaName(int layer) => LayerName(layer, "ssm_beta_alpha.weight");
 
@@ -28,6 +31,7 @@ public partial class Qwen35RuntimeModel
             if (TryPackPair(QkvGateName(layer), sources[0], sources[1], qkvRows, VDim, GgmlTensorType.Q5_K)) count++;
             if (TryPackPair(BetaAlphaName(layer), sources[2], sources[3], _numVHeads, _numVHeads, GgmlTensorType.Q8_0)) count++;
         }
+        PackedRecurrentDecodePairsForTests = count;
         if (count > 0)
             Console.WriteLine($"  CUDA packed recurrent decode: {count} adjacent GGUF projection pairs.");
 

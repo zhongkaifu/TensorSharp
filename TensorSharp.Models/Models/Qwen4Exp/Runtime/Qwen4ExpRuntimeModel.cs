@@ -58,8 +58,8 @@ namespace TensorSharp.Models
             Environment.GetEnvironmentVariable("TS_Q4E_PLE_COALESCE_PREFILL") == "1";
         private static readonly bool UsePackedGgufPle =
             Environment.GetEnvironmentVariable("TS_Q4E_PACKED_GGUF_PLE") == "1";
-        private static readonly bool UseCudaPackedHcDecode =
-            Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_HC_DECODE") == "1";
+        // On by default (TS_Q4E_CUDA_PACKED_HC_DECODE=0 turns it off): read per model, as the packing happens at its load.
+        private readonly bool _useCudaPackedHcDecode = Qwen4ExpCudaDecodeOptions.IsOn(Qwen4ExpCudaDecodeOptions.PackedHcDecode);
         private readonly bool _cudaThinQ6HcUp = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_THIN_Q6_HC_UP") == "1";
         private readonly bool _cudaThinQ6HcUpBatched = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_THIN_Q6_HC_UP_BATCHED") == "1";
         private readonly bool _cudaDecodeScatterNorm = Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_DECODE_SCATTER_NORM") == "1";
@@ -489,7 +489,7 @@ namespace TensorSharp.Models
             string part = site == BlockSite.Mixer ? "attn" : "ffn";
             string norm = LayerName(layer, $"hc_{part}_norm.weight"), down = LayerName(layer, $"hc_{part}_down.weight"),
                 up = LayerName(layer, $"hc_{part}_up.weight"), inject = LayerName(layer, $"hc_{part}_inject.weight");
-            string packed = UseCudaPackedHcDecode || _useCudaPackedHcVerify ? LayerName(layer, $"hc_{part}_down_inject.weight") : null;
+            string packed = _useCudaPackedHcDecode || _useCudaPackedHcVerify ? LayerName(layer, $"hc_{part}_down_inject.weight") : null;
             if (packed != null && !_quantWeights.ContainsKey(packed)) packed = null;
             // Backends can serve the whole hyper-connection read where the weights carry no per-tensor scale.
             bool region = packed == null && (step.Rows > 1 || step.RegionsAtAnyWidth) && Unscaled(down) && Unscaled(up) && Unscaled(inject);
@@ -606,7 +606,7 @@ namespace TensorSharp.Models
             long n = p.Hidden, width = p.StreamFloats;
             int xn = GroupedNorm(step, stream, rows, norm);
             // The adjacent Q8_0 rows share one activation quantization when a single product serves both outputs.
-            bool packedDecode = UseCudaPackedHcDecode && step.IsDecode && !step.RecurrentSnapshots && rows == 1;
+            bool packedDecode = _useCudaPackedHcDecode && step.IsDecode && !step.RecurrentSnapshots && rows == 1;
             bool packedVerify = step.IsVerification && (
                 _useCudaPackedHcVerify && step.Sequences == 2 && rows is >= 4 and <= 8
                 || _useCudaPackedHcSoloVerify && CudaCausalDFlashVerify && step.Sequences == 1 && rows is >= 2 and <= 5);
@@ -864,7 +864,7 @@ namespace TensorSharp.Models
             ReadHyperConnectionsAsQ8_0();
             RequantizeDraftExperts();
             base.PrepareLoadedWeights();
-            if ((UseCudaPackedHcDecode || _useCudaPackedHcVerify) && _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice)
+            if ((_useCudaPackedHcDecode || _useCudaPackedHcVerify) && _backend == BackendType.GgmlCuda && Mesh.IsSingleDevice)
                 PackCudaHyperConnectionInputs();
             PrepareCudaQ6GreedyScreen();
             PleSpec p = Ple;
@@ -924,6 +924,9 @@ namespace TensorSharp.Models
             return true;
         }
 
+        /// <summary>Hyper-connection down/inject pairs <see cref="PackCudaHyperConnectionInputs"/> bound as one (0: none packed).</summary>
+        internal int PackedHyperConnectionPairsForTests { get; private set; }
+
         private void PackCudaHyperConnectionInputs()
         {
             PleSpec p = Ple;
@@ -946,6 +949,7 @@ namespace TensorSharp.Models
                 injectWeight.Dispose();
                 packedCount++;
             }
+            PackedHyperConnectionPairsForTests = packedCount;
             if (packedCount > 0)
                 Console.WriteLine($"  Qwen4 CUDA packed hyper-connections: {packedCount} adjacent Q8_0 down/inject pairs.");
         }

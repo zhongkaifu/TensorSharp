@@ -1559,6 +1559,52 @@ public sealed class Qwen35RuntimeTests : IDisposable
     public void InterleavedDecodePlansKeepBothSlotAffinitiesOnMetal()
         => AssertInterleavedDecodePlanAffinities(BackendType.GgmlMetal);
 
+    /// <summary>The qwen4exp decode layouts that are on by default on ggml_cuda (TS_Q4E_CUDA_PACKED_HC_DECODE,
+    /// TS_Q4E_CUDA_PACKED_GDN_DECODE, TS_Q4E_CUDA_GDN_Q5_MATVEC, TS_Q4E_CUDA_GDN_C1_BATCH) leave every other Qwen3.5-family
+    /// model alone: with them unset and with them all 0 a lone sequence's prompt and decode answer bit for bit alike, nothing
+    /// is packed and no batched DeltaNet region serves a lone row.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("dense")]
+    [InlineData("moe")]
+    public void TheQwen4CudaDecodeLayoutsLeaveOtherQwen35FamilyModelsAlone(string variant)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        using IDisposable defaults = RowInvariantGgmlCuda.Off();
+        using var env = new NativeEnvScope();
+        string path = Fixture(variant);
+        int[] prompt = Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray();
+
+        (List<float[]> Logits, int Packed, long Regions) Run(string? value)
+        {
+            foreach (string name in TensorSharp.Models.Qwen4ExpCudaDecodeOptions.All) env.Set(name, value);
+            using var model = Create(path, backend: BackendType.GgmlCuda);
+            var executor = Assert.IsType<TensorSharp.GGML.GgmlGraphExecutor>(model.GraphExecutorForTests);
+            var unified = (IUnifiedBatchModel)model;
+            var logits = new float[1][];
+            var trace = new List<float[]>();
+            unified.EnsureSequenceSlot("a", 128);
+            long before = executor.DeltaNetDecodeRegionsServed;
+            Assert.True(unified.TryForwardUnified(["a"], [prompt], [0], logits));
+            trace.Add((float[])logits[0].Clone());
+            for (int t = 0; t < 6; t++)
+            {
+                Assert.True(unified.TryForwardUnified(["a"], [[80 + t]], [prompt.Length + t], logits));
+                trace.Add((float[])logits[0].Clone());
+            }
+            return (trace, model.PackedRecurrentDecodePairsForTests, executor.DeltaNetDecodeRegionsServed - before);
+        }
+
+        var byDefault = Run(null);
+        var off = Run("0");
+        Assert.Equal(0, byDefault.Packed);
+        Assert.Equal(0L, byDefault.Regions);
+        Assert.Equal(off.Regions, byDefault.Regions);
+        Assert.Equal(off.Logits.Count, byDefault.Logits.Count);
+        for (int i = 0; i < off.Logits.Count; i++)
+            Assert.True(MemoryMarshal.AsBytes(off.Logits[i].AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(byDefault.Logits[i].AsSpan())),
+                $"{variant}: step {i} differs between the qwen4exp layouts unset and 0.");
+    }
+
     [GgmlFact(BackendType.GgmlCuda)]
     public void InterleavedDecodePlansKeepBothSlotAffinitiesOnCuda()
         => AssertInterleavedDecodePlanAffinities(BackendType.GgmlCuda);
