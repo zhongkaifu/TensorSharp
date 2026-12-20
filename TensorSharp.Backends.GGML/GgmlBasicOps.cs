@@ -2193,8 +2193,72 @@ namespace TensorSharp.GGML
             return values;
         }
 
-        /// <summary>Test seam: the prompt-width cold-route split's mode for the tier of the layer whose gate stack is at
-        /// <paramref name="gate"/> (0 off, 1 split, 2 host, 3 device, -1 the default). False when it has no tier.</summary>
+        /// <summary>Process totals of the tiered prompt spans' choice between the whole-stack stream and the prompt conveyor
+        /// (TSGgml_MoePromptStreamChoiceCounters; TS_HOST_MOE_PROMPT_COLD unset, ggml_cuda): spans the choice saw, spans the
+        /// stream computed, spans the conveyor computed, stream choices whose memory plan found no room, stream choices whose
+        /// stacks could not be page-locked, bytes the streamed spans page-locked themselves, stream choices that found no room
+        /// though their stacks were page-locked. Monotonic.</summary>
+        public static unsafe long[] MoePromptStreamChoiceCounters()
+        {
+            var values = new long[7];
+            fixed (long* p = values)
+                GgmlNative.TSGgml_MoePromptStreamChoiceCounters(p, values.Length);
+            return values;
+        }
+
+        /// <summary>The calling thread's device's measured rates of that choice (TSGgml_MoePromptStreamRates): the stream's and
+        /// the conveyor's nanoseconds per byte (0 until measured), the calls each has timed (a rate counts from the second), and
+        /// the path of the first span since the rates were last set or cleared (1 the stream, 2 the conveyor, 0 none).</summary>
+        public static unsafe (double StreamNsPerByte, double ColdNsPerByte, int StreamCalls, int ColdCalls, int FirstPath) MoePromptStreamRates()
+        {
+            double* values = stackalloc double[5];
+            if (GgmlNative.TSGgml_MoePromptStreamRates(values, 5) < 5) return default;
+            return (values[0], values[1], (int)values[2], (int)values[3], (int)values[4]);
+        }
+
+        /// <summary>What <see cref="MoeTierStreamPrelock"/> did with one tiered layer's stacks.</summary>
+        public enum MoeTierStreamPrelockResult
+        {
+            /// <summary>An error; <see cref="LastNativeError"/> says which.</summary>
+            Error = -1,
+            /// <summary>Not applicable: no tier, not ggml_cuda, the choice forced off, a mesh.</summary>
+            NotApplicable = 0,
+            /// <summary>The stacks are page-locked for the layer's prompt spans' stream.</summary>
+            Locked = 1,
+            /// <summary>The stream graph does not fit the device's room now: nothing locked.</summary>
+            DoesNotFit = 2,
+            /// <summary>The stacks could not be locked (the pin budget, or the driver refused).</summary>
+            NotLocked = 3,
+        }
+
+        /// <summary>Load-time page-locking for a tiered layer's prompt-span stream (TSGgml_MoeTierStreamPrelock): plans the
+        /// stream graph a span of <paramref name="rows"/> rows builds over the layer's stacks against the device's free bytes
+        /// now less <paramref name="reserveBytes"/> (what the runtime still allocates beside the stream), and where it fits locks
+        /// the stacks. Returns the result with the bytes newly locked and the plan's required, free (before the reserve) and
+        /// reusable bytes.</summary>
+        public static unsafe (MoeTierStreamPrelockResult Result, long LockedBytes, long Required, long Free, long Reusable) MoeTierStreamPrelock(
+            IntPtr gate, IntPtr up, IntPtr down, int gateType, int upType, int downType, long hidden, long nFf,
+            long gateBytes, long upBytes, long downBytes, int numExperts, int nUsed, int rows, long reserveBytes)
+        {
+            long* values = stackalloc long[4];
+            int result = GgmlNative.TSGgml_MoeTierStreamPrelock(gate, up, down, gateType, upType, downType, hidden, nFf,
+                gateBytes, upBytes, downBytes, numExperts, nUsed, rows, reserveBytes, values, 4);
+            return ((MoeTierStreamPrelockResult)result, values[0], values[1], values[2], values[3]);
+        }
+
+        /// <summary>Test seam: the host pin budget in bytes (negative: the default again); a set also lets pinning resume after a
+        /// budget stop.</summary>
+        public static void HostPinBudgetForTests(long bytes) => GgmlNative.TSGgml_HostPinBudgetForTests(bytes);
+
+        /// <summary>Test seam: the calling thread's device's rates of that choice as if measured (nanoseconds per byte, both
+        /// positive) and held, so the spans' own timings do not move them and every span chooses by them; or, with either not
+        /// positive, unmeasured again and no longer held.</summary>
+        public static void MoePromptStreamRatesForTests(double streamNsPerByte, double coldNsPerByte)
+            => GgmlNative.TSGgml_MoePromptStreamRatesForTests(streamNsPerByte, coldNsPerByte);
+
+        /// <summary>Test seam: the prompt-width cold-route mode for the tier of the layer whose gate stack is at
+        /// <paramref name="gate"/> (0 off, 1 split, 2 host, 3 device, 4 the whole-stack stream or the conveyor by measure, -1
+        /// the default: TS_HOST_MOE_PROMPT_COLD, unset 4). False when it has no tier.</summary>
         public static bool MoeHotTierSetPromptMode(IntPtr gate, int mode) => GgmlNative.TSGgml_MoeHotTierSetPromptMode(gate, mode) != 0;
 
         /// <summary>Test seam: whether a whole host layer's prompt-width span takes the prompt conveyor (1 every whole host layer,
@@ -2271,6 +2335,9 @@ namespace TensorSharp.GGML
             StreamNoRoom = 7,
             /// <summary>A grouped stream's group staging is not allocated: the stream takes smaller groups, down to one expert.</summary>
             GroupedStagingAllocation = 8,
+            /// <summary>A tiered prompt span's whole-stack stream finds its stacks not page-locked (and the load-time locking does
+            /// not lock them): the prompt conveyor takes the span.</summary>
+            StreamUnpinned = 9,
         }
 
         /// <summary>Test seam: the next <paramref name="count"/> checks of <paramref name="fault"/> fail as their allocation or

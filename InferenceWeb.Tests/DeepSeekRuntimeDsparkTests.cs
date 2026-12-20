@@ -1086,6 +1086,82 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     }
 
     /// <summary>
+    /// The per-span choice between the whole-stack stream and the prompt conveyor (ggml_ops_moe.cpp, prompt_cold_span_impl;
+    /// TS_HOST_MOE_PROMPT_COLD unset, a tier's mode 4) never sends a span the stream cannot run whole to the host. DeepSeek
+    /// V4.1's stacks did not fit beside its tier on an A40 (3.0-3.7 GB a layer, 2.5 GB free): here the stream's memory plan
+    /// finding no room (the StreamNoRoom fault) or its stacks not locking (StreamUnpinned) leaves every span to the conveyor,
+    /// bit for bit as the explicit device mode, even with rates that favour the stream; with room, those rates give every span
+    /// to the stream, whose prompt row answers as the device's experts do (1e-2: the device's products but for the order of a
+    /// row's route sums), as the conveyor's.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void TieredPromptSpansKeepTheConveyorWhereTheStreamCannotRunOnGgmlCuda()
+    {
+        const BackendType backend = BackendType.GgmlCuda;
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u);
+        int[] next = DeepSeekGoldens.Tokens(3, 0x4B7D1u);
+        int experts = Dsv41PrefillSplitFixture.Experts;
+        List<float[]> Rows(int? mode, GgmlBasicOps.HostMoeSeamFault? fault, out long[] choice, out long conveyed)
+        {
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = BindingClamp;
+            IDisposable scope = mode != null ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+            GgmlBasicOps.MoePromptStreamRatesForTests(0.01, 1.0);   // the stream measured 100x faster
+            if (fault is { } f) GgmlBasicOps.HostMoeInjectSeamFaults(f, int.MaxValue);
+            long[] choiceBefore = GgmlBasicOps.MoePromptStreamChoiceCounters();
+            long conveyedBefore = GgmlBasicOps.MoePromptColdCounters()[0];
+            try
+            {
+                using StandardDecoderModel model = Create("v41", null, backend, _dir);
+                if (mode is int m)
+                {
+                    Assert.True(model.RegisterExpertTiersForTests(experts / 2, 0) > 0, "v41: no layer took a tier");
+                    Assert.True(model.SetExpertTierPromptModeForTests(m) > 0, "v41: no tier took the prompt mode");
+                }
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+                choice = GgmlBasicOps.MoePromptStreamChoiceCounters().Zip(choiceBefore, (a, b) => a - b).ToArray();
+                conveyed = GgmlBasicOps.MoePromptColdCounters()[0] - conveyedBefore;
+                return rows;
+            }
+            finally
+            {
+                if (fault is { } g) GgmlBasicOps.HostMoeInjectSeamFaults(g, 0);
+                GgmlBasicOps.MoePromptStreamRatesForTests(0, 0);
+                scope?.Dispose();
+                DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+            }
+        }
+        List<float[]> device = Rows(null, null, out _, out _);
+        List<float[]> conveyor = Rows(3, null, out long[] deviceChoice, out long deviceConveyed);
+        List<float[]> streamed = Rows(4, null, out long[] streamChoice, out long streamConveyed);
+        List<float[]> noRoom = Rows(4, GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, out long[] noRoomChoice, out long noRoomConveyed);
+        List<float[]> unlocked = Rows(4, GgmlBasicOps.HostMoeSeamFault.StreamUnpinned, out long[] unlockedChoice, out long unlockedConveyed);
+        string Counts(long[] c, long n) => $"{c[0]} spans chosen: {c[1]} streamed, {c[2]} conveyed, {c[3]} no room, {c[4]} unlocked; {n} conveyor spans";
+        double streamRow = RelL2(streamed[0], device[0]), conveyorRow = RelL2(conveyor[0], device[0]);
+        output.WriteLine($"v41 on {backend}: device mode {Counts(deviceChoice, deviceConveyed)}; by measure {Counts(streamChoice, streamConveyed)}; " +
+            $"no room {Counts(noRoomChoice, noRoomConveyed)}; not locked {Counts(unlockedChoice, unlockedConveyed)}; the prompt row from the " +
+            $"device's experts: streamed {streamRow:E3}, conveyed {conveyorRow:E3} (bound 1.0E-002)");
+        var failures = new List<string>();
+        if (!(deviceChoice[0] == 0 && deviceConveyed > 0)) failures.Add($"device mode: {Counts(deviceChoice, deviceConveyed)}");
+        if (!(streamChoice[0] > 0 && streamChoice[1] == streamChoice[0] && streamConveyed == 0))
+            failures.Add($"by measure: {Counts(streamChoice, streamConveyed)} (want every span streamed)");
+        if (!(noRoomChoice[0] > 0 && noRoomChoice[3] == noRoomChoice[0] && noRoomChoice[1] == 0 && noRoomConveyed == noRoomChoice[0]))
+            failures.Add($"no room: {Counts(noRoomChoice, noRoomConveyed)} (want every span conveyed)");
+        if (!(unlockedChoice[0] > 0 && unlockedChoice[4] == unlockedChoice[0] && unlockedChoice[1] == 0 && unlockedConveyed == unlockedChoice[0]))
+            failures.Add($"not locked: {Counts(unlockedChoice, unlockedConveyed)} (want every span conveyed)");
+        for (int i = 0; i < conveyor.Count; i++)
+        {
+            if (!noRoom[i].AsSpan().SequenceEqual(conveyor[i])) failures.Add($"no room: row {i} differs from the device mode's");
+            if (!unlocked[i].AsSpan().SequenceEqual(conveyor[i])) failures.Add($"not locked: row {i} differs from the device mode's");
+        }
+        if (!(streamRow <= 1e-2)) failures.Add($"the streamed prompt row is {streamRow:E3} from the device's experts (bound 1.0E-002)");
+        if (!(conveyorRow <= 1e-2)) failures.Add($"the conveyed prompt row is {conveyorRow:E3} from the device's experts (bound 1.0E-002)");
+        for (int i = 1; i < streamed.Count; i++)
+            if (!(RelL2(streamed[i], device[i]) <= 0.1)) failures.Add($"streamed: decode row {i} is {RelL2(streamed[i], device[i]):E3} from the device's (bound 1.0E-001)");
+        Assert.True(failures.Count == 0, $"v41 on {backend}: " + string.Join("; ", failures));
+    }
+
+    /// <summary>
     /// A whole host layer's prompt-width span takes the prompt conveyor as a tier with no hot part: every routed expert read
     /// once from its file and computed on the device's grouped products (ggml_ops_moe.cpp, moe_whole_layer_prompt_conveyor).
     /// V4.1 with every layer's experts on the host, a 200-token prompt: on, the conveyor counts the prompt's spans and the

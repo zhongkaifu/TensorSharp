@@ -566,6 +566,68 @@ The architecture registers `cpu`, `cuda`, `ggml_cpu`, `ggml_metal`, `ggml_cuda`
 and `ggml_vulkan`; `mlx` is refused. Recorded Qwen4 model validation below
 covers GGML Metal, GGML CUDA and Direct CUDA, rather than every registered backend.
 
+### GPUs smaller than the model
+
+When the routed experts do not fit on the GPU (UD-Q4_K_M with a 262K context
+on a 16 GB card, for example), some of them run at host seams. The first launch
+and later launches place them differently:
+
+- **First launch.** With no routing profile for the model yet, whole layers keep
+  their experts on the GPU, as many as fit, and the other layers' routed experts
+  run on the host. A prompt step streams each host layer's routed experts to the
+  GPU. The run records how often each expert is routed, in
+  `~/.cache/tensorsharp/moe-routing` (`TENSORSHARP_MOE_PROFILE_DIR`).
+- **Later launches.** Once the profile covers the model, every layer keeps its
+  most-routed experts in GPU slots (the tiered plan), and at decode the host
+  computes the rest. In a prompt step the GPU computes the routes outside the
+  slots too. For each layer and step, `ggml_cuda` sends them through the
+  whole-stack stream (the routed experts copied from page-locked host memory)
+  or the prompt conveyor (each needed expert read from the file into pinned
+  staging, then copied), by the rates it measures. The stream must also fit in
+  GPU memory beside the slots at that moment; otherwise the conveyor takes the
+  step. `TS_HOST_MOE_PROMPT_COLD=device` keeps the conveyor, and
+  `TS_HOST_MOE_PROMPT_COLD=0` takes prompt steps off the slots (see the
+  [environment variable matrix](../env_var_feature_matrix.md)).
+- **Locking at load.** A later launch page-locks the tiered layers' expert
+  stacks while it loads, before it serves, so the first request streams at full
+  speed. It locks only the layers whose stream fits the room the serving
+  allocations will leave: the device's free memory at load less a 3 GiB reserve
+  for the step graphs and the KV cache's growth, the same reserve the placement
+  plan keeps. It also stops at the host pinning budget (60% of the memory limit;
+  `TS_HOST_MOE_PIN_MAX_MB`). The other layers' prompt steps take the conveyor
+  unless a step finds room to stream. On the tested driver, which copies the
+  locked pages of a read-only file mapping (about 0.5 s per GiB), locking took
+  7.5–8.5 s for this model's 18.8 GiB of stacks (40 of 40 layers), so the server
+  was ready 7–8 s later. With UD-Q4_K_XL and the 24 GB tiered plan on an A40,
+  it locked 19.9 GiB in 8.8–9.0 s, and the server was ready in 22–23 s instead
+  of 12–13 s. `TS_HOST_MOE_PROMPT_COLD=device` turns the choice and the locking
+  off.
+
+Measured on an RTX A5000 with 15,400 MiB left free (a 16 GB card, emulated by
+holding the rest of its memory), `ggml_cuda`, UD-Q4_K_M, 262,144-token context,
+`--cpu-moe-threads 7` on 8 CPUs, `--no-skills --no-multi-agent`. Each request
+was a 1,885-token prompt with 512 output tokens at temperature 0. "Ready" is
+the time from start to listening. The first request was the first after the
+launch. Prefill and decode cover the three requests after it on each of four
+launches (two for the whole-layer plan):
+
+| Launch | Placement | Ready | First request TTFT | Prefill tok/s | Decode tok/s |
+|---|---|---|---|---|---|
+| First | Whole layers | 11–12 s | 10.2–10.5 s | 1,311–1,346 | 41.5–42.4 |
+| Later | Tiered, conveyor only (`TS_HOST_MOE_PROMPT_COLD=device`) | 11–13 s | 4.8–5.4 s | 478–534 | 51.9–54.0 |
+| Later | Tiered, chosen per layer and step (default) | 19–20 s | 2.0–2.1 s | 1,238–1,328 | 53.2–54.9 |
+
+The conveyor-only row was measured as the default before the choice existed
+(main at 281aa0ed2). With the choice, the stream measured about 16 GB/s end to
+end for a layer, from page-locked memory, and the conveyor about 5.4 GB/s:
+22–28 ms against 62–87 ms for a layer's cold experts. Counted with
+`TS_HOST_MOE_TIMING=1`, no layer locked at load found its stream without room at
+run time. With the same profile and the full 24 GB, a later launch was ready in
+20 s against 12 s; its first request took 2.1–2.2 s against 2.6–2.7 s, and it
+prefilled 1,741–1,773 tok/s against 1,292–1,504 with the conveyor only. The
+first launch's whole-layer plan locks each host layer's stacks during its first
+request instead, which is why that request took about 10 s.
+
 ## Architecture and execution
 
 The inspected main-model header contains:

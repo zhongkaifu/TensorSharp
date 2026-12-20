@@ -54,6 +54,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <string>
@@ -78,6 +79,7 @@ namespace
     std::map<std::uintptr_t, std::uintptr_t> g_owned;
     std::size_t g_pinned_bytes = 0;
     bool g_pin_disabled = false;
+    std::atomic<long long> g_pin_budget_override{ -1 };   // tests (host_pin_budget_for_tests): bytes, or -1 the default
 
     bool pin_enabled()
     {
@@ -94,6 +96,9 @@ namespace
     // machine down, it OOM-kills it.
     std::size_t pin_budget_bytes()
     {
+        const long long forced = g_pin_budget_override.load(std::memory_order_relaxed);
+        if (forced >= 0)
+            return static_cast<std::size_t>(forced);
         static const std::size_t s_budget = []() -> std::size_t {
             if (const char* e = std::getenv("TS_HOST_MOE_PIN_MAX_MB"))
             {
@@ -565,6 +570,34 @@ namespace tsg
     {
         std::lock_guard<std::mutex> lock(g_pin_mutex);
         return g_pinned_bytes;
+    }
+
+    bool host_pin_covers(const void* ptr, std::size_t bytes)
+    {
+        if (ptr == nullptr || bytes == 0)
+            return false;
+        std::lock_guard<std::mutex> lock(g_pin_mutex);
+        std::uintptr_t cursor = reinterpret_cast<std::uintptr_t>(ptr);
+        const std::uintptr_t end = cursor + bytes;
+        // The registrations are disjoint and sorted: follow the one holding the cursor to its end, then the next.
+        while (cursor < end)
+        {
+            auto it = g_pinned.upper_bound(cursor);
+            if (it == g_pinned.begin())
+                return false;
+            auto holding = std::prev(it);
+            if (holding->second <= cursor)
+                return false;
+            cursor = holding->second;
+        }
+        return true;
+    }
+
+    void host_pin_budget_for_tests(long long bytes)
+    {
+        std::lock_guard<std::mutex> lock(g_pin_mutex);
+        g_pin_budget_override.store(bytes < 0 ? -1 : bytes, std::memory_order_relaxed);
+        g_pin_disabled = false;
     }
 
     void host_pin_release_ranges(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& ranges)

@@ -974,6 +974,274 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     [GgmlFact(BackendType.GgmlCuda)]
     public void StreamedPrefill_AnswersAsTheAccelerator_Cuda() => StreamedPrefill(BackendType.GgmlCuda);
 
+    /// <summary>
+    /// A tiered layer's prompt span on ggml_cuda (160 tokens, past the 128-row stream threshold; fixed slots for half the
+    /// experts) gives the routes its tier does not hold to the whole-stack stream or to the prompt conveyor, per layer and step
+    /// (ggml_ops_moe.cpp, prompt_cold_span_impl). With <c>TS_HOST_MOE_PROMPT_COLD</c> unset:
+    /// <list type="bullet">
+    /// <item>where the stream fits, its stacks lock and its measured rate beats the conveyor's, the stream takes every span and
+    /// the conveyor none (main's default conveyed them all), answering as the conveyor's spans do and as the all-accelerator
+    /// span does, within the ggml-cuda bound;</item>
+    /// <item>where the conveyor's rate is the better one, the conveyor takes them, bit for bit as an explicit
+    /// <c>TS_HOST_MOE_PROMPT_COLD=device</c>, which keeps the conveyor whatever the rates say;</item>
+    /// <item><c>TS_HOST_MOE_PROMPT_COLD=0</c> streams whatever the rates say, without the choice: the span leaves the tier and its
+    /// prompt row is the untiered stream's, bit for bit;</item>
+    /// <item>with no rates, the spans measure both paths (the conveyor's first), then choose.</item>
+    /// </list>
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void TieredPromptSpans_TakeTheWholeStackStreamWhereItFitsAndMeasuresFaster_Cuda()
+    {
+        float[][] Tiered(string? cold, (double Stream, double Cold) rates, out long[] choice, out long conveyed)
+        {
+            using var env = new NativeEnvScope();
+            env.Set("TS_HOST_MOE_PROMPT_COLD", cold);
+            GgmlBasicOps.MoePromptStreamRatesForTests(rates.Stream, rates.Cold);
+            long[] choiceBefore = GgmlBasicOps.MoePromptStreamChoiceCounters();
+            long conveyedBefore = GgmlBasicOps.MoePromptColdCounters()[0];
+            try
+            {
+                float[][] rows = Run(BackendType.GgmlCuda, MoeCpuOffloadConfig.SetAllLayers, LongPrompt, model =>
+                {
+                    var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
+                    Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 2, 0));
+                });
+                choice = GgmlBasicOps.MoePromptStreamChoiceCounters().Zip(choiceBefore, (a, b) => a - b).ToArray();
+                conveyed = GgmlBasicOps.MoePromptColdCounters()[0] - conveyedBefore;
+                return rows;
+            }
+            finally
+            {
+                if (rates.Stream > 0) GgmlBasicOps.MoePromptStreamRatesForTests(0, 0);
+            }
+        }
+        var streamFaster = (Stream: 0.01, Cold: 1.0);
+        var coldFaster = (Stream: 1.0, Cold: 0.01);
+        float[][] device = Run(BackendType.GgmlCuda, () => { }, LongPrompt);
+        float[][] untiered = Run(BackendType.GgmlCuda, MoeCpuOffloadConfig.SetAllLayers, LongPrompt);
+        float[][] streamed = Tiered(null, streamFaster, out long[] streamChoice, out long streamConveyed);
+        float[][] conveyed = Tiered(null, coldFaster, out long[] coldChoice, out long coldConveyed);
+        float[][] forcedDevice = Tiered("device", streamFaster, out long[] deviceChoice, out long deviceConveyed);
+        float[][] forcedOff = Tiered("0", coldFaster, out long[] offChoice, out long offConveyed);
+        float[][] measured = Tiered(null, (0, 0), out long[] measuredChoice, out long measuredConveyed);
+        var rates = GgmlBasicOps.MoePromptStreamRates();
+        GgmlBasicOps.MoePromptStreamRatesForTests(0, 0);
+        string Counts(long[] c, long n) => $"{c[0]} spans chosen: {c[1]} streamed, {c[2]} conveyed, {c[3]} no room, {c[4]} unlocked; {n} conveyor spans";
+        _output.WriteLine($"stream faster: {Counts(streamChoice, streamConveyed)}");
+        _output.WriteLine($"conveyor faster: {Counts(coldChoice, coldConveyed)}");
+        _output.WriteLine($"=device: {Counts(deviceChoice, deviceConveyed)}");
+        _output.WriteLine($"=0: {Counts(offChoice, offConveyed)}");
+        _output.WriteLine($"measured: {Counts(measuredChoice, measuredConveyed)}; stream {rates.StreamNsPerByte:E3} ns/B over {rates.StreamCalls} " +
+            $"calls, conveyor {rates.ColdNsPerByte:E3} ns/B over {rates.ColdCalls}");
+
+        var failures = new List<string>();
+        if (!(streamChoice[0] > 0 && streamChoice[1] == streamChoice[0] && streamConveyed == 0))
+            failures.Add($"stream faster: {Counts(streamChoice, streamConveyed)} (want every span streamed)");
+        if (!(coldChoice[0] > 0 && coldChoice[2] == coldChoice[0] && coldChoice[1] == 0 && coldConveyed == coldChoice[0]))
+            failures.Add($"conveyor faster: {Counts(coldChoice, coldConveyed)} (want every span conveyed)");
+        if (!(deviceChoice[0] == 0 && deviceConveyed == coldConveyed))
+            failures.Add($"=device: {Counts(deviceChoice, deviceConveyed)} (want the conveyor without the choice)");
+        if (!(offChoice[0] == 0 && offConveyed == 0))
+            failures.Add($"=0: {Counts(offChoice, offConveyed)} (want neither the choice nor the conveyor)");
+        if (!(measuredChoice[2] >= 2 && measuredChoice[1] >= 2 && rates.StreamCalls >= 2 && rates.ColdCalls >= 2
+              && rates.StreamNsPerByte > 0 && rates.ColdNsPerByte > 0))
+            failures.Add($"measured: {Counts(measuredChoice, measuredConveyed)}, rates {rates} (want both paths measured)");
+        for (int i = 0; i < conveyed.Length; i++)
+            if (!conveyed[i].AsSpan().SequenceEqual(forcedDevice[i])) failures.Add($"row {i}: the conveyor by measure differs from =device");
+        if (!forcedOff[0].AsSpan().SequenceEqual(untiered[0])) failures.Add("=0: the prompt row differs from the untiered stream's");
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        AssertClose("tiered prompt, the stream vs the conveyor", streamed, conveyed, Bound(BackendType.GgmlCuda));
+        AssertClose("tiered prompt, the stream", streamed, device, Bound(BackendType.GgmlCuda));
+        AssertClose("tiered prompt, measured", measured, device, Bound(BackendType.GgmlCuda));
+    }
+
+    /// <summary>One run of the fixture on the tiered plan a later launch takes (<see cref="RunTieredPlan"/>): its rows, what the
+    /// load's page-locking did, the choice counters' movement over the run, the conveyor's spans, and the first span's path.</summary>
+    private sealed record TieredPlanRun(float[][] Rows, ModelBase.TierStreamLockSummary? Lock, long[] Choice, long Conveyed, int FirstPath);
+
+    /// <summary>
+    /// The fixture loaded on the tiered plan a later launch takes: a routing profile covers it (every layer 28,000 routes,
+    /// expert e 2,500 - 100 e of them) and the device plan keeps four of its eight layers' experts, so every layer runs its
+    /// routed experts at a host seam beside a tier of its most-routed ones, and the load page-locks the stacks its prompt spans
+    /// stream (ModelBase.LockTieredStacksForPromptStreaming). <paramref name="rates"/> (stream, conveyor ns per byte) are held
+    /// through the run; (0, 0) leaves them to be measured from scratch.
+    /// </summary>
+    private TieredPlanRun RunTieredPlan(string? cold, (double Stream, double Cold) rates, Action? beforeLoad = null,
+        long? reserve = null, Action? afterLoad = null)
+    {
+        // Written afresh for every load: a load merges its own routing into the profile at dispose, and a profile that moved
+        // would move the next load's tiers (and with them the decode rows' arithmetic).
+        string profile = Path.Combine(_dir, "tiered-plan-profile.json");
+        {
+            var p = new MoeRoutingProfile("qwen4exp-fixture", Qwen4ExpSyntheticModelBuilder.Layers, Qwen4ExpSyntheticModelBuilder.Experts);
+            var counts = Enumerable.Range(0, Qwen4ExpSyntheticModelBuilder.Experts).Select(e => (ulong)(2500 - 100 * e)).ToArray();
+            for (int l = 0; l < Qwen4ExpSyntheticModelBuilder.Layers; l++) p.Add(l, counts);
+            File.Delete(profile);
+            Assert.True(p.TrySave(profile));
+        }
+        _env.Set("TENSORSHARP_MOE_PROFILE", profile);
+        StandardDecoderModel.PlanResidentExpertLayersForTests.Value = Qwen4ExpSyntheticModelBuilder.Layers / 2;
+        StandardDecoderModel.TierStreamLockReserveForTests.Value = reserve;
+        using var env = new NativeEnvScope();
+        env.Set("TS_HOST_MOE_PROMPT_COLD", cold);
+        GgmlBasicOps.MoePromptStreamRatesForTests(rates.Stream, rates.Cold);
+        long[] choiceBefore = GgmlBasicOps.MoePromptStreamChoiceCounters();
+        long conveyedBefore = GgmlBasicOps.MoePromptColdCounters()[0];
+        ModelBase.TierStreamLockSummary? locked = null;
+        try
+        {
+            beforeLoad?.Invoke();
+            float[][] rows = Run(BackendType.GgmlCuda, () => { }, LongPrompt, model =>
+            {
+                Assert.NotNull(((StandardDecoderModel)model).ExpertOnHostForTests);   // the automatic plan put every layer at a seam
+                locked = model.TierStreamLockForTests;
+                afterLoad?.Invoke();
+            });
+            long[] choice = GgmlBasicOps.MoePromptStreamChoiceCounters().Zip(choiceBefore, (a, b) => a - b).ToArray();
+            return new TieredPlanRun(rows, locked, choice, GgmlBasicOps.MoePromptColdCounters()[0] - conveyedBefore,
+                GgmlBasicOps.MoePromptStreamRates().FirstPath);
+        }
+        finally
+        {
+            GgmlBasicOps.MoePromptStreamRatesForTests(0, 0);
+            StandardDecoderModel.PlanResidentExpertLayersForTests.Value = null;
+            StandardDecoderModel.TierStreamLockReserveForTests.Value = null;
+            _env.Set("TENSORSHARP_MOE_PROFILE", null);
+        }
+    }
+
+    private static string Describe(TieredPlanRun r) =>
+        $"locked {(r.Lock is { } l ? $"{l.Locked} of {l.Tiered} layers ({l.Bytes} bytes; {l.DoesNotFit} do not fit, {l.NotLocked} not locked; " +
+            $"{l.Required} bytes required, {l.Free} free less a {l.Reserve} reserve)" : "nothing")}; " +
+        $"{r.Choice[0]} spans chosen: {r.Choice[1]} streamed, {r.Choice[2]} conveyed, {r.Choice[3]} no room, {r.Choice[4]} unlocked, " +
+        $"{r.Choice[5]} bytes locked inside spans; {r.Conveyed} conveyor spans; first span {r.FirstPath switch { 1 => "streamed", 2 => "conveyed", _ => "none" }}";
+
+    /// <summary>
+    /// A later launch's tiered plan page-locks the tiered layers' expert stacks at load, before the model serves
+    /// (ModelBase.LockTieredStacksForPromptStreaming), where their prompt spans' whole-stack stream fits the device: the first
+    /// request no longer locks them on its critical path (Qwen4-35B-A3B UD-Q4_K_M at 16 GB on an RTX A5000: 17.7 GiB, the first
+    /// request's TTFT 11.1-13.3 s against 5.0-5.5 s). With no measured rates, the first prompt span streams (a locked layer's
+    /// stream is measured first) and no span locks anything itself. A reload in the same process (the first load's locks went
+    /// with it) locks again and streams bit for bit as the first load. With <c>TS_HOST_MOE_PROMPT_COLD=device</c> the load
+    /// locks nothing and every span takes the conveyor.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void TieredLoad_PageLocksTheStreamedStacksSoTheFirstPromptSpanStreams_Cuda()
+    {
+        var streamFaster = (Stream: 0.01, Cold: 1.0);
+        TieredPlanRun first = RunTieredPlan(null, (0, 0));
+        TieredPlanRun held = RunTieredPlan(null, streamFaster), reload = RunTieredPlan(null, streamFaster);
+        TieredPlanRun device = RunTieredPlan("device", streamFaster);
+        foreach (var (label, r) in new[] { ("measured", first), ("held", held), ("reload", reload), ("=device", device) })
+            _output.WriteLine($"{label}: {Describe(r)}");
+        var failures = new List<string>();
+        foreach (var (label, r) in new[] { ("measured", first), ("held", held), ("reload", reload) })
+        {
+            if (!(r.Lock is { } l && l.Tiered == Qwen4ExpSyntheticModelBuilder.Layers && l.Locked == l.Tiered && l.Bytes > 0))
+                failures.Add($"{label}: the load did not lock every tiered layer's stacks ({Describe(r)})");
+            if (r.Choice[5] != 0) failures.Add($"{label}: spans locked {r.Choice[5]} bytes themselves");
+            if (r.Choice[1] <= 0) failures.Add($"{label}: no span streamed");
+        }
+        if (first.FirstPath != 1) failures.Add($"measured: the first span did not stream ({Describe(first)})");
+        foreach (var (label, r) in new[] { ("held", held), ("reload", reload) })
+            if (!(r.Choice[1] == r.Choice[0] && r.Conveyed == 0)) failures.Add($"{label}: not every span streamed ({Describe(r)})");
+        for (int i = 0; i < held.Rows.Length; i++)
+            if (!reload.Rows[i].AsSpan().SequenceEqual(held.Rows[i])) failures.Add($"row {i}: the reload differs from the first load");
+        if (!(device.Lock == null && device.Choice[0] == 0 && device.Conveyed > 0))
+            failures.Add($"=device: {Describe(device)} (want no locking and the conveyor)");
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        AssertClose("tiered load, the first prompt measured", first.Rows, device.Rows, Bound(BackendType.GgmlCuda));
+    }
+
+    /// <summary>
+    /// The load-time locking keeps the pin budget's rails and never locks a stack whose stream does not fit, and every layer it
+    /// leaves unlocked keeps the conveyor, even with rates that favour the stream:
+    /// <list type="bullet">
+    /// <item>a budget for about half the layers' stacks: the load locks those and stops ("host pinning stopped at"); the locked
+    /// layers' spans stream and the others' take the conveyor (declined as unlocked);</item>
+    /// <item>a budget below one stack: nothing locked, every span conveyed, bit for bit as <c>TS_HOST_MOE_PROMPT_COLD=device</c>;</item>
+    /// <item>a stream plan that finds no room (the StreamNoRoom fault, as DeepSeek V4.1's 3.0-3.7 GB stacks beside an A40's tier):
+    /// nothing locked, every span conveyed, bit for bit as <c>=device</c> under the same fault;</item>
+    /// <item>a stream that fits the room the load sees but not what the runtime's own allocations leave (a reserve 64 MiB past the
+    /// free bytes, the step graphs' and caches' stand-in; the stream then finds no room at run time, the fault injected after the
+    /// load): nothing locked, every span conveyed, bit for bit as <c>=device</c> under the same fault - where the load had
+    /// planned against the free bytes alone, as DeepSeek V4.1 on an A40 did (9 layers locked, 27.1 GiB, then 3,485 MiB required
+    /// against 309 free and 3,165 reusable at run time); with the reserve 64 MiB short of the free bytes, every layer locks.</item>
+    /// </list>
+    /// One of the fixture's eight layers takes no choice: layer 2's experts are larger (IQ4_XS and Q8_0), so the profile's budget
+    /// gives it a tier smaller than a row's routes, the step graph builds no tier part for its prompt span, and the span streams
+    /// untiered on the ordinary path (which, with no room, runs on the host: hence =device under the same fault).
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void TieredLoad_LocksOnlyWhatFitsAndTheBudgetAllows_TheRestKeepTheConveyor_Cuda()
+    {
+        var streamFaster = (Stream: 0.01, Cold: 1.0);
+        TieredPlanRun full = RunTieredPlan(null, streamFaster);
+        TieredPlanRun device = RunTieredPlan("device", streamFaster);
+        Assert.True(full.Lock is { Locked: > 1 }, $"the unconstrained load locked too little to split: {Describe(full)}");
+        long perLayer = full.Lock.Value.Bytes / full.Lock.Value.Locked;
+        TieredPlanRun Budget(long bytes)
+        {
+            try { return RunTieredPlan(null, streamFaster, () => GgmlBasicOps.HostPinBudgetForTests(GgmlBasicOps.HostPinnedBytes() + bytes)); }
+            finally { GgmlBasicOps.HostPinBudgetForTests(-1); }
+        }
+        TieredPlanRun half = Budget(perLayer * Qwen4ExpSyntheticModelBuilder.Layers / 2 + perLayer / 2), none = Budget(1);
+        TieredPlanRun NoRoom(string? cold)
+        {
+            try { return RunTieredPlan(cold, streamFaster, () => GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, int.MaxValue)); }
+            finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, 0); }
+        }
+        TieredPlanRun noRoom = NoRoom(null), noRoomDevice = NoRoom("device");
+        // The runtime's allocations leave no room for the stream: the load's reserve past the free bytes, the fault at run time.
+        long free = full.Lock.Value.Free, margin = 64L << 20;
+        TieredPlanRun RunTimeNoRoom(string? cold, long reserve)
+        {
+            try
+            {
+                return RunTieredPlan(cold, streamFaster, reserve: reserve,
+                    afterLoad: () => GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, int.MaxValue));
+            }
+            finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, 0); }
+        }
+        TieredPlanRun reserved = RunTimeNoRoom(null, free + margin), reservedDevice = RunTimeNoRoom("device", free + margin);
+        TieredPlanRun roomy = RunTieredPlan(null, streamFaster, reserve: Math.Max(0, free - margin));
+        foreach (var (label, r) in new[] { ("unconstrained", full), ("half budget", half), ("no budget", none), ("no room", noRoom),
+                     ("=device", device), ("=device, no room", noRoomDevice), ("reserve past the free bytes", reserved),
+                     ("=device, no room at run time", reservedDevice), ("reserve short of the free bytes", roomy) })
+            _output.WriteLine($"{label}: {Describe(r)}");
+        var failures = new List<string>();
+        // Every span the choice saw either streamed (a locked layer) or was declined as unlocked and conveyed: none had no room
+        // and none locked anything itself. (The untiered layer's span is not the choice's.)
+        if (!(half.Lock is { } h && h.Locked >= 1 && h.NotLocked >= 1 && h.Locked + h.NotLocked == h.Tiered && h.DoesNotFit == 0
+              && half.Choice[1] >= 1 && half.Choice[1] <= h.Locked && half.Choice[2] >= 1 && half.Choice[4] == half.Choice[2]
+              && half.Choice[4] <= h.NotLocked && half.Choice[1] + half.Choice[2] == half.Choice[0] && half.Choice[3] == 0
+              && half.Choice[5] == 0))
+            failures.Add($"half budget: {Describe(half)} (want the locked layers streamed, the rest conveyed as unlocked)");
+        if (!(none.Lock is { } n && n.Locked == 0 && n.NotLocked == n.Tiered && n.Bytes == 0 && none.Choice[1] == 0
+              && none.Conveyed == none.Choice[0] && none.Choice[0] > 0))
+            failures.Add($"no budget: {Describe(none)} (want nothing locked and every span conveyed)");
+        if (!(noRoom.Lock is { } nr && nr.Locked == 0 && nr.DoesNotFit == nr.Tiered && nr.Bytes == 0 && noRoom.Choice[1] == 0
+              && noRoom.Choice[3] == noRoom.Choice[0] && noRoom.Conveyed == noRoom.Choice[0] && noRoom.Choice[0] > 0))
+            failures.Add($"no room: {Describe(noRoom)} (want nothing locked and every span conveyed)");
+        if (!(noRoomDevice.Lock == null && noRoomDevice.Choice[0] == 0 && noRoomDevice.Conveyed == noRoom.Conveyed))
+            failures.Add($"=device, no room: {Describe(noRoomDevice)}");
+        if (!(reserved.Lock is { } rs && rs.Locked == 0 && rs.DoesNotFit == rs.Tiered && rs.Bytes == 0 && rs.Required <= rs.Free && rs.Required > rs.Free - rs.Reserve
+              && reserved.Choice[0] > 0 && reserved.Choice[1] == 0 && reserved.Choice[3] == reserved.Choice[0] && reserved.Choice[6] == 0
+              && reserved.Conveyed == reserved.Choice[0]))
+            failures.Add($"reserve past the free bytes: {Describe(reserved)} (want nothing locked, every span conveyed, none declined while locked)");
+        if (!(roomy.Lock is { } ry && ry.Locked == ry.Tiered && ry.Bytes > 0 && roomy.Choice[5] == 0))
+            failures.Add($"reserve short of the free bytes: {Describe(roomy)} (want every layer locked)");
+        for (int i = 0; i < device.Rows.Length; i++)
+        {
+            if (!none.Rows[i].AsSpan().SequenceEqual(device.Rows[i])) failures.Add($"no budget: row {i} differs from =device");
+            if (!noRoom.Rows[i].AsSpan().SequenceEqual(noRoomDevice.Rows[i])) failures.Add($"no room: row {i} differs from =device under the same fault");
+            if (!reserved.Rows[i].AsSpan().SequenceEqual(reservedDevice.Rows[i]))
+                failures.Add($"reserve past the free bytes: row {i} differs from =device under the same fault");
+        }
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        AssertClose("tiered load, half the stacks locked", half.Rows, device.Rows, Bound(BackendType.GgmlCuda));
+    }
+
     private void StreamedPrefill(BackendType backend)
     {
         float[][] device = Run(backend, () => { }, LongPrompt);

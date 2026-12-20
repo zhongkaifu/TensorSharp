@@ -1319,9 +1319,10 @@ namespace tsg
     // A wider span streams the layer. Read per graph build.
     int host_moe_tier_max_rows(const MoeHotTier& tier);
     // A prompt-width span (from moe_stream_rows_threshold) of a tiered layer on a discrete device (moe_prompt_conveyor_backend):
-    // the tier keeps its routes and the seam streams the cold ones' experts to the device once each (moe_prompt_cold_routes),
-    // instead of the span streaming the layer's whole routed set (or, where that does not fit beside the tier, every route
-    // running on the host). TS_HOST_MOE_PROMPT_COLD=0 (or a tier's test mode 0) keeps the old way. Read per graph build.
+    // the tier keeps its routes and the seam computes the cold ones on the device (moe_prompt_cold_span: the whole-stack stream
+    // or the prompt conveyor, each cold expert once), instead of the span streaming the layer's whole routed set (or, where
+    // that does not fit beside the tier, every route running on the host). TS_HOST_MOE_PROMPT_COLD=0 (or a tier's test mode 0)
+    // keeps the old way. Read per graph build.
     bool host_moe_tier_takes_prompt(const MoeHotTier& tier, const HostMoeSegment& hm);
     // The backends the prompt conveyor serves (moe_routes_on_device: pinned host staging through the device's host buffer
     // type, async uploads, the grouped products): discrete ggml_cuda and ggml_vulkan devices.
@@ -1352,7 +1353,8 @@ namespace tsg
         kSeamFaultPinnedUnavailable = 6,   // discrete Vulkan's pinned transfer memory is unavailable (the transfers wait)
         kSeamFaultStreamNoRoom = 7,     // a MoE-stream graph's memory plan finds no room (plan_moe_stream_memory)
         kSeamFaultGroupedStagingAlloc = 8,  // a grouped stream's group staging allocation fails (it takes smaller groups)
-        kSeamFaultKinds = 9,
+        kSeamFaultStreamUnpinned = 9,   // a tiered prompt span's stream finds its stacks not page-locked (prompt_cold_span_impl)
+        kSeamFaultKinds = 10,
     };
     bool host_moe_seam_fault(int kind);
     // The cold routes of a tiered prompt span (ids / weights / pad [cold_used, seq] from host_moe_split_hot_routes, x
@@ -1360,6 +1362,12 @@ namespace tsg
     // the measured split gives it (ggml_ops_moe.cpp). False, with nothing written, where it does not apply.
     bool moe_prompt_cold_routes(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* weights,
                                 const std::uint8_t* pad, int cold_used, float* out);
+    // The tiered seam's entry for those cold routes (the same arguments): with TS_HOST_MOE_PROMPT_COLD unset on ggml_cuda, the
+    // span's whole-stack stream (moe_ffn_prefill_graph_impl from page-locked stacks) where its memory plan fits now, its stacks
+    // lock and its estimate at the measured stream rate beats the conveyor's at the measured conveyor rate; otherwise, and for
+    // an explicit device / split / host, moe_prompt_cold_routes. False, with nothing written, where neither applies.
+    bool moe_prompt_cold_span(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* weights,
+                              const std::uint8_t* pad, int cold_used, float* out);
     // Whether a whole (untiered) host layer's prompt-width span goes through the prompt conveyor as a tier with no hot part:
     // one discrete device, experts the mapping serves from their file; by default the layers the model marked
     // (TSGgml_MoeWholeLayerPromptStacks) on ggml_vulkan; TS_HOST_MOE_WHOLE_LAYER_PROMPT=1 every whole host layer, =0 none.
@@ -1371,8 +1379,16 @@ namespace tsg
     // The whole host layers marked for the prompt conveyor whose gate stacks a release covers, or all of them.
     void moe_whole_layer_stacks_forget(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans);
     void moe_whole_layer_stacks_forget_all();
-    // TS_HOST_MOE_PROMPT_COLD: 0 off, 1 the measured split, 2 every cold expert on the host, 3 every one on the device
-    // (default: reproducible arithmetic run to run).
+    // TS_HOST_MOE_PROMPT_COLD (moe_prompt_cold_mode; a tier's test mode, MoeHotTier::prompt_mode): what a tiered layer's
+    // prompt-width span on a discrete device does with the routes its tier does not hold.
+    enum PromptColdMode
+    {
+        kPromptColdOff = 0,      // "0" / "off": the span leaves the tier (no tier part) and streams the layer's routed experts
+        kPromptColdSplit = 1,    // "split": the measured device/host split of the cold experts
+        kPromptColdHost = 2,     // "host": every cold expert on the host
+        kPromptColdDevice = 3,   // "device": every cold expert through the prompt conveyor
+        kPromptColdAuto = 4,     // unset: per layer and step, the whole-stack stream or the conveyor (moe_prompt_cold_span)
+    };
     int moe_prompt_cold_mode();
     // Frees the device staging a prompt pass's split used (end of host_moe_execute_segments); nothing when none ran.
     void moe_prompt_cold_release_device();
@@ -1585,6 +1601,11 @@ namespace tsg
     void host_pin_split(const void* ptr, std::size_t bytes,
                         std::vector<std::pair<std::size_t, std::size_t>>& pieces);
     std::size_t host_pinned_bytes();
+    // Whether every byte of [ptr, ptr + bytes) lies in ranges already page-locked (no registration is made). Unlike
+    // host_pin_range it answers after the budget stopped pinning: what was locked before stays usable.
+    bool host_pin_covers(const void* ptr, std::size_t bytes);
+    // Tests: the pin budget in bytes (< 0: the default again), and pinning resumed after a budget stop.
+    void host_pin_budget_for_tests(long long bytes);
     void host_pin_release_all();
     // Forgets every registration that overlaps `ranges` (sorted, disjoint: an owner's memory going away), unregistering
     // those this module made.
@@ -1597,6 +1618,8 @@ namespace tsg
         pieces.assign(1, {std::size_t(0), bytes});
     }
     inline std::size_t host_pinned_bytes() { return 0; }
+    inline bool host_pin_covers(const void*, std::size_t) { return false; }
+    inline void host_pin_budget_for_tests(long long) {}
     inline void host_pin_release_all() {}
     inline void host_pin_release_ranges(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>&) {}
 #endif
