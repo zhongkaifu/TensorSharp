@@ -11,7 +11,7 @@
 namespace tsg { namespace graph_schema {
 
 constexpr int kVersion = 1;
-constexpr const char* kHash = "12a0b6496214312f";
+constexpr const char* kHash = "341c508de427cdf9";
 
 enum TsgGraphOp : int
 {
@@ -50,7 +50,7 @@ enum TsgGraphOp : int
     OP_CPY = 33,                    // srcs: src, dst
     OP_SET_ROWS = 34,               // srcs: dst, src, row_ids
     OP_ROPE_EXT = 35,               // srcs: x, positions, [freq_factors]; ip: n_dims, mode, n_ctx_orig; fp: freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow
-    OP_FLASH_ATTN_EXT = 36,         // srcs: q, k, v, [mask], [sinks]; ip: [acc_precision], [kv_max], [rows_kind], [band]; fp: [scale], [max_bias], [softcap]
+    OP_FLASH_ATTN_EXT = 36,         // srcs: q, k, v, [mask], [sinks]; ip: [acc_precision], [kv_max], [rows_kind], [band], [row_bucket], [row_band]; fp: [scale], [max_bias], [softcap]
     OP_SOFT_MAX_EXT = 37,           // srcs: x, [mask], [sinks]; fp: [scale], [max_bias]
     OP_ARGSORT = 38,                // ip: [order]
     OP_TOP_K = 39,                  // srcs: x, [suppression_mask]; ip: [k], [greedy_head]
@@ -134,7 +134,7 @@ inline const OpSignature* signature(int op)
     case OP_CPY: { static const OpSignature s{ "Cpy", 2, 2, 0, 0, 0, 0 }; return &s; }
     case OP_SET_ROWS: { static const OpSignature s{ "SetRows", 3, 3, 0, 0, 0, 0 }; return &s; }
     case OP_ROPE_EXT: { static const OpSignature s{ "RopeExt", 2, 3, 3, 3, 6, 6 }; return &s; }
-    case OP_FLASH_ATTN_EXT: { static const OpSignature s{ "FlashAttnExt", 3, 5, 0, 4, 0, 3 }; return &s; }
+    case OP_FLASH_ATTN_EXT: { static const OpSignature s{ "FlashAttnExt", 3, 5, 0, 6, 0, 3 }; return &s; }
     case OP_SOFT_MAX_EXT: { static const OpSignature s{ "SoftMaxExt", 1, 3, 0, 0, 0, 2 }; return &s; }
     case OP_ARGSORT: { static const OpSignature s{ "Argsort", 1, 1, 0, 1, 0, 0 }; return &s; }
     case OP_TOP_K: { static const OpSignature s{ "TopK", 1, 2, 0, 2, 0, 0 }; return &s; }
@@ -314,6 +314,8 @@ constexpr int IP_ACC_PRECISION = 0; constexpr std::int64_t IP_ACC_PRECISION_DEFA
 constexpr int IP_KV_MAX = 1; constexpr std::int64_t IP_KV_MAX_DEFAULT = 0;
 constexpr int IP_ROWS_KIND = 2; constexpr std::int64_t IP_ROWS_KIND_DEFAULT = 0;
 constexpr int IP_BAND = 3; constexpr std::int64_t IP_BAND_DEFAULT = 0;
+constexpr int IP_ROW_BUCKET = 4; constexpr std::int64_t IP_ROW_BUCKET_DEFAULT = 0;
+constexpr int IP_ROW_BAND = 5; constexpr std::int64_t IP_ROW_BAND_DEFAULT = 0;
 constexpr int FP_SCALE = 0; constexpr float FP_SCALE_DEFAULT = 1.0f;
 constexpr int FP_MAX_BIAS = 1; constexpr float FP_MAX_BIAS_DEFAULT = 0.0f;
 constexpr int FP_SOFTCAP = 2; constexpr float FP_SOFTCAP_DEFAULT = 0.0f;

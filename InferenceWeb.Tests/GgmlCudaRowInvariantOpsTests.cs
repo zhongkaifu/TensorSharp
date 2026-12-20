@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 using TensorSharp;
 using TensorSharp.GGML;
@@ -117,8 +118,9 @@ public sealed class GgmlCudaRowInvariantOpsTests
         }
     }
 
-    /// <summary>Column j of a product of 2 to 16 columns is the product of column j alone, bit for bit, for rows of 1,024,
-    /// 2,048 and 4,096 values.</summary>
+    /// <summary>Column j of a product of 2 to 16 columns is the product of column j alone, bit for bit, for rows of 256 to
+    /// 4,096 values. (A BF16 row of 65 to 512 values is a warp a row in ggml-cuda's one-column product, which a window's
+    /// broadcast product does not take: such a window computes each row as its own product.)</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
     [MemberData(nameof(Types))]
     public void ProductColumnsAreTheirOneColumnProducts(string name, int type, int blockValues, int blockBytes, int[] scaleOffsets)
@@ -126,7 +128,7 @@ public sealed class GgmlCudaRowInvariantOpsTests
         using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
         using IDisposable invariant = RowInvariantGgmlCuda.On();
         var failures = new List<string>();
-        foreach (int k in new[] { 1024, 2048, 4096 })
+        foreach (int k in new[] { 256, 512, 1024, 2048, 4096 })
         {
             var rng = new Random(9100 + type * 7 + k);
             byte[] w = Weights(type, blockValues, blockBytes, scaleOffsets, rng, (long)k * M);
@@ -346,7 +348,7 @@ public sealed class GgmlCudaRowInvariantOpsTests
         }
     }
 
-    private const int Capacity = 1024, Bucket = 256;
+    private const int Capacity = 8448, Bucket = 256;
 
     /// <summary>With the switch on, a graph that is not a decoder's decode step or verify window (no
     /// <see cref="GraphProgram.RowSteps"/>: a diffusion step, a prompt chunk, a speech head) is the graph the switch-off build
@@ -427,87 +429,210 @@ public sealed class GgmlCudaRowInvariantOpsTests
         Assert.NotEqual(off.Kernels, marked.Kernels);
     }
 
-    /// <summary>A verify window's attention rows (its queries over the cache window of its last row's bucket, a causal mask)
-    /// are the decode rows' (one query over its own bucket's window), bit for bit: windows of 2 to 16 rows at positions inside
-    /// a bucket and across its edge, head dims 128, 256 and 512, GQA groups 2 to 8, F16 caches.</summary>
+    /// <summary>A verify window's attention rows are the decode rows' bit for bit: the window attends the cache cells of its
+    /// last row's bucket (from its first row's band bucket with a sliding window), each decode row the cells of its own
+    /// (<see cref="AttentionRowViews"/>, which the window's op carries), and the window's rows are causal (and banded) over
+    /// theirs. Windows of 2 to 16 rows inside a bucket and across its edge, at 100 to 8,185 keys, head dims 128, 256 and
+    /// 512, GQA groups 2 to 8, F16 caches, without and with a sliding band (across its bucket too). ggml-cuda splits a row's
+    /// keys by the keys it reads (the vector kernel's parallel blocks, the MMA kernel's stream-k ranges), so a row over the
+    /// window's wider keys had rounded apart: on an RTX 4090 from 512 keys (d256 GQA 4: the vector kernel), on an A40 and
+    /// the RTX 4090 from about 4K keys for every head layout (ggml v1.3.0).</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData(256, 8, 2)]
-    [InlineData(256, 16, 2)]
-    [InlineData(128, 16, 2)]
-    [InlineData(128, 8, 4)]
-    [InlineData(512, 8, 2)]
-    public unsafe void AttentionWindowRowsAreTheirDecodeRows(int headDim, int heads, int kvHeads)
+    [InlineData(256, 8, 2, 0)]
+    [InlineData(256, 16, 2, 0)]
+    [InlineData(128, 16, 2, 0)]
+    [InlineData(128, 8, 4, 0)]
+    [InlineData(512, 8, 2, 0)]
+    [InlineData(256, 8, 2, 200)]
+    [InlineData(128, 8, 4, 100)]
+    public unsafe void AttentionWindowRowsAreTheirDecodeRows(int headDim, int heads, int kvHeads, int band)
     {
         GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
         using IDisposable invariant = RowInvariantGgmlCuda.On();
-        var rng = new Random(headDim * 31 + heads);
-        var kCache = new Half[kvHeads * Capacity * headDim];
-        var vCache = new Half[kCache.Length];
-        for (int i = 0; i < kCache.Length; i++)
-        {
-            kCache[i] = (Half)(2 * rng.NextSingle() - 1);
-            vCache[i] = (Half)(2 * rng.NextSingle() - 1);
-        }
+        var rng = new Random(headDim * 31 + heads + band);
+        long cacheValues = (long)kvHeads * Capacity * headDim;
+        IntPtr kp = Marshal.AllocHGlobal((IntPtr)(cacheValues * sizeof(ushort))), vp = Marshal.AllocHGlobal((IntPtr)(cacheValues * sizeof(ushort)));
         float scale = 1f / MathF.Sqrt(headDim);
-        var failures = new List<string>();
-        foreach (int start in new[] { 100, 250, 509 })
-            foreach (int n in new[] { 2, 3, 4, 5, 8, 9, 16 })
+        try
+        {
+            var kv = new Span<Half>((void*)kp, (int)cacheValues);
+            var vv = new Span<Half>((void*)vp, (int)cacheValues);
+            for (int i = 0; i < kv.Length; i++)
             {
-                float[] q = Activations(rng, headDim * heads * n);
-                int window = (start + n + Bucket - 1) / Bucket * Bucket;
-                float[] wide = Attend(q, n, start, window);
-                int differ = 0;
-                double worst = 0;
-                for (int r = 0; r < n; r++)
-                {
-                    int own = (start + r + 1 + Bucket - 1) / Bucket * Bucket;
-                    float[] row = Attend(q.AsSpan(r * headDim * heads, headDim * heads).ToArray(), 1, start + r, own);
-                    if (wide.AsSpan(r * headDim * heads, headDim * heads).SequenceEqual(row)) continue;
-                    differ++;
-                    for (int i = 0; i < row.Length; i++) worst = Math.Max(worst, Math.Abs(wide[r * headDim * heads + i] - row[i]));
-                }
-                if (differ > 0) failures.Add($"d{headDim} h{heads}/{kvHeads} {n} rows at {start}: {differ} rows apart (largest {worst:E1})");
+                kv[i] = (Half)(2 * rng.NextSingle() - 1);
+                vv[i] = (Half)(2 * rng.NextSingle() - 1);
             }
-        // One row over a wider window than its own bucket (the keys past it masked): the same bits as over its own?
-        foreach (int position in new[] { 255, 300, 511 })
-        {
-            float[] q = Activations(rng, headDim * heads);
-            int own = (position + 1 + Bucket - 1) / Bucket * Bucket;
-            float[] alone = Attend(q, 1, position, own), wider = Attend(q, 1, position, own + Bucket);
-            _output.WriteLine($"d{headDim} h{heads}/{kvHeads} one row at {position}: window {own + Bucket} " +
-                (alone.AsSpan().SequenceEqual(wider) ? "the same bits as" : "rounds apart from") + $" its own {own}");
+            var failures = new List<string>();
+            int[] starts = band > 0 ? new[] { 100, 250, 452, 509, 4090, 8185 } : new[] { 100, 250, 509, 2045, 4090, 8185 };
+            foreach (int start in starts)
+                foreach (int n in new[] { 2, 4, 5, 8, 9, 16 })
+                {
+                    float[] q = Activations(rng, headDim * heads * n);
+                    float[] wide = Attend(q, n, start, First(start), End(start + n));
+                    int differ = 0;
+                    double worst = 0;
+                    for (int r = 0; r < n; r++)
+                    {
+                        float[] row = Attend(q.AsSpan(r * headDim * heads, headDim * heads).ToArray(), 1, start + r, First(start + r), End(start + r + 1));
+                        if (wide.AsSpan(r * headDim * heads, headDim * heads).SequenceEqual(row)) continue;
+                        differ++;
+                        for (int i = 0; i < row.Length; i++) worst = Math.Max(worst, Math.Abs(wide[r * headDim * heads + i] - row[i]));
+                    }
+                    if (differ > 0) failures.Add($"d{headDim} h{heads}/{kvHeads} band {band}: {n} rows at {start}: {differ} rows apart (largest {worst:E1})");
+                }
+            _output.WriteLine($"d{headDim} h{heads}/{kvHeads} band {band}: " + (failures.Count == 0 ? "every window row the decode row's bits" : string.Join("; ", failures)));
+            Assert.True(failures.Count == 0, string.Join("\n", failures));
         }
-        _output.WriteLine($"d{headDim} h{heads}/{kvHeads}: " + (failures.Count == 0 ? "every window row the decode row's bits" : string.Join("; ", failures)));
-        Assert.True(failures.Count == 0, string.Join("\n", failures));
-
-        // Rows [start, start + rows) of one sequence: queries [headDim, heads, rows] over the cache window [0, window).
-        float[] Attend(float[] q, int rows, int start, int window)
+        finally
         {
-            var mask = new Half[window * rows];
+            GgmlBasicOps.InvalidateHostBuffer(kp);
+            GgmlBasicOps.InvalidateHostBuffer(vp);
+            Marshal.FreeHGlobal(kp);
+            Marshal.FreeHGlobal(vp);
+        }
+
+        // StandardDecoderModel's bucket windows: a step at start..start+rows-1 attends cells [First(start), End(start + rows)).
+        int End(int length) => Math.Min(Capacity, (length + Bucket - 1) / Bucket * Bucket);
+        int First(int start) => band > 0 && start > band ? (start - band) / Bucket * Bucket : 0;
+
+        // Rows [start, start + rows) of one sequence: queries [headDim, heads, rows] over cache cells [first, end), causal (and
+        // banded); a window of several rows carries its rows' views (AttentionRowViews: the bucket and the band).
+        float[] Attend(float[] q, int rows, int start, int first, int end)
+        {
+            int keys = end - first;
+            var mask = new Half[keys * rows];
             for (int r = 0; r < rows; r++)
-                for (int c = 0; c < window; c++)
-                    mask[r * window + c] = c <= start + r ? (Half)0f : Half.NegativeInfinity;
+                for (int c = 0; c < keys; c++)
+                {
+                    int cell = first + c, p = start + r;
+                    mask[r * keys + c] = cell <= p && (band == 0 || cell > p - band) ? (Half)0f : Half.NegativeInfinity;
+                }
             var output = new float[headDim * heads * rows];
             using var graph = new GgmlGraph(64, replayable: true);
             graph.MarkRowSteps();
             int Input(int type, long bytes, params long[] shape) => graph.Leaf(GgmlLeafRole.Input, type, shape, nint.Zero, bytes);
             int qi = Input(GgmlType.F32, q.LongLength * sizeof(float), headDim, heads, rows, 1);
-            int ki = Input(GgmlType.F16, kCache.LongLength * sizeof(ushort), headDim, Capacity, kvHeads, 1);
-            int vi = Input(GgmlType.F16, vCache.LongLength * sizeof(ushort), headDim, Capacity, kvHeads, 1);
-            int mi = Input(GgmlType.F16, mask.LongLength * sizeof(ushort), window, rows, 1, 1);
+            int ki = graph.Leaf(GgmlLeafRole.Weight, GgmlType.F16, new long[] { headDim, Capacity, kvHeads, 1 }, kp, cacheValues * sizeof(ushort));
+            int vi = graph.Leaf(GgmlLeafRole.Weight, GgmlType.F16, new long[] { headDim, Capacity, kvHeads, 1 }, vp, cacheValues * sizeof(ushort));
+            int mi = Input(GgmlType.F16, mask.LongLength * sizeof(ushort), keys, rows, 1, 1);
             int qp = graph.Op(GgmlGraphOp.Permute, stackalloc[] { qi }, stackalloc long[] { 0, 2, 1, 3 });
             int kw = graph.Op(GgmlGraphOp.KvWindow, stackalloc[] { ki },
-                stackalloc long[] { headDim, Capacity, kvHeads, 0, window, GgmlType.F16, rows, heads / kvHeads });
+                stackalloc long[] { headDim, Capacity, kvHeads, first, keys, GgmlType.F16, rows, heads / kvHeads });
             int vw = graph.Op(GgmlGraphOp.KvWindow, stackalloc[] { vi },
-                stackalloc long[] { headDim, Capacity, kvHeads, 0, window, GgmlType.F16, rows, heads / kvHeads });
-            int fa = graph.Op(GgmlGraphOp.FlashAttnExt, stackalloc[] { qp, kw, vw, mi }, stackalloc long[] { 10 }, stackalloc[] { scale });
+                stackalloc long[] { headDim, Capacity, kvHeads, first, keys, GgmlType.F16, rows, heads / kvHeads });
+            int fa = rows > 1
+                ? graph.Op(GgmlGraphOp.FlashAttnExt, stackalloc[] { qp, kw, vw, mi }, stackalloc long[] { 10, 0, 0, 0, Bucket, band }, stackalloc[] { scale })
+                : graph.Op(GgmlGraphOp.FlashAttnExt, stackalloc[] { qp, kw, vw, mi }, stackalloc long[] { 10 }, stackalloc[] { scale });
             fixed (float* qd = q, od = output)
-            fixed (Half* kd = kCache, vd = vCache, md = mask)
+            fixed (Half* md = mask)
             {
                 graph.Output(fa, (nint)od, output.LongLength * sizeof(float));
-                Assert.True(graph.Run(new[] { qi, ki, vi, mi }, new nint[] { (nint)qd, (nint)kd, (nint)vd, (nint)md },
-                    new[] { q.LongLength * sizeof(float), kCache.LongLength * sizeof(ushort), vCache.LongLength * sizeof(ushort), mask.LongLength * sizeof(ushort) }),
+                Assert.True(graph.Run(new[] { qi, mi }, new nint[] { (nint)qd, (nint)md },
+                    new[] { q.LongLength * sizeof(float), mask.LongLength * sizeof(ushort) }),
                     GgmlBasicOps.LastNativeError());
+            }
+            return output;
+        }
+    }
+
+    /// <summary>A window's lightning-indexer scores (the QSA selection's: each query head's ReLU(q.k) summed by its weight, plus
+    /// the visibility mask) are each row's scores alone, bit for bit, for 2 to 16 query rows: with 2 heads (the explicit
+    /// products ggml-cuda runs for head counts its kernel has none for) and 4 (its kernel). The explicit products had taken
+    /// ggml-cuda's mat-vec for a row's 2 heads, TF32 MMF for up to 16 query rows and cuBLAS with split K past them, and a
+    /// verify window's near tie had then picked another block (RTX 4090, synthetic Qwen4Exp with QSA).</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public unsafe void IndexerScoreRowsAreTheirOneRowScores(int heads)
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        using IDisposable invariant = RowInvariantGgmlCuda.On();
+        const int dim = 128, keys = 512;
+        var rng = new Random(4400 + heads);
+        Half[] k = Activations(rng, dim * keys).Select(v => (Half)v).ToArray();
+        var failures = new List<string>();
+        foreach (int n in new[] { 2, 4, 8, 9, 16 })
+        {
+            float[] q = Activations(rng, dim * heads * n);
+            float[] w = Activations(rng, heads * n);
+            var mask = new Half[keys * n];
+            for (int r = 0; r < n; r++)
+                for (int c = 0; c < keys; c++)
+                    mask[r * keys + c] = c < keys - n + r + 1 ? (Half)0f : Half.NegativeInfinity;
+            float[] wide = Scores(q, w, mask, n);
+            int differ = 0;
+            for (int r = 0; r < n; r++)
+            {
+                float[] row = Scores(q.AsSpan(r * dim * heads, dim * heads).ToArray(), w.AsSpan(r * heads, heads).ToArray(),
+                    mask.AsSpan(r * keys, keys).ToArray(), 1);
+                if (!wide.AsSpan(r * keys, keys).SequenceEqual(row)) differ++;
+            }
+            if (differ > 0) failures.Add($"{heads} heads, {n} rows: {differ} rows apart");
+        }
+        _output.WriteLine($"{heads} heads: " + (failures.Count == 0 ? "every row its one-row scores" : string.Join("; ", failures)));
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+
+        float[] Scores(float[] q, float[] w, Half[] mask, int rows)
+        {
+            var output = new float[keys * rows];
+            using var graph = new GgmlGraph(64, replayable: true);
+            graph.MarkRowSteps();
+            int Input(int type, long bytes, params long[] shape) => graph.Leaf(GgmlLeafRole.Input, type, shape, nint.Zero, bytes);
+            int qi = Input(GgmlType.F32, q.LongLength * sizeof(float), dim, heads, rows, 1);
+            int ki = Input(GgmlType.F16, k.LongLength * sizeof(ushort), dim, 1, keys, 1);
+            int wi = Input(GgmlType.F32, w.LongLength * sizeof(float), heads, rows, 1, 1);
+            int mi = Input(GgmlType.F16, mask.LongLength * sizeof(ushort), keys, rows, 1, 1);
+            int li = graph.Op(GgmlGraphOp.LightningIndexer, stackalloc[] { qi, ki, wi, mi }, ReadOnlySpan<long>.Empty, ReadOnlySpan<float>.Empty);
+            fixed (float* qd = q, wd = w, od = output)
+            fixed (Half* kd = k, md = mask)
+            {
+                graph.Output(li, (nint)od, output.LongLength * sizeof(float));
+                Assert.True(graph.Run(new[] { qi, ki, wi, mi }, new nint[] { (nint)qd, (nint)kd, (nint)wd, (nint)md },
+                    new[] { q.LongLength * sizeof(float), k.LongLength * sizeof(ushort), w.LongLength * sizeof(float), mask.LongLength * sizeof(ushort) }),
+                    GgmlBasicOps.LastNativeError());
+            }
+            return output;
+        }
+    }
+
+    /// <summary>A window's top-k selections over wide rows (a QSA selection's blocks past 1,024: TensorSharp's top-k for
+    /// several rows) pick each row's own selection alone, ties included (scores from a few values, as ReLU'd scores tie at
+    /// zero): the same set of ids for 2 to 16 rows.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public unsafe void TopKRowsAreTheirOneRowTopK()
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        using IDisposable invariant = RowInvariantGgmlCuda.On();
+        const int width = 2048, k = 64;
+        var rng = new Random(6060);
+        var failures = new List<string>();
+        foreach (int n in new[] { 2, 4, 8, 9, 16 })
+        {
+            var x = new float[width * n];
+            for (int i = 0; i < x.Length; i++) x[i] = rng.Next(4) == 0 ? 0.25f * rng.Next(6) : 0f;
+            float[] wide = TopK(x, n);
+            int differ = 0;
+            for (int r = 0; r < n; r++)
+            {
+                float[] row = TopK(x.AsSpan(r * width, width).ToArray(), 1);
+                if (!wide.AsSpan(r * k, k).ToArray().OrderBy(v => v).SequenceEqual(row.OrderBy(v => v))) differ++;
+            }
+            if (differ > 0) failures.Add($"{n} rows: {differ} rows pick other ids");
+        }
+        _output.WriteLine(failures.Count == 0 ? "every row its one-row selection" : string.Join("; ", failures));
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+
+        float[] TopK(float[] x, int rows)
+        {
+            var output = new float[k * rows];
+            using var graph = new GgmlGraph(64, replayable: true);
+            graph.MarkRowSteps();
+            int xi = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, new long[] { width, rows, 1, 1 }, nint.Zero, x.LongLength * sizeof(float));
+            int top = graph.Op(GgmlGraphOp.TopK, stackalloc[] { xi }, stackalloc long[] { k }, ReadOnlySpan<float>.Empty);
+            fixed (float* xd = x, od = output)
+            {
+                graph.Output(top, (nint)od, output.LongLength * sizeof(float));
+                Assert.True(graph.Run(new[] { xi }, new nint[] { (nint)xd }, new[] { x.LongLength * sizeof(float) }), GgmlBasicOps.LastNativeError());
             }
             return output;
         }

@@ -35,21 +35,49 @@ namespace tsg_rowinv_mmvq
 }
 
 // A row-invariant step's attention (row_invariant in ggml_ops_graph_builder.cpp): each query row of an attention of several
-// rows runs as its own one-row ggml-cuda flash attention over the step's window and the row's mask, the attention the
-// one-row step at that position runs (ggml-cuda tiles an attention's queries and splits its keys by the query rows). One
-// graph node launches the rows' attentions in order; a row's result is the node's row, and the F16 copies of K and V a row's
-// attention makes (a cache of another type) go past its own row, which the later rows overwrite.
+// rows runs as its own one-row ggml-cuda flash attention over the keys the one-row step at its position reads and the row's
+// mask: ggml-cuda tiles an attention's queries and splits its keys by the query rows, and splits a row's keys by the keys it
+// is given (the vector kernel's parallel blocks and the MMA kernel's stream-k ranges follow the key tiles: RTX 4090 from 512
+// keys, A40 from about 4K keys), so a row over a window wider than its own rounds apart from its one-row step. A window's
+// rows read the keys of the window, [first, end), which is every row's own except where the window reaches past a row's
+// bucket or below its sliding band (AttentionRowViews: FlashAttnExt's RowBucket and RowBand). Those rows' keys are one of
+// at most four views of the window, found on the device from a row's mask (its last finite key is its position), so a
+// recorded step replays at every position: the node runs each row's attention over every view the row may read, then copies
+// each row's own view's result into its row. One graph node launches the attentions in order; an attention's result is the
+// node's row (a view's rows past the first view's), and the F16 copies of K and V an attention makes (a cache of another
+// type) go past its own row, which the later attentions overwrite.
 namespace tsg_rowinv_attention
 {
     inline constexpr int kind = 152;
 
+    /// The most key views a row of a window may read (the window's, and below its last bucket, past its first band bucket,
+    /// both).
+    inline constexpr int kMaxViews = 4;
+
     /// The node's state: a one-row flash-attention node (the rows' operands, parameters and result shape, never built
-    /// into the graph) and the rows.
+    /// into the graph), the rows, and how their one-row steps read their keys: buckets of <c>bucket</c> cells and a sliding
+    /// band of <c>band</c> (0, 0: every row's one-row step reads the window's keys).
     struct rows
     {
         ggml_tensor* proto = nullptr;
         std::int64_t count = 0;
+        std::int64_t bucket = 0;
+        std::int64_t band = 0;
     };
+
+    /// A view of the window's keys, [start, end) relative to its first key.
+    struct view
+    {
+        std::int64_t start = 0;
+        std::int64_t end = 0;
+    };
+
+    /// The views of a window of <paramref name="keys"/> keys its rows' one-row steps read: views[0] the window's own, then
+    /// up to three more. Returns their number (1 to kMaxViews).
+    int views(const rows& r, std::int64_t keys, view (&out)[kMaxViews]);
+
+    /// Result rows the node holds before its scratch: a row a view.
+    std::int64_t result_rows(const rows& r, std::int64_t keys);
 
     /// Bytes a row's attention writes past its own result (its F16 K and V), with alignment slack.
     std::size_t extra_bytes(ggml_backend_t backend, const ggml_tensor* proto);
@@ -57,6 +85,7 @@ namespace tsg_rowinv_attention
     /// Whether ggml-cuda runs <paramref name="proto"/> (a one-row FLASH_ATTN_EXT node) as flash attention.
     bool supported(ggml_backend_t backend, const ggml_tensor* proto);
 
-    /// dst: the rows' results [dv, heads, rows] (then the scratch); src: q [d, rows, heads], k, v, mask [keys, rows], sinks.
+    /// dst: the rows' results [dv, heads, rows] (then the other views' rows and the scratch); src: q [d, rows, heads], k, v,
+    /// mask [keys, rows], sinks.
     void compute(ggml_tensor* dst, ggml_backend_t backend);
 }

@@ -112,10 +112,14 @@ namespace TensorSharp.Graph
         RopeExt = 35,
         /// <summary>ggml_flash_attn_ext: q [d, nq, H], k [d, nkv, Hkv], v [dv, nkv, Hkv], an F16 mask [nkv, nq_pad] and
         /// per-head sinks (F32 [heads]). Ip: ggml's accumulation precision, the most keys a mask row leaves finite (0:
-        /// unknown), the rows' kind (<see cref="GraphAttentionRows"/>) and a sliding window's band where the executor
-        /// reads band masks on the device. Trailing ip a program does not need are omitted, so an op keeps the bytes
-        /// and signature it had. Schema: operands q, k, v, [mask], [sinks]; ip [acc_precision], [kv_max], [rows_kind],
-        /// [band]; fp [scale], [max_bias], [softcap] (bracketed slots may be left out).</summary>
+        /// unknown), the rows' kind (<see cref="GraphAttentionRows"/>), a sliding window's band where the executor
+        /// reads band masks on the device, and, for a row-invariant step's window of several rows (<see
+        /// cref="GraphProgram.RowSteps"/>), the bucket of cells its one-row steps' key windows grow by and their
+        /// sliding window's band (0: every row's one-row step reads the window's keys): a row-invariant executor
+        /// attends each row over the keys its one-row step reads. Trailing ip a program does not need are omitted, so
+        /// an op keeps the bytes and signature it had. Schema: operands q, k, v, [mask], [sinks]; ip [acc_precision],
+        /// [kv_max], [rows_kind], [band], [row_bucket], [row_band]; fp [scale], [max_bias], [softcap] (bracketed slots
+        /// may be left out).</summary>
         FlashAttnExt = 36,
         /// <summary>softmax(x * scale + mask) along rows (ggml_soft_max_ext). The mask (F16 or F32) may hold one plane
         /// per x plane (ne2), and sinks (F32 [x's ne2]) add one more logit to every row of their plane
@@ -308,7 +312,7 @@ namespace TensorSharp.Graph
         /// <summary>The ABI hash of the schema's structure (codes, names, slots, bounds, defaults): the native bridge
         /// reports its own (TSGgml_GraphSchemaHash), and a mismatch is refused when the GGML backend
         /// initializes.</summary>
-        public const string Hash = "12a0b6496214312f";
+        public const string Hash = "341c508de427cdf9";
 
         private static readonly GraphOpSignature[] s_signatures = new GraphOpSignature[82];
 
@@ -349,7 +353,7 @@ namespace TensorSharp.Graph
             s_signatures[33] = new GraphOpSignature(GraphOp.Cpy, 2, 2, 0, 0, 0, 0);
             s_signatures[34] = new GraphOpSignature(GraphOp.SetRows, 3, 3, 0, 0, 0, 0);
             s_signatures[35] = new GraphOpSignature(GraphOp.RopeExt, 2, 3, 3, 3, 6, 6);
-            s_signatures[36] = new GraphOpSignature(GraphOp.FlashAttnExt, 3, 5, 0, 4, 0, 3);
+            s_signatures[36] = new GraphOpSignature(GraphOp.FlashAttnExt, 3, 5, 0, 6, 0, 3);
             s_signatures[37] = new GraphOpSignature(GraphOp.SoftMaxExt, 1, 3, 0, 0, 0, 2);
             s_signatures[38] = new GraphOpSignature(GraphOp.Argsort, 1, 1, 0, 1, 0, 0);
             s_signatures[39] = new GraphOpSignature(GraphOp.TopK, 1, 2, 0, 2, 0, 0);
@@ -545,7 +549,7 @@ namespace TensorSharp.Graph
             (GraphOp.RopeExt, 'i') => "nDims, mode, nCtxOrig",
             (GraphOp.RopeExt, 'f') => "freqBase, freqScale, extFactor, attnFactor, betaFast, betaSlow",
             (GraphOp.FlashAttnExt, 'o') => "q, k, v, [mask], [sinks]",
-            (GraphOp.FlashAttnExt, 'i') => "[accPrecision], [kvMax], [rowsKind], [band]",
+            (GraphOp.FlashAttnExt, 'i') => "[accPrecision], [kvMax], [rowsKind], [band], [rowBucket], [rowBand]",
             (GraphOp.FlashAttnExt, 'f') => "[scale], [maxBias], [softcap]",
             (GraphOp.SoftMaxExt, 'o') => "x, [mask], [sinks]",
             (GraphOp.SoftMaxExt, 'f') => "[scale], [maxBias]",
@@ -948,11 +952,15 @@ namespace TensorSharp.Graph
                 public const int KvMax = 1;
                 public const int RowsKind = 2;
                 public const int Band = 3;
+                public const int RowBucket = 4;
+                public const int RowBand = 5;
                 public const long DefaultAccPrecision = 0;
                 public const long DefaultKvMax = 0;
                 public const long DefaultRowsKind = 0;
                 public const long DefaultBand = 0;
-                public const int MinCount = 0, MaxCount = 4;
+                public const long DefaultRowBucket = 0;
+                public const long DefaultRowBand = 0;
+                public const int MinCount = 0, MaxCount = 6;
             }
             public static class Fp
             {
@@ -1894,7 +1902,7 @@ namespace TensorSharp.Graph
         }
 
         /// <summary>Records <see cref="GraphOp.FlashAttnExt"/>.</summary>
-        public static int EmitFlashAttnExt(this IGraphOpEmitter e, int q, int k, int v, int mask = -1, int sinks = -1, long? accPrecision = null, long? kvMax = null, long? rowsKind = null, long? band = null, float? scale = null, float? maxBias = null, float? softcap = null)
+        public static int EmitFlashAttnExt(this IGraphOpEmitter e, int q, int k, int v, int mask = -1, int sinks = -1, long? accPrecision = null, long? kvMax = null, long? rowsKind = null, long? band = null, long? rowBucket = null, long? rowBand = null, float? scale = null, float? maxBias = null, float? softcap = null)
         {
             Span<int> srcs = stackalloc int[5];
             srcs[0] = q;
@@ -1906,8 +1914,10 @@ namespace TensorSharp.Graph
             if (mask >= 0) { if (ns != 3) throw new ArgumentException("FlashAttnExt: optional operand mask follows one left out"); ns = 4; }
             if (sinks >= 0) { if (ns != 4) throw new ArgumentException("FlashAttnExt: optional operand sinks follows one left out"); ns = 5; }
             srcs = srcs[..ns];
-            Span<long> ip = stackalloc long[4];
+            Span<long> ip = stackalloc long[6];
             int nip = 0;
+            if (rowBand.HasValue && nip < 6) nip = 6;
+            if (rowBucket.HasValue && nip < 5) nip = 5;
             if (band.HasValue && nip < 4) nip = 4;
             if (rowsKind.HasValue && nip < 3) nip = 3;
             if (kvMax.HasValue && nip < 2) nip = 2;
@@ -1916,6 +1926,8 @@ namespace TensorSharp.Graph
             if (nip > 1) ip[1] = kvMax ?? 0;
             if (nip > 2) ip[2] = rowsKind ?? 0;
             if (nip > 3) ip[3] = band ?? 0;
+            if (nip > 4) ip[4] = rowBucket ?? 0;
+            if (nip > 5) ip[5] = rowBand ?? 0;
             ip = ip[..nip];
             Span<float> fp = stackalloc float[3];
             int nfp = 0;

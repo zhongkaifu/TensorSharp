@@ -46,15 +46,18 @@ public sealed class GgmlRowInvariantEngineTests : IDisposable
         "qwen35" => new Qwen35DenseSyntheticModelBuilder { Layers = 8, UntiedOutput = true, Width = 1024 }
             .Write(Path.Combine(_dir, "q35.gguf")),
         "gemma4" => new Gemma4DenseSyntheticModelBuilder().Write(Path.Combine(_dir, "gemma4.gguf")),
+        // Routed experts: ggml-cuda fuses a token's weighted routes into one sum (moe_weighted_reduction) where the allocator
+        // placed the step's tensors apart, which a step of other sequences or rows did not, and the fused sum rounds
+        // otherwise (an A40 had parted one of four requests from its lone run, GGML_CUDA_DISABLE_FUSION=1 holding it):
+        // under the switch every step sums them unfused.
+        "qwen35moe" => new Qwen35MoeSyntheticModelBuilder { Layers = 4 }.Write(Path.Combine(_dir, "q35moe.gguf")),
         _ => throw new ArgumentOutOfRangeException(nameof(family)),
     };
 
-    // (A synthetic Qwen3.5 MoE's four-request decode still parts from its lone runs: one of ggml-cuda's fusions rounds a
-    // sequence's row by the step's sequences (GGML_CUDA_DISABLE_FUSION=1 holds it; the batched GatedDeltaNet decode region
-    // does not); Qwen4-35B-A3B's did not part.)
     [GgmlTheory(BackendType.GgmlCuda)]
     [InlineData("qwen35")]
     [InlineData("gemma4")]
+    [InlineData("qwen35moe")]
     public async Task GreedyRequestsServedTogetherAreTheirLoneRuns(string family)
     {
         using IDisposable invariant = RowInvariantGgmlCuda.On();

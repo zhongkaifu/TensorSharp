@@ -4848,8 +4848,9 @@ namespace TensorSharp.Models
                     bool region = !batchDense
                         && BeginWindowAttention(step, layer, x, s, new WindowAttentionOperands(qs, ck, cv, rowsAt, window, heads, kvHeads, d, scale));
                     int mask = band > 0 ? step.BandMask(keys, first, start, count, s, band) : step.ChunkMask(window, start, count, s);
+                    AttentionRowViews rowViews = RowViewsOf(count, capacity, stepRows, band);
                     if (keepForSharers) step.KeepSharedKv(layer, s, new SharedKvOperands(kWin, vWin, mask, keys, new AttentionKeys(first, 0, start, count),
-                        capacity ? DeviceBand(step, band, d, kvType) : 0));
+                        capacity ? DeviceBand(step, band, d, kvType) : 0, rowViews));
                     int m = EmitAttentionMask(step, layer, x, s, mask, keys);
                     if (batchDense)
                     {
@@ -4861,7 +4862,8 @@ namespace TensorSharp.Models
                     fa = EmitAttentionCore(step, layer, x, s, qPerm, kWin, vWin, m, keys, new AttentionKeys(first, 0, start, count), scale);
                     if (fa < 0)
                         fa = step.FlashAttention(qPerm, kWin, vWin, m, scale,
-                            AttentionKvMax(step, layer, s), promptChunk, capacity ? DeviceBand(step, band, d, kvType) : 0, sinks);
+                            AttentionKvMax(step, layer, s), promptChunk, capacity ? DeviceBand(step, band, d, kvType) : 0, sinks,
+                            rowViews: rowViews);
                     if (region) step.EndFused(stackalloc[] { fa });
                 }
                 else
@@ -4964,7 +4966,8 @@ namespace TensorSharp.Models
         /// <summary>The operands a KV-shared layer's source attended for one sequence of a step: its keys and values (a cache window,
         /// or cached and fresh rows), the mask before the family's narrowing, the keys' count and positions, and the band the
         /// executor read on the device (0: none).</summary>
-        protected readonly record struct SharedKvOperands(int K, int V, int Mask, int Keys, AttentionKeys Layout, int DeviceBand);
+        protected readonly record struct SharedKvOperands(int K, int V, int Mask, int Keys, AttentionKeys Layout, int DeviceBand,
+            AttentionRowViews RowViews = default);
 
         /// <summary>Per layer: whether a later layer shares its cache (its operands are kept for the step's sharers).</summary>
         private bool[] _kvSharers = Array.Empty<bool>();
@@ -5042,7 +5045,8 @@ namespace TensorSharp.Models
                 int m = EmitAttentionMask(step, layer, x, s, sourceMask, kv.Keys);
                 int fa = EmitAttentionCore(step, layer, x, s, qPerm, kv.K, kv.V, m, kv.Keys, kv.Layout, scale);
                 if (fa < 0)
-                    fa = step.FlashAttention(qPerm, kv.K, kv.V, m, scale, AttentionKvMax(step, layer, s), promptChunk, kv.DeviceBand, sinks);
+                    fa = step.FlashAttention(qPerm, kv.K, kv.V, m, scale, AttentionKvMax(step, layer, s), promptChunk, kv.DeviceBand, sinks,
+                        rowViews: kv.RowViews);
                 int part = step.Reshape(fa, heads * dv, count);
                 if (parts != null) parts.Add(part);
                 else attn = attn < 0 ? part : step.Op(GraphOp.Concat, [attn, part], [1]);
@@ -5093,7 +5097,7 @@ namespace TensorSharp.Models
                 int vWin = step.EmitKvWindow(cv, dv, cap, kvHeads, first, keys, kvType, queryRows: count, gqaRatio: gqa);
                 int mask = band > 0 ? step.BandMask(keys, first, start, count, s, band) : step.ChunkMask(window, start, count, s);
                 fa = step.FlashAttention(qPerm, kWin, vWin, mask, scale, AttentionKvMax(step, cacheLayer, s), false,
-                    capacity ? DeviceBand(step, band, d, kvType) : 0);
+                    capacity ? DeviceBand(step, band, d, kvType) : 0, rowViews: RowViewsOf(count, capacity, stepRows, band));
             }
             return step.Reshape(fa, (long)heads * dv, count);
         }
@@ -5124,6 +5128,16 @@ namespace TensorSharp.Models
         /// of a bucket reads the same cells (a decode step advances through them) and a window moves a bucket at a time.</summary>
         private static int SlidingWindowFirstCell(int start, int window, int stepRows)
             => start <= window ? 0 : (start - window) / stepRows * stepRows;
+
+        /// <summary>How the one-row steps of a row-invariant window (<see cref="GraphRequest.RowSteps"/>) of <paramref name="count"/>
+        /// rows a sequence over a bucket window read their keys (<see cref="AttentionRowViews"/>): every <paramref name="stepRows"/>
+        /// cells, from <see cref="SlidingWindowFirstCell"/> for a sliding window of <paramref name="band"/> cells. A one-row
+        /// step's window ends at its own bucket and a sliding window's starts below its own band, so a window's row below its
+        /// last row's bucket, or past its first row's band bucket, reads fewer cells alone, and ggml-cuda's attention splits its
+        /// keys by the cells it reads (A40 and RTX 4090, ggml v1.3.0: GgmlCudaRowInvariantOpsTests). None for a capacity
+        /// window (every step reads the slot's whole extent), a single row, or a step that is not a row-invariant one.</summary>
+        private AttentionRowViews RowViewsOf(int count, bool capacity, int stepRows, int band)
+            => _tracingRowSteps && count > 1 && !capacity && stepRows > 0 ? new AttentionRowViews(stepRows, Math.Max(band, 0)) : default;
 
         /// <summary>A layer's feed-forward over its block input <paramref name="x"/> [hidden, rows]: the routed experts on a MoE
         /// layer, the SwiGLU FFN elsewhere. A family with its own expert recipe (Inkling 2's sigmoid routing and SITU) emits it
