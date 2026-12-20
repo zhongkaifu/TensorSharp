@@ -1150,12 +1150,15 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// The load-time locking keeps the pin budget's rails and never locks a stack whose stream does not fit, and every layer it
     /// leaves unlocked keeps the conveyor, even with rates that favour the stream:
     /// <list type="bullet">
-    /// <item>a budget for about half the layers' stacks: the load locks those and stops ("host pinning stopped at"); their spans
-    /// stream and the others' take the conveyor (declined as unlocked);</item>
+    /// <item>a budget for about half the layers' stacks: the load locks those and stops ("host pinning stopped at"); the locked
+    /// layers' spans stream and the others' take the conveyor (declined as unlocked);</item>
     /// <item>a budget below one stack: nothing locked, every span conveyed, bit for bit as <c>TS_HOST_MOE_PROMPT_COLD=device</c>;</item>
     /// <item>a stream plan that finds no room (the StreamNoRoom fault, as DeepSeek V4.1's 3.0-3.7 GB stacks beside an A40's tier):
-    /// nothing locked, every span conveyed, bit for bit as <c>=device</c>.</item>
+    /// nothing locked, every span conveyed, bit for bit as <c>=device</c> under the same fault.</item>
     /// </list>
+    /// One of the fixture's eight layers takes no choice: layer 2's experts are larger (IQ4_XS and Q8_0), so the profile's budget
+    /// gives it a tier smaller than a row's routes, the step graph builds no tier part for its prompt span, and the span streams
+    /// untiered on the ordinary path (which, with no room, runs on the host: hence =device under the same fault).
     /// </summary>
     [GgmlFact(BackendType.GgmlCuda)]
     public void TieredLoad_LocksOnlyWhatFitsAndTheBudgetAllows_TheRestKeepTheConveyor_Cuda()
@@ -1171,14 +1174,22 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             finally { GgmlBasicOps.HostPinBudgetForTests(-1); }
         }
         TieredPlanRun half = Budget(perLayer * Qwen4ExpSyntheticModelBuilder.Layers / 2 + perLayer / 2), none = Budget(1);
-        TieredPlanRun noRoom;
-        try { noRoom = RunTieredPlan(null, streamFaster, () => GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, int.MaxValue)); }
-        finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, 0); }
-        foreach (var (label, r) in new[] { ("unconstrained", full), ("half budget", half), ("no budget", none), ("no room", noRoom), ("=device", device) })
+        TieredPlanRun NoRoom(string? cold)
+        {
+            try { return RunTieredPlan(cold, streamFaster, () => GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, int.MaxValue)); }
+            finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, 0); }
+        }
+        TieredPlanRun noRoom = NoRoom(null), noRoomDevice = NoRoom("device");
+        foreach (var (label, r) in new[] { ("unconstrained", full), ("half budget", half), ("no budget", none), ("no room", noRoom),
+                     ("=device", device), ("=device, no room", noRoomDevice) })
             _output.WriteLine($"{label}: {Describe(r)}");
         var failures = new List<string>();
+        // Every span the choice saw either streamed (a locked layer) or was declined as unlocked and conveyed: none had no room
+        // and none locked anything itself. (The untiered layer's span is not the choice's.)
         if (!(half.Lock is { } h && h.Locked >= 1 && h.NotLocked >= 1 && h.Locked + h.NotLocked == h.Tiered && h.DoesNotFit == 0
-              && half.Choice[1] == h.Locked && half.Choice[4] == h.NotLocked && half.Choice[2] == h.NotLocked && half.Choice[5] == 0))
+              && half.Choice[1] >= 1 && half.Choice[1] <= h.Locked && half.Choice[2] >= 1 && half.Choice[4] == half.Choice[2]
+              && half.Choice[4] <= h.NotLocked && half.Choice[1] + half.Choice[2] == half.Choice[0] && half.Choice[3] == 0
+              && half.Choice[5] == 0))
             failures.Add($"half budget: {Describe(half)} (want the locked layers streamed, the rest conveyed as unlocked)");
         if (!(none.Lock is { } n && n.Locked == 0 && n.NotLocked == n.Tiered && n.Bytes == 0 && none.Choice[1] == 0
               && none.Conveyed == none.Choice[0] && none.Choice[0] > 0))
@@ -1186,10 +1197,12 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         if (!(noRoom.Lock is { } nr && nr.Locked == 0 && nr.DoesNotFit == nr.Tiered && nr.Bytes == 0 && noRoom.Choice[1] == 0
               && noRoom.Choice[3] == noRoom.Choice[0] && noRoom.Conveyed == noRoom.Choice[0] && noRoom.Choice[0] > 0))
             failures.Add($"no room: {Describe(noRoom)} (want nothing locked and every span conveyed)");
+        if (!(noRoomDevice.Lock == null && noRoomDevice.Choice[0] == 0 && noRoomDevice.Conveyed == noRoom.Conveyed))
+            failures.Add($"=device, no room: {Describe(noRoomDevice)}");
         for (int i = 0; i < device.Rows.Length; i++)
         {
             if (!none.Rows[i].AsSpan().SequenceEqual(device.Rows[i])) failures.Add($"no budget: row {i} differs from =device");
-            if (!noRoom.Rows[i].AsSpan().SequenceEqual(device.Rows[i])) failures.Add($"no room: row {i} differs from =device");
+            if (!noRoom.Rows[i].AsSpan().SequenceEqual(noRoomDevice.Rows[i])) failures.Add($"no room: row {i} differs from =device under the same fault");
         }
         Assert.True(failures.Count == 0, string.Join("; ", failures));
         AssertClose("tiered load, half the stacks locked", half.Rows, device.Rows, Bound(BackendType.GgmlCuda));
