@@ -41,6 +41,11 @@ namespace TensorSharp.GGML
         /// <inheritdoc cref="IGraphExecutor.BatchedTokenDecode"/>
         public bool BatchedTokenDecode { get; set; }
 
+        /// <inheritdoc cref="IGraphExecutor.Drafting"/>
+        /// <remarks>A graph compiled while it is set keeps ggml's own kernels for its steps of several rows
+        /// (<see cref="GgmlGraph.MarkDrafting"/>).</remarks>
+        public bool Drafting { get; set; }
+
         [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2255", Justification = "Registers the backend when its assembly loads.")]
         [ModuleInitializer]
         internal static void Register()
@@ -367,6 +372,8 @@ namespace TensorSharp.GGML
                 else if (program.WideTokenProducts) g.MarkWideTokenProducts();
                 g.MarkQ8Fp4Activations(program.Q8Nvfp4Activations, program.Q8Mxfp4Activations);
                 if (program.BackendFusions) g.MarkBackendFusions();
+                if (Drafting) g.MarkDrafting();
+                if (program.RowSteps) g.MarkRowSteps();
                 foreach (GraphNode n in program.Entries)
                 {
                     switch (n.Kind)

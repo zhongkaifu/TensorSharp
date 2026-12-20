@@ -490,7 +490,12 @@ public sealed class GptOssRuntimeTests : IDisposable
 
     /// <summary>Routed experts kept in host memory (--cpu-moe) answer as the device's: on the managed backend (where host memory
     /// is the device's: its expert host's biased rows) on one device and over whole-layer stages, and on the pinned GGML backend
-    /// (GGML's host MoE segment: the biased gate and up products, the clamped SwiGLU, the biased down product on the host).</summary>
+    /// (GGML's host MoE segment: the biased gate and up products, the clamped SwiGLU, the biased down product on the host).
+    /// The host run takes the device run's routes (ForcedRoutesForTests): what is compared is the experts' arithmetic, and a
+    /// router near a tie may pick another expert from either realization's rounding. With ggml_cuda's row-invariant steps on
+    /// (A40), the 9-row step's rows took other routes than with them off, on both runs alike (layer 1, scores 0.035 apart),
+    /// and five rows later the host run's router sat 0.0017 from a tie the device run's did not: it took another expert and
+    /// its row parted by 0.115 (relative L2), where the rows before it were within 0.025.</summary>
     [Theory]
     [InlineData("mxfp4", "managed", 1)]
     [InlineData("mxfp4", "managed", 2)]
@@ -507,7 +512,19 @@ public sealed class GptOssRuntimeTests : IDisposable
         GptOssLegacySynthetic.Case c = GptOssLegacySynthetic.Get(name);
         List<float[]> reference;
         MoeCpuOffloadConfig.Reset();
-        using (var device = Create(path, backend)) reference = Script(device, c);
+        var deviceRoutes = new Dictionary<(int Layer, int Position), int[]>();
+        using (var device = Create(path, backend))
+        {
+            device.DeviceRoutesForTests = r =>
+            {
+                int rows = r.Counts.Sum(), k = r.Ids.Length / rows, row = 0;
+                for (int s = 0; s < r.Counts.Length; s++)
+                    for (int i = 0; i < r.Counts[s]; i++, row++)
+                        deviceRoutes[(r.Layer, r.Starts[s] + i)] = r.Ids.AsSpan(row * k, k).ToArray();
+            };
+            reference = Script(device, c);
+        }
+        Assert.NotEmpty(deviceRoutes);
         // GGML's host segment rounds the expert activations to 8 bits, as ggml_cuda's device products and the managed backend's
         // kernels do. ggml_metal's device products keep them in F32, and so do ggml_vulkan's where its shaders have no q8_1
         // products, so there the host rows also part from the device ones by that rounding, which these fixtures amplify. The
@@ -519,6 +536,7 @@ public sealed class GptOssRuntimeTests : IDisposable
         {
             ModelBase.ValidateExpertOffloadRequest(GptOssArchitecture.Descriptor, backend, 1);
             using var offloaded = Create(path, backend, 1, stages);
+            offloaded.ForcedRoutesForTests = (layer, request, position) => deviceRoutes[(layer, position)];
             List<float[]> actual = Script(offloaded, c);
             Assert.True(offloaded.GraphRuns > 0, $"{name} {backend}: no graph ran");
             // GGML's host seams counted the routes they computed (the managed backend's expert host runs its routes where the
