@@ -68,7 +68,7 @@ internal static class Qwen4ExpSyntheticModelBuilder
         int hiddenSize = Hidden, bool q4kxlExperts = false, bool tiedOutput = false, GgmlType? expertDownType = null,
         float expertDownGain = 0.25f, GgmlType? expertGateUpType = null, int expertFf = ExpertFf, GgmlType routerType = GgmlType.F32,
         GgmlType projectionType = GgmlType.Q8_0, GgmlType recurrentGateType = GgmlType.F32, int indexerHeads = IndexerHeads,
-        bool packedHcInputs = false, GgmlType embeddingType = GgmlType.Q8_0, int pleVocabScale = 1)
+        bool packedHcInputs = false, GgmlType embeddingType = GgmlType.Q8_0, int pleVocabScale = 1, bool q8HcInject = false)
     {
         if (expertCount < 1 || expertUsedCount < 1 || expertUsedCount > expertCount)
             throw new System.ArgumentOutOfRangeException(nameof(expertUsedCount), "Expert counts must be positive, and selected experts cannot exceed total experts.");
@@ -153,8 +153,12 @@ internal static class Qwen4ExpSyntheticModelBuilder
                     t.Add(Proj(p + $"hc_{part}_down_inject.weight", hcDim, HcLowRank + Hc, GgmlType.Q8_0));
                 else
                     t.Add(Proj(p + $"hc_{part}_down.weight", hcDim, HcLowRank));
+                // q8HcInject: the inject rows as Q8_0 right after the down rows, as Unsloth's UD packs store them (their
+                // alphabetical order puts down and inject together), so a CUDA load can bind the two as one.
+                if (q8HcInject && !packedHcInputs)
+                    t.Add(Proj(p + $"hc_{part}_inject.weight", hcDim, Hc, GgmlType.Q8_0));
                 t.Add(Proj(p + $"hc_{part}_up.weight", HcLowRank, hcDim));
-                if (!packedHcInputs)
+                if (!packedHcInputs && !q8HcInject)
                     t.Add(Gen(p + $"hc_{part}_inject.weight", 1.5f / System.MathF.Sqrt(hcDim), hcDim, Hc));
             }
 

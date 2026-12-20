@@ -10,7 +10,7 @@ public sealed partial class Qwen4ExpRuntimeModel
         Environment.GetEnvironmentVariable("TS_Q4E_CUDA_MTP_DEVICE_CHAIN") == "1";
 
     protected override bool UseCudaPackedRecurrentDecode =>
-        Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_GDN_DECODE") == "1";
+        Qwen4ExpCudaDecodeOptions.IsOn(Qwen4ExpCudaDecodeOptions.PackedGdnDecode);
 
     protected override string? CudaQ8RecurrentProjectionLabel =>
         _gguf.Metadata.ContainsKey(Qwen4HuggingFaceCheckpoint.PleScaleKey)

@@ -3630,6 +3630,28 @@ namespace
         return true;
     }
 
+    // TS_Q4E_CUDA_GDN_Q5_MATVEC (on by default) and TS_Q4E_CUDA_GDN_C1_BATCH (off by default), read as
+    // Qwen4ExpCudaDecodeOptions reads them on the managed side: "1" on, "0" off, unset or empty the default; any other value
+    // warns once and keeps the default. Read at each graph build, as the tests that compare the two arms set the variable
+    // between builds.
+    bool qwen4_cuda_decode_option(const char* name, bool default_on)
+    {
+        const char* e = std::getenv(name);
+        if (e == nullptr || e[0] == '\0') return default_on;
+        if (std::strcmp(e, "1") == 0) return true;
+        if (std::strcmp(e, "0") == 0) return false;
+        static std::mutex s_mutex;
+        static std::unordered_set<std::string> s_warned;
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (s_warned.insert(name).second)
+        {
+            std::fprintf(stderr, "[qwen4exp] WARNING: %s=%s is not 0 or 1; it stays %s (the default). Set %s=%s to turn it %s.\n",
+                name, e, default_on ? "on" : "off", name, default_on ? "0" : "1", default_on ? "off" : "on");
+            std::fflush(stderr);
+        }
+        return default_on;
+    }
+
     bool try_serve_gdn_shared_projection(TsgGraph* g, int kind, const int* s, int ns, int nip, int nfp,
                                          std::vector<ggml_tensor*>& results)
     {
@@ -3637,8 +3659,7 @@ namespace
             g_backend_type != BACKEND_TYPE_CUDA || !g->replayable || g->wide_token_products || row_invariant(g) ||
             tsg::multi_device_live() || !g->host_moe.empty() || !g->tp_partials.empty()) return false;
         const char* enabled = std::getenv("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION");
-        const char* q5_matvec = std::getenv("TS_Q4E_CUDA_GDN_Q5_MATVEC");
-        const bool use_q5_matvec = q5_matvec != nullptr && std::strcmp(q5_matvec, "1") == 0;
+        const bool use_q5_matvec = qwen4_cuda_decode_option("TS_Q4E_CUDA_GDN_Q5_MATVEC", true);
         if (!use_q5_matvec && (enabled == nullptr || std::strcmp(enabled, "1") != 0)) return false;
 
         using namespace tsg_gdn_shared_projection;
@@ -4231,8 +4252,7 @@ namespace
         if (!activated && !packed && kind != FUSED_DELTA_NET_DECODE_CONVS && kind != FUSED_DELTA_NET_DECODE_SCANS)
             return false;
         if (g_backend_type != BACKEND_TYPE_CUDA || !gdn_decode_batch_enabled() || inkling_backend() == nullptr) return false;
-        const char* c1_option = std::getenv("TS_Q4E_CUDA_GDN_C1_BATCH");
-        const int min_sequences = c1_option != nullptr && std::strcmp(c1_option, "1") == 0 && g->replayable
+        const int min_sequences = qwen4_cuda_decode_option("TS_Q4E_CUDA_GDN_C1_BATCH", false) && g->replayable
             && !g->wide_token_products && !row_invariant(g) && g->host_moe.empty() && g->tp_partials.empty()
             && !tsg::multi_device_live() ? 1 : 2;
         const bool single = min_sequences == 1 && ns == (activated ? 3 : 6);

@@ -136,6 +136,8 @@ public sealed class BatchedVerifyScanRegionTests : IDisposable
         List<float[]> Measure(bool packed)
         {
             env.Set("TS_Q4E_CUDA_PACKED_HC_VERIFY", packed ? "1" : "0");
+            // The decode packing (on by default) stays off: the arms differ by the verify packing alone.
+            env.Set("TS_Q4E_CUDA_PACKED_HC_DECODE", "0");
             using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda)
             {
                 CaptureLayersForTests = [],
