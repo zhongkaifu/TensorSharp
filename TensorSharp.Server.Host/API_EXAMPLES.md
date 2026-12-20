@@ -752,6 +752,25 @@ OpenAI .NET stack (Microsoft.Extensions.AI.OpenAI 10.4.0 and later) turns into
 `TextReasoningContent`. Send an earlier turn's reasoning back as `reasoning_content` on its
 assistant message; the template renders it where the model was trained to see it.
 
+#### How long the reasoning may run
+
+- **No output limit** (the request sends no `max_tokens` / `max_completion_tokens` / `num_predict`, and the
+  server was started without `--max-tokens` / `MAX_TOKENS`): the reply is bounded only by the context window,
+  and the reasoning has no budget. The model thinks as long as it does on llama.cpp's server. The repetition
+  guard still ends a reasoning loop.
+- **An output limit N** (the request's own, or the server's `--max-tokens`): the reasoning may use at most
+  **three quarters of N** (when N is at least 512; a smaller N is not budgeted), so the answer always keeps a
+  quarter. With `"max_tokens": 8000` the thinking stops at 6,000 tokens although 2,000 remain. That is why the
+  reasoning can stop before your `max_tokens`. Then:
+  - A family with a trained closing token (DeepSeek V4.1, Nemotron 3.5 / Omni, Qwen 3.5-3.8, GLM 5.x) closes
+    its reasoning and answers in the rest of N. It finishes with `stop`, or `length` if the answer runs out too.
+  - On other families the turn ends there with `finish_reason: "length"` (Ollama `done_reason: "length"`,
+    Anthropic `stop_reason: "max_tokens"`, Responses `status: "incomplete"` with `max_output_tokens`). The
+    server log names it `thinking_budget`.
+- A smaller budget of the request's own (Anthropic `thinking.budget_tokens`) lowers the cap, and the server's
+  `TS_THINKING_BUDGET` replaces it (`0` removes it). To let the model think longer, raise `max_tokens` or leave
+  it out.
+
 On a family whose JSON grammar starts at the first token (any family not listed in the
 `response_format` note under [Using `openai` Python SDK with structured outputs](#using-openai-python-sdk-with-structured-outputs)),
 `response_format` with `reasoning_effort` runs with thinking off, and the server logs that
@@ -1583,7 +1602,7 @@ Response:
 | `cache_control` | On any block: a prompt-cache breakpoint, as on the OpenAI routes. Prefix reuse is automatic either way. |
 | `tools` | Custom tools: `name`, `description`, `input_schema`. Anthropic-defined tools (`web_search_…`, `bash_…`, `text_editor_…`, `computer_…`, `code_execution_…`, ...) cannot run on a local model and are left out (logged). |
 | `tool_choice` | `{"type": "auto" \| "any" \| "tool" \| "none"}`, `name` for `tool`, and `disable_parallel_tool_use`. Validated and enforced as the OpenAI route enforces `tool_choice` and `parallel_tool_calls`: grammar-constrained on the families that compile a tool grammar (DeepSeek V4.1, MiniMax-M3, LFM3); on the others `any` / `tool` are validated but not enforced (the model decides whether to call). `disable_parallel_tool_use` returns at most the first call on every family. |
-| `thinking` | `{"type": "enabled", "budget_tokens": n}` or `{"type": "adaptive"}` turns reasoning on; `{"type": "disabled"}` and no field leave it off. `budget_tokens` caps the reasoning on the families whose reasoning the pipeline can budget. |
+| `thinking` | `{"type": "enabled", "budget_tokens": n}` or `{"type": "adaptive"}` turns reasoning on; `{"type": "disabled"}` and no field leave it off. `budget_tokens` caps the reasoning on the families whose reasoning the pipeline can budget. Without it the reasoning may use three quarters of `max_tokens`, and `budget_tokens` can only lower that (see [How long the reasoning may run](#how-long-the-reasoning-may-run)). |
 | `stop_sequences` | Strings that end the reply; the one that matched is returned in `stop_sequence`. |
 | `temperature`, `top_p`, `top_k` | Sampling, as on the other routes. TensorSharp's own fields (`min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, ...) are read too. |
 | `stream` | Anthropic's event stream (below). |
