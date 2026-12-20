@@ -406,6 +406,24 @@ public sealed class DeviceRoomTests : IDisposable
         Continue(model, "run");
     }
 
+    /// <summary>The warm-up's decode step finding no graph memory does not end the load either: the placement left the device
+    /// nearly full (Qwen4-35B-A3B at MAX_CONTEXT=262144 with --n-cpu-moe 11 on a 24 GB A5000, 27 MB free), and the server's
+    /// start died of the unhandled DeviceMemoryExhaustedException (exit code 134). The warm-up stops there, says why, and the
+    /// next request runs where it fits.</summary>
+    [Fact]
+    public void AWarmUpWhoseDecodeStepFindsNoGraphMemoryDoesNotEndTheLoad()
+    {
+        using Qwen35RuntimeModel model = Create();
+        int refused = 0;
+        model.ForwardAllocationFailureForTests = (ids, _) => ids.Any(id => id.StartsWith('\u0001')) && ++refused > 0;
+        model.WarmUpKernels();   // threw DeviceMemoryExhaustedException
+        Assert.True(refused > 0, "the warm-up's decode step never ran");
+
+        model.ForwardAllocationFailureForTests = null;
+        Prompt(model, "run");
+        Continue(model, "run");
+    }
+
     /// <summary>The warm-up's pooled slot is a convenience: where the device has no room for it beside the headroom and a
     /// prompt step, the warm-up keeps none, as it does for its second slot, instead of ending the load with a request's
     /// refusal (on 4c819ed2 a lone slot was never refused, and the warm-up never failed the load).</summary>

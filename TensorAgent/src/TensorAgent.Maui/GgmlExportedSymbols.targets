@@ -304,6 +304,7 @@
     <ReferenceNativeSymbol Include="TSGgml_PreloadWeightFiles" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoEFFNHostExpertsF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeGroupedStreamCalls" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoeGroupedStreamShrunk" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_HostPinnedBytes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Q6GreedyScreenBytes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_Q6GreedyScreenPack" SymbolType="Function" />

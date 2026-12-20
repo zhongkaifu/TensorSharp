@@ -497,7 +497,9 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     public ITokenizer Tokenizer { get; }
     public IMultimodalInjector MultimodalInjector => null!;
     public IBackendExecutionPlan ExecutionPlan => null!;
-    public int MaxContextLength => 4096;
+    /// <summary>The model context; the engine sizes its default KV block pool to one of them.</summary>
+    internal int ContextLength = 4096;
+    public int MaxContextLength => ContextLength;
     public string KVStateFingerprint => "unified-only-oracle|v1";
     public bool SupportsKVCacheTruncation => true;
 

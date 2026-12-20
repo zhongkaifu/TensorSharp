@@ -13,6 +13,8 @@
 //   idle      the backend made and idle
 //   thread    another thread computes a graph on the backend back to back (its submits and fence waits run all along)
 //   overlap   each call as a tiered decode seam runs it: a graph submitted without a wait, the kernel, then a synchronize
+//   ggml      the same layer as ggml's own CPU graph (MUL_MAT_ID gate and up, SwiGLU, MUL_MAT_ID down, the routes' weighted
+//             sum) on ggml-cpu with --threads threads: what llama.cpp runs for a layer whose experts stay on the CPU
 //
 // The graph is `--graph-products` products of a resident F16 [hidden, 8192] weight with one row (about a tier part's
 // device time at 4: ~0.4 ms on an A40). Every expert the calls route to is read once before timing (no disk reads timed).
@@ -21,9 +23,11 @@
 //   g++ -O2 -std=c++17 -I ExternalProjects/ggml/include eng/host-moe-kernel-bench.cpp -L BIN -lGgmlOps -Wl,-rpath,BIN -lpthread
 // Run:
 //   ./a.out --gguf <first shard> --layer 10 --backend Vulkan0|CUDA0|none --mode none,idle,thread,overlap [--routes 2]
-//           [--experts 64] [--calls 2000] [--graph-products 4] [--limit 10]
+//           [--experts 64] [--calls 2000] [--graph-products 4] [--limit 10] [--threads 7] [--gap-us 0]
+// --gap-us sleeps that long between calls (as a decode step's accelerator segment does between two host layers).
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -112,7 +116,7 @@ namespace
 int main(int argc, char** argv)
 {
     std::string gguf, backend_name = "none", modes = "none,idle,thread,overlap";
-    int layer = 10, routes = 2, n_experts = 64, calls = 2000, products = 4;
+    int layer = 10, routes = 2, n_experts = 64, calls = 2000, products = 4, threads = 0, gap_us = 0;
     float limit = 10.0f;
     for (int i = 1; i + 1 < argc; i += 2)
     {
@@ -126,6 +130,8 @@ int main(int argc, char** argv)
         else if (k == "--calls") calls = std::atoi(v.c_str());
         else if (k == "--graph-products") products = std::atoi(v.c_str());
         else if (k == "--limit") limit = static_cast<float>(std::atof(v.c_str()));
+        else if (k == "--threads") threads = std::atoi(v.c_str());
+        else if (k == "--gap-us") gap_us = std::atoi(v.c_str());
         else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
     }
     if (gguf.empty()) { std::fprintf(stderr, "--gguf is required\n"); return 2; }
@@ -212,12 +218,79 @@ int main(int argc, char** argv)
     };
     for (int c = 0; c < 50; ++c) kernel(c % calls);   // warm the team
 
+    // ggml's own CPU graph of the layer (mode "ggml"), over the same mapped stacks, built once and recomputed per call.
+    ggml_backend_t cpu = nullptr;
+    ggml_context* cctx = nullptr;
+    ggml_cgraph* cgraph = nullptr;
+    ggml_tensor *c_x = nullptr, *c_ids = nullptr, *c_w = nullptr, *c_out = nullptr;
+    std::vector<ggml_backend_buffer_t> cbufs;
+    if (modes.find("ggml") != std::string::npos)
+    {
+        cpu = ggml_backend_cpu_init();
+        if (threads > 0) ggml_backend_cpu_set_n_threads(cpu, threads);
+        ggml_init_params ip{ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true};
+        cctx = ggml_init(ip);
+        auto stack = [&](const Stack& st) {
+            ggml_tensor* t = ggml_new_tensor_3d(cctx, static_cast<ggml_type>(st.type), st.ne0, st.ne1, st.ne2);
+            ggml_backend_buffer_t b = ggml_backend_cpu_buffer_from_ptr(const_cast<std::uint8_t*>(st.data), st.bytes);
+            ggml_backend_tensor_alloc(b, t, const_cast<std::uint8_t*>(st.data));
+            cbufs.push_back(b);
+            return t;
+        };
+        ggml_tensor* g_e = stack(gate);
+        ggml_tensor* u_e = stack(up);
+        ggml_tensor* d_e = stack(down);
+        c_x = ggml_new_tensor_3d(cctx, GGML_TYPE_F32, hidden, 1, 1);
+        c_ids = ggml_new_tensor_2d(cctx, GGML_TYPE_I32, routes, 1);
+        c_w = ggml_new_tensor_3d(cctx, GGML_TYPE_F32, 1, routes, 1);
+        ggml_tensor* g = ggml_mul_mat_id(cctx, g_e, c_x, c_ids);            // [n_ff, routes, 1]
+        ggml_tensor* u = ggml_mul_mat_id(cctx, u_e, c_x, c_ids);
+        ggml_tensor* h = ggml_swiglu_split(cctx, g, u);
+        ggml_tensor* d = ggml_mul_mat_id(cctx, d_e, h, c_ids);              // [hidden, routes, 1]
+        ggml_tensor* wd = ggml_mul(cctx, d, c_w);
+        ggml_tensor* sum = ggml_view_2d(cctx, wd, hidden, 1, wd->nb[1], 0);
+        for (int k = 1; k < routes; ++k)
+            sum = ggml_add(cctx, sum, ggml_view_2d(cctx, wd, hidden, 1, wd->nb[1], static_cast<std::size_t>(k) * wd->nb[1]));
+        c_out = sum;
+        cgraph = ggml_new_graph(cctx);
+        ggml_build_forward_expand(cgraph, c_out);
+        ggml_backend_buffer_t io = ggml_backend_alloc_ctx_tensors(cctx, cpu);   // the inputs and the graph's intermediates
+        cbufs.push_back(io);
+        ggml_backend_tensor_set(c_x, x.data(), 0, x.size() * sizeof(float));
+        ggml_backend_tensor_set(c_w, w.data(), 0, w.size() * sizeof(float));
+    }
+    auto ggml_call = [&](int c) {
+        ggml_backend_tensor_set(c_ids, ids_all.data() + static_cast<std::size_t>(c) * routes, 0, static_cast<std::size_t>(routes) * 4);
+        ggml_backend_graph_compute(cpu, cgraph);
+        ggml_backend_tensor_get(c_out, out.data(), 0, out.size() * sizeof(float));
+    };
+    if (cpu != nullptr)
+        for (int c = 0; c < 50; ++c) ggml_call(c % calls);
+
     std::string rest = modes;
     while (!rest.empty())
     {
         const auto comma = rest.find(',');
         const std::string mode = rest.substr(0, comma);
         rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
+        if (mode == "ggml")
+        {
+            std::vector<double> t(static_cast<std::size_t>(calls));
+            for (int c = 0; c < calls; ++c)
+            {
+                if (gap_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
+                const auto t0 = std::chrono::steady_clock::now();
+                ggml_call(c);
+                t[c] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            }
+            double mean = 0;
+            for (double v : t) mean += v;
+            mean /= calls;
+            std::printf("%-8s ggml-cpu graph median %8.1f us, mean %8.1f us (%.1f us a route), %d threads\n", mode.c_str(), median(t), mean,
+                        mean / routes, threads);
+            std::fflush(stdout);
+            continue;
+        }
         if (be == nullptr && mode != "none") { std::printf("%-8s skipped (no backend)\n", mode.c_str()); continue; }
         std::atomic<bool> stop{false};
         std::atomic<long long> graphs{0};
@@ -227,6 +300,7 @@ int main(int argc, char** argv)
         std::vector<double> kern(static_cast<std::size_t>(calls)), total(static_cast<std::size_t>(calls));
         for (int c = 0; c < calls; ++c)
         {
+            if (gap_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
             const auto t0 = std::chrono::steady_clock::now();
             if (mode == "overlap") ggml_backend_graph_compute_async(be, graph);
             const auto t1 = std::chrono::steady_clock::now();
@@ -247,6 +321,9 @@ int main(int argc, char** argv)
                     mode == "thread" ? (" (" + std::to_string(graphs.load()) + " graphs beside)").c_str() : "");
         std::fflush(stdout);
     }
+    for (ggml_backend_buffer_t b : cbufs) ggml_backend_buffer_free(b);
+    if (cctx != nullptr) ggml_free(cctx);
+    if (cpu != nullptr) ggml_backend_free(cpu);
     if (gbuf != nullptr) ggml_backend_buffer_free(gbuf);
     if (gctx != nullptr) ggml_free(gctx);
     if (be != nullptr) ggml_backend_free(be);
