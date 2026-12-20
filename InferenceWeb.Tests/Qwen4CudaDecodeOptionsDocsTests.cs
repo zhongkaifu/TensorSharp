@@ -8,9 +8,9 @@ using Xunit;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// The qwen4exp one-row decode layouts on by default on ggml_cuda (<see cref="Qwen4ExpCudaDecodeOptions"/>): each has exactly
-/// one row, saying so, in both environment-variable matrices; the native graph builder reads the two it reads through the
-/// same on-unless-0 reader; and the decode overlay no longer sets them.
+/// The qwen4exp one-row decode layouts on ggml_cuda (<see cref="Qwen4ExpCudaDecodeOptions"/>): each has exactly one row in both
+/// environment-variable matrices, giving its default; the native graph builder reads the two it reads through the same reader
+/// with the same defaults; and the decode overlay sets only the opt-in one.
 /// </summary>
 public sealed class Qwen4CudaDecodeOptionsDocsTests
 {
@@ -34,22 +34,26 @@ public sealed class Qwen4CudaDecodeOptionsDocsTests
     }
 
     [Fact]
-    public void DefaultOnLayouts_CodeDocsAndOverlayAgree()
+    public void DecodeLayoutOptions_CodeDocsAndOverlayAgree()
     {
         if (RepoRoot is null) return;   // running outside a source checkout
         string en = Read("docs", "env_var_feature_matrix.md");
         string zh = Read("docs", "env_var_feature_matrix_zh-cn.md");
         foreach (string name in Qwen4ExpCudaDecodeOptions.All)
         {
-            Assert.StartsWith("On by default; `0` turns it off.", Row(en, name, "env_var_feature_matrix.md").Split(" | ")[2]);
-            Assert.StartsWith("默认开启；`0` 关闭。", Row(zh, name, "env_var_feature_matrix_zh-cn.md").Split(" | ")[2]);
+            bool on = Qwen4ExpCudaDecodeOptions.IsDefaultOn(name);
+            Assert.StartsWith(on ? "On by default; `0` turns it off." : "Off by default; `1` turns it on.",
+                Row(en, name, "env_var_feature_matrix.md").Split(" | ")[2]);
+            Assert.StartsWith(on ? "默认开启；`0` 关闭。" : "默认关闭；`1` 开启。",
+                Row(zh, name, "env_var_feature_matrix_zh-cn.md").Split(" | ")[2]);
         }
 
-        // The native reads go through the shared reader, never a bare getenv of these names.
+        // The native reads go through the shared reader with the managed defaults, never a bare getenv of these names.
         string builder = Read("TensorSharp.GGML.Native", "ggml_ops_graph_builder.cpp");
         foreach (string name in new[] { Qwen4ExpCudaDecodeOptions.GdnQ5Matvec, Qwen4ExpCudaDecodeOptions.GdnC1Batch })
         {
-            Assert.Contains($"qwen4_cuda_decode_option(\"{name}\")", builder);
+            string fallback = Qwen4ExpCudaDecodeOptions.IsDefaultOn(name) ? "true" : "false";
+            Assert.Contains($"qwen4_cuda_decode_option(\"{name}\", {fallback})", builder);
             Assert.DoesNotContain($"getenv(\"{name}\")", builder);
         }
 
@@ -64,7 +68,8 @@ public sealed class Qwen4CudaDecodeOptionsDocsTests
         }
 
         string overlay = Read("config", "local", "qwen4-35b-a3b-cuda-plain-decode.json");
-        foreach (string name in Qwen4ExpCudaDecodeOptions.All)
+        foreach (string name in Qwen4ExpCudaDecodeOptions.DefaultOn)
             Assert.DoesNotContain($"\"{name}\":", overlay);
+        Assert.Contains($"\"{Qwen4ExpCudaDecodeOptions.GdnC1Batch}\": \"1\"", overlay);
     }
 }

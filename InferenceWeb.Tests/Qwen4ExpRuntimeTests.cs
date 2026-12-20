@@ -154,9 +154,10 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
     }
 
     /// <summary>
-    /// The one-row decode layouts on by default on ggml_cuda (<see cref="Qwen4ExpCudaDecodeOptions"/>): with the four
-    /// variables unset, a GGUF whose hyper-connection down and inject rows sit together as Q8_0 binds each pair as one, and a
-    /// lone sequence's decode takes the batched DeltaNet regions; <c>=0</c> turns them off. The decode answers alike.
+    /// The one-row decode layouts on ggml_cuda (<see cref="Qwen4ExpCudaDecodeOptions"/>): with the variables unset, a GGUF
+    /// whose hyper-connection down and inject rows sit together as Q8_0 binds each pair as one (on by default; <c>=0</c> turns
+    /// it off), and a lone sequence's decode keeps the plain DeltaNet ops (the batched regions are opt-in:
+    /// TS_Q4E_CUDA_GDN_C1_BATCH=1). The decode answers alike in every arm.
     /// </summary>
     [GgmlFact(BackendType.GgmlCuda)]
     public void PackedDecodeLayoutsAreOnByDefaultOnGgmlCudaAndZeroTurnsThemOff()
@@ -167,9 +168,10 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         using IDisposable f32 = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
         string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "q4e-q8-inject.gguf"), indexerTopK: 64, q8HcInject: true);
 
-        (int HcPairs, long C1Regions, float[][] Logits) Run(string? value)
+        (int HcPairs, long C1Regions, float[][] Logits) Run(string? value, string? c1)
         {
-            foreach (string name in Qwen4ExpCudaDecodeOptions.All) env.Set(name, value);
+            foreach (string name in Qwen4ExpCudaDecodeOptions.DefaultOn) env.Set(name, value);
+            env.Set(Qwen4ExpCudaDecodeOptions.GdnC1Batch, c1);
             using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda);
             var executor = Assert.IsType<GgmlGraphExecutor>(model.GraphExecutorForTests);
             TensorSharp.Runtime.Scheduling.IUnifiedBatchModel unified = model;
@@ -188,27 +190,37 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
             return (model.PackedHyperConnectionPairsForTests, executor.DeltaNetDecodeRegionsServed - before, output.ToArray());
         }
 
-        var byDefault = Run(null);
-        var off = Run("0");
+        var byDefault = Run(null, null);
+        var off = Run("0", "0");
+        var c1 = Run(null, "1");
         Assert.Equal(2 * Qwen4ExpSyntheticModelBuilder.Layers, byDefault.HcPairs);
-        Assert.True(byDefault.C1Regions > 0, "A lone sequence's decode took no batched DeltaNet region by default.");
+        Assert.Equal(0L, byDefault.C1Regions);
         Assert.Equal(0, off.HcPairs);
         Assert.Equal(0L, off.C1Regions);
+        Assert.Equal(2 * Qwen4ExpSyntheticModelBuilder.Layers, c1.HcPairs);
+        Assert.True(c1.C1Regions > 0, "TS_Q4E_CUDA_GDN_C1_BATCH=1: a lone sequence's decode took no batched DeltaNet region.");
         AssertClose(off.Logits, byDefault.Logits, 1e-5, "Qwen4 CUDA decode layouts on by default");
-        Assert.Equal(off.Logits.Select(row => Array.IndexOf(row, row.Max())),
-            byDefault.Logits.Select(row => Array.IndexOf(row, row.Max())));
+        AssertClose(off.Logits, c1.Logits, 1e-5, "Qwen4 CUDA decode layouts with the C1 regions");
+        foreach (var arm in new[] { byDefault, c1 })
+            Assert.Equal(off.Logits.Select(row => Array.IndexOf(row, row.Max())),
+                arm.Logits.Select(row => Array.IndexOf(row, row.Max())));
     }
 
-    /// <summary>The managed reader of the four variables: unset, empty or 1 is on, 0 is off, anything else stays on (with a
-    /// one-time warning).</summary>
+    /// <summary>The managed reader of the four variables: 1 is on, 0 is off, unset or empty is the default (on for the
+    /// packing layouts, off for the C1 regions), anything else keeps the default (with a one-time warning).</summary>
     [Theory]
-    [InlineData(null, true)]
-    [InlineData("", true)]
-    [InlineData("1", true)]
-    [InlineData("0", false)]
-    [InlineData("yes", true)]
-    public void Qwen4CudaDecodeOptionsAreOnUnlessZero(string? value, bool on)
-        => Assert.Equal(on, Qwen4ExpCudaDecodeOptions.Parse(Qwen4ExpCudaDecodeOptions.GdnC1Batch, value));
+    [InlineData(Qwen4ExpCudaDecodeOptions.PackedHcDecode, null, true)]
+    [InlineData(Qwen4ExpCudaDecodeOptions.PackedGdnDecode, "", true)]
+    [InlineData(Qwen4ExpCudaDecodeOptions.GdnQ5Matvec, "1", true)]
+    [InlineData(Qwen4ExpCudaDecodeOptions.PackedHcDecode, "0", false)]
+    [InlineData(Qwen4ExpCudaDecodeOptions.PackedHcDecode, "yes", true)]
+    [InlineData(Qwen4ExpCudaDecodeOptions.GdnC1Batch, null, false)]
+    [InlineData(Qwen4ExpCudaDecodeOptions.GdnC1Batch, "", false)]
+    [InlineData(Qwen4ExpCudaDecodeOptions.GdnC1Batch, "1", true)]
+    [InlineData(Qwen4ExpCudaDecodeOptions.GdnC1Batch, "0", false)]
+    [InlineData(Qwen4ExpCudaDecodeOptions.GdnC1Batch, "yes", false)]
+    public void Qwen4CudaDecodeOptionsTakeTheirDefaultsUnlessSet(string name, string? value, bool on)
+        => Assert.Equal(on, Qwen4ExpCudaDecodeOptions.Parse(name, value));
 
     /// <summary>A prompt step whose learned compute per row does not fit the device's room runs in rounds of the rows that do
     /// (the stand-in device: 300 MB free past a run's 128 MB floor, 1 MB a row, so a 600-row chunk goes in 256-row rounds), answering as the step

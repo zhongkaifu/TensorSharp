@@ -298,24 +298,28 @@ Metal 上三路及以上的 Qwen4 解码默认走普通批处理。活跃请求�
 `--mmproj` 替换 `--config`。CLI 接受 `--image`；HTTP API 接受图像内容与采样成帧
 的 `video_url`。该模型没有音频输入、图像生成或视频生成路径。
 
-在单 GPU 的 `ggml_cuda` 上，下列四种单行解码布局默认开启。任一变量设为 `0` 即关闭；
-其他后端与其他模型系列不受影响。
+在单 GPU 的 `ggml_cuda` 上，下列三种单行解码布局默认开启。任一变量设为 `0` 即关闭；
+其他后端与其他模型系列不受影响。在 Unsloth 的 UD GGUF 上只有第一种生效。
 
 - `TS_Q4E_CUDA_PACKED_HC_DECODE` 将相邻的 Q8_0 超连接 down 和 inject 权重保留在同一个绑定中，
   单行解码时做一次矩阵乘。Unsloth 的 UD GGUF 把每对权重存放在一起：UD-Q4_K_M 绑定 80 对。
 - `TS_Q4E_CUDA_PACKED_GDN_DECODE` 将 Gated DeltaNet 的相邻 Q5_K QKV/gate 矩阵和 Q8_0 beta/alpha
   矩阵分别合并为一次矩阵乘。只有文件按此顺序相邻存放每对权重时才生效；UD GGUF 按字母顺序排列张量，
   因此一对也不绑定。
-- `TS_Q4E_CUDA_GDN_Q5_MATVEC` 让这两次打包矩阵乘共用一次 Q8_1 激活量化。该内核只服务 SM120；
+- `TS_Q4E_CUDA_GDN_Q5_MATVEC` 让这两次打包矩阵乘共用一次 Q8_1 激活量化。该内核只服务 SM120（Blackwell）；
   其他架构上两次矩阵乘照旧执行。
-- `TS_Q4E_CUDA_GDN_C1_BATCH` 让单个请求的 Gated DeltaNet 解码卷积与扫描各用一次调度完成，
-  与多请求的解码步骤相同。设置 `TS_GGML_ROW_INVARIANT_DECODE=1` 时，解码行改用 verify 窗口的内核，
-  该选项不起作用。
 
 两种合并均沿用原始量化字节，其他步骤形状从同一个绑定中读取各自的权重切片，分别执行矩阵乘。
-在 RTX A5000（SM86）上使用 UD-Q4_K_M、全部专家常驻时，四项同时开启使解码从 96.2–98.1 提升到
-105.7 tok/s；prefill、14,475-token prompt 的 TTFT、服务时显存（+6 MiB）以及六个 512-token 回答的
-greedy 文本均不变。
+使用 UD-Q4_K_M、全部专家常驻时，超连接打包使 RTX 4090（SM89）的解码从 134.2–134.8 提升到
+138.5–138.6 tok/s，RTX A5000（SM86）从 97.1–98.3 提升到 98.7；prefill、14,475-token prompt、
+4 个并发请求以及六个 512-token 回答的 greedy 文本均不变。这些默认值未在 Blackwell 上重新测量。
+
+`TS_Q4E_CUDA_GDN_C1_BATCH=1` 让单个请求的 Gated DeltaNet 解码卷积与扫描各用一次调度完成，
+与多请求的解码步骤相同。它保持手动开启：在 RTX 4090 上解码提升 5%（单独开启 140.9–142.1 tok/s，
+与打包同时开启 145.1–145.6），但开启后 14,475-token prompt 的 prefill 慢 13%，4 个并发请求旁的步骤在
+24 GB 显卡上被拒绝分配计算内存；开启时 6 次启动中各有 5 次出现，关闭时一次也没有。在 RTX A5000 上，
+与打包同时开启时解码提升到 104.7–105.1，两次运行 4 个并发请求的启动均未被拒绝。设置 `TS_GGML_ROW_INVARIANT_DECODE=1` 时，
+解码行改用 verify 窗口的内核，该选项不起作用。
 
 `TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` 让 Q8_0 共享专家与路由专家并行执行，
 适用于单 GPU 专家常驻的单行解码步骤。该选项与下列选项仍需手动开启：它们在 Blackwell CUDA 配置上实测，
@@ -335,7 +339,7 @@ greedy 文本均不变。
 
 RTX PRO 4000 Blackwell 使用 UD-IQ4_XS 交叉对照时，同时启用共享专家和超连接两项使 87-token 输入的
 单流解码提升 5.4%–5.7%，4,119-token 输入提升 4.9%。12 组定长输出逐组一致。
-[普通解码设置](../../config/local/qwen4-35b-a3b-cuda-plain-decode.json)为 GGUF 推理开启共享专家并行和按形状选择的内核；
+[普通解码设置](../../config/local/qwen4-35b-a3b-cuda-plain-decode.json)为 GGUF 推理开启共享专家并行、C1 批处理和按形状选择的内核；
 它原先设置的投影打包现已默认开启。
 此前的单行内核和打包优化在同一 GPU 使用 F16 KV、固定生成 512 token 的配对测试中，
 将 4K 输入的解码从 105.9 提升到 116.3 tok/s，64K 输入从 102.3 提升到 110.4 tok/s。每组输出均逐字节一致。
