@@ -150,7 +150,9 @@ namespace TensorSharp.Server.Host.Hosting
             {
                 new OptionHelp("--backend <type>",
                     "Compute backend: cpu, cuda, mlx, ggml_cpu, ggml_metal, ggml_cuda, or ggml_vulkan. " +
-                    "Default: ggml_metal on macOS, ggml_cpu elsewhere (BACKEND env var overrides).",
+                    "Default: auto - ggml_metal on macOS; elsewhere ggml_cuda when this build has CUDA and the driver " +
+                    "reports a usable CUDA device, else ggml_cpu. The startup log names the choice and why (BACKEND env " +
+                    "var overrides).",
                     "--backend ggml_vulkan"),
                 new OptionHelp("--gpu-device <N>",
                     "Vulkan device index for the ggml_vulkan backend on multi-GPU hosts (e.g. an integrated Intel GPU " +
@@ -276,6 +278,12 @@ namespace TensorSharp.Server.Host.Hosting
             }),
             ("Context window", new[]
             {
+                new OptionHelp(TensorSharp.Models.ContextWindowOption.Flag + " <N>",
+                    "Context window to allocate, in tokens, overriding the length the GGUF advertises (llama.cpp's --ctx-size). " +
+                    "Set, it is a hard limit: honoured when the caches plus one prompt step fit, refused at load with the " +
+                    "numbers when they do not. Default: the advertised length as a ceiling, capped to what the devices hold " +
+                    "after the weights load. Wins over the MAX_CONTEXT env var, which means the same.",
+                    TensorSharp.Models.ContextWindowOption.Flag + " 262144"),
                 new OptionHelp(ContextCompactionOptions.Flag + " <" + ContextCompactionOptions.Values + ">",
                     "What happens when a conversation no longer fits the model's context window. 'summarize' " +
                     "(default) has the model write a handoff summary of the oldest part, as Codex's compaction does, " +
@@ -559,7 +567,7 @@ namespace TensorSharp.Server.Host.Hosting
             }),
             ("Subagents (automatic bounded delegation on tool-capable models)", new[]
             {
-                new OptionHelp("--no-multi-agent", "Disable model-selected delegation (or TS_NO_MULTI_AGENT=1). Requests may also send multi_agent:false.", "--no-multi-agent"),
+                new OptionHelp("--no-multi-agent", "Disable model-selected delegation (or TS_NO_MULTI_AGENT=1). It is on for the Web UI's chat (a request may send multi_agent:false) and for an API request that sends multi_agent:true.", "--no-multi-agent"),
                 new OptionHelp("--agents-max-concurrent <N>", "Maximum active child agents across a request's tree. Default: 3.", "--agents-max-concurrent 2"),
                 new OptionHelp("--agents-max-count <N>", "Maximum child agents created per request. Default: 8.", "--agents-max-count 4"),
                 new OptionHelp("--agents-max-depth <N>", "Maximum delegation depth. Default: 2.", "--agents-max-depth 1"),
@@ -587,9 +595,10 @@ namespace TensorSharp.Server.Host.Hosting
                     "upload otherwise. Personal skill directories are not loaded automatically.",
                     "--skills-dir ./skills"),
                 new OptionHelp("--skill <name>",
-                    "Give EVERY request this skill, instead of waiting for a client to name it in the request's " +
-                    "\"skills\" array. Repeat the flag for several. A request that names its own skills replaces " +
-                    "this selection rather than adding to it, so a client can always narrow it. Default: none.",
+                    "Give every Web UI request this skill, instead of waiting for a client to name it in the request's " +
+                    "\"skills\" array; an API request gets it only when it asks for skills (\"skills_discovery\": true). " +
+                    "Repeat the flag for several. A request that names its own skills replaces this selection rather " +
+                    "than adding to it, so a client can always narrow it. Default: none.",
                     "--skill pdf --skill xlsx"),
                 new OptionHelp("--list-skills",
                     "Print the skill registry and exit, without loading a model: what was found, where it came " +
@@ -604,7 +613,8 @@ namespace TensorSharp.Server.Host.Hosting
                 new OptionHelp("--skills-no-discovery",
                     "Show a request only the skills it named, instead of also advertising the rest of the " +
                     "registry so the model can pick up one the caller did not think of. A request can override " +
-                    "this per call with \"skills_discovery\". Default: discovery on.",
+                    "this per call with \"skills_discovery\". Default: discovery on for the Web UI; an API request " +
+                    "gets the host's tools only when it asks (\"skills\", \"skills_discovery\": true).",
                     "--skills-no-discovery"),
                 new OptionHelp("--skills-allow-exec",
                     "Let the model RUN a skill's bundled scripts on this host. This is arbitrary code execution " +

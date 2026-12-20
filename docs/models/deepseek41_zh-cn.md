@@ -482,7 +482,7 @@ JSON 中的字符串与键），同样的保护依然有效。普通历史的格
 接口不支持同样的 V4.1 工具历史往返或"推理加 JSON"组合。
 
 由于 V4.1 会渲染工具声明并解析 DSML 调用，它同样可以使用 skills、代码工具
-（`--code-exec`），以及服务端的[子智能体委派](../multi_agent.md)（在对话路径上默认开启）。
+（`--code-exec`），以及服务端的[子智能体委派](../multi_agent.md)（在 Web UI 对话中默认开启，API 请求用 `multi_agent: true` 要求）。
 V4.1 没有发布任何委派相关的实测结果。
 
 对 V4.1 而言，达到 `TS_THINKING_BUDGET` 会发出训练过的 `</think>` token，并在原有

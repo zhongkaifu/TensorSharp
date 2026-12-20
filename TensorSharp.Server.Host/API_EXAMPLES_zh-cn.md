@@ -82,9 +82,9 @@ OpenAI / Ollama 响应附加 `knowledge_sources`、`knowledge_citation_repairs`�
 | 图像生成与编辑 | Qwen-Image-2.1（`qwen_image`）与 MiniMax-H3-Image（`minimax-h3-image`）通过 `/api/image-generate`、`/api/image-edit`、它们的 `/stream` 变体以及 OpenAI 形式的 `/v1/images/generations` 与 `/v1/images/edits` 提供服务，而不是聊天端点 |
 | 视频生成 | 任何视频生成模型 —— MiniMax-H3（`minimax-h3`）、Wan 2.1 / 2.2（`wan`）—— 都通过 `/api/video-generate`、`/api/video-generate/stream` 与 `/v1/videos/generations` 提供服务；MiniMax-H3 在 MP4 之外还会返回一个 32 kHz 立体声 `.wav` 旁挂文件，`/api/models` 会告知当前加载的检查点接受哪些条件输入 |
 | Agent Skills | 技能目录：首先是二进制文件旁的 `skills` 目录（通过 `POST /api/skills` 上传的技能安装在此处；最先扫描，因此同名时其中的技能优先），然后是 `--skills-dir`（默认为从工作目录向上直到 Git 根目录的每个已存在的 `.agents/skills`，由近及远），在 `/v1/skills` 与 `/api/skills` 列出，也可通过 `POST /api/skills` 以 `.zip` 安装。所有聊天端点都可用 `"skills": [...]` 按请求选中。对同时支持工具声明与输出解析的模型族（包括 Qwen 3.8 Flash Next，`qwen4exp`），模型自己的技能调用在服务端内部应答，因此客户端拿到完整回复；不支持完整工具闭环的模型族则以内联方式获得选中技能说明。`skills_run` 只有在服务启动时传入 `--skills-allow-exec` 才可用。 |
-| Agent 式代码执行 | `--code-exec` 会为支持工具调用的模型族加入进程内执行的 `shell`、`read_file`、`write_file` 与 `apply_patch`。Web UI 每个聊天会话保留一个工作区；每个 OpenAI/Ollama HTTP 请求在内部轮次间使用私有工作区，响应结束后由服务删除。联网与安装软件包是相互独立且默认关闭的权限。 |
-| 子智能体 | 在 `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama` 与 Web UI `/api/chat` 上，对能渲染工具声明且有工具解析器的模型族（Mistral 3、Hunyuan Dense 与 DiffusionGemma 除外）默认开启。模型可以调用 `spawn_agent`、`wait_agent`、`send_input`、`close_agent` 与 `list_agents`；子智能体由服务端在进程内用同一个已加载模型运行；`explorer` 与 `reviewer` 子智能体只读，`worker` 只有在服务启动时传入 `--agents-allow-worker-tools` 时才获得父级的可写工具。`--no-multi-agent` 为整个服务关闭委派，`"multi_agent": false` 为单个请求关闭。见[子智能体](#子智能体multi_agent)。 |
-| 自带工具的智能体客户端 | 请求声明了 `tools`，或其消息里已有工具调用与工具结果，即视为客户端自己运行工具循环（pi、Codex、opencode）。这类请求不会得到服务端的任何工具（技能目录、技能工具、代码执行工具、子智能体工具），除非请求明确要求：技能用 `"skills": [...]` 或 `"skills_discovery": true`（在 `--code-exec` 下也随之提供代码工具），委派用 `"multi_agent": true`。请求指定的知识库集合仍然生效。Web UI 不受影响。见[自带工具的智能体客户端](#自带工具的智能体客户端picodexopencode)。 |
+| Agent 式代码执行 | `--code-exec` 会为支持工具调用的模型族加入进程内执行的 `shell`、`read_file`、`write_file` 与 `apply_patch`。Web UI 每个聊天会话保留一个工作区；OpenAI、Anthropic 或 Ollama HTTP 请求只有在要求技能（`"skills"` 或 `"skills_discovery": true`，见下两行）时才获得这些工具，并在内部轮次间使用私有工作区，响应结束后由服务删除。联网与安装软件包是相互独立且默认关闭的权限。 |
+| 子智能体 | 对能渲染工具声明且有工具解析器的模型族（Mistral 3、Hunyuan Dense 与 DiffusionGemma 除外），在 Web UI `/api/chat` 上默认开启；`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama` 上的请求发送 `"multi_agent": true` 时才提供。模型可以调用 `spawn_agent`、`wait_agent`、`send_input`、`close_agent` 与 `list_agents`；子智能体由服务端在进程内用同一个已加载模型运行；`explorer` 与 `reviewer` 子智能体只读，`worker` 只有在服务启动时传入 `--agents-allow-worker-tools` 时才获得父级的可写工具。`--no-multi-agent` 为整个服务关闭委派，`"multi_agent": false` 为单个 Web UI 请求关闭。见[子智能体](#子智能体multi_agent)。 |
+| API 上的服务端工具 | `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 或 `/api/chat/ollama` 上的请求，无论是否自带 `tools`，都不会得到服务端的任何工具（技能目录、技能工具、代码执行工具、子智能体工具、MCP 工具，包括 Web UI 开着的服务器），除非请求明确要求：技能用 `"skills": [...]` 或 `"skills_discovery": true`（在 `--code-exec` 下也随之提供代码工具），委派用 `"multi_agent": true`，MCP 用 `"mcp_servers": ["fetch"]` 点名服务器，只得到所列服务器的工具。运营者的 `--skill` 选择只作用于要求技能的请求。请求指定的知识库集合仍然生效。Web UI 的 `/api/chat` 保留服务端工具。见[自带工具的智能体客户端](#自带工具的智能体客户端picodexopencode)。 |
 | 文本 LoRA 适配器 | 只从 `--loras-dir` 加载（启动时加载顶层的每个适配器，运行时再通过 `POST /v1/loras` 加载；未配置该目录时返回 403），同时最多 32 个；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（仅单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense`、`qwen35` / `qwen35moe`；其他情况返回 400）。见[文本模型 LoRA 适配器](#文本模型-lora-适配器lorav1loras)。 |
 | Anthropic Messages API | `/v1/messages`（含 Anthropic 事件流）、`/v1/messages/count_tokens`，以及对发送 `anthropic-version` 的请求返回 Anthropic 形状的 `/v1/models`。只支持自定义工具；以最后一条 assistant 消息预填充返回 400。见[兼容 Anthropic 的 API](#3-兼容-anthropic-的-apiv1messages)。 |
 | 结构化输出 | OpenAI `response_format` 支持 `text`、`json_object`、`json_schema`，`/v1/chat/completions` 在解码时用 JSON 语法约束它们；`response_format`（`json_object` / `json_schema`）不能与 `tools` 同时使用；只有声明了推理结束位置的模型家族（GPT-OSS、DeepSeek V4.1、Qwen 3.8 Flash Next、GLM-5.3-Flash、Gemma 4、Nemotron-H、Muse-Glimmer、Muse Spark）允许与 `think` 同时使用 |
@@ -515,9 +515,11 @@ curl -X POST http://localhost:5000/api/chat/ollama \
 工具声明与输出解析支持。Qwen 3.8 Flash Next（`qwen4exp`）会把 Qwen XML 格式的调用
 解析为结构化工具调用，支持这套循环；启用 `--code-exec` 后也可使用代码执行工具。
 
-`skills_discovery` 可选，默认为 `true` —— 模型还会看到本次请求*没有*选中的那些技能的
-名称与描述，以便自己挑出你没想到要点名的那个。设为 `false` 则把本次请求严格限制在它
-列出的技能上。
+在 Web UI 的 `/api/chat` 上，`skills_discovery` 可选，默认为 `true` —— 模型还会看到本次请求
+*没有*选中的那些技能的名称与描述，以便自己挑出你没想到要点名的那个。设为 `false` 则把本次
+请求严格限制在它列出的技能上。API 端点（`/api/chat/ollama`、`/v1/chat/completions`、
+`/v1/responses`、`/v1/messages`）上的请求只得到它点名的技能，目录中的其他技能只有在
+`"skills_discovery": true` 时才公布；两个字段都不发送的请求得不到任何技能（见[自带工具的智能体客户端](#自带工具的智能体客户端picodexopencode)）。
 
 ```bash
 curl -X POST http://localhost:5000/api/chat/ollama \
@@ -540,7 +542,7 @@ curl -X POST http://localhost:5000/api/chat/ollama \
 已经留在对话中。
 
 服务端使用 `--code-exec` 启动后，同一个进程内循环还可使用 `shell`、`read_file`、
-`write_file` 与 `apply_patch`。这些内置调用始终留在 TensorSharp 内部；
+`write_file` 与 `apply_patch`（在 API 端点上，限于要求技能的请求）。这些内置调用始终留在 TensorSharp 内部；
 工作区、沙箱、网络、安装与制品行为见[服务端 Agent 式代码执行](#服务端-agent-式代码执行)。
 
 ---
@@ -926,9 +928,9 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 
 ### 自带工具的智能体客户端（pi、Codex、opencode）
 
-[pi](https://pi.dev) 这类编码智能体会发送自己的工具（`read`、`bash`、`edit`、`write`）并自行执行。请求声明了 `tools`，或其消息里已有工具调用与工具结果时，服务端把它视为这种循环的一部分，只用客户端的工具渲染：
+[pi](https://pi.dev) 这类编码智能体会发送自己的工具（`read`、`bash`、`edit`、`write`）并自行执行。这类请求与 `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama` 上的所有请求一样（无论是否自带工具），只用客户端自己的消息与工具渲染：
 
-- **除非请求要求，否则不加服务端工具。** 不加入技能目录、技能工具、`--code-exec` 工具与子智能体工具。`"skills": ["pdf"]` 提供所点名的技能（不公布目录中的其他技能），`"skills_discovery": true` 提供目录；在 `--code-exec` 下两者都会带上代码工具。`"multi_agent": true` 在服务端允许时提供委派。没有这条规则时，pi 的每一轮都带着服务端的技能目录和另外七个工具：同一句 "hello" 的提示从 3,798 个 token 涨到 6,843 个；让 4B 模型读一个文件时，它先调用了八次 `skills_list`，最后回答看不到该文件（issue #285）。
+- **除非请求要求，否则不加服务端工具。** 不加入技能目录、技能工具、`--code-exec` 工具、子智能体工具与 MCP 工具（`--mcp`、`--mcp-config` 以及 Web UI 开启的服务器），也不套用运营者的 `--skill` 选择。`"skills": ["pdf"]` 提供所点名的技能（不公布目录中的其他技能），`"skills_discovery": true` 提供目录；在 `--code-exec` 下两者都会带上代码工具。`"multi_agent": true` 在服务端允许时提供委派，`"mcp_servers": ["fetch"]` 只提供所列 MCP 服务器的工具（不含其他已开启的服务器；服务端没有的名称不添加任何工具）。没有这条规则时，pi 的每一轮都带着服务端的技能目录和另外七个工具：同一句 "hello" 的提示从 3,798 个 token 涨到 6,843 个；让 4B 模型读一个文件时，它先调用了八次 `skills_list`，最后回答看不到该文件（issue #285）。不带工具的普通补全也有同样问题：PC Watch 的五引擎对比（2026-12-14）发现，其他引擎计为约 1,900 个 token 的提示，TensorSharp 报告为约 5,270 个，多出的部分就是服务端的技能目录、说明与工具声明。Web UI 的 `/api/chat` 保留服务端工具。
 - **`developer` 即 `system`。** 对配置了 `"reasoning": true` 的模型，pi 用 `developer` 消息发送指令。只认识 `system` 的模板（例如 Qwen 3.5 的模板）以前会不报错地丢掉这条消息；现在它按 system 消息渲染，与 llama.cpp 一致。GPT-OSS（Harmony）、DeepSeek V4.1、MiniMax-M3、GLM-5.x 与 Gemma 4 保留各自对该角色的处理。
 - **思考。** `"think": true` 与 `"chat_template_kwargs": {"enable_thinking": true}` 是同一个开关；pi 的 `qwen-chat-template` 思考格式发送后者。两者都未发送时，`none` 以外的 `reasoning_effort` 开启思考，因此配置了 `"reasoning": true` 而没有 `thinkingFormat` 的 pi 模型（它会发送 `reasoning_effort`）会思考。`reasoning_effort` 也接受 OpenAI 的 `none`、`minimal` 与 `xhigh`。
 - **用量就是实际提示。** 中间没有服务端的内部轮次，`prompt_tokens` 就是客户端所发提示的大小；pi 把这个数当作上下文占用。
@@ -966,7 +968,7 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 
 ### Chat Completions + Agent Skills
 
-同样的 `skills` / `skills_discovery` 字段在 OpenAI 接口以及 `/v1/responses` 上同样可用：
+同样的 `skills` / `skills_discovery` 字段在 OpenAI 接口以及 `/v1/responses` 上同样可用；两者都不发送的请求得不到技能：
 
 ```bash
 curl -X POST http://localhost:5000/v1/chat/completions \
@@ -1181,9 +1183,9 @@ AIAgent agent = new ChatClientAgent(chat, agentOptions);
 ### 子智能体（`multi_agent`）
 
 对能渲染工具声明且有工具解析器的模型族（除 Mistral 3、Hunyuan Dense 与 DiffusionGemma 之外的
-所有聊天模型族），`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama` 与 Web UI 的
-`/api/chat` 请求都会获得五个协调工具 —— `spawn_agent`、`wait_agent`、`send_input`、
-`close_agent` 与 `list_agents` —— 无论是否启用了技能或 `--code-exec`。是否委派由模型决定。
+所有聊天模型族），Web UI 的 `/api/chat` 请求，以及 `/v1/chat/completions`、`/v1/responses`、
+`/v1/messages`、`/api/chat/ollama` 上发送 `"multi_agent": true` 的请求，会获得五个协调工具 ——
+`spawn_agent`、`wait_agent`、`send_input`、`close_agent` 与 `list_agents` —— 无论是否启用了技能或 `--code-exec`。是否委派由模型决定。
 与技能工具一样，这些调用在服务端内部执行，因此客户端拿到的仍是一条普通回复；用量统计包含
 子智能体的 token。
 
@@ -1196,20 +1198,21 @@ AIAgent agent = new ChatClientAgent(chat, agentOptions);
 内置子智能体目前使用文件读写工具，命令由父智能体执行，因为现有沙箱不能保证子进程对其他工作区的读取隔离。
 完整字段与限制见[任务依赖和权限说明](../docs/multi_agent.md)。
 
-发送 `"multi_agent": false` 可让单个请求保持单智能体：
+在 API 端点（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama`）上，请求除非发送
+`"multi_agent": true`，否则保持单智能体；在 Web UI 的 `/api/chat` 上，除非请求发送 `"multi_agent": false`，否则开启委派：
 
 ```bash
 curl -X POST http://localhost:5000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "Qwen3.5-9B-Q8_0.gguf",
-    "messages": [{"role": "user", "content": "用五个要点总结这些发布说明。"}],
-    "multi_agent": false,
+    "messages": [{"role": "user", "content": "把这次评审按三个模块拆开，并汇总发现。"}],
+    "multi_agent": true,
     "max_tokens": 400
   }'
 ```
 
-`true`、省略该字段或非布尔值都遵循服务端策略。请求不能在以 `--no-multi-agent`（或
+在 Web UI 上，`true`、省略该字段或非布尔值都遵循服务端策略；在 API 端点上只有 `true` 才请求委派。请求不能在以 `--no-multi-agent`（或
 `TS_NO_MULTI_AGENT`）启动的服务上开启委派，也不能提高限额或开启 worker 工具。带
 `json_object` / `json_schema` 类型 `response_format`（或 `text.format`）的请求，以及带
 `"tool_choice": "none"` 的
@@ -1442,8 +1445,9 @@ curl http://localhost:5000/v1/messages \
 | `stop_sequences` | 结束回复的字符串；命中的那一个在 `stop_sequence` 中返回。 |
 | `temperature`、`top_p`、`top_k` | 采样参数，与其他路由相同。也读取 TensorSharp 自己的字段（`min_p`、`repeat_penalty`、`presence_penalty`、`frequency_penalty`、`seed` 等）。 |
 | `stream` | Anthropic 事件流（见下文）。 |
-| `skills`、`skills_discovery`、`multi_agent`、`lora` | TensorSharp 扩展，与 `/v1/chat/completions` 相同。声明了 `tools` 或带有工具结果的请求属于自己运行工具循环的客户端，除非显式请求，否则不会得到服务端的任何工具（见[自带工具的智能体客户端](#自带工具的智能体客户端picodexopencode)）。 |
-| `metadata`、`service_tier`、`container`、`mcp_servers` 等 | 忽略。 |
+| `skills`、`skills_discovery`、`multi_agent`、`lora` | TensorSharp 扩展，与 `/v1/chat/completions` 相同。无论是否自带 `tools`，除非显式请求，否则不会得到服务端的任何工具（见[自带工具的智能体客户端](#自带工具的智能体客户端picodexopencode)）。 |
+| `mcp_servers` | 请求想要其工具的本服务 MCP 服务器名称，与 `/v1/chat/completions` 相同：请求只得到所列服务器的工具。Anthropic 的服务器对象（`{"type": "url", ...}`）被忽略。 |
+| `metadata`、`service_tier`、`container` 等 | 忽略。 |
 
 不支持：以最后一条 assistant 消息作预填充（聊天模板会闭合其渲染的每个 assistant 轮次，模型会另起一条回复；因此返回
 400，而不是回答另一个问题——空的最后一条 assistant 消息会被丢弃）、结构化 `output_format`，以及 Batches、Files、
@@ -1518,7 +1522,7 @@ curl http://localhost:5000/v1/models -H "anthropic-version: 2023-06-01"
 ```
 
 `count_tokens` 用托管模型的聊天模板渲染请求（system、messages、tools、thinking）并计数。它统计的是客户端发送的内容：
-请求未声明 `tools` 时，`/v1/messages` 可能加入服务端自己的工具声明（子智能体、技能），这部分不计入。请求带
+这也是 `/v1/messages` 渲染的内容，除非请求要求服务端自己的工具（`skills`、`skills_discovery`、`multi_agent`、`mcp_servers`）：这些工具的声明与说明不计入。请求带
 `anthropic-version` 头时（Anthropic SDK 总会发送），`GET /v1/models` 与 `GET /v1/models/{id}` 按 Anthropic 的形状回答，
 否则按 OpenAI 的形状；`created_at` 是模型文件的修改时间。
 

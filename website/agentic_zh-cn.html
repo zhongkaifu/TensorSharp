@@ -212,10 +212,10 @@
   "skills_discovery": false,
   "stream": true
 }</code></pre>
-  <p><code>skills_discovery</code> 默认为 <code>true</code>。代码执行没有按请求开启的字段：运维方要么以 <code>--code-exec</code> 启动宿主，要么四个工具根本不会出现。智能体循环默认最多 8 个内部轮次；开启代码执行后默认 24 个；<code>--skills-max-rounds</code> 可明确设置 1–64 的上限。</p>
+  <p>在 Web UI 的聊天中，<code>skills_discovery</code> 默认为 <code>true</code>。API 端点（<code>/v1/chat/completions</code>、<code>/v1/responses</code>、<code>/v1/messages</code>、<code>/api/chat/ollama</code>）上的请求除非明确要求，否则得不到宿主的任何工具：技能（以及 <code>--code-exec</code> 下的代码工具）用 <code>"skills"</code> 或 <code>"skills_discovery": true</code>，委派用 <code>"multi_agent": true</code>，只要所列 MCP 服务器的工具用 <code>"mcp_servers"</code>。代码执行没有其他按请求开启的字段：运维方要么以 <code>--code-exec</code> 启动宿主，要么四个工具根本不会出现。智能体循环默认最多 8 个内部轮次；开启代码执行后默认 24 个；<code>--skills-max-rounds</code> 可明确设置 1–64 的上限。</p>
 
   <h2 id="sub-agents">子智能体：有界委派</h2>
-  <p>在服务端聊天路径上——OpenAI <code>/v1/chat/completions</code> 与 <code>/v1/responses</code>、Ollama <code>/api/chat/ollama</code>，以及 Web UI 的 <code>/api/chat</code>——支持工具的模型可以把请求中相互独立的部分交给子智能体，再把它们的报告整合成一个答案。委派默认开启，是否使用由模型决定；不会强制生成子智能体。它既不依赖技能，也不依赖 <code>--code-exec</code>：五个协调工具会单独提供。</p>
+  <p>在服务端聊天路径上——OpenAI <code>/v1/chat/completions</code> 与 <code>/v1/responses</code>、Anthropic <code>/v1/messages</code>、Ollama <code>/api/chat/ollama</code>，以及 Web UI 的 <code>/api/chat</code>——支持工具的模型可以把请求中相互独立的部分交给子智能体，再把它们的报告整合成一个答案。委派在 Web UI 的聊天中默认开启，API 请求发送 <code>"multi_agent": true</code> 时才提供（API 请求除非要求，否则得不到宿主的任何工具）；是否使用由模型决定；不会强制生成子智能体。它既不依赖技能，也不依赖 <code>--code-exec</code>：五个协调工具会单独提供。</p>
   <div class="table-scroll">
   <table>
     <thead><tr><th>工具</th><th>行为</th></tr></thead>
@@ -245,7 +245,7 @@
     </tbody>
   </table>
   </div>
-  <p>请求可以用 <code>"multi_agent": false</code> 退出委派；但它不能在宿主已关闭委派时重新开启，也不能提高任何上限或启用 worker 工具。<code>wait_agent</code> 运行期间，Web UI 的活动行带有一个可展开的面板，为每个子智能体显示一张实时卡片（任务、状态、当前工具、结果）。OpenAI 与 Ollama 响应只包含父智能体的文本。CLI 与 Ollama <code>/api/generate</code> 不做委派。TensorAgent 沿用宿主的默认上限，设置中有一个“Sub-agents”开关（默认开启），可从下一条消息起关闭委派。</p>
+  <p>Web UI 请求可以用 <code>"multi_agent": false</code> 退出委派；API 端点上的请求除非发送 <code>"multi_agent": true</code>，否则保持单智能体。任何请求都不能在宿主已关闭委派时重新开启，也不能提高任何上限或启用 worker 工具。<code>wait_agent</code> 运行期间，Web UI 的活动行带有一个可展开的面板，为每个子智能体显示一张实时卡片（任务、状态、当前工具、结果）。OpenAI 与 Ollama 响应只包含父智能体的文本。CLI 与 Ollama <code>/api/generate</code> 不做委派。TensorAgent 沿用宿主的默认上限，设置中有一个“Sub-agents”开关（默认开启），可从下一条消息起关闭委派。</p>
   <p>只有能渲染工具声明并解析工具调用的家族才会得到这些工具——Mistral 3、Hunyuan Dense 与 DiffusionGemma 不会——结构化输出请求也永远不会。没有按模型大小设置的门槛。项目没有发布任何延迟、质量或委派率的测量数据。委派会额外消耗 token 与上下文，是否有益取决于具体工作负载。详见 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/multi_agent.md" target="_blank" rel="noopener">docs/multi_agent.md</a>。</p>
 
   <h2 id="compatibility">模型家族限制</h2>

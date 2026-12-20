@@ -358,6 +358,16 @@ configurations; add `--spec` to enable their embedded heads. See the
 [Qwen4 model card](models/qwen4.md) for pinned downloads, CLI/server commands
 and validation scope.
 
+Speculation stays explicit for Qwen4: nothing turns it on by default.
+Measured on an RTX A5000 24 GB with `ggml_cuda` and the `UD-Q4_K_M` package,
+the embedded head with `--spec` raised single-stream decode at temperature 0
+from 96.6–97.4 to 111.1–112.5 tok/s (+15%, median of three runs over two
+launches; 1,885-token prompt, 512 output tokens, every routed expert resident).
+Prefill did not change beyond noise. Gains at temperature 1.0 are expected to
+be smaller and were not measured. The head's weights are about 0.59 GB in that
+package. The [Qwen4 model card](models/qwen4.md#speculative-decoding-and-validation-limits)
+has the details and limits.
+
 The historical `--mtp-spec`, `--no-mtp-spec`, `--mtp-draft`, `--mtp-pmin`,
 `--mtp-type` and `--mtp-draft-model` spellings (and the old `--spec-draft-model`,
 `--spec-draft-n-max` and `--spec-draft-conf-min` aliases) have been removed: each fails
@@ -774,6 +784,51 @@ Elsewhere a near-tie can flip, because the multi-row verify is not row-invariant
   gated 15, 1/3 at 15, and 0/3 at 11.
 
 The pass/fail verdicts are the same in every arm.
+
+**Exact greedy text on `ggml_cuda`.** `TS_GGML_ROW_INVARIANT_DECODE=1` makes every
+row of a verify window (and of a batched decode step) the one-row decode step's
+row, bit for bit, so greedy speculative text is plain greedy text whatever the
+drafts, with the exceptions below (see the [variable's row](env_var_feature_matrix.md)
+for what it changes). ggml-cuda picks a product's, a token's experts' and an
+attention's kernels by the step's rows, and each rounds its own way: a quantized
+product's columns take the one-column mat-vec, a two-warp mat-vec from five
+columns, few-row MMQ from 3 to 6 columns over rows of 2,048 values or more and MMQ
+from nine; a token's experts take the one-token mat-vec alone and a warp a token
+beside others; an attention's tiles and key splits follow its query rows from 3 to
+5 rows on. The mode computes a window's rows with the one-row step's arithmetic and
+leaves the one-row step about as fast as it was. Past a matrix's one-layout width
+that arithmetic is a mat-vec where ggml takes tensor cores, so it costs the verify:
+on an A40, Qwen4-35B-A3B UD-Q4_K_XL verified 2 / 4 / 8 / 16 rows in 13.7 / 18.2 /
+33.1 / 62.2 ms against 12.7 / 16.1 / 22.0 / 28.2 ms (the one-row step 10.5 ms in
+both modes), and Gemma 4 E4B Q8_0 in 12.6 / 14.3 / 29.2 / 62.2 ms against 11.9 /
+12.8 / 14.7 / 18.7 ms (the one-row step 11.5 against 11.3 ms). Speculative decoding
+paid for it with 13% fewer tokens per second for Qwen4-35B-A3B with DFlash2 (four
+drafts), 9 to 19% for Gemma 4 with eight n-gram drafts, and 1 to 4% with three.
+
+In return, every verify row on both models matched its one-row step bit for bit
+(without the mode no row of 96 did), and 160-token greedy text matched plain greedy
+text on every prompt with DFlash2 and with n-gram drafts, where without it three of
+four and two of four prompts parted. The exceptions:
+
+- Qwen4-35B-A3B's MTP head and DFlash2 at three drafts need verify buffers given back
+  to drop the plans traced over them (#507). Without that, one MTP prompt in three
+  parted in both modes, because its windows ran over freed device copies. With it,
+  both matched plain greedy text on four of four prompts, forced and governed, at
+  -4 to -10% (MTP) and -3 to -14% (DFlash2) speculative tokens per second.
+- Prompts are computed alone, in chunks of 2,048 tokens in steps of their own (a lone
+  request's too). Prompts prefilled together, or beside other requests' decode rows,
+  rounded apart from a lone run's, and four concurrent Qwen4-35B-A3B requests parted
+  from their lone runs (3 or 4 of 4). Alone, all four answer as their lone runs. The
+  cost falls on the first tokens of requests admitted together: the last of four
+  short prompts took 228 to 276 ms against 137 to 249 ms, and the four requests
+  1 to 5% longer in total.
+- A synthetic Qwen3.5 MoE's four-request decode still parted from its lone runs at
+  one request. `GGML_CUDA_DISABLE_FUSION=1` holds it, so one of ggml-cuda's fusions
+  rounds a row by the step's sequences. Qwen4-35B-A3B's decode did not part.
+- The mode's one-row step keeps the norm's weight multiply unfused, so its greedy
+  text can differ from the default one-row step's.
+
+It is off by default.
 
 ## Rejection on a recurrent trunk
 

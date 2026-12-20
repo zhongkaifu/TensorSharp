@@ -110,10 +110,10 @@ server, extraction or tokenization; the
 [DiffusionGemma card](diffusiongemma.md#pure-c-cpu-backend---backend-cpu) describes
 the implementation and its switches.
 
-Set `MAX_CONTEXT` before starting the process to limit the combined tokenized
-prompt and answer canvas. Without this
-environment variable, the model's GGUF context limit applies. This setting is
-environment-only; `max-tokens: 256` in the config caps ordinary chat generation,
+Set `MAX_CONTEXT` before starting the process (or pass `--max-context N`, which
+wins over it) to limit the combined tokenized prompt and answer canvas. Without
+either, the model's GGUF context limit applies. `max-tokens: 256` in the config
+caps ordinary chat generation,
 not Jev input length or canvas width. Choose the context limit for the available
 memory: a checkpoint's declared context does not guarantee that a particular
 device can execute it. Oversized Jev requests are rejected, not truncated.

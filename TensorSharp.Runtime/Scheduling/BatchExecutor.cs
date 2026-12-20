@@ -2369,6 +2369,26 @@ namespace TensorSharp.Runtime.Scheduling
             List<SequenceStepResult> results)
         {
             bool canonical = _model is IBatchedSpeculativeTarget { CanonicalGreedyPrefillChunk: > 0 };
+            // Prompts alone (IUnifiedBatchModel.PromptStepsAloneChunk): each prompt chunk in a forward of its own, the decode
+            // tokens together in one more.
+            if (!canonical && model.PromptStepsAloneChunk > 0 && prepared.Count > 1 && prepared.Exists(w => w.IsPrefill))
+            {
+                var single = new List<ScheduledSequenceWork>(1) { prepared[0] };
+                var decodes = new List<ScheduledSequenceWork>(prepared.Count);
+                foreach (var work in prepared)
+                {
+                    if (skip?.Contains(work.Sequence.RequestId) == true) continue;
+                    if (!work.IsPrefill)
+                    {
+                        decodes.Add(work);
+                        continue;
+                    }
+                    single[0] = work;
+                    ForwardUnifiedWork(model, single, null, results);
+                }
+                if (decodes.Count > 0) ForwardUnifiedWork(model, decodes, null, results);
+                return;
+            }
             if (canonical && prepared.Count > 1)
             {
                 var single = new List<ScheduledSequenceWork>(1) { prepared[0] };

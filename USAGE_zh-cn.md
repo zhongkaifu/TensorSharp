@@ -29,11 +29,22 @@ EmbeddingGemma 2 加载投影器后，两个嵌入端点也接受有序媒体 co
 |---|---|---|---|
 | Direct CUDA/cuBLAS | `--backend cuda` | NVIDIA 推理与实验 | 通过 CUDA Driver API、cuBLAS GEMM、常用 Float32 PTX 内核（fill、unary、binary、ternary、activations、RMSNorm、softmax、RoPE/RoPEEx、SDPA、GQA prefill/decode、causal mask、gather/concat），以及受支持 GGUF 量化类型的原生量化 matmul/get-rows 加速推理；未实现的算子会回退到 CPU，同时保持张量语义。 |
 | MLX Metal | `--backend mlx` | Apple Silicon（GGML Metal 之外的另一选择） | 基于 [mlx-c](https://github.com/ml-explore/mlx-c) 的 GPU 加速路径。实现了原生量化算子（Q4_K_M、Q8_0、Q5_K、Q6_K、IQ2_XXS、IQ4_XS、IQ4_NL、MXFP4 等无需反量化到 FP32）、融合 decode / prefill Metal kernel（融合 gate+up+SiLUMul MoE、融合多维 KV 写入）、编译图 kernel、定期 `async_eval` 让 GPU/CPU 工作重叠的异步 worker 派发、用堆叠权重 slab 的批处理 MoE 解码、MoE 专家 offload、通过 `mlock(2)` 把 GGUF mmap 钉在物理内存、按宿主机派生的分配器上限（`TS_MLX_MEMORY_LIMIT_MB` / `TS_MLX_CACHE_LIMIT_MB` / `TS_MLX_WIRED_LIMIT_MB`），并对未实现的算子提供 CPU 回退。依赖 `libmlxc`（可通过 `TensorSharp.Backends.MLX/build-native-macos.sh` 在本地编译，或用 `TENSORSHARP_MLX_LIBRARY` / `TENSORSHARP_MLX_LIBRARY_DIR` 指定路径）。 |
-| GGML Metal | `--backend ggml_metal` | Apple Silicon（macOS 上服务端的默认后端；CLI 在所有平台上默认 `ggml_cpu`） | 通过 Apple Metal 进行 GPU 加速。量化权重通过 host 指针缓冲区从 GGUF 文件零拷贝映射到 Metal command buffer，常驻内存接近模型在磁盘上的大小。 |
-| GGML CUDA | `--backend ggml_cuda` | 通过 ggml 使用 NVIDIA 推理 | 通过 GGML CUDA 在 Windows 或 Linux + NVIDIA GPU 上进行加速。量化权重在加载时一次性上传到设备显存，之后释放主机端拷贝。 |
+| GGML Metal | `--backend ggml_metal` | Apple Silicon（macOS 上服务端与 CLI 的默认后端） | 通过 Apple Metal 进行 GPU 加速。量化权重通过 host 指针缓冲区从 GGUF 文件零拷贝映射到 Metal command buffer，常驻内存接近模型在磁盘上的大小。 |
+| GGML CUDA | `--backend ggml_cuda` | 通过 ggml 使用 NVIDIA 推理（Linux 与 Windows 上，构建带 CUDA 且驱动报告可用的 CUDA 设备时，服务端与 CLI 的默认后端） | 通过 GGML CUDA 在 Windows 或 Linux + NVIDIA GPU 上进行加速。量化权重在加载时一次性上传到设备显存，之后释放主机端拷贝。 |
 | GGML Vulkan | `--backend ggml_vulkan` | 通过 ggml 的厂商无关 GPU 推理 | 通过 GGML Vulkan 在 Windows 或 Linux 上加速——支持带 Vulkan 1.3 驱动的 AMD、Intel 与 NVIDIA GPU，驱动支持时使用 cooperative-matrix（KHR coopmat / NV coopmat2）着色器。权重与 GGML CUDA 一样常驻显存，并复用同样的融合整模型 decode/prefill 图。机器有 Vulkan 运行时（已安装 loader）时原生构建会自动启用；未安装 Vulkan SDK 或发行版开发包时，构建会通过 `eng/fetch-vulkan-toolchain.ps1` / `eng/fetch-vulkan-toolchain.sh` 自动下载便携工具链（headers、glslc、SPIRV-Headers，Windows 上还有 loader 导入库）。用 `--no-vulkan`（或 `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=OFF`）退出。 |
 | GGML CPU | `--backend ggml_cpu` | 原生 CPU 内核 | 使用原生 GGML 与优化内核进行 CPU 推理。量化权重以零拷贝方式从 GGUF 文件映射；ARM64 例外：只被矩阵乘法读取的量化权重会被复制一次到 ggml-cpu 的重排布局（常驻内存约等于这些权重的大小，提示速度约翻倍）。`TS_GGML_CPU_REPACK=0` 让它们保持零拷贝（见[环境变量矩阵](docs/env_var_feature_matrix_zh-cn.md#矩阵外的-ggml-cpu-后端开关)）。 |
 | 纯 C# CPU | `--backend cpu` | 可移植性与调试 | 可移植的 CPU 推理：模型计算不加载任何原生库（桌面平台上的图像文件读写仍经由 Magick.NET，服务端启动时也会探测 GGML / CUDA 后端）。托管矩阵乘跑在一个常驻的"自旋后挂起"工作线程池上，默认宽度是可用核心数的一半，Apple 芯片上取全部核心（`TS_CPU_THREADS` 及下文其余 `TS_CPU_*` 开关）；在 direct 视频网络（Wan、MiniMax-H3）上，量化权重直接以 GGUF 存储类型参与乘法，而不再在加载时展开成 F32。DeepSeek V4.1 Flash 在这里运行于共享运行时的托管执行器，是正确性与可移植性路径，而非服务路径。 |
+
+### 自动选择后端
+
+未传 `--backend`（也没有 `BACKEND` 或 `--config` 文件中的 `backend`）时，`TensorSharp.Server.Host` 与 `TensorSharp.Cli` 按同一规则选择：
+
+- **macOS：** `ggml_metal`。
+- **Linux 与 Windows：** 原生库带 CUDA 编译，**且** CUDA 驱动报告一个 TensorSharp 能运行的设备（CUDA 13 驱动、计算能力 7.5 及以上）时为 `ggml_cuda`；否则为 `ggml_cpu`。2026-12 之前在所有 Linux 与 Windows 机器上都是 `ggml_cpu`，所以在 NVIDIA 机器上不带 `--backend` 启动的服务端会在 CPU 上运行。
+- **为什么是 `ggml_cuda` 而不是 `cuda`：** 每个模型家族都能以其快速执行器在 `ggml_cuda` 上加载；直接 `cuda` 后端拒绝 MiniMax-M3.1，并让 GLM 5.x（`glm-dsa`）和 Muse Spark 走较慢的托管逐算子路径。若 `--backend cuda` 对你的模型更快，请显式指定。
+- **会说明，从不静默：** 服务端日志写 `Backend: ggml_cuda (auto: CUDA device found: NVIDIA RTX A5000; --backend overrides)`（显式指定时为 `Backend: cuda (requested by --backend, BACKEND or a --config file)`）；CLI 在启动日志中写同样一行。找到 CUDA 设备但无法使用（驱动过旧、GPU 过旧、仅 CPU 的构建、驱动探测失败）时会给出警告，写明放弃了什么、改为运行 `ggml_cpu`。
+- **不会自动选择 Vulkan**（发布包不带 Vulkan 构建，集成显卡也可能比 CPU 慢）。带 Vulkan 的构建在看到 Vulkan 设备且没有可用 CUDA 设备时，会提示 `--backend ggml_vulkan` 可能更快。
+- 显式的 `--backend` 始终优先，不会被自动选择替换。
 
 **嵌入编码器使用独立执行器。** `cpu` 路径持有紧凑的量化数组与模型专属线程池，通过 `--embedding-threads` 配置（默认四个线程）；原生嵌入后端可能复制或重排权重。该路径的存储与线程策略见[嵌入执行](docs/embeddings_zh-cn.md#c-api-与实现)。
 
@@ -344,7 +355,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --backend cu
 | `--mmproj <path\|none>` | 多模态投影器路径：mmproj GGUF；对 Gemma 4 家族也可以是保存视觉塔的 HuggingFace `.safetensors` 分片，用于没有发布 mmproj 的检查点（DiffusionGemma 的 `model-00011-of-00011.safetensors`）。safetensors 分片只提供图像输入。`none`（不区分大小写）不加载投影器，也跳过下面的查找，与服务端一致。未传 `--mmproj` 时，CLI 只在给出 `--image`、`--audio` 或 `--video` 时才到模型旁边查找配套投影器（视频既需要视觉投影器，也需要音频投影器），按各架构自己的文件名：Gemma 4 为 `gemma-4-mmproj-F16.gguf`；Qwen 3.5 系列为 `Qwen3.5-mmproj-F16.gguf`，Bonsai2 为 `Ternary-Bonsai-2-27B-mmproj-BF16.gguf` / `Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf`；Muse-Glimmer 为 `*mmproj*Muse*Glimmer*.gguf`；GLM-5.x 与 Qwen 3.8 Flash Next 为 `*mmproj*.gguf`；Mistral 3 为 `mistral3-mmproj.gguf` 或 `*mmproj*istral*.gguf`；Nemotron-H 为 `*Nemotron*mmproj*.gguf` 或 `*mmproj*Nemotron*.gguf`；DeepSeek V4.1 为 `deepseek41.vision.gguf`。Gemma 4 的 `.safetensors` 视觉分片从不自动识别。 |
 | `--chat-template-file <path>` | 用 Jinja 聊天模板替换 GGUF 的 `tokenizer.chat_template`，与 llama.cpp 的 `--chat-template-file` 相同：用于模型仓库里修正过的 `chat_template.jinja`，或没有模板的 GGUF。在模型加载前读取并解析；文件不存在、为空或无法解析属于配置错误（退出码 1）。对 TensorSharp 平时用自带渲染器的模型族（GPT-OSS、DeepSeek V4.1、MiniMax-M3、GLM-5.2/5.3、Nemotron-H、Hunyuan Dense、Mistral 3）同样生效。只有模板文本改变：输出解析器、工具调用格式和 BOS 处理仍沿用该模型族的。 |
 | `--max-tokens <N>` | 最大生成 token 数。默认：无上限：生成直到模型自己结束或上下文窗口写满，也不设思考预算（`--test`、`--bench-kvcache`、`--multi-turn-test` 与 DiffusionGemma 的块数仍用 100） |
-| `--backend <type>` | 计算后端：`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan`（默认：`ggml_cpu`，在包括 macOS 在内的所有平台上都是如此） |
+| `--backend <type>` | 计算后端：`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan`。默认：**自动**，与服务端规则相同（[自动选择后端](#自动选择后端)）：macOS 上为 `ggml_metal`；其他平台在构建带 CUDA 且驱动报告可用的 CUDA 设备时为 `ggml_cuda`，否则为 `ggml_cpu`。启动日志写明所选后端及原因（`Backend: ggml_cuda (auto: CUDA device found: NVIDIA RTX A5000; --backend overrides)`）。 |
 | `--gpu-device <N>` | `ggml_vulkan` 后端使用的 Vulkan 设备索引，用于多 GPU 主机（例如同时装有 Intel 集成显卡和 NVIDIA 独立显卡的机器）。默认使用设备 0；可用 `--list-gpus` 查看索引。也可通过环境变量 `TS_GGML_VULKAN_DEVICE` 设置。 |
 | `--list-gpus` | 列出 ggml-vulkan 可见的 Vulkan 设备（索引 + 显卡名称）后退出 |
 | `--n-cpu-moe <N>` / `-ncmoe <N>` | 把前 N 层的路由 MoE 权重留在系统内存里并在 CPU 上做乘法；注意力、norm、路由器与始终活跃的共享专家仍留在加速器上（等价于 llama.cpp 的 `--n-cpu-moe`）。正是它让 35B-A3B 这类 MoE 能与长上下文 KV 缓存一起塞进 12–16 GB 的显卡。传 `all` 表示所有层。默认：所有架构（含 DeepSeek V4.1 与 GLM 5.x）都是 0 —— 装不下的模型会在加载时被拒绝并告知需要卸载多少层，而不会被悄悄卸载（环境变量 `TS_N_CPU_MOE`）。详见[混合专家 CPU 卸载](#混合专家-cpu-卸载--n-cpu-moe)。 |
@@ -359,6 +370,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --backend cu
 
 | 参数 | 说明 |
 |---|---|
+| `--max-context <N>` | 要分配的上下文窗口（token 数），覆盖 GGUF 自报的长度：即 `MAX_CONTEXT` 的命令行写法（相当于 llama.cpp 的 `--ctx-size`），同时给出时以本参数为准。设了它就是**硬上限**：缓存加一个提示词步骤装得下就照办，装不下就带着具体数字拒绝加载；提示词长到没有空间留给回复时报配置错误。默认：自报长度只作**上界**，权重加载后限制到设备装得下的大小（见下文 `MAX_CONTEXT`）。取值不是正整数 token 数时报配置错误。 |
 | `--kv-cache-dtype <type>` | KV 缓存精度：`f32`、`f16`、`q8_0` 或 `q4_0`（默认：自动——由后端 / 模型决定；环境变量 `KV_CACHE_DTYPE`）。量化 / 半精度 KV 缓存以微小数值漂移换取内存节省；`q4_0`（约 0.56 字节/元素，约为 f32 的 1/7）是最激进的档位，面向 KV 缓存占主导内存的超长（128K–256K）上下文。块量化缓存（`q8_0`/`q4_0`）在 GGML 后端走其 flash 路径，包含 Qwen4 的 QSA 层（随附的 [Qwen4 配置](config/README.md)使用 `f16`）；在 `--backend cuda` 上，共享解码运行时上的每个模型族（Qwen 3.5/3.6/3.8、Mistral 3、Hunyuan Dense）的 `q8_0` 由 CUDA 执行器自己的 flash 内核运行（decode、验证窗口与 prompt 分块读取的字节约为 `f16` 的一半；这些内核不接的路径会警告一次并走通用注意力；LFM3 的滑动窗口层的 band 与环形缓存路径在那里只接 F16 缓存，因此它的 `q8_0` 不走整图前向），而 `q4_0` 会让模型在那里不走整图前向（Qwen3.8 Flash Next 只能以整图运行，因此用 `q4_0`，或在带 QSA 层时用 `q8_0`，它的第一步就会失败：请为它保持 `f16`）；DeepSeek V4.1 会在加载时拒绝它们（它的缓存在每个后端上都是 F16），显式的 `f32` 按 F16 运行并打印提示。 |
 | `--prompt-attention <path>` | `--backend cuda`（CUDA 执行器）上 prompt 分块注意力的算术。默认：能运行处为 `int8`，其他情况为 `f16`。`int8` 的 Q K^T 用 INT8 张量核心、P V 用 E4M3 张量核心，适用于 256 宽的注意力头、F16 缓存与至少 1,024 个键的窗口，需 `sm_120a` / `sm_121a` 构建；其他情况（其他 GPU、`q8_0` 缓存、其他头宽）默认静默改用 `f16`，只有显式的 `--prompt-attention int8` 会警告一次。`f16` 运行 16 位分段累加的 prompt 内核，与 issue #383 之前的默认逐位一致：需要保持之前的数值时选它。`f32acc` 让张量核心的每个乘积都以 F32 累加（在工作站与数据中心 GPU 上比 `f16` 快，在 GeForce 卡上更慢，首次使用时会报告）。`int8` 与 `f32acc` 未通过 issue #376 在少数长代码窗口上的长上下文质量门槛（散文与检索不受影响）；`int8` 由维护者决定设为默认。decode 行、验证窗口与草稿始终使用 16 位内核。环境变量：`TS_PROMPT_ATTENTION`（命令行参数优先）。 |
 | `--diffusion-products <p>` | `--backend ggml_cuda` 与 `ggml_metal`（需 M5 级 GPU）上扩散模型（MiniMax-H3-Image、MiniMax-H3 视频、Qwen-Image 2.1）宽权重矩阵乘的算术：`bf16`（默认：按原样，BF16 与 Q4_K 走 cuBLAS BF16）、`int8`（DiT 的投影在 int8 Tensor Core 上运行，Metal 上则走 GPU 的张量 API，每行权重与每个 token 舍入为 8 位：更快，但会改变图像）或 `int8-all`（`int8` 再加上 VAE 解码器的 F16 投影，仅 `ggml_cuda`）。其他后端按原样运行（会给出警告）。配置键 `diffusion-products`；设置 `TS_DIFFUSION_PRODUCTS`。取代 `TS_H3_INT8_MATMUL`（`1` 即 `int8`，`all` 即 `int8-all`），两个主机现在都会拒绝该旧变量。 |
@@ -402,8 +414,9 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --backend cu
 与检查结果：模型用 `read_file` 读文件，用 `write_file`（只能新建）创建文件，修改已有
 文件则只用 `apply_patch`；然后运行代码、读自己的回溯再把它改掉——这也正是开启本
 功能后 `--skills-max-rounds` 会从 8 升到 24 的原因。Web/CLI 在整个聊天会话内保留
-一个文件工作区；每个 OpenAI Chat、OpenAI Responses 或 Ollama HTTP 请求则在其内部
-工具轮次间保留一个私有工作区，并在响应结束后删除。开启代码执行后，技能脚本共享
+一个文件工作区；要求技能的 OpenAI Chat、OpenAI Responses、Anthropic Messages 或 Ollama
+HTTP 请求（这类请求只有这样才会得到代码工具）则在其内部工具轮次间保留一个私有工作区，
+并在响应结束后删除。开启代码执行后，技能脚本共享
 该工作区，因此文件与宿主安装的软件包会在相应会话或请求寿命内可用。每次 shell
 调用仍是全新的受限进程；不要依赖 virtualenv 激活状态、PATH 修改或常驻 shell 在调用
 之间延续。每次调用都能拿到的是工作区自己的工具目录，它们排在宿主 PATH 之前——shim、
@@ -714,7 +727,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/s
 | `--embedding-threads <N>` / `--embedding-context-size <N>` | 编码器的 CPU 线程数（默认由后端决定），以及每条输入的 token 上限（默认即模型上下文长度，且不能超过它）。只接受正整数。需要 `--embeddings`。 |
 | `--port <N>` / `--host <address>` | 监听端口与绑定网卡（默认：`5000`、`0.0.0.0`——即所有网卡）。macOS 上 5000 端口被隔空播放接收器占用，请换一个端口或关闭该功能。环境变量：`PORT` / `HOST`。 |
 | `--urls <urls>` | 完整监听 URL（分号分隔），用于 `--port`/`--host` 表达不了的情形（HTTPS、同时绑定多个端点）。两者都给时以 `--port`/`--host` 为准；三者都不给时依次回退到 `PORT`/`HOST` 与 `ASPNETCORE_URLS`。 |
-| `--backend <type>` | 默认计算后端（macOS 上默认 `ggml_metal`，其他平台默认 `ggml_cpu`；省略且本机具备平台默认后端时不打印任何警告；平台默认后端缺失时，启动会警告 `The platform default backend 'X' is unavailable on this machine (available: …). Using 'Y' instead`；显式指定本机没有的后端会拒绝启动模型的加载（退出码 2），不带模型的服务端则警告并回退到可用后端）：`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan` |
+| `--backend <type>` | 默认计算后端（默认：**自动**——macOS 上为 `ggml_metal`；其他平台在构建带 CUDA 且驱动报告可用的 CUDA 设备时为 `ggml_cuda`，否则为 `ggml_cpu`，见[自动选择后端](#自动选择后端)；启动日志写明所用后端及原因，如 `Backend: ggml_cuda (auto: CUDA device found: …; --backend overrides)` 或 `Backend: cuda (requested by --backend, BACKEND or a --config file)`；自动选择的后端在本机缺失时，启动会警告 `The platform default backend 'X' is unavailable on this machine (available: …). Using 'Y' instead`；显式指定本机没有的后端会拒绝启动模型的加载（退出码 2），不带模型的服务端则警告并回退到可用后端）：`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan` |
 | `--tp <N>` | 张量并行度，仅切分层内权重；默认 `1`。需要架构与 GPU 后端支持。与 `--layer-split P` 一起使用时，在声明支持的架构上选择混合放置（P 个整层阶段，每个阶段 N 张 GPU，仅限单进程）；不支持的请求在启动时失败。环境变量：`TENSORSHARP_TP_DEGREE`。 |
 | `--layer-split <N>` | 按层切分使用的本地 GPU 数；完整层放在不同设备。支持的架构可配合 `--tp-node-id`、`--tp-peers` 跨节点运行；与大于 1 的 `--tp T` 一起使用时选择混合放置（仅限单进程）。详见[多节点推理](docs/multi-node-inference.md)。环境变量：`TENSORSHARP_LAYER_SPLIT_DEGREE`。 |
 | `--tp-node-id <N>` | 多节点（分布式）张量并行中本节点的 0 起始编号。服务端只能是节点 `0`（对外提供 HTTP 的 driver）；其余节点请用 `TensorSharp.Cli` 启动。必须与 `--tp-peers` 一起使用。环境变量：`TENSORSHARP_TP_NODE_ID`。 |
@@ -727,17 +740,17 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/s
 | `--help` | 打印参数说明后退出（不带任何参数启动服务时也会显示） |
 | `--max-tokens <N>` | 最大生成 token 数：请求未携带上限时用它填充，请求要求更多时按它截断。对所有端点生效（Web UI 的 `/api/chat`、Ollama 的 `/api/chat/ollama` 与 `/api/generate`、`/v1/chat/completions`、`/v1/responses`）。默认：无上限：未携带上限的请求会一直生成，直到模型自己结束或上下文窗口写满，也不设思考预算（重复检测仍会终止循环），并且其 KV 随生成逐步预留而不是预先整块预留，因此这类请求可以并行运行。环境变量：`MAX_TOKENS`。 |
 | `--skills-dir <path>` | 扫描 Agent Skills 的目录。可重复；按给出的顺序扫描，最深三层；重名时先给出的目录优先。不传时，先使用从工作目录向上直到 Git 仓库根目录之间所有已存在的 `.agents/skills` 目录（离得近的优先；不在仓库内时只检查工作目录），再加上二进制文件旁的 `skills` 目录（不存在则创建）。二进制文件旁的这个 `skills` 目录也是 `POST /api/skills` 上传的技能落地之处；服务端始终最先扫描它，传入 `--skills-dir` 后也照样扫描，因此其中的技能在与任何其他目录重名时优先。显式给出的目录只取代 `.agents/skills` 这些默认值，个人/全局技能目录永远不会被自动加载。传入的路径不存在会在启动时报错。环境变量：`TS_SKILLS_DIR`（以路径分隔符分隔的列表）。 |
-| `--skill <name>` | 让某个技能对所有未自行指定技能的请求生效。可重复。请求体里的 `skills` 数组会覆盖它。 |
+| `--skill <name>` | 让某个技能对所有未自行指定技能的 Web UI 请求生效，以及对要求技能（`"skills_discovery": true`）但未自行点名的 API 请求生效。可重复。请求体里的 `skills` 数组会覆盖它。 |
 | `--list-skills` | 打印技能注册表——名称、描述、文件、告警与加载错误——然后退出。 |
 | `--no-skills` | 关闭 Agent Skills：不向模型提供任何技能，`/v1/skills` 与 `/api/skills` 路由根本不会被映射；携带 `skills` 的 OpenAI、Responses 或 Ollama 聊天请求会被以 HTTP 400（`Agent skills are disabled on this server (--no-skills).`）拒绝，而不是被静默忽略。环境变量：`TS_NO_SKILLS`（非 `0` 即视为开启）。与 `--skills-dir`、`--skill`、`--skills-allow-exec` 或 `--skills-allow-network` 同时给出时启动会被拒绝；与 `--config` 文件中的条目冲突时以命令行一方为准，因此 `--skills-dir` 可以为关闭了技能的预设重新开启技能（见 `config/README.md`）。 |
-| `--skills-no-discovery` | 不向模型展示未被选中的技能，于是每个请求只看得到它自己点名的技能。按请求粒度可用 `"skills_discovery": false` 达到同样效果。 |
+| `--skills-no-discovery` | 不向模型展示未被选中的技能，于是每个 Web UI 请求只看得到它自己点名的技能。按请求粒度可用 `"skills_discovery": false` 达到同样效果。API 端点（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama`）上的请求除非发送 `"skills_discovery": true`，否则只看得到它点名的技能。 |
 | `--skills-allow-exec` | 允许 `skills_run`。**默认关闭。在共享服务器上，这就是一个远程代码执行入口**——技能是别人上传的内容，而决定要不要运行其中某个脚本的，是一个正在读同一个人写的 Markdown 的模型。脚本只经已知解释器直接运行，不经过 shell；工作目录是当前 Web 会话或私有 OpenAI/Ollama 请求工作区（未开启代码执行时为单次调用 scratch 目录），技能目录只读。默认的 required 沙箱在无法提供安全操作系统隔离时拒绝执行。环境变量：`TS_SKILLS_ALLOW_EXEC`（非 `0` 即视为开启）。 |
 | `--skills-max-rounds <n>` | 模型在必须作答前可以取用技能内容——或运行、查看并修正代码——的次数，范围 1-64（默认：`8`；开启 `--code-exec` 时为 `24`；此处显式设定的值按原样使用）。每一轮都是一次完整生成。环境变量：`TS_SKILLS_MAX_ROUNDS`。 |
 | `--skills-sandbox <off\|preferred\|required>` | 对技能脚本要求多强的操作系统级隔离。`required`（默认）在没有安全沙箱的宿主机上拒绝运行；`preferred` 表示显式接受较弱隔离；`off` 只保留解释器、环境、时限与输出限制。macOS 使用 `sandbox-exec`；Linux 要求 `bwrap` 0.12.0 或更高版本。Windows Job Object 只能限制进程树，因此 `required` 会拒绝，必须显式选 `preferred` 才接受较弱隔离。环境变量：`TS_SKILLS_SANDBOX`。 |
 | `--skills-allow-network` | 允许沙箱内的技能脚本联网；当前请求可达 `find-skills` 时，也启用原生 `skills_search` / `skills_inspect`，可写注册表还提供 `skills_install`。发现与安装本身不需要脚本执行权限。默认禁止。环境变量：`TS_SKILLS_ALLOW_NETWORK`。 |
-| `--mcp <id[,id...]>` | 启动时开启内置 [MCP 目录（英文）](docs/mcp.md#the-built-in-catalog) 中的服务器：`filesystem`, `git`, `fetch`, `playwright`, `memory`, `time`, `wikipedia`, `arxiv`, `exa`, `context7`, `microsoft-learn`, `deepwiki`, `huggingface`, `grep-app`, `chrome-devtools`, `markitdown`, `youtube-transcript`, `excel`, `word`, `powerpoint`, `duckdb`, `chart`, `mermaid`, `yfinance`, `akshare`, `coingecko`, `image-generation`, `image-editing`, `ffmpeg`, `calculator`, `weather`, `sequential-thinking`。可重复；可与 `--mcp-config` 同时使用（两者使用同一名字时报错）。Web UI 的 **MCP** 按钮列出目录和你自己的服务器；本机浏览器还可在服务运行时开启或关闭服务器（`GET /api/mcp`、`POST /api/mcp/{id}`），以及添加、编辑、删除、恢复和导入服务器（`PUT`/`DELETE /api/mcp/servers/{id}`、`POST /api/mcp/servers/{id}/restore`、`POST /api/mcp/servers`）；开启的服务器和添加的服务器保存在 `~/.tensorsharp/mcp-servers.json`，主机重启后会再次启动。单个请求可用 `"mcp_servers": ["fetch"]` 缩小所提供的服务器范围。环境变量：`TS_MCP`。 |
+| `--mcp <id[,id...]>` | 启动时开启内置 [MCP 目录（英文）](docs/mcp.md#the-built-in-catalog) 中的服务器：`filesystem`, `git`, `fetch`, `playwright`, `memory`, `time`, `wikipedia`, `arxiv`, `exa`, `context7`, `microsoft-learn`, `deepwiki`, `huggingface`, `grep-app`, `chrome-devtools`, `markitdown`, `youtube-transcript`, `excel`, `word`, `powerpoint`, `duckdb`, `chart`, `mermaid`, `yfinance`, `akshare`, `coingecko`, `image-generation`, `image-editing`, `ffmpeg`, `calculator`, `weather`, `sequential-thinking`。可重复；可与 `--mcp-config` 同时使用（两者使用同一名字时报错）。Web UI 的 **MCP** 按钮列出目录和你自己的服务器；本机浏览器还可在服务运行时开启或关闭服务器（`GET /api/mcp`、`POST /api/mcp/{id}`），以及添加、编辑、删除、恢复和导入服务器（`PUT`/`DELETE /api/mcp/servers/{id}`、`POST /api/mcp/servers/{id}/restore`、`POST /api/mcp/servers`）；开启的服务器和添加的服务器保存在 `~/.tensorsharp/mcp-servers.json`，主机重启后会再次启动。Web UI 请求可用 `"mcp_servers": ["fetch"]` 缩小所提供的服务器范围；API 端点上的请求只有以这种方式列出服务器才得到 MCP 工具，并且只得到所列服务器的工具。环境变量：`TS_MCP`。 |
 | `--mcp-config <file>` | 连接 JSON 文件中列出的 MCP 服务器，并把它们的工具与主机自带的工具一起提供给模型（与 Codex 相同）：文件采用 Claude Desktop、Cursor 和各 MCP 服务器 README 使用的 `mcpServers` 格式，本地（stdio）服务器写作 `{"mcpServers": {"playwright": {"command": "npx", "args": ["@playwright/mcp@latest", "--headless"]}}}`，远程（Streamable HTTP）服务器写作 `{"url": "https://…/mcp", "headers": {…}}`；另可设置 `env`、`cwd`、`enabledTools`、`disabledTools`、`startupTimeoutSec`（默认 30）、`toolTimeoutSec`（默认 300）和 `disabled`；值中的 `${env:NAME}` 读取该环境变量。工具名为 `mcp__<server>__<tool>`。浏览器（Playwright MCP）、桌面（computer-use 服务器）或任何提供 MCP 服务器的服务都由此成为工具。这些服务器属于运维方：它们以主机的权限运行，不在代码沙箱内；除非被过滤，它们列出的每个工具都会提供给每个提供主机工具的请求（自行运行工具循环的客户端除外）。文件格式错误会阻止启动；无法启动的服务器只产生警告且不提供工具。详见 [docs/mcp.md（英文）](docs/mcp.md)。环境变量：`TS_MCP_CONFIG`。 |
-| `--code-exec` | 向模型提供 `shell`、`read_file`、`write_file` 与 `apply_patch` 工具。`shell` 执行真正的命令行并返回退出码与合并后的 stdout/stderr；`write_file` 仅用于新建文件，已有单个或多个文件的所有修改都使用 `apply_patch`。Web UI 每个聊天会话保留一个工作区；每个 OpenAI Chat、OpenAI Responses 与 Ollama HTTP 请求则在其内部工具轮次间使用一个私有工作区，并在响应结束后删除。macOS / Linux 上命令必须在操作系统沙箱内运行；隔离不可用时，除非运维者显式设置 `--code-exec-unconfined`，服务端会拒绝执行。Windows 始终需要这个逃生开关。联网默认另行禁止，只能用 `--code-exec-allow-network` 开启。所有内置工具都由宿主在进程内应答，不会返回给 API 客户端。默认关闭。环境变量：`TS_CODE_EXEC`（非 `0` 即视为开启）。 |
+| `--code-exec` | 向模型提供 `shell`、`read_file`、`write_file` 与 `apply_patch` 工具。`shell` 执行真正的命令行并返回退出码与合并后的 stdout/stderr；`write_file` 仅用于新建文件，已有单个或多个文件的所有修改都使用 `apply_patch`。Web UI 每个聊天会话保留一个工作区；OpenAI Chat、OpenAI Responses、Anthropic Messages 与 Ollama HTTP 请求只有在要求技能（`"skills"` 或 `"skills_discovery": true`）时才获得这些工具，并在其内部工具轮次间使用一个私有工作区，响应结束后删除。macOS / Linux 上命令必须在操作系统沙箱内运行；隔离不可用时，除非运维者显式设置 `--code-exec-unconfined`，服务端会拒绝执行。Windows 始终需要这个逃生开关。联网默认另行禁止，只能用 `--code-exec-allow-network` 开启。所有内置工具都由宿主在进程内应答，不会返回给 API 客户端。默认关闭。环境变量：`TS_CODE_EXEC`（非 `0` 即视为开启）。 |
 | `--code-exec-allow-install` | 允许模型把 pip / npm 包装进当前 Web 会话或 HTTP 请求工作区；需要 `--code-exec`。这项权限**不会**给模型生成的命令套接字。TensorSharp 读取并校验识别到的安装命令，用宿主构造的参数向量执行安装（预编译 wheel、禁止安装脚本；macOS 上另可在沙盒中构建纯 Python 源码包），再把 `true` 或 `false` 代回命令行。后续生成的代码仍然离线，除非另行传入 `--code-exec-allow-network`。环境变量：`TS_CODE_EXEC_ALLOW_INSTALL`。 |
 | `--code-exec-allow-network` | 给予每一条模型生成的命令不受限的宿主 IP 网络访问；生成的代码可以解析 DNS、抓取 URL、跟随重定向、调用远程 API、访问局域网/回环服务并打开 IP 监听套接字。**默认关闭**，且需要 `--code-exec`。macOS 与 Linux 上的写入及主目录读取约束仍保持生效。Linux 还通过 PID 命名空间约束后代进程；macOS 子进程会继承 Seatbelt，普通进程组也会被清理，但主动脱离进程组的子进程可能在请求结束后继续运行，每次工具结果都会明确报告这一限制。macOS 仍拒绝常见的 `/private/tmp/com.apple.launchd*` 路径套接字（但保留系统运行时所需的 Mach lookup 与 DNS 必需的精确 mDNSResponder 路径套接字），Linux 仍隐藏常见的 `/run` 端点，但本地 Unix IPC 并非完整隔离边界：macOS 为兼容性保留共享临时目录内的 Unix IPC，Linux 的宿主网络命名空间可能暴露抽象套接字以及 `/run` 之外的路径名套接字。其他宿主可读文件及 IP 服务因而可能被访问并外传；远程提示词注入与不可信下载也是额外风险。只有不含凭据的宿主 HTTP/SOCKS 代理设置会在此模式下传入。宿主会把不超过 16 MiB 的自定义 CA 包只读取一次，并仅将验证过的公开证书复制到每会话只读快照，因此源路径及其相邻数据不会暴露；认证代理需使用宿主侧无凭据转发器。包名与安装域名允许列表只约束宿主识别并代办的安装；不受限的生成代码仍可直接抓取或执行制品。它与 `--code-exec-allow-install`、`--skills-allow-network` 都相互独立。Windows 仍须传入 `--code-exec-unconfined`。环境变量：`TS_CODE_EXEC_ALLOW_NETWORK`（非 `0` 即视为开启）。 |
 | `--code-exec-packages <list>` | 把安装限制在这些包名之内，逗号分隔；其余一律拒绝，并告诉模型允许哪些名字（默认：留空，即不限包名——且无论如何单次安装最多 16 个包）。匹配的是去掉版本后的裸名字，因此模型钉住的版本（`numpy==2.1.0`）仍然匹配名单里的 `numpy`。工具接口变成 shell 时它曾被退休，因为模型自己敲 `pip install` 时，可以用包名白名单看不见的方式写出同一个请求；如今它回来了，因为安装重新由**宿主**执行：宿主是把包名从模型的命令里读出来，而不是去运行那条命令，安装器的参数向量由宿主自己拼出，所以无论请求写成 `pip`、`pip3`、`python -m pip` 还是一个 requirements 文件，这份名单都同样生效。只有配合 `--code-exec-allow-install` 才有意义。启用 `--code-exec-allow-network` 后，该名单不是安全边界：生成代码可绕过宿主安装器，直接抓取或执行制品。 |
@@ -753,7 +766,8 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/s
 模型用 `read_file` 读文件，用 `write_file`（只能新建）创建文件，修改已有文件则只用
 `apply_patch`，然后运行代码、读回溯再修正——这也正是开启本功能后
 `--skills-max-rounds` 会从 8 升到 24 的原因。Web UI 每个聊天会话保留一个文件工作区；
-每个 OpenAI Chat、OpenAI Responses 或 Ollama HTTP 请求则在其内部工具轮次间保留一个
+要求技能（`"skills"` 或 `"skills_discovery": true`；否则得不到代码工具）的 OpenAI Chat、
+OpenAI Responses、Anthropic Messages 或 Ollama HTTP 请求则在其内部工具轮次间保留一个
 私有工作区，并在响应结束后删除。文件与宿主安装的软件包会在相应寿命内可用，但每次
 shell 调用仍是全新的受限进程；不要依赖 virtualenv 激活状态、PATH 修改或常驻 shell
 在调用之间延续。联网规则
@@ -810,6 +824,7 @@ Unix IPC 并非完整隔离边界：macOS 为兼容性保留共享临时目录�
 | `--seed <N>` | 随机种子（`-1` = 非确定性） |
 | `--stop <string>` | 停止序列（可重复指定）。在默认的 `--sampling-precedence config` 下，请求体里的 `stop`/`stop_sequences` 会与这里的列表**合并**；在 `request` 下则完全替换。 |
 | `--sampling-precedence <config\|request>` | 当请求同时携带了你在上面配置过的采样参数时，以谁为准。`config`（默认）保留你的配置值 —— VS Code Copilot Chat 等客户端会把 `temperature`/`top_p` 硬编码进每一次请求，否则就会静默覆盖你的配置；你**没有**配置过的参数仍然取请求中的值。`request` 恢复“客户端优先”。环境变量：`TENSORSHARP_SAMPLING_PRECEDENCE`。 |
+| `--max-context <N>` | 托管模型要分配的上下文窗口（token 数），覆盖 GGUF 自报的长度：即 `MAX_CONTEXT` 的命令行写法（相当于 llama.cpp 的 `--ctx-size`），同时给出时以本参数为准。设了它就是**硬上限**：缓存加一个提示词步骤装得下就照办，装不下就带着具体数字拒绝加载。默认：自报长度只作**上界**，权重加载后限制到设备装得下的大小（见下文**运行时环境变量**中的 `MAX_CONTEXT`）。它不决定 KV 块池的大小（`TS_SCHED_NUM_BLOCKS`）。取值不是正整数 token 数时报配置错误（退出码 1）。 |
 | `--kv-cache-dtype <type>` | 托管模型的 KV 缓存精度：`f32`、`f16`、`q8_0` 或 `q4_0`（量化缓存以微小数值漂移换取内存节省；各档位的取舍见上文 CLI 参数表）。默认：自动 —— 由后端 / 模型决定。环境变量：`KV_CACHE_DTYPE`。 |
 | `--context-compaction <summarize\|drop>` | 对话超出模型上下文窗口时的处理方式。`summarize`（默认）像 OpenAI Codex 的压缩那样，让模型为最早的一部分对话写一份交接摘要，prompt 用它代替这些消息：最新的请求及其最新一轮工具调用保持原文，被摘要覆盖的部分会在摘要旁保留最新的若干条用户请求（有预算上限）；摘要按对话内容缓存，同一对话的下一个请求会复用它及其 KV 前缀，而不是重写一遍。摘要后的 prompt 再次超出窗口时，旧摘要会被并入新的摘要。`drop` 直接删除最早的轮次和工具轮次，不留任何记录（即此选项之前的行为）。摘要写不出来时（模型出错、回答为空）会打印警告并回退到 `drop`；指令与最新请求已占满窗口、摘要放不下时（放进去也会立刻被删掉）则不写摘要。保持附件文档原文的请求不会被摘要。环境变量：`TS_CONTEXT_COMPACTION`。 |
 | `--prompt-attention <path>` | `--backend cuda` 上 prompt 分块注意力的算术：`int8`（能运行处的默认；其他情况为 `f16`）、`f16`（之前默认的内核，逐位一致）或 `f32acc`（各自运行什么、在哪里可用，见上文 CLI 参数表）。`int8` 会改变 issue #376 质量门槛中少数长代码窗口的结果；`--prompt-attention f16` 保持之前的数值。decode、验证与草稿行保持 16 位内核。未知取值在启动时被拒绝。环境变量：`TS_PROMPT_ATTENTION`（命令行参数优先）。 |
@@ -842,16 +857,17 @@ Unix IPC 并非完整隔离边界：macOS 为兼容性保留共享临时目录�
 `--sampling-precedence request`。
 
 **子智能体（多智能体委派）。** 在服务端的聊天路径上——`/v1/chat/completions`、
-`/v1/responses`、Ollama 的 `/api/chat/ollama` 以及 Web UI 的 `/api/chat`——模型可以通过
+`/v1/responses`、`/v1/messages`、Ollama 的 `/api/chat/ollama` 以及 Web UI 的 `/api/chat`——模型可以通过
 五个内置工具（`spawn_agent`、`wait_agent`、`send_input`、`close_agent`、`list_agents`）
 把请求中相互独立的部分交给有上限约束的子智能体，再把它们的报告汇总成一个回答。该功能
-默认开启，是否委派由模型自己决定，不会强制派生任何子智能体；它不依赖 `--code-exec` 或
+在 Web UI 的聊天中默认开启；API 端点上的请求只有发送 `"multi_agent": true` 才会获得（与宿主的技能、
+代码与 MCP 工具一样，API 请求只有明确要求才会得到）。是否委派由模型自己决定，不会强制派生任何子智能体；它不依赖 `--code-exec` 或
 Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都会参与——Mistral 3、Hunyuan Dense
 与 DiffusionGemma 除外——并且没有按模型大小的门槛。子智能体使用与父级相同的模型与采样设置，
 各自持有一份 KV 状态副本；父级共享的提示词前缀会被 checkpoint，兄弟子智能体从中恢复，而不必
 重新 prefill。`explorer` 与 `reviewer` 子智能体始终只读，`worker` 只有在设置了
 `--agents-allow-worker-tools` 时才可写；同一请求树中的宿主工具调用逐个串行执行，客户端提供的
-工具永远不会传给子智能体。请求可以发送 `"multi_agent": false` 退出委派，但不能在宿主关闭时
+工具永远不会传给子智能体。Web UI 请求可以发送 `"multi_agent": false` 退出委派；任何请求都不能在宿主关闭时
 打开它、不能提高任何上限，也不能开启 worker 工具。TensorAgent 同样默认启用委派；CLI 没有
 子智能体。没有发布任何延迟、质量或委派率的测量数据。完整设计见
 [Multiple agents](docs/multi_agent.md)（英文）。
@@ -872,9 +888,9 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 
 | 变量 | 说明 |
 |---|---|
-| `BACKEND` | 未传 `--backend` 时使用的默认计算后端（`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan`；默认：macOS 为 `ggml_metal`，其他平台为 `ggml_cpu`） |
+| `BACKEND` | 未传 `--backend` 时使用的默认计算后端（`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan`；默认：**自动**，见[自动选择后端](#自动选择后端)） |
 | `MAX_TOKENS` | 未传 `--max-tokens` 时的最大生成长度：请求未携带上限时用它填充，请求要求更多时按它截断（默认：无上限：未携带上限的请求一直生成到结束或上下文窗口写满，也不设思考预算） |
-| `MAX_CONTEXT` | 要分配的上下文窗口，覆盖 GGUF 自报的长度。设了它就是**硬上限**：缓存加一整个 `n_ubatch` 的计算图装得下就照办，装不下就带着具体数字拒绝加载。不设时，自报长度只是**上界**——权重加载完之后运行时会去问各设备实际还剩多少显存，按能装下的大小定上下文，并把选中的值打印出来。GLM-5.2 自报 1,048,576 token（约 93 GiB 的 KV）；在 3x RTX PRO 6000 上按层切分选到 342,272，`--tp 3` 选到 91,136，`--n-cpu-moe 30` 选到 646,400。在 `--backend cuda` 上，共享解码运行时（其上的每个模型族：Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next、Mistral 3、Hunyuan Dense）加载时不分配窗口：每个请求都在按它自己大小创建的 slot 里运行，所以 `MAX_CONTEXT` 是单个请求能达到的最长上下文；主缓存从 1,024 个单元起步（`TS_KV_INITIAL_TOKENS` 只能让它更小，不能更大） |
+| `MAX_CONTEXT` | 要分配的上下文窗口，覆盖 GGUF 自报的长度（CLI 和服务端的 `--max-context N` 也设置它，同时给出时以参数为准）。设了它就是**硬上限**：缓存加一整个 `n_ubatch` 的计算图装得下就照办，装不下就带着具体数字拒绝加载。不设时，自报长度只是**上界**——权重加载完之后运行时会去问各设备实际还剩多少显存，按能装下的大小定上下文，并把选中的值打印出来。GLM-5.2 自报 1,048,576 token（约 93 GiB 的 KV）；在 3x RTX PRO 6000 上按层切分选到 342,272，`--tp 3` 选到 91,136，`--n-cpu-moe 30` 选到 646,400。在 `--backend cuda` 上，共享解码运行时（其上的每个模型族：Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next、Mistral 3、Hunyuan Dense）加载时不分配窗口：每个请求都在按它自己大小创建的 slot 里运行，所以 `MAX_CONTEXT` 是单个请求能达到的最长上下文；主缓存从 1,024 个单元起步（`TS_KV_INITIAL_TOKENS` 只能让它更小，不能更大） |
 | `TENSORSHARP_CUDA_DEVICE_BUDGET_MB` | `--backend cuda`：容量检查与分配器可使用的显存（MB）。未设置时读取独占显存：NVML（存在时才加载）约束 cuMemGetInfo——在 Windows（WDDM）上后者的总量包含共享系统内存，空闲量只计本进程；在 Windows 上，会超出独占显存的分配会先交还缓存块和已结束的会话，而不是溢出到共享内存。在 Linux 上，除非设置了该值，这一保护不启用。缺少 NVML 或 GPU 与其他进程共用时，可设为略低于独占显存。详见[环境变量矩阵](docs/env_var_feature_matrix_zh-cn.md)。 |
 | `VIDEO_SAMPLE_FPS` | 输入视频作为多模态提示词时每秒抽取的帧数；基于时间的抽帧（默认：`1`）。它与视频生成的输出参数 `--fps` 无关 |
 | `VIDEO_MAX_FRAMES` | 输入视频作为多模态提示词时抽取帧数的可选上限（超出时均匀降采样）；未设置或为 `0` 表示不限制（默认：不限制）。它与视频生成的输出参数 `--video-frames` 无关 |
@@ -2027,7 +2043,7 @@ GLM-5.3-Flash 运行于共享解码运行时，忽略所有 `TS_GLM_*` 变量，
 | Prefill 微批 | `1024` | `TS_GLM_UBATCH=N`——在 GLM-5.2 上、显存允许时，`2048` 实测 pp2048 1145.8，对比 918.9 | — |
 | 按层切分使用的 GPU 数 | 1 | — | `--layer-split N` |
 | 每张卡为计算缓冲预留的余量 | `3072` MB | `TS_GLM_VRAM_RESERVE_MB=N` | — |
-| 上下文窗口 | 自报长度只作**上界**，加载后按实际空闲显存重新定档 | `MAX_CONTEXT=N` 把它变成硬上限 | —（仅环境变量） |
+| 上下文窗口 | 自报长度只作**上界**，加载后按实际空闲显存重新定档 | `MAX_CONTEXT=N` 把它变成硬上限 | `--max-context N` |
 | 张量并行切哪一半 | `3`（头 + 路由专家） | `TS_GLM_TP_SHARD`（1 头、2 专家、3 两者都切）、`TS_GLM_TP_OVERSUBSCRIBE=1` 允许多个 rank 挤在一张卡上做测试 | `--tp N` |
 | 主机端专家从 GGUF 映射直接读取 | 开启 | `TS_GLM_MOE_MMAP=0` 改为拷进私有缓冲 | 由 `--n-cpu-moe N` 决定哪些层 |
 | 跨序列的批处理融合解码 | 开启 | **`TS_BATCHED_FUSED_DECODE=0`** 可关闭 | — |
@@ -2061,7 +2077,7 @@ V4.1 运行于共享解码运行时；完整情况见
 | GPU 数 | **一张**（232 GiB 的检查点放不下） | `TENSORSHARP_LAYER_SPLIT_DEGREE`、`TENSORSHARP_TP_DEGREE` | `--layer-split N` 或 `--tp N` |
 | 显式的每 GPU 层数 | 自动放置 | `TS_MINIMAX_M3_LAYER_SPLIT` | — |
 | 注意力路径 | `auto`：位置 2048 之前稠密，之后用 TensorSharp CUDA MSA 内核 | `TS_MINIMAX_M3_MSA=auto\|dense\|ggml\|kernel` | — |
-| 上下文窗口 | 以声明的 1,048,576 为上限，限制到能放下的大小并记录 | `MAX_CONTEXT=N` 使其成为硬限制；`TS_MINIMAX_M3_PLAN_CTX_TOKENS` 决定所有槽位的 K/V 预留 | —（仅环境变量） |
+| 上下文窗口 | 以声明的 1,048,576 为上限，限制到能放下的大小并记录 | `MAX_CONTEXT=N` 使其成为硬限制；`TS_MINIMAX_M3_PLAN_CTX_TOKENS` 决定所有槽位的 K/V 预留 | `--max-context N` |
 | KV 缓存 | 每个序列槽位的 F16 K、V 与索引键；拒绝块量化类型 | — | `--kv-cache-dtype`（仅 `f16`；`f32` 会带警告地以 F16 运行） |
 | 主机专家 | 关闭 | `TS_MINIMAX_M3_CPU_MOE=auto` | `--n-cpu-moe N`（仅按层切分） |
 | 按层切分的流水线 prefill | 两张及以上 CUDA GPU 且无主机专家时自动开启 | `TS_MINIMAX_M3_PIPELINE`、`TS_MINIMAX_M3_PIPELINE_UBATCH` | — |
@@ -2126,7 +2142,7 @@ Transformer（原生整图与纯 C# 实现）的开关——`TS_QWEN21_FLASH`、
 
 | 功能 | 默认 | 环境变量 | CLI 等价参数 |
 |---|---|---|---|
-| 默认计算后端 | 服务端：macOS 为 `ggml_metal`，其他平台为 `ggml_cpu`；CLI：所有平台均为 `ggml_cpu` | `BACKEND`（仅服务端） | `--backend` |
+| 默认计算后端 | 自动，服务端与 CLI 相同：macOS 为 `ggml_metal`；构建带 CUDA 且有可用 CUDA 设备时为 `ggml_cuda`；否则 `ggml_cpu`（[自动选择后端](#自动选择后端)） | `BACKEND`（仅服务端） | `--backend` |
 | 首个生成 token 的 logits 导出（后端 A/B） | 关闭 | `TS_DUMP_LOGITS=<路径>` 以原始 float32 一次性写出**决定第一个生成 token 的 logits**：整个提示词处理完之后的最后一行，不论提示词怎么跑的（一次前向或分多块、逐序列 / fused / 批量 prefill、`--tp`、`--layer-split`、`--benchmark` 的 `Forward` 或 `ForwardRefill`）。绝不会是预热前向、decode 前向或预热请求（`--warmup-runs`、服务端前缀缓存预热、benchmark 预热轮）。旁边的 `<路径>.json` 记录向量的 SHA-256、提示词长度与指纹、每一次 prefill 前向及其所属的计划路径、以及第一个 token，因此 `eng/validation/compare-parallel-logits.py` 能拒绝来自不同提示词的向量和过期的 sidecar。多个请求并发时，导出的是最先采样的那个请求这样就能用 logit 向量而不是生成文本来比较两个后端——贪心解码会把一次几乎打平的比分变成一句明显不同的话 | — |
 | MLX 后端库查找 | 优先探测应用目录 | `TENSORSHARP_MLX_LIBRARY`（`libmlxc` 完整路径）、`TENSORSHARP_MLX_LIBRARY_DIR`（目录） | — |
 | MLX 流水化贪心 decode（仅 CLI `--benchmark`） | 满足条件时启用 | — | — |
@@ -2186,8 +2202,8 @@ DeepSeek V4.1 Flash 在这个后端上以共享运行时的图运行于托管执
 |---|---|---|---|
 | Agent Skills | 启用 | `TS_NO_SKILLS=1` 关闭该功能 | `--no-skills` |
 | 扫描的技能目录 | 从工作目录向上直到 Git 仓库根目录之间所有已存在的 `.agents/skills`（离得近的优先），再加 `<binDir>/skills`（不存在则创建）；服务端还会把 `<binDir>/skills` 作为上传目录最先扫描，传入 `--skills-dir` 后也不例外 | `TS_SKILLS_DIR`（以路径分隔符分隔的列表；取代默认值） | `--skills-dir <path>`（可重复；取代默认值） |
-| 预先启用的技能 | 无 | — | `--skill <name>`（可重复）；按请求则用 `"skills": [...]` |
-| 向模型展示未选中的技能 | 启用 | — | `--skills-no-discovery`；按请求则用 `"skills_discovery": false` |
+| 预先启用的技能 | 无（API 请求：除非要求技能，否则无） | — | `--skill <name>`（可重复）；按请求则用 `"skills": [...]` |
+| 向模型展示未选中的技能 | Web UI 启用；API 请求（`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama`）关闭 | — | `--skills-no-discovery`；按请求则用 `"skills_discovery": false` / `true` |
 | `skills_run`（运行技能自带脚本） | **关闭** | **`TS_SKILLS_ALLOW_EXEC=1`** | `--skills-allow-exec` |
 | 技能脚本操作系统沙箱 | `required`（无法安全隔离时拒绝） | `TS_SKILLS_SANDBOX` | `--skills-sandbox off\|preferred\|required` |
 | 技能脚本网络访问 | **关闭** | `TS_SKILLS_ALLOW_NETWORK=1` | `--skills-allow-network` |
@@ -2236,7 +2252,7 @@ shell 能够到达 PATH 上的每一个解释器——于是手上还拿着旧�
 
 | 功能 | 默认 | 环境变量 | CLI 等价参数 |
 |---|---|---|---|
-| 聊天端点上由模型自行决定的委派（支持工具的模型族） | 启用 | `TS_NO_MULTI_AGENT`（任何非空且不为 `0` 的值）关闭 | `--no-multi-agent`；按请求则用 `"multi_agent": false` |
+| 聊天端点上由模型自行决定的委派（支持工具的模型族） | Web UI 的 `/api/chat` 启用；API 请求仅在 `"multi_agent": true` 时 | `TS_NO_MULTI_AGENT`（任何非空且不为 `0` 的值）关闭 | `--no-multi-agent`；按请求则用 `"multi_agent": false` / `true` |
 | 委派上限：同时活跃 / 子智能体总数、深度、每个子智能体的轮数、共享生成预算、子智能体时限、报告长度 | `3` / `8`、`2`、`8`、`48`、`180` 秒、`8000` 字符 | — | `--agents-max-concurrent`、`--agents-max-count`、`--agents-max-depth`、`--agents-max-rounds`、`--agents-max-generations`、`--agents-timeout`、`--agents-max-result-chars` |
 | `worker` 子智能体使用可写工具 | **关闭**（所有子智能体只读） | — | `--agents-allow-worker-tools` |
 
@@ -2844,7 +2860,7 @@ twenty-five，`37 × 43 = 1591` 读作 thirty-seven times forty-three equals one
 文本轮次照常完成，并以一个 `notice` 帧（`code` 为 `speech_failed`）说明。在 `/api/chat` 上，每个语音轮次（任何语言）都由
 文本说出，因此其提示就是文本轮次的提示（系统提示中没有语音说明），在对话中途打开或关闭 **Speak replies** 仍能复用已缓存的
 前缀。在 `/v1/chat/completions` 上，若文本补全是普通的英文回复（无推理、无客户端或主机的工具、无技能、无知识库），仍是一次
-交错生成文本与语音的驱动生成（首段音频只需几十毫秒）；主机的技能目录、`--code-exec` 与子代理（默认开启）会让每个补全都带
+交错生成文本与语音的驱动生成（首段音频只需几十毫秒）；要求主机技能、代码工具或子代理的请求带有
 工具，此时同样由文本说出。
 
 LFM3-Omni 的文本回复永不采样媒体占位符，纯文本回复也不会开启语音（禁止 `<|audio_start|>`、`<|mixed_start|>`），
@@ -2896,7 +2912,8 @@ curl -X POST http://localhost:5000/api/chat/ollama \
 #（/v1/chat/completions、/v1/responses、Ollama 的 /api/chat/ollama 与 Web UI 的
 # /api/chat）。以 --no-skills 启动的服务端上，OpenAI、Responses 与 Ollama 接口会以 400
 # 拒绝这类请求，Web UI 的 /api/chat 则忽略该字段。可选的 "skills_discovery": false
-# 会把本次请求限制在它点名的技能上。
+# 会把本次请求限制在它点名的技能上。这些 API 路由上既不发送 "skills" 也不发送
+# "skills_discovery": true 的请求得不到技能，也得不到任何其他宿主工具。
 # 模型的 skills_read 调用在服务端内部就被应答掉了，因此返回的是一条普通回复，
 # 而不是一个需要客户端自己去执行的工具调用。
 curl -X POST http://localhost:5000/api/chat/ollama \
@@ -2921,11 +2938,11 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 # GET /v1/models/{id} 返回它，或 404。
 curl http://localhost:5000/v1/models/gemma-4-E4B-it-Q8_0
 
-# 让单个请求退出子智能体委派（对支持工具的模型默认开启）。
-# "multi_agent": false 只能关闭委派，不能打开它。
+# 为单个请求要求子智能体委派：API 请求（与所有宿主工具一样）只有明确要求才会获得委派工具。
+# 在以 --no-multi-agent 启动的服务端上，"multi_agent": true 不能打开它。
 curl -X POST http://localhost:5000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model": "gemma-4-E4B-it-Q8_0.gguf", "messages": [{"role": "user", "content": "比较这两个设计。"}], "multi_agent": false}'
+  -d '{"model": "gemma-4-E4B-it-Q8_0.gguf", "messages": [{"role": "user", "content": "比较这两个设计。"}], "multi_agent": true}'
 
 # Responses API。"input" 是字符串或条目数组，"instructions" 是系统文本，
 # "max_output_tokens" 是长度上限；完成的响应会被存储（除非 "store": false），

@@ -83,8 +83,8 @@ dotnet run --project TensorSharp.Server.Host -c Release -- --config config/jev-d
 标签，每次的首选标签都相同，概率之差最大为 0.049。这些是不经过 HTTP 服务端、内容提取与分词的探针耗时；
 实现与开关见 [DiffusionGemma 模型卡](diffusiongemma_zh-cn.md#纯-c-cpu-后端--backend-cpu)。
 
-在启动进程之前设置 `MAX_CONTEXT`，以限制分词后的提示与答案 canvas 的总长度。不设置这个环境变量时，
-使用模型 GGUF 中的上下文上限。该设置只能通过环境变量提供；配置中的 `max-tokens: 256` 限制的是普通
+在启动进程之前设置 `MAX_CONTEXT`（或传入 `--max-context N`，同时给出时以参数为准），以限制分词后的提示
+与答案 canvas 的总长度。两者都不设置时，使用模型 GGUF 中的上下文上限。配置中的 `max-tokens: 256` 限制的是普通
 聊天的生成长度，而不是 Jev 的输入长度或 canvas 宽度。请按可用内存选择上下文上限：检查点声明的上下文
 并不保证某台设备能够执行。超长的 Jev 请求会被拒绝，而不是被截断。
 

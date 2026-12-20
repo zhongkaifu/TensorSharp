@@ -108,10 +108,18 @@ namespace TensorSharp.Runtime.Scheduling
                 TelemetryArchitecture = string.IsNullOrEmpty(architecture) ? "unknown" : architecture,
             };
             int canonicalPrefill = (model as IBatchedSpeculativeTarget)?.CanonicalGreedyPrefillChunk ?? 0;
+            int alonePrefill = (model as IUnifiedBatchModel)?.PromptStepsAloneChunk ?? 0;
             if (canonicalPrefill > 0)
             {
                 _scheduler.SetCanonicalPrefillChunk(canonicalPrefill);
                 _logger.LogInformation("Canonical prefill uses isolated chunks of up to {Tokens} tokens beside one-row greedy verification", _scheduler.CanonicalPrefillChunk);
+            }
+            else if (alonePrefill > 0)
+            {
+                // The model computes every prompt alone (IUnifiedBatchModel.PromptStepsAloneChunk): the same chunks for a lone
+                // request and for one among others; the executor forwards each prompt chunk in a step of its own.
+                _scheduler.SetCanonicalPrefillChunk(alonePrefill);
+                _logger.LogInformation("Prompts run alone in chunks of up to {Tokens} tokens (row-invariant steps)", _scheduler.CanonicalPrefillChunk);
             }
             else
                 AttachSoloPrefillPolicy(model, cfg, _scheduler, _logger);

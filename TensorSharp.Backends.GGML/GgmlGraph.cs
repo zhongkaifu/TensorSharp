@@ -143,6 +143,24 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException("ggml graph BackendFusions failed: " + GgmlBasicOps.LastNativeError());
         }
 
+        /// <summary>A drafter's step (<see cref="TensorSharp.Graph.IGraphExecutor.Drafting"/>): its proposals are verified, so its
+        /// steps of several rows keep ggml's own kernels where the row-invariant steps
+        /// (<see cref="GgmlNative.SetRowInvariantDecode"/>) compute each row as a one-row step. Before the first node.</summary>
+        public void MarkDrafting()
+        {
+            if (GgmlNative.TSGgml_GraphDrafting(Handle, 1) == 0)
+                throw new InvalidOperationException("ggml graph Drafting failed: " + GgmlBasicOps.LastNativeError());
+        }
+
+        /// <summary>The program is a decoder's decode step or verify window (<see cref="TensorSharp.Graph.GraphProgram.RowSteps"/>):
+        /// with the row-invariant steps on (<see cref="GgmlNative.SetRowInvariantDecode"/>) each of its rows is computed as the
+        /// one-row step computes it; every other graph keeps ggml's kernels. Before the first node.</summary>
+        public void MarkRowSteps()
+        {
+            if (GgmlNative.TSGgml_GraphRowSteps(Handle, 1) == 0)
+                throw new InvalidOperationException("ggml graph RowSteps failed: " + GgmlBasicOps.LastNativeError());
+        }
+
         /// <summary>Nodes emitted so far.</summary>
         public int NodeCount { get; private set; }
 
@@ -584,6 +602,13 @@ namespace TensorSharp.GGML
         internal static partial int TSGgml_GraphQ8Nvfp4Activations(IntPtr graph, int types);
         [LibraryImport(DllName)]
         internal static partial int TSGgml_GraphBackendFusions(IntPtr graph, int on);
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphDrafting(IntPtr graph, int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphRowSteps(IntPtr graph, int on);
 
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

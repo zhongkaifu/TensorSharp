@@ -495,6 +495,15 @@ namespace TensorSharp.Models
         /// decode step had read back Qwen3.8's 248,320 logits (1 MB) and scanned them on the host.</summary>
         public bool SupportsUnifiedGreedyIds => GraphGreedyIds && !_rankGraphs && _mesh.Stages == 1 && !IsMultiNodePipeline;
 
+        /// <summary>With the row-invariant steps on (<see cref="RowInvariantSteps"/>), every prompt is computed alone in chunks
+        /// of <see cref="RowInvariantPromptChunk"/> tokens (<see cref="IUnifiedBatchModel.PromptStepsAloneChunk"/>): prompts
+        /// prefilled in one step, or a prompt's rows beside other requests' decode rows, rounded apart from the prompt run alone
+        /// (ggml-cuda's products take their tiles and splits by the step's rows), and the decode steps after them inherited it.</summary>
+        public int PromptStepsAloneChunk => RowInvariantSteps ? RowInvariantPromptChunk : 0;
+
+        /// <summary>The prompt chunk of the row-invariant steps (<see cref="PromptStepsAloneChunk"/>).</summary>
+        internal const int RowInvariantPromptChunk = 2048;
+
         public bool SupportsUnifiedGreedyPrefill => SupportsUnifiedGreedyIds && _mesh.IsSingleDevice
             && GraphExecutor?.Capabilities.GreedyPromptIds == true;
 

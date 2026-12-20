@@ -386,7 +386,9 @@ namespace TensorSharp.Cli
             {
                 new OptionHelp("--backend <type>",
                     "Compute backend: cpu, cuda (direct CUDA), mlx (Apple), ggml_cpu, ggml_metal, ggml_cuda, or " +
-                    "ggml_vulkan. Default: ggml_cpu.",
+                    "ggml_vulkan. Default: auto, as the server: ggml_metal on macOS; elsewhere ggml_cuda when this build " +
+                    "has CUDA and the driver reports a usable CUDA device, else ggml_cpu (the startup log names the choice and " +
+                    "its reason).",
                     "--backend ggml_cuda"),
                 new OptionHelp("--gpu-device <N>",
                     "Vulkan device index for the ggml_vulkan backend on multi-GPU hosts (e.g. an integrated Intel " +
@@ -603,6 +605,16 @@ namespace TensorSharp.Cli
                     "expert bytes per token. Do not set this above the usable " +
                     "CPUs: extra workers only wait at the pool's barriers (TS_CPU_MOE_THREADS env var overrides).",
                     "--cpu-moe-threads 12"),
+            }),
+            ("Context window", new[]
+            {
+                new OptionHelp(TensorSharp.Models.ContextWindowOption.Flag + " <N>",
+                    "Context window to allocate, in tokens, overriding the length the GGUF advertises (llama.cpp's " +
+                    "--ctx-size). Set, it is a hard limit: honoured when the caches plus one prompt step fit, refused at " +
+                    "load with the numbers when they do not; a prompt that does not fit it is a configuration error. " +
+                    "Default: the advertised length as a ceiling, capped to what the devices hold after the weights " +
+                    "load. Wins over the MAX_CONTEXT env var, which means the same.",
+                    TensorSharp.Models.ContextWindowOption.Flag + " 32768"),
             }),
             ("KV cache", new[]
             {

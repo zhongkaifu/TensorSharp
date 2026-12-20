@@ -293,7 +293,8 @@ namespace TensorSharp.Cli
         /// <summary>
         /// Whether the exit path calls <see cref="TensorSharp.GGML.GgmlBasicOps.Shutdown"/>. Always
         /// for a GGML backend - a <c>ggml_*</c> / <c>ggml-*</c> spelling, or no <c>--backend</c> at
-        /// all, since the CLI defaults to ggml_cpu - so their teardown is exactly what it was. For
+        /// all, since the CLI's automatic choice is always a GGML backend (ggml_metal, ggml_cuda or
+        /// ggml_cpu: TensorSharp.Models.AutomaticBackend) - so their teardown is exactly what it was. For
         /// <c>cpu</c>, <c>cuda</c> and <c>mlx</c> only when this process already bound the native
         /// library (a host fallback such as the native dequantizer can): the teardown is a
         /// P/Invoke, and on a run that never touched GGML it would load GgmlOps only to find
@@ -468,7 +469,7 @@ namespace TensorSharp.Cli
             // count) keep their 100.
             int maxTokens = -1;
             bool runTest = false;
-            string backendStr = "ggml_cpu";
+            string backendStr = null;   // no --backend: AutomaticBackend decides, after the arguments are read
             string testTemplatesDir = null;
             string inputJsonl = null;
             string multiTurnJsonl = null;
@@ -497,6 +498,7 @@ namespace TensorSharp.Cli
             // next to a discrete NVIDIA one). Plumbed through the env var that
             // GgmlNative reads when the ggml_vulkan backend initializes.
             int? gpuDeviceOverride = null;
+            int? maxContextOverride = null;
             bool listGpus = false;
             var parallelismArgs = new List<string>();
             string systemPrompt = null;
@@ -742,6 +744,16 @@ namespace TensorSharp.Cli
                             Nvfp4PromptActivationsConfig.Set(activations);
                             break;
                         }
+                    case TensorSharp.Models.ContextWindowOption.Flag:
+                        {
+                            // Published as MAX_CONTEXT, the variable every loader reads, once the line is parsed (the
+                            // last one wins, a --config file's tokens coming first).
+                            string contextStr = args[++i];
+                            if (!TensorSharp.Models.ContextWindowOption.TryParse(contextStr, out int contextTokens))
+                                throw new ArgumentException(TensorSharp.Models.ContextWindowOption.InvalidValueMessage(contextStr));
+                            maxContextOverride = contextTokens;
+                            break;
+                        }
                     case "--kv-cache-dtype":
                         {
                             string kvDtypeStr = args[++i];
@@ -792,6 +804,21 @@ namespace TensorSharp.Cli
                         TryParseSamplingFlag(args, ref i, samplingConfig, ref pinnedSampling);
                         break;
                 }
+            }
+
+            // No --backend: the server's rule (AutomaticBackend) - ggml_metal on macOS, ggml_cuda where this build has CUDA and
+            // the driver reports a usable device, else ggml_cpu. Said through the CLI's log (the console's stderr and the log
+            // file), with the warning when a GPU was found but cannot be used, and the hint when a Vulkan device is not chosen
+            // automatically.
+            if (backendStr == null && !listGpus)
+            {
+                TensorSharp.Models.AutomaticBackendChoice automatic = TensorSharp.Models.AutomaticBackend.ForThisMachine;
+                backendStr = automatic.Backend;
+                _log.LogInformation(LogEventIds.HostConfiguration, "Backend: {Backend}", automatic.Describe());
+                if (automatic.Warning != null)
+                    _log.LogWarning(LogEventIds.HostConfiguration, "{Warning}", automatic.Warning);
+                if (automatic.Hint != null)
+                    _log.LogInformation(LogEventIds.HostConfiguration, "{Hint}", automatic.Hint);
             }
 
             // The placement is resolved once (flags, then the environment, then the defaults) and handed to the loader
@@ -1076,6 +1103,16 @@ namespace TensorSharp.Cli
             // Draft-head compatibility depends on the loaded architecture and weights.
             // The model loader reports its specific limitation; TP alone does not
             // imply that a learned drafter (for example DSpark) is unavailable.
+
+            if (maxContextOverride.HasValue)
+            {
+                // The flag wins over an inherited MAX_CONTEXT; the loaders read the variable (ContextWindowOption).
+                Environment.SetEnvironmentVariable(TensorSharp.Models.ContextWindowOption.EnvironmentVariable,
+                    TensorSharp.Models.ContextWindowOption.Format(maxContextOverride.Value));
+                _log.LogInformation(LogEventIds.HostConfiguration,
+                    "Context window configured via CLI: {Flag} {Tokens}", TensorSharp.Models.ContextWindowOption.Flag,
+                    maxContextOverride.Value);
+            }
 
             if (gpuDeviceOverride.HasValue)
             {

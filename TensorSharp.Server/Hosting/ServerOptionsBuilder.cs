@@ -458,12 +458,18 @@ public static class ServerOptionsBuilder
     }
 
     /// <summary>
-    /// The backend asked for when neither <c>--backend</c> nor <c>BACKEND</c> names one:
-    /// ggml_metal on macOS, ggml_cpu elsewhere. <see cref="Build"/> still falls back from it
-    /// to a backend this machine actually has; the startup banner compares against it to
-    /// say so.
+    /// The backend asked for when neither <c>--backend</c> nor <c>BACKEND</c> (nor a <c>--config</c> file) names one:
+    /// <see cref="TensorSharp.Models.AutomaticBackend"/>'s choice, shared with the CLI - ggml_metal on macOS; elsewhere
+    /// ggml_cuda when the native library has CUDA and the driver reports a usable CUDA device, else ggml_cpu. It used to be
+    /// ggml_cpu on every Linux and Windows machine, so a server started without <c>--backend</c> on a CUDA box ran a
+    /// 35B MoE on the CPU. <see cref="Build"/> still falls back from it to a backend this machine actually has; the
+    /// startup banner says which was chosen and why (<c>StartupBanner.EmitBackendChoice</c>).
     /// </summary>
-    public static string PlatformDefaultBackend => OperatingSystem.IsMacOS() ? "ggml_metal" : "ggml_cpu";
+    public static string PlatformDefaultBackend => AutomaticBackendChoice.Backend;
+
+    /// <summary>This machine's automatic backend and the reason for it, probed once per process.</summary>
+    public static TensorSharp.Models.AutomaticBackendChoice AutomaticBackendChoice
+        => TensorSharp.Models.AutomaticBackend.ForThisMachine;
 
     /// <summary>Backend originally requested via <c>--backend</c> / <c>BACKEND</c> (without the OS-default fallback).</summary>
     public static string? ReadConfiguredBackendInput(string[] args)
@@ -709,6 +715,38 @@ public static class ServerOptionsBuilder
             }
         }
         return applied;
+    }
+
+    /// <summary>
+    /// Translate <c>--max-context &lt;N&gt;</c> into <c>MAX_CONTEXT</c>, the variable every model loader reads for the
+    /// context window (<see cref="TensorSharp.Models.ContextWindowOption"/>). The flag wins over an inherited value. Must run
+    /// before the startup model is loaded. Returns true when the flag was present.
+    /// </summary>
+    public static bool ApplyMaxContextCliFlag(string[] args)
+    {
+        if (ReadMaxContextCliFlag(args) is not { } tokens)
+            return false;
+        Environment.SetEnvironmentVariable(TensorSharp.Models.ContextWindowOption.EnvironmentVariable,
+            TensorSharp.Models.ContextWindowOption.Format(tokens));
+        return true;
+    }
+
+    /// <summary>The window the last <c>--max-context</c> in <paramref name="args"/> names (a --config file's tokens come
+    /// first, so the command line wins), or null without one. Throws <see cref="ArgumentException"/> for a value that is not
+    /// a positive number of tokens.</summary>
+    internal static int? ReadMaxContextCliFlag(string[]? args)
+    {
+        int? found = null;
+        for (int i = 0; args != null && i < args.Length; i++)
+        {
+            if (TryReadOption(args, ref i, TensorSharp.Models.ContextWindowOption.Flag, out string? value))
+            {
+                if (!TensorSharp.Models.ContextWindowOption.TryParse(value, out int tokens))
+                    throw new ArgumentException(TensorSharp.Models.ContextWindowOption.InvalidValueMessage(value));
+                found = tokens;
+            }
+        }
+        return found;
     }
 
     /// <summary>
@@ -1637,6 +1675,11 @@ public static class ServerOptionsBuilder
             {
                 continue;
             }
+            // Consumed by ApplyMaxContextCliFlag(args) in the same earlier pass.
+            if (TryReadOption(args, ref i, TensorSharp.Models.ContextWindowOption.Flag, out _))
+            {
+                continue;
+            }
             // The MoE CPU offload flags are consumed by
             // ApplyMoeCpuOffloadCliFlags(args) in a separate earlier pass.
             if (TryReadOption(args, ref i, "--n-cpu-moe", out _) ||
@@ -1808,7 +1851,8 @@ public static class ServerOptionsBuilder
             "--qwen-image-vae", "--qwen-image-vl", "--qwen-image-mmproj", QwenImageVariantFlag.Flag,
             "--video-vae", "--video-text-encoder", "--video-dit2", "--audio-vae", "--video-upscaler", "--video-diffusion-vae",
             "--video-width", "--video-height", "--video-steps", "--video-mode",
-            "--kv-cache-dtype", TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName, "--gpu-device", "--list-gpus", "--help",
+            "--kv-cache-dtype", TensorSharp.Models.ContextWindowOption.Flag,
+            TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName, "--gpu-device", "--list-gpus", "--help",
             TensorSharp.Graph.PromptAttentionConfig.Flag, TensorSharp.Graph.DiffusionProductsConfig.Flag,
             "--tp", "--tp-node-id", "--tp-peers",
             "--upload-max-mb", "--upload-quota-mb", "--upload-ttl-hours",
