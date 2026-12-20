@@ -1021,8 +1021,10 @@ namespace TensorSharp.Models
     /// <summary>A running request's slot found no device room to grow, even with every finished conversation released
     /// (<see cref="StandardDecoderModel"/>'s GrowthExhausted): beside other requests' slots the request then waits
     /// (<see cref="TensorSharp.Runtime.Scheduling.SequenceSlotUnavailableException"/>) rather than failing.</summary>
-    public sealed class SlotGrowthExhaustedException : InvalidOperationException
+    public sealed class SlotGrowthExhaustedException : TensorSharp.Runtime.Scheduling.SequenceRoomExhaustedException
     {
         public SlotGrowthExhaustedException(string message) : base(message) { }
+
+        public SlotGrowthExhaustedException(string message, Exception inner) : base(message, inner) { }
     }
 }

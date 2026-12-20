@@ -318,6 +318,13 @@ namespace TensorSharp.Models
                             $"{Config.Architecture}: no device memory to grow {requestId}'s {(firstStep ? "adopted " : "")}slot to its " +
                             $"reservation ({slot.Capacity:N0} -> {reserve:N0} cells): {ex.Message}; it waits for room.");
                     }
+                    catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
+                    {
+                        // Alone on the device, its growth found no memory: no other request can give it room.
+                        throw new SlotGrowthExhaustedException(
+                            $"{Config.Architecture}: no device memory to grow {requestId}'s slot from {slot.Capacity:N0} to " +
+                            $"{reserve:N0} cells with no other request holding a slot: {ex.Message}", ex);
+                    }
                 }
                 (_slotsPrepared ??= new HashSet<string>(StringComparer.Ordinal)).Add(requestId);
                 return slot.Length;
