@@ -413,6 +413,60 @@ media. The CLI accepts `--image`; the HTTP APIs accept image content parts and
 `video_url` sampled into frames. This model has no audio input or image/video
 generation path.
 
+### GPUs smaller than the model
+
+When the routed experts do not fit on the GPU (UD-Q4_K_M with a 262K context
+on a 16 GB card, for example), some of them run at host seams. The first launch
+and later launches place them differently:
+
+- **First launch.** With no routing profile for the model yet, whole layers keep
+  their experts on the GPU, as many as fit, and the other layers' routed experts
+  run on the host. A prompt step streams each host layer's routed experts to the
+  GPU. The run records how often each expert is routed, in
+  `~/.cache/tensorsharp/moe-routing` (`TENSORSHARP_MOE_PROFILE_DIR`).
+- **Later launches.** Once the profile covers the model, every layer keeps its
+  most-routed experts in GPU slots (the tiered plan), and at decode the host
+  computes the rest. In a prompt step the GPU computes the routes outside the
+  slots too. For each layer and step, `ggml_cuda` sends them through the
+  whole-stack stream (the routed experts copied from page-locked host memory)
+  or the prompt conveyor (each needed expert read from the file into pinned
+  staging, then copied), by the rates it measures. The stream must also fit in
+  GPU memory beside the slots at that moment; otherwise the conveyor takes the
+  step. `TS_HOST_MOE_PROMPT_COLD=device` keeps the conveyor, and
+  `TS_HOST_MOE_PROMPT_COLD=0` takes prompt steps off the slots (see the
+  [environment variable matrix](../env_var_feature_matrix.md)).
+
+Measured on an RTX A5000 with 15,400 MiB left free (a 16 GB card, emulated by
+holding the rest of its memory), `ggml_cuda`, UD-Q4_K_M, 262,144-token context,
+`--cpu-moe-threads 7` on 8 CPUs, `--no-skills --no-multi-agent`. Each request
+was a 1,885-token prompt with 512 output tokens at temperature 0, after one
+warm-up request per launch. The ranges cover three runs on each of two launches
+(four for the per-step choice). Prefill excludes each launch's second request,
+discussed below:
+
+| Launch | Placement | Prefill tok/s | Decode tok/s |
+|---|---|---|---|
+| First | Whole layers | 1,306–1,325 | 25.3–26.7 |
+| Later | Tiered, conveyor only (`TS_HOST_MOE_PROMPT_COLD=device`) | 454–507 | 35.0–38.4 |
+| Later | Tiered, chosen per layer and step (default) | 1,217–1,319 | 35.1–37.7 |
+
+The conveyor-only row was measured as the default before the choice existed
+(main at 6cc043c54). With the choice, the stream measured about 15.5 GB/s end
+to end for a layer, from page-locked memory, and the conveyor about 5.6 GB/s:
+22–28 ms against 62–87 ms for a layer's cold experts. With the same profile and
+no memory held back (the full 24 GB), a later launch prefilled 1,604–1,732
+tok/s, against 1,341–1,434 with the conveyor only.
+
+The stream page-locks a layer's expert stacks in host memory the first time it
+takes the layer: 17.7 GiB for this model. The tested driver could not lock the
+read-only file mapping directly, so it copied the locked pages, at about 0.5 s
+per GiB. This made the first request after a launch slower: its time to first
+token was 11.1–13.3 s, against 5.0–5.5 s with the conveyor only. The second
+request locked the two layers on which the first measured the conveyor, and
+prefilled at 901–950 tok/s. Later requests reached the table's prefill. The
+first launch's whole-layer plan pays the same locking: 9.8–11.5 s to the first
+token.
+
 These startup options optimize ordinary GGUF decode on the tested Blackwell CUDA
 configuration. `TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` runs the Q8_0 shared expert
 alongside routed expert work in single-row decode with resident experts on one GPU.
