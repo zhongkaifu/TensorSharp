@@ -1069,12 +1069,14 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     private TieredPlanRun RunTieredPlan(string? cold, (double Stream, double Cold) rates, Action? beforeLoad = null,
         long? reserve = null, Action? afterLoad = null)
     {
+        // Written afresh for every load: a load merges its own routing into the profile at dispose, and a profile that moved
+        // would move the next load's tiers (and with them the decode rows' arithmetic).
         string profile = Path.Combine(_dir, "tiered-plan-profile.json");
-        if (!File.Exists(profile))
         {
             var p = new MoeRoutingProfile("qwen4exp-fixture", Qwen4ExpSyntheticModelBuilder.Layers, Qwen4ExpSyntheticModelBuilder.Experts);
             var counts = Enumerable.Range(0, Qwen4ExpSyntheticModelBuilder.Experts).Select(e => (ulong)(2500 - 100 * e)).ToArray();
             for (int l = 0; l < Qwen4ExpSyntheticModelBuilder.Layers; l++) p.Add(l, counts);
+            File.Delete(profile);
             Assert.True(p.TrySave(profile));
         }
         _env.Set("TENSORSHARP_MOE_PROFILE", profile);
