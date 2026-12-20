@@ -12,6 +12,7 @@
 // their generic path.
 using System;
 using TensorSharp.Cuda;
+using TensorSharp.Cuda.Interop;
 
 namespace TensorSharp.Cuda
 {
@@ -78,8 +79,9 @@ namespace TensorSharp.Cuda
         /// <summary>
         /// The chunked per-head GEMM + softmax attention of the direct Wan engines on CUDA: per head, q's rows in chunks of at most
         /// 64M scores, scale q k^T (+ bias), the row softmax, then the product with v written into the head's columns of
-        /// <paramref name="result"/>. <paramref name="halfOperands"/> runs both GEMMs on IEEE-half operands
-        /// (<see cref="CudaHalfOperandGemm"/>), the long-sequence route chosen for speed; scores, softmax and output stay F32.
+        /// <paramref name="result"/>. <paramref name="halfOperands"/> runs both GEMMs on IEEE-half operands (the scores' rounded
+        /// here, <see cref="TryHalfScores"/>; the output's by <see cref="CudaHalfOperandGemm"/>), the long-sequence route chosen
+        /// for speed; scores, softmax and output stay F32.
         /// </summary>
         public static void ChunkedAttention(Tensor result, Tensor q, Tensor k, Tensor v, Tensor bias, int heads, int sq, int sk,
             int headDim, float scale, bool halfOperands)
@@ -100,7 +102,7 @@ namespace TensorSharp.Cuda
                     using var qNv = qRows.Narrow(1, (long)h * headDim, headDim);
                     using var qh = Ops.NewContiguous(qNv);             // [qn, hd]
                     using var scores = new Tensor(result.Allocator, DType.Float32, qn, sk);
-                    if (!halfOperands || !CudaHalfOperandGemm.TryAddmm(scores, 0f, scores, scale, qh, khT))
+                    if (!halfOperands || !(TryHalfScores(scores, qh, kh, scale) || CudaHalfOperandGemm.TryAddmm(scores, 0f, scores, scale, qh, khT)))
                         Ops.Addmm(scores, 0f, scores, scale, qh, khT);
                     if (bias != null)
                     {
@@ -117,6 +119,59 @@ namespace TensorSharp.Cuda
                     Ops.Copy(dst, oh);
                 }
             }
+        }
+
+        /// <summary>
+        /// scores [qn, sk] = scale * q [qn, hd] k [sk, hd]^T on IEEE-half operands with F32 accumulation: q and k rounded to half
+        /// (round to nearest) here, then cuBLAS's F16 GEMM (<c>CUBLAS_COMPUTE_32F</c>). <c>CUBLAS_COMPUTE_32F_FAST_16F</c> on the
+        /// F32 operands only permits half operands: cuBLAS 13.2 on an RTX 4090 (sm_89) ran this 128-deep product as its SIMT
+        /// SGEMM (ampere_sgemm_128x64_tn, exact F32 operands, 1.8x the tensor-op product's time) where an A40 (sm_86) took its
+        /// FP16 tensor-op kernel, so the long-sequence route was not the half-operand attention it is everywhere else
+        /// (CudaF32GemmPrecisionTests.DirectAttention_TakesHalfOperandsOnlyOnTheLongSequenceRoute). False, having done nothing,
+        /// for tensors that are not contiguous F32 on CUDA.
+        /// </summary>
+        private static bool TryHalfScores(Tensor scores, Tensor q, Tensor k, float scale)
+        {
+            if (!CudaKernelOps.TryGetContiguousFloat(scores, out CudaStorage scoresStorage, out IntPtr scoresPtr, out _) ||
+                !CudaKernelOps.TryGetContiguousFloat(q, out CudaStorage qStorage, out IntPtr qPtr, out int qCount) ||
+                !CudaKernelOps.TryGetContiguousFloat(k, out CudaStorage kStorage, out IntPtr kPtr, out int kCount) ||
+                q.DimensionCount != 2 || k.DimensionCount != 2 || scores.DimensionCount != 2 || q.Sizes[1] != k.Sizes[1] ||
+                scores.Sizes[0] != q.Sizes[0] || scores.Sizes[1] != k.Sizes[0])
+            {
+                return false;
+            }
+            CudaAllocator allocator = scoresStorage.AllocatorImpl;
+            if (!CudaKernelOps.TryGetKernels(allocator, out CudaKernels kernels))
+                return false;
+            int qn = checked((int)q.Sizes[0]), sk = checked((int)k.Sizes[0]), hd = checked((int)q.Sizes[1]);
+            using var q16 = new Tensor(scores.Allocator, DType.Float16, qn, hd);
+            using var k16 = new Tensor(scores.Allocator, DType.Float16, sk, hd);
+            if (!CudaKernelOps.TryGetContiguousFloatOrHalf(q16, out CudaStorage q16Storage, out IntPtr q16Ptr, out _, out _) ||
+                !CudaKernelOps.TryGetContiguousFloatOrHalf(k16, out CudaStorage k16Storage, out IntPtr k16Ptr, out _, out _))
+                return false;
+            qStorage.EnsureDeviceCurrent();
+            kStorage.EnsureDeviceCurrent();
+            allocator.Context.MakeCurrent();
+            IntPtr stream = allocator.Stream.Handle;
+            kernels.LaunchConvertF32F16(qPtr, q16Ptr, qCount, stream);
+            kernels.LaunchConvertF32F16(kPtr, k16Ptr, kCount, stream);
+            q16Storage.MarkDeviceModified();
+            k16Storage.MarkDeviceModified();
+            // scores (row-major [qn, sk]) as column-major [sk, qn] = k16^T (k16 row-major [sk, hd]) x q16 (row-major [qn, hd]).
+            allocator.Blas.SetStream(stream);
+            float alpha = scale, beta = 0f;
+            CublasApi.cublasGemmEx(
+                allocator.Blas.Handle,
+                CublasApi.CUBLAS_OP_T, CublasApi.CUBLAS_OP_N,
+                sk, qn, hd,
+                ref alpha,
+                k16Ptr, CublasApi.CUDA_R_16F, hd,
+                q16Ptr, CublasApi.CUDA_R_16F, hd,
+                ref beta,
+                scoresPtr, CublasApi.CUDA_R_32F, sk,
+                CublasApi.CUBLAS_COMPUTE_32F, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
+            scoresStorage.MarkDeviceModified();
+            return true;
         }
 
         /// <summary>In-place interleaved-pair RoPE over x [seq, heads*headDim] with
