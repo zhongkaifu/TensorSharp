@@ -862,6 +862,21 @@ namespace
             && (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && !tsg::bonsai_any_transform())
         {
             ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x);
+            // A short BF16 row's one-column product is a warp a row on ggml-cuda (launch_mul_mat_vec_f at v1.3.0: rows of 65
+            // to 512 values, one column, one channel), its reduction a warp's, where the product of several channels takes
+            // the block reduction: each row its own one-column product (the QSA indexer's projections of a 256-wide model
+            // had rounded apart and parted a near tie of its selection).
+            if (w->type == GGML_TYPE_BF16 && x->type == GGML_TYPE_F32 && w->ne[0] > 64 && w->ne[0] <= 512)
+            {
+                ggml_tensor* out = nullptr;
+                for (std::int64_t c = 0; c < x->ne[1]; ++c)
+                {
+                    ggml_tensor* part = tsg_mul_mat(g->ctx, w, ggml_view_2d(g->ctx, xc, x->ne[0], 1, xc->nb[1], static_cast<std::size_t>(c) * xc->nb[1]));
+                    if (prec != 0) ggml_prec_set_acc(part, static_cast<ggml_prec>(prec));
+                    out = out == nullptr ? part : ggml_concat(g->ctx, out, part, 1);
+                }
+                return out;
+            }
             ggml_tensor* r = tsg_mul_mat(g->ctx, w, ggml_reshape_3d(g->ctx, xc, x->ne[0], 1, x->ne[1]));
             if (prec != 0) ggml_prec_set_acc(r, static_cast<ggml_prec>(prec));
             return ggml_reshape_2d(g->ctx, r, r->ne[0], x->ne[1]);
@@ -1286,14 +1301,22 @@ namespace
     // ggml_lightning_indexer as plain ggml ops, for a backend with no kernel for the shape (ggml-cuda runs 128-wide keys
     // with 4, 32 or 64 heads only, and aborts on others): every head's q.k, ReLU, the heads summed by their prescaled
     // weights, plus the mask. q [E, H, T, S], k [E, 1, KV, S], w [H, T, 1, S], mask [KV, T, 1, S'] F16 -> [KV, T, 1, S].
-    ggml_tensor* lightning_indexer_explicit(ggml_context* ctx, ggml_tensor* q, ggml_tensor* k, ggml_tensor* w, ggml_tensor* mask)
+    // <paramref name="token_rows"/> (a row-invariant step, row_invariant): each token's H query rows their own product of
+    // the keys (the keys broadcast over the tokens), as the token's one-row step computes them: ggml-cuda takes its
+    // mat-vec for a few query rows, then tensor-core products (TF32 for F32, MMF up to 16 rows, cuBLAS with split K past
+    // it), so a verify window's scores had rounded apart from its rows' one-row steps (RTX 4090) and a near tie in a
+    // QSA selection then picked another block.
+    ggml_tensor* lightning_indexer_explicit(ggml_context* ctx, ggml_tensor* q, ggml_tensor* k, ggml_tensor* w, ggml_tensor* mask,
+                                            bool token_rows = false)
     {
         const std::int64_t E = q->ne[0], H = q->ne[1], T = q->ne[2], S = q->ne[3], KV = k->ne[2];
         ggml_tensor* keys = ggml_view_3d(ctx, k, E, KV, S, k->nb[2], k->nb[3], 0);                        // [E, KV, S]
         if (!ggml_is_contiguous(keys))
             keys = k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16 ? ggml_cont(ctx, keys) : ggml_cast(ctx, keys, GGML_TYPE_F32);
-        ggml_tensor* queries = ggml_reshape_3d(ctx, ggml_is_contiguous(q) ? q : ggml_cont(ctx, q), E, H * T, S);
-        ggml_tensor* scores = ggml_relu(ctx, tsg_mul_mat(ctx, keys, queries));                             // [KV, H*T, S]
+        ggml_tensor* qc = ggml_is_contiguous(q) ? q : ggml_cont(ctx, q);
+        ggml_tensor* scores = token_rows
+            ? ggml_relu(ctx, tsg_mul_mat(ctx, ggml_reshape_4d(ctx, keys, E, KV, 1, S), qc))                  // [KV, H, T, S]
+            : ggml_relu(ctx, tsg_mul_mat(ctx, keys, ggml_reshape_3d(ctx, qc, E, H * T, S)));               // [KV, H*T, S]
         scores = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, scores, KV, H, T, S), 1, 0, 2, 3));  // [H, KV, T, S]
         ggml_tensor* weights = ggml_reshape_4d(ctx, ggml_is_contiguous(w) ? w : ggml_cont(ctx, w), H, 1, T, S);
         ggml_tensor* summed = ggml_reshape_4d(ctx, tsg_mul_mat(ctx, scores, weights), KV, T, 1, S);        // [KV, T, 1, S]
@@ -2447,8 +2470,33 @@ namespace
 #endif
             ggml_tensor* li = ggml_lightning_indexer(ctx, src(0), src(1), src(2), src(3));
             ggml_backend_t backend = graph_backend(g);
-            return backend == nullptr || ggml_backend_supports_op(backend, li)
-                ? li : lightning_indexer_explicit(ctx, src(0), src(1), src(2), src(3));
+            if (backend != nullptr && !ggml_backend_supports_op(backend, li))
+                return lightning_indexer_explicit(ctx, src(0), src(1), src(2), src(3), row_invariant(g));
+            // A row-invariant step's tokens (row_invariant): ggml-cuda scores 4 heads of 128 a token at a time (its vector
+            // kernel) below 8 tokens and 8 tokens at a time from 8 (its tile kernel, which shares the keys across them and
+            // rounds a token otherwise; v1.3.0 lightning-indexer.cu, LIGHTNING_INDEXER_TILE_TOKENS): such a step scores its
+            // tokens 7 at a time, each as its one-row step does.
+            ggml_tensor *q = src(0), *w = src(2), *m = src(3);
+            constexpr std::int64_t kIndexerTokenRows = 7;
+            if (row_invariant(g) && g_backend_type == BACKEND_TYPE_CUDA && q->ne[0] == 128 && q->ne[1] == 4
+                && q->ne[2] > kIndexerTokenRows && decode_size(q->ne[2]) && m != nullptr && m->ne[1] == q->ne[2])
+            {
+                ggml_tensor* out = nullptr;
+                for (std::int64_t t = 0; t < q->ne[2]; t += kIndexerTokenRows)
+                {
+                    const std::int64_t n = std::min(kIndexerTokenRows, q->ne[2] - t);
+                    ggml_tensor* qt = ggml_view_4d(ctx, q, q->ne[0], q->ne[1], n, q->ne[3], q->nb[1], q->nb[2], q->nb[3],
+                                                   static_cast<std::size_t>(t) * q->nb[2]);
+                    ggml_tensor* wt = ggml_cont(ctx, ggml_view_4d(ctx, w, w->ne[0], n, w->ne[2], w->ne[3], w->nb[1], w->nb[2],
+                                                                  w->nb[3], static_cast<std::size_t>(t) * w->nb[1]));
+                    ggml_tensor* mt = ggml_cont(ctx, ggml_view_4d(ctx, m, m->ne[0], n, m->ne[2], m->ne[3], m->nb[1], m->nb[2],
+                                                                  m->nb[3], static_cast<std::size_t>(t) * m->nb[1]));
+                    ggml_tensor* part = ggml_lightning_indexer(ctx, ggml_is_contiguous(qt) ? qt : ggml_cont(ctx, qt), src(1), wt, mt);
+                    out = out == nullptr ? part : ggml_concat(ctx, out, part, 1);
+                }
+                return out;
+            }
+            return li;
         }
         case OP_TOP_K_MASK:
         {

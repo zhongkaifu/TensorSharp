@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 using TensorSharp;
 using TensorSharp.GGML;
@@ -117,8 +118,9 @@ public sealed class GgmlCudaRowInvariantOpsTests
         }
     }
 
-    /// <summary>Column j of a product of 2 to 16 columns is the product of column j alone, bit for bit, for rows of 1,024,
-    /// 2,048 and 4,096 values.</summary>
+    /// <summary>Column j of a product of 2 to 16 columns is the product of column j alone, bit for bit, for rows of 256 to
+    /// 4,096 values. (A BF16 row of 65 to 512 values is a warp a row in ggml-cuda's one-column product, which a window's
+    /// broadcast product does not take: such a window computes each row as its own product.)</summary>
     [GgmlTheory(BackendType.GgmlCuda)]
     [MemberData(nameof(Types))]
     public void ProductColumnsAreTheirOneColumnProducts(string name, int type, int blockValues, int blockBytes, int[] scaleOffsets)
@@ -126,7 +128,7 @@ public sealed class GgmlCudaRowInvariantOpsTests
         using var lane = new NetworkGraphTests.LaneContext(NetworkGraphTests.PinnedGgmlLane);
         using IDisposable invariant = RowInvariantGgmlCuda.On();
         var failures = new List<string>();
-        foreach (int k in new[] { 1024, 2048, 4096 })
+        foreach (int k in new[] { 256, 512, 1024, 2048, 4096 })
         {
             var rng = new Random(9100 + type * 7 + k);
             byte[] w = Weights(type, blockValues, blockBytes, scaleOffsets, rng, (long)k * M);
@@ -528,6 +530,109 @@ public sealed class GgmlCudaRowInvariantOpsTests
                 Assert.True(graph.Run(new[] { qi, mi }, new nint[] { (nint)qd, (nint)md },
                     new[] { q.LongLength * sizeof(float), mask.LongLength * sizeof(ushort) }),
                     GgmlBasicOps.LastNativeError());
+            }
+            return output;
+        }
+    }
+
+    /// <summary>A window's lightning-indexer scores (the QSA selection's: each query head's ReLU(q.k) summed by its weight, plus
+    /// the visibility mask) are each row's scores alone, bit for bit, for 2 to 16 query rows: with 2 heads (the explicit
+    /// products ggml-cuda runs for head counts its kernel has none for) and 4 (its kernel). The explicit products had taken
+    /// ggml-cuda's mat-vec for a row's 2 heads, TF32 MMF for up to 16 query rows and cuBLAS with split K past them, and a
+    /// verify window's near tie had then picked another block (RTX 4090, synthetic Qwen4Exp with QSA).</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public unsafe void IndexerScoreRowsAreTheirOneRowScores(int heads)
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        using IDisposable invariant = RowInvariantGgmlCuda.On();
+        const int dim = 128, keys = 512;
+        var rng = new Random(4400 + heads);
+        Half[] k = Activations(rng, dim * keys).Select(v => (Half)v).ToArray();
+        var failures = new List<string>();
+        foreach (int n in new[] { 2, 4, 8, 9, 16 })
+        {
+            float[] q = Activations(rng, dim * heads * n);
+            float[] w = Activations(rng, heads * n);
+            var mask = new Half[keys * n];
+            for (int r = 0; r < n; r++)
+                for (int c = 0; c < keys; c++)
+                    mask[r * keys + c] = c < keys - n + r + 1 ? (Half)0f : Half.NegativeInfinity;
+            float[] wide = Scores(q, w, mask, n);
+            int differ = 0;
+            for (int r = 0; r < n; r++)
+            {
+                float[] row = Scores(q.AsSpan(r * dim * heads, dim * heads).ToArray(), w.AsSpan(r * heads, heads).ToArray(),
+                    mask.AsSpan(r * keys, keys).ToArray(), 1);
+                if (!wide.AsSpan(r * keys, keys).SequenceEqual(row)) differ++;
+            }
+            if (differ > 0) failures.Add($"{heads} heads, {n} rows: {differ} rows apart");
+        }
+        _output.WriteLine($"{heads} heads: " + (failures.Count == 0 ? "every row its one-row scores" : string.Join("; ", failures)));
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+
+        float[] Scores(float[] q, float[] w, Half[] mask, int rows)
+        {
+            var output = new float[keys * rows];
+            using var graph = new GgmlGraph(64, replayable: true);
+            graph.MarkRowSteps();
+            int Input(int type, long bytes, params long[] shape) => graph.Leaf(GgmlLeafRole.Input, type, shape, nint.Zero, bytes);
+            int qi = Input(GgmlType.F32, q.LongLength * sizeof(float), dim, heads, rows, 1);
+            int ki = Input(GgmlType.F16, k.LongLength * sizeof(ushort), dim, 1, keys, 1);
+            int wi = Input(GgmlType.F32, w.LongLength * sizeof(float), heads, rows, 1, 1);
+            int mi = Input(GgmlType.F16, mask.LongLength * sizeof(ushort), keys, rows, 1, 1);
+            int li = graph.Op(GgmlGraphOp.LightningIndexer, stackalloc[] { qi, ki, wi, mi }, ReadOnlySpan<long>.Empty, ReadOnlySpan<float>.Empty);
+            fixed (float* qd = q, wd = w, od = output)
+            fixed (Half* kd = k, md = mask)
+            {
+                graph.Output(li, (nint)od, output.LongLength * sizeof(float));
+                Assert.True(graph.Run(new[] { qi, ki, wi, mi }, new nint[] { (nint)qd, (nint)kd, (nint)wd, (nint)md },
+                    new[] { q.LongLength * sizeof(float), k.LongLength * sizeof(ushort), w.LongLength * sizeof(float), mask.LongLength * sizeof(ushort) }),
+                    GgmlBasicOps.LastNativeError());
+            }
+            return output;
+        }
+    }
+
+    /// <summary>A window's top-k selections over wide rows (a QSA selection's blocks past 1,024: TensorSharp's top-k for
+    /// several rows) pick each row's own selection alone, ties included (scores from a few values, as ReLU'd scores tie at
+    /// zero): the same set of ids for 2 to 16 rows.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public unsafe void TopKRowsAreTheirOneRowTopK()
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Cuda);
+        using IDisposable invariant = RowInvariantGgmlCuda.On();
+        const int width = 2048, k = 64;
+        var rng = new Random(6060);
+        var failures = new List<string>();
+        foreach (int n in new[] { 2, 4, 8, 9, 16 })
+        {
+            var x = new float[width * n];
+            for (int i = 0; i < x.Length; i++) x[i] = rng.Next(4) == 0 ? 0.25f * rng.Next(6) : 0f;
+            float[] wide = TopK(x, n);
+            int differ = 0;
+            for (int r = 0; r < n; r++)
+            {
+                float[] row = TopK(x.AsSpan(r * width, width).ToArray(), 1);
+                if (!wide.AsSpan(r * k, k).ToArray().OrderBy(v => v).SequenceEqual(row.OrderBy(v => v))) differ++;
+            }
+            if (differ > 0) failures.Add($"{n} rows: {differ} rows pick other ids");
+        }
+        _output.WriteLine(failures.Count == 0 ? "every row its one-row selection" : string.Join("; ", failures));
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+
+        float[] TopK(float[] x, int rows)
+        {
+            var output = new float[k * rows];
+            using var graph = new GgmlGraph(64, replayable: true);
+            graph.MarkRowSteps();
+            int xi = graph.Leaf(GgmlLeafRole.Input, GgmlType.F32, new long[] { width, rows, 1, 1 }, nint.Zero, x.LongLength * sizeof(float));
+            int top = graph.Op(GgmlGraphOp.TopK, stackalloc[] { xi }, stackalloc long[] { k }, ReadOnlySpan<float>.Empty);
+            fixed (float* xd = x, od = output)
+            {
+                graph.Output(top, (nint)od, output.LongLength * sizeof(float));
+                Assert.True(graph.Run(new[] { xi }, new nint[] { (nint)xd }, new[] { x.LongLength * sizeof(float) }), GgmlBasicOps.LastNativeError());
             }
             return output;
         }
