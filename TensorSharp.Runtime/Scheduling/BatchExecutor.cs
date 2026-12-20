@@ -2795,7 +2795,7 @@ namespace TensorSharp.Runtime.Scheduling
                     continue;
                 }
                 // The forward that ends the prompt, or a decode row: the driver's next slot reads its outputs.
-                bool ends = sampled >= 0 || start + chunk.Length == seq.PromptTokens.Count;
+                bool ends = sampled >= 0 || start + chunk.Length == seq.PrefillTarget;
                 wantLogits[i] = ends && driver.NextNeedsLogits;
                 hidden[i] = ends && driver.NextNeedsHidden ? HiddenBuffer(seq) : null;
             }
@@ -2826,6 +2826,11 @@ namespace TensorSharp.Runtime.Scheduling
         {
             if (!SpeculationEnabledThisStep || _model is not IBatchedSpeculativeTarget
                 || _model is not ISpeculativeTarget { SpeculationProfitable: true } spec)
+                return null;
+            // A request preempted while it decoded computes its prompt and its output again: its drafter is not fed prompt
+            // rows that run past the prompt, and its first decode step catches the drafter up over the chunks it did not
+            // capture (CommitPromptFeatures' rule).
+            if (seq.RecomputedOutputTokens > 0)
                 return null;
             // The request's drafter state continues its conversation's before anything writes it.
             EnsureDraftContinuation(seq);
@@ -4785,7 +4790,7 @@ namespace TensorSharp.Runtime.Scheduling
         /// anything reads its logits or its state: not the prompt's last chunk, and not one that ends at a checkpoint
         /// boundary. A model may then skip the chunk's logits (<see cref="IModelArchitecture.ForwardPrompt(int[], bool)"/>).</summary>
         private static bool MorePromptFollows(SequenceState seq, int end)
-            => end < seq.PromptTokens.Count && !seq.IsPublicCheckpointBoundary(end);
+            => end < seq.PrefillTarget && !seq.IsPublicCheckpointBoundary(end);
 
         private int[] BuildPrefillChunk(SequenceState seq, ScheduledSequenceWork work)
         {
@@ -4821,7 +4826,7 @@ namespace TensorSharp.Runtime.Scheduling
         private void HintNextPrefillChunk(SequenceState seq, int width)
         {
             int nextStart = seq.NumComputedTokens + width;
-            int nextLen = Math.Min(width, seq.PromptTokens.Count - nextStart);
+            int nextLen = Math.Min(width, seq.PrefillTarget - nextStart);
             if (nextLen <= 0) return;
             var next = new int[nextLen];
             for (int i = 0; i < nextLen; i++)
