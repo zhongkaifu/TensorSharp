@@ -358,6 +358,16 @@ configurations; add `--spec` to enable their embedded heads. See the
 [Qwen4 model card](models/qwen4.md) for pinned downloads, CLI/server commands
 and validation scope.
 
+Speculation stays explicit for Qwen4: nothing turns it on by default.
+Measured on an RTX A5000 24 GB with `ggml_cuda` and the `UD-Q4_K_M` package,
+the embedded head with `--spec` raised single-stream decode at temperature 0
+from 96.6–97.4 to 111.1–112.5 tok/s (+15%, median of three runs over two
+launches; 1,885-token prompt, 512 output tokens, every routed expert resident).
+Prefill did not change beyond noise. Gains at temperature 1.0 are expected to
+be smaller and were not measured. The head's weights are about 0.59 GB in that
+package. The [Qwen4 model card](models/qwen4.md#speculative-decoding-and-validation-limits)
+has the details and limits.
+
 The historical `--mtp-spec`, `--no-mtp-spec`, `--mtp-draft`, `--mtp-pmin`,
 `--mtp-type` and `--mtp-draft-model` spellings (and the old `--spec-draft-model`,
 `--spec-draft-n-max` and `--spec-draft-conf-min` aliases) have been removed: each fails
