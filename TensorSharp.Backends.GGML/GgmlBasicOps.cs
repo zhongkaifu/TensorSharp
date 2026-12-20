@@ -1997,6 +1997,14 @@ namespace TensorSharp.GGML
             catch (EntryPointNotFoundException) { return 0; }
         }
 
+        /// <summary>Grouped streams that found no device room for a group's staging and streamed smaller groups (process
+        /// total).</summary>
+        public static long MoeGroupedStreamShrunk()
+        {
+            try { return GgmlNative.TSGgml_MoeGroupedStreamShrunk(); }
+            catch (EntryPointNotFoundException) { return 0; }
+        }
+
         /// <summary>Host bytes the host-expert streams hold page-locked on CUDA (process total): what a model gives back on
         /// dispose, before its memory goes.</summary>
         public static long HostPinnedBytes()
@@ -2261,6 +2269,8 @@ namespace TensorSharp.GGML
             /// <summary>A MoE-stream graph's memory plan finds no room: a span of up to 512 rows runs on the host, a wider one
             /// streams in smaller batches, without asking the device.</summary>
             StreamNoRoom = 7,
+            /// <summary>A grouped stream's group staging is not allocated: the stream takes smaller groups, down to one expert.</summary>
+            GroupedStagingAllocation = 8,
         }
 
         /// <summary>Test seam: the next <paramref name="count"/> checks of <paramref name="fault"/> fail as their allocation or

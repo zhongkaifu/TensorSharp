@@ -216,4 +216,53 @@ public sealed class HostExpertGroupedStreamTests
         _output.WriteLine($"type {type}, limit {limit}, route 0 dropped: relL2 {moved:E2}");
         Assert.True(moved > 20 * RoundingBound, $"dropping a route moved the output by relL2 {moved:E2} only");
     }
+
+    /// <summary>
+    /// A device with no room for a group's staging streams smaller groups, down to one expert, and computes what those
+    /// groups compute: the same routes and expert bytes in more, smaller uploads. It had failed the layer instead ("MoE grouped
+    /// stream: the device could not allocate the staging buffers"), so the step failed: Qwen4-35B-A3B UD-Q4_K_M at
+    /// MAX_CONTEXT=262144 with 12.4 GB of an A5000 free (every routed expert on the host) answered each ~1,900-token prompt
+    /// with HTTP 500, and v2026.12.07 aborted the server there (the PC Watch 16 GB repro). Only a device without room even for
+    /// one expert's stacks fails the layer, with the same message.
+    /// </summary>
+    [CudaTheory(GgmlBackend = BackendType.GgmlCuda)]
+    [InlineData(Q8_0)]
+    [InlineData(IQ2_XXS)]
+    public void AGroupWithoutRoomForItsStagingStreamsSmallerGroups(int type)
+    {
+        _ = GgmlGraphExecutor.For(GgmlBackendType.Cuda);
+        using var gate = new NativeStack(Stack(type, Hidden, Ff, Experts, 21));
+        using var up = new NativeStack(Stack(type, Hidden, Ff, Experts, 22));
+        using var down = new NativeStack(Stack(type, Ff, Hidden, Experts, 23));
+        var (x, ids, w) = Routes(24);
+        long perExpert = ((long)gate.Length + up.Length + down.Length) / Experts;
+        float[] whole = Run(type, gate, up, down, x, ids, w, 0f, -1);
+        float[] groupsOf2 = Run(type, gate, up, down, x, ids, w, 0f, perExpert * 2);
+        float[] groupsOf1 = Run(type, gate, up, down, x, ids, w, 0f, perExpert);
+
+        foreach ((int refusals, float[] expected, string name) in new[] { (2, groupsOf2, "groups of 8 -> 4 -> 2"), (3, groupsOf1, "groups of 8 -> 4 -> 2 -> 1") })
+        {
+            long calls = GgmlBasicOps.MoeGroupedStreamCalls(), shrunk = GgmlBasicOps.MoeGroupedStreamShrunk();
+            float[] grouped;
+            GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.GroupedStagingAllocation, refusals);
+            try { grouped = Run(type, gate, up, down, x, ids, w, 0f, perExpert * 8); }
+            finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.GroupedStagingAllocation, 0); }
+            Assert.Equal(calls + 1, GgmlBasicOps.MoeGroupedStreamCalls());
+            Assert.Equal(shrunk + 1, GgmlBasicOps.MoeGroupedStreamShrunk());
+            // The groups it fell back to, bit for bit, and so within the rounding of the whole-stack graph.
+            Assert.Equal(expected, grouped);
+            double rel = RelL2(grouped, whole);
+            _output.WriteLine($"type {type}, {name}: relL2 {rel:E2} against the whole-stack graph");
+            Assert.True(rel <= RoundingBound, $"{name}: relL2 {rel:E2} against the whole-stack graph");
+        }
+
+        // No room for even one expert's stacks: the layer fails, as it did before for any group.
+        GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.GroupedStagingAllocation, int.MaxValue);
+        try
+        {
+            var error = Assert.Throws<InvalidOperationException>(() => Run(type, gate, up, down, x, ids, w, 0f, perExpert * 8));
+            Assert.Contains("could not allocate the staging buffers", error.Message, StringComparison.Ordinal);
+        }
+        finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.GroupedStagingAllocation, 0); }
+    }
 }

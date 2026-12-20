@@ -1351,7 +1351,8 @@ namespace tsg
         kSeamFaultSwapSourceEvicted = 5,   // a tier swap's source pages read as not in memory (tier_adapt skips the swap)
         kSeamFaultPinnedUnavailable = 6,   // discrete Vulkan's pinned transfer memory is unavailable (the transfers wait)
         kSeamFaultStreamNoRoom = 7,     // a MoE-stream graph's memory plan finds no room (plan_moe_stream_memory)
-        kSeamFaultKinds = 8,
+        kSeamFaultGroupedStagingAlloc = 8,  // a grouped stream's group staging allocation fails (it takes smaller groups)
+        kSeamFaultKinds = 9,
     };
     bool host_moe_seam_fault(int kind);
     // The cold routes of a tiered prompt span (ids / weights / pad [cold_used, seq] from host_moe_split_hot_routes, x

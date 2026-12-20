@@ -588,6 +588,9 @@ namespace TensorSharp.Models
         /// the first request's prompt-tail checkpoint to be copied into there. Last, after every warm-up that resets
         /// the cache (a reset clears the graph cache).
         /// </summary>
+        /// <summary>The warm-up's decode step found no device memory and the load went on (tests and diagnostics).</summary>
+        internal bool WarmUpDecodeFoundNoRoom { get; private set; }
+
         private void WarmPooledSlot()
         {
             if (!SupportsUnifiedBatching || GraphUnsupportedReason() != null || _mesh.Stages > 1
@@ -613,7 +616,23 @@ namespace TensorSharp.Models
                             + "its headroom and a prompt step: none is kept, and the first request allocates its own slot.");
                         break;
                     }
-                    TryForwardUnified(new[] { key }, new[] { new[] { safeToken } }, new[] { 0 }, logits);
+                    // Its one decode row finding no graph memory is the same convenience lost, not a failed load: the device
+                    // was left nearly full by the placement (an explicit --n-cpu-moe that keeps too many experts, or free memory
+                    // a Windows driver reports for this process alone). Thrown here, it ended the server's start with an
+                    // unhandled exception (Qwen4-35B-A3B at MAX_CONTEXT=262144 with --n-cpu-moe 11 on a 24 GB A5000, 27 MB
+                    // free: "graph builder: failed to allocate the graph's compute memory", exit code 134). A dead backend
+                    // still ends the load (issue #226).
+                    try { TryForwardUnified(new[] { key }, new[] { new[] { safeToken } }, new[] { 0 }, logits); }
+                    catch (InvalidOperationException ex) when ((ex is DeviceMemoryExhaustedException || IsGraphAllocationFailure(ex))
+                                                               && !TryGetBackendFailure(out _))
+                    {
+                        Console.Error.WriteLine($"[{Config.Architecture}] WARNING: the warm-up's one-row decode step found no device "
+                            + $"memory ({ex.Message}); the warm-up stops there and the load goes on. The device is "
+                            + "nearly full: prompts run in narrower steps, and a request that still finds no room fails with this "
+                            + "error. Keep more experts on the host (--n-cpu-moe), lower MAX_CONTEXT, or free device memory.");
+                        WarmUpDecodeFoundNoRoom = true;
+                        break;
+                    }
                 }
             }
             finally
