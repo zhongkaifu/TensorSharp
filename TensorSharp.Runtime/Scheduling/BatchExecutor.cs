@@ -2177,10 +2177,12 @@ namespace TensorSharp.Runtime.Scheduling
                     UnifiedState.Reconcile(model, seq, held);
                     prepared.Add(work);
                 }
-                catch (SequenceSlotUnavailableException ex) when (seq.NumComputedTokens == 0)
+                catch (SequenceSlotUnavailableException ex) when (HasRunNothingOfItsOwn(seq))
                 {
-                    // The device holds no slot for a NEW request beside the running ones: nothing of it ran or is held, so
-                    // it waits for one of them to finish instead of failing.
+                    // The device holds no slot for a NEW request beside the running ones, or no room to grow the slot it
+                    // adopted at admission (a cached prefix, its conversation's finished slot) to its reservation: nothing of
+                    // it ran, so it waits for one of them to finish instead of failing. Its adopted slot goes back when it is
+                    // re-queued (DeferForSequenceSlot preempts it), and it adopts the cached prefix again when re-admitted.
                     LogSlotUnavailable(seq.RequestId, ex);
                     results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
                 }
@@ -2322,6 +2324,26 @@ namespace TensorSharp.Runtime.Scheduling
             List<SequenceStepResult> results)
         {
             bool canonical = _model is IBatchedSpeculativeTarget { CanonicalGreedyPrefillChunk: > 0 };
+            // Prompts alone (IUnifiedBatchModel.PromptStepsAloneChunk): each prompt chunk in a forward of its own, the decode
+            // tokens together in one more.
+            if (!canonical && model.PromptStepsAloneChunk > 0 && prepared.Count > 1 && prepared.Exists(w => w.IsPrefill))
+            {
+                var single = new List<ScheduledSequenceWork>(1) { prepared[0] };
+                var decodes = new List<ScheduledSequenceWork>(prepared.Count);
+                foreach (var work in prepared)
+                {
+                    if (skip?.Contains(work.Sequence.RequestId) == true) continue;
+                    if (!work.IsPrefill)
+                    {
+                        decodes.Add(work);
+                        continue;
+                    }
+                    single[0] = work;
+                    ForwardUnifiedWork(model, single, null, results);
+                }
+                if (decodes.Count > 0) ForwardUnifiedWork(model, decodes, null, results);
+                return;
+            }
             if (canonical && prepared.Count > 1)
             {
                 var single = new List<ScheduledSequenceWork>(1) { prepared[0] };
@@ -2900,6 +2922,16 @@ namespace TensorSharp.Runtime.Scheduling
                 ForwardElapsedTicks = ticks,
             });
         }
+
+        /// <summary>
+        /// Whether <paramref name="seq"/> has run nothing of its own yet: no output token, and its computed tokens are only what it
+        /// adopted at admission (<see cref="SequenceState.PrefixCacheReusedTokens"/>: a cached prefix, its conversation's
+        /// finished slot), none (a new request). Such a request can wait for a slot or for room to grow the one it adopted: it
+        /// loses nothing but the adoption, which it makes again. Only a new request waited: a request that had adopted the
+        /// server's cached shared prompt failed instead (HTTP 500), five concurrent Qwen4-35B-A3B requests on a full A5000 at once.
+        /// </summary>
+        internal static bool HasRunNothingOfItsOwn(SequenceState seq)
+            => seq.OutputTokens.Count == 0 && seq.NumComputedTokens <= seq.PrefixCacheReusedTokens;
 
         private void FailUnified(SequenceState seq, Exception ex, List<SequenceStepResult> results)
         {

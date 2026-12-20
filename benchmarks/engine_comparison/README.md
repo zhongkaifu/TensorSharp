@@ -240,12 +240,14 @@ code 2; check `results/logs/*.log`) instead of serving on another backend, and
 llama.cpp's `cpu` and `ggml_cpu` cells are the same engine configuration
 (`-ngl 0`), since llama.cpp has no pure-C# analogue.
 
-Sub-agent delegation is on by default in TensorSharp.Server.Host, so the
-harness always launches it with `--no-multi-agent`. Without that flag every
-TensorSharp request to a tool-capable model would carry five coordination tools
-(`spawn_agent`, `wait_agent`, `send_input`, `close_agent`, `list_agents`) and a
-coordination prompt that llama.cpp and vLLM never see, and prompt tokens, TTFT,
-output similarity and tool-call behaviour would not be like-for-like.
+TensorSharp.Server.Host gives an API request none of its own tools (sub-agents,
+skills, code execution, MCP servers) unless the request asks for them, and the
+harness also launches it with `--no-multi-agent`. Servers built before that rule
+(2026-12-19) offered delegation to every API request by default, so without the
+flag every TensorSharp request to a tool-capable model carried five coordination
+tools (`spawn_agent`, `wait_agent`, `send_input`, `close_agent`, `list_agents`) and
+a coordination prompt that llama.cpp and vLLM never see, and prompt tokens, TTFT,
+output similarity and tool-call behaviour were not like-for-like.
 
 ### MTP / NextN speculative decoding (`--mtp off | on | off,on`)
 
@@ -726,7 +728,8 @@ the reference is missing or invalid. See the
 comparison requirements and uncovered capabilities. Start the TensorSharp server
 with `--no-multi-agent` (or `TS_NO_MULTI_AGENT=1`): neither
 `validate_inference.py` nor `validate_deepseek41_tools.py` sends
-`"multi_agent": false`, and sub-agent delegation is on by default.
+`"multi_agent": false`, and servers built before 2026-12-19 offer sub-agent
+delegation to API requests by default.
 
 The sustained `decode`/`decode_8k` scenarios require the full requested output
 token budget and basic hash-table explanatory content. These checks reject

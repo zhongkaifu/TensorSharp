@@ -292,6 +292,51 @@ public sealed class UnifiedContractStandaloneTests : IDisposable
         Assert.Empty(model.LiveSlots);
     }
 
+    /// <summary>
+    /// A request that adopted a cached prefix at admission and finds no room to grow that slot to its reservation beside a
+    /// running request waits for it and is then served exactly; it had failed instead (only a request that had computed nothing
+    /// waited): five concurrent Qwen4-35B-A3B thinking requests on a 24 GB A5000 with every expert resident each cloned the
+    /// server's cached 3,357-token shared prompt, found no memory to grow it, and all failed with HTTP 500.
+    /// </summary>
+    [Fact]
+    public async Task ARequestThatAdoptedAPrefixWaitsForRoomInsteadOfFailing()
+    {
+        var model = new UnifiedOnlyOracle();
+        using var engine = new InferenceEngine(model, Configuration());
+        var seed = Request("seed", Tokens(40));
+        await Run(engine, seed);
+        var prefix = seed.PromptTokens.Concat(seed.OutputTokens).Take(seed.NumComputedTokens).ToList();
+
+        // A request runs; while it decodes, a request whose prompt extends the cached one arrives and adopts it, and its
+        // adopted slot has no room to grow while the running request holds a slot.
+        model.AdoptedSlotWaits = id => model.LiveSlots.Any(other => !string.Equals(other, id, StringComparison.Ordinal));
+        using var running = new ManualResetEventSlim(false);
+        using var submitted = new ManualResetEventSlim(false);
+        var runner = Request("runner", Tokens(24, 300), maxNew: 48, scope: "other");
+        model.BeforeForward = ids =>
+        {
+            if (ids.Contains("runner") && runner.OutputTokens.Count >= 2 && !submitted.IsSet)
+            {
+                running.Set();
+                submitted.Wait(TimeSpan.FromSeconds(10));
+            }
+        };
+        var runnerHandle = engine.SubmitRequest(runner);
+        Assert.True(running.Wait(TimeSpan.FromSeconds(10)), "the runner never decoded");
+        var adopter = Request("adopter", prefix.Concat(new[] { 101, 102, 103 }).ToList());
+        var adopterHandle = engine.SubmitRequest(adopter);
+        submitted.Set();
+
+        await Task.WhenAll(runnerHandle.Completion, adopterHandle.Completion).WaitAsync(TimeSpan.FromSeconds(20));
+        await engine.WhenStepSettledAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.True(model.AdoptedWaits > 0, "the adopter never adopted the cached prefix beside the running request");
+        Assert.Null(runner.Error);
+        Assert.Null(adopter.Error);
+        Assert.Equal(Expected(runner.PromptTokens, 48), runner.OutputTokens);
+        Assert.Equal(Expected(adopter.PromptTokens, 8), adopter.OutputTokens);
+        Assert.Empty(model.LiveSlots);
+    }
+
     [Fact]
     public async Task ACancelledRequestReleasesItsState()
     {
@@ -475,8 +520,24 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     {
         if (!_slots.TryGetValue(requestId, out OracleCache? slot))
             _slots[requestId] = slot = new OracleCache();
+        else if (!_prepared.Contains(requestId) && AdoptedSlotWaits?.Invoke(requestId) == true)
+        {
+            // A slot adopted at admission whose growth to the request's reservation finds no room: the request waits, as
+            // StandardDecoderModel.EnsureRoomForAdoptedGrowth makes it.
+            AdoptedWaits++;
+            throw new SequenceSlotUnavailableException($"no room to grow {requestId}'s adopted slot (fixture)");
+        }
+        _prepared.Add(requestId);
         return slot.Length;
     }
+
+    private readonly HashSet<string> _prepared = new(StringComparer.Ordinal);
+
+    /// <summary>Whether a request's slot adopted at admission (a materialized prefix) has no room to grow before its first step.</summary>
+    internal Func<string, bool>? AdoptedSlotWaits;
+
+    /// <summary>Adopted slots that waited (<see cref="AdoptedSlotWaits"/>).</summary>
+    internal int AdoptedWaits;
 
     public bool HasSequenceState(string requestId) => requestId != null && _slots.ContainsKey(requestId);
 
@@ -490,6 +551,7 @@ internal sealed class UnifiedOnlyOracle : IModelArchitecture, IUnifiedBatchModel
     public void ReleaseSequenceState(string requestId)
     {
         Released.Add(requestId);
+        _prepared.Remove(requestId);
         _slots.Remove(requestId);
         AfterRelease?.Invoke(requestId);
     }

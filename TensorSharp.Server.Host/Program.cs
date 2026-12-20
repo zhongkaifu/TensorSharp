@@ -211,7 +211,7 @@ if (SkillHostOptions.Parse(args).ListOnly)
 LogLevel resolvedLogLevel = LoggingSetup.ResolveMinimumLevel();
 string? configuredBackendInput = ServerOptionsBuilder.ReadConfiguredBackendInput(args);
 bool redisFlagsApplied, continuousBatchingFlagApplied, specFlagsApplied, qwenImageFlagsApplied,
-    kvCacheDtypeFlagApplied, moeCpuOffloadFlagsApplied, gpuDeviceFlagApplied, tensorParallelFlagsApplied,
+    kvCacheDtypeFlagApplied, maxContextFlagApplied, moeCpuOffloadFlagsApplied, gpuDeviceFlagApplied, tensorParallelFlagsApplied,
     promptAttentionFlagApplied, diffusionProductsFlagApplied;
 TensorSharp.Distributed.ModelParallelismOptions parallelism;
 TensorSharp.Models.DiffusionLoadOptions diffusionOptions;
@@ -251,6 +251,9 @@ try
     kvCacheDtypeFlagApplied = ServerOptionsBuilder.ApplyKvCacheDtypeCliFlag(args);
     // --nvfp4-prompt-activations: captured by every model made from here on.
     ServerOptionsBuilder.ApplyNvfp4PromptActivationsCliFlag(args);
+    // Translate --max-context into MAX_CONTEXT, the context window every model loader reads (the flag wins over an
+    // inherited value). Must run before the startup model is loaded.
+    maxContextFlagApplied = ServerOptionsBuilder.ApplyMaxContextCliFlag(args);
     // Translate --n-cpu-moe / --cpu-moe into MoeCpuOffloadConfig (or honor the
     // TS_N_CPU_MOE / TS_CPU_MOE env vars). Must run before the startup model is
     // loaded: weight residency is decided while preparing the quantized weights.
@@ -568,6 +571,15 @@ if (specFlagsApplied)
         startupLogger.LogWarning(LogEventIds.HostConfiguration, "{Warning}", inertSpeculation);
 }
 
+if (maxContextFlagApplied)
+{
+    startupLogger.LogInformation(LogEventIds.HostConfiguration,
+        "Context window configured via CLI: {Flag} {Tokens} (published as {Variable}; a hard limit, refused at load when the caches do not fit)",
+        TensorSharp.Models.ContextWindowOption.Flag,
+        Environment.GetEnvironmentVariable(TensorSharp.Models.ContextWindowOption.EnvironmentVariable),
+        TensorSharp.Models.ContextWindowOption.EnvironmentVariable);
+}
+
 if (gpuDeviceFlagApplied)
 {
     startupLogger.LogInformation(LogEventIds.HostConfiguration,
@@ -863,6 +875,16 @@ if (!hostingOptions.EmbeddingsEnabled)
         startupLogger.LogInformation(LogEventIds.HostConfiguration,
             "MCP servers: {Connected} of {Configured} connected, {Tools} tools offered",
             mcpHost.ToolCounts.Count, mcpHost.Servers.Count, mcpHost.Declarations.Count);
+
+    // Where the host's own tools apply, said once: an API request gets none of them unless it asks
+    // (SkillRequestPlan.Create's hostToolsOnRequestOnly), so an operator who turned them on is not left
+    // wondering why an OpenAI client never sees a skill.
+    if ((hostingOptions.SkillsEnabled && skillRegistry.Skills.Count > 0) || codeExecOptions.Enabled
+        || hostingOptions.MultiAgent.Enabled || mcpHost.Servers.Count > 0 || userMcp.On.Count > 0)
+        startupLogger.LogInformation(LogEventIds.HostConfiguration,
+            "Host tools (skills, code execution, sub-agents, MCP servers): offered to the Web UI's chat; " +
+            "requests on /v1/chat/completions, /v1/responses, /v1/messages and /api/chat/ollama get them only when they " +
+            "ask (\"skills\", \"skills_discovery\": true, \"multi_agent\": true, \"mcp_servers\")");
 }
 
 // Prepare the prompt Web UI conversations share after the container is live, before

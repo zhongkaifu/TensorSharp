@@ -495,6 +495,7 @@ namespace TensorSharp.Cli
             // next to a discrete NVIDIA one). Plumbed through the env var that
             // GgmlNative reads when the ggml_vulkan backend initializes.
             int? gpuDeviceOverride = null;
+            int? maxContextOverride = null;
             bool listGpus = false;
             var parallelismArgs = new List<string>();
             string systemPrompt = null;
@@ -738,6 +739,16 @@ namespace TensorSharp.Cli
                             if (!Nvfp4PromptActivationsConfig.TryParse(value, out Nvfp4PromptActivations activations))
                                 throw new ArgumentException(Nvfp4PromptActivationsConfig.Refusal(value));
                             Nvfp4PromptActivationsConfig.Set(activations);
+                            break;
+                        }
+                    case TensorSharp.Models.ContextWindowOption.Flag:
+                        {
+                            // Published as MAX_CONTEXT, the variable every loader reads, once the line is parsed (the
+                            // last one wins, a --config file's tokens coming first).
+                            string contextStr = args[++i];
+                            if (!TensorSharp.Models.ContextWindowOption.TryParse(contextStr, out int contextTokens))
+                                throw new ArgumentException(TensorSharp.Models.ContextWindowOption.InvalidValueMessage(contextStr));
+                            maxContextOverride = contextTokens;
                             break;
                         }
                     case "--kv-cache-dtype":
@@ -1089,6 +1100,16 @@ namespace TensorSharp.Cli
             // Draft-head compatibility depends on the loaded architecture and weights.
             // The model loader reports its specific limitation; TP alone does not
             // imply that a learned drafter (for example DSpark) is unavailable.
+
+            if (maxContextOverride.HasValue)
+            {
+                // The flag wins over an inherited MAX_CONTEXT; the loaders read the variable (ContextWindowOption).
+                Environment.SetEnvironmentVariable(TensorSharp.Models.ContextWindowOption.EnvironmentVariable,
+                    TensorSharp.Models.ContextWindowOption.Format(maxContextOverride.Value));
+                _log.LogInformation(LogEventIds.HostConfiguration,
+                    "Context window configured via CLI: {Flag} {Tokens}", TensorSharp.Models.ContextWindowOption.Flag,
+                    maxContextOverride.Value);
+            }
 
             if (gpuDeviceOverride.HasValue)
             {

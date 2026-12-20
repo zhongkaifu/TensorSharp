@@ -33,6 +33,11 @@ namespace TensorSharp.Models
         private protected void EnsureVerifyBuffers(DeviceGdnState state, int rows, GraphStep step, int sequence)
         {
             bool hadBuffers = state.SnapshotCapacity > 0;
+            // Buffers this state gave back (a retained slot's, ReleaseSpecBuffers; the device room's reclaim, ReleaseWindowBuffers):
+            // the steps traced over them are still in the graph cache, and on an executor that binds host addresses (ggml) a new
+            // buffer the allocator puts where a freed one was gives the slot's next verify window the signature of that window's
+            // cached plan, whose device copies of the freed buffers are gone.
+            bool released = state.TakeReleasedSpecBuffers();
             int capacity = step.InitialVerifySnapshotCapacity;
             if (capacity > rows && !hadBuffers)
             {
@@ -40,6 +45,7 @@ namespace TensorSharp.Models
                 try { allocated = state.EnsureSpecBuffers(rows, capacity); }
                 catch (OutOfMemoryException ex) { throw new VerifySnapshotReservationException(ex); }
                 if (allocated) DropCommitGraphs();
+                if (allocated && released) NoteGraphBindingsChanged();
                 return;
             }
             if (capacity == 0)
@@ -51,9 +57,13 @@ namespace TensorSharp.Models
             // DFlash request after four had ended copied through their freed buffers (CUDA error: invalid argument,
             // cudaMemcpy2DAsync). Any allocation drops the commit programs; they are rebuilt at the next commit.
             if (moved) DropCommitGraphs();
-            // First allocation cannot invalidate a graph's existing addresses. Keep other slots' plans, including
-            // warmed verify widths, when a new slot speculates for the first time.
-            if (hadBuffers && moved) NoteGraphBindingsChanged();
+            // A state's first buffers cannot invalidate a graph's existing addresses: other slots' plans, including warmed verify
+            // widths, stay when a new slot speculates for the first time. Buffers that move, or that come back after the state
+            // released its own, drop the plans that bound the old ones: on an A40, Qwen4-35B-A3B's next speculative request on a
+            // slot whose verify buffers had been given back ran its window through the cached plan's freed device copies (CUDA
+            // error: invalid argument in ggml_cuda_cpy's cudaMemcpyAsync, or an illegal memory access): with DFlash2 at three
+            // drafts on the second request, with the MTP head on later ones.
+            if (moved && (hadBuffers || released)) NoteGraphBindingsChanged();
         }
 
         /// <summary>The recurrence runs as program nodes over tensor-held states (every backend with a
@@ -370,9 +380,14 @@ namespace TensorSharp.Models
                     NoteBindingsChanged();
                     Free(Verify);
                     Verify = null;
+                    _releasedSpecBuffers = true;
                     return;
                 }
-                if (Verify != null || ConvHistory != null || SavedInputs != null) NoteBindingsChanged();
+                if (Verify != null || ConvHistory != null || SavedInputs != null)
+                {
+                    NoteBindingsChanged();
+                    _releasedSpecBuffers = true;
+                }
                 Free(Verify);
                 Free(ConvHistory);
                 Free(SavedInputs);
@@ -380,6 +395,17 @@ namespace TensorSharp.Models
                 ConvHistory = null;
                 SavedInputs = null;
                 SnapshotCapacity = 0;
+            }
+
+            private bool _releasedSpecBuffers;
+
+            /// <summary>Whether the state gave verify buffers back (<see cref="ReleaseSpecBuffers"/>) since the last call: the
+            /// next allocation then drops the plans traced over the freed ones (EnsureVerifyBuffers).</summary>
+            internal bool TakeReleasedSpecBuffers()
+            {
+                bool released = _releasedSpecBuffers;
+                _releasedSpecBuffers = false;
+                return released;
             }
 
             protected internal override long StateBytes

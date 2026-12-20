@@ -604,6 +604,16 @@ namespace TensorSharp.Cli
                     "CPUs: extra workers only wait at the pool's barriers (TS_CPU_MOE_THREADS env var overrides).",
                     "--cpu-moe-threads 12"),
             }),
+            ("Context window", new[]
+            {
+                new OptionHelp(TensorSharp.Models.ContextWindowOption.Flag + " <N>",
+                    "Context window to allocate, in tokens, overriding the length the GGUF advertises (llama.cpp's " +
+                    "--ctx-size). Set, it is a hard limit: honoured when the caches plus one prompt step fit, refused at " +
+                    "load with the numbers when they do not; a prompt that does not fit it is a configuration error. " +
+                    "Default: the advertised length as a ceiling, capped to what the devices hold after the weights " +
+                    "load. Wins over the MAX_CONTEXT env var, which means the same.",
+                    TensorSharp.Models.ContextWindowOption.Flag + " 32768"),
+            }),
             ("KV cache", new[]
             {
                 new OptionHelp("--kv-cache-dtype <t>",

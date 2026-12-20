@@ -403,6 +403,9 @@ namespace TensorSharp.Models.Graph
         /// <summary>The program carries <see cref="GraphProgram.BackendFusions"/>; before the first entry.</summary>
         public void MarkBackendFusions() => _b.MarkBackendFusions();
 
+        /// <summary>The program carries <see cref="GraphProgram.RowSteps"/>; before the first entry.</summary>
+        public void MarkRowSteps() => _b.MarkRowSteps();
+
         /// <summary>The recorded program (see <see cref="GraphProgramBuilder.ToProgram"/>).</summary>
         public GraphProgram ToProgram(bool replayable, bool reorder = false)
         {

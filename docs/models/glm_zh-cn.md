@@ -529,7 +529,7 @@ GLM-5.3-Flash 会话中都有一到两个因此失败。工具调用回来的形
 `<tool_call>NAME<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>`，
 每个参数一个 XML 元素（用 `tojson` 渲染的值会被解析回数字 / 数组 / 对象）。由于该系列
 会渲染工具声明并带有这个解析器，GLM 5.x（包括 GLM-5.3-Flash）可以使用 skills、代码工具
-（`--code-exec`），以及服务端的[子智能体委派](../multi_agent.md)（在对话路径上默认开启）。
+（`--code-exec`），以及服务端的[子智能体委派](../multi_agent.md)（在 Web UI 对话中默认开启，API 请求用 `multi_agent: true` 要求）。
 该系列没有发布任何委派相关的实测结果。
 
 生成遇到 `<|observation|>` 也会停止（即 GGUF 的 `tokenizer.ggml.eom_token_id`，

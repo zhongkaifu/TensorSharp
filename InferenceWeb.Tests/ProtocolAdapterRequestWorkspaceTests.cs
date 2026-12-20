@@ -118,12 +118,14 @@ public sealed class ProtocolAdapterRequestWorkspaceTests : IDisposable
             Assert.Contains("cannot be combined with tools", response);
     }
 
+    // An API request gets the host's code tools only when it asks for them ("skills_discovery": true, as for
+    // skills); see ApiRequestHostToolsTests for the requests that do not.
     private static string RequestBody(string protocol) => protocol switch
     {
         "openai-responses" =>
-            """{"model":"not-hosted.gguf","input":"fix it","stream":false,"store":false}""",
+            """{"model":"not-hosted.gguf","input":"fix it","stream":false,"store":false,"skills_discovery":true}""",
         "openai-chat" or "ollama-chat" =>
-            """{"model":"not-hosted.gguf","messages":[{"role":"user","content":"fix it"}],"stream":false}""",
+            """{"model":"not-hosted.gguf","messages":[{"role":"user","content":"fix it"}],"stream":false,"skills_discovery":true}""",
         _ => throw new ArgumentOutOfRangeException(nameof(protocol)),
     };
 

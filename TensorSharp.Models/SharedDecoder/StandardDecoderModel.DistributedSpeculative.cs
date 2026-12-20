@@ -92,6 +92,7 @@ namespace TensorSharp.Models
                 CaptureFinal = (flags & GraphVerifyFinal) != 0,
                 RecurrentSnapshots = (flags & GraphVerifySnapshots) != 0,
                 PromptChunks = MarksPromptChunks((flags & GraphVerifyPrompt) != 0 && !allRows, new[] { rows }),
+                RowSteps = RowStepOf(new[] { rows }, prompt: (flags & GraphVerifyPrompt) != 0 && !allRows),
             };
             Tensor hidden = EmbedForNode(tokens);
             InjectMedia(hidden, start);

@@ -6,6 +6,8 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
 
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Scheduling.PrefixCache;
@@ -278,6 +280,9 @@ namespace TensorSharp.Models
             RestorePrimaryCache();
             ForgetDeferredGraphs();
             _slots ??= new Dictionary<string, Slot>(StringComparer.Ordinal);
+            // A slot that exists before the request's first step is one it adopted at admission (a clone of a cached prefix, its
+            // conversation's finished slot): nothing of the request has run on it yet.
+            bool firstStep = _slotsPrepared?.Contains(requestId) != true;
             int reserve = Math.Min(_maxContextLength, reserveTokens);
             bool fitted = SizesSlotsToRoom;
             int required = fitted ? Math.Clamp(requiredTokens, 1, Math.Max(1, reserve)) : reserve;
@@ -296,7 +301,20 @@ namespace TensorSharp.Models
             if (!fitted)
             {
                 if (reserve > slot.Capacity && !TryMoveToPooledSlot(requestId, ref slot, reserve))
-                    EnsureSlotCapacity(slot, reserve, reservation: true);
+                {
+                    if (firstStep) EnsureRoomForAdoptedGrowth(requestId, slot, reserve);
+                    try { EnsureSlotCapacity(slot, reserve, reservation: true); }
+                    catch (InvalidOperationException ex) when (firstStep && IsGraphAllocationFailure(ex) && OtherRequestsHoldSlots(requestId))
+                    {
+                        // Its growth found no device memory even after the graph memory was freed (EnsureSlotCapacity): the
+                        // request has run nothing, its adopted slot is untouched, and a running request will give room back.
+                        AdoptedGrowthWaits++;
+                        throw new SequenceSlotUnavailableException(
+                            $"{Config.Architecture}: no device memory to grow {requestId}'s adopted slot to its reservation " +
+                            $"({slot.Capacity:N0} -> {reserve:N0} cells): {ex.Message}; it waits for a running request to finish.");
+                    }
+                }
+                (_slotsPrepared ??= new HashSet<string>(StringComparer.Ordinal)).Add(requestId);
                 return slot.Length;
             }
             // A slot the request adopted (a conversation's finished slot, a copy of a cached prefix) or a reservation not fitted
@@ -310,7 +328,46 @@ namespace TensorSharp.Models
             }
             _fittedReservations[requestId] = Math.Max(tried, reserve);
             if (required > slot.Capacity) EnsureSlotCapacity(slot, required, wanted: reserve);
+            (_slotsPrepared ??= new HashSet<string>(StringComparer.Ordinal)).Add(requestId);
             return slot.Length;
+        }
+
+        /// <summary>The requests whose slot was prepared for a step (<see cref="EnsureSequenceSlotHere"/>): a request not in it
+        /// that holds a slot adopted that slot at admission and has run nothing on it.</summary>
+        private HashSet<string> _slotsPrepared;
+
+        /// <summary>Adopted slots whose growth to the request's reservation waited for device memory (tests check the route).</summary>
+        internal int AdoptedGrowthWaits { get; private set; }
+
+        /// <summary>Whether a request other than <paramref name="requestId"/> holds a slot.</summary>
+        private bool OtherRequestsHoldSlots(string requestId)
+            => _slots != null && _slots.Keys.Any(id => !string.Equals(id, requestId, StringComparison.Ordinal));
+
+        /// <summary>
+        /// A request that adopted a slot at admission (a clone of a cached prefix, its conversation's finished slot) and grows it
+        /// to its reservation before its first step: where device memory admits slots (<see cref="AdmitsSlotsByDeviceMemory"/>)
+        /// and other requests hold slots, the grown caches must fit beside them as a new slot's must
+        /// (<see cref="EnsureDeviceRoomForSlot"/>), or the request waits (<see cref="SequenceSlotUnavailableException"/>, which
+        /// the scheduler re-queues). A lone request grows as before. Unchecked, the growth was made on a full device: five
+        /// concurrent Qwen4-35B-A3B thinking requests on a 24 GB A5000 with every expert resident each cloned the server's
+        /// 3,357-token shared prompt and grew it to 20K cells, the copies found no memory ("slot copy failed: graph builder:
+        /// failed to allocate the graph's compute memory"), and all five failed with HTTP 500.
+        /// </summary>
+        private void EnsureRoomForAdoptedGrowth(string requestId, Slot slot, int reserve)
+        {
+            if (!AdmitsSlotsByDeviceMemory || DeviceRoomManaged || !OtherRequestsHoldSlots(requestId)) return;
+            int capacity = (int)Math.Min(_maxContextLength, (reserve + (long)ReservationStepTokens - 1) / ReservationStepTokens * ReservationStepTokens);
+            // The grown caches while the adopted ones still stand (their rows are copied over, then they go); the states stay.
+            long deficit = _mesh.IsSingleDevice
+                ? (_slotStateBytes < 0 ? 0 : DeviceDeficit(_slotBytesPerToken * capacity + SlotMarginBytes + SpeculatingSlotExtraBytes()))
+                : SlotDeficit(capacity);
+            LogGgmlDeviceHoldings($"{requestId}'s adopted slot growth to {capacity:N0} cells ({deficit >> 20} MiB short)");
+            if (deficit <= 0) return;
+            AdoptedGrowthWaits++;
+            throw new SequenceSlotUnavailableException(string.Create(CultureInfo.InvariantCulture,
+                $"{Config.Architecture}: no device memory to grow {requestId}'s adopted slot to its reservation ({slot.Capacity:N0} -> " +
+                $"{capacity:N0} cells, {deficit / 1048576.0:F0} MB short beside the headroom" +
+                $"{(_slotDeficitDetail != null ? ": " + _slotDeficitDetail : "")}); {requestId} waits for a running request to finish."));
         }
 
         /// <summary>Reservations fitted to the device (tests: a request's later steps do not ask again).</summary>
@@ -408,6 +465,15 @@ namespace TensorSharp.Models
         /// a greedy step's head ends in a top-1 over each sequence's last row, read back as an id: a plain
         /// decode step had read back Qwen3.8's 248,320 logits (1 MB) and scanned them on the host.</summary>
         public bool SupportsUnifiedGreedyIds => GraphGreedyIds && !_rankGraphs && _mesh.Stages == 1 && !IsMultiNodePipeline;
+
+        /// <summary>With the row-invariant steps on (<see cref="RowInvariantSteps"/>), every prompt is computed alone in chunks
+        /// of <see cref="RowInvariantPromptChunk"/> tokens (<see cref="IUnifiedBatchModel.PromptStepsAloneChunk"/>): prompts
+        /// prefilled in one step, or a prompt's rows beside other requests' decode rows, rounded apart from the prompt run alone
+        /// (ggml-cuda's products take their tiles and splits by the step's rows), and the decode steps after them inherited it.</summary>
+        public int PromptStepsAloneChunk => RowInvariantSteps ? RowInvariantPromptChunk : 0;
+
+        /// <summary>The prompt chunk of the row-invariant steps (<see cref="PromptStepsAloneChunk"/>).</summary>
+        internal const int RowInvariantPromptChunk = 2048;
 
         public bool SupportsUnifiedGreedyPrefill => SupportsUnifiedGreedyIds && _mesh.IsSingleDevice
             && GraphExecutor?.Capabilities.GreedyPromptIds == true;

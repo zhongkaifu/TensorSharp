@@ -616,8 +616,9 @@ round trips or reasoning-plus-JSON combination.
 
 Because V4.1 renders tool declarations and parses DSML calls, it is also
 eligible for skills, the code tools (`--code-exec`) and, on the server,
-[sub-agent delegation](../multi_agent.md), which is on by default on the chat
-paths. No delegation results are published for V4.1.
+[sub-agent delegation](../multi_agent.md), which is on by default in the Web UI's
+chat (an API request asks for it with `multi_agent: true`). No delegation results are
+published for V4.1.
 
 For V4.1, reaching `TS_THINKING_BUDGET` emits the trained `</think>` token and
 continues the final answer within the original `max_tokens` limit. The default

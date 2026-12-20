@@ -715,6 +715,38 @@ public static class ServerOptionsBuilder
     }
 
     /// <summary>
+    /// Translate <c>--max-context &lt;N&gt;</c> into <c>MAX_CONTEXT</c>, the variable every model loader reads for the
+    /// context window (<see cref="TensorSharp.Models.ContextWindowOption"/>). The flag wins over an inherited value. Must run
+    /// before the startup model is loaded. Returns true when the flag was present.
+    /// </summary>
+    public static bool ApplyMaxContextCliFlag(string[] args)
+    {
+        if (ReadMaxContextCliFlag(args) is not { } tokens)
+            return false;
+        Environment.SetEnvironmentVariable(TensorSharp.Models.ContextWindowOption.EnvironmentVariable,
+            TensorSharp.Models.ContextWindowOption.Format(tokens));
+        return true;
+    }
+
+    /// <summary>The window the last <c>--max-context</c> in <paramref name="args"/> names (a --config file's tokens come
+    /// first, so the command line wins), or null without one. Throws <see cref="ArgumentException"/> for a value that is not
+    /// a positive number of tokens.</summary>
+    internal static int? ReadMaxContextCliFlag(string[]? args)
+    {
+        int? found = null;
+        for (int i = 0; args != null && i < args.Length; i++)
+        {
+            if (TryReadOption(args, ref i, TensorSharp.Models.ContextWindowOption.Flag, out string? value))
+            {
+                if (!TensorSharp.Models.ContextWindowOption.TryParse(value, out int tokens))
+                    throw new ArgumentException(TensorSharp.Models.ContextWindowOption.InvalidValueMessage(value));
+                found = tokens;
+            }
+        }
+        return found;
+    }
+
+    /// <summary>
     /// Translate <c>--nvfp4-prompt-activations &lt;fp4|q8&gt;</c> into the process-wide
     /// <see cref="TensorSharp.Models.Nvfp4PromptActivationsConfig"/>, which each model captures when it is made: how its
     /// NVFP4 prompt-row products quantize their activations. Last one wins. Returns true when the flag was present.
@@ -1640,6 +1672,11 @@ public static class ServerOptionsBuilder
             {
                 continue;
             }
+            // Consumed by ApplyMaxContextCliFlag(args) in the same earlier pass.
+            if (TryReadOption(args, ref i, TensorSharp.Models.ContextWindowOption.Flag, out _))
+            {
+                continue;
+            }
             // The MoE CPU offload flags are consumed by
             // ApplyMoeCpuOffloadCliFlags(args) in a separate earlier pass.
             if (TryReadOption(args, ref i, "--n-cpu-moe", out _) ||
@@ -1811,7 +1848,8 @@ public static class ServerOptionsBuilder
             "--qwen-image-vae", "--qwen-image-vl", "--qwen-image-mmproj", QwenImageVariantFlag.Flag,
             "--video-vae", "--video-text-encoder", "--video-dit2", "--audio-vae", "--video-upscaler", "--video-diffusion-vae",
             "--video-width", "--video-height", "--video-steps", "--video-mode",
-            "--kv-cache-dtype", TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName, "--gpu-device", "--list-gpus", "--help",
+            "--kv-cache-dtype", TensorSharp.Models.ContextWindowOption.Flag,
+            TensorSharp.Models.Nvfp4PromptActivationsConfig.OptionName, "--gpu-device", "--list-gpus", "--help",
             TensorSharp.Graph.PromptAttentionConfig.Flag, TensorSharp.Graph.DiffusionProductsConfig.Flag,
             "--tp", "--tp-node-id", "--tp-peers",
             "--upload-max-mb", "--upload-quota-mb", "--upload-ttl-hours",

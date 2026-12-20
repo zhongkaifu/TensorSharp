@@ -618,6 +618,31 @@ This trades away multi-row target verification and batched target decoding.
 The default fast paths can choose different greedy tokens as prefill chunk
 boundaries and verify widths change.
 
+**Recommendation for the embedded MTP head: keep `--spec` explicit.** Speculative
+decoding stays off unless the request asks for it. Add `--spec` for single-stream
+decoding at low temperature when the GPU has room for the head. On an RTX A5000
+with 24 GB, `ggml_cuda`, the Unsloth `UD-Q4_K_M` package (revision
+`3260a77d6f04ad2a5b227b1915b6a1d148140fad`) ran with every routed expert resident,
+the default context and `--no-skills --no-multi-agent`. Each request had a
+1,885-token prompt, 512 output tokens and temperature 0; each launch took the
+median of three runs, over two launches.
+
+| | decode tok/s | prefill tok/s |
+| --- | --- | --- |
+| `--spec` | 111.1 (108.9–114.3) and 112.5 (110.0–115.3) | 3,259–3,370 |
+| without | 96.6–97.4 | 3,105–3,351 |
+
+That is about +15% decode; prefill did not change beyond run-to-run noise.
+Sampled requests at temperature 1.0 accept fewer drafts, so the gain there is
+expected to be smaller; it was not measured.
+
+The head is the package's block 40. In `UD-Q4_K_M` its tensors total about
+0.59 GB (0.55 GB of them routed experts), and the head also keeps its own KV
+cells and verify buffers while it runs. Its total device footprint was not
+measured separately. The separately published `mtp-Qwen4-35B-A3B-Q8_0.gguf`
+sidecar is a different, larger file (2.0 GB). These measurements cover one GPU
+model and one quantization; they are not a default change.
+
 With the DFlash2 companion, paired greedy text tests matched the plain-decoding
 grades on both the M5 Pro (79 of 80 cases passed in each lane) and the RTX PRO
 4000 Blackwell (80 of 80). On the M5 Pro the code fixture increased from 39.2 to
