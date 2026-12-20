@@ -470,9 +470,10 @@ namespace TensorSharp.Models
         internal bool? CudaVerifyContiguousConvForTests { get; set; }
         internal int VerifyContiguousConvLayersForTests { get; private set; }
 
-        private readonly bool _cudaC1GdnDecode = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_GDN_C1_BATCH") == "1";
+        // Used only by qwen4exp on ggml_cuda (`this is Qwen4ExpRuntimeModel` below); Qwen4ExpCudaDecodeOptions has their defaults.
+        private readonly bool _cudaC1GdnDecode = Qwen4ExpCudaDecodeOptions.IsOn(Qwen4ExpCudaDecodeOptions.GdnC1Batch);
         private readonly bool _shareCudaGdnActivation = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_SHARE_GDN_ACTIVATION") == "1"
-            || Environment.GetEnvironmentVariable("TS_Q4E_CUDA_GDN_Q5_MATVEC") == "1";
+            || Qwen4ExpCudaDecodeOptions.IsOn(Qwen4ExpCudaDecodeOptions.GdnQ5Matvec);
         private readonly bool _cudaVerifyContiguousConv = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_VERIFY_CONTIGUOUS_CONV") == "1";
         private readonly bool _cudaPackedSoloVerify = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_PACKED_GDN_SOLO_VERIFY") == "1";
 

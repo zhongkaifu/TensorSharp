@@ -354,7 +354,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --backend cu
 | `--pdf <path>` | PDF 文档输入（单次推理模式）。文字型 PDF 会提取并内联完整文本层（页数上限由 `TS_PDF_MAX_PAGES` 控制）；扫描型 PDF 会栅格化为页面图像，并需要视觉模型（`--mmproj` 或内置视觉编码器）。`--input` 文本作为针对文档的指令。 |
 | `--mmproj <path\|none>` | 多模态投影器路径：mmproj GGUF；对 Gemma 4 家族也可以是保存视觉塔的 HuggingFace `.safetensors` 分片，用于没有发布 mmproj 的检查点（DiffusionGemma 的 `model-00011-of-00011.safetensors`）。safetensors 分片只提供图像输入。`none`（不区分大小写）不加载投影器，也跳过下面的查找，与服务端一致。未传 `--mmproj` 时，CLI 只在给出 `--image`、`--audio` 或 `--video` 时才到模型旁边查找配套投影器（视频既需要视觉投影器，也需要音频投影器），按各架构自己的文件名：Gemma 4 为 `gemma-4-mmproj-F16.gguf`；Qwen 3.5 系列为 `Qwen3.5-mmproj-F16.gguf`，Bonsai2 为 `Ternary-Bonsai-2-27B-mmproj-BF16.gguf` / `Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf`；Muse-Glimmer 为 `*mmproj*Muse*Glimmer*.gguf`；GLM-5.x 与 Qwen 3.8 Flash Next 为 `*mmproj*.gguf`；Mistral 3 为 `mistral3-mmproj.gguf` 或 `*mmproj*istral*.gguf`；Nemotron-H 为 `*Nemotron*mmproj*.gguf` 或 `*mmproj*Nemotron*.gguf`；DeepSeek V4.1 为 `deepseek41.vision.gguf`。Gemma 4 的 `.safetensors` 视觉分片从不自动识别。 |
 | `--chat-template-file <path>` | 用 Jinja 聊天模板替换 GGUF 的 `tokenizer.chat_template`，与 llama.cpp 的 `--chat-template-file` 相同：用于模型仓库里修正过的 `chat_template.jinja`，或没有模板的 GGUF。在模型加载前读取并解析；文件不存在、为空或无法解析属于配置错误（退出码 1）。对 TensorSharp 平时用自带渲染器的模型族（GPT-OSS、DeepSeek V4.1、MiniMax-M3、GLM-5.2/5.3、Nemotron-H、Hunyuan Dense、Mistral 3）同样生效。只有模板文本改变：输出解析器、工具调用格式和 BOS 处理仍沿用该模型族的。 |
-| `--max-tokens <N>` | 最大生成 token 数（默认：100） |
+| `--max-tokens <N>` | 最大生成 token 数。默认：无上限：生成直到模型自己结束或上下文窗口写满，也不设思考预算（`--test`、`--bench-kvcache`、`--multi-turn-test` 与 DiffusionGemma 的块数仍用 100） |
 | `--backend <type>` | 计算后端：`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan`。默认：**自动**，与服务端规则相同（[自动选择后端](#自动选择后端)）：macOS 上为 `ggml_metal`；其他平台在构建带 CUDA 且驱动报告可用的 CUDA 设备时为 `ggml_cuda`，否则为 `ggml_cpu`。启动日志写明所选后端及原因（`Backend: ggml_cuda (auto: CUDA device found: NVIDIA RTX A5000; --backend overrides)`）。 |
 | `--gpu-device <N>` | `ggml_vulkan` 后端使用的 Vulkan 设备索引，用于多 GPU 主机（例如同时装有 Intel 集成显卡和 NVIDIA 独立显卡的机器）。默认使用设备 0；可用 `--list-gpus` 查看索引。也可通过环境变量 `TS_GGML_VULKAN_DEVICE` 设置。 |
 | `--list-gpus` | 列出 ggml-vulkan 可见的 Vulkan 设备（索引 + 显卡名称）后退出 |
@@ -738,7 +738,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/s
 | `--cpu-moe` / `-cmoe` | `--n-cpu-moe all` 的简写。默认：关闭。环境变量：`TS_CPU_MOE`。 |
 | `--cpu-moe-threads <N>` | 主机侧专家矩阵乘的工作线程数。默认：在核数多于 8 的主机上取可用 CPU 并行度（`hardware_concurrency`，再受亲和性掩码与 cgroup CPU 配额约束）的一半，且上限为 64；3 到 8 个时取「全部减一」；2 个及以下取 1（GLM-5.x 的原生执行器——`glm-dsa`——在卸载专家后使用全部可用 CPU，在无 GPU 的运行中也是如此）。服务端还需要另一半来跑 Kestrel、调度器与加速器提交线程；把它设到接近配额会让吞吐直接崩塌而不是缓慢下降（95 CPU 配额下 64 线程 20.7 tok/s，71 线程只剩 8.2）。环境变量：`TS_CPU_MOE_THREADS`。 |
 | `--help` | 打印参数说明后退出（不带任何参数启动服务时也会显示） |
-| `--max-tokens <N>` | 最大生成 token 数：请求未携带上限时用它填充，请求要求更多时按它截断。对所有端点生效（Web UI 的 `/api/chat`、Ollama 的 `/api/chat/ollama` 与 `/api/generate`、`/v1/chat/completions`、`/v1/responses`）。默认：`20000`，此默认值只用于填充、不做截断。环境变量：`MAX_TOKENS`。 |
+| `--max-tokens <N>` | 最大生成 token 数：请求未携带上限时用它填充，请求要求更多时按它截断。对所有端点生效（Web UI 的 `/api/chat`、Ollama 的 `/api/chat/ollama` 与 `/api/generate`、`/v1/chat/completions`、`/v1/responses`）。默认：无上限：未携带上限的请求会一直生成，直到模型自己结束或上下文窗口写满，也不设思考预算（重复检测仍会终止循环），并且其 KV 随生成逐步预留而不是预先整块预留，因此这类请求可以并行运行。环境变量：`MAX_TOKENS`。 |
 | `--skills-dir <path>` | 扫描 Agent Skills 的目录。可重复；按给出的顺序扫描，最深三层；重名时先给出的目录优先。不传时，先使用从工作目录向上直到 Git 仓库根目录之间所有已存在的 `.agents/skills` 目录（离得近的优先；不在仓库内时只检查工作目录），再加上二进制文件旁的 `skills` 目录（不存在则创建）。二进制文件旁的这个 `skills` 目录也是 `POST /api/skills` 上传的技能落地之处；服务端始终最先扫描它，传入 `--skills-dir` 后也照样扫描，因此其中的技能在与任何其他目录重名时优先。显式给出的目录只取代 `.agents/skills` 这些默认值，个人/全局技能目录永远不会被自动加载。传入的路径不存在会在启动时报错。环境变量：`TS_SKILLS_DIR`（以路径分隔符分隔的列表）。 |
 | `--skill <name>` | 让某个技能对所有未自行指定技能的 Web UI 请求生效，以及对要求技能（`"skills_discovery": true`）但未自行点名的 API 请求生效。可重复。请求体里的 `skills` 数组会覆盖它。 |
 | `--list-skills` | 打印技能注册表——名称、描述、文件、告警与加载错误——然后退出。 |
@@ -889,7 +889,7 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 | 变量 | 说明 |
 |---|---|
 | `BACKEND` | 未传 `--backend` 时使用的默认计算后端（`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan`；默认：**自动**，见[自动选择后端](#自动选择后端)） |
-| `MAX_TOKENS` | 未传 `--max-tokens` 时的最大生成长度：请求未携带上限时用它填充，请求要求更多时按它截断（默认：`20000`，该默认值只填充、不截断） |
+| `MAX_TOKENS` | 未传 `--max-tokens` 时的最大生成长度：请求未携带上限时用它填充，请求要求更多时按它截断（默认：无上限：未携带上限的请求一直生成到结束或上下文窗口写满，也不设思考预算） |
 | `MAX_CONTEXT` | 要分配的上下文窗口，覆盖 GGUF 自报的长度（CLI 和服务端的 `--max-context N` 也设置它，同时给出时以参数为准）。设了它就是**硬上限**：缓存加一整个 `n_ubatch` 的计算图装得下就照办，装不下就带着具体数字拒绝加载。不设时，自报长度只是**上界**——权重加载完之后运行时会去问各设备实际还剩多少显存，按能装下的大小定上下文，并把选中的值打印出来。GLM-5.2 自报 1,048,576 token（约 93 GiB 的 KV）；在 3x RTX PRO 6000 上按层切分选到 342,272，`--tp 3` 选到 91,136，`--n-cpu-moe 30` 选到 646,400。在 `--backend cuda` 上，共享解码运行时（其上的每个模型族：Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next、Mistral 3、Hunyuan Dense）加载时不分配窗口：每个请求都在按它自己大小创建的 slot 里运行，所以 `MAX_CONTEXT` 是单个请求能达到的最长上下文；主缓存从 1,024 个单元起步（`TS_KV_INITIAL_TOKENS` 只能让它更小，不能更大） |
 | `TENSORSHARP_CUDA_DEVICE_BUDGET_MB` | `--backend cuda`：容量检查与分配器可使用的显存（MB）。未设置时读取独占显存：NVML（存在时才加载）约束 cuMemGetInfo——在 Windows（WDDM）上后者的总量包含共享系统内存，空闲量只计本进程；在 Windows 上，会超出独占显存的分配会先交还缓存块和已结束的会话，而不是溢出到共享内存。在 Linux 上，除非设置了该值，这一保护不启用。缺少 NVML 或 GPU 与其他进程共用时，可设为略低于独占显存。详见[环境变量矩阵](docs/env_var_feature_matrix_zh-cn.md)。 |
 | `VIDEO_SAMPLE_FPS` | 输入视频作为多模态提示词时每秒抽取的帧数；基于时间的抽帧（默认：`1`）。它与视频生成的输出参数 `--fps` 无关 |
@@ -951,7 +951,7 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 | `TS_MM_EMBEDDING_CACHE_MB` | 图像/音频嵌入缓存的字节预算（默认为主机内存的 1/64，限定在 512-4096 MB）。条目以媒体内容（SHA-256）为键，因此 API 客户端每轮重发同一张图片只编码一次；超出预算后淘汰没有被进行中提示引用的最近最少使用条目。 |
 | `TS_PREFIX_CHECKPOINTS_MAX` | 在所有会话共享的那段提示词末尾——系统提示词、工具、技能——保留多少个模型状态 checkpoint（默认 `4`）；每个**新**会话从其中一个的副本开始，因此只需重新 prefill 自己的那条消息。适用于 GGML 后端上的 Gemma 4，以及共享解码运行时上的 Qwen 3.5 / 3.6 / 3.8-27B 系列与 Qwen 3.8 Flash Next（只要其 slot 的递归状态可复制；多节点流水线除外）。一个提示在每个边界（系统指令、完整共享前缀）各发布一个；每个都持有该前缀的一份 K/V，Qwen 上还包括递归状态。`0` 关闭 checkpoint。 |
 | `TS_KV_INITIAL_TOKENS` | 缓存创建时（加载时的主缓存，以及每个按请求的 holder）在任何请求声明预算之前先分配多少 token 的 K/V。`0`（默认）沿用引擎策略：显式设置 `MAX_CONTEXT` 时取整个窗口，否则取后端默认值；在 `--backend cuda` 上，共享解码运行时的主缓存两种情况下都从一个新 slot 的大小（1,024 个单元）起步，因为每个请求都在自己的 slot 里运行。缓存仍会按需增长，因此内存受限的设备应把它设小——每个保留的 holder 都要按这个大小付费，主机副本与设备镜像各一份。 |
-| `TS_KV_GENERATION_RESERVE_MAX` | 限制单个请求预先保留的 K/V 中属于生成的那部分（提示词 + `max_new_tokens`）。不设它时，回复长度上限达到或超过上下文窗口，就会让每个请求预留整个窗口。超过上限后缓存按需增长。`0`（默认）表示不限制。 |
+| `TS_KV_GENERATION_RESERVE_MAX` | 限制单个请求预先保留的 K/V 中属于生成的那部分（提示词 + `max_new_tokens`）。不设它时，回复长度上限达到或超过上下文窗口，就会让每个请求预留整个窗口。超过上限后缓存按需增长。`0`（默认）表示不限制。没有输出上限的请求（请求与 `--max-tokens` 都未设置）无论此值如何，都只预留提示词加 4,096 个生成 token（若此值更小则用此值），并随生成逐步扩大（每次翻倍，至多增加 32,768）；设备放不下这份扩容时，它只扩到本步所需；连这也放不下时，它保留槽位等待；所有运行中的请求都在等待时，最年轻的请求被抢占，重新接纳后重新计算其提示词与已生成的输出。只有提示词加输出在设备上单独运行也放不下的请求才会失败，并给出具体数字。 |
 | `TS_KV_HOLDER_POOL_MAX` | 释放后的按请求 holder 最多可停放多少个以备复用，而不是直接释放（默认 `64`）。每个停放中的 holder 都占着它完整的 K/V 分配。 |
 | `TS_MLX_MLOCK_GGUF` | 默认 `1`，通过 `mlock(2)` 把 GGUF mmap 区域钉在物理内存，避免前向之间被换出。设为 `0` 关闭（适用于进程 `memlock` rlimit 太低、或希望让 OS 自行管理分页的情况）。仅 MLX 后端。 |
 | `TS_MLX_DEVICE_GREEDY` | MLX 默认启用。符合条件的贪心步骤在 Metal 上将每行 logits 归约为 token ID。设置 `TS_UNIFIED_GREEDY_PREFILL=1` 时，也可用于最后一个预填充分块。设为 `0` 可改用主机选词。 |

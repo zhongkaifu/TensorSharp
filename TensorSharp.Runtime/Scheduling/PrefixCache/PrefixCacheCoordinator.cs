@@ -472,7 +472,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
                     if (!donate && _plan.Mode != MaterializeMode.CloneEndState) return false;
                     int reservation = donate ? 0 : _cacheModel.ResolveCloneReservationTokens(payload.Key,
                         BatchExecutor.ResolvePrefillReservation(sequence.PromptTokens.Count, sequence.MaxNewTokens,
-                            _model.MaxContextLength, _options().KvGenerationReserveMax));
+                            _model.MaxContextLength, BatchExecutor.GenerationReserveCap(sequence, _options().KvGenerationReserveMax)));
                     if (!donate && !ReserveClone(payload.Key, length, reservation)) return false;
                     var materialize = new MaterializeRequest(donate ? MaterializeOp.Donate : MaterializeOp.Clone,
                         payload.Key, sequence.RequestId, payload.Footprint.Tokens, length, reservation,

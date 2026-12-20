@@ -1559,6 +1559,52 @@ public sealed class Qwen35RuntimeTests : IDisposable
     public void InterleavedDecodePlansKeepBothSlotAffinitiesOnMetal()
         => AssertInterleavedDecodePlanAffinities(BackendType.GgmlMetal);
 
+    /// <summary>The qwen4exp decode layouts that are on by default on ggml_cuda (TS_Q4E_CUDA_PACKED_HC_DECODE,
+    /// TS_Q4E_CUDA_PACKED_GDN_DECODE, TS_Q4E_CUDA_GDN_Q5_MATVEC, TS_Q4E_CUDA_GDN_C1_BATCH) leave every other Qwen3.5-family
+    /// model alone: with them unset and with them all 0 a lone sequence's prompt and decode answer bit for bit alike, nothing
+    /// is packed and no batched DeltaNet region serves a lone row.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("dense")]
+    [InlineData("moe")]
+    public void TheQwen4CudaDecodeLayoutsLeaveOtherQwen35FamilyModelsAlone(string variant)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F16, true);
+        using IDisposable defaults = RowInvariantGgmlCuda.Off();
+        using var env = new NativeEnvScope();
+        string path = Fixture(variant);
+        int[] prompt = Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray();
+
+        (List<float[]> Logits, int Packed, long Regions) Run(string? value)
+        {
+            foreach (string name in TensorSharp.Models.Qwen4ExpCudaDecodeOptions.All) env.Set(name, value);
+            using var model = Create(path, backend: BackendType.GgmlCuda);
+            var executor = Assert.IsType<TensorSharp.GGML.GgmlGraphExecutor>(model.GraphExecutorForTests);
+            var unified = (IUnifiedBatchModel)model;
+            var logits = new float[1][];
+            var trace = new List<float[]>();
+            unified.EnsureSequenceSlot("a", 128);
+            long before = executor.DeltaNetDecodeRegionsServed;
+            Assert.True(unified.TryForwardUnified(["a"], [prompt], [0], logits));
+            trace.Add((float[])logits[0].Clone());
+            for (int t = 0; t < 6; t++)
+            {
+                Assert.True(unified.TryForwardUnified(["a"], [[80 + t]], [prompt.Length + t], logits));
+                trace.Add((float[])logits[0].Clone());
+            }
+            return (trace, model.PackedRecurrentDecodePairsForTests, executor.DeltaNetDecodeRegionsServed - before);
+        }
+
+        var byDefault = Run(null);
+        var off = Run("0");
+        Assert.Equal(0, byDefault.Packed);
+        Assert.Equal(0L, byDefault.Regions);
+        Assert.Equal(off.Regions, byDefault.Regions);
+        Assert.Equal(off.Logits.Count, byDefault.Logits.Count);
+        for (int i = 0; i < off.Logits.Count; i++)
+            Assert.True(MemoryMarshal.AsBytes(off.Logits[i].AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(byDefault.Logits[i].AsSpan())),
+                $"{variant}: step {i} differs between the qwen4exp layouts unset and 0.");
+    }
+
     [GgmlFact(BackendType.GgmlCuda)]
     public void InterleavedDecodePlansKeepBothSlotAffinitiesOnCuda()
         => AssertInterleavedDecodePlanAffinities(BackendType.GgmlCuda);
@@ -3108,6 +3154,57 @@ public sealed class Qwen35RuntimeTests : IDisposable
         Assert.Equal(prompt.Length, unified.EnsureSequenceSlot("lone", 4096));
         Assert.True(model.SlotCapacityForTests("lone") >= 4096);
         Assert.Equal(1, model.AdoptedGrowthWaits);
+    }
+
+    /// <summary>A running request's slot growing to a larger reservation (a request without an output limit reserves a share at
+    /// a time and grows it as it generates, BatchExecutor.StepReservation) must fit beside the other requests' slots, as a new
+    /// or adopted slot must: on a full device it waits (SequenceSlotUnavailableException, which the executor turns into taking
+    /// a younger request's room or waiting) with its rows untouched, instead of failing with the growth's allocation error;
+    /// with room it grows; alone it grows whatever the device reads.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(BackendType.GgmlMetal)]
+    public void ARunningSlotWaitsForRoomToGrowOnMetal(BackendType backend) => AssertRunningSlotWaitsForRoomToGrow(backend);
+
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(BackendType.GgmlCuda)]
+    public void ARunningSlotWaitsForRoomToGrowOnCuda(BackendType backend) => AssertRunningSlotWaitsForRoomToGrow(backend);
+
+    private void AssertRunningSlotWaitsForRoomToGrow(BackendType backend)
+    {
+        KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
+        using var model = Create(Fixture("dense"), backend: backend);
+        const long gb = 1L << 30;
+        (long Free, long Total)? memory = (64 * gb, 64 * gb);
+        model.DeviceMemoryProbe = () => memory;
+        model.PooledSlotMoveDisabledForTests = true;
+        var unified = (IUnifiedBatchModel)model;
+        int[] prompt = Enumerable.Range(0, 20).Select(i => 40 + i % 7).ToArray();
+        Assert.Equal(0, unified.EnsureSequenceSlot("older", 64));
+        Assert.True(unified.TryForwardUnified(new[] { "older" }, new[] { new[] { 5, 6, 7 } }, new[] { 0 }, new float[1][]));
+        Assert.Equal(0, unified.EnsureSequenceSlot("growing", 64));
+        Assert.True(unified.TryForwardUnified(new[] { "growing" }, new[] { prompt }, new[] { 0 }, new float[1][]));
+        int held = model.SlotCapacityForTests("growing")!.Value;
+        Assert.True(held < 2048, $"the slot holds {held} cells");
+
+        // The device reads full: its growth to a larger share waits, the slot and its rows untouched.
+        memory = (1, 64 * gb);
+        Assert.Throws<TensorSharp.Runtime.Scheduling.SequenceSlotUnavailableException>(() => unified.EnsureSequenceSlot("growing", 2048));
+        Assert.Equal(1, model.RunningGrowthWaits);
+        Assert.Equal(held, model.SlotCapacityForTests("growing")!.Value);
+        Assert.True(unified.TryForwardUnified(new[] { "older" }, new[] { new[] { 8 } }, new[] { 3 }, new float[1][]),
+            "the other request is untouched by the wait");
+
+        // With room it grows, its rows kept.
+        memory = (64 * gb, 64 * gb);
+        Assert.Equal(prompt.Length, unified.EnsureSequenceSlot("growing", 2048));
+        Assert.True(model.SlotCapacityForTests("growing") >= 2048);
+
+        // Alone, a running slot grows whatever the device reads.
+        model.OnSequenceReleased("older");
+        memory = (1, 64 * gb);
+        Assert.Equal(prompt.Length, unified.EnsureSequenceSlot("growing", 4096));
+        Assert.True(model.SlotCapacityForTests("growing") >= 4096);
+        Assert.Equal(1, model.RunningGrowthWaits);
     }
 
     /// <summary>Memory claimed on the GGML device (<see cref="GpuMemoryBudget.Reserve"/>: a loaded vision tower's weights before

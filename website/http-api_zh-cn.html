@@ -32,7 +32,7 @@
   </table>
   </div>
   <div class="callout warn"><div class="ic">⚠️</div><p><strong>Ollama 聊天路径：</strong>兼容 Ollama 的聊天端点是 <code>POST /api/chat/ollama</code>，<em>不是</em> <code>/api/chat</code>；后者是 Web UI 的 SSE 端点。<code>/api/generate</code>、<code>/api/tags</code>、<code>/api/show</code> 与 <code>/api/version</code> 使用标准 Ollama 路径。</p></div>
-  <div class="callout note"><div class="ic">📌</div><p>启动时必须传入 <code>--model</code>；视觉 / 音频需要投影器时还要显式传入 <code>--mmproj</code>。请求必须指明该启动 GGUF 文件或其基名。<code>/api/models/load</code> 只能重新加载同一启动模型 / 投影器，不能加载任意路径，也不能给无模型进程添加模型。请求省略 <code>max_tokens</code> / <code>num_predict</code> / <code>max_output_tokens</code> 时，所有端点——Ollama、OpenAI 与 Web UI 一样——都回落到 <code>--max-tokens</code> / <code>MAX_TOKENS</code>（默认 <strong>20000</strong>）；用该参数或环境变量显式固定的值还会截断要求更多的请求。服务端没有旧式 <code>/v1/completions</code> 路由，也没有 <code>/v1/images/*</code> 路由。见<a href="server_zh-cn.html#start">可复制粘贴的服务器快速开始</a>。</p></div>
+  <div class="callout note"><div class="ic">📌</div><p>启动时必须传入 <code>--model</code>；视觉 / 音频需要投影器时还要显式传入 <code>--mmproj</code>。请求必须指明该启动 GGUF 文件或其基名。<code>/api/models/load</code> 只能重新加载同一启动模型 / 投影器，不能加载任意路径，也不能给无模型进程添加模型。请求省略 <code>max_tokens</code> / <code>num_predict</code> / <code>max_output_tokens</code> 时，所有端点——Ollama、OpenAI 与 Web UI 一样——都回落到 <code>--max-tokens</code> / <code>MAX_TOKENS</code>，两者都未设置时除上下文窗口外没有上限（也不设思考预算，KV 随生成逐步预留）；用该参数或环境变量设置的值还会截断要求更多的请求。服务端没有旧式 <code>/v1/completions</code> 路由，也没有 <code>/v1/images/*</code> 路由。见<a href="server_zh-cn.html#start">可复制粘贴的服务器快速开始</a>。</p></div>
   <div class="callout warn"><div class="ic">🔒</div><p>服务没有 API Key 身份验证或内置 TLS，并监听 <code>0.0.0.0:5000</code>。只应在可信网络中使用，或在前方部署带身份验证与 TLS 的反向代理。</p></div>
 
   <h2 id="embeddings">嵌入服务</h2>
@@ -455,7 +455,7 @@ curl -s http://localhost:5000/api/video-generate \
   <table>
     <thead><tr><th>参数</th><th>类型</th><th>默认</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td><code>num_predict</code></td><td>int</td><td><code>--max-tokens</code>（20000）</td><td>最大生成 token 数</td></tr>
+      <tr><td><code>num_predict</code></td><td>int</td><td><code>--max-tokens</code>，未设置则无上限（上下文窗口）</td><td>最大生成 token 数</td></tr>
       <tr><td><code>temperature</code></td><td>float</td><td>0.8</td><td>采样温度（0 = 贪心）</td></tr>
       <tr><td><code>top_k</code></td><td>int</td><td>40</td><td>Top-K 过滤（0 = 禁用）</td></tr>
       <tr><td><code>top_p</code></td><td>float</td><td>0.9</td><td>核采样阈值（1.0 = 禁用）</td></tr>
@@ -469,7 +469,7 @@ curl -s http://localhost:5000/api/video-generate \
   </table>
   </div>
   <h4>OpenAI 风格（顶层）</h4>
-  <p><code>max_tokens</code> 或 <code>max_completion_tokens</code>（省略时默认 <code>--max-tokens</code>，即 20000）、<code>temperature</code>、<code>top_p</code>、<code>presence_penalty</code>、<code>frequency_penalty</code>、<code>seed</code>、<code>stop</code>（字符串或数组），以及 <code>response_format</code>（<code>text</code> / <code>json_object</code> / <code>json_schema</code>）。在 OpenAI 规范之外，同一顶层还接受 <code>top_k</code>、<code>min_p</code>、<code>repeat_penalty</code>（或 <code>repetition_penalty</code>）与 <code>repeat_last_n</code>，默认值见上表；以及 <code>ignore_eos</code>（布尔值，默认 false）：遇到结束 token 也继续生成直到 <code>max_tokens</code>，用于定长基准测试，拼写与 vLLM、SGLang、llama.cpp 相同。惩罚只回看生成的 token，而 llama.cpp 还计入提示词最后 <code>repeat_last_n</code> 个 token，vLLM 计入整个提示词。</p>
+  <p><code>max_tokens</code> 或 <code>max_completion_tokens</code>（省略时默认 <code>--max-tokens</code>，未设置则无上限，即上下文窗口）、<code>temperature</code>、<code>top_p</code>、<code>presence_penalty</code>、<code>frequency_penalty</code>、<code>seed</code>、<code>stop</code>（字符串或数组），以及 <code>response_format</code>（<code>text</code> / <code>json_object</code> / <code>json_schema</code>）。在 OpenAI 规范之外，同一顶层还接受 <code>top_k</code>、<code>min_p</code>、<code>repeat_penalty</code>（或 <code>repetition_penalty</code>）与 <code>repeat_last_n</code>，默认值见上表；以及 <code>ignore_eos</code>（布尔值，默认 false）：遇到结束 token 也继续生成直到 <code>max_tokens</code>，用于定长基准测试，拼写与 vLLM、SGLang、llama.cpp 相同。惩罚只回看生成的 token，而 llama.cpp 还计入提示词最后 <code>repeat_last_n</code> 个 token，vLLM 计入整个提示词。</p>
 
   <h2 id="python">8 · Python 客户端示例</h2>
   <h4>使用 <code>requests</code>（Ollama 风格）</h4>

@@ -161,10 +161,11 @@ DIFFUSION_STEPS=48 DIFFUSION_MAX_BATCH=2 \
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ~/work/model/diffusiongemma-26B-A4B-it-Q4_K_M.gguf \
     --mmproj ~/work/model/model-00011-of-00011.safetensors --backend ggml_metal
 
-# 覆盖默认 token 预算（默认 20000）。它对每个端点都生效 —— Web UI、Ollama
-# 与 OpenAI —— 只要请求省略了 max_tokens / num_predict 就采用该值。一旦通过
-# --max-tokens（或 MAX_TOKENS）设置，它还会把要得更多的请求钳制到该值；
-# 内置的 20000 默认值不会钳制。
+# 设置默认 token 预算。不传 --max-tokens（或 MAX_TOKENS）时没有默认上限：
+# 省略 max_tokens / num_predict 的请求会一直生成，直到模型自己结束或上下文
+# 窗口写满，也不设思考预算，并随生成逐步预留 KV。传了 --max-tokens 后，
+# 它对每个端点（Web UI、Ollama、OpenAI 与 Anthropic）中省略上限的请求生效，
+# 并把要得更多的请求钳制到该值。
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ~/work/model/Qwen3.5-9B-Q8_0.gguf --backend ggml_metal --max-tokens 4096
 ```
 
@@ -694,6 +695,22 @@ data: {"id":"chatcmpl-...","object":"chat.completion.chunk",...,"choices":[{"ind
 llama.cpp 服务端、vLLM 与 DeepSeek API 返回的也是这些字段；OpenAI .NET 技术栈
 （Microsoft.Extensions.AI.OpenAI 10.4.0 及以后）把它们转换为 `TextReasoningContent`。
 之前轮次的推理内容以助手消息上的 `reasoning_content` 发回，模板会把它渲染到模型训练时看到它的位置。
+
+#### 推理可以持续多久
+
+- **没有输出上限**（请求未携带 `max_tokens` / `max_completion_tokens` / `num_predict`，且服务端启动时未设置
+  `--max-tokens` / `MAX_TOKENS`）：回复只受上下文窗口约束，推理也没有预算，模型想思考多久就思考多久，与
+  llama.cpp 服务端一致。重复检测仍会终止推理中的循环。
+- **有输出上限 N**（请求自己的，或服务端的 `--max-tokens`）：推理最多使用 N 的 **四分之三**（N 不小于 512
+  时；更小的 N 不设预算），答案始终保留四分之一。例如 `"max_tokens": 8000` 时，思考在 6,000 个 token 处停止，
+  尽管还剩 2,000 个——这就是推理会在你的 `max_tokens` 之前停止的原因。此时：
+  - 有训练过的闭合 token 的模型族（DeepSeek V4.1、Nemotron 3.5 / Omni、Qwen 3.5-3.8、GLM 5.x）会闭合推理，
+    并在 N 剩余的部分内作答，以 `stop` 结束（答案也写满时为 `length`）。
+  - 其他模型族在此结束该轮，`finish_reason: "length"`（Ollama 为 `done_reason: "length"`，Anthropic 为
+    `stop_reason: "max_tokens"`，Responses 为 `status: "incomplete"` 与 `max_output_tokens`），服务端日志记为
+    `thinking_budget`。
+- 请求自己更小的预算（Anthropic 的 `thinking.budget_tokens`）会降低该上限，服务端的 `TS_THINKING_BUDGET` 会取代它
+  （`0` 取消上限）。若希望模型思考更久，请调大 `max_tokens` 或不传它。
 
 在 JSON 语法从第一个 token 起生效的模型族上（即结构化输出说明中未列出的模型族），
 `response_format` 与 `reasoning_effort` 同时出现时关闭思考运行，服务端记录一次日志；
@@ -1424,7 +1441,7 @@ curl http://localhost:5000/v1/messages \
 | `cache_control` | 任意块上的提示缓存断点，与 OpenAI 路由相同。无论是否标记，前缀复用都会自动进行。 |
 | `tools` | 自定义工具：`name`、`description`、`input_schema`。Anthropic 定义的工具（`web_search_…`、`bash_…`、`text_editor_…`、`computer_…`、`code_execution_…` 等）无法在本地模型上运行，会被略去（记录日志）。 |
 | `tool_choice` | `{"type": "auto" \| "any" \| "tool" \| "none"}`，`tool` 需带 `name`，另有 `disable_parallel_tool_use`。校验与执行方式同 OpenAI 路由的 `tool_choice` 和 `parallel_tool_calls`：在会编译工具语法的家族（DeepSeek V4.1、MiniMax-M3、LFM3）上由语法约束；其他家族上 `any` / `tool` 只做校验、不强制（是否调用由模型决定）。`disable_parallel_tool_use` 在所有家族上最多返回第一个调用。 |
-| `thinking` | `{"type": "enabled", "budget_tokens": n}` 或 `{"type": "adaptive"}` 开启推理；`{"type": "disabled"}` 或不带该字段则关闭。在流水线能限制推理预算的家族上，`budget_tokens` 为推理上限。 |
+| `thinking` | `{"type": "enabled", "budget_tokens": n}` 或 `{"type": "adaptive"}` 开启推理；`{"type": "disabled"}` 或不带该字段则关闭。在流水线能限制推理预算的家族上，`budget_tokens` 为推理上限。不传它时推理最多使用 `max_tokens` 的四分之三，`budget_tokens` 只能把它调低（见[推理可以持续多久](#推理可以持续多久)）。 |
 | `stop_sequences` | 结束回复的字符串；命中的那一个在 `stop_sequence` 中返回。 |
 | `temperature`、`top_p`、`top_k` | 采样参数，与其他路由相同。也读取 TensorSharp 自己的字段（`min_p`、`repeat_penalty`、`presence_penalty`、`frequency_penalty`、`seed` 等）。 |
 | `stream` | Anthropic 事件流（见下文）。 |
@@ -2308,7 +2325,7 @@ camelCase 和 snake_case 两种拼写（两者同时出现时以 camelCase 为�
 
 | 参数               | 类型    | 默认值  | 描述                                   |
 | ------------------ | ------- | ------- | -------------------------------------- |
-| `num_predict`      | int     | `--max-tokens`（20000） | 生成的最大 token 数 |
+| `num_predict`      | int     | `--max-tokens`，未设置则无上限（上下文窗口） | 生成的最大 token 数 |
 | `temperature`      | float   | 0.8     | 采样温度（0 = 贪心）                   |
 | `top_k`            | int     | 40      | Top-K 过滤（0 = 关闭）                 |
 | `top_p`            | float   | 0.9     | 核采样阈值                             |
@@ -2332,7 +2349,7 @@ camelCase 和 snake_case 两种拼写（两者同时出现时以 camelCase 为�
 
 | 参数                | 类型        | 默认值  | 描述                                |
 | ------------------- | ----------- | ------- | ----------------------------------- |
-| `max_tokens`        | int         | `--max-tokens`（20000） | 生成的最大 token 数；同时接受 `max_completion_tokens`；只有设置了 `--max-tokens` 或 `MAX_TOKENS` 时才会被其钳制 |
+| `max_tokens`        | int         | `--max-tokens`，未设置则无上限（上下文窗口） | 生成的最大 token 数；同时接受 `max_completion_tokens`；只有设置了 `--max-tokens` 或 `MAX_TOKENS` 时才会被其钳制 |
 | `temperature`       | float       | 0.8     | 采样温度                            |
 | `top_p`             | float       | 0.9     | 核采样阈值                          |
 | `top_k`             | int         | 40      | 非标准：Top-K 过滤（0 = 关闭）      |

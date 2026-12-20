@@ -321,6 +321,9 @@ namespace TensorSharp.Runtime.Scheduling
             // capacity. Reject an impossible reservation before spending time on
             // a partial prefill that is guaranteed to stall at the boundary.
             long capacityTokens = (long)_pool.NumBlocks * _cfg.BlockSize;
+            // A request without an output limit asked for the room the window leaves, not for a number: a pool smaller than
+            // the window (TS_SCHED_NUM_BLOCKS) bounds it rather than refusing it.
+            seq.ClampOpenEndedGeneration(capacityTokens);
             long requestedTokens = (long)seq.PromptTokens.Count + seq.MaxNewTokens;
             if (requestedTokens > capacityTokens)
             {

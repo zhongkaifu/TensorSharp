@@ -252,15 +252,20 @@ public class SamplingPrecedenceTests : IDisposable
     }
 
     [Fact]
-    public void MaxTokens_UnpinnedDefaultDoesNotCapRequests()
+    public void MaxTokens_WithoutAFlagThereIsNoDefaultLimit()
     {
-        // Without --max-tokens / MAX_TOKENS the 20000 fallback is only a default,
-        // so a client asking for more is still served (unchanged behaviour).
+        // Without --max-tokens / MAX_TOKENS a request without a limit has none but the context window (the pipeline clamps
+        // UnboundedMaxTokens to the room the prompt leaves). The fallback was 20,000, and three quarters of it (15,000)
+        // capped a reasoning model's thinking where llama.cpp has no default limit (PC Watch, 2026-12-14).
         var options = ServerOptionsBuilder.Build(Array.Empty<string>(), _baseDir);
 
         Assert.False(options.MaxTokensPinned);
-        Assert.Equal(20000, options.ResolveMaxTokens(null));
-        Assert.Equal(50000, options.ResolveMaxTokens(50000));
+        Assert.Equal(0, options.DefaultMaxTokens);
+        Assert.Equal(ServerHostingOptions.UnboundedMaxTokens, options.ResolveMaxTokens(null));
+        Assert.Equal(ServerHostingOptions.UnboundedMaxTokens, options.ResolveMaxTokens(-1));   // Ollama's "unbounded"
+        Assert.True(ServerHostingOptions.IsUnbounded(options.ResolveMaxTokens(null)));
+        Assert.Equal(50000, options.ResolveMaxTokens(50000));    // a request's own limit stands
+        Assert.Equal(64, options.ResolveMaxTokens(64));
     }
 
     [Fact]

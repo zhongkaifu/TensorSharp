@@ -192,8 +192,33 @@ namespace TensorSharp.Runtime.Scheduling
         public int CacheBreakpointLimit { get; }
 
         public List<int> OutputTokens { get; }
-        public int MaxNewTokens { get; }
+        public int MaxNewTokens { get; private set; }
         public SamplingConfig SamplingConfig { get; }
+
+        /// <summary>
+        /// True when the request named no output limit and its host has none either, so <see cref="MaxNewTokens"/> is only
+        /// the room the context window (and the KV block pool, <see cref="ClampOpenEndedGeneration"/>) leaves. Such a request
+        /// reserves its K/V a step at a time as it generates (<c>BatchExecutor.ResolvePrefillReservation</c>), not its whole
+        /// budget up front: reserved whole, every request without a limit would hold a whole context's K/V, and concurrent
+        /// requests would run one at a time (five 20,000-token reservations on a 24 GB A5000 did, with a 20,000 default).
+        /// </summary>
+        public bool OpenEndedGeneration { get; init; }
+
+        /// <summary>The share reservation (tokens) the device last refused this open-ended request's slot growth: later steps
+        /// ask only for what they need (BatchExecutor) until their need passes it, then ask for the share again.</summary>
+        internal int RefusedOpenEndedReserve { get; set; }
+
+        /// <summary>An open-ended request's limit cut to <paramref name="capacityTokens"/> - its prompt (the KV block pool's
+        /// capacity, <c>TS_SCHED_NUM_BLOCKS</c>): its limit was only the room the window left, not a number the client asked
+        /// for, so a pool smaller than the window bounds it instead of refusing it. False when nothing changed.</summary>
+        internal bool ClampOpenEndedGeneration(long capacityTokens)
+        {
+            if (!OpenEndedGeneration) return false;
+            long room = capacityTokens - PromptTokens.Count;
+            if (room < 1 || room >= MaxNewTokens) return false;
+            MaxNewTokens = (int)room;
+            return true;
+        }
 
         /// <summary>Where this request's reasoning began and ended in its output, and what ended it, for its
         /// telemetry; null when its sampling follows no reasoning channel (<see cref="ReasoningPhase.For"/>).

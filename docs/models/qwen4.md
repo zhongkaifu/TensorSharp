@@ -413,78 +413,45 @@ media. The CLI accepts `--image`; the HTTP APIs accept image content parts and
 `video_url` sampled into frames. This model has no audio input or image/video
 generation path.
 
-### GPUs smaller than the model
+Three single-row decode layouts are on by default on `ggml_cuda` with one GPU.
+Set any of them to `0` to turn it off. No other backend and no other model
+family changes. On Unsloth's UD GGUFs only the first one applies.
 
-When the routed experts do not fit on the GPU (UD-Q4_K_M with a 262K context
-on a 16 GB card, for example), some of them run at host seams. The first launch
-and later launches place them differently:
+- `TS_Q4E_CUDA_PACKED_HC_DECODE` keeps adjacent Q8_0 hyper-connection down and
+  injection rows in the same weight binding and reads them with one product in
+  single-row decode. Unsloth's UD GGUFs store each pair together: UD-Q4_K_M binds
+  80 pairs.
+- `TS_Q4E_CUDA_PACKED_GDN_DECODE` combines the adjacent Gated DeltaNet Q5_K
+  QKV/gate rows and Q8_0 beta/alpha rows into two products. It applies only where
+  a file stores each pair in that order. The UD GGUFs order their tensors
+  alphabetically, so it binds none of them.
+- `TS_Q4E_CUDA_GDN_Q5_MATVEC` lets those two packed products share one Q8_1
+  activation. The kernel serves SM120 (Blackwell) only; elsewhere the two
+  products run as before.
 
-- **First launch.** With no routing profile for the model yet, whole layers keep
-  their experts on the GPU, as many as fit, and the other layers' routed experts
-  run on the host. A prompt step streams each host layer's routed experts to the
-  GPU. The run records how often each expert is routed, in
-  `~/.cache/tensorsharp/moe-routing` (`TENSORSHARP_MOE_PROFILE_DIR`).
-- **Later launches.** Once the profile covers the model, every layer keeps its
-  most-routed experts in GPU slots (the tiered plan), and at decode the host
-  computes the rest. In a prompt step the GPU computes the routes outside the
-  slots too. For each layer and step, `ggml_cuda` sends them through the
-  whole-stack stream (the routed experts copied from page-locked host memory)
-  or the prompt conveyor (each needed expert read from the file into pinned
-  staging, then copied), by the rates it measures. The stream must also fit in
-  GPU memory beside the slots at that moment; otherwise the conveyor takes the
-  step. `TS_HOST_MOE_PROMPT_COLD=device` keeps the conveyor, and
-  `TS_HOST_MOE_PROMPT_COLD=0` takes prompt steps off the slots (see the
-  [environment variable matrix](../env_var_feature_matrix.md)).
-- **Locking at load.** A later launch page-locks the tiered layers' expert
-  stacks while it loads, before it serves, so the first request streams at full
-  speed. It locks only the layers whose stream fits the room the serving
-  allocations will leave: the device's free memory at load less a 3 GiB reserve
-  for the step graphs and the KV cache's growth, the same reserve the placement
-  plan keeps. It also stops at the host pinning budget (60% of the memory limit;
-  `TS_HOST_MOE_PIN_MAX_MB`). The other layers' prompt steps take the conveyor
-  unless a step finds room to stream. On the tested driver, which copies the
-  locked pages of a read-only file mapping (about 0.5 s per GiB), locking took
-  7.5–8.5 s for this model's 18.8 GiB of stacks (40 of 40 layers), so the server
-  was ready 7–8 s later. With UD-Q4_K_XL and the 24 GB tiered plan on an A40,
-  it locked 19.9 GiB in 8.8–9.0 s, and the server was ready in 22–23 s instead
-  of 12–13 s. `TS_HOST_MOE_PROMPT_COLD=device` turns the choice and the locking
-  off.
+Both packing options keep the original quantized bytes. Other step shapes
+compute the separate products from the same weight binding. With UD-Q4_K_M and
+every expert resident, the hyper-connection packing raised decode from
+134.2–134.8 to 138.5–138.6 tok/s on an RTX 4090 (SM89) and from 97.1–98.3 to
+98.7 on an RTX A5000 (SM86). Prefill, a 14,475-token prompt, four requests at
+once and the greedy text of six 512-token answers were unchanged. Blackwell was
+not re-measured with these defaults.
 
-Measured on an RTX A5000 with 15,400 MiB left free (a 16 GB card, emulated by
-holding the rest of its memory), `ggml_cuda`, UD-Q4_K_M, 262,144-token context,
-`--cpu-moe-threads 7` on 8 CPUs, `--no-skills --no-multi-agent`. Each request
-was a 1,885-token prompt with 512 output tokens at temperature 0. "Ready" is
-the time from start to listening. The first request was the first after the
-launch. Prefill and decode cover the three requests after it on each of four
-launches (two for the whole-layer plan):
+`TS_Q4E_CUDA_GDN_C1_BATCH=1` runs a lone request's Gated DeltaNet decode
+convolutions and scans as one dispatch each, as several requests' steps already
+do. It stays opt-in. On the RTX 4090 it added 5% decode (140.9–142.1 tok/s
+alone, 145.1–145.6 with the packing), but with it on a 14,475-token prompt
+prefilled 13% slower, and steps beside four requests at once were refused
+compute memory on the 24 GB card. Each happened in 5 of 6 launches with it on
+and in none without. On the RTX A5000 it raised decode to 104.7–105.1 with the
+packing, with no refusal in the two launches that ran four requests at once. With
+`TS_GGML_ROW_INVARIANT_DECODE=1` a decode row keeps the verify windows' kernels,
+and the option has no effect.
 
-| Launch | Placement | Ready | First request TTFT | Prefill tok/s | Decode tok/s |
-|---|---|---|---|---|---|
-| First | Whole layers | 11–12 s | 10.2–10.5 s | 1,311–1,346 | 41.5–42.4 |
-| Later | Tiered, conveyor only (`TS_HOST_MOE_PROMPT_COLD=device`) | 11–13 s | 4.8–5.4 s | 478–534 | 51.9–54.0 |
-| Later | Tiered, chosen per layer and step (default) | 19–20 s | 2.0–2.1 s | 1,238–1,328 | 53.2–54.9 |
-
-The conveyor-only row was measured as the default before the choice existed
-(main at 281aa0ed2). With the choice, the stream measured about 16 GB/s end to
-end for a layer, from page-locked memory, and the conveyor about 5.4 GB/s:
-22–28 ms against 62–87 ms for a layer's cold experts. Counted with
-`TS_HOST_MOE_TIMING=1`, no layer locked at load found its stream without room at
-run time. With the same profile and the full 24 GB, a later launch was ready in
-20 s against 12 s; its first request took 2.1–2.2 s against 2.6–2.7 s, and it
-prefilled 1,741–1,773 tok/s against 1,292–1,504 with the conveyor only. The
-first launch's whole-layer plan locks each host layer's stacks during its first
-request instead, which is why that request took about 10 s.
-
-These startup options optimize ordinary GGUF decode on the tested Blackwell CUDA
-configuration. `TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` runs the Q8_0 shared expert
-alongside routed expert work in single-row decode with resident experts on one GPU.
-`TS_Q4E_CUDA_PACKED_HC_DECODE=1` keeps adjacent Q8_0
-hyper-connection down and injection rows in the same weight binding and reads
-them with one product in ordinary single-row decode.
-`TS_Q4E_CUDA_PACKED_GDN_DECODE=1` also combines the adjacent Gated DeltaNet
-Q5_K QKV/gate rows and Q8_0 beta/alpha rows into two products for single-row
-decode. Both packing options keep the original quantized bytes. Other step
-shapes compute the separate products from the same weight binding.
+`TS_GGML_CUDA_SHARED_EXPERT_OVERLAP=1` runs the Q8_0 shared expert alongside
+routed expert work in single-row decode with resident experts on one GPU. It
+and the options below stay opt-in: they were measured on a Blackwell CUDA
+configuration, and several of their kernels serve SM120 only.
 
 `TS_Q4E_CUDA_THIN_Q6_HC_UP=1` lets the GGML CUDA executor process two output
 rows per warp in each qualifying single-row Q6_K hyper-connection up projection
@@ -496,9 +463,11 @@ routed-expert down projection with its ordered reduction on SM120 for one or two
 decode rows. It preserves the original MMVQ quantization and expert sum order.
 
 `TS_Q4E_CUDA_SHARE_GDN_ACTIVATION=1` lets a compatible packed Q5_K QKV/gate
-projection and packed Q8_0 beta/alpha projection share one Q8_1 activation.
-It requires packed recurrent projections and one decode row on SM120. The
-shared activation is an independent option for measuring this projection shape.
+projection and packed Q8_0 beta/alpha projection share one Q8_1 activation
+without the specialized Q5_K matvec that `TS_Q4E_CUDA_GDN_Q5_MATVEC` (on by
+default) adds. It requires packed recurrent projections and one decode row on
+SM120. The shared activation is an independent option for measuring this
+projection shape.
 `TS_GGML_CUDA_CAPTURE_BATCHED_DECODE=1` requests whole-forward capture for
 eligible one-token-per-request CUDA batches. Capture uses the warmed plan's
 actual KV and recurrent-state bindings. It is independent of the decode overlay.
@@ -508,8 +477,8 @@ hyper-connection options on and off
 in both orders increased single-stream decode by 5.4–5.7% at 87 input tokens
 and 4.9% at 4,119. The fixed output prefixes matched in all 12 pairs. The
 [ordinary decode overlay](../../config/local/qwen4-35b-a3b-cuda-plain-decode.json)
-enables the packed projections, shared-expert overlap and shape-specific kernels
-for GGUF inference. The earlier single-row kernels and packing changes raised
+enables the shared-expert overlap, the C1 batch and shape-specific kernels for
+GGUF inference; the packed projections it used to set are now the default. The earlier single-row kernels and packing changes raised
 decode from 105.9 to 116.3 tok/s at 4K input and from 102.3 to 110.4 tok/s at
 64K input in paired F16 KV runs with 512 output tokens. Each pair produced
 identical output bytes.
@@ -596,6 +565,68 @@ through its existing backend; its memory and cache preferences remain independen
 The architecture registers `cpu`, `cuda`, `ggml_cpu`, `ggml_metal`, `ggml_cuda`
 and `ggml_vulkan`; `mlx` is refused. Recorded Qwen4 model validation below
 covers GGML Metal, GGML CUDA and Direct CUDA, rather than every registered backend.
+
+### GPUs smaller than the model
+
+When the routed experts do not fit on the GPU (UD-Q4_K_M with a 262K context
+on a 16 GB card, for example), some of them run at host seams. The first launch
+and later launches place them differently:
+
+- **First launch.** With no routing profile for the model yet, whole layers keep
+  their experts on the GPU, as many as fit, and the other layers' routed experts
+  run on the host. A prompt step streams each host layer's routed experts to the
+  GPU. The run records how often each expert is routed, in
+  `~/.cache/tensorsharp/moe-routing` (`TENSORSHARP_MOE_PROFILE_DIR`).
+- **Later launches.** Once the profile covers the model, every layer keeps its
+  most-routed experts in GPU slots (the tiered plan), and at decode the host
+  computes the rest. In a prompt step the GPU computes the routes outside the
+  slots too. For each layer and step, `ggml_cuda` sends them through the
+  whole-stack stream (the routed experts copied from page-locked host memory)
+  or the prompt conveyor (each needed expert read from the file into pinned
+  staging, then copied), by the rates it measures. The stream must also fit in
+  GPU memory beside the slots at that moment; otherwise the conveyor takes the
+  step. `TS_HOST_MOE_PROMPT_COLD=device` keeps the conveyor, and
+  `TS_HOST_MOE_PROMPT_COLD=0` takes prompt steps off the slots (see the
+  [environment variable matrix](../env_var_feature_matrix.md)).
+- **Locking at load.** A later launch page-locks the tiered layers' expert
+  stacks while it loads, before it serves, so the first request streams at full
+  speed. It locks only the layers whose stream fits the room the serving
+  allocations will leave: the device's free memory at load less a 3 GiB reserve
+  for the step graphs and the KV cache's growth, the same reserve the placement
+  plan keeps. It also stops at the host pinning budget (60% of the memory limit;
+  `TS_HOST_MOE_PIN_MAX_MB`). The other layers' prompt steps take the conveyor
+  unless a step finds room to stream. On the tested driver, which copies the
+  locked pages of a read-only file mapping (about 0.5 s per GiB), locking took
+  7.5–8.5 s for this model's 18.8 GiB of stacks (40 of 40 layers), so the server
+  was ready 7–8 s later. With UD-Q4_K_XL and the 24 GB tiered plan on an A40,
+  it locked 19.9 GiB in 8.8–9.0 s, and the server was ready in 22–23 s instead
+  of 12–13 s. `TS_HOST_MOE_PROMPT_COLD=device` turns the choice and the locking
+  off.
+
+Measured on an RTX A5000 with 15,400 MiB left free (a 16 GB card, emulated by
+holding the rest of its memory), `ggml_cuda`, UD-Q4_K_M, 262,144-token context,
+`--cpu-moe-threads 7` on 8 CPUs, `--no-skills --no-multi-agent`. Each request
+was a 1,885-token prompt with 512 output tokens at temperature 0. "Ready" is
+the time from start to listening. The first request was the first after the
+launch. Prefill and decode cover the three requests after it on each of four
+launches (two for the whole-layer plan):
+
+| Launch | Placement | Ready | First request TTFT | Prefill tok/s | Decode tok/s |
+|---|---|---|---|---|---|
+| First | Whole layers | 11–12 s | 10.2–10.5 s | 1,311–1,346 | 41.5–42.4 |
+| Later | Tiered, conveyor only (`TS_HOST_MOE_PROMPT_COLD=device`) | 11–13 s | 4.8–5.4 s | 478–534 | 51.9–54.0 |
+| Later | Tiered, chosen per layer and step (default) | 19–20 s | 2.0–2.1 s | 1,238–1,328 | 53.2–54.9 |
+
+The conveyor-only row was measured as the default before the choice existed
+(main at 281aa0ed2). With the choice, the stream measured about 16 GB/s end to
+end for a layer, from page-locked memory, and the conveyor about 5.4 GB/s:
+22–28 ms against 62–87 ms for a layer's cold experts. Counted with
+`TS_HOST_MOE_TIMING=1`, no layer locked at load found its stream without room at
+run time. With the same profile and the full 24 GB, a later launch was ready in
+20 s against 12 s; its first request took 2.1–2.2 s against 2.6–2.7 s, and it
+prefilled 1,741–1,773 tok/s against 1,292–1,504 with the conveyor only. The
+first launch's whole-layer plan locks each host layer's stacks during its first
+request instead, which is why that request took about 10 s.
 
 ## Architecture and execution
 

@@ -200,7 +200,9 @@ namespace TensorSharp.Server.Host.Hosting
             {
                 new OptionHelp("--max-tokens <N>",
                     "Maximum tokens to generate per request: fills in when the request omits a limit, and caps a " +
-                    "request that asks for more. Default: 20000, uncapped (MAX_TOKENS env var overrides).",
+                    "request that asks for more. Default: none: a request without a limit runs until the model ends it " +
+                    "or the context window is full, with no thinking budget, and reserves its KV as it generates " +
+                    "(MAX_TOKENS env var sets it as this flag does).",
                     "--max-tokens 4096"),
                 new OptionHelp("--temperature <f>",
                     "Sampling temperature; 0 = greedy. Default: 0.8 (TENSORSHARP_TEMPERATURE env var).",
