@@ -2188,24 +2188,57 @@ namespace TensorSharp.GGML
         /// <summary>Process totals of the tiered prompt spans' choice between the whole-stack stream and the prompt conveyor
         /// (TSGgml_MoePromptStreamChoiceCounters; TS_HOST_MOE_PROMPT_COLD unset, ggml_cuda): spans the choice saw, spans the
         /// stream computed, spans the conveyor computed, stream choices whose memory plan found no room, stream choices whose
-        /// stacks could not be page-locked. Monotonic.</summary>
+        /// stacks could not be page-locked, bytes the streamed spans page-locked themselves. Monotonic.</summary>
         public static unsafe long[] MoePromptStreamChoiceCounters()
         {
-            var values = new long[5];
+            var values = new long[6];
             fixed (long* p = values)
                 GgmlNative.TSGgml_MoePromptStreamChoiceCounters(p, values.Length);
             return values;
         }
 
         /// <summary>The calling thread's device's measured rates of that choice (TSGgml_MoePromptStreamRates): the stream's and
-        /// the conveyor's nanoseconds per byte (0 until measured), and the calls each has timed (a rate counts from the
-        /// second).</summary>
-        public static unsafe (double StreamNsPerByte, double ColdNsPerByte, int StreamCalls, int ColdCalls) MoePromptStreamRates()
+        /// the conveyor's nanoseconds per byte (0 until measured), the calls each has timed (a rate counts from the second), and
+        /// the path of the first span since the rates were last set or cleared (1 the stream, 2 the conveyor, 0 none).</summary>
+        public static unsafe (double StreamNsPerByte, double ColdNsPerByte, int StreamCalls, int ColdCalls, int FirstPath) MoePromptStreamRates()
         {
-            double* values = stackalloc double[4];
-            if (GgmlNative.TSGgml_MoePromptStreamRates(values, 4) < 4) return default;
-            return (values[0], values[1], (int)values[2], (int)values[3]);
+            double* values = stackalloc double[5];
+            if (GgmlNative.TSGgml_MoePromptStreamRates(values, 5) < 5) return default;
+            return (values[0], values[1], (int)values[2], (int)values[3], (int)values[4]);
         }
+
+        /// <summary>What <see cref="MoeTierStreamPrelock"/> did with one tiered layer's stacks.</summary>
+        public enum MoeTierStreamPrelockResult
+        {
+            /// <summary>An error; <see cref="LastNativeError"/> says which.</summary>
+            Error = -1,
+            /// <summary>Not applicable: no tier, not ggml_cuda, the choice forced off, a mesh.</summary>
+            NotApplicable = 0,
+            /// <summary>The stacks are page-locked for the layer's prompt spans' stream.</summary>
+            Locked = 1,
+            /// <summary>The stream graph does not fit the device's room now: nothing locked.</summary>
+            DoesNotFit = 2,
+            /// <summary>The stacks could not be locked (the pin budget, or the driver refused).</summary>
+            NotLocked = 3,
+        }
+
+        /// <summary>Load-time page-locking for a tiered layer's prompt-span stream (TSGgml_MoeTierStreamPrelock): plans the
+        /// stream graph a span of <paramref name="rows"/> rows builds over the layer's stacks against the device's room now, and
+        /// where it fits locks the stacks. Returns the result with the bytes newly locked and the plan's required, free and
+        /// reusable bytes.</summary>
+        public static unsafe (MoeTierStreamPrelockResult Result, long LockedBytes, long Required, long Free, long Reusable) MoeTierStreamPrelock(
+            IntPtr gate, IntPtr up, IntPtr down, int gateType, int upType, int downType, long hidden, long nFf,
+            long gateBytes, long upBytes, long downBytes, int numExperts, int nUsed, int rows)
+        {
+            long* values = stackalloc long[4];
+            int result = GgmlNative.TSGgml_MoeTierStreamPrelock(gate, up, down, gateType, upType, downType, hidden, nFf,
+                gateBytes, upBytes, downBytes, numExperts, nUsed, rows, values, 4);
+            return ((MoeTierStreamPrelockResult)result, values[0], values[1], values[2], values[3]);
+        }
+
+        /// <summary>Test seam: the host pin budget in bytes (negative: the default again); a set also lets pinning resume after a
+        /// budget stop.</summary>
+        public static void HostPinBudgetForTests(long bytes) => GgmlNative.TSGgml_HostPinBudgetForTests(bytes);
 
         /// <summary>Test seam: the calling thread's device's rates of that choice as if measured (nanoseconds per byte, both
         /// positive) and held, so the spans' own timings do not move them and every span chooses by them; or, with either not
@@ -2290,8 +2323,8 @@ namespace TensorSharp.GGML
             /// <summary>A MoE-stream graph's memory plan finds no room: a span of up to 512 rows runs on the host, a wider one
             /// streams in smaller batches, without asking the device.</summary>
             StreamNoRoom = 7,
-            /// <summary>A tiered prompt span's whole-stack stream finds its stacks not page-locked: the prompt conveyor takes the
-            /// span.</summary>
+            /// <summary>A tiered prompt span's whole-stack stream finds its stacks not page-locked (and the load-time locking does
+            /// not lock them): the prompt conveyor takes the span.</summary>
             StreamUnpinned = 8,
         }
 

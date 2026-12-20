@@ -1600,6 +1600,11 @@ namespace tsg
     void host_pin_split(const void* ptr, std::size_t bytes,
                         std::vector<std::pair<std::size_t, std::size_t>>& pieces);
     std::size_t host_pinned_bytes();
+    // Whether every byte of [ptr, ptr + bytes) lies in ranges already page-locked (no registration is made). Unlike
+    // host_pin_range it answers after the budget stopped pinning: what was locked before stays usable.
+    bool host_pin_covers(const void* ptr, std::size_t bytes);
+    // Tests: the pin budget in bytes (< 0: the default again), and pinning resumed after a budget stop.
+    void host_pin_budget_for_tests(long long bytes);
     void host_pin_release_all();
     // Forgets every registration that overlaps `ranges` (sorted, disjoint: an owner's memory going away), unregistering
     // those this module made.
@@ -1612,6 +1617,8 @@ namespace tsg
         pieces.assign(1, {std::size_t(0), bytes});
     }
     inline std::size_t host_pinned_bytes() { return 0; }
+    inline bool host_pin_covers(const void*, std::size_t) { return false; }
+    inline void host_pin_budget_for_tests(long long) {}
     inline void host_pin_release_all() {}
     inline void host_pin_release_ranges(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>&) {}
 #endif

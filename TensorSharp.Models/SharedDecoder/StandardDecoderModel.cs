@@ -856,6 +856,9 @@ namespace TensorSharp.Models
                     PlanExpertPlacement();
                     MarkWholeLayerPromptConveyor();
                     UploadDeviceWeights();
+                    // With the device's weights and caches in place: the tiered layers' stacks their prompt spans stream from.
+                    if (_mesh.Stages <= 1 && _mesh.TensorParallel <= 1)
+                        LockTieredStacksForPromptStreaming(Config.Architecture, Math.Min(PromptChunkTokens, MaxSequenceStepRows), ExpertsUsed);
                 }
                 RefuseHostServedExpertScales();
                 double expertsSeconds = phases.Elapsed.TotalSeconds;

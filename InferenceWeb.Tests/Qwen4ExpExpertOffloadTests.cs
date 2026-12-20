@@ -1055,6 +1055,146 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
         AssertClose("tiered prompt, measured", measured, device, Bound(BackendType.GgmlCuda));
     }
 
+    /// <summary>One run of the fixture on the tiered plan a later launch takes (<see cref="RunTieredPlan"/>): its rows, what the
+    /// load's page-locking did, the choice counters' movement over the run, the conveyor's spans, and the first span's path.</summary>
+    private sealed record TieredPlanRun(float[][] Rows, ModelBase.TierStreamLockSummary? Lock, long[] Choice, long Conveyed, int FirstPath);
+
+    /// <summary>
+    /// The fixture loaded on the tiered plan a later launch takes: a routing profile covers it (every layer 28,000 routes,
+    /// expert e 2,500 - 100 e of them) and the device plan keeps four of its eight layers' experts, so every layer runs its
+    /// routed experts at a host seam beside a tier of its most-routed ones, and the load page-locks the stacks its prompt spans
+    /// stream (ModelBase.LockTieredStacksForPromptStreaming). <paramref name="rates"/> (stream, conveyor ns per byte) are held
+    /// through the run; (0, 0) leaves them to be measured from scratch.
+    /// </summary>
+    private TieredPlanRun RunTieredPlan(string? cold, (double Stream, double Cold) rates, Action? beforeLoad = null)
+    {
+        string profile = Path.Combine(_dir, "tiered-plan-profile.json");
+        if (!File.Exists(profile))
+        {
+            var p = new MoeRoutingProfile("qwen4exp-fixture", Qwen4ExpSyntheticModelBuilder.Layers, Qwen4ExpSyntheticModelBuilder.Experts);
+            var counts = Enumerable.Range(0, Qwen4ExpSyntheticModelBuilder.Experts).Select(e => (ulong)(2500 - 100 * e)).ToArray();
+            for (int l = 0; l < Qwen4ExpSyntheticModelBuilder.Layers; l++) p.Add(l, counts);
+            Assert.True(p.TrySave(profile));
+        }
+        _env.Set("TENSORSHARP_MOE_PROFILE", profile);
+        StandardDecoderModel.PlanResidentExpertLayersForTests.Value = Qwen4ExpSyntheticModelBuilder.Layers / 2;
+        using var env = new NativeEnvScope();
+        env.Set("TS_HOST_MOE_PROMPT_COLD", cold);
+        GgmlBasicOps.MoePromptStreamRatesForTests(rates.Stream, rates.Cold);
+        long[] choiceBefore = GgmlBasicOps.MoePromptStreamChoiceCounters();
+        long conveyedBefore = GgmlBasicOps.MoePromptColdCounters()[0];
+        ModelBase.TierStreamLockSummary? locked = null;
+        try
+        {
+            beforeLoad?.Invoke();
+            float[][] rows = Run(BackendType.GgmlCuda, () => { }, LongPrompt, model =>
+            {
+                Assert.NotNull(((StandardDecoderModel)model).ExpertOnHostForTests);   // the automatic plan put every layer at a seam
+                locked = model.TierStreamLockForTests;
+            });
+            long[] choice = GgmlBasicOps.MoePromptStreamChoiceCounters().Zip(choiceBefore, (a, b) => a - b).ToArray();
+            return new TieredPlanRun(rows, locked, choice, GgmlBasicOps.MoePromptColdCounters()[0] - conveyedBefore,
+                GgmlBasicOps.MoePromptStreamRates().FirstPath);
+        }
+        finally
+        {
+            GgmlBasicOps.MoePromptStreamRatesForTests(0, 0);
+            StandardDecoderModel.PlanResidentExpertLayersForTests.Value = null;
+            _env.Set("TENSORSHARP_MOE_PROFILE", null);
+        }
+    }
+
+    private static string Describe(TieredPlanRun r) =>
+        $"locked {(r.Lock is { } l ? $"{l.Locked} of {l.Tiered} layers ({l.Bytes} bytes; {l.DoesNotFit} do not fit, {l.NotLocked} not locked)" : "nothing")}; " +
+        $"{r.Choice[0]} spans chosen: {r.Choice[1]} streamed, {r.Choice[2]} conveyed, {r.Choice[3]} no room, {r.Choice[4]} unlocked, " +
+        $"{r.Choice[5]} bytes locked inside spans; {r.Conveyed} conveyor spans; first span {r.FirstPath switch { 1 => "streamed", 2 => "conveyed", _ => "none" }}";
+
+    /// <summary>
+    /// A later launch's tiered plan page-locks the tiered layers' expert stacks at load, before the model serves
+    /// (ModelBase.LockTieredStacksForPromptStreaming), where their prompt spans' whole-stack stream fits the device: the first
+    /// request no longer locks them on its critical path (Qwen4-35B-A3B UD-Q4_K_M at 16 GB on an RTX A5000: 17.7 GiB, the first
+    /// request's TTFT 11.1-13.3 s against 5.0-5.5 s). With no measured rates, the first prompt span streams (a locked layer's
+    /// stream is measured first) and no span locks anything itself. A reload in the same process (the first load's locks went
+    /// with it) locks again and streams bit for bit as the first load. With <c>TS_HOST_MOE_PROMPT_COLD=device</c> the load
+    /// locks nothing and every span takes the conveyor.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void TieredLoad_PageLocksTheStreamedStacksSoTheFirstPromptSpanStreams_Cuda()
+    {
+        var streamFaster = (Stream: 0.01, Cold: 1.0);
+        TieredPlanRun first = RunTieredPlan(null, (0, 0));
+        TieredPlanRun held = RunTieredPlan(null, streamFaster), reload = RunTieredPlan(null, streamFaster);
+        TieredPlanRun device = RunTieredPlan("device", streamFaster);
+        foreach (var (label, r) in new[] { ("measured", first), ("held", held), ("reload", reload), ("=device", device) })
+            _output.WriteLine($"{label}: {Describe(r)}");
+        var failures = new List<string>();
+        foreach (var (label, r) in new[] { ("measured", first), ("held", held), ("reload", reload) })
+        {
+            if (!(r.Lock is { } l && l.Tiered == Qwen4ExpSyntheticModelBuilder.Layers && l.Locked == l.Tiered && l.Bytes > 0))
+                failures.Add($"{label}: the load did not lock every tiered layer's stacks ({Describe(r)})");
+            if (r.Choice[5] != 0) failures.Add($"{label}: spans locked {r.Choice[5]} bytes themselves");
+            if (r.Choice[1] <= 0) failures.Add($"{label}: no span streamed");
+        }
+        if (first.FirstPath != 1) failures.Add($"measured: the first span did not stream ({Describe(first)})");
+        foreach (var (label, r) in new[] { ("held", held), ("reload", reload) })
+            if (!(r.Choice[1] == r.Choice[0] && r.Conveyed == 0)) failures.Add($"{label}: not every span streamed ({Describe(r)})");
+        for (int i = 0; i < held.Rows.Length; i++)
+            if (!reload.Rows[i].AsSpan().SequenceEqual(held.Rows[i])) failures.Add($"row {i}: the reload differs from the first load");
+        if (!(device.Lock == null && device.Choice[0] == 0 && device.Conveyed > 0))
+            failures.Add($"=device: {Describe(device)} (want no locking and the conveyor)");
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        AssertClose("tiered load, the first prompt measured", first.Rows, device.Rows, Bound(BackendType.GgmlCuda));
+    }
+
+    /// <summary>
+    /// The load-time locking keeps the pin budget's rails and never locks a stack whose stream does not fit, and every layer it
+    /// leaves unlocked keeps the conveyor, even with rates that favour the stream:
+    /// <list type="bullet">
+    /// <item>a budget for about half the layers' stacks: the load locks those and stops ("host pinning stopped at"); their spans
+    /// stream and the others' take the conveyor (declined as unlocked);</item>
+    /// <item>a budget below one stack: nothing locked, every span conveyed, bit for bit as <c>TS_HOST_MOE_PROMPT_COLD=device</c>;</item>
+    /// <item>a stream plan that finds no room (the StreamNoRoom fault, as DeepSeek V4.1's 3.0-3.7 GB stacks beside an A40's tier):
+    /// nothing locked, every span conveyed, bit for bit as <c>=device</c>.</item>
+    /// </list>
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void TieredLoad_LocksOnlyWhatFitsAndTheBudgetAllows_TheRestKeepTheConveyor_Cuda()
+    {
+        var streamFaster = (Stream: 0.01, Cold: 1.0);
+        TieredPlanRun full = RunTieredPlan(null, streamFaster);
+        TieredPlanRun device = RunTieredPlan("device", streamFaster);
+        Assert.True(full.Lock is { Locked: > 1 }, $"the unconstrained load locked too little to split: {Describe(full)}");
+        long perLayer = full.Lock.Value.Bytes / full.Lock.Value.Locked;
+        TieredPlanRun Budget(long bytes)
+        {
+            try { return RunTieredPlan(null, streamFaster, () => GgmlBasicOps.HostPinBudgetForTests(GgmlBasicOps.HostPinnedBytes() + bytes)); }
+            finally { GgmlBasicOps.HostPinBudgetForTests(-1); }
+        }
+        TieredPlanRun half = Budget(perLayer * Qwen4ExpSyntheticModelBuilder.Layers / 2 + perLayer / 2), none = Budget(1);
+        TieredPlanRun noRoom;
+        try { noRoom = RunTieredPlan(null, streamFaster, () => GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, int.MaxValue)); }
+        finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamNoRoom, 0); }
+        foreach (var (label, r) in new[] { ("unconstrained", full), ("half budget", half), ("no budget", none), ("no room", noRoom), ("=device", device) })
+            _output.WriteLine($"{label}: {Describe(r)}");
+        var failures = new List<string>();
+        if (!(half.Lock is { } h && h.Locked >= 1 && h.NotLocked >= 1 && h.Locked + h.NotLocked == h.Tiered && h.DoesNotFit == 0
+              && half.Choice[1] == h.Locked && half.Choice[4] == h.NotLocked && half.Choice[2] == h.NotLocked && half.Choice[5] == 0))
+            failures.Add($"half budget: {Describe(half)} (want the locked layers streamed, the rest conveyed as unlocked)");
+        if (!(none.Lock is { } n && n.Locked == 0 && n.NotLocked == n.Tiered && n.Bytes == 0 && none.Choice[1] == 0
+              && none.Conveyed == none.Choice[0] && none.Choice[0] > 0))
+            failures.Add($"no budget: {Describe(none)} (want nothing locked and every span conveyed)");
+        if (!(noRoom.Lock is { } nr && nr.Locked == 0 && nr.DoesNotFit == nr.Tiered && nr.Bytes == 0 && noRoom.Choice[1] == 0
+              && noRoom.Choice[3] == noRoom.Choice[0] && noRoom.Conveyed == noRoom.Choice[0] && noRoom.Choice[0] > 0))
+            failures.Add($"no room: {Describe(noRoom)} (want nothing locked and every span conveyed)");
+        for (int i = 0; i < device.Rows.Length; i++)
+        {
+            if (!none.Rows[i].AsSpan().SequenceEqual(device.Rows[i])) failures.Add($"no budget: row {i} differs from =device");
+            if (!noRoom.Rows[i].AsSpan().SequenceEqual(device.Rows[i])) failures.Add($"no room: row {i} differs from =device");
+        }
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        AssertClose("tiered load, half the stacks locked", half.Rows, device.Rows, Bound(BackendType.GgmlCuda));
+    }
+
     private void StreamedPrefill(BackendType backend)
     {
         float[][] device = Run(backend, () => { }, LongPrompt);

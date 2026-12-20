@@ -246,6 +246,8 @@
     <ReferenceNativeSymbol Include="TSGgml_MoePromptStreamChoiceCounters" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoePromptStreamRates" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoePromptStreamRatesForTests" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoeTierStreamPrelock" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostPinBudgetForTests" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeMappedSourceReadForTests" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeWholeLayerPromptMode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeWholeLayerPromptStacks" SymbolType="Function" />
