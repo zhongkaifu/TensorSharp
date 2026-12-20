@@ -723,6 +723,8 @@ else if (!hostingOptions.SkillsEnabled)
         "Agent skills disabled (--no-skills / TS_NO_SKILLS): /v1/skills and /api/skills are not mapped");
 }
 
+StartupBanner.EmitBackendChoice(startupLogger, configuredBackendInput,
+    string.IsNullOrWhiteSpace(configuredBackendInput) ? ServerOptionsBuilder.AutomaticBackendChoice : null);
 StartupBanner.EmitBackendFallback(startupLogger, hostingOptions, configuredBackendInput);
 
 // Outermost application middleware, so it handles an escaping exception before

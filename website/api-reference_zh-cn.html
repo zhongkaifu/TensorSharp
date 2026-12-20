@@ -48,7 +48,7 @@
       <tr><td><code>--mmproj &lt;path|none&gt;</code></td><td>多模态投影器：mmproj GGUF，或者对 Gemma 4 家族（含 DiffusionGemma）而言，装有视觉塔的 Hugging Face <code>.safetensors</code> 分片。建议显式传入；省略它且给出了图像、音频或视频时，CLI 只会在模型旁查找该架构已知的投影器文件名（<code>.safetensors</code> 分片从不自动识别）。<code>none</code>（不区分大小写）不加载投影器并跳过该查找，与服务端一致。</td></tr>
       <tr><td><code>--chat-template-file &lt;path&gt;</code></td><td>用 Jinja 聊天模板替换 GGUF 的 <code>tokenizer.chat_template</code>，与 llama.cpp 的同名选项相同。在模型加载前解析；无法读取或解析的文件属于配置错误。对 TensorSharp 平时用自带渲染器的模型族同样生效；输出解析器、工具调用格式和 BOS 处理仍沿用该模型族的。</td></tr>
       <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>最大生成 token 数（默认 100）。</td></tr>
-      <tr><td><code>--backend &lt;type&gt;</code></td><td><code>cpu</code>、<code>cuda</code>、<code>mlx</code>、<code>ggml_cpu</code>、<code>ggml_metal</code>、<code>ggml_cuda</code>、<code>ggml_vulkan</code>。所有操作系统上默认 <code>ggml_cpu</code>。</td></tr>
+      <tr><td><code>--backend &lt;type&gt;</code></td><td><code>cpu</code>、<code>cuda</code>、<code>mlx</code>、<code>ggml_cpu</code>、<code>ggml_metal</code>、<code>ggml_cuda</code>、<code>ggml_vulkan</code>。默认：自动（macOS 上为 <code>ggml_metal</code>；构建带 CUDA 且有可用 CUDA 设备时为 <code>ggml_cuda</code>；否则 <code>ggml_cpu</code>）。</td></tr>
       <tr><td><code>--gpu-device &lt;N&gt;</code></td><td><code>ggml_vulkan</code> 在多 GPU 主机上使用的 Vulkan 设备索引（默认 0；环境变量 <code>TS_GGML_VULKAN_DEVICE</code>）。</td></tr>
       <tr><td><code>--list-gpus</code></td><td>列出可见的 Vulkan 设备（索引 + 显卡名称）后退出。</td></tr>
       <tr><td><code>--max-context &lt;N&gt;</code></td><td>要分配的上下文窗口（token 数），覆盖 GGUF 自报的长度：即 <code>MAX_CONTEXT</code> 的命令行写法（相当于 llama.cpp 的 <code>--ctx-size</code>），同时给出时以参数为准。设了它就是硬上限：缓存加一个提示词步骤装得下就照办，装不下就带着具体数字拒绝加载。默认：自报长度只作上界，权重加载后限制到设备装得下的大小。</td></tr>
@@ -133,7 +133,7 @@
       <tr><td><code>--embeddings</code> · <code>--embedding-threads &lt;N&gt;</code> · <code>--embedding-context-size &lt;N&gt;</code></td><td>托管 GGUF 嵌入编码器而不是聊天模型（<code>/v1/embeddings</code>、<code>/api/embed</code>）。需要 <code>--model</code>，不能与 <code>--mmproj</code> 同用，可在 <code>cpu</code>、<code>ggml_cpu</code>、<code>ggml_metal</code> 或 <code>ggml_cuda</code> 上运行；此模式下聊天、Jev、图像与视频路由都返回 400，显式指定本机没有的 <code>--backend</code> 时以退出码 2 结束。见<a href="embeddings_zh-cn.html">嵌入</a>。</td></tr>
       <tr><td><code>--port &lt;N&gt;</code> · <code>--host &lt;address&gt;</code> · <code>--urls &lt;urls&gt;</code></td><td>监听端口（默认 5000；环境变量 <code>PORT</code>）、绑定地址（默认 <code>0.0.0.0</code>；环境变量 <code>HOST</code>），或完整监听 URL（回落到 <code>ASPNETCORE_URLS</code>）。</td></tr>
       <tr><td><code>--no-webui</code></td><td>不提供内置 Web UI；HTTP API 与 <code>/uploads</code> 照常可用。环境变量 <code>TS_NO_WEBUI</code>。</td></tr>
-      <tr><td><code>--backend &lt;type&gt;</code></td><td>计算后端；macOS 默认 <code>ggml_metal</code>，其他平台默认 <code>ggml_cpu</code>。</td></tr>
+      <tr><td><code>--backend &lt;type&gt;</code></td><td>计算后端；默认自动：macOS 上为 <code>ggml_metal</code>；其他平台在构建带 CUDA 且驱动报告可用的 CUDA 设备时为 <code>ggml_cuda</code>，否则为 <code>ggml_cpu</code>。</td></tr>
       <tr><td><code>--gpu-device &lt;N&gt;</code> / <code>--list-gpus</code></td><td><code>ggml_vulkan</code> 的 Vulkan 设备选择 / 列出可见 Vulkan 设备后退出。</td></tr>
       <tr><td><code>--tp &lt;N&gt;</code> · <code>--tp-node-id &lt;N&gt;</code> · <code>--tp-peers &lt;list&gt;</code></td><td>张量并行，语义与 CLI 相同。环境变量 <code>TENSORSHARP_TP_DEGREE</code> / <code>TENSORSHARP_TP_NODE_ID</code> / <code>TENSORSHARP_TP_PEERS</code>。</td></tr>
       <tr><td><code>--help</code></td><td>打印参数说明后退出（不带任何参数启动时也会显示）。未知选项会在启动时被拒绝；有相近的已知参数时还会给出“你是否想用……”的建议。</td></tr>
@@ -189,7 +189,7 @@
       <tr><td><code>TS_KNOWLEDGE_DIRECTORY</code></td><td>独立服务器知识库存储根目录；设置后启用 <code>/api/knowledge</code>。TensorAgent 使用自己的数据目录。<a href="knowledge_zh-cn.html#server">配置 →</a></td></tr>
       <tr><td><code>TS_KNOWLEDGE_EMBEDDING_MODEL / TS_KNOWLEDGE_EMBEDDING_BACKEND / TS_KNOWLEDGE_QUERY_PREFIX / TS_KNOWLEDGE_DOCUMENT_PREFIX</code></td><td>可选本地 GGUF 编码器、后端及查询/文档前缀；编码器身份变化后需重新索引才能语义检索。</td></tr>
       <tr><td><code>TS_KNOWLEDGE_RERANK</code></td><td>设为 <code>0</code> 关闭聊天宿主的有界模型相关性重排；回退保留原始检索排序。</td></tr>
-      <tr><td><code>BACKEND</code></td><td>默认后端（macOS 上为 <code>ggml_metal</code>，其他平台为 <code>ggml_cpu</code>）。</td></tr>
+      <tr><td><code>BACKEND</code></td><td>默认后端（默认：自动，同 <code>--backend</code>）。</td></tr>
       <tr><td><code>MAX_TOKENS</code></td><td>默认最大生成长度（20000）。</td></tr>
       <tr><td><code>TS_PDF_MAX_PAGES</code></td><td>PDF 上传与 CLI <code>--pdf</code> 读取的最大页数；0 = 全部（默认）。</td></tr>
       <tr><td><code>VIDEO_SAMPLE_FPS / VIDEO_MAX_FRAMES</code></td><td>视频抽帧速率 / 上限。</td></tr>
