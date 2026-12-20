@@ -685,19 +685,21 @@ namespace
     /// - a float product's: the one-column mat-vec, then other mat-vec layouts, tensor-core MMF (TF32 for F32) or cuBLAS;
     /// - a token's experts: the one-token mat-vec (four warps a route) alone, a warp a token beside other tokens, MMQ past eight;
     /// - an attention's query rows: its tiles and key splits follow the rows (ncols1, stream-k), apart from 3 to 5 rows on;
-    /// - a norm's fusion with its weight and the residual add or rotation, taken by graph topology (build()).
-    /// The one-row step keeps its kernels and fusions but two: a float matrix's one-column fused product and the norm's
-    /// fusion past its weight (build()); nothing it runs costs more (A40, synthetic Qwen3.5 of 16 Q4_K layers: 1.58 against
-    /// 1.60 ms a step). A step of several rows computes each row with the one-row step's arithmetic: a quantized matrix's
-    /// rows in ggml's own product up to its one-layout width (mat_vec_columns), past it in one pass with the one-column
-    /// mat-vec's arithmetic (tsg_rowinv.h); a float matrix's rows on the broadcast axis; each token's experts as one-token
-    /// routes in one product (experts_product); each attention row as ggml's one-row flash attention over the keys its
-    /// one-row step reads (tsg_rowinv.h: ggml-cuda splits a row's keys by the keys it is given). That costs a verify
-    /// window more past the one-layout width, where ggml takes tensor-core kernels: the same model's windows of 2 / 4 / 8 /
-    /// 16 rows ran in 1.80 / 2.63 / 4.38 / 9.8 ms against 1.75 / 1.96 / 2.16 / 3.2. Only a decoder's decode steps and verify
-    /// windows take this (TSGgml_GraphRowSteps, row_invariant): prompt chunks, diffusion and vision networks, speech heads and
-    /// every other graph keep ggml's kernels and fusions with the switch on, and so do a drafter's steps
-    /// (TSGgml_GraphDrafting): their proposals are verified.
+    /// - a norm's fusion with its weight and the residual add or rotation, taken by graph topology (build()), and the routed
+    ///   experts' weighted sum, taken by the allocator's placements (expert_weighted_sum_head).
+    /// The one-row step keeps its kernels and fusions but three: a float matrix's one-column fused product, the norm's
+    /// fusion past its weight and the experts' weighted sum; nothing else it runs costs more (A40, synthetic
+    /// Qwen3.5 of 16 Q4_K layers: 1.58 against 1.60 ms a step). A step of several rows computes each row with the one-row
+    /// step's arithmetic: a quantized matrix's rows in ggml's own product up to its one-layout width (mat_vec_columns), past
+    /// it in one pass with the one-column mat-vec's arithmetic (tsg_rowinv.h); a float matrix's rows on the broadcast axis;
+    /// each token's experts as one-token routes in one product (experts_product); each attention row as ggml's one-row flash
+    /// attention over the keys its one-row step reads (tsg_rowinv.h: ggml-cuda splits a row's keys by the keys it is given,
+    /// so a row over the window's wider keys had rounded apart, on an RTX 4090 from 512 keys, on an A40 from about 4K). That
+    /// costs a verify window more past the one-layout width, where ggml takes tensor-core kernels: the same model's windows
+    /// of 2 / 4 / 8 / 16 rows ran in 1.80 / 2.63 / 4.38 / 9.8 ms against 1.75 / 1.96 / 2.16 / 3.2. Only a decoder's decode
+    /// steps and verify windows take this (TSGgml_GraphRowSteps, row_invariant): prompt chunks, diffusion and vision
+    /// networks, speech heads and every other graph keep ggml's kernels and fusions with the switch on, and so do a
+    /// drafter's steps (TSGgml_GraphDrafting): their proposals are verified.
     std::atomic<int> g_row_invariant_decode{0};
 
     bool row_invariant_decode() { return g_row_invariant_decode.load(std::memory_order_relaxed) != 0 && g_backend_type == BACKEND_TYPE_CUDA; }
@@ -740,6 +742,29 @@ namespace
             default: break;
             }
         return 4;
+    }
+
+    /// Whether a + b is the first ADD of a token's routed experts' weighted sum: both operands views of one MUL (the experts'
+    /// results by their route weights) that reads an expert product (MUL_MAT_ID), directly, through views, or through another
+    /// such MUL (a per-expert scale). ggml-cuda sums that chain - the MUL, the routes' views and their ADDs - in one kernel
+    /// (moe_weighted_reduction at v1.3.0) whose multiply-adds round unlike the chain's products and sums, and takes it only
+    /// where the allocator kept the chain's memory apart (ggml_cuda_check_fusion_memory_ranges): a synthetic Qwen3.5 MoE's
+    /// one-row steps fused 3 of its 4 layers, its 2-row verify windows none and its 5-row windows all 4 (RTX 4090), and the
+    /// windows' rows parted from the decode rows. (An output in the chain also stops the fusion, but keeps its memory: the
+    /// MULs as outputs had held 40 MiB more for Qwen4-35B-A3B's 16-row windows, which then did not fit on a 24 GB GPU.)
+    bool expert_weighted_sum_head(const ggml_tensor* a, const ggml_tensor* b)
+    {
+        if (a == nullptr || b == nullptr || a->op != GGML_OP_VIEW || b->op != GGML_OP_VIEW || a->view_src == nullptr
+            || a->view_src != b->view_src || a->view_src->op != GGML_OP_MUL)
+            return false;
+        const auto reads_experts = [](const ggml_tensor* t, int depth, const auto& self) -> bool {
+            while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE)) t = t->src[0];
+            if (t == nullptr) return false;
+            if (t->op == GGML_OP_MUL_MAT_ID) return true;
+            return t->op == GGML_OP_MUL && depth < 2 && (self(t->src[0], depth + 1, self) || self(t->src[1], depth + 1, self));
+        };
+        const ggml_tensor* mul = a->view_src;
+        return reads_experts(mul->src[0], 0, reads_experts) || reads_experts(mul->src[1], 0, reads_experts);
     }
 
     // GraphProductPrecision.ExactRows (C#): a float weight's product whose every column is reduced in one fixed order, whatever
@@ -2058,6 +2083,12 @@ namespace
             need(2);
 #if defined(TSG_GGML_USE_CUDA)
             if (ggml_tensor* folded = fold_linear_add(g, src(0), src(1))) return folded;
+            // A row-invariant step's routed experts' weighted sum (row_invariant): its first ADD reads the first route's view
+            // of the weighted product through an identity permute (a view, no kernel, no memory), which ggml-cuda's matcher
+            // does not take (it wants the MUL, the routes' views and the ADDs in a row), so every such step sums the routes
+            // as the chain does (expert_weighted_sum_head).
+            if (row_invariant(g) && expert_weighted_sum_head(src(0), src(1)))
+                return ggml_add(ctx, ggml_permute(ctx, src(0), 0, 1, 2, 3), src(1));
 #endif
             return ggml_add(ctx, src(0), src(1));
         case OP_SUB: need(2); return ggml_sub(ctx, src(0), src(1));
