@@ -1814,13 +1814,14 @@ TSG_EXPORT int TSGgml_MoeOffloadCounters(long long* out, int capacity)
     return n;
 }
 
-// Test seam: the prompt-width cold-route split's mode (0 off, 1 split, 2 host, 3 device; -1 the process default) for the
-// tier of the layer whose gate stack is mapped at `gate`. 1 when that tier exists.
+// Test seam: the prompt-width cold-route mode (0 off, 1 split, 2 host, 3 device, 4 the stream or the conveyor by measure; -1
+// the process default, TS_HOST_MOE_PROMPT_COLD) for the tier of the layer whose gate stack is mapped at `gate`. 1 when that
+// tier exists.
 TSG_EXPORT int TSGgml_MoeHotTierSetPromptMode(const void* gate, int mode)
 {
     tsg::MoeHotTier* tier = tsg::moe_hot_tier_find(gate);
     if (tier == nullptr) return 0;
-    tier->prompt_mode = mode < -1 || mode > 3 ? -1 : mode;
+    tier->prompt_mode = mode < -1 || mode > tsg::kPromptColdAuto ? -1 : mode;
     return 1;
 }
 

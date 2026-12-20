@@ -974,6 +974,87 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     [GgmlFact(BackendType.GgmlCuda)]
     public void StreamedPrefill_AnswersAsTheAccelerator_Cuda() => StreamedPrefill(BackendType.GgmlCuda);
 
+    /// <summary>
+    /// A tiered layer's prompt span on ggml_cuda (160 tokens, past the 128-row stream threshold; fixed slots for half the
+    /// experts) gives the routes its tier does not hold to the whole-stack stream or to the prompt conveyor, per layer and step
+    /// (ggml_ops_moe.cpp, prompt_cold_span_impl). With <c>TS_HOST_MOE_PROMPT_COLD</c> unset:
+    /// <list type="bullet">
+    /// <item>where the stream fits, its stacks lock and its measured rate beats the conveyor's, the stream takes every span and
+    /// the conveyor none (main's default conveyed them all), answering as the conveyor's spans do and as the all-accelerator
+    /// span does, within the ggml-cuda bound;</item>
+    /// <item>where the conveyor's rate is the better one, the conveyor takes them, bit for bit as an explicit
+    /// <c>TS_HOST_MOE_PROMPT_COLD=device</c>, which keeps the conveyor whatever the rates say;</item>
+    /// <item><c>TS_HOST_MOE_PROMPT_COLD=0</c> streams whatever the rates say, without the choice: the span leaves the tier and its
+    /// prompt row is the untiered stream's, bit for bit;</item>
+    /// <item>with no rates, the spans measure both paths (the conveyor's first), then choose.</item>
+    /// </list>
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void TieredPromptSpans_TakeTheWholeStackStreamWhereItFitsAndMeasuresFaster_Cuda()
+    {
+        float[][] Tiered(string? cold, (double Stream, double Cold) rates, out long[] choice, out long conveyed)
+        {
+            using var env = new NativeEnvScope();
+            env.Set("TS_HOST_MOE_PROMPT_COLD", cold);
+            GgmlBasicOps.MoePromptStreamRatesForTests(rates.Stream, rates.Cold);
+            long[] choiceBefore = GgmlBasicOps.MoePromptStreamChoiceCounters();
+            long conveyedBefore = GgmlBasicOps.MoePromptColdCounters()[0];
+            try
+            {
+                float[][] rows = Run(BackendType.GgmlCuda, MoeCpuOffloadConfig.SetAllLayers, LongPrompt, model =>
+                {
+                    var q = Assert.IsType<Qwen4ExpRuntimeModel>(model);
+                    Assert.Equal(8, q.RegisterExpertTiersForTests(q.ExpertCountForTests / 2, 0));
+                });
+                choice = GgmlBasicOps.MoePromptStreamChoiceCounters().Zip(choiceBefore, (a, b) => a - b).ToArray();
+                conveyed = GgmlBasicOps.MoePromptColdCounters()[0] - conveyedBefore;
+                return rows;
+            }
+            finally
+            {
+                if (rates.Stream > 0) GgmlBasicOps.MoePromptStreamRatesForTests(0, 0);
+            }
+        }
+        var streamFaster = (Stream: 0.01, Cold: 1.0);
+        var coldFaster = (Stream: 1.0, Cold: 0.01);
+        float[][] device = Run(BackendType.GgmlCuda, () => { }, LongPrompt);
+        float[][] untiered = Run(BackendType.GgmlCuda, MoeCpuOffloadConfig.SetAllLayers, LongPrompt);
+        float[][] streamed = Tiered(null, streamFaster, out long[] streamChoice, out long streamConveyed);
+        float[][] conveyed = Tiered(null, coldFaster, out long[] coldChoice, out long coldConveyed);
+        float[][] forcedDevice = Tiered("device", streamFaster, out long[] deviceChoice, out long deviceConveyed);
+        float[][] forcedOff = Tiered("0", coldFaster, out long[] offChoice, out long offConveyed);
+        float[][] measured = Tiered(null, (0, 0), out long[] measuredChoice, out long measuredConveyed);
+        var rates = GgmlBasicOps.MoePromptStreamRates();
+        GgmlBasicOps.MoePromptStreamRatesForTests(0, 0);
+        string Counts(long[] c, long n) => $"{c[0]} spans chosen: {c[1]} streamed, {c[2]} conveyed, {c[3]} no room, {c[4]} unlocked; {n} conveyor spans";
+        _output.WriteLine($"stream faster: {Counts(streamChoice, streamConveyed)}");
+        _output.WriteLine($"conveyor faster: {Counts(coldChoice, coldConveyed)}");
+        _output.WriteLine($"=device: {Counts(deviceChoice, deviceConveyed)}");
+        _output.WriteLine($"=0: {Counts(offChoice, offConveyed)}");
+        _output.WriteLine($"measured: {Counts(measuredChoice, measuredConveyed)}; stream {rates.StreamNsPerByte:E3} ns/B over {rates.StreamCalls} " +
+            $"calls, conveyor {rates.ColdNsPerByte:E3} ns/B over {rates.ColdCalls}");
+
+        var failures = new List<string>();
+        if (!(streamChoice[0] > 0 && streamChoice[1] == streamChoice[0] && streamConveyed == 0))
+            failures.Add($"stream faster: {Counts(streamChoice, streamConveyed)} (want every span streamed)");
+        if (!(coldChoice[0] > 0 && coldChoice[2] == coldChoice[0] && coldChoice[1] == 0 && coldConveyed == coldChoice[0]))
+            failures.Add($"conveyor faster: {Counts(coldChoice, coldConveyed)} (want every span conveyed)");
+        if (!(deviceChoice[0] == 0 && deviceConveyed == coldConveyed))
+            failures.Add($"=device: {Counts(deviceChoice, deviceConveyed)} (want the conveyor without the choice)");
+        if (!(offChoice[0] == 0 && offConveyed == 0))
+            failures.Add($"=0: {Counts(offChoice, offConveyed)} (want neither the choice nor the conveyor)");
+        if (!(measuredChoice[2] >= 2 && measuredChoice[1] >= 2 && rates.StreamCalls >= 2 && rates.ColdCalls >= 2
+              && rates.StreamNsPerByte > 0 && rates.ColdNsPerByte > 0))
+            failures.Add($"measured: {Counts(measuredChoice, measuredConveyed)}, rates {rates} (want both paths measured)");
+        for (int i = 0; i < conveyed.Length; i++)
+            if (!conveyed[i].AsSpan().SequenceEqual(forcedDevice[i])) failures.Add($"row {i}: the conveyor by measure differs from =device");
+        if (!forcedOff[0].AsSpan().SequenceEqual(untiered[0])) failures.Add("=0: the prompt row differs from the untiered stream's");
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        AssertClose("tiered prompt, the stream vs the conveyor", streamed, conveyed, Bound(BackendType.GgmlCuda));
+        AssertClose("tiered prompt, the stream", streamed, device, Bound(BackendType.GgmlCuda));
+        AssertClose("tiered prompt, measured", measured, device, Bound(BackendType.GgmlCuda));
+    }
+
     private void StreamedPrefill(BackendType backend)
     {
         float[][] device = Run(backend, () => { }, LongPrompt);

@@ -290,8 +290,8 @@ namespace TensorSharp.Models
             return tiered;
         }
 
-        /// <summary>Test hook: the prompt-width cold-route split's mode on this model's tiers (0 off, 1 split, 2 host, 3 device,
-        /// -1 the default). Returns the number of tiers set.</summary>
+        /// <summary>Test hook: the prompt-width cold-route mode on this model's tiers (0 off, 1 split, 2 host, 3 device, 4 the
+        /// whole-stack stream or the conveyor by measure, -1 the default). Returns the number of tiers set.</summary>
         internal int SetExpertTierPromptModeForTests(int mode)
         {
             int set = 0;

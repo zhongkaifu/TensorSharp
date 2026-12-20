@@ -513,7 +513,21 @@ namespace
         bool allow_device_stream = true;
         // The FP4 types (TSG_Q8_ACTIVATIONS_* bits) whose expert products keep 8-bit activations.
         int q8_fp4_activations = 0;
+
+        // A tiered prompt span's cold routes offered to the stream (prompt_cold_span_impl): set, only the whole stream - its
+        // memory plan fits now and the stacks are page-locked - computes them. Anything else computes nothing, returns 0 with
+        // no error and stores why (kStreamDeclined*); the plan's reading, the page-locking time and the bytes streamed land
+        // in the others when they are set.
+        int* stream_declined = nullptr;
+        MoeStreamMemoryPlan* stream_plan = nullptr;
+        double* stream_pin_ms = nullptr;
+        std::size_t* stream_bytes = nullptr;
     };
+
+    // Why a stream offered a tiered prompt span's cold routes did not take them (MoEFFNGraphParams::stream_declined).
+    constexpr int kStreamDeclinedNotStreamed = 1;   // the span would not stream (no accelerator, under the threshold)
+    constexpr int kStreamDeclinedNoRoom = 2;        // its memory plan finds no room, or the device refused the graph
+    constexpr int kStreamDeclinedNotPinned = 3;     // the stacks could not be page-locked
 
     // MoE CPU offload: the batch size at or above which an offloaded layer is
     // computed on the accelerator with its experts streamed in for that one
@@ -1836,6 +1850,11 @@ namespace
             stream_threshold > 0 &&
             seq_len >= stream_threshold &&
             dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
+        if (p.stream_declined != nullptr && !stream_experts)
+        {
+            *p.stream_declined = kStreamDeclinedNotStreamed;
+            return 0;
+        }
 
         // The host takes a few hundred rows in about the time the stream would. On a wider step, stream smaller batches of
         // this layer's expert work when the full batch does not fit.
@@ -1877,6 +1896,30 @@ namespace
             // replay span, 7 refused allocations a run (two driver errors each), before computing the rows on the host.
             MoeStreamMemoryPlan plan;
             const bool fits = plan_moe_stream_memory(graph, plan);
+            if (p.stream_declined != nullptr)
+            {
+                // A tiered prompt span's cold routes go to the stream only whole, from page-locked stacks (the copies DMA from
+                // the host's pages): otherwise the seam's cold path takes them, never the host or smaller batches. Locked here,
+                // once the plan fits, so a layer that cannot stream locks nothing.
+                if (p.stream_plan != nullptr) *p.stream_plan = plan;
+                if (!fits)
+                {
+                    *p.stream_declined = kStreamDeclinedNoRoom;
+                    return 0;
+                }
+                const auto t_pin = std::chrono::steady_clock::now();
+                const bool pinned = g_backend_type == BACKEND_TYPE_CUDA && !host_moe_seam_fault(kSeamFaultStreamUnpinned)
+                    && host_pin_range(gate_data, static_cast<std::size_t>(gate_total_bytes))
+                    && (up_data == nullptr || host_pin_range(up_data, static_cast<std::size_t>(up_total_bytes)))
+                    && host_pin_range(down_data, static_cast<std::size_t>(down_total_bytes));
+                if (p.stream_pin_ms != nullptr)
+                    *p.stream_pin_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pin).count();
+                if (!pinned)
+                {
+                    *p.stream_declined = kStreamDeclinedNotPinned;
+                    return 0;
+                }
+            }
             const bool no_room = !fits && std::strcmp(plan.reason, "insufficient-headroom") == 0;
             const bool batches = !host_fallback && p.post_expert_norm == nullptr && no_room;
             // A wider batch whose plan could not be made (no reading) is still tried whole, as before.
@@ -2064,6 +2107,11 @@ namespace
             {
                 if (stream_experts)
                 {
+                    if (p.stream_declined != nullptr)
+                    {
+                        *p.stream_declined = kStreamDeclinedNoRoom;
+                        return 0;
+                    }
                     if (host_fallback)
                     {
                         MoEFFNGraphParams on_host = p;
@@ -2211,6 +2259,7 @@ namespace
             set_last_error("MoE prefill: ggml_backend_graph_compute failed.");
             return 0;
         }
+        if (p.stream_bytes != nullptr) *p.stream_bytes = streamed_bytes;
         if (s_stream_timing && stream_experts)
         {
             const auto t_end = std::chrono::steady_clock::now();
@@ -3238,21 +3287,43 @@ namespace tsg
 
     int moe_prompt_cold_mode()
     {
-        // Default: every cold expert on the device. The measured split assigns experts by timing, so a route's arithmetic
-        // (the device's products or the host's) - and with it greedy text at a near-tie - varied from run to run; on the A40
-        // VM (8.5 CPUs) it was no faster than the device alone (text_short 17.8 s against 17.5 s). TS_HOST_MOE_PROMPT_COLD:
-        // device (default), split, host, 0 (off: the old path).
+        // Default (unset): every cold expert on the device, through the whole-stack stream or the prompt conveyor as each
+        // layer's span measures (moe_prompt_cold_span). The measured split assigns experts to the host by timing, so a
+        // route's arithmetic (the device's products or the host's) - and with it greedy text at a near-tie - varied from run
+        // to run; on the A40 VM (8.5 CPUs) it was no faster than the device alone (text_short 17.8 s against 17.5 s).
+        // TS_HOST_MOE_PROMPT_COLD: device (the conveyor only), split, host, 0 (off: the span leaves the tier). Read per call.
         const char* e = std::getenv("TS_HOST_MOE_PROMPT_COLD");
-        if (e == nullptr || std::strcmp(e, "device") == 0) return 3;
-        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return 0;
-        if (std::strcmp(e, "host") == 0) return 2;
-        if (std::strcmp(e, "split") == 0) return 1;
-        return 3;
+        if (e == nullptr || e[0] == 0) return kPromptColdAuto;
+        if (std::strcmp(e, "device") == 0) return kPromptColdDevice;
+        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return kPromptColdOff;
+        if (std::strcmp(e, "host") == 0) return kPromptColdHost;
+        if (std::strcmp(e, "split") == 0) return kPromptColdSplit;
+        return kPromptColdAuto;
     }
 }  // namespace tsg
 
 namespace
 {
+
+    // The prompt cold mode of hm's layer: its tier's test mode, else TS_HOST_MOE_PROMPT_COLD.
+    int prompt_cold_mode_of(const HostMoeSegment& hm)
+    {
+        const MoeHotTier* tier = moe_hot_tier_find(hm.gate_data);
+        return tier != nullptr && tier->prompt_mode >= 0 ? tier->prompt_mode : tsg::moe_prompt_cold_mode();
+    }
+
+    // Whether the prompt conveyor computes hm's experts: separate gate and up stacks, no biases or scales, the SwiGLU / GeGLU
+    // activations, whole experts per stack.
+    bool prompt_cold_layout(const HostMoeSegment& hm, int cold_used)
+    {
+        if (hm.up_data == nullptr || hm.gate_bias != nullptr || hm.up_bias != nullptr || hm.down_bias != nullptr
+            || hm.has_expert_scales() || hm.up_scales != nullptr || hm.q8_fp4_activations != 0
+            || (hm.activation != MOE_ACT_SWIGLU_SPLIT && hm.activation != MOE_ACT_SWIGLU_OAI && hm.activation != MOE_ACT_GEGLU_SPLIT))
+            return false;
+        const int n_exp = hm.num_experts;
+        return hm.seq_len > 0 && cold_used > 0 && n_exp > 0 && hm.gate_bytes % n_exp == 0 && hm.up_bytes % n_exp == 0
+            && hm.down_bytes % n_exp == 0;
+    }
 
     // The cold routes of a tiered span (see above): ids / weights / pad [cold_used, T] as host_moe_split_hot_routes laid them
     // out, x [hidden, T]; out [hidden, T] receives their sum. False (nothing written) where the layout is not one this
@@ -3260,17 +3331,10 @@ namespace
     bool prompt_cold_routes_impl(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* w,
                                  const std::uint8_t* pad, int cold_used, float* out)
     {
-        const MoeHotTier* tier = moe_hot_tier_find(hm.gate_data);
-        const int mode = tier != nullptr && tier->prompt_mode >= 0 ? tier->prompt_mode : tsg::moe_prompt_cold_mode();
-        if (mode == 0 || g_backend == nullptr || !tsg::moe_prompt_conveyor_backend()) return false;
-        if (hm.up_data == nullptr || hm.gate_bias != nullptr || hm.up_bias != nullptr || hm.down_bias != nullptr
-            || hm.has_expert_scales() || hm.up_scales != nullptr || hm.q8_fp4_activations != 0
-            || (hm.activation != MOE_ACT_SWIGLU_SPLIT && hm.activation != MOE_ACT_SWIGLU_OAI && hm.activation != MOE_ACT_GEGLU_SPLIT))
-            return false;
+        const int mode = prompt_cold_mode_of(hm);
+        if (mode == kPromptColdOff || g_backend == nullptr || !tsg::moe_prompt_conveyor_backend()) return false;
+        if (!prompt_cold_layout(hm, cold_used)) return false;
         const int T = hm.seq_len, hidden = hm.hidden, n_exp = hm.num_experts;
-        if (T <= 0 || cold_used <= 0 || n_exp <= 0 || hm.gate_bytes % n_exp != 0 || hm.up_bytes % n_exp != 0
-            || hm.down_bytes % n_exp != 0)
-            return false;
         const auto t0 = std::chrono::steady_clock::now();
         const std::size_t expert_bytes = static_cast<std::size_t>((hm.gate_bytes + hm.up_bytes + hm.down_bytes) / n_exp);
 
@@ -3305,8 +3369,8 @@ namespace
             costs = g_prompt_cold_costs[tsg::g_active_rank];
         }
         int C = 0;
-        if (mode == 2) C = N;
-        else if (mode == 1)
+        if (mode == kPromptColdHost) C = N;
+        else if (mode == kPromptColdSplit)
         {
             const double dev_expert_ns = costs.dev_ns_per_byte * static_cast<double>(expert_bytes);
             double host_ns = 0, best = dev_expert_ns * N;
@@ -3469,6 +3533,175 @@ namespace
             std::fflush(stderr);
         }
         clear_last_error();
+        return true;
+    }
+
+    // ---- A tiered prompt span's cold routes: the whole-stack stream or the prompt conveyor ----------------------------
+    // With TS_HOST_MOE_PROMPT_COLD unset (a tier's mode -1 or kPromptColdAuto), the seam of a tiered layer's prompt-width span
+    // on ggml_cuda gives the routes its tier does not hold to the whole-stack stream (moe_ffn_prefill_graph_impl: the layer's
+    // stacks as the leaves of one graph, the routed experts uploaded by DMA from page-locked host memory, then MUL_MAT_ID)
+    // when all three hold, and to the prompt conveyor (prompt_cold_routes_impl: each cold expert read with pread into pinned
+    // staging, then uploaded) otherwise:
+    //   1. the stream fits on the device now, by its own memory plan (plan_moe_stream_memory, complete stacks included), so a
+    //      span given to it never runs on the host or in smaller batches;
+    //   2. its stacks are page-locked (host_pin_range, locked here on the first such span; only ggml_cuda locks host memory);
+    //   3. its estimate - the bytes it uploads (each routed cold expert once) at the measured stream rate - is below the
+    //      conveyor's, the cold experts' bytes at the measured conveyor rate.
+    // A rate is a path's wall time at the seam per byte it moved (page-locking excluded), blended evenly with what was known;
+    // each path's first call per device is not counted (one-time costs: the conveyor's staging allocation, the stream
+    // allocator's growth, kernels loading). No rate is assumed: until a path has one, the spans measure it - the conveyor's
+    // first, then the stream's where 1 and 2 hold. Qwen4-35B-A3B UD-Q4_K_M with the 16 GB tiered plan on an RTX A5000
+    // (1,885-token prompt, 7 host threads): the conveyor took 55-68 ms a layer for 330-375 MiB of cold experts (pread from
+    // the page cache into pinned staging, then the DMA), the stream of the same layer's routed set 20-23 ms from page-locked
+    // stacks. DeepSeek V4.1 on an A40 (3.0-3.7 GB stacks, 2.5 GB free) fails 1 and keeps the conveyor.
+    struct PromptStreamChoice
+    {
+        double stream_ns_per_byte = 0, cold_ns_per_byte = 0;
+        int stream_calls = 0, cold_calls = 0;   // timed calls; the first of each is not counted
+        bool held = false;                      // set by the test seam: the spans' timings leave the rates as they are
+    };
+    PromptStreamChoice g_prompt_choice[TSG_MAX_DEVICES];
+    std::mutex g_prompt_choice_mutex;
+    // Process totals (TSGgml_MoePromptStreamChoiceCounters): spans the choice saw, spans the stream computed, spans the
+    // conveyor computed, stream choices its memory plan found no room for, stream choices whose stacks did not lock.
+    std::atomic<long long> g_prompt_choice_counters[5];
+
+    void prompt_choice_time(bool stream, double ms, double bytes)
+    {
+        if (!(ms > 0) || !(bytes > 0)) return;
+        std::lock_guard<std::mutex> lock(g_prompt_choice_mutex);
+        PromptStreamChoice& c = g_prompt_choice[tsg::g_active_rank];
+        if (c.held) return;
+        int& calls = stream ? c.stream_calls : c.cold_calls;
+        double& rate = stream ? c.stream_ns_per_byte : c.cold_ns_per_byte;
+        const double v = ms * 1e6 / bytes;
+        if (calls == 1) rate = v;
+        else if (calls > 1) rate = 0.5 * (rate + v);
+        ++calls;
+    }
+
+    bool prompt_cold_span_impl(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* w,
+                               const std::uint8_t* pad, int cold_used, float* out)
+    {
+        const bool choose = prompt_cold_mode_of(hm) == kPromptColdAuto && g_backend != nullptr
+            && g_backend_type == BACKEND_TYPE_CUDA && prompt_cold_layout(hm, cold_used);
+        if (!choose) return prompt_cold_routes_impl(hm, x, ids, w, pad, cold_used, out);
+
+        // The span's cold experts: the conveyor reads each once, and the stream uploads each once (its pads repeat a row's own
+        // cold expert or the span's first one).
+        const int T = hm.seq_len, n_exp = hm.num_experts;
+        static thread_local std::vector<std::uint8_t> seen;
+        seen.assign(static_cast<std::size_t>(n_exp), 0);
+        int experts = 0;
+        for (std::size_t i = 0, n = static_cast<std::size_t>(T) * cold_used; i < n; ++i)
+        {
+            const int e = ids[i];
+            if (e < 0 || e >= n_exp) return prompt_cold_routes_impl(hm, x, ids, w, pad, cold_used, out);
+            if (!seen[static_cast<std::size_t>(e)]) { seen[static_cast<std::size_t>(e)] = 1; ++experts; }
+        }
+        const double expert_bytes = static_cast<double>((hm.gate_bytes + hm.up_bytes + hm.down_bytes) / n_exp);
+        const double bytes = experts * expert_bytes;
+
+        PromptStreamChoice c;
+        {
+            std::lock_guard<std::mutex> lock(g_prompt_choice_mutex);
+            c = g_prompt_choice[tsg::g_active_rank];
+        }
+        const bool stream_known = c.stream_calls >= 2, cold_known = c.cold_calls >= 2;
+        const double est_stream = bytes * c.stream_ns_per_byte * 1e-6, est_cold = bytes * c.cold_ns_per_byte * 1e-6;   // ms
+        // Unmeasured, the conveyor first (it takes any span), then the stream; measured, the lower estimate.
+        const bool want_stream = !cold_known ? false : !stream_known ? true : est_stream < est_cold;
+        g_prompt_choice_counters[0].fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<bool> s_logged{false};
+        if (stream_known && cold_known && !s_logged.exchange(true))
+        {
+            std::fprintf(stderr, "[host-moe] tiered prompt spans: layer %d (%d rows, %d cold experts, %.1f MiB): the whole-stack stream "
+                "est %.1f ms (%.2f GB/s measured) vs the cold path est %.1f ms (%.2f GB/s measured): %s. Chosen per layer and "
+                "prompt step (TS_HOST_MOE_PROMPT_COLD unset); the stream also needs its memory plan to fit and its stacks "
+                "page-locked.\n", hm.layer, T, experts, bytes / 1048576.0, est_stream, 1.0 / c.stream_ns_per_byte, est_cold,
+                1.0 / c.cold_ns_per_byte, want_stream ? "the stream" : "the cold path");
+            std::fflush(stderr);
+        }
+        static const bool s_timing = []() { const char* e = std::getenv("TS_HOST_MOE_TIMING"); return e != nullptr && e[0] != '0'; }();
+
+        if (want_stream)
+        {
+            MoEFFNGraphParams p;
+            p.hidden_in = const_cast<float*>(x);
+            p.hidden_out = out;
+            p.seq_len = T;
+            p.hidden_dim = hm.hidden;
+            p.n_ff = hm.n_ff;
+            p.num_experts = n_exp;
+            p.n_used = cold_used;
+            p.selected_experts = ids;
+            p.routing_weights = w;
+            p.gate_data = hm.gate_data; p.gate_type = hm.gate_type; p.gate_ne0 = hm.gate_ne0; p.gate_ne1 = hm.gate_ne1; p.gate_total_bytes = hm.gate_bytes;
+            p.up_data = hm.up_data; p.up_type = hm.up_type; p.up_ne0 = hm.up_ne0; p.up_ne1 = hm.up_ne1; p.up_total_bytes = hm.up_bytes;
+            p.down_data = hm.down_data; p.down_type = hm.down_type; p.down_ne0 = hm.down_ne0; p.down_ne1 = hm.down_ne1; p.down_total_bytes = hm.down_bytes;
+            p.activation_type = hm.activation;
+            p.oai_alpha = hm.oai_alpha;
+            p.oai_limit = hm.oai_limit;
+            p.swiglu_limit = hm.activation == MOE_ACT_SWIGLU_SPLIT ? hm.swiglu_limit : 0.0f;
+            p.run_on_cpu = true;
+            p.allow_device_stream = true;
+            int declined = 0;
+            MoeStreamMemoryPlan plan;
+            double pin_ms = 0;
+            std::size_t streamed = 0;
+            p.stream_declined = &declined;
+            p.stream_plan = &plan;
+            p.stream_pin_ms = &pin_ms;
+            p.stream_bytes = &streamed;
+            const auto t0 = std::chrono::steady_clock::now();
+            const int ok = moe_ffn_prefill_graph_impl(p);
+            if (ok) host_read_barrier();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - pin_ms;
+            if (ok)
+            {
+                g_prompt_choice_counters[1].fetch_add(1, std::memory_order_relaxed);
+                prompt_choice_time(true, ms, static_cast<double>(streamed));
+                if (s_timing)
+                {
+                    std::fprintf(stderr, "[HOSTMOE-PROMPT-STREAM] layer=%d rows=%d experts=%d %.1f MiB %.1f ms (page-locking %.1f ms) "
+                        "| est stream %.1f ms, cold path %.1f ms\n", hm.layer, T, experts, streamed / 1048576.0, ms, pin_ms,
+                        stream_known ? est_stream : -1.0, cold_known ? est_cold : -1.0);
+                    std::fflush(stderr);
+                }
+                clear_last_error();
+                return true;
+            }
+            if (declined == kStreamDeclinedNoRoom)
+            {
+                g_prompt_choice_counters[3].fetch_add(1, std::memory_order_relaxed);
+                static std::atomic<bool> s_noted{false};
+                if (!s_noted.exchange(true))
+                    std::fprintf(stderr, "[host-moe] layer %d (%d rows): the whole-stack stream does not fit now (%s: %.1f MiB "
+                        "required, %.1f MiB free, %.1f MiB reusable); the cold path takes the span\n", hm.layer, T, plan.reason,
+                        plan.required / 1048576.0, plan.free / 1048576.0, plan.reusable / 1048576.0);
+            }
+            else if (declined == kStreamDeclinedNotPinned)
+            {
+                g_prompt_choice_counters[4].fetch_add(1, std::memory_order_relaxed);
+                static std::atomic<bool> s_noted{false};
+                if (!s_noted.exchange(true))
+                    std::fprintf(stderr, "[host-moe] layer %d (%d rows): the whole-stack stream's expert stacks could not be "
+                        "page-locked (host pinning off, over its budget or refused); the cold path takes the span\n", hm.layer, T);
+            }
+            else
+            {
+                static std::atomic<int> s_noted{0};
+                if (s_noted.fetch_add(1, std::memory_order_relaxed) < 4)
+                    std::fprintf(stderr, "[host-moe] layer %d (%d rows): the whole-stack stream failed (%s); the cold path takes "
+                        "the span\n", hm.layer, T, declined != 0 ? "it would not stream" : g_last_error.c_str());
+            }
+            std::fflush(stderr);
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!prompt_cold_routes_impl(hm, x, ids, w, pad, cold_used, out)) return false;
+        g_prompt_choice_counters[2].fetch_add(1, std::memory_order_relaxed);
+        prompt_choice_time(false, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), bytes);
         return true;
     }
 
@@ -3675,6 +3908,12 @@ namespace tsg
                                 const std::uint8_t* pad, int cold_used, float* out)
     {
         return prompt_cold_routes_impl(hm, x, ids, weights, pad, cold_used, out);
+    }
+
+    bool moe_prompt_cold_span(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* weights,
+                              const std::uint8_t* pad, int cold_used, float* out)
+    {
+        return prompt_cold_span_impl(hm, x, ids, weights, pad, cold_used, out);
     }
 
     void moe_mapped_sources_forget(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans)
@@ -4271,11 +4510,11 @@ namespace tsg
             cold.n_used = cold_used;
             cold.hot_tier = nullptr;
             // A prompt-width span on a discrete CUDA or Vulkan device (host_moe_tier_takes_prompt kept the tier on it): each cold
-            // expert read once and streamed to the device through the conveyor (moe_prompt_cold_routes).
+            // expert once on the device, through the whole-stack stream or the conveyor (moe_prompt_cold_span).
             const int prompt_from = moe_offload_stream_batch_threshold();
             if (allow_device_stream && prompt_from > 0 && cold.seq_len >= prompt_from
-                && moe_prompt_cold_routes(cold, s_moe_in.data(), s_cold_ids.data(), s_cold_w.data(), s_cold_pad.data(),
-                                          cold_used, out.data()))
+                && moe_prompt_cold_span(cold, s_moe_in.data(), s_cold_ids.data(), s_cold_w.data(), s_cold_pad.data(),
+                                        cold_used, out.data()))
             {
                 host_read_barrier();
                 return true;
@@ -5299,6 +5538,51 @@ extern "C"
         const int n = capacity < 6 ? capacity : 6;
         for (int i = 0; i < n; ++i) out[i] = g_prompt_cold_counters[i].load(std::memory_order_relaxed);
         return n;
+    }
+
+    // Process totals of the tiered prompt spans' choice (prompt_cold_span_impl): spans the choice saw, spans the whole-stack
+    // stream computed, spans the conveyor computed, stream choices whose memory plan found no room, stream choices whose stacks
+    // did not lock. Monotonic.
+    TSG_EXPORT int TSGgml_MoePromptStreamChoiceCounters(long long* out, int capacity)
+    {
+        if (out == nullptr || capacity <= 0) return 0;
+        const int n = capacity < 5 ? capacity : 5;
+        for (int i = 0; i < n; ++i) out[i] = g_prompt_choice_counters[i].load(std::memory_order_relaxed);
+        return n;
+    }
+
+    // The calling thread's device's measured rates of the choice: the stream's and the conveyor's ns per byte (0 until
+    // measured), then each one's timed calls (a rate counts from the second).
+    TSG_EXPORT int TSGgml_MoePromptStreamRates(double* out, int capacity)
+    {
+        if (out == nullptr || capacity <= 0) return 0;
+        PromptStreamChoice c;
+        {
+            std::lock_guard<std::mutex> lock(g_prompt_choice_mutex);
+            c = g_prompt_choice[tsg::g_active_rank];
+        }
+        const double values[4] = { c.stream_calls >= 2 ? c.stream_ns_per_byte : 0.0, c.cold_calls >= 2 ? c.cold_ns_per_byte : 0.0,
+            static_cast<double>(c.stream_calls), static_cast<double>(c.cold_calls) };
+        const int n = capacity < 4 ? capacity : 4;
+        for (int i = 0; i < n; ++i) out[i] = values[i];
+        return n;
+    }
+
+    // Test seam: the calling thread's device's rates as measured (ns per byte, both > 0) and held there (the spans' timings do
+    // not move them, so each span's choice is the rates'), or, with either <= 0, unmeasured and no longer held (the next spans
+    // measure them again).
+    TSG_EXPORT void TSGgml_MoePromptStreamRatesForTests(double stream_ns_per_byte, double cold_ns_per_byte)
+    {
+        std::lock_guard<std::mutex> lock(g_prompt_choice_mutex);
+        PromptStreamChoice& c = g_prompt_choice[tsg::g_active_rank];
+        c = PromptStreamChoice();
+        if (stream_ns_per_byte > 0 && cold_ns_per_byte > 0)
+        {
+            c.stream_ns_per_byte = stream_ns_per_byte;
+            c.cold_ns_per_byte = cold_ns_per_byte;
+            c.stream_calls = c.cold_calls = 2;
+            c.held = true;
+        }
     }
 
     // Test seam: n bytes at p read the way the prompt conveyor reads a mapped expert (pread on the file behind the mapping, the

@@ -243,6 +243,9 @@
     <ReferenceNativeSymbol Include="TSGgml_MoeMmSeamLayers" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeOffloadCounters" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoePromptColdCounters" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoePromptStreamChoiceCounters" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoePromptStreamRates" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoePromptStreamRatesForTests" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeMappedSourceReadForTests" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeWholeLayerPromptMode" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeWholeLayerPromptStacks" SymbolType="Function" />

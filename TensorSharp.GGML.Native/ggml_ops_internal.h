@@ -1319,9 +1319,10 @@ namespace tsg
     // A wider span streams the layer. Read per graph build.
     int host_moe_tier_max_rows(const MoeHotTier& tier);
     // A prompt-width span (from moe_stream_rows_threshold) of a tiered layer on a discrete device (moe_prompt_conveyor_backend):
-    // the tier keeps its routes and the seam streams the cold ones' experts to the device once each (moe_prompt_cold_routes),
-    // instead of the span streaming the layer's whole routed set (or, where that does not fit beside the tier, every route
-    // running on the host). TS_HOST_MOE_PROMPT_COLD=0 (or a tier's test mode 0) keeps the old way. Read per graph build.
+    // the tier keeps its routes and the seam computes the cold ones on the device (moe_prompt_cold_span: the whole-stack stream
+    // or the prompt conveyor, each cold expert once), instead of the span streaming the layer's whole routed set (or, where
+    // that does not fit beside the tier, every route running on the host). TS_HOST_MOE_PROMPT_COLD=0 (or a tier's test mode 0)
+    // keeps the old way. Read per graph build.
     bool host_moe_tier_takes_prompt(const MoeHotTier& tier, const HostMoeSegment& hm);
     // The backends the prompt conveyor serves (moe_routes_on_device: pinned host staging through the device's host buffer
     // type, async uploads, the grouped products): discrete ggml_cuda and ggml_vulkan devices.
@@ -1351,7 +1352,8 @@ namespace tsg
         kSeamFaultSwapSourceEvicted = 5,   // a tier swap's source pages read as not in memory (tier_adapt skips the swap)
         kSeamFaultPinnedUnavailable = 6,   // discrete Vulkan's pinned transfer memory is unavailable (the transfers wait)
         kSeamFaultStreamNoRoom = 7,     // a MoE-stream graph's memory plan finds no room (plan_moe_stream_memory)
-        kSeamFaultKinds = 8,
+        kSeamFaultStreamUnpinned = 8,   // a tiered prompt span's stream finds its stacks not page-locked (prompt_cold_span_impl)
+        kSeamFaultKinds = 9,
     };
     bool host_moe_seam_fault(int kind);
     // The cold routes of a tiered prompt span (ids / weights / pad [cold_used, seq] from host_moe_split_hot_routes, x
@@ -1359,6 +1361,12 @@ namespace tsg
     // the measured split gives it (ggml_ops_moe.cpp). False, with nothing written, where it does not apply.
     bool moe_prompt_cold_routes(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* weights,
                                 const std::uint8_t* pad, int cold_used, float* out);
+    // The tiered seam's entry for those cold routes (the same arguments): with TS_HOST_MOE_PROMPT_COLD unset on ggml_cuda, the
+    // span's whole-stack stream (moe_ffn_prefill_graph_impl from page-locked stacks) where its memory plan fits now, its stacks
+    // lock and its estimate at the measured stream rate beats the conveyor's at the measured conveyor rate; otherwise, and for
+    // an explicit device / split / host, moe_prompt_cold_routes. False, with nothing written, where neither applies.
+    bool moe_prompt_cold_span(const HostMoeSegment& hm, const float* x, const std::int32_t* ids, const float* weights,
+                              const std::uint8_t* pad, int cold_used, float* out);
     // Whether a whole (untiered) host layer's prompt-width span goes through the prompt conveyor as a tier with no hot part:
     // one discrete device, experts the mapping serves from their file; by default the layers the model marked
     // (TSGgml_MoeWholeLayerPromptStacks) on ggml_vulkan; TS_HOST_MOE_WHOLE_LAYER_PROMPT=1 every whole host layer, =0 none.
@@ -1370,8 +1378,16 @@ namespace tsg
     // The whole host layers marked for the prompt conveyor whose gate stacks a release covers, or all of them.
     void moe_whole_layer_stacks_forget(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans);
     void moe_whole_layer_stacks_forget_all();
-    // TS_HOST_MOE_PROMPT_COLD: 0 off, 1 the measured split, 2 every cold expert on the host, 3 every one on the device
-    // (default: reproducible arithmetic run to run).
+    // TS_HOST_MOE_PROMPT_COLD (moe_prompt_cold_mode; a tier's test mode, MoeHotTier::prompt_mode): what a tiered layer's
+    // prompt-width span on a discrete device does with the routes its tier does not hold.
+    enum PromptColdMode
+    {
+        kPromptColdOff = 0,      // "0" / "off": the span leaves the tier (no tier part) and streams the layer's routed experts
+        kPromptColdSplit = 1,    // "split": the measured device/host split of the cold experts
+        kPromptColdHost = 2,     // "host": every cold expert on the host
+        kPromptColdDevice = 3,   // "device": every cold expert through the prompt conveyor
+        kPromptColdAuto = 4,     // unset: per layer and step, the whole-stack stream or the conveyor (moe_prompt_cold_span)
+    };
     int moe_prompt_cold_mode();
     // Frees the device staging a prompt pass's split used (end of host_moe_execute_segments); nothing when none ran.
     void moe_prompt_cold_release_device();

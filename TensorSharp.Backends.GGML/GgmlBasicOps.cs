@@ -2185,8 +2185,37 @@ namespace TensorSharp.GGML
             return values;
         }
 
-        /// <summary>Test seam: the prompt-width cold-route split's mode for the tier of the layer whose gate stack is at
-        /// <paramref name="gate"/> (0 off, 1 split, 2 host, 3 device, -1 the default). False when it has no tier.</summary>
+        /// <summary>Process totals of the tiered prompt spans' choice between the whole-stack stream and the prompt conveyor
+        /// (TSGgml_MoePromptStreamChoiceCounters; TS_HOST_MOE_PROMPT_COLD unset, ggml_cuda): spans the choice saw, spans the
+        /// stream computed, spans the conveyor computed, stream choices whose memory plan found no room, stream choices whose
+        /// stacks could not be page-locked. Monotonic.</summary>
+        public static unsafe long[] MoePromptStreamChoiceCounters()
+        {
+            var values = new long[5];
+            fixed (long* p = values)
+                GgmlNative.TSGgml_MoePromptStreamChoiceCounters(p, values.Length);
+            return values;
+        }
+
+        /// <summary>The calling thread's device's measured rates of that choice (TSGgml_MoePromptStreamRates): the stream's and
+        /// the conveyor's nanoseconds per byte (0 until measured), and the calls each has timed (a rate counts from the
+        /// second).</summary>
+        public static unsafe (double StreamNsPerByte, double ColdNsPerByte, int StreamCalls, int ColdCalls) MoePromptStreamRates()
+        {
+            double* values = stackalloc double[4];
+            if (GgmlNative.TSGgml_MoePromptStreamRates(values, 4) < 4) return default;
+            return (values[0], values[1], (int)values[2], (int)values[3]);
+        }
+
+        /// <summary>Test seam: the calling thread's device's rates of that choice as if measured (nanoseconds per byte, both
+        /// positive) and held, so the spans' own timings do not move them and every span chooses by them; or, with either not
+        /// positive, unmeasured again and no longer held.</summary>
+        public static void MoePromptStreamRatesForTests(double streamNsPerByte, double coldNsPerByte)
+            => GgmlNative.TSGgml_MoePromptStreamRatesForTests(streamNsPerByte, coldNsPerByte);
+
+        /// <summary>Test seam: the prompt-width cold-route mode for the tier of the layer whose gate stack is at
+        /// <paramref name="gate"/> (0 off, 1 split, 2 host, 3 device, 4 the whole-stack stream or the conveyor by measure, -1
+        /// the default: TS_HOST_MOE_PROMPT_COLD, unset 4). False when it has no tier.</summary>
         public static bool MoeHotTierSetPromptMode(IntPtr gate, int mode) => GgmlNative.TSGgml_MoeHotTierSetPromptMode(gate, mode) != 0;
 
         /// <summary>Test seam: whether a whole host layer's prompt-width span takes the prompt conveyor (1 every whole host layer,
@@ -2261,6 +2290,9 @@ namespace TensorSharp.GGML
             /// <summary>A MoE-stream graph's memory plan finds no room: a span of up to 512 rows runs on the host, a wider one
             /// streams in smaller batches, without asking the device.</summary>
             StreamNoRoom = 7,
+            /// <summary>A tiered prompt span's whole-stack stream finds its stacks not page-locked: the prompt conveyor takes the
+            /// span.</summary>
+            StreamUnpinned = 8,
         }
 
         /// <summary>Test seam: the next <paramref name="count"/> checks of <paramref name="fault"/> fail as their allocation or

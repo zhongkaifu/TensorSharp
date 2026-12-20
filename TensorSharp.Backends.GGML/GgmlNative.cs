@@ -2055,6 +2055,12 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_MoePromptColdCounters(long* output, int capacity);
         [LibraryImport(DllName)]
+        internal static unsafe partial int TSGgml_MoePromptStreamChoiceCounters(long* output, int capacity);
+        [LibraryImport(DllName)]
+        internal static unsafe partial int TSGgml_MoePromptStreamRates(double* output, int capacity);
+        [LibraryImport(DllName)]
+        internal static partial void TSGgml_MoePromptStreamRatesForTests(double streamNsPerByte, double coldNsPerByte);
+        [LibraryImport(DllName)]
         internal static partial int TSGgml_MoeHotTierSetPromptMode(IntPtr gate, int mode);
         [LibraryImport(DllName)]
         internal static partial void TSGgml_MoeWholeLayerPromptMode(int mode);
