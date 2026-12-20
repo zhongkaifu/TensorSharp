@@ -195,6 +195,9 @@ public class HostLoadRefusalProcessTests : IDisposable
         new object[] { new[] { "--gpu-device", "abc" }, "--gpu-device", true },
         new object[] { new[] { "--draft-model", "missing-drafter.gguf" }, "--draft-model", true },
         new object[] { new[] { "--prefill-chunk-size", "abc" }, "--prefill-chunk-size", false },   // server only
+        // The context window's flag (MAX_CONTEXT's spelling): a positive number of tokens, refused before any load.
+        new object[] { new[] { "--max-context", "0" }, "Invalid --max-context value '0'", true },
+        new object[] { new[] { "--max-context", "many" }, "Invalid --max-context value 'many'", true },
     };
 
     [Theory]
@@ -205,6 +208,30 @@ public class HostLoadRefusalProcessTests : IDisposable
         AssertOneConfigurationErrorLine(RunServerWith(missing, args), option);
         if (cliToo)
             AssertOneConfigurationErrorLine(RunCliWith(missing, args), option);
+    }
+
+    /// <summary>
+    /// <c>--max-context N</c> is MAX_CONTEXT on the command line, on both hosts, and wins over an inherited MAX_CONTEXT: the
+    /// model loads with the flag's window (its "Context length" line). The partial projector then refuses the load, so the
+    /// server exits instead of serving. Before the flag the server called it an unknown option and the CLI dropped it
+    /// (its switch has no unknown-flag trap) and loaded with the environment's 4096.
+    /// </summary>
+    [Fact]
+    public void BothHosts_MaxContextFlag_SetsTheWindowOverTheEnvironment()
+    {
+        string model = new NemotronSyntheticModelBuilder().Write(Path.Combine(_dir, "nemotron-tiny.gguf"));
+        string partial = new NemotronSyntheticMmprojBuilder { Omit = new[] { "mm.model.mlp.0.weight" } }
+            .Write(Path.Combine(_dir, "partial-projector.gguf"));
+        var environment = new Dictionary<string, string> { ["MAX_CONTEXT"] = "4096" };
+        string[] args = { "--max-context", "777", "--mmproj", partial };
+
+        foreach (HostRun run in new[] { RunCliWith(model, args, environment), RunServerWith(model, args, environment: environment) })
+        {
+            string context = $"exit={run.ExitCode}\n--- stderr ---\n{run.Stderr}\n--- stdout (tail) ---\n{Tail(run.Stdout)}";
+            Assert.True(run.Stdout.Contains("Context length: using MAX_CONTEXT=777;", StringComparison.Ordinal), context);
+            Assert.DoesNotContain("MAX_CONTEXT=4096", run.Stdout, StringComparison.Ordinal);
+            Assert.True(run.ExitCode == ModelLoadRefusedExitCode, context);
+        }
     }
 
     [Theory]

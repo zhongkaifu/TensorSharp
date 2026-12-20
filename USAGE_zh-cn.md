@@ -359,6 +359,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model <model.gguf> --backend cu
 
 | 参数 | 说明 |
 |---|---|
+| `--max-context <N>` | 要分配的上下文窗口（token 数），覆盖 GGUF 自报的长度：即 `MAX_CONTEXT` 的命令行写法（相当于 llama.cpp 的 `--ctx-size`），同时给出时以本参数为准。设了它就是**硬上限**：缓存加一个提示词步骤装得下就照办，装不下就带着具体数字拒绝加载；提示词长到没有空间留给回复时报配置错误。默认：自报长度只作**上界**，权重加载后限制到设备装得下的大小（见下文 `MAX_CONTEXT`）。取值不是正整数 token 数时报配置错误。 |
 | `--kv-cache-dtype <type>` | KV 缓存精度：`f32`、`f16`、`q8_0` 或 `q4_0`（默认：自动——由后端 / 模型决定；环境变量 `KV_CACHE_DTYPE`）。量化 / 半精度 KV 缓存以微小数值漂移换取内存节省；`q4_0`（约 0.56 字节/元素，约为 f32 的 1/7）是最激进的档位，面向 KV 缓存占主导内存的超长（128K–256K）上下文。块量化缓存（`q8_0`/`q4_0`）在 GGML 后端走其 flash 路径，包含 Qwen4 的 QSA 层（随附的 [Qwen4 配置](config/README.md)使用 `f16`）；在 `--backend cuda` 上，共享解码运行时上的每个模型族（Qwen 3.5/3.6/3.8、Mistral 3、Hunyuan Dense）的 `q8_0` 由 CUDA 执行器自己的 flash 内核运行（decode、验证窗口与 prompt 分块读取的字节约为 `f16` 的一半；这些内核不接的路径会警告一次并走通用注意力；LFM3 的滑动窗口层的 band 与环形缓存路径在那里只接 F16 缓存，因此它的 `q8_0` 不走整图前向），而 `q4_0` 会让模型在那里不走整图前向（Qwen3.8 Flash Next 只能以整图运行，因此用 `q4_0`，或在带 QSA 层时用 `q8_0`，它的第一步就会失败：请为它保持 `f16`）；DeepSeek V4.1 会在加载时拒绝它们（它的缓存在每个后端上都是 F16），显式的 `f32` 按 F16 运行并打印提示。 |
 | `--prompt-attention <path>` | `--backend cuda`（CUDA 执行器）上 prompt 分块注意力的算术。默认：能运行处为 `int8`，其他情况为 `f16`。`int8` 的 Q K^T 用 INT8 张量核心、P V 用 E4M3 张量核心，适用于 256 宽的注意力头、F16 缓存与至少 1,024 个键的窗口，需 `sm_120a` / `sm_121a` 构建；其他情况（其他 GPU、`q8_0` 缓存、其他头宽）默认静默改用 `f16`，只有显式的 `--prompt-attention int8` 会警告一次。`f16` 运行 16 位分段累加的 prompt 内核，与 issue #383 之前的默认逐位一致：需要保持之前的数值时选它。`f32acc` 让张量核心的每个乘积都以 F32 累加（在工作站与数据中心 GPU 上比 `f16` 快，在 GeForce 卡上更慢，首次使用时会报告）。`int8` 与 `f32acc` 未通过 issue #376 在少数长代码窗口上的长上下文质量门槛（散文与检索不受影响）；`int8` 由维护者决定设为默认。decode 行、验证窗口与草稿始终使用 16 位内核。环境变量：`TS_PROMPT_ATTENTION`（命令行参数优先）。 |
 | `--diffusion-products <p>` | `--backend ggml_cuda` 与 `ggml_metal`（需 M5 级 GPU）上扩散模型（MiniMax-H3-Image、MiniMax-H3 视频、Qwen-Image 2.1）宽权重矩阵乘的算术：`bf16`（默认：按原样，BF16 与 Q4_K 走 cuBLAS BF16）、`int8`（DiT 的投影在 int8 Tensor Core 上运行，Metal 上则走 GPU 的张量 API，每行权重与每个 token 舍入为 8 位：更快，但会改变图像）或 `int8-all`（`int8` 再加上 VAE 解码器的 F16 投影，仅 `ggml_cuda`）。其他后端按原样运行（会给出警告）。配置键 `diffusion-products`；设置 `TS_DIFFUSION_PRODUCTS`。取代 `TS_H3_INT8_MATMUL`（`1` 即 `int8`，`all` 即 `int8-all`），两个主机现在都会拒绝该旧变量。 |
@@ -812,6 +813,7 @@ Unix IPC 并非完整隔离边界：macOS 为兼容性保留共享临时目录�
 | `--seed <N>` | 随机种子（`-1` = 非确定性） |
 | `--stop <string>` | 停止序列（可重复指定）。在默认的 `--sampling-precedence config` 下，请求体里的 `stop`/`stop_sequences` 会与这里的列表**合并**；在 `request` 下则完全替换。 |
 | `--sampling-precedence <config\|request>` | 当请求同时携带了你在上面配置过的采样参数时，以谁为准。`config`（默认）保留你的配置值 —— VS Code Copilot Chat 等客户端会把 `temperature`/`top_p` 硬编码进每一次请求，否则就会静默覆盖你的配置；你**没有**配置过的参数仍然取请求中的值。`request` 恢复“客户端优先”。环境变量：`TENSORSHARP_SAMPLING_PRECEDENCE`。 |
+| `--max-context <N>` | 托管模型要分配的上下文窗口（token 数），覆盖 GGUF 自报的长度：即 `MAX_CONTEXT` 的命令行写法（相当于 llama.cpp 的 `--ctx-size`），同时给出时以本参数为准。设了它就是**硬上限**：缓存加一个提示词步骤装得下就照办，装不下就带着具体数字拒绝加载。默认：自报长度只作**上界**，权重加载后限制到设备装得下的大小（见下文**运行时环境变量**中的 `MAX_CONTEXT`）。它不决定 KV 块池的大小（`TS_SCHED_NUM_BLOCKS`）。取值不是正整数 token 数时报配置错误（退出码 1）。 |
 | `--kv-cache-dtype <type>` | 托管模型的 KV 缓存精度：`f32`、`f16`、`q8_0` 或 `q4_0`（量化缓存以微小数值漂移换取内存节省；各档位的取舍见上文 CLI 参数表）。默认：自动 —— 由后端 / 模型决定。环境变量：`KV_CACHE_DTYPE`。 |
 | `--context-compaction <summarize\|drop>` | 对话超出模型上下文窗口时的处理方式。`summarize`（默认）像 OpenAI Codex 的压缩那样，让模型为最早的一部分对话写一份交接摘要，prompt 用它代替这些消息：最新的请求及其最新一轮工具调用保持原文，被摘要覆盖的部分会在摘要旁保留最新的若干条用户请求（有预算上限）；摘要按对话内容缓存，同一对话的下一个请求会复用它及其 KV 前缀，而不是重写一遍。摘要后的 prompt 再次超出窗口时，旧摘要会被并入新的摘要。`drop` 直接删除最早的轮次和工具轮次，不留任何记录（即此选项之前的行为）。摘要写不出来时（模型出错、回答为空）会打印警告并回退到 `drop`；指令与最新请求已占满窗口、摘要放不下时（放进去也会立刻被删掉）则不写摘要。保持附件文档原文的请求不会被摘要。环境变量：`TS_CONTEXT_COMPACTION`。 |
 | `--prompt-attention <path>` | `--backend cuda` 上 prompt 分块注意力的算术：`int8`（能运行处的默认；其他情况为 `f16`）、`f16`（之前默认的内核，逐位一致）或 `f32acc`（各自运行什么、在哪里可用，见上文 CLI 参数表）。`int8` 会改变 issue #376 质量门槛中少数长代码窗口的结果；`--prompt-attention f16` 保持之前的数值。decode、验证与草稿行保持 16 位内核。未知取值在启动时被拒绝。环境变量：`TS_PROMPT_ATTENTION`（命令行参数优先）。 |
@@ -877,7 +879,7 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 |---|---|
 | `BACKEND` | 未传 `--backend` 时使用的默认计算后端（`cpu`、`cuda`、`mlx`、`ggml_cpu`、`ggml_metal`、`ggml_cuda` 或 `ggml_vulkan`；默认：macOS 为 `ggml_metal`，其他平台为 `ggml_cpu`） |
 | `MAX_TOKENS` | 未传 `--max-tokens` 时的最大生成长度：请求未携带上限时用它填充，请求要求更多时按它截断（默认：`20000`，该默认值只填充、不截断） |
-| `MAX_CONTEXT` | 要分配的上下文窗口，覆盖 GGUF 自报的长度。设了它就是**硬上限**：缓存加一整个 `n_ubatch` 的计算图装得下就照办，装不下就带着具体数字拒绝加载。不设时，自报长度只是**上界**——权重加载完之后运行时会去问各设备实际还剩多少显存，按能装下的大小定上下文，并把选中的值打印出来。GLM-5.2 自报 1,048,576 token（约 93 GiB 的 KV）；在 3x RTX PRO 6000 上按层切分选到 342,272，`--tp 3` 选到 91,136，`--n-cpu-moe 30` 选到 646,400。在 `--backend cuda` 上，共享解码运行时（其上的每个模型族：Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next、Mistral 3、Hunyuan Dense）加载时不分配窗口：每个请求都在按它自己大小创建的 slot 里运行，所以 `MAX_CONTEXT` 是单个请求能达到的最长上下文；主缓存从 1,024 个单元起步（`TS_KV_INITIAL_TOKENS` 只能让它更小，不能更大） |
+| `MAX_CONTEXT` | 要分配的上下文窗口，覆盖 GGUF 自报的长度（CLI 和服务端的 `--max-context N` 也设置它，同时给出时以参数为准）。设了它就是**硬上限**：缓存加一整个 `n_ubatch` 的计算图装得下就照办，装不下就带着具体数字拒绝加载。不设时，自报长度只是**上界**——权重加载完之后运行时会去问各设备实际还剩多少显存，按能装下的大小定上下文，并把选中的值打印出来。GLM-5.2 自报 1,048,576 token（约 93 GiB 的 KV）；在 3x RTX PRO 6000 上按层切分选到 342,272，`--tp 3` 选到 91,136，`--n-cpu-moe 30` 选到 646,400。在 `--backend cuda` 上，共享解码运行时（其上的每个模型族：Qwen 3.5/3.6/3.8、Qwen 3.8 Flash Next、Mistral 3、Hunyuan Dense）加载时不分配窗口：每个请求都在按它自己大小创建的 slot 里运行，所以 `MAX_CONTEXT` 是单个请求能达到的最长上下文；主缓存从 1,024 个单元起步（`TS_KV_INITIAL_TOKENS` 只能让它更小，不能更大） |
 | `TENSORSHARP_CUDA_DEVICE_BUDGET_MB` | `--backend cuda`：容量检查与分配器可使用的显存（MB）。未设置时读取独占显存：NVML（存在时才加载）约束 cuMemGetInfo——在 Windows（WDDM）上后者的总量包含共享系统内存，空闲量只计本进程；在 Windows 上，会超出独占显存的分配会先交还缓存块和已结束的会话，而不是溢出到共享内存。在 Linux 上，除非设置了该值，这一保护不启用。缺少 NVML 或 GPU 与其他进程共用时，可设为略低于独占显存。详见[环境变量矩阵](docs/env_var_feature_matrix_zh-cn.md)。 |
 | `VIDEO_SAMPLE_FPS` | 输入视频作为多模态提示词时每秒抽取的帧数；基于时间的抽帧（默认：`1`）。它与视频生成的输出参数 `--fps` 无关 |
 | `VIDEO_MAX_FRAMES` | 输入视频作为多模态提示词时抽取帧数的可选上限（超出时均匀降采样）；未设置或为 `0` 表示不限制（默认：不限制）。它与视频生成的输出参数 `--video-frames` 无关 |
@@ -2030,7 +2032,7 @@ GLM-5.3-Flash 运行于共享解码运行时，忽略所有 `TS_GLM_*` 变量，
 | Prefill 微批 | `1024` | `TS_GLM_UBATCH=N`——在 GLM-5.2 上、显存允许时，`2048` 实测 pp2048 1145.8，对比 918.9 | — |
 | 按层切分使用的 GPU 数 | 1 | — | `--layer-split N` |
 | 每张卡为计算缓冲预留的余量 | `3072` MB | `TS_GLM_VRAM_RESERVE_MB=N` | — |
-| 上下文窗口 | 自报长度只作**上界**，加载后按实际空闲显存重新定档 | `MAX_CONTEXT=N` 把它变成硬上限 | —（仅环境变量） |
+| 上下文窗口 | 自报长度只作**上界**，加载后按实际空闲显存重新定档 | `MAX_CONTEXT=N` 把它变成硬上限 | `--max-context N` |
 | 张量并行切哪一半 | `3`（头 + 路由专家） | `TS_GLM_TP_SHARD`（1 头、2 专家、3 两者都切）、`TS_GLM_TP_OVERSUBSCRIBE=1` 允许多个 rank 挤在一张卡上做测试 | `--tp N` |
 | 主机端专家从 GGUF 映射直接读取 | 开启 | `TS_GLM_MOE_MMAP=0` 改为拷进私有缓冲 | 由 `--n-cpu-moe N` 决定哪些层 |
 | 跨序列的批处理融合解码 | 开启 | **`TS_BATCHED_FUSED_DECODE=0`** 可关闭 | — |
@@ -2064,7 +2066,7 @@ V4.1 运行于共享解码运行时；完整情况见
 | GPU 数 | **一张**（232 GiB 的检查点放不下） | `TENSORSHARP_LAYER_SPLIT_DEGREE`、`TENSORSHARP_TP_DEGREE` | `--layer-split N` 或 `--tp N` |
 | 显式的每 GPU 层数 | 自动放置 | `TS_MINIMAX_M3_LAYER_SPLIT` | — |
 | 注意力路径 | `auto`：位置 2048 之前稠密，之后用 TensorSharp CUDA MSA 内核 | `TS_MINIMAX_M3_MSA=auto\|dense\|ggml\|kernel` | — |
-| 上下文窗口 | 以声明的 1,048,576 为上限，限制到能放下的大小并记录 | `MAX_CONTEXT=N` 使其成为硬限制；`TS_MINIMAX_M3_PLAN_CTX_TOKENS` 决定所有槽位的 K/V 预留 | —（仅环境变量） |
+| 上下文窗口 | 以声明的 1,048,576 为上限，限制到能放下的大小并记录 | `MAX_CONTEXT=N` 使其成为硬限制；`TS_MINIMAX_M3_PLAN_CTX_TOKENS` 决定所有槽位的 K/V 预留 | `--max-context N` |
 | KV 缓存 | 每个序列槽位的 F16 K、V 与索引键；拒绝块量化类型 | — | `--kv-cache-dtype`（仅 `f16`；`f32` 会带警告地以 F16 运行） |
 | 主机专家 | 关闭 | `TS_MINIMAX_M3_CPU_MOE=auto` | `--n-cpu-moe N`（仅按层切分） |
 | 按层切分的流水线 prefill | 两张及以上 CUDA GPU 且无主机专家时自动开启 | `TS_MINIMAX_M3_PIPELINE`、`TS_MINIMAX_M3_PIPELINE_UBATCH` | — |
