@@ -15,6 +15,7 @@
 // They run without a model.
 
 using System.Collections.Generic;
+using System.Globalization;
 using TensorSharp.Runtime;
 using Xunit;
 
@@ -259,4 +260,15 @@ public class Jinja2TemplateTests
     [InlineData("{{ s[3] }}", "a😀b", "")]
     public void StringsAreIndexedByCodePoint(string template, string value, string expected)
         => Assert.Equal(expected, Render(template, new Dictionary<string, object> { ["s"] = value }));
+
+    /// <summary>A template asks whether it may call a function the way it asks for a variable (Muse and Llama templates date
+    /// their system message so); a variable of that name still shadows it.</summary>
+    [Fact]
+    public void AFunctionIsDefined()
+    {
+        const string date = "{{ strftime_now('%Y') if strftime_now is defined else 'none' }}";
+        Assert.Equal(DateTime.Now.ToString("yyyy", CultureInfo.InvariantCulture), Render(date, new Dictionary<string, object>()));
+        Assert.Equal("yes", Render("{% if raise_exception is not undefined %}yes{% endif %}", new Dictionary<string, object>()));
+        Assert.Equal("no", Render("{{ 'yes' if made_up is defined else 'no' }}", new Dictionary<string, object>()));
+    }
 }

@@ -38,6 +38,12 @@ public sealed class MuseGlimmer15ProtocolTests
         Assert.Equal(Arch, ChatProtocolRegistry.For(Arch)!.Id);
     }
 
+    /// <summary>The system message says today's date, as transformers and llama.cpp render it.</summary>
+    [Fact]
+    public void TheSystemMessageIsDated()
+        => Assert.Contains($"Knowledge cutoff: 2026-02-28.\n\nCurrent date: {DateTime.Now:yyyy-MM-dd}.\n\nReasoning strength",
+            Render([new ChatMessage { Role = "user", Content = "Hi" }]));
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]

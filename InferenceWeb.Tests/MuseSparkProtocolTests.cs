@@ -63,7 +63,16 @@ public sealed class MuseSparkProtocolTests
         var fixture = data.RootElement[index];
         var context = (Dictionary<string, object>)ChatMlOutputParser.JsonElementToObject(fixture.GetProperty("context"))!;
         var template = new Jinja2Template(ReadFixture(fixture.GetProperty("template").GetString()!));
-        Assert.Equal(fixture.GetProperty("expected").GetString(), template.Render(context));
+        Assert.Equal(fixture.GetProperty("expected").GetString(), Undated(template.Render(context)));
+    }
+
+    /// <summary>The references were rendered by a Jinja that has no strftime_now: they lack the date line that transformers,
+    /// llama-server and TensorSharp render after the knowledge cutoff.</summary>
+    private static string Undated(string prompt)
+    {
+        string line = $"Current date: {DateTime.Now:yyyy-MM-dd}.\n\n";
+        Assert.Contains($"Knowledge cutoff: 2026-01-04.\n\n{line}", prompt);
+        return prompt.Replace(line, "", StringComparison.Ordinal);
     }
 
     [Theory]
@@ -91,7 +100,7 @@ public sealed class MuseSparkProtocolTests
             enableThinking: fixture.GetProperty("thinking").GetBoolean(),
             reasoningEffort: context.TryGetProperty("reasoning_effort", out var effort) ? effort.GetString() : null);
         Assert.True(fixture.GetProperty("llama_jinja_matches").GetBoolean());
-        Assert.Equal(fixture.GetProperty("expected").GetString(), actual);
+        Assert.Equal(fixture.GetProperty("expected").GetString(), Undated(actual));
     }
 
     [Theory]
