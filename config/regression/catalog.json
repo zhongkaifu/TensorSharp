@@ -752,6 +752,7 @@
       ],
       "configuration_status": "configured",
       "presets": [
+        "agent-muse-glimmer-1.5-30b",
         "muse-glimmer-1.5-30b",
         "muse-glimmer-30b",
         "muse-glimmer-30b-iq2xxs"
@@ -1136,6 +1137,59 @@
         "docs/models/qwen35.md"
       ],
       "layout": "moe",
+      "notes": [
+        "Privileged host settings are never replayed automatically; use isolated fixture tools. Existing absolute skills/model defaults need explicit overrides."
+      ],
+      "status": "configured"
+    },
+    {
+      "id": "agent-muse-glimmer-1.5-30b",
+      "config": "config/agent-muse-glimmer-1.5-30b.json",
+      "kind": "agent",
+      "family": "muse-glimmer",
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
+      ],
+      "scenarios": [
+        "cli_text",
+        "cli_prefill",
+        "cli_decode",
+        "cli_multi_turn",
+        "cli_thinking",
+        "cli_tools",
+        "forced_logits",
+        "forced_logits_sequence",
+        "server_chat",
+        "client_http_live",
+        "server_stream",
+        "server_cancel",
+        "server_reset_cache",
+        "server_structured",
+        "server_tools",
+        "server_agents",
+        "cli_image"
+      ],
+      "source_evidence": [
+        "config/agent-muse-glimmer-1.5-30b.json",
+        "TensorSharp.Models/Models/MuseGlimmer/MuseGlimmerArchitecture.cs",
+        "docs/models/muse-glimmer.md"
+      ],
+      "layout": "dense",
+      "file_sizes": {
+        "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": 15686273440,
+        "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf": 1664293760,
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": 1883980192
+      },
       "notes": [
         "Privileged host settings are never replayed automatically; use isolated fixture tools. Existing absolute skills/model defaults need explicit overrides."
       ],

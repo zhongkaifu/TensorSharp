@@ -43,12 +43,10 @@
   "kv-cache-dtype": "q8_0",
   "continuous-batching": true,
 
-  // Agent sampling, not chat sampling, and it has to be pinned or the two
-  // hosts disagree: the CLI's chat path overlays this GGUF's own
-  // general.sampling.temp = 1.0 onto anything left unset, while the server
-  // ignores that metadata and falls to its built-in 0.8.
+  // Agent sampling, not chat sampling, and it has to be pinned: left unset,
+  // both hosts would take this GGUF's own general.sampling.temp = 1.0.
   // --code-exec-temperature is not a fix either -- it rewrites a temperature
-  // only while it still sits at that built-in 0.8. 0.3 keeps tool-call JSON
+  // only while it sits at the hosts' built-in 0.8. 0.3 keeps tool-call JSON
   // and code reliable while staying off greedy, which is what a
   // hybrid-thinking Qwen needs to avoid degenerate loops.
   "temperature": 0.3,
@@ -56,10 +54,9 @@
   "top-p": 0.8,
   "min-p": 0,
 
-  // 1.0 = no repetition penalty, pinned so both hosts agree on every turn: the
-  // server starts at 1.1 and strips it only on turns that offer tools, while
-  // the CLI's chat path does not default it at all. A penalty window fights
-  // the indentation and closing delimiters of generated code.
+  // 1.0 = no repetition penalty, pinned so that no default brings one back: a
+  // penalty window fights the indentation and closing delimiters of generated
+  // code.
   "repeat-penalty": 1.0,
 
   // UD-Q4_K_XL (16.4 GB), not Q8_0 (27.1 GB). Q8_0 fits in 48 GB but leaves

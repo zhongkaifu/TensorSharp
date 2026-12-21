@@ -90,6 +90,10 @@ dotnet run --project TensorSharp.Server.Host -c Release -- --backend ggml_cuda \
 在 Apple M5 Pro 与 NVIDIA RTX A5000 上，与 muse-inference（发布者的引擎）和 llama.cpp 的速度、内存和回答对比，见
 [Muse-Glimmer 1.5 对比报告](../perf/muse-glimmer-1.5-comparison_zh-cn.md)。
 
+[`config/agent-muse-glimmer-1.5-30b.json`](../../config/agent-muse-glimmer-1.5-30b.json) 在 Mac 上用同样的文件启动服务，并打开技能与
+代码执行。TensorAgent 从 32 GB 内存档位起提供 **Muse-Glimmer 1.5 30B**，投影器和草稿模型可选下载：
+[App 内的实测结果](../../TensorAgent/README.md#the-desktops-larger-models)。
+
 ## 共享解码运行时（2026-11 起）
 
 Muse-Glimmer 运行在[共享解码运行时](../design/unified-execution.md)上（`MuseGlimmerRuntimeModel`），与 Qwen 3.5、LFM3

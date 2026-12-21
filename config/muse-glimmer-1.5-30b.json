@@ -4,6 +4,8 @@
 // by itself (drop "draft-model" for plain decoding).
 // No sampling keys: the server and the CLI take the ones the model's file recommends (temperature 1, top-p 0.95, top-k 64, no
 // repetition penalty), which a request may still change. "max-context" fits a 24 GB GPU with the drafter and the projector.
+// Apple Silicon: the same file with --backend ggml_metal. With skills and code execution: config/agent-muse-glimmer-1.5-30b.json.
+// Speed and quality on an RTX A5000 and an M5 Pro: docs/perf/muse-glimmer-1.5-comparison.md.
 {
   "variables": {
     "modelRoot": "${TENSORSHARP_MODELS:-../models}",

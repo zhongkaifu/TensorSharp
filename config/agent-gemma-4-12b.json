@@ -32,21 +32,18 @@
   "max-tokens": 16384,
   "continuous-batching": true,
 
-  // Pinned deliberately, or the two hosts disagree: the CLI's chat path
-  // overlays this QAT GGUF's own general.sampling.temp = 1.0 onto every field
-  // left unset, while the server ignores that metadata and falls to its
-  // built-in 0.8. --code-exec-temperature is not a fix either -- it rewrites a
-  // temperature only while it still sits at that built-in 0.8, which
-  // 1.0 is not. 0.3 with Gemma's own nucleus shape keeps tool-call JSON and
+  // Pinned deliberately: left unset, both hosts would take this QAT GGUF's own
+  // general.sampling.temp = 1.0. --code-exec-temperature is not a fix either --
+  // it rewrites a temperature only while it sits at the hosts' built-in 0.8,
+  // which 1.0 is not. 0.3 with Gemma's own nucleus shape keeps tool-call JSON and
   // generated code reliable.
   "temperature": 0.3,
   "top-k": 64,
   "top-p": 0.95,
 
-  // 1.0 = no repetition penalty, pinned so both hosts agree on every turn: the
-  // server starts at 1.1 and strips it only on turns that offer tools, while
-  // the CLI's chat path does not default it at all. A penalty window fights
-  // the indentation and closing delimiters of generated code.
+  // 1.0 = no repetition penalty, pinned so that no default brings one back: a
+  // penalty window fights the indentation and closing delimiters of generated
+  // code.
   "repeat-penalty": 1.0,
 
   "model": {

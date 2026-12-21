@@ -112,6 +112,10 @@ shared graph builder, not to this family: [unified execution](../design/unified-
 Speed, memory and answers against muse-inference (the publisher's engine) and llama.cpp, on an Apple M5 Pro and an NVIDIA RTX
 A5000: [Muse-Glimmer 1.5 comparison](../perf/muse-glimmer-1.5-comparison.md).
 
+[`config/agent-muse-glimmer-1.5-30b.json`](../../config/agent-muse-glimmer-1.5-30b.json) serves the same files on a Mac with
+skills and code execution on. TensorAgent offers **Muse-Glimmer 1.5 30B** from the 32 GB memory tier, with the projector and
+the drafter as optional downloads: [what was measured in the app](../../TensorAgent/README.md#the-desktops-larger-models).
+
 ## The shared decoder runtime (since 2026-11)
 
 Muse-Glimmer runs on the [shared decoder runtime](../design/unified-execution.md) (`MuseGlimmerRuntimeModel`), like
