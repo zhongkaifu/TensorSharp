@@ -1873,9 +1873,7 @@ namespace TensorSharp.Models
 
         /// <summary>The model's Q4_K matrices are INT4 weights in groups of 256 (<see cref="GroupedInt4"/>), so its steps carry
         /// <see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>.</summary>
-        internal bool GroupedInt4Weights => _groupedInt4Weights ??= GroupedInt4.AllMatricesOf(_gguf);
-
-        private bool? _groupedInt4Weights;
+        internal bool GroupedInt4Weights => GroupedInt4File;
 
         /// <summary>Its matrices but the embedding table, whose rows the first step gathers, on an executor with kernels for them.</summary>
         private protected override bool ReadsPackedInt4(string weightName, QuantizedWeight weight)

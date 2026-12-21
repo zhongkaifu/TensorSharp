@@ -71,6 +71,10 @@ namespace TensorSharp.Models
             catch (Exception) { }
         }
 
+        /// <summary>The file's Q4_K matrices are INT4 weights in groups of 256 (<see cref="GroupedInt4"/>). Read with the weights:
+        /// some backends close the file once the devices hold them.</summary>
+        private protected bool GroupedInt4File { get; private set; }
+
         protected void LoadWeights()
         {
             // Parallel page-cache warm-up first: everything below (serial
@@ -80,6 +84,7 @@ namespace TensorSharp.Models
             ReadBonsaiMetadata();
             _gguf.PrefaultFileCache(info => ShouldLoadWeight(info) && ShouldPrefaultWeight(info),
                 ShouldPrefaultWeightWhenConstrained, logProgress: true);
+            GroupedInt4File = GroupedInt4.AllMatricesOf(_gguf);
             Console.Write("Loading model weights...");
             var (countF32, countQuant, totalQuantBytes, totalF32Bytes, mappedQuantBytes) = LoadTensorsFrom(_gguf);
             Console.WriteLine($" done ({countF32} F32 tensors, {countQuant} quantized tensors)");

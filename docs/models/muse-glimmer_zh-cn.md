@@ -88,7 +88,7 @@ dotnet run --project TensorSharp.Server.Host -c Release -- --backend ggml_cuda \
 专用：见[统一执行](../design/unified-execution.md)。`TS_GROUPED_INT4=0` 可保留 ggml 的 Q4_K 乘法。
 
 在 Apple M5 Pro 与 NVIDIA RTX A5000 上，与 muse-inference（发布者的引擎）和 llama.cpp 的速度、内存和回答对比，见
-[Muse-Glimmer 1.5 对比报告](../perf/muse-glimmer-1.5-comparison.md)。
+[Muse-Glimmer 1.5 对比报告](../perf/muse-glimmer-1.5-comparison_zh-cn.md)。
 
 ## 共享解码运行时（2026-11 起）
 
