@@ -576,6 +576,8 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q4_expert_down.cu)
     # Row-invariant products of quantized matrices for verify windows and batched decode (tsg_rowinv.h).
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_rowinv.cu)
+    # Products of packed group-256 INT4 weights and int8 tokens on the int8 tensor cores (tsg_cuda_int4_groups.h).
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_int4_groups.cu)
     # ggml-cuda's graph table as ggml-cuda sees it (its directory alone defines GGML_CUDA_USE_GRAPHS; GGML_CUDA_GRAPHS is on).
     set_source_files_properties(tsg_cuda_graph_keys.cu PROPERTIES COMPILE_DEFINITIONS GGML_CUDA_USE_GRAPHS)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_decode_attention.cu)

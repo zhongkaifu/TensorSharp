@@ -16,9 +16,11 @@ namespace TensorSharp.GGML
     /// slot (<paramref name="Rank"/>) that holds it, and where its bytes are in the model files: <paramref name="Path"/> indexes
     /// the upload's paths (-1: written from <paramref name="Host"/> itself), <paramref name="Offset"/> is the byte offset in
     /// that file; <see cref="Pieced"/>: assembled on the device from <see cref="GgmlWeightFilePiece"/>s, <paramref name="Host"/>
-    /// then only the bytes the key stands for, never read).</summary>
+    /// then only the bytes the key stands for, never read). <paramref name="Packed"/>: every graph that reads the weight does so in
+    /// products of programs marked <see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>, so where the device has
+    /// kernels for them and the matrix is INT4 in groups of 256, its packed copy is made in its place (tsg_int4_groups.h).</summary>
     public readonly record struct GgmlWeightFile(IntPtr Key, IntPtr Host, long Bytes, int Type, long Ne0, long Ne1, long Ne2,
-        int Rank, int Path, long Offset)
+        int Rank, int Path, long Offset, bool Packed = false)
     {
         /// <summary>The <see cref="Path"/> of a weight assembled from pieces of the model files.</summary>
         public const int Pieced = -2;
@@ -47,6 +49,14 @@ namespace TensorSharp.GGML
     /// </summary>
     public static class GgmlWeightFiles
     {
+        /// <summary>Diagnostics: the packed copies of INT4 matrices in groups of 256 the process holds (tsg_int4_groups.h) and
+        /// their device bytes.</summary>
+        public static unsafe (int Copies, long Bytes) PackedInt4Copies()
+        {
+            long bytes = 0;
+            return (GgmlNative.TSGgml_PackedInt4Copies(&bytes), bytes);
+        }
+
         /// <summary>Upload <paramref name="weights"/> with up to <paramref name="readers"/> reader threads;
         /// <paramref name="mappedBytes"/> is what the model keeps reading through its mappings afterwards (host-only tables,
         /// host experts), which the page-cache rule leaves room for. Throws with the native error when an upload fails (every
@@ -84,6 +94,7 @@ namespace TensorSharp.GGML
                 items[i].Rank = w.Rank;
                 items[i].Path = w.Path;
                 items[i].Offset = w.Offset;
+                items[i].Packed = w.Packed ? 1 : 0;
             }
             var parts = new GgmlFilePiece[pieces.Count];
             for (int k = 0; k < parts.Length; k++)

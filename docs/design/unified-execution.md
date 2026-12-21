@@ -1015,7 +1015,11 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   read is neither bound nor uploaded. The activations take one INT8 scale for each 256 values, where the checkpoint was trained
   with one a token: the sums are per group anyway, and perplexity over 5,888 tokens is that of unrounded activations (8.758
   against 8.765; one scale a token 8.841, argmax agreement 97.7% against 93.1%). Every row count takes the route and a row's bits do not depend on the rows beside it, so a
-  verify window computes what one-token steps do. A matrix with one block of eight pairs, every other weight and every other
+  verify window computes what one-token steps do. On ggml_cuda (`tsg_cuda_int4_groups.h`, sm_80 and newer) one tensor-core GEMM
+  serves one token and a prompt chunk alike, over a layout of its own (134 bytes a group); the tokens' codes are a node, the
+  products of one token tensor share a launch, and a gate and an up product under a SwiGLU are one node. The weight loader
+  (`GgmlWeightFile.Packed`) packs each matrix on the device as its bytes arrive, so no Q4_K copy stays; a tensor-parallel
+  rank's slices are uploaded as Q4_K and keep ggml-cuda's products. A matrix with one block of eight pairs, every other weight and every other
   backend keep the products they had. `TS_GROUPED_INT4=0` turns the route off.
 * **Grouped-query attention on GGML (Metal):** ggml-metal's tensor-API attention gives each query head threadgroups of its own,
   32 tokens each, and its kernel for fewer than 20 queries runs one query at a time: either way a cache that 16 query heads share

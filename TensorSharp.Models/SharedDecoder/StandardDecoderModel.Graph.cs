@@ -1877,6 +1877,11 @@ namespace TensorSharp.Models
 
         private bool? _groupedInt4Weights;
 
+        /// <summary>Its matrices but the embedding table, whose rows the first step gathers, on an executor with kernels for them.</summary>
+        private protected override bool ReadsPackedInt4(string weightName, QuantizedWeight weight)
+            => weight.GgmlType == GroupedInt4.GgmlType && weightName != "token_embd.weight" && GroupedInt4Weights
+                && GraphExecutor?.Capabilities.TokenInt8Products == true;
+
         private bool TryRunGraphStep(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
             GraphRequest request, out GraphResult result)
         {

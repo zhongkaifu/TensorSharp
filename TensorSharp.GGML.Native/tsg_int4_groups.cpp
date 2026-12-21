@@ -10,6 +10,9 @@
 #include "ggml-metal/ggml-metal-device.h"
 #include "tsg_metal_w4a8.h"
 #endif
+#if defined(TSG_GGML_USE_CUDA)
+#include "tsg_cuda_int4_groups.h"
+#endif
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -96,6 +99,61 @@ namespace
 #endif
     }
 
+    std::shared_ptr<tsg::Int4Groups> allocate(ggml_backend_t backend, std::int64_t K, std::int64_t N, std::size_t bytes)
+    {
+        auto out = std::make_shared<tsg::Int4Groups>();
+        out->K = K;
+        out->N = N;
+        out->bytes = bytes;
+        out->buffer = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), bytes);
+        if (out->buffer == nullptr) return nullptr;
+        ggml_backend_buffer_set_usage(out->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        return out;
+    }
+
+    // `bytes` of a buffer as one tensor, for the backend's copies.
+    ggml_tensor span_of(ggml_backend_buffer_t buffer, std::size_t bytes)
+    {
+        ggml_tensor whole{};
+        whole.type = GGML_TYPE_I8;
+        whole.ne[0] = static_cast<std::int64_t>(bytes);
+        whole.ne[1] = whole.ne[2] = whole.ne[3] = 1;
+        whole.nb[0] = 1;
+        whole.nb[1] = whole.nb[2] = whole.nb[3] = bytes;
+        whole.buffer = buffer;
+        whole.data = ggml_backend_buffer_get_base(buffer);
+        return whole;
+    }
+
+#if defined(TSG_GGML_USE_CUDA)
+    std::shared_ptr<const tsg::Int4Groups> pack_on_cuda(ggml_backend_t backend, const void* q4k, std::int64_t K, std::int64_t N, bool& no_room)
+    {
+        std::shared_ptr<tsg::Int4Groups> out = allocate(backend, K, N, tsg::cuda_int4_packed_bytes(K, N));
+        if (out == nullptr) { no_room = true; return nullptr; }
+        return tsg::cuda_int4_pack(backend, q4k, ggml_backend_buffer_get_base(out->buffer), K, N) ? out : nullptr;
+    }
+
+    // Whether a device holds the weight's Q4_K bytes already. Its host bytes may then be gone, or never have been there: a
+    // tensor-parallel rank's slice that the loader assembled on the device from pieces of the model file has a key whose host
+    // bytes are not read (GgmlWeightFile.Pieced).
+    bool has_device_copy(const void* key)
+    {
+        void* k = const_cast<void*>(key);
+        const int devices = std::max(1, tsg::g_device_count.load(std::memory_order_acquire));
+        for (int r = 0; r < devices; r++)
+        {
+            tsg::ScopedRank scoped(r);
+            {
+                std::lock_guard<std::mutex> lock(g_preloaded_buffer_cache_mutex);
+                if (g_preloaded_buffer_cache.count(k) != 0) return true;
+            }
+            std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
+            if (g_host_buffer_cache.count(k) != 0) return true;
+        }
+        return false;
+    }
+#endif
+
     // Null without a word when the matrix is not all groups of 256; `no_room` when the device has none for it.
     std::shared_ptr<const tsg::Int4Groups> pack(ggml_backend_t backend, const std::uint8_t* q4k, std::int64_t K, std::int64_t N, bool& no_room)
     {
@@ -106,28 +164,24 @@ namespace
             std::vector<std::uint8_t> first(tile_bytes);
             if (!pack_tile(q4k, groups, 0, first.data())) return nullptr;
         }
-        auto out = std::make_shared<tsg::Int4Groups>();
-        out->K = K;
-        out->N = N;
-        out->bytes = tile_bytes * static_cast<std::size_t>(tiles);
-        out->buffer = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), out->bytes);
-        if (out->buffer == nullptr)
+        const std::size_t source_bytes = static_cast<std::size_t>(N) * static_cast<std::size_t>(groups) * kBlockBytes;
+#if defined(TSG_GGML_USE_CUDA)
+        if (tsg::cuda_int4_available(backend))
         {
-            no_room = true;
-            return nullptr;
+            const tsg::BufferHandle q4k_copy(ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), source_bytes));
+            if (q4k_copy.value == nullptr) { no_room = true; return nullptr; }
+            ggml_tensor whole = span_of(q4k_copy.value, source_bytes);
+            advise(q4k, source_bytes, true);
+            ggml_backend_tensor_set(&whole, q4k, 0, source_bytes);
+            advise(q4k, source_bytes, false);
+            return pack_on_cuda(backend, whole.data, K, N, no_room);
         }
-        ggml_backend_buffer_set_usage(out->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        ggml_tensor whole{};
-        whole.type = GGML_TYPE_I8;
-        whole.ne[0] = static_cast<std::int64_t>(out->bytes);
-        whole.ne[1] = whole.ne[2] = whole.ne[3] = 1;
-        whole.nb[0] = 1;
-        whole.nb[1] = whole.nb[2] = whole.nb[3] = out->bytes;
-        whole.buffer = out->buffer;
-        whole.data = ggml_backend_buffer_get_base(out->buffer);
+#endif
+        std::shared_ptr<tsg::Int4Groups> out = allocate(backend, K, N, tile_bytes * static_cast<std::size_t>(tiles));
+        if (out == nullptr) { no_room = true; return nullptr; }
+        ggml_tensor whole = span_of(out->buffer, out->bytes);
 
         std::uint8_t* direct = host_view(backend, out->buffer);
-        const std::size_t source_bytes = static_cast<std::size_t>(N) * static_cast<std::size_t>(groups) * kBlockBytes;
         advise(q4k, source_bytes, true);
         std::atomic<std::int64_t> next{0};
         std::atomic<bool> grouped{true};
@@ -169,6 +223,9 @@ bool int4_groups_available(ggml_backend* backend)
 #if defined(TSG_GGML_USE_METAL)
     if (metal_w4a8_available(backend)) return true;
 #endif
+#if defined(TSG_GGML_USE_CUDA)
+    if (cuda_int4_available(backend)) return true;
+#endif
     (void) backend;
     return false;
 }
@@ -180,6 +237,9 @@ std::shared_ptr<const Int4Groups> int4_groups_of(ggml_backend* backend, const vo
     std::lock_guard<std::mutex> lock(s.mu);
     const Key at{ key, K, N, ggml_backend_get_device(backend) };
     if (auto it = s.weights.find(at); it != s.weights.end()) return it->second;
+#if defined(TSG_GGML_USE_CUDA)
+    if (cuda_int4_available(backend) && has_device_copy(key)) return nullptr;
+#endif
     bool no_room = false;
     std::shared_ptr<const Int4Groups> made = pack(backend, static_cast<const std::uint8_t*>(resolve_upload_source(key)), K, N, no_room);
     if (no_room && !s.said_no_room)
@@ -190,6 +250,32 @@ std::shared_ptr<const Int4Groups> int4_groups_of(ggml_backend* backend, const vo
     }
     s.weights.emplace(at, made);
     return made;
+}
+
+bool int4_groups_takes_device_bytes(ggml_backend* backend, int type, std::int64_t K, std::int64_t N)
+{
+#if defined(TSG_GGML_USE_CUDA)
+    return type == GGML_TYPE_Q4_K && K > 0 && N > 0 && K % 256 == 0 && N % kInt4TileRows == 0 && cuda_int4_available(backend);
+#else
+    (void) backend; (void) type; (void) K; (void) N;
+    return false;
+#endif
+}
+
+bool int4_groups_from_device_bytes(ggml_backend* backend, const void* key, std::int64_t K, std::int64_t N, const void* q4k)
+{
+#if defined(TSG_GGML_USE_CUDA)
+    bool no_room = false;
+    std::shared_ptr<const Int4Groups> made = pack_on_cuda(backend, q4k, K, N, no_room);
+    if (made == nullptr) return false;
+    Store& s = store();
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.weights[Key{ key, K, N, ggml_backend_get_device(backend) }] = std::move(made);
+    return true;
+#else
+    (void) backend; (void) key; (void) K; (void) N; (void) q4k;
+    return false;
+#endif
 }
 
 void int4_groups_forget(const void* key)
@@ -215,5 +301,16 @@ void int4_groups_clear()
     Store& s = store();
     std::lock_guard<std::mutex> lock(s.mu);
     s.weights.clear();
+}
+
+int int4_groups_census(std::int64_t& bytes)
+{
+    Store& s = store();
+    std::lock_guard<std::mutex> lock(s.mu);
+    int copies = 0;
+    bytes = 0;
+    for (const auto& [key, weight] : s.weights)
+        if (weight != nullptr) { copies++; bytes += static_cast<std::int64_t>(weight->bytes); }
+    return copies;
 }
 } // namespace tsg

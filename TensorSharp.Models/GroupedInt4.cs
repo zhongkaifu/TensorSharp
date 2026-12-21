@@ -22,6 +22,9 @@ namespace TensorSharp.Models
         /// <summary>Bytes of a Q4_K block: the F16 super-scales of scales and mins, 12 bytes of 6-bit codes, 128 of weights.</summary>
         internal const int BlockBytes = 144;
 
+        /// <summary>The ggml type such a file stores its matrices in: Q4_K.</summary>
+        internal const int GgmlType = (int)GgmlTensorType.Q4_K;
+
         /// <summary>Whether every Q4_K matrix of <paramref name="gguf"/> is in groups of 256, by blocks read across each (the
         /// executor that takes them reads every block of a weight once, on its device, before it does).</summary>
         internal static bool AllMatricesOf(GgufFile gguf)

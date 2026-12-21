@@ -70,19 +70,60 @@ public sealed class MuseGlimmerSyntheticModelBuilder
 
     internal static readonly string[] ImageTokenNames = { "<|patch|>", "<|image_start|>", "<|image_end|>" };
 
+    /// <summary>Muse-Glimmer 1.5's INT4 release in small: every matrix INT4 in groups of 256 (Q4_K blocks of one scale and one
+    /// offset), over widths such blocks divide (hidden and heads x key length 512, feed-forward 1024), on two ranks too.</summary>
+    public bool GroupedInt4 { get; init; }
+
+    private int Width => GroupedInt4 ? 512 : Hidden;
+    private int KeyLength => GroupedInt4 ? 128 : HeadDim;
+    private int FeedForward => GroupedInt4 ? 1024 : FfnLength;
+
     public int VocabSize => ByteTokens + (ImageTokens ? ImageTokenNames.Length : 0);
 
     public string Write(string path)
     {
         using var fs = File.Create(path);
-        WriteGguf(fs, BuildMetadata(), BuildTensors());
+        List<(string Name, ulong[] Dims, float[] Data, Kind Type)> tensors = BuildTensors();
+        if (GroupedInt4)
+            for (int i = 0; i < tensors.Count; i++)
+                if (tensors[i].Dims.Length == 2) tensors[i] = tensors[i] with { Type = Kind.Int4Groups };
+        WriteGguf(fs, BuildMetadata(), tensors);
         return path;
     }
 
-    private enum Kind { F32, F16 }
+    private enum Kind { F32, F16, Int4Groups }
+
+    /// <summary>Q4_K blocks whose eight sub-blocks repeat one (scale, min) pair: each 256 values between their own extremes.</summary>
+    private static byte[] EncodeInt4Groups(float[] data)
+    {
+        byte[] raw = new byte[data.Length / 256 * 144];
+        for (int b = 0; b < data.Length / 256; b++)
+        {
+            ReadOnlySpan<float> v = data.AsSpan(b * 256, 256);
+            float lo = 0, hi = 0;
+            foreach (float x in v) { lo = Math.Min(lo, x); hi = Math.Max(hi, x); }
+            const int c0 = 37, c1 = 53;   // any codes: what is read is d * c0 and dmin * c1
+            Span<byte> block = raw.AsSpan(b * 144, 144);
+            var d = (System.Half)((hi - lo) / 15 / c0);
+            var dmin = (System.Half)(-lo / c1);
+            BitConverter.TryWriteBytes(block, d);
+            BitConverter.TryWriteBytes(block[2..], dmin);
+            block.Slice(4, 4).Fill(c0 | (c0 >> 4) << 6 & 255);
+            block.Slice(8, 4).Fill(c1 | (c1 >> 4) << 6 & 255);
+            block.Slice(12, 4).Fill(c0 & 15 | (c1 & 15) << 4);
+            float scale = (float)d * c0, offset = (float)dmin * c1;
+            for (int e = 0; e < 256; e++)
+            {
+                int q = scale > 0 ? Math.Clamp((int)MathF.Round((v[e] + offset) / scale), 0, 15) : 0;
+                block[16 + e / 64 * 32 + e % 32] |= (byte)(e % 64 < 32 ? q : q << 4);
+            }
+        }
+        return raw;
+    }
 
     private List<(string Name, ulong[] Dims, float[] Data, Kind Type)> BuildTensors()
     {
+        int Hidden = Width, HeadDim = KeyLength, FfnLength = FeedForward;
         int qDim = NumHeads * HeadDim;
         int kvDim = NumKvHeads * HeadDim;
         var t = new List<(string, ulong[], float[], Kind)>
@@ -141,12 +182,12 @@ public sealed class MuseGlimmerSyntheticModelBuilder
             ("general.architecture", Str(a)),
             ($"{a}.block_count", U32((uint)BlockCount)),
             ($"{a}.context_length", U32((uint)ContextLength)),
-            ($"{a}.embedding_length", U32(Hidden)),
-            ($"{a}.feed_forward_length", U32(FfnLength)),
+            ($"{a}.embedding_length", U32((uint)Width)),
+            ($"{a}.feed_forward_length", U32((uint)FeedForward)),
             ($"{a}.attention.head_count", U32(NumHeads)),
             ($"{a}.attention.head_count_kv", U32(NumKvHeads)),
-            ($"{a}.attention.key_length", U32(HeadDim)),
-            ($"{a}.attention.value_length", U32(HeadDim)),
+            ($"{a}.attention.key_length", U32((uint)KeyLength)),
+            ($"{a}.attention.value_length", U32((uint)KeyLength)),
             ($"{a}.rope.freq_base", F32(500000f)),
             ($"{a}.attention.layer_norm_rms_epsilon", F32(1e-5f)),
             ($"{a}.final_logit_softcapping", F32(Softcap)),
@@ -232,6 +273,7 @@ public sealed class MuseGlimmerSyntheticModelBuilder
             Buffer.BlockCopy(data, 0, raw, 0, raw.Length);
             return raw;
         }
+        if (kind == Kind.Int4Groups) return EncodeInt4Groups(data);
         byte[] half = new byte[data.Length * 2];
         for (int i = 0; i < data.Length; i++)
             BitConverter.TryWriteBytes(half.AsSpan(i * 2, 2), (System.Half)data[i]);
@@ -264,7 +306,7 @@ public sealed class MuseGlimmerSyntheticModelBuilder
                 WriteStr(w, name);
                 w.Write((uint)dims.Length);
                 foreach (ulong d in dims) w.Write(d);
-                w.Write(kind == Kind.F32 ? 0u : 1u);   // GGML_TYPE_F32 / GGML_TYPE_F16
+                w.Write(kind switch { Kind.F32 => 0u, Kind.F16 => 1u, _ => 12u });   // GGML_TYPE_F32 / F16 / Q4_K
                 w.Write(offset);
                 ulong bytes = (ulong)payloads[i].Length;
                 offset += (bytes + Alignment - 1) / Alignment * Alignment;

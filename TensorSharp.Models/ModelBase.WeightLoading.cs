@@ -647,7 +647,7 @@ namespace TensorSharp.Models
                         filePaths.Add(path);
                     }
                     fileWeights.Add(new GgmlWeightFile(cacheKey, qw.Data, qw.RawBytes, qw.GgmlType, qw.Ne0, qw.Ne1, 1,
-                        LayerSplitDegree > 1 ? activeRank : 0, pathIndex, offset));
+                        LayerSplitDegree > 1 ? activeRank : 0, pathIndex, offset, ReadsPackedInt4(weightName, qw)));
                     fileNames.Add(weightName);
                     continue;
                 }
@@ -709,6 +709,11 @@ namespace TensorSharp.Models
         /// family calls after its plan with the weights the plan places (one batch takes every weight: its readers run the
         /// whole load's file ranges in file order, and the page-cache rule judges the whole load).</summary>
         private protected virtual bool DefersWeightFileUpload => false;
+
+        /// <summary>Whether the family's graphs read this weight only in products that take INT8 activations a token
+        /// (<see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>): the upload then makes the packed copy those read
+        /// (<see cref="GgmlWeightFile.Packed"/>) in place of the file's bytes.</summary>
+        private protected virtual bool ReadsPackedInt4(string weightName, QuantizedWeight weight) => false;
 
         /// <summary>The bytes the deferred file weights will take on device slot <paramref name="rank"/> (0 when none wait).</summary>
         private protected long DeferredWeightFileBytes(int rank)

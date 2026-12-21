@@ -308,6 +308,79 @@ public sealed class MuseGlimmerRuntimeTests(ITestOutputHelper output) : IDisposa
         Assert.True(problems.Count == 0, $"{backend}, tp {tp} x stages {stages}: {string.Join("; ", problems)}");
     }
 
+    /// <summary>A checkpoint of INT4 weights in groups of 256 on ggml_cuda: the loader puts every matrix but the embedding table
+    /// on the device as its packed copy alone (tsg_int4_groups.h), before any step, and the model answers as ggml-cpu's Q4_K
+    /// products do, to the rounding of their activations.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void GroupedInt4WeightsLoadAsTheirPackedCopiesOnGgmlCuda()
+    {
+        string path = WriteGroupedInt4();
+        List<float[]> reference = RunGroupedInt4(path, BackendType.Cpu, 1, 1, _ => { });
+        List<float[]> got = RunGroupedInt4(path, BackendType.GgmlCuda, 1, 1, _ =>
+        {
+            var (copies, bytes) = TensorSharp.GGML.GgmlWeightFiles.PackedInt4Copies();
+            // q, k and v in one matrix or each its own, the gate, the output, gate, up and down; and the head.
+            output.WriteLine($"{copies} packed copies, {bytes} bytes");
+            Assert.InRange(copies, 6 * MuseGlimmerSyntheticModelBuilder.NumBlocks + 1, 8 * MuseGlimmerSyntheticModelBuilder.NumBlocks + 1);
+        });
+        Close(reference, got);
+    }
+
+    /// <summary>The same checkpoint on two ggml_cuda devices. A layer split's stages hold packed copies as one device does and
+    /// give its bits; a tensor-parallel rank's slices are uploaded as Q4_K (the loader assembles some on the device from pieces
+    /// of the file, whose keys' host bytes are never read) and run ggml-cuda's products.</summary>
+    [GgmlTheory(BackendType.GgmlCuda, Devices = 2)]
+    [InlineData(2, 1)]
+    [InlineData(1, 2)]
+    public void GroupedInt4WeightsPlaceOnTwoGgmlCudaGpus(int tp, int stages)
+    {
+        string path = WriteGroupedInt4();
+        // The placed model first: ggml-cuda keeps its device count, and the shared runtime's single-device kernels need one, so
+        // both runs then take the same.
+        List<float[]> placed = RunGroupedInt4(path, BackendType.GgmlCuda, tp, stages, _ =>
+        {
+            int copies = TensorSharp.GGML.GgmlWeightFiles.PackedInt4Copies().Copies;
+            output.WriteLine($"tp {tp} x stages {stages}: {copies} packed copies");
+            if (tp > 1) Assert.Equal(0, copies);
+            else Assert.True(copies > 0);
+        });
+        List<float[]> one = RunGroupedInt4(path, BackendType.GgmlCuda, 1, 1, _ => { });
+        Close(one, placed);
+        // The decode script's outputs: a prompt of one step. (Over the 2,500-token prompt's steps the two part in the last
+        // bits, on ggml-cuda's own Q4_K products too, and rounded activations widen that to 2e-2.)
+        if (stages > 1)
+            for (int i = 0; i < 13; i++) Assert.True(one[i].AsSpan().SequenceEqual(placed[i]), $"output {i}: two stages and one device differ");
+    }
+
+    private string WriteGroupedInt4()
+    {
+        Directory.CreateDirectory(_dir);
+        return new MuseGlimmerSyntheticModelBuilder { GroupedInt4 = true }.Write(Path.Combine(_dir, "grouped-int4.gguf"));
+    }
+
+    private static List<float[]> RunGroupedInt4(string path, BackendType backend, int tp, int stages, Action<ModelBase> loaded)
+    {
+        using var _ = KvCacheDtypeConfig.ForCurrentFlowInTests(MuseGlimmerGoldens.CaseKvDtype);
+        using ModelBase model = MuseGlimmerArchitecture.CreateRuntimeModel(path, backend, tp, null, stages);
+        Assert.True(((StandardDecoderModel)model).GroupedInt4Weights);
+        loaded(model);
+        var outputs = new List<float[]>();
+        foreach (string script in new[] { "untied/decode", "untied/ring-wrap" })
+            outputs.AddRange(MuseGlimmerGoldens.Cases.Single(c => c.Name == script).Script(model));
+        return outputs;
+    }
+
+    /// <summary>Two routes that round a product's activations apart (a token against its own peak, or 32 or 256 values against
+    /// theirs), after a random network: 3.2e-2 on an RTX A5000 against ggml-cpu, where a wrong weight gives about 1.</summary>
+    private void Close(List<float[]> want, List<float[]> got)
+    {
+        const double bound = 0.1;
+        double worst = 0;
+        for (int i = 0; i < want.Count; i++) worst = Math.Max(worst, MuseGlimmerGoldens.Distance(want[i], got[i]).RelL2);
+        output.WriteLine($"worst relL2 {worst:E2} over {want.Count} outputs");
+        Assert.True(worst < bound, $"relL2 {worst:E2}");
+    }
+
     /// <summary>A tensor-parallel degree that does not divide the KV heads (the fixture's 2, as the 30B's) is refused at load,
     /// naming them.</summary>
     [Fact]

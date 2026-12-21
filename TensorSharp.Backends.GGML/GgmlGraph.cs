@@ -174,7 +174,9 @@ namespace TensorSharp.GGML
         internal static bool TakesTokenInt8Products(GgmlBackendType backend)
         {
             if (backend is not (GgmlBackendType.Metal or GgmlBackendType.Cuda)) return false;
-            GgmlBasicOps.EnsureBackendAvailable(backend);
+            // An executor may be made for a backend this process does not run (its capabilities read beside another's).
+            try { GgmlBasicOps.EnsureBackendAvailable(backend); }
+            catch (Exception ex) when (ex is PlatformNotSupportedException or InvalidOperationException) { return false; }
             return GgmlNative.TSGgml_TokenInt8Products() != 0;
         }
 
@@ -635,6 +637,10 @@ namespace TensorSharp.GGML
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_TokenInt8Products();
 
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_PackedInt4Copies(long* bytes);
+
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphPreloadWeights(GgmlPreloadWeight* items, int count, string tag, int* uploaded);
@@ -681,6 +687,8 @@ namespace TensorSharp.GGML
         public int Rank;
         public int Path;
         public long Offset;
+        public int Packed;
+        public int Reserved;
     }
 
     /// <summary>One weight of TSGgml_GraphPreloadWeights (ggml_ops_graph_builder.cpp's TSGgmlPreloadWeight): its host bytes,

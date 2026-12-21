@@ -85,11 +85,17 @@ enum tsg_dsv4_fused_kind : int32_t
     TSG_GRAPH_TOP_K             = 33,
     // A product of GraphProgram.TokenInt8Activations: F32 tokens src[0] [K, M] (strided rows) times the packed group-256 INT4
     // matrix `object` (tsg::Int4Groups [K, N], tsg_int4_groups.h) -> F32 [N, M], each group of 256 of a
-    // token's values rounded to int8 against its own peak. A row's value does not depend on M.
+    // token's values rounded to int8 against its own peak. A row's value does not depend on M. On ggml_cuda src[0] is a
+    // TSG_GRAPH_INT8_TOKENS node, the tokens rounded once for all their products.
     TSG_GRAPH_INT4_PRODUCT      = 34,
     // Grouped-query attention on ggml_metal (tsg_metal_gqa_attn.h): softmax(q k^T f0 + mask) v, F32 queries src[0] [D, T, H],
     // F16 keys and values src[1], src[2] [D, cells, HKV], an optional F16 mask src[3] [cells, >= T] -> F32 [D, H, T].
     TSG_GRAPH_GQA_ATTENTION     = 35,
+    // ggml_cuda: F32 tokens src[0] [K, M] -> their int8 codes, and the codes' scale and sum a group of 256 (I8,
+    // tsg_cuda_int4_groups.h).
+    TSG_GRAPH_INT8_TOKENS       = 36,
+    // ggml_cuda: silu(gate) * up of two INT4 products of the codes src[0] (`object`: tsg::Int4Pair) -> F32 [N, M].
+    TSG_GRAPH_INT4_GATED_PRODUCT = 37,
 };
 
 #define TSG_TOP_K_MAX 2048

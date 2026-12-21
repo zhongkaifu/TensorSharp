@@ -43,6 +43,7 @@
 #include "ggml-cuda.h"
 #include "tsg_cuda_ggml_common.cuh"   // ggml_backend_cuda_context (stream access)
 #include "tsg_cuda_device.cuh"
+#include "tsg_cuda_int4_groups.h"
 
 #include <algorithm>
 #include <atomic>
@@ -718,6 +719,12 @@ static enum ggml_status tsg_dsv4_backend_graph_compute(ggml_backend_t backend, g
                  d->kind == TSG_ATTN_F32_SOFTMAX || d->kind == TSG_ATTN_MASK_COMPACT ||
                  d->kind == TSG_ATTN_VISION_F32 || d->kind == TSG_ATTN_VISION_MMA)
             tsg_attention_cuda_compute(node, c->cuda_backend);
+        else if (d->kind == TSG_GRAPH_INT8_TOKENS)
+            tsg::cuda_int8_tokens(node, c->cuda_backend);
+        else if (d->kind == TSG_GRAPH_INT4_PRODUCT)   // with the products of the same tokens behind it
+            i += tsg::cuda_int4_products(cgraph->nodes + i, cgraph->n_nodes - i, c->cuda_backend) - 1;
+        else if (d->kind == TSG_GRAPH_INT4_GATED_PRODUCT)
+            tsg::cuda_int4_gated(node, c->cuda_backend);
         else if (d->kind == TSG_MSA_ATTENTION || d->cuda_compute != nullptr)   // MiniMax-M3 MSA; Inkling 2 (tsg_inkling_fused.h)
         {
             GGML_ASSERT(d->cuda_compute != nullptr);

@@ -48,6 +48,7 @@
 #include "ggml_ops_matmul_precision.h"
 #include "tsg_rowinv.h"
 #if defined(TSG_GGML_USE_CUDA)
+#include "tsg_cuda_int4_groups.h"
 #include "tsg_cuda_graph_keys.h"
 #include "tsg_inkling_fused.h"
 #include "tsg_gdn_batch.h"
@@ -519,6 +520,9 @@ namespace
         // those nodes read. Set before the first node.
         bool token_int8_activations = false;
         std::vector<std::shared_ptr<const tsg::Int4Groups>> int4_weights;
+        // ggml_cuda: the codes node of each token tensor those products read, and the gated products' operands.
+        std::unordered_map<const ggml_tensor*, ggml_tensor*> int8_tokens;
+        std::deque<tsg::Int4Pair> int4_pairs;
         int dit_regions = 0;                                     // regions served as DiT offload nodes
         // CONV_2D nodes the platform's convolution library executes (MPSGraph on Metal, cuDNN on CUDA) between ggml views of
         // the rest of the graph (tsg::graph_compute_fast_conv): GraphOp.Conv2d where tsg::fast_conv_enabled.
@@ -1547,18 +1551,59 @@ namespace
         const std::int64_t rows = ggml_nrows(x);
         // The kernels index in int32.
         if (rows * std::max(w->ne[0], w->ne[1]) >= (std::int64_t(1) << 31)) return nullptr;
-        std::shared_ptr<const tsg::Int4Groups> packed = tsg::int4_groups_of(graph_backend(g), leaf->data, w->ne[0], w->ne[1]);
+        std::shared_ptr<const tsg::Int4Groups> packed;
+        {
+            ScopedRank scope(g->rank);   // a layer split's stages are recorded from one thread
+            packed = tsg::int4_groups_of(graph_backend(g), leaf->data, w->ne[0], w->ne[1]);
+        }
         if (packed == nullptr) return nullptr;
         ggml_tensor* tokens = x;
         if (x->ne[2] != 1 || x->ne[3] != 1)
             tokens = ggml_reshape_2d(g->ctx, ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x), x->ne[0], rows);
+#if defined(TSG_GGML_USE_CUDA)
+        if (g_backend_type == BACKEND_TYPE_CUDA)
+        {
+            // The tokens' codes, once for all their products. The kernel reads rows of four floats at a time.
+            ggml_tensor*& codes = g->int8_tokens[x];
+            if (codes == nullptr)
+            {
+                if (tokens->nb[1] % 16 != 0 || (tokens->view_src != nullptr && tokens->view_offs % 16 != 0)) tokens = ggml_cont(g->ctx, tokens);
+                codes = owned_node(g, TSG_GRAPH_INT8_TOKENS, tsg::cuda_int8_tokens_bytes(w->ne[0], rows), 1, 1, 1, { tokens }, 0,
+                                   "an INT4 product's tokens", GGML_TYPE_I8);
+            }
+            tokens = codes;
+        }
+#endif
         ggml_tensor* out = owned_node(g, TSG_GRAPH_INT4_PRODUCT, w->ne[1], rows, 1, 1, { tokens }, 0, "an INT4 product");
         g->owned_descs.back().object = const_cast<tsg::Int4Groups*>(packed.get());
         g->int4_weights.push_back(std::move(packed));
         leaf->packed = true;
         g->widest_product_rows = std::max(g->widest_product_rows, rows);
-        return tokens == x ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
+        return x->ne[2] == 1 && x->ne[3] == 1 ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
     }
+
+#if defined(TSG_GGML_USE_CUDA)
+    int owned_kind(const ggml_tensor* t);
+
+    // silu(gate) * up of two INT4 products of one shape and one token tensor as one node that writes the activated rows alone
+    // (ggml-cuda fuses its own products and their GLU the same way), or null. The two products leave the graph unless
+    // something else reads them.
+    ggml_tensor* int4_gated_product(TsgGraph* g, ggml_tensor* gate, ggml_tensor* up)
+    {
+        if (g_backend_type != BACKEND_TYPE_CUDA || owned_kind(gate) != TSG_GRAPH_INT4_PRODUCT || owned_kind(up) != TSG_GRAPH_INT4_PRODUCT
+            || gate->src[0] != up->src[0] || !ggml_are_same_shape(gate, up))
+            return nullptr;
+        const auto weight_of = [](const ggml_tensor* t)
+        {
+            const auto* p = reinterpret_cast<const ggml_custom_op_params*>(t->op_params);
+            return static_cast<const tsg::Int4Groups*>(static_cast<const tsg_dsv4_fused_desc*>(p->userdata)->object);
+        };
+        g->int4_pairs.push_back({ weight_of(gate), weight_of(up) });
+        ggml_tensor* out = owned_node(g, TSG_GRAPH_INT4_GATED_PRODUCT, gate->ne[0], gate->ne[1], 1, 1, { gate->src[0] }, 0, "a gated INT4 product");
+        g->owned_descs.back().object = &g->int4_pairs.back();
+        return out;
+    }
+#endif
 
     // A float weight's product at GraphProductPrecision.ExactRows: [K, N] · [K, C] -> [N, C], every column reduced in one order
     // whatever C. ggml_cuda: TensorSharp's kernel (TSG_GRAPH_ROWS_PRODUCT on the fused-op backend: K in parts, fmaf lanes,
@@ -2264,6 +2309,7 @@ namespace
                     && ggml_is_contiguous_1(g0) && ggml_is_contiguous_1(u0))
                     return ggml_swiglu_clamp(ctx, g0, u0, gl[1]);
             }
+            if (ggml_tensor* r = int4_gated_product(g, gate, up)) return r;
 #endif
             return ggml_swiglu_split(ctx, gate, up);
         }
@@ -5969,10 +6015,9 @@ namespace
         return dropped;
     }
 
-#if defined(TSG_GGML_USE_METAL)
     // Moves each INT4 product up behind the last one before it that reads the same tokens (a layer's query, key, value and
-    // output gate), so that they share one rounding of those tokens. The tokens are its only operand, so nothing between the
-    // two is one of it.
+    // output gate), so that they share one rounding of those tokens (ggml_cuda: one launch). The tokens are its only operand,
+    // so nothing between the two is one of it.
     void gather_products_of_one_input(ggml_cgraph* graph)
     {
         std::unordered_map<const ggml_tensor*, int> last;   // the tokens -> the position of the last product that reads them
@@ -5989,7 +6034,6 @@ namespace
             it->second = to;
         }
     }
-#endif
 
     bool build(TsgGraph* g)
     {
@@ -6820,6 +6864,15 @@ TSG_EXPORT int TSGgml_GraphTokenInt8Activations(void* handle, int on)
 TSG_EXPORT int TSGgml_TokenInt8Products()
 {
     return g_backend != nullptr && tsg::int4_groups_available(g_backend) ? 1 : 0;
+}
+
+/// Diagnostics: the packed copies of INT4 weights the process holds; their device bytes in `bytes` (nullable).
+TSG_EXPORT int TSGgml_PackedInt4Copies(std::int64_t* bytes)
+{
+    std::int64_t held = 0;
+    const int copies = tsg::int4_groups_census(held);
+    if (bytes != nullptr) *bytes = held;
+    return copies;
 }
 
 // The FP4 types whose products quantize their activations to 8 bits (GraphProgram.Q8Nvfp4Activations: bit 1, NVFP4;
