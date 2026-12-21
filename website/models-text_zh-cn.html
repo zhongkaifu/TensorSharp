@@ -254,6 +254,10 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model models/Muse-Glimmer-30B-U
 dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model models/Muse-Glimmer-30B-UD-IQ2_XXS.gguf \
     --spec --spec-type ngram --input prompt.txt --backend ggml_cuda</code></pre>
 
+  <h3 id="muse-glimmer-15">Muse-Glimmer 1.5（文本、图像与视频）</h3>
+  <p>Meta 的 <a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF" target="_blank" rel="noopener">Muse-Glimmer-1.5-30B</a> 运行在同一个共享解码运行时上，使用它自己的模板：推理强度 <code>low</code> 到 <code>xhigh</code>、commentary 通道，以及带时间的视频帧。它的权重以 256 为组按 INT4 训练，并配合 INT8 激活；在 M5 级 Mac（<code>ggml_metal</code>）与 <code>ggml_cuda</code> 上，TensorSharp 会重新打包这些权重，用自有的 INT8 x INT4 乘法在 GPU 的整数矩阵单元上计算。预设会下载权重、投影器与 DFlash 2 草稿模型。参见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/muse-glimmer_zh-cn.md#muse-glimmer-15">模型卡片</a>以及<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/perf/muse-glimmer-1.5-comparison.md">与 muse-inference 和 llama.cpp 的对比</a>。</p>
+  <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/muse-glimmer-1.5-30b.json --backend ggml_cuda</code></pre>
+
   <h3 id="muse-spark">Muse Spark（816B 稀疏 MoE，文本 + 图像、思考、工具）</h3>
   <p>Unsloth 发布的 <a href="https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF" target="_blank" rel="noopener">Muse-Spark-Open-816B-A42B</a> 声明 <code>general.architecture = muse-spark</code>（别名 <code>muse_spark</code>）：总参数 816B，每 token 激活约 42B；62 个块，隐藏宽度 8192，128 个 query 头 / 16 个 KV 头，head dim 64；256 个路由专家，按 sigmoid 路由取 top-8，专家潜空间宽 4096。其中 46 层是带 RoPE 的 2048 token 滑动窗口层，其余 16 层是全局 NoPE 层。元数据自报 1,048,576 token 的上下文，但这一点<em>未经</em>验证：不设 <code>MAX_CONTEXT</code> 时，原生执行器会把上下文限制为装得下的最大长度并写入日志；设了 <code>MAX_CONTEXT</code> 而装不下时则拒绝加载。这是一个<strong>需要多 GPU 服务器</strong>的模型：实测环境是十张 A40（各 46 GB），UD-IQ3_XXS 量化的全部专家都放在显存里；GPU 更少时，显存放不下的专家堆栈会留在主机内存里，主机内存就得足够大。TensorAgent 的模型目录不包含它。</p>
   <pre data-lang="bash"><code># UD-IQ3_XXS 为 8 个分片、317 GiB（UD-Q3_K_XL 为 10 个，UD-Q4_K_XL 为 12 个）——同一量化的所有分片放在同一个目录里

@@ -9,8 +9,8 @@
 | Speculative drafter | the runtime's shared block drafter ([`StandardDecoderModel.BlockDraft.cs`](../../TensorSharp.Models/SharedDecoder/StandardDecoderModel.BlockDraft.cs)) + [`DFlashConfig`](../../TensorSharp.Models/Speculative/DFlashConfig.cs); n-gram needs no drafter |
 | Vision encoder | [`MuseGlimmerVisionTower`](../../TensorSharp.Models/Models/MuseGlimmer/MuseGlimmerVisionTower.cs) (graph programs on every executor, shared with Muse Spark) |
 | Image processor | [`MuseGlimmerImageProcessor`](../../TensorSharp.Models/Models/MuseGlimmer/MuseGlimmerImageProcessor.cs) |
-| Example models | Muse-Glimmer-30B |
-| Modalities | Text, image |
+| Example models | Muse-Glimmer-30B, [Muse-Glimmer-1.5-30B](#muse-glimmer-15) |
+| Modalities | Text, image; video too with 1.5 |
 | Thinking mode | Yes (the chat template emits an `assistant to=self` reasoning channel) |
 | Tool calling | Yes (ATEM XML markup in the chat template); eligible for skills, the code tools and server-side [sub-agent delegation](../multi_agent.md) |
 | Batched forward, continuous batching | Yes (the runtime's unified step: per-request slots, the prefix cache, checkpoints and checkpoint files) |
@@ -72,6 +72,45 @@ RTX PRO 6000): 38/45, and every answer header written (41) was `to=user<|message
 The seven failures all ended at `max_tokens` 256: the reasoning restates the
 prompt before it answers, and Muse-Glimmer declares no thinking-budget end
 token that could close it early.
+
+## Muse-Glimmer 1.5
+
+[Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) has the 1.0 network's shape and its GGUF
+architecture key, so it is the same runtime family on the same shared decoder runtime. TensorSharp recognizes the release by
+its chat template and reports it as `muse-glimmer-1.5`. What differs, and what TensorSharp does with it:
+
+| | Muse-Glimmer 1.5 | In TensorSharp |
+|---|---|---|
+| Weights | INT4 in groups of 256, trained with quantization, stored losslessly as Q4_K | packed for TensorSharp's own INT8 x INT4 products where the GPU has them (below), each backend's Q4_K elsewhere |
+| Reasoning levels | `low`, `medium`, `high`, `xhigh` (reasoning strength 8 / 32 / 256 / 512; `xhigh` is the template's default) | `reasoning_effort` and the CLI's and Web UI's effort levels |
+| Channels | `to=self` (reasoning), `to=commentary` (updates while it works), `to=user` | commentary is delivered as content |
+| Tools | one ATEM call a message, parallel calls as consecutive messages | as published |
+| Media | images and video: a clip is timed pairs of frames, each pair one temporal patch of the tower | `image_url` and `video_url` parts; frames with timestamps are one clip, without them stills |
+| Prompt text | control tokens in user text are escaped by the template (`<|` becomes `< |`) | done by the template, not a second time |
+| Drafter | DFlash 2 (5 layers, 15 drafts), its convolution projections and selector tables in BF16 | drafts on the runtime's graph on every backend |
+| Sampling | temperature 1, top-p 0.95, top-k 64 in the file | applied by the CLI and the server wherever neither the operator nor the request chose, with no repetition penalty |
+
+```bash
+# downloads the pinned files (weights, projector, drafter) and serves them
+dotnet run --project TensorSharp.Server.Host -c Release -- --config config/muse-glimmer-1.5-30b.json --backend ggml_metal
+
+# or by hand
+dotnet run --project TensorSharp.Server.Host -c Release -- --backend ggml_cuda \
+  --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
+  --draft-model dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --max-context 32768
+```
+
+**INT8 activations.** The INT4 release was trained with INT8 activations. GGUF has no type for INT4 in groups of 256: the
+converter writes each group as a Q4_K block whose eight sub-blocks share one scale and one offset. TensorSharp recognizes such
+a file and, on `ggml_metal` (M5 and later) and `ggml_cuda`, multiplies packed copies of the weights (135 bytes a group instead of
+144) with INT8 activations on the GPU's integer matrix units. Each 256 values of a token take their own INT8 scale; the
+checkpoint's training used one a token, which costs 0.9% perplexity where TensorSharp's costs none. The mechanism belongs to the
+shared graph builder, not to this family: [unified execution](../design/unified-execution.md) describes it.
+`TS_GROUPED_INT4=0` keeps ggml's Q4_K products.
+
+Speed, memory and answers against muse-inference (the publisher's engine) and llama.cpp, on an Apple M5 Pro and an NVIDIA RTX
+A5000: [Muse-Glimmer 1.5 comparison](../perf/muse-glimmer-1.5-comparison.md).
 
 ## The shared decoder runtime (since 2026-11)
 

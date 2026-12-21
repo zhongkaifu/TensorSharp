@@ -11,8 +11,8 @@
 | 投机草稿模型 | 运行时共享的块草稿器（[`StandardDecoderModel.BlockDraft.cs`](../../TensorSharp.Models/SharedDecoder/StandardDecoderModel.BlockDraft.cs)）+ [`DFlashConfig`](../../TensorSharp.Models/Speculative/DFlashConfig.cs)；n-gram 无需草稿模型 |
 | 视觉编码器 | [`MuseGlimmerVisionTower`](../../TensorSharp.Models/Models/MuseGlimmer/MuseGlimmerVisionTower.cs)（在每个执行器上以图程序运行，与 Muse Spark 共用） |
 | 图像预处理 | [`MuseGlimmerImageProcessor`](../../TensorSharp.Models/Models/MuseGlimmer/MuseGlimmerImageProcessor.cs) |
-| 示例模型 | Muse-Glimmer-30B |
-| 模态 | 文本、图像 |
+| 示例模型 | Muse-Glimmer-30B、[Muse-Glimmer-1.5-30B](#muse-glimmer-15) |
+| 模态 | 文本、图像；1.5 还支持视频 |
 | 思维链 | 支持（聊天模板会输出 `assistant to=self` 推理通道） |
 | 工具调用 | 支持（聊天模板中的 ATEM XML 标记）；可使用 skills、代码工具以及服务端的[子智能体委派](../multi_agent.md) |
 | 批处理前向、连续批处理 | 支持（运行时的统一步：每请求槽位、前缀缓存、检查点与检查点文件） |
@@ -52,6 +52,43 @@ dotnet run --project TensorSharp.Cli -c Release -- \
 ### 结构化输出
 
 生成 prompt 停在 `<|start|>assistant`，因此正常回复以模型自己写的路由头开始（推理为 ` to=self<|message|>`，答案为 ` to=user<|message|>` 或 `<|message|>`）。使用 `response_format` 时 JSON 语法从第一个 token 起生效，模型会直接写出对象而没有任何头部。`MuseGlimmerOutputParser` 把不可能是头部开头的回复（JSON 的 `{`、`[`、`"` 或数字）视为答案内容，并在流结束时返回未加框架的文本而不是丢弃。此前解析器一直等待被语法排除的 `<|message|>`：流式响应返回 `content: null`，`json_schema` 在生成正确对象后返回 HTTP 422（2026-09-16 验证活动，B6）。非流式路径现在也对解析后的 content 而不是原始输出做校验。`response_format` 也可以与 `"think": true` 同时使用。模型先在 ` to=self<|message|>` 消息中推理，再以 `<|start|>assistant to=user<|message|>` 开始答案，因此协议把 `to=user<|message|>` 声明为 `ThinkingGrammarActivationTrigger`，语法在那里启用。此前该组合返回 HTTP 400（首次复测中每个 `--thinking` json 用例都是如此）。用 `validate_inference.py --thinking` 实测（json / json_schema / json_unicode，c1 与 c4，重复三次，Q4_K_XL，单张 RTX PRO 6000）：38/45，模型写出的 41 个答案头全部是 `to=user<|message|>`。7 个失败都停在 `max_tokens` 256：推理会先复述 prompt 再作答，而 Muse-Glimmer 没有声明可以提前关闭推理的思考预算结束 token。
+
+## Muse-Glimmer 1.5
+
+[Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) 的网络结构和 GGUF 架构标识都与 1.0 相同，
+因此属于同一个运行时家族，跑在同一个共享解码运行时上。TensorSharp 通过聊天模板识别这个版本，并显示为 `muse-glimmer-1.5`。
+差异以及 TensorSharp 的处理：
+
+| | Muse-Glimmer 1.5 | TensorSharp 的处理 |
+|---|---|---|
+| 权重 | 以 256 为组的 INT4，量化感知训练得到，以 Q4_K 无损存储 | GPU 有相应单元时，打包后用 TensorSharp 自有的 INT8 x INT4 乘法（见下文）；其他情况用各后端的 Q4_K |
+| 推理强度 | `low`、`medium`、`high`、`xhigh`（reasoning strength 8 / 32 / 256 / 512；模板默认 `xhigh`） | `reasoning_effort`，以及 CLI 与 Web UI 的强度选项 |
+| 通道 | `to=self`（推理）、`to=commentary`（工作过程中的说明）、`to=user` | commentary 作为正文返回 |
+| 工具 | 每条消息一个 ATEM 调用，并行调用为连续多条消息 | 按发布格式处理 |
+| 媒体 | 图像与视频：一段视频是带时间的帧对，每对帧是视觉塔的一个时间块 | `image_url` 与 `video_url`；带时间戳的帧算一段视频，不带的算静态图 |
+| 提示文本 | 模板会转义用户文本中的控制标记（`<|` 变为 `< |`） | 由模板完成，不重复转义 |
+| 草稿模型 | DFlash 2（5 层，15 个草稿），卷积投影与选择器表为 BF16 | 在每个后端上都以运行时的图来起草 |
+| 采样 | 文件中为 temperature 1、top-p 0.95、top-k 64 | 操作者和请求都未指定时，CLI 与服务端采用这些值，且不加重复惩罚 |
+
+```bash
+# 下载固定版本的文件（权重、投影器、草稿模型）并启动服务
+dotnet run --project TensorSharp.Server.Host -c Release -- --config config/muse-glimmer-1.5-30b.json --backend ggml_metal
+
+# 或手动指定
+dotnet run --project TensorSharp.Server.Host -c Release -- --backend ggml_cuda \
+  --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
+  --draft-model dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --max-context 32768
+```
+
+**INT8 激活。** INT4 版本是配合 INT8 激活训练的。GGUF 没有「256 一组的 INT4」这种类型：转换器把每组写成一个 Q4_K 块，
+其中八个子块共用一个比例和一个偏移。TensorSharp 会识别这样的文件，在 `ggml_metal`（M5 及以后）和 `ggml_cuda` 上把权重重新
+打包（每组 135 字节，原为 144），再与 INT8 激活一起在 GPU 的整数矩阵单元上相乘。每个 token 每 256 个值各有一个 INT8 比例；
+训练时是每个 token 一个，那样会让困惑度升高 0.9%，TensorSharp 的做法则没有损失。这套机制属于共享的图构建器，不是本家族
+专用：见[统一执行](../design/unified-execution.md)。`TS_GROUPED_INT4=0` 可保留 ggml 的 Q4_K 乘法。
+
+在 Apple M5 Pro 与 NVIDIA RTX A5000 上，与 muse-inference（发布者的引擎）和 llama.cpp 的速度、内存和回答对比，见
+[Muse-Glimmer 1.5 对比报告](../perf/muse-glimmer-1.5-comparison.md)。
 
 ## 共享解码运行时（2026-11 起）
 

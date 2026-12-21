@@ -47,7 +47,7 @@ Media in the input column is content the model receives; the output column disti
 | [DeepSeek V4.1 Flash 1214](deepseek41.md#run-the-1214-preset) | Text; conditional image/video | Text | Experimental routed-MoE TP and DSpark. Full-weight 1214 inference is unverified. |
 | [Muse Spark](muse-spark.md) | Text, image with Spark projector | Text | Conditional: multi-GPU or large host memory. Recorded CUDA measurements do not qualify every backend; audio is unsupported. |
 | [MiniMax-M3.1-Flash](minimax-m3.md) | Text, image with a converted projector | Text | Conditional: `ggml_cuda` and several GPUs (232 GiB UD-Q4_K_XL); the projector and DSpark drafter must be converted. Recorded 8x A40 measurements do not qualify other backends; audio is unsupported. |
-| [Muse-Glimmer](muse-glimmer.md) | Text, image | Text | Conditional: projector for images, ATEM for tools, separate DFlash drafter for optional speculation; check backend limits. |
+| [Muse-Glimmer](muse-glimmer.md) (1.0, 1.5) | Text, image; video with 1.5 | Text | Conditional: projector for images, ATEM for tools, separate DFlash drafter for optional speculation; check backend limits. |
 | [DiffusionGemma](diffusiongemma.md) | Text, image | Text | Unsupported: chat audio, video_url and tools. Web UI video is supplied as sampled images. |
 | [Jev (DiffusionGemma)](jev.md) | Text, images, extracted documents/frames/transcripts | Typed decisions | Conditional: sampled video and configured ASR transcripts; see ingestion and probability limits. |
 
