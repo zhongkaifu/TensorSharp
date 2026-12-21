@@ -1929,7 +1929,7 @@ namespace
         // The last node's kernel may still run behind ggml's own work: wait for it before the outputs are read.
         if (offload.finish != nullptr && !offload.finish(offload.ctx) && status == GGML_STATUS_SUCCESS)
         {
-            set_last_error("graph builder: a QuantRound, PoolMax1d or INT4 product kernel failed on the device.");
+            set_last_error("graph builder: one of TensorSharp's own Metal kernels failed on the device.");
             status = GGML_STATUS_FAILED;
         }
         return status;
@@ -2562,7 +2562,7 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
             // Query heads that share a key/value head, over a cache long enough: together on TensorSharp's kernel.
             if (g_backend_type == BACKEND_TYPE_METAL && width <= 0 && sinks == nullptr && max_bias == 0.0f && softcap == 0.0f && !exact_f32
-                && !tensor_cores && q->ne[1] >= kGqaAttentionTokens && k->ne[1] >= kGqaAttentionCells && tsg::metal_gqa_attention_takes(q, k, v, mask)
+                && !tensor_cores && g->dit_regions == 0 && g->fast_convs == 0 && q->ne[1] >= kGqaAttentionTokens && k->ne[1] >= kGqaAttentionCells && tsg::metal_gqa_attention_takes(q, k, v, mask)
                 && tsg::metal_gqa_attention_available(graph_backend(g)))
             {
                 ggml_tensor* out = owned_node(g, TSG_GRAPH_GQA_ATTENTION, q->ne[0], q->ne[2], q->ne[1], 1, { q, k, v, mask }, 0,
@@ -2609,7 +2609,8 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
             // ggml-metal sorts the whole of every row.
             if (g_backend_type == BACKEND_TYPE_METAL && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)
-                && tsg::metal_top_k_takes(x->ne[0], k) && g->host_moe.empty() && tsg::metal_graph_ops_available(graph_backend(g)))
+                && tsg::metal_top_k_takes(x->ne[0], k) && g->host_moe.empty() && g->dit_regions == 0 && g->fast_convs == 0
+                && tsg::metal_graph_ops_available(graph_backend(g)))
                 return owned_node(g, TSG_GRAPH_TOP_K, k, x->ne[1], x->ne[2], x->ne[3], { x }, k, "a wide top-k", GGML_TYPE_I32);
 #endif
             return ggml_argsort_top_k(ctx, x, k);
@@ -6033,14 +6034,14 @@ namespace
 
     // Moves each INT4 product up behind the last one before it that reads the same tokens (a layer's query, key, value and
     // output gate), so that they share one rounding of those tokens (ggml_cuda: one launch). The tokens are its only operand,
-    // so nothing between the two is one of it.
+    // so nothing between the two is one of it; a product with a second one (a SwiGLU's) stays where it is.
     void gather_products_of_one_input(ggml_cgraph* graph)
     {
         std::unordered_map<const ggml_tensor*, int> last;   // the tokens -> the position of the last product that reads them
         for (int i = 0; i < graph->n_nodes; i++)
         {
             ggml_tensor* node = graph->nodes[i];
-            if (owned_kind(node) != TSG_GRAPH_INT4_PRODUCT) continue;
+            if (owned_kind(node) != TSG_GRAPH_INT4_PRODUCT || node->src[1] != nullptr) continue;
             auto [it, first] = last.try_emplace(node->src[0], i);
             if (first) continue;
             const int to = it->second + 1;

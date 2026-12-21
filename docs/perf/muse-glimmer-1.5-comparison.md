@@ -78,8 +78,8 @@ Time of a request with one picture and one output token, median of five, in mill
 |---|---:|---:|---:|
 | M5 Pro, 896 x 896 (1,024 picture tokens) | **2,944** | 3,265 | 4,412 |
 | M5 Pro, 1792 x 1344 | 10,842 (3,072 tokens) | **3,117** (972 tokens) | 4,307 (972 tokens) |
-| A5000, 896 x 896 (1,024 picture tokens) | @VT1 | @VM1 | 1,614 |
-| A5000, 1792 x 1344 | 3,568 (3,072 tokens) | @VM2 (972 tokens) | **1,669** (972 tokens) |
+| A5000, 896 x 896 (1,024 picture tokens) | **1,081** | 1,274 | 1,614 |
+| A5000, 1792 x 1344 | 3,568 (3,072 tokens) | **1,283** (972 tokens) | 1,669 (972 tokens) |
 
 A larger picture takes TensorSharp longer because it reads it finer: up to 4,096 tokens a picture, as the publisher's processor
 does, where the other two stop at 1,024 by default. It shows on small print. A 1792 x 1344 page of 248 lines in 13-pixel type, 15
