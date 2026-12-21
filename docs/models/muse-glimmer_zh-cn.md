@@ -270,6 +270,26 @@ prefill 追赶草稿模型时所用的**主干**前向宽度。它会被限制�
 （草稿模型的 `RingRows` = 2080，以及主干 SWA 环的 `rows - n_swa`）。调小它会成倍增加
 长提示需要付出的完整主干前向次数；历史上硬编码的 128 曾是 DFlash prefill 最大的单项开销。
 
+### 回复重复上下文时的后缀提议
+
+把上下文原样写回的回复（带一处修改返回的文件、被引用的工具结果）是请求里已经有的文本，
+草稿模型却仍要去猜：在整文件重写上，它的块只有大约一半草稿被接受。因此在单个
+`ggml_cuda` 或直接 CUDA 设备上，带 DFlash 草稿模型的单个请求会先在自己的上下文里查找
+最近的 16 个 token（`BatchExecutor.TryProposeSuffix`，即 Qwen4 的
+`TS_Q4E_DFLASH_SUFFIX_DRAFT` 所用的查找）。命中时，上次紧跟其后的 15 个 token 就是这一步
+的提议，取代草稿模型的块。验证仍是同样的 16 行前向，这一步还省掉了草稿前向。
+
+* 采样的请求同样适用：每一行都用请求自己的采样器抽取，抽到的 token 与草稿相同才保留，
+  与块草稿完全一样，所以请求输出的仍是主干的 token。
+* 草稿模型表现好时保留它的块：最近的块被接受的草稿达到提议宽度的四分之三时，不再查找
+  （草稿模型本来就能预测的列表不会从中获益）。
+* 保留不到一半草稿的提议，要等过自身宽度的 token 才再次查找，此后每多一次就再翻倍。
+* 不重复任何内容的文本永远不会命中，解码与原先相同。
+
+把一个 2.2K token 的源文件做一处重命名后整体写回（输出 2.2K token，其中几百个是推理），
+解码速度为 147 tok/s，只用草稿模型时为 84，温度 0 与 1.0 下相同；讲解、只改几个函数或
+写新代码的回合，两种方式相差在 3% 以内。`TS_MUSE_GLIMMER_SUFFIX_DRAFT=0` 可关闭。
+
 ## 4. 与 llama.cpp 的对齐
 
 `InferenceWeb.Tests/MuseGlimmerParityTests.cs` 用运行同一 GGUF 的 `llama-server`
@@ -698,5 +718,6 @@ DFlash 投机解码只走单卡路径：`--tp N` > 1 下配置的草稿模型会
 | `TS_PREFILL_CHUNK` | `ForwardRefill` 的提示分块大小（默认 2048）；滑动窗口环上的一个分块仍按每序列最多 512 行的提示步运行（MLX 与直接 CUDA 上为 1024 行） |
 | `TS_MLX_EVAL_EVERY_N_LAYERS` | MLX 层边界 `async_eval` 的间隔（运行时默认值） |
 | `TS_DFLASH_*` | 共享 DFlash 草稿器的参数（见[投机解码](../speculative_decoding.md)） |
+| `TS_MUSE_GLIMMER_SUFFIX_DRAFT` | `0` = 单个请求不再用后缀提议取代草稿模型的块（见第 3 节；在单个 `ggml_cuda` 或直接 CUDA 设备上默认开启） |
 | `TS_KV_FATTN_COPY` | `0` = 从不物化填充后的 KV 窗口（会复现 ggml-cuda flash-attention **vec** 故障）；`force` = 总是物化 |
 | `TS_GGML_CPU_THREADS` | 共享 ggml CPU 后端提示线程池的线程数，单独设置时也是解码线程池的线程数（默认：全部物理核；在有性能核与能效核的 Apple CPU 上为全部物理核减一，解码步为减二，即 `TS_GGML_CPU_DECODE_THREADS`：见[环境变量矩阵](../env_var_feature_matrix_zh-cn.md)） |

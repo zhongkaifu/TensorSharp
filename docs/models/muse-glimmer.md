@@ -320,6 +320,34 @@ drafter's `RingRows` = 2080 and the trunk's SWA ring `rows - n_swa`).
 Shrinking it multiplies the number of full trunk forwards a long prompt pays;
 the historical hardcoded 128 was the single biggest DFlash prefill cost.
 
+### Suffix proposals for text the reply repeats
+
+A reply that writes its context back (a file returned with an edit, a quoted
+tool result) is text the request already holds, and the drafter still has to
+guess it: on a file rewrite its blocks kept about half their drafts. On one
+`ggml_cuda` or direct-CUDA device a lone request with a DFlash drafter
+therefore looks its last 16 tokens up in its own context first
+(`BatchExecutor.TryProposeSuffix`, the lookup Qwen4's
+`TS_Q4E_DFLASH_SUFFIX_DRAFT` uses). On a match, the 15 tokens that followed
+them are the step's proposal in place of the drafter's block. The verify is the
+same 16-row forward either way, and the step skips the draft pass.
+
+* It serves requests that sample too: every row is drawn with the request's
+  sampler and a draft is kept while the draw equals it, exactly as a block's
+  drafts are, so the tokens a request emits are still the trunk's.
+* The drafter's block stays while it is doing well: once its recent blocks keep
+  three quarters of a proposal's width, the lookup is not consulted (a list
+  the drafter already predicts gains nothing from it).
+* A proposal that keeps under half its drafts waits its own width before the
+  next lookup, and twice as long after each further one.
+* Text that repeats nothing never matches, and decodes as before.
+
+A 2.2K-token source file written back with one rename (2.2K tokens out, a few
+hundred of them reasoning) decoded at 147 tok/s against 84 with the drafter
+alone, at temperature 0 and at 1.0 alike; turns that explain, edit a few
+functions or write new code measured within 3% either way.
+`TS_MUSE_GLIMMER_SUFFIX_DRAFT=0` turns it off.
+
 ## 4. Parity with llama.cpp
 
 `InferenceWeb.Tests/MuseGlimmerParityTests.cs` checks the implementation against
@@ -846,5 +874,6 @@ instead (the probe `eng/validation/MuseGlimmerKvGrowProbe` and `TS_GGML_NODE_PRO
 | `TS_PREFILL_CHUNK` | Prompt chunk size for `ForwardRefill` (default 2048); a chunk still runs in prompt steps of at most 512 rows a sequence on the sliding-window rings (1024 on MLX and direct CUDA) |
 | `TS_MLX_EVAL_EVERY_N_LAYERS` | MLX layer-boundary `async_eval` cadence (the runtime's default) |
 | `TS_DFLASH_*` | the shared DFlash drafter's knobs (see [speculative decoding](../speculative_decoding.md)) |
+| `TS_MUSE_GLIMMER_SUFFIX_DRAFT` | `0` = a lone request never takes a suffix proposal in place of the drafter's block (section 3; on by default on one `ggml_cuda` or direct-CUDA device) |
 | `TS_KV_FATTN_COPY` | `0` = never materialize a padded KV window (reproduces the ggml-cuda flash-attention **vec** fault); `force` = always materialize it |
 | `TS_GGML_CPU_THREADS` | Thread count of the shared ggml CPU backend's prompt pool, and of its decode pool too when set alone (default: all physical cores, all but one on an Apple CPU with performance and efficiency cores; decode steps there run on all but two, `TS_GGML_CPU_DECODE_THREADS`: see the [env var matrix](../env_var_feature_matrix.md)) |
