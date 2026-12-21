@@ -92,9 +92,10 @@ class CudaBuildPolicyTargetTests(unittest.TestCase):
         ET.ElementTree(project).write(self.project, encoding="utf-8", xml_declaration=True)
 
     def invoke(self, *properties, target="CheckManagedOnlyPolicy"):
+        # A call takes about a second, but the first one starts MSBuild cold: 7-9 s on a hosted Windows runner, once past 30.
         return subprocess.run([shutil.which("dotnet"), "msbuild", str(self.project), "-nologo", "-verbosity:quiet",
                                "-target:" + target, "-maxcpucount:1", "-nodeReuse:false", *properties],
-                              cwd=self.root, text=True, capture_output=True, timeout=30, check=False)
+                              cwd=self.root, text=True, capture_output=True, timeout=180, check=False)
 
     def test_skip_neither_probes_nvcc_selects_baseline_nor_mutates_active_assets(self):
         before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (self.ptx, self.fatbin, self.sidecar)}
