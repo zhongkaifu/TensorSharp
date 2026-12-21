@@ -11,8 +11,8 @@
 #   native    this host's widest kernels (an AVX-512 host's managed kernels, ggml as built)
 #   avx2      the x64 CI job: managed kernels and the JIT without AVX-512
 #             (TS_CPU_DISABLE_AVX512=1, DOTNET_EnableAVX512=0). The job also builds ggml for the
-#             x86-64-v3 baseline (-DGGML_NATIVE=OFF): --ggml-baseline rebuilds this checkout's native
-#             library the same way, and it stays so until build-linux.sh -DGGML_NATIVE=ON.
+#             x86-64-v3 baseline (TENSORSHARP_GGML_NATIVE_PORTABLE_CPU=ON): --ggml-baseline rebuilds
+#             this checkout's native library the same way, until the next build without it.
 #   portable  the managed portable 128-bit Vector<T> paths ARM64 takes (DOTNET_EnableAVX2=0). The
 #             ARM64-only kernels (AdvSimd host attention, the ARM quantized GEMM) run only on an ARM64
 #             host; the ARM64 CI job is the reference for them.
@@ -63,7 +63,8 @@ export TS_TEST_GGML_BACKEND=cpu DOTNET_NOLOGO=true
 
 if ((ggml_baseline)); then
     [[ "${arch}" == x86_64 ]] || { echo "--ggml-baseline is for x64 hosts" >&2; exit 2; }
-    bash "${REPO_ROOT}/TensorSharp.GGML.Native/build-linux.sh" -DGGML_NATIVE=OFF
+    export TENSORSHARP_GGML_NATIVE_PORTABLE_CPU=ON
+    bash "${REPO_ROOT}/TensorSharp.GGML.Native/build-linux.sh"
 fi
 if ((build)); then
     dotnet build "${PROJECT}"
@@ -73,13 +74,13 @@ filter="${LANE_FILTER}"
 [[ -z "${extra_filter}" ]] || filter="${filter}&${extra_filter}"
 
 if [[ -f "${REPO_ROOT}/TensorSharp.GGML.Native/build/CMakeCache.txt" ]]; then
-    ggml_native="$(awk -F= '/^GGML_NATIVE:/ { print $2; exit }' "${REPO_ROOT}/TensorSharp.GGML.Native/build/CMakeCache.txt")"
+    portable_cpu="$(awk -F= '/^TENSORSHARP_GGML_NATIVE_PORTABLE_CPU:/ { print $2; exit }' "${REPO_ROOT}/TensorSharp.GGML.Native/build/CMakeCache.txt")"
 else
-    ggml_native="unknown"
+    portable_cpu="unknown"
 fi
 ggml_rev="$(git -C "${REPO_ROOT}/ExternalProjects/ggml" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 cpu="$(awk -F': ' '/^model name/ { print $2; exit }' /proc/cpuinfo 2>/dev/null || true)"
-echo "host: ${cpu:-${arch}}; ggml ${ggml_rev}, GGML_NATIVE=${ggml_native}"
+echo "host: ${cpu:-${arch}}; ggml ${ggml_rev}, PORTABLE_CPU=${portable_cpu:-OFF}"
 
 declare -A result
 status=0

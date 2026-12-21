@@ -32,6 +32,11 @@ must be installed separately. Use the CPU package if you do not have a compatibl
 NVIDIA GPU. The Mac package uses Metal with CPU fallback. Intel Mac and Windows
 ARM64 Desktop packages are not produced by this workflow.
 
+The Windows packages need an x64 CPU with AVX2 (Intel Core from 2013, AMD Ryzen,
+and later). AVX-512 is not required. Packages up to v2026.12.09 took the CPU of the
+build machine instead: many of them, both v2026.12.09 packages included, crash on a
+CPU without AVX-512; see [troubleshooting](#troubleshooting).
+
 Windows builds declare Windows 10 version 1809 (build 17763) as their minimum.
 Use a Windows version that still receives updates, such as a supported Windows 11
 installation, and install the [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)
@@ -339,6 +344,7 @@ listed above and any custom model folder only after saving what you need.
 | No `tensoragent-desktop-` files in Assets | This release has no Desktop package. Check other releases or successful packaging runs, or build from source until a packaged release is available. |
 | App will not open on Mac | Confirm Apple Silicon and macOS 14+, check the checksum, and follow Apple's trusted-app procedure above. A source build's OS floor may differ from the release package. |
 | Blank Windows chat window | Install/update WebView2 Evergreen Runtime, reopen the app, and confirm you extracted or installed all files. |
+| Windows app closes as soon as a model loads; Event Viewer shows exception `0xc000001d` | The CPU lacks an instruction the package was compiled for. Many packages up to v2026.12.09 need AVX-512 ([issue #491](https://github.com/zhongkaifu/TensorSharp/issues/491)): install a later release. Later packages need AVX2. |
 | CUDA package fails to start or load a model | Check the NVIDIA driver and GPU compatibility. Try the CPU package to separate a GPU problem from an application problem. Do not mix files from the two variants. |
 | Model says **Too big** | Its physical RAM tier exceeds this computer's RAM. Disk space or a larger page file does not change catalog eligibility. Pick an eligible model. |
 | Download stops or verification fails | Check connectivity, writable folder and free space; use **Resume/Retry**. If it keeps failing, delete that model from Models and download again. |

@@ -29,7 +29,7 @@
     <thead><tr><th>Platform</th><th>Requirements</th><th>Choose</th></tr></thead>
     <tbody>
       <tr><td>macOS</td><td>Apple Silicon (M-series), macOS 14 or later. Metal acceleration is included. The release does not provide an Intel Mac build.</td><td><code>osx-arm64</code></td></tr>
-      <tr><td>Windows CPU</td><td>x64 PC, Windows 10 version 1809 (build 17763) or later / Windows 11. No NVIDIA GPU required.</td><td><code>win-x64-cpu</code></td></tr>
+      <tr><td>Windows CPU</td><td>x64 PC with an AVX2 CPU, Windows 10 version 1809 (build 17763) or later / Windows 11. No NVIDIA GPU required.</td><td><code>win-x64-cpu</code></td></tr>
       <tr><td>Windows NVIDIA</td><td>Same Windows requirements, plus a CUDA-capable NVIDIA GPU and a driver compatible with the release's CUDA runtime. See that release's notes for its CUDA version.</td><td><code>win-x64-cuda</code></td></tr>
     </tbody>
   </table>
@@ -140,6 +140,7 @@ Get-FileHash .\tensoragent-desktop-V-win-x64-cpu.msi -Algorithm SHA256</code></p
     <tbody>
       <tr><td>No desktop download in the release</td><td>Expand Assets and look for <code>tensoragent-desktop-</code>. Older CLI/server ZIPs do not install TensorAgent. Choose a release containing desktop assets or build from source.</td></tr>
       <tr><td>Apple could not verify TensorAgent is free of malware</td><td>Older downloads may be unnotarized. Verify the source and checksum, then follow the per-app <a href="#install-macos">Open Anyway procedure above</a> for a copy you trust. Check the release notes for a signed replacement; updating the build scripts does not update an already downloaded DMG.</td></tr>
+      <tr><td>Windows app closes when a model loads (exception <code>0xc000001d</code>)</td><td>Many packages up to v2026.12.09 crash on a CPU without AVX-512. Install a later release, which needs only AVX2.</td></tr>
       <tr><td>Windows cannot start / chat view is blank</td><td>Install WebView2, extract all ZIP contents together, and check that the release supports your Windows version and architecture. Download again if the checksum differs.</td></tr>
       <tr><td>CUDA load error or no compatible GPU</td><td>Check the NVIDIA driver against the release's CUDA version; use the CPU flavor if there is no compatible NVIDIA GPU. It will be slower. Do not copy DLLs between CPU and CUDA packages.</td></tr>
       <tr><td>Model is Too big / load runs out of memory</td><td>Choose a smaller catalog model, close memory-heavy programs, and check system RAM and available GPU memory separately. A model eligible by system RAM may still exceed your GPU's capacity.</td></tr>

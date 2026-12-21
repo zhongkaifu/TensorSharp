@@ -118,16 +118,15 @@ jobs:
       # A step's row count picks the CPU kernels that round it, and which kernels a host has depends on its ISA
       # (DEVELOPMENT.md, "Rounding by row count"). GitHub hands this job x64 runners with and without AVX-512, so a test
       # held to what one of them gave passed or failed by the runner drawn. Every x64 run takes the AVX2 path instead:
-      # the managed kernels and the JIT without AVX-512, ggml configured for upstream's x86-64-v3 baseline
-      # (-DGGML_NATIVE=OFF; no ggml source changes), which later builds reuse from the CMake cache. Reproduce locally
-      # with eng/cpu-lane-isa.sh --ggml-baseline avx2.
+      # the managed kernels and the JIT without AVX-512, and ggml-cpu compiled for the x86-64-v3 baseline the release
+      # packages ship (TENSORSHARP_GGML_NATIVE_PORTABLE_CPU; no ggml source changes). The native build fails if that
+      # baseline did not take effect. Reproduce locally with eng/cpu-lane-isa.sh --ggml-baseline avx2.
       - name: Pin x64 runs to the AVX2 baseline (managed kernels, JIT, ggml)
         if: runner.arch == 'X64'
         run: |
           echo "TS_CPU_DISABLE_AVX512=1" >> "$GITHUB_ENV"
           echo "DOTNET_EnableAVX512=0" >> "$GITHUB_ENV"
-          bash TensorSharp.GGML.Native/build-linux.sh -DGGML_NATIVE=OFF
-          grep -E '^GGML_(NATIVE|AVX2|AVX512):' TensorSharp.GGML.Native/build/CMakeCache.txt
+          echo "TENSORSHARP_GGML_NATIVE_PORTABLE_CPU=ON" >> "$GITHUB_ENV"
 
       - name: Record the runner's CPU
         run: |
@@ -145,6 +144,9 @@ jobs:
 
       - name: Check build-linux.sh CUDA build-tree reuse (fake toolchain, no download)
         run: python3 -m unittest eng/tests/test_build_linux_cuda_tree.py
+
+      - name: Check that distributed native builds use a CPU baseline (fake toolchain, no download)
+        run: python3 -m unittest eng/tests/test_portable_cpu_build.py
 
       - name: Check Qwen4 benchmark protocols and server cleanup (local fake API, no GPU)
         run: python3 -m unittest eng/tests/test_qwen4_long_context.py

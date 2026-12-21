@@ -148,6 +148,8 @@ $env:TENSORSHARP_GGML_NATIVE_ENABLE_CUDA='ON'; dotnet build TensorSharp.Cli/Tens
 
 在 macOS 上会生成带 Metal GPU 支持的 `libGgmlOps.dylib`。在 Windows 和 Linux 上，原生脚本会保留已有的 CUDA 构建，并在检测到 CUDA 工具链时自动启用 GGML_CUDA；也可以通过 `build-windows.ps1 --cuda`、`build-linux.sh --cuda` 或 `TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON` 显式启用。GGML Vulkan 后端在机器有 Vulkan 运行时时同样自动启用，并在首次使用时下载其构建工具链；`--vulkan` / `--no-vulkan` 或 `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON/OFF` 可显式指定，显式选择会在后续重建中保持（构建自动准备的 Vulkan 工具链见[前置要求](#前置要求)）。构建产物会自动复制到应用输出目录。
 
+ggml 的 CPU 后端默认按构建机自身的指令集编译，因此产物不一定能在别的电脑上运行：在 AVX-512 主机上构建的库，到没有 AVX-512 的 CPU 上会因非法指令崩溃（Windows 为 `0xc000001d`，Linux 为 `SIGILL`）。**构建要分发给他人的版本时**，请为 `dotnet build` / `dotnet publish` 设置 `TENSORSHARP_GGML_NATIVE_PORTABLE_CPU=ON`，或给 `build-windows.ps1` / `build-linux.sh` 传入 `--portable-cpu`。它在 x64 上选用 AVX2、FMA、F16C 与 BMI2，在 macOS 上以 Apple M1 为基线，可用于已有的构建目录；若基线没有生效，配置阶段会直接报错；下一次不带该选项的构建会恢复为本机 CPU。不要用 `-DGGML_NATIVE=OFF` 代替：在已按本机 CPU 配置过的目录中，单独使用它会把 AVX2 也一并关掉。Windows on Arm 没有可移植构建，因为 ggml 在该平台的 MSVC 下要求 `GGML_NATIVE`。该基线只涉及 ggml 自己的 CPU 内核；托管 `cpu` 后端仍在运行时选择 AVX-512 或 AVX2。
+
 Direct `cuda` 后端由托管 C# 代码和 PTX 内核组成。执行 `dotnet build` 时，`TensorSharp.Backends.Cuda` 会在检测到 `nvcc` 后把 `native/kernels/*.cu` 编译到中间目录（`obj/cuda_ptx/ptx/`），各输出目录的 `cuda_kernels/` 使用的就是这份本地编译的 PTX——构建不会修改 git 跟踪的 `native/ptx/` 文件。构建还会在每个 `.ptx` 旁写出一个 `.fatbin`（含所解析 GPU 架构的 SASS；也可用 `CudaFatbinArchitectures` 列出多个架构，例如 `75,86,89,90,120`，均需不低于 PTX 目标）以及记录其来源 PTX 的 `.fatbin.sha256`。加载器只在与之匹配的 PTX 旁优先使用 fatbin：CUDA 13.x 工具包生成的 SASS 可在任何 CUDA 13 驱动上加载，而驱动只能 JIT 不比自身更新的工具包生成的 PTX（13.4 的 PTX 在 13.2 驱动上会报 `CUDA error 222`）。`CudaEmitFatbin=false` 时只生成 PTX。如果缺少 `nvcc`，则改用 `native/ptx/` 中提交的 PTX 基线；若该基线也无法加载，PTX 覆盖的算子会使用 CPU 回退。cuBLAS GEMM 仍要求运行时能够找到 CUDA 运行库。
 
 修改 `.cu` 内核后，请显式刷新提交的 PTX 基线并提交差异——没有 `nvcc` 的机器运行的是提交的 PTX，未刷新的内核改动会让这些机器悄悄运行过期内核：
@@ -557,7 +559,7 @@ git push origin vX.Y.Z.W
 
 - 当前工作流以 `TensorSharp.Server.Host`（可运行的服务端）作为服务端应用发布，归档仍沿用 `tensorsharp-server-…` 的名称。v3.4.0.0 及之后的版本发布的是 `TensorSharp.Server.Host`；v3.3.0.0 早于 Server / Server.Host 拆分，因此其服务端归档包含的是 `TensorSharp.Server`。
 - 推送 `v*` 标签会触发归档与 NuGet 工作流；只有所需 job 全部成功后才会发布产物。
-- `-cuda` 归档已内置 CUDA 运行时库（`cudart` / `cublas` / `cublasLt`），但运行时仍需 NVIDIA GPU 与兼容驱动；`-cpu` 归档可在任意机器运行。macOS 归档需 Apple Silicon。
+- `-cuda` 归档已内置 CUDA 运行时库（`cudart` / `cublas` / `cublasLt`），但运行时仍需 NVIDIA GPU 与兼容驱动；`-cpu` 归档不需要 GPU。x64 归档需要支持 AVX2 的 CPU：发行工作流设置了 `TENSORSHARP_GGML_NATIVE_PORTABLE_CPU=ON`。截至 v2026.12.09 的归档则是按当次托管 runner 的 CPU 编译的，是否需要 AVX-512 因版本和归档而异，v2026.12.09 的两个 Windows 归档都需要（[issue #491](https://github.com/zhongkaifu/TensorSharp/issues/491)）。macOS 归档需 Apple Silicon。
 - 如需预演，可手动触发该工作流（`workflow_dispatch`）并填写 `version` 输入——它会构建全部平台并创建**草稿** Release。可用 `cuda_arch` 输入覆盖 CUDA 构建的目标 GPU 架构。
 
 
@@ -745,7 +747,7 @@ PR CI（`.github/workflows/pr-unit-tests.yml`）在 GitHub 托管的 x64（`ubun
 2. **跨越行数切换时使用实测的噪声上限。** 把结果限制在 fixture 实测的行数噪声内（Gemma 4 系列 fixture 用 `RowCountRounding.GemmaFixtureNoise`，即 1e-2），这个上限要远低于真实错误造成的偏差（丢失或重复写入一个缓存行：3.2e-2 到 6.9e-2），并要求明确的 top token 与参考一致。
 3. **依赖某个上限之前，在每种配置下都实测。** `eng/cpu-lane-isa.sh` 按 AVX-512（`native`）、AVX2（`avx2`）和可移植 128 位（`portable`，即 ARM64 的托管路径）主机的方式运行该分组（或用 `--filter` 运行其中一部分），日志写入 `artifacts/cpu-lane-isa/`。ARM64 专有的 kernel 只能在 ARM64 主机或 ARM64 CI 作业上运行。两个执行器之间的上限也是如此：GPT-OSS 的混合类型 fixture 上，ggml-cpu 与托管后端在 x64 上最多相差 1.3e-2，在 ARM64 runner 和 `portable` 配置下则相差 2.7e-2。
 
-x64 CI 作业每次都固定走 AVX2 路径：托管 kernel 与 JIT 使用 `TS_CPU_DISABLE_AVX512=1` 和 `DOTNET_EnableAVX512=0`，ggml 用 `-DGGML_NATIVE=OFF` 配置为上游的 x86-64-v3 基线，不改动 ggml 源码。因此它的结果不再取决于分到哪台 runner。在任意 x64 Linux 主机上用 `eng/cpu-lane-isa.sh --ggml-baseline avx2` 即可复现；之后原生库会一直保持基线配置，直到运行 `TensorSharp.GGML.Native/build-linux.sh -DGGML_NATIVE=ON`。.NET 11 会忽略 `DOTNET_EnableAVX512F`，起作用的开关是 `DOTNET_EnableAVX512=0`。
+x64 CI 作业每次都固定走 AVX2 路径：托管 kernel 与 JIT 使用 `TS_CPU_DISABLE_AVX512=1` 和 `DOTNET_EnableAVX512=0`，ggml-cpu 按发行包所用的 x86-64-v3 基线编译（`TENSORSHARP_GGML_NATIVE_PORTABLE_CPU=ON`），不改动 ggml 源码。因此它的结果不再取决于分到哪台 runner。在任意 x64 Linux 主机上用 `eng/cpu-lane-isa.sh --ggml-baseline avx2` 即可复现；之后原生库保持基线配置，直到下一次不带该选项的构建。.NET 11 会忽略 `DOTNET_EnableAVX512F`，起作用的开关是 `DOTNET_EnableAVX512=0`。
 
 基数树前缀缓存的树级性质测试（`InferenceWeb.Tests/PrefixCache/TreeTraceHarnessTests.cs`，trait 为 `Category=PrefixCacheProperty`）默认运行 1,000 个带种子的操作序列，属于可移植测试分组。三个仅供测试使用的环境变量控制它：`PREFIX_CACHE_TREE_SEEDS=20000` 运行完整的 20,000 个种子，`PREFIX_CACHE_TREE_SEED_START=<n>` 设置种子起点，`PREFIX_CACHE_SEED=<n>` 重放单个失败的种子。树操作的时延与分配门槛由 [`benchmarks/RadixTreeBench`](benchmarks/RadixTreeBench/README.md) 检查，它不需要加载模型。
 

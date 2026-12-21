@@ -22,6 +22,14 @@ option(TENSORSHARP_GGML_NATIVE_ENABLE_METAL "Enable the ggml-metal backend on Ap
 # iOS/iPadOS builds produce a static archive (a bare .dylib is not shippable in an
 # app bundle); build-ios.sh merges the slices into GgmlOps.xcframework.
 option(TENSORSHARP_GGML_NATIVE_IOS "Build a static GgmlOps for iOS/iPadOS (device or simulator)" OFF)
+# By default ggml-cpu is compiled for the CPU of the build machine (upstream's GGML_NATIVE), which suits
+# a library that runs where it was built. A distributed one must not depend on its build machine: the
+# Windows release packages built on AVX-512 runners died with an illegal instruction in ggml_cpu_init
+# on every CPU without AVX-512 (issue #491). ON compiles for a fixed baseline instead:
+#   x64    AVX2, FMA, F16C and BMI2 (x86-64-v3), the set upstream picks for GGML_NATIVE=OFF
+#   ARM64  GGML_CPU_ARM_ARCH when set, else the compiler's default for the target; on macOS that is
+#          the Apple M1, the oldest Apple Silicon Mac
+option(TENSORSHARP_GGML_NATIVE_PORTABLE_CPU "Compile ggml-cpu for a baseline CPU rather than the build machine's (for a library that is distributed)" OFF)
 
 # This library is 64-bit only, and a 32-bit configure otherwise fails hundreds of
 # lines into the compile with errors that name neither the cause nor the word
@@ -114,6 +122,20 @@ set(GGML_ZENDNN OFF CACHE BOOL "" FORCE)
 set(GGML_HEXAGON OFF CACHE BOOL "" FORCE)
 set(GGML_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
 set(GGML_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+
+if (TENSORSHARP_GGML_NATIVE_PORTABLE_CPU)
+    # Directory variables rather than cache entries: ggml's option() calls leave them alone (CMP0077) and
+    # they win over what an earlier configure of this tree cached. A native configure caches GGML_AVX2=OFF,
+    # so -DGGML_NATIVE=OFF alone would turn such a tree into an SSE2 build. Turning this option off again
+    # finds that cache unchanged.
+    set(GGML_NATIVE OFF)
+    foreach (_tsg_isa IN ITEMS SSE42 AVX AVX2 FMA F16C BMI2)
+        set(GGML_${_tsg_isa} ON)
+    endforeach()
+    foreach (_tsg_isa IN ITEMS AVX_VNNI AVX512 AVX512_VBMI AVX512_VNNI AVX512_BF16 AMX_TILE AMX_INT8 AMX_BF16)
+        set(GGML_${_tsg_isa} OFF)
+    endforeach()
+endif()
 
 # Turn on ggml's ccache integration only when ccache/sccache is actually on PATH.
 # A cached clean rebuild of the CUDA backend drops from minutes to seconds, and
@@ -333,6 +355,20 @@ configure_file("${CMAKE_CURRENT_SOURCE_DIR}/tsg_ggml_revision.h.in" "${CMAKE_CUR
 # Consume upstream sources unchanged. Architecture-specific kernels and
 # precision requirements belong to TensorSharp's own native implementation.
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml" g)
+
+if (TENSORSHARP_GGML_NATIVE_PORTABLE_CPU)
+    # Builds take ggml's newest release, whose options may be renamed or extended. Check the flags it
+    # derived: a miss shows up only on a user's older CPU, or as a library that is several times slower.
+    get_target_property(_tsg_cpu_flags ggml-cpu COMPILE_OPTIONS)
+    if (_tsg_cpu_flags MATCHES "native|[Aa][Vv][Xx]512|avxvnni|amx")
+        message(FATAL_ERROR "TENSORSHARP_GGML_NATIVE_PORTABLE_CPU is ON, but ggml-cpu is compiled with '${_tsg_cpu_flags}', "
+            "which not every supported CPU can run. Update the GGML_* list above for this ggml release.")
+    endif()
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND NOT _tsg_cpu_flags MATCHES "[Aa][Vv][Xx]2")
+        message(FATAL_ERROR "TENSORSHARP_GGML_NATIVE_PORTABLE_CPU is ON, but ggml-cpu is compiled without AVX2 "
+            "('${_tsg_cpu_flags}'). Update the GGML_* list above for this ggml release.")
+    endif()
+endif()
 
 if (APPLE AND TARGET ggml-metal)
     # macOS 27 deprecates the eGPU location and Common GPU-family APIs used by

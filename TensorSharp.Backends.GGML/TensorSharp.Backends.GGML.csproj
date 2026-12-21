@@ -91,8 +91,8 @@
     <GgmlNativeSource Include="$(GgmlNativeSourceDir)/../eng/fetch-vulkan-toolchain.sh" Condition="!$([MSBuild]::IsOSPlatform('Windows')) And !$([MSBuild]::IsOSPlatform('OSX'))" />
     <GgmlNativeSource Include="$(MSBuildProjectFullPath)" />
   </ItemGroup>
-  <!-- Records the native build config (the CUDA/Vulkan on/off selection, plus the CUDA
-       toolkit and architectures, so swapping nvcc - CUDA 13.2 to 13.4, say - or the arch
+  <!-- Records the native build config (the CUDA/Vulkan on/off selection, the CPU baseline, plus the
+       CUDA toolkit and architectures, so swapping nvcc - CUDA 13.2 to 13.4, say - or the arch
        list rebuilds instead of keeping a binary from the old toolkit). The
        stamp is only rewritten when the config actually changes, so an unchanged
        config does not bump its timestamp and therefore does not invalidate the
@@ -111,7 +111,7 @@
   </Target>
   <Target Name="_PrepareGgmlNativeIncremental" DependsOnTargets="FetchGgmlSources" Condition="'$(GgmlNativeBuildScript)' != ''">
     <PropertyGroup>
-      <_GgmlNativeConfigKey>cuda=$(TENSORSHARP_GGML_NATIVE_ENABLE_CUDA);vulkan=$(TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN);cudacxx=$(CUDACXX);cudapath=$(CUDA_PATH);cudahome=$(CUDA_HOME);archs=$(TENSORSHARP_GGML_NATIVE_CUDA_ARCHITECTURES)</_GgmlNativeConfigKey>
+      <_GgmlNativeConfigKey>cuda=$(TENSORSHARP_GGML_NATIVE_ENABLE_CUDA);vulkan=$(TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN);cudacxx=$(CUDACXX);cudapath=$(CUDA_PATH);cudahome=$(CUDA_HOME);archs=$(TENSORSHARP_GGML_NATIVE_CUDA_ARCHITECTURES);portablecpu=$(TENSORSHARP_GGML_NATIVE_PORTABLE_CPU)</_GgmlNativeConfigKey>
       <_GgmlNativeConfigStamp>$(IntermediateOutputPath)$(GgmlNativeConfigStampName)</_GgmlNativeConfigStamp>
     </PropertyGroup>
     <ReadLinesFromFile File="$(_GgmlNativeConfigStamp)" Condition="Exists('$(_GgmlNativeConfigStamp)')">
