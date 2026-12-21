@@ -23,11 +23,12 @@ namespace InferenceWeb.Tests;
 /// and one offset) on TensorSharp's kernels for their packed copies (tsg_int4_groups.h), against the
 /// arithmetic written out in C#: each group of 256 of a token's activations rounded to int8 against its own peak, exact integer
 /// sums a group, the groups' scales and offsets applied in F32. The program holds what a decoder layer does: several products of one token
-/// tensor (a small matrix among them), a gate and an up product under a SwiGLU, and a product of a wider token tensor.
+/// tensor (a small matrix among them), a gate and an up product under a SwiGLU, one of them read by a down product, and
+/// a product of a wider token tensor.
 /// </summary>
 public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
 {
-    private const int K = 512, Wide = 1280, Q = 320, Small = 64, Ffn = 448;
+    private const int K = 512, Wide = 1280, Q = 320, Small = 64, Ffn = 448, Mid = 512;
 
 
     private sealed class Matrix(byte[] blocks, int values, int rows)
@@ -96,7 +97,8 @@ public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
         return x;
     }
 
-    /// <summary>The layer's outputs (q, small, out, SwiGLU(gate, up)) for each of <paramref name="runs"/>' tokens, one compiled
+    /// <summary>The layer's outputs (q, small, out, SwiGLU(gate, up), down SwiGLU(gate, up), and the same with
+    /// gate and up one matrix) for each of <paramref name="runs"/>' tokens, one compiled
     /// program replayed.</summary>
     private static List<float[][]> Run(GgmlBackendType backend, Matrix[] w, int rows, bool marked, params (float[] X, float[] Y)[] runs)
     {
@@ -125,16 +127,20 @@ public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
             int wide = g.Op(GraphOp.MulMat, leaf[2], y);
             int small = g.Op(GraphOp.MulMat, leaf[1], x);
             int ffn = g.Op(GraphOp.SwigluSplit, g.Op(GraphOp.MulMat, leaf[3], x), g.Op(GraphOp.MulMat, leaf[4], x));
+            int down = g.Op(GraphOp.MulMat, leaf[7], g.Op(GraphOp.SwigluSplit, g.Op(GraphOp.MulMat, leaf[5], x), g.Op(GraphOp.MulMat, leaf[6], x)));
+            int one = g.Op(GraphOp.MulMat, leaf[7], g.Op(GraphOp.Swiglu, g.Op(GraphOp.MulMat, leaf[8], x)));
             g.Output(q, (long)Q * rows);
             g.Output(small, (long)Small * rows);
             g.Output(wide, (long)Q * rows);
             g.Output(ffn, (long)Ffn * rows);
+            g.Output(down, (long)Q * rows);
+            g.Output(one, (long)Q * rows);
             using IGraphPlan plan = GgmlGraphExecutor.For(backend).Compile(g.ToProgram(replayable: true, reorder: false));
             var results = new List<float[][]>();
             foreach ((float[] xs, float[] ys) in runs)
             {
                 Assert.True(plan.Run([x, y], [Pin(xs), Pin(ys)], [4L * xs.Length, 4L * ys.Length]), plan.LastError);
-                results.Add(plan.Outputs.Take(4).Select(o => (float[])o.Clone()).ToArray());
+                results.Add(plan.Outputs.Take(6).Select(o => (float[])o.Clone()).ToArray());
             }
             return results;
         }
@@ -146,8 +152,12 @@ public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
     }
 
     private static Matrix[] Layer(bool grouped)
-        => [RandomMatrix(1, K, Q, grouped), RandomMatrix(2, K, Small, grouped), RandomMatrix(3, Wide, Q, grouped),
-            RandomMatrix(4, K, Ffn, grouped), RandomMatrix(5, K, Ffn, grouped)];
+    {
+        Matrix[] w = [RandomMatrix(1, K, Q, grouped), RandomMatrix(2, K, Small, grouped), RandomMatrix(3, Wide, Q, grouped),
+            RandomMatrix(4, K, Ffn, grouped), RandomMatrix(5, K, Ffn, grouped),
+            RandomMatrix(6, K, Mid, grouped), RandomMatrix(7, K, Mid, grouped), RandomMatrix(8, Mid, Q, grouped)];
+        return [.. w, new Matrix([.. w[5].Blocks, .. w[6].Blocks], K, 2 * Mid)];
+    }
 
     /// <summary>The largest error of a layer's outputs, relative to what each value sums.</summary>
     private static double WorstError(Matrix[] w, (float[] X, float[] Y) tokens, int rows, float[][] got)
@@ -193,6 +203,21 @@ public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
                 double sigmoid = 1 / (1 + Math.Exp(-g));
                 // An error of the gate moves silu by at most 1.1 of it, one of the up product by silu(gate).
                 Check(got[3][t * Ffn + n], g * sigmoid * u, 1.1 * gm * Math.Abs(u) + Math.Abs(g) * um);
+            }
+            // The down product rounds what the SwiGLU of two products gives in F32: a value half way between two codes may fall
+            // to either, one code of its row's sum.
+            var mid = new float[(t + 1) * Mid];
+            for (int n = 0; n < Mid; n++)
+            {
+                double g = w[5].Times(n, x.Codes, x.Scales).Value;
+                mid[t * Mid + n] = (float)(g / (1 + Math.Exp(-g)) * w[6].Times(n, x.Codes, x.Scales).Value);
+            }
+            var m = Round(mid, Mid);
+            for (int n = 0; n < Q; n++)
+            {
+                var (v, mass) = w[7].Times(n, m.Codes, m.Scales);
+                Check(got[4][t * Q + n] - (float)v, 0, mass * 1e4);
+                Check(got[5][t * Q + n] - (float)v, 0, mass * 1e4);
             }
             worst[t] = bad;
         });
@@ -280,15 +305,16 @@ public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
         Matrix[] w = Layer(grouped: true);
         (float[] X, float[] Y) all = (Tokens(11, K, 300), Tokens(12, Wide, 300));
         float[][] whole = Run(backend, w, 300, true, all)[0];
-        // Outputs 0 to 2: the SwiGLU's exponential is the backend's own, a row at a time or not.
-        int[] widths = [Q, Small, Q];
+        // The SwiGLU's exponential is the backend's own, a row at a time or not: output 3 is left out, and outputs 4 and 5 where the
+        // backend's own node computes it.
+        int[] widths = backend == GgmlBackendType.Metal ? [Q, Small, Q, 0, Q, Q] : [Q, Small, Q];
         foreach (int rows in new[] { 1, 2, 3, 8, 15, 16, 17, 28, 32, 33, 64, 65, 128, 200 })
         {
             const int first = 60;
             float[][] part = Run(backend, w, rows, true,
                 (all.X.AsSpan(first * K, rows * K).ToArray(), all.Y.AsSpan(first * Wide, rows * Wide).ToArray()))[0];
             for (int o = 0; o < widths.Length; o++)
-                Assert.True(whole[o].AsSpan(first * widths[o], rows * widths[o]).SequenceEqual(part[o]), $"{rows} tokens, output {o}");
+                if (widths[o] > 0) Assert.True(whole[o].AsSpan(first * widths[o], rows * widths[o]).SequenceEqual(part[o]), $"{rows} tokens, output {o}");
         }
     }
 }

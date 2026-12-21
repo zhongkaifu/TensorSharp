@@ -33,7 +33,7 @@ namespace
     constexpr int kSplitRows = 64;   // to here a 32-token tile over the groups' shares, beyond it whole tiles, 2 x 2 of them
 
     // tsg_w4a8.metal's argument block, byte for byte.
-    struct Args { std::int32_t M, N, K, ld_x, ld_y, band; };
+    struct Args { std::int32_t M, N, K, ld_x, ld_y, band, ld_up; };
 
     // Device memory of the route's own as a ggml-metal buffer, which ggml's residency set keeps wired (tsg_metal_w8a8.mm's Mem).
     struct Mem
@@ -62,6 +62,7 @@ namespace
         id<MTLComputeCommandEncoder> encoder = nil;
         int encoded = 0;
         const void* held_x = nullptr;
+        const void* held_up = nullptr;   // the SwiGLU's other operand, when the scratch holds one
         std::int64_t held_rows = 0, held_K = 0, held_ld = 0;
         id<MTLCommandBuffer> last = nil;
         std::atomic<bool> failed{false};
@@ -234,6 +235,9 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             || node->type != GGML_TYPE_F32 || node->ne[0] != N || node->ne[1] != M || !ggml_is_contiguous(node))
             throw std::runtime_error("w4a8: an INT4 product of another shape");
         const std::int64_t ld_x = static_cast<std::int64_t>(x->nb[1] / sizeof(float));
+        const ggml_tensor* up = node->src[1];   // the tokens are silu(x) * up (int4_product)
+        if (up != nullptr && (up->type != GGML_TYPE_F32 || !ggml_are_same_shape(x, up) || up->nb[0] != sizeof(float)))
+            throw std::runtime_error("w4a8: a gated product's operands differ");
         @autoreleasepool
         {
             if (!library_ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev)))
@@ -262,20 +266,24 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             id<MTLComputeCommandEncoder> enc = s.encoder;
             const ggml_metal_buffer_id codes = region(s.scratch, 0, heads_at), heads = region(s.scratch, heads_at, need - heads_at);
             Args a{ static_cast<std::int32_t>(M), static_cast<std::int32_t>(N), static_cast<std::int32_t>(K),
-                    static_cast<std::int32_t>(ld_x), static_cast<std::int32_t>(node->nb[1] / sizeof(float)), kBand };
+                    static_cast<std::int32_t>(ld_x), static_cast<std::int32_t>(node->nb[1] / sizeof(float)), kBand,
+                    static_cast<std::int32_t>(up != nullptr ? up->nb[1] / sizeof(float) : 0) };
             // Products of the same tokens (a layer's query, key, value and gate) round them once.
-            if (s.held_x != x->data || s.held_rows != M || s.held_K != K || s.held_ld != ld_x)
+            const void* up_data = up != nullptr ? up->data : nullptr;
+            if (s.held_x != x->data || s.held_up != up_data || s.held_rows != M || s.held_K != K || s.held_ld != ld_x)
             {
                 // The products before may still read the codes, or have written these activations.
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                [enc setComputePipelineState:pipeline(s, "tsg_a8_groups")];
+                [enc setComputePipelineState:pipeline(s, up != nullptr ? "tsg_a8_gated_groups" : "tsg_a8_groups")];
                 bind(enc, tensor_id(x), 0);
                 bind(enc, codes, 1);
                 bind(enc, heads, 2);
                 [enc setBytes:&a length:sizeof(a) atIndex:3];
+                bind(enc, tensor_id(up != nullptr ? up : x), 4);
                 [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(M), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 s.held_x = x->data;
+                s.held_up = up_data;
                 s.held_rows = M;
                 s.held_K = K;
                 s.held_ld = ld_x;
@@ -291,7 +299,7 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             [enc setThreadgroupMemoryLength:wide ? 16 : static_cast<NSUInteger>(4 * tm * 32) * sizeof(float) atIndex:0];
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((N / tn) * ((M + tm - 1) / tm)), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            if (node->data == s.held_x) s.held_x = nullptr;   // the result took the memory of the tokens it held
+            if (node->data == s.held_x || node->data == s.held_up) s.held_x = nullptr;   // the result took the memory of the tokens it held
             if (!s.said_running)
             {
                 s.said_running = true;

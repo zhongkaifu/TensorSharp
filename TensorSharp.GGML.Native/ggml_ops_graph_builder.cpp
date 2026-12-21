@@ -1574,7 +1574,23 @@ namespace
             tokens = codes;
         }
 #endif
-        ggml_tensor* out = owned_node(g, TSG_GRAPH_INT4_PRODUCT, w->ne[1], rows, 1, 1, { tokens }, 0, "an INT4 product");
+        ggml_tensor* up = nullptr;
+#if defined(TSG_GGML_USE_METAL)
+        // A SwiGLU on ggml_metal, of two tensors or of one's halves: the pass that rounds the tokens computes it.
+        if (g_backend_type == BACKEND_TYPE_METAL && tokens == x && x->op == GGML_OP_GLU && ggml_get_glu_op(x) == GGML_GLU_OP_SWIGLU
+            && x->src[0]->type == GGML_TYPE_F32 && x->src[0]->nb[0] == sizeof(float)
+            && (x->src[1] == nullptr || (x->src[1]->type == GGML_TYPE_F32 && x->src[1]->nb[0] == sizeof(float))))
+        {
+            ggml_tensor* gate = x->src[0];
+            const auto half = [&](int i) {
+                return ggml_view_2d(g->ctx, gate, x->ne[0], rows, gate->nb[1], static_cast<std::size_t>(i * x->ne[0]) * sizeof(float));
+            };
+            const int swapped = ggml_get_op_params_i32(x, 1);
+            tokens = x->src[1] != nullptr ? gate : half(swapped);
+            up = x->src[1] != nullptr ? x->src[1] : half(1 - swapped);
+        }
+#endif
+        ggml_tensor* out = owned_node(g, TSG_GRAPH_INT4_PRODUCT, w->ne[1], rows, 1, 1, { tokens, up }, 0, "an INT4 product");
         g->owned_descs.back().object = const_cast<tsg::Int4Groups*>(packed.get());
         g->int4_weights.push_back(std::move(packed));
         leaf->packed = true;

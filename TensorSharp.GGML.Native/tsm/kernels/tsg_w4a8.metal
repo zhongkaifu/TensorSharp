@@ -30,6 +30,7 @@ struct TsgW4Args
     int M, N, K;      // tokens, weight rows, weight columns
     int ld_x, ld_y;   // floats between tokens of x and of dst
     int band;         // row tiles a band: the threadgroups that run together share weight rows in the cache
+    int ld_up;        // tsg_a8_gated_groups: floats between tokens of the other operand
 };
 
 // A group of 256 columns of 32 weight rows (tsg_int4_groups.h, kInt4ChunkBytes): the rows' (d, dmin), their two 6-bit codes
@@ -59,9 +60,12 @@ static inline float tsg_w4_add(float sum, float3 head, float products, float2 to
 
 // One threadgroup a token, a simdgroup a group of 256: the codes + 128 in the weights' nibble order, and in heads[t, g] the
 // group's scale (peak / 127) and that times the sum of the codes. A group of zeros has scale 0; one whose peak is not finite
-// gives zero codes and a scale that is not finite (its products are NaN).
+// gives zero codes and a scale that is not finite (its products are NaN). GATED: the tokens are silu(x) * up, a SwiGLU whose
+// values only the product reads: a prompt step need not write and read them back in F32 (41 MB a layer at 512 tokens of
+// Muse-Glimmer's 19,968).
+template <bool GATED>
 kernel void tsg_a8_groups(device const float* x [[buffer(0)]], device uchar* codes [[buffer(1)]], device float2* heads [[buffer(2)]],
-                          constant TsgW4Args& a [[buffer(3)]], uint t [[threadgroup_position_in_grid]],
+                          constant TsgW4Args& a [[buffer(3)]], device const float* up [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
                           ushort ntg [[threads_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
                           ushort sg [[simdgroup_index_in_threadgroup]])
 {
@@ -73,8 +77,14 @@ kernel void tsg_a8_groups(device const float* x [[buffer(0)]], device uchar* cod
     {
         // Nibbles 8 lane .. 8 lane + 7 are bytes 4 lane .. 4 lane + 3, low and high: two runs of four values, 32 apart.
         const int e = g * 256 + (lane >> 3) * 64 + (lane & 7) * 4;
-        const float4 lo = float4(row[e], row[e + 1], row[e + 2], row[e + 3]);
-        const float4 hi = float4(row[e + 32], row[e + 33], row[e + 34], row[e + 35]);
+        float4 lo = float4(row[e], row[e + 1], row[e + 2], row[e + 3]);
+        float4 hi = float4(row[e + 32], row[e + 33], row[e + 34], row[e + 35]);
+        if (GATED)
+        {
+            device const float* u = up + long(t) * a.ld_up + e;
+            lo = lo / (1.0f + exp(-lo)) * float4(u[0], u[1], u[2], u[3]);
+            hi = hi / (1.0f + exp(-hi)) * float4(u[32], u[33], u[34], u[35]);
+        }
         const float4 m = fmax(fabs(lo), fabs(hi));
         // fmax drops a NaN, which the sum keeps.
         const float peak = simd_max(fmax(fmax(m.x, m.y), fmax(m.z, m.w))) + 0.0f * simd_sum(dot(lo + hi, float4(1.0f)));
@@ -231,6 +241,10 @@ kernel void tsg_w4a8_gemm(device const uchar* A [[buffer(0)]], device const ucha
     }
 }
 
+template [[host_name("tsg_a8_groups")]] kernel void tsg_a8_groups<false>(device const float*, device uchar*, device float2*,
+    constant TsgW4Args&, device const float*, uint, ushort, ushort, ushort);
+template [[host_name("tsg_a8_gated_groups")]] kernel void tsg_a8_groups<true>(device const float*, device uchar*, device float2*,
+    constant TsgW4Args&, device const float*, uint, ushort, ushort, ushort);
 #define TSG_W4A8(NAME, TM, SGM, SGN, SPLIT) \
     template [[host_name(NAME)]] kernel void tsg_w4a8_gemm<TM, SGM, SGN, SPLIT>(device const uchar*, device const uchar*, device float*, \
         device const float2*, constant TsgW4Args&, threadgroup float*, uint, ushort, ushort);
