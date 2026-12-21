@@ -104,7 +104,7 @@ public sealed class EngineMemoryPolicyTests : IDisposable
         EngineMemoryPolicy.Apply(Entry("qwen3.5-9b-iq4xs"), shortDesktop, DeviceClass.Desktop);
         Assert.Null(Environment.GetEnvironmentVariable(EngineMemoryPolicy.KvInitialTokensVariable));
         Assert.Null(Environment.GetEnvironmentVariable(EngineMemoryPolicy.RetainedFusedCacheMaxVariable));
-        foreach (string id in new[] { "muse-glimmer-30b-q4kxl", "qwen3.8-27b-iq3xxs", "qwen3.8-flash-next-iq1m", "qwen3.8-flash-next-q2kxl" })
+        foreach (string id in new[] { "muse-glimmer-1.5-30b-q4k", "muse-glimmer-30b-q4kxl", "qwen3.8-27b-iq3xxs", "qwen3.8-flash-next-iq1m", "qwen3.8-flash-next-q2kxl" })
             Assert.True(Entry(id).LeanCaches);
         Assert.All(ModelCatalog.BuiltIn.Where(m => m.Experimental && m.MinDeviceMemoryGB >= 24),
             m => Assert.True(m.LeanCaches));
@@ -112,6 +112,7 @@ public sealed class EngineMemoryPolicyTests : IDisposable
 
     [Theory]
     [InlineData("qwen4-35b-a3b-q4kxl", 1_048_576)]
+    [InlineData("muse-glimmer-1.5-30b-q4k", 1_048_576)]
     [InlineData("qwen3.5-9b-iq4xs", 262_144)]
     [InlineData("gemma-4-e2b-q8", 131_072)]
     [InlineData("gemma-4-e4b-iq4xs", 131_072)]
