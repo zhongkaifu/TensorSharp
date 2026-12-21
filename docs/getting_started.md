@@ -18,7 +18,7 @@ Get one text reply first: choose an interface and platform → install → downl
 
 Desktop path: choose the Mac Apple Silicon DMG or Windows x64 MSI on the release page, install and open it, then **☰ → Models → Download → Use** and send a message. PKG/ZIP alternatives exist; Windows may need WebView2. The built-in catalog starts at 12 GB system RAM and downloads weights separately. Older releases may lack desktop assets; [Desktop install and first chat](tensoragent_desktop.md) covers package verification and limits.
 
-[Stable self-contained archives](https://github.com/zhongkaifu/TensorSharp/releases/latest) cover Windows/Linux x64 (CPU/CUDA), macOS arm64 and NVIDIA DGX Spark (Linux arm64 CUDA/GB10). Extract one and run `TensorSharp.Cli` or `TensorSharp.Server.Host` (append `.exe` on Windows) with `--help`. For the commands below, use the packaged executable in place of `dotnet run … --` and keep the model and backend arguments. Stable v2026.12.07 embeds .NET 10 and does not require an SDK; to compile this branch, use the .NET 11 SDK pinned by [global.json](../global.json).
+[Stable self-contained archives](https://github.com/zhongkaifu/TensorSharp/releases/latest) cover Windows/Linux x64 (CPU/CUDA), macOS arm64 and experimental NVIDIA DGX Spark (Linux arm64 CUDA/GB10). Extract one and run `TensorSharp.Cli` or `TensorSharp.Server.Host` (append `.exe` on Windows) with `--help`. The archives include the runtime. Replace `dotnet run … --` below with the packaged executable and check its `--help` for version-specific flags and defaults. Source builds use the .NET 11 SDK selected by [global.json](../global.json) (11.0.101 or a later patch in the same feature band).
 
 <a id="prerequisites"></a>
 <a id="install-and-first-run"></a>
@@ -43,14 +43,16 @@ dotnet --list-sdks
 <a id="pick-a-backend"></a>
 ### Choose the backend for this machine
 
-| Machine | Value to use below | Native source-build prerequisites |
+| Machine | Explicit backend | Native source-build prerequisites |
 | --- | --- | --- |
 | Apple Silicon Mac | `ggml_metal` | Git, curl, CMake 3.20+ and Xcode command-line tools. |
 | Windows / Linux + NVIDIA | `ggml_cuda` | CMake, a C++ toolchain, a CUDA 13 Toolkit and a CUDA 13 driver (R580+) on a Turing or newer GPU; Windows needs Visual Studio C++ build tools. |
-| Windows / Linux + Vulkan GPU | `ggml_vulkan` | CMake, C++/Vulkan build tools and a Vulkan 1.3 driver. |
+| Windows / Linux + Vulkan GPU | `ggml_vulkan` | CMake, a C++ toolchain and a Vulkan 1.3 driver. The build can download the Vulkan tools. |
 | CPU, no GPU | `ggml_cpu` | CMake 3.20+ and a C++ compiler; this is still a native build. |
 
-Examples use `ggml_cpu`; replace the backend with one value from the table. Before a CUDA build set `TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON`; for Vulkan use `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON`. In Windows PowerShell the CUDA form is `$env:TENSORSHARP_GGML_NATIVE_ENABLE_CUDA="ON"`; on macOS/Linux it is `export TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON`. Metal needs no CUDA switch. See the [backend and native-build guide](../USAGE.md#compute-backends) for complete installation, automatic Vulkan tooling and MLX prerequisites.
+The source examples below let the CLI and server [choose a backend](../USAGE.md#automatic-backend). On macOS they use `ggml_metal`. On Windows and Linux they use `ggml_cuda` if the build includes CUDA and the driver reports a usable device, otherwise `ggml_cpu`. Check the `Backend:` line at startup. To pin a backend, append a flag such as `--backend ggml_cpu`. Vulkan requires an explicit `--backend ggml_vulkan`.
+
+The native build detects the CUDA toolchain and Vulkan runtime. You can also set `TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON` or `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON` before building. See the [native build prerequisites](../DEVELOPMENT.md#other-build-prerequisites).
 
 <a id="build"></a>
 ### Get the source
@@ -90,14 +92,16 @@ curl --create-dirs --fail -L "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGU
 <a id="first-run"></a>
 ## 4 · Get your first text reply
 
-Run from the repository root and replace `ggml_cpu` using the platform table. A one-shot CLI text prompt comes from a file via `--input`; `--prompt` belongs to image/video generation. This example uses greedy sampling and at most 32 output tokens. The first native build can take several minutes.
+Run from the repository root. The CLI reads a text prompt from the file passed to `--input`. Use `--prompt` for image or video generation. The first native build can take several minutes.
+
+This example uses greedy decoding (`--temperature 0`) and caps the reply at 32 tokens (`--max-tokens 32`). Current source has no fixed output cap by default. Generation normally stops when the model ends its reply or fills the context window. To set the window shared by the prompt and reply, add `--max-context 4096` for a 4,096-token context. This is a hard limit. Loading fails if the window cannot fit on the device.
 
 <details>
 <summary>Terminal: Windows PowerShell</summary>
 
 ```powershell
 'What is 2+2? Reply with only the number.' | Set-Content -Encoding utf8 prompt.txt
-dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --input prompt.txt --backend ggml_cpu --temperature 0 --max-tokens 32
+dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --input prompt.txt --temperature 0 --max-tokens 32
 ```
 
 
@@ -108,16 +112,16 @@ dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true
 
 ```bash
 printf '%s\n' 'What is 2+2? Reply with only the number.' > prompt.txt
-dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --input prompt.txt --backend ggml_cpu --temperature 0 --max-tokens 32
+dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --input prompt.txt --temperature 0 --max-tokens 32
 ```
 
 
 </details>
 
-Prefer a browser or HTTP? Start the server with the same model and selected backend instead, and leave this terminal running:
+For a browser or HTTP client, start the server below and leave this terminal running. The server’s `--max-tokens 32` also caps the output length clients can request.
 
 ```bash
-dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --backend ggml_cpu --host 127.0.0.1 --port 8080 --max-tokens 32
+dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --host 127.0.0.1 --port 8080 --max-tokens 32
 ```
 
 Open [http://127.0.0.1:8080/](http://127.0.0.1:8080/) and send the same arithmetic prompt. These examples explicitly use loopback and port 8080; the actual default is `0.0.0.0:5000`, and macOS commonly reserves 5000 for AirPlay. The server has no built-in authentication or TLS; remote deployments need their own authenticated HTTPS boundary.
@@ -194,7 +198,7 @@ dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipGgmlNative=tru
 | Video and audio | [MiniMax-H3](models/minimax-h3.md) covers FL2VA/Ref2VA, 32 kHz audio, CFG 1 and Turbo parameters; [Wan](models/wan.md) covers checkpoint-dependent base/distilled recipes. |
 | LTX 2.5 | [Two-stage recipe and conditioning](models/ltx-2.5.md) covers five base files (43.08 GB), the experimental 48 GB tier, a 1024×1024×17 preview and 8+3 steps. Base files are ungated; the optional Ingredients IC-LoRA (~1.31 GB) needs approved access. |
 | Embeddings, knowledge and skills | [Embeddings](embeddings.md) · [knowledge library](knowledge-system.md) · [Agent Skills](agent_skills.md). Check their models, extraction coverage and execution permissions first. |
-| More GPUs and serving throughput | [Multi-GPU](../USAGE.md#tensor-parallelism--distributed-inference) · [cache and speculation](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md). `--tp` and `--layer-split` are mutually exclusive and model-specific. |
+| More GPUs and serving throughput | [Multi-GPU](../USAGE.md#tensor-parallelism--distributed-inference) · [cache and speculation](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md). Models and backends that support hybrid placement can combine `--tp` with `--layer-split`. |
 
 Reuse options through [JSON configuration files](../config/README.md); configurations can download resources, so inspect the file first. Source may lead published packages; check [project status](PROJECT_STATUS.md) before choosing a feature.
 

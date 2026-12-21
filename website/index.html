@@ -36,12 +36,12 @@
     <div class="home-feature-grid">
       <a class="home-feature" href="models-text.html">
         <h3>Text and multimodal inference</h3>
-        <p>Chat, reason, and work with images, audio and documents using families such as Gemma, Qwen, DeepSeek and GLM. Input support depends on the model.</p>
+        <p>Ask Qwen4 about a document, follow a video with Muse-Glimmer 1.5, or use Gemma 4 for text, images and audio. Media inputs need matching model files.</p>
         <span class="home-card-link">Explore text models →</span>
       </a>
       <a class="home-feature" href="models-image.html">
         <h3>Image and video generation</h3>
-        <p>Generate and edit images with Qwen-Image 2.1 and its 8-step Turbo checkpoint, including masked edits and compatible LoRA plug-ins. Generate joint video/stereo audio with LTX 2.5 or MiniMax-H3, or video with Wan.</p>
+        <p>Generate and edit images with Qwen-Image 2.1, Turbo or MiniMax-H3-Image. Make videos with stereo sound using LTX 2.5 or MiniMax-H3, or silent video with Wan.</p>
         <span class="home-card-link">Explore media models →</span>
       </a>
       <a class="home-feature" href="knowledge.html"><h3>Personal knowledge bases</h3><p>Import files, folders and saved chats into local collections. Search documents, OCR and derived media text, and follow citations back to retained sources.</p><span class="home-card-link">Build a reusable library →</span></a>
@@ -57,7 +57,7 @@
       </a>
       <a class="home-feature" href="backends.html">
         <h3>CPU and GPU acceleration</h3>
-        <p>Choose pure C# CPU or native CPU, CUDA, Vulkan, Metal and MLX backends. Model, quantization and hardware support are documented for each path.</p>
+        <p>Current builds automatically select Metal on Mac or a compatible CUDA device on Windows and Linux. Choose Vulkan, MLX or a CPU backend explicitly when needed.</p>
         <span class="home-card-link">Choose a backend →</span>
       </a>
       <a class="home-feature" href="code-api.html">
@@ -93,6 +93,7 @@
     </div>
     <h3 id="quickstart-e4b">Pick a model and backend</h3>
     <p>New to source builds? Start with the <a href="getting-started.html#e4b-fast-lane">Gemma 4 E4B walkthrough</a>. See <a href="backends.html">compute backends</a> for Apple Silicon, NVIDIA, Vulkan and CPU setup. Model weights download separately.</p>
+    <p>Building from <code>main</code>? See the <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/PROJECT_STATUS.md">changes since v2026.12.09</a> or compare <a href="benchmarks.html#muse-glimmer-15">Muse-Glimmer 1.5 on Metal and CUDA</a>.</p>
     <p class="page-foot-note">Packages reflect their release tag; current source can include newer features. Check the <a href="tensoragent.html#downloads">desktop guide</a> for available assets and platform requirements. iPhone and iPad use <a href="agentic.html#ios">source builds</a>.</p>
   </section>
 
@@ -142,17 +143,22 @@
       <ul class="model-links">
         <li><a href="models-text.html#gemma4-fast-lane">Gemma 4</a></li>
         <li><a href="models-text.html#qwen35">Qwen 3.5 / 3.6 / 3.8 27B</a></li>
+        <li><a href="models-text.html#qwen3vl">Qwen3-VL</a></li>
         <li><a href="models-text.html#qwen4">Qwen4-35B-A3B</a></li>
         <li><a href="models-text.html#qwen4exp">Qwen 3.8 Flash Next</a></li>
-        <li><a href="models-text.html#deepseek41">DeepSeek V4.1 Flash</a></li>
+        <li><a href="models-text.html#deepseek41">DeepSeek V4.1 Flash 1214</a></li>
         <li><a href="models-text.html#glm">GLM 5.x</a></li>
+        <li><a href="models-text.html#glm53">GLM-5.3-Flash</a></li>
         <li><a href="models-text.html#bonsai2">Bonsai2 (Qwen 3.5)</a></li>
         <li><a href="models-text.html#gptoss">GPT OSS</a></li>
         <li><a href="models-text.html#nemotron">Nemotron-H</a></li>
         <li><a href="models-text.html#mistral3">Mistral 3</a></li>
         <li><a href="models-text.html#hunyuan-dense">Hunyuan Dense</a></li>
+        <li><a href="models-text.html#inkling2">Inkling 2 Mini</a></li>
+        <li><a href="models-text.html#raon">Raon-1 nano</a></li>
         <li><a href="models-text.html#lfm3">LFM3 / LFM3-Omni</a></li>
         <li><a href="models-text.html#muse-glimmer">Muse-Glimmer</a></li>
+        <li><a href="models-text.html#muse-glimmer-15">Muse-Glimmer 1.5</a></li>
         <li><a href="models-text.html#muse-spark">Muse Spark</a></li>
         <li><a href="models-text.html#minimax-m3">MiniMax-M3.1-Flash</a></li>
       </ul>
@@ -168,6 +174,7 @@
       <h3>Image &amp; video generation</h3>
       <ul class="model-links">
         <li><a href="models-image.html#qwen-image-21">Qwen-Image-2.1</a></li>
+        <li><a href="models-image.html#minimax-h3-image">MiniMax-H3-Image</a></li>
         <li><a href="models-video.html#ltx-25">LTX 2.5 Distilled</a></li>
         <li><a href="models-video.html#minimax-h3">MiniMax-H3</a></li>
         <li><a href="models-video.html#wan">Wan 2.1 / 2.2</a></li>
@@ -179,6 +186,14 @@
         <li><a href="embeddings.html">EmbeddingGemma 2</a></li>
         <li><a href="embeddings.html">Snowflake Arctic Embed L v2.0</a></li>
         <li><a href="embeddings.html">all-MiniLM-L6-v2</a></li>
+      </ul>
+    </div>
+    <div class="model-group">
+      <h3>Speech and music</h3>
+      <ul class="model-links">
+        <li><a href="models.html#whisper">Whisper</a></li>
+        <li><a href="models.html#kokoro">Kokoro-82M</a></li>
+        <li><a href="models.html#ace-step">ACE-Step 1.5</a></li>
       </ul>
     </div>
     <p class="model-note">Backend availability, input modalities, tool calling, and validation vary by family. <a href="models.html">Compare model capabilities →</a></p>

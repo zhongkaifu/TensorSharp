@@ -21,7 +21,7 @@
   <p><strong>Embedding models:</strong> Snowflake Arctic Embed L v2.0, MiniLM, and EmbeddingGemma 2 with text and optional image/audio/video input. Serve normalized vectors through <code>--embeddings</code> and OpenAI/Ollama APIs; backend support depends on the encoder. <a href="embeddings.html">Models, APIs, and validation →</a></p>
 
   <h2 id="packages">Project and package boundaries</h2>
-  <p>The repository is split along publishable package boundaries. The source tree's publish set is <strong>fourteen</strong> packages — every row below — verified by <code>eng/verify-packages.ps1</code>, which gates the release workflow.</p>
+  <p>The repository is split along publishable package boundaries. The source tree's publish set is <strong>sixteen</strong> packages — every row below — verified by <code>eng/verify-packages.ps1</code>, which gates the release workflow.</p>
   <p>Package versions and contents follow the chosen release tag. Personal knowledge and response steering were merged after <code>v2026.10.10</code> and need a newer build containing them; use current project references for unreleased APIs. The workflow can package the projects below, which does not establish that every NuGet package or installer asset from a particular release was inspected.</p>
   <div class="table-scroll">
   <table>
@@ -35,8 +35,10 @@
       <tr><td><code>TensorSharp.Backends.Cuda</code></td><td><code>TensorSharp.Cuda</code></td><td>Direct CUDA allocator, storage, cuBLAS GEMM, PTX kernels, quantized CUDA ops.</td></tr>
       <tr><td><code>TensorSharp.Backends.MLX</code></td><td><code>TensorSharp.MLX</code></td><td>Apple-Silicon MLX backend (mlx-c / Metal).</td></tr>
       <tr><td><code>TensorSharp.Knowledge</code></td><td><code>TensorSharp.Knowledge</code></td><td>Independent personal store, originals, extraction, versioned chunks, BM25 and optional embedding retrieval. <a href="knowledge.html">Knowledge guide</a>.</td></tr>
+      <tr><td><code>TensorSharp.Studio</code></td><td><code>TensorSharp.Studio</code></td><td>Shared video projects, timeline editing, generation jobs and export.</td></tr>
+      <tr><td><code>TensorSharp.Telemetry</code></td><td><code>TensorSharp.Telemetry</code></td><td>Opt-in OpenTelemetry setup, exporters and content redaction.</td></tr>
       <tr><td><code>TensorSharp.Chat</code></td><td><code>TensorSharp.Chat</code></td><td>Host-neutral chat pipeline — <code>ModelService</code>, sessions, generation, the skills loop, the Web UI request/stream contract. No ASP.NET Core; the server and TensorAgent use its pipeline. The CLI references shared types but drives Runtime through its own loop.</td></tr>
-      <tr><td><code>TensorSharp.Server</code></td><td><code>TensorSharp.Server</code></td><td>ASP.NET Core library: OpenAI/Ollama adapters, HTTP transport over TensorSharp.Chat, web UI assets. A library — it produces no executable on its own.</td></tr>
+      <tr><td><code>TensorSharp.Server</code></td><td><code>TensorSharp.Server</code></td><td>ASP.NET Core library: OpenAI, Anthropic and Ollama adapters, HTTP transport over TensorSharp.Chat, web UI assets. A library — it produces no executable on its own.</td></tr>
       <tr><td><code>TensorSharp.Server.Host</code></td><td><code>TensorSharp.Server.Host</code></td><td>The runnable web application built on that library: <code>Program.cs</code>, host wiring, <code>wwwroot/</code>, and the command line. This is what you run.</td></tr>
       <tr><td><code>TensorSharp.Cli</code></td><td><code>TensorSharp.Cli</code></td><td>Console host and debugging / batch tooling.</td></tr>
       <tr><td><code>TensorSharp.AgentHost</code></td><td><code>TensorSharp.AgentHost.*</code></td><td>Skills, bounded agent loop, sub-agent coordination, four code tools, sandboxes, workspaces, and artifacts.</td></tr>

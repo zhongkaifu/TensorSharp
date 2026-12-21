@@ -35,7 +35,7 @@
     <tbody>
       <tr><td>文本与多模态聊天</td><td>使用支持的文本模型进行本地问答、推理与工具调用；照片、视频、音频和文件支持取决于所加载模型。</td></tr>
       <tr><td>个人知识库</td><td>导入文件、嵌套文件夹和已保存聊天，按聊天选择集合，检索带位置的证据并打开保留原文件。文档提取、PDF OCR、媒体派生文本与可选语义检索各有覆盖限制。<a href="knowledge_zh-cn.html">知识库指南 →</a></td></tr>
-      <tr><td>图像生成与编辑</td><td><a href="models-image_zh-cn.html">Qwen-Image 2.1</a> 按描述生成图像，结合可选参考图编辑一张照片，并支持涂选区域、保留区域外像素。可比较结果或再次编辑；基础版提供十四个 LoRA 插件，其中四个为加速适配器。Turbo 有固定 8 步配方，仅提供兼容风格/编辑插件；AD-Q4_K 与基础版为 24 GB 档位，Turbo Q8_0 为 32 GB。</td></tr>
+      <tr><td>图像生成与编辑</td><td><a href="models-image_zh-cn.html">Qwen-Image 2.1</a> 按描述生成图像，结合可选参考图编辑一张照片，并支持涂选区域、保留区域外像素。可比较结果或再次编辑；基础版提供十四个 LoRA 插件，其中四个为加速适配器。Turbo 有固定 8 步配方，仅提供兼容风格/编辑插件；Q5_K_S 与基础版为 24 GB 档位，Turbo Q8_0 为 32 GB。</td></tr>
       <tr><td>带声音的视频</td><td><a href="models-video_zh-cn.html#minimax-h3">MiniMax-H3</a> 根据文字、关键帧或参考素材生成短片与配乐；TensorAgent 的 Apple 媒体实现将音频写入 MP4。其关键帧条目提供两个可选的<a href="models-video_zh-cn.html#h3-turbo">提速插件</a>：LightX2V Turbo 8-Step 与 4-Step（各 1.38 GB），在聊天与 Studio 中按片段应用；4 步调度为推断所得，应用内尚无使用它们的耗时记录。目录要求 32 GB 内存档位。Windows 音视频生成尚未验证。</td></tr>
       <tr><td>文件、代码与浏览器工作</td><td>技能、工作区文件工具、命令执行与有界子智能体可创建供下载的产物。桌面版包含 Playwright 浏览器技能。iOS 使用嵌入运行时，不能启动浏览器进程；桌面命令和网络访问遵循 Sandbox 设置。</td></tr>
     </tbody>
@@ -63,9 +63,9 @@
     </tbody>
   </table>
   </div>
-  <p>应用面向 iPhone 与 iPad（arm64，iOS 17.0 及以上）。它采用 scene 生命周期——用 iOS 27 SDK 构建时必须如此才能启动；已记录的真机运行均在 iOS 26.6.1 上。内置模型目录——Gemma 4 E2B、E4B 与 12B、Qwen3.5 9B——向 12 GB 及以上内存档位的设备提供；标为实验性的 Bonsai 2 27B 需要 16 GB 档位（iPad 与 Mac）。以下几点与桌面宿主不同：</p>
+  <p>应用面向 iPhone 与 iPad（arm64，iOS 17.0 及以上）。它采用 scene 生命周期——用 iOS 27 SDK 构建时必须如此才能启动；已记录的真机运行均在 iOS 26.6.1 上。12 GB 档可选 Gemma 4 E2B 和 E4B、Qwen3.5 9B、LFM3 1.7B 和 LFM3-Omni 2B。标为实验性的 Bonsai 2 27B 需要 16 GB 档位（iPad 与 Mac）。以下几点与桌面宿主不同：</p>
   <ul>
-    <li><strong>推测解码默认开启</strong>——Gemma 4 E4B 与 12B 在已下载草稿头时使用草稿头，否则在模型支持推测解码时使用 n-gram 查找。修改该设置会从下一条回复起作用于正在运行的引擎。</li>
+    <li><strong>推测解码默认开启</strong>——Gemma 4 E2B 与 E4B 在已下载草稿头时使用草稿头，否则在模型支持推测解码时使用 n-gram 查找。修改该设置会从下一条回复起作用于正在运行的引擎。</li>
     <li><strong>子智能体委派默认开启，并有开关</strong>（<a href="#sub-agents">见下文</a>）。设置 &gt; Sandbox &gt;“Sub-agents”可从下一条消息起关闭它，像 <code>--no-multi-agent</code> 一样不再声明协调工具；上限保持宿主默认值，手机页面也不显示子智能体面板。</li>
     <li><strong>生成的文件用 Quick Look 打开</strong>，无法预览时回退到分享面板。</li>
     <li><strong>“Ask TensorAgent” 分享扩展</strong>可把其他应用中的网页、照片、文件或文本带进聊天，并提供 Summarize、Key points、Translate 等预设。</li>
@@ -73,8 +73,13 @@
   <p>同一个 <code>AgentAppHost</code> 也能运行在 macOS、Linux 与 Windows 上。在这些平台上，<code>AgentExecutionMode.Auto</code>（或 <code>Process</code>）会以原生进程、在桌面 OS 沙箱中运行命令与技能脚本，而不是使用内嵌运行时。设置了 <code>networkHosts</code> 白名单时，这一桌面后端会拒绝需要联网的启动，而不是放宽它无法强制执行的访问范围。</p>
   <h3 id="desktop">Mac 与 Windows 上的 TensorAgent</h3>
   <p><a href="tensoragent_zh-cn.html#install-macos">macOS 安装</a> · <a href="tensoragent_zh-cn.html#install-windows">Windows 安装</a> · <a href="tensoragent_zh-cn.html#first-run">选择第一个模型</a> · <a href="tensoragent_zh-cn.html#tools">配置代码与浏览器工具</a></p>
-  <p>同一个项目构建 Mac Catalyst 与 Windows WinUI 桌面 TensorAgent，共享页面、会话、技能与可搜索的模型家族目录。当前目录共 44 个条目，包含较大的 Gemma/Qwen、Muse-Glimmer、GPT OSS、Nemotron、Mistral、Hunyuan、LFM3、DiffusionGemma、DeepSeek 与 GLM，以及 Qwen-Image 2.1/Turbo、LTX 2.5 Distilled 和两个 MiniMax-H3 检查点。系统内存档位决定是否可加载，新增条目大多仍为实验性；元数据、哈希与容量检查不能证明所有模型/设备推理通过。Qwen-Image 2.1 Turbo 提供 AD-Q4_K（24 GB）与 Q8_0（32 GB）两种固定 8 步条目。Qwen3.8 Flash Next 提供 48 GB 的 UD-Q2_K_XL 和实验性 32 GB UD-IQ1_M 条目，使用映射 n-gram/专家权重按需读取；实际性能取决于内存、GPU 与 SSD。</p>
-  <p>Qwen4 35B-A3B 的 <code>UD-Q4_K_XL</code> 条目位于 48 GB 档，使用可选的 F16 投影器读取图像；应用默认使用 n-gram 推测，而 CLI/服务端可以用 <code>--spec</code> 启用内嵌 MTP。<a href="tensoragent_zh-cn.html#catalog">目录与应用验证范围 →</a></p>
+  <p>Mac Catalyst 与 Windows WinUI 客户端共用包含 44 个条目的目录。应用会将超出设备系统内存档位的条目置灰。下载校验只检查文件完整性。实际设备与推理测试范围因检查点而异。</p>
+  <ul>
+    <li><strong>24 GB 和 32 GB。</strong>Qwen-Image 2.1 Turbo 在 24 GB 档提供 Q5_K_S，在 32 GB 档提供 Q8_0。<a href="models-text_zh-cn.html#muse-glimmer-15">Muse-Glimmer 1.5 30B</a> 从 32 GB 档起提供，图像与视频投影器、DFlash 2 草稿器均可选下载。</li>
+    <li><strong>Qwen 3.8 Flash Next。</strong>UD-IQ1_M 从 32 GB 档起提供，GSQ-RCO Q2_0 和 UD-Q2_K_XL 从 48 GB 档起提供。这些条目会按需从 SSD 读取部分权重。</li>
+    <li><strong>512 GB。</strong>实验性的 <a href="models-text_zh-cn.html#deepseek41">DeepSeek V4.1 Flash 1214</a> 条目使用 7 个 UD-Q2_K_XL 分片，可选下载投影器和 DSpark 草稿器。</li>
+  </ul>
+  <p>Qwen4 35B-A3B（<code>UD-Q4_K_XL</code>，48 GB 档）提供可选的 F16 投影器和 DFlash2 草稿器。启用推测解码后，未挂载草稿器时可用 n-gram 起草。<a href="tensoragent_zh-cn.html#catalog">目录与应用验证范围 →</a></p>
   <p>桌面使用 <code>GgmlOps</code>（Mac 为 <code>ggml_metal</code>，Windows 按构建/设备能力选择后端）。代码与浏览器技能运行真实进程；Mac 使用 Seatbelt，Windows 需启用<strong>不使用沙箱运行</strong>。后台窗口中的生成继续运行，工作期间阻止 App Nap 与闲置睡眠。缓存按目录预算分配，lean-cache 条目采用保守分配；较早一次 Qwen3.8 27B 测量中，应用内存从 18.8 GB 降到 8.8 GB。在 M5 Pro / Gemma 4 E2B 上，Mac 应用的解码速度与同一份 CoreCLR 宿主代码相差不到 3%，首 token 约晚 60 毫秒；这是特定模型/设备的测量。2026-10-01 的 Windows x64 / RTX 3080 Laptop Debug 与 Release 检查覆盖特定聊天、文件、代码、合成视觉、取消与恢复，不覆盖目录下载、原生选择器、音视频生成、所有模型/后端或长时间运行。确切记录见 TensorAgent README。</p>
   <figure class="page-shot">
     <img src="assets/screenshots/tensoragent-mac.png" alt="Mac 上的 TensorAgent：Qwen-Image 2.1 将 TensorSharp 横幅背景改为深蓝色星空并保留文字，结果下方提供比较原图和再次编辑按钮" width="3018" height="1900" loading="lazy">
@@ -117,6 +122,10 @@
   </tbody></table></div>
   <p>包名使用 <code>owner/repository@manifest-name</code>。压缩包必须带有固定提交的 ID；来源会被记录并显示在技能页和对话中。中心技能的文本绝不进入系统提示词。安装不执行任何代码；脚本只能经沙盒中的 <code>skills_run</code> 运行，它会先安装 PEP 723 内联依赖，技能自带的 <code>uv run {baseDir}/scripts/…</code> 命令也按 <code>skills_run</code> 执行。iOS 上需要外部程序或编译型包的技能会被拒绝，返回 <code>Cannot run on iOS: …</code> 及下一个可尝试的结果。每轮最多新安装两个技能。其他智能体的工具名（<code>WebSearch</code>、<code>Bash</code>、<code>Read</code> 等）会映射到本机的调用；只有说明、没有脚本的中心技能会被告知当前数据从哪里获取；重复的搜索、工作区未变时重复的 shell 命令或已失败的调用，直接返回第一次的结果。CLI 默认注册表只读，提供搜索/检查。</p>
   <p>当前共享包共 <strong>17</strong> 个，新增 <code>find-skills</code>、<code>grill-me</code>、<code>grill-with-docs</code>、<code>tdd</code> 与 <code>handoff</code>。静态兼容性检查判定 15 个适合进程内移动宿主；<code>playwright</code> 与 <code>web-artifacts-builder</code> 不进入移动目录。静态判定与成功安装都不是模型任务质量证明：Gemma 4 E4B Q8 的受控 macOS Metal 工作流为 3/4 完整任务通过，一个 HTML 按钮语义失败；没有原生 GUI、Windows 或真实 iOS 的全工作流结论。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/agent_skills.md">协议、审计来源与验证限制 →</a></p>
+
+  <h2 id="mcp">连接 MCP 服务器</h2>
+  <p>用 <code>TensorSharp.Cli --list-mcp</code> 查看目录，用 <code>--mcp fetch,time</code> 按 ID 选择服务器，或用 <code>--mcp-config</code> 加载 JSON 文件。可在 CLI 的 <code>/mcp</code>、Web UI 或 TensorAgent 中管理自定义条目。</p>
+  <p>Web UI 聊天会使用已启用的服务器。Chat Completions、Responses、Messages 和 Ollama 聊天客户端需在 <code>mcp_servers</code> 中列出所需服务器。启动器要求、权限与示例见 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/mcp.md">MCP 指南（英文）</a>。</p>
 
   <h2 id="code-tools">四个代码工具，默认关闭</h2>
   <p><code>--code-exec</code> 会加入一套补丁优先的代码工作面。它不要求安装技能；仅安装或选中技能也不会自动开启它。</p>

@@ -21,7 +21,7 @@
   <p><strong>句向量编码器：</strong>Snowflake Arctic Embed L v2.0 / all-MiniLM-L6-v2，支持纯 C# CPU 与原生 GGML CPU/Metal/CUDA，通过 <code>--embeddings</code> 提供兼容 OpenAI/Ollama 的 API。 <a href="embeddings_zh-cn.html">嵌入模型、支持的后端与验证 →</a></p>
 
   <h2 id="packages">项目与包边界</h2>
-  <p>仓库按可发布包边界拆分。源码树的发布集合是下表的全部 <strong>14</strong> 个包，由 <code>eng/verify-packages.ps1</code> 校验，并作为发布流水线的门禁。</p>
+  <p>仓库按可发布包边界拆分。源码树的发布集合是下表的全部 <strong>16</strong> 个包，由 <code>eng/verify-packages.ps1</code> 校验，并作为发布流水线的门禁。</p>
   <p>包版本与内容对应选定的发布标签。个人知识库与回答引导在 <code>v2026.10.10</code> 后合入，需要包含它们的新构建；使用未发布 API 时请引用当前源码项目。发布流程可打包下表项目，不代表已检查某次发行的全部 NuGet 包或安装资产。</p>
   <div class="table-scroll">
   <table>
@@ -35,8 +35,10 @@
       <tr><td><code>TensorSharp.Backends.Cuda</code></td><td><code>TensorSharp.Cuda</code></td><td>直接 CUDA 分配器、存储、cuBLAS GEMM、PTX 内核、量化 CUDA 运算。</td></tr>
       <tr><td><code>TensorSharp.Backends.MLX</code></td><td><code>TensorSharp.MLX</code></td><td>Apple Silicon MLX 后端（mlx-c / Metal）。</td></tr>
       <tr><td><code>TensorSharp.Knowledge</code></td><td><code>TensorSharp.Knowledge</code></td><td>独立个人存储、原文件、文档提取、版本化片段、BM25 与可选嵌入检索。<a href="knowledge_zh-cn.html">知识库指南</a>。</td></tr>
+      <tr><td><code>TensorSharp.Studio</code></td><td><code>TensorSharp.Studio</code></td><td>共享视频项目、时间线编辑、生成任务与导出。</td></tr>
+      <tr><td><code>TensorSharp.Telemetry</code></td><td><code>TensorSharp.Telemetry</code></td><td>按需启用 OpenTelemetry，配置导出与内容脱敏。</td></tr>
       <tr><td><code>TensorSharp.Chat</code></td><td><code>TensorSharp.Chat</code></td><td>与宿主无关的聊天流水线——<code>ModelService</code>、会话、生成、技能循环、Web UI 请求/流式契约。不依赖 ASP.NET Core；服务器与 TensorAgent 使用其流水线。CLI 引用共享类型，但通过自己的循环直接驱动 Runtime。</td></tr>
-      <tr><td><code>TensorSharp.Server</code></td><td><code>TensorSharp.Server</code></td><td>ASP.NET Core 库：OpenAI/Ollama 适配器、基于 TensorSharp.Chat 的 HTTP 传输、Web UI 资源。它是库——单独构建不产生可执行文件。</td></tr>
+      <tr><td><code>TensorSharp.Server</code></td><td><code>TensorSharp.Server</code></td><td>ASP.NET Core 库：OpenAI、Anthropic 和 Ollama 适配器、基于 TensorSharp.Chat 的 HTTP 传输、Web UI 资源。它是库——单独构建不产生可执行文件。</td></tr>
       <tr><td><code>TensorSharp.Server.Host</code></td><td><code>TensorSharp.Server.Host</code></td><td>基于该库的可运行 Web 应用：<code>Program.cs</code>、宿主装配、<code>wwwroot/</code> 与命令行。实际运行的是它。</td></tr>
       <tr><td><code>TensorSharp.Cli</code></td><td><code>TensorSharp.Cli</code></td><td>控制台宿主与调试 / 批处理工具。</td></tr>
       <tr><td><code>TensorSharp.AgentHost</code></td><td><code>TensorSharp.AgentHost.*</code></td><td>技能、有界智能体循环、子智能体协调、四个代码工具、沙箱、工作区与产物。</td></tr>

@@ -16,7 +16,7 @@
 <main class="content" id="content">
   <div class="breadcrumb"><a href="index_zh-cn.html">首页</a> › <a href="models_zh-cn.html">支持的模型</a> › 文本与 LLM 模型</div>
   <h1>文本与 LLM 模型</h1>
-  <p class="lede">每种文本架构的下载与运行命令，随后按家族说明图像、音频与 PDF 输入、思考模式以及工具调用能力。</p>
+  <p class="lede">选择模型与配套文件，查看多模态输入、思考、投机解码和工具调用的示例。</p>
 
   <p><strong>嵌入模型：</strong> Snowflake Arctic Embed L v2.0、MiniLM，以及支持文本与可选图像/音频/视频输入的 EmbeddingGemma 2。通过 <code>--embeddings</code> 提供兼容 OpenAI/Ollama 的向量 API；后端支持依模型而定。<a href="embeddings_zh-cn.html">模型、API 与验证范围 →</a></p>
 
@@ -37,13 +37,13 @@ dotnet run --project TensorSharp.Server.Host -c Release --no-build -- --model mo
   <p>Apple Silicon 请省略 CUDA 环境变量并使用 <code>ggml_metal</code>；受支持的 Windows/Linux Vulkan GPU 请改为请求 <code>TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON</code> 并使用 <code>ggml_vulkan</code>。图像、视频或音频输入还需运行 <code>hf download ggml-org/gemma-4-E4B-it-GGUF mmproj-gemma-4-E4B-it-Q8_0.gguf --local-dir models</code>，并传入 <code>--mmproj models/mmproj-gemma-4-E4B-it-Q8_0.gguf</code>。服务端浏览器界面位于 <code>http://localhost:5000/</code>，存活检查为 <code>/health</code>。Windows PowerShell 与完整平台语法见<a href="getting-started_zh-cn.html#e4b-fast-lane">快速开始</a>。</p>
 
   <h3 id="deepseek41">DeepSeek V4.1 Flash 1214（文本、图像/视频、思考、工具）</h3>
-  <p>DeepSeek V4.1 有独立的计算图，包含压缩注意力、索引器、超连接与内嵌 Engram 特征。<a href="https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/d84dcdef7b153330554f89c54070152486b12b8f/UD-Q2_K_XL">Unsloth 1214 UD-Q2_K_XL</a> 包含七个分片。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/deepseek-v4.1-flash.json">配置</a>会下载全部分片、BF16 视觉投影器和 Q8_0 DSpark 草稿模型。九个文件共 343.74 GB。1214 的验证覆盖文件标识和 GGUF 文件头。</p>
+  <p>DeepSeek V4.1 使用共享解码运行时，包含压缩注意力、索引器、超连接与内嵌 Engram 特征。<a href="https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/d84dcdef7b153330554f89c54070152486b12b8f/UD-Q2_K_XL">Unsloth 1214 UD-Q2_K_XL</a> 包含七个分片。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/deepseek-v4.1-flash.json">配置</a>会下载全部分片、BF16 视觉投影器和 Q8_0 DSpark 草稿模型。九个文件共 343.74 GB。</p>
   <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/deepseek-v4.1-flash.json</code></pre>
-  <p><code>ggml_cuda</code> 是服务后端；<code>--tp N</code> 与 <code>--layer-split N</code> 是不同的本地放置模式，吞吐取决于检查点与互连。托管 <code>cpu</code> 执行器属于正确性与可移植性路径，其 PyTorch 参照门槛覆盖小型合成模型，不构成完整检查点的 CPU 质量资格。图像与视频需要匹配的视觉伴随模型；音频会被拒绝。</p>
+  <p>1214 预设在<a href="https://github.com/zhongkaifu/TensorSharp/pull/494">四张 A40 上以 <code>ggml_cuda</code></a> 分别测试了 <code>--tp 4</code> 和 <code>--layer-split 4</code>。另有<a href="https://github.com/zhongkaifu/TensorSharp/pull/497">单张 A40 的 Vulkan 测试</a>，使用主机专家处理文本。图像与视频需要配套投影器，不支持音频。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/deepseek41_zh-cn.md">各检查点的验证范围</a></p>
   <p><strong>1017 的历史结果，记录于 2026-10-22–23，使用五张 A40：</strong>约 1.8K token 提示下，TP5 精确 prefill 为 563.9 tok/s，对照 llama.cpp 按层切分 174.6（3.23×）；默认近似 YOCO 路径为 960.5（5.50×）。上下文 32,768、并发 1、输出 256 token、贪心采样并关闭思考，预热后三次取中位数。这是内部 prefill 计时，不是客户端 TTFT。近似执行存在实测质量代价：困惑度为近似 2.4978、精确 2.4811、llama.cpp 2.4697。<a href="benchmarks_zh-cn.html#deepseek41">两种提示长度、精确/近似结果与局限 →</a></p>
 
   <h3 id="glm">GLM 5.x（744B-A40B MoE，文本、思考、工具）</h3>
-  <p>一个 744B 的混合专家模型——256 个路由专家 top-8 加一个共享专家——建立在 <strong>DeepSeek 稀疏注意力</strong>之上：带权重吸收的多头潜在注意力（MLA），使得缓存每 token 每层只占一行 576 宽的数据，再加上一个"lightning indexer"决定每个 query 可以看到哪些历史 token（自报 1M 上下文）。与 DeepSeek V4.1 一样，它不走通用的逐算子前向：<code>--backend ggml_cuda</code> / <code>ggml_vulkan</code> / <code>ggml_cpu</code> / <code>ggml_metal</code> 走原生整模型 ggml 执行器，在 CUDA 或 Vulkan 上通过 <code>--layer-split N</code> 将 226 GiB 权重按层放到 N 张本地 GPU（默认单设备）；而 <code>--backend cpu</code>（100% 纯 C#、无原生依赖）与 <code>--backend cuda</code> 走托管逐算子路径。MLX 跑不了它。多分片 GGUF 由 <code>GgufFile</code> 自己读取，所以 <code>--model</code> 指向第一片即可。下面的命令面向 GLM-5.2；<strong>GLM-5.3</strong>（非 Flash）共用同一条 <code>glm-dsa</code> 加载路径，其配方在其后单独给出。</p>
+  <p>一个 744B 的混合专家模型——256 个路由专家 top-8 加一个共享专家——建立在 <strong>DeepSeek 稀疏注意力</strong>之上：带权重吸收的多头潜在注意力（MLA），使得缓存每 token 每层只占一行 576 宽的数据，再加上一个"lightning indexer"决定每个 query 可以看到哪些历史 token（自报 1M 上下文）。它不走通用的逐算子前向：<code>--backend ggml_cuda</code> / <code>ggml_vulkan</code> / <code>ggml_cpu</code> / <code>ggml_metal</code> 走原生整模型 ggml 执行器，在 CUDA 或 Vulkan 上通过 <code>--layer-split N</code> 将 226 GiB 权重按层放到 N 张本地 GPU（默认单设备）；而 <code>--backend cpu</code>（100% 纯 C#、无原生依赖）与 <code>--backend cuda</code> 走托管逐算子路径。MLX 跑不了它。多分片 GGUF 由 <code>GgufFile</code> 自己读取，所以 <code>--model</code> 指向第一片即可。下面的命令面向 GLM-5.2；<strong>GLM-5.3</strong>（非 Flash）共用同一条 <code>glm-dsa</code> 加载路径，其配方在其后单独给出。</p>
   <pre data-lang="bash"><code># UD-IQ2_XXS 这一档约 226 GiB（6 个分片）——想要更大或更小可换一个量化目录
 hf download unsloth/GLM-5.2-GGUF --include "UD-IQ2_XXS/*" --local-dir models
 
@@ -125,7 +125,10 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/Qw
   <pre data-lang="bash"><code>hf download unsloth/Qwen3.6-35B-A3B-MTP-GGUF Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --local-dir models
 
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --backend ggml_cuda --spec</code></pre>
-  <p><strong>Qwen3.8-27B</strong> 是稠密模型，走同一个 <code>qwen35</code> 插件——例如 <a href="https://huggingface.co/unsloth/Qwen3.8-27B-GGUF" target="_blank" rel="noopener">unsloth/Qwen3.8-27B-GGUF</a> 的 <code>Qwen3.8-27B-UD-Q4_K_XL.gguf</code>，<code>config/agent-qwen3.8-27b.json</code> 按提交与 SHA-256 钉住该文件，它保留内嵌的 NextN 块，可用于 <code>--spec</code>。它还可以通过 <code>--draft-model</code> 挂上 <strong>DFlash2</strong> 块草稿模型（独立 GGUF：<a href="https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF" target="_blank" rel="noopener">z-lab/Qwen3.8-27B-DFlash2-GGUF</a>），挂上后它会取代 NextN 块。收益几乎完全取决于负载：在 RTX 3080 Laptop、UD-IQ3_XXS 上，自由散文快 1.14×，高度可预测的提示快 1.63×——详见 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwen35_zh-cn.md" target="_blank" rel="noopener">Qwen 3.5 卡片</a>第 12.4 节。</p>
+  <p><strong>Qwen3.8-27B</strong> 是稠密模型，走同一个 <code>qwen35</code> 插件——例如 <a href="https://huggingface.co/unsloth/Qwen3.8-27B-GGUF" target="_blank" rel="noopener">unsloth/Qwen3.8-27B-GGUF</a> 的 <code>Qwen3.8-27B-UD-Q4_K_XL.gguf</code>，<code>config/agent-qwen3.8-27b.json</code> 按提交与 SHA-256 钉住该文件，它保留内嵌的 NextN 块，可用于 <code>--spec</code>。它还可以通过 <code>--draft-model</code> 挂上 <strong>DFlash2</strong> 块草稿模型（独立 GGUF：<a href="https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF" target="_blank" rel="noopener">z-lab/Qwen3.8-27B-DFlash2-GGUF</a>），挂上后它会取代 NextN 块。详见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwen35_zh-cn.md#12-投机解码" target="_blank" rel="noopener">Qwen 3.5 模型卡中的投机解码说明</a>。</p>
+
+  <h3 id="qwen3vl">Qwen3-VL</h3>
+  <p><a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwen3vl_zh-cn.md">Qwen3-VL</a> 搭配 DeepStack 投影器可接收图像与采样视频帧，用 <code>--mmproj</code> 可显式指定。需要推理时选 Thinking，直接回答时选 Instruct。两者都使用 Hermes JSON 工具调用。</p>
 
   <h3 id="qwen4">Qwen4-35B-A3B（混合 MoE，GGUF 与 Safetensors）</h3>
   <p><strong>Qwen4</strong> 通过现有 <code>qwen4exp</code> 共享解码运行时接入，与下文的 Qwen 3.8 Flash Next 预览模型分别列出。发布版有 40 个主干层、hidden 2048、256 专家 top-8、GatedDeltaNet 与 Qwen Sparse Attention、PLE n-gram 嵌入和四路超连接。模型声明 1,048,576 token 上下文，实际可用长度受设备内存与配置约束。</p>
@@ -147,6 +150,8 @@ dotnet run --project TensorSharp.Server.Host -c Release -- \
     --model models/qwen4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
     --backend ggml_metal --spec --max-tokens 512</code></pre>
   <p>图像与视频输入可使用同一 Unsloth revision 的 <code>mmproj-F16.gguf</code>，通过 <code>--mmproj</code> 显式指定；Qwen4 专用的聊天模板处理紧凑的 <code>&lt;think&gt;</code> 边界、独立的工具结果回合与 reasoning-effort 系统提示；输出解析支持 Qwen XML/JSON 工具调用。另一种下载来源为 <a href="https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30" target="_blank" rel="noopener">ggml-org 官方 GGUF</a>，其 <code>Q4_K_M</code> 是三个分片，使用自己的 <code>mmproj-Qwen4-35B-A3B-Q8_0.gguf</code>；上面的内嵌 MTP 配方针对保留 NextN block 的 Unsloth 包。</p>
+  <p>Metal 和智能体预设会加载 DFlash2 草稿模型。CUDA 基础预设默认普通解码，省略外部草稿模型并加上 <code>--spec</code> 可启用内嵌 MTP。Chat Completions 与 Anthropic Messages 在识别到 Qwen4 模板时会强制执行必选或指定的工具调用。这一行为不适用于 Flash Next 模板。</p>
+
   <h4 id="qwen4-safetensors">Hugging Face Safetensors</h4>
   <p>在 Linux Blackwell 上，可用本地 ModelOpt NVFP4 预设提供并发文本推理。最长 256K 的单流提示可通过第二个 <code>--config</code> 加载长上下文设置。 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/local/qwen4-35b-a3b-blackwell-nvfp4.json">NVFP4 预设</a> · <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/local/qwen4-35b-a3b-blackwell-long-context.json">长上下文设置</a></p>
   <p>TensorSharp 可直接从本地<a href="https://huggingface.co/Qwen/Qwen4-35B-A3B">官方 BF16 快照</a>或 <a href="https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4">RadixArk ModelOpt NVFP4 快照</a>加载 Qwen4 文本权重。请保留配置、分词器、索引和全部分片。<code>--model</code> 可指向目录、索引文件或索引内的任一分片。图像和采样视频输入使用匹配的 GGUF 投影器。</p>
@@ -180,7 +185,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll \
     --model models/UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-0000N.gguf \
     --mmproj models/mmproj-BF16.gguf --backend ggml_cuda --layer-split 2</code></pre>
-  <p><strong>张量并行与按层切分</strong>由共享运行时提供，是两种独立模式（组合使用会被拒绝）。<code>--tp N</code> 在 <code>cuda</code> 与 <code>ggml_cuda</code> 上运行按 rank 的图：注意力与 GDN 头、每个专家的宽度被切分，超连接混合器、PLE 层与 QSA 索引器在每个 rank 上完整运行，部分和以 F32 all-reduce；不能整除它们的并行度在加载时被拒绝，<code>--tp</code> 下也没有专家放到主机。<code>--layer-split N</code> 在 <code>ggml_cuda</code>、<code>ggml_vulkan</code> 与 <code>cuda</code> 上按整层放置。运行时取代 <code>Qwen4ExpModel</code>（其 <code>--tp</code> 只切分 FFN）以来，两者都未在 GPU 上测量。旧的 2× A100、UD-Q2_K_XL 实测属于该实现的按层切分：贪心输出相同，显存 24.2 + 26.2 GB，约 1520–1550 prefill / 56 decode tok/s。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwen38-flash-next_zh-cn.md#多-gpu">多 GPU 细节 →</a></p>
+  <p>在兼容设备上，Flash Next 可在单机使用 <code>--tp N</code>、<code>--layer-split N</code> 或两者的组合。混合模式的检查使用了模拟设备。多节点执行使用 <code>ggml_cuda</code>，另有切分与投机限制。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwen38-flash-next_zh-cn.md">后端与切分说明</a></p>
   <p><strong>投机解码</strong>使用独立的共享 MTP 头，而不是主干里的张量（已发布的 Q8_0 分片完全不含 <code>nextn</code>/<code>mtp</code> 张量）：在模型可加载的所有后端上用 <code>--draft-model mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf</code>（2,786,568,256 字节；取自 <code>unsloth/Qwen3.8-Flash-Next-GGUF</code> 的修订版本 <code>38bb39ee</code>）挂上它。投机由共享运行时提供：草稿头的行存放在每个请求的 slot 中，并发请求一起起草与验证，延续缓存 slot 的轮次从该 slot 起草。在已移除的 <code>Qwen4ExpModel</code> 上，UD-Q2_K_XL、三张 A40 按层切分、<code>--spec-draft 3</code> 实测：192 token 的代码复制流与普通贪心逐字相同，借助其验证行内核为普通 decode 的 1.69×（83.2 对 49.1 tok/s；2026-09-17 之前为 1.75–1.96×）；但散文并不划算——512 token 的回答解码为 44–46 tok/s，普通解码为 52；运行时尚未在此重测。详见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwen38-flash-next_zh-cn.md#共享-mtp-头的投机解码" target="_blank" rel="noopener">模型卡</a>。</p>
   <p><strong>超出内存运行。</strong>UD-Q2_K_XL 有 78.9 GB（73.4 GiB），但每个 token 只读取其中 28.8 GB n-gram 表的 16 行，以及每层 512 个专家中的 10 个，因此 TensorSharp 能在装不下它的机器上运行它。在 <code>ggml_metal</code> 上，n-gram 表留在 GGUF 内存映射中，每个 token 的行按需读取；未指定 <code>--n-cpu-moe N</code> 或 <code>--cpu-moe</code> 时，引擎还会自行规划专家卸载：在放得下的前提下把整层专家留在 GPU 上，最前面若干层的专家则在主机上直接从同一映射计算——热的专家留在页缓存中，其余在 token 需要时从 SSD 读取。在 48 GB 的 M5 Pro 上（48 层中有 33 层的专家在主机上），1,818 token 的提示、贪心生成 256 个 token 实测 prefill 109.4–115.5 / decode 12.8–12.9 tok/s；同一台 Mac 上 llama.cpp 用 <code>-ngl 0 -t 12</code> 为 20.4–22.4 / 13.00–13.24（加 <code>--no-op-offload</code> 为 28.8–31.6 / 11.94–12.48），它的完整 GPU 卸载在这台机器上内存不足。<code>--backend mlx</code> 会被直接拒绝：MLX 没有稀疏注意力索引器、超连接、n-gram 表以及 IQ2_XS/IQ3_XXS 专家的内核。在 2× A40、<code>--layer-split 2</code>、预热后，同一提示在 <code>ggml_cuda</code> 上实测 1,174–1,217 / 52.9–53.1 tok/s，llama.cpp 为 752–963 / 59.04–59.86（已移除的 Direct CUDA 引擎曾测得 1,612–1,613 / 56.85–56.93；<code>cuda</code> 现在运行共享运行时，尚未在这个文件上测量）。<a href="agentic_zh-cn.html#desktop">TensorAgent</a> 在 48 GB 的 Mac 上提供这个文件；详见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwen38-flash-next_zh-cn.md#超出内存运行" target="_blank" rel="noopener">模型卡</a>。</p>
 
@@ -203,6 +208,8 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model /path/to/
 dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model models/gpt-oss-20b-MXFP4.gguf --input prompt.txt --max-tokens 400 --backend ggml_cuda
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/gpt-oss-20b-MXFP4.gguf --backend ggml_cuda</code></pre>
 
+  <p><a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/gptoss_zh-cn.md">GPT OSS</a> 可用 <code>--spec --spec-type ngram</code> 从上下文起草。gpt-oss-20b 也可用 <code>--draft-model</code> 加载独立的 DFlash GGUF。</p>
+
   <h3 id="nemotron">Nemotron-H（文本；Omni 分发支持图像）</h3>
   <pre data-lang="bash"><code>hf download bartowski/nvidia_Nemotron-H-8B-Reasoning-128K-GGUF nvidia_Nemotron-H-8B-Reasoning-128K-Q4_K_M.gguf --local-dir models
 
@@ -210,7 +217,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model models/nvidia_Nemotron-H-
     --think --max-tokens 400 --backend ggml_cuda
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/nvidia_Nemotron-H-8B-Reasoning-128K-Q4_K_M.gguf --backend ggml_cuda</code></pre>
   <p>图像输入请改用上表 Nemotron 3 Nano Omni GGUF 与 <code>mmproj-BF16.gguf</code>。音频需要 Parakeet/FastConformer 音频塔，而任何公开 GGUF 都不带它：TensorSharp 可从另行准备的伴随 GGUF 运行它（转换脚本在 <code>eng/nemotron-audio/</code>），通过 <code>--mmproj</code> 传入，或与视觉投影器并用时通过 <code>TS_NEMOTRON_AUDIO_MMPROJ</code> 指定。没有它时音频会被拒绝（服务端返回 HTTP 400，CLI 报错），而不是被悄悄丢掉。在 CPU 上，该音频塔以 F32 计算（<code>prepare_f32.py</code> 生成的伴随文件）时与参考模块一致；在训练好的权重上，<code>prepare.py</code> 生成的 BF16 计算伴随文件仍未通过该比对。语音问答质量与 GPU 执行尚未验证。</p>
-  <p><strong>Nemotron 3.5 Lightning 30B-A3B</strong> 走同一条 <code>nemotron_h_moe</code> 路径——23 层 Mamba-2 + 23 层 MoE + 6 层注意力，例如 <a href="https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF" target="_blank" rel="noopener">unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF</a> 中的 <code>NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MXFP4_MOE.gguf</code>（约 17 GB）。它<strong>不</strong>做投机解码，所有 Nemotron-H 都不做：主干的多 token 验证与单 token 解码走的是不同的注意力与 MoE 内核，投机输出无法与普通贪心解码一致（2026-09-16 用 NVIDIA 为该模型提供的 DSpark 草稿器测试时，每个单独请求都出现了偏离）。<code>--draft-model</code> 会被拒绝——服务端在启动时直接停止——而 <code>--spec</code> 会给出一次性警告并按普通解码运行。→ <a href="advanced_zh-cn.html#dflash">支持块级起草的家族如何工作</a></p>
+  <p><a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/nemotron_zh-cn.md">Nemotron 3.5 Lightning 30B-A3B</a> 可使用检查点内嵌或独立文件中的 MTP 头。块级起草可用 <code>--draft-model</code> 加载配套的 DFlash 或 DSpark GGUF。没有草稿模型时，Nemotron-H 也可使用 <code>--spec --spec-type ngram</code> 从上下文起草。</p>
 
   <h3 id="hunyuan-dense">Hunyuan Dense（仅文本）</h3>
   <p>腾讯的稠密 Hunyuan 解码器——即 <code>general.architecture</code> 为 <code>hunyuan-dense</code> 的检查点，例如 Hy-MT2 系列。在该架构注册之前，这些官方文件会在加载阶段失败：加载器遇到未知架构选择失败关闭，而不是猜一套相近的图。文本计算图与 llama.cpp 的 <code>hunyuan-vl</code> 文本塔一致——RMSNorm、融合 QKV、NeoX RoPE，然后是 per-head Q/K RMSNorm、GQA 与 SwiGLU。<strong>QK-norm 在 RoPE 之后</strong>，与 Qwen 3.5 相反；搞反了不会加载失败，只会产出流畅但错误的文本，所以这两个 norm 是必需的，缺失即抛异常。</p>
@@ -219,6 +226,12 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
     --model models/&lt;your-hunyuan-dense&gt;.gguf \
     --backend ggml_cuda --input prompt.txt --max-tokens 200</code></pre>
   <p>第一版：仅文本、单设备、走通用 per-op 路径，没有思考通道也没有工具解析器。多余的 GPU 会闲置，启动时会明说，而不用去猜。</p>
+
+  <h3 id="inkling2">Inkling 2 Mini</h3>
+  <p><a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/inkling2_zh-cn.md">Inkling 2 Mini</a> 在单设备上使用 GGML、MLX 或托管 CPU 执行。静态图片需配套 <code>mmproj-Inkling-2-Mini-BF16.gguf</code>。模型支持思考和工具调用，暂不支持直接 CUDA、专家卸载或多 GPU 放置。</p>
+
+  <h3 id="raon">Raon-1 nano</h3>
+  <p><a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/raon_zh-cn.md">Raon-1 nano</a> 是纯文本模型，在 <code>cpu</code> 和 GGML 后端上支持思考与工具调用。GGML CUDA 和 Vulkan 支持 <code>--layer-split N</code>。加载器会跳过 <code>*_MTP</code> 文件中的 NextN 块。</p>
 
   <h3 id="lfm3">LFM3 / LFM3-Omni（文本；Omni 支持图像、视频、音频）</h3>
   <p>Liquid 的 LFM3-1.7B 与 LFM3-Omni-2B 都声明 <code>general.architecture = lfm3</code>：24 层，其中 13 层是带固定逐序列状态的门控短卷积层，11 层是带 sigmoid 输出门的 GQA 注意力层（5 层为 256 滑动窗口）。1.7B 支持推理与工具调用（Qwen3-Coder XML）；Omni 另带一个含视觉编码器、音频编码器与语音生成器的投影器，不做推理。GGUF 模板按原样渲染，与 llama.cpp 的渲染逐字节一致；TensorSharp 请求默认关闭思考，要使用 1.7B 模型卡的默认模式请发送 <code>"think": true</code>。生成、Omni 编码器以及 CUDA 与 Vulkan 路径已与 llama.cpp 核对；Omni 还能说话（<code>/v1/audio/speech</code>，以及 <code>modalities</code> 含 audio 的聊天回复）。</p>
@@ -257,6 +270,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll --model models/Muse-Glimmer-30B-U
   <h3 id="muse-glimmer-15">Muse-Glimmer 1.5（文本、图像与视频）</h3>
   <p>Meta 的 <a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF" target="_blank" rel="noopener">Muse-Glimmer-1.5-30B</a> 运行在同一个共享解码运行时上，使用它自己的模板：推理强度 <code>low</code> 到 <code>xhigh</code>、commentary 通道，以及带时间的视频帧。它的权重以 256 为组按 INT4 训练，并配合 INT8 激活；在 M5 级 Mac（<code>ggml_metal</code>）与 <code>ggml_cuda</code> 上，TensorSharp 会重新打包这些权重，用自有的 INT8 x INT4 乘法在 GPU 的整数矩阵单元上计算。预设会下载权重、投影器与 DFlash 2 草稿模型。参见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/muse-glimmer_zh-cn.md#muse-glimmer-15">模型卡片</a>以及<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/perf/muse-glimmer-1.5-comparison.md">与 muse-inference 和 llama.cpp 的对比</a>。</p>
   <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/muse-glimmer-1.5-30b.json --backend ggml_cuda</code></pre>
+  <p><a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/muse-glimmer-1.5-30b.json">该预设</a>默认使用 <code>ggml_cuda</code>，Apple Silicon 可改用 <code>ggml_metal</code>。单张 <code>ggml_cuda</code> 或 <code>cuda</code> 设备使用 DFlash 处理单个纯文本请求时，若末尾 16 个 token 在上下文中重复出现，可用上次出现后的内容起草。设置 <code>TS_MUSE_GLIMMER_SUFFIX_DRAFT=0</code> 关闭此查询。<a href="benchmarks_zh-cn.html#muse-glimmer-15">基准测试条件</a></p>
 
   <h3 id="muse-spark">Muse Spark（816B 稀疏 MoE，文本 + 图像、思考、工具）</h3>
   <p>Unsloth 发布的 <a href="https://huggingface.co/unsloth/Muse-Spark-Open-816B-A42B-GGUF" target="_blank" rel="noopener">Muse-Spark-Open-816B-A42B</a> 声明 <code>general.architecture = muse-spark</code>（别名 <code>muse_spark</code>）：总参数 816B，每 token 激活约 42B；62 个块，隐藏宽度 8192，128 个 query 头 / 16 个 KV 头，head dim 64；256 个路由专家，按 sigmoid 路由取 top-8，专家潜空间宽 4096。其中 46 层是带 RoPE 的 2048 token 滑动窗口层，其余 16 层是全局 NoPE 层。元数据自报 1,048,576 token 的上下文，但这一点<em>未经</em>验证：不设 <code>MAX_CONTEXT</code> 时，原生执行器会把上下文限制为装得下的最大长度并写入日志；设了 <code>MAX_CONTEXT</code> 而装不下时则拒绝加载。这是一个<strong>需要多 GPU 服务器</strong>的模型：实测环境是十张 A40（各 46 GB），UD-IQ3_XXS 量化的全部专家都放在显存里；GPU 更少时，显存放不下的专家堆栈会留在主机内存里，主机内存就得足够大。TensorAgent 的模型目录不包含它。</p>
@@ -319,14 +333,16 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/di
   <table>
     <thead><tr><th>家族</th><th>输入</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td>DeepSeek V4.1</td><td>图像 · 视频</td><td>另行准备的视觉伴随文件 <code>deepseek41.vision.gguf</code>（由 <code>eng/dsv41-prepare-vision.py</code> 生成），通过 <code>--mmproj</code> 传入。视频被采样为带时间的帧，走图像路径（OpenAI <code>video_url</code> 内容部分，默认 1 fps、16 帧），而不是时序编码器。该伴随组件是原生 ggml 组件，因此纯 C# 的 <code>cpu</code> 后端仅文本。音频会以 HTTP 400 拒绝。</td></tr>
+      <tr><td>DeepSeek V4.1</td><td>图像 · 视频</td><td>1214 预设包含 <code>mmproj-BF16.gguf</code>，请匹配对应版本的投影器。</td></tr>
       <tr><td>Gemma 4</td><td>图像 · 视频 · 音频</td><td>图像 PNG/JPEG/HEIC；视频 MP4（经 OpenCV 以 1 fps 采样）；音频 WAV 16 kHz 单声道 / MP3 / OGG。E4B 投影器：<code>mmproj-gemma-4-E4B-it-Q8_0.gguf</code>。</td></tr>
-      <tr><td>Qwen 3.5 / 3.6</td><td>图像</td><td>动态分辨率视觉编码器；9B / 3.6 仓库使用 <code>mmproj-F16.gguf</code>。</td></tr>
+      <tr><td>Qwen 3.5 / 3.6</td><td>图像 · 视频</td><td>配套的 Qwen-VL 投影器，例如 <code>mmproj-F16.gguf</code>。</td></tr>
+      <tr><td>Qwen3-VL</td><td>图像 · 视频</td><td>带 DeepStack 合并层的投影器。</td></tr>
+      <tr><td>Qwen4-35B-A3B</td><td>图像 · 视频</td><td>Unsloth GGUF 使用匹配的 <code>mmproj-F16.gguf</code>。</td></tr>
       <tr><td>Bonsai2 27B</td><td>图像</td><td>Qwen 3.5 视觉塔，来自 <code>Ternary-Bonsai-2-27B-mmproj-BF16.gguf</code> 或 <code>-mmproj-Q8_0.gguf</code>；CLI 会在模型旁边查找它们（优先 BF16）。</td></tr>
       <tr><td>Qwen 3.8 Flash Next</td><td>图像 · 视频</td><td>Qwen3.5-VL 视觉塔，使用 (T,H,W) IMRoPE 位置；支持多图提示与多轮图像会话；跨轮 KV 复用止于第一个图像或视频片段。视频以 OpenAI <code>video_url</code> 内容部分传入（base64 MP4 / WebM / MOV），采样为带时间的帧——每个部分可设 <code>fps</code> 与 <code>max_frames</code>，默认取 <code>VIDEO_SAMPLE_FPS</code> / <code>VIDEO_MAX_FRAMES</code>，否则为 1 fps、16 帧——并按 Qwen-VL 的时间 patch 布局排列。投影器：<code>mmproj-BF16.gguf</code>（同仓库）。</td></tr>
       <tr><td>GLM 5.x（5.3-Flash）</td><td>图像</td><td>GLM-OCR ViT，以 Qwen-VL 图视觉塔变体的形式在模型自己的执行器上运行，覆盖每个后端；投影后的行替换 <code>&lt;|image|&gt;</code> 占位行。支持多图与多轮图像会话。投影器：<code>mmproj-BF16.gguf</code>（同仓库）。GLM-5.2 与 GLM-5.3（<code>glm-dsa</code>）均仅文本：GLM-5.3 仓库在任何量化下都未发布 mmproj，且给 <code>glm-dsa</code> 传入 <code>--mmproj</code> 只会被忽略、不会报错，因此仍是一次纯文本运行。只有 <code>glm5next</code> 接受投影器。</td></tr>
       <tr><td>Mistral 3</td><td>图像</td><td>Pixtral 视觉编码器。投影器：<code>mmproj-mistralai_Mistral-Small-3.1-24B-Instruct-2503-f16.gguf</code>。</td></tr>
-      <tr><td>Muse-Glimmer</td><td>图像</td><td>50 层稀疏窗口 ViT，采用 2D RoPE 与 2×2 像素混洗；图像按 llama.cpp 相同的方式选定网格后直接拉伸（不填充、不切块）。投影器：<code>mmproj-Muse-Glimmer-30B-Q8_0.gguf</code>。</td></tr>
+      <tr><td>Muse-Glimmer 1.0 / 1.5</td><td>图像 · 视频（1.5）</td><td>两个版本的投影器不同。1.5 用带时间信息的帧对处理视频。</td></tr>
       <tr><td>Muse Spark</td><td>图像</td><td>共享的 Muse-Glimmer 视觉编码器，配合该发布自带的 <code>mmproj-Q8_0.gguf</code>（仓库根目录）。它的投影器类型是 <code>muse-glimmer</code>，但 8192 宽的输出必须与 Spark 解码器匹配，因此 Muse-Glimmer-30B 的投影器会被拒绝。图像以 OpenAI <code>image_url</code> 内容部分或 CLI 的 <code>--image</code> 传入；投影器里带有音频塔也不会启用音频。</td></tr>
       <tr><td>MiniMax-M3.1</td><td>图像 · 视频（抽样帧）</td><td>32 块 ViT、投影器与 2×2 patch 合并来自 <code>clip.projector_type = minimax_m3</code> 的 mmproj，需从 Hugging Face 发布版转换（目前没有公开发布），通过 <code>--mmproj</code> 传入。每张图 4 到 576 个 token，最多相当于 672×672 像素；图像行在原生执行器内替换占位符。<code>video_url</code> 部分会被抽成带时间的帧走图像路径（未在真实模型上测量）。拒绝音频：该发布没有音频塔。</td></tr>
       <tr><td>Nemotron-H (Omni)</td><td>图像（配伴随文件时支持音频）</td><td>RADIO / v2_vl ViT 编码器。传入匹配的 <code>--mmproj</code>；图像 token 在 <code>&lt;image&gt;</code> 占位处展开。音频只有在加载了另行准备、带 Parakeet 音频塔的伴随 GGUF（<code>--mmproj</code> 或 <code>TS_NEMOTRON_AUDIO_MMPROJ</code>）时才运行；没有公开仓库提供该文件，缺少时音频会被拒绝。</td></tr>

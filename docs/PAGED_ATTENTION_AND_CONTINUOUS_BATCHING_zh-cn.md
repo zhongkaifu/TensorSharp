@@ -472,7 +472,7 @@ Qwen 3.5/3.6 声明为 `false`，因为 decode 使用绝对下标。
 映射到已回绕的窗口上；现在图片回合会复用会话的文本，并在融合图上预填充图片（E4B/Metal：一个复用
 179 token 的 457 token 图片回合首 token 用时 0.57 s，逐算子路径为 1.25 s，冷启动为 0.64 s；一个超出窗口的
 889 token 回合复用 611 token，首 token 0.62 s，不复用时为 0.85 到 0.90 s）。详见
-[Gemma 4 模型卡](models/gemma4_zh-cn.md#复用前缀之后的图片与音频回合)。
+[Gemma 4 模型卡](models/gemma4_zh-cn.md#10-连续批处理前缀缓存与检查点)。
 
 在 Gemma 4 上，不超过 `MaxReusablePrefixTokens`（滑动窗口）个 token 的回合也会续接 live cache。
 已回绕环上的回退依旧被拒绝。

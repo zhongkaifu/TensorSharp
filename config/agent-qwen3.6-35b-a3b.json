@@ -29,9 +29,9 @@
 
   "backend": "ggml_metal",
 
-  // Generation cap, NOT the context window, and it sizes the up-front KV
-  // reservation (prompt + max_new_tokens). The window is env-only:
-  //   MAX_CONTEXT=131072 TensorSharp.Server.Host --config config/agent-qwen3.6-35b-a3b.json
+  // "max-tokens" caps generation and affects the initial KV reservation.
+  // Set the full window with "max-context" or --max-context (overrides MAX_CONTEXT).
+  //   TensorSharp.Server.Host --config config/agent-qwen3.6-35b-a3b.json --max-context 131072
   "max-tokens": 16384,
 
   // Halves the KV cache, which is what bounds a long agent context on Metal --

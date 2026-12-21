@@ -103,7 +103,7 @@ offline distribution. These records do not relicense dependencies.
 
 ## Validate actual first use
 
-On the actual target OS, with .NET 10 available and no system OCR tools:
+On the actual target OS, with .NET 11 available and no system OCR tools:
 
 ```sh
 python3 eng/ocr/validate_managed.py \

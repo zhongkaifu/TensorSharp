@@ -419,7 +419,7 @@ or a different search is shown. A hidden download finishing does not interrupt b
 The list includes every entry, but only one that fits the device's memory tier
 can be loaded: an entry that needs more is shown greyed, marked "Too big" with both
 numbers, rather than hidden. Bonsai 2 27B needs the 16 GB tier, Qwen-Image 2.1 and its
-4-bit Turbo the 24 GB tier, Qwen3.8 27B, both Muse-Glimmer 30B entries, the 8-bit Turbo, MiniMax-H3, the 4-bit
+Q5_K_S Turbo the 24 GB tier, Qwen3.8 27B, both Muse-Glimmer 30B entries, the 8-bit Turbo, MiniMax-H3, the 4-bit
 MiniMax-H3-Image and Qwen3.8 Flash Next UD-IQ1_M the 32 GB tier, and Qwen4 35B-A3B, Flash Next UD-Q2_K_XL and the
 8-bit MiniMax-H3-Image the 48 GB tier. Larger entries
 use workstation tiers up to 512 GB; the card shows the requirement. Eligibility uses system RAM on both Mac and Windows;

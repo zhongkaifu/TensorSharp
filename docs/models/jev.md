@@ -107,7 +107,7 @@ On the probe's `--quality` set (nine two-question prompts at widths 16 and 64) b
 backends chose all 36 expected labels, with the same top label every time and at
 most 0.049 between their probabilities. These are probe timings without the HTTP
 server, extraction or tokenization; the
-[DiffusionGemma card](diffusiongemma.md#pure-c-cpu-backend---backend-cpu) describes
+[DiffusionGemma card](diffusiongemma.md#5-acceleration-status) describes
 the implementation and its switches.
 
 Set `MAX_CONTEXT` before starting the process (or pass `--max-context N`, which

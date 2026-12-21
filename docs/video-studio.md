@@ -7,7 +7,7 @@ AI model is required for manual editing.
 
 ## Start locally
 
-Use the existing .NET 10 development setup. Desktop media import requires
+Use the existing .NET 11 development setup. Desktop media import requires
 operator-installed `ffprobe`. Studio generation and rendering additionally require
 `ffmpeg` with an available H.264 encoder and AAC. These output capabilities are
 checked before native generation can enter the queue. Studio does not download

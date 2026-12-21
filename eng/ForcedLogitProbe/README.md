@@ -106,7 +106,7 @@ trips, duplicate/unsafe names, missing/forward/self references, incomplete or
 conflicting histories and portable token hashes. A successful run prints its
 assertion count. Building or running this test is separate from model inference.
 
-For CI, use the installed .NET 10 reference pack and the checked-in empty package
+For CI, use the installed .NET 11 reference pack and the checked-in empty package
 source list. This project has no package or model-project dependencies; these
 commands cannot fetch native backends or model weights:
 

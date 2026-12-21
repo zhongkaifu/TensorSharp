@@ -54,8 +54,7 @@ A step runs as one graph, with the Metal prompt kernels as device operations bet
 Every request has its own slot, so continuous batching, the prefix cache and tensor parallelism come from the shared
 runtime. They are not family code. The same applies to:
 
-- `--tp N`: per-rank graphs on `cuda` and `ggml_cuda` (ggml's executor runs ranks only on CUDA, so not on
-  `ggml_vulkan`).
+- `--tp N`: per-rank graphs on `cuda`, `ggml_cuda` and `ggml_vulkan`.
 - `--layer-split N`: whole-layer stages, and multi-node pipelines.
 - Host experts with accelerator tiers: the routing profile is collected on discrete GPUs too, so the next load keeps
   each layer's most-routed experts in VRAM.
@@ -883,9 +882,8 @@ over the same text: see the 2026-11-06 report.
 Single-device `ggml_cuda` also plans expert placement against current free VRAM,
 pending float weights and caches, driver headroom and a 3 GiB graph reserve, and a
 local `--layer-split N` on `ggml_cuda` plans each stage against its own GPU.
-Explicit `--n-cpu-moe` / `--cpu-moe` settings override this plan. Under `--tp` nothing is
-planned and no expert goes to the host: per-rank graphs do not run host experts, and this
-family runs only as graphs, so a `--tp` step with `--n-cpu-moe` / `--cpu-moe` is refused.
+Explicit `--n-cpu-moe` / `--cpu-moe` settings override this plan. For single-stage
+local TP placement, see [Multi-GPU](#multi-gpu).
 
 With a routing profile that covers every layer, that plan uses the same fixed slots as
 `ggml_metal` instead of whole layers: every layer keeps its most-routed experts in VRAM
@@ -1012,8 +1010,7 @@ A40 (46 GB) with 12 layers' experts on the host, `ggml_cuda` measured 600 / 30.2
 (random tokens, pp512 / tg128) against llama-bench's 466.14 / 18.84 with `-ncmoe 12`.
 
 `--backend cuda` runs the shared runtime on the CUDA graph executor, which accepts `--n-cpu-moe` /
-`--cpu-moe` (host experts), `--tp N`, `--layer-split N` and their hybrid as `ggml_cuda` does (host experts are refused
-under `--tp`); none of that has been measured on a GPU yet. See
+`--cpu-moe` (host experts), `--tp N`, `--layer-split N` and their hybrid as `ggml_cuda` does. See
 [Multi-GPU](#multi-gpu) for what `--tp` splits and what it refuses.
 
 **Historical: the removed direct-CUDA engine.** Until its removal in 2026-11, `--backend cuda` loaded a direct
@@ -2314,10 +2311,8 @@ shard from RAM (`/dev/shm`).
 Both placements and their hybrid (`--tp T --layer-split P`, every stage's layers as per-rank graphs over its own T
 devices) are the shared runtime's.
 
-- **`--tp N`** runs per-rank graphs on `cuda` and on `ggml_cuda` (where ggml's
-  fused tensor-parallel all-reduce is available). ggml's graph executor runs
-  ranks only on CUDA and this family has no per-op path, so `ggml_vulkan` has no
-  `--tp` for it. Each
+- **`--tp N`** runs per-rank graphs on `cuda`, `ggml_cuda` and `ggml_vulkan`.
+  Vulkan reduces partial sums through host memory. Each
   rank traces its shard of every step: the attention and GDN heads split as
   Qwen 3.5's (a rank owns a contiguous block of key heads and the value heads
   that read them), and each routed and shared expert splits by its width
@@ -2327,9 +2322,10 @@ devices) are the shared runtime's.
   state, so every rank selects the same blocks. Each block's partial sum is
   all-reduced in F32 before it joins the rank's copy of the residual streams. A
   degree that does not divide the attention heads, the KV heads or an expert's
-  width is refused at load. Per-rank graphs do not run host experts and this
-  family runs only as graphs, so `--n-cpu-moe` / `--cpu-moe` do not combine with
-  `--tp`: every expert stays on the GPUs.
+  width is refused at load. For local TP on a single stage, `--n-cpu-moe` and
+  `--cpu-moe` select host experts. If neither flag is set, `ggml_cuda` and discrete
+  `ggml_vulkan` can keep early layers’ experts on the host according to available
+  VRAM. Hybrid and multi-node TP exclude this host-expert path.
 - **`--layer-split N`** places whole layers on each device (`ggml_cuda`,
   `ggml_vulkan` and `cuda`). The hyper-connection streams pass from stage to
   stage as the residual rows; each stage keeps its layers' K/V, QSA, GDN and PLE

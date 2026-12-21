@@ -35,7 +35,7 @@
   </table>
   </div>
   <p>发行包包含 .NET 运行时和原生推理库；安装时无需 .NET SDK、Visual Studio、Xcode 或 CUDA Toolkit。Windows 还需要 <a href="https://developer.microsoft.com/microsoft-edge/webview2/" target="_blank" rel="noopener">Microsoft Edge WebView2 Evergreen Runtime</a>，若系统没有则需安装。CUDA 发行包包含用户态 CUDA 库，但 NVIDIA 驱动需要单独安装。</p>
-  <p>最小的目录模型要求至少 <strong>12 GB 系统内存档位</strong>；除应用外，还应为模型文件预留数 GB 磁盘空间。模型页面会在下载前显示下载大小与内存要求。图片生成需要 24 GB 档位，大型文本和视频模型需要 32–48 GB。这是按系统内存判断的目录资格检查，Windows 也是如此；并不保证模型适配显卡显存或在每种后端都能运行。第一次可以选择下载量较小的 <strong>Gemma 4 E2B</strong>。</p>
+  <p>最小的目录模型要求至少 <strong>12 GB 系统内存档位</strong>；除应用外，还应为模型文件预留数 GB 磁盘空间。模型页面会在下载前显示下载大小与内存要求。图像生成从 24 GB 档起，部分实验性大模型需要数百 GB 内存。这是按系统内存判断的目录资格检查，Windows 也是如此；并不保证模型适配显卡显存或在每种后端都能运行。第一次可以选择下载量较小的 <strong>Gemma 4 E2B</strong>。</p>
 
   <h2 id="downloads">2 · 选择发行包</h2>
   <p>在 Release 的 Assets 中，下表的 <code>V</code> 代表<strong>去掉开头 <code>v</code> 的版本号</strong>。下载一个安装包和对应的校验和文件。</p>
@@ -85,14 +85,15 @@ Get-FileHash .\tensoragent-desktop-V-win-x64-cpu.msi -Algorithm SHA256</code></p
   <p>推理在本机运行。首次下载模型需要联网；必要文件齐全后，普通聊天可以离线使用。<strong>允许访问网络</strong>控制模型运行的代码与软件包安装，不会阻止应用下载你主动请求的模型。</p>
 
   <h3 id="catalog">浏览模型目录</h3>
-  <p>当前目录有 44 个条目，可按模型名称、家族、量化或输入能力搜索，并使用<strong>全部、兼容、已下载</strong>筛选；家族分组可展开，正在下载的条目保持可见。新增条目包括较大的 Gemma/Qwen、GPT OSS、Nemotron、Mistral、Hunyuan、DiffusionGemma、DeepSeek 与 GLM 检查点，以及 12 GB 档的 LFM3 1.7B 与 LFM3-Omni 2B；许多仍标为实验性。条目有固定版本下载与哈希校验，但目录元数据检查不等于在每台设备上完成推理验证。以条目显示的系统内存档位、输入能力与模型卡为准；较大条目可能需要远超普通电脑的内存。</p>
-  <p><strong>Qwen4 35B-A3B</strong>（<code>UD-Q4_K_XL</code>）列在 48 GB 档位：两个权重分片共 36.24 GB，其中 11.5 GB n-gram 表从 SSD 按需读取；可选的 <code>mmproj-F16.gguf</code> 增加图像输入。应用条目的上下文设为 32,768 token。目录还提供可选的 DFlash2 草稿模型；未安装时，应用可使用 n-gram 推测。CLI/服务端可用 <code>--spec</code> 开启内嵌 MTP。已记录 M5 Pro 上七项聊天/思考/shell/图像场景通过，其他设备仍需按<a href="models-text_zh-cn.html#qwen4">模型卡的验证范围</a>判断。</p>
+  <p>使用<strong>全部、兼容、已下载</strong>按设备和下载状态筛选模型。也可按名称、家族、量化或输入类型搜索。<code>main</code> 与 v2026.12.09 安装包各有 44 个条目，具体模型有所不同。</p>
+  <p>在 <code>main</code> 中，<a href="models-text_zh-cn.html#muse-glimmer-15">Muse-Glimmer 1.5 30B</a> 是独立的 32 GB 档条目。纯文本只需主权重，图像与视频输入需选装投影器，投机解码可选装 DFlash 2 草稿模型。实验性的 <a href="models-text_zh-cn.html#deepseek41">DeepSeek V4.1 Flash 1214</a> 属于 512 GB 档，替换了两个旧的 DeepSeek 条目。以上两项都需要使用晚于 v2026.12.09 的构建。</p>
+  <p><strong>Qwen4 35B-A3B</strong>（<code>UD-Q4_K_XL</code>）列在 48 GB 档位：两个权重分片共 36.24 GB，其中 11.5 GB n-gram 表从 SSD 按需读取；可选的 <code>mmproj-F16.gguf</code> 增加图像输入。当前源码让该模型的缓存按需增长，声明窗口为 1,048,576 token，实际可用长度受设备内存限制。目录还提供可选的 DFlash2 草稿模型；未安装时，应用可使用 n-gram 推测。CLI/服务端可用 <code>--spec</code> 开启内嵌 MTP。已记录 M5 Pro 上七项聊天/思考/shell/图像场景通过，其他设备仍需按<a href="models-text_zh-cn.html#qwen4">模型卡的验证范围</a>判断。</p>
   <h3 id="steering">生成时引导回答</h3>
   <p>回答尚未完成时，可在输入框输入并发送新的指令。当前生成会中断，已经产生的回答保留在聊天中，然后按新指令生成；宿主先等待旧生成清理完成。输入框为空时，发送按钮显示<strong>停止</strong>；有新内容时显示引导操作。引导不能撤销已经执行的工具动作。</p>
   <h2 id="daily-use">5 · 使用照片、文件、图片和视频</h2>
   <ul>
     <li><strong>询问照片或文件：</strong>选择 <strong>+ → 照片</strong>或<strong>文件</strong>，附上内容，并说明需求。加载的模型必须支持该输入。视觉模型缺少可选投影器时，选择<strong>模型 → 添加视觉</strong>，完成后点击<strong>启用视觉</strong>。<strong>设置 → 下载 → 包含可选文件</strong>会在后续下载中包含投影器及可用的草稿头。</li>
-    <li><strong>生成图片：</strong>加载 <strong>Qwen-Image 2.1</strong> 或 <strong>Qwen-Image 2.1 Turbo</strong> 后描述图片。Turbo 使用固定 8 步、CFG 1 配方，AD-Q4_K 为 24 GB 档位，Q8_0 为 32 GB 档位，并复用基础版的编码器/VAE 文件；它不接受步数蒸馏 LoRA。编辑照片时附上照片并说明修改；缩略图旁的<strong>选择区域</strong>可涂选要改的部分。完成后可<strong>比较原图</strong>或<strong>再次编辑</strong>。<strong>模型 → LoRA 插件</strong>可另行下载兼容插件：基础版共十四个，Turbo 为四个风格/编辑插件。见<a href="models-image_zh-cn.html#mask-editing">图片编辑指南</a>。</li>
+    <li><strong>生成图片：</strong>加载 <strong>Qwen-Image 2.1</strong> 或 <strong>Qwen-Image 2.1 Turbo</strong> 后描述图片。Turbo 使用固定 8 步、CFG 1 配方，Q5_K_S 为 24 GB 档位，Q8_0 为 32 GB 档位，并复用基础版的编码器/VAE 文件；它不接受步数蒸馏 LoRA。编辑照片时附上照片并说明修改；缩略图旁的<strong>选择区域</strong>可涂选要改的部分。完成后可<strong>比较原图</strong>或<strong>再次编辑</strong>。<strong>模型 → LoRA 插件</strong>可另行下载兼容插件：基础版共十四个，Turbo 为四个风格/编辑插件。见<a href="models-image_zh-cn.html#mask-editing">图片编辑指南</a>。</li>
     <li><strong>生成视频：</strong>选择 LTX 2.5 Distilled 或对应 MiniMax-H3 条目，并按模型能力附图。LTX 使用 48 GB 实验档位，官方伴随文件需要获得访问许可。应用视频生成需要 GPU；Windows 媒体生成仍不在现有桌面验证范围。<a href="models-video_zh-cn.html">配方与限制 →</a></li>
     <li><strong>保留结果：</strong>打开生成文件的链接，保存或复制到自己的文件夹。聊天保留文字记录，但生成文件和上传附件位于应用缓存；清理缓存或移除应用前，请另存重要文件。</li>
   </ul>

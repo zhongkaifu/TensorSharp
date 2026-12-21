@@ -412,10 +412,14 @@ The text encoder and VAE are native whole graphs on the GGML backends
   each, and bands are split evenly rather than walked at a fixed height; both
   are bit-identical. The cross-chunk feature caches are stored in F16. The
   Wan 2.2 decoder adds the weight-free DupUp3D residual shortcuts and the final
-  2×2 pixel unpatchify. Above a per-band pixel budget (on the GGML backends it
-  scales with free device memory: about 0.64 MP at 16 GB free, never below
-  0.16 MP; the direct `cuda`/`cpu` backends use 0.3 MP), the decode is
-  additionally tiled into full-width horizontal
+  2×2 pixel unpatchify. Direct `cuda` keeps both spatial expansion operations
+  on the GPU. Direct `cuda` and `cpu` use a 0.30 MP budget per band.
+  [GGML recalculates the budget](../../TensorSharp.Models/Models/WanVideo/WanVae.cs)
+  at each decode. With 16 GiB free, the Wan 2.2 VAE on `ggml_cuda` allows
+  about 0.44 MP per band to leave room for graph allocations. Other GGML
+  paths allow 0.64 MP at the same free memory. The minimum is 0.16 MP,
+  and the fallback is 0.64 MP if free memory is unavailable.
+  Above budget, the decoder splits the frame into full-width horizontal
   bands blended over an 8-latent-row overlap (the diffusers `enable_tiling`
   approach, ~59 dB vs the untiled decode): a 720p plane's activations plus
   causal caches are otherwise ~12 GB device-resident, which pushes 16 GB

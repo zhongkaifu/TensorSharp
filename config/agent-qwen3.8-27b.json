@@ -25,11 +25,10 @@
 
   "backend": "ggml_metal",
 
-  // --max-tokens is the GENERATION cap, not the context window, and it also
-  // sizes the up-front KV reservation (prompt + max_new_tokens). The context
-  // window comes from MAX_CONTEXT (set in the environment or under "env" in a config):
-  //   MAX_CONTEXT=131072 TensorSharp.Server.Host --config config/agent-qwen3.8-27b.json
-  // Keep this in the 16k-32k range. Overshooting degrades before it fails: as
+  // "max-tokens" caps generation and affects the initial KV reservation.
+  // Set the full window with "max-context" or --max-context (overrides MAX_CONTEXT).
+  //   TensorSharp.Server.Host --config config/agent-qwen3.8-27b.json --max-context 131072
+  // Keep "max-tokens" in the 16k-32k range. Overshooting degrades before it fails: as
   // the ~40 GB Metal working set gets tight the OS purges wired buffers and
   // long-context decode collapses toward seconds/token, and past it a command
   // buffer dies out of memory and ggml-metal latches a sticky error that only

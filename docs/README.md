@@ -10,7 +10,7 @@
 | **Build an agent workflow** | [Agent Skills and code tools](agent_skills.md) · [Bounded delegation](multi_agent.md) · [Playwright browser skill](playwright_agent.md) · [MCP servers](mcp.md) |
 | **Serve or embed models** | [CLI and Server options](../USAGE.md) · [HTTP API examples](../TensorSharp.Server.Host/API_EXAMPLES.md) · [Configuration files](../config/README.md) · [Telemetry and dashboards](../examples/opentelemetry/README.md) |
 | **Scale and tune serving** | [Feature guide](../FEATURES.md) · [Paged attention and batching](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md) · [Speculative decoding](speculative_decoding.md) · [Multi-node execution](multi-node-inference.md) · [Environment-variable matrix](env_var_feature_matrix.md) |
-| **Read the measurements** | [Benchmarks](benchmarks.md) · [Regression harness](local-regression.md) · [Model/backend test matrix runner](../TensorSharp.TestMatrix/README.md) |
+| **Read the measurements** | [Benchmarks](benchmarks.md) · [Muse-Glimmer 1.5 on Metal and CUDA](perf/muse-glimmer-1.5-comparison.md) · [Regression harness](local-regression.md) · [Model/backend test matrix runner](../TensorSharp.TestMatrix/README.md) |
 | **Work on the engine** | [Development, architecture and .NET integration](../DEVELOPMENT.md) · [Current status and capability limits](PROJECT_STATUS.md) · [Companion book](BOOK.md) |
 | **See real examples** | [Screenshots and how each run was produced](showcase.md) |
 

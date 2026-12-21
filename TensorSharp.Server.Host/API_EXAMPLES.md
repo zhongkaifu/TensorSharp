@@ -16,7 +16,7 @@ Start the server with the exact hosted model via `--model` and, when needed, the
 
 ## Embedding APIs
 
-Start an embedding service with `--model encoder.gguf --embeddings` and pure C# `cpu` or native `ggml_cpu` / `ggml_metal` / `ggml_cuda`. Each process keeps one encoder resident; run chat and embeddings separately. Snowflake Arctic Embed L v2.0 and MiniLM GGUFs are supported, and model metadata endpoints advertise the `embedding` capability. While `--embeddings` is set, a `POST` to a generation route (`/v1/chat/completions`, `/v1/responses`, `/v1/systemone`, `/v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations`, `/api/generate`, `/api/chat`, `/api/chat/ollama`, `/api/models/load`, and `/api/image-generate`, `/api/image-edit` and `/api/video-generate` with their `/stream` forms) is answered with HTTP 400 `This server hosts an embedding model. Use /v1/embeddings or /api/embed.`
+Start an embedding service with `--model encoder.gguf --embeddings` and pure C# `cpu` or native `ggml_cpu` / `ggml_metal` / `ggml_cuda`. Each process keeps one encoder resident; run chat and embeddings separately. Supported encoders include Snowflake Arctic Embed L v2.0, MiniLM and EmbeddingGemma 2. EmbeddingGemma 2 also supports `cuda` and `mlx`, and accepts media when loaded with `--mmproj`. Model metadata endpoints advertise the `embedding` capability. While `--embeddings` is set, a `POST` to a generation route (`/v1/chat/completions`, `/v1/responses`, `/v1/systemone`, `/v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations`, `/api/generate`, `/api/chat`, `/api/chat/ollama`, `/api/models/load`, and `/api/image-generate`, `/api/image-edit` and `/api/video-generate` with their `/stream` forms) is answered with HTTP 400 `This server hosts an embedding model. Use /v1/embeddings or /api/embed.`
 
 ```bash
 curl http://127.0.0.1:5000/v1/embeddings -H 'Content-Type: application/json' \
@@ -29,9 +29,7 @@ See the [embedding guide](../docs/embeddings.md) for all fields, token-ID inputs
 
 ## Personal knowledge library
 
-The `v2026.10.11` source includes this feature and response steering;
-LTX 2.5, EmbeddingGemma 2 and native skill discovery require newer source. Enable a persistent library
-before starting the chat server (replace the paths and backend for your host):
+Enable a persistent library before starting the chat server (replace the paths and backend for your host):
 
 ```bash
 export TS_KNOWLEDGE_DIRECTORY=/absolute/path/to/library
@@ -111,14 +109,14 @@ imports, collection rename, filters and safe previews.
 | Sessions | Web UI uses per-tab chat sessions. Ollama/OpenAI compatibility endpoints retain their existing default-session inference behavior, but code-execution workspaces never span HTTP requests. |
 | Uploads | `/api/upload` accepts image / video / audio / text / **PDF** files; born-digital PDFs return extracted text, scanned PDFs return page images for vision-capable models (`TS_PDF_MAX_PAGES` caps pages read) |
 | Image generation and editing | Qwen-Image-2.1 (`qwen_image`) and MiniMax-H3-Image (`minimax-h3-image`) are served through `/api/image-generate`, `/api/image-edit`, their `/stream` variants and the OpenAI-shaped `/v1/images/generations` and `/v1/images/edits`, not the chat endpoints |
-| Video generation | Any video-generation model — MiniMax-H3 (`minimax-h3`), Wan 2.1 / 2.2 (`wan`) — is served through `/api/video-generate`, `/api/video-generate/stream` and `/v1/videos/generations`; MiniMax-H3 returns a 32 kHz stereo `.wav` sidecar alongside the MP4, and `/api/models` advertises what conditioning the loaded checkpoint takes |
+| Video generation | MiniMax-H3 (`minimax-h3`), Wan 2.1 / 2.2 (`wan`) and LTX 2.5 (`ltx-2.5`) are served through `/api/video-generate`, `/api/video-generate/stream` and `/v1/videos/generations`; MiniMax-H3 returns a 32 kHz stereo `.wav` sidecar alongside the MP4, and `/api/models` advertises what conditioning the loaded checkpoint takes |
 | Agent Skills | Skill directories: the `skills` folder beside the binary (where skills uploaded through `POST /api/skills` are installed; scanned first, so its skills win a name clash), then `--skills-dir` (by default, every existing `.agents/skills` from the working directory up to the Git root, nearest first), listed at `/v1/skills` and `/api/skills` and installable as a `.zip` through `POST /api/skills`. Selected per request with `"skills": [...]` on every chat endpoint. On families with both declaration and output-parser support, including Qwen 3.8 Flash Next (`qwen4exp`), the model's own skill calls are answered inside the server, so clients receive a finished completion. Families without usable tool support receive selected skill instructions inline instead. `skills_run` is off unless the server starts with `--skills-allow-exec`. |
 | Agentic code execution | `--code-exec` adds the in-process `shell`, `read_file`, `write_file`, and `apply_patch` tools on tool-capable model families. Web UI keeps one workspace per chat session; an OpenAI, Anthropic or Ollama HTTP request gets the tools only when it asks for skills (`"skills"` or `"skills_discovery": true`, see the next rows), then a private workspace across its internal rounds that the server deletes after the response. Network and package installation are separate, off-by-default permissions. |
 | Sub-agents | On by default on the Web UI's `/api/chat`, and offered to a request on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/api/chat/ollama` that sends `"multi_agent": true`, for families that render tool declarations and have a tool parser (not Mistral 3, Hunyuan Dense or DiffusionGemma). The model may call `spawn_agent`, `wait_agent`, `send_input`, `close_agent` and `list_agents`; the server runs the children in process on the same loaded model; `explorer` and `reviewer` children are read-only, and a `worker` gets the parent's mutable tools only when the server starts with `--agents-allow-worker-tools`. `--no-multi-agent` disables delegation for the server and `"multi_agent": false` for one Web UI request. See [Sub-agents](#sub-agents-multi_agent). |
 | The server's own tools on the API | A request on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/api/chat/ollama`, with or without `tools` of its own, gets none of the server's tools (skills catalog, skill tools, code-execution tools, sub-agent tools, MCP tools, including the servers the Web UI left on) unless it asks: `"skills": [...]` or `"skills_discovery": true` for skills (and, with `--code-exec`, the code tools), `"multi_agent": true` for delegation, `"mcp_servers": ["fetch"]` for the tools of only the MCP servers it lists. The operator's `--skill` selection applies only to a request that asks for skills. Knowledge collections the request names still apply. The Web UI's `/api/chat` keeps the server's tools. See [Agent clients that run their own tools](#agent-clients-that-run-their-own-tools-pi-codex-opencode). |
 | Text-LoRA adapters | Loaded from `--loras-dir` only (every top-level adapter at startup, more through `POST /v1/loras`; 403 without the directory), at most 32 at once, and chosen per request with `"lora"` on `/v1/chat/completions` and `/v1/responses` (`nemotron_h`, `mistral3`, `hunyuan-dense`, `qwen35` / `qwen35moe` on one device; anything else is a 400). See [Text-model LoRA adapters](#text-model-lora-adapters-lora-v1loras). |
 | Anthropic Messages API | `/v1/messages` (with Anthropic's event stream), `/v1/messages/count_tokens`, and Anthropic-shaped `/v1/models` for requests that send `anthropic-version`. Custom tools only; a final assistant message (prefill) is a 400. See [Anthropic-compatible API](#3-anthropic-compatible-api-v1messages). |
-| Structured outputs | OpenAI `response_format` supports `text`, `json_object`, and `json_schema`, which `/v1/chat/completions` enforces with a JSON grammar during decoding; `response_format` (`json_object` / `json_schema`) cannot be combined with `tools`, and combines with `think` only on families that declare where reasoning ends (GPT-OSS, DeepSeek V4.1, Qwen 3.8 Flash Next, GLM-5.3-Flash, Gemma 4, Nemotron-H, Muse-Glimmer, Muse Spark) |
+| Structured outputs | `/v1/chat/completions` supports `text`, `json_object` and `json_schema` in `response_format`. The JSON formats use a grammar and exclude active client tools. Thinking can be enabled if the protocol identifies the end of reasoning. See [grammar limits](../docs/structured_output_grammar.md#limits-worth-knowing). |
 
 > **Network safety:** the server listens on `0.0.0.0:5000` and has no API-key
 > authentication or built-in TLS. Keep it on a trusted network or place an
@@ -126,9 +124,10 @@ imports, collection rename, filters and safe previews.
 
 ## Starting the Server
 
-### Quick start in ~30 seconds
+<a id="quick-start-in-30-seconds"></a>
+### Start the server from source
 
-The verified fast path hosts Gemma 4 E4B Q8_0 on a native GGML backend. The commands below take about 30 seconds to copy and run; the 7.48 GiB model download and the first restore/build take longer and depend on the network connection and machine. Besides the [.NET 11 SDK](../DEVELOPMENT.md#install-the-net-10-sdk), Git, and `curl`, this path needs the normal native GGML build prerequisites for the chosen backend. On a new machine, use the linked Windows, macOS, or Linux SDK instructions first; the runtime alone cannot build TensorSharp. The model is the recommended public artifact from [ggml-org/gemma-4-E4B-it-GGUF](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF); a lower-memory `gemma-4-E4B-it-Q4_K_M.gguf` is in the same repository. The copy/paste block below is for Linux + NVIDIA; platform-specific backend choices follow it:
+The following commands target Linux with NVIDIA. First install the [.NET 11 SDK and native build prerequisites](../DEVELOPMENT.md#install-the-net-11-sdk), Git and `curl`. The first run downloads [Gemma 4 E4B Q8_0](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF) (7.48 GiB) and builds the native backend. For lower memory use, select `gemma-4-E4B-it-Q4_K_M.gguf` from the same repository and update the model name in the commands and request.
 
 ```bash
 git clone https://github.com/zhongkaifu/TensorSharp.git
@@ -141,12 +140,7 @@ TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON dotnet run --project TensorSharp.Server.H
   --model models/gemma-4-E4B-it-Q8_0.gguf --backend ggml_cuda --max-tokens 128
 ```
 
-Use `ggml_cuda` on Windows/Linux with NVIDIA, `ggml_metal` on Apple Silicon,
-`ggml_vulkan` (set `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON` instead) on
-Windows/Linux with a Vulkan-capable AMD, Intel, or NVIDIA GPU, or `ggml_cpu`
-when no GPU is available. The verification claim covers the E4B Q8_0
-family/path; it does not claim that a specific public-file checksum was the
-benchmark input.
+This Linux/NVIDIA example explicitly selects CUDA. To use [automatic selection](../USAGE.md#automatic-backend), omit the build variable and `--backend ggml_cuda`. Current source defaults to `ggml_metal` on macOS. Windows and Linux select `ggml_cuda` if the build includes CUDA and the driver reports a usable device, otherwise `ggml_cpu`. Vulkan needs a Vulkan-enabled build and an explicit `--backend ggml_vulkan`.
 
 For text-only API calls, no projector is needed. For image, video, or audio,
 also download `mmproj-gemma-4-E4B-it-Q8_0.gguf` from the same repository and
@@ -164,7 +158,7 @@ Open the bundled UI at **<http://localhost:5000>** — `GET /` serves `index.htm
 
 ### Already-built or extracted application folder
 
-Run the commands below from the repository root after building, or, in an extracted release archive, run its `TensorSharp.Server.Host` executable with the same arguments; the application folder also contains the native libraries and `wwwroot/`. **Status verified 2026-09-25:** the newest release, [v2026.09.01](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.09.01) (2026-09-17), provides ten prebuilt archives — CLI and Server for Windows x64 (CPU/CUDA), Linux x64 (CPU/CUDA), and macOS arm64 — and its server archives contain `TensorSharp.Server.Host`. Work merged after that tag exists only in source builds until the next release. Releases before v3.4.0.0, such as [v3.3.0.0](https://github.com/zhongkaifu/TensorSharp/releases/tag/v3.3.0.0), predate the Server / Server.Host split, so their server archives contain `TensorSharp.Server` instead. Check the [Releases page](https://github.com/zhongkaifu/TensorSharp/releases) for newer versions.
+After building from source, run the commands below from the repository root. For a [self-contained release archive](https://github.com/zhongkaifu/TensorSharp/releases/latest), replace `dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll` with the extracted `TensorSharp.Server.Host` executable (`.exe` on Windows). Source can lead published packages. Check the executable’s `--help` for the flags in that release.
 
 ```bash
 # Text-only model
@@ -195,6 +189,8 @@ DIFFUSION_STEPS=48 DIFFUSION_MAX_BATCH=2 \
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ~/work/model/diffusiongemma-26B-A4B-it-Q4_K_M.gguf \
     --mmproj ~/work/model/model-00011-of-00011.safetensors --backend ggml_metal
 
+# --max-context sets the window shared by the prompt and reply, overriding MAX_CONTEXT.
+# If the requested window cannot fit, loading fails.
 # Set a default token budget. Without --max-tokens (or MAX_TOKENS) there is none:
 # a request that omits max_tokens / num_predict runs until the model ends it or
 # the context window is full, with no thinking budget, and reserves its KV as it
@@ -204,8 +200,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ~/work/mo
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ~/work/model/Qwen3.5-9B-Q8_0.gguf --backend ggml_metal --max-tokens 4096
 ```
 
-The API starts on `http://localhost:5000`; the Web UI is served from that same
-root URL. Change the listener with `--port` (and
+The server listens on `0.0.0.0:5000` by default. Open `http://localhost:5000/` locally for the Web UI. Change the listener with `--port` (and
 `--host` to restrict the interface), or with the `PORT` / `HOST` environment
 variables — the Docker Space images set `PORT=7860`:
 
@@ -710,15 +705,15 @@ answers with thinking off unless the request asks for it. Any one of these asks:
 
 - `"think": true` (TensorSharp's and Ollama's field);
 - `"chat_template_kwargs": {"enable_thinking": true}` (what llama.cpp, vLLM and SGLang read);
-- `"reasoning_effort"` with a level other than `"none"`. This is the field the OpenAI SDKs
+- `"reasoning_effort"` with a level other than `"none"` or `"off"`. This is the field the OpenAI SDKs
   send for a reasoning model, Microsoft.Extensions.AI's `ChatOptions.Reasoning` among them
   (see [.NET](#net-openai-sdk-microsoftextensionsai-and-agent-framework)). `"none"` asks not to think.
 
 When a request sends `think` or `enable_thinking` too, that switch decides:
-`"think": false, "reasoning_effort": "high"` does not think. Templates that render the level
-(GPT-OSS, GLM-5.3-Flash, and the Qwen3.8-27B and Qwen3.8 Flash Next GGUF templates) receive
-it as `low`, `medium` or `high`; `minimal` reads as `low` and `xhigh` as `high`. On a template
-without a level (Qwen 3.5 / 3.6, the Qwen3.8-9B distill), every level but `none` thinks the same.
+`"think": false, "reasoning_effort": "high"` disables optional thinking. Valid levels are
+`low`, `medium`, `high` and `xhigh`, with `minimal` as an alias for `low`. The effect
+depends on the model. Muse-Glimmer 1.5 distinguishes all four levels, Qwen4
+maps `medium` to `high`, and GPT-OSS maps `xhigh` to `high`.
 
 ```bash
 curl -X POST http://localhost:5000/v1/chat/completions \
@@ -881,15 +876,17 @@ curl -X POST http://localhost:5000/v1/chat/completions \
   }"
 ```
 
-### Chat Completions with Video (DeepSeek V4.1, Qwen 3.8 Flash Next)
+<a id="chat-completions-with-video-deepseek-v41-qwen-38-flash-next"></a>
+### Chat Completions with Video
 
-`video_url` is an extension to the Chat Completions content array, accepted by DeepSeek
-V4.1 and Qwen 3.8 Flash Next (`qwen4exp`). The server samples the clip through its existing
-video decoder into ordered, timed frames, so the model needs its vision companion attached
-with `--mmproj`. V4.1 turns each frame into an image span labelled with its time; Qwen 3.8
-merges consecutive frames in pairs and renders the Qwen-VL video layout (`<t seconds>` +
-`<|video_pad|>` per pair) with increasing temporal M-RoPE coordinates — see
-[its model card](../docs/models/qwen38-flash-next.md#video-input).
+For models that accept video, load the matching projector with `--mmproj` and send
+a base64 MP4, WebM or MOV data URI in a `video_url` part. The server samples frames
+in order. The model determines how to represent them.
+
+- DeepSeek V4.1 labels each frame with its timestamp.
+- [Qwen 3.8 Flash Next](../docs/models/qwen38-flash-next.md#video-input) uses the Qwen-VL video layout with increasing temporal M-RoPE coordinates.
+- [Muse-Glimmer 1.5](../docs/models/muse-glimmer.md#muse-glimmer-15) groups nearby frames in pairs and labels each group with the first frame's timestamp. Version 1.0 takes still images only.
+- LFM3-Omni reads the clip and soundtrack itself (see the next section).
 
 ```bash
 VID_B64=$(base64 < clip.mp4 | tr -d '\n')
@@ -908,10 +905,9 @@ curl -X POST http://localhost:5000/v1/chat/completions \
   }"
 ```
 
-`fps` must be greater than zero and at most 60, and `max_frames` must be 1-64; the defaults
-are 1 fps and 16 frames. Frames keep their source order and each carries its source time in
-seconds, so this is frame sampling rather than a temporal encoder. Remote HTTP URLs are not
-fetched — send a data URI. Audio parts are refused with HTTP 400 rather than dropped.
+Server-side sampling defaults to 1 fps and up to 16 frames. Set `VIDEO_SAMPLE_FPS` and
+`VIDEO_MAX_FRAMES` to change these defaults. Per-request `fps` (greater than 0 and
+at most 60) and `max_frames` (1–64) take precedence. Remote HTTP URLs are never fetched.
 
 ### Chat Completions with Images, Video and Audio (LFM3-Omni)
 
@@ -972,6 +968,17 @@ curl -X POST http://localhost:5000/v1/chat/completions \
   }'
 ```
 
+By default the model chooses whether to call a tool. Use `"tool_choice": "required"`
+to request a call to a function declared in `tools`. To select the function above,
+use `"tool_choice": {"type":"function","function":{"name":"get_weather"}}`.
+Missing client declarations or an unknown function name return HTTP 400.
+
+DeepSeek V4.1, MiniMax-M3, LFM3 and models using the Qwen4 template enforce both
+choices with a grammar. Qwen 3.8 Flash Next shares Qwen4's architecture ID but
+uses a different template. Flash Next and the Qwen 3.5 example above validate the
+choice and can still return plain text. See [tool-call constraints](../docs/structured_output_grammar.md#required-and-named-tool-calls)
+for thinking and parallel calls.
+
 When the model emits a tool call the response uses OpenAI-style fields:
 
 ```json
@@ -1027,7 +1034,7 @@ or without tools of its own, is rendered with the client's messages and tools on
   V4.1, MiniMax-M3, GLM-5.x and Gemma 4 keep their own handling of the role.
 - **Thinking.** `"think": true` and `"chat_template_kwargs": {"enable_thinking": true}`
   are the same switch. pi sends the second in its `qwen-chat-template` thinking
-  format. Without either, a `reasoning_effort` other than `none` turns thinking on (see
+  format. Without either, a `reasoning_effort` other than `none` or `off` turns thinking on (see
   [Chat Completions with reasoning](#chat-completions-with-reasoning-thinking)), so a pi model
   configured with `"reasoning": true` and no `thinkingFormat`, which sends `reasoning_effort`,
   thinks. `reasoning_effort` accepts OpenAI's `none`, `minimal` and `xhigh` too.
@@ -1222,8 +1229,7 @@ skipped with a warning in the server log. `text.format` cannot be combined with 
 
 Message items take media content parts as well: `{"type": "input_image", "image_url":
 "data:image/...;base64,..."}`, `{"type": "input_audio", "input_audio": {"data": "<base64>",
-"format": "wav"}}` and, for the families that take Chat Completions `video_url` (DeepSeek
-V4.1, Qwen 3.8 Flash Next, LFM3-Omni), `{"type": "input_video", "input_video": {"url":
+"format": "wav"}}` and, for the families that take Chat Completions [`video_url`](#chat-completions-with-video), `{"type": "input_video", "input_video": {"url":
 "data:video/mp4;base64,...", "fps": 1, "max_frames": 16}}` — the embeddings API's
 `input_video` part, with `video_url`'s optional sampling fields. Other families refuse
 `input_video` with HTTP 400.
@@ -1618,7 +1624,7 @@ Response:
 | `messages` | `user` / `assistant` turns. A string, or content blocks: `text`; `image` with a `base64` source; `document` with a `text` / `content` source or a base64 PDF (its text is extracted, up to 1,000 pages), after its `title` and `context`; `search_result`; `tool_use` (assistant); `tool_result` (user; a string or blocks, images included; `is_error` results read "Error: ..."); `thinking` (assistant, sent back as the turn's reasoning). `redacted_thinking`, Anthropic server-tool blocks, and `url` / `file` sources cannot be read by a local model and are skipped with a warning in the server log. |
 | `cache_control` | On any block: a prompt-cache breakpoint, as on the OpenAI routes. Prefix reuse is automatic either way. |
 | `tools` | Custom tools: `name`, `description`, `input_schema`. Anthropic-defined tools (`web_search_…`, `bash_…`, `text_editor_…`, `computer_…`, `code_execution_…`, ...) cannot run on a local model and are left out (logged). |
-| `tool_choice` | `{"type": "auto" \| "any" \| "tool" \| "none"}`, `name` for `tool`, and `disable_parallel_tool_use`. Validated and enforced as the OpenAI route enforces `tool_choice` and `parallel_tool_calls`: grammar-constrained on the families that compile a tool grammar (DeepSeek V4.1, MiniMax-M3, LFM3); on the others `any` / `tool` are validated but not enforced (the model decides whether to call). `disable_parallel_tool_use` returns at most the first call on every family. |
+| `tool_choice` | `{"type": "auto" \| "any" \| "tool" \| "none"}`, `name` for `tool`, and `disable_parallel_tool_use`. Validated and enforced as the OpenAI route enforces `tool_choice` and `parallel_tool_calls`: grammar-constrained on DeepSeek V4.1, MiniMax-M3, LFM3 and models using the Qwen4 template; on the others `any` / `tool` are validated but not enforced (the model decides whether to call). `disable_parallel_tool_use` returns at most the first call on every family. |
 | `thinking` | `{"type": "enabled", "budget_tokens": n}` or `{"type": "adaptive"}` turns reasoning on; `{"type": "disabled"}` and no field leave it off. `budget_tokens` caps the reasoning on the families whose reasoning the pipeline can budget. Without it the reasoning may use three quarters of `max_tokens`, and `budget_tokens` can only lower that (see [How long the reasoning may run](#how-long-the-reasoning-may-run)). |
 | `stop_sequences` | Strings that end the reply; the one that matched is returned in `stop_sequence`. |
 | `temperature`, `top_p`, `top_k` | Sampling, as on the other routes. TensorSharp's own fields (`min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, ...) are read too. |
@@ -2690,6 +2696,11 @@ process-wide lock.
 
 ## 5. Sampling Options
 
+The tables show built-in defaults. If neither the server nor the request sets a field,
+the server first checks the model's `general.sampling.*` recommendations. If a GGUF
+recommends sampling settings but omits `penalty_repeat`, the default repetition penalty
+is `1.0` (off). For example, Muse-Glimmer 1.5 recommends temperature 1, top-p 0.95 and top-k 64.
+
 ### Ollama-style options (inside `options` object)
 
 | Parameter          | Type    | Default | Description                            |
@@ -2706,17 +2717,10 @@ process-wide lock.
 | `seed`             | int     | -1      | Random seed (-1 = random)              |
 | `stop`             | array   | null    | Stop sequences                         |
 
-The defaults are the server's configured sampling defaults (Ollama-compatible).
-They can be changed at startup with the matching server flags (`--temperature`,
-`--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--repeat-last-n`,
-`--presence-penalty`, `--frequency-penalty`, `--seed`) or `TENSORSHARP_*`
-environment variables (for example `TENSORSHARP_REPEAT_LAST_N`). `num_predict`
-falls back to `--max-tokens`; a larger value is capped only when `--max-tokens`
-or `MAX_TOKENS` was set.
-A parameter the operator configured that way wins over the request body by
-default; start the server with `--sampling-precedence request` to let per-request
-values win instead. Parameters the operator did not configure always come from
-the request.
+By default, explicit server flags, configuration keys and environment variables take
+precedence over request values. Start the server with `--sampling-precedence request`
+to let clients override those sampling parameters. A server output limit set with
+`--max-tokens` or `MAX_TOKENS` still caps the request. See [sampling precedence](../USAGE.md#web-application).
 
 ### OpenAI-style options (top-level)
 
@@ -2735,11 +2739,11 @@ the request.
 | `stop`              | string/array| null    | Stop sequences                     |
 | `ignore_eos`        | bool        | false   | Non-standard (vLLM / SGLang / llama.cpp spelling): keep generating through end-of-sequence tokens until `max_tokens`, for fixed-length benchmarks. The repetition guard is off for the request too, so only the token limit and the request's own `stop` strings end it; the EOS tokens count in `usage.completion_tokens` and their marker text is left out of the reply. Must be a boolean (HTTP 400 otherwise) |
 | `response_format`   | object      | null    | `text`, `json_object`, or `json_schema` |
-| `think`             | bool        | false   | Non-standard extension: turns thinking on; the reasoning is returned and streamed as `reasoning_content`. Absent, a `reasoning_effort` other than `none` turns it on |
-| `chat_template_kwargs` | object  | null    | llama.cpp / vLLM / SGLang convention. Only `enable_thinking` (bool) is read, as the same switch as `think`; a request whose `think` and `enable_thinking` disagree is HTTP 400. Other keys are ignored, and the server logs that once per key |
-| `reasoning_effort`  | string      | null    | `low`, `medium` or `high`; OpenAI's `none` and `minimal` read as `low` and `xhigh` as `high`. Without `think` / `enable_thinking`, any level but `none` turns thinking on and `none` leaves it off. Rendered only by templates with an effort line (GPT-OSS, GLM-5.3-Flash, Qwen3.8-27B and Qwen3.8 Flash Next GGUFs); other families ignore the level; any other value is HTTP 400. On GPT-OSS, `"think": false` (or `enable_thinking: false`) with no effort means `low` |
-| `tool_choice`       | string/object | `auto` | Chat Completions: `auto`, `none` (offers no tools, including the built-in skill, code and sub-agent tools), `required`, or `{"type": "function", "function": {"name": ...}}`; the last two must name client-declared `tools` (HTTP 400 otherwise). Only DeepSeek V4.1 enforces them with a tool-call grammar; other families accept them but can still answer without calling the tool |
-| `parallel_tool_calls` | bool      | null    | Chat Completions: must be a boolean (HTTP 400 otherwise). Only DeepSeek V4.1 honors `false` (its tool grammar then allows a single call); other families accept and ignore it |
+| `think`             | bool        | false   | Non-standard extension: turns thinking on; the reasoning is returned and streamed as `reasoning_content`. Absent, a `reasoning_effort` other than `none` or `off` turns it on |
+| `chat_template_kwargs` | object | null | Supports `enable_thinking` (boolean) and `reasoning_effort`. Conflicting `think` and `enable_thinking` values return HTTP 400. Top-level `reasoning_effort` takes precedence over `reasoning.effort`, which takes precedence over `chat_template_kwargs.reasoning_effort`. |
+| `reasoning_effort`  | string | null | `low`, `medium`, `high`, `xhigh`, plus `minimal` (low), `none` and `off`. Without an explicit thinking switch, the last two disable optional thinking. Other values return HTTP 400. The model determines how each level is applied. |
+| `tool_choice`       | string/object | `auto` | Chat Completions accepts `auto`, `none` (no tools offered), `required` or a named function. See [tool calling](#chat-completions-with-tool-calling) for enforcement by model. |
+| `parallel_tool_calls` | bool | null | When a tool grammar is active, `false` limits the reply to one call. Non-boolean values return HTTP 400. |
 
 `top_k`, `min_p`, `repeat_penalty` / `repetition_penalty`, `repeat_last_n` and `ignore_eos` are
 not part of the OpenAI specification; they are read from the top level the way
@@ -2880,7 +2884,7 @@ print()
 
 Notes:
 
-- `response_format` (`json_object` or `json_schema`) cannot be combined with `tools` (HTTP `400`). It combines with `"think": true` only on families whose protocol declares where reasoning ends, so the JSON grammar can arm there: GPT-OSS (`final<|message|>`), DeepSeek V4.1, Qwen 3.8 Flash Next and GLM-5.3-Flash (`</think>`), Gemma 4 (`<channel|>`), Nemotron-H (`</think>`), and Muse-Glimmer and Muse Spark (`to=user<|message|>`). Every other family returns HTTP `400` for that combination.
+- `json_object` and `json_schema` exclude active client tools. With `"tool_choice": "none"` the request may still carry its tool catalog. An explicit `"think": true` requires a protocol that marks the end of reasoning, otherwise the request returns HTTP 400. See [coverage and limits](../docs/structured_output_grammar.md#limits-worth-knowing).
 - `json_object` / `json_schema` requests on `/v1/chat/completions` decode under a **JSON grammar** built from the tokenizer (and, for `json_schema`, from the schema), so tokens that would break the object cannot be sampled and chatty models cannot emit prose before it. On the families above, a `think: true` request arms the grammar only after the reasoning block closes. When no grammar can be built for a schema (on a request without `think`; a `think: true` request on the families above fails instead), the server falls back to a constraint that restricts only the **first sampled token** to a `{`-opening candidate. `/v1/responses` `text.format` requests rely on the prompt instruction and validation only.
 - Streaming `json_object` requests stream the JSON object token-by-token (code fences and stray tags are stripped on the fly), so time-to-first-token reflects prefill latency. Streaming `json_schema` (strict) requests are still buffered and schema-normalized before the single chunk is emitted. Non-streaming requests are always normalized.
 - Invalid schemas return HTTP `400`; non-streaming / `json_schema` responses that still fail validation return HTTP `422` (a `json_object` stream that has already started cannot change its status code).

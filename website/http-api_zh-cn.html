@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>HTTP API (Ollama / OpenAI / Anthropic) — TensorSharp 维基</title>
-  <meta name="description" content="通过 HTTP 调用 TensorSharp.Server.Host：兼容 Ollama 与 OpenAI 的端点（含 Responses API）、Jev 类型化决策、Web UI SSE 协议、采样、工具、子智能体、结构化输出与 Python 客户端。">
+  <meta name="description" content="通过 HTTP 调用 TensorSharp.Server.Host：兼容 Ollama、Anthropic 与 OpenAI 的端点（含 Responses API）、Jev 类型化决策、Web UI SSE 协议、采样、工具、子智能体、结构化输出与 Python 客户端。">
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/style.css">
   <script>try{var t=localStorage.getItem('ts-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.classList.toggle('dark',t==='dark');}catch(e){}</script>
@@ -32,7 +32,7 @@
   </table>
   </div>
   <div class="callout warn"><div class="ic">⚠️</div><p><strong>Ollama 聊天路径：</strong>兼容 Ollama 的聊天端点是 <code>POST /api/chat/ollama</code>，<em>不是</em> <code>/api/chat</code>；后者是 Web UI 的 SSE 端点。<code>/api/generate</code>、<code>/api/tags</code>、<code>/api/show</code> 与 <code>/api/version</code> 使用标准 Ollama 路径。</p></div>
-  <div class="callout note"><div class="ic">📌</div><p>启动时必须传入 <code>--model</code>；视觉 / 音频需要投影器时还要显式传入 <code>--mmproj</code>。请求必须指明该启动 GGUF 文件或其基名。<code>/api/models/load</code> 只能重新加载同一启动模型 / 投影器，不能加载任意路径，也不能给无模型进程添加模型。请求省略 <code>max_tokens</code> / <code>num_predict</code> / <code>max_output_tokens</code> 时，所有端点——Ollama、OpenAI 与 Web UI 一样——都回落到 <code>--max-tokens</code> / <code>MAX_TOKENS</code>，两者都未设置时除上下文窗口外没有上限（也不设思考预算，KV 随生成逐步预留）；用该参数或环境变量设置的值还会截断要求更多的请求。服务端没有旧式 <code>/v1/completions</code> 路由，也没有 <code>/v1/images/*</code> 路由。见<a href="server_zh-cn.html#start">可复制粘贴的服务器快速开始</a>。</p></div>
+  <div class="callout note"><div class="ic">📌</div><p>启动时必须传入 <code>--model</code>；视觉 / 音频需要投影器时还要显式传入 <code>--mmproj</code>。请求中的 <code>model</code> 请填写 <code>GET /v1/models</code> 返回的模型 ID。<code>/api/models/load</code> 只能重新加载同一启动模型 / 投影器，不能加载任意路径，也不能给无模型进程添加模型。请求省略 <code>max_tokens</code> / <code>num_predict</code> / <code>max_output_tokens</code> 时，所有端点——Ollama、OpenAI、Anthropic 与 Web UI 一样——都回落到 <code>--max-tokens</code> / <code>MAX_TOKENS</code>，两者都未设置时除上下文窗口外没有上限（也不设思考预算，KV 随生成逐步预留）；用该参数或环境变量设置的值还会截断要求更多的请求。服务端没有旧式 <code>/v1/completions</code> 路由，也没有 <code>/v1/images/*</code> 路由。见<a href="server_zh-cn.html#start">可复制粘贴的服务器快速开始</a>。</p></div>
   <div class="callout warn"><div class="ic">🔒</div><p>服务没有 API Key 身份验证或内置 TLS，并监听 <code>0.0.0.0:5000</code>。只应在可信网络中使用，或在前方部署带身份验证与 TLS 的反向代理。</p></div>
 
   <h2 id="embeddings">嵌入服务</h2>
@@ -264,8 +264,16 @@ print(message.stop_reason, [block.type for block in message.content])   # tool_u
 }</code></pre>
   <p>续接循环：把助手的 <code>tool_calls</code> 与一条携带函数结果的 <code>{"role": "tool", "tool_call_id": "...", "content": "..."}</code> 消息追加进去，再次调用该端点。（Ollama 端点使用同样的流程，配以一条 <code>role: "tool"</code> 消息。）</p>
 
+  <h3 id="tool-choice">要求 Qwen4 或 LFM3 调用函数</h3>
+  <p>在 <code>/v1/chat/completions</code> 请求中加入 <code>"tool_choice": "required"</code>，即可要求模型调用已声明的函数之一。使用 Qwen4 聊天模板或 LFM3 时，若只允许调用上例中的 <code>get_weather</code>，可在请求中加入以下字段。</p>
+  <pre data-lang="json"><code>{
+  "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+  "parallel_tool_calls": false
+}</code></pre>
+  <p>XML 语法约束从首个 token 开始生效，开启思考时则在 <code>&lt;/think&gt;</code> 之后生效。<a href="#anthropic">Messages API</a> 的 <code>any</code> 和 <code>tool</code> 分别对应必调和指定函数。此约束不适用于 <code>auto</code>、<code>none</code>、Qwen 3.8 Flash Next 或更早的 Qwen 模板。必调或指定函数与 <code>response_format</code> 同时使用会返回 HTTP 400。</p>
+
   <h2 id="skills">4 · 通过 HTTP 使用 Agent Skills</h2>
-  <p><a href="features_zh-cn.html#skills">Agent Skill（智能体技能）</a>是一个面向模型的说明文件夹——一份 <code>SKILL.md</code>，外加它引用的脚本、参考文档与素材——服务端只在任务需要时才加载它。所有聊天接口 —— <code>/v1/chat/completions</code>、<code>/v1/responses</code>、兼容 Ollama 的 <code>/api/chat/ollama</code>，以及 Web UI 的 <code>/api/chat</code> —— 都接受同样的两个可选字段：</p>
+  <p><a href="features_zh-cn.html#skills">Agent Skill（智能体技能）</a>是一个面向模型的说明文件夹——一份 <code>SKILL.md</code>，外加它引用的脚本、参考文档与素材——服务端只在任务需要时才加载它。所有聊天接口 —— <code>/v1/chat/completions</code>、<code>/v1/responses</code>、<code>/v1/messages</code>、兼容 Ollama 的 <code>/api/chat/ollama</code>，以及 Web UI 的 <code>/api/chat</code> —— 都接受同样的两个可选字段：</p>
   <pre data-lang="json"><code>"skills": ["pdf", "xlsx"],
 "skills_discovery": true</code></pre>
   <p>在 Web UI 的 <code>/api/chat</code> 上，<code>skills_discovery</code> 默认为 <code>true</code>（API 请求只得到它点名的技能，目录只有在 <code>"skills_discovery": true</code> 时才公布，两个字段都不发送则没有技能）：本次请求<em>没有</em>点名的技能，其名称与描述也会展示给模型，好让它自己发现你没想到要点名的那个。设为 <code>false</code> 则把本次请求限制在它列出的技能上。点名一个服务端没有的技能会返回 <code>400</code> —— 用 <a href="#skills-manage"><code>GET /api/skills</code></a> 查看已注册了哪些。</p>
@@ -302,8 +310,8 @@ curl -N -X POST http://localhost:5000/api/chat \
   <p><code>skill_step</code> 是执行过的内置工具，<code>agent_id</code> 指明发起调用的智能体（除非是子智能体发起，否则为 <code>/root</code>），<code>skill</code>/<code>detail</code> 标识目标，<code>ok</code> 表示成功与否，<code>round</code> 从 1 起算；<code>files</code> 以 <code>{name, bytes, url}</code> 携带生成产物。→ <a href="#webui-sse">Web UI SSE 协议</a></p>
 
   <h3 id="agentic-http">智能体代码执行</h3>
-  <p>代码执行是服务端启动能力，不是逐请求开关。带上 <code>--code-exec</code> 后，每个能调用工具的聊天接口都可以使用四个服务端自有工具：<code>read_file</code>、<code>write_file</code>、<code>shell</code> 与 <code>apply_patch</code>。它们与技能共用同一个有界循环，绝不会转发客户端；调用方定义的工具仍由调用方处理。这里没有逐命令审批 API。→ <a href="agentic_zh-cn.html">参数、沙箱与信任模型</a></p>
-  <p>每个 OpenAI 或 Ollama 请求都得到唯一的私有工作区，在内部轮次之间共享，并在完成、取消或失败后删除。具名 Web UI 会话则跨聊天轮次保留工作区；技能脚本与代码工具共用它。保留的产物可通过 <code>GET /api/code/artifacts/{runId}</code> 列出，并从 <code>GET /api/code/artifacts/{runId}/{*path}</code> 下载；下载始终带 attachment 与 <code>nosniff</code>。</p>
+  <p>用 <code>--code-exec</code> 启动服务端后，Web UI 中支持工具调用的模型可使用 <code>read_file</code>、<code>write_file</code>、<code>shell</code> 与 <code>apply_patch</code>。API 客户端还需用非空 <code>skills</code> 数组 或 <code>"skills_discovery": true</code> 请求技能。服务端直接执行自有工具，不会逐条请求批准，客户端定义的调用仍交回客户端处理。<a href="agentic_zh-cn.html">参数、沙箱与信任模型 →</a></p>
+  <p>每个使用代码工具的 OpenAI、Anthropic 或 Ollama 请求都得到唯一的私有工作区，在内部轮次之间共享，并在完成、取消或失败后删除。具名 Web UI 会话则跨聊天轮次保留工作区；技能脚本与代码工具共用它。保留的产物可通过 <code>GET /api/code/artifacts/{runId}</code> 列出，并从 <code>GET /api/code/artifacts/{runId}/{*path}</code> 下载；下载始终带 attachment 与 <code>nosniff</code>。</p>
   <div class="callout warn"><div class="ic">🔒</div><p>脚本与命令执行都默认关闭，OS 沙箱默认 <code>required</code>（要么隔离，要么拒绝）。macOS Seatbelt 与 Linux bubblewrap 0.12+ 会约束写入、主目录读取与默认关闭的网络，但 macOS 无法保证清理故意脱离的子进程。Windows job object 只约束进程树，不能限制文件或网络，因此代码需要显式 <code>--code-exec-unconfined</code>，技能脚本需要 <code>--skills-sandbox preferred</code>。<code>--code-exec-allow-network</code> 赋予生成命令不受限的宿主 IP 网络访问（含 LAN / loopback）；它与宿主代安装、<code>--skills-allow-network</code> 彼此独立。</p></div>
 
   <h3 id="sub-agents-http">子智能体（<code>multi_agent</code>）</h3>
@@ -450,10 +458,10 @@ curl -s http://localhost:5000/api/video-generate \
   <p>LTX 2.5 还接受 <code>imageConditions</code>（别名 <code>image_conditions</code>）：数组中每项提供 <code>imagePath</code>（已上传文件）或内联 base64 <code>image</code>、<code>frameIndex</code>（非负数，或 -1 表示末帧）与可选 <code>strength</code>（0–1）。帧位置不可重复；这种列表用于时间引导，<code>videoMode: "ref"</code> 的 Ingredients 身份参考是另一条契约。</p>
   <h2 id="sampling">7 · 采样参数</h2>
   <h4>Ollama 风格（在 <code>options</code> 对象内）</h4>
-  <p>下表默认值用于请求省略字段时，可通过服务端参数 / <code>TENSORSHARP_*</code> 环境变量配置（见<a href="server_zh-cn.html#options">服务端参数</a>）。</p>
+  <p>下表列出内置默认值。服务端设置和请求都没有指定某个字段时，优先采用所加载 GGUF 的 <code>general.sampling.*</code> 建议。见<a href="server_zh-cn.html#sampling">采样优先级与模型默认值</a>。</p>
   <div class="table-scroll">
   <table>
-    <thead><tr><th>参数</th><th>类型</th><th>默认</th><th>说明</th></tr></thead>
+    <thead><tr><th>参数</th><th>类型</th><th>内置默认值</th><th>说明</th></tr></thead>
     <tbody>
       <tr><td><code>num_predict</code></td><td>int</td><td><code>--max-tokens</code>，未设置则无上限（上下文窗口）</td><td>最大生成 token 数</td></tr>
       <tr><td><code>temperature</code></td><td>float</td><td>0.8</td><td>采样温度（0 = 贪心）</td></tr>
@@ -469,7 +477,7 @@ curl -s http://localhost:5000/api/video-generate \
   </table>
   </div>
   <h4>OpenAI 风格（顶层）</h4>
-  <p><code>max_tokens</code> 或 <code>max_completion_tokens</code>（省略时默认 <code>--max-tokens</code>，未设置则无上限，即上下文窗口）、<code>temperature</code>、<code>top_p</code>、<code>presence_penalty</code>、<code>frequency_penalty</code>、<code>seed</code>、<code>stop</code>（字符串或数组），以及 <code>response_format</code>（<code>text</code> / <code>json_object</code> / <code>json_schema</code>）。在 OpenAI 规范之外，同一顶层还接受 <code>top_k</code>、<code>min_p</code>、<code>repeat_penalty</code>（或 <code>repetition_penalty</code>）与 <code>repeat_last_n</code>，默认值见上表；以及 <code>ignore_eos</code>（布尔值，默认 false）：遇到结束 token 也继续生成直到 <code>max_tokens</code>，用于定长基准测试，拼写与 vLLM、SGLang、llama.cpp 相同。惩罚只回看生成的 token，而 llama.cpp 还计入提示词最后 <code>repeat_last_n</code> 个 token，vLLM 计入整个提示词。</p>
+  <p><code>max_tokens</code> 或 <code>max_completion_tokens</code>（省略时默认 <code>--max-tokens</code>，未设置则无上限，即上下文窗口）、<code>temperature</code>、<code>top_p</code>、<code>presence_penalty</code>、<code>frequency_penalty</code>、<code>seed</code>、<code>stop</code>（字符串或数组），以及 <code>response_format</code>（<code>text</code> / <code>json_object</code> / <code>json_schema</code>）。在 OpenAI 规范之外，同一顶层还接受 <code>top_k</code>、<code>min_p</code>、<code>repeat_penalty</code>（或 <code>repetition_penalty</code>）与 <code>repeat_last_n</code>，内置默认值见上表；以及 <code>ignore_eos</code>（布尔值，默认 false）：遇到结束 token 也继续生成直到 <code>max_tokens</code>，用于定长基准测试，拼写与 vLLM、SGLang、llama.cpp 相同。惩罚只回看生成的 token，而 llama.cpp 还计入提示词最后 <code>repeat_last_n</code> 个 token，vLLM 计入整个提示词。</p>
 
   <h2 id="python">8 · Python 客户端示例</h2>
   <h4>使用 <code>requests</code>（Ollama 风格）</h4>

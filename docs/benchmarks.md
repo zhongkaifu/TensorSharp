@@ -2,7 +2,18 @@
 
 [English](benchmarks.md) | [中文](benchmarks_zh-cn.md)
 
-> Latest recorded comparison selection, audited 2026-10-23. No new benchmark runs were performed for the DeepSeek and Muse Spark sections; the [MiniMax-M3.1-Flash section](#minimax-m31-flash-on-eight-a40-gpus) was added from runs on 2026-10-24. The [README](../README.md#benchmarks) summarizes the DeepSeek and Muse Spark cells.
+These measurements come from different builds, models and machines. Match the checkpoint, backend and method before comparing results within a row.
+
+## Muse-Glimmer 1.5 30B decode on Metal and CUDA
+
+Measured 2026-12-20 on `feature/muse-glimmer-1.5` with unmodified ggml 1.3.0 (`1b7fc2e96`). All three engines used DFlash 2 over the OpenAI chat API, greedy decoding, low reasoning effort and a 512-token reply limit. The benchmark takes the median of three runs per prompt and reports total generated tokens divided by total decode time across six prompts, in tok/s.
+
+| Hardware and TensorSharp backend | TensorSharp | muse-inference | llama.cpp |
+|---|---:|---:|---:|
+| M5 Pro 48 GB, `ggml_metal` | 44.6 | 37.9 | 31.0 |
+| RTX A5000 24 GB, `ggml_cuda` | 113.9 | 84.9 | 87.8 |
+
+TensorSharp and llama.cpp used the same INT4 GGUFs. muse-inference used ExecuTorch weights. Draft lengths differed on Mac, and acceptance depends on the text. These runs predate single-GPU CUDA suffix drafting and exclude Vulkan, multiple GPUs, Windows and iOS. The [full report](perf/muse-glimmer-1.5-comparison.md) covers individual prompts, plain decoding, concurrency, images, quality and skipped tests.
 
 ## DeepSeek V4.1 Flash 1017 — five A40 GPUs
 

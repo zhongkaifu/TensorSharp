@@ -71,10 +71,10 @@
       <tr><td><code>--code-exec-unconfined</code></td><td>在操作系统隔离不足时仍运行。Windows 必须使用；不适合不受信任的宿主用户。</td></tr>
       <tr><td><code>--code-exec-languages</code></td><td><strong>已移除，启动时会拒绝；没有替代参数。</strong>shell 可访问每次调用时重建的 <code>PATH</code> 上所有解释器，因此宿主改为报告已安装解释器，而不再假装提供语言白名单。</td></tr>
       <tr><td><code>--spec</code> / <code>--no-spec</code></td><td>启用 / 禁用推测解码：草稿器提出接下来的几个 token，主干在一次批量前向中完成校验。每个吐出的 token 仍取自主干的一行、并使用本次运行自己的采样器，因此这只是一条加速路径。必须在<em>模型加载之前</em>传入 —— 正是它告诉 glm-dsa 把约 3 GiB 的 NextN 层调入显存，同时也就挤掉了一部分上下文空间。在草稿块借用主干 LM head 的检查点上（包括 GLM-5.2 与 GLM-5.3）不支持 <code>--tp N&gt;1</code> —— 在它们上面，投机只在单设备或显式 <code>--layer-split N</code> 放置模式（不启用张量并行）下生效。对内嵌在主干检查点里的草稿器（GLM-5.2、GLM-5.3、Qwen 3.6 NextN），这是显式的开启开关；用 <code>--draft-model</code> 指定的草稿器无需它即可生效。默认关闭。环境变量 <code>TS_SPEC</code>。</td></tr>
-      <tr><td><code>--spec-type &lt;name&gt;</code></td><td>用哪种推测<em>算法</em>起草：<code>auto</code>（默认）使用检查点自带的草稿器，<code>draft-head</code> 固定为逐 token 的 NextN/MTP 头，<code>block</code> 固定为块级草稿器，<code>ngram</code> 完全不需要训练好的权重 —— 它在上下文里查找最近几个 token 此前出现的位置，把当时的后续内容作为草稿，在答案会引用提示词的场景（摘要、编辑、翻译、重复性结构化输出、agent 循环）中最强。它只选择算法，需与 <code>--spec</code> 搭配：若没有 <code>--spec</code> 或 <code>--draft-model</code>（且未设置 <code>TS_SPEC</code>），它与 <code>--spec-draft</code>、<code>--spec-pmin</code> 一样不会开启推测，两个宿主都会在启动时警告。它仍要求模型能作为推测目标：GPT-OSS、Mistral 3、Hunyuan Dense 与 DiffusionGemma 没有推测路径，Nemotron-H 拒绝一切推测器。有些目标是有条件的，不满足时退回普通解码：Gemma 4 只在 GGML 后端或 <code>cuda</code> 上，Qwen 3.8 Flash Next 只在 GGML 后端上。环境变量 <code>TS_SPEC_TYPE</code>。</td></tr>
+      <tr><td><code>--spec-type &lt;name&gt;</code></td><td><code>auto</code>（默认）自动选择可用的草稿器，<code>draft-head</code> 选择 NextN/MTP，<code>block</code> 选择块级草稿器。在 Muse-Glimmer、Qwen4 和 DeepSeek V4.1 等支持该模式的模型上，<code>--spec --spec-type ngram</code> 直接从当前请求的上下文起草，无需草稿文件。单独设置 <code>--spec-type</code>、<code>--spec-draft</code> 或 <code>--spec-pmin</code> 不会开启推测解码。见<a href="advanced_zh-cn.html#mtp">模型与后端限制</a>。环境变量为 <code>TS_SPEC_TYPE</code>。</td></tr>
       <tr><td><code>--spec-draft &lt;N&gt;</code></td><td>每个推测步最多起草的 token 数（范围 1–64，默认 8；块级草稿器默认取自己训练时的块大小并把取值压到该块大小，DSpark 为 5）。它同时决定加载时原生图缓存的大小，因此要和 <code>--spec</code> 写在<em>同一条</em>命令行上。环境变量 <code>TS_SPEC_DRAFT</code>。</td></tr>
       <tr><td><code>--spec-pmin &lt;f&gt;</code></td><td>低于该置信度就停止起草。这个数字的含义由算法自己决定，因此各自带默认值：逐 token 头为 0.15（top-1 概率），块级草稿器为 0.35（此处是<em>累积</em>前缀概率，同一个数字严格得多），n-gram 为 0 —— 在它那里该值改为缩放所需的匹配长度。<code>0</code> 也被接受，表示完全不设门限。环境变量 <code>TS_SPEC_PMIN</code>。</td></tr>
-      <tr><td><code>--draft-model &lt;path&gt;</code></td><td>所有以独立文件发布的草稿器共用的 GGUF 参数（DeepSeek V4.1 的 DSpark、Muse-Glimmer 与 Qwen3.8-27B 的 DFlash / DFlash2 块级草稿器、Gemma 4 的 <code>gemma4-assistant</code> 草稿头、Qwen 3.8 Flash Next 的共享 MTP 头）。由文件自身的 <code>general.architecture</code> 决定加载方式；写出文件名<em>本身</em>就是请求 —— 不需要 <code>--spec</code>（显式的 <code>--no-spec</code> 可将其否决）。块级草稿器必须在模型层切分之前常驻；DeepSeek V4.1 在每个后端上接受 <code>deepseek41-dspark</code> 草稿器或 1017 的 <code>dflash</code> 导出。DFlash / DFlash2 草稿器只用一张 GPU：在 <code>--tp N</code> &gt; 1 下，CLI 会拒绝挂载它、打印警告并按标准解码服务。Qwen 3.6、Qwen 3.8 27B、GLM-5.2 与 GLM-5.3 把 NextN 块嵌在主干 GGUF 里，不需要该参数（它们用 <code>--spec</code>）—— GLM-5.3 在 <code>blk.78</code> 上带的就是完整的一块，没有额外文件要下载。环境变量 <code>TS_SPEC_DRAFT_MODEL</code>。</td></tr>
+      <tr><td><code>--draft-model &lt;path&gt;</code></td><td>加载匹配的 GGUF 草稿器并启用推测解码，显式指定 <code>--no-spec</code> 则禁用。可选文件包括 Muse-Glimmer 和受支持 Qwen 检查点的 <a href="advanced_zh-cn.html#dflash">DFlash / DFlash2</a>、Gemma 4 的 assistant、Qwen 3.8 Flash Next 的共享 MTP 头以及 DeepSeek V4.1 的 <a href="advanced_zh-cn.html#dspark">DSpark</a>。对于保留内嵌 NextN 的检查点（包括部分 Qwen4 GGUF），使用 <code>--spec</code> 即可，无需另给草稿文件。给 Muse-Glimmer 同时指定 DFlash 草稿器和大于 1 的 <code>--tp N</code> 时，CLI 会警告并回退到普通解码。环境变量为 <code>TS_SPEC_DRAFT_MODEL</code>。</td></tr>
       <tr><td><code>--temperature / --top-k / --top-p / --min-p</code></td><td>采样控制。</td></tr>
       <tr><td><code>--repeat-penalty / --presence-penalty / --frequency-penalty</code></td><td>惩罚（1.0 / 0 = 关闭）。</td></tr>
       <tr><td><code>--repeat-last-n &lt;N&gt;</code></td><td>重复 / 存在 / 频率惩罚考虑的最近 token 数（默认 64；0 关闭历史惩罚，-1 使用全部历史）。拼写与服务端及请求字段 <code>repeat_last_n</code> 相同；原先 CLI 独有的 <code>--penalty-last-n</code> 已移除。</td></tr>
@@ -115,7 +115,8 @@
       <tr><td><code>--test / --test-templates &lt;dir&gt;</code></td><td>内置分词器/模板测试；对照 GGUF Jinja2 校验模板。</td></tr>
       <tr><td><code>--test-chunked-prefill / --correct-prefill &lt;N&gt; / --correct-decode &lt;N&gt;</code></td><td>对同一提示词分别做单次与分块 prefill，并比较解码出的 token（默认 1500 个提示 token、8 步 decode）。</td></tr>
       <tr><td><code>--config &lt;path&gt;</code></td><td>从以长参数名为键的 JSON 文件读取选项（可重复）。命令行（或后出现的文件）给出的单值选项会在解析之前丢弃文件中的对应条目，因此命令行优先，该条目的下载也会被跳过，并在 stderr 上打印一行 <code>[config]</code>；可重复的参数（<code>--stop</code>、<code>--skills-dir</code>、<code>--skill</code>、<code>--lora*</code>、<code>--image</code>、<code>--ref-*</code>）则在文件的值之后追加。见 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/README.md" target="_blank" rel="noopener">config/README.md</a>。</td></tr>
-      <tr><td><code>--tp &lt;N&gt;</code></td><td>张量并行度 —— 在单个进程内把模型切分到 N 张 GPU 上（默认 1；需要 <code>--backend cuda</code>、<code>ggml_cuda</code> 或 <code>ggml_vulkan</code>）。服务端同样支持该参数。</td></tr>
+      <tr><td><code>--tp &lt;N&gt;</code></td><td>在层内切分权重的张量并行度，默认 1，环境变量为 <code>TENSORSHARP_TP_DEGREE</code>。只有模型和后端支持<a href="distributed_zh-cn.html#vs-layer-split">混合放置</a>时才能与 <code>--layer-split</code> 同时使用。</td></tr>
+      <tr><td><code>--layer-split &lt;N&gt;</code></td><td>将完整层分配到 N 个阶段。在支持混合放置的模型上，可用 <code>--tp T</code> 指定每个阶段的 rank 数。服务端也支持该参数。环境变量为 <code>TENSORSHARP_LAYER_SPLIT_DEGREE</code>。</td></tr>
       <tr><td><code>--tp-node-id &lt;N&gt;</code> / <code>--tp-peers &lt;list&gt;</code></td><td>多节点分布式 TP：本节点的 0 起始编号，以及所有节点共用的逗号分隔 <code>host:port</code> 列表。</td></tr>
       <tr><td><code>--log-level / --log-dir / --log-file / --log-console</code></td><td>日志级别、目录，以及文件/控制台开关。仅 CLI：服务端没有 <code>--log-*</code> 参数，改读 <code>TENSORSHARP_LOG_*</code> 环境变量。</td></tr>
     </tbody>
@@ -135,7 +136,7 @@
       <tr><td><code>--no-webui</code></td><td>不提供内置 Web UI；HTTP API 与 <code>/uploads</code> 照常可用。环境变量 <code>TS_NO_WEBUI</code>。</td></tr>
       <tr><td><code>--backend &lt;type&gt;</code></td><td>计算后端；默认自动：macOS 上为 <code>ggml_metal</code>；其他平台在构建带 CUDA 且驱动报告可用的 CUDA 设备时为 <code>ggml_cuda</code>，否则为 <code>ggml_cpu</code>。</td></tr>
       <tr><td><code>--gpu-device &lt;N&gt;</code> / <code>--list-gpus</code></td><td><code>ggml_vulkan</code> 的 Vulkan 设备选择 / 列出可见 Vulkan 设备后退出。</td></tr>
-      <tr><td><code>--tp &lt;N&gt;</code> · <code>--tp-node-id &lt;N&gt;</code> · <code>--tp-peers &lt;list&gt;</code></td><td>张量并行，语义与 CLI 相同。环境变量 <code>TENSORSHARP_TP_DEGREE</code> / <code>TENSORSHARP_TP_NODE_ID</code> / <code>TENSORSHARP_TP_PEERS</code>。</td></tr>
+      <tr><td><code>--tp &lt;N&gt;</code> · <code>--layer-split &lt;N&gt;</code> · <code>--tp-node-id &lt;N&gt;</code> · <code>--tp-peers &lt;list&gt;</code></td><td>模型放置与多节点参数，语义与 CLI 相同。环境变量 <code>TENSORSHARP_TP_DEGREE</code> / <code>TENSORSHARP_LAYER_SPLIT_DEGREE</code> / <code>TENSORSHARP_TP_NODE_ID</code> / <code>TENSORSHARP_TP_PEERS</code>。</td></tr>
       <tr><td><code>--help</code></td><td>打印参数说明后退出（不带任何参数启动时也会显示）。未知选项会在启动时被拒绝；有相近的已知参数时还会给出“你是否想用……”的建议。</td></tr>
       <tr><td><code>--config &lt;path&gt;</code></td><td>从 JSON 文件读取选项，与 CLI 相同（可重复）。</td></tr>
       <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>所有端点的生成上限：请求未指定时填充，请求要求更多时截断（默认：无上限：未携带上限的请求一直生成到模型结束或上下文窗口写满，不设思考预算，并随生成逐步预留 KV）。</td></tr>
@@ -147,11 +148,11 @@
       <tr><td><code>--continuous-batching / --no-continuous-batching</code></td><td>启用（默认） / 禁用迭代级分页批处理。</td></tr>
       <tr><td><code>--no-prefix-cache</code></td><td>关闭 Radix 前缀缓存（默认开启）、启动时对共享提示词的预热，以及在可执行文件旁 <code>prefix-cache/</code> 中跨次启动保存的前缀检查点（<code>TENSORSHARP_PREFIX_CACHE_DIR</code> 可改位置）。同时设置 <code>TS_SCHED_PREFIX_CACHE=0</code>。</td></tr>
       <tr><td><code>--n-cpu-moe &lt;N|all&gt;</code> · <code>--cpu-moe</code> · <code>--cpu-moe-threads &lt;N&gt;</code></td><td>把 MoE 专家卸载到系统内存；语义与默认值同 CLI。</td></tr>
-      <tr><td><code>--spec / --no-spec</code></td><td>启用 / 禁用推测解码（默认关闭）；对独占的非并发序列生效。对内嵌在主干检查点里的草稿器，这是显式的开启开关；用 <code>--draft-model</code> 指定的草稿器无需它即可生效。</td></tr>
-      <tr><td><code>--spec-type &lt;name&gt;</code></td><td>推测算法：<code>auto</code>（默认）使用检查点自带的草稿器，<code>draft-head</code> 与 <code>block</code> 显式固定其一，<code>ngram</code> 完全不需要训练好的权重 —— 它按上下文中的后缀匹配起草 —— 但仍只在能作为推测目标的模型上运行（不含 GPT-OSS、Mistral 3、Hunyuan Dense 与 DiffusionGemma；Nemotron-H 拒绝一切推测器；Gemma 4 只在 GGML 后端或 <code>cuda</code> 上，Qwen 3.8 Flash Next 只在 GGML 后端上）。它本身从不开启推测：没有 <code>--spec</code> 或 <code>--draft-model</code> 时，启动日志会打印一条说明推测保持关闭的 WARNING。</td></tr>
+      <tr><td><code>--spec / --no-spec</code></td><td>开启或关闭推测解码（默认关闭）。内嵌草稿头或 n-gram 使用 <code>--spec</code>。指定外部 <code>--draft-model</code> 会自动启用推测解码，除非同时给出 <code>--no-spec</code>。并发起草能力取决于模型与后端。</td></tr>
+      <tr><td><code>--spec-type &lt;name&gt;</code></td><td><code>auto</code>（默认）自动选择可用的草稿器，<code>draft-head</code> 选择 NextN/MTP，<code>block</code> 选择块级草稿器。在 Muse-Glimmer、Qwen4 和 DeepSeek V4.1 等支持该模式的模型上，<code>--spec --spec-type ngram</code> 直接从当前请求的上下文起草，无需草稿文件。单独设置 <code>--spec-type</code>、<code>--spec-draft</code> 或 <code>--spec-pmin</code> 不会开启推测解码。见<a href="advanced_zh-cn.html#mtp">模型与后端限制</a>。环境变量为 <code>TS_SPEC_TYPE</code>。</td></tr>
       <tr><td><code>--spec-draft &lt;N&gt;</code></td><td>每个推测步草拟的最大 token 数（1–64，默认 8；块级草稿器默认取其训练块大小，并把取值压到该块大小）。</td></tr>
       <tr><td><code>--spec-pmin &lt;f&gt;</code></td><td>草稿置信度门限，取值 [0, 1]（<code>0</code> 表示完全不设门限），低于它就停止起草。默认值按算法各自决定 —— 逐 token 头为 0.15，块级草稿器为 0.35（门限是<em>累积</em>前缀概率），n-gram 为 0。</td></tr>
-      <tr><td><code>--draft-model &lt;path&gt;</code></td><td>所有以独立文件发布的草稿器共用的 GGUF 参数（DeepSeek V4.1 的 DSpark、Muse-Glimmer 与 Qwen3.8-27B 的 DFlash / DFlash2 块级草稿器、Gemma 4 <code>gemma4-assistant</code>、Qwen 3.8 Flash Next 的共享 MTP 头）。由文件自身的 <code>general.architecture</code> 决定加载方式；写出文件名<em>本身</em>就是请求，因此不需要 <code>--spec</code>（显式的 <code>--no-spec</code> 可将其否决）。Qwen 3.6、Qwen 3.8 27B、GLM-5.2 与 GLM-5.3 把 NextN 块嵌在主干里，不需要该参数；显式给出却无法启用的草稿器（<code>--tp N</code> &gt; 1 下的 DFlash / DFlash2 草稿器、Nemotron-H 上的任何草稿器）会让启动以退出码 2 失败；DeepSeek V4.1 在每个后端上接受 <code>deepseek41-dspark</code> 草稿器或 1017 的 <code>dflash</code> 导出。环境变量 <code>TS_SPEC_DRAFT_MODEL</code>。</td></tr>
+      <tr><td><code>--draft-model &lt;path&gt;</code></td><td>加载匹配的 GGUF 草稿器并启用推测解码，显式指定 <code>--no-spec</code> 则禁用。可选文件包括 Muse-Glimmer 和受支持 Qwen 检查点的 <a href="advanced_zh-cn.html#dflash">DFlash / DFlash2</a>、Gemma 4 的 assistant、Qwen 3.8 Flash Next 的共享 MTP 头以及 DeepSeek V4.1 的 <a href="advanced_zh-cn.html#dspark">DSpark</a>。对于保留内嵌 NextN 的检查点（包括部分 Qwen4 GGUF），使用 <code>--spec</code> 即可，无需另给草稿文件。如果启动时无法启用显式指定的草稿器（如 Muse-Glimmer DFlash 与 <code>--tp 2</code> 组合），服务端会以退出码 2 结束。环境变量为 <code>TS_SPEC_DRAFT_MODEL</code>。</td></tr>
       <tr><td><code>--prefill-chunk-size &lt;N&gt;</code></td><td>每个调度步的最大 prefill token 数（设置 <code>TS_SCHED_PREFILL_CHUNK</code>）。</td></tr>
       <tr><td><code>--max-context &lt;N&gt;</code></td><td>托管模型要分配的上下文窗口（token 数），覆盖 GGUF 自报的长度：即 <code>MAX_CONTEXT</code> 的命令行写法（相当于 llama.cpp 的 <code>--ctx-size</code>），同时给出时以参数为准。设了它就是硬上限：缓存加一个提示词步骤装得下就照办，装不下就带着具体数字拒绝加载。默认：自报长度只作上界，权重加载后限制到设备装得下的大小。</td></tr>
       <tr><td><code>--kv-cache-dtype &lt;type&gt;</code></td><td>KV 缓存精度：<code>f32</code>、<code>f16</code>、<code>q8_0</code>、<code>q4_0</code>（默认按后端/模型自动选择；环境变量 <code>KV_CACHE_DTYPE</code>）。</td></tr>
@@ -190,7 +191,8 @@
       <tr><td><code>TS_KNOWLEDGE_EMBEDDING_MODEL / TS_KNOWLEDGE_EMBEDDING_BACKEND / TS_KNOWLEDGE_QUERY_PREFIX / TS_KNOWLEDGE_DOCUMENT_PREFIX</code></td><td>可选本地 GGUF 编码器、后端及查询/文档前缀；编码器身份变化后需重新索引才能语义检索。</td></tr>
       <tr><td><code>TS_KNOWLEDGE_RERANK</code></td><td>设为 <code>0</code> 关闭聊天宿主的有界模型相关性重排；回退保留原始检索排序。</td></tr>
       <tr><td><code>BACKEND</code></td><td>默认后端（默认：自动，同 <code>--backend</code>）。</td></tr>
-      <tr><td><code>MAX_TOKENS</code></td><td>默认最大生成长度（默认：无上限，即上下文窗口）。</td></tr>
+      <tr><td><code>MAX_TOKENS</code></td><td>请求未指定输出上限时使用此值，请求值更大时按此值截断。默认不设置。</td></tr>
+      <tr><td><code>MAX_CONTEXT</code></td><td>请求的上下文窗口大小，按 token 计，包含输入与生成内容。命令行参数 <code>--max-context</code> 优先。</td></tr>
       <tr><td><code>TS_PDF_MAX_PAGES</code></td><td>PDF 上传与 CLI <code>--pdf</code> 读取的最大页数；0 = 全部（默认）。</td></tr>
       <tr><td><code>VIDEO_SAMPLE_FPS / VIDEO_MAX_FRAMES</code></td><td>视频抽帧速率 / 上限。</td></tr>
       <tr><td><code>TENSORSHARP_TEMPERATURE / _TOP_K / _TOP_P / _MIN_P</code></td><td>默认采样值。</td></tr>
@@ -215,6 +217,9 @@
       <tr><td><code>TS_SCHED_PREFIX_CACHE</code></td><td><code>0</code> 禁用全部前缀复用（<code>--no-prefix-cache</code> 会设置它）。</td></tr>
       <tr><td><code>TENSORSHARP_PREFIX_CACHE_DIR</code></td><td>服务端：跨次启动保存的前缀检查点的根目录，每个模型一个子目录（默认为可执行文件旁的 <code>prefix-cache/</code>）。</td></tr>
       <tr><td><code>TS_SPEC / TS_SPEC_TYPE / TS_SPEC_DRAFT / TS_SPEC_PMIN / TS_SPEC_DRAFT_MODEL</code></td><td>推测解码旋钮，对应 <code>--spec*</code> 参数：开关、算法（<code>auto</code>、<code>draft-head</code>、<code>block</code>、<code>ngram</code>）、草稿长度、置信度门限，以及独立的草稿头 GGUF。</td></tr>
+      <tr><td><code>TS_MUSE_GLIMMER_SUFFIX_DRAFT</code></td><td>Muse-Glimmer 在单张 CUDA 设备上使用 DFlash 时，设为 <code>0</code> 可关闭单个纯文本请求的<a href="advanced_zh-cn.html#dflash">后缀匹配起草</a>。</td></tr>
+      <tr><td><code>TS_GROUPED_INT4</code></td><td>设为 <code>0</code> 时，<a href="backends_zh-cn.html#grouped-int4">匹配的分组 INT4 权重</a>仍使用 ggml 的 Q4_K 乘法。</td></tr>
+      <tr><td><code>TS_HOST_MOE_PROMPT_COLD</code></td><td>控制 MoE 分层放置时如何处理提示中未命中 GPU 常驻专家的路由。见 <a href="advanced_zh-cn.html#tiered-prompt">CUDA 与 Vulkan 默认行为</a>。</td></tr>
       <tr><td><code>TS_DSV41_YOCO_KEEP</code></td><td>DeepSeek V4.1：有界 YOCO 回放保持精确的提示末尾位置数（默认 140；<code>0</code> 为精确 prefill）。V4.1 在 S11 阶段之前运行的引擎已连同其变量一起移除：已移除的 <code>TS_DSV4_*</code> / <code>TS_DSV41_*</code> 名称会让主机在启动时带着建议停止，<code>TS_DSV4_LOAD_THREADS</code> / <code>_CHUNK_MB</code> / <code>_STATS</code> 及其后来的名称 <code>TS_LOAD_THREADS</code> / <code>TS_LOAD_CHUNK_MB</code> / <code>TS_LOAD_STATS</code> 已随 Direct CUDA 权重上传器移除（GLM-5.3-Flash S11 阶段）。</td></tr>
       <tr><td><code>TS_MUSE_SPARK_NATIVE / TS_MUSE_SPARK_CPU_MOE / TS_MUSE_SPARK_PLAN_SLOTS / TS_MUSE_SPARK_DEV0_RESERVE_MB</code></td><td>Muse Spark。原生整模型执行器在 <code>ggml_cuda</code> / <code>ggml_vulkan</code> 上默认开启；<code>0</code> 选择逐算子路径（对 <code>--tp N</code> 同样适用；否则 <code>--tp N</code> 在 <code>ggml_cuda</code> 上通过上游 ggml 的 meta 后端运行原生执行器，在 <code>ggml_vulkan</code> 上走逐算子路径），<code>1</code> 让 GGML CPU 后端也使用该执行器。<code>TS_MUSE_SPARK_CPU_MOE=auto</code> 对每层的 gate、up、down 专家堆栈分别放置，尽可能多地留在 GPU 上，并会覆盖 <code>--n-cpu-moe</code>。<code>TS_MUSE_SPARK_PLAN_SLOTS</code> 是放置方案预留的滑动窗口环形缓冲数（默认 1；有并发请求时调大），<code>TS_MUSE_SPARK_DEV0_RESERVE_MB</code> 在 GPU 0 上额外留出的空间，例如给视觉编码器（默认 0）。完整选项表见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/muse-spark_zh-cn.md">模型卡</a>。</td></tr>
       <tr><td><code>TS_MUSE_SPARK_PIPELINE / TS_MUSE_SPARK_PIPELINE_UBATCH</code></td><td>Muse Spark 按层切分时的流水线 prefill。不设置时自动决定：两张或更多 CUDA GPU、没有主机侧专家且不是张量并行时开启。<code>0</code> 关闭，<code>1</code> 要求开启（在 <code>--tp</code> 下与多 GPU 的非 CUDA 后端上会被拒绝），其他取值会拒绝加载。<code>TS_MUSE_SPARK_PIPELINE_UBATCH</code> 固定微批行数（1 到 2048 行的 prefill ubatch）；不设置时每次调用约取其长度的四分之一，介于 512 与 2048 行之间。</td></tr>
@@ -263,9 +268,10 @@
       <tr><td><code>POST /api/chat/ollama</code></td><td>Ollama</td><td>多轮对话，可选 think / tools / images。</td></tr>
       <tr><td><code>GET /api/tags</code></td><td>Ollama</td><td>列出托管模型。</td></tr>
       <tr><td><code>POST /api/show</code></td><td>Ollama</td><td>模型信息。</td></tr>
-      <tr><td><code>POST /v1/chat/completions</code></td><td>OpenAI</td><td>Chat Completions（流式、工具、response_format、skills、multi_agent）。</td></tr>
+      <tr><td><code>POST /v1/chat/completions</code></td><td>OpenAI</td><td>Chat Completions（流式、工具、<a href="http-api_zh-cn.html#tool-choice"><code>tool_choice</code></a>、<code>response_format</code>、技能和 <code>multi_agent</code>）。</td></tr>
       <tr><td><code>POST /v1/responses</code> · <code>GET /v1/responses/{id}</code></td><td>OpenAI</td><td>Responses API 生成与已存储响应查询。按请求无状态：<code>previous_response_id</code> 会被拒绝。</td></tr>
-      <tr><td><code>GET /v1/models</code></td><td>OpenAI</td><td>列出模型。</td></tr>
+      <tr><td><code>GET /v1/models</code></td><td>OpenAI / Anthropic</td><td>列出模型。带上 <code>anthropic-version</code> 请求头可获得 Anthropic 格式。</td></tr>
+      <tr><td><code>POST /v1/messages</code> · <code>POST /v1/messages/count_tokens</code></td><td>Anthropic</td><td><a href="http-api_zh-cn.html#anthropic">消息接口</a>支持流式输出、工具与思考。计数接口返回输入 token 数。</td></tr>
       <tr><td><code>POST /v1/embeddings</code> · <code>POST /api/embed</code></td><td>OpenAI / Ollama</td><td>以 <code>--embeddings</code> 启动的服务端返回的归一化句向量。</td></tr>
       <tr><td><code>POST /v1/systemone</code></td><td>Jev</td><td>在托管的 DiffusionGemma 模型上，针对文本和/或图像状态做类型化决策（<code>noul</code>、<code>choice</code>、<code>score</code>）；<code>jev-latest</code> / <code>jev-preview</code> 是已加载模型的别名。见 <a href="http-api_zh-cn.html#jev">HTTP API</a>。</td></tr>
       <tr><td><code>POST /api/chat</code></td><td>Web UI</td><td>带会话 + KV 复用字段的 SSE 聊天流。</td></tr>
@@ -291,9 +297,10 @@
   </div>
 
   <h2 id="sampling-params">采样参数</h2>
+  <p>当服务端配置、客户端请求和所加载 GGUF 都未指定某个采样值时，才采用下表的内置默认值。如果 GGUF 提供了采样建议但未指定重复惩罚，该项默认为 <code>1.0</code>。见<a href="server_zh-cn.html#sampling">采样优先级</a>。</p>
   <div class="ref-section table-scroll">
   <table class="ref-table">
-    <thead><tr><th>Ollama（<code>options</code>）</th><th>OpenAI（顶层）</th><th>默认</th><th>含义</th></tr></thead>
+    <thead><tr><th>Ollama（<code>options</code>）</th><th>OpenAI（顶层）</th><th>内置默认值</th><th>含义</th></tr></thead>
     <tbody>
       <tr><td><code>num_predict</code></td><td><code>max_tokens</code></td><td><code>--max-tokens</code> / 无上限（上下文窗口）</td><td>最大生成 token 数；省略时所有端点都使用服务端默认值。同时接受 OpenAI 的 <code>max_completion_tokens</code>。</td></tr>
       <tr><td><code>temperature</code></td><td><code>temperature</code></td><td>0.8</td><td>采样温度（0 = 贪心）。</td></tr>

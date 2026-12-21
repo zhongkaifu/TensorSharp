@@ -11,7 +11,7 @@
 | 首次运行本地文本模型 | [快速上手](../getting_started_zh-cn.md) → [Gemma 4 E4B 原生 GGML 路径](gemma4_zh-cn.md#已验证的-gemma-4-e4b-原生-ggml-快速路径)；媒体输入另需匹配投影器。 |
 | 在聊天中使用图片、文档或工具 | 从下方文本家族选择；再核对卡片的模态、工具协议与后端限制。 |
 | 搜索文本、代码或媒体 | [嵌入指南](../embeddings_zh-cn.md)：Snowflake、MiniLM 与 EmbeddingGemma 2 输出向量；媒体支持取决于编码器。 |
-| 生成或编辑图像 | [Qwen-Image-2.1](qwenimage21_zh-cn.md) 的匹配文件与采样配方。 |
+| 生成或编辑图像 | [Qwen-Image-2.1](qwenimage21_zh-cn.md) 或 [MiniMax-H3-Image](minimax-h3-image_zh-cn.md)。参考图格式和许可说明见模型卡片。 |
 | 生成视频，或同时生成音频 | [LTX 2.5](ltx-2.5_zh-cn.md)、[MiniMax-H3](minimax-h3_zh-cn.md) 或 [Wan](wan_zh-cn.md)；比较下表的输出区别。 |
 | 语音转写、朗读文本或生成音乐 | [Whisper](whisper_zh-cn.md)、[Kokoro](kokoro_zh-cn.md) 或 [ACE-Step 1.5](ace-step_zh-cn.md)；见下方音频表。 |
 | 已经选定模型，需要文件 | [模型下载](../../MODEL_DOWNLOADS_zh-cn.md)与该模型卡片；按卡片核对量化、内存及伴随文件。 |
@@ -34,20 +34,21 @@
 | [Gemma 4](gemma4_zh-cn.md) | 文本、图像、视频、音频 | 文本 | 条件支持：媒体输入需要匹配投影器。可从 E4B Q8_0 原生 GGML 路径开始。 |
 | [Qwen 3.5 / 3.6 / 3.8 27B](qwen35_zh-cn.md) | 文本、图像、视频 | 文本 | 条件支持：NextN 需要保留草稿块的 GGUF；核对变体与后端。 |
 | [Qwen3-VL](qwen3vl_zh-cn.md) | 文本、图像、视频 | 文本 | 条件支持：媒体输入需要匹配的投影器（含 DeepStack 合并器）；媒体提示以整图前向运行。 |
-| [Qwen4-35B-A3B](qwen4_zh-cn.md) | 文本、图像、采样视频 | 文本 | 提供 Metal UD-Q4_K_XL 与 CUDA UD-IQ4_XS 的固定版本 GGUF 预设，可用 `--spec` 启用内嵌 NextN MTP。卡片也说明了 Hugging Face BF16 和 ModelOpt NVFP4 Safetensors 的直接加载方式。 |
+| [Qwen4-35B-A3B](qwen4_zh-cn.md) | 文本、图像、采样视频 | 文本 | Metal 预设配置了 DFlash2。CUDA 基础预设默认普通解码，可选内嵌 MTP（`--spec`）或 DFlash2。也可加载本地 BF16 与 ModelOpt NVFP4 Safetensors。 |
 | [Qwen 3.8 Flash Next](qwen38-flash-next_zh-cn.md) | 文本、图像、视频 | 文本 | 条件支持：内存放置、张量并行及独立 MTP 头取决于量化与后端。 |
 | [Bonsai2 27B](bonsai2_zh-cn.md) | 文本；图像需投影器 | 文本 | 条件支持：仅单设备 GGML。已记录的 Metal 与有限 CPU 检查不能覆盖其他设备。 |
 | [GPT OSS](gptoss_zh-cn.md) | 文本 | 文本 | 已实现：显式思考模式与工具。投机解码使用 n-gram 草稿或独立的 gpt-oss-20b DFlash 块级草稿器；后端与缓存要求见卡片。 |
 | [Nemotron-H / Omni](nemotron_zh-cn.md) | 文本；Omni 图像；有条件的音频 | 文本 | 条件支持：音频需要公开 GGUF 未附带的 Parakeet 伴随文件。投机解码使用 n-gram 草稿、Nemotron 3.5 MTP 头或 Lightning 的 DFlash / DSpark 块级草稿器。 |
 | [Mistral 3](mistral3_zh-cn.md) | 文本、图像 | 文本 | 不支持：显式思考模式与工具。验证范围以具体检查点与后端为准。 |
-| [Hunyuan Dense](hunyuan-dense_zh-cn.md) | 文本 | 文本 | 已实现：单设备文本路径；不支持工具、张量并行与层切分。 |
+| [Hunyuan Dense](hunyuan-dense_zh-cn.md) | 文本 | 文本 | 仅文本，不支持工具。张量并行、按层切分和混合放置已在模拟设备上检查。 |
+| [Inkling 2 Mini](inkling2_zh-cn.md) | 文本，配投影器可输入图像 | 文本 | 单设备循环 MoE，支持思考与工具调用。可选 DSpark 或 DFlash2 草稿模型。 |
 | [Raon-1 nano](raon_zh-cn.md) | 文本 | 文本 | 已实现：在 `cpu` 与各 GGML 后端上以整模型前向图运行，单设备或 `--layer-split N` 阶段；Q8_0 已在 `ggml_cuda`、`ggml_cpu` 与 `cpu` 上对照 Transformers 验证。 |
 | [LFM3 / LFM3-Omni](lfm3_zh-cn.md) | 文本；Omni 借助投影器输入图像、视频、音频 | 文本；Omni 可输出语音（TTS 与语音聊天回复） | 有条件：聊天协议与 Omni 的图像、视频、音频输入已与 llama.cpp 端到端核对（Metal、MLX、CPU 路径，以及 NVIDIA A40 上的 ggml_cuda、直连 CUDA 与 ggml_vulkan；文本服务的场景也在 RTX PRO 4500 上运行）。NVFP4 配置的 FP4 张量核心路径（Blackwell）已在这块 RTX PRO 4500（sm_120）上运行。 |
-| [GLM 5.x](glm_zh-cn.md) | 文本；仅 5.3-Flash 支持图像 | 文本 | 条件支持：5.2/5.3 仅文本。NextN 不支持启用张量并行的运行；CPU 参考路径有数值限制。 |
-| [DeepSeek V4.1 Flash 1214](deepseek41_zh-cn.md#运行-1214-预设) | 文本；有条件的图像与视频 | 文本 | 路由 MoE TP 与 DSpark 为实验性功能。1214 的完整权重推理尚待验证。 |
+| [GLM 5.x](glm_zh-cn.md) | 文本；仅 5.3-Flash 支持图像 | 文本 | GLM-5.2 与 5.3 使用 `glm-dsa`，启用张量并行时不能用 NextN。GLM-5.3-Flash 使用共享解码器，支持可选 NextN、混合放置与 `ggml_cuda` 多节点。 |
+| [DeepSeek V4.1 Flash 1214](deepseek41_zh-cn.md#运行-1214-预设) | 文本，配投影器可输入图像和视频 | 文本 | A40 实测覆盖 CUDA 张量并行和按层切分，以及 Vulkan 专家分层。预设包含 Q8_0 DSpark 草稿模型。 |
 | [Muse Spark](muse-spark_zh-cn.md) | 文本；图像需 Spark 投影器 | 文本 | 条件支持：需要多 GPU 或大容量主机内存。已记录 CUDA 测量不能覆盖所有后端；不支持音频。 |
 | [MiniMax-M3.1-Flash](minimax-m3_zh-cn.md) | 文本；图像需自行转换的投影器 | 文本 | 条件支持：需要 `ggml_cuda` 与多张 GPU（UD-Q4_K_XL 为 232 GiB）；投影器与 DSpark 草稿器需自行转换。已记录的 8x A40 测量不能覆盖其他后端；不支持音频。 |
-| [Muse-Glimmer](muse-glimmer_zh-cn.md)（1.0、1.5） | 文本、图像；1.5 支持视频 | 文本 | 条件支持：图像需投影器，工具使用 ATEM，可选投机解码需独立 DFlash 草稿器；核对后端限制。 |
+| [Muse-Glimmer](muse-glimmer_zh-cn.md)（1.0、1.5） | 文本、图像，1.5 支持视频 | 文本 | [1.5 预设](../../config/muse-glimmer-1.5-30b.json)包含配套的投影器与 DFlash2 草稿模型。两个版本都支持 ATEM 工具调用和连续批处理。 |
 | [DiffusionGemma](diffusiongemma_zh-cn.md) | 文本、图像 | 文本 | 不支持：聊天音频、video_url 与工具。Web UI 视频以抽取图像提供。 |
 | [Jev (DiffusionGemma)](jev_zh-cn.md) | 文本、图像、抽取的文档 / 帧 / 转录 | 类型化决策 | 条件支持：抽样视频帧及已配置 ASR 的转录；核对导入与概率语义限制。 |
 
@@ -59,7 +60,7 @@ DeepSeek 1017 的默认 YOCO prefill 是近似计算；选择精确设置前请�
 |---|---|---|---|
 | [Qwen-Image-2.1](qwenimage21_zh-cn.md) | 文本、可选参考 / 蒙版图像 | 图像 / 图像编辑 | 条件支持：匹配编码器 / VAE 与采样配方；组件验证覆盖随后端变化。 |
 | [LTX 2.5 Distilled](ltx-2.5_zh-cn.md) | 文本、图像关键帧；可选身份参考图 | 视频 + 48 kHz 立体声 | 实验性：使用当前两阶段配方与伴随模型；不支持 Vulkan；多 GPU 为 `cuda` 上的 `--layer-split N`（去噪器整块阶段）或 `--tp N`（去噪器块张量并行切分）。 |
-| [MiniMax-H3-Image](minimax-h3-image_zh-cn.md) | 文本 | 图像，约 4 至 20 MP | 条件支持：ggml 后端（已在 `ggml_cuda` 上实测），以及 `cuda` 上的文生图（支持 `--tp` 与 `--layer-split`，GPU 验证待完成）；6 步蒸馏、guidance 1。 |
+| [MiniMax-H3-Image](minimax-h3-image_zh-cn.md) | 文本、最多 16 张参考图、可选编辑遮罩 | 图像生成与编辑，约 4 至 20 MP | 已在 `ggml_cuda`、`ggml_metal` 和直接 `cuda`（含双卡）上使用真实权重实测。使用前请阅读许可说明。 |
 | [MiniMax-H3](minimax-h3_zh-cn.md) | 文本、关键帧或由检查点决定的参考媒体 | 视频 + 32 kHz 立体声 | 条件支持：FL2VA / Ref2VA 是不同检查点。组件门控与完整生成验证范围不同。 |
 | [Wan 2.1 / 2.2](wan_zh-cn.md) | 文本；图像取决于变体 | 视频（无音频） | 条件支持：按变体匹配编码器 / VAE、采样器与步数；不支持多 GPU。 |
 

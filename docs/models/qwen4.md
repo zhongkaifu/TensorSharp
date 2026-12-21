@@ -673,6 +673,13 @@ recognizes Qwen4's template separately from Flash Next's. It uses compact
 `role: "tool"` turns and preserves prior assistant reasoning as the template
 specifies.
 
+On `/v1/chat/completions`, setting `tool_choice` to `"required"` or a named
+function activates the [XML tool grammar](../../TensorSharp.Server/ProtocolAdapters/OpenAIChatAdapter.QwenXmlTools.cs).
+It restricts calls to the client's declared functions from the first token with
+thinking off, or after `</think>` with thinking on. Set `parallel_tool_calls: false`
+to allow a single call. Required calls cannot be combined with `response_format`.
+The adapter identifies Qwen4 by its template so Flash Next is unaffected.
+
 The API accepts `low`, `medium`, `high` and `xhigh` reasoning efforts. For
 Qwen4, `medium` renders as `high`; `xhigh` remains a distinct level. An `off`
 or `none` request asks for thinking off when no explicit thinking switch
@@ -711,8 +718,9 @@ This trades away multi-row target verification and batched target decoding.
 The default fast paths can choose different greedy tokens as prefill chunk
 boundaries and verify widths change.
 
-**Recommendation for the embedded MTP head: keep `--spec` explicit.** Speculative
-decoding stays off unless the request asks for it. Add `--spec` for single-stream
+**Opt in to embedded MTP with `--spec`.** Loading the Unsloth target directly or
+using the CUDA base preset defaults to plain decoding. The Metal and agent
+presets enable an external DFlash2 drafter when available. Add `--spec` for single-stream
 decoding at low temperature when the GPU has room for the head. On an RTX A5000
 with 24 GB, `ggml_cuda`, the Unsloth `UD-Q4_K_M` package (revision
 `3260a77d6f04ad2a5b227b1915b6a1d148140fad`) ran with every routed expert resident,

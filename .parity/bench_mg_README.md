@@ -1,6 +1,6 @@
 # Muse-Glimmer vs llama.cpp benchmark harness (Linux / RTX PRO 6000)
 
-Files here reproduce the numbers in [`docs/models/muse-glimmer.md` §5](../docs/models/muse-glimmer.md#5-performance),
+Files here reproduce the numbers in [`docs/models/muse-glimmer.md` §5](../docs/models/muse-glimmer.md#earlier-cuda-measurement-rtx-pro-6000-blackwell-2026-08-13),
 measured 2026-08-13 on one RTX PRO 6000 Blackwell with `Muse-Glimmer-30B-Q8_0`.
 
 | File | What it is |

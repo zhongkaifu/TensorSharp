@@ -805,8 +805,7 @@ native whole-model executor described above, both of which refuse a `glm5next` f
   rank keeps its heads' conv and delta-net states), MLA query heads split, the
   routed experts and the dense and shared FFNs split by width; the pooled
   indexer, the hyper-connection mixes, the latent row and the router are
-  replicated on every rank. It runs on `ggml_cuda` and, new for this model, on
-  `--backend cuda` (the previous direct-CUDA engine placed whole layers only).
+  replicated on every rank. It runs on `ggml_cuda`, `ggml_vulkan` and direct `cuda`.
 - **`--tp T --layer-split P`** (the hybrid) runs every stage's layers as per-rank
   graphs over its T GPUs. The previous engine refused every hybrid.
 - **Host experts** (`--n-cpu-moe N`, `--cpu-moe`) also run beside `--tp`, where

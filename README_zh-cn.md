@@ -19,8 +19,9 @@
 
 - **本地模型，多种入口。** 同一引擎用于 CLI、浏览器聊天及兼容 Ollama/OpenAI/Anthropic 的 API，支持纯托管 CPU 与原生加速后端。
 - **文本与多模态模型。** 支持稠密与 MoE GGUF 模型、推理、图像 / 音频输入和文档问答。各模型家族的能力见[支持的模型](docs/supported_models_zh-cn.md)。
-- **Qwen4 支持。** Qwen4-35B-A3B 支持 GGUF，也可直接加载本地 Hugging Face Safetensors 快照中的 BF16 或 ModelOpt NVFP4 文本权重。详见[模型下载、CLI / 服务端用法与验证范围](docs/models/qwen4_zh-cn.md)。
-- **嵌入与媒体生成。** [EmbeddingGemma 2](docs/embeddings_zh-cn.md) 提供文本 / 代码嵌入及可选的图像、音频和视频输入；[Qwen-Image-2.1 与 Turbo](docs/models/qwenimage21_zh-cn.md) 支持图像生成与蒙版编辑；[MiniMax-H3-Image](docs/models/minimax-h3-image_zh-cn.md)支持最高约 16 MP 的文生图；[LTX 2.5 Distilled](docs/models/ltx-2.5_zh-cn.md)（48 kHz）与 [MiniMax-H3](docs/models/minimax-h3_zh-cn.md)（32 kHz）支持视频与立体声音频联合生成。
+- **[Muse-Glimmer 1.5 30B](docs/models/muse-glimmer_zh-cn.md)。** [INT4 预设](config/muse-glimmer-1.5-30b.json)配套图像与视频投影器、DFlash 2 草稿模型。可查看 [M5 Pro 和 RTX A5000 上的速度与质量对比](docs/perf/muse-glimmer-1.5-comparison_zh-cn.md)。
+- **[Qwen4-35B-A3B](docs/models/qwen4_zh-cn.md)。** 支持 GGUF 和本地 Hugging Face BF16 或 ModelOpt NVFP4 文本权重。Metal 预设自带 DFlash2。CUDA 基础预设默认普通解码，添加 `--spec` 可启用内嵌 MTP。
+- **嵌入与媒体生成。** [EmbeddingGemma 2](docs/embeddings_zh-cn.md) 提供文本 / 代码嵌入及可选的图像、音频和视频输入；[Qwen-Image-2.1 与 Turbo](docs/models/qwenimage21_zh-cn.md) 支持图像生成与蒙版编辑；[MiniMax-H3-Image](docs/models/minimax-h3-image_zh-cn.md)支持约 4–20 MP 的图像生成与编辑；[LTX 2.5 Distilled](docs/models/ltx-2.5_zh-cn.md)（48 kHz）与 [MiniMax-H3](docs/models/minimax-h3_zh-cn.md)（32 kHz）支持视频与立体声音频联合生成。
 - **高效服务。** 连续批处理与分页、Radix 前缀共享 KV 缓存默认开启；支持的模型还可使用投机解码与多 GPU 放置。详见[功能说明](FEATURES_zh-cn.md)。
 - **可选的 OpenTelemetry 遥测。** 服务端与 CLI 可以导出聊天、嵌入、工具调用、模型加载、图像与视频生成以及 Video Studio 任务的 trace、指标和日志，通过 OTLP 发送，或直接发往 Azure Application Insights。默认关闭；除非显式开启，提示词与输出都不会进入导出数据。详见[遥测](USAGE_zh-cn.md#遥测opentelemetry)与[现成的后端示例](examples/opentelemetry/README.md)（英文）。
 - **Agent Skills 与代码工具。** `TensorSharp.AgentHost` 提供文件、shell 和文档工作流。[17 个随附技能](docs/agent_skills.md)（英文）涵盖研究、文档、TDD、设计访谈与交接；开启联网后，`find-skills` 可搜索、检查并安装更多技能。服务端与 TensorAgent 聊天还支持[有界子智能体委派](docs/multi_agent.md)（英文），子智能体拥有私有工作区并默认只读。
@@ -46,7 +47,7 @@
 
 ### TensorSharp CLI 与服务端
 
-[Releases 页面](https://github.com/zhongkaifu/TensorSharp/releases)提供自包含的 Windows x64（CPU/CUDA）、Linux x64（CPU/CUDA）与 macOS arm64 CLI / Server 归档。
+[正式版 v2026.12.09](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.09) 提供 Windows x64、Linux x64（均有 CPU / CUDA 包）、macOS arm64 以及实验性的 Linux arm64 GB10 版 CLI 和服务端。以下示例使用 `main` 源码。新版模型预设和后端自动选择等变化见[项目状态](docs/PROJECT_STATUS_zh-cn.md)。
 
 从源码构建需要完整的 **.NET 11 SDK**（[各平台安装方法](docs/getting_started_zh-cn.md#安装与首次运行)）、`git`、`curl`、[CMake](https://cmake.org/download/) 3.20+，以及所选 GPU 的工具链。然后运行已验证的 [Gemma 4 E4B](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/blob/main/gemma-4-E4B-it-Q8_0.gguf) 模型（7.48 GiB）。在 Windows + NVIDIA GPU 上（PowerShell）：
 
@@ -56,24 +57,28 @@ New-Item -ItemType Directory -Force models | Out-Null
 curl.exe -L --fail "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q8_0.gguf?download=true" -o models\gemma-4-E4B-it-Q8_0.gguf
 '用一句话回答：TensorSharp 是什么？' | Set-Content prompt.txt
 $env:TENSORSHARP_GGML_NATIVE_ENABLE_CUDA = 'ON'
-dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- --model models\gemma-4-E4B-it-Q8_0.gguf --input prompt.txt --max-tokens 128 --backend ggml_cuda
+dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- --model models\gemma-4-E4B-it-Q8_0.gguf --input prompt.txt --max-tokens 128
 ```
 
-在其他机器上换用对应后端（见[选择后端](#选择后端)）：
+按平台设置构建选项（见[选择后端](#选择后端)）。
 
-- **macOS（Apple Silicon）：** 去掉 CUDA 环境变量，使用 `--backend ggml_metal`。
-- **Linux + NVIDIA：** 在 `dotnet run` 前加 `TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON`，使用 `--backend ggml_cuda`。
+- **macOS（Apple Silicon）** 可省略 CUDA 环境变量，默认使用 `ggml_metal`。
+- **Linux + NVIDIA** 在每条 `dotnet run` 命令前加 `TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON`。
 - **AMD / Intel / NVIDIA Vulkan：** 设置 `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON`，使用 `--backend ggml_vulkan`。
 
 将同一模型作为服务托管：浏览器聊天在 <http://localhost:5000>，另有兼容 Ollama、OpenAI 与 Anthropic 的 API。
 
 ```bash
-dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --backend ggml_cuda --max-tokens 512
+dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --max-tokens 512
 ```
 
 > 服务端监听 `0.0.0.0:5000`，没有内置鉴权或 TLS——请置于防火墙之后，或使用带鉴权的 HTTPS 反向代理。
 
 ### 选择后端
+
+在当前源码中，未指定后端时，CLI 和服务端在 macOS 上选择 `ggml_metal`。Windows 和 Linux 上，构建包含 CUDA 且驱动检测到兼容设备时选择 `ggml_cuda`，否则选择 `ggml_cpu`。启动日志会显示选择结果。Vulkan 需显式指定。
+
+示例中的 `--max-tokens` 限制生成长度。普通文本生成未设置上限时，可持续到模型结束回答或上下文用满。`--max-context` 限制提示词与回答共用的窗口，指定的窗口放不下时会加载失败。
 
 | 你的硬件 | 后端 |
 |---|---|
@@ -95,11 +100,11 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
 | **macOS 14+，Apple Silicon** | `tensoragent-desktop-<version>-osx-arm64.dmg`：打开并把 TensorAgent 拖到“应用程序”。也提供 PKG 安装程序和 ZIP。 |
 | **Windows x64** | `tensoragent-desktop-<version>-win-x64-cpu.msi`，兼容 NVIDIA GPU / 驱动时选择 `win-x64-cuda.msi`：安装后从“开始”打开 TensorAgent。也提供 ZIP。 |
 
-应用包含 .NET 运行库与原生引擎；Windows 如缺少 [WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)，需另外安装。Python / Node 是技能所需的可选工具。当前内置模型至少需要 **12 GB 系统内存**，权重在应用内另外下载。打开 **☰ → 模型 → 下载 → 使用**，即可输入消息。[桌面版用户指南](docs/tensoragent_desktop_zh-cn.md)包含安装包校验、未签名应用提示、首次配置、附件、技能、更新与故障排查。历史发布可能没有桌面资源，需等待更新后的工作流运行发布；iPhone / iPad 仍使用[源码构建](TensorAgent/README.md#build-and-run)。
+应用包含 .NET 运行库与原生引擎；Windows 如缺少 [WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)，需另外安装。Python / Node 是技能所需的可选工具。当前内置模型至少需要 **12 GB 系统内存**，权重在应用内另外下载。打开 **☰ → 模型 → 下载 → 使用**，即可输入消息。[桌面版用户指南](docs/tensoragent_desktop_zh-cn.md)包含安装包校验、未签名应用提示、首次配置、附件、技能、更新与故障排查。iPhone / iPad 仍使用[源码构建](TensorAgent/README.md#build-and-run)。
 
 ## 支持的模型家族一览
 
-- **文本、推理与多模态 LLM：** [Qwen4-35B-A3B](docs/models/qwen4_zh-cn.md)、[DeepSeek V4.1 Flash](docs/models/deepseek41_zh-cn.md)、[GLM 5.x](docs/models/glm_zh-cn.md)、[Gemma 4](docs/models/gemma4_zh-cn.md)、[Qwen 3.5 / 3.6 / 3.8 27B](docs/models/qwen35_zh-cn.md)、[Qwen 3.8 Flash Next](docs/models/qwen38-flash-next_zh-cn.md)、[Bonsai2](docs/models/bonsai2_zh-cn.md)（Qwen 家族）、[GPT OSS](docs/models/gptoss_zh-cn.md)、[Nemotron-H](docs/models/nemotron_zh-cn.md)、[Mistral 3](docs/models/mistral3_zh-cn.md)、[Hunyuan Dense](docs/models/hunyuan-dense_zh-cn.md)、[Raon-1 nano](docs/models/raon_zh-cn.md)、[LFM3 / LFM3-Omni](docs/models/lfm3_zh-cn.md)、[Muse-Glimmer](docs/models/muse-glimmer_zh-cn.md)、[Muse Spark](docs/models/muse-spark_zh-cn.md)（816B MoE，多 GPU）与 [MiniMax-M3.1-Flash](docs/models/minimax-m3_zh-cn.md)（428B MoE，多 GPU）。
+- **文本、推理与多模态 LLM：** [Qwen4-35B-A3B](docs/models/qwen4_zh-cn.md)、[DeepSeek V4.1 Flash 1214](docs/models/deepseek41_zh-cn.md)、[GLM 5.x（含 5.3-Flash）](docs/models/glm_zh-cn.md)、[Gemma 4](docs/models/gemma4_zh-cn.md)、[Qwen3-VL](docs/models/qwen3vl_zh-cn.md)、[Qwen 3.5 / 3.6 / 3.8 27B](docs/models/qwen35_zh-cn.md)、[Qwen 3.8 Flash Next](docs/models/qwen38-flash-next_zh-cn.md)、[Bonsai2](docs/models/bonsai2_zh-cn.md)（Qwen 家族）、[GPT OSS](docs/models/gptoss_zh-cn.md)、[Nemotron-H](docs/models/nemotron_zh-cn.md)、[Mistral 3](docs/models/mistral3_zh-cn.md)、[Hunyuan Dense](docs/models/hunyuan-dense_zh-cn.md)、[Inkling 2 Mini](docs/models/inkling2_zh-cn.md)、[Raon-1 nano](docs/models/raon_zh-cn.md)、[LFM3 / LFM3-Omni](docs/models/lfm3_zh-cn.md)、[Muse-Glimmer 1.0 / 1.5](docs/models/muse-glimmer_zh-cn.md)、[Muse Spark](docs/models/muse-spark_zh-cn.md)（816B MoE，多 GPU）与 [MiniMax-M3.1-Flash](docs/models/minimax-m3_zh-cn.md)（428B MoE，多 GPU）。
 - **文本扩散：** [DiffusionGemma](docs/models/diffusiongemma_zh-cn.md)，包含 `/v1/systemone` 上的 [Jev 类型化判定](docs/models/jev_zh-cn.md)（支持文本、图像、上传文档、抽样视频帧，以及通过已配置 ASR 配套服务得到的语音转录）。
 - **图像生成/编辑与视频生成：** [Qwen-Image-2.1](docs/models/qwenimage21_zh-cn.md)、[MiniMax-H3-Image](docs/models/minimax-h3-image_zh-cn.md)、[LTX 2.5 Distilled（视频 + 48 kHz 立体声音频）](docs/models/ltx-2.5_zh-cn.md)、[MiniMax-H3（视频 + 立体声音频）](docs/models/minimax-h3_zh-cn.md) 与 [Wan 2.1 / 2.2](docs/models/wan_zh-cn.md)。
 - **嵌入：** [EmbeddingGemma 2](docs/embeddings_zh-cn.md)，包括文本 / 代码及可选的图像、音频、视频输入；以及 Snowflake Arctic Embed L v2.0、all-MiniLM-L6-v2 等 BERT / XLM-R 编码器。
@@ -107,7 +112,7 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
 
 各模型的后端、模态、功能支持与验证覆盖范围不同，详见[支持的模型](docs/supported_models_zh-cn.md)各表、[模型卡片](docs/models/README_zh-cn.md)及[嵌入指南](docs/embeddings_zh-cn.md)。
 
-TensorAgent 当前目录包含 44 个条目，按可搜索的模型家族分组，并支持内存档位与已下载过滤；其中包括 48 GB 档位的 Qwen4-35B-A3B、实验性 48 GB 内存档位的 LTX 2.5 Distilled、4 位和 8 位 Qwen-Image-2.1 Turbo、十四款图像 LoRA 插件，以及两个 MiniMax-H3 Turbo 提速插件。扩展目录包含实验性条目，其内存档位与应用 / 设备行为尚未全部实测。Qwen3.8 Flash Next 使用 SSD 支持的权重路径；Q2 包已在 48 GB Mac 上测量，IQ1_M 另有 Windows 目录宿主验证。多 GPU 的 `--layer-split` 与 `--tp` 是独立选项，支持范围和性能取决于架构与量化格式。验证范围见 [TensorAgent 说明](TensorAgent/README.md#what-has-not-been-verified)（英文）与模型卡片。更新后的 Release Binaries 工作流会在新发布中提供桌面安装包，历史发布可能不包含这些资源。
+TensorAgent 的[内置目录](TensorAgent/README.md)可按模型家族、内存档位和下载状态筛选。当前源码包含 44 项，其中 Muse-Glimmer 1.5 属于 32 GB 档，Qwen4-35B-A3B 和实验性的 LTX 2.5 Distilled 属于 48 GB 档。内存档位用于筛选，实际运行还取决于设备和后端。详见[验证范围](TensorAgent/README.md#what-has-not-been-verified)。
 
 ## 实际运行效果
 
@@ -128,6 +133,8 @@ TensorAgent 当前目录包含 44 个条目，按可搜索的模型家族分组�
 
 ## 文档
 
+[文档导航](docs/README_zh-cn.md) · [在线文档](https://tensorsharp.ai/index_zh-cn.html) · [性能数据与测试条件](docs/benchmarks_zh-cn.md)
+
 初次使用？上面几节足以让你跑起来。其余均为详细参考：
 
 | 文档 | 内容 |
@@ -137,7 +144,7 @@ TensorAgent 当前目录包含 44 个条目，按可搜索的模型家族分组�
 | [快速上手指南](docs/getting_started_zh-cn.md) | 完整的首次运行指南：各平台的 .NET SDK、所有后端、多 GPU 与多节点运行、NVIDIA DGX Spark、嵌入服务、后端选择与提速 |
 | [支持的模型](docs/supported_models_zh-cn.md) | 已实现的模型家族与实际验证范围：示例 GGUF、模态、思维链、工具与投机解码 |
 | [实际运行截图](docs/showcase_zh-cn.md) | CLI、Web UI，以及 iPhone 与 Mac 上的 TensorAgent 的实际运行截图，及每次运行做了什么 |
-| [模型下载](MODEL_DOWNLOADS_zh-cn.md) | 各模型 `huggingface-cli` 下载 + 运行速查（量化档位、投影器、伴随文件） |
+| [模型下载](MODEL_DOWNLOADS_zh-cn.md) | 各模型的 `hf download` 和启动命令，含量化选项、投影器和配套文件 |
 | [使用方法](USAGE_zh-cn.md) | 完整 CLI 参考（选项、交互式 REPL、JSONL 批处理）、服务端托管、日志、HTTP API 示例、后端与环境变量矩阵 |
 | [功能特性](FEATURES_zh-cn.md) | 连续批处理、投机解码、工具调用、思维链、多模态、MoE、KV 编解码等深入说明 |
 | [配置文件](config/README.md) | 把参数写进可复用的 JSON 文件，支持 `${变量}` 与模型自动下载 |
@@ -161,13 +168,13 @@ TensorAgent 当前目录包含 44 个条目，按可搜索的模型家族分组�
 
 | 范围 | 当前情况 |
 |---|---|
-| 模型 | 十余个自回归家族，另有文本扩散、图像生成与编辑，以及带音频的视频生成。见[支持的模型](docs/supported_models_zh-cn.md)。 |
+| 模型 | 文本与多模态对话、嵌入、文本扩散、图像与视频生成、语音识别、语音合成与音乐生成。见[支持的模型](docs/supported_models_zh-cn.md)。 |
 | 推理宿主 | CLI、Web UI、兼容 Ollama、OpenAI 与 Anthropic 的 API，以及 iPhone、iPad、Mac 和 Windows 上的 TensorAgent 应用。发布工作流打包 Mac / Windows 桌面版，历史发布可能没有对应资源；iPhone / iPad 使用源码构建。 |
 | 后端 | 纯 C# CPU、Direct CUDA/cuBLAS、MLX Metal，以及 GGML CPU/Metal/CUDA/Vulkan，各架构另有例外。 |
 | 服务能力 | 带共享前缀缓存的连续批处理、投机解码、张量并行、结构化输出与工具调用。 |
 | 智能体能力 | Agent Skills、沙箱化的文件与 shell 工具，以及有界的子智能体。见 [Agent Skills](docs/agent_skills.md)（英文）与[多智能体](docs/multi_agent.md)（英文）。 |
 | 知识库 | 本地文档、数据集与媒体集合；TensorAgent 支持目录和已保存聊天导入、每聊天作用域、词法 / 可选语义检索、来源预览与完整数据集智能体工具。媒体提取与 OCR 有明确的覆盖边界。见[个人知识库](docs/knowledge-system_zh-cn.md)。 |
-| TensorAgent | 41 项目录条目，支持家族搜索与过滤；保存聊天与产物、个人知识库、生成中追加指令、蒙版编辑、8 步 Turbo、十四款图像 LoRA 与两个 MiniMax-H3 Turbo 插件、八种界面语言和持久保存的文本轮次统计。扩展目录条目仍属实验性；iOS 媒体生成及 Windows 图像 / 音频 / 视频生成仍未验证。 |
+| TensorAgent | 支持八种界面语言、聊天与产物保存、生成中追加指令、图像局部编辑和视频项目。iOS 媒体生成及 Windows 图像、音频和视频生成仍未验证。 |
 
 逐项细节（哪个架构跑在哪个后端上、各家族分别支持哪些特性，以及已知限制）见[状态矩阵](docs/PROJECT_STATUS_zh-cn.md#状态矩阵)。
 

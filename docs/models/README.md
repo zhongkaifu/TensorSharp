@@ -11,7 +11,7 @@ Start with the output you need, then check the model's inputs, weights and backe
 | Run a first local text model | [Getting started](../getting_started.md) → [Gemma 4 E4B native-GGML lane](gemma4.md#verified-gemma-4-e4b-native-ggml-fast-path); add the matching projector for media input. |
 | Use images, documents or tools in a chat | Choose a text family below, then check its modality, tool-protocol and backend limits. |
 | Search text, code or media | [Embedding guide](../embeddings.md): Snowflake, MiniLM and EmbeddingGemma 2 output vectors; media support depends on the encoder. |
-| Generate or edit images | [Qwen-Image-2.1](qwenimage21.md), with its matching files and sampling recipe; [MiniMax-H3-Image](minimax-h3-image.md) for text to image up to ~16 MP. |
+| Generate or edit images | [Qwen-Image-2.1](qwenimage21.md) or [MiniMax-H3-Image](minimax-h3-image.md). Check the model card for reference formats and licensing. |
 | Generate video, with or without audio | [LTX 2.5](ltx-2.5.md), [MiniMax-H3](minimax-h3.md) or [Wan](wan.md); compare the outputs below. |
 | Transcribe speech, speak text, or make music | [Whisper](whisper.md), [Kokoro](kokoro.md) or [ACE-Step 1.5](ace-step.md); see the audio table below. |
 | Get files for a model you have chosen | [Model downloads](../../MODEL_DOWNLOADS.md) and its card; check the named quantization, memory and companion files. |
@@ -34,20 +34,21 @@ Media in the input column is content the model receives; the output column disti
 | [Gemma 4](gemma4.md) | Text, image, video, audio | Text | Conditional: matching projector for media. Start with the E4B Q8_0 native-GGML lane. |
 | [Qwen 3.5 / 3.6 / 3.8 27B](qwen35.md) | Text, image, video | Text | Conditional: NextN needs a GGUF retaining its draft block; check variant and backend. |
 | [Qwen3-VL](qwen3vl.md) | Text, image, video | Text | Conditional: media needs the matching projector (with its DeepStack mergers); media prompts run as whole-forward graphs. |
-| [Qwen4-35B-A3B](qwen4.md) | Text, image, sampled video | Text | GGUF presets for Metal UD-Q4_K_XL and CUDA UD-IQ4_XS, with embedded NextN MTP (`--spec`). The card also covers direct loading of Hugging Face BF16 and ModelOpt NVFP4 Safetensors. |
+| [Qwen4-35B-A3B](qwen4.md) | Text, image, sampled video | Text | The Metal preset requests DFlash2. The CUDA base preset defaults to plain decode, with optional embedded MTP (`--spec`) or DFlash2. Local BF16 and ModelOpt NVFP4 Safetensors also load. |
 | [Qwen 3.8 Flash Next](qwen38-flash-next.md) | Text, image, video | Text | Conditional: memory placement, tensor parallelism and the separate MTP head depend on quantization/backend. |
 | [Bonsai2 27B](bonsai2.md) | Text, image with projector | Text | Conditional: single-device GGML only. Recorded Metal and bounded CPU checks do not qualify other devices. |
 | [GPT OSS](gptoss.md) | Text | Text | Implemented: thinking mode and tools. Speculation uses n-gram drafts or the separate gpt-oss-20b DFlash block drafter; check the card for backend and cache requirements. |
 | [Nemotron-H / Omni](nemotron.md) | Text; image on Omni; conditional audio | Text | Conditional: audio needs a Parakeet companion absent from public GGUFs. Speculation uses n-gram drafts, the Nemotron 3.5 MTP head or the Lightning DFlash / DSpark block drafters. |
 | [Mistral 3](mistral3.md) | Text, image | Text | Unsupported: explicit thinking mode and tools. Check the named checkpoint/backend coverage. |
-| [Hunyuan Dense](hunyuan-dense.md) | Text | Text | Implemented: single-device text path; tools, tensor parallelism and layer split are unsupported. |
+| [Hunyuan Dense](hunyuan-dense.md) | Text | Text | Text only, no tools. Tensor parallelism, layer split and hybrid placement have simulated-device checks. |
+| [Inkling 2 Mini](inkling2.md) | Text, image with projector | Text | Single-device looped MoE with reasoning and tools. Optional DSpark or DFlash2 drafter. |
 | [Raon-1 nano](raon.md) | Text | Text | Implemented: whole-forward graphs on `cpu` and the GGML backends, on one device or `--layer-split N` stages; Q8_0 checked against Transformers on `ggml_cuda`, `ggml_cpu` and `cpu`. |
 | [LFM3 / LFM3-Omni](lfm3.md) | Text; image, video, audio on Omni with its projector | Text; speech on Omni (TTS and spoken chat replies) | Conditional: the chat protocol and Omni image, video and audio input are checked against llama.cpp end to end (Metal, MLX, the CPU lanes, and ggml_cuda, direct CUDA and ggml_vulkan on an NVIDIA A40; the text server's scenarios also on an RTX PRO 4500). The NVFP4 config's FP4 tensor-core route (Blackwell) ran on that RTX PRO 4500 (sm_120). |
-| [GLM 5.x](glm.md) | Text; image only on 5.3-Flash | Text | Conditional: 5.2/5.3 are text-only. NextN excludes active tensor parallelism; the CPU reference has numerical limits. |
-| [DeepSeek V4.1 Flash 1214](deepseek41.md#run-the-1214-preset) | Text; conditional image/video | Text | Experimental routed-MoE TP and DSpark. Full-weight 1214 inference is unverified. |
+| [GLM 5.x](glm.md) | Text; image only on 5.3-Flash | Text | GLM-5.2/5.3 use `glm-dsa`, where NextN excludes active TP. GLM-5.3-Flash uses the shared decoder with optional NextN, hybrid placement and multi-node `ggml_cuda`. |
+| [DeepSeek V4.1 Flash 1214](deepseek41.md#run-the-1214-preset) | Text, image/video with projector | Text | A40 checks cover CUDA tensor parallelism and layer split, and Vulkan expert tiers. The preset includes the Q8_0 DSpark drafter. |
 | [Muse Spark](muse-spark.md) | Text, image with Spark projector | Text | Conditional: multi-GPU or large host memory. Recorded CUDA measurements do not qualify every backend; audio is unsupported. |
 | [MiniMax-M3.1-Flash](minimax-m3.md) | Text, image with a converted projector | Text | Conditional: `ggml_cuda` and several GPUs (232 GiB UD-Q4_K_XL); the projector and DSpark drafter must be converted. Recorded 8x A40 measurements do not qualify other backends; audio is unsupported. |
-| [Muse-Glimmer](muse-glimmer.md) (1.0, 1.5) | Text, image; video with 1.5 | Text | Conditional: projector for images, ATEM for tools, separate DFlash drafter for optional speculation; check backend limits. |
+| [Muse-Glimmer](muse-glimmer.md) (1.0, 1.5) | Text, images and, on 1.5, video | Text | The [1.5 preset](../../config/muse-glimmer-1.5-30b.json) includes the matching projector and DFlash2 drafter. Both versions support ATEM tools and continuous batching. |
 | [DiffusionGemma](diffusiongemma.md) | Text, image | Text | Unsupported: chat audio, video_url and tools. Web UI video is supplied as sampled images. |
 | [Jev (DiffusionGemma)](jev.md) | Text, images, extracted documents/frames/transcripts | Typed decisions | Conditional: sampled video and configured ASR transcripts; see ingestion and probability limits. |
 
@@ -58,7 +59,7 @@ DeepSeek 1017 defaults to approximate YOCO prefill; read its [quality and benchm
 | Family / card | Inputs | Output / task | Conditions and evidence |
 |---|---|---|---|
 | [Qwen-Image-2.1](qwenimage21.md) | Text, optional reference/mask images | Images / image edits | Conditional: matching encoder/VAE and sampling recipe; component coverage varies by backend. |
-| [MiniMax-H3-Image](minimax-h3-image.md) | Text | Images, ~4 to 20 MP | Conditional: ggml backends (`ggml_cuda` measured), and text to image on `cuda` with `--tp` and `--layer-split` (GPU validation pending); six distilled steps, guidance 1. |
+| [MiniMax-H3-Image](minimax-h3-image.md) | Text, up to 16 references, optional edit mask | Images and edits, ~4 to 20 MP | Measured with real weights on `ggml_cuda`, `ggml_metal` and direct `cuda` (including two GPUs). See the license notice before use. |
 | [LTX 2.5 Distilled](ltx-2.5.md) | Text, image keyframes; optional identity sheets | Video + 48 kHz stereo | Experimental: current two-stage recipe and companions; Vulkan is unsupported; multi-GPU is `--layer-split N` (whole-block denoiser stages) or `--tp N` (sharded denoiser blocks) on `cuda`. |
 | [MiniMax-H3](minimax-h3.md) | Text, keyframes or reference media by checkpoint | Video + 32 kHz stereo | Conditional: distinct FL2VA/Ref2VA checkpoints. Component gates and whole-generation coverage differ. |
 | [Wan 2.1 / 2.2](wan.md) | Text, image by variant | Video (no audio) | Conditional: variant-specific encoders/VAE, sampler and step schedule; multi-GPU is unsupported. |

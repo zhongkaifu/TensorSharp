@@ -16,10 +16,21 @@
 <main class="content" id="content">
   <div class="breadcrumb"><a href="index.html">Home</a> › Benchmarks &amp; Testing</div>
   <h1>Benchmarks &amp; Testing</h1>
-  <p class="lede">Recent recorded DeepSeek V4.1 Flash 1017, Muse Spark and MiniMax-M3.1-Flash comparisons, with exact workload and quality limits, plus the correctness test harness.</p>
+  <p class="lede">Compare recorded results for the same model, hardware and workload. Check the build and test conditions before using a number to plan a deployment.</p>
 
-  <h2 id="head-to-head">Latest recorded text comparisons</h2>
-  <p>These selected results cover <strong>DeepSeek V4.1 Flash 1017 on five A40 GPUs</strong>, <strong>Muse Spark on ten A40 GPUs</strong> and <strong>MiniMax-M3.1-Flash on eight A40 GPUs</strong>. Each row keeps its model, quantization, placement, workload and reference mode. The best recorded TensorSharp mode differs by metric; the rows do not form a combined score or establish a speedup for other hardware or models. The DeepSeek and Muse Spark benchmarks were not rerun for this documentation update; the MiniMax-M3.1-Flash runs are from 2026-10-24.</p>
+  <h2 id="head-to-head">Recorded text comparisons</h2>
+  <p><a href="#muse-glimmer-15">Muse-Glimmer 1.5</a> · <a href="#deepseek41">DeepSeek 1017 (retired engine)</a> · <a href="#muse-spark">Muse Spark</a> · <a href="#minimax-m3">MiniMax-M3.1-Flash</a></p>
+
+  <h2 id="muse-glimmer-15">Muse-Glimmer 1.5 30B decode with DFlash 2</h2>
+  <p>On 2026-12-20, all three engines served the same six prompts through the OpenAI chat API with greedy decoding, low reasoning effort and a 512-token reply limit. Rates in tok/s use the median of three runs per prompt, aggregated by total tokens over total decode time.</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Hardware and backend</th><th>TensorSharp</th><th>muse-inference</th><th>llama.cpp</th></tr></thead>
+    <tbody>
+      <tr><td>M5 Pro 48 GB · <code>ggml_metal</code></td><td>44.6</td><td>37.9</td><td>31.0</td></tr>
+      <tr><td>RTX A5000 24 GB · <code>ggml_cuda</code></td><td>113.9</td><td>84.9</td><td>87.8</td></tr>
+    </tbody>
+  </table></div>
+  <p>TensorSharp used upstream ggml 1.3.0 (<code>1b7fc2e96</code>) and the same INT4 GGUFs as llama.cpp. muse-inference used ExecuTorch weights. Draft lengths differed on Mac. The runs predate CUDA suffix drafting and exclude Vulkan, multi-GPU, Windows and iOS. <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/perf/muse-glimmer-1.5-comparison.md">Full results, quality and limits</a> · <a href="models-text.html#muse-glimmer-15">Run the model</a></p>
 
   <h2 id="deepseek41">DeepSeek V4.1 Flash 1017: exact and approximate prefill</h2>
   <p><strong>These rows measure the native engine removed in stage S11.</strong> V4.1 now runs on the shared decoder runtime: on four A40s its <code>--tp 4</code> prefilled 612.8 tok/s at 512 tokens and 696.7 at 4,096 and decoded 37.4 tok/s, against the removed engine's 697.6 / 977.8 / 36.5 on the same machine, with perplexity within 0.1% of it. No llama.cpp comparison has been run on the runtime.</p>

@@ -56,11 +56,12 @@
   <h3 id="ggml">GGML Metal、GGML CUDA 与 GGML Vulkan</h3>
   <p>建立在链接 <a href="https://github.com/ggml-org/ggml" target="_blank" rel="noopener">ggml</a> 的原生 C++ 桥接之上的 GPU 路径。</p>
   <ul>
-    <li><strong>GGML Metal</strong>（<code>ggml_metal</code>，macOS）—— 量化权重经由主机指针缓冲区从 GGUF 文件<em>零拷贝</em>映射进 Metal 命令缓冲，因此常驻内存接近磁盘上的模型大小。</li>
+    <li><strong>GGML Metal</strong>（<code>ggml_metal</code>，macOS）—— 常规量化权重经由主机指针缓冲区从 GGUF 文件<em>零拷贝</em>映射进 Metal 命令缓冲，因此常驻内存接近磁盘上的模型大小。</li>
     <li><strong>GGML CUDA</strong>（<code>ggml_cuda</code>，Windows/Linux + NVIDIA）—— 量化权重在加载时一次性上传到显存，之后释放主机副本。</li>
     <li><strong>GGML Vulkan</strong>（<code>ggml_vulkan</code>，Windows/Linux + AMD/Intel/NVIDIA）—— 与厂商无关的 GPU 路径，支持任何带 Vulkan 1.3 驱动的 GPU，驱动支持时使用 cooperative-matrix（KHR coopmat / NV coopmat2）着色器。权重与 GGML CUDA 一样常驻显存，并复用同样的融合整模型 decode/prefill 图。在多 GPU 主机上（例如同时装有 Intel 集成显卡和 NVIDIA 独立显卡），用 <code>--gpu-device N</code>（或环境变量 <code>TS_GGML_VULKAN_DEVICE</code>）选择设备，用 <code>--list-gpus</code> 列出可见设备。</li>
   </ul>
   <p>三者都在不反量化为 FP32 的情况下运行原生量化 matmul（Q4_K_M、Q8_0 ……），并配有驱动 <code>ggml_flash_attn_ext</code> 的原生分页注意力内核。</p>
+  <p id="grouped-int4"><strong>分组 INT4。</strong><a href="models-text_zh-cn.html#muse-glimmer-15">Muse-Glimmer 1.5</a> 等 GGUF 用 Q4_K 保存每 256 个值一组的 INT4 权重。在支持此功能的 <code>ggml_cuda</code> 和 <code>ggml_metal</code> 设备（包括 M5）上，TensorSharp 加载时会重新打包这些权重，交由自有内核使用 INT8 激活值计算。设 <code>TS_GROUPED_INT4=0</code> 即可使用 ggml 标准的 Q4_K 乘法。</p>
   <p><code>--tp N</code> 选择张量并行，<code>--layer-split N</code> 选择整层放置。Qwen 3.8 Flash Next、DeepSeek V4.1 与 GLM 5.x 在受支持的 GPU 后端上实现本地按层切分，DeepSeek V4.1 与 GLM-5.3-Flash 还可以把两种模式组合为混合放置。未配置两种模式时默认单设备；GLM-5.2 / GLM-5.3（<code>glm-dsa</code>）的张量并行仅限本地。不支持的请求在启动时失败。→ <a href="distributed_zh-cn.html">多 GPU 模式</a></p>
   <div class="callout tip"><div class="ic">⚡</div><p><strong>已验证的 E4B 快路径：</strong>仓库基准已在这些 GGML 原生 GPU 后端上验证 Gemma 4 E4B Q8_0 家族。E4B 的 PLE 与共享 KV 布局会进入融合整模型 prefill/verify 和单图 decode 路径，服务端 N=1 时也会自动选择融合路径。请从 <a href="getting-started_zh-cn.html#e4b-fast-lane">Gemma 4 E4B 指南</a>开始。</p></div>
 
@@ -69,7 +70,7 @@
 
   <h3 id="cuda">直接 CUDA</h3>
   <p><code>--backend cuda</code> 是一条纯 C# 路径，使用 CUDA Driver API、cuBLAS GEMM，以及常见 float32 运算的 PTX 内核（fill、一元/二元/三元、激活、RMSNorm、softmax、RoPE/RoPEEx、SDPA、GQA prefill/decode、因果掩码、gather/concat），外加受支持量化类型的原生量化 matmul/get-rows。未支持的运算在保留张量语义的前提下走 CPU 回退。它也是<a href="advanced_zh-cn.html#mtp">MTP 推测解码</a>能获益的纯 C# 后端。</p>
-  <p>张量并行在支持的 Direct CUDA 与 GGML CUDA / Vulkan 架构上使用 <code>--tp N</code>。整层放置使用 <code>--layer-split N</code>，包括 CUDA 图执行器上的 DeepSeek V4.1 在内，均需架构实现此模式。不支持的模式以及 CPU/MLX 多 GPU 请求在启动时失败。只有支持分布式张量并行的架构才能使用 <code>--tp-node-id</code> / <code>--tp-peers</code>；按层切分仍仅限单节点。</p>
+  <p>单机张量并行与按层切分都需要模型和后端支持。DeepSeek V4.1 在直接 <code>cuda</code> 后端支持单机按层切分，跨节点运行时请使用 <code>ggml_cuda</code>。详见<a href="distributed_zh-cn.html#vs-layer-split">放置选项</a>。</p>
 
   <h3 id="cpu">CPU 后端</h3>
   <ul>
@@ -89,7 +90,7 @@
   <h3 id="deepseek4">DeepSeek V4.1 与 GLM 5.x：稀疏注意力 MoE 结构</h3>
   <p>DeepSeek V4.1 的压缩稀疏注意力 MoE 结构与其他文本家族一样运行于共享解码运行时：<code>--layer-split N</code> <strong>将整层放到 N 张本地 GPU</strong>，<code>--tp N</code> 切分每一层，两者同时使用即混合放置（未配置放置方式时默认单设备）。GLM-5.3-Flash（<code>glm5next</code>）同样如此；GLM-5.2 与 GLM-5.3（<code>glm-dsa</code>）用专属的整模型执行器绕开通用的逐算子前向。DeepSeek V4（<code>deepseek4</code>）已于 2026-12-04 移除，其 GGUF 在加载时会被拒绝。</p>
 
-  <p id="deepseek41"><strong><code>deepseek41</code> 在每个后端上运行，服务后端只有一个。</strong>运行时的图在 <code>ggml_cuda</code>、<code>ggml_metal</code>、<code>ggml_vulkan</code>、<code>ggml_cpu</code>、<code>mlx</code>、<code>cuda</code>（CUDA 图执行器）与 <code>cpu</code> 上运行。<code>ggml_cuda</code> 是服务后端，也是唯一用完整检查点测量过的后端（四张 A40 上 unsloth 的 1017 <code>UD-IQ2_XXS</code>）；TensorSharp 自有的图节点在不修改 ggml 的前提下为它提供精确 F32 注意力与行不变乘积。<code>ggml_cpu</code> 与 <code>cpu</code> 是正确性与可移植性通道。主机专家（<code>--n-cpu-moe</code>）与专家分层在每个 GGML 后端上运行；多节点放置只在 <code>ggml_cuda</code> 上运行。q8_0 / q4_0 KV 缓存会被拒绝，F32 会带提示收窄为 F16。DSpark 草稿器（<code>deepseek41-dspark</code> 或 1017 的 <code>dflash</code> 导出）在每个后端上可用；见 <a href="advanced_zh-cn.html#dspark">DSpark</a>。V4.1 以前运行的原生整模型引擎已连同其变量一起移除。→ <a href="models-text_zh-cn.html#deepseek41">DeepSeek V4.1</a></p>
+  <p id="deepseek41"><strong><code>deepseek41</code> 使用共享解码运行时。</strong>1214 的实测范围见 <a href="models-text_zh-cn.html#deepseek41">CUDA 与 Vulkan 测试</a>。运行时的图在 <code>ggml_cuda</code>、<code>ggml_metal</code>、<code>ggml_vulkan</code>、<code>ggml_cpu</code>、<code>mlx</code>、<code>cuda</code>（CUDA 图执行器）与 <code>cpu</code> 上运行。<code>ggml_cuda</code> 是服务后端，完整检查点的服务性能基准也在该后端上测量（四张 A40 上 unsloth 的 1017 <code>UD-IQ2_XXS</code>）；TensorSharp 自有的图节点在不修改 ggml 的前提下为它提供精确 F32 注意力与行不变乘积。<code>ggml_cpu</code> 与 <code>cpu</code> 是正确性与可移植性通道。主机专家（<code>--n-cpu-moe</code>）与专家分层在每个 GGML 后端上运行；多节点放置只在 <code>ggml_cuda</code> 上运行。q8_0 / q4_0 KV 缓存会被拒绝，F32 会带提示收窄为 F16。DSpark 草稿器（<code>deepseek41-dspark</code> 或 1017 的 <code>dflash</code> 导出）在每个后端上可用；见 <a href="advanced_zh-cn.html#dspark">DSpark</a>。V4.1 以前运行的原生整模型引擎已连同其变量一起移除。→ <a href="models-text_zh-cn.html#deepseek41">DeepSeek V4.1</a></p>
 
   <p><code>glm-dsa</code> 那套 744B-A40B 的 MLA + DeepSeek 稀疏注意力结构走以下两条路径之一，绕开逐算子前向：</p>
   <ul>
@@ -100,13 +101,14 @@
   <p><strong>GLM-5.3-Flash</strong>（<code>glm5next</code>）在每个后端上运行于共享解码运行时（<code>Glm5NextRuntimeModel</code>）——<code>cpu</code>、<code>ggml_cpu</code>、<code>ggml_metal</code>、<code>mlx</code>、<code>ggml_cuda</code>、<code>ggml_vulkan</code> 与 <code>cuda</code>（CUDA 图执行器）——并使用运行时的服务契约：按请求 slot 的连续批处理、带提示末尾检查点的 radix 前缀缓存、n-gram 与 NextN 推测解码，以及作为图程序在模型执行器上运行的 GLM-OCR 视觉塔。<code>--layer-split N</code>、<code>--tp N</code>（按 rank 的计算图）及两者组合运行在 <code>ggml_cuda</code>、<code>ggml_vulkan</code> 与 <code>cuda</code> 上，主机专家可用于每个后端，两种模式都能在 <code>ggml_cuda</code> 上跨节点运行。<code>--backend cpu</code> 以零原生依赖运行同一系列；与其他 Mac 通道一样，它只由合成夹具覆盖。原生 GLM 执行器与 <code>GlmDsaModel</code> 只服务 <code>glm-dsa</code>，会拒绝 <code>glm5next</code> 文件：GLM-5.3-Flash 的旧引擎——两者中的 Flash 路径，外加一个直连 CUDA 引擎——已于 2026-12-17 删除。→ <a href="models-text_zh-cn.html#glm53">GLM-5.3-Flash</a></p>
   <p>由于 1M token 的 MLA 缓存约 93 GiB，自报的上下文被当作上限处理：权重落盘后，加载器会测量实际空闲的显存并按能装下的大小定上下文，同时打印它的选择（3 卡按层切分为 342,272 token）。设 <code>MAX_CONTEXT</code> 则把某个长度变成硬性要求。参见 <a href="models-text_zh-cn.html#glm">GLM 5.x</a>。</p>
   <p id="muse-spark"><strong><code>muse-spark</code> 同样有原生整模型执行器，在 CUDA 上还负责张量并行。</strong>在 <code>ggml_cuda</code> 与 <code>ggml_vulkan</code> 上，Muse Spark 默认由 TensorSharp 自有的执行器运行：它自己加载分片 GGUF，每个微批向所有 GPU 与 CPU 提交一张 GGML 图，底层是未经修改的上游 ggml；<code>--layer-split N</code> 负责把各层放到最多 16 张 GPU 上，<code>TS_MUSE_SPARK_CPU_MOE=auto</code> 负责放置专家堆栈。在 <code>ggml_cuda</code> 上，全部专家都在显存中时，按层切分还会把每次提示调用切成微批，在各 GPU 之间流水线式 prefill；<code>--tp N</code> 则用同一个执行器，通过上游 ggml 的 meta 后端（即 llama.cpp <code>-sm tensor</code> 背后的机制）把每一层切分到 N 张 GPU 上。<code>TS_MUSE_SPARK_NATIVE=0</code> 选择逐算子路径，<code>ggml_vulkan</code> 上的 <code>--tp N</code> 也走这条路径；<code>TS_MUSE_SPARK_NATIVE=1</code> 则让 GGML CPU 后端也使用该执行器。只有 <code>ggml_cuda</code> 做过整模型实测（十张 A40，两种模式）；Vulkan 默认同样选择该执行器，但没有实测记录。参见 <a href="models-text_zh-cn.html#muse-spark">Muse Spark</a>。</p>
-  <p id="minimax-m3"><strong><code>minimax-m3</code>（MiniMax-M3.1-Flash）只在其原生整模型执行器上运行，服务后端只有 <code>ggml_cuda</code>。</strong>执行器自行加载分片 GGUF，在未修改的上游 ggml 上每个微批提交一张 GGML 图，位置 2048 之后使用 TensorSharp 的 CUDA MiniMax 稀疏注意力内核。<code>ggml_cpu</code> 在单个 CPU 设备上以正确性路径运行它；<code>mlx</code>、<code>ggml_metal</code>、<code>ggml_vulkan</code>、<code>cuda</code> 与 <code>cpu</code> 会拒绝加载（退出码 2）。请显式传入 <code>--backend ggml_cuda</code>（服务器在 macOS 以外的默认后端是 <code>ggml_cpu</code>），并配合 <code>--layer-split N</code> 或 <code>--tp N</code>：否则只用一张 GPU，而 232 GiB 的检查点放不下。<a href="models-text_zh-cn.html#minimax-m3">模型支持 →</a></p>
+  <p id="minimax-m3"><strong><code>minimax-m3</code>（MiniMax-M3.1-Flash）只在其原生整模型执行器上运行，服务后端只有 <code>ggml_cuda</code>。</strong>执行器自行加载分片 GGUF，在未修改的上游 ggml 上每个微批提交一张 GGML 图，位置 2048 之后使用 TensorSharp 的 CUDA MiniMax 稀疏注意力内核。<code>ggml_cpu</code> 在单个 CPU 设备上以正确性路径运行它；<code>mlx</code>、<code>ggml_metal</code>、<code>ggml_vulkan</code>、<code>cuda</code> 与 <code>cpu</code> 会拒绝加载（退出码 2）。请显式传入 <code>--backend ggml_cuda</code>，并配合 <code>--layer-split N</code> 或 <code>--tp N</code>：否则只用一张 GPU，而 232 GiB 的检查点放不下。<a href="models-text_zh-cn.html#minimax-m3">模型支持 →</a></p>
 
   <div class="callout note"><div class="ic">🔎</div><p>服务器会在 <code>GET /api/models</code>（<code>supportedBackends</code>）中报告主机上实际可用的后端。如果缺少 CUDA 或 MLX 后端，说明主机在启动时未检测到可用的驱动 / 运行时。如果缺少 <code>ggml_vulkan</code>，说明原生桥接库未启用 Vulkan 构建，或未找到支持 Vulkan 1.3 的设备/驱动。</p></div>
 
   <p><strong>Direct CUDA 上的 GLM-5.3-Flash。</strong><code>--backend cuda</code> 在 CUDA 图执行器上运行共享运行时的计算图，支持 <code>--layer-split N</code>、<code>--tp N</code>、两者的混合、主机专家，以及 NextN 与 n-gram 推测解码。它在 S6c 阶段之前使用的直连 CUDA GLM 引擎已于 2026-12-17 删除。<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/glm_zh-cn.md">模型卡 →</a></p>
 
   <h2 id="native-build">构建原生库</h2>
+  <p>原生桥接库要求使用未经修改的上游 <a href="https://github.com/ggml-org/ggml">ggml</a> <strong>1.3.0 或更高版本</strong>。获取脚本默认选择最新发布版。需要复现构建时，可在构建前设置 <code>TENSORSHARP_GGML_GIT_REF=v1.3.0</code>。如果本地仍在复用较旧版本，请取消设置 <code>TENSORSHARP_GGML_NO_UPDATE</code> 以允许更新。</p>
   <p>请先<a href="getting-started_zh-cn.html#install-dotnet">按平台安装并验证 .NET 11 SDK</a>。原生 GGML 库会在首次 <code>dotnet build</code> 时自动构建。要手动构建或启用 CUDA：</p>
   <pre data-lang="bash"><code>cd TensorSharp.GGML.Native
 

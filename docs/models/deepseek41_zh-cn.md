@@ -18,8 +18,8 @@ TensorSharp 在**共享解码器运行时**上运行 DeepSeek V4.1（`DeepSeek41
 S11 阶段（2026-12）移除：原生整模型 ggml 计算图、Direct CUDA 引擎与纯 C# 执行器；它们的选项与
 环境变量也随之移除（见[环境变量](#环境变量)）。
 
-完整检查点只在 `ggml_cuda` 上测量过（四张 A40 上的 1017 `UD-IQ2_XXS`；见[真实权重测量](#真实权重测量)）。
-其他后端由合成 fixture 与冻结的 golden 覆盖（见[验证](#验证)），它们在真实权重上的速度未测量。
+[1214 预设](#运行-1214-预设)已在 A40 上用 `ggml_cuda` 和 `ggml_vulkan` 实测。
+[1017 测量](#真实权重测量)使用了不同的量化和工作负载。各后端所用的合成夹具与固定参考输出见[验证](#验证)。
 
 [官方模型](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)声明的架构是
 `DeepseekV41ForCausalLM`。它的文本网络有 40 层、hidden size 5120、64 个 query head
@@ -39,7 +39,17 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll \
 ```
 
 预设锁定七个含 Q5_K Engram 的 `UD-Q2_K_XL` 分片、`mmproj-BF16.gguf` 和同版 Q8_0 DSpark 草稿器。
-完整下载约 344 GB。已核实文件标识、配置解析及 GGUF 文件头，1214 的完整权重推理和性能尚待验证。
+完整下载约 344 GB。已核实文件标识、配置解析及 GGUF 文件头。
+以下两组服务端测量使用 1214 权重，并将部分专家放在主机上。
+
+- [四张 A40，`ggml_cuda`](https://github.com/zhongkaifu/TensorSharp/pull/494)（未修改的 ggml `bb877c0c`）。
+  在上述命令后加 `--tp 4` 时，40 层中有 18 层的专家留在主机上。测试覆盖短提示、8K 提示、四个并发请求、
+  一次图像检查与 DSpark 起草。在这台机器上的五轮对比中，`--layer-split 4` 的解码速度高于 `--tp 4`。
+- [单张 A40，`ggml_vulkan`](https://github.com/zhongkaifu/TensorSharp/pull/497)（第四轮，未修改的 ggml v1.3.0 `1b7fc2e`）。
+  测试使用已有的路由统计和 31.2 GB 的显存专家层，覆盖短文本、8K 提示以及四个并发的 8K 提示。
+  早期的似然对比未在 v1.3.0 上重跑。
+
+这些记录仅覆盖上述设置。视频、完整的声明上下文长度和跨物理主机的性能仍待验证。
 
 ## 下载修复后的 Q2_K/Q5_K 检查点
 
@@ -322,7 +332,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
 
 | 后端 | 运行时上的 V4.1 |
 |---|---|
-| `ggml_cuda` | 服务路径，也是唯一用完整检查点测量过的后端。TensorSharp 自有的 CUDA 节点在融合算子后端上运行 V4.1 的精确 F32 注意力、行不变乘积与宽 top-k；ggml 保持不变。支持本地与多节点的按层切分、TP 与混合放置。 |
+| `ggml_cuda` | 预设的默认后端。TensorSharp 自有的 CUDA 节点在融合算子后端上运行 V4.1 的精确 F32 注意力、行不变乘积与宽 top-k；ggml 保持不变。支持本地与多节点的按层切分、TP 与混合放置。 |
 | `cuda` | CUDA 图执行器，单设备或本地按层切分。其加载与内存已在四张 A40 上用完整检查点测量（设计记录 S9），服务速度尚未重新测量。 |
 | `ggml_metal`、`ggml_vulkan` | 文本、视觉与主机专家。V4.1 自有的图算子在主机专家暂停点之间运行：`ggml_metal` 上为 TensorSharp 的 Metal 内核，`ggml_vulkan` 上在主机运行（见[主机专家](#主机专家)）。已移除的引擎没有 Vulkan 视觉。 |
 | `mlx` | 文本、视觉、DSpark 与主机专家。 |
@@ -559,7 +569,7 @@ GLM-5.3-Flash 迁移的 S11 阶段删除了该上传器及其最后的使用者 
 
 ## 真实权重测量
 
-以下均使用 1017 `UD-IQ2_XXS`、`ggml_cuda`、四张无 peer access 的 A40。每个运行时测量都在同一台机器上
+1214 测试见[运行 1214 预设](#运行-1214-预设)。下表使用 1017 `UD-IQ2_XXS`、`ggml_cuda`、四张无 peer access 的 A40。每个运行时测量都在同一台机器上
 与已移除的引擎对照；完整表格见[设计记录](../design/deepseek-unified.md#7-stages)（英文）。
 
 | 检查 | 结果 |
@@ -572,10 +582,10 @@ GLM-5.3-Flash 迁移的 S11 阶段删除了该上传器及其最后的使用者 
 
 ## 当前限制
 
-- 除 `ggml_cuda` 外，任何后端在真实权重上的速度与质量都未测量。
-- `--tp 4` 下的预填充低于已移除引擎（512 token 时为 0.88 倍，4,096 token 时为 0.71 倍）。带主机专家
+- 此处的真实权重服务性能对比覆盖 A40 上的 `ggml_cuda` 与 `ggml_vulkan`。
+- 使用 1017 检查点时，`--tp 4` 下的预填充低于已移除引擎（512 token 时为 0.88 倍，4,096 token 时为 0.71 倍）。带主机专家
   （`--n-cpu-moe 2`）时 2,048 token 的预填充为其 0.74 倍，受专家从主机到设备的传输速率限制。
-- `ggml_metal` 与 `ggml_vulkan` 上的主机专家与专家分层只在合成夹具上验证过（`DeepSeekRuntimeDsparkTests`），
+- `ggml_metal` 上的主机专家与专家分层只在合成夹具上验证过（`DeepSeekRuntimeDsparkTests`），
   尚未用真实权重验证。
 - DSpark 跨多节点 TP 时会被拒绝。多节点只在 `ggml_cuda` 上运行，且只在同一台机器上的多个进程间测试过。
 - 音频输入会被拒绝（检查点没有音频解码器）。

@@ -19,8 +19,9 @@ Current source covers text and reasoning, multimodal input, embeddings, image ge
 
 - **Local models, several interfaces.** One engine for CLI use, browser chat and Ollama/OpenAI/Anthropic-compatible APIs, across managed CPU and native accelerator backends.
 - **Text and multimodal models.** Dense and MoE GGUF models, reasoning, image/audio input and document questions. See [Supported models](docs/supported_models.md) for each family's capabilities.
-- **Qwen4 support.** Qwen4-35B-A3B runs from GGUF or directly from a local Hugging Face Safetensors snapshot with BF16 or ModelOpt NVFP4 text weights. See the [model card for downloads, CLI/server setup and validation](docs/models/qwen4.md).
-- **Embeddings and media generation.** [EmbeddingGemma 2](docs/embeddings.md) provides text/code embeddings and optional image, audio and video inputs. Generate and edit images with [Qwen-Image-2.1 and Turbo](docs/models/qwenimage21.md), generate images up to ~16 MP with [MiniMax-H3-Image](docs/models/minimax-h3-image.md), or generate video with stereo audio using [LTX 2.5 Distilled](docs/models/ltx-2.5.md) (48 kHz) and [MiniMax-H3](docs/models/minimax-h3.md) (32 kHz).
+- **[Muse-Glimmer 1.5 30B](docs/models/muse-glimmer.md).** The [INT4 preset](config/muse-glimmer-1.5-30b.json) pairs the model with an image and video projector and a DFlash 2 drafter. See [speed and quality measurements on M5 Pro and RTX A5000](docs/perf/muse-glimmer-1.5-comparison.md).
+- **[Qwen4-35B-A3B](docs/models/qwen4.md).** Load GGUF or a local Hugging Face snapshot with BF16 or ModelOpt NVFP4 text weights. The Metal preset includes DFlash2. The base CUDA preset uses plain decoding by default and accepts `--spec` for embedded MTP.
+- **Embeddings and media generation.** [EmbeddingGemma 2](docs/embeddings.md) provides text/code embeddings and optional image, audio and video inputs. Generate and edit images with [Qwen-Image-2.1 and Turbo](docs/models/qwenimage21.md), generate and edit images at roughly 4–20 MP with [MiniMax-H3-Image](docs/models/minimax-h3-image.md), or generate video with stereo audio using [LTX 2.5 Distilled](docs/models/ltx-2.5.md) (48 kHz) and [MiniMax-H3](docs/models/minimax-h3.md) (32 kHz).
 - **Editable video projects.** [Video Studio](docs/video-studio.md) in WebUX Chat and TensorAgent shares a persistent multitrack editor, native generation jobs, reviewed agent proposals, undo/redo and local FFmpeg export. Long videos are made as chains of takes, each starting on the previous segment's last frame; reference photos keep a character in new shots. See the [validation matrix](docs/video-studio-validation.md) for tested models and platform limits.
 - **Efficient serving.** Continuous batching and a paged, Radix prefix-shared KV cache are on by default. Speculative decoding and multi-GPU placement are available for supported models. See [Features](FEATURES.md).
 - **Opt-in OpenTelemetry.** The server and the CLI can export traces, metrics and logs for chat, embeddings, tools, model loads, image and video generation and Video Studio jobs, over OTLP or directly to Azure Application Insights. Off by default; prompts and outputs stay out of exported data unless you opt in. See [Telemetry](USAGE.md#telemetry-opentelemetry) and the [ready-made backends](examples/opentelemetry/README.md).
@@ -47,7 +48,7 @@ Build Qwen dense/MoE inference and controlled agent workflows in C#. Follow tens
 
 ### TensorSharp CLI and server
 
-The [Releases page](https://github.com/zhongkaifu/TensorSharp/releases) provides self-contained CLI and Server archives for Windows x64 (CPU/CUDA), Linux x64 (CPU/CUDA), and macOS arm64.
+[Stable v2026.12.09](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.12.09) provides self-contained CLI and server archives for Windows x64 and Linux x64 (CPU/CUDA), macOS arm64 and experimental Linux arm64 GB10. The examples below use `main`. See [project status](docs/PROJECT_STATUS.md) for newer model presets and changes to backend selection.
 
 To build from source you need the full **.NET 11 SDK** ([how to install it](docs/getting_started.md#install-and-first-run)), `git`, `curl`, [CMake](https://cmake.org/download/) 3.20+, and the toolchain for your GPU. Then run the verified [Gemma 4 E4B](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/blob/main/gemma-4-E4B-it-Q8_0.gguf) model (7.48 GiB). On Windows with an NVIDIA GPU (PowerShell):
 
@@ -57,24 +58,28 @@ New-Item -ItemType Directory -Force models | Out-Null
 curl.exe -L --fail "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q8_0.gguf?download=true" -o models\gemma-4-E4B-it-Q8_0.gguf
 'Answer in one short sentence: what is TensorSharp?' | Set-Content prompt.txt
 $env:TENSORSHARP_GGML_NATIVE_ENABLE_CUDA = 'ON'
-dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- --model models\gemma-4-E4B-it-Q8_0.gguf --input prompt.txt --max-tokens 128 --backend ggml_cuda
+dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- --model models\gemma-4-E4B-it-Q8_0.gguf --input prompt.txt --max-tokens 128
 ```
 
-On other machines, change the backend (see [Pick a backend](#pick-a-backend)):
+Set the build options for your platform (see [Pick a backend](#pick-a-backend)).
 
-- **macOS (Apple Silicon):** drop the CUDA environment variable and use `--backend ggml_metal`.
-- **Linux + NVIDIA:** prefix the `dotnet run` with `TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON` and use `--backend ggml_cuda`.
+- **macOS (Apple Silicon)** uses `ggml_metal` by default. Omit the CUDA environment variable.
+- **Linux + NVIDIA** users can prefix each `dotnet run` with `TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON`.
 - **AMD / Intel / NVIDIA Vulkan:** set `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON` and use `--backend ggml_vulkan`.
 
 Host the same model as a server: a browser chat at <http://localhost:5000> plus Ollama-, OpenAI- and Anthropic-compatible APIs.
 
 ```bash
-dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --backend ggml_cuda --max-tokens 512
+dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --max-tokens 512
 ```
 
 > The server listens on `0.0.0.0:5000` with no built-in authentication or TLS; keep it behind a firewall or an authenticated HTTPS reverse proxy.
 
 ### Pick a backend
+
+On current source, the CLI and server default to `ggml_metal` on macOS. On Windows and Linux they choose `ggml_cuda` when the build includes CUDA and the driver reports a compatible device, otherwise `ggml_cpu`. Check the startup log for the selected backend. Select Vulkan explicitly.
+
+The examples set `--max-tokens` to bound the reply. Without a limit, ordinary text generation can run until the model stops or the context fills. Set `--max-context` to bound the whole window shared by the prompt and reply. Loading fails if the requested window cannot fit.
 
 | Your hardware | Backend |
 |---|---|
@@ -96,11 +101,11 @@ The [Getting started guide](docs/getting_started.md) has the rest: installing th
 | **macOS 14+ on Apple Silicon** | `tensoragent-desktop-<version>-osx-arm64.dmg`: open and drag TensorAgent to Applications. A PKG installer and ZIP are also available. |
 | **Windows x64** | `tensoragent-desktop-<version>-win-x64-cpu.msi`, or `win-x64-cuda.msi` for a compatible NVIDIA GPU/driver: install and open TensorAgent from Start. ZIPs are also available. |
 
-The app includes its .NET runtime and native engine. Windows needs [WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) if missing; Python/Node are optional tools for skills. The current built-in catalog needs at least **12 GB system RAM**, and model weights download separately. Open **☰ → Models → Download → Use**, then type a message. The [Desktop user guide](docs/tensoragent_desktop.md) covers package verification, unsigned-app prompts, first-run setup, attachments, skills, updates and troubleshooting. Historical releases may have no Desktop assets until a release runs the updated workflow; iPhone/iPad remain [source builds](TensorAgent/README.md#build-and-run).
+The app includes its .NET runtime and native engine. Windows needs [WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) if missing; Python/Node are optional tools for skills. The current built-in catalog needs at least **12 GB system RAM**, and model weights download separately. Open **☰ → Models → Download → Use**, then type a message. The [Desktop user guide](docs/tensoragent_desktop.md) covers package verification, unsigned-app prompts, first-run setup, attachments, skills, updates and troubleshooting. iPhone/iPad remain [source builds](TensorAgent/README.md#build-and-run).
 
 ## Supported model families at a glance
 
-- **Text, reasoning, and multimodal LLMs:** [Qwen4-35B-A3B](docs/models/qwen4.md), [DeepSeek V4.1 Flash](docs/models/deepseek41.md), [GLM 5.x](docs/models/glm.md), [Gemma 4](docs/models/gemma4.md), [Qwen 3.5 / 3.6 / 3.8 27B](docs/models/qwen35.md), [Qwen 3.8 Flash Next](docs/models/qwen38-flash-next.md), [Bonsai2](docs/models/bonsai2.md) (Qwen family), [GPT OSS](docs/models/gptoss.md), [Nemotron-H](docs/models/nemotron.md), [Mistral 3](docs/models/mistral3.md), [Hunyuan Dense](docs/models/hunyuan-dense.md), [Raon-1 nano](docs/models/raon.md), [LFM3 / LFM3-Omni](docs/models/lfm3.md), [Muse-Glimmer](docs/models/muse-glimmer.md), [Muse Spark](docs/models/muse-spark.md) (816B MoE, multi-GPU), and [MiniMax-M3.1-Flash](docs/models/minimax-m3.md) (428B MoE, multi-GPU).
+- **Text, reasoning, and multimodal LLMs:** [Qwen4-35B-A3B](docs/models/qwen4.md), [DeepSeek V4.1 Flash 1214](docs/models/deepseek41.md), [GLM 5.x including 5.3-Flash](docs/models/glm.md), [Gemma 4](docs/models/gemma4.md), [Qwen3-VL](docs/models/qwen3vl.md), [Qwen 3.5 / 3.6 / 3.8 27B](docs/models/qwen35.md), [Qwen 3.8 Flash Next](docs/models/qwen38-flash-next.md), [Bonsai2](docs/models/bonsai2.md) (Qwen family), [GPT OSS](docs/models/gptoss.md), [Nemotron-H](docs/models/nemotron.md), [Mistral 3](docs/models/mistral3.md), [Hunyuan Dense](docs/models/hunyuan-dense.md), [Inkling 2 Mini](docs/models/inkling2.md), [Raon-1 nano](docs/models/raon.md), [LFM3 / LFM3-Omni](docs/models/lfm3.md), [Muse-Glimmer 1.0 / 1.5](docs/models/muse-glimmer.md), [Muse Spark](docs/models/muse-spark.md) (816B MoE, multi-GPU), and [MiniMax-M3.1-Flash](docs/models/minimax-m3.md) (428B MoE, multi-GPU).
 - **Text diffusion:** [DiffusionGemma](docs/models/diffusiongemma.md), including [Jev typed decision inference](docs/models/jev.md) at `/v1/systemone`, over text, images, uploaded documents, sampled video frames and audio transcripts (configured ASR companion).
 - **Image generation/editing and video generation:** [Qwen-Image-2.1](docs/models/qwenimage21.md), [MiniMax-H3-Image](docs/models/minimax-h3-image.md), [LTX 2.5 Distilled (video + 48 kHz stereo audio)](docs/models/ltx-2.5.md), [MiniMax-H3 (video + stereo audio)](docs/models/minimax-h3.md), and [Wan 2.1 / 2.2](docs/models/wan.md).
 - **Embeddings:** [EmbeddingGemma 2](docs/embeddings.md), including text/code and optional image, audio, and video inputs; BERT / XLM-R encoders including Snowflake Arctic Embed L v2.0 and all-MiniLM-L6-v2.
@@ -108,7 +113,7 @@ The app includes its .NET runtime and native engine. Windows needs [WebView2 Eve
 
 Backend, modality, feature support, and validation coverage vary by model. See the [supported models](docs/supported_models.md) tables, the [model cards](docs/models/README.md), and the [embedding guide](docs/embeddings.md) for details.
 
-TensorAgent's current catalog has 44 entries, grouped into searchable model families with memory and download filters, including Qwen4-35B-A3B at the 48 GB tier, LTX 2.5 Distilled at an experimental 48 GB memory tier, Qwen-Image-2.1 Turbo at 4-bit and 8-bit quantizations, fourteen image LoRA plug-ins and two MiniMax-H3 Turbo speed plug-ins. The expanded catalog includes experimental entries whose memory tiers and app/device behavior have not all been measured. Qwen3.8 Flash Next uses SSD-backed weights; its Q2 package was measured on a 48 GB Mac, and IQ1_M has separate Windows catalog-host validation. Multi-GPU `--layer-split` and `--tp` are separate controls; support and performance depend on the architecture and quantization. See [TensorAgent's coverage notes](TensorAgent/README.md#what-has-not-been-verified) and the model cards. Desktop installers appear in releases built with the updated Release Binaries workflow, while older releases may lack them.
+Filter the [TensorAgent catalog](TensorAgent/README.md) by family, memory tier or download status. Its 44 entries on `main` include Muse-Glimmer 1.5 at 32 GB, Qwen4-35B-A3B and experimental LTX 2.5 Distilled at 48 GB. Memory tiers determine eligibility. See [device and backend coverage](TensorAgent/README.md#what-has-not-been-verified) before choosing a large model.
 
 ## See it in action
 
@@ -129,6 +134,8 @@ What each run shows, step by step: [Screenshots](docs/showcase.md).
 
 ## Documentation
 
+[Documentation index](docs/README.md) · [Website](https://tensorsharp.ai/) · [Benchmarks and test conditions](docs/benchmarks.md)
+
 New here? The sections above are all you need to get running. Everything else is detailed reference:
 
 | Doc | What's inside |
@@ -138,7 +145,7 @@ New here? The sections above are all you need to get running. Everything else is
 | [Getting started](docs/getting_started.md) | The full first-run guide: the .NET SDK on each platform, every backend, multi-GPU and multi-node runs, NVIDIA DGX Spark, embeddings, choosing a backend, and making it fast |
 | [Supported models](docs/supported_models.md) | Implemented model families and their validation scope: example GGUFs, modalities, thinking, tools, and speculative decoding |
 | [Screenshots](docs/showcase.md) | The CLI, the Web UI, and TensorAgent on iPhone and Mac at work, with what each run did |
-| [Model Downloads](MODEL_DOWNLOADS.md) | Per-model `huggingface-cli` download + run quick reference (quant tiers, projectors, companions) |
+| [Model Downloads](MODEL_DOWNLOADS.md) | `hf download` and launch commands by model, with quantization options, projectors and companion files |
 | [Usage](USAGE.md) | Full CLI reference (options, interactive REPL, JSONL batch), server hosting, logging, HTTP API examples, backends, and the env-var matrix |
 | [Multi-node inference](docs/multi-node-inference.md) | Whole-layer pipelines and tensor parallelism across nodes, supported stage executors, shared transport and validation |
 | [Features](FEATURES.md) | Deep dives on continuous batching, speculative decoding, tool calling, thinking mode, multimodal, MoE, KV codecs, and more |
@@ -162,13 +169,13 @@ Actively developed, and the source tree runs ahead of the published packages.
 
 | Area | Where it stands |
 |---|---|
-| Models | A dozen autoregressive families plus text diffusion, image generation and editing, and video with audio. See [Supported models](docs/supported_models.md). |
+| Models | Text and multimodal chat, embeddings, text diffusion, image and video generation, transcription, speech synthesis and music. See [Supported models](docs/supported_models.md). |
 | Inference hosts | CLI, Web UI, Ollama-, OpenAI- and Anthropic-compatible APIs, and TensorAgent for iPhone, iPad, Mac and Windows. The release workflow packages Mac/Windows Desktop; historical releases may lack those assets. iPhone/iPad use source builds. |
 | Backends | Pure C# CPU, direct CUDA/cuBLAS, MLX Metal, and GGML CPU/Metal/CUDA/Vulkan, with per-architecture exceptions. |
 | Serving features | Continuous batching with a shared prefix cache, speculative decoding, tensor parallelism, structured output, and tool calling. |
 | Agentic work | Agent Skills, sandboxed file and shell tools, and bounded sub-agents. See [Agent Skills](docs/agent_skills.md) and [Multiple agents](docs/multi_agent.md). |
 | Knowledge | Local document, dataset and media collections; folder/saved-chat import in TensorAgent, per-chat scope, lexical/optional semantic retrieval, source previews and complete-dataset agent tools. Media extraction and OCR have explicit coverage limits. See [Personal knowledge](docs/knowledge-system.md). |
-| TensorAgent | 41 catalog entries with family search and filters, saved chats and artifacts, personal knowledge, response steering, masked image edits, 8-step Turbo, fourteen image LoRAs and two MiniMax-H3 Turbo plug-ins, eight interface languages, and persisted text-turn statistics. Expanded catalog entries remain experimental; iOS media generation and Windows image/audio/video generation remain unverified. |
+| TensorAgent | Eight interface languages, saved chats and artifacts, response steering, masked image edits and video projects. Media generation on iOS and image/audio/video generation on Windows remain unverified. |
 
 Per-area detail (which architecture runs on which backend, which features each family supports, and the known limits) is in the [status matrix](docs/PROJECT_STATUS.md#status-matrix).
 

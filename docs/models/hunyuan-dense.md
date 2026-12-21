@@ -25,7 +25,7 @@ is no fused whole-model graph yet.
 | Modalities | Text only |
 | Thinking | No |
 | Tool calling | No — the protocol renders neither tool declarations nor `role: "tool"` results |
-| Batched / paged forward | **Default** — [`HunyuanDenseModel.BatchedForward.cs`](../../TensorSharp.Models/Models/HunyuanDense/HunyuanDenseModel.BatchedForward.cs) (`IBatchedPagedModel`); `--no-continuous-batching` selects the K/V-snapshot swap path |
+| Batched / paged forward | **Default** — [`StandardDecoderModel.Slots.cs`](../../TensorSharp.Models/SharedDecoder/StandardDecoderModel.Slots.cs) (`IBatchedPagedModel`); `--no-continuous-batching` selects the K/V-snapshot swap path |
 | Speculative decoding | Not supported |
 | Multi-GPU | `--tp T`, `--layer-split P` and `--tp T --layer-split P` (hybrid) on `cuda`, `ggml_cuda`, `ggml_vulkan`, from the shared decoder runtime. Proven against one device on simulated devices (`SharedRuntimeConformanceTests`); not yet measured on GPUs |
 | Backends | Every backend, through the generic per-op path: `cpu`, `ggml_cpu`, `ggml_metal`, `ggml_cuda`, `ggml_vulkan`, `cuda`, `mlx` |
