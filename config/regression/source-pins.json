@@ -4,6 +4,37 @@
   "scope": "Public project-linked Hugging Face metadata only; immutable revision and LFS object SHA256/size verified. No model payloads downloaded or model/device execution claimed.",
   "repositories": [
     {
+      "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+      "architecture": "muse-glimmer",
+      "metadata_url": "https://huggingface.co/api/models/meta-models/Muse-Glimmer-1.5-30B-GGUF/revision/916bf4e6737f6e99751310a7d4c569f21da516aa?blobs=true",
+      "repository_url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa",
+      "metadata_sha256": "01582f49d7069eb0159179cc9d1b2b1b6d12063b1b2b7938c1ec4b9d9a1f39fa",
+      "metadata_bytes": 19979,
+      "gated": false,
+      "config": "config/muse-glimmer-1.5-30b.json",
+      "files": [
+        {
+          "path": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "size_bytes": 15686273440,
+          "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+          "role": "weights"
+        },
+        {
+          "path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+          "size_bytes": 1664293760,
+          "sha256": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
+          "role": "projector"
+        },
+        {
+          "path": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "size_bytes": 1883980192,
+          "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+          "role": "drafter"
+        }
+      ]
+    },
+    {
       "repository": "unsloth/Muse-Glimmer-30B-GGUF",
       "revision": "faa5b025c584459c13febfa5c59883516710ae39",
       "architecture": "muse-glimmer",

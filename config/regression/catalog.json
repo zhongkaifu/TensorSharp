@@ -752,6 +752,7 @@
       ],
       "configuration_status": "configured",
       "presets": [
+        "muse-glimmer-1.5-30b",
         "muse-glimmer-30b",
         "muse-glimmer-30b-iq2xxs"
       ]
@@ -3162,6 +3163,60 @@
         "mmproj-mistralai_Mistral-Small-3.1-24B-Instruct-2503-f16.gguf": 878054144
       },
       "status": "configured"
+    },
+    {
+      "id": "muse-glimmer-1.5-30b",
+      "config": "config/muse-glimmer-1.5-30b.json",
+      "kind": "text",
+      "family": "muse-glimmer",
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "backends": [
+        "cpu",
+        "ggml_cpu",
+        "ggml_cuda",
+        "ggml_metal",
+        "ggml_vulkan",
+        "cuda",
+        "mlx"
+      ],
+      "scenarios": [
+        "cli_text",
+        "cli_prefill",
+        "cli_decode",
+        "cli_multi_turn",
+        "cli_thinking",
+        "cli_tools",
+        "forced_logits",
+        "forced_logits_sequence",
+        "server_chat",
+        "client_http_live",
+        "server_stream",
+        "server_cancel",
+        "server_reset_cache",
+        "server_structured",
+        "server_tools",
+        "cli_image"
+      ],
+      "source_evidence": [
+        "config/muse-glimmer-1.5-30b.json",
+        "config/regression/source-pins.json",
+        "TensorSharp.Models/Models/MuseGlimmer/MuseGlimmerArchitecture.cs",
+        "docs/models/muse-glimmer.md"
+      ],
+      "layout": "dense",
+      "status": "configured",
+      "file_sizes": {
+        "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": 15686273440,
+        "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf": 1664293760,
+        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": 1883980192
+      },
+      "notes": [
+        "The publisher's INT4 weights in groups of 256 (GraphProgram.TokenInt8Activations): TensorSharp's own products on ggml_metal (M5) and ggml_cuda, each backend's Q4_K elsewhere.",
+        "No sampling keys are pinned: the model file's general.sampling.* apply."
+      ]
     },
     {
       "id": "muse-glimmer-30b",
