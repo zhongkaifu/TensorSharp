@@ -1083,7 +1083,10 @@ Sampling parameter precedence (highest wins), with the default
 2. `TENSORSHARP_*` environment variables listed above.
 3. Per-request JSON fields in the API call (e.g. `temperature`, `top_p`, `stop`)
    — for every parameter that steps 1 and 2 did not set.
-4. Built-in `SamplingConfig` defaults (`temperature=0.8`, `top_k=40`, `top_p=0.9`, `min_p=0`, `repeat_penalty=1.1`, `repeat_last_n=64`, presence/frequency penalties `0`, `seed=-1`, no stop sequences).
+4. The loaded model's own recommendation: the `general.sampling.*` keys of its GGUF (`temp`, `top_k`,
+   `top_p`, `min_p`, `penalty_last_n`, `penalty_repeat`). A file that carries any of them and no
+   `penalty_repeat` is sampled without a repetition penalty (`1.0`).
+5. Built-in `SamplingConfig` defaults (`temperature=0.8`, `top_k=40`, `top_p=0.9`, `min_p=0`, `repeat_penalty=1.1`, `repeat_last_n=64`, presence/frequency penalties `0`, `seed=-1`, no stop sequences).
 
 With `--sampling-precedence request`, steps 1–3 swap: the request wins over the
 server-wide flags and env vars for parameters it sends, and they still fill in

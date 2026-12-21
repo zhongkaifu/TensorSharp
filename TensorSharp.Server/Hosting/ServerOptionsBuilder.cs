@@ -2036,7 +2036,7 @@ public static class ServerOptionsBuilder
             ?? ReadEnvSamplingPrecedence()
             ?? SamplingPrecedence.Config;
 
-        return new SamplingDefaults(resolved, pinned, precedence);
+        return new SamplingDefaults(resolved, pinned, precedence, followsModel: true);
     }
 
     /// <summary>Parse the <c>config</c>/<c>request</c> value of <c>--sampling-precedence</c>.</summary>

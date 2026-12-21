@@ -146,7 +146,7 @@ public sealed class AnthropicMessagesAdapter
             throw new RequestRejected(400, "stop_sequences: Input should be a list of strings.");
         if (!SamplingConfigParser.TryValidateIgnoreEos(body, out string ignoreEosError))
             throw new RequestRejected(400, ignoreEosError);
-        SamplingConfig sampling = SamplingConfigParser.ParseAnthropic(body, _options.SamplingDefaults);
+        SamplingConfig sampling = SamplingConfigParser.ParseAnthropic(body, _options.SamplingDefaultsFor(_svc.Model));
 
         (bool think, int? budget) = ParseThinking(body);
 

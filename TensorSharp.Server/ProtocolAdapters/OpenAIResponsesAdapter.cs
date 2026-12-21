@@ -146,7 +146,7 @@ public sealed partial class OpenAIResponsesAdapter
             await WriteErrorAsync(ctx, 400, ignoreEosError).ConfigureAwait(false);
             return;
         }
-        var samplingConfig = SamplingConfigParser.ParseOpenAI(body, _options.SamplingDefaults);
+        var samplingConfig = SamplingConfigParser.ParseOpenAI(body, _options.SamplingDefaultsFor(_svc.Model));
         // A spoken response (modalities with "audio"), as /v1/chat/completions takes it.
         SpeechReplyRequest? speech = SpeechReplyRequest.Parse(body, stream, out string? speechError);
         speechError ??= speech?.Refusal(_svc.SpeechOutputModel, _svc.Architecture);

@@ -981,7 +981,8 @@ Agent Skills。凡是会渲染工具声明且有工具解析器的模型族都�
 1. 服务端命令行参数 / 配置文件键（如 `--temperature`、`--top-p`、`--stop`）。
 2. 上面列出的 `TENSORSHARP_*` 环境变量。
 3. API 请求 JSON 中的字段（如 `temperature`、`top_p`、`stop`）—— 仅对第 1、2 步未设置的参数生效。
-4. `SamplingConfig` 内置默认值（`temperature=0.8`、`top_k=40`、`top_p=0.9`、`min_p=0`、`repeat_penalty=1.1`、`repeat_last_n=64`、存在/频率惩罚均为 `0`、`seed=-1`、无停止序列）。
+4. 已加载模型自身的推荐值：其 GGUF 中的 `general.sampling.*` 键（`temp`、`top_k`、`top_p`、`min_p`、`penalty_last_n`、`penalty_repeat`）。若文件带有其中任意键但没有 `penalty_repeat`，则不使用重复惩罚（`1.0`）。
+5. `SamplingConfig` 内置默认值（`temperature=0.8`、`top_k=40`、`top_p=0.9`、`min_p=0`、`repeat_penalty=1.1`、`repeat_last_n=64`、存在/频率惩罚均为 `0`、`seed=-1`、无停止序列）。
 
 使用 `--sampling-precedence request` 时，第 1~3 步互换：请求中出现的参数优先
 于服务端参数与环境变量，其余参数仍由服务端填充。无论哪种模式，服务端 `--stop`
