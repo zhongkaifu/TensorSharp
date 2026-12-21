@@ -99,7 +99,8 @@ of English, code and Chinese (23 windows of 512, the second half scored; `eng/Te
 
 One scale a token costs 0.9% (McNemar's test on the top-1 hits: p = 0.018); one for each group costs nothing measurable
 (p = 0.89) and takes no more time, because the products are summed a group at a time anyway. llama.cpp scores the windows in one
-batch and places the first token otherwise, so its value is a check on the implementation, not a ranking.
+batch and places the first token otherwise, so its value is a check on the implementation, not a ranking. Over a longer cache
+(two windows of 6,144 tokens, M5 Pro) TensorSharp's attention kernel gives 7.513 and ggml-metal's 7.533.
 
 **Tasks.** 49 tasks whose answers a script checks (`eng/validation/openai-task-eval.py`: 16 math, 8 logic, 7 programs run against
 tests, 4 JSON, 5 tool calls, 5 format, 4 Chinese), greedy, reasoning effort low; 9 questions about pictures and 3 about a video
@@ -108,10 +109,9 @@ clip drawn for the purpose:
 | | TensorSharp | muse-inference | llama.cpp |
 |---|---:|---:|---:|
 | M5 Pro: tasks | 49 / 49 | 48 / 49 | 49 / 49 |
-| M5 Pro: pictures | 9 / 9 | not run | 9 / 9 |
+| M5 Pro: pictures; video | 9 / 9; 3 / 3 | 9 / 9; refuses video | 9 / 9; not run |
 | A5000: tasks | 49 / 49 | 49 / 49 | 49 / 49 |
-| A5000: pictures | 9 / 9 | 9 / 9 | 9 / 9 |
-| A5000: video | 3 / 3 | refuses video | not run |
+| A5000: pictures; video | 9 / 9; 3 / 3 | 9 / 9; refuses video | 9 / 9; not run |
 
 The tasks are few and easy: they show that each engine serves the model correctly, not how good the model is.
 
@@ -155,7 +155,22 @@ One client for every engine (`eng/validation/openai-engine-bench.py`) over the O
 tokens a reply (256 without the drafter and behind long prompts), the median of three runs. Prompt speed is prompt tokens over the
 time to the first token, with a nonce in front so that no cache answers it.
 
-Limits of these numbers:
+### Tests
+
+The full test suite of the branch, one run a lane:
+
+| Lane | Passed | Failed | Skipped |
+|---|---:|---:|---:|
+| Mac, `ggml_cpu` | 15,910 | 0 | 1,598 |
+| Mac, `ggml_metal` | 15,893 | 1 | 1,612 |
+| A5000, `ggml_cuda` and direct CUDA | 17,589 | 0 | 1,218 |
+
+The Metal failure was a test's list of server options that lacked `max-context`; the list is corrected and the test passes. After
+the Metal run two guards were added to the graph builder, and the 776 tests around it were run again (686 passed, 90 skipped).
+Skipped tests need a model file, a second GPU or another platform. Not validated: `ggml_vulkan` (neither machine has it), more
+than one real GPU, GPUs other than the two, Windows, iOS.
+
+### Limits
 
 - Two machines. Nothing here says how the engines compare on Blackwell GPUs, for which the publisher has NVFP4 files, on older
   Macs, or on several GPUs.
