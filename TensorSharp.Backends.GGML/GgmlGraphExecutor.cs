@@ -166,6 +166,7 @@ namespace TensorSharp.GGML
                 // place, where the host's scan stays.
                 GreedyIdOutputs = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 DeviceDraftTopK = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
+                TokenInt8Products = GgmlGraph.TakesTokenInt8Products(backend),
                 // Suppressed tokens (a reply-token policy) as a mask the greedy head adds (GreedyHead).
                 GreedyIdSuppression = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 StructuralCausalMasks = backend switch

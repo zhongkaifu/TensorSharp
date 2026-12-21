@@ -83,6 +83,10 @@ enum tsg_dsv4_fused_kind : int32_t
     // (the lower first: a stable descending sort's head). A radix select of the i0-th value, then a sort of the picks; no
     // host round trip. i0 <= TSG_TOP_K_MAX.
     TSG_GRAPH_TOP_K             = 33,
+    // A product of GraphProgram.TokenInt8Activations: F32 tokens src[0] [K, M] (strided rows) times the packed group-256 INT4
+    // matrix `object` (tsg::Int4Groups [K, N], tsg_int4_groups.h) -> F32 [N, M], each token rounded to int8 against its own
+    // peak. A row's value does not depend on M.
+    TSG_GRAPH_INT4_PRODUCT      = 34,
 };
 
 #define TSG_TOP_K_MAX 2048

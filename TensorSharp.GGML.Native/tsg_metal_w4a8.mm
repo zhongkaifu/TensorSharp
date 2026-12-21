@@ -4,8 +4,12 @@
 // See tsg_metal_w4a8.h. Uses ggml-metal's unchanged device helpers at the build revision (its MTLDevice, its command queue, a
 // tensor's MTLBuffer), as tsg_metal_w8a8.mm does; the kernels are tsm/kernels/tsg_w4a8.metal.
 #include "tsg_metal_w4a8.h"
+#include "tsg_metal_stream.h"
+#include "tsg_int4_groups.h"
+#include "ggml_ops_dsv4_fused.h"
 #include "ggml_ops_internal.h"
 #include "ggml-backend-impl.h"
+#include "ggml-impl.h"
 #include "ggml-metal.h"
 #include "ggml-metal/ggml-metal-device.h"
 #import <Foundation/Foundation.h>
@@ -20,17 +24,13 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 
 #include "tsg_w4a8_source.inc"
 
 namespace
 {
-    // The fewest tokens the route takes. ggml-metal multiplies one token by the whole model in the time the memory takes to
-    // deliver it; from two on its cost climbs with the tokens where the route's stays flat to 16.
-    constexpr std::int64_t kMinRows = 4;
-    constexpr int kTiledRows = 32;   // from here the 32 x 32 tile in bands, below it 8 or 16 tokens over split blocks
-    constexpr int kBand = 16;
+    constexpr int kBand = 16;        // tsg_w4a8_wide's row tiles that run together
+    constexpr int kSplitRows = 64;   // to here a 32-token tile over the groups' shares, beyond it whole tiles, 2 x 2 of them
 
     // tsg_w4a8.metal's argument block, byte for byte.
     struct Args { std::int32_t M, N, K, ld_x, ld_y, band; };
@@ -48,16 +48,6 @@ namespace
         }
     };
 
-    // What is known of a weight, by its data address and shape: whether it is a group-256 INT4 matrix, and its rows'
-    // corrections (corr, tsg_w4_rows), at `at` of a block several weights share.
-    using Key = std::tuple<const void*, std::int64_t, std::int64_t>;
-    struct Weight
-    {
-        bool grouped = false;
-        int block = -1;
-        std::size_t at = 0;
-    };
-
     struct State
     {
         std::mutex mu;
@@ -65,12 +55,12 @@ namespace
         id<MTLLibrary> library = nil;
         int library_state = 0;   // 0 untried, 1 ready, -1 not here
         std::map<std::string, id<MTLComputePipelineState>> pipelines;
-        std::map<Key, Weight> weights;
-        std::vector<Mem> corrections;
         Mem scratch;   // the tokens' codes [T, K], scales [T] and group sums [T, K / 256]
-        // The open command buffer (consecutive products), and the activations its scratch holds.
+        // The open encoder of consecutive products, in the graph's stream (tsg_metal_stream.h) or a command buffer of its own
+        // (open), the products it holds, and the activations the scratch holds.
         id<MTLCommandBuffer> open = nil;
         id<MTLComputeCommandEncoder> encoder = nil;
+        int encoded = 0;
         const void* held_x = nullptr;
         std::int64_t held_rows = 0, held_K = 0, held_ld = 0;
         id<MTLCommandBuffer> last = nil;
@@ -188,17 +178,28 @@ namespace
     // Under s.mu.
     void submit(State& s)
     {
-        if (s.open == nil) return;
+        if (s.encoder == nil) return;
         [s.encoder endEncoding];
+        s.encoder = nil;
+        s.held_x = nullptr;
+        if (s.open == nil)
+        {
+            tsg::metal_stream_encoded(s.encoded);
+            return;
+        }
         watch(s, s.open);
         [s.open commit];
         s.last = s.open;
         s.open = nil;
-        s.encoder = nil;
-        s.held_x = nullptr;
     }
 
-    Key key_of(const ggml_tensor* w) { return { w->data, w->ne[0], w->ne[1] }; }
+    const tsg::Int4Groups* weight_of(const ggml_tensor* node)
+    {
+        const auto* p = reinterpret_cast<const ggml_custom_op_params*>(node->op_params);
+        const auto* d = static_cast<const tsg_dsv4_fused_desc*>(p->userdata);
+        return d != nullptr && d->magic == TSG_DSV4_FUSED_MAGIC && d->kind == TSG_GRAPH_INT4_PRODUCT
+            ? static_cast<const tsg::Int4Groups*>(d->object) : nullptr;
+    }
 }
 
 namespace tsg
@@ -217,92 +218,6 @@ bool metal_w4a8_available(ggml_backend* backend)
     }
 }
 
-bool metal_w4a8_shape(const ggml_tensor* node)
-{
-    if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->type != GGML_TYPE_F32) return false;
-    const ggml_tensor* w = node->src[0];
-    const ggml_tensor* x = node->src[1];
-    if (w == nullptr || x == nullptr || w->type != GGML_TYPE_Q4_K || w->op != GGML_OP_NONE || x->type != GGML_TYPE_F32) return false;
-    if (w->ne[0] % 256 != 0 || w->ne[1] % 64 != 0 || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w)) return false;
-    if (x->ne[1] < kMinRows || x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0) return false;
-    if (node->nb[0] != sizeof(float) || node->nb[1] % sizeof(float) != 0) return false;
-    // The kernels index in int32.
-    return x->ne[1] * w->ne[0] < (std::int64_t(1) << 31) && x->ne[1] * w->ne[1] < (std::int64_t(1) << 31)
-        && w->ne[0] / 256 * 288 < (std::int64_t(1) << 31);
-}
-
-std::unordered_set<const ggml_tensor*> metal_w4a8_take(ggml_backend* backend, const std::vector<ggml_tensor*>& nodes)
-{
-    std::unordered_set<const ggml_tensor*> taken;
-    if (nodes.empty() || !metal_w4a8_available(backend)) return taken;
-    State& s = state();
-    std::lock_guard<std::mutex> lock(s.mu);
-    try
-    {
-        @autoreleasepool
-        {
-            // The weights not read yet, each once.
-            std::vector<const ggml_tensor*> fresh;
-            std::size_t need = 0;
-            for (const ggml_tensor* node : nodes)
-            {
-                const ggml_tensor* w = node->src[0];
-                if (w->buffer == nullptr || w->data == nullptr
-                    || ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)) != ggml_backend_get_device(backend)) continue;
-                auto [it, added] = s.weights.try_emplace(key_of(w));
-                if (!added) continue;
-                it->second.block = static_cast<int>(s.corrections.size());
-                it->second.at = need;
-                need += aligned(static_cast<std::size_t>(w->ne[1]) * sizeof(float));
-                fresh.push_back(w);
-            }
-            if (!fresh.empty())
-            {
-                Mem corr;
-                grow(backend, corr, need, "INT4 weights' row corrections");
-                s.corrections.push_back(corr);
-                id<MTLBuffer> mixed = [s.device newBufferWithLength:fresh.size() * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
-                std::fill_n(static_cast<std::uint32_t*>(mixed.contents), fresh.size(), 0u);
-                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(metal_device(backend));
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-                [enc setComputePipelineState:pipeline(s, "tsg_w4_rows")];
-                for (std::size_t i = 0; i < fresh.size(); i++)
-                {
-                    const ggml_tensor* w = fresh[i];
-                    const Args a{ 0, static_cast<std::int32_t>(w->ne[1]), static_cast<std::int32_t>(w->ne[0]), 0, 0, 0 };
-                    bind(enc, tensor_id(w), 0);
-                    bind(enc, region(corr, s.weights[key_of(w)].at, static_cast<std::size_t>(w->ne[1]) * sizeof(float)), 1);
-                    [enc setBuffer:mixed offset:i * sizeof(std::uint32_t) atIndex:2];
-                    [enc setBytes:&a length:sizeof(a) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(w->ne[1]), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                }
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-                if (cb.status == MTLCommandBufferStatusError)
-                    throw std::runtime_error(std::string("w4a8: reading the weights failed: ")
-                                             + (cb.error ? cb.error.localizedDescription.UTF8String : "?"));
-                for (std::size_t i = 0; i < fresh.size(); i++)
-                    s.weights[key_of(fresh[i])].grouped = static_cast<const std::uint32_t*>(mixed.contents)[i] == 0;
-            }
-        }
-    }
-    catch (const std::exception& e)
-    {
-        // Nothing half-read is kept: the products run as ggml's, and the next graph tries again.
-        for (auto it = s.weights.begin(); it != s.weights.end();) it = it->second.grouped ? std::next(it) : s.weights.erase(it);
-        std::fprintf(stderr, "[int4 products] %s; the graph keeps ggml's products.\n", e.what());
-        return taken;
-    }
-    for (const ggml_tensor* node : nodes)
-    {
-        auto it = s.weights.find(key_of(node->src[0]));
-        if (it != s.weights.end() && it->second.grouped) taken.insert(node);
-    }
-    return taken;
-}
-
 bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
 {
     State& s = state();
@@ -311,33 +226,40 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
     {
         ggml_metal_device_t dev = metal_device(backend);
         if (dev == nullptr) throw std::runtime_error("w4a8: not a Metal backend");
-        const ggml_tensor* w = node->src[0];
-        const ggml_tensor* x = node->src[1];
-        const std::int64_t K = w->ne[0], N = w->ne[1], M = x->ne[1], G = K / 256;
+        const Int4Groups* w = weight_of(node);
+        const ggml_tensor* x = node->src[0];
+        if (w == nullptr || x == nullptr) throw std::runtime_error("w4a8: not an INT4 product");
+        const std::int64_t K = w->K, N = w->N, M = x->ne[1], G = K / 256;
+        if (x->type != GGML_TYPE_F32 || x->ne[0] != K || x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != sizeof(float)
+            || node->type != GGML_TYPE_F32 || node->ne[0] != N || node->ne[1] != M || !ggml_is_contiguous(node))
+            throw std::runtime_error("w4a8: an INT4 product of another shape");
         const std::int64_t ld_x = static_cast<std::int64_t>(x->nb[1] / sizeof(float));
-        auto known = s.weights.find(key_of(w));
-        if (known == s.weights.end() || !known->second.grouped) throw std::runtime_error("w4a8: a weight that was not taken");
         @autoreleasepool
         {
             if (!library_ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev)))
                 throw std::runtime_error("w4a8: the kernels are not available");
             // A tile's rows at least: a short window's last rows are read (and dropped).
-            const std::int64_t held = std::max<std::int64_t>(M, 16);
+            const std::int64_t held = std::max<std::int64_t>(M, 32);
             const std::size_t scales_at = aligned(static_cast<std::size_t>(held * K));
             const std::size_t sums_at = scales_at + aligned(static_cast<std::size_t>(held) * sizeof(float));
             const std::size_t need = sums_at + static_cast<std::size_t>(held * G) * sizeof(float);
             if (s.scratch.bytes < need)
             {
+                // The old scratch is still read.
                 submit(s);
-                if (s.last != nil) [s.last waitUntilCompleted];   // the old scratch is still read
+                if (tsg::metal_stream_active()) tsg::metal_stream_submit(/*wait =*/ true);
+                if (s.last != nil) [s.last waitUntilCompleted];
                 grow(backend, s.scratch, need, "token codes");
             }
-            if (s.open == nil)
+            if (s.encoder == nil)
             {
-                s.open = [(__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev) commandBuffer];
-                s.encoder = [s.open computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                id<MTLCommandBuffer> shared = (__bridge id<MTLCommandBuffer>) tsg::metal_stream_buffer();
+                if (shared == nil) s.open = [(__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev) commandBuffer];
+                s.encoder = [(shared != nil ? shared : s.open) computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                s.encoded = 0;
                 s.held_x = nullptr;
             }
+            s.encoded++;
             id<MTLComputeCommandEncoder> enc = s.encoder;
             const ggml_metal_buffer_id codes = region(s.scratch, 0, scales_at), scales = region(s.scratch, scales_at, sums_at - scales_at);
             const ggml_metal_buffer_id sums = region(s.scratch, sums_at, need - sums_at);
@@ -361,34 +283,30 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
                 s.held_K = K;
                 s.held_ld = ld_x;
             }
-            const bool tiled = M >= kTiledRows;
-            const int tm = tiled ? 32 : M <= 8 ? 8 : 16, split = tiled ? 1 : K > 8192 ? 8 : 4;
-            const char* name = tiled ? "tsg_w4a8_32" : tm == 8 ? (split == 8 ? "tsg_w4a8_8_s8" : "tsg_w4a8_8_s4")
-                                                               : (split == 8 ? "tsg_w4a8_16_s8" : "tsg_w4a8_16_s4");
-            const std::int64_t bm = tiled ? 64 : tm, bn = tiled ? 64 : 32;
-            [enc setComputePipelineState:pipeline(s, name)];
+            const bool wide = M > kSplitRows && N % 64 == 0;
+            const std::int64_t tm = M == 1 ? 1 : wide ? 64 : M <= 16 ? 16 : 32, tn = wide ? 64 : 32;
+            [enc setComputePipelineState:pipeline(s, M == 1 ? "tsg_w4a8_one" : wide ? "tsg_w4a8_wide" : tm == 16 ? "tsg_w4a8_16" : "tsg_w4a8_32")];
             bind(enc, codes, 0);
-            bind(enc, tensor_id(w), 1);
+            bind(enc, region(w->buffer, ggml_backend_buffer_get_base(w->buffer), w->bytes), 1);
             bind(enc, tensor_id(node), 2);
             bind(enc, scales, 3);
             bind(enc, sums, 4);
-            bind(enc, region(s.corrections[static_cast<std::size_t>(known->second.block)], known->second.at,
-                             static_cast<std::size_t>(N) * sizeof(float)), 5);
-            [enc setBytes:&a length:sizeof(a) atIndex:6];
-            [enc setThreadgroupMemoryLength:split > 1 ? static_cast<NSUInteger>(split * tm * 32) * sizeof(float) : 16 atIndex:0];
-            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((N / bn) * ((M + bm - 1) / bm)), 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(tiled ? 128 : 32 * split), 1, 1)];
+            [enc setBytes:&a length:sizeof(a) atIndex:5];
+            [enc setThreadgroupMemoryLength:wide ? 16 : static_cast<NSUInteger>(4 * tm * 32) * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((N / tn) * ((M + tm - 1) / tm)), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             if (node->data == s.held_x) s.held_x = nullptr;   // the result took the memory of the tokens it held
             if (!s.said_running)
             {
                 s.said_running = true;
-                std::fprintf(stderr, "[int4 products] ggml_metal: INT4 weights in groups of 256 (Q4_K blocks of one scale and one offset) "
-                                     "multiply each token's activations as int8 on the tensor API.\n");
+                std::fprintf(stderr, "[int4 products] ggml_metal: INT4 weights in groups of 256 (Q4_K blocks of one scale and one offset), packed on the "
+                                     "device, multiply each token's activations as int8 on the tensor API.\n");
             }
             if (wait)
             {
                 submit(s);
-                [s.last waitUntilCompleted];
+                if (tsg::metal_stream_active()) tsg::metal_stream_submit(/*wait =*/ true);
+                else [s.last waitUntilCompleted];
             }
         }
         return !(wait && s.failed.load(std::memory_order_acquire));
@@ -420,17 +338,6 @@ bool metal_w4a8_finish()
     }
     if (last != nil) [last waitUntilCompleted];
     return !s.failed.exchange(false, std::memory_order_acq_rel);
-}
-
-void metal_w4a8_forget()
-{
-    (void) metal_w4a8_finish();
-    State& s = state();
-    std::lock_guard<std::mutex> lock(s.mu);
-    s.weights.clear();
-    for (Mem& m : s.corrections) m.free();
-    s.corrections.clear();
-    s.scratch.free();
 }
 
 void metal_w4a8_release_scratch()

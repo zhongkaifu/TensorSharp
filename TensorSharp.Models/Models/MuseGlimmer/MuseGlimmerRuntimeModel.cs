@@ -214,11 +214,15 @@ namespace TensorSharp.Models
         /// </list></item>
         /// <item>Direct CUDA: the same, not worse there. UD-IQ2_XXS runs at 21.8 tok/s against 20.6-20.8 at 8 drafts (plain
         /// 21.0); its IQ verify rows cost 124-348 ms against a 47-ms plain step, so the drafter barely pays.</item>
+        /// <item>Muse-Glimmer 1.5's INT4 weights on a device with kernels for them (GraphCapabilities.TokenInt8Products): the
+        /// drafter's whole block. Its verify takes 68 ms on the M5 Pro at 16 rows as at 8, a plain step 54.</item>
         /// </list>
         /// Elsewhere the speculator's default (8) until measured there.
         /// </summary>
         public override int SpecPreferredDraftWindow => _backend switch
         {
+            BackendType.GgmlMetal when HasDFlash && GroupedInt4Weights && GraphExecutor?.Capabilities.TokenInt8Products == true
+                => DFlashSettings.MaxDraftTokens,
             BackendType.GgmlMetal => 7,
             BackendType.Mlx or BackendType.GgmlCuda or BackendType.Cuda when HasDFlash => DFlashSettings.MaxDraftTokens,
             _ => base.SpecPreferredDraftWindow,

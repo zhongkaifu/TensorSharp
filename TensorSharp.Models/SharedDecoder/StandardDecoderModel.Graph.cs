@@ -5895,7 +5895,9 @@ namespace TensorSharp.Models
                 if (model._backend == BackendType.GgmlCuda && model.GgmlCudaBackendFusions) MarkBackendFusions();
                 // A decode step or verify window under the row-invariant steps (GraphRequest.RowSteps).
                 if (model._tracingRowSteps) MarkRowSteps();
-                // INT4 weights quantized in groups of 256 take the INT8 activations they were trained with.
+                // INT4 weights quantized in groups of 256 take the INT8 activations they were trained with. A drafter's steps
+                // too: Muse-Glimmer 1.5's was trained with 16-bit activations, and drafts as well with 8 (accepted drafts of
+                // six 384-token replies on ggml_metal: 1,559 against 1,536), 20.4 ms a block instead of 28.4 (M5 Pro).
                 if (model.GroupedInt4Weights) MarkTokenInt8Activations();
                 RecurrentSnapshots = snapshots;
                 _m = model;

@@ -567,12 +567,24 @@ public sealed class GraphBlockDraftTests : IDisposable
     public void RefusedGraphDrafterKeepsTheContextPath() => RefusedGraphDrafterKeepsTheContext(BackendType.Cpu, "per-op drafter");
 
     [GgmlFact(BackendType.GgmlMetal)]
-    public void FusedMetalSelectorKeepsTheContextPath() => RefusedGraphDrafterKeepsTheContext(BackendType.GgmlMetal, "ggml_metal fused selector");
+    public void FusedMetalSelectorKeepsTheContextPath()
+        => RefusedGraphDrafterKeepsTheContext(BackendType.GgmlMetal, "ggml_metal fused selector", "dflash2-fused");
 
-    private void RefusedGraphDrafterKeepsTheContext(BackendType backend, string why)
+    /// <summary>A drafter with a matrix the fused selector cannot bind (Muse-Glimmer 1.5's BF16 projections and tables; F32
+    /// here) drafts on the graph, not per op.</summary>
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void ADrafterTheFusedMetalSelectorCannotBindDraftsOnTheGraph()
     {
         using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
-        using StandardDecoderModel model = Create(Files("qwen35", "dflash2"), backend, graphOnMetal: false);
+        using StandardDecoderModel model = Create(Files("qwen35", "dflash2"), BackendType.GgmlMetal, graphOnMetal: false);
+        Assert.True(model.HasDFlash);
+        Assert.True(((IDraftHead)model).DraftSelfCatchUp);
+    }
+
+    private void RefusedGraphDrafterKeepsTheContext(BackendType backend, string why, string variant = "dflash2")
+    {
+        using var dtype = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
+        using StandardDecoderModel model = Create(Files("qwen35", variant), backend, graphOnMetal: false);
         if (backend == BackendType.Cpu) model.GraphBlockDraftDisabledForTests = true;
         Assert.True(model.HasDFlash, why);
         Assert.False(((IDraftHead)model).DraftSelfCatchUp, $"{why}: the trunk writes the ring of a drafter on its other path");
@@ -1295,6 +1307,13 @@ public sealed class GraphBlockDraftTests : IDisposable
             "dflash2" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, layers: 2, slidingWindow: 16, dflash2: true),
             "dflash2-q8" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, slidingWindow: 16, dflash2: true,
                 codebookType: SyntheticGguf.GgmlType.Q8_0),
+            // Every matrix in a block format, as ggml_metal's fused selector binds them.
+            "dflash2-fused" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, layers: 2, slidingWindow: 16,
+                dflash2: true, codebookType: SyntheticGguf.GgmlType.Q8_0, edit: (_, tensors) =>
+                {
+                    foreach (var t in tensors.Where(t => t.Dims.Length == 2 && t.Name.EndsWith(".weight", StringComparison.Ordinal)))
+                        t.Type = SyntheticGguf.GgmlType.Q8_0;
+                }),
             "dflash2-kquant" => Qwen4ExpSyntheticModelBuilder.WriteDFlash(path, blockSize: 5, hidden: hidden, layers: 2, slidingWindow: 16,
                 dflash2: true, kQuantProjections: true),
             // The Nemotron-3.5 modules' layouts; target 8 is the stream leaving the trunk's 8 layers.

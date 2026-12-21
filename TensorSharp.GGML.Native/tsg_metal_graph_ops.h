@@ -8,6 +8,8 @@
 // (tsg_metal_dit_segments.h): ggml's allocator, the queue and the buffers' hazard tracking order everything. ggml is not changed.
 #pragma once
 
+#include <cstdint>
+
 struct ggml_tensor;
 struct ggml_backend;
 
@@ -16,10 +18,13 @@ namespace tsg
 // The kernels compile on this backend (a Metal backend; said once when they do not).
 bool metal_graph_ops_available(ggml_backend* backend);
 
-// Encodes an owned node's kernel on the backend's queue (behind what is already submitted) and commits it; with `wait`, waits
-// for it. False (with the last error) when it could not be encoded; nothing is committed then.
+// Whether the top-k kernels take rows of `columns` values and k picks (GraphOp.TopK over a vocabulary-wide row).
+bool metal_top_k_takes(std::int64_t columns, std::int64_t k);
+
+// Encodes an owned node's kernel behind what is already encoded: in the graph's stream when one is open (tsg_metal_stream.h),
+// else in a command buffer of its own on the backend's queue, committed here. With `wait`, on its own, and waits for it. False (with the last error) when it could not be encoded; nothing is committed then.
 bool metal_graph_ops_run(ggml_backend* backend, ggml_tensor* node, bool wait);
 
-// Waits for the last command buffer; false when one of them failed on the device since the last call.
+// Waits for the last command buffer of its own (an open stream has ended before); false when one of them failed on the device since the last call.
 bool metal_graph_ops_finish();
 } // namespace tsg

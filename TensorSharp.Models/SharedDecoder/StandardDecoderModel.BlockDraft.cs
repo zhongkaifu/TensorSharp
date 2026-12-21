@@ -103,7 +103,9 @@ namespace TensorSharp.Models
             // the GGML builder serves with those kernels. Several requests' blocks keep it too (StandardDecoderModel.BlockDraftLanes.cs):
             // the program over four requests' blocks took 48.0 ms a step against 42.6 for four fused drafts, and over two 23.1
             // against 21.3 (the drafter's products are compute-bound on the M5 Pro past 8 rows, as the trunk's verify is).
-            if (_backend == BackendType.GgmlMetal && cfg.HasSelector && !cfg.CausalBlock && !GraphBlockDraftOnMetalForTests)
+            // That drafter takes block-quantized matrices only. Muse-Glimmer 1.5's keeps its convolution projections and selector
+            // tables in BF16, for which only the per-op path was left: 46-48 ms a block.
+            if (_backend == BackendType.GgmlMetal && cfg.HasSelector && !cfg.CausalBlock && !GraphBlockDraftOnMetalForTests && HasFusedDFlash)
                 return "ggml_metal's fused selector tail";
             return null;
         }

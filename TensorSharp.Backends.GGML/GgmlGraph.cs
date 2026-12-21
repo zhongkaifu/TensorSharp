@@ -170,6 +170,14 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException("ggml graph TokenInt8Activations failed: " + GgmlBasicOps.LastNativeError());
         }
 
+        /// <summary>Whether <paramref name="backend"/>'s device runs those products on kernels for them (tsg_int4_groups.h).</summary>
+        internal static bool TakesTokenInt8Products(GgmlBackendType backend)
+        {
+            if (backend is not (GgmlBackendType.Metal or GgmlBackendType.Cuda)) return false;
+            GgmlBasicOps.EnsureBackendAvailable(backend);
+            return GgmlNative.TSGgml_TokenInt8Products() != 0;
+        }
+
         /// <summary>Nodes emitted so far.</summary>
         public int NodeCount { get; private set; }
 
@@ -622,6 +630,10 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GraphTokenInt8Activations(IntPtr graph, int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_TokenInt8Products();
 
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

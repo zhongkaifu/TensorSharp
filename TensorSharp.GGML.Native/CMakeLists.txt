@@ -404,6 +404,7 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_fused.cpp
     ggml_ops_graph_builder.cpp
     ggml_ops_cpu_graph.cpp
+    tsg_int4_groups.cpp
     ggml_ops_cpu_products.cpp
     ggml_ops_muse_spark.cpp
     ggml_ops_minimax_m3_vision.cpp
@@ -518,6 +519,9 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         DEPENDS ${TSG_W4A8_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         COMMENT "Embedding the TensorSharp Metal int8 x int4 product kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_w4a8.mm "${TSG_W4A8_INC}")
+    # A graph's ggml nodes and TensorSharp's kernels in shared command buffers.
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_stream.mm)
+    set_source_files_properties(tsg_metal_stream.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_source_files_properties(tsg_metal_w4a8.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_W4A8_INC}")
     # A diffusion transformer's per-segment modulation and gated residual (tsg_metal_dit_segments.mm): a small library of its
     # own, compiled on first use in safe math.

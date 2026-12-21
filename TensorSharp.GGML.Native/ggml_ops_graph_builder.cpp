@@ -30,9 +30,11 @@
 #include "ggml_ops_transformer_common.h"
 #include "ggml_ops_precision_policy.h"
 #include "ggml_ops_dit_offload.h"
+#include "tsg_int4_groups.h"
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_w4a8.h"
+#include "tsg_metal_stream.h"
 #include "tsg_metal_dit_segments.h"
 #include "tsg_metal_graph_ops.h"
 #endif
@@ -203,6 +205,7 @@ namespace
         bool host_only = false;                        // read from host memory at a host-expert pause, never bound
         bool repacked = false;                         // ggml-cpu: bound to its CPU_REPACK copy (ggml_ops_cpu_graph.h)
         bool overwritten = false;                      // any bytes read from this state are written by the graph first
+        bool packed = false;                           // products read its packed INT4 copy (tsg_int4_groups.h): bound only for other readers
     };
 
     struct CausalMask
@@ -511,10 +514,10 @@ namespace
         // MUL_MAT and MUL_MAT_ID on a matrix of those types. Set before the first node.
         int q8_fp4_activations = 0;
         // The program's products of INT4 weights in groups of 256 round each token's activations to int8 against its own peak
-        // (GraphProgram.TokenInt8Activations), where this backend has kernels for it: the products taken (build()), which stay
-        // MUL_MAT nodes. Set before the first node.
+        // (GraphProgram.TokenInt8Activations), where this backend has kernels for it (int4_product): the weights' packed copies
+        // those nodes read. Set before the first node.
         bool token_int8_activations = false;
-        std::unordered_set<const ggml_tensor*> int4_products;
+        std::vector<std::shared_ptr<const tsg::Int4Groups>> int4_weights;
         int dit_regions = 0;                                     // regions served as DiT offload nodes
         // CONV_2D nodes the platform's convolution library executes (MPSGraph on Metal, cuDNN on CUDA) between ggml views of
         // the rest of the graph (tsg::graph_compute_fast_conv): GraphOp.Conv2d where tsg::fast_conv_enabled.
@@ -777,6 +780,7 @@ namespace
     // the columns beside it (exact_rows_product).
     constexpr int kExactRowsProduct = 11;
     ggml_tensor* exact_rows_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
+    ggml_tensor* int4_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
 
     /// w · x. A weight leaf (or a row block of one) whose host bytes carry a Bonsai2 PRISM transform
     /// (TSGgml_BonsaiRegisterWeight, keyed by those bytes) reads x rotated, as Qwen35Model's graphs do
@@ -812,6 +816,8 @@ namespace
     ggml_tensor* weight_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, int prec = 0, int srcPrec = 0)
     {
         if (prec == kExactRowsProduct) return exact_rows_product(g, w, x);
+        if (g->token_int8_activations && prec == 0 && srcPrec == 0)
+            if (ggml_tensor* r = int4_product(g, w, x)) return r;
 #if defined(TSG_GGML_USE_CUDA)
         // F16 operands with F32 accumulation (acc GGML_PREC_F32, src GGML_PREC_F16) of an F16 weight on ggml_cuda:
         // TensorSharp's tensor-core linear (tsg_linear_f16: one cuBLASLt GEMM, F16 operands, F32 accumulation), which the
@@ -1522,6 +1528,32 @@ namespace
         return out;
     }
 
+    // A product of GraphProgram.TokenInt8Activations: of a whole weight leaf that is an INT4 matrix in groups of 256 (Q4_K blocks
+    // of one scale and one offset), read as its packed device copy, on a backend with kernels for it. Null: the backend's own
+    // product.
+    ggml_tensor* int4_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
+    {
+        if (w->type != GGML_TYPE_Q4_K || w->ne[2] != 1 || w->ne[3] != 1 || w->view_src != nullptr || x->type != GGML_TYPE_F32
+            || x->ne[0] != w->ne[0] || x->nb[0] != sizeof(float) || tsg::bonsai_any_transform() || !tsg::int4_groups_available(graph_backend(g)))
+            return nullptr;
+        Leaf* leaf = leaf_of(g, w);
+        if (leaf == nullptr || leaf->role != LEAF_WEIGHT || leaf->data == nullptr || leaf->host_only) return nullptr;
+        const std::int64_t rows = ggml_nrows(x);
+        // The kernels index in int32.
+        if (rows * std::max(w->ne[0], w->ne[1]) >= (std::int64_t(1) << 31)) return nullptr;
+        std::shared_ptr<const tsg::Int4Groups> packed = tsg::int4_groups_of(graph_backend(g), leaf->data, w->ne[0], w->ne[1]);
+        if (packed == nullptr) return nullptr;
+        ggml_tensor* tokens = x;
+        if (x->ne[2] != 1 || x->ne[3] != 1)
+            tokens = ggml_reshape_2d(g->ctx, ggml_is_contiguous(x) ? x : ggml_cont(g->ctx, x), x->ne[0], rows);
+        ggml_tensor* out = owned_node(g, TSG_GRAPH_INT4_PRODUCT, w->ne[1], rows, 1, 1, { tokens }, 0, "an INT4 product");
+        g->owned_descs.back().object = const_cast<tsg::Int4Groups*>(packed.get());
+        g->int4_weights.push_back(std::move(packed));
+        leaf->packed = true;
+        g->widest_product_rows = std::max(g->widest_product_rows, rows);
+        return tokens == x ? out : ggml_reshape_4d(g->ctx, out, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
+    }
+
     // A float weight's product at GraphProductPrecision.ExactRows: [K, N] · [K, C] -> [N, C], every column reduced in one order
     // whatever C. ggml_cuda: TensorSharp's kernel (TSG_GRAPH_ROWS_PRODUCT on the fused-op backend: K in parts, fmaf lanes,
     // fixed shuffle tree, the parts in order; a tile of columns reads each weight once). Elsewhere each column its own
@@ -1556,13 +1588,19 @@ namespace
         return ggml_reshape_2d(ctx, r, n, columns);
     }
 
-    bool is_owned_node(const ggml_tensor* t)
+    // The kind of one of TensorSharp's own graph ops (owned_node); 0 for any other node.
+    int owned_kind(const ggml_tensor* t)
     {
-        if (t == nullptr || t->op != GGML_OP_CUSTOM) return false;
+        if (t == nullptr || t->op != GGML_OP_CUSTOM) return 0;
         const auto* p = reinterpret_cast<const ggml_custom_op_params*>(t->op_params);
         const auto* d = static_cast<const tsg_dsv4_fused_desc*>(p->userdata);
-        return p->fun == tsg_dsv4_fused_cpu && d != nullptr && d->magic == TSG_DSV4_FUSED_MAGIC
-            && (d->kind == TSG_GRAPH_QUANT_ROUND || d->kind == TSG_GRAPH_POOL_MAX_1D);
+        return p->fun == tsg_dsv4_fused_cpu && d != nullptr && d->magic == TSG_DSV4_FUSED_MAGIC ? d->kind : 0;
+    }
+
+    bool is_owned_node(const ggml_tensor* t)
+    {
+        const int kind = owned_kind(t);
+        return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT;
     }
 
     // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
@@ -1747,40 +1785,25 @@ namespace
         }
     }
 
-#if defined(TSG_GGML_USE_METAL)
-    bool owned_node_metal_run(ggml_tensor* node, void* backend)
-    {
-        return tsg::metal_graph_ops_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
-    }
-#endif
-
     bool owned_node_wanted(const ggml_tensor* node, void*) { return is_owned_node(node); }
 
 #if defined(TSG_GGML_USE_METAL)
-    bool owned_node_metal_finish(void*) { return tsg::metal_graph_ops_finish(); }
-
-    // The owned nodes of a graph on ggml_metal and its INT4 products (TsgGraph.int4_products) as one NodeOffload.
-    struct MetalNodes
+    bool owned_node_metal_run(ggml_tensor* node, void* backend)
     {
-        ggml_backend_t backend;
-        const std::unordered_set<const ggml_tensor*>* products;
-    };
-    bool metal_nodes_wanted(const ggml_tensor* node, void* ctx)
-    {
-        return static_cast<const MetalNodes*>(ctx)->products->count(node) != 0 || is_owned_node(node);
-    }
-    bool metal_nodes_run(ggml_tensor* node, void* ctx)
-    {
-        const auto* m = static_cast<const MetalNodes*>(ctx);
-        if (m->products->count(node) != 0) return tsg::metal_w4a8_run(m->backend, node, graph_node_profile_enabled());
+        if (owned_kind(node) == TSG_GRAPH_INT4_PRODUCT)
+            return tsg::metal_w4a8_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         tsg::metal_w4a8_flush();
-        return owned_node_metal_run(node, m->backend);
+        return tsg::metal_graph_ops_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
     }
-    void metal_nodes_flush(void*) { tsg::metal_w4a8_flush(); }
-    bool metal_nodes_finish(void*)
+    void owned_node_metal_flush(void*) { tsg::metal_w4a8_flush(); }
+    bool owned_node_metal_finish(void*)
     {
         const bool products = tsg::metal_w4a8_finish(), nodes = tsg::metal_graph_ops_finish();
         return products && nodes;
+    }
+    ggml_status metal_stream_stretch(ggml_cgraph* graph, int from, int to, void*)
+    {
+        return tsg::metal_stream_ggml(graph, from, to) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 #endif
 
@@ -1798,6 +1821,7 @@ namespace
             offload.run = owned_node_metal_run;
             offload.ctx = backend;
             offload.queued = true;
+            offload.flush = owned_node_metal_flush;
             offload.finish = owned_node_metal_finish;
             return offload;
         }
@@ -1815,24 +1839,23 @@ namespace
     }
 
     // A graph holding owned nodes on ggml_metal or ggml_vulkan (owned_offload), complete when this returns.
-    ggml_status run_owned_offload(ggml_backend_t backend, ggml_cgraph* graph, const char* tag,
-                                  const std::unordered_set<const ggml_tensor*>& products)
+    ggml_status run_owned_offload(ggml_backend_t backend, ggml_cgraph* graph, const char* tag)
     {
         tsg::NodeOffload offload = owned_offload(backend);
 #if defined(TSG_GGML_USE_METAL)
-        MetalNodes nodes{ backend, &products };
-        if (!products.empty())
-        {
-            offload.wants = metal_nodes_wanted;
-            offload.run = metal_nodes_run;
-            offload.flush = metal_nodes_flush;
-            offload.finish = metal_nodes_finish;
-            offload.ctx = &nodes;
-        }
-#else
-        (void) products;
+        // The graph's stretches and kernels share command buffers; the profiler times each by itself.
+        const bool streamed = g_backend_type == BACKEND_TYPE_METAL && !graph_node_profile_enabled() && tsg::metal_stream_begin(backend);
+        if (streamed) offload.stretch = metal_stream_stretch;
 #endif
         ggml_status status = tsg::graph_compute_offload(backend, graph, tag, offload);
+#if defined(TSG_GGML_USE_METAL)
+        if (streamed) tsg::metal_w4a8_flush();   // a failed graph's open encoder
+        if (streamed && !tsg::metal_stream_end() && status == GGML_STATUS_SUCCESS)
+        {
+            set_last_error("graph builder: a command buffer of the graph failed on the device.");
+            status = GGML_STATUS_FAILED;
+        }
+#endif
         // The last node's kernel may still run behind ggml's own work: wait for it before the outputs are read.
         if (offload.finish != nullptr && !offload.finish(offload.ctx) && status == GGML_STATUS_SUCCESS)
         {
@@ -2498,6 +2521,12 @@ namespace
             // another). TensorSharp's top-k (TSG_GRAPH_TOP_K) keeps it on the device, in the stable descending order.
             if (g_backend_type == BACKEND_TYPE_CUDA && inkling_backend() != nullptr && x->type == GGML_TYPE_F32
                 && ggml_is_contiguous(x) && x->ne[0] > 1024 && ggml_nrows(x) > 1 && k <= TSG_TOP_K_MAX && k <= x->ne[0])
+                return owned_node(g, TSG_GRAPH_TOP_K, k, x->ne[1], x->ne[2], x->ne[3], { x }, k, "a wide top-k", GGML_TYPE_I32);
+#endif
+#if defined(TSG_GGML_USE_METAL)
+            // ggml-metal sorts the whole of every row.
+            if (g_backend_type == BACKEND_TYPE_METAL && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)
+                && tsg::metal_top_k_takes(x->ne[0], k) && g->host_moe.empty() && tsg::metal_graph_ops_available(graph_backend(g)))
                 return owned_node(g, TSG_GRAPH_TOP_K, k, x->ne[1], x->ne[2], x->ne[3], { x }, k, "a wide top-k", GGML_TYPE_I32);
 #endif
             return ggml_argsort_top_k(ctx, x, k);
@@ -5920,21 +5949,22 @@ namespace
     }
 
 #if defined(TSG_GGML_USE_METAL)
-    // Moves each product of tsg::metal_w4a8_shape up behind the last one before it that reads the same tokens. Its other
-    // operand is a weight, so nothing between the two is an operand of it.
+    // Moves each INT4 product up behind the last one before it that reads the same tokens (a layer's query, key, value and
+    // output gate), so that they share one rounding of those tokens. The tokens are its only operand, so nothing between the
+    // two is one of it.
     void gather_products_of_one_input(ggml_cgraph* graph)
     {
         std::unordered_map<const ggml_tensor*, int> last;   // the tokens -> the position of the last product that reads them
         for (int i = 0; i < graph->n_nodes; i++)
         {
             ggml_tensor* node = graph->nodes[i];
-            if (!tsg::metal_w4a8_shape(node)) continue;
-            auto [it, first] = last.try_emplace(node->src[1], i);
+            if (owned_kind(node) != TSG_GRAPH_INT4_PRODUCT) continue;
+            auto [it, first] = last.try_emplace(node->src[0], i);
             if (first) continue;
             const int to = it->second + 1;
             std::rotate(graph->nodes + to, graph->nodes + i, graph->nodes + i + 1);
             for (auto& entry : last)
-                if (entry.second >= to && entry.first != node->src[1]) entry.second++;
+                if (entry.second >= to && entry.first != node->src[0]) entry.second++;
             it->second = to;
         }
     }
@@ -6050,15 +6080,7 @@ namespace
                 while (w->view_src != nullptr) w = w->view_src;
                 if (const Leaf* leaf = leaf_of(g, w); leaf != nullptr && leaf->role == LEAF_WEIGHT) ggml_set_output(node);
             }
-#if defined(TSG_GGML_USE_METAL)
-        // The INT4 products this graph's run may take (GraphProgram.TokenInt8Activations): the ones that read the same tokens
-        // (a layer's query, key, value and output gate) next to each other, so that they share one rounding of those tokens and
-        // one submission. The weights decide which are taken, once they are bound.
-        const bool int4_route = g->token_int8_activations && g_backend_type == BACKEND_TYPE_METAL && g->host_moe.empty()
-            && g->tp_partials.empty() && g->dit_regions == 0 && g->fast_convs == 0 && !g->wide_token_products
-            && tsg::metal_w4a8_available(graph_backend(g));
-        if (int4_route) gather_products_of_one_input(g->graph);
-#endif
+        if (!g->int4_weights.empty() && g->host_moe.empty()) gather_products_of_one_input(g->graph);
         // Before allocation: reordering after lifetime planning would invalidate the alias plan (and a
         // reorder would move nodes across a pause).
         if (g->reorder && g->host_moe.empty()) optimize_graph_for_metal(g->ctx, g->graph);
@@ -6111,6 +6133,11 @@ namespace
                 continue;
             }
             if (leaf.role == LEAF_INPUT || leaf.data == nullptr || leaf.host_only) continue;
+            if (leaf.packed && !ggml_hash_contains(&g->graph->visited_hash_set, leaf.tensor))
+            {
+                leaf.uploaded = false;   // its products read the packed copy
+                continue;
+            }
             const auto usage = leaf.role == LEAF_STATE ? GGML_BACKEND_BUFFER_USAGE_COMPUTE : GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
             // Weights live as long as the model, so even a small one (a norm, a per-head gate
             // constant) keeps a device copy: in compute memory it would be uploaded every run, a
@@ -6162,13 +6189,6 @@ namespace
 #if defined(TSG_GGML_USE_METAL)
         // The int8 route keeps a weight's rows by its data address too (tsg_metal_w8a8.h).
         if (fresh_weights && g->wide_token_products && g_backend_type == BACKEND_TYPE_METAL) tsg::metal_wide_int8_forget();
-        if (int4_route)
-        {
-            std::vector<ggml_tensor*> products;
-            for (int i = 0; i < ggml_graph_n_nodes(g->graph); i++)
-                if (ggml_tensor* node = ggml_graph_node(g->graph, i); tsg::metal_w4a8_shape(node)) products.push_back(node);
-            g->int4_products = tsg::metal_w4a8_take(graph_backend(g), products);
-        }
 #endif
         // Kept to the run's end: the candidates the host reads, and the logits a tied or non-finite row is read from.
         for (GreedyHead& h : g->greedy)
@@ -6775,6 +6795,12 @@ TSG_EXPORT int TSGgml_GraphTokenInt8Activations(void* handle, int on)
     return 1;
 }
 
+/// Whether the initialized backend has kernels for those products (tsg_int4_groups.h).
+TSG_EXPORT int TSGgml_TokenInt8Products()
+{
+    return g_backend != nullptr && tsg::int4_groups_available(g_backend) ? 1 : 0;
+}
+
 // The FP4 types whose products quantize their activations to 8 bits (GraphProgram.Q8Nvfp4Activations: bit 1, NVFP4;
 // GraphProgram.Q8Mxfp4Activations: bit 2, MXFP4), set before the graph's first node: build() asks ggml for GGML_PREC_Q8
 // activations on every product of a matrix of those types. 0 asks for none.
@@ -7264,12 +7290,10 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             if (g_ggml_error_count.load(std::memory_order_acquire) != errors_before)
                 g_backend_compute_failed.store(true, std::memory_order_release);
         }
-        else if ((g->owned_nodes > 0 && (g_backend_type == BACKEND_TYPE_METAL || g_backend_type == BACKEND_TYPE_VULKAN))
-                 || (!g->int4_products.empty() && g_backend_type == BACKEND_TYPE_METAL))
+        else if (g->owned_nodes > 0 && (g_backend_type == BACKEND_TYPE_METAL || g_backend_type == BACKEND_TYPE_VULKAN))
         {
             const std::uint64_t errors_before = g_ggml_error_count.load(std::memory_order_acquire);
-            status = run_owned_offload(graph_backend(g), g->graph, g->replayable ? "graph builder decode" : "graph builder prefill",
-                                       g->int4_products);
+            status = run_owned_offload(graph_backend(g), g->graph, g->replayable ? "graph builder decode" : "graph builder prefill");
             if (g_ggml_error_count.load(std::memory_order_acquire) != errors_before)
                 g_backend_compute_failed.store(true, std::memory_order_release);
         }
