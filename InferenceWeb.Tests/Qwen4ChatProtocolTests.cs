@@ -125,6 +125,16 @@ public class Qwen4ChatProtocolTests : IDisposable
     }
 
     [Fact]
+    public void ForcedToolCalls_UseXmlOnlyForTheTestedTemplates()
+    {
+        Assert.True(OpenAIChatAdapter.UsesQwenXmlToolGrammar(Arch, Template.Value));
+        Assert.False(OpenAIChatAdapter.UsesQwenXmlToolGrammar(Arch, null));
+        Assert.False(OpenAIChatAdapter.UsesQwenXmlToolGrammar(Arch, "{{- '<|im_start|>assistant\\n<think>\\n' }}"));
+        Assert.False(OpenAIChatAdapter.UsesQwenXmlToolGrammar("qwen35", Template.Value));
+        Assert.True(OpenAIChatAdapter.UsesQwenXmlToolGrammar("lfm3", null));
+    }
+
+    [Fact]
     public void Registry_DeclaresTheQwen4Framing()
     {
         ChatProtocol protocol = ChatProtocolRegistry.For(Arch)!;

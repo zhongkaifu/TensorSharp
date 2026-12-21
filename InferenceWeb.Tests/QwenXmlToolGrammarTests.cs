@@ -7,7 +7,7 @@ using TensorSharp.Runtime.Grammar;
 namespace InferenceWeb.Tests;
 
 /// <summary>
-/// <see cref="QwenXmlToolGrammar"/> (LFM3's tool_choice required / named) over a vocabulary of
+/// <see cref="QwenXmlToolGrammar"/> (LFM3 and Qwen4 tool_choice required / named) over a vocabulary of
 /// single characters plus the call tags as USER_DEFINED tokens, so every byte of a reply is a
 /// sampling decision: what the grammar admits, what it masks, and that the replies it admits
 /// parse back with the family's parser. Found by eng/lfm3/e2e: a named tool_choice was answered
@@ -122,11 +122,14 @@ public class QwenXmlToolGrammarTests
         var plan = QwenXmlToolGrammar.Compile(Tools, QwenXmlToolChoice.Required);
         _ = Grammar.Parse(plan.Source);
         AssertAccepted(plan, calls);
-        var parser = ChatProtocolRegistry.For("lfm3")!.CreateOutputParser!();
-        parser.Init(false, Tools);
-        ParsedOutput parsed = parser.Add(calls, true);
-        Assert.True(string.IsNullOrWhiteSpace(parsed.Content), parsed.Content);
-        Assert.Equal(calls.Split("</tool_call>").Length - 1, parsed.ToolCalls!.Count);
+        foreach (string architecture in new[] { "lfm3", "qwen4exp" })
+        {
+            var parser = ChatProtocolRegistry.For(architecture)!.CreateOutputParser!();
+            parser.Init(false, Tools);
+            ParsedOutput parsed = parser.Add(calls, true);
+            Assert.True(string.IsNullOrWhiteSpace(parsed.Content), parsed.Content);
+            Assert.Equal(calls.Split("</tool_call>").Length - 1, parsed.ToolCalls!.Count);
+        }
         // Thinking on: the prompt opened the block, the reply closes it, then calls.
         AssertAccepted(plan, "The user wants it. Use the tool.</think>" + calls, thinking: true);
     }
@@ -206,10 +209,17 @@ public class QwenXmlToolGrammarTests
     /// <summary>The same through the real LFM3 vocabulary, where the call tags are USER_DEFINED
     /// tokens and the rest is byte-level BPE (TS_TEST_LFM3_GGUF; only the tokenizer is read).</summary>
     [ModelFact("TS_TEST_LFM3_GGUF")]
-    public void Required_AdmitsTheRealTokenizationOfWellFormedCalls()
+    public void Required_AdmitsTheRealTokenizationOfWellFormedCalls() =>
+        CheckRealTokenization(Environment.GetEnvironmentVariable("TS_TEST_LFM3_GGUF")!);
+
+    [ModelFact("TS_TEST_QWEN4_35B_MODEL")]
+    public void Qwen4_Required_AdmitsTheRealTokenizationOfWellFormedCalls() =>
+        CheckRealTokenization(Environment.GetEnvironmentVariable("TS_TEST_QWEN4_35B_MODEL")!);
+
+    private static void CheckRealTokenization(string modelPath)
     {
         ITokenizer tokenizer;
-        using (var gguf = GgufFile.OpenWithoutSiblingShards(Environment.GetEnvironmentVariable("TS_TEST_LFM3_GGUF")!))
+        using (var gguf = GgufFile.OpenWithoutSiblingShards(modelPath))
             tokenizer = ModelBase.CreateTokenizerFromGguf(gguf);
         var plan = QwenXmlToolGrammar.Compile(Tools, QwenXmlToolChoice.Required);
         foreach (object[] calls in Replies())
