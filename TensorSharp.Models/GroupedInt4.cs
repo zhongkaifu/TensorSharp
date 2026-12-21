@@ -15,7 +15,7 @@ namespace TensorSharp.Models
     /// (Muse-Glimmer 1.5's INT4 release) is stored losslessly as Q4_K, whose 256-value blocks hold eight (scale, min) pairs of
     /// 6-bit codes, by writing the group's one pair eight times. A quantizer that chooses the eight pairs from the weights never
     /// writes eight equal ones block after block, so equal pairs say how the weights were made, and with them that their products
-    /// were trained on dynamic per-token INT8 activations (<see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>).
+    /// were trained on dynamic INT8 activations (<see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>).
     /// </summary>
     internal static class GroupedInt4
     {

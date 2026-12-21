@@ -2,13 +2,15 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 //
 // GraphProgram.TokenInt8Activations on ggml_metal (tsg_metal_w4a8.mm): a product W x of an INT4 weight quantized in groups of
-// 256 (tsg_int4_groups.h's packed copy) and a step's tokens, each token rounded to int8 against its own peak: the arithmetic
-// such weights are trained with (Muse-Glimmer 1.5's INT4 release: asymmetric INT4 weights in groups of 256, dynamic per-token
-// symmetric INT8 activations). Exact, but for the final F32 sums:
+// 256 (tsg_int4_groups.h's packed copy) and a step's tokens, each group of 256 of a token's values rounded to int8 against its
+// own peak. Such weights are trained with int8 activations at one scale a token (Muse-Glimmer 1.5's INT4 release: asymmetric
+// INT4 weights in groups of 256, dynamic per-token symmetric INT8 activations); a scale a group is finer at the same cost,
+// since the sums are taken a group at a time anyway (perplexity: GraphProgram.TokenInt8Activations). Exact, but for the final F32
+// sums:
 //
-//   dst[t, n] = peak[t] / 127 * sum_g ( s[n, g] * sum_k q[n, g, k] a[t, g, k]  -  z[n, g] * sum_k a[t, g, k] )
+//   dst[t, n] = sum_g p[t, g] ( s[n, g] * sum_k q[n, g, k] a[t, g, k]  -  z[n, g] * sum_k a[t, g, k] )
 //
-// with a the token's int8 codes, q the weight's 4-bit codes and s, z the group's scale and offset. One token's inner sums run
+// with a the token's int8 codes and p their scale, q the weight's 4-bit codes and s, z the group's scale and offset. One token's inner sums run
 // on the shader cores (tsg_w4a8_one), more as uint8 x uint4 -> int32 on the Metal 4 tensor API (the M5 GPU's neural
 // accelerators, tsg_w4a8_gemm). The operands' types ask for two things:
 //   - the 4-bit codes stay in the order the GGUF holds them. A Q4_K block keeps element 64 j + l in the low and element
@@ -48,57 +50,49 @@ static inline float3 tsg_w4_head(device const TsgW4Chunk& c, ushort row)
     return float3(d.x * float(e.x & 63), d.y * float(e.y & 63), 128.0f * float((e.x >> 6) | ((e.y >> 6) << 2) | (e.z << 4)));
 }
 
-// One group's part of a row's sum (every integer here is below 2^24: exact in F32).
-static inline float tsg_w4_add(float sum, float3 head, float products, float tokens)
+// One group's part of a row's sum: `token` is the token's scale there and that times the sum of its codes (every integer here
+// is below 2^24: exact in F32).
+static inline float tsg_w4_add(float sum, float3 head, float products, float2 token)
 {
-    return fma(-head.y, tokens, fma(head.x, products - head.z, sum));
+    return fma(-head.y, token.y, fma(head.x * token.x, products - head.z, sum));
 }
 
-// One threadgroup a token: its codes + 128 in the weights' nibble order, scale[t] = peak / 127 and the codes' sums a group.
-// A token of zeros, or whose peak is not finite, gives zero codes and scale 0 or its peak (so a NaN stays one).
-kernel void tsg_a8_groups(device const float* x [[buffer(0)]], device uchar* codes [[buffer(1)]], device float* scale [[buffer(2)]],
-                          device float* sums [[buffer(3)]], constant TsgW4Args& a [[buffer(4)]],
-                          uint t [[threadgroup_position_in_grid]], ushort tid [[thread_position_in_threadgroup]],
+// One threadgroup a token, a simdgroup a group of 256: the codes + 128 in the weights' nibble order, and in heads[t, g] the
+// group's scale (peak / 127) and that times the sum of the codes. A group of zeros has scale 0; one whose peak is not finite
+// gives zero codes and a scale that is not finite (its products are NaN).
+kernel void tsg_a8_groups(device const float* x [[buffer(0)]], device uchar* codes [[buffer(1)]], device float2* heads [[buffer(2)]],
+                          constant TsgW4Args& a [[buffer(3)]], uint t [[threadgroup_position_in_grid]],
                           ushort ntg [[threads_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
                           ushort sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float partial[32];
     if (int(t) >= a.M) return;
     device const float* row = x + long(t) * a.ld_x;
-    const int G = a.K / 256, groups = ntg / 32;
-    float m = 0.0f;
-    for (int e = tid; e < a.K; e += ntg) m = fmax(m, fabs(row[e]));
-    m = simd_max(m);
-    if (lane == 0) partial[sg] = m;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float peak = lane < groups ? partial[lane] : 0.0f;
-    peak = simd_max(peak);
-    const float inv = peak > 0.0f && peak <= 3.0e38f ? 127.0f / peak : 0.0f;
-    if (tid == 0) scale[t] = peak / 127.0f;
     device uchar* out = codes + long(t) * a.K;
-    // A simdgroup a group of 256: 8 neighbouring nibbles a lane.
+    const int G = a.K / 256, groups = ntg / 32;
     for (int g = sg; g < G; g += groups)
     {
-        int s = 0;
-        _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < 8; i++)
-        {
-            const int nibble = lane * 8 + i, byte = nibble >> 1;
-            const int e = (byte >> 5) * 64 + (nibble & 1) * 32 + (byte & 31);
-            const int c = int(clamp(rint(row[g * 256 + e] * inv), -127.0f, 127.0f));
-            out[g * 256 + nibble] = uchar(c + 128);
-            s += c;
-        }
-        s = simd_sum(s);
-        if (lane == 0) sums[long(t) * G + g] = float(s);
+        // Nibbles 8 lane .. 8 lane + 7 are bytes 4 lane .. 4 lane + 3, low and high: two runs of four values, 32 apart.
+        const int e = g * 256 + (lane >> 3) * 64 + (lane & 7) * 4;
+        const float4 lo = float4(row[e], row[e + 1], row[e + 2], row[e + 3]);
+        const float4 hi = float4(row[e + 32], row[e + 33], row[e + 34], row[e + 35]);
+        const float4 m = fmax(fabs(lo), fabs(hi));
+        // fmax drops a NaN, which the sum keeps.
+        const float peak = simd_max(fmax(fmax(m.x, m.y), fmax(m.z, m.w))) + 0.0f * simd_sum(dot(lo + hi, float4(1.0f)));
+        const float inv = peak > 0.0f && peak <= 3.0e38f ? 127.0f / peak : 0.0f;
+        const int4 cl = int4(clamp(rint(lo * inv), -127.0f, 127.0f)), ch = int4(clamp(rint(hi * inv), -127.0f, 127.0f));
+        device uchar4* to = (device uchar4*) (out + g * 256 + lane * 8);
+        to[0] = uchar4(int4(cl.x, ch.x, cl.y, ch.y) + 128);
+        to[1] = uchar4(int4(cl.z, ch.z, cl.w, ch.w) + 128);
+        const int4 s4 = cl + ch;
+        const int s = simd_sum(s4.x + s4.y + s4.z + s4.w);
+        if (lane == 0) heads[long(t) * G + g] = float2(peak / 127.0f, peak / 127.0f * float(s));
     }
 }
 
 // dst for one token, on the shader cores: a threadgroup a tile, a simdgroup one of its shares of the groups, a lane a weight
 // row (275 GB/s of weights on an M5 Pro, where the tensor API's tiles below read 265).
 kernel void tsg_w4a8_one(device const uchar* A [[buffer(0)]], device const uchar* W [[buffer(1)]], device float* C [[buffer(2)]],
-                         device const float* scale [[buffer(3)]], device const float* sums [[buffer(4)]],
-                         constant TsgW4Args& a [[buffer(5)]],
+                         device const float2* tokens [[buffer(3)]], constant TsgW4Args& a [[buffer(4)]],
                          threadgroup float* part [[threadgroup(0)]], uint tile [[threadgroup_position_in_grid]],
                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
 {
@@ -130,13 +124,13 @@ kernel void tsg_w4a8_one(device const uchar* A [[buffer(0)]], device const uchar
             const uint4 s = uint4(lo) + uint4(hi);
             acc += s.x + s.y + s.z + s.w;
         }
-        out = tsg_w4_add(out, tsg_w4_head(chunk, lane), float(acc), sums[b]);
+        out = tsg_w4_add(out, tsg_w4_head(chunk, lane), float(acc), tokens[b]);
     }
     part[sg * 32 + lane] = out;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg != 0) return;
     for (int s = 1; s < TSG_W4_SHARES; s++) out += part[s * 32 + lane];
-    C[int(tile) * 32 + lane] = out * scale[0];
+    C[int(tile) * 32 + lane] = out;
 }
 
 // dst on the tensor API. A simdgroup computes a tile of TM tokens x 32 weight rows, or (SPLIT) one of its shares, which are
@@ -145,8 +139,7 @@ kernel void tsg_w4a8_one(device const uchar* A [[buffer(0)]], device const uchar
 // than TM tokens reads rows past them (the scratch holds TM) and drops them.
 template <int TM, int SGM, int SGN, bool SPLIT>
 kernel void tsg_w4a8_gemm(device const uchar* A [[buffer(0)]], device const uchar* W [[buffer(1)]], device float* C [[buffer(2)]],
-                          device const float* scale [[buffer(3)]], device const float* sums [[buffer(4)]],
-                          constant TsgW4Args& a [[buffer(5)]],
+                          device const float2* tokens [[buffer(3)]], constant TsgW4Args& a [[buffer(4)]],
                           threadgroup float* part [[threadgroup(0)]], uint g [[threadgroup_position_in_grid]],
                           ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
 {
@@ -184,15 +177,15 @@ kernel void tsg_w4a8_gemm(device const uchar* A [[buffer(0)]], device const ucha
             auto xa = tA.template slice<256, TM>(b * 256, row0);
             auto xb = tB.template slice<256, TN>(0, 0);
             op.run(xa, xb, acc);
-            // Lane l reads the head of weight row l and the sum of token l: an element takes them from there.
+            // Lane l reads the heads of weight row l and token l: an element takes them from there.
             const float3 head = tsg_w4_head(chunks[b], lane);
-            const float ts = lane < TM ? sums[long(row0 + lane) * G + b] : 0.0f;
+            const float2 token = lane < TM ? tokens[long(row0 + lane) * G + b] : float2(0.0f);
             _Pragma("clang loop unroll(full)")
             for (uint16_t i = 0; i < acc.get_capacity(); ++i)
             {
                 if (!acc.is_valid_element(i)) continue;
                 auto ids = acc.get_multidimensional_index(i);
-                out[i] = tsg_w4_add(out[i], simd_shuffle(head, ushort(ids[0])), float(acc[i]), simd_shuffle(ts, ushort(ids[1])));
+                out[i] = tsg_w4_add(out[i], simd_shuffle(head, ushort(ids[0])), float(acc[i]), simd_shuffle(token, ushort(ids[1])));
             }
         }
         _Pragma("clang loop unroll(full)")
@@ -220,16 +213,18 @@ kernel void tsg_w4a8_gemm(device const uchar* A [[buffer(0)]], device const ucha
         }
     }
     const bool whole = row0 == row_lo && row0 + TM <= a.M;
-    _Pragma("clang loop unroll(full)")
-    for (uint16_t i = 0; i < total.get_capacity(); ++i)
+    if (!whole)
     {
-        if (!total.is_valid_element(i)) continue;
-        auto ids = total.get_multidimensional_index(i);
-        const int n = n0 + ids[0], m = row0 + ids[1];
-        total[i] = total[i] * scale[m];
-        if (!whole && m >= row_lo && m < a.M) C[long(m) * a.ld_y + n] = total[i];
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < total.get_capacity(); ++i)
+        {
+            if (!total.is_valid_element(i)) continue;
+            auto ids = total.get_multidimensional_index(i);
+            const int m = row0 + ids[1];
+            if (m >= row_lo && m < a.M) C[long(m) * a.ld_y + n0 + ids[0]] = total[i];
+        }
     }
-    if (whole)
+    else
     {
         tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(a.ld_y, a.M));
         total.store(tC.template slice<TN, TM>(n0, row0));
@@ -238,7 +233,7 @@ kernel void tsg_w4a8_gemm(device const uchar* A [[buffer(0)]], device const ucha
 
 #define TSG_W4A8(NAME, TM, SGM, SGN, SPLIT) \
     template [[host_name(NAME)]] kernel void tsg_w4a8_gemm<TM, SGM, SGN, SPLIT>(device const uchar*, device const uchar*, device float*, \
-        device const float*, device const float*, constant TsgW4Args&, threadgroup float*, uint, ushort, ushort);
+        device const float2*, constant TsgW4Args&, threadgroup float*, uint, ushort, ushort);
 TSG_W4A8("tsg_w4a8_16", 16, 1, 1, true)
 TSG_W4A8("tsg_w4a8_32", 32, 1, 1, true)
 TSG_W4A8("tsg_w4a8_wide", 32, 2, 2, false)

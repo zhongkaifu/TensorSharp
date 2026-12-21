@@ -21,8 +21,8 @@ namespace InferenceWeb.Tests;
 /// <summary>
 /// <see cref="GraphProgram.TokenInt8Activations"/>: products of Q4_K matrices quantized in groups of 256 (every block one scale
 /// and one offset) on TensorSharp's kernels for their packed copies (tsg_int4_groups.h), against the
-/// arithmetic written out in C#: a token's activations rounded to int8 against its own peak, exact integer sums a group, the
-/// groups' scales and offsets applied in F32. The program holds what a decoder layer does: several products of one token
+/// arithmetic written out in C#: each group of 256 of a token's activations rounded to int8 against its own peak, exact integer
+/// sums a group, the groups' scales and offsets applied in F32. The program holds what a decoder layer does: several products of one token
 /// tensor (a small matrix among them), a gate and an up product under a SwiGLU, and a product of a wider token tensor.
 /// </summary>
 public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
@@ -35,8 +35,8 @@ public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
         public readonly byte[] Blocks = blocks;
         public readonly int Values = values, Rows = rows;
 
-        /// <summary>Row <paramref name="n"/> times each token (its codes), before the token's scale, and the sums' magnitude.</summary>
-        public (double Value, double Mass) Times(int n, sbyte[] codes)
+        /// <summary>Row <paramref name="n"/> times a token (its codes and their scale a group), and the sums' magnitude.</summary>
+        public (double Value, double Mass) Times(int n, sbyte[] codes, double[] scales)
         {
             double value = 0, mass = 0;
             for (int g = 0; g < Values / 256; g++)
@@ -52,8 +52,8 @@ public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
                     qa += q * c;
                     a += c;
                 }
-                value += s * qa - z * a;
-                mass += Math.Abs(s * qa) + Math.Abs(z * a);
+                value += scales[g] * (s * qa - z * a);
+                mass += scales[g] * (Math.Abs(s * qa) + Math.Abs(z * a));
             }
             return (value, mass);
         }
@@ -155,26 +155,32 @@ public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
         var worst = new double[rows];
         Parallel.For(0, rows, t =>
         {
-            (sbyte[] Codes, double Scale) Round(float[] x, int values)
+            (sbyte[] Codes, double[] Scales) Round(float[] x, int values)
             {
-                ReadOnlySpan<float> row = x.AsSpan(t * values, values);
-                float peak = 0;
-                foreach (float v in row) peak = Math.Max(peak, Math.Abs(v));
                 var codes = new sbyte[values];
-                float inv = peak > 0 ? 127f / peak : 0f;
-                for (int k = 0; k < values; k++) codes[k] = (sbyte)Math.Clamp(MathF.Round(row[k] * inv, MidpointRounding.ToEven), -127f, 127f);
-                return (codes, peak / 127.0);
+                var scales = new double[values / 256];
+                for (int g = 0; g < scales.Length; g++)
+                {
+                    ReadOnlySpan<float> group = x.AsSpan(t * values + g * 256, 256);
+                    float peak = 0;
+                    foreach (float v in group) peak = Math.Max(peak, Math.Abs(v));
+                    float inv = peak > 0 ? 127f / peak : 0f;
+                    for (int k = 0; k < 256; k++)
+                        codes[g * 256 + k] = (sbyte)Math.Clamp(MathF.Round(group[k] * inv, MidpointRounding.ToEven), -127f, 127f);
+                    scales[g] = peak / 127f;
+                }
+                return (codes, scales);
             }
             var x = Round(tokens.X, K);
             var y = Round(tokens.Y, Wide);
             double bad = 0;
             void Check(float value, double want, double mass) => bad = Math.Max(bad, mass == 0 ? Math.Abs(value) : Math.Abs(value - want) / mass);
-            void Product(Matrix m, (sbyte[] Codes, double Scale) a, float[] into)
+            void Product(Matrix m, (sbyte[] Codes, double[] Scales) a, float[] into)
             {
                 for (int n = 0; n < m.Rows; n++)
                 {
-                    var (v, mass) = m.Times(n, a.Codes);
-                    Check(into[t * m.Rows + n], v * a.Scale, mass * a.Scale);
+                    var (v, mass) = m.Times(n, a.Codes, a.Scales);
+                    Check(into[t * m.Rows + n], v, mass);
                 }
             }
             Product(w[0], x, got[0]);
@@ -182,13 +188,11 @@ public sealed class GroupedInt4ProductTests(ITestOutputHelper output)
             Product(w[2], y, got[2]);
             for (int n = 0; n < Ffn; n++)
             {
-                var (g, gm) = w[3].Times(n, x.Codes);
-                var (u, um) = w[4].Times(n, x.Codes);
-                g *= x.Scale;
-                u *= x.Scale;
+                var (g, gm) = w[3].Times(n, x.Codes, x.Scales);
+                var (u, um) = w[4].Times(n, x.Codes, x.Scales);
                 double sigmoid = 1 / (1 + Math.Exp(-g));
                 // An error of the gate moves silu by at most 1.1 of it, one of the up product by silu(gate).
-                Check(got[3][t * Ffn + n], g * sigmoid * u, 1.1 * gm * x.Scale * Math.Abs(u) + Math.Abs(g) * um * x.Scale);
+                Check(got[3][t * Ffn + n], g * sigmoid * u, 1.1 * gm * Math.Abs(u) + Math.Abs(g) * um);
             }
             worst[t] = bad;
         });

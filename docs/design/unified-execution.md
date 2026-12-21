@@ -1006,13 +1006,15 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   2304 x 2304, 512 rows) 7 routes take 3.26 ms against 3.08 for 8 and 3 routes 1.83 ms against 1.89 for 4. Every other
   backend, the mat-vec path and the counts with kernels take one `ggml_mul_mat_id`.
 * **INT4 weights with INT8 activations on GGML (Metal, CUDA):** a checkpoint trained with INT4 weights in groups of 256 and
-  dynamic per-token INT8 activations (Muse-Glimmer 1.5's INT4 release) reaches a GGUF as Q4_K whose 256-value blocks repeat one
+  dynamic INT8 activations (Muse-Glimmer 1.5's INT4 release) reaches a GGUF as Q4_K whose 256-value blocks repeat one
   scale and one offset eight times. `GroupedInt4` recognizes such a file, and the shared decoder marks its programs
   `GraphProgram.TokenInt8Activations`: a program attribute, so any family and any executor may honour it. Where the backend has
   kernels (`GraphCapabilities.TokenInt8Products`), the builder's `MatMul` lowering emits a node of TensorSharp's own
   (`TSG_GRAPH_INT4_PRODUCT`) that reads a packed device copy of the weight (`tsg_int4_groups.h`: tiles of 32 rows, 135 bytes a
   group instead of 144, in the order the kernels read them). The copy takes the weight's place: a leaf that only such products
-  read is neither bound nor uploaded. Every row count takes the route and a row's bits do not depend on the rows beside it, so a
+  read is neither bound nor uploaded. The activations take one INT8 scale for each 256 values, where the checkpoint was trained
+  with one a token: the sums are per group anyway, and perplexity over 5,888 tokens is that of unrounded activations (8.758
+  against 8.765; one scale a token 8.841, argmax agreement 97.7% against 93.1%). Every row count takes the route and a row's bits do not depend on the rows beside it, so a
   verify window computes what one-token steps do. A matrix with one block of eight pairs, every other weight and every other
   backend keep the products they had. `TS_GROUPED_INT4=0` turns the route off.
 * **TensorSharp's own nodes on ggml_metal** (`QuantRound`, `PoolMax1d`, the vocabulary-wide `TopK`, the INT4 products) run

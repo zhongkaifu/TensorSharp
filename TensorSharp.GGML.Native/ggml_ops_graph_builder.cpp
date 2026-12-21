@@ -513,7 +513,7 @@ namespace
         // (GraphProgram.Q8Nvfp4Activations, GraphProgram.Q8Mxfp4Activations): build() requests GGML_PREC_Q8 for src1 of every
         // MUL_MAT and MUL_MAT_ID on a matrix of those types. Set before the first node.
         int q8_fp4_activations = 0;
-        // The program's products of INT4 weights in groups of 256 round each token's activations to int8 against its own peak
+        // The program's products of INT4 weights in groups of 256 round each token's activations to int8, a scale a group
         // (GraphProgram.TokenInt8Activations), where this backend has kernels for it (int4_product): the weights' packed copies
         // those nodes read. Set before the first node.
         bool token_int8_activations = false;
@@ -6780,7 +6780,7 @@ TSG_EXPORT int TSGgml_GraphDrafting(void* handle, int on)
     return 1;
 }
 
-/// The program's products of INT4 weights in groups of 256 round each token's activations to int8 against its own peak
+/// The program's products of INT4 weights in groups of 256 round each token's activations to int8, a scale a group
 /// (GraphProgram.TokenInt8Activations), where the backend has kernels for it; elsewhere, and for every other weight, the
 /// products run as stored. Set before the graph's first node.
 TSG_EXPORT int TSGgml_GraphTokenInt8Activations(void* handle, int on)

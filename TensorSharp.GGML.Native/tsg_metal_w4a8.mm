@@ -55,7 +55,7 @@ namespace
         id<MTLLibrary> library = nil;
         int library_state = 0;   // 0 untried, 1 ready, -1 not here
         std::map<std::string, id<MTLComputePipelineState>> pipelines;
-        Mem scratch;   // the tokens' codes [T, K], scales [T] and group sums [T, K / 256]
+        Mem scratch;   // the tokens' codes [T, K] and heads [T, K / 256] (tsg_a8_groups)
         // The open encoder of consecutive products, in the graph's stream (tsg_metal_stream.h) or a command buffer of its own
         // (open), the products it holds, and the activations the scratch holds.
         id<MTLCommandBuffer> open = nil;
@@ -240,9 +240,8 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
                 throw std::runtime_error("w4a8: the kernels are not available");
             // A tile's rows at least: a short window's last rows are read (and dropped).
             const std::int64_t held = std::max<std::int64_t>(M, 32);
-            const std::size_t scales_at = aligned(static_cast<std::size_t>(held * K));
-            const std::size_t sums_at = scales_at + aligned(static_cast<std::size_t>(held) * sizeof(float));
-            const std::size_t need = sums_at + static_cast<std::size_t>(held * G) * sizeof(float);
+            const std::size_t heads_at = aligned(static_cast<std::size_t>(held * K));
+            const std::size_t need = heads_at + static_cast<std::size_t>(held * G) * 2 * sizeof(float);
             if (s.scratch.bytes < need)
             {
                 // The old scratch is still read.
@@ -261,8 +260,7 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             }
             s.encoded++;
             id<MTLComputeCommandEncoder> enc = s.encoder;
-            const ggml_metal_buffer_id codes = region(s.scratch, 0, scales_at), scales = region(s.scratch, scales_at, sums_at - scales_at);
-            const ggml_metal_buffer_id sums = region(s.scratch, sums_at, need - sums_at);
+            const ggml_metal_buffer_id codes = region(s.scratch, 0, heads_at), heads = region(s.scratch, heads_at, need - heads_at);
             Args a{ static_cast<std::int32_t>(M), static_cast<std::int32_t>(N), static_cast<std::int32_t>(K),
                     static_cast<std::int32_t>(ld_x), static_cast<std::int32_t>(node->nb[1] / sizeof(float)), kBand };
             // Products of the same tokens (a layer's query, key, value and gate) round them once.
@@ -273,9 +271,8 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
                 [enc setComputePipelineState:pipeline(s, "tsg_a8_groups")];
                 bind(enc, tensor_id(x), 0);
                 bind(enc, codes, 1);
-                bind(enc, scales, 2);
-                bind(enc, sums, 3);
-                [enc setBytes:&a length:sizeof(a) atIndex:4];
+                bind(enc, heads, 2);
+                [enc setBytes:&a length:sizeof(a) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(M), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 s.held_x = x->data;
@@ -289,9 +286,8 @@ bool metal_w4a8_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             bind(enc, codes, 0);
             bind(enc, region(w->buffer, ggml_backend_buffer_get_base(w->buffer), w->bytes), 1);
             bind(enc, tensor_id(node), 2);
-            bind(enc, scales, 3);
-            bind(enc, sums, 4);
-            [enc setBytes:&a length:sizeof(a) atIndex:5];
+            bind(enc, heads, 3);
+            [enc setBytes:&a length:sizeof(a) atIndex:4];
             [enc setThreadgroupMemoryLength:wide ? 16 : static_cast<NSUInteger>(4 * tm * 32) * sizeof(float) atIndex:0];
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((N / tn) * ((M + tm - 1) / tm)), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];

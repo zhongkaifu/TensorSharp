@@ -2,7 +2,7 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 //
 // GraphProgram.TokenInt8Activations on ggml_metal: a program's products of INT4 weights quantized in groups of 256 (the
-// packed copies of tsg_int4_groups.h) with each token's activations rounded to int8 against its own peak, on int8 x int4
+// packed copies of tsg_int4_groups.h) with each token's activations rounded to int8, every 256 against their own peak, on int8 x int4
 // tensor-API GEMMs (the M5 GPU's neural accelerators), a one-token step's on the shader cores. Kernels in
 // tsm/kernels/tsg_w4a8.metal, which states the arithmetic. ggml is not changed: a product is a node of TensorSharp's own
 // (TSG_GRAPH_INT4_PRODUCT), encoded between the stretches of ggml's nodes (tsg::NodeOffload).
