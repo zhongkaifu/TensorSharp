@@ -225,6 +225,24 @@ namespace TensorSharp.Models
         public override float SpecPreferredBlockGate => HasDFlash && _backend is BackendType.GgmlMetal or BackendType.Mlx
             ? 0f : base.SpecPreferredBlockGate;
 
+        private static readonly bool s_suffixDraft = Environment.GetEnvironmentVariable("TS_MUSE_GLIMMER_SUFFIX_DRAFT") != "0";
+
+        /// <summary>
+        /// Where a lone request's last 16 tokens occurred earlier in its own context, the tokens that followed them are the
+        /// step's proposal in place of the drafter's block, at the block's width. A verify costs the same for either (it
+        /// reads every weight once at any width up to 16 rows) and the lookup costs no draft pass, so a reply that repeats
+        /// its context (a file written back with an edit, a quoted tool result) keeps most of such a window where the
+        /// drafter's block keeps about half of its own; text that repeats nothing never matches and decodes as before. One
+        /// ggml_cuda or direct-CUDA device; TS_MUSE_GLIMMER_SUFFIX_DRAFT=0 turns it off.
+        /// </summary>
+        public override int BatchedSpecSuffixDraftTokens
+            => s_suffixDraft && HasDFlash && Mesh.IsSingleDevice && _backend is BackendType.GgmlCuda or BackendType.Cuda
+                ? DFlashSettings.MaxDraftTokens : 0;
+
+        /// <summary>The proposal's rows are drawn with the request's sampler as the block's are, so a request that samples
+        /// takes it too.</summary>
+        public override bool BatchedSpecSuffixDraftsSampled => true;
+
         protected override string FingerprintExtras =>
             string.Create(CultureInfo.InvariantCulture,
                 $"|muse-glimmer|swa={_window}:{LayerBits(_isSwa)}|rope={_rope.Dims}@{_rope.FreqBase:R}/norm|post={PostNormEpsilon:R}");

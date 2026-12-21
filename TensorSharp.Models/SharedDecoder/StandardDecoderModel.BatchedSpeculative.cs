@@ -73,6 +73,8 @@ namespace TensorSharp.Models
 
         public virtual int BatchedSpecSuffixDraftTokens => 0;
 
+        public virtual bool BatchedSpecSuffixDraftsSampled => false;
+
         /// <summary>
         /// The verify window for <paramref name="requiredRows"/> rows (the anchor and the widest sequence's drafts), within
         /// <paramref name="reservedRows"/>: where <see cref="VerifyRowClasses"/>, the next power of two (2, 4, 8, 16: Magnitude's

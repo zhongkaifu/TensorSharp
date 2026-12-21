@@ -676,6 +676,10 @@ namespace TensorSharp.Runtime.Speculative
         /// <summary>Width of a complete suffix proposal that can replace a single greedy request's learned block.</summary>
         int BatchedSpecSuffixDraftTokens => 0;
 
+        /// <summary>Whether a suffix proposal also replaces the block of a request that samples: its rows are drawn with the
+        /// request's sampler and a draft is kept while the draw equals it, as the block's drafts are.</summary>
+        bool BatchedSpecSuffixDraftsSampled => false;
+
         /// <summary>Measure the entire multi-request step against verifying only its anchors. Requires exact windows.</summary>
         bool BatchedSpecCostGovernor => false;
 

@@ -222,6 +222,11 @@ namespace TensorSharp.Runtime.Scheduling
             public NGramSpeculator? SuffixLookup;
             public int IndexedSuffixTokens;
             public int NextSuffixProbe;
+            // Suffix proposals in a row that kept under half their drafts: each one doubles the wait before the next probe.
+            public int SuffixMisses;
+            // Drafts the drafter's recent blocks had accepted (each block weighs as much as all before it): while they keep
+            // three quarters of what a suffix proposal holds, the drafter is following the text and its block is not replaced.
+            public float BlockAccepted;
         }
 
         public BatchExecutor(
@@ -3901,7 +3906,7 @@ namespace TensorSharp.Runtime.Scheduling
             foreach (var ctx in ctxs)
                 laneBudget = Math.Max(laneBudget, ctx.Exec.MaxDraftTokens);
             int suffixWidth = n == 1 ? batched.BatchedSpecSuffixDraftTokens : 0;
-            if (suffixWidth > 0 && (sampledVerify || ctxs[0].Seq.MediaSpans.Count > 0 || !batched.BatchedSpecExactWindow
+            if (suffixWidth > 0 && ((sampledVerify && !batched.BatchedSpecSuffixDraftsSampled) || ctxs[0].Seq.MediaSpans.Count > 0 || !batched.BatchedSpecExactWindow
                 || !batched.BatchedSpecVerifyKeepsDrafter || !ctxs[0].Exec.SupportsBatchDraft))
                 suffixWidth = 0;
             window = Math.Min(window, 1 + Math.Max(laneBudget, suffixWidth));
@@ -4013,7 +4018,8 @@ namespace TensorSharp.Runtime.Scheduling
             }
 
             bool suffix = false;
-            if (suffixWidth > laneBudget && kMaxes[0] >= suffixWidth && spec.MaxContextLength - positions[0] - 2 >= suffixWidth)
+            if (suffixWidth >= laneBudget && ctxs[0].BlockAccepted * 4 < suffixWidth * 3 && kMaxes[0] >= suffixWidth
+                && spec.MaxContextLength - positions[0] - 2 >= suffixWidth)
             {
                 long probe = Timestamp();
                 suffix = TryProposeSuffix(ctxs[0], anchors[0], positions[0], suffixWidth, drafts[0]);
@@ -4271,8 +4277,17 @@ namespace TensorSharp.Runtime.Scheduling
                 SpecVerifyObserverForTests?.Invoke(new BatchedVerifyRecord((string[])requestIds.Clone(), (int[])positions.Clone(), window,
                     (int[])tokens.Clone(), (int[])kept.Clone(), sampledVerify ? null : (int[])drawn.Clone(), sampledVerify ? rowLogits : null, vocab));
             }
-            if (suffix && kept[0] - 1 < suffixWidth / 2)
-                ctxs[0].NextSuffixProbe = positions[0] + suffixWidth;
+            if (suffix)
+            {
+                // A proposal that kept under half its drafts waits its own width before the next probe, twice as long after
+                // each further one (text whose recurring phrases continue differently each time).
+                var probed = ctxs[0];
+                probed.SuffixMisses = kept[0] - 1 < suffixWidth / 2 ? Math.Min(probed.SuffixMisses + 1, 6) : 0;
+                if (probed.SuffixMisses > 0)
+                    probed.NextSuffixProbe = positions[0] + (suffixWidth << (probed.SuffixMisses - 1));
+            }
+            else if (suffixWidth > 0)
+                ctxs[0].BlockAccepted = (ctxs[0].BlockAccepted + (drafts[0].Count > 0 ? kept[0] - 1 : 0)) / 2;
             long committed = Timestamp();
             // The anchors' and rows' draws, the acceptance and the trunk's commit of the kept rows.
             long commitTicks = committed - verified;

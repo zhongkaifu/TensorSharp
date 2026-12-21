@@ -213,6 +213,7 @@ public partial class SpeculativeExecutionTests
         public bool BatchedSpecVerifiesSunkProposal => VerifiesSunkProposal;
         public int FreeVerifyRows { get; set; } = 1 << 20;
         public int BatchedSpecSuffixDraftTokens { get; set; }
+        public bool BatchedSpecSuffixDraftsSampled { get; set; }
         public bool BatchedSpecExactWindow => ExactVerifyWindow || BatchedSpecCostGovernor || VerifyPadding > 0 || BatchedSpecSuffixDraftTokens > 0;
         public bool BatchedSpecVerifyKeepsDrafter => PrefillSelfCatchUp;
         public int SelectBatchedVerifyWindow(int requiredRows, int reservedRows, ReadOnlySpan<int> positions)
@@ -273,14 +274,17 @@ public partial class SpeculativeExecutionTests
         }
     }
 
+    // The last two: a suffix proposal as wide as the drafter's block still replaces it (it costs no draft pass).
     [Theory]
-    [InlineData(16, 0)]
-    [InlineData(16, 2)]
-    [InlineData(16, 8)]
-    [InlineData(8, 8)]
-    public void BatchedSuffixVerifyRequiresLongMatchAndResumesBlockDraft(int matchingTokens, int acceptedSuffix)
+    [InlineData(16, 0, 4)]
+    [InlineData(16, 2, 4)]
+    [InlineData(16, 8, 4)]
+    [InlineData(8, 8, 4)]
+    [InlineData(16, 8, 8)]
+    [InlineData(8, 8, 8)]
+    public void BatchedSuffixVerifyRequiresLongMatchAndResumesBlockDraft(int matchingTokens, int acceptedSuffix, int blockWidth)
     {
-        const int matchWidth = 16, suffixWidth = 8, blockWidth = 4;
+        const int matchWidth = 16, suffixWidth = 8;
         const string id = "suffix-verify";
         int[] tail = Enumerable.Range(1, matchWidth - 1).ToArray();
         int position = tail.Length * 2 + suffixWidth + 2;
@@ -349,6 +353,64 @@ public partial class SpeculativeExecutionTests
         int emitted = 1 + firstAccepted + 1 + blockWidth;
         Assert.Equal(Enumerable.Range(position - 1, emitted).Select(model.ExpectedNext), seq.OutputTokens);
         Assert.Equal(position + emitted, model.Length(id));
+        Assert.Empty(model.ProtocolViolations);
+    }
+
+    /// <summary>
+    /// A request that samples takes a suffix proposal only where the model says its rows are drawn as the block's are
+    /// (<see cref="IBatchedSpeculativeTarget.BatchedSpecSuffixDraftsSampled"/>); elsewhere it keeps the drafter's block.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BatchedSuffixProposalServesASampledRequestWhereTheModelAllowsIt(bool allowed)
+    {
+        const int matchWidth = 16, width = 4;
+        const string id = "suffix-sampled";
+        // One phrase three times over: every position past the first repeat completes a 16-token match.
+        int[] phrase = Enumerable.Range(1, 20).ToArray();
+        var prompt = phrase.Concat(phrase).Concat(phrase.Take(matchWidth - 1)).ToList();
+        int position = prompt.Count;
+        var model = new FakeBatchedSpeculativeModel
+        {
+            BlockDraftSize = width, BatchedSpecSuffixDraftTokens = width, BatchedSpecSuffixDraftsSampled = allowed,
+            SupportsBatchedSpecLogits = true, ResumesAfterGap = true, PrefillSelfCatchUp = true, CarryOnDevice = true,
+        };
+        var options = new SpeculationOptions
+        {
+            Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = width,
+            MaxDraftTokensExplicit = true, GovernorDisabledForTests = true,
+        };
+        var pool = new BlockPool(64, BlockSize, BlockSize * 4);
+        var scheduler = new ContinuousBatchScheduler(new SchedulerConfig { Speculation = options }, pool);
+        var executor = new BatchExecutor(model, pool, scheduler);
+        var verifies = new List<BatchedVerifyRecord>();
+        executor.SpecVerifyObserverForTests = verifies.Add;
+        var seq = new SequenceState(id, prompt, 64, BlockSize, new SamplingConfig { Temperature = 1f, Seed = 11 });
+        foreach (var block in pool.AllocateNew(8)!) seq.BlockTable.AppendBlock(block);
+        seq.AdvanceComputedTokens(position);
+        seq.Status = SequenceStatus.Running;
+        seq.PendingDeviceToken = phrase[matchWidth - 1];
+        seq.PendingDevicePosition = position;
+        model.Start(id, position);
+
+        var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var work = new List<ScheduledSequenceWork> { new(seq, 1, isNewAdmission: false, isPrefill: false) };
+        var results = new List<SequenceStepResult>();
+        Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+        Assert.Null(Assert.Single(results).Error);
+
+        var verify = Assert.Single(verifies);
+        Assert.Equal(width + 1, verify.Window);
+        Assert.NotNull(verify.Logits);
+        if (allowed)
+        {
+            // The tokens that followed the phrase's 16th the last time.
+            Assert.Equal(phrase[matchWidth..(matchWidth + width)], verify.Tokens[1..]);
+            Assert.Equal(0, model.BlockDraftCalls);
+        }
+        else
+            Assert.Equal(1, model.BlockDraftCalls);
         Assert.Empty(model.ProtocolViolations);
     }
 
