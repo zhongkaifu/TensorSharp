@@ -36,12 +36,12 @@
     <div class="home-feature-grid">
       <a class="home-feature" href="models-text_zh-cn.html">
         <h3>文本与多模态推理</h3>
-        <p>使用 Gemma、Qwen、DeepSeek、GLM 等模型聊天、推理，处理图像、音频和文档。可用的输入类型取决于模型。</p>
+        <p>用 Qwen4 阅读文档、用 Muse-Glimmer 1.5 理解视频，或用 Gemma 4 处理文字、图片和音频。多模态输入需要匹配的模型文件。</p>
         <span class="home-card-link">浏览文本模型 →</span>
       </a>
       <a class="home-feature" href="models-image_zh-cn.html">
         <h3>图像与视频生成</h3>
-        <p>用 Qwen-Image 2.1 与 8 步 Turbo 生成和编辑图像，支持蒙版编辑与兼容的 LoRA 插件。用 LTX 2.5 或 MiniMax-H3 联合生成视频与立体声音频，或用 Wan 生成视频。</p>
+        <p>用 Qwen-Image 2.1、Turbo 或 MiniMax-H3-Image 生成和编辑图像。用 LTX 2.5 或 MiniMax-H3 生成带立体声的视频，或用 Wan 生成无声视频。</p>
         <span class="home-card-link">浏览媒体模型 →</span>
       </a>
       <a class="home-feature" href="knowledge_zh-cn.html"><h3>个人知识库</h3><p>把文件、文件夹与已保存聊天导入本地集合，检索文档、OCR 与媒体派生文本，并在回答中追溯引用来源。</p><span class="home-card-link">建立可复用资料库 →</span></a>
@@ -57,7 +57,7 @@
       </a>
       <a class="home-feature" href="backends_zh-cn.html">
         <h3>CPU 与 GPU 加速</h3>
-        <p>选择纯 C# CPU，或原生 CPU、CUDA、Vulkan、Metal、MLX 后端。各路径的模型、量化与硬件支持范围均有文档说明。</p>
+        <p>当前源码默认在 Mac 上使用 Metal，在 Windows 和 Linux 上优先使用构建与设备均支持的 CUDA。也可手动选择 Vulkan、MLX 或 CPU 后端。</p>
         <span class="home-card-link">选择计算后端 →</span>
       </a>
       <a class="home-feature" href="code-api_zh-cn.html">
@@ -93,6 +93,7 @@
     </div>
     <h3 id="quickstart-e4b">选择模型与计算后端</h3>
     <p>第一次从源码运行？可从 <a href="getting-started_zh-cn.html#e4b-fast-lane">Gemma 4 E4B 教程</a>开始。Apple Silicon、NVIDIA、Vulkan 与 CPU 的配置见<a href="backends_zh-cn.html">计算后端指南</a>。模型权重需要单独下载。</p>
+    <p>从 <code>main</code> 构建时，可查看<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/PROJECT_STATUS_zh-cn.md">v2026.12.09 以来的变化</a>和<a href="benchmarks_zh-cn.html#muse-glimmer-15">Muse-Glimmer 1.5 在 Metal 与 CUDA 上的对比</a>。</p>
     <p class="page-foot-note">发行包对应各自的发布标签，当前源码可能包含较新功能。可用下载文件与平台要求见<a href="tensoragent_zh-cn.html#downloads">桌面版指南</a>。iPhone 与 iPad 通过<a href="agentic_zh-cn.html#ios">源码构建</a>。</p>
   </section>
 
@@ -142,17 +143,22 @@
       <ul class="model-links">
         <li><a href="models-text_zh-cn.html#gemma4-fast-lane">Gemma 4</a></li>
         <li><a href="models-text_zh-cn.html#qwen35">Qwen 3.5 / 3.6 / 3.8 27B</a></li>
+        <li><a href="models-text_zh-cn.html#qwen3vl">Qwen3-VL</a></li>
         <li><a href="models-text_zh-cn.html#qwen4">Qwen4-35B-A3B</a></li>
         <li><a href="models-text_zh-cn.html#qwen4exp">Qwen 3.8 Flash Next</a></li>
-        <li><a href="models-text_zh-cn.html#deepseek41">DeepSeek V4.1 Flash</a></li>
+        <li><a href="models-text_zh-cn.html#deepseek41">DeepSeek V4.1 Flash 1214</a></li>
         <li><a href="models-text_zh-cn.html#glm">GLM 5.x</a></li>
+        <li><a href="models-text_zh-cn.html#glm53">GLM-5.3-Flash</a></li>
         <li><a href="models-text_zh-cn.html#bonsai2">Bonsai2 (Qwen 3.5)</a></li>
         <li><a href="models-text_zh-cn.html#gptoss">GPT OSS</a></li>
         <li><a href="models-text_zh-cn.html#nemotron">Nemotron-H</a></li>
         <li><a href="models-text_zh-cn.html#mistral3">Mistral 3</a></li>
         <li><a href="models-text_zh-cn.html#hunyuan-dense">Hunyuan Dense</a></li>
+        <li><a href="models-text_zh-cn.html#inkling2">Inkling 2 Mini</a></li>
+        <li><a href="models-text_zh-cn.html#raon">Raon-1 nano</a></li>
         <li><a href="models-text_zh-cn.html#lfm3">LFM3 / LFM3-Omni</a></li>
         <li><a href="models-text_zh-cn.html#muse-glimmer">Muse-Glimmer</a></li>
+        <li><a href="models-text_zh-cn.html#muse-glimmer-15">Muse-Glimmer 1.5</a></li>
         <li><a href="models-text_zh-cn.html#muse-spark">Muse Spark</a></li>
         <li><a href="models-text_zh-cn.html#minimax-m3">MiniMax-M3.1-Flash</a></li>
       </ul>
@@ -168,6 +174,7 @@
       <h3>图像与视频生成</h3>
       <ul class="model-links">
         <li><a href="models-image_zh-cn.html#qwen-image-21">Qwen-Image-2.1</a></li>
+        <li><a href="models-image_zh-cn.html#minimax-h3-image">MiniMax-H3-Image</a></li>
         <li><a href="models-video_zh-cn.html#ltx-25">LTX 2.5 Distilled</a></li>
         <li><a href="models-video_zh-cn.html#minimax-h3">MiniMax-H3</a></li>
         <li><a href="models-video_zh-cn.html#wan">Wan 2.1 / 2.2</a></li>
@@ -179,6 +186,14 @@
         <li><a href="embeddings_zh-cn.html">EmbeddingGemma 2</a></li>
         <li><a href="embeddings_zh-cn.html">Snowflake Arctic Embed L v2.0</a></li>
         <li><a href="embeddings_zh-cn.html">all-MiniLM-L6-v2</a></li>
+      </ul>
+    </div>
+    <div class="model-group">
+      <h3>语音与音乐</h3>
+      <ul class="model-links">
+        <li><a href="models_zh-cn.html#whisper">Whisper</a></li>
+        <li><a href="models_zh-cn.html#kokoro">Kokoro-82M</a></li>
+        <li><a href="models_zh-cn.html#ace-step">ACE-Step 1.5</a></li>
       </ul>
     </div>
     <p class="model-note">各家族的后端、多模态输入、工具调用与验证范围不同。<a href="models_zh-cn.html">查看完整能力矩阵 →</a></p>

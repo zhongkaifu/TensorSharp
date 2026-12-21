@@ -19,6 +19,9 @@
   <p class="lede">三个视频家族：<strong>LTX 2.5 Distilled</strong> 联合生成视频与 48 kHz 立体声，<strong>MiniMax-H3</strong> 联合生成视频与 32 kHz 立体声，<strong>Wan 2.1 / 2.2</strong> 生成视频。下面说明当前实现、文件、配方与实际验证范围。</p>
   <div class="callout note"><div class="ic">💡</div><p>这些命令遵循与文本模型示例相同的约定：Hugging Face CLI、从仓库根目录源码构建，并把 <code>--backend</code> 换成与你硬件匹配的值。参见<a href="models-text_zh-cn.html#download-run">按家族下载与运行</a>。</p></div>
 
+  <h2 id="studio">在 Video Studio 中编辑项目</h2>
+  <p>从浏览器聊天或 TensorAgent 打开 <strong>Video Studio</strong>，可在时间线上编排片段、审核编辑建议并导出本地 MP4。手动编辑无需加载模型。桌面端导入依赖 <code>ffprobe</code>，生成和导出还需要支持 H.264 与 AAC 的 <code>ffmpeg</code>。详见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/video-studio.md">设置指南</a>和<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/video-studio-validation.md">已测场景</a>（英文）。</p>
+
   <h2 id="ltx-25">LTX 2.5 Distilled（视频与 48 kHz 立体声）</h2>
   <p>当前源码实现完整两阶段蒸馏管线：专用 48 层 Gemma 4 Unified 编码器、音视频连接器、联合去噪器、视频 VAE 与音频 VAE/声码器。先以输出尺寸的一半运行 8 个发布方指定的 ancestral Euler 步，随后用必需的 2 倍潜变量放大器放大，再以完整尺寸精修 3 步；CFG 固定为 1。<code>steps: 8</code> 指第一阶段的固定调度。显式 <code>--sampler euler</code> 仅用于确定性诊断。</p>
   <p><code>config/ltx-2.5-distilled.json</code> 固定五个文件的提交与 SHA-256，共 44,764,412,884 字节。官方伴随文件需要先获得 Hugging Face 访问许可，并设置 <code>HF_TOKEN</code>、<code>HUGGING_FACE_HUB_TOKEN</code> 或 HF CLI 令牌缓存。专用编码器内嵌分词器；普通 Gemma 4 检查点不能替代。默认使用卷积视频 VAE。</p>
@@ -28,7 +31,7 @@ dotnet run --project TensorSharp.Cli -- \
   --prompt "A red toy car drives along a quiet road in warm afternoon light." \
   --diffusion-seed 42 --output ltx25.mp4</code></pre>
   <p>默认输出 <strong>1024×1024、17 帧、24 fps</strong>；宽高必须是 64 的倍数，帧数遵循 <code>8k+1</code>。TensorAgent 的 <strong>LTX 2.5 Distilled — Q4_K_M + BF16</strong> 实验条目使用保守的 48 GB 档位，Download 下载五个文件，Use 激活模型；这不是已证明的最低内存，也不保证任意尺寸和时长。</p>
-  <p><code>cuda</code> / <code>ggml_cuda</code> 使用 TensorSharp 的直接 CUDA 执行器，<code>mlx</code> / <code>ggml_metal</code> 使用 MLX，<code>cpu</code> / <code>ggml_cpu</code> 使用直接 CPU 实现；不支持 Vulkan 与多 GPU。Apple 进程启动时设置 <code>MLX_ENABLE_TF32=0</code> 可保持 Float32 质量路径；Mac 应用在启动时设置这个默认值。桌面 MP4 音轨需要 FFmpeg 或 <code>TS_FFMPEG</code>，同时保留原始 48 kHz 立体声 WAV；Mac 应用使用 AVFoundation。</p>
+  <p><code>cuda</code> / <code>ggml_cuda</code> 使用 TensorSharp 的直接 CUDA 执行器，<code>mlx</code> / <code>ggml_metal</code> 使用 MLX，<code>cpu</code> / <code>ggml_cpu</code> 使用直接 CPU 实现；不支持 Vulkan。多卡去噪时使用 <code>--backend cuda</code>，在 <code>--layer-split N</code> 和 <code>--tp N</code> 中任选一种。<code>ggml_cuda</code> 使用单卡。Apple 进程启动时设置 <code>MLX_ENABLE_TF32=0</code> 可保持 Float32 质量路径；Mac 应用在启动时设置这个默认值。桌面 MP4 音轨需要 FFmpeg 或 <code>TS_FFMPEG</code>，同时保留原始 48 kHz 立体声 WAV；Mac 应用使用 AVFoundation。</p>
   <h3 id="ltx-25-conditioning">时间引导与身份参考</h3>
   <p>支持首帧、尾帧、首尾帧与位于指定输出帧位置的多张图像。普通 <code>referenceImages</code> 列表会被当作均匀分布的时间关键帧；一张图像固定第零帧。<code>videoMode: "ref"</code> 则需要可选的 Ingredients IC-LoRA，把人物、道具或场景作为身份参考，并保留一次完整尺寸生成；其训练预览为 768×448×121。参考视频/音频、retake、专门控制管线、HDR/EXR 与多 GPU 尚不可用。</p>
   <p><code>--video-upscaler</code> / <code>TS_VIDEO_UPSCALER</code> 指定放大器；可选 <code>--video-diffusion-vae</code> 选择颗粒/闪烁更少但较柔和的扩散解码器，仅支持 MLX/CPU，CUDA 会拒绝。实际 CUDA、MLX 与 Mac Catalyst 短片验证、数值参考与局限详见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/ltx-2.5_zh-cn.md">模型卡</a>与<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/eng/validation/README-ltx25.md">复现指南</a>。组件测试、旧版单阶段耗时与成功导出均不能证明当前两阶段管线的通用质量或性能对等。</p>
@@ -209,6 +212,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
   <div class="callout tip"><div class="ic">⚡</div><p><strong>请在 Wan 训练过的分辨率上生成。</strong>Wan 的训练分辨率是 480p（832×480）与 720p（1280×704），TI2V-5B 原生就是 720p 模型。低于约 0.3 MP 时 DiT 已经超出分布，无论花多少步，画面都会发糊、不稳定并出现偏色——低于该阈值时流水线会给出警告。请先在受支持的分辨率上生成，再缩小，而不是直接生成小尺寸。</p></div>
 
   <h2 id="video">Wan 的伴随文件、成本与分辨率</h2>
+  <p>GGML 每次运行 VAE 解码时都会检查可用显存。在 <code>ggml_cuda</code> 上运行 TI2V-5B 时，解码器会为计算图预留空间，必要时把画面切成横向条带。即使分辨率相同，其他任务占用的显存也会影响条带数量。</p>
   <p>Wan 把<strong>提示词</strong>——在 Wan 2.2 检查点上还可以加一张<strong>上传的首帧图像</strong>——变成 H.264 MP4。<code>--model</code> 指定的 GGUF 只是 DiT，TensorSharp 会在其旁边解析两个伴随文件（放在 <code>VAE/</code>、<code>HighNoise/</code> 或 <code>LowNoise/</code> 子目录中同样可以）：</p>
   <ul>
     <li><strong>UMT5-XXL 文本编码器</strong> —— 提示词 → 条件向量（<code>--video-text-encoder</code> / <code>TS_VIDEO_TEXT_ENCODER</code>）。去噪开始前即从显存释放。</li>

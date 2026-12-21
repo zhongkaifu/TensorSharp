@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>服务器与 Web UI — TensorSharp 维基</title>
-  <meta name="description" content="启动 TensorSharp.Server.Host：浏览器聊天界面、兼容 Ollama/OpenAI 的 HTTP 端点、Agent Skills、沙箱化代码执行与批处理调参。">
+  <meta name="description" content="启动 TensorSharp.Server.Host：浏览器聊天界面、兼容 Ollama/OpenAI/Anthropic 的 HTTP 端点、Agent Skills、沙箱化代码执行与批处理调参。">
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/style.css">
   <script>try{var t=localStorage.getItem('ts-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.classList.toggle('dark',t==='dark');}catch(e){}</script>
@@ -16,7 +16,7 @@
 <main class="content" id="content">
   <div class="breadcrumb"><a href="index_zh-cn.html">首页</a> › 服务器与 Web UI</div>
   <h1>服务器与 Web UI</h1>
-  <p class="lede"><code>TensorSharp.Server.Host</code>（基于 <code>TensorSharp.Server</code> 库）是一个 ASP.NET Core 应用，托管单个模型检查点，并在同一端口上暴露浏览器聊天 UI 以及兼容 Ollama 和 OpenAI 的 REST API。连续批处理引擎负责并发。</p>
+  <p class="lede"><code>TensorSharp.Server.Host</code>（基于 <code>TensorSharp.Server</code> 库）是一个 ASP.NET Core 应用，托管单个模型检查点，并在同一端口上暴露浏览器聊天 UI 以及兼容 Ollama、OpenAI 和 Anthropic 的部分 API。连续批处理引擎负责并发。</p>
   <nav aria-label="页面阅读路线"><ol>
     <li><a href="#start">启动本地服务器</a></li>
     <li><a href="#use">使用浏览器或 API</a></li>
@@ -41,7 +41,7 @@ curl -sS http://127.0.0.1:5000/v1/models</code></pre>
   -H "Content-Type: application/json" \
   -d '{"model":"gemma-4-E4B-it-Q8_0.gguf","messages":[{"role":"user","content":"Reply with one short hello."}],"max_tokens":32}'</code></pre>
   <p>API 基址是 <strong><code>http://127.0.0.1:5000</code></strong>。内置 <code>wwwroot/</code> 存在且启用时，<strong><a href="http://127.0.0.1:5000/"><code>GET /</code></a></strong> 会返回其中的 <code>index.html</code> 聊天界面。<code>GET /health</code> 始终返回存活响应 <code>"TensorSharp.Server is running"</code>；这不检查模型是否就绪。Web UI 未启用或 <code>index.html</code> 不存在时，<code>/</code> 才回退为同一个存活响应。</p>
-  <div class="callout note"><div class="ic">📌</div><p>推理必须在启动时传入 <code>--model</code>。服务器只托管启动时指定的 GGUF，以及可选且必须显式传入的 <code>--mmproj</code>；它不会扫描模型目录或自动探测投影器。<code>/api/models/load</code> 只能用其他受支持后端重新加载同一启动组合。无模型进程不能在运行时选择 GGUF。默认监听地址是 <code>http://0.0.0.0:5000</code>；<code>--port</code>、<code>--host</code> 与 <code>--urls</code>（环境变量 <code>PORT</code> / <code>HOST</code> / <code>ASPNETCORE_URLS</code>）可以改变它。</p></div>
+  <div class="callout note"><div class="ic">📌</div><p>推理必须在启动时传入 <code>--model</code>。服务器只托管启动时指定的检查点（GGUF 或受支持的 <a href="models-text_zh-cn.html#qwen4-safetensors">Qwen4 Safetensors 快照</a>），以及可选且必须显式传入的 <code>--mmproj</code>；它不会扫描模型目录或自动探测投影器。<code>/api/models/load</code> 只能用其他受支持后端重新加载同一启动组合。无模型进程不能在运行时选择检查点。默认监听地址是 <code>http://0.0.0.0:5000</code>；<code>--port</code>、<code>--host</code> 与 <code>--urls</code>（环境变量 <code>PORT</code> / <code>HOST</code> / <code>ASPNETCORE_URLS</code>）可以改变它。</p></div>
 
   <h3 id="built-source">已构建的源码目录</h3>
   <details>
@@ -68,6 +68,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ./models/
     <tbody>
       <tr><td>在浏览器中聊天</td><td>打开 <code>http://127.0.0.1:5000/</code>，再看<a href="#webui">界面功能</a>。</td><td>需要启用并部署 <code>wwwroot/index.html</code>。</td></tr>
       <tr><td>使用 OpenAI 兼容客户端</td><td>API 基址为 <code>http://127.0.0.1:5000/v1</code>；见<a href="http-api_zh-cn.html#openai">Chat Completions 与 Responses</a>。</td><td>是否支持工具、思考与媒体取决于模型及端点。</td></tr>
+      <tr><td>使用 Anthropic SDK</td><td>调用<a href="http-api_zh-cn.html#anthropic">消息与 token 计数接口</a>时，基址填 <code>http://127.0.0.1:5000</code>。</td><td>将 <code>model</code> 设为 <code>/v1/models</code> 返回的模型 ID。</td></tr>
       <tr><td>使用 Ollama 兼容客户端</td><td>见<a href="http-api_zh-cn.html#ollama">Ollama 请求示例</a>。</td><td><code>/api/chat/ollama</code> 是兼容路由；<code>/api/chat</code> 使用 Web UI 的 SSE 协议。</td></tr>
     </tbody>
   </table></div>
@@ -137,7 +138,8 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/s
   <h3 id="sampling">服务器级默认采样</h3>
   <details>
     <summary>默认采样与请求覆盖规则</summary>
-  <p>默认值会填补请求未提供的任何字段。开箱即用的默认值与 Ollama 一致：temperature <code>0.8</code>、top-k <code>40</code>、top-p <code>0.9</code>、min-p <code>0</code>、在最近 <code>64</code> 个 token 上的重复惩罚 <code>1.1</code>、存在/频率惩罚 <code>0</code>、seed <code>-1</code>。你显式配置过的参数还会<em>覆盖</em>客户端为其发来的值 —— 很多聊天客户端（如 VS Code Copilot Chat）会把 <code>temperature</code>/<code>top_p</code> 硬编码进每一次请求。加上 <code>--sampling-precedence request</code> 可把控制权交还给客户端。</p>
+  <p>默认情况下，启动参数、配置文件或环境变量中指定的采样值优先于请求中的同名字段。使用 <code>--sampling-precedence request</code> 可让客户端优先。两种模式下，如果双方都没有指定某个参数，服务端都会先读取所加载 GGUF 的 <code>general.sampling.*</code> 建议，再回退到<a href="api-reference_zh-cn.html#sampling-params">内置默认值</a>。</p>
+  <p>如果 GGUF 提供了采样建议但没有指定重复惩罚，服务端就用 <code>1.0</code>（关闭）。例如，<a href="models-text_zh-cn.html#muse-glimmer-15">Muse-Glimmer 1.5</a> 使用 temperature <code>1</code>、top-k <code>64</code>、top-p <code>0.95</code>，不加重复惩罚。下面的命令演示如何在启动时指定另一组采样值。</p>
   <pre data-lang="bash"><code>dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ./models/model.gguf --backend ggml_metal --host 127.0.0.1 \
     --temperature 0.7 --top-p 0.9 --top-k 40 --repeat-penalty 1.1 \
     --presence-penalty 0.0 --frequency-penalty 0.0 --seed 42 \
@@ -154,6 +156,9 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --config config/s
       <tr><td>保留时间</td><td><code>--upload-ttl-hours</code> 默认关闭，因为会话会引用附件路径。<code>TENSORSHARP_UPLOAD_DIR</code> 移动默认的二进制旁 <code>uploads/</code> 目录。</td></tr>
     </tbody>
   </table></div>
+
+  <h3 id="telemetry">导出追踪、指标与日志</h3>
+  <p>OpenTelemetry 默认关闭。服务端与 CLI 可用 <code>--otel-endpoint</code> 指定 OTLP 收集器，也可通过 <code>APPLICATIONINSIGHTS_CONNECTION_STRING</code> 接入 Azure Application Insights。导出提示词和回复内容需单独启用。详见<a href="https://github.com/zhongkaifu/TensorSharp/tree/main/examples/opentelemetry">仪表板示例与隐私设置（英文）</a>。</p>
 
   <h2 id="service-modes">按任务选择服务模式</h2>
   <p>按任务选择对应的模型与协议。嵌入与 Jev 已有完整指南；下方保留宿主侧限制，视频与工具细节按需展开。</p>
@@ -249,7 +254,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --host 127.0.0.1 
       <tr><td><code>--mmproj &lt;path|none&gt;</code></td><td>显式多模态投影器：mmproj GGUF；对 Gemma 4 家族（包括 DiffusionGemma）也可以是存放视觉塔的 HuggingFace <code>.safetensors</code> 分片（<code>diffusiongemma-26B-A4B-it</code> 没有发布 mmproj）。只写文件名时相对于模型目录解析；传 <code>none</code> 可禁用。需要 <code>--model</code>；不会自动扫描投影器。</td></tr>
       <tr><td><code>--embeddings</code> · <code>--embedding-threads &lt;N&gt;</code> · <code>--embedding-context-size &lt;N&gt;</code></td><td>托管 GGUF 嵌入编码器而不是聊天模型（见<a href="#embeddings">嵌入服务</a>）；需要 <code>--model</code>。Snowflake/MiniLM 支持 <code>cpu</code>、<code>ggml_cpu</code>、<code>ggml_metal</code> 与 <code>ggml_cuda</code>；EmbeddingGemma 2 还实现了直连 <code>cuda</code>/<code>mlx</code>，并可通过匹配的 <code>--mmproj</code> 接收媒体。Vulkan 嵌入尚未实现；实现可用不代表所有后端的媒体质量或性能已验证一致。生成类路由（聊天、Responses、Ollama、<code>/v1/systemone</code>，以及 <code>/api/image-generate</code>、<code>/api/image-edit</code>、<code>/api/video-generate</code> 与它们的 <code>/stream</code> 形式）返回 400 <code>This server hosts an embedding model. Use /v1/embeddings or /api/embed.</code>；显式指定本机没有的 <code>--backend</code> 时以退出码 2 结束，并打印 <code>error: model load refused: Backend 'X' is not supported on this machine.</code>。后两个参数设置编码器的 CPU 线程数与每条输入的最大 token 数，且需要 <code>--embeddings</code>。</td></tr>
       <tr><td><code>--backend &lt;type&gt;</code></td><td>默认后端：<code>cpu</code>、<code>cuda</code>、<code>mlx</code>、<code>ggml_cpu</code>、<code>ggml_metal</code>、<code>ggml_cuda</code>、<code>ggml_vulkan</code>（默认：自动——macOS 上为 <code>ggml_metal</code>；其他平台在构建带 CUDA 且驱动报告可用的 CUDA 设备时为 <code>ggml_cuda</code>，否则为 <code>ggml_cpu</code>；启动日志写明所选后端及原因；环境变量 <code>BACKEND</code>）。</td></tr>
-      <tr><td><code>--tp &lt;N&gt;</code></td><td>张量并行度，仅用于层内权重切分；默认 1，环境变量 <code>TENSORSHARP_TP_DEGREE</code>。模型与 GPU 后端必须支持此模式。与 <code>--layer-split</code> 互斥；不支持的请求在启动时失败。</td></tr>
+      <tr><td><code>--tp &lt;N&gt;</code></td><td>在层内切分权重的张量并行度，默认 1，环境变量为 <code>TENSORSHARP_TP_DEGREE</code>。只有模型和后端支持<a href="distributed_zh-cn.html#vs-layer-split">混合放置</a>时才能与 <code>--layer-split</code> 同时使用。</td></tr>
       <tr><td><code>--layer-split &lt;N&gt;</code></td><td>支持按层切分的架构使用的本地 GPU 数；环境变量 <code>TENSORSHARP_LAYER_SPLIT_DEGREE</code>。整层放到不同设备；与大于 1 的 <code>--tp T</code> 同时使用时构成混合放置（P 个阶段、每段 T 张 GPU，单进程），需架构支持；跨节点按层切分配合 <code>--tp-node-id</code>/<code>--tp-peers</code> 使用，不带 <code>--tp</code>。</td></tr>
       <tr><td><code>--tp-node-id &lt;N&gt;</code> / <code>--tp-peers &lt;list&gt;</code></td><td>加入多节点 TP 集群：本节点的 0 起始编号，以及所有节点共享且顺序一致的 <code>host:port</code> 列表。服务端只能是节点 <code>0</code>（负责采样并对外提供 HTTP 的 driver）；其余节点运行 <code>TensorSharp.Cli</code> worker。</td></tr>
       <tr><td><code>--gpu-device &lt;N&gt;</code></td><td><code>ggml_vulkan</code> 后端在多 GPU 主机上使用的 Vulkan 设备索引（默认：0；环境变量 <code>TS_GGML_VULKAN_DEVICE</code>）。</td></tr>
@@ -258,19 +263,19 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --host 127.0.0.1 
       <tr><td><code>--no-webui</code></td><td>不提供内置 Web UI；<code>GET /</code> 返回存活响应。所有 API 端点（包括 <code>/uploads</code>）照常可用。环境变量：<code>TS_NO_WEBUI</code>（非 <code>0</code> 即开启）。</td></tr>
       <tr><td><code>--help</code></td><td>打印完整参数说明后退出；不带任何参数时也会显示。推理始终需要启动参数 <code>--model</code>。</td></tr>
       <tr><td><code>--config &lt;path&gt;</code></td><td>从 JSON <a href="#config">配置文件</a>读取参数（命令行参数会覆盖它）。支持 <code>${变量}</code> 与通过 <code>{ "path": ..., "urls": [...] }</code> 自动下载模型。可重复。</td></tr>
-      <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>所有端点（Web UI、Ollama、OpenAI）的生成上限：请求未指定时用它填充，请求要求更多时按它截断（默认：无上限：未携带上限的请求一直生成到模型结束或上下文窗口写满，不设思考预算，并随生成逐步预留 KV）。</td></tr>
-      <tr><td><code>--temperature / --top-k / --top-p / --min-p</code></td><td>采样值（默认 <code>0.8</code> / <code>40</code> / <code>0.9</code> / <code>0</code>）。</td></tr>
-      <tr><td><code>--repeat-penalty / --presence-penalty / --frequency-penalty / --seed</code></td><td>惩罚与随机种子（默认 <code>1.1</code> / <code>0</code> / <code>0</code> / <code>-1</code>）。</td></tr>
-      <tr><td><code>--repeat-last-n &lt;N&gt;</code></td><td>惩罚考虑最近多少个 token（默认 <code>64</code>；<code>0</code> 关闭，<code>-1</code> 使用全部；环境变量 <code>TENSORSHARP_REPEAT_LAST_N</code>）。请求中写作 <code>repeat_last_n</code>。CLI 使用同样的拼写；原先 CLI 独有的 <code>--penalty-last-n</code> 已移除，两个宿主都会拒绝它。</td></tr>
+      <tr><td><code>--max-tokens &lt;N&gt;</code></td><td>Web UI、Ollama、OpenAI 和 Anthropic 请求的输出上限。请求未指定时采用此值，请求值更大时按此值截断。服务端和请求都未指定上限时，可一直生成到模型停止或上下文窗口填满。用 <code>--max-context</code> 设置窗口大小。</td></tr>
+      <tr><td><code>--temperature / --top-k / --top-p / --min-p</code></td><td>采样值（内置默认 <code>0.8</code> / <code>40</code> / <code>0.9</code> / <code>0</code>）。</td></tr>
+      <tr><td><code>--repeat-penalty / --presence-penalty / --frequency-penalty / --seed</code></td><td>惩罚与随机种子（内置默认 <code>1.1</code> / <code>0</code> / <code>0</code> / <code>-1</code>）。</td></tr>
+      <tr><td><code>--repeat-last-n &lt;N&gt;</code></td><td>惩罚考虑最近多少个 token（内置默认 <code>64</code>；<code>0</code> 关闭，<code>-1</code> 使用全部；环境变量 <code>TENSORSHARP_REPEAT_LAST_N</code>）。请求中写作 <code>repeat_last_n</code>。CLI 使用同样的拼写；原先 CLI 独有的 <code>--penalty-last-n</code> 已移除，两个宿主都会拒绝它。</td></tr>
       <tr><td><code>--stop &lt;string&gt;</code></td><td>停止序列（可重复）。在 <code>config</code> 优先级下与逐请求的 <code>stop</code> 列表合并；在 <code>request</code> 下被其替换。</td></tr>
-      <tr><td><code>--sampling-precedence &lt;config|request&gt;</code></td><td>当请求同时携带了你在上面配置过的采样参数时以谁为准：<code>config</code>（默认）保留你的取值，<code>request</code> 让客户端的取值优先。你未配置过的参数始终取请求中的值。环境变量：<code>TENSORSHARP_SAMPLING_PRECEDENCE</code>。</td></tr>
+      <tr><td><code>--sampling-precedence &lt;config|request&gt;</code></td><td>当请求同时携带了你在上面配置过的采样参数时以谁为准：<code>config</code>（默认）保留你的取值，<code>request</code> 让客户端的取值优先。未配置的参数优先取请求值，其次取<a href="#sampling">模型建议值</a>。环境变量：<code>TENSORSHARP_SAMPLING_PRECEDENCE</code>。</td></tr>
       <tr><td><code>--continuous-batching</code> / <code>--no-continuous-batching</code></td><td>启用（默认）或禁用迭代级分页批处理。</td></tr>
       <tr><td><code>--no-prefix-cache</code></td><td>关闭运行时前缀复用（Radix 前缀缓存，默认开启）、启动时对共享系统/工具提示词的预处理，以及跨次启动的持久化；它也会设置 <code>TS_SCHED_PREFIX_CACHE=0</code>。开启时，服务端在启动时对共享提示词预填充一次并保存结果，因此进程的第一条消息与其他消息开销相同（在一个智能体配置上实测从 21.8 秒降到 0.7 秒）；代价是提示词、技能或模型变化后的首次启动要等这一步完成才开放端口。检查点位于二进制旁的 <code>prefix-cache/&lt;model&gt;/</code>，每个模型两个文件；<code>TENSORSHARP_PREFIX_CACHE_DIR</code> 可移动其根目录。</td></tr>
       <tr><td><code>--spec</code> / <code>--no-spec</code></td><td>启用 / 禁用投机解码（默认关闭）—— 对内嵌在主干 checkpoint 里的草稿器，这是显式的开启开关，因为加载它们会把额外权重调入显存；<code>--spec-type ngram</code> 也要靠它开启。默认的 <code>auto</code> 类型下，只在权重自带草稿器时生效 —— 对 Qwen 3.6 而言，这意味着要用保留了 NextN 块的 GGUF（例如 <code>-MTP-</code> 仓库）；基础仓库的 GGUF 已把它剥掉，会静默退回普通解码。Qwen 3.8 27B、GLM-5.2 与 GLM-5.3 的草稿头本来就在主干 GGUF 里，没有额外文件要下载，但该参数仍必须在模型加载之前出现在命令行上：正是它让 glm-dsa 把 NextN 层调入显存（GLM-5.2 的 IQ2_XXS 下约 3 GiB），同时也挤掉了一部分上下文空间。在 <code>--tp N&gt;1</code> 下它会被拒绝 —— 那时草稿块只能借用按列切分的主干 LM head —— 因此这两个 GLM 版本上的投机只在单设备或显式 <code>--layer-split N</code> 放置模式（不启用张量并行）下生效。GLM-5.3-Flash 同样用自己的 NextN 头起草，该块只在本次运行用它起草时才加载。Nemotron-H 拒绝一切投机方式：在 <code>--spec</code> 下它按普通解码服务，并提示一次。保留 NextN 的 Unsloth Qwen4 GGUF 同样使用 <code>--spec</code> 启用内嵌 MTP，无需 <code>--draft-model</code>。→ <a href="advanced_zh-cn.html#mtp">MTP</a></td></tr>
-      <tr><td><code>--spec-type &lt;name&gt;</code></td><td>投机算法：<code>auto</code>（默认）使用权重自带的草稿器；<code>draft-head</code> 与 <code>block</code> 显式钉住其中之一；<code>ngram</code> 不需要训练权重，靠在上下文中做后缀匹配来起草。但它仍需要主干支持投机验证，因此无法在 GPT-OSS、Mistral 3 与 Hunyuan Dense 上运行；DeepSeek V4.1 只能通过自己的块级草稿器验证，因此只有用 <code>--draft-model</code> 加载了该草稿器时它才会运行；而 Nemotron-H 会拒绝所有投机方式。<code>--spec-type</code> 只选择算法 —— 开启 n-gram 要写 <code>--spec --spec-type ngram</code>。若没有 <code>--spec</code> 或 <code>--draft-model</code>（且未设置 <code>TS_SPEC</code>），它与 <code>--spec-draft</code>、<code>--spec-pmin</code> 都不会开启投机，服务端会在启动时打印一条说明此事的 WARNING。环境变量：<code>TS_SPEC_TYPE</code>。</td></tr>
+      <tr><td><code>--spec-type &lt;name&gt;</code></td><td><code>auto</code>（默认）自动选择可用的草稿器，<code>draft-head</code> 选择 NextN/MTP，<code>block</code> 选择块级草稿器。在 Muse-Glimmer、Qwen4 和 DeepSeek V4.1 等支持该模式的模型上，<code>--spec --spec-type ngram</code> 直接从当前请求的上下文起草，无需草稿文件。单独设置 <code>--spec-type</code>、<code>--spec-draft</code> 或 <code>--spec-pmin</code> 不会开启推测解码。见<a href="advanced_zh-cn.html#mtp">模型与后端限制</a>。环境变量为 <code>TS_SPEC_TYPE</code>。</td></tr>
       <tr><td><code>--spec-draft &lt;N&gt;</code></td><td>每个推测步草拟的最大 token 数（默认 <code>8</code>；块级草稿器默认取其训练块大小，并会把取值压到该块大小）。</td></tr>
       <tr><td><code>--spec-pmin &lt;f&gt;</code></td><td>保留某 token 所需的最低草稿置信度；<code>0</code> 表示完全不设门限。默认值取决于算法：逐 token 草稿头为 <code>0.15</code>，块级草稿器为 <code>0.35</code>（后者的门限是<em>累积</em>前缀概率，因此同一个数字要严格得多），<code>ngram</code> 为 <code>0</code>（在那里它改为缩放所需的匹配长度）。</td></tr>
-      <tr><td><code>--draft-model &lt;path&gt;</code></td><td>所有以独立文件发布的草稿器共用的 GGUF 参数 —— DeepSeek V4.1 的实验性 DSpark 草稿器、Muse-Glimmer 与 Qwen 3.8 的 DFlash / DFlash2 草稿器、Gemma 4 的 <code>gemma4-assistant</code> 草稿头，以及 Qwen 3.8 Flash Next 的共享 MTP 头（GGML 后端）。由文件自身的 <code>general.architecture</code> 决定加载方式，写出这个文件本身就会启用投机 —— 不需要再加 <code>--spec</code>（显式的 <code>--no-spec</code> 可将其否决）。Qwen 3.6、Qwen 3.8 27B、保留 NextN 的 Unsloth Qwen4、GLM-5.2 与 GLM-5.3 的 NextN 都位于主干 GGUF 中，不需要此参数 —— GLM-5.3 在 <code>blk.78</code> 上带的是完整的一块，由 <code>--spec</code> 负责启用；显式草稿无法激活时启动会失败（退出码 2）——例如 <code>--tp N</code> &gt; 1 下的 DFlash / DFlash2 草稿器，或 Nemotron-H 上的任何草稿器。DeepSeek V4.1 仅在 <code>ggml_cuda</code> / <code>ggml_cpu</code> 上接受 <code>deepseek41-dspark</code> 草稿器，这条路径属于实验性质，训练模型已在 <code>ggml_cuda</code> 双 GPU 按层切分下通过初步文本/图像 HTTP 检查；尚不构成通用质量或吞吐验证。每一行验证都用该请求自己的采样器，因此可与任意采样设置组合。环境变量：<code>TS_SPEC_DRAFT_MODEL</code>。→ <a href="advanced_zh-cn.html#dspark">DSpark</a></td></tr>
+      <tr><td><code>--draft-model &lt;path&gt;</code></td><td>加载匹配的 GGUF 草稿器并启用推测解码，显式指定 <code>--no-spec</code> 则禁用。可选文件包括 Muse-Glimmer 和受支持 Qwen 检查点的 <a href="advanced_zh-cn.html#dflash">DFlash / DFlash2</a>、Gemma 4 的 assistant、Qwen 3.8 Flash Next 的共享 MTP 头以及 DeepSeek V4.1 的 <a href="advanced_zh-cn.html#dspark">DSpark</a>。对于保留内嵌 NextN 的检查点（包括部分 Qwen4 GGUF），使用 <code>--spec</code> 即可，无需另给草稿文件。如果启动时无法启用显式指定的草稿器（如 Muse-Glimmer DFlash 与 <code>--tp 2</code> 组合），服务端会以退出码 2 结束。环境变量为 <code>TS_SPEC_DRAFT_MODEL</code>。</td></tr>
       <tr><td><code>--prefill-chunk-size &lt;N&gt;</code></td><td>每个调度步的最大 prefill token 数（设置 <code>TS_SCHED_PREFILL_CHUNK</code>）。</td></tr>
       <tr><td><code>--max-context &lt;N&gt;</code></td><td>托管模型要分配的上下文窗口（token 数），覆盖 GGUF 自报的长度：即 <code>MAX_CONTEXT</code> 的命令行写法（相当于 llama.cpp 的 <code>--ctx-size</code>），同时给出时以参数为准。设了它就是硬上限：缓存加一个提示词步骤装得下就照办，装不下就带着具体数字拒绝加载。默认：自报长度只作上界，权重加载后限制到设备装得下的大小。</td></tr>
       <tr><td><code>--kv-cache-dtype &lt;type&gt;</code></td><td>KV 缓存精度：<code>f32</code>、<code>f16</code>、<code>q8_0</code> 或 <code>q4_0</code>（默认自动，由后端 / 模型选择；环境变量 <code>KV_CACHE_DTYPE</code>；<code>q4_0</code> 面向 128K–256K 的超长上下文）。</td></tr>
@@ -300,7 +305,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --host 127.0.0.1 
       <tr><td><code>--upload-ttl-hours &lt;N&gt;</code></td><td>删除上传目录中早于这么多小时的文件（允许小数）。默认关闭，因为聊天会话按路径引用附件；服务可被不可信客户端访问时请开启。环境变量：<code>TS_UPLOAD_TTL_HOURS</code>。目录默认为二进制旁的 <code>uploads/</code>，可用 <code>TENSORSHARP_UPLOAD_DIR</code> 移动。</td></tr>
       <tr><td><code>--skills-dir</code> · <code>--skill</code> · <code>--list-skills</code> · <code>--no-skills</code> · <code>--skills-no-discovery</code> · <code>--skills-allow-exec</code> · <code>--skills-sandbox</code> · <code>--skills-allow-network</code> · <code>--skills-max-rounds</code></td><td>Agent Skills，拼写、默认值与环境变量都与 <a href="cli_zh-cn.html#skills">CLI</a> 相同（默认根目录：从工作目录向上直到 Git 根目录的每个 <code>.agents/skills</code>，再加上二进制旁的 <code>skills/</code>）。在服务端，二进制旁的 <code>skills/</code>（<code>POST /api/skills</code> 安装上传技能的位置）总是最先扫描，即使指定了根目录也是如此，因此同名时它胜出；显式根目录与 <code>TS_SKILLS_DIR</code> 只替换 <code>.agents/skills</code> 默认值。同样在服务端，<code>--skill</code> 为每个请求选中技能，除非请求自己指定了技能；上传的技能落在二进制旁的 <code>skills/</code>；<code>--no-skills</code> 时不映射 <code>/v1/skills</code> 与 <code>/api/skills</code>，指定了技能的请求会得到 HTTP 400。</td></tr>
       <tr><td><code>--code-exec</code> 及其 <code>--code-exec-*</code> 选项</td><td>内置代码工具及其安装、网络、超时、输出、shell、温度与隔离设置，拼写与默认值都与 <a href="cli_zh-cn.html#code-exec">CLI</a> 相同。<code>--code-exec-languages</code> 已移除，启动时会被拒绝。</td></tr>
-      <tr><td><code>--no-multi-agent</code></td><td>关闭子智能体委派；它对支持工具的家族默认开启（见<a href="#agentic">上文</a>）。环境变量：把 <code>TS_NO_MULTI_AGENT</code> 设为 <code>0</code> 以外的任意值。</td></tr>
+      <tr><td><code>--no-multi-agent</code></td><td>在服务端全局关闭<a href="#agentic">子智能体委派</a>。Web UI 中支持工具调用的对话默认开启委派，API 请求需显式传入 <code>"multi_agent": true</code>。也可将 <code>TS_NO_MULTI_AGENT</code> 设为 <code>0</code> 以外的值来关闭。</td></tr>
       <tr><td><code>--agents-max-concurrent</code> · <code>--agents-max-count</code> · <code>--agents-max-depth</code></td><td>请求树中同时活跃的后代数，不含根（默认 <code>3</code>，范围 1–32）· 每棵请求树创建的子智能体数（<code>8</code>，1–128）· 根以下的委派深度（<code>2</code>，1–8）。</td></tr>
       <tr><td><code>--agents-max-rounds</code> · <code>--agents-max-generations</code> · <code>--agents-timeout</code> · <code>--agents-max-result-chars</code></td><td>每个子智能体每轮的工具回合数（默认 <code>8</code>，范围 1–64）· 整个请求共享的子智能体生成次数（<code>48</code>，1–1024）· 每次子智能体运行的秒数（<code>180</code>，1–3600）· 每份子智能体报告的字符数（<code>8000</code>，256–64000）。</td></tr>
       <tr><td><code>--agents-allow-worker-tools</code></td><td>允许 <code>worker</code> 子智能体使用父智能体已启用的可写工具。默认关闭；<code>explorer</code> 与 <code>reviewer</code> 子智能体始终只读。</td></tr>
@@ -322,14 +327,14 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --host 127.0.0.1 
       <tr><td><code>MAX_CONTEXT</code></td><td>硬性的上下文上限。不设时，自报的上下文只是<em>上界</em>：权重加载完之后引擎会去问各设备实际还剩多少显存，按「缓存加一整个 <code>n_ubatch</code> 计算图」能装下的大小定上下文，并打印它的选择（GLM-5.2 在 3× RTX PRO 6000 上：按层切分 342,272 token，<code>--tp 3</code> 91,136，<code>--n-cpu-moe 30</code> 646,400）。设了它，放得下就照办，放不下会带着数字直接报错，而不会被悄悄缩小。命令行写法是 <code>--max-context N</code>，同时给出时以参数为准。</td></tr>
       <tr><td><code>TS_PDF_MAX_PAGES</code></td><td>上传 PDF 时读取的页数上限，文本提取与页面图像渲染均遵循（默认：<code>0</code> = 全部页面；CLI <code>--pdf</code> 同样遵循）。</td></tr>
       <tr><td><code>VIDEO_SAMPLE_FPS</code> / <code>VIDEO_MAX_FRAMES</code></td><td>每秒视频采样的帧数 / 可选的抽帧上限。</td></tr>
-      <tr><td><code>TENSORSHARP_TEMPERATURE</code>、<code>…_TOP_K</code>、<code>…_TOP_P</code>、<code>…_MIN_P</code></td><td>当参数与请求体都未设置时的默认采样值。</td></tr>
+      <tr><td><code>TENSORSHARP_TEMPERATURE</code>、<code>…_TOP_K</code>、<code>…_TOP_P</code>、<code>…_MIN_P</code></td><td>服务端采样设置，命令行参数优先于这些变量。详见<a href="#sampling">请求优先级</a>。</td></tr>
       <tr><td><code>TENSORSHARP_REPEAT_PENALTY</code>、<code>…_REPEAT_LAST_N</code>、<code>…_PRESENCE_PENALTY</code>、<code>…_FREQUENCY_PENALTY</code>、<code>…_SEED</code></td><td>默认惩罚、惩罚窗口与随机种子。</td></tr>
       <tr><td><code>TENSORSHARP_LOG_LEVEL</code> / <code>…_LOG_DIR</code> / <code>…_LOG_FILE</code></td><td>日志级别、目录与文件开关 —— 这是配置服务端日志的唯一方式，服务端没有 <code>--log-*</code> 参数（CLI 也会遵循它们，作为自身参数的默认值）。</td></tr>
       <tr><td><code>TENSORSHARP_PREFIX_CACHE_DIR</code></td><td>服务端持久化前缀检查点的根目录（默认为二进制旁的 <code>prefix-cache/</code>）；每个模型各有一个子目录。见 <code>--no-prefix-cache</code>。</td></tr>
       <tr><td><code>TENSORSHARP_UPLOAD_DIR</code></td><td>上传目录（默认为二进制旁的 <code>uploads/</code>），通过 <code>/uploads/</code> 对外提供。</td></tr>
       <tr><td><code>DIFFUSION_STEPS</code> / <code>DIFFUSION_MAX_BATCH</code></td><td>DiffusionGemma 每块去噪步数 / 批处理的最大并发扩散请求数。</td></tr>
       <tr><td><code>TENSORSHARP_TP_DEGREE</code></td><td>本地张量并行度，等价于 <code>--tp N</code>，仅用于层内权重切分。</td></tr>
-      <tr><td><code>TENSORSHARP_LAYER_SPLIT_DEGREE</code></td><td>本地按层切分的 GPU 数，等价于 <code>--layer-split N</code>，与张量并行参数互斥。</td></tr>
+      <tr><td><code>TENSORSHARP_LAYER_SPLIT_DEGREE</code></td><td>等价于 <code>--layer-split N</code>。在受支持的混合放置模式下，N 为阶段数，<code>--tp</code> 指定每个阶段的 rank 数。</td></tr>
       <tr><td><code>TENSORSHARP_TP_DEVICES</code></td><td>各 TP rank 使用的 GPU 序号，例如 <code>0,2</code>（默认 <code>0..tp-1</code>）。用于 GGML 后端。</td></tr>
       <tr><td><code>TENSORSHARP_TP_NODE_ID</code> / <code>TENSORSHARP_TP_PEERS</code></td><td>把张量并行扩展到多台机器：本节点的 0 起始编号，以及所有节点共用的逗号分隔 <code>host:port</code> 列表（也可用 <code>--tp-node-id</code> / <code>--tp-peers</code>）。两者必须同时设置。服务端只能是节点 <code>0</code>（对外提供 HTTP 的 driver）；其余节点运行 <code>TensorSharp.Cli</code> worker。</td></tr>
       <tr><td><code>TS_RESPONSES_STORE_REDIS_URL</code></td><td>用 Redis 而非进程内存承载 OpenAI Responses API 存储。服务端参数：<code>--redis-url</code>。</td></tr>

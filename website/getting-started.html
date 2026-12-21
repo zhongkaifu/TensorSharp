@@ -61,6 +61,7 @@
 </tbody></table></div>
 
 <p>Examples use <code>ggml_cpu</code>; replace the backend with one value from the table. Before a CUDA build set <code>TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON</code>; for Vulkan use <code>TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON</code>. In Windows PowerShell the CUDA form is <code>$env:TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=&quot;ON&quot;</code>; on macOS/Linux it is <code>export TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON</code>. Metal needs no CUDA switch. See the <a href="backends.html#native-build">backend and native-build guide</a> for complete installation, automatic Vulkan tooling and MLX prerequisites.</p>
+<p>Without an explicit backend setting, the CLI and server select <code>ggml_metal</code> on macOS. Elsewhere they select <code>ggml_cuda</code> if the build includes CUDA and the driver reports a usable device, or <code>ggml_cpu</code> otherwise. Select <code>ggml_vulkan</code> explicitly to use Vulkan.</p>
 
 <h3 id="build">Get the source</h3>
 
@@ -201,7 +202,7 @@ curl --fail http://127.0.0.1:8080/v1/models</code></pre>
 <details>
 <summary>Compatibility notes for existing advanced deployments</summary>
 
-<p>For native ggml source builds, <code>TENSORSHARP_GGML_NO_UPDATE=1</code> skips subsequent network updates. The <a href="advanced.html#continuous-batching">cache guide</a> retains default Radix behavior, <code>TS_SCHED_PREFIX_CACHE=0</code>, <code>--no-prefix-cache</code> and server disk checkpoints. The earlier guide's environment-specific Ubuntu setting remains below for matching package-source environments; it is not part of the normal first run:</p>
+<p>The <a href="backends.html#native-build">native build</a> requires ggml 1.3.0 or later. <code>TENSORSHARP_GGML_NO_UPDATE=1</code> skips subsequent network updates. The <a href="advanced.html#continuous-batching">cache guide</a> retains default Radix behavior, <code>TS_SCHED_PREFIX_CACHE=0</code>, <code>--no-prefix-cache</code> and server disk checkpoints. The earlier guide's environment-specific Ubuntu setting remains below for matching package-source environments; it is not part of the normal first run:</p>
 
 <pre data-lang="bash"><code># Older Ubuntu releases needing the .NET backports package source:
 add-apt-repository ppa:dotnet/backports

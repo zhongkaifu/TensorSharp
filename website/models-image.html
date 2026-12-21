@@ -16,7 +16,7 @@
 <main class="content" id="content">
   <div class="breadcrumb"><a href="index.html">Home</a> › <a href="models.html">Supported Models</a> › Image Generation &amp; Editing</div>
   <h1>Image Generation &amp; Editing</h1>
-  <p class="lede">Qwen-Image-2.1 turns a prompt into an image, or a prompt plus one or more reference images into an edited image. This page covers the download, the run recipe, the defaults, and the settings that decide how long an image takes.</p>
+  <p class="lede">Generate images, edit reference photos and refine a selected area with <a href="#qwen-image-21">Qwen-Image-2.1</a>, its <a href="#qwen-image-21-turbo">eight-step Turbo variant</a> or <a href="#minimax-h3-image">MiniMax-H3-Image</a>.</p>
   <div class="callout note"><div class="ic">💡</div><p>These commands follow the same conventions as the text-model recipes — the Hugging Face CLI, a source build from the repository root, and <code>--backend</code> swapped to match your hardware. See <a href="models-text.html#download-run">Download &amp; run, per family</a>.</p></div>
 
   <h2 id="qwen-image-21">Qwen-Image-2.1 (prompt → image, prompt + image → edited image)</h2>
@@ -67,7 +67,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/qw
   <p>Other Qwen-Image-2.1 GGUFs load as well. A file with no metadata at all, such as Unsloth's <code>qwen-image-2.1-Q8_0.gguf</code> (tensors under a <code>model.diffusion_model.</code> prefix included), is recognized from its tensor layout — never from its file name. The companion scan matches a <code>qwen_image_2.1_vae</code> safetensors file and names containing <code>qwen3vl-8b</code> or <code>qwen3-vl-8b</code>, so a projector saved as <code>mmproj-BF16.gguf</code> needs <code>--qwen-image-mmproj</code>. On an M5 Pro the Unsloth Q8_0 file generated 1024×1024 at 40 steps in 337.7 s, against 383.1 s for <code>stable-diffusion.cpp</code> in the same single-run comparison. Only 2.1 loads: an earlier Qwen-Image or Qwen-Image-Edit-2511 transformer is refused at load (exit code 2).</p>
 
   <h2 id="qwen-image-21-turbo">Qwen-Image-2.1-Turbo (8 steps)</h2>
-  <p><a href="https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo" target="_blank" rel="noopener">Qwen-Image-2.1-Turbo</a> is the same 7B transformer distilled to <strong>8 Euler steps at CFG 1</strong> on one fixed schedule; its VAE, text encoder and vision projector are the 2.1 files above. <code>config/qwen-image-2.1-turbo.json</code> downloads the <a href="https://huggingface.co/AtomicChat/Qwen-Image-2.1-Turbo-GGUF" target="_blank" rel="noopener">AtomicChat</a> <code>Qwen-Image-2.1-Turbo-AD-Q4_K.gguf</code> (4.20 GB) into <code>qwen-image-2.1/</code> under the models root, next to the 2.1 files above under their published names, so a folder that already holds them fetches only the transformer. <code>Qwen-Image-2.1-Turbo-Q8_0.gguf</code> (7.59 GB) is the transformer closest to the full-precision checkpoint (the card's LPIPS against BF16: 0.037, against 0.147 for AD-Q4_K); both use the same Q4_K_M text encoder, which the card measures moving pictures about as far as AD-Q4_K does.</p>
+  <p><a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/qwen-image-2.1-turbo.json">The Turbo preset</a> downloads Unsloth’s <code>qwen-image-2.1-turbo-Q5_K_S.gguf</code> (4.50 GB) and reuses the base model’s VAE, Qwen3-VL text encoder and projector when they are in the same directory. Q8_0 (7.64 GB) is also available. The distilled model uses eight Euler steps at CFG 1.</p>
   <pre data-lang="bash"><code>dotnet run --project TensorSharp.Cli -c Release --no-build -- \
   --config config/qwen-image-2.1-turbo.json \
   --prompt 'a neon sign that reads "OPEN LATE", rainy night' \
@@ -76,7 +76,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/qw
     <li><strong>Declared, not detected.</strong> The GGUF has no metadata and Turbo has the base checkpoint's tensors, so the config declares it with <code>"qwen-image-variant": "turbo"</code> (<code>--qwen-image-variant</code> on the CLI and the server, <code>TS_QWEN_IMAGE_VARIANT</code> in-process; TensorAgent's Turbo entries declare it themselves). Without a declaration a file name containing the word <code>turbo</code> is assumed to be Turbo and the load prints the assumption, because step-distillation LoRA merges into the base checkpoint are published under the same names.</li>
     <li><strong>Its own schedule.</strong> The <code>model_index.json</code> <code>sample_sigmas</code> <code>[1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568]</code> and a final 0, used as they are at every size, at CFG 1. Other step counts are refused: Qwen has evaluated no other schedule. An explicit CFG above 1 still adds the negative pass.</li>
     <li><strong>LoRA plug-ins.</strong> A plug-in that brings a sampling recipe (the four step-distillation plug-ins) is refused on Turbo with the reason; plug-ins without one load. Film Stills and Grainscape were validated on Turbo (their look applies, and, as on the base checkpoint, part of the scene is redrawn), and TensorAgent offers those two plus experimental Casual Phone Photo and Voxel Style on Turbo; catalog availability of the new adapters does not establish quality across devices.</li>
-    <li><strong>Parity and speed.</strong> On an M5 Pro at 1024×1024 a Turbo picture takes 69 s with AD-Q4_K and 68 s with Q8_0, against 320 s for the base model's 40 steps: a Turbo step costs what a base step costs (7.6–7.9 s), and Q8_0 is the slightly faster one. On the same files, prompt, seed and noise, TensorSharp's pictures match stable-diffusion.cpp's at 39–60 dB PSNR (three prompts, one edit), and run 12–13% faster per step from words and 40% faster on the edit. Details are in the <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwenimage21.md#qwen-image-21-turbo" target="_blank" rel="noopener">model card</a>.</li>
+    <li>On an M5 Pro with <code>ggml_metal</code>, the 2026-10-18 test at 1024×1024 took 70.1 s with Q5_K_S and 67.7 s with Q8_0. See the <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwenimage21.md">model card for the two-run timings and image comparisons</a>.</li>
   </ul>
 
   <h2 id="imagegen">Image generation &amp; editing (Qwen-Image-2.1)</h2>
@@ -144,6 +144,14 @@ dotnet run --project TensorSharp.Server.Host -c Release --no-build -- \
     <li><strong>Server.</strong> The startup set applies to every generation and edit; per-request LoRA selection is not implemented.</li>
   </ul>
   <p>The flag reference and the plug-in config format are in the repository's <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/USAGE.md#qwen-image-21-lora-plug-ins" target="_blank" rel="noopener">USAGE.md</a>, and the packing and tensor-parallel details in the <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwenimage21.md#lora-plug-ins" target="_blank" rel="noopener">Qwen-Image-2.1 card</a>.</p>
+
+  <h2 id="minimax-h3-image">MiniMax-H3-Image</h2>
+  <p>This six-step model generates images at roughly 4–20 MP, accepts up to 16 reference images and supports masked edits. Review the <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/minimax-h3-image.md">model card, license notice and backend limits</a> before use.</p>
+  <p><a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/minimax-h3-image-q4km.json">The Q4_K_M preset</a> downloads the denoiser, Qwen3-VL text encoder and image VAE (about 32 GB). It selects <code>ggml_cuda</code>. On Apple Silicon append <code>--backend ggml_metal</code>.</p>
+  <pre data-lang="bash"><code>dotnet run --project TensorSharp.Cli -c Release -- \
+  --config config/minimax-h3-image-q4km.json \
+  --prompt "A red paper lantern in a snowy courtyard at dusk" --output lantern.png</code></pre>
+
   <div class="content-footer">
     <a href="models-text.html">← Text &amp; LLM Models</a>
     <a href="models-video.html">Next: Video Generation →</a>

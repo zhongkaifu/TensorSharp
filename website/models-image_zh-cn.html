@@ -16,7 +16,7 @@
 <main class="content" id="content">
   <div class="breadcrumb"><a href="index_zh-cn.html">首页</a> › <a href="models_zh-cn.html">支持的模型</a> › 图像生成与编辑</div>
   <h1>图像生成与编辑</h1>
-  <p class="lede">Qwen-Image-2.1 可以把提示词变成图像，也可以把提示词加一张或多张参考图变成编辑后的图像。本页包含下载、运行示例、默认值，以及决定出图耗时的设置。</p>
+  <p class="lede">使用 <a href="#qwen-image-21">Qwen-Image-2.1</a>、<a href="#qwen-image-21-turbo">八步 Turbo 版本</a>或 <a href="#minimax-h3-image">MiniMax-H3-Image</a> 生成图像、编辑参考图或调整选区。</p>
   <div class="callout note"><div class="ic">💡</div><p>这些命令遵循与文本模型示例相同的约定：Hugging Face CLI、从仓库根目录源码构建，并把 <code>--backend</code> 换成与你硬件匹配的值。参见<a href="models-text_zh-cn.html#download-run">按家族下载与运行</a>。</p></div>
 
   <h2 id="qwen-image-21">Qwen-Image-2.1（提示词 → 图像，提示词 + 图像 → 编辑后的图像）</h2>
@@ -67,7 +67,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/qw
   <p>其他 Qwen-Image-2.1 GGUF 也能加载。完全不带元数据的文件，例如 Unsloth 的 <code>qwen-image-2.1-Q8_0.gguf</code>（包括张量带 <code>model.diffusion_model.</code> 前缀的情形），会依据张量布局识别——从不依据文件名。伴随文件扫描只匹配 <code>qwen_image_2.1_vae</code> 的 safetensors 文件，以及名字里含 <code>qwen3vl-8b</code> 或 <code>qwen3-vl-8b</code> 的文件，因此名为 <code>mmproj-BF16.gguf</code> 的投影器需要用 <code>--qwen-image-mmproj</code> 指定。在 M5 Pro 上，这个 Unsloth Q8_0 文件生成 1024×1024、40 步用时 337.7 秒，同一次单次对比中 <code>stable-diffusion.cpp</code> 为 383.1 秒。只有 2.1 能加载：更早的 Qwen-Image 或 Qwen-Image-Edit-2511 Transformer 会在加载时被拒绝（退出码 2）。</p>
 
   <h2 id="qwen-image-21-turbo">Qwen-Image-2.1-Turbo（8 步）</h2>
-  <p><a href="https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo" target="_blank" rel="noopener">Qwen-Image-2.1-Turbo</a> 是同一个 7B Transformer 蒸馏为 <strong>8 步 Euler、CFG 1</strong>、使用一个固定调度的版本；它的 VAE、文本编码器与视觉投影器就是上面的 2.1 文件。<code>config/qwen-image-2.1-turbo.json</code> 把 <a href="https://huggingface.co/AtomicChat/Qwen-Image-2.1-Turbo-GGUF" target="_blank" rel="noopener">AtomicChat</a> 的 <code>Qwen-Image-2.1-Turbo-AD-Q4_K.gguf</code>（4.20 GB）下载到模型根目录下的 <code>qwen-image-2.1/</code>，与上面那些按发布名称存放的 2.1 文件放在一起，因此已存有这些文件的目录只需下载 Transformer。<code>Qwen-Image-2.1-Turbo-Q8_0.gguf</code>（7.59 GB）的 Transformer 最接近全精度检查点（模型卡中相对 BF16 的 LPIPS：0.037，AD-Q4_K 为 0.147）；两者使用同一个 Q4_K_M 文本编码器，按模型卡的测量，它让图片偏离的程度与 AD-Q4_K 相当。</p>
+  <p><a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/qwen-image-2.1-turbo.json">Turbo 预设</a>下载 Unsloth 的 <code>qwen-image-2.1-turbo-Q5_K_S.gguf</code>（4.50 GB），并复用同一目录中基础版的 VAE、Qwen3-VL 文本编码器与投影器。也可选择 Q8_0（7.64 GB）。蒸馏模型使用八步 Euler，CFG 为 1。</p>
   <pre data-lang="bash"><code>dotnet run --project TensorSharp.Cli -c Release --no-build -- \
   --config config/qwen-image-2.1-turbo.json \
   --prompt 'a neon sign that reads "OPEN LATE", rainy night' \
@@ -76,7 +76,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model models/qw
     <li><strong>声明，而不是检测。</strong>GGUF 没有元数据，Turbo 的张量又与基础检查点相同，所以配置文件用 <code>"qwen-image-variant": "turbo"</code> 声明它（CLI 与服务端为 <code>--qwen-image-variant</code>，进程内为 <code>TS_QWEN_IMAGE_VARIANT</code>；TensorAgent 的 Turbo 条目自行声明）。不声明时，文件名含单词 <code>turbo</code> 即按 Turbo 处理并在加载时打印这一假定，因为合并进基础检查点的步数蒸馏 LoRA 也以同样的文件名发布。</li>
     <li><strong>自己的调度。</strong><code>model_index.json</code> 中的 <code>sample_sigmas</code> <code>[1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568]</code> 加上最后的 0，在任何尺寸下都原样使用，CFG 为 1。其他步数会被拒绝：Qwen 没有评估过其他调度。显式的 CFG 大于 1 时仍会加上负向前向。</li>
     <li><strong>LoRA 插件。</strong>带采样配方的插件（四个步数蒸馏插件）在 Turbo 上会被拒绝并说明原因；不带配方的插件可以加载。Film Stills 与 Grainscape 已在 Turbo 上验证（风格会生效，并且与在基础检查点上一样，部分场景会被重画），TensorAgent 在 Turbo 上提供这两个，以及实验性 Casual Phone Photo 与 Voxel Style；这些新插件的目录可用性不代表跨设备质量验证。</li>
-    <li><strong>一致性与速度。</strong>在 M5 Pro 上 1024×1024 的一张 Turbo 图片，AD-Q4_K 用 69 秒，Q8_0 用 68 秒，而基础模型 40 步要 320 秒：Turbo 每步的开销与基础模型相同（7.6–7.9 秒），Q8_0 还略快一些。在相同文件、提示词、种子与噪声下，TensorSharp 的图片与 stable-diffusion.cpp 的 PSNR 为 39–60 dB（三个提示词与一次编辑）；文生图每步快 12–13%，编辑每步快 40%。详见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwenimage21_zh-cn.md#qwen-image-21-turbo" target="_blank" rel="noopener">模型卡</a>。</li>
+    <li>2026-10-18 在 M5 Pro 上以 <code>ggml_metal</code> 生成 1024×1024 图像，Q5_K_S 用时 70.1 秒，Q8_0 用时 67.7 秒。详见<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwenimage21_zh-cn.md">模型卡中的两次运行计时与图像对比</a>。</li>
   </ul>
 
   <h2 id="imagegen">图像生成与编辑（Qwen-Image-2.1）</h2>
@@ -144,6 +144,14 @@ dotnet run --project TensorSharp.Server.Host -c Release --no-build -- \
     <li><strong>服务端。</strong>启动时的这组插件作用于每次生成与编辑；尚未实现按请求选择 LoRA。</li>
   </ul>
   <p>参数说明与插件配置格式见仓库的 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/USAGE_zh-cn.md#qwen-image-21-lora-插件" target="_blank" rel="noopener">USAGE_zh-cn.md</a>，打包与张量并行细节见 <a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/qwenimage21_zh-cn.md#lora-插件" target="_blank" rel="noopener">Qwen-Image-2.1 卡片</a>。</p>
+
+  <h2 id="minimax-h3-image">MiniMax-H3-Image</h2>
+  <p>该模型使用六步生成约 4–20 MP 的图像，支持最多 16 张参考图以及蒙版编辑。使用前请查看<a href="https://github.com/zhongkaifu/TensorSharp/blob/main/docs/models/minimax-h3-image_zh-cn.md">模型卡、许可说明及后端限制</a>。</p>
+  <p><a href="https://github.com/zhongkaifu/TensorSharp/blob/main/config/minimax-h3-image-q4km.json">Q4_K_M 预设</a>下载去噪器、Qwen3-VL 文本编码器和图像 VAE，合计约 32 GB。默认使用 <code>ggml_cuda</code>，Apple Silicon 可追加 <code>--backend ggml_metal</code>。</p>
+  <pre data-lang="bash"><code>dotnet run --project TensorSharp.Cli -c Release -- \
+  --config config/minimax-h3-image-q4km.json \
+  --prompt "黄昏时分，积雪的庭院里挂着一盏红纸灯笼" --output lantern.png</code></pre>
+
   <div class="content-footer">
     <a href="models-text_zh-cn.html">← 文本与 LLM 模型</a>
     <a href="models-video_zh-cn.html">下一篇：视频生成 →</a>
