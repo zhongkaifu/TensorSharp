@@ -23,7 +23,7 @@ Windows CPU 包使用 CPU 推理，不包含 Vulkan 后端。CUDA 包包含 CUDA
 
 Windows 应用声明的最低版本为 Windows 10 1809（build 17763）。请使用仍获得更新的 Windows 版本，例如受支持的 Windows 11 安装；缺少浏览器运行库时，安装 [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。应用包含 .NET、Windows App SDK 与 Visual C++ 运行库，但 WebView2 是独立的前置依赖。详见 Microsoft 的 [WebView2 要求](https://learn.microsoft.com/en-us/windows/apps/develop/ui/controls/webview2)。
 
-**内存与磁盘：** 当前内置模型最低需要 **12 GB 物理系统内存**（Mac 的统一内存）；8 GB 电脑没有符合条件的内置模型。部分模型需要 16、24、32 或 48 GB，模型页面会显示具体限制。GPU 显存与磁盘空间是另外的要求。请为应用、模型卡片显示的下载量及生成文件保留足够空间。较小的聊天模型连同配套文件也约需下载 5–6 GB，图像和视频模型则大得多。先用符合条件的小型聊天模型完成首次运行。
+**内存与磁盘：** 当前内置模型最低需要 **12 GB 物理系统内存**（Mac 的统一内存）；8 GB 电脑没有符合条件的内置模型。请在模型页面查看每项的内存档位，大型实验模型可能需要数百 GB。GPU 显存与磁盘空间是另外的要求。请为应用、模型卡片显示的下载量及生成文件保留足够空间。较小的聊天模型连同配套文件也约需下载 5–6 GB，图像和视频模型则大得多。先用符合条件的小型聊天模型完成首次运行。
 
 每个平台还发布 `SHA256SUMS-tensoragent-desktop-<version>-<variant>.txt`，其中 `<variant>` 为 `osx-arm64`、`win-x64-cpu` 或 `win-x64-cuda`。下载对应校验文件，把下例的 `VERSION` 换成你下载的版本，在下载文件所在目录运行，并将结果与校验文件中的哈希值比较：
 
@@ -66,6 +66,8 @@ Get-FileHash ".\tensoragent-desktop-VERSION-win-x64-cpu.msi" -Algorithm SHA256
 4. 为符合条件的聊天模型（如 **Gemma 4 E2B** 或 **Gemma 4 E4B (IQ4_XS)**）选择 **下载**。希望模型理解图片时，保持 **设置 → 下载 → 包含可选文件** 开启。模型下载需要网络，与代码工具的网络开关分开。
 5. 等待下载和校验完成，选择 **使用**。等待加载完成、模型名出现在输入框上方。首次加载与首次回复可能因缓存准备而耗时较长。
 6. 输入 `请用三个简短要点介绍你能帮我做什么。`，按 **Enter** 或发送按钮。**Shift+Enter** 换行，**停止** 中断回复，**新聊天** 开启独立对话。
+
+**源码版目录与发布包有何不同？** `main` 中的 [Muse-Glimmer 1.5 30B](models/muse-glimmer_zh-cn.md) 是独立的 32 GB 档条目。纯文本只需主权重，图像和视频输入需要投影器，DFlash 2 草稿模型可选。实验性的 [DeepSeek V4.1 Flash 1214](models/deepseek41_zh-cn.md) 属于 512 GB 档。若使用上面的 `v2026.12.09` 安装包，目录中没有这两项。
 
 下载中断会保留部分文件，回到“模型”选择 **继续** 或 **重试**。应用会在使用前校验模型文件；使用内置目录时无需手动下载 GGUF。
 

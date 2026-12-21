@@ -612,7 +612,7 @@ and its per-op path mapped the mask onto a wrapped window; an image turn now reu
 conversation's text and prefills the image on the fused graph (E4B/Metal: a 457-token image
 turn reusing 179 tokens reaches its first token in 0.57 s, against 1.25 s on the per-op
 path and 0.64 s cold; an 889-token one past the window reuses 611 tokens, 0.62 s against
-0.85 to 0.90 s without reuse). See the [Gemma 4 card](models/gemma4.md#image-and-audio-turns-after-a-reused-prefix).
+0.85 to 0.90 s without reuse). See the [Gemma 4 card](models/gemma4.md#10-continuous-batching-prefix-cache-and-checkpoints).
 
 On Gemma 4 the live cache is continued for turns of `MaxReusablePrefixTokens` (the
 sliding window) tokens or fewer too. Rewinds on a wrapped ring are still refused.

@@ -81,7 +81,7 @@ dotnet run --project TensorSharp.Server.Host -c Release -- --config config/jev-d
 
 在探针的 `--quality` 集合（9 个双问题提示，分别以宽度 16 与 64 读取）上，两个后端都选中了全部 36 个预期
 标签，每次的首选标签都相同，概率之差最大为 0.049。这些是不经过 HTTP 服务端、内容提取与分词的探针耗时；
-实现与开关见 [DiffusionGemma 模型卡](diffusiongemma_zh-cn.md#纯-c-cpu-后端--backend-cpu)。
+实现与开关见 [DiffusionGemma 模型卡](diffusiongemma_zh-cn.md#5-加速状态)。
 
 在启动进程之前设置 `MAX_CONTEXT`（或传入 `--max-context N`，同时给出时以参数为准），以限制分词后的提示
 与答案 canvas 的总长度。两者都不设置时，使用模型 GGUF 中的上下文上限。配置中的 `max-tokens: 256` 限制的是普通

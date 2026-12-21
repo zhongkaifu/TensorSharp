@@ -652,8 +652,7 @@ GLM-5.3-Flash 是混合架构的后继者：320B 参数、288 个路由专家（
 - 默认**单设备**；**`--layer-split N`** 把整层阶段放到 N 张 GPU 上。
 - **`--tp N`** 运行按 rank 计算图：KDA head 按连续块切分（每个 rank 保留自己 head 的卷积与 delta-net
   状态），MLA query head 切分，路由专家以及稠密与共享 FFN 按宽度切分；池化 indexer、超连接混合、
-  latent 行与 router 在每个 rank 上复制。它运行在 `ggml_cuda` 上，并新增支持 `--backend cuda`
-  （旧的直连 CUDA 引擎只能整层放置）。
+  latent 行与 router 在每个 rank 上复制。支持 `ggml_cuda`、`ggml_vulkan` 与直接 `cuda`。
 - **`--tp T --layer-split P`**（混合模式）在每个阶段的 T 张 GPU 上以按 rank 计算图运行该阶段的层。
   旧引擎拒绝一切混合模式。
 - **主机专家**（`--n-cpu-moe N`、`--cpu-moe`）也可与 `--tp` 同用（由 rank 0 承担主机结果），并新增

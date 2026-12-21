@@ -20,7 +20,7 @@
 
 桌面路径：从发布页选择 Mac Apple Silicon DMG 或 Windows x64 MSI，安装并打开，在 **☰ → 模型 → 下载 → 使用** 后发送消息。也有 PKG/ZIP；Windows 可能需要 WebView2。内置目录从 12 GB 系统内存起步，权重另下；较早发布可能没有桌面资产。具体包校验与限制见[桌面安装与首次聊天](tensoragent_desktop_zh-cn.md)。
 
-[正式版自包含归档](https://github.com/zhongkaifu/TensorSharp/releases/latest)支持 Windows/Linux x64（CPU/CUDA）、macOS arm64，以及专用于 NVIDIA DGX Spark（GB10）的 Linux arm64 CUDA。解压后运行 `TensorSharp.Cli` 或 `TensorSharp.Server.Host`（Windows 加 `.exe`）并附上 `--help`。下文的源码示例中，直接用上述可执行文件取代 `dotnet run … --`，保留后面的模型与后端参数。正式版 v2026.12.07 自带 .NET 10，不需要独立安装 SDK；构建本分支则使用 [global.json](../global.json) 指定的 .NET 11 SDK。
+[正式版自包含归档](https://github.com/zhongkaifu/TensorSharp/releases/latest)支持 Windows/Linux x64（CPU/CUDA）、macOS arm64，以及专用于 NVIDIA DGX Spark（GB10）的实验性 Linux arm64 CUDA。解压后运行 `TensorSharp.Cli` 或 `TensorSharp.Server.Host`（Windows 加 `.exe`）并附上 `--help`。归档自带运行时，可直接用可执行文件替换下文命令中的 `dotnet run … --`。不同版本的默认值和选项可能不同，请以包内的 `--help` 为准。构建本分支需要 [global.json](../global.json) 指定的 .NET 11 SDK（11.0.101 或同一功能带的更高补丁版）。
 
 <a id="prerequisites"></a>
 <a id="install-and-first-run"></a>
@@ -47,14 +47,16 @@ dotnet --list-sdks
 <a id="选择后端"></a>
 ### 为这台机器选择后端
 
-| 机器 | 下文使用的值 | 原生源码构建还需要 |
+| 机器 | 显式指定的后端 | 原生源码构建还需要 |
 | --- | --- | --- |
 | Apple Silicon Mac | `ggml_metal` | Git、curl、CMake 3.20+、Xcode 命令行工具。 |
 | Windows / Linux + NVIDIA | `ggml_cuda` | CMake、C++ 工具链、CUDA 13 Toolkit 与 CUDA 13 驱动（R580+），GPU 需为 Turing 或更新；Windows 需要 Visual Studio C++ 构建工具。 |
-| Windows / Linux + Vulkan GPU | `ggml_vulkan` | CMake、C++/Vulkan 构建工具与 Vulkan 1.3 驱动。 |
+| Windows / Linux + Vulkan GPU | `ggml_vulkan` | CMake、C++ 工具链和 Vulkan 1.3 驱动。构建脚本可下载 Vulkan 工具链。 |
 | CPU，无 GPU | `ggml_cpu` | CMake 3.20+ 与 C++ 编译器；它仍是原生构建。 |
 
-示例默认使用 `ggml_cpu`；把运行命令的后端改成表中的一个值即可。CUDA 构建前设置 `TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON`；Vulkan 使用 `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON`。Windows PowerShell 的写法是 `$env:TENSORSHARP_GGML_NATIVE_ENABLE_CUDA="ON"`；macOS/Linux 是 `export TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON`。Metal 不需要 CUDA 开关。完整安装、Vulkan 工具链自动配置与 MLX 的额外依赖见[后端与原生构建指南](../USAGE_zh-cn.md#计算后端)。
+下文的源码示例由 CLI 和服务端[自动选择后端](../USAGE_zh-cn.md#自动选择后端)。macOS 默认用 `ggml_metal`。Windows 和 Linux 在构建包含 CUDA 且驱动检测到可用设备时选用 `ggml_cuda`，否则用 `ggml_cpu`。在启动日志中查看 `Backend:` 一行。要固定后端，在命令末尾追加表中的选项，例如 `--backend ggml_cpu`。Vulkan 需要显式指定 `--backend ggml_vulkan`。
+
+原生构建会检测 CUDA 工具链和 Vulkan 运行时。也可在构建前设置 `TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON` 或 `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON`。详见[原生构建依赖](../DEVELOPMENT_zh-cn.md#其他构建前置)。
 
 <a id="build"></a>
 ### 取得源码
@@ -94,14 +96,16 @@ curl --create-dirs --fail -L "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGU
 <a id="first-run"></a>
 ## 4 · 得到第一条文本回复
 
-在仓库根目录执行，按上表替换 `ggml_cpu`。CLI 的一次性文本提示来自 `--input` 文件；`--prompt` 是生成图像/视频的参数。下例使用贪心采样，最多输出 32 token，首次构建可能需要数分钟。
+在仓库根目录运行命令。CLI 从 `--input` 指定的文件读取文本提示，`--prompt` 用于图像和视频生成。首次构建可能需要数分钟。
+
+本例用 `--temperature 0` 开启贪心解码，`--max-tokens 32` 将回复限制在 32 个 token 以内。当前源码默认没有固定的生成上限，通常由模型结束回复或在上下文窗口用满时停止。若要限制提示和回复共用的窗口，可加 `--max-context 4096`。这是硬上限，设备放不下时加载会失败。
 
 <details>
 <summary>终端：Windows PowerShell</summary>
 
 ```powershell
 'What is 2+2? Reply with only the number.' | Set-Content -Encoding utf8 prompt.txt
-dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --input prompt.txt --backend ggml_cpu --temperature 0 --max-tokens 32
+dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --input prompt.txt --temperature 0 --max-tokens 32
 ```
 
 
@@ -112,16 +116,16 @@ dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true
 
 ```bash
 printf '%s\n' 'What is 2+2? Reply with only the number.' > prompt.txt
-dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --input prompt.txt --backend ggml_cpu --temperature 0 --max-tokens 32
+dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --input prompt.txt --temperature 0 --max-tokens 32
 ```
 
 
 </details>
 
-想用浏览器或 HTTP？改为启动同一模型的服务端，在运行命令中选择相同后端，并让这个终端保持运行：
+使用浏览器或 HTTP 时，启动下面的服务端并让终端保持运行。这里的 `--max-tokens 32` 也会限制请求可以指定的最大输出长度。
 
 ```bash
-dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --backend ggml_cpu --host 127.0.0.1 --port 8080 --max-tokens 32
+dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNative=true -- --model models/gemma-4-E4B-it-Q8_0.gguf --host 127.0.0.1 --port 8080 --max-tokens 32
 ```
 
 打开 [http://127.0.0.1:8080/](http://127.0.0.1:8080/)，发送同一个算术问题。这里显式使用本机回环与 8080 端口；默认其实是 `0.0.0.0:5000`，macOS 的 5000 常被 AirPlay 占用。服务端没有内置鉴权或 TLS；对外部署需自己的鉴权 HTTPS 边界。
@@ -198,7 +202,7 @@ dotnet run --project TensorSharp.Cli -c Release -p:TensorSharpSkipGgmlNative=tru
 | 视频与音频 | [MiniMax-H3](models/minimax-h3_zh-cn.md)（FL2VA/Ref2VA、32 kHz 音频、CFG 1、Turbo 参数）与 [Wan](models/wan_zh-cn.md)（检查点决定基础/蒸馏步数）。 |
 | LTX 2.5 | [两阶段配方与条件](models/ltx-2.5_zh-cn.md)：五个基础文件 43.08 GB、实验性 48 GB 层级、1024×1024×17 起步、8+3 步；基础仓库不设访问门槛，额外 Ingredients IC-LoRA 约 1.31 GB 需批准访问。 |
 | 嵌入、知识与技能 | [嵌入](embeddings_zh-cn.md) · [知识库](knowledge-system_zh-cn.md) · [Agent Skills](agent_skills.md)。先检查各自模型、提取覆盖与执行权限。 |
-| 多 GPU 与更快的服务 | [多 GPU](../USAGE_zh-cn.md#张量并行与分布式推理) · [缓存与投机解码](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md)。`--tp` 与 `--layer-split` 互斥，支持范围由模型决定。 |
+| 多 GPU 与更快的服务 | [多 GPU](../USAGE_zh-cn.md#张量并行与分布式推理) · [缓存与投机解码](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md)。在支持混合并行的模型和后端上，可同时用 `--tp` 和 `--layer-split`。 |
 
 可用 [JSON 配置文件](../config/README.md)复用参数；文件可以下载资源，所以先检查配置内容。分支源码可能领先于发布包，选择功能前查看[项目状态](PROJECT_STATUS_zh-cn.md)。
 

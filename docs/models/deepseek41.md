@@ -22,10 +22,10 @@ whole-model ggml graph, the direct-CUDA engine and the pure-C# executor. Their
 options and environment variables went with them
 ([Environment variables](#environment-variables)).
 
-The full checkpoint has been measured on `ggml_cuda` only (the 1017
-`UD-IQ2_XXS` on four A40s; [Measured on real weights](#measured-on-real-weights)).
-The other backends are covered by synthetic fixtures and frozen goldens
-([Validation](#validation)). Their speed with real weights is unmeasured.
+The [1214 preset](#run-the-1214-preset) has run on A40s using `ggml_cuda` and
+`ggml_vulkan`. The [1017 measurements](#measured-on-real-weights) cover a
+different quantization and workload. See [Validation](#validation) for the
+synthetic fixtures and frozen reference outputs used across backends.
 
 The [official model](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)
 declares `DeepseekV41ForCausalLM`. Its text network has 40 layers, hidden size
@@ -49,7 +49,21 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll \
 The preset pins seven `UD-Q2_K_XL` shards with Q5_K Engram, `mmproj-BF16.gguf`,
 and the matching Q8_0 DSpark drafter. The full download is about 344 GB.
 File identities, configuration expansion, and GGUF headers have been checked.
-Full-weight inference and performance for 1214 remain unverified.
+Two sets of serving measurements used the 1214 weights with host experts:
+
+- [Four A40s on `ggml_cuda`](https://github.com/zhongkaifu/TensorSharp/pull/494)
+  (unmodified ggml `bb877c0c`). Adding `--tp 4` to the command above kept
+  18 of 40 layers' experts on the host. The server handled short and 8K prompts,
+  four concurrent requests, an image check and DSpark drafting. In the five-round
+  comparison, `--layer-split 4` decoded faster than `--tp 4` on this machine.
+- [One A40 on `ggml_vulkan`](https://github.com/zhongkaifu/TensorSharp/pull/497)
+  (round 4, unmodified ggml v1.3.0 `1b7fc2e`). The test used an existing routing
+  profile and a 31.2 GB expert tier. It covered short text and 8K prompts,
+  including four simultaneous 8K prompts. The earlier likelihood comparison
+  was not repeated on v1.3.0.
+
+These runs cover the listed setups. They leave video, the full declared context
+and performance across physical hosts unverified.
 
 ## Download the repaired Q2_K/Q5_K checkpoint
 
@@ -381,7 +395,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
 
 | Backend | V4.1 on the runtime |
 |---|---|
-| `ggml_cuda` | The serving path and the only backend measured with the full checkpoint. TensorSharp-owned CUDA nodes run V4.1's exact F32 attention, its row-invariant products and the wide top-k on the fused-op backend; ggml stays unchanged. Local and multi-node layer split, TP and the hybrid. |
+| `ggml_cuda` | The preset's default backend. TensorSharp-owned CUDA nodes run V4.1's exact F32 attention, its row-invariant products and the wide top-k on the fused-op backend; ggml stays unchanged. Local and multi-node layer split, TP and the hybrid. |
 | `cuda` | The CUDA graph executor, on one device or a local layer split. Its loading and memory were measured with the full checkpoint on four A40s (design record, S9). Its serving speed has not been re-measured. |
 | `ggml_metal`, `ggml_vulkan` | Text, vision and host experts. V4.1's own graph ops run between the host-expert pauses: on `ggml_metal` as TensorSharp's Metal kernels, on `ggml_vulkan` on the host ([Host experts](#host-experts)). The removed engines had no Vulkan vision. |
 | `mlx` | Text, vision, DSpark and host experts. |
@@ -714,7 +728,7 @@ The synthetic suites run on each backend lane the test host has:
 
 ## Measured on real weights
 
-All of these used the 1017 `UD-IQ2_XXS` on `ggml_cuda` with four A40s and no
+For 1214, see [the preset and its tests](#run-the-1214-preset). The table below used the 1017 `UD-IQ2_XXS` on `ggml_cuda` with four A40s and no
 peer access. Each runtime arm was compared with the removed engine on the same
 machine; the [design record](../design/deepseek-unified.md#7-stages) has every
 table.
@@ -729,11 +743,11 @@ table.
 
 ## Current limits
 
-- Real-weight speed and quality on any backend but `ggml_cuda` are unmeasured.
-- Prefill under `--tp 4` is below the removed engine's (x0.88 at 512 tokens,
+- The real-weight serving comparisons here cover `ggml_cuda` and `ggml_vulkan` on A40s.
+- On the 1017 checkpoint, prefill under `--tp 4` is below the removed engine's (x0.88 at 512 tokens,
   x0.71 at 4,096). Prefill with host experts (`--n-cpu-moe 2`) is x0.74 of it at
   2,048 tokens: the experts' host-to-device rate bounds it.
-- Host experts and expert tiers on `ggml_metal` and `ggml_vulkan` are checked on
+- Host experts and expert tiers on `ggml_metal` are checked on
   the synthetic fixture only (`DeepSeekRuntimeDsparkTests`), not with real weights.
 - DSpark is refused across multi-node TP. Multi-node runs on `ggml_cuda` only,
   and has been tested as processes on one machine.

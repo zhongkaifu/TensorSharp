@@ -2,7 +2,18 @@
 
 [English](benchmarks.md) | [中文](benchmarks_zh-cn.md)
 
-> 2026-10-23 核对的最新已记录对比。DeepSeek 与 Muse Spark 部分没有进行新一轮基准；[MiniMax-M3.1-Flash 部分](#八张-a40-上的-minimax-m31-flash)来自 2026-10-24 的测量。[README](../README_zh-cn.md#性能数据)摘录了 DeepSeek 与 Muse Spark 的测试单元。
+以下测量来自不同版本、模型和硬件。先确认检查点、后端和测试方法，再比较同一行的数据。
+
+## Muse-Glimmer 1.5 30B 在 Metal 与 CUDA 上的解码
+
+2026-12-20 在 `feature/muse-glimmer-1.5` 分支上测量，使用未修改的 ggml 1.3.0（`1b7fc2e96`）。三款引擎均使用 DFlash 2，通过 OpenAI 聊天接口进行贪心解码，推理强度为低，每次回答上限 512 token。每个提示重复三次取中位数，六类提示的总生成 token 数除以总解码时间得到下表的 tok/s。
+
+| 硬件与 TensorSharp 后端 | TensorSharp | muse-inference | llama.cpp |
+|---|---:|---:|---:|
+| M5 Pro 48 GB，`ggml_metal` | 44.6 | 37.9 | 31.0 |
+| RTX A5000 24 GB，`ggml_cuda` | 113.9 | 84.9 | 87.8 |
+
+TensorSharp 与 llama.cpp 使用相同的 INT4 GGUF，muse-inference 使用 ExecuTorch 权重。Mac 上的草稿长度不同，结果随文本变化。这组数据早于单卡 CUDA 的后缀匹配优化，未覆盖 Vulkan、多 GPU、Windows 或 iOS。[完整报告](perf/muse-glimmer-1.5-comparison_zh-cn.md)还列出了各提示、无草稿模型、并发、图片、质量和跳过的测试。
 
 ## DeepSeek V4.1 Flash 1017 — 五张 A40
 

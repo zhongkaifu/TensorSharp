@@ -16,7 +16,7 @@ TensorSharp.Server.Host 提供四种 API 风格、一个兼容 Jev 的判定端�
 
 ## 嵌入 API
 
-使用 `--model encoder.gguf --embeddings` 启动嵌入服务，后端选择纯 C# `cpu` 或原生 `ggml_cpu` / `ggml_metal` / `ggml_cuda`。一个进程常驻一个编码器；聊天与嵌入分别运行。支持 Snowflake Arctic Embed L v2.0 与 MiniLM GGUF，模型信息接口报告 `embedding` 能力。启用 `--embeddings` 时，发往生成类路由（`/v1/chat/completions`、`/v1/responses`、`/v1/systemone`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/api/generate`、`/api/chat`、`/api/chat/ollama`、`/api/models/load`，以及 `/api/image-generate`、`/api/image-edit`、`/api/video-generate` 与它们的 `/stream` 形式）的 `POST` 请求会收到 HTTP 400 `This server hosts an embedding model. Use /v1/embeddings or /api/embed.`
+使用 `--model encoder.gguf --embeddings` 启动嵌入服务，后端选择纯 C# `cpu` 或原生 `ggml_cpu` / `ggml_metal` / `ggml_cuda`。一个进程常驻一个编码器；聊天与嵌入分别运行。支持 Snowflake Arctic Embed L v2.0、MiniLM 和 EmbeddingGemma 2 等 GGUF。EmbeddingGemma 2 还可选 `cuda` 或 `mlx` 后端，配合 `--mmproj` 可处理多模态输入。模型信息接口报告 `embedding` 能力。启用 `--embeddings` 时，发往生成类路由（`/v1/chat/completions`、`/v1/responses`、`/v1/systemone`、`/v1/images/generations`、`/v1/images/edits`、`/v1/videos/generations`、`/api/generate`、`/api/chat`、`/api/chat/ollama`、`/api/models/load`，以及 `/api/image-generate`、`/api/image-edit`、`/api/video-generate` 与它们的 `/stream` 形式）的 `POST` 请求会收到 HTTP 400 `This server hosts an embedding model. Use /v1/embeddings or /api/embed.`
 
 ```bash
 curl http://127.0.0.1:5000/v1/embeddings -H 'Content-Type: application/json' \
@@ -29,7 +29,7 @@ curl http://127.0.0.1:5000/api/embed -H 'Content-Type: application/json' \
 
 ## 个人知识库
 
-`v2026.10.11` 源码已包含本功能与回答调整；LTX 2.5、EmbeddingGemma 2 与原生技能发现需要更新的源码。启动聊天服务前启用持久知识库，并替换以下路径与后端：
+启动聊天服务前启用持久知识库，并替换以下路径与后端：
 
 ```bash
 export TS_KNOWLEDGE_DIRECTORY=/absolute/path/to/library
@@ -80,23 +80,24 @@ OpenAI / Ollama 响应附加 `knowledge_sources`、`knowledge_citation_repairs`�
 | 会话 | Web UI 使用每个浏览器 tab 独立聊天会话。Ollama/OpenAI 兼容端点保留现有的默认推理会话行为，但代码执行工作区绝不会跨 HTTP 请求延续。 |
 | 上传 | `/api/upload` 接受图像 / 视频 / 音频 / 文本 / **PDF** 文件；原生数字 PDF 返回抽取出的文本，扫描版 PDF 在加载了具备视觉能力的模型时返回逐页图像（`TS_PDF_MAX_PAGES` 限制读取页数） |
 | 图像生成与编辑 | Qwen-Image-2.1（`qwen_image`）与 MiniMax-H3-Image（`minimax-h3-image`）通过 `/api/image-generate`、`/api/image-edit`、它们的 `/stream` 变体以及 OpenAI 形式的 `/v1/images/generations` 与 `/v1/images/edits` 提供服务，而不是聊天端点 |
-| 视频生成 | 任何视频生成模型 —— MiniMax-H3（`minimax-h3`）、Wan 2.1 / 2.2（`wan`）—— 都通过 `/api/video-generate`、`/api/video-generate/stream` 与 `/v1/videos/generations` 提供服务；MiniMax-H3 在 MP4 之外还会返回一个 32 kHz 立体声 `.wav` 旁挂文件，`/api/models` 会告知当前加载的检查点接受哪些条件输入 |
+| 视频生成 | MiniMax-H3（`minimax-h3`）、Wan 2.1 / 2.2（`wan`）与 LTX 2.5（`ltx-2.5`）通过 `/api/video-generate`、`/api/video-generate/stream` 与 `/v1/videos/generations` 提供服务；MiniMax-H3 在 MP4 之外还会返回一个 32 kHz 立体声 `.wav` 旁挂文件，`/api/models` 会告知当前加载的检查点接受哪些条件输入 |
 | Agent Skills | 技能目录：首先是二进制文件旁的 `skills` 目录（通过 `POST /api/skills` 上传的技能安装在此处；最先扫描，因此同名时其中的技能优先），然后是 `--skills-dir`（默认为从工作目录向上直到 Git 根目录的每个已存在的 `.agents/skills`，由近及远），在 `/v1/skills` 与 `/api/skills` 列出，也可通过 `POST /api/skills` 以 `.zip` 安装。所有聊天端点都可用 `"skills": [...]` 按请求选中。对同时支持工具声明与输出解析的模型族（包括 Qwen 3.8 Flash Next，`qwen4exp`），模型自己的技能调用在服务端内部应答，因此客户端拿到完整回复；不支持完整工具闭环的模型族则以内联方式获得选中技能说明。`skills_run` 只有在服务启动时传入 `--skills-allow-exec` 才可用。 |
 | Agent 式代码执行 | `--code-exec` 会为支持工具调用的模型族加入进程内执行的 `shell`、`read_file`、`write_file` 与 `apply_patch`。Web UI 每个聊天会话保留一个工作区；OpenAI、Anthropic 或 Ollama HTTP 请求只有在要求技能（`"skills"` 或 `"skills_discovery": true`，见下两行）时才获得这些工具，并在内部轮次间使用私有工作区，响应结束后由服务删除。联网与安装软件包是相互独立且默认关闭的权限。 |
 | 子智能体 | 对能渲染工具声明且有工具解析器的模型族（Mistral 3、Hunyuan Dense 与 DiffusionGemma 除外），在 Web UI `/api/chat` 上默认开启；`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/api/chat/ollama` 上的请求发送 `"multi_agent": true` 时才提供。模型可以调用 `spawn_agent`、`wait_agent`、`send_input`、`close_agent` 与 `list_agents`；子智能体由服务端在进程内用同一个已加载模型运行；`explorer` 与 `reviewer` 子智能体只读，`worker` 只有在服务启动时传入 `--agents-allow-worker-tools` 时才获得父级的可写工具。`--no-multi-agent` 为整个服务关闭委派，`"multi_agent": false` 为单个 Web UI 请求关闭。见[子智能体](#子智能体multi_agent)。 |
 | API 上的服务端工具 | `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 或 `/api/chat/ollama` 上的请求，无论是否自带 `tools`，都不会得到服务端的任何工具（技能目录、技能工具、代码执行工具、子智能体工具、MCP 工具，包括 Web UI 开着的服务器），除非请求明确要求：技能用 `"skills": [...]` 或 `"skills_discovery": true`（在 `--code-exec` 下也随之提供代码工具），委派用 `"multi_agent": true`，MCP 用 `"mcp_servers": ["fetch"]` 点名服务器，只得到所列服务器的工具。运营者的 `--skill` 选择只作用于要求技能的请求。请求指定的知识库集合仍然生效。Web UI 的 `/api/chat` 保留服务端工具。见[自带工具的智能体客户端](#自带工具的智能体客户端picodexopencode)。 |
 | 文本 LoRA 适配器 | 只从 `--loras-dir` 加载（启动时加载顶层的每个适配器，运行时再通过 `POST /v1/loras` 加载；未配置该目录时返回 403），同时最多 32 个；在 `/v1/chat/completions` 与 `/v1/responses` 上用 `"lora"` 按请求选择（仅单设备上的 `nemotron_h`、`mistral3`、`hunyuan-dense`、`qwen35` / `qwen35moe`；其他情况返回 400）。见[文本模型 LoRA 适配器](#文本模型-lora-适配器lorav1loras)。 |
 | Anthropic Messages API | `/v1/messages`（含 Anthropic 事件流）、`/v1/messages/count_tokens`，以及对发送 `anthropic-version` 的请求返回 Anthropic 形状的 `/v1/models`。只支持自定义工具；以最后一条 assistant 消息预填充返回 400。见[兼容 Anthropic 的 API](#3-兼容-anthropic-的-apiv1messages)。 |
-| 结构化输出 | OpenAI `response_format` 支持 `text`、`json_object`、`json_schema`，`/v1/chat/completions` 在解码时用 JSON 语法约束它们；`response_format`（`json_object` / `json_schema`）不能与 `tools` 同时使用；只有声明了推理结束位置的模型家族（GPT-OSS、DeepSeek V4.1、Qwen 3.8 Flash Next、GLM-5.3-Flash、Gemma 4、Nemotron-H、Muse-Glimmer、Muse Spark）允许与 `think` 同时使用 |
+| 结构化输出 | `/v1/chat/completions` 的 `response_format` 支持 `text`、`json_object` 和 `json_schema`。后两者使用 JSON 语法约束，不能同时启用客户端工具。模型协议声明了推理结束标记时，可同时开启思考。见[语法约束](../docs/structured_output_grammar.md#limits-worth-knowing)。 |
 
 > **网络安全：**服务监听 `0.0.0.0:5000`，没有 API Key 身份验证或内置 TLS。
 > 只应在可信网络中使用，或在前方部署带身份验证与 TLS 的反向代理。
 
 ## 启动服务
 
-### 约 30 秒快速开始
+<a id="约-30-秒快速开始"></a>
+### 从源码启动服务器
 
-已验证的快速路径是在原生 GGML 后端上运行 Gemma 4 E4B Q8_0。下面的命令复制并运行大约只需 30 秒；7.48 GiB 的模型下载与首次 restore/构建耗时更长，取决于网络速度与机器性能。除 [.NET 11 SDK](../DEVELOPMENT_zh-cn.md#安装-net-10-sdk)、Git 与 `curl` 外，这条路径还需要所选后端对应的常规原生 GGML 构建依赖。全新机器请先按链接中的 Windows、macOS 或 Linux 说明安装 SDK；仅安装 Runtime 无法构建 TensorSharp。模型是推荐的公开制品，来自 [ggml-org/gemma-4-E4B-it-GGUF](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF)；同一仓库还提供更省内存的 `gemma-4-E4B-it-Q4_K_M.gguf`。下面的可复制命令面向 Linux + NVIDIA；其他平台的后端选择见代码块之后：
+以下命令适用于 Linux + NVIDIA。请先安装 [.NET 11 SDK 和原生构建依赖](../DEVELOPMENT_zh-cn.md#安装-net-11-sdk)、Git 与 `curl`。首次运行需要下载 [Gemma 4 E4B Q8_0](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF)（7.48 GiB）并编译原生后端。内存较小时可选同一仓库的 `gemma-4-E4B-it-Q4_K_M.gguf`，同时修改启动命令和请求中的模型名。
 
 ```bash
 git clone https://github.com/zhongkaifu/TensorSharp.git
@@ -109,10 +110,7 @@ TENSORSHARP_GGML_NATIVE_ENABLE_CUDA=ON dotnet run --project TensorSharp.Server.H
   --model models/gemma-4-E4B-it-Q8_0.gguf --backend ggml_cuda --max-tokens 128
 ```
 
-Windows/Linux + NVIDIA 使用 `ggml_cuda`；Apple Silicon 使用 `ggml_metal`；
-Windows/Linux 上带 Vulkan 驱动的 AMD、Intel 或 NVIDIA GPU 使用 `ggml_vulkan`
-（改为设置 `TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=ON`）；没有 GPU 时使用 `ggml_cpu`。
-这里验证的是 E4B Q8_0 家族与执行路径，不声称基准输入对应某个公开文件的特定校验和。
+示例为 Linux + NVIDIA 显式指定 CUDA。也可以去掉构建变量和 `--backend ggml_cuda`，让服务端[自动选择后端](../USAGE_zh-cn.md#自动选择后端)。macOS 默认使用 `ggml_metal`。Windows 和 Linux 在构建包含 CUDA 且驱动检测到可用设备时选择 `ggml_cuda`，否则使用 `ggml_cpu`。Vulkan 需要构建时启用，运行时显式指定 `--backend ggml_vulkan`。
 
 纯文本 API 请求不需要投影器。图像、视频或音频输入还需从同一仓库下载
 `mmproj-gemma-4-E4B-it-Q8_0.gguf`，并在重启时传入
@@ -130,7 +128,7 @@ curl -s http://localhost:5000/v1/chat/completions \
 
 ### 已构建或已解压的应用目录
 
-构建完成后可从仓库根目录运行下面的命令；在解压后的发行归档中，则用相同参数运行其中的 `TensorSharp.Server.Host` 可执行文件；应用目录同时包含原生库与 `wwwroot/`。**状态核验于 2026-09-25：**最新发行版 [v2026.09.01](https://github.com/zhongkaifu/TensorSharp/releases/tag/v2026.09.01)（2026-09-17）提供十个预构建归档——Windows x64（CPU/CUDA）、Linux x64（CPU/CUDA）与 macOS arm64 各有 CLI 和 Server，其服务端归档包含的是 `TensorSharp.Server.Host`。该标签之后合入的改动在下一个发行版之前只存在于源码构建中。v3.4.0.0 之前的发行版（例如 [v3.3.0.0](https://github.com/zhongkaifu/TensorSharp/releases/tag/v3.3.0.0)）早于 Server / Server.Host 拆分，因此其服务端归档包含的是 `TensorSharp.Server`。更新版本请查看 [Releases 页面](https://github.com/zhongkaifu/TensorSharp/releases)。
+源码构建完成后，在仓库根目录执行下面的命令。使用[自包含发行包](https://github.com/zhongkaifu/TensorSharp/releases/latest)时，解压后将 `dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll` 替换为包内的 `TensorSharp.Server.Host`（Windows 上加 `.exe`）。源码可能领先于发行包，可用包内的 `--help` 核对参数。
 
 ```bash
 # 仅文本模型
@@ -161,6 +159,8 @@ DIFFUSION_STEPS=48 DIFFUSION_MAX_BATCH=2 \
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ~/work/model/diffusiongemma-26B-A4B-it-Q4_K_M.gguf \
     --mmproj ~/work/model/model-00011-of-00011.safetensors --backend ggml_metal
 
+# --max-context 限制提示与回复共用的窗口，优先于 MAX_CONTEXT。
+# 显式指定的窗口放不下时加载会失败。
 # 设置默认 token 预算。不传 --max-tokens（或 MAX_TOKENS）时没有默认上限：
 # 省略 max_tokens / num_predict 的请求会一直生成，直到模型自己结束或上下文
 # 窗口写满，也不设思考预算，并随生成逐步预留 KV。传了 --max-tokens 后，
@@ -169,7 +169,7 @@ dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ~/work/mo
 dotnet TensorSharp.Server.Host/bin/TensorSharp.Server.Host.dll --model ~/work/model/Qwen3.5-9B-Q8_0.gguf --backend ggml_metal --max-tokens 4096
 ```
 
-API 默认监听 `http://localhost:5000`；Web UI 就在同一个根地址上提供。
+服务端默认监听 `0.0.0.0:5000`。本机访问 Web UI 可打开 `http://localhost:5000/`。
 可以用 `--port` 修改监听端口（用 `--host`
 限制绑定的网卡），也可以使用 `PORT` / `HOST` 环境变量——Docker Space 镜像即设置
 了 `PORT=7860`：
@@ -653,13 +653,11 @@ data: [DONE]
 
 - `"think": true`（TensorSharp 与 Ollama 的字段）；
 - `"chat_template_kwargs": {"enable_thinking": true}`（llama.cpp、vLLM 与 SGLang 读取的字段）；
-- `"reasoning_effort"` 取 `"none"` 以外的级别。OpenAI SDK 为推理模型发送的正是这个字段，
+- `"reasoning_effort"` 取 `"none"`、`"off"` 以外的级别。OpenAI SDK 为推理模型发送的正是这个字段，
   Microsoft.Extensions.AI 的 `ChatOptions.Reasoning` 也是如此（见下文 .NET 一节）。`"none"` 表示不思考。
 
 请求同时发送 `think` 或 `enable_thinking` 时，以该开关为准：`"think": false, "reasoning_effort": "high"`
-不会思考。会渲染级别的模板（GPT-OSS、GLM-5.3-Flash，以及 Qwen3.8-27B 与 Qwen3.8 Flash Next 的 GGUF 模板）
-收到的级别为 `low`、`medium` 或 `high`；`minimal` 按 `low`、`xhigh` 按 `high` 处理。没有级别的模板
-（Qwen 3.5 / 3.6、Qwen3.8-9B 蒸馏版）上，`none` 以外的各级别思考方式相同。
+会关闭可选思考。支持的级别为 `low`、`medium`、`high` 和 `xhigh`，其中 `minimal` 作为 `low` 的别名。实际效果取决于模板。Muse-Glimmer 1.5 区分四档，Qwen4 将 `medium` 映射为 `high`，GPT-OSS 将 `xhigh` 映射为 `high`。
 
 ```bash
 curl -X POST http://localhost:5000/v1/chat/completions \
@@ -816,13 +814,15 @@ curl -X POST http://localhost:5000/v1/chat/completions \
   }"
 ```
 
-### Chat Completions + 视频（DeepSeek V4.1、Qwen 3.8 Flash Next）
+<a id="chat-completions--视频deepseek-v41qwen-38-flash-next"></a>
+### Chat Completions + 视频
 
-`video_url` 是对 Chat Completions content 数组的扩展，DeepSeek V4.1 与 Qwen 3.8 Flash Next
-（`qwen4exp`）都接受。服务端用既有的视频解码器把片段采样成有序、带时间戳的帧，因此模型需要
-用 `--mmproj` 挂上视觉伴随文件。V4.1 把每一帧变成一个带时间标签的图像 span；Qwen 3.8 则把
-连续帧两两合并，按 Qwen-VL 的视频布局渲染（每对一个 `<t seconds>` + `<|video_pad|>`），
-时间轴 M-RoPE 坐标递增——见[模型卡](../docs/models/qwen38-flash-next_zh-cn.md#视频输入)。
+在支持视频的模型上，用 `video_url` 传入 base64 编码的 MP4、WebM 或 MOV 数据 URI，并通过 `--mmproj` 加载对应投影器。服务端按时间顺序抽帧，具体处理方式由模型决定。
+
+- DeepSeek V4.1 为每帧添加时间标签。
+- [Qwen 3.8 Flash Next](../docs/models/qwen38-flash-next_zh-cn.md#视频输入) 使用 Qwen-VL 视频布局与递增的时间轴 M-RoPE 坐标。
+- [Muse-Glimmer 1.5](../docs/models/muse-glimmer_zh-cn.md#muse-glimmer-15) 将时间上足够接近的两帧合成一个时序块，并标注第一帧的时间。1.0 版只接收静态图片。
+- LFM3-Omni 自行读取视频和音轨，见下一节。
 
 ```bash
 VID_B64=$(base64 < clip.mp4 | tr -d '\n')
@@ -841,9 +841,7 @@ curl -X POST http://localhost:5000/v1/chat/completions \
   }"
 ```
 
-`fps` 必须大于 0 且不超过 60，`max_frames` 取 1–64；默认是 1 fps、16 帧。帧保持原始顺序，
-并各自带上以秒为单位的源时间，所以这是抽帧而不是时序编码器。远程 HTTP URL 不会被拉取，
-请发送 data URI。带音频的部分以 HTTP 400 拒绝，而不是被丢弃。
+服务端抽帧默认使用 1 fps、最多 16 帧，可用 `VIDEO_SAMPLE_FPS`、`VIDEO_MAX_FRAMES` 调整。请求中的 `fps`（大于 0 且不超过 60）和 `max_frames`（1–64）优先。服务端不会下载远程 HTTP URL。
 
 ### Chat Completions + 图像、视频与音频（LFM3-Omni）
 
@@ -902,6 +900,10 @@ curl -X POST http://localhost:5000/v1/chat/completions \
   }'
 ```
 
+默认由模型决定是否调用工具。要从客户端声明的 `tools` 中选择一项，使用 `"tool_choice": "required"`。要指定上例的函数，使用 `"tool_choice": {"type":"function","function":{"name":"get_weather"}}`。缺少客户端工具或指定的名称未声明时返回 HTTP 400。
+
+DeepSeek V4.1、MiniMax-M3、LFM3 与使用 Qwen4 模板的模型在解码时用语法强制执行这两种选择。Qwen4 和 Qwen 3.8 Flash Next 共用架构标识，但 Flash Next 和上例的 Qwen 3.5 都只校验选择，模型仍可直接回复文本。[语法约束说明](../docs/structured_output_grammar.md#required-and-named-tool-calls)介绍了思考和并行调用的处理。
+
 模型发出工具调用时，响应使用 OpenAI 风格字段：
 
 ```json
@@ -932,7 +934,7 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 
 - **除非请求要求，否则不加服务端工具。** 不加入技能目录、技能工具、`--code-exec` 工具、子智能体工具与 MCP 工具（`--mcp`、`--mcp-config` 以及 Web UI 开启的服务器），也不套用运营者的 `--skill` 选择。`"skills": ["pdf"]` 提供所点名的技能（不公布目录中的其他技能），`"skills_discovery": true` 提供目录；在 `--code-exec` 下两者都会带上代码工具。`"multi_agent": true` 在服务端允许时提供委派，`"mcp_servers": ["fetch"]` 只提供所列 MCP 服务器的工具（不含其他已开启的服务器；服务端没有的名称不添加任何工具）。没有这条规则时，pi 的每一轮都带着服务端的技能目录和另外七个工具：同一句 "hello" 的提示从 3,798 个 token 涨到 6,843 个；让 4B 模型读一个文件时，它先调用了八次 `skills_list`，最后回答看不到该文件（issue #285）。不带工具的普通补全也有同样问题：PC Watch 的五引擎对比（2026-12-14）发现，其他引擎计为约 1,900 个 token 的提示，TensorSharp 报告为约 5,270 个，多出的部分就是服务端的技能目录、说明与工具声明。Web UI 的 `/api/chat` 保留服务端工具。
 - **`developer` 即 `system`。** 对配置了 `"reasoning": true` 的模型，pi 用 `developer` 消息发送指令。只认识 `system` 的模板（例如 Qwen 3.5 的模板）以前会不报错地丢掉这条消息；现在它按 system 消息渲染，与 llama.cpp 一致。GPT-OSS（Harmony）、DeepSeek V4.1、MiniMax-M3、GLM-5.x 与 Gemma 4 保留各自对该角色的处理。
-- **思考。** `"think": true` 与 `"chat_template_kwargs": {"enable_thinking": true}` 是同一个开关；pi 的 `qwen-chat-template` 思考格式发送后者。两者都未发送时，`none` 以外的 `reasoning_effort` 开启思考，因此配置了 `"reasoning": true` 而没有 `thinkingFormat` 的 pi 模型（它会发送 `reasoning_effort`）会思考。`reasoning_effort` 也接受 OpenAI 的 `none`、`minimal` 与 `xhigh`。
+- **思考。** `"think": true` 与 `"chat_template_kwargs": {"enable_thinking": true}` 是同一个开关；pi 的 `qwen-chat-template` 思考格式发送后者。两者都未发送时，`none`、`off` 以外的 `reasoning_effort` 开启思考，因此配置了 `"reasoning": true` 而没有 `thinkingFormat` 的 pi 模型（它会发送 `reasoning_effort`）会思考。`reasoning_effort` 也接受 OpenAI 的 `none`、`minimal` 与 `xhigh`。
 - **用量就是实际提示。** 中间没有服务端的内部轮次，`prompt_tokens` 就是客户端所发提示的大小；pi 把这个数当作上下文占用。
 
 服务端以 `MAX_CONTEXT=16384 ... --max-tokens 8192` 启动时，pi 的 `models.json`（`~/.pi/agent/models.json`）：
@@ -1092,8 +1094,8 @@ curl -X POST http://localhost:5000/v1/responses \
 `tools` 同时使用（HTTP 400）。
 
 消息项同样接受媒体内容片段：`{"type": "input_image", "image_url": "data:image/...;base64,..."}`、
-`{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`，以及对接受 Chat Completions
-`video_url` 的模型族（DeepSeek V4.1、Qwen 3.8 Flash Next、LFM3-Omni）使用
+`{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`。支持 Chat Completions
+[`video_url`](#chat-completions--视频) 的模型族也可使用
 `{"type": "input_video", "input_video": {"url": "data:video/mp4;base64,...", "fps": 1, "max_frames": 16}}`——
 即 embeddings API 的 `input_video` 片段，并带有 `video_url` 的可选抽帧字段。其他模型族以 HTTP 400 拒绝 `input_video`。
 
@@ -1440,7 +1442,7 @@ curl http://localhost:5000/v1/messages \
 | `messages` | `user` / `assistant` 轮次。字符串或内容块：`text`；`base64` 来源的 `image`；`text` / `content` 来源或 base64 PDF 的 `document`（抽取 PDF 文本，最多 1,000 页），放在其 `title` 与 `context` 之后；`search_result`；`tool_use`（assistant）；`tool_result`（user；字符串或块，可含图片；`is_error` 结果读作 "Error: ..."）；`thinking`（assistant，发回时作为该轮的推理）。`redacted_thinking`、Anthropic 服务端工具块，以及 `url` / `file` 来源本地模型无法读取，会被跳过并在服务端日志中记录警告。 |
 | `cache_control` | 任意块上的提示缓存断点，与 OpenAI 路由相同。无论是否标记，前缀复用都会自动进行。 |
 | `tools` | 自定义工具：`name`、`description`、`input_schema`。Anthropic 定义的工具（`web_search_…`、`bash_…`、`text_editor_…`、`computer_…`、`code_execution_…` 等）无法在本地模型上运行，会被略去（记录日志）。 |
-| `tool_choice` | `{"type": "auto" \| "any" \| "tool" \| "none"}`，`tool` 需带 `name`，另有 `disable_parallel_tool_use`。校验与执行方式同 OpenAI 路由的 `tool_choice` 和 `parallel_tool_calls`：在会编译工具语法的家族（DeepSeek V4.1、MiniMax-M3、LFM3）上由语法约束；其他家族上 `any` / `tool` 只做校验、不强制（是否调用由模型决定）。`disable_parallel_tool_use` 在所有家族上最多返回第一个调用。 |
+| `tool_choice` | `{"type": "auto" \| "any" \| "tool" \| "none"}`，`tool` 需带 `name`，另有 `disable_parallel_tool_use`。校验与执行方式同 OpenAI 路由的 `tool_choice` 和 `parallel_tool_calls`：DeepSeek V4.1、MiniMax-M3、LFM3 和使用 Qwen4 模板的模型在解码时强制执行 `any` / `tool`；其他家族上 `any` / `tool` 只做校验、不强制（是否调用由模型决定）。`disable_parallel_tool_use` 在所有家族上最多返回第一个调用。 |
 | `thinking` | `{"type": "enabled", "budget_tokens": n}` 或 `{"type": "adaptive"}` 开启推理；`{"type": "disabled"}` 或不带该字段则关闭。在流水线能限制推理预算的家族上，`budget_tokens` 为推理上限。不传它时推理最多使用 `max_tokens` 的四分之三，`budget_tokens` 只能把它调低（见[推理可以持续多久](#推理可以持续多久)）。 |
 | `stop_sequences` | 结束回复的字符串；命中的那一个在 `stop_sequence` 中返回。 |
 | `temperature`、`top_p`、`top_k` | 采样参数，与其他路由相同。也读取 TensorSharp 自己的字段（`min_p`、`repeat_penalty`、`presence_penalty`、`frequency_penalty`、`seed` 等）。 |
@@ -2321,6 +2323,8 @@ camelCase 和 snake_case 两种拼写（两者同时出现时以 camelCase 为�
 
 ## 5. 采样选项
 
+下表列出内置默认值。服务端和请求都没有指定某一项时，优先采用 GGUF 中的 `general.sampling.*` 推荐值。模型文件给出采样建议但未指定 `penalty_repeat` 时，重复惩罚默认为 `1.0`（关闭）。例如，Muse-Glimmer 1.5 推荐温度 1、top-p 0.95、top-k 64。
+
 ### Ollama 风格选项（位于 `options` 对象中）
 
 | 参数               | 类型    | 默认值  | 描述                                   |
@@ -2337,13 +2341,7 @@ camelCase 和 snake_case 两种拼写（两者同时出现时以 camelCase 为�
 | `seed`             | int     | -1      | 随机种子（-1 = 不指定）                |
 | `stop`             | array   | null    | 停止序列                               |
 
-这些默认值是服务端配置的采样默认值（与 Ollama 兼容）。可在启动时通过对应的服
-务器标志（`--temperature`、`--top-k`、`--top-p`、`--min-p`、`--repeat-penalty`、
-`--repeat-last-n`、`--presence-penalty`、`--frequency-penalty`、`--seed`）或
-`TENSORSHARP_*` 环境变量（例如 `TENSORSHARP_REPEAT_LAST_N`）修改。`num_predict`
-缺省时取 `--max-tokens`；只有设置了 `--max-tokens` 或 `MAX_TOKENS` 时，更大的值才会被钳制。默认情况下，运维方以这种方式配置过的参数优先于请求体；若希望请求中
-的值优先，请以 `--sampling-precedence request` 启动服务。运维方未配置过的参数
-始终取请求中的值。
+服务端通过命令行参数、配置文件或环境变量显式指定的采样参数默认优先于请求值。要让请求优先，可在启动时传入 `--sampling-precedence request`。服务端配置的 `--max-tokens` 或 `MAX_TOKENS` 始终限制请求的输出长度。详见[采样优先级](../USAGE_zh-cn.md#web-应用)。
 
 ### OpenAI 风格选项（位于顶层）
 
@@ -2362,11 +2360,11 @@ camelCase 和 snake_case 两种拼写（两者同时出现时以 camelCase 为�
 | `stop`              | string/array| null    | 停止序列                            |
 | `ignore_eos`        | bool        | false   | 非标准（与 vLLM / SGLang / llama.cpp 拼写相同）：遇到结束 token 也继续生成，直到 `max_tokens`，用于定长基准测试。该请求的重复保护也随之关闭，只有 token 上限和请求自己的 `stop` 字符串会结束它；结束 token 计入 `usage.completion_tokens`，其标记文本不进入回复。必须是布尔值（否则返回 HTTP 400） |
 | `response_format`   | object      | null    | `text`、`json_object` 或 `json_schema` |
-| `think`             | bool        | false   | 非标准扩展：开启思考，推理内容以 `reasoning_content` 返回 / 流式输出。未发送时，`none` 以外的 `reasoning_effort` 也会开启思考 |
-| `chat_template_kwargs` | object  | null    | llama.cpp / vLLM / SGLang 的约定。只读取 `enable_thinking`（bool），与 `think` 是同一个开关；`think` 与 `enable_thinking` 不一致时返回 HTTP 400。其他键被忽略，服务端对每个键记录一次日志 |
-| `reasoning_effort`  | string      | null    | `low`、`medium` 或 `high`；OpenAI 的 `none` 与 `minimal` 按 `low`、`xhigh` 按 `high` 处理。未发送 `think` / `enable_thinking` 时，`none` 以外的级别开启思考，`none` 保持关闭。只有带强度行的模板（GPT-OSS、GLM-5.3-Flash、Qwen3.8-27B 与 Qwen3.8 Flash Next 的 GGUF）会渲染级别，其他模型族忽略级别；其他取值返回 HTTP 400。在 GPT-OSS 上，`"think": false`（或 `enable_thinking: false`）且未指定强度时按 `low` 处理 |
-| `tool_choice`       | string/object | `auto` | Chat Completions：`auto`、`none`（不提供任何工具，包括内置技能、代码与子智能体工具）、`required`，或 `{"type": "function", "function": {"name": ...}}`；后两者须指向客户端声明的 `tools`（否则返回 HTTP 400），且只有 DeepSeek V4.1 会用工具调用语法强制执行，其他模型族接受该值但仍可能不调用工具直接作答 |
-| `parallel_tool_calls` | bool      | null    | Chat Completions：必须是布尔值（否则返回 HTTP 400）；只有 DeepSeek V4.1 会遵循 `false`（其工具调用语法只允许一次调用），其他模型族接受但忽略 |
+| `think`             | bool        | false   | 非标准扩展：开启思考，推理内容以 `reasoning_content` 返回 / 流式输出。未发送时，`none`、`off` 以外的 `reasoning_effort` 也会开启思考 |
+| `chat_template_kwargs` | object | null | 支持 `enable_thinking`（布尔值）和 `reasoning_effort`。若 `think` 和 `enable_thinking` 不一致则返回 HTTP 400。推理强度依次读取顶层 `reasoning_effort`、`reasoning.effort`、`chat_template_kwargs.reasoning_effort`。 |
+| `reasoning_effort`  | string | null | `low`、`medium`、`high`、`xhigh`，另接受 `minimal`（按 `low`）、`none` 和 `off`。未提供显式思考开关时，后两者关闭可选思考。其他值返回 HTTP 400。各档位效果由模型决定。 |
+| `tool_choice`       | string/object | `auto` | Chat Completions 接受 `auto`、`none`（不提供任何工具）、`required` 或指定函数。强制执行能力见[工具调用](#chat-completions--工具调用)。 |
+| `parallel_tool_calls` | bool | null | 使用工具语法时，`false` 限制每次回复最多调用一个工具。非布尔值返回 HTTP 400。 |
 
 `top_k`、`min_p`、`repeat_penalty` / `repetition_penalty`、`repeat_last_n` 与 `ignore_eos` 不属于 OpenAI
 规范；服务端按 llama.cpp 与 vLLM 的做法从顶层读取它们，因此 OpenAI 形态的客户端可以通过
@@ -2502,7 +2500,7 @@ print()
 
 注意事项：
 
-- `response_format`（`json_object` 或 `json_schema`）不能与 `tools` 同时使用（HTTP `400`）。只有协议声明了推理结束位置、使 JSON 语法能在该处启用的家族才允许与 `"think": true` 同时使用：GPT-OSS（`final<|message|>`）、DeepSeek V4.1、Qwen 3.8 Flash Next 与 GLM-5.3-Flash（`</think>`）、Gemma 4（`<channel|>`）、Nemotron-H（`</think>`），以及 Muse-Glimmer 与 Muse Spark（`to=user<|message|>`）。其他家族对该组合返回 HTTP `400`。
+- `json_object` 或 `json_schema` 不能与启用的客户端工具同时使用。使用 `"tool_choice": "none"` 可保留工具列表但关闭调用。只有模型协议声明了推理结束标记时才能同时显式设置 `"think": true`，否则返回 HTTP 400。见[支持范围与限制](../docs/structured_output_grammar.md#limits-worth-knowing)。
 - `/v1/chat/completions` 上的 `json_object` / `json_schema` 请求在**JSON 语法**约束下解码（语法依据分词器构建，`json_schema` 还依据 schema），会破坏对象的 token 无法被采样，爱闲聊的模型也无法在对象前输出散文。对上述家族，`think: true` 请求要等推理块结束后才启用语法。无法为某个 schema 构建语法时（仅限未开启 `think` 的请求；上述家族的 `think: true` 请求会直接失败），服务端回退到另一种约束：只把**首个采样 token** 限制为以 `{` 开头的候选。`/v1/responses` 的 `text.format` 请求只依靠 prompt 指令与校验。
 - 流式 `json_object` 请求会逐 token 流式返回 JSON 对象（自动剥离 Markdown 代码围栏和多余标签），因此首 token 时延（TTFT）反映的是 prefill 延迟。流式 `json_schema`（strict）请求仍会先在服务端缓存并按 schema 归一化，再以单个 chunk 发出。非流式请求始终归一化。
 - 非法 schema 返回 HTTP `400`；非流式 / `json_schema` 输出未能通过校验则返回 HTTP `422`（已经开始的 `json_object` 流无法再更改状态码）。

@@ -47,7 +47,7 @@ PLE n-gram 嵌入块、×4 hyper-connection 流以及 512 专家的 MoE。GGUF �
 
 每个请求各有 slot，因此连续批处理、前缀缓存与张量并行都由共享运行时提供，不是模型族代码。下列能力同样如此：
 
-- `--tp N`：`cuda` 与 `ggml_cuda` 上的 per-rank 图（ggml 的执行器只在 CUDA 上运行按 rank 的图，`ggml_vulkan` 不行）。
+- `--tp N`：在 `cuda`、`ggml_cuda` 和 `ggml_vulkan` 上运行按 rank 的图。
 - `--layer-split N`：按整层划分的 stage，以及多节点流水线。
 - 带加速器 tier 的主机专家：独立显存上同样会收集路由 profile，下次加载时把每层最常路由的专家留在显存中。
 - 投机解码：经 `--draft-model mtp-*.gguf` 使用共享 MTP 头，或使用 DFlash2 drafter。
@@ -545,8 +545,7 @@ VM 上实测（GGUF 位于 geesefs（S3 FUSE）挂载，内存 cgroup 93 GB，`g
 
 单设备 `ggml_cuda` 也会按当前空闲显存、尚待绑定的浮点权重和缓存、驱动余量及 3 GiB 图工作区
 自动规划专家放置；`ggml_cuda` 上本机 `--layer-split N` 的每个 stage 按自己的 GPU 规划。显式 `--n-cpu-moe` /
-`--cpu-moe` 优先。`--tp` 下不做规划，也没有专家放到主机：per-rank 图不运行主机专家，而该模型族只能以图运行，
-因此 `--tp` 加 `--n-cpu-moe` / `--cpu-moe` 的步骤会被拒绝。
+`--cpu-moe` 优先。本地单阶段张量并行的专家放置见[多 GPU](#多-gpu)。
 
 有覆盖所有层的路由画像时，这一规划使用与 `ggml_metal` 相同的固定槽位，而不是整层常驻：每层把被路由
 最多的专家放在显存里（预算即层计划原本给整层的显存），每步其余的路由在主机 decode 内核上计算；独立
@@ -643,7 +642,7 @@ Qwen/MoE 回归通过 CUDA 327 项（跳过 17）和 CPU 319 项（跳过 22）�
 `-ncmoe 12` 为 466.14 / 18.84。
 
 `--backend cuda` 在 CUDA 图执行器上运行共享运行时，与 `ggml_cuda` 一样接受 `--n-cpu-moe` / `--cpu-moe`（主机专家）、
-`--tp N`、`--layer-split N` 及其混合（`--tp` 下的主机专家会被拒绝）；这些尚未在 GPU 上测量。
+`--tp N`、`--layer-split N` 及其混合。各配置的测量范围见下文。
 `--tp` 切分什么、拒绝什么见[多 GPU](#多-gpu)。
 
 **历史：已移除的直连 CUDA 引擎。** 在 2026-11 移除之前，`--backend cuda` 加载自己的直连引擎（`Qwen4ExpCudaModel`）。
@@ -1729,13 +1728,14 @@ ggml 路径通过页缓存读取 host 专家与 PLE n-gram 表。在本机的网
 
 两种放置方式及其混合（`--tp T --layer-split P`，每个阶段的层在自己的 T 个设备上以按 rank 的计算图运行）都由共享运行时提供。
 
-- **`--tp N`** 在 `cuda` 与 `ggml_cuda`（ggml 的融合张量并行 all-reduce 可用时）上运行 per-rank 图。ggml 的图执行器只在
-  CUDA 上运行按 rank 的图，而该模型族没有逐算子路径，所以 `ggml_vulkan` 上没有 `--tp`。每个 rank 追踪每一步中自己的分片：注意力与
+- **`--tp N`** 在 `cuda`、`ggml_cuda` 和 `ggml_vulkan` 上运行按 rank 的图。Vulkan 通过主机内存对部分和做归约。
+  每个 rank 追踪每一步中自己的分片：注意力与
   GDN 的 head 按 Qwen 3.5 的方式切分（一个 rank 拥有一段连续的 key head 及读取它们的 value head），每个路由专家与共享
   专家按宽度切分（gate/up 按输出行，down 按输入块并落在量化块边界上）。hyper-connection 混合器、PLE 层与 QSA 的 indexer
   在每个 rank 上用复制的权重和本 rank 的状态副本完整运行，因此所有 rank 选出相同的块。每个块的部分和以 F32 all-reduce
-  后再并入本 rank 的残差流副本。并行度不能整除注意力 head、KV head 或专家宽度时，加载阶段即拒绝。per-rank 图不运行
-  主机专家，而该模型族只能以图运行，所以 `--n-cpu-moe` / `--cpu-moe` 不能与 `--tp` 同用：所有专家都留在 GPU 上。
+  后再并入本 rank 的残差流副本。并行度不能整除注意力 head、KV head 或专家宽度时，加载阶段即拒绝。
+  本地单阶段张量并行可指定 `--n-cpu-moe` 或 `--cpu-moe`。如未指定，`ggml_cuda` 和独显 `ggml_vulkan`
+  可按显存余量将前几层的专家留在主机。该路径不适用于混合放置或多节点张量并行。
 - **`--layer-split N`** 把完整的层放到各个设备上（`ggml_cuda`、`ggml_vulkan` 与 `cuda`）。hyper-connection 流作为残差行
   在 stage 之间传递；每个 stage 保留自己那些层的 K/V、QSA、GDN 与 PLE 状态。在 `ggml_cuda` 上，未指定
   `--n-cpu-moe` / `--cpu-moe` 时每个 stage 自行规划专家放置。

@@ -1,10 +1,10 @@
 # Grammar-constrained structured output
 
-On `/v1/chat/completions`, TensorSharp enforces `response_format` during
-decoding rather than only checking it afterwards (see
-[Limits worth knowing](#limits-worth-knowing) for `/v1/responses`). The schema is compiled into a grammar, and at every step the tokens
-that would break that grammar are removed from the distribution before sampling.
-Invalid JSON is not repaired — it is never generated.
+On `/v1/chat/completions`, TensorSharp compiles the JSON schema in
+`response_format` into a grammar. When the grammar is active, the sampler
+excludes tokens that cannot continue a valid document. A length stop can
+still leave an incomplete document. See [Limits worth knowing](#limits-worth-knowing)
+for schema coverage, fallback behavior and `/v1/responses`.
 
 ## Why this replaced prompt-and-repair
 
@@ -67,10 +67,25 @@ Three pieces, in `TensorSharp.Runtime/Grammar/`:
 
 `JsonSchemaGrammarCompiler.cs` compiles JSON Schema to GBNF, with
 `RegexToGbnf.cs` translating the supported `pattern` subset, and
-`GrammarLibrary.cs` caches the result per (grammar, tokenizer). The same
-machinery also constrains DeepSeek V4.1's DSML tool calls on
-`/v1/chat/completions` (`DeepSeek41ToolGrammar.cs`; see the
-[DeepSeek V4.1 card](models/deepseek41.md#chat-tools-and-json)).
+`GrammarLibrary.cs` caches the result per (grammar, tokenizer). Tool calls use
+the same matcher with a grammar specific to the model's protocol, such as
+[DeepSeek V4.1's DSML](models/deepseek41.md#chat-tools-and-json).
+
+### Required and named tool calls
+
+On `/v1/chat/completions`, use `"tool_choice": "required"` for a call to a
+function declared in `tools`, or
+`"tool_choice": {"type":"function","function":{"name":"get_weather"}}`
+to select one. Missing client declarations and unknown names return HTTP 400.
+
+DeepSeek V4.1, MiniMax-M3, LFM3 and the Qwen4 template enforce those choices
+during decoding. For Qwen4 and LFM3, [the XML grammar](../TensorSharp.Runtime/Grammar/QwenXmlToolGrammar.cs)
+starts at the first token, or after `</think>` when thinking is enabled.
+A named choice or `"parallel_tool_calls": false` limits it to one call.
+Qwen 3.8 Flash Next shares Qwen4's architecture ID, but the
+[template check](../TensorSharp.Server/ProtocolAdapters/OpenAIChatAdapter.QwenXmlTools.cs)
+leaves Flash Next unconstrained. The Anthropic Messages endpoint uses the
+same grammar selection for `any` and `tool`.
 
 ### The masking layer
 
@@ -135,11 +150,15 @@ too loose: it makes valid output unreachable and the request fails mid-string.
   or buffered response (`json_schema`); a streamed `json_object` is filtered to
   the balanced object but not validated.
 - **`response_format` with `"think": true`** is accepted only on families whose
-  protocol declares where the answer starts after reasoning: Gemma 4, Qwen 3.8
-  Flash Next (`qwen4exp`), GPT-OSS, Muse-Glimmer, Muse Spark, DeepSeek V4.1, GLM-5.3-Flash
-  (`glm5next`) and Nemotron-H. The grammar stays idle while the model reasons
-  and arms at that marker (for example `</think>`), skipping whitespace after
-  it. Other families return HTTP 400.
+  protocol declares where the answer starts after reasoning. These include
+  Gemma 4, Qwen 3.5/3.6/3.8, Qwen 3.8 Flash Next, Qwen4, LFM3, GPT-OSS,
+  Muse-Glimmer (including 1.5), Muse Spark, DeepSeek V4.1, MiniMax-M3,
+  GLM-5.3-Flash and Nemotron-H. See `ThinkingGrammarActivationTrigger` in
+  [the protocol registry](../TensorSharp.Runtime/ChatProtocolRegistry.cs).
+  The grammar starts at the answer boundary and skips leading whitespace.
+  Without a boundary, an explicit request to think returns HTTP 400. If only
+  `reasoning_effort` asked for thinking, the server disables thinking for
+  this request and keeps the JSON constraint.
 - **A schema the compiler cannot turn into a grammar** falls back to the
   first-token nudge, and a warning is logged. The exception is a `think`
   request on the families above, which fails instead, because the delayed

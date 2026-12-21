@@ -22,7 +22,7 @@ Q4 文件会在加载阶段直接失败，而不会退回到某个相近的系�
 | 模态 | 仅文本 |
 | 思考模式 | 否 |
 | 工具调用 | 否——该协议既不渲染工具声明，也不渲染 `role: "tool"` 结果 |
-| 批处理 / 分页前向 | **默认启用** —— [`HunyuanDenseModel.BatchedForward.cs`](../../TensorSharp.Models/Models/HunyuanDense/HunyuanDenseModel.BatchedForward.cs)（`IBatchedPagedModel`）；`--no-continuous-batching` 选择 K/V 快照换入换出路径 |
+| 批处理 / 分页前向 | **默认启用** —— [`StandardDecoderModel.Slots.cs`](../../TensorSharp.Models/SharedDecoder/StandardDecoderModel.Slots.cs)（`IBatchedPagedModel`）；`--no-continuous-batching` 选择 K/V 快照换入换出路径 |
 | 投机解码 | 不支持 |
 | 多 GPU | 共享解码运行时提供的 `--tp T`、`--layer-split P` 与 `--tp T --layer-split P`（混合），支持 `cuda`、`ggml_cuda`、`ggml_vulkan`。已在模拟设备上与单设备对照验证（`SharedRuntimeConformanceTests`），尚未在 GPU 上实测 |
 | 后端 | 通过通用 per-op 路径支持全部后端：`cpu`、`ggml_cpu`、`ggml_metal`、`ggml_cuda`、`ggml_vulkan`、`cuda`、`mlx` |

@@ -358,7 +358,7 @@ Mistral 3 没有分块 prefill（只有全因果 attention，没有 SWA），没
 ## 11. 批处理 / 分页前向（连续批处理）
 
 Mistral 3 是 TensorSharp 中 `IBatchedPagedModel.ForwardBatch` 的**参考实现**
-（现由共享解码运行时提供：[`StandardDecoderModel.Batched.cs`](../../TensorSharp.Models/SharedDecoder/StandardDecoderModel.Batched.cs)），
+（现由共享解码运行时提供：[`StandardDecoderModel.Slots.cs`](../../TensorSharp.Models/SharedDecoder/StandardDecoderModel.Slots.cs)），
 通过 [`docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md`](../PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md)
 中描述的共享连续批处理栈（`InferenceEngine` + `ContinuousBatchScheduler` +
 `BatchExecutor`）执行。

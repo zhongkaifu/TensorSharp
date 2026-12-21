@@ -440,7 +440,7 @@ Adding either would shrink decode latency and TTFT.
 ## 11. Batched / paged forward (continuous batching)
 
 Mistral 3 is the **reference implementation** of `IBatchedPagedModel.ForwardBatch`
-in TensorSharp, now provided by the shared decoder runtime ([`StandardDecoderModel.Batched.cs`](../../TensorSharp.Models/SharedDecoder/StandardDecoderModel.Batched.cs)).
+in TensorSharp, now provided by the shared decoder runtime ([`StandardDecoderModel.Slots.cs`](../../TensorSharp.Models/SharedDecoder/StandardDecoderModel.Slots.cs)).
 It runs through the shared continuous-batching engine (`InferenceEngine` +
 `ContinuousBatchScheduler` + `BatchExecutor`) described in
 [`docs/PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md`](../PAGED_ATTENTION_AND_CONTINUOUS_BATCHING.md).

@@ -10,7 +10,7 @@
 | **构建智能体工作流** | [Agent Skills 和代码工具](agent_skills.md) · [受限委派](multi_agent.md) · [Playwright 浏览器技能](playwright_agent.md) · [MCP 服务器（英文）](mcp.md) |
 | **部署或集成模型** | [命令行与服务端选项](../USAGE_zh-cn.md) · [HTTP API 示例](../TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md) · [配置文件](../config/README.md) · [遥测与仪表盘](../examples/opentelemetry/README.md) |
 | **扩展并调优服务** | [功能详解](../FEATURES_zh-cn.md) · [分页注意力和连续批处理](PAGED_ATTENTION_AND_CONTINUOUS_BATCHING_zh-cn.md) · [推测解码](speculative_decoding.md) · [多节点推理](multi-node-inference.md) · [环境变量矩阵](env_var_feature_matrix_zh-cn.md) |
-| **查看和复现实测** | [基准测试](benchmarks_zh-cn.md) · [回归测试工具](local-regression.zh-CN.md) · [模型与后端测试矩阵](../TensorSharp.TestMatrix/README_zh-cn.md) |
+| **查看和复现实测** | [基准测试](benchmarks_zh-cn.md) · [Muse-Glimmer 1.5 在 Metal 与 CUDA 上的对比](perf/muse-glimmer-1.5-comparison_zh-cn.md) · [回归测试工具](local-regression.zh-CN.md) · [模型与后端测试矩阵](../TensorSharp.TestMatrix/README_zh-cn.md) |
 | **参与开发** | [开发、架构与 .NET 集成](../DEVELOPMENT_zh-cn.md) · [当前状态与能力边界](PROJECT_STATUS_zh-cn.md) · [配套书籍](BOOK_zh-cn.md) |
 | **看实际效果** | [实录截图及运行说明](showcase_zh-cn.md) |
 

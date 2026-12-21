@@ -40,7 +40,7 @@ is a separate prerequisite. See Microsoft's [WebView2 requirements](https://lear
 
 **Memory and storage:** the current catalog starts at **12 GB physical system RAM**
 (unified memory on a Mac). An 8 GB machine has no eligible built-in model.
-Individual entries need 16, 24, 32 or 48 GB; the Models page explains each limit.
+Check each entry on the Models page. Large experimental models can require hundreds of GB.
 GPU VRAM and free disk space are separate requirements. Allow enough free space
 for the application, the download size shown on the model card, and generated
 files. The smaller chat models still download roughly 5–6 GB with their companion
@@ -136,6 +136,8 @@ While an answer streams, the chat follows it only while you are at the bottom. S
 up to read an earlier part and it stays there; choose the **↓** button above the
 composer, or scroll back to the bottom, to follow the answer again. With a model that
 speaks (LFM3-Omni), **Speak replies** plays the reply while it is written.
+
+**How does the source catalog differ from the release?** On `main`, [Muse-Glimmer 1.5 30B](models/muse-glimmer.md) has its own 32 GB entry. Download just the weights for text, add the projector for images and video, and optionally install the DFlash 2 drafter. Experimental [DeepSeek V4.1 Flash 1214](models/deepseek41.md) is in the 512 GB tier. Both entries came after the `v2026.12.09` installers linked above.
 
 Interrupted model downloads retain partial files. Return to **Models** and choose
 **Resume** or **Retry**. The app verifies downloaded model files before use; you

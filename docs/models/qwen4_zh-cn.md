@@ -478,6 +478,12 @@ Flash Next 的测量不能代表 Qwen4 性能。实现细节见[预览版卡片]
 Flash Next 的模板。Qwen4 使用紧凑的 `<think>` / `<think></think>` 生成后缀，
 把工具结果渲染为 `role: "tool"` 回合，并按模板约定保留此前的 assistant 思考。
 
+在 `/v1/chat/completions` 上，`tool_choice` 设为 `"required"` 或指定函数时，
+[XML 工具语法](../../TensorSharp.Server/ProtocolAdapters/OpenAIChatAdapter.QwenXmlTools.cs)限制模型只能调用请求声明的函数。
+关闭思考时从首个 token 开始约束，开启时从 `</think>` 后开始。
+`parallel_tool_calls: false` 将调用限制为一次。强制调用工具不能与 `response_format` 同用。
+此约束根据 Qwen4 模板启用，共用架构标识的 Flash Next 不受影响。
+
 API 接受 `low`、`medium`、`high` 与 `xhigh` 思考等级。对 Qwen4，`medium`
 渲染为 `high`，`xhigh` 保持独立等级。若没有显式思考开关覆盖，`off` 或 `none`
 请求会关闭思考。顶层 `reasoning_effort` 与
@@ -499,7 +505,8 @@ Unsloth 目标模型内嵌 NextN MTP 草稿块。直接加载目标模型时，�
 在显存不超过 24 GiB 的单张 `ggml_cuda` GPU 上，该草稿头默认将单请求的预填充块
 限制在 2,048 个 token 以内。
 
-**内嵌 MTP 头的建议：保持 `--spec` 为显式开关。** 投机解码默认关闭，只在请求要求时开启。
+**使用内嵌 MTP 头时显式传入 `--spec`。** 直接加载 Unsloth 权重或仅用 CUDA 基础预设时，默认采用普通解码。
+Metal 和智能体预设已配置外部 DFlash2 草稿模型，可用时自动启用。
 在低温度的单路解码中、且 GPU 有余量容纳草稿头时，建议加上 `--spec`。测量条件：24 GB RTX A5000，
 `ggml_cuda`，Unsloth `UD-Q4_K_M` 包（修订版 `3260a77d6f04ad2a5b227b1915b6a1d148140fad`），
 全部路由专家常驻显存，默认上下文，`--no-skills --no-multi-agent`；每个请求为 1,885 token

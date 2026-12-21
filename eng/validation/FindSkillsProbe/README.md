@@ -1,6 +1,6 @@
 # Live find-skills validation
 
-Run from the TensorSharp repository root with .NET 10, Python 3, network access,
+Run from the TensorSharp repository root with .NET 11, Python 3, network access,
 and the OS sandbox required by `SkillScriptRunner`:
 
 ```sh
