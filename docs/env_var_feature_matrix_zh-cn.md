@@ -140,6 +140,7 @@ Qwen 3.5 / 3.6 / 3.8 家族与 Qwen 3.8 Flash Next 的直连 CUDA 引擎以及 N
 | `TS_METAL_TENSOR_ENABLE` | TensorSharp 的 Metal tensor API 内核 | `1` 在早于 M5 的 Metal 4 设备上尝试 tensor API 内核（ggml 的规则：从 M5 起才划算） | - | - | 否 |
 | `TS_GROUPED_INT4` | `ggml_metal`（M5、M6、A19、A20）与 `ggml_cuda` 上以 256 为组量化、以 Q4_K 存储的 INT4 权重（Muse-Glimmer 1.5 的 INT4 发布版） | 默认开启：这类权重会为 TensorSharp 自有的乘法重新打包，并把激活取整到 INT8（每个 token 每 256 个值各用自身峰值）。`0` 保留 ggml 的 Q4_K 乘法（用于测量） | - | - | 否 |
 | `TS_METAL_STREAM` | 含 TensorSharp 自有节点（INT4 乘法、宽行 top-k、`QuantRound`、`PoolMax1d`）的 `ggml_metal` 图 | 默认开启：ggml 的节点与 TensorSharp 的内核共用命令缓冲。`0` 逐段单独提交（用于测量） | - | - | 否 |
+| `TS_METAL_GQA_ATTENTION` | `ggml_metal`（M5、M6、A19、A20）上头宽 128、F16 缓存的分组查询注意力：从 4 个 token、1,024 个缓存位置起 | 默认开启：共用一个 K/V 头的查询头由 TensorSharp 的内核一起读取一遍缓存。`0` 保留 ggml-metal 的注意力（用于测量） | - | - | 否 |
 | `TS_METAL_PROMPT_OPS_MIN_ROWS` | `ggml_metal` 上的 Qwen 3.8 Flash Next | span 从多少行起运行上述提示内核（默认 64）。更少的行以及验证宽度的 span 使用 ggml 的算子 | 64 | - | 否 |
 | `TS_HOST_MOE_STREAM_PREAD` | 启用卸载的 MoE 模型，Apple | `0` 让 prefill 流式传输专家时改回缺页读入映射再拷贝，而不是直接读入 CPU 可见的加速器内存 | 启用 | 未注册 | 否 |
 | `TS_HOST_MOE_IO_THREADS` | 同上 | 显式 I/O 线程组的读取线程数（调用之间休眠） | `12` | - | 否 |

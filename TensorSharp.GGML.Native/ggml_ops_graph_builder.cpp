@@ -35,6 +35,7 @@
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_w4a8.h"
 #include "tsg_metal_stream.h"
+#include "tsg_metal_gqa_attn.h"
 #include "tsg_metal_dit_segments.h"
 #include "tsg_metal_graph_ops.h"
 #endif
@@ -1528,6 +1529,11 @@ namespace
         return out;
     }
 
+    // The tokens and cache cells from which tsg_metal_gqa_attn.h's attention takes a grouped-query attention from ggml-metal: a
+    // one-token step runs as fast on ggml's kernel (Muse-Glimmer 1.5, M5 Pro: 18.15 against 17.95 tok/s behind 5K tokens, 17.34
+    // against 17.44 behind 20K).
+    constexpr std::int64_t kGqaAttentionTokens = 4, kGqaAttentionCells = 1024;
+
     // A product of GraphProgram.TokenInt8Activations: of a whole weight leaf that is an INT4 matrix in groups of 256 (Q4_K blocks
     // of one scale and one offset), read as its packed device copy, on a backend with kernels for it. Null: the backend's own
     // product.
@@ -1600,7 +1606,8 @@ namespace
     bool is_owned_node(const ggml_tensor* t)
     {
         const int kind = owned_kind(t);
-        return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT;
+        return kind == TSG_GRAPH_QUANT_ROUND || kind == TSG_GRAPH_POOL_MAX_1D || kind == TSG_GRAPH_TOP_K || kind == TSG_GRAPH_INT4_PRODUCT
+            || kind == TSG_GRAPH_GQA_ATTENTION;
     }
 
     // TOP ranks SCORES's rows: ggml's top-k (GGML_OP_TOP_K) or TensorSharp's wide one (TSG_GRAPH_TOP_K, OP_TOP_K on ggml_cuda
@@ -1793,13 +1800,15 @@ namespace
         if (owned_kind(node) == TSG_GRAPH_INT4_PRODUCT)
             return tsg::metal_w4a8_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         tsg::metal_w4a8_flush();
+        if (owned_kind(node) == TSG_GRAPH_GQA_ATTENTION)
+            return tsg::metal_gqa_attention_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
         return tsg::metal_graph_ops_run(static_cast<ggml_backend_t>(backend), node, graph_node_profile_enabled());
     }
     void owned_node_metal_flush(void*) { tsg::metal_w4a8_flush(); }
     bool owned_node_metal_finish(void*)
     {
-        const bool products = tsg::metal_w4a8_finish(), nodes = tsg::metal_graph_ops_finish();
-        return products && nodes;
+        const bool products = tsg::metal_w4a8_finish(), attention = tsg::metal_gqa_attention_finish(), nodes = tsg::metal_graph_ops_finish();
+        return products && attention && nodes;
     }
     ggml_status metal_stream_stretch(ggml_cgraph* graph, int from, int to, void*)
     {
@@ -2488,6 +2497,18 @@ namespace
                 }
                 return out;
             }
+#if defined(TSG_GGML_USE_METAL)
+            // Query heads that share a key/value head, over a cache long enough: together on TensorSharp's kernel.
+            if (g_backend_type == BACKEND_TYPE_METAL && width <= 0 && sinks == nullptr && max_bias == 0.0f && softcap == 0.0f && !exact_f32
+                && !tensor_cores && q->ne[1] >= kGqaAttentionTokens && k->ne[1] >= kGqaAttentionCells && tsg::metal_gqa_attention_takes(q, k, v, mask)
+                && tsg::metal_gqa_attention_available(graph_backend(g)))
+            {
+                ggml_tensor* out = owned_node(g, TSG_GRAPH_GQA_ATTENTION, q->ne[0], q->ne[2], q->ne[1], 1, { q, k, v, mask }, 0,
+                                              "grouped-query attention");
+                g->owned_descs.back().f0 = scale;
+                return out;
+            }
+#endif
             return attend(q, mask);
         }
         case OP_SOFT_MAX_EXT:

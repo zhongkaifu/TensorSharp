@@ -22,6 +22,7 @@
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_w4a8.h"
+#include "tsg_metal_gqa_attn.h"
 #endif
 
 #if defined(TSG_GGML_USE_METAL)
@@ -3987,8 +3988,9 @@ TSG_EXPORT void TSGgml_Shutdown()
     tsg_mps_conv2d_release();
     // The int8 products' kept weight rows and scratch (--diffusion-products int8, tsg_metal_w8a8.h).
     tsg::metal_wide_int8_release();
-    // The INT4 products' scratch (tsg_metal_w4a8.h).
+    // The INT4 products' and the grouped-query attention's scratch (tsg_metal_w4a8.h, tsg_metal_gqa_attn.h).
     tsg::metal_w4a8_release_scratch();
+    tsg::metal_gqa_attention_release_scratch();
 #endif
     // Their weights' device copies (tsg_int4_groups.h), before the backends go.
     tsg::int4_groups_clear();
@@ -4180,8 +4182,9 @@ TSG_EXPORT void TSGgml_ReleaseReuseComputeBuffers()
     tsg_mps_conv2d_release();
     // The int8 products' kept weight rows and scratch (--diffusion-products int8, tsg_metal_w8a8.h).
     tsg::metal_wide_int8_release();
-    // The INT4 products' scratch (tsg_metal_w4a8.h).
+    // The INT4 products' and the grouped-query attention's scratch (tsg_metal_w4a8.h, tsg_metal_gqa_attn.h).
     tsg::metal_w4a8_release_scratch();
+    tsg::metal_gqa_attention_release_scratch();
 #endif
 }
 
