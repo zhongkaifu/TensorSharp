@@ -161,7 +161,7 @@ public sealed class OllamaAdapter
         string prompt = body.TryGetProperty("prompt", out var pp) ? pp.GetString() ?? "" : "";
         bool stream = true;
         if (body.TryGetProperty("stream", out var streamProp)) stream = streamProp.GetBoolean();
-        var samplingConfig = SamplingConfigParser.ParseOllama(body, _options.SamplingDefaults);
+        var samplingConfig = SamplingConfigParser.ParseOllama(body, _options.SamplingDefaultsFor(_svc.Model));
         // Ollama nests the budget in "options"; -1 ("unbounded") and an
         // absent key both mean "use the server's --max-tokens".
         int maxTokens = _options.ResolveMaxTokens(
@@ -335,7 +335,7 @@ public sealed class OllamaAdapter
 
         bool stream = true;
         if (body.TryGetProperty("stream", out var streamProp)) stream = streamProp.GetBoolean();
-        var samplingConfig = SamplingConfigParser.ParseOllama(body, _options.SamplingDefaults);
+        var samplingConfig = SamplingConfigParser.ParseOllama(body, _options.SamplingDefaultsFor(_svc.Model));
         var knowledge = await KnowledgeProtocolRequest.ParseAsync(ctx, body, _knowledge, _svc.ContextTokens, ollama: true,
             reranker: _svc.CreateKnowledgeReranker()).ConfigureAwait(false);
         if (knowledge == null) return;

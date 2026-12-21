@@ -18,6 +18,7 @@ public sealed class CatalogTests
         }
 
         Assert.Equal(1_048_576, ModelCatalog.Find("qwen4-35b-a3b-q4kxl")!.DeclaredContextLength);
+        Assert.Equal(1_048_576, ModelCatalog.Find("muse-glimmer-1.5-30b-q4k")!.DeclaredContextLength);
         Assert.Equal(262_144, ModelCatalog.Find("qwen3.8-flash-next-q2kxl")!.DeclaredContextLength);
         Assert.Equal(131_072, ModelCatalog.Find("gemma-4-e4b-iq4xs")!.DeclaredContextLength);
         Assert.Equal(262_144, ModelCatalog.Find("gemma-4-26b-a4b-qat-q4kxl")!.DeclaredContextLength);
@@ -42,6 +43,7 @@ public sealed class CatalogTests
             "lfm3-1.7b-q4km",
             "lfm3-omni-2b-q4km",
             "qwen3.8-27b-iq3xxs",
+            "muse-glimmer-1.5-30b-q4k",
             "muse-glimmer-30b-q4kxl",
             "qwen4-35b-a3b-q4kxl",
             "qwen3.8-flash-next-gsq-q2-0",
@@ -335,6 +337,7 @@ public sealed class CatalogTests
     private static readonly string[] DesktopOnly =
     {
         "qwen3.8-27b-iq3xxs",
+        "muse-glimmer-1.5-30b-q4k",
         "muse-glimmer-30b-q4kxl",
         "qwen4-35b-a3b-q4kxl",
         "qwen3.8-flash-next-gsq-q2-0",
@@ -362,13 +365,14 @@ public sealed class CatalogTests
     }
 
     /// <summary>
-    /// Qwen3.8 27B, Muse-Glimmer 30B and Qwen-Image 2.1 are offered only where a Mac's
-    /// memory exists (no iPhone or iPad reaches 24 GB): the two chat models from 32 GB,
+    /// Qwen3.8 27B, Muse-Glimmer 30B and 1.5 30B, and Qwen-Image 2.1 are offered only where a Mac's
+    /// memory exists (no iPhone or iPad reaches 24 GB): the chat models from 32 GB,
     /// the image model and its 4-bit Turbo from 24, the 8-bit Turbo from 32. See <see cref="EachDesktopEntryFitsItsTierBesideMacOS"/>
     /// for the measurements behind each number.
     /// </summary>
     [Theory]
     [InlineData("qwen3.8-27b-iq3xxs", 32)]
+    [InlineData("muse-glimmer-1.5-30b-q4k", 32)]
     [InlineData("muse-glimmer-30b-q4kxl", 32)]
     [InlineData("qwen-image-2.1-q4km", 24)]
     [InlineData("qwen-image-2.1-turbo-q5ks", 24)]
@@ -454,6 +458,9 @@ public sealed class CatalogTests
         // phys_footprint_peak (`footprint -p`) after chat-e2e.py's seven scenarios. The entry it
         // replaced, UD-Q4_K_XL with no drafter, measured (17.56, 8.8) on 2026-09-30.
         ["qwen3.8-27b-iq3xxs"] = (12.08, 9.89, "chat-e2e.py's seven scenarios with the projector and drafter, LeanCaches"),
+        // Measured 2026-12-21, both routes: the mapped weights beside 5.96 GB where ggml's Q4_K products read them (Macs
+        // before M5), or 21 GB of footprint with the packed copies in it and no file read (M5). The larger sum is held here.
+        ["muse-glimmer-1.5-30b-q4k"] = (15.69, 5.96, "chat-e2e.py's seven scenarios with the projector and drafter, LeanCaches"),
         ["muse-glimmer-30b-q4kxl"] = (15.88, 10.9, "chat-e2e.py's seven scenarios with the projector, LeanCaches"),
         // The DiT stays mapped through the denoise; the text encoder is released first.
         ["qwen-image-2.1-q4km"] = (4.19, 14.3, "an edit at 1248x832, 40 steps (the CLI's peak footprint)"),
@@ -892,6 +899,7 @@ public sealed class CatalogTests
         "qwen3.8-27b-iq1s",
         "qwen3.8-27b-q4kxl",
         "qwen3.8-27b-iq3xxs",
+        "muse-glimmer-1.5-30b-q4k",
         "muse-glimmer-30b-q4kxl",
         "qwen-image-edit-2511-q2k",
         "qwen-image-2.1-q4km",

@@ -1,0 +1,113 @@
+{
+  // Muse-Glimmer 1.5 30B (INT4 weights stored as Q4_K) as an AGENT, the work its publisher tuned it for: skills, skill
+  // scripts, network, code generation / editing / execution and package installs are all enabled.
+  //
+  //   TensorSharp.Cli         --config config/agent-muse-glimmer-1.5-30b.json --chat
+  //   TensorSharp.Server.Host --config config/agent-muse-glimmer-1.5-30b.json
+  //
+  // Every key here is read by BOTH hosts; CLI-only keys (--think, --tools,
+  // --system, --input, --output) are left out because the server refuses to
+  // start on an unknown option. Comments are the only way to annotate a
+  // config -- any non-reserved key becomes a command-line flag.
+  //
+  // A dense 30B: 15.7 GB of weights read for every token, plus the 1.9 GB drafter and the 1.7 GB projector. Measured on an
+  // M5 Pro (48 GB); chat-only setup: config/muse-glimmer-1.5-30b.json.
+  //
+  // Missing files download from "repo" into ${root}, pinned by commit and SHA-256.
+  "variables": {
+    "modelRoot": "${TENSORSHARP_MODELS:-/Users/zhongkaifu/work/models}",
+    "root": "${modelRoot}/muse-glimmer-1.5-30b",
+    "repo": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa",
+    "skillsRoot": "${TENSORSHARP_SKILLS:-/Users/zhongkaifu/work/TensorSharp/TensorAgent/skills}"
+  },
+
+  "backend": "ggml_metal",
+
+  // The context window (the model itself takes 1,048,576 tokens). Only 13 of the 52 layers keep K/V for all of it, with two
+  // 128-wide heads each: about 13 KiB a token at f16, 1.7 GB for a full window. The others keep 2,048 tokens.
+  "max-context": 131072,
+
+  // Generation cap, NOT the context window; it sizes the up-front KV reservation (prompt + max_new_tokens).
+  "max-tokens": 16384,
+
+  // f16: TensorSharp's Metal attention for grouped heads reads an f16 cache, and the cache is small here.
+  "kv-cache-dtype": "f16",
+  "continuous-batching": true,
+
+  // No sampling keys: both hosts take the ones the model's file recommends (temperature 1, top-p 0.95, top-k 64, no
+  // repetition penalty).
+
+  "model": {
+    "path": "${root}/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "urls": ["${repo}/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"],
+    "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"
+  },
+
+  // Images and video, screenshots included. Drop it for text only.
+  "mmproj": {
+    "path": "${root}/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+    "urls": ["${repo}/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"],
+    "sha256": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
+    "optional": true
+  },
+
+  // The DFlash 2 drafter engages by itself with the engine's own window for it (15 tokens). It pays most on code, tool calls
+  // and quoted text; the engine parks it where it does not. Pass --no-spec for plain decoding.
+  "draft-model": {
+    "path": "${root}/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "urls": ["${repo}/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"],
+    "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+    "optional": true
+  },
+
+  // ---- Agent Skills -------------------------------------------------------
+  // Without this the agent has zero skills here: the default roots -- every
+  // .agents/skills from the working directory up to the Git root, then a
+  // "skills" folder beside the binary -- hold none in this checkout. A path that
+  // does not exist is a fatal startup error.
+  "skills-dir": "${skillsRoot}",
+
+  // Run a skill's bundled scripts. Treat every enabled script as untrusted
+  // code: only known interpreters launch, without a shell, under Seatbelt.
+  "skills-allow-exec": true,
+
+  // Separate from the code-exec network switch below -- neither implies the
+  // other. This is the one the research and market-data skills need.
+  "skills-allow-network": true,
+
+  // The default; macOS has sandbox-exec so "required" confines rather than
+  // refuses. TS_SKILLS_SANDBOX overwrites this key rather than layering under
+  // it, so a stale export silently wins.
+  "skills-sandbox": "required",
+
+  // One shared budget for skill lookups AND shell/code rounds. Naming it
+  // cancels the automatic raise to 24, so it must be set above 24, not below.
+  "skills-max-rounds": 32,
+
+  // ---- Code generation, editing and execution -----------------------------
+  // read_file, apply_patch, write_file (new files only) and shell in one
+  // bounded model-to-tool loop, under Seatbelt. Do NOT add "code-exec-unconfined" on
+  // this Mac: it downgrades confinement to best-effort. Writes are confined to
+  // the session workspace and the home directory is unreadable, so the agent
+  // works in its workspace rather than in this repo.
+  "code-exec": true,
+
+  // Host-performed pip/npm installs into the session workspace, wheels only,
+  // install scripts disabled. Fixed 120 s install timeout with no operator
+  // lever, so large wheel sets will not land. Does not grant networking.
+  "code-exec-allow-install": true,
+
+  // Unrestricted host IP networking for every model-authored command --
+  // the broadest permission in this file. Do not use this config on a server
+  // reachable by people you do not trust.
+  "code-exec-allow-network": true,
+
+  // Raises the per-call DEFAULT from 120 s, at which a build or a full test run
+  // is killed mid-flight and the model retries blind. It does not widen the
+  // ceiling: a call may already ask for up to 600 s through timeout_ms.
+  "code-exec-timeout": 600,
+
+  // Truncated from the middle, head and tail kept -- the end of a test run is
+  // where the failure is.
+  "code-exec-max-output": 65536
+}

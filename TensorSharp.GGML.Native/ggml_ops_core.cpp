@@ -18,8 +18,11 @@
 #include "ggml_ops_cuda_launch_policy.h"
 #include "tsg_cuda_resident_copy.h"
 #include "tsg_ggml_revision.h"
+#include "tsg_int4_groups.h"
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
+#include "tsg_metal_w4a8.h"
+#include "tsg_metal_gqa_attn.h"
 #endif
 
 #if defined(TSG_GGML_USE_METAL)
@@ -1316,6 +1319,7 @@ namespace tsg
 
         // ggml-cpu's repacked copy (graphs bound to it keep theirs; the next graph repacks the new bytes).
         cpu_repack_forget(data);
+        int4_groups_forget(data);
 
         {
             std::lock_guard<std::mutex> lock(g_preloaded_buffer_cache_mutex);
@@ -3403,6 +3407,21 @@ namespace tsg
             // A queued offload (NodeOffload::queued): every stretch is submitted without a wait and the node's own work is
             // queued behind it; the caller synchronizes at the end.
             auto stretch = [&](int a, int b) {
+                if (off.queued)
+                {
+                    // Views alone (a reshape between two offloaded products) are no work: no submission, and none that would
+                    // part the products.
+                    bool work = false;
+                    for (int i = a; i < b && !work; i++)
+                    {
+                        const ggml_op op = ggml_graph_node(graph, i)->op;
+                        work = op != GGML_OP_NONE && op != GGML_OP_VIEW && op != GGML_OP_RESHAPE && op != GGML_OP_PERMUTE
+                            && op != GGML_OP_TRANSPOSE;
+                    }
+                    if (!work) return GGML_STATUS_SUCCESS;
+                }
+                if (off.flush != nullptr) off.flush(off.ctx);
+                if (off.queued && off.stretch != nullptr) return off.stretch(graph, a, b, off.ctx);
                 ggml_cgraph view = ggml_graph_view(graph, a, b);
                 if (!off.queued) return tsg::compute_graph(backend, &view);
                 const std::uint64_t before = g_ggml_error_count.load(std::memory_order_acquire);
@@ -3437,6 +3456,7 @@ namespace tsg
                 const ggml_status st = stretch(from, n);
                 if (st != GGML_STATUS_SUCCESS) return st;
             }
+            if (off.flush != nullptr) off.flush(off.ctx);
             return GGML_STATUS_SUCCESS;
         }
     }
@@ -3839,8 +3859,9 @@ TSG_EXPORT void TSGgml_ClearHostBufferCache()
     host_read_barrier();
     TSGgml_ResetSharedGraphCaches();
     forget_cache_keys();
-    // ggml-cpu's repacked weight copies (graphs still bound to one keep it until they are freed).
+    // ggml-cpu's repacked weight copies and the packed INT4 ones (graphs still bound to one keep it until they are freed).
     tsg::cpu_repack_clear();
+    tsg::int4_groups_clear();
     // Host-MoE streaming page-locks the expert stacks it streams (cudaHostRegister
     // on the GGUF mapping, or on a private copy of it). Like everything else here
     // the release is process-wide. Left registered, a model's ranges outlive its
@@ -3967,7 +3988,12 @@ TSG_EXPORT void TSGgml_Shutdown()
     tsg_mps_conv2d_release();
     // The int8 products' kept weight rows and scratch (--diffusion-products int8, tsg_metal_w8a8.h).
     tsg::metal_wide_int8_release();
+    // The INT4 products' and the grouped-query attention's scratch (tsg_metal_w4a8.h, tsg_metal_gqa_attn.h).
+    tsg::metal_w4a8_release_scratch();
+    tsg::metal_gqa_attention_release_scratch();
 #endif
+    // Their weights' device copies (tsg_int4_groups.h), before the backends go.
+    tsg::int4_groups_clear();
 #if defined(TSG_HAVE_CUDNN)
     // cuDNN owns a device handle and scratch independently of ggml. Release
     // them before backend teardown, including callers that skip model disposal.
@@ -4156,6 +4182,9 @@ TSG_EXPORT void TSGgml_ReleaseReuseComputeBuffers()
     tsg_mps_conv2d_release();
     // The int8 products' kept weight rows and scratch (--diffusion-products int8, tsg_metal_w8a8.h).
     tsg::metal_wide_int8_release();
+    // The INT4 products' and the grouped-query attention's scratch (tsg_metal_w4a8.h, tsg_metal_gqa_attn.h).
+    tsg::metal_w4a8_release_scratch();
+    tsg::metal_gqa_attention_release_scratch();
 #endif
 }
 
@@ -4507,6 +4536,7 @@ TSG_EXPORT int TSGgml_ReleaseHostRanges(const void* const* bases, const std::uin
         }
 
         tsg::cpu_repack_forget_ranges(ranges.spans);
+        tsg::int4_groups_forget_ranges(ranges.spans);
         tsg::moe_hot_tier_drop_ranges(ranges);
         for (const auto& span : ranges.spans) tsg::host_expert_io_on_release(span.first, span.second);
         tsg::host_pin_release_ranges(ranges.spans);

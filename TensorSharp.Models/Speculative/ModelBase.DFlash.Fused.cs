@@ -456,6 +456,10 @@ namespace TensorSharp.Models
             return _dflashArrays;
         }
 
+        /// <summary>The fused GGML drafter can run this drafter: the backend and the drafter's shape are its own
+        /// (<see cref="CanUseFusedDFlash"/>) and every matrix is in a format it binds.</summary>
+        private protected bool HasFusedDFlash => GetDFlashArrays() != null;
+
         /// <summary>Drops the persistent DFlash graphs (ring reallocation or KV reset).</summary>
         private void ResetFusedDFlashCaches()
         {

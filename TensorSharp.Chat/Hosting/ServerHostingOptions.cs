@@ -256,6 +256,10 @@ namespace TensorSharp.Server.Hosting
                 SamplingDefaults = defaults;
         }
 
+        /// <summary>The sampling a request to <paramref name="model"/> falls back to (<see cref="SamplingDefaults.ForModel"/>).</summary>
+        public SamplingDefaults SamplingDefaultsFor(TensorSharp.Models.ModelBase model)
+            => SamplingDefaults.ForModel(model?.Config?.RecommendedSampling);
+
         /// <summary>
         /// Turn model-selected delegation on or off, for the same reason as
         /// <see cref="RepointSkills"/>: on a server <c>--no-multi-agent</c> is decided

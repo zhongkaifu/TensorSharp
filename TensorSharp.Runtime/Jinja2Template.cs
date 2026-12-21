@@ -1225,8 +1225,15 @@ namespace TensorSharp.Runtime
 
         #region Helpers
 
+        /// <summary>The functions an expression can call, which a template may ask for before it does
+        /// (<c>strftime_now('%Y-%m-%d') if strftime_now is defined</c>: without it Muse-Glimmer 1.5's prompt has no date).</summary>
+        private static bool IsFunction(string name)
+            => name is "strftime_now" or "raise_exception" or "range" or "namespace";
+
         private static bool EvalIsTest(string lhsExpr, string testName, Context ctx)
         {
+            if (testName is "defined" or "undefined" && IsFunction(lhsExpr) && !ctx.IsDefined(lhsExpr))
+                return testName == "defined";
             switch (testName)
             {
                 case "defined":
@@ -1803,18 +1810,18 @@ namespace TensorSharp.Runtime
                     i++;
                     sb.Append(fmt[i] switch
                     {
-                        'Y' => now.ToString("yyyy"),
-                        'm' => now.ToString("MM"),
-                        'd' => now.ToString("dd"),
-                        'H' => now.ToString("HH"),
-                        'M' => now.ToString("mm"),
-                        'S' => now.ToString("ss"),
-                        'A' => now.ToString("dddd"),
-                        'B' => now.ToString("MMMM"),
-                        'b' => now.ToString("MMM"),
-                        'a' => now.ToString("ddd"),
-                        'p' => now.ToString("tt"),
-                        'I' => now.ToString("hh"),
+                        'Y' => now.ToString("yyyy", CultureInfo.InvariantCulture),
+                        'm' => now.ToString("MM", CultureInfo.InvariantCulture),
+                        'd' => now.ToString("dd", CultureInfo.InvariantCulture),
+                        'H' => now.ToString("HH", CultureInfo.InvariantCulture),
+                        'M' => now.ToString("mm", CultureInfo.InvariantCulture),
+                        'S' => now.ToString("ss", CultureInfo.InvariantCulture),
+                        'A' => now.ToString("dddd", CultureInfo.InvariantCulture),
+                        'B' => now.ToString("MMMM", CultureInfo.InvariantCulture),
+                        'b' => now.ToString("MMM", CultureInfo.InvariantCulture),
+                        'a' => now.ToString("ddd", CultureInfo.InvariantCulture),
+                        'p' => now.ToString("tt", CultureInfo.InvariantCulture),
+                        'I' => now.ToString("hh", CultureInfo.InvariantCulture),
                         'j' => now.DayOfYear.ToString("D3"),
                         '%' => "%",
                         _ => "%" + fmt[i],

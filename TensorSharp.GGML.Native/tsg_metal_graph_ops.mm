@@ -4,6 +4,7 @@
 // See tsg_metal_graph_ops.h. Uses ggml-metal's unchanged device helpers at the build revision (its MTLDevice, its command
 // queue, a tensor's MTLBuffer), as tsg_metal_dit_segments.mm does; the kernels are tsm/kernels/tsg_graph_ops.metal.
 #include "tsg_metal_graph_ops.h"
+#include "tsg_metal_stream.h"
 #include "ggml_ops_dsv4_fused.h"
 #include "ggml_ops_internal.h"
 #include "ggml-backend-impl.h"
@@ -20,6 +21,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "tsg_graph_ops_source.inc"
 
@@ -41,6 +43,14 @@ namespace
     };
     static_assert(sizeof(PoolArgs) == 32, "tsg_pool_args");
 
+    struct TopKArgs
+    {
+        std::int64_t stride;
+        std::int32_t columns, blocks, k, pad;
+    };
+    static_assert(sizeof(TopKArgs) == 24, "tsg_top_k_args");
+    constexpr std::int64_t kTopKColumns = 4096;   // TSG_TOPK_COLUMNS
+
     struct State
     {
         std::mutex mu;
@@ -49,6 +59,8 @@ namespace
         int library_state = 0;   // 0 untried, 1 ready, -1 not here
         std::map<std::string, id<MTLComputePipelineState>> pipelines;
         id<MTLCommandBuffer> last = nil;
+        id<MTLBuffer> candidates = nil;   // the top-k's block winners: values, then columns
+        std::vector<id<MTLBuffer>> retired;   // outgrown ones a stream may still read, until its graph is done
         std::atomic<bool> failed{false};
         bool said = false;
     };
@@ -141,6 +153,11 @@ bool metal_graph_ops_available(ggml_backend* backend)
     }
 }
 
+bool metal_top_k_takes(std::int64_t columns, std::int64_t k)
+{
+    return columns > 1024 && columns <= kTopKColumns * 128 && k >= 1 && k <= 16;
+}
+
 bool metal_graph_ops_run(ggml_backend* backend, ggml_tensor* node, bool wait)
 {
     try
@@ -151,8 +168,9 @@ bool metal_graph_ops_run(ggml_backend* backend, ggml_tensor* node, bool wait)
         const auto* d = static_cast<const tsg_dsv4_fused_desc*>(p->userdata);
         if (d == nullptr || d->magic != TSG_DSV4_FUSED_MAGIC) throw std::runtime_error("graph ops: not an owned node");
         const ggml_tensor* x = node->src[0];
-        if (x == nullptr || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node))
-            throw std::runtime_error("graph ops: an owned node reads and writes contiguous F32 tensors");
+        const ggml_type result = d->kind == TSG_GRAPH_TOP_K ? GGML_TYPE_I32 : GGML_TYPE_F32;
+        if (x == nullptr || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || node->type != result || !ggml_is_contiguous(node))
+            throw std::runtime_error("graph ops: an owned node reads contiguous F32 values and writes contiguous results");
 
         State& s = state();
         std::lock_guard<std::mutex> lock(s.mu);
@@ -162,7 +180,9 @@ bool metal_graph_ops_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             if (!library_ready(s, device)) throw std::runtime_error("graph ops: the kernels are not available");
             id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev);
             const ggml_metal_buffer_id x_id = tensor_id(x), o_id = tensor_id(node);
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            // In the graph's stream (tsg_metal_stream.h), else a command buffer of its own.
+            id<MTLCommandBuffer> shared = wait ? nil : (__bridge id<MTLCommandBuffer>) tsg::metal_stream_buffer();
+            id<MTLCommandBuffer> cb = shared != nil ? shared : [queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             std::uint64_t threads = 0;
             id<MTLComputePipelineState> pso = nil;
@@ -197,6 +217,32 @@ bool metal_graph_ops_run(ggml_backend* backend, ggml_tensor* node, bool wait)
                 [enc setBytes:&args length:sizeof(args) atIndex:3];
                 threads = args.rows * static_cast<std::uint64_t>(blocks);
             }
+            else if (d->kind == TSG_GRAPH_TOP_K)
+            {
+                const std::int64_t columns = x->ne[0], rows = ggml_nrows(x), blocks = (columns + kTopKColumns - 1) / kTopKColumns;
+                if (!tsg::metal_top_k_takes(columns, d->i0) || node->ne[0] != d->i0 || ggml_nrows(node) != rows)
+                    throw std::runtime_error("graph ops: a top-k the kernels do not take");
+                const TopKArgs args{ columns, static_cast<std::int32_t>(columns), static_cast<std::int32_t>(blocks), d->i0, 0 };
+                const NSUInteger held = static_cast<NSUInteger>(rows * blocks * d->i0) * sizeof(float);
+                if (s.candidates == nil || s.candidates.length < 2 * held)
+                {
+                    if (shared != nil && s.candidates != nil) s.retired.push_back(s.candidates);   // the stream may still read it
+                    s.candidates = [device newBufferWithLength:2 * held options:MTLResourceStorageModePrivate];
+                }
+                [enc setComputePipelineState:pipeline(s, "tsg_top_k_part")];
+                bind(enc, x_id, 0);
+                [enc setBuffer:s.candidates offset:0 atIndex:1];
+                [enc setBuffer:s.candidates offset:held atIndex:2];
+                [enc setBytes:&args length:sizeof(args) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(rows), static_cast<NSUInteger>(blocks), 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:pipeline(s, "tsg_top_k_merge")];
+                [enc setBuffer:s.candidates offset:0 atIndex:0];
+                [enc setBuffer:s.candidates offset:held atIndex:1];
+                bind(enc, o_id, 2);
+                [enc setBytes:&args length:sizeof(args) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
             else
                 throw std::runtime_error("graph ops: an owned node of kind " + std::to_string(d->kind));
             if (threads > 0xffffffffull) throw std::runtime_error("graph ops: more than 2^32 threads");
@@ -206,6 +252,11 @@ bool metal_graph_ops_run(ggml_backend* backend, ggml_tensor* node, bool wait)
                 [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(threads), 1, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
             }
             [enc endEncoding];
+            if (shared != nil)
+            {
+                tsg::metal_stream_encoded(1);
+                return true;
+            }
             State* sp = &s;
             [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 if (done.status == MTLCommandBufferStatusError) sp->failed.store(true, std::memory_order_release);
@@ -238,6 +289,7 @@ bool metal_graph_ops_finish()
         std::lock_guard<std::mutex> lock(s.mu);
         last = s.last;
         s.last = nil;
+        s.retired.clear();
     }
     if (last != nil) [last waitUntilCompleted];
     return !s.failed.exchange(false, std::memory_order_acq_rel);

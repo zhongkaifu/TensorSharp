@@ -3215,7 +3215,7 @@ namespace TensorSharp.Chat
             int maxTokens = _options.ResolveMaxTokens(
                 SamplingConfigParser.ReadRequestedMaxTokens(body, "maxTokens", "max_tokens"));
 
-            var samplingConfig = SamplingConfigParser.ParseWebUi(body, _options.SamplingDefaults);
+            var samplingConfig = SamplingConfigParser.ParseWebUi(body, _options.SamplingDefaultsFor(_svc.Model));
             bool uiThink = body.TryGetProperty("think", out var uiThinkProp) && uiThinkProp.GetBoolean();
             // Same rule as the HTTP APIs (an explicit think:false renders GPT-OSS at
             // low effort), so the startup warm-up - which goes through this surface with

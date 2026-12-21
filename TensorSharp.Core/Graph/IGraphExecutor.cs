@@ -103,6 +103,9 @@ namespace TensorSharp.Graph
         public bool GreedyIdOutputs { get; init; }
         /// <summary>The draft chain can read its top candidates and their logits without a host scan of the full vocabulary.</summary>
         public bool DeviceDraftTopK { get; init; }
+        /// <summary>The executor has kernels of its own for the products of <see cref="GraphProgram.TokenInt8Activations"/> on this
+        /// device: a verify window's rows, to 16, stream the weights once, as one row does.</summary>
+        public bool TokenInt8Products { get; init; }
         /// <summary>A greedy head (<see cref="GreedyIdOutputs"/>) may take a second source, an F32 [vocab] mask of -0 (kept) and
         /// -inf (suppressed) added to every row before the pick: the ids are then the host argmax over the logits with the
         /// suppressed tokens' set to -inf, as TokenSampler sets them.</summary>

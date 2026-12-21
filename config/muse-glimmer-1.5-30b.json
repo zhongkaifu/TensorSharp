@@ -1,0 +1,39 @@
+// Metadata-only source verification: config/regression/source-pins.json.
+// The publisher's own GGUFs, immutable revision plus SHA256 for every file: INT4 weights trained with quantization in groups
+// of 256, stored losslessly as Q4_K, the image and video projector (optional for text) and the DFlash 2 drafter, which engages
+// by itself (drop "draft-model" for plain decoding).
+// No sampling keys: the server and the CLI take the ones the model's file recommends (temperature 1, top-p 0.95, top-k 64, no
+// repetition penalty), which a request may still change. "max-context" fits a 24 GB GPU with the drafter and the projector.
+// Apple Silicon: the same file with --backend ggml_metal. With skills and code execution: config/agent-muse-glimmer-1.5-30b.json.
+// Speed and quality on an RTX A5000 and an M5 Pro: docs/perf/muse-glimmer-1.5-comparison.md.
+{
+  "variables": {
+    "modelRoot": "${TENSORSHARP_MODELS:-../models}",
+    "root": "${modelRoot}/muse-glimmer-1.5-30b"
+  },
+  "backend": "ggml_cuda",
+  "max-tokens": 8192,
+  "max-context": 32768,
+  "model": {
+    "path": "${root}/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "urls": [
+      "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    ],
+    "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"
+  },
+  "mmproj": {
+    "path": "${root}/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+    "urls": [
+      "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+    ],
+    "sha256": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
+    "optional": true
+  },
+  "draft-model": {
+    "path": "${root}/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "urls": [
+      "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    ],
+    "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"
+  }
+}

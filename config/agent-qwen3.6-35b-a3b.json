@@ -40,20 +40,17 @@
   "kv-cache-dtype": "q8_0",
   "continuous-batching": true,
 
-  // Pinned deliberately, or the two hosts disagree: the CLI's chat path
-  // overlays this GGUF's own general.sampling.temp = 1.0 onto anything left
-  // unset, while the server ignores that metadata and falls to its built-in
-  // 0.8. --code-exec-temperature is not a fix either -- it rewrites a
-  // temperature only while it still sits at that built-in 0.8.
+  // Pinned deliberately: left unset, both hosts would take this GGUF's own
+  // general.sampling.temp = 1.0. --code-exec-temperature is not a fix either --
+  // it rewrites a temperature only while it sits at the hosts' built-in 0.8.
   "temperature": 0.3,
   "top-k": 20,
   "top-p": 0.8,
   "min-p": 0,
 
-  // 1.0 = no repetition penalty, pinned so both hosts agree on every turn: the
-  // server starts at 1.1 and strips it only on turns that offer tools, while
-  // the CLI's chat path does not default it at all. A penalty window fights
-  // the indentation and closing delimiters of generated code.
+  // 1.0 = no repetition penalty, pinned so that no default brings one back: a
+  // penalty window fights the indentation and closing delimiters of generated
+  // code.
   "repeat-penalty": 1.0,
 
   "model": {

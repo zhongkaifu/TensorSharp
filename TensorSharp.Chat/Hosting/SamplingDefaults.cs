@@ -74,12 +74,42 @@ namespace TensorSharp.Server.Hosting
         public SamplingDefaults(
             SamplingConfig values,
             SamplingField pinned = SamplingField.None,
-            SamplingPrecedence precedence = SamplingPrecedence.Config)
+            SamplingPrecedence precedence = SamplingPrecedence.Config,
+            bool followsModel = false)
         {
             Values = values ?? new SamplingConfig();
             Pinned = pinned;
             Precedence = precedence;
+            FollowsModel = followsModel;
         }
+
+        /// <summary>
+        /// Whether the values nobody pinned give way to the ones the loaded model's file recommends
+        /// (<see cref="ForModel"/>). A server's do; an app that fills in each model's card itself keeps its own.
+        /// </summary>
+        public bool FollowsModel { get; }
+
+        /// <summary>
+        /// These defaults for a model whose GGUF says how to sample it (<c>general.sampling.*</c>): the file's values in
+        /// place of the built-in ones nobody pinned, as the CLI and llama.cpp take them. The built-in values are Ollama's chat
+        /// defaults, chosen for no model in particular. A file that recommends sampling and names no repetition penalty is
+        /// sampled without one: Muse-Glimmer 1.5 asks for temperature 1, top-p 0.95 and top-k 64, and a penalty of 1.1 it
+        /// never asked for would bend its reasoning, code and tool calls away from what it was tuned on.
+        /// </summary>
+        public SamplingDefaults ForModel(RecommendedSampling recommended)
+        {
+            if (!FollowsModel || recommended == null)
+                return this;
+            SamplingConfig values = Values.Clone();
+            if (!IsPinned(SamplingField.RepetitionPenalty))
+                values.RepetitionPenalty = 1f;
+            // The two flag sets share their values for every field a GGUF can recommend.
+            recommended.ApplyTo(values, (SamplingFields)(int)(Pinned & RecommendableFields));
+            return new SamplingDefaults(values, Pinned, Precedence, FollowsModel);
+        }
+
+        private const SamplingField RecommendableFields = SamplingField.Temperature | SamplingField.TopK | SamplingField.TopP
+            | SamplingField.MinP | SamplingField.RepetitionPenalty | SamplingField.PenaltyLastN;
 
         /// <summary>The resolved default values (CLI &gt; env &gt; built-in defaults). Never null.</summary>
         public SamplingConfig Values { get; }

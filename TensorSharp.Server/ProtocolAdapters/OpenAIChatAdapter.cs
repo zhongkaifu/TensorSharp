@@ -197,7 +197,7 @@ public sealed partial class OpenAIChatAdapter
             await ctx.Response.WriteAsJsonAsync(new { error = new { message = ignoreEosError, type = "invalid_request_error" } }).ConfigureAwait(false);
             return;
         }
-        var samplingConfig = SamplingConfigParser.ParseOpenAI(body, _options.SamplingDefaults);
+        var samplingConfig = SamplingConfigParser.ParseOpenAI(body, _options.SamplingDefaultsFor(_svc.Model));
         // A spoken reply (modalities with "audio"): settled before anything else is prepared.
         SpeechReplyRequest? speech = SpeechReplyRequest.Parse(body, stream, out string? speechError);
         speechError ??= speech?.Refusal(_svc.SpeechOutputModel, _svc.Architecture);

@@ -312,6 +312,8 @@ public static partial class ModelCatalog
             License = ApacheLicense,
             Notes = "catalog.model.qwen38Size27b.notes",
         },
+        // Muse-Glimmer 1.5 30B at INT4 (ModelCatalog.MuseGlimmer15.cs).
+        MuseGlimmer15(),
         new CatalogModel
         {
             Id = "muse-glimmer-30b-q4kxl",

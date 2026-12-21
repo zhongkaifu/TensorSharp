@@ -161,6 +161,25 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException("ggml graph RowSteps failed: " + GgmlBasicOps.LastNativeError());
         }
 
+        /// <summary>The program's products of group-256 INT4 weights take int8 activations a token
+        /// (<see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>), where the backend has kernels for them. Before the
+        /// first node.</summary>
+        public void MarkTokenInt8Activations()
+        {
+            if (GgmlNative.TSGgml_GraphTokenInt8Activations(Handle, 1) == 0)
+                throw new InvalidOperationException("ggml graph TokenInt8Activations failed: " + GgmlBasicOps.LastNativeError());
+        }
+
+        /// <summary>Whether <paramref name="backend"/>'s device runs those products on kernels for them (tsg_int4_groups.h).</summary>
+        internal static bool TakesTokenInt8Products(GgmlBackendType backend)
+        {
+            if (backend is not (GgmlBackendType.Metal or GgmlBackendType.Cuda)) return false;
+            // An executor may be made for a backend this process does not run (its capabilities read beside another's).
+            try { GgmlBasicOps.EnsureBackendAvailable(backend); }
+            catch (Exception ex) when (ex is PlatformNotSupportedException or InvalidOperationException) { return false; }
+            return GgmlNative.TSGgml_TokenInt8Products() != 0;
+        }
+
         /// <summary>Nodes emitted so far.</summary>
         public int NodeCount { get; private set; }
 
@@ -610,6 +629,18 @@ namespace TensorSharp.GGML
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GraphRowSteps(IntPtr graph, int on);
 
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphTokenInt8Activations(IntPtr graph, int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_TokenInt8Products();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_PackedInt4Copies(long* bytes);
+
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphPreloadWeights(GgmlPreloadWeight* items, int count, string tag, int* uploaded);
@@ -656,6 +687,8 @@ namespace TensorSharp.GGML
         public int Rank;
         public int Path;
         public long Offset;
+        public int Packed;
+        public int Reserved;
     }
 
     /// <summary>One weight of TSGgml_GraphPreloadWeights (ggml_ops_graph_builder.cpp's TSGgmlPreloadWeight): its host bytes,

@@ -209,6 +209,42 @@ public class SamplingPrecedenceTests : IDisposable
         Assert.Equal(7, fromOllama.TopK);
     }
 
+    /// <summary>What the model's file recommends stands in for the built-in defaults: under the operator's pinned values and
+    /// the request's. Muse-Glimmer 1.5's three keys, which name no repetition penalty.</summary>
+    [Fact]
+    public void TheModelsRecommendationReplacesOnlyTheBuiltInDefaults()
+    {
+        var recommended = RecommendedSampling.FromGgufMetadata(new Dictionary<string, object>
+        {
+            ["general.sampling.temp"] = 1.0f, ["general.sampling.top_p"] = 0.95f, ["general.sampling.top_k"] = 64,
+        });
+        SamplingConfig Parse(string body, params string[] args)
+        {
+            using var doc = JsonDocument.Parse(body);
+            return SamplingConfigParser.ParseOpenAI(doc.RootElement,
+                ServerOptionsBuilder.Build(args, _baseDir).SamplingDefaults.ForModel(recommended));
+        }
+
+        SamplingConfig bare = Parse("{}");
+        Assert.Equal((1.0f, 0.95f, 64, 1.0f), (bare.Temperature, bare.TopP, bare.TopK, bare.RepetitionPenalty));
+        SamplingConfig asked = Parse("""{"temperature": 0.2, "repeat_penalty": 1.05}""");
+        Assert.Equal((0.2f, 0.95f, 64, 1.05f), (asked.Temperature, asked.TopP, asked.TopK, asked.RepetitionPenalty));
+        SamplingConfig pinned = Parse("""{"top_p": 0.5}""", "--temperature", "0.6", "--repeat-penalty", "1.1");
+        Assert.Equal((0.6f, 0.5f, 64, 1.1f), (pinned.Temperature, pinned.TopP, pinned.TopK, pinned.RepetitionPenalty));
+    }
+
+    /// <summary>A model that recommends nothing, and an app that fills in each model's card itself, keep their defaults.</summary>
+    [Fact]
+    public void DefaultsThatDoNotFollowTheModelStay()
+    {
+        var recommended = new RecommendedSampling { Temperature = 1.0f };
+        SamplingDefaults server = ServerOptionsBuilder.Build(Array.Empty<string>(), _baseDir).SamplingDefaults;
+        Assert.Same(server, server.ForModel(null));
+        Assert.Equal(1.1f, server.Values.RepetitionPenalty);
+        var card = new SamplingDefaults(new SamplingConfig { Temperature = 0.7f });
+        Assert.Same(card, card.ForModel(recommended));
+    }
+
     [Fact]
     public void ParsingDoesNotMutateTheSharedDefaults()
     {

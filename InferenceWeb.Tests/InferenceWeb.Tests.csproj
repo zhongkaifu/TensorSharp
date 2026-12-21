@@ -33,6 +33,8 @@
     <EmbeddedResource Include="Fixtures/Knowledge/*.pdf" />
     <EmbeddedResource Include="Fixtures/Knowledge/manifest.json" />
     <EmbeddedResource Include="Fixtures/MuseGlimmer/chat_template.jinja" />
+    <EmbeddedResource Include="Fixtures/MuseGlimmer/chat_template_1_5.jinja" />
+    <EmbeddedResource Include="Fixtures/MuseGlimmer/chat_template_1_5_reference.json" />
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LlamaCpp/*.json" />
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LlamaCpp/*/*.json" />
     <EmbeddedResource Include="Fixtures/MuseGlimmer/LegacyGoldens/*.json" />

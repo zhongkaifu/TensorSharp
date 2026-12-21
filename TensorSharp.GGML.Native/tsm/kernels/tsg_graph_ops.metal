@@ -2,12 +2,17 @@
 // Licensed under the BSD-3-Clause license in the repository root.
 //
 // TensorSharp's own graph ops on ggml_metal (tsg_metal_graph_ops.mm), the GGML_OP_CUSTOM nodes the graph builder emits for
-// TensorSharp.Graph.GraphOp.QuantRound and GraphOp.PoolMax1d:
+// TensorSharp.Graph.GraphOp.QuantRound, GraphOp.PoolMax1d and wide rows' GraphOp.TopK:
 //
 //   tsg_quant_round_f32   DeepSeek V4.1's trained cache rounding, TensorSharp.GGML.Native/dsv41_quant.h bit for bit: BF16 by
 //                         integer rounding, powers of two built from their bits, the one division precise; one thread a block.
 //   tsg_pool_max1d_f32    each row's block maxima (fmax: a NaN is passed over, a block of -inf stays -inf), the block holding
 //                         the row's pin +inf; one thread a (row, block).
+//   tsg_top_k_part/merge  the columns of each row's k <= 16 largest values, largest first, equal ones by column: the best of
+//                         each block of columns, then of those. ggml-metal sorts the whole row for it (a block drafter's 15
+//                         rows of a 202,048-token vocabulary: 6.9 ms on an M5 Pro). The two passes are tsm_df_tail.metal's
+//                         (from Strata, MIT License, Copyright (c) 2026 Niko1221 and the Strata contributors;
+//                         tsm/LICENSE-STRATA) with k, the rows' stride and the blocks as arguments.
 //
 // Compiled in safe math. A device that flushes subnormal F32 values differs from the CPU only for blocks whose largest value is
 // below about 1e-37.
@@ -124,4 +129,100 @@ kernel void tsg_pool_max1d_f32(device const float* x [[buffer(0)]], device const
     }
     const bool pinned = a.has_pins != 0 && pins[row] >= 0 && b == int64_t(pins[row] / a.block);
     y[gid] = pinned ? INFINITY : best;
+}
+
+constant constexpr int TSG_TOPK_COLUMNS = 4096, TSG_TOPK_BLOCKS = 128, TSG_TOPK_K = 16;
+
+struct tsg_top_k_args
+{
+    int64_t stride;   // values between rows
+    int32_t columns;
+    int32_t blocks;   // of (columns + blocks - 1) / blocks columns, at most TSG_TOPK_COLUMNS
+    int32_t k;
+    int32_t pad;
+};
+
+static inline bool tsg_ranks_before(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
+
+// Threadgroup (row, block), 256 threads: the block's k best, by rank.
+kernel void tsg_top_k_part(device const float* x [[buffer(0)]], device float* values [[buffer(1)]], device int* columns [[buffer(2)]],
+                           constant tsg_top_k_args& a [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]],
+                           ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float held[TSG_TOPK_COLUMNS];
+    threadgroup float best[8];
+    threadgroup int at[8];
+    const int row = int(tg.x), block = int(tg.y), width = (a.columns + a.blocks - 1) / a.blocks;
+    const int first = block * width, last = min(first + width, a.columns);
+    for (int i = tid; i < width; i += 256) held[i] = first + i < last ? x[long(row) * a.stride + first + i] : -INFINITY;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int r = 0; r < a.k; ++r)
+    {
+        float v = -INFINITY;
+        int c = 0x7fffffff;
+        for (int i = tid; i < width; i += 256)
+            if (tsg_ranks_before(held[i], i, v, c)) { v = held[i]; c = i; }
+        for (ushort o = 16; o > 0; o >>= 1)
+        {
+            const float ov = simd_shuffle_xor(v, o);
+            const int oc = simd_shuffle_xor(c, o);
+            if (tsg_ranks_before(ov, oc, v, c)) { v = ov; c = oc; }
+        }
+        if (lane == 0) { best[sg] = v; at[sg] = c; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0)
+        {
+            v = best[0];
+            c = at[0];
+            for (int s = 1; s < 8; ++s)
+                if (tsg_ranks_before(best[s], at[s], v, c)) { v = best[s]; c = at[s]; }
+            const int o = (row * a.blocks + block) * a.k + r;
+            values[o] = v;
+            columns[o] = v == -INFINITY ? -1 : first + c;
+            if (v != -INFINITY) held[c] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Threadgroup (row), 256 threads: the k best of the blocks' (a row of fewer finite values repeats column 0).
+kernel void tsg_top_k_merge(device const float* values [[buffer(0)]], device const int* columns [[buffer(1)]], device int* out [[buffer(2)]],
+                            constant tsg_top_k_args& a [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]],
+                            ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float held[TSG_TOPK_BLOCKS * TSG_TOPK_K];
+    threadgroup int column[TSG_TOPK_BLOCKS * TSG_TOPK_K];
+    threadgroup float best[8];
+    threadgroup int at[8], place[8];
+    const int row = int(tg.x), n = a.blocks * a.k;
+    for (int i = tid; i < n; i += 256) { held[i] = values[row * n + i]; column[i] = columns[row * n + i]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int r = 0; r < a.k; ++r)
+    {
+        float v = -INFINITY;
+        int c = 0x7fffffff, p = -1;
+        for (int i = tid; i < n; i += 256)
+            if (column[i] >= 0 && tsg_ranks_before(held[i], column[i], v, c)) { v = held[i]; c = column[i]; p = i; }
+        for (ushort o = 16; o > 0; o >>= 1)
+        {
+            const float ov = simd_shuffle_xor(v, o);
+            const int oc = simd_shuffle_xor(c, o), op = simd_shuffle_xor(p, o);
+            if (tsg_ranks_before(ov, oc, v, c)) { v = ov; c = oc; p = op; }
+        }
+        if (lane == 0) { best[sg] = v; at[sg] = c; place[sg] = p; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0)
+        {
+            v = best[0];
+            c = at[0];
+            p = place[0];
+            for (int s = 1; s < 8; ++s)
+                if (tsg_ranks_before(best[s], at[s], v, c)) { v = best[s]; c = at[s]; p = place[s]; }
+            if (p >= 0) column[p] = -1;
+            out[row * a.k + r] = p >= 0 ? c : 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 }

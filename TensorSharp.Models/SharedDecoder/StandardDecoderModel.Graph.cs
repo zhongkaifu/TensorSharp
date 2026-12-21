@@ -1871,6 +1871,15 @@ namespace TensorSharp.Models
             return true;
         }
 
+        /// <summary>The model's Q4_K matrices are INT4 weights in groups of 256 (<see cref="GroupedInt4"/>), so its steps carry
+        /// <see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>.</summary>
+        internal bool GroupedInt4Weights => GroupedInt4File;
+
+        /// <summary>Its matrices but the embedding table, whose rows the first step gathers, on an executor with kernels for them.</summary>
+        private protected override bool ReadsPackedInt4(string weightName, QuantizedWeight weight)
+            => weight.GgmlType == GroupedInt4.GgmlType && weightName != "token_embd.weight" && GroupedInt4Weights
+                && GraphExecutor?.Capabilities.TokenInt8Products == true;
+
         private bool TryRunGraphStep(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
             GraphRequest request, out GraphResult result)
         {
@@ -5889,6 +5898,10 @@ namespace TensorSharp.Models
                 if (model._backend == BackendType.GgmlCuda && model.GgmlCudaBackendFusions) MarkBackendFusions();
                 // A decode step or verify window under the row-invariant steps (GraphRequest.RowSteps).
                 if (model._tracingRowSteps) MarkRowSteps();
+                // INT4 weights quantized in groups of 256 take the INT8 activations they were trained with. A drafter's steps
+                // too: Muse-Glimmer 1.5's was trained with 16-bit activations, and drafts as well with 8 (accepted drafts of
+                // six 384-token replies on ggml_metal: 1,559 against 1,536), 20.4 ms a block instead of 28.4 (M5 Pro).
+                if (model.GroupedInt4Weights) MarkTokenInt8Activations();
                 RecurrentSnapshots = snapshots;
                 _m = model;
                 _record = record;

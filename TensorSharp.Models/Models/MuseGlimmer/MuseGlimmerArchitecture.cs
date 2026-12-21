@@ -25,7 +25,8 @@ namespace TensorSharp.Models
         {
             Id = "muse-glimmer",
             DisplayName = "Muse-Glimmer",
-            Aliases = new[] { "muse-glimmer", "muse_glimmer" },
+            // 1.5's GGUFs say muse-glimmer too; the model takes the label for its chat protocol (MuseGlimmerRuntimeModel).
+            Aliases = new[] { "muse-glimmer", "muse_glimmer", TensorSharp.Runtime.ChatProtocolRegistry.MuseGlimmer15 },
             // The shared decoder runtime serves every placement on every backend: one device, --tp (2 KV heads, so at most 2),
             // whole-layer stages, their hybrid; continuous batching, the prefix cache, DFlash and n-gram speculation, images.
             Factory = c => CreateRuntimeModel(c.GgufPath, c.Backend, c.TpDegree, c.TpGroup, c.LayerSplitDegree, c.DraftModelPath),

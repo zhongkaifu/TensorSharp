@@ -742,7 +742,7 @@ namespace TensorSharp.Server
         internal static SamplingConfig SamplingForBoundedKnowledgePlanning(string architecture,
             SamplingConfig sampling, bool hasKnowledge, bool enableThinking, int? thinkingTokenLimit)
         {
-            if (ChatProtocolRegistry.For(architecture)?.Id != "muse-glimmer"
+            if (ChatProtocolRegistry.For(architecture)?.Id is not ("muse-glimmer" or ChatProtocolRegistry.MuseGlimmer15)
                 || !hasKnowledge || !enableThinking || thinkingTokenLimit is not > 0
                 || !string.IsNullOrWhiteSpace(sampling?.ReasoningEffort))
                 return sampling;

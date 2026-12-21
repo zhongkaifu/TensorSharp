@@ -298,7 +298,7 @@ GGML Q2_0 at load (about 29% more payload), so the 5.95 GB download occupies abo
 the roughly 8.5 GB a 12 GB iPhone grants. The PQ2_0 file (7.21 GB) holds the same
 ternary weights and repacks to about the same size, so the entry downloads the
 smaller PTQ1_0 file. See the [Bonsai2 card](../docs/models/bonsai2.md).
-Qwen3.8 27B and Muse-Glimmer 30B are models a phone could run only at one or two bits,
+Qwen3.8 27B and the two Muse-Glimmer 30B releases are models a phone could run only at one or two bits,
 offered at three and four bits where the memory exists; Qwen-Image 2.1 makes and edits pictures, and
 Qwen-Image 2.1 Turbo, the same model distilled to 8 steps, does it in about a fifth of the
 time, its transformer at four bits or, closer to full precision, eight (with the same 4-bit
@@ -333,6 +333,7 @@ See [The desktop's larger models](#the-desktops-larger-models) for the historica
 | LFM3 1.7B (Q4_K_M), experimental | text, thinking, tool calls | download: 1,099,627,808-byte main GGUF (the file of [`lfm3-1.7b.json`](../config/lfm3-1.7b.json)) | 12 GB | `LiquidAI/LFM3-1.7B-GGUF` |
 | LFM3-Omni 2B (Q4_K_M), experimental | text, image, video, audio in (no spoken replies yet) | download: 1,099,630,080-byte main GGUF + 506,842,528-byte projector (the files of [`lfm3-omni-2b.json`](../config/lfm3-omni-2b.json)) | 12 GB | `LiquidAI/LFM3-Omni-2B-GGUF` |
 | Qwen3.8 27B (UD-IQ3_XXS) | text; image and video with optional projector | download: 10,934,860,704-byte main GGUF; 931,146,432-byte BF16 projector and 1,143,006,816-byte DFlash2 Q4_K_M drafter optional (the files of [`qwen3.8-27b-metal-dflash2.json`](../config/qwen3.8-27b-metal-dflash2.json)) | 32 GB | `unsloth/Qwen3.8-27B-GGUF` + `z-lab/Qwen3.8-27B-DFlash2-GGUF` |
+| Muse-Glimmer 1.5 30B (INT4 as Q4_K) | text; image and video with optional projector | download: 15,686,273,440-byte main GGUF; 1,664,293,760-byte projector and 1,883,980,192-byte DFlash 2 drafter optional (the files of [`muse-glimmer-1.5-30b.json`](../config/muse-glimmer-1.5-30b.json)) | 32 GB | `meta-models/Muse-Glimmer-1.5-30B-GGUF` |
 | Muse-Glimmer 30B (UD-Q4_K_XL) | text; image with optional projector | download: 15,878,222,368-byte main GGUF; 2,051,685,088-byte projector optional | 32 GB | `unsloth/Muse-Glimmer-30B-GGUF` |
 | Qwen4 35B-A3B (UD-Q4_K_XL) | text; image with optional projector | download: two shards of 24,719,106,144 and 11,520,258,240 bytes (36.24 GB; the second is the n-gram table, read from SSD on demand); 899,283,200-byte projector optional (the files of [`qwen4-35b-a3b.json`](../config/qwen4-35b-a3b.json)) | 48 GB | `unsloth/Qwen4-35B-A3B-GGUF` |
 | Qwen3.8 Flash Next (UD-Q2_K_XL) | text; images/video with optional projector | download: three shards of 10,946,624, 49,979,779,296 and 28,878,402,944 bytes (78.9 GB); 907,542,944-byte projector and 2,786,568,256-byte shared MTP head optional | 48 GB | `unsloth/Qwen3.8-Flash-Next-GGUF` |
@@ -350,7 +351,7 @@ cover Gemma 4 26B/31B, Qwen 3.5/3.6, GPT-OSS, DeepSeek V4.1 Flash 1214,
 GLM 5.2/5.3/5.3 Flash, Nemotron, Mistral 3, Hunyuan translation, DiffusionGemma,
 and Wan 2.1/2.2 (including Turbo and dual-expert variants). Each includes every
 required shard and network; supported vision and speculative companions are optional.
-Qwen3.8 27B offers DFlash2 and Muse-Glimmer offers DFlash. Wan downloads its UMT5
+Qwen3.8 27B and Muse-Glimmer 1.5 offer DFlash2 and Muse-Glimmer 1.0 offers DFlash. Wan downloads its UMT5
 encoder, matching VAE and, for A14B, both denoisers. DiffusionGemma’s optional
 vision tower is a safetensors shard rather than an mmproj GGUF.
 
@@ -369,7 +370,7 @@ Each chat entry separates the **model context** (combined input and output limit
 from the **device default** used when TensorAgent loads it. The Models page labels
 both; the catalog API exposes `modelContextLength` and `defaultContextLength` (the
 legacy `contextLength` still means the load default). Decoders with growable caches
-default to the checkpoint's window: **1,048,576** tokens for Qwen4-35B-A3B,
+default to the checkpoint's window: **1,048,576** tokens for Qwen4-35B-A3B and Muse-Glimmer 1.5,
 **262,144** for Qwen3.8 Flash Next, and **131,072** for Gemma 4 E2B/E4B. These
 limits are not eager allocations: a large-window load starts with at most **2,048**
 KV cells and grows on demand. The GLM 5.x and DeepSeek V4.1 entries keep their device
@@ -418,7 +419,7 @@ or a different search is shown. A hidden download finishing does not interrupt b
 The list includes every entry, but only one that fits the device's memory tier
 can be loaded: an entry that needs more is shown greyed, marked "Too big" with both
 numbers, rather than hidden. Bonsai 2 27B needs the 16 GB tier, Qwen-Image 2.1 and its
-4-bit Turbo the 24 GB tier, Qwen3.8 27B, Muse-Glimmer 30B, the 8-bit Turbo, MiniMax-H3, the 4-bit
+4-bit Turbo the 24 GB tier, Qwen3.8 27B, both Muse-Glimmer 30B entries, the 8-bit Turbo, MiniMax-H3, the 4-bit
 MiniMax-H3-Image and Qwen3.8 Flash Next UD-IQ1_M the 32 GB tier, and Qwen4 35B-A3B, Flash Next UD-Q2_K_XL and the
 8-bit MiniMax-H3-Image the 48 GB tier. Larger entries
 use workstation tiers up to 512 GB; the card shows the requirement. Eligibility uses system RAM on both Mac and Windows;
@@ -1501,6 +1502,22 @@ legacy model built from the commit before the switch, in one session:
 
 With speculation on (the drafter loaded) the runtime's tool turns decoded at 34-40 tok/s and the story at 15.6 tok/s (the
 cost governor parks the drafter on prose).
+
+On 2026-12-21 Muse-Glimmer 1.5 30B joined the catalog as its own entry; the 1.0 entry and its files stay. On the same M5
+Pro, with the projector and the drafter installed and a new desktop's settings (KV q8_0, speculation on):
+
+| Muse-Glimmer 1.5 30B (INT4 as Q4_K) | packed for int8 products (M5) | ggml's Q4_K products (`TS_GROUPED_INT4=0`, the route of Macs before M5) |
+| --- | --- | --- |
+| `chat-e2e.py`, Debug app | 7 of 7 | 7 of 7 |
+| new chat: prompt reuse, time to the first token | 99.7%, 0.6 s | 99.7%, 0.8 s |
+| image turn: time to the first token | 5.6-5.9 s | 7.0 s |
+| app footprint at its highest, beside the mapped weights it still reads | 21 GB beside none | 6.0 GB beside 15.7 GB |
+
+Two questions about an attached MP4 were answered correctly too. The Release app's own benchmark
+(`TENSORAGENT_SPEC_BENCH=1`, 7k-token prompts, one pass) decoded plain at 17.7-17.9 tok/s; with the drafter prose ran at
+19.9 tok/s and text quoted from the prompt at 127-148 tok/s. A Debug build samples in unoptimized code, which cost this model
+about 26 ms a token, so judge speed in a Release build. The older-Mac column is the same M5 with the packed products turned
+off, not a run on an older Mac. An iPhone, an iPad and Windows were not tried.
 
 On 2026-11-05 the Qwen3.8 27B entry moved to the files of
 [`qwen3.8-27b-metal-dflash2.json`](../config/qwen3.8-27b-metal-dflash2.json): UD-IQ3_XXS

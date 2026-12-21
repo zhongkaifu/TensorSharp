@@ -1730,6 +1730,12 @@ namespace tsg
         // A queued run's own work, waited for (null: nothing to wait for beyond the backend's synchronize); false when some
         // of it failed on the device since the last call.
         bool (*finish)(void* ctx) = nullptr;
+        // A queued run that gathers consecutive nodes in one submission (null: every run submits its own): submits what is
+        // gathered, called before ggml's next stretch and at the graph's end.
+        void (*flush)(void* ctx) = nullptr;
+        // Runs ggml's nodes [from, to) of the graph in the backend's place, behind what `run` encoded (null: the backend's
+        // graph compute): ggml_metal's stream (tsg_metal_stream.h). For a queued offload.
+        ggml_status (*stretch)(ggml_cgraph* graph, int from, int to, void* ctx) = nullptr;
     };
     // A GGML_OP_FLASH_ATTN_EXT node on cuDNN's fused SDPA (ggml_cuda with cuDNN; see
     // ggml_ops_minimax_h3.cpp): whether cuDNN can take the node (F32 Q, F16 K/V, no

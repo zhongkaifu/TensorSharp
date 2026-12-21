@@ -404,6 +404,7 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_fused.cpp
     ggml_ops_graph_builder.cpp
     ggml_ops_cpu_graph.cpp
+    tsg_int4_groups.cpp
     ggml_ops_cpu_products.cpp
     ggml_ops_muse_spark.cpp
     ggml_ops_minimax_m3_vision.cpp
@@ -509,6 +510,29 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding the TensorSharp Metal int8 product kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_w8a8.mm "${TSG_W8A8_INC}")
     set_source_files_properties(tsg_metal_w8a8.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_W8A8_INC}")
+    # Products of group-256 INT4 weights and int8 tokens on the tensor API (tsg_metal_w4a8.mm): a library of its own too.
+    set(TSG_W4A8_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_w4a8.metal")
+    set(TSG_W4A8_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_w4a8_source.inc")
+    add_custom_command(OUTPUT "${TSG_W4A8_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_W4A8_INC} -DVAR=kTsgW4a8Source -DMPP=1 -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_W4A8_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_W4A8_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal int8 x int4 product kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_w4a8.mm "${TSG_W4A8_INC}")
+    # Grouped-query attention on the tensor API (tsg_metal_gqa_attn.mm): a library of its own too.
+    set(TSG_GQA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gqa_attn.metal")
+    set(TSG_GQA_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_gqa_attn_source.inc")
+    add_custom_command(OUTPUT "${TSG_GQA_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_GQA_INC} -DVAR=kTsgGqaAttnSource -DMPP=1
+                "-DFILES=${TSG_GQA_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_GQA_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal grouped-query attention kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gqa_attn.mm "${TSG_GQA_INC}")
+    set_source_files_properties(tsg_metal_gqa_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GQA_INC}")
+    # A graph's ggml nodes and TensorSharp's kernels in shared command buffers.
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_stream.mm)
+    set_source_files_properties(tsg_metal_stream.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    set_source_files_properties(tsg_metal_w4a8.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_W4A8_INC}")
     # A diffusion transformer's per-segment modulation and gated residual (tsg_metal_dit_segments.mm): a small library of its
     # own, compiled on first use in safe math.
     set(TSG_DITSEG_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_dit_segments.metal")
@@ -552,6 +576,8 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q4_expert_down.cu)
     # Row-invariant products of quantized matrices for verify windows and batched decode (tsg_rowinv.h).
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_rowinv.cu)
+    # Products of packed group-256 INT4 weights and int8 tokens on the int8 tensor cores (tsg_cuda_int4_groups.h).
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_int4_groups.cu)
     # ggml-cuda's graph table as ggml-cuda sees it (its directory alone defines GGML_CUDA_USE_GRAPHS; GGML_CUDA_GRAPHS is on).
     set_source_files_properties(tsg_cuda_graph_keys.cu PROPERTIES COMPILE_DEFINITIONS GGML_CUDA_USE_GRAPHS)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_decode_attention.cu)

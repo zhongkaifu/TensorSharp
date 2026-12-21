@@ -26,6 +26,7 @@
 #include "tsg_file_reads.h"
 #include "tsg_load_page_cache.h"
 #include "ggml_h3_weight_upload.h"
+#include "tsg_int4_groups.h"
 #if defined(TSG_GGML_USE_CUDA)
 #include "ggml_ops_dit_offload.h"
 #endif
@@ -37,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -71,7 +73,9 @@ namespace tsg
 // One weight TSGgml_PreloadWeightFiles makes resident: the key of its device copy (as a graph's WEIGHT leaf binds it:
 // its host bytes, or a quantized weight's opaque cache key), its host bytes, their count, the ggml type and extents, the
 // device slot (rank) that holds it, and where the bytes are in the model files (`path` indexes the call's paths; -1:
-// copied from `host` itself, a weight no file holds as is).
+// copied from `host` itself, a weight no file holds as is). `packed`: its graphs read it as the packed copy of an INT4 matrix
+// in groups of 256 alone (tsg_int4_groups.h), so that copy is made in the weight's place where the device's kernels and the
+// matrix are such ones.
 struct TSGgmlFileWeight
 {
     void* key;
@@ -83,8 +87,10 @@ struct TSGgmlFileWeight
     std::int32_t rank;
     std::int32_t path;
     std::int64_t offset;
+    std::int32_t packed;
+    std::int32_t reserved;
 };
-static_assert(sizeof(TSGgmlFileWeight) == 80, "TSGgmlFileWeight must match the managed layout");
+static_assert(sizeof(TSGgmlFileWeight) == 88, "TSGgmlFileWeight must match the managed layout");
 
 // One piece of a weight TSGgml_PreloadWeightFilePieces assembles on its device (a weight whose `path` is -2): `length` bytes
 // land at `tensor_offset` of weight `item`'s device copy, read from file `path` at `file_offset`, contiguous
@@ -116,6 +122,54 @@ namespace
         ggml_tensor* tensor;
         const TSGgmlFileWeight* weight;
         std::size_t bytes;
+        int packing = -1;   // the Packing whose device bytes it goes to; -1: its tensor is bound
+    };
+
+    // Device memory for the bytes of weights that are packed once they are all there: a weight takes a buffer with its first
+    // write and gives it back after its last. The readers work through contiguous runs of the file, so there are about as many
+    // at a time as readers.
+    class PackingMemory
+    {
+    public:
+        ~PackingMemory() { for (const auto& [rank, buffer] : free_) ggml_backend_buffer_free(buffer); }
+
+        // For `tensor` on `rank`, the active one: with the padding its backend puts behind a quantized matrix's rows.
+        ggml_backend_buffer_t take(int rank, const ggml_tensor* tensor)
+        {
+            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(g_backend);
+            const std::size_t bytes = ggml_backend_buft_get_alloc_size(buft, tensor);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (std::size_t i = 0; i < free_.size(); i++)
+                {
+                    const std::size_t size = ggml_backend_buffer_get_size(free_[i].second);
+                    if (free_[i].first != rank || size < bytes || size > 2 * bytes) continue;
+                    ggml_backend_buffer_t buffer = free_[i].second;
+                    free_.erase(free_.begin() + static_cast<std::ptrdiff_t>(i));
+                    return buffer;
+                }
+            }
+            return ggml_backend_buft_alloc_buffer(buft, bytes);
+        }
+
+        void give(int rank, ggml_backend_buffer_t buffer)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            free_.emplace_back(rank, buffer);
+        }
+
+    private:
+        std::mutex mutex_;
+        std::vector<std::pair<int, ggml_backend_buffer_t>> free_;
+    };
+
+    // A weight on its way to its packed copy.
+    struct Packing
+    {
+        std::mutex mutex;
+        ggml_backend_buffer_t buffer = nullptr;   // where its bytes go until they are packed
+        std::atomic<std::size_t> left{0};         // bytes not written yet
+        ~Packing() { if (buffer != nullptr) ggml_backend_buffer_free(buffer); }
     };
 
     struct Job
@@ -137,7 +191,7 @@ namespace
         return (rows - 1) * static_cast<std::uint64_t>(p.source_row) + static_cast<std::uint64_t>(p.row_bytes);
     }
 
-    // Device copies bound and not yet written, on their own ranks: dropped unless the upload completes.
+    // Device copies bound and not yet written (or packed), on their own ranks: dropped unless the upload completes.
     struct PendingCopies
     {
         std::vector<std::pair<int, void*>> keys;
@@ -265,6 +319,8 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
         const auto bind_begin = std::chrono::steady_clock::now();
         std::vector<Upload> uploads;
         PendingCopies pending;
+        PackingMemory packing_memory;
+        std::deque<Packing> packings;
         std::vector<bool> ranks(static_cast<std::size_t>(devices), false);
         std::vector<ggml_tensor*> tensors(static_cast<std::size_t>(count), nullptr);
         for (int i = 0; i < count; i++)
@@ -331,6 +387,15 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
         // alone and every weight under a device-copy budget take the per-weight bind below; so does a run whose buffer
         // could not be allocated (that bind says whether the device is out of memory).
         std::vector<bool> fresh(static_cast<std::size_t>(count), false);
+        // Weights that go to the device as packed INT4 copies: their Q4_K bytes are bound nowhere.
+        std::vector<bool> packed(static_cast<std::size_t>(count), false);
+        for (int i = 0; i < count; i++)
+        {
+            const TSGgmlFileWeight& w = items[i];
+            if (w.packed == 0 || w.nd > 2) continue;
+            ScopedRank scoped(w.rank);
+            packed[static_cast<std::size_t>(i)] = int4_groups_takes_device_bytes(g_backend, w.type, w.ne[0], w.nd > 1 ? w.ne[1] : 1);
+        }
         int shared_buffers = 0;
         for (int r = 0; r < devices; r++)
         {
@@ -351,7 +416,8 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
             {
                 std::lock_guard<std::mutex> preloaded(g_preloaded_buffer_cache_mutex);
                 for (int i = 0; i < count; i++)
-                    if (items[i].rank == r && g_preloaded_buffer_cache.count(items[i].key) == 0) candidates.push_back(i);
+                    if (items[i].rank == r && !packed[static_cast<std::size_t>(i)] && g_preloaded_buffer_cache.count(items[i].key) == 0)
+                        candidates.push_back(i);
             }
             std::vector<Group> groups;
             {
@@ -408,6 +474,15 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
             const TSGgmlFileWeight& w = items[i];
             ggml_tensor* t = tensors[static_cast<std::size_t>(i)];
             const std::size_t bytes = ggml_nbytes(t);
+            if (packed[static_cast<std::size_t>(i)])
+            {
+                packings.emplace_back();
+                packings.back().left.store(bytes, std::memory_order_relaxed);
+                uploads.push_back({ t, &w, bytes, static_cast<int>(packings.size()) - 1 });
+                pending.keys.emplace_back(w.rank, w.key);
+                if (resident != nullptr) resident[i] = 1;
+                continue;
+            }
             ScopedRank scoped(w.rank);
             bool needs = false;
             if (!try_bind_cached_tensor(g_backend, ggml_backend_get_device(g_backend), t, w.key, bytes, needs,
@@ -441,6 +516,49 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
             pending.keys.emplace_back(w.rank, w.key);
             uploads.push_back({ t, &w, bytes });
         }
+        // `length` bytes at `offset` of upload `u`'s weight. A weight to be packed is, by the writer of its last bytes; one that
+        // turns out not to be all groups of 256 (or has no room for the copy beside its bytes) is bound as it is, from them.
+        auto write = [&](std::size_t u, const void* from, std::size_t offset, std::size_t length)
+        {
+            Upload& up = uploads[u];
+            if (up.packing < 0)
+            {
+                ggml_backend_tensor_set(up.tensor, from, offset, length);
+                return;
+            }
+            const TSGgmlFileWeight& w = *up.weight;
+            const std::string which = std::string(name) + ": weight " + std::to_string(up.weight - items);
+            ScopedRank scoped(w.rank);
+            Packing& p = packings[static_cast<std::size_t>(up.packing)];
+            {
+                std::lock_guard<std::mutex> lock(p.mutex);
+                if (p.buffer == nullptr)
+                {
+                    p.buffer = packing_memory.take(w.rank, up.tensor);
+                    if (p.buffer == nullptr
+                        || ggml_backend_tensor_alloc(p.buffer, up.tensor, ggml_backend_buffer_get_base(p.buffer)) != GGML_STATUS_SUCCESS)
+                        throw std::runtime_error(which + ": its device (slot " + std::to_string(w.rank) + ") could not allocate " +
+                            std::to_string(up.bytes) + " bytes to pack it (out of device memory)");
+                }
+            }
+            ggml_backend_tensor_set(up.tensor, from, offset, length);
+            if (p.left.fetch_sub(length, std::memory_order_acq_rel) != length) return;
+            if (!int4_groups_from_device_bytes(g_backend, w.key, w.ne[0], w.nd > 1 ? w.ne[1] : 1, up.tensor->data))
+            {
+                ggml_tensor bound = *up.tensor;
+                bound.buffer = nullptr;
+                bound.data = nullptr;
+                bool needs = false;
+                if (!try_bind_cached_tensor(g_backend, ggml_backend_get_device(g_backend), &bound, w.key, up.bytes, needs,
+                        GGML_BACKEND_BUFFER_USAGE_WEIGHTS))
+                    throw std::runtime_error(which + ": its device (slot " + std::to_string(w.rank) + ") could not allocate " +
+                        std::to_string(up.bytes) + " bytes for it (out of device memory)");
+                ggml_backend_tensor_copy(up.tensor, &bound);
+            }
+            std::lock_guard<std::mutex> lock(p.mutex);
+            packing_memory.give(w.rank, p.buffer);
+            p.buffer = nullptr;
+        };
         const double bind_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - bind_begin).count();
 
         std::vector<Job> jobs;
@@ -562,20 +680,18 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
                                 const unsigned char* from = staging.data() + (static_cast<std::uint64_t>(p.file_offset) - j.file_offset);
                                 if (p.source_row == 0)
                                 {
-                                    ggml_backend_tensor_set(uploads[u].tensor, from, static_cast<std::size_t>(p.tensor_offset),
-                                        static_cast<std::size_t>(p.length));
+                                    write(u, from, static_cast<std::size_t>(p.tensor_offset), static_cast<std::size_t>(p.length));
                                     continue;
                                 }
                                 const std::size_t rows = static_cast<std::size_t>(p.length / p.row_bytes);
                                 const std::size_t row = static_cast<std::size_t>(p.row_bytes), stride = static_cast<std::size_t>(p.source_row);
                                 if (compact.size() < static_cast<std::size_t>(p.length)) compact.resize(static_cast<std::size_t>(p.length));
                                 for (std::size_t r = 0; r < rows; r++) std::memcpy(compact.data() + r * row, from + r * stride, row);
-                                ggml_backend_tensor_set(uploads[u].tensor, compact.data(), static_cast<std::size_t>(p.tensor_offset),
-                                    static_cast<std::size_t>(p.length));
+                                write(u, compact.data(), static_cast<std::size_t>(p.tensor_offset), static_cast<std::size_t>(p.length));
                             }
                         }
                         else
-                            ggml_backend_tensor_set(uploads[j.upload].tensor, staging.data(), j.tensor_offset, j.length);
+                            write(j.upload, staging.data(), j.tensor_offset, j.length);
 #if defined(__linux__)
                         if (drop.drop)
                             posix_fadvise(fileno(f), static_cast<off_t>(j.file_offset), static_cast<off_t>(j.length), POSIX_FADV_DONTNEED);
@@ -610,7 +726,7 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
                 if (uploads[u].weight->path == -1) host_uploads.push_back(u);
             if (host_uploads.size() <= 1)
             {
-                for (std::size_t u : host_uploads) ggml_backend_tensor_set(uploads[u].tensor, uploads[u].weight->host, 0, uploads[u].bytes);
+                for (std::size_t u : host_uploads) write(u, uploads[u].weight->host, 0, uploads[u].bytes);
             }
             else
             {
@@ -628,8 +744,8 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
                         {
                             for (std::size_t i; !failed.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < host_uploads.size();)
                             {
-                                const Upload& u = uploads[host_uploads[i]];
-                                ggml_backend_tensor_set(u.tensor, u.weight->host, 0, u.bytes);
+                                const std::size_t u = host_uploads[i];
+                                write(u, uploads[u].weight->host, 0, uploads[u].bytes);
                             }
                         }
                         catch (const std::exception& ex)
@@ -668,10 +784,12 @@ static int preload_weight_files(const TSGgmlFileWeight* items, int count, const 
         const double gib = static_cast<double>(file_bytes + copy_bytes) / static_cast<double>(std::uint64_t{1} << 30);
         if (!uploads.empty())
         {
-            std::fprintf(stderr, "[%s] %zu weights bound in %.2fs (%d shared device buffers), %.1f GiB written to the devices "
+            char repacked[64] = "";
+            if (!packings.empty()) std::snprintf(repacked, sizeof(repacked), ", %zu packed there as INT4 groups", packings.size());
+            std::fprintf(stderr, "[%s] %zu weights bound in %.2fs (%d shared device buffers%s), %.1f GiB written to the devices "
                 "from the model files in %.1fs (%.1f GiB/s, %d readers); their page cache %s (%.1f GiB uploaded + %.1f GiB "
                 "host-mapped + 8 GiB headroom %s the %.1f GiB host allowance)\n", name, uploads.size(), bind_seconds,
-                shared_buffers, gib, seconds, seconds > 0 ? gib / seconds : 0.0, jobs.empty() ? 0 : readers,
+                shared_buffers, repacked, gib, seconds, seconds > 0 ? gib / seconds : 0.0, jobs.empty() ? 0 : readers,
                 drop.drop ? "dropped" : "kept",
                 static_cast<double>(file_bytes) / static_cast<double>(std::uint64_t{1} << 30),
                 static_cast<double>(std::max<std::int64_t>(mapped_bytes, 0)) / static_cast<double>(std::uint64_t{1} << 30),

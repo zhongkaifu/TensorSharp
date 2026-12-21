@@ -1005,6 +1005,33 @@ Greedy text is identical between the two paths (Hy-MT2, Ministral, 96 tokens).
   routes' own products (`NetworkGraphSpeechFoundationTests.ExpertsAtAnyRouteCount*`). On an M5 Pro (Q8_0, 32 experts of
   2304 x 2304, 512 rows) 7 routes take 3.26 ms against 3.08 for 8 and 3 routes 1.83 ms against 1.89 for 4. Every other
   backend, the mat-vec path and the counts with kernels take one `ggml_mul_mat_id`.
+* **INT4 weights with INT8 activations on GGML (Metal, CUDA):** a checkpoint trained with INT4 weights in groups of 256 and
+  dynamic INT8 activations (Muse-Glimmer 1.5's INT4 release) reaches a GGUF as Q4_K whose 256-value blocks repeat one
+  scale and one offset eight times. `GroupedInt4` recognizes such a file, and the shared decoder marks its programs
+  `GraphProgram.TokenInt8Activations`: a program attribute, so any family and any executor may honour it. Where the backend has
+  kernels (`GraphCapabilities.TokenInt8Products`), the builder's `MatMul` lowering emits a node of TensorSharp's own
+  (`TSG_GRAPH_INT4_PRODUCT`) that reads a packed device copy of the weight (`tsg_int4_groups.h`: tiles of 32 rows, 135 bytes a
+  group instead of 144, in the order the kernels read them). The copy takes the weight's place: a leaf that only such products
+  read is neither bound nor uploaded. The activations take one INT8 scale for each 256 values, where the checkpoint was trained
+  with one a token: the sums are per group anyway, and perplexity over 5,888 tokens is that of unrounded activations (8.758
+  against 8.765; one scale a token 8.841, argmax agreement 97.7% against 93.1%). Every row count takes the route and a row's bits do not depend on the rows beside it, so a
+  verify window computes what one-token steps do. On ggml_cuda (`tsg_cuda_int4_groups.h`, sm_80 and newer) one tensor-core GEMM
+  serves one token and a prompt chunk alike, over a layout of its own (134 bytes a group); the tokens' codes are a node, the
+  products of one token tensor share a launch, and a gate and an up product under a SwiGLU are one node. The weight loader
+  (`GgmlWeightFile.Packed`) packs each matrix on the device as its bytes arrive, so no Q4_K copy stays; a tensor-parallel
+  rank's slices are uploaded as Q4_K and keep ggml-cuda's products. A matrix with one block of eight pairs, every other weight and every other
+  backend keep the products they had. `TS_GROUPED_INT4=0` turns the route off.
+* **Grouped-query attention on GGML (Metal):** ggml-metal's tensor-API attention gives each query head threadgroups of its own,
+  32 tokens each, and its kernel for fewer than 20 queries runs one query at a time: either way a cache that 16 query heads share
+  (Muse-Glimmer) is read 16 times over. The builder's `FlashAttnExt` lowering takes such an attention (128-wide heads, F16 cache,
+  at least 4 tokens and 1,024 cells, no sinks, bias or softcap) as a node of TensorSharp's own (`tsg_metal_gqa_attn.h`), whose
+  threadgroups hold the heads of one key/value head over 4 tokens, and which cuts the cache in shares where a verify window has
+  too few queries to fill the GPU. On an M5 Pro, Muse-Glimmer 1.5 30B: a 16-row verify behind 20K tokens 97 -> 72 ms, behind 5K
+  80 -> 68; Qwen3-VL 8B (4 heads a key/value head) prefills 12K tokens 3.4% faster. `TS_METAL_GQA_ATTENTION=0` turns it off.
+* **TensorSharp's own nodes on ggml_metal** (`QuantRound`, `PoolMax1d`, the vocabulary-wide `TopK`, the INT4 products, the grouped-query attention) run
+  between ggml's stretches in shared command buffers (`tsg_metal_stream.h`): ggml's nodes are encoded by ggml-metal's unchanged
+  op encoder on TensorSharp's command buffer, as ggml-metal's own graph compute does on its own. `TS_METAL_STREAM=0` submits
+  each stretch and kernel by itself.
 * **Diffusion-transformer regions on GGML (CUDA):** `AdaLnModulate`, `GatedResidual`, `TableRopeQkNorm` (the
   form that goes on through its attention), `LoraLinear` and a BF16/F16 `SwigluFfn` are served *inside* the
   graph in a program marked `WideTokenProducts`: the region becomes the DiT offload's `GGML_OP_CUSTOM` node

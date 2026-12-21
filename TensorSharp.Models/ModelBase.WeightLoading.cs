@@ -71,6 +71,10 @@ namespace TensorSharp.Models
             catch (Exception) { }
         }
 
+        /// <summary>The file's Q4_K matrices are INT4 weights in groups of 256 (<see cref="GroupedInt4"/>). Read with the weights:
+        /// some backends close the file once the devices hold them.</summary>
+        private protected bool GroupedInt4File { get; private set; }
+
         protected void LoadWeights()
         {
             // Parallel page-cache warm-up first: everything below (serial
@@ -80,6 +84,7 @@ namespace TensorSharp.Models
             ReadBonsaiMetadata();
             _gguf.PrefaultFileCache(info => ShouldLoadWeight(info) && ShouldPrefaultWeight(info),
                 ShouldPrefaultWeightWhenConstrained, logProgress: true);
+            GroupedInt4File = GroupedInt4.AllMatricesOf(_gguf);
             Console.Write("Loading model weights...");
             var (countF32, countQuant, totalQuantBytes, totalF32Bytes, mappedQuantBytes) = LoadTensorsFrom(_gguf);
             Console.WriteLine($" done ({countF32} F32 tensors, {countQuant} quantized tensors)");
@@ -647,7 +652,7 @@ namespace TensorSharp.Models
                         filePaths.Add(path);
                     }
                     fileWeights.Add(new GgmlWeightFile(cacheKey, qw.Data, qw.RawBytes, qw.GgmlType, qw.Ne0, qw.Ne1, 1,
-                        LayerSplitDegree > 1 ? activeRank : 0, pathIndex, offset));
+                        LayerSplitDegree > 1 ? activeRank : 0, pathIndex, offset, ReadsPackedInt4(weightName, qw)));
                     fileNames.Add(weightName);
                     continue;
                 }
@@ -709,6 +714,11 @@ namespace TensorSharp.Models
         /// family calls after its plan with the weights the plan places (one batch takes every weight: its readers run the
         /// whole load's file ranges in file order, and the page-cache rule judges the whole load).</summary>
         private protected virtual bool DefersWeightFileUpload => false;
+
+        /// <summary>Whether the family's graphs read this weight only in products that take INT8 activations a token
+        /// (<see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>): the upload then makes the packed copy those read
+        /// (<see cref="GgmlWeightFile.Packed"/>) in place of the file's bytes.</summary>
+        private protected virtual bool ReadsPackedInt4(string weightName, QuantizedWeight weight) => false;
 
         /// <summary>The bytes the deferred file weights will take on device slot <paramref name="rank"/> (0 when none wait).</summary>
         private protected long DeferredWeightFileBytes(int rank)

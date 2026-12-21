@@ -357,6 +357,9 @@ TensorSharp.Server.Host --config config/gemma-4-26b-a4b.json
 | [`qwen3.8-27b-cuda-dflash2.json`](qwen3.8-27b-cuda-dflash2.json) | Qwen3.8-27B (UD-IQ3_XXS) + vision + DFlash2 Q4_K_M drafter | Multimodal LLM on NVIDIA (`ggml_cuda`), speculative decoding: 155-178 tok/s long-generation decode (89-96 plain), 168-192 for four requests at once on an RTX 5090 |
 | [`qwen4-35b-a3b.json`](qwen4-35b-a3b.json) | Qwen4-35B-A3B (UD-Q4_K_XL, two shards) + vision + DFlash2 Q8_0 | Multimodal MoE LLM on Apple Silicon (`ggml_metal`) for a 48 GB Mac. Plain decode measured 54-56 tok/s after a 512-token prompt, with 2.4-2.5 s TTFT at 4K on an M5 Pro. The 11.5 GB n-gram table (shard 2) is read from the SSD on demand |
 | [`qwen4-35b-a3b-cuda.json`](qwen4-35b-a3b-cuda.json) | Qwen4-35B-A3B (UD-IQ4_XS, two shards) + vision | Multimodal MoE LLM on NVIDIA (`ggml_cuda`). Plain decode on one RTX A5000 (24 GB) measured 104 tok/s after a 512-token prompt and 465 tok/s for 16 streams. Add [`local/qwen4-35b-a3b-cuda-dflash2.json`](local/qwen4-35b-a3b-cuda-dflash2.json) as a second config for concurrent DFlash2 text generation |
+| [`muse-glimmer-1.5-30b.json`](muse-glimmer-1.5-30b.json) | Muse-Glimmer 1.5 30B (the publisher's INT4 weights as Q4_K) + image and video projector + DFlash 2 drafter | Multimodal LLM on NVIDIA (`ggml_cuda`) and, with `--backend ggml_metal`, on Apple Silicon. Server decode over six kinds of prompt: 114 tok/s on an RTX A5000 (44 plain), 45 tok/s on an M5 Pro (19 plain). [Comparison with muse-inference and llama.cpp](../docs/perf/muse-glimmer-1.5-comparison.md) |
+| [`muse-glimmer-30b.json`](muse-glimmer-30b.json) | Muse-Glimmer 30B (UD-Q4_K_XL) + vision + DFlash drafter | Multimodal LLM (`ggml_cuda`) |
+| [`muse-glimmer-30b-iq2xxs.json`](muse-glimmer-30b-iq2xxs.json) | Muse-Glimmer 30B (UD-IQ2_XXS) + vision + DFlash drafter | The same, smaller (`ggml_metal`) |
 | [`gemma-4-e4b.json`](gemma-4-e4b.json) | Gemma-4 E4B **uncensored** (TrevorJS's community build, Q8_0) + stock unsloth vision projector + AtomicChat MTP draft | Multimodal LLM |
 | [`gemma-4-12b.json`](gemma-4-12b.json) | Gemma-4 12B (QAT) + vision + MTP draft | Multimodal LLM |
 | [`gemma-4-26b-a4b.json`](gemma-4-26b-a4b.json) | Gemma-4 26B-A4B (MoE) + vision + MTP draft | Multimodal MoE LLM |
@@ -368,7 +371,7 @@ TensorSharp.Server.Host --config config/gemma-4-26b-a4b.json
 | [`diffusiongemma-26b-a4b-q4.json`](diffusiongemma-26b-a4b-q4.json) | DiffusionGemma 26B-A4B (Q4_K_M) | Text diffusion + image input (CLI/server); auto-downloads the vision shard |
 | [`diffusiongemma-26b-a4b-q3.json`](diffusiongemma-26b-a4b-q3.json) | DiffusionGemma 26B-A4B (Q3_K_M) | Text diffusion + image input, smaller; shares the Q4 vision shard |
 
-For the agent-enabled counterparts of three of these models, plus Qwen3.8-27B — skills,
+For the agent-enabled counterparts of some of these models, plus Qwen3.8-27B — skills,
 code execution, network and package installs switched on — see
 [Agent configs](#agent-configs) below.
 
@@ -704,6 +707,7 @@ TensorSharp.Server.Host --config config/agent-qwen3.8-27b.json
 | [`agent-qwen3.8-27b.json`](agent-qwen3.8-27b.json) | Qwen3.8-27B (UD-Q4_K_XL, 16.4 GB) | Off — the embedded NextN head measured only ~1.04× |
 | [`agent-qwen3.6-35b-a3b.json`](agent-qwen3.6-35b-a3b.json) | Qwen3.6-35B-A3B MoE (UD-IQ2_XXS, 11 GB) | Off — MTP measured **2× slower** on this MoE |
 | [`agent-qwen4-35b-a3b.json`](agent-qwen4-35b-a3b.json) | Qwen4-35B-A3B MoE (UD-Q4_K_XL, 36.2 GB in two shards, for a 48 GB Mac) | Optional DFlash2 Q8_0 download, shared with the service presets. The runtime uses up to four proposals with a 0.35 cumulative confidence gate. Pass `--no-spec` to skip the configured draft |
+| [`agent-muse-glimmer-1.5-30b.json`](agent-muse-glimmer-1.5-30b.json) | Muse-Glimmer 1.5 30B (INT4 as Q4_K, 15.7 GB) + vision | **On** — the DFlash 2 drafter with the engine's own window; the engine parks it where it does not pay |
 | [`agent-gemma-4-12b.json`](agent-gemma-4-12b.json) | Gemma-4 12B (QAT UD-Q4_K_XL, 6.3 GB) | **On** — MTP draft head, auto window 7 |
 | [`agent-gemma-4-26b-a4b.json`](agent-gemma-4-26b-a4b.json) | Gemma-4 26B-A4B MoE (QAT UD-Q4_K_XL, 13.3 GB) | Off — no Metal MoE measurement exists yet |
 
@@ -730,12 +734,12 @@ Notes (the files repeat most of these as comments):
   (`algorithmic-art`). A path that does not exist is a fatal startup error.
   Command-line `--skills-dir` values replace the configured roots; repeat the flag
   to supply multiple roots. `TENSORSHARP_SKILLS` can also move the configured root.
-- **`"temperature"` must be pinned, or the two hosts disagree.** These GGUFs carry
-  `general.sampling.temp = 1.0`, which the CLI's chat path overlays onto any field
-  left unset while the server ignores it and falls to its built-in 0.8.
-  `--code-exec-temperature` cannot bridge that either: it rewrites a temperature
-  only while it still sits at that built-in 0.8. The same applies to
-  `"repeat-penalty"`, pinned to 1.0 here so every turn on both hosts matches.
+- **Pin `"temperature"` for a value of your own.** These GGUFs carry
+  `general.sampling.temp = 1.0`, which the CLI's chat and the server both use for any
+  field left unset. `--code-exec-temperature` does not lower it: it rewrites a
+  temperature only while it sits at the hosts' built-in 0.8. The Muse-Glimmer 1.5
+  config pins nothing, because the file's values are the ones its publisher recommends.
+  The others pin `"repeat-penalty"` to 1.0, so no default brings a penalty back.
 - **`--max-tokens` is the generation cap, never the context window**, and it also
   sizes the up-front KV reservation. The window is `"max-context"` (the
   `--max-context` flag; `MAX_CONTEXT` in the `"environment"` block or the shell means
@@ -759,7 +763,7 @@ Notes (the files repeat most of these as comments):
 One more behaviour the files do not mention: **on the server these models can also
 delegate to sub-agents.** Delegation is on by default in the Web UI's chat, and for an
 API request that sends `"multi_agent": true`, for every family that renders tool
-declarations, which includes all four models here.
+declarations, which includes every model here.
 The model decides whether to spawn a helper, and helpers are read-only (only a
 `worker` helper gets write tools, and only with `--agents-allow-worker-tools`); add
 `"no-multi-agent": true` to turn delegation off. The CLI has no sub-agents, and no
