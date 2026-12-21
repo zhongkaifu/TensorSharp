@@ -161,6 +161,15 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException("ggml graph RowSteps failed: " + GgmlBasicOps.LastNativeError());
         }
 
+        /// <summary>The program's products of group-256 INT4 weights take int8 activations a token
+        /// (<see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>), where the backend has kernels for them. Before the
+        /// first node.</summary>
+        public void MarkTokenInt8Activations()
+        {
+            if (GgmlNative.TSGgml_GraphTokenInt8Activations(Handle, 1) == 0)
+                throw new InvalidOperationException("ggml graph TokenInt8Activations failed: " + GgmlBasicOps.LastNativeError());
+        }
+
         /// <summary>Nodes emitted so far.</summary>
         public int NodeCount { get; private set; }
 
@@ -609,6 +618,10 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GraphRowSteps(IntPtr graph, int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphTokenInt8Activations(IntPtr graph, int on);
 
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

@@ -509,6 +509,16 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding the TensorSharp Metal int8 product kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_w8a8.mm "${TSG_W8A8_INC}")
     set_source_files_properties(tsg_metal_w8a8.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_W8A8_INC}")
+    # Products of group-256 INT4 weights and int8 tokens on the tensor API (tsg_metal_w4a8.mm): a library of its own too.
+    set(TSG_W4A8_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_w4a8.metal")
+    set(TSG_W4A8_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_w4a8_source.inc")
+    add_custom_command(OUTPUT "${TSG_W4A8_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_W4A8_INC} -DVAR=kTsgW4a8Source -DMPP=1 -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_W4A8_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_W4A8_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding the TensorSharp Metal int8 x int4 product kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_w4a8.mm "${TSG_W4A8_INC}")
+    set_source_files_properties(tsg_metal_w4a8.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_W4A8_INC}")
     # A diffusion transformer's per-segment modulation and gated residual (tsg_metal_dit_segments.mm): a small library of its
     # own, compiled on first use in safe math.
     set(TSG_DITSEG_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_dit_segments.metal")

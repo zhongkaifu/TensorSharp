@@ -719,6 +719,16 @@ namespace TensorSharp.Graph
         /// the signature.</summary>
         public bool RowSteps { get; init; }
 
+        /// <summary>
+        /// The program's products of INT4 weights quantized in groups of 256 (a <see cref="GraphFormat.Q4_K"/> matrix whose
+        /// blocks each hold one scale and one offset) round each token's activations to INT8 against that token's own peak:
+        /// the arithmetic a group-256 INT4 checkpoint with dynamic per-token INT8 activations is trained with
+        /// (<see cref="GraphProgramBuilder.MarkTokenInt8Activations"/>). An executor with INT8 x INT4 kernels for a product's
+        /// shape runs it so; every other product, weight and executor runs as stored (their own activation rounding is finer
+        /// or none). Part of the signature.
+        /// </summary>
+        public bool TokenInt8Activations { get; init; }
+
         /// <summary>The tuning a <see cref="WideTokenProducts"/> program's family measured for it, as a backend-neutral key
         /// (<see cref="GraphWideTokenProfile"/>; part of the signature), or null: each backend's defaults. What it means on a
         /// backend is that backend's lowering policy, not the IR's.</summary>
@@ -833,6 +843,22 @@ namespace TensorSharp.Graph
 
         /// <summary>Whether <see cref="MarkRowSteps"/> was called.</summary>
         public bool RowSteps => _rowSteps;
+
+        /// <summary>The program will carry <see cref="GraphProgram.TokenInt8Activations"/>. Part of the signature; before any
+        /// entry, as <see cref="MarkWideTokenProducts"/>.</summary>
+        public void MarkTokenInt8Activations()
+        {
+            if (NodeCount != 0 || _outputs.Count != 0)
+                throw new InvalidOperationException("TokenInt8Activations is a program attribute: mark it before the first entry.");
+            if (_tokenInt8Activations) return;
+            _tokenInt8Activations = true;
+            Mix(16);
+        }
+
+        /// <summary>Whether <see cref="MarkTokenInt8Activations"/> was called.</summary>
+        public bool TokenInt8Activations => _tokenInt8Activations;
+
+        private bool _tokenInt8Activations;
 
         public bool Recording => _entries != null;
 
@@ -993,6 +1019,7 @@ namespace TensorSharp.Graph
                 WideTokenProfile = _profile,
                 DeviceOutputs = _deviceOutputs,
                 RowSteps = _rowSteps,
+                TokenInt8Activations = _tokenInt8Activations,
             };
         }
     }

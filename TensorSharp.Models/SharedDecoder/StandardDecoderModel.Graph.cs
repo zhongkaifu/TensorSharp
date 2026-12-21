@@ -1871,6 +1871,12 @@ namespace TensorSharp.Models
             return true;
         }
 
+        /// <summary>The model's Q4_K matrices are INT4 weights in groups of 256 (<see cref="GroupedInt4"/>), so its steps carry
+        /// <see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>.</summary>
+        internal bool GroupedInt4Weights => _groupedInt4Weights ??= GroupedInt4.AllMatricesOf(_gguf);
+
+        private bool? _groupedInt4Weights;
+
         private bool TryRunGraphStep(Tensor hidden, Slot[] slots, int[] first, int[] counts, int[] starts,
             GraphRequest request, out GraphResult result)
         {
@@ -5889,6 +5895,8 @@ namespace TensorSharp.Models
                 if (model._backend == BackendType.GgmlCuda && model.GgmlCudaBackendFusions) MarkBackendFusions();
                 // A decode step or verify window under the row-invariant steps (GraphRequest.RowSteps).
                 if (model._tracingRowSteps) MarkRowSteps();
+                // INT4 weights quantized in groups of 256 take the INT8 activations they were trained with.
+                if (model.GroupedInt4Weights) MarkTokenInt8Activations();
                 RecurrentSnapshots = snapshots;
                 _m = model;
                 _record = record;
