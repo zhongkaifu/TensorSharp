@@ -312,6 +312,26 @@ namespace InferenceWeb.Tests
         }
 
         [Fact]
+        public void Wan22CudaDecodeFitsTwoBandsOnA24GiBCard()
+        {
+            long budget = WanVae.DecodePixelBudget(24L << 30, cuda22: true);
+            var starts = WanVaeBase.PlanBands(44, 1280, 16, budget, out int bandLat);
+            Assert.Equal(new[] { 0, 18 }, starts);
+            Assert.Equal(26, bandLat);
+            Assert.True(1280L * bandLat * 16 <= budget);
+        }
+
+        [Theory]
+        [InlineData(16, 832, 480, true)]
+        [InlineData(40, 1280, 704, true)]
+        [InlineData(24, 1280, 704, false)]
+        public void VaeDecodeRetainsWholePlaneWhenItFits(int freeGiB, int width, int height, bool cuda22)
+        {
+            long budget = WanVae.DecodePixelBudget((long)freeGiB << 30, cuda22);
+            Assert.Null(WanVaeBase.PlanBands(height / 16, width, 16, budget, out _));
+        }
+
+        [Fact]
         public void VaeSkipsTilingWhenThePlaneFitsWhole()
         {
             // 832x480 on the TI2V VAE is 30 latent rows — under the budget, one graph.

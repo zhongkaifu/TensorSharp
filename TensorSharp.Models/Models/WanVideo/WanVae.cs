@@ -149,25 +149,39 @@ namespace TensorSharp.Models.WanVideo
         /// latent rows than the plane has, plus a band buffer alongside the canvas.
         /// Measured at 1088x832x121f on an M5 Pro, decoding the plane whole is both
         /// FASTER and LIGHTER than two bands — 565 s vs 655 s, peak RSS 4.85 vs
-        /// 5.37 GB. So scale the threshold with the memory actually available
-        /// instead of pinning it at a 16 GB card's budget; the constant is anchored
-        /// so that ~16 GB free reproduces the historical 640 kpx.
+        /// 5.37 GB. Recheck free memory on each decode since a resident VAE may
+        /// share the device with different workloads between requests. Wan 2.2
+        /// on CUDA needs a larger per-pixel allowance. Other paths retain the
+        /// historical 640 kpx budget at 16 GiB free.
         /// </summary>
-        protected override long TilePixelThreshold => _tileThreshold ??= ResolveTileThreshold();
+        protected override long TilePixelThreshold => ResolveTileThreshold();
 
-        private long? _tileThreshold;
-
-        private static long ResolveTileThreshold()
+        private long ResolveTileThreshold()
         {
-            const long Anchor = 640_000;                 // px, the previous fixed value
-            const long AnchorFreeBytes = 16L << 30;      // the card size it was chosen for
             try
             {
                 if (GgmlBasicOps.TryGetDeviceMemoryInfo(out long freeBytes, out _) && freeBytes > 0)
-                    return Math.Max(Anchor / 4, (long)((double)freeBytes / AnchorFreeBytes * Anchor));
+                {
+                    // EnsureAvailable pins this process-wide setting before the first decode.
+                    bool cuda22 = Version == 2 && ProcessSettings.TryGet("ggml.backend", out string backend, out _)
+                        && backend == nameof(GgmlBackendType.Cuda);
+                    return DecodePixelBudget(freeBytes, cuda22);
+                }
             }
             catch (DllNotFoundException) { /* managed-only host */ }
-            return Anchor;
+            return 640_000;
+        }
+
+        internal static long DecodePixelBudget(long freeBytes, bool cuda22)
+        {
+            // A 1280x704 Wan 2.2 decode on ggml_cuda (A5000, ggml 1.3.0) requested
+            // 23,827.59 MiB for the graph alone, about 27 KiB per output pixel.
+            // Leave room for the weights, CUDA workspace and allocation overhead.
+            const long minPixels = 160_000;
+            if (cuda22)
+                return Math.Max(minPixels, (freeBytes - (1L << 30)) / (36L << 10));
+
+            return Math.Max(minPixels, (long)((double)freeBytes / (16L << 30) * 640_000));
         }
 
         private IntPtr Reg(float[] data)
