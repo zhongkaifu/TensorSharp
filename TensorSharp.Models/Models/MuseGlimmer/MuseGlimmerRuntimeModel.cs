@@ -9,6 +9,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 
+using TensorSharp.Runtime;
+
 namespace TensorSharp.Models
 {
     /// <summary>
@@ -63,7 +65,11 @@ namespace TensorSharp.Models
             : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree)
         {
             string arch = _gguf.GetString("general.architecture") ?? "muse-glimmer";
-            Config = new ModelConfig { Architecture = arch };
+            // 1.5 is 1.0's network under another chat protocol: the file's keys keep their prefix, the label selects the
+            // protocol (rendering, reply parsing, reasoning levels, video).
+            bool release15 = ChatProtocolRegistry.IsMuseGlimmer15Template(_gguf.GetString("tokenizer.chat_template"));
+            MetadataArchitecture = arch;
+            Config = new ModelConfig { Architecture = release15 ? ChatProtocolRegistry.MuseGlimmer15 : arch };
             ParseBaseConfig();
             int layers = Config.NumLayers;
 
@@ -84,7 +90,7 @@ namespace TensorSharp.Models
             ParseTokenizer();
 
             int sliding = _isSwa.Count(s => s);
-            Console.WriteLine($"Model: {arch} (shared decoder runtime), Layers={layers} ({sliding} sliding-window, {layers - sliding} full NoPE), " +
+            Console.WriteLine($"Model: {Config.Architecture} (shared decoder runtime), Layers={layers} ({sliding} sliding-window, {layers - sliding} full NoPE), " +
                 $"Hidden={Config.HiddenSize}, Heads={Config.NumHeads}, KVHeads={Config.NumKVHeads}, HeadDim={_headDim}, FFN={Config.IntermediateSize}, Vocab={Config.VocabSize}");
             Console.WriteLine($"  RoPE (NORM, after QK-norm, sliding-window layers only) base={Config.RopeBase} scale={Config.RopeScale} dims={ropeDims}; " +
                 $"window={_window}; LogitScale={_logitScale}; Softcap={_softcap}; post-norm eps={PostNormEpsilon}");

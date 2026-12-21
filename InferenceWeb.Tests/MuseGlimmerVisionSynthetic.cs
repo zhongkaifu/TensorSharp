@@ -23,14 +23,18 @@ internal static class MuseGlimmerVisionSynthetic
 
     /// <summary>Write the mmproj to <paramref name="path"/>; <paramref name="projection"/> is the language model's width it
     /// feeds (<c>clip.vision.projection_dim</c>).</summary>
-    internal static string Write(string path, int projection = 48, SyntheticGguf.GgmlType products = SyntheticGguf.GgmlType.Q8_0)
+    internal static string Write(string path, int projection = 48, SyntheticGguf.GgmlType products = SyntheticGguf.GgmlType.Q8_0,
+        PatchKernels kernels = PatchKernels.Release10)
     {
         s_products = products;
         var kv = new List<SyntheticGguf.Kv>
         {
             new SyntheticGguf.Str { Key = "general.architecture", V = "clip" },
             new SyntheticGguf.Bool { Key = "clip.has_vision_encoder", V = true },
-            new SyntheticGguf.Str { Key = "clip.projector_type", V = "muse-glimmer" },
+            // 1.5's mmproj names its projector under the vision prefix, 1.0's without it.
+            kernels is PatchKernels.Release10 or PatchKernels.Release10Summed
+                ? new SyntheticGguf.Str { Key = "clip.projector_type", V = "muse-glimmer" }
+                : new SyntheticGguf.Str { Key = "clip.vision.projector_type", V = "muse-glimmer-1.5" },
             new SyntheticGguf.U32 { Key = "clip.vision.projection_dim", V = (uint)projection },
             new SyntheticGguf.U32 { Key = "clip.vision.image_size", V = (uint)(Side * Patch) },
             new SyntheticGguf.U32 { Key = "clip.vision.patch_size", V = Patch },
@@ -48,6 +52,13 @@ internal static class MuseGlimmerVisionSynthetic
             SyntheticGguf.Gen("v.patch_embd.weight", 0.08f, Patch, Patch, 3, Width),
             SyntheticGguf.Gen("v.position_embd.weight", 0.5f, Width, Side * Side),
         };
+        if (kernels != PatchKernels.Release10)
+        {
+            SyntheticGguf.Tensor first = t[0], second = SyntheticGguf.Gen("v.patch_embd.weight.1", 0.08f, Patch, Patch, 3, Width);
+            if (kernels == PatchKernels.Release15Swapped) (first.Data, second.Data) = (second.Data, first.Data);
+            if (kernels is PatchKernels.Release15 or PatchKernels.Release15Swapped) t.Add(second);
+            else for (int i = 0; i < first.Data.Length; i++) first.Data[i] += second.Data[i];
+        }
         Norm(t, "v.pre_ln");
         for (int l = 0; l < Layers; l++)
         {
@@ -70,6 +81,25 @@ internal static class MuseGlimmerVisionSynthetic
         t.Add(Q8("mm.2.weight", 0.12f, AdapterWidth, projection));
         SyntheticGguf.Write(path, kv, t);
         return path;
+    }
+
+    /// <summary>The projector release and how its patch embedding stores the two temporal slabs.</summary>
+    internal enum PatchKernels
+    {
+        /// <summary>1.0's projector, one kernel.</summary>
+        Release10,
+
+        /// <summary>1.0's projector over the sum of <see cref="Release15"/>'s two kernels (what a still image sees of them).</summary>
+        Release10Summed,
+
+        /// <summary>1.5's projector, a kernel a frame.</summary>
+        Release15,
+
+        /// <summary><see cref="Release15"/> with its two kernels exchanged.</summary>
+        Release15Swapped,
+
+        /// <summary>1.5's projector with the two kernels summed into one.</summary>
+        Release15Folded,
     }
 
     private static void Norm(List<SyntheticGguf.Tensor> t, string prefix)

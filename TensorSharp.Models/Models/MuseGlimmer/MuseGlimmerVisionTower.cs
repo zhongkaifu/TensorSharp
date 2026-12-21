@@ -35,6 +35,20 @@ namespace TensorSharp.Models
         /// pieces of the work (a caller holding its model's GPU lock yields it there).
         /// </summary>
         Tensor Encode(float[] pixels, int width, int height, Action betweenParts = null);
+
+        /// <summary>Whether the tower encodes video frame pairs (<see cref="EncodeFramePair"/>): Muse-Glimmer 1.5's does.</summary>
+        bool SupportsVideo => false;
+
+        /// <summary>The preprocessing of a video's frames, or null (<see cref="SupportsVideo"/>).</summary>
+        MuseGlimmerImageProcessor VideoProcessor => null;
+
+        /// <summary>
+        /// Encode two consecutive sampled video frames (each as <see cref="Encode"/>'s pixels, of one size whose sides are
+        /// multiples of patch * merge * the video pool) as one temporal patch: fewer rows than a still of that size, each the
+        /// average over the pool. A frame without a partner is passed twice.
+        /// </summary>
+        Tensor EncodeFramePair(float[] first, float[] second, int width, int height, Action betweenParts = null)
+            => throw new NotSupportedException("this vision tower encodes no video");
     }
 
     /// <summary>
@@ -54,6 +68,13 @@ namespace TensorSharp.Models
     /// <item>the patches back in raster order and each 2 x 2 block's four concatenated channel-outer (out[c * 4 + s]), then
     /// the adapter mm.0, erf-GELU, mm.1, erf-GELU, mm.2 (no biases).</item>
     /// </list>
+    /// <para>
+    /// Muse-Glimmer 1.5's projector (<c>muse-glimmer-1.5</c>, <see cref="Release15"/>) is the same network with three
+    /// differences (llama.cpp #35153, vLLM #75696): the position grid is read in the image's own order, not transposed; the
+    /// patch embedding keeps its two temporal slabs (<c>v.patch_embd.weight</c> and <c>.weight.1</c>; a still is both frames of
+    /// its pair, so it takes their sum, which 1.0's mmproj stores folded); and a video frame pair is averaged over 2 x 2
+    /// patches after <c>v.post_ln</c>, before the merge, so a frame's row covers 56 x 56 pixels (<see cref="VideoPool"/>).
+    /// </para>
     /// A large image runs as several programs over consecutive layer ranges when the caller can yield between them
     /// (<see cref="YieldPatches"/>). Calls are serialized per instance.
     /// </summary>
@@ -63,6 +84,13 @@ namespace TensorSharp.Models
         private const int SparseFactor = 4;
 
         private const string PatchKernel = "v.patch_embd.weight";
+
+        /// <summary>The patch embedding of a pair's second frame (1.5's mmproj; absent where the two are folded into one).</summary>
+        private const string SecondPatchKernel = "v.patch_embd.weight.1";
+
+        /// <summary>The projector types: Muse-Glimmer 1.0's (Muse Spark's too) and 1.5's.</summary>
+        internal const string Projector10 = "muse-glimmer", Projector15 = "muse-glimmer-1.5";
+
         private const string PositionTable = "v.position_embd.weight";
 
         /// <summary>Bytes the executors whose attention holds every score at once (the managed CPU, direct CUDA) may hold for one
@@ -158,6 +186,8 @@ namespace TensorSharp.Models
                 if (ownsFile) gguf.Dispose();
             }
             ImageProcessor = new MuseGlimmerImageProcessor(PatchSize, MergeSize, MaxTokens, _imageMean, _imageStd);
+            if (Release15)
+                VideoProcessor = new MuseGlimmerImageProcessor(PatchSize, MergeSize * VideoPool, MaxVideoFrameTokens, _imageMean, _imageStd);
         }
 
         private static GgufFile OpenGguf(string path)
@@ -173,6 +203,21 @@ namespace TensorSharp.Models
         public NetworkGraph Graph { get; }
 
         public MuseGlimmerImageProcessor ImageProcessor { get; }
+
+        /// <summary>The preprocessing of a video's frames (<see cref="EncodeFramePair"/>): a still's, over 56-pixel units and at
+        /// most <see cref="MaxVideoFrameTokens"/> of them. Null on a tower without video.</summary>
+        public MuseGlimmerImageProcessor VideoProcessor { get; }
+
+        /// <summary>The projector is Muse-Glimmer 1.5's.</summary>
+        public bool Release15 { get; private set; }
+
+        public bool SupportsVideo => Release15;
+
+        /// <summary>Side of the patch blocks a video frame's rows average (transformers' <c>video_compression_ratio</c> 4).</summary>
+        public const int VideoPool = 2;
+
+        /// <summary>Most rows a frame pair takes (the reference processor's <c>max_video_frame_tokens</c>).</summary>
+        public const int MaxVideoFrameTokens = 256;
 
         /// <summary>Tower width (<c>clip.vision.embedding_length</c>).</summary>
         public int EmbeddingLength { get; private set; }
@@ -230,8 +275,10 @@ namespace TensorSharp.Models
         private void ReadHyperparameters(GgufFile gguf)
         {
             string projector = gguf.GetString("clip.vision.projector_type") ?? gguf.GetString("clip.projector_type");
-            if (!string.Equals(projector, "muse-glimmer", StringComparison.Ordinal))
-                throw new NotSupportedException($"muse-glimmer vision: the mmproj's vision projector is '{projector ?? "(none)"}', not 'muse-glimmer'");
+            Release15 = string.Equals(projector, Projector15, StringComparison.Ordinal);
+            if (!Release15 && !string.Equals(projector, Projector10, StringComparison.Ordinal))
+                throw new NotSupportedException($"muse-glimmer vision: the mmproj's vision projector is '{projector ?? "(none)"}', " +
+                    $"not '{Projector10}' or '{Projector15}'");
             PatchSize = (int)gguf.GetUint32("clip.vision.patch_size", 14);
             MergeSize = (int)gguf.GetUint32("clip.vision.spatial_merge_size", 2);
             EmbeddingLength = (int)gguf.GetUint32("clip.vision.embedding_length", 1536);
@@ -281,6 +328,8 @@ namespace TensorSharp.Models
             long patchValues = 3L * PatchSize * PatchSize;
             if (Weights.Get(PatchKernel).Elements != patchValues * EmbeddingLength)
                 throw new NotSupportedException($"muse-glimmer vision: {PatchKernel} has {Weights.Get(PatchKernel).Elements} values, not {patchValues} x {EmbeddingLength}");
+            if (Weights.Contains(SecondPatchKernel) && Weights.Get(SecondPatchKernel).Elements != patchValues * EmbeddingLength)
+                throw new NotSupportedException($"muse-glimmer vision: {SecondPatchKernel} has {Weights.Get(SecondPatchKernel).Elements} values, not {patchValues} x {EmbeddingLength}");
             if (Weights.Get("mm.2.weight").Rows != ProjectionDim)
                 throw new NotSupportedException($"muse-glimmer vision: mm.2 has {Weights.Get("mm.2.weight").Rows} rows, projection_dim is {ProjectionDim}");
 
@@ -296,8 +345,17 @@ namespace TensorSharp.Models
         // ================================================================ encoding
 
         public Tensor Encode(float[] pixels, int width, int height, Action betweenParts = null)
+            => ToTensor(EncodeToHost(pixels, width, height, out int tokens, betweenParts), tokens);
+
+        public Tensor EncodeFramePair(float[] first, float[] second, int width, int height, Action betweenParts = null)
         {
-            float[] rows = EncodeToHost(pixels, width, height, out int tokens, betweenParts);
+            if (!SupportsVideo) throw new NotSupportedException($"muse-glimmer vision: projector type '{Projector10}' encodes no video here");
+            ArgumentNullException.ThrowIfNull(second);
+            return ToTensor(EncodeToHost(first, width, height, out int tokens, betweenParts, second), tokens);
+        }
+
+        private Tensor ToTensor(float[] rows, int tokens)
+        {
             var result = new Tensor(Weights.Allocator, DType.Float32, tokens, ProjectionDim);
             result.SetElementsAsFloat(rows);
             return result;
@@ -305,28 +363,45 @@ namespace TensorSharp.Models
 
         /// <summary>As <see cref="Encode"/>, the rows as host values [tokens * <see cref="ProjectionDim"/>].</summary>
         internal float[] EncodeToHost(float[] pixels, int width, int height, out int tokens, Action betweenParts = null)
+            => EncodeToHost(pixels, width, height, out tokens, betweenParts, second: null);
+
+        /// <summary>As the overload above; with <paramref name="second"/>, the two are a video's frame pair.</summary>
+        internal float[] EncodeToHost(float[] pixels, int width, int height, out int tokens, Action betweenParts, float[] second)
         {
             ArgumentNullException.ThrowIfNull(pixels);
             ObjectDisposedException.ThrowIf(_disposed, this);
-            int unit = PatchSize * MergeSize;
+            bool video = second != null;
+            int unit = PatchSize * MergeSize * (video ? VideoPool : 1);
             if (width <= 0 || height <= 0 || width % unit != 0 || height % unit != 0)
                 throw new ArgumentException($"muse-glimmer vision expects a {unit}-aligned image, got {width}x{height}.");
             if (pixels.LongLength < 3L * width * height)
                 throw new ArgumentException($"pixels holds {pixels.Length} floats, expected {3L * width * height} for [3, {height}, {width}].");
+            if (video && second.LongLength < 3L * width * height)
+                throw new ArgumentException($"the second frame holds {second.Length} floats, expected {3L * width * height} for [3, {height}, {width}].");
 
             long start = Stopwatch.GetTimestamp();
             int gw = width / PatchSize, gh = height / PatchSize;
-            Geometry geo = GeometryOf(gw, gh);
+            Geometry geo = GeometryOf(gw, gh, video);
             int n = geo.Patches;
             int values = 3 * PatchSize * PatchSize;
             float[] patches = MuseGlimmerVisionGrid.Patchify(pixels, width, height, PatchSize, geo.Order);
+            // A pair of one frame twice is that frame under both kernels, as a still is.
+            float[] secondPatches = !video || ReferenceEquals(second, pixels)
+                ? null : MuseGlimmerVisionGrid.Patchify(second, width, height, PatchSize, geo.Order);
+            if (secondPatches != null && !Weights.Contains(SecondPatchKernel))
+            {
+                // The two kernels folded into one: the pair's average under it (llama.cpp's fallback).
+                for (int i = 0; i < patches.Length; i++) patches[i] = 0.5f * (patches[i] + secondPatches[i]);
+                secondPatches = null;
+            }
             int parts = PartsFor(n, betweenParts != null);
             float[] rows;
             lock (_sync)
             {
                 if (parts == 1)
                 {
-                    rows = Graph.Run(b => b.Output(EmitTower(b, b.Input(patches, values, n), geo, 0, BlockCount, stem: true, head: true)))[0];
+                    rows = Graph.Run(b => b.Output(EmitTower(b, b.Input(patches, values, n), geo, 0, BlockCount, stem: true, head: true,
+                        SecondInput(b))))[0];
                 }
                 else
                 {
@@ -337,7 +412,7 @@ namespace TensorSharp.Models
                         if (part > 0) betweenParts();
                         float[] input = x;
                         x = Graph.Run(b => b.Output(part == 0
-                            ? EmitTower(b, b.Input(patches, values, n), geo, first, last, stem: true, head: false)
+                            ? EmitTower(b, b.Input(patches, values, n), geo, first, last, stem: true, head: false, SecondInput(b))
                             : EmitTower(b, b.Input(input, EmbeddingLength, n), geo, first, last, stem: false, head: last == BlockCount)))[0];
                     }
                     rows = x;
@@ -354,8 +429,10 @@ namespace TensorSharp.Models
             LastParts = parts;
             LastEncodeMs = (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
             Console.WriteLine($"  Vision encode: {LastEncodeMs:F0} ms total ({parts} program{(parts == 1 ? "" : "s")} on {Graph.Executor.GetType().Name}), " +
-                $"{width}x{height} -> {gw}x{gh} patches ({n}) -> {tokens} tokens");
+                $"{width}x{height}{(video ? " frame pair" : "")} -> {gw}x{gh} patches ({n}) -> {tokens} tokens");
             return rows;
+
+            NetValue SecondInput(NetworkBuilder b) => secondPatches == null ? default : b.Input(secondPatches, values, n);
         }
 
         /// <summary>Programs an image of <paramref name="patches"/> patches runs as (<see cref="YieldPatches"/>).</summary>
@@ -384,15 +461,19 @@ namespace TensorSharp.Models
             /// <summary>The window-order row each pixel-shuffle slot reads (the un-permute and the 2 x 2 gather in one).</summary>
             public int[] MergeGather;
 
+            /// <summary>A video frame pair's gathers, whose rows' average is the pooled grid in the shuffle's order
+            /// (<see cref="MuseGlimmerVisionGrid.PooledMergeGather"/>); null for a still, which takes <see cref="MergeGather"/>.</summary>
+            public int[][] PooledGather;
+
             /// <summary>[Patches * EmbeddingLength] position rows in window order.</summary>
             public float[] PositionRows;
 
             public int WindowCount => Windows.Length - 1;
         }
 
-        internal Geometry GeometryOf(int gw, int gh)
+        internal Geometry GeometryOf(int gw, int gh, bool video = false)
         {
-            long key = ((long)gh << 32) | (uint)gw;
+            long key = ((long)gh << 32) | (uint)gw | (video ? 1L << 62 : 0);
             lock (_geometries)
             {
                 if (_geometries.TryGetValue(key, out Geometry cached))
@@ -402,7 +483,7 @@ namespace TensorSharp.Models
                     return cached;
                 }
             }
-            Geometry g = MakeGeometry(gw, gh);
+            Geometry g = MakeGeometry(gw, gh, video);
             lock (_geometries)
             {
                 if (_geometries.TryAdd(key, g))
@@ -418,10 +499,11 @@ namespace TensorSharp.Models
             }
         }
 
-        private unsafe Geometry MakeGeometry(int gw, int gh)
+        private unsafe Geometry MakeGeometry(int gw, int gh, bool video)
         {
-            if (gw % MergeSize != 0 || gh % MergeSize != 0)
-                throw new ArgumentException($"a {gw}x{gh} patch grid does not split into {MergeSize}x{MergeSize} blocks");
+            int block = MergeSize * (video ? VideoPool : 1);
+            if (gw % block != 0 || gh % block != 0)
+                throw new ArgumentException($"a {gw}x{gh} patch grid does not split into {block}x{block} blocks");
             int[] order = MuseGlimmerVisionGrid.WindowOrder(gw, gh, GridSide, out int[] windows);
             int n = order.Length;
             var columns = new int[n];
@@ -434,18 +516,19 @@ namespace TensorSharp.Models
             var positions = new float[(long)n * EmbeddingLength];
             fixed (float* table = _positionTable)
             fixed (float* dst = positions)
-                MuseGlimmerVisionGrid.ResamplePositionTable(table, GridSide, EmbeddingLength, gw, gh, order, dst);
+                MuseGlimmerVisionGrid.ResamplePositionTable(table, GridSide, EmbeddingLength, gw, gh, order, dst, transposed: !Release15);
             return new Geometry
             {
                 GridW = gw,
                 GridH = gh,
                 Patches = n,
-                Tokens = n / (MergeSize * MergeSize),
+                Tokens = n / (block * block),
                 Order = order,
                 Windows = windows,
                 Columns = columns,
                 Rows = rows,
-                MergeGather = MuseGlimmerVisionGrid.MergeGather(gw, gh, MergeSize, order),
+                MergeGather = video ? null : MuseGlimmerVisionGrid.MergeGather(gw, gh, MergeSize, order),
+                PooledGather = video ? MuseGlimmerVisionGrid.PooledMergeGather(gw, gh, MergeSize, VideoPool, order) : null,
                 PositionRows = positions,
             };
         }
@@ -455,8 +538,10 @@ namespace TensorSharp.Models
         /// <summary>Layers [<paramref name="firstLayer"/>, <paramref name="lastLayer"/>) over [width, patches] activations in
         /// window order: from the patch rows [3 * patch * patch, patches] when <paramref name="stem"/> (the patch product, the
         /// position rows and pre_ln first), with post_ln, the merge and the adapter after them when <paramref name="head"/>
-        /// ([<see cref="ProjectionDim"/>, tokens]).</summary>
-        internal NetValue EmitTower(NetworkBuilder b, NetValue input, Geometry geo, int firstLayer, int lastLayer, bool stem, bool head)
+        /// ([<see cref="ProjectionDim"/>, tokens]). <paramref name="second"/> holds the patch rows of a video pair's second
+        /// frame, where it is another frame than the first.</summary>
+        internal NetValue EmitTower(NetworkBuilder b, NetValue input, Geometry geo, int firstLayer, int lastLayer, bool stem, bool head,
+            NetValue second = default)
         {
             int c = EmbeddingLength, n = geo.Patches;
             float eps = NormEps;
@@ -464,6 +549,8 @@ namespace TensorSharp.Models
             if (stem)
             {
                 x = b.MatMul(b.Weight(PatchKernel, 3L * PatchSize * PatchSize, c), input);
+                if (Weights.Contains(SecondPatchKernel))
+                    x = b.Add(x, b.MatMul(b.Weight(SecondPatchKernel, 3L * PatchSize * PatchSize, c), second.Valid ? second : input));
                 x = b.Add(x, b.Input(geo.PositionRows, c, n));
                 x = b.LayerNorm(x, "v.pre_ln.weight", "v.pre_ln.bias", eps);
             }
@@ -492,7 +579,21 @@ namespace TensorSharp.Models
             x = b.LayerNorm(x, "v.post_ln.weight", "v.post_ln.bias", eps);
             // Raster order and 2 x 2 blocks in one gather, then each block's four patches channel-outer: out[c * 4 + s].
             int group = MergeSize * MergeSize;
-            NetValue grouped = b.GetRows(x, b.InputI32(geo.MergeGather));
+            NetValue grouped;
+            if (geo.PooledGather == null)
+            {
+                grouped = b.GetRows(x, b.InputI32(geo.MergeGather));
+            }
+            else
+            {
+                grouped = default;
+                foreach (int[] slot in geo.PooledGather)
+                {
+                    NetValue rowsOfSlot = b.GetRows(x, b.InputI32(slot));
+                    grouped = grouped.Valid ? b.Add(grouped, rowsOfSlot) : rowsOfSlot;
+                }
+                grouped = b.Scale(grouped, 1f / geo.PooledGather.Length);
+            }
             NetValue merged = b.Reshape(b.Permute(b.Reshape(grouped, c, group, geo.Tokens), 1, 0, 2, 3), (long)c * group, geo.Tokens);
             NetValue a = b.GeluErf(b.Linear(merged, "mm.0.weight"));
             a = b.GeluErf(b.Linear(a, "mm.1.weight"));

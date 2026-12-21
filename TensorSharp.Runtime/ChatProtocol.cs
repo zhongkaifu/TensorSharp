@@ -135,6 +135,22 @@ namespace TensorSharp.Runtime
         /// </summary>
         public Action<ChatMessage, StringBuilder>? AppendMediaPlaceholders { get; init; }
 
+        /// <summary>
+        /// True when this family's GGUF template escapes the control tokens of caller-supplied text (Muse Spark and
+        /// Muse-Glimmer 1.5 write <c>&lt;|</c> as <c>&lt; |</c>), so a media placeholder put into the text would be escaped
+        /// with it and the image dropped without a word. Media then goes to the template as typed content parts
+        /// (<see cref="TypedMediaParts"/>), a past turn's reasoning as <c>reasoning_content</c>, and the renderer looks for
+        /// the user's text in its escaped spelling.
+        /// </summary>
+        public bool TemplateEscapesControlTokens { get; init; }
+
+        /// <summary>
+        /// The content-part types (<c>image</c>, <c>video</c>) of one message's media, in prompt order, for a protocol that
+        /// passes typed parts (<see cref="TemplateEscapesControlTokens"/>). Null: one <c>video</c> part for a video message,
+        /// else one <c>image</c> part an image.
+        /// </summary>
+        public Func<ChatMessage, IEnumerable<string>>? TypedMediaParts { get; init; }
+
         /// <summary>Parser that turns this family's raw stream back into content,
         /// reasoning and tool calls. Null means the passthrough parser.</summary>
         public Func<IOutputParser>? CreateOutputParser { get; init; }

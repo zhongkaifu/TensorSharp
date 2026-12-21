@@ -57,6 +57,21 @@ namespace TensorSharp.Runtime
         // whole replies the model finished only.
         internal const int Lfm3StrayReasoningWindow = 4096;
 
+        /// <summary>The architecture label of Muse-Glimmer 1.5's protocol. Its GGUFs say <c>muse-glimmer</c>, as 1.0's do;
+        /// the model takes this label when its template is 1.5's (<see cref="IsMuseGlimmer15Template"/>).</summary>
+        public const string MuseGlimmer15 = "muse-glimmer-1.5";
+
+        /// <summary>
+        /// Whether a <c>muse-glimmer</c> GGUF's chat template is Muse-Glimmer 1.5's: it has the <c>xhigh</c> reasoning
+        /// strength, names the <c>commentary</c> channel and escapes the control tokens of caller text. 1.0's has none of the
+        /// three. The template decides, not the file's name: it is what the protocol has to agree with.
+        /// </summary>
+        public static bool IsMuseGlimmer15Template(string? template)
+            => template != null
+               && template.Contains("'xhigh'", StringComparison.Ordinal)
+               && template.Contains("commentary", StringComparison.Ordinal)
+               && template.Contains("replace('<|', '< |')", StringComparison.Ordinal);
+
         private static readonly object Gate = new();
         private static readonly Dictionary<string, ChatProtocol> ByArchitecture =
             new(StringComparer.OrdinalIgnoreCase);
@@ -476,6 +491,7 @@ namespace TensorSharp.Runtime
                 Architectures = new[] { "muse-spark", "muse_spark" },
                 Render = _ => throw new InvalidOperationException(
                     "Muse Spark requires a compatible embedded GGUF chat template; refusing a generic chat-format fallback."),
+                TemplateEscapesControlTokens = true,
                 TemplateAssistantHeaderAnchor = "<|start|>assistant",
                 DirectAnswerGenerationSuffix = " to=user<|message|>",
                 ThinkingBudgetUsesOutputParser = true,
@@ -530,6 +546,35 @@ namespace TensorSharp.Runtime
                 // answer header in the 2026-09-16 --thinking run (65/65) had that
                 // recipient - so the grammar arms after it. Without a trigger
                 // response_format + think=true could only be refused (HTTP 400).
+                ThinkingGrammarActivationTrigger = "to=user<|message|>",
+            });
+
+            // Muse-Glimmer 1.5 (a "muse-glimmer" GGUF whose template IsMuseGlimmer15Template recognizes: MuseGlimmerRuntimeModel
+            // relabels it). The turn framing and the ATEM tool calls are 1.0's; its template is Muse Spark's generation: a
+            // commentary channel, reasoning strength 8 / 32 / 256 / 512 for low / medium / high / xhigh (xhigh by default), a
+            // system header in every conversation, and caller text whose control tokens it escapes.
+            Register(new ChatProtocol
+            {
+                Id = MuseGlimmer15,
+                RendersXHighEffort = true,
+                Architectures = new[] { MuseGlimmer15 },
+                TemplateEscapesControlTokens = true,
+                TypedMediaParts = MuseVideoFrames.TypedParts,
+                CapsVideoFrames = true,
+                TemplateAssistantHeaderAnchor = "<|start|>assistant",
+                DirectAnswerGenerationSuffix = " to=user<|message|>",
+                ThinkingBudgetUsesOutputParser = true,
+                ThinkingBudgetTransitionText = "<|eom|><|start|>assistant to=user<|message|>",
+                ThinkingBudgetToolTransitionText = "<|eom|><|start|>assistant",
+                RendersReasoningEffort = true,
+                SharesTemplatePreamble = true,
+                AppendMediaPlaceholders = (msg, sb) =>
+                {
+                    foreach (string type in MuseVideoFrames.TypedParts(msg))
+                        sb.Append(type == "video" ? MuseVideoFrames.VideoPlaceholder : MuseVideoFrames.ImagePlaceholder);
+                },
+                CreateOutputParser = () => new MuseGlimmerOutputParser(hasCommentaryChannel: true),
+                OutputParserAlwaysRequired = true,
                 ThinkingGrammarActivationTrigger = "to=user<|message|>",
             });
 

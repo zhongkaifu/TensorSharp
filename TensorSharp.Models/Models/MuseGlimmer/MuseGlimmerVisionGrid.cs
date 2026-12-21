@@ -73,6 +73,30 @@ namespace TensorSharp.Models
         }
 
         /// <summary>
+        /// As <see cref="MergeGather"/> for a patch grid first averaged over <paramref name="pool"/> x <paramref name="pool"/>
+        /// blocks (Muse-Glimmer 1.5's video groups): the pool's slots, each a gather over the pooled grid's shuffle order, so
+        /// the average of the slots' rows is the pooled, shuffled grid. Slot k reads patch (k / pool, k % pool) of each block.
+        /// </summary>
+        internal static int[][] PooledMergeGather(int gridW, int gridH, int merge, int pool, int[] order)
+        {
+            var inverse = new int[order.Length];
+            for (int i = 0; i < order.Length; i++) inverse[order[i]] = i;
+            int pooledW = gridW / pool, pooledH = gridH / pool;
+            var slots = new int[pool * pool][];
+            for (int k = 0; k < slots.Length; k++)
+            {
+                var gather = slots[k] = new int[pooledW * pooledH];
+                int py = k / pool, px = k % pool, m = 0;
+                for (int oy = 0; oy < pooledH / merge; oy++)
+                    for (int ox = 0; ox < pooledW / merge; ox++)
+                        for (int ry = 0; ry < merge; ry++)
+                            for (int rx = 0; rx < merge; rx++)
+                                gather[m++] = inverse[((oy * merge + ry) * pool + py) * gridW + (ox * merge + rx) * pool + px];
+            }
+            return slots;
+        }
+
+        /// <summary>
         /// The patch rows of channel-first [3, <paramref name="height"/>, <paramref name="width"/>] pixels, one row per entry of
         /// <paramref name="order"/> (raster patch indices), each 3 * patch * patch values in (channel, ky, kx) order with kx
         /// fastest: <c>v.patch_embd.weight</c>'s layout per output channel (the stride-patch conv2d as one product).
@@ -110,7 +134,7 @@ namespace TensorSharp.Models
         /// <paramref name="gridH"/> patch grid: one row of <paramref name="destination"/> per entry of
         /// <paramref name="rasterOrder"/> (raster patch indices y * gridW + x).
         /// <para>
-        /// The model was trained with the table resampled to the TRANSPOSED grid: the reference passes
+        /// Muse-Glimmer 1.0 and Muse Spark (<paramref name="transposed"/>) were trained with the table resampled to the TRANSPOSED grid: the reference passes
         /// <c>meshgrid(pos_h, pos_w, indexing="xy")</c> to <c>grid_sample</c>, whose first coordinate is the width, so the
         /// table's rows are stretched over gridW and its columns over gridH, and the patches (raster order over the
         /// gridW x gridH grid) read that result in its own raster order: patch t reads table row t / gridH, column t % gridH.
@@ -119,6 +143,11 @@ namespace TensorSharp.Models
         /// llama.cpp d3c3e242c (#32433: <c>ggml_interpolate(..., n_patches_y, n_patches_x, ...)</c>) read it so; the order
         /// before them (the table's rows over the grid's rows) differs from the trained one on every non-square image
         /// (MuseGlimmerVisionPositionGridTests).
+        /// </para>
+        /// <para>
+        /// Muse-Glimmer 1.5 (<c>use_ij_pos_encoding</c>, projector type <c>muse-glimmer-1.5</c>) was trained with
+        /// <c>indexing="ij"</c>: patch (y, x) reads the table resampled to the grid at (y, x), so not
+        /// <paramref name="transposed"/>. The two agree on square grids only.
         /// </para>
         /// <para>
         /// The arithmetic is the reference's (transformers' <c>_interpolation_axis_taps_weights</c>, bilinear,
@@ -130,7 +159,7 @@ namespace TensorSharp.Models
         /// </para>
         /// </summary>
         internal static unsafe void ResamplePositionTable(float* table, int side, int hiddenSize, int gridW, int gridH,
-            int[] rasterOrder, float* destination)
+            int[] rasterOrder, float* destination, bool transposed = true)
         {
             ArgumentNullException.ThrowIfNull(rasterOrder);
             int numTokens = rasterOrder.Length;
@@ -148,11 +177,13 @@ namespace TensorSharp.Models
                     float* dstRow = (float*)dstL + (long)i * hiddenSize;
                     int raster = ((int*)orderL)[i];
 
-                    // The table's row axis runs over the grid's width, its column axis over the height.
-                    int row = raster / gridH;
-                    int col = raster - row * gridH;
-                    Taps(row, gridW, side, out int r0, out float wr0, out float wr1);
-                    Taps(col, gridH, side, out int c0, out float wc0, out float wc1);
+                    // The table's row axis runs over the grid's height and its column axis over the width; transposed, the
+                    // other way round.
+                    int rowSize = transposed ? gridW : gridH, colSize = transposed ? gridH : gridW;
+                    int row = raster / colSize;
+                    int col = raster - row * colSize;
+                    Taps(row, rowSize, side, out int r0, out float wr0, out float wr1);
+                    Taps(col, colSize, side, out int c0, out float wc0, out float wc1);
                     int r1 = Math.Min(r0 + 1, side - 1), c1 = Math.Min(c0 + 1, side - 1);
                     r0 = Math.Max(r0, 0);
                     c0 = Math.Max(c0, 0);
