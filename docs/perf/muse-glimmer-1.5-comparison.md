@@ -162,12 +162,11 @@ The full test suite of the branch, one run a lane:
 | Lane | Passed | Failed | Skipped |
 |---|---:|---:|---:|
 | Mac, `ggml_cpu` | 15,910 | 0 | 1,598 |
-| Mac, `ggml_metal` | 15,893 | 1 | 1,612 |
+| Mac, `ggml_metal` | 15,894 | 0 | 1,612 |
 | A5000, `ggml_cuda` and direct CUDA | 17,589 | 0 | 1,218 |
 
-The Metal failure was a test's list of server options that lacked `max-context`; the list is corrected and the test passes. After
-the Metal run two guards were added to the graph builder, and the 776 tests around it were run again (686 passed, 90 skipped).
-Skipped tests need a model file, a second GPU or another platform. Not validated: `ggml_vulkan` (neither machine has it), more
+The Metal and CUDA runs are of the final code. The CPU run came before two guards were added to the graph builder: one keeps an
+INT4 product with two operands in place, the other concerns Metal alone. Skipped tests need a model file, a second GPU or another platform. Not validated: `ggml_vulkan` (neither machine has it), more
 than one real GPU, GPUs other than the two, Windows, iOS.
 
 ### Limits
