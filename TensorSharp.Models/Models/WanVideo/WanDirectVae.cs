@@ -469,32 +469,27 @@ namespace TensorSharp.Models.WanVideo
                 return up;
             }
 
-            // ft == 1, C == 2*Co: out[co, 2y+ys, 2x+xs] = in[2*co + ys, y, x]
-            long co = C / 2;
-            Tensor rows;
-            using (var split = x.View(T, h, w, co, 2))
-            using (var perm = split.Permute(0, 1, 4, 2, 3))       // [T, H, 2(ys), W, Co]
-            using (var cont = Ops.NewContiguous(perm))
-            using (var cv = cont.View(T, 2 * h, w, co))
-                rows = Ops.NewContiguous(cv);
-            // duplicate columns
-            using var wv = rows.View(T * 2 * h * w, 1, co);
-            using var wd = Ops.Concat(null, 1, wv, wv);
-            using var wdv = wd.View(T, 2 * h, 2 * w, co);
-            var res = Ops.NewContiguous(wdv);
-            rows.Dispose();
-            return res;
+            return ExpandSpatial2x(x, duplicateColumns: true);
         }
 
-        // wan2.2 pixel unpatchify: [T, H, W, 12] -> [T, 2H, 2W, 3], channel c*4 + xoff*2 + yoff.
-        private Tensor Unpatchify2(Tensor x)
+        // Wan 2.2 packs each output channel's two rows in the input channels. The ft=1 shortcut
+        // repeats each column (2*c + dy), while RGB unpatchify stores both (4*c + 2*dx + dy).
+        // Fold T and H and copy one column parity at a time so each strided copy fits CUDA's
+        // four-axis kernel and writes directly into the final allocation.
+        internal static Tensor ExpandSpatial2x(Tensor x, bool duplicateColumns)
         {
             long T = x.Sizes[0], h = x.Sizes[1], w = x.Sizes[2];
-            using var split = x.View(T, h, w, 3, 2, 2);           // (c, xoff, yoff)
-            using var perm = split.Permute(0, 1, 5, 2, 4, 3);     // [T, H, yoff, W, xoff, C]
-            using var cont = Ops.NewContiguous(perm);
-            using var cv = cont.View(T, 2 * h, 2 * w, 3);
-            return Ops.NewContiguous(cv);
+            long channels = duplicateColumns ? x.Sizes[3] / 2 : 3;
+            using var split = x.View(T * h, w, channels, duplicateColumns ? 1 : 2, 2);
+            using var rows = split.Permute(0, 4, 1, 3, 2);   // [T*H, dy, W, dx, C]
+            using var output = new Tensor(x.Allocator, x.ElementType, T * h, 2, w, 2, channels);
+            for (int dx = 0; dx < 2; dx++)
+            {
+                using var src = rows.Select(3, duplicateColumns ? 0 : dx);
+                using var dst = output.Select(3, dx);
+                Ops.Copy(dst, src);
+            }
+            return output.View(T, 2 * h, 2 * w, channels);
         }
 
         // ---- decoder ---------------------------------------------------------------
@@ -539,7 +534,7 @@ namespace TensorSharp.Models.WanVideo
             var pix = CausalConv(_headConv, hn);
             hn.Dispose();
             if (w22 && PatchSize == 2)
-                pix = SwapDispose(pix, Unpatchify2(pix));
+                pix = SwapDispose(pix, ExpandSpatial2x(pix, duplicateColumns: false));
             return pix;   // [tOut, H, W, 3]
         }
 

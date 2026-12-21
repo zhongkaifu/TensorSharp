@@ -250,6 +250,54 @@ public class DirectOpsTests
         ctx.Dispose();
     }
 
+    // The first and subsequent Wan 2.2 decode chunks have one and four frames respectively.
+    // Check the old DupUp and RGB unpatchify channel maps independently of the tensor layouts.
+    private static void CheckWanVaeSpatialExpansion(IAllocator allocator)
+    {
+        const int h = 3, w = 5;
+        foreach (int frames in new[] { 1, 4 })
+        foreach (bool duplicate in new[] { true, false })
+        {
+            int channels = duplicate ? 7 : 3;
+            int packed = duplicate ? channels * 2 : 12;
+            int stride = h * w * packed;
+            var data = new float[(frames + 1) * stride];
+            for (int i = 0; i < data.Length; i++) data[i] = i - 256;
+            using var flat = Tensor.FromArray(allocator, data);
+            using var all = flat.View(frames + 1, h, w, packed);
+            using var input = all.Narrow(0, 1, frames); // nonzero storage offset
+            using var output = WanDirectVae.ExpandSpatial2x(input, duplicate);
+            Assert.Equal(new long[] { frames, 2 * h, 2 * w, channels }, output.Sizes.ToArray());
+            Assert.True(output.IsContiguous());
+
+            var expected = new float[frames * 2 * h * 2 * w * channels];
+            int index = 0;
+            for (int f = 0; f < frames; f++)
+            for (int y = 0; y < 2 * h; y++)
+            for (int x = 0; x < 2 * w; x++)
+            for (int c = 0; c < channels; c++)
+            {
+                int pixel = (f + 1) * stride + (y / 2 * w + x / 2) * packed;
+                int channel = duplicate ? 2 * c + y % 2 : 4 * c + 2 * (x % 2) + y % 2;
+                expected[index++] = data[pixel + channel];
+            }
+            Assert.Equal(expected, output.GetElementsAsFloat(expected.Length));
+        }
+    }
+
+    [Fact]
+    public void CpuWanVaeSpatialExpansion_MatchesChannelMaps() =>
+        CheckWanVaeSpatialExpansion(new CpuAllocator(BlasEnum.DotNet));
+
+    [CudaFact]
+    public void CudaWanVaeSpatialExpansion_MatchesChannelMapsWithoutHostFallback()
+    {
+        using var allocator = new CudaAllocator();
+        long before = CudaCpuFallback.ThreadCalls;
+        CheckWanVaeSpatialExpansion(allocator);
+        Assert.Equal(before, CudaCpuFallback.ThreadCalls);
+    }
+
     [CudaFact]
     public void CudaWanKernels_MatchCpu()
     {

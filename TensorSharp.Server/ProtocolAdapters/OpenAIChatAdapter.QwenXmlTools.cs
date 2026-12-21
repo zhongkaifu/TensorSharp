@@ -9,14 +9,18 @@ namespace TensorSharp.Server.ProtocolAdapters;
 
 public sealed partial class OpenAIChatAdapter
 {
-    /// <summary>Families whose required / named <c>tool_choice</c> is enforced with
-    /// <see cref="QwenXmlToolGrammar"/>. LFM3 only for now: other Qwen-XML families (Qwen 3.5,
-    /// Qwen 3.8) keep their unconstrained behavior until their own suites have run with it.</summary>
-    private static bool UsesQwenXmlToolGrammar(string architecture)
-        => ChatProtocolRegistry.For(architecture)?.Id == "lfm3";
+    /// <summary>Qwen4 and Flash Next share an architecture. Only enable the constraint
+    /// for the tested Qwen4 template, leaving Flash Next and earlier Qwen families alone.</summary>
+    internal static bool UsesQwenXmlToolGrammar(string architecture, string? template)
+        => ChatProtocolRegistry.For(architecture)?.Id switch
+        {
+            "lfm3" => true,
+            "qwen4exp" => ChatTemplate.IsQwen4Template(template),
+            _ => false,
+        };
 
     /// <summary>
-    /// <c>tool_choice</c> <c>required</c> or a named function on LFM3: the reply must be
+    /// <c>tool_choice</c> <c>required</c> or a named function on LFM3 and Qwen4: the reply must be
     /// well-formed Qwen3-Coder XML calls to the client's functions (only the named one), from
     /// the first token with thinking off and after <c>&lt;/think&gt;</c> with it on. Without
     /// this the model answered a named choice with a call to another function, or with prose
