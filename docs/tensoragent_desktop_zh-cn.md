@@ -21,6 +21,8 @@ TensorAgent 在你的电脑上运行 AI 模型。本指南介绍 Mac 和 Windows
 
 Windows CPU 包使用 CPU 推理，不包含 Vulkan 后端。CUDA 包包含 CUDA 运行库，但 NVIDIA 驱动需另外安装；没有兼容 NVIDIA GPU 时选择 CPU 包。Mac 包使用 Metal，并可回退至 CPU。此工作流不生成 Intel Mac 或 Windows ARM64 桌面安装包。
 
+Windows 安装包需要支持 AVX2 的 x64 CPU（2013 年起的 Intel Core、AMD Ryzen 及更新型号），不需要 AVX-512。截至 v2026.12.09 的安装包是按构建机的 CPU 编译的，其中许多（包括 v2026.12.09 的两个安装包）在没有 AVX-512 的 CPU 上会崩溃，见[故障排查](#故障排查)。
+
 Windows 应用声明的最低版本为 Windows 10 1809（build 17763）。请使用仍获得更新的 Windows 版本，例如受支持的 Windows 11 安装；缺少浏览器运行库时，安装 [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。应用包含 .NET、Windows App SDK 与 Visual C++ 运行库，但 WebView2 是独立的前置依赖。详见 Microsoft 的 [WebView2 要求](https://learn.microsoft.com/en-us/windows/apps/develop/ui/controls/webview2)。
 
 **内存与磁盘：** 当前内置模型最低需要 **12 GB 物理系统内存**（Mac 的统一内存）；8 GB 电脑没有符合条件的内置模型。请在模型页面查看每项的内存档位，大型实验模型可能需要数百 GB。GPU 显存与磁盘空间是另外的要求。请为应用、模型卡片显示的下载量及生成文件保留足够空间。较小的聊天模型连同配套文件也约需下载 5–6 GB，图像和视频模型则大得多。先用符合条件的小型聊天模型完成首次运行。
@@ -166,6 +168,7 @@ Mac 卸载时把 **TensorAgent.app** 移到废纸篓；Windows 使用 **设置 �
 | Assets 中没有 `tensoragent-desktop-` 文件 | 该发布没有桌面安装包。检查其他发布或成功的打包运行，或在包含安装包的发布出现前从源码构建。 |
 | Mac 应用打不开 | 确认 Apple Silicon 和 macOS 14+，核对校验值，按上文 Apple 的可信应用流程打开。源码构建的系统下限可能不同。 |
 | Windows 聊天窗口空白 | 安装 / 更新 WebView2 Evergreen Runtime，重新打开，并确认完整安装或解压所有文件。 |
+| Windows 应用一加载模型就退出，事件查看器显示异常 `0xc000001d` | CPU 缺少安装包编译时使用的指令。截至 v2026.12.09 的许多安装包需要 AVX-512（[issue #491](https://github.com/zhongkaifu/TensorSharp/issues/491)），请安装更新的发行版；之后的安装包需要 AVX2。 |
 | CUDA 包无法启动或加载模型 | 检查 NVIDIA 驱动及 GPU 兼容性，试用 CPU 包以区分 GPU 与应用问题；不要混用两个版本的文件。 |
 | 模型显示 **过大** | 物理内存低于模型档位，增加磁盘空间或分页文件不会改变目录资格。改选符合条件的模型。 |
 | 下载停止或校验失败 | 检查网络、可写目录和剩余空间，选择 **继续 / 重试**；持续失败时从“模型”删除该模型后重新下载。 |

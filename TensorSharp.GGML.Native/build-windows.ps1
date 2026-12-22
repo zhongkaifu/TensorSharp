@@ -15,6 +15,7 @@ $BuildDir = Join-Path $ScriptDir "build-windows"
 $EnableCuda = $env:TENSORSHARP_GGML_NATIVE_ENABLE_CUDA
 $EnableVulkan = $env:TENSORSHARP_GGML_NATIVE_ENABLE_VULKAN
 $BuildTests = if ([string]::IsNullOrWhiteSpace($env:TENSORSHARP_GGML_NATIVE_BUILD_TESTS)) { "OFF" } else { $env:TENSORSHARP_GGML_NATIVE_BUILD_TESTS }
+$PortableCpu = if ([string]::IsNullOrWhiteSpace($env:TENSORSHARP_GGML_NATIVE_PORTABLE_CPU)) { "OFF" } else { $env:TENSORSHARP_GGML_NATIVE_PORTABLE_CPU }
 $CudaArchitectures = $env:TENSORSHARP_GGML_NATIVE_CUDA_ARCHITECTURES
 $BuildParallelLevel = if ([string]::IsNullOrWhiteSpace($env:TENSORSHARP_GGML_NATIVE_BUILD_PARALLEL_LEVEL)) { $env:CMAKE_BUILD_PARALLEL_LEVEL } else { $env:TENSORSHARP_GGML_NATIVE_BUILD_PARALLEL_LEVEL }
 $ExtraCMakeArgs = New-Object System.Collections.Generic.List[string]
@@ -375,6 +376,10 @@ for ($i = 0; $i -lt $RemainingArgs.Length; $i++) {
         }
         '^--tests$' {
             $BuildTests = "ON"
+            continue
+        }
+        '^--portable-cpu$' {
+            $PortableCpu = "ON"
             continue
         }
         '^--cuda-arch=(.+)$' {
@@ -774,14 +779,15 @@ if (-not [string]::IsNullOrWhiteSpace($ExplicitCudaCompiler) -and (Test-Path $Bu
 
 $GeneratorSummary = if ([string]::IsNullOrWhiteSpace($effectiveGenerator)) { "CMake default" } else { $effectiveGenerator }
 $CudaCompilerSummary = if ([string]::IsNullOrWhiteSpace($ExplicitCudaCompiler)) { "auto" } else { $ExplicitCudaCompiler }
-Write-Host "Configuring TensorSharp.GGML.Native (ARCH=$TargetArchitecture, CUDA=$EnableCuda, CUDA_COMPILER=$CudaCompilerSummary, CUDA_ARCHITECTURES=$CudaArchSummary, VULKAN=$EnableVulkan, TESTS=$BuildTests, GENERATOR=$GeneratorSummary, PARALLEL=$BuildParallelLevel)"
+Write-Host "Configuring TensorSharp.GGML.Native (ARCH=$TargetArchitecture, CUDA=$EnableCuda, CUDA_COMPILER=$CudaCompilerSummary, CUDA_ARCHITECTURES=$CudaArchSummary, VULKAN=$EnableVulkan, PORTABLE_CPU=$PortableCpu, TESTS=$BuildTests, GENERATOR=$GeneratorSummary, PARALLEL=$BuildParallelLevel)"
 
 $CMakeArgs = @(
     "-DCMAKE_BUILD_TYPE=Release",
     "-DTENSORSHARP_GGML_NATIVE_ENABLE_CUDA=$EnableCuda",
     "-DTENSORSHARP_GGML_NATIVE_ENABLE_VULKAN=$EnableVulkan",
     "-DTENSORSHARP_GGML_NATIVE_VULKAN_EXPLICIT=$VulkanExplicit",
-    "-DTENSORSHARP_GGML_NATIVE_BUILD_TESTS=$BuildTests"
+    "-DTENSORSHARP_GGML_NATIVE_BUILD_TESTS=$BuildTests",
+    "-DTENSORSHARP_GGML_NATIVE_PORTABLE_CPU=$PortableCpu"
 )
 $CMakeArgs += $VulkanCMakeArgs
 

@@ -98,7 +98,7 @@ dotnet run --project TensorSharp.Server.Host -c Release -p:TensorSharpSkipMlxNat
 | 平台 | 下载与安装 |
 |---|---|
 | **macOS 14+，Apple Silicon** | `tensoragent-desktop-<version>-osx-arm64.dmg`：打开并把 TensorAgent 拖到“应用程序”。也提供 PKG 安装程序和 ZIP。 |
-| **Windows x64** | `tensoragent-desktop-<version>-win-x64-cpu.msi`，兼容 NVIDIA GPU / 驱动时选择 `win-x64-cuda.msi`：安装后从“开始”打开 TensorAgent。也提供 ZIP。 |
+| **Windows x64**（CPU 需支持 AVX2） | `tensoragent-desktop-<version>-win-x64-cpu.msi`，兼容 NVIDIA GPU / 驱动时选择 `win-x64-cuda.msi`：安装后从“开始”打开 TensorAgent。也提供 ZIP。 |
 
 应用包含 .NET 运行库与原生引擎；Windows 如缺少 [WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)，需另外安装。Python / Node 是技能所需的可选工具。当前内置模型至少需要 **12 GB 系统内存**，权重在应用内另外下载。打开 **☰ → 模型 → 下载 → 使用**，即可输入消息。[桌面版用户指南](docs/tensoragent_desktop_zh-cn.md)包含安装包校验、未签名应用提示、首次配置、附件、技能、更新与故障排查。iPhone / iPad 仍使用[源码构建](TensorAgent/README.md#build-and-run)。
 

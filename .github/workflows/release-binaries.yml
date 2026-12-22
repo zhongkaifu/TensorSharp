@@ -28,7 +28,9 @@ name: Release Binaries
 # on any driver of the CUDA 13 family (R580 or newer), as do the `--backend cuda`
 # fatbins, whose SASS covers the release GPUs; PTX from 13.4 alone would need a
 # 13.4 driver to JIT. They still require an NVIDIA GPU + driver at run time.
-# The CPU archives run anywhere (the GGML CPU backend); their pure-C#
+# Every x64 archive needs a CPU with AVX2: ggml-cpu is compiled for that baseline,
+# not for the runner's CPU (TENSORSHARP_GGML_NATIVE_PORTABLE_CPU below).
+# The CPU archives need no GPU (the GGML CPU backend); their pure-C#
 # `--backend cuda` has no PTX and falls back to CPU — use a `-cuda` archive (or
 # build from source) for GPU.
 # GB10 uses the pinned CUDA 13 Docker builder on native hosted ARM64, without
@@ -111,6 +113,10 @@ jobs:
     env:
       # Resolve upstream once per runner, then reuse that unchanged checkout.
       TENSORSHARP_GGML_NO_UPDATE: "1"
+      # Compile ggml-cpu for a baseline CPU. By default it takes the build
+      # machine's instruction set, and many hosted x64 runners have AVX-512:
+      # packages built there crashed on every CPU without it (issue #491).
+      TENSORSHARP_GGML_NATIVE_PORTABLE_CPU: "ON"
       # Pin the native macOS deployment floor, rather than the runner's OS.
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       # Reuse compiler outputs across Windows CUDA releases/retries. sccache
@@ -918,6 +924,6 @@ jobs:
 
             [Download, installation, setup and first-chat guide](https://tensorsharp.ai/tensoragent.html) · [Guide at this release tag](https://github.com/${{ github.repository }}/blob/${{ steps.ver.outputs.tag }}/docs/tensoragent_desktop.md)
 
-            Models are downloaded in the app. Windows requires WebView2; CUDA also requires an NVIDIA driver. Packages include .NET/native runtimes; Python/Node.js for skills are optional separate installs. TensorAgent macOS packages are Developer ID signed, Apple-notarized and stapled; Windows packages are unsigned. See the guide for installation and SHA-256 verification. BUILD files record dependency revision and actual validation coverage; clean-machine installation, UI launch, model inference and device benchmarks are not exercised by this packaging workflow.
+            Models are downloaded in the app. x64 packages require a CPU with AVX2. Windows requires WebView2; CUDA also requires an NVIDIA driver. Packages include .NET/native runtimes; Python/Node.js for skills are optional separate installs. TensorAgent macOS packages are Developer ID signed, Apple-notarized and stapled; Windows packages are unsigned. See the guide for installation and SHA-256 verification. BUILD files record dependency revision and actual validation coverage; clean-machine installation, UI launch, model inference and device benchmarks are not exercised by this packaging workflow.
           fail_on_unmatched_files: true
           files: dist/**/*

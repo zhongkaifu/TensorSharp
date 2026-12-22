@@ -29,7 +29,7 @@
     <thead><tr><th>平台</th><th>要求</th><th>选择的版本</th></tr></thead>
     <tbody>
       <tr><td>macOS</td><td>Apple Silicon（M 系列），macOS 14 或更新版本；包含 Metal 加速。发行包不提供 Intel Mac 版。</td><td><code>osx-arm64</code></td></tr>
-      <tr><td>Windows CPU</td><td>x64 电脑，Windows 10 1809（内部版本 17763）或更新版本 / Windows 11；无需 NVIDIA 显卡。</td><td><code>win-x64-cpu</code></td></tr>
+      <tr><td>Windows CPU</td><td>x64 电脑，CPU 支持 AVX2，Windows 10 1809（内部版本 17763）或更新版本 / Windows 11；无需 NVIDIA 显卡。</td><td><code>win-x64-cpu</code></td></tr>
       <tr><td>Windows NVIDIA</td><td>相同的 Windows 要求，另需支持 CUDA 的 NVIDIA 显卡，以及兼容发行包 CUDA 运行时的驱动；具体 CUDA 版本见该发行版说明。</td><td><code>win-x64-cuda</code></td></tr>
     </tbody>
   </table>
@@ -139,6 +139,7 @@ Get-FileHash .\tensoragent-desktop-V-win-x64-cpu.msi -Algorithm SHA256</code></p
     <thead><tr><th>问题</th><th>处理方式</th></tr></thead>
     <tbody>
       <tr><td>发行版没有桌面下载</td><td>展开 Assets，查找 <code>tensoragent-desktop-</code>。旧 CLI/Server ZIP 不会安装 TensorAgent；选择有桌面文件的发行版或从源码构建。</td></tr>
+      <tr><td>Windows 应用加载模型时退出（异常 <code>0xc000001d</code>）</td><td>截至 v2026.12.09 的许多安装包在没有 AVX-512 的 CPU 上会崩溃。请安装更新的发行版，之后的版本只需要 AVX2。</td></tr>
       <tr><td>Windows 无法启动或聊天区域空白</td><td>安装 WebView2，确保 ZIP 全部文件完整解压在一起，检查该发行包支持的 Windows 版本与架构；校验和不符则重新下载。</td></tr>
       <tr><td>CUDA 加载报错或 GPU 不兼容</td><td>按发行包 CUDA 版本检查 NVIDIA 驱动；没有兼容 NVIDIA GPU 时使用 CPU 版，速度会较慢。不要在 CPU/CUDA 包之间复制 DLL。</td></tr>
       <tr><td>模型显示过大或加载时内存不足</td><td>选择较小的目录模型，关闭占内存的程序，分别检查系统内存与空闲显存。满足系统内存资格的模型仍可能超过 GPU 容量。</td></tr>
