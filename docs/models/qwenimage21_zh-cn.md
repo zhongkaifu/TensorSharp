@@ -1015,6 +1015,32 @@ FP8 权重：TensorSharp 加载块量化的 GGUF 权重；ggml 没有 FP8 E4M3 �
 权重配置就是 Q8_0 GGUF。vLLM-Omni 的 FP8 工作中曾适用于这里的是 8 位前缀存储，
 它已随已退役的原生计算图一起移除（见上文）。
 
+### 以旋转 INT8 行计算的 int8 乘法
+
+自 2026-12 起，`--diffusion-products int8` 把 transformer 各块的投影保存为旋转 INT8 行：每个权重经分块 Hadamard 矩阵旋转
+（每块 256 个输入）后按行舍入为 int8，只在去噪器驻留时做一次；每个 token 在相乘时以同样方式旋转并舍入（即 ComfyUI
+`*_int8_convrot` 文件与 stable-diffusion.cpp `--linear-type i8` 的 ConvRot 形式）。所有 K 量化的块投影都采用该形式（Q4_K、
+Q5_K、Q6_K、Q8_0；此前 Q5_K_S 文件的 Q5_K 与 Q8_0 乘法仍走 ggml 内核），存储行不再留在设备上，一个块的 q、k、v 共用同一份
+旋转后的 token。`qwen_image_2.1_int8_convrot.safetensors` 与 `qwen_image_2.1_turbo_int8_convrot.safetensors` 可作为 `--model`
+使用（配套文件仍为 Qwen3-VL-8B GGUF 与 2.1 VAE；此时不支持 LoRA 插件与 `--tp`）。
+
+在 A40 上实测：`qwen-image-2.1-turbo-Q5_K_S.gguf`，1024x1024，8 步，种子 42，每个请求一个进程，每组 1 次预热加 3 次计时、
+各组轮换（`eng/media-eval`，2026-12-23）：
+
+| 引擎与乘法 | 单步，中位数 [最小-最大] | 第一步 | 去噪 | 与自身默认图片相比 | 与自身 F16 图片相比 |
+|---|---:|---:|---:|---:|---:|
+| TensorSharp，默认（`bf16`） | 0.960 s [0.960-0.970] | 2.11 s | 9.06 s | - | 24.7 dB，SSIM 0.908 |
+| TensorSharp，此前的 `int8`（按存储行舍入） | 0.780 s [0.780-0.780] | 2.08 s | 7.86 s | 24.0 dB，0.933 | 21.0 dB，0.860 |
+| TensorSharp，`int8`，旋转行 | 0.640 s [0.630-0.640] | 1.88 s | 6.58 s | 33.8 dB，0.986 | 25.4 dB，0.910 |
+| TensorSharp，ComfyUI 的 INT8 ConvRot 文件 | 0.630 s [0.630-0.640] | 2.17 s | 6.84 s | - | 26.8 dB，0.963 |
+| stable-diffusion.cpp `--linear-type dit=i8`，同一 GGUF | 0.488 s [0.488-0.490] | 1.57 s | 5.04 s | 32.9 dB，0.988 | 24.6 dB，0.906 |
+| ComfyUI 0.49，其 INT8 ConvRot 文件 | 0.413 s [0.406-0.413] | 2.88 s | 5.85 s | - | 36.9 dB，0.990（相对其 BF16 DiT） |
+
+加载时 192 个投影在约 1 秒内变成 6.5 GiB 的行。这些图片只是 8 步采样器的一个种子，算术上的细小变化就会改变细节：同样的行在
+两块显卡、两个版本上与默认图片的差距为 32.9 到 38.6 dB。使用同一个 INT8 文件时，TensorSharp 单步 0.63 s，ComfyUI 0.41 s：
+int8 乘法约占 TensorSharp 单步的 0.27 s，其余部分（注意力、旋转位置编码的乘法、归一化与残差运算，各为独立的图节点）是两者
+的差距所在。
+
 ## 实现与验证
 
 Qwen-Image-2.1 与 Qwen-Image-2.1-Turbo 是共享扩散运行时（`TensorSharp.Models/SharedDiffusion`）的一个
