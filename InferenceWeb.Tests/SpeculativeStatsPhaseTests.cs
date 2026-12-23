@@ -203,6 +203,12 @@ public partial class SpeculativeExecutionTests
     {
         private readonly Dictionary<string, int> _lengths = new(StringComparer.Ordinal);
         public long CommitCost { get; set; }
+        /// <summary>What each row of a window past its anchor adds to <see cref="FakeSpeculativeModel.VerifyCost"/>.</summary>
+        public long VerifyRowCost { get; set; }
+        /// <summary>What each of a window width's first <see cref="ColdVerifyRuns"/> verifies costs on top.</summary>
+        public long ColdVerifyCost { get; set; }
+        public int ColdVerifyRuns { get; set; } = 2;
+        private readonly Dictionary<int, int> _widthRuns = new();
         public int BatchedVerifies { get; private set; }
         public bool BatchedSpecCostGovernor { get; set; }
         public bool ExactVerifyWindow { get; set; }
@@ -241,7 +247,11 @@ public partial class SpeculativeExecutionTests
             float[] features)
         {
             BatchedVerifies++;
-            Clock?.Advance(VerifyCost);
+            Clock?.Advance(VerifyCost + VerifyRowCost * (window - 1) * requestIds.Count);
+            // A width's first runs build (and on some executors record) its graph.
+            _widthRuns.TryGetValue(window, out int runs);
+            _widthRuns[window] = runs + 1;
+            if (runs < ColdVerifyRuns) Clock?.Advance(ColdVerifyCost);
             for (int i = 0; i < requestIds.Count; i++)
                 for (int r = 0; r < window; r++)
                 {

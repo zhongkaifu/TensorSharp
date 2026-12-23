@@ -3253,6 +3253,8 @@ namespace TensorSharp.Runtime.Scheduling
             // state - release it here rather than leaving it to the GC.
             _specCtx?.Exec?.Dispose();
 
+            // (The single-sequence path keeps the speculator's own window and gate: the measured-cost policy sizes the
+            // unified step's windows, TryGetFusedSpecContext.)
             var exec = new SpeculativeExecution(spec, speculator, trunk, SharedGovernorFor(spec, speculator, seq)) { Timestamp = Timestamp };
             _logger.LogInformation(
                 "Speculative decoding armed for {EngineRequestId} (algorithm={Algorithm}, maxDraft={MaxDraft}, "
@@ -4017,6 +4019,14 @@ namespace TensorSharp.Runtime.Scheduling
                 kMaxes[i] = kMax;
             }
 
+            // The window the trunk runs for a sequence's rows (anchor and drafts): exactly them, or its row class.
+            int windowCap = window;
+            bool exactWindow = batched.BatchedSpecExactWindow;
+            int WindowFor(int rows)
+                => exactWindow
+                    ? rows <= 1 ? 1 : Math.Clamp(batched.SelectBatchedVerifyWindow(rows, windowCap, positions), Math.Min(rows, windowCap), windowCap)
+                    : windowCap > NarrowBatchedWindow && rows <= NarrowBatchedWindow ? NarrowBatchedWindow : windowCap;
+
             bool suffix = false;
             if (suffixWidth >= laneBudget && ctxs[0].BlockAccepted * 4 < suffixWidth * 3 && kMaxes[0] >= suffixWidth
                 && spec.MaxContextLength - positions[0] - 2 >= suffixWidth)
@@ -4044,7 +4054,7 @@ namespace TensorSharp.Runtime.Scheduling
                 {
                     // Preparing may take the carry the drafter holds (the first draft after a followed prompt).
                     batched.BindDraftState(requestIds[i]);
-                    if (ctxs[i].Exec.TryPrepareBatchDraft(positions[i], kMaxes[i], out float[]? carry, out int cap))
+                    if (ctxs[i].Exec.TryPrepareBatchDraft(positions[i], kMaxes[i], out float[]? carry, out int cap, n))
                     {
                         lanes.Add(i);
                         carries.Add(carry);
@@ -4061,7 +4071,9 @@ namespace TensorSharp.Runtime.Scheduling
                     {
                         int need = 1;
                         bool toWindow = batched.BatchDraftNarrowsToWindow;
-                        for (int j = 0; j < caps.Count; j++) need = Math.Max(need, toWindow ? ctxs[lanes[j]].Exec.MaxDraftTokens : caps[j]);
+                        // (Under the yield policy a sequence's cap is the width it planned for its drafter.)
+                        for (int j = 0; j < caps.Count; j++)
+                            need = Math.Max(need, toWindow && ctxs[lanes[j]].Exec.Yield == null ? ctxs[lanes[j]].Exec.MaxDraftTokens : caps[j]);
                         width = Math.Min(blockWidth, need);
                     }
                     var laneIds = new string[m];
@@ -4097,12 +4109,51 @@ namespace TensorSharp.Runtime.Scheduling
                     if (chained != null && chained[i])
                         continue;
                     batched.BindDraftState(requestIds[i]);
-                    ctxs[i].Exec.ProposeForBatch(anchors[i], positions[i], kMaxes[i], drafts[i]);
+                    ctxs[i].Exec.ProposeForBatch(anchors[i], positions[i], kMaxes[i], drafts[i], null, n, WindowFor);
+                }
+            }
+            // Under the yield policy the proposals came back ungated with their confidences: the step verifies the window
+            // whose expected accepted drafts, over its sequences, most exceed what that window's rows cost here
+            // (SpeculationYieldPolicy.ChooseWindow), and each sequence keeps the proposals that fit it. A window no
+            // proposal pays for is the anchors alone.
+            SpeculationYieldPolicy? policy = ctxs[0].Exec.Yield;
+            for (int i = 1; i < n && policy != null; i++)
+                if (!ReferenceEquals(ctxs[i].Exec.Yield, policy)) policy = null;
+            DraftSource source = suffix ? DraftSource.Lookup : DraftSource.Speculator;
+            if (policy != null)
+            {
+                int most = 0;
+                for (int i = 0; i < n; i++)
+                    most = Math.Max(most, drafts[i].Count);
+                if (most > 0)
+                {
+                    var expected = new double[n][];
+                    for (int i = 0; i < n; i++)
+                    {
+                        expected[i] = new double[drafts[i].Count + 1];
+                        ctxs[i].Exec.ExpectedAccepted(drafts[i].Count, source, expected[i]);
+                    }
+                    Span<int> candidates = most <= 64 ? stackalloc int[most] : new int[most];
+                    int count = 0;
+                    for (int k = 1; k <= most; k++)
+                    {
+                        int w = WindowFor(1 + k);
+                        if (count == 0 || candidates[count - 1] != w) candidates[count++] = w;
+                    }
+                    int chosen = policy.ChooseWindow(n, candidates[..count], w =>
+                    {
+                        double sum = 0;
+                        for (int i = 0; i < n; i++)
+                            sum += expected[i][Math.Min(w - 1, expected[i].Length - 1)];
+                        return sum;
+                    });
+                    for (int i = 0; i < n; i++)
+                        ctxs[i].Exec.TrimDrafts(drafts[i], chosen - 1);
                 }
             }
             // A sequence whose drafter paid for a block its gate kept none of verifies the block's first proposal where a two-row
             // verify costs about the one-row step it would run anyway (BatchedSpecVerifiesSunkProposal).
-            if (!suffix && batched.BatchedSpecVerifiesSunkProposal)
+            if (!suffix && policy == null && batched.BatchedSpecVerifiesSunkProposal)
                 for (int i = 0; i < n; i++)
                     if (drafts[i].Count == 0 && kMaxes[i] > 0)
                         ctxs[i].Exec.AppendLookahead(drafts[i], 1);
@@ -4186,6 +4237,8 @@ namespace TensorSharp.Runtime.Scheduling
             var kept = new int[n];
             var accepted = new List<int>[n];
             var nexts = new int[n];
+            // Whether a stop ended a sequence's acceptance before a mismatch did (the yield policy's acceptance counts).
+            var cutShort = new bool[n];
             // The canonical path verifies only rows already accepted by the ordinary target. It uses the
             // same one-row geometry regardless of the number of proposals or concurrent requests.
             CanonicalVerifyRow? canonicalRow = null;
@@ -4251,6 +4304,7 @@ namespace TensorSharp.Runtime.Scheduling
                 }
                 kept[i] = m + 1;
                 accepted[i] = acc;
+                cutShort[i] = stopped && m < drafts[i].Count;
                 // The row after the kept ones: its draw is the next token (drawn above unless a stop ended the run).
                 nexts[i] = stopped ? Draw(m) : draw;
             }
@@ -4298,6 +4352,9 @@ namespace TensorSharp.Runtime.Scheduling
             }
 
             long ticksPerSequence = (Timestamp() - started) / n;
+            // What the policy prices the next windows with: this width's verify and commit (before the governor's sample
+            // below, which reads what the width usually costs).
+            policy?.RecordStepCost(n, window, verifyTicks + commitTicks);
             for (int i = 0; i < n; i++)
             {
                 var seq = decodeWork[i].Sequence;
@@ -4305,10 +4362,10 @@ namespace TensorSharp.Runtime.Scheduling
                 int m = kept[i] - 1;
                 batched.BindDraftState(seq.RequestId);
                 ctx.Exec.CommitBatch(anchors[i], positions[i], drafts[i], m,
-                    rowFeatures, (long)i * window * feat, verifyTicks / n, commitTicks / n);
+                    rowFeatures, (long)i * window * feat, verifyTicks / n, commitTicks / n, source, cutShort[i]);
                 // The solo step's sample: its draft, verify, draws, commit and the drafter's catch-up.
                 if (solo)
-                    ctx.Exec.EndSoloBatchStep(kept[i], Timestamp() - started);
+                    ctx.Exec.EndSoloBatchStep(kept[i], Timestamp() - started, window, verifyTicks + commitTicks);
                 int next = nexts[i];
                 seq.LastLogits = null;
                 seq.AdvanceComputedTokens(kept[i]);
@@ -4335,6 +4392,8 @@ namespace TensorSharp.Runtime.Scheduling
             long flushShare = (Timestamp() - tFlush) / n;
             for (int i = 0; i < n; i++)
                 ctxs[i].Exec.AddBatchCatchUp(flushShare, drafts[i].Count > 0);
+            // The rate the policy prices a window's time at.
+            policy?.RecordStep(n, kept.Sum(), Timestamp() - started);
             if (batchGovernor != null)
             {
                 batchGovernor.Requests = requestIds;
@@ -4381,7 +4440,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // Preparing reads (and may take) the drafter's held carry and replays a stash that cannot fold.
                 batched.BindDraftState(requestIds[i]);
                 if (!ctxs[i].Exec.TryPrepareBatchChain(anchors[i], positions[i], kMaxes[i],
-                        out int[]? laneTokens, out float[]? laneRows, out int start, out int cap))
+                        out int[]? laneTokens, out float[]? laneRows, out int start, out int cap, n))
                     continue;
                 lanes.Add(i);
                 tokens.Add(laneTokens);
@@ -4400,7 +4459,7 @@ namespace TensorSharp.Runtime.Scheduling
             for (int j = 0; j < m; j++)
             {
                 laneIds[j] = requestIds[lanes[j]];
-                gates[j] = ctxs[lanes[j]].Exec.MinDraftProb;
+                gates[j] = ctxs[lanes[j]].Exec.DraftGate;
                 ids[j] = new int[caps[j]];
                 probs[j] = new float[caps[j]];
             }
@@ -4524,7 +4583,7 @@ namespace TensorSharp.Runtime.Scheduling
                 _fusedSpecDeclined.Add(seq.RequestId);
                 return false;
             }
-            var exec = new SpeculativeExecution(spec, speculator, trunk: null, SharedGovernorFor(spec, speculator, seq))
+            var exec = new SpeculativeExecution(spec, speculator, trunk: null, SharedGovernorFor(spec, speculator, seq), Speculation)
                 { Timestamp = Timestamp };
             if (!exec.CanSeedCommitted)
             {

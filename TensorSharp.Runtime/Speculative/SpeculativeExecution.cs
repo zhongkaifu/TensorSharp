@@ -119,6 +119,111 @@ namespace TensorSharp.Runtime.Speculative
             set => _speculator.MinDraftProb = value;
         }
 
+        private readonly SpeculationYieldPolicy? _yield;
+
+        /// <summary>The measured-cost policy that sizes this request's drafts and verify windows; null where the
+        /// speculator's own window and gate apply (see the constructor).</summary>
+        public SpeculationYieldPolicy? Yield => _yield;
+
+        /// <summary>The gate a draft pass run for this execution applies itself: none under <see cref="Yield"/> (the
+        /// policy chooses from every proposal's confidence), else <see cref="MinDraftProb"/>.</summary>
+        public float DraftGate => _yield != null ? 0f : MinDraftProb;
+
+        // This step's proposals' confidences under Yield, aligned with the drafts handed out (NaN: the drafter gave none).
+        private readonly List<float> _draftConf = new();
+
+        /// <summary>The confidences of the proposals the last draft call of this execution handed out (under
+        /// <see cref="Yield"/>; empty otherwise).</summary>
+        public IReadOnlyList<float> LastDraftConfidences => _draftConf;
+
+        // The draft width asked of a drafter whose width changes its cost, planned every PlanPeriod steps: each width is
+        // its own drafter graph, and a block that attends both ways proposes differently at each.
+        private int _plannedDraftTokens, _planAge;
+        private const int PlanPeriod = 16;
+
+        /// <summary>
+        /// Under <see cref="Yield"/>, the tokens this step asks its drafter for, at most <paramref name="kMax"/>: planned
+        /// from measured cost and acceptance by position where the count changes what the draft costs (a per-token head's
+        /// chain, a block drafted as wide as its window), everything a pass makes otherwise.
+        /// </summary>
+        private int PlanDraftTokens(int kMax, int lanes, Func<int, int>? windowOf)
+        {
+            if (_yield == null || kMax <= 1)
+                return kMax;
+            bool perToken = _speculator.DraftsPerToken;
+            if (!perToken && !(_speculator is BlockDraftSpeculator block && block.DraftsToWindow))
+                return kMax;
+            if (_plannedDraftTokens == 0 || ++_planAge >= PlanPeriod)
+            {
+                _plannedDraftTokens = _yield.PlanDraftTokens(DraftSource.Speculator, lanes, MaxDraftTokens, perToken, windowOf);
+                _planAge = 0;
+            }
+            return Math.Min(kMax, _plannedDraftTokens);
+        }
+
+        private const int SoloLanes = SpeculationYieldPolicy.SoloStep;
+
+        private double[] _cumulative = Array.Empty<double>();
+        private int[] _candidates = Array.Empty<int>();
+
+        /// <summary>
+        /// Under <see cref="Yield"/>, the window (anchor included) worth verifying of this step's <paramref name="count"/>
+        /// proposals from <paramref name="source"/> in a step of <paramref name="lanes"/> sequences: their expected
+        /// accepted prefix against the measured cost of each width (<see cref="SpeculationYieldPolicy.ChooseWindow"/>).
+        /// <paramref name="windowOf"/> maps 1 + k rows to the window the trunk runs for them (its row classes).
+        /// </summary>
+        public int ChooseWindow(int lanes, int count, DraftSource source, Func<int, int>? windowOf)
+        {
+            if (_yield == null || count <= 0)
+                return 1 + Math.Max(0, count);
+            if (_cumulative.Length < count + 1)
+            {
+                _cumulative = new double[count + 1];
+                _candidates = new int[count + 1];
+            }
+            Span<double> survival = count <= 64 ? stackalloc double[count] : new double[count];
+            _yield.PrefixSurvival(source, source == DraftSource.Speculator ? _draftConf : null, count, survival);
+            _cumulative[0] = 0;
+            int candidates = 0;
+            for (int j = 0; j < count; j++)
+            {
+                _cumulative[j + 1] = _cumulative[j] + survival[j];
+                int window = windowOf?.Invoke(j + 2) ?? j + 2;
+                if (candidates == 0 || _candidates[candidates - 1] != window)
+                    _candidates[candidates++] = window;
+            }
+            double[] cumulative = _cumulative;
+            return _yield.ChooseWindow(lanes, _candidates.AsSpan(0, candidates), w => cumulative[Math.Min(w - 1, count)]);
+        }
+
+        /// <summary>This step's proposals' chance of being accepted as a whole prefix, cumulative: entry j is the expected
+        /// number of accepted drafts among the first j (0 .. <paramref name="count"/>), by <see cref="Yield"/>'s measure.</summary>
+        public void ExpectedAccepted(int count, DraftSource source, Span<double> cumulativeOut)
+        {
+            cumulativeOut[0] = 0;
+            if (_yield == null || count <= 0)
+            {
+                for (int j = 1; j <= count; j++) cumulativeOut[j] = j;
+                return;
+            }
+            Span<double> survival = count <= 64 ? stackalloc double[count] : new double[count];
+            _yield.PrefixSurvival(source, source == DraftSource.Speculator ? _draftConf : null, count, survival);
+            for (int j = 0; j < count; j++)
+                cumulativeOut[j + 1] = cumulativeOut[j] + survival[j];
+        }
+
+        /// <summary>Cut this step's proposals (and their confidences) to the first <paramref name="count"/>: the rows the
+        /// policy chose to verify.</summary>
+        public void TrimDrafts(List<int> drafts, int count)
+        {
+            ArgumentNullException.ThrowIfNull(drafts);
+            if (count < 0) count = 0;
+            if (drafts.Count > count)
+                drafts.RemoveRange(count, drafts.Count - count);
+            if (_draftConf.Count > count)
+                _draftConf.RemoveRange(count, _draftConf.Count - count);
+        }
+
         /// <summary>Measure speculation against plain decoding at runtime and
         /// skip drafting while it is measurably slower. On by default.</summary>
         public bool AdaptiveSpeculation
@@ -147,7 +252,7 @@ namespace TensorSharp.Runtime.Speculative
         private readonly KeyValuePair<string, object?> _speculatorTag;
 
         public SpeculativeExecution(ISpeculativeTarget model, ISpeculator speculator, ISpecTrunk? trunk = null,
-            SpeculationCostGovernor? governor = null)
+            SpeculationCostGovernor? governor = null, SpeculationOptions? options = null)
         {
             _model = model ?? throw new ArgumentNullException(nameof(model));
             _speculator = speculator ?? throw new ArgumentNullException(nameof(speculator));
@@ -172,7 +277,22 @@ namespace TensorSharp.Runtime.Speculative
 
             _speculatorTag = new(Telemetry.TelemetryAttributes.Speculator, speculator.Name);
 
-            int k = Math.Min(speculator.MaxDraftTokens, Math.Max(0, model.SpecMaxDraftTokens));
+            // Measured-cost drafting (SpeculationYieldPolicy), decided once for the request: where the governor measures
+            // (an operator's TS_SPEC_ADAPTIVE=0 and the timing-free profiles keep the speculator's window and gate) and the
+            // operator set no gate of their own (an explicit --spec-pmin is that gate, exactly). The draft cap is then what
+            // the drafter makes in a pass rather than the window it was constructed for, within what the operator asked for.
+            int k = speculator.MaxDraftTokens;
+            if (options != null && Governor.Enabled && !options.MinDraftProb.HasValue)
+            {
+                _yield = Governor.Yield;
+                if (!options.MaxDraftTokensExplicit)
+                {
+                    k = speculator.ScoredDraftCapacity;
+                    if (options.MaxDraftTokens != SpeculationOptions.DefaultMaxDraftTokens)
+                        k = Math.Min(k, Math.Max(1, options.MaxDraftTokens));
+                }
+            }
+            k = Math.Min(k, Math.Max(0, model.SpecMaxDraftTokens));
             MaxDraftTokens = k;
             Stats.Speculator = speculator.Name;
             Stats.DraftWindow = k;
@@ -502,26 +622,38 @@ namespace TensorSharp.Runtime.Speculative
                 kMax = 0;
 
             _draftTokens.Clear();
+            _draftConf.Clear();
             if (kMax > 0)
             {
+                kMax = PlanDraftTokens(kMax, SoloLanes, null);
                 long tDraft0 = Timestamp();
                 _model.SpecEnsureCapacity(position + kMax + 1);
-                _speculator.Propose(
-                    new DraftContext
-                    {
-                        LastToken = lastToken,
-                        Position = position,
-                        MaxTokens = kMax,
-                        CarryHidden = _pendingH,
-                        History = history,
-                        AdjustLogits = adjustDraftLogits,
-                    },
-                    _draftTokens);
+                var draft = new DraftContext
+                {
+                    LastToken = lastToken,
+                    Position = position,
+                    MaxTokens = kMax,
+                    CarryHidden = _pendingH,
+                    History = history,
+                    AdjustLogits = adjustDraftLogits,
+                };
+                if (_yield != null)
+                    _speculator.ProposeScored(draft, _draftTokens, _draftConf);
+                else
+                    _speculator.Propose(draft, _draftTokens);
                 if (_draftTokens.Count > kMax)
                     throw new InvalidOperationException(
                         $"The {_speculator.Name} speculator proposed {_draftTokens.Count} tokens "
                         + $"for a verification window limited to {kMax} drafts.");
-                Stats.DraftTicks += Timestamp() - tDraft0;
+                long draftTicks = Timestamp() - tDraft0;
+                Stats.DraftTicks += draftTicks;
+                if (_yield != null)
+                {
+                    if (NeedsHidden)
+                        _yield.RecordDraftCost(kMax, draftTicks);
+                    // The proposals whose expected yield pays for their verify rows on this trunk's solo step.
+                    TrimDrafts(_draftTokens, ChooseWindow(SoloLanes, _draftTokens.Count, DraftSource.Speculator, null) - 1);
+                }
             }
 
             if (_draftTokens.Count == 0)
@@ -577,7 +709,10 @@ namespace TensorSharp.Runtime.Speculative
                         _carryValid = true;
                     }
                 }
-                Stats.PlainTicks += Timestamp() - tPlain0;
+                long plainTicks = Timestamp() - tPlain0;
+                Stats.PlainTicks += plainTicks;
+                _yield?.RecordStepCost(SoloLanes, 1, plainTicks);
+                _yield?.RecordStep(SoloLanes, 1, Timestamp() - tStep0);
 
                 // Reused, not freshly allocated: a vocabulary row is 500-600 KB, so
                 // one array per decoded token is a large-object allocation per token
@@ -659,6 +794,8 @@ namespace TensorSharp.Runtime.Speculative
             Telemetry.TensorSharpMetrics.SpeculativeTokensDrafted.Add(k, _architectureTag, _speculatorTag);
             Telemetry.TensorSharpMetrics.SpeculativeTokensAccepted.Add(m, _architectureTag, _speculatorTag);
             RecordAcceptedLength(k, m);
+            // (A draw the caller's stop rules changed ends the run as a mismatch does: the row after it is not accepted.)
+            _yield?.RecordWindow(DraftSource.Speculator, _draftConf, k, m);
 
             // Tell the trunk the accept count BEFORE deciding how to roll back: a
             // trunk that deferred post-verify state until this was known settles it
@@ -690,6 +827,8 @@ namespace TensorSharp.Runtime.Speculative
                 _trunk.Forward(keep, null, StepLogits, allLogitsRows: false);
                 Stats.RollbackTicks += Timestamp() - tRoll0;
             }
+            // What this window cost past its draft: the snapshot, the forward, the draws, the commit and any re-forward.
+            _yield?.RecordStepCost(SoloLanes, k + 1, Timestamp() - tSnap0);
 
             // Hand the kept tokens to the speculator with their exact trunk
             // hidden states.
@@ -715,6 +854,7 @@ namespace TensorSharp.Runtime.Speculative
                 Array.Copy(VerifyLogits, (long)m * _vocab, nextLogits, 0, _vocab);
             }
             // m accepted drafts plus the corrected/bonus token.
+            _yield?.RecordStep(SoloLanes, m + 1, Timestamp() - tStep0);
             RecordStep(speculated: true, tokensEmitted: m + 1, tStep0);
             return new SpeculativeStepOutcome
             {
@@ -739,31 +879,40 @@ namespace TensorSharp.Runtime.Speculative
         /// the sequence alone asks it first (<see cref="BeginSoloBatchStep"/>).
         /// </summary>
         public int ProposeForBatch(int lastToken, int position, int kMax, List<int> draftsOut,
-            Action<float[], IReadOnlyList<int>>? adjustDraftLogits = null)
+            Action<float[], IReadOnlyList<int>>? adjustDraftLogits = null, int lanes = 1, Func<int, int>? windowOf = null)
         {
             ArgumentNullException.ThrowIfNull(draftsOut);
             draftsOut.Clear();
+            _draftConf.Clear();
             (_speculator as BlockDraftSpeculator)?.ForgetLastBlock();
             kMax = Math.Min(kMax, MaxDraftTokens);
             kMax = Math.Min(kMax, _model.MaxContextLength - position - 2);
             if (kMax <= 0 || !EnsureCarry(position))
                 return 0;
+            kMax = PlanDraftTokens(kMax, lanes, windowOf);
             long t0 = Timestamp();
-            _speculator.Propose(
-                new DraftContext
-                {
-                    LastToken = lastToken,
-                    Position = position,
-                    MaxTokens = kMax,
-                    CarryHidden = _pendingH,
-                    AdjustLogits = adjustDraftLogits,
-                },
-                draftsOut);
+            var draft = new DraftContext
+            {
+                LastToken = lastToken,
+                Position = position,
+                MaxTokens = kMax,
+                CarryHidden = _pendingH,
+                AdjustLogits = adjustDraftLogits,
+            };
+            // Under the yield policy every proposal comes back with its confidence, and the caller verifies as many as
+            // their expected yield pays for (ChooseWindow); else the speculator's own gate has kept its drafts.
+            if (_yield != null)
+                _speculator.ProposeScored(draft, draftsOut, _draftConf);
+            else
+                _speculator.Propose(draft, draftsOut);
             if (draftsOut.Count > kMax)
                 throw new InvalidOperationException(
                     $"The {_speculator.Name} speculator proposed {draftsOut.Count} tokens "
                     + $"for a verification window limited to {kMax} drafts.");
-            Stats.DraftTicks += Timestamp() - t0;
+            long draftTicks = Timestamp() - t0;
+            Stats.DraftTicks += draftTicks;
+            if (_yield != null && NeedsHidden)
+                _yield.RecordDraftCost(kMax, draftTicks);
             // The solo step's governor sample is speculative when the step paid for speculation: a learned drafter ran its
             // head, or there are drafts to verify. A weight-free drafter's matchless lookup paid nothing, and the step then
             // runs the batched verify with its anchor alone, which on the unified trunk is the plain decode step itself
@@ -799,6 +948,25 @@ namespace TensorSharp.Runtime.Speculative
         public void EndSoloBatchStep(int tokensEmitted, long elapsedTicks)
             => RecordStepTicks(_batchStepDrafted, tokensEmitted, elapsedTicks);
 
+        /// <summary>
+        /// <see cref="EndSoloBatchStep(int, long)"/> for a step whose verify of <paramref name="window"/> rows took
+        /// <paramref name="windowTicks"/> of its <paramref name="elapsedTicks"/>. Under <see cref="Yield"/> a window whose
+        /// graph is still being built is no sample for the governor (a 256-token first request on an RTX PRO 4000 read
+        /// plain decoding at 19.5 ms a token where it takes 10.2: its few plain samples were the one-row graph's builds),
+        /// and a stalled step counts as a few steps' worth.
+        /// </summary>
+        public void EndSoloBatchStep(int tokensEmitted, long elapsedTicks, int window, long windowTicks)
+        {
+            if (_yield != null && window > 0)
+            {
+                long judged = _yield.JudgedStepTicks(1, window, windowTicks);
+                if (judged < 0)
+                    return;
+                elapsedTicks -= windowTicks - judged;
+            }
+            RecordStepTicks(_batchStepDrafted, tokensEmitted, elapsedTicks);
+        }
+
         // Whether this step's drafter ran (ProposeForBatch, AcceptBatchDraft, AcceptBatchChain): a solo step's governor sample.
         private bool _batchStepDrafted;
         internal bool BatchStepDrafted => _batchStepDrafted;
@@ -822,13 +990,16 @@ namespace TensorSharp.Runtime.Speculative
         /// trunk kept the drafter in step with); the caller binds this sequence's drafter
         /// state first.
         /// </summary>
-        public bool TryPrepareBatchDraft(int position, int kMax, [NotNullWhen(true)] out float[]? carry, out int maxTokens)
+        public bool TryPrepareBatchDraft(int position, int kMax, [NotNullWhen(true)] out float[]? carry, out int maxTokens,
+            int lanes = 2)
         {
             carry = null;
+            _draftConf.Clear();
             (_speculator as BlockDraftSpeculator)?.ForgetLastBlock();
             maxTokens = Math.Min(Math.Min(kMax, MaxDraftTokens), _model.MaxContextLength - position - 2);
             if (!SupportsBatchDraft || maxTokens <= 0 || !EnsureCarry(position))
                 return false;
+            maxTokens = PlanDraftTokens(maxTokens, lanes, windowOf: null);
             carry = _pendingH!;
             return true;
         }
@@ -852,11 +1023,15 @@ namespace TensorSharp.Runtime.Speculative
         {
             ArgumentNullException.ThrowIfNull(draftsOut);
             draftsOut.Clear();
+            _draftConf.Clear();
             Stats.DraftTicks += draftTicks;
             _batchStepDrafted = true;
             if (_speculator is not BlockDraftSpeculator block)
                 return 0;
-            return block.SelectDrafts(blockTokens, blockConf, Math.Min(blockTokens.Length, blockConf.Length), maxTokens, draftsOut);
+            int n = Math.Min(blockTokens.Length, blockConf.Length);
+            return _yield != null
+                ? block.TakeScored(blockTokens, blockConf, n, maxTokens, draftsOut, _draftConf)
+                : block.SelectDrafts(blockTokens, blockConf, n, maxTokens, draftsOut);
         }
 
         /// <summary>
@@ -887,14 +1062,16 @@ namespace TensorSharp.Runtime.Speculative
         /// sequence's drafter state first; nothing is taken from the speculator until <see cref="AcceptBatchChain"/>.
         /// </summary>
         public bool TryPrepareBatchChain(int lastToken, int position, int kMax, [NotNullWhen(true)] out int[]? tokens,
-            [NotNullWhen(true)] out float[]? hRows, out int start, out int maxTokens)
+            [NotNullWhen(true)] out float[]? hRows, out int start, out int maxTokens, int lanes = 2)
         {
             tokens = null;
             hRows = null;
             start = position;
             maxTokens = Math.Min(Math.Min(kMax, MaxDraftTokens), _model.MaxContextLength - position - 2);
+            _draftConf.Clear();
             if (!SupportsBatchChain || maxTokens <= 0 || !EnsureCarry(position))
                 return false;
+            maxTokens = PlanDraftTokens(maxTokens, lanes, windowOf: null);
             ((DraftHeadSpeculator)_speculator).PrepareChain(lastToken, position, _pendingH!, out tokens, out hRows, out start);
             return true;
         }
@@ -906,11 +1083,12 @@ namespace TensorSharp.Runtime.Speculative
         {
             ArgumentNullException.ThrowIfNull(draftsOut);
             draftsOut.Clear();
+            _draftConf.Clear();
             Stats.DraftTicks += draftTicks;
             _batchStepDrafted = true;
             if (_speculator is not DraftHeadSpeculator head)
                 return 0;
-            int count = head.AcceptChain(ids, probs, steps, draftsOut);
+            int count = head.AcceptChain(ids, probs, steps, draftsOut, _yield != null ? _draftConf : null);
             if (count > MaxDraftTokens)
                 throw new InvalidOperationException(
                     $"A batched draft chain proposed {count} tokens for a window limited to {MaxDraftTokens} drafts.");
@@ -940,12 +1118,15 @@ namespace TensorSharp.Runtime.Speculative
         /// drafted nothing is a plain step, charged both and its own catch-up, as the solo plain step is.
         /// </summary>
         public void CommitBatch(int lastToken, int position, IReadOnlyList<int> drafts, int accepted,
-            float[]? rowFeatures, long rowOffset, long verifyTicks, long commitTicks = 0)
+            float[]? rowFeatures, long rowOffset, long verifyTicks, long commitTicks = 0,
+            DraftSource source = DraftSource.Speculator, bool cutShort = false)
         {
             ArgumentNullException.ThrowIfNull(drafts);
             if (accepted < 0 || accepted > drafts.Count)
                 throw new ArgumentOutOfRangeException(nameof(accepted));
             int k = drafts.Count;
+            // What the policy learns its acceptance from: this window's proposals, by confidence where the drafter gave one.
+            _yield?.RecordWindow(source, source == DraftSource.Speculator ? _draftConf : null, k, accepted, cutShort);
             if (k > 0)
             {
                 Stats.VerifySteps++;

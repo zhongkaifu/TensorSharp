@@ -51,17 +51,19 @@ public class SpeculationCostGovernorTests
     {
         var g = WinningRound();
         // The text turned into free prose: 2 tokens per 63 ms step = 31 ms/token against 15 plain. The decayed
-        // evidence still holds the probe's eight 5 ms/token steps, so the verdict takes eleven of these.
-        for (int i = 0; i < 10; i++)
+        // evidence still holds the probe's eight 5 ms/token steps, so the verdict takes about ten of these: it is not
+        // read before the hold has watched eight, and its tolerance narrows as the evidence fills (15% at the probe's
+        // eight steps, half that at the thirty-three the decay keeps).
+        int parkedAt = 0;
+        for (int i = 1; i <= 12 && parkedAt == 0; i++)
         {
             Assert.True(g.AllowsSpeculation(), $"losing step {i}");
             g.Record(speculated: true, tokensEmitted: 2, elapsedTicks: Ticks(63));
+            if (g.IsParked) parkedAt = i;
         }
-        Assert.False(g.IsParked, "ten losing steps do not yet outweigh the probe");
-        g.Record(speculated: true, tokensEmitted: 2, elapsedTicks: Ticks(63));
-        Assert.True(g.IsParked, "the eleventh losing step parks the hold");
+        Assert.InRange(parkedAt, 9, 11);
         Assert.False(g.AllowsSpeculation());
-        Assert.True(g.SpecMsPerToken > 15 * 1.15);
+        Assert.True(g.SpecMsPerToken > 15 * 1.07);
     }
 
     [Fact]

@@ -211,13 +211,24 @@ namespace TensorSharp.Runtime.Speculative
         /// acceptance and four times a plain step's cost parks after ~7, one barely over the margin after ~11.
         /// </summary>
         private const double EvidenceDecay = 0.97;
-        private double _evSpecTicks, _evSpecTokens, _evPlainTicks, _evPlainTokens;
+        private double _evSpecTicks, _evSpecTokens, _evPlainTicks, _evPlainTokens, _evSpecSteps;
 
         private void AddSpecEvidence(long ticks, int tokens)
         {
             _evSpecTicks = _evSpecTicks * EvidenceDecay + ticks;
             _evSpecTokens = _evSpecTokens * EvidenceDecay + tokens;
+            _evSpecSteps = _evSpecSteps * EvidenceDecay + 1;
         }
+
+        /// <summary>
+        /// How much slower than plain decoding the long-run evidence may read before speculation is parked on it. The
+        /// probe's margin (<see cref="SpecWinMargin"/>) is a tolerance for eight noisy steps; the evidence holds more, and
+        /// an estimate's error shrinks with the square root of its samples, so its tolerance does too: 15% at eight steps,
+        /// 7% at the thirty-three the decay keeps. A drafter that stays a tenth slower than plain decoding was inside the
+        /// probe's margin for good.
+        /// </summary>
+        private double EvidenceMargin
+            => 1 + (_winMargin - 1) * Math.Sqrt(_probeSpecSteps / Math.Max(_probeSpecSteps, _evSpecSteps));
 
         private void AddPlainEvidence(long ticks, int tokens)
         {
@@ -237,6 +248,15 @@ namespace TensorSharp.Runtime.Speculative
         /// free).
         /// </summary>
         public bool Enabled { get; set; } = DefaultEnabled;
+
+        /// <summary>
+        /// The measured-cost policy that sizes the speculation this governor allows: how many tokens to draft and how many
+        /// rows to verify, from the step costs and the acceptance it records (<see cref="SpeculationYieldPolicy"/>). It
+        /// lives here because it is shared exactly as the governor is (one per executor and drafter profile) and is read
+        /// only while the governor is <see cref="Enabled"/>: a profile that must not follow the clock (TS_SPEC_ADAPTIVE=0,
+        /// a timing-free greedy schedule) keeps the speculator's own window and gate.
+        /// </summary>
+        public SpeculationYieldPolicy Yield { get; } = new();
         public string SelectionSource { get; internal set; } = "legacy-default";
 
         internal static readonly string? AdaptiveEnvironmentSnapshot = Environment.GetEnvironmentVariable("TS_SPEC_ADAPTIVE");
@@ -353,7 +373,7 @@ namespace TensorSharp.Runtime.Speculative
                     {
                         // Judged on the long-run evidence the window has just been added to, not on the window alone.
                         SpecMsPerToken = EvidenceSpecMs;
-                        if (SpecMsPerToken > EvidencePlainMs * _winMargin)
+                        if (SpecMsPerToken > EvidencePlainMs * EvidenceMargin)
                         {
                             // The win stopped being one: park with the usual backoff.
                             _specWins = false;
@@ -423,7 +443,7 @@ namespace TensorSharp.Runtime.Speculative
             // an unlucky stretch does not overrule the steps before it, and a real loss shows in both.
             double plainMs = MsPerToken(_plainTicks, _plainTokens);
             _specWins = specMs <= plainMs * _winMargin
-                || (EvidenceSpecMs > 0 && EvidencePlainMs > 0 && EvidenceSpecMs <= EvidencePlainMs * _winMargin);
+                || (EvidenceSpecMs > 0 && EvidencePlainMs > 0 && EvidenceSpecMs <= EvidencePlainMs * EvidenceMargin);
             if (_specWins) Wins++; else Losses++;
             _consecutiveLosses = _specWins ? 0 : _consecutiveLosses + 1;
             _parkedRemaining = _specWins
@@ -468,7 +488,7 @@ namespace TensorSharp.Runtime.Speculative
             _winHold = WinRecheckInterval;
             _wideWin = false;
             Wins = Losses = ParkedSteps = 0;
-            _evSpecTicks = _evSpecTokens = _evPlainTicks = _evPlainTokens = 0;
+            _evSpecTicks = _evSpecTokens = _evPlainTicks = _evPlainTokens = _evSpecSteps = 0;
             // A fresh governor has measured nothing; leaving the last run's
             // rates behind would make a per-turn log report numbers from the
             // previous turn's context length.

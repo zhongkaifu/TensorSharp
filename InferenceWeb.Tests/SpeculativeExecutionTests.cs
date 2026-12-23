@@ -1624,9 +1624,18 @@ public partial class SpeculativeExecutionTests
 
         /// <summary>One-pass block draft: position i predicts the token after
         /// position pos+i, mirroring what a DSpark block does.</summary>
+        /// <summary>What one block draft pass costs (<see cref="DraftCost"/> is a per-token head's step).</summary>
+        public long BlockDraftCost { get; set; }
+        /// <summary>The widths the block drafter was asked for, in order.</summary>
+        public List<int> BlockDraftWidths { get; } = new();
+        public bool BlockIsCausal { get; set; }
+        public bool DraftBlockIsCausal => BlockIsCausal;
+
         public int DraftBlock(int lastToken, float[] hPrev, int position, int[] draftOut, float[] confOut)
         {
             BlockDraftCalls++;
+            BlockDraftWidths.Add(draftOut.Length);
+            Clock?.Advance(BlockDraftCost);
             float expectH = position == 0 ? 0f : position;
             if (!CarryOnDevice && Math.Abs(hPrev[0] - expectH) > 0.001f)
                 ProtocolViolations.Add($"block draft at pos {position} got hPrev {hPrev[0]} (expected {expectH})");
