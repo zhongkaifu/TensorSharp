@@ -433,60 +433,6 @@ namespace tsg
         return enabled;
     }
 
-    bool vram_log_verbose()
-    {
-        static const bool enabled = []{
-            const char* e = std::getenv("TS_GGML_LOG_VRAM");
-            return e != nullptr && e[0] == '2';
-        }();
-        return enabled;
-    }
-
-    void vram_log_ctx_breakdown(const char* tag, ggml_context* ctx, int top_n)
-    {
-        if (!vram_log_verbose() || ctx == nullptr)
-            return;
-
-        // Only tensors that are still unbound get a slot from
-        // ggml_backend_alloc_ctx_tensors; views alias their source and weights
-        // already point at their cached device buffer.
-        std::unordered_map<std::string, std::pair<int, std::size_t>> by_name;
-        std::size_t total = 0;
-        int count = 0;
-        for (ggml_tensor* t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t))
-        {
-            if (t->data != nullptr || t->view_src != nullptr)
-                continue;
-            const std::size_t bytes = ggml_nbytes(t);
-            total += bytes;
-            ++count;
-            const char* raw = ggml_get_name(t);
-            std::string name = (raw != nullptr && raw[0] != '\0') ? raw : "(unnamed)";
-            // Per-layer tensors are usually named "<role>_<layer>"; strip a
-            // trailing numeric suffix so all 65 layers aggregate into one row.
-            std::size_t cut = name.find_last_not_of("0123456789");
-            if (cut != std::string::npos && cut + 1 < name.size() &&
-                (name[cut] == '_' || name[cut] == '.' || name[cut] == '-'))
-                name.resize(cut);
-            auto& slot = by_name[name];
-            slot.first += 1;
-            slot.second += bytes;
-        }
-
-        std::vector<std::pair<std::string, std::pair<int, std::size_t>>> rows(by_name.begin(), by_name.end());
-        std::sort(rows.begin(), rows.end(),
-            [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
-
-        std::fprintf(stderr, "[TSVRAM] %s breakdown: %d unbound tensors, %.1f MB\n",
-            tag, count, total / (1024.0 * 1024.0));
-        const int limit = (top_n > 0 && top_n < static_cast<int>(rows.size())) ? top_n : static_cast<int>(rows.size());
-        for (int i = 0; i < limit; i++)
-            std::fprintf(stderr, "[TSVRAM]     %-40s x%-5d %9.1f MB\n",
-                rows[i].first.c_str(), rows[i].second.first,
-                rows[i].second.second / (1024.0 * 1024.0));
-        std::fflush(stderr);
-    }
-
     void vram_log(const char* tag, std::int64_t bytes)
     {
         if (!vram_log_enabled())
@@ -2265,12 +2211,6 @@ namespace tsg
         return { base, view, static_cast<std::size_t>(desc.raw_bytes) };
     }
 
-    TensorBinding create_contiguous_binding(ggml_context* ctx, const ContiguousTensorDesc& desc)
-    {
-        ggml_tensor* tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, desc.element_count);
-        return { tensor, tensor, static_cast<std::size_t>(desc.element_count * static_cast<std::int64_t>(sizeof(float))) };
-    }
-
     TensorBinding create_direct_m2_binding(ggml_context* ctx, const TensorView2DDesc& desc)
     {
         ggml_tensor* base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, desc.raw_bytes / static_cast<std::int64_t>(sizeof(float)));
@@ -2619,37 +2559,7 @@ namespace tsg
         return true;
     }
 
-    bool create_binding_from_host_ptr_contiguous(
-        ggml_context* ctx, ggml_backend_t backend, const ContiguousTensorDesc& desc,
-        TensorBinding& out_binding, ggml_backend_buffer_t& out_buffer)
-    {
-        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-        std::size_t raw_bytes = static_cast<std::size_t>(desc.element_count) * sizeof(float);
-        if (!can_use_host_ptr_buffer(backend, dev, desc.data, raw_bytes)) return false;
-
-        out_buffer = ggml_backend_dev_buffer_from_host_ptr(dev, desc.data, raw_bytes, raw_bytes);
-        if (out_buffer == nullptr) return false;
-
-        ggml_tensor* base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, desc.element_count);
-        if (base == nullptr) { ggml_backend_buffer_free(out_buffer); out_buffer = nullptr; return false; }
-
-        ggml_status st = ggml_backend_tensor_alloc(out_buffer, base, const_cast<void*>(desc.data));
-        if (st != GGML_STATUS_SUCCESS) { ggml_backend_buffer_free(out_buffer); out_buffer = nullptr; return false; }
-
-        out_binding = { base, base, raw_bytes };
-        return true;
-    }
-
     // --- Tensor reshape helpers ---
-
-    ggml_tensor* sum_rows_to_feature_vector(ggml_context* ctx, ggml_tensor* tensor)
-    {
-        ggml_tensor* transposed = ggml_transpose(ctx, tensor);
-        ggml_tensor* transposed_contiguous = transposed == nullptr ? nullptr : ggml_cont(ctx, transposed);
-        ggml_tensor* summed = transposed_contiguous == nullptr ? nullptr : ggml_sum_rows(ctx, transposed_contiguous);
-        ggml_tensor* restored = summed == nullptr ? nullptr : ggml_transpose(ctx, summed);
-        return restored == nullptr ? nullptr : ggml_cont(ctx, restored);
-    }
 
     // --- Op-code dispatch helpers ---
 
@@ -2728,42 +2638,6 @@ namespace tsg
     }
 
     // --- Cross-entropy label buffer ---
-
-    bool build_cross_entropy_label_buffer(
-        std::vector<float>& labels,
-        const ContiguousTensorDesc& target_indices_desc,
-        std::int64_t rows, std::int64_t cols, float label_smooth)
-    {
-        if (target_indices_desc.element_count != rows)
-        {
-            set_last_error("Target index count must match the number of probability rows for ggml crossentropyloss.");
-            return false;
-        }
-
-        const float base_value = label_smooth > 0.0f
-            ? (label_smooth / static_cast<float>(cols))
-            : 0.0f;
-        const float target_value = 1.0f - label_smooth + (label_smooth / static_cast<float>(cols));
-
-        labels.assign(static_cast<std::size_t>(rows * cols), base_value);
-
-        std::vector<std::int32_t> target_indices;
-        if (!read_i32_values(target_indices, target_indices_desc, "targetIndices"))
-            return false;
-
-        for (std::int64_t row = 0; row < rows; ++row)
-        {
-            const std::int64_t target_index = static_cast<std::int64_t>(target_indices[static_cast<std::size_t>(row)]);
-            if (target_index < 0 || target_index >= cols)
-            {
-                set_last_error("Target index out of range for ggml crossentropyloss.");
-                return false;
-            }
-            labels[static_cast<std::size_t>(row * cols + target_index)] = target_value;
-        }
-
-        return true;
-    }
 
     // ------------------------------------------------------------------
     // Whole-model graph profiler (TS_GGML_NODE_PROFILE) — see the header.
@@ -3248,9 +3122,8 @@ namespace tsg
     #if defined(TSG_GGML_USE_METAL)
         if (backend_is_metal())
         {
-            // The operands where ggml-metal holds them (no host staging); TS_MPS_CONV_STAGED=1 stages them as before.
-            static const bool staged = []{ const char* e = std::getenv("TS_MPS_CONV_STAGED"); return e != nullptr && e[0] == '1'; }();
-            if (!staged && tsg_mps_conv2d_tensors(g_backend, kern, act, node, s0, p0)) return true;
+            // The operands where ggml-metal holds them (no host staging); host copies serve what that declines.
+            if (tsg_mps_conv2d_tensors(g_backend, kern, act, node, s0, p0)) return true;
             std::vector<std::uint8_t> kbuf((std::size_t) ggml_nbytes(kern));
             std::vector<float> ah((std::size_t) ggml_nelements(act));
             std::vector<float> oh((std::size_t) ggml_nelements(node));
@@ -4121,7 +3994,7 @@ TSG_EXPORT int TSGgml_RecreateBackend()
 // Vae.Decode, to hand that scratch back; the next graph re-creates the gallocr on demand.
 // The device bytes the shared compute arenas of the active rank hold now, for a caller that accounts device memory: [0] the
 // one-shot graphs' reused allocator (a prompt step's arena), [1] the per-op reuse buffer, [2] the MoE-offload streaming
-// graphs' allocator, [3] the kept arenas of the graph slots (all ranks). Returns how many entries it wrote.
+// graphs' allocator, [3] 0 (no graph slot keeps an arena). Returns how many entries it wrote.
 TSG_EXPORT int TSGgml_SharedArenaBytes(long long* out, int capacity)
 {
     if (out == nullptr || capacity <= 0) return 0;
@@ -4143,10 +4016,17 @@ TSG_EXPORT int TSGgml_SharedArenaBytes(long long* out, int capacity)
         if (slot.gallocr != nullptr && slot.backend == g_backend)
             values[2] = static_cast<long long>(ggml_gallocr_get_buffer_size(slot.gallocr, 0));
     }
-    values[3] = tsg::kept_arena_bytes();
     const int n = capacity < 4 ? capacity : 4;
     for (int i = 0; i < n; ++i) out[i] = values[i];
     return n;
+}
+
+// Frees the MoE-offload streaming graphs' allocator (tsg::release_moe_stream_gallocr) and returns the bytes freed: what a
+// caller that is about to need device memory (a concurrent request's state, a run's compute) can get back first. Called
+// between steps.
+TSG_EXPORT long long TSGgml_ReleaseKeptArenas()
+{
+    return tsg::release_moe_stream_gallocr();
 }
 
 // TSGgml_SharedArenaBytes for the device of `rank` (a mesh's tensor-parallel rank or layer-split stage), the calling thread's rank
@@ -4237,68 +4117,6 @@ TSG_EXPORT void TSGgml_ClearOffloadableState()
         g_offloadable_lru_map.clear();
         g_offloadable_resident_bytes = 0;
         g_offloadable_budget = 0;
-    }
-}
-
-// Page-lock (cudaHostRegister) a host memory region so device uploads from it
-// use the fast DMA path (~2x pageable copy throughput). Used for weight regions
-// that stream to the GPU every step because they did not fit the residency
-// budget. CUDA-only; returns 0 (no-op) on other backends or failure. The caller
-// MUST unregister before the memory is unmapped/freed (mmap'd GGUF regions!).
-TSG_EXPORT int TSGgml_RegisterPinnedHostBuffer(void* ptr, int64_t bytes)
-{
-#if defined(GGML_USE_CUDA)
-    if (g_backend_type == BACKEND_TYPE_CUDA && g_backend != nullptr && ptr != nullptr && bytes > 0)
-    {
-        // ggml-cuda gates cudaHostRegister behind this env var (returns false
-        // without it); our callers opt in explicitly, so satisfy the gate here.
-        static const int s_env_once = []() {
-#if defined(_WIN32)
-            _putenv_s("GGML_CUDA_REGISTER_HOST", "1");
-#else
-            setenv("GGML_CUDA_REGISTER_HOST", "1", 0);
-#endif
-            return 0;
-        }();
-        (void)s_env_once;
-        // NOTE: ggml registers with cudaHostRegisterReadOnly, so this is for
-        // host->device upload sources (streamed weights) only — do not use it
-        // for buffers the device writes back to.
-        if (ggml_backend_cuda_register_host_buffer(ptr, static_cast<std::size_t>(bytes)))
-            return 1;
-#if defined(TSG_GGML_USE_CUDA)
-        // A driver that locks no read-only mapping refuses a model file's: its mapping made writable (private), then
-        // registered again (ggml registers read-only).
-        if (tsg::host_mapping_make_registrable(ptr, static_cast<std::size_t>(bytes)))
-            return ggml_backend_cuda_register_host_buffer(ptr, static_cast<std::size_t>(bytes)) ? 1 : 0;
-#endif
-        return 0;
-    }
-#else
-    (void)ptr; (void)bytes;
-#endif
-    return 0;
-}
-
-TSG_EXPORT void TSGgml_UnregisterPinnedHostBuffer(void* ptr)
-{
-#if defined(GGML_USE_CUDA)
-    if (g_backend_type == BACKEND_TYPE_CUDA && g_backend != nullptr && ptr != nullptr)
-        ggml_backend_cuda_unregister_host_buffer(ptr);
-#else
-    (void)ptr;
-#endif
-}
-
-// Set the byte ceiling for device-local copy residency (discrete-GPU weight
-// caching). Zero (or negative) disables the cap. See ggml_ops_internal.h.
-TSG_EXPORT void TSGgml_SetDeviceCopyBudget(int64_t bytes)
-{
-    for (int r = 0; r < tsg::g_device_count.load(std::memory_order_acquire); ++r)
-    {
-        tsg::ScopedRank rank(r);
-        std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
-        g_device_copy_budget_bytes = bytes > 0 ? bytes : 0;
     }
 }
 
@@ -4681,28 +4499,6 @@ static bool cached_buffer_ranges(void* base, const std::int64_t* offsets, const 
     return true;
 }
 
-// Fault a set of host spans in from several threads before many small downloads
-// land in them: each download alone is under prefault_host_ranges' threshold, and
-// together they ran at single-thread page-fault speed (48 x 3 MB recurrent states).
-TSG_EXPORT void TSGgml_PrefaultHostSpans(void* const* ptrs, const std::int64_t* lengths, int count)
-{
-    if (ptrs == nullptr || lengths == nullptr || count <= 0)
-        return;
-    char* base = nullptr;
-    for (int i = 0; i < count; i++)
-        if (ptrs[i] != nullptr && (base == nullptr || static_cast<char*>(ptrs[i]) < base))
-            base = static_cast<char*>(ptrs[i]);
-    if (base == nullptr)
-        return;
-    std::vector<std::int64_t> offsets(static_cast<std::size_t>(count)), spans(static_cast<std::size_t>(count));
-    for (int i = 0; i < count; i++)
-    {
-        offsets[i] = ptrs[i] != nullptr ? static_cast<char*>(ptrs[i]) - base : 0;
-        spans[i] = ptrs[i] != nullptr ? lengths[i] : 0;
-    }
-    tsg::prefault_host_ranges(base, offsets.data(), spans.data(), count);
-}
-
 TSG_EXPORT int TSGgml_SyncHostBufferRanges(void* ptr, const std::int64_t* offsets, const std::int64_t* lengths, int count)
 {
     host_read_barrier();   // as TSGgml_SyncHostBuffer
@@ -4719,69 +4515,6 @@ TSG_EXPORT int TSGgml_SyncHostBufferRanges(void* ptr, const std::int64_t* offset
     }
     set_last_error("Failed to synchronize a range of a cached GGML device buffer back to host memory.");
     return 0;
-}
-
-// Download ranges of an IDLE cached device copy from a background thread, so an
-// idle prefix-cache holder's K/V reaches host memory before memory pressure needs
-// its device copy back. Unlike TSGgml_SyncHostBufferRanges there is no global
-// host_read_barrier or backend synchronize: the main thread may be computing on
-// the shared stream. ggml-cuda's tensor_get copies on the calling thread's own
-// stream and waits for that stream only, so the transfer overlaps those kernels.
-// The caller guarantees that no queued or future work writes this buffer while the
-// copy runs (a retained, unbound holder whose last write has completed) and that
-// nothing frees the device copy or the host bytes meanwhile. Single device only.
-// Returns 1 when the ranges were copied, 0 when there is no matching device copy,
-// and -1 on failure.
-TSG_EXPORT int TSGgml_SyncIdleHostBufferRanges(void* ptr, const std::int64_t* offsets, const std::int64_t* lengths, int count)
-{
-    try
-    {
-        if (ptr == nullptr || count <= 0 || offsets == nullptr || lengths == nullptr)
-            return 0;
-        if (tsg::multi_device_live())
-            return -1;
-        ggml_backend_buffer_t buffer = nullptr;
-        std::size_t buffer_offset = 0;
-        tsg::CachedBufferMode mode = tsg::CachedBufferMode::HostPtr;
-        std::size_t cached_bytes = 0;
-        {
-            std::lock_guard<std::mutex> lock(g_host_buffer_cache_mutex);
-            auto it = g_host_buffer_cache.find(ptr);
-            if (it == g_host_buffer_cache.end())
-                return 0;
-            buffer = it->second.buffer;
-            buffer_offset = it->second.offset;
-            mode = it->second.mode;
-            cached_bytes = it->second.bytes;
-        }
-        if (mode != tsg::CachedBufferMode::DeviceCopy || buffer == nullptr)
-            return 0;
-        for (int i = 0; i < count; ++i)
-            if (offsets[i] < 0 || lengths[i] < 0 || static_cast<std::size_t>(offsets[i] + lengths[i]) > cached_bytes)
-                return 0;
-        void* addr = ggml_backend_buffer_get_base(buffer);
-        if (addr != nullptr)
-            addr = static_cast<char*>(addr) + buffer_offset;
-        if (addr == nullptr)
-            return -1;
-        ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, /*no_alloc=*/true };
-        ggml_context* ctx = ggml_init(ip);
-        if (ctx == nullptr)
-            return -1;
-        ggml_tensor* tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, static_cast<std::int64_t>(cached_bytes));
-        bool ok = tensor != nullptr && ggml_backend_tensor_alloc(buffer, tensor, addr) == GGML_STATUS_SUCCESS;
-        if (ok)
-        {
-            tsg::prefault_host_ranges(ptr, offsets, lengths, count);
-            for (int i = 0; i < count; ++i)
-                if (lengths[i] > 0)
-                    ggml_backend_tensor_get(tensor, static_cast<char*>(ptr) + offsets[i],
-                        static_cast<std::size_t>(offsets[i]), static_cast<std::size_t>(lengths[i]));
-        }
-        ggml_free(ctx);
-        return ok ? 1 : -1;
-    }
-    catch (...) { return -1; }
 }
 
 // Background download of ranges of SRC's cached device copy into DST, another host

@@ -58,11 +58,6 @@ extern "C" bool tsg_cudnn_sdpa_f32_strided(const float* q, int64_t q_stride_s, i
 // stridedQ also admits a Q that is a strided view (a permutation of [D, H, Sq]).
 bool sdpa_wants(const ggml_tensor* node, bool stridedQ);
 
-bool h3_sdpa_wants(const ggml_tensor* node, void*)
-{
-    return sdpa_wants(node, false);
-}
-
 bool sdpa_wants(const ggml_tensor* node, bool stridedQ)
 {
     if (node->op != GGML_OP_FLASH_ATTN_EXT) return false;
@@ -851,24 +846,4 @@ ggml_status dit_offload_compute(ggml_backend_t backend, ggml_cgraph* graph, cons
     return status;
 }
 
-// Declared in ggml_ops_internal.h (C++ linkage) for other models' graphs.
-    bool cudnn_sdpa_node_wants(const ggml_tensor* node)
-    {
-#if defined(TSG_GGML_USE_CUDA) && defined(TSG_HAVE_CUDNN)
-        return g_backend_type == BACKEND_TYPE_CUDA && sdpa_wants(node, true) && tsg_cudnn_sdpa_available();
-#else
-        (void) node;
-        return false;
-#endif
-    }
-
-    bool cudnn_sdpa_node_run(ggml_tensor* node)
-    {
-#if defined(TSG_GGML_USE_CUDA) && defined(TSG_HAVE_CUDNN)
-        return h3_sdpa_run_node(node);
-#else
-        (void) node;
-        return false;
-#endif
-    }
 } // namespace tsg

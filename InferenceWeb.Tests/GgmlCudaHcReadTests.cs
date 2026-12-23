@@ -28,7 +28,6 @@ public sealed class GgmlCudaHcReadTests(ITestOutputHelper output)
         environment.Set("TS_GGML_CUDA_HC_READ", "0");
         environment.Set("TS_GGML_CUDA_HC_PIPELINE", "0");
         environment.Set("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION", "0");
-        environment.Set("TS_GGML_CUDA_BATCHED_DECODE_ATTN", "0");
         environment.Set("TS_GGML_CUDA_SHARED_EXPERT_OVERLAP", "0");
         RuntimeHelpers.RunClassConstructor(typeof(GgmlGraphExecutor).TypeHandle);
         var before = FreshExecutor(GgmlBackendType.Cuda);

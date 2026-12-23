@@ -250,14 +250,8 @@ namespace tsm
     // Waits for the last command buffer a tsm encoder committed (ggml's synchronize does not cover them).
     void wait_last();
 
-    // Copies srcs[i] into dsts[i] (the same byte counts, Metal buffers) in one blit pass on ggml-metal's queue, behind the
-    // work already committed there, without waiting: the speculative state snapshot before a verify window, which a host
-    // copy made wait for the accelerator and then memcpy ~115 MB (Flash Next, ~2 ms a step). Returns a retained handle
-    // of its command buffer, or null with the last error set (the caller copies on the host then).
-    void* copy_async(ggml_backend* backend, const ggml_tensor* const* srcs, const ggml_tensor* const* dsts, int n);
-    // Waits for a copy_async handle's copies to complete; release_handle drops it (null is a no-op for both).
+    // Waits for a handle's command buffer to complete; release_handle drops it (null is a no-op for both).
     void wait_handle(void* handle);
-    bool handle_done(void* handle);       // its command buffer has completed (null: true)
     double handle_gpu_ms(void* handle);   // waits, then its command buffer's time on the accelerator
     void release_handle(void* handle);
 

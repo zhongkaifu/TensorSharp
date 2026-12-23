@@ -102,10 +102,8 @@ namespace TensorSharp.GGML
                 _fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
                 _lazyRecurrentState = Environment.GetEnvironmentVariable("TS_GGML_CUDA_LAZY_REC_STATE") == "1";
                 _residentStateCopy = Environment.GetEnvironmentVariable("TS_GGML_CUDA_RESIDENT_STATE_COMMIT") != "0";
-                _batchDecodeKvStores = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES") == "1"
-                    || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_KV_STORES") == "1";
-                _batchDenseDecodeAttention = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION") == "1"
-                    || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_ATTN") == "1";
+                _batchDecodeKvStores = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES") == "1";
+                _batchDenseDecodeAttention = Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION") == "1";
                 _sharedExpertOverlap = Environment.GetEnvironmentVariable("TS_GGML_CUDA_SHARED_EXPERT_OVERLAP") == "1";
                 _legacySharedExpertOverlap = Environment.GetEnvironmentVariable("TS_Q4E_CUDA_MOE_OVERLAP") == "1";
                 _hcRead = CudaFeatureEnabled("HC_READ");
@@ -201,8 +199,7 @@ namespace TensorSharp.GGML
         }
 
         private static bool CudaFeatureEnabled(string feature)
-            => (Environment.GetEnvironmentVariable($"TS_GGML_CUDA_{feature}")
-                ?? Environment.GetEnvironmentVariable($"TS_Q4E_CUDA_{feature}")) == "1";
+            => Environment.GetEnvironmentVariable($"TS_GGML_CUDA_{feature}") == "1";
 
         private static bool MetalCausalMasksSupported()
         {

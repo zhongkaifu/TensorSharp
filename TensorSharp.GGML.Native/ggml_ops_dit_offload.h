@@ -175,7 +175,7 @@ struct DitWideRoutes
 {
     std::int64_t min_rows = 0;      // products take cuBLAS BF16 from this many rows (0: h3_cublas_min_rows())
     bool q6k = false;               // Q6_K weights take it as well as Q4_K (tsg_cuda_q6k_gemm_bf16)
-    bool strided_attention = false; // cuDNN also takes a query that is a strided view (cudnn_sdpa_node_wants)
+    bool strided_attention = false; // cuDNN also takes a query that is a strided view
     bool float_weights_on_ggml = false;   // BF16 weights keep ggml's products
 };
 

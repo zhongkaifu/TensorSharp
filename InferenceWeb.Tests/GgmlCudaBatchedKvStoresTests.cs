@@ -17,8 +17,7 @@ public sealed class GgmlCudaBatchedKvStoresTests
     private const int Dim = 256, Heads = 2, Width = Dim * Heads;
 
     private static bool BatchedStoresEnabled
-        => Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES") == "1"
-            || Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_KV_STORES") == "1";
+        => Environment.GetEnvironmentVariable("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES") == "1";
 
     [GgmlFact(BackendType.GgmlCpu)]
     public void FourQueryHeadsKeepIndependentSlotsOnGgmlCpu() => VerifySharedDecoder(BackendType.GgmlCpu);

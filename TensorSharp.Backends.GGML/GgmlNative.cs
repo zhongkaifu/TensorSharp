@@ -492,28 +492,6 @@ public struct H3EncLevel
     public int Pad;
 }
 
-/// <summary>Single-frame MiniMax-H3 video VAE encode (TSGgml_MiniMaxH3VideoVaeEncode).</summary>
-[StructLayout(LayoutKind.Sequential)]
-public struct H3VideoVaeEncodeArgs
-{
-    public int StructBytes;
-    public int NumLevels;
-
-    public IntPtr Image;      // F32 [W, H, 3], ImageNet-normalized
-    public IntPtr Out;        // F32 [W/16, H/16, latentChannels] written
-
-    public H3Conv ConvIn;
-    public IntPtr Levels;     // H3EncLevel[NumLevels]
-    public IntPtr NormOutW, NormOutB;
-    public H3Conv ConvOut;
-    public H3Conv QuantConv;
-
-    public int Width, Height;
-    public int LatentChannels;
-    public int Groups;
-    public float Eps;
-}
-
 /// <summary>A 1-D convolution. MUST match native TSGH3Conv1d.</summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct H3Conv1d
@@ -1077,20 +1055,6 @@ internal enum GgmlIndexReductionOp
             long m2RawBytes,
             int q8Nvfp4Activations);
 
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_FusedRmsNormMatMulQuantF32(
-            GgmlTensorView2D result,
-            GgmlTensorView2D input,
-            IntPtr normWeightData,
-            int normWeightCount,
-            float eps,
-            IntPtr m2Data,
-            int m2GgmlType,
-            long m2Ne0,
-            long m2Ne1,
-            long m2RawBytes);
-
         // ------------------------------------------------------------------
         // The tensor-parallel PLAN SLOT contract (applies to every entry point
         // below that takes a `tpPlanOut`).
@@ -1139,12 +1103,6 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial void TSGgml_ReleaseFusedFfnTpGraphs();
-
-        public static void ReleaseFusedFfnTpGraphs() => TSGgml_ReleaseFusedFfnTpGraphs();
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_FusedFFNActProjectQuantF32(
             GgmlTensorView2D output,
             GgmlTensorView2D input,
@@ -1163,44 +1121,6 @@ internal enum GgmlIndexReductionOp
             long downRawBytes,
             int halfDim,
             int actType);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_FusedRmsNormResidualAddF32(
-            GgmlTensorView2D residual,
-            GgmlTensorView2D input,
-            IntPtr normWeightData,
-            int normWeightCount,
-            float eps);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_FusedPleBlockQuantF32(
-            GgmlTensorView2D residual,
-            GgmlTensorView2D perLayerInput,
-            IntPtr inpGateData, int inpGateGgmlType, long inpGateNe0, long inpGateNe1, long inpGateRawBytes,
-            IntPtr projData, int projGgmlType, long projNe0, long projNe1, long projRawBytes,
-            IntPtr postNormData, int postNormCount, float eps);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_FusedOutProjNormRouterQuantF32(
-            GgmlTensorView2D residual, GgmlTensorView2D input,
-            IntPtr outProjData, int outProjType, long outNe0, long outNe1, long outBytes,
-            IntPtr normData, int normCount, float eps,
-            GgmlTensorView2D normedOut,
-            IntPtr routerData, int routerType, long routerNe0, long routerNe1, long routerBytes,
-            GgmlTensorView2D routerOut);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_FusedOutProjFFNQuantF32(
-            GgmlTensorView2D residual, GgmlTensorView2D input,
-            IntPtr outProjData, int outProjType, long outNe0, long outNe1, long outRawBytes,
-            IntPtr ffnNormData, int ffnNormCount, float eps,
-            IntPtr guData, int guType, long guNe0, long guNe1, long guRawBytes,
-            IntPtr dnData, int dnType, long dnNe0, long dnNe1, long dnRawBytes,
-            int halfDim);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -1231,82 +1151,6 @@ internal enum GgmlIndexReductionOp
             long srcNe1,
             long srcRawBytes,
             GgmlContiguousTensor indices);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_MoEExpertsSwiGLUForwardF32(
-            GgmlTensorView2D result,
-            GgmlTensorView2D input,
-            int numExperts,
-            IntPtr[] gateDataPtrs,
-            IntPtr[] upDataPtrs,
-            IntPtr[] downDataPtrs,
-            int gateGgmlType,
-            long gateNe0,
-            long gateNe1,
-            long gateRawBytesEach,
-            int upGgmlType,
-            long upNe0,
-            long upNe1,
-            long upRawBytesEach,
-            int downGgmlType,
-            long downNe0,
-            long downNe1,
-            long downRawBytesEach,
-            float[] routeWeights);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_MoEExpertsSwiGLUResidualF32(
-            GgmlTensorView2D residual,
-            GgmlTensorView2D input,
-            int numExperts,
-            IntPtr[] gateDataPtrs,
-            IntPtr[] upDataPtrs,
-            IntPtr[] downDataPtrs,
-            int gateGgmlType,
-            long gateNe0,
-            long gateNe1,
-            long gateRawBytesEach,
-            int upGgmlType,
-            long upNe0,
-            long upNe1,
-            long upRawBytesEach,
-            int downGgmlType,
-            long downNe0,
-            long downNe1,
-            long downRawBytesEach,
-            float[] routeWeights,
-            int useShared,
-            IntPtr sharedGateData,
-            IntPtr sharedUpData,
-            IntPtr sharedDownData,
-            int sharedGateGgmlType,
-            long sharedGateNe0,
-            long sharedGateNe1,
-            long sharedGateRawBytes,
-            int sharedUpGgmlType,
-            long sharedUpNe0,
-            long sharedUpNe1,
-            long sharedUpRawBytes,
-            int sharedDownGgmlType,
-            long sharedDownNe0,
-            long sharedDownNe1,
-            long sharedDownRawBytes,
-            float sharedScalar);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_AddmmQuantBatchF32(
-            GgmlTensorView2D result,
-            GgmlTensorView2D m1,
-            IntPtr m2Data,
-            int m2GgmlType,
-            long m2Ne0,
-            long m2RawBytes,
-            int batchCount,
-            long[] weightOffsets,
-            long[] weightNe1Arr);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -1402,30 +1246,6 @@ internal enum GgmlIndexReductionOp
             GgmlTensorView4D mask,
             int hasMask,
             float scale);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_SoftmaxGradF32(
-            GgmlTensorView4D result,
-            GgmlTensorView4D adj,
-            GgmlTensorView4D val,
-            int addGrad);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_AdamF32(
-            GgmlContiguousTensor weight,
-            GgmlContiguousTensor gradient,
-            GgmlContiguousTensor v,
-            GgmlContiguousTensor m,
-            float gradNormFactor,
-            float stepSize,
-            float clipValue,
-            float regc,
-            float decayRateV,
-            float decayRateM,
-            int iter,
-            float eps);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -1801,19 +1621,6 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_MiniMaxH3VideoVaeEncode(in H3VideoVaeEncodeArgs desc);
-
-        /// <summary>Single-frame MiniMax-H3 video VAE encode, for image conditioning.</summary>
-        public static bool TryMiniMaxH3VideoVaeEncode(in H3VideoVaeEncodeArgs desc)
-        {
-            int r = TSGgml_MiniMaxH3VideoVaeEncode(in desc);
-            if (r == 0)
-                Console.Error.WriteLine($"[h3-vae-encode FAIL] {GetLastErrorMessage("(no native error)")}");
-            return r != 0;
-        }
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_MiniMaxH3AudioVaeDecode(in H3AudioVaeDecodeArgs desc);
 
         /// <summary>Mono MiniMax-H3 audio VAE (BigVGAN) decode in one graph.</summary>
@@ -1936,24 +1743,6 @@ internal enum GgmlIndexReductionOp
         }
 
         [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_GatedDeltaNetChunkedF32(
-            GgmlTensorView3D q,
-            GgmlTensorView3D k,
-            GgmlTensorView3D v,
-            GgmlTensorView3D z,
-            GgmlTensorView2D alpha,
-            GgmlTensorView2D beta,
-            GgmlTensorView3D state,
-            GgmlTensorView3D gatedOut,
-            IntPtr dtBiasData,
-            IntPtr aLogData,
-            IntPtr ssmNormWData,
-            int chunkSize,
-            float eps,
-            int gateMode);
-
-        [LibraryImport(DllName)]
         internal static partial int TSGgml_TsmMoeProbe(int gateType, int downType, int hidden, int nFf, int nExpert,
             IntPtr gate, IntPtr up, IntPtr down, int rows, int nUsed, IntPtr slots, IntPtr weights, IntPtr x, IntPtr output);
         [LibraryImport(DllName)]
@@ -2047,8 +1836,6 @@ internal enum GgmlIndexReductionOp
         internal static unsafe partial void TSGgml_MoeHotTierStats(long* stats4);
         [LibraryImport(DllName)]
         internal static unsafe partial void TSGgml_MoeTierPrefetchStats(long* stats3);
-        [LibraryImport(DllName)]
-        internal static partial long TSGgml_MoeHotTierTotalBytes();
         [LibraryImport(DllName)]
         internal static partial void TSGgml_MoeHotTierRelease(IntPtr gate);
         [LibraryImport(DllName)]
@@ -2295,26 +2082,7 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial void TSGgml_PrefaultHostSpans(IntPtr[] ptrs, long[] lengths, int count);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static unsafe partial int TSGgml_SyncHostBufferRanges(IntPtr ptr, long* offsets, long* lengths, int count);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static unsafe partial int TSGgml_SyncIdleHostBufferRanges(IntPtr ptr, long* offsets, long* lengths, int count);
-
-        /// <summary>Background download of an idle device copy's ranges (no global barrier).
-        /// 1 copied, 0 no matching device copy, -1 failure. See the native contract.</summary>
-        public static unsafe int SyncIdleHostBufferRanges(IntPtr ptr, ReadOnlySpan<long> offsets, ReadOnlySpan<long> lengths)
-        {
-            if (ptr == IntPtr.Zero || offsets.Length == 0 || offsets.Length != lengths.Length)
-                return 0;
-            fixed (long* o = offsets)
-            fixed (long* l = lengths)
-                return TSGgml_SyncIdleHostBufferRanges(ptr, o, l, offsets.Length);
-        }
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -2454,23 +2222,11 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial void TSGgml_SetDeviceCopyBudget(long bytes);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_DeviceMemoryInfo(out long freeBytes, out long totalBytes);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_DeviceMemoryInfoOfRank(int rank, out long freeBytes, out long totalBytes);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_RegisterPinnedHostBuffer(IntPtr ptr, long bytes);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial void TSGgml_UnregisterPinnedHostBuffer(IntPtr ptr);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -2582,13 +2338,6 @@ internal enum GgmlIndexReductionOp
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_IndexSelectGradF32(
-            GgmlTensorView2D grad,
-            GgmlTensorView2D adj,
-            GgmlContiguousTensor indices);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int TSGgml_RoPEF32(
             GgmlTensorView4D result,
             GgmlTensorView4D src,
@@ -2614,23 +2363,6 @@ internal enum GgmlIndexReductionOp
             float betaSlow,
             int addToResult,
             int invertPositions);
-
-        [LibraryImport(DllName)]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int TSGgml_RoPEMRoPEF32(
-            GgmlTensorView4D result,
-            GgmlTensorView4D src,
-            GgmlContiguousTensor positions,
-            int ropeDim,
-            int mode,
-            int sect0, int sect1, int sect2, int sect3,
-            int originalContextLength,
-            float freqBase,
-            float freqScale,
-            float extFactor,
-            float attnFactor,
-            float betaFast,
-            float betaSlow);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -2826,16 +2558,6 @@ internal enum GgmlIndexReductionOp
             CheckResult(TSGgml_AddmmQuantF32(result, m1, m2Data, m2GgmlType, m2Ne0, m2Ne1, m2RawBytes, q8Nvfp4Activations ? 1 : 0), "addmm_quant");
         }
 
-        public static void FusedRmsNormMatMulQuant(
-            GgmlTensorView2D result, GgmlTensorView2D input,
-            IntPtr normWeightData, int normWeightCount, float eps,
-            IntPtr m2Data, int m2GgmlType, long m2Ne0, long m2Ne1, long m2RawBytes)
-        {
-            CheckResult(TSGgml_FusedRmsNormMatMulQuantF32(
-                result, input, normWeightData, normWeightCount, eps,
-                m2Data, m2GgmlType, m2Ne0, m2Ne1, m2RawBytes), "fused_rms_norm_matmul_quant");
-        }
-
         public static void FusedFFNSwiGLUQuant(
             GgmlTensorView2D residual,
             GgmlTensorView2D input,
@@ -2920,58 +2642,6 @@ internal enum GgmlIndexReductionOp
             return status == 1;
         }
 
-        public static void FusedRmsNormResidualAdd(
-            GgmlTensorView2D residual, GgmlTensorView2D input,
-            IntPtr normWeightData, int normWeightCount, float eps)
-        {
-            CheckResult(TSGgml_FusedRmsNormResidualAddF32(
-                residual, input, normWeightData, normWeightCount, eps), "fused_rms_norm_residual_add");
-        }
-
-        public static void FusedPleBlockQuant(
-            GgmlTensorView2D residual, GgmlTensorView2D perLayerInput,
-            IntPtr inpGateData, int inpGateGgmlType, long inpGateNe0, long inpGateNe1, long inpGateRawBytes,
-            IntPtr projData, int projGgmlType, long projNe0, long projNe1, long projRawBytes,
-            IntPtr postNormData, int postNormCount, float eps)
-        {
-            CheckResult(TSGgml_FusedPleBlockQuantF32(
-                residual, perLayerInput,
-                inpGateData, inpGateGgmlType, inpGateNe0, inpGateNe1, inpGateRawBytes,
-                projData, projGgmlType, projNe0, projNe1, projRawBytes,
-                postNormData, postNormCount, eps), "fused_ple_block_quant");
-        }
-
-        public static void FusedOutProjNormRouter(
-            GgmlTensorView2D residual, GgmlTensorView2D input,
-            IntPtr outProjData, int outProjType, long outNe0, long outNe1, long outBytes,
-            IntPtr normData, int normCount, float eps,
-            GgmlTensorView2D normedOut,
-            IntPtr routerData, int routerType, long routerNe0, long routerNe1, long routerBytes,
-            GgmlTensorView2D routerOut)
-        {
-            CheckResult(TSGgml_FusedOutProjNormRouterQuantF32(residual, input,
-                outProjData, outProjType, outNe0, outNe1, outBytes,
-                normData, normCount, eps, normedOut,
-                routerData, routerType, routerNe0, routerNe1, routerBytes,
-                routerOut), "fused_outproj_norm_router");
-        }
-
-        public static void FusedOutProjFFN(
-            GgmlTensorView2D residual, GgmlTensorView2D input,
-            IntPtr outProjData, int outProjType, long outNe0, long outNe1, long outRawBytes,
-            IntPtr ffnNormData, int ffnNormCount, float eps,
-            IntPtr guData, int guType, long guNe0, long guNe1, long guRawBytes,
-            IntPtr dnData, int dnType, long dnNe0, long dnNe1, long dnRawBytes,
-            int halfDim)
-        {
-            CheckResult(TSGgml_FusedOutProjFFNQuantF32(residual, input,
-                outProjData, outProjType, outNe0, outNe1, outRawBytes,
-                ffnNormData, ffnNormCount, eps,
-                guData, guType, guNe0, guNe1, guRawBytes,
-                dnData, dnType, dnNe0, dnNe1, dnRawBytes,
-                halfDim), "fused_outproj_ffn");
-        }
-
         /// <summary>MiniMax M3's Qwen-style ViT, every block as one graph (LayerNorm with bias, cos/sin-table RoPE,
         /// exact GELU MLP, F32 weights). Returns false on native failure so the caller can fall back to the per-op path.</summary>
         public static bool QwenStyleVisionEncoder(
@@ -3004,56 +2674,6 @@ internal enum GgmlIndexReductionOp
         public static void GetRowsQuant(GgmlTensorView2D result, IntPtr srcData, int srcGgmlType, long srcNe0, long srcNe1, long srcRawBytes, GgmlContiguousTensor indices)
         {
             CheckResult(TSGgml_GetRowsQuantF32(result, srcData, srcGgmlType, srcNe0, srcNe1, srcRawBytes, indices), "get_rows_quant");
-        }
-
-        public static void MoEExpertsSwiGLUForward(GgmlTensorView2D result, GgmlTensorView2D input,
-            int numExperts,
-            IntPtr[] gateDataPtrs, IntPtr[] upDataPtrs, IntPtr[] downDataPtrs,
-            int gateGgmlType, long gateNe0, long gateNe1, long gateRawBytesEach,
-            int upGgmlType, long upNe0, long upNe1, long upRawBytesEach,
-            int downGgmlType, long downNe0, long downNe1, long downRawBytesEach,
-            float[] routeWeights)
-        {
-            CheckResult(TSGgml_MoEExpertsSwiGLUForwardF32(result, input, numExperts,
-                gateDataPtrs, upDataPtrs, downDataPtrs,
-                gateGgmlType, gateNe0, gateNe1, gateRawBytesEach,
-                upGgmlType, upNe0, upNe1, upRawBytesEach,
-                downGgmlType, downNe0, downNe1, downRawBytesEach,
-                routeWeights), "moe_experts_swiglu_forward");
-        }
-
-        public static void MoEExpertsSwiGLUResidual(GgmlTensorView2D residual, GgmlTensorView2D input,
-            int numExperts,
-            IntPtr[] gateDataPtrs, IntPtr[] upDataPtrs, IntPtr[] downDataPtrs,
-            int gateGgmlType, long gateNe0, long gateNe1, long gateRawBytesEach,
-            int upGgmlType, long upNe0, long upNe1, long upRawBytesEach,
-            int downGgmlType, long downNe0, long downNe1, long downRawBytesEach,
-            float[] routeWeights,
-            bool useShared,
-            IntPtr sharedGateData, IntPtr sharedUpData, IntPtr sharedDownData,
-            int sharedGateGgmlType, long sharedGateNe0, long sharedGateNe1, long sharedGateRawBytes,
-            int sharedUpGgmlType, long sharedUpNe0, long sharedUpNe1, long sharedUpRawBytes,
-            int sharedDownGgmlType, long sharedDownNe0, long sharedDownNe1, long sharedDownRawBytes,
-            float sharedScalar)
-        {
-            CheckResult(TSGgml_MoEExpertsSwiGLUResidualF32(residual, input, numExperts,
-                gateDataPtrs, upDataPtrs, downDataPtrs,
-                gateGgmlType, gateNe0, gateNe1, gateRawBytesEach,
-                upGgmlType, upNe0, upNe1, upRawBytesEach,
-                downGgmlType, downNe0, downNe1, downRawBytesEach,
-                routeWeights,
-                useShared ? 1 : 0,
-                sharedGateData, sharedUpData, sharedDownData,
-                sharedGateGgmlType, sharedGateNe0, sharedGateNe1, sharedGateRawBytes,
-                sharedUpGgmlType, sharedUpNe0, sharedUpNe1, sharedUpRawBytes,
-                sharedDownGgmlType, sharedDownNe0, sharedDownNe1, sharedDownRawBytes,
-                sharedScalar), "moe_experts_swiglu_residual");
-        }
-
-        public static void AddmmQuantBatch(GgmlTensorView2D result, GgmlTensorView2D m1, IntPtr m2Data, int m2GgmlType, long m2Ne0, long m2RawBytes,
-            int batchCount, long[] weightOffsets, long[] weightNe1Arr)
-        {
-            CheckResult(TSGgml_AddmmQuantBatchF32(result, m1, m2Data, m2GgmlType, m2Ne0, m2RawBytes, batchCount, weightOffsets, weightNe1Arr), "addmm_quant_batch");
         }
 
         public static void AddmmBatch(GgmlTensorView3D result, GgmlTensorView3D src, GgmlTensorView3D m1, GgmlTensorView3D m2, float beta, float alpha)
@@ -3154,28 +2774,6 @@ internal enum GgmlIndexReductionOp
             CheckResult(TSGgml_ScaledDotProductAttentionF32(result, query, key, value, mask, hasMask ? 1 : 0, scale), "scaled_dot_product_attention");
         }
 
-        public static void SoftmaxGrad(GgmlTensorView4D result, GgmlTensorView4D adj, GgmlTensorView4D val, bool addGrad)
-        {
-            CheckResult(TSGgml_SoftmaxGradF32(result, adj, val, addGrad ? 1 : 0), "softmaxgrad");
-        }
-
-        public static void Adam(
-            GgmlContiguousTensor weight,
-            GgmlContiguousTensor gradient,
-            GgmlContiguousTensor v,
-            GgmlContiguousTensor m,
-            float gradNormFactor,
-            float stepSize,
-            float clipValue,
-            float regc,
-            float decayRateV,
-            float decayRateM,
-            int iter,
-            float eps)
-        {
-            CheckResult(TSGgml_AdamF32(weight, gradient, v, m, gradNormFactor, stepSize, clipValue, regc, decayRateV, decayRateM, iter, eps), "adam");
-        }
-
         public static void Copy(GgmlTensorView4D result, GgmlTensorView4D src)
         {
             CheckResult(TSGgml_CopyF32(result, src), "copy");
@@ -3219,19 +2817,9 @@ internal enum GgmlIndexReductionOp
             CheckResult(TSGgml_IndexSelectF32(result, src, indices, addToResult ? 1 : 0), "indexselect");
         }
 
-        public static void IndexSelectGrad(GgmlTensorView2D grad, GgmlTensorView2D adj, GgmlContiguousTensor indices)
-        {
-            CheckResult(TSGgml_IndexSelectGradF32(grad, adj, indices), "indexselectgrad");
-        }
-
         public static void RoPE(GgmlTensorView4D result, GgmlTensorView4D src, int seqLen, int rowOffset)
         {
             CheckResult(TSGgml_RoPEF32(result, src, seqLen, rowOffset, 0, 0), "rope");
-        }
-
-        public static void RoPEGrad(GgmlTensorView4D result, GgmlTensorView4D adj, int seqLen, int rowOffset)
-        {
-            CheckResult(TSGgml_RoPEF32(result, adj, seqLen, rowOffset, 1, 1), "ropegrad");
         }
 
         public static void RoPEEx(
@@ -3267,33 +2855,6 @@ internal enum GgmlIndexReductionOp
                     addToResult ? 1 : 0,
                     invertPositions ? 1 : 0),
                 "rope_ex");
-        }
-
-        public static void RoPEMRoPE(
-            GgmlTensorView4D result,
-            GgmlTensorView4D src,
-            GgmlContiguousTensor positions,
-            int ropeDim,
-            int mode,
-            int sect0, int sect1, int sect2, int sect3,
-            int originalContextLength,
-            float freqBase,
-            float freqScale,
-            float extFactor,
-            float attnFactor,
-            float betaFast,
-            float betaSlow)
-        {
-            CheckResult(
-                TSGgml_RoPEMRoPEF32(
-                    result, src, positions,
-                    ropeDim, mode,
-                    sect0, sect1, sect2, sect3,
-                    originalContextLength,
-                    freqBase, freqScale,
-                    extFactor, attnFactor,
-                    betaFast, betaSlow),
-                "rope_mrope");
         }
 
         public static void RoPEExWithFreqFactors(
@@ -3424,28 +2985,6 @@ internal enum GgmlIndexReductionOp
             }
         }
 
-        public static void GatedDeltaNetChunked(
-            GgmlTensorView3D q,
-            GgmlTensorView3D k,
-            GgmlTensorView3D v,
-            GgmlTensorView3D z,
-            GgmlTensorView2D alpha,
-            GgmlTensorView2D beta,
-            GgmlTensorView3D state,
-            GgmlTensorView3D gatedOut,
-            IntPtr dtBiasData,
-            IntPtr aLogData,
-            IntPtr ssmNormWData,
-            int chunkSize,
-            float eps,
-            int gateMode = 0)
-        {
-            CheckResult(TSGgml_GatedDeltaNetChunkedF32(
-                q, k, v, z, alpha, beta, state, gatedOut,
-                dtBiasData, aLogData, ssmNormWData,
-                chunkSize, eps, gateMode), "gated_delta_net_chunked");
-        }
-
         /// <summary>Allocate memory with 16 KB alignment (page-aligned for Metal host_ptr).</summary>
         public static IntPtr AlignedAlloc(long size)
         {
@@ -3549,16 +3088,6 @@ internal enum GgmlIndexReductionOp
                 return;
 
             CheckResult(TSGgml_SyncHostBuffer(ptr, byteCount), "sync_host_buffer");
-        }
-
-        /// <summary>Fault host spans in from several threads ahead of many small
-        /// downloads into them (Linux; a no-op elsewhere or on an older library).</summary>
-        public static void PrefaultHostSpans(IntPtr[] ptrs, long[] lengths)
-        {
-            if (ptrs == null || lengths == null || ptrs.Length == 0)
-                return;
-            try { TSGgml_PrefaultHostSpans(ptrs, lengths, Math.Min(ptrs.Length, lengths.Length)); }
-            catch (EntryPointNotFoundException) { }
         }
 
         /// <summary>
@@ -3832,18 +3361,6 @@ internal enum GgmlIndexReductionOp
         }
 
         /// <summary>
-        /// Byte ceiling for device-local copy residency (discrete-GPU weight
-        /// caching). Once resident copies reach the budget, further cacheable
-        /// binds stream per-graph instead of becoming resident — this is what
-        /// keeps VRAM from oversubscribing (and WDDM from paging) when the
-        /// model is larger than the GPU. Zero disables the cap.
-        /// </summary>
-        public static void SetDeviceCopyBudget(long bytes)
-        {
-            TSGgml_SetDeviceCopyBudget(bytes > 0 ? bytes : 0);
-        }
-
-        /// <summary>
         /// Free/total memory of the active backend device in bytes (VRAM on
         /// CUDA). Returns false when the backend has no meaningful device
         /// memory (e.g. CPU).
@@ -3863,22 +3380,6 @@ internal enum GgmlIndexReductionOp
             freeBytes = 0;
             totalBytes = 0;
             return TSGgml_DeviceMemoryInfoOfRank(rank, out freeBytes, out totalBytes) != 0;
-        }
-
-        /// <summary>
-        /// Page-lock a host region (cudaHostRegister) so per-step device uploads
-        /// from it take the fast DMA path (~2x pageable throughput). CUDA only;
-        /// returns false (no-op) elsewhere. Callers MUST unregister before the
-        /// memory is unmapped or freed.
-        /// </summary>
-        public static bool TryRegisterPinnedHostBuffer(IntPtr ptr, long bytes)
-        {
-            return TSGgml_RegisterPinnedHostBuffer(ptr, bytes) != 0;
-        }
-
-        public static void UnregisterPinnedHostBuffer(IntPtr ptr)
-        {
-            TSGgml_UnregisterPinnedHostBuffer(ptr);
         }
 
         /// <summary>Bytes for one row along ne[0]; 0 if type/shape invalid.</summary>

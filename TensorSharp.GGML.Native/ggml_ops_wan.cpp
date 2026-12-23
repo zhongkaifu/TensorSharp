@@ -267,12 +267,6 @@ ggml_tensor* wan_mm(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, bool pres
     return ggml_scale(ctx, tsg_mul_mat(ctx, w, xs), WAN_MM_SCALE);
 }
 
-ggml_tensor* wan_lin(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* b, bool prescale = false)
-{
-    ggml_tensor* o = wan_mm(ctx, w, x, prescale);
-    return b != nullptr ? ggml_add(ctx, o, b) : o;
-}
-
 // Concatenate `parts` along `dim` as a BALANCED tree instead of the obvious
 // left-leaning chain.
 //

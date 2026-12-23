@@ -436,7 +436,6 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_elementwise.cpp
     ggml_ops_gemma4_audio.cpp
     ggml_ops_norm_attn.cpp
-    ggml_ops_training.cpp
     ggml_ops_fused.cpp
     ggml_ops_graph_builder.cpp
     ggml_ops_cpu_graph.cpp
@@ -450,7 +449,6 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_wan.cpp
     ggml_ops_minimax_h3.cpp
     ggml_ops_dit_offload.cpp
-    ggml_ops_gated_delta_net.cpp
     ggml_ops_qwen35_gdn_tp.cpp
     ggml_ops_moe.cpp
     ggml_ops_host_moe_decode.cpp
@@ -461,7 +459,6 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_moe_expert_io.cpp
     ggml_ops_direct_read.cpp
     ggml_ops_weight_files.cpp
-    ggml_ops_buffer_reuse.cpp
     ggml_ops_embeddings.cpp
     ggml_ops_glm_dsa.cpp
     ggml_ops_muse_spark_exec.cpp
@@ -1566,7 +1563,7 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
                 add_test(NAME qwen-image21-vae-${fixture}-cudnn-cuda
                     COMMAND GgmlOpsQwenImage21VaeShortcutTest cuda --${fixture}-cudnn-runtime)
                 set_tests_properties(qwen-image21-vae-${fixture}-cudnn-cuda PROPERTIES
-                    ENVIRONMENT "TS_CUDNN_DIR=$<TARGET_FILE_DIR:${fixture_target}>;TS_VAE_CUDNN_CONV=1;TS_WAN_VAE_CUDNN_CONV=1"
+                    ENVIRONMENT "TS_CUDNN_DIR=$<TARGET_FILE_DIR:${fixture_target}>;TS_VAE_CUDNN_CONV=1"
                     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 60)
             endforeach()
         endif()

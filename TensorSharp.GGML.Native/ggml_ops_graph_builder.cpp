@@ -3220,14 +3220,6 @@ namespace
         return state.inkling_fused_backend;
     }
 
-    // TS_INKLING_CAPTURE_ALL=1 (experiment): every replayable graph of an Inkling model's step (its drafter's too) as one CUDA
-    // graph through the fused-op backend.
-    bool inkling_capture_all()
-    {
-        static const bool on = std::getenv("TS_INKLING_CAPTURE_ALL") != nullptr && std::getenv("TS_INKLING_CAPTURE_ALL")[0] == '1';
-        return on;
-    }
-
     // Which Inkling kinds are served (TS_INKLING_FUSED: unset or "1" all of them, "0" none, else a list of clip, conv, mix,
     // control, route, situ and sum): a switch for measuring and bisecting the fused kernels against the region's ops.
     unsigned inkling_fused_mask()
@@ -3785,7 +3777,6 @@ namespace
     {
         static const bool enabled = [] {
             const char* opt = std::getenv("TS_GGML_CUDA_HC_READ");
-            if (opt == nullptr) opt = std::getenv("TS_Q4E_CUDA_HC_READ");
             return opt != nullptr && std::strcmp(opt, "1") == 0;
         }();
         return enabled;
@@ -3800,7 +3791,6 @@ namespace
             return false;
         static const bool enabled = [] {
             const char* opt = std::getenv("TS_GGML_CUDA_HC_PIPELINE");
-            if (opt == nullptr) opt = std::getenv("TS_Q4E_CUDA_HC_PIPELINE");
             return opt != nullptr && std::strcmp(opt, "1") == 0;
         }();
         if (!enabled) return false;
@@ -4618,10 +4608,8 @@ namespace
         if (kind != FUSED_BATCHED_DENSE_DECODE_ATTENTION || g_backend_type != BACKEND_TYPE_CUDA || !g->replayable)
             return false;
         static const bool enabled = [] {
-            const char* current = std::getenv("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION");
-            const char* legacy = std::getenv("TS_GGML_CUDA_BATCHED_DECODE_ATTN");
-            return (current != nullptr && std::strcmp(current, "1") == 0)
-                || (legacy != nullptr && std::strcmp(legacy, "1") == 0);
+            const char* opt = std::getenv("TS_GGML_CUDA_BATCHED_DENSE_DECODE_ATTENTION");
+            return opt != nullptr && std::strcmp(opt, "1") == 0;
         }();
         if (!enabled || ns < 7 || (ns - 1) % 3 != 0 || nfp != 1 || !std::isfinite(fp[0]) || inkling_backend() == nullptr)
             return false;
@@ -4750,10 +4738,8 @@ namespace
         if (kind != FUSED_BATCHED_DECODE_KV_STORES || g_backend_type != BACKEND_TYPE_CUDA || !g->replayable)
             return false;
         static const bool enabled = [] {
-            const char* current = std::getenv("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES");
-            const char* legacy = std::getenv("TS_GGML_CUDA_BATCHED_KV_STORES");
-            return (current != nullptr && std::strcmp(current, "1") == 0)
-                || (legacy != nullptr && std::strcmp(legacy, "1") == 0);
+            const char* opt = std::getenv("TS_GGML_CUDA_BATCHED_DECODE_KV_STORES");
+            return opt != nullptr && std::strcmp(opt, "1") == 0;
         }();
         if (!enabled || ns < 8 || (ns - 2) % 3 != 0 || inkling_backend() == nullptr) return false;
         const int n = (ns - 2) / 3;
@@ -5731,7 +5717,7 @@ namespace
             // The graph nodes in this segment run before its seam. An operand read by the seam itself must
             // stay separate from what the same seam writes.
             for (const ggml_tensor* input : hm.device_inputs) use(input, seg + 1);
-            for (const ggml_tensor* input : { hm.moe_in, hm.sel_ids, hm.weights, hm.verify_gpu, hm.up_scales, hm.pred_next })
+            for (const ggml_tensor* input : { hm.moe_in, hm.sel_ids, hm.weights, hm.up_scales, hm.pred_next })
                 use(input, seg + 1);
         }
         for (const Output& o : g->outputs) use(o.tensor, seams);
@@ -6012,7 +5998,7 @@ namespace
             }
             const auto& [keep_logits, hold_ids] = g->host_moe_holds[k];
             for (const ggml_tensor* t : { hm.moe_in, hm.weights, hm.up_scales, keep_logits, hm.sel_ids, hold_ids,
-                                          hm.pred_next, hm.verify_gpu })
+                                          hm.pred_next })
                 reach(t);
             for (const ggml_tensor* view : hm.hot_scale_views) reach(view);
         }
@@ -7448,10 +7434,8 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
                 g_backend_compute_failed.store(true, std::memory_order_release);
         }
 #if defined(TSG_GGML_USE_CUDA)
-        // TS_INKLING_CAPTURE_ALL=1 (experiment): every replayable graph of an Inkling model's step (its drafter's too) as one
-        // CUDA graph through the same path. The switch is read first: a graph without fused nodes makes no fused-op backend.
         else if (g->inkling_nodes > 0 || (g->owned_nodes > 0 && g_backend_type == BACKEND_TYPE_CUDA)
-                 || ((prefer_whole_decode || inkling_capture_all()) && g->replayable
+                 || (prefer_whole_decode && g->replayable
                      && g_backend_type == BACKEND_TYPE_CUDA && inkling_backend() != nullptr))
         {
             // Inkling 2's fused nodes: the fused-op backend runs the graph's ordinary nodes on ggml-cuda as graph views and

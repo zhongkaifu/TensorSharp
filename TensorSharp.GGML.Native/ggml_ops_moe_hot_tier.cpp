@@ -1880,12 +1880,6 @@ TSG_EXPORT int TSGgml_MoeHotTierSetPromptMode(const void* gate, int mode)
     return 1;
 }
 
-TSG_EXPORT long long TSGgml_MoeHotTierTotalBytes()
-{
-    std::lock_guard<std::mutex> lock(tsg::g_tier_mutex);
-    return static_cast<long long>(tsg::g_tier_bytes);
-}
-
 // Routed-id counts the host seams saw for the layer whose gate weight is
 // mapped at `gate`. Writes min(capacity, experts) counts; returns the number
 // of experts counted (0 when the layer never reached a host seam).

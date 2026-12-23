@@ -3921,9 +3921,6 @@ namespace tsg
             s.src[0] = s.src[1] = s.src[2] = nullptr;
         }
     }
-    bool moe_stage_prefetch_take(const void* gate, const void* up, const void* down, ggml_backend_buffer_t& buf,
-                                 std::size_t offset[3], std::size_t bytes[3])
-    { return stage_prefetch_take_impl(gate, up, down, buf, offset, bytes); }
     long long moe_stage_prefetch_hits() { return stage_prefetch_hits_impl(); }
     void moe_stage_prefetch_release() { stage_prefetch_release_impl(); }
 
@@ -4178,15 +4175,6 @@ namespace tsg
     // ------------------------------------------------------------------
     // Whole-model decode graph segmentation (see ggml_ops_internal.h)
     // ------------------------------------------------------------------
-    bool host_moe_verify_enabled()
-    {
-        static const bool s_on = []() {
-            const char* e = std::getenv("TS_HOST_MOE_VERIFY");
-            return e != nullptr && e[0] == '1';
-        }();
-        return s_on;
-    }
-
     int host_moe_graph_node_index(ggml_cgraph* graph, ggml_tensor* t)
     {
         if (graph == nullptr || t == nullptr)
@@ -4259,11 +4247,6 @@ namespace tsg
                 return false;
             }
             int cut = (i_in > i_id ? (i_in > i_w ? i_in : i_w) : (i_id > i_w ? i_id : i_w)) + 1;
-            if (hm.verify_gpu != nullptr)
-            {
-                const int i_v = host_moe_graph_node_index(graph, hm.verify_gpu);
-                if (i_v + 1 > cut) cut = i_v + 1;
-            }
             if (hm.up_scales != nullptr)   // read back with the weights
             {
                 const int i_s = host_moe_graph_node_index(graph, hm.up_scales);
@@ -4910,7 +4893,7 @@ namespace tsg
         if ((e && e[0] == '0') || g_backend_type != BACKEND_TYPE_METAL || backend == nullptr) return false;
         const int stream_from = moe_offload_stream_batch_threshold();
         if (stream_from <= 0 || hm.seq_len < stream_from) return false;
-        if (hm.hot_tier != nullptr || hm.verify_gpu != nullptr || hm.tp_reduced != 0 || hm.activation != 0
+        if (hm.hot_tier != nullptr || hm.tp_reduced != 0 || hm.activation != 0
             || hm.up_data == nullptr || hm.gate_bias != nullptr || hm.up_bias != nullptr
             || hm.down_bias != nullptr || hm.has_expert_scales())
             return false;
@@ -5034,7 +5017,7 @@ namespace tsg
         if (debug || segments.empty() || seg_end.size() != segments.size() + 1 || !tsm::seams_enabled(backend))
             return false;
         for (const HostMoeSegment& hm : segments)
-            if (hm.tsm_hot == nullptr || hm.hot_tier == nullptr || hm.io_wait || hm.verify_gpu != nullptr
+            if (hm.tsm_hot == nullptr || hm.hot_tier == nullptr || hm.io_wait
                 || !tsm::seams_host_visible(hm.sel_ids) || !tsm::seams_host_visible(hm.moe_in)
                 || !tsm::seams_host_visible(hm.weights) || !tsm::seams_host_visible(hm.moe_out))
                 return false;
@@ -5233,14 +5216,14 @@ namespace tsg
         };
         auto prefetchable = [&](std::size_t i) {
             return i < segments.size() && !segments[i].io_wait && stream_threshold > 0
-                && segments[i].seq_len >= stream_threshold && segments[i].verify_gpu == nullptr
+                && segments[i].seq_len >= stream_threshold
                 && segments[i].hot_tier == nullptr    // a tiered layer splits: it stages nothing
                 && segments[i].prompt_tier == nullptr;   // nor does one the conveyor computes (it reads its cold experts)
         };
         const bool prefetch = moe_stage_prefetch_enabled() && !debug_this_call;
         // Host segment `i` where its tier's spans stream from page-locked places (which may spill to the file).
         auto spills_ahead = [&](std::size_t i) -> const HostMoeSegment* {
-            return !debug_this_call && i < segments.size() && !segments[i].io_wait && segments[i].verify_gpu == nullptr
+            return !debug_this_call && i < segments.size() && !segments[i].io_wait
                 && segments[i].hot_tier != nullptr && segments[i].hot_tier->places != nullptr ? &segments[i] : nullptr;
         };
         // The next host segment's experts read ahead: a streamed layer staged whole, a conveyed span's likely cold experts, a
@@ -5446,7 +5429,7 @@ namespace tsg
             // Same nodes, same order, same stream: the results are bit-identical.
             struct HotLaunch { ggml_backend_t backend; ggml_cgraph* graph; int begin, end; bool launched; const NodeOffload* offload; };
             HotLaunch hot{backend, graph, end, -1, false, offload};
-            if (hm.hot_out != nullptr && host_moe_overlap_enabled() && hm.verify_gpu == nullptr && !debug_this_call)
+            if (hm.hot_out != nullptr && host_moe_overlap_enabled() && !debug_this_call)
             {
                 const int next_end = seg + 1 < seg_end.size() ? seg_end[seg + 1] : ggml_graph_n_nodes(graph);
                 for (int i = end; i < next_end; ++i)
@@ -5493,7 +5476,7 @@ namespace tsg
             if (!host_moe_compute_segment(hm, s_moe_out, kernel_name,
                                           debug_this_call ? &staged : nullptr, true,
                                           hot.end > hot.begin ? +launch_hot : nullptr, &hot,
-                                          debug_this_call || hm.verify_gpu != nullptr ? nullptr : &in_place,
+                                          debug_this_call ? nullptr : &in_place,
                                           spills_ahead(next_host(seg + 1))))
             {
                 if (hot.launched) sync_backend(backend);
@@ -5520,33 +5503,6 @@ namespace tsg
 
             const std::size_t act_count = static_cast<std::size_t>(hm.hidden) * static_cast<std::size_t>(hm.seq_len);
             const std::size_t route_count = static_cast<std::size_t>(hm.n_used) * static_cast<std::size_t>(hm.seq_len);
-
-            if (hm.verify_gpu != nullptr && host_moe_tensor_placed(hm.verify_gpu))
-            {
-                static thread_local std::vector<float> s_ref;
-                s_ref.resize(act_count);
-                ggml_backend_tensor_get(hm.verify_gpu, s_ref.data(), 0, act_count * sizeof(float));
-                double num = 0.0, den = 0.0, maxabs = 0.0;
-                for (std::size_t i = 0; i < act_count; ++i)
-                {
-                    const double dlt = (double) s_moe_out[i] - (double) s_ref[i];
-                    num += dlt * dlt;
-                    den += (double) s_ref[i] * (double) s_ref[i];
-                    const double ad = dlt < 0 ? -dlt : dlt;
-                    if (ad > maxabs) maxabs = ad;
-                }
-                static int s_vcalls = 0;
-                if (s_vcalls < 24)
-                {
-                    ++s_vcalls;
-                    std::fprintf(stderr,
-                        "[HOSTMOE-VERIFY] %s layer=%d relL2=%.5f maxAbsDiff=%.6f host[0..2]=%.5f,%.5f,%.5f gpu[0..2]=%.5f,%.5f,%.5f\n",
-                        kernel_name, hm.layer, den > 0 ? std::sqrt(num / den) : 0.0, maxabs,
-                        s_moe_out[0], s_moe_out[1], s_moe_out[2],
-                        s_ref[0], s_ref[1], s_ref[2]);
-                    std::fflush(stderr);
-                }
-            }
 
             const auto t_up = s_pass_timing ? pass_clock::now() : pass_clock::time_point{};
             host_moe_upload_segment(hm, s_moe_out.data());

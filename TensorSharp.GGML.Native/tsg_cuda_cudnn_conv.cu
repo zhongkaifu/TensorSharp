@@ -32,7 +32,7 @@
 // Full-precision callers such as Qwen-Image-2.1 instead request FMA math:
 // their finite intermediate activations can exceed the F16 exponent range.
 //
-// TS_WAN_VAE_CUDNN_CONV=0 falls back to ggml's im2col+GEMM.
+// TS_VAE_CUDNN_CONV=0 (ggml_ops_core.cpp) falls back to ggml's im2col+GEMM.
 //
 // cuDNN is resolved at RUNTIME (LoadLibrary/dlopen), not linked. Three reasons: the
 // library is ~2 GB of DLLs that must not be copied next to every built binary; a
@@ -266,8 +266,6 @@ bool ensure_handle(CudnnState& s)
 {
     if (s.probed) return s.usable;
     s.probed = true;
-    if (const char* e = std::getenv("TS_WAN_VAE_CUDNN_CONV"); e != nullptr && e[0] == '0')
-        return s.usable = false;
     // The runtime is optional. A missing library or incomplete export table
     // must decline offload before any dynamically resolved entry point is used.
     if (!api().loaded) return s.usable = false;
