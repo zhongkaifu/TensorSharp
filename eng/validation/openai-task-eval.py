@@ -8,6 +8,10 @@ engines that serve one model right should pass nearly the same tasks.
 
 usage: openai-task-eval.py --url http://127.0.0.1:8000 --label NAME --out results.json
        [--effort low] [--max-tokens 2048] [--temperature 0] [--only math,code] [--repeat 1] [--parallel 1]
+       [--gsm8k eng/validation/qwen4/data/gsm8k_test_first50.jsonl] [--extra-body '{"think": false}']
+
+--gsm8k adds the public GSM8K test questions of a JSONL file (question, answer) as the kind "gsm8k". --extra-body merges a JSON
+object into every request: engines spell the same switch differently ("think": false; "chat_template_kwargs": {...}).
 
 Generated code runs in a child python with a time limit; on macOS under sandbox-exec without network or file writes. Elsewhere
 run the script in a container.
@@ -198,6 +202,7 @@ def ask(args, model, prompt, kind):
         body["reasoning_effort"] = args.effort
     if kind == "tools":
         body["tools"] = TOOLS
+    body.update(args.extra_body)
     request = urllib.request.Request(args.url + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=1200) as r:
         return json.load(r)
@@ -214,8 +219,14 @@ def main():
     p.add_argument("--only", default="")
     p.add_argument("--repeat", type=int, default=1)
     p.add_argument("--parallel", type=int, default=1)
+    p.add_argument("--gsm8k", help="a JSONL file of GSM8K questions and answers")
+    p.add_argument("--extra-body", type=json.loads, default={}, help="a JSON object merged into every request")
     args = p.parse_args()
     model = json.load(urllib.request.urlopen(args.url + "/v1/models", timeout=30))["data"][0]["id"]
+    if args.gsm8k:
+        with open(args.gsm8k, encoding="utf-8") as f:
+            for q in map(json.loads, filter(str.strip, f)):
+                T.append(("gsm8k", q["question"] + ASK, number(float(q["answer"].split("####")[-1].replace(",", "")))))
     kinds = [k for k in args.only.split(",") if k]
     work = [(i, r) for r in range(args.repeat) for i, t in enumerate(T) if not kinds or t[0] in kinds]
 

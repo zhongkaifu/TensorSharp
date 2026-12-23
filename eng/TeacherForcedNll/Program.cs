@@ -51,6 +51,9 @@ if (args.Contains("--runtime"))
     Console.Error.WriteLine("[tfnll] --runtime was removed: DeepSeek V4.1 always loads as the unified-runtime family; drop the flag.");
     return 2;
 }
+// ggml-metal aborts the process at exit while a buffer is alive: the backend is freed first (the model is disposed by then).
+if (backendName.StartsWith("ggml_", StringComparison.Ordinal))
+    AppDomain.CurrentDomain.ProcessExit += (_, _) => TensorSharp.GGML.GgmlBasicOps.Shutdown();
 var loadSw = Stopwatch.StartNew();
 using var model = ModelBase.Create(modelPath, backend, tp);
 loadSw.Stop();
