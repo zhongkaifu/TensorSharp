@@ -580,6 +580,10 @@ namespace
         // (upload_fence) before it rewrites its staged block or any other input.
         bool async_pending = false;
         void* upload_fence = nullptr;
+        // The next run's inputs whose values are still being read (TSGgml_GraphLateInputs: the tensor, its
+        // TSGgml_HostTableRowsBegin handle), and the first graph node that reads each one asked for so far.
+        std::vector<std::pair<ggml_tensor*, void*>> late;
+        std::unordered_map<const ggml_tensor*, int> late_node;
         // A modulation or gated residual of this graph ran its ops because its segment table is not one the fused kernels
         // take (more than tsg_h3_fused_max_segments(), or not on the host): MiniMax-H3's native DiT then builds the whole
         // block unfused, its BF16 SwiGLU-in-GEMM included, so a BF16 SwigluFfn is not served either.
@@ -1095,7 +1099,6 @@ namespace
         };
         tsg::HostMoeSegment hm;
         hm.layer = nip > 0 ? static_cast<int>(ip[0]) : 0;
-        hm.q8_fp4_activations = g->q8_fp4_activations;
         // ip[6] != 0: a tensor-parallel rank's seam whose output joins the rank's partial that the ranks sum (the routed experts
         // computed once, by the ranked runner from rank 0's inputs, rank 0 carrying them and the other ranks zeros:
         // tsg::tp_execute_plans, HostMoeSegment::tp_reduced).
@@ -1148,6 +1151,11 @@ namespace
             *type[i] = parts[i]->tensor->type;
             *bytes[i] = static_cast<std::int64_t>(parts[i]->bytes);
         }
+        // The program's request, of the FP4 types these experts have: the shared decoder asks it of every decode step whatever its
+        // weights are, and a path that does not take such products (the pinned window's, the prompt conveyor's) must not decline
+        // a segment without any.
+        for (const ggml_tensor* part : { parts[0]->tensor, parts[1]->tensor, parts[2]->tensor })
+            hm.q8_fp4_activations |= g->q8_fp4_activations & tsg::fp4_activation_bit(part->type);
         if (one_projection)
         {
             // moe_ffn_host_experts' relu(up)^2 layout: the up projection in the gate slot (n_ff rows an expert), no up stack.
@@ -1227,6 +1235,11 @@ namespace
         {
             if (tsg::host_moe_tier_conveys_prompt(*tier, hm))
                 hm.prompt_tier = tier;
+            else if (tier->num_experts == hm.num_experts && tsg::moe_pinned_window_takes_span(*tier, hm))
+            {
+                hm.hot_tier = tier;
+                hm.tier_at_seam = true;
+            }
             else if ((T <= tsg::host_moe_tier_max_rows(*tier) || tsg::host_moe_tier_takes_prompt(*tier, hm))
                 && tier->num_experts == hm.num_experts && tier->count >= hm.n_used
                 && tier->type[0] == hm.gate_type && tier->type[1] == hm.up_type && tier->type[2] == hm.down_type)
@@ -1235,8 +1248,8 @@ namespace
         }
         // Strata's read-ahead (srcs 6 and 7: the next offloaded layer's router and gate stack): that router applied
         // to this layer's FFN input before the pause, so the seam reads the next tier's predicted misses into its
-        // window while the accelerator works (moe_hot_tier_prefetch). Only where the seam computes the tier's routes
-        // itself (decode and verify widths) and the next tier has a window to fill.
+        // window while the accelerator works (moe_hot_tier_prefetch; moe_pinned_window_prefetch where the window is filled
+        // from page-locked copies). Decode and verify widths only, where the next tier has a window to fill.
         if (ns >= ahead_at + 2)
         {
             Leaf* next_router = leaf_of(g, node_at(g, s[ahead_at]));
@@ -1244,9 +1257,11 @@ namespace
             if (next_router == nullptr || next_gate == nullptr || next_gate->data == nullptr || next_gate->role != LEAF_WEIGHT)
                 throw std::runtime_error("graph builder: the read-ahead takes the next layer's router and gate stack leaves");
             next_gate->host_only = true;   // host experts' data, never bound
-            if (hm.tsm_hot != nullptr && tsg::moe_tier_prefetch_k() > 0)
+            // (Strata's kernels run every width; ggml's tier part here only a decode step's or a verify window's.)
+            if ((hm.tsm_hot != nullptr || (hot != nullptr && T <= TSG_PRECISION_DECODE_COLUMNS)) && tsg::moe_tier_prefetch_k() > 0)
                 if (tsg::MoeHotTier* next_tier = tsg::moe_hot_tier_find(next_gate->data))
-                    if (next_tier->cpu_visible && next_tier->count > next_tier->fixed && next_tier->num_experts == hm.num_experts)
+                    if ((next_tier->places != nullptr || next_tier->cpu_visible) && next_tier->count > next_tier->fixed
+                        && next_tier->num_experts == hm.num_experts)
                         hm.pred_next = boundary(tsg_mul_mat(ctx, next_router->tensor, hm.moe_in));   // [experts, T]
         }
         // The program reads the layer's result through a tensor of this pause's own (moe_out is the shape's shared rows), so
@@ -2400,7 +2415,9 @@ namespace
             need(1);
             ggml_tensor* t = src(0);
             if (t->type != GGML_TYPE_F32) t = ggml_cast(ctx, t, GGML_TYPE_F32);
-            else if (!ggml_is_contiguous(t)) t = ggml_cont(ctx, t);
+            // A segment ends on a node: a rank whose partial is a seam's output alone (a host-served layer's zeros beside no shared
+            // expert) has only a leaf.
+            else if (!ggml_is_contiguous(t) || t->op == GGML_OP_NONE) t = ggml_cont(ctx, t);
             g->tp_partials.push_back(t);
             // How the partials are laid out (a gather's shares, a broadcast's root), when the program says.
             namespace a = slots::all_reduce;
@@ -7043,12 +7060,37 @@ namespace
     }
 #endif
 
+    // Late inputs so far (TSGgml_GraphLateInputCounters): sent while their graph ran, and waited for before it.
+    std::atomic<long long> g_late_inputs_landed{ 0 }, g_late_inputs_waited{ 0 };
+
+    // The first node of the graph that reads input `t` (its node count: none does).
+    int first_reader(TsgGraph* g, const ggml_tensor* t)
+    {
+        const auto known = g->late_node.find(t);
+        if (known != g->late_node.end()) return known->second;
+        const int nodes = ggml_graph_n_nodes(g->graph);
+        int at = 0;
+        for (; at < nodes; ++at)
+        {
+            const ggml_tensor* node = ggml_graph_node(g->graph, at);
+            if (node->view_src == t || std::any_of(std::begin(node->src), std::end(node->src),
+                    [t](const ggml_tensor* s) { return s != nullptr && (s == t || s->view_src == t); }))
+                break;
+        }
+        return g->late_node[t] = at;
+    }
+
     // Leaves living in compute memory are uploaded every run, weights included: the allocator may reuse an input's
     // memory after its last use within the graph. A leaf nothing in the graph reads (the trace may emit more than the
     // outputs and effects need) has no memory. Then the step's inputs.
     // A packed input's bytes go to the graph's pinned block (pack_run_inputs), sent after the others in one copy.
-    void upload_run_inputs(TsgGraph* g, const int* inputs, void* const* input_data, const std::int64_t* input_bytes, int ninputs)
+    // An input still being read (g->late) is waited for, or with `landing` left to the run where its place in the pinned
+    // block lets it be sent on its own later: the entries say where the graph first reads each.
+    void upload_run_inputs(TsgGraph* g, const int* inputs, void* const* input_data, const std::int64_t* input_bytes, int ninputs,
+                           std::vector<tsg::HostMoeLateInput>* landing = nullptr)
     {
+        const std::vector<std::pair<ggml_tensor*, void*>> late = std::move(g->late);
+        g->late.clear();
         auto stage = [g](const ggml_tensor* t) -> std::uint8_t*
         {
             if (g->packed.empty()) return nullptr;
@@ -7066,8 +7108,33 @@ namespace
         {
             ggml_tensor* t = node_at(g, inputs[i]);
             const std::size_t n = std::min(static_cast<std::size_t>(input_bytes[i]), ggml_nbytes(t));
-            if (input_data[i] == nullptr || n == 0 || t->buffer == nullptr) continue;
+            if (n == 0 || t->buffer == nullptr) continue;
             const void* source = input_data[i];
+            const auto reading = std::find_if(late.begin(), late.end(), [t](const auto& l) { return l.first == t; });
+            if (reading != late.end())
+            {
+                std::uint8_t* at = stage(t);
+                if (landing != nullptr && at != nullptr && g->packed_stage_pageable.empty())
+                {
+                    // The block's copy, queued below, takes whatever these bytes hold by then: the rows' own follows it on the stream.
+                    landing->push_back({ first_reader(g, t), [g, t, at, n, read = reading->second]() {
+                        const std::vector<float>* rows = tsg::host_table_rows_wait(read);
+                        if (rows == nullptr) return false;
+                        const std::size_t bytes = std::min(n, rows->size() * sizeof(float));
+                        std::memcpy(at, rows->data(), bytes);
+                        ggml_backend_tensor_set_async(graph_backend(g), t, at, 0, bytes);
+                        g_late_inputs_landed.fetch_add(1, std::memory_order_relaxed);
+                        return true;
+                    } });
+                    continue;
+                }
+                const std::vector<float>* rows = tsg::host_table_rows_wait(reading->second);
+                if (rows == nullptr || rows->size() * sizeof(float) < n)
+                    throw std::runtime_error("graph builder: an input's rows were not read: " + g_last_error);
+                g_late_inputs_waited.fetch_add(1, std::memory_order_relaxed);
+                source = rows->data();
+            }
+            else if (source == nullptr) continue;
 #if defined(TSG_GGML_USE_CUDA)
             if (g_backend_type == BACKEND_TYPE_CUDA)
                 if (void* rows = device_rows_for(input_data[i]))
@@ -7234,11 +7301,49 @@ TSG_EXPORT void TSGgml_GraphOverlapSteps(int open)
     }
 }
 
+// The next run's inputs `nodes` take the rows of the TSGgml_HostTableRowsBegin handles `reads` instead of the bytes the run
+// names for them: on ggml_cuda a graph that pauses for host experts starts without them, and lands each right before the first
+// node that reads it; elsewhere the run waits for them before it starts. The handles outlive the run.
+TSG_EXPORT int TSGgml_GraphLateInputs(void* handle, const int* nodes, void* const* reads, int count)
+{
+    auto* g = static_cast<TsgGraph*>(handle);
+    try
+    {
+        if (g == nullptr || count < 0 || (count > 0 && (nodes == nullptr || reads == nullptr)))
+            throw std::runtime_error("graph builder: invalid late inputs");
+        g->late.clear();
+        for (int i = 0; i < count; i++)
+        {
+            ggml_tensor* t = node_at(g, nodes[i]);
+            const Leaf* leaf = leaf_of(g, t);
+            if (leaf == nullptr || leaf->role != LEAF_INPUT || leaf->host_only || t->type != GGML_TYPE_F32 || reads[i] == nullptr)
+                throw std::runtime_error("graph builder: a late input is not an F32 input of the graph");
+            g->late.emplace_back(t, reads[i]);
+        }
+        return 1;
+    }
+    catch (const std::exception& ex)
+    {
+        if (g != nullptr) g->late.clear();
+        set_last_error(ex.what());
+        return 0;
+    }
+}
+
+// Tests: inputs sent while their graph ran, and inputs waited for before it.
+TSG_EXPORT void TSGgml_GraphLateInputCounters(long long* counters2)
+{
+    counters2[0] = g_late_inputs_landed.load(std::memory_order_relaxed);
+    counters2[1] = g_late_inputs_waited.load(std::memory_order_relaxed);
+}
+
 TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* input_data,
                                const std::int64_t* input_bytes, int ninputs)
 {
     auto* g = static_cast<TsgGraph*>(handle);
     if (g == nullptr) { set_last_error("graph builder: no graph."); return 0; }
+    // Late inputs are this run's alone, whatever becomes of it.
+    struct LateScope { TsgGraph* g; ~LateScope() { g->late.clear(); } } late_scope{ g };
     try
     {
         ScopedRank scope(g->rank);
@@ -7268,7 +7373,10 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
         // A one-shot graph's inputs go into the device's shared compute memory: queued work still in it lands first.
         if (g_backend_type == BACKEND_TYPE_CUDA && !g->replayable) tsg_cuda_oneshot_wait(graph_backend(g));
 #endif
-        upload_run_inputs(g, inputs, input_data, input_bytes, ninputs);
+        std::vector<tsg::HostMoeLateInput> late;
+        upload_run_inputs(g, inputs, input_data, input_bytes, ninputs,
+                          !g->host_moe.empty() && g_backend_type == BACKEND_TYPE_CUDA ? &late : nullptr);
+        std::sort(late.begin(), late.end(), [](const auto& a, const auto& b) { return a.node < b.node; });
         if (g_backend_type == BACKEND_TYPE_CPU) tsg::cpu_pools_select(g_backend, g->product_rows);
         // Its computes (segments, profiled nodes) keep that pool (tsg::compute_graph would pick one per segment).
         tsg::CpuGraphRuntimeScope runtime;
@@ -7319,7 +7427,7 @@ TSG_EXPORT int TSGgml_GraphRun(void* handle, const int* inputs, void* const* inp
             // them through the owned-node offload.
             const tsg::NodeOffload offload = owned_in_segments ? owned_offload(segments_backend) : tsg::NodeOffload{};
             if (!tsg::host_moe_execute_segments(g->graph, g->host_moe, g->seg_end, "graph builder", segments_backend,
-                                                owned_in_segments ? &offload : nullptr))
+                                                owned_in_segments ? &offload : nullptr, &late))
             {
                 sync_backend(segments_backend);
                 return 0;

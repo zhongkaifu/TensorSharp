@@ -1129,6 +1129,11 @@ namespace tsg
         // hot_weight (F32 [1, n_used, seq], the route weight or 0) before the
         // segment that consumes them.
         struct MoeHotTier* hot_tier = nullptr;
+        // A prompt span of a tier with a pinned window whose experts the routed-expert kernels take (tsg_routed_ffn.h): the seam
+        // computes the tier's routes too, beside the ones it streams, into moe_out, and the graph has no tier part (hot_slot and
+        // the rest below stay null). A graph's tier part computes a product a route whether the tier holds it or not, and its
+        // rows take device memory for the whole pass.
+        bool tier_at_seam = false;
         ggml_tensor* hot_slot = nullptr;
         ggml_tensor* hot_weight = nullptr;
         ggml_tensor* hot_scales = nullptr; // F32 [1, slots, 3], outer scales in current slot order
@@ -1180,6 +1185,47 @@ namespace tsg
         bool device_pure = false;
     };
 
+    // Page-locked host copies of the experts a discrete tier does not hold in a fixed slot (ggml_ops_moe_pinned_window.cpp):
+    // expert e's part p at base[p] + place_of[e] * stride[p] (place_of -1: only the file holds it, beside a slot it may have).
+    // Where the host has no room for all of them (`spills`), the places are a cache of the file: a step's missed expert that
+    // no place holds is read into the place used longest ago.
+    struct BatchFile;
+    class FileBatch;
+    struct MoeHostPlaces
+    {
+        ggml_backend_buffer_t buffer = nullptr;
+        std::uint8_t* base[3] = {};
+        std::size_t stride[3] = {};
+        int num_experts = 0;
+        bool profiled = false;               // the tier's fixed experts came from a routing profile
+        std::vector<std::int32_t> place_of;
+        std::vector<std::int32_t> order;     // the experts as the load packed them, most-routed first
+        std::vector<std::int32_t> ranking;   // `order`, then the experts left in the file, most-routed first
+        std::uint64_t id = 0;                // this layer's, in this load (an address comes back)
+        // Demoted experts' copies from their slots into places, queued by moe_pinned_window_trade: {slot, place}. They run on the
+        // device's second stream, `traded` recorded behind them; `trading`: they may still run, and whoever fills a slot, reads
+        // a place on the seams' own stream, or writes a place from the host waits for `traded` first.
+        std::vector<std::pair<int, int>> trades;
+        ggml_backend_event_t traded = nullptr;
+        bool trading = false;
+        bool spills = false;                 // fewer places than experts without a fixed slot
+        std::vector<std::int32_t> owner_of;  // the expert each place holds, or -1
+        std::vector<std::uint64_t> used;     // `clock` when a step last routed to each place's expert
+        std::uint64_t clock = 0;
+        std::uint64_t ahead_from = 0;        // places used after this are read by a queued read-ahead (MoeHotTier::ahead_pending)
+        std::shared_ptr<BatchFile> file[3];  // where the experts without a place are read from, and each stack's offset there
+        std::uint64_t file_at[3] = {};
+        std::vector<std::shared_ptr<FileBatch>> reading;   // the read-ahead filling each place, until somebody saw it end
+        const std::uint8_t* at(int part, int expert) const
+        {
+            return base[part] + static_cast<std::size_t>(place_of[static_cast<std::size_t>(expert)]) * stride[part];
+        }
+        MoeHostPlaces() = default;
+        MoeHostPlaces(const MoeHostPlaces&) = delete;
+        MoeHostPlaces& operator=(const MoeHostPlaces&) = delete;
+        ~MoeHostPlaces();
+    };
+
     // One layer's accelerator expert slots: `fixed` slots hold the layer's
     // most-routed experts for the tier's lifetime; the rest form a window that
     // the seams fill on demand (least recently used first), reading the expert
@@ -1201,18 +1247,65 @@ namespace tsg
         std::uint64_t clock = 0, step = 0;
         std::uint64_t hits = 0, misses = 0, overflow = 0;
         std::uint64_t deferred = 0;       // misses read in the background (verify overlap)
-        // Read-ahead (moe_hot_tier_prefetch): window slots being read for the predicted routes of this layer's next
-        // step, settled when that step's seam starts; and the slots it filled, until that step counts its hits.
-        std::vector<int> prefetch_pending;
+        // Read-ahead on unified memory (moe_hot_tier_prefetch): window slots being read for the predicted routes of this
+        // layer's next step. That step's seam waits for the ones it routes to and drops the rest, whose slots stay taken until
+        // what a reader had under way has landed. slot_of names their expert meanwhile.
+        struct SlotRead { int slot; std::shared_ptr<FileBatch> batch; bool dropped; };
+        std::vector<SlotRead> reading;
+        bool ahead_asked = false;                 // this layer's next step has its read-ahead
+        std::shared_ptr<BatchFile> file[3];       // the stacks' file and their offsets in it, once resolved
+        std::uint64_t file_at[3] = {};
+        // The slots a pinned window's read-ahead filled, until the next step counts its hits.
         std::vector<int> prefetched;
         // Adaptive fixed slots (TS_MOE_TIER_ADAPT, discrete VRAM): decayed route counts per
         // expert; every few seams the hottest host-served experts take the coldest slots.
         std::vector<float> heat;
         std::uint64_t adapt_calls = 0;
+        // Discrete device with pinned host copies (ggml_ops_moe_pinned_window.cpp): the window's slots are filled by DMA from
+        // `places`, and a slot's role (fixed or window) moves between slots as experts are promoted and demoted.
+        std::shared_ptr<MoeHostPlaces> places;
+        std::vector<int> fixed_slots, window_slots;
+        std::vector<std::pair<int, int>> fills;   // (expert, slot) this step claimed, queued once its plan is written
+        bool ahead_pending = false;               // predicted experts are being copied into slots (moe_pinned_window_prefetch)
+        float heat_unit = 1.0f;                   // what one route adds to `heat` now
         // The prompt-width cold-route split for this tier's layer (moe_prompt_cold_mode's values), -1: the process default.
         // Set by a test on one model's tiers (TSGgml_MoeHotTierSetPromptMode), never by a process-wide switch.
         int prompt_mode = -1;
     };
+
+    bool moe_tier_adapt_enabled();   // TS_MOE_TIER_ADAPT: a tier's slots follow the routes
+    // The pinned window (ggml_ops_moe_pinned_window.cpp), for tiers with `places`.
+    bool moe_pinned_window_enabled();
+    std::shared_ptr<MoeHostPlaces> moe_host_places_take(const void* gate);
+    void moe_host_places_drop(const void* gate);   // packed, never taken by a tier (null: all)
+    void moe_pinned_window_open(MoeHotTier& tier);
+    void moe_pinned_window_claim(MoeHotTier& tier, const std::int32_t* ids, std::size_t routes, bool prompt,
+        const std::vector<std::int32_t>& skipped, std::uint64_t step);
+    void moe_pinned_window_fill(MoeHotTier& tier);
+    // Counts the step's routes and exchanges roles where a window expert has become hotter than a fixed one; the exchanges made.
+    int moe_pinned_window_adapt(MoeHotTier& tier, const std::int32_t* ids, int rows, int used);
+    // Queues the copies of the experts the exchanges demoted into their places; every adapt is followed by one, before anything
+    // else touches the tier.
+    void moe_pinned_window_trade(MoeHotTier& tier);
+    // Whether the routes past the window can be streamed from the places, and doing it: their sum into hm.moe_out, on the device.
+    bool moe_pinned_window_streams(const MoeHotTier& tier, const HostMoeSegment& hm);
+    bool moe_pinned_window_stream(MoeHotTier& tier, const HostMoeSegment& hm, const std::int32_t* ids, const float* weights,
+        const std::uint8_t* pad, int cold_used, const HostMoeSegment* following);
+    // Whether a span's held routes are computed at the seam as well (HostMoeSegment::tier_at_seam; read per graph build), and
+    // doing it: every route of the span, `ids` and `weights` [n_used, seq] whole and what the split left of them (cold_*).
+    bool moe_pinned_window_takes_span(const MoeHotTier& tier, const HostMoeSegment& hm);
+    bool moe_pinned_window_span(MoeHotTier& tier, const HostMoeSegment& hm, const std::int32_t* ids, const float* weights,
+        const std::int32_t* cold_ids, const float* cold_weights, const std::uint8_t* cold_pad, int cold_used, const HostMoeSegment* following);
+    // Reads what a span of `rows` rows over `tier` will likely take from the file, while the device computes up to its seam; the
+    // stream above does the same for `following`, the pass's next seam, once its own reads are under way.
+    void moe_pinned_window_span_ahead(const MoeHotTier& tier, int rows, int used);
+    // Copies the experts the next seam's rows will likely route (their predicted router logits) and `tier` does not hold into its
+    // least recently used window slots, while the device computes up to that seam (moe_hot_tier_prefetch, for a pinned window).
+    void moe_pinned_window_prefetch(MoeHotTier& tier, const float* logits, int T);
+    void moe_pinned_window_release_staging();
+    void moe_pinned_window_quiesce(ggml_backend_t backend);   // no copy is in flight on that backend's second stream
+    // The open file behind a mapped address and the offset there; fd -1 where it is not known (read the mapping instead).
+    std::pair<int, std::uint64_t> moe_mapped_source(const void* p);
 
     using MulMatIdFn = ggml_tensor* (*)(ggml_context*, ggml_tensor*, ggml_tensor*, ggml_tensor*);
     MoeHotTier* moe_hot_tier_find(const void* gate_source);
@@ -1229,8 +1322,11 @@ namespace tsg
     long long moe_tail_skipped_routes();
     // Strata's read-ahead into a tier's window (ggml_ops_moe_hot_tier.cpp): the experts each row's top
     // moe_tier_prefetch_k() predicted logits name that `tier` does not hold are read into its least recently used
-    // window slots in the background; the tier's next seam waits for them. Exact: a slot holds the expert's bytes.
+    // window slots in the background; the tier's next seam waits for those it routes to. Exact: a slot holds the expert's bytes.
     int moe_tier_prefetch_k();
+    // Every row's top moe_tier_prefetch_k() experts `tier` holds in no slot, as (best logit over the rows, expert), likeliest first.
+    void moe_tier_guesses(const MoeHotTier& tier, const float* logits, int T, std::vector<std::pair<float, int>>& guesses);
+    void moe_tier_prefetch_count(int reads);
     void moe_hot_tier_prefetch(MoeHotTier& tier, const float* logits, int T);
 
     // A buffer type over `inner` that keeps the one buffer its owner freed last and hands it to the owner's next
@@ -1259,10 +1355,10 @@ namespace tsg
         ggml_cgraph* graph = nullptr, HostMoeSegment* wait_out = nullptr);
     // At the seam: uploads hot_slot / hot_weight and returns the routes left for
     // the host, padded to one count per row (weight 0). cold_used == 0 means the
-    // tier held every route.
+    // tier held every route. `following` (null: none): the pass's next seam, whose predicted experts are read behind this one's.
     bool host_moe_split_hot_routes(const HostMoeSegment& hm, const std::int32_t* ids, const float* weights,
         std::vector<std::int32_t>& cold_ids, std::vector<float>& cold_weights, std::vector<std::uint8_t>& cold_pad,
-        int& cold_used);
+        int& cold_used, const HostMoeSegment* following = nullptr);
     void moe_routing_count(const void* gate_source, int num_experts, const std::int32_t* ids, std::size_t count);
     bool moe_record_device_routes();
     void moe_set_record_device_routes(bool on);
@@ -1280,6 +1376,8 @@ namespace tsg
     // of them a later resolve used.
     void host_expert_io_prefetch(const void* const* sources, const std::size_t* bytes, int count);
     void host_expert_io_prefetch_stats(std::uint64_t& reads, std::uint64_t& used);
+    // Bytes read from the model file by the file batches (ggml_ops_file_batches.h), added to the statistics.
+    void host_expert_io_count_read(std::size_t bytes);
     // Prefill streaming: read `ranges` (offsets from source_base, a registered
     // mapping) straight into CPU-visible accelerator memory at destination_base +
     // offset, in parallel. False when source_base is not registered.
@@ -1354,7 +1452,8 @@ namespace tsg
         kSeamFaultStreamNoRoom = 7,     // a MoE-stream graph's memory plan finds no room (plan_moe_stream_memory)
         kSeamFaultGroupedStagingAlloc = 8,  // a grouped stream's group staging allocation fails (it takes smaller groups)
         kSeamFaultStreamUnpinned = 9,   // a tiered prompt span's stream finds its stacks not page-locked (prompt_cold_span_impl)
-        kSeamFaultKinds = 10,
+        kSeamFaultFileRead = 10,        // a read of a pinned window's experts from the file fails (moe_pinned_window_claim, _stream)
+        kSeamFaultKinds = 11,
     };
     bool host_moe_seam_fault(int kind);
     // The cold routes of a tiered prompt span (ids / weights / pad [cold_used, seq] from host_moe_split_hot_routes, x
@@ -1402,7 +1501,9 @@ namespace tsg
     // The seam's half (ggml_ops_moe_hot_tier.cpp): every route of hm's span into hm.moe_out, the held ones from the tier's
     // slots and the cold experts conveyed, queued on the accelerator ahead of the next segment. False, with nothing left
     // queued, where it does not apply (the caller then computes the layer as an untiered one).
-    bool host_moe_prompt_conveyor(const HostMoeSegment& hm, ggml_backend_t backend);
+    // `following`: the pass's next seam, whose likely experts are asked for behind the span's (as
+    // moe_prompt_conveyor_prefetch does); null: none read ahead.
+    bool host_moe_prompt_conveyor(const HostMoeSegment& hm, const HostMoeSegment* following, ggml_backend_t backend);
     // Reads ahead the cold experts `next` (a conveyed span: prompt_tier set) will likely route, on a thread, while the
     // accelerator works up to its seam (Magnitude's cross-layer prefetch for prompt groups); its conveyor takes them.
     // TS_HOST_MOE_STAGE_PREFETCH=0 turns it off with the layer staging it replaces.
@@ -1413,6 +1514,8 @@ namespace tsg
     // read on the device's side.
     void moe_prompt_cold_note(long long device_routes, long long device_experts, long long device_bytes);
     bool host_expert_io_active();
+    // Descriptor and file offset of [p, p + bytes) inside a registered mapping (TSGgml_HostExpertIoRegister), or fd -1.
+    std::pair<int, std::uint64_t> host_expert_io_source(const void* p, std::size_t bytes);
     // Unregisters the mapping that holds `ptr` (TSGgml_HostExpertIoUnregister: its owner names it).
     void host_expert_io_on_drop(const void* ptr);
     // Host bytes [begin, end) released by their owner (TSGgml_ReleaseHostRanges; TSGgml_InvalidateHostBuffer names one buffer
@@ -1844,6 +1947,13 @@ namespace tsg
         std::vector<int>& seg_end,
         const char* kernel_name);
 
+    // An input whose values are still being read when the graph starts (TSGgml_GraphLateInputs): `node` is the first graph
+    // node that reads it, and `land` waits for the values and queues their upload.
+    struct HostMoeLateInput { int node; std::function<bool()> land; };
+
+    // The rows a TSGgml_HostTableRowsBegin handle reads, once they are there; null (last error set) where the read failed.
+    const std::vector<float>* host_table_rows_wait(void* read);
+
     // Execute `graph` as the alternating accelerator/host sequence described
     // above. `seg_end` must come from host_moe_build_segment_ends. `backend`
     // runs the accelerator segments; null means g_backend. A graph computed on
@@ -1852,14 +1962,17 @@ namespace tsg
     // `backend` cannot run (TensorSharp's own graph ops on ggml_metal or
     // ggml_vulkan), run its way inside every accelerator slice, the stretches
     // between them as ggml views (graph_compute_offload); a queued offload's
-    // work is finished before the host reads a slice's results.
+    // work is finished before the host reads a slice's results. `late` (by node;
+    // not with the event seams): inputs landed right before the first node that
+    // reads each, the nodes before it already submitted.
     bool host_moe_execute_segments(
         ggml_cgraph* graph,
         const std::vector<HostMoeSegment>& segments,
         const std::vector<int>& seg_end,
         const char* kernel_name,
         ggml_backend_t backend = nullptr,
-        const NodeOffload* offload = nullptr);
+        const NodeOffload* offload = nullptr,
+        const std::vector<HostMoeLateInput>* late = nullptr);
 
     // One seam, split so tensor parallelism can reuse it. `compute` downloads
     // the segment's inputs from the ACTIVE rank and leaves the expert result in
@@ -1882,7 +1995,12 @@ namespace tsg
     bool host_moe_compute_segment(const HostMoeSegment& hm, std::vector<float>& out, const char* kernel_name,
                                   HostMoeStagedInputs* staged = nullptr,
                                   bool allow_device_stream = true,
-                                  void (*after_split)(void*) = nullptr, void* after_split_ctx = nullptr);
+                                  void (*after_split)(void*) = nullptr, void* after_split_ctx = nullptr,
+                                  // Non-null: the caller accepts the result written into hm.moe_out on the device (set
+                                  // true then, `out` left as it was; a pinned window's tier, ggml_ops_moe_pinned_window.cpp).
+                                  bool* in_place = nullptr,
+                                  // The pass's next seam, whose tier's file experts a span reads ahead of it (null: none).
+                                  const HostMoeSegment* following = nullptr);
 
     // One-token routed experts on the host (ggml_ops_host_moe_decode.cpp): ggml's
     // CPU dot kernels on a team woken once per layer instead of a ggml graph per
@@ -1929,8 +2047,8 @@ namespace tsg
     // in tests) they wait, as everywhere else.
     bool vulkan_queued_transfers(ggml_backend_t backend);
     // A seam's write of `bytes` of `data` into `t` at `offset` (the tier plan: slots, weights, scales; an adaptive swap's
-    // expert). While a pass on a discrete ggml_vulkan device queues its seams' transfers (host_moe_execute_segments,
-    // vulkan_queued_transfers) it goes through pinned memory into the backend's command buffer, in front of the nodes that read
+    // expert). While a pass on ggml_cuda or a discrete ggml_vulkan device queues its seams' transfers (host_moe_execute_segments,
+    // HostMoeSeamIo) it goes through pinned memory into the backend's command buffer, in front of the nodes that read
     // it; else ggml_backend_tensor_set.
     void host_moe_seam_set(ggml_tensor* t, const void* data, std::size_t bytes, std::size_t offset = 0);
     // The most bytes one seam's adaptation round can copy into `tier` (its swaps' experts); 0 where it never swaps.

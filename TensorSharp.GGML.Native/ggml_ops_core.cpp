@@ -66,6 +66,7 @@ void tsg_cuda_oneshot_wait(ggml_backend_t backend);
 
 #include <chrono>
 #include <cstdio>
+#include <cctype>
 #include <cstring>
 #include <thread>
 
@@ -4346,6 +4347,40 @@ namespace
     }
 #endif
 
+#if defined(TSG_GGML_USE_CUDA)
+    // The CUDA ordinal of a ggml-cuda device that has a GPU (or a MIG instance) of its own, or -1. ggml-cuda registers
+    // its devices in CUDA's order; their bus ids only confirm it. Looked up by the bus id alone, the two MIG instances
+    // of one GPU were both its first: a layer split over them read the first one's free memory for each stage and cut
+    // its prompt steps to that.
+    int cuda_ordinal_of(ggml_backend_dev_t dev, const char* bus_id)
+    {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        const int count = reg != nullptr ? static_cast<int>(ggml_backend_reg_dev_count(reg)) : 0;
+        for (int i = 0; i < count; ++i)
+        {
+            if (ggml_backend_reg_dev_get(reg, static_cast<std::size_t>(i)) != dev) continue;
+            char of[32] = {};
+            if (cudaDeviceGetPCIBusId(of, sizeof(of), i) != cudaSuccess)
+            {
+                (void)cudaGetLastError();
+                break;
+            }
+            bool same = std::strlen(of) == std::strlen(bus_id);
+            for (std::size_t c = 0; same && of[c] != 0; ++c)
+                same = std::tolower(static_cast<unsigned char>(of[c])) == std::tolower(static_cast<unsigned char>(bus_id[c]));
+            if (same) return i;
+            break;
+        }
+        int resolved = -1;
+        if (cudaDeviceGetByPCIBusId(&resolved, bus_id) != cudaSuccess)
+        {
+            (void)cudaGetLastError();
+            return -1;
+        }
+        return resolved;
+    }
+#endif
+
     // cudaMemGetInfo for a discrete CUDA device, or false where ggml's query must
     // answer. On Linux ggml's query also runs cudaGetDeviceProperties (~1.7 ms) to
     // detect a unified-memory device, and the serving path asks for free VRAM
@@ -4380,12 +4415,8 @@ namespace
 #endif
                 if (measured && props.device_id != nullptr
                     && std::strstr(props.device_id, "-v") == nullptr
-                    && std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") == nullptr
-                    && cudaDeviceGetByPCIBusId(&resolved, props.device_id) != cudaSuccess)
-                {
-                    (void)cudaGetLastError();
-                    resolved = -1;
-                }
+                    && std::getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") == nullptr)
+                    resolved = cuda_ordinal_of(dev, props.device_id);
                 it = devices.emplace(dev, CudaDevice{ resolved, resolved >= 0 ? adapter_dedicated_bytes(resolved) : 0 }).first;
             }
             ordinal = it->second.ordinal;

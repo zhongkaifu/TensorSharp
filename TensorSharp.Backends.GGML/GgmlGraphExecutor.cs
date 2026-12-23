@@ -650,9 +650,10 @@ namespace TensorSharp.GGML
             public bool Run(ReadOnlySpan<int> inputs, ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes, ReadOnlySpan<object> handles)
             {
                 PrepareRun();
-                if (_graph.SetCausalMasks(inputs, data, bytes, handles) && _graph.Run(inputs, data, bytes)) return true;
-                LastError = GgmlBasicOps.LastNativeError();
-                return false;
+                bool ran = _graph.SetCausalMasks(inputs, data, bytes, handles) && _graph.SetLateInputs(inputs, handles) && _graph.Run(inputs, data, bytes);
+                if (!ran) LastError = GgmlBasicOps.LastNativeError();
+                foreach (object handle in handles) GC.KeepAlive(handle);   // the reads outlive the run
+                return ran;
             }
 
             private int[] _deviceOutputs, _lastKept, _nativeKept = Array.Empty<int>();

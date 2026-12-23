@@ -16,7 +16,7 @@ namespace InferenceWeb.Tests;
 /// </summary>
 internal static class SyntheticGguf
 {
-    public enum GgmlType { F32 = 0, F16 = 1, Q4_0 = 2, Q5_1 = 7, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, I8 = 24, I32 = 26, BF16 = 30, MXFP4 = 39, NVFP4 = 40, Q2_0 = 42, F8_E4M3 = 43, PQ2_0 = 142 }
+    public enum GgmlType { F32 = 0, F16 = 1, Q4_0 = 2, Q5_1 = 7, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, I8 = 24, I32 = 26, IQ1_M = 29, BF16 = 30, MXFP4 = 39, NVFP4 = 40, Q2_0 = 42, F8_E4M3 = 43, PQ2_0 = 142 }
 
     /// <summary>
     /// <paramref name="x"/> as Bonsai2's PQ2_0 (bonsai_quant.cpp): every 128 values along ne0 one F16 scale d and 32
@@ -66,6 +66,7 @@ internal static class SyntheticGguf
         GgmlType.IQ2_XXS => (256, 66),   // f16 d, qs[32] u16 (grid bytes, then signs + scale)
         GgmlType.IQ2_S => (256, 82),     // f16 d, qs[64] (32 grid bytes + 32 sign bytes), qh[8], scales[8]
         GgmlType.IQ1_S => (256, 50),     // f16 d, qs[32] grid bytes, u16 qh[8] (grid high bits, scale, delta sign)
+        GgmlType.IQ1_M => (256, 56),     // qs[32] grid bytes, qh[16] (grid high bits, delta sign), scales[8] (f16 d in the high nibbles)
         GgmlType.MXFP4 => (32, 17),      // u8 E8M0 exponent e, 16 bytes of 4-bit E2M1 codes
         GgmlType.NVFP4 => (64, 36),      // four UE4M3 group scales, 32 bytes of E2M1 codes
         GgmlType.Q2_0 => (64, 18),       // f16 d, 16 bytes of 2-bit codes (d * (code - 1))
@@ -186,6 +187,7 @@ internal static class SyntheticGguf
             GgmlType.IQ2_XS => 25f * 2f,     // grid values 8/25/43 times (0.5 + 4-bit scale) / 4
             GgmlType.IQ3_XXS => 28f * 4f,    // grid values 4..62 times (0.5 + 4-bit scale) / 2
             GgmlType.IQ2_XXS or GgmlType.IQ2_S => 25f * 2f, // grid values 8/25/43 times (0.5 + 4-bit scale) / 4
+            GgmlType.IQ1_M => 8f,          // as IQ1_S
             GgmlType.IQ1_S => 8f,          // (2 * 3-bit scale + 1) times grid values -1..1 +/- 1/8
             _ => 1f,
         };
@@ -208,6 +210,17 @@ internal static class SyntheticGguf
                     int code = exponent < -6 ? (int)MathF.Round(groupScale * 512f)
                         : (exponent + 7) * 8 + (int)MathF.Round((MathF.ScaleB(groupScale, -exponent) - 1f) * 8f);
                     raw[b * bytesPerBlock + group] = (byte)Math.Clamp(code, 0, 126);
+                }
+                continue;
+            }
+            if (type == GgmlType.IQ1_M)
+            {
+                // The block's f16 scale lies in the high nibbles of its four little-endian scale words, lowest nibble first.
+                ushort scaleBits = BitConverter.HalfToUInt16Bits((System.Half)(scale / typical * (0.5f + (rng.Next() >> 8) / 16777216f)));
+                for (int w = 0; w < 4; w++)
+                {
+                    long high = b * bytesPerBlock + 48 + 2 * w + 1;
+                    raw[high] = (byte)((raw[high] & 0x0F) | (((scaleBits >> (4 * w)) & 0xF) << 4));
                 }
                 continue;
             }

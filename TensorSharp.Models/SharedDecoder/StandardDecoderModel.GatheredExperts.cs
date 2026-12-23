@@ -69,9 +69,17 @@ namespace TensorSharp.Models
         {
             _gatheredExperts = null;
             _gatheredAttention = null;
+            _sharedExpertsOnOneRank = null;
             if (!_rankGraphs || _shardDegree < 2) return;
             int degree = _shardDegree;   // a multi-node group's global degree
             bool forced = GatheredExpertsForTests.Value || TensorParallelKeepsOneDevicesRows;
+            for (int l = 0; l < Config.NumLayers; l++)
+            {
+                if (!_moeLayer[l] || !OwnsLayer(l) || !IsExpertLayerOffloaded(l)) continue;
+                string down = LayerName(l, "ffn_down_shexp.weight");
+                if (HasWeight(down) && (forced || !InputSplitsOnBlocks(down, degree)))
+                    (_sharedExpertsOnOneRank ??= new bool[Config.NumLayers])[l] = true;
+            }
             // The attention: a family without projection biases (whose output bias joins once, on rank 0) and attention layers
             // the runtime projects (AttentionOutputWeight).
             if (!AttentionProjectionsHaveBiases)
@@ -125,6 +133,21 @@ namespace TensorSharp.Models
             long block = GgufFile.GetBlockSize((GgmlTensorType)type);
             return ne0 % block == 0 && (ne0 / block) % degree == 0;
         }
+
+        /// <summary>
+        /// Whether <paramref name="layer"/>'s shared expert stays whole and runs on the group's rank 0 alone, beside the host seam's
+        /// output that rank carries: a host-served layer has no gathered layout, so a shared expert whose down projection does not
+        /// split on its quantization blocks, or a family that keeps one device's rows, has no other exact split. DeepSeek V4.1 1214
+        /// GSQ-RCO IQ2_XXS holds its shared down in 9 blocks of 256: <c>--tp 2</c> with experts on the host refused the load.
+        /// </summary>
+        private bool SharedExpertOnOneRank(int layer) => _sharedExpertsOnOneRank != null && layer < _sharedExpertsOnOneRank.Length && _sharedExpertsOnOneRank[layer];
+
+        /// <summary>Per layer, <see cref="SharedExpertOnOneRank"/>, decided with the layouts before the weights are sharded (null:
+        /// none).</summary>
+        private bool[] _sharedExpertsOnOneRank;
+
+        /// <summary>Tests: the layers whose shared expert runs whole on rank 0.</summary>
+        internal int SharedExpertsOnOneRankForTests => _sharedExpertsOnOneRank == null ? 0 : Array.FindAll(_sharedExpertsOnOneRank, x => x).Length;
 
         /// <summary>Whether the runtime emits the family's feed-forward (no override of <see cref="EmitFeedForward(GraphStep, int, int)"/>
         /// or its context overload): only then may a layer's experts take the gathered layout.</summary>

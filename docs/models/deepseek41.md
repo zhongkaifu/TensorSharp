@@ -461,17 +461,73 @@ step.
 
 The accelerator expert tiers serve V4.1's layers as they serve other MoE
 families: a layer's most-routed experts in device slots (fixed slots from the
-routing profile, plus a window on unified memory), the GPU computing the routes
-they hold and the host the rest. The tier clamps the gate and up products at
+routing profile, plus a window on unified memory and on `ggml_cuda`), the GPU
+computing the routes they hold and the host the rest. The tier clamps the gate and up products at
 the SwiGLU limit as the host kernels do: as ggml ops on every GGML backend,
 and in the arguments of Strata's tier kernels and grouped expert GEMM on
 `ggml_metal`, whose decode steps then run on the event seams. Before
 2026-12-13 a clamped layer took no tier and the host computed every route.
-The grouped expert GEMM takes Q2_0 experts only; other formats' prompt chunks
-stream through ggml's `MUL_MAT_ID`.
+The grouped expert GEMM takes Q2_0, IQ2_XXS, IQ2_XS and IQ1_M experts (the last
+three are what the GSQ-RCO files mix layer by layer); other formats' prompt
+chunks stream through ggml's `MUL_MAT_ID`.
 
-A discrete GPU keeps the layer plan until the routing profile covers the model,
-and records every layer's routing meanwhile. The YOCO layers 20-39 prefill only
+On `ggml_cuda` the window is filled from page-locked host copies of the experts
+outside the fixed slots. The device copies a decode step's missed experts into
+the window and streams a prompt step's, and computes every route itself; an
+expert that has become hotter than a fixed one takes its slot. The copies take
+the memory the host (or its cgroup) has available less a twelfth of it (4 to
+8 GiB), or `TS_HOST_MOE_IO_CACHE_GB`. On Linux, experts that do not fit there stay in the
+model file, least routed first, and the copies are a cache of it: a decode step
+reads a missed one straight from the file into the copy routed to longest ago,
+and the next layer's likely misses are read in the background meanwhile
+(`TS_MOE_TIER_PREFETCH`). Elsewhere the window needs a copy of every expert.
+With a window no routing profile is needed, though where experts stay in the
+file a profile decides which ones. A layer split tiers each stage on its own
+device, and prompt steps carry up to 4,096 rows of a sequence instead of 512.
+Two A40s with 100 GB of host memory, the 1214 GSQ-RCO `IQ2_XXS` (123 GiB of
+routed experts), `--layer-split 2`: decode 13.4-13.8 -> 31-34 tok/s, prefill
+about 220 -> 460-575 tok/s at 2,000 tokens and 690-750 at 8,000. Two 24 GB MIG
+slices of an RTX PRO 6000 Blackwell with 62 GB of host memory, the same file
+(medians, two runs before and four after): decode 3.5-4.2 -> 17.9-19.0 tok/s, the
+first token of a 2,000-token prompt after 30.5 -> 4.1 s and of an 8,000-token one
+after 119 -> 11.0 s. `--tp 2` loads the file there too, but decodes only 4.0-4.7
+tok/s: use `--layer-split`.
+
+Two kernels of TensorSharp's own shorten those prompts on NVIDIA devices with
+tensor cores. A streamed layer's IQ1_M, IQ2_XXS and IQ2_XS experts are multiplied
+on int8 tensor cores; ggml-cuda has no such kernel for IQ1_M and dequantizes its
+experts one by one. IQ1_M takes the tokens in two int8 parts and is closer to the
+exact products than ggml's (`TS_GGML_CUDA_ROUTED_FFN=0` returns to ggml's). The
+sparse MLA attention of a prompt multiplies halves and adds in F32, each F32
+factor split into two halves; 4,096 rows over 8,192 keys take 41 instead of 93 ms
+(`TS_GGML_CUDA_MLA_PREFILL_MMA=0` returns to the F32 kernel).
+
+On `ggml_metal`, where the experts do not fit the memory a load may wire, prompt
+steps carry up to 2,048 rows instead of 512, and the Engram rows are read from
+their file with parallel `pread`s instead of page faults. An M5 Pro with 48 GB,
+the 1214 GSQ-RCO `IQ2_XXS-Engram-Q3_K` (222.9 GB on the SSD), two runs before
+(means) and six after (medians): a 2,000-token prompt 25.4 -> 6.7 s, an
+8,000-token one 96.4 -> 25.7 s, decode 8.4-10.1 -> 13.8-15.6 tok/s on code, prose
+and Chinese. Memory wired at the peak was about 38.6 GB. What brings it there,
+with the Metal 4 tensor API (an M5):
+
+- A prompt span of 9 rows or more computes its experts on the grouped GEMM from
+  a 3.3 GB ring of slots. The next layer's likely experts are read into it while
+  this layer computes. The host's expert cache shrinks to 256 MB, and the window
+  takes the rest.
+- A decode step reads its misses and the next layer's likely ones
+  (`TS_MOE_TIER_PREFETCH`) in 256 KiB pieces, so a step's own reads overtake the
+  guesses, and the pieces of a wrong guess nobody read yet are dropped.
+- The GPU computes the experts a step has in place while the missing ones are
+  still being read, then the rest.
+
+The last two and the ring follow [Splash](https://github.com/incoai/splash).
+
+`--tp N` keeps the shared expert of a host-served layer whole on rank 0: the
+GSQ-RCO files store it in blocks that two ranks cannot split.
+
+Without a window a discrete GPU keeps the layer plan until the routing profile
+covers the model, and records every layer's routing meanwhile. The YOCO layers 20-39 prefill only
 the last 140 positions of a prompt call, so they record far fewer routes than
 layers 0-19 (3,636 against 58,734 a load of the engine benchmark's text_short and
 prefill_8k on the 1214 UD-Q2_K_XL). Once the profile's busiest layer has 20,000

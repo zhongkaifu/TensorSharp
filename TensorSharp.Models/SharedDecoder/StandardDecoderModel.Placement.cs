@@ -492,7 +492,7 @@ namespace TensorSharp.Models
                 Matrix(p + "ffn_down.weight", WeightRole.FeedForwardDown, l, WeightShardAxis.InputColumns);
                 if (!(_rankGraphs && _moeLayer[l])) continue;
                 // A host-served layer's routed experts stay whole (one host seam computes them, RankedHostExpertsServe); its
-                // shared expert splits as a resident layer's.
+                // shared expert splits as a resident layer's, or stays whole too (SharedExpertOnOneRank).
                 bool hostServed = IsExpertLayerOffloaded(l);
                 // Each routed expert and the shared expert split by their width, like a dense feed-forward: every rank runs
                 // every selected expert's slice. GGML's mul_mat_id reads one stacked tensor, so there each rank gets its own
@@ -537,9 +537,12 @@ namespace TensorSharp.Models
                             ? WeightRole.ExpertGate : WeightRole.ExpertUp, l, WeightShardAxis.OutputRows, WeightStorage.ExpertMember));
                     Members(p + "ffn_down_exps.", WeightRole.ExpertDown, downAxis);
                 }
-                Matrix(p + "ffn_gate_shexp.weight", WeightRole.SharedExpertGate, l, WeightShardAxis.OutputRows);
-                Matrix(p + "ffn_up_shexp.weight", WeightRole.SharedExpertUp, l, WeightShardAxis.OutputRows);
-                Matrix(p + "ffn_down_shexp.weight", WeightRole.SharedExpertDown, l, downAxis);
+                if (!SharedExpertOnOneRank(l))
+                {
+                    Matrix(p + "ffn_gate_shexp.weight", WeightRole.SharedExpertGate, l, WeightShardAxis.OutputRows);
+                    Matrix(p + "ffn_up_shexp.weight", WeightRole.SharedExpertUp, l, WeightShardAxis.OutputRows);
+                    Matrix(p + "ffn_down_shexp.weight", WeightRole.SharedExpertDown, l, downAxis);
+                }
                 // Per-expert biases of the gate and up rows (GPT-OSS's ffn_{gate,up}_exps.bias, [E, ff]): each rank's slice of
                 // every expert's width, as its stacks'. The down bias stays whole: a family adds it on rank 0 only.
                 if (hostServed) continue;

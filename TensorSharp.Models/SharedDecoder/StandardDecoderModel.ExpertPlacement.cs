@@ -10,6 +10,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using TensorSharp.GGML;
 using TensorSharp.Runtime;
 using static TensorSharp.Models.ExpertPlacementPlanner;
@@ -260,7 +261,7 @@ namespace TensorSharp.Models
             var order = new List<(ulong Count, int Layer, int Expert)>();
             for (int l = 0; l < Config.NumLayers; l++)
             {
-                if (!_expertOnHost[l] || !TryGetLayerExperts(l, out _, out _, out _)) continue;
+                if (!_expertOnHost[l] || HasPinnedExperts(l) || !TryGetLayerExperts(l, out _, out _, out _)) continue;
                 var held = new HashSet<int>(_placedTierExperts?[l] ?? Array.Empty<int>());
                 ReadOnlySpan<ulong> counts = _routingProfile != null && _routingProfile.CoversLayers(new[] { l }) ? _routingProfile.Counts(l) : default;
                 for (int e = 0; e < _numExperts; e++)
@@ -532,6 +533,9 @@ namespace TensorSharp.Models
                 return;
             long vram = 0;
             for (int l = n - resident; l < n; l++) vram += layerBytes[l];
+            // A tier keeps experts, not whole layers: what the last whole layer left free holds more of them (TierRoom).
+            if (!forcedResident && _backend == BackendType.GgmlCuda)
+                vram = TierRoom(allExperts, pending, free, GpuMemoryBudget.ResolveHeadroomBytes(total), TierScratchBytes(0));
             // A tier of the resident layers' bytes, on a discrete ggml_vulkan device as on ggml_cuda, whatever the host's page cache
             // holds. A tier leaves the host the long tail of every layer's routes, which a host that cannot cache its experts
             // reads from disk, so from 9e420d1d to 6498b856 that host took whole layers on Vulkan; once the tier's adaptive swaps
@@ -623,6 +627,14 @@ namespace TensorSharp.Models
         /// <summary>Tests: whether each layer's routed experts run on the host (null: no plan offloaded any).</summary>
         internal bool[] ExpertOnHostForTests => _expertOnHost;
 
+        private protected override void EnterStageOfLayer(int layer)
+        {
+            if (_mesh is { Stages: > 1 }) EnterStage(_mesh.StageOf(layer));
+        }
+
+        /// <summary>Tests: the experts the plan gave <paramref name="layer"/>'s device tier (null: no tier planned).</summary>
+        internal int[] PlannedTierForTests(int layer) => _placedTierExperts?[layer];
+
         /// <summary>
         /// A tensor executor on one discrete device (direct CUDA), planned before residency, whose preload uploads every
         /// expert member it is not told to leave on the host: the trailing MoE layers whose experts fit beside every other
@@ -633,9 +645,14 @@ namespace TensorSharp.Models
         /// </summary>
         private void PlanTensorExecutorPlacement()
         {
-            if (_mesh.Stages > 1 || _allocator is not IDeviceMemoryInfo memory || memory.SharesHostMemory)
+            if (_allocator is not IDeviceMemoryInfo memory || memory.SharesHostMemory)
                 return;
-            LeaveSlotRoomBesideExpertStaging(memory);
+            if (_mesh.Stages > 1)
+            {
+                PlanTensorExecutorStages();
+                return;
+            }
+            LeaveSlotRoomBesideExpertStaging(_allocator);
             int n = Config.NumLayers;
             if (MoeOffload.IsExplicitlySet)
             {
@@ -653,7 +670,8 @@ namespace TensorSharp.Models
             long pending = checked(AcceleratorBoundNonExpertBytes() + _pendingDraftBytes + TensorExecutorSlotReserveBytes
                 + SpeculationReserveBytes);
             long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total);
-            if (allExperts + pending + headroom + DeviceScratchBytes <= free)
+            int? forced = PlanResidentExpertLayersForTests.Value;
+            if (forced == null && allExperts + pending + headroom + DeviceScratchBytes <= free)
                 return;
             // Offloading into tiers (the tensor executors): the direct engines' budget, a GiB beside the
             // caches, the non-expert weights, the prompt scratch and the staging reserve (below). The general headroom (1/16 of the card)
@@ -669,16 +687,89 @@ namespace TensorSharp.Models
             // experts, a 1.6 GB arena) left 0.31 GB past the headroom and a prompt step, and every request past the first was
             // refused its slot (C=1 8K prompts, C=4 short ones).
             pending += Math.Min(largest, StagingReserveCapBytes);
-            int resident = PlanCudaDeviceExpertLayers(layerBytes, pending, free, headroom, 0);
+            int resident = forced ?? PlanCudaDeviceExpertLayers(layerBytes, pending, free, headroom, 0);
             if (resident >= n)
                 return;
             long deviceExpertBytes = 0;
             for (int l = n - resident; l < n; l++) deviceExpertBytes += layerBytes[l];
-            if (TryPlanTensorExecutorTiers(deviceExpertBytes))
+            if (TryPlanTensorExecutorTiers(new[] { (0, n, deviceExpertBytes) }))
                 return;
             _expertOnHost = new bool[n];
             for (int l = 0; l < n - resident; l++) _expertOnHost[l] = _moeLayer[l];
             ReportExpertPlacement("planned", $"device free {Gb(free)}; --n-cpu-moe N overrides");
+        }
+
+        /// <summary>
+        /// <see cref="PlanTensorExecutorPlacement"/> for a whole-layer split on direct CUDA: each stage plans its own layers against
+        /// its own device, with the one-device plan's reserves. A stage whose experts all fit keeps them resident; the others run
+        /// theirs through the expert host, with a tier of the most-routed ones on the stage's device. Before, a layer split of
+        /// direct CUDA had no plan and refused any model whose experts do not fit the devices together: DeepSeek V4.1 1214 GSQ-RCO
+        /// IQ2_XXS over two 46 GB A40s (132 GB of routed experts).
+        /// </summary>
+        private void PlanTensorExecutorStages()
+        {
+            if (_backend != BackendType.Cuda || _rankGraphs || _mesh.TensorParallel > 1 || LayerSplitGroup != null)
+                return;
+            for (int s = 0; s < _mesh.Stages; s++) LeaveSlotRoomBesideExpertStaging(_mesh.Allocator(s, 0));
+            if (MoeOffload.IsExplicitlySet)
+            {
+                if (MoeOffload.IsEnabled)
+                    AttachRoutingProfile(Config.Architecture, _numExperts);
+                return;
+            }
+            int n = Config.NumLayers;
+            bool tiers = ExpertTiersEnabled();
+            long[] other = StageNonExpertBytes();
+            var plans = new List<(int From, int To, long Budget)>();
+            int? forced = PlanResidentExpertLayersForTests.Value;   // of each stage
+            var onHost = new bool[n];
+            var details = new List<string>();
+            for (int s = 0; s < _mesh.Stages; s++)
+            {
+                if (_mesh.Allocator(s, 0) is not IDeviceMemoryInfo device || !device.TryGetDeviceMemory(out long free, out long total) || total <= 0)
+                    return;   // unknown: the uploads decide
+                (int from, int to) = StageLayers(s);
+                var layerBytes = new long[to - from];
+                long stageExperts = 0, largest = 0;
+                for (int l = from; l < to; l++)
+                {
+                    stageExperts += layerBytes[l - from] = _moeLayer[l] ? LayerExpertBytes(l) : 0;
+                    largest = Math.Max(largest, layerBytes[l - from]);
+                }
+                // As one device's plan: nothing is resident yet, and the draft goes to the head's stage.
+                long pending = checked(other[s] + (s == _mesh.Stages - 1 ? _pendingDraftBytes + SpeculationReserveBytes : 0)
+                    + TensorExecutorSlotReserveBytes);
+                long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total);
+                if (forced == null && stageExperts + pending + headroom + DeviceScratchBytes <= free)
+                    continue;
+                if (tiers) headroom = 1L << 30;
+                pending += Math.Min(largest, StagingReserveCapBytes);
+                int resident = forced is int count ? Math.Min(count, to - from) : PlanCudaDeviceExpertLayers(layerBytes, pending, free, headroom, 0);
+                if (resident >= to - from)
+                    continue;
+                long budget = 0;
+                for (int l = to - resident; l < to; l++) budget += layerBytes[l - from];
+                for (int l = from; l < to - resident; l++) onHost[l] = _moeLayer[l];
+                plans.Add((from, to, budget));
+                details.Add($"stage {s}: {to - from - resident} of {to - from} layers on the host, device free {Gb(free)}");
+            }
+            if (plans.Count == 0 || TryPlanTensorExecutorTiers(plans))
+                return;
+            _expertOnHost = onHost;
+            ReportExpertPlacement("planned per stage", $"{string.Join("; ", details)}; --n-cpu-moe N overrides");
+        }
+
+        /// <summary><see cref="AcceleratorBoundNonExpertBytes"/> by the whole-layer stage whose device holds each weight.</summary>
+        private long[] StageNonExpertBytes()
+        {
+            var bytes = new long[_mesh.Stages];
+            foreach (var (name, q) in _quantWeights)
+                if (!_stackedExpertMemberNames.Contains(name) && !MoeCpuOffloadConfig.IsRoutedExpertWeightName(name) && !IsHostOnlyWeight(name))
+                    bytes[StageOfWeight(name)] += q.RawBytes;
+            foreach (var (name, t) in _weights)
+                if (!IsHostOnlyWeight(name)) bytes[StageOfWeight(name)] += t.Storage.ByteLength;
+            for (int l = Config.NumLayers; l < TotalLayers; l++) bytes[^1] += LayerExpertBytes(l);
+            return bytes;
         }
 
         /// <summary>A slot's states and its first caches, reserved when a tensor executor plans before any slot exists.</summary>
@@ -691,10 +782,10 @@ namespace TensorSharp.Models
         /// tiered experts) kept a 2 GiB arena and then refused every 8K-token prompt's slot (0.17 GB past the headroom and a
         /// prompt step).
         /// </summary>
-        private void LeaveSlotRoomBesideExpertStaging(IDeviceMemoryInfo memory)
+        private void LeaveSlotRoomBesideExpertStaging(IAllocator device)
         {
-            if (_backend != BackendType.Cuda || GraphExecutor is not TensorSharp.Cuda.CudaGraphExecutor cuda
-                || !memory.TryGetDeviceMemory(out _, out long total) || total <= 0)
+            if (_backend != BackendType.Cuda || ExecutorFor(device) is not TensorSharp.Cuda.CudaGraphExecutor cuda
+                || device is not IDeviceMemoryInfo memory || !memory.TryGetDeviceMemory(out _, out long total) || total <= 0)
                 return;
             cuda.StagingFreeFloorBytes = CudaStagingFloorBytes(total);
         }
@@ -712,12 +803,13 @@ namespace TensorSharp.Models
         private const long StagingReserveCapBytes = 2L << 30;
 
         /// <summary>
-        /// Every MoE layer's experts through the expert host, each layer keeping its most-routed experts in a device tier of
-        /// <paramref name="budget"/> bytes in all: ranked by the routing profile where it has a layer's routes, an equal
+        /// Every MoE layer of <paramref name="plans"/>' layers [From, To) through the expert host, each layer keeping its most-routed
+        /// experts in a device tier of the plan's Budget bytes in all (one plan a device: the model's, or each stage's of a layer
+        /// split; the layers of no plan keep every expert on their device): ranked by the routing profile where it has a layer's routes, an equal
         /// share of the layer's experts where it has not (as the Qwen3.8 engines planned without one; this load records the
         /// routing for the next). False when tiers are switched off.
         /// </summary>
-        private bool TryPlanTensorExecutorTiers(long budget)
+        private bool TryPlanTensorExecutorTiers(IReadOnlyList<(int From, int To, long Budget)> plans)
         {
             if (!ExpertTiersEnabled())
                 return false;
@@ -727,7 +819,7 @@ namespace TensorSharp.Models
             var expertBytes = new long[n];
             for (int l = 0; l < n; l++)
             {
-                if (!_moeLayer[l] || !TryGetLayerExperts(l, out var gate, out var up, out var down))
+                if (!_moeLayer[l] || !plans.Any(p => l >= p.From && l < p.To) || !TryGetLayerExperts(l, out var gate, out var up, out var down))
                     continue;
                 moeLayers.Add(l);
                 expertBytes[l] = gate.PerExpertRawBytes + up.PerExpertRawBytes + down.PerExpertRawBytes;
@@ -750,7 +842,18 @@ namespace TensorSharp.Models
                 else plan.Add(l, uniform);
             }
             long? requested = ExpertTierBudgetOverride(Environment.GetEnvironmentVariable("TS_MOE_HOT_TIER_GB"));
-            int[][] tiers = plan.SelectTiers(expertBytes, requested ?? budget);
+            // The override is the whole model's: each device's tier takes its share of it.
+            var tiers = new int[n][];
+            long budget = 0;
+            foreach (var (from, to, own) in plans)
+            {
+                long bytes = requested is long whole ? whole / plans.Count : own;
+                budget += bytes;
+                var ownExpertBytes = new long[n];
+                for (int l = from; l < to; l++) ownExpertBytes[l] = expertBytes[l];
+                int[][] selected = plan.SelectTiers(ownExpertBytes, bytes);
+                for (int l = from; l < to; l++) tiers[l] = selected[l];
+            }
             // The tier still trades where it holds (nearly) every profiled route, as the direct engines did: a profile counts the
             // routes of the text it was recorded on, and other text routes elsewhere. Qwen3.8 Flash Next UD-Q2_K_XL on an A40
             // (37.3 GB of experts, 99.93% of the profiled routes), four web-UI conversations one after another: held, 6,097
@@ -767,7 +870,8 @@ namespace TensorSharp.Models
                 held += _placedTierExperts[l].Length * expertBytes[l];
             }
             Console.WriteLine($"[moe-offload] {Config.Architecture} (tiered): every MoE layer's routed experts run through the " +
-                $"expert host; the device keeps each layer's most-routed experts ({Gb(held)} of {Gb(budget)}), " +
+                (plans.Count == 1 ? "expert host; the device keeps" : $"expert host; the {plans.Count} stages' devices keep") +
+                $" each layer's most-routed experts ({Gb(held)} of {Gb(budget)}), " +
                 (ranked == moeLayers.Count ? $"ranked by {_routingProfilePath}{(_tierRouteCoverage > 0 ? $"; {_tierRouteCoverage * 100:F2}% of the profiled routes" : "")}."
                     : ranked > 0 ? $"{ranked} of {moeLayers.Count} layers ranked by {_routingProfilePath}, the others an equal share."
                     : "an equal share of each layer (no routing profile yet: this load records one)."));
@@ -808,7 +912,11 @@ namespace TensorSharp.Models
         {
             var onHost = new bool[n];
             var details = new List<string>();
+            // Per stage: the bytes of the experts a tier on its device may hold, or -1 where it holds them all.
+            var residentBytes = new long[_mesh.Stages];
+            Array.Fill(residentBytes, -1L);
             long floatBytes = DeviceBoundFloatBytes();
+            int? forced = PlanResidentExpertLayersForTests.Value;   // of each stage
             try
             {
                 for (int s = 0; s < _mesh.Stages; s++)
@@ -826,10 +934,14 @@ namespace TensorSharp.Models
                     long pending = checked(CacheBytes() * (to - from) / Math.Max(1, n) + floatBytes / _mesh.Stages
                         + (s == _mesh.Stages - 1 ? _pendingDraftBytes : 0) + DeferredWeightFileBytes(GgmlBasicOps.GetActiveRank()));
                     long headroom = GpuMemoryBudget.ResolveHeadroomBytes(total);
-                    if (stageExperts + pending + headroom <= free)
+                    if (forced == null && stageExperts + pending + headroom <= free)
                         continue;
-                    int resident = PlanCudaDeviceExpertLayers(layerBytes, pending, free, headroom, 0);
+                    int resident = forced is int count ? Math.Min(count, to - from) : PlanCudaDeviceExpertLayers(layerBytes, pending, free, headroom, 0);
                     for (int l = from; l < to - resident; l++) onHost[l] = _moeLayer[l];
+                    residentBytes[s] = 0;
+                    for (int l = Math.Max(from, to - resident); l < to; l++) residentBytes[s] += layerBytes[l - from];
+                    if (forced == null)
+                        residentBytes[s] = TierRoom(stageExperts, pending, free, headroom, TierScratchBytes(from));
                     details.Add($"stage {s}: {to - from - resident} of {to - from} layers on the host, device free {Gb(free)}");
                 }
             }
@@ -839,8 +951,153 @@ namespace TensorSharp.Models
             }
             if (details.Count == 0)
                 return;
+            if (TryPlanStagedExpertTiers(residentBytes))
+                return;
             _expertOnHost = onHost;
             ReportExpertPlacement("planned per stage", $"{string.Join("; ", details)}; reserved scratch {Gb(DeviceScratchBytes)} each; --n-cpu-moe N overrides");
+        }
+
+        /// <summary>The graph scratch a device keeps beside its expert tier, whose layers start at <paramref name="from"/>: by the
+        /// widest prompt step that reaches them.</summary>
+        private long TierScratchBytes(int from)
+            => RowReplay is { Active: true } replay && from >= replay.Layer ? ReplayStageScratchBytes
+                : _backend == BackendType.GgmlCuda && _maxSequenceStepRows == StreamedExpertsRingStepRows ? StreamedStageScratchBytes : DeviceScratchBytes;
+
+        /// <summary>
+        /// The expert tiers of a layer split: every stage whose experts do not fit its device runs each of its MoE layers at a host
+        /// seam and keeps their most-routed experts in a tier on that device, of the bytes the device has for them
+        /// (<paramref name="residentBytes"/>, -1 for a stage that holds every expert); the other stages keep theirs resident. False
+        /// keeps the whole-layer plan: tiers off, or no profile that covers the model yet - this load then records the routing of
+        /// every layer, the resident ones too, as one device's plan does (<see cref="TryPlanExpertTiers"/>). Before, a layer split
+        /// never took a tier and recorded nothing: DeepSeek V4.1 1214 GSQ-RCO IQ2_XXS over two A40s computed all routes of 18 of
+        /// its 40 layers on the host in every load.
+        /// </summary>
+        private bool TryPlanStagedExpertTiers(long[] residentBytes)
+        {
+            if (!ExpertTiersEnabled())
+                return false;
+            AttachRoutingProfile(Config.Architecture, _numExperts);
+            if (_routingProfile == null)
+                return false;
+            int n = Config.NumLayers;
+            var moeLayers = new List<int>(n);
+            var expertBytes = new long[n];
+            for (int l = 0; l < n; l++)
+            {
+                if (!_moeLayer[l] || !TryGetLayerExperts(l, out var gate, out var up, out var down))
+                    continue;
+                moeLayers.Add(l);
+                expertBytes[l] = gate.PerExpertRawBytes + up.PerExpertRawBytes + down.PerExpertRawBytes;
+            }
+            if (moeLayers.Count == 0)
+                return false;
+            bool profiled = _routingProfile.CoversLayers(moeLayers);
+            var plans = new (List<int> Layers, long Fixed, long PerLayerWindow, long Room)[_mesh.Stages];
+            // TS_MOE_HOT_TIER_GB is the whole model's: each tiered stage takes its share of it.
+            long? requested = ExpertTierBudgetOverride(Environment.GetEnvironmentVariable("TS_MOE_HOT_TIER_GB"));
+            int tieredStages = residentBytes.Count(b => b >= 0);
+            long hostRoom = PinnedExpertRoom();
+            bool windows = true;
+            List<int> LayersOf(int s)
+            {
+                (int from, int to) = StageLayers(s);
+                return moeLayers.Where(l => l >= from && l < to).ToList();
+            }
+            long BudgetOf(int s) => requested is long whole ? whole / tieredStages : residentBytes[s];
+            // The stages share the host's memory by what their devices leave it.
+            double Left(int s) => residentBytes[s] < 0 ? 0 : Math.Max(0.0, LayersOf(s).Sum(l => expertBytes[l] * (double)_numExperts) - BudgetOf(s));
+            double left = Math.Max(1, Enumerable.Range(0, _mesh.Stages).Sum(Left));
+            for (int s = 0; s < _mesh.Stages; s++)
+            {
+                if (residentBytes[s] < 0) continue;
+                List<int> layers = LayersOf(s);
+                long room = (long)(hostRoom * (Left(s) / left));
+                (long fixedBytes, long perLayer) = SplitPinnedWindow(BudgetOf(s), layers, expertBytes, room);
+                plans[s] = (layers, fixedBytes, perLayer, room);
+                windows &= layers.Count == 0 || perLayer > 0;
+            }
+            // Without a profile only a window that learns the workload makes a tier worth its host seams.
+            if (!profiled && !windows)
+            {
+                RecordRoutingForALaterTier();
+                return false;
+            }
+            var tiers = new int[n][];
+            _expertOnHost = new bool[n];
+            _placedTierExperts = tiers;
+            try
+            {
+                for (int s = 0; s < _mesh.Stages; s++)
+                {
+                    if (residentBytes[s] < 0) continue;
+                    (List<int> layers, long budget, long perLayerWindow, long room) = plans[s];
+                    var stageExpertBytes = new long[n];
+                    foreach (int l in layers) stageExpertBytes[l] = expertBytes[l];
+                    int[][] selected = profiled ? _routingProfile.SelectTiers(stageExpertBytes, budget) : UnrankedTiers(layers, expertBytes, budget);
+                    foreach (int l in layers)
+                    {
+                        _expertOnHost[l] = true;
+                        tiers[l] = selected[l] ?? Array.Empty<int>();
+                    }
+                    EnterStage(s);
+                    RegisterExpertTiers($"{Config.Architecture} stage {s}", layers, expertBytes, _numExperts, tiers, perLayerWindow, profiled, budget, room);
+                }
+            }
+            finally
+            {
+                EnterStage(0);
+            }
+            return true;
+        }
+
+        /// <summary>What the host can give page-locked expert copies (0: unknown, or not on this backend):
+        /// <c>TS_HOST_MOE_IO_CACHE_GB</c>, or the available memory less a reserve.</summary>
+        private long PinnedExpertRoom()
+        {
+            if (_backend != BackendType.GgmlCuda) return 0;
+            if (HostExpertIoBudgetOverride(Environment.GetEnvironmentVariable("TS_HOST_MOE_IO_CACHE_GB")) is long requested)
+                return requested;
+            long available = HostMemoryAvailableForTests.Value ?? MappedTableWarm.HostMemoryAvailable();
+            return Math.Max(0, available - PinnedExpertReserve(available));
+        }
+
+        /// <summary><see cref="ModelBase.SplitPinnedWindow(long, int, long, long, int, double, long, bool)"/> for a tier of
+        /// <paramref name="budget"/> bytes over <paramref name="layers"/>, whose copies get <paramref name="hostRoom"/>.</summary>
+        private (long Fixed, long PerLayerWindow) SplitPinnedWindow(long budget, List<int> layers, long[] expertBytes, long hostRoom)
+        {
+            if (hostRoom <= 0 || layers.Count == 0) return (budget, 0);
+            long all = 0, largest = 0;
+            foreach (int l in layers)
+            {
+                all += expertBytes[l] * _numExperts;
+                largest = Math.Max(largest, expertBytes[l]);
+            }
+            return SplitPinnedWindow(budget, layers.Count, all, largest, _expertsUsed,
+                WindowShare(Environment.GetEnvironmentVariable("TS_MOE_WINDOW_SHARE")), hostRoom, PinnedWindowReadsFiles);
+        }
+
+        /// <summary>Fixed slots without a profile: the same share of every layer, its first experts; the window's exchange
+        /// replaces them by what the workload routes.</summary>
+        private int[][] UnrankedTiers(List<int> layers, long[] expertBytes, long budget)
+        {
+            var tiers = new int[Config.NumLayers][];
+            foreach (int l in layers)
+            {
+                int count = (int)Math.Min(_numExperts, budget / layers.Count / expertBytes[l]);
+                tiers[l] = Enumerable.Range(0, count).ToArray();
+            }
+            return tiers;
+        }
+
+        /// <summary>Count every layer's routes this load, the device-resident layers' too, so that a later load can rank them.</summary>
+        private void RecordRoutingForALaterTier()
+        {
+            GgmlBasicOps.MoeRoutingRecordDevice(true);
+            _recordingDeviceRoutes = true;
+            Console.WriteLine($"[moe-offload] {Config.Architecture} (profiling): no routing profile covers this model yet " +
+                $"({_routingProfilePath}); this load keeps the layer plan and records every layer's routing, so a later load " +
+                $"keeps each layer's most-routed experts in VRAM once the busiest layer has {MoeRoutingProfile.MinimumRoutesPerLayer:N0} routes " +
+                $"and every layer {MoeRoutingProfile.MinimumRoutesPerExpert} a routed expert.");
         }
 
         /// <summary>Unified memory: the experts stay within the Metal working set and what macOS can wire (see
@@ -922,40 +1179,69 @@ namespace TensorSharp.Models
             // Discrete VRAM has no host-writable window: without a profile its tiers would be empty. The layer plan stays,
             // and its resident layers hand their router ids to the same counters (they have no host seam), so the profile
             // saved at dispose covers every layer and the next load keeps each layer's most-routed experts in VRAM.
-            if (!profiled && !unified)
+            // Page-locked copies of the experts outside the fixed slots give it one (SplitPinnedWindow), which also learns the
+            // workload: then no profile is needed.
+            long? tierOverride = ExpertTierBudgetOverride(Environment.GetEnvironmentVariable("TS_MOE_HOT_TIER_GB"));
+            long pinnedWindow = 0, pinnedFixed = 0, hostRoom = 0;
+            if (!unified)
             {
-                GgmlBasicOps.MoeRoutingRecordDevice(true);
-                _recordingDeviceRoutes = true;
-                Console.WriteLine($"[moe-offload] {Config.Architecture} (profiling): no routing profile covers this model yet " +
-                    $"({_routingProfilePath}); this load keeps the layer plan and records every layer's routing, so a later load " +
-                    $"keeps each layer's most-routed experts in VRAM once the busiest layer has {MoeRoutingProfile.MinimumRoutesPerLayer:N0} routes " +
-                    $"and every layer {MoeRoutingProfile.MinimumRoutesPerExpert} a routed expert.");
+                hostRoom = PinnedExpertRoom();
+                (pinnedFixed, pinnedWindow) = SplitPinnedWindow(tierOverride ?? Math.Min(layerPlanBytes, deviceExpertBytes), moeLayers,
+                    expertBytes, hostRoom);
+            }
+            if (!profiled && !unified && pinnedWindow == 0)
+            {
+                RecordRoutingForALaterTier();
                 return false;
             }
-            if (!profiled)
+            if (!profiled && unified)
                 Console.WriteLine($"[moe-offload] {Config.Architecture} (profiling): no routing profile covers this model yet " +
                     $"({_routingProfilePath}); this load gives every layer window slots only and records the routing.");
             _expertOnHost = new bool[n];
             foreach (int l in moeLayers) _expertOnHost[l] = true;
 
-            long? tierOverride = ExpertTierBudgetOverride(Environment.GetEnvironmentVariable("TS_MOE_HOT_TIER_GB"));
-            long budget = !profiled ? 0 : tierOverride ?? Math.Min(layerPlanBytes, deviceExpertBytes);
+            long budget = pinnedWindow > 0 ? pinnedFixed : !profiled ? 0 : tierOverride ?? Math.Min(layerPlanBytes, deviceExpertBytes);
             if (profiled && unified && tierOverride == null)
                 budget -= (long)(budget * WindowShare(Environment.GetEnvironmentVariable("TS_MOE_WINDOW_SHARE")));
             // On unified memory the explicitly read budget becomes each layer's window (a cold expert is read once into a
-            // slot and computed on the accelerator); an eighth stays a host cache for routes wider than a window.
+            // slot and computed on the accelerator); an eighth stays a host cache for routes wider than a window, which only the
+            // host computes: where the accelerator takes every such span as its experts are read, next to nothing.
             long ioBudget = unified ? HostExpertIoBudget(budget) : 0;
-            bool explicitIo = unified && ConfigureHostExpertIo(Math.Max(ioBudget / 8, 1L << 30));
-            long windowBudget = explicitIo ? ioBudget - ioBudget / 8 : 0;
-            int[][] tiers = profiled ? _routingProfile.SelectTiers(expertBytes, budget) : new int[n][];
+            long hostCache = unified && ConveysEveryPromptSpan(moeLayers, ioBudget / moeLayers.Count) ? Math.Min(ioBudget / 8, ConveyedHostExpertCacheBytes)
+                : Math.Max(ioBudget / 8, 1L << 30);
+            bool explicitIo = unified && ConfigureHostExpertIo(hostCache);
+            long windowBudget = explicitIo ? Math.Max(0, ioBudget - hostCache) : 0;
+            int[][] tiers = profiled ? _routingProfile.SelectTiers(expertBytes, budget)
+                : pinnedWindow > 0 ? UnrankedTiers(moeLayers, expertBytes, budget) : new int[n][];
             for (int l = 0; l < n; l++) tiers[l] ??= Array.Empty<int>();
             _placedTierExperts = tiers;
             long tierBytes = 0;
             foreach (int l in moeLayers) tierBytes += (long)tiers[l].Length * expertBytes[l];
             windowBudget = Math.Min(windowBudget, Math.Max(0, deviceExpertBytes - tierBytes));
-            long perLayerWindow = windowBudget / Math.Max(1, moeLayers.Count);
-            RegisterExpertTiers(Config.Architecture, moeLayers, expertBytes, _numExperts, tiers, perLayerWindow, profiled, budget);
+            long perLayerWindow = pinnedWindow > 0 ? pinnedWindow : windowBudget / Math.Max(1, moeLayers.Count);
+            RegisterExpertTiers(Config.Architecture, moeLayers, expertBytes, _numExperts, tiers, perLayerWindow, profiled, budget, hostRoom);
             return true;
+        }
+
+        /// <summary>The host expert cache beside tiers whose prompt spans the accelerator computes whole.</summary>
+        internal const long ConveyedHostExpertCacheBytes = 256L << 20;
+
+        /// <summary>Whether no span of these layers leaves a route to the host: a verify step's (up to 8 rows) fit a window of
+        /// <paramref name="windowBytes"/>, and the accelerator takes every wider one's experts as they are read
+        /// (<see cref="GgmlBasicOps.MoePromptConveyorRows"/>).</summary>
+        private bool ConveysEveryPromptSpan(List<int> layers, long windowBytes)
+        {
+            const int verifyRows = 8;
+            foreach (int l in layers)
+            {
+                if (!TryGetLayerExperts(l, out var gate, out var up, out var down) || up == null) return false;
+                int rows = GgmlBasicOps.MoePromptConveyorRows(gate.GgmlType, up.GgmlType, down.GgmlType, (int)gate.PerExpertNe0,
+                    (int)gate.PerExpertNe1, _numExperts, _expertsUsed);
+                if (rows is 0 or > verifyRows + 1
+                    || windowBytes < verifyRows * _expertsUsed * (gate.PerExpertRawBytes + up.PerExpertRawBytes + down.PerExpertRawBytes))
+                    return false;
+            }
+            return layers.Count > 0;
         }
 
         /// <summary>RAM for explicitly read experts: <c>TS_HOST_MOE_IO_CACHE_GB</c>, or three quarters of what is left

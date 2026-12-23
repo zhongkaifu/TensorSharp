@@ -20,6 +20,28 @@ public sealed class Qwen4ExpCudaPlacementTests
         Assert.Equal(0, ExpertPlacementPlanner.PlanCudaDeviceExpertLayers(layers, GiB, 4 * GiB, GiB, 0));
     }
 
+    /// <summary>A tier holds experts, so it takes the room the last whole layer would have left.</summary>
+    [Fact]
+    public void Plan_ATierTakesTheRoomPastTheWholeLayers()
+    {
+        long[] layers = { 4 * GiB, 3 * GiB, 2 * GiB, GiB };
+        // As the first test's card: 5 GiB past the reserves, of which the whole layers took 3.
+        Assert.Equal(2, ExpertPlacementPlanner.PlanCudaDeviceExpertLayers(layers, GiB, 10 * GiB, GiB, 0));
+        Assert.Equal(5 * GiB, ExpertPlacementPlanner.TierRoom(10 * GiB, GiB, 10 * GiB, GiB));
+        Assert.Equal(4 * GiB, ExpertPlacementPlanner.TierRoom(4 * GiB, GiB, 10 * GiB, GiB));
+        Assert.Equal(0, ExpertPlacementPlanner.TierRoom(10 * GiB, GiB, 4 * GiB, GiB));
+        // A stage that computes a prompt's last rows only keeps a third of the scratch.
+        Assert.Equal(7 * GiB, ExpertPlacementPlanner.TierRoom(10 * GiB, GiB, 10 * GiB, GiB, ExpertPlacementPlanner.ReplayStageScratchBytes));
+    }
+
+    /// <summary>The host memory left beside page-locked experts follows what is available, between 4 and 8 GiB.</summary>
+    [Theory]
+    [InlineData(16, 4)]
+    [InlineData(60, 5)]
+    [InlineData(500, 8)]
+    public void Plan_ThePinnedExpertsLeaveTheHostAReserve(int availableGiB, int reserveGiB)
+        => Assert.Equal(reserveGiB * GiB, ModelBase.PinnedExpertReserve(availableGiB * GiB));
+
     [Fact]
     public void Plan_ACallerSizedReserveReplacesTheGraphScratch()
     {

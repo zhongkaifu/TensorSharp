@@ -296,6 +296,21 @@ namespace TensorSharp.GGML
             return ok != 0;
         }
 
+        /// <summary>The next run's inputs whose handle is a <see cref="HostTableRead"/> take its rows: a graph that pauses for host
+        /// experts on ggml_cuda starts while they are read, any other waits for them.</summary>
+        internal unsafe bool SetLateInputs(ReadOnlySpan<int> inputs, ReadOnlySpan<object> handles)
+        {
+            int count = 0;
+            foreach (object handle in handles)
+                if (handle is HostTableRead) count++;
+            if (count == 0) return true;
+            int* nodes = stackalloc int[count];
+            IntPtr* reads = stackalloc IntPtr[count];
+            for (int i = 0, at = 0; i < handles.Length; i++)
+                if (handles[i] is HostTableRead read) (nodes[at], reads[at++]) = (inputs[i], read.Handle);
+            return GgmlNative.TSGgml_GraphLateInputs(Handle, nodes, reads, count) != 0;
+        }
+
         internal unsafe bool SetCausalMasks(ReadOnlySpan<int> inputs, ReadOnlySpan<IntPtr> data, ReadOnlySpan<long> bytes,
             ReadOnlySpan<object> handles)
         {
@@ -560,6 +575,8 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphCausalMasks(IntPtr graph, int* masks, int count);
+        [LibraryImport(DllName)]
+        internal static unsafe partial int TSGgml_GraphLateInputs(IntPtr graph, int* nodes, IntPtr* reads, int count);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

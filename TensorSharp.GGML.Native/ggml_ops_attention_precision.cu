@@ -281,8 +281,9 @@ __global__ __launch_bounds__(MQA_THREADS) void mqa_partial_kernel(view q, view k
         if (candidate[0] >= 0 && candidate[0] < compact.ne[0]) {
             extent = candidate[0];
             list = candidate + 1;
-            chunk = int(max(int64_t(16), ((extent + splits - 1) / splits + 15) / 16 * 16));
         }
+        // Of the range the row does take: the launch's chunk is sized for a list, and would leave out most of a full range.
+        chunk = int(max(int64_t(16), ((extent + splits - 1) / splits + 15) / 16 * 16));
     }
     // Dense: a key range. Sparse: a range of positions in the query's list.
     const int64_t begin = split * chunk, end = min(extent, begin + chunk);
@@ -489,6 +490,219 @@ __device__ __forceinline__ void mma_f16_16816(float (&c)[4], const uint32_t (&a)
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
     __trap();
+#endif
+}
+
+// A prompt's sparse MLA launch on the tensor cores: mqa_partial_kernel<true>'s operands and output rows, 32 heads a block. Four
+// heads a block read each query's 640 KB of keys sixteen times (more than half of a launch's time went into them), and F32
+// products took both operands of each from shared memory, whose bandwidth bounds them at a sixth of the multipliers' rate.
+//
+// The tensor cores multiply halves and add in F32. K = V are halves; an F32 factor is split into the half nearest to it and the
+// half nearest to the rest, 22 bits together: the queries, each head's scaled by a power of two into [-2, 2), and the softmax
+// weights, at most 1. A row's arithmetic depends on its own query, keys and mask alone, as before: a launch's width changes no bit.
+// Launches of up to 8 queries (decode, verify) are dense and stay on mqa_partial_kernel<false>.
+//
+// Tiles of 16 keys, two in shared memory: one is copied (cp.async) while the other is multiplied. A tile's scores: a warp is
+// 16 heads by 8 keys over half the width; its values: 16 heads by a quarter of the width.
+constexpr int MMQA_HEADS = 32, MMQA_THREADS = 256, MMQA_TILE = 16;
+constexpr int MMQA_QUERY_BYTES = MMQA_HEADS * MQA_WIDTH * 4, MMQA_TILE_BYTES = MMQA_TILE * MQA_WIDTH * 2;
+constexpr int MMQA_SCORE_BYTES = MMQA_HEADS * MMQA_TILE * 4;
+constexpr int MMQA_SHARED = MMQA_QUERY_BYTES + 2 * MMQA_TILE_BYTES + MMQA_SCORE_BYTES + 2 * MMQA_HEADS * 4;
+static_assert(MMQA_SHARED <= 99 * 1024, "sm_86's and sm_89's shared memory");
+
+// The half nearest to v and the half nearest to what it leaves, for |v| < 65,520.
+__device__ __forceinline__ void split_half(float v, uint32_t & high, uint32_t & low) {
+    const half h = __float2half_rn(v);
+    high = __half_as_ushort(h);
+    low = __half_as_ushort(__float2half_rn(v - __half2float(h)));
+}
+
+__global__ __launch_bounds__(MMQA_THREADS) void mmqa_partial_kernel(view q, view kv, view mask, view compact, float scale,
+                                                                   int splits, float * output) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) unsigned char mmqa_shared[];
+    auto * queries = reinterpret_cast<uint2 *>(mmqa_shared);        // [head, 256]: two dimensions' high halves, then their low ones
+    unsigned char * tiles = mmqa_shared + MMQA_QUERY_BYTES;
+    auto * scores = reinterpret_cast<float *>(tiles + 2 * MMQA_TILE_BYTES);   // [head, 16]
+    auto * weights = reinterpret_cast<uint16_t *>(scores);          // [head, 8, 4]: as queries, over the scores (each head's lanes read theirs first)
+    float * unscale = scores + MMQA_HEADS * MMQA_TILE, * corrections = unscale + MMQA_HEADS;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int64_t split = blockIdx.x, first_head = int64_t(blockIdx.y) * MMQA_HEADS;
+    const int64_t query = blockIdx.z % q.ne[1], batch = blockIdx.z / q.ne[1];
+    const char * base = kv.data + batch / (q.ne[3] / kv.ne[3]) * kv.nb[3];
+
+    for (int i = 0; i < MMQA_HEADS / 8; ++i) {
+        const int h = warp * (MMQA_HEADS / 8) + i;
+        float v[16], peak = 0;
+#pragma unroll
+        for (int x = 0; x < 16; ++x) {
+            v[x] = read(q, lane * 16 + x, query, first_head + h, batch);
+            peak = fmaxf(peak, fabsf(v[x]));
+        }
+#pragma unroll
+        for (int shift = 16; shift; shift /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, shift));
+        // 2^(127 - e) for a peak of [2^(e - 127), 2^(e - 126)): exact both ways. (Zeros stay zeros; past the range nothing is scaled.)
+        const int e = (__float_as_int(peak) >> 23) & 255;
+        const float up = e >= 254 ? 1.0f : e == 0 ? 0.0f : __int_as_float((254 - e) << 23);
+        if (lane == 0) unscale[h] = (e >= 254 ? 1.0f : e == 0 ? 0.0f : __int_as_float(e << 23)) * scale;
+#pragma unroll
+        for (int x = 0; x < 16; x += 2) {
+            uint32_t h0, l0, h1, l1;
+            split_half(v[x] * up, h0, l0);
+            split_half(v[x + 1] * up, h1, l1);
+            queries[h * (MQA_WIDTH / 2) + lane * 8 + x / 2] = make_uint2(h0 | (h1 << 16), l0 | (l1 << 16));
+        }
+    }
+
+    const auto * candidate = reinterpret_cast<const int32_t *>(compact.data) + (query + q.ne[1] * (batch % compact.ne[3])) * compact.ne[0];
+    const int32_t * list = nullptr;
+    int64_t extent = kv.ne[1];
+    if (candidate[0] >= 0 && candidate[0] < compact.ne[0]) {
+        extent = candidate[0];
+        list = candidate + 1;
+    }
+    const int64_t chunk = max(int64_t(16), ((extent + splits - 1) / splits + 15) / 16 * 16);   // of the range the row does take
+    const int64_t begin = split * chunk, end = min(extent, begin + chunk);
+    const int count = end > begin ? int((end - begin + MMQA_TILE - 1) / MMQA_TILE) : 0;
+
+    // A thread's key of a tile: it copies a sixteenth of the key's row, and holds its bias for the softmax. A hidden one's row is
+    // zeros: its cell may never have been written.
+    const int j = tid & (MMQA_TILE - 1);
+    auto bias_of = [&](int tile, int64_t & key) {
+        const int64_t entry = begin + int64_t(tile) * MMQA_TILE + j;
+        if (tile >= count || entry >= end) return -CUDART_INF_F;
+        key = list ? int64_t(list[entry]) : entry;
+        return read(mask, key, query, 0, batch % mask.ne[3]);
+    };
+    auto copy = [&](int tile, int64_t key, float bias) {
+        unsigned char * to = tiles + (tile & 1) * MMQA_TILE_BYTES + j * (MQA_WIDTH * 2) + (tid >> 4) * 16;
+        const char * from = base + key * kv.nb[1] + (tid >> 4) * 16;
+#pragma unroll
+        for (int i = 0; i < MQA_WIDTH * 2; i += 256) {
+            if (bias == -CUDART_INF_F) *reinterpret_cast<uint4 *>(to + i) = make_uint4(0, 0, 0, 0);
+            else asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(uint32_t(__cvta_generic_to_shared(to + i))), "l"(from + i));
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    int64_t key = 0, next_key = 0;
+    float bias = bias_of(0, key), next_bias = bias_of(1, next_key);
+    if (count > 0) copy(0, key, bias);
+
+    float maximum[2] = { -CUDART_INF_F, -CUDART_INF_F }, denominator[2] = {};
+    float values[8][2][4];
+#pragma unroll
+    for (int c = 0; c < 8; ++c)
+#pragma unroll
+        for (int odd = 0; odd < 2; ++odd)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) values[c][odd][i] = 0;
+    const int rows = (warp >> 2) * 16 + g;   // this lane's heads: rows and rows + 8
+    for (int tile = 0; tile < count; ++tile) {
+        const float tile_bias = bias;
+        if (tile + 1 < count) {
+            copy(tile + 1, next_key, next_bias);
+            bias = next_bias;
+            next_bias = bias_of(tile + 2, next_key);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        const auto * k = reinterpret_cast<const uint32_t *>(tiles + (tile & 1) * MMQA_TILE_BYTES);   // [16, 256]
+        {
+            const int keys = ((warp >> 1) & 1) * 8, half_width = (warp & 1) * (MQA_WIDTH / 4);
+            const uint2 * a = queries + rows * (MQA_WIDTH / 2) + half_width + t;
+            const uint32_t * b = k + (keys + g) * (MQA_WIDTH / 2) + half_width + t;
+            float high[4] = {}, low[4] = {};
+#pragma unroll
+            for (int d = 0; d < MQA_WIDTH / 4; d += 8) {
+                const uint2 a0 = a[d], a1 = a[d + 8 * (MQA_WIDTH / 2)], a2 = a[d + 4], a3 = a[d + 8 * (MQA_WIDTH / 2) + 4];
+                const uint32_t b0 = b[d], b1 = b[d + 4];
+                mma_f16_16816(high, { a0.x, a1.x, a2.x, a3.x }, b0, b1);
+                mma_f16_16816(low, { a0.y, a1.y, a2.y, a3.y }, b0, b1);
+            }
+            // The two halves of the width, one after the other.
+            float * at = scores + rows * MMQA_TILE + keys + 2 * t;
+            if ((warp & 1) == 0) {
+                at[0] = high[0] + low[0];
+                at[1] = high[1] + low[1];
+                at[8 * MMQA_TILE] = high[2] + low[2];
+                at[8 * MMQA_TILE + 1] = high[3] + low[3];
+            }
+            __syncthreads();
+            if ((warp & 1) != 0) {
+                at[0] += high[0] + low[0];
+                at[1] += high[1] + low[1];
+                at[8 * MMQA_TILE] += high[2] + low[2];
+                at[8 * MMQA_TILE + 1] += high[3] + low[3];
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {   // half a warp a head
+            const int h = (tid >> 4) + 16 * i;
+            const float score = tile_bias == -CUDART_INF_F ? -CUDART_INF_F : fmaf(scores[h * MMQA_TILE + j], unscale[h], tile_bias);
+            float next = fmaxf(maximum[i], score);
+#pragma unroll
+            for (int shift = MMQA_TILE / 2; shift; shift /= 2) next = fmaxf(next, __shfl_xor_sync(0xffffffffu, next, shift));
+            const float correction = next == -CUDART_INF_F ? 1 : expf(maximum[i] - next);
+            const float weight = score == -CUDART_INF_F ? 0 : expf(score - next);
+            float sum = weight;
+#pragma unroll
+            for (int shift = MMQA_TILE / 2; shift; shift /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, shift);
+            denominator[i] = fmaf(denominator[i], correction, sum);
+            maximum[i] = next;
+            uint32_t high, low;
+            split_half(weight, high, low);
+            uint16_t * at = weights + h * (2 * MMQA_TILE) + (j >> 1) * 4 + (j & 1);
+            at[0] = uint16_t(high);
+            at[2] = uint16_t(low);
+            if (j == 0) corrections[h] = correction;
+        }
+        __syncthreads();
+        {
+            const auto * w = reinterpret_cast<const uint2 *>(weights) + rows * 8 + t;
+            const uint2 a0 = w[0], a1 = w[8 * 8], a2 = w[4], a3 = w[8 * 8 + 4];
+            const float of_first = corrections[rows], of_second = corrections[rows + 8];
+            const uint32_t * v = k + (warp & 3) * (MQA_WIDTH / 8) + g;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const uint32_t * at = v + c * 8;
+                const uint32_t v0 = at[2 * t * (MQA_WIDTH / 2)], v1 = at[(2 * t + 1) * (MQA_WIDTH / 2)];
+                const uint32_t v2 = at[(2 * t + 8) * (MQA_WIDTH / 2)], v3 = at[(2 * t + 9) * (MQA_WIDTH / 2)];
+#pragma unroll
+                for (int odd = 0; odd < 2; ++odd) {
+                    const uint32_t b0 = odd ? (v0 >> 16) | (v1 & 0xffff0000u) : (v0 & 0xffffu) | (v1 << 16);
+                    const uint32_t b1 = odd ? (v2 >> 16) | (v3 & 0xffff0000u) : (v2 & 0xffffu) | (v3 << 16);
+                    auto & y = values[c][odd];
+                    y[0] *= of_first;
+                    y[1] *= of_first;
+                    y[2] *= of_second;
+                    y[3] *= of_second;
+                    mma_f16_16816(y, { a0.y, a1.y, a2.y, a3.y }, b0, b1);
+                    mma_f16_16816(y, { a0.x, a1.x, a2.x, a3.x }, b0, b1);
+                }
+            }
+        }
+        __syncthreads();   // the weights, and the tile's place, are written again
+    }
+
+    auto row_of = [&](int h) { return output + (split + splits * (first_head + h + q.ne[2] * (query + q.ne[1] * batch))) * (MQA_WIDTH + 2); };
+    float * first = row_of(rows) + (warp & 3) * (MQA_WIDTH / 4) + 4 * t, * second = row_of(rows + 8) + (warp & 3) * (MQA_WIDTH / 4) + 4 * t;
+#pragma unroll
+    for (int c = 0; c < 8; ++c)
+#pragma unroll
+        for (int odd = 0; odd < 2; ++odd) {
+            first[c * 16 + odd] = values[c][odd][0];
+            first[c * 16 + odd + 2] = values[c][odd][1];
+            second[c * 16 + odd] = values[c][odd][2];
+            second[c * 16 + odd + 2] = values[c][odd][3];
+        }
+    if (j == 0)
+        for (int i = 0; i < 2; ++i) {
+            float * row = row_of((tid >> 4) + 16 * i);
+            row[MQA_WIDTH] = maximum[i];
+            row[MQA_WIDTH + 1] = denominator[i];
+        }
 #endif
 }
 
@@ -801,7 +1015,17 @@ void tsg_attention_cuda_compute(ggml_tensor * dst, ggml_backend_t backend) {
                 configured.fetch_or(bit);
             }
             const dim3 grid(unsigned(dst->ne[1]), unsigned(q.ne[2] / MQA_HEADS), unsigned(q.ne[1] * q.ne[3]));
-            if (compact.data)
+            // TS_GGML_CUDA_MLA_PREFILL_MMA=0: a prompt's launches too stay on the F32 kernel.
+            static const bool tensor_cores = [] {
+                const char * e = std::getenv("TS_GGML_CUDA_MLA_PREFILL_MMA");
+                return !(e && std::strcmp(e, "0") == 0);
+            }();
+            if (compact.data && desc.i0 != 0 && tensor_cores && q.ne[2] % MMQA_HEADS == 0 &&
+                ggml_cuda_info().devices[context->device].cc >= GGML_CUDA_CC_AMPERE) {
+                CUDA_CHECK(cudaFuncSetAttribute(mmqa_partial_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, MMQA_SHARED));
+                const dim3 blocks_of(grid.x, unsigned(q.ne[2] / MMQA_HEADS), grid.z);
+                mmqa_partial_kernel<<<blocks_of, MMQA_THREADS, MMQA_SHARED, stream>>>(q, k, mask, compact, desc.f0, int(dst->ne[1]), out);
+            } else if (compact.data)
                 mqa_partial_kernel<true><<<grid, MQA_THREADS, MQA_SHARED, stream>>>(q, k, mask, compact, desc.i0 != 0,
                     desc.f0, desc.i2, int(dst->ne[1]), out);
             else

@@ -15,7 +15,7 @@ namespace TensorSharp.Models
     /// learned bytes a prompt row takes). One device: its reading (<see cref="DeviceRoomReading"/>) and the active rank's arenas, as
     /// the sizing was measured. A mesh (tensor-parallel ranks, layer-split stages): each device's own reading
     /// (<see cref="MeshDeviceMemory"/>) and, on a GGML device, its own arenas by rank (TSGgml_SharedArenaBytesOfRank); the step
-    /// fits where its tightest device does.
+    /// fits where it fits every device by that device's own bytes a row (PromptRowsThatFit).
     /// </summary>
     public abstract partial class StandardDecoderModel
     {
@@ -60,6 +60,30 @@ namespace TensorSharp.Models
             return tightest;
         }
 
+        /// <summary>Each of the step's devices' room counting the arenas it regrows in place, by stage, then rank
+        /// (<see cref="StepArenasByDevice"/>'s order); null where a device cannot say.</summary>
+        private long[] StepRoomsWithArenas()
+        {
+            if (_mesh.IsSingleDevice) return StepRoomWithArenas() is { Total: > 0 } one ? [one.Room] : null;
+            var rooms = new long[_mesh.Stages * _mesh.TensorParallel];
+            for (int stage = 0; stage < _mesh.Stages; stage++)
+                for (int rank = 0; rank < _mesh.TensorParallel; rank++)
+                {
+                    if (MeshDeviceMemory(stage, rank) is not { Total: > 0 } m) return null;
+                    rooms[stage * _mesh.TensorParallel + rank] = m.Free + StepArenaBytes(stage, rank);
+                }
+            return rooms;
+        }
+
+        /// <summary>Each of the step's devices' shared arenas, by stage, then rank.</summary>
+        private long[] StepArenasByDevice()
+        {
+            if (_mesh.IsSingleDevice) return [StepArenaBytes(0, 0)];
+            var arenas = new long[_mesh.Stages * _mesh.TensorParallel];
+            for (int i = 0; i < arenas.Length; i++) arenas[i] = StepArenaBytes(i / _mesh.TensorParallel, i % _mesh.TensorParallel);
+            return arenas;
+        }
+
         /// <summary>The largest of the step's devices' arenas (what a prompt step grew them to, on the device it grew most).</summary>
         private long StepArenaBytesMost()
         {
@@ -69,6 +93,37 @@ namespace TensorSharp.Models
                 for (int rank = 0; rank < _mesh.TensorParallel; rank++)
                     most = System.Math.Max(most, StepArenaBytes(stage, rank));
             return most;
+        }
+
+        /// <summary>Every device's shared arenas, for a log line: prompt + MoE stream, MiB.</summary>
+        private string DescribeStepArenas()
+        {
+            if (_mesh.IsSingleDevice)
+            {
+                var one = GgmlBasicOps.SharedArenaBytes();
+                return $"{one.Prompt >> 20} + {one.MoeStream >> 20} MiB";
+            }
+            var each = new System.Collections.Generic.List<string>();
+            for (int stage = 0; stage < _mesh.Stages; stage++)
+                for (int rank = 0; rank < _mesh.TensorParallel; rank++)
+                    if (GgmlRankOf(stage, rank) is int ggml and >= 0)
+                    {
+                        var arenas = GgmlBasicOps.SharedArenaBytes(ggml);
+                        each.Add($"device {ggml}: {arenas.Prompt >> 20} + {arenas.MoeStream >> 20} MiB");
+                    }
+            return string.Join(", ", each);
+        }
+
+        /// <summary>The free memory of each of the step's devices and its shared arenas, for a log line.</summary>
+        private string DescribeStepRoom()
+        {
+            var free = new System.Collections.Generic.List<string>();
+            if (_mesh.IsSingleDevice) free.Add($"{(DeviceRoomReading()?.Free ?? 0) >> 20}");
+            else
+                for (int stage = 0; stage < _mesh.Stages; stage++)
+                    for (int rank = 0; rank < _mesh.TensorParallel; rank++)
+                        free.Add($"{(MeshDeviceMemory(stage, rank)?.Free ?? 0) >> 20}");
+            return $"free {string.Join(", ", free)} MiB; arenas, prompt + MoE stream: {DescribeStepArenas()}; reserved {GgmlReservedBytes >> 20} MiB";
         }
 
         /// <summary>The largest one-shot prompt arena of the step's devices (the active rank's on one device): what

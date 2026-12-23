@@ -141,6 +141,21 @@ namespace TensorSharp.Models
             return node;
         }
 
+        /// <summary>An F32 input [ne...] that holds <paramref name="values"/> in the traced step and, on an advance, the rows
+        /// <paramref name="begin"/> starts reading: the step runs while they are read (<see cref="GraphStep.BindLate"/>).</summary>
+        private protected int FollowLate(GraphStep step, float[] values, Func<TensorSharp.GGML.HostTableRead> begin, params long[] ne)
+        {
+            int node = step.InputF32((float[])values.Clone(), ne);
+            StepVariant variant = VariantOf(step);
+            step.RefillOnAdvance(node, () =>
+            {
+                if (!variant.Same(step)) return false;
+                step.BindLate(node, begin());
+                return true;
+            });
+            return node;
+        }
+
         /// <summary>Rows [n, 1] (I64) a scattered write goes to, <paramref name="compute"/>'s at the step's positions, following
         /// them on an advance.</summary>
         private protected int FollowRows(GraphStep step, Func<int[]> compute)

@@ -6,6 +6,7 @@
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 using System;
 using System.Threading;
+using TensorSharp.GGML;
 
 namespace TensorSharp.Models
 {
@@ -43,12 +44,86 @@ namespace TensorSharp.Models
         internal const int HostStagedRingStepRows = 2048;
 
         /// <summary>
+        /// The ring step where prompt steps stream routed experts from the host (<see cref="StepsStreamHostExperts"/>): a step copies
+        /// each missed expert once however many of its rows route it. Measured on 2x A40, DeepSeek V4.1 Flash 1214 IQ2_XXS,
+        /// ggml_cuda <c>--layer-split 2</c>: an 8K-token prompt runs 18% faster with 4096-row steps than with 2048, the logits
+        /// bit-equal and decode unchanged.
+        /// </summary>
+        internal const int StreamedExpertsRingStepRows = 4096;
+
+        /// <summary>
+        /// The same on ggml_metal, whose steps read the missed experts from the SSD (<see cref="StepsReadHostExpertsOnMetal"/>).
+        /// Measured on an M5 Pro (48 GB), DeepSeek V4.1 Flash 1214 IQ2_XXS, one run each with TS_HOST_MOE_TIMING on (which slows
+        /// every arm): a 7.7K-token prompt took 112.6 s with 512-row steps, 85.0 s with 1024 and 68.5 s with 2048, decode
+        /// unchanged; memory wired at the peak 39.4 / 39.0 / 41.9 GB (wider steps were not measured). A lone prompt keeps the scheduler's step, so a request can still be cancelled between them.
+        /// </summary>
+        internal const int MetalStreamedExpertsRingStepRows = 2048;
+
+        /// <summary>
         /// The rows of one sequence a step writes into a ring for this placement; the rings hold the window plus that many
         /// cells (aligned). <see cref="RingStepRows"/>, but <see cref="HostStagedRingStepRows"/> when per-rank graphs sum
-        /// their partials through the host. The placement-chosen seam for the step width (design D1 / G4): a family or
+        /// their partials through the host, and <see cref="StreamedExpertsRingStepRows"/> (<see cref="MetalStreamedExpertsRingStepRows"/>
+        /// on ggml_metal) when prompt steps stream experts. The placement-chosen seam for the step width (design D1 / G4): a family or
         /// backend that measures another width declares it here. <see cref="RingGeometryForTests"/> overrides it.
         /// </summary>
-        protected virtual int RingStepRowsForPlacement => _rankSumsCrossHost ? HostStagedRingStepRows : RingStepRows;
+        protected virtual int RingStepRowsForPlacement => _rankSumsCrossHost ? HostStagedRingStepRows
+            : (_promptStepsStreamHostExperts = StepsStreamHostExperts()) ? StreamedExpertsRingStepRows
+            : StepsReadHostExpertsOnMetal() ? MetalStreamedExpertsRingStepRows : RingStepRows;
+
+        /// <summary><see cref="StepsStreamHostExperts"/> as the rings were built.</summary>
+        private bool _promptStepsStreamHostExperts;
+
+        private protected bool PromptStepsStreamHostExperts => _promptStepsStreamHostExperts;
+
+        /// <summary>
+        /// Whether prompt steps will stream routed experts from the host on ggml_cuda: an explicit offload, or experts past what
+        /// the stages' devices have free (the rings are built before the placement plan, which reads their size). Every step then
+        /// copies each expert it routes and the device does not hold, and a wider step routes few more of them.
+        /// </summary>
+        private bool StepsStreamHostExperts()
+        {
+            if (_backend != BackendType.GgmlCuda || !_anyMoe || _stackedExpertWeights == null) return false;
+            long experts = 0;
+            for (int l = 0; l < Config.NumLayers; l++)
+                if (_moeLayer[l])
+                {
+                    if (MoeOffload.IsExplicitlySet && MoeOffload.IsLayerOnCpu(l)) return true;
+                    experts += LayerExpertBytes(l);
+                }
+            if (MoeOffload.IsExplicitlySet) return false;
+            long free = 0;
+            try
+            {
+                for (int s = 0; s < _mesh.Stages; s++)
+                {
+                    EnterStage(s);
+                    if (!GgmlBasicOps.TryGetDeviceMemoryInfo(out long stageFree, out _)) return false;
+                    free += stageFree;
+                }
+            }
+            finally
+            {
+                EnterStage(0);
+            }
+            return experts > free;
+        }
+
+        /// <summary>Whether prompt steps will read routed experts from the host on ggml_metal: an explicit offload, or experts past
+        /// the 65% of the RAM a load may wire beside the other weights (PlanMetal's bound).</summary>
+        private bool StepsReadHostExpertsOnMetal()
+        {
+            if (_backend != BackendType.GgmlMetal || !_anyMoe || _stackedExpertWeights == null) return false;
+            long experts = 0;
+            for (int l = 0; l < Config.NumLayers; l++)
+                if (_moeLayer[l])
+                {
+                    if (MoeOffload.IsExplicitlySet && MoeOffload.IsLayerOnCpu(l)) return true;
+                    experts += LayerExpertBytes(l);
+                }
+            if (MoeOffload.IsExplicitlySet) return false;
+            long ram = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+            return ram > 0 && experts > ram / 100 * 65 - AcceleratorBoundNonExpertBytes() - ExpertPlacementPlanner.DeviceScratchBytes;
+        }
 
         /// <summary>The rows a step writes into a ring, as the rings were built (tests, probes).</summary>
         internal int RingStepRowsInUse { get; private set; } = RingStepRows;
@@ -199,6 +274,8 @@ namespace TensorSharp.Models
                         if (from < to) _pendingMedia.Add((rows.Narrow(0, from - offset, to - from), from - at));
                     }
                     _followPlainPrompt = follow;
+                    if (media.Length == 0 && at + n < tokens.Length)
+                        OnNextPromptPiece(tokens, at + n, Math.Min(step, tokens.Length - at - n));
                     result = run(tokens.AsSpan(at, n).ToArray(), wantLogits && at + n == tokens.Length);
                 }
             }
@@ -209,6 +286,11 @@ namespace TensorSharp.Models
             }
             return result;
         }
+
+        /// <summary>The prompt piece after the one about to run: rows [<paramref name="at"/>, + <paramref name="count"/>) of
+        /// <paramref name="tokens"/>, which hold every token before it that the call computes. A family that reads host data for
+        /// a step (tables that stay in their file) can read it while the devices compute this one.</summary>
+        protected virtual void OnNextPromptPiece(int[] tokens, int at, int count) { }
 
         // ---------------------------------------------------------------- truncation
 

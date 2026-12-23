@@ -184,12 +184,16 @@ ggml_tensor * tiled_attention(ggml_context * ctx, ggml_tensor * q, ggml_tensor *
     // avoids repeated small query tiles there. Keep the 96-MiB bound at long
     // contexts (or one query row), and cap every tile at 512 queries. Chained
     // in-place writes let the allocator reuse temporary tiles across prefill.
+    // The output is the first tile, padded to every query: a new tensor there
+    // is a leaf, and ggml's allocator places every leaf of a graph before its
+    // first node, so each layer's output was held from the start of the step
+    // (20 layers of DeepSeek V4.1 over 1,024 rows: 2.5 of a 3.0 GB arena).
     const int64_t score_row_bytes = k->ne[1] * q->ne[2] * q->ne[3] * sizeof(float);
     const int64_t score_budget = (k->ne[1] < 8192 ? int64_t(512) : int64_t(96)) * 1024 * 1024;
     const int64_t query_limit = std::max<int64_t>(1, std::min<int64_t>(512, score_budget / score_row_bytes));
     const int64_t tile_queries = query_limit >= 64 ? query_limit / 64 * 64 : query_limit;
     auto * values = ggml_cont(ctx, ggml_permute(ctx, v, 1, 0, 2, 3));
-    auto * output = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, v->ne[0], q->ne[2], q->ne[1], q->ne[3]);
+    ggml_tensor * output = nullptr;
     for (int64_t first = 0; first < q->ne[1]; first += tile_queries) {
         const int64_t count = std::min(tile_queries, q->ne[1] - first);
         auto * query =
@@ -209,8 +213,11 @@ ggml_tensor * tiled_attention(ggml_context * ctx, ggml_tensor * q, ggml_tensor *
         auto * probabilities = ggml_custom_inplace(ctx, scores, args, 2, softmax_cpu, GGML_N_TASKS_MAX, desc);
         auto * weighted = tsg_matmul_f32(ctx, values, probabilities);
         auto * tile = ggml_cont(ctx, ggml_permute(ctx, weighted, 0, 2, 1, 3));
-        output =
-            ggml_set_inplace(ctx, output, tile, output->nb[1], output->nb[2], output->nb[3], first * output->nb[2]);
+        if (first == 0)
+            output = count == q->ne[1] ? tile : ggml_pad(ctx, tile, 0, 0, int(q->ne[1] - count), 0);
+        else
+            output =
+                ggml_set_inplace(ctx, output, tile, output->nb[1], output->nb[2], output->nb[3], first * output->nb[2]);
     }
     return output;
 }

@@ -237,6 +237,8 @@
     <ReferenceNativeSymbol Include="TSGgml_MoEExpertsSwiGLUForwardF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoEExpertsSwiGLUResidualF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoEFFNPrefillSwiGLUQuantF32" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostTableRows" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoeHostPlacesPack" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeHotTierRegister" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeHotTierRelease" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeHotTierSetPromptMode" SymbolType="Function" />
@@ -245,7 +247,10 @@
     <ReferenceNativeSymbol Include="TSGgml_MoeTierPrefetchStats" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeMmSeamLayers" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoeOffloadCounters" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoePinnedWindowCounters" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoePinnedWindowSetStaging" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoePromptColdCounters" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_MoePromptConveyorRows" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoePromptStreamChoiceCounters" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoePromptStreamRates" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_MoePromptStreamRatesForTests" SymbolType="Function" />
@@ -319,6 +324,11 @@
     <ReferenceNativeSymbol Include="TSGgml_QwenVaeRun" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ReadRankDeviceCopy" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_CudaGraphCensus" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphLateInputCounters" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphLateInputs" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostTableRowsBegin" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostTableRowsFree" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_HostTableRowsTake" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RecreateBackend" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_ReduceLastDimF32" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_RegisterOffloadable" SymbolType="Function" />

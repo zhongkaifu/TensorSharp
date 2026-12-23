@@ -255,4 +255,41 @@ public sealed class MoeRoutingProfileTests : IDisposable
         Assert.Throws<FileNotFoundException>(() => ModelFileLength.Of(lb));
         Assert.Null(MoeRoutingProfile.IdentityFor(new[] { la, lb }, "qwen4exp", 48, 512));
     }
+
+    /// <summary>A discrete device's tier budget split into fixed slots and a pinned window (ModelBase.SplitPinnedWindow): the
+    /// share of the budget, never under two rows' routes a layer; no window without a share or a budget, where the window would
+    /// take more than half, or where the host cannot page-lock every expert outside the fixed slots - twice the window's, where
+    /// the others can be read from the file.</summary>
+    [Theory]
+    // DeepSeek V4.1 1214 IQ2_XXS over one of two A40s, in MB: 33,000 of 65,000 on the device, 12 percent of it the window.
+    [InlineData(33_000, 20, 65_000, 9, 6, 0.12, 80_000, false, 29_040, 198)]
+    [InlineData(33_000, 20, 65_000, 9, 6, 0.12, 35_960, false, 29_040, 198)]    // exactly the copies' room
+    [InlineData(33_000, 20, 65_000, 9, 6, 0.12, 35_959, false, 33_000, 0)]      // a megabyte short of it
+    [InlineData(33_000, 20, 65_000, 9, 6, 0.0, 80_000, false, 33_000, 0)]
+    [InlineData(0, 20, 65_000, 9, 6, 0.12, 80_000, false, 0, 0)]
+    [InlineData(6_000, 20, 65_000, 9, 6, 0.12, 80_000, false, 3_840, 108)]      // the floor: 2 x 6 experts a layer
+    [InlineData(4_000, 20, 65_000, 9, 6, 0.12, 80_000, false, 4_000, 0)]        // the floor past half the budget
+    [InlineData(33_000, 20, 65_000, 9, 6, 0.12, 35_959, true, 29_040, 198)]   // the file keeps what the room does not
+    [InlineData(33_000, 20, 65_000, 9, 6, 0.12, 7_920, true, 29_040, 198)]
+    [InlineData(33_000, 20, 65_000, 9, 6, 0.12, 7_919, true, 33_000, 0)]
+    public void ThePinnedWindowIsAShareOfTheTiersBudget(long budget, int layers, long all, long expert, int used, double share,
+        long room, bool fromFile, long fixedBytes, long perLayer)
+        => Assert.Equal((fixedBytes, perLayer), ModelBase.SplitPinnedWindow(budget, layers, all, expert, used, share, room, fromFile));
+
+    /// <summary>The page-locked copies of a host without room for every expert outside the fixed slots: the most routed ones over
+    /// all layers, a floor in each; an equal share without a profile; every one where they fit.</summary>
+    [Fact]
+    public void ThePinnedCopiesAreTheMostRoutedExpertsTheHostHasRoomFor()
+    {
+        int[][] tiers = { new[] { 0, 1 }, Array.Empty<int>(), new[] { 3 } };
+        long[] bytes = { 10, 0, 10 };   // layer 1 has no experts
+        ulong[][] counts = { new ulong[] { 90, 80, 7, 6, 1, 0 }, null, new ulong[] { 9, 8, 5, 99, 2, 1 } };
+        int[] Places(long room, int least, bool profiled = true)
+            => ModelBase.PinnedExpertPlaces(new[] { 0, 2 }, tiers, bytes, 6, room, least, profiled ? l => counts[l] : null);
+        Assert.Equal(new[] { 4, 0, 5 }, Places(90, 1));
+        Assert.Equal(new[] { 1, 0, 2 }, Places(39, 0));    // 9, 8, 7
+        Assert.Equal(new[] { 2, 0, 3 }, Places(50, 1));    // 7, 9 by the floor; 8, 6, 5
+        Assert.Equal(new[] { 3, 0, 3 }, Places(60, 3));
+        Assert.Equal(new[] { 2, 0, 2 }, Places(40, 0, profiled: false));
+    }
 }

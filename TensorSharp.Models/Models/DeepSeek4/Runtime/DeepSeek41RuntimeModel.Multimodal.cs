@@ -253,6 +253,7 @@ namespace TensorSharp.Models
 
         public override void Dispose()
         {
+            DropEngramAhead();
             _tower?.Dispose();
             _tower = null;
             _imageProcessor = null;
