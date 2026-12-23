@@ -88,7 +88,9 @@ namespace TensorSharp.Models.WanVideo
         /// six-vector projection, the text MLP, each block's modulated self-attention (q/k RMS norms, the pair rotary written half
         /// against half, F16 K and V, flash attention where the backend runs it), its affine-normed cross-attention, its
         /// modulated GELU feed-forward in token chunks, and the modulated head. A step with two timesteps modulates tokens
-        /// [0, seq0) with the second time embedding and joins the segments as the native graph did.
+        /// [0, seq0) with the second time embedding and joins the segments as the native graph did. The pair rotary is a
+        /// <see cref="GraphFusion.PairRotary"/> region over each pair's angle (the native graph's products and sums: its
+        /// ops read the pairs through views of one value a row, which the GGML executor lowers to the same bits).
         /// </summary>
         private void EmitGgml(GraphEmitter e, StepValues s)
         {
@@ -129,6 +131,10 @@ namespace TensorSharp.Models.WanVideo
             int tsin0In = s0 > 0 ? e.InputF32(s.TSin0, WanLayout.FreqDim) : -1;
             int cosIn = e.InputF32(s.Cos, hd, seq);
             int sinIn = e.InputF32(s.Sin, hd, seq);
+            // Each pair's angle once (a table row repeats it), contiguous [hd / 2, seq]: the tables the pair-rotary regions read.
+            int PairAngles(int table) => Reshape(Op(GraphOp.Cont, b.Op(GraphOp.View, stackalloc[] { table },
+                stackalloc long[] { 3, 1, hd / 2, seq, 1, 2 * F, hd * F, 0, 0 })), hd / 2, seq);
+            int cosPairs = PairAngles(cosIn), sinPairs = PairAngles(sinIn);
 
             // ---- prelude: patch embedding (the pre-flattened conv3d), time and text embeddings
             int x = Lin(w.Patch, xIn, Global("patch_embedding"));
@@ -215,8 +221,8 @@ namespace TensorSharp.Models.WanVideo
                 int q = Rms(Lin(blk.SelfQ, y, In(l, WanLoraSet.Projection.SelfQ)), W(VectorOf(blk.SelfNormQ, lora)));
                 int k = Rms(Lin(blk.SelfK, y, In(l, WanLoraSet.Projection.SelfK)), W(VectorOf(blk.SelfNormK, lora)));
                 int v = Lin(blk.SelfV, y, In(l, WanLoraSet.Projection.SelfV));
-                int q3 = GraphDitRegions.PairRope(b, Reshape(q, hd, heads, seq), cosIn, sinIn, hd, heads, seq);
-                int k3 = GraphDitRegions.PairRope(b, Reshape(k, hd, heads, seq), cosIn, sinIn, hd, heads, seq);
+                int q3 = GraphDitRegions.PairRotary(b, Reshape(q, hd, heads, seq), cosPairs, sinPairs, hd, heads, seq);
+                int k3 = GraphDitRegions.PairRotary(b, Reshape(k, hd, heads, seq), cosPairs, sinPairs, hd, heads, seq);
                 int qa = Op(GraphOp.Cont, Permute(q3));
                 int attn = Attention(qa, Kv(k3), Kv(Reshape(v, hd, heads, seq)), seq, seq);
                 attn = Lin(blk.SelfO, attn, In(l, WanLoraSet.Projection.SelfO));
