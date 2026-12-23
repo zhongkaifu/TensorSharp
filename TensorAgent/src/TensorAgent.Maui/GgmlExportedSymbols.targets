@@ -145,6 +145,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphCreate" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphDrafting" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphRowSteps" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphRanked" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphEffect" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphFree" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphFusedBegin" SymbolType="Function" />

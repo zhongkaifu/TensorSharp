@@ -375,6 +375,7 @@ namespace TensorSharp.GGML
                 if (program.BackendFusions) g.MarkBackendFusions();
                 if (Drafting) g.MarkDrafting();
                 if (program.RowSteps) g.MarkRowSteps();
+                if (ranked) g.MarkRanked();
                 if (program.TokenInt8Activations) g.MarkTokenInt8Activations();
                 foreach (GraphNode n in program.Entries)
                 {

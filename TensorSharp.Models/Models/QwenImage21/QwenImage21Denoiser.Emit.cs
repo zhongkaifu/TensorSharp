@@ -118,8 +118,6 @@ namespace TensorSharp.Models.QwenImage21
                 b.Op(GraphOp.View, stackalloc[] { x }, stackalloc long[] { 2, ne0, ne1, 1, 1, nb1, ne1 * nb1, ne1 * nb1, offset });
             int View3(int x, long ne0, long ne1, long ne2, long nb1, long nb2, long offset) =>
                 b.Op(GraphOp.View, stackalloc[] { x }, stackalloc long[] { 3, ne0, ne1, ne2, 1, nb1, nb2, ne2 * nb2, offset });
-            int View4(int x, long ne0, long ne1, long ne2, long ne3, long nb1, long nb2, long nb3, long offset) =>
-                b.Op(GraphOp.View, stackalloc[] { x }, stackalloc long[] { 4, ne0, ne1, ne2, ne3, nb1, nb2, nb3, offset });
             int Reshape(int x, params long[] ne) => b.Op(GraphOp.Reshape, stackalloc[] { x }, ne);
             int Unary(GraphOp op, int x) => b.Op(op, stackalloc[] { x });
             int ScaleBias(int x, float scale, float bias) => b.Op(GraphOp.ScaleBias, stackalloc[] { x }, default, stackalloc[] { scale, bias });
@@ -202,23 +200,9 @@ namespace TensorSharp.Models.QwenImage21
             // half-split permutation of q and k leaves their products unchanged).
             int cos = -1, sin = -1;
             bool managed = _style == Style.Managed;
-            // A PairRotary region: its ops are the retired graph's (a GGML backend builds them as they are); the managed
-            // executor computes the region in one pass.
-            int Rope(int x)
-            {
-                b.BeginFused(GraphFusion.PairRotary, stackalloc[] { x, cos, sin });
-                int x4 = Reshape(x, 2, half, heads, seq);
-                long nb1 = 8, nb2 = hd * 4L, nb3 = (long)hd * heads * 4;
-                int even = View4(x4, 1, half, heads, seq, nb1, nb2, nb3, 0);
-                int odd = View4(x4, 1, half, heads, seq, nb1, nb2, nb3, 4);
-                int c = Reshape(cos, 1, half, 1, seq);
-                int sn = Reshape(sin, 1, half, 1, seq);
-                int ep = Reshape(b.Op(GraphOp.Sub, b.Op(GraphOp.Mul, even, c), b.Op(GraphOp.Mul, odd, sn)), half, heads, seq);
-                int op = Reshape(b.Op(GraphOp.Add, b.Op(GraphOp.Mul, odd, c), b.Op(GraphOp.Mul, even, sn)), half, heads, seq);
-                int rotated = Concat(ep, op, 0);
-                b.EndFused(stackalloc[] { rotated });
-                return rotated;
-            }
+            // A PairRotary region: its ops are the retired graph's. The managed executor computes the region in one pass; the
+            // GGML executor lowers it to one node of its own on ggml_metal and to rows of half a head elsewhere, the same bits.
+            int Rope(int x) => GraphDitRegions.PairRotary(b, x, cos, sin, hd, heads, seq);
 
             // ---- inputs: a later stage's are the stream and modulation the first handed on (and the time embedding, for the head)
             int images = -1, text = -1, time = -1, joint = -1, mod = -1;

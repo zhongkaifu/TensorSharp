@@ -161,6 +161,15 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException("ggml graph RowSteps failed: " + GgmlBasicOps.LastNativeError());
         }
 
+        /// <summary>The graph is one rank's of a ranked run (<see cref="GgmlGraphExecutor.CompileForRank"/>), which executes
+        /// ggml's own nodes between the ranks' sums: its regions are lowered to those, never to a DiT offload node. Before
+        /// the first node.</summary>
+        public void MarkRanked()
+        {
+            if (GgmlNative.TSGgml_GraphRanked(Handle, 1) == 0)
+                throw new InvalidOperationException("ggml graph Ranked failed: " + GgmlBasicOps.LastNativeError());
+        }
+
         /// <summary>The program's products of group-256 INT4 weights take int8 activations a token
         /// (<see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>), where the backend has kernels for them. Before the
         /// first node.</summary>
@@ -645,6 +654,10 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GraphRowSteps(IntPtr graph, int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphRanked(IntPtr graph, int on);
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

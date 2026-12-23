@@ -32,6 +32,12 @@ namespace
     };
     static_assert(sizeof(SegArgs) == 56, "tsg_dit_seg_args");
 
+    struct RotaryArgs
+    {
+        std::int64_t pairs, x_hs, x_rs, t_rs, o_hs, o_rs;
+    };
+    static_assert(sizeof(RotaryArgs) == 48, "tsg_dit_rotary_args");
+
     struct State
     {
         std::mutex mu;
@@ -118,6 +124,61 @@ namespace
     }
 
     std::int64_t rows_of(const ggml_tensor* t) { return static_cast<std::int64_t>(t->nb[1] / sizeof(float)); }
+
+    // Commits a node's command buffer behind what is already submitted; with `wait`, waits for it. Under s.mu.
+    void commit(State& s, id<MTLCommandBuffer> cb, bool wait)
+    {
+        State* sp = &s;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status == MTLCommandBufferStatusError) sp->failed.store(true, std::memory_order_release);
+        }];
+        [cb commit];
+        s.last = cb;
+        if (!wait) return;
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError)
+            throw std::runtime_error(std::string("dit-segments: a command buffer failed: ")
+                                     + (cb.error ? cb.error.localizedDescription.UTF8String : "?"));
+    }
+
+    // H3_FUSED_PAIR_ROTARY: x [D, heads, rows] (F32 rows of D values, any head and row strides), cos and sin [D/2, rows]
+    // -> the node [D * heads, rows]. One thread a pair.
+    void run_pair_rotary(State& s, id<MTLCommandQueue> queue, const ggml_tensor* node, std::int64_t heads, bool wait)
+    {
+        const ggml_tensor* x = node->src[0];
+        const ggml_tensor* cos_t = node->src[1];
+        const ggml_tensor* sin_t = node->src[2];
+        if (x == nullptr || cos_t == nullptr || sin_t == nullptr) throw std::runtime_error("dit-segments: a pair rotary reads x, cos and sin");
+        const std::int64_t d = x->ne[0], half = d / 2, rows = x->ne[2];
+        const auto f32_rows = [](const ggml_tensor* t) { return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float); };
+        if (heads < 1 || d < 2 || d % 2 != 0 || x->ne[1] != heads || x->ne[3] != 1 || !f32_rows(x) || !f32_rows(cos_t) || !f32_rows(sin_t)
+            || x->nb[1] % sizeof(float) != 0 || x->nb[2] % sizeof(float) != 0
+            || cos_t->ne[0] != half || sin_t->ne[0] != half || cos_t->ne[1] != rows || sin_t->ne[1] != rows
+            || cos_t->nb[1] != sin_t->nb[1] || cos_t->nb[1] % sizeof(float) != 0
+            || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || node->ne[0] != d * heads || node->ne[1] != rows)
+            throw std::runtime_error("dit-segments: a pair rotary's operands are not F32 [D, heads, rows] and tables [D/2, rows]");
+        if (rows > 0xffffffffll || heads > 0xffffffffll || half > 0xffffffffll)
+            throw std::runtime_error("dit-segments: a pair rotary's grid does not fit");
+        const RotaryArgs args{ half, static_cast<std::int64_t>(x->nb[1] / sizeof(float)), static_cast<std::int64_t>(x->nb[2] / sizeof(float)),
+                               rows_of(cos_t), d, d * heads };
+        id<MTLComputePipelineState> pso = pipeline(s, "tsg_dit_pair_rotary_f32");
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        bind(enc, tensor_id(x), 1);
+        bind(enc, tensor_id(cos_t), 2);
+        bind(enc, tensor_id(sin_t), 3);
+        bind(enc, tensor_id(node), 4);
+        // Threadgroups of whole SIMD groups along the pairs.
+        const NSUInteger limit = pso.maxTotalThreadsPerThreadgroup, simd = pso.threadExecutionWidth;
+        NSUInteger width = std::min<NSUInteger>(static_cast<NSUInteger>(half), std::min<NSUInteger>(limit, 256));
+        if (width > simd) width -= width % simd;
+        [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(half), static_cast<NSUInteger>(heads), static_cast<NSUInteger>(rows))
+            threadsPerThreadgroup:MTLSizeMake(width, std::max<NSUInteger>(1, std::min<NSUInteger>(limit / width, static_cast<NSUInteger>(heads))), 1)];
+        [enc endEncoding];
+        commit(s, cb, wait);
+    }
 }
 
 namespace tsg
@@ -141,6 +202,18 @@ bool metal_dit_segments_run(ggml_backend* backend, ggml_tensor* node, bool wait)
         ggml_metal_device_t dev = metal_device(backend);
         if (dev == nullptr) throw std::runtime_error("dit-segments: not a Metal backend");
         const H3FusedParams p = h3_fused_params(node);
+        if (p.kind == H3_FUSED_PAIR_ROTARY)
+        {
+            State& s = state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            @autoreleasepool
+            {
+                id<MTLDevice> device = (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev);
+                if (!library_ready(s, device)) throw std::runtime_error("dit-segments: the kernels are not available");
+                run_pair_rotary(s, (__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev), node, p.a, wait);
+            }
+            return true;
+        }
         const bool modulate = p.kind == H3_FUSED_SEG_MODULATE;
         if (!modulate && p.kind != H3_FUSED_SEG_RESIDUAL) throw std::runtime_error("dit-segments: not a segment node");
         // n (modulate) or base (residual), mods, [u]: F32 rows.
@@ -183,19 +256,7 @@ bool metal_dit_segments_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             const NSUInteger threads = std::min<NSUInteger>(256, pso.maxTotalThreadsPerThreadgroup);
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             [enc endEncoding];
-            State* sp = &s;
-            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                if (done.status == MTLCommandBufferStatusError) sp->failed.store(true, std::memory_order_release);
-            }];
-            [cb commit];
-            s.last = cb;
-            if (wait)
-            {
-                [cb waitUntilCompleted];
-                if (cb.status == MTLCommandBufferStatusError)
-                    throw std::runtime_error(std::string("dit-segments: a command buffer failed: ")
-                                             + (cb.error ? cb.error.localizedDescription.UTF8String : "?"));
-            }
+            commit(s, cb, wait);
         }
         return true;
     }
