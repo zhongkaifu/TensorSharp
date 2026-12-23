@@ -257,6 +257,58 @@ std::shared_ptr<const Int8Rot> int8_rot_of(ggml_backend* backend, const void* ke
 void int8_rot_make_batch(ggml_backend* backend, const Int8RotBatchItem* items, std::size_t count, Int8RotUpload upload, void* context,
                          char* made)
 {
+    // Published rows: the codes go from where the file maps them into the form's buffers through the uploader (direct
+    // reads or prefaulted parallel copies, not a staged copy a weight), the scales follow as peaks.
+    if (backend != nullptr && upload != nullptr && int8_rot_available(backend))
+    {
+        Store& s = store();
+        std::lock_guard<std::mutex> lock(s.mu);
+        const ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        const auto t0 = std::chrono::steady_clock::now();
+        struct Pending
+        {
+            std::size_t item;
+            std::shared_ptr<Int8Rot> rows;
+        };
+        std::vector<Pending> pending;
+        for (std::size_t i = 0; i < count; i++)
+        {
+            const Int8RotBatchItem& it = items[i];
+            if (it.key == nullptr || it.source.type != kInt8RotCodes || it.source.data == nullptr || it.source.scales == nullptr
+                || !int8_rot_takes(it.source.type, it.K, it.N) || s.weights.count(Key{ it.key, it.K, it.N, dev }) != 0)
+                continue;
+            std::shared_ptr<Int8Rot> rows = allocate(backend, it.K, it.N, it.source.group > 0 ? it.source.group : 256);
+            if (rows == nullptr) break;   // no room: the rest is asked for one by one below, which says so
+            pending.push_back({ i, std::move(rows) });
+        }
+        if (!pending.empty())
+        {
+            std::vector<ggml_tensor> spans(pending.size());
+            std::vector<ggml_tensor*> tensors(pending.size());
+            std::vector<const void*> data(pending.size());
+            std::vector<std::size_t> sizes(pending.size());
+            for (std::size_t j = 0; j < pending.size(); j++)
+            {
+                const Int8RotBatchItem& it = items[pending[j].item];
+                sizes[j] = static_cast<std::size_t>(it.K) * static_cast<std::size_t>(it.N);
+                spans[j] = span_of(pending[j].rows->buffer, sizes[j]);
+                tensors[j] = &spans[j];
+                data[j] = it.source.data;
+            }
+            upload(context, tensors.data(), data.data(), sizes.data(), tensors.size());
+            std::vector<float> peaks;
+            for (std::size_t j = 0; j < pending.size(); j++)
+            {
+                const Int8RotBatchItem& it = items[pending[j].item];
+                peaks.resize(static_cast<std::size_t>(it.N));
+                for (std::int64_t n = 0; n < it.N; n++) peaks[static_cast<std::size_t>(n)] = it.source.scales[n] * 127.0f;
+                ggml_tensor whole = span_of(pending[j].rows->buffer, pending[j].rows->bytes);
+                ggml_backend_tensor_set(&whole, peaks.data(), peaks_at(it.K, it.N), peaks.size() * sizeof(float));
+                s.weights.emplace(Key{ it.key, it.K, it.N, dev }, std::move(pending[j].rows));
+            }
+        }
+        s.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
     std::vector<std::size_t> batched;
 #if defined(TSG_GGML_USE_CUDA)
     if (backend != nullptr && upload != nullptr && cuda_int8_rot_available(backend))
