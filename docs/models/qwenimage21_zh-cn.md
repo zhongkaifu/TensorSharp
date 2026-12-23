@@ -1031,6 +1031,12 @@ Qwen-Image-2.1 与 Qwen-Image-2.1-Turbo 是共享扩散运行时（`TensorSharp.
   该模型族的 wide-token profile（`GraphWideTokenProfile`，一个不含阈值的键）；`QwenImage21Tuning` 在 GGML
   后端登记该键的含义（`GgmlWideTokenLowering`，原生侧为 `TSGgml_GraphWideTokenRoutes`）：在 `ggml_cuda` 上
   即已退役计算图的路由，256 行及以上的 Q4_K 与 Q6_K 乘积走 cuBLAS，无掩码注意力走 cuDNN。
+  q 与 k 的旋转位置编码是一个 `GraphFusion.PairRotary` 区域（`GraphDitRegions.PairRotary`）。托管执行器一次
+  遍历即可算完；GGML 执行器在 `ggml_metal` 上、以及在 `ggml_cuda` 的 CUDA offload 内，把它下沉为自己的一个
+  内核，舍入方式与原算子相同，因此结果逐位一致
+  （[设计说明](../design/diffusion-runtime.md#the-pair-rotary-on-the-ggml-executor)）。
+  `TS_PAIR_ROTARY_LOWERING=0` 改为构建原算子，`=rows` 则使用 ggml 自带内核上的另一种形式，用于在具体设备上做
+  A/B 对比。
 - `QwenImage21Canvas` 解析几何：显式尺寸、`TS_QWEN_IMAGE_WIDTH` / `TS_QWEN_IMAGE_HEIGHT` 给出的默认尺寸、
   自动面积（2048×2048，`cpu` 上为 1024×1024）、保留源图尺寸以及参考图尺寸。`QwenImage21Noise` 生成
   Philox 噪声与编辑噪声流（共享的 Philox 采样位于 `SharedDiffusion/PhiloxNoise.cs`），`QwenImage21Layout`

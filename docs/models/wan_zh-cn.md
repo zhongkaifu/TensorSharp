@@ -333,7 +333,9 @@ MiniMax-H3 和 LTX 2.5 使用的是同一条）上生成。各阶段依次为提
   缓存的引导方向。对于 A14B，它持有两个专家，并在切换时释放高噪声专家。
   `WanTransformer` 每步把 DiT 发射为一个 `GraphProgram`。第一步按形状编译一个可重放
   的计划，后续各步直接重放。
-  - 在 GGML 后端（`GgmlGraphExecutor`）上，该程序与之前的原生 DiT 图逐节点一致：
+  - 在 GGML 后端（`GgmlGraphExecutor`）上，该程序与之前的原生 DiT 图逐节点一致，只有 q 与 k
+    的交错式旋转位置编码改为一个 `PairRotary` 区域，由执行器下沉（`ggml_metal` 上是一个 Metal
+    内核；结果与之前图中步长为 2 的视图逐位相同）：
     3D-RoPE 自注意力上基于 F16 K/V 的 flash attention、按 token 以 256 MB 分块的前馈，
     以及 TI2V-5B 图生视频在两个不同时间步上调制的两段 token（条件帧的 token 位于
     t=0，即 diffusers 的 `expand_timesteps` 语义，注意力仍在完整的联合序列上进行）。
