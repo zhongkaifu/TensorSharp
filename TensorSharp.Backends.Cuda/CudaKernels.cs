@@ -51,8 +51,6 @@ namespace TensorSharp.Cuda
         private readonly IntPtr wanGateAddF32;
         private readonly IntPtr wanScaleColsF32;
         private readonly IntPtr wanIm2colF32;
-        private readonly IntPtr wanChanRmsF32;
-        private readonly IntPtr wanUpsample2xF32;
         private readonly IntPtr gqaPrefillAttentionF32;
         private readonly IntPtr gqaPrefillAttentionF16;
         private readonly IntPtr gqaPrefillFlashGroup4D256F16;
@@ -233,8 +231,6 @@ namespace TensorSharp.Cuda
             wanGateAddF32 = GetOptionalFunction(module, "ts_wan_gate_add_f32", missingOptional);
             wanScaleColsF32 = GetOptionalFunction(module, "ts_wan_scale_cols_f32", missingOptional);
             wanIm2colF32 = GetOptionalFunction(module, "ts_wan_im2col_f32", missingOptional);
-            wanChanRmsF32 = GetOptionalFunction(module, "ts_wan_chan_rms_f32", missingOptional);
-            wanUpsample2xF32 = GetOptionalFunction(module, "ts_wan_upsample2x_f32", missingOptional);
             embeddingAttentionGroup2D256F32 = GetOptionalFunction(module, "ts_embedding_attention_group2_d256_f32", missingOptional);
             embeddingAttentionGroup4D512F32 = GetOptionalFunction(module, "ts_embedding_attention_group4_d512_f32", missingOptional);
             // Optional, defensively: the committed baseline carries these symbols
@@ -803,8 +799,6 @@ namespace TensorSharp.Cuda
         public bool HasWanGateAddF32 => wanGateAddF32 != IntPtr.Zero;
         public bool HasWanScaleColsF32 => wanScaleColsF32 != IntPtr.Zero;
         public bool HasWanIm2colF32 => wanIm2colF32 != IntPtr.Zero;
-        public bool HasWanChanRmsF32 => wanChanRmsF32 != IntPtr.Zero;
-        public bool HasWanUpsample2xF32 => wanUpsample2xF32 != IntPtr.Zero;
 
         /// <summary>Streaming attention over token-major [seq, heads, head_dim] q/k/v with
         /// independent kv length and optional additive [heads, sq, sk] bias (IntPtr.Zero = none).</summary>
@@ -894,26 +888,6 @@ namespace TensorSharp.Cuda
                 &padHArg, &padWArg, &strideHArg, &strideWArg, &oy0Arg, &bandOhArg,
             };
             Launch(wanIm2colF32, GridLong((long)c * kh * kw * bandOh * ow), 1, 1, BlockSize, 1, 1, 0, stream, args);
-        }
-
-        public void LaunchWanChanRmsF32(IntPtr x, IntPtr gamma, int c, long hw, float eps, IntPtr stream)
-        {
-            IntPtr xArg = x;
-            IntPtr gammaArg = gamma;
-            int cArg = c;
-            long hwArg = hw;
-            float epsArg = eps;
-            void** args = stackalloc void*[] { &xArg, &gammaArg, &cArg, &hwArg, &epsArg };
-            Launch(wanChanRmsF32, GridLong(hw), 1, 1, BlockSize, 1, 1, 0, stream, args);
-        }
-
-        public void LaunchWanUpsample2xF32(IntPtr src, IntPtr dst, int c, int h, int w, IntPtr stream)
-        {
-            IntPtr srcArg = src;
-            IntPtr dstArg = dst;
-            int cArg = c, hArg = h, wArg = w;
-            void** args = stackalloc void*[] { &srcArg, &dstArg, &cArg, &hArg, &wArg };
-            Launch(wanUpsample2xF32, GridLong((long)c * 4 * h * w), 1, 1, BlockSize, 1, 1, 0, stream, args);
         }
 
         public void LaunchRMSNormF32(IntPtr input, IntPtr alpha, IntPtr beta, IntPtr output, int rows, int cols, float eps, IntPtr stream)

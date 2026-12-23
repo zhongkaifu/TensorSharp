@@ -296,26 +296,6 @@ namespace TensorSharp.Cuda
             return true;
         }
 
-        /// <summary>In-place channel RMS norm over a [C, HW] frame with per-channel gain.</summary>
-        public static bool TryChannelRms(Tensor x, Tensor gamma, int c, long hw, float eps)
-        {
-            if (!CudaKernelOps.TryGetContiguousFloat(x, out CudaStorage xStorage, out IntPtr xPtr, out int xCount) ||
-                !CudaKernelOps.TryGetContiguousFloat(gamma, out CudaStorage gammaStorage, out IntPtr gammaPtr, out int gammaCount) ||
-                xCount < (long)c * hw || gammaCount < c)
-            {
-                return false;
-            }
-            CudaAllocator allocator = xStorage.AllocatorImpl;
-            if (!CudaKernelOps.TryGetKernels(allocator, out CudaKernels kernels) || !kernels.HasWanChanRmsF32)
-                return false;
-            xStorage.EnsureDeviceCurrent();
-            gammaStorage.EnsureDeviceCurrent();
-            allocator.Context.MakeCurrent();
-            kernels.LaunchWanChanRmsF32(xPtr, gammaPtr, c, hw, eps, allocator.Stream.Handle);
-            xStorage.MarkDeviceModified();
-            return true;
-        }
-
         /// <summary>Device zero-fill of a contiguous F32 tensor (Ops.Fill routes CUDA
         /// storage through the elementwise CPU fallback, which round-trips the buffer).</summary>
         public static bool TryZero(Tensor t)
@@ -327,25 +307,6 @@ namespace TensorSharp.Cuda
             allocator.Context.MakeCurrent();
             Interop.CudaDriverApi.cuMemsetD8Async(ptr, 0, (UIntPtr)((long)count * sizeof(float)), allocator.Stream.Handle);
             storage.MarkDeviceModified();
-            return true;
-        }
-
-        /// <summary>Nearest x2 spatial upsample [C, H, W] -> [C, 2H, 2W].</summary>
-        public static bool TryUpsample2x(Tensor dst, Tensor src, int c, int h, int w)
-        {
-            if (!CudaKernelOps.TryGetContiguousFloat(dst, out CudaStorage dstStorage, out IntPtr dstPtr, out int dstCount) ||
-                !CudaKernelOps.TryGetContiguousFloat(src, out CudaStorage srcStorage, out IntPtr srcPtr, out int srcCount) ||
-                dstCount != (long)c * 4 * h * w || srcCount < (long)c * h * w)
-            {
-                return false;
-            }
-            CudaAllocator allocator = dstStorage.AllocatorImpl;
-            if (!CudaKernelOps.TryGetKernels(allocator, out CudaKernels kernels) || !kernels.HasWanUpsample2xF32)
-                return false;
-            srcStorage.EnsureDeviceCurrent();
-            allocator.Context.MakeCurrent();
-            kernels.LaunchWanUpsample2xF32(srcPtr, dstPtr, c, h, w, allocator.Stream.Handle);
-            dstStorage.MarkDeviceModified();
             return true;
         }
     }

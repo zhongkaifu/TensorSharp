@@ -22,14 +22,10 @@ namespace TensorSharp.Cuda
 
         private readonly CudaModule module;
 
-        private readonly IntPtr embed;
-        private readonly IntPtr hcRms;
         private readonly IntPtr hcGatesComb;
         private readonly IntPtr graphQuantRound, graphQuantRoundWarp, graphPoolMax1d;
         private readonly IntPtr hcCollapse;
         private readonly IntPtr hcPost;
-        private readonly IntPtr topk;
-        private readonly IntPtr attention;
         private readonly IntPtr moeSelect;
         // The keyed warp select (same picks and weights; IntPtr.Zero on a module without it).
         private readonly IntPtr moeSelectKeys;
@@ -128,7 +124,7 @@ namespace TensorSharp.Cuda
             _ampere = major == 8 && minor <= 7 ? 1 : 0;
             return _ampere == 1;
         }
-        private readonly IntPtr hcMean, hcMixPartials, hcPreFinish;
+        private readonly IntPtr hcMixPartials, hcPreFinish;
         private readonly IntPtr[] gemv;
         private readonly IntPtr[] gemvWarp;
         // The warp GEMV over BF16 weights (null on a module without it).
@@ -164,11 +160,10 @@ namespace TensorSharp.Cuda
         private Dsv4Kernels(CudaModule module)
         {
             this.module = module;
-            s_pdl = CudaPdl.UsableFor(module.CompiledArchOf("ts_dsv4_embed_f32"));
+            s_pdl = CudaPdl.UsableFor(module.CompiledArchOf("ts_dsv4_gemv_1_f32"));
             CudaDriverApi.cuCtxGetDevice(out int device);
             CudaDriverApi.cuDeviceGetAttribute(out int ccMajor, 75 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR */, device);
             HasMoeMma = CudaKernels.ArchGuardedKernelsUsable(module.CompiledArchOf("ts_dsv4_moe_mma_f32"), ccMajor);
-            embed = module.GetFunction("ts_dsv4_embed_f32");
             gemv = new[]
             {
                 module.GetFunction("ts_dsv4_gemv_1_f32"), module.GetFunction("ts_dsv4_gemv_4_f32"),
@@ -214,7 +209,6 @@ namespace TensorSharp.Cuda
                 catch (CudaException ex) when (ex.ErrorCode == 500) { }
             }
             gemvCombine = module.GetFunction("ts_dsv4_gemv_combine_f32");
-            hcRms = module.GetFunction("ts_dsv4_hc_rms_f32");
             hcGatesComb = module.GetFunction("ts_dsv4_hc_gates_comb_f32");
             // The graph executor's QuantRound and PoolMax1d (absent from a PTX older than them: those ops then run on the host).
             try
@@ -237,8 +231,6 @@ namespace TensorSharp.Cuda
             }
             hcCollapse = module.GetFunction("ts_dsv4_hc_collapse_f32");
             hcPost = module.GetFunction("ts_dsv4_hc_post_f32");
-            topk = module.GetFunction("ts_dsv4_topk_f32");
-            attention = module.GetFunction("ts_dsv4_attention_f32");
             moeSelect = module.GetFunction("ts_dsv4_moe_select_f32");
             try { moeSelectKeys = module.GetFunction("ts_dsv4_moe_select_keys_f32"); }
             catch (CudaException ex) when (ex.ErrorCode == 500) { moeSelectKeys = IntPtr.Zero; }
@@ -282,7 +274,6 @@ namespace TensorSharp.Cuda
             catch (CudaException ex) when (ex.ErrorCode == 500) { moeGateUpDecodeQ80V8Pair = moeDownDecodeQ80V8 = IntPtr.Zero; }
             denseQ81Rows = module.GetFunction("ts_dsv4_dense_q81_rows_f32");
             moeScatterAdd = module.GetFunction("ts_dsv4_moe_scatter_add_f32");
-            hcMean = module.GetFunction("ts_dsv4_hc_mean_f32");
             hcMixPartials = module.GetFunction("ts_dsv4_hc_mix_partials_f32");
             hcPreFinish = module.GetFunction("ts_dsv4_hc_pre_finish_f32");
             // A module built from source older than the Q5_1 expert decoder lacks the marker.
@@ -423,22 +414,6 @@ namespace TensorSharp.Cuda
         /// nullptr, which several kernels accept as "argument absent").</summary>
         private static IntPtr P(Tensor t) => CudaStorage.DevicePtrOf(t);
 
-        public void Embed(IntPtr w, Tensor tokens, Tensor xs, int wtype, long rowBytes, int nt, int e, IntPtr stream)
-        {
-            IntPtr a0 = w, a1 = P(tokens), a2 = P(xs);
-            int a3 = wtype; long a4 = rowBytes; int a5 = nt, a6 = e;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6 };
-            Launch(embed, CeilDiv(e, BlockSize), (uint)nt, 1, BlockSize, 0, stream, args);
-        }
-
-        public void HcRms(Tensor xs, Tensor inv, int nt, int flatDim, float eps, IntPtr stream)
-        {
-            IntPtr a0 = P(xs), a1 = P(inv);
-            int a2 = flatDim; float a3 = eps;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3 };
-            Launch(hcRms, (uint)nt, 1, 1, BlockSize, 0, stream, args);
-        }
-
         public void HcGatesComb(Tensor mixes, Tensor inv, IntPtr scale, IntPtr baseW, Tensor pre, Tensor post, Tensor comb,
             int nt, int iters, float eps, IntPtr stream)
         {
@@ -522,41 +497,6 @@ namespace TensorSharp.Cuda
             int a5 = nt, a6 = e;
             void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6 };
             Launch(hcPost, CeilDiv(4L * e, BlockSize), (uint)nt, 1, BlockSize, 0, stream, args);
-        }
-
-        /// <param name="positions">Device array of each row's position (a captured decode step), or
-        /// zero for rows at p0, p0 + 1, ...</param>
-        public void TopK(Tensor scores, Tensor topkIdx, Tensor topkCnt, int p0, int ratio, int k, int scoreStride, int nt, IntPtr stream,
-            IntPtr positions = default)
-        {
-            IntPtr a0 = P(scores), a1 = P(topkIdx), a2 = P(topkCnt), a7 = positions;
-            int a3 = p0, a4 = ratio, a5 = k, a6 = scoreStride;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7 };
-            Launch(topk, (uint)nt, 1, 1, BlockSize, 0, stream, args);
-        }
-
-        /// <param name="positions">Device array of each row's position (a captured decode step), or
-        /// zero for rows at p0, p0 + 1, ...</param>
-        public void Attention(Tensor q, IntPtr ring, IntPtr comp, Tensor topkIdx, Tensor topkCnt, IntPtr sinks, Tensor attnO,
-            int p0, int nSwa, int ringRows, int nh, int hd, int mode, int ratio, int k, float kqScale, int nt, IntPtr stream,
-            IntPtr positions = default)
-        {
-            IntPtr a0 = P(q), a1 = ring, a2 = comp, a3 = P(topkIdx), a4 = P(topkCnt), a5 = sinks, a6 = P(attnO), a16 = positions;
-            int a7 = p0, a8 = nSwa, a9 = ringRows, a10 = nh, a11 = hd, a12 = mode, a13 = ratio, a14 = k;
-            float a15 = kqScale;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15, &a16 };
-            Launch(attention, (uint)nh, (uint)nt, 1, BlockSize, 0, stream, args);
-        }
-
-        /// <summary>Mean over the hyper-connection streams of every row, written
-        /// into column block <paramref name="dstOff"/> of a [nt, dstStride] buffer
-        /// (the drafter's concatenated target-layer features).</summary>
-        public void HcMean(Tensor xs, Tensor dst, int nt, int e, int dstStride, int dstOff, IntPtr stream)
-        {
-            IntPtr a0 = P(xs), a1 = P(dst);
-            int a2 = nt, a3 = e, a4 = HC, a5 = dstStride, a6 = dstOff;
-            void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6 };
-            Launch(hcMean, CeilDiv((long)nt * e, BlockSize), 1, 1, BlockSize, 0, stream, args);
         }
 
         /// <summary>Router score functions of <see cref="MoeSelect"/>.</summary>
