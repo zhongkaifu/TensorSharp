@@ -448,8 +448,7 @@ trunk, GatedDeltaNet) replaced the op-at-a-time forward, so on 2× RTX 2000 Ada
 and **1.06×** on Qwen 3.5-9B Q8_0, with Gemma 4 output byte-identical to the
 single-GPU run. Models that do not fit one card run only under TP:
 Qwen 3.5-35B-A3B IQ4_XS (16.6 GB) splits across two 16 GB cards at 184 tok/s
-prefill / 18 tok/s decode. Full measurements: `TENSOR_PARALLELISM_PLAN.md`
-(Stages 1b and 1c).
+prefill / 18 tok/s decode.
 
 How far that generalizes depends on the interconnect and on how much of a layer
 can be split at all. On hosts without NVLink the two AllReduces per layer

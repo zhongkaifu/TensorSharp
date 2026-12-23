@@ -2162,8 +2162,7 @@ Gemma 4 E4B and 1.06× on Qwen 3.5-9B; both Gemma 4 models produce output
 byte-identical to their single-GPU runs. Prefill is compute-bound and pays the
 collectives, so it lands at or below the single-GPU figure on models that fit on
 one card. Qwen 3.5-35B does not fit a 16 GB card at all, so TP is the only way
-to run it. See `TENSOR_PARALLELISM_PLAN.md` (Stages 1b and 1c) for the full
-measurements and what is left to fuse.
+to run it.
 
 How much TP buys depends on the interconnect and on how much of the layer it can
 actually split. On GLM-5.2 (3x RTX PRO 6000, PCIe, no NVLink) it buys nothing:
