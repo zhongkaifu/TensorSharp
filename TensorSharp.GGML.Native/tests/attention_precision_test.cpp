@@ -29,6 +29,8 @@ struct attention_case
     int mask_heads = 1, mask_batches = 1;
     int sparse_capacity = 0;
     bool mask = true, sink = true, padded = false, interleaved = false, shared_kv = false;
+    // The rows of keys no query sees hold NaN, as a cache's cells do before their first write.
+    bool unwritten = false;
     ggml_type kv_type = GGML_TYPE_F16, mask_type = GGML_TYPE_F16;
     ggml_type value_type = GGML_TYPE_COUNT;
     attention_data data = attention_data::random;
@@ -137,6 +139,21 @@ static void check(ggml_backend_t allocator, ggml_backend_t backend, const attent
             for (int query = 0; query < mask.tensor->ne[1]; ++query)
                 mask.values[mask.logical(c.keys - 1, query, 0, 0)] = negative_infinity;
     }
+    const std::vector<float> written = k.values;
+    if (c.unwritten)
+        for (int key = 0; key < c.keys; ++key)
+        {
+            bool seen = false;
+            for (int batch = 0; batch < c.mask_batches; ++batch)
+            for (int head = 0; head < c.mask_heads; ++head)
+            for (int query = 0; query < c.queries; ++query)
+                seen = seen || mask.at(key, query, head, batch) != negative_infinity;
+            if (seen) continue;
+            for (int batch = 0; batch < c.kv_batches; ++batch)
+            for (int head = 0; head < c.kv_heads; ++head)
+            for (int d = 0; d < c.head; ++d)
+                k.values[k.logical(d, key, head, batch)] = std::numeric_limits<float>::quiet_NaN();
+        }
     q.upload(); k.upload(); v.upload(); mask.upload(); sink.upload();
 
     auto validate_compaction = [&]() {
@@ -191,7 +208,7 @@ static void check(ggml_backend_t allocator, ggml_backend_t backend, const attent
             {
                 double value = 0;
                 for (int key = 0; key < c.keys; ++key)
-                    value += probabilities[key] * values.at(d, key,
+                    if (probabilities[key] != 0) value += probabilities[key] * values.at(d, key,
                         head / (c.heads / values.tensor->ne[2]), batch / (c.batches / values.tensor->ne[3]));
                 reference[d] = denominator > 0 ? output_scale * value / denominator : 0.0;
                 const size_t index = d + c.value_head * (head + c.heads * (query + c.queries * batch));
@@ -210,10 +227,10 @@ static void check(ggml_backend_t allocator, ggml_backend_t backend, const attent
         require(failures == 0, "F32 attention changed source precision, softmax probabilities, or tensor indexing");
     };
 
-    std::printf("%s F32_ATTN head=%d value_head=%d queries=%d keys=%d heads=%d/%d batches=%d/%d mask=%d:%s/%d/%d sink=%d padded=%d stride0=%d alias=%d pattern=%d",
+    std::printf("%s F32_ATTN head=%d value_head=%d queries=%d keys=%d heads=%d/%d batches=%d/%d mask=%d:%s/%d/%d sink=%d padded=%d stride0=%d alias=%d unwritten=%d pattern=%d",
         ggml_backend_name(backend), c.head, c.value_head, c.queries, c.keys, c.heads, c.kv_heads,
         c.batches, c.kv_batches, c.mask, ggml_type_name(c.mask_type), c.mask_heads, c.mask_batches,
-        c.sink, c.padded, c.interleaved, c.shared_kv, int(c.data));
+        c.sink, c.padded, c.interleaved, c.shared_kv, c.unwritten, int(c.data));
     std::printf(" sparse_capacity=%d k_type=%s v_type=%s v_heads=%lld v_batches=%lld", c.sparse_capacity, ggml_type_name(k.tensor->type),
         ggml_type_name(values.tensor->type), (long long) values.tensor->ne[2], (long long) values.tensor->ne[3]);
     timed_compute(backend, graph, 1);
@@ -239,6 +256,7 @@ static void check(ggml_backend_t allocator, ggml_backend_t backend, const attent
             mask.values[mask.logical(key, query, head, batch)] = query != 1 &&
                 (key == c.keys - 1 || (key + query * 17 + head * 3 + batch) % 37 == 0)
                 ? -0.125f * ((key + query) % 5) : negative_infinity;
+    if (c.unwritten) { k.values = written; k.upload(); }
     q.upload(); v.upload(); mask.upload(); sink.upload();
     timed_compute(backend, graph, 1);
     validate_compaction();
@@ -521,8 +539,45 @@ static void check_sparse_gate()
         (long long) TSG_DSV41_SPARSE_MIN_KEYS, capacity);
 }
 
+// The compute memory of `layers` dense prompt attentions in a row (each layer's queries made of the last one's output), as
+// a graph allocator places them.
+static size_t layered_attention_bytes(ggml_backend_t allocator, int layers, int queries)
+{
+    constexpr int head = 64, heads = 8, keys = 129;
+    auto * ctx = ggml_init({4 * 1024 * 1024, nullptr, true});
+    require(ctx != nullptr, "Cannot initialize attention test context");
+    auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head, queries, heads);
+    auto * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, head, keys, 1);
+    ggml_set_input(x);
+    ggml_set_input(k);
+    for (int layer = 0; layer < layers; ++layer)
+        x = ggml_cont(ctx, ggml_permute(ctx, tsg_attention_f32(ctx, x, k, k, nullptr, nullptr, 0.125f), 0, 2, 1, 3));
+    ggml_set_output(x);
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, x);
+    auto * plan = ggml_gallocr_new(ggml_backend_get_default_buffer_type(allocator));
+    require(plan != nullptr && ggml_gallocr_reserve(plan, graph), "Cannot plan the layered attention's memory");
+    const size_t bytes = ggml_gallocr_get_buffer_size(plan, 0);
+    ggml_gallocr_free(plan);
+    ggml_free(ctx);
+    return bytes;
+}
+
+// A layer's output is live from its own first tile to its reader. Made as a leaf, every layer's was live from the start of the
+// graph, and a wide prompt step over many layers took their sum.
+static void check_layers_share_memory(ggml_backend_t allocator)
+{
+    for (int queries : {300, 512, 1300})   // one tile, a full one, three
+    {
+        const size_t two = layered_attention_bytes(allocator, 2, queries), ten = layered_attention_bytes(allocator, 10, queries);
+        std::printf("dense attention over %d queries: 2 layers %zu KiB, 10 layers %zu KiB\n", queries, two >> 10, ten >> 10);
+        require(ten <= two + two / 8, "Dense attention layers do not share their compute memory");
+    }
+}
+
 static void run(ggml_backend_t allocator, ggml_backend_t backend)
 {
+    check_layers_share_memory(allocator);
     check_query_invariance(allocator, backend);
     check_query_invariance(allocator, backend, 512, 1300);
     check_sparse_query_invariance(allocator, backend);
@@ -547,6 +602,27 @@ static void run(ggml_backend_t allocator, ggml_backend_t backend)
     {
         attention_case c;
         c.head = 8; c.value_head = 7; c.queries = 3; c.keys = 8193; c.heads = 2; c.sparse_capacity = 256;
+        check(allocator, backend, c);
+    }
+    // DeepSeek V4.1's prompts: heads that share one F16 K = V head of 512, each row's visible keys compacted. 32 and 64 heads run on
+    // the tensor cores, 36 on the F32 kernel; capacities below a row's visible keys take its full range; tiles are 16 keys.
+#ifdef TSG_GGML_USE_CUDA
+    const int prompt_queries = 65;
+#else
+    const int prompt_queries = 9;   // the scalar CPU reference
+#endif
+    for (int heads : {32, 36, 64}) for (int keys : {1, 15, 17, 33, 700}) for (int capacity : {8, 640})
+    {
+        attention_case c;
+        c.queries = prompt_queries; c.keys = keys; c.heads = heads; c.shared_kv = true; c.unwritten = true;
+        c.sparse_capacity = capacity; c.sink = keys != 17;
+        if (keys == 33) { c.batches = 4; c.kv_batches = 2; c.mask_batches = 2; }
+        check(allocator, backend, c);
+    }
+    for (attention_data data : {attention_data::source_bits, attention_data::probability_bits})
+    {
+        attention_case c;
+        c.keys = 2; c.sparse_capacity = 2; c.queries = 9; c.heads = 32; c.sink = false; c.shared_kv = true; c.data = data;
         check(allocator, backend, c);
     }
     for (int queries : {1, 5, 31}) for (int keys : {1, 7, 129, 513})
@@ -590,6 +666,8 @@ static void run(ggml_backend_t allocator, ggml_backend_t backend)
         attention_case c;
         c.queries = 513; c.keys = 129; c.head = 64; c.value_head = 33;
         c.heads = 4; c.padded = true; c.mask_type = GGML_TYPE_F32; c.sink = sink;
+        check(allocator, backend, c);
+        c.queries = 1100; c.batches = 2;   // three tiles of each batch
         check(allocator, backend, c);
     }
 }

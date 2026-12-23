@@ -1009,6 +1009,64 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         Assert.True(failures.Count == 0, $"v41 on {backend}: " + string.Join("; ", failures));
     }
 
+    /// <summary>
+    /// The pinned window (ggml_ops_moe_pinned_window.cpp) under V4.1's binding clamp, one device and a layer split over two: one
+    /// expert of a layer's four in a fixed slot and window slots for two more, so a 200-row prompt streams experts past the window and
+    /// decode steps copy and exchange theirs. The device computes every route with the clamp: 2.5e-2 from its own experts
+    /// (Qwen4ExpExpertOffloadTests' bound for ggml-cuda, whose MMQ quantizes the activations of an expert's batch of more than 8
+    /// routes and not of a smaller one, and a span's stream batches other routes than the whole layer; measured 1.16e-2, and 0
+    /// with a slot for every expert; the host's arithmetic takes 0.1, ClampedTiers).
+    /// v41-iq: the experts in the 1214 files' types, whose spans TensorSharp's routed-expert kernels compute, the clamp theirs.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 1, 1, "v41")]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 2, 2, "v41")]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 1, 1, "v41-iq")]
+    [GgmlDevicesInlineData(BackendType.GgmlCuda, 2, 2, "v41-iq")]
+    public void ClampedPinnedWindowAnswersAsTheDeviceOnGgmlCuda(int stages, string fixture)
+    {
+        const BackendType backend = BackendType.GgmlCuda;
+        int[] prompt = DeepSeekGoldens.Tokens(200, 0x9F1C3u), next = DeepSeekGoldens.Tokens(24, 0x7A11E5u);
+        List<float[]> Rows(bool pinned, float? clamp, bool slotForEach = false)
+        {
+            DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = clamp;
+            IDisposable scope = pinned ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+            try
+            {
+                using StandardDecoderModel model = Create(fixture, null, backend, _dir, layerSplit: stages);
+                if (pinned)
+                {
+                    Assert.Equal(Dsv41PrefillSplitFixture.Layers, model.RegisterExpertTiersForTests(slotForEach ? Dsv41PrefillSplitFixture.Experts : 1, slotForEach ? 0 : 2));
+                    Assert.True(slotForEach || model.HasPinnedExpertsForTests, "no layer's experts were packed into page-locked memory");
+                }
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+                return rows;
+            }
+            finally
+            {
+                scope?.Dispose();
+                DeepSeek4RuntimeModel.RoutedExpertClampForTests.Value = null;
+            }
+        }
+        List<float[]> device = Rows(false, BindingClamp), unclamped = Rows(false, null), slots = Rows(true, BindingClamp, slotForEach: true);
+        var before = GgmlBasicOps.MoePinnedWindowCounters();
+        List<float[]> window = Rows(true, BindingClamp);
+        var after = GgmlBasicOps.MoePinnedWindowCounters();
+        double worst = window.Zip(device, (a, b) => RelL2(a, b)).Max(), clampEffect = unclamped.Zip(device, (a, b) => RelL2(a, b)).Min();
+        output.WriteLine($"{fixture} over {stages} stage(s): {worst:E3} from the device's experts; {after.Fills - before.Fills} window fills, "
+            + $"{after.Exchanges - before.Exchanges} exchanges, {after.Spans - before.Spans} spans streamed, {after.KernelSpans - before.KernelSpans} on the routed-expert kernels; the clamp moves a row by {clampEffect:E3}; "
+            + $"rows {string.Join(" ", window.Zip(device, (a, b) => RelL2(a, b).ToString("E1")))}; every expert in a slot {string.Join(" ", slots.Zip(device, (a, b) => RelL2(a, b).ToString("E1")))}");
+        Assert.True(clampEffect > 0.1, $"the clamp moves a row by only {clampEffect:E3}");
+        Assert.True(after.Fills > before.Fills && after.Spans > before.Spans, "no expert was copied, or no span streamed");
+        Assert.True(worst <= 2.5e-2, $"{worst:E3} from the device's experts");
+        // v41's Q8_0 experts are ggml's products everywhere, the same bits; the kernels' sums of v41-iq's round otherwise.
+        bool kernels = fixture == "v41-iq";
+        Assert.Equal(kernels ? after.Spans - before.Spans : 0, after.KernelSpans - before.KernelSpans);
+        double slotsWorst = slots.Zip(device, (a, b) => RelL2(a, b)).Max();
+        Assert.True(kernels ? slotsWorst <= 2.5e-2 : slotsWorst == 0, $"a slot for every expert: {slotsWorst:E3} from the device's own rows");
+    }
+
     /// <summary>The binding clamp of the host-expert checks.</summary>
     private const float BindingClamp = 0.5f;
 
@@ -1323,7 +1381,8 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     [GgmlFact(BackendType.GgmlVulkan)]
     public void AutoPlanIsTheSameWhateverTheHostsMemoryOnGgmlVulkan() => AutoPlanHostMemory(BackendType.GgmlVulkan);
 
-    /// <summary><see cref="AutoPlanIsTheSameWhateverTheHostsMemoryOnGgmlVulkan"/> on ggml_cuda, whose plan never read it.</summary>
+    /// <summary><see cref="AutoPlanIsTheSameWhateverTheHostsMemoryOnGgmlVulkan"/> on ggml_cuda, where only a tier with a pinned window reads it (SplitPinnedWindow); these layers' experts are too few for
+    /// one.</summary>
     [GgmlFact(BackendType.GgmlCuda)]
     public void AutoPlanIsTheSameWhateverTheHostsMemoryOnGgmlCuda() => AutoPlanHostMemory(BackendType.GgmlCuda);
 
@@ -1387,6 +1446,14 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     public void AnUnreadLastLayerRunsNoHostSeamOnGgmlVulkan() => AnUnreadLastLayerRunsNoHostSeam(BackendType.GgmlVulkan);
 
     private void AnUnreadLastLayerRunsNoHostSeam(BackendType backend)
+    {
+        // Pieces of 512 rows on every backend: steps that stream experts are wider by default and would take the prompt whole.
+        StandardDecoderModel.RingGeometryForTests.Value = (StandardDecoderModel.RingStepRows, StandardDecoderModel.RingAlignment);
+        try { UnreadLastLayerRunsNoHostSeam(backend); }
+        finally { StandardDecoderModel.RingGeometryForTests.Value = null; }
+    }
+
+    private void UnreadLastLayerRunsNoHostSeam(BackendType backend)
     {
         int[] prompt = DeepSeekGoldens.Tokens(700, 0x5E1D7u);
         int[] next = DeepSeekGoldens.Tokens(3, 0x2C4B9u);
@@ -1456,9 +1523,14 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
     /// engine in one run and by the synchronous writes in the other, so the rows also hold the two fills to the same bytes.
     /// </summary>
     [GgmlFact(BackendType.GgmlVulkan)]
-    public void TieredSeamsQueueTheirTransfersBitForBitOnGgmlVulkan()
+    public void TieredSeamsQueueTheirTransfersBitForBitOnGgmlVulkan() => TieredSeamsQueueTheirTransfersBitForBit(BackendType.GgmlVulkan);
+
+    /// <summary>The same on ggml_cuda, whose page-locked memory serves every device.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void TieredSeamsQueueTheirTransfersBitForBitOnGgmlCuda() => TieredSeamsQueueTheirTransfersBitForBit(BackendType.GgmlCuda);
+
+    private void TieredSeamsQueueTheirTransfersBitForBit(BackendType backend)
     {
-        const BackendType backend = BackendType.GgmlVulkan;
         int[] prompt = DeepSeekGoldens.Tokens(6, 0x51A7u);
         int[] next = DeepSeekGoldens.Tokens(6, 0x7A11E5u);
         bool integrated = false;
@@ -1495,6 +1567,46 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
         for (int i = 0; i < queuedRows.Count; i++)
             Assert.True(queuedRows[i].AsSpan().SequenceEqual(waitedRows[i]),
                 $"row {i} differs between queued and synchronous seam transfers (relL2 {RelL2(queuedRows[i], waitedRows[i]):E3})");
+    }
+
+    /// <summary>
+    /// Decode steps of a tiered V4.1 whose Engram table stays on the host take its rows while they run: the graph starts before
+    /// the rows are read and lands them right before the first node that reads them, inside the pass that pauses for the experts.
+    /// The logits are the traced steps' (which read the rows first), bit for bit. Without host experts, the run waits for them.
+    /// </summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void EngramRowsLandWhileTheStepRunsBitForBitOnGgmlCuda(bool hostExperts)
+    {
+        int[] prompt = DeepSeekGoldens.Tokens(40, 0x3C6EF372u);
+        int[] next = DeepSeekGoldens.Tokens(12, 0xA54FF53Au);
+        List<float[]> Rows(bool advance, out long landed, out long waited, out int advances)
+        {
+            using IDisposable scope = hostExperts ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : null;
+            DeepSeek41RuntimeModel.EngramOnHostForTests.Value = true;
+            try
+            {
+                using StandardDecoderModel model = Create("v41", null, BackendType.GgmlCuda, _dir);
+                if (hostExperts) Assert.True(model.RegisterExpertTiersForTests(Dsv41PrefillSplitFixture.Experts / 2, 0) > 0, "no layer took a tier");
+                model.DecodeAdvanceDisabled = !advance;
+                (long Landed, long Waited) before = GgmlBasicOps.LateInputCounters();
+                var rows = new List<float[]> { (float[])model.Forward(prompt).Clone() };
+                foreach (int token in next) rows.Add((float[])model.Forward(new[] { token }).Clone());
+                (long Landed, long Waited) after = GgmlBasicOps.LateInputCounters();
+                (landed, waited, advances) = (after.Landed - before.Landed, after.Waited - before.Waited, model.DecodeAdvances);
+                return rows;
+            }
+            finally { DeepSeek41RuntimeModel.EngramOnHostForTests.Value = null; }
+        }
+        List<float[]> traced = Rows(false, out long tracedLanded, out long tracedWaited, out int none);
+        List<float[]> advanced = Rows(true, out long landed, out long waited, out int advances);
+        output.WriteLine($"host experts {hostExperts}: {advances} of {next.Length} steps advanced, {landed} Engram inputs landed in their pass, {waited} waited for before it");
+        Assert.Equal((0, 0L, 0L), (none, tracedLanded, tracedWaited));
+        Assert.True(advances >= next.Length / 2, $"{advances} of {next.Length} steps advanced");
+        Assert.Equal(hostExperts ? (advances, 0L) : (0L, advances), (landed, waited));
+        for (int i = 0; i < traced.Count; i++)
+            Assert.True(traced[i].AsSpan().SequenceEqual(advanced[i]), $"row {i} differs (relL2 {RelL2(advanced[i], traced[i]):E3})");
     }
 
     /// <summary>
@@ -1683,6 +1795,30 @@ public sealed class DeepSeekRuntimeDsparkTests(ITestOutputHelper output) : IDisp
             den += (double)b[i] * b[i];
         }
         return Math.Sqrt(num / Math.Max(den, 1e-30));
+    }
+
+    /// <summary>The prompt step of a load whose routed experts stay on the host: wider where every step copies or reads each
+    /// missed expert once (ggml_cuda, ggml_metal), llama.cpp's ubatch where the experts are on the device or the host computes
+    /// them.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(BackendType.GgmlCuda, StandardDecoderModel.StreamedExpertsRingStepRows)]
+    public void PromptStepsAreWiderWhereExpertsStreamOnGgmlCuda(BackendType backend, int rows) => StepWidths(backend, rows);
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(BackendType.GgmlMetal, StandardDecoderModel.MetalStreamedExpertsRingStepRows)]
+    public void PromptStepsAreWiderWhereExpertsStreamOnGgmlMetal(BackendType backend, int rows) => StepWidths(backend, rows);
+
+    [GgmlTheory(BackendType.GgmlCpu)]
+    [InlineData(BackendType.GgmlCpu, StandardDecoderModel.RingStepRows)]
+    public void PromptStepsKeepTheirWidthOnGgmlCpu(BackendType backend, int rows) => StepWidths(backend, rows);
+
+    private void StepWidths(BackendType backend, int hosted)
+    {
+        using (StandardDecoderModel resident = Create("v41", null, backend, _dir))
+            Assert.Equal(StandardDecoderModel.RingStepRows, resident.RingStepRowsInUse);
+        using IDisposable scope = MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests();
+        using StandardDecoderModel model = Create("v41", null, backend, _dir);
+        Assert.Equal(hosted, model.RingStepRowsInUse);
     }
 
     /// <summary>The DSpark drafter drafts for greedy requests on a timing-free schedule (no cost governor: its verdicts follow the

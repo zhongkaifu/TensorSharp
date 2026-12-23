@@ -1964,6 +1964,10 @@ internal enum GgmlIndexReductionOp
         [LibraryImport(DllName)]
         internal static partial long TSGgml_TsmMoeMmCount();
         [LibraryImport(DllName)]
+        internal static partial int TSGgml_TsmConveyorProbe(int hidden, int nFf, int nExpert, IntPtr types, IntPtr gate, IntPtr up,
+            IntPtr down, int rows, int nUsed, IntPtr ids, IntPtr weights, IntPtr x, float swigluLimit, int passes, int repeats,
+            IntPtr output, out double milliseconds);
+        [LibraryImport(DllName)]
         internal static partial int TSGgml_TsmHcReadProbe(int nEmbd, int hc, int lr, int downType, IntPtr wDown, int injectType,
             IntPtr wInject, int upType, IntPtr wUp, IntPtr gamma, int rows, IntPtr res, float eps, IntPtr mixed, IntPtr inject);
         [LibraryImport(DllName)]
@@ -2023,6 +2027,23 @@ internal enum GgmlIndexReductionOp
             int gateType, int upType, int downType, long gateBytes, long upBytes, long downBytes,
             int numExperts, int* experts, int count, int window, int releaseSource);
         [LibraryImport(DllName)]
+        internal static unsafe partial int TSGgml_HostTableRows(IntPtr table, long rowBytes, int type, int dim, int* ids, int count, float* rows);
+        [LibraryImport(DllName)]
+        internal static unsafe partial IntPtr TSGgml_HostTableRowsBegin(IntPtr table, long rowBytes, int type, int dim, int* ids, int count);
+        [LibraryImport(DllName)]
+        internal static unsafe partial int TSGgml_HostTableRowsTake(IntPtr read, float* rows, long count);
+        [LibraryImport(DllName)]
+        internal static partial void TSGgml_HostTableRowsFree(IntPtr read);
+        [LibraryImport(DllName)]
+        internal static unsafe partial void TSGgml_GraphLateInputCounters(long* counters2);
+        [LibraryImport(DllName)]
+        internal static unsafe partial long TSGgml_MoeHostPlacesPack(IntPtr gate, IntPtr up, IntPtr down, long gateBytes,
+            long upBytes, long downBytes, int numExperts, int* experts, int count, int packed, int profiled, int dropSource);
+        [LibraryImport(DllName)]
+        internal static partial void TSGgml_MoePinnedWindowSetStaging(long halfBytes);
+        [LibraryImport(DllName)]
+        internal static unsafe partial void TSGgml_MoePinnedWindowCounters(long* counters12);
+        [LibraryImport(DllName)]
         internal static unsafe partial void TSGgml_MoeHotTierStats(long* stats4);
         [LibraryImport(DllName)]
         internal static unsafe partial void TSGgml_MoeTierPrefetchStats(long* stats3);
@@ -2056,6 +2077,9 @@ internal enum GgmlIndexReductionOp
         internal static unsafe partial int TSGgml_MoeOffloadCounters(long* output, int capacity);
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_MoePromptColdCounters(long* output, int capacity);
+        [LibraryImport(DllName)]
+        internal static partial int TSGgml_MoePromptConveyorRows(int gateType, int upType, int downType, int hidden, int nFf,
+            int nExpert, int nUsed);
         [LibraryImport(DllName)]
         internal static unsafe partial int TSGgml_MoePromptStreamChoiceCounters(long* output, int capacity);
         [LibraryImport(DllName)]

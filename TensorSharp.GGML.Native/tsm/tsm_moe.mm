@@ -47,10 +47,14 @@ namespace
     // ggml types (= quant.metal's T_*) the instantiated moe_gu / moe_down take.
     bool gate_up_type(int t)
     {
-        switch (t) { case 42: case 16: case 17: case 18: case 21: case 22: case 23: case 12: case 13: case 14: case 8: return true; }
+        switch (t) { case 42: case 16: case 17: case 18: case 21: case 22: case 23: case 12: case 13: case 14: case 8: case 29: return true; }
         return false;
     }
-    bool down_type(int t) { switch (t) { case 42: case 7: case 8: case 6: case 20: return true; } return false; }
+    bool down_type(int t)
+    {
+        switch (t) { case 42: case 7: case 8: case 6: case 20: case 16: case 17: case 29: return true; }
+        return false;
+    }
     // xprep's plane for a gate/up format (units.metal XKind): 0 raw, 1 Q2_0, 2 Q4_K/Q5_K, 3 Q6_K/Q3_K.
     int x_kind(int t) { return t == 42 ? 1 : (t == 12 || t == 13) ? 2 : (t == 14 || t == 11) ? 3 : 0; }
     std::size_t row_bytes(int type, int n) { return ggml_row_size(static_cast<ggml_type>(type), n); }
@@ -61,7 +65,7 @@ namespace
         id<MTLDevice> device = nil;
         id<MTLLibrary> library = nil;
         std::map<std::string, id<MTLComputePipelineState>> pipelines;
-        id<MTLBuffer> xp = nil, h = nil, ye = nil, plan = nil, ent = nil;
+        id<MTLBuffer> xp = nil, h = nil, ye = nil, plan = nil, plan_late = nil, ent = nil;
         id<MTLCommandBuffer> last = nil;   // the last committed (for the probe's wait)
         id<MTLSharedEvent> event = nil;    // the seams' handshakes (seams_*)
         std::uint64_t event_value = 0;     // the last value a pass used
@@ -131,7 +135,7 @@ namespace
     {
         if (s.library != nil && s.device == device) return;
         s.pipelines.clear();
-        s.xp = s.h = s.ye = s.plan = s.ent = nil;
+        s.xp = s.h = s.ye = s.plan = s.plan_late = s.ent = nil;
         s.event = nil;
         s.event_value = 0;
         s.xp_bytes = s.h_bytes = s.ye_bytes = 0;
@@ -162,6 +166,7 @@ namespace
         s.device = device;
         s.library = library;
         s.plan = [device newBufferWithLength:P_INTS * sizeof(int) options:MTLResourceStorageModeShared];
+        s.plan_late = [device newBufferWithLength:P_INTS * sizeof(int) options:MTLResourceStorageModeShared];
         s.ent = [device newBufferWithLength:kMaxRows * 32 * sizeof(int) options:MTLResourceStorageModeShared];
         s.plan_host.assign(P_INTS, 0);
     }
@@ -316,39 +321,45 @@ namespace
 
     // The plan (moe.metal's layout) into s.plan and the route -> entry map into s.ent: by slot ascending, each slot's
     // entries in route order; the grids of moe_gu / moe_down at P_IGU / P_IDN. Returns the number of slot groups.
+    // `early` (null: none): the slots of the routes an earlier plan of this step has. The rest go into s.plan_late, their
+    // entries behind that plan's, and the map covers both: the combine adds the routes in their own order either way.
     int write_plan(State& s, const Geometry& g, int hidden, int n_ff, int T, int n_used, const std::int32_t* slots,
-                   const float* weights)
+                   const float* weights, const std::int32_t* early = nullptr)
     {
         const int ne = T * n_used;
         std::vector<int>& plan = s.plan_host;
         std::fill(plan.begin(), plan.end(), 0);
         int* ent = static_cast<int*>([s.ent contents]);
-        for (int i = 0; i < ne; ++i) ent[i] = -1;
+        int first = 0;
+        if (early != nullptr)
+            for (int i = 0; i < ne; ++i) first += early[i] >= 0;
+        else
+            for (int i = 0; i < ne; ++i) ent[i] = -1;
         static thread_local std::vector<int> order;
         order.clear();
-        for (int i = 0; i < ne; ++i) if (slots[i] >= 0) order.push_back(i);
+        for (int i = 0; i < ne; ++i) if (slots[i] >= 0 && (early == nullptr || early[i] < 0)) order.push_back(i);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return slots[a] < slots[b]; });
         int ng = 0;
-        for (std::size_t j = 0; j < order.size(); ++j)
+        for (std::size_t o = 0; o < order.size(); ++o)
         {
-            const int i = order[j];
-            if (j == 0 || slots[order[j - 1]] != slots[i])
+            const int i = order[o], j = first + static_cast<int>(o);
+            if (o == 0 || slots[order[o - 1]] != slots[i])
             {
                 plan[P_GEXP + ng] = slots[i];
-                plan[P_GSTART + ng] = static_cast<int>(j);
+                plan[P_GSTART + ng] = j;
                 ++ng;
             }
             plan[P_ETOK + j] = i / n_used;
             float w = weights[i];
             std::memcpy(&plan[P_EW + j], &w, sizeof(float));
-            plan[P_TOKENT + i] = static_cast<int>(j);
-            ent[i] = static_cast<int>(j);
+            plan[P_TOKENT + i] = j;
+            ent[i] = j;
         }
         plan[P_NG] = ng;
-        plan[P_GSTART + ng] = static_cast<int>(order.size());
+        plan[P_GSTART + ng] = first + static_cast<int>(order.size());
         plan[P_IGU] = n_ff / g.gu_rows; plan[P_IGU + 1] = ng; plan[P_IGU + 2] = 1;
         plan[P_IDN] = hidden / g.dn_rows; plan[P_IDN + 1] = ng; plan[P_IDN + 2] = 1;
-        std::memcpy([s.plan contents], plan.data(), P_INTS * sizeof(int));
+        std::memcpy([early != nullptr ? s.plan_late : s.plan contents], plan.data(), P_INTS * sizeof(int));
         return ng;
     }
 
@@ -399,21 +410,22 @@ namespace
     // moe_gu and moe_down over the plan's slot groups: `ng` of them, or (ng < 0) as many as the plan says when the
     // kernels run (the grids read from P_IGU / P_IDN).
     void encode_experts(State& s, id<MTLComputeCommandEncoder> enc, const Geometry& g, const MoeArgs& a,
-                        const ggml_metal_buffer_id& w_id, int hidden, int T, int ng)
+                        const ggml_metal_buffer_id& w_id, int hidden, int T, int ng, bool late = false)
     {
+        id<MTLBuffer> plan = late ? s.plan_late : s.plan;
         const std::size_t plane = static_cast<std::size_t>(T) * hidden;
         id<MTLComputePipelineState> pgu = pipeline(s, g.gu), pdn = pipeline(s, g.dn);
         [enc setComputePipelineState:pgu];
         bind(enc, w_id, 0, 0);
         [enc setBuffer:s.xp offset:x_kind(g.gt) * plane * sizeof(float) atIndex:1];
         [enc setBuffer:s.h offset:0 atIndex:2];
-        [enc setBuffer:s.plan offset:0 atIndex:3];
+        [enc setBuffer:plan offset:0 atIndex:3];
         [enc setBytes:&a length:sizeof(a) atIndex:4];
         [enc setBuffer:s.xp offset:4 * plane * sizeof(float) atIndex:5];
-        [enc setBuffer:s.plan offset:0 atIndex:6];   // smap: unused without the arena (constant 20)
+        [enc setBuffer:plan offset:0 atIndex:6];   // smap: unused without the arena (constant 20)
         for (int i = 7; i <= 9; ++i) bind(enc, w_id, 0, i);
         if (ng < 0)
-            [enc dispatchThreadgroupsWithIndirectBuffer:s.plan indirectBufferOffset:P_IGU * sizeof(int)
+            [enc dispatchThreadgroupsWithIndirectBuffer:plan indirectBufferOffset:P_IGU * sizeof(int)
                                   threadsPerThreadgroup:MTLSizeMake(32 * g.gs, 1, 1)];
         else
             [enc dispatchThreadgroups:MTLSizeMake(a.gx_gu, ng, 1) threadsPerThreadgroup:MTLSizeMake(32 * g.gs, 1, 1)];
@@ -422,13 +434,13 @@ namespace
         bind(enc, w_id, 0, 0);
         [enc setBuffer:s.h offset:0 atIndex:1];
         [enc setBuffer:s.ye offset:0 atIndex:2];
-        [enc setBuffer:s.plan offset:0 atIndex:3];
+        [enc setBuffer:plan offset:0 atIndex:3];
         [enc setBytes:&a length:sizeof(a) atIndex:4];
         [enc setBuffer:s.h offset:0 atIndex:5];      // hs16: the raw-input formats read none
-        [enc setBuffer:s.plan offset:0 atIndex:6];
+        [enc setBuffer:plan offset:0 atIndex:6];
         for (int i = 7; i <= 9; ++i) bind(enc, w_id, 0, i);
         if (ng < 0)
-            [enc dispatchThreadgroupsWithIndirectBuffer:s.plan indirectBufferOffset:P_IDN * sizeof(int)
+            [enc dispatchThreadgroupsWithIndirectBuffer:plan indirectBufferOffset:P_IDN * sizeof(int)
                                   threadsPerThreadgroup:MTLSizeMake(32 * g.ds, 1, 1)];
         else
             [enc dispatchThreadgroups:MTLSizeMake(a.gx_dn, ng, 1) threadsPerThreadgroup:MTLSizeMake(32 * g.ds, 1, 1)];
@@ -553,7 +565,7 @@ namespace tsm
             bool active = false;
             int n_seams = 0;
             int current = -1;         // the seam whose host turn is running (seams_wait set it)
-            std::uint64_t base = 0;   // seam k: A = base + 2k + 1 (the GPU's), B = base + 2k + 2 (the host's)
+            std::uint64_t base = 0;   // seam k: A = base + 3k + 1 (the GPU's), B = A + 1 and C = A + 2 (the host's)
             id<MTLSharedEvent> event = nil;
             std::vector<id<MTLCommandBuffer>> cbs;
             std::vector<Geometry> geo;
@@ -562,6 +574,8 @@ namespace tsm
             std::vector<float> weights;
             int hidden = 0, n_ff = 0, T = 0, n_used = 0;
             bool staged = false;
+            // the routes it was released with ahead of the rest (seams_release_held), empty: none yet
+            std::vector<std::int32_t> early;
         };
         thread_local SeamPass t_pass;
         std::atomic<long long> g_seam_passes{0};   // passes that ran to the end (TSGgml_TsmSeamPasses)
@@ -725,9 +739,10 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
             p.active = true;
             p.n_seams = n_seams;
             p.base = s.event_value + 4;
-            s.event_value = p.base + 2 * static_cast<std::uint64_t>(n_seams) + 4;
+            s.event_value = p.base + 3 * static_cast<std::uint64_t>(n_seams) + 4;
             p.event = s.event;
             p.current = -1;
+            p.early.clear();
             p.cbs.assign(n_seams, nil);
             p.geo.assign(n_seams, Geometry{});
             static bool reported = false;
@@ -768,7 +783,7 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
                 ensure_scratch(s, hidden, n_ff, T);
                 const ggml_metal_buffer_id x_id = tensor_id(moe_in), out_id = tensor_id(out), w_id = tier_id(tier);
                 const ggml_metal_buffer_id ids_id = tensor_id(sel_ids), wts_id = tensor_id(weights);
-                const std::uint64_t A = p.base + 2 * static_cast<std::uint64_t>(seam) + 1;
+                const std::uint64_t A = p.base + 3 * static_cast<std::uint64_t>(seam) + 1;
 
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 // xprep reads moe_in, and declares the routes the host reads: hazard tracking runs it after the segment
@@ -779,12 +794,15 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
                 [enc useResource:(__bridge id<MTLBuffer>)wts_id.metal usage:MTLResourceUsageRead];
                 [enc endEncoding];
                 [cb encodeSignalEvent:p.event value:A];
-                // One wait: the host releases the seam with its plan written and its own routes already in moe_out.
-                // (A second wait for those, so they could overlap the kernels, cost more than it hid: each wait is a
-                // 0.1-0.15 ms round trip on an M5 Pro, and at one row the host has no routes of its own.)
+                // Two waits: for the routes whose experts the slots hold as the step starts, and for the rest, once their
+                // experts are read and the host's own routes are in moe_out.
                 [cb encodeWaitForEvent:p.event value:A + 1];
                 enc = [cb computeCommandEncoder];
                 encode_experts(s, enc, g, a, w_id, hidden, T, -1);
+                [enc endEncoding];
+                [cb encodeWaitForEvent:p.event value:A + 2];
+                enc = [cb computeCommandEncoder];
+                encode_experts(s, enc, g, a, w_id, hidden, T, -1, /*late=*/true);
                 // the combine writes `out`, which the next segment reads: the segment runs after it
                 encode_combine(s, enc, out_id, hidden, T, n_used);
                 [enc endEncoding];
@@ -819,7 +837,7 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
             tsg::set_last_error("tsm: waiting on a seam that was not enqueued");
             return false;
         }
-        const std::uint64_t want = p.base + 2 * static_cast<std::uint64_t>(seam) + 1;
+        const std::uint64_t want = p.base + 3 * static_cast<std::uint64_t>(seam) + 1;
         id<MTLCommandBuffer> cb = p.cbs[seam];
         // Spin (a segment is ~0.5 ms; a sleep would cost more than it saves), yielding now and then, and watch the
         // command buffer: one that failed never signals.
@@ -858,28 +876,38 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         p.staged = true;
     }
 
+    void seams_release_held(int hidden, int n_ff, int T, int n_used, const std::int32_t* slots, const float* weights)
+    {
+        SeamPass& p = t_pass;
+        const int seam = p.current;
+        {
+            State& s = state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            // Nothing reads the plans now: the previous seam's kernels ran before this seam's segment.
+            write_plan(s, p.geo[seam], hidden, n_ff, T, n_used, slots, weights);
+        }
+        p.early.assign(slots, slots + static_cast<std::size_t>(T) * n_used);
+        p.event.signaledValue = p.base + 3 * static_cast<std::uint64_t>(seam) + 2;
+    }
+
     void seams_release_out()
     {
         SeamPass& p = t_pass;
         const int seam = p.current;
-        if (p.staged)
+        const std::vector<std::int32_t> none(static_cast<std::size_t>(std::max(1, p.T * p.n_used)), -1);
+        const std::vector<float> zero(none.size(), 0.0f);
+        // (No split ran, or none released a part: an empty first plan, nothing held.)
+        if (p.early.empty())
+            seams_release_held(p.hidden, p.n_ff, std::max(1, p.T), std::max(1, p.n_used), none.data(), zero.data());
         {
             State& s = state();
             std::lock_guard<std::mutex> lock(s.mu);
-            // Nothing reads the plan now: the previous seam's kernels ran before this seam's segment.
-            write_plan(s, p.geo[seam], p.hidden, p.n_ff, p.T, p.n_used, p.slots.data(), p.weights.data());
-        }
-        else
-        {
-            // No split ran (it failed): an empty plan, nothing held.
-            State& s = state();
-            std::lock_guard<std::mutex> lock(s.mu);
-            std::vector<std::int32_t> none(static_cast<std::size_t>(std::max(1, p.T * p.n_used)), -1);
-            std::vector<float> zero(none.size(), 0.0f);
-            write_plan(s, p.geo[seam], p.hidden, p.n_ff, std::max(1, p.T), std::max(1, p.n_used), none.data(), zero.data());
+            write_plan(s, p.geo[seam], p.hidden, p.n_ff, std::max(1, p.T), std::max(1, p.n_used),
+                p.staged ? p.slots.data() : none.data(), p.staged ? p.weights.data() : zero.data(), p.early.data());
         }
         p.staged = false;
-        p.event.signaledValue = p.base + 2 * static_cast<std::uint64_t>(seam) + 2;
+        p.early.clear();
+        p.event.signaledValue = p.base + 3 * static_cast<std::uint64_t>(seam) + 3;
     }
 
     long long seams_pass_count() { return g_seam_passes.load(std::memory_order_relaxed); }
@@ -889,7 +917,7 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         SeamPass& p = t_pass;
         if (!p.active) return;
         if (failed && p.event != nil)
-            p.event.signaledValue = p.base + 2 * static_cast<std::uint64_t>(p.n_seams) + 2;   // every wait released
+            p.event.signaledValue = p.base + 3 * static_cast<std::uint64_t>(p.n_seams) + 3;   // every wait released
         else
             g_seam_passes.fetch_add(1, std::memory_order_relaxed);
         p.active = false;
@@ -1675,6 +1703,9 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
     namespace
     {
         std::atomic<long long> g_conveyor_count{0};
+        constexpr int kMmGroup = 4;   // the shared-decode kernels' subtiles a tile (tsm_moe_mm_ragged.metal, MS)
+
+        bool ragged_type(int t) { return t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ1_M; }
 
         void conveyor_check(const id<MTLCommandBuffer> cb)
         {
@@ -1684,6 +1715,21 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         }
     }
 
+    int conveyor_group(int gate_type, int up_type, int down_type)
+    {
+        if (gate_type != up_type) return 0;
+        if (gate_type == GGML_TYPE_Q2_0 && down_type == GGML_TYPE_Q2_0) return 1;
+        return ragged_type(gate_type) && ragged_type(down_type) ? kMmGroup : 0;
+    }
+
+    bool conveyor_supported(ggml_backend* backend, int gate_type, int up_type, int down_type, int hidden, int n_ff,
+                            int n_expert, int n_used)
+    {
+        // The library and the shapes are the whole-stack GEMM's; the shared-decode kernels take more formats.
+        return conveyor_group(gate_type, up_type, down_type) > 0
+            && moe_mm_supported(backend, GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, hidden, n_ff, n_expert, n_used);
+    }
+
     bool conveyor_begin(ggml_backend* backend, const ggml_tensor* x, const ConveyorPlan& p)
     {
         try
@@ -1691,7 +1737,8 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
             ggml_metal_device_t dev = metal_device(backend);
             if (dev == nullptr) throw std::runtime_error("tsm conveyor: not a Metal backend");
             if (p.tok == nullptr || p.weight == nullptr || p.pos == nullptr || p.tiles == nullptr || p.rows <= 0
-                || p.n_tiles <= 0 || p.T <= 0 || p.n_used <= 0 || p.rows % kMmTm != 0 || p.n_tiles * kMmTm != p.rows)
+                || p.n_tiles <= 0 || p.T <= 0 || p.n_used <= 0 || p.rows % kMmTm != 0 || p.n_tiles * kMmTm > p.rows
+                || p.n_tiles * kMmTm * kMmGroup < p.rows)
                 throw std::runtime_error("tsm conveyor: an empty or malformed plan");
             if (p.hidden <= 0 || p.n_ff <= 0 || p.hidden % 128 != 0 || p.n_ff % 128 != 0)
                 throw std::runtime_error("tsm conveyor: expert shapes the tiles do not cover");
@@ -1743,7 +1790,8 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         }
     }
 
-    void* conveyor_pass(ggml_backend* backend, const ConveyorWeights& w, int tile_begin, int tile_end, float swiglu_limit)
+    void* conveyor_pass(ggml_backend* backend, const ConveyorWeights& w, int tile_begin, int tile_end, float swiglu_limit,
+                        const std::vector<ConveyorCopy>* copies)
     {
         try
         {
@@ -1756,42 +1804,61 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
             if (s.conv_T <= 0 || tile_begin < 0 || tile_end <= tile_begin
                 || static_cast<std::size_t>(tile_end) * 2 * sizeof(std::int32_t) > s.mm_tiles_bytes)
                 throw std::runtime_error("tsm conveyor: a pass outside the span's tiles");
+            const int group = conveyor_group(w.type[0], w.type[1], w.type[2]);
+            if (group == 0) throw std::runtime_error("tsm conveyor: expert formats the kernels do not take");
             const ggml_metal_buffer_id wi = buffer_at(w.buffer, const_cast<void*>(w.base), w.bytes);
             MmArgs ma{};
             ma.gate_off = w.gate_off; ma.up_off = w.up_off; ma.down_off = w.down_off;
             ma.gu_stride = w.gu_stride; ma.d_stride = w.d_stride;
-            ma.gu_row = static_cast<std::uint32_t>(row_bytes(GGML_TYPE_Q2_0, s.conv_hidden));
-            ma.d_row = static_cast<std::uint32_t>(row_bytes(GGML_TYPE_Q2_0, s.conv_n_ff));
+            ma.gu_row = static_cast<std::uint32_t>(row_bytes(w.type[0], s.conv_hidden));
+            ma.d_row = static_cast<std::uint32_t>(row_bytes(w.type[2], s.conv_n_ff));
             ma.n_embd = static_cast<std::uint32_t>(s.conv_hidden);
             ma.n_ff = static_cast<std::uint32_t>(s.conv_n_ff);
             if (swiglu_limit > 0.0f) std::memcpy(&ma.limit, &swiglu_limit, sizeof(ma.limit));
             const std::size_t tiles = static_cast<std::size_t>(tile_end - tile_begin);
             const std::size_t tile_offset = static_cast<std::size_t>(tile_begin) * 2 * sizeof(std::int32_t);
+            // Output rows a threadgroup: 32 (gate / up) and 64 (down) a simdgroup over 4 and 2 of them where every tile decodes
+            // its own weights, 16 and 32 over 4 where a tile's subtiles share the decode.
+            const std::string gu = group == 1 ? "mm_gu3_42_16_32_32_4" : "mm_gu6_" + std::to_string(w.type[0]) + "_4_16_32_4";
+            const std::string dn = group == 1 ? "mm_down3_42_16_64_32_2" : "mm_down6_" + std::to_string(w.type[2]) + "_4_32_32_4";
+            const int gu_rows = group == 1 ? 32 * 4 : 16 * 4, dn_rows = group == 1 ? 64 * 2 : 32 * 4, dn_threads = group == 1 ? 32 * 2 : 32 * 4;
             @autoreleasepool
             {
                 id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ggml_metal_device_get_queue(dev);
                 id<MTLBuffer> W = (__bridge id<MTLBuffer>)wi.metal;
                 id<MTLCommandBuffer> cmd = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-                [enc setComputePipelineState:pipeline_mm(s, "mm_gu3_42_16_32_32_4")];
+                [enc setComputePipelineState:pipeline_mm(s, gu)];
                 [enc setBuffer:W offset:wi.offs atIndex:0];
                 [enc setBuffer:s.mm_xs offset:0 atIndex:1];
                 [enc setBuffer:s.mm_hs offset:0 atIndex:2];
                 [enc setBuffer:s.mm_tiles offset:tile_offset atIndex:3];
                 [enc setBytes:&ma length:sizeof(ma) atIndex:4];
                 for (int b = 5; b <= 8; ++b) [enc setBuffer:W offset:wi.offs atIndex:b];
-                [enc dispatchThreadgroups:MTLSizeMake(static_cast<std::size_t>(s.conv_n_ff / (32 * 4)), tiles, 1)
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<std::size_t>(s.conv_n_ff / gu_rows), tiles, 1)
                     threadsPerThreadgroup:MTLSizeMake(32 * 4, 1, 1)];
-                [enc setComputePipelineState:pipeline_mm(s, "mm_down3_42_16_64_32_2")];
+                [enc setComputePipelineState:pipeline_mm(s, dn)];
                 [enc setBuffer:W offset:wi.offs atIndex:0];
                 [enc setBuffer:s.mm_hs offset:0 atIndex:1];
                 [enc setBuffer:s.mm_ye offset:0 atIndex:2];
                 [enc setBuffer:s.mm_tiles offset:tile_offset atIndex:3];
                 [enc setBytes:&ma length:sizeof(ma) atIndex:4];
                 for (int b = 5; b <= 8; ++b) [enc setBuffer:W offset:wi.offs atIndex:b];
-                [enc dispatchThreadgroups:MTLSizeMake(static_cast<std::size_t>(s.conv_hidden / (64 * 2)), tiles, 1)
-                    threadsPerThreadgroup:MTLSizeMake(32 * 2, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<std::size_t>(s.conv_hidden / dn_rows), tiles, 1)
+                    threadsPerThreadgroup:MTLSizeMake(dn_threads, 1, 1)];
                 [enc endEncoding];
+                if (copies != nullptr && !copies->empty())
+                {
+                    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+                    for (const ConveyorCopy& c : *copies)
+                    {
+                        const ggml_metal_buffer_id from = buffer_at(c.from_buffer, const_cast<void*>(c.from), c.bytes);
+                        const ggml_metal_buffer_id to = buffer_at(c.to_buffer, c.to, c.bytes);
+                        [blit copyFromBuffer:(__bridge id<MTLBuffer>)from.metal sourceOffset:from.offs
+                                    toBuffer:(__bridge id<MTLBuffer>)to.metal destinationOffset:to.offs size:c.bytes];
+                    }
+                    [blit endEncoding];
+                }
                 [cmd commit];
                 s.last = cmd;
                 s.conv_last = cmd;
@@ -1912,6 +1979,21 @@ kernel void tsm_keepalive(device atomic_uint* c [[buffer(0)]], constant uint& n 
         if (handle == nullptr) return;
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)handle;
         [cb waitUntilCompleted];
+    }
+
+    bool handle_done(void* handle)
+    {
+        if (handle == nullptr) return true;
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)handle;
+        return cb.status >= MTLCommandBufferStatusCompleted;
+    }
+
+    double handle_gpu_ms(void* handle)
+    {
+        if (handle == nullptr) return 0;
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)handle;
+        [cb waitUntilCompleted];
+        return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     }
 
     void release_handle(void* handle)
@@ -2344,6 +2426,108 @@ TSG_EXPORT int TSGgml_TsmMoeMmProbe(int hidden, int n_ff, int n_expert, const vo
         if (abuf) ggml_backend_buffer_free(abuf);
         if (wbuf) ggml_backend_buffer_free(wbuf);
         if (ctx) ggml_free(ctx);
+        tsg::set_last_error(e.what());
+        return 0;
+    }
+}
+
+// ---- test probe: one span's routed experts through the conveyor's passes (conveyor_begin / _pass / _end), on expert bytes
+// the caller gives (as above, of any formats tsm::conveyor_group takes: types gate, up, down), the experts split into
+// `passes` runs of consecutive indices. *ms (optional): the passes' GPU time, the best of `repeats`. Returns 1, or 0 with the
+// last error set.
+TSG_EXPORT int TSGgml_TsmConveyorProbe(int hidden, int n_ff, int n_expert, const int* types, const void* gate, const void* up,
+    const void* down, int T, int n_used, const std::int32_t* ids, const float* weights, const float* x, float swiglu_limit,
+    int passes, int repeats, float* out, double* ms)
+{
+    using namespace tsg;
+    if (!ensure_backend()) return 0;
+    ggml_backend_t backend = g_backend;
+    ggml_backend_buffer_t wbuf = nullptr, abuf = nullptr;
+    ggml_context* actx = nullptr;
+    std::vector<void*> handles;
+    try
+    {
+        if (types == nullptr || passes <= 0 || repeats <= 0
+            || !tsm::conveyor_supported(backend, types[0], types[1], types[2], hidden, n_ff, n_expert, n_used))
+            throw std::runtime_error("tsm conveyor probe: the kernels do not run here or take these formats and shapes");
+        const std::size_t gu = ggml_row_size(static_cast<ggml_type>(types[0]), hidden) * n_ff;
+        const std::size_t d = ggml_row_size(static_cast<ggml_type>(types[2]), n_ff) * hidden, stride = 2 * gu + d;
+        wbuf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend), stride * n_expert);
+        if (wbuf == nullptr) throw std::runtime_error("tsm conveyor probe: weight buffer");
+        auto* base = static_cast<std::uint8_t*>(ggml_backend_buffer_get_base(wbuf));
+        for (int e = 0; e < n_expert; ++e)
+        {
+            std::memcpy(base + e * stride, static_cast<const std::uint8_t*>(gate) + e * gu, gu);
+            std::memcpy(base + e * stride + gu, static_cast<const std::uint8_t*>(up) + e * gu, gu);
+            std::memcpy(base + e * stride + 2 * gu, static_cast<const std::uint8_t*>(down) + e * d, d);
+        }
+        ggml_init_params ap{};
+        ap.mem_size = 8 * ggml_tensor_overhead();
+        ap.no_alloc = true;
+        actx = ggml_init(ap);
+        ggml_tensor* xin = ggml_new_tensor_2d(actx, GGML_TYPE_F32, hidden, T);
+        ggml_tensor* res = ggml_new_tensor_2d(actx, GGML_TYPE_F32, hidden, T);
+        abuf = ggml_backend_alloc_ctx_tensors(actx, backend);
+        if (abuf == nullptr) throw std::runtime_error("tsm conveyor probe: activation buffer");
+        ggml_backend_tensor_set(xin, x, 0, ggml_nbytes(xin));
+        // The plan: each expert's entries in route order, padded to 16 rows, `group` such subtiles a tile.
+        const int group = tsm::conveyor_group(types[0], types[1], types[2]);
+        std::vector<int> count(static_cast<std::size_t>(n_expert), 0), first(count), fill(count);
+        for (int i = 0; i < T * n_used; ++i) ++count.at(static_cast<std::size_t>(ids[i]));
+        std::vector<std::int32_t> tiles, pass_at(1, 0);
+        int rows = 0;
+        for (int e = 0; e < n_expert; ++e)
+        {
+            first[e] = rows;
+            tsm::conveyor_tiles(e, count[e], group, rows, tiles);
+            if ((e + 1) * passes / n_expert != e * passes / n_expert) pass_at.push_back(static_cast<std::int32_t>(tiles.size() / 2));
+        }
+        std::vector<std::int32_t> tok(static_cast<std::size_t>(rows), -1), pos(static_cast<std::size_t>(T) * n_used);
+        std::vector<float> w(static_cast<std::size_t>(rows), 0.0f);
+        for (int i = 0; i < T * n_used; ++i)
+        {
+            const int row = first[ids[i]] + fill[ids[i]]++;
+            tok[row] = i / n_used; w[row] = weights[i]; pos[i] = row;
+        }
+        tsm::ConveyorPlan plan;
+        plan.tok = tok.data(); plan.weight = w.data(); plan.pos = pos.data(); plan.tiles = tiles.data();
+        plan.rows = rows; plan.n_tiles = static_cast<int>(tiles.size() / 2); plan.T = T; plan.hidden = hidden; plan.n_ff = n_ff; plan.n_used = n_used;
+        tsm::ConveyorWeights cw;
+        cw.buffer = wbuf; cw.base = base; cw.bytes = stride * n_expert;
+        cw.gate_off = 0; cw.up_off = gu; cw.down_off = 2 * gu; cw.gu_stride = cw.d_stride = stride;
+        for (int p = 0; p < 3; ++p) cw.type[p] = types[p];
+        double best = 0;
+        bool ok = true;
+        for (int r = 0; ok && r < repeats; ++r)
+        {
+            ok = tsm::conveyor_begin(backend, xin, plan);
+            for (std::size_t p = 0; ok && p + 1 < pass_at.size(); ++p)
+                if (pass_at[p + 1] > pass_at[p])
+                {
+                    handles.push_back(tsm::conveyor_pass(backend, cw, pass_at[p], pass_at[p + 1], swiglu_limit));
+                    ok = handles.back() != nullptr;
+                }
+            ok = ok && tsm::conveyor_end(backend, res);
+            tsm::wait_last();
+            double total = 0;
+            for (void* h : handles)
+                if (h != nullptr) { total += tsm::handle_gpu_ms(h); tsm::release_handle(h); }
+            handles.clear();
+            if (r == 0 || total < best) best = total;
+        }
+        if (ok) ggml_backend_tensor_get(res, out, 0, ggml_nbytes(res));
+        if (ms != nullptr) *ms = best;
+        ggml_backend_buffer_free(abuf);
+        ggml_free(actx);
+        ggml_backend_buffer_free(wbuf);
+        return ok ? 1 : 0;
+    }
+    catch (const std::exception& e)
+    {
+        for (void* h : handles) if (h != nullptr) tsm::release_handle(h);
+        if (abuf) ggml_backend_buffer_free(abuf);
+        if (actx) ggml_free(actx);
+        if (wbuf) ggml_backend_buffer_free(wbuf);
         tsg::set_last_error(e.what());
         return 0;
     }

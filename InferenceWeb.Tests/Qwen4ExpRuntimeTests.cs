@@ -295,6 +295,19 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
         Assert.Equal(rate, gone);
     }
 
+    /// <summary>A step over several devices takes the rows each one's room holds by that device's own bytes a row: a device that
+    /// computes few of a prompt's rows (DeepSeek V4.1's last layers) does not bound the step by another's rate. The largest rate
+    /// holds on every device where a failed step taught it.</summary>
+    [Theory]
+    [InlineData(new long[] { 3704, 2035 }, new long[] { 2, 0 }, 2, 1852)]        // the second device took nothing a row
+    [InlineData(new long[] { 3704, 2035 }, new long[] { 2, 1 }, 2, 1852)]
+    [InlineData(new long[] { 3704, 900 }, new long[] { 2, 1 }, 2, 900)]          // the second device is the bound by its own rate
+    [InlineData(new long[] { 3704, 2035 }, null, 2, 1017)]                       // which device ran out is not known
+    [InlineData(new long[] { 3704, -5 }, new long[] { 2, 1 }, 2, 0)]
+    [InlineData(new long[] { 3704 }, null, 2, 1852)]
+    public void APromptStepFitsEveryDeviceByItsOwnRate(long[] rooms, long[]? byDevice, long most, long fits)
+        => Assert.Equal(fits, StandardDecoderModel.PromptRowsThatFit(rooms, byDevice, most));
+
     /// <summary>Decode steps on a device inside the room a slot leaves free give the shared prompt arena back (only prompt
     /// steps use it; the next one regrows it), once while it is held, and answer as with it kept; prompt steps keep it.</summary>
     [Fact]

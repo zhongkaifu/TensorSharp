@@ -1748,6 +1748,11 @@ namespace TensorSharp.Models
         /// <summary>Tests: <see cref="_promptBytesPerRow"/>.</summary>
         internal long PromptBytesPerRowForTests { get => _promptBytesPerRow; set => _promptBytesPerRow = value; }
 
+        /// <summary>What a prompt row's compute took on each device of a mesh (<see cref="StepArenasByDevice"/>'s order), from the
+        /// step that taught <see cref="_promptBytesPerRow"/>, its largest; null on one device, and once a failed step, which does
+        /// not say which device ran out, taught the rate.</summary>
+        private long[] _promptBytesPerRowByDevice;
+
         /// <summary>A step with a prompt chunk (more than <see cref="SmallChunkRows"/> rows of a sequence), and its rows.</summary>
         private static bool PromptStep(IReadOnlyList<int[]> chunks, out int rows)
         {
@@ -1782,29 +1787,30 @@ namespace TensorSharp.Models
             // The latest wide step's rate (its window is the next step's nearest): the largest seen, a 32K prompt's last
             // chunk's, over-sized every shorter step after it and cut them into narrower rounds than they needed.
             _promptBytesPerRow = grown / rows;
+            _promptBytesPerRowByDevice = _mesh.IsSingleDevice ? null : Array.ConvertAll(StepArenasByDevice(), bytes => bytes / rows);
             Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"[{Config.Architecture}] a prompt row takes about {_promptBytesPerRow / 1024.0:F0} KiB of compute (a {rows}-row step grew the shared arenas to {grown >> 20} MiB)."));
+                $"[{Config.Architecture}] a prompt row takes about {_promptBytesPerRow / 1024.0:F0} KiB of compute (a {rows}-row step grew the shared arenas to {grown >> 20} MiB; prompt + MoE stream: {DescribeStepArenas()})."));
         }
 
-        /// <summary>The widest prompt step that ran whole at each sequence count (one ggml_cuda device): its rows and the shared
-        /// arenas' bytes after it (<see cref="PromptRowsWithinRoom"/>).</summary>
-        private Dictionary<int, (int Rows, long Bytes)> _promptStepsRanWhole;
+        /// <summary>The widest prompt step that ran whole at each sequence count: its rows and each device's shared arenas' bytes
+        /// after it (<see cref="StepArenasByDevice"/>, <see cref="PromptRowsWithinRoom"/>).</summary>
+        private Dictionary<int, (int Rows, long[] Bytes)> _promptStepsRanWhole;
 
         /// <summary>A prompt step of <paramref name="rows"/> rows ran whole: noted as the widest at its sequence count.</summary>
         private void NotePromptStepRanWhole(IReadOnlyList<int[]> chunks, int rows)
         {
             if (rows < MinMemoryPromptStepRows) return;
             int sequences = Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows }));
-            long bytes = StepArenaBytesMost();
-            _promptStepsRanWhole ??= new Dictionary<int, (int Rows, long Bytes)>();
+            long[] bytes = StepArenasByDevice();
+            _promptStepsRanWhole ??= new Dictionary<int, (int Rows, long[] Bytes)>();
             if (!_promptStepsRanWhole.TryGetValue(sequences, out var widest) || rows > widest.Rows
-                || (rows == widest.Rows && bytes < widest.Bytes))
+                || (rows == widest.Rows && bytes.Max() < widest.Bytes.Max()))
                 _promptStepsRanWhole[sequences] = (rows, bytes);
         }
 
         /// <summary>Tests: a prompt step that ran whole, as <see cref="NotePromptStepRanWhole"/> notes one from the device.</summary>
         internal void NotePromptStepRanWholeForTests(int rows, int sequences, long bytes)
-            => (_promptStepsRanWhole ??= new Dictionary<int, (int Rows, long Bytes)>())[sequences] = (rows, bytes);
+            => (_promptStepsRanWhole ??= new Dictionary<int, (int Rows, long[] Bytes)>())[sequences] = (rows, [bytes]);
 
         /// <summary>Whether a step of <paramref name="rows"/> rows over <paramref name="sequences"/> sequences is no wider than one
         /// that ran whole (as many rows or more, over as many sequences or more) with arenas the device still has room for: it
@@ -1812,16 +1818,17 @@ namespace TensorSharp.Models
         /// scratch and, from a step over several sequences, their per-sequence scratch: DeepSeek V4.1 on an A40 learned 13.6 MB
         /// a row from four prompts' rounds (3.1 MB from one prompt's 512-row step) and then ran every one-prompt 512-row step in
         /// 256-row rounds, re-reading its streamed experts for each (C=1 text_long 51.8 s against 29-32 s).</summary>
-        private bool FitsAPromptStepThatRan(int rows, int sequences, long room)
+        private bool FitsAPromptStepThatRan(int rows, int sequences, IReadOnlyList<long> rooms)
         {
             if (_promptStepsRanWhole == null) return false;
             foreach (var (count, step) in _promptStepsRanWhole)
-                if (count >= sequences && step.Rows >= rows && step.Bytes <= room) return true;
+                if (count >= sequences && step.Rows >= rows && step.Bytes.Length == rooms.Count
+                    && !step.Bytes.Where((bytes, device) => bytes > rooms[device]).Any()) return true;
             return false;
         }
 
         /// <summary>
-        /// The prompt rows a step may carry on one ggml_cuda device: what <see cref="_promptBytesPerRow"/> fits in its free bytes
+        /// The prompt rows a step may carry on its ggml_cuda devices: what each one's bytes a row (<see cref="PromptRowsThatFit"/>) fit in its free bytes
         /// with the shared arenas a step regrows in place, past the room a new slot leaves (<see cref="SlotHeadroom"/>) and the
         /// bytes reserved on it; int.MaxValue where the step fits, is no prompt step, or nothing was learned. A step past it ran
         /// whole and failed: DeepSeek V4.1 on an A40 (30 of 40 expert layers on the host) asked 4.7 GB for four 512-row
@@ -1840,24 +1847,40 @@ namespace TensorSharp.Models
             // The arenas regrow in place (their bytes come back first); past them a step needs only what a run keeps free
             // (ggml_ops_graph_builder.cpp, kCudaRunFloor). Measured against a new slot's whole room, a 4,096-row step that its
             // existing 2 GB arena held was cut to 2,048-row rounds once pooled slots filled the rest (a 32K prompt 27 s
-            // against 16). On a mesh, the tightest device's room with its own arenas (StepRoomWithArenas).
-            long room;
+            // against 16). On a mesh, each device's room with its own arenas (StepRoomsWithArenas).
+            long[] rooms;
             if (stand)
             {
                 if (GraphCacheDeviceMemoryForTests() is not { Total: > 0 } m) return int.MaxValue;
-                room = m.Free;
+                rooms = [m.Free];
             }
-            else
-            {
-                if (StepRoomWithArenas() is not { Total: > 0 } step) return int.MaxValue;
-                room = step.Room;
-            }
-            room -= PromptRunFloorBytes + GgmlReservedBytes;
+            else if (StepRoomsWithArenas() is { } step) rooms = step;
+            else return int.MaxValue;
             // (The run floor is the native run's own check, cuda_run_has_room: a step that ran beside these arenas runs again.)
-            if (FitsAPromptStepThatRan(rows, Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows })), room + PromptRunFloorBytes))
+            for (int i = 0; i < rooms.Length; i++) rooms[i] -= GgmlReservedBytes;
+            if (FitsAPromptStepThatRan(rows, Math.Max(1, chunks.Count(c => c is { Length: > SmallChunkRows })), rooms))
                 return int.MaxValue;
-            long fits = Math.Max(0, room / _promptBytesPerRow);
+            for (int i = 0; i < rooms.Length; i++) rooms[i] -= PromptRunFloorBytes;
+            long fits = PromptRowsThatFit(rooms, _promptBytesPerRowByDevice, _promptBytesPerRow);
             return rows <= fits ? int.MaxValue : (int)Math.Min(fits, int.MaxValue - 1);
+        }
+
+        /// <summary>
+        /// The prompt rows every device's room holds: each device's own bytes a row (<paramref name="byDevice"/>; a device that
+        /// took none bounds nothing), or <paramref name="most"/>, the largest, on every device where they are not known. The
+        /// largest rate against the tightest room is a bound no device sets where the devices' work differs: DeepSeek V4.1's
+        /// layers from 20 on compute a prompt's last 140 rows only, so of two 24 GB devices split by layers the second took 9 KiB
+        /// a row to the first's 567, had the least room, and cut every 4,096-row step in two (an 8K prompt ran in four passes, not two).
+        /// </summary>
+        internal static long PromptRowsThatFit(IReadOnlyList<long> rooms, IReadOnlyList<long> byDevice, long most)
+        {
+            long fits = long.MaxValue;
+            for (int i = 0; i < rooms.Count; i++)
+            {
+                long perRow = byDevice != null && byDevice.Count == rooms.Count ? byDevice[i] : most;
+                if (perRow > 0) fits = Math.Min(fits, Math.Max(0, rooms[i] / perRow));
+            }
+            return fits;
         }
 
         /// <summary>Prompt arenas given back to decode and verify steps short of room (tests).</summary>
@@ -1908,7 +1931,7 @@ namespace TensorSharp.Models
             PromptStepsNarrowedForRoom++;
             if (GgmlVramLog)
                 Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                    $"[vram-hold] {Config.Architecture} prompt step of {chunks.Sum(c => c?.Length ?? 0)} rows ({sequences} sequence(s)) runs in rounds of {perSequence} rows a sequence: room for {roomRows} rows at {_promptBytesPerRow / 1024} KiB a row."));
+                    $"[vram-hold] {Config.Architecture} prompt step of {chunks.Sum(c => c?.Length ?? 0)} rows ({sequences} sequence(s)) runs in rounds of {perSequence} rows a sequence: room for {roomRows} rows at {_promptBytesPerRow / 1024} KiB a row ({DescribeStepRoom()})."));
             return Math.Min(perSequence, _maxSequenceStepRows);
         }
 
@@ -1929,6 +1952,7 @@ namespace TensorSharp.Models
             long perRow = (long)(most * 1048576.0) / rows;
             if (perRow <= _promptBytesPerRow) return;
             _promptBytesPerRow = perRow;
+            _promptBytesPerRowByDevice = null;
             Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
                 $"[{Config.Architecture}] a prompt row takes about {perRow / 1024.0:F0} KiB of compute (a {rows}-row step asked {most:F0} MiB and found no room)."));
         }

@@ -1830,6 +1830,21 @@ namespace TensorSharp.GGML
                     rows, nUsed, (IntPtr)i, (IntPtr)w, (IntPtr)xp, (IntPtr)o) != 0;
         }
 
+        /// <summary>Test probe of a prompt span's experts through the conveyor's grouped GEMM (tsm::conveyor_*): one layer's routes
+        /// over stacked expert bytes of <paramref name="types"/> (gate, up, down: Q2_0, or IQ2_XXS / IQ2_XS / IQ1_M), the experts
+        /// in <paramref name="passes"/> passes, into <paramref name="output"/> [rows, hidden];
+        /// <paramref name="milliseconds"/>: the passes' accelerator time, the best of <paramref name="repeats"/>. False where the
+        /// kernels do not run (no tensor API) or fail.</summary>
+        public static unsafe bool TsmConveyorProbe(int hidden, int nFf, int nExpert, int[] types, byte[] gate, byte[] up, byte[] down,
+            int rows, int nUsed, int[] ids, float[] weights, float[] x, float swigluLimit, int passes, int repeats, float[] output,
+            out double milliseconds)
+        {
+            fixed (int* t = types) fixed (byte* g = gate) fixed (byte* u = up) fixed (byte* d = down)
+            fixed (int* i = ids) fixed (float* w = weights) fixed (float* xp = x) fixed (float* o = output)
+                return GgmlNative.TSGgml_TsmConveyorProbe(hidden, nFf, nExpert, (IntPtr)t, (IntPtr)g, (IntPtr)u, (IntPtr)d, rows,
+                    nUsed, (IntPtr)i, (IntPtr)w, (IntPtr)xp, swigluLimit, passes, repeats, (IntPtr)o, out milliseconds) != 0;
+        }
+
         /// <summary>Test probe of the fused hyper-connection read on the Metal tensor API (tsm::hc_read_encode): rows of the
         /// residual [rows, nEmbd * hc] through the norm, the down / injection GEMM and the up GEMM with the stream mix, on
         /// weights in ggml's layout and types (<see cref="GgmlType"/> values F32, F16, BF16, Q8_0), into
@@ -2064,6 +2079,56 @@ namespace TensorSharp.GGML
                     releaseSourcePages ? 1 : 0) != 0;
         }
 
+        /// <summary>Rows <paramref name="ids"/> of a host-resident table (its file mapping at <paramref name="table"/>) as F32 into
+        /// <paramref name="rows"/>, [ids, <paramref name="dim"/>]: each distinct row read once, many reads in flight.</summary>
+        public static unsafe void HostTableRows(IntPtr table, long rowBytes, int ggmlType, int dim, ReadOnlySpan<int> ids, Span<float> rows)
+        {
+            if (rows.Length < (long)ids.Length * dim) throw new ArgumentException("The destination is smaller than the rows.", nameof(rows));
+            if (ids.IsEmpty) return;
+            fixed (int* i = ids)
+            fixed (float* r = rows)
+                if (GgmlNative.TSGgml_HostTableRows(table, rowBytes, ggmlType, dim, i, ids.Length, r) == 0)
+                    throw new InvalidOperationException($"Reading a host table's rows failed: {LastNativeError()}");
+        }
+
+        /// <summary>Tests: the graph inputs still being read when their graph started (<see cref="HostTableRead"/>) that were sent while
+        /// it ran, and those it waited for first.</summary>
+        public static unsafe (long Landed, long Waited) LateInputCounters()
+        {
+            long* c = stackalloc long[2];
+            GgmlNative.TSGgml_GraphLateInputCounters(c);
+            return (c[0], c[1]);
+        }
+
+        /// <summary>Pack the first <paramref name="packed"/> of <paramref name="experts"/> (most-routed first, every one the tier's
+        /// fixed slots will not hold) of one host-offloaded layer into page-locked host memory, which then caches the others' reads
+        /// from the model file: the tier registered next for the layer then fills its window from there by DMA, and streams a prompt span's
+        /// other experts from there. The bytes packed, 0 where the backend has no such window (all but ggml_cuda) or the host
+        /// could not lock the memory. <paramref name="profiled"/>: a routing profile chose the tier's fixed experts.</summary>
+        public static unsafe long MoeHostPlacesPack(IntPtr gate, IntPtr up, IntPtr down, long gateBytes, long upBytes,
+            long downBytes, int numExperts, ReadOnlySpan<int> experts, int packed, bool profiled, bool dropSourcePages)
+        {
+            fixed (int* p = experts)
+                return GgmlNative.TSGgml_MoeHostPlacesPack(gate, up, down, gateBytes, upBytes, downBytes, numExperts, p,
+                    experts.Length, packed, profiled ? 1 : 0, dropSourcePages ? 1 : 0);
+        }
+
+        /// <summary>Tests: the pinned windows' prompt staging, bytes a half (negative: the default).</summary>
+        public static void MoePinnedWindowStagingForTests(long halfBytes) => GgmlNative.TSGgml_MoePinnedWindowSetStaging(halfBytes);
+
+        /// <summary>Process totals of the pinned windows: experts copied into window slots, slots whose roles were exchanged,
+        /// prompt spans streamed from the pinned copies, the experts those copied and their bytes, and the experts no pinned copy
+        /// held, read from the model file: for a decode step that waited for them, for spans, and ahead of a decode step
+        /// (<c>AheadRouted</c>: those the step then routed to) and of a span (<c>SpanAheadReads</c>, <c>SpanAheadRouted</c>); and the
+        /// prompt spans whose every route TensorSharp's routed-expert kernels computed (<c>KernelSpans</c>).</summary>
+        public static unsafe (long Fills, long Exchanges, long Spans, long SpanExperts, long SpanBytes, long StepReads, long SpanReads,
+            long AheadReads, long AheadRouted, long SpanAheadReads, long SpanAheadRouted, long KernelSpans) MoePinnedWindowCounters()
+        {
+            long* c = stackalloc long[12];
+            GgmlNative.TSGgml_MoePinnedWindowCounters(c);
+            return (c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]);
+        }
+
         /// <summary>(slot hits, window misses read from disk, routes left to the host) over
         /// every accelerator expert tier.</summary>
         /// <summary>Summed over every tier: slot hits, window reads, steps with routes
@@ -2181,6 +2246,14 @@ namespace TensorSharp.GGML
             fixed (long* p = values)
                 GgmlNative.TSGgml_MoeOffloadCounters(p, values.Length);
             return values;
+        }
+
+        /// <summary>The narrowest prompt span whose experts outside a unified-memory tier's slots the accelerator computes as they
+        /// are read (the prompt conveyor), for experts of these formats and shapes; 0 where it takes none.</summary>
+        public static int MoePromptConveyorRows(int gateType, int upType, int downType, int hidden, int nFf, int nExpert, int nUsed)
+        {
+            try { return GgmlNative.TSGgml_MoePromptConveyorRows(gateType, upType, downType, hidden, nFf, nExpert, nUsed); }
+            catch (EntryPointNotFoundException) { return 0; }
         }
 
         /// <summary>Process totals of the prompt-width cold-route split (TSGgml_MoePromptColdCounters): spans, routes on the
@@ -2306,8 +2379,8 @@ namespace TensorSharp.GGML
             return values;
         }
 
-        /// <summary>Passes whose host-MoE seams queued their transfers through pinned memory instead of waiting on each (a discrete
-        /// ggml_vulkan device; TSGgml_HostMoeSeamIoPasses), process total. -1 where the native library lacks the export.</summary>
+        /// <summary>Passes whose host-MoE seams queued their transfers through pinned memory instead of waiting on each (ggml_cuda,
+        /// a discrete ggml_vulkan device; TSGgml_HostMoeSeamIoPasses), process total. -1 where the native library lacks the export.</summary>
         public static long HostMoeSeamIoPasses()
         {
             try { return GgmlNative.TSGgml_HostMoeSeamIoPasses(); }
@@ -2338,6 +2411,8 @@ namespace TensorSharp.GGML
             /// <summary>A tiered prompt span's whole-stack stream finds its stacks not page-locked (and the load-time locking does
             /// not lock them): the prompt conveyor takes the span.</summary>
             StreamUnpinned = 9,
+            /// <summary>A read of a pinned window's experts from the model file fails: the host computes their routes.</summary>
+            FileRead = 10,
         }
 
         /// <summary>Test seam: the next <paramref name="count"/> checks of <paramref name="fault"/> fail as their allocation or

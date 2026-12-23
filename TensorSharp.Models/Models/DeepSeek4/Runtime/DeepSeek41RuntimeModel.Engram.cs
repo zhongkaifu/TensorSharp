@@ -210,8 +210,27 @@ namespace TensorSharp.Models
                 int got = step.Op(GraphOp.GetRows, step.Weight(_engramWeights[e].Table), idsInput);   // [dim, cols·rows]
                 return step.Reshape(got, (long)columns * dim, rows);
             }
-            return FollowF32(step, TracedThenRun(ReadEngramRows(e, ids), () => ReadEngramRows(e, EngramRows(step, layer, e))),
-                (long)columns * dim, rows);
+            ReadOtherLayersAhead(step, layer, e);
+            float[] now = ReadEngramRows(e, ids);
+            if (MayAdvance(step) && step.TakesLateInputs && _quantWeights.TryGetValue(_engramWeights[e].Table, out QuantizedWeight table))
+                return FollowLate(step, now, () => BeginEngramRows(e, table, EngramRows(step, layer, e)), (long)columns * dim, rows);
+            return FollowF32(step, TracedThenRun(now, () => ReadEngramRows(e, EngramRows(step, layer, e))), (long)columns * dim, rows);
+        }
+
+        /// <summary>Each Engram layer's last read an advanced step began.</summary>
+        private TensorSharp.GGML.HostTableRead[] _engramReads;
+
+        /// <summary>
+        /// Starts reading an advanced step's rows of Engram layer <paramref name="e"/>. The step's inputs are rewritten in order, so
+        /// every Engram layer's read is under way before the step runs, and the graph takes each where it first needs it: a decode
+        /// step had waited for one layer's rows after the other's with the devices idle.
+        /// </summary>
+        private TensorSharp.GGML.HostTableRead BeginEngramRows(int e, QuantizedWeight table, int[] ids)
+        {
+            _engramReads ??= new TensorSharp.GGML.HostTableRead[_engramWeights.Length];
+            _engramReads[e]?.Dispose();
+            return _engramReads[e] = new TensorSharp.GGML.HostTableRead(table.Data, NativeDequant.RowSize(table.GgmlType, table.Ne0),
+                table.GgmlType, (int)_engram.HeadDim, ids);
         }
 
         /// <summary>The table rows of every row of the step for Engram layer <paramref name="e"/> (row-major, columns fastest),
@@ -240,13 +259,104 @@ namespace TensorSharp.Models
             return ids;
         }
 
+        /// <summary>
+        /// Starts reading the rows this step takes from the Engram layers after <paramref name="e"/>, beside the caller's own read:
+        /// they follow from the step's tokens, which this layer's histories already hold (<see cref="ReadEngramRows"/> takes them
+        /// where the rows are the ones the layer asks for). The reads wait on the disk, one layer after the other otherwise.
+        /// </summary>
+        private void ReadOtherLayersAhead(GraphStep step, int layer, int e)
+        {
+            int columns = (int)_engram.HashColumns;
+            for (int other = e + 1; other < _engramWeights.Length; other++)
+            {
+                _engramAhead ??= new (int[], Task<float[]>)?[_engramWeights.Length];
+                if (_engramWeights[other].Table == null || _engramAhead[other] != null) continue;
+                var ids = new int[(long)step.Rows * columns];
+                for (int s = 0; s < step.Sequences; s++)
+                    _engram.HashLayer(other, step.Starts[s], step.Counts[s], ((DeepSeek41State)step.SequenceState(s, layer)).ReadHistory,
+                        ids.AsSpan(step.First[s] * columns, step.Counts[s] * columns));
+                if (_engramWeights[other].FirstRow is long first and not 0)
+                    for (int i = 0; i < ids.Length; i++) ids[i] = checked((int)(ids[i] + first));
+                int read = other;
+                _engramAhead[other] = (ids, Task.Run(() => GatherEngramRows(read, ids)));
+            }
+        }
+
         /// <summary>The last host gather (ids, rows): a replayable step that misses the graph cache is emitted twice.</summary>
         private (int Layer, int[] Ids, float[] Rows) _engramLast;
 
         /// <summary>The table rows <paramref name="ids"/> of Engram layer <paramref name="e"/>, dequantized: [ids, head dim].</summary>
-        private unsafe float[] ReadEngramRows(int e, int[] ids)
+        private float[] ReadEngramRows(int e, int[] ids)
         {
             if (_engramLast.Ids != null && _engramLast.Layer == e && _engramLast.Ids.AsSpan().SequenceEqual(ids)) return _engramLast.Rows;
+            float[] values = null;
+            if (_engramAhead?[e] is { } ahead)
+            {
+                _engramAhead[e] = null;
+                float[] read = ahead.Rows.GetAwaiter().GetResult();
+                if (ahead.Ids.AsSpan().SequenceEqual(ids)) values = read;
+            }
+            values ??= GatherEngramRows(e, ids);
+            _engramLast = (e, ids, values);
+            // The piece after this one: its rows are read while the devices compute this one.
+            if (_engramNext.Tokens != null && Array.FindLastIndex(_engramWeights, w => w.Table != null) == e) ReadNextPieceAhead();
+            return values;
+        }
+
+        /// <summary>The prompt piece announced for after the current one, and its rows being read (by Engram layer).</summary>
+        private (int[] Tokens, int At, int Count) _engramNext;
+        private (int[] Ids, Task<float[]> Rows)?[] _engramAhead;
+
+        protected override void OnNextPromptPiece(int[] tokens, int at, int count)
+            => _engramNext = _engramOnHost && _engramWeights != null && at >= _engram.MaxNgramSize ? (tokens, at, count) : default;
+
+        /// <summary>
+        /// Where prompt steps stream experts from the host, a lone prompt's step is <see cref="PipelinedSoloStepTokens"/> rows (a
+        /// remainder of at most a quarter step joins it), not the scheduler's 4,096: its ring pieces read each other's Engram rows
+        /// ahead, and only its last runs the replay layers (<see cref="RowReplay"/>), 0.4-0.5 s each at every call's end on two A40s.
+        /// </summary>
+        protected override int FamilyPromptStepTokens(int start, int remaining)
+        {
+            if (!PromptStepsStreamHostExperts) return base.FamilyPromptStepTokens(start, remaining);
+            int step = Math.Min(remaining, PipelinedSoloStepTokens);
+            return remaining - step <= PipelinedSoloStepTokens / 4 ? remaining : step;
+        }
+
+        private void ReadNextPieceAhead()
+        {
+            (int[] tokens, int at, int count) = _engramNext;
+            _engramNext = default;
+            _engramAhead ??= new (int[], Task<float[]>)?[_engramWeights.Length];
+            Task previous = Task.CompletedTask;
+            for (int e = 0; e < _engramWeights.Length; e++)
+            {
+                if (_engramWeights[e].Table == null || _engramAhead[e] != null) continue;
+                var ids = new int[checked(count * (int)_engram.HashColumns)];
+                _engram.HashLayer(e, at, count, position => _engram.CompressedId(tokens[position]), ids);
+                if (_engramWeights[e].FirstRow is long first and not 0)
+                    for (int i = 0; i < ids.Length; i++) ids[i] = checked((int)(ids[i] + first));
+                int layer = e;
+                Task<float[]> read = previous.ContinueWith(_ => GatherEngramRows(layer, ids), TaskScheduler.Default);
+                _engramAhead[e] = (ids, read);
+                previous = read;
+            }
+        }
+
+        /// <summary>No read of a table's rows is in flight (the tables' mapping is about to go).</summary>
+        private void DropEngramAhead()
+        {
+            _engramNext = default;
+            if (_engramReads != null)
+                foreach (TensorSharp.GGML.HostTableRead read in _engramReads) read?.Dispose();
+            _engramReads = null;
+            if (_engramAhead == null) return;
+            foreach (var ahead in _engramAhead)
+                ahead?.Rows.ContinueWith(_ => { }, TaskScheduler.Default).Wait();
+            _engramAhead = null;
+        }
+
+        private unsafe float[] GatherEngramRows(int e, int[] ids)
+        {
             int dim = (int)_engram.HeadDim;
             var values = new float[(long)ids.Length * dim];
             if (!_quantWeights.TryGetValue(_engramWeights[e].Table, out QuantizedWeight table))
@@ -258,11 +368,15 @@ namespace TensorSharp.Models
                     using Tensor row = dense.Narrow(0, ids[i], 1);
                     Array.Copy(row.GetElementsAsFloat(dim), 0, values, (long)i * dim, dim);
                 }
-                _engramLast = (e, ids, values);
                 return values;
             }
             int type = table.GgmlType;
             long rowBytes = NativeDequant.RowSize(type, table.Ne0), data = (long)table.Data;
+            if (IsGgmlBackend)
+            {
+                GgmlBasicOps.HostTableRows(table.Data, rowBytes, type, dim, ids, values);
+                return values;
+            }
             fixed (float* dst = values)
             {
                 long at = (long)dst;
@@ -271,7 +385,6 @@ namespace TensorSharp.Models
                 if (ids.Length >= 64) Parallel.For(0, ids.Length, Row);
                 else for (int i = 0; i < ids.Length; i++) Row(i);
             }
-            _engramLast = (e, ids, values);
             return values;
         }
 

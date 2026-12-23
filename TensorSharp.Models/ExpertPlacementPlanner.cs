@@ -162,6 +162,27 @@ namespace TensorSharp.Models
             catch (OverflowException) { allocationFloor = 0; return 0; }
         }
 
+        /// <summary>The experts' bytes a device tier may take: the free memory less the reserves of
+        /// <see cref="PlanCudaDeviceExpertLayers"/>, not cut to whole layers. DeepSeek V4.1 Flash 1214 GSQ-RCO IQ2_XXS (3.3 GB of
+        /// experts a layer) over two 24 GB devices: cut to layers, the tiers left 1.4 and 6.5 GB of them unused.</summary>
+        /// <param name="scratchBytes">The graph scratch kept beside them: <see cref="DeviceScratchBytes"/>, or
+        /// <see cref="ReplayStageScratchBytes"/> for a stage that computes a prompt's last rows only.</param>
+        internal static long TierRoom(long allExpertBytes, long pendingBytes, long freeBytes, long headroomBytes, long scratchBytes = DeviceScratchBytes)
+            => Math.Min(allExpertBytes, Math.Max(0, freeBytes - pendingBytes - headroomBytes - scratchBytes));
+
+        /// <summary>The scratch of a layer split's stage all of whose layers replay rows (StandardDecoderModel.RowReplay: a long
+        /// prompt reaches them as its last rows): its arenas stay a decode step's. DeepSeek V4.1 Flash 1214 over two 24 GB
+        /// devices: after 8K-token prompts the first stage used 2.8 GB more than while decoding, the second (layers 21 to 39,
+        /// replay from layer 20) 0.1 GB, and kept 3.9 GB free. A call the replay does not cut (media rows, every row's logits)
+        /// runs it in narrower steps, as any step that outgrows the free memory.</summary>
+        internal const long ReplayStageScratchBytes = 1L << 30;
+
+        /// <summary>The scratch of a stage whose prompt steps stream a pinned window's experts 4096 rows at a time
+        /// (StandardDecoderModel.StreamedExpertsRingStepRows): the step's graph beside the experts' staging (0.5 GB), their
+        /// routes' rows and a group's own graph. DeepSeek V4.1 Flash 1214 over two 24 GB devices: such a step took 3.9 GB over
+        /// the first stage's decoding footprint and still lacked 0.2, with <see cref="DeviceScratchBytes"/> set aside.</summary>
+        internal const long StreamedStageScratchBytes = 7L << 29;
+
         /// <summary>Trailing whole expert layers that fit CUDA's remaining memory.
         /// When an opt-in expert cache can serve every layer and the complete
         /// model does not fit, all layers use the seam. Insufficient or unsupported

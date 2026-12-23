@@ -110,16 +110,18 @@ internal static class Dsv41PrefillSplitFixture
     /// released 129,280-id vocabulary with the image placeholder at <see cref="ImageToken"/> (ids past the text fixture's 256
     /// have zero embedding and output rows, so their logits are exactly 0 and the text ids' logits are the whole answer), the
     /// visual router biases (<c>blk.N.exp_probs_b_vl.bias</c>, llama.cpp's layout for its mmproj) and the basename / version
-    /// an mmproj pairs with. Everything else is the text fixture's values.</para></summary>
+    /// an mmproj pairs with. Everything else is the text fixture's values.</para>
+    /// <para><paramref name="iqExperts"/> stores the routed experts as the 1214 GSQ-RCO IQ2_XXS files do (gate and up IQ1_M, down
+    /// IQ2_XXS), the types TensorSharp's routed-expert kernels take on ggml_cuda.</para></summary>
     public static string Write(string dir, float outputGain = 1f, bool quantized = true, bool bf16Sparse = false, bool dsparkTarget = false,
-        bool vision = false, int outputGroups = OGroups, Geometry geometry = null)
+        bool vision = false, int outputGroups = OGroups, Geometry geometry = null, bool iqExperts = false)
     {
         geometry ??= Geometry.Default;
         Directory.CreateDirectory(dir);
         geometry ??= Geometry.Default;
         string name = outputGain == 1f ? "deepseek41-prefill-split" : $"deepseek41-prefill-split-gain{outputGain:0.###}";
         string path = System.IO.Path.Combine(dir, name + (quantized ? "" : "-f32") + (vision ? "-vision" : "") + (bf16Sparse ? "-bf16sparse" : "")
-            + (dsparkTarget ? "-dspark" : "") + (outputGroups == OGroups ? "" : $"-g{outputGroups}")
+            + (dsparkTarget ? "-dspark" : "") + (iqExperts ? "-iq" : "") + (outputGroups == OGroups ? "" : $"-g{outputGroups}")
             + (geometry == Geometry.Default ? "" : $"-{geometry.Layers}layers-kv{string.Join("", geometry.KvSources)}") + ".gguf");
         List<Tensor> tensors = Tensors(outputGain, quantized, vision, outputGroups, geometry);
         if (bf16Sparse)
@@ -128,6 +130,14 @@ internal static class Dsv41PrefillSplitFixture
                     || t.Name.EndsWith(".indexer.attn_k.weight", StringComparison.Ordinal) || t.Name.EndsWith(".indexer.attn_q_b.weight", StringComparison.Ordinal)
                     || t.Name.EndsWith(".indexer.proj.weight", StringComparison.Ordinal))
                     t.Type = GgmlType.BF16;
+        if (iqExperts)
+            for (int i = 0; i < tensors.Count; i++)
+                if (tensors[i].Name.EndsWith("_exps.weight", StringComparison.Ordinal))
+                {
+                    bool down = tensors[i].Name.EndsWith(".ffn_down_exps.weight", StringComparison.Ordinal);
+                    int[] dims = Array.ConvertAll(tensors[i].Dims, d => (int)d);
+                    tensors[i] = Blocks(tensors[i].Name, down ? GgmlType.IQ2_XXS : GgmlType.IQ1_M, (down ? outputGain : 1f) / MathF.Sqrt(dims[0]), dims);
+                }
         List<Kv> metadata = Metadata(vision, outputGroups, geometry);
         if (dsparkTarget) metadata.AddRange(Dsv41DflashFixture.TargetMetadata());
         SyntheticGguf.Write(path, metadata, tensors);

@@ -14,6 +14,9 @@ scatter passes) is TensorSharp's, written after Strata's `gr_epi_up` and `gr_nor
 chunk's grouped expert GEMM on the Metal 4 tensor API (`mm_hist`, `mm_scan`, `mm_place`, `mm_clear`, `mm_gather`,
 `mm_gu3`, `mm_down3`, `mm_combine`) with the Q2_0 decode, trimmed to those kernels and their Q2_0 instantiations; the
 kernel bodies are unchanged and its header lists what was left out.
+`kernels/tsm_moe_mm_ragged.metal` is ported from the same file: the grouped GEMM over 16-row subtiles (`mm_gu6`,
+`mm_down6`) with the IQ2_XXS, IQ2_XS and IQ1_M decodes; its header lists the changes. `kernels/tsm_moe_formats.metal`
+instantiates `moe.metal`'s kernels for DeepSeek V4.1 Flash 1214's formats; its IQ1_M decode is TensorSharp's.
 `kernels/tsm_hc_read.metal` (the fused hyper-connection read) is TensorSharp's, after Strata's `gr_norm_h`,
 `gr_epi_down` and `gemm_hc_up` (`metal/kernels/prompt.metal`) and `gemm_f16` (`metal/kernels/dense_mm.metal`), same
 commit and terms: the two GEMM bodies follow Strata's, the norm, the epilogue and the dequantization kernels are
@@ -30,7 +33,11 @@ The rest of this directory is TensorSharp's own code under the repository's BSD-
 `tsm_moe.mm` / `tsm_moe.h` (the plan, the dispatch geometry, the integration with the tiered MoE seams and the
 prompt-width device operations on ggml-metal's command queue), `kernels/tsm_moe_glue.metal` and `tsm_embed.cmake`. Two ideas in `tsm_moe.mm` follow
 Strata's `metal/src/mtl_rt.mm` (same MIT terms): the seams' host turns on a shared event (`run_graph_seg`), and the
-GPU keep-alive, whose spin kernel (`tsm_keepalive`) is Strata's `ka_spin` with its name changed.
+GPU keep-alive, whose spin kernel (`tsm_keepalive`) is Strata's `ka_spin` with its name changed. Three ideas follow
+[Splash](https://github.com/incoai/splash) (Apache License 2.0; no code of its was taken): a decode step's experts that are
+in place run while the missing ones are read (`seams_release_held`), the read-ahead's small pieces that a step's own reads
+overtake (`../ggml_ops_file_batches.cpp`), and a prompt's experts read ahead of the pass that computes them, one layer
+beyond it (`../ggml_ops_moe_prompt_stage.cpp`).
 
 The kernels also read the i-quant grids and block structs of ggml's `ggml-common.h` (MIT), which the build
 prepends from the unmodified upstream checkout in `ExternalProjects/ggml`.

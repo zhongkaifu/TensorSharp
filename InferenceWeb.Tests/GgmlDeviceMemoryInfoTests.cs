@@ -31,12 +31,27 @@ public sealed class GgmlDeviceMemoryInfoTests
     [GgmlFact(BackendType.GgmlCuda)]
     public void CudaRoomFollowsTheDevicesAllocations() => RoomFollowsAllocations(GgmlBackendType.Cuda);
 
-    private void RoomFollowsAllocations(GgmlBackendType type)
+    /// <summary>The second device reads its own memory. Two MIG instances of one GPU share its PCI bus id, by which the reading
+    /// had found the first one for both.</summary>
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
+    public void TheSecondCudaDevicesRoomFollowsItsOwnAllocations()
+    {
+        try
+        {
+            RoomFollowsAllocations(GgmlBackendType.Cuda, device: 1);
+        }
+        finally
+        {
+            _ = new GgmlContext([0], GgmlBackendType.Cuda);   // the later tests' device
+        }
+    }
+
+    private void RoomFollowsAllocations(GgmlBackendType type, int device = 0)
     {
         const long MiB = 1L << 20, Bytes = 1L << 30;
         // Other work on the device (another process) moves the reading between two queries; a GiB is far past it.
         const long Slack = 96 * MiB;
-        _ = new GgmlContext([0], type);
+        _ = new GgmlContext([device], type);
         Assert.True(GgmlBasicOps.TryGetDeviceMemoryInfo(out long free0, out long total), $"{type}: no device memory reading");
         Assert.True(total > 0 && free0 >= 0 && free0 <= total, $"{type}: free {free0 / MiB} MiB of {total / MiB} MiB");
         Assert.True(GgmlBasicOps.TryGetDeviceMemoryInfo(0, out long rankFree, out long rankTotal), $"{type}: rank 0 gave no reading");

@@ -1409,7 +1409,7 @@ namespace TensorSharp.Models
             // recorded length as the count of keys past the floor.
             if (r.CaptureFailed || DecodeCaptureDisabled || r.Floor > 0 || AnyFloor(r.Floors) || GraphExecutor is not IDecodeCaptureExecutor recorder
                 || slots.Length > recorder.MaxRecordedSequences
-                || cached.Plan is not IGraphTensorOutputs keep || (_expertHost != null && !GraphExecutor.Capabilities.RecordsHostExperts))
+                || cached.Plan is not IGraphTensorOutputs keep || (_expertHosts != null && !GraphExecutor.Capabilities.RecordsHostExperts))
                 return false;   // (a step whose host experts read the routes back mid-step cannot be recorded)
             if (r.Step.SlidingFloorInWindow)
             {
@@ -3865,7 +3865,7 @@ namespace TensorSharp.Models
             RankedReplay r = _rankedReplays[stage];
             GraphStep[] steps = r.Steps;
             if (r.CaptureFailed || DecodeCaptureDisabled || slots.Length > runner.MaxRecordedSequences
-                || (_expertHost != null && !runner.Capabilities.RecordsHostExperts))
+                || (_expertHosts != null && !runner.Capabilities.RecordsHostExperts))
                 return Skip(r.CaptureFailed ? "its recording failed" : DecodeCaptureDisabled ? "recording is off"
                     : slots.Length > runner.MaxRecordedSequences ? $"{slots.Length} sequences, the ranks record {runner.MaxRecordedSequences}"
                     : "host experts read their routes mid-step");
@@ -5413,7 +5413,7 @@ namespace TensorSharp.Models
             // the routed experts (the Qwen3.8 engines' forked shared-expert stream), emitted first so it can start first.
             int shared = -1;
             bool cudaOverlap = false;
-            if (HasWeight(p + "ffn_gate_shexp.weight"))
+            if (HasWeight(p + "ffn_gate_shexp.weight") && (step.ShardRank <= 0 || !SharedExpertOnOneRank(layer)))
             {
                 string gateWeight = p + "ffn_gate_shexp.weight", upWeight = p + "ffn_up_shexp.weight", downWeight = p + "ffn_down_shexp.weight";
                 float sharedLimit = SharedExpertSwigluLimit(layer);
@@ -6778,6 +6778,13 @@ namespace TensorSharp.Models
                     default: throw new InvalidOperationException($"node {node} is not an I32/I64 input of this step that holds {values.Length} values.");
                 }
             }
+
+            /// <summary>The next run takes <paramref name="node"/>'s values from <paramref name="read"/>, which may still be reading them
+            /// (<see cref="TensorSharp.GGML.HostTableRead"/>, a GGML plan of one device: <see cref="TakesLateInputs"/>).</summary>
+            internal void BindLate(int node, TensorSharp.GGML.HostTableRead read) => _inputHandles[_inputs.LastIndexOf(node)] = read;
+
+            /// <summary>Whether this step's plan takes inputs that are still being read when it starts (<see cref="BindLate"/>).</summary>
+            internal bool TakesLateInputs => Rank < 0 && _m.IsGgmlBackend;
 
             private readonly List<InputMeta> _inputMeta = new();
 

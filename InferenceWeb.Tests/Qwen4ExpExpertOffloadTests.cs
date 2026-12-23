@@ -219,6 +219,238 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
                 $"step {i}: the event seams changed the logits ({(hostHalf ? "half the experts on the host" : "every route held")})");
     }
 
+    /// <summary>
+    /// The pinned window (ggml_ops_moe_pinned_window.cpp): the experts outside a tier's fixed slots packed into page-locked host
+    /// memory, a step's missed ones copied into window slots, a prompt-width span's streamed from there. The device
+    /// computes every route, so the answers are its own but for the order a row's routes are summed in, whatever the slots hold:
+    /// a wide window, one a step overflows (the rest streamed), staging of one expert a half (every group boundary), slots
+    /// exchanging roles over a long decode, the next layer's predicted experts copied ahead on a second stream. Two runs of one
+    /// configuration are the same bits: no step reads a slot or a place before the copy it waits for.
+    /// </summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PinnedWindow_ComputesEveryRouteOnTheDevice_Cuda()
+    {
+        int[] steps = Enumerable.Range(0, 48).Select(i => (i * 29 + 5) % 250).ToArray();
+        float[][] device = Run(BackendType.GgmlCuda, () => { }, LongPrompt, steps, null, null);
+        var failures = new List<string>();
+        float[][] Pinned(string label, int fixedSlots, int window, bool adapt, long half, bool wantExchange = false, bool ahead = false,
+            int places = int.MaxValue)
+        {
+            using var env = new NativeEnvScope();
+            env.Set("TS_MOE_TIER_ADAPT", adapt ? "1" : "0");
+            env.Set("TS_MOE_TIER_PREFETCH", ahead ? "6" : "0");
+            GgmlBasicOps.MoePinnedWindowStagingForTests(half);
+            try
+            {
+                var before = GgmlBasicOps.MoePinnedWindowCounters();
+                var readsBefore = GgmlBasicOps.MoeTierPrefetchStats();
+                float[][] rows = Run(BackendType.GgmlCuda, MoeCpuOffloadConfig.SetAllLayers, LongPrompt, steps, model =>
+                {
+                    Assert.Equal(8, model.RegisterExpertTiersForTests(fixedSlots, window, places));
+                    Assert.True(model.HasPinnedExpertsForTests, "no layer's experts were packed into page-locked memory");
+                }, null);
+                var after = GgmlBasicOps.MoePinnedWindowCounters();
+                var reads = GgmlBasicOps.MoeTierPrefetchStats();
+                double worst = rows.Zip(device, (a, b) => RelativeError(a, b)).Max();
+                _output.WriteLine($"{label}: {reads.Reads - readsBefore.Reads} experts read ahead ({reads.Hits - readsBefore.Hits} routed), {after.Fills - before.Fills} window fills, {after.Exchanges - before.Exchanges} exchanges, " +
+                    $"{after.Spans - before.Spans} spans streamed ({after.SpanExperts - before.SpanExperts} experts); from the file {after.StepReads - before.StepReads} experts for steps, " +
+                    $"{after.SpanReads - before.SpanReads} for spans, {after.AheadReads - before.AheadReads} ahead ({after.AheadRouted - before.AheadRouted} routed), {after.SpanAheadReads - before.SpanAheadReads} ahead of spans ({after.SpanAheadRouted - before.SpanAheadRouted} routed); worst {worst:E3} from the device's experts");
+                bool spills = places < Qwen4ExpSyntheticModelBuilder.Experts - fixedSlots;
+                if (after.StepReads > before.StepReads != spills || after.SpanReads > before.SpanReads != spills)
+                    failures.Add($"{label}: {after.StepReads - before.StepReads} and {after.SpanReads - before.SpanReads} experts read from the file");
+                if (after.AheadReads > before.AheadReads != (spills && ahead) || after.AheadRouted > before.AheadRouted != (spills && ahead))
+                    failures.Add($"{label}: {after.AheadReads - before.AheadReads} experts read ahead from the file, {after.AheadRouted - before.AheadRouted} routed");
+                if (after.SpanAheadReads > before.SpanAheadReads != (spills && ahead) || after.SpanAheadRouted > before.SpanAheadRouted != (spills && ahead))
+                    failures.Add($"{label}: {after.SpanAheadReads - before.SpanAheadReads} experts read ahead of a span, {after.SpanAheadRouted - before.SpanAheadRouted} routed");
+                // (Slots for every expert are filled at the load.)
+                bool misses = fixedSlots + window < Qwen4ExpSyntheticModelBuilder.Experts;
+                if (reads.Reads > readsBefore.Reads != (ahead && misses)) failures.Add($"{label}: {reads.Reads - readsBefore.Reads} experts read ahead");
+                if (after.Fills > before.Fills != misses) failures.Add($"{label}: {after.Fills - before.Fills} experts copied into the window");
+                if (after.Spans > before.Spans != misses) failures.Add($"{label}: {after.Spans - before.Spans} spans streamed");
+                if (wantExchange ? after.Exchanges == before.Exchanges : !adapt && after.Exchanges != before.Exchanges)
+                    failures.Add($"{label}: {after.Exchanges - before.Exchanges} exchanges");
+                if (!(worst <= Bound(BackendType.GgmlCuda))) failures.Add($"{label}: {worst:E3} from the device's experts");
+                return rows;
+            }
+            finally { GgmlBasicOps.MoePinnedWindowStagingForTests(-1); }
+        }
+        float[][] wide = Pinned("window for every expert", 4, 12, adapt: false, -1);
+        float[][] narrow = Pinned("narrow window", 2, 4, adapt: false, -1);
+        float[][] again = Pinned("narrow window, again", 2, 4, adapt: false, -1);
+        Pinned("one expert a group", 2, 4, adapt: false, 1);
+        float[][] exchanged = Pinned("exchanging roles", 4, 4, adapt: true, -1, wantExchange: true);
+        float[][] exchangedAgain = Pinned("exchanging roles, again", 4, 4, adapt: true, -1, wantExchange: true);
+        float[][] ahead = Pinned("reading ahead", 4, 4, adapt: true, -1, wantExchange: true, ahead: true);
+        float[][] aheadAgain = Pinned("reading ahead, again", 4, 4, adapt: true, -1, wantExchange: true, ahead: true);
+        // Copies for fewer experts than the fixed slots leave: the others are read from the file, for a step into the place used
+        // longest ago, for a span through staging (in one group, and an expert at a time).
+        float[][] fromFile = Pinned("experts in the file", 2, 4, adapt: false, -1, places: 8);
+        Pinned("experts in the file, one expert a group", 2, 4, adapt: false, 1, places: 8);
+        float[][] fromFileTraded = Pinned("experts in the file, exchanging roles and reading ahead", 4, 4, adapt: true, -1, wantExchange: true, ahead: true, places: 8);
+        float[][] fromFileOneAhead = Pinned("experts in the file, one expert a group and reading ahead", 2, 4, adapt: false, 1, ahead: true, places: 8);
+        float[][] fromFileAgain = Pinned("experts in the file, exchanging roles and reading ahead, again", 4, 4, adapt: true, -1, wantExchange: true, ahead: true, places: 8);
+        // (The prompt: a step's read-ahead changes which window slots its experts take, not what they compute.)
+        if (!fromFileOneAhead[0].AsSpan().SequenceEqual(narrow[0])) failures.Add("experts in the file, reading ahead of spans: the prompt's row differs");
+        for (int i = 0; i < narrow.Length; i++)
+        {
+            // Where an expert's copy came from is no part of the arithmetic.
+            if (!narrow[i].AsSpan().SequenceEqual(fromFile[i])) failures.Add($"experts in the file: row {i} differs from the same window with a copy of each");
+            if (!fromFileTraded[i].AsSpan().SequenceEqual(fromFileAgain[i])) failures.Add($"experts in the file, exchanging roles: row {i} differs between two runs");
+            if (!ahead[i].AsSpan().SequenceEqual(aheadAgain[i])) failures.Add($"reading ahead: row {i} differs between two runs");
+            if (!narrow[i].AsSpan().SequenceEqual(again[i])) failures.Add($"narrow window: row {i} differs between two runs");
+            if (!exchanged[i].AsSpan().SequenceEqual(exchangedAgain[i])) failures.Add($"exchanging roles: row {i} differs between two runs");
+        }
+        Assert.Equal(device.Length, wide.Length);
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+    }
+
+    /// <summary>Decode steps exchange roles, not only prompt spans: a 40-row prompt promotes at most one expert a layer
+    /// (kPromotionsDecode, under kHeatPromptRows), so what comes on top of that is the 48 steps'. A decode graph asks for 8-bit
+    /// activations on FP4 products whatever its weights are, and the segment took that for FP4 experts: no decode step of any
+    /// model traded an expert or left its result on the device.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PinnedWindow_DecodeStepsExchangeRoles_Cuda()
+    {
+        int[] steps = Enumerable.Range(0, 48).Select(i => (i * 29 + 5) % 250).ToArray();
+        float[][] device = Run(BackendType.GgmlCuda, () => { }, Prompt, steps, null, null);
+        using var env = new NativeEnvScope();
+        env.Set("TS_MOE_TIER_ADAPT", "1");
+        env.Set("TS_MOE_TIER_PREFETCH", "0");
+        var before = GgmlBasicOps.MoePinnedWindowCounters();
+        int layers = 0;
+        float[][] rows = Run(BackendType.GgmlCuda, MoeCpuOffloadConfig.SetAllLayers, Prompt, steps, model =>
+        {
+            layers = model.RegisterExpertTiersForTests(4, 4);
+            Assert.True(model.HasPinnedExpertsForTests, "no layer's experts were packed into page-locked memory");
+        }, null);
+        var after = GgmlBasicOps.MoePinnedWindowCounters();
+        long exchanges = after.Exchanges - before.Exchanges;
+        double worst = rows.Zip(device, (a, b) => RelativeError(a, b)).Max();
+        _output.WriteLine($"{exchanges} exchanges over {layers} layers and {steps.Length} steps, {after.Fills - before.Fills} window fills; worst {worst:E3} from the device's experts");
+        Assert.True(exchanges > layers, $"{exchanges} exchanges: no more than the prompt's own ({layers} layers)");
+        Assert.True(worst <= Bound(BackendType.GgmlCuda), $"{worst:E3} from the device's experts");
+    }
+
+    /// <summary>A span the device lacks the memory for (one group graph's allocation fails) starts over in groups half as large
+    /// and is still the device's: every layer's span streamed, the answers the device's.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void PinnedWindow_ASpanShortOfMemoryTakesSmallerGroups_Cuda()
+    {
+        float[][] device = Run(BackendType.GgmlCuda, () => { }, LongPrompt);
+        (long Spans, float[][] Rows) Answer(int faults)
+        {
+            GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamAllocation, faults);
+            try
+            {
+                var before = GgmlBasicOps.MoePinnedWindowCounters();
+                float[][] rows = Run(BackendType.GgmlCuda, MoeCpuOffloadConfig.SetAllLayers, LongPrompt, model => Assert.Equal(8, model.RegisterExpertTiersForTests(2, 4)));
+                return (GgmlBasicOps.MoePinnedWindowCounters().Spans - before.Spans, rows);
+            }
+            finally { GgmlBasicOps.HostMoeInjectSeamFaults(GgmlBasicOps.HostMoeSeamFault.StreamAllocation, 0); }
+        }
+        var room = Answer(0);
+        var shortOnce = Answer(1);
+        _output.WriteLine($"{room.Spans} spans streamed with room, {shortOnce.Spans} when one allocation failed");
+        Assert.True(room.Spans > 0, "no span streamed");
+        Assert.Equal(room.Spans, shortOnce.Spans);
+        AssertClose("a span short of memory", shortOnce.Rows, device, Bound(BackendType.GgmlCuda));
+    }
+
+    /// <summary>A prompt span of IQ1_M / IQ2 experts on TensorSharp's routed-expert kernels (tsg_routed_ffn.h) instead of ggml-cuda's
+    /// products of a stack (TS_GGML_CUDA_ROUTED_FFN=0): every layer's span runs there, slots' routes and streamed ones, and answers
+    /// as the device's own experts do. A route's result does not depend on those beside it and a row's are added in one order, so
+    /// the groups a span is split into (an expert at a time; halved when the device is short of memory once) and where its experts
+    /// came from (the file) change no bit. Without the memory for the kernels at all the layer's span runs untiered.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData("IQ1_M", "IQ1_M")]
+    [InlineData("IQ1_M", "IQ2_XXS")]
+    [InlineData("IQ2_XXS", "IQ2_XS")]
+    public void PinnedWindow_RoutedKernelsAnswerAsTheDevice_Cuda(string gateUp, string down)
+    {
+        const GgmlBasicOps.HostMoeSeamFault streamFault = GgmlBasicOps.HostMoeSeamFault.StreamAllocation;
+        // The kernels take widths of whole 256-value blocks.
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, $"{gateUp}-{down}.gguf"), 16, expertFf: 256,
+            expertGateUpType: Enum.Parse<SyntheticGguf.GgmlType>(gateUp), expertDownType: Enum.Parse<SyntheticGguf.GgmlType>(down));
+        float[][] device = Run(BackendType.GgmlCuda, () => { }, LongPrompt, Steps, null, null, path);
+        var failures = new List<string>();
+        float[][] Answer(string label, int wantSpans, int wantKernelSpans, string kernels = "1", int fixedSlots = 2, int window = 4,
+            long half = -1, int places = int.MaxValue, GgmlBasicOps.HostMoeSeamFault fault = streamFault, int faults = 0)
+        {
+            using var env = new NativeEnvScope();
+            env.Set("TS_GGML_CUDA_ROUTED_FFN", kernels);
+            env.Set("TS_MOE_TIER_ADAPT", "0");
+            env.Set("TS_MOE_TIER_PREFETCH", "0");
+            GgmlBasicOps.MoePinnedWindowStagingForTests(half);
+            GgmlBasicOps.HostMoeInjectSeamFaults(fault, faults);
+            try
+            {
+                var before = GgmlBasicOps.MoePinnedWindowCounters();
+                float[][] rows = Run(BackendType.GgmlCuda, MoeCpuOffloadConfig.SetAllLayers, LongPrompt, Steps, model =>
+                {
+                    Assert.Equal(8, model.RegisterExpertTiersForTests(fixedSlots, window, places));
+                    Assert.True(model.HasPinnedExpertsForTests, "no layer's experts were packed into page-locked memory");
+                }, null, path);
+                var after = GgmlBasicOps.MoePinnedWindowCounters();
+                long spans = after.Spans - before.Spans, kernelSpans = after.KernelSpans - before.KernelSpans;
+                double worst = rows.Zip(device, (a, b) => RelativeError(a, b)).Max();
+                _output.WriteLine($"{gateUp}/{down}, {label}: {spans} spans streamed, {kernelSpans} on the kernels; worst {worst:E3} from the device's experts");
+                if (spans != wantSpans || kernelSpans != wantKernelSpans)
+                    failures.Add($"{label}: {spans} spans streamed (not {wantSpans}), {kernelSpans} on the kernels (not {wantKernelSpans})");
+                if (!(worst <= Bound(BackendType.GgmlCuda))) failures.Add($"{label}: {worst:E3} from the device's experts");
+                return rows;
+            }
+            finally
+            {
+                GgmlBasicOps.HostMoeInjectSeamFaults(fault, 0);
+                GgmlBasicOps.MoePinnedWindowStagingForTests(-1);
+            }
+        }
+        float[][] kernel = Answer("the kernels", 8, 8);
+        Answer("ggml's products", 8, 0, kernels: "0");
+        Answer("the kernels, a slot for every expert", 0, 8, fixedSlots: 4, window: 12);
+        foreach (var (label, rows) in new[]
+        {
+            ("again", Answer("the kernels, again", 8, 8)),
+            ("one expert a group", Answer("the kernels, one expert a group", 8, 8, half: 1)),
+            ("experts in the file", Answer("the kernels, experts in the file", 8, 8, places: 8)),
+            ("short of memory once", Answer("the kernels, short of memory once", 8, 8, faults: 1)),
+        })
+            for (int i = 0; i < kernel.Length; i++)
+                if (!rows[i].AsSpan().SequenceEqual(kernel[i])) failures.Add($"{label}: row {i} differs");
+        Answer("no memory for the kernels", 0, 0, faults: int.MaxValue);
+        Answer("no staging", 0, 0, fault: GgmlBasicOps.HostMoeSeamFault.StagingAllocation, faults: int.MaxValue);
+        Assert.True(failures.Count == 0, $"{gateUp}/{down}: " + string.Join("; ", failures));
+    }
+
+    /// <summary>Without page-locked memory (the PinnedUnavailable fault) a tier keeps its fixed slots and the host computes the
+    /// rest, and a span whose device staging is not allocated (StagingAllocation) falls back to the host for its routes past the
+    /// window, and so does the host where an expert cannot be read from the file (FileRead): all answer within the host
+    /// arithmetic's bound.</summary>
+    [GgmlTheory(BackendType.GgmlCuda)]
+    [InlineData(GgmlBasicOps.HostMoeSeamFault.FileRead)]
+    [InlineData(GgmlBasicOps.HostMoeSeamFault.PinnedUnavailable)]
+    [InlineData(GgmlBasicOps.HostMoeSeamFault.StagingAllocation)]
+    [InlineData(GgmlBasicOps.HostMoeSeamFault.StreamAllocation)]
+    public void PinnedWindow_FallsBackToTheHost_Cuda(GgmlBasicOps.HostMoeSeamFault fault)
+    {
+        float[][] device = Run(BackendType.GgmlCuda, () => { }, LongPrompt);
+        GgmlBasicOps.HostMoeInjectSeamFaults(fault, int.MaxValue);
+        try
+        {
+            float[][] rows = Run(BackendType.GgmlCuda, MoeCpuOffloadConfig.SetAllLayers, LongPrompt, model =>
+            {
+                Assert.Equal(8, model.RegisterExpertTiersForTests(4, 4, fault == GgmlBasicOps.HostMoeSeamFault.FileRead ? 8 : int.MaxValue));
+                Assert.Equal(fault != GgmlBasicOps.HostMoeSeamFault.PinnedUnavailable, model.HasPinnedExpertsForTests);
+            });
+            AssertClose($"pinned window under {fault}", rows, device, Bound(BackendType.GgmlCuda));
+        }
+        finally
+        {
+            GgmlBasicOps.HostMoeInjectSeamFaults(fault, 0);
+            GgmlBasicOps.MoePinnedWindowStagingForTests(-1);
+        }
+    }
+
     /// <summary>The route tail skip (Strata's STRATA_ROUTE_TAIL_SKIP, on by default at rank 7): a decode step does not
     /// read or compute a missed expert that every row routes only at a low rank. The fixture routes 4 experts a token,
     /// so the test lowers the rank to 2. With a window too small for the routes, decode steps skip some (the counter)
@@ -693,10 +925,14 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     /// <summary>Strata's read-ahead: at each seam the next layer's router, applied to this layer's FFN input, names
     /// the experts the next tier will likely miss, and they are read into its window while the accelerator works. A
     /// slot holds the expert's bytes wherever it came from, so with the route tail skip off (it decides on what the
-    /// slots hold) decoding answers as without the read-ahead; the counters show it read and was used.</summary>
-    [GgmlFact(BackendType.GgmlMetal)]
-    public void TieredExperts_ReadAhead_AnswersAsWithout_Metal()
+    /// slots hold) decoding answers as without the read-ahead; the counters show it read and was used. Both ways a tier
+    /// computes its routes on ggml_metal: Strata's tier kernels, and ggml's MUL_MAT_ID (the formats those do not take).</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("1")]
+    [InlineData("0")]
+    public void TieredExperts_ReadAhead_AnswersAsWithout_Metal(string tierKernels)
     {
+        _nativeEnv.Set("TS_METAL_MOE", tierKernels);
         _nativeEnv.Set("TS_MOE_ROUTE_TAIL_SKIP", "0");
         Action<ModelBase> smallTier = model =>
         {
@@ -1071,15 +1307,7 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
     {
         // Written afresh for every load: a load merges its own routing into the profile at dispose, and a profile that moved
         // would move the next load's tiers (and with them the decode rows' arithmetic).
-        string profile = Path.Combine(_dir, "tiered-plan-profile.json");
-        {
-            var p = new MoeRoutingProfile("qwen4exp-fixture", Qwen4ExpSyntheticModelBuilder.Layers, Qwen4ExpSyntheticModelBuilder.Experts);
-            var counts = Enumerable.Range(0, Qwen4ExpSyntheticModelBuilder.Experts).Select(e => (ulong)(2500 - 100 * e)).ToArray();
-            for (int l = 0; l < Qwen4ExpSyntheticModelBuilder.Layers; l++) p.Add(l, counts);
-            File.Delete(profile);
-            Assert.True(p.TrySave(profile));
-        }
-        _env.Set("TENSORSHARP_MOE_PROFILE", profile);
+        UseTieredPlanProfile();
         StandardDecoderModel.PlanResidentExpertLayersForTests.Value = Qwen4ExpSyntheticModelBuilder.Layers / 2;
         StandardDecoderModel.TierStreamLockReserveForTests.Value = reserve;
         using var env = new NativeEnvScope();
@@ -1108,6 +1336,107 @@ public sealed class Qwen4ExpExpertOffloadTests : IDisposable
             StandardDecoderModel.TierStreamLockReserveForTests.Value = null;
             _env.Set("TENSORSHARP_MOE_PROFILE", null);
         }
+    }
+
+    /// <summary>Every layer 28,000 routes, expert e 2,500 - 100 e of them, as the profile the next load reads.</summary>
+    private void UseTieredPlanProfile()
+    {
+        string profile = Path.Combine(_dir, "tiered-plan-profile.json");
+        var p = new MoeRoutingProfile("qwen4exp-fixture", Qwen4ExpSyntheticModelBuilder.Layers, Qwen4ExpSyntheticModelBuilder.Experts);
+        var counts = Enumerable.Range(0, Qwen4ExpSyntheticModelBuilder.Experts).Select(e => (ulong)(2500 - 100 * e)).ToArray();
+        for (int l = 0; l < Qwen4ExpSyntheticModelBuilder.Layers; l++) p.Add(l, counts);
+        File.Delete(profile);
+        Assert.True(p.TrySave(profile));
+        _env.Set("TENSORSHARP_MOE_PROFILE", profile);
+    }
+
+    /// <summary>
+    /// The experts an automatic plan places in a layer's device tier are the ones the expert host leaves to the device. The
+    /// plan's field was renamed in 9c353afc4 while the host kept reading another, always null: on direct CUDA the tiers took
+    /// their device memory and every route still ran on the host. Over two stages too, each with its own host and tier.
+    /// </summary>
+    [CudaFact]
+    public void PlannedTiersReachTheExpertHost_DirectCuda() => PlannedTiersReachTheExpertHost(1);
+
+    [MultiCudaFact(2)]
+    public void PlannedTiersReachTheExpertHostOfEveryStage_DirectCuda() => PlannedTiersReachTheExpertHost(2);
+
+    private void PlannedTiersReachTheExpertHost(int stages)
+    {
+        int layers = Qwen4ExpSyntheticModelBuilder.Layers, experts = Qwen4ExpSyntheticModelBuilder.Experts;
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "qwen4exp.gguf"), 16);
+        (float[][] Rows, long HostRoutes) Load(bool tiers)
+        {
+            UseTieredPlanProfile();
+            _env.Set("TS_MOE_HOT_TIER", tiers ? "1" : "0");
+            StandardDecoderModel.PlanResidentExpertLayersForTests.Value = layers / stages / 2;
+            try
+            {
+                using var model = new Qwen4ExpRuntimeModel(path, BackendType.Cuda, layerSplitDegree: stages);
+                model.RouteTailSkipForTests = (0, 100);
+                Assert.Contains(true, model.ExpertOnHostForTests);
+                if (tiers)
+                    for (int l = 0; l < layers; l++)
+                    {
+                        int[] tier = model.PlannedTierForTests(l);
+                        Assert.True(tier is { Length: > 0 } && tier.Length < experts, $"layer {l}: no tier planned");
+                        for (int e = 0; e < experts; e++)
+                            Assert.True(model.ExpertHostForTests(l).IsResident(l, e) == tier.Contains(e), $"layer {l}, expert {e}: the host and the plan differ");
+                    }
+                var rows = new List<float[]> { (float[])model.ForwardRefill(Prompt).Clone() };
+                foreach (int t in Steps) rows.Add((float[])model.Forward(new[] { t }).Clone());
+                return (rows.ToArray(), model.ExpertHostCountsForTests.HostRoutes);
+            }
+            finally
+            {
+                StandardDecoderModel.PlanResidentExpertLayersForTests.Value = null;
+                _env.Set("TS_MOE_HOT_TIER", null);
+                _env.Set("TENSORSHARP_MOE_PROFILE", null);
+            }
+        }
+        (float[][] tiered, long tieredRoutes) = Load(true);
+        (float[][] whole, long wholeRoutes) = Load(false);
+        _output.WriteLine($"{stages} stage(s): {tieredRoutes} host routes beside the tiers, {wholeRoutes} with half the layers' experts on the host");
+        AssertClose("planned tiers against whole layers", tiered, whole, Bound(BackendType.GgmlCuda));
+    }
+
+    /// <summary>A layer split's stages on ggml_cuda plan their tiers as one device does (before, a layer split never took one and
+    /// recorded no routing): every layer at a host seam beside its own device's tier, and a load without a profile records one
+    /// that covers both stages.</summary>
+    [GgmlFact(BackendType.GgmlCuda, Devices = 2)]
+    public void StagesPlanTheirTiers_Cuda()
+    {
+        int layers = Qwen4ExpSyntheticModelBuilder.Layers;
+        string path = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "qwen4exp.gguf"), 16);
+        (float[][] Rows, long Hits, int Tiered) Load(Action<Qwen4ExpRuntimeModel>? done = null)
+        {
+            StandardDecoderModel.PlanResidentExpertLayersForTests.Value = layers / 4;
+            try
+            {
+                using var model = new Qwen4ExpRuntimeModel(path, BackendType.GgmlCuda, layerSplitDegree: 2);
+                int tiered = Enumerable.Range(0, layers).Count(l => model.PlannedTierForTests(l) is { Length: > 0 });
+                long before = GgmlBasicOps.MoeOffloadCounters()[0];
+                var rows = new List<float[]> { (float[])model.ForwardRefill(Prompt).Clone() };
+                foreach (int t in Steps) rows.Add((float[])model.Forward(new[] { t }).Clone());
+                done?.Invoke(model);
+                return (rows.ToArray(), GgmlBasicOps.MoeOffloadCounters()[0] - before, tiered);
+            }
+            finally { StandardDecoderModel.PlanResidentExpertLayersForTests.Value = null; }
+        }
+        string recorded = Path.Combine(_dir, "recorded-profile.json");
+        _env.Set("TENSORSHARP_MOE_PROFILE", recorded);
+        var recording = Load();
+        Assert.Equal(0, recording.Tiered);
+        MoeRoutingProfile? profile = MoeRoutingProfile.TryLoad(recorded, "qwen4exp-fixture", layers, Qwen4ExpSyntheticModelBuilder.Experts);
+        Assert.NotNull(profile);
+        for (int l = 0; l < layers; l++) Assert.True(profile!.Counts(l).ToArray().Sum(c => (long)c) > 0, $"layer {l}'s routing was not recorded");
+        UseTieredPlanProfile();
+        var tiered = Load();
+        _env.Set("TENSORSHARP_MOE_PROFILE", null);
+        _output.WriteLine($"{tiered.Tiered} of {layers} layers tiered, {tiered.Hits} routes served by the tiers");
+        Assert.Equal(layers, tiered.Tiered);
+        Assert.True(tiered.Hits > 0, "no route was served by a tier");
+        AssertClose("two stages' tiers against whole layers", tiered.Rows, recording.Rows, Bound(BackendType.GgmlCuda));
     }
 
     private static string Describe(TieredPlanRun r) =>

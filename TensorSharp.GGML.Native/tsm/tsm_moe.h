@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 struct ggml_tensor;
 struct ggml_backend;
@@ -44,11 +45,13 @@ namespace tsm
     // wakes, reads the routes, encodes the held routes and the next segment and commits them. Here the segments are
     // enqueued ahead and each seam is a command buffer of its own on ggml-metal's queue:
     //
-    //   xprep (reads moe_in: hazard tracking orders it after the segment) | signal A | wait B | moe_gu, moe_down
-    //   (grids from the plan) | combine (writes `out`, which the next segment reads: orders it after)
+    //   xprep (reads moe_in: hazard tracking orders it after the segment) | signal A | wait B | moe_gu, moe_down over
+    //   the routes the slots hold | wait C | the same over the rest | combine (writes `out`, which the next segment
+    //   reads: orders it after)
     //
-    // The host spins until A, reads the routes, computes the ones no slot holds into moe_out, writes the plan and
-    // signals B. Same kernels, same order, same buffers as moe_encode: bit-identical.
+    // The host spins until A, reads the routes, writes the plan of the ones it can compute now and signals B; it waits
+    // for the experts being read, computes the routes no slot holds into moe_out, plans the rest and signals C. Same
+    // kernels, and the combine adds a row's routes in their own order: bit-identical to moe_encode.
     // TS_METAL_SEAM_EVENTS=0 keeps a submit and a wait per seam.
     bool seams_enabled(ggml_backend* backend);
     // Whether the host can read and write t in place (a shared ggml-metal buffer): a seam's host turn must not need a
@@ -65,6 +68,9 @@ namespace tsm
     // Spins until the accelerator has finished the segment before `seam`, whose host turn then runs; false when a
     // command buffer failed.
     bool seams_wait(int seam);
+    // The current seam's routes whose slots are whole now (slots[i], -1: not yet): their kernels run while the host waits
+    // for the others' experts. Once a seam, before seams_write_plan.
+    void seams_release_held(int hidden, int n_ff, int T, int n_used, const std::int32_t* slots, const float* weights);
     // The current seam's plan (slots[i] = route i's tier slot, or -1), staged until the host releases the seam.
     void seams_write_plan(int hidden, int n_ff, int T, int n_used, const std::int32_t* slots, const float* weights);
     // The current seam's host routes are in moe_out: its plan is written and its kernels, and then the next segment,
@@ -180,16 +186,34 @@ namespace tsm
     // its expert's index in the weights its pass reads (a tier slot, or a staging slot the host has just read the expert
     // into). Each route's products are moe_mm_encode's (the same kernels on the same rows of the same expert bytes) and the
     // combine sums every route of a row in route order once all passes ran, so the span answers bit for bit as moe_mm_encode
-    // over the layer's whole stacks. Q2_0 gate, up and down, as moe_mm_supported.
+    // over the layer's whole stacks.
     struct ConveyorPlan
     {
         const std::int32_t* tok = nullptr;     // [rows] each row's token, -1 on a padding row
         const float* weight = nullptr;         // [rows] each row's route weight
         const std::int32_t* pos = nullptr;     // [T * n_used] each entry's row
-        const std::int32_t* tiles = nullptr;   // [2 * n_tiles] (expert index in its pass's weights, first row)
+        const std::int32_t* tiles = nullptr;   // [2 * n_tiles] (expert index in its pass's weights, first row): conveyor_tiles
         int rows = 0, n_tiles = 0, T = 0, hidden = 0, n_ff = 0, n_used = 0;
     };
-    // A pass's weights: Q2_0 gate / up / down rows in one ggml-metal buffer, expert e's at base + {gate, up, down}_off +
+    // The kernels a span's formats run on, by the 16-row subtiles of one expert that share a tile: 1 for Q2_0 (mm_gu3 / mm_down3,
+    // each decoding its weights), 4 for gate = up and down of IQ2_XXS, IQ2_XS or IQ1_M (mm_gu6 / mm_down6: the tile's
+    // subtiles multiply one decode), 0 for formats none takes. conveyor_supported: and the device runs them at these shapes.
+    int conveyor_group(int gate_type, int up_type, int down_type);
+    bool conveyor_supported(ggml_backend* backend, int gate_type, int up_type, int down_type, int hidden, int n_ff,
+                            int n_expert, int n_used);
+    // Appends the tiles of an expert with `entries` routes at `index` of its pass's weights, from row `rows` on (moved past
+    // them).
+    inline void conveyor_tiles(int index, int entries, int group, int& rows, std::vector<std::int32_t>& tiles)
+    {
+        for (int left = (entries + 15) / 16; left > 0; left -= group)
+        {
+            const int n = left < group ? left : group;
+            tiles.push_back(group > 1 ? index | (n << 16) : index);
+            tiles.push_back(rows);
+            rows += 16 * n;
+        }
+    }
+    // A pass's weights: gate / up / down rows of `type` in one ggml-metal buffer, expert e's at base + {gate, up, down}_off +
     // e * {gu, gu, d}_stride. base is the host-visible address inside `buffer` the offsets count from.
     struct ConveyorWeights
     {
@@ -197,13 +221,24 @@ namespace tsm
         const void* base = nullptr;
         std::size_t bytes = 0;   // from base: the extent the pass may read
         std::size_t gate_off = 0, up_off = 0, down_off = 0, gu_stride = 0, d_stride = 0;
+        int type[3] = { 42, 42, 42 };
     };
     // Writes the plan and commits the gather of x (F32 [hidden, T], a ggml-metal tensor) into the span's fp16 rows. False
     // with the last error set (nothing is committed then).
     bool conveyor_begin(ggml_backend* backend, const ggml_tensor* x, const ConveyorPlan& plan);
-    // Commits the gate/up and down GEMMs of tiles [tile_begin, tile_end) on `w`; returns the retained command buffer
-    // (wait_handle / release_handle), or null with the last error set.
-    void* conveyor_pass(ggml_backend* backend, const ConveyorWeights& w, int tile_begin, int tile_end, float swiglu_limit);
+    // Host-visible bytes of one ggml-metal buffer the accelerator copies into another once a pass has read them.
+    struct ConveyorCopy
+    {
+        ggml_backend_buffer* from_buffer = nullptr;
+        const void* from = nullptr;
+        ggml_backend_buffer* to_buffer = nullptr;
+        void* to = nullptr;
+        std::size_t bytes = 0;
+    };
+    // Commits the gate/up and down GEMMs of tiles [tile_begin, tile_end) on `w`, then `copies`; returns the retained command
+    // buffer (wait_handle / release_handle), or null with the last error set.
+    void* conveyor_pass(ggml_backend* backend, const ConveyorWeights& w, int tile_begin, int tile_end, float swiglu_limit,
+                        const std::vector<ConveyorCopy>* copies = nullptr);
     // Commits the combine into out (F32 [hidden, T], a ggml-metal tensor): each row's routes in route order. Without a wait:
     // ggml-metal's queue runs it before the next segment, which reads out.
     bool conveyor_end(ggml_backend* backend, ggml_tensor* out);
@@ -222,6 +257,8 @@ namespace tsm
     void* copy_async(ggml_backend* backend, const ggml_tensor* const* srcs, const ggml_tensor* const* dsts, int n);
     // Waits for a copy_async handle's copies to complete; release_handle drops it (null is a no-op for both).
     void wait_handle(void* handle);
+    bool handle_done(void* handle);       // its command buffer has completed (null: true)
+    double handle_gpu_ms(void* handle);   // waits, then its command buffer's time on the accelerator
     void release_handle(void* handle);
 
     // ---- A prompt chunk's hyper-connection read in one pass on the matrix units (tsm/kernels/tsm_hc_read.metal, after

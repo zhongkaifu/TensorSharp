@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using TensorSharp.GGML;
 using TensorSharp.Runtime;
 
@@ -67,6 +68,112 @@ namespace TensorSharp.Models
         internal static double WindowShare(string value)
             => double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double share)
                && share >= 0 && share <= 0.9 ? share : DefaultWindowShare;
+
+        /// <summary>Host memory a load leaves beside the experts it packs into page-locked memory for pinned windows: the
+        /// process, the OS, and the page cache the file's host-only tables are read through. A twelfth of what is available, 4 to
+        /// 8 GiB: a serving process took 3 to 4 GiB of its own beside DeepSeek V4.1's experts in a 57.7 GiB container, where a flat
+        /// 8 GiB left 6.5 unused and some 370 more experts in the file.</summary>
+        internal static long PinnedExpertReserve(long available) => Math.Clamp(available / 12, 4L << 30, 8L << 30);
+
+        /// <summary>Host memory left beside the page-locked places where they do not hold every expert: the cells a prompt span's
+        /// file experts are read into, its own and the next span's ahead of it (kSpanCellBytes, ggml_ops_moe_pinned_window.cpp).</summary>
+        internal const long PinnedSpanCells = 1L << 30;
+
+        /// <summary>Layers whose experts outside the tier's fixed slots are packed into page-locked host memory: the device
+        /// copies a step's missed experts into the tier's window from there and streams a prompt span's from there
+        /// (ggml_ops_moe_pinned_window.cpp), so their file ranges are neither warmed nor page-locked. Null: none.</summary>
+        private bool[] _pinnedExpertLayers;
+
+        private protected bool HasPinnedExperts(int layer) => _pinnedExpertLayers?[layer] == true;
+
+        /// <summary>Tests: whether any layer's experts are packed into page-locked memory.</summary>
+        internal bool HasPinnedExpertsForTests => _pinnedExpertLayers != null;
+
+        /// <summary>
+        /// The window of a discrete device's tiers: how a budget of <paramref name="budget"/> bytes over
+        /// <paramref name="layers"/> layers splits into fixed slots and a window of <paramref name="share"/> of it, at least
+        /// two rows' routes a layer. (budget, 0), no window, where the share is 0, the window would take more than half, or
+        /// <paramref name="hostRoom"/> does not hold a page-locked copy of the experts outside the fixed slots: every one, or -
+        /// where the missing ones can be read from the model file (<paramref name="fromFile"/>) - at least twice the window's.
+        /// </summary>
+        internal static (long Fixed, long PerLayerWindow) SplitPinnedWindow(long budget, int layers, long allExperts,
+            long largestExpert, int expertsUsed, double share, long hostRoom, bool fromFile)
+        {
+            if (budget <= 0 || layers <= 0 || share <= 0 || largestExpert <= 0)
+                return (budget, 0);
+            long perLayer = Math.Max((long)(budget * share) / layers, 2L * expertsUsed * largestExpert);
+            long window = perLayer * layers;
+            long copies = allExperts - (budget - window);
+            if (window > budget / 2 || (fromFile ? Math.Min(copies, 2 * window) : copies) > hostRoom)
+                return (budget, 0);
+            return (budget - window, perLayer);
+        }
+
+        /// <summary>Whether a pinned window's experts can be read from the model file as steps route to them
+        /// (ggml_ops_file_batches.cpp), so that the host needs no copy of each.</summary>
+        internal static bool PinnedWindowReadsFiles => OperatingSystem.IsLinux();
+
+        /// <summary>
+        /// How many experts each of <paramref name="layers"/> keeps in page-locked memory, of the ones outside its fixed slots
+        /// (<paramref name="tiers"/>), where <paramref name="room"/> bytes hold them in all: every one if they fit, else a floor of
+        /// <paramref name="least"/> a layer and then the most routed over all layers by <paramref name="counts"/> (null: an equal
+        /// share). The others stay in the file.
+        /// </summary>
+        internal static int[] PinnedExpertPlaces(IReadOnlyList<int> layers, int[][] tiers, long[] expertBytes, int numExperts,
+            long room, int least, Func<int, ulong[]> counts)
+        {
+            var places = new int[expertBytes.Length];
+            long all = 0, taken = 0;
+            foreach (int l in layers) all += (numExperts - (long)tiers[l].Length) * expertBytes[l];
+            foreach (int l in layers)
+            {
+                int cold = numExperts - tiers[l].Length;
+                places[l] = all <= room ? cold : Math.Min(cold, least);
+                taken += places[l] * expertBytes[l];
+            }
+            if (all <= room) return places;
+            var order = new List<(ulong Count, int Rank, int Layer)>();
+            foreach (int l in layers)
+            {
+                var held = new HashSet<int>(tiers[l]);
+                ulong[] routed = counts?.Invoke(l);
+                ulong[] cold = Enumerable.Range(0, numExperts).Where(e => !held.Contains(e)).Select(e => routed?[e] ?? 0UL)
+                    .OrderByDescending(c => c).ToArray();
+                for (int r = places[l]; r < cold.Length; r++) order.Add((cold[r], r, l));
+            }
+            // (Equal counts: the lower rank first, so that layers without counts share the room evenly.)
+            order.Sort((a, b) => a.Count != b.Count ? b.Count.CompareTo(a.Count) : a.Rank != b.Rank ? a.Rank.CompareTo(b.Rank) : a.Layer.CompareTo(b.Layer));
+            foreach (var (_, _, l) in order)
+            {
+                if (taken + expertBytes[l] > room) break;
+                taken += expertBytes[l];
+                places[l]++;
+            }
+            return places;
+        }
+
+        /// <summary>Pack <paramref name="places"/> of layer <paramref name="layer"/>'s experts outside <paramref name="tier"/> into
+        /// page-locked host memory, the most-routed first (the window opens with those); the file keeps the rest. 0 where the host
+        /// could not lock it.</summary>
+        private long PackPinnedExperts(string family, int layer, int[] tier, int numExperts, int places, bool profiled,
+            StackedExpertWeights gate, StackedExpertWeights up, StackedExpertWeights down)
+        {
+            var held = new HashSet<int>(tier);
+            var cold = new List<int>(numExperts - tier.Length);
+            for (int e = 0; e < numExperts; e++)
+                if (!held.Contains(e)) cold.Add(e);
+            if (profiled)
+            {
+                ulong[] counts = _routingProfile.Counts(layer).ToArray();
+                cold.Sort((a, b) => counts[a] != counts[b] ? counts[b].CompareTo(counts[a]) : a.CompareTo(b));
+            }
+            long bytes = GgmlBasicOps.MoeHostPlacesPack(gate.Data, up.Data, down.Data, gate.TotalRawBytes, up.TotalRawBytes,
+                down.TotalRawBytes, numExperts, cold.ToArray(), Math.Min(places, cold.Count), profiled, dropSourcePages: true);
+            if (bytes <= 0)
+                Console.Error.WriteLine($"[moe-offload] {family}: layer {layer}'s host experts are not packed into page-locked memory " +
+                    $"({GgmlBasicOps.LastNativeError()}); the host computes what its tier does not hold.");
+            return bytes;
+        }
 
         private protected bool TryGetLayerExperts(int layer, out StackedExpertWeights gate, out StackedExpertWeights up,
             out StackedExpertWeights down)
@@ -158,6 +265,15 @@ namespace TensorSharp.Models
                 Console.Error.WriteLine($"[moe-offload] tier slots: {t.Hits} hits, {t.Misses} window reads " +
                     $"({t.Deferred} in the background), {t.Overflow} overflow steps; host cache: {io.Hits} hits, " +
                     $"{io.Misses} misses, {io.ReadBytes / 1e9:F1} GB read.");
+                var ahead = GgmlBasicOps.MoeTierPrefetchStats();
+                if (ahead.Reads > 0)
+                    Console.Error.WriteLine($"[moe-offload] read-ahead: {ahead.Reads} predicted experts read, {ahead.Hits} of them routed by the next layer.");
+                var w = GgmlBasicOps.MoePinnedWindowCounters();
+                if (w.Fills > 0)
+                    Console.Error.WriteLine($"[moe-offload] page-locked copies: {w.Fills} window fills, {w.Exchanges} role exchanges, " +
+                        $"{w.SpanExperts} experts streamed for {w.Spans} prompt spans ({w.SpanBytes / 1e9:F1} GB); from the model file " +
+                        $"{w.StepReads} experts for steps that waited, {w.AheadReads} read ahead ({w.AheadRouted} routed), {w.SpanReads} for spans " +
+                        $"({w.SpanAheadRouted} of them read ahead, of {w.SpanAheadReads}).");
             }
             SaveRoutingProfile();
             if (_recordingDeviceRoutes)
@@ -181,6 +297,7 @@ namespace TensorSharp.Models
             for (int l = 0; l < Config.NumLayers; l++)
                 if (TryGetLayerExperts(l, out var gate, out _, out _))
                     GgmlBasicOps.MoeHotTierRelease(gate.Data);
+            _pinnedExpertLayers = null;
         }
 
         /// <summary>
@@ -221,20 +338,40 @@ namespace TensorSharp.Models
         /// tiered; a layer whose tier the native side declines keeps every route on the host.
         /// </summary>
         private protected int RegisterExpertTiers(string family, List<int> moeLayers, long[] expertBytes, int numExperts,
-            int[][] tiers, long perLayerWindowBytes, bool profiled, long budget)
+            int[][] tiers, long perLayerWindowBytes, bool profiled, long budget, long pinnedRoom = 0)
         {
             int n = Config.NumLayers;
             WarmTierExperts(family, moeLayers, tiers);
-            _tierExperts = new int[n][];
+            if (moeLayers.Sum(l => (numExperts - (long)tiers[l].Length) * expertBytes[l]) > pinnedRoom)
+                pinnedRoom -= Math.Min(pinnedRoom / 4, PinnedSpanCells);
+            int[] places = perLayerWindowBytes > 0 && _backend == BackendType.GgmlCuda
+                ? PinnedExpertPlaces(moeLayers, tiers, expertBytes, numExperts, pinnedRoom,
+                    (int)Math.Min(numExperts, 2 * (perLayerWindowBytes / expertBytes[moeLayers[0]])),
+                    profiled ? l => _routingProfile.Counts(l).ToArray() : null)
+                : null;
+            int inFile = 0;
+            // A layer split registers its stages' layers one device after another.
+            _tierExperts ??= new int[n][];
             int tiered = 0, experts = 0, windowSlots = 0;
-            long bytes = 0;
+            long bytes = 0, windowBytes = 0, pinned = 0;
             double covered = 0;
+            var packing = new System.Diagnostics.Stopwatch();
             foreach (int l in moeLayers)
             {
                 int[] tier = tiers[l];
                 int window = (int)Math.Min(numExperts - tier.Length, perLayerWindowBytes / expertBytes[l]);
                 if ((tier.Length == 0 && window == 0) || !TryGetLayerExperts(l, out var gate, out var up, out var down))
                     continue;
+                // A discrete device's window is filled from page-locked copies of the experts its fixed slots do not hold.
+                long packed = 0;
+                if (window > 0 && _backend == BackendType.GgmlCuda)
+                {
+                    packing.Start();
+                    packed = PackPinnedExperts(family, l, tier, numExperts, places[l], profiled, gate, up, down);
+                    packing.Stop();
+                    if (packed <= 0) window = 0;
+                    if (tier.Length == 0 && window == 0) continue;
+                }
                 if (!GgmlBasicOps.MoeHotTierRegister(gate.Data, up.Data, down.Data,
                         gate.GgmlType, up.GgmlType, down.GgmlType,
                         gate.TotalRawBytes, up.TotalRawBytes, down.TotalRawBytes,
@@ -245,10 +382,17 @@ namespace TensorSharp.Models
                     continue;
                 }
                 tiered++;
+                if (packed > 0)
+                {
+                    (_pinnedExpertLayers ??= new bool[n])[l] = true;
+                    pinned += packed;
+                    inFile += numExperts - tier.Length - places[l];
+                }
                 _tierExperts[l] = tier;
                 experts += tier.Length;
                 bytes += tier.Length * expertBytes[l];
                 windowSlots += window;
+                windowBytes += window * expertBytes[l];
                 if (profiled)
                 {
                     ReadOnlySpan<ulong> counts = _routingProfile.Counts(l);
@@ -257,38 +401,51 @@ namespace TensorSharp.Models
                     covered += (double)hit / _routingProfile.Routes(l);
                 }
             }
-            _tierWindowSlots = windowSlots;
+            _tierWindowSlots += windowSlots;
             Console.WriteLine($"[moe-offload] {family} (tiered): all {moeLayers.Count} layers' routed experts run at " +
                 $"a host seam; {tiered} layers keep their most-routed experts on the accelerator ({experts} experts, " +
                 $"{TierGb(bytes)} of a {TierGb(budget)} budget) covering {covered / Math.Max(1, moeLayers.Count) * 100:F1}% " +
-                $"of profiled routes, plus {windowSlots} window slots ({TierGb(windowSlots * (long)(expertBytes[moeLayers[0]]))}) " +
+                $"of profiled routes, plus {windowSlots} window slots ({TierGb(windowBytes)}) " +
                 $"filled on demand. Profile: {_routingProfilePath}.");
+            if (pinned > 0)
+                Console.WriteLine($"[moe-offload] {family}: packed {(inFile > 0 ? "the next most-routed" : "the other")} experts ({TierGb(pinned)}) into page-locked host memory in " +
+                    $"{packing.Elapsed.TotalSeconds:F1}s; the device copies a step's missed experts into its window from there and computes every route." +
+                    (inFile > 0 ? $" {inFile} experts stay in the model file: a step that routes to one reads it into the place used longest ago." : ""));
             return tiered;
         }
 
         /// <summary>Test hook: give every offloaded layer a tier holding experts 0..fixed-1 plus
-        /// <paramref name="windowPerLayer"/> window slots. Call before the first forward. Returns the
+        /// <paramref name="windowPerLayer"/> window slots (a pinned window's with <paramref name="placesPerLayer"/> page-locked
+        /// copies at most, the other experts in the file). Call before the first forward. Returns the
         /// number of layers tiered.</summary>
-        internal int RegisterExpertTiersForTests(int fixedPerLayer, int windowPerLayer)
+        internal int RegisterExpertTiersForTests(int fixedPerLayer, int windowPerLayer, int placesPerLayer = int.MaxValue)
         {
             int tiered = 0;
             for (int l = 0; l < Config.NumLayers; l++)
             {
                 if (!IsExpertLayerOffloaded(l) || !TryGetLayerExperts(l, out var gate, out var up, out var down))
                     continue;
+                EnterStageOfLayer(l);
                 int numExperts = gate.NumExperts;
                 int fixedCount = Math.Clamp(fixedPerLayer, 0, numExperts);
                 int window = Math.Clamp(windowPerLayer, 0, numExperts - fixedCount);
                 var ids = new int[fixedCount];
                 for (int i = 0; i < ids.Length; i++) ids[i] = i;
+                if (window > 0 && _backend == BackendType.GgmlCuda
+                    && PackPinnedExperts("test", l, ids, numExperts, placesPerLayer, profiled: false, gate, up, down) > 0)
+                    (_pinnedExpertLayers ??= new bool[Config.NumLayers])[l] = true;
                 if (GgmlBasicOps.MoeHotTierRegister(gate.Data, up.Data, down.Data,
                         gate.GgmlType, up.GgmlType, down.GgmlType,
                         gate.TotalRawBytes, up.TotalRawBytes, down.TotalRawBytes,
                         numExperts, ids, window, releaseSourcePages: false))
                     tiered++;
             }
+            EnterStageOfLayer(0);
             return tiered;
         }
+
+        /// <summary>Makes the device of <paramref name="layer"/>'s stage the active one (a layer split's; else nothing).</summary>
+        private protected virtual void EnterStageOfLayer(int layer) { }
 
         /// <summary>Test hook: the prompt-width cold-route mode on this model's tiers (0 off, 1 split, 2 host, 3 device, 4 the
         /// whole-stack stream or the conveyor by measure, -1 the default). Returns the number of tiers set.</summary>
@@ -375,7 +532,7 @@ namespace TensorSharp.Models
             long bytes = 0, required = 0, free = long.MaxValue;
             for (int l = 0; l < _tierExperts.Length; l++)
             {
-                if (_tierExperts[l] == null || !TryGetLayerExperts(l, out var gate, out var up, out var down))
+                if (_tierExperts[l] == null || HasPinnedExperts(l) || !TryGetLayerExperts(l, out var gate, out var up, out var down))
                     continue;
                 var r = GgmlBasicOps.MoeTierStreamPrelock(gate.Data, up.Data, down.Data, gate.GgmlType, up.GgmlType, down.GgmlType,
                     gate.PerExpertNe0, gate.PerExpertNe1, gate.TotalRawBytes, up.TotalRawBytes, down.TotalRawBytes, gate.NumExperts,

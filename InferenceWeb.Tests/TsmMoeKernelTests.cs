@@ -28,6 +28,11 @@ public sealed class TsmMoeKernelTests
     [InlineData((int)SyntheticGguf.GgmlType.IQ2_XS, (int)SyntheticGguf.GgmlType.IQ4_NL, 3)]
     [InlineData((int)SyntheticGguf.GgmlType.Q4_K, (int)SyntheticGguf.GgmlType.Q5_1, 2)]
     [InlineData((int)SyntheticGguf.GgmlType.IQ4_XS, (int)SyntheticGguf.GgmlType.Q8_0, 8)]
+    [InlineData((int)SyntheticGguf.GgmlType.IQ1_M, (int)SyntheticGguf.GgmlType.IQ1_M, 1)]
+    [InlineData((int)SyntheticGguf.GgmlType.IQ1_M, (int)SyntheticGguf.GgmlType.IQ2_XS, 5)]
+    [InlineData((int)SyntheticGguf.GgmlType.IQ2_XXS, (int)SyntheticGguf.GgmlType.IQ1_M, 2)]
+    [InlineData((int)SyntheticGguf.GgmlType.IQ2_XXS, (int)SyntheticGguf.GgmlType.IQ2_XXS, 4)]
+    [InlineData((int)SyntheticGguf.GgmlType.IQ2_XS, (int)SyntheticGguf.GgmlType.IQ2_XXS, 8)]
     public void GroupedExperts_AnswerAsTheDoublePrecisionReference(int gateTypeId, int downTypeId, int rows)
     {
         var gateType = (SyntheticGguf.GgmlType)gateTypeId;
@@ -374,6 +379,104 @@ public sealed class TsmMoeKernelTests
             + $"vs the unrounded {maxPlain / maxRef:E3}");
         Assert.True(maxRounded / maxRef < 1e-4, $"vs the rounded reference: {maxRounded / maxRef:E3}");
         Assert.True(maxPlain / maxRef < 5e-3, $"vs the unrounded reference: {maxPlain / maxRef:E3}");
+    }
+
+    /// <summary>A prompt span's experts through the conveyor's passes (tsm::conveyor_*) in the formats it takes: Q2_0 (a tile a
+    /// decode) and the i-quants DeepSeek V4.1 Flash 1214's files mix layer by layer, whose tiles hold up to four 16-row subtiles
+    /// of one expert behind one decode (Strata's mm_gu6 / mm_down6). Experts with one row, a part of a subtile, one full tile
+    /// and several; the plain and the clamped SwiGLU. Against the double-precision reference that rounds x and the SwiGLU
+    /// product to fp16 as the kernels do; and in one pass or three, the same bits.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData((int)SyntheticGguf.GgmlType.Q2_0, (int)SyntheticGguf.GgmlType.Q2_0, 133, 0f)]
+    [InlineData((int)SyntheticGguf.GgmlType.IQ2_XXS, (int)SyntheticGguf.GgmlType.IQ1_M, 40, 0f)]
+    [InlineData((int)SyntheticGguf.GgmlType.IQ2_XXS, (int)SyntheticGguf.GgmlType.IQ2_XXS, 133, 0.75f)]
+    [InlineData((int)SyntheticGguf.GgmlType.IQ2_XS, (int)SyntheticGguf.GgmlType.IQ2_XS, 133, 0f)]
+    [InlineData((int)SyntheticGguf.GgmlType.IQ1_M, (int)SyntheticGguf.GgmlType.IQ1_M, 133, 0.75f)]
+    [InlineData((int)SyntheticGguf.GgmlType.IQ1_M, (int)SyntheticGguf.GgmlType.IQ2_XS, 301, 0f)]
+    public void ConveyedExpertGemm_AnswersAsTheDoublePrecisionReference(int gateTypeId, int downTypeId, int rows, float limit)
+    {
+        var gateType = (SyntheticGguf.GgmlType)gateTypeId;
+        var downType = (SyntheticGguf.GgmlType)downTypeId;
+        const int hidden = 512, nFf = 256, nExpert = 12, nUsed = 4;
+        byte[] gate = SyntheticGguf.Blocks("cv-gate", gateType, 1.5f / MathF.Sqrt(hidden), hidden, nFf, nExpert).RawBlocks;
+        byte[] up = SyntheticGguf.Blocks("cv-up", gateType, 1.5f / MathF.Sqrt(hidden), hidden, nFf, nExpert).RawBlocks;
+        byte[] down = SyntheticGguf.Blocks("cv-down", downType, 0.5f / MathF.Sqrt(nFf), nFf, hidden, nExpert).RawBlocks;
+        float[] Dequant(byte[] bytes, SyntheticGguf.GgmlType t, long n)
+        {
+            var f = new float[n];
+            var h = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+            var o = GCHandle.Alloc(f, GCHandleType.Pinned);
+            try { GgmlGgufTensorDequant.DequantizeToFloat32Native((int)t, h.AddrOfPinnedObject(), o.AddrOfPinnedObject(), n); }
+            finally { h.Free(); o.Free(); }
+            return f;
+        }
+        float[] gw = Dequant(gate, gateType, (long)nExpert * nFf * hidden), uw = Dequant(up, gateType, (long)nExpert * nFf * hidden);
+        float[] dw = Dequant(down, downType, (long)nExpert * hidden * nFf);
+
+        var rng = new Random(rows * 17 + (int)gateType);
+        var x = new float[rows * hidden];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+        // Expert 3 in every row (several tiles), expert 11 in row 0 only (one row), the rest spread; distinct within a row.
+        var ids = new int[rows * nUsed];
+        var weights = new float[rows * nUsed];
+        for (int r = 0; r < rows; r++)
+        {
+            var used = new HashSet<int> { 3 };
+            ids[r * nUsed] = 3;
+            for (int k = 1; k < nUsed; k++)
+            {
+                int e = r == 0 && k == 1 ? 11 : (r * 5 + k * 7) % 11;
+                while (!used.Add(e)) e = (e + 1) % 11;
+                ids[r * nUsed + k] = e;
+            }
+            for (int k = 0; k < nUsed; k++) weights[r * nUsed + k] = (float)(0.1 + rng.NextDouble());
+        }
+
+        int[] types = { (int)gateType, (int)gateType, (int)downType };
+        float[] Run(int passes)
+        {
+            var got = new float[rows * hidden];
+            Assert.True(GgmlBasicOps.TsmConveyorProbe(hidden, nFf, nExpert, types, gate, up, down, rows, nUsed, ids, weights, x, limit,
+                passes, 1, got, out _), GgmlBasicOps.LastNativeError("probe failed"));
+            return got;
+        }
+        float[] one = Run(1), three = Run(3);
+        Assert.True(one.AsSpan().SequenceEqual(three), "the span differs between one pass and three");
+
+        static double F16(double v) => (double)(System.Half)(float)v;
+        double maxErr = 0, maxRef = 0;
+        var act = new double[nFf];
+        for (int r = 0; r < rows; r++)
+        {
+            var want = new double[hidden];
+            for (int k = 0; k < nUsed; k++)
+            {
+                int e = ids[r * nUsed + k];
+                for (int j = 0; j < nFf; j++)
+                {
+                    double g = 0, u = 0;
+                    long row = ((long)e * nFf + j) * hidden;
+                    for (int c = 0; c < hidden; c++) { double xc = F16(x[r * hidden + c]); g += gw[row + c] * xc; u += uw[row + c] * xc; }
+                    if (limit > 0) { g = Math.Min(g, limit); u = Math.Clamp(u, -limit, limit); }
+                    act[j] = F16(g / (1 + Math.Exp(-g)) * u);
+                }
+                for (int i = 0; i < hidden; i++)
+                {
+                    double d = 0;
+                    long row = ((long)e * hidden + i) * nFf;
+                    for (int j = 0; j < nFf; j++) d += dw[row + j] * act[j];
+                    want[i] += weights[r * nUsed + k] * d;
+                }
+            }
+            for (int i = 0; i < hidden; i++)
+            {
+                Assert.True(float.IsFinite(one[r * hidden + i]));
+                maxErr = Math.Max(maxErr, Math.Abs(one[r * hidden + i] - want[i]));
+                maxRef = Math.Max(maxRef, Math.Abs(want[i]));
+            }
+        }
+        _output.WriteLine($"{gateType}/{downType}, {rows} rows, limit {limit}: max |ref| {maxRef:E3}, error {maxErr / maxRef:E3}");
+        Assert.True(maxErr / maxRef < 1e-3, $"vs the rounded reference: {maxErr / maxRef:E3}");
     }
 
     /// <summary>The fused hyper-connection read (tsm::hc_read_encode, the Metal 4 tensor API, after Strata's gr_norm_h /

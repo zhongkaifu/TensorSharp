@@ -455,6 +455,9 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_moe.cpp
     ggml_ops_host_moe_decode.cpp
     ggml_ops_moe_hot_tier.cpp
+    ggml_ops_moe_pinned_window.cpp
+    ggml_ops_file_batches.cpp
+    ggml_ops_host_table.cpp
     ggml_ops_moe_expert_io.cpp
     ggml_ops_direct_read.cpp
     ggml_ops_weight_files.cpp
@@ -494,6 +497,7 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/quant.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/units.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/moe.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_formats.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_glue.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_gdn_prompt.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_hc_prompt.metal"
@@ -524,6 +528,7 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
     set(TSM_MOEMM_FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/quant.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_mm.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_moe_mm_ragged.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsm_hc_read.metal")
     set(TSM_MOEMM_INC "${CMAKE_CURRENT_BINARY_DIR}/tsm_moe_mm_source.inc")
     string(REPLACE ";" "\\;" TSM_MOEMM_FILES_ARG "${TSM_MOEMM_FILES}")
@@ -532,6 +537,7 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
                 "-DFILES=${TSM_MOEMM_FILES_ARG}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         DEPENDS ${TSM_MOEMM_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
         COMMENT "Embedding the TensorSharp Metal prompt expert kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_moe_prompt_stage.cpp)
     list(APPEND TSG_GGMLOPS_SOURCES tsm/tsm_moe.mm "${TSM_SOURCE_INC}" "${TSM_MPP_INC}" "${TSM_MOEMM_INC}")
     set_source_files_properties(tsm/tsm_moe.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
         OBJECT_DEPENDS "${TSM_SOURCE_INC};${TSM_MPP_INC};${TSM_MOEMM_INC}")
@@ -614,6 +620,8 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_rowinv.cu)
     # Products of packed group-256 INT4 weights and int8 tokens on the int8 tensor cores (tsg_cuda_int4_groups.h).
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_int4_groups.cu)
+    # A prompt span's routed experts, IQ1_M and IQ2 weights on the int8 tensor cores (tsg_routed_ffn.h).
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_routed_ffn.cu)
     # ggml-cuda's graph table as ggml-cuda sees it (its directory alone defines GGML_CUDA_USE_GRAPHS; GGML_CUDA_GRAPHS is on).
     set_source_files_properties(tsg_cuda_graph_keys.cu PROPERTIES COMPILE_DEFINITIONS GGML_CUDA_USE_GRAPHS)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_decode_attention.cu)
@@ -1091,6 +1099,11 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         target_link_libraries(GgmlOpsDsv41QuantCudaTest PRIVATE GgmlOps ggml-cuda)
         add_test(NAME deepseek41-activation-quant-cuda COMMAND GgmlOpsDsv41QuantCudaTest)
         set_tests_properties(deepseek41-activation-quant-cuda PROPERTIES SKIP_RETURN_CODE 77)
+        add_executable(GgmlOpsRoutedFfnTest tests/routed_ffn_test.cpp)
+        target_include_directories(GgmlOpsRoutedFfnTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(GgmlOpsRoutedFfnTest PRIVATE GgmlOps ggml-cuda ggml-base)
+        add_test(NAME routed-ffn-cuda COMMAND GgmlOpsRoutedFfnTest)
+        set_tests_properties(routed-ffn-cuda PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     # Compile the owned implementation into each precision test so Windows
@@ -1126,8 +1139,10 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
     target_link_libraries(GgmlOpsQ8PrecisionCpuTest PRIVATE ggml-cpu ggml-base)
     add_test(NAME cpu-q8-f32-projection COMMAND GgmlOpsQ8PrecisionCpuTest)
     if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
+        # The fused-op backend and the kernels and CPU fallbacks its dispatch names.
+        set(TSG_FUSED_CUDA_TEST_SOURCES ggml_ops_dsv4_fused.cu ggml_ops_dsv4_fused_cpu.cpp tsg_cuda_int4_groups.cu)
         add_executable(GgmlOpsCudaMatmulPrecisionTest tests/cuda_matmul_precision_test.cpp
-            ggml_ops_matmul_precision.cpp ggml_ops_matmul_precision.cu ggml_ops_dsv4_fused.cu
+            ggml_ops_matmul_precision.cpp ggml_ops_matmul_precision.cu ${TSG_FUSED_CUDA_TEST_SOURCES}
             ggml_ops_attention_precision.cu ggml_ops_q8_precision.cu)
         target_compile_definitions(GgmlOpsCudaMatmulPrecisionTest PRIVATE TSG_GGML_USE_CUDA=1 TSG_GGML_TEST_HOOKS)
         target_include_directories(GgmlOpsCudaMatmulPrecisionTest PRIVATE
@@ -1137,7 +1152,7 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         set_tests_properties(cuda-explicit-f32-matmul PROPERTIES SKIP_RETURN_CODE 77)
         add_executable(GgmlOpsCudaAttentionPrecisionTest tests/attention_precision_test.cpp
             ggml_ops_attention_precision.cpp ggml_ops_attention_precision.cu
-            ggml_ops_matmul_precision.cpp ggml_ops_matmul_precision.cu ggml_ops_dsv4_fused.cu
+            ggml_ops_matmul_precision.cpp ggml_ops_matmul_precision.cu ${TSG_FUSED_CUDA_TEST_SOURCES}
             ggml_ops_q8_precision.cu)
         target_compile_definitions(GgmlOpsCudaAttentionPrecisionTest PRIVATE TSG_GGML_USE_CUDA=1)
         target_include_directories(GgmlOpsCudaAttentionPrecisionTest PRIVATE
@@ -1147,7 +1162,7 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         set_tests_properties(cuda-explicit-f32-attention PROPERTIES SKIP_RETURN_CODE 77)
         add_executable(GgmlOpsCudaQ8PrecisionTest tests/q8_precision_test.cpp
             ggml_ops_q8_precision.cpp ggml_ops_q8_precision.cu ggml_ops_matmul_precision.cu
-            ggml_ops_attention_precision.cu ggml_ops_dsv4_fused.cu)
+            ggml_ops_attention_precision.cu ${TSG_FUSED_CUDA_TEST_SOURCES})
         target_compile_definitions(GgmlOpsCudaQ8PrecisionTest PRIVATE TSG_GGML_USE_CUDA=1)
         target_include_directories(GgmlOpsCudaQ8PrecisionTest PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src")
@@ -1160,7 +1175,7 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         add_executable(GgmlOpsQ8ProjectionBench tests/q8_projection_bench.cpp
             ggml_ops_q8_precision.cpp ggml_ops_q8_precision.cu
             ggml_ops_matmul_precision.cpp ggml_ops_matmul_precision.cu
-            ggml_ops_attention_precision.cu ggml_ops_dsv4_fused.cu)
+            ggml_ops_attention_precision.cu ${TSG_FUSED_CUDA_TEST_SOURCES})
         target_compile_definitions(GgmlOpsQ8ProjectionBench PRIVATE TSG_GGML_USE_CUDA=1)
         target_include_directories(GgmlOpsQ8ProjectionBench PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src")
@@ -1171,7 +1186,7 @@ if (TENSORSHARP_GGML_NATIVE_BUILD_TESTS)
         # (minutes: 33K-200K-row CPU references) and with `--bench` for
         # real-shape timings, never in a concurrent CTest lane.
         add_executable(GgmlOpsMiniMaxMsaKernelTest tests/minimax_msa_kernel_test.cu
-            ggml_ops_minimax_msa.cu ggml_ops_minimax_msa_cpu.cpp ggml_ops_dsv4_fused.cu
+            ggml_ops_minimax_msa.cu ggml_ops_minimax_msa_cpu.cpp ${TSG_FUSED_CUDA_TEST_SOURCES}
             ggml_ops_matmul_precision.cu ggml_ops_attention_precision.cu ggml_ops_q8_precision.cu)
         target_compile_definitions(GgmlOpsMiniMaxMsaKernelTest PRIVATE TSG_GGML_USE_CUDA=1 TSG_MSA_TEST_HOOKS)
         target_include_directories(GgmlOpsMiniMaxMsaKernelTest PRIVATE

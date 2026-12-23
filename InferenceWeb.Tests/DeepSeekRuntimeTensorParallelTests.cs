@@ -463,7 +463,9 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     /// --tp 2 with V4.1's routed experts at host seams (--cpu-moe; --n-cpu-moe 2) answers as one device with the same host
     /// experts, by the rules above: each hosted layer's experts run once on the host over the whole stacks from the replicated FFN
     /// input, rank 0 carrying them into the block's sum and the other rank zeros (feature/glm53flash-unified 3e222315, shared
-    /// with GLM-5.3 Flash); the shared expert and the rest split as without host experts. Before it the ranks could not serve host
+    /// with GLM-5.3 Flash). The shared expert runs whole on rank 0 too (StandardDecoderModel.SharedExpertOnOneRank: V4.1 keeps one
+    /// device's rows, and the 1214 GSQ-RCO files hold ffn_down_shexp in 9 blocks of 256 columns, which two ranks cannot split and
+    /// the load refused); the other rank's partial is then the seam's zeros alone, a leaf the reduction gives a node. Before it the ranks could not serve host
     /// experts at all: V4.1 runs only as graphs, and per-rank graphs refused them ("runs only as graphs on the shared runtime,
     /// which this step cannot use (tensor-parallel placement)").
     /// </summary>
@@ -490,7 +492,7 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
     private void RanksBesideHostExperts(BackendType backend, string caseName, int layers)
     {
         using IDisposable hosted = layers == 0 ? MoeCpuOffloadConfig.AllLayersForCurrentFlowInTests() : MoeCpuOffloadConfig.LayersForCurrentFlowInTests(layers);
-        int offloaded = 0;
+        int offloaded = 0, wholeShared = 0;
         long hostRoutes = 0;
         Compare($"{caseName} tp 2 beside host experts ({(layers == 0 ? "--cpu-moe" : $"--n-cpu-moe {layers}")}) on {backend}", caseName,
             f => Run(caseName, backend, 1, forced: f),
@@ -498,8 +500,10 @@ public sealed class DeepSeekRuntimeTensorParallelTests(ITestOutputHelper output)
             {
                 offloaded = Enumerable.Range(0, m.Config.NumLayers).Count(m.IsExpertLayerOffloadedForTests);
                 hostRoutes = HostRoutes(m, backend);
+                wholeShared = m.SharedExpertsOnOneRankForTests;
             }));
         Assert.True(offloaded > 0, $"{caseName} on {backend}: no layer's experts on the host beside the ranks");
+        Assert.Equal(offloaded, wholeShared);
         Assert.True(hostRoutes > 0, $"{caseName} on {backend}: no route ran on the host beside the ranks");
         output.WriteLine($"{caseName} on {backend}: {offloaded} hosted layer(s), {hostRoutes} host-expert ops / routes beside the ranks");
     }

@@ -7,6 +7,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using TensorSharp.GGML;
 using TensorSharp.Graph;
 
@@ -14,9 +15,10 @@ namespace TensorSharp.Models
 {
     public abstract partial class StandardDecoderModel
     {
-        /// <summary>The runtime's expert host on the tensor executors (null on the GGML backends, whose plugin runs its
+        /// <summary>The runtime's expert host on the tensor executors, one a stage of a layer split (its executor's layers, tiers and
+        /// trades are its own), each made at its stage's first offloaded layer (null on the GGML backends, whose plugin runs its
         /// own host seams natively).</summary>
-        private ModelExpertHost _expertHost;
+        private ModelExpertHost[] _expertHosts;
 
         /// <summary>
         /// Expert offload for every tensor executor (direct CUDA, MLX, the managed CPU), one implementation whatever the
@@ -34,12 +36,14 @@ namespace TensorSharp.Models
             private readonly StandardDecoderModel _m;
             private readonly bool _deviceIsHost;
             private readonly bool[][] _tier;
+            private readonly int _from, _to;   // the layers served: the model's, or a stage's
 
             private readonly int _tailRank, _tailMaxCachedPercent;
 
-            public ModelExpertHost(StandardDecoderModel model, bool deviceIsHost)
+            public ModelExpertHost(StandardDecoderModel model, bool deviceIsHost, int from, int to)
             {
                 _m = model;
+                (_from, _to) = (from, to);
                 _deviceIsHost = deviceIsHost;
                 _tier = new bool[model.Config.NumLayers][];
                 _recent = new float[model.Config.NumLayers][];
@@ -66,7 +70,7 @@ namespace TensorSharp.Models
                 {
                     if (_deviceIsHost) return 0;
                     int most = 0;
-                    for (int l = 0; l < _tier.Length; l++)
+                    for (int l = _from; l < _to; l++)
                     {
                         if (!_m.IsExpertLayerOffloaded(l)) continue;
                         int host = _m._numExperts;
@@ -354,8 +358,9 @@ namespace TensorSharp.Models
                 return true;
             }
 
-            /// <summary>DeepSeek V4.1's clamped SwiGLU experts (separate gate and up stacks, no biases), read from the model's
-            /// mapping.</summary>
+            /// <summary>DeepSeek V4.1's clamped SwiGLU experts (separate gate and up stacks, no biases), read from the packed copies
+            /// where every route computed here has a place, as <see cref="Compute"/> reads them, else from the model's mapping.
+            /// Read from the mapping beside the copies, the host experts took a memory cgroup twice.</summary>
             public unsafe bool ComputeClamped(int layer, ReadOnlySpan<float> x, ReadOnlySpan<int> ids, ReadOnlySpan<float> weights,
                 ReadOnlySpan<byte> skip, int rows, Span<float> output, float limit)
             {
@@ -366,15 +371,24 @@ namespace TensorSharp.Models
                 long hostRoutes = 0;
                 foreach (byte s in skip) if (s == 0) hostRoutes++;
                 System.Threading.Interlocked.Add(ref HostRoutes, hostRoutes);
+                HostExpertCopies copies = Copies(layer);
+                Span<int> places = copies != null ? stackalloc int[ids.Length] : default;
+                for (int i = 0; copies != null && i < ids.Length; i++)
+                {
+                    places[i] = skip[i] != 0 ? 0 : copies.PlaceOf(ids[i]);
+                    if (places[i] < 0) copies = null;
+                }
+                IntPtr gateBytes = copies?.Stack(0) ?? gate.Data, upBytes = copies?.Stack(1) ?? up.Data, downBytes = copies?.Stack(2) ?? down.Data;
+                int stackExperts = copies?.Places ?? (int)gate.NumExperts;
                 fixed (float* xp = x, wp = weights, op = output)
-                fixed (int* ip = ids)
+                fixed (int* ip = copies != null ? places : ids)
                 fixed (byte* sp = skip)
                 {
                     for (int r0 = 0; r0 < rows; r0 += HostRowsPerCall)
                     {
                         int n = Math.Min(HostRowsPerCall, rows - r0);
-                        if (!GgmlBasicOps.HostExpertRowsClamped(gate.Data, up.Data, down.Data, gate.GgmlType, up.GgmlType, down.GgmlType,
-                                (int)gate.NumExperts, hidden, ff, k, n, xp + (long)r0 * hidden, ip + (long)r0 * k, wp + (long)r0 * k,
+                        if (!GgmlBasicOps.HostExpertRowsClamped(gateBytes, upBytes, downBytes, gate.GgmlType, up.GgmlType, down.GgmlType,
+                                stackExperts, hidden, ff, k, n, xp + (long)r0 * hidden, ip + (long)r0 * k, wp + (long)r0 * k,
                                 sp + (long)r0 * k, op + (long)r0 * hidden, limit))
                             return false;
                     }
@@ -432,29 +446,32 @@ namespace TensorSharp.Models
         {
             // (A family-block drafter's stages, past the stack's layers, keep their experts on the device.)
             if (IsGgmlBackend || !_anyMoe || layer >= _moeLayer.Length || !_moeLayer[layer] || !IsExpertLayerOffloaded(layer)) return null;
-            if (_expertHost == null)
+            int stage = _mesh is { Stages: > 1 } ? _mesh.StageOf(layer) : 0;
+            _expertHosts ??= new ModelExpertHost[Math.Max(1, _mesh?.Stages ?? 1)];
+            if (_expertHosts[stage] is not { } host)
             {
-                _expertHost = new ModelExpertHost(this, deviceIsHost: _backend == BackendType.Cpu);
+                (int from, int to) = _expertHosts.Length > 1 ? StageLayers(stage) : (0, Config.NumLayers);
+                host = _expertHosts[stage] = new ModelExpertHost(this, deviceIsHost: _backend == BackendType.Cpu, from, to);
                 // An executor that records host experts waits for them inside its steps: the team is sized for that.
                 if (_backend != BackendType.Cpu && GraphExecutor?.Capabilities.RecordsHostExperts == true)
                     MoeCpuOffloadConfig.SizeTeamForDoorbell();
                 // The planned tiers (TryPlanTensorExecutorTiers), resident since the preload.
-                for (int l = 0; _tierExperts != null && l < _tierExperts.Length; l++)
-                    _expertHost.SetTier(l, _tierExperts[l]);
+                for (int l = from; _placedTierExperts != null && l < to; l++)
+                    host.SetTier(l, _placedTierExperts[l]);
             }
-            return _expertHost;
+            return host;
         }
 
         /// <summary>Routes the expert host computed on the host, and steps it streamed to the device (tests).</summary>
         internal (long HostRoutes, long StreamedSteps) ExpertHostCountsForTests
-            => _expertHost == null ? (0, 0) : (_expertHost.HostRoutes, _expertHost.StreamedSteps);
+            => _expertHosts == null ? (0, 0) : (_expertHosts.Sum(h => h?.HostRoutes ?? 0), _expertHosts.Sum(h => h?.StreamedSteps ?? 0));
 
         /// <summary>The expert host of <paramref name="layer"/> (tests).</summary>
         internal IGraphExpertHost ExpertHostForTests(int layer) => HostFor(layer);
 
         /// <summary>The adaptive tier's recent route counts of a tiered <paramref name="layer"/> as its expert host holds them
         /// (a copy), or null before any (tests).</summary>
-        internal float[] ExpertRecentRoutesForTests(int layer) => _expertHost?.RecentForTests(layer);
+        internal float[] ExpertRecentRoutesForTests(int layer) => (HostFor(layer) as ModelExpertHost)?.RecentForTests(layer);
 
         /// <summary>Test seam: keep <paramref name="experts"/> of <paramref name="layer"/> in the executor's tier.</summary>
         internal void SetExpertTierForTests(int layer, int[] experts) => (HostFor(layer) ?? throw new InvalidOperationException(

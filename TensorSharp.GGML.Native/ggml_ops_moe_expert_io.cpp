@@ -417,6 +417,16 @@ namespace tsg
 #endif
     }
 
+    void host_expert_io_count_read(std::size_t bytes)
+    {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_read_bytes += bytes;
+#else
+        (void)bytes;
+#endif
+    }
+
     void host_expert_io_prefetch(const void* const* sources, const std::size_t* bytes, int count)
     {
 #if !defined(_WIN32)
@@ -498,6 +508,18 @@ namespace tsg
         for (int i = 0; i < count; ++i) std::memcpy(destinations[i], sources[i], bytes[i]);
         return true;
 #endif
+    }
+
+    std::pair<int, std::uint64_t> host_expert_io_source(const void* p, std::size_t bytes)
+    {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (const MappedFile* f = g_files.empty() ? nullptr : find_file(p, bytes))
+            return { f->fd, static_cast<std::uint64_t>(static_cast<const std::uint8_t*>(p) - f->base) };
+#else
+        (void)p; (void)bytes;
+#endif
+        return { -1, 0 };
     }
 
     bool host_expert_io_read_rows(const std::uint8_t* table, std::size_t row_bytes, const std::int32_t* rows, int count,
@@ -607,7 +629,8 @@ namespace tsg
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_files.empty()) return false;
         std::size_t last = 0;
-        for (const auto& r : ranges) last = std::max(last, r.first + r.second);
+        std::size_t wanted = 0;
+        for (const auto& r : ranges) { last = std::max(last, r.first + r.second); wanted += r.second; }
         const MappedFile* file = find_file(source_base, last);
         if (file == nullptr) return false;
         const off_t base = static_cast<off_t>(static_cast<const std::uint8_t*>(source_base) - file->base);
@@ -625,7 +648,7 @@ namespace tsg
             const int n = e != nullptr ? std::atoi(e) : 0;
             g_team = new IoTeam(n > 0 && n <= 64 ? n - 1 : 11);
         }
-        g_read_bytes += last;
+        g_read_bytes += wanted;
         return g_team->run(s_requests);
 #else
         (void)source_base; (void)ranges; (void)destination_base;
