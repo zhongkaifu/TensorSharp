@@ -69,6 +69,20 @@ namespace tsg
             ggml_backend_tensor_set(tensor, data, 0, bytes);
     }
 
+    // Descending-score, compact indices for routed FFNs that gather and normalize their
+    // weights before accumulating experts in routing-slot order. ggml_top_k
+    // permits unordered indices; CUDA's single-row CUB implementation can return
+    // the same expert set in different orders for identical scores. That changes
+    // both floating-point normalization and the subsequent weighted reduction.
+    // Sort before either operation. Materialize the argsort view so existing
+    // [n_used, tokens] reshapes retain the compact layout of ggml_top_k.
+    // Equal-score tie order follows the backend's argsort implementation.
+    inline ggml_tensor* ordered_moe_top_k(
+        ggml_context* ctx, ggml_tensor* scores, int n_used)
+    {
+        return ggml_cont(ctx, ggml_argsort_top_k(ctx, scores, n_used));
+    }
+
     // Does a [head_dim, length, kv_heads] window that starts at row `start_idx`
     // of a `cache_size`-row cache have to be MATERIALISED before ggml-cuda's
     // flash attention may read it?
