@@ -29,9 +29,10 @@ namespace TensorSharp.Runtime.Scheduling
         /// <summary>Serve concurrent (N&gt;=2) sequences on fused-capable models
         /// by running each through its own fused Forward with a per-request KV
         /// cache (a holder). Env: <c>TS_PER_SEQ_FUSED</c> (default on). 0 serves
-        /// them on the op-by-op batched paged path instead, whose K/V lives in the
-        /// engine's shared host block pool: no per-request device K/V, at the
-        /// batched path's lower decode rate and without retained holders.</summary>
+        /// them one sequence at a time on the primary cache instead (the serial
+        /// per-sequence path): a lower decode rate, without retained holders or
+        /// prefix checkpoints. Read only for the models that are not unified
+        /// (glm-dsa, MiniMax-M3.1 and Muse Spark on their native executors).</summary>
         public bool PerSeqFusedEnabled { get; init; } = true;
 
         /// <summary>TRUE token-batched fused decode inside the per-sequence

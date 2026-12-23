@@ -137,6 +137,20 @@ CUDA results are committed. See the [Bonsai2 card](models/bonsai2.md).
 
 The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse Spark, loading split GGUFs from any shard, native skill discovery and the latest MiniMax-H3 work are newer than `v2026.10.11`, as described above. Knowledge collections and active-turn steering are included in that tag; the entries below retain compatibility and measured-performance history from earlier work.
 
+- **Leftovers of the removed engines deleted (2026-12-23).** Code that only the deleted per-model engines called is gone:
+  per-op native kernels and their exports (the fused per-layer kernels, the chunked gated delta-net, the training and
+  gradient ops, the single-frame MiniMax-H3 VAE encoder), the per-op tensor-parallel helpers, the MLX per-op entry points
+  of the legacy Qwen 3.5 and Gemma 4 models, the direct-CUDA engines' shard loader and DeepSeek V4's members of the V4.1
+  model. No default path changed. These environment variables were removed with what they selected and now stop the
+  server or CLI at startup with advice (`RemovedEnvironmentVariables`): `TS_SPEC_TURNS`, `TS_MLX_GDN_ROWS_FUSED`,
+  `TS_HOST_MOE_VERIFY`, `TS_SWA_DECODE_FLAT`, `TS_PREFILL_LEARNED_STEP_CAP`, `TS_INKLING_SPLIT_ROWS`,
+  `TS_INKLING_CAPTURE_ALL`, `TS_MPS_CONV_STAGED`, and seventeen second spellings whose surviving name the message gives:
+  `TS_GGML_CUDA_BATCHED_DECODE_ATTN`, `TS_GGML_CUDA_BATCHED_KV_STORES`, `TS_Q4E_CUDA_HC_READ` / `_HC_PIPELINE` /
+  `_HC_ASYNC_TILES` / `_FAST_SLOT_RESET` / `_LAZY_REC_STATE` / `_GREEDY_PREFILL`, the `TS_Q4E_CUDA_` forms of eight
+  prefill features (`GDN_PREFILL`, `GDN_PREFILL_NORM`, `PREFILL_CAUSAL_CONV`, `PREFILL_CONV_L2_NORM`,
+  `GDN_PACKED_PREFILL`, `GDN_PACKED_RAGGED_PREFILL`, `SPARSE_PREFILL`, `PREFILL_JOIN`: use `TS_GGML_CUDA_<feature>`) and
+  `TS_WAN_VAE_CUDNN_CONV` (use `TS_VAE_CUDNN_CONV`). `TENSOR_PARALLELISM_PLAN.md` and the model cards' sections about the
+  removed engines were deleted; [unified-execution](design/unified-execution.md) is the design record of placement.
 - **GLM-5.3 Flash runs on the shared decoder runtime (2026-12-15; every lane since 2026-12-17, its previous engine deleted the same day).** The `glm5next`
   descriptor now builds `Glm5NextRuntimeModel` with the shared runtime's serving contract on every backend (`cpu`,
   `ggml_cpu`, `ggml_metal`, `ggml_cuda`, `ggml_vulkan`, `cuda`, and `mlx`, a new lane): KDA on the shared gated delta
