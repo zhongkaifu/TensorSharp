@@ -823,6 +823,46 @@ Not validated on Metal, Vulkan or MLX hardware (Wan does not run on MLX), nor wi
 
 ---
 
+### 3.15 Rotated INT8 products (`--diffusion-products int8`, as built)
+
+`--diffusion-products int8` is a *weight form* of the GGML graph executor, not a per-call rounding of the stored rows.
+It is the ConvRot form of ComfyUI's `*_int8_convrot` releases and of stable-diffusion.cpp's `--linear-type i8`,
+written for TensorSharp's own kernels (`TensorSharp.GGML.Native/tsg_int8_rot.h` states the arithmetic):
+
+* **The form.** A projection `W [N, K]` is held as `round(127 · (W R) / peak_n)` in int8 with one F32 peak a row, where
+  `R` is block diagonal and every block is the Kronecker power of the regular Hadamard matrix
+  `H4 = [[1,1,1,-1],[1,1,-1,1],[1,-1,1,1],[-1,1,1,1]] / 2` (256 inputs a block; 64 where 256 does not divide `K`; a
+  width 64 does not divide stays as stored). `R` is symmetric and orthogonal, so `(W R)(R x) = W x`: the tokens are
+  rotated the same way, rounded to int8 against their own peak, and the product is the int32 sum scaled by the two
+  peaks. The rotation spreads a row's outliers over its block, so the 7 bits are spent on values that are near normal
+  instead of on a few peaks.
+* **Made once, at load.** `IGraphExecutor.PreloadWide` (GGML: `TSGgml_GraphPreloadWideWeights`) is what a denoiser calls
+  for its blocks' projections when it is made resident: the executor converts each one from the pinned GGUF rows on the
+  device (one kernel, `rotq_rows` in `tsg_cuda_int8_rot.cu`, dequantizes Q4_K / Q5_K / Q6_K / Q8_0 / BF16 / F16 / F32
+  exactly as ggml does, rotates in shared memory with radix-4 butterflies and writes the codes; other types are converted
+  on the host through ggml's own `to_float`) and keeps the result in a store keyed by the weight's host bytes
+  (`tsg::int8_rot_of`). The stored K-quant bytes are **not** uploaded for a weight every reader of which is an int8
+  product, so the form replaces the stored copy on the device instead of sitting beside it
+  (`IGraphExecutor.WideWeightBytes` tells the residency plan the form's bytes: one a value, four a row).
+* **In the graph.** The builder lowers a wide program's `MulMat` over such a weight to two DiT-offload nodes
+  (`ggml_ops_dit_offload.cpp`): `H3_FUSED_I8ROT_TOKENS` rotates and rounds the tokens once per distinct input (q, k and
+  v of a block share it; fc2's tokens are read through fc1's SwiGLU by the same pass) and `H3_FUSED_I8ROT_GEMM` is the
+  int8 tensor-core product with the scales in its epilogue. The `SwigluFfn` and `LoraLinear` regions and the
+  power-of-two guard pattern lower the same way; a LoRA update stays unmerged and is added in F32 by the product's own
+  kernel. A weight whose rows were made at load multiplies as the form at any sequence length (the stored bytes are not
+  on the device); a tensor-parallel rank's graph does not use the form (its products run as stored).
+* **Executors.** ggml_cuda on sm_80 and newer (`tsg_cuda_int8_rot.cu` + `tsg_cuda_int8_mma.cuh`), ggml_metal on GPUs
+  with the Metal 4 tensor API (`tsg_rot_rows` in `tsm/kernels/tsg_w8a8.metal`, `tsg_metal_w8a8.mm`), and a host reference
+  (`tsg_int8_rot.cpp`) that is the CPU backend's kernel for published rows and the unit tests' oracle. Every other
+  executor runs the products as stored; the default (`bf16`) is unchanged and byte-identical.
+* **Published files.** `TensorSharp.Runtime/ComfyQuantizedSafetensors.cs` reads the quantized modules of a ComfyUI
+  checkpoint: `int8_tensorwise` (INT8 ConvRot: the I8 rows are used where the file maps them) and the grouped
+  `asym_w4a8_int8`, `w3a8_int8`, `w5a8_int8`, `w6a8_int8` layouts (bit planes, E4M3 group scales, a row scale, an optional
+  codebook), which decode to int8 rows once. The family's weight file exposes each as an I8 tensor and registers its rows
+  (`GgmlInt8Rot.RegisterCodes`): an I8 weight leaf whose bytes are registered multiplies as the form in any program,
+  with or without the option. MiniMax-H3-Image, MiniMax-H3 and Qwen-Image-2.1 load such a file as the denoiser; LoRA
+  plug-ins and `--tp` need a GGUF.
+
 ## 4. Editing: upstream semantics
 
 ### 4.1 What the official sources say
