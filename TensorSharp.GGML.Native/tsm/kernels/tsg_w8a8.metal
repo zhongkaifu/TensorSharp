@@ -205,6 +205,65 @@ kernel void tsg_a8_rows(device const float* x [[buffer(0)]], device int8_t* code
         }
 }
 
+// ---- the rotated INT8 weight form's tokens (tsg_int8_rot.h): block `at.x` of token `at.y`, `group` values (one
+// threadgroup of group / 4 threads, four values each), rotated by the regular Hadamard matrix of that size as radix-4
+// butterflies, a pass a Kronecker factor of H4: (a, b, c, d) -> (h - d, h - c, h - b, h - a) with h = ((a + b) + (c + d)) / 2.
+// The first pass runs in a thread's registers, the others in the threadgroup's memory (each quad of a pass is one thread's).
+// The rotated values go to rot [T, K] as F32, which tsg_a8_rows then rounds against the token's peak. With `swiglu` the
+// token is read from fc1's [gate | value] rows (2K floats) as silu(gate) * value, silu(g) = g / (1 + exp(-g)).
+struct TsgRotArgs
+{
+    long K;      // values a token
+    long ld;     // floats between tokens in x
+    long T;      // tokens
+    int group;   // the rotation's block: 4, 16, 64 or 256
+    int swiglu;
+};
+
+kernel void tsg_rot_rows(device const float* x [[buffer(0)]], device float* rot [[buffer(1)]],
+                         constant TsgRotArgs& a [[buffer(2)]],
+                         uint2 at [[threadgroup_position_in_grid]], uint2 in_group [[thread_position_in_threadgroup]])
+{
+    // (Both positions as uint2: Metal takes a kernel's position inputs as all scalars or all vectors of one size.)
+    const ushort tid = ushort(in_group.x);
+    threadgroup float v[256];
+    const long t = long(at.y), first = long(at.x) * long(a.group);
+    if (t >= a.T || first >= a.K) return;
+    device const float* row = x + t * a.ld;
+    const int e = 4 * int(tid);
+    float q[4];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 4; i++)
+    {
+        const long k = first + e + i;
+        float f = row[k];
+        if (a.swiglu != 0) f = (f / (1.0f + exp(-f))) * row[a.K + k];
+        q[i] = f;
+    }
+    {
+        const float h = 0.5f * ((q[0] + q[1]) + (q[2] + q[3]));
+        v[e] = h - q[3];
+        v[e + 1] = h - q[2];
+        v[e + 2] = h - q[1];
+        v[e + 3] = h - q[0];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int s = 4; s < a.group; s *= 4)
+    {
+        const int i = (int(tid) / s) * 4 * s + int(tid) % s;
+        const float p0 = v[i], p1 = v[i + s], p2 = v[i + 2 * s], p3 = v[i + 3 * s];
+        const float h = 0.5f * ((p0 + p1) + (p2 + p3));
+        v[i] = h - p3;
+        v[i + s] = h - p2;
+        v[i + 2 * s] = h - p1;
+        v[i + 3 * s] = h - p0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float* out = rot + t * a.K + first + e;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 4; i++) out[i] = v[e + i];
+}
+
 // ---- the LoRA update unmerged beside an int8 product (CUDA's int8_lora_gemm): the factors and the activations as BF16,
 // the shrink s = down act with F32 sums rounded to BF16, and sum_r s[t, r] up[n, r] accumulated in F32 onto the scaled
 // int8 product by the product's own kernel (tsg_w8a8_lora).

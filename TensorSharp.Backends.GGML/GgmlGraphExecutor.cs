@@ -375,6 +375,7 @@ namespace TensorSharp.GGML
                 if (program.BackendFusions) g.MarkBackendFusions();
                 if (Drafting) g.MarkDrafting();
                 if (program.RowSteps) g.MarkRowSteps();
+                if (ranked) g.MarkRanked();
                 if (program.TokenInt8Activations) g.MarkTokenInt8Activations();
                 foreach (GraphNode n in program.Entries)
                 {
@@ -536,7 +537,25 @@ namespace TensorSharp.GGML
         /// leaf of the same host bytes binds, so the first program that reads them uploads nothing. A weight's host bytes are
         /// its <see cref="IGraphWeight.Data"/>, which must also be its cache key. Returns how many were copied now (0 where the
         /// device reads host memory in place or they were resident already).</summary>
-        public int Preload(IReadOnlyList<IGraphWeight> weights, string tag)
+        public int Preload(IReadOnlyList<IGraphWeight> weights, string tag) => Preload(weights, tag, wide: false, null);
+
+        /// <inheritdoc cref="IGraphExecutor.PreloadWide"/>
+        /// <remarks>Counts the weights made resident now: those copied as stored and those whose rotated INT8 rows were made
+        /// (tsg_int8_rot.h; none of their stored bytes stay on the device).</remarks>
+        public int PreloadWide(IReadOnlyList<IGraphWeight> weights, string tag, GraphWideTokenProfile profile)
+            => Preload(weights, tag, wide: true, profile);
+
+        /// <inheritdoc cref="IGraphExecutor.WideWeightBytes"/>
+        public long WideWeightBytes(IGraphWeight weight, GraphWideTokenProfile profile)
+        {
+            ArgumentNullException.ThrowIfNull(weight);
+            if (weight.Ne2 > 1 || weight.Data == IntPtr.Zero) return weight.Bytes;
+            long form = GgmlNative.TSGgml_Int8RotFormBytes(weight.Data, weight.Format, weight.Ne0, weight.Ne1,
+                GgmlWideTokenLowering.RoutesFor(profile)?.Flags ?? 0);
+            return form > 0 ? form : weight.Bytes;
+        }
+
+        private int Preload(IReadOnlyList<IGraphWeight> weights, string tag, bool wide, GraphWideTokenProfile profile)
         {
             ArgumentNullException.ThrowIfNull(weights);
             var items = new GgmlPreloadWeight[weights.Count];
@@ -558,11 +577,16 @@ namespace TensorSharp.GGML
             }
             unsafe
             {
-                int uploaded = 0;
+                int uploaded = 0, rotated = 0;
                 fixed (GgmlPreloadWeight* p = items)
-                    if (GgmlNative.TSGgml_GraphPreloadWeights(p, items.Length, tag, &uploaded) == 0)
-                        throw new InvalidOperationException("ggml weight preload failed: " + GgmlBasicOps.LastNativeError());
-                return uploaded;
+                {
+                    int ok = wide
+                        ? GgmlNative.TSGgml_GraphPreloadWideWeights(p, items.Length, tag, GgmlWideTokenLowering.RoutesFor(profile)?.Flags ?? 0,
+                            &uploaded, &rotated)
+                        : GgmlNative.TSGgml_GraphPreloadWeights(p, items.Length, tag, &uploaded);
+                    if (ok == 0) throw new InvalidOperationException("ggml weight preload failed: " + GgmlBasicOps.LastNativeError());
+                }
+                return uploaded + rotated;
             }
         }
 

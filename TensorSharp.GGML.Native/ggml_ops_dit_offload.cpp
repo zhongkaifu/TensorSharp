@@ -11,6 +11,10 @@
 #include "ggml_ops_dit_offload.h"
 #include "ggml_ops_internal.h"
 #include "ggml_ops_matmul_precision.h"
+#include "tsg_int8_rot.h"
+#if defined(TSG_GGML_USE_CUDA)
+#include "tsg_cuda_int8_rot.h"
+#endif
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_dit_segments.h"
@@ -300,6 +304,96 @@ ggml_tensor* h3_fused_node(ggml_context* ctx, std::int64_t ne0, std::int64_t ne1
         ggml_set_name(node, names[p.kind]);
     return node;
 }
+
+ggml_tensor* h3_int8rot_tokens_node(ggml_context* ctx, ggml_tensor* x, int group, bool swiglu)
+{
+    const std::int64_t K = swiglu ? x->ne[0] / 2 : x->ne[0], T = x->ne[1];
+    ggml_tensor* args[GGML_MAX_SRC] = { x };
+    ggml_tensor* node = ggml_custom_4d(ctx, GGML_TYPE_I8, int8_rot_tokens_bytes(K, T), 1, 1, 1, args, 1, h3_fused_unreachable, 1, nullptr);
+    H3FusedParams p{};
+    p.kind = H3_FUSED_I8ROT_TOKENS;
+    p.a = static_cast<std::int32_t>(K);
+    p.b = group;
+    p.f0 = swiglu ? 1.0f : 0.0f;
+    std::memcpy(reinterpret_cast<char*>(node->op_params) + kH3FusedParamsOffset, &p, sizeof(p));
+    ggml_format_name(node, "i8rot-tokens %lld%s", static_cast<long long>(K), swiglu ? " swiglu" : "");
+    return node;
+}
+
+ggml_tensor* h3_int8rot_gemm_node(ggml_context* ctx, ggml_tensor* tokens, const Int8Rot* weight, std::int64_t T)
+{
+    ggml_tensor* args[GGML_MAX_SRC] = { tokens };
+    ggml_tensor* node = ggml_custom_4d(ctx, GGML_TYPE_F32, weight->N, T, 1, 1, args, 1, h3_fused_unreachable, 1, nullptr);
+    H3FusedParams p{};
+    p.kind = H3_FUSED_I8ROT_GEMM;
+    p.segments = weight;
+    std::memcpy(reinterpret_cast<char*>(node->op_params) + kH3FusedParamsOffset, &p, sizeof(p));
+    ggml_format_name(node, "i8rot %lldx%lld", static_cast<long long>(weight->K), static_cast<long long>(weight->N));
+    return node;
+}
+
+ggml_tensor* h3_int8rot_lora_node(ggml_context* ctx, ggml_tensor* tokens, const Int8Rot* weight, std::int64_t T,
+                                  const std::vector<ggml_tensor*>& lora, int mask, std::int64_t slot_rows, bool swiglu)
+{
+    ggml_tensor* args[GGML_MAX_SRC] = { tokens };
+    int n = 1;
+    for (ggml_tensor* t : lora) args[n++] = t;
+    ggml_tensor* node = ggml_custom_4d(ctx, GGML_TYPE_F32, weight->N, T, 1, 1, args, n, h3_fused_unreachable, 1, nullptr);
+    H3FusedParams p{};
+    p.kind = H3_FUSED_I8ROT_GEMM;
+    p.a = mask;
+    p.b = static_cast<std::int32_t>(slot_rows);
+    p.f0 = swiglu ? 1.0f : 0.0f;
+    p.segments = weight;
+    std::memcpy(reinterpret_cast<char*>(node->op_params) + kH3FusedParamsOffset, &p, sizeof(p));
+    ggml_format_name(node, "i8rot-lora %lldx%lld", static_cast<long long>(weight->K), static_cast<long long>(weight->N));
+    return node;
+}
+
+namespace
+{
+// A rotated INT8 node on the backend the graph runs on (its sources and result are that backend's memory). ggml_metal
+// encodes it on its queue (a queued offload: `wait` where each node is waited for, the node profile).
+bool h3_int8rot_run(ggml_tensor* node, ggml_backend_t backend, bool wait)
+{
+    const H3FusedParams p = h3_fused_params(node);
+    const bool tokens = p.kind == H3_FUSED_I8ROT_TOKENS;
+#if defined(TSG_GGML_USE_CUDA)
+    if (g_backend_type == BACKEND_TYPE_CUDA)
+    {
+        if (tokens) return cuda_int8_rot_tokens(backend, node, p.b, p.f0 != 0.0f);
+        // A second source is a LoRA'd projection's x: the update runs unmerged in the product's kernel.
+        return node->src[1] != nullptr
+            ? cuda_int8_rot_gemm_lora(backend, node, static_cast<const Int8Rot*>(p.segments), p.a, p.b, p.f0 != 0.0f)
+            : cuda_int8_rot_gemm(backend, node, static_cast<const Int8Rot*>(p.segments));
+    }
+#endif
+#if defined(TSG_GGML_USE_METAL)
+    if (g_backend_type == BACKEND_TYPE_METAL)
+    {
+        if (tokens) return metal_int8_rot_tokens(backend, node, p.b, p.f0 != 0.0f, wait);
+        return node->src[1] != nullptr
+            ? metal_int8_rot_gemm_lora(backend, node, static_cast<const Int8Rot*>(p.segments), p.a, p.b, wait)
+            : metal_int8_rot_gemm(backend, node, static_cast<const Int8Rot*>(p.segments), wait);
+    }
+#endif
+    (void) backend; (void) wait;
+    if (g_backend_type == BACKEND_TYPE_CPU)
+        return tokens ? int8_rot_tokens_cpu(node, p.b, p.f0 != 0.0f) : int8_rot_gemm_cpu(node, static_cast<const Int8Rot*>(p.segments));
+    return false;
+}
+
+bool h3_has_int8rot_nodes(ggml_cgraph* graph)
+{
+    const int n = ggml_graph_n_nodes(graph);
+    for (int i = 0; i < n; i++)
+    {
+        const ggml_tensor* node = ggml_graph_node(graph, i);
+        if (node->op == GGML_OP_CUSTOM && h3_int8rot_kind(h3_fused_params(node).kind)) return true;
+    }
+    return false;
+}
+} // namespace
 
 bool h3_fused_enabled()
 {
@@ -624,6 +718,7 @@ struct H3Offload
     bool metal_int8 = false;           // --diffusion-products int8 on ggml_metal (tsg_metal_w8a8.h)
     bool metal_segments = false;       // the graph's SEG nodes on ggml_metal (tsg_metal_dit_segments.h)
     bool metal_wait = false;           // each of those products and nodes waited for (the node profile times them)
+    bool int8rot = false;              // the graph holds rotated INT8 nodes (tsg_int8_rot.h) and nothing else to offload
 };
 
 // ---------------------------------------------------------------------------
@@ -712,6 +807,8 @@ bool h3_f32_product_run(ggml_tensor* node, ggml_backend_t backend)
 bool h3_offload_wants(const ggml_tensor* node, void* ctx)
 {
     const auto* o = static_cast<const H3Offload*>(ctx);
+    // The rotated INT8 form's nodes run nowhere else (whatever the fused stages' switch says).
+    if (node->op == GGML_OP_CUSTOM && h3_int8rot_kind(h3_fused_params(node).kind)) return true;
 #if defined(TSG_GGML_USE_METAL)
     if (o->metal_int8 && tsg::metal_wide_int8_wants(node, o->routes.min_rows)) return true;
     // A LoRA'd product the graph built for the int8 route (try_lower_lora_linear): only the route runs it.
@@ -733,6 +830,8 @@ bool h3_offload_wants(const ggml_tensor* node, void* ctx)
 
 bool h3_offload_run(ggml_tensor* node, void* ctx)
 {
+    if (node->op == GGML_OP_CUSTOM && h3_int8rot_kind(h3_fused_params(node).kind))
+        return h3_int8rot_run(node, static_cast<const H3Offload*>(ctx)->backend, static_cast<const H3Offload*>(ctx)->metal_wait);
 #if defined(TSG_GGML_USE_METAL)
     {
         const auto* o = static_cast<const H3Offload*>(ctx);
@@ -783,6 +882,7 @@ ggml_status dit_offload_compute(ggml_backend_t backend, ggml_cgraph* graph, cons
 {
     H3Offload which;
     if (routes != nullptr) which.routes = *routes;
+    which.backend = backend;
     which.attention = h3_cudnn_attention_enabled();
 #if defined(TSG_GGML_USE_CUDA)
     which.matmul = h3_cublas_matmul_enabled() && wide_token_products;
@@ -807,13 +907,22 @@ ggml_status dit_offload_compute(ggml_backend_t backend, ggml_cgraph* graph, cons
     which.metal_wait = graph_node_profile_enabled();
 #endif
     ggml_status status;
-    if (which.attention || which.matmul || which.fused || which.f32 || which.metal_int8 || which.metal_segments)
+#if defined(TSG_GGML_USE_METAL)
+    // ggml_metal queues the rotated INT8 nodes as it queues the route's products: the graph says whether it holds any.
+    which.int8rot = g_backend_type == BACKEND_TYPE_METAL && h3_has_int8rot_nodes(graph);
+    const bool metal_rows = which.int8rot;
+#else
+    const bool metal_rows = false;
+#endif
+    if (!(which.attention || which.matmul || which.fused || which.f32 || which.metal_int8 || which.metal_segments || which.int8rot))
+        which.int8rot = h3_has_int8rot_nodes(graph);
+    if (which.attention || which.matmul || which.fused || which.f32 || which.metal_int8 || which.metal_segments || which.int8rot)
     {
         NodeOffload offload;
         offload.wants = h3_offload_wants;
         offload.run = h3_offload_run;
         offload.ctx = &which;
-        offload.queued = which.metal_int8 || which.metal_segments;
+        offload.queued = which.metal_int8 || which.metal_segments || metal_rows;
         status = graph_compute_offload(backend, graph, tag, offload);
 #if defined(TSG_GGML_USE_METAL)
         if (which.metal_segments && !tsg::metal_dit_segments_finish() && status == GGML_STATUS_SUCCESS)
@@ -822,7 +931,7 @@ ggml_status dit_offload_compute(ggml_backend_t backend, ggml_cgraph* graph, cons
             g_backend_compute_failed.store(true, std::memory_order_release);
             status = GGML_STATUS_FAILED;
         }
-        if (which.metal_int8)
+        if (which.metal_int8 || metal_rows)
         {
             // The last product may still run (the stretch after it is queued behind it): wait for it, and fail a run one of
             // whose products failed on the device.

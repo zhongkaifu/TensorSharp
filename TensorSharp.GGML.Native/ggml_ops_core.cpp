@@ -19,6 +19,10 @@
 #include "tsg_cuda_resident_copy.h"
 #include "tsg_ggml_revision.h"
 #include "tsg_int4_groups.h"
+#include "tsg_int8_rot.h"
+#if defined(TSG_GGML_USE_CUDA)
+#include "tsg_cuda_int8_rot.h"
+#endif
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_w4a8.h"
@@ -1321,6 +1325,7 @@ namespace tsg
         // ggml-cpu's repacked copy (graphs bound to it keep theirs; the next graph repacks the new bytes).
         cpu_repack_forget(data);
         int4_groups_forget(data);
+        int8_rot_forget(data);
 
         {
             std::lock_guard<std::mutex> lock(g_preloaded_buffer_cache_mutex);
@@ -3847,6 +3852,7 @@ TSG_EXPORT void TSGgml_ResetSharedGraphCaches()
 #endif
 #if defined(TSG_GGML_USE_CUDA)
     tsg_cuda_q4k_gemm_release();
+    tsg::cuda_int8_rot_release();
 #endif
 }
 
@@ -3863,6 +3869,7 @@ TSG_EXPORT void TSGgml_ClearHostBufferCache()
     // ggml-cpu's repacked weight copies and the packed INT4 ones (graphs still bound to one keep it until they are freed).
     tsg::cpu_repack_clear();
     tsg::int4_groups_clear();
+    tsg::int8_rot_clear();
     // Host-MoE streaming page-locks the expert stacks it streams (cudaHostRegister
     // on the GGUF mapping, or on a private copy of it). Like everything else here
     // the release is process-wide. Left registered, a model's ranges outlive its
@@ -3993,8 +4000,9 @@ TSG_EXPORT void TSGgml_Shutdown()
     tsg::metal_w4a8_release_scratch();
     tsg::metal_gqa_attention_release_scratch();
 #endif
-    // Their weights' device copies (tsg_int4_groups.h), before the backends go.
+    // Their weights' device copies (tsg_int4_groups.h), before the backends go; the rotated INT8 rows too (tsg_int8_rot.h).
     tsg::int4_groups_clear();
+    tsg::int8_rot_clear();
 #if defined(TSG_HAVE_CUDNN)
     // cuDNN owns a device handle and scratch independently of ggml. Release
     // them before backend teardown, including callers that skip model disposal.
@@ -4003,6 +4011,7 @@ TSG_EXPORT void TSGgml_Shutdown()
 #endif
 #if defined(TSG_GGML_USE_CUDA)
     tsg_cuda_q4k_gemm_release();
+    tsg::cuda_int8_rot_release();
 #endif
     // Release every thread's cached prefill-attention and paged-attention
     // sessions, including those of threads that have exited, while their
@@ -4176,6 +4185,7 @@ TSG_EXPORT void TSGgml_ReleaseReuseComputeBuffers()
 #endif
 #if defined(TSG_GGML_USE_CUDA)
     tsg_cuda_q4k_gemm_release();
+    tsg::cuda_int8_rot_release();
 #endif
 #if defined(TSG_GGML_USE_METAL)
     // Explicit phase/model scratch release also returns the vendor convolution
@@ -4568,6 +4578,7 @@ TSG_EXPORT int TSGgml_ReleaseHostRanges(const void* const* bases, const std::uin
 
         tsg::cpu_repack_forget_ranges(ranges.spans);
         tsg::int4_groups_forget_ranges(ranges.spans);
+        tsg::int8_rot_forget_ranges(ranges.spans);
         tsg::moe_hot_tier_drop_ranges(ranges);
         for (const auto& span : ranges.spans) tsg::host_expert_io_on_release(span.first, span.second);
         tsg::host_pin_release_ranges(ranges.spans);

@@ -2234,6 +2234,57 @@ internal enum GgmlIndexReductionOp
 
         internal static int CudaInt8Override(int mode) => TSGgml_CudaInt8Override(mode);
 
+        // The rotated INT8 weight form (tsg_int8_rot.h): its copies, and the CUDA kernels' test seam (tsg_cuda_int8_rot.cu).
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_Int8RotCopies(long* bytes, double* seconds);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_CudaInt8RotProbe(int type, long k, long n, long t, int group, void* w, long wbytes,
+            float* x, int swiglu, sbyte* wcodes, float* wpeak, sbyte* xcodes, float* xpeak, int* sums, float* output);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        private static unsafe partial int TSGgml_MetalInt8RotProbe(int type, long k, long n, long t, int group, void* w, long wbytes,
+            float* x, int swiglu, sbyte* wcodes, float* wpeak, sbyte* xcodes, float* xpeak, int* sums, float* output);
+
+        internal static unsafe bool MetalInt8RotProbe(int type, long k, long n, long t, int group, byte[] w, float[] x, bool swiglu,
+            sbyte[] wcodes, float[] wpeak, sbyte[] xcodes, float[] xpeak, int[] sums, float[] output)
+        {
+            fixed (byte* pw = w)
+            fixed (float* px = x)
+            fixed (sbyte* pwc = wcodes)
+            fixed (float* pwp = wpeak)
+            fixed (sbyte* pxc = xcodes)
+            fixed (float* pxp = xpeak)
+            fixed (int* ps = sums)
+            fixed (float* po = output)
+                return TSGgml_MetalInt8RotProbe(type, k, n, t, group, pw, w.LongLength, px, swiglu ? 1 : 0, pwc, pwp, pxc, pxp, ps, po) != 0;
+        }
+
+        internal static unsafe (int Copies, long Bytes, double Seconds) Int8RotCopies()
+        {
+            long bytes = 0;
+            double seconds = 0;
+            int copies = TSGgml_Int8RotCopies(&bytes, &seconds);
+            return (copies, bytes, seconds);
+        }
+
+        internal static unsafe bool CudaInt8RotProbe(int type, long k, long n, long t, int group, byte[] w, float[] x, bool swiglu,
+            sbyte[] wcodes, float[] wpeak, sbyte[] xcodes, float[] xpeak, int[] sums, float[] output)
+        {
+            fixed (byte* pw = w)
+            fixed (float* px = x)
+            fixed (sbyte* pwc = wcodes)
+            fixed (float* pwp = wpeak)
+            fixed (sbyte* pxc = xcodes)
+            fixed (float* pxp = xpeak)
+            fixed (int* ps = sums)
+            fixed (float* po = output)
+                return TSGgml_CudaInt8RotProbe(type, k, n, t, group, pw, w.LongLength, px, swiglu ? 1 : 0, pwc, pwp, pxc, pxp, ps, po) != 0;
+        }
+
         internal static unsafe bool CudaInt8Probe(int type, long k, long n, long t, byte[] w, float[] x, sbyte[] wcodes, float[] wpeak,
             sbyte[] xcodes, float[] xpeak, int[] sums, float[] output)
         {

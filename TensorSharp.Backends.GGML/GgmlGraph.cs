@@ -161,6 +161,15 @@ namespace TensorSharp.GGML
                 throw new InvalidOperationException("ggml graph RowSteps failed: " + GgmlBasicOps.LastNativeError());
         }
 
+        /// <summary>The graph is one rank's of a ranked run (<see cref="GgmlGraphExecutor.CompileForRank"/>), which executes
+        /// ggml's own nodes between the ranks' sums: its regions are lowered to those, never to a DiT offload node. Before
+        /// the first node.</summary>
+        public void MarkRanked()
+        {
+            if (GgmlNative.TSGgml_GraphRanked(Handle, 1) == 0)
+                throw new InvalidOperationException("ggml graph Ranked failed: " + GgmlBasicOps.LastNativeError());
+        }
+
         /// <summary>The program's products of group-256 INT4 weights take int8 activations a token
         /// (<see cref="TensorSharp.Graph.GraphProgram.TokenInt8Activations"/>), where the backend has kernels for them. Before the
         /// first node.</summary>
@@ -648,6 +657,10 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_GraphRanked(IntPtr graph, int on);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial int TSGgml_GraphTokenInt8Activations(IntPtr graph, int on);
 
         [LibraryImport(DllName)]
@@ -661,6 +674,27 @@ namespace TensorSharp.GGML
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_GraphPreloadWeights(GgmlPreloadWeight* items, int count, string tag, int* uploaded);
+
+        [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_GraphPreloadWideWeights(GgmlPreloadWeight* items, int count, string tag, int flags,
+            int* uploaded, int* rotated);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_Int8RotAvailable();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial long TSGgml_Int8RotFormBytes(IntPtr data, int type, long k, long n, int flags);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_Int8RotRegisterCodes(IntPtr codes, IntPtr scales, int group, long k, long n);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial void TSGgml_Int8RotUnregisterCodes(IntPtr codes);
 
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
