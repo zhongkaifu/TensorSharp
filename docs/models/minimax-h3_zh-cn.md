@@ -288,6 +288,14 @@ fc2 直接读取 fc1 的 `[gate | value]` 输出，在收窄为 BF16 时完成 S
 每个 token 的激活各按自身峰值舍入为 int8，经 cuBLASLt 以 int32 精确累加，再用一遍把结果缩放回 F32，同样会改变输出。
 在 A100 80 GB 上（1344x768、124 帧、Turbo 8 步、39,844 个 token），fc1 的乘法由 50.3 ms 降到 31.8 ms，去噪单步由
 21.7 s 降到 20.2 s，热态整次请求由 203 s 降到 191-193 s；解码结果与 BF16 路径相差 30.6 dB PSNR，多次运行完全一致。
+自 2026-12 起，该选项把去噪器各块的投影保存为加载时一次生成的旋转 INT8 行（即 ComfyUI `*_int8_convrot` 文件的 ConvRot
+形式，见 [MiniMax-H3-Image](minimax-h3-image_zh-cn.md#以旋转-int8-行计算的-int8-乘法)），适用于 `ggml_cuda` 与 `ggml_metal`
+上任意大小的片段：此前短片段的乘法按存储形式运行，该选项不起作用（384x256、22 帧的片段开关前后输出字节相同）。在 RTX PRO
+4000 Blackwell 上，该片段的去噪单步由 0.46 s 降到 0.24 s（每组一次请求）。在 A40 上，640x384、22 帧的片段（20 步；每组 1 次
+预热加 2 次计时）开启该选项后单步 0.48 s，与引入旋转行之前相同（默认 0.88 s；stable-diffusion.cpp `--linear-type dit=i8`
+用同一 GGUF 为 0.74 s），第 10 帧与默认片段相差 28.2 dB（SSIM 0.890），此前为 20.7 dB（0.673）。这些行每个权重一字节，是 Q4_K 文件的 1.8 倍；若
+它们与某阶段所需内存放不进设备，去噪器按存储形式保留权重并在 stderr 说明。`minimax_h3_fl2va_pruned_int8_convrot.safetensors`
+与 `minimax_h3_fl2va_pruned_w6a8.safetensors` 可作为 `--model` 使用。
 `--diffusion-products int8-all`（DiT 与 VAE）对视频 VAE 解码器的 F16 投影做同样处理，并把每个权重的 int8 行保留在
 设备上供各分块复用。在 A100 80 GB 上，1344x768、124 帧片段的 196 个分块由 15.5 s 降到 13.7 s，与 F16 解码相差
 41-45 dB PSNR（下述改动之后为 11.6 s）。单个分块的 int8 乘法单独计时为 24 ms（F16 为 40 ms）。

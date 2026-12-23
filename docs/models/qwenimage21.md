@@ -1435,6 +1435,36 @@ this runs as int8 W8A8 on tensor cores. The part of vLLM-Omni's FP8 work that
 applied here was 8-bit prefix storage, which was removed with the retired native
 graph (see [Prefix KV cache](#prefix-kv-cache)).
 
+#### int8 products as rotated INT8 rows
+
+Since 2026-12 `--diffusion-products int8` holds the transformer's block projections as rotated INT8 rows: each weight
+is rotated by a block Hadamard matrix (256 inputs a block) and rounded to int8 a row, once, when the denoiser is made
+resident, and each token is rotated and rounded the same way as it is multiplied (the ConvRot form of ComfyUI's
+`*_int8_convrot` files and of stable-diffusion.cpp's `--linear-type i8`;
+[design](../design/diffusion-runtime.md#315-rotated-int8-products---diffusion-products-int8-as-built)). Every K-quant
+block projection takes the form (Q4_K, Q5_K, Q6_K, Q8_0: before, a Q5_K_S file's Q5_K and Q8_0 products stayed on
+ggml's kernels), the stored rows are not kept on the device, and q, k and v of a block share one rotated copy of
+their tokens. `qwen_image_2.1_int8_convrot.safetensors` and `qwen_image_2.1_turbo_int8_convrot.safetensors` are accepted
+as `--model` (with the Qwen3-VL-8B GGUF and the 2.1 VAE as companions; no LoRA plug-ins and no `--tp` with them).
+
+Measured on an A40, `qwen-image-2.1-turbo-Q5_K_S.gguf`, 1024x1024, eight steps, seed 42, one process a request, one
+warm-up and three measured requests an arm with the arms rotated (`eng/media-eval`, 2026-12-23):
+
+| Engine and products | Step, median [min-max] | First step | Denoise | Against its default picture | Against its F16 picture |
+|---|---:|---:|---:|---:|---:|
+| TensorSharp, default (`bf16`) | 0.960 s [0.960-0.970] | 2.11 s | 9.06 s | - | 24.7 dB, SSIM 0.908 |
+| TensorSharp, `int8` before (rows rounded as stored) | 0.780 s [0.780-0.780] | 2.08 s | 7.86 s | 24.0 dB, 0.933 | 21.0 dB, 0.860 |
+| TensorSharp, `int8`, rotated rows | 0.640 s [0.630-0.640] | 1.88 s | 6.58 s | 33.8 dB, 0.986 | 25.4 dB, 0.910 |
+| TensorSharp, ComfyUI's INT8 ConvRot file | 0.630 s [0.630-0.640] | 2.17 s | 6.84 s | - | 26.8 dB, 0.963 |
+| stable-diffusion.cpp `--linear-type dit=i8`, same GGUF | 0.488 s [0.488-0.490] | 1.57 s | 5.04 s | 32.9 dB, 0.988 | 24.6 dB, 0.906 |
+| ComfyUI 0.49, its INT8 ConvRot file | 0.413 s [0.406-0.413] | 2.88 s | 5.85 s | - | 36.9 dB, 0.990 (its BF16 DiT) |
+
+The 192 projections become 6.5 GiB of rows in about a second at load. The pictures are one seed of an eight-step
+sampler, where a small change of arithmetic moves details: the same rows read 32.9 to 38.6 dB against the default
+picture across two cards and two builds. With the same INT8 file TensorSharp's step is 0.63 s and ComfyUI's 0.41 s: the
+int8 products are about 0.27 s of TensorSharp's step, and the rest (attention, the rotary multiplications, norms and
+residual arithmetic as separate graph nodes) is what separates the two.
+
 ## Implementation and validation
 
 Qwen-Image-2.1 and Qwen-Image-2.1-Turbo are a family of the shared diffusion
