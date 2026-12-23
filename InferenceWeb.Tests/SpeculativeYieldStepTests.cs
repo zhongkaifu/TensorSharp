@@ -37,7 +37,7 @@ public partial class SpeculativeExecutionTests
     }
 
     private sealed record YieldRun(List<int> Windows, List<SequenceState> Sequences, FakeBatchedSpeculativeModel Model,
-        long Ticks, int Tokens, BatchExecutor Executor);
+        long Ticks, int Tokens, BatchExecutor Executor, int PlainPathSteps);
 
     /// <summary>
     /// <paramref name="steps"/> unified speculative steps of <paramref name="lanes"/> greedy requests on a fake trunk whose
@@ -45,7 +45,7 @@ public partial class SpeculativeExecutionTests
     /// Checks every stream against plain decoding's and the trunk's protocol.
     /// </summary>
     private static YieldRun RunYieldSteps(SpeculationOptions options, Action<FakeBatchedSpeculativeModel> configure, long rowCost,
-        double wrongShare, int steps, int lanes = 1)
+        double wrongShare, int steps, int lanes = 1, long plainCost = YieldStep)
     {
         const int prompt = 6;
         var clock = new SimulatedClock();
@@ -76,10 +76,31 @@ public partial class SpeculativeExecutionTests
         executor.SpecVerifyObserverForTests = record => windows.Add(record.Window);
         var step = typeof(BatchExecutor).GetMethod("TryBatchedSpeculativeDecode", BindingFlags.Instance | BindingFlags.NonPublic)!;
         long t0 = clock.Now;
+        int plainPathSteps = 0;
         for (int i = 0; i < steps; i++)
         {
             var results = new List<SequenceStepResult>();
-            Assert.True((bool)step.Invoke(executor, new object[] { work, results })!);
+            if (!(bool)step.Invoke(executor, new object[] { work, results })!)
+            {
+                // Declined with nothing consumed (a parked request whose drafter picks up after a gap): the step is the
+                // plain decode the unified forward runs, at plain decoding's cost.
+                Assert.Empty(results);
+                plainPathSteps++;
+                clock.Advance(plainCost);
+                foreach (var item in work)
+                {
+                    SequenceState seq = item.Sequence;
+                    int at = seq.NumComputedTokens;
+                    seq.AppendOutputToken(seq.PendingDeviceToken ?? model.ExpectedNext(at - 1));
+                    seq.AdvanceComputedTokens(1);
+                    seq.PendingDeviceToken = model.ExpectedNext(at);
+                    seq.PendingDevicePosition = at + 1;
+                    model.Start(seq.RequestId, at + 1);
+                    results.Add(new SequenceStepResult { Sequence = seq, TokensForwarded = 1, IsPrefill = false, ForwardElapsedTicks = plainCost / lanes });
+                }
+                executor.NoteParkedPlainSteps(results);
+                continue;
+            }
             Assert.Equal(lanes, results.Count);
             Assert.All(results, result => Assert.Null(result.Error));
         }
@@ -93,7 +114,7 @@ public partial class SpeculativeExecutionTests
             tokens += seq.OutputTokens.Count;
         }
         Assert.Empty(model.ProtocolViolations);
-        return new YieldRun(windows, work.ConvertAll(w => w.Sequence), model, clock.Now - t0, tokens, executor);
+        return new YieldRun(windows, work.ConvertAll(w => w.Sequence), model, clock.Now - t0, tokens, executor, plainPathSteps);
     }
 
     private static SpeculationOptions YieldBlockOptions => new() { Enabled = true, SpeculatorName = SpeculatorRegistry.Block };
@@ -191,6 +212,29 @@ public partial class SpeculativeExecutionTests
         else
             Assert.True(run.Model.BlockDraftCalls < 120, $"a losing drafter ran {run.Model.BlockDraftCalls} passes in 400 steps");
         Assert.InRange(stats.PlainMsPerToken * System.Diagnostics.Stopwatch.Frequency / 1000.0, YieldStep * 0.95, YieldStep * 1.3);
+    }
+
+    /// <summary>
+    /// A per-token head that is always wrong, on a trunk whose one-row verify costs 1.6 times a plain decode step (Gemma 4
+    /// E4B and 26B-A4B on an RTX PRO 4000). Parked as a one-row verify the request ran at 0.63 of plain decoding's speed
+    /// and its governor priced plain decoding at that; parked on the plain step it runs within a few percent of plain
+    /// decoding, and that is the price drafting is judged against.
+    /// </summary>
+    [Fact]
+    public void Governor_AParkedHeadDecodesOnThePlainStep_WhichIsWhatPlainDecodingIsPricedAt()
+    {
+        var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead };
+        var run = RunYieldSteps(options, m =>
+        {
+            m.DraftCost = 13_000;
+            m.VerifyCost = YieldStep * 16 / 10;
+        }, rowCost: 13_000, wrongShare: 1.0, steps: 600);
+        Assert.True(run.PlainPathSteps > 450, $"{run.PlainPathSteps} of 600 steps took the plain decode path");
+        double tokensAStep = (double)run.Tokens * YieldStep / run.Ticks;
+        Assert.True(tokensAStep > 0.9, $"{tokensAStep:F3} tokens a plain step's time");
+        var stats = run.Sequences[0].SpecStats;
+        Assert.InRange(stats.PlainMsPerToken * System.Diagnostics.Stopwatch.Frequency / 1000.0, YieldStep * 0.99, YieldStep * 1.06);
+        Assert.True(stats.PlainSteps >= run.PlainPathSteps);
     }
 
     /// <summary>Two requests in one step: one window for both, chosen from what both are expected to keep; each stream is its

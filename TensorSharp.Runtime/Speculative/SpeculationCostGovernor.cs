@@ -237,7 +237,7 @@ namespace TensorSharp.Runtime.Speculative
         }
 
         private double EvidenceSpecMs => _evSpecTokens > 0 ? _evSpecTicks * 1000.0 / Stopwatch.Frequency / _evSpecTokens : 0;
-        private double EvidencePlainMs => _evPlainTokens > 0 ? _evPlainTicks * 1000.0 / Stopwatch.Frequency / _evPlainTokens : 0;
+        private double EvidencePlainMs => _evPlainTokens > 0 ? Steady(_evPlainTicks * 1000.0 / Stopwatch.Frequency / _evPlainTokens) : 0;
 
         /// <summary>
         /// Measure speculation against plain decoding at runtime and skip drafting
@@ -290,6 +290,7 @@ namespace TensorSharp.Runtime.Speculative
                 _consecutiveLosses = 1;
             // Samples of the previous request's text say nothing about this one.
             ResetRound();
+            _plainRecentCount = _plainRecentHead = 0;
         }
 
         /// <summary>
@@ -297,13 +298,17 @@ namespace TensorSharp.Runtime.Speculative
         /// concurrent interlude serves it on the batched or serial fused path - still
         /// elapse a park or a hold, so a resumed context does not start a fresh round.
         /// </summary>
-        public void NoteExternalPlainSteps(int steps)
+        public void NoteExternalPlainSteps(int steps, long elapsedTicks = 0)
         {
             if (!Enabled || steps <= 0)
                 return;
             int parked = Math.Min(steps, _parkedRemaining);
             _parkedRemaining -= parked;
             ParkedSteps += parked;
+            // Timed, they are what plain decoding costs: the baseline's best samples (a parked request's own decode steps).
+            if (elapsedTicks > 0)
+                for (int i = 0; i < steps; i++)
+                    RecordPlainSample(elapsedTicks / steps, _anchorTokens);
             _recheckRemaining = Math.Max(0, _recheckRemaining - (steps - parked));
         }
 
@@ -441,7 +446,7 @@ namespace TensorSharp.Runtime.Speculative
 
             // A win on either the round (worst sample trimmed) or the long-run evidence: a short re-probe that lands on
             // an unlucky stretch does not overrule the steps before it, and a real loss shows in both.
-            double plainMs = MsPerToken(_plainTicks, _plainTokens);
+            double plainMs = Steady(MsPerToken(_plainTicks, _plainTokens));
             _specWins = specMs <= plainMs * _winMargin
                 || (EvidenceSpecMs > 0 && EvidencePlainMs > 0 && EvidenceSpecMs <= EvidencePlainMs * EvidenceMargin);
             if (_specWins) Wins++; else Losses++;
@@ -465,13 +470,52 @@ namespace TensorSharp.Runtime.Speculative
         /// </summary>
         private void RecordPlainSample(long elapsedTicks, int tokensEmitted)
         {
+            elapsedTicks = SteadyPlainTicks(elapsedTicks, tokensEmitted);
             if (!_plainFirstSkipped) { _plainFirstSkipped = true; return; }
             _plainTicks += elapsedTicks;
             _plainTokens += tokensEmitted;
             _plainSamples++;
             AddPlainEvidence(elapsedTicks, tokensEmitted);
-            PlainMsPerToken = MsPerToken(_plainTicks, _plainTokens);
+            PlainMsPerToken = Steady(MsPerToken(_plainTicks, _plainTokens));
         }
+
+        /// <summary>
+        /// Plain decoding is priced at what it costs when it runs steadily, which is what parking buys: the cheapest of the
+        /// last <see cref="PlainFloorWindow"/> plain steps (a token), with <see cref="PlainFloorSlack"/> of slack. A plain
+        /// step taken between speculative ones is dearer than that wherever changing the step's shape costs something
+        /// (ggml-cuda records a graph again from its second run in a row): Gemma 4 E4B and 26B-A4B on an RTX PRO 4000
+        /// measured such steps at 19.5 and 8.4 ms a token where plain decoding takes 10.2 and 6.2, and against that price
+        /// drafting that lost a third of the speed read as a win. A calibration run's last steps and every parked run are
+        /// steady, so the price is found by the first verdict; a new request starts it over (its context is another length).
+        /// </summary>
+        private const int PlainFloorWindow = 16;
+        private const double PlainFloorSlack = 1.05;
+        private readonly double[] _plainRecent = new double[PlainFloorWindow];
+        private int _plainRecentCount, _plainRecentHead;
+
+        private long SteadyPlainTicks(long elapsedTicks, int tokensEmitted)
+        {
+            _plainRecent[_plainRecentHead] = (double)elapsedTicks / tokensEmitted;
+            _plainRecentHead = (_plainRecentHead + 1) % PlainFloorWindow;
+            if (_plainRecentCount < PlainFloorWindow) _plainRecentCount++;
+            return (long)Math.Min(elapsedTicks, Math.Ceiling(SteadyPlainTicksPerToken * PlainFloorSlack * tokensEmitted));
+        }
+
+        private double SteadyPlainTicksPerToken
+        {
+            get
+            {
+                double floor = double.MaxValue;
+                for (int i = 0; i < _plainRecentCount; i++) floor = Math.Min(floor, _plainRecent[i]);
+                return floor;
+            }
+        }
+
+        /// <summary>A plain cost a token as verdicts read it: no more than steady plain decoding's (samples taken before
+        /// the steady price was seen are in the sums it was averaged from).</summary>
+        private double Steady(double plainMs)
+            => _plainRecentCount == 0 ? plainMs
+                : Math.Min(plainMs, SteadyPlainTicksPerToken * PlainFloorSlack * 1000.0 / Stopwatch.Frequency);
 
         /// <summary>
         /// Drop every verdict and start measuring from scratch. A park decided on
@@ -489,6 +533,7 @@ namespace TensorSharp.Runtime.Speculative
             _wideWin = false;
             Wins = Losses = ParkedSteps = 0;
             _evSpecTicks = _evSpecTokens = _evPlainTicks = _evPlainTokens = _evSpecSteps = 0;
+            _plainRecentCount = _plainRecentHead = 0;
             // A fresh governor has measured nothing; leaving the last run's
             // rates behind would make a per-turn log report numbers from the
             // previous turn's context length.

@@ -352,7 +352,7 @@ namespace TensorSharp.Runtime.Speculative
         /// re-ran the probe on every 1 -> N -> 1 transition. Requires
         /// <see cref="CanSeedCommitted"/>.
         /// </summary>
-        public void CatchUp(int[] tokens, int startPos)
+        public void CatchUp(int[] tokens, int startPos, long plainTicks = 0)
         {
             ArgumentNullException.ThrowIfNull(tokens);
             if (!CanSeedCommitted)
@@ -362,8 +362,33 @@ namespace TensorSharp.Runtime.Speculative
                 return;
             _speculator.Commit(tokens, null, startPos);
             _carryValid = !NeedsHidden;
-            Governor.NoteExternalPlainSteps(tokens.Length);
+            if (plainTicks > 0)
+            {
+                // Its own plain steps, taken while its drafter was parked (ParkedOnPlainDecode).
+                Stats.PlainSteps += tokens.Length;
+                Stats.PlainTicks += plainTicks;
+                if (Governor.IsParked)
+                    Stats.ParkedSteps += tokens.Length;
+            }
+            Governor.NoteExternalPlainSteps(tokens.Length, plainTicks);
+            if (plainTicks > 0)
+            {
+                Stats.PlainMsPerToken = Governor.PlainMsPerToken;
+                Stats.GovernorParkedSteps = Governor.ParkedSteps - _governorParkedAtStart;
+            }
         }
+
+        /// <summary>
+        /// Whether this request, served alone, should take its next step on the plain decode path rather than as a one-row
+        /// verify: the governor has parked its drafter, and the drafter picks up after a gap by itself (a weight-free
+        /// lookup, a per-token head that keeps no state of its own; a block drafter's ring is kept in step by the verify
+        /// that writes it, so it stays there). The parked request then decodes exactly as an unspeculating one does
+        /// - its plain steps are the plain baseline, not a dearer stand-in for it - and <see cref="CatchUp"/> hands the
+        /// speculator the tokens when it is next asked.
+        /// </summary>
+        public bool ParkedOnPlainDecode
+            => Governor.Enabled && Governor.IsParked && CanSeedCommitted
+                && (!NeedsHidden || (_speculator.DraftsPerToken && _speculator.CanArmAfterPrefixReuse));
 
         /// <summary>
         /// Whether <see cref="SeedCommitted"/> can arm this execution over tokens the

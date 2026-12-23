@@ -34,6 +34,31 @@ public class SpeculationCostGovernorTests
         return g;
     }
 
+    /// <summary>
+    /// Plain steps taken between speculative ones cost 16 ms where plain decoding, run steadily, costs 10 (the last step of
+    /// a calibration run is steady). A drafter at 13 ms a token loses to plain decoding by 30%; against the interleaved
+    /// steps' average it read as a win.
+    /// </summary>
+    [Fact]
+    public void PlainIsPricedAtSteadyDecoding_NotAtStepsTakenBetweenSpeculativeOnes()
+    {
+        var g = new SpeculationCostGovernor { Enabled = true };
+        g.Reset();
+        for (int i = 0; i < 9; i++)
+        {
+            Assert.True(g.AllowsSpeculation(), $"probe step {i}");
+            g.Record(speculated: true, tokensEmitted: 2, elapsedTicks: Ticks(26));
+        }
+        foreach (int ms in new[] { 16, 16, 16, 10 })
+        {
+            Assert.False(g.AllowsSpeculation());
+            g.Record(speculated: false, tokensEmitted: 1, elapsedTicks: Ticks(ms));
+        }
+        Assert.True(g.IsParked, "13 ms a token against plain decoding's 10 is a loss");
+        Assert.InRange(g.PlainMsPerToken, 10.0, 10.6);
+        Assert.Equal(1, g.Losses);
+    }
+
     [Fact]
     public void AWinKeepsHoldingWhileItsStepsStayCheap()
     {

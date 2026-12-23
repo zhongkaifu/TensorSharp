@@ -219,6 +219,11 @@ namespace TensorSharp.Runtime.Scheduling
             // the sequence's next output token (re-sampling from LastLogits
             // would bias toward the drafts); -1 when no draw is pending.
             public int PendingNextToken = -1;
+            // Set while the request takes its steps on the plain decode path because its drafter is parked
+            // (SpeculativeExecution.ParkedOnPlainDecode): those steps' forward time, handed to the governor as its plain
+            // baseline when the context catches up.
+            public bool OnPlainPark;
+            public long ParkedPlainTicks;
             public NGramSpeculator? SuffixLookup;
             public int IndexedSuffixTokens;
             public int NextSuffixProbe;
@@ -2271,6 +2276,8 @@ namespace TensorSharp.Runtime.Scheduling
             if (speculating != null)
                 TryRunBatchedSpeculativeSubset(speculating, results, ref handled);
             ForwardUnifiedApart(model, prepared, handled, results);
+            if (speculating != null)
+                NoteParkedPlainSteps(results);
             return results;
         }
 
@@ -2939,6 +2946,20 @@ namespace TensorSharp.Runtime.Scheduling
 
         /// <summary>The prepared decode tokens of requests that can speculate on this step, or null: the model
         /// verifies several requests' windows in one forward and speculation is on and pays on it.</summary>
+        /// <summary>The plain decode steps of requests whose drafter is parked (<see cref="SpecSeqContext.OnPlainPark"/>): their
+        /// forward time is the governor's plain baseline, handed over when the context next catches up.</summary>
+        internal void NoteParkedPlainSteps(List<SequenceStepResult> results)
+        {
+            foreach (var result in results)
+            {
+                if (result.Sequence == null || result.IsPrefill || result.Error != null
+                    || !_fusedSpecCtx.TryGetValue(result.Sequence.RequestId, out var ctx) || !ctx.OnPlainPark)
+                    continue;
+                ctx.ParkedPlainTicks += result.ForwardElapsedTicks;
+                ctx.OnPlainPark = false;
+            }
+        }
+
         private List<ScheduledSequenceWork>? UnifiedSpeculativeDecodes(List<ScheduledSequenceWork> prepared)
         {
             if (!SpeculationEnabledThisStep || _model is not IBatchedSpeculativeTarget
@@ -3897,6 +3918,15 @@ namespace TensorSharp.Runtime.Scheduling
                     return false;
                 ctxs[i] = ctx;
             }
+            // A lone request whose drafter the governor has parked, and whose drafter picks up after a gap, decodes on the
+            // plain step: what `--no-spec` runs, and what the governor's baseline is then measured on. As a one-row verify
+            // its parked steps were dearer than plain decoding wherever the two are different graphs (Gemma 4 E4B on an
+            // RTX PRO 4000: 16.7 ms a parked step against 10.2 ms a plain one), so parking did not give plain speed back.
+            if (n == 1 && ctxs[0].Exec.ParkedOnPlainDecode)
+            {
+                ctxs[0].OnPlainPark = true;
+                return false;
+            }
             // Drafts are proposed for the widest window; the verify then takes four rows
             // when every sequence's confidence-gated draft fits them, the whole window
             // otherwise. A row still costs its column of every projection and FFN, but
@@ -4559,7 +4589,9 @@ namespace TensorSharp.Runtime.Scheduling
                 var gap = new int[prevComputed - ctx.NextPosition];
                 for (int i = 0; i < gap.Length; i++)
                     gap[i] = seq.TokenAt(ctx.NextPosition + i);
-                ctx.Exec.CatchUp(gap, ctx.NextPosition);
+                ctx.Exec.CatchUp(gap, ctx.NextPosition, ctx.ParkedPlainTicks);
+                ctx.ParkedPlainTicks = 0;
+                ctx.OnPlainPark = false;
                 ctx.NextPosition = prevComputed;
                 ctx.PendingNextToken = -1;   // the plain path drew and consumed it
             }

@@ -107,6 +107,22 @@ namespace TensorSharp.Runtime.Speculative
             public readonly int[] Samples = new int[MaxRows + 1];
             private readonly bool[] _seen = new bool[MaxRows + 1];
             public double RateTokens, RateTicks;
+            // The last one-row steps: the cheapest is what a step costs when one-row steps run steadily.
+            private readonly double[] _oneRecent = new double[16];
+            private int _oneCount, _oneHead;
+
+            /// <summary>What a one-row step costs when such steps follow one another (plain decoding): the cheapest of the
+            /// last sixteen. One taken between verify windows is dearer wherever a change of the step's shape costs
+            /// something. 0 before any was measured.</summary>
+            public double SteadyOne
+            {
+                get
+                {
+                    double floor = 0;
+                    for (int i = 0; i < _oneCount; i++) floor = floor == 0 ? _oneRecent[i] : Math.Min(floor, _oneRecent[i]);
+                    return floor;
+                }
+            }
 
             public void Record(int count, long ticks)
             {
@@ -116,6 +132,12 @@ namespace TensorSharp.Runtime.Speculative
                 {
                     _seen[count] = true;   // the count's first run builds its graph
                     return;
+                }
+                if (count == 1)
+                {
+                    _oneRecent[_oneHead] = ticks;
+                    _oneHead = (_oneHead + 1) % _oneRecent.Length;
+                    if (_oneCount < _oneRecent.Length) _oneCount++;
                 }
                 if (Samples[count] >= 1 && ticks * LowFactor < Mean[count])
                 {
@@ -258,7 +280,8 @@ namespace TensorSharp.Runtime.Speculative
         {
             if (!_costs.TryGetValue(lanes, out CostCurve? t))
                 return 0;
-            double plain = StepCost(lanes, 1);
+            // Plain decoding's rate is that of one-row steps run steadily, not of one between two windows.
+            double plain = t.SteadyOne > 0 ? t.SteadyOne : StepCost(lanes, 1);
             double plainRate = plain > 0 ? Sequences(lanes) / plain : 0;
             double realized = t.RateTicks > 0 ? t.RateTokens / t.RateTicks : 0;
             return Math.Max(plainRate, realized);
