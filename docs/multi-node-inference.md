@@ -218,15 +218,8 @@ of tensor sharding. `LayerSplitPlan` supplies contiguous ownership and weighted
 partitioning. Dense adapters can use `ModelBase.ConfigureLayerPlacement` and
 `ForwardLayerPipeline`, route weights and KV allocations through the selected
 layer allocator, and leave embedding/output work at the endpoints. Mistral 3 is
-the complete managed example. Native executors can use the same group through
-a callback. On the shared runtime, DeepSeek V4.1's stage carry and stage extra
-show a boundary containing more than hidden activations.
-
-`NativeDistributedExecution` supplies a common managed bridge for native
-all-reduce and opaque stage callbacks, startup configuration agreement and
-network abort. The model retains its delegates through native handle cleanup.
-Opaque transfers preserve every bit, including non-float state and partial
-final words; they perform no arithmetic or lossy encoding.
+the complete managed example. On the shared runtime, DeepSeek V4.1's stage carry
+and stage extra show a boundary containing more than hidden activations.
 
 An adapter must transfer every state value needed by later stages, retain cache
 ownership across refill/reset/truncate, and agree on numerical settings before

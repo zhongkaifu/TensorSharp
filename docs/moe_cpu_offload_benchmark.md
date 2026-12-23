@@ -721,4 +721,3 @@ Diagnostics worth knowing:
 | `TS_GGML_NODE_PROFILE=1` | Runs a whole-model graph node by node and dumps the cost per op type. `TS_GGML_NODE_PROFILE_EVERY` sets the dump interval (default 64 graphs). |
 | `TS_HOST_MOE_TIMING=1` | Splits an offloaded layer into setup vs host matmul; prints streamed bytes, used experts, effective bandwidth. `=2` adds a per-weight transfer rate. |
 | `TS_HOST_MOE_DEBUG=1` | Prints the segment plan and each seam's activation norms. |
-| `TS_HOST_MOE_VERIFY=1` | Runs the on-GPU expert chain alongside the host one and reports the divergence. |

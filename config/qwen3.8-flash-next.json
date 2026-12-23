@@ -68,7 +68,7 @@
   // The DFlash2 drafter: naming it is the request to speculate (no --spec needed); pass --no-spec to decode without
   // it. Its block drafts (up to 6 a step, confidence gate 0.5) are the engine's defaults; drafts are verified as one
   // batched forward on ggml_metal. Concurrent requests decode together in batched steps that read each weight once
-  // for all of them (TS_SPEC_TURNS=1 restores one request's speculative turn at a time).
+  // for all of them.
   //
   // Not set, deliberately: TS_DFLASH_DRAFT_VOCAB (Strata's 106K draft vocabulary). The draft gets 1.3 ms faster, but
   // decode moved +4.5% on English, -6.1% on Chinese and -1.9% on code (the subset drafts fewer of their tokens).

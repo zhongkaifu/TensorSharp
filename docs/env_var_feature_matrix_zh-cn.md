@@ -33,16 +33,11 @@ DiffusionGemma 当前不属于已注册的 TestMatrix 功能目录：还没有 d
 
 ## 连续批处理 / 批处理前向
 
-旧的 Nemotron-H 模型（`NemotronModel`）已于 2026-11 删除（Nemotron-H 在所有后端上都运行在共享解码运行时上）；它的开关
-`TS_NEMOTRON_MAMBA2_BATCHED_NATIVE`、`TS_NEMOTRON_MAMBA2_NATIVE_PREFILL_MIN_TOKENS`、`TS_MAMBA2_PREFILL_CACHE_MB`、
-`TS_NEMOTRON_ATTN_SCORE_BUDGET_MB`、`TS_NEMOTRON_MOE_PREFILL_BATCHED_MIN_TOKENS`、`TS_NEMOTRON_MULTIMODAL_WARMUP`、
-`TS_NEMOTRON_MULTIMODAL_WARMUP_TILES` 与 `TS_TP_SNAPSHOT_TRACE` 现在会让服务器或 CLI 在启动时停止，并给出说明变更的消息。
-`TS_NEMOTRON_IMAGE_MAX_TILES` 与 `TS_NEMOTRON_AUDIO_MMPROJ` 仍然有效。
+随读取它们的代码一起移除的变量不在本文档中列出。设置其中任何一个，服务端或 CLI 都会在启动时以
+`<NAME> was removed: <advice> Unset it.` 停止；完整列表及每个名字的建议见 `TensorSharp.Runtime/RemovedCliFlags.cs`
+中的 `RemovedEnvironmentVariables`。
 
-旧的 GPT-OSS 模型（`GptOssModel`）已于 2026-11 删除（GPT-OSS 在所有后端上都运行在共享解码运行时上）；它的开关
-`TS_GPTOSS_FUSED_DECODE_MAX_CTX`、`TS_GPTOSS_FUSED_ATTN_MAX_SEQ`、`TS_GPTOSS_PREFILL_F16` 与 `TS_GPTOSS_PREFILL_CHUNK`
-现在会让服务器或 CLI 在启动时停止，并给出说明变更的消息。GPT-OSS 的提示步遵循 `TS_PREFILL_CHUNK`，其滑动窗口环把一步
-限制在 512 行以内。
+GPT-OSS 的提示步遵循 `TS_PREFILL_CHUNK`，其滑动窗口环把一步限制在 512 行以内。
 
 | 环境变量 | 适用范围 | 功能影响 | 运行时 baseline | Sweep 值 | 默认 sweep |
 |---|---|---|---|---|---|
@@ -73,16 +68,8 @@ TensorAgent 在每次加载模型之前写入自己的取值（`EngineMemoryPoli
 
 ## KV Cache / 上下文
 
-Qwen 3.5 / 3.6 / 3.8 家族与 Qwen 3.8 Flash Next 的直连 CUDA 引擎以及 NInfer 支持已于 2026-11 移除；`--backend cuda`
-现在在共享解码运行时上运行这些模型族。它们的变量随之移除，现在设置会让服务端或 CLI 在启动时报错退出：引擎自己的
-变量（运行时仍读取的 `TS_Q4E_HC_Q8` 与 `TS_Q4E_MTP_EXPERTS` 除外）、`TS_MOE_TIER_ADAPT_SWAPS`、
-`TS_MOE_TIER_ADAPT_EVERY`、`TS_MOE_TIER_ADAPT_ASYNC`、`TS_MOE_TIER_ADAPT_PROMPT_SWAPS` 与 `TS_NINFER_GGUF_DIR`。完整列表见
-`TensorSharp.Runtime/RemovedCliFlags.cs` 中的 `RemovedEnvironmentVariables`。`TS_PLE_EXPLICIT_READ` 也不再被读取：运行时
-对文件映射表中 1024 行及以上的 PLE 行 gather 总是显式读取（在原生 I/O 线程组上每行一次 `pread`，线程数由 `TS_PLE_IO_THREADS` 决定）。它不在该列表中，设置它不起任何作用。
-
-旧 Gemma 4 模型已于 2026-11 移除（Gemma 4 在所有后端上运行于共享解码器运行时）；它的开关 `TS_GGML_FUSED_PLE`、
-`TS_GEMMA4_TP_FUSED_MOE`、`TS_BATCHED_FUSED_MOE`、`TS_GMTP_PROFILE` 与 `TS_MLX_LOCAL_KV_MATERIALIZE_INTERVAL` 现在会在启动时
-让服务端或 CLI 报错退出。
+运行时对文件映射表中 1024 行及以上的 PLE 行 gather 总是显式读取（在原生 I/O 线程组上每行一次 `pread`，线程数由
+`TS_PLE_IO_THREADS` 决定）。
 
 | 环境变量 | 适用范围 | 功能影响 | 运行时 baseline | Sweep 值 | 默认 sweep |
 |---|---|---|---|---|---|
@@ -181,7 +168,6 @@ Qwen 3.5 / 3.6 / 3.8 家族与 Qwen 3.8 Flash Next 的直连 CUDA 引擎以及 N
 | `TS_MLX_IQ4XS_MATVEC_MAX_ROWS` | MLX 上的 IQ4_XS matmul | 行数不超过该值时，IQ4_XS 以矩阵-向量乘运行（移植自 ggml-metal 的 `kernel_mul_mv_iq4_xs_f32`）；更多行且不超过 `TS_MLX_IQ_FEWROW_MAX_ROWS` 时走少行核函数，再多则把 IQ4_XS 反量化为 F16（每片不超过 256 MB）并用 MLX 的 GEMM 相乘 | `4` | 整数 >= 0 | 否 |
 | `TS_MLX_IQ_FEWROW_MAX_ROWS` | MLX 上原始 i-quant / K-quant 的 matmul（IQ2_XXS、IQ2_XS、IQ2_S、IQ3_XXS、IQ3_S、IQ1_S、IQ1_M、IQ4_XS、Q2_K、Q3_K、Q6_K） | 少行核函数接受的最大行数（从 2 行起），用于推测解码的验证窗口和较短的提示词或提示词分块。8 行以内（以及没有张量 API 时的所有行数）：ggml-metal 的少行 MMA 布局，threadgroup 内各 simdgroup 切分 K，每个 lane 把自己的权重只解码一次、直接放进 simdgroup 矩阵寄存器（F32）；Qwen3.8-27B-UD-IQ3_XXS 在 M5 Pro 上 8 行前向 128 -> 79 ms（ggml_metal 87）。9 行起（`TS_MLX_FEWROW_TENSOR` 生效时）同样切分 K，乘法改在张量 API 上做（F16 操作数，F32 求和）：16 行 151 -> 82 ms（ggml_metal 153），32 行 599 -> 104（291），512 行 1377 -> 1205（1289）。`0` 让这些行数改走旧的 simdgroup 与逐输出核函数 | 有张量 API 时 `1024`，否则 `31` | 整数 >= 0 | 否 |
 | `TS_MLX_FEWROW_TENSOR` | 上面的少行 matmul 在 9 行起、支持 Metal 4 张量 API 的 Apple GPU 上（M5 及以后；MLX 0.32+） | 改在 GPU 核心的矩阵单元上运行：8 行以上 F32 simdgroup 乘法与反量化 GEMM 每次调用都要复制一份 F16 权重，这两者都用不到矩阵单元。每个 simdgroup 把 32 个权重行的一个 64 值块解码进自己的 tile，再与 16、32 或 64 行输入相乘。启动后构建并运行一次核函数来判定；没有该 API 的设备或 SDK 继续使用 simdgroup 核函数（以及 31/32 行的默认值）。`0` 在所有设备上都不用它 | 启用（`1`） | `0`、`1` | 否 |
-| `TS_MLX_GDN_ROWS_FUSED` | MLX 上 Qwen 3.5-3.8 的 GatedDeltaNet，在前向需要每一行的递归状态时（推测验证窗口） | 用一个 kernel 跑完整个窗口的递归，并边算边写出每一行的状态，而不是每行调用一次递归；部分接受的验证会回滚到这些逐行状态。`0` 恢复为每行一次调用 | 启用（`1`） | `0`、`1` | 否 |
 | `TS_MLX_IQ_DEQUANT_GEMM_MIN_ROWS` | 同上原始类型（Q6_K 与 IQ4_XS 用各自的开关） | 从该行数起把权重反量化为 F16（分片）并用 MLX 的 GEMM 相乘，而非少行核函数：Qwen3.8-27B-UD-IQ3_XXS 2.3K token 预填充 74 s -> 6 s；2048 行时比张量 API 少行核函数快 5%，1024 行时持平。`0` 保留 simdgroup 核函数 | `TS_MLX_IQ_FEWROW_MAX_ROWS` 加一（有张量 API 时 `1025`，否则 `32`） | 整数 >= 0 | 否 |
 | `TS_MLX_AFFINE_FEWROW_MAX_ROWS` | MLX 仿射权重（Q4_K、Q8_0、Q4_0/Q4_1 以及 MLX 原生 4 位和 8 位文件，F16 缩放） | 这类 matmul 走上面少行核函数的最大行数（从 2 行起）：按所在组的缩放与偏置解码打包的值，而不是用 MLX 的 `quantized_matmul`（在 M5 Pro 上行数很少时它只有约 120 GB/s）。Qwen3.8-27B 的 DFlash2 草稿器（Q4_K）：每次起草 17.6 -> 13.4 ms，长生成 27-28 -> 29-32 tok/s；Gemma 4 E2B Q8_0：8 行 28 -> 22 ms，128 行 87 -> 68（256 行起 MLX 更快）。`0` 让所有行数都交给 MLX | 有张量 API 时 `128`，否则 `8` | 整数 >= 0 | 否 |
 
@@ -240,46 +226,8 @@ TestMatrix 配置中 sweep。
 注册进 `EnvVarMatrix.All`。在纯 C# 的 `cpu` 后端上，未指定尺寸的请求使用 1 百万像素的自动面积（1024x1024，
 编辑时沿用第一张参考图的宽高比），而不是原生的 2048x2048；`ggml_cpu` 与 GPU 后端保持 2048x2048。实测数据与其余诊断开关见 [Qwen-Image-2.1 卡片](models/qwenimage21_zh-cn.md)。
 
-Qwen-Image-2.1 已于 2026-11 迁移到共享的扩散运行时，它所取代的两个 Transformer（原生整图前向与纯 C#
-Transformer）的开关随之移除。设置其中任何一个，服务端或 CLI 都会在启动时报错退出，并提示
-`<NAME> was removed: <advice> Unset it.`（见 `TensorSharp.Runtime/RemovedCliFlags.cs` 中的
-`RemovedEnvironmentVariables`）：
-
-- `TS_QWEN21_FLASH`、`TS_QWEN21_PAD_MASK`、`TS_QWEN21_CUDNN_ATTENTION`、`TS_QWEN21_CUBLAS_MATMUL`、
-  `TS_QWEN21_CUBLAS_MIN_ROWS`、`TS_QWEN21_GRAPH_REUSE`、`TS_QWEN21_GRAPH_TRACE`：Transformer 以运行时的计算图
-  程序运行，这些程序按后端选择内核（在 `ggml_cuda` 上与已移除的原生计算图相同：256 行起走 cuBLAS，注意力走
-  cuDNN），并保留编译好的执行计划。
-- `TS_QWEN21_PREFIX_CACHE`：前缀 KV 缓存始终开启；超过设备空闲内存一半的缓存会被自动拒绝，该请求每一步都
-  重新计算前缀。
-- `TS_QWEN21_PREFIX_CACHE_TYPE`：缓存保存注意力实际读取的类型（Metal 与 CUDA 上为 F16，其他为 F32），因此
-  缓存步与不缓存时相同；8 位存储（`q8_0`、`q8_0_v`）已移除。
-- `TS_QWEN21_PREFIX_CACHE_MAX_MIB`：没有替代（"最多使用空闲内存一半"的规则仍然有效）。
-- `TS_QWEN21_CPU_MATMUL`、`TS_QWEN21_CPU_GATHER_V`、`TS_QWEN21_CPU_DEPTH`、`TS_QWEN21_CPU_MLP_ROWS`、
-  `TS_QWEN21_CPU_ROUND_ACTIVATIONS`、`TS_QWEN21_CPU_GELU_FP16`、`TS_QWEN21_CPU_PROFILE`：`cpu` 后端在托管张量
-  执行器上运行 Transformer 的计算图程序；这些开关调节的纯 C# Transformer 已移除。
-- `TS_QWEN21_MEMORY`：运行会记录每个阶段的秒数与驻留计划（`[diffusion]` 日志行）；按阶段的进程内存报告没有
-  替代。
-
-为 Qwen-Image-2.1 的伴随组件（VAE、Qwen3-VL-8B 文本编码器及其视觉编码器）选择执行路径、或对它们做跟踪与计时的
-开关也已移除。每个组件保留原来的默认路径；设置其中任何一个，服务端或 CLI 同样会在启动时报错退出：
-
-- `TS_QWEN_VAE_GPU`、`TS_QWEN_VAE_FUSED`、`TS_QWEN21_VAE_FUSED`、`TS_QWEN21_VAE_ATTN`：VAE 在 `ggml_cuda` 与
-  `ggml_metal` 上运行整 VAE 计算图，在 `ggml_cpu` 与 `ggml_vulkan` 上在设备上逐卷积运行（Vulkan 从不使用整图），
-  在 `cpu` 上以托管代码（packed GEMM）运行。在 GGML 后端上，它的注意力总是走设备内核；只有设备调用失败时才
-  改用托管实现。
-- `TS_QWEN_VAE_CONV_TILE_BYTES`：设备卷积的 im2col 估计超过固定的 1 GiB 时，按水平条带拆分。
-- `TS_QWEN_VAE_FUSED_IM2COL_BUDGET`：整 VAE 计算图在临时缓冲不超过固定的 2 GiB 时把卷积展开为 im2col，超过时
-  改用直接卷积。
-- `TS_QWEN_TE_FUSED`：文本编码器在所有 GGML 后端上把整个主干作为一张计算图运行（只有这张图无法构建时才逐算子
-  运行），在 `cpu` 上逐算子运行。
-- `TS_QWEN_TE_CPU_MATMUL`：在 `cpu` 上，文本编码器的投影把激活量化到 8 位，并在多行整数 GEMM 上计算（i7-11800H
-  上 37 token 的默认提示用时 0.76-0.88 s，`f32` 选择的 packed F32 GEMM 为 1.8-1.9 s，`ggml_cpu` 约 1.4 s）；
-  F32 GEMM 已移除。
-- `TS_QWEN21_TE_PRESCALE`：文本编码器的融合主干直接相乘，不再预先缩放激活；旧的缩放方式已移除。
-- `TS_QWEN21_VISION_FUSED`：Qwen-Image 模式下的视觉编码器在每个后端上都是 Qwen-VL 视觉塔的图程序（见
-  [Qwen 3.5 § 4.5](models/qwen35_zh-cn.md#45-视觉编码器qwenvlvisiontower)）。
-- `TS_QWEN21_VAE_TRACE`、`TS_QWEN_VAE_PROFILE`、`TS_QWEN_VAE_POOL_TRACE`、`TS_QWEN_TE_TRACE_DIR`、
-  `TS_QWEN_TE_TRACE_LAYER`、`TS_QWEN_TE_PROFILE`：没有替代；运行的 `[diffusion]` 日志行仍报告每个阶段的秒数。
+Qwen-Image-2.1 运行在共享的扩散运行时上：它的 Transformer、VAE、文本编码器与视觉编码器在每个后端上各走一条路径
+（详见模型卡片），前缀 KV 缓存始终开启（超过设备空闲内存一半的缓存会被拒绝，该请求每一步重新计算前缀）。
 
 | 环境变量 | 适用范围 | 功能影响 | 运行时 baseline | Sweep 值 | 默认 sweep |
 |---|---|---|---|---|---|
@@ -293,14 +241,13 @@ Transformer）的开关随之移除。设置其中任何一个，服务端或 CL
 ## 矩阵外的 MiniMax-H3-Image 开关
 
 MiniMax-H3-Image 运行在共享扩散运行时上，其驻留计划、VAE 程序和拒绝逻辑都不需要变量。下面是它会读取的
-变量，以及两个已移除的变量；均未注册到 `EnvVarMatrix.All`。实测数据见[模型指南](models/minimax-h3-image_zh-cn.md)。
+变量；均未注册到 `EnvVarMatrix.All`。实测数据见[模型指南](models/minimax-h3-image_zh-cn.md)。
 
 | 环境变量 | 适用范围 | 功能影响 | 运行时基线 | 扫描值 | 默认扫描 |
 |---|---|---|---|---|---|
 | `TS_VIDEO_TEXT_ENCODER` / `TS_VIDEO_VAE` / `TS_VIDEO_TOKENIZER` | MiniMax-H3-Image（以及 MiniMax-H3） | 文本编码器 GGUF、图像 VAE，以及存放 `vocab.json`、`merges.txt` 和 `tokenizer_config.json` 的文件夹，与 `--video-text-encoder`、`--video-vae` 的设置相同；TensorAgent 根据其目录条目发布这些变量 | 按文件名在去噪器旁（及其上一级文件夹）查找 | 未注册 | 否 |
 | `TS_DIFFUSION_PRODUCTS` | `ggml_cuda` 上走 cuBLAS 的扩散模型宽矩阵乘：MiniMax-H3-Image 与 MiniMax-H3 的 DiT（BF16 权重，以及走同一路径的 Q4_K 投影）、VAE 解码器的 F16 投影、Qwen-Image 2.1 的 Q4_K 乘法；`ggml_metal` 上同样这些 DiT 中 Q4_K、Q5_K、Q6_K、Q8_0 与 BF16 权重的乘法（M5 级 GPU） | 由 `--diffusion-products`（配置键 `diffusion-products`）设置、原生乘法读取。`int8` 把 DiT 的每个权重行和每个 token 舍入为 int8，并在 int8 张量核上相乘：H100 上 16 MP 快 17%（bf16），A40 上 Q4_K_M 每步少 13-16%，与 bf16 图片相差 17.5-19.8 dB；M5 Pro 上以 Metal 4 张量 API 做同样的算术（59-61 TOPS，ggml-metal 为 20-24 TFLOP/s），MiniMax-H3-Image 2048x2048 每步少 45%，pDMD 编辑每步少 31-34%，Qwen-Image 2.1 Turbo 每步少 21%（docs/models/minimax-h3-image_zh-cn.md）；`int8-all` 对 VAE 解码器的 F16 投影也这样做（仅 `ggml_cuda`）。未知取值在加载模型前即报配置错误。它取代 **`TS_H3_INT8_MATMUL`**，后者已移除（阶段 S10，决策 D4）：设置了它两个主机都会拒绝启动并给出该选项（`1` 即 `int8`，`all` 即 `int8-all`；单独的 `vae` 没有替代） | `bf16`（未设置：使用权重自身的乘法） | 未注册 | 否 |
 | `TS_H3_TE_GROUP` | MiniMax-H3 文本编码器主干（两个模型） | `N` 每次运行 N 层主干，并丢弃每组的设备副本（条件结果逐位一致）。MiniMax-H3-Image 在 20 GB 显卡上已不再需要它：流水线会在去噪前释放整个编码器 | 关闭（一次调用） | 未注册 | 否 |
-| `TS_H3_IMAGE_VAE_BATCH` | 已移除（阶段 S10） | 早先原生 MiniMax-H3-Image 解码器每次调用的图块数；解码器与该变量已随旧模型一起删除（运行时的 VAE 程序自行确定图的大小，每次一行、最多 64 个图块）。设置了它两个主机都会拒绝启动（`RemovedCliFlags`） | - | 未注册 | 否 |
 
 ## 矩阵外的投机解码变量
 
@@ -318,8 +265,7 @@ n-gram），Gemma 4 在 ggml 后端与 `cuda` 上，Qwen 3.8 Flash Next 在其�
 每个开关只有一个 `TS_SPEC_*` 名字，glm-dsa 的**原生**加载器也读取它们：在模型加载过程中
 从 C++ 侧读取 `TS_SPEC_DRAFT`（据此确定图缓存大小），并在托管侧读取 `TS_SPEC`，决定要不要把
 多出来的一整层 256 专家 decoder 调进显存。所有这些也都可以通过两个宿主上的 `--spec*` 参数与
-`--draft-model` 设置。旧的 `--mtp-*` 参数（以及 `--spec-draft-model`、`--spec-draft-n-max`、
-`--spec-draft-conf-min`）和旧的 `TS_MTP_*` 环境变量都已被移除，现在会在启动时报错并给出替代名字。
+`--draft-model` 设置。
 
 | 环境变量 | 适用范围 | 功能影响 | 运行时 baseline | Sweep 值 | 默认 sweep |
 |---|---|---|---|---|---|
@@ -334,13 +280,8 @@ n-gram），Gemma 4 在 ggml 后端与 `cuda` 上，Qwen 3.8 Flash Next 在其�
 
 ## 矩阵外的 Muse-Glimmer 与 DFlash 开关
 
-下面是共享 DFlash 块级草稿模型读取的开关，都没有注册进 `EnvVarMatrix.All`。旧 Muse-Glimmer 模型的开关
-（`TS_MUSE_GLIMMER_PREFILL_CHUNK`、`_SWA_RING`、`_SWA_ROWS`、逐层与视觉追踪开关、`TS_MUSE_GLIMMER_MLX_STAGE_PROFILE`、
-`TS_MLX_KV_MATERIALIZE_INTERVAL`）已于 2026-11 随旧模型一并移除：设置其中任何一个，服务器或 CLI 都会在启动时报错并给出
-替代方式（见 `TensorSharp.Runtime/RemovedCliFlags.cs` 中的 `RemovedEnvironmentVariables`）；另见
-[Muse-Glimmer 卡片](models/muse-glimmer_zh-cn.md#7-环境变量)。
-`TS_DFLASH_BATCHED_INJECT` 已于 2026-11 移除，现在设置会让服务端或 CLI 在启动时报错退出：只有一个从未被启动的
-ggml_cuda 延迟注入读取它。批处理投机步在草稿模型以图程序运行的地方，用一个程序为所有请求起草块，并用一个程序写入
+下面是共享 DFlash 块级草稿模型读取的开关，都没有注册进 `EnvVarMatrix.All`。
+批处理投机步在草稿模型以图程序运行的地方，用一个程序为所有请求起草块，并用一个程序写入
 所有请求的环形缓存追赶行。
 
 | 环境变量 | 适用范围 | 功能影响 | 运行时基线 | 扫描取值 | 默认是否扫描 |
@@ -356,17 +297,14 @@ ggml_cuda 延迟注入读取它。批处理投机步在草稿模型以图程序�
 | `TS_BATCHED_SPEC_LOG` | 批量推测解码 | `1` 打印每个批量步骤保留的 token 数以及草稿 / 验证 / 提交 / 草稿模型提交的毫秒数（`[batched-spec]`） | 关 | 未注册 | 否 |
 | `TS_SCHED_STEP_LOG` | 连续批处理执行器 | `1` 每步打印一行：距上一步的空闲间隔、服务路径耗时毫秒数，以及每个序列的预填充/解码 token 数（`[step]`） | 关 | 未注册 | 否 |
 | `TS_SCHED_PARALLEL_SAMPLE` | 连续批处理执行器 | `0` 让批量解码步骤逐行依次采样。开启时，四行及以上的步骤并行采样各行，每个序列用自己的采样器（自己的随机数生成器和缓冲区），因此抽样结果不变；在 Qwen 248K 词表上做一次全词表 top-k，每行在主机上约 0.3 ms | 开 | 未注册 | 否 |
-| `TS_SCHED_PIPELINE_DECODE` | 已移除 | 原为 `0` 表示把层切分模型的两个在途解码组作为一个批次解码（`IPipelinedBatchedDecode`；自 Qwen 3.8 Flash Next 直连 CUDA 引擎移除后没有模型实现它）。现在设置它会使主机带着建议停止启动 | — | 未注册 | 否 |
 | `TS_GPU_LOCK_YIELD_MS` | 连续批处理执行器 | 当请求线程已在等待模型 GPU 锁（提示的媒体准备）时，执行步骤在自己获取该锁之前最多等待的毫秒数；`0` 表示步骤优先获取 | `100` | 未注册 | 否 |
 | `TS_PREFIX_ASYNC_SAVE` | 前缀检查点持久化 | `0` 在引擎工作线程上写共享前缀检查点文件（导出、写入并 fsync），而不是在后台写；后台保存需要 32 GB 主机内存 | 开 | 未注册 | 否 |
 | `TS_SCHED_PREFILL_FCFS` | 连续批处理调度器 | `1` 在没有解码进行时按先到先得把步骤预算分给提示，而不是平均分配 | 关 | 未注册 | 否 |
 | `TS_SCHED_MIXED_PREFILL_TOKENS` / `TS_SCHED_MIXED_PREFILL_FCFS` | 连续批处理调度器 | 同时有解码的步骤里所有预填充序列合计可携带的提示 token 数（`0`：只受每序列分块上限约束）；FCFS 把这份预算留给最早的提示。 | 无 / 关 | 未注册 | 否 |
-| `TS_SCHED_MIXED_STEP` | 已移除 | 原为 `0` 表示不把一步的提示分块并入批量投机验证（`IMixedStepPrefillTarget`；自 Qwen 3.5 / 3.8 直连 CUDA 引擎移除后没有模型实现它）。现在设置它会使主机带着建议停止启动；`TS_SCHED_MIXED_PREFILL_TOKENS` 仍然限制混合步骤的提示 token 数 | — | 未注册 | 否 |
 | `TS_QWEN_VISION_DUMP` | Qwen-VL 视觉塔（Qwen 3.5 / 3.8、Qwen3-VL、MiniMax-H3） | 将每张图像（每个视频帧对）的投影行（int32 个数 + float32 值）写入该目录，供 `eng/validation/compare-vision-embeddings.py` 比较 | 未设置 | 未注册 | 否 |
 | `TS_QWEN_VISION_WARMUP` | Qwen-VL 视觉塔 | `0` 跳过 GPU 后端加载投影器时的空白帧编码（约 0.4 s；第一张图像或第一段视频随后承担视觉塔一次性的设备初始化） | 开 | 未注册 | 否 |
 | `TS_QWEN_VISION_BATCH_PATCHES` | Qwen-VL 视觉塔（视频） | 每个程序堆叠的视频帧对 patch 数（`0`：每个程序一对） | `8192` | 未注册 | 否 |
 | `TS_SPEC_ADAPTIVE` | 投机解码（所有草稿器） | `0` 关闭成本调节器，于是起草不再与普通 baseline 做对比、也永远不会被暂停。用于 A/B 测量：调节器每一轮的 baseline 步骤都是普通 decode，它们并不免费 | 开 | 未注册 | 否 |
-| `TS_SPEC_TURNS` | 并发解码、目标模型没有批量验证时的投机解码 | `0` 从不轮流投机，`1` 在目标模型支持时总是轮流。轮流：一个序列在自己的 holder 上做单序列投机步（最多 64 步），其他序列等待，然后由最久未被服务的序列接手，而不是每个序列在批量步中各解一个 token。未设置时：由目标模型决定（`ISpeculativeTarget.SpecTurnsPreferred`；目前没有模型偏好轮流——`ggml_metal` 上的 Qwen 3.8 Flash Next 在其 arena 把注意力半层按槽位批量运行之前偏好轮流：M5 Pro、ISTA `Q2_0`，parallel_2 批量 38.4 tok/s，轮流 37.0-37.9；parallel_4 批量 44.7-44.9，轮流 38.1-39.7） | 关闭（由模型决定） | 未注册 | 否 |
 | `TS_GGML_LOG_DEBUG` | GGML 后端 | `1` 把 ggml 的 DEBUG 日志通道透传出来而不是丢弃。它承载 CUDA 后端的 "CUDA graph warmup complete" / "reset" 这两行，而这是唯一能看出一张图是否真的被 CUDA graph 捕获的途径 | 关 | 未注册 | 否 |
 | `TS_GGML_ROW_INVARIANT_DECODE` | 推测解码的 verify 窗口与批量 decode，`ggml_cuda` | `1` 让 2 到 64 行的一步（verify 窗口、多个序列的 decode 行）中的每一行都按该位置的单行 decode 步逐位相同地计算，使 greedy 推测解码与批量 greedy 解码的输出与普通 greedy 解码完全一致：量化矩阵的乘积超过其单一布局宽度时用 ggml-cuda 单列 mat-vec 的算术一次读完矩阵，浮点乘积逐行，每个 token 的专家作为单 token 的路由，注意力逐行调用 ggml-cuda 的单行 flash attention，且每行只读其单行步读取的 key（ggml-cuda 按给定的 key 数切分一行的 key，因此窗口中位于最后一个 256-key 桶之下、或越过滑动窗口所在桶的行，会对每个可能的视图各算一次并保留自己的那一个），QSA indexer 的分数逐 token 计算，norm 与权重之后的 add / rope 以及路由专家的加权求和都不融合；drafter 的步保留 ggml 的 kernel。只有解码器的 decode 步与 verify 窗口会改变：prompt 分块、扩散与视觉网络以及语音头保留 ggml 的 kernel 与融合。每个 prompt 都单独计算，按 2,048 token 分块、各占自己的步（单独运行的请求也一样）：多个 prompt 一起 prefill、或与其他请求的 decode 行同步计算时，舍入与单独运行不同，并发的 greedy 请求会与各自的单独运行分叉（四个 Qwen4-35B-A3B 请求：4 个中 3 或 4 个；Gemma 4 E4B：4 个中 1 个）；单独计算后 4 个中 4 个都与单独运行相同，代价是四个短 prompt 中最后一个的首 token 为 228 到 276 ms（原为 137 到 249 ms），四个请求的总时间增加 1% 到 5%。ggml-cuda 按分配器的内存布局决定是否把一个 token 的路由专家加权求和融合为一个 kernel，这些步中从不融合（此前在 A40 上合成 Qwen3.5 MoE 的四请求 decode 有一个请求与单独运行分叉，GGML_CUDA_DISABLE_FUSION=1 可避免；Qwen4-35B-A3B 没有）。本模式的单行步不融合 norm 的权重乘法，因此其 greedy 文本可能与默认单行步的不同。不开启时 verify 行与 decode 行的舍入不同，greedy 推测文本可能在近似平局处与普通 greedy 文本分叉。A40、ggml v1.3.0：Qwen4-35B-A3B UD-Q4_K_XL 与 Gemma 4 E4B Q8_0 上 2 / 4 / 8 / 16 行的 verify 行逐位相同（关闭时 96 行中没有一行相同；Qwen4 的 top-1 有 5 到 8 行改变）；160 token 的 greedy 文本在 Qwen4 的 DFlash2（关闭时 4 个 prompt 中 3 个分叉）与 Gemma 4 的 n-gram（关闭时 4 个中 2 个分叉）下每个 prompt 都与普通 greedy 相同，四个请求一起 decode 时与各自单独运行相同（关闭时 4 个中 2 到 4 个分叉）；Qwen4 的 MTP head 与 3 个 draft 的 DFlash2 在交还的 verify 缓冲区会丢弃基于它们追踪的计划之后（#507）也在每个 prompt 上相同（强制与 governor 两种）；此前 3 个 MTP prompt 中有 1 个在两种模式下都分叉，其窗口运行在已释放的设备副本上。代价：单行 decode Qwen4 两种模式都是 10.5 ms，Gemma 4 11.3 对 11.5 ms；2 / 4 / 8 / 16 行的 verify 窗口 Qwen4 关闭时 12.7 / 16.1 / 22.0 / 28.2 ms、开启时 13.7 / 18.2 / 33.1 / 62.2 ms，Gemma 4 11.9 / 12.8 / 14.7 / 18.7 对 12.6 / 14.3 / 29.2 / 62.2 ms（ggml 在这些宽度用 tensor core，本模式用 mat-vec 算术）；推测解码 tokens/s：Qwen4 DFlash2 4 个 draft -13%、3 个 draft -3% 到 -14%，其 MTP head（3 个 draft）-4% 到 -10%，Gemma 4 n-gram 8 个 draft -9% 到 -19%、3 个 draft -1% 到 -4%。RTX 4090（sm_89）、ggml v1.3.0：七个合成模型族 2 到 16 行的 verify 窗口逐位相同（此前 4090 上对 F16 cache 的单行注意力使用 ggml 的 vector kernel，其 key 切分随 key 数变化，因此窗口中位于最后一个 256-key 桶之下的行从 512 个 key 起就会分叉；约 4K 个 key 起，A40 与 4090 上的每种 head 布局都会分叉；MoE 窗口因融合的专家加权求和而分叉，QSA 窗口因 indexer 的乘积而分叉）。逐行的 key 视图让 verify 窗口多算一些注意力：合成 Qwen3.5（16 层 Q4_K，其中 4 层注意力，RTX 4090）512 个 key 时 2 / 4 / 8 / 16 行为 1.19 / 1.41 / 2.18 / 4.10 ms（之前）对 1.23 / 1.49 / 2.35 / 4.48 ms（之后），3.6K 个 key 时 1.23 / 1.47 / 2.28 / 4.19 对 1.28 / 1.60 / 2.59 / 4.90；单行步两者都是 1.05 到 1.08 ms。Qwen4-35B-A3B UD-Q4_K_M（RTX 4090，512 个 key）：单行步两者都是 6.97 到 7.15 ms，2 / 4 / 8 行的 verify 之前为 8.64 / 10.28 到 10.90 / 16.24 到 16.31 ms，之后为 8.75 / 10.47 / 16.70 ms；其 16 行窗口之前在 24 GB 显卡上只剩 129 MiB（每次运行要保留 128 MiB），之后需要的略多，在该卡上会被拒绝 | 关 | 未注册 | 否 |
 
@@ -433,18 +371,12 @@ MiniMax-M3.1-Flash（`minimax-m3`）只在其原生整模型执行器上运行�
 
 ## 矩阵外的 DeepSeek V4.1 开关
 
-自 S11 阶段（2026-12）起，DeepSeek V4.1 在每个后端上都运行于共享解码运行时，读取共享运行时的变量（KV 缓存、
-主机专家、投机解码、放置）。它以前运行的引擎——原生整模型 ggml 计算图、直连 CUDA 引擎与纯 C# 执行器——连同其变量
-一起移除：设置其中任何一个变量都会让服务端或 CLI 在启动时以 `<NAME> was removed: <advice> Unset it.` 停止
-（`TensorSharp.Runtime/RemovedCliFlags.cs` 中的 `RemovedEnvironmentVariables`）；完整列表见
-[V4.1 卡片](models/deepseek41_zh-cn.md#环境变量)。三个加载变量已改名：`TS_DSV4_LOAD_THREADS`、
-`TS_DSV4_LOAD_CHUNK_MB` 与 `TS_DSV4_LOAD_STATS` 会以 “renamed to” 加下表中的新名称停止主机。它们都没有注册到
-`EnvVarMatrix.All`。
+DeepSeek V4.1 在每个后端上都运行于共享解码运行时，读取共享运行时的变量（KV 缓存、主机专家、投机解码、放置）。
+它们都没有注册到 `EnvVarMatrix.All`。
 
 | 变量 | 适用范围 | 作用 | 基线 | 是否在矩阵中 |
 |---|---|---|---|---|
 | `TS_DSV41_YOCO_KEEP` | V4.1 的提示调用，每个后端 | YOCO 有界回放，参照 DeepInfer 的 YOCO prefill 截断。从第一个 ratio-1 层（40 层中的第 20 层）起，提示调用只计算最后 N 个位置，因此预填充是**近似**的；`0` 让每层计算所有位置。带图像的调用、验证窗口与单行步骤始终计算所有行；目标层在回放层或之前的 DSpark 草稿器会关闭它；回退到调用跳过的位置会重新预填充。四张 A40 上的 1017 UD-IQ2_XXS，成对 wikitext-2 NLL：相对精确预填充困惑度 +0.60% | `140`（开启） | 否 |
-| `TS_LOAD_THREADS`、`TS_LOAD_CHUNK_MB`、`TS_LOAD_STATS` | 已移除（GLM-5.3-Flash S11 阶段） | 原为 Direct CUDA 引擎权重上传器 `CudaWeightArena` 的读取线程数、读取大小与计时输出（曾取代 `TS_DSV4_LOAD_*`），S11 阶段随其最后的使用者（GLM-5.3-Flash 直连 CUDA 引擎）删除。现在设置它们会使主机带着建议停止：每个模型族都由共享解码运行时的加载器自行决定读取方式 | - | 否 |
 
 ## 矩阵外的 GLM 5.x（`glm-dsa`）开关
 
@@ -453,9 +385,7 @@ MiniMax-M3.1-Flash（`minimax-m3`）只在其原生整模型执行器上运行�
 托管逐算子路径。它们都未注册在 `EnvVarMatrix.All` 中，默认的 TestMatrix 扫描不会
 覆盖；完整清单与背景见 [GLM 卡片](models/glm_zh-cn.md#环境变量)。GLM-5.3-Flash（`glm5next`）只运行在
 共享解码运行时上，它不读取任何 `TS_GLM_*` 变量，而使用共享运行时的设置（`TS_SCHED_*`、`cpu` 上的 `TS_CPU_THREADS`、
-`--cpu-moe-threads` / `TS_CPU_MOE_THREADS`、`MAX_CONTEXT`、`KV_CACHE_DTYPE`）。S11 阶段（2026-12-17）删除了它的旧引擎，
-只有该引擎读取的四个变量随之移除：即下表中标为"已移除"的行，设置其中任何一个都会让服务器或 CLI 在启动时带着建议停止
-（`TensorSharp.Runtime/RemovedCliFlags.cs` 中的 `RemovedEnvironmentVariables`）。张量并行相关的两个
+`--cpu-moe-threads` / `TS_CPU_MOE_THREADS`、`MAX_CONTEXT`、`KV_CACHE_DTYPE`）。张量并行相关的两个
 开关（`TS_GLM_TP_SHARD`、`TS_GLM_TP_OVERSUBSCRIBE`）列在下面的 TP 表里。
 
 | 变量 | 适用范围 | 作用 | 基线 | 扫描取值 | 在矩阵中 |
@@ -474,10 +404,6 @@ MiniMax-M3.1-Flash（`minimax-m3`）只在其原生整模型执行器上运行�
 | `TS_GLM_TRACE` | GLM 5.x（诊断） | 指定层列表（或 `all`）按 `llama-eval-callback` 的排版打印逐层激活和，用于与 llama.cpp 对拍 | 未设置 | — | 否 |
 | `TS_GLM_BD_DEBUG` | GLM 5.x（诊断） | `1` 逐步叙述每次批处理解码：参与的是哪些槽位、计算图是复用还是重建、跑到了哪一步 | `0` | `0`, `1` | 否 |
 | `TS_GLM_DEBUG` / `TS_GLM_DEBUG_LAYERS` | 托管逐算子路径上的 GLM 5.x（`cpu` / `cuda` / `TS_GLM_NATIVE=0`，诊断） | 逐层激活追踪：打印每个具名中间张量的形状、求和与前几个值，标签与 `llama-eval-callback` 对齐，便于逐标签对拍。`TS_GLM_DEBUG=1` 只追踪第 0 层，`TS_GLM_DEBUG_LAYERS` 接受层列表。原生执行器请改用 `TS_GLM_TRACE` | 未设置 | — | 否 |
-| `TS_GLM_PERF` | 已移除（阶段 S11） | 原为 GLM-5.3-Flash 直连 CUDA 引擎的阶段计时，该引擎已在 S11 删除。现在设置它会使主机带着建议停止启动：`--backend cuda` 用 `TS_CUDA_PROFILE`，GGML 后端用 `TS_GGML_NODE_PROFILE` | — | 已移除（硬错误） | 否 |
-| `TS_GLM_GRAPHS` | 已移除（阶段 S11） | 原为该引擎的 decode 步 CUDA 图捕获；共享运行时的执行器自行捕获并缓存计算图。现在设置它会使主机带着建议停止启动 | — | 已移除（硬错误） | 否 |
-| `TS_KDA_SCAN_R4` | 已移除（阶段 S11） | 原为 `1` 表示该引擎的 KDA（门控 delta）扫描在所有扫描中每个 warp 处理四行状态；运行时的执行器运行在该设备上实测最快的 KDA 扫描。现在设置它会使主机带着建议停止启动 | — | 已移除（硬错误） | 否 |
-| `TS_GLM_TP_GRAPH_OPTIMIZE` | 已移除（阶段 S11） | 原为 `0` 表示跳过原生执行器中 GLM-5.3-Flash 分段张量并行计算图的图优化步骤，这些计算图已在 S11 删除；GLM-5.3-Flash 的 `--tp` 运行在共享运行时上，`glm-dsa` 的 `--tp` 从未使用这些计算图。现在设置它会使主机带着建议停止启动 | — | 已移除（硬错误） | 否 |
 
 ## 矩阵外的张量并行 / 分布式推理变量
 
@@ -504,7 +430,6 @@ MiniMax-M3.1-Flash（`minimax-m3`）只在其原生整模型执行器上运行�
 | `TENSORSHARP_TP_DISABLE_P2P` | 本地 TP，`cuda` 后端 | `1` 表示所有跨 GPU 传输一律经主机中转，不使用 CUDA 点对点 DMA（与 A16 vGPU 等无 P2P 硬件一致） | 关闭（通过 DMA 自检的设备对使用 P2P） | 未注册 | 否 |
 | `TENSORSHARP_TP_HOST_ALLREDUCE` | 本地 TP，`cuda` 后端 | `1` 表示本地 AllReduce 走主机内存（设备→主机、求和、主机→设备）而非设备到设备路径——诊断兜底 | 关闭（设备到设备） | 未注册 | 否 |
 | `TS_GGML_TP_PARALLEL` | 本地 TP，GGML 后端 | `0` 表示顺序而非并发地驱动各 rank（诊断用） | 开启（并发 rank 工作线程） | 未注册 | 否 |
-| `TS_GGML_TP_FUSED_MATMUL` | 已移除 | 原为 `1` 表示由单个线程提交两个 rank 的线性层（从不是默认值；在 Qwen 3.5 35B 上实测慢 2.3×）。现在设置它会使主机带着建议退出 | — | 已移除（硬错误） | 否 |
 | `TS_GGML_TP_DEVICE_AR_THRESHOLD` | 本地 TP，GGML 后端 | 超过该元素数量时 AllReduce 走设备集合通信，否则在主机内存中归约 | `262144` | 未注册 | 否 |
 | `TS_GGML_F32_RESIDENT` | GGML 后端 | `0` 表示每次调用重新绑定 F32 线性层权重，而不是常驻设备（诊断用） | 开启（常驻设备） | 未注册 | 否 |
 | `TS_GLM_TP_SHARD` | GGML 上 TP 下的 GLM 5.x（`glm-dsa`） | 切分哪一半：`1` 注意力头，`2` 路由专家，`3` 两者都切。路由专家是在每个专家内部按行切分，而不是按专家 id 分配，因为 `ggml_mul_mat_id` 要求同一 token 选中的专家 id 互不相同 | `3`（两者） | `1`, `2`, `3` | 否 |

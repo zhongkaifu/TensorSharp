@@ -38,16 +38,11 @@ results as part of the standard matrix.
 
 ## Continuous Batching / Batched Forward
 
-The legacy Nemotron-H model (`NemotronModel`) was removed in 2026-11 (Nemotron-H runs on the shared decoder runtime on
-every backend); its switches `TS_NEMOTRON_MAMBA2_BATCHED_NATIVE`, `TS_NEMOTRON_MAMBA2_NATIVE_PREFILL_MIN_TOKENS`,
-`TS_MAMBA2_PREFILL_CACHE_MB`, `TS_NEMOTRON_ATTN_SCORE_BUDGET_MB`, `TS_NEMOTRON_MOE_PREFILL_BATCHED_MIN_TOKENS`,
-`TS_NEMOTRON_MULTIMODAL_WARMUP`, `TS_NEMOTRON_MULTIMODAL_WARMUP_TILES` and `TS_TP_SNAPSHOT_TRACE` now stop the server or
-CLI at startup with a message naming the change. `TS_NEMOTRON_IMAGE_MAX_TILES` and `TS_NEMOTRON_AUDIO_MMPROJ` still apply.
+Variables that were removed with the code that read them are not listed in this document. Setting one stops the server
+or CLI at startup with `<NAME> was removed: <advice> Unset it.`; the complete list, with the advice for each name, is
+`RemovedEnvironmentVariables` in `TensorSharp.Runtime/RemovedCliFlags.cs`.
 
-The legacy GPT-OSS model (`GptOssModel`) was removed in 2026-11 (GPT-OSS runs on the shared decoder runtime on every
-backend); its switches `TS_GPTOSS_FUSED_DECODE_MAX_CTX`, `TS_GPTOSS_FUSED_ATTN_MAX_SEQ`, `TS_GPTOSS_PREFILL_F16` and
-`TS_GPTOSS_PREFILL_CHUNK` now stop the server or CLI at startup with a message naming the change. GPT-OSS prompt steps
-follow `TS_PREFILL_CHUNK`, and its sliding-window rings cap a step at 512 rows.
+GPT-OSS prompt steps follow `TS_PREFILL_CHUNK`, and its sliding-window rings cap a step at 512 rows.
 
 | Env var | Applies to | Feature impact | Runtime baseline | Sweep values | Swept by default |
 |---|---|---|---|---|---|
@@ -81,18 +76,8 @@ catalog entry or the user's setting. The iOS app (`TensorAgent.Maui`) also defau
 
 ## KV Cache / Context
 
-The direct-CUDA engines of the Qwen 3.5 / 3.6 / 3.8 family and of Qwen 3.8 Flash Next, and NInfer support, were
-removed in 2026-11; `--backend cuda` now runs those families on the shared decoder runtime. Their variables went with
-them and now stop the server or CLI at startup: the engines' own variables (except `TS_Q4E_HC_Q8` and
-`TS_Q4E_MTP_EXPERTS`, which the runtime still reads), `TS_MOE_TIER_ADAPT_SWAPS`, `TS_MOE_TIER_ADAPT_EVERY`,
-`TS_MOE_TIER_ADAPT_ASYNC`, `TS_MOE_TIER_ADAPT_PROMPT_SWAPS` and `TS_NINFER_GGUF_DIR`. The complete list is
-`RemovedEnvironmentVariables` in `TensorSharp.Runtime/RemovedCliFlags.cs`. `TS_PLE_EXPLICIT_READ` is not read any more
-either: the runtime always reads a gather of 1024 or more PLE rows from a file-backed table explicitly (one `pread`
-each on the native I/O team, sized by `TS_PLE_IO_THREADS`). It has no entry there, so setting it does nothing.
-
-The legacy Gemma 4 model was removed in 2026-11 (Gemma 4 runs on the shared decoder runtime on every backend); its
-switches `TS_GGML_FUSED_PLE`, `TS_GEMMA4_TP_FUSED_MOE`, `TS_BATCHED_FUSED_MOE`, `TS_GMTP_PROFILE` and
-`TS_MLX_LOCAL_KV_MATERIALIZE_INTERVAL` now stop the server or CLI at startup.
+The runtime always reads a gather of 1024 or more PLE rows from a file-backed table explicitly (one `pread` each on the
+native I/O team, sized by `TS_PLE_IO_THREADS`).
 
 | Env var | Applies to | Feature impact | Runtime baseline | Sweep values | Swept by default |
 |---|---|---|---|---|---|
@@ -191,7 +176,6 @@ switches `TS_GGML_FUSED_PLE`, `TS_GEMMA4_TP_FUSED_MOE`, `TS_BATCHED_FUSED_MOE`, 
 | `TS_MLX_IQ4XS_MATVEC_MAX_ROWS` | IQ4_XS matmuls on MLX | Row count up to which IQ4_XS runs as matrix-vector products (a port of ggml-metal's `kernel_mul_mv_iq4_xs_f32`); larger row counts up to `TS_MLX_IQ_FEWROW_MAX_ROWS` take the few-row kernel, beyond that IQ4_XS is dequantized to F16 (in slices of at most 256 MB) and multiplied with MLX's GEMM | `4` | integer >= 0 | no |
 | `TS_MLX_IQ_FEWROW_MAX_ROWS` | raw i-quant / K-quant matmuls on MLX (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M, IQ4_XS, Q2_K, Q3_K, Q6_K) | Largest row count (from 2) the few-row kernels take - a speculative verify window, a short prompt or prompt chunk. Up to 8 rows (and every row count without the tensor API): ggml-metal's few-row MMA layout, the simdgroups of a threadgroup splitting K and each lane decoding its weights once into simdgroup-matrix registers (F32); Qwen3.8-27B-UD-IQ3_XXS on an M5 Pro, an 8-row forward 128 -> 79 ms (ggml_metal 87). From 9 rows, where `TS_MLX_FEWROW_TENSOR` applies, the same split with the products on the tensor API (F16 operands, F32 sums): 16 rows 151 -> 82 ms (ggml_metal 153), 32 rows 599 -> 104 (291), 512 rows 1377 -> 1205 (1289). `0` sends those rows to the older simdgroup and per-output kernels | `1024` with the tensor API, else `31` | integer >= 0 | no |
 | `TS_MLX_FEWROW_TENSOR` | the few-row matmuls above from 9 rows, on Apple GPUs with the Metal 4 tensor API (M5 and later; MLX 0.32+) | Runs them on the GPU cores' matrix units, which the F32 simdgroup products past 8 rows and the per-call F16 weight copy of the dequant GEMM are not: each simdgroup decodes its 64-value chunk of 32 weight rows into a tile of its own and multiplies it against 16, 32 or 64 input rows. Decided once by building and running one kernel; a device or SDK without the API keeps the simdgroup kernel (and the 31/32-row defaults). `0` keeps it everywhere | ON (`1`) | `0`, `1` | no |
-| `TS_MLX_GDN_ROWS_FUSED` | Qwen 3.5-3.8 GatedDeltaNet on MLX when a forward needs every row's recurrent state (a speculative verify window) | One kernel runs the recurrence over the window and writes each row's state as it goes, instead of one recurrence call per row; the per-row states are what a partly accepted verify rolls back to. `0` returns to a call per row | ON (`1`) | `0`, `1` | no |
 | `TS_MLX_IQ_DEQUANT_GEMM_MIN_ROWS` | the same raw types on MLX (Q6_K and IQ4_XS keep their own switches) | Row count from which the weight is dequantized to F16 (in slices) and multiplied with MLX's GEMM instead of the few-row kernels: a 2.3K-token Qwen3.8-27B-UD-IQ3_XXS prefill 74 s -> 6 s; at 2048 rows it is 5% ahead of the tensor-API few-row kernel, at 1024 even. `0` keeps the simdgroup kernel | one past `TS_MLX_IQ_FEWROW_MAX_ROWS` (`1025` with the tensor API, else `32`) | integer >= 0 | no |
 | `TS_MLX_AFFINE_FEWROW_MAX_ROWS` | MLX affine weights (Q4_K, Q8_0, Q4_0/Q4_1 and MLX-native 4- and 8-bit files, F16 scales) | Largest row count (from 2) such a matmul takes the few-row kernels above for, decoding the packed values with their group's scale and bias, instead of MLX's `quantized_matmul` (which read them at ~120 GB/s for a handful of rows on an M5 Pro). Qwen3.8-27B DFlash2 drafter (Q4_K): a draft 17.6 -> 13.4 ms and long generation 27-28 -> 29-32 tok/s; Gemma 4 E2B Q8_0: 8 rows 28 -> 22 ms, 128 rows 87 -> 68 (MLX ahead from 256). `0` leaves every row count to MLX | `128` with the tensor API, else `8` | integer >= 0 | no |
 
@@ -265,59 +249,9 @@ reference's aspect ratio for an edit) rather than the native 2048x2048; `ggml_cp
 and the GPU backends keep 2048x2048. The [Qwen-Image-2.1 card](models/qwenimage21.md)
 has the measurements and the remaining diagnostic switches.
 
-Qwen-Image-2.1 moved onto the shared diffusion runtime in 2026-11, and the switches of
-the two transformers it retired (the native whole-graph forward and the pure-C#
-transformer) were removed with them. Setting one stops the server or CLI at startup with
-`<NAME> was removed: <advice> Unset it.` (`RemovedEnvironmentVariables` in
-`TensorSharp.Runtime/RemovedCliFlags.cs`):
-
-- `TS_QWEN21_FLASH`, `TS_QWEN21_PAD_MASK`, `TS_QWEN21_CUDNN_ATTENTION`,
-  `TS_QWEN21_CUBLAS_MATMUL`, `TS_QWEN21_CUBLAS_MIN_ROWS`, `TS_QWEN21_GRAPH_REUSE`,
-  `TS_QWEN21_GRAPH_TRACE`: the transformer runs as the runtime's graph programs, which
-  choose their kernels per backend (on `ggml_cuda`, cuBLAS from 256 rows and cuDNN
-  attention, as the removed native graph did) and keep their compiled plans.
-- `TS_QWEN21_PREFIX_CACHE`: the prefix KV cache is always on; a cache larger than half
-  the device's free memory is declined automatically, and that request recomputes the
-  prefix every step.
-- `TS_QWEN21_PREFIX_CACHE_TYPE`: the cache stores what attention reads (F16 on Metal and
-  CUDA, F32 elsewhere), so cached steps equal uncached ones; the 8-bit storage (`q8_0`,
-  `q8_0_v`) was removed.
-- `TS_QWEN21_PREFIX_CACHE_MAX_MIB`: no replacement (the half-of-free-memory rule remains).
-- `TS_QWEN21_CPU_MATMUL`, `TS_QWEN21_CPU_GATHER_V`, `TS_QWEN21_CPU_DEPTH`,
-  `TS_QWEN21_CPU_MLP_ROWS`, `TS_QWEN21_CPU_ROUND_ACTIVATIONS`, `TS_QWEN21_CPU_GELU_FP16`,
-  `TS_QWEN21_CPU_PROFILE`: the `cpu` backend runs the transformer's graph programs on the
-  managed tensor executor; the pure-C# transformer these tuned was removed.
-- `TS_QWEN21_MEMORY`: the run logs each phase's seconds and the residency plan
-  (`[diffusion]` lines); the per-phase process memory report has no replacement.
-
-The switches that chose between the paths of Qwen-Image-2.1's companions (the VAE, the
-Qwen3-VL-8B text encoder and its vision encoder), or traced and profiled them, were removed
-as well. Each companion keeps the path that was its default, and setting one of these stops
-the server or CLI at startup in the same way:
-
-- `TS_QWEN_VAE_GPU`, `TS_QWEN_VAE_FUSED`, `TS_QWEN21_VAE_FUSED`, `TS_QWEN21_VAE_ATTN`: the
-  VAE runs its whole-VAE graph on `ggml_cuda` and `ggml_metal`, per convolution on the device
-  on `ggml_cpu` and `ggml_vulkan` (Vulkan never ran the whole graph), and in managed code
-  (packed GEMM) on `cpu`. On the GGML backends its attention always runs the device kernel;
-  the managed one is used only if the device call fails.
-- `TS_QWEN_VAE_CONV_TILE_BYTES`: a device convolution is split into horizontal bands once
-  its im2col estimate passes a fixed 1 GiB.
-- `TS_QWEN_VAE_FUSED_IM2COL_BUDGET`: the whole-VAE graph lowers a convolution to im2col up
-  to a fixed 2 GiB of scratch, and above that to input-channel groups whose im2col fits it
-  (ggml's direct convolution stages F16 on `ggml_metal` and `ggml_cuda`).
-- `TS_QWEN_TE_FUSED`: the text encoder runs its whole trunk as one graph on every GGML
-  backend (per operation only when that graph cannot be built), and per operation on `cpu`.
-- `TS_QWEN_TE_CPU_MATMUL`: on `cpu` the text encoder's projections quantize their
-  activations to 8 bits and run the multi-row integer GEMM (0.76-0.88 s for the 37-token
-  default prompt on an i7-11800H, against 1.8-1.9 s for the packed F32 GEMM that `f32`
-  selected, and about 1.4 s on `ggml_cpu`); the F32 GEMM was removed.
-- `TS_QWEN21_TE_PRESCALE`: the text encoder's fused trunk multiplies without pre-scaling its
-  activations; the older scaling was removed.
-- `TS_QWEN21_VISION_FUSED`: the vision encoder in Qwen-Image mode is the Qwen-VL vision tower's
-  graph program on every backend (see [Qwen 3.5, § 4.5](models/qwen35.md#45-vision-encoder-qwenvlvisiontower)).
-- `TS_QWEN21_VAE_TRACE`, `TS_QWEN_VAE_PROFILE`, `TS_QWEN_VAE_POOL_TRACE`,
-  `TS_QWEN_TE_TRACE_DIR`, `TS_QWEN_TE_TRACE_LAYER`, `TS_QWEN_TE_PROFILE`: no replacement;
-  the run's `[diffusion]` line still reports each phase's seconds.
+Qwen-Image-2.1 runs on the shared diffusion runtime: its transformer, VAE, text encoder and vision encoder each take
+one path per backend (the card describes them), and the prefix KV cache is always on (a cache larger than half the
+device's free memory is declined, and that request recomputes the prefix every step).
 
 | Env var | Applies to | Feature impact | Runtime baseline | Sweep values | Swept by default |
 |---|---|---|---|---|---|
@@ -332,7 +266,7 @@ may take half of is the physical memory not in use.
 ## Out-of-Matrix MiniMax-H3-Image Knobs
 
 MiniMax-H3-Image runs on the shared diffusion runtime, whose residency plan, VAE program and
-refusals need no variable. These are the names it reads, and two removed ones; none is
+refusals need no variable. These are the names it reads; none is
 registered in `EnvVarMatrix.All`. The [model guide](models/minimax-h3-image.md) has the
 measurements.
 
@@ -341,7 +275,6 @@ measurements.
 | `TS_VIDEO_TEXT_ENCODER` / `TS_VIDEO_VAE` / `TS_VIDEO_TOKENIZER` | MiniMax-H3-Image (and MiniMax-H3) | The text encoder GGUF, the image VAE, and the folder holding `vocab.json`, `merges.txt` and `tokenizer_config.json`, as `--video-text-encoder` and `--video-vae` set them; TensorAgent publishes them from its catalog entry | found beside the denoiser (and its parent folder) by file name | not registered | no |
 | `TS_DIFFUSION_PRODUCTS` | A diffusion model's wide products on `ggml_cuda` that run on cuBLAS: MiniMax-H3-Image and MiniMax-H3 DiTs (BF16 weights, and Q4_K projections, which take that route), the VAE decoders' F16 projections, Qwen-Image 2.1's Q4_K products; on `ggml_metal`, the same DiTs' products of Q4_K, Q5_K, Q6_K, Q8_0 and BF16 weights (an M5-class GPU) | What `--diffusion-products` (config key `diffusion-products`) sets and the native products read. `int8` rounds each DiT weight row and token to int8 and multiplies on int8 tensor cores: 17% faster at 16 MP on an H100 (bf16), 13-16% less per step on an A40 (Q4_K_M), 17.5-19.8 dB from the bf16 picture; on an M5 Pro the same arithmetic on the Metal 4 tensor API (59-61 TOPS against ggml-metal's 20-24 TFLOP/s) takes 45% off a MiniMax-H3-Image 2048x2048 step, 31-34% off a pDMD edit's and 21% off a Qwen-Image 2.1 Turbo step (docs/models/minimax-h3-image.md); `int8-all` does the same for the VAE decoders' F16 projections too (`ggml_cuda` only). An unknown value is a configuration error before a model loads. It replaces **`TS_H3_INT8_MATMUL`**, removed (stage S10, design D4): both hosts refuse to start with it set and name the option (`1` = `int8`, `all` = `int8-all`; `vae` alone has no replacement) | `bf16` (unset: the weights' own products) | not registered | no |
 | `TS_H3_TE_GROUP` | the MiniMax-H3 text encoder trunk (both models) | `N` runs the trunk N layers at a time and drops each group's device copies (bit-identical conditioning). MiniMax-H3-Image no longer needs it on a 20 GB card: the pipeline releases the whole encoder before the denoise | off (one call) | not registered | no |
-| `TS_H3_IMAGE_VAE_BATCH` | removed (stage S10) | The earlier native MiniMax-H3-Image decoder's tiles a call; the decoder and the variable were deleted with the legacy model (the runtime's VAE program sizes its own graph, one row of up to 64 tiles). Both hosts refuse to start with it set (`RemovedCliFlags`) | - | not registered | no |
 
 ## Out-of-Matrix Speculative-Decoding Knobs
 
@@ -367,10 +300,7 @@ Each knob has one `TS_SPEC_*` name, which the glm-dsa **native** loader reads to
 `TS_SPEC_DRAFT` from C++ while the model is loading (it sizes its graph cache from
 it), and `TS_SPEC` on its managed side to decide whether to page a whole extra
 256-expert decoder layer into VRAM. All are also settable via the `--spec*` flags
-and `--draft-model` on both hosts. The old `--mtp-*` flags (and
-`--spec-draft-model`, `--spec-draft-n-max`, `--spec-draft-conf-min`) and the old
-`TS_MTP_*` variables were removed and now fail at startup naming their
-replacement.
+and `--draft-model` on both hosts.
 
 | Env var | Applies to | Feature impact | Runtime baseline | Sweep values | Swept by default |
 |---|---|---|---|---|---|
@@ -386,13 +316,8 @@ speculation algorithm and speculator weights — is documented in
 
 ## Out-of-Matrix Muse-Glimmer & DFlash Knobs
 
-The DFlash block drafter's knobs below are read by the shared drafter; none are registered in `EnvVarMatrix.All`. The
-legacy Muse-Glimmer model's switches (`TS_MUSE_GLIMMER_PREFILL_CHUNK`, `_SWA_RING`, `_SWA_ROWS`, the layer and vision
-traces, `TS_MUSE_GLIMMER_MLX_STAGE_PROFILE`, `TS_MLX_KV_MATERIALIZE_INTERVAL`) were removed with it in 2026-11: setting one
-stops the server or CLI at startup with a message naming the replacement (`RemovedEnvironmentVariables` in
-`TensorSharp.Runtime/RemovedCliFlags.cs`); see the [Muse-Glimmer card](models/muse-glimmer.md#7-environment-variables).
-`TS_DFLASH_BATCHED_INJECT` was removed in 2026-11 and now stops the server or CLI at startup: it was read only by a
-ggml_cuda deferred inject that nothing started. A batched speculative step drafts every request's block in one program and
+The DFlash block drafter's knobs below are read by the shared drafter; none are registered in `EnvVarMatrix.All`.
+A batched speculative step drafts every request's block in one program and
 writes every request's ring catch-up in one, wherever the drafter runs as graph programs.
 
 | Env var | Applies to | Feature impact | Runtime baseline | Sweep values | Swept by default |
@@ -408,17 +333,14 @@ writes every request's ring catch-up in one, wherever the drafter runs as graph 
 | `TS_BATCHED_SPEC_LOG` | Batched speculative decoding | `1` prints each batched step's kept tokens and draft / verify / commit / drafter-commit milliseconds (`[batched-spec]`) | OFF | not registered | no |
 | `TS_SCHED_STEP_LOG` | Continuous batching executor | `1` prints one line per step: the idle gap since the previous step, the serving path's milliseconds and each sequence's prefill/decode tokens (`[step]`) | OFF | not registered | no |
 | `TS_SCHED_PARALLEL_SAMPLE` | Continuous batching executor | `0` samples a batched decode step's rows one after another. On, a step of four or more rows samples them in parallel, each with its own sampler (its own RNG and buffers), so the draws are the same; a full-vocabulary top-k over Qwen's 248K tokens is ~0.3 ms a row on the host | ON | not registered | no |
-| `TS_SCHED_PIPELINE_DECODE` | removed | Was `0` = decode a layer-split model's two in-flight decode groups as one batch (`IPipelinedBatchedDecode`, which no model has implemented since the Qwen 3.8 Flash Next direct-CUDA engine was removed). Setting it now stops the host with advice | — | not registered | no |
 | `TS_GPU_LOCK_YIELD_MS` | Continuous batching executor | Longest a step waits for a request thread already waiting on the model's GPU lock (prompt media preparation) before taking the lock itself; `0` takes it first | `100` | not registered | no |
 | `TS_PREFIX_ASYNC_SAVE` | Prefix checkpoint persistence | `0` writes shared-prefix checkpoint files on the engine worker (inline export, write and fsync) instead of in the background; background saves need 32 GB of host memory | ON | not registered | no |
 | `TS_SCHED_PREFILL_FCFS` | Continuous batching scheduler | `1` gives a step with no decode in flight to prompts oldest first instead of an even share per prompt | OFF | not registered | no |
 | `TS_SCHED_MIXED_PREFILL_TOKENS` / `TS_SCHED_MIXED_PREFILL_FCFS` | Continuous batching scheduler | Prompt tokens a step that also decodes may carry across all its prefilling sequences (`0`: only the per-sequence chunk bound); FCFS keeps that budget on the oldest prompt. | none / OFF | not registered | no |
-| `TS_SCHED_MIXED_STEP` | removed | Was `0` = keep a step's prompt chunk out of its batched speculative verify (`IMixedStepPrefillTarget`, which no model has implemented since the Qwen 3.5 / 3.8 direct-CUDA engine was removed). Setting it now stops the host with advice; `TS_SCHED_MIXED_PREFILL_TOKENS` still bounds a mixed step's prompt tokens | — | not registered | no |
 | `TS_QWEN_VISION_DUMP` | Qwen-VL vision tower (Qwen 3.5 / 3.8, Qwen3-VL, MiniMax-H3) | Directory to write each image's (each video pair's) projected rows (int32 count + float32 values) for `eng/validation/compare-vision-embeddings.py` | unset | not registered | no |
 | `TS_QWEN_VISION_WARMUP` | Qwen-VL vision tower | `0` skips the blank-frame encode at projector load on a GPU backend (about 0.4 s; the first image or clip then pays the tower's one-time device setup) | ON | not registered | no |
 | `TS_QWEN_VISION_BATCH_PATCHES` | Qwen-VL vision tower (video) | Patches of a clip's frame pairs stacked per program (`0`: one pair a program) | `8192` | not registered | no |
 | `TS_SPEC_ADAPTIVE` | Speculative decoding (all drafters) | `0` disables the cost governor, so drafting is never measured against a plain baseline and never parked. For A/B measurement: a governor round's baseline steps are plain decodes and they are not free | ON | not registered | no |
-| `TS_SPEC_TURNS` | Speculative decoding with concurrent decoders on a trunk without a batched verify | `0` never takes speculative turns, `1` takes them wherever the trunk can. A turn: one sequence takes solo speculative steps on its own holder (up to 64) while the others wait, then the one served longest ago takes it, instead of every sequence decoding one token per batched step. Unset: where the trunk prefers it (`ISpeculativeTarget.SpecTurnsPreferred`; no model prefers it now - Qwen 3.8 Flash Next on `ggml_metal` did until its arena batched the attention halves over the slots: M5 Pro, ISTA `Q2_0`, parallel_2 38.4 tok/s batched against 37.0-37.9 in turns, parallel_4 44.7-44.9 against 38.1-39.7) | off (model preference) | not registered | no |
 | `TS_GGML_LOG_DEBUG` | GGML backends | `1` passes ggml's DEBUG log channel through instead of dropping it. Carries the CUDA backend's "CUDA graph warmup complete"/"reset" lines, which are the only way to see whether a graph is actually being CUDA-graph-captured | OFF | not registered | no |
 | `TS_GGML_ROW_INVARIANT_DECODE` | Speculative verify windows and batched decode, `ggml_cuda` | `1` computes every row of a step of 2 to 64 rows (a verify window, several sequences' decode rows) as the one-row decode step at its position computes it, bit for bit, so greedy speculative decoding and batched greedy decoding answer exactly as plain greedy decoding: quantized products past the matrix's one-layout width in one pass with ggml-cuda's one-column mat-vec arithmetic, float products a row each, each token's experts as one-token routes, each attention row as ggml-cuda's one-row flash attention over the keys its one-row step reads (ggml-cuda splits a row's keys by the keys it is given, so a window's rows below its last 256-key bucket, or past its sliding band's bucket, attend each such view and keep their own), a QSA indexer's scores token by token, and the norm's fused weight-add/rotation and the routed experts' fused weighted sum kept unfused; a drafter's steps keep ggml's kernels. Only a decoder's decode steps and verify windows change: prompt chunks, diffusion and vision networks and speech heads keep ggml's kernels and fusions. Every prompt is computed alone, in chunks of 2,048 tokens in steps of its own (a lone request's too): prompts prefilled together, or beside other requests' decode rows, rounded apart from a lone run's, so concurrent greedy requests parted from their lone runs (four Qwen4-35B-A3B requests: 3 or 4 of 4; Gemma 4 E4B: 1 of 4); alone, 4 of 4 answer as their lone runs, for the last of four short prompts' first token 228 to 276 ms against 137 to 249 ms and 1 to 5% of the four requests' total time. ggml-cuda's fused weighted sum of a token's routed experts, which it takes by the allocator's placements, is never taken in these steps (a synthetic Qwen3.5 MoE's four-request decode had parted from its lone runs at one request on an A40, GGML_CUDA_DISABLE_FUSION=1 holding it; Qwen4-35B-A3B's did not). The mode's one-row step keeps the norm's weight multiply unfused, so its greedy text can differ from the default one-row step's. Without it a verify row rounds apart from the decode row and greedy speculative text can part from plain greedy text at near-ties. A40, ggml v1.3.0: verify rows of 2 / 4 / 8 / 16 bit-exact on Qwen4-35B-A3B UD-Q4_K_XL and Gemma 4 E4B Q8_0 (off: no row of 96 exact; Qwen4 top-1 flips 5 to 8 of 96); 160-token greedy text matched plain greedy on every prompt with DFlash2 on Qwen4 (off: 3 of 4 parted) and n-gram on Gemma 4 (off: 2 of 4 parted), and four requests decoding together matched their lone runs (off: 2 to 4 of 4 parted); so did Qwen4's MTP head and DFlash2 at three drafts on every prompt, forced and governed, once verify buffers given back drop the plans traced over them (#507; before it one MTP prompt in three parted in both modes, its windows running over freed device copies). Cost: one-row decode Qwen4 10.5 ms in both modes, Gemma 4 11.3 vs 11.5 ms; verify windows of 2 / 4 / 8 / 16 rows Qwen4 12.7 / 16.1 / 22.0 / 28.2 ms off vs 13.7 / 18.2 / 33.1 / 62.2 ms on, Gemma 4 11.9 / 12.8 / 14.7 / 18.7 vs 12.6 / 14.3 / 29.2 / 62.2 ms (mat-vec arithmetic where ggml takes tensor cores); speculative tokens/s Qwen4 DFlash2 -13% at 4 drafts and -3 to -14% at 3, its MTP head (3 drafts) -4 to -10%, Gemma 4 n-gram -9 to -19% at 8 drafts and -1 to -4% at 3. RTX 4090 (sm_89), ggml v1.3.0: the seven synthetic families' verify windows of 2 to 16 rows bit-exact (before, a 4090's one-row attention over an F16 cache took ggml's vector kernel, whose key split follows the keys, so rows below a window's last 256-key bucket parted from 512 keys on, and from about 4K keys every head layout parted on the A40 and the 4090; MoE windows parted by the fused expert sum and QSA windows by the indexer's products). The rows' key views cost a verify window more attention: synthetic Qwen3.5 (16 Q4_K layers, 4 of them attention, RTX 4090) at 512 keys 2 / 4 / 8 / 16 rows 1.19 / 1.41 / 2.18 / 4.10 ms before vs 1.23 / 1.49 / 2.35 / 4.48 after, at 3.6K keys 1.23 / 1.47 / 2.28 / 4.19 vs 1.28 / 1.60 / 2.59 / 4.90; its one-row step 1.05 to 1.08 ms in both. Qwen4-35B-A3B UD-Q4_K_M (RTX 4090, 512 keys): one-row step 6.97 to 7.15 ms in both, verify 2 / 4 / 8 rows 8.64 / 10.28 to 10.90 / 16.24 to 16.31 ms before vs 8.75 / 10.47 / 16.70 after; its 16-row window, which left 129 MiB free on the 24 GB card before (the run keeps 128), takes a little more and is refused there | off | not registered | no |
 
@@ -491,18 +413,12 @@ placement flags themselves (`--layer-split N`, `--tp N`, `--n-cpu-moe N`,
 
 ## Out-of-Matrix DeepSeek V4.1 Knobs
 
-DeepSeek V4.1 runs on the shared decoder runtime on every backend since stage S11 (2026-12) and reads the shared
-runtime's variables (KV cache, host experts, speculation, placement). The engines it ran on before were removed with
-their variables: the native whole-model ggml graph, the direct-CUDA engine and the pure-C# executor. Setting one of those
-variables stops the server or CLI at startup with `<NAME> was removed: <advice> Unset it.` (`RemovedEnvironmentVariables`
-in `TensorSharp.Runtime/RemovedCliFlags.cs`); the [V4.1 card](models/deepseek41.md#environment-variables) lists them. The
-three loader variables were renamed: `TS_DSV4_LOAD_THREADS`, `TS_DSV4_LOAD_CHUNK_MB` and `TS_DSV4_LOAD_STATS` stop the host
-with "renamed to" and the name below. None are registered in `EnvVarMatrix.All`.
+DeepSeek V4.1 runs on the shared decoder runtime on every backend and reads the shared runtime's variables (KV cache,
+host experts, speculation, placement). None are registered in `EnvVarMatrix.All`.
 
 | Variable | Applies to | Effect | Baseline | In matrix |
 |---|---|---|---|---|
 | `TS_DSV41_YOCO_KEEP` | V4.1 prompt calls, every backend | YOCO bounded replay, after DeepInfer's YOCO prefill truncation. From the first ratio-1 layer on (layer 20 of 40) a prompt call computes only its last N positions, so prefill is **approximate**; `0` runs every layer over every position. Calls that carry an image, verify windows and one-row steps always run every row; a DSpark drafter whose target layers come at or before the replay layer turns it off; a rewind into a call's skipped positions re-prefills. The 1017 UD-IQ2_XXS on four A40s, paired wikitext-2 NLL: +0.60% perplexity against exact prefill | `140` (on) | no |
-| `TS_LOAD_THREADS`, `TS_LOAD_CHUNK_MB`, `TS_LOAD_STATS` | removed (GLM-5.3-Flash stage S11) | Were the reader threads, read size and timing printout of `CudaWeightArena`, the direct-CUDA engines' weight uploader, deleted in S11 with its last user (the GLM-5.3-Flash direct-CUDA engine); they had replaced `TS_DSV4_LOAD_*`. Setting one now stops the host with advice: every family loads on the shared decoder runtime, whose loader sizes its own reads | - | no |
 
 ## Out-of-Matrix GLM 5.x (`glm-dsa`) Knobs
 
@@ -514,10 +430,7 @@ full list with context is in the [GLM card](models/glm.md#environment-knobs).
 GLM-5.3-Flash (`glm5next`) runs only on the shared decoder runtime, which reads
 no `TS_GLM_*` variable: it follows the shared runtime's settings (`TS_SCHED_*`,
 `TS_CPU_THREADS` on `cpu`, `--cpu-moe-threads` / `TS_CPU_MOE_THREADS`, `MAX_CONTEXT`,
-`KV_CACHE_DTYPE`). Stage S11 (2026-12-17) deleted its previous engine, and with it
-the four variables only that engine read; they are the `removed` rows below, and
-setting one stops the server or CLI at startup with advice
-(`RemovedEnvironmentVariables` in `TensorSharp.Runtime/RemovedCliFlags.cs`). The
+`KV_CACHE_DTYPE`). The
 tensor-parallel knobs (`TS_GLM_TP_SHARD`, `TS_GLM_TP_OVERSUBSCRIBE`) live in the
 TP table below.
 
@@ -537,10 +450,6 @@ TP table below.
 | `TS_GLM_TRACE` | GLM 5.x (diagnostic) | Layer list (or `all`) to dump per-layer activation sums in `llama-eval-callback`'s layout, for diffing against llama.cpp | unset | — | no |
 | `TS_GLM_BD_DEBUG` | GLM 5.x (diagnostic) | `1` narrates each batched decode step: which slots took part, whether the graph was reused or rebuilt, and how far it got | `0` | `0`, `1` | no |
 | `TS_GLM_DEBUG` / `TS_GLM_DEBUG_LAYERS` | GLM 5.x on the managed per-op path (`cpu` / `cuda` / `TS_GLM_NATIVE=0`, diagnostic) | Per-layer activation trace: shape, sum and leading values of every named intermediate, tagged to match `llama-eval-callback` so the two can be diffed tag by tag. `TS_GLM_DEBUG=1` traces layer 0 only; `TS_GLM_DEBUG_LAYERS` takes a layer list. For the native executor use `TS_GLM_TRACE` instead | unset | — | no |
-| `TS_GLM_PERF` | removed (stage S11) | Was the stage timer of the GLM-5.3-Flash direct-CUDA engine, deleted in S11. Setting it now stops the host with advice: `TS_CUDA_PROFILE` on `--backend cuda`, `TS_GGML_NODE_PROFILE` on the GGML backends | — | removed (hard error) | no |
-| `TS_GLM_GRAPHS` | removed (stage S11) | Was that engine's decode-step CUDA graph capture; the shared runtime's executors capture and cache their own graphs. Setting it now stops the host with advice | — | removed (hard error) | no |
-| `TS_KDA_SCAN_R4` | removed (stage S11) | Was `1` = that engine's KDA (gated-delta) scan with four state rows a warp for every scan; the runtime's executors run the KDA scan measured fastest on the device. Setting it now stops the host with advice | — | removed (hard error) | no |
-| `TS_GLM_TP_GRAPH_OPTIMIZE` | removed (stage S11) | Was `0` = skip the graph optimizer pass of GLM-5.3-Flash's segmented tensor-parallel graphs in the native executor, which S11 deleted; GLM-5.3-Flash's `--tp` runs on the shared runtime, and `glm-dsa`'s `--tp` never used those graphs. Setting it now stops the host with advice | — | removed (hard error) | no |
 
 ## Out-of-Matrix Tensor Parallelism & Distributed Inference Knobs
 
@@ -569,7 +478,6 @@ Vulkan backends (`ggml_cuda`, `ggml_vulkan`). `TENSORSHARP_TP_DEGREE`,
 | `TENSORSHARP_TP_DISABLE_P2P` | local TP, `cuda` backend | `1` forces every cross-GPU transfer through host staging instead of CUDA peer-to-peer DMA (matches no-peer hardware such as A16 vGPU profiles) | off (P2P used when the pair passes the DMA self-test) | not registered | no |
 | `TENSORSHARP_TP_HOST_ALLREDUCE` | local TP, `cuda` backend | `1` runs the local AllReduce through host memory (device→host, sum, host→device) instead of the device-to-device path — diagnostic fallback | off (device-to-device) | not registered | no |
 | `TS_GGML_TP_PARALLEL` | local TP, GGML backends | `0` drives the ranks sequentially instead of concurrently (diagnostic) | on (concurrent rank workers) | not registered | no |
-| `TS_GGML_TP_FUSED_MATMUL` | removed | Was `1` = submit both ranks' linears from one thread (never the default; measured 2.3× slower on Qwen 3.5 35B). Setting it now stops the host with advice | — | removed (hard error) | no |
 | `TS_GGML_TP_DEVICE_AR_THRESHOLD` | local TP, GGML backends | Element count above which AllReduce uses the device collective instead of the host reduction | `262144` | not registered | no |
 | `TS_GGML_F32_RESIDENT` | GGML backends | `0` binds F32 linear weights per call instead of keeping them device-resident (diagnostic) | on (device-resident) | not registered | no |
 | `TS_GLM_TP_SHARD` | GLM 5.x under TP on GGML (`glm-dsa`) | Which halves of the split are applied: `1` heads, `2` routed experts, `3` both. The experts are split row-wise inside every expert rather than by expert id, because `ggml_mul_mat_id` needs a token's selected expert ids to stay distinct | `3` (both) | `1`, `2`, `3` | no |

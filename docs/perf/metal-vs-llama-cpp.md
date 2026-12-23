@@ -230,6 +230,5 @@ TS_GGML_LOG_DEBUG=1 GGML_METAL_GRAPH_DEBUG=2 dotnet TensorSharp.Cli.dll \
 
 # A/B levers
 TS_METAL_GRAPH_OPTIMIZE=0    # ggml's Metal node reorder, off
-TS_SWA_DECODE_FLAT=0         # rotated sliding-window read, restored
 GGML_METAL_FUSION_DISABLE=1  # ggml-metal op fusion, off (proves fusion is lossless)
 ```

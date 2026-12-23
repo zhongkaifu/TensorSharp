@@ -82,9 +82,6 @@
         "tp": true,
         "env": {
           "MAX_CONTEXT": "65536",
-          "TS_DSV4_UBATCH": "256",
-          "TS_DSV41_ENGRAM_WARM": "1",
-          "TS_DSV41_SPARSE_FA": "1",
           "TS_SCHED_MAX_RUNNING_SEQS": "4",
           "TS_SCHED_MAX_BATCHED_TOKENS": "4096",
           "TS_SCHED_PREFILL_CHUNK": "256",
@@ -114,9 +111,6 @@
         ],
         "env": {
           "MAX_CONTEXT": "65536",
-          "TS_DSV4_UBATCH": "256",
-          "TS_DSV41_ENGRAM_WARM": "1",
-          "TS_DSV41_SPARSE_FA": "1",
           "TS_SCHED_MAX_RUNNING_SEQS": "4",
           "TS_SCHED_MAX_BATCHED_TOKENS": "4096",
           "TS_SCHED_PREFILL_CHUNK": "256",
@@ -146,9 +140,6 @@
         "tp": true,
         "env": {
           "MAX_CONTEXT": "65536",
-          "TS_DSV4_UBATCH": "256",
-          "TS_DSV41_ENGRAM_WARM": "1",
-          "TS_DSV41_SPARSE_FA": "1",
           "TS_SCHED_MAX_RUNNING_SEQS": "4",
           "TS_SCHED_MAX_BATCHED_TOKENS": "4096",
           "TS_SCHED_PREFILL_CHUNK": "256",

@@ -114,7 +114,7 @@ the kernel and stream organization used by SGLang for Qwen4.
   inside the dense QSA budget. It requires the d128, ratio-4 indexer.
 - `TS_GGML_CUDA_BATCHED_DECODE_KV_STORES=1` batches indexed d256 F16 K/V writes
   at 2–16 requests independently of the attention kernel.
-- `TS_GGML_CUDA_BATCHED_PLE_CONV=1` batches the causal PLE convolution, history
+- `TS_Q4E_CUDA_BATCHED_PLE_CONV=1` batches the causal PLE convolution, history
   update, and residual for single-token CUDA decode. `TS_Q4E_CUDA_PLE_REFILL=1`
   refills the existing Safetensors PLE input buffer on replay.
 - `TS_GGML_CUDA_HC_PIPELINE=1` combines hyper-connection scatter with the next

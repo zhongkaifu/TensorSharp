@@ -1062,7 +1062,7 @@ latency, quality or delegation-rate measurements are published. Full design:
 
 **MTP / speculative-decoding tunables**
 
-These gate the optional speculative decode path (see [Speculative Decoding](FEATURES.md#speculative-decoding) and the [design doc](docs/speculative_decoding.md)). `TS_SPEC_*` are the shared knobs (also set by the `--spec*` CLI flags); the glm-dsa **native** loader reads `TS_SPEC_DRAFT` from C++ at load time. The older `TS_MTP_*` names were removed: setting one stops startup with an error naming its `TS_SPEC_*` replacement. `TS_GMTP_PROFILE=1` prints the Gemma 4 draft/verify timing breakdown.
+These gate the optional speculative decode path (see [Speculative Decoding](FEATURES.md#speculative-decoding) and the [design doc](docs/speculative_decoding.md)). `TS_SPEC_*` are the shared knobs (also set by the `--spec*` CLI flags); the glm-dsa **native** loader reads `TS_SPEC_DRAFT` from C++ at load time. The older `TS_MTP_*` names were removed: setting one stops startup with an error naming its `TS_SPEC_*` replacement.
 
 | Variable | Description |
 |---|---|
@@ -1893,8 +1893,8 @@ Notes:
   offload on most prompts and, on the rest, agrees for hundreds of characters
   before taking an equivalent alternative ending; Qwen3.5 likewise tracks the
   resident run to a paraphrase point. Both are deterministic — the gap is the
-  host expert matmul's activation quantization, the same ~1-5% relative
-  difference `TS_HOST_MOE_VERIFY=1` reports on a single GPU. The pure-C# `cuda`
+  host expert matmul's activation quantization, a ~1-5% relative
+  difference on a single GPU. The pure-C# `cuda`
   backend has no host-MoE seam, so `--tp N --cpu-moe` there prints the
   `[moe-offload] WARNING` and keeps the experts resident.
 * **GLM-5.2 / GLM-5.3 (`glm-dsa`) serve their offloaded experts straight from the mapping.** The native
@@ -1958,9 +1958,7 @@ Notes:
   concurrently beforehand. A copy out of a page-locked range is split at the
   registration boundaries the neighbouring stacks leave (one `cudaMemcpyAsync`
   cannot span two), and unloading a model unregisters its locked ranges.
-* `TS_HOST_MOE_VERIFY=1` builds the on-GPU expert chain alongside the host one
-  and reports their per-layer divergence — a diagnostic for validating the seam
-  on a model that also fits in VRAM. `TS_HOST_MOE_DEBUG=1` prints the segment
+* `TS_HOST_MOE_DEBUG=1` prints the segment
   plan (the node cuts) and each seam's activation norms. `TS_HOST_MOE_TIMING=1`
   reports the offloaded side's wall clock split into per-call setup and host
   matmul, which is what tells you whether a slow run is the expert GEMM or the

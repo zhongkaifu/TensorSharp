@@ -94,7 +94,7 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
   批量写入 F16 索引器缓存并聚合最近完整块。此路径适用于维度 128、聚合比率 4 的索引器。
 - `TS_GGML_CUDA_BATCHED_DECODE_KV_STORES=1` 为每步 2 至 16 路、维度 256 的 F16 K/V 按索引批量写入缓存。
   这一路径可以独立于注意力内核使用。
-- `TS_GGML_CUDA_BATCHED_PLE_CONV=1` 批处理 CUDA 单 token 解码的 PLE 因果卷积、历史更新和残差。
+- `TS_Q4E_CUDA_BATCHED_PLE_CONV=1` 批处理 CUDA 单 token 解码的 PLE 因果卷积、历史更新和残差。
   `TS_Q4E_CUDA_PLE_REFILL=1` 在回放时直接填充已有的 Safetensors PLE 输入缓冲区。
 - `TS_GGML_CUDA_HC_PIPELINE=1` 在 `TS_GGML_CUDA_HC_READ=1` 生效时，将超连接的散射与下一次
   读取的归一化合并。`TS_GGML_CUDA_HC_ASYNC_TILES=1` 为该路径预取 BF16 投影块。

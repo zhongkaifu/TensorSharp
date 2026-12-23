@@ -231,11 +231,9 @@
       <tr><td><code>TS_VIDEO_TOKENIZER</code></td><td>存放 MiniMax-H3 的 <code>vocab.json</code> 与 <code>merges.txt</code> 的目录。文本编码器 GGUF 不带分词器，而自动下载只能补全属于命令行选项的东西，所以要从 <code>MiniMaxAI/MiniMax-H3</code> 的 <code>processor/</code> 取这两个文件，放到编码器旁边或用该变量指向它们所在的目录。</td></tr>
       <tr><td><code>TS_H3_PHASE / TS_H3_TRACE / TS_H3_PREFAULT / TS_H3_PREFAULT_THREADS / TS_H3_KEEP_RESIDENT</code></td><td>已随 MiniMax-H3 的退役管线删除（<code>TS_H3_DIT_LAYERS</code>、<code>TS_H3_DIT_TRACE_DIR</code> 与 <code>TS_H3_DUMP_VEL_V</code>/<code>_A</code> 亦然）：设置其中任何一个，服务端与 CLI 都会拒绝启动并说明替代方式。在扩散运行时上，每段片段都会打印分阶段与逐步耗时（<code>[diffusion]</code> 行），在文本编码器运行后总会预读去噪器文件，驻留计划决定各阶段与片段之间哪些部分留在设备上（Metal 上去噪器与两个 VAE 在每个阶段后释放）。</td></tr>
       <tr><td><code>TS_H3_TE_GROUP</code></td><td><code>&lt;n&gt;</code> 让 MiniMax-H3 那 50 层文本编码器主干按每组 <code>n</code> 层运行，每组结束即交还该组的设备副本。默认关闭：在 16 GB 的 RTX 3080 Laptop 上它确实消除了主干的溢出（峰值 16041 -> 12981 MiB）且逐位一致，但主干是对一段短提示的一次性 prefill，反而慢 3 秒。</td></tr>
-      <tr><td><code>TS_WAN_DIT_KV_F16</code></td><td><code>0</code> 恢复 Wan DiT 中 F32 的注意力键值。默认使用 F16：单次 27k token 自注意力快 2.02×，DiT 余弦同为 0.999964。</td></tr>
       <tr><td><code>TS_WAN_VAE_MPS_CONV</code></td><td>仅 Metal：<code>0</code> 恢复 Wan VAE 卷积的 ggml im2col+GEMM 下降路径。默认走 MPSGraph（736x544x81f 的一次解码从 159 秒降到 80 秒，数值不变）。</td></tr>
       <tr><td><code>TS_WAN_VAE_GEMM_MAX_MB / TS_WAN_VAE_TILE</code></td><td>Wan VAE im2col GEMM 预算（MB，默认按设备可用显存推导），以及用 <code>0</code> 关闭 ~0.5 MP 以上使用的水平分带切块。</td></tr>
       <tr><td><code>TS_WAN_METAL_TENSOR_API</code></td><td>为 Wan DiT 强制开启（<code>1</code>）或关闭（<code>0</code>）Metal 4 tensor API。默认：A14B/14B 级 DiT 开启，TI2V-5B 等较小模型关闭。</td></tr>
-      <tr><td><code>TS_WAN_DIT_CAPTURE / TS_WAN_DIT_FLASH</code></td><td><code>0</code> 分别关闭常驻的 CUDA graph 捕获 Wan DiT 图 / 强制使用物化注意力。两者都更慢，仅用于 A/B 与调试。</td></tr>
       <tr><td><code>TS_WAN_HEARTBEAT_S</code></td><td>Wan 进度心跳间隔（秒，默认 30；<code>0</code> 表示不打印）。</td></tr>
       <tr><td><code>TS_FFMPEG</code></td><td>用于写出近无损 MP4 的 <code>ffmpeg</code> 路径（默认使用 <code>PATH</code> 上的 <code>ffmpeg</code>）。</td></tr>
       <tr><td><code>TENSORSHARP_TP_DEGREE</code></td><td>本地张量并行度 —— 模型切分到多少张 GPU（= CLI 与服务端的 <code>--tp</code>）。</td></tr>
@@ -244,7 +242,6 @@
       <tr><td><code>TENSORSHARP_TP_CONNECT_TIMEOUT_SECONDS / _RECV_TIMEOUT_SECONDS</code></td><td>分布式 TP 网格的 peer 连接重试窗口（120 秒）与单次接收超时（300 秒）。</td></tr>
       <tr><td><code>TENSORSHARP_TP_DISABLE_P2P / TENSORSHARP_TP_HOST_ALLREDUCE</code></td><td><code>1</code> 强制跨 GPU 拷贝 / 本地 AllReduce 走主机内存，而非 CUDA P2P（诊断用）。</td></tr>
       <tr><td><code>TS_GGML_TP_DEVICE_AR_THRESHOLD / TS_GGML_TP_PARALLEL</code></td><td>GGML TP：元素数超过该阈值时 AllReduce 改用设备端集合通信（默认 262144）；<code>0</code> 让各 rank 顺序执行（诊断用）。</td></tr>
-      <tr><td><code>TS_GEMMA4_TP_FUSED_MOE</code></td><td><code>0</code> 让 Gemma 4 在 TP 下从融合 MoE 主干退回整专家逐算子路径。</td></tr>
       <tr><td><code>GGML_CUDA_ALLREDUCE / GGML_CUDA_AR_BF16_THRESHOLD</code></td><td>ggml 集合通信选择（<code>nccl</code> / <code>internal</code> / <code>none</code>），以及 F32 集合通信转为 BF16 的负载阈值（TensorSharp 将其提高到 1 MB）。</td></tr>
       <tr><td><code>TS_RESPONSES_STORE_REDIS_URL</code></td><td>Redis 支撑的 OpenAI Responses API 存储（取代内存存储）；即 <code>--redis-url</code> 中生效的那一半。</td></tr>
       <tr><td><code>TS_GGML_VULKAN_DEVICE</code></td><td><code>ggml_vulkan</code> 使用的 Vulkan 设备索引（= <code>--gpu-device</code>）。</td></tr>

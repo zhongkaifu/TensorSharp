@@ -245,7 +245,7 @@ dotnet TensorSharp.Cli/bin/TensorSharp.Cli.dll \
     </tbody>
   </table>
   </div>
-  <p>两条加速路径互相独立：单次前向约 1.7× 来自把 DiT flash 注意力的 K/V 保持为 F16（单次 27k token 自注意力实测 2.02×，与 diffusers 参考实现的余弦相似度 0.999964——<code>TS_WAN_DIT_KV_F16=0</code> 可恢复 F32），以及在 Metal 上把 Wan VAE 卷积改走 MPSGraph 而非 ggml 的 im2col+GEMM 降级路径（736×544×81 帧下 VAE 解码 159 s → 80 s，数值不变，93.9 dB PSNR——<code>TS_WAN_VAE_MPS_CONV=0</code> 可回退）；另一条是蒸馏检查点带来的前向次数减少 25×。一旦用上蒸馏检查点，瓶颈就变成 <strong>VAE 解码</strong>（约占整轮的 55%），而不再是 DiT。</p>
+  <p>两条加速路径互相独立：单次前向约 1.7× 来自把 DiT flash 注意力的 K/V 保持为 F16（单次 27k token 自注意力实测 2.02×，与 diffusers 参考实现的余弦相似度 0.999964），以及在 Metal 上把 Wan VAE 卷积改走 MPSGraph 而非 ggml 的 im2col+GEMM 降级路径（736×544×81 帧下 VAE 解码 159 s → 80 s，数值不变，93.9 dB PSNR——<code>TS_WAN_VAE_MPS_CONV=0</code> 可回退）；另一条是蒸馏检查点带来的前向次数减少 25×。一旦用上蒸馏检查点，瓶颈就变成 <strong>VAE 解码</strong>（约占整轮的 55%），而不再是 DiT。</p>
 
   <h3 id="video-resolution">帧数与分辨率决定其余部分</h3>
   <div class="table-scroll">

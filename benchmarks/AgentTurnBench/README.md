@@ -100,10 +100,7 @@ dotnet benchmarks/AgentTurnBench/bin/Release/net11.0/AgentTurnBench.dll \
 dtype, `--spec-file N` the size of the file the spec prompt asks the model to
 repeat, `--spec-minimal-system` keeps the spec prompt under a 512-token sliding
 window, `--out rows.json` writes the rows. `TS_SPEC_DRAFT` / `TS_SPEC_PMIN` set
-the speculative window and gate; `TS_GMTP_PROFILE=1` prints the Gemma 4 verify's
-phase timing. `TS_GMTP_NATIVE_PROFILE=1` separates native graph construction,
-binding, allocation, uploads, compute (including the folded head), and downloads;
-it adds a diagnostic synchronization and should be disabled for throughput comparisons.
+the speculative window and gate.
 The run fails when any multi-token input took more prefill steps
 than `ceil(fresh / chunk) + 2`, or when a grammar-constrained answer the model
 finished is not valid JSON.
