@@ -1140,7 +1140,7 @@ Splitting a prompt chunk's wall clock by phase showed two host costs in front of
   48 GB Mac's Metal out of memory on a 16K prompt.
 - The PLE n-gram rows (16 a token from the 29 GB table) were faulted in through the mapping: 1.1-3.1 s for a 4096-token
   chunk's 65K rows. A prompt-sized gather now reads them with one `pread` each on the native I/O team, 0.52-0.54 s a
-  chunk, the rate Strata reports (`TS_PLE_EXPLICIT_READ`).
+  chunk, the rate Strata reports.
 
 Both stage the same bytes, so the logits are the same bits (`PromptExpertPrefetch_AnswersAsStagingEachLayer_Metal`,
 `PleRows_ReadExplicitly_AnswerAsTheMapping_Metal`). A block-first QSA selection (the best ~515 blocks, then their cells)

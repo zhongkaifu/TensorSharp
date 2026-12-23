@@ -767,7 +767,7 @@ M5 Pro、ISTA `Q2_0`、DFlash2，两组交替的关/开：每次解码的窗口�
   在线程上把下一个卸载层的专家整体暂存，其 MoE 图直接绑定（`TS_HOST_MOE_STAGE_PREFETCH`）。关键路径上的暂存每 30 层从约 600 降到 24 ms。
   只用一个缓冲区，在上一层计算完成后复用：两个缓冲区在 48 GB Mac 上的 16K 提示让 Metal 内存不足。
 - PLE n-gram 行（每 token 从 29 GB 表中取 16 行）原来通过映射缺页读取：一个 4096 token 块的 65K 行需要 1.1-3.1 s。现在提示规模的 gather
-  在原生 I/O 线程组上每行一次 `pread`，每块 0.52-0.54 s，与 Strata 报告的速度相同（`TS_PLE_EXPLICIT_READ`）。
+  在原生 I/O 线程组上每行一次 `pread`，每块 0.52-0.54 s，与 Strata 报告的速度相同。
 
 两者暂存的字节相同，所以 logits 逐位一致（`PromptExpertPrefetch_AnswersAsStagingEachLayer_Metal`、
 `PleRows_ReadExplicitly_AnswerAsTheMapping_Metal`）。先按块选择的 QSA（先选约 515 个最佳块，再选其 cell）试过后放弃：没有可测的收益，并且会改变
