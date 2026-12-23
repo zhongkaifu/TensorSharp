@@ -34,6 +34,9 @@ namespace TensorSharp.Models.MiniMaxH3
             // all - so they have to be recognised by their tensors. Without this detector,
             // architecture resolution fails closed.
             DetectFromTensors = MiniMaxH3Model.LooksLikeMiniMaxH3,
+            // A quantized ComfyUI release of the audio-video denoiser (minimax_h3_*_int8_convrot / _w6a8.safetensors): its
+            // tensor names are the GGUF's, its block projections rotated INT8 rows. Float safetensors are not claimed.
+            DetectSafetensors = MiniMaxH3Model.LooksLikeQuantizedMiniMaxH3,
 
             // A clip runs on the shared diffusion runtime (DiffusionVideoPipeline with MiniMaxH3Family; MiniMaxH3Denoiser is
             // its IDenoiser). --layer-split N runs the denoiser's blocks as whole-block stages over N GPUs on cuda and

@@ -108,13 +108,15 @@ namespace TensorSharp.Models.MiniMaxH3
         /// <see cref="ModelBase.DiffusionOptions"/>); null reads the environment once, now.</param>
         public MiniMaxH3Model(string ggufPath, BackendType backend, int layerSplitDegree = 1, int tpDegree = 1,
             ITensorParallelGroup tpGroup = null, DiffusionLoadOptions options = null)
-            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree: layerSplitDegree)
+            : base(ggufPath, backend, tpDegree, tpGroup, layerSplitDegree: layerSplitDegree,
+                   openGguf: !MiniMaxH3WeightFile.IsSafetensors(ggufPath))
         {
             DiffusionOptions = options ??= DiffusionLoadOptions.FromEnvironment();
             _ditPath = ggufPath;
             string dir = Path.GetDirectoryName(Path.GetFullPath(ggufPath));
 
-            using (var probe = new GgufFile(ggufPath))
+            // The tensor table of the GGUF, or of a quantized ComfyUI release (its INT8 rows are read by the denoiser's weights).
+            using (var probe = new MiniMaxH3WeightFile(ggufPath, headerOnly: true))
             {
                 DitConfig = MiniMaxH3Config.Detect(probe.Tensors);
                 if (IsTensorParallel && TensorParallelRefusal(probe, DitConfig) is string refusal)
@@ -129,7 +131,7 @@ namespace TensorSharp.Models.MiniMaxH3
             {
                 try
                 {
-                    using var alternate = new GgufFile(alternatePath);
+                    using var alternate = new MiniMaxH3WeightFile(alternatePath, headerOnly: true);
                     MiniMaxH3Config alternateConfig = MiniMaxH3Config.Detect(alternate.Tensors);
                     if (!SameDenoiserShape(DitConfig, alternateConfig))
                     {
@@ -256,8 +258,11 @@ namespace TensorSharp.Models.MiniMaxH3
         /// width and every row-parallel projection's quant blocks (<see cref="MiniMaxH3Denoiser.TensorParallelRefusal"/>, read
         /// from the tensor table alone, so a degree the checkpoint cannot take is refused before anything is loaded).
         /// </summary>
-        private string TensorParallelRefusal(GgufFile file, MiniMaxH3Config config)
+        private string TensorParallelRefusal(MiniMaxH3WeightFile file, MiniMaxH3Config config)
         {
+            if (file.RotatedInt8.Count > 0)
+                return $"'{Path.GetFileName(file.Path)}' is an INT8 release: its rotated INT8 rows multiply on one GPU of ggml_cuda or " +
+                       "ggml_metal; --tp shards a GGUF's weights on --backend cuda. Remove --tp or load a MiniMax-H3 GGUF.";
             if (Backend != BackendType.Cuda)
                 return $"MiniMax-H3 shards its denoiser over the GPUs of --backend cuda (--tp {TpDegree}); --backend " +
                        $"{Architecture.BackendNames.OptionName(Backend)} is not supported." +
@@ -374,6 +379,24 @@ namespace TensorSharp.Models.MiniMaxH3
         /// to route a GGUF that has no architecture metadata to read.</summary>
         public static bool LooksLikeMiniMaxH3(GgufFile gguf) =>
             gguf != null && MiniMaxH3Config.IsMiniMaxH3(gguf.Tensors);
+
+        /// <summary>True when the safetensors header is a MiniMax-H3 audio-video denoiser whose modules are quantized ComfyUI
+        /// ones (the INT8 ConvRot and W6A8 releases). The image denoiser (no audio stream) is MiniMax-H3-Image's.</summary>
+        public static bool LooksLikeQuantizedMiniMaxH3(SafetensorsFile file)
+        {
+            if (file == null || !ComfyQuantizedSafetensors.IsQuantized(file)) return false;
+            const string VideoPatch = "video_patch_proj.weight";
+            foreach (string name in file.Tensors.Keys)
+            {
+                if (!name.EndsWith(VideoPatch, StringComparison.Ordinal)) continue;
+                string prefix = name[..^VideoPatch.Length];   // the release's namespace, if it has one
+                if (file.Tensors.ContainsKey(prefix + "audio_patch_proj.weight")
+                    && file.Tensors.ContainsKey(prefix + "final_layer.audio_out.weight")
+                    && file.Tensors.ContainsKey(prefix + "blocks.0.attn.qkv_proj.weight"))
+                    return true;
+            }
+            return false;
+        }
 
         /// <summary>The companion <paramref name="configured"/> names when that file exists (the load's options), else the
         /// first <paramref name="preferred"/> name beside the denoiser or in its parent, else the shortest path there that

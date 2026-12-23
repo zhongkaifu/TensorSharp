@@ -43,6 +43,7 @@ namespace TensorSharp.Models.MiniMaxH3
         private readonly MiniMaxH3WeightFile _file;
         private readonly List<GCHandle> _pins = new();
         private readonly List<MiniMaxH3DitWeight> _all = new();
+        private readonly List<IntPtr> _rotatedRows = new();
         private IntPtr[] _directRead;
         private bool _disposed;
 
@@ -56,8 +57,32 @@ namespace TensorSharp.Models.MiniMaxH3
                     throw new NotSupportedException(
                         $"'{System.IO.Path.GetFileName(path)}' is a MiniMax-H3-Image denoiser (no audio stream), which runs as the " +
                         "minimax-h3-image architecture, not as the MiniMax-H3 audio-video denoiser.");
-                if (_file.Gguf == null)
-                    throw new NotSupportedException($"MiniMax-H3's denoiser is a GGUF; '{System.IO.Path.GetFileName(path)}' is not one.");
+                // A GGUF, or a quantized ComfyUI release (minimax_h3_*_int8_convrot / _w6a8.safetensors): its block projections
+                // are rotated INT8 rows, which the GGML executor multiplies as the int8 form once they are registered.
+                if (_file.Gguf == null && _file.RotatedInt8.Count == 0)
+                    throw new NotSupportedException(
+                        $"MiniMax-H3's denoiser is a GGUF or an INT8 release (*_int8_convrot, *_w6a8 safetensors); " +
+                        $"'{System.IO.Path.GetFileName(path)}' is neither.");
+                if (_file.RotatedInt8.Count > 0)
+                {
+                    bool runs = backend switch
+                    {
+                        BackendType.GgmlCuda => TensorSharp.GGML.GgmlInt8Rot.RunsPublishedRows(TensorSharp.GGML.GgmlBackendType.Cuda),
+                        BackendType.GgmlMetal => TensorSharp.GGML.GgmlInt8Rot.RunsPublishedRows(TensorSharp.GGML.GgmlBackendType.Metal),
+                        BackendType.GgmlCpu => TensorSharp.GGML.GgmlInt8Rot.RunsPublishedRows(TensorSharp.GGML.GgmlBackendType.Cpu),
+                        _ => false,
+                    };
+                    if (!runs)
+                        throw new ModelLoadRefusedException(
+                            $"'{System.IO.Path.GetFileName(path)}' is an INT8 release (rotated INT8 rows): it runs on --backend ggml_cuda " +
+                            "(an sm_80 GPU or newer), ggml_metal (a GPU with the Metal 4 tensor API: M5-class) and ggml_cpu (slowly), not on " +
+                            $"--backend {Architecture.BackendNames.OptionName(backend)} here. Use a MiniMax-H3 GGUF.");
+                    foreach (RotatedInt8Weight rows in _file.RotatedInt8.Values)
+                    {
+                        TensorSharp.GGML.GgmlInt8Rot.RegisterCodes(rows.Codes, rows.Scales, rows.Group, rows.In, rows.Out);
+                        _rotatedRows.Add(rows.Codes);
+                    }
+                }
                 if (Config.TimeEmbedding != MiniMaxH3TimeEmbedding.CurveTable)
                     throw new NotSupportedException(
                         "this MiniMax-H3 checkpoint uses the sinusoidal time-embedder variant, which is not implemented; " +
@@ -250,6 +275,8 @@ namespace TensorSharp.Models.MiniMaxH3
             _disposed = true;
             if (_directRead != null) MiniMaxH3DirectRead.Unregister(_directRead);
             _directRead = null;
+            foreach (IntPtr rows in _rotatedRows) TensorSharp.GGML.GgmlInt8Rot.UnregisterCodes(rows);
+            _rotatedRows.Clear();
             foreach (GCHandle h in _pins) if (h.IsAllocated) h.Free();
             _pins.Clear();
             _file.Dispose();
