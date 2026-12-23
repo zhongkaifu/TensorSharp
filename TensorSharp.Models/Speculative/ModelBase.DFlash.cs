@@ -22,7 +22,7 @@
 //
 //   1. call LoadDFlashDraftWeights(path) once the trunk weights are loaded,
 //   2. capture the residual entering each dflash.target_layers layer during
-//      its SpecForward (DFlashCaptureFeature does the row packing), and
+//      its SpecForward, and
 //   3. forward the IDraftHead members to DFlashPropose / DFlashCommit.
 //
 // Three passes, transcribed from llama.cpp src/models/dflash.cpp and, for the
@@ -778,27 +778,6 @@ namespace TensorSharp.Models
         // ====================================================================
         // IDraftHead surface (models forward to these)
         // ====================================================================
-
-        /// <summary>Copies one target layer's input residual into its column block
-        /// of the caller's feature rows. <paramref name="slot"/> comes from
-        /// <see cref="_dflashCaptureSlot"/>.</summary>
-        private protected unsafe void DFlashCaptureFeature(Tensor hidden, int slot, int seqLen, float[] hAllOut, bool lastRowOnly)
-        {
-            int hs = Config.HiddenSize;
-            int feat = _dflash.FeatureSize;
-            long rowBytes = (long)hs * sizeof(float);
-            float* src = GetFloatPtr(hidden);
-            fixed (float* dst0 = hAllOut)
-            {
-                if (lastRowOnly)
-                {
-                    Buffer.MemoryCopy(src + (long)(seqLen - 1) * hs, dst0 + (long)slot * hs, rowBytes, rowBytes);
-                    return;
-                }
-                for (int r = 0; r < seqLen; r++)
-                    Buffer.MemoryCopy(src + (long)r * hs, dst0 + (long)r * feat + (long)slot * hs, rowBytes, rowBytes);
-            }
-        }
 
         /// <summary>
         /// Replays committed trunk positions through the drafter so its KV ring

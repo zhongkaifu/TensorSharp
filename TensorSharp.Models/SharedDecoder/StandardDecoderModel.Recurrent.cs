@@ -201,9 +201,6 @@ namespace TensorSharp.Models
         protected virtual void ShardRecurrentLayer(int layer)
             => throw new NotSupportedException($"{Config.Architecture} declares recurrent layers but cannot shard them.");
 
-        /// <summary>Whether the stack has recurrent layers (known after InitializeDecoder).</summary>
-        protected bool HasRecurrentLayers => _anyRecurrent;
-
         // ---------------------------------------------------------------- state ownership
 
         private void DetectRecurrentLayers()

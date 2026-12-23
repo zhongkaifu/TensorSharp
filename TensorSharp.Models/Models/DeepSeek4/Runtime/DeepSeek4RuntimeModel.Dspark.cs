@@ -28,11 +28,11 @@ namespace TensorSharp.Models
     /// </summary>
     internal partial class DeepSeek4RuntimeModel
     {
-        /// <summary>The family serves a DSpark drafter (V4.1, whose drafters name attention inputs after Engram); V4 serves none.</summary>
-        private protected virtual bool DrafterTargetsLayerInputs => false;
+        /// <summary>The family serves a DSpark drafter (V4.1, whose drafters name attention inputs after Engram).</summary>
+        private protected abstract bool DrafterTargetsLayerInputs { get; }
 
         /// <summary>The trunk's attention precision on the drafter's stages (V4.1: exact F32, as its trunk).</summary>
-        private protected virtual bool ExactF32Attention => false;
+        private protected abstract bool ExactF32Attention { get; }
 
         protected override DFlashConfig.FamilyShape FamilyDrafterShape => !DrafterTargetsLayerInputs ? null : new()
         {
@@ -88,20 +88,6 @@ namespace TensorSharp.Models
 
         protected override int EmitFamilyDraftAttention(GraphStep step, int layer, int q, int keys, int mask, float scale)
             => step.FlashAttention(q, keys, keys, mask, scale, sinks: step.Weight(LayerName(layer, "attn_sinks.weight")), exactF32: ExactF32Attention);
-
-        /// <summary>The streams collapsed by the head mixer <paramref name="fn"/> / <paramref name="baseW"/> / <paramref name="scale"/>
-        /// (V4's trunk head, <c>output_hc_*</c>; DeepSeek4RuntimeModel.cs): pre = sigmoid(fn · rms(streams) · s + b) + eps, then
-        /// the weighted sum of the streams [n, rows].</summary>
-        private protected int HeadCollapse(GraphStep step, int stream, string fn, string baseW, float[] scale)
-        {
-            if (scale.Length >= _hc)
-                throw new NotSupportedException($"{Family}: a per-stream head scale ({scale.Length} values) is not supported.");
-            int mixes = _sinkhorn.Mixes(step, stream, fn);                                                   // [hc, rows]
-            int pre = step.Op(GraphOp.Scale, stackalloc[] { mixes }, default, stackalloc[] { scale[0] });
-            pre = step.Op(GraphOp.Add, pre, step.Weight(baseW));
-            pre = step.Op(GraphOp.ScaleBias, stackalloc[] { step.Op(GraphOp.Sigmoid, pre) }, default, stackalloc[] { 1f, _hcEps });
-            return _sinkhorn.Collapse(step, stream, pre);
-        }
 
         /// <summary>The drafter's stages are raw layers past the stack: their SwiGLU clamps are the last layer's (the legacy
         /// padded its per-layer clamps with the last value).</summary>

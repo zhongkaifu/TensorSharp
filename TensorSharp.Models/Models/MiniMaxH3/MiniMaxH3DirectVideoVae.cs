@@ -261,12 +261,6 @@ namespace TensorSharp.Models.MiniMaxH3
             return Ops.NewContiguous(view);
         }
 
-        private static Tensor Cols(Tensor src, int from, int count)
-        {
-            using var view = src.Narrow(1, from, count);
-            return Ops.NewContiguous(view);
-        }
-
         internal void ReleaseDeviceResidency()
         {
             if (!_disposed) _ctx.ReleaseDeviceResidency();

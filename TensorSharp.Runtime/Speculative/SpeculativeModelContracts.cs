@@ -255,17 +255,6 @@ namespace TensorSharp.Runtime.Speculative
         bool SpecTrunkFollowsBoundCache => false;
 
         /// <summary>
-        /// Concurrent decoders should take turns at solo speculative steps (one request keeps the turn for a stretch
-        /// of steps) rather than decode one token each in the token-batched graph. True where a speculative step
-        /// serves more tokens per second than a batched step for several sequences: Flash Next streaming its expert
-        /// misses on a 48 GB M5 Pro decoded four requests at 30-35 tokens/s in all batched against 40-44 for one
-        /// request speculating alone, the way Strata serves them (one at a time, 52-55). Needs per-request drafter
-        /// state (<see cref="IPerRequestDraftState"/>). TS_SPEC_TURNS=0/1 overrides. False by default: on a discrete
-        /// GPU a batched step costs little more than a solo one.
-        /// </summary>
-        bool SpecTurnsPreferred => false;
-
-        /// <summary>
         /// Trunk forward identical to <see cref="IModelArchitecture.Forward"/>
         /// but additionally captures the post-final-norm hidden state of every
         /// row into <paramref name="hAllOut"/> (n*<see cref="SpecFeatureSize"/>

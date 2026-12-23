@@ -10,7 +10,7 @@ namespace InferenceWeb.Tests;
 
 /// <summary>
 /// MlxNative.GatedDeltaRows - a speculative verify window's GatedDeltaNet over T rows that also returns the state after
-/// every row (GatedDeltaNetCache.KeepRowStates, one dispatch a layer) - against the same rows run one GatedDelta step at
+/// every row (one dispatch a layer) - against the same rows run one GatedDelta step at
 /// a time, each from the previous row's state: the outputs and every row's state are the same bits.
 /// </summary>
 public class MlxGatedDeltaRowsTests

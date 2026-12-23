@@ -2651,15 +2651,9 @@ namespace TensorSharp.Models
 
 
 
-        protected void RMSNormInPlace(Tensor data, Tensor alpha, int numHeads, int headDim, float eps)
-        {
-            using var reshaped = data.View(numHeads, headDim);
-            Ops.RMSNorm(reshaped, reshaped, alpha, null, eps);
-        }
-
         /// <summary>
         /// CPU SIMD in-place RMSNorm for the single-row decode hot path. Avoids the GPU
-        /// dispatch overhead of <see cref="RMSNormInPlace"/> for a tiny tensor (e.g. QK
+        /// dispatch overhead of the backend's RMSNorm op for a tiny tensor (e.g. QK
         /// norm: 16x256 floats). Each "row" (head) is normalized independently using its
         /// own scale factor and the shared <paramref name="alpha"/> per-element weight.
         /// Safe only when <paramref name="data"/> and <paramref name="alpha"/> are
@@ -2692,61 +2686,6 @@ namespace TensorSharp.Models
             }
 
             InvalidateTensorDeviceCache(data);
-        }
-
-        /// <summary>
-        /// SiLU(gate) * up in place: <c>gate[i] = gate[i] / (1 + exp(-gate[i])) * up[i]</c>.
-        /// For the single-row FFN decode path the GPU dispatch overhead is comparable to
-        /// the actual compute, so doing it on CPU and saving one Metal command buffer
-        /// per FFN layer per token is a net win on Apple unified memory. The inner loop
-        /// is dominated by MathF.Exp which has no vectorized intrinsic, so we keep it
-        /// scalar but allow the JIT to unroll it.
-        /// </summary>
-        protected unsafe void SiLUMulInPlaceCpu(Tensor gate, Tensor up)
-        {
-            float* gPtr = GetFloatPtr(gate);
-            float* uPtr = GetFloatPtr(up);
-            int n = (int)gate.ElementCount();
-
-            for (int i = 0; i < n; i++)
-            {
-                float g = gPtr[i];
-                float silu = g / (1.0f + MathF.Exp(-g));
-                gPtr[i] = silu * uPtr[i];
-            }
-
-            InvalidateTensorDeviceCache(gate);
-        }
-
-        /// <summary>
-        /// CPU SIMD RMSNorm that writes to a separate output tensor (does not modify the
-        /// input). Used for the MoE post-attention norm in the decode hot path where the
-        /// residual must be preserved for the later residual add. Treats <paramref name="input"/>
-        /// as a single row of length <paramref name="dim"/> and applies the per-element
-        /// alpha weight to the normalized output.
-        /// </summary>
-        protected unsafe void RMSNormToBufferCpu(Tensor output, Tensor input, Tensor alpha, int dim, float eps)
-        {
-            float* outPtr = GetFloatPtr(output);
-            float* inPtr = GetFloatPtr(input);
-            float* alphaPtr = GetFloatPtr(alpha);
-            int vLen = Vector<float>.Count;
-
-            float ssq = VecSumSq(inPtr, dim);
-            float invRms = 1.0f / MathF.Sqrt(ssq / dim + eps);
-            var vScale = new Vector<float>(invRms);
-
-            int i = 0;
-            for (; i <= dim - vLen; i += vLen)
-            {
-                var x = LdVec(inPtr + i);
-                var a = LdVec(alphaPtr + i);
-                StVec(outPtr + i, x * vScale * a);
-            }
-            for (; i < dim; i++)
-                outPtr[i] = inPtr[i] * invRms * alphaPtr[i];
-
-            InvalidateTensorDeviceCache(output);
         }
 
         protected Tensor ReshapeToHeads(Tensor data, int numHeads, int seqLen, int headDim)
@@ -2884,32 +2823,6 @@ namespace TensorSharp.Models
             long perHead = rows * rowBytes;
             for (long h = 0; h < heads; h++)
                 HostMemory.Copy(src + h * sourceCap * rowBytes, dst + h * destCap * rowBytes, perHead);
-        }
-
-        /// <summary>A capacity that holds <paramref name="rows"/> with one 256-row
-        /// window of finite padding beyond them, on a 256 boundary.</summary>
-        protected static int CacheCapacityFor(int rows)
-            => checked(((Math.Max(rows, 0) + 255) / 256) * 256 + 256);
-
-        protected static unsafe void CopyCacheTensorBytes(Tensor source, Tensor destination)
-        {
-            if (source == null || destination == null)
-                throw new ArgumentNullException(source == null ? nameof(source) : nameof(destination));
-            long bytes = source.Storage.ByteLength;
-            if (bytes != destination.Storage.ByteLength || source.ElementType != destination.ElementType)
-            {
-                throw new InvalidOperationException(
-                    $"cache tensors differ: {source.ElementType}/{bytes} bytes vs " +
-                    $"{destination.ElementType}/{destination.Storage.ByteLength} bytes");
-            }
-            if (bytes == 0)
-                return;
-            source.Storage.EnsureHostReadable();
-            destination.Storage.EnsureHostReadable();
-            Buffer.MemoryCopy(
-                (void*)source.Storage.PtrAtElementForRead(0),   // read only: the source is not re-uploaded
-                (void*)destination.Storage.PtrAtElement(0),
-                bytes, bytes);
         }
 
         /// <summary>
@@ -3080,17 +2993,7 @@ namespace TensorSharp.Models
 
         /// <summary>A prompt chunk whose logits the caller will not read when <paramref name="morePromptFollows"/>
         /// (<see cref="IModelArchitecture.ForwardPrompt(int[], bool)"/>): a model that can skip them returns null.</summary>
-        public float[] ForwardPrompt(int[] tokens, bool morePromptFollows)
-        {
-            _promptLogitsUnused = morePromptFollows;
-            try { return ForwardPrompt(tokens); }
-            finally { _promptLogitsUnused = false; }
-        }
-
-        private bool _promptLogitsUnused;
-        /// <summary>Inside <see cref="ForwardCore"/>: this prompt chunk's logits have no reader, so the model may return
-        /// null instead of computing them.</summary>
-        protected bool PromptLogitsUnused => _promptLogitsUnused;
+        public float[] ForwardPrompt(int[] tokens, bool morePromptFollows) => ForwardPrompt(tokens);
 
         public float[] Forward(int[] tokens)
         {

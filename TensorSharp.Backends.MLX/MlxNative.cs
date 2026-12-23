@@ -49,7 +49,6 @@ namespace TensorSharp.MLX
         // dominant cost. This kernel mirrors `Iq4XsMatmulSource` but with
         // the 18-byte / 32-element IQ4_NL layout.
         private static MlxFastMetalKernel iq4NlMatmulKernel;
-        private static MlxFastMetalKernel iq4NlMatmulRowsKernel;
         private static MlxFastMetalKernel iq4NlMoeMatmulBatchedKernel;
         private static MlxFastMetalKernel iq4NlMoeMatmulBatchedRowedKernel;
         private static MlxFastMetalKernel iq2XxsMatmulKernel;
@@ -77,27 +76,19 @@ namespace TensorSharp.MLX
         private static MlxFastMetalKernel gatedDeltaRowsKernel;
         private static MlxFastMetalKernel gatedDeltaT1Kernel;
         private static MlxFastMetalKernel gatedDeltaBlockedKernel;
-        private static MlxFastMetalKernel qwen35GdnPreprocessKernel;
-        private static MlxFastMetalKernel qwen35GdnPackedPreprocessKernel;
-        private static MlxFastMetalKernel qwen35GdnPostprocessKernel;
-        private static MlxFastMetalKernel scatterAddWeightedRowsKernel;
         private static MlxFastMetalKernel rmsNormAddKernel;
         private static MlxFastMetalKernel addRmsNormKernel;
         private static MlxFastMetalKernel geluMulSplitKernel;
         private static MlxFastMetalKernel flatToHeadFirstKernel;
         private static MlxFastMetalKernel neoXRopeKernel;
         private static MlxFastMetalKernel circularDecodeAttentionKernel;
-        private static MlxFastMetalKernel q8AddmmAddKernel;
-        private static MlxFastMetalKernel q8RmsNormMatmulKernel;
         private static MlxFastMetalKernel q8MatmulKernel;
-        private static MlxFastMetalKernel q8MatmulGeluMulKernel;
         private static bool iq4XsMatmulKernelDisabled;
         private static bool iq4XsMatmulSimdgroupKernelDisabled;
         private static bool iq4XsMatmul4KernelDisabled;
         private static bool iq4XsMatmulRowsKernelDisabled;
         private static bool iq4XsGetRowsKernelDisabled;
         private static bool iq4NlMatmulKernelDisabled;
-        private static bool iq4NlMatmulRowsKernelDisabled;
         private static bool iq4NlMoeMatmulBatchedKernelDisabled;
         private static bool iq4NlMoeMatmulBatchedRowedKernelDisabled;
         private static bool iq2XxsMatmulKernelDisabled;
@@ -124,20 +115,13 @@ namespace TensorSharp.MLX
         private static bool gatedDeltaKernelDisabled;
         private static bool gatedDeltaBlockedKernelDisabled;
         private static bool gatedDeltaT1KernelDisabled;
-        private static bool qwen35GdnPreprocessKernelDisabled;
-        private static bool qwen35GdnPackedPreprocessKernelDisabled;
-        private static bool qwen35GdnPostprocessKernelDisabled;
-        private static bool scatterAddWeightedRowsKernelDisabled;
         private static bool rmsNormAddKernelDisabled;
         private static bool addRmsNormKernelDisabled;
         private static bool geluMulSplitKernelDisabled;
         private static bool flatToHeadFirstKernelDisabled;
         private static bool neoXRopeKernelDisabled;
         private static bool circularDecodeAttentionKernelDisabled;
-        private static bool q8AddmmAddKernelDisabled;
-        private static bool q8RmsNormMatmulKernelDisabled;
         private static bool q8MatmulKernelDisabled;
-        private static bool q8MatmulGeluMulKernelDisabled;
 
         private const string Iq4NlLookupHeader = @"
 constexpr constant float kIq4NlValues[16] = {
@@ -1374,8 +1358,8 @@ for (int i = 0; i < n_per_t; ++i) {
 ";
 
         // GatedDeltaSource that also writes the state after every row into state_rows [T][B * Hv][Dv][Dk]: a speculative
-        // verify window keeps each row's state (GatedDeltaNetCache.KeepRowStates) with one dispatch a layer instead of
-        // one per row plus the slices and concatenations around them.
+        // verify window keeps each row's state with one dispatch a layer instead of one per row plus the slices and
+        // concatenations around them.
         private const string GatedDeltaRowsSource = @"
 auto n = thread_position_in_grid.z;
 auto b_idx = n / Hv;
@@ -1460,9 +1444,8 @@ for (int i = 0; i < n_per_t; ++i) {
         //   * each thread keeps a 16-wide slice of its state row in registers and
         //     the dot products reduce across the row's 8 threads with simd shuffles.
         // Changes for TensorSharp: F32 inputs (TB = 16 keeps the staging under the
-        // 32 KiB threadgroup limit), and value head hv reads key head hv % Hk — the
-        // tiled head order Qwen35GdnPreprocessPacked writes, as GatedDeltaSource
-        // does. T is a runtime scalar, so a new prompt length reuses the compiled
+        // 32 KiB threadgroup limit), and value head hv reads key head hv % Hk (the
+        // tiled head order), as GatedDeltaSource does. T is a runtime scalar, so a new prompt length reuses the compiled
         // kernel instead of building another. Requires Dk == 128 and Dv % 32 == 0.
         // Measured on an M5 Pro against GatedDeltaSource (Hk 16, Hv 32, D 128):
         // 1.09 vs 2.16 ms at T = 512, 6.13 vs 17.44 ms at T = 4096, outputs equal to
@@ -1558,32 +1541,6 @@ for (int t0 = 0; t0 < T; t0 += TB) {
         state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0);
     for (int i = 0; i < 4; ++i) S_out[i] = st[i];
 }
-";
-
-        private const string ScatterAddWeightedRowsSource = @"
-auto col = thread_position_in_grid.x;
-auto out_row = thread_position_in_grid.y;
-if (col >= HiddenDim || out_row >= SeqLen) {
-    return;
-}
-
-float value = in_y[out_row * HiddenDim + col];
-int lo = 0;
-int hi = BatchSize - 1;
-while (lo <= hi) {
-    int mid = (lo + hi) >> 1;
-    int idx = indices[mid];
-    if (idx < out_row) {
-        lo = mid + 1;
-    } else if (idx > out_row) {
-        hi = mid - 1;
-    } else {
-        value += rows[mid * HiddenDim + col] * weights[mid];
-        break;
-    }
-}
-
-out_y[out_row * HiddenDim + col] = value;
 ";
 
         private const string RmsNormAddSource = @"
@@ -1723,216 +1680,6 @@ if (col < RotHalf) {
 out_y[offset] = value;
 ";
 
-        private const string Qwen35GdnPreprocessSource = @"
-auto idx = thread_position_in_grid.x;
-auto t = thread_position_in_grid.y;
-auto kind = thread_position_in_grid.z;
-
-if (kind == 0) {
-    if (t >= T || idx >= QkvDim) {
-        return;
-    }
-
-    float acc = 0.0f;
-    for (int ki = 0; ki < Kernel; ki++) {
-        int src_row = static_cast<int>(t) + ki;
-        float xval = 0.0f;
-        if (src_row < Tail) {
-            xval = conv_state[src_row * QkvDim + idx];
-        } else {
-            xval = qkv_raw[(src_row - Tail) * QkvDim + idx];
-        }
-
-        float wval = 0.0f;
-        if (ConvWeightChannelMajor != 0) {
-            wval = conv_weight[idx * Kernel + ki];
-        } else {
-            wval = conv_weight[ki * QkvDim + idx];
-        }
-        acc += xval * wval;
-    }
-
-    float silu = acc / (1.0f + exp(-acc));
-    if (idx < KeyDim) {
-        int h = static_cast<int>(idx) / HeadKeyDim;
-        int d = static_cast<int>(idx) - h * HeadKeyDim;
-        q_out[(t * NumKeyHeads + h) * HeadKeyDim + d] = silu;
-    } else if (idx < 2 * KeyDim) {
-        int local = static_cast<int>(idx) - KeyDim;
-        int h = local / HeadKeyDim;
-        int d = local - h * HeadKeyDim;
-        k_out[(t * NumKeyHeads + h) * HeadKeyDim + d] = silu;
-    } else if (idx < 2 * KeyDim + ValueDim) {
-        int local = static_cast<int>(idx) - 2 * KeyDim;
-        int h = local / HeadValueDim;
-        int d = local - h * HeadValueDim;
-        v_out[(t * NumValueHeads + h) * HeadValueDim + d] = silu;
-    }
-    return;
-}
-
-if (kind == 1) {
-    if (t >= T) {
-        return;
-    }
-
-    if (idx < ValueDim) {
-        float zv = z_raw[t * ValueDim + idx];
-        z_silu[(t * NumValueHeads * HeadValueDim) + idx] = zv / (1.0f + exp(-zv));
-    }
-
-    if (idx < NumValueHeads) {
-        float av = alpha_raw[t * NumValueHeads + idx] + dt_bias[idx];
-        float sp = av > 20.0f ? av : log(1.0f + exp(av));
-        g_out[t * NumValueHeads + idx] = exp(sp * a_log[idx]);
-
-        float bv = beta_raw[t * NumValueHeads + idx];
-        beta_out[t * NumValueHeads + idx] = 1.0f / (1.0f + exp(-bv));
-    }
-    return;
-}
-
-if (kind == 2) {
-    if (t >= Tail || idx >= QkvDim) {
-        return;
-    }
-
-    int row = static_cast<int>(t);
-    int col = static_cast<int>(idx);
-    int src_row = T + row;
-    if (src_row < Tail) {
-        next_conv[row * QkvDim + col] = conv_state[src_row * QkvDim + col];
-    } else {
-        next_conv[row * QkvDim + col] = qkv_raw[(src_row - Tail) * QkvDim + col];
-    }
-}
-";
-
-        private const string Qwen35GdnPackedPreprocessSource = @"
-auto idx = thread_position_in_grid.x;
-auto t = thread_position_in_grid.y;
-auto kind = thread_position_in_grid.z;
-
-if (kind == 0) {
-    if (t >= T || idx >= QkvDim) {
-        return;
-    }
-
-    float acc = 0.0f;
-    for (int ki = 0; ki < Kernel; ki++) {
-        int src_row = static_cast<int>(t) + ki;
-        float xval = 0.0f;
-        if (src_row < Tail) {
-            xval = conv_state[src_row * QkvDim + idx];
-        } else {
-            xval = packed_raw[(src_row - Tail) * PackedDim + idx];
-        }
-
-        float wval = 0.0f;
-        if (ConvWeightChannelMajor != 0) {
-            wval = conv_weight[idx * Kernel + ki];
-        } else {
-            wval = conv_weight[ki * QkvDim + idx];
-        }
-        acc += xval * wval;
-    }
-
-    float silu = acc / (1.0f + exp(-acc));
-    if (idx < KeyDim) {
-        int h = static_cast<int>(idx) / HeadKeyDim;
-        int d = static_cast<int>(idx) - h * HeadKeyDim;
-        q_out[(t * NumKeyHeads + h) * HeadKeyDim + d] = silu;
-    } else if (idx < 2 * KeyDim) {
-        int local = static_cast<int>(idx) - KeyDim;
-        int h = local / HeadKeyDim;
-        int d = local - h * HeadKeyDim;
-        k_out[(t * NumKeyHeads + h) * HeadKeyDim + d] = silu;
-    } else if (idx < 2 * KeyDim + ValueDim) {
-        int local = static_cast<int>(idx) - 2 * KeyDim;
-        int h = local / HeadValueDim;
-        int d = local - h * HeadValueDim;
-        v_out[(t * NumValueHeads + h) * HeadValueDim + d] = silu;
-    }
-    return;
-}
-
-if (kind == 1) {
-    if (t >= T) {
-        return;
-    }
-
-    auto packed_row = packed_raw + t * PackedDim;
-    auto z_raw = packed_row + QkvDim;
-    auto beta_raw = z_raw + ValueDim;
-    auto alpha_raw = beta_raw + NumValueHeads;
-
-    if (idx < ValueDim) {
-        float zv = z_raw[idx];
-        z_silu[(t * NumValueHeads * HeadValueDim) + idx] = zv / (1.0f + exp(-zv));
-    }
-
-    if (idx < NumValueHeads) {
-        float av = alpha_raw[idx] + dt_bias[idx];
-        float sp = av > 20.0f ? av : log(1.0f + exp(av));
-        g_out[t * NumValueHeads + idx] = exp(sp * a_log[idx]);
-
-        float bv = beta_raw[idx];
-        beta_out[t * NumValueHeads + idx] = 1.0f / (1.0f + exp(-bv));
-    }
-    return;
-}
-
-if (kind == 2) {
-    if (t >= Tail || idx >= QkvDim) {
-        return;
-    }
-
-    int row = static_cast<int>(t);
-    int col = static_cast<int>(idx);
-    int src_row = T + row;
-    if (src_row < Tail) {
-        next_conv[row * QkvDim + col] = conv_state[src_row * QkvDim + col];
-    } else {
-        next_conv[row * QkvDim + col] = packed_raw[(src_row - Tail) * PackedDim + col];
-    }
-}
-";
-
-        private const string Qwen35GdnPostprocessSource = @"
-auto tid = thread_position_in_threadgroup.x;
-auto t = thread_position_in_grid.y;
-auto h = thread_position_in_grid.z;
-threadgroup float partial[256];
-threadgroup float values[256];
-
-float sum = 0.0f;
-float val = 0.0f;
-if (tid < HeadValueDim) {
-    int offset = (t * NumValueHeads + h) * HeadValueDim + tid;
-    val = y_in[offset];
-    values[tid] = val;
-    sum = val * val;
-} else {
-    values[tid] = 0.0f;
-}
-
-partial[tid] = sum;
-threadgroup_barrier(mem_flags::mem_threadgroup);
-for (uint stride = 128; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-        partial[tid] += partial[tid + stride];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-if (tid < HeadValueDim) {
-    float scale = rsqrt(partial[0] / static_cast<float>(HeadValueDim) + 1.0e-6f);
-    int offset4 = (t * NumValueHeads + h) * HeadValueDim + tid;
-    int offset2 = t * ValueDim + h * HeadValueDim + tid;
-    y_out[offset2] = values[tid] * scale * norm_weight[tid] * z_silu[offset4];
-}
-";
-
         // Multi-row IQ4_NL matmul kernel. One threadgroup per `out_col`
         // processes ALL `Rows` rows at once — each thread loads the weight
         // value ONCE for its (k, out_col) and reuses it across every row,
@@ -2009,51 +1756,6 @@ for (int r = 0; r < 4; ++r) {{
         private static readonly string Iq4NlMoeMatmulBatchedSource = BuildIq4NlMoeSource(rowed: false);
 
         private static readonly string Iq4NlMoeMatmulBatchedRowedSource = BuildIq4NlMoeSource(rowed: true);
-
-        private const string Iq4NlMatmulRowsSource = @"
-auto tid = thread_position_in_threadgroup.x;
-auto out_col = thread_position_in_grid.y;
-threadgroup float partial[Rows][256];
-float sums[Rows];
-
-for (int r = 0; r < Rows; r++) {
-    sums[r] = 0.0f;
-}
-
-for (int k = static_cast<int>(tid); k < InDim; k += 256) {
-    int block_in_row = k >> 5;       // k / 32
-    int within_block = k & 31;       // 0..31
-    auto block = w + (out_col * BlocksPerRow + block_in_row) * 18;
-    const half d_half = *reinterpret_cast<const device half *>(block);
-    const int j = within_block & 15;
-    const uchar packed = block[2 + j];
-    const uchar q = within_block < 16 ? (packed & 0x0f) : (packed >> 4);
-    const float weight_value = static_cast<float>(d_half) * kIq4NlValues[q];
-    for (int r = 0; r < Rows; r++) {
-        sums[r] += x[r * InDim + k] * weight_value;
-    }
-}
-
-for (int r = 0; r < Rows; r++) {
-    partial[r][tid] = sums[r];
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-
-for (uint stride = 128; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-        for (int r = 0; r < Rows; r++) {
-            partial[r][tid] += partial[r][tid + stride];
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-if (tid == 0) {
-    for (int r = 0; r < Rows; r++) {
-        y[r * OutDim + out_col] = partial[r][0];
-    }
-}
-";
 
         // IQ4_NL matmul kernel — 18-byte block per 32 elements, F16 scale + 16
         // qs bytes. Element i (0..31): nibble = qs[i & 15] & 0x0f when i < 16,
@@ -2615,66 +2317,8 @@ if (tid < HeadDim) {
 }
 ";
 
-        // Fused Q8 matmul + per-element (gelu_tanh(matmul) * gate). Used by
-        // Gemma 4's PLE inp_gate stage which currently runs as two MLX
-        // dispatches: a Q8 matmul producing [1, pleDim], followed by
-        // mlx_binary(MUL) of gelu(matmul) and a perLayerInput slice. With
-        // this kernel both happen in one dispatch — each threadgroup
-        // produces one output column, computes gelu(sum), and multiplies
-        // by gate[col] before writing. Saves 1 op per layer × 42 layers.
-        //
-        //   y[col] = gelu_tanh(sum_k(x[k] * dequant(w[col, k]))) * gate[col]
-        private const string Q8MatmulGeluMulSource = @"
-auto tid = thread_position_in_threadgroup.x;
-auto out_col = thread_position_in_grid.y;
-auto simd_lane = tid & 31u;
-auto simd_id = tid >> 5;
-threadgroup float simd_partial[8];
-
-float sum = 0.0f;
-for (int k = static_cast<int>(tid) * 4; k < InDim; k += 256 * 4) {
-    int block_in_row = k >> 5;
-    float s = static_cast<float>(scales[out_col * BlocksPerRow + block_in_row]);
-    float b = static_cast<float>(biases[out_col * BlocksPerRow + block_in_row]);
-    uint packed = w[out_col * (InDim / 4) + (k >> 2)];
-
-    float dq0 = static_cast<float>((packed >> 0) & 0xFFu) * s + b;
-    float dq1 = static_cast<float>((packed >> 8) & 0xFFu) * s + b;
-    float dq2 = static_cast<float>((packed >> 16) & 0xFFu) * s + b;
-    float dq3 = static_cast<float>((packed >> 24) & 0xFFu) * s + b;
-
-    sum += x[k + 0] * dq0 + x[k + 1] * dq1 + x[k + 2] * dq2 + x[k + 3] * dq3;
-}
-
-float simd_total = simd_sum(sum);
-if (simd_lane == 0) simd_partial[simd_id] = simd_total;
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd_id == 0) {
-    float v = simd_lane < 8u ? simd_partial[simd_lane] : 0.0f;
-    float matmul_v = simd_sum(v);
-    if (simd_lane == 0) {
-        // GELU (tanh approximation) of matmul_v, then multiply by gate.
-        float g = matmul_v;
-        float g3 = g * g * g;
-        float inner = 0.7978845608f * (g + 0.044715f * g3);
-        // Clamp before tanh. metal::fast::tanh is an exp-ratio approximation, so
-        // once exp(2*inner) overflows (|inner| > ~44, i.e. |g| > ~11) it computes
-        // Inf/Inf and returns NaN instead of saturating to +/-1. That is a real
-        // failure, not a rounding artifact: on gemma-4-E4B this produced ONE NaN
-        // in the 256-element per-layer-embedding gate at layer 4, the following
-        // proj matmul smeared it across all 2560 residual channels, and the model
-        // emitted <pad> for every token after the first. tanh is +/-1 to float
-        // precision well before |x| = 15, so clamping there is exact.
-        inner = metal::clamp(inner, -15.0f, 15.0f);
-        float gelu = 0.5f * g * (1.0f + metal::fast::tanh(inner));
-        y[out_col] = gelu * gate[out_col];
-    }
-}
-";
-
         // Plain Q8_0 matmul (no fusion) using simdgroup-fast reductions.
-        // Same as the matmul portion of <see cref="Q8AddmmAddSource"/>, but
-        // without the residual addend. Drop-in replacement for MLX's
+        // Drop-in replacement for MLX's
         // built-in <c>mlx_quantized_matmul</c> on Q8_0 weights — typically
         // matches or slightly beats the built-in on decode (rows == 1).
         private const string Q8MatmulSource = @"
@@ -2711,83 +2355,6 @@ if (simd_id == 0) {
 }
 ";
 
-        // Fused RMSNorm(input) + Q8_0 matmul. Each threadgroup independently
-        // computes the input row's RMS — there's no good way to share that
-        // across threadgroups within one Metal dispatch — but with simdgroup
-        // intrinsics the norm phase costs ~50 cycles per threadgroup, which
-        // overlaps with the bandwidth-bound matmul kernel reads on Apple
-        // Silicon GPUs. End-to-end this is faster than the two-Metal-kernel
-        // alternative (mlx_fast_rms_norm + mlx_quantized_matmul) because we
-        // save one full kernel launch.
-        //
-        //   normed = rmsnorm(x, norm_w, eps)
-        //   y[col] = sum_k(normed[k] * dequant(w[col, k]))
-        //
-        // Grid: (256, OutDim, 1). Threadgroup: 256 (= 8 simdgroups).
-        private const string Q8RmsNormMatmulSource = @"
-auto tid = thread_position_in_threadgroup.x;
-auto out_col = thread_position_in_grid.y;
-auto simd_lane = tid & 31u;
-auto simd_id = tid >> 5;
-threadgroup float simd_partial[8];
-threadgroup float rms_scale;
-
-// Phase 1: compute sum(x^2) → rms scalar broadcast to all threads.
-float sq = 0.0f;
-for (int k = static_cast<int>(tid); k < InDim; k += 256) {
-    float v = x[k];
-    sq += v * v;
-}
-float simd_sq = simd_sum(sq);
-if (simd_lane == 0) simd_partial[simd_id] = simd_sq;
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd_id == 0) {
-    float v = simd_lane < 8u ? simd_partial[simd_lane] : 0.0f;
-    float total_sq = simd_sum(v);
-    if (simd_lane == 0) {
-        rms_scale = metal::fast::rsqrt(total_sq / float(InDim) + eps_value);
-    }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float rms = rms_scale;
-
-// Phase 2: matmul with normalized + weighted input.
-// Each thread strides through input by 4 elements (one packed uint32 = 4
-// quants). The norm scale and per-element norm weight are applied as we
-// fetch, so the input row isn't materialized in shared memory; only the
-// scalar `rms` is shared.
-float sum = 0.0f;
-for (int k = static_cast<int>(tid) * 4; k < InDim; k += 256 * 4) {
-    int block_in_row = k >> 5;
-    float s = static_cast<float>(scales[out_col * BlocksPerRow + block_in_row]);
-    float b = static_cast<float>(biases[out_col * BlocksPerRow + block_in_row]);
-    uint packed = w[out_col * (InDim / 4) + (k >> 2)];
-
-    float dq0 = static_cast<float>((packed >> 0) & 0xFFu) * s + b;
-    float dq1 = static_cast<float>((packed >> 8) & 0xFFu) * s + b;
-    float dq2 = static_cast<float>((packed >> 16) & 0xFFu) * s + b;
-    float dq3 = static_cast<float>((packed >> 24) & 0xFFu) * s + b;
-
-    float nx0 = x[k + 0] * rms * norm_w[k + 0];
-    float nx1 = x[k + 1] * rms * norm_w[k + 1];
-    float nx2 = x[k + 2] * rms * norm_w[k + 2];
-    float nx3 = x[k + 3] * rms * norm_w[k + 3];
-
-    sum += nx0 * dq0 + nx1 * dq1 + nx2 * dq2 + nx3 * dq3;
-}
-
-float simd_total = simd_sum(sum);
-if (simd_lane == 0) simd_partial[simd_id] = simd_total;
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd_id == 0) {
-    float v = simd_lane < 8u ? simd_partial[simd_lane] : 0.0f;
-    float final_sum = simd_sum(v);
-    if (simd_lane == 0) {
-        y[out_col] = final_sum;
-    }
-}
-";
-
         // ===== Fused Q8 custom Metal kernels =====
         //
         // These kernels collapse the existing two-step
@@ -2801,70 +2368,6 @@ if (simd_id == 0) {
         //
         // Decode = batch 1 (Rows == 1). The kernels assume that. Prefill /
         // longer rows fall back to MLX's tuned generic path.
-
-        // Fused Q8_0 matmul + residual add. Uses simdgroup-level reductions
-        // instead of a threadgroup-barrier tree reduction — Metal's
-        // `simd_sum` is a hardware-supported intrinsic (~1 cycle per
-        // simdgroup of 32 threads), much faster than the
-        // `threadgroup_barrier` ladder. Mirrors the structure ggml_metal
-        // uses for its `kernel_mul_mv_q8_0_f32` to close the per-matmul GPU
-        // time gap that custom-kernel attempts using naive reductions
-        // couldn't close.
-        //
-        //   y[col] = residual[col] + sum_k(x[k] * dequant(weight[col, k]))
-        //
-        // where dequant(q) = q * scale + bias (MLX's affine form, bias is
-        // pre-baked to -128 * scale so adding it cancels the XOR-0x80
-        // offset in `weight`).
-        //
-        // Grid: (256, OutDim, 1) — one threadgroup per output column.
-        // Threadgroup: 256 threads = 8 simdgroups of 32 threads.
-        private const string Q8AddmmAddSource = @"
-auto tid = thread_position_in_threadgroup.x;
-auto out_col = thread_position_in_grid.y;
-auto simd_lane = tid & 31u;
-auto simd_id = tid >> 5;
-threadgroup float simd_partial[8];
-
-float sum = 0.0f;
-// Each thread strides by 4 elements (one packed uint32 holds 4 quants).
-// Within a 32-element block scale/bias are constant, hoisted out of the
-// unpack to save 3 lookups per packed word.
-for (int k = static_cast<int>(tid) * 4; k < InDim; k += 256 * 4) {
-    int block_in_row = k >> 5;
-    float s = static_cast<float>(scales[out_col * BlocksPerRow + block_in_row]);
-    float b = static_cast<float>(biases[out_col * BlocksPerRow + block_in_row]);
-    uint packed = w[out_col * (InDim / 4) + (k >> 2)];
-
-    float dq0 = static_cast<float>((packed >> 0) & 0xFFu) * s + b;
-    float dq1 = static_cast<float>((packed >> 8) & 0xFFu) * s + b;
-    float dq2 = static_cast<float>((packed >> 16) & 0xFFu) * s + b;
-    float dq3 = static_cast<float>((packed >> 24) & 0xFFu) * s + b;
-
-    sum += x[k + 0] * dq0;
-    sum += x[k + 1] * dq1;
-    sum += x[k + 2] * dq2;
-    sum += x[k + 3] * dq3;
-}
-
-// Reduce within simdgroup (hardware-fast).
-float simd_total = simd_sum(sum);
-
-// Lane 0 of each simdgroup writes the simdgroup total.
-if (simd_lane == 0) {
-    simd_partial[simd_id] = simd_total;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-
-// First simdgroup reduces across the 8 simdgroup partials.
-if (simd_id == 0) {
-    float v = simd_lane < 8u ? simd_partial[simd_lane] : 0.0f;
-    float final_sum = simd_sum(v);
-    if (simd_lane == 0) {
-        y[out_col] = residual[out_col] + final_sum;
-    }
-}
-";
 
         static MlxNative()
         {
@@ -3966,23 +3469,6 @@ if (simd_id == 0) {
             });
         }
 
-        // Argmax along the given axis. With keepDims=false the reduced axis
-        // is dropped; on a [1, V] logits tensor with axis=-1 the result is
-        // [1] uint32 — the predicted next token for greedy decoding.
-        // Caller is expected to cast/reinterpret as needed.
-        internal static MlxArray ArgMaxAxis(MlxArray input, int axis, bool keepDims)
-        {
-            if (!input.IsValid)
-                throw new ArgumentException("MLX argmax input must be a valid array.");
-
-            return MlxWorker.Shared.Invoke(() =>
-            {
-                MlxArray result;
-                Check(mlx_argmax_axis(out result, input, axis, keepDims, DefaultStream()), "running MLX argmax_axis");
-                return result;
-            });
-        }
-
         // Argpartition along the given axis. Returns indices such that:
         //   - indices[..., 0..kth-1] map to values <= indices[..., kth]'s value
         //   - indices[..., kth+1..end] map to values >= indices[..., kth]'s value
@@ -4013,58 +3499,6 @@ if (simd_id == 0) {
                 MlxArray result;
                 Check(mlx_argpartition_axis(out result, input, kth, axis, DefaultStream()), "running MLX argpartition_axis");
                 return result;
-            });
-        }
-
-        internal static MlxArray ScatterAddWeightedRows(
-            MlxArray output,
-            MlxArray rows,
-            MlxArray indices,
-            MlxArray weights,
-            int seqLen,
-            int batchSize,
-            int hiddenDim)
-        {
-            if (!output.IsValid || !rows.IsValid || !indices.IsValid || !weights.IsValid)
-                throw new ArgumentException("MLX weighted scatter-add requires valid arrays.");
-            if (seqLen <= 0 || batchSize <= 0 || hiddenDim <= 0)
-                throw new ArgumentOutOfRangeException(nameof(batchSize));
-
-            return MlxWorker.Shared.Invoke(() =>
-            {
-                MlxFastMetalKernel kernel = EnsureScatterAddWeightedRowsKernel();
-                MlxFastMetalKernelConfig config = mlx_fast_metal_kernel_config_new();
-                MlxVectorArray inputs = default;
-                MlxVectorArray outputs = default;
-                try
-                {
-                    AddTemplateInt(config, "SeqLen", seqLen);
-                    AddTemplateInt(config, "BatchSize", batchSize);
-                    AddTemplateInt(config, "HiddenDim", hiddenDim);
-
-                    int[] shape = { seqLen, hiddenDim };
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)), "configuring weighted scatter-add output");
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, hiddenDim, seqLen, 1), "configuring weighted scatter-add grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1), "configuring weighted scatter-add threadgroup");
-
-                    inputs = CreateVectorArray(output, rows, indices, weights);
-                    outputs = mlx_vector_array_new();
-                    Check(mlx_fast_metal_kernel_apply(ref outputs, kernel, inputs, config, DefaultStream()), "running weighted scatter-add");
-                    if (mlx_vector_array_size(outputs) < 1)
-                        throw new InvalidOperationException("Weighted scatter-add kernel produced no output.");
-
-                    Check(mlx_vector_array_get(out MlxArray result, outputs, 0), "reading weighted scatter-add output");
-                    return result;
-                }
-                finally
-                {
-                    if (inputs.IsValid)
-                        _ = mlx_vector_array_free(inputs);
-                    if (outputs.IsValid)
-                        _ = mlx_vector_array_free(outputs);
-                    if (config.IsValid)
-                        _ = mlx_fast_metal_kernel_config_free(config);
-                }
             });
         }
 
@@ -4542,14 +3976,10 @@ if (simd_id == 0) {
         // For rows > 1 (prefill, multi-token MoE expert batching) the basic
         // kernel issues `rows × outDim` threadgroups — each independently
         // re-reads the weight bytes for its (k, out_col). A multi-row variant
-        // (`Iq4NlMatmulRows`) is available that batches across rows in one
-        // threadgroup with weight reuse, but on this model's typical
-        // workload (each MoE expert sees ~1-2 routed rows during
-        // `TryMoEPrefillBatchedByExpert`, plus Mamba2/attention matmuls
-        // aren't IQ4_NL) it failed to improve perf in benchmarks and
-        // measurably hurt it on some runs — so the dispatch deliberately
-        // stays on the basic kernel. The Rows kernel definition is kept in
-        // the source for future use.
+        // that batched across rows in one threadgroup with weight reuse
+        // failed to improve perf in benchmarks (each MoE expert sees ~1-2
+        // routed rows) and measurably hurt it on some runs, so the dispatch
+        // stays on the basic kernel.
         internal static MlxArray Iq4NlMatmul(MlxArray input, MlxArray rawWeight, int rows, int inDim, int outDim)
         {
             if (!input.IsValid || !rawWeight.IsValid)
@@ -4593,49 +4023,6 @@ if (simd_id == 0) {
                         throw new InvalidOperationException("IQ4_NL matmul produced no output.");
 
                     Check(mlx_vector_array_get(out MlxArray result, outputs, 0), "reading IQ4_NL matmul output");
-                    return result;
-                }
-                finally
-                {
-                    if (inputs.IsValid)
-                        _ = mlx_vector_array_free(inputs);
-                    if (outputs.IsValid)
-                        _ = mlx_vector_array_free(outputs);
-                    if (config.IsValid)
-                        _ = mlx_fast_metal_kernel_config_free(config);
-                }
-            });
-        }
-
-        // Multi-row IQ4_NL matmul. One threadgroup per `out_col` handles all
-        // `rows` rows, reusing the dequantised weight across rows. Caller
-        // must already have validated that 2 <= rows <= Iq4NlBatchedRowsMax.
-        private static MlxArray Iq4NlMatmulRows(MlxArray input, MlxArray rawWeight, int rows, int inDim, int outDim)
-        {
-            return MlxWorker.Shared.Invoke(() =>
-            {
-                MlxFastMetalKernel kernel = EnsureIq4NlMatmulRowsKernel();
-                MlxFastMetalKernelConfig config = mlx_fast_metal_kernel_config_new();
-                MlxVectorArray inputs = default;
-                MlxVectorArray outputs = default;
-                try
-                {
-                    AddTemplateInt(config, "Rows", rows);
-                    AddTemplateInt(config, "InDim", inDim);
-                    AddTemplateInt(config, "OutDim", outDim);
-                    AddTemplateInt(config, "BlocksPerRow", inDim / 32);
-                    int[] shape = { rows, outDim };
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)), "configuring IQ4_NL multi-row matmul output");
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, 256, outDim, 1), "configuring IQ4_NL multi-row matmul grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1), "configuring IQ4_NL multi-row matmul threadgroup");
-
-                    inputs = CreateVectorArray(input, rawWeight);
-                    outputs = mlx_vector_array_new();
-                    Check(mlx_fast_metal_kernel_apply(ref outputs, kernel, inputs, config, DefaultStream()), "running IQ4_NL multi-row matmul");
-                    if (mlx_vector_array_size(outputs) < 1)
-                        throw new InvalidOperationException("IQ4_NL multi-row matmul produced no output.");
-
-                    Check(mlx_vector_array_get(out MlxArray result, outputs, 0), "reading IQ4_NL multi-row matmul output");
                     return result;
                 }
                 finally
@@ -5846,313 +5233,6 @@ for (int r = 0; r < 4; ++r) {{
             y = yResult; nextState = stateResult; rowStates = rowsResult;
         }
 
-        internal static void Qwen35GdnPreprocess(
-            MlxArray qkvRaw,
-            MlxArray zRaw,
-            MlxArray betaRaw,
-            MlxArray alphaRaw,
-            MlxArray convState,
-            MlxArray convWeight,
-            MlxArray dtBias,
-            MlxArray aLog,
-            int seqLen,
-            int qkvDim,
-            int keyDim,
-            int valueDim,
-            int numKeyHeads,
-            int numValueHeads,
-            int headKeyDim,
-            int headValueDim,
-            int convKernel,
-            bool convWeightChannelMajor,
-            out MlxArray q,
-            out MlxArray k,
-            out MlxArray v,
-            out MlxArray g,
-            out MlxArray beta,
-            out MlxArray zSilu,
-            out MlxArray nextConv)
-        {
-            q = default;
-            k = default;
-            v = default;
-            g = default;
-            beta = default;
-            zSilu = default;
-            nextConv = default;
-
-            if (!qkvRaw.IsValid || !zRaw.IsValid || !betaRaw.IsValid || !alphaRaw.IsValid
-                || !convState.IsValid || !convWeight.IsValid || !dtBias.IsValid || !aLog.IsValid)
-                throw new ArgumentException("Qwen35 GDN preprocess requires valid input arrays.");
-            if (seqLen <= 0 || qkvDim <= 0 || keyDim <= 0 || valueDim <= 0
-                || numKeyHeads <= 0 || numValueHeads <= 0 || headKeyDim <= 0 || headValueDim <= 0
-                || convKernel <= 1 || keyDim != numKeyHeads * headKeyDim || valueDim != numValueHeads * headValueDim)
-                throw new ArgumentOutOfRangeException(nameof(seqLen));
-
-            MlxArray qResult = default;
-            MlxArray kResult = default;
-            MlxArray vResult = default;
-            MlxArray gResult = default;
-            MlxArray betaResult = default;
-            MlxArray zSiluResult = default;
-            MlxArray nextConvResult = default;
-            MlxWorker.Shared.Invoke(() =>
-            {
-                MlxFastMetalKernel kernel = EnsureQwen35GdnPreprocessKernel();
-                MlxFastMetalKernelConfig config = mlx_fast_metal_kernel_config_new();
-                MlxVectorArray inputs = default;
-                MlxVectorArray outputs = default;
-                try
-                {
-                    int tail = convKernel - 1;
-                    AddTemplateInt(config, "T", seqLen);
-                    AddTemplateInt(config, "Tail", tail);
-                    AddTemplateInt(config, "Kernel", convKernel);
-                    AddTemplateInt(config, "QkvDim", qkvDim);
-                    AddTemplateInt(config, "KeyDim", keyDim);
-                    AddTemplateInt(config, "ValueDim", valueDim);
-                    AddTemplateInt(config, "NumKeyHeads", numKeyHeads);
-                    AddTemplateInt(config, "NumValueHeads", numValueHeads);
-                    AddTemplateInt(config, "HeadKeyDim", headKeyDim);
-                    AddTemplateInt(config, "HeadValueDim", headValueDim);
-                    AddTemplateInt(config, "ConvWeightChannelMajor", convWeightChannelMajor ? 1 : 0);
-
-                    int[] qShape = { 1, seqLen, numKeyHeads, headKeyDim };
-                    int[] kShape = { 1, seqLen, numKeyHeads, headKeyDim };
-                    int[] vShape = { 1, seqLen, numValueHeads, headValueDim };
-                    int[] gbShape = { 1, seqLen, numValueHeads };
-                    int[] zShape = { 1, seqLen, numValueHeads, headValueDim };
-                    int[] nextConvShape = { 1, tail, qkvDim };
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, qShape, (nuint)qShape.Length, ToMlxDtype(DType.Float32)), "configuring Qwen35 GDN q output");
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, kShape, (nuint)kShape.Length, ToMlxDtype(DType.Float32)), "configuring Qwen35 GDN k output");
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, vShape, (nuint)vShape.Length, ToMlxDtype(DType.Float32)), "configuring Qwen35 GDN v output");
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, gbShape, (nuint)gbShape.Length, ToMlxDtype(DType.Float32)), "configuring Qwen35 GDN g output");
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, gbShape, (nuint)gbShape.Length, ToMlxDtype(DType.Float32)), "configuring Qwen35 GDN beta output");
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, zShape, (nuint)zShape.Length, ToMlxDtype(DType.Float32)), "configuring Qwen35 GDN z output");
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, nextConvShape, (nuint)nextConvShape.Length, ToMlxDtype(DType.Float32)), "configuring Qwen35 GDN next conv output");
-
-                    int maxX = Math.Max(qkvDim, valueDim);
-                    int maxY = Math.Max(seqLen, tail);
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, maxX, maxY, 3), "configuring Qwen35 GDN preprocess grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1), "configuring Qwen35 GDN preprocess threadgroup");
-
-                    inputs = CreateVectorArray(qkvRaw, zRaw, betaRaw, alphaRaw, convState, convWeight, dtBias, aLog);
-                    outputs = mlx_vector_array_new();
-                    Check(mlx_fast_metal_kernel_apply(ref outputs, kernel, inputs, config, DefaultStream()), "running Qwen35 GDN preprocess kernel");
-                    if (mlx_vector_array_size(outputs) < 7)
-                        throw new InvalidOperationException("Qwen35 GDN preprocess kernel produced fewer than seven outputs.");
-
-                    Check(mlx_vector_array_get(out qResult, outputs, 0), "reading Qwen35 GDN q output");
-                    Check(mlx_vector_array_get(out kResult, outputs, 1), "reading Qwen35 GDN k output");
-                    Check(mlx_vector_array_get(out vResult, outputs, 2), "reading Qwen35 GDN v output");
-                    Check(mlx_vector_array_get(out gResult, outputs, 3), "reading Qwen35 GDN g output");
-                    Check(mlx_vector_array_get(out betaResult, outputs, 4), "reading Qwen35 GDN beta output");
-                    Check(mlx_vector_array_get(out zSiluResult, outputs, 5), "reading Qwen35 GDN z output");
-                    Check(mlx_vector_array_get(out nextConvResult, outputs, 6), "reading Qwen35 GDN next conv output");
-                }
-                finally
-                {
-                    if (inputs.IsValid)
-                        _ = mlx_vector_array_free(inputs);
-                    if (outputs.IsValid)
-                        _ = mlx_vector_array_free(outputs);
-                    if (config.IsValid)
-                        _ = mlx_fast_metal_kernel_config_free(config);
-                }
-            });
-
-            q = qResult;
-            k = kResult;
-            v = vResult;
-            g = gResult;
-            beta = betaResult;
-            zSilu = zSiluResult;
-            nextConv = nextConvResult;
-        }
-
-        internal static void Qwen35GdnPreprocessPacked(
-            MlxArray packedRaw,
-            MlxArray convState,
-            MlxArray convWeight,
-            MlxArray dtBias,
-            MlxArray aLog,
-            int seqLen,
-            int packedDim,
-            int qkvDim,
-            int keyDim,
-            int valueDim,
-            int numKeyHeads,
-            int numValueHeads,
-            int headKeyDim,
-            int headValueDim,
-            int convKernel,
-            bool convWeightChannelMajor,
-            out MlxArray q,
-            out MlxArray k,
-            out MlxArray v,
-            out MlxArray g,
-            out MlxArray beta,
-            out MlxArray zSilu,
-            out MlxArray nextConv)
-        {
-            q = default;
-            k = default;
-            v = default;
-            g = default;
-            beta = default;
-            zSilu = default;
-            nextConv = default;
-
-            if (!packedRaw.IsValid || !convState.IsValid || !convWeight.IsValid || !dtBias.IsValid || !aLog.IsValid)
-                throw new ArgumentException("Qwen35 packed GDN preprocess requires valid input arrays.");
-            if (seqLen <= 0 || packedDim <= 0 || qkvDim <= 0 || keyDim <= 0 || valueDim <= 0
-                || packedDim < qkvDim + valueDim + numValueHeads * 2
-                || numKeyHeads <= 0 || numValueHeads <= 0 || headKeyDim <= 0 || headValueDim <= 0
-                || convKernel <= 1 || keyDim != numKeyHeads * headKeyDim || valueDim != numValueHeads * headValueDim)
-                throw new ArgumentOutOfRangeException(nameof(seqLen));
-
-            MlxArray qResult = default;
-            MlxArray kResult = default;
-            MlxArray vResult = default;
-            MlxArray gResult = default;
-            MlxArray betaResult = default;
-            MlxArray zSiluResult = default;
-            MlxArray nextConvResult = default;
-            MlxWorker.Shared.Invoke(() =>
-            {
-                MlxFastMetalKernel kernel = EnsureQwen35GdnPackedPreprocessKernel();
-                MlxFastMetalKernelConfig config = mlx_fast_metal_kernel_config_new();
-                MlxVectorArray inputs = default;
-                MlxVectorArray outputs = default;
-                MlxArray length = default;
-                try
-                {
-                    int tail = convKernel - 1;
-                    // The length is a runtime input rather than a template argument:
-                    // every distinct template set compiles its own Metal library, so
-                    // templating on T built a kernel for each new prompt length.
-                    AddTemplateInt(config, "Tail", tail);
-                    AddTemplateInt(config, "Kernel", convKernel);
-                    AddTemplateInt(config, "PackedDim", packedDim);
-                    AddTemplateInt(config, "QkvDim", qkvDim);
-                    AddTemplateInt(config, "KeyDim", keyDim);
-                    AddTemplateInt(config, "ValueDim", valueDim);
-                    AddTemplateInt(config, "NumKeyHeads", numKeyHeads);
-                    AddTemplateInt(config, "NumValueHeads", numValueHeads);
-                    AddTemplateInt(config, "HeadKeyDim", headKeyDim);
-                    AddTemplateInt(config, "HeadValueDim", headValueDim);
-                    AddTemplateInt(config, "ConvWeightChannelMajor", convWeightChannelMajor ? 1 : 0);
-
-                    int[] qShape = { 1, seqLen, numKeyHeads, headKeyDim };
-                    int[] kShape = { 1, seqLen, numKeyHeads, headKeyDim };
-                    int[] vShape = { 1, seqLen, numValueHeads, headValueDim };
-                    int[] gbShape = { 1, seqLen, numValueHeads };
-                    int[] zShape = { 1, seqLen, numValueHeads, headValueDim };
-                    int[] nextConvShape = { 1, tail, qkvDim };
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, qShape, (nuint)qShape.Length, ToMlxDtype(DType.Float32)), "configuring packed Qwen35 GDN q output");
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, kShape, (nuint)kShape.Length, ToMlxDtype(DType.Float32)), "configuring packed Qwen35 GDN k output");
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, vShape, (nuint)vShape.Length, ToMlxDtype(DType.Float32)), "configuring packed Qwen35 GDN v output");
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, gbShape, (nuint)gbShape.Length, ToMlxDtype(DType.Float32)), "configuring packed Qwen35 GDN g output");
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, gbShape, (nuint)gbShape.Length, ToMlxDtype(DType.Float32)), "configuring packed Qwen35 GDN beta output");
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, zShape, (nuint)zShape.Length, ToMlxDtype(DType.Float32)), "configuring packed Qwen35 GDN z output");
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, nextConvShape, (nuint)nextConvShape.Length, ToMlxDtype(DType.Float32)), "configuring packed Qwen35 GDN next conv output");
-
-                    int maxX = Math.Max(qkvDim, valueDim);
-                    int maxY = Math.Max(seqLen, tail);
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, maxX, maxY, 3), "configuring packed Qwen35 GDN preprocess grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1), "configuring packed Qwen35 GDN preprocess threadgroup");
-
-                    length = mlx_array_new_int(seqLen);
-                    inputs = CreateVectorArray(packedRaw, convState, convWeight, dtBias, aLog, length);
-                    outputs = mlx_vector_array_new();
-                    Check(mlx_fast_metal_kernel_apply(ref outputs, kernel, inputs, config, DefaultStream()), "running packed Qwen35 GDN preprocess kernel");
-                    if (mlx_vector_array_size(outputs) < 7)
-                        throw new InvalidOperationException("Packed Qwen35 GDN preprocess kernel produced fewer than seven outputs.");
-
-                    Check(mlx_vector_array_get(out qResult, outputs, 0), "reading packed Qwen35 GDN q output");
-                    Check(mlx_vector_array_get(out kResult, outputs, 1), "reading packed Qwen35 GDN k output");
-                    Check(mlx_vector_array_get(out vResult, outputs, 2), "reading packed Qwen35 GDN v output");
-                    Check(mlx_vector_array_get(out gResult, outputs, 3), "reading packed Qwen35 GDN g output");
-                    Check(mlx_vector_array_get(out betaResult, outputs, 4), "reading packed Qwen35 GDN beta output");
-                    Check(mlx_vector_array_get(out zSiluResult, outputs, 5), "reading packed Qwen35 GDN z output");
-                    Check(mlx_vector_array_get(out nextConvResult, outputs, 6), "reading packed Qwen35 GDN next conv output");
-                }
-                finally
-                {
-                    FreeArray(length);
-                    if (inputs.IsValid)
-                        _ = mlx_vector_array_free(inputs);
-                    if (outputs.IsValid)
-                        _ = mlx_vector_array_free(outputs);
-                    if (config.IsValid)
-                        _ = mlx_fast_metal_kernel_config_free(config);
-                }
-            });
-
-            q = qResult;
-            k = kResult;
-            v = vResult;
-            g = gResult;
-            beta = betaResult;
-            zSilu = zSiluResult;
-            nextConv = nextConvResult;
-        }
-
-        internal static MlxArray Qwen35GdnPostprocess(
-            MlxArray y,
-            MlxArray zSilu,
-            MlxArray normWeight,
-            int seqLen,
-            int valueDim,
-            int numValueHeads,
-            int headValueDim,
-            float eps)
-        {
-            if (!y.IsValid || !zSilu.IsValid || !normWeight.IsValid)
-                throw new ArgumentException("Qwen35 GDN postprocess requires valid input arrays.");
-            if (seqLen <= 0 || valueDim <= 0 || numValueHeads <= 0 || headValueDim <= 0
-                || valueDim != numValueHeads * headValueDim || headValueDim > 256)
-                throw new ArgumentOutOfRangeException(nameof(seqLen));
-
-            return MlxWorker.Shared.Invoke(() =>
-            {
-                MlxFastMetalKernel kernel = EnsureQwen35GdnPostprocessKernel();
-                MlxFastMetalKernelConfig config = mlx_fast_metal_kernel_config_new();
-                MlxVectorArray inputs = default;
-                MlxVectorArray outputs = default;
-                try
-                {
-                    // No T template: the source never reads it, and each distinct
-                    // value compiled another copy of the kernel.
-                    AddTemplateInt(config, "ValueDim", valueDim);
-                    AddTemplateInt(config, "NumValueHeads", numValueHeads);
-                    AddTemplateInt(config, "HeadValueDim", headValueDim);
-                    int[] shape = { seqLen, valueDim };
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)), "configuring Qwen35 GDN postprocess output");
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, 256, seqLen, numValueHeads), "configuring Qwen35 GDN postprocess grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1), "configuring Qwen35 GDN postprocess threadgroup");
-
-                    inputs = CreateVectorArray(y, zSilu, normWeight);
-                    outputs = mlx_vector_array_new();
-                    Check(mlx_fast_metal_kernel_apply(ref outputs, kernel, inputs, config, DefaultStream()), "running Qwen35 GDN postprocess kernel");
-                    if (mlx_vector_array_size(outputs) < 1)
-                        throw new InvalidOperationException("Qwen35 GDN postprocess kernel produced no output.");
-
-                    Check(mlx_vector_array_get(out MlxArray result, outputs, 0), "reading Qwen35 GDN postprocess output");
-                    return result;
-                }
-                finally
-                {
-                    if (inputs.IsValid)
-                        _ = mlx_vector_array_free(inputs);
-                    if (outputs.IsValid)
-                        _ = mlx_vector_array_free(outputs);
-                    if (config.IsValid)
-                        _ = mlx_fast_metal_kernel_config_free(config);
-                }
-            });
-        }
-
         private static MlxArray KQuantMatmul(
             MlxArray input,
             MlxArray rawWeight,
@@ -6383,31 +5463,6 @@ for (int r = 0; r < 4; ++r) {{
                 }
 
                 return iq4NlMatmulKernel;
-            }
-        }
-
-        private static MlxFastMetalKernel EnsureIq4NlMatmulRowsKernel()
-        {
-            lock (fastKernelSync)
-            {
-                if (iq4NlMatmulRowsKernel.IsValid)
-                    return iq4NlMatmulRowsKernel;
-                if (iq4NlMatmulRowsKernelDisabled)
-                    throw new NotSupportedException("MLX IQ4_NL multi-row matmul kernel was disabled after initialization failed.");
-
-                iq4NlMatmulRowsKernel = CreateFastMetalKernel(
-                    "tensorsharp_iq4nl_matmul_rows",
-                    new[] { "x", "w" },
-                    new[] { "y" },
-                    Iq4NlMatmulRowsSource,
-                    Iq4NlLookupHeader);
-                if (!iq4NlMatmulRowsKernel.IsValid)
-                {
-                    iq4NlMatmulRowsKernelDisabled = true;
-                    throw new NotSupportedException("Unable to initialize MLX IQ4_NL multi-row matmul kernel.");
-                }
-
-                return iq4NlMatmulRowsKernel;
             }
         }
 
@@ -7287,81 +6342,6 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
             }
         }
 
-        private static MlxFastMetalKernel EnsureQwen35GdnPreprocessKernel()
-        {
-            lock (fastKernelSync)
-            {
-                if (qwen35GdnPreprocessKernel.IsValid)
-                    return qwen35GdnPreprocessKernel;
-                if (qwen35GdnPreprocessKernelDisabled)
-                    throw new NotSupportedException("MLX Qwen35 GDN preprocess kernel was disabled after initialization failed.");
-
-                qwen35GdnPreprocessKernel = CreateFastMetalKernel(
-                    "tensorsharp_qwen35_gdn_preprocess",
-                    new[] { "qkv_raw", "z_raw", "beta_raw", "alpha_raw", "conv_state", "conv_weight", "dt_bias", "a_log" },
-                    new[] { "q_out", "k_out", "v_out", "g_out", "beta_out", "z_silu", "next_conv" },
-                    Qwen35GdnPreprocessSource,
-                    string.Empty);
-                if (!qwen35GdnPreprocessKernel.IsValid)
-                {
-                    qwen35GdnPreprocessKernelDisabled = true;
-                    throw new NotSupportedException("Unable to initialize MLX Qwen35 GDN preprocess kernel.");
-                }
-
-                return qwen35GdnPreprocessKernel;
-            }
-        }
-
-        private static MlxFastMetalKernel EnsureQwen35GdnPackedPreprocessKernel()
-        {
-            lock (fastKernelSync)
-            {
-                if (qwen35GdnPackedPreprocessKernel.IsValid)
-                    return qwen35GdnPackedPreprocessKernel;
-                if (qwen35GdnPackedPreprocessKernelDisabled)
-                    throw new NotSupportedException("MLX packed Qwen35 GDN preprocess kernel was disabled after initialization failed.");
-
-                qwen35GdnPackedPreprocessKernel = CreateFastMetalKernel(
-                    "tensorsharp_qwen35_gdn_packed_preprocess",
-                    new[] { "packed_raw", "conv_state", "conv_weight", "dt_bias", "a_log", "T" },
-                    new[] { "q_out", "k_out", "v_out", "g_out", "beta_out", "z_silu", "next_conv" },
-                    Qwen35GdnPackedPreprocessSource,
-                    string.Empty);
-                if (!qwen35GdnPackedPreprocessKernel.IsValid)
-                {
-                    qwen35GdnPackedPreprocessKernelDisabled = true;
-                    throw new NotSupportedException("Unable to initialize MLX packed Qwen35 GDN preprocess kernel.");
-                }
-
-                return qwen35GdnPackedPreprocessKernel;
-            }
-        }
-
-        private static MlxFastMetalKernel EnsureQwen35GdnPostprocessKernel()
-        {
-            lock (fastKernelSync)
-            {
-                if (qwen35GdnPostprocessKernel.IsValid)
-                    return qwen35GdnPostprocessKernel;
-                if (qwen35GdnPostprocessKernelDisabled)
-                    throw new NotSupportedException("MLX Qwen35 GDN postprocess kernel was disabled after initialization failed.");
-
-                qwen35GdnPostprocessKernel = CreateFastMetalKernel(
-                    "tensorsharp_qwen35_gdn_postprocess",
-                    new[] { "y_in", "z_silu", "norm_weight" },
-                    new[] { "y_out" },
-                    Qwen35GdnPostprocessSource,
-                    string.Empty);
-                if (!qwen35GdnPostprocessKernel.IsValid)
-                {
-                    qwen35GdnPostprocessKernelDisabled = true;
-                    throw new NotSupportedException("Unable to initialize MLX Qwen35 GDN postprocess kernel.");
-                }
-
-                return qwen35GdnPostprocessKernel;
-            }
-        }
-
         private static MlxFastMetalKernel EnsureCircularDecodeAttentionKernel()
         {
             lock (fastKernelSync)
@@ -7385,105 +6365,6 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
 
                 return circularDecodeAttentionKernel;
             }
-        }
-
-        private static MlxFastMetalKernel EnsureQ8AddmmAddKernel()
-        {
-            lock (fastKernelSync)
-            {
-                if (q8AddmmAddKernel.IsValid)
-                    return q8AddmmAddKernel;
-                if (q8AddmmAddKernelDisabled)
-                    throw new NotSupportedException("MLX Q8 addmm+add kernel was disabled after initialization failed.");
-
-                q8AddmmAddKernel = CreateFastMetalKernel(
-                    "tensorsharp_q8_addmm_add",
-                    new[] { "x", "w", "scales", "biases", "residual" },
-                    new[] { "y" },
-                    Q8AddmmAddSource,
-                    string.Empty);
-                if (!q8AddmmAddKernel.IsValid)
-                {
-                    q8AddmmAddKernelDisabled = true;
-                    throw new NotSupportedException("Unable to initialize MLX Q8 addmm+add kernel.");
-                }
-
-                return q8AddmmAddKernel;
-            }
-        }
-
-        private static MlxFastMetalKernel EnsureQ8MatmulGeluMulKernel()
-        {
-            lock (fastKernelSync)
-            {
-                if (q8MatmulGeluMulKernel.IsValid)
-                    return q8MatmulGeluMulKernel;
-                if (q8MatmulGeluMulKernelDisabled)
-                    throw new NotSupportedException("MLX Q8 matmul + GeluMul kernel was disabled after initialization failed.");
-
-                q8MatmulGeluMulKernel = CreateFastMetalKernel(
-                    "tensorsharp_q8_matmul_gelumul",
-                    new[] { "x", "w", "scales", "biases", "gate" },
-                    new[] { "y" },
-                    Q8MatmulGeluMulSource,
-                    string.Empty);
-                if (!q8MatmulGeluMulKernel.IsValid)
-                {
-                    q8MatmulGeluMulKernelDisabled = true;
-                    throw new NotSupportedException("Unable to initialize MLX Q8 matmul + GeluMul kernel.");
-                }
-
-                return q8MatmulGeluMulKernel;
-            }
-        }
-
-        /// <summary>
-        /// Fused Q8 matmul + GELU-tanh + per-element multiply (decode,
-        /// rows == 1). Replaces (mlx_quantized_matmul + mlx_binary_mul with
-        /// gelu activation) for Gemma 4's PLE inp_gate stage.
-        /// </summary>
-        internal static MlxArray Q8MatmulGeluMul(
-            MlxArray input, MlxArray weight, MlxArray scales, MlxArray biases,
-            MlxArray gate, int inDim, int outDim, int blocksPerRow)
-        {
-            if (!input.IsValid || !weight.IsValid || !scales.IsValid || !biases.IsValid || !gate.IsValid)
-                throw new ArgumentException("Q8 matmul + GeluMul requires valid input arrays.");
-            if (inDim <= 0 || outDim <= 0 || inDim % 32 != 0 || blocksPerRow != inDim / 32)
-                throw new ArgumentOutOfRangeException(nameof(inDim), "Q8 matmul + GeluMul requires inDim aligned to 32.");
-
-            return MlxWorker.Shared.Invoke(() =>
-            {
-                MlxFastMetalKernel kernel = EnsureQ8MatmulGeluMulKernel();
-                MlxFastMetalKernelConfig config = mlx_fast_metal_kernel_config_new();
-                MlxVectorArray inputs = default;
-                MlxVectorArray outputs = default;
-                try
-                {
-                    AddTemplateInt(config, "InDim", inDim);
-                    AddTemplateInt(config, "OutDim", outDim);
-                    AddTemplateInt(config, "BlocksPerRow", blocksPerRow);
-
-                    int[] shape = { 1, outDim };
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)), "configuring Q8 matmul+gelumul output");
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, 256, outDim, 1), "configuring Q8 matmul+gelumul grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1), "configuring Q8 matmul+gelumul threadgroup");
-
-                    inputs = CreateVectorArray(input, weight, scales, biases, gate);
-                    outputs = mlx_vector_array_new();
-                    Check(mlx_fast_metal_kernel_apply(ref outputs, kernel, inputs, config, DefaultStream()), "running Q8 matmul+gelumul kernel");
-                    if (mlx_vector_array_size(outputs) < 1)
-                        throw new InvalidOperationException("Q8 matmul+gelumul kernel produced no output.");
-
-                    Check(mlx_vector_array_get(out MlxArray result, outputs, 0), "reading Q8 matmul+gelumul output");
-                    return result;
-                }
-                finally
-                {
-                    if (inputs.IsValid) _ = mlx_vector_array_free(inputs);
-                    if (outputs.IsValid) _ = mlx_vector_array_free(outputs);
-                    if (config.IsValid) _ = mlx_fast_metal_kernel_config_free(config);
-                }
-            });
         }
 
         private static MlxFastMetalKernel EnsureQ8MatmulKernel()
@@ -7560,163 +6441,6 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
                     if (config.IsValid) _ = mlx_fast_metal_kernel_config_free(config);
                 }
             });
-        }
-
-        private static MlxFastMetalKernel EnsureQ8RmsNormMatmulKernel()
-        {
-            lock (fastKernelSync)
-            {
-                if (q8RmsNormMatmulKernel.IsValid)
-                    return q8RmsNormMatmulKernel;
-                if (q8RmsNormMatmulKernelDisabled)
-                    throw new NotSupportedException("MLX Q8 RmsNorm+matmul kernel was disabled after initialization failed.");
-
-                q8RmsNormMatmulKernel = CreateFastMetalKernel(
-                    "tensorsharp_q8_rmsnorm_matmul",
-                    new[] { "x", "norm_w", "w", "scales", "biases", "eps_value" },
-                    new[] { "y" },
-                    Q8RmsNormMatmulSource,
-                    string.Empty);
-                if (!q8RmsNormMatmulKernel.IsValid)
-                {
-                    q8RmsNormMatmulKernelDisabled = true;
-                    throw new NotSupportedException("Unable to initialize MLX Q8 RmsNorm+matmul kernel.");
-                }
-
-                return q8RmsNormMatmulKernel;
-            }
-        }
-
-        /// <summary>
-        /// Fused RMSNorm(input) + Q8 matmul for decode (rows == 1). One
-        /// Metal dispatch replaces (mlx_fast_rms_norm + mlx_quantized_matmul).
-        /// Uses MLX's affine Q8 layout (same inputs as
-        /// <see cref="Q8AddmmAdd"/>).
-        /// </summary>
-        internal static MlxArray Q8RmsNormMatmul(
-            MlxArray input, MlxArray normWeight, MlxArray weight, MlxArray scales, MlxArray biases,
-            float eps, int inDim, int outDim, int blocksPerRow)
-        {
-            if (!input.IsValid || !normWeight.IsValid || !weight.IsValid || !scales.IsValid || !biases.IsValid)
-                throw new ArgumentException("Q8 RmsNorm+matmul requires valid input arrays.");
-            if (inDim <= 0 || outDim <= 0 || inDim % 32 != 0 || blocksPerRow != inDim / 32)
-                throw new ArgumentOutOfRangeException(nameof(inDim), "Q8 RmsNorm+matmul requires inDim aligned to 32.");
-
-            return MlxWorker.Shared.Invoke(() =>
-            {
-                MlxFastMetalKernel kernel = EnsureQ8RmsNormMatmulKernel();
-                MlxFastMetalKernelConfig config = mlx_fast_metal_kernel_config_new();
-                MlxVectorArray inputs = default;
-                MlxVectorArray outputs = default;
-                MlxArray epsArray = default;
-                try
-                {
-                    AddTemplateInt(config, "InDim", inDim);
-                    AddTemplateInt(config, "OutDim", outDim);
-                    AddTemplateInt(config, "BlocksPerRow", blocksPerRow);
-
-                    int[] shape = { 1, outDim };
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)), "configuring Q8 RmsNorm+matmul output");
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, 256, outDim, 1), "configuring Q8 RmsNorm+matmul grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1), "configuring Q8 RmsNorm+matmul threadgroup");
-
-                    epsArray = mlx_array_new_float32(eps);
-                    inputs = CreateVectorArray(input, normWeight, weight, scales, biases, epsArray);
-                    outputs = mlx_vector_array_new();
-                    Check(mlx_fast_metal_kernel_apply(ref outputs, kernel, inputs, config, DefaultStream()), "running Q8 RmsNorm+matmul kernel");
-                    if (mlx_vector_array_size(outputs) < 1)
-                        throw new InvalidOperationException("Q8 RmsNorm+matmul kernel produced no output.");
-
-                    Check(mlx_vector_array_get(out MlxArray result, outputs, 0), "reading Q8 RmsNorm+matmul output");
-                    return result;
-                }
-                finally
-                {
-                    if (epsArray.IsValid) _ = mlx_array_free(epsArray);
-                    if (inputs.IsValid) _ = mlx_vector_array_free(inputs);
-                    if (outputs.IsValid) _ = mlx_vector_array_free(outputs);
-                    if (config.IsValid) _ = mlx_fast_metal_kernel_config_free(config);
-                }
-            });
-        }
-
-        /// <summary>
-        /// Fused Q8 matmul + residual add for decode (rows == 1). One Metal
-        /// dispatch replaces (mlx_quantized_matmul + mlx_binary_add). Uses
-        /// MLX's affine Q8 layout: <paramref name="weight"/> is the
-        /// <c>[outDim, inDim/4]</c> uint32 packed-quants array,
-        /// <paramref name="scales"/> / <paramref name="biases"/> are the
-        /// matching <c>[outDim, blocksPerRow]</c> f16 arrays. Output goes
-        /// into a fresh array which the caller assigns to the residual
-        /// tensor via <c>SetDeviceResult</c>.
-        /// </summary>
-        internal static MlxArray Q8AddmmAdd(
-            MlxArray input, MlxArray weight, MlxArray scales, MlxArray biases,
-            MlxArray residual, int inDim, int outDim, int blocksPerRow)
-        {
-            if (!input.IsValid || !weight.IsValid || !scales.IsValid || !biases.IsValid || !residual.IsValid)
-                throw new ArgumentException("Q8 addmm+add requires valid input arrays.");
-            if (inDim <= 0 || outDim <= 0 || inDim % 32 != 0 || blocksPerRow != inDim / 32)
-                throw new ArgumentOutOfRangeException(nameof(inDim), "Q8 addmm+add requires inDim aligned to 32.");
-
-            return MlxWorker.Shared.Invoke(() =>
-            {
-                MlxFastMetalKernel kernel = EnsureQ8AddmmAddKernel();
-                MlxFastMetalKernelConfig config = mlx_fast_metal_kernel_config_new();
-                MlxVectorArray inputs = default;
-                MlxVectorArray outputs = default;
-                try
-                {
-                    AddTemplateInt(config, "InDim", inDim);
-                    AddTemplateInt(config, "OutDim", outDim);
-                    AddTemplateInt(config, "BlocksPerRow", blocksPerRow);
-
-                    int[] shape = { 1, outDim };
-                    Check(mlx_fast_metal_kernel_config_add_output_arg(config, shape, (nuint)shape.Length, ToMlxDtype(DType.Float32)), "configuring Q8 addmm+add output");
-                    Check(mlx_fast_metal_kernel_config_set_grid(config, 256, outDim, 1), "configuring Q8 addmm+add grid");
-                    Check(mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1), "configuring Q8 addmm+add threadgroup");
-
-                    inputs = CreateVectorArray(input, weight, scales, biases, residual);
-                    outputs = mlx_vector_array_new();
-                    Check(mlx_fast_metal_kernel_apply(ref outputs, kernel, inputs, config, DefaultStream()), "running Q8 addmm+add kernel");
-                    if (mlx_vector_array_size(outputs) < 1)
-                        throw new InvalidOperationException("Q8 addmm+add kernel produced no output.");
-
-                    Check(mlx_vector_array_get(out MlxArray result, outputs, 0), "reading Q8 addmm+add output");
-                    return result;
-                }
-                finally
-                {
-                    if (inputs.IsValid) _ = mlx_vector_array_free(inputs);
-                    if (outputs.IsValid) _ = mlx_vector_array_free(outputs);
-                    if (config.IsValid) _ = mlx_fast_metal_kernel_config_free(config);
-                }
-            });
-        }
-
-        private static MlxFastMetalKernel EnsureScatterAddWeightedRowsKernel()
-        {
-            lock (fastKernelSync)
-            {
-                if (scatterAddWeightedRowsKernel.IsValid)
-                    return scatterAddWeightedRowsKernel;
-                if (scatterAddWeightedRowsKernelDisabled)
-                    throw new NotSupportedException("MLX weighted scatter-add rows kernel was disabled after initialization failed.");
-
-                scatterAddWeightedRowsKernel = CreateFastMetalKernel(
-                    "tensorsharp_scatter_add_weighted_rows",
-                    new[] { "in_y", "rows", "indices", "weights" },
-                    new[] { "out_y" },
-                    ScatterAddWeightedRowsSource,
-                    string.Empty);
-                if (!scatterAddWeightedRowsKernel.IsValid)
-                {
-                    scatterAddWeightedRowsKernelDisabled = true;
-                    throw new NotSupportedException("Unable to initialize MLX weighted scatter-add rows kernel.");
-                }
-
-                return scatterAddWeightedRowsKernel;
-            }
         }
 
         private static MlxFastMetalKernel EnsureRmsNormAddKernel()
@@ -8472,10 +7196,6 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_get_default_stream(out MlxStream stream, MlxDevice dev);
 
-        [LibraryImport(LibraryName, EntryPoint = "mlx_stream_free")]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int mlx_stream_free(MlxStream stream);
-
         [LibraryImport(LibraryName, EntryPoint = "mlx_synchronize")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_synchronize(MlxStream stream);
@@ -8756,10 +7476,6 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_take_axis(out MlxArray result, MlxArray input, MlxArray indices, int axis, MlxStream stream);
 
-        [LibraryImport(LibraryName, EntryPoint = "mlx_argmax_axis")]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int mlx_argmax_axis(out MlxArray result, MlxArray input, int axis, [MarshalAs(UnmanagedType.I1)] bool keepdims, MlxStream stream);
-
         [LibraryImport(LibraryName, EntryPoint = "mlx_argsort_axis")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_argsort_axis(out MlxArray result, MlxArray input, int axis, MlxStream stream);
@@ -8834,22 +7550,6 @@ if (tile_b + TileSize <= InRows && tile_m + TileSize <= OutDim) {
         [LibraryImport(LibraryName, EntryPoint = "mlx_compile")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         private static partial int mlx_compile(out MlxClosure result, MlxClosure fun, [MarshalAs(UnmanagedType.I1)] bool shapeless);
-
-        [LibraryImport(LibraryName, EntryPoint = "mlx_enable_compile")]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int mlx_enable_compile();
-
-        [LibraryImport(LibraryName, EntryPoint = "mlx_disable_compile")]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int mlx_disable_compile();
-
-        [LibraryImport(LibraryName, EntryPoint = "mlx_set_compile_mode")]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial int mlx_set_compile_mode(int mode);
-
-        [LibraryImport(LibraryName, EntryPoint = "mlx_closure_new")]
-        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
-        private static partial MlxClosure mlx_closure_new();
 
         [LibraryImport(LibraryName, EntryPoint = "mlx_closure_free")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

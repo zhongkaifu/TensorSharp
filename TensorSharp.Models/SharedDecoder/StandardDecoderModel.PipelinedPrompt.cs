@@ -273,7 +273,7 @@ namespace TensorSharp.Models
             // One sequence's prompt, no drafter: the run context of every stage's steps, restored when the prompt ends.
             GraphRunScope runScope = GraphExecutor.EnterRun(new GraphRunContext(Drafting: false, StepSequences: 1));
             // The rows (and the family's carry) each stage handed on in the last wavefront, for the stage after it: on the next
-            // stage's device where the executors hand them over there (HandOffStage), else as the host's copies.
+            // stage's device where the executors hand them over there (HandOffStageAll), else as the host's copies.
             var handed = new float[stages][];
             var handedCarry = new float[stages][];
             // A family's values of the stage's chunk for the stages after it (EmitStageExtra: DeepSeek V4.1's KV-source rows for

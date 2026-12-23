@@ -5704,7 +5704,7 @@ namespace TensorSharp.Cuda
         }
 
         /// <summary>Whether the loaded module's grouped expert kernels read experts of <paramref name="type"/> (an older module
-        /// reads some layouts as Q8_0: CudaMoe.RequireExpertDecoders).</summary>
+        /// reads some layouts as Q8_0).</summary>
         private static bool ChunkKernelsRead(Dsv4Kernels dk, int type) => CudaMoe.SupportsExpertType(type) && type switch
         {
             7 => dk.DecodesQ5_1Experts,

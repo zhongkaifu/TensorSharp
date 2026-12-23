@@ -1569,10 +1569,7 @@ namespace TensorSharp.Models
                     // The request keeps the resulting bound even with an explicit scheduler step size.
                     FreeGraphMemory();
                     int rows = chunks[0].Length / 2 / MinMemoryPromptStepRows * MinMemoryPromptStepRows;
-                    if (_useLearnedPromptStepCaps)
-                        (_memoryPromptStepCaps ??= new Dictionary<string, int>(StringComparer.Ordinal))[requestIds[0]] = rows;
-                    else
-                        _legacyMemoryPromptStepCap = rows;
+                    (_memoryPromptStepCaps ??= new Dictionary<string, int>(StringComparer.Ordinal))[requestIds[0]] = rows;
                     return TryForwardSlotsInRingSteps(requestIds, chunks, starts, outLogits, features, rowIO, rows);
                 }
             }
@@ -1965,9 +1962,6 @@ namespace TensorSharp.Models
             long arenas = GraphCacheDeviceMemoryForTests != null ? 0 : _mesh.IsSingleDevice ? StepArenaBytes(0, 0) : StepRoomWithArenas()?.Arenas ?? 0;
             return Math.Max(0, MinMemoryPromptStepRows * _promptBytesPerRow - arenas);
         }
-
-        private readonly bool _useLearnedPromptStepCaps = Environment.GetEnvironmentVariable("TS_PREFILL_LEARNED_STEP_CAP") != "0";
-        private int _legacyMemoryPromptStepCap;
 
         /// <summary>Learned prompt step bounds for live requests. A retained prefix carries no bound to its next owner.</summary>
         private Dictionary<string, int> _memoryPromptStepCaps;

@@ -1453,21 +1453,6 @@ namespace TensorSharp.Models
         protected int DeclinedFusionCopyCount { get; private set; }
 
         /// <summary>
-        /// Fuse unconditionally -- free view when the sources are adjacent, anonymous
-        /// copy when they are not. For the few consumers that have NO separate-weights
-        /// path and would simply fail without the fused tensor (gpt-oss's per-expert
-        /// gate_up, which ExpertFFN and the fused decode arrays index by name). Every
-        /// other site must use <see cref="TryCreateFusedQuantizedWeight"/>, which
-        /// declines the copy where memory matters more than the saved matmul.
-        /// </summary>
-        protected static QuantizedWeight CreateFusedQuantizedWeightRequired(params QuantizedWeight[] weights)
-        {
-            if (QuantizedWeight.TryCreateConcatenatedView(out QuantizedWeight view, weights))
-                return view;
-            return QuantizedWeight.ConcatOrCreateCopy(weights);
-        }
-
-        /// <summary>
         /// Fuse for a caller that has NO separate-weights fallback: always produces a
         /// tensor, by view when the sources are adjacent and by copy when they are not.
         /// This is the default because declining without a fallback leaves the consumer

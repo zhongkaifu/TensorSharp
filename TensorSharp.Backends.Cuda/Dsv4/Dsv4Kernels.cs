@@ -362,15 +362,15 @@ namespace TensorSharp.Cuda
 
         /// <summary>Whether this module's expert kernels decode Q5_1 rows. False on a module built
         /// from older kernel source (the committed PTX baseline before its refresh), whose kernels
-        /// would read a Q5_1 row as Q8_0; <see cref="CudaMoe.RequireExpertDecoders"/> refuses those
-        /// experts there.</summary>
+        /// would read a Q5_1 row as Q8_0; the graph executor keeps those experts off the grouped
+        /// kernels there.</summary>
         public bool DecodesQ5_1Experts { get; }
 
         /// <summary>Whether this module's expert kernels decode IQ1_S and IQ2_S rows on every route,
         /// and IQ2_XXS rows on the grouped (register-staged and tensor-core) routes as well as the
         /// warp-per-row ones. False on a module built from older kernel source, which reads the first
         /// two as Q8_0 everywhere and IQ2_XXS as Q8_0 in a grouped kernel:
-        /// <see cref="CudaMoe.RequireExpertDecoders"/> refuses IQ1_S and IQ2_S experts there, and
+        /// the graph executor keeps IQ1_S and IQ2_S experts off the grouped kernels there, and
         /// <see cref="CudaMoe.GroupedSupportsType"/> keeps IQ2_XXS on the warp-per-row kernels.</summary>
         public bool DecodesLowBitIqExperts { get; }
 

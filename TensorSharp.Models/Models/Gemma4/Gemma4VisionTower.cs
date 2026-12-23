@@ -42,7 +42,6 @@ namespace TensorSharp.Models
         private const string PatchRows = "v.patch_rows";
         private const string PositionRows = "v.position_rows";
         private const float UnifiedLayerNormEps = 1e-5f;
-        private static readonly string[] ClampedLinears = { "attn_q", "attn_k", "attn_v", "attn_out", "ffn_gate", "ffn_up", "ffn_down" };
 
         private readonly object _sync = new();
         private readonly bool _recenterPixels;

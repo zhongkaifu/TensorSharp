@@ -2314,7 +2314,7 @@ namespace TensorSharp.Models
         internal int NodeStagesBuiltBeforeHandOffForTests { get; private set; }
 
         /// <summary>The rows (and the family's carry) each stage's last run kept on its device for the next stage, by stage
-        /// (<see cref="GraphStep.HandOffOutputs"/>): taken by whoever hands them over (<see cref="HandOffStage"/>).</summary>
+        /// (<see cref="GraphStep.HandOffOutputs"/>): taken by whoever hands them over (<see cref="HandOffStageAll"/>).</summary>
         private (Tensor Rows, Tensor Carry, Tensor Extra, object Layout)[] _handed;
 
         /// <summary>Hand-off output <paramref name="at"/> of <paramref name="handOff"/> ([rows, carry, family extra], -1 or past
@@ -2359,18 +2359,10 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// Stage <paramref name="stage"/>'s kept rows [<paramref name="rows"/>, <see cref="StreamWidth"/>] and carry on the next
-        /// stage's device (the caller owns them), copied there without the host reading them; (null, null) where the stage's
-        /// run kept none (its rows were read back: the caller passes them through the host).
+        /// stage's device (the caller owns them), copied there without the host reading them, with the family's stage extra
+        /// kept beside the rows (<see cref="StageExtraOnDevice"/>) and the layout object its emitting step gave it; default
+        /// where the stage's run kept none (its rows were read back: the caller passes them through the host).
         /// </summary>
-        private (Tensor Rows, Tensor Carry) HandOffStage(int stage, int rows)
-        {
-            (Tensor moved, Tensor movedCarry, Tensor movedExtra, _) = HandOffStageAll(stage, rows);
-            movedExtra?.Dispose();
-            return (moved, movedCarry);
-        }
-
-        /// <summary><see cref="HandOffStage"/> with the family's stage extra kept beside the rows (<see cref="StageExtraOnDevice"/>):
-        /// on the next stage's device too, with the layout object its emitting step gave it.</summary>
         private (Tensor Rows, Tensor Carry, Tensor Extra, object Layout) HandOffStageAll(int stage, int rows)
         {
             if (_handed == null || stage >= _handed.Length || _handed[stage].Rows == null) return default;

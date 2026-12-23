@@ -202,14 +202,6 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>A slot's cache tensors on one rank (an entry the rank does not run has none).</summary>
-        private static IEnumerable<Tensor> RankCacheTensors(Tensor[][] caches, int rank)
-        {
-            if (caches == null) yield break;
-            foreach (Tensor[] entry in caches)
-                if (entry != null && rank < entry.Length && entry[rank] != null) yield return entry[rank];
-        }
-
         /// <summary>The GGML backend keeps device copies of what graphs bind (Metal, CUDA, Vulkan; not the CPU, whose
         /// graphs read the host bytes): a host-current slot can still be copied on the device.</summary>
         internal bool KeepsDeviceCopies => IsGgmlBackend && _backend != BackendType.GgmlCpu;

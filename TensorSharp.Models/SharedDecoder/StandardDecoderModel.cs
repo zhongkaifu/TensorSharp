@@ -301,9 +301,6 @@ namespace TensorSharp.Models
         /// <summary>Whether <paramref name="layer"/>'s values are its keys (<see cref="ValueIsKey"/>, draft layers included).</summary>
         private protected bool ValueIsKeyOf(int layer) => (uint)layer < (uint)_valueIsKey.Length && _valueIsKey[layer];
 
-        /// <summary>Whether some layer's attention geometry differs from the default or shares another layer's cache.</summary>
-        private protected bool HeterogeneousAttention => _heterogeneousAttention;
-
         /// <summary>Read the family's per-layer geometry and KV sources once (decoder and draft layers).</summary>
         private void BuildAttentionGeometry()
         {

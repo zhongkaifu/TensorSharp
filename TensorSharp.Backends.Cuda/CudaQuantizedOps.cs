@@ -529,16 +529,6 @@ namespace TensorSharp.Cuda
             EnsureWeight(allocator, cacheKey, hostData, ggmlType, ne0, ne1, rawBytes);
         }
 
-        // The LTX file uploader publishes into the same cache only after its
-        // synchronous callback has finished every DMA read of its source buffers.
-        internal static void PreloadQuantizedWeightFromSource(CudaAllocator allocator,
-            IntPtr cacheKey, int ggmlType, long ne0, long ne1, long rawBytes, Action<IntPtr> upload)
-        {
-            ArgumentNullException.ThrowIfNull(allocator);
-            ArgumentNullException.ThrowIfNull(upload);
-            EnsureWeight(allocator, cacheKey, IntPtr.Zero, ggmlType, ne0, ne1, rawBytes, upload);
-        }
-
         /// <summary>The resident weight copies <paramref name="allocator"/>'s device holds (a test seam: what a retiring model
         /// leaves on each rank).</summary>
         internal static int ResidentWeightCount(CudaAllocator allocator)

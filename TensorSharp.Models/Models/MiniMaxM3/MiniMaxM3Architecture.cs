@@ -18,14 +18,6 @@ namespace TensorSharp.Models
     /// </summary>
     internal static class MiniMaxM3Architecture
     {
-        /// <summary>What <c>--tp</c> runs. MiniMax-M3 has four KV heads and its sparse attention
-        /// cannot be split by head on ggml's meta backend, so attention is mirrored.</summary>
-        internal const string TensorParallelPlacement =
-            "minimax-m3 (MiniMax-M3.1) splits every layer over the GPUs of one process with --tp N on ggml_cuda " +
-            "(ggml's meta backend): attention, its sparse-attention indexer and the K, V and index-key caches are " +
-            "mirrored on every GPU, the dense, routed and shared-expert FFNs are split along n_ff and the output head " +
-            "by vocabulary rows. Whole-layer placement (--layer-split N) remains available separately.";
-
         /// <summary>Why a distributed group is refused: the executor's tensor parallelism is one process.</summary>
         internal const string DistributedRefusal =
             "minimax-m3 (MiniMax-M3.1) runs tensor parallelism in one process only (--tp N on ggml_cuda); distributed " +

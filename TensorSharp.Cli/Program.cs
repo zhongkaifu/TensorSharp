@@ -4598,12 +4598,6 @@ namespace TensorSharp.Cli
             return n % 2 == 0 ? (copy[n / 2 - 1] + copy[n / 2]) / 2.0 : copy[n / 2];
         }
 
-        private static long WorkingSetBytes()
-        {
-            try { return Process.GetCurrentProcess().WorkingSet64; }
-            catch { return 0; }
-        }
-
         static void TestTokenizer(ModelBase model)
         {
             _log.LogInformation(LogEventIds.CliBenchmark, "tokenizer test starting");

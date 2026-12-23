@@ -62,9 +62,6 @@ namespace TensorSharp.Models.MiniMaxH3Image
         /// plan releases the conditioner before the denoise) and goes with the conditioner.</summary>
         private readonly MiniMaxH3ImageTextPrefix _prefixes = new();
 
-        /// <summary>The text prefix cache (a test seam).</summary>
-        internal MiniMaxH3ImageTextPrefix TextPrefixes => _prefixes;
-
         /// <summary>Rows the last edit's encode took from the text prefix cache, and whether they gave the fresh encode's bits.</summary>
         internal (int Rows, bool Exact) LastPrefixReuse { get; private set; }
 

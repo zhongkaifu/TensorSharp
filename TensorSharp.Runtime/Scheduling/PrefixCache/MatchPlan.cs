@@ -9,10 +9,6 @@ using System.Runtime.CompilerServices;
 
 namespace TensorSharp.Runtime.Scheduling.PrefixCache;
 
-/// <summary>O1/O4 reuse breakdown of one admission.</summary>
-public readonly record struct ReuseBreakdown(int PublicTokens, int ScopedTokens, string Source, string Mode,
-                                             double MaterializeMs, long MaterializeBytes, int BlockedByScope, double DedupWaitMs);
-
 internal enum CandidateKind : byte { None, EndState, TruncatedEndState, Pages, PrimaryResident }
 
 internal enum MaterializeMode : byte

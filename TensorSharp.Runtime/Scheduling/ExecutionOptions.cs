@@ -171,7 +171,7 @@ namespace TensorSharp.Runtime.Scheduling
             UnifiedSplitsMixedSteps = !ReadFlag("TS_UNIFIED_MIXED_FORWARD", false),
             UnifiedPromptsApart = ReadFlag("TS_UNIFIED_PROMPTS_APART", false),
             UnifiedGreedyRows = ReadFlag("TS_UNIFIED_GREEDY_ROWS", true),
-            UnifiedGreedyPrefill = ReadFlag("TS_UNIFIED_GREEDY_PREFILL", ReadFlag("TS_Q4E_CUDA_GREEDY_PREFILL", false)),
+            UnifiedGreedyPrefill = ReadFlag("TS_UNIFIED_GREEDY_PREFILL", false),
         };
 
         /// <summary>One-line summary of the non-default overrides in effect

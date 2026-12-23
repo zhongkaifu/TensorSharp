@@ -1071,31 +1071,6 @@ public class BatchedExecutorTests
         public void Dispose() { }
     }
 
-    private sealed class PendingRequestInjector : IMultimodalInjector
-    {
-        private readonly HashSet<string> _pending = new(StringComparer.Ordinal);
-
-        public void AddPending(string requestId) => _pending.Add(requestId);
-        public void LoadProjectors(string mmProjPath) { }
-        public List<int> ProcessPromptTokens(
-            List<ChatMessage> history, List<int> inputTokens, string requestId = null)
-            => inputTokens;
-        public bool QueuePromptEmbeddings(int reusablePrefixTokenCount, string requestId = null)
-            => requestId != null && _pending.Remove(requestId);
-        public bool QueuePromptEmbeddingsForSlice(
-            int promptStartToken, int tokenCount, string requestId = null)
-            => requestId != null && _pending.Remove(requestId);
-        public int ClampReusablePrefix(int reusablePrefixTokenCount, string requestId = null)
-            => reusablePrefixTokenCount;
-        public int ClampTrimStart(int trimStartTokenCount, string requestId = null)
-            => trimStartTokenCount;
-        public void TrimPreparedPrompt(int trimStartTokenCount, string requestId = null) { }
-        public bool HasPendingEmbeddings(string requestId)
-            => requestId != null && _pending.Contains(requestId);
-        public void ClearPreparedPromptState(string requestId)
-            => _pending.Remove(requestId);
-    }
-
     private sealed class DecodeDecliningBatchedStubModel : IModelArchitecture, IBatchedPagedModel
     {
         private readonly string _fp;

@@ -196,9 +196,6 @@ namespace TensorSharp.Models
             return source;
         }
 
-        /// <summary>Whether <paramref name="layer"/> is a sliding-window layer (tests).</summary>
-        internal bool IsLocalLayerForTests(int layer) => _isLocal[layer];
-
         /// <summary>The layer whose cache <paramref name="layer"/> attends (tests).</summary>
         internal int KvSourceForTests(int layer) => _kvSource[layer];
 

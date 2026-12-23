@@ -62,9 +62,6 @@ namespace TensorSharp.Server
 
         private readonly ContextSummaryCache _contextSummaries = new();
 
-        /// <summary>The summaries written so far (tests).</summary>
-        internal ContextSummaryCache ContextSummaries => _contextSummaries;
-
         /// <summary>What a new summary aims to leave the prompt at, as a share of the prompt budget, so the
         /// conversation has room to grow for a while before it compacts again.</summary>
         internal const double SummaryTargetFraction = 0.5;

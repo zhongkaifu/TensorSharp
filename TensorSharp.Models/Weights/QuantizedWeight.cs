@@ -57,8 +57,6 @@ namespace TensorSharp.Models
         // (what the per-op products pass), not on the host pointer.
         IntPtr TensorSharp.Graph.IGraphWeight.CacheKey => EnsureDeviceCacheKey();
         public bool HasExternalHostView => _data != IntPtr.Zero && !_ownsBuffer && _ownerToken != null;
-        internal bool IsExternalHostViewOwnedBy(object owner)
-            => HasExternalHostView && ReferenceEquals(_ownerToken, owner);
 
         /// <summary>
         /// True when the active device could not hold this weight in a single

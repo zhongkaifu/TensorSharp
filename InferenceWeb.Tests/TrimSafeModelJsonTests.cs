@@ -38,56 +38,6 @@ public sealed class TrimSafeModelJsonTests
     }
 
     [Fact]
-    public void DistributedMetadataIdentityRetainsLegacyBytesForEveryGgufMetadataType()
-    {
-        string path = Path.Combine(Path.GetTempPath(), "trim-json-" + Guid.NewGuid().ToString("N") + ".gguf");
-        try
-        {
-            GlmDsaSyntheticModelBuilder.Write(path);
-            using var file = new GgufFile(path);
-            object?[] values =
-            [
-                null, true, "雪", (byte)255, (sbyte)-23, (ushort)65000, (short)-30000,
-                uint.MaxValue, int.MinValue, ulong.MaxValue, long.MinValue, 1.25f, -0.5,
-                new[] { false, true }, new[] { null, "雪" }, new byte[] { 255, 17 }, new sbyte[] { -23, 0 },
-                new ushort[] { 65000 }, new short[] { -30000 }, new[] { uint.MaxValue }, new[] { int.MinValue },
-                new[] { ulong.MaxValue }, new[] { long.MinValue }, new[] { 1.25f, -0f }, new[] { -0.5, 0d },
-            ];
-            for (int i = 0; i < values.Length; i++) file.Metadata[$"trim-test.{i}"] = values[i]!;
-
-            using var legacy = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            void Append(byte[] bytes)
-            {
-                Span<byte> length = stackalloc byte[4];
-                BinaryPrimitives.WriteInt32LittleEndian(length, bytes.Length);
-                legacy.AppendData(length);
-                legacy.AppendData(bytes);
-            }
-            void Text(string value) => Append(Encoding.UTF8.GetBytes(value));
-            Text("TensorSharp.GGUF.metadata.v1");
-            Append(JsonSerializer.SerializeToUtf8Bytes(file.Version));
-            foreach (var pair in file.Metadata.OrderBy(x => x.Key, StringComparer.Ordinal))
-            {
-                Text("metadata");
-                Text(pair.Key);
-                Text(pair.Value?.GetType().FullName ?? "null");
-                Append(JsonSerializer.SerializeToUtf8Bytes(pair.Value));
-            }
-            foreach (var pair in file.Tensors.OrderBy(x => x.Key, StringComparer.Ordinal))
-            {
-                Text("tensor");
-                Text(pair.Key);
-                Append(JsonSerializer.SerializeToUtf8Bytes(new
-                {
-                    pair.Value.Name, Type = (uint)pair.Value.Type, pair.Value.Shape, pair.Value.Offset
-                }));
-            }
-            Assert.Equal(Convert.ToHexString(legacy.GetHashAndReset()), NativeDistributedExecution.MetadataIdentity(file));
-        }
-        finally { File.Delete(path); }
-    }
-
-    [Fact]
     public void TimingReportKeepsNestedCountersAndNullFields()
     {
         var report = new MuseSparkPhaseReport(1, "test", 2, 3, false, 4.5, new() { ["Setup"] = 4.5 },

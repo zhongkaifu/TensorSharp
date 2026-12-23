@@ -84,10 +84,6 @@ namespace TensorSharp.Models
             TensorComputePrimitives.ScaleAdd4(d0, d1, d2, d3, src, w0, w1, w2, w3, n);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        protected static unsafe void VecSubScale(float* dst, float* a, float* b, float scale, int n) =>
-            TensorComputePrimitives.SubScale(dst, a, b, scale, n);
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         protected static unsafe void VecZero(float* data, int n) =>
             TensorComputePrimitives.Zero(data, n);
 

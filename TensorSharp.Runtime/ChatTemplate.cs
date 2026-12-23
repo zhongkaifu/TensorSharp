@@ -904,9 +904,6 @@ namespace TensorSharp.Runtime
             }
         }
 
-        private static Dictionary<string, object> BuildToolParamsDict(ToolFunction tool)
-            => (Dictionary<string, object>)((Dictionary<string, object>)BuildToolDeclaration(tool)["function"])["parameters"];
-
         /// <summary>
         /// The OpenAI-shaped declaration of one tool, as the Jinja context hands it to a
         /// GGUF template and as the hardcoded renderers print it. One builder, so a
