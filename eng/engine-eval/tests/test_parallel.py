@@ -519,7 +519,7 @@ class LaunchTests(unittest.TestCase):
     def test_the_suite_gets_its_own_launch_only_when_it_runs_alone(self):
         def arm(engine, suites_selected, overrides=()):
             profile = profiles.build("quick")
-            got = driver.resolve_arm("mac", engine, "gemma-4-e4b", "plain", None, profile, [], tempfile.gettempdir(), False,
+            got = driver.resolve_arm("mac.example", engine, "gemma-4-e4b", "plain", None, profile, [], tempfile.gettempdir(), False,
                                      overrides=overrides, selected=suites_selected)
             return got, profile
         got, profile = arm("llamacpp", ["parallel"])
@@ -572,10 +572,10 @@ class LaunchTests(unittest.TestCase):
             with open(path, "w") as f:
                 json.dump(spec, f)
             profile = profiles.build("quick")
-            got = driver.resolve_arm("mac", "llamacpp", path, "plain", None, profile, [], d, False, selected=["parallel"])
+            got = driver.resolve_arm("mac.example", "llamacpp", path, "plain", None, profile, [], d, False, selected=["parallel"])
             self.assertEqual((got["variables"]["kv_tokens"], got["variables"]["parallel"]), (49152, 4))
             profile = profiles.build("quick")
-            got = driver.resolve_arm("mac", "llamacpp", path, "plain", None, profile, [], d, False,
+            got = driver.resolve_arm("mac.example", "llamacpp", path, "plain", None, profile, [], d, False,
                                      overrides=["parallel.kv_tokens=65536"], selected=["parallel"])
             self.assertEqual(got["variables"]["kv_tokens"], 65536)               # --set wins over the spec
 
