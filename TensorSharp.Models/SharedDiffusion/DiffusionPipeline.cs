@@ -166,6 +166,16 @@ namespace TensorSharp.Models.SharedDiffusion
         {
             IReferencePolicy policy = _family.References;
             ResidencyPlan plan = PlanResidency(job);
+            // --diffusion-products int8: rotated INT8 rows take more than a 4-bit file's. Where a phase does not fit with
+            // them, the denoiser holds its weights as stored (the option then runs as it did before the rows) and the
+            // request is planned again: the option never refuses what the stored weights can run.
+            if (plan.Refused && Denoiser is IWideFormDenoiser wide && wide.HoldAsStored())
+            {
+                Console.Error.WriteLine($"[diffusion-products] int8: {_family.DisplayName}'s rotated INT8 rows and this request's " +
+                    $"memory need about {plan.MinimumPeak / 1e9:0.0} GB of the {(plan.Capacity ?? 0) / 1e9:0.0} GB of device memory free for them; the " +
+                    "denoiser's weights stay as stored.");
+                plan = PlanResidency(job);
+            }
             if (plan.Refused)
                 throw new RequestRefusedException(Refusal(job, plan));
             INoiseSource noise = _family.Noise(job.NoiseRequest ?? request);

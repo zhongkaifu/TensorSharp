@@ -735,6 +735,34 @@ A40 上单张参考图的编辑与文生图最多 8 段，此前已由融合阶�
 `GraphDitSegmentNodeTests` 在两个后端上把这些内核与算子的比特对齐，`MiniMaxH3ImageRefinerOnceTests` 把各步与每步都运行
 refiner 的结果对齐，`VaeEncoderQueuedConvolutionsAreTheSynchronousOnesBitForBitOnGgmlMetal` 把排队的编码器与同步的对齐。
 
+### 以旋转 INT8 行计算的 int8 乘法
+
+自 2026-12 起，`--diffusion-products int8` 不再对存储的权重行逐次舍入，而是把 DiT 各块的投影保存为另一种形式：每个权重
+`W [N, K]` 先经分块 Hadamard 矩阵旋转（每块 256 个输入），再按行舍入为 int8，只在去噪器驻留时做一次；每个 token 在相乘时以
+同样方式旋转并舍入。这就是 ComfyUI `*_int8_convrot` 文件与 stable-diffusion.cpp `--linear-type i8` 的 ConvRot 形式
+（[设计文档](../design/diffusion-runtime.md#315-rotated-int8-products---diffusion-products-int8-as-built)）。旋转把一行中少数
+很大的值摊到整块，7 位精度于是用在接近正态的值上：旋转后一对操作数的乘积距精确值 38.7-41.1 dB，未旋转时为 21.3-24.5 dB
+（`CudaInt8RotTests`）。同样的文件格式可以直接加载：`minimax_h3_image_pruned_int8_convrot.safetensors` 与
+`minimax_h3_image_pruned_w4a8.safetensors` 可在 `ggml_cuda`、`ggml_metal` 与 `ggml_cpu` 上作为 `--model` 使用。
+INT8 ConvRot 文件的行直接从文件映射读取；W4A8（或 W6A8）文件的位平面在打开文件时解码为主机内存中每个权重一字节的行，并在
+模型存续期间一直保留：此 DiT 为 21 GB，因此主机除文件页缓存外还需要这么多内存（一个 22.4 GiB 的容器曾因内存上限被杀）。
+
+在 A40（46 GB）上实测：`minimax_h3_image_pruned-Q4_K_M.gguf`，2048x2048，6 步，种子 42，每个请求一个进程，每组 1 次预热加
+3 次计时、各组轮换（`eng/media-eval`，2026-12-23）：
+
+| 乘法 | 单步，中位数 [最小-最大] | 第一步 | 去噪 | 与默认图片相比 |
+|---|---:|---:|---:|---:|
+| 默认（`bf16`） | 2.190 s [2.180-2.200] | 4.75 s | 15.74 s | - |
+| 此前的 `int8`（按存储行舍入） | 1.300 s [1.290-1.300] | 3.91 s | 10.45 s | 15.0 dB，SSIM 0.684 |
+| `int8`，旋转行 | 1.250 s [1.250-1.250] | 4.02 s | 10.27 s | 20.9 dB，SSIM 0.820 |
+| stable-diffusion.cpp `--linear-type dit=i8`，同一 GGUF | 1.540 s [1.540-1.550] | 4.54 s | 12.28 s | 23.7 dB，SSIM 0.865（相对其自身默认） |
+
+加载时 200 个投影在 2.3 s 内变成 18.0 GiB 的行（每个权重一字节，是 4 位文件行的 1.8 倍；存储行不再留在设备上）。若这些行与
+单步所需内存放不进设备，去噪器按存储形式保留权重，该选项按此前方式运行（stderr 给出一行说明），不会拒绝请求。在 RTX PRO 4000
+Blackwell（24 GB）上，1024x1024 图片默认单步 0.69 s，此前的选项 0.42 s，旋转行 0.31 s（每组一次请求）。与 BF16 safetensors
+的图片相比，各个 Q4_K_M 组都在 14 dB 左右（默认 14.1、此前 14.0、旋转行 14.2）：在这个 6 步模型上，K 量化本身对图片的影响
+大于两种 int8 算术。以下各节是在引入旋转行之前的算术下测得的。
+
 ### M5 Pro 上的 int8 乘法
 
 `ggml_metal` 上的 `--diffusion-products int8`（M5 级 GPU：GPU 核心带有神经加速器，由 Metal 4 张量 API 驱动）把 DiT 的宽矩阵乘

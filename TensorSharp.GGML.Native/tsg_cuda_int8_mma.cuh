@@ -375,8 +375,12 @@ inline bool takes(const Args& p)
 }
 
 // Launches the product on `stream`. False (nothing launched) when the kernel does not take it or the launch failed.
+// `static`, not `inline`: every translation unit that includes this header has its own instance of the kernel, and the
+// shared memory is granted an instance. With one `ready` for the program (an inline function's static is shared), the
+// second unit to launch found it set, never asked for its own kernel's shared memory, and its launch was refused
+// (tsg_cuda_q4k_gemm.cu and tsg_cuda_int8_rot.cu in one process: whichever ran second failed).
 template <class C>
-inline bool launch(const Args& p, cudaStream_t stream)
+static bool launch(const Args& p, cudaStream_t stream)
 {
     if (!takes<C>(p)) return false;
     // Per device (a layer split runs the DiT's blocks on several GPUs of one process): sm_80 or newer, and the kernel's

@@ -121,6 +121,20 @@ namespace TensorSharp.Models.SharedDiffusion
     }
 
     /// <summary>Text (and, for references, the vision tower) to hidden rows with modality tags.</summary>
+    /// <summary>
+    /// A denoiser whose executor may hold its blocks' projections in another form than the file's: the GGML executor's
+    /// rotated INT8 rows with <c>--diffusion-products int8</c> (a byte a weight, 1.8 times a 4-bit file's rows). The runtime
+    /// plans with the form's bytes; where a request's phase then does not fit the device, it asks the denoiser to hold its
+    /// weights as stored instead and plans again, so the option never refuses a request the stored weights can run.
+    /// </summary>
+    public interface IWideFormDenoiser
+    {
+        /// <summary>Holds the projections as stored from now on: what is resident in the form is released, the next preload
+        /// copies the stored bytes, and <see cref="IResidentComponent.WeightBytes"/> counts those. False when nothing
+        /// changes (the weights are, or would be, held as stored already).</summary>
+        bool HoldAsStored();
+    }
+
     public interface IConditioner : IResidentComponent
     {
         ConditioningSet Encode(string prompt, IReadOnlyList<PresentedImage> pictures, CancellationToken cancellationToken);

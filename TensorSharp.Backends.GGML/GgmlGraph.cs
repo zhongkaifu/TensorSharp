@@ -677,6 +677,27 @@ namespace TensorSharp.GGML
 
         [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_GraphPreloadWideWeights(GgmlPreloadWeight* items, int count, string tag, int flags,
+            int* uploaded, int* rotated);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial int TSGgml_Int8RotAvailable();
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial long TSGgml_Int8RotFormBytes(IntPtr data, int type, long k, long n, int flags);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial int TSGgml_Int8RotRegisterCodes(IntPtr codes, IntPtr scales, int group, long k, long n);
+
+        [LibraryImport(DllName)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static unsafe partial void TSGgml_Int8RotUnregisterCodes(IntPtr codes);
+
+        [LibraryImport(DllName, StringMarshalling = StringMarshalling.Utf8)]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static unsafe partial int TSGgml_PreloadWeightFiles(GgmlFileWeight* items, int count, IntPtr* paths, int pathCount,
             int threads, long mappedBytes, string tag, int* resident, int* uploaded, long* uploadedBytes, int* droppedCache);
 

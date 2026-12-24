@@ -94,6 +94,39 @@ namespace TensorSharp.Models.MiniMaxH3
                 AdapterBytes = () => _model.Loras?.FactorBytes ?? 0,
             };
 
+        /// <summary>The denoiser's device bytes from its tensor table, where the GGML executor will hold the blocks'
+        /// projections as rotated INT8 rows (<c>--diffusion-products int8</c> on one device of ggml_cuda or ggml_metal): a
+        /// 4-bit GGUF's rows take 1.8 times the file's bytes there, which the file's length would hide from the plan (the
+        /// VAE decode then found no memory beside a denoiser the plan had kept). 0 where the weights stay as stored.</summary>
+        public long DenoiserWeightBytes(DiffusionLoad load, string file)
+        {
+            if (load.Backend is not (BackendType.GgmlCuda or BackendType.GgmlMetal) || load.TensorParallelGroup != null) return 0;
+            try
+            {
+                using var probe = new MiniMaxH3WeightFile(file, headerOnly: true);
+                string prefix = MiniMaxH3Config.Detect(probe.Tensors).Prefix + "blocks.";
+                long total = 0;
+                bool formed = false;
+                foreach (var (name, info) in probe.Tensors)
+                {
+                    long elements = 1;
+                    foreach (ulong d in info.Shape) elements *= (long)d;
+                    long bytes = elements / TensorSharp.Runtime.GgufFile.GetBlockSize(info.Type) * TensorSharp.Runtime.GgufFile.GetTypeSize(info.Type);
+                    bool projection = info.Shape.Length == 2 && name.StartsWith(prefix, StringComparison.Ordinal) &&
+                        (name.EndsWith(".attn.qkv_proj.weight", StringComparison.Ordinal) || name.EndsWith(".attn.out_proj.weight", StringComparison.Ordinal) ||
+                         name.EndsWith(".mlp.fc1.weight", StringComparison.Ordinal) || name.EndsWith(".mlp.fc2.weight", StringComparison.Ordinal));
+                    long form = projection ? TensorSharp.GGML.GgmlInt8Rot.FormBytes((int)info.Type, (long)info.Shape[0], (long)info.Shape[1]) : 0;
+                    formed |= form > 0;
+                    total += form > 0 ? form : bytes;
+                }
+                return formed ? total : 0;
+            }
+            catch (Exception e) when (e is System.IO.IOException or NotSupportedException or InvalidOperationException or UnauthorizedAccessException)
+            {
+                return 0;
+            }
+        }
+
         public IResidentComponent CreateVideoCodec(DiffusionLoad load) =>
             new MiniMaxH3VideoCodec(load.File(DiffusionLoad.Vae), load.Backend, _model.DirectAllocator);
 

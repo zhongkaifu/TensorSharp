@@ -31,6 +31,7 @@
 #include "ggml_ops_precision_policy.h"
 #include "ggml_ops_dit_offload.h"
 #include "tsg_int4_groups.h"
+#include "tsg_int8_rot.h"
 #if defined(TSG_GGML_USE_METAL)
 #include "tsg_metal_w8a8.h"
 #include "tsg_metal_w4a8.h"
@@ -49,6 +50,7 @@
 #include "tsg_rowinv.h"
 #if defined(TSG_GGML_USE_CUDA)
 #include "tsg_cuda_int4_groups.h"
+#include "tsg_cuda_int8_rot.h"
 #include "tsg_cuda_graph_keys.h"
 #include "tsg_inkling_fused.h"
 #include "tsg_gdn_batch.h"
@@ -78,6 +80,7 @@ void tsg_cuda_byte_lookup(ggml_tensor* dst, ggml_backend_t backend);
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -528,6 +531,11 @@ namespace
         std::unordered_map<const ggml_tensor*, ggml_tensor*> int8_tokens;
         std::deque<tsg::Int4Pair> int4_pairs;
         int dit_regions = 0;                                     // regions served as DiT offload nodes
+        // The rotated INT8 form of --diffusion-products int8 (tsg_int8_rot.h, int8rot_product): the weights' rotated rows
+        // this graph's products read (kept alive while it lives), and the codes node of each token tensor they read, by
+        // (tensor, 1 for its SwiGLU, rotation block).
+        std::vector<std::shared_ptr<const tsg::Int8Rot>> int8rot_weights;
+        std::map<std::tuple<const ggml_tensor*, int, int>, ggml_tensor*> int8rot_tokens;
         // CONV_2D nodes the platform's convolution library executes (MPSGraph on Metal, cuDNN on CUDA) between ggml views of
         // the rest of the graph (tsg::graph_compute_fast_conv): GraphOp.Conv2d where tsg::fast_conv_enabled.
         int fast_convs = 0;
@@ -794,6 +802,7 @@ namespace
     constexpr int kExactRowsProduct = 11;
     ggml_tensor* exact_rows_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
     ggml_tensor* int4_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
+    ggml_tensor* int8rot_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x);
 
     /// w · x. A weight leaf (or a row block of one) whose host bytes carry a Bonsai2 PRISM transform
     /// (TSGgml_BonsaiRegisterWeight, keyed by those bytes) reads x rotated, as Qwen35Model's graphs do
@@ -831,6 +840,15 @@ namespace
         if (prec == kExactRowsProduct) return exact_rows_product(g, w, x);
         if (g->token_int8_activations && prec == 0 && srcPrec == 0)
             if (ggml_tensor* r = int4_product(g, w, x)) return r;
+        // --diffusion-products int8: a wide program's product from the weight's rotated INT8 rows (tsg_int8_rot.h). A
+        // weight that is published rotated rows (an I8 leaf) has no other product.
+        if ((g->wide_token_products && prec == 0 && srcPrec == 0) || w->type == GGML_TYPE_I8)
+        {
+            if (ggml_tensor* r = int8rot_product(g, w, x)) return r;
+            if (w->type == GGML_TYPE_I8)
+                throw std::runtime_error("graph builder: an INT8 weight's product runs only as rotated INT8 rows (a registered "
+                                         "ConvRot weight [K, N] of whole 64-value tiles over F32 rows, on ggml_cuda or the CPU backend)");
+        }
 #if defined(TSG_GGML_USE_CUDA)
         // F16 operands with F32 accumulation (acc GGML_PREC_F32, src GGML_PREC_F16) of an F16 weight on ggml_cuda:
         // TensorSharp's tensor-core linear (tsg_linear_f16: one cuBLASLt GEMM, F16 operands, F32 accumulation), which the
@@ -1958,8 +1976,29 @@ namespace
     // by s: the q8_1 overflow guard a quantized product on ggml's kernels needs, MiniMax-H3's h3_mm): the product of x
     // itself, which is what the guarded one computes there exactly (BF16 keeps F32's exponent range, so the scales only
     // move exponents) without the two full-tensor passes. Null where the pattern or the route does not apply.
+    ggml_tensor* int8rot_tokens(TsgGraph* g, ggml_tensor* x, bool swiglu, int group);
+    bool dit_rows(const ggml_tensor* t);
+
     ggml_tensor* unguarded_wide_product(TsgGraph* g, ggml_tensor* product, float s)
     {
+        // The rotated INT8 form (int8rot_product) rounds each token against its own peak, so a power-of-two guard moves the
+        // peak and the result by exact powers of two: the product of x itself is the guarded one's bits.
+        if (product != nullptr && product->op == GGML_OP_CUSTOM && s > 0.0f && std::isfinite(s)
+            && tsg::h3_fused_params(product).kind == tsg::H3_FUSED_I8ROT_GEMM)
+        {
+            int exponent = 0;
+            ggml_tensor* tokens = product->src[0];
+            ggml_tensor* xs = tokens != nullptr ? tokens->src[0] : nullptr;
+            if (std::frexp(s, &exponent) != 0.5f || xs == nullptr || xs->op != GGML_OP_SCALE || xs->src[0] == nullptr
+                || tsg::h3_fused_params(tokens).f0 != 0.0f)
+                return nullptr;
+            float params[2] = { 0.0f, 0.0f };   // ggml_scale: scale, bias
+            std::memcpy(params, xs->op_params, sizeof(params));
+            ggml_tensor* x = xs->src[0];
+            if (params[1] != 0.0f || params[0] * s != 1.0f || !dit_rows(x) || x->ne[0] != xs->ne[0] || x->ne[1] != xs->ne[1]) return nullptr;
+            const auto* weight = static_cast<const tsg::Int8Rot*>(tsg::h3_fused_params(product).segments);
+            return tsg::h3_int8rot_gemm_node(g->ctx, int8rot_tokens(g, x, false, weight->group), weight, x->ne[1]);
+        }
 #if defined(TSG_GGML_USE_METAL)
         // --diffusion-products int8 on ggml_metal (tsg_metal_w8a8.h): each token is rounded against its own peak, so a
         // power-of-two guard moves the peak and the result by exact powers of two and the product is the same without it.
@@ -3168,6 +3207,139 @@ namespace
     bool dit_vector(const ggml_tensor* t, std::int64_t n)
     {
         return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == n;
+    }
+
+    // The rows from which a wide program's products take its wide routes (its family's, or MiniMax-H3's).
+    std::int64_t wide_min_rows(const TsgGraph* g)
+    {
+        if (g->wide_routes.min_rows > 0) return g->wide_routes.min_rows;
+#if defined(TSG_GGML_USE_CUDA)
+        return tsg::h3_cublas_min_rows();
+#else
+        return 1024;
+#endif
+    }
+
+    // Whether a weight [K, N] of ggml `type` whose host bytes are `rows` is held in the rotated INT8 form (tsg_int8_rot.h)
+    // on `backend`, and from what: published rotated rows (an I8 weight registered with tsg::int8_rot_register_codes) always;
+    // with `wide` >= 0 (a wide program's projection; the routes' flag word, bit 2: float weights stay ggml's) and
+    // --diffusion-products int8 a quantized weight, or a BF16 one where the family's routes send float weights to the wide
+    // route. The backend's kernels must take the shape.
+    bool int8rot_weight(ggml_backend_t backend, const void* rows, int type, std::int64_t K, std::int64_t N, int wide,
+                        tsg::Int8RotSource& source, bool& published)
+    {
+        published = type == GGML_TYPE_I8 && rows != nullptr && tsg::int8_rot_registered(rows, K, N, source);
+        if (!published)
+        {
+            if (wide < 0 || type < 0 || type >= GGML_TYPE_COUNT || !tsg::int8_rot_chosen(backend)) return false;
+            const ggml_type t = static_cast<ggml_type>(type);
+            if (!(ggml_is_quantized(t) || (t == GGML_TYPE_BF16 && (wide & 4) == 0))) return false;
+            source.type = type;
+            source.data = rows;
+        }
+        return tsg::int8_rot_takes(source.type, K, N) && tsg::int8_rot_shape(backend, K, N, 0);
+    }
+
+    // What int8rot_product reads: the weight's leaf and the bytes of its rows there, and the tensor whose rows are the
+    // tokens (x, or fc1's [gate | value] under x's SwiGLU).
+    struct Int8RotOperands
+    {
+        Leaf* leaf = nullptr;
+        std::size_t offset = 0;
+        ggml_tensor* tokens = nullptr;
+        bool swiglu = false;
+        tsg::Int8RotSource source;   // the rows' source: the stored weight, or published codes
+    };
+
+    // Whether a product w · x of a wide program runs in the rotated INT8 form (tsg_int8_rot.h) and what it reads:
+    // --diffusion-products int8 on a backend with the form's kernels; w a weight leaf, or whole rows of one, of a quantized
+    // type (a BF16 weight too where the family's routes send float weights to the wide route) and of whole tiles; x F32
+    // rows, or a SwiGLU of [gate | value] rows (the tokens' pass then reads it through the SwiGLU, and the GLU node and its
+    // F32 result leave the graph), of the route's width or more.
+    //
+    // A weight leaf of type I8 whose bytes are registered as published rotated rows (tsg::int8_rot_register_codes: a
+    // ComfyUI int8_convrot / W4A8 / W6A8 checkpoint's projection) is the form already: its products take it in any program
+    // and at any width, whatever the option says.
+    bool int8rot_operands(TsgGraph* g, ggml_tensor* w, ggml_tensor* x, Int8RotOperands& o)
+    {
+        if (w == nullptr || x == nullptr) return false;
+        ggml_backend_t backend = graph_backend(g);
+        if (w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w)) return false;
+        const std::int64_t K = w->ne[0], N = w->ne[1];
+        o.leaf = leaf_of(g, w->view_src != nullptr ? w->view_src : w);
+        if (o.leaf == nullptr || o.leaf->role != LEAF_WEIGHT || o.leaf->data == nullptr || o.leaf->host_only) return false;
+        o.offset = w->view_src != nullptr ? w->view_offs : 0;
+        const std::size_t row = ggml_row_size(w->type, K);
+        if (o.offset % row != 0 || o.offset + row * static_cast<std::size_t>(N) > o.leaf->bytes) return false;
+        const void* rows = static_cast<const char*>(o.leaf->data) + o.offset;
+        // A rank's graph of a ranked run executes no DiT offload nodes: its products run as stored there, and published
+        // rows have no product at all.
+        if (g->ranked) return false;
+        bool published = false;
+        const int wide = g->wide_token_products ? (g->wide_routes.float_weights_on_ggml ? 4 : 0) : -1;
+        if (!int8rot_weight(backend, rows, static_cast<int>(w->type), K, N, wide, o.source, published)) return false;
+        if (!tsg::int8_rot_shape(backend, K, N, x->ne[1])) return false;
+        o.tokens = x;
+        o.swiglu = false;
+        if (x->op == GGML_OP_GLU && ggml_get_glu_op(x) == GGML_GLU_OP_SWIGLU && x->src[1] == nullptr && x->src[0] != nullptr
+            && ggml_get_op_params_i32(x, 1) == 0 && x->src[0]->ne[0] == 2 * x->ne[0])
+        {
+            o.tokens = x->src[0];
+            o.swiglu = true;
+        }
+#if defined(TSG_GGML_USE_METAL)
+        // ggml_metal reads the SwiGLU in its rotation kernel: unrotated published rows' tokens are x itself there.
+        if (o.swiglu && published && o.source.group < 4 && g_backend_type == BACKEND_TYPE_METAL)
+        {
+            o.tokens = x;
+            o.swiglu = false;
+        }
+#endif
+        if (!dit_rows(o.tokens) || o.tokens->ne[0] != (o.swiglu ? 2 * K : K) || o.tokens->ne[1] != x->ne[1]) return false;
+        if (x->ne[2] != 1 || x->ne[3] != 1 || x->ne[1] > INT32_MAX) return false;
+        // A weight is in the form because it was made resident in it (TSGgml_GraphPreloadWideWeights: a block's projection,
+        // whose stored bytes are then not on the device; its products are the form's at any sequence length), never because
+        // a graph happens to multiply by it: a model that holds its weights as stored (no room for the rows beside a step's
+        // memory) keeps them so. Published rows have no other form and are made when first multiplied.
+        return published || tsg::int8_rot_held(backend, rows, K, N) != nullptr;
+    }
+
+    ggml_tensor* int8rot_tokens(TsgGraph* g, ggml_tensor* x, bool swiglu, int group)
+    {
+        ggml_tensor*& tokens = g->int8rot_tokens[std::make_tuple(static_cast<const ggml_tensor*>(x), swiglu ? 1 : 0, group)];
+        if (tokens == nullptr) tokens = tsg::h3_int8rot_tokens_node(g->ctx, x, group, swiglu);
+        return tokens;
+    }
+
+    // A wide program's product w · x in the rotated INT8 form (tsg_int8_rot.h; int8rot_operands says when): the weight's
+    // rotated rows, made once (here, or when the model's weights were preloaded) and kept on the device in the stored
+    // weight's place, times the tokens' codes, which every product of the same tokens shares (q, k and v). Null: the
+    // product as the backend runs the stored weight (also where the device had no room for the rows).
+    // The rotated rows of the weight int8rot_operands accepted, held by the graph; the leaf is then bound only for a reader of
+    // its stored bytes. Null where the device had no room for them.
+    const tsg::Int8Rot* int8rot_rows(TsgGraph* g, ggml_tensor* w, Int8RotOperands& o)
+    {
+        std::shared_ptr<const tsg::Int8Rot> weight;
+        {
+            ScopedRank scope(g->rank);   // a layer split's stages are recorded from one thread
+            weight = tsg::int8_rot_of(graph_backend(g), o.source.data, o.source, w->ne[0], w->ne[1]);
+        }
+        if (weight == nullptr) return nullptr;
+        g->int8rot_weights.push_back(weight);
+        o.leaf->packed = true;
+        return weight.get();
+    }
+
+    ggml_tensor* int8rot_product(TsgGraph* g, ggml_tensor* w, ggml_tensor* x)
+    {
+        Int8RotOperands o;
+        if (!int8rot_operands(g, w, x, o)) return nullptr;
+        const tsg::Int8Rot* weight = int8rot_rows(g, w, o);
+        if (weight == nullptr) return nullptr;
+        ggml_tensor* out = tsg::h3_int8rot_gemm_node(g->ctx, int8rot_tokens(g, o.tokens, o.swiglu, weight->group), weight, x->ne[1]);
+        g->dit_regions++;
+        g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1]);
+        return out;
     }
 
     // The host rows of a served region's segment table: the leaf (an input, or a weight with host bytes) holding I32 [3, n]
@@ -4976,6 +5148,31 @@ namespace
             int slots = 0;
             for (int b = 0; b < 3; b++) slots += (mask >> b) & 1;
             if (parts > 3 || mask < 0 || mask >= 8 || slots != parts) return false;
+            // The rotated INT8 form (int8rot_product): the base product from the weight's rotated rows, with the update unmerged
+            // in the same kernel (tsg::cuda_int8_rot_gemm_lora) where its ranks and slots are whole tiles; otherwise the
+            // region's ops run, the base product on the form and the update beside it.
+            if (Int8RotOperands rot; parts > 0 && int8rot_operands(g, w, x, rot))
+            {
+                const ggml_type ft = in[2]->type;
+                std::int64_t ranks[3] = { 0, 0, 0 };
+                bool whole = ft == GGML_TYPE_F16 || ft == GGML_TYPE_F32;
+                for (int i = 0; i < parts && whole; i++)
+                {
+                    const ggml_tensor *down = in[static_cast<std::size_t>(2 + 2 * i)], *up = in[static_cast<std::size_t>(3 + 2 * i)];
+                    whole = down->type == ft && up->type == ft && ggml_is_contiguous(down) && ggml_is_contiguous(up)
+                        && down->ne[0] == w->ne[0] && up->ne[0] == down->ne[1] && up->ne[1] == slotRows;
+                    ranks[i] = down->ne[1];
+                }
+                if (!whole || !tsg::cuda_int8_rot_lora_takes(w->ne[1], slotRows, static_cast<int>(mask), ranks, parts)) return false;
+                const tsg::Int8Rot* weight = int8rot_rows(g, w, rot);
+                if (weight == nullptr) return false;
+                std::vector<ggml_tensor*> lora{ rot.tokens };
+                for (int i = 2; i < ns; i++) lora.push_back(in[static_cast<std::size_t>(i)]);
+                results = { tsg::h3_int8rot_lora_node(ctx, int8rot_tokens(g, rot.tokens, rot.swiglu, weight->group), weight, x->ne[1],
+                                                       lora, static_cast<int>(mask), slotRows, rot.swiglu) };
+                g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1]);
+                return true;
+            }
             if (parts == 0 || !tsg::h3_lora_kcat_takes(w, x) || !ggml_is_contiguous(w) || x->nb[0] != sizeof(float) ||
                 w->ne[2] != 1 || w->ne[3] != 1)
                 return false;
@@ -5041,6 +5238,18 @@ namespace
             auto blocked = [](const ggml_tensor* t) {
                 return (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q6_K) && t->ne[0] % 256 == 0;
             };
+            // The rotated INT8 form (tsg_int8_rot.h): fc1 from the tokens' codes, fc2 from the codes of SwiGLU(fc1's
+            // [gate | value]), which the tokens' pass computes as it rounds (the GLU node leaves the graph).
+            if (ggml_tensor* gv = int8rot_product(g, gu, x))
+            {
+                if (b1 != nullptr) gv = ggml_add(ctx, gv, b1);
+                ggml_tensor* activated = ggml_swiglu(ctx, gv);
+                mm = int8rot_product(g, down, activated);
+                if (mm == nullptr) mm = tsg_mul_mat(ctx, down, activated);
+                if (b2 != nullptr) mm = ggml_add(ctx, mm, b2);
+                results = { mm };
+                return true;
+            }
             if (blocked(gu) && blocked(down))
             {
                 if (!tsg::h3_int8_swiglu_ffn_takes(gu, down, x)) return false;
@@ -5305,6 +5514,36 @@ namespace
             const char* e = std::getenv("TS_METAL_INT8_LORA");
             return e != nullptr && std::strcmp(e, "beside") == 0;
         }();
+        // The rotated INT8 form (int8rot_product): the base product from the weight's rotated rows, with the update unmerged
+        // in the same kernel (tsg::metal_int8_rot_gemm_lora) where its ranks and slots are whole tiles and x is plain rows;
+        // otherwise the region's ops run, the base product on the form and the update beside it.
+        if (Int8RotOperands rot; int8rot_operands(g, w, x, rot))
+        {
+            const int parts = (ns - 2) / 2;
+            const std::int64_t mask = ip[0], slotRows = ip[1] > 0 ? ip[1] : w->ne[1];
+            if (keepBeside || rot.swiglu || parts < 1 || parts > 3 || mask <= 0 || mask >= 8) return false;
+            std::int64_t ranks[3] = { 0, 0, 0 };
+            const ggml_type ft = node_at(g, s[2])->type;
+            bool whole = ft == GGML_TYPE_F16 || ft == GGML_TYPE_F32;
+            for (int i = 0; i < parts && whole; i++)
+            {
+                const ggml_tensor *down = node_at(g, s[2 + 2 * i]), *up = node_at(g, s[3 + 2 * i]);
+                whole = down->type == ft && up->type == ft && ggml_is_contiguous(down) && ggml_is_contiguous(up)
+                    && down->ne[0] == w->ne[0] && up->ne[0] == down->ne[1] && up->ne[1] == slotRows;
+                ranks[i] = down->ne[1];
+            }
+            if (!whole || !tsg::metal_int8_rot_lora_takes(x, w->ne[0], w->ne[1], slotRows, static_cast<int>(mask), ranks, parts))
+                return false;
+            const tsg::Int8Rot* weight = int8rot_rows(g, w, rot);
+            if (weight == nullptr) return false;
+            std::vector<ggml_tensor*> lora{ x };
+            for (int i = 2; i < ns; i++) lora.push_back(node_at(g, s[i]));
+            results = { tsg::h3_int8rot_lora_node(g->ctx, int8rot_tokens(g, x, false, weight->group), weight, x->ne[1], lora,
+                                                   static_cast<int>(mask), slotRows, false) };
+            g->dit_regions++;
+            g->widest_product_rows = std::max(g->widest_product_rows, x->ne[1]);
+            return true;
+        }
         if (tsg::metal_wide_int8_enabled(graph_backend(g)) && tsg::metal_wide_int8_takes(w, x, g->wide_routes.min_rows))
         {
             if (keepBeside) return false;
@@ -6994,6 +7233,18 @@ TSG_EXPORT int TSGgml_PackedInt4Copies(std::int64_t* bytes)
     return copies;
 }
 
+/// Diagnostics: the rotated INT8 copies of weights the process holds (tsg_int8_rot.h); their device bytes in `bytes` and the
+/// seconds making them took in `seconds` (both nullable).
+TSG_EXPORT int TSGgml_Int8RotCopies(std::int64_t* bytes, double* seconds)
+{
+    std::int64_t held = 0;
+    double took = 0.0;
+    const int copies = tsg::int8_rot_census(held, took);
+    if (bytes != nullptr) *bytes = held;
+    if (seconds != nullptr) *seconds = took;
+    return copies;
+}
+
 // The FP4 types whose products quantize their activations to 8 bits (GraphProgram.Q8Nvfp4Activations: bit 1, NVFP4;
 // GraphProgram.Q8Mxfp4Activations: bit 2, MXFP4), set before the graph's first node: build() asks ggml for GGML_PREC_Q8
 // activations on every product of a matrix of those types. 0 asks for none.
@@ -7031,14 +7282,67 @@ static_assert(sizeof(TSGgmlPreloadWeight) == 56, "TSGgmlPreloadWeight must match
 // a WEIGHT leaf of the same host bytes binds (try_bind_cached_tensor), so the first graph that reads them uploads nothing.
 // A weight the device cache does not take (a zero-copy host wrap) is left to the graph's binding. `uploaded` (nullable)
 // receives how many were copied now. 1 on success, 0 with the error set.
-TSG_EXPORT int TSGgml_GraphPreloadWeights(const TSGgmlPreloadWeight* items, int count, const char* tag, int* uploaded)
+//
+// `wide` (-1: none): the weights are a wide program's projections (GraphProgram.WideTokenProducts), `wide` its routes' flag
+// word (bit 2: float weights stay ggml's). Where --diffusion-products int8 runs their products in the rotated INT8 form
+// (tsg_int8_rot.h) the rotated rows are made now, once, and the stored bytes are not kept on the device (a weight a narrower
+// product still reads as stored is bound by that graph); `rotated` (nullable) receives how many were. Published rotated rows
+// (an I8 weight registered with tsg::int8_rot_register_codes) go to the device as the form whatever `wide` says.
+static int preload_weights(const TSGgmlPreloadWeight* items, int count, const char* tag, int* uploaded, int wide, int* rotated)
 {
     try
     {
         if (uploaded != nullptr) *uploaded = 0;
+        if (rotated != nullptr) *rotated = 0;
         if (count < 0 || (count > 0 && items == nullptr)) throw std::runtime_error("graph builder: bad weight preload list");
         if (!ensure_backend()) return 0;
         if (count == 0) { clear_last_error(); return 1; }
+        // The weights the rotated INT8 form takes: its copies are made here, together (their stored bytes go through the
+        // batched uploader into transient device memory and are converted there), and nothing of theirs is uploaded below.
+        std::vector<char> formed(static_cast<std::size_t>(count), 0);
+        {
+            std::vector<tsg::Int8RotBatchItem> batch;
+            std::vector<int> index;
+            for (int i = 0; i < count; i++)
+            {
+                const TSGgmlPreloadWeight& w = items[i];
+                if (w.data == nullptr || w.nd != 2 || w.type < 0 || w.type >= GGML_TYPE_COUNT) continue;
+                tsg::Int8RotBatchItem item;
+                bool published = false;
+                if (!int8rot_weight(g_backend, w.data, w.type, w.ne[0], w.ne[1], wide, item.source, published)) continue;
+                item.key = w.data;
+                item.K = w.ne[0];
+                item.N = w.ne[1];
+                batch.push_back(item);
+                index.push_back(i);
+            }
+            if (!batch.empty())
+            {
+                struct Span { ggml_tensor* t; const void* data; std::size_t bytes; };
+                const auto upload = [](void* context, ggml_tensor* const* tensors, const void* const* data, const std::size_t* bytes,
+                                       std::size_t n) {
+                    std::vector<Span> spans;
+                    spans.reserve(n);
+                    for (std::size_t i = 0; i < n; i++) spans.push_back({ tensors[i], data[i], bytes[i] });
+                    tsg::h3_upload_weights(static_cast<const char*>(context), spans);
+                };
+                std::int64_t bytes0 = 0, bytes1 = 0;
+                double seconds0 = 0.0, seconds1 = 0.0;
+                const int held0 = tsg::int8_rot_census(bytes0, seconds0);
+                std::vector<char> made(batch.size(), 0);
+                host_read_barrier();
+                tsg::int8_rot_make_batch(g_backend, batch.data(), batch.size(), upload,
+                                         const_cast<char*>(tag != nullptr ? tag : "graph builder/preload"), made.data());
+                int n = 0;
+                for (std::size_t i = 0; i < batch.size(); i++)
+                    if (made[i]) { formed[static_cast<std::size_t>(index[i])] = 1; n++; }
+                if (rotated != nullptr) *rotated = n;
+                const int held1 = tsg::int8_rot_census(bytes1, seconds1);
+                if (held1 > held0)
+                    std::fprintf(stderr, "[diffusion-products] int8: %d projections held as rotated INT8 rows (%.2f GiB), made in %.2f s\n",
+                                 held1 - held0, static_cast<double>(bytes1 - bytes0) / (1024.0 * 1024.0 * 1024.0), seconds1 - seconds0);
+            }
+        }
         ggml_init_params params{};
         params.mem_size = ggml_tensor_overhead() * static_cast<std::size_t>(count) + 1024;
         params.no_alloc = true;
@@ -7052,6 +7356,7 @@ TSG_EXPORT int TSGgml_GraphPreloadWeights(const TSGgmlPreloadWeight* items, int 
         for (int i = 0; i < count; i++)
         {
             const TSGgmlPreloadWeight& w = items[i];
+            if (formed[static_cast<std::size_t>(i)]) continue;
             if (w.data == nullptr || w.nd < 1 || w.nd > 4 || w.type < 0 || w.type >= GGML_TYPE_COUNT)
                 throw std::runtime_error("graph builder: preload weight " + std::to_string(i) + " is not a weight");
             ggml_tensor* t = ggml_new_tensor(ctx.value, static_cast<ggml_type>(w.type), w.nd, w.ne);
@@ -7093,6 +7398,57 @@ TSG_EXPORT int TSGgml_GraphPreloadWeights(const TSGgmlPreloadWeight* items, int 
         set_last_error(ex.what());
         return 0;
     }
+}
+
+TSG_EXPORT int TSGgml_GraphPreloadWeights(const TSGgmlPreloadWeight* items, int count, const char* tag, int* uploaded)
+{
+    return preload_weights(items, count, tag, uploaded, -1, nullptr);
+}
+
+// TSGgml_GraphPreloadWeights for a wide program's projections (see preload_weights): `flags` is the program's routes' flag
+// word (TSGgml_GraphWideTokenRoutes; 0: MiniMax-H3's routes).
+TSG_EXPORT int TSGgml_GraphPreloadWideWeights(const TSGgmlPreloadWeight* items, int count, const char* tag, int flags, int* uploaded,
+                                              int* rotated)
+{
+    return preload_weights(items, count, tag, uploaded, flags < 0 ? 0 : flags, rotated);
+}
+
+/// The device bytes a wide program's projection [k, n] of ggml `type` (host bytes `data`; `flags` its routes' flag word)
+/// takes in the rotated INT8 form on the initialized backend, or 0 where it is held as stored: what a residency plan counts
+/// for it instead of its stored bytes.
+TSG_EXPORT std::int64_t TSGgml_Int8RotFormBytes(const void* data, int type, std::int64_t k, std::int64_t n, int flags)
+{
+    if (g_backend == nullptr || k <= 0 || n <= 0) return 0;
+    tsg::Int8RotSource source;
+    bool published = false;
+    if (!int8rot_weight(g_backend, data, type, k, n, flags < 0 ? 0 : flags, source, published)) return 0;
+    return (k * n + 63) / 64 * 64 + n * 4;
+}
+
+/// Whether the initialized backend has the rotated INT8 form's kernels (tsg_int8_rot.h): ggml_cuda on sm_80 or newer,
+/// ggml_metal where the Metal 4 tensor API runs, the CPU backend's reference.
+TSG_EXPORT int TSGgml_Int8RotAvailable()
+{
+    return g_backend != nullptr && tsg::int8_rot_available(g_backend) ? 1 : 0;
+}
+
+/// Published rotated INT8 rows (tsg::int8_rot_register_codes): `codes` [N, K] int8, the host bytes an I8 weight leaf binds,
+/// with a scale a row and the rotation's block. 1, or 0 for bad arguments.
+TSG_EXPORT int TSGgml_Int8RotRegisterCodes(const void* codes, const float* scales, int group, std::int64_t k, std::int64_t n)
+{
+    if (codes == nullptr || scales == nullptr || k <= 0 || n <= 0 || (group != 1 && group != 4 && group != 16 && group != 64 && group != 256)
+        || k % group != 0)
+    {
+        set_last_error("int8 rows: bad registration (codes, scales, a block of 1, 4, 16, 64 or 256 that divides K)");
+        return 0;
+    }
+    tsg::int8_rot_register_codes(codes, scales, group, k, n);
+    return 1;
+}
+
+TSG_EXPORT void TSGgml_Int8RotUnregisterCodes(const void* codes)
+{
+    tsg::int8_rot_unregister_codes(codes);
 }
 
 // Run the graph: build and bind it on the first run, then upload this run's inputs (and the

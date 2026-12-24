@@ -181,10 +181,11 @@ public sealed class MetalWideInt8Tests(ITestOutputHelper output)
     /// <summary>
     /// MiniMax-H3-Image's denoiser over a thousand rows (<see cref="MiniMaxH3ImageGoldens.Request.Wide"/>): with the route on,
     /// each block's qkv, out, fc1 and fc2 run on it (the token refiner's products have the text's rows only and stay ggml's),
-    /// none is declined, the weights' rows are kept within the budget and go with the request, and the velocities are the
-    /// default's to int8 rounding. The default products are the same bytes before and after a denoiser ran the route. On
-    /// ggml_cuda the route is CUDA's (<see cref="GgmlCudaInt8"/>: Q4_K and BF16 weights take it, a Q8_0 one stays on MMQ; it
-    /// keeps no counters). Where the route does not run (ggml_cpu), choosing it changes nothing.
+    /// none is declined, the weights are held as rotated INT8 rows made once when the denoiser becomes resident
+    /// (<see cref="GgmlInt8Rot"/>) and go with it, and the velocities are the default's to int8 rounding. The default products
+    /// are the same bytes before and after a denoiser ran the route. On ggml_cuda the kernels are CUDA's (the choice is
+    /// <see cref="GgmlCudaInt8"/>'s seam; Q4_K, Q8_0 and BF16 weights all take the form; it keeps no counters). Where the
+    /// route does not run (ggml_cpu), choosing it changes nothing.
     /// </summary>
     [PinnedGgmlServesFact(MiniMaxH3ImageFamily.ArchitectureId)]
     public void TheDenoisersWideProductsTakeTheRouteAndTheDefaultIsUnchanged()
@@ -200,30 +201,39 @@ public sealed class MetalWideInt8Tests(ITestOutputHelper output)
                 (before, _) = MiniMaxH3ImageGoldens.Run(family, plain, rq, steps: 2);
 
             // ggml_metal's route counts what it did; ggml_cuda's is switched by its own seam; elsewhere neither exists.
+            // With the choice the blocks' projections are held as rotated INT8 rows (tsg_int8_rot.h): every K-quant and BF16
+            // one, Q8_0 too on ggml_cuda (the route that rounded stored rows left Q8_0 on MMQ there).
             bool metal = backend == BackendType.GgmlMetal, cuda = backend == BackendType.GgmlCuda;
             int previous = metal ? GgmlWideInt8.OverrideForTests(1) : cuda ? GgmlCudaInt8.OverrideForTests(1) : -1;
             GgmlWideInt8.Status start = metal ? GgmlWideInt8.Read() : default;
-            bool runs = metal ? start.Runs : cuda && format != MiniMaxH3ImageFixture.Q8_0;
+            bool runs = metal ? start.Runs : cuda;
+            int held = runs ? GgmlInt8Rot.Held().Copies : 0;
             try
             {
-                using var routed = new MiniMaxH3ImageDenoiser(fx.DitPath, backend);
-                if (metal) Assert.Equal(runs, routed.Int8Products);
-                (int8, _) = MiniMaxH3ImageGoldens.Run(family, routed, rq, steps: 2);
-                GgmlWideInt8.Status end = metal ? GgmlWideInt8.Read() : default;
-                if (runs && metal)
+                using (var routed = new MiniMaxH3ImageDenoiser(fx.DitPath, backend))
                 {
-                    // Two steps of 2 blocks x 4 projections; the rows made once a weight (the budget keeps them all here).
-                    Assert.Equal(2 * MiniMaxH3ImageFixture.Blocks * 4, end.Products - start.Products);
-                    Assert.Equal(MiniMaxH3ImageFixture.Blocks * 4, end.Prepared - start.Prepared);
-                    Assert.Equal(0, end.MadeEachTime - start.MadeEachTime);
-                    Assert.Equal(0, end.Declined - start.Declined);
-                    Assert.True(end.KeptBytes > 0 && end.KeptBytes <= end.KeepBudget, $"kept {end.KeptBytes} of {end.KeepBudget}");
-                    Assert.True(routed.Int8CodeBytes() > 0);
-                    routed.FinishRequest();   // the request's rows go with it
-                    Assert.Equal(0, GgmlWideInt8.Read().KeptBytes);
+                    if (metal) Assert.Equal(runs, routed.Int8Products);
+                    (int8, _) = MiniMaxH3ImageGoldens.Run(family, routed, rq, steps: 2);
+                    GgmlWideInt8.Status end = metal ? GgmlWideInt8.Read() : default;
+                    // The rows are made once a weight, when the denoiser becomes resident: 2 blocks x 4 projections.
+                    if (runs) Assert.Equal(held + MiniMaxH3ImageFixture.Blocks * 4, GgmlInt8Rot.Held().Copies);
+                    if (runs && metal)
+                    {
+                        // Two steps of 2 blocks x 4 products on the int8 kernels; none of the weights' rows is made by the
+                        // route that rounds stored rows (measured: Prepared 0 where it had been 8), so it keeps none either.
+                        Assert.Equal(2 * MiniMaxH3ImageFixture.Blocks * 4, end.Products - start.Products);
+                        Assert.Equal(0, end.Prepared - start.Prepared);
+                        Assert.Equal(0, end.MadeEachTime - start.MadeEachTime);
+                        Assert.Equal(0, end.Declined - start.Declined);
+                        Assert.Equal(0, end.KeptBytes);
+                        routed.FinishRequest();
+                        Assert.Equal(0, GgmlWideInt8.Read().KeptBytes);
+                    }
+                    else if (metal)
+                        Assert.Equal(start.Products, end.Products);
                 }
-                else if (metal)
-                    Assert.Equal(start.Products, end.Products);
+                // The rows go with the denoiser's weights.
+                if (runs) Assert.Equal(held, GgmlInt8Rot.Held().Copies);
             }
             finally
             {

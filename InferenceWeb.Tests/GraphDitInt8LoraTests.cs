@@ -19,11 +19,12 @@ namespace InferenceWeb.Tests;
 
 /// <summary>
 /// <c>--diffusion-products int8</c>: a LoraLinear region of a WideTokenProducts program runs as one product whose update stays
-/// unmerged in the int8 kernel (ggml_cuda: tsg_cuda_lora_gemm_bf16's int8_lora_gemm; ggml_metal: tsg_w8a8_lora), the same
-/// algorithm on both backends: the base product exactly as the int8 route computes it, the update from BF16 activations and
-/// factors with its shrink rounded to BF16, accumulated in F32 onto the scaled product. The region is one node (the plan says
-/// so); with zero ups the lowered product is the weight's own int8 product bit for bit; with real ones the difference from
-/// it is the update, to BF16 rounding.
+/// unmerged in the int8 kernel (ggml_cuda: tsg_cuda_int8_rot.cu's cuda_int8_rot_gemm_lora; ggml_metal: tsg_w8a8_lora through
+/// metal_int8_rot_gemm_lora), the same algorithm on both backends: the base product exactly as the rotated INT8 form computes
+/// it (the weight's rotated rows, the tokens' rotated codes), the update from the unrotated BF16 activations and factors with
+/// its shrink rounded to BF16, accumulated in F32 onto the scaled product. The region is one node (the plan says so); with
+/// zero ups the lowered product is the weight's own int8 product bit for bit; with real ones the difference from it is the
+/// update, to BF16 rounding.
 /// </summary>
 public sealed class GraphDitInt8LoraTests(ITestOutputHelper output)
 {
@@ -63,17 +64,29 @@ public sealed class GraphDitInt8LoraTests(ITestOutputHelper output)
             return node;
         }
 
-        public int Weight(int format, Array raw, long bytes, params long[] ne)
+        private sealed record Resident(int Format, long Ne0, long Ne1, long Ne2, IntPtr Data, long Bytes) : IGraphWeight
+        {
+            public IntPtr CacheKey => Data;
+        }
+        private readonly List<IGraphWeight> _wide = new();
+
+        /// <param name="wide">Made resident as a denoiser makes a block's projection (<see cref="IGraphExecutor.PreloadWide"/>):
+        /// held as rotated INT8 rows where the executor does so.</param>
+        public int Weight(int format, Array raw, long bytes, bool wide, params long[] ne)
         {
             IntPtr data = Pin(raw);
             _weights.Add(data);
+            if (wide) _wide.Add(new Resident(format, ne[0], ne[1], 1, data, bytes));
             return G.Leaf(GraphLeafRole.Weight, format, ne, data, bytes);
         }
+
+        public int Weight(int format, Array raw, long bytes, params long[] ne) => Weight(format, raw, bytes, false, ne);
 
         public float[] Run(int outputNode, long count, out int lowered)
         {
             G.Output(outputNode, count);
             GgmlBasicOps.EnsureBackendAvailable(_backend);
+            if (_wide.Count > 0) GgmlGraphExecutor.For(_backend).PreloadWide(_wide, "tests/int8-lora", null);
             using IGraphPlan plan = GgmlGraphExecutor.For(_backend).Compile(G.ToProgram(replayable: true, reorder: false));
             // ggml_cuda serves the region as a fused node of its DiT offload; ggml_metal lowers it (the plans count them apart).
             lowered = _backend == GgmlBackendType.Cuda ? GgmlGraphExecutor.ServedRegions(plan) : GgmlGraphExecutor.LoweredRegions(plan);
@@ -109,7 +122,15 @@ public sealed class GraphDitInt8LoraTests(ITestOutputHelper output)
     [GgmlFact(BackendType.GgmlMetal)]
     public void OnGgmlMetalTheUpdateRunsUnmergedInTheInt8Product() => Check(GgmlBackendType.Metal);
 
-    private void Check(GgmlBackendType backend)
+    /// <summary>The same with the base weight made resident as a block's projection is: it is held as rotated INT8 rows, the
+    /// base product is the rotated form's, and the update is added unmerged by that product's kernel.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void OnGgmlCudaTheUpdateRunsUnmergedInTheRotatedProduct() => Check(GgmlBackendType.Cuda, rotated: true);
+
+    [GgmlFact(BackendType.GgmlMetal)]
+    public void OnGgmlMetalTheUpdateRunsUnmergedInTheRotatedProduct() => Check(GgmlBackendType.Metal, rotated: true);
+
+    private void Check(GgmlBackendType backend, bool rotated = false)
     {
         int previous = backend == GgmlBackendType.Metal ? GgmlWideInt8.OverrideForTests(1) : GgmlCudaInt8.OverrideForTests(1);
         try
@@ -131,7 +152,7 @@ public sealed class GraphDitInt8LoraTests(ITestOutputHelper output)
             int Emit(Program p, bool zeroUps)
             {
                 int xi = p.Input(x, In, Rows);
-                int w = p.Weight(GraphFormat.BF16, wq, wq.Length * 2L, In, Out);
+                int w = p.Weight(GraphFormat.BF16, wq, wq.Length * 2L, rotated, In, Out);
                 var parts = new List<GraphDitRegions.LoraPart>();
                 for (int s = 0; s < slots; s++)
                 {
@@ -149,11 +170,21 @@ public sealed class GraphDitInt8LoraTests(ITestOutputHelper output)
             using (var p = new Program(backend))
             {
                 int xi = p.Input(x, In, Rows);
-                int w = p.Weight(GraphFormat.BF16, wq, wq.Length * 2L, In, Out);
+                int w = p.Weight(GraphFormat.BF16, wq, wq.Length * 2L, rotated, In, Out);
                 plain = p.Run(p.G.Op(GraphOp.MulMat, w, xi), (long)Out * Rows, out _);
             }
             Assert.Equal(1, countZero);
             Assert.Equal(1, countReal);
+            if (rotated)
+            {
+                // The base product is the rotated form's: not the product of rows rounded against their raw peaks.
+                int held = GgmlInt8Rot.Held().Copies;
+                using var q = new Program(backend);
+                float[] unrotated = q.Run(q.G.Op(GraphOp.MulMat, q.Weight(GraphFormat.BF16, wq, wq.Length * 2L, In, Out), q.Input(x, In, Rows)),
+                    (long)Out * Rows, out _);
+                Assert.Equal(held, GgmlInt8Rot.Held().Copies);
+                Assert.NotEqual(unrotated, plain);
+            }
             int differ = Enumerable.Range(0, plain.Length).Count(i => BitConverter.SingleToInt32Bits(plain[i]) != BitConverter.SingleToInt32Bits(zero[i]));
             Assert.True(differ == 0, $"{differ} of {plain.Length} values differ from the weight's own int8 product");
 

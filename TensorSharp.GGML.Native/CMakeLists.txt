@@ -440,6 +440,7 @@ set(TSG_GGMLOPS_SOURCES
     ggml_ops_graph_builder.cpp
     ggml_ops_cpu_graph.cpp
     tsg_int4_groups.cpp
+    tsg_int8_rot.cpp
     ggml_ops_cpu_products.cpp
     ggml_ops_muse_spark.cpp
     ggml_ops_minimax_m3_vision.cpp
@@ -633,6 +634,9 @@ if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q6_greedy_screen.cu)
     # MiniMax-H3's wide Q4_K projections on cuBLAS BF16 (tsg_cuda_q4k_gemm.cu).
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_q4k_gemm.cu)
+    # --diffusion-products int8: rotated INT8 weights made on the device, the tokens' rotation and rounding, the int8
+    # tensor-core product (tsg_cuda_int8_rot.h).
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_int8_rot.cu)
     # MiniMax-H3's fused DiT stages: attention prep, modulation, gated residual (tsg_cuda_h3_fused.cu).
     list(APPEND TSG_GGMLOPS_SOURCES tsg_cuda_h3_fused.cu)
     # Wan / Qwen-Image VAE convolutions on cuDNN (see tsg_cuda_cudnn_conv.cu).

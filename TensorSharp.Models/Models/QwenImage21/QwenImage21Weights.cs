@@ -8,6 +8,10 @@
 // The tensors of a Qwen-Image-2.1 diffusion transformer GGUF as graph leaves: every projection keyed by its bytes in the
 // file's mapping (in the file's own format, so a GGML backend's device copy is the quantized weight), the per-head and
 // text norms as F32 vectors. The dimensions come from the tensors, so a small synthetic transformer loads the same way.
+//
+// A quantized ComfyUI release (qwen_image_2.1_int8_convrot.safetensors and its Turbo twin) is read the same way through
+// MiniMaxH3WeightFile: its block projections are rotated INT8 rows, exposed as I8 leaves and registered with the GGML
+// backend so that their products run as the int8 form (the arithmetic of --diffusion-products int8, with the file's rows).
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -59,8 +63,11 @@ namespace TensorSharp.Models.QwenImage21
         internal const float Eps = 1e-6f;
 
         private readonly GgufFile _gguf;
+        private readonly MiniMaxH3.MiniMaxH3WeightFile _file;   // a safetensors release (null for a GGUF)
+        private readonly IReadOnlyDictionary<string, GgufTensorInfo> _tensors;
         private readonly bool _ownsFile;
         private readonly List<IntPtr> _owned = new();
+        private readonly List<IntPtr> _rotatedRows = new();
         private readonly List<QwenImage21Weight> _all = new();
         private readonly Dictionary<string, QwenImage21Weight> _vectors = new(StringComparer.Ordinal);
         private bool _disposed;
@@ -72,13 +79,48 @@ namespace TensorSharp.Models.QwenImage21
 
         /// <param name="name">The file's name, for refusals.</param>
         public QwenImage21Weights(GgufFile gguf, bool ownsFile, string name)
+            : this(gguf ?? throw new ArgumentNullException(nameof(gguf)), null, ownsFile, name, BackendType.GgmlCpu)
         {
-            _gguf = gguf ?? throw new ArgumentNullException(nameof(gguf));
+        }
+
+        /// <summary>The transformer in a safetensors release (a quantized ComfyUI file: its projections' rotated INT8 rows are
+        /// registered with <paramref name="backend"/>'s GGML executor, which must run them).</summary>
+        public QwenImage21Weights(MiniMaxH3.MiniMaxH3WeightFile file, bool ownsFile, BackendType backend)
+            : this(null, file ?? throw new ArgumentNullException(nameof(file)), ownsFile, Path.GetFileName(file.Path), backend)
+        {
+        }
+
+        private QwenImage21Weights(GgufFile gguf, MiniMaxH3.MiniMaxH3WeightFile file, bool ownsFile, string name, BackendType backend)
+        {
+            _gguf = gguf ?? file.Gguf;
+            _file = _gguf == null ? file : null;
+            _tensors = _gguf != null ? (IReadOnlyDictionary<string, GgufTensorInfo>)_gguf.Tensors : file.Tensors;
             _ownsFile = ownsFile;
+            _ownedFile = file;
             try
             {
-                Prefix = gguf.Tensors.ContainsKey("img_in.weight") ? "" : "model.diffusion_model.";
-                if (!gguf.Tensors.ContainsKey(Prefix + "txt_in.text_norm.weight"))
+                if (_file != null && _file.RotatedInt8.Count > 0)
+                {
+                    bool runs = backend switch
+                    {
+                        BackendType.GgmlCuda => TensorSharp.GGML.GgmlInt8Rot.RunsPublishedRows(TensorSharp.GGML.GgmlBackendType.Cuda),
+                        BackendType.GgmlMetal => TensorSharp.GGML.GgmlInt8Rot.RunsPublishedRows(TensorSharp.GGML.GgmlBackendType.Metal),
+                        BackendType.GgmlCpu => TensorSharp.GGML.GgmlInt8Rot.RunsPublishedRows(TensorSharp.GGML.GgmlBackendType.Cpu),
+                        _ => false,
+                    };
+                    if (!runs)
+                        throw new ModelLoadRefusedException(
+                            $"'{name}' is an INT8 release (rotated INT8 rows): it runs on --backend ggml_cuda (an sm_80 GPU or newer), " +
+                            "ggml_metal (a GPU with the Metal 4 tensor API: M5-class) and ggml_cpu (slowly), not on " +
+                            $"--backend {Architecture.BackendNames.OptionName(backend)} here. Use a Qwen-Image-2.1 GGUF.");
+                    foreach (RotatedInt8Weight rows in _file.RotatedInt8.Values)
+                    {
+                        TensorSharp.GGML.GgmlInt8Rot.RegisterCodes(rows.Codes, rows.Scales, rows.Group, rows.In, rows.Out);
+                        _rotatedRows.Add(rows.Codes);
+                    }
+                }
+                Prefix = _tensors.ContainsKey("img_in.weight") ? "" : "model.diffusion_model.";
+                if (!_tensors.ContainsKey(Prefix + "txt_in.text_norm.weight"))
                     throw new ModelLoadRefusedException(
                         $"'{name}' is not a Qwen-Image-2.1 diffusion transformer (no txt_in.text_norm.weight tensor). " +
                         "Earlier Qwen-Image / Qwen-Image-Edit checkpoints such as Qwen-Image-Edit-2511 are no longer supported; " +
@@ -92,7 +134,7 @@ namespace TensorSharp.Models.QwenImage21
                     throw new NotSupportedException($"Qwen-Image-2.1 requires an even head width that divides the hidden width {Dim}, not {HeadDim}.");
                 Heads = Dim / HeadDim;
                 int layers = 0;
-                while (gguf.Tensors.ContainsKey($"{Prefix}transformer_blocks.{layers}.attn.to_q.weight")) layers++;
+                while (_tensors.ContainsKey($"{Prefix}transformer_blocks.{layers}.attn.to_q.weight")) layers++;
                 Layers = layers;
                 Ff = checked((int)Info("transformer_blocks.0.img_mlp.out.weight", 2).Shape[0]);
 
@@ -109,7 +151,7 @@ namespace TensorSharp.Models.QwenImage21
                 for (int i = 0; i < Layers; i++)
                 {
                     string p = $"transformer_blocks.{i}.";
-                    bool fused = gguf.Tensors.ContainsKey(Prefix + p + "img_mlp.gate_up.weight");
+                    bool fused = _tensors.ContainsKey(Prefix + p + "img_mlp.gate_up.weight");
                     Blocks[i] = new QwenImage21Block
                     {
                         Q = Weight(p + "attn.to_q.weight", Dim, Dim),
@@ -131,7 +173,36 @@ namespace TensorSharp.Models.QwenImage21
             }
         }
 
+        /// <summary>The GGUF, or null when the weights are a safetensors release.</summary>
         public GgufFile Gguf => _gguf;
+
+        private readonly MiniMaxH3.MiniMaxH3WeightFile _ownedFile;
+
+        /// <summary>Whether the file's projections are published rotated INT8 rows (a quantized ComfyUI release).</summary>
+        public bool RotatedInt8 => _rotatedRows.Count > 0;
+
+        private long ByteCount(GgufTensorInfo info)
+        {
+            if (_gguf != null) return _gguf.GetTensorByteCount(info);
+            long elements = 1;
+            foreach (ulong d in info.Shape) elements *= (long)d;
+            return elements / GgufFile.GetBlockSize(info.Type) * GgufFile.GetTypeSize(info.Type);
+        }
+
+        private bool TryPointer(GgufTensorInfo info, out IntPtr ptr) =>
+            _gguf != null ? _gguf.TryGetTensorDataPointer(info, out ptr) : _file.TryGetTensorDataPointer(info, out ptr);
+
+        private unsafe void ReadTo(GgufTensorInfo info, IntPtr dest, long bytes)
+        {
+            if (_gguf != null)
+            {
+                _gguf.ReadTensorDataToNative(info, dest, bytes);
+                return;
+            }
+            if (!_file.TryGetTensorDataPointer(info, out IntPtr src))
+                throw new InvalidOperationException($"could not map '{info.Name}'.");
+            Buffer.MemoryCopy((void*)src, (void*)dest, bytes, bytes);
+        }
 
         /// <summary>The tensor-name prefix of the file ("" or ComfyUI's "model.diffusion_model.").</summary>
         public string Prefix { get; }
@@ -208,7 +279,7 @@ namespace TensorSharp.Models.QwenImage21
 
         private GgufTensorInfo Info(string name, int rank)
         {
-            if (!_gguf.Tensors.TryGetValue(Prefix + name, out GgufTensorInfo info) || (rank > 0 && info.Shape.Length != rank))
+            if (!_tensors.TryGetValue(Prefix + name, out GgufTensorInfo info) || (rank > 0 && info.Shape.Length != rank))
                 throw new NotSupportedException($"Qwen-Image-2.1 requires {Prefix + name}.");
             return info;
         }
@@ -216,15 +287,15 @@ namespace TensorSharp.Models.QwenImage21
         private QwenImage21Weight Weight(string name, long input, long output)
         {
             string full = Prefix + name;
-            if (!_gguf.Tensors.TryGetValue(full, out GgufTensorInfo info) || info.Shape.Length != 2 ||
+            if (!_tensors.TryGetValue(full, out GgufTensorInfo info) || info.Shape.Length != 2 ||
                 (long)info.Shape[0] != input || (long)info.Shape[1] != output)
                 throw new NotSupportedException($"Qwen-Image-2.1 requires {full} with GGUF shape [{input},{output}].");
-            long bytes = _gguf.GetTensorByteCount(info);
-            if (!_gguf.TryGetTensorDataPointer(info, out IntPtr ptr))
+            long bytes = ByteCount(info);
+            if (!TryPointer(info, out IntPtr ptr))
             {
                 ptr = QuantizedWeight.AllocateBuffer(bytes);
                 _owned.Add(ptr);
-                _gguf.ReadTensorDataToNative(info, ptr, bytes);
+                ReadTo(info, ptr, bytes);
             }
             var w = new QwenImage21Weight((int)info.Type, input, output, ptr, bytes);
             _all.Add(w);
@@ -236,18 +307,18 @@ namespace TensorSharp.Models.QwenImage21
         {
             string full = Prefix + name;
             if (_vectors.TryGetValue(full, out QwenImage21Weight known)) return known;
-            if (!_gguf.Tensors.TryGetValue(full, out GgufTensorInfo info) || info.NumElements != count)
+            if (!_tensors.TryGetValue(full, out GgufTensorInfo info) || info.NumElements != count)
                 throw new NotSupportedException($"Qwen-Image-2.1 requires {full} with {count} elements.");
             IntPtr ptr;
-            if (info.Type != GgmlTensorType.F32 || !_gguf.TryGetTensorDataPointer(info, out ptr))
+            if (info.Type != GgmlTensorType.F32 || !TryPointer(info, out ptr))
             {
                 ptr = QuantizedWeight.AllocateBuffer((long)count * sizeof(float));
                 _owned.Add(ptr);
-                long bytes = _gguf.GetTensorByteCount(info);
+                long bytes = ByteCount(info);
                 IntPtr source = QuantizedWeight.AllocateBuffer(bytes);
                 try
                 {
-                    _gguf.ReadTensorDataToNative(info, source, bytes);
+                    ReadTo(info, source, bytes);
                     // Managed dequantization: exact for the norms' formats (F32, F16, BF16), and no native call on the cpu backend.
                     ManagedQuantizedOps.DequantizeToFloat32Native((int)info.Type, source, ptr, count);
                 }
@@ -266,9 +337,15 @@ namespace TensorSharp.Models.QwenImage21
         {
             if (_disposed) return;
             _disposed = true;
+            foreach (IntPtr rows in _rotatedRows) TensorSharp.GGML.GgmlInt8Rot.UnregisterCodes(rows);
+            _rotatedRows.Clear();
             foreach (IntPtr p in _owned) QuantizedWeight.FreeBuffer(p);
             _owned.Clear();
-            if (_ownsFile) _gguf.Dispose();
+            if (_ownsFile)
+            {
+                if (_ownedFile != null) _ownedFile.Dispose();
+                else _gguf?.Dispose();
+            }
         }
     }
 }

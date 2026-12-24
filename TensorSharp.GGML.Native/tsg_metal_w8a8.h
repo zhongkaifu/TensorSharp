@@ -61,6 +61,30 @@ bool metal_wide_int8_lora_takes(const ggml_tensor* w, const ggml_tensor* x, std:
 // encodes a product.
 bool metal_wide_int8_lora_run(ggml_backend* backend, ggml_tensor* node, int mask, std::int64_t slot_rows, bool wait);
 
+// ---- the rotated INT8 weight form (tsg_int8_rot.h) on ggml_metal: the DiT offload's H3_FUSED_I8ROT_* nodes ----
+struct Int8Rot;
+
+// The tensor-API kernels compile on this backend's device (whatever the option says).
+bool metal_int8_rot_available(ggml_backend* backend);
+
+// The shapes the kernels take: K whole 128-deep steps, N whole 64-wide column tiles, at least 64 tokens.
+bool metal_int8_rot_shape(std::int64_t K, std::int64_t N, std::int64_t T);
+
+// Encodes H3_FUSED_I8ROT_TOKENS (src[0]: F32 rows of K, or 2K with swiglu; the node: codes [T, K] then the tokens' peaks)
+// and H3_FUSED_I8ROT_GEMM (src[0]: a tokens node; `weight`: the rotated rows) on the backend's queue, as
+// metal_wide_int8_run encodes a product; metal_wide_int8_finish waits for them.
+bool metal_int8_rot_tokens(ggml_backend* backend, ggml_tensor* node, int group, bool swiglu, bool wait);
+bool metal_int8_rot_gemm(ggml_backend* backend, ggml_tensor* node, const Int8Rot* weight, bool wait);
+
+// A LoRA'd projection in the form (H3_FUSED_I8ROT_GEMM with src[1] = x, the contiguous F32 rows the tokens were made from,
+// then (down, up) per part in slot order): the update unmerged in the product's kernel, as metal_wide_int8_lora_run adds it
+// (BF16 activations and factors, the shrink rounded to BF16 from F32 sums, the expand accumulated in F32 onto the scaled int8
+// product). Ranks and slot rows are whole 64-column tiles.
+bool metal_int8_rot_lora_takes(const ggml_tensor* x, std::int64_t K, std::int64_t N, std::int64_t slot_rows, int mask,
+                               const std::int64_t* ranks, int nparts);
+bool metal_int8_rot_gemm_lora(ggml_backend* backend, ggml_tensor* node, const Int8Rot* weight, int mask, std::int64_t slot_rows,
+                              bool wait);
+
 // Waits for the route's last command buffer; false when one of them failed on the device since the last call.
 bool metal_wide_int8_finish();
 

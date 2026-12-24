@@ -149,6 +149,7 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphOutput" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphOverlapSteps" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphPreloadWeights" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_GraphPreloadWideWeights" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphRun" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphRunRanked" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphRunRankedDistributed" SymbolType="Function" />
@@ -157,6 +158,11 @@
     <ReferenceNativeSymbol Include="TSGgml_GraphTokenInt8Activations" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_TokenInt8Products" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_PackedInt4Copies" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_Int8RotAvailable" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_Int8RotCopies" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_Int8RotFormBytes" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_Int8RotRegisterCodes" SymbolType="Function" />
+    <ReferenceNativeSymbol Include="TSGgml_Int8RotUnregisterCodes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphWideTokenProducts" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphWideTokenRoutes" SymbolType="Function" />
     <ReferenceNativeSymbol Include="TSGgml_GraphQ8Nvfp4Activations" SymbolType="Function" />

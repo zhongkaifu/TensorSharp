@@ -103,6 +103,115 @@ namespace TensorSharp.GGML
     }
 
     /// <summary>
+    /// The rotated INT8 weight form of <c>--diffusion-products int8</c> (native tsg_int8_rot.h): a wide projection runs as the
+    /// int8 product of the weight rotated by a block Hadamard matrix (256 inputs a block) and the token rotated the same way,
+    /// each row and each token rounded against its own peak after the rotation, exact int32 sums, an F32 result. A weight's
+    /// rotated rows are made once, when the model's weights load, and kept on the device in the stored weight's place.
+    /// </summary>
+    public static class GgmlInt8Rot
+    {
+        /// <summary>The rotated copies the process holds, their device bytes, and the seconds making them took in all.</summary>
+        public readonly record struct Census(int Copies, long Bytes, double Seconds);
+
+        public static Census Held()
+        {
+            try
+            {
+                var (copies, bytes, seconds) = GgmlNative.Int8RotCopies();
+                return new Census(copies, bytes, seconds);
+            }
+            catch (EntryPointNotFoundException) { return default; }   // a build without the form holds nothing
+        }
+
+        /// <summary>Whether <paramref name="backend"/>'s graph executor has the form's kernels, so that it runs products of
+        /// published rotated INT8 rows (an INT8 ConvRot, W4A8 or W6A8 checkpoint's projections): ggml_cuda on an sm_80 GPU or
+        /// newer, ggml_metal where the Metal 4 tensor API runs (an M5-class GPU), and the CPU backend's reference.
+        /// Initializes the backend.</summary>
+        public static bool RunsPublishedRows(GgmlBackendType backend)
+        {
+            if (backend is not (GgmlBackendType.Cuda or GgmlBackendType.Cpu or GgmlBackendType.Metal)) return false;
+            GgmlBasicOps.EnsureBackendAvailable(backend);
+            try { return GgmlNative.TSGgml_Int8RotAvailable() != 0; }
+            catch (EntryPointNotFoundException) { return false; }
+        }
+
+        /// <summary>The device bytes a wide program's projection [k, n] of ggml <paramref name="type"/> takes on the
+        /// initialized backend when it is held as rotated INT8 rows (<c>--diffusion-products int8</c> where the form runs:
+        /// a byte a value and a peak a row), or 0 where it is held as stored. What a residency plan counts for a denoiser
+        /// that is not made yet (<paramref name="flags"/>: its routes' flag word, 0 for the default routes).</summary>
+        public static long FormBytes(int type, long k, long n, int flags = 0)
+        {
+            try { return GgmlNative.TSGgml_Int8RotFormBytes(IntPtr.Zero, type, k, n, flags); }
+            catch (EntryPointNotFoundException) { return 0; }
+            catch (DllNotFoundException) { return 0; }
+        }
+
+        /// <summary>
+        /// Declares the host bytes <paramref name="codes"/> ([n, k] int8, which a weight leaf of ggml type I8 binds as its
+        /// data) to be published rotated INT8 rows: the weight rotated in blocks of <paramref name="group"/> inputs (1: not
+        /// rotated) and rounded, <paramref name="scales"/> ([n] F32) a scale a row. A product of such a leaf then runs as the
+        /// rotated INT8 form, whatever <c>--diffusion-products</c> says. Both buffers stay where they are until
+        /// <see cref="UnregisterCodes"/>.
+        /// </summary>
+        public static void RegisterCodes(IntPtr codes, IntPtr scales, int group, long k, long n)
+        {
+            if (GgmlNative.TSGgml_Int8RotRegisterCodes(codes, scales, group, k, n) == 0)
+                throw new ArgumentException("The rotated INT8 rows could not be registered: " + GgmlBasicOps.LastNativeError());
+        }
+
+        /// <summary>Withdraws <see cref="RegisterCodes"/> and drops the rows' device copy (a graph still bound to it keeps it).</summary>
+        public static void UnregisterCodes(IntPtr codes)
+        {
+            if (codes != IntPtr.Zero) GgmlNative.TSGgml_Int8RotUnregisterCodes(codes);
+        }
+
+        /// <summary>Tests: <see cref="CudaProbe"/> on the process's Metal device: the weight's rotated rows as the host makes
+        /// them for ggml_metal, the tokens' by the Metal kernels, the tensor-API product. Throws when the probe cannot run (a
+        /// GPU without the Metal 4 tensor API; a shape that is not whole tiles: K % 128, N % 64, T &gt;= 64).</summary>
+        public static (sbyte[] WeightCodes, float[] WeightPeaks, sbyte[] TokenCodes, float[] TokenPeaks, int[] Sums, float[] Product)
+            MetalProbe(int type, long k, long n, long t, int group, byte[] weight, float[] x, bool swiglu = false)
+        {
+            ArgumentNullException.ThrowIfNull(weight);
+            ArgumentNullException.ThrowIfNull(x);
+            if (x.LongLength < t * k * (swiglu ? 2 : 1)) throw new ArgumentException("x holds fewer than T rows.", nameof(x));
+            var wc = new sbyte[n * k];
+            var wp = new float[n];
+            var xc = new sbyte[t * k];
+            var xp = new float[t];
+            var sums = new int[t * n];
+            var y = new float[t * n];
+            if (!GgmlNative.MetalInt8RotProbe(type, k, n, t, group, weight, x, swiglu, wc, wp, xc, xp, sums, y))
+                throw new InvalidOperationException("The Metal rotated-int8 probe failed: " + GgmlBasicOps.LastNativeError());
+            return (wc, wp, xc, xp, sums, y);
+        }
+
+        /// <summary>
+        /// Tests: the form's steps on host data on the current CUDA device, with the production kernels: the ggml bytes
+        /// <paramref name="weight"/> of a <paramref name="type"/> weight [K, N] to rotated int8 rows and their peaks, the F32
+        /// tokens <paramref name="x"/> ([T, K], or [T, 2K] rows of [gate | value] with <paramref name="swiglu"/>) to rotated
+        /// int8 rows and peaks, and their product as int32 sums and as the form's F32 result ([T, N] each).
+        /// <paramref name="group"/> is the rotation's block (256, 64, 16, 4; 1: none). Throws when the probe cannot run (no
+        /// sm_80 GPU, a type the device does not dequantize, K not a multiple of 64).
+        /// </summary>
+        public static (sbyte[] WeightCodes, float[] WeightPeaks, sbyte[] TokenCodes, float[] TokenPeaks, int[] Sums, float[] Product)
+            CudaProbe(int type, long k, long n, long t, int group, byte[] weight, float[] x, bool swiglu = false)
+        {
+            ArgumentNullException.ThrowIfNull(weight);
+            ArgumentNullException.ThrowIfNull(x);
+            if (x.LongLength < t * k * (swiglu ? 2 : 1)) throw new ArgumentException("x holds fewer than T rows.", nameof(x));
+            var wc = new sbyte[n * k];
+            var wp = new float[n];
+            var xc = new sbyte[t * k];
+            var xp = new float[t];
+            var sums = new int[t * n];
+            var y = new float[t * n];
+            if (!GgmlNative.CudaInt8RotProbe(type, k, n, t, group, weight, x, swiglu, wc, wp, xc, xp, sums, y))
+                throw new InvalidOperationException("The CUDA rotated-int8 probe did not run.");
+            return (wc, wp, xc, xp, sums, y);
+        }
+    }
+
+    /// <summary>
     /// <c>--diffusion-products int8</c> on ggml_cuda (native tsg_cuda_q4k_gemm.cu, tsg_cuda_int8_mma.cuh): test seams for the
     /// route's kernels. The arithmetic is <see cref="GgmlWideInt8"/>'s, bit for bit: each weight row and each token's
     /// activations rounded to int8 against their own peak, exact int32 sums, <c>float(sum) * (row peak * (token peak / 127^2))</c>.

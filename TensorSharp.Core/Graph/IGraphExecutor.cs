@@ -207,6 +207,18 @@ namespace TensorSharp.Graph
         /// its programs reach them (it keeps no device copies, or reads host memory in place).</summary>
         int Preload(IReadOnlyList<IGraphWeight> weights, string tag) => 0;
 
+        /// <summary><see cref="Preload"/> for the projections of a wide-token program (<see cref="GraphProgram.WideTokenProducts"/>;
+        /// <paramref name="profile"/> its family's tuning, or null for the backend's defaults): the executor may make them
+        /// resident in the form its wide products read instead of as stored. With <c>--diffusion-products int8</c> the GGML
+        /// executor makes each weight's rotated INT8 rows here, once, and keeps them in the stored weight's place.</summary>
+        int PreloadWide(IReadOnlyList<IGraphWeight> weights, string tag, GraphWideTokenProfile? profile) => Preload(weights, tag);
+
+        /// <summary>The device bytes <paramref name="weight"/> takes when it is made resident as a wide-token program's
+        /// projection (<see cref="PreloadWide"/>): its stored bytes, or those of the form the executor holds it in (the GGML
+        /// executor's rotated INT8 rows with <c>--diffusion-products int8</c>: a byte a value and a peak a row). What a
+        /// residency plan counts for it.</summary>
+        long WideWeightBytes(IGraphWeight weight, GraphWideTokenProfile? profile) => weight.Bytes;
+
         /// <summary>Run <paramref name="weight"/>'s product over zero rows once for each count in <paramref name="rows"/>, the
         /// results discarded, so whatever a product of that many rows loads at its first launch (a library's kernels the driver
         /// loads lazily) is loaded before a request's step runs it. False where the executor does nothing.</summary>

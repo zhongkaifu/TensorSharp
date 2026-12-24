@@ -172,6 +172,12 @@ namespace TensorSharp.Models.SharedDiffusion
         /// <summary>The denoiser of checkpoint <paramref name="file"/> (one of the load's denoiser files).</summary>
         IDenoiser CreateDenoiser(DiffusionLoad load, string file);
 
+        /// <summary>The device bytes the denoiser of <paramref name="file"/> takes once it is resident, for the residency plan
+        /// of a clip whose denoiser is not made yet; 0 lets the file's length stand for them. A family whose executor holds
+        /// weights in another form than the file's (rotated INT8 rows with <c>--diffusion-products int8</c>, which take more
+        /// than a 4-bit file's bytes) answers from the tensor table.</summary>
+        long DenoiserWeightBytes(DiffusionLoad load, string file) => 0;
+
         IResidentComponent CreateVideoCodec(DiffusionLoad load);
 
         /// <summary>The audio codec, or null when the load has none (a silent clip).</summary>
@@ -250,6 +256,7 @@ namespace TensorSharp.Models.SharedDiffusion
         private IResidentComponent _videoCodec, _audioCodec;
         private bool _audioCodecMade;
         private IDenoiser _denoiser;
+        private bool _denoiserAsStored;   // the denoiser's weights as stored where their wide form does not fit (IWideFormDenoiser)
         private string _denoiserFile;
         private int _runSteps;   // the running clip's steps (every report of it carries them)
         private bool _disposed;
@@ -319,6 +326,22 @@ namespace TensorSharp.Models.SharedDiffusion
         private DiffusionVideoResult Execute(DiffusionVideoRequest request, DiffusionVideoJob job, Stopwatch total, CancellationToken ct)
         {
             ResidencyPlan plan = PlanResidency(job);
+            // --diffusion-products int8: rotated INT8 rows take more than a 4-bit file's. Where a phase does not fit with
+            // them, the denoiser holds its weights as stored (the option then runs as it did before the rows) and the clip
+            // is planned again: the option never refuses what the stored weights can run.
+            if (plan.Refused && !_denoiserAsStored)
+            {
+                bool changed = _denoiser is IWideFormDenoiser wide ? wide.HoldAsStored()
+                    : _denoiser == null && _family.DenoiserWeightBytes(_load, job.DenoiserFile) > 0;
+                if (changed)
+                {
+                    _denoiserAsStored = true;
+                    Console.Error.WriteLine($"[diffusion-products] int8: {_family.DisplayName}'s rotated INT8 rows and this clip's memory " +
+                        $"need about {plan.MinimumPeak / 1e9:0.0} GB of the {(plan.Capacity ?? 0) / 1e9:0.0} GB of device memory free for " +
+                        "them; the denoiser's weights stay as stored.");
+                    plan = PlanResidency(job);
+                }
+            }
             if (plan.Refused)
                 throw new RequestRefusedException(
                     $"{_family.DisplayName} cannot run {job.GeometryClass} on this device: its {plan.Limiting.Phase} alone needs about " +
@@ -481,6 +504,8 @@ namespace TensorSharp.Models.SharedDiffusion
             _denoiser = _family.CreateDenoiser(_load, job.DenoiserFile)
                 ?? throw new InvalidOperationException($"{_family.DisplayName} made no denoiser.");
             _denoiserFile = job.DenoiserFile;
+            // A clip planned with the weights as stored (the rotated INT8 rows did not fit): this denoiser holds them so.
+            if (_denoiserAsStored && _denoiser is IWideFormDenoiser wide) wide.HoldAsStored();
             return _denoiser;
         }
 
@@ -499,6 +524,8 @@ namespace TensorSharp.Models.SharedDiffusion
             if (AudioCodec is { } audio) weights[DiffusionComponent.AudioVae] = audio.WeightBytes;
             // The loaded denoiser's bytes stand for the clip's: the family's checkpoints of one load are one shape.
             weights[DiffusionComponent.Denoiser] = _denoiser?.WeightBytes ?? DenoiserBytesEstimate(job.DenoiserFile);
+            if (_denoiser == null && !_denoiserAsStored && _family.DenoiserWeightBytes(_load, job.DenoiserFile) is > 0 and long formed)
+                weights[DiffusionComponent.Denoiser] = formed;
             return _planner.Plan(job.Demands, weights, _resident.ToArray(), new Dictionary<DiffusionComponent, long>(_workspaces), job.GeometryClass);
         }
 
