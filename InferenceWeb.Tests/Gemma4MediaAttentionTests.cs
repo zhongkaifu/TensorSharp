@@ -741,18 +741,22 @@ public sealed class Gemma4MediaAttentionTests : IDisposable
     {
         KvCacheDtypeConfig.RestoreForTests(KvCacheDtype.F32, true);
         bool cpu = backend is BackendType.Cpu or BackendType.GgmlCpu;
-        double noise = cpu ? RowCountRounding.GemmaFixtureNoise : 3e-2;
+        const double noise = RowCountRounding.GemmaFloatFixtureNoise;
         //                     0         1         2         3
         //                     0123456789012345678901234567890123456789
         const string layout = "TTTIIIIIIIITTIIIIIIIITTIIIIIIIITTTTTTTTT";   // three 8-row images in 40 rows
-        // (A 32-key window: the question's rows read the images on the sliding layers too. With 6 keys only the two
-        // full-attention layers carry a cut's effect to the last row: 2.6e-3 to 6.9e-3, inside the fixtures' noise.)
+        // (A 32-key window: the question's rows read the images on the sliding layers too. Float weights, and attention that
+        // weighs in the answer: with the quantized fixture a cut inside a group moves the logits by 6e-3 to 9.5e-3, which its
+        // own rounding by row count comes near.)
         const int window = 32, stepRows = 16, cap = 8;
         var spans = new[] { new PromptMediaSpan(3, 11, "a"), new PromptMediaSpan(13, 21, "b"), new PromptMediaSpan(23, 31, "c") };
         StandardDecoderModel.RingGeometryForTests.Value = (stepRows, stepRows);
         try
         {
-            using var model = Create(Fixture(perLayerEmbeddings: false, window), backend);
+            using var model = Create(new Gemma4MoeSyntheticModelBuilder
+            {
+                SlidingWindow = window, FloatWeights = true, EmbeddingScale = 0.05f, AttentionPostNorm = 1f,
+            }.Write(Path.Combine(_dir, "a4b-float.gguf")), backend);
             MediaStepPolicy policy = model.MediaStepPolicy;
             Assert.Equal(MediaStepPolicy.JointWindows(stepRows), policy);
 

@@ -52,7 +52,6 @@ public class MediaStepPlannerTests
         Assert.Equal((14, 272), (a, b));
         Assert.True(MediaStepPlanner.TryGetSplitGroup(spans, MediaStepPolicy.WholeSpans, 531, out a, out b));
         Assert.Equal((274, 532), (a, b));
-        Assert.Equal(258, MediaStepPlanner.LargestGroup(spans, MediaStepPolicy.WholeSpans));
     }
 
     [Fact]
@@ -73,7 +72,6 @@ public class MediaStepPlannerTests
         Assert.False(MediaStepPlanner.TryGetSplitGroup(spans, Windows512, 792, out _, out _));
         Assert.False(MediaStepPlanner.TryGetSplitGroup(spans, Windows512, 800, out _, out _));   // text after the last image
         Assert.False(MediaStepPlanner.TryGetSplitGroup(spans, Windows512, 10, out _, out _));    // text before the first
-        Assert.Equal(498, MediaStepPlanner.LargestGroup(spans, Windows512));
     }
 
     [Fact]
@@ -83,8 +81,6 @@ public class MediaStepPlannerTests
         Assert.False(MediaStepPlanner.TryGetSplitGroup(spans, MediaStepPolicy.Any, 100, out _, out _));
         Assert.False(MediaStepPlanner.TryGetSplitGroup(Array.Empty<PromptMediaSpan>(), Windows512, 100, out _, out _));
         Assert.False(MediaStepPlanner.TryGetSplitGroup(null, MediaStepPolicy.WholeSpans, 100, out _, out _));
-        Assert.Equal(0, MediaStepPlanner.LargestGroup(spans, MediaStepPolicy.Any));
-        Assert.Equal(0, MediaStepPlanner.LargestGroup(null, Windows512));
         Assert.Equal(256, MediaStepPlanner.StepTokens(spans, MediaStepPolicy.Any, 0, 256, 4096, out int needed));
         Assert.Equal(0, needed);
         Assert.True(MediaStepPolicy.Any.CutsAnywhere);
@@ -133,9 +129,7 @@ public class MediaStepPlannerTests
         Assert.Equal(900, needed);
         Assert.Equal(900, MediaStepPlanner.StepTokens(spans, MediaStepPolicy.WholeSpans, 100, 256, 900, out needed));
         Assert.Equal(0, needed);
-        Assert.Equal(900, MediaStepPlanner.LargestGroup(spans, MediaStepPolicy.WholeSpans));
         // On a grid the same clip is a group a window, [100, 512) and [512, 1000): none is longer than a window.
-        Assert.Equal(488, MediaStepPlanner.LargestGroup(spans, Windows512));
         Assert.Equal(412, MediaStepPlanner.StepTokens(spans, Windows512, 100, 256, 4096, out _));   // [100, 512)
         Assert.Equal(488, MediaStepPlanner.StepTokens(spans, Windows512, 512, 256, 4096, out _));   // [512, 1000)
     }
@@ -166,8 +160,14 @@ public class MediaStepPlannerTests
         Assert.Equal(272, PromptMediaSpans.ClampReusablePrefix(272, one, one, groups: Windows512));
         Assert.Equal(14, PromptMediaSpans.ClampReusablePrefix(272, one, spans, groups: Windows512));
 
+        // A grid line inside an image ends no group: a prefix may end there although it lies inside the image's span.
+        Assert.Equal(512, PromptMediaSpans.ClampReusablePrefix(512, spans, spans, groups: Windows512));
+        Assert.Equal(512, PromptMediaSpans.ClampReusablePrefix(600, spans, spans, groups: Windows512));
+        Assert.Equal(274, PromptMediaSpans.ClampReusablePrefix(512, spans, spans));
+
         // The prefix tree's clamp of a resumed length (the request's spans as its records).
-        MediaSpanRecord[] records = spans.Select(s => MediaSpanRecord.FromContentId(s.Start, s.End, s.ContentId)).ToArray();
+        MediaSpanRecord[] records = MediaStepPlanner.CacheSpans(spans, Windows512)
+            .Select(s => MediaSpanRecord.FromContentId(s.Start, s.End, s.ContentId)).ToArray();
         Assert.Equal(14, MediaStepPlanner.ClampReusablePrefix(records, Windows512, 273));
         Assert.Equal(512, MediaStepPlanner.ClampReusablePrefix(records, Windows512, 700));
         var request = new MatchRequest(KeyRope.FromKeys(new long[1000], new KeyChunkPool()), 1000, 1, 0, 999, records,
@@ -175,6 +175,12 @@ public class MediaStepPlannerTests
         var causal = new ResumabilityRules(PrefixCache.Tk.Caps(reuseAcrossMedia: true), BlockSize, batchedPagedEnabled: false);
         var joint = new ResumabilityRules(PrefixCache.Tk.Caps(reuseAcrossMedia: true) with { MediaSteps = Windows512 }, BlockSize,
             batchedPagedEnabled: false);
+        // (The tree takes a length where its clamp leaves it: what the clamp gives must stand.)
+        for (int x = 0; x < 1000; x++)
+        {
+            int length = joint.ClampLength(x, request);
+            Assert.Equal(length, joint.ClampLength(length, request));
+        }
         Assert.Equal(273, causal.ClampLength(273, request));
         ClampReasons reasons = ClampReasons.None;
         Assert.Equal(14, joint.ClampLength(273, request, ref reasons));
@@ -182,6 +188,46 @@ public class MediaStepPlannerTests
         Assert.Equal(534, causal.ClampLength(600, request));   // inside the third image: its start
         Assert.Equal(512, joint.ClampLength(600, request));    // which lies inside the second window's group: the grid line
         Assert.Equal(900, joint.ClampLength(900, request));
+    }
+
+    /// <summary>The K/V rows of an image that reads the media after it in its window are not told by the image alone: the
+    /// caches name it, window by window, with the media after it there. The same image is the same cached rows in two
+    /// prompts exactly where the media to the end of its window are the same.</summary>
+    [Fact]
+    public void AnImageIsCachedUnderTheMediaItsRowsRead()
+    {
+        var (spans, _) = Images(3);   // [14, 272), [274, 532), [534, 792)
+        Assert.Same(spans, MediaStepPlanner.CacheSpans(spans, MediaStepPolicy.Any));
+        Assert.Same(spans, MediaStepPlanner.CacheSpans(spans, MediaStepPolicy.WholeSpans));
+        Assert.Empty(MediaStepPlanner.CacheSpans(null, Windows512));
+
+        IReadOnlyList<PromptMediaSpan> three = MediaStepPlanner.CacheSpans(spans, Windows512);
+        Assert.Equal(new[] { (14, 272), (274, 512), (512, 532), (534, 792) }, three.Select(s => (s.Start, s.End)));
+        Assert.Equal(4, three.Select(s => s.ContentId).Distinct().Count());
+        Assert.Equal("image-2", three[3].ContentId);   // nothing after it in its window: its own content
+        Assert.Equal(three, MediaStepPlanner.CacheSpans(Enumerable.Reverse(spans).ToArray(), Windows512));
+
+        // Without the third image the second's last rows read less (they share its window); the rows of the first window
+        // read the same media as before.
+        IReadOnlyList<PromptMediaSpan> two = MediaStepPlanner.CacheSpans(spans[..2], Windows512);
+        Assert.Equal(three.Take(2), two.Take(2));
+        Assert.NotEqual(three[2], two[2]);
+        // Without the second either, the first image's rows are others too.
+        IReadOnlyList<PromptMediaSpan> one = MediaStepPlanner.CacheSpans(spans[..1], Windows512);
+        Assert.Equal(spans[0], Assert.Single(one));
+        Assert.NotEqual(two[0], one[0]);
+        // Media BEFORE an image are part of the prefix it is cached after: they do not rename it.
+        Assert.Equal(three.Skip(3), MediaStepPlanner.CacheSpans(spans[2..], Windows512));
+
+        // The reuse check: a cache that went on with another image stops a prompt that did not where the first differing
+        // rows start, for the prompt with fewer images and for the one with more.
+        Assert.Equal(14, PromptMediaSpans.ClampReusablePrefix(1000, spans[..1], spans, groups: Windows512));
+        Assert.Equal(14, PromptMediaSpans.ClampReusablePrefix(1000, spans, spans[..1], groups: Windows512));
+        Assert.Equal(512, PromptMediaSpans.ClampReusablePrefix(1000, spans[..2], spans, groups: Windows512));
+        Assert.Equal(512, PromptMediaSpans.ClampReusablePrefix(1000, spans, spans[..2], groups: Windows512));
+        var other = new[] { spans[0], spans[1] with { ContentId = "another image" } };
+        Assert.Equal(14, PromptMediaSpans.ClampReusablePrefix(1000, other, spans[..2], groups: Windows512));
+        Assert.Equal(274, PromptMediaSpans.ClampReusablePrefix(1000, other, spans[..2]));   // causal rows: the images before it stand
     }
 
     // ---------------------------------------------------------------- the scheduler's plans
@@ -340,39 +386,51 @@ public class MediaStepPlannerTests
         }
     }
 
-    /// <summary>A span of more tokens than the cap beside decode steps is one step; a request whose group no step can carry
-    /// is refused when it is submitted, with the setting that would carry it.</summary>
-    [Fact]
-    public void ASpanLongerThanTheCapIsTakenWholeOrRefused()
+    /// <summary>A span longer than what a step carries is one step all the same: longer than the cap beside decode steps, and
+    /// longer than the step's token budget (TS_SCHED_MAX_BATCHED_TOKENS). The budget chooses a step's size; a span cut to it
+    /// would be read wrong. The request is not refused, and the decoding one keeps its token in every step.</summary>
+    [Theory]
+    [InlineData(1024)]   // a whole step holds the clip
+    [InlineData(512)]
+    [InlineData(64)]
+    public void ASpanLongerThanAStepIsOneStep(int budget)
     {
         var spans = new[] { new PromptMediaSpan(100, 1000, "long clip") };
-        var sched = Scheduler(Config(batched: 1024), MediaStepPolicy.WholeSpans);
-        AddDecoder(sched);
-        var steps = Of(Plan(sched, Sequence("media", 1100, spans)));
-        Assert.Equal(new[] { (0, 100), (100, 900), (1000, 100) }, steps);
-
-        var small = Scheduler(Config(batched: 512), MediaStepPolicy.WholeSpans);
-        var refused = Sequence("media", 1100, spans);
-        var error = Assert.Throws<InvalidOperationException>(() => small.Submit(refused));
-        Assert.Contains("900", error.Message);
-        Assert.Contains("TS_SCHED_MAX_BATCHED_TOKENS", error.Message);
-        Assert.Equal(SequenceStatus.FinishedError, refused.Status);
-        Assert.Equal(0, small.WaitingCount);
-        // The same clip on a grid is a group a window, which the step carries.
-        var grid = Scheduler(Config(batched: 512), Windows512);
-        AddDecoder(grid);
-        steps = Of(Plan(grid, Sequence("media", 1100, spans)));
-        AssertNoGroupIsCut(steps, spans, Windows512);
-        Assert.Equal(new[] { (0, 100), (100, 412), (512, 488), (1000, 100) }, steps);
+        foreach (bool beside in new[] { false, true })
+            foreach (MediaStepPolicy policy in new[] { MediaStepPolicy.WholeSpans, Windows512 })
+            {
+                var sched = Scheduler(Config(batched: budget), policy);
+                if (beside) AddDecoder(sched);
+                var media = Sequence("media", 1100, spans);
+                sched.Submit(media);
+                var ran = new List<(string Id, int Start, int Tokens)>();
+                for (int guard = 0; guard < 200 && media.NumComputedTokens < 1100; guard++)
+                {
+                    SchedulerOutput output = sched.Schedule();
+                    if (beside) Assert.Contains(output.ScheduledWork, work => !work.IsPrefill && work.Sequence.RequestId == "decoder");
+                    Run(sched, output, ran);
+                }
+                Assert.Equal(1100, media.NumComputedTokens);
+                var steps = Of(ran);
+                AssertNoGroupIsCut(steps, spans, policy);
+                // The clip is one step, or one a window of the grid; the text around it keeps to the budget.
+                foreach (var (from, tokens) in steps)
+                    if (from < 100 || from >= 1000) Assert.True(tokens <= budget, $"a text step of {tokens} tokens, budget {budget}");
+                if (beside || budget == 64)
+                    Assert.Equal(policy == Windows512 ? new[] { (100, 412), (512, 488) } : new[] { (100, 900) },
+                        steps.Where(step => step.Start >= 100 && step.Start < 1000));
+            }
     }
 
     /// <summary>A group larger than what a step has left behind other prompt work waits for the next step and goes first
     /// there; it is not cut to the room that was left.</summary>
-    [Fact]
-    public void AGroupWaitsForAStepWithRoom()
+    [Theory]
+    [InlineData(1024)]
+    [InlineData(512)]   // a clip is longer than any step's budget: still one clip a step
+    public void AGroupWaitsForAStepWithRoom(int budget)
     {
         var spans = new[] { new PromptMediaSpan(0, 900, "long clip") };
-        var sched = Scheduler(Config(batched: 1024), MediaStepPolicy.WholeSpans);
+        var sched = Scheduler(Config(batched: budget), MediaStepPolicy.WholeSpans);
         AddDecoder(sched);
         var steps = Plan(sched, Sequence("first", 964, spans), Sequence("second", 964, spans));
         // One clip a step: the second request's waits while the first's takes the step.

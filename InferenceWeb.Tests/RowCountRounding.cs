@@ -39,4 +39,10 @@ internal static class RowCountRounding
     /// twice moves the logits by 3.2e-2 to 6.9e-2 and one changed prompt token a DiffusionGemma canvas by 9.9e-3 to 5.6e-2.
     /// </summary>
     internal const double GemmaFixtureNoise = 1e-2;
+
+    /// <summary>
+    /// The same for that family's fixtures with float weights (<see cref="Gemma4MoeSyntheticModelBuilder.FloatWeights"/>): no
+    /// product quantizes an activation, so a row-count switch stays the rounding it is.
+    /// </summary>
+    internal const double GemmaFloatFixtureNoise = 1e-3;
 }
