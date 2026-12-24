@@ -494,9 +494,10 @@ namespace TensorSharp.Models
             }
         }
 
-        /// <summary>Slice the request's MRoPE position table for the prompt range
-        /// [promptStartToken, promptStartToken + tokenCount). Returns null if the
-        /// request has no MRoPE positions (text-only request).</summary>
+        /// <summary>The MRoPE positions of the request's rows [promptStartToken, promptStartToken + tokenCount), one
+        /// for each of them: the prompt's from its table, and past the prompt's end, where a request that gave its
+        /// slot back computes the tokens of its reply again, those decode gave them (index +
+        /// <see cref="PositionDelta"/>). Returns null if the request has no MRoPE positions (text-only request).</summary>
         internal int[] TryGetMRoPEPositionsForSlice(string requestId, int promptStartToken, int tokenCount)
         {
             if (tokenCount <= 0) return null;
@@ -508,12 +509,16 @@ namespace TensorSharp.Models
                     return null;
             }
             int total = full.Length / 3;
-            if (promptStartToken >= total) return null;
-            int end = Math.Min(promptStartToken + tokenCount, total);
-            int len = end - promptStartToken;
-            if (len <= 0) return null;
-            int[] slice = new int[len * 3];
-            Buffer.BlockCopy(full, promptStartToken * 3 * sizeof(int), slice, 0, len * 3 * sizeof(int));
+            if (total == 0) return null;
+            int len = Math.Clamp(total - promptStartToken, 0, tokenCount);
+            int[] slice = new int[checked(tokenCount * 3)];
+            if (len > 0) Buffer.BlockCopy(full, promptStartToken * 3 * sizeof(int), slice, 0, len * 3 * sizeof(int));
+            if (len < tokenCount)
+            {
+                int delta = PositionDelta(full);
+                for (int row = len; row < tokenCount; row++)
+                    slice.AsSpan(3 * row, 3).Fill(checked(promptStartToken + row + delta));
+            }
             return slice;
         }
 
@@ -531,16 +536,20 @@ namespace TensorSharp.Models
                 if (!_mropePositionsByRequest.TryGetValue(key, out full) || full == null)
                     return false;
             }
-            int rows = full.Length / 3;
-            if (rows <= 0)
+            if (full.Length < 3)
                 return false;
+            delta = PositionDelta(full);
+            return true;
+        }
+
+        private static int PositionDelta(int[] full)
+        {
             // The next scalar position is one past the largest axis of the last row (HF's
             // llm_positions.max() + 1 - len(input_ids)): arithmetic of the table itself,
             // whichever model's expansion built it.
-            int last = 3 * (rows - 1);
+            int rows = full.Length / 3, last = 3 * (rows - 1);
             int max = Math.Max(full[last], Math.Max(full[last + 1], full[last + 2]));
-            delta = checked(max + 1 - rows);
-            return true;
+            return checked(max + 1 - rows);
         }
 
         public bool HasPendingEmbeddings(string requestId)
