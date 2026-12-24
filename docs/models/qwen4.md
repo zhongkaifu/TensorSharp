@@ -706,6 +706,10 @@ thinking off, or after `</think>` with thinking on. Set `parallel_tool_calls: fa
 to allow a single call. Required calls cannot be combined with `response_format`.
 The adapter identifies Qwen4 by its template so Flash Next is unaffected.
 
+With the default `auto`, on every route, a call the model opens is
+[held to its close tag](../structured_output_grammar.md#calls-the-model-opens-itself).
+Without that, Qwen4 ended some turns inside the call.
+
 The API accepts `low`, `medium`, `high` and `xhigh` reasoning efforts. For
 Qwen4, `medium` renders as `high`; `xhigh` remains a distinct level. An `off`
 or `none` request asks for thinking off when no explicit thinking switch

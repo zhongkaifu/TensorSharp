@@ -82,10 +82,38 @@ DeepSeek V4.1, MiniMax-M3, LFM3 and the Qwen4 template enforce those choices
 during decoding. For Qwen4 and LFM3, [the XML grammar](../TensorSharp.Runtime/Grammar/QwenXmlToolGrammar.cs)
 starts at the first token, or after `</think>` when thinking is enabled.
 A named choice or `"parallel_tool_calls": false` limits it to one call.
-Qwen 3.8 Flash Next shares Qwen4's architecture ID, but the
-[template check](../TensorSharp.Server/ProtocolAdapters/OpenAIChatAdapter.QwenXmlTools.cs)
-leaves Flash Next unconstrained. The Anthropic Messages endpoint uses the
-same grammar selection for `any` and `tool`.
+Qwen 3.8 Flash Next shares Qwen4's architecture ID, but the template check in
+the same file leaves Flash Next unconstrained. The Anthropic Messages endpoint
+uses the same grammar selection for `any` and `tool`.
+
+### Calls the model opens itself
+
+With `tool_choice` `auto`, or none given, Qwen4 and LFM3 are held to a call once
+they open one, as llama.cpp's server does. The reply is free until the model
+writes `<tool_call>` (after `</think>` when it reasons). From there it can only
+write that call to its close tag, and then another call or the end of the turn:
+it cannot end the turn inside a call. Qwen4 sometimes did, with `</function` as
+the last thing it wrote, and the client got no call. This holds on every route
+that offers tools and in the host's own tool loop (skills, code tools,
+sub-agents). The command-line chat runs a loop of its own, without it.
+
+- The function is a declared one, its required parameters are present in any
+  order, and values have their declared type (`null` is accepted for an optional
+  parameter). Undeclared parameters are taken where the schema allows them. The
+  inside of an object or an array is any JSON, not the nested schema.
+- What is not such a call goes on without a grammar: a tag that is only
+  mentioned, a call written as JSON, a text value that contains `</parameter>`.
+- `parallel_tool_calls: false` (Anthropic: `disable_parallel_tool_use`) allows
+  one call.
+- A tool list that cannot be written as a grammar never fails the request: the
+  reply stays free, and the server log says why.
+- `max_tokens` can still cut a call off (`finish_reason: "length"`, no call is
+  returned), and a call written inside unclosed reasoning is not held.
+
+Until the model opens a call the request runs as it does without a grammar: no
+mask, greedy picks on the device, the same drafts. Inside a call each drawn token is
+checked, and a mask is computed only when the grammar refuses it. The grammar is
+made beside the prompt, once for the requests that declare the same tools.
 
 ### The masking layer
 

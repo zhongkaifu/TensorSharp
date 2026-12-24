@@ -400,7 +400,7 @@ public sealed class AnthropicMessagesAdapter
                 toolGrammar = OpenAIChatAdapter.PrepareDeepSeek41ToolGrammar(shim, request.Tools, effectiveTools, null);
             else if (ChatProtocolRegistry.For(_svc.Architecture)?.Id == "minimax-m3")
                 toolGrammar = OpenAIChatAdapter.PrepareMiniMaxM3ToolGrammar(shim, request.Tools, null);
-            else if (OpenAIChatAdapter.UsesQwenXmlToolGrammar(_svc.Architecture, _svc.ChatTemplate))
+            else if (TensorSharp.Runtime.Grammar.QwenXmlToolGrammar.AppliesTo(_svc.Architecture, _svc.ChatTemplate))
                 toolGrammar = OpenAIChatAdapter.PrepareQwenXmlToolGrammar(shim, request.Tools, null);
         }
         catch (Exception ex) when (ex is NotSupportedException or JsonException or ArgumentException)

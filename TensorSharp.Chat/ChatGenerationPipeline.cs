@@ -27,6 +27,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using TensorSharp.AgentHost.Agents;
 using TensorSharp.Models.Architecture;
+using TensorSharp.Runtime.Grammar;
 using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Runtime.Telemetry;
 
@@ -876,6 +877,7 @@ namespace TensorSharp.Server
                 model.Config.ChatTemplate);
             cfg = WithThinkingBudget(cfg, model.Tokenizer, arch, channelBudget, out bool samplingEndsThinking,
                 budgetThinking, inputTokens, recordedSuffix, tools?.Count > 0);
+            cfg = WithToolCallGrammar(cfg, model.Tokenizer, arch, model.Config.ChatTemplate, tools, enableThinking, _logger);
 
             // Where the prompt every conversation on this host shares ends, so the
             // engine can checkpoint its state there once and start the next new chat
@@ -3682,6 +3684,27 @@ namespace TensorSharp.Server
         }
 
         internal const int MaxUnrequestedThinkingTokens = 64;
+
+        /// <summary>
+        /// Holds a reply that may call <paramref name="tools"/> to a call it opens (<see cref="QwenXmlToolGrammar.OnDemand"/>),
+        /// where the family's calls have such a grammar. Qwen4 ends some replies inside their call, with nothing wrong
+        /// but the choice between two close tokens, and the call was lost. Every route and every round of the host's own
+        /// tool loop comes through here with the tools its prompt shows. A grammar the caller installed (a required or a
+        /// named tool, a response format) stands.
+        /// </summary>
+        internal static SamplingConfig WithToolCallGrammar(SamplingConfig config, ITokenizer tokenizer, string architecture,
+            string template, List<ToolFunction> tools, bool thinking, ILogger logger)
+        {
+            if (config.Grammar != null || tools is not { Count: > 0 } || tokenizer == null
+                || !QwenXmlToolGrammar.AppliesTo(architecture, template))
+                return config;
+            SamplingConfig result = config.Clone();   // the caller's may serve other requests
+            result.Grammar = QwenXmlToolGrammar.OnDemand(tools, tokenizer, thinking, config.ParallelToolCalls,
+                reason => logger.LogWarning(LogEventIds.RequestContentDropped,
+                    "Tool calls are not held to their schemas for a request with {Tools} tools, and a call the model breaks off is lost: {Reason}",
+                    tools.Count, reason));
+            return result;
+        }
 
         internal static SamplingConfig WithThinkingBudget(SamplingConfig config, ITokenizer tokenizer,
             string architecture, int tokenBudget, out bool installed,

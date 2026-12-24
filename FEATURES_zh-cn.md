@@ -415,7 +415,7 @@ DiffusionGemma、LTX 2.5、Wan 2.1/2.2 与 MiniMax-H3 仅支持单设备。
 各架构使用各自的工具调用格式：
 
 - **Nemotron-H：** Reasoning-128K（8B/47B）使用 Nemotron 家族约定 `<TOOLCALL>[{"name": "...", "arguments": {...}}]</TOOLCALL>`，`<TOOLCALL>[read_file(path="notes.txt")]</TOOLCALL>` 这类 Python 风格的调用同样被接受；Nemotron 3 Nano / Omni（ChatML）使用内容为 XML 的 `<tool_call>` —— `<function=NAME><parameter=key>value</parameter></function>`（JSON 形式仍然被接受）
-- **Qwen 3.5/3.6、Flash Next 和 Qwen4** 接受 `<tool_call>` 中的 Qwen XML 调用，也接受 JSON。在 Qwen4 模板与 LFM3 上，OpenAI Chat Completions 使用 [XML 语法](docs/models/qwen4_zh-cn.md)落实设为 `"required"` 或指定函数的 `tool_choice`。Flash Next 共用架构标识，使用自己的模板。
+- **Qwen 3.5/3.6、Flash Next 和 Qwen4** 接受 `<tool_call>` 中的 Qwen XML 调用，也接受 JSON。在 Qwen4 模板与 LFM3 上，OpenAI Chat Completions 使用 [XML 语法](docs/models/qwen4_zh-cn.md)落实设为 `"required"` 或指定函数的 `tool_choice`；在所有路由上，模型自行开始的调用也会[由语法约束到结束标签](docs/structured_output_grammar.md#calls-the-model-opens-itself)，回合不会在调用中途结束。Flash Next 共用架构标识，使用自己的模板。
 - **Gemma 4：** `<|tool_call>call:function_name{args}<tool_call|>`
 - **Muse-Glimmer：** ATEM XML —— `<atem:function_calls><atem:invoke name="NAME"><atem:parameter name="key">value</atem:parameter></atem:invoke></atem:function_calls>`，按 assistant 的 `to=` 接收方头部路由
 - **Muse Spark：** 与 Muse-Glimmer 相同的 ATEM XML 与 `to=` 路由，解析时启用其 commentary 通道

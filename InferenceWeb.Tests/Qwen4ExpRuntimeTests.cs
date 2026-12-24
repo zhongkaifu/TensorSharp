@@ -1860,6 +1860,19 @@ public sealed class Qwen4ExpRuntimeTests : IDisposable
             options, $"qwen4exp cpu {speculator}");
     }
 
+    /// <summary>A reply that opens a tool call brings that call's grammar in, wherever in a verify window its marker stands:
+    /// block and n-gram drafts give the streams of the same requests decoding plainly.</summary>
+    [Theory]
+    [InlineData(SpeculatorRegistry.Block)]
+    [InlineData(SpeculatorRegistry.NGram)]
+    public async Task AGrammarTheReplyBringsInIsFollowedBesideDrafts(string speculator)
+    {
+        var (target, draft) = DFlashFixtures(qsa: false);
+        var options = new SpeculationOptions { Enabled = true, SpeculatorName = speculator, MaxDraftTokens = 3, MinDraftProb = 0 };
+        await SpeculativeRuntimeChecks.AssertGrammarTheReplyBringsInIsFollowed(() => new Qwen4ExpRuntimeModel(target, BackendType.Cpu, draft),
+            options, $"qwen4exp cpu {speculator}");
+    }
+
     [MlxFact]
     public void DFlashSpeculationMatchesPlainGreedyOnMlx()
     {

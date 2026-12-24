@@ -979,6 +979,11 @@ uses a different template. Flash Next and the Qwen 3.5 example above validate th
 choice and can still return plain text. See [tool-call constraints](../docs/structured_output_grammar.md#required-and-named-tool-calls)
 for thinking and parallel calls.
 
+With the default choice, Qwen4 and LFM3 write what they like until they open a
+call, and are then [held to it](../docs/structured_output_grammar.md#calls-the-model-opens-itself):
+a declared function, its required parameters, values of their types, and the
+close tags.
+
 When the model emits a tool call the response uses OpenAI-style fields:
 
 ```json
@@ -2761,7 +2766,7 @@ to let clients override those sampling parameters. A server output limit set wit
 | `chat_template_kwargs` | object | null | Supports `enable_thinking` (boolean) and `reasoning_effort`. Conflicting `think` and `enable_thinking` values return HTTP 400. Top-level `reasoning_effort` takes precedence over `reasoning.effort`, which takes precedence over `chat_template_kwargs.reasoning_effort`. |
 | `reasoning_effort`  | string | null | `low`, `medium`, `high`, `xhigh`, plus `minimal` (low), `none` and `off`. Without an explicit thinking switch, the last two disable optional thinking. Other values return HTTP 400. The model determines how each level is applied. |
 | `tool_choice`       | string/object | `auto` | Chat Completions accepts `auto`, `none` (no tools offered), `required` or a named function. See [tool calling](#chat-completions-with-tool-calling) for enforcement by model. |
-| `parallel_tool_calls` | bool | null | When a tool grammar is active, `false` limits the reply to one call. Non-boolean values return HTTP 400. |
+| `parallel_tool_calls` | bool | null | When a tool grammar is active (on Qwen4 and LFM3 also with `auto`), `false` limits the reply to one call. Non-boolean values return HTTP 400. |
 
 `top_k`, `min_p`, `repeat_penalty` / `repetition_penalty`, `repeat_last_n` and `ignore_eos` are
 not part of the OpenAI specification; they are read from the top level the way

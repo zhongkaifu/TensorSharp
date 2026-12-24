@@ -904,6 +904,8 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 
 DeepSeek V4.1、MiniMax-M3、LFM3 与使用 Qwen4 模板的模型在解码时用语法强制执行这两种选择。Qwen4 和 Qwen 3.8 Flash Next 共用架构标识，但 Flash Next 和上例的 Qwen 3.5 都只校验选择，模型仍可直接回复文本。[语法约束说明](../docs/structured_output_grammar.md#required-and-named-tool-calls)介绍了思考和并行调用的处理。
 
+使用默认选择时，Qwen4 与 LFM3 在开始调用之前可以自由输出；一旦写出 `<tool_call>`，就会[由语法约束到调用结束](../docs/structured_output_grammar.md#calls-the-model-opens-itself)：只能是已声明的函数，必需参数齐全，取值符合声明的类型，结束标签完整。
+
 模型发出工具调用时，响应使用 OpenAI 风格字段：
 
 ```json
@@ -2381,7 +2383,7 @@ camelCase 和 snake_case 两种拼写（两者同时出现时以 camelCase 为�
 | `chat_template_kwargs` | object | null | 支持 `enable_thinking`（布尔值）和 `reasoning_effort`。若 `think` 和 `enable_thinking` 不一致则返回 HTTP 400。推理强度依次读取顶层 `reasoning_effort`、`reasoning.effort`、`chat_template_kwargs.reasoning_effort`。 |
 | `reasoning_effort`  | string | null | `low`、`medium`、`high`、`xhigh`，另接受 `minimal`（按 `low`）、`none` 和 `off`。未提供显式思考开关时，后两者关闭可选思考。其他值返回 HTTP 400。各档位效果由模型决定。 |
 | `tool_choice`       | string/object | `auto` | Chat Completions 接受 `auto`、`none`（不提供任何工具）、`required` 或指定函数。强制执行能力见[工具调用](#chat-completions--工具调用)。 |
-| `parallel_tool_calls` | bool | null | 使用工具语法时，`false` 限制每次回复最多调用一个工具。非布尔值返回 HTTP 400。 |
+| `parallel_tool_calls` | bool | null | 使用工具语法时（Qwen4 与 LFM3 在 `auto` 下也使用），`false` 限制每次回复最多调用一个工具。非布尔值返回 HTTP 400。 |
 
 `top_k`、`min_p`、`repeat_penalty` / `repetition_penalty`、`repeat_last_n` 与 `ignore_eos` 不属于 OpenAI
 规范；服务端按 llama.cpp 与 vLLM 的做法从顶层读取它们，因此 OpenAI 形态的客户端可以通过

@@ -326,6 +326,35 @@ public sealed class CutOffToolCallTests : IDisposable
         Assert.Empty(Runnable(route, stream, unreadable));
     }
 
+    // ---------------------------------------------------------------- a turn the model would end inside its call
+
+    public static IEnumerable<object[]> XmlFamiliesAndRoutes() =>
+        from architecture in new[] { "qwen4exp", "lfm3" }
+        from route in new[] { "chat", "responses", "messages", "ollama" }
+        from stream in new[] { false, true }
+        select new object[] { architecture, route, stream };
+
+    /// <summary>Qwen4 ends some turns inside its call: it writes <c>&lt;/function</c> and then the end of the turn, where the
+    /// <c>&gt;</c> that was due is its second choice, and the client got no call. The grammar of the request's tools takes
+    /// over where the model opens a call, and the end of the turn is no choice until the call is closed.</summary>
+    [Theory]
+    [MemberData(nameof(XmlFamiliesAndRoutes))]
+    public async Task ACallTheModelWouldBreakOffIsClosed(string architecture, string route, bool stream)
+    {
+        const string Before = "I will clean up.\n";
+        string reply = Before + Write("chatml-xml").Reply;
+        int unfinished = reply.IndexOf("</function>", StringComparison.Ordinal) + "</function".Length, opened = Before.Length + "<tool_call>".Length;
+        foreach (Func<int, bool> stops in new Func<int, bool>[] { at => at == unfinished, at => at >= opened })
+        {
+            string body = await Send(route, stream, architecture, reply, budget: 400, stops);
+            using JsonDocument arguments = JsonDocument.Parse(Assert.Single(Runnable(route, stream, body)));
+            Assert.Equal(Command, arguments.RootElement.GetProperty("command").GetString());
+        }
+        // A budget that ends inside the call still cuts it off, and a turn that ends before a call is a turn without one.
+        Assert.Empty(Runnable(route, stream, await Send(route, stream, architecture, reply, budget: unfinished, at => at == unfinished)));
+        Assert.Empty(Runnable(route, stream, await Send(route, stream, architecture, reply, budget: 400, at => at == Before.Length)));
+    }
+
     /// <summary>The arguments of every call in the response that parse, so that a client could run it.</summary>
     private static List<string> Runnable(string route, bool stream, string body)
     {
@@ -382,7 +411,7 @@ public sealed class CutOffToolCallTests : IDisposable
         catch (JsonException) { return false; }
     }
 
-    private async Task<string> Send(string route, bool stream, string architecture, string reply, int budget)
+    private async Task<string> Send(string route, bool stream, string architecture, string reply, int budget, Func<int, bool>? stops = null)
     {
         const string User = "{\"role\":\"user\",\"content\":\"Clean up.\"}";
         const string Function = "\"name\":\"shell\",\"description\":\"Run a command.\",\"parameters\":" + Schema;
@@ -405,7 +434,7 @@ public sealed class CutOffToolCallTests : IDisposable
         var uploads = new UploadStoragePolicy(Path.Combine(_root, "uploads"));
         var registry = new SkillRegistry(new SkillRegistryOptions { Roots = Array.Empty<string>() });
         var workspaces = new SessionWorkspaceManager(Path.Combine(_root, "workspaces"));
-        using (var service = new ModelService(NullLogger<ModelService>.Instance, (path, _, _, _) => new ReplyModel(path, architecture, reply)))
+        using (var service = new ModelService(NullLogger<ModelService>.Instance, (path, _, _, _) => new ReplyModel(path, architecture, reply, stops)))
         {
             service.EngineHost.SchedulerConfigOverride = new SchedulerConfig
             {
@@ -439,16 +468,20 @@ public sealed class CutOffToolCallTests : IDisposable
     }
 
     /// <summary>A model of any family that writes a given reply after its prompt, one character
-    /// per token, and then ends it. The prompt is what the family's own renderer makes of the request.</summary>
+    /// per token, and then ends it; where <c>stops</c> says so it would rather end the turn there, the next character its
+    /// second choice. The prompt is what the family's own renderer makes of the request.</summary>
     private sealed class ReplyModel : ModelBase
     {
         private readonly string _reply;
+        private readonly Func<int, bool>? _stops;
         private readonly StringBuilder _seen = new();
 
-        public ReplyModel(string path, string architecture, string reply) : base(path, BackendType.Cpu)
+        public ReplyModel(string path, string architecture, string reply, Func<int, bool>? stops = null) : base(path, BackendType.Cpu)
         {
             _reply = reply;
-            Config = new ModelConfig { Architecture = architecture, VocabSize = 128, NumLayers = 1 };
+            _stops = stops;
+            Config = new ModelConfig { Architecture = architecture, VocabSize = 128, NumLayers = 1,
+                ChatTemplate = architecture == "qwen4exp" ? Qwen4ChatProtocolTests.Template.Value : null };
             Tokenizer = new AnthropicMessagesApiTests.CharTokenizer();
             _maxContextLength = 32_768;
         }
@@ -471,6 +504,7 @@ public sealed class CutOffToolCallTests : IDisposable
                 written--;
             var logits = new float[128];
             logits[written < _reply.Length ? _reply[written] : 1] = 10;
+            if (_stops?.Invoke(written) == true) logits[1] = 20;   // the requests sample: no coin toss between the two
             return logits;
         }
 

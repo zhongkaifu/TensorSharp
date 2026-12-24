@@ -116,7 +116,7 @@ internal static class OpenAIResponsesFactory
             max_output_tokens = maxOutputTokens,
             model,
             output,
-            parallel_tool_calls = true,
+            parallel_tool_calls = samplingConfig?.ParallelToolCalls ?? true,
             previous_response_id = (string?)null,
             store,
             temperature = samplingConfig?.Temperature,
