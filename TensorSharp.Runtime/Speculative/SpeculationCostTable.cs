@@ -17,7 +17,8 @@ namespace TensorSharp.Runtime.Speculative
 {
     /// <summary>
     /// What a speculative step costs on one (model, drafter, backend, device, build): the time of a verify step by its
-    /// rows and of a draft pass by its tokens, measured once when the model is first loaded there and kept in a file.
+    /// rows and of a draft pass by its tokens, for one sequence and for steps of several (<see cref="Batches"/>),
+    /// measured once when the model is first loaded there and kept in a file.
     /// <see cref="SpeculationYieldPolicy"/> sizes drafts and windows from it.
     ///
     /// It is measured ONCE and then only read, because the policy's choices decide which rows a verify computes, and on a
@@ -33,7 +34,7 @@ namespace TensorSharp.Runtime.Speculative
     /// </summary>
     public sealed class SpeculationCostTable
     {
-        public const int FormatVersion = 1;
+        public const int FormatVersion = 2;
 
         /// <summary>The widest window a table describes.</summary>
         public const int MaxRows = SpeculationOptions.MaxAllowedDraftTokens + 1;
@@ -62,6 +63,108 @@ namespace TensorSharp.Runtime.Speculative
 
         /// <summary>Where it came from, for the log: the file it was read from or written to.</summary>
         public string Source { get; set; } = "";
+
+        /// <summary>
+        /// The steps of several sequences, as measured at one count of them: a verify step by the rows EACH sequence
+        /// verifies, one draft pass for all of them by the tokens each is asked for, and their plain decode step. A step
+        /// of n sequences is not a step of one sequence with n times the rows: each sequence reads its own cache, a
+        /// routed layer reads each row's own experts, and the plain step of several is another graph than a one-row
+        /// verify of them.
+        /// </summary>
+        public sealed class Batch
+        {
+            public Batch(int sequences) => Sequences = sequences;
+
+            /// <summary>The sequences in the measured steps (2 or more).</summary>
+            public int Sequences { get; }
+
+            /// <summary>Microseconds of a verify step by the rows a sequence; 0: not measured; <see cref="Unavailable"/>.</summary>
+            public long[] StepMicros { get; } = new long[MaxRows + 1];
+
+            /// <summary>Microseconds of one draft pass for every sequence by the tokens each is asked for; 0: not measured.</summary>
+            public long[] DraftMicros { get; } = new long[MaxRows + 1];
+
+            /// <summary>Microseconds of the plain decode step of the sequences together; 0: not measured.</summary>
+            public long PlainMicros { get; set; }
+        }
+
+        /// <summary>The measured counts of sequences past one, ascending (empty: a table of one sequence's steps only).</summary>
+        public List<Batch> Batches { get; } = new();
+
+        /// <summary>
+        /// A quantity at <paramref name="sequences"/> from where it was measured: one sequence (<paramref name="read"/>
+        /// of null) and each of <see cref="Batches"/> (0: not measured there). Between two measured counts on their line;
+        /// past the largest on the slope of the two largest (never downward); infinite where an end is. 0 when no batch
+        /// holds it (the caller has its own rule then).
+        /// </summary>
+        private double AcrossSequences(int sequences, Func<Batch?, double> read)
+        {
+            int lowN = 1, belowN = 0;
+            double low = read(null), below = 0;
+            bool any = false;
+            foreach (Batch batch in Batches)
+            {
+                double value = read(batch);
+                if (value <= 0)
+                    continue;
+                any = true;
+                if (batch.Sequences == sequences)
+                    return value;
+                if (batch.Sequences > sequences)
+                {
+                    if (low <= 0)
+                        return value * sequences / batch.Sequences;
+                    if (double.IsInfinity(low) || double.IsInfinity(value))
+                        return double.PositiveInfinity;
+                    return low + (value - low) * (sequences - lowN) / (batch.Sequences - lowN);
+                }
+                belowN = lowN;
+                below = low;
+                lowN = batch.Sequences;
+                low = value;
+            }
+            if (!any)
+                return 0;
+            if (double.IsInfinity(low))
+                return double.PositiveInfinity;
+            double slope = belowN > 0 && below > 0 && !double.IsInfinity(below) ? Math.Max(0, (low - below) / (lowN - belowN)) : low / lowN;
+            return low + slope * (sequences - lowN);
+        }
+
+        /// <summary>
+        /// Ticks of a verify step of <paramref name="sequences"/> sequences of <paramref name="rows"/> rows each. Read off
+        /// the measured counts of sequences (<see cref="Batches"/>); a table of one sequence's steps alone prices it as that
+        /// many rows of one sequence.
+        /// </summary>
+        public double StepTicks(int sequences, int rows)
+        {
+            rows = Math.Max(1, rows);
+            if (sequences <= 1)
+                return StepTicks(rows);
+            double measured = AcrossSequences(sequences, batch => Read(batch == null ? StepMicros : batch.StepMicros, rows, perUnit: false));
+            return measured > 0 ? measured : StepTicks(sequences * rows);
+        }
+
+        /// <summary>Ticks of the plain decode step of <paramref name="sequences"/> sequences together: measured, else
+        /// their one-row verify step's.</summary>
+        public double PlainStepTicks(int sequences)
+        {
+            if (sequences <= 1)
+                return PlainTicks;
+            double scale = System.Diagnostics.Stopwatch.Frequency / 1e6;
+            double measured = AcrossSequences(sequences, batch => batch == null ? PlainTicks : batch.PlainMicros * scale);
+            return measured > 0 ? measured : StepTicks(sequences, 1);
+        }
+
+        /// <summary>Ticks of the draft passes of <paramref name="sequences"/> sequences asked for <paramref name="tokens"/>
+        /// tokens each: one pass for all of them where that was measured, else a pass a sequence; 0 when none was measured.</summary>
+        public double DraftTicks(int sequences, int tokens)
+        {
+            if (sequences <= 1)
+                return DraftTicks(tokens);
+            double measured = AcrossSequences(sequences, batch => Read(batch == null ? DraftMicros : batch.DraftMicros, tokens, DraftsPerToken));
+            return measured > 0 ? measured : sequences * DraftTicks(tokens);
+        }
 
         /// <summary>Ticks (<see cref="System.Diagnostics.Stopwatch"/>) of a verify step of <paramref name="rows"/> rows in
         /// all; <see cref="double.PositiveInfinity"/> for a width that cannot run, 0 when nothing was measured.</summary>
@@ -180,6 +283,15 @@ namespace TensorSharp.Runtime.Speculative
                 };
                 Fill(table.StepMicros, root.GetProperty("stepMicros"));
                 Fill(table.DraftMicros, root.GetProperty("draftMicros"));
+                foreach (JsonElement entry in root.GetProperty("batches").EnumerateArray())
+                {
+                    var batch = new Batch(entry.GetProperty("sequences").GetInt32()) { PlainMicros = entry.GetProperty("plainMicros").GetInt64() };
+                    Fill(batch.StepMicros, entry.GetProperty("stepMicros"));
+                    Fill(batch.DraftMicros, entry.GetProperty("draftMicros"));
+                    if (batch.Sequences < 2 || (table.Batches.Count > 0 && table.Batches[^1].Sequences >= batch.Sequences))
+                        return null;
+                    table.Batches.Add(batch);
+                }
                 return table.StepMicros[1] > 0 ? table : null;
             }
             catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or KeyNotFoundException
@@ -220,6 +332,17 @@ namespace TensorSharp.Runtime.Speculative
                     json.WriteNumber("plainMicros", PlainMicros);
                     Write(json, "stepMicros", StepMicros);
                     Write(json, "draftMicros", DraftMicros);
+                    json.WriteStartArray("batches");
+                    foreach (Batch batch in Batches)
+                    {
+                        json.WriteStartObject();
+                        json.WriteNumber("sequences", batch.Sequences);
+                        json.WriteNumber("plainMicros", batch.PlainMicros);
+                        Write(json, "stepMicros", batch.StepMicros);
+                        Write(json, "draftMicros", batch.DraftMicros);
+                        json.WriteEndObject();
+                    }
+                    json.WriteEndArray();
                     json.WriteEndObject();
                 }
                 File.Move(temporary, path, overwrite: true);
@@ -253,7 +376,12 @@ namespace TensorSharp.Runtime.Speculative
                 return parts.Count == 0 ? "none" : string.Join(" ", parts);
             }
             string plain = PlainMicros > 0 ? string.Create(CultureInfo.InvariantCulture, $"plain step {PlainMicros / 1000.0:F1} ms, ") : "";
-            return $"{plain}verify ms by rows [{Row(StepMicros)}], draft ms by tokens [{Row(DraftMicros)}]{(DraftsPerToken ? " (per token)" : "")}";
+            var text = new System.Text.StringBuilder(
+                $"{plain}verify ms by rows [{Row(StepMicros)}], draft ms by tokens [{Row(DraftMicros)}]{(DraftsPerToken ? " (per token)" : "")}");
+            foreach (Batch batch in Batches)
+                text.Append(string.Create(CultureInfo.InvariantCulture,
+                    $"; {batch.Sequences} sequences: plain step {batch.PlainMicros / 1000.0:F1} ms, verify by rows each [{Row(batch.StepMicros)}], draft [{Row(batch.DraftMicros)}]"));
+            return text.ToString();
         }
     }
 }

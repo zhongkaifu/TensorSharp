@@ -1157,11 +1157,22 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   a 24-token dummy prompt, the windows the trunk runs for 2 to 9, 12 and 16 rows, five passes each of which the first
   two build and record the plan, the drafter's passes through the speculator itself), and written to
   `TENSORSHARP_SPEC_COSTS_DIR` or `~/.cache/tensorsharp/spec-costs/`. Its key holds the model files, the
-  architecture, the drafter, the backend, the machine and the build. Later launches read it (the load line
+  architecture, the drafter, the backend, the machine, the name of each GPU the model runs on (a host with different
+  cards keeps a table for each), the most sequences the scheduler runs at once and the build. Later launches read it (the load line
   `Speculation costs: read ...` names the file) and never measure again while it exists; delete the file to measure
   again. A width whose buffers found no memory is marked as one the device cannot verify. Qwen4-35B-A3B UD-Q4_K_XL
   with DFlash2 on an M5 Pro (`ggml_metal`): plain step 17.0 ms; verify 17.1 / 22.8 / 25.6 / 28.6 / 30.8 / 33.4 / 36.2 /
   39.1 ms for 1 to 8 rows, 46.1 for 9, 54.3 for 12, 65.4 for 16; a draft pass 3.8 to 4.7 ms for 1 to 7 tokens.
+- **Steps of several sequences** are measured too, because a step of four requests is not a step of one request
+  with four times the rows: each sequence reads its own cache, a routed layer reads each row's own experts, and the
+  plain step of several is another graph than their one-row verify. For 2, 4, 8 and 16 sequences (up to
+  `TS_SCHED_MAX_RUNNING_SEQS`; throwaway slots beside the first, released afterwards) the calibration times their
+  plain decode step, their verify at 1, 2, 4, 8 and 16 rows a sequence up to 64 rows in all (four passes, the first
+  two build and record), and one draft pass for all of them where the drafter makes one (a block drafter's batched
+  pass, the per-token heads' chained pass). A count between two measured ones is read on their line, one past the
+  largest on the slope of the two largest, a window past the widest measured on the slope of its two widest; a
+  table without these (a context too short to hold the passes) prices `n` sequences of `w` rows as `n x w` rows
+  of one sequence and their drafts as a pass each.
 - **Acceptance** is counted, not timed: the rate at which a proposal is accepted given the ones before it, by the
   drafter's own confidence (ten bins that start from the confidence itself, corrected per position) or by position
   where it reports none. The counts decay (a half-life of 14 windows) and a new request keeps half of them. They
@@ -1171,7 +1182,12 @@ Under the cost governor the unified step now sizes both from a **cost table** an
 - **The window** is the one whose expected accepted drafts most exceed the tokens its extra time is worth:
   `sum of P(first j drafts all accepted), j < w` minus `rate x (cost(w) - cost(1))`, where the rate is the tokens per
   unit of table time the requests have been decoding at, never under plain decoding's. No window pays: the anchor
-  alone. Several requests share the window chosen from the sum of their expectations.
+  alone. Several requests share the window chosen from the sum of their expectations, priced at the table's time
+  for a step of that many sequences. Under the table they are offered the trunk's own window (16 rows a sequence):
+  the fixed expert-row budget that a routed-expert model splits between its sequences without a table (8 rows in
+  all by default, which leaves three or more requests one proposal each or none) no longer applies, since the
+  measured cost of the rows on this device bounds the window instead. A verify of several sequences that finds no
+  device memory for a window wider than the budget declines once, and later steps stay under its rows.
 - **The draft width** (a per-token head's chain, a block drafted as wide as its window) is the count whose expected
   yield pays for its passes and rows, planned again every four steps and after a window that kept all or none of its
   drafts. A block made in one pass is asked for whole, so DFlash2 proposes its seven.
@@ -1184,7 +1200,11 @@ Under the cost governor the unified step now sizes both from a **cost table** an
   at the table's plain step. A lone request's rounds therefore take no baseline steps (the three or four plain steps
   a round ran to measure plain decoding): the table already holds the price, and each of them gave up the tokens a
   speculative step makes in its time. A lone request whose drafter is parked, and whose drafter picks up after a gap (a
-  per-token head without state of its own), decodes on the plain step itself.
+  per-token head without state of its own), decodes on the plain step itself. Steps of several requests have a
+  governor per count of sequences, on every model under the table (without one, only where the model asks for it):
+  it reads the table's plain step of that many sequences, so it takes no baseline steps either, judges each step at
+  the table's time for its window and the draft passes that ran, and parks the drafters of a count where drafting
+  loses. Parked requests whose drafters all pick up after a gap decode on their plain step together.
 
 **Nothing here reads the clock.** The policy decides which rows a verify computes, and on a backend whose multi-row
 kernels round apart from its one-row ones another window can end in another token at a near-tie (see

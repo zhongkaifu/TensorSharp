@@ -39,31 +39,41 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
     /// The engine under the measured-cost policy (the trunk has a cost table, the governor is on): what one request and
     /// several decode with their drafts, windows and prompt-lookup chains sized from the table is what they decode
     /// plainly, token for token on the CPU. With a table whose rows are nearly free (the widest windows, every lookup
-    /// chain taken) and with one whose rows are dear (narrow windows, exploration rows, parked drafters).
+    /// chain taken) and with one whose rows are dear (narrow windows, exploration rows, parked drafters); for one
+    /// request and for three and six at once, whose steps are priced from the table's steps of several sequences and
+    /// offered the trunk's own window (with cheap rows, three or more verify past the two rows a fixed budget left them).
     /// </summary>
     [GgmlTheory(BackendType.GgmlCpu)]
-    [InlineData(false, 100)]
-    [InlineData(true, 100)]
-    [InlineData(false, 6_000)]
-    [InlineData(true, 6_000)]
-    public Task EngineUnderTheMeasuredPolicyDecodesAsPlain_OnCpu(bool blockDraft, int rowMicros)
-        => PolicyDecodesAsPlain(BackendType.GgmlCpu, blockDraft, rowMicros, nearTie: 0);
+    [InlineData(false, 100, 3)]
+    [InlineData(true, 100, 3)]
+    [InlineData(false, 6_000, 3)]
+    [InlineData(true, 6_000, 3)]
+    [InlineData(false, 100, 6)]
+    [InlineData(true, 100, 6)]
+    [InlineData(false, 6_000, 6)]
+    [InlineData(true, 6_000, 6)]
+    public Task EngineUnderTheMeasuredPolicyDecodesAsPlain_OnCpu(bool blockDraft, int rowMicros, int requests)
+        => PolicyDecodesAsPlain(BackendType.GgmlCpu, blockDraft, rowMicros, nearTie: 0, requests);
 
     [GgmlTheory(BackendType.GgmlMetal)]
-    [InlineData(false, 100)]
-    [InlineData(true, 100)]
-    [InlineData(true, 6_000)]
-    public Task EngineUnderTheMeasuredPolicyDecodesAsPlain_OnMetal(bool blockDraft, int rowMicros)
-        => PolicyDecodesAsPlain(BackendType.GgmlMetal, blockDraft, rowMicros, nearTie: 5e-2);
+    [InlineData(false, 100, 3)]
+    [InlineData(true, 100, 3)]
+    [InlineData(true, 6_000, 3)]
+    [InlineData(false, 100, 6)]
+    [InlineData(true, 100, 6)]
+    public Task EngineUnderTheMeasuredPolicyDecodesAsPlain_OnMetal(bool blockDraft, int rowMicros, int requests)
+        => PolicyDecodesAsPlain(BackendType.GgmlMetal, blockDraft, rowMicros, nearTie: 5e-2, requests);
 
     [GgmlTheory(BackendType.GgmlCuda)]
-    [InlineData(false, 100)]
-    [InlineData(true, 100)]
-    [InlineData(true, 6_000)]
-    public Task EngineUnderTheMeasuredPolicyDecodesAsPlain_OnCuda(bool blockDraft, int rowMicros)
-        => PolicyDecodesAsPlain(BackendType.GgmlCuda, blockDraft, rowMicros, nearTie: 5e-2);
+    [InlineData(false, 100, 3)]
+    [InlineData(true, 100, 3)]
+    [InlineData(true, 6_000, 3)]
+    [InlineData(false, 100, 6)]
+    [InlineData(true, 100, 6)]
+    public Task EngineUnderTheMeasuredPolicyDecodesAsPlain_OnCuda(bool blockDraft, int rowMicros, int requests)
+        => PolicyDecodesAsPlain(BackendType.GgmlCuda, blockDraft, rowMicros, nearTie: 5e-2, requests);
 
-    private async Task PolicyDecodesAsPlain(BackendType backend, bool blockDraft, int rowMicros, double nearTie)
+    private async Task PolicyDecodesAsPlain(BackendType backend, bool blockDraft, int rowMicros, double nearTie, int requests)
     {
         using var scope = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F32);
         string target = Qwen4ExpSyntheticModelBuilder.Write(Path.Combine(_dir, "target.gguf"), indexerTopK: 8);
@@ -75,22 +85,42 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
         for (int rows = 1; rows <= SpeculationCostTable.MaxRows; rows++)
             table.StepMicros[rows] = 10_000 + (long)rowMicros * (rows - 1);
         table.DraftMicros[1] = 500;
+        // Steps of two and of four sequences, as a calibration measures them: half a millisecond a sequence on the
+        // one-row step, and rowMicros for each further row of each sequence.
+        foreach (int sequences in new[] { 2, 4 })
+        {
+            var batch = new SpeculationCostTable.Batch(sequences) { PlainMicros = 10_000 + 300 * sequences };
+            for (int rows = 1; rows <= SpeculationCostTable.MaxRows; rows++)
+                batch.StepMicros[rows] = 10_000 + 500 * sequences + (long)rowMicros * sequences * (rows - 1);
+            table.Batches.Add(batch);
+        }
         var windows = new List<int>();
+        int widestOfSeveral = 0;
         var served = new List<SequenceState>();
         ModelBase Create() => new Qwen4ExpRuntimeModel(target, backend, draftModelPath: draft) { SpecCostTableForTests = table };
         // Prompts that repeat themselves: prompt lookup has continuations to propose from the first step.
-        int[][] prompts =
-        [
+        int[][] prompts = new[]
+        {
             Enumerable.Range(0, 48).Select(i => 9 + i % 12).ToArray(),
             Enumerable.Range(0, 40).Select(i => 31 + i % 8).ToArray(),
             Enumerable.Range(0, 36).Select(i => 50 + i % 9).ToArray(),
-        ];
+            Enumerable.Range(0, 44).Select(i => 17 + i % 11).ToArray(),
+            Enumerable.Range(0, 42).Select(i => 70 + i % 7).ToArray(),
+            Enumerable.Range(0, 38).Select(i => 24 + i % 10).ToArray(),
+        }.Take(requests).ToArray();
         await SpeculativeRuntimeChecks.AssertEngineSpeculationMatchesPlain(Create, new SpeculationOptions { Enabled = true },
-            $"measured policy, {(blockDraft ? "block" : "chain")} drafter, {rowMicros} us a row, {backend}", maxNew: 40, prompts: prompts,
-            nearTie: nearTie, governed: true, verifyObserver: record => windows.Add(record.Window), served: served);
+            $"measured policy, {(blockDraft ? "block" : "chain")} drafter, {rowMicros} us a row, {requests} requests, {backend}", maxNew: 40,
+            prompts: prompts, nearTie: nearTie, governed: true, verifyObserver: record =>
+            {
+                windows.Add(record.Window);
+                if (record.Ids.Length >= 3) widestOfSeveral = Math.Max(widestOfSeveral, record.Window);
+            }, served: served);
         // Every request's windows were sized from the table (not by the speculator's own window and gate).
         Assert.NotEmpty(windows);
         Assert.NotEmpty(served);
+        // Three or more requests at once verified more than the two rows each a fixed expert-row budget leaves them.
+        if (rowMicros <= 100)
+            Assert.True(widestOfSeveral > 2, $"the widest window of three or more requests was {widestOfSeveral} rows");
         Assert.All(served, seq => Assert.True(seq.SpecStats?.SizedFromCostTable == true, $"{seq.RequestId} was not sized from the cost table"));
     }
 
@@ -115,6 +145,9 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
             {
                 Assert.NotNull(model.SpecCostTable);
                 Assert.Null(model.SlotLengthForTests("\u0001spec-costs"));
+                // The slots the steps of several sequences were timed on are released with the first.
+                for (int other = 1; other < 16; other++)
+                    Assert.Null(model.SlotLengthForTests($"\u0001spec-costs-{other}"));
             }
             else
                 Assert.Null(model.SpecCostTable);
@@ -157,6 +190,20 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
         Assert.Equal(table.StepMicros, second.Table!.StepMicros);
         Assert.Equal(table.DraftMicros, second.Table.DraftMicros);
         Assert.Equal(table.PlainMicros, second.Table.PlainMicros);
+        // Steps of several sequences were timed too (two and four at least; up to what the scheduler runs at once): their
+        // plain step, and their verify at one row a sequence and wider. The second load read the same numbers.
+        Assert.True(table.Batches.Count >= 2 && table.Batches[0].Sequences == 2 && table.Batches[1].Sequences == 4,
+            $"steps of several sequences: {table.Describe()}");
+        Assert.Equal(table.Batches.Count, second.Table.Batches.Count);
+        for (int b = 0; b < table.Batches.Count; b++)
+        {
+            SpeculationCostTable.Batch batch = table.Batches[b];
+            Assert.True(batch.PlainMicros > 0 && batch.StepMicros[1] > 0 && batch.StepMicros[2] > 0, $"{batch.Sequences} sequences: {table.Describe()}");
+            Assert.True(table.StepTicks(batch.Sequences, 3) > 0 && !double.IsInfinity(table.StepTicks(batch.Sequences, 3)));
+            Assert.Equal(batch.StepMicros, second.Table.Batches[b].StepMicros);
+            Assert.Equal(batch.DraftMicros, second.Table.Batches[b].DraftMicros);
+            Assert.Equal(batch.PlainMicros, second.Table.Batches[b].PlainMicros);
+        }
         Assert.Single(Directory.GetFiles(costs, "*.json"));
         Assert.Contains(SpeculationCostTable.BuildId, table.Identity);
 

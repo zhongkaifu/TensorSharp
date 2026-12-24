@@ -46,6 +46,9 @@ namespace TensorSharp.Models
 
         protected readonly GgufFile _gguf;
         private readonly GgmlContext _ggmlContext;
+
+        /// <summary>The ggml context the model runs on (null on other backends): its backend type and device indices.</summary>
+        private protected GgmlContext GgmlDeviceContext => _ggmlContext;
         // False when the context belongs to a caller-supplied tensor-parallel group, which
         // outlives this model; the owner releases the context's pool when it is disposed.
         private readonly bool _ownsGgmlContext;

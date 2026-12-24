@@ -3899,7 +3899,13 @@ namespace TensorSharp.Runtime.Scheduling
                 return false;
             bool canonical = batched.CanonicalGreedyPrefillChunk > 0;
             int window = batched.BatchedSpecWindow(n);
-            if (window < 2)
+            // Where the step is sized from the target's cost table, its sequences are offered the trunk's own window: the
+            // table's time for steps of several sequences bounds what they verify, not a fixed budget of rows split
+            // between them (which left three or more requests of a routed-expert model one proposal each, or none).
+            int budgetWindow = window;
+            int offered = n > 1 && spec.SpecCostTable != null && MayBeSizedFromCosts(decodeWork)
+                ? Math.Max(window, batched.BatchedSpecTrunkWindow(n)) : window;
+            if (offered < 2)
                 return false;
             // Sequences that sample join when the trunk returns every row's logits: each draws its
             // rows with its own sampler, as its solo step does (a draft is kept while the draw equals it).
@@ -3941,6 +3947,11 @@ namespace TensorSharp.Runtime.Scheduling
             // Under the policy every sequence may take a prompt-lookup chain in place of a drafter pass (ContextLookup):
             // up to the widest window the trunk verifies, whatever the drafter's block.
             bool lookups = policy != null && s_specLookup && !Speculation.LookupDisabledForTests;
+            if (policy != null && n > 1)
+                // (Never past the rows a verify of this many sequences was refused at: SpecVerifyRowsRefused.)
+                window = Math.Max(window, Math.Min(offered, (_specVerifyRowsRefused - 1) / n));
+            if (window < 2)
+                return false;
             int fullWindow = window;
             // Drafts are proposed for the widest window; the verify then takes four rows
             // when every sequence's confidence-gated draft fits them, the whole window
@@ -4031,7 +4042,9 @@ namespace TensorSharp.Runtime.Scheduling
             BatchedSpecGovernor? batchGovernor = null;
             // The original lane count chose the window. A step dropping ending lanes keeps that cap and
             // should not inform the governor for the smaller, normally wider group.
-            if (!solo && ending == null && batched.BatchedSpecCostGovernor && batched.BatchedSpecExactWindow
+            // Under the measured-cost policy every model's steps of several sequences are judged (the table holds what
+            // their plain step costs); without it, those of a model that asks for it.
+            if (!solo && ending == null && (batched.BatchedSpecCostGovernor || policy != null) && batched.BatchedSpecExactWindow
                 && !Speculation.GovernorDisabledForTests && SpeculationCostGovernor.AdaptiveEnvironmentSnapshot != "0")
             {
                 var key = (n, sampledVerify);
@@ -4039,6 +4052,16 @@ namespace TensorSharp.Runtime.Scheduling
                     _batchedSpecGovernors.Add(key, batchGovernor = new BatchedSpecGovernor(n));
                 if (!decodeWork.Exists(work => Array.IndexOf(batchGovernor.Requests, work.Sequence.RequestId) >= 0))
                     batchGovernor.Cost.NewSequence();
+            }
+            // A parked step of sequences whose drafters all pick up after a gap is their plain decode step; else the
+            // one-row verify that keeps the drafters in step. The table holds either price for this many sequences, so
+            // their governor takes no baseline steps and judges on the table's time: its verdicts follow the requests.
+            bool plainPark = policy != null && batchGovernor != null && Array.TrueForAll(ctxs, ctx => ctx.Exec.CanParkOnPlainStep);
+            if (policy != null && batchGovernor != null)
+            {
+                batchGovernor.Cost.Yield.Costs ??= policy.Costs;
+                batchGovernor.Cost.KnownPlainTicksPerToken =
+                    (double)(plainPark ? policy.ModeledPlainStepTicks(n) : policy.ModeledStepTicks(n, 1, 0, 0)) / n;
             }
             bool batchAllows = batchGovernor?.Cost.AllowsSpeculation() ?? true;
             for (int i = 0; i < n; i++)
@@ -4131,6 +4154,19 @@ namespace TensorSharp.Runtime.Scheduling
             if (n == 1 && !anyLookup && !suffix && ctxs[0].Exec.ParkedOnPlainDecode)
             {
                 ctxs[0].OnPlainPark = true;
+                return false;
+            }
+            // Several requests their governor has parked decode on the plain step together likewise (no lookup proposal
+            // serves any of them this step): the step is the governor's parked one, at the table's price.
+            if (plainPark && !batchAllows && batchGovernor!.Cost.IsParked && !anyLookup)
+            {
+                batchGovernor.Requests = requestIds;
+                batchGovernor.Cost.Record(false, n, policy!.ModeledPlainStepTicks(n));
+                foreach (var ctx in ctxs)
+                {
+                    ctx.OnPlainPark = true;
+                    ctx.Exec.NoteBatchParkedStep();
+                }
                 return false;
             }
             if (!suffix && !anyLookup)
@@ -4331,11 +4367,15 @@ namespace TensorSharp.Runtime.Scheduling
             {
                 if (!batched.TryBatchedSpecVerifyLogits(requestIds, positions, window, tokens, rowFeatures!,
                         ref _batchedSpecLogits, (long)n * window * vocab, out rowLogits, reservedRows))
+                {
+                    NoteVerifyRefused(policy, n, window, budgetWindow);
                     return false;
+                }
             }
             else if (!canonical && !batched.TryBatchedSpecVerify(requestIds, positions, window, tokens, drawn, rowFeatures!, reservedRows))
             {
                 if (suffix) ctxs[0].NextSuffixProbe = positions[0] + suffixWidth;
+                NoteVerifyRefused(policy, n, window, budgetWindow);
                 return false;
             }
             long verified = Timestamp();
@@ -4513,15 +4553,18 @@ namespace TensorSharp.Runtime.Scheduling
                 ctxs[i].Exec.AddBatchCatchUp(flushShare, drafts[i].Count > 0);
             // The rate the policy prices a window's time at, and the step as the governor of several sequences judges it:
             // in the cost table's time (no clock decides a window).
-            int askedDrafts = 0;
+            int askedDrafts = 0, draftLanes = 0;
             for (int i = 0; i < n; i++)
+            {
                 askedDrafts = Math.Max(askedDrafts, ctxs[i].Exec.StepDraftTokens);
-            policy?.RecordStep(n, kept.Sum(), window, askedDrafts);
+                if (ctxs[i].Exec.StepDraftTokens > 0) draftLanes++;
+            }
+            policy?.RecordStep(n, kept.Sum(), window, askedDrafts, draftLanes);
             if (batchGovernor != null)
             {
                 batchGovernor.Requests = requestIds;
                 batchGovernor.Cost.Record(Array.Exists(ctxs, ctx => ctx.Exec.BatchStepDrafted), kept.Sum(),
-                    policy != null ? policy.ModeledStepTicks(n, window, askedDrafts) : Timestamp() - started);
+                    policy != null ? policy.ModeledStepTicks(n, window, askedDrafts, draftLanes) : Timestamp() - started);
             }
             if (ending != null)
                 foreach (var (seq, ctx, anchor) in ending)
@@ -4540,6 +4583,28 @@ namespace TensorSharp.Runtime.Scheduling
                     (batchGovernor == null ? "" : $" batch-governor={batchGovernor.Cost.Wins}/{batchGovernor.Cost.Losses} parked={batchGovernor.Cost.ParkedSteps}"));
             }
             return true;
+        }
+
+        /// <summary>Whether a step of these sequences may be sized from the target's cost table: none of them holds a
+        /// speculative context that is not (an operator's gate, a profile whose governor does not measure). Sequences
+        /// without a context yet are armed by the step, which then knows.</summary>
+        private bool MayBeSizedFromCosts(List<ScheduledSequenceWork> decodeWork)
+        {
+            foreach (var work in decodeWork)
+                if (_fusedSpecCtx.TryGetValue(work.Sequence.RequestId, out var ctx) && ctx.Exec != null && ctx.Exec.Yield == null)
+                    return false;
+            return true;
+        }
+
+        // The fewest rows in all (sequences x window) a verify of several sequences sized past the row budget was refused at
+        // (no device memory for its buffers, after one retry): later steps of the executor stay under it, so a width the
+        // table did not measure and the device cannot run costs one declined step, not one every step.
+        private int _specVerifyRowsRefused = int.MaxValue;
+
+        private void NoteVerifyRefused(SpeculationYieldPolicy? policy, int sequences, int window, int budgetWindow)
+        {
+            if (policy != null && sequences > 1 && window > Math.Max(1, budgetWindow))
+                _specVerifyRowsRefused = Math.Min(_specVerifyRowsRefused, sequences * window);
         }
 
         /// <summary>

@@ -41,6 +41,18 @@ public abstract partial class StandardDecoderModel
     /// (<see cref="SelectBatchedVerifyWindow"/>: its row classes where it has them); the table reads the rest off these.</summary>
     private static readonly int[] CalibrationRows = [16, 12, 9, 8, 7, 6, 5, 4, 3, 2];
 
+    /// <summary>The counts of sequences a calibration times steps of several for, up to what the scheduler runs at once:
+    /// the table reads the counts between them off these (<see cref="SpeculationCostTable.Batches"/>).</summary>
+    private static readonly int[] CalibrationSequences = [2, 4, 8, 16];
+
+    /// <summary>The rows a sequence a calibration asks the trunk's window for in a step of several, widest first, and the
+    /// most rows in all such a step is timed at (wider steps are read off the slope of the widest two timed).</summary>
+    private static readonly int[] CalibrationBatchRows = [16, 8, 4, 2];
+    private const int CalibrationBatchRowCap = 64;
+
+    /// <summary>Steps timed per cell of several sequences: two that build and record, and two kept (the quicker counts).</summary>
+    private const int CalibrationBatchPasses = 4;
+
     /// <summary>
     /// Reads this model's cost table, or measures and writes it (once per model, drafter, backend, device and build).
     /// Only where speculation is configured, the cost governor measures (TS_SPEC_ADAPTIVE is not 0) and the operator set
@@ -68,9 +80,10 @@ public abstract partial class StandardDecoderModel
             return false;
         try
         {
+            // (The key holds the sequences the scheduler runs at once: the table times steps of up to that many.)
             string identity = SpeculationCostTable.IdentityFor(ModelFilePaths, Config.Architecture,
-                $"{speculator.Describe()}x{speculator.ScoredDraftCapacity}", _backend.ToString(), SpecCostDevice(),
-                SpeculationCostTable.BuildId);
+                $"{speculator.Describe()}x{speculator.ScoredDraftCapacity}", _backend.ToString(),
+                $"{SpecCostDevice()}/x{CalibrationSequenceLimit}", SpeculationCostTable.BuildId);
             string path = SpeculationCostTable.PathFor(directory, identity);
             SpeculationCostTable table = SpeculationCostTable.TryLoad(path, identity);
             if (table != null)
@@ -105,15 +118,40 @@ public abstract partial class StandardDecoderModel
         }
     }
 
-    /// <summary>The device part of a table's key: the machine, and the devices its GPU backends were limited to.</summary>
-    private static string SpecCostDevice()
+    /// <summary>The device part of a table's key: the machine, the devices its GPU backends were limited to, and the
+    /// name of each device the model runs on (a host with different cards keeps a table for each: the same build and
+    /// model on its other card costs differently).</summary>
+    private string SpecCostDevice()
     {
         string device = Environment.MachineName;
         foreach (string name in new[] { "CUDA_VISIBLE_DEVICES", "GGML_VK_VISIBLE_DEVICES" })
             if (Environment.GetEnvironmentVariable(name) is { Length: > 0 } visible)
                 device += $"/{name}={visible}";
-        return device;
+        var context = GgmlDeviceContext;
+        return device + SpecCostDeviceNames(context?.BackendType.ToString(), context?.DeviceIds,
+            id => TensorSharp.GGML.GgmlBasicOps.GetGpuDeviceDescription(context.BackendType, id));
     }
+
+    /// <summary>"/backend:index=name" for each device (the index alone where the backend gives no name); empty without devices.</summary>
+    internal static string SpecCostDeviceNames(string backend, int[] deviceIds, Func<int, string> describe)
+    {
+        if (deviceIds == null || deviceIds.Length == 0)
+            return "";
+        var names = new System.Text.StringBuilder();
+        foreach (int id in deviceIds)
+        {
+            string name = null;
+            try { name = describe(id); }
+            catch (Exception ex) when (ex is not (StackOverflowException or AccessViolationException)) { }
+            names.Append('/').Append(backend).Append(':').Append(id);
+            if (!string.IsNullOrWhiteSpace(name)) names.Append('=').Append(name.Trim());
+        }
+        return names.ToString();
+    }
+
+    /// <summary>The most sequences a calibration times a step of: what the scheduler runs at once, within the counts it times.</summary>
+    private static int CalibrationSequenceLimit
+        => Math.Clamp(SchedulerConfig.FromEnvironment().MaxNumRunningSequences, 1, CalibrationSequences[^1]);
 
     /// <summary>
     /// Times plain decode steps, verify steps of every window the trunk takes and draft passes of every width the drafter
@@ -142,6 +180,11 @@ public abstract partial class StandardDecoderModel
         int reserve = promptTokens + (widths.Count + 1) * CalibrationPasses + 2 * slotWindow + draftCap + 8;
         if (reserve > MaxContextLength)
             return null;
+        // The steps of several sequences advance every slot a row a pass: their plain step and each of their windows.
+        int batchReserve = reserve + CalibrationSequences.Length * (CalibrationBatchRows.Length + 2) * CalibrationBatchPasses;
+        int sequenceLimit = batchReserve <= MaxContextLength ? CalibrationSequenceLimit : 1;
+        if (sequenceLimit > 1) reserve = batchReserve;
+        var batchKeys = new List<string>();
 
         var table = new SpeculationCostTable { DraftsPerToken = speculator.DraftsPerToken };
         const string key = "\u0001spec-costs";
@@ -154,7 +197,7 @@ public abstract partial class StandardDecoderModel
         {
             EnsureSequenceSlot(key, reserve, reserve);
             if (!PrefillVerifyWarmup(ids, promptTokens, safeToken)) return null;
-            TimePlainSteps(table, ids, position, safeToken);
+            table.PlainMicros = TimePlainSteps(ids, position, safeToken, CalibrationPasses);
 
             var drawn = new int[slotWindow];
             // Rows of different tokens: a window of one repeated token would route every row to the same experts and
@@ -201,7 +244,12 @@ public abstract partial class StandardDecoderModel
                 measured = true;
             }
             if (measured && table.StepMicros[1] > 0)
+            {
                 TimeDraftPasses(speculator, table, key, position[0], draftCap, safeToken);
+                if (sequenceLimit > 1)
+                    TimeBatchedSteps(speculator, table, key, position[0], promptTokens, reserve, slotWindow, draftCap, safeToken,
+                        sequenceLimit, batchKeys);
+            }
         }
         catch (SequenceSlotUnavailableException) { }
         catch (OutOfMemoryException) { }
@@ -213,6 +261,11 @@ public abstract partial class StandardDecoderModel
                 target.ReleaseDraftState(key);
                 RestorePrimaryCache();
                 OnSequenceReleased(key);
+                foreach (string other in batchKeys)
+                {
+                    target.ReleaseDraftState(other);
+                    OnSequenceReleased(other);
+                }
                 _keptVerify = null;
             }
             finally
@@ -226,23 +279,204 @@ public abstract partial class StandardDecoderModel
 
     /// <summary>Plain decode steps on the calibration slot (one token a step, as a request that does not speculate
     /// decodes): the price a parked request pays, and the one drafting is judged against.</summary>
-    private void TimePlainSteps(SpeculationCostTable table, string[] ids, int[] position, int safeToken)
+    private long TimePlainSteps(string[] ids, int[] position, int safeToken, int passes)
     {
-        var samples = new List<long>(CalibrationPasses);
-        var logits = new float[1][];
-        var next = new int[1];
+        int n = ids.Length;
+        var samples = new List<long>(passes);
+        var logits = new float[n][];
+        var next = new int[n];
+        var tokens = new int[n][];
+        for (int i = 0; i < n; i++) tokens[i] = [safeToken];
         bool greedy = SupportsUnifiedGreedyIds;
-        for (int pass = 0; pass < CalibrationPasses; pass++)
+        for (int pass = 0; pass < passes; pass++)
         {
             long t0 = Stopwatch.GetTimestamp();
-            bool ran = greedy ? TryForwardUnifiedGreedy(ids, [[safeToken]], [position[0]], next)
-                : TryForwardSlots(ids, [[safeToken]], [position[0]], logits);
-            if (!ran) return;
-            position[0]++;
+            bool ran = greedy ? TryForwardUnifiedGreedy(ids, tokens, (int[])position.Clone(), next)
+                : TryForwardSlots(ids, tokens, (int[])position.Clone(), logits);
+            if (!ran) return 0;
+            for (int i = 0; i < n; i++) position[i]++;
             if (pass > 1) samples.Add(Stopwatch.GetTimestamp() - t0);
         }
+        return Micros(samples);
+    }
+
+    /// <summary>The kept samples' middle one (the quicker of two), in whole microseconds.</summary>
+    private static long Micros(List<long> samples)
+    {
+        if (samples.Count == 0) return 0;
         samples.Sort();
-        table.PlainMicros = Math.Max(1, samples[samples.Count / 2] * 1_000_000 / Stopwatch.Frequency);
+        return Math.Max(1, samples[(samples.Count - 1) / 2] * 1_000_000 / Stopwatch.Frequency);
+    }
+
+    /// <summary>
+    /// The steps of several sequences (<see cref="SpeculationCostTable.Batches"/>), for each count of
+    /// <see cref="CalibrationSequences"/> up to <paramref name="sequenceLimit"/>: their plain decode step, their verify
+    /// of each window of <see cref="CalibrationBatchRows"/> within <see cref="CalibrationBatchRowCap"/> rows in all, and
+    /// one draft pass for all of them where the drafter makes one. On throwaway slots beside the first
+    /// (<paramref name="keys"/>: the caller releases them). A count whose slots or buffers find no memory ends the
+    /// timing; the counts timed before it stay.
+    /// </summary>
+    private void TimeBatchedSteps(ISpeculator speculator, SpeculationCostTable table, string firstKey, int firstPosition,
+        int promptTokens, int reserve, int slotWindow, int draftCap, int safeToken, int sequenceLimit, List<string> keys)
+    {
+        var target = (IBatchedSpeculativeTarget)this;
+        var ids = new List<string> { firstKey };
+        var at = new List<int> { firstPosition };
+        var samples = new List<long>(CalibrationBatchPasses);
+        try
+        {
+            foreach (int sequences in CalibrationSequences)
+            {
+                if (sequences > sequenceLimit)
+                    break;
+                while (ids.Count < sequences)
+                {
+                    string key = $"{firstKey}-{ids.Count}";
+                    EnsureSequenceSlot(key, reserve, reserve);
+                    keys.Add(key);
+                    if (!PrefillVerifyWarmup([key], promptTokens, safeToken)) return;
+                    target.BindDraftState(key);
+                    ids.Add(key);
+                    at.Add(promptTokens);
+                }
+                string[] lanes = ids.ToArray();
+                int[] position = at.ToArray();
+                var batch = new SpeculationCostTable.Batch(sequences);
+                batch.PlainMicros = TimePlainSteps(lanes, position, safeToken, CalibrationBatchPasses);
+                foreach (string id in lanes) target.BindDraftState(id);
+
+                var widths = new List<int>();
+                foreach (int rows in CalibrationBatchRows)
+                {
+                    if (rows > slotWindow) continue;
+                    int width = Math.Clamp(target.SelectBatchedVerifyWindow(rows, slotWindow, position), rows, slotWindow);
+                    if (sequences * width <= CalibrationBatchRowCap && !widths.Contains(width)) widths.Add(width);
+                }
+                widths.Add(1);
+                bool intact = true;
+                foreach (int width in widths)
+                {
+                    var tokens = new int[sequences * width];
+                    for (int i = 0; i < tokens.Length; i++)
+                        tokens[i] = (int)((1 + (long)i * 7919) % Math.Max(1, Config.VocabSize));
+                    var drawn = new int[tokens.Length];
+                    float[] features = target.BatchedSpecVerifyKeepsDrafter ? null : new float[(long)tokens.Length * SpecFeatureSize];
+                    var kept = new int[sequences];
+                    Array.Fill(kept, 1);
+                    samples.Clear();
+                    bool ran = true;
+                    for (int pass = 0; pass < CalibrationBatchPasses && ran; pass++)
+                    {
+                        long t0 = Stopwatch.GetTimestamp();
+                        try
+                        {
+                            ran = target.TryBatchedSpecVerify(lanes, position, width, tokens, drawn, features, 0);
+                            if (ran) target.CommitBatchedSpecVerify(lanes, position, kept);
+                        }
+                        catch (Exception ex) when (ex is OutOfMemoryException || (ex is InvalidOperationException && IsGraphAllocationFailure(ex)))
+                        {
+                            ran = false;
+                        }
+                        if (!ran) break;
+                        for (int i = 0; i < sequences; i++) position[i]++;
+                        if (pass > 1) samples.Add(Stopwatch.GetTimestamp() - t0);
+                    }
+                    if (ran && samples.Count > 0)
+                    {
+                        batch.StepMicros[width] = Micros(samples);
+                        continue;
+                    }
+                    // No room for this many rows: the device does not verify them (nor wider windows of this many sequences).
+                    batch.StepMicros[width] = SpeculationCostTable.Unavailable;
+                    for (int i = 0; i < sequences && intact; i++)
+                        intact = _slots.TryGetValue(lanes[i], out Slot slot) && slot.Length == position[i];
+                    if (!intact) break;
+                }
+                if (intact && batch.StepMicros[1] > 0)
+                    TimeBatchedDraftPasses(speculator, batch, lanes, position, draftCap, safeToken);
+                if (batch.StepMicros[1] > 0)
+                    table.Batches.Add(batch);
+                if (!intact)
+                    return;   // a failed verify left a slot past its committed rows: no further timing on these slots
+                at = new List<int>(position);
+            }
+        }
+        catch (SequenceSlotUnavailableException) { }
+        catch (OutOfMemoryException) { }
+        catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex)) { }
+    }
+
+    /// <summary>One draft pass for every sequence of a step (the block drafter's batched pass, the per-token heads'
+    /// chained one), as the unified step runs it: its time by the tokens each sequence was asked for. A drafter that
+    /// does not draft for several at once leaves none (each sequence then pays its own pass).</summary>
+    private void TimeBatchedDraftPasses(ISpeculator speculator, SpeculationCostTable.Batch batch, string[] lanes, int[] position,
+        int draftCap, int safeToken)
+    {
+        if (!speculator.NeedsHiddenState)
+            return;
+        var target = (IBatchedSpeculativeTarget)this;
+        int n = lanes.Length;
+        try
+        {
+            var samples = new List<long>(CalibrationDraftPasses);
+            var anchors = new int[n];
+            Array.Fill(anchors, safeToken);
+            if (speculator is BlockDraftSpeculator && target.BatchDraftBlockWidth > 0)
+            {
+                int width = target.BatchDraftTakesNarrowBlocks ? Math.Min(target.BatchDraftBlockWidth, draftCap) : target.BatchDraftBlockWidth;
+                var carries = new float[n][];
+                var tokens = new int[n][];
+                var confidences = new float[n][];
+                for (int i = 0; i < n; i++)
+                {
+                    carries[i] = new float[SpecFeatureSize];
+                    tokens[i] = new int[width];
+                    confidences[i] = new float[width];
+                }
+                for (int pass = 0; pass < CalibrationDraftPasses; pass++)
+                {
+                    foreach (string id in lanes) target.BindDraftState(id);
+                    long t0 = Stopwatch.GetTimestamp();
+                    if (!target.TryDraftBatch(lanes, anchors, carries, (int[])position.Clone(), tokens, confidences)) return;
+                    if (pass > 0) samples.Add(Stopwatch.GetTimestamp() - t0);
+                }
+                batch.DraftMicros[Math.Min(width, SpeculationCostTable.MaxRows)] = Micros(samples);
+            }
+            else if (speculator is DraftHeadSpeculator head && target.SupportsBatchedDraftChain)
+            {
+                var tokens = new int[n][];
+                var rows = new float[n][];
+                var starts = new int[n];
+                var caps = new int[n];
+                var gates = new float[n];
+                var ids = new int[n][];
+                var probabilities = new float[n][];
+                var steps = new int[n];
+                var carry = new float[SpecFeatureSize];
+                for (int pass = 0; pass < CalibrationDraftPasses; pass++)
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        target.BindDraftState(lanes[i]);
+                        if (!target.CanBatchDraftChain(lanes[i])) return;
+                        head.PrepareChain(safeToken, position[i], carry, out tokens[i], out rows[i], out starts[i]);
+                        caps[i] = draftCap;
+                        ids[i] = new int[draftCap];
+                        probabilities[i] = new float[draftCap];
+                    }
+                    long t0 = Stopwatch.GetTimestamp();
+                    if (!target.TryDraftChainBatch(lanes, tokens, rows, starts, caps, gates, ids, probabilities, steps)) return;
+                    if (pass > 0) samples.Add(Stopwatch.GetTimestamp() - t0);
+                }
+                // (Every chain ran to its cap: no gate stops it. The table reads fewer tokens off the per-token cost.)
+                batch.DraftMicros[Math.Min(draftCap, SpeculationCostTable.MaxRows)] = Micros(samples);
+            }
+        }
+        catch (Exception ex) when (ex is not (StackOverflowException or AccessViolationException))
+        {
+            Console.Error.WriteLine($"[{Config.Architecture}] speculation cost calibration: draft passes of {n} sequences not timed ({ex.GetType().Name}: {ex.Message})");
+            Array.Clear(batch.DraftMicros);
+        }
     }
 
     /// <summary>The drafter's passes on the calibration slot: each width it can be asked for (its whole block alone where
