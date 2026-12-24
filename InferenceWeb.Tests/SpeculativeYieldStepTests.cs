@@ -52,19 +52,19 @@ public partial class SpeculativeExecutionTests
         var model = new FakeBatchedSpeculativeModel
         {
             ResumesAfterGap = true, Clock = clock, VerifyCost = YieldStep, VerifyRowCost = rowCost, ExactVerifyWindow = true,
-            SoloVerifyRows = 9,
+            SoloVerifyRows = 9, CostsMeasured = true, PlainCost = plainCost,
         };
         configure(model);
-        ScriptWrongDrafts(model, prompt, steps * 10, wrongShare);
-        var pool = new BlockPool(lanes * 400, BlockSize, BlockSize * 4);
+        ScriptWrongDrafts(model, prompt, steps * 20, wrongShare);
+        var pool = new BlockPool(lanes * 800, BlockSize, BlockSize * 4);
         var scheduler = new ContinuousBatchScheduler(new SchedulerConfig { Speculation = options, StopRepetition = false }, pool);
         var executor = new BatchExecutor(model, pool, scheduler) { Timestamp = clock.Read };
         var work = new List<ScheduledSequenceWork>();
         for (int lane = 0; lane < lanes; lane++)
         {
             string id = $"yield-{lane}";
-            var seq = new SequenceState(id, Enumerable.Range(1, prompt).ToList(), steps * 10, BlockSize, SamplingConfig.Greedy);
-            foreach (var block in pool.AllocateNew(400)!) seq.BlockTable.AppendBlock(block);
+            var seq = new SequenceState(id, Enumerable.Range(1, prompt).ToList(), steps * 20, BlockSize, SamplingConfig.Greedy);
+            foreach (var block in pool.AllocateNew(800)!) seq.BlockTable.AppendBlock(block);
             seq.AdvanceComputedTokens(prompt);
             seq.Status = SequenceStatus.Running;
             seq.PendingDeviceToken = model.ExpectedNext(prompt - 1);
@@ -117,7 +117,9 @@ public partial class SpeculativeExecutionTests
         return new YieldRun(windows, work.ConvertAll(w => w.Sequence), model, clock.Now - t0, tokens, executor, plainPathSteps);
     }
 
-    private static SpeculationOptions YieldBlockOptions => new() { Enabled = true, SpeculatorName = SpeculatorRegistry.Block };
+    // (The fake's stream repeats every 64 tokens: prompt lookup alone would serve it, so the drafter's tests leave it out.)
+    private static SpeculationOptions YieldBlockOptions => new() { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, LookupDisabledForTests = true };
+    private static SpeculationOptions YieldLookupOptions => new() { Enabled = true, SpeculatorName = SpeculatorRegistry.Block };
 
     private static double MeanWindow(List<int> windows, int skip)
         => windows.Skip(skip).Where(w => w > 1).DefaultIfEmpty(1).Average();
@@ -130,8 +132,10 @@ public partial class SpeculativeExecutionTests
     [Fact]
     public void YieldPolicy_BlockDrafter_VerifiesNarrowWhereRowsAreDearAndWideWhereTheyAreCheap()
     {
-        var dear = RunYieldSteps(YieldBlockOptions, m => m.BlockDraftSize = 7, rowCost: 30_000, wrongShare: 0.5, steps: 400);
-        var cheap = RunYieldSteps(YieldBlockOptions, m => m.BlockDraftSize = 7, rowCost: 2_000, wrongShare: 0.5, steps: 400);
+        // (A block pass at 1% of a step: the pass is not what these two runs differ in.)
+        static void Block(FakeBatchedSpeculativeModel m) { m.BlockDraftSize = 7; m.BlockDraftCost = 1_000; }
+        var dear = RunYieldSteps(YieldBlockOptions, Block, rowCost: 30_000, wrongShare: 0.5, steps: 400);
+        var cheap = RunYieldSteps(YieldBlockOptions, Block, rowCost: 2_000, wrongShare: 0.5, steps: 400);
         Assert.NotNull(dear.Sequences[0].SpecStats);
         Assert.InRange(MeanWindow(dear.Windows, skip: 150), 1.9, 3.1);
         Assert.InRange(MeanWindow(cheap.Windows, skip: 150), 4.0, 7.0);
@@ -149,14 +153,15 @@ public partial class SpeculativeExecutionTests
     [InlineData(12_000, 0.2)]
     public void YieldPolicy_BlockDrafter_IsNoSlowerThanTheWholeBlockEveryStep(long rowCost, double wrongShare)
     {
-        var measured = RunYieldSteps(YieldBlockOptions, m => m.BlockDraftSize = 7, rowCost, wrongShare, steps: 400);
+        static void Block(FakeBatchedSpeculativeModel m) { m.BlockDraftSize = 7; m.BlockDraftCost = 1_000; }
+        var measured = RunYieldSteps(YieldBlockOptions, Block, rowCost, wrongShare, steps: 400);
         var whole = RunYieldSteps(
             new SpeculationOptions
             {
                 Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MaxDraftTokens = 7, MaxDraftTokensExplicit = true,
                 MinDraftProb = 0f, GovernorDisabledForTests = true,
             },
-            m => m.BlockDraftSize = 7, rowCost, wrongShare, steps: 400);
+            Block, rowCost, wrongShare, steps: 400);
         double measuredRate = (double)measured.Tokens / measured.Ticks, wholeRate = (double)whole.Tokens / whole.Ticks;
         Assert.True(measuredRate >= wholeRate * 0.97, $"measured {measuredRate * YieldStep:F3} tokens a step, whole block {wholeRate * YieldStep:F3}");
         // (The first dozen steps verify wide windows on the drafter's own word, before either the costs or its record are known.)
@@ -171,7 +176,7 @@ public partial class SpeculativeExecutionTests
     [Fact]
     public void YieldPolicy_PerTokenHead_PlansAShortChainWhereLongOnesLose()
     {
-        var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead };
+        var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead, LookupDisabledForTests = true };
         void Head(FakeBatchedSpeculativeModel m) => m.DraftCost = 13_000;
         var measured = RunYieldSteps(options, Head, rowCost: 13_000, wrongShare: 0.55, steps: 500);
         var eight = RunYieldSteps(
@@ -188,30 +193,30 @@ public partial class SpeculativeExecutionTests
     }
 
     /// <summary>
-    /// Every window width's first two verifies cost twenty steps (a graph built, then recorded), the one-row step's among
-    /// them. Judged on those, plain decoding read several times its cost and any drafter "won"; a winning one's own cold
-    /// windows read as losses. The governor judges what the widths usually cost: the drafter that loses is parked, the one
-    /// that wins keeps drafting, and the reported plain cost is the step's.
+    /// The same requests take the same windows at every launch: the choices read the cost table and the requests' own
+    /// counters, never the clock. Here one run's verifies take what the table says, and the other's take twenty steps
+    /// more on every width's first two runs (graphs being built) and a jitter of a third of a step on the rest: the
+    /// windows, the drafter passes and the tokens of the two runs are the same.
     /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void YieldPolicy_GovernorJudgesUsualStepCosts_NotTheStepsThatBuildGraphs(bool winning)
+    [InlineData(1, 7)]
+    [InlineData(2, 4)]
+    public void YieldPolicy_TheSameRequestsTakeTheSameWindows_WhateverTheClockReads(int lanes, int block)
     {
-        // A block whose pass costs 60% of a step. Right 9 times in 10 it pays; right 1 time in 10 it never does.
-        var run = RunYieldSteps(YieldBlockOptions, m =>
+        YieldRun Run(long cold, long jitter) => RunYieldSteps(YieldBlockOptions, m =>
         {
-            m.BlockDraftSize = 7;
-            m.BlockDraftCost = 60_000;
-            m.ColdVerifyCost = 20 * YieldStep;
-        }, rowCost: 5_000, wrongShare: winning ? 0.1 : 0.9, steps: 400);
-        var stats = run.Sequences[0].SpecStats;
-        int drafting = run.Windows.Skip(100).Count(w => w > 1);
-        if (winning)
-            Assert.True(drafting > 240, $"a winning drafter verified drafts on {drafting} of the last 300 steps");
-        else
-            Assert.True(run.Model.BlockDraftCalls < 120, $"a losing drafter ran {run.Model.BlockDraftCalls} passes in 400 steps");
-        Assert.InRange(stats.PlainMsPerToken * System.Diagnostics.Stopwatch.Frequency / 1000.0, YieldStep * 0.95, YieldStep * 1.3);
+            m.BlockDraftSize = block;
+            m.BlockDraftCost = 20_000;
+            m.ColdVerifyCost = cold;
+            m.VerifyJitter = jitter;
+        }, rowCost: 12_000, wrongShare: 0.45, steps: 300, lanes: lanes);
+        var quiet = Run(0, 0);
+        var noisy = Run(20 * YieldStep, 7_000);
+        Assert.Equal(quiet.Windows, noisy.Windows);
+        Assert.Equal(quiet.Model.BlockDraftCalls, noisy.Model.BlockDraftCalls);
+        Assert.Equal(quiet.Tokens, noisy.Tokens);
+        Assert.True(noisy.Ticks > quiet.Ticks + 40 * YieldStep, "the two runs' clocks did differ");
+        Assert.Contains(quiet.Windows, w => w > 2);
     }
 
     /// <summary>
@@ -223,12 +228,12 @@ public partial class SpeculativeExecutionTests
     [Fact]
     public void Governor_AParkedHeadDecodesOnThePlainStep_WhichIsWhatPlainDecodingIsPricedAt()
     {
-        var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead };
+        var options = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.DraftHead, LookupDisabledForTests = true };
         var run = RunYieldSteps(options, m =>
         {
             m.DraftCost = 13_000;
             m.VerifyCost = YieldStep * 16 / 10;
-        }, rowCost: 13_000, wrongShare: 1.0, steps: 600);
+        }, rowCost: 13_000, wrongShare: 1.0, steps: 600, plainCost: YieldStep);
         Assert.True(run.PlainPathSteps > 450, $"{run.PlainPathSteps} of 600 steps took the plain decode path");
         double tokensAStep = (double)run.Tokens * YieldStep / run.Ticks;
         Assert.True(tokensAStep > 0.9, $"{tokensAStep:F3} tokens a plain step's time");
@@ -237,13 +242,54 @@ public partial class SpeculativeExecutionTests
         Assert.True(stats.PlainSteps >= run.PlainPathSteps);
     }
 
+    /// <summary>
+    /// The fake trunk's stream repeats every 64 tokens, and its block drafter is always wrong. Once the reply has written
+    /// a period, prompt lookup proposes what followed the same tokens before: the windows grow to the widest the trunk
+    /// verifies, no drafter pass runs on those steps, and the request decodes several tokens a step where the drafter
+    /// alone left it at plain speed. The stream is plain decoding's throughout.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void YieldPolicy_PromptLookupDraftsARepeatingReplyWithoutTheDrafter(int lanes)
+    {
+        var run = RunYieldSteps(YieldLookupOptions, m =>
+        {
+            m.BlockDraftSize = 4;
+            m.BlockDraftCost = 20_000;
+            m.SoloVerifyRows = 16;
+        }, rowCost: 3_000, wrongShare: 1.0, steps: 160, lanes: lanes);
+        // The last steps: every one a lookup window as wide as the trunk takes (16 rows alone, 5 for two requests here).
+        int widest = lanes == 1 ? 16 : 5;
+        var tail = run.Windows.Skip(run.Windows.Count - 20).ToList();
+        Assert.All(tail, w => Assert.Equal(widest, w));
+        double tokensAStep = (double)run.Tokens / lanes * YieldStep / run.Ticks;
+        Assert.True(tokensAStep > (lanes == 1 ? 4.0 : 2.0), $"{tokensAStep:F2} tokens a sequence per plain step's time");
+        // The drafter stopped being asked once the lookup served the steps.
+        int passes = run.Model.BlockDraftCalls;
+        Assert.True(passes < 100 * lanes, $"{passes} drafter passes over 160 steps");
+        Assert.All(run.Sequences, seq => Assert.True(seq.SpecStats.TokensAccepted > 250, $"accepted {seq.SpecStats.TokensAccepted}"));
+    }
+
+    /// <summary>TS_SPEC_ADAPTIVE=0 and an explicit gate keep prompt lookup out with the policy: the speculator's drafts only.</summary>
+    [Fact]
+    public void PromptLookup_IsPartOfTheMeasuredPolicy_NotOfAnExplicitGate()
+    {
+        var gated = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block, MinDraftProb = 0f, GovernorDisabledForTests = true };
+        var run = RunYieldSteps(gated, m => { m.BlockDraftSize = 4; m.SoloVerifyRows = 16; }, rowCost: 3_000, wrongShare: 1.0, steps: 120);
+        Assert.True(run.Model.BlockDraftCalls >= 118, $"{run.Model.BlockDraftCalls} drafter passes over 120 steps");
+        Assert.All(run.Windows.Skip(2), w => Assert.Equal(5, w));
+        Assert.Equal(0L, run.Sequences[0].SpecStats.TokensAccepted);
+    }
+
     /// <summary>Two requests in one step: one window for both, chosen from what both are expected to keep; each stream is its
     /// own plain stream.</summary>
     [Fact]
     public void YieldPolicy_TwoRequests_ShareAWindowAndKeepTheirStreams()
     {
-        var dear = RunYieldSteps(YieldBlockOptions, m => m.BlockDraftSize = 4, rowCost: 40_000, wrongShare: 0.6, steps: 300, lanes: 2);
-        var cheap = RunYieldSteps(YieldBlockOptions, m => m.BlockDraftSize = 4, rowCost: 1_000, wrongShare: 0.6, steps: 300, lanes: 2);
+        static void Block(FakeBatchedSpeculativeModel m) { m.BlockDraftSize = 4; m.BlockDraftCost = 1_000; }
+        var dear = RunYieldSteps(YieldBlockOptions, Block, rowCost: 40_000, wrongShare: 0.6, steps: 300, lanes: 2);
+        var cheap = RunYieldSteps(YieldBlockOptions, Block, rowCost: 1_000, wrongShare: 0.6, steps: 300, lanes: 2);
         Assert.True(MeanWindow(dear.Windows, skip: 100) < MeanWindow(cheap.Windows, skip: 100),
             $"dear {MeanWindow(dear.Windows, 100):F2} rows, cheap {MeanWindow(cheap.Windows, 100):F2}");
         Assert.InRange(MeanWindow(cheap.Windows, skip: 100), 3.5, 5.0);
@@ -253,7 +299,7 @@ public partial class SpeculativeExecutionTests
     [Fact]
     public void YieldPolicy_IsOffUnderAnExplicitGateAndWhereTheGovernorDoesNotMeasure()
     {
-        var model = new FakeSpeculativeModel { BlockDraftSize = 7, ResumesAfterGap = true };
+        var model = new FakeBatchedSpeculativeModel { BlockDraftSize = 7, ResumesAfterGap = true, CostsMeasured = true, VerifyCost = YieldStep };
         ISpeculator Block() => SpeculatorRegistry.Create(model, new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block }, out _)!;
         var on = new SpeculationOptions { Enabled = true, SpeculatorName = SpeculatorRegistry.Block };
         using (var exec = new SpeculativeExecution(model, Block(), null, new SpeculationCostGovernor { Enabled = true }, on))
@@ -280,5 +326,13 @@ public partial class SpeculativeExecutionTests
         // No options (a caller that built the execution itself): as before.
         using (var exec = new SpeculativeExecution(model, Block()))
             Assert.Null(exec.Yield);
+        // A target whose costs were not measured (no table on disk, none calibrated): the speculator's own window and gate.
+        var unmeasured = new FakeBatchedSpeculativeModel { BlockDraftSize = 7, ResumesAfterGap = true };
+        using (var exec = new SpeculativeExecution(unmeasured, SpeculatorRegistry.Create(unmeasured, on, out _)!, null,
+                   new SpeculationCostGovernor { Enabled = true }, on))
+        {
+            Assert.Null(exec.Yield);
+            Assert.Equal(exec.MinDraftProb, exec.DraftGate);
+        }
     }
 }

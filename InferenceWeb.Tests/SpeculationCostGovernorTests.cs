@@ -42,7 +42,9 @@ public class SpeculationCostGovernorTests
     [Fact]
     public void PlainIsPricedAtSteadyDecoding_NotAtStepsTakenBetweenSpeculativeOnes()
     {
+        // (On table time: without a cost table the governor judges as it always did, by the round's averages.)
         var g = new SpeculationCostGovernor { Enabled = true };
+        g.Yield.Costs = new SpeculationCostTable();
         g.Reset();
         for (int i = 0; i < 9; i++)
         {
@@ -57,6 +59,14 @@ public class SpeculationCostGovernorTests
         Assert.True(g.IsParked, "13 ms a token against plain decoding's 10 is a loss");
         Assert.InRange(g.PlainMsPerToken, 10.0, 10.6);
         Assert.Equal(1, g.Losses);
+
+        // The same samples on the clock (no cost table): the round's average plain step, 14 ms, and a win as before.
+        var timed = new SpeculationCostGovernor { Enabled = true };
+        timed.Reset();
+        for (int i = 0; i < 9; i++) timed.Record(speculated: true, tokensEmitted: 2, elapsedTicks: Ticks(26));
+        foreach (int ms in new[] { 16, 16, 16, 10 }) timed.Record(speculated: false, tokensEmitted: 1, elapsedTicks: Ticks(ms));
+        Assert.False(timed.IsParked);
+        Assert.Equal(1, timed.Wins);
     }
 
     [Fact]
@@ -76,19 +86,17 @@ public class SpeculationCostGovernorTests
     {
         var g = WinningRound();
         // The text turned into free prose: 2 tokens per 63 ms step = 31 ms/token against 15 plain. The decayed
-        // evidence still holds the probe's eight 5 ms/token steps, so the verdict takes about ten of these: it is not
-        // read before the hold has watched eight, and its tolerance narrows as the evidence fills (15% at the probe's
-        // eight steps, half that at the thirty-three the decay keeps).
-        int parkedAt = 0;
-        for (int i = 1; i <= 12 && parkedAt == 0; i++)
+        // evidence still holds the probe's eight 5 ms/token steps, so the verdict takes eleven of these.
+        for (int i = 0; i < 10; i++)
         {
             Assert.True(g.AllowsSpeculation(), $"losing step {i}");
             g.Record(speculated: true, tokensEmitted: 2, elapsedTicks: Ticks(63));
-            if (g.IsParked) parkedAt = i;
         }
-        Assert.InRange(parkedAt, 9, 11);
+        Assert.False(g.IsParked, "ten losing steps do not yet outweigh the probe");
+        g.Record(speculated: true, tokensEmitted: 2, elapsedTicks: Ticks(63));
+        Assert.True(g.IsParked, "the eleventh losing step parks the hold");
         Assert.False(g.AllowsSpeculation());
-        Assert.True(g.SpecMsPerToken > 15 * 1.07);
+        Assert.True(g.SpecMsPerToken > 15 * 1.15);
     }
 
     [Fact]

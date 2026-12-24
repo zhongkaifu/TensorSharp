@@ -228,7 +228,16 @@ namespace TensorSharp.Runtime.Speculative
         /// probe's margin for good.
         /// </summary>
         private double EvidenceMargin
-            => 1 + (_winMargin - 1) * Math.Sqrt(_probeSpecSteps / Math.Max(_probeSpecSteps, _evSpecSteps));
+            => !Modeled ? _winMargin
+                : 1 + (_winMargin - 1) * Math.Sqrt(_probeSpecSteps / Math.Max(_probeSpecSteps, _evSpecSteps));
+
+        /// <summary>
+        /// Whether the steps recorded here are priced by the cost table (<see cref="Yield"/> has one: the unified step
+        /// under the measured-cost policy) rather than timed. Only then do the narrower evidence tolerance and the steady
+        /// plain price apply: on table time a verdict is the same at every launch, where on the clock a narrower margin
+        /// would only flip more verdicts with the noise. Without a table the governor judges exactly as it did.
+        /// </summary>
+        private bool Modeled => Yield.Costs != null;
 
         private void AddPlainEvidence(long ticks, int tokens)
         {
@@ -291,6 +300,7 @@ namespace TensorSharp.Runtime.Speculative
             // Samples of the previous request's text say nothing about this one.
             ResetRound();
             _plainRecentCount = _plainRecentHead = 0;
+            Yield.NewRequest();
         }
 
         /// <summary>
@@ -495,6 +505,8 @@ namespace TensorSharp.Runtime.Speculative
 
         private long SteadyPlainTicks(long elapsedTicks, int tokensEmitted)
         {
+            if (!Modeled)
+                return elapsedTicks;
             _plainRecent[_plainRecentHead] = (double)elapsedTicks / tokensEmitted;
             _plainRecentHead = (_plainRecentHead + 1) % PlainFloorWindow;
             if (_plainRecentCount < PlainFloorWindow) _plainRecentCount++;
@@ -514,7 +526,7 @@ namespace TensorSharp.Runtime.Speculative
         /// <summary>A plain cost a token as verdicts read it: no more than steady plain decoding's (samples taken before
         /// the steady price was seen are in the sums it was averaged from).</summary>
         private double Steady(double plainMs)
-            => _plainRecentCount == 0 ? plainMs
+            => !Modeled || _plainRecentCount == 0 ? plainMs
                 : Math.Min(plainMs, SteadyPlainTicksPerToken * PlainFloorSlack * 1000.0 / Stopwatch.Frequency);
 
         /// <summary>

@@ -119,6 +119,14 @@ namespace TensorSharp.Runtime.Speculative
         /// </summary>
         bool SpecCarryOnDevice => false;
 
+        /// <summary>
+        /// What a speculative step costs on this model, drafter and device, measured once and kept on disk
+        /// (<see cref="SpeculationCostTable"/>); null where none was measured (a target that cannot calibrate, a load
+        /// without warm-up). With one, the unified step sizes its drafts and windows from it
+        /// (<see cref="SpeculationYieldPolicy"/>); without, the speculator's own window and gate apply.
+        /// </summary>
+        SpeculationCostTable? SpecCostTable => null;
+
         /// <summary>Prompt-prefill chunk the model prefers for speculative
         /// prefill (0 = let the caller choose). Models whose trunk re-reads
         /// per-expert weights once per micro-batch want whole micro-batches.</summary>

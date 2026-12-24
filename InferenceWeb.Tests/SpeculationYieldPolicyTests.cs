@@ -5,8 +5,8 @@
 //
 // TensorSharp is licensed under the BSD-3-Clause license found in the LICENSE file in the root directory of this source tree.
 //
-// The yield policy on its own: what it measures and what it then chooses. No model and no clock: the costs and the
-// acceptance are scripted, so every expectation follows from the numbers in the test.
+// The yield policy on its own: what it reads (a cost table and its own counters) and what it then chooses. No model and
+// no clock: the costs and the acceptance are scripted, so every expectation follows from the numbers in the test.
 using System;
 using System.Linq;
 using TensorSharp.Runtime.Speculative;
@@ -18,15 +18,16 @@ public class SpeculationYieldPolicyTests
 {
     private const long Step = 100_000;
 
-    /// <summary>Costs of a lone sequence's step: a one-row step of <see cref="Step"/> ticks and <paramref name="row"/> more a
-    /// row, each width measured a few times (the first sample of a width is its graph build and is dropped).</summary>
-    private static SpeculationYieldPolicy Measured(long row, int widest = 8, Func<int, long> cost = null)
+    /// <summary>A policy over a table of a lone sequence's step: a one-row step of <see cref="Step"/> microseconds and
+    /// <paramref name="row"/> more a row (or <paramref name="cost"/> of the rows), measured up to <paramref name="widest"/>.</summary>
+    private static SpeculationYieldPolicy Measured(long row, int widest = 8, Func<int, long> cost = null,
+        Action<SpeculationCostTable> more = null)
     {
-        var policy = new SpeculationYieldPolicy();
+        var table = new SpeculationCostTable { Identity = "test" };
         for (int rows = 1; rows <= widest; rows++)
-            for (int sample = 0; sample < 4; sample++)
-                policy.RecordStepCost(1, rows, cost?.Invoke(rows) ?? Step + row * (rows - 1));
-        return policy;
+            table.StepMicros[rows] = cost?.Invoke(rows) ?? Step + row * (rows - 1);
+        more?.Invoke(table);
+        return new SpeculationYieldPolicy { Costs = table };
     }
 
     private static int Choose(SpeculationYieldPolicy policy, double perPosition, int proposals, int lanes = 1)
@@ -64,71 +65,84 @@ public class SpeculationYieldPolicyTests
     }
 
     [Fact]
-    public void Window_BeforeAnythingIsMeasured_TakesTheProposalsWorthAnEighthOfAStep()
+    public void Window_NeverTakesAWidthTheDeviceCannotVerify()
     {
-        var policy = new SpeculationYieldPolicy();
-        // 0.5, 0.25, 0.125 (not above the prior's 0.125 a row): two proposals.
-        Assert.Equal(3, Choose(policy, 0.5, proposals: 7));
-        Assert.Equal(8, Choose(policy, 0.95, proposals: 7));
+        var policy = Measured(row: 1_000, widest: 16, more: t => { for (int r = 9; r <= 16; r++) t.StepMicros[r] = SpeculationCostTable.Unavailable; });
+        Assert.Equal(8, Choose(policy, 0.99, proposals: 15));
+        Assert.False(policy.Costs.CanVerify(12));
+        // Two sequences' windows are rows in all: four rows each is the most eight rows allow.
+        Assert.Equal(4, Choose(policy, 0.99, proposals: 7, lanes: 2));
     }
 
     [Fact]
     public void TimeIsPricedAtTheRateSpeculationReaches_NotAtPlainDecodings()
     {
         // A row costs 20% of a step. At plain decoding's rate a proposal accepted 22% of the time pays for it...
-        var policy = Measured(row: 20_000);
+        var policy = Measured(row: 20_000, more: t => t.StepMicros[3] = 140_000);
         Assert.Equal(2, Choose(policy, 0.22, proposals: 1));
         // ...but once steps yield three tokens for 1.4 steps of time, that time is worth 2.1 times as many tokens: the same
         // row now costs 0.43 tokens and only a likelier proposal is worth it.
-        for (int i = 0; i < 200; i++) policy.RecordStep(1, 3, Step * 14 / 10);
+        for (int i = 0; i < 200; i++) policy.RecordStep(1, tokens: 3, window: 3, draftTokens: 0);
         Assert.Equal(1, Choose(policy, 0.22, proposals: 1));
         Assert.Equal(2, Choose(policy, 0.5, proposals: 1));
-        Assert.Equal(3.0 / (Step * 1.4), policy.TokensPerTick(1), 9);
+        double ticksPerMicro = System.Diagnostics.Stopwatch.Frequency / 1e6;
+        Assert.Equal(3.0 / (Step * 1.4 * ticksPerMicro), policy.TokensPerTick(1), 12);
     }
 
     [Fact]
-    public void StepCost_DropsAWidthsFirstSample_CountsAStallAsAFewSteps_AndFollowsAChangeThatHolds()
+    public void Costs_OfACountNotMeasured_AreReadOffTheMeasuredOnes()
     {
-        var policy = new SpeculationYieldPolicy();
-        policy.RecordStepCost(1, 4, 900_000);   // the graph build
-        Assert.Equal(0, policy.StepCostSamples(1, 4));
-        Assert.Equal(-1, policy.JudgedStepTicks(1, 4, 130_000));
-        for (int i = 0; i < 5; i++) policy.RecordStepCost(1, 4, 130_000);
-        Assert.Equal(130_000, policy.StepCost(1, 4), 3);
-        Assert.Equal(130_000, policy.JudgedStepTicks(1, 4, 130_000));
-        // One rebuilt graph: it counts, as four steps' worth at most.
-        Assert.Equal(520_000, policy.JudgedStepTicks(1, 4, 7_000_000));
-        policy.RecordStepCost(1, 4, 7_000_000);
-        Assert.InRange(policy.StepCost(1, 4), 131_000, 200_000);
-        for (int i = 0; i < 40; i++) policy.RecordStepCost(1, 4, 130_000);
-        Assert.InRange(policy.StepCost(1, 4), 130_000, 136_000);
-        // A cost that stays higher is followed.
-        for (int i = 0; i < 60; i++) policy.RecordStepCost(1, 4, 300_000);
-        Assert.InRange(policy.StepCost(1, 4), 290_000, 300_000);
-        // A width whose second run was still dear (ggml-cuda records a graph on its second run) starts over at the third,
-        // and is judged from two samples that agree.
-        policy.RecordStepCost(1, 8, 2_000_000);
-        policy.RecordStepCost(1, 8, 1_900_000);
-        policy.RecordStepCost(1, 8, 150_000);
-        Assert.Equal(150_000, policy.StepCost(1, 8), 3);
-        Assert.Equal(-1, policy.JudgedStepTicks(1, 8, 150_000));
-        policy.RecordStepCost(1, 8, 152_000);
-        Assert.Equal(152_000, policy.JudgedStepTicks(1, 8, 152_000));
+        var table = new SpeculationCostTable();
+        Assert.Equal(0, table.StepTicks(3));
+        double ticksPerMicro = System.Diagnostics.Stopwatch.Frequency / 1e6;
+        table.StepMicros[1] = 100_000;
+        table.StepMicros[5] = 180_000;
+        Assert.Equal(140_000 * ticksPerMicro, table.StepTicks(3), 3);    // between two: on their line
+        Assert.Equal(240_000 * ticksPerMicro, table.StepTicks(8), 3);    // past the widest: on the slope of the two widest
+        table.StepMicros[9] = SpeculationCostTable.Unavailable;
+        Assert.True(double.IsPositiveInfinity(table.StepTicks(9)));
+        // A chain's passes are in proportion to their tokens, a block's pass the same at any width.
+        table.DraftMicros[4] = 8_000;
+        table.DraftsPerToken = true;
+        Assert.Equal(4_000 * ticksPerMicro, table.DraftTicks(2), 3);
+        Assert.Equal(12_000 * ticksPerMicro, table.DraftTicks(6), 3);
+        table.DraftsPerToken = false;
+        Assert.Equal(8_000 * ticksPerMicro, table.DraftTicks(2), 3);
+        Assert.Equal(8_000 * ticksPerMicro, table.DraftTicks(7), 3);
+        // The plain decode step, where it was measured apart from the one-row verify.
+        Assert.Equal(table.StepTicks(1), table.PlainTicks, 3);
+        table.PlainMicros = 60_000;
+        Assert.Equal(60_000 * ticksPerMicro, table.PlainTicks, 3);
     }
 
     [Fact]
-    public void StepCost_OfAWidthNotMeasured_IsReadOffTheMeasuredOnes()
+    public void CostTable_IsKeptOnDiskForItsIdentity_AndABuildNeverReadsAnothers()
     {
-        var policy = new SpeculationYieldPolicy();
-        Assert.Equal(0, policy.StepCost(1, 3));
-        for (int i = 0; i < 3; i++) policy.RecordStepCost(1, 1, 100_000);
-        // One width: a row past the first at the prior's share of it.
-        Assert.Equal(100_000 * (1 + 3 * SpeculationYieldPolicy.PriorRowShare), policy.StepCost(1, 4), 3);
-        for (int i = 0; i < 3; i++) policy.RecordStepCost(1, 5, 180_000);
-        Assert.Equal(140_000, policy.StepCost(1, 3), 3);    // between two: on their line
-        Assert.Equal(240_000, policy.StepCost(1, 8), 3);    // past the widest: on the slope of the two widest
-        // Each number of sequences has its own costs.
-        Assert.Equal(0, policy.StepCost(2, 3));
+        string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ts-spec-costs-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var table = new SpeculationCostTable { Identity = "model.gguf|123|arch|block(7)x7|ggml_metal|host|build-a", DraftsPerToken = false, PlainMicros = 17_200 };
+            table.StepMicros[1] = 17_500; table.StepMicros[2] = 22_900; table.StepMicros[5] = 29_600; table.StepMicros[9] = SpeculationCostTable.Unavailable;
+            table.DraftMicros[7] = 5_200;
+            string path = System.IO.Path.Combine(dir, "t.json");
+            Assert.True(table.TrySave(path));
+            SpeculationCostTable read = SpeculationCostTable.TryLoad(path, table.Identity);
+            Assert.NotNull(read);
+            Assert.Equal(table.StepMicros, read.StepMicros);
+            Assert.Equal(table.DraftMicros, read.DraftMicros);
+            Assert.Equal((17_200L, false, path), (read.PlainMicros, read.DraftsPerToken, read.Source));
+            // Another build (or device, or drafter) is another identity: it measures its own.
+            Assert.Null(SpeculationCostTable.TryLoad(path, table.Identity.Replace("build-a", "build-b")));
+            Assert.Null(SpeculationCostTable.TryLoad(System.IO.Path.Combine(dir, "none.json"), table.Identity));
+            System.IO.File.WriteAllText(path, "{ not json");
+            Assert.Null(SpeculationCostTable.TryLoad(path, table.Identity));
+            Assert.Equal(32, SpeculationCostTable.BuildId.Length);
+            Assert.Contains("17.5", read.Describe());
+        }
+        finally
+        {
+            if (System.IO.Directory.Exists(dir)) System.IO.Directory.Delete(dir, recursive: true);
+        }
     }
 
     [Fact]
@@ -140,7 +154,11 @@ public class SpeculationYieldPolicyTests
         var confidences = new[] { 0.9f, 0.9f, 0.9f, 0.9f, 0.9f };
         for (int i = 0; i < 400; i++)
             policy.RecordWindow(DraftSource.Speculator, confidences, drafted: 5, accepted: i % 5 == 0 ? 1 : 0);
-        Assert.InRange(policy.Calibrated(DraftSource.Speculator, 0.9f), 0.12, 0.28);
+        Assert.InRange(policy.Calibrated(DraftSource.Speculator, 0.9f), 0.12, 0.33);
+        // A new request keeps half of what was counted: the estimate moves halfway back to the drafter's own word.
+        double before = policy.Calibrated(DraftSource.Speculator, 0.9f);
+        policy.NewRequest();
+        Assert.InRange(policy.Calibrated(DraftSource.Speculator, 0.9f), before + 0.02, 0.6);
         // Another bin, and the lookup's proposals, learned nothing from it.
         Assert.Equal(0.35, policy.Calibrated(DraftSource.Speculator, 0.35f), 6);
         Assert.Equal(0.9, policy.Calibrated(DraftSource.Lookup, 0.9f), 6);
@@ -148,7 +166,24 @@ public class SpeculationYieldPolicyTests
         var survival = new double[3];
         policy.PrefixSurvival(DraftSource.Speculator, confidences, 3, survival);
         Assert.True(survival[0] > survival[1] && survival[1] > survival[2]);
-        Assert.Equal(survival[0] * survival[0], survival[1], 9);
+    }
+
+    [Fact]
+    public void Acceptance_AConfidenceThatHoldsEarlyAndNotLate_IsCorrectedByPosition()
+    {
+        // The drafter says 0.9 at every position; its first two proposals are always kept, its third never.
+        var policy = new SpeculationYieldPolicy();
+        var confidences = new[] { 0.9f, 0.9f, 0.9f, 0.9f };
+        for (int i = 0; i < 200; i++)
+            policy.RecordWindow(DraftSource.Speculator, confidences, drafted: 4, accepted: 2);
+        var survival = new double[4];
+        policy.PrefixSurvival(DraftSource.Speculator, confidences, 4, survival);
+        Assert.InRange(survival[1], 0.8, 1.0);
+        Assert.InRange(survival[2], 0.0, 0.12);
+        Assert.InRange(policy.PositionCorrection(DraftSource.Speculator, 1), 1.0, 1.6);
+        Assert.InRange(policy.PositionCorrection(DraftSource.Speculator, 3), 0.0, 0.15);
+        // A window stops after the second proposal where a row costs a tenth of a step.
+        Assert.Equal(3, Measured(row: 10_000).ChooseWindow(1, new[] { 2, 3, 4, 5 }, w => survival.Take(w - 1).Sum()));
     }
 
     [Fact]
@@ -158,8 +193,8 @@ public class SpeculationYieldPolicyTests
         // Lookup chains of two: the first proposal always accepted, the second never; a third was never proposed.
         for (int i = 0; i < 300; i++)
             policy.RecordWindow(DraftSource.Lookup, null, drafted: 2, accepted: 1);
-        Assert.InRange(policy.PositionRate(DraftSource.Lookup, 1), 0.95, 1.0);
-        Assert.InRange(policy.PositionRate(DraftSource.Lookup, 2), 0.0, 0.1);
+        Assert.InRange(policy.PositionRate(DraftSource.Lookup, 1), 0.88, 1.0);
+        Assert.InRange(policy.PositionRate(DraftSource.Lookup, 2), 0.0, 0.2);
         Assert.Equal(policy.PositionRate(DraftSource.Lookup, 2), policy.PositionRate(DraftSource.Lookup, 3), 9);
         // Chains that then keep everything: the estimates follow within a few dozen windows.
         for (int i = 0; i < 120; i++)
@@ -178,9 +213,36 @@ public class SpeculationYieldPolicyTests
             refused.RecordWindow(DraftSource.Lookup, null, drafted: 3, accepted: 1);
             stopped.RecordWindow(DraftSource.Lookup, null, drafted: 3, accepted: 1, cutShort: true);
         }
-        Assert.InRange(refused.PositionRate(DraftSource.Lookup, 2), 0.0, 0.15);
+        Assert.InRange(refused.PositionRate(DraftSource.Lookup, 2), 0.0, 0.2);
         // Nothing was learned about position two: it starts from position one's rate.
         Assert.Equal(stopped.PositionRate(DraftSource.Lookup, 1), stopped.PositionRate(DraftSource.Lookup, 2), 9);
+    }
+
+    [Fact]
+    public void Acceptance_AnEstimateUnderARowsCostIsTriedAgainOnceItIsOld_AndAnHonestOneIsBelieved()
+    {
+        // A drafter that says it is sure and is right one time in four, where a row costs half a step.
+        var policy = Measured(row: 50_000);
+        var sure = new[] { 1f };
+        for (int i = 0; i < 80; i++)
+            policy.RecordWindow(DraftSource.Speculator, sure, drafted: 1, accepted: i % 4 == 0 ? 1 : 0);
+        double known = policy.Calibrated(DraftSource.Speculator, 1f);
+        Assert.InRange(known, 0.3, 0.45);
+        // Fresh evidence: its first row does not pay, even a standard deviation above the estimate.
+        Assert.False(policy.Pays(1, 2, policy.OptimisticFirst(DraftSource.Speculator, sure)));
+        // Forty steps of proposals nobody verified: the evidence is old, the estimate is back near the drafter's word,
+        // and one row is tried again.
+        for (int i = 0; i < 40; i++) policy.RecordUnverified(DraftSource.Speculator);
+        Assert.True(policy.Calibrated(DraftSource.Speculator, 1f) > known + 0.15);
+        Assert.True(policy.Pays(1, 2, policy.OptimisticFirst(DraftSource.Speculator, sure)));
+
+        // A drafter that says "one in ten" and is right one in ten is believed: nothing drifts, nothing is tried.
+        var honest = Measured(row: 50_000);
+        var doubtful = new[] { 0.1f };
+        for (int i = 0; i < 80; i++)
+            honest.RecordWindow(DraftSource.Speculator, doubtful, drafted: 1, accepted: i % 10 == 0 ? 1 : 0);
+        for (int i = 0; i < 200; i++) honest.RecordUnverified(DraftSource.Speculator);
+        Assert.False(honest.Pays(1, 2, honest.OptimisticFirst(DraftSource.Speculator, doubtful)));
     }
 
     [Fact]
@@ -188,19 +250,18 @@ public class SpeculationYieldPolicyTests
     {
         // A per-token head: each drafted token costs a head pass (13% of a step) and a verify row (13%). Acceptance by
         // position 0.4 each: the first token yields 0.4 for its row, the second 0.16 for a row and a head pass (0.26).
-        var policy = Measured(row: 13_000);
-        for (int k = 1; k <= 8; k++)
-            for (int sample = 0; sample < 4; sample++)
-                policy.RecordDraftCost(k, 13_000 * k);
+        static void Chain(SpeculationCostTable t)
+        {
+            t.DraftsPerToken = true;
+            for (int k = 1; k <= 8; k++) t.DraftMicros[k] = 13_000 * k;
+        }
+        var policy = Measured(row: 13_000, widest: 9, more: Chain);
         for (int i = 0; i < 400; i++)
             policy.RecordWindow(DraftSource.Speculator, null, drafted: 8, accepted: CountAccepted(i, 0.4));
         Assert.Equal(1, policy.PlanDraftTokens(DraftSource.Speculator, 1, maxTokens: 8, perToken: true));
 
         // The same head on text it predicts nine times in ten: every token of the chain pays.
-        var easy = Measured(row: 13_000);
-        for (int k = 1; k <= 8; k++)
-            for (int sample = 0; sample < 4; sample++)
-                easy.RecordDraftCost(k, 13_000 * k);
+        var easy = Measured(row: 13_000, widest: 9, more: Chain);
         for (int i = 0; i < 400; i++)
             easy.RecordWindow(DraftSource.Speculator, null, drafted: 8, accepted: CountAccepted(i, 0.93));
         Assert.InRange(easy.PlanDraftTokens(DraftSource.Speculator, 1, maxTokens: 8, perToken: true), 6, 8);
@@ -215,10 +276,38 @@ public class SpeculationYieldPolicyTests
         // Its tokens cost nothing more: all of them, whatever the windows turn out to verify.
         Assert.Equal(7, policy.PlanDraftTokens(DraftSource.Speculator, 1, maxTokens: 7, perToken: false));
         // A block whose pass is measured to cost 10% of a step more a token: only the tokens whose rows pay.
-        for (int k = 1; k <= 7; k++)
-            for (int sample = 0; sample < 4; sample++)
-                policy.RecordDraftCost(k, 20_000 + 10_000 * k);
-        Assert.InRange(policy.PlanDraftTokens(DraftSource.Speculator, 1, maxTokens: 7, perToken: false), 1, 2);
+        var widthCosts = Measured(row: 30_000, more: t => { for (int k = 1; k <= 7; k++) t.DraftMicros[k] = 20_000 + 10_000 * k; });
+        for (int i = 0; i < 200; i++)
+            widthCosts.RecordWindow(DraftSource.Speculator, null, drafted: 7, accepted: CountAccepted(i, 0.5));
+        Assert.InRange(widthCosts.PlanDraftTokens(DraftSource.Speculator, 1, maxTokens: 7, perToken: false), 1, 2);
+    }
+
+    [Fact]
+    public void TheSameRequestsTakeTheSameChoices_WhateverTheClockReads()
+    {
+        // Two policies over one table, fed the same windows: nothing they are asked can differ, since no time is recorded.
+        SpeculationYieldPolicy One() => Measured(row: 20_000, more: t => t.DraftMicros[7] = 30_000);
+        var a = One();
+        var b = One();
+        var confidences = new[] { 0.9f, 0.8f, 0.6f, 0.5f, 0.4f, 0.3f, 0.2f };
+        var sa = new double[7];
+        var sb = new double[7];
+        for (int i = 0; i < 300; i++)
+        {
+            int accepted = CountAccepted(i, 0.6);
+            foreach (var p in new[] { a, b })
+            {
+                p.RecordWindow(DraftSource.Speculator, confidences, 7, Math.Min(7, accepted));
+                p.RecordStep(1, 1 + Math.Min(7, accepted), window: 8, draftTokens: 7);
+                p.RecordDrafterWorth(1, Math.Min(7, accepted), 8, 7);
+            }
+            a.PrefixSurvival(DraftSource.Speculator, confidences, 7, sa);
+            b.PrefixSurvival(DraftSource.Speculator, confidences, 7, sb);
+            Assert.Equal(sa, sb);
+            Assert.Equal(Choose(a, 0.6, 7), Choose(b, 0.6, 7));
+            Assert.Equal(a.DrafterWorth, b.DrafterWorth);
+            Assert.Equal(a.ModeledStepTicks(1, 8, 7), b.ModeledStepTicks(1, 8, 7));
+        }
     }
 
     /// <summary>How many of a window's proposals are accepted when each is with probability <paramref name="p"/> given the

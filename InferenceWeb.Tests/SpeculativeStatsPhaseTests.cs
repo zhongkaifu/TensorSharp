@@ -205,9 +205,44 @@ public partial class SpeculativeExecutionTests
         public long CommitCost { get; set; }
         /// <summary>What each row of a window past its anchor adds to <see cref="FakeSpeculativeModel.VerifyCost"/>.</summary>
         public long VerifyRowCost { get; set; }
+
+        /// <summary>The fake's costs as a table (<see cref="ISpeculativeTarget.SpecCostTable"/>), when a test asks for the
+        /// measured-cost policy: a verify of r rows in all at <see cref="FakeSpeculativeModel.VerifyCost"/> +
+        /// <see cref="VerifyRowCost"/> x (r - 1), a draft at <see cref="FakeSpeculativeModel.BlockDraftCost"/> a pass or
+        /// <see cref="FakeSpeculativeModel.DraftCost"/> a token. The fake's clock ticks are the table's microseconds x
+        /// Stopwatch.Frequency / 1e6, so tests script costs in "ticks" of 1 microsecond each.</summary>
+        public bool CostsMeasured { get; set; }
+        /// <summary>What a plain decode step costs where it is not the one-row verify's cost (0: the same).</summary>
+        public long PlainCost { get; set; }
+        /// <summary>Verify widths (rows in all) the fake's device cannot run.</summary>
+        public HashSet<int> UnavailableRows { get; } = new();
+        private SpeculationCostTable _costs;
+        public SpeculationCostTable SpecCostTable
+        {
+            get
+            {
+                if (!CostsMeasured) return null;
+                if (_costs != null) return _costs;
+                long Micros(long ticks) => Math.Max(1, (long)Math.Round(ticks * 1e6 / System.Diagnostics.Stopwatch.Frequency));
+                var table = new SpeculationCostTable { DraftsPerToken = BlockDraftSize <= 0, Identity = "fake" };
+                if (PlainCost > 0) table.PlainMicros = Micros(PlainCost);
+                for (int rows = 1; rows <= 16; rows++)
+                    table.StepMicros[rows] = UnavailableRows.Contains(rows) ? SpeculationCostTable.Unavailable
+                        : Micros(VerifyCost + VerifyRowCost * (rows - 1) + CommitCost);
+                if (BlockDraftSize > 0)
+                {
+                    if (BlockDraftCost > 0) table.DraftMicros[BlockDraftSize] = Micros(BlockDraftCost);
+                }
+                else if (DraftCost > 0)
+                    for (int k = 1; k <= 8; k++) table.DraftMicros[k] = Micros(DraftCost * k);
+                return _costs = table;
+            }
+        }
         /// <summary>What each of a window width's first <see cref="ColdVerifyRuns"/> verifies costs on top.</summary>
         public long ColdVerifyCost { get; set; }
         public int ColdVerifyRuns { get; set; } = 2;
+        /// <summary>A step-to-step wobble of a verify's time: this much times 0 to 4, by the verify's number.</summary>
+        public long VerifyJitter { get; set; }
         private readonly Dictionary<int, int> _widthRuns = new();
         public int BatchedVerifies { get; private set; }
         public bool BatchedSpecCostGovernor { get; set; }
@@ -252,6 +287,7 @@ public partial class SpeculativeExecutionTests
             _widthRuns.TryGetValue(window, out int runs);
             _widthRuns[window] = runs + 1;
             if (runs < ColdVerifyRuns) Clock?.Advance(ColdVerifyCost);
+            Clock?.Advance(VerifyJitter * (BatchedVerifies % 5));
             for (int i = 0; i < requestIds.Count; i++)
                 for (int r = 0; r < window; r++)
                 {

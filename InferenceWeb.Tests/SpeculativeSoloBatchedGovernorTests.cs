@@ -138,7 +138,7 @@ public partial class SpeculativeExecutionTests
 
     /// <summary>
     /// One request on the batched step: a drafter whose drafts cost four verifies and are always rejected is parked by the
-    /// governor (its parked steps decode on the plain step: this head picks up after a gap), and one whose drafts are
+    /// governor (its parked steps verify the anchor alone, so the drafter's state stays in step), and one whose drafts are
     /// cheap and kept is never parked. Either way the stream is the trunk's own.
     /// </summary>
     [Theory]
@@ -179,23 +179,7 @@ public partial class SpeculativeExecutionTests
         {
             int before = model.DraftStepCalls;
             var results = new List<SequenceStepResult>();
-            if (!(bool)step.Invoke(executor, new object[] { new List<ScheduledSequenceWork> { new(seq, 1, false, false) }, results })!)
-            {
-                // Parked, and this head picks up after a gap: the step is declined with nothing consumed and the request
-                // decodes on the plain step, as the unified forward runs it.
-                Assert.Empty(results);
-                clock.Advance(verify);
-                int at = seq.NumComputedTokens;
-                seq.AppendOutputToken(seq.PendingDeviceToken ?? model.ExpectedNext(at - 1));
-                seq.AdvanceComputedTokens(1);
-                seq.PendingDeviceToken = model.ExpectedNext(at);
-                seq.PendingDevicePosition = at + 1;
-                model.Start("solo", at + 1);
-                executor.NoteParkedPlainSteps(new List<SequenceStepResult>
-                    { new() { Sequence = seq, TokensForwarded = 1, IsPrefill = false, ForwardElapsedTicks = verify } });
-                draftedAt.Add(false);
-                continue;
-            }
+            Assert.True((bool)step.Invoke(executor, new object[] { new List<ScheduledSequenceWork> { new(seq, 1, false, false) }, results })!);
             Assert.All(results, r => Assert.Null(r.Error));
             draftedAt.Add(model.DraftStepCalls > before);
         }
@@ -211,7 +195,7 @@ public partial class SpeculativeExecutionTests
             Assert.True(stats.GovernorLosses > 0, "the governor never judged the losing drafter");
             Assert.True(stats.ParkedSteps > steps / 2, $"parked {stats.ParkedSteps} of {steps} steps");
             Assert.True(draftedSteps < steps / 4, $"the losing drafter ran on {draftedSteps} of {steps} steps");
-            // A parked step decoded one token (on the plain step), as a step that verified its anchor alone does.
+            // A parked step verified its anchor alone: one row, one token.
             Assert.Equal(steps, seq.OutputTokens.Count);
         }
         else

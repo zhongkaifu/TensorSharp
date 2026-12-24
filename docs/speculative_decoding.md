@@ -505,7 +505,9 @@ request can skip a draft pass. The executor looks for an earlier occurrence
 of the last 16 tokens in the same request and can propose the tokens that
 followed it. The target still verifies each token with the request's sampler.
 This helps when returning a file with a small edit. It also works with greedy
-decoding. Set `TS_MUSE_GLIMMER_SUFFIX_DRAFT=0` to disable this optimization.
+decoding. Set `TS_MUSE_GLIMMER_SUFFIX_DRAFT=0` to disable this optimization. Under the measured-cost policy
+(the default wherever a cost table exists, see [Windows and drafts from measured cost](#windows-and-drafts-from-measured-cost))
+prompt lookup does this for every family, backend and number of requests, from a match of three tokens up.
 For the separate weight-free mode, use `--spec --spec-type ngram` without a
 drafter. See the [measurements and eligibility conditions](models/muse-glimmer.md#suffix-proposals-for-text-the-reply-repeats).
 
@@ -1138,6 +1140,62 @@ tail — 14% (E4B) to 19% (E2B) slower than the ordinary decode while drafting
 nothing. A speculator that needs no hidden state (n-gram) now takes the model's
 own `Forward` for its plain steps on trunks that declare the two paths leave
 identical state behind (`ISpeculativeTarget.SpecPlainStepUsesForward`; Gemma 4).
+
+## Windows and drafts from measured cost
+
+The window and the gate above were constants per family and backend, tuned where they were measured (a hybrid stack:
+3, 5 on `ggml_metal`, 7 on `ggml_cuda`; Qwen4's DFlash2: 4 drafts behind 0.35; Gemma 4's head: 3 on `ggml_metal`, 8
+elsewhere behind 0.15). Where a constant does not fit the device it loses. Gemma 4 26B-A4B with its draft head on an
+RTX PRO 4000 chained eight head passes a step: 131 tok/s on prose against 160 plain, warm.
+
+Under the cost governor the unified step now sizes both from a **cost table** and from the request's own counters
+(`SpeculationYieldPolicy`):
+
+- **The cost table** (`SpeculationCostTable`) holds what a verify step takes by its rows, what a draft pass takes by
+  the tokens it is asked for, and what a plain decode step takes. It is measured once, when a model is first loaded
+  with its drafter on a device (`StandardDecoderModel.SpecCosts.cs`, part of the load warm-up: a throwaway pooled slot,
+  a 24-token dummy prompt, the windows the trunk runs for 2 to 9, 12 and 16 rows, five passes each of which the first
+  two build and record the plan, the drafter's passes through the speculator itself), and written to
+  `TENSORSHARP_SPEC_COSTS_DIR` or `~/.cache/tensorsharp/spec-costs/`. Its key holds the model files, the
+  architecture, the drafter, the backend, the machine and the build. Later launches read it (the load line
+  `Speculation costs: read ...` names the file) and never measure again while it exists; delete the file to measure
+  again. A width whose buffers found no memory is marked as one the device cannot verify. Qwen4-35B-A3B UD-Q4_K_XL
+  with DFlash2 on an M5 Pro (`ggml_metal`): plain step 17.0 ms; verify 17.1 / 22.8 / 25.6 / 28.6 / 30.8 / 33.4 / 36.2 /
+  39.1 ms for 1 to 8 rows, 46.1 for 9, 54.3 for 12, 65.4 for 16; a draft pass 3.8 to 4.7 ms for 1 to 7 tokens.
+- **Acceptance** is counted, not timed: the rate at which a proposal is accepted given the ones before it, by the
+  drafter's own confidence (ten bins that start from the confidence itself, corrected per position) or by position
+  where it reports none. The counts decay (a half-life of 14 windows) and a new request keeps half of them. They
+  also age over steps whose proposals went unverified, and a step that would verify nothing weighs one row against
+  the first proposal's estimate plus one standard deviation of what is known of it: an estimate that sank under a
+  row's cost is tried again once its evidence is old, instead of being kept for good by never being verified.
+- **The window** is the one whose expected accepted drafts most exceed the tokens its extra time is worth:
+  `sum of P(first j drafts all accepted), j < w` minus `rate x (cost(w) - cost(1))`, where the rate is the tokens per
+  unit of table time the requests have been decoding at, never under plain decoding's. No window pays: the anchor
+  alone. Several requests share the window chosen from the sum of their expectations.
+- **The draft width** (a per-token head's chain, a block drafted as wide as its window) is the count whose expected
+  yield pays for its passes and rows, planned again every four steps and after a window that kept all or none of its
+  drafts. A block made in one pass is asked for whole, so DFlash2 proposes its seven.
+- **Prompt lookup** (`ContextLookup`) proposes, beside the drafter, the tokens that followed the longest earlier
+  occurrence (3 to 64 tokens) of the tokens the request ends with: up to the trunk's widest window, for every request
+  of a step, sampled or greedy, without a drafter pass. It replaces the pass when it is expected to be worth more than
+  one has been lately, and serves a request whose drafter is parked. Its acceptance is learned per class of match
+  length. `TS_SPEC_LOOKUP=0` turns it off.
+- **The governor** judges each step at the table's time for its window and its draft pass, and prices plain decoding
+  at the table's plain step. A lone request whose drafter is parked, and whose drafter picks up after a gap (a
+  per-token head without state of its own), decodes on the plain step itself.
+
+**Nothing here reads the clock.** The policy decides which rows a verify computes, and on a backend whose multi-row
+kernels round apart from its one-row ones another window can end in another token at a near-tie (see
+[What greedy parity delivers](#what-greedy-parity-delivers)). A choice that followed live timings wrote different
+text on two launches of one request. With the table on disk and counters of the requests served, the same sequence of
+requests takes the same windows and writes the same text at every launch. Two builds never share a table (the key
+holds the build), so the arms of an A/B each measure their own: point each arm's launches at one directory of its own
+with `TENSORSHARP_SPEC_COSTS_DIR`, or a launcher that redirects `HOME` measures at every launch.
+
+What keeps the constants: an explicit `--spec-pmin` (that gate, exactly, and the speculator's window),
+`TS_SPEC_ADAPTIVE=0`, a timing-free profile, a load without warm-up or a placement the calibration does not run on
+(several devices, an executor that does not replay plans), and the single-sequence path. An explicit `--spec-draft`
+stays the cap inside which the policy chooses.
 
 ## Stops inside a verify window
 

@@ -67,7 +67,7 @@ namespace TensorSharp.Runtime.Speculative
         // Reusable buffers (speculative windows are small; prefill chunk
         // buffers grow to the largest chunk seen).
         private readonly float[]? _verifyH;       // [(K+1) * hidden]
-        private readonly float[]? _catchUpH;      // [(K+1) * hidden]
+        private float[]? _catchUpH;               // [(K+1) * hidden]; grown for a window longer than the drafter's (a lookup's)
 
         // The serial steps' logits buffers, made on their first use: a request the batched executor drafts and verifies
         // (its own buffers) never reads them, and Qwen3.8-27B's (K+1) x 248,320 verify rows alone are 8.9 MB a request.
@@ -136,10 +136,11 @@ namespace TensorSharp.Runtime.Speculative
         /// <see cref="Yield"/>; empty otherwise).</summary>
         public IReadOnlyList<float> LastDraftConfidences => _draftConf;
 
-        // The draft width asked of a drafter whose width changes its cost, planned every PlanPeriod steps: each width is
-        // its own drafter graph, and a block that attends both ways proposes differently at each.
+        // The draft width asked of a drafter whose width changes its cost, planned again every PlanPeriod steps and after
+        // a window that kept all of its drafts or none (the text changed): each width is its own drafter graph, and a
+        // block that attends both ways proposes differently at each, so it does not follow every step's noise.
         private int _plannedDraftTokens, _planAge;
-        private const int PlanPeriod = 16;
+        private const int PlanPeriod = 4;
 
         /// <summary>
         /// Under <see cref="Yield"/>, the tokens this step asks its drafter for, at most <paramref name="kMax"/>: planned
@@ -160,8 +161,6 @@ namespace TensorSharp.Runtime.Speculative
             }
             return Math.Min(kMax, _plannedDraftTokens);
         }
-
-        private const int SoloLanes = SpeculationYieldPolicy.SoloStep;
 
         private double[] _cumulative = Array.Empty<double>();
         private int[] _candidates = Array.Empty<int>();
@@ -198,7 +197,7 @@ namespace TensorSharp.Runtime.Speculative
 
         /// <summary>This step's proposals' chance of being accepted as a whole prefix, cumulative: entry j is the expected
         /// number of accepted drafts among the first j (0 .. <paramref name="count"/>), by <see cref="Yield"/>'s measure.</summary>
-        public void ExpectedAccepted(int count, DraftSource source, Span<double> cumulativeOut)
+        public void ExpectedAccepted(int count, DraftSource source, Span<double> cumulativeOut, int matchClass = 0)
         {
             cumulativeOut[0] = 0;
             if (_yield == null || count <= 0)
@@ -207,10 +206,55 @@ namespace TensorSharp.Runtime.Speculative
                 return;
             }
             Span<double> survival = count <= 64 ? stackalloc double[count] : new double[count];
-            _yield.PrefixSurvival(source, source == DraftSource.Speculator ? _draftConf : null, count, survival);
+            _yield.PrefixSurvival(source, source == DraftSource.Speculator ? _draftConf : null, count, survival, matchClass);
             for (int j = 0; j < count; j++)
                 cumulativeOut[j + 1] = cumulativeOut[j] + survival[j];
         }
+
+        /// <summary>
+        /// Under <see cref="Yield"/>: whether a lookup proposal of <paramref name="count"/> tokens (a match of class
+        /// <paramref name="matchClass"/>) should be this step's proposal instead of a drafter pass, in a step of
+        /// <paramref name="lanes"/> sequences. It must pay for its own rows, and where the drafter may run
+        /// (<paramref name="drafterAllowed"/>: the governor has not parked it) be expected to be worth more than a
+        /// pass of it has been lately: a copy that follows a long match beats a draft, three matching tokens do not.
+        /// </summary>
+        public bool LookupBeatsDrafter(int lanes, int count, int matchClass, bool drafterAllowed, Func<int, int>? windowOf)
+        {
+            if (_yield == null || count <= 0)
+                return false;
+            double[] cumulative = new double[count + 1];
+            ExpectedAccepted(count, DraftSource.Lookup, cumulative, matchClass);
+            Span<int> candidates = count <= 64 ? stackalloc int[count] : new int[count];
+            int n = 0;
+            for (int k = 1; k <= count; k++)
+            {
+                int window = windowOf?.Invoke(1 + k) ?? 1 + k;
+                if (n == 0 || candidates[n - 1] != window) candidates[n++] = window;
+            }
+            double worth = _yield.BestWorth(lanes, candidates[..n], w => cumulative[Math.Min(w - 1, count)],
+                1.0 / Math.Max(1, lanes), out _);
+            return worth > 0 && (!drafterAllowed || !NeedsHidden || worth > _yield.DrafterWorth);
+        }
+
+        /// <summary>This step's proposal is a lookup's (no drafter pass ran): <paramref name="ticks"/> is the lookup's time.</summary>
+        public void NoteLookupProposal(long ticks)
+        {
+            _draftConf.Clear();
+            _batchStepDrafted = true;
+            _stepDraftTokens = 0;
+            Stats.DraftTicks += ticks;
+        }
+
+        // The tokens this step's drafter pass was asked for (0: no pass ran): what the pass is priced at.
+        private int _stepDraftTokens;
+
+        /// <summary>The tokens this step's drafter pass was asked for (0: none ran, or a lookup proposed).</summary>
+        public int StepDraftTokens => _stepDraftTokens;
+
+        /// <summary>Under <see cref="Yield"/>: this step's first proposal's chance of being accepted, one standard deviation
+        /// of what is known above its estimate (<see cref="SpeculationYieldPolicy.OptimisticFirst"/>).</summary>
+        public double OptimisticFirst(DraftSource source, int matchClass = 0)
+            => _yield?.OptimisticFirst(source, source == DraftSource.Speculator ? _draftConf : null, matchClass) ?? 1.0;
 
         /// <summary>Cut this step's proposals (and their confidences) to the first <paramref name="count"/>: the rows the
         /// policy chose to verify.</summary>
@@ -278,12 +322,15 @@ namespace TensorSharp.Runtime.Speculative
             _speculatorTag = new(Telemetry.TelemetryAttributes.Speculator, speculator.Name);
 
             // Measured-cost drafting (SpeculationYieldPolicy), decided once for the request: where the governor measures
-            // (an operator's TS_SPEC_ADAPTIVE=0 and the timing-free profiles keep the speculator's window and gate) and the
-            // operator set no gate of their own (an explicit --spec-pmin is that gate, exactly). The draft cap is then what
-            // the drafter makes in a pass rather than the window it was constructed for, within what the operator asked for.
+            // (an operator's TS_SPEC_ADAPTIVE=0 and the timing-free profiles keep the speculator's window and gate), the
+            // operator set no gate of their own (an explicit --spec-pmin is that gate, exactly) and the target has its
+            // costs measured (a table on disk: the choices read no clock, so every launch takes the same windows). The
+            // draft cap is then what the drafter makes in a pass rather than the window it was constructed for, within
+            // what the operator asked for.
             int k = speculator.MaxDraftTokens;
-            if (options != null && Governor.Enabled && !options.MinDraftProb.HasValue)
+            if (options != null && Governor.Enabled && !options.MinDraftProb.HasValue && model.SpecCostTable is { } costs)
             {
+                Governor.Yield.Costs ??= costs;
                 _yield = Governor.Yield;
                 if (!options.MaxDraftTokensExplicit)
                 {
@@ -364,13 +411,14 @@ namespace TensorSharp.Runtime.Speculative
             _carryValid = !NeedsHidden;
             if (plainTicks > 0)
             {
-                // Its own plain steps, taken while its drafter was parked (ParkedOnPlainDecode).
+                // Its own plain steps, taken while its drafter was parked (ParkedOnPlainDecode; BeginSoloBatchStep counted
+                // them as parked).
                 Stats.PlainSteps += tokens.Length;
                 Stats.PlainTicks += plainTicks;
-                if (Governor.IsParked)
-                    Stats.ParkedSteps += tokens.Length;
             }
-            Governor.NoteExternalPlainSteps(tokens.Length, plainTicks);
+            // (Under the policy the governor's plain steps are priced as its other steps are: the table's one-row step.)
+            Governor.NoteExternalPlainSteps(tokens.Length,
+                _yield != null && plainTicks > 0 ? tokens.Length * _yield.ModeledPlainTicks : plainTicks);
             if (plainTicks > 0)
             {
                 Stats.PlainMsPerToken = Governor.PlainMsPerToken;
@@ -386,9 +434,12 @@ namespace TensorSharp.Runtime.Speculative
         /// - its plain steps are the plain baseline, not a dearer stand-in for it - and <see cref="CatchUp"/> hands the
         /// speculator the tokens when it is next asked.
         /// </summary>
-        public bool ParkedOnPlainDecode
-            => Governor.Enabled && Governor.IsParked && CanSeedCommitted
-                && (!NeedsHidden || (_speculator.DraftsPerToken && _speculator.CanArmAfterPrefixReuse));
+        public bool ParkedOnPlainDecode => _yield != null && Governor.Enabled && Governor.IsParked && CanParkOnPlainDecode;
+
+        /// <summary>Whether this request's drafter picks up after plain decode steps it did not see (so a park can run
+        /// them): a lookup, or a per-token head without state of its own.</summary>
+        private bool CanParkOnPlainDecode
+            => CanSeedCommitted && (!NeedsHidden || (_speculator.DraftsPerToken && _speculator.CanArmAfterPrefixReuse));
 
         /// <summary>
         /// Whether <see cref="SeedCommitted"/> can arm this execution over tokens the
@@ -647,38 +698,26 @@ namespace TensorSharp.Runtime.Speculative
                 kMax = 0;
 
             _draftTokens.Clear();
-            _draftConf.Clear();
             if (kMax > 0)
             {
-                kMax = PlanDraftTokens(kMax, SoloLanes, null);
                 long tDraft0 = Timestamp();
                 _model.SpecEnsureCapacity(position + kMax + 1);
-                var draft = new DraftContext
-                {
-                    LastToken = lastToken,
-                    Position = position,
-                    MaxTokens = kMax,
-                    CarryHidden = _pendingH,
-                    History = history,
-                    AdjustLogits = adjustDraftLogits,
-                };
-                if (_yield != null)
-                    _speculator.ProposeScored(draft, _draftTokens, _draftConf);
-                else
-                    _speculator.Propose(draft, _draftTokens);
+                _speculator.Propose(
+                    new DraftContext
+                    {
+                        LastToken = lastToken,
+                        Position = position,
+                        MaxTokens = kMax,
+                        CarryHidden = _pendingH,
+                        History = history,
+                        AdjustLogits = adjustDraftLogits,
+                    },
+                    _draftTokens);
                 if (_draftTokens.Count > kMax)
                     throw new InvalidOperationException(
                         $"The {_speculator.Name} speculator proposed {_draftTokens.Count} tokens "
                         + $"for a verification window limited to {kMax} drafts.");
-                long draftTicks = Timestamp() - tDraft0;
-                Stats.DraftTicks += draftTicks;
-                if (_yield != null)
-                {
-                    if (NeedsHidden)
-                        _yield.RecordDraftCost(kMax, draftTicks);
-                    // The proposals whose expected yield pays for their verify rows on this trunk's solo step.
-                    TrimDrafts(_draftTokens, ChooseWindow(SoloLanes, _draftTokens.Count, DraftSource.Speculator, null) - 1);
-                }
+                Stats.DraftTicks += Timestamp() - tDraft0;
             }
 
             if (_draftTokens.Count == 0)
@@ -734,10 +773,7 @@ namespace TensorSharp.Runtime.Speculative
                         _carryValid = true;
                     }
                 }
-                long plainTicks = Timestamp() - tPlain0;
-                Stats.PlainTicks += plainTicks;
-                _yield?.RecordStepCost(SoloLanes, 1, plainTicks);
-                _yield?.RecordStep(SoloLanes, 1, Timestamp() - tStep0);
+                Stats.PlainTicks += Timestamp() - tPlain0;
 
                 // Reused, not freshly allocated: a vocabulary row is 500-600 KB, so
                 // one array per decoded token is a large-object allocation per token
@@ -819,8 +855,6 @@ namespace TensorSharp.Runtime.Speculative
             Telemetry.TensorSharpMetrics.SpeculativeTokensDrafted.Add(k, _architectureTag, _speculatorTag);
             Telemetry.TensorSharpMetrics.SpeculativeTokensAccepted.Add(m, _architectureTag, _speculatorTag);
             RecordAcceptedLength(k, m);
-            // (A draw the caller's stop rules changed ends the run as a mismatch does: the row after it is not accepted.)
-            _yield?.RecordWindow(DraftSource.Speculator, _draftConf, k, m);
 
             // Tell the trunk the accept count BEFORE deciding how to roll back: a
             // trunk that deferred post-verify state until this was known settles it
@@ -852,8 +886,6 @@ namespace TensorSharp.Runtime.Speculative
                 _trunk.Forward(keep, null, StepLogits, allLogitsRows: false);
                 Stats.RollbackTicks += Timestamp() - tRoll0;
             }
-            // What this window cost past its draft: the snapshot, the forward, the draws, the commit and any re-forward.
-            _yield?.RecordStepCost(SoloLanes, k + 1, Timestamp() - tSnap0);
 
             // Hand the kept tokens to the speculator with their exact trunk
             // hidden states.
@@ -879,7 +911,6 @@ namespace TensorSharp.Runtime.Speculative
                 Array.Copy(VerifyLogits, (long)m * _vocab, nextLogits, 0, _vocab);
             }
             // m accepted drafts plus the corrected/bonus token.
-            _yield?.RecordStep(SoloLanes, m + 1, Timestamp() - tStep0);
             RecordStep(speculated: true, tokensEmitted: m + 1, tStep0);
             return new SpeculativeStepOutcome
             {
@@ -909,6 +940,7 @@ namespace TensorSharp.Runtime.Speculative
             ArgumentNullException.ThrowIfNull(draftsOut);
             draftsOut.Clear();
             _draftConf.Clear();
+            _stepDraftTokens = 0;
             (_speculator as BlockDraftSpeculator)?.ForgetLastBlock();
             kMax = Math.Min(kMax, MaxDraftTokens);
             kMax = Math.Min(kMax, _model.MaxContextLength - position - 2);
@@ -934,10 +966,9 @@ namespace TensorSharp.Runtime.Speculative
                 throw new InvalidOperationException(
                     $"The {_speculator.Name} speculator proposed {draftsOut.Count} tokens "
                     + $"for a verification window limited to {kMax} drafts.");
-            long draftTicks = Timestamp() - t0;
-            Stats.DraftTicks += draftTicks;
-            if (_yield != null && NeedsHidden)
-                _yield.RecordDraftCost(kMax, draftTicks);
+            Stats.DraftTicks += Timestamp() - t0;
+            // What the pass is priced at (the table's time for a draft asked for this many tokens); a lookup has no pass.
+            _stepDraftTokens = NeedsHidden ? kMax : 0;
             // The solo step's governor sample is speculative when the step paid for speculation: a learned drafter ran its
             // head, or there are drafts to verify. A weight-free drafter's matchless lookup paid nothing, and the step then
             // runs the batched verify with its anchor alone, which on the unified trunk is the plain decode step itself
@@ -975,20 +1006,19 @@ namespace TensorSharp.Runtime.Speculative
 
         /// <summary>
         /// <see cref="EndSoloBatchStep(int, long)"/> for a step whose verify of <paramref name="window"/> rows took
-        /// <paramref name="windowTicks"/> of its <paramref name="elapsedTicks"/>. Under <see cref="Yield"/> a window whose
-        /// graph is still being built is no sample for the governor (a 256-token first request on an RTX PRO 4000 read
-        /// plain decoding at 19.5 ms a token where it takes 10.2: its few plain samples were the one-row graph's builds),
-        /// and a stalled step counts as a few steps' worth.
+        /// <paramref name="windowTicks"/> of its <paramref name="elapsedTicks"/>. Under <see cref="Yield"/> the governor
+        /// judges the step at what its window and its draft pass cost in the table, not at what the clock read: its
+        /// verdicts then follow the request alone, as the windows do, and a step that built a graph (a 256-token first
+        /// request on an RTX PRO 4000 read plain decoding at 19.5 ms a token where it takes 10.2) weighs what its width
+        /// costs.
         /// </summary>
         public void EndSoloBatchStep(int tokensEmitted, long elapsedTicks, int window, long windowTicks)
         {
+            // A plain sample is what parking buys: the plain decode step where this request's drafter parks there
+            // (CanParkOnPlainDecode), else the one-row verify that keeps its drafter in step.
             if (_yield != null && window > 0)
-            {
-                long judged = _yield.JudgedStepTicks(1, window, windowTicks);
-                if (judged < 0)
-                    return;
-                elapsedTicks -= windowTicks - judged;
-            }
+                elapsedTicks = !_batchStepDrafted && window == 1 && CanParkOnPlainDecode
+                    ? _yield.ModeledPlainTicks : _yield.ModeledStepTicks(1, window, _stepDraftTokens);
             RecordStepTicks(_batchStepDrafted, tokensEmitted, elapsedTicks);
         }
 
@@ -996,6 +1026,9 @@ namespace TensorSharp.Runtime.Speculative
         private bool _batchStepDrafted;
         internal bool BatchStepDrafted => _batchStepDrafted;
         internal void ResetBatchStepDrafted() => _batchStepDrafted = false;
+
+        /// <summary>A batched step begins: no drafter pass has been asked for yet (what the step is priced by).</summary>
+        internal void ResetStepDraftTokens() => _stepDraftTokens = 0;
 
         internal void NoteBatchSuffixProbe(bool proposed, long ticks)
         {
@@ -1020,6 +1053,7 @@ namespace TensorSharp.Runtime.Speculative
         {
             carry = null;
             _draftConf.Clear();
+            _stepDraftTokens = 0;
             (_speculator as BlockDraftSpeculator)?.ForgetLastBlock();
             maxTokens = Math.Min(Math.Min(kMax, MaxDraftTokens), _model.MaxContextLength - position - 2);
             if (!SupportsBatchDraft || maxTokens <= 0 || !EnsureCarry(position))
@@ -1050,6 +1084,7 @@ namespace TensorSharp.Runtime.Speculative
             draftsOut.Clear();
             _draftConf.Clear();
             Stats.DraftTicks += draftTicks;
+            _stepDraftTokens = Math.Max(1, Math.Min(blockTokens.Length, MaxDraftTokens));
             _batchStepDrafted = true;
             if (_speculator is not BlockDraftSpeculator block)
                 return 0;
@@ -1094,6 +1129,7 @@ namespace TensorSharp.Runtime.Speculative
             start = position;
             maxTokens = Math.Min(Math.Min(kMax, MaxDraftTokens), _model.MaxContextLength - position - 2);
             _draftConf.Clear();
+            _stepDraftTokens = 0;
             if (!SupportsBatchChain || maxTokens <= 0 || !EnsureCarry(position))
                 return false;
             maxTokens = PlanDraftTokens(maxTokens, lanes, windowOf: null);
@@ -1110,6 +1146,7 @@ namespace TensorSharp.Runtime.Speculative
             draftsOut.Clear();
             _draftConf.Clear();
             Stats.DraftTicks += draftTicks;
+            _stepDraftTokens = Math.Max(1, steps);
             _batchStepDrafted = true;
             if (_speculator is not DraftHeadSpeculator head)
                 return 0;
@@ -1144,14 +1181,19 @@ namespace TensorSharp.Runtime.Speculative
         /// </summary>
         public void CommitBatch(int lastToken, int position, IReadOnlyList<int> drafts, int accepted,
             float[]? rowFeatures, long rowOffset, long verifyTicks, long commitTicks = 0,
-            DraftSource source = DraftSource.Speculator, bool cutShort = false)
+            DraftSource source = DraftSource.Speculator, bool cutShort = false, int matchClass = 0, int lanes = 1, int window = 0)
         {
             ArgumentNullException.ThrowIfNull(drafts);
             if (accepted < 0 || accepted > drafts.Count)
                 throw new ArgumentOutOfRangeException(nameof(accepted));
             int k = drafts.Count;
-            // What the policy learns its acceptance from: this window's proposals, by confidence where the drafter gave one.
-            _yield?.RecordWindow(source, source == DraftSource.Speculator ? _draftConf : null, k, accepted, cutShort);
+            // What the policy learns its acceptance from: this window's proposals, by confidence where the drafter gave one,
+            // by its class of match length for a lookup; and what a drafter pass was worth.
+            _yield?.RecordWindow(source, source == DraftSource.Speculator ? _draftConf : null, k, accepted, cutShort, matchClass);
+            if (_yield != null && source == DraftSource.Speculator && window > 0 && _stepDraftTokens > 0)
+                _yield.RecordDrafterWorth(lanes, accepted, window, _stepDraftTokens);
+            if (source == DraftSource.Speculator && k > 0 && (accepted == k || accepted == 0))
+                _planAge = PlanPeriod;
             if (k > 0)
             {
                 Stats.VerifySteps++;
@@ -1187,6 +1229,9 @@ namespace TensorSharp.Runtime.Speculative
                 // Row k pairs token k with the taps of the token before it: the carried
                 // row for the anchor, then the verify rows of the kept prefix.
                 bool carryKnown = CarryValid;
+                // A lookup's chain can keep more rows than the drafter's window holds (the buffer's first size).
+                if (_catchUpH.LongLength < (long)(accepted + 1) * _hidden)
+                    _catchUpH = new float[(long)(accepted + 1) * _hidden];
                 Array.Copy(_pendingH, 0, _catchUpH, 0, _hidden);
                 if (accepted > 0)
                     Array.Copy(rowFeatures, rowOffset, _catchUpH, _hidden, (long)accepted * _hidden);
