@@ -145,6 +145,14 @@ Hadamard 变换。它需要单设备 GGML 后端（`cpu`、`cuda`、`mlx` 与 `-
   `GDN_PACKED_RAGGED_PREFILL`、`SPARSE_PREFILL`、`PREFILL_JOIN`：请使用 `TS_GGML_CUDA_<功能>`）和 `TS_WAN_VAE_CUDNN_CONV`
   （请使用 `TS_VAE_CUDNN_CONV`）。`TENSOR_PARALLELISM_PLAN.md` 与各模型卡片中关于已移除引擎的章节已删除；放置方式的设计记录见
   [unified-execution](design/unified-execution.md)。
+- **长 prompt 处理更快，`ggml_cuda` 上的 Gemma 4 提升最大（2026-12-24）。** 在一张 A40 上，Gemma 4 E4B Q8_0 处理 8K token 的 prompt
+  为 10,424 tok/s（此前 7,982），32K 为 9,923（此前 7,203），128K 为 5,965（此前 4,367）；同一文件上的 llama.cpp b13665 分别为
+  9,410、8,799 与 5,431。Qwen4-35B-A3B 处理 64K 为 3,326 tok/s（此前 3,144）。在所有后端上，prompt 最后一步之前的各步只为写入缓存
+  而运行；`ggml_cuda` 在设备上生成这些步的因果掩码；Gemma 4 的各步在 `ggml_cuda` 与 `ggml_vulkan` 上相互重叠
+  （[Gemma 4 第 8 节](models/gemma4_zh-cn.md#8-prefill-与-decode)）。BPE 分词器处理 32K token 由 135 ms 降到 30 ms，token id 不变。
+  共享前缀检查点的文件改为在没有请求运行时写出，产生检查点的请求不再等待写文件。此前用于启用设备端掩码的
+  `TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS` 已移除，现在设置会让服务端或 CLI 在启动时报错并给出建议。同时修复：在通过同一份缓存轮换
+  K/V 来服务多个请求的模型上，延续该缓存的对话被换出后，从第二个 token 起回答错误。
 - **GLM-5.3 Flash 运行在共享解码运行时上（2026-12-15；自 2026-12-17 起覆盖所有通道，旧引擎同日删除）。** `glm5next` 描述符现在构建
   `Glm5NextRuntimeModel`，在每个后端（`cpu`、`ggml_cpu`、`ggml_metal`、`ggml_cuda`、`ggml_vulkan`、`cuda`，以及新增的
   `mlx`）上使用共享运行时的服务契约：KDA 走共享的 gated delta rule，NoPE MLA 以 K = V 的 latent 行缓存，池化 indexer 与

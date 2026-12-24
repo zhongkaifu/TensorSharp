@@ -2343,7 +2343,7 @@ share, but in a fresh process that state has to be made first: the warm-up after
 load prefills it, and on the phone that is 36-48 s for Qwen3.5 9B, which a first
 message sent sooner pays in full. The checkpoint is now
 written to `Library/Caches/TensorAgent/prefix-cache/<model id>/` the first time it is
-taken (`PrefixCheckpointFileStore`) and read back by the next load
+taken, once the engine is idle (`PrefixCheckpointFileStore`) and read back by the next load
 (`IPrefixCheckpointStore`, consulted by the engine at admission), so the first
 message of every later launch clones it like any other new chat. A file is named
 and checked by the model's K/V identity and the exact prefix tokens, written under a

@@ -28,6 +28,14 @@ namespace TensorSharp.Models
         /// as llama.cpp's graph does from n_layer_kv_from_start.</summary>
         protected override bool PrunesKvSharedRows => true;
 
+        /// <summary>A plain prompt's 512-row steps overlap on the device: the caches stay on it between steps, and the per-layer
+        /// token rows are gathered in the step's graph (or from the host's table), so nothing between them reads the device
+        /// back.</summary>
+        protected override bool OverlapsPromptSteps => true;
+
+        /// <summary>The GeGLU of a dense feed-forward joins its two products in ggml-cuda's kernel (<see cref="ModelBase.GluJoinsProductsOnGgmlCuda"/>).</summary>
+        protected override bool KeepsGateUpApart(int gateType, int upType) => GluJoinsProductsOnGgmlCuda(gateType, upType);
+
         /// <summary>The per-layer token table is only ever gathered (a step's tokens' rows, never a product): MLX keeps it as its
         /// file's blocks, gathered exactly on the host, instead of a repacked device copy (2.3 GB on E2B, 2.8 GB on E4B), as
         /// llama.cpp keeps it in host memory.</summary>

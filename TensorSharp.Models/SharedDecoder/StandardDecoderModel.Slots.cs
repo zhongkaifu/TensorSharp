@@ -1601,8 +1601,10 @@ namespace TensorSharp.Models
 
         /// <summary>
         /// A batched step whose chunks hold more rows of a sequence than its sliding-window rings hold beside their window, as
-        /// rounds of at most <see cref="MaxSequenceStepRows"/> rows a sequence (StandardDecoderModel.SlidingRings.cs): round k
-        /// carries piece k of every chunk that has one, and each sequence's logits come from the round of its last piece.
+        /// rounds of at most <see cref="MaxSequenceStepRows"/> rows a sequence (StandardDecoderModel.SlidingRings.cs). The chunks
+        /// end together: the last round carries every chunk's last piece (the decode rows of a mixed step among them) and gives
+        /// every sequence's logits; the rounds before it run no head, nor the layers only the head would read
+        /// (<see cref="UnreadStreamFrom"/>), and overlap on the device where the family's do.
         /// Declines (nothing run) where the first round does. With <paramref name="stepRows"/>, rounds of that many rows: a lone
         /// prompt step the model chose for its pipeline that did not pipeline.
         /// </summary>
@@ -1637,9 +1639,11 @@ namespace TensorSharp.Models
                     else FollowPlainPrompt(requestIds[s], followedEnds[s]);
                 }
             }
-            // Plain prompts' rounds overlap on the device (IGraphExecutor.OverlapSteps): a round that ends no request's chunk runs
-            // no head and hands the host nothing, so its run returns with its work queued while the next round is embedded,
-            // traced and built. The slots hold their whole chunks first, so no round grows them.
+            // Nothing reads the logits of a round before the last (a round that captures features keeps its request).
+            bool headless = !wantsFeatures && CaptureLayersForTests == null && SupportsUnifiedPrefillWithoutLogits && !UnreadStreamPruningDisabledForTests;
+            // Plain prompts' rounds overlap on the device (IGraphExecutor.OverlapSteps): a round before the last hands the host
+            // nothing, so its run returns with its work queued while the next round is embedded, traced and built. The slots
+            // hold their whole chunks first, so no round grows them.
             IDisposable overlap = null;
             if (OverlapPromptSteps && rounds > 1 && GraphExecutor != null && _mesh.Stages == 1 && !_rankGraphs
                 && followedEnds == null && !wantsFeatures && _slots != null
@@ -1662,9 +1666,10 @@ namespace TensorSharp.Models
                     var hidden = new List<float[]>();
                     for (int s = 0; s < n; s++)
                     {
-                        if (round >= pieces[s]) continue;
-                        int width = widths[s], at = round * width, length = chunks[s].Length;
-                        bool last = round + 1 == pieces[s];
+                        int piece = round - (rounds - pieces[s]);
+                        if (piece < 0 || pieces[s] == 0) continue;
+                        int width = widths[s], at = piece * width, length = chunks[s].Length;
+                        bool last = round + 1 == rounds;
                         ids.Add(requestIds[s]);
                         parts.Add(chunks[s].AsSpan(at, Math.Min(width, length - at)).ToArray());
                         partStarts.Add(starts[s] + at);
@@ -1672,14 +1677,14 @@ namespace TensorSharp.Models
                         inputRows.Add(last ? rowIO?.InputRows?[s] : null);
                         hidden.Add(last ? rowIO?.Hidden?[s] : null);
                     }
-                    bool anyLast = false;
-                    foreach (int o in owners) anyLast |= round + 1 == pieces[o];
+                    bool lastRound = round + 1 == rounds;
+                    bool wantsLogits = lastRound || (overlap == null && !headless);
                     var roundRowIO = rowIO == null
-                        ? overlap != null && !anyLast ? new SlotRowIO { Logits = false } : null
+                        ? wantsLogits ? null : new SlotRowIO { Logits = false }
                         : new SlotRowIO
                         {
                             InputRows = rowIO.InputRows == null ? null : inputRows.ToArray(),
-                            Logits = rowIO.Logits && (overlap == null || anyLast),
+                            Logits = rowIO.Logits && wantsLogits,
                             Hidden = rowIO.Hidden == null ? null : hidden.ToArray(),
                         };
                     var logits = new float[ids.Count][];
@@ -1703,15 +1708,15 @@ namespace TensorSharp.Models
                             float[] all = features[owners[i]], part = roundFeatures[i];
                             if (all == null || part == null) continue;
                             int length = chunks[owners[i]].Length, held = (int)Math.Min(length, all.LongLength / featureWidth);
-                            int at = round * widths[owners[i]], firstHeld = length - held;
+                            int at = (round - (rounds - pieces[owners[i]])) * widths[owners[i]], firstHeld = length - held;
                             for (int r = 0; r < parts[i].Length; r++)
                             {
                                 int row = at + r - firstHeld;
                                 if (row >= 0) Array.Copy(part, (long)r * featureWidth, all, (long)row * featureWidth, featureWidth);
                             }
                         }
-                    for (int i = 0; i < owners.Count; i++)
-                        if (round + 1 == pieces[owners[i]]) outLogits[owners[i]] = logits[i];
+                    if (lastRound)
+                        for (int i = 0; i < owners.Count; i++) outLogits[owners[i]] = logits[i];
                 }
             }
             finally

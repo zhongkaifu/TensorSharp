@@ -565,7 +565,8 @@ Qwen 3.5/3.6 声明为 `false`，因为 decode 使用绝对下标。
 宿主可以给引擎挂上一个 `IPrefixCheckpointStore`（`InferenceEngine.PrefixCheckpointStore`，
 或 TensorSharp.Chat 中的 `InferenceEngineHost.PrefixCheckpointStore`），让共享前缀检查点
 在进程之外保留：执行器在接纳一个共享前缀尚无内存中检查点的请求时读取已保存的检查点，并在
-取得检查点的那一刻写入一份；字节格式由模型家族自己负责（`IBatchedPagedModel.TryExportRetainedCache`
+没有请求运行时写出新取得的检查点（逐个缓存地写，期间到达的请求最多等待几毫秒；在此之前就被
+前缀缓存淘汰的检查点，只有被其他请求使用过才会写文件）；字节格式由模型家族自己负责（`IBatchedPagedModel.TryExportRetainedCache`
 / `TryImportRetainedCache`，Qwen 3.5/3.6 与 Gemma 4 已实现）并在读入时校验。`PrefixCheckpointFileStore`
 （`TensorSharp.Runtime.Scheduling`）是基于文件的实现，每个模型最多保留两个文件，它让启动后的第一条消息和第二条
 一样快。服务端为启动模型挂上它，文件放在二进制旁的 `prefix-cache/<模型文件名>-<哈希>/` 下（可用

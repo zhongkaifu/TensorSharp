@@ -1781,6 +1781,11 @@ namespace TensorSharp.Models
         /// </summary>
         protected virtual bool KeepsGateUpApart(int gateType, int upType) => false;
 
+        /// <summary>The pairs whose two products and GLU ggml-cuda runs as one kernel at least as fast as a fused weight's
+        /// product and its GLU pass, in every family measured (LFM3, Muse-Glimmer, Gemma 4): Q8_0 and Q4_K of one type.</summary>
+        protected bool GluJoinsProductsOnGgmlCuda(int gateType, int upType)
+            => _backend == BackendType.GgmlCuda && gateType == upType && gateType is 8 /* Q8_0 */ or 12 /* Q4_K */;
+
         protected unsafe void FuseGateUpWeights(int numLayers = 0)
         {
             if (numLayers <= 0)

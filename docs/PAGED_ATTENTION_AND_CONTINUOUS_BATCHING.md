@@ -713,8 +713,10 @@ A host can make a shared-prefix checkpoint outlive the process by attaching an
 `IPrefixCheckpointStore` to the engine (`InferenceEngine.PrefixCheckpointStore`, or
 `InferenceEngineHost.PrefixCheckpointStore` in TensorSharp.Chat). The executor then
 reads a saved checkpoint at admission for a prompt whose shared prefix no in-memory
-checkpoint covers, and writes one the moment it takes a checkpoint; the model family
-owns the byte format (`IBatchedPagedModel.TryExportRetainedCache` /
+checkpoint covers, and writes each new checkpoint once no request runs, a cache at a
+time, so a request that arrives meanwhile waits a few milliseconds at most (one the
+prefix cache evicts before that gets a file only if another request started from it).
+The model family owns the byte format (`IBatchedPagedModel.TryExportRetainedCache` /
 `TryImportRetainedCache`, implemented by Qwen 3.5/3.6 and Gemma 4) and validates it
 on the way in. `PrefixCheckpointFileStore` (`TensorSharp.Runtime.Scheduling`) is the
 file-backed store, keeping at most two files per model; it is what makes the first

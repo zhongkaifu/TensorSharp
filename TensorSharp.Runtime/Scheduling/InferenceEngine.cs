@@ -261,10 +261,14 @@ namespace TensorSharp.Runtime.Scheduling
             set => _executor.PrefixCheckpointStore = value;
         }
 
-        /// <summary>Wait for the checkpoint writes to <see cref="PrefixCheckpointStore"/> still in
-        /// flight: on hosts with memory to spare they run in the background, after the request that
-        /// produced them has completed.</summary>
-        public void FlushPrefixCheckpointSaves() => _executor.RadixCache?.FlushPendingSaves();
+        /// <summary>Write the checkpoints <see cref="PrefixCheckpointStore"/> does not hold yet, and wait for the
+        /// writes: they otherwise run while no request does (<see cref="RunIdleWork"/>), on hosts with memory to
+        /// spare in the background.</summary>
+        public void FlushPrefixCheckpointSaves()
+        {
+            lock (_model.GpuComputeLock)
+                _executor.RadixCache?.FlushPendingSaves();
+        }
 
         /// <summary>
         /// How many times the step loop was actually held by a closed
@@ -375,13 +379,15 @@ namespace TensorSharp.Runtime.Scheduling
         private long _idleSlicesRun;
 
         /// <summary>
-        /// Nothing to run: the model's idle work (<see cref="IUnifiedBatchModel.RunIdleSlice"/>), a slice at a time while no
+        /// Nothing to run: the model's idle work (<see cref="IUnifiedBatchModel.RunIdleSlice"/>), then the files of the prefix
+        /// checkpoints taken since (<see cref="PrefixCache.PrefixCacheCoordinator.SaveNextPiece"/>), a slice at a time while no
         /// command has arrived, so a request that arrives meanwhile waits for one slice at most. Not while the host has closed
         /// the compute gate.
         /// </summary>
         private void RunIdleWork()
         {
-            if (_model is not IUnifiedBatchModel { SupportsUnifiedBatching: true } unified) return;
+            var unified = _model as IUnifiedBatchModel;
+            if (unified is { SupportsUnifiedBatching: false }) unified = null;
             while (!_shutdownCts.IsCancellationRequested && !_commands.Reader.TryPeek(out _)
                    && Volatile.Read(ref _computeGate) is not { IsOpen: false })
             {
@@ -391,7 +397,7 @@ namespace TensorSharp.Runtime.Scheduling
                 // Slice after slice re-takes the lock: a request preparing its media goes first.
                 YieldToGpuLockWaiters();
                 lock (_model.GpuComputeLock)
-                    more = unified.RunIdleSlice();
+                    more = unified?.RunIdleSlice() == true || _executor.RadixCache?.SaveNextPiece() == true;
                 Interlocked.Increment(ref _idleSlicesRun);
                 if (!more) return;
             }

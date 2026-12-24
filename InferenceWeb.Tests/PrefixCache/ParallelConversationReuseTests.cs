@@ -55,6 +55,21 @@ public sealed class ParallelConversationReuseTests : IDisposable
     }
 
     /// <summary>
+    /// The conversation whose state the live cache still holds goes first, beside another one, and continues that cache. Where the
+    /// two take turns in it (S2 and R2, without a sequence state of their own), it comes back from its blocks at the position it
+    /// left; it had kept its claim to a live cache that was gone by then, went back to position 0 and answered wrongly from its
+    /// second token on.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Families))]
+    public async Task AConversationThatContinuesTheLiveCache_BesideAnother_AnswersLikeAColdRun(string family)
+    {
+        int[][] reused = await RunAsync(family, 2, lastToRunFirst: true);
+        for (int turn = 1; turn < Turns; turn++)
+            Assert.All(reused[turn], tokens => Assert.True(tokens > 0, $"{family} turn {turn}: reused {string.Join("/", reused[turn])} tokens"));
+    }
+
+    /// <summary>
     /// On a Mac a retained conversation's memory is the machine's own (one memory for the GPU and
     /// everything else), and a spare figure measured after a payload was allocated never falls below what
     /// is cached, so nothing evicted: a Qwen3.8-27B MLX server kept sixteen conversations sized for the
@@ -187,9 +202,10 @@ public sealed class ParallelConversationReuseTests : IDisposable
     }
 
     /// <summary>Runs <paramref name="conversations"/> conversations in parallel for <see cref="Turns"/> turns,
-    /// each turn admitted in one step, and returns what every turn of every conversation reused.</summary>
+    /// each turn admitted in one step, and returns what every turn of every conversation reused. With
+    /// <paramref name="lastToRunFirst"/> each turn submits them in the reverse order of the turn before.</summary>
     private static async Task<int[][]> RunAsync(string family, int conversations, Action<OracleModel, int>? beforeTurn = null,
-        Action<InferenceEngine, int>? afterTurn = null)
+        Action<InferenceEngine, int>? afterTurn = null, bool lastToRunFirst = false)
     {
         using var model = Create(family, conversations);
         var config = new SchedulerConfig
@@ -210,7 +226,12 @@ public sealed class ParallelConversationReuseTests : IDisposable
             var gate = new ComputeGate();
             gate.Close();
             engine.ComputeGate = gate;
-            var handles = requests.Select(r => engine.SubmitRequest(r)).ToArray();
+            var handles = new InferenceRequestHandle[conversations];
+            for (int i = 0; i < conversations; i++)
+            {
+                int next = lastToRunFirst && turn % 2 == 1 ? conversations - 1 - i : i;
+                handles[next] = engine.SubmitRequest(requests[next]);
+            }
             gate.Open();
             InferenceCompletion[] done = await Task.WhenAll(handles.Select(h => h.Completion)).WaitAsync(timeout.Token);
             reused[turn] = done.Select(d => d.PrefixCacheReusedTokens).ToArray();

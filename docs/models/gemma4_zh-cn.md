@@ -436,7 +436,7 @@ blk.{L}.attn_k_norm.weight
 blk.{L}.attn_output.weight
 blk.{L}.post_attention_norm.weight         # 或 attn_post_norm.weight
 blk.{L}.ffn_norm.weight
-blk.{L}.ffn_gate_up.weight                 # 融合 gate+up
+blk.{L}.ffn_gate_up.weight                 # 融合 gate+up（ggml_cuda 上 Q8_0 与 Q4_K 的 gate 和 up 保持分开，见 §8）
 blk.{L}.ffn_down.weight
 blk.{L}.post_ffw_norm.weight               # 或 ffn_post_norm.weight
 blk.{L}.layer_output_scale.weight          # 标量 [1]
@@ -494,6 +494,8 @@ prompt 分块与 decode 行是同一个计算图程序的不同宽度。同一�
 在 A40 上把 26B-A4B 的 decode 从 34 提高到 80 tok/s。
 
 只读取各序列最后一行的 prompt 步，只在这些行上运行 E 系列的 KV 共享尾部层，与 llama.cpp 计算图从 `n_layer_kv_from_start` 起的做法相同（`StandardDecoderModel.PrunesKvSharedRows`）：E2B 35 层中的后 20 层、E4B 42 层中的后 18 层只读取更早层的缓存、不写入缓存，其余行在这些层上的计算没有任何读者。尾部之前，残差流、per-layer embedding 与位置都裁到最后一行，每个共享层读取其源层掩码的最后一行。在 M5 Pro（`ggml_metal`）上，E2B Q8_0 的 pp512 从 4,439 提高到 10,529 tok/s（llama.cpp 9,867），E4B IQ4_XS 从 2,231 提高到 3,662（llama.cpp 3,660），所有检查提示的贪心输出逐字节不变；3.3K token 提示的首 token 时间 E2B 771 -> 319 ms，E4B 1,449 -> 927 ms。decode 步、验证窗口、起草步以及读取每一行 logits 的步保留全部行。
+
+prompt 最后一步之前的各步（环形缓存的 512 行步与调度器的分块）只为写入缓存而运行：计算在 KV 共享尾部层之前结束，不运行最后一层的前馈，也不运行输出头（`StandardDecoderModel.UnreadStreamFrom`）；在 `ggml_cuda` 与 `ggml_vulkan` 上这些步相互重叠：设备运行上一步时，主机完成下一步的 embedding、trace 与构图（`OverlapsPromptSteps`）。在 `ggml_cuda` 上，因果掩码在设备上生成；Q8_0 与 Q4_K 的 gate 和 up 保持为两个权重，由 ggml-cuda 用一个 kernel 完成两个乘积及其 GeGLU。E4B Q8_0 在 A40 上的 prompt tok/s（改动前 / 改动后 / llama.cpp b13665）：2K 7,982 / 9,641 / 6,993；8K 7,982 / 10,424 / 9,410；32K 7,203 / 9,923 / 8,799；128K 4,367 / 5,965 / 5,431。
 
 单设备上，MoE 层对 dense 与路由两路输出分别做 norm 后相加，与 llama.cpp 计算图一致；张量并行的各 rank 仍保留 `[dense | routed]`，以便只做一次 all-reduce（此前单设备也先拼接，再把两半各复制出来）。26B-A4B `ggml_metal` 的 pp512 从 2,088 提高到 2,228 tok/s（llama.cpp 2,218），贪心输出不变。
 

@@ -172,6 +172,16 @@ The following changes span several release tags. LTX 2.5, EmbeddingGemma 2, Muse
   `GDN_PACKED_PREFILL`, `GDN_PACKED_RAGGED_PREFILL`, `SPARSE_PREFILL`, `PREFILL_JOIN`: use `TS_GGML_CUDA_<feature>`) and
   `TS_WAN_VAE_CUDNN_CONV` (use `TS_VAE_CUDNN_CONV`). `TENSOR_PARALLELISM_PLAN.md` and the model cards' sections about the
   removed engines were deleted; [unified-execution](design/unified-execution.md) is the design record of placement.
+- **Long prompts run faster, most of all Gemma 4's on `ggml_cuda` (2026-12-24).** On one A40, Gemma 4 E4B Q8_0 reads an 8K
+  prompt at 10,424 tokens/s instead of 7,982, a 32K one at 9,923 instead of 7,203 and a 128K one at 5,965 instead of 4,367
+  (llama.cpp b13665 on the same file: 9,410, 8,799 and 5,431), and Qwen4-35B-A3B a 64K one at 3,326 instead of 3,144. On
+  every backend, a prompt's steps before its last compute only what their caches need; `ggml_cuda` makes their causal masks
+  on the device; Gemma 4's steps overlap on `ggml_cuda` and `ggml_vulkan` ([Gemma 4, § 8](models/gemma4.md#8-prefill-and-decode)).
+  The BPE tokenizer takes 30 ms instead of 135 for 32K tokens, with the same ids. The files of shared-prefix checkpoints are
+  written while no request runs, so the request that takes a checkpoint no longer waits for its file.
+  `TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS`, which asked for the device-made masks, was removed and now stops the server or CLI
+  at startup with advice. Fixed with it: on models that serve several requests by swapping their K/V through one cache, a
+  conversation that continued that cache and was then swapped out answered wrongly from its second token on.
 - **GLM-5.3 Flash runs on the shared decoder runtime (2026-12-15; every lane since 2026-12-17, its previous engine deleted the same day).** The `glm5next`
   descriptor now builds `Glm5NextRuntimeModel` with the shared runtime's serving contract on every backend (`cpu`,
   `ggml_cpu`, `ggml_metal`, `ggml_cuda`, `ggml_vulkan`, `cuda`, and `mlx`, a new lane): KDA on the shared gated delta

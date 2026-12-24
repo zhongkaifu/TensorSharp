@@ -156,7 +156,7 @@ namespace TensorSharp.Models
         /// the prompt, up to SchedulerConfig.SoloPrefillChunkSize tokens, as one step) had pipelined so already (as one step, each
         /// stage had waited for the whole step to pass the stage before it: Qwen3.5-9B Q8_0 over two GGML stages, a 5,131-token
         /// chat prompt in 3.07 s against 1.86 s in 256-row chunks and 3.04 s on one GPU); several requests' prompts in one step
-        /// (the scheduler's even share of its token budget among concurrent prompts) had run as one step through the stages one
+        /// (where the scheduler gives concurrent prompts parts of one step) had run as one step through the stages one
         /// after another (DeepSeek V4.1 over four A40s, eight ~3.3K-token prompts at once, 512 rows each a step: 346 tok/s of
         /// prompt against the legacy's 485). A chunk shorter than a piece stays in the logits step: pieces narrower than the
         /// placement's chosen chunk cost about a chunk's time each where the products are bound by reading their weights (direct

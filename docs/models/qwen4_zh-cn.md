@@ -115,8 +115,8 @@ DeltaNet 扫描内计算 Q/K 归一化和门控。循环状态仍为 FP32。
   `TS_GGML_CUDA_GDN_PREFILL=1` 批量执行 2 至 16 路的 FP32 GDN 扫描，每路最多 63 个提示 token。
   `TS_GGML_CUDA_GDN_PREFILL_NORM=1` 可进一步对整批分数一次归一化。
 - `TS_GGML_CUDA_SPARSE_PREFILL=1` 让执行器在符合条件的单卡 F16 KV 预填充中直接读取选中的单元。
-  此路径复用原图的 QSA 选取结果及因果尾块。`TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS=1` 在设备上生成
-  执行图仍会读取的因果掩码，并跳过无人读取的掩码。
+  此路径复用原图的 QSA 选取结果及因果尾块。（`ggml_cuda` 上的 prompt 步总是在设备上生成执行图仍会读取的
+  因果掩码，并跳过无人读取的掩码。）
 - `TS_GGML_CUDA_QSA_PREFILL_TOP_K=1` 在符合条件的稀疏预填充中融合精确 TopK512 选块与可见
   K/V 单元展开。触发条件为至少 256 个查询行、4,096 个分数列，且 FP32 分数矩阵达到 64 MiB。
   临界分数相同时优先保留列号较小的候选。
@@ -181,7 +181,7 @@ Direct CUDA 在至少 32 行的步骤中复用专家路由的顺序以及 gate/u
 在 Apple Silicon 上，MLX 张量执行器可通过 Metal 计算 FP32 `LightningIndexer` 分数。
 公开的 Qwen4 检查点在 Mac 上使用 `--backend ggml_metal` 来读取映射的 n-gram 表和专家权重。
 
-MLX 与 GGML Metal 可读取共享运行时的结构化因果掩码描述，在设备上生成掩码。
+GGML CUDA、MLX 与 GGML Metal 可读取共享运行时的结构化因果掩码描述，在设备上生成掩码。
 `TS_MLX_STRUCTURAL_CAUSAL_MASKS=0` 或 `TS_GGML_METAL_STRUCTURAL_CAUSAL_MASKS=0` 可恢复主机
 生成方式。公共权重加载器将只在主机查表的权重排除在 MLX 提前加载和 mmap 页锁定之外；这项内存
 策略本身不代表 MLX 已支持生产 Qwen4。
