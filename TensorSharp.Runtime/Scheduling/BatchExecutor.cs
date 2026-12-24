@@ -2227,13 +2227,17 @@ namespace TensorSharp.Runtime.Scheduling
                 {
                     // The device holds no slot for a NEW request beside the running ones, or no room to grow the slot it
                     // adopted at admission (a cached prefix, its conversation's finished slot) to its reservation: nothing of
-                    // it ran, so it waits for one of them to finish instead of failing. Its adopted slot goes back when it is
-                    // re-queued (DeferForSequenceSlot preempts it), and it adopts the cached prefix again when re-admitted.
+                    // it ran, so it waits for one of them to finish instead of failing. What it adopted goes back to the prefix
+                    // cache now and its slot when it is re-queued (DeferForSequenceSlot preempts it), and it adopts the cached
+                    // prefix again when re-admitted.
                     LogSlotUnavailable(seq.RequestId, ex);
+                    HandBackAdoptedState(seq);
                     results.Add(new SequenceStepResult { Sequence = seq, SlotUnavailable = true });
                 }
                 catch (Exception ex)
                 {
+                    // Refused before any of it ran: its conversation stays kept, for a turn that fits.
+                    if (ex is SequenceRoomExhaustedException && HasRunNothingOfItsOwn(seq)) HandBackAdoptedState(seq);
                     FailUnified(seq, ex, results);
                 }
             }
@@ -3003,6 +3007,23 @@ namespace TensorSharp.Runtime.Scheduling
         /// </summary>
         internal static bool HasRunNothingOfItsOwn(SequenceState seq)
             => (seq.OutputTokens.Count == 0 || seq.RecomputedOutputTokens > 0) && seq.NumComputedTokens <= seq.PrefixCacheReusedTokens;
+
+        /// <summary>
+        /// The state donated to <paramref name="seq"/> at admission, which it has run nothing on, goes back to the prefix cache: a
+        /// request re-queued for want of device room finds it there again. (A clone's source is there still, and only the clone goes
+        /// with the slot.) A conversation has one state of its own, which went with the slot: its next turn, made to wait, then
+        /// computed the whole history again.
+        /// </summary>
+        private void HandBackAdoptedState(SequenceState seq)
+        {
+            if (RadixCache == null || !seq.HoldsDonatedState || seq.NumComputedTokens <= 0) return;
+            seq.HoldsDonatedState = false;
+            try { RadixCache.RetainFinished(seq, primary: false); }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "The state {EngineRequestId} adopted could not go back to the prefix cache; it prefills again.", seq.RequestId);
+            }
+        }
 
         private void FailUnified(SequenceState seq, Exception ex, List<SequenceStepResult> results)
         {

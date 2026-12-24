@@ -412,20 +412,21 @@ namespace TensorSharp.Models
                 var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
                 string Group(IEnumerable<Slot> slots)
                 {
-                    long bytes = 0, spec = 0;
+                    long bytes = 0, spec = 0, onDevice = 0;
                     int count = 0;
                     foreach (Slot slot in slots)
                     {
                         if (slot?.K == null || !seen.Add(slot.K)) continue;
                         count++;
                         bytes += SlotStorageBytes(slot);
+                        onDevice += DeviceCopyBytes(slot);
                         if (slot.Recurrent != null)
                             foreach (RecurrentState[] layer in slot.Recurrent)
                                 if (layer != null)
                                     foreach (RecurrentState state in layer)
                                         if (state != null) spec += state.SpecBufferBytes;
                     }
-                    return string.Create(CultureInfo.InvariantCulture, $"{count} = {Mib(bytes)} MiB (verify buffers {Mib(spec)})");
+                    return string.Create(CultureInfo.InvariantCulture, $"{count} = {Mib(bytes)} MiB (on the device {Mib(onDevice)}, verify buffers {Mib(spec)})");
                 }
                 long graphBytes = 0;
                 foreach (CachedGraph entry in _graphCache.Values) graphBytes += entry.ComputeBytes;
@@ -435,6 +436,7 @@ namespace TensorSharp.Models
                 Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
                     $"[vram-hold] {Config.Architecture} {label}: running {Group(_slots?.Values ?? Enumerable.Empty<Slot>())}; " +
                     $"retained {Group(_retainedSlots?.Values ?? Enumerable.Empty<Slot>())}; pooled {Group(_slotPool ?? Enumerable.Empty<Slot>())}; " +
+                    $"primary {Group(new[] { _activeKey == null ? SnapshotActiveFields() : _primary })}; " +
                     $"graphs {_graphCache.Count} = {Mib(graphBytes)} MiB (built {GraphBuilds}, cache drops {GraphCacheClears}); prompt arena {Mib(arenas.Prompt)} MiB, per-op {Mib(arenas.PerOp)}, " +
                     $"moe stream {Mib(arenas.MoeStream)}, kept {Mib(arenas.Kept)}; device {device}"));
             }
@@ -699,16 +701,16 @@ namespace TensorSharp.Models
         internal long PromptStepBytesForTests => PromptStepBytes;
 
         /// <summary>The refusal of a request whose slot does not fit the device alone, with the numbers.</summary>
-        private InvalidOperationException SlotRefusal(string requestId, int capacity, long bytes)
+        private SequenceRoomExhaustedException SlotRefusal(string requestId, int capacity, long bytes)
         {
             var (free, total) = DeviceMemory(fresh: true);
             long kv = CacheBytesPerCell() * capacity, states = Math.Max(0, bytes - kv - SlotExtraBytes);
             long headroom = DeviceHeadroom(total), room = Math.Max(0, free - headroom - NarrowestPromptStepBytes);
-            return new InvalidOperationException(string.Create(CultureInfo.InvariantCulture,
+            return new SequenceRoomExhaustedException(string.Create(CultureInfo.InvariantCulture,
                 $"{Config.Architecture}: {requestId} needs a slot of {capacity:N0} cells (its prompt, its generation budget and the " +
                 $"verify window): {kv / 1e9:F2} GB of K/V and {states / 1e9:F2} GB of states, and the device holds {room / 1e9:F2} GB " +
                 $"beside the weights, its {headroom / 1e9:F2} GB headroom and a prompt step, even with every finished conversation " +
-                $"released. A shorter prompt or a smaller max_tokens fits; the request was refused before any of it ran."));
+                $"released. A shorter prompt or a smaller max_tokens fits; the request was refused before any of it ran."), bytes, room);
         }
 
         /// <summary>
@@ -740,7 +742,7 @@ namespace TensorSharp.Models
             return new SlotGrowthExhaustedException(string.Create(CultureInfo.InvariantCulture,
                 $"{Config.Architecture}: device memory exhausted by running requests: {seen.Count} slots hold {held / 1e9:F2} GB, and " +
                 $"growing a slot from {slot.Capacity:N0} to {capacity:N0} cells needs {bytes / 1e9:F2} GB beside the " +
-                $"{DeviceHeadroom(total) / 1e9:F2} GB headroom and a prompt step, where {Math.Max(0, free) / 1e9:F2} GB are free."));
+                $"{DeviceHeadroom(total) / 1e9:F2} GB headroom and a prompt step, where {Math.Max(0, free) / 1e9:F2} GB are free."), bytes, free);
         }
 
         /// <summary>
@@ -781,22 +783,37 @@ namespace TensorSharp.Models
         /// <summary>
         /// <see cref="RoomForSlotCopy(Slot, int, bool, bool, string, out int)"/> on one device whose memory admits slots but
         /// which this model does not manage (<see cref="AdmitsSlotsByDeviceMemory"/>: ggml_cuda, Metal). An optional copy (a
-        /// prompt-end checkpoint) is made only where the device has its bytes beside the headroom, after finished
-        /// conversations other than the source are released, the oldest first; a needed one is made as before. Unchecked,
-        /// the copy was made on a full device, or allocated and zero-filled on the host before its device copies were
+        /// prompt-end checkpoint) is made only where the device has its bytes beside the headroom; a needed one is made as before.
+        /// Unchecked, the copy was made on a full device, or allocated and zero-filled on the host before its device copies were
         /// refused: a 157K-token prompt of Qwen4-35B-A3B beside two earlier conversations spent 3-7 s between its first and
         /// second token on the copy, and 4-22 s on one it then declined.
+        /// <para>Where a slot gives memory back only by going (Metal), finished conversations are released for the copy, the oldest
+        /// first. Where device copies are mirrors of host tensors they are moved to the host for it instead
+        /// (<see cref="GiveBackIdleDeviceMemory"/>: what belongs to no conversation first, a conversation released only where the
+        /// host has no room for its rows), and only where what they hold on the device covers what lacks. Released, on a full device
+        /// every prompt's checkpoint took the state of the next conversation in line: after one 90K-token prompt of Gemma 4 26B-A4B
+        /// on a 24 GB card, the next turns of the three 40K-token conversations before it all prefilled again, 11 s to the first
+        /// token where their states answer in 0.3 s.</para>
         /// </summary>
         private bool RoomForUnmanagedSlotCopy(Slot source, int capacityTokens, bool mayEvict, bool needed)
         {
+            // A needed copy's room is made from idle state (MakeRoomForClone) and it is tried whatever comes of that.
             if (needed || !AdmitsSlotsByDeviceMemory || !_mesh.IsSingleDevice) return true;
             int capacity = AlignedSlotCapacity(Math.Max(FreshSlotTokens, capacityTokens));
-            if (_slotPool?.Exists(p => p.Capacity >= capacity) == true) return true;
+            if (_slotPool?.Exists(p => p.Capacity >= capacity && !p.DeviceCopiesDropped) == true) return true;
             long bytes = SlotDeviceBytes(capacity);
             if (bytes <= 0) return true;
-            bool Fits() => DeviceMemoryProbe() is not { } m || m.Free >= bytes + SlotHeadroom(m.Total) + GgmlReservedBytes;
-            if (Fits()) return true;
-            if (mayEvict && _retainedSlots != null)
+            long Short() => DeviceMemoryProbe() is { } m ? Math.Max(0, bytes + SlotHeadroom(m.Total) + GgmlReservedBytes - m.Free) : 0;
+            if (Short() <= 0) return true;
+            if (DropsIdleSlotMirrors)
+            {
+                const string what = "a prompt's checkpoint";
+                long deficit = GiveBackIdleDeviceMemory(Short, ConversationLoss.None, what);
+                if (deficit > 0 && mayEvict && KeptDeviceBytes() >= deficit)
+                    deficit = GiveBackIdleDeviceMemory(Short, ConversationLoss.Conversations, what);
+                if (deficit <= 0) return true;
+            }
+            else if (mayEvict && _retainedSlots != null)
             {
                 foreach (var (key, slot) in _retainedSlots.OrderBy(kv => kv.Value.RetainedAt).ToList())
                 {
@@ -804,7 +821,7 @@ namespace TensorSharp.Models
                     _retainedSlots.Remove(key);
                     DisposeSlot(slot);
                     _prefixCacheSink?.OnPayloadInvalidated(key, InvalidationReason.NativeSlotReclaimed);
-                    if (Fits()) return true;
+                    if (Short() <= 0) return true;
                 }
             }
             CheckpointsDeclinedForRoom++;
@@ -1025,6 +1042,7 @@ namespace TensorSharp.Models
     {
         public SlotGrowthExhaustedException(string message) : base(message) { }
 
-        public SlotGrowthExhaustedException(string message, Exception inner) : base(message, inner) { }
+        public SlotGrowthExhaustedException(string message, long neededBytes, long freeBytes, Exception inner = null)
+            : base(message, neededBytes, freeBytes, inner) { }
     }
 }

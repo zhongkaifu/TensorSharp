@@ -465,6 +465,9 @@ public sealed class DeepSeekRuntimeServingTests(ITestOutputHelper output) : IDis
             try
             {
                 using StandardDecoderModel model = Create(fixture, backend);
+                // Where every request runs in a slot of its own the primary starts at a fresh slot's cells at most
+                // (PrimaryCacheAllocationLength); grown before any row is written, its caches are as never grown.
+                if (model.PrimaryCacheCapacityForTests < initial) model.PrepareForPrefill(initial);
                 Assert.Equal(initial, model.PrimaryCacheCapacityForTests);
                 return plan.Select(s => (float[])model.Forward(tokens[s.From..s.To]).Clone()).ToList();
             }

@@ -493,6 +493,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
                     if (!donate && reservation > 0) sequence.PrefillReservationTaken = true;
                     if (donate) _tree.DetachEndState(node, ReleaseReason.Rollback, enqueue: false);
                     else if (_unsaved.Find(checkpoint => checkpoint.Key == payload.Key) is { } unsaved) unsaved.Reused = true;
+                    sequence.HoldsDonatedState = donate;
                     if (length < payload.Footprint.Tokens) pendingTruncation(sequence, length);
                 }
                 foreach (KvBlock block in shared)
@@ -742,7 +743,7 @@ internal sealed partial class PrefixCacheCoordinator : IPrefixPayloadSink, IPayl
             // to a file or kept past its request whole, so it keeps its own.
             bool shareRows = !publicBoundary && !explicitBoundary;
             bool captured = _cacheModel.TryCaptureCheckpoint(sequence.RequestId, key, shareRows, out footprint);
-            if (!captured && ReleaseOldestScopedPayload())
+            if (!captured && !_cacheModel.MakesRoomForCaptures && ReleaseOldestScopedPayload())
                 captured = _cacheModel.TryCaptureCheckpoint(sequence.RequestId, key, shareRows, out footprint);
             if (!captured) return;
             published = Publish(node, key, footprint, length, PayloadOrigin.CaptureCopy, promptLogits);

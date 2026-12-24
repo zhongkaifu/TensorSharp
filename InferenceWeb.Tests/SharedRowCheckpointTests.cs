@@ -639,7 +639,7 @@ public sealed class SharedRowCheckpointTests : IDisposable
         model.RetainedPayloadBytesForTests = _ => 0;
         model.EnsureRecordingRoomForTests(GB);
         Assert.Equal(0, model.SlotPoolForTests.Pooled);
-        var refused = Assert.Throws<InvalidOperationException>(() => ((IUnifiedBatchModel)model).EnsureSequenceSlot("new", 64));
+        var refused = Assert.Throws<SequenceRoomExhaustedException>(() => ((IUnifiedBatchModel)model).EnsureSequenceSlot("new", 64));
         Assert.Contains("refused before any of it ran", refused.Message);
         Assert.Equal(0, model.RetainedSlotsReclaimed);
         Assert.Equal(new[] { "E", "cp" }, model.RetainedPayloadKeys.OrderBy(k => k, StringComparer.Ordinal));

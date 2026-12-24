@@ -212,6 +212,15 @@ namespace TensorSharp.Cli
                 Console.Error.WriteLine("Configuration error: " + ex.Message);
                 Environment.ExitCode = HostExitCodes.ConfigurationError;
             }
+            catch (Exception ex) when (DeviceMemoryRefusal.TryDescribe(ex, out string refusal))
+            {
+                // The device has no memory for this prompt or its reply, with everything else given back: the operator's to act
+                // on (a shorter input, a smaller --max-tokens), as a refused picture is, not a crash with a stack trace.
+                _log.LogError(LogEventIds.CliFailed, "Request refused: {Reason}", refusal);
+                _log.LogDebug(LogEventIds.CliFailed, ex, "Request refused");
+                Console.Error.WriteLine(RequestRefusedException.FormatErrorLine(refusal));
+                Environment.ExitCode = HostExitCodes.RequestRefused;
+            }
             catch (Exception ex)
             {
                 _log.LogCritical(LogEventIds.CliFailed, ex,

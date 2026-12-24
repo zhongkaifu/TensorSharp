@@ -62,6 +62,45 @@ public sealed class GgmlZeroDeviceCopiesTests
         }, "the strided device copy changed the wrong bytes");
     }
 
+    /// <summary>A download of 4 MiB and more has several threads fault its host pages in first (Linux): each range takes the
+    /// device's bytes, and the bytes between and around the ranges, some on the same pages, stay as they were.</summary>
+    [GgmlFact(BackendType.GgmlCuda)]
+    public void CudaDownloadsLeaveTheBytesAroundTheirRangesAlone() => VerifyLargeDownload(GgmlBackendType.Cuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void VulkanDownloadsLeaveTheBytesAroundTheirRangesAlone() => VerifyLargeDownload(GgmlBackendType.Vulkan);
+
+    private static unsafe void VerifyLargeDownload(GgmlBackendType backend)
+    {
+        _ = new GgmlAllocator(new GgmlContext([0], backend), 0);
+        const int bytes = 12 << 20, around = 8192, total = bytes + 2 * around, start = around + 64;   // on no page boundary
+        long[] offsets = { 0, (3 << 20) + 1000, (9 << 20) + 1 }, lengths = { (3 << 20) + 7, 5 << 20, (2 << 20) + 4095 };
+        byte* block = (byte*)NativeMemory.AlignedAlloc(total, 4096);
+        var key = (IntPtr)(block + start);
+        static byte Pattern(int i) => (byte)(i * 31 + (i >> 12) + 1);
+        try
+        {
+            for (int i = 0; i < total; i++) block[i] = Pattern(i);
+            Assert.True(GgmlBasicOps.ZeroDeviceCopies([key], [bytes]));
+            GgmlBasicOps.SyncHostBufferRanges(key, offsets, lengths);
+            int kept = 0, taken = 0;
+            for (int i = 0; i < total; i++)
+            {
+                long o = i - start;
+                bool inside = false;
+                for (int r = 0; r < offsets.Length; r++) inside |= o >= offsets[r] && o < offsets[r] + lengths[r];
+                if (inside && block[i] != 0) taken++;
+                if (!inside && block[i] != Pattern(i)) kept++;
+            }
+            Assert.Equal((0, 0), (taken, kept));
+        }
+        finally
+        {
+            GgmlBasicOps.InvalidateHostBuffer(key);
+            NativeMemory.AlignedFree(block);
+        }
+    }
+
     private static void Verify(GgmlBackendType backend)
     {
         _ = new GgmlAllocator(new GgmlContext([0], backend), 0);

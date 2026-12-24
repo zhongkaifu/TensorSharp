@@ -2076,8 +2076,11 @@ namespace tsg
     // device-authoritative) runs at page-fault speed: the driver's staging copy
     // faults every 4 KiB page from one thread, ~1-2 GB/s. Faulting the destination
     // from several threads first measured 704 MB in 500 ms -> 113 ms on an RTX 5090
-    // host. MADV_POPULATE_WRITE keeps the bytes; the fallback rewrites each page's
-    // first byte with its own value.
+    // host. Each page is faulted by a write that changes nothing (an atomic OR of 0):
+    // the kernel serves those from many threads side by side, where MADV_POPULATE_WRITE,
+    // as before, took 0.80 s a GiB against 0.22 (4 KiB pages, 16 threads, best of 5, an
+    // EPYC 7443 container on Linux 6.8). Huge pages stay the host pool's opt-in
+    // (TS_GGML_HOST_HUGEPAGES=1).
     void prefault_host_ranges(void* base, const std::int64_t* offsets, const std::int64_t* lengths, int count)
     {
 #if defined(__linux__)
@@ -2102,15 +2105,17 @@ namespace tsg
                 const std::int64_t lo = std::max(begin, pos), hi = std::min(end, pos + len);
                 if (lo < hi)
                 {
-                    char* p = static_cast<char*>(base) + offsets[i] + (lo - pos);
-                    const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p) & ~static_cast<std::uintptr_t>(kPage - 1);
-                    const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(p + (hi - lo));
-                    if (madvise(reinterpret_cast<void*>(a), b - a, 23 /* MADV_POPULATE_WRITE */) != 0)
-                        for (std::uintptr_t q = a < reinterpret_cast<std::uintptr_t>(p) ? a + kPage : a; q < b; q += kPage)
-                        {
-                            volatile char* c = reinterpret_cast<volatile char*>(q);
-                            *c = *c;
-                        }
+                    const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(static_cast<char*>(base) + offsets[i] + (lo - pos));
+                    const std::uintptr_t b = a + static_cast<std::uintptr_t>(hi - lo);
+                    for (std::uintptr_t q = a; q < b; q = (q & ~static_cast<std::uintptr_t>(kPage - 1)) + kPage)
+                    {
+#if defined(__x86_64__)
+                        // (Written out: a compiler may turn an atomic OR of 0 into a load, which faults no page in for writing.)
+                        __asm__ __volatile__("lock; orb $0, (%0)" : : "r"(q) : "memory", "cc");
+#else
+                        __atomic_fetch_or(reinterpret_cast<unsigned char*>(q), static_cast<unsigned char>(0), __ATOMIC_RELAXED);
+#endif
+                    }
                 }
                 pos += len;
             }

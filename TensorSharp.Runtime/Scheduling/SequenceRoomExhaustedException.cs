@@ -14,6 +14,18 @@ namespace TensorSharp.Runtime.Scheduling
     {
         public SequenceRoomExhaustedException(string message) : base(message) { }
 
-        public SequenceRoomExhaustedException(string message, Exception inner) : base(message, inner) { }
+        public SequenceRoomExhaustedException(string message, Exception inner) : base(message, inner)
+            => (NeededBytes, FreeBytes) = inner is SequenceRoomExhaustedException room ? (room.NeededBytes, room.FreeBytes) : (-1, -1);
+
+        /// <param name="neededBytes">The device bytes the request's slot, or its growth, needs.</param>
+        /// <param name="freeBytes">The device bytes free once everything no running request uses was given back.</param>
+        public SequenceRoomExhaustedException(string message, long neededBytes, long freeBytes, Exception? inner = null) : base(message, inner)
+            => (NeededBytes, FreeBytes) = (neededBytes, freeBytes);
+
+        /// <summary>The device bytes needed (-1: not known; the message says what is).</summary>
+        public long NeededBytes { get; } = -1;
+
+        /// <summary>The device bytes free (-1: not known).</summary>
+        public long FreeBytes { get; } = -1;
     }
 }

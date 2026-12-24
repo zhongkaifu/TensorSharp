@@ -116,6 +116,7 @@ namespace TensorSharp.Models
             // prefills its prompt instead of running out of memory part way through the copy.
             int capacity = Math.Max(source.Length, requiredContextTokens);
             if (!RoomForSlotCopy(source, capacity, mayEvict: true, needed: true, "a clone of a cached prefix", out int copyCapacity)) return false;
+            if (!DeviceRoomManaged) MakeRoomForClone(copyCapacity, retainedKey);
             // A copy that finds no device memory for its program is tried again once the cached graphs, the kept arenas and
             // the idle slots' device copies are freed (the source's among them: the copy then goes through the host), and
             // declined where that made no room: the request prefills its prompt. The failure had failed the request: a
@@ -124,16 +125,22 @@ namespace TensorSharp.Models
             try { copy = CopySlot(source, copyCapacity); }
             catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
             {
-                FreeGraphMemory();
+                FreeGraphMemory(keepKey: retainedKey);
                 try { copy = CopySlot(source, copyCapacity); }
                 catch (InvalidOperationException again) when (IsGraphAllocationFailure(again))
                 {
-                    FreeGraphMemory();
+                    FreeGraphMemory(keepKey: retainedKey);
                     ClonesDeclinedForRoom++;
                     return false;
                 }
             }
             _slots.Add(newRequestId, copy);
+            if (!DeviceRoomManaged)
+            {
+                // Used: the state is the last to go for room, and never for the request that runs on its copy.
+                source.RetainedAt = System.Threading.Interlocked.Increment(ref s_retainSerial);
+                (_clonedFrom ??= new Dictionary<string, string>(StringComparer.Ordinal))[newRequestId] = retainedKey;
+            }
             return true;
         }
 
@@ -142,6 +149,9 @@ namespace TensorSharp.Models
 
         /// <summary>Slot copies that fail as a copy program's compute allocation would, before copying (tests).</summary>
         internal int InjectedSlotCopyAllocationFailures { get; set; }
+
+        /// <summary>Slot growths on the device that fail as their copy program's compute allocation would, before copying (tests).</summary>
+        internal int InjectedSlotGrowthAllocationFailures { get; set; }
 
         /// <summary>The retained slot can be copied (<see cref="CopySlot"/> reads its bytes wherever they are current).</summary>
         public bool SettleForCopy(string payloadKey)
@@ -251,6 +261,7 @@ namespace TensorSharp.Models
             // bind them), so the host route writes them in place.
             Slot slot = TakePooledSlot(capacity, mustFit: true, spare: !runSlotFirst);
             bool inPlace = slot != null;
+            if (slot != null) slot.DeviceCopiesRefused = false;   // (the copy's own binding finds the room or fails)
             if (slot == null)
             {
                 slot = new Slot { Capacity = capacity, Recurrent = _anyRecurrent ? NewRecurrentStates() : null };
@@ -431,6 +442,11 @@ namespace TensorSharp.Models
             int kvType = KvGgmlType(_kvCacheDtype.ToDType());
             if (kvType != GraphFormat.F32 && kvType != GraphFormat.F16) return false;
             if (!slot.DeviceDirty && !DeviceCopiesResident(slot)) return false;
+            if (InjectedSlotGrowthAllocationFailures > 0)
+            {
+                InjectedSlotGrowthAllocationFailures--;
+                throw new InvalidOperationException($"{Config.Architecture} slot copy failed: graph builder: failed to allocate the graph's compute memory. (injected)");
+            }
             (Tensor[][] k, Tensor[][] v) = AllocateCaches(capacity);
             var grown = new Slot { Capacity = capacity, K = k, V = v };
             try

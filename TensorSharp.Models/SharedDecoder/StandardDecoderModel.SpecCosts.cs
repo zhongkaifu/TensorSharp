@@ -252,6 +252,7 @@ public abstract partial class StandardDecoderModel
             }
         }
         catch (SequenceSlotUnavailableException) { }
+        catch (SequenceRoomExhaustedException) { }   // no room for the timing's own slot: the load goes on without it
         catch (OutOfMemoryException) { }
         catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex)) { }
         finally
@@ -405,6 +406,7 @@ public abstract partial class StandardDecoderModel
             }
         }
         catch (SequenceSlotUnavailableException) { }
+        catch (SequenceRoomExhaustedException) { }   // no room for the timing's own slot: the load goes on without it
         catch (OutOfMemoryException) { }
         catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex)) { }
     }

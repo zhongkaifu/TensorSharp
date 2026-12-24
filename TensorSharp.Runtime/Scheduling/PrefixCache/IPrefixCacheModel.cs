@@ -215,6 +215,11 @@ public interface IPrefixCacheModel
     /// programs) needs this to evict before it swaps. 0 by default.</summary>
     long QueryHostMemoryDeficitBytes() => 0;
 
+    /// <summary>Whether the model makes a capture's room itself, releasing payloads where that reaches it (each reported,
+    /// <see cref="IPrefixPayloadSink.OnPayloadInvalidated"/>): a capture it then declines is not tried again after the cache gives
+    /// up its oldest payload, which would only lose that one too. False by default.</summary>
+    bool MakesRoomForCaptures => false;
+
     /// <summary>Before evicting a prefix under memory pressure, give back unused compute scratch if the model
     /// can reclaim it between steps. True when memory may have changed and the deficit should be measured again.
     /// Kept and running request state must remain intact.</summary>

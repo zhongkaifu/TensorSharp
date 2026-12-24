@@ -288,12 +288,14 @@ namespace TensorSharp.Models
                 {
                     EnsureDeviceRoomForSlot(requestId, Math.Max(reserve, FreshSlotTokens));
                     slot = ReclaimRetainedSlot(reserve) ?? NewSlot(reserve);
+                    if (slot.DeviceCopiesRefused && slot.Capacity >= reserve) PlaceRefusedCopies(requestId, slot);   // (a smaller one grows below)
                 }
                 _slots[requestId] = slot;
                 if (fitted) (_fittedReservations ??= new(StringComparer.Ordinal))[requestId] = reserve;
             }
             if (!fitted)
             {
+                if (firstStep && reserve <= slot.Capacity) EnsureRoomForUpload(requestId, slot);
                 if (reserve > slot.Capacity && !TryMoveToPooledSlot(requestId, ref slot, reserve))
                 {
                     // An adopted slot growing to its reservation before the request's first step, or a running request's slot
@@ -301,7 +303,11 @@ namespace TensorSharp.Models
                     // BatchExecutor.StepReservation): beside other requests' slots its growth must fit, or the request waits
                     // (or, running, takes a younger request's room: BatchExecutor.ResolveGrowthShortages) instead of failing.
                     EnsureRoomForGrowth(requestId, slot, reserve, firstStep);
-                    try { EnsureSlotCapacity(slot, reserve, reservation: true); }
+                    try
+                    {
+                        EnsureSlotCapacity(slot, reserve, reservation: true);
+                        if (slot.DeviceCopiesRefused && slot.Length == 0) PlaceRefusedCopies(requestId, slot);
+                    }
                     catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex) && OtherRequestsHoldSlots(requestId))
                     {
                         // Its growth found no device memory even after the graph memory was freed (EnsureSlotCapacity): the
@@ -315,9 +321,11 @@ namespace TensorSharp.Models
                     catch (InvalidOperationException ex) when (IsGraphAllocationFailure(ex))
                     {
                         // Alone on the device, its growth found no memory: no other request can give it room.
-                        throw new SlotGrowthExhaustedException(
-                            $"{Config.Architecture}: no device memory to grow {requestId}'s slot from {slot.Capacity:N0} to " +
-                            $"{reserve:N0} cells with no other request holding a slot: {ex.Message}", ex);
+                        long needed = GrownCacheBytes(slot, AlignedSlotCapacity(reserve)), free = DeviceRoomReading()?.Free ?? -1;
+                        throw new SlotGrowthExhaustedException(string.Create(CultureInfo.InvariantCulture,
+                            $"{Config.Architecture}: no device memory to grow {requestId}'s slot from {slot.Capacity:N0} to {reserve:N0} cells " +
+                            $"({Mib(needed):N0} MiB beside what it holds, {Mib(free):N0} MiB free) with no other request holding a slot: {ex.Message}"),
+                            needed, free, ex);
                     }
                 }
                 (_slotsPrepared ??= new HashSet<string>(StringComparer.Ordinal)).Add(requestId);
@@ -369,20 +377,28 @@ namespace TensorSharp.Models
         /// limit): where device memory admits slots (<see cref="AdmitsSlotsByDeviceMemory"/>)
         /// and other requests hold slots, the grown caches must fit beside them as a new slot's must
         /// (<see cref="EnsureDeviceRoomForSlot"/>), or the request waits (<see cref="SequenceSlotUnavailableException"/>, which
-        /// the scheduler re-queues). A lone request grows as before. Unchecked, the growth was made on a full device: five
+        /// the scheduler re-queues). A lone request's growth has its room made from idle state (<see cref="MakeRoomForLoneGrowth"/>)
+        /// and is tried whatever the device reads. Unchecked, the growth was made on a full device: five
         /// concurrent Qwen4-35B-A3B thinking requests on a 24 GB A5000 with every expert resident each cloned the server's
         /// 3,357-token shared prompt and grew it to 20K cells, the copies found no memory ("slot copy failed: graph builder:
         /// failed to allocate the graph's compute memory"), and all five failed with HTTP 500.
         /// </summary>
         private void EnsureRoomForGrowth(string requestId, Slot slot, int reserve, bool adopted)
         {
-            if (!AdmitsSlotsByDeviceMemory || DeviceRoomManaged || !OtherRequestsHoldSlots(requestId)) return;
+            if (!AdmitsSlotsByDeviceMemory || DeviceRoomManaged) return;
             int capacity = (int)Math.Min(_maxContextLength, (reserve + (long)ReservationStepTokens - 1) / ReservationStepTokens * ReservationStepTokens);
+            if (!OtherRequestsHoldSlots(requestId))
+            {
+                MakeRoomForLoneGrowth(requestId, slot, capacity);
+                return;
+            }
             // The grown caches while the adopted ones still stand (their rows are copied over, then they go); the states stay.
-            long deficit = _mesh.IsSingleDevice
-                ? (_slotStateBytes < 0 ? 0 : DeviceDeficit(_slotBytesPerToken * capacity + SlotMarginBytes + SpeculatingSlotExtraBytes()))
-                : SlotDeficit(capacity);
             string what = adopted ? "adopted slot" : "slot";
+            string source = null;
+            _clonedFrom?.TryGetValue(requestId, out source);
+            long need = !_mesh.IsSingleDevice || _slotStateBytes < 0 ? 0 : GrowthBytes(slot, capacity) + SpeculatingSlotExtraBytes();
+            long deficit = MakeIdleRoom(() => _mesh.IsSingleDevice ? DeviceShortage(need) : SlotShortage(capacity), alone: false,
+                $"{requestId}'s {what}'s growth", source);
             LogGgmlDeviceHoldings($"{requestId}'s {what} growth to {capacity:N0} cells ({deficit >> 20} MiB short)");
             if (deficit <= 0) return;
             if (adopted) AdoptedGrowthWaits++;
@@ -408,7 +424,8 @@ namespace TensorSharp.Models
         {
             if (slot.Length <= 0 || _slotPool == null || PooledSlotMoveDisabledForTests) return false;
             int capacity = (int)Math.Min(_maxContextLength, (reserve + (long)ReservationStepTokens - 1) / ReservationStepTokens * ReservationStepTokens);
-            if (!_slotPool.Exists(p => p.Capacity >= capacity)) return false;
+            // (One whose device copies a shortage dropped would need a new slot's room again.)
+            if (!_slotPool.Exists(p => p.Capacity >= capacity && !p.DeviceCopiesDropped)) return false;
             Slot moved = CopySlot(slot, capacity, runSlotFirst: true);
             RepointDependents(slot.K, moved);   // the copy holds every row the slot's checkpoints share
             DropReplaysOf(slot.K, slot.Recurrent);

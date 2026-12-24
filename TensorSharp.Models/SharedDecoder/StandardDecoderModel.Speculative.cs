@@ -507,6 +507,7 @@ namespace TensorSharp.Models
                 WarmVerifyWidths();
             using (TensorSharp.Runtime.StartupTimeline.Begin("drafter follow products"))
                 WarmDFlashFollowProducts();
+            GiveBackPrimaryDeviceCopies();
             using (TensorSharp.Runtime.StartupTimeline.Begin("pooled slots"))
                 WarmPooledSlot();
             using (TensorSharp.Runtime.StartupTimeline.Begin("speculation costs"))

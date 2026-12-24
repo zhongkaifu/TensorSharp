@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
+using TensorSharp.Runtime.Scheduling;
 using TensorSharp.Server.Logging;
 
 namespace InferenceWeb.Tests;
@@ -185,6 +186,67 @@ public class ApiExceptionMiddlewareTests
         Assert.Equal("internal_error", error.GetProperty("type").GetString());
         // As with a 500 body, the exception's detail stays in the server log.
         Assert.DoesNotContain("cudaMalloc", body);
+    }
+
+    private static readonly SequenceRoomExhaustedException NoRoom = new(
+        "gemma4: chat-1 needs a slot of 126,720 cells, 2,775 MiB of device memory, and the device has 512 MiB free of 23,987",
+        2775L << 20, 512L << 20);
+
+    /// <summary>
+    /// A request the device has no memory for answers 507 - what the image
+    /// routes refuse one with - and names what it needed and what was free, in
+    /// the route's own error shape, also where the exception arrives wrapped. A
+    /// 126K-token prompt on a 24 GB card answered the bare 500 of whichever
+    /// native call ran out first.
+    /// </summary>
+    [Theory]
+    [InlineData("/v1/chat/completions", "invalid_request_error")]
+    [InlineData("/v1/responses", "invalid_request_error")]
+    [InlineData("/v1/messages", "api_error")]
+    [InlineData("/api/chat", null)]
+    public async Task ARequestTheDeviceHasNoMemoryFor_Becomes507WithItsNumbers(string path, string type)
+    {
+        foreach (Exception thrown in new Exception[]
+                 {
+                     NoRoom, new InvalidOperationException("the step failed", NoRoom),
+                     new DeviceMemoryExhaustedException(NoRoom.Message, new InvalidOperationException("cudaMalloc failed")),
+                 })
+        {
+            var ctx = ContextFor(path);
+            await ApiExceptionMiddleware.InvokeAsync(ctx, () => throw thrown);
+
+            Assert.Equal(507, ctx.Response.StatusCode);
+            using var doc = JsonDocument.Parse(await BodyOf(ctx));
+            JsonElement error = doc.RootElement.GetProperty("error");
+            if (type == null)
+            {
+                Assert.Equal(NoRoom.Message, error.GetString());
+                continue;
+            }
+            Assert.Equal(NoRoom.Message, error.GetProperty("message").GetString());
+            Assert.Equal(type, error.GetProperty("type").GetString());
+        }
+    }
+
+    /// <summary>Past its first token (a slot that could not grow, a step the
+    /// device had no memory for) the stream ends with the same reason in its
+    /// protocol's error frame.</summary>
+    [Theory]
+    [InlineData("/v1/chat/completions", "text/event-stream")]
+    [InlineData("/v1/messages", "text/event-stream")]
+    [InlineData("/v1/responses", "text/event-stream")]
+    [InlineData("/api/chat", "text/event-stream")]
+    [InlineData("/api/chat", "application/x-ndjson")]
+    public async Task AStreamTheDeviceHasNoMemoryFor_EndsWithTheReason(string path, string contentType)
+    {
+        var ctx = StartedContextFor(path, contentType);
+
+        await ApiExceptionMiddleware.InvokeAsync(ctx, () => throw NoRoom);
+
+        string body = await BodyOf(ctx);
+        Assert.Contains("2,775 MiB of device memory, and the device has 512 MiB free", body);
+        Assert.DoesNotContain(ApiExceptionMiddleware.StreamFailureMessage, body);
+        if (path == "/v1/chat/completions") Assert.EndsWith("data: [DONE]\n\n", body);
     }
 
     [Fact]
