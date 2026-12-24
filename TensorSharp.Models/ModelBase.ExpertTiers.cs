@@ -175,6 +175,26 @@ namespace TensorSharp.Models
             return bytes;
         }
 
+        /// <summary>The kinds of routed-expert stack a layer stores, as its tensors name them (<c>blk.N.ffn_KIND_exps.weight</c>):
+        /// gate, up and down, or a fused [gate | up] with down (Gemma 4's and Inkling 2's <c>ffn_gate_up_exps</c>).</summary>
+        private static readonly string[] s_expertStackKinds = { "gate", "up", "gate_up", "down" };
+
+        /// <summary>
+        /// Layer <paramref name="layer"/>'s routed-expert stacks under whichever names its family stores them, with their
+        /// tensors' names. What <see cref="TryGetLayerExperts"/> answers only for a layer of separate gate, up and down
+        /// stacks: for what treats every stack alike (reading them into the page cache, making them resident).
+        /// </summary>
+        private protected IEnumerable<(string Name, StackedExpertWeights Stack)> LayerExpertStacks(int layer)
+        {
+            if (_stackedExpertWeights == null) yield break;
+            foreach (string kind in s_expertStackKinds)
+            {
+                string name = $"blk.{layer}.ffn_{kind}_exps.weight";
+                if (_stackedExpertWeights.TryGetValue(name, out StackedExpertWeights stack) && stack != null)
+                    yield return (name, stack);
+            }
+        }
+
         private protected bool TryGetLayerExperts(int layer, out StackedExpertWeights gate, out StackedExpertWeights up,
             out StackedExpertWeights down)
         {
