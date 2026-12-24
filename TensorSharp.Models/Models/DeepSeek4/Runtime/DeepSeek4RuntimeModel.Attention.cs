@@ -626,6 +626,9 @@ namespace TensorSharp.Models
 
         // ---------------------------------------------------------------- attention
 
+        /// <summary>Every layer attends through the family's own core (<see cref="EmitAttentionCore"/>).</summary>
+        protected override bool HasPlainDenseDecodeAttention(GraphStep step, int layer) => false;
+
         protected override int EmitAttentionCore(GraphStep step, int layer, int x, int s, int q, int k, int v, int mask, int keys,
             in AttentionKeys layout, float scale)
         {

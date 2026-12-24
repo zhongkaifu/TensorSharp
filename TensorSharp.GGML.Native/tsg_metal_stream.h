@@ -7,9 +7,9 @@
 // leaves the GPU idle between command buffers: a 16-token verify step of Muse-Glimmer 1.5 30B is some 420 of them, 22 of its
 // 87 ms on an M5 Pro. The encoders follow each other in graph order, and the buffers' hazard tracking orders their work.
 //
-// A graph opens the stream (metal_stream_begin), its nodes encode in order, and metal_stream_end submits the rest, waits and
-// answers whether the device ran all of it. A command buffer is submitted every few hundred nodes, so the device works while
-// the next ones are encoded.
+// A graph opens the stream (metal_stream_begin), its nodes encode in order, and metal_stream_end submits the rest and answers
+// whether the device ran all of it. A command buffer is submitted every few hundred nodes (a long stretch of ggml's nodes in
+// several, as ggml-metal's own graph compute does), so the device works while the next ones are encoded.
 #pragma once
 
 struct ggml_backend;
@@ -18,12 +18,12 @@ struct ggml_cgraph;
 namespace tsg
 {
 // Opens the stream for one graph on this Metal backend. False (another graph holds it, or no Metal device): the graph's
-// nodes then submit on their own.
-bool metal_stream_begin(ggml_backend* backend);
+// nodes then submit on their own. `graph` and `tag` name the graph in the diagnostic (metal_stream_stats).
+bool metal_stream_begin(ggml_backend* backend, const ggml_cgraph* graph = nullptr, const char* tag = nullptr);
 bool metal_stream_active();
 
 // The command buffer the next encoder goes in (an id<MTLCommandBuffer>, kept by the stream; references are not retained:
-// what an encoder binds lives until metal_stream_end). The caller ends its encoder before anyone else encodes.
+// what an encoder binds lives until the stream's work is done). The caller ends its encoder before anyone else encodes.
 void* metal_stream_buffer();
 
 // ggml's nodes [from, to) of the graph. False (with the last error) when they could not be encoded.
@@ -35,6 +35,19 @@ void metal_stream_encoded(int nodes);
 // Submits what is encoded; waits for it, too, with `wait` (the stream stays open).
 void metal_stream_submit(bool wait);
 
-// Submits, waits and closes the stream; false when a command buffer failed on the device.
-bool metal_stream_end();
+// Submits the rest and closes the stream. With `wait` it waits for the device and answers whether every command buffer
+// ran; without it the device may still be working when this returns (true), and metal_stream_wait gives the answer: what
+// the caller queues on the backend meanwhile (the graph's result reads) runs behind the stream's work, and one wait
+// covers both.
+bool metal_stream_end(bool wait = true);
+
+// Waits for the work of the last stream that ended without a wait; false when a command buffer of it failed on the
+// device. True at once when nothing is pending.
+bool metal_stream_wait();
+
+// TS_METAL_STREAM_STATS (a diagnostic; 0 without it): 1 = a line a graph shape with the host's and the device's share of a
+// graph (running means, every 16 graphs); 2 = also a command buffer for every stretch and kernel, so that the device's time
+// is known for each (metal_stream_label names the kernel of the next one). Level 2 changes the timing it measures.
+int metal_stream_stats();
+void metal_stream_label(const char* what);
 } // namespace tsg

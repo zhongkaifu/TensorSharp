@@ -608,6 +608,33 @@ if (APPLE AND TENSORSHARP_GGML_NATIVE_ENABLE_METAL)
         COMMENT "Embedding TensorSharp's Metal graph-op kernels")
     list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_graph_ops.mm "${TSG_GRAPHOPS_INC}")
     set_source_files_properties(tsg_metal_graph_ops.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GRAPHOPS_INC}")
+    # A gated delta-net layer's decode step over several sequences (tsg_metal_gdn.mm): ggml-metal's convolution and scan
+    # arithmetic over each sequence's own window and state, compiled with ggml-metal's options.
+    set(TSG_GDN_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_gdn_decode.metal")
+    set(TSG_GDN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_gdn_decode_source.inc")
+    add_custom_command(OUTPUT "${TSG_GDN_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_GDN_INC} -DVAR=kTsgGdnDecodeSource -DGGML_COMMON=${TSM_GGML_COMMON}
+                "-DFILES=${TSG_GDN_FILES}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_GDN_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal batched delta-net decode kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_gdn.mm "${TSG_GDN_INC}")
+    set_source_files_properties(tsg_metal_gdn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_GDN_INC}")
+    # A decode step's attention over several sequences (tsg_metal_decode_attn.mm): ggml-metal's own few-query kernel, its
+    # source embedded as it is and called for each sequence from TensorSharp's kernels.
+    set(TSG_GGML_METAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ExternalProjects/ggml/src/ggml-metal")
+    set(TSG_DATTN_FILES "${TSG_GGML_METAL_DIR}/ggml-metal-impl.h" "${TSG_GGML_METAL_DIR}/kernels/common.h"
+        "${TSG_GGML_METAL_DIR}/kernels/dequantize.h" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_ggml_kernels_as_functions.metal"
+        "${TSG_GGML_METAL_DIR}/kernels/fa_vec_common.metal" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_decode_attn.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tsm/kernels/tsg_decode_kv.metal")
+    set(TSG_DATTN_INC "${CMAKE_CURRENT_BINARY_DIR}/tsg_decode_attn_source.inc")
+    string(REPLACE ";" "\\;" TSG_DATTN_FILES_ARG "${TSG_DATTN_FILES}")
+    add_custom_command(OUTPUT "${TSG_DATTN_INC}"
+        COMMAND ${CMAKE_COMMAND} -DOUT=${TSG_DATTN_INC} -DVAR=kTsgDecodeAttnSource -DGGML_COMMON=${TSM_GGML_COMMON} -DSKIP_LOCAL_INCLUDES=1
+                "-DFILES=${TSG_DATTN_FILES_ARG}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        DEPENDS ${TSG_DATTN_FILES} "${TSM_GGML_COMMON}" "${CMAKE_CURRENT_SOURCE_DIR}/tsm/tsm_embed.cmake"
+        COMMENT "Embedding TensorSharp's Metal batched decode attention kernels")
+    list(APPEND TSG_GGMLOPS_SOURCES tsg_metal_decode_attn.mm "${TSG_DATTN_INC}")
+    set_source_files_properties(tsg_metal_decode_attn.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" OBJECT_DEPENDS "${TSG_DATTN_INC}")
 endif()
 if (TENSORSHARP_GGML_NATIVE_ENABLE_CUDA)
     list(APPEND TSG_GGMLOPS_SOURCES ggml_ops_mask.cu)

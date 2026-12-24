@@ -113,6 +113,12 @@ namespace TensorSharp.GGML
                 _hcPrefillNorm = Environment.GetEnvironmentVariable("TS_GGML_CUDA_HC_PREFILL_NORM") != "0";
                 _captureBatchedDecode = Environment.GetEnvironmentVariable("TS_GGML_CUDA_CAPTURE_BATCHED_DECODE") == "1";
             }
+            else if (metal && OperatingSystem.IsMacOS())
+            {
+                // tsg_metal_decode_attn.mm: the per-sequence ops' values bit for bit, in three kernels a layer.
+                _batchDecodeKvStores = Environment.GetEnvironmentVariable("TS_GGML_METAL_BATCHED_DECODE_KV_STORES") != "0";
+                _batchDenseDecodeAttention = Environment.GetEnvironmentVariable("TS_GGML_METAL_BATCHED_DENSE_DECODE_ATTENTION") != "0";
+            }
             Capabilities = new GraphCapabilities
             {
                 // Metal and CUDA read row-contiguous strided views (the fused Qwen graphs rely on it).
@@ -179,9 +185,11 @@ namespace TensorSharp.GGML
                 },
                 // Inkling 2's attention as one TensorSharp kernel (tsg_cuda_inkling_fused.cu).
                 RelativeBiasAttention = backend == GgmlBackendType.Cuda,
-                // A delta-net layer's decode step over several sequences as two TensorSharp kernels (tsg_cuda_gdn_batch.cu):
-                // Qwen4-35B-A3B's 16-stream step ran 10,800 kernels, most of them each sequence's own.
-                BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda,
+                // A delta-net layer's decode step over several sequences as two TensorSharp kernels (tsg_cuda_gdn_batch.cu,
+                // tsg_metal_gdn.mm): Qwen4-35B-A3B's 16-stream step ran 10,800 kernels on CUDA, most of them each sequence's
+                // own; on Metal its graph held 28,328 nodes against 9,836 at 4 streams.
+                BatchedDeltaNetDecode = backend == GgmlBackendType.Cuda || (backend == GgmlBackendType.Metal && OperatingSystem.IsMacOS()),
+                BatchedDecodeSlidingWindows = metal,
                 BatchedDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL"),
                 FlatDeltaNetPrefill = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("GDN_PREFILL_NORM"),
                 PrefillCausalConvSilu = backend == GgmlBackendType.Cuda && CudaFeatureEnabled("PREFILL_CAUSAL_CONV"),
@@ -259,13 +267,23 @@ namespace TensorSharp.GGML
             => _batchDecodeKvStores && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
 
         public bool TakesBatchedDenseDecodeAttention(int sequences, int keyDim, int valueDim, int heads, int kvHeads, int kvFormat)
-            => _batchDenseDecodeAttention && heads == 16 && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
+            => _batchDenseDecodeAttention && (Backend == GgmlBackendType.Metal ? heads % kvHeads == 0 : heads == 16)
+                && TakesDecodeCacheShape(sequences, keyDim, valueDim, kvHeads, kvFormat);
 
         private bool TakesDecodeCacheShape(int sequences, int keyDim, int valueDim, int kvHeads, int kvFormat)
-            => Backend == GgmlBackendType.Cuda && sequences is >= 2 and <= 16
-                && keyDim == 256 && valueDim == keyDim && kvHeads == 2 && kvFormat == GraphFormat.F16;
+            => kvFormat == GraphFormat.F16 && valueDim == keyDim && Backend switch
+            {
+                GgmlBackendType.Cuda => sequences is >= 2 and <= 16 && keyDim == 256 && kvHeads == 2,
+                // TSG_GDN_BATCH_MAX sequences, the widths ggml-metal's few-query kernel is built for (metal_decode_attn_takes).
+                GgmlBackendType.Metal => sequences is >= 2 and <= 64 && keyDim is 32 or 64 or 96 or 128 or 192 or 256 or 512,
+                _ => false,
+            };
 
         private long _batchedDecodeKvStoresServed;
+        private long _batchedDecodeAttentionsServed;
+
+        /// <summary>Compiled regions of several sequences' decode attention served by the batched kernels.</summary>
+        public long BatchedDecodeAttentionsServed => Interlocked.Read(ref _batchedDecodeAttentionsServed);
 
         /// <summary>Compiled cache-store regions served by the batched kernel.</summary>
         public long BatchedDecodeKvStoresServed => Interlocked.Read(ref _batchedDecodeKvStoresServed);
@@ -402,6 +420,8 @@ namespace TensorSharp.GGML
                                 served++;
                                 if (n.Node == (int)GraphFusion.BatchedDecodeKvStores)
                                     Interlocked.Increment(ref _batchedDecodeKvStoresServed);
+                                if (n.Node == (int)GraphFusion.BatchedDenseDecodeAttention)
+                                    Interlocked.Increment(ref _batchedDecodeAttentionsServed);
                                 if (n.Node is (int)GraphFusion.DeltaNetDecodeConvs or (int)GraphFusion.DeltaNetDecodeScans
                                     or (int)GraphFusion.DeltaNetDecodeActivatedConvs or (int)GraphFusion.DeltaNetDecodePackedScans)
                                     Interlocked.Increment(ref _deltaNetDecodeRegionsServed);

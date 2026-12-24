@@ -1,0 +1,284 @@
+// Copyright (c) Zhongkai Fu. All rights reserved.
+// Licensed under the BSD-3-Clause license in the repository root.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using TensorSharp;
+using TensorSharp.GGML;
+using TensorSharp.Graph;
+using TensorSharp.Models;
+using TensorSharp.Runtime;
+using TensorSharp.Runtime.Scheduling;
+using Xunit;
+using Xunit.Abstractions;
+using Half = System.Half;
+
+namespace InferenceWeb.Tests;
+
+/// <summary>
+/// ggml_metal's batched decode attention and K/V stores (tsg_metal_decode_attn.mm): several sequences' rows in three kernels a
+/// layer give each sequence the bits its own flash attention and set_rows give it.
+/// </summary>
+public sealed class GgmlMetalBatchedDecodeTests(ITestOutputHelper output)
+{
+    /// <summary>Head widths and query heads a key/value head (1, 2, 3, 4, 8, 16: a threadgroup serves up to 8), sequence counts
+    /// to the most a node takes, windows of one block of cells to those ggml gives four simdgroups, and sequences of different
+    /// windows and capacities in one node.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(256, 8, 2, 16, 512)]
+    [InlineData(256, 16, 2, 5, 768)]
+    [InlineData(128, 32, 2, 3, 512)]
+    [InlineData(128, 12, 4, 2, 512)]
+    [InlineData(64, 16, 16, 9, 512)]
+    [InlineData(64, 8, 4, 64, 256)]
+    [InlineData(32, 6, 1, 4, 256)]
+    [InlineData(192, 4, 1, 4, 256)]
+    [InlineData(256, 8, 1, 3, 4608)]
+    [InlineData(128, 16, 4, 4, 4608)]
+    public void EverySequenceAttendsAsItsOwnFlashAttentionBitForBit(int dim, int heads, int kvHeads, int sequences, int longest)
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
+        using var graph = new Graph();
+        int width = dim * heads;
+        float scale = 1f / MathF.Sqrt(dim);
+        var random = new Random(7 * dim + heads + sequences);
+        var query = new float[width * sequences];
+        for (int i = 0; i < query.Length; i++) query[i] = 4f * (random.NextSingle() - 0.5f);
+        int q = graph.Input(GgmlType.F32, [dim, heads, sequences], query, sizeof(float));
+        var operands = new int[1 + 3 * sequences];
+        operands[0] = q;
+        var masks = new Half[sequences][];
+        for (int s = 0; s < sequences; s++)
+        {
+            int keys = Math.Min(longest, new[] { 32, 256, 96, 512, 2304, longest }[(s * 5 + 5) % 6]);
+            int first = s % 3 == 0 ? 0 : 7 + s % 13, capacity = first + keys + 8 * (s % 4);
+            operands[1 + 3 * s] = graph.Window(Values(capacity * dim * kvHeads, random), dim, capacity, kvHeads, first, keys);
+            operands[2 + 3 * s] = graph.Window(Values(capacity * dim * kvHeads, random), dim, capacity, kvHeads, first, keys);
+            masks[s] = new Half[keys];
+            operands[3 + 3 * s] = graph.Input(GgmlType.F16, [keys], masks[s], sizeof(ushort));
+        }
+        int Separate()
+        {
+            int joined = -1;
+            for (int s = 0; s < sequences; s++)
+            {
+                int row = graph.Op(GgmlGraphOp.View, [q], [3, dim, 1, heads, 1, dim * 4, dim * 4, 0, (long)s * width * 4]);
+                int y = graph.Op(GgmlGraphOp.FlashAttnExt, [row, operands[1 + 3 * s], operands[2 + 3 * s], operands[3 + 3 * s]], [10], [scale]);
+                y = graph.Op(GgmlGraphOp.Reshape, [y], [width, 1]);
+                joined = joined < 0 ? y : graph.Op(GgmlGraphOp.Concat, [joined, y], [1]);
+            }
+            return joined;
+        }
+        Assert.True(graph.Native.FusedBegin((int)GraphFusion.BatchedDenseDecodeAttention, operands, [], [scale]), "the region runs as kernels");
+        int batched = Separate();
+        graph.Native.FusedEnd([batched]);
+        float[] together = graph.Output(batched, query.Length), alone = graph.Output(Separate(), query.Length);
+        for (int step = 0; step < 3; step++)
+        {
+            for (int s = 0; s < sequences; s++)
+            {
+                // A window's tail, a whole block of cells out of sight, a cell alone in its block, additive values.
+                Half[] mask = masks[s];
+                int from = s % 4 == 1 ? Math.Min(mask.Length - 1, 33 + s) : 0, to = Math.Max(from, mask.Length - 1 - (s * 11 + step * 7) % 40);
+                Array.Fill(mask, Half.NegativeInfinity);
+                for (int t = from; t <= to; t++)
+                    if (t / 32 % 5 != 3) mask[t] = (Half)(t % 9 == 4 ? -0.625f : 0f);
+                mask[from] = Half.Zero;
+            }
+            graph.Run();
+            AssertSameBits(alone, together, $"{dim} wide, {heads} heads over {kvHeads}, {sequences} sequences, replay {step}");
+            Assert.True(together.Any(v => v != 0f) && together.All(float.IsFinite));
+        }
+    }
+
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData(256, 2, 2)]
+    [InlineData(64, 16, 16)]
+    [InlineData(128, 1, 64)]
+    public void EverySequencesRowsGoToItsOwnCell(int dim, int kvHeads, int sequences)
+    {
+        GgmlBasicOps.EnsureBackendAvailable(GgmlBackendType.Metal);
+        using var graph = new Graph();
+        int width = dim * kvHeads;
+        var random = new Random(dim + sequences);
+        float[] k = new float[width * sequences], v = new float[width * sequences];
+        var nodes = new int[2 + 3 * sequences];
+        nodes[0] = graph.Input(GgmlType.F32, [dim, kvHeads, sequences], k, sizeof(float));
+        nodes[1] = graph.Input(GgmlType.F32, [dim, kvHeads, sequences], v, sizeof(float));
+        var cells = new long[sequences][];
+        var expected = new float[2 * sequences][];
+        var caches = new float[2 * sequences][];
+        for (int s = 0; s < sequences; s++)
+        {
+            int capacity = 11 + s;
+            cells[s] = new long[1];
+            for (int c = 0; c < 2; c++)
+            {
+                Half[] seed = Values(capacity * width, random);
+                nodes[2 + 3 * s + c] = graph.State(seed, dim, capacity, kvHeads);
+                expected[2 * s + c] = Array.ConvertAll(seed, x => (float)x);
+            }
+            nodes[4 + 3 * s] = graph.Input(GgmlType.I64, [1], cells[s], sizeof(long));
+        }
+        Assert.True(graph.Native.FusedBegin((int)GraphFusion.BatchedDecodeKvStores, nodes, [], []), "the region runs as a kernel");
+        int effect = -1;
+        for (int s = 0; s < sequences; s++)
+            for (int c = 0; c < 2; c++)
+            {
+                int row = graph.Op(GgmlGraphOp.View, [nodes[c]], [3, dim, 1, kvHeads, 1, dim * 4, dim * 4, 0, (long)s * width * 4]);
+                if (effect >= 0) graph.Native.Effect(effect);
+                effect = graph.Op(GgmlGraphOp.SetRows, [nodes[2 + 3 * s + c], row, nodes[4 + 3 * s]], []);
+            }
+        graph.Native.FusedEnd([effect]);
+        graph.Native.Effect(effect);
+        for (int s = 0; s < sequences; s++)
+            for (int c = 0; c < 2; c++)
+                caches[2 * s + c] = graph.Output(graph.Op(GgmlGraphOp.Cast, [nodes[2 + 3 * s + c]], [GgmlType.F32]), expected[2 * s + c].Length);
+        foreach (int offset in new[] { 0, 10, 3 })
+        {
+            for (int i = 0; i < k.Length; i++) (k[i], v[i]) = (3f * random.NextSingle() - 1.5f, 1e-5f * (random.NextSingle() - 0.5f));
+            for (int s = 0; s < sequences; s++)
+            {
+                int capacity = 11 + s;
+                cells[s][0] = (offset + s) % capacity;
+                for (int i = 0; i < width; i++)
+                {
+                    int at = (i / dim * capacity + (int)cells[s][0]) * dim + i % dim;
+                    expected[2 * s][at] = (float)(Half)k[s * width + i];
+                    expected[2 * s + 1][at] = (float)(Half)v[s * width + i];
+                }
+            }
+            graph.Run();
+            for (int c = 0; c < caches.Length; c++) AssertSameBits(expected[c], caches[c], $"cache {c}, offset {offset}");
+        }
+    }
+
+    /// <summary>A model's decode steps of several requests give every request the bits its sequences' own ops give, with both
+    /// regions served: four query heads a key/value head (Mistral 3), and Gemma 4 with sliding-window layers past their
+    /// rings' first lap and layers that attend another layer's cache.</summary>
+    [GgmlTheory(BackendType.GgmlMetal)]
+    [InlineData("mistral3")]
+    [InlineData("gemma4")]
+    public void AModelsBatchedDecodeKeepsEveryRequestsBits(string family)
+    {
+        using var cacheFormat = KvCacheDtypeConfig.ForCurrentFlowInTests(KvCacheDtype.F16);
+        string directory = Directory.CreateTempSubdirectory("ts-batched-decode-").FullName;
+        try
+        {
+            string path = Path.Combine(directory, family + ".gguf");
+            path = family == "gemma4" ? new Gemma4DenseSyntheticModelBuilder().Write(path)
+                : new DenseDecoderSyntheticModelBuilder { Architecture = "mistral3", KeyLength = 64 }.Write(path);
+            GgmlGraphExecutor executor = GgmlGraphExecutor.For(GgmlBackendType.Metal);
+            (float[][] Rows, long Attentions, long Stores) Decode(bool together)
+            {
+                long attentions = executor.BatchedDecodeAttentionsServed, stores = executor.BatchedDecodeKvStoresServed;
+                using ModelBase model = ModelBase.Create(path, BackendType.GgmlMetal);
+                ((StandardDecoderModel)model).BatchedDecodeAttentionDisabledForTests = !together;
+                var slots = Assert.IsAssignableFrom<IBatchedPagedModel>(model);
+                string[] ids = ["a", "b", "c"];
+                foreach (string id in ids) Assert.True(slots.BindSequenceCache(id));
+                var logits = new float[ids.Length][];
+                // The first request reaches the last cell of Gemma 4's ring (208 + 512 cells, 768 aligned) while it decodes.
+                int[] length = new int[ids.Length];
+                foreach (int[] chunk in new int[][] { [400, 2, 7], [360, 3, 250] })
+                {
+                    int[][] prompts = chunk.Select((n, s) => Enumerable.Range(length[s], n).Select(i => 1 + (i * 7 + s * 3 + i / 5) % 14).ToArray()).ToArray();
+                    Assert.True(slots.TryForwardBatchedFusedPrefill(ids, prompts, (int[])length.Clone(), logits));
+                    for (int s = 0; s < ids.Length; s++) length[s] += chunk[s];
+                }
+                var rows = new List<float[]>();
+                for (int step = 0; step < 24; step++)
+                {
+                    int[] tokens = [1 + step * 3 % 13, 2 + step * 5 % 11, 3 + step * 7 % 9];
+                    Assert.True(slots.TryForwardBatchedFusedDecode(ids, tokens, length.Select(n => n + step).ToArray(), logits));
+                    rows.AddRange(logits.Select(row => (float[])row.Clone()));
+                }
+                return (rows.ToArray(), executor.BatchedDecodeAttentionsServed - attentions, executor.BatchedDecodeKvStoresServed - stores);
+            }
+            var alone = Decode(together: false);
+            var together = Decode(together: true);
+            output.WriteLine($"{family}: {together.Attentions} attention regions and {together.Stores} store regions served (off: {alone.Attentions}, {alone.Stores})");
+            Assert.Equal((0L, 0L), (alone.Attentions, alone.Stores));
+            Assert.True(together.Attentions > 0 && together.Stores > 0);
+            for (int r = 0; r < alone.Rows.Length; r++) AssertSameBits(alone.Rows[r], together.Rows[r], $"{family}, row {r}");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static Half[] Values(int count, Random random)
+    {
+        var values = new Half[count];
+        for (int i = 0; i < count; i++) values[i] = (Half)(2f * random.NextSingle() - 1f);
+        return values;
+    }
+
+    private static void AssertSameBits(float[] expected, float[] actual, string what)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        int differ = 0, at = -1;
+        for (int i = 0; i < expected.Length; i++)
+            if (BitConverter.SingleToInt32Bits(expected[i]) != BitConverter.SingleToInt32Bits(actual[i]) && ++differ == 1) at = i;
+        Assert.True(differ == 0, differ == 0 ? "" : $"{what}: {differ} of {expected.Length} values differ, the first at {at}: {expected[at]:R} and {actual[at]:R}");
+    }
+
+    /// <summary>A replayable native graph with its pinned inputs, states and outputs.</summary>
+    private sealed class Graph : IDisposable
+    {
+        private readonly List<GCHandle> _pins = [];
+        private readonly List<nint> _states = [];
+        private readonly List<int> _inputs = [];
+        private readonly List<nint> _data = [];
+        private readonly List<long> _bytes = [];
+
+        public GgmlGraph Native { get; } = new(4096, replayable: true);
+
+        private nint Pin(Array values)
+        {
+            GCHandle pin = GCHandle.Alloc(values, GCHandleType.Pinned);
+            _pins.Add(pin);
+            return pin.AddrOfPinnedObject();
+        }
+
+        public int Op(GgmlGraphOp op, int[] sources, long[] parameters, float[] floats = null) => Native.Op(op, sources, parameters, floats ?? []);
+
+        public int Input(int type, long[] shape, Array values, int elementBytes)
+        {
+            int node = Native.Leaf(GgmlLeafRole.Input, type, shape, nint.Zero, 0);
+            _inputs.Add(node);
+            _data.Add(Pin(values));
+            _bytes.Add(values.LongLength * elementBytes);
+            return node;
+        }
+
+        public int State(Half[] values, int dim, int capacity, int heads)
+        {
+            nint key = Pin(values);
+            _states.Add(key);
+            return Native.Leaf(GgmlLeafRole.State, GgmlType.F16, [dim, capacity, heads], key, values.LongLength * sizeof(ushort));
+        }
+
+        public int Window(Half[] values, int dim, int capacity, int heads, int first, int keys)
+            => Native.Op(GgmlGraphOp.KvWindow, [State(values, dim, capacity, heads)], [dim, capacity, heads, first, keys, (long)GgmlType.F16, 1, 0], []);
+
+        public float[] Output(int node, int count)
+        {
+            var values = new float[count];
+            Native.Output(node, Pin(values), count * sizeof(float));
+            return values;
+        }
+
+        public void Run() => Assert.True(Native.Run(_inputs.ToArray(), _data.ToArray(), _bytes.ToArray()), GgmlBasicOps.LastNativeError());
+
+        public void Dispose()
+        {
+            Native.Dispose();
+            foreach (nint key in _states) GgmlBasicOps.InvalidateHostBuffer(key);
+            foreach (GCHandle pin in _pins) pin.Free();
+        }
+    }
+}

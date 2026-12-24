@@ -607,7 +607,7 @@ namespace TensorSharp.Models
                 && step.IsDecode && step.Sequences == 1 && step.Rank < 0 && Mesh.IsSingleDevice
                 && LayerSplitGroup == null && LayerPlacement == null && dk == 128 && dv == 128 && _convKernel == 4;
             bool batched = (proj >= 0 || !isPacked) && (step.Sequences > 1 || singleCudaDecode)
-                && !step.RecurrentSnapshots && !InPlaceRecurrentState
+                && !step.RecurrentSnapshots
                 && !BatchedDecodeRegionsDisabledForTests && step.Rows == step.Sequences
                 && (GraphExecutor?.Capabilities.BatchedDeltaNetDecode == true || BatchedDecodeRegionsForcedForTests)
                 && !AnyExpertLayerOffloaded();
@@ -988,6 +988,15 @@ namespace TensorSharp.Models
             int output = JoinSequenceRows(step, parts);
             return step.MatMul(LayerName(layer, "ssm_out.weight"), output);
 
+            // A sequence's state [dk, dv, vHeads] through the one key its backend binds it by: on an executor that updates it in
+            // place, its cells of the slot's backing buffer (the per-sequence form below binds the same).
+            int LiveState(DeviceGdnState state)
+            {
+                if (!InPlaceRecurrentState) return step.State(state.Ssm, GraphFormat.F32, dk, dv, vHeads);
+                int backing = step.State(state.Backing, GraphFormat.F32, state.StateOffset + (long)dk * dv * vHeads);
+                return step.View3(backing, dk, dv, vHeads, dk * f, dk * dv * f, state.StateOffset * f);
+            }
+
             // Every sequence's one row, from the packed projection [packed, n] or the four products of a checkpoint whose
             // blocks are quantized apart (Qwen4-35B-A3B's), the sequences' convolutions and scans each one region
             // (GraphFusion.DeltaNetDecodeConvs, DeltaNetDecodeScans) whose ops are the per-sequence form's.
@@ -1026,8 +1035,7 @@ namespace TensorSharp.Models
                 if (packedDecode) step.EndFused(stackalloc[] { conv });
                 srcs = new int[5 + n];
                 srcs[0] = conv; srcs[1] = alphaRaw; srcs[2] = betaRaw; srcs[3] = dt; srcs[4] = a;
-                for (int s = 0; s < n; s++)
-                    srcs[5 + s] = step.State(((DeviceGdnState)step.SequenceState(s, layer)).Ssm, GraphFormat.F32, dk, dv, vHeads);
+                for (int s = 0; s < n; s++) srcs[5 + s] = LiveState((DeviceGdnState)step.SequenceState(s, layer));
                 if (packedDecode)
                     step.BeginFused(GraphFusion.DeltaNetDecodePackedScans, srcs, stackalloc long[] { dk, kHeads, dv, vHeads },
                         stackalloc[] { eps });

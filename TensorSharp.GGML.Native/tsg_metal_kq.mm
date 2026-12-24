@@ -63,6 +63,10 @@ namespace
         id<MTLCommandBuffer> open = nil;
         id<MTLComputeCommandEncoder> encoder = nil;
         int encoded = 0;
+        // What the open encoder's products read and write since its last barrier: a product that touches none of it the
+        // other way runs beside them (a layer's gate and up products read the same rows and write their own).
+        struct Range { void* buffer; std::size_t begin, end; };
+        std::vector<Range> reads, writes;
         id<MTLCommandBuffer> last = nil;
         std::atomic<bool> failed{false};
         std::atomic<std::int64_t> products{0};
@@ -165,6 +169,22 @@ namespace
         ggml_metal_buffer_id bid = ggml_metal_buffer_get_id(static_cast<ggml_metal_buffer_t>(buffer->context), t);
         if (bid.metal == nullptr) throw std::runtime_error("block-quant experts: a tensor outside every Metal buffer");
         return bid;
+    }
+
+    // The bytes of its buffer a tensor spans (a view's strides included).
+    State::Range range_of(const ggml_metal_buffer_id& id, const ggml_tensor* t)
+    {
+        std::size_t bytes = ggml_is_quantized(t->type) ? static_cast<std::size_t>(t->ne[1]) * t->nb[1] : t->nb[0];
+        for (int i = ggml_is_quantized(t->type) ? 2 : 0; i < GGML_MAX_DIMS; i++)
+            bytes += static_cast<std::size_t>(std::max<std::int64_t>(t->ne[i], 1) - 1) * t->nb[i];
+        return { id.metal, id.offs, id.offs + bytes };
+    }
+
+    bool overlaps(const std::vector<State::Range>& ranges, const State::Range& r)
+    {
+        for (const State::Range& o : ranges)
+            if (o.buffer == r.buffer && o.begin < r.end && r.begin < o.end) return true;
+        return false;
     }
 
     void bind(id<MTLComputeCommandEncoder> enc, const ggml_metal_buffer_id& r, int index)
@@ -314,18 +334,34 @@ bool metal_kq_run(ggml_backend* backend, ggml_tensor* node, bool wait)
         {
             if (!library_ready(s, (__bridge id<MTLDevice>) ggml_metal_device_get_obj(dev)))
                 throw std::runtime_error("block-quant experts: the kernels are not available");
+            const ggml_metal_buffer_id x_id = tensor_id(x), w_id = tensor_id(w), y_id = tensor_id(node), ids_id = tensor_id(ids);
+            const State::Range x_range = range_of(x_id, x), w_range = range_of(w_id, w), y_range = range_of(y_id, node),
+                               ids_range = range_of(ids_id, ids);
             if (s.encoder == nil)
             {
                 id<MTLCommandBuffer> shared = (__bridge id<MTLCommandBuffer>) tsg::metal_stream_buffer();
                 if (shared == nil) s.open = [(__bridge id<MTLCommandQueue>) ggml_metal_device_get_queue(dev) commandBuffer];
                 s.encoder = [(shared != nil ? shared : s.open) computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 s.encoded = 0;
+                s.reads.clear();
+                s.writes.clear();
             }
             else
             {
-                // A product before may have written these activations (products with nothing of ggml's between them).
-                [s.encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                // A product before may have written these activations (products with nothing of ggml's between them), or
+                // read what this one writes: it then runs behind them.
+                if (overlaps(s.writes, x_range) || overlaps(s.writes, ids_range) || overlaps(s.writes, w_range)
+                    || overlaps(s.writes, y_range) || overlaps(s.reads, y_range))
+                {
+                    [s.encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    s.reads.clear();
+                    s.writes.clear();
+                }
             }
+            s.reads.push_back(x_range);
+            s.reads.push_back(ids_range);
+            s.reads.push_back(w_range);
+            s.writes.push_back(y_range);
             s.encoded++;
             id<MTLComputeCommandEncoder> enc = s.encoder;
             const bool by_rows = mode() == 2;
@@ -340,14 +376,14 @@ bool metal_kq_run(ggml_backend* backend, ggml_tensor* node, bool wait)
             [enc setComputePipelineState:pipeline(s, std::string("tsg_kq_") + format + (by_rows ? "_experts" + std::to_string(rows) : "_experts_mma"))];
             // The simdgroups' sums: the matrix kernel's 4 tiles of 8 weight rows by 8 pairs, or `rows` pairs of 32 weight rows.
             [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(std::max(16, sg * (by_rows ? rows * 32 : 4 * 64) * static_cast<int>(sizeof(float)))) atIndex:0];
-            bind(enc, tensor_id(x), 0);
-            bind(enc, tensor_id(w), 1);
-            bind(enc, tensor_id(node), 2);
+            bind(enc, x_id, 0);
+            bind(enc, w_id, 1);
+            bind(enc, y_id, 2);
             [enc setBytes:&a length:sizeof(a) atIndex:3];
-            bind(enc, tensor_id(ids), 4);
+            bind(enc, ids_id, 4);
             [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((N + 31) / 32), static_cast<NSUInteger>(M * routes), 1)
                 threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(sg * 32), 1, 1)];
-            if (sharing_stats()) note_sharing(s, tensor_id(ids), a);
+            if (sharing_stats()) note_sharing(s, ids_id, a);
             s.products.fetch_add(1, std::memory_order_relaxed);
             if (!s.said_running)
             {

@@ -123,6 +123,10 @@ namespace TensorSharp.Graph
         /// regions (a gated delta-net layer's decode step over several sequences, each on its own window and state) as one
         /// dispatch each. A family emits them only where this holds: as ops they cost more than its per-sequence form.</summary>
         public bool BatchedDeltaNetDecode { get; init; }
+        /// <summary>The batched decode attention and K/V stores (<see cref="IGraphExecutor.TakesBatchedDenseDecodeAttention"/>,
+        /// <see cref="IGraphExecutor.TakesBatchedDecodeKvStores"/>) also take sliding windows, rings past their first lap, and
+        /// the caches KV-shared layers attend: any window of cells under its mask.</summary>
+        public bool BatchedDecodeSlidingWindows { get; init; }
         /// <summary>Runs <see cref="GraphFusion.DeltaNetPrefillScans"/> over ragged FP32 GDN states.</summary>
         public bool BatchedDeltaNetPrefill { get; init; }
         /// <summary>Prefill scans can return all score rows for a single contiguous gated normalization.</summary>
