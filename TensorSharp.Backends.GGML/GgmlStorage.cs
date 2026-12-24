@@ -24,15 +24,20 @@ namespace TensorSharp.GGML
             buffer = context.MemoryPool.AllocateReportingZero(ByteLength, out allocatedZero);
         }
 
-        // Whether the pool handed out a fresh mapping (all zero); consumed by
-        // TakeAllocationZeroGuarantee.
-        private bool allocatedZero;
+        // Whether the pool handed out a fresh mapping (all zero), and whether
+        // TakeAllocationZeroGuarantee was asked.
+        private bool allocatedZero, zeroGuaranteeTaken;
 
+        /// <summary><inheritdoc/> A block another storage gave back is zero too where nothing ever
+        /// wrote it: a cache whose rows only lived on the device leaves its host pages untouched
+        /// (<see cref="GgmlBasicOps.NeverWritten"/>). Filling such a block writes each page for the
+        /// first time: about 70 ms for a 115 MB slot of Gemma 4 26B-A4B, inside the first step of
+        /// the request that got it.</summary>
         public override bool TakeAllocationZeroGuarantee()
         {
-            bool zero = allocatedZero;
-            allocatedZero = false;
-            return zero;
+            if (zeroGuaranteeTaken) return false;
+            zeroGuaranteeTaken = true;
+            return allocatedZero || GgmlBasicOps.NeverWritten(buffer, ByteLength);
         }
 
         /// <summary>Clear all host bytes of an owned Linux CUDA mapping by discarding its pages.

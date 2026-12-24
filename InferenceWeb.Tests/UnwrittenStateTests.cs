@@ -105,6 +105,53 @@ public class UnwrittenStateTests
         Assert.Equal(0f, after[8191]);
     }
 
+    [CudaFact(GgmlBackend = BackendType.GgmlCuda)]
+    public void ARecycledBlockNothingWroteNeedsNoFillGgmlCuda() => ARecycledBlockNothingWroteNeedsNoFill(Lane.GgmlCuda);
+
+    [GgmlFact(BackendType.GgmlVulkan)]
+    public void ARecycledBlockNothingWroteNeedsNoFillGgmlVulkan() => ARecycledBlockNothingWroteNeedsNoFill(Lane.GgmlVulkan);
+
+    /// <summary>A cache whose rows only lived on the device gives back a host block nothing wrote. The next cache made in it
+    /// is zero without a fill, reads as zeros on the device, and keeps its pages away; a block the host wrote one value into
+    /// is filled. After the runtime timed its speculative steps at load, the blocks of those slots were filled page by page in
+    /// the first step of the next requests (Gemma 4 E4B on an A40: 13-18 ms each).</summary>
+    private static void ARecycledBlockNothingWroteNeedsNoFill(Lane laneKind)
+    {
+        using var lane = new LaneContext(laneKind);
+        bool known = OperatingSystem.IsLinux();   // (elsewhere a recycled block is always filled)
+        var row = Enumerable.Range(1, 4096).Select(i => (float)i).ToArray();
+        IntPtr block;
+        using (var cache = new Tensor(lane.Allocator, DType.Float32, Cells))
+        {
+            block = TensorComputePrimitives.GetStoragePointer(cache);
+            Assert.Equal(known, cache.Storage.TakeAllocationZeroGuarantee() && GgmlBasicOps.NeverWritten(block, cache.Storage.ByteLength));
+            lane.Graph.Run(b =>
+            {
+                NetValue s = b.State(cache);
+                b.Write(b.Input(row, row.Length), b.Slice(s, 0, 8192, row.Length));
+                b.Output(b.Input(new float[] { 1f }, 1));
+            });
+            Assert.Equal(row.Sum(), Sum(lane, cache), 1f);
+            // As a slot is released: the programs bound to its device copy first (the lane keeps them for replay), then the copy.
+            lane.Graph.ClearCache();
+            DeviceResidency.InvalidateHostCopy(lane.Allocator, block);
+        }
+        using (var next = new Tensor(lane.Allocator, DType.Float32, Cells))
+        {
+            Assert.Equal(block, TensorComputePrimitives.GetStoragePointer(next));
+            Assert.Equal(known, next.Storage.TakeAllocationZeroGuarantee());
+            Assert.False(next.Storage.TakeAllocationZeroGuarantee());   // consumed: later writes do not renew it
+            if (known) Assert.Equal(new float[Cells], Read(lane, next));
+            Assert.Equal(known, GgmlBasicOps.NeverWritten(block, next.Storage.ByteLength));
+            Marshal.WriteInt32(block, 4 * (Cells - 7), BitConverter.SingleToInt32Bits(5f));
+            lane.Graph.ClearCache();
+            DeviceResidency.InvalidateHostCopy(lane.Allocator, block);
+        }
+        using var written = new Tensor(lane.Allocator, DType.Float32, Cells);
+        Assert.Equal(block, TensorComputePrimitives.GetStoragePointer(written));
+        Assert.False(written.Storage.TakeAllocationZeroGuarantee());
+    }
+
     private static float[] Read(LaneContext lane, Tensor state) => lane.Run(b => b.Scale(b.State(state), 1f));
 
     private static float Sum(LaneContext lane, Tensor state) => Read(lane, state).Sum();

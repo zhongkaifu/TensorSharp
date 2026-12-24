@@ -167,6 +167,23 @@ public sealed class SpeculationCostCalibrationTests : IDisposable
                 foreach (int rows in new[] { 2, 3, 4, 5, 6, 7, 8, 9, 12, 16 })
                     Assert.True(model.SpecCostTable!.StepMicros[verifier.SelectBatchedVerifyWindow(rows, 16, [promptSize])] > 0,
                         $"the window of {rows} rows was timed");
+            if (measured && backend == BackendType.GgmlCuda && OperatingSystem.IsLinux())
+            {
+                // The next requests' slots, past those the timing left in the pool, are made in the host blocks it gave back.
+                // Nothing wrote those, so their caches come up without a fill (a few may get a block of something else).
+                const int later = 10;
+                int made = later - model.SlotPoolForTests.Pooled;
+                Assert.True(made >= 4, $"{made} new slots");
+                long filled = model.CacheZeroFillBytes, cacheBytes = 0;
+                for (int i = 0; i < later; i++)
+                {
+                    Assert.Equal(0, model.EnsureSequenceSlot($"later-{i}", 200));
+                    cacheBytes = model.CacheBytesPerCellForTests * model.SlotCapacityForTests($"later-{i}")!.Value;
+                }
+                filled = model.CacheZeroFillBytes - filled;
+                Assert.True(filled < made * cacheBytes / 2, $"{filled} bytes filled for {made} new slots of {cacheBytes} bytes");
+                for (int i = 0; i < later; i++) model.OnSequenceReleased($"later-{i}");
+            }
             return (output.ToArray(), model.SpecCostTable, measured);
         }
 
