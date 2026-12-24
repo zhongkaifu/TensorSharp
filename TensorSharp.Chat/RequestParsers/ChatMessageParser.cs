@@ -487,8 +487,11 @@ namespace TensorSharp.Server.RequestParsers
                 if (function.TryGetProperty("arguments", out var value))
                 {
                     string json = value.ValueKind == JsonValueKind.String ? value.GetString() : value.GetRawText();
-                    arguments = JsonSerializer.Deserialize<Dictionary<string, object>>(json)
-                        ?? throw new JsonException("Tool arguments must be a JSON object.");
+                    // Empty text is a call without arguments, as on the Responses route: a streamed
+                    // call that was cut off after its name has that, and clients send it back.
+                    if (!string.IsNullOrWhiteSpace(json))
+                        arguments = JsonSerializer.Deserialize<Dictionary<string, object>>(json)
+                            ?? throw new JsonException("Tool arguments must be a JSON object.");
                 }
                 message.ToolCalls.Add(new ToolCall
                 {

@@ -67,15 +67,23 @@ internal static class OpenAIResponsesFactory
             : new object[] { new { type = "summary_text", text } },
     };
 
-    public static object FunctionCallItem(string itemId, string callId, ToolCall toolCall) => new
+    public static object FunctionCallItem(string itemId, string callId, ToolCall toolCall)
+        => FunctionCallItem(itemId, callId, toolCall.Name, ArgumentsJson(toolCall), "completed");
+
+    /// <param name="status"><c>in_progress</c> for a call the model is still writing (its
+    /// arguments are empty until it is complete), <c>incomplete</c> for one that was cut off
+    /// before its arguments were complete, <c>completed</c> otherwise.</param>
+    public static object FunctionCallItem(string itemId, string callId, string name, string arguments, string status) => new
     {
         id = itemId,
         type = "function_call",
-        status = "completed",
+        status,
         call_id = callId,
-        name = toolCall.Name,
-        arguments = ToolCallArgumentsJson.Serialize(toolCall.Arguments),
+        name,
+        arguments,
     };
+
+    public static string ArgumentsJson(ToolCall toolCall) => ToolCallArgumentsJson.Serialize(toolCall.Arguments);
 
     // ---- Non-streaming / final response object ----------------------------
 
@@ -220,6 +228,22 @@ internal static class OpenAIResponsesFactory
         output_index = outputIndex,
         summary_index = summaryIndex,
         part = new { type = "summary_text", text },
+    };
+
+    public static object FunctionCallArgumentsDelta(string itemId, int outputIndex, string delta) => new
+    {
+        type = "response.function_call_arguments.delta",
+        item_id = itemId,
+        output_index = outputIndex,
+        delta,
+    };
+
+    public static object FunctionCallArgumentsDone(string itemId, int outputIndex, string arguments) => new
+    {
+        type = "response.function_call_arguments.done",
+        item_id = itemId,
+        output_index = outputIndex,
+        arguments,
     };
 
     public static object OutputItemDone(int outputIndex, object item) => new

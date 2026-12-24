@@ -85,7 +85,8 @@ namespace TensorSharp.Server.ProtocolAdapters
         /// </summary>
         /// <param name="replyWasCut">The reply stopped short of its end
         /// (<see cref="FinishReasonMapper.IsTruncated"/>): it is parsed as its API stream
-        /// would have been (<see cref="ParseWhole"/>).</param>
+        /// would have been (<see cref="ParseWhole"/>), and a call it was cut off in is not
+        /// returned (<see cref="ParsedOutput.DropCutOffCalls"/>).</param>
         public ParsedOutput Resolve(string architecture, bool enableThinking, List<ToolFunction>? tools,
             bool replyWasCut = false)
         {
@@ -99,7 +100,8 @@ namespace TensorSharp.Server.ProtocolAdapters
                 };
             }
 
-            return ParseWhole(architecture, _raw.ToString(), enableThinking, tools, _generationSuffix, replyWasCut);
+            ParsedOutput parsed = ParseWhole(architecture, _raw.ToString(), enableThinking, tools, _generationSuffix, replyWasCut);
+            return replyWasCut ? parsed.DropCutOffCalls() : parsed;
         }
 
         /// <summary>

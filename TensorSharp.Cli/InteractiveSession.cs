@@ -1915,7 +1915,8 @@ namespace TensorSharp.Cli
 
             if (useParser)
             {
-                var finalParsed = parser.Add(string.Empty, true);
+                // The turn's calls are run by the caller: not one the token budget cut in half.
+                ParsedOutput finalParsed = TensorSharp.Server.ProtocolAdapters.FinishReasonMapper.EndReply(parser, finishReason);
                 if (finalParsed.ToolCalls != null && finalParsed.ToolCalls.Count > 0)
                     turnToolCalls.AddRange(finalParsed.ToolCalls);
                 if (showThinking && !string.IsNullOrEmpty(finalParsed.Thinking))

@@ -13,6 +13,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using TensorSharp.Server.ProtocolAdapters;
 
 namespace TensorSharp.Server.ResponseSerializers;
 
@@ -108,6 +109,51 @@ internal static class OpenAIResponseFactory
             },
         },
         };
+
+    /// <summary>
+    /// Tool-call deltas as OpenAI streams them: a call opens with its <c>index</c>, <c>id</c>,
+    /// <c>type</c> and <c>function.name</c> (and empty arguments), and a later delta for the same
+    /// <c>index</c> carries only <c>function.arguments</c>. A whole call is both in one delta.
+    /// </summary>
+    internal static object ToolCallDeltasChunk(string requestId, string model, IReadOnlyList<StreamedToolCall> steps) => new
+    {
+        id = requestId,
+        @object = ChunkObject,
+        created = UnixNow(),
+        model,
+        choices = new[]
+        {
+            new
+            {
+                index = 0,
+                delta = new { role = (string?)null, content = (string?)null, tool_calls = steps.Select(ToolCallDelta).ToArray() },
+                finish_reason = (string?)null,
+            },
+        },
+    };
+
+    private static object ToolCallDelta(StreamedToolCall step) => step.Step switch
+    {
+        StreamedToolCallStep.Arguments => new
+        {
+            index = step.Index,
+            function = new { arguments = ToolCallArgumentsJson.Serialize(step.Call!.Arguments) },
+        },
+        StreamedToolCallStep.Whole => new
+        {
+            index = step.Index,
+            id = step.Id,
+            type = "function",
+            function = new { name = step.Name, arguments = ToolCallArgumentsJson.Serialize(step.Call!.Arguments) },
+        },
+        _ => new
+        {
+            index = step.Index,
+            id = step.Id,
+            type = "function",
+            function = new { name = step.Name, arguments = string.Empty },
+        },
+    };
 
     public static object EndChunk(
         string requestId,
@@ -260,6 +306,8 @@ internal static class OpenAIResponseFactory
         content = normalizedContent,
     };
 
+    public static string NewToolCallId() => $"call_{Guid.NewGuid():N}"[..24];
+
     private static IReadOnlyList<object>? BuildToolCalls(IReadOnlyList<ToolCall>? toolCalls)
     {
         if (toolCalls == null || toolCalls.Count == 0)
@@ -267,7 +315,7 @@ internal static class OpenAIResponseFactory
 
         return toolCalls.Select(tc => (object)new
         {
-            id = $"call_{Guid.NewGuid():N}"[..24],
+            id = NewToolCallId(),
             type = "function",
             function = new { name = tc.Name, arguments = ToolCallArgumentsJson.Serialize(tc.Arguments) },
         }).ToArray();
@@ -284,7 +332,7 @@ internal static class OpenAIResponseFactory
         return toolCalls.Select(tc => (object)new
         {
             index = tc.Index,
-            id = $"call_{Guid.NewGuid():N}"[..24],
+            id = NewToolCallId(),
             type = "function",
             function = new { name = tc.Name, arguments = ToolCallArgumentsJson.Serialize(tc.Arguments) },
         }).ToArray();

@@ -426,6 +426,8 @@ DiffusionGemma、LTX 2.5、Wan 2.1/2.2 与 MiniMax-H3 仅支持单设备。
 
 输出解析器（`OutputParser.cs`）会自动从模型原始输出中提取工具调用，与架构无关。Mistral 3、Hunyuan Dense 与 DiffusionGemma 不渲染工具声明；DiffusionGemma 会以 HTTP 400 拒绝携带工具的请求。
 
+**流式调用先给出调用名。** 在三个 API 路由上，模型一写出调用名，流式调用就会被宣告（Chat Completions 的 `tool_calls` 增量，含 `index`、`id` 与 `function.name`；Responses 的 `function_call` 条目；Messages 的 `tool_use` 块），调用结束时其完整参数（按下文定型）以一个增量送达。参数从不分段流出，因为参数类型要依据整个调用来确定。未完成的调用（在调用名之后被截断或无法解析）保留空参数，客户端无法执行，回复也不会以工具调用结束。非流式回复不包含这样的调用，宿主自己的工具循环也不会执行它：被 token 预算截断的调用会结束该轮；模型已写完但无法解析的调用会得到说明原因的结果，以便模型重新书写。Qwen 系列（ChatML 的 XML、JSON 与 Python 形式，包括 Nemotron 与 LFM3）、Gemma 4、Harmony、Muse ATEM 与 GLM 的调用会提前打开；DeepSeek V4.1 DSML、MiniMax M3 与 Inkling 2 的调用在完整后整体送达。skills 循环中的宿主工具轮次不变。见 [API 示例](TensorSharp.Server.Host/API_EXAMPLES_zh-cn.md)。
+
 **参数类型以工具声明的 schema 为准。** 这些格式大多没有自己的类型语法：Qwen 的模板把布尔值写成 `True`，GLM 与 ATEM 直接写出不带引号的字符串，Gemma 会写 `{id:12345}`。因此每个模型家族的解析器都按请求中声明的参数 schema 为每个参数定型（[`ToolArgumentTyping.cs`](TensorSharp.Runtime/ToolArgumentTyping.cs)），支持类型列表、`enum`、`const`、`anyOf` / `oneOf` 与本地 `$ref`：
 
 - 允许**字符串**的参数保留模型写出的原文，`2026`、`true`、`null` 以及（纯字符串参数的）`[1, 2]` 都仍是字符串，与 llama.cpp 一致；与数组或对象类型组成联合类型时，格式正确的 JSON 数组或对象即为该容器
