@@ -2173,6 +2173,13 @@ namespace
             h.mask = mask;
             picked = ggml_add(g->ctx, x, ggml_reshape_2d(g->ctx, mask, h.vocab, 1));
         }
+#if defined(TSG_GGML_USE_METAL)
+        // ggml-metal's top-k sorts the whole row: a vocabulary of 248,320 a row and step.
+        if (g_backend_type == BACKEND_TYPE_METAL && tsg::metal_top_k_takes(h.vocab, h.k) && g->host_moe.empty()
+            && g->dit_regions == 0 && g->fast_convs == 0 && tsg::metal_graph_ops_available(graph_backend(g)))
+            h.ids = owned_node(g, TSG_GRAPH_TOP_K, h.k, h.rows, 1, 1, { picked }, h.k, "a greedy head's candidates", GGML_TYPE_I32);
+        else
+#endif
         h.ids = ggml_top_k(g->ctx, picked, h.k);
         h.values = ggml_get_rows(g->ctx, ggml_reshape_3d(g->ctx, picked, 1, h.vocab, h.rows), h.ids);
         h.sums = ggml_sum_rows(g->ctx, x);

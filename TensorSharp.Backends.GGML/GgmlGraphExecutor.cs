@@ -97,6 +97,7 @@ namespace TensorSharp.GGML
         {
             Backend = backend;
             bool metal = backend == GgmlBackendType.Metal;
+            bool metalGreedyIds = metal && OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("TS_GGML_METAL_GREEDY_IDS") != "0";
             if (backend == GgmlBackendType.Cuda)
             {
                 _fastSlotReset = Environment.GetEnvironmentVariable("TS_GGML_CUDA_FAST_SLOT_RESET") == "1";
@@ -166,15 +167,15 @@ namespace TensorSharp.GGML
                 QuantizedKvCache = true,
                 // Routed experts in host memory run at a pause in the graph (ggml_ops_graph_builder.cpp).
                 HostExperts = true,
-                // Greedy heads end in each row's id on the discrete GPUs (ggml_ops_graph_builder.cpp's GreedyHead: the
-                // device's top candidates, the host's tie rule): a 64-sequence LFM3-1.7B step had read back 32 MB of logits
-                // and scanned 8.2 M floats on the engine thread (B0 census, A40). Metal and the CPU read their logits in
-                // place, where the host's scan stays.
-                GreedyIdOutputs = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
+                // Greedy heads end in each row's id on the GPUs (ggml_ops_graph_builder.cpp's GreedyHead: the device's top
+                // candidates, the host's tie rule): a 64-sequence LFM3-1.7B step had read back 32 MB of logits and scanned
+                // 8.2 M floats on the engine thread (B0 census, A40). On an M5 Pro a step of 16 requests spent 0.6 ms
+                // (Qwen4-35B-A3B) to 0.9 ms (Gemma 4 E4B) copying and scanning 16 MB.
+                GreedyIdOutputs = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan || metalGreedyIds,
                 DeviceDraftTopK = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
                 TokenInt8Products = GgmlGraph.TakesTokenInt8Products(backend),
                 // Suppressed tokens (a reply-token policy) as a mask the greedy head adds (GreedyHead).
-                GreedyIdSuppression = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan,
+                GreedyIdSuppression = backend is GgmlBackendType.Cuda or GgmlBackendType.Vulkan || metalGreedyIds,
                 StructuralCausalMasks = backend switch
                 {
                     GgmlBackendType.Cuda => Environment.GetEnvironmentVariable("TS_GGML_CUDA_STRUCTURAL_CAUSAL_MASKS") == "1",
