@@ -66,7 +66,7 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
         ["Gemma4VisionTower"] = [("Gemma4VisionTower", Rule.Pauses)],                    // Gemma 4, DiffusionGemma
         ["MuseGlimmerMultimodalPrompt"] = [("MuseGlimmerVisionTower", Rule.Pauses)],     // Muse Glimmer 1.0 and 1.5, Muse Spark
         ["Inkling2MultimodalPrompt"] = [("Inkling2VisionTower", Rule.Pauses)],
-        ["Lfm3RuntimeModel"] = [("Lfm3VisionEncoder", Rule.NoLock), ("Lfm3AudioEncoder", Rule.OwnStates)],
+        ["Lfm3RuntimeModel"] = [("Lfm3VisionEncoder", Rule.Pauses), ("Lfm3AudioEncoder", Rule.OwnStates)],
         ["Gemma4AudioEncoder"] = [("Gemma4AudioEncoder", Rule.NoLock)],
         ["Mistral3VisionEncoder"] = [("Mistral3VisionEncoder", Rule.NoLock)],
         ["MiniMaxM3VisionEncoder"] = [("MiniMaxM3VisionEncoder", Rule.NoLock)],
@@ -80,7 +80,7 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
     {
         var data = new TheoryData<string, BackendType>();
         foreach (string encoder in new[] { "QwenVLVisionTower", "Gemma4VisionTower", "MuseGlimmerVisionTower", "MuseGlimmerVisionTower, a frame pair",
-            "Inkling2VisionTower", "Mistral3VisionEncoder", "MiniMaxM3VisionEncoder", "NemotronVisionEncoder", "NemotronAudioEncoder" })
+            "Inkling2VisionTower", "Lfm3VisionEncoder", "Mistral3VisionEncoder", "MiniMaxM3VisionEncoder", "NemotronVisionEncoder", "NemotronAudioEncoder" })
         {
             data.Add(encoder, BackendType.Cpu);
             data.Add(encoder, TestGates.PinnedGgmlBackend);
@@ -214,6 +214,12 @@ public sealed class SplitEncodeTests(ITestOutputHelper output) : IDisposable
                 Inkling2VisionSynthetic.Write(path);
                 var tower = new Inkling2VisionTower(path, lane.Allocator, lane.Backend) { YieldPatches = 1 };
                 return (i => tower.EncodeToHost(Noise(3 * w * h, i), w, h, out _, model.YieldGpuComputeLock), tower);
+            }
+            case "Lfm3VisionEncoder":
+            {
+                Lfm3SyntheticMmproj.Write(path);
+                var tower = new Lfm3VisionEncoder(path, lane.Allocator, lane.Backend) { YieldPatches = 1 };
+                return (i => tower.EncodeFrame(Lfm3VisionSynthetic.Image(64, 64, (uint)i), model.YieldGpuComputeLock).Rows, tower);
             }
             case "Mistral3VisionEncoder":
             {

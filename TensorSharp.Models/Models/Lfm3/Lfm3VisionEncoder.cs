@@ -103,7 +103,8 @@ namespace TensorSharp.Models
     /// Linear, exact (erf) GELU, Linear: one row of the language model's width per 32 x 32 block.</item>
     /// </list>
     /// Preprocessing is <see cref="Lfm3ImageProcessor"/>; prompt layout <see cref="Lfm3VisionLayout"/>; video sampling
-    /// <see cref="Lfm3Video"/>. A call runs serialized on the instance (the caller holds the model's compute lock).
+    /// <see cref="Lfm3Video"/>. The caller holds the model's compute lock; where it gives that lock away between two programs of a
+    /// split frame, another request's frame may run here whole (<see cref="SplitEncode"/>).
     /// </summary>
     public sealed class Lfm3VisionEncoder : IDisposable
     {
@@ -446,7 +447,11 @@ namespace TensorSharp.Models
                 for (int part = 0; part < parts; part++)
                 {
                     int first = part * BlockCount / parts, last = (part + 1) * BlockCount / parts;
-                    if (part > 0) betweenParts();
+                    if (part > 0)
+                    {
+                        x = SplitEncode.Pause(null, betweenParts, x);
+                        ObjectDisposedException.ThrowIf(_disposed, this);
+                    }
                     float[] input = x;
                     x = Graph.Run(b => b.Output(part == 0
                         ? EmitTower(b, b.Input(patches, patchWidth, (long)n), kernel, gw, gh, first, last, projector: false)
