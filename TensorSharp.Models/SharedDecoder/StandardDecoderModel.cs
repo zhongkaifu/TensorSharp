@@ -960,17 +960,29 @@ namespace TensorSharp.Models
 
         private void FuseProjections()
         {
-            int fusedQkv = 0;
-            for (int l = 0; l < TotalLayers; l++)
+            // The copies the fusions need are listed and made together, by several workers (ModelBase.BeginFusionCopies).
+            BeginFusionCopies();
+            try
             {
-                if (OwnsLayer(l) && PhysicalLayer(l) == l && FusesQkv(l) && TryFuseQkvWeights(l))
-                    fusedQkv++;
+                int fusedQkv = 0;
+                for (int l = 0; l < TotalLayers; l++)
+                {
+                    if (OwnsLayer(l) && PhysicalLayer(l) == l && FusesQkv(l) && TryFuseQkvWeights(l))
+                        fusedQkv++;
+                }
+                if (fusedQkv > 0)
+                    Console.WriteLine($"  Fused projections: {fusedQkv} QKV");
+                if (AttentionProjectionsHaveBiases)
+                    FuseProjectionBiases();
+                FuseGateUpWeights();
             }
-            if (fusedQkv > 0)
-                Console.WriteLine($"  Fused projections: {fusedQkv} QKV");
-            if (AttentionProjectionsHaveBiases)
-                FuseProjectionBiases();
-            FuseGateUpWeights();
+            catch
+            {
+                // The load is failing: the listed copies are not made (the model is disposed with its buffers).
+                AbandonFusionCopies();
+                throw;
+            }
+            CompleteFusionCopies();
 
             _qkvFused = new bool[TotalLayers];
             _gateUpFused = new bool[TotalLayers];

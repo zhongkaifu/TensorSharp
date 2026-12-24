@@ -259,6 +259,75 @@ namespace TensorSharp.Models
             return new QuantizedWeight(fusedPtr, totalBytes, first.GgmlType, first.Ne0, totalNe1);
         }
 
+        /// <summary>
+        /// <see cref="ConcatOrCreateCopy"/> for sources that are all views of a GGUF's mapping and are not adjacent there, with
+        /// the copy left to the caller: the fused weight over a buffer of its own, and each source's bytes listed in
+        /// <paramref name="copies"/> (source, bytes, destination) to be copied before anything reads the weight. A load joins
+        /// many projections one after another, each a copy of tens of MB out of the page cache into fresh pages; listed, they
+        /// are copied by several workers at once (<c>ModelBase.CompleteFusionCopies</c>). False, nothing made, where a source
+        /// is not such a view (a buffer of its own goes when the source is disposed, before the copy would run).
+        /// </summary>
+        public static bool TryConcatDeferred(QuantizedWeight[] weights, List<(IntPtr Source, long Bytes, IntPtr Destination)> copies,
+            out QuantizedWeight fused)
+        {
+            fused = null;
+            if (weights == null || weights.Length == 0 || copies == null)
+                return false;
+            long totalBytes = 0, totalNe1 = 0;
+            foreach (QuantizedWeight weight in weights)
+            {
+                if (weight == null || !weight.HasHostData || weight._ownsBuffer || weight._ownerToken is not GgufFile
+                    || weight.GgmlType != weights[0].GgmlType || weight.Ne0 != weights[0].Ne0)
+                    return false;
+                totalBytes += weight.RawBytes;
+                totalNe1 += weight.Ne1;
+            }
+            IntPtr fusedPtr = AllocateBuffer(totalBytes);
+            long offset = 0;
+            foreach (QuantizedWeight weight in weights)
+            {
+                copies.Add((weight.Data, weight.RawBytes, fusedPtr + (nint)offset));
+                offset += weight.RawBytes;
+            }
+            fused = new QuantizedWeight(fusedPtr, totalBytes, weights[0].GgmlType, weights[0].Ne0, totalNe1);
+            return true;
+        }
+
+        /// <summary>
+        /// Make the copies <see cref="TryConcatDeferred"/> listed: by positional reads of <paramref name="file"/> (its page
+        /// cache, whatever the mapping's page advice says) where every source lies in one of its mappings, else by plain
+        /// copies; in pieces of 4 MB that up to 8 workers take in turn (one for every 16 MB, at most the processors the
+        /// process may use). Returns the bytes copied. <paramref name="workers"/> 0: that default.
+        /// </summary>
+        public static unsafe long CompleteDeferredCopies(GgufFile file, IReadOnlyList<(IntPtr Source, long Bytes, IntPtr Destination)> copies,
+            int workers = 0)
+        {
+            ArgumentNullException.ThrowIfNull(copies);
+            long total = 0;
+            foreach (var (_, bytes, _) in copies) total += bytes;
+            if (total == 0)
+                return 0;
+            if (workers <= 0)
+                workers = (int)Math.Clamp(total / (16L << 20), 1, Math.Min(Environment.ProcessorCount, 8));
+            if (file != null && file.TryCopyMappedRanges(copies, workers))
+                return total;
+            const long Chunk = 4L << 20;
+            var pieces = new List<(IntPtr Source, IntPtr Destination, long Bytes)>();
+            foreach (var (source, bytes, destination) in copies)
+                for (long at = 0; at < bytes; at += Chunk)
+                    pieces.Add((source + (nint)at, destination + (nint)at, Math.Min(Chunk, bytes - at)));
+            int next = -1;
+            GgufFile.RunReaders(Math.Min(workers, pieces.Count), _ =>
+            {
+                for (int i; (i = Interlocked.Increment(ref next)) < pieces.Count;)
+                {
+                    var (source, destination, bytes) = pieces[i];
+                    Buffer.MemoryCopy((void*)source, (void*)destination, bytes, bytes);
+                }
+            });
+            return total;
+        }
+
         public IntPtr EnsureDeviceCacheKey()
         {
             if (_ownsCacheKeyHandle)

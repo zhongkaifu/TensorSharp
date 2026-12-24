@@ -1510,8 +1510,42 @@ namespace TensorSharp.Models
                 return false;
             }
 
+            // While a load's fusions are batched, a copy out of the file's mapping is only listed (CompleteFusionCopies).
+            if (_fusionCopies != null && QuantizedWeight.TryConcatDeferred(weights, _fusionCopies, out fused))
+                return true;
             fused = QuantizedWeight.ConcatOrCreateCopy(weights);
             return true;
+        }
+
+        /// <summary>The copies the fusions of an open batch listed instead of making (source, bytes, destination), or null
+        /// outside a batch.</summary>
+        private List<(IntPtr Source, long Bytes, IntPtr Destination)> _fusionCopies;
+
+        /// <summary>
+        /// Batch the fusion copies from here to <see cref="CompleteFusionCopies"/>: a fused projection whose sources lie
+        /// apart in the file is made over its buffer at once and its bytes are copied when the batch completes, all the
+        /// batch's copies by several workers. Nothing may read a fused weight's bytes in between (the fusion passes only
+        /// rename and record them). Gemma 4 E4B Q8_0 joins 24 Q/K/V triples and 42 gate/up pairs, 2.8 GB: copied one after
+        /// another they took 1.8 s of a 3.6 s decoder load (RTX PRO 4000 host, warm page cache), each copy faulting its
+        /// fresh pages in on one thread.
+        /// </summary>
+        protected void BeginFusionCopies() => _fusionCopies ??= new List<(IntPtr Source, long Bytes, IntPtr Destination)>();
+
+        /// <summary>Close the batch without making its copies (the load failed while fusing).</summary>
+        protected void AbandonFusionCopies() => _fusionCopies = null;
+
+        /// <summary>Make the copies listed since <see cref="BeginFusionCopies"/> and close the batch
+        /// (<see cref="QuantizedWeight.CompleteDeferredCopies"/>). A failed copy fails the load (the fused weights then hold
+        /// partial bytes; the model is disposed).</summary>
+        protected void CompleteFusionCopies()
+        {
+            List<(IntPtr Source, long Bytes, IntPtr Destination)> copies = _fusionCopies;
+            _fusionCopies = null;
+            if (copies == null || copies.Count == 0)
+                return;
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            long total = QuantizedWeight.CompleteDeferredCopies(_gguf, copies);
+            TensorSharp.Runtime.StartupTimeline.Add("fused projections: copied", started, total);
         }
 
         /// <summary>
